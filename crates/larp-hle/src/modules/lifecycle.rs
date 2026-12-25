@@ -697,22 +697,19 @@ pub fn wait_for_previous() {
     }
 }
 
-/// In `pgo-generate` training builds, resets LLVM profile counters once startup
-/// pipeline warmup hold finishes (`LARP_PGO_RESET_AFTER_WARM=0` disables) so
-/// Stage 1 PGO captures pure gameplay hot paths without boot-compile bias.
+/// In PGO-instrumented builds (`feature = "pgo-generate"` or `--cfg larp_pgo_gen`),
+/// resets LLVM profile counters once startup pipeline warmup hold finishes
+/// (`LARP_PGO_RESET_AFTER_WARM=0` disables) so Stage 1 PGO captures pure gameplay
+/// hot paths without boot-compile bias.
+#[allow(unexpected_cfgs)]
 pub fn register_pgo_warm_reset() {
-    #[cfg(feature = "pgo-generate")]
+    #[cfg(any(feature = "pgo-generate", larp_pgo_gen))]
     {
-        if std::env::var("LARP_PGO_RESET_AFTER_WARM").as_deref() == Ok("0") {
+        if !larp_gpu::bench_ipc::pgo_reset_enabled() {
             return;
         }
         larp_gpu::pipeline::on_warm_hold_ended(|| {
-            unsafe extern "C" {
-                fn __llvm_profile_reset_counters();
-            }
-            // SAFETY: LLVM profile runtime function linked by `-C profile-generate`.
-            unsafe { __llvm_profile_reset_counters() };
-            tracing::info!("PGO counters reset after pipeline warmup hold");
+            let _ = larp_gpu::bench_ipc::reset_pgo_counters("warm_hold_ended");
         });
     }
 }

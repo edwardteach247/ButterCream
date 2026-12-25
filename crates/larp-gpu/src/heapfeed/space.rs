@@ -254,38 +254,87 @@ impl CachedSplit {
     }
 
     /// Copies a bulk region (FH1–FH3 or lasting world data) in `64 KiB` granules,
-    /// executing `_mm_mfence` after each granule and re-copying if a concurrent
-    /// `clwb` bumped the granule counter mid-copy.
-    pub(crate) fn whole_with(&self, at: usize, bytes: usize, mut copy: impl FnMut(usize, usize)) -> usize {
+    /// coalescing contiguous dirty spans into one batch per submission, executing
+    /// `_mm_mfence` after each batch, and retrying ONLY granules whose counter
+    /// bumped concurrently during `clwb`.
+    pub(crate) fn whole_batched_with(
+        &self,
+        at: usize,
+        bytes: usize,
+        mut copy_batch: impl FnMut(&[(usize, usize)]),
+    ) -> usize {
         let Some((off, n)) = self.inside(at, bytes) else {
             return 0;
         };
-        let mut copied_total = 0usize;
-        let mut from = off;
         let end = off + n;
+        let first_block = off / GRANULE as usize;
+        let last_block = (end - 1) / GRANULE as usize;
+        let mut pending: Vec<(usize, usize, usize)> =
+            Vec::with_capacity(last_block - first_block + 1);
+        let mut from = off;
         while from < end {
             let block_idx = from / GRANULE as usize;
-            let block = &self.pieces[block_idx];
             let to = ((block_idx + 1) * GRANULE as usize).min(end);
-            let span = to - from;
-            for _ in 0..WHOLE_MAX_RETRIES {
-                let before = block.load(Acquire);
-                copy(from, span);
-                copied_total = copied_total.saturating_add(span);
-                #[cfg(target_arch = "x86_64")]
-                // SAFETY: `_mm_mfence` is baseline on x86-64.
-                unsafe {
-                    std::arch::x86_64::_mm_mfence();
-                }
-                if block.load(Acquire) == before {
-                    break;
-                }
-                self.again.fetch_add(1, Relaxed);
-            }
+            pending.push((block_idx, from, to - from));
             from = to;
+        }
+        let mut copied_total = 0usize;
+        let mut befores = Vec::with_capacity(pending.len());
+        let mut coalesced: Vec<(usize, usize)> = Vec::with_capacity(16);
+        let mut next_pending = Vec::new();
+        for _ in 0..WHOLE_MAX_RETRIES {
+            if pending.is_empty() {
+                break;
+            }
+            befores.clear();
+            coalesced.clear();
+            for &(block_idx, g_off, g_len) in &pending {
+                befores.push(self.pieces[block_idx].load(Acquire));
+                copied_total = copied_total.saturating_add(g_len);
+                if let Some(last) = coalesced.last_mut()
+                    && last.0 + last.1 == g_off
+                {
+                    last.1 += g_len;
+                } else {
+                    coalesced.push((g_off, g_len));
+                }
+            }
+            copy_batch(&coalesced);
+            #[cfg(target_arch = "x86_64")]
+            // SAFETY: `_mm_mfence` is baseline on x86-64.
+            unsafe {
+                std::arch::x86_64::_mm_mfence();
+            }
+            next_pending.clear();
+            for (&item, &before) in pending.iter().zip(&befores) {
+                if self.pieces[item.0].load(Acquire) != before {
+                    self.again.fetch_add(1, Relaxed);
+                    next_pending.push(item);
+                }
+            }
+            std::mem::swap(&mut pending, &mut next_pending);
         }
         CONTIGUOUS_CLWB_BYTES.fetch_add(copied_total as u64, Relaxed);
         copied_total
+    }
+
+    /// Copies a bulk region (FH1–FH3 or lasting world data) in `64 KiB` granules,
+    /// executing `_mm_mfence` after each granule and re-copying if a concurrent
+    /// `clwb` bumped the granule counter mid-copy.
+    #[cfg(test)]
+    pub(crate) fn whole_with(&self, at: usize, bytes: usize, mut copy: impl FnMut(usize, usize)) -> usize {
+        self.whole_batched_with(at, bytes, |runs| {
+            for &(off, len) in runs {
+                let mut cur = off;
+                let end = off + len;
+                while cur < end {
+                    let block_end = ((cur / GRANULE as usize) + 1) * GRANULE as usize;
+                    let next = block_end.min(end);
+                    copy(cur, next - cur);
+                    cur = next;
+                }
+            }
+        })
     }
 
     pub(crate) fn retries(&self) -> u64 {
@@ -733,21 +782,96 @@ impl ContiguousWindow {
         }
     }
 
+    /// Copies a slice of `(off_in_cached, len)` spans in as few command-list
+    /// submissions and GPU fence waits as `staging_cap` allows (turning ~1,000
+    /// per-64-KiB synchronous round-trips into 1–2 batched transfers).
+    fn copy_cached_batch(&self, runs: &[(usize, usize)]) {
+        if runs.is_empty() {
+            return;
+        }
+        let Some(cached) = &self.cached else {
+            return;
+        };
+        let st = self.copy_state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cursor = 0usize;
+        let mut open = false;
+        let flush = |open: &mut bool, cursor: &mut usize| {
+            if !*open {
+                return;
+            }
+            // SAFETY: open recording command list on `st.allocator`.
+            unsafe {
+                if st.list.Close().is_ok() {
+                    let lists = [Some(st.list.cast::<ID3D12CommandList>().unwrap())];
+                    self.mapper_queue.ExecuteCommandLists(&lists);
+                    self.signal_and_wait();
+                }
+            }
+            *open = false;
+            *cursor = 0;
+        };
+        for &(base_off, total_len) in runs {
+            let mut at = 0usize;
+            while at < total_len {
+                let avail = st.staging_cap.saturating_sub(cursor);
+                if avail == 0 {
+                    flush(&mut open, &mut cursor);
+                    continue;
+                }
+                let step = (total_len - at).min(avail);
+                if !open {
+                    // SAFETY: previous batch completed via `signal_and_wait`.
+                    if unsafe { st.allocator.Reset().is_err() || st.list.Reset(&st.allocator, None).is_err() }
+                    {
+                        return;
+                    }
+                    open = true;
+                }
+                let src = (cached.own_start + base_off + at) as *const u8;
+                let dst_off = self.rebar_bytes + (base_off + at) as u64;
+                // SAFETY: `src` is inside cached host RAM split; `cursor + step <= staging_cap`.
+                unsafe {
+                    if step >= CACHE_LINE * 2 {
+                        stream_copy_wc(src, st.staging_ptr.add(cursor), step);
+                    } else {
+                        std::ptr::copy_nonoverlapping(src, st.staging_ptr.add(cursor), step);
+                    }
+                    st.list.CopyBufferRegion(
+                        &self.reserved,
+                        dst_off,
+                        &st.staging,
+                        cursor as u64,
+                        step as u64,
+                    );
+                }
+                cursor = (cursor + step).next_multiple_of(CACHE_LINE).min(st.staging_cap);
+                at += step;
+            }
+        }
+        flush(&mut open, &mut cursor);
+    }
+
     /// Copies a `clwb` or `draw92` write inside the cached split into `DEFAULT` tiles.
     pub(crate) fn clwb_copy(&self, addr: usize, bytes: usize) -> bool {
+        if !self.in_cached_split(addr, bytes) {
+            return false;
+        }
         let Some(cached) = &self.cached else {
             return false;
         };
         cached.written_back_with(addr, bytes, |off, n| self.copy_cached_span(off, n))
     }
 
-    /// Copies a bulk FH1–FH3 or lasting-data region with `_mm_mfence` dirty-granule
-    /// re-copy so concurrent `clwb` writes always win.
+    /// Copies a bulk FH1–FH3 or lasting-data region as coalesced batched transfers
+    /// with `_mm_mfence` dirty-granule re-copy so concurrent `clwb` writes always win.
     pub(crate) fn whole_copy(&self, addr: usize, bytes: usize) -> usize {
+        if !self.in_cached_split(addr, bytes) {
+            return 0;
+        }
         let Some(cached) = &self.cached else {
             return 0;
         };
-        cached.whole_with(addr, bytes, |off, n| self.copy_cached_span(off, n))
+        cached.whole_batched_with(addr, bytes, |runs| self.copy_cached_batch(runs))
     }
 
     /// Advances the 6-frame granule tracker, unmapping any released tiles to NULL
@@ -891,5 +1015,32 @@ mod tests {
         assert!(parse_opt_in(Some("1")));
         assert!(parse_opt_in(Some("TRUE")));
         assert!(parse_opt_in(Some("on")));
+    }
+
+    #[test]
+    fn whole_batched_coalesces_contiguous_granules_and_retries_only_dirty() {
+        const LEN: usize = 4 * GRANULE as usize;
+        let own = vec![0u8; LEN];
+        let base = own.as_ptr() as usize;
+        let split = CachedSplit::new(base, LEN);
+        let mut batches: Vec<Vec<(usize, usize)>> = Vec::new();
+        let copied = split.whole_batched_with(base, LEN, |runs| {
+            batches.push(runs.to_vec());
+            if batches.len() == 1 {
+                // Concurrent clwb touches only granule 2; only granule 2 should be re-sent.
+                let _ = split.written_back_with(base + 2 * GRANULE as usize + 8, 32, |_, _| {});
+            }
+        });
+        assert_eq!(batches.len(), 2);
+        assert_eq!(batches[0], vec![(0, LEN)], "initial pass coalesces all 4 granules into 1 span");
+        assert_eq!(
+            batches[1],
+            vec![(2 * GRANULE as usize, GRANULE as usize)],
+            "retry re-submits only bumped granule 2"
+        );
+        assert_eq!(split.retries(), 1);
+        assert_eq!(copied, LEN + GRANULE as usize);
+        assert!(split.inside(base + GRANULE as usize, 64).is_some());
+        assert!(split.inside(base - 16, 16).is_none());
     }
 }

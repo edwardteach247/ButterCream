@@ -637,6 +637,14 @@ fn on_frame_end_active(now_unix_ms: u64, world_frames: u64) {
         }
     }
 
+    // FN2-CPU.2: reset LLVM PGO counters once on the first gameplay `SteadyHold`
+    // (unless `LARP_PGO_RESET_AFTER_WARM=0`) so boot/menu/loading frames never
+    // skew gameplay weights. Zero overhead when `larp_pgo_gen` is not set.
+    #[cfg(larp_pgo_gen)]
+    if maybe_reset_pgo_on_steady_hold(&PGO_STEADY_RESET_DONE, phase, pgo_reset_enabled()) {
+        reset_pgo_counters("steady_hold");
+    }
+
     // Automated F11 profiler trigger for `LARP_BENCH_PROFILE_SCENE=<scene_id|*>`.
     let mut toggle_profile = false;
     if let Some(target) = rec.profile_scene.as_deref() {
@@ -665,7 +673,6 @@ fn on_frame_end_active(now_unix_ms: u64, world_frames: u64) {
             crate::hitch::flush_csv_now();
             std::thread::spawn(|| {
                 std::thread::sleep(std::time::Duration::from_millis(600));
-                #[allow(unexpected_cfgs)]
                 #[cfg(larp_pgo_gen)]
                 {
                     unsafe extern "C" {
@@ -676,6 +683,9 @@ fn on_frame_end_active(now_unix_ms: u64, world_frames: u64) {
                     // CRT `atexit()`, so flush PGO counters explicitly first.
                     let rc = unsafe { __llvm_profile_write_file() };
                     tracing::info!(rc, "bench_ipc: flushed LLVM PGO counters before exit");
+                    if rc == 0 {
+                        let _ = reset_pgo_counters("post_flush");
+                    }
                 }
                 // R2-4 P0 #1: seal active ID3D12PipelineLibrary1 shard + drain blob writer,
                 // drain async screenshot jobs (including burst PNG aliases), and restore
@@ -687,6 +697,58 @@ fn on_frame_end_active(now_unix_ms: u64, world_frames: u64) {
                 std::process::exit(0);
             });
         }
+    }
+}
+
+#[cfg(larp_pgo_gen)]
+static PGO_STEADY_RESET_DONE: AtomicBool = AtomicBool::new(false);
+
+/// Returns `true` unless `LARP_PGO_RESET_AFTER_WARM=0` disables PGO counter resets.
+pub fn pgo_reset_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("LARP_PGO_RESET_AFTER_WARM").as_deref() != Ok("0"))
+}
+
+/// Resets LLVM PGO counters via `__llvm_profile_reset_counters()` when built with
+/// `--cfg larp_pgo_gen` (`scripts/build-pgo.ps1` passes it alongside `-F larp-hle/pgo-generate`);
+/// zero-cost no-op otherwise.
+pub fn reset_pgo_counters(reason: &'static str) -> bool {
+    #[cfg(larp_pgo_gen)]
+    {
+        unsafe extern "C" {
+            fn __llvm_profile_reset_counters();
+        }
+        // SAFETY: LLVM profile runtime function linked by `-C profile-generate`.
+        unsafe { __llvm_profile_reset_counters() };
+        tracing::info!(reason, "pgo: reset LLVM profile counters");
+        true
+    }
+    #[cfg(not(larp_pgo_gen))]
+    {
+        let _ = reason;
+        false
+    }
+}
+
+#[allow(dead_code)]
+fn maybe_reset_pgo_on_steady_hold(once_flag: &AtomicBool, phase: BenchPhase, enabled: bool) -> bool {
+    enabled && phase == BenchPhase::SteadyHold && !once_flag.swap(true, Ordering::AcqRel)
+}
+
+#[cfg(test)]
+mod pgo_reset_tests {
+    use super::*;
+
+    #[test]
+    fn steady_hold_reset_fires_once_when_enabled() {
+        let done = AtomicBool::new(false);
+        assert!(!maybe_reset_pgo_on_steady_hold(&done, BenchPhase::WaitingForWorld, true));
+        assert!(!maybe_reset_pgo_on_steady_hold(&done, BenchPhase::Settle, true));
+        assert!(!maybe_reset_pgo_on_steady_hold(&done, BenchPhase::SteadyHold, false));
+        assert!(maybe_reset_pgo_on_steady_hold(&done, BenchPhase::SteadyHold, true));
+        assert!(!maybe_reset_pgo_on_steady_hold(&done, BenchPhase::SteadyHold, true));
+        assert!(!maybe_reset_pgo_on_steady_hold(&done, BenchPhase::CameraPan, true));
+        assert!(!maybe_reset_pgo_on_steady_hold(&done, BenchPhase::SteadyHold, true));
     }
 }
 

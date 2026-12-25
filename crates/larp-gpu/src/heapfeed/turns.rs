@@ -22,6 +22,16 @@ use std::time::{Duration, Instant};
 /// Cached-RAM frame heaps are indices 1..=3 of the engine's 6 frame heaps.
 pub(crate) const FIRST_HEAP: usize = 1;
 pub(crate) const HEAP_COUNT: usize = 3;
+/// Maximum queued frame snapshots before pruning stale entries.
+pub(crate) const MAX_PENDING_FRAMES: usize = 8;
+/// Short spin before parking in [`Turns::turned`] on a colliding in-flight copy.
+const SPIN_WAIT_LIMIT: Duration = Duration::from_micros(50);
+/// Condvar wakeup granularity in [`Turns::turned`] (replaces 100 ms stall sleep).
+const WAIT_SLICE: Duration = Duration::from_millis(1);
+/// Hard safety ceiling preventing a stalled worker from freezing `frameheap_flip`.
+const MAX_TURN_WAIT: Duration = Duration::from_millis(50);
+/// Stage 0 periodic log cadence (snapshots).
+const STAGE0_LOG_EVERY: u64 = 300;
 
 /// `(base_addr, bottom_used_bytes)` snapshot of FH1–FH3.
 pub(crate) type Heaps = [(usize, usize); HEAP_COUNT];
@@ -77,6 +87,8 @@ pub(crate) struct Turns {
     late: AtomicU64,
     held: AtomicU64,
     holding_ns: AtomicU64,
+    dropped: AtomicU64,
+    stalled: AtomicU64,
 }
 
 impl Turns {
@@ -93,11 +105,59 @@ impl Turns {
             late: AtomicU64::new(0),
             held: AtomicU64::new(0),
             holding_ns: AtomicU64::new(0),
+            dropped: AtomicU64::new(0),
+            stalled: AtomicU64::new(0),
         }
     }
 
     fn lock(&self) -> MutexGuard<'_, VecDeque<FrameSnapshot>> {
         self.frames.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn prune_and_push(&self, frames: &mut VecDeque<FrameSnapshot>, count: u64, heaps: Heaps) -> u64 {
+        while frames.front().is_some_and(|f| f.over) {
+            frames.pop_front();
+        }
+        while frames.len() >= MAX_PENDING_FRAMES {
+            if let Some(idx) = frames.iter().position(|f| f.over) {
+                frames.remove(idx);
+            } else if let Some(idx) = frames.iter().position(|f| !f.taken) {
+                frames.remove(idx);
+                self.dropped.fetch_add(1, Relaxed);
+            } else {
+                break;
+            }
+        }
+        frames.push_back(FrameSnapshot {
+            count,
+            heaps,
+            since: Instant::now(),
+            taken: false,
+            over: false,
+        });
+        let total = self.snapshots.fetch_add(1, Relaxed) + 1;
+        total
+    }
+
+    fn maybe_log_stage0(&self, total_snapshots: u64) {
+        if total_snapshots != 0 && total_snapshots % STAGE0_LOG_EVERY == 0 {
+            let (snaps, went, late, held) = self.snapshot_counts();
+            let wait_us = self.holding_ns.swap(0, Relaxed) / 1000;
+            let pending = self.pending_len();
+            let dropped = self.dropped.load(Relaxed);
+            let stalled = self.stalled.load(Relaxed);
+            tracing::info!(
+                turns_snapshots = snaps,
+                turns_went = went,
+                turns_late = late,
+                turns_held = held,
+                turns_wait_us = wait_us,
+                turns_pending = pending,
+                turns_dropped = dropped,
+                turns_stalled = stalled,
+                "turns stage0"
+            );
+        }
     }
 
     /// Reads `(base, bottom_bytes)` of FH1–FH3. Reads `bytes` before `base`
@@ -141,14 +201,10 @@ impl Turns {
         };
         // SAFETY: caller contract.
         let heaps = unsafe { self.read_now() };
-        frames.push_back(FrameSnapshot {
-            count,
-            heaps,
-            since: Instant::now(),
-            taken: false,
-            over: false,
-        });
-        self.snapshots.fetch_add(1, Relaxed) + 1
+        let total = self.prune_and_push(&mut frames, count, heaps);
+        drop(frames);
+        self.maybe_log_stage0(total);
+        total
     }
 
     /// Called at `+0x30_2810` (`counts`): atomically increments the title's
@@ -167,14 +223,10 @@ impl Turns {
         };
         // SAFETY: caller contract.
         let heaps = unsafe { self.read_now() };
-        frames.push_back(FrameSnapshot {
-            count,
-            heaps,
-            since: Instant::now(),
-            taken: false,
-            over: false,
-        });
-        self.snapshots.fetch_add(1, Relaxed) + 1
+        let total = self.prune_and_push(&mut frames, count, heaps);
+        drop(frames);
+        self.maybe_log_stage0(total);
+        total
     }
 
     /// Called in `+0x267_8250` (`frame_done`): drains the oldest un-taken frame
@@ -184,12 +236,12 @@ impl Turns {
     /// `self.layout` describes the mapped title image.
     pub(crate) unsafe fn job(&self, sink: &impl CardSink) -> bool {
         // SAFETY: caller contract.
-        unsafe { self.drain_next(sink) }
+        unsafe { self.drain_specific(sink, None) }
     }
 
     /// # Safety
     /// `self.layout` describes the mapped title image.
-    unsafe fn drain_next(&self, sink: &impl CardSink) -> bool {
+    unsafe fn drain_specific(&self, sink: &impl CardSink, target_count: Option<u64>) -> bool {
         // SAFETY: caller contract; `[base, len]` at `lasting_rva` is initialized once.
         let (now, lasting) = unsafe {
             let now = self.read_now();
@@ -198,7 +250,11 @@ impl Turns {
         };
         let (count, heaps, since) = {
             let mut frames = self.lock();
-            let Some(frame) = frames.iter_mut().find(|f| !f.taken) else {
+            let frame = match target_count {
+                Some(want) => frames.iter_mut().find(|f| f.count == want && !f.taken),
+                None => frames.iter_mut().find(|f| !f.taken),
+            };
+            let Some(frame) = frame else {
                 return false;
             };
             frame.taken = true;
@@ -264,20 +320,44 @@ impl Turns {
         };
         let mut wait_start: Option<Instant> = None;
         loop {
-            let frames = self.lock();
+            let mut frames = self.lock();
+            while frames.front().is_some_and(|f| f.over) {
+                frames.pop_front();
+            }
             if !frames.iter().any(collides) {
                 break;
             }
-            wait_start.get_or_insert_with(Instant::now);
-            if frames.iter().any(|f| !f.taken) {
+            let started = *wait_start.get_or_insert_with(Instant::now);
+            // Catch up inline on the specific colliding un-taken snapshot so we
+            // never block waiting for a worker or waste time on non-colliding entries.
+            if let Some(target) = frames.iter().find(|f| collides(f) && !f.taken).map(|f| f.count) {
                 drop(frames);
                 // SAFETY: caller contract.
-                unsafe { self.drain_next(sink) };
+                unsafe { self.drain_specific(sink, Some(target)) };
+                continue;
+            }
+            let elapsed = started.elapsed();
+            if elapsed >= MAX_TURN_WAIT {
+                let stalled = self.stalled.fetch_add(1, Relaxed) + 1;
+                drop(frames);
+                if stalled <= 8 || stalled.is_power_of_two() {
+                    tracing::warn!(
+                        turns_stalled = stalled,
+                        wait_ms = elapsed.as_millis() as u64,
+                        "turns: bounded wait exceeded for in-flight snapshot; resuming flip"
+                    );
+                }
+                break;
+            }
+            if elapsed < SPIN_WAIT_LIMIT {
+                drop(frames);
+                for _ in 0..16 {
+                    std::hint::spin_loop();
+                }
             } else {
-                // Guard against a stalled worker thread by re-checking periodically.
                 let _ = self
                     .ended
-                    .wait_timeout(frames, Duration::from_millis(100))
+                    .wait_timeout(frames, WAIT_SLICE)
                     .unwrap_or_else(|e| e.into_inner());
             }
         }
@@ -470,6 +550,58 @@ mod tests {
                 assert!(t1.join().unwrap());
             });
             assert_eq!(seen.take_told(), vec![2]);
+        }
+    }
+
+    #[test]
+    fn queue_cap_prunes_stale_entries_and_exposes_stats() {
+        let mut e = FakeEngine::new();
+        // SAFETY: `FakeEngine::mem` stays alive for the test.
+        unsafe {
+            for i in 0..(MAX_PENDING_FRAMES + 5) {
+                e.fill((i + 1) as u64 * 16);
+                e.turns.counts();
+            }
+        }
+        assert_eq!(e.turns.pending_len(), MAX_PENDING_FRAMES);
+        assert_eq!(e.turns.dropped.load(Relaxed), 5);
+        let (snaps, went, late, held) = e.turns.snapshot_counts();
+        assert_eq!((snaps, went, late, held), ((MAX_PENDING_FRAMES + 5) as u64, 0, 0, 0));
+    }
+
+    #[test]
+    fn turned_drains_colliding_untaken_snapshot_and_bounds_stalled_worker() {
+        let mut e = FakeEngine::new();
+        let seen = Seen::default();
+        // SAFETY: `FakeEngine::mem` stays alive for the test.
+        unsafe {
+            // Frame 1 on turn 0 (taken in-flight simulated below), frame 2 on turn 1,
+            // flip back to turn 1 so frame 2 collides while frame 1 does not.
+            e.fill(10);
+            e.turns.counts();
+            e.turn(1);
+            e.fill(20);
+            e.turns.counts();
+            {
+                let mut frames = e.turns.lock();
+                frames[0].taken = true;
+            }
+            // Frame 2 is colliding and !taken -> drained inline immediately without waiting on frame 1.
+            e.turns.turned(&seen);
+            assert_eq!(seen.take_copied(), expected(1, 20));
+            assert_eq!(seen.take_told(), Vec::<u64>::new(), "frame 2 waits behind taken frame 1");
+
+            // Now collide with permanently stalled taken frame 1 -> exits cleanly at MAX_TURN_WAIT.
+            e.turn(0);
+            let started = Instant::now();
+            e.turns.turned(&seen);
+            assert!(
+                started.elapsed() < Duration::from_millis(95),
+                "stalled worker must not hit 100ms timeout stall, took {:?}",
+                started.elapsed()
+            );
+            assert_eq!(e.turns.stalled.load(Relaxed), 1);
+            assert!(e.turns.held.load(Relaxed) >= 1);
         }
     }
 }

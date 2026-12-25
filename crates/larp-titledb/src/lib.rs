@@ -143,6 +143,10 @@ pub enum SymbolId {
     // FN2-GFX.1: Baphomet Patch (`09-darner` `9fb71388`) loose segment list split & unawaited label word.
     ListSplits,
     LabelWord,
+    // FN2-CPU.1: `121-cointosser` `jobs.rs` worker pool spin-look call sites (`>= 12 LP` only).
+    JobPoolAsks,
+    JobPoolSleeps,
+    JobPoolWakes,
 }
 
 /// Declarative symbol descriptor stored in a [`TitleDb`].
@@ -532,7 +536,41 @@ pub const RETAIL_1_0_2_1_SYMBOLS: &[SymbolEntry] = &[
         ],
         subsystem: Subsystem::Graphics,
     },
+    // FN2-CPU.1: `121-cointosser` `jobs.rs` worker pool spin-look (`>= 12 LP` only),
+    // verified byte-for-byte against retail 1.0.2.1 `game_scarlett_master.exe`.
+    SymbolEntry {
+        id: SymbolId::JobPoolAsks,
+        name: "job_pool_asks",
+        rva: 0x0221_C25C,
+        prologue_mask: exact_bytes![0xE8, 0x8F, 0x17, 0xB8, 0x02],
+        subsystem: Subsystem::Scheduler,
+    },
+    SymbolEntry {
+        id: SymbolId::JobPoolSleeps,
+        name: "job_pool_sleeps",
+        rva: 0x0221_C3BD,
+        prologue_mask: exact_bytes![0xE8, 0x0E, 0xC1, 0xF5, 0xFD],
+        subsystem: Subsystem::Scheduler,
+    },
+    SymbolEntry {
+        id: SymbolId::JobPoolWakes,
+        name: "job_pool_wakes",
+        rva: 0x04DA_42B1,
+        prologue_mask: exact_bytes![0xE8, 0x7A, 0x16, 0x26, 0xFB],
+        subsystem: Subsystem::Scheduler,
+    },
 ];
+
+/// Data RVAs, call targets, and verified structure sizes for `FN2-CPU.1`
+/// (`121-cointosser` `jobs.rs` retail `1.0.2.1` worker pool spin-look).
+pub mod fn2_cpu1 {
+    pub const JOB_POOLS_RVA: usize = 0x071B_FD00;
+    pub const JOB_POOL_SIZE: usize = 0x40;
+    pub const JOB_QUEUE_SIZE: usize = 0x6008;
+    pub const JOB_POOL_ASKS_TARGET_RVA: usize = 0x04D9_D9F0;
+    pub const JOB_POOL_SLEEPS_TARGET_RVA: usize = 0x0017_84D0;
+    pub const JOB_POOL_WAKES_TARGET_RVA: usize = 0x0000_5930;
+}
 
 /// Data RVAs and verified structure offsets for `FN2-P0.7` retail `1.0.2.1` guards.
 pub mod fn2_p07 {
@@ -1329,5 +1367,45 @@ mod tests {
             db.verify_prologue_slice(&label_bytes, split, None),
             Err(TitleDbError::PrologueMismatch { name: "list_splits", offset: 6, .. })
         ));
+    }
+
+    #[test]
+    fn fn2_cpu1_job_pool_symbols_and_prologues_verified() {
+        let db = TitleDb::retail_1_0_2_1();
+        let cases: &[(SymbolId, u32, [u8; 5], usize)] = &[
+            (
+                SymbolId::JobPoolAsks,
+                0x0221_C25C,
+                [0xE8, 0x8F, 0x17, 0xB8, 0x02],
+                fn2_cpu1::JOB_POOL_ASKS_TARGET_RVA,
+            ),
+            (
+                SymbolId::JobPoolSleeps,
+                0x0221_C3BD,
+                [0xE8, 0x0E, 0xC1, 0xF5, 0xFD],
+                fn2_cpu1::JOB_POOL_SLEEPS_TARGET_RVA,
+            ),
+            (
+                SymbolId::JobPoolWakes,
+                0x04DA_42B1,
+                [0xE8, 0x7A, 0x16, 0x26, 0xFB],
+                fn2_cpu1::JOB_POOL_WAKES_TARGET_RVA,
+            ),
+        ];
+        for &(id, rva, bytes, target) in cases {
+            let entry = db.get(id).expect("job pool symbol registered");
+            assert_eq!(entry.rva, rva);
+            assert_eq!(entry.subsystem, Subsystem::Scheduler);
+            assert_eq!(db.find_by_rva(rva).unwrap().id, id);
+            assert_eq!(
+                db.verify_prologue_slice(&bytes, entry, None).unwrap().bytes_checked,
+                5
+            );
+            let disp = i32::from_le_bytes(bytes[1..].try_into().unwrap());
+            assert_eq!((rva as usize + 5).wrapping_add_signed(disp as isize), target);
+        }
+        assert_eq!(fn2_cpu1::JOB_POOLS_RVA, 0x071B_FD00);
+        assert_eq!(fn2_cpu1::JOB_POOL_SIZE, 0x40);
+        assert_eq!(fn2_cpu1::JOB_QUEUE_SIZE, 0x6008);
     }
 }
