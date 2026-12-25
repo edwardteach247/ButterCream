@@ -140,8 +140,288 @@ static STATS_FB_OTHER: AtomicU64 = AtomicU64::new(0);
 static STATS_POD_TEX_LEGALIZED: AtomicU64 = AtomicU64::new(0);
 static STATS_BAPHOMET_LOOSE_SPLITS: AtomicU64 = AtomicU64::new(0);
 static STATS_BAPHOMET_INLINE_LABELS: AtomicU64 = AtomicU64::new(0);
+static STATS_BAPHOMET_SUPPRESSED_SPLITS: AtomicU64 = AtomicU64::new(0);
+static STATS_BAPHOMET_LOOSE_MERGED: AtomicU64 = AtomicU64::new(0);
+static STATS_SPLITS_RAW_WRITE: AtomicU64 = AtomicU64::new(0);
+static STATS_SPLITS_JOB: AtomicU64 = AtomicU64::new(0);
+static STATS_SPLITS_RT: AtomicU64 = AtomicU64::new(0);
+static STATS_CROSS_LIST_BARRIERS: AtomicU64 = AtomicU64::new(0);
 static STATS_HOST_BAR_FAIL_LOGGED: AtomicU8 = AtomicU8::new(0);
 static BAPHOMET_COALESCE_CACHE: AtomicU8 = AtomicU8::new(0);
+static CROSS_LIST_BARRIER_CACHE: AtomicU8 = AtomicU8::new(0);
+
+const BAPH_BIT_UNAWAITED_LABEL: u8 = 1 << 0;
+const BAPH_BIT_LOOSE_SPLIT: u8 = 1 << 1;
+
+static BAPHOMET_LIST_SHARDS: [Mutex<Option<FastMap<u64, u8>>>; POD_LIST_SHARD_COUNT] =
+    [const { Mutex::new(None) }; POD_LIST_SHARD_COUNT];
+static BAPHOMET_SHARD_COUNTS: [AtomicUsize; POD_LIST_SHARD_COUNT] =
+    [const { AtomicUsize::new(0) }; POD_LIST_SHARD_COUNT];
+
+#[inline]
+fn baphomet_flags_insert(list_id: u64, bits: u8) {
+    if bits == 0 {
+        return;
+    }
+    let idx = pod_shard_idx(list_id);
+    let mut guard = BAPHOMET_LIST_SHARDS[idx].lock().unwrap_or_else(|e| e.into_inner());
+    let map = guard.get_or_insert_with(FastMap::default);
+    let entry = map.entry(list_id).or_insert(0);
+    *entry |= bits;
+    BAPHOMET_SHARD_COUNTS[idx].store(map.len(), Ordering::Release);
+}
+
+#[inline]
+fn baphomet_flags_get(list_id: u64) -> u8 {
+    let idx = pod_shard_idx(list_id);
+    if BAPHOMET_SHARD_COUNTS[idx].load(Ordering::Acquire) == 0 {
+        return 0;
+    }
+    let guard = BAPHOMET_LIST_SHARDS[idx].lock().unwrap_or_else(|e| e.into_inner());
+    guard.as_ref().and_then(|m| m.get(&list_id).copied()).unwrap_or(0)
+}
+
+#[inline]
+fn baphomet_flags_remove(list_id: u64) {
+    let idx = pod_shard_idx(list_id);
+    if BAPHOMET_SHARD_COUNTS[idx].load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let mut guard = BAPHOMET_LIST_SHARDS[idx].lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(map) = guard.as_mut()
+        && map.remove(&list_id).is_some()
+    {
+        BAPHOMET_SHARD_COUNTS[idx].store(map.len(), Ordering::Release);
+    }
+}
+
+#[inline(always)]
+pub(crate) fn is_list_baphomet_unawaited(list_id: u64) -> bool {
+    (baphomet_flags_get(list_id) & BAPH_BIT_UNAWAITED_LABEL) != 0
+}
+
+#[inline(always)]
+pub(crate) fn is_list_baphomet_loose(list_id: u64) -> bool {
+    (baphomet_flags_get(list_id) & BAPH_BIT_LOOSE_SPLIT) != 0
+}
+
+#[inline(always)]
+pub(crate) fn record_split_kind(baphomet_suppressed: bool, has_job: bool, has_rt: bool) {
+    STATS_SPLITS_RAW_WRITE.fetch_add(1, Ordering::Relaxed);
+    if baphomet_suppressed {
+        STATS_BAPHOMET_SUPPRESSED_SPLITS.fetch_add(1, Ordering::Relaxed);
+    }
+    if has_job {
+        STATS_SPLITS_JOB.fetch_add(1, Ordering::Relaxed);
+    }
+    if has_rt {
+        STATS_SPLITS_RT.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[inline(always)]
+pub(crate) fn record_baphomet_loose_merged(count: u64) {
+    if count > 0 {
+        STATS_BAPHOMET_LOOSE_MERGED.fetch_add(count, Ordering::Relaxed);
+    }
+}
+
+#[inline(always)]
+pub(crate) fn record_cross_list_barrier() {
+    STATS_CROSS_LIST_BARRIERS.fetch_add(1, Ordering::Relaxed);
+}
+
+fn parse_cross_list_barrier_flag(raw: Option<&str>, is_amd: bool) -> bool {
+    match raw.map(str::trim) {
+        Some(v)
+            if v == "1"
+                || v.eq_ignore_ascii_case("on")
+                || v.eq_ignore_ascii_case("true")
+                || v.eq_ignore_ascii_case("yes") =>
+        {
+            true
+        }
+        Some(v)
+            if v == "0"
+                || v.eq_ignore_ascii_case("off")
+                || v.eq_ignore_ascii_case("false")
+                || v.eq_ignore_ascii_case("no") =>
+        {
+            false
+        }
+        _ => is_amd,
+    }
+}
+
+/// Controls Enhanced Global Barrier insertion between coalesced logical lists
+/// that wrote GPU memory (`LARP_POD_CROSS_LIST_BARRIER=auto|0|1`; `auto` = ON on AMD).
+#[inline(always)]
+pub(crate) fn cross_list_barrier_enabled() -> bool {
+    match CROSS_LIST_BARRIER_CACHE.load(Ordering::Relaxed) {
+        2 => true,
+        1 => false,
+        _ => init_cross_list_barrier_enabled(),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn init_cross_list_barrier_enabled() -> bool {
+    let is_amd = crate::vendor::vendor() == crate::vendor::AMD;
+    let on = parse_cross_list_barrier_flag(
+        std::env::var("LARP_POD_CROSS_LIST_BARRIER").ok().as_deref(),
+        is_amd,
+    );
+    CROSS_LIST_BARRIER_CACHE.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+    tracing::info!(
+        on,
+        is_amd,
+        "frame_compiler: cross-list coalescing Enhanced Global Barrier (LARP_POD_CROSS_LIST_BARRIER)"
+    );
+    on
+}
+
+// ---------------------------------------------------------------------------
+// Per-Caller Stage 0 Attribution for `PodFallbackReason::Other`
+// ---------------------------------------------------------------------------
+
+const FB_OTHER_SITE_CAP: usize = 32;
+
+struct FbOtherSite {
+    ready: AtomicU8, // 0 = empty, 1 = initializing, 2 = published
+    file_ptr: AtomicUsize,
+    file_len: AtomicUsize,
+    line: std::sync::atomic::AtomicU32,
+    count: AtomicU64,
+}
+
+impl FbOtherSite {
+    const fn empty() -> Self {
+        Self {
+            ready: AtomicU8::new(0),
+            file_ptr: AtomicUsize::new(0),
+            file_len: AtomicUsize::new(0),
+            line: std::sync::atomic::AtomicU32::new(0),
+            count: AtomicU64::new(0),
+        }
+    }
+}
+
+static FB_OTHER_SITES: [FbOtherSite; FB_OTHER_SITE_CAP] =
+    [const { FbOtherSite::empty() }; FB_OTHER_SITE_CAP];
+static FB_OTHER_OVERFLOW: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    static PENDING_FB_CALLER: std::cell::Cell<Option<(&'static str, u32)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// RAII guard recording the outer `#[track_caller]` location across
+/// `HostList::materialize_pod_prefix` -> `cmd_sink` -> `frame_compiler`.
+pub(crate) struct PendingFbCallerGuard {
+    prev: Option<(&'static str, u32)>,
+}
+
+impl PendingFbCallerGuard {
+    #[inline(always)]
+    pub(crate) fn enter(file: &'static str, line: u32) -> Self {
+        let prev = PENDING_FB_CALLER
+            .try_with(|c| c.replace(Some((file, line))))
+            .ok()
+            .flatten();
+        Self { prev }
+    }
+}
+
+impl Drop for PendingFbCallerGuard {
+    #[inline(always)]
+    fn drop(&mut self) {
+        let prev = self.prev;
+        let _ = PENDING_FB_CALLER.try_with(|c| c.set(prev));
+    }
+}
+
+fn record_fb_other_site(file: &'static str, line: u32) {
+    let ptr = file.as_ptr() as usize;
+    let len = file.len();
+    let bytes = file.as_bytes();
+    for slot in &FB_OTHER_SITES {
+        let state = slot.ready.load(Ordering::Acquire);
+        if state == 2 && slot.line.load(Ordering::Relaxed) == line {
+            let s_ptr = slot.file_ptr.load(Ordering::Relaxed);
+            let s_len = slot.file_len.load(Ordering::Relaxed);
+            let same_file = (s_ptr == ptr && s_len == len)
+                || (s_len == len
+                    && s_ptr != 0
+                    && unsafe { std::slice::from_raw_parts(s_ptr as *const u8, s_len) } == bytes);
+            if same_file {
+                slot.count.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+        }
+        if state == 0
+            && slot
+                .ready
+                .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            slot.file_ptr.store(ptr, Ordering::Relaxed);
+            slot.file_len.store(len, Ordering::Relaxed);
+            slot.line.store(line, Ordering::Relaxed);
+            slot.count.store(1, Ordering::Relaxed);
+            slot.ready.store(2, Ordering::Release);
+            return;
+        }
+    }
+    FB_OTHER_OVERFLOW.fetch_add(1, Ordering::Relaxed);
+}
+
+fn format_fb_other_top() -> String {
+    let mut entries: Vec<(&str, u32, u64)> = Vec::new();
+    for slot in &FB_OTHER_SITES {
+        if slot.ready.load(Ordering::Acquire) != 2 {
+            continue;
+        }
+        let ptr = slot.file_ptr.load(Ordering::Relaxed) as *const u8;
+        let len = slot.file_len.load(Ordering::Relaxed);
+        let line = slot.line.load(Ordering::Relaxed);
+        let count = slot.count.load(Ordering::Relaxed);
+        if ptr.is_null() || len == 0 || count == 0 {
+            continue;
+        }
+        // SAFETY: `file_ptr`/`file_len` were published with `Release` from `&'static str`.
+        let full = unsafe {
+            let bytes = std::slice::from_raw_parts(ptr, len);
+            std::str::from_utf8_unchecked(bytes)
+        };
+        let base = full
+            .rsplit(['\\', '/'])
+            .next()
+            .unwrap_or(full);
+        entries.push((base, line, count));
+    }
+    entries.sort_unstable_by(|a, b| b.2.cmp(&a.2));
+    let mut out = String::new();
+    for (i, (base, line, count)) in entries.into_iter().take(6).enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{base}:{line}={count}");
+    }
+    let ov = FB_OTHER_OVERFLOW.load(Ordering::Relaxed);
+    if ov > 0 {
+        if !out.is_empty() {
+            out.push(',');
+        }
+        use std::fmt::Write;
+        let _ = write!(&mut out, "overflow={ov}");
+    }
+    if out.is_empty() {
+        out.push_str("none");
+    }
+    out
+}
 
 thread_local! {
     static BAPHOMET_TLS: std::cell::Cell<(bool, bool)> = const { std::cell::Cell::new((false, false)) };
@@ -306,6 +586,7 @@ pub(crate) enum PodFallbackReason {
     Other,
 }
 
+#[track_caller]
 #[inline(always)]
 fn bump_fallback_reason(reason: PodFallbackReason) {
     match reason {
@@ -316,7 +597,18 @@ fn bump_fallback_reason(reason: PodFallbackReason) {
         PodFallbackReason::CopyClear => STATS_FB_COPY_CLEAR.fetch_add(1, Ordering::Relaxed),
         PodFallbackReason::Indirect => STATS_FB_INDIRECT.fetch_add(1, Ordering::Relaxed),
         PodFallbackReason::State => STATS_FB_STATE.fetch_add(1, Ordering::Relaxed),
-        PodFallbackReason::Other => STATS_FB_OTHER.fetch_add(1, Ordering::Relaxed),
+        PodFallbackReason::Other => {
+            let (file, line) = PENDING_FB_CALLER
+                .try_with(|c| c.get())
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| {
+                    let loc = std::panic::Location::caller();
+                    (loc.file(), loc.line())
+                });
+            record_fb_other_site(file, line);
+            STATS_FB_OTHER.fetch_add(1, Ordering::Relaxed)
+        }
     };
 }
 
@@ -473,12 +765,12 @@ pub(crate) const ROOT_STAGE_CMP: u32 = 1;
 const LIST_POD_CHUNK_BYTES: usize = 8 << 10;
 const POD_LIST_SHARD_COUNT: usize = 64;
 
-/// Deterministic zero-padding key deduplicating `(ID3D12Resource*, RTV/DSV desc)`.
+/// Deterministic zero-padding key deduplicating `(ID3D12Resource*, RTV/DSV/UAV desc)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct ViewSnapshotKey {
     pub(crate) raw_res: usize,
     pub(crate) has_desc: bool,
-    pub(crate) desc_words: [u32; 6],
+    pub(crate) desc_words: [u32; 8],
 }
 
 pub(crate) fn rtv_snapshot_key(
@@ -487,9 +779,9 @@ pub(crate) fn rtv_snapshot_key(
 ) -> ViewSnapshotKey {
     let raw_res = res.map_or(0, |r| r.as_raw() as usize);
     let Some(d) = desc else {
-        return ViewSnapshotKey { raw_res, has_desc: false, desc_words: [0; 6] };
+        return ViewSnapshotKey { raw_res, has_desc: false, desc_words: [0; 8] };
     };
-    let mut w = [d.Format.0 as u32, d.ViewDimension.0 as u32, 0, 0, 0, 0];
+    let mut w = [d.Format.0 as u32, d.ViewDimension.0 as u32, 0, 0, 0, 0, 0, 0];
     // SAFETY: read strictly the active union variant identified by `ViewDimension`.
     unsafe {
         match d.ViewDimension {
@@ -540,9 +832,9 @@ pub(crate) fn dsv_snapshot_key(
 ) -> ViewSnapshotKey {
     let raw_res = res.as_raw() as usize;
     let Some(d) = desc else {
-        return ViewSnapshotKey { raw_res, has_desc: false, desc_words: [0; 6] };
+        return ViewSnapshotKey { raw_res, has_desc: false, desc_words: [0; 8] };
     };
-    let mut w = [d.Format.0 as u32, d.ViewDimension.0 as u32, d.Flags.0 as u32, 0, 0, 0];
+    let mut w = [d.Format.0 as u32, d.ViewDimension.0 as u32, d.Flags.0 as u32, 0, 0, 0, 0, 0];
     // SAFETY: read strictly the active union variant identified by `ViewDimension`.
     unsafe {
         match d.ViewDimension {
@@ -581,9 +873,9 @@ pub(crate) fn uav_snapshot_key(
 ) -> ViewSnapshotKey {
     let raw_res = res.as_raw() as usize;
     let Some(d) = desc else {
-        return ViewSnapshotKey { raw_res, has_desc: false, desc_words: [0; 6] };
+        return ViewSnapshotKey { raw_res, has_desc: false, desc_words: [0; 8] };
     };
-    let mut w = [d.Format.0 as u32, d.ViewDimension.0 as u32, 0, 0, 0, 0];
+    let mut w = [d.Format.0 as u32, d.ViewDimension.0 as u32, 0, 0, 0, 0, 0, 0];
     // SAFETY: read strictly the active union variant identified by `ViewDimension`.
     unsafe {
         match d.ViewDimension {
@@ -592,6 +884,8 @@ pub(crate) fn uav_snapshot_key(
                 w[3] = (d.Anonymous.Buffer.FirstElement >> 32) as u32;
                 w[4] = d.Anonymous.Buffer.NumElements;
                 w[5] = d.Anonymous.Buffer.StructureByteStride;
+                w[6] = d.Anonymous.Buffer.CounterOffsetInBytes as u32;
+                w[7] = d.Anonymous.Buffer.Flags.0 as u32;
             }
             D3D12_UAV_DIMENSION_TEXTURE1D => {
                 w[2] = d.Anonymous.Texture1D.MipSlice;
@@ -867,6 +1161,7 @@ impl PodListCapture {
         idx
     }
 
+    #[track_caller]
     #[inline]
     fn mark_fallback(&mut self, reason: PodFallbackReason) {
         if !self.fallback {
@@ -1150,12 +1445,14 @@ fn with_active_capture_and_scratch(
 
 /// Marks `list_id` fail-closed so `Host::submit` keeps its original native
 /// `ID3D12CommandList` verbatim (100% visual correctness on unsupported ops).
+#[track_caller]
 #[inline(always)]
 pub(crate) fn mark_pod_fallback(list_id: u64) {
     mark_pod_fallback_reason(list_id, PodFallbackReason::Other);
 }
 
 /// Marks `list_id` fail-closed with a categorized Stage 0 fallback reason.
+#[track_caller]
 #[inline(always)]
 pub(crate) fn mark_pod_fallback_reason(list_id: u64, reason: PodFallbackReason) {
     if !enabled() {
@@ -1164,6 +1461,7 @@ pub(crate) fn mark_pod_fallback_reason(list_id: u64, reason: PodFallbackReason) 
     mark_pod_fallback_slow(list_id, reason);
 }
 
+#[track_caller]
 #[cold]
 #[inline(never)]
 fn mark_pod_fallback_slow(list_id: u64, reason: PodFallbackReason) {
@@ -1236,8 +1534,13 @@ pub(crate) fn seal_list_stream(list_id: u64) {
 
 #[inline(never)]
 fn seal_list_stream_slow(list_id: u64) {
-    let _ = consume_baphomet_loose_split();
-    let _ = consume_unawaited_label_word();
+    let baph_loose = consume_baphomet_loose_split();
+    let baph_unawaited = consume_unawaited_label_word();
+    let baph_bits = (u8::from(baph_unawaited) * BAPH_BIT_UNAWAITED_LABEL)
+        | (u8::from(baph_loose) * BAPH_BIT_LOOSE_SPLIT);
+    if baph_bits != 0 {
+        baphomet_flags_insert(list_id, baph_bits);
+    }
     let taken_from_tls = TLS_POD_CACHE
         .try_with(|cell| {
             let mut cache = cell.borrow_mut();
@@ -1321,6 +1624,7 @@ pub(crate) enum MaterializeTake {
 /// Atomically marks `list_id` fallen back + `materialized = true` and extracts
 /// its captured `(stream, res)` prefix ONCE so `cmd_sink` can replay prior
 /// `PodOnly` ops onto the native `ID3D12GraphicsCommandList7`.
+#[track_caller]
 #[inline(never)]
 pub(crate) fn take_capture_for_materialization(
     list_id: u64,
@@ -1461,6 +1765,7 @@ pub(crate) fn clear_list_stream(list_id: u64) {
 #[inline(never)]
 fn clear_list_stream_slow(list_id: u64) {
     super::pod_replay::release_materialized_resources(list_id);
+    baphomet_flags_remove(list_id);
     let mut skip_shard = false;
     let _ = TLS_POD_CACHE.try_with(|cell| {
         let mut cache = cell.borrow_mut();
@@ -3043,6 +3348,13 @@ pub(crate) fn maybe_log_stats() {
             sink_mat_errors = sink_stats.mat_errors,
             baphomet_loose_splits = s.baphomet_loose_splits,
             baphomet_inline_labels = s.baphomet_inline_labels,
+            baphomet_suppressed_splits = STATS_BAPHOMET_SUPPRESSED_SPLITS.load(Ordering::Relaxed),
+            baphomet_loose_merged = STATS_BAPHOMET_LOOSE_MERGED.load(Ordering::Relaxed),
+            splits_raw_write = STATS_SPLITS_RAW_WRITE.load(Ordering::Relaxed),
+            splits_job = STATS_SPLITS_JOB.load(Ordering::Relaxed),
+            splits_rt = STATS_SPLITS_RT.load(Ordering::Relaxed),
+            cross_list_barriers = STATS_CROSS_LIST_BARRIERS.load(Ordering::Relaxed),
+            fb_other_top = %format_fb_other_top(),
             pod_fb_tex = s.fb_tex_barrier,
             pod_fb_other = s.fb_other,
             pod_physical_lists_per_frame = format_args!("{:.1}", d_physical as f64 / frames),
@@ -4211,6 +4523,10 @@ pub(crate) trait ReplaySink {
         self.barrier(count, elem_size, sync_scope, raw_bytes);
     }
     fn marker(&mut self, op: MarkerOp, name: &str);
+    /// Invoked when a physical batch transitions from one coalesced logical
+    /// stream to the next; `prev_had_writes` is true when the prior stream
+    /// recorded GPU write ops without a trailing full global barrier.
+    fn on_stream_boundary(&mut self, _prev_had_writes: bool) {}
     fn end_batch(&mut self, batch: &CompiledBatch);
 }
 
@@ -4281,6 +4597,7 @@ pub(crate) fn compile_and_replay_streams_remapped<S: ReplaySink, R: HandleRemapp
     const PEND_DEPTH_BOUNDS: u8 = 1 << 2;
     const PEND_SHADING_RATE: u8 = 1 << 3;
     const PEND_SHADING_RATE_IMG: u8 = 1 << 4;
+    const PEND_DEPTH_BIAS: u8 = 1 << 5;
     let flush_pending_defaults =
         |pending: &mut u8, state: &mut PhysicalPipelineState, sink: &mut dyn ReplaySink| {
             if *pending == 0 {
@@ -4315,6 +4632,14 @@ pub(crate) fn compile_and_replay_streams_remapped<S: ReplaySink, R: HandleRemapp
                 sink.set_shading_rate_image(POD_HANDLE_NONE);
                 state.last_shading_rate_image = Some(POD_HANDLE_NONE);
             }
+            if (*pending & PEND_DEPTH_BIAS) != 0 {
+                if state.last_pso != POD_HANDLE_NONE {
+                    // D3D12 spec: `SetPipelineState` resets dynamic depth bias to
+                    // the PSO's baked bias without clobbering a non-zero baked bias.
+                    sink.set_pso(state.last_pso);
+                }
+                state.last_depth_bias = None;
+            }
             *pending = 0;
         };
 
@@ -4323,12 +4648,15 @@ pub(crate) fn compile_and_replay_streams_remapped<S: ReplaySink, R: HandleRemapp
         sink.begin_batch(batch);
         let mut prev_stream: Option<usize> = None;
         let mut pending_defaults: u8 = 0;
+        let mut stream_had_write = false;
         for &span in out.batch_spans(batch) {
             let s_idx = span.stream_idx as usize;
             if prev_stream.is_some_and(|p| p != s_idx) {
+                sink.on_stream_boundary(stream_had_write);
+                stream_had_write = false;
                 // Lazily arm D3D12 new-list default resets: if the next merged list
                 // explicitly binds identical dynamic FF state, elision still wins (0 calls);
-                // if it draws without binding it, defaults flush right before the draw.
+                // if it draws or binds a PSO without matching DepthBias, reset before draw.
                 pending_defaults = 0;
                 let default_bf = [1.0f32.to_bits(); 4];
                 if matches!(state.last_blend_factor, Some(Some(bf)) if bf != default_bf) {
@@ -4347,6 +4675,9 @@ pub(crate) fn compile_and_replay_streams_remapped<S: ReplaySink, R: HandleRemapp
                 if state.last_shading_rate_image.is_some_and(|img| img != POD_HANDLE_NONE) {
                     pending_defaults |= PEND_SHADING_RATE_IMG;
                 }
+                if state.last_depth_bias.is_some() {
+                    pending_defaults |= PEND_DEPTH_BIAS;
+                }
             }
             prev_stream = Some(s_idx);
             let stream = &streams[s_idx];
@@ -4360,6 +4691,12 @@ pub(crate) fn compile_and_replay_streams_remapped<S: ReplaySink, R: HandleRemapp
                         match bt.heap_kind {
                             STATE_PSO => {
                                 let mapped = remapper.map_pso(s_idx, bt.gpu_handle);
+                                if (pending_defaults & PEND_DEPTH_BIAS) != 0 {
+                                    pending_defaults &= !PEND_DEPTH_BIAS;
+                                    // Never elide `SetPipelineState` across a list boundary
+                                    // when the prior list left dynamic depth bias set.
+                                    state.last_pso = POD_HANDLE_NONE;
+                                }
                                 if mapped != POD_HANDLE_NONE && state.should_bind_pso(mapped) {
                                     sink.set_pso(mapped);
                                     // D3D12 spec: SetPipelineState resets dynamic depth bias to the PSO's bias.
@@ -4497,6 +4834,7 @@ pub(crate) fn compile_and_replay_streams_remapped<S: ReplaySink, R: HandleRemapp
                                 if op.copy_payload_pod(&mut words_scratch)
                                     && words_scratch.len() == 3
                                 {
+                                    pending_defaults &= !PEND_DEPTH_BIAS;
                                     let bias = [
                                         f32::from_bits(words_scratch[0]),
                                         f32::from_bits(words_scratch[1]),
@@ -4552,6 +4890,7 @@ pub(crate) fn compile_and_replay_streams_remapped<S: ReplaySink, R: HandleRemapp
                         if let Some(d) = op.as_draw() {
                             flush_pending_defaults(&mut pending_defaults, &mut state, sink);
                             sink.draw(d, op.header.flags);
+                            stream_had_write = true;
                         }
                     }
                     OpcodeKind::Dispatch => {
@@ -4560,10 +4899,14 @@ pub(crate) fn compile_and_replay_streams_remapped<S: ReplaySink, R: HandleRemapp
                                 flush_pending_defaults(&mut pending_defaults, &mut state, sink);
                             }
                             sink.dispatch(d, op.header.flags);
+                            stream_had_write = true;
                         }
                     }
                     OpcodeKind::Copy => {
                         if let Some(mut c) = op.as_copy() {
+                            if !matches!(c.kind, COPY_KIND_BEGIN_QUERY | COPY_KIND_END_QUERY) {
+                                stream_had_write = true;
+                            }
                             match c.kind {
                                 COPY_KIND_BUFFER_REGION
                                 | COPY_KIND_RESOURCE
@@ -4639,13 +4982,38 @@ pub(crate) fn compile_and_replay_streams_remapped<S: ReplaySink, R: HandleRemapp
                     }
                     OpcodeKind::Barrier => {
                         if let Some(b) = op.as_barrier() {
+                            let raw = op.payload_bytes();
+                            if b.sync_scope == pod_replay::BARRIER_SCOPE_GLOBAL
+                                && b.elem_size as usize == std::mem::size_of::<D3D12_GLOBAL_BARRIER>()
+                            {
+                                let n = raw.len() / b.elem_size as usize;
+                                for i in 0..n {
+                                    let mut gb = D3D12_GLOBAL_BARRIER::default();
+                                    // SAFETY: bounded read of packed `D3D12_GLOBAL_BARRIER`.
+                                    unsafe {
+                                        std::ptr::copy_nonoverlapping(
+                                            raw.as_ptr().add(i * b.elem_size as usize),
+                                            std::ptr::from_mut(&mut gb).cast::<u8>(),
+                                            b.elem_size as usize,
+                                        );
+                                    }
+                                    if (gb.SyncBefore.0 as u32) == crate::barriers::SYNC_ALL
+                                        && (gb.SyncAfter.0 as u32) == crate::barriers::SYNC_ALL
+                                        && (gb.AccessBefore.0 as u32) == crate::barriers::ACCESS_COMMON
+                                        && (gb.AccessAfter.0 as u32) == crate::barriers::ACCESS_COMMON
+                                    {
+                                        stream_had_write = false;
+                                        break;
+                                    }
+                                }
+                            }
                             sink.barrier_at(
                                 s_idx,
                                 cur_op_idx,
                                 b.count,
                                 b.elem_size,
                                 b.sync_scope,
-                                op.payload_bytes(),
+                                raw,
                             );
                         }
                     }
@@ -4917,6 +5285,9 @@ pub(crate) fn pod_stream_to_ir_stream(stream: &PodStream) -> IrStream {
                             out.push(&IrCmd::SetShadingRate { base_rate: u32_buf[1] as i32, combiners });
                         }
                     }
+                    STATE_SHADING_RATE_IMAGE => {
+                        out.push(&IrCmd::SetShadingRateImage { resource_handle: bt.gpu_handle });
+                    }
                     BIND_GFX_TABLE => out.push(&IrCmd::BindRootTable { compute: false, root_param: bt.root_param, gpu_handle: bt.gpu_handle }),
                     BIND_CMP_TABLE => out.push(&IrCmd::BindRootTable { compute: true, root_param: bt.root_param, gpu_handle: bt.gpu_handle }),
                     BIND_GFX_CBV => out.push(&IrCmd::BindRootCbv { compute: false, root_param: bt.root_param, gpu_va: bt.gpu_handle }),
@@ -5134,6 +5505,44 @@ pub(crate) fn pod_stream_to_ir_stream(stream: &PodStream) -> IrStream {
                                 gpu_va: wb.dst_gpu_va,
                                 value: wb.value,
                                 mode: wb.mode,
+                            }));
+                        }
+                        COPY_KIND_BEGIN_QUERY | COPY_KIND_END_QUERY if raw.len() >= std::mem::size_of::<QueryOpPod>() => {
+                            let mut qp = QueryOpPod::default();
+                            unsafe {
+                                std::ptr::copy_nonoverlapping(
+                                    raw.as_ptr(),
+                                    std::ptr::from_mut(&mut qp).cast::<u8>(),
+                                    std::mem::size_of::<QueryOpPod>(),
+                                );
+                            }
+                            let q = larp_ir_cmd::QueryOpIr {
+                                query_heap_handle: qp.query_heap_raw,
+                                query_type: qp.query_type,
+                                index: qp.index,
+                            };
+                            if c.kind == COPY_KIND_BEGIN_QUERY {
+                                out.push(&IrCmd::BeginQuery(q));
+                            } else {
+                                out.push(&IrCmd::EndQuery(q));
+                            }
+                        }
+                        COPY_KIND_RESOLVE_QUERY_DATA if raw.len() >= std::mem::size_of::<ResolveQueryDataPod>() => {
+                            let mut rq = ResolveQueryDataPod::default();
+                            unsafe {
+                                std::ptr::copy_nonoverlapping(
+                                    raw.as_ptr(),
+                                    std::ptr::from_mut(&mut rq).cast::<u8>(),
+                                    std::mem::size_of::<ResolveQueryDataPod>(),
+                                );
+                            }
+                            out.push(&IrCmd::ResolveQueryData(larp_ir_cmd::ResolveQueryDataIr {
+                                query_heap_handle: rq.query_heap_raw,
+                                dst_handle: c.dst_addr,
+                                start_index: rq.start_index,
+                                num_queries: rq.num_queries,
+                                query_type: rq.query_type,
+                                dst_buffer_offset: rq.dst_buffer_offset,
                             }));
                         }
                         _ => {}
@@ -6461,12 +6870,36 @@ mod tests {
             w.write_draw(DrawOp { pso_id: 0, vertex_or_index_count: 6, instance_count: 1, first_vertex_or_index: 0, base_vertex: 0, first_instance: 0, pass_id: 0, flags: 0 }, 0, &[]);
         }
 
-        // Verify IR conversion emits `IrCmd::WriteBufferImmediate`.
+        // Verify IR conversion emits WriteBufferImmediate, ShadingRateImage, and Query ops.
         let ir = pod_stream_to_ir_stream(&s0).decode_all().unwrap();
         assert!(ir.iter().any(|c| matches!(
             c,
             larp_ir_cmd::IrCmd::WriteBufferImmediate(w)
                 if w.gpu_va == 0xDEAD_0000 && w.value == 42 && w.mode == 2
+        )));
+        assert!(ir.iter().any(|c| matches!(
+            c,
+            larp_ir_cmd::IrCmd::SetShadingRateImage { resource_handle: 7 }
+        )));
+        assert!(ir.iter().any(|c| matches!(
+            c,
+            larp_ir_cmd::IrCmd::BeginQuery(q)
+                if q.query_heap_handle == 0xBEEF && q.query_type == 0 && q.index == 3
+        )));
+        assert!(ir.iter().any(|c| matches!(
+            c,
+            larp_ir_cmd::IrCmd::EndQuery(q)
+                if q.query_heap_handle == 0xBEEF && q.query_type == 0 && q.index == 3
+        )));
+        assert!(ir.iter().any(|c| matches!(
+            c,
+            larp_ir_cmd::IrCmd::ResolveQueryData(rq)
+                if rq.query_heap_handle == 0xBEEF
+                    && rq.dst_handle == 2
+                    && rq.start_index == 0
+                    && rq.num_queries == 4
+                    && rq.query_type == 0
+                    && rq.dst_buffer_offset == 64
         )));
 
         let mut sink = Sink::default();
@@ -6494,6 +6927,238 @@ mod tests {
                 format!("vrs_img:{POD_HANDLE_NONE}"),
                 "draw:6".to_string(),
             ]
+        );
+    }
+
+    #[test]
+    fn cross_list_barrier_and_depth_bias_reset_on_coalesced_streams() {
+        assert!(parse_cross_list_barrier_flag(None, true));
+        assert!(!parse_cross_list_barrier_flag(None, false));
+        assert!(parse_cross_list_barrier_flag(Some("auto"), true));
+        assert!(!parse_cross_list_barrier_flag(Some("auto"), false));
+        assert!(parse_cross_list_barrier_flag(Some("1"), false));
+        assert!(parse_cross_list_barrier_flag(Some("on"), false));
+        assert!(parse_cross_list_barrier_flag(Some("TRUE"), false));
+        assert!(!parse_cross_list_barrier_flag(Some("0"), true));
+        assert!(!parse_cross_list_barrier_flag(Some("off"), true));
+        assert!(!parse_cross_list_barrier_flag(Some("false"), true));
+
+        #[derive(Default)]
+        struct BoundarySink {
+            events: Vec<String>,
+            boundaries: Vec<bool>,
+        }
+        impl ReplaySink for BoundarySink {
+            fn begin_batch(&mut self, _: &CompiledBatch) {}
+            fn set_pso(&mut self, id: u64) {
+                self.events.push(format!("pso:{id}"));
+            }
+            fn set_gfx_root_signature(&mut self, _: u64) {}
+            fn set_cmp_root_signature(&mut self, _: u64) {}
+            fn set_descriptor_heaps(&mut self, _: u64, _: u64) {}
+            fn set_topology(&mut self, _: u32) {}
+            fn set_render_targets(&mut self, _: &[u64], _: u64) {}
+            fn set_vertex_buffers(&mut self, _: u16, _: &[VertexBufferViewPod]) {}
+            fn set_index_buffer(&mut self, _: IndexBufferViewPod) {}
+            fn set_viewports(&mut self, _: &[ViewportPod]) {}
+            fn set_scissors(&mut self, _: &[ScissorPod]) {}
+            fn set_depth_bias(&mut self, b: [f32; 3]) {
+                self.events.push(format!("bias:{:.1}:{:.1}:{:.1}", b[0], b[1], b[2]));
+            }
+            fn bind_table(&mut self, _: BindTableOp) {}
+            fn set_root_const(&mut self, _: u16, _: u16, _: &[u32]) {}
+            fn draw(&mut self, op: DrawOp, _: u8) {
+                self.events.push(format!("draw:{}", op.vertex_or_index_count));
+            }
+            fn dispatch(&mut self, _: DispatchOp, _: u8) {
+                self.events.push("dispatch".to_string());
+            }
+            fn copy(&mut self, _: CopyOp, _: u8) {}
+            fn barrier(&mut self, _: u32, _: u32, _: u32, _: &[u8]) {}
+            fn marker(&mut self, _: MarkerOp, _: &str) {}
+            fn on_stream_boundary(&mut self, prev_had_writes: bool) {
+                self.boundaries.push(prev_had_writes);
+                self.events.push(format!("boundary:{prev_had_writes}"));
+            }
+            fn end_batch(&mut self, _: &CompiledBatch) {}
+        }
+
+        let cfg = FrameCompilerConfig {
+            target_min_batches: 1,
+            target_max_batches: 1,
+            min_ops_for_split: u32::MAX,
+            min_weight_for_split: u64::MAX,
+            max_weight_per_batch: 0,
+        };
+        let draw_op = |count| DrawOp {
+            pso_id: 0,
+            vertex_or_index_count: count,
+            instance_count: 1,
+            first_vertex_or_index: 0,
+            base_vertex: 0,
+            first_instance: 0,
+            pass_id: 0,
+            flags: 0,
+        };
+        let write_pso = |w: &mut PodStreamWriter<'_>, id: u64| {
+            w.write_bind_table(
+                BindTableOp {
+                    root_param: 0,
+                    heap_kind: STATE_PSO,
+                    gpu_handle: id,
+                    word_count: 0,
+                    stage_mask: 0,
+                    flags: 0,
+                },
+                0,
+                &[],
+            );
+        };
+
+        // 1) DepthBias in stream 0 forces PSO re-emit in stream 1 when stream 1 binds same PSO.
+        let mut s0 = PodStream::new(4096, 0, 0, 100);
+        {
+            let mut w = PodStreamWriter::new(&mut s0);
+            write_pso(&mut w, 0);
+            write_state_bind(&mut w, StateBindOp::DepthBias([1.0, 0.0, 2.0]));
+            w.write_draw(draw_op(3), 0, &[]);
+        }
+        let mut s1 = PodStream::new(4096, 0, 0, 101);
+        {
+            let mut w = PodStreamWriter::new(&mut s1);
+            write_pso(&mut w, 0);
+            w.write_draw(draw_op(6), 0, &[]);
+        }
+        let mut sink = BoundarySink::default();
+        compile_and_replay_streams_remapped(&[s0, s1], cfg, &IdentityRemapper, &mut sink);
+        assert_eq!(sink.boundaries, vec![true]);
+        assert_eq!(
+            sink.events,
+            vec!["pso:0", "bias:1.0:0.0:2.0", "draw:3", "boundary:true", "pso:0", "draw:6"]
+        );
+
+        // 2) Full SYNC_ALL/ACCESS_COMMON global barrier clears `prev_had_writes`;
+        //    no depth bias -> identical PSO still elides on stream 1.
+        let full_gb = D3D12_GLOBAL_BARRIER {
+            SyncBefore: D3D12_BARRIER_SYNC(crate::barriers::SYNC_ALL as i32),
+            SyncAfter: D3D12_BARRIER_SYNC(crate::barriers::SYNC_ALL as i32),
+            AccessBefore: D3D12_BARRIER_ACCESS(crate::barriers::ACCESS_COMMON as i32),
+            AccessAfter: D3D12_BARRIER_ACCESS(crate::barriers::ACCESS_COMMON as i32),
+        };
+        let mut s2 = PodStream::new(4096, 0, 0, 102);
+        {
+            let mut w = PodStreamWriter::new(&mut s2);
+            write_pso(&mut w, 0);
+            w.write_draw(draw_op(3), 0, &[]);
+            let full_gb_bytes = unsafe {
+                std::slice::from_raw_parts(
+                    std::ptr::from_ref(&full_gb).cast::<u8>(),
+                    std::mem::size_of::<D3D12_GLOBAL_BARRIER>(),
+                )
+            };
+            write_barrier_raw(
+                &mut w,
+                1,
+                std::mem::size_of::<D3D12_GLOBAL_BARRIER>() as u32,
+                pod_replay::BARRIER_SCOPE_GLOBAL,
+                full_gb_bytes,
+            );
+        }
+        let mut s3 = PodStream::new(4096, 0, 0, 103);
+        {
+            let mut w = PodStreamWriter::new(&mut s3);
+            write_pso(&mut w, 0);
+            w.write_draw(draw_op(6), 0, &[]);
+        }
+        let mut sink2 = BoundarySink::default();
+        compile_and_replay_streams_remapped(&[s2, s3], cfg, &IdentityRemapper, &mut sink2);
+        assert_eq!(sink2.boundaries, vec![false]);
+        assert_eq!(sink2.events, vec!["pso:0", "draw:3", "boundary:false", "draw:6"]);
+
+        // 3) BeginQuery/EndQuery alone do not mark writes; ResolveQueryData does; Dispatch does.
+        let qp = QueryOpPod { query_heap_raw: 1, query_type: 0, index: 0 };
+        let rq = ResolveQueryDataPod {
+            query_heap_raw: 1,
+            start_index: 0,
+            num_queries: 1,
+            query_type: 0,
+            _pad: 0,
+            dst_buffer_offset: 0,
+        };
+        let mut sq = PodStream::new(4096, 0, 0, 104);
+        {
+            let mut w = PodStreamWriter::new(&mut sq);
+            w.write_copy(
+                CopyOp { src_addr: POD_HANDLE_NONE, dst_addr: POD_HANDLE_NONE, len_bytes: 1, kind: COPY_KIND_BEGIN_QUERY, flags: 0 },
+                OPCODE_FLAG_HAS_PAYLOAD,
+                pod_slice_bytes(std::slice::from_ref(&qp)),
+            );
+            w.write_copy(
+                CopyOp { src_addr: POD_HANDLE_NONE, dst_addr: POD_HANDLE_NONE, len_bytes: 1, kind: COPY_KIND_END_QUERY, flags: 0 },
+                OPCODE_FLAG_HAS_PAYLOAD,
+                pod_slice_bytes(std::slice::from_ref(&qp)),
+            );
+        }
+        let mut sr = PodStream::new(4096, 0, 0, 105);
+        {
+            let mut w = PodStreamWriter::new(&mut sr);
+            w.write_copy(
+                CopyOp { src_addr: POD_HANDLE_NONE, dst_addr: 2, len_bytes: 1, kind: COPY_KIND_RESOLVE_QUERY_DATA, flags: 0 },
+                OPCODE_FLAG_HAS_PAYLOAD,
+                pod_slice_bytes(std::slice::from_ref(&rq)),
+            );
+        }
+        let mut sd = PodStream::new(4096, 0, 0, 106);
+        {
+            let mut w = PodStreamWriter::new(&mut sd);
+            w.write_dispatch(
+                DispatchOp { pso_id: 0, groups_x: 1, groups_y: 1, groups_z: 1, pass_id: 0, flags: 0 },
+                0,
+                &[],
+            );
+        }
+        let mut se = PodStream::new(4096, 0, 0, 107);
+        {
+            let mut w = PodStreamWriter::new(&mut se);
+            w.write_draw(draw_op(3), 0, &[]);
+        }
+        let mut sink3 = BoundarySink::default();
+        compile_and_replay_streams_remapped(&[sq, sr, sd, se], cfg, &IdentityRemapper, &mut sink3);
+        assert_eq!(sink3.boundaries, vec![false, true, true]);
+    }
+
+    #[test]
+    fn baphomet_flags_seal_persist_and_clear_cleanup() {
+        let _stats_guard = TEST_POD_STATS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let list_id = 0xBC00_0000_0000_05B1u64;
+        clear_list_stream_slow(list_id);
+        assert!(!is_list_baphomet_loose(list_id));
+        assert!(!is_list_baphomet_unawaited(list_id));
+
+        set_baphomet_loose_split(true);
+        mark_unawaited_label_word();
+        seal_list_stream_slow(list_id);
+        assert!(is_list_baphomet_loose(list_id));
+        assert!(is_list_baphomet_unawaited(list_id));
+
+        clear_list_stream_slow(list_id);
+        assert!(!is_list_baphomet_loose(list_id));
+        assert!(!is_list_baphomet_unawaited(list_id));
+    }
+
+    #[test]
+    fn fb_other_caller_attribution_records_pending_guard() {
+        let _stats_guard = TEST_POD_STATS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let before = STATS_FB_OTHER.load(Ordering::Relaxed);
+        {
+            let _g = PendingFbCallerGuard::enter("C:\\fake\\test_fb_other_caller.rs", 4242);
+            bump_fallback_reason(PodFallbackReason::Other);
+        }
+        assert!(STATS_FB_OTHER.load(Ordering::Relaxed) >= before + 1);
+        let top = format_fb_other_top();
+        assert!(
+            top.contains("test_fb_other_caller.rs:4242=") || top.contains("overflow="),
+            "unexpected fb_other_top: {top}"
         );
     }
 }

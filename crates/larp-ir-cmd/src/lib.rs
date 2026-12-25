@@ -63,6 +63,10 @@ pub enum IrOpcode {
     SyncBoundary = 39,
     RtBuild = 40,
     WriteBufferImmediate = 41,
+    SetShadingRateImage = 42,
+    BeginQuery = 43,
+    EndQuery = 44,
+    ResolveQueryData = 45,
 }
 
 impl IrOpcode {
@@ -110,6 +114,10 @@ impl IrOpcode {
             39 => Self::SyncBoundary,
             40 => Self::RtBuild,
             41 => Self::WriteBufferImmediate,
+            42 => Self::SetShadingRateImage,
+            43 => Self::BeginQuery,
+            44 => Self::EndQuery,
+            45 => Self::ResolveQueryData,
             _ => return None,
         })
     }
@@ -340,6 +348,25 @@ pub struct WriteBufferImmediateIr {
     pub mode: u32,
 }
 
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct QueryOpIr {
+    pub query_heap_handle: u64,
+    pub query_type: i32,
+    pub index: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ResolveQueryDataIr {
+    pub query_heap_handle: u64,
+    pub dst_handle: u64,
+    pub start_index: u32,
+    pub num_queries: u32,
+    pub query_type: i32,
+    pub dst_buffer_offset: u64,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum IrCmd {
     Nop,
@@ -472,6 +499,12 @@ pub enum IrCmd {
     },
     RtBuild(RtBuildIr),
     WriteBufferImmediate(WriteBufferImmediateIr),
+    SetShadingRateImage {
+        resource_handle: u64,
+    },
+    BeginQuery(QueryOpIr),
+    EndQuery(QueryOpIr),
+    ResolveQueryData(ResolveQueryDataIr),
 }
 
 /// Read-only buffer access summary exposed to `larp-rendergraph` (Lane 3).
@@ -1041,6 +1074,31 @@ fn encode_cmd_payload(cmd: &IrCmd, w: &mut BufWriter) -> (IrOpcode, u8, u16) {
             w.u32(wb.mode);
             (IrOpcode::WriteBufferImmediate, 0, 0)
         }
+        IrCmd::SetShadingRateImage { resource_handle } => {
+            w.u64(*resource_handle);
+            (IrOpcode::SetShadingRateImage, 0, 0)
+        }
+        IrCmd::BeginQuery(q) => {
+            w.u64(q.query_heap_handle);
+            w.i32(q.query_type);
+            w.u32(q.index);
+            (IrOpcode::BeginQuery, 0, 0)
+        }
+        IrCmd::EndQuery(q) => {
+            w.u64(q.query_heap_handle);
+            w.i32(q.query_type);
+            w.u32(q.index);
+            (IrOpcode::EndQuery, 0, 0)
+        }
+        IrCmd::ResolveQueryData(rq) => {
+            w.u64(rq.query_heap_handle);
+            w.u64(rq.dst_handle);
+            w.u32(rq.start_index);
+            w.u32(rq.num_queries);
+            w.i32(rq.query_type);
+            w.u64(rq.dst_buffer_offset);
+            (IrOpcode::ResolveQueryData, 0, 0)
+        }
     }
 }
 
@@ -1388,6 +1446,27 @@ fn decode_cmd_payload(
             gpu_va: r.u64()?,
             value: r.u32()?,
             mode: r.u32()?,
+        }),
+        IrOpcode::SetShadingRateImage => IrCmd::SetShadingRateImage {
+            resource_handle: r.u64()?,
+        },
+        IrOpcode::BeginQuery => IrCmd::BeginQuery(QueryOpIr {
+            query_heap_handle: r.u64()?,
+            query_type: r.i32()?,
+            index: r.u32()?,
+        }),
+        IrOpcode::EndQuery => IrCmd::EndQuery(QueryOpIr {
+            query_heap_handle: r.u64()?,
+            query_type: r.i32()?,
+            index: r.u32()?,
+        }),
+        IrOpcode::ResolveQueryData => IrCmd::ResolveQueryData(ResolveQueryDataIr {
+            query_heap_handle: r.u64()?,
+            dst_handle: r.u64()?,
+            start_index: r.u32()?,
+            num_queries: r.u32()?,
+            query_type: r.i32()?,
+            dst_buffer_offset: r.u64()?,
         }),
     };
     if r.rem() != 0 {
@@ -1916,8 +1995,11 @@ pub fn summarize_ir_stream(batch_index: u32, stream: &IrStream) -> Result<PodPas
                 s.rt_build_count += 1;
                 s.weight += 16;
             }
-            IrCmd::WriteBufferImmediate(_) => {
+            IrCmd::WriteBufferImmediate(_) | IrCmd::ResolveQueryData(_) => {
                 s.copy_count += 1;
+                s.weight += 1;
+            }
+            IrCmd::BeginQuery(_) | IrCmd::EndQuery(_) => {
                 s.weight += 1;
             }
             IrCmd::SyncBoundary { fence_value, kind, .. } => match kind {
@@ -1937,6 +2019,7 @@ pub fn summarize_ir_stream(batch_index: u32, stream: &IrStream) -> Result<PodPas
             | IrCmd::SetDepthBounds { .. }
             | IrCmd::SetDepthBias(_)
             | IrCmd::SetShadingRate { .. }
+            | IrCmd::SetShadingRateImage { .. }
             | IrCmd::SetRootSig { compute: false, .. }
             | IrCmd::BindRootTable { compute: false, .. }
             | IrCmd::BindRootCbv { compute: false, .. }
@@ -2006,6 +2089,8 @@ mod tests {
             IrCmd::SetDepthBounds { min: 0.1, max: 0.9 },
             IrCmd::SetDepthBias([1.0, 0.0, 2.0]),
             IrCmd::SetShadingRate { base_rate: 5, combiners: Some([1, 2]) },
+            IrCmd::SetShadingRateImage { resource_handle: 14 },
+            IrCmd::BeginQuery(QueryOpIr { query_heap_handle: 15, query_type: 0, index: 3 }),
             IrCmd::DrawInstanced(DrawArgsIr {
                 pso_id: 1,
                 count: 3,
@@ -2141,6 +2226,20 @@ mod tests {
                 input_gpu_va: 0xC000,
                 prim_or_inst_count: 512,
                 build_kind: 1,
+            }),
+            IrCmd::WriteBufferImmediate(WriteBufferImmediateIr {
+                gpu_va: 0xD000,
+                value: 0xCAFE_BABE,
+                mode: 2,
+            }),
+            IrCmd::EndQuery(QueryOpIr { query_heap_handle: 15, query_type: 0, index: 3 }),
+            IrCmd::ResolveQueryData(ResolveQueryDataIr {
+                query_heap_handle: 15,
+                dst_handle: 52,
+                start_index: 0,
+                num_queries: 4,
+                query_type: 0,
+                dst_buffer_offset: 64,
             }),
             IrCmd::PassBoundary { pass_id: 1, kind: PodPassKind::RenderPass, edge: PassEdge::End },
         ]
@@ -2286,5 +2385,21 @@ mod tests {
         assert_eq!(rt.streams[0].decode_all().unwrap(), decoded);
         let lbl_sum = summarize_ir_stream(1, &rt.streams[0]).unwrap();
         assert_eq!(lbl_sum.copy_count, 1);
+
+        let mut qry = IrStream::new(0, 0, 3);
+        qry.push(&IrCmd::SetShadingRateImage { resource_handle: 77 });
+        qry.push(&IrCmd::BeginQuery(QueryOpIr { query_heap_handle: 88, query_type: 0, index: 1 }));
+        qry.push(&IrCmd::EndQuery(QueryOpIr { query_heap_handle: 88, query_type: 0, index: 1 }));
+        qry.push(&IrCmd::ResolveQueryData(ResolveQueryDataIr {
+            query_heap_handle: 88,
+            dst_handle: 99,
+            start_index: 1,
+            num_queries: 2,
+            query_type: 0,
+            dst_buffer_offset: 16,
+        }));
+        let qry_sum = summarize_ir_stream(2, &qry).unwrap();
+        assert_eq!(qry_sum.copy_count, 1);
+        assert!(qry_sum.weight >= 3);
     }
 }

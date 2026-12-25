@@ -103,7 +103,7 @@ pub(crate) struct PodReplayResources {
 /// Reusing 3 permanent 65,536-slot CPU rings eliminates per-batch
 /// `CreateDescriptorHeap` driver/kernel allocations and prevents `E_OUTOFMEMORY`
 /// handle exhaustion under `LARP_POD_SKIP_WORKER_COM=1`.
-const POD_CPU_DESC_RING_CAP: usize = 65_536;
+const POD_CPU_DESC_RING_CAP: usize = 262_144;
 const POD_CPU_DESC_RING_MASK: usize = POD_CPU_DESC_RING_CAP - 1;
 
 struct PodCpuDescRing {
@@ -1646,9 +1646,12 @@ impl ReplaySink for D3d12ReplaySink {
                     Dest: wb.dst_gpu_va,
                     Value: wb.value,
                 };
+                // Match D3D12 semantics: `0` (DEFAULT) and invalid values pass `None`;
+                // `1` (MARKER_IN) and `2` (MARKER_OUT) pass explicit mode pointer.
                 let mode = D3D12_WRITEBUFFERIMMEDIATE_MODE(wb.mode as i32);
+                let mode_ptr = matches!(wb.mode, 1 | 2).then_some(std::ptr::from_ref(&mode));
                 // SAFETY: `ID3D12GraphicsCommandList7` inherits `ID3D12GraphicsCommandList2`.
-                unsafe { list7.WriteBufferImmediate(1, &param, Some(&mode)) };
+                unsafe { list7.WriteBufferImmediate(1, &param, mode_ptr) };
             }
             COPY_KIND_BEGIN_QUERY | COPY_KIND_END_QUERY => {
                 if payload.len() < std::mem::size_of::<QueryOpPod>() {
@@ -1869,6 +1872,38 @@ impl ReplaySink for D3d12ReplaySink {
             }
             _ => {}
         }
+    }
+
+    fn on_stream_boundary(&mut self, prev_had_writes: bool) {
+        if !prev_had_writes
+            || self.failed.is_some()
+            || self.borrowed_list.is_some()
+            || !frame_compiler::cross_list_barrier_enabled()
+        {
+            return;
+        }
+        let Some(list7) = self.list7() else { return };
+        // On AMD RDNA2 (`amdxc64.dll`), merging two logical lists into one physical
+        // `ID3D12GraphicsCommandList7` removes the driver's implicit per-list
+        // RB/DB/GL2 drain; flush pending writes with a legal Enhanced Global Barrier
+        // before the next coalesced logical list begins.
+        let gb = D3D12_GLOBAL_BARRIER {
+            SyncBefore: D3D12_BARRIER_SYNC_ALL,
+            SyncAfter: D3D12_BARRIER_SYNC_ALL,
+            AccessBefore: D3D12_BARRIER_ACCESS_COMMON,
+            AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
+        };
+        let group = D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_GLOBAL,
+            NumBarriers: 1,
+            Anonymous: D3D12_BARRIER_GROUP_0 {
+                pGlobalBarriers: &gb,
+            },
+        };
+        // SAFETY: open `ID3D12GraphicsCommandList7`; `SYNC_ALL/ACCESS_COMMON` global barrier
+        // is legal on both `DIRECT` and `COMPUTE` queues.
+        unsafe { list7.Barrier(&[group]) };
+        frame_compiler::record_cross_list_barrier();
     }
 
     fn marker(&mut self, _op: MarkerOp, name: &str) {
@@ -3036,10 +3071,6 @@ pub(crate) fn substitute_eligible_pod_runs_mapped<R, J>(
                     rej[1].fetch_add(1, Ordering::Relaxed);
                     return false;
                 }
-                if r.has_budget.load(Ordering::Relaxed) {
-                    rej[2].fetch_add(1, Ordering::Relaxed);
-                    return false;
-                }
             }
             if r.has_unrecorded_barriers() {
                 rej[3].fetch_add(1, Ordering::Relaxed);
@@ -3125,7 +3156,16 @@ pub(crate) fn substitute_eligible_pod_runs_mapped<R, J>(
     // Apply from right to left so earlier `lists` indices never shift.
     for run in planned.into_iter().rev() {
         let run_has_pod_only = pod_only[run.run_start..run.run_end].iter().any(|&p| p);
-        let mut inputs = Vec::with_capacity(run.run_end - run.run_start);
+        let run_len = run.run_end - run.run_start;
+        let loose_in_run = if run_len >= 2 && frame_compiler::baphomet_enabled() {
+            runs[run.run_start..run.run_end]
+                .iter()
+                .filter(|hl| frame_compiler::is_list_baphomet_loose(hl.id()))
+                .count() as u64
+        } else {
+            0
+        };
+        let mut inputs = Vec::with_capacity(run_len);
         let mut ok = true;
         for host_list in &runs[run.run_start..run.run_end] {
             if let Some((stream, resources)) = host_list.take_pod_stream() {
@@ -3213,6 +3253,7 @@ pub(crate) fn substitute_eligible_pod_runs_mapped<R, J>(
                 total_coalesced += span_len.saturating_sub(phys_total);
                 total_physical += phys_total;
                 frame_compiler::record_pod_physical_lists_submitted(phys_total as u64);
+                frame_compiler::record_baphomet_loose_merged(loose_in_run);
                 async_split_out = Some(PodAsyncSplitExec {
                     split_slot: abs_start + pre_len,
                     async_compute_lists: result.async_compute_lists,
@@ -3249,6 +3290,7 @@ pub(crate) fn substitute_eligible_pod_runs_mapped<R, J>(
                 total_coalesced += removed;
                 total_physical += phys_len;
                 frame_compiler::record_pod_physical_lists_submitted(phys_len as u64);
+                frame_compiler::record_baphomet_loose_merged(loose_in_run);
             }
             Ok(result) if result.lists.is_empty() => {
                 // Fail-closed: leave original native command lists intact.
