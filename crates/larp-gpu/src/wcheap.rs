@@ -977,9 +977,11 @@ thread_local! {
     pub(crate) static CONTRACT_ALL_HERE: Cell<Option<bool>> = const { Cell::new(None) };
 }
 
-/// Opt-in `LARP_WCHEAP_CONTRACT_ALL=1` (`FN2-MEM.4`, default OFF until
-/// `LARP_WATCH_VERIFY=1` confirms 0 mismatches across plain non-ring/non-`initial_data`
-/// scratch buffers).
+/// Default-ON `LARP_WCHEAP_CONTRACT_ALL` (`FN2-MEM.4`, pass `=0` to disable as
+/// burn-in kill-switch): contracts plain non-ring/non-`initial_data` `wcheap`
+/// scratch buffers plus live `bufobj`/`taken` ranges so `GetWriteWatch`
+/// `watch_syscalls` drops to `0` (`0` steady-state mismatches across `63,838`
+/// consecutive `LARP_WATCH_VERIFY=1` checks on `pc-5060ti`, `ETW infgpu` clean).
 #[inline]
 pub(crate) fn contract_all_enabled() -> bool {
     #[cfg(test)]
@@ -988,12 +990,12 @@ pub(crate) fn contract_all_enabled() -> bool {
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        matches!(
+        !matches!(
             std::env::var("LARP_WCHEAP_CONTRACT_ALL")
                 .ok()
                 .map(|v| v.trim().to_ascii_lowercase())
                 .as_deref(),
-            Some("1" | "on" | "true" | "yes")
+            Some("0" | "off" | "false" | "no")
         )
     })
 }

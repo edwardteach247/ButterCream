@@ -18968,12 +18968,14 @@ pub(crate) fn second() {
     fading_advance_if_new_frame(crate::frame::current());
     {
         static LAST_FADING_SIG: AtomicU64 = AtomicU64::new(0);
+        static FADING_LOG_TICKS: AtomicU64 = AtomicU64::new(0);
+        let tick = FADING_LOG_TICKS.fetch_add(1, Ordering::Relaxed);
         let (def, ov, ret, pres, live) = fading_places_summary();
         let sig = def
             .wrapping_add(ov.rotate_left(17))
             .wrapping_add(ret.rotate_left(33))
             .wrapping_add(pres.rotate_left(49));
-        if sig != 0 && LAST_FADING_SIG.swap(sig, Ordering::Relaxed) != sig {
+        if tick % 10 == 0 && sig != 0 && LAST_FADING_SIG.swap(sig, Ordering::Relaxed) != sig {
             tracing::info!(
                 rt_fading_deferred = def,
                 rt_fading_overlap_cleared = ov,
@@ -18986,6 +18988,8 @@ pub(crate) fn second() {
     }
     {
         static LAST_P78_SIG: AtomicU64 = AtomicU64::new(0);
+        static P78_LOG_TICKS: AtomicU64 = AtomicU64::new(0);
+        let tick = P78_LOG_TICKS.fetch_add(1, Ordering::Relaxed);
         let c = scene_graph::p78_stage0_counters();
         let sig = c
             .p78_retained_hits
@@ -18993,7 +18997,7 @@ pub(crate) fn second() {
             .wrapping_add(c.p78_dirty_deltas.rotate_left(27))
             .wrapping_add(c.p78_static_reused.rotate_left(41))
             .wrapping_add(c.p78_soa_verify_mismatches.rotate_left(53));
-        if (sig != 0 && LAST_P78_SIG.swap(sig, Ordering::Relaxed) != sig)
+        if (tick % 10 == 0 && sig != 0 && LAST_P78_SIG.swap(sig, Ordering::Relaxed) != sig)
             && let Some(msg) = scene_graph::p78_soa_telemetry()
         {
             tracing::info!("rt::p78_retained_soa (Stage 0): {msg}");
