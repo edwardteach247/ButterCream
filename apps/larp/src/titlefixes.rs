@@ -426,36 +426,43 @@ mod null_guards {
         code
     }
 
-    // Guard 5: GC mark-object NULL cell header guard (`+0x6e03d8`, GH #71).
-    // In `gc_mark_obj` (`0x1406e0250`), after setting the mark bit on a 16 KiB GC page,
-    // `mov rax, [rsi]; mov rbx, [rax + 0x8]` crashes with `0xC0000005` reading `0x8` if
-    // a live root slot points at a zeroed/tombstone cell (`*rsi == 0`). When `rax == 0`,
-    // atomically count the skip and jump to the function's own epilogue (`+0x6e039a`).
+    // Guard 5: GC mark-object NULL / low-sentinel / tagged cell header guard (`+0x6e03d8`, GH #71, GH #72).
+    // In `gc_mark_obj` (`0x1406e0250`), the nursery branch (`+0x6e0299`) skips to the epilogue
+    // (`+0x6e039a`) on `al & 0x02 != 0` and masks/stores on `al & 0x01 != 0`, whereas the old-gen
+    // branch (`+0x6e02f8`) only checks `al & 0x01` and then re-reads `mov rax, [rsi]` at `+0x6e03d8`
+    // before `mov rbx, [rax + 0x8]` with no low-address or tag-bit check.
+    // - GH #71 (6.11.1, vanilla): `*rsi == 0x0` -> fault reading `0x8`.
+    // - GH #72 (6.11.2, frame 591166): `*rsi == 0x2` -> fault reading `0xa` inside stub `+0x08`.
+    // Skip cleanly to the epilogue (`+0x6e039a`) when `rax < 0x10000` or `(rax & 0x3) != 0`.
     const GC_MARK_SITE: usize = 0x006E_03D8;
     const GC_MARK_CODE: [u8; 7] = [0x48, 0x8B, 0x06, 0x48, 0x8B, 0x58, 0x08];
     const GC_MARK_RESUME: usize = 0x006E_03DF;
     const GC_MARK_EPILOGUE: usize = 0x006E_039A;
     static GC_MARK_NULL_SKIPS: AtomicU64 = AtomicU64::new(0);
 
-    fn gc_mark_stub(counter_addr: usize, resume_addr: usize, epilogue_addr: usize) -> [u8; 54] {
-        let mut s = [0u8; 54];
+    fn gc_mark_stub(counter_addr: usize, resume_addr: usize, epilogue_addr: usize) -> [u8; 61] {
+        let mut s = [0u8; 61];
         // 0x00: mov rax, [rsi]
         s[0..3].copy_from_slice(&[0x48, 0x8B, 0x06]);
-        // 0x03: test rax, rax
-        s[3..6].copy_from_slice(&[0x48, 0x85, 0xC0]);
-        // 0x06: jz +0x12 (.null at 0x1A)
-        s[6..8].copy_from_slice(&[0x74, 0x12]);
-        // 0x08: mov rbx, [rax + 0x8]
-        s[8..12].copy_from_slice(&[0x48, 0x8B, 0x58, 0x08]);
-        // 0x0C: jmp qword ptr [rip + 0] (resume)
-        s[12..18].copy_from_slice(&[0xFF, 0x25, 0, 0, 0, 0]);
-        s[18..26].copy_from_slice(&(resume_addr as u64).to_le_bytes());
-        // 0x1A (.null): movabs rax, counter_addr; lock inc qword ptr [rax]; jmp [rip+0] (epilogue)
-        s[26..28].copy_from_slice(&[0x48, 0xB8]);
-        s[28..36].copy_from_slice(&(counter_addr as u64).to_le_bytes());
-        s[36..40].copy_from_slice(&[0xF0, 0x48, 0xFF, 0x00]);
-        s[40..46].copy_from_slice(&[0xFF, 0x25, 0, 0, 0, 0]);
-        s[46..54].copy_from_slice(&(epilogue_addr as u64).to_le_bytes());
+        // 0x03: cmp rax, 0x10000
+        s[3..9].copy_from_slice(&[0x48, 0x3D, 0x00, 0x00, 0x01, 0x00]);
+        // 0x09: jb +0x16 (.skip at 0x21)
+        s[9..11].copy_from_slice(&[0x72, 0x16]);
+        // 0x0B: test al, 0x03
+        s[11..13].copy_from_slice(&[0xA8, 0x03]);
+        // 0x0D: jnz +0x12 (.skip at 0x21)
+        s[13..15].copy_from_slice(&[0x75, 0x12]);
+        // 0x0F: mov rbx, [rax + 0x8]
+        s[15..19].copy_from_slice(&[0x48, 0x8B, 0x58, 0x08]);
+        // 0x13: jmp qword ptr [rip + 0] (resume)
+        s[19..25].copy_from_slice(&[0xFF, 0x25, 0, 0, 0, 0]);
+        s[25..33].copy_from_slice(&(resume_addr as u64).to_le_bytes());
+        // 0x21 (.skip): movabs rax, counter_addr; lock inc qword ptr [rax]; jmp [rip+0] (epilogue)
+        s[33..35].copy_from_slice(&[0x48, 0xB8]);
+        s[35..43].copy_from_slice(&(counter_addr as u64).to_le_bytes());
+        s[43..47].copy_from_slice(&[0xF0, 0x48, 0xFF, 0x00]);
+        s[47..53].copy_from_slice(&[0xFF, 0x25, 0, 0, 0, 0]);
+        s[53..61].copy_from_slice(&(epilogue_addr as u64).to_le_bytes());
         s
     }
 
@@ -575,13 +582,25 @@ mod null_guards {
         fn gc_mark_null_guard_stub_encoding_matches_offsets() {
             assert_eq!(GC_MARK_SITE + GC_MARK_CODE.len(), GC_MARK_RESUME);
             let stub = gc_mark_stub(0x1122_3344_5566_7788, 0x1406_E03D_F, 0x1406_E039_A);
-            assert_eq!(&stub[0..8], &[0x48, 0x8B, 0x06, 0x48, 0x85, 0xC0, 0x74, 0x12]);
-            // `jz` target = 0x08 + 0x12 = 0x1A (26), where `movabs rax, counter_addr` starts.
-            assert_eq!(&stub[26..28], &[0x48, 0xB8]);
-            assert_eq!(u64::from_le_bytes(stub[28..36].try_into().unwrap()), 0x1122_3344_5566_7788);
-            assert_eq!(&stub[36..40], &[0xF0, 0x48, 0xFF, 0x00]);
-            assert_eq!(u64::from_le_bytes(stub[18..26].try_into().unwrap()), 0x1406_E03D_F);
-            assert_eq!(u64::from_le_bytes(stub[46..54].try_into().unwrap()), 0x1406_E039_A);
+            assert_eq!(
+                &stub[0..19],
+                &[
+                    0x48, 0x8B, 0x06, // mov rax, [rsi]
+                    0x48, 0x3D, 0x00, 0x00, 0x01, 0x00, // cmp rax, 0x10000
+                    0x72, 0x16, // jb .skip (0x0B + 0x16 = 0x21)
+                    0xA8, 0x03, // test al, 0x03
+                    0x75, 0x12, // jnz .skip (0x0F + 0x12 = 0x21)
+                    0x48, 0x8B, 0x58, 0x08, // mov rbx, [rax + 0x8]
+                ]
+            );
+            assert_eq!(11 + stub[10] as usize, 33);
+            assert_eq!(15 + stub[14] as usize, 33);
+            // `.skip` at 0x21 (33), where `movabs rax, counter_addr` starts.
+            assert_eq!(&stub[33..35], &[0x48, 0xB8]);
+            assert_eq!(u64::from_le_bytes(stub[35..43].try_into().unwrap()), 0x1122_3344_5566_7788);
+            assert_eq!(&stub[43..47], &[0xF0, 0x48, 0xFF, 0x00]);
+            assert_eq!(u64::from_le_bytes(stub[25..33].try_into().unwrap()), 0x1406_E03D_F);
+            assert_eq!(u64::from_le_bytes(stub[53..61].try_into().unwrap()), 0x1406_E039_A);
             assert_eq!(gc_mark_null_skips(), 0);
         }
     }
@@ -594,7 +613,7 @@ pub fn install_null_pointer_guards(blake3_hex: &str, base: usize, image_size: us
     null_guards::install(blake3_hex, base, image_size)
 }
 
-/// Number of null GC cell headers skipped by the `+0x6e03d8` guard (`GH #71`).
+/// Number of null/low/tagged GC cell headers skipped by the `+0x6e03d8` guard (`GH #71`, `GH #72`).
 pub fn gc_mark_null_skips() -> u64 {
     null_guards::gc_mark_null_skips()
 }

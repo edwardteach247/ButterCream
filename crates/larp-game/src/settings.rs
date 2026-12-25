@@ -1055,6 +1055,7 @@ pub const SETTINGS: &[Setting] = &[
         about: "Maximum VRAM kept for cached mip-stream textures (default auto scales with VRAM target up to 1024 MiB to prevent long-session leaks; choose no cap only if you have ample VRAM headroom).",
         target: Target::TextureCache,
         choices: &[
+            c("64mb", 64.0),
             c("256mb", 256.0),
             c("512mb", 512.0),
             c("1gb", 1024.0),
@@ -1612,7 +1613,7 @@ pub const SETTINGS_SCHEMA: &[SettingDef] = &[
     SettingDef { key: "reflex", env: "LARP_REFLEX", store: SettingStore::SettingsIni, default: "on (NVIDIA)", domain: "off|on|boost", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Performance", consumer_id: "larp_gpu::reflex" },
     SettingDef { key: "anti_lag2", env: "LARP_ANTILAG2", store: SettingStore::SettingsIni, default: "off", domain: "off|on", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Performance", consumer_id: "larp_gpu::antilag" },
     SettingDef { key: "texture_detail", env: "LARP_TEXTURE_DETAIL", store: SettingStore::SettingsIni, default: "full", domain: "full|1 level down|2 levels down|3 levels down", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Performance", consumer_id: "larp_gpu::cardmem::ask_texture_drop" },
-    SettingDef { key: "texture_cache", env: "LARP_KEPT_MIPS_MB", store: SettingStore::SettingsIni, default: "auto", domain: "256mb|512mb|1gb|2gb|4gb|no cap", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Performance", consumer_id: "larp_gpu::mips::set_kept_mips_cap" },
+    SettingDef { key: "texture_cache", env: "LARP_KEPT_MIPS_MB", store: SettingStore::SettingsIni, default: "auto", domain: "64mb|256mb|512mb|1gb|2gb|4gb|no cap", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Performance", consumer_id: "larp_gpu::mips::set_kept_mips_cap" },
     SettingDef { key: "ray_tracing", env: "LARP_RAY_TRACING", store: SettingStore::SettingsIni, default: "full", domain: "off|reduced|full", when: SettingApplyWhen::Restart, affects_shader_cache: false, f10_page: "Performance", consumer_id: "larp_hle::settings::apply_ray_tracing" },
     SettingDef { key: "distant_rt_shadows", env: "LARP_DISTANT_RT_SHADOWS", store: SettingStore::SettingsIni, default: "on", domain: "off|on", when: SettingApplyWhen::Restart, affects_shader_cache: true, f10_page: "Performance", consumer_id: "larp_gpu::pipeline::distant_rt_shadows" },
     SettingDef { key: "reflection_resolution", env: "LARP_REFLECTION_RESOLUTION", store: SettingStore::SettingsIni, default: "half", domain: "half|full", when: SettingApplyWhen::Restart, affects_shader_cache: false, f10_page: "Performance", consumer_id: "larp_hle::settings::apply_reflection_resolution" },

@@ -793,7 +793,7 @@ pub fn run(
     if gc_skips != 0 {
         tracing::warn!(
             skips = gc_skips,
-            "null_guards: skipped null GC cell headers at title+0x6e03d8 (GH #71)"
+            "null_guards: skipped null/low/tagged GC cell headers at title+0x6e03d8 (GH #71/#72)"
         );
     }
     let _ = larp_hle::gpu_details::record_run_outcome(
