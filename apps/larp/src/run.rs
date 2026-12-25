@@ -180,8 +180,18 @@ pub fn run(
     larp_hle::modules::dstorage::use_cache(cfg.cache_subdir("dstorage")?);
     let image = larp_loader::load(&prepared, &images)?;
     #[cfg(windows)]
-    if !image.is_large_page() {
-        prefetch_and_lock_guest_text(image.base());
+    {
+        if !image.is_large_page() {
+            prefetch_and_lock_guest_text(image.base());
+        }
+        let texthot = larp_bolt::large_pages::map_or_lock_texthot_with_state(
+            image.base(),
+            image.is_large_page(),
+        );
+        tracing::info!("{}", texthot.stage0_status());
+        if texthot.backing_ptr().is_none() && texthot.virtual_locked {
+            texthot.leak();
+        }
     }
     let want_bench = crate::viper_load::requested();
     let bench_res = if want_bench {

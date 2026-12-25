@@ -1033,6 +1033,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_EXPLICIT_READBACK_RINGS",
     "LARP_STREAM_PREWARM",
     "LARP_ASK_WHY",
+    "LARP_KB_THROTTLE_RAMP",
 ];
 
 const RUNTIME_ONLY_PREFIXES: &[&str] = &[
