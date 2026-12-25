@@ -1353,10 +1353,10 @@ fn replacements() {
                     continue;
                 };
                 let file_name = format!("{name}.{kind}");
-                let dir_bmg = out.join("battlemage");
-                expected_by_dir.entry(dir_bmg.clone()).or_default().insert(file_name.clone());
-                std::fs::create_dir_all(&dir_bmg).unwrap_or_else(|e| panic!("{}: {e}", dir_bmg.display()));
-                let to = dir_bmg.join(&file_name);
+                let dir_intel = out.join("intel");
+                expected_by_dir.entry(dir_intel.clone()).or_default().insert(file_name.clone());
+                std::fs::create_dir_all(&dir_intel).unwrap_or_else(|e| panic!("{}: {e}", dir_intel.display()));
+                let to = dir_intel.join(&file_name);
                 if modified(&to) < modified(path)
                     && let Err(e) = std::fs::copy(path, &to)
                 {
