@@ -152,6 +152,24 @@ struct HudlessTextures {
 }
 
 static HUD_TEXTURES: Mutex<Option<HudlessTextures>> = Mutex::new(None);
+/// True while `HUD_TEXTURES` holds allocated ring textures, allowing `presented`
+/// to skip locking when frame generation is off (`FG off` fast path).
+static HUD_TEXTURES_ALLOCATED: AtomicBool = AtomicBool::new(false);
+
+fn parse_hudless_ring_override(raw: Option<&str>) -> Option<usize> {
+    raw.and_then(|s| s.trim().parse::<usize>().ok()).map(|n| n.clamp(2, 6))
+}
+
+fn hudless_ring_len(swap_buffers: usize, own_mb: u32, override_ring: Option<usize>) -> usize {
+    if let Some(n) = override_ring {
+        return n.clamp(2, 6);
+    }
+    if own_mb != 0 && own_mb < crate::dlssfg::SMALL_CARD_MB {
+        3
+    } else {
+        swap_buffers.saturating_add(1).clamp(4, 6)
+    }
+}
 
 // Since the last line about it (every ten seconds): copies recorded,
 // presents tagged with one, presents with frame generation on that had
@@ -296,7 +314,15 @@ fn hudless_texture(target: &ID3D12Resource, id: u64) -> Option<ID3D12Resource> {
     };
     let size = [desc.Width as u32, desc.Height];
     let mut slot = lock(&HUD_TEXTURES);
-    let want_slots = (crate::host::swap_chain_buffer_count() as usize).saturating_add(1).clamp(4, 6);
+    let override_ring = {
+        static OVER: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+        *OVER.get_or_init(|| parse_hudless_ring_override(std::env::var("LARP_FG_HUDLESS_RING").ok().as_deref()))
+    };
+    let want_slots = hudless_ring_len(
+        crate::host::swap_chain_buffer_count() as usize,
+        crate::vendor::own_mb(),
+        override_ring,
+    );
     if slot
         .as_ref()
         .is_none_or(|t| t.size != size || t.format != format.0 || t.textures.len() < want_slots)
@@ -309,6 +335,7 @@ fn hudless_texture(target: &ID3D12Resource, id: u64) -> Option<ID3D12Resource> {
             .map(|_| crate::dlssfg::texture(&ours, D3D12_RESOURCE_STATE_COPY_DEST))
             .collect::<Option<Vec<_>>>()?;
         *slot = Some(HudlessTextures { size, format: format.0, textures });
+        HUD_TEXTURES_ALLOCATED.store(true, Ordering::Release);
     }
     let textures = &slot.as_ref()?.textures;
     let ring_len = textures.len();
@@ -400,15 +427,22 @@ pub(crate) fn presented(shown: &ID3D12Resource) -> Option<ID3D12Resource> {
     }
     if !wanted() {
         // Frame generation is off: skip mutexes and clock reads on the fast path,
-        // draining any copies queued right before it turned off so textures drop promptly.
-        if HUD_SUBMITTED_ANY.load(Ordering::Acquire) {
-            let drained = {
+        // draining any queued copies and releasing the ring once pending copies clear.
+        if HUD_TEXTURES_ALLOCATED.load(Ordering::Acquire) || HUD_SUBMITTED_ANY.load(Ordering::Acquire) {
+            // Lock order matches `hudless_texture`: HUD_TEXTURES -> HUD_PENDING -> HUD_SUBMITTED.
+            // Any already-recorded GPU list still holds `list.keep(&copy)`, so dropping the ring
+            // here is GPU-lifetime-safe and immediately reclaims VRAM when FG turns off.
+            let (drained_pending, drained_submitted, released) = {
+                let mut tex_slot = lock(&HUD_TEXTURES);
+                let mut pending = lock(&HUD_PENDING);
                 let mut submitted = lock(&HUD_SUBMITTED);
-                let out = std::mem::take(&mut *submitted);
+                let dp = std::mem::take(&mut *pending);
+                let ds = std::mem::take(&mut *submitted);
                 HUD_SUBMITTED_ANY.store(false, Ordering::Release);
-                out
+                HUD_TEXTURES_ALLOCATED.store(false, Ordering::Release);
+                (dp, ds, tex_slot.take())
             };
-            drop(drained);
+            drop((drained_pending, drained_submitted, released));
         }
         return None;
     }
@@ -426,25 +460,27 @@ pub(crate) fn presented(shown: &ID3D12Resource) -> Option<ID3D12Resource> {
     } else {
         HUD_COUNTS[HUD_MISSING].fetch_add(1, Ordering::Relaxed);
     }
-    // Every ten seconds: where the copies stand.
-    static REPORT: Mutex<Option<std::time::Instant>> = Mutex::new(None);
-    let mut report = lock(&REPORT);
-    let now = std::time::Instant::now();
-    if report.is_none_or(|last| now.duration_since(last) >= std::time::Duration::from_secs(10)) {
-        *report = Some(now);
-        drop(report);
-        let take = |n: usize| HUD_COUNTS[n].swap(0, Ordering::Relaxed);
-        tracing::debug!(
-            copies = take(HUD_COPIES),
-            tagged = take(HUD_TAGGED),
-            missing = take(HUD_MISSING),
-            composites = take(HUD_COMPOSITES),
-            again = take(HUD_AGAIN),
-            others = take(HUD_OTHERS),
-            busy = take(HUD_BUSY),
-            two_plane_fg_frames = TWO_PLANE_FG_FRAMES.load(Ordering::Relaxed),
-            "frame generation: hudless copies, last ten seconds"
-        );
+    // Every ten seconds (only when DEBUG logging is enabled): where the copies stand.
+    if tracing::enabled!(tracing::Level::DEBUG) {
+        static REPORT: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+        let mut report = lock(&REPORT);
+        let now = std::time::Instant::now();
+        if report.is_none_or(|last| now.duration_since(last) >= std::time::Duration::from_secs(10)) {
+            *report = Some(now);
+            drop(report);
+            let take = |n: usize| HUD_COUNTS[n].swap(0, Ordering::Relaxed);
+            tracing::debug!(
+                copies = take(HUD_COPIES),
+                tagged = take(HUD_TAGGED),
+                missing = take(HUD_MISSING),
+                composites = take(HUD_COMPOSITES),
+                again = take(HUD_AGAIN),
+                others = take(HUD_OTHERS),
+                busy = take(HUD_BUSY),
+                two_plane_fg_frames = TWO_PLANE_FG_FRAMES.load(Ordering::Relaxed),
+                "frame generation: hudless copies, last ten seconds"
+            );
+        }
     }
     first
 }
@@ -489,5 +525,18 @@ mod tests {
         let before = two_plane_fg_frames();
         note_two_plane_fg_frame();
         assert_eq!(two_plane_fg_frames(), before + 1);
+    }
+
+    #[test]
+    fn hudless_ring_caps_to_3_on_low_vram_and_honors_override() {
+        assert_eq!(hudless_ring_len(3, 7899, None), 3);
+        assert_eq!(hudless_ring_len(4, 8151, None), 3);
+        assert_eq!(hudless_ring_len(3, 12288, None), 4);
+        assert_eq!(hudless_ring_len(4, 0, None), 5);
+        assert_eq!(hudless_ring_len(6, 12288, None), 6);
+        assert_eq!(hudless_ring_len(3, 7899, Some(5)), 5);
+        assert_eq!(parse_hudless_ring_override(Some("1")), Some(2));
+        assert_eq!(parse_hudless_ring_override(Some("9")), Some(6));
+        assert_eq!(parse_hudless_ring_override(Some("bad")), None);
     }
 }
