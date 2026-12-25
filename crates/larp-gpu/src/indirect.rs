@@ -1283,6 +1283,33 @@ pub(crate) fn mdei_quad_pixels_enabled() -> bool {
     init()
 }
 
+/// Burn-in kill-switch allowing `CornerVs` indirect draws that write UAVs/stores
+/// to enter **non-reordered** `inline_gather` `corner_mdei` batches (strictly kept
+/// OUT of `PrePass` reordering; `n == 1` stays identical to solo expansion).
+/// (`LARP_CORNER_MDEI_UAV_INLINE=0` restores solo-only fallback; default ON.)
+#[inline(always)]
+pub(crate) fn mdei_corner_uav_inline_enabled() -> bool {
+    static STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    let s = STATE.load(std::sync::atomic::Ordering::Relaxed);
+    if s != 0 {
+        return s == 2;
+    }
+    #[cold]
+    #[inline(never)]
+    fn init() -> bool {
+        let on = !std::env::var("LARP_CORNER_MDEI_UAV_INLINE").is_ok_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+        });
+        STATE.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+        tracing::info!(
+            on,
+            "indirect: allow CornerVs UAV/store draws into non-reordered inline_gather MDEI (LARP_CORNER_MDEI_UAV_INLINE)"
+        );
+        on
+    }
+    init()
+}
+
 /// Burn-in kill-switch for mid-pass chunked `CornerVs` prepass batching
 /// (`LARP_CORNER_MIDPASS=0|off|false|no` restores the `!pass_has_drawn` gate
 /// so post-Draw-#0 `CornerVs` draws fall back to per-run `inline_gather`;
@@ -1537,6 +1564,15 @@ pub(crate) fn note_corner_quad_whole() {
     CORNER_QUAD_WHOLE_ADMITTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
+static CORNER_MDEI_UAV_ADMITTED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Stage 0 counter: `CornerVs` indirect draw with UAV/store writes admitted into non-reordered `inline_gather` MDEI.
+#[inline]
+pub(crate) fn note_corner_mdei_uav_admitted() {
+    CORNER_MDEI_UAV_ADMITTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Stage 0 counter: `CornerVs` indirect draw with `Quad::Pixels(nonzero, _)` admitted into `corner_mdei`
 /// (`variant == true` when `quad_pipeline` returned a distinct quad-masked PSO, `false` when it fell back whole).
 #[inline]
@@ -1633,6 +1669,7 @@ pub(crate) fn report_corner_indirect_stats() {
         corner_quad_whole = CORNER_QUAD_WHOLE_ADMITTED.load(std::sync::atomic::Ordering::Relaxed),
         corner_quad_pix_variant = CORNER_QUAD_PIX_VARIANT_ADMITTED.load(std::sync::atomic::Ordering::Relaxed),
         corner_quad_pix_fallback = CORNER_QUAD_PIX_FALLBACK_ADMITTED.load(std::sync::atomic::Ordering::Relaxed),
+        corner_mdei_uav_admitted = CORNER_MDEI_UAV_ADMITTED.load(std::sync::atomic::Ordering::Relaxed),
         corner_quad_p0 = CORNER_QUAD_PIX_MASK[0].load(std::sync::atomic::Ordering::Relaxed),
         corner_quad_p1 = CORNER_QUAD_PIX_MASK[1].load(std::sync::atomic::Ordering::Relaxed),
         corner_quad_p2 = CORNER_QUAD_PIX_MASK[2].load(std::sync::atomic::Ordering::Relaxed),

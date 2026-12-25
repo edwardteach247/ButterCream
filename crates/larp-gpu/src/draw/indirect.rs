@@ -754,7 +754,7 @@ impl State {
                 && !quad_resolved
                 && (!crate::indirect::mdei_quad_whole_enabled()
                     || !matches!(quad_class, Quad::Whole));
-            corner_mdei = corner_mdei_eligible(
+            corner_mdei = corner_mdei_eligible_with_uav_inline(
                 crate::indirect::corner_mdei_enabled(),
                 crate::indirect::corner_indirect_opt_enabled(),
                 crate::indirect::mdei_enabled(),
@@ -770,8 +770,12 @@ impl State {
                 !self.upload_blocks.is_empty(),
                 diag_capture,
                 !p.mesh && fsr_reactive_active(),
+                crate::indirect::mdei_corner_uav_inline_enabled(),
             ) && crate::indirect::corner_mdei_gather_ready();
             if corner_mdei {
+                if p.any_uav_writes || p.any_stores {
+                    crate::indirect::note_corner_mdei_uav_admitted();
+                }
                 if self.quad_mask.is_some() {
                     if quad_resolved {
                         crate::indirect::note_corner_quad_pixels_admitted(quad_was_variant);

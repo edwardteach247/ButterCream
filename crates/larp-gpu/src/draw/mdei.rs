@@ -5026,6 +5026,44 @@ pub(super) const fn mdei_defer_prepass_ok_with_midpass(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub(super) const fn corner_mdei_eligible_with_uav_inline(
+    corner_mdei_on: bool,
+    corner_opt_on: bool,
+    mdei_on: bool,
+    max: u32,
+    has_count: bool,
+    stride: u32,
+    offset: u64,
+    args_left_bytes: u64,
+    vertices_per_group: u32,
+    any_uav_writes: bool,
+    any_stores: bool,
+    has_quad_mask: bool,
+    has_upload_blocks: bool,
+    diag_capture: bool,
+    fsr_reactive: bool,
+    allow_uav_inline: bool,
+) -> bool {
+    corner_mdei_on
+        && corner_opt_on
+        && mdei_on
+        && max == 1
+        && !has_count
+        && stride >= 12
+        && stride.is_multiple_of(4)
+        && offset.is_multiple_of(4)
+        && args_left_bytes >= 12
+        && offset.saturating_add(stride as u64) <= u32::MAX as u64
+        && vertices_per_group != 0
+        && (allow_uav_inline || (!any_uav_writes && !any_stores))
+        && !has_quad_mask
+        && !has_upload_blocks
+        && !diag_capture
+        && !fsr_reactive
+}
+
 /// Eligibility predicate for batched `CornerVs` arg-expand MDEI (`LARP_CORNER_MDEI`),
 /// matching all existing MDEI safety guards plus `stride >= 12` (4B-aligned),
 /// `verts_per_group != 0`, and `!any_uav_writes && !any_stores`.
@@ -5048,23 +5086,24 @@ pub(super) const fn corner_mdei_eligible(
     diag_capture: bool,
     fsr_reactive: bool,
 ) -> bool {
-    corner_mdei_on
-        && corner_opt_on
-        && mdei_on
-        && max == 1
-        && !has_count
-        && stride >= 12
-        && stride.is_multiple_of(4)
-        && offset.is_multiple_of(4)
-        && args_left_bytes >= 12
-        && offset.saturating_add(stride as u64) <= u32::MAX as u64
-        && vertices_per_group != 0
-        && !any_uav_writes
-        && !any_stores
-        && !has_quad_mask
-        && !has_upload_blocks
-        && !diag_capture
-        && !fsr_reactive
+    corner_mdei_eligible_with_uav_inline(
+        corner_mdei_on,
+        corner_opt_on,
+        mdei_on,
+        max,
+        has_count,
+        stride,
+        offset,
+        args_left_bytes,
+        vertices_per_group,
+        any_uav_writes,
+        any_stores,
+        has_quad_mask,
+        has_upload_blocks,
+        diag_capture,
+        fsr_reactive,
+        false,
+    )
 }
 
 /// State compatibility predicate for appending an indirect draw onto the active MDEI run.
@@ -5357,6 +5396,39 @@ mod corner_midpass_tests {
         // `upload_blocks` remains strictly rejected.
         assert!(!corner_mdei_eligible(
             true, true, true, 1, false, 12, 0, 12, 384, false, false, false, true, false, false
+        ));
+    }
+
+    #[test]
+    fn corner_mdei_uav_inline_gate_keeps_prepass_blocked() {
+        // Legacy helper rejects UAV/store CornerVs draws.
+        assert!(!corner_mdei_eligible(
+            true, true, true, 1, false, 12, 0, 12, 384, true, false, false, false, false, false
+        ));
+        assert!(!corner_mdei_eligible(
+            true, true, true, 1, false, 12, 0, 12, 384, false, true, false, false, false, false
+        ));
+        // `allow_uav_inline=true` admits UAV/store CornerVs draws into inline_gather...
+        assert!(corner_mdei_eligible_with_uav_inline(
+            true, true, true, 1, false, 12, 0, 12, 384, true, false, false, false, false, false, true
+        ));
+        assert!(corner_mdei_eligible_with_uav_inline(
+            true, true, true, 1, false, 12, 0, 12, 384, false, true, false, false, false, false, true
+        ));
+        // ...kill-switch false still rejects them...
+        assert!(!corner_mdei_eligible_with_uav_inline(
+            true, true, true, 1, false, 12, 0, 12, 384, true, false, false, false, false, false, false
+        ));
+        // ...and `PrePass` reordering remains strictly blocked for UAV/store draws.
+        assert!(!corner_prepass_allowed_with_midpass(
+            true, true, PassHoistMode::PrePass, 1, 1, false, true, false
+        ));
+        // Other safety guards remain enforced even when `allow_uav_inline=true`.
+        assert!(!corner_mdei_eligible_with_uav_inline(
+            true, true, true, 1, false, 12, 0, 12, 384, true, false, true, false, false, false, true
+        ));
+        assert!(!corner_mdei_eligible_with_uav_inline(
+            true, true, true, 1, false, 12, 0, 12, 384, true, false, false, true, false, false, true
         ));
     }
 }
