@@ -9,8 +9,11 @@
 use std::collections::{BTreeMap, HashSet};
 
 use crate::emit::abi::{self, Candidate, Kind, Place, Plan};
+#[cfg(test)]
 use crate::emit::bitcode::V;
+#[cfg(test)]
 use crate::emit::shader::{MAX_DIRECT_SLOTS, SLOT_DIRECT_BASE, Shader};
+#[cfg(test)]
 use crate::emit::target_ir::{
     DescriptorClass, DirectHeapAccess, MidIrBlock, MidIrOp, MidIrProgram, MidIrVal,
     PromotedRootCbv, dxil_adapter::DxilDirectEmitter, emit_mid_ir,
@@ -41,23 +44,34 @@ struct PlaceUses {
 }
 
 /// Register assignments derived deterministically from an [`abi::Plan`].
+/// Only `dwords` is consumed by production telemetry (`emit/mod.rs`); full
+/// register maps and `MidIrProgram` emission remain test-verified until
+/// `FN2-GFX.3` Step B routes live codegen through `TableRegisters`.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct TableRegisters {
     /// Promoted root CBVs (`b<slot>` in `ROOT_CBV_SPACE`, starting at `SLOT_DIRECT_BASE`).
+    #[cfg(test)]
     pub cbvs: BTreeMap<Place, u8>,
     /// Raw buffer views bound by root address (`t<slot>`, byte range end).
+    #[cfg(test)]
     pub root_srvs: BTreeMap<Place, (u8, u32)>,
     /// Raw table SRVs (first), individual table views (next), and bundled views (last).
+    #[cfg(test)]
     pub views: BTreeMap<Place, (u8, (u32, u32))>,
     /// First register of views sharing one 1-DWORD SRV bundle (`Some(0)` when `bundle_raw`).
+    #[cfg(test)]
     pub shared_from: Option<u8>,
     /// True when `raw_tables` and `bundled` share one contiguous 1-DWORD SRV table.
+    #[cfg(test)]
     pub bundle_raw: bool,
     /// Table UAVs (`u<reg>`, `shape | 0x1000`).
+    #[cfg(test)]
     pub unordered: BTreeMap<Place, (u8, (u32, u32))>,
     /// Number of raw table SRVs occupying the lower raw shift slots before raw UAVs.
+    #[cfg(test)]
     pub unordered_shift_base: u8,
     /// Contiguous sampler heap runs: `(base_register, first_heap_sampler, count)`.
+    #[cfg(test)]
     pub sampler_runs: Vec<(u8, u32, u8)>,
     /// Root-signature DWORDs consumed by the source plan.
     pub dwords: u32,
@@ -65,6 +79,15 @@ pub(crate) struct TableRegisters {
 
 impl TableRegisters {
     /// Assigns deterministic direct-root and descriptor-table registers from `plan`.
+    #[cfg(not(test))]
+    pub(crate) fn from_plan(plan: &Plan) -> Self {
+        Self {
+            dwords: plan.dwords(),
+        }
+    }
+
+    /// Assigns deterministic direct-root and descriptor-table registers from `plan`.
+    #[cfg(test)]
     pub(crate) fn from_plan(plan: &Plan) -> Self {
         let mut r = Self {
             bundle_raw: plan.bundle_raw,
@@ -134,6 +157,7 @@ impl TableRegisters {
     /// Lowers all planned bindings into a backend-agnostic [`MidIrProgram`] plus
     /// the parallel array of constant descriptor/register index values referenced
     /// by each [`MidIrVal`] in `DirectHeapHandle`.
+    #[cfg(test)]
     pub(crate) fn to_mid_ir(&self, stage: HwStage) -> (MidIrProgram, Vec<u32>) {
         let mut ops = Vec::new();
         let mut indices = Vec::new();
@@ -199,7 +223,7 @@ pub(crate) fn emit_planned_bindings<E: crate::emit::target_ir::TargetEmitter>(
 }
 
 /// Lowers `regs` directly into DXIL handles in `shader`'s `block` via [`DxilDirectEmitter`].
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub(crate) fn emit_planned_bindings_to_dxil(
     stage: HwStage,
     regs: &TableRegisters,

@@ -6037,6 +6037,83 @@ type StageBindingTuple = (
     Option<u32>,
 );
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct GlobalRootLayout {
+    vs_max_ud: u32,
+    ps_max_ud: u32,
+    gfx_ps_direct_slots: u8,
+    direct_cbv_global: bool,
+    direct_srv_global: bool,
+}
+
+/// Computes `GlobalGfx`/`GlobalCompute` user-data caps and direct CBV/SRV mode.
+/// Matches `larp_shader::emit::lower` (`as_cbv = (direct_cbv || direct_sm66_bindless) && !direct_buffers_srv`)
+/// so AMD with `LARP_DIRECT_SM66_BINDLESS=1` selects root CBVs (`DATA_STATIC_WHILE_SET_AT_EXECUTE`)
+/// instead of SRVs, and `LARP_USER_DATA_DENSE=1` shrinks `VS`/`PS` user data to `20 + 20` (`50 + 7*2 = 64` DW).
+const fn global_root_layout(
+    dense: bool,
+    direct_views: bool,
+    direct_cbv: bool,
+    direct_sm66_bindless: bool,
+    direct_buffers_srv: bool,
+) -> GlobalRootLayout {
+    let vs_max_ud = if dense { 20 } else { 24 };
+    let ps_max_ud = if dense { 20 } else { 24 };
+    let gfx_ps_direct_slots = if dense { 7 } else { 3 };
+    let as_cbv = (direct_cbv || direct_sm66_bindless) && !direct_buffers_srv;
+    GlobalRootLayout {
+        vs_max_ud,
+        ps_max_ud,
+        gfx_ps_direct_slots,
+        direct_cbv_global: direct_views && as_cbv,
+        direct_srv_global: direct_views && !as_cbv,
+    }
+}
+
+#[cfg(test)]
+mod global_root_layout_tests {
+    use super::global_root_layout;
+
+    const GLOBAL_GFX_FIXED_DESC_DW: u32 = 10;
+
+    #[test]
+    fn global_gfx_dwords_match_dense_and_base_budgets() {
+        let base = global_root_layout(false, true, true, false, false);
+        assert_eq!((base.vs_max_ud, base.ps_max_ud, base.gfx_ps_direct_slots), (24, 24, 3));
+        let base_fixed = GLOBAL_GFX_FIXED_DESC_DW + base.vs_max_ud + base.ps_max_ud;
+        let base_direct = u32::from(base.gfx_ps_direct_slots) * 2;
+        assert_eq!(base_fixed, 58);
+        assert_eq!(base_direct, 6);
+        assert_eq!(base_fixed + base_direct, 64);
+
+        let dense = global_root_layout(true, true, true, false, false);
+        assert_eq!((dense.vs_max_ud, dense.ps_max_ud, dense.gfx_ps_direct_slots), (20, 20, 7));
+        let dense_fixed = GLOBAL_GFX_FIXED_DESC_DW + dense.vs_max_ud + dense.ps_max_ud;
+        let dense_direct = u32::from(dense.gfx_ps_direct_slots) * 2;
+        assert_eq!(dense_fixed, 50);
+        assert_eq!(dense_direct, 14);
+        assert_eq!(dense_fixed + dense_direct, 64);
+    }
+
+    #[test]
+    fn amd_sm66_bindless_selects_cbv_static_matching_lower() {
+        // AMD (`direct_cbv=false`) with `direct_sm66_bindless=1` must select CBV (`STAT`).
+        let amd = global_root_layout(false, true, false, true, false);
+        assert!(amd.direct_cbv_global);
+        assert!(!amd.direct_srv_global);
+
+        // `direct_buffers_srv=1` forces SRV (`VOL`) even when CBV/SM66 is enabled.
+        let srv = global_root_layout(true, true, true, true, true);
+        assert!(!srv.direct_cbv_global);
+        assert!(srv.direct_srv_global);
+
+        // Disabled `direct_views` emits neither direct CBV nor direct SRV slots.
+        let off = global_root_layout(true, false, true, true, false);
+        assert!(!off.direct_cbv_global);
+        assert!(!off.direct_srv_global);
+    }
+}
+
 /// Phase 12A (`LARP_GLOBAL_ROOT_SIG=1`): constructs or fetches one of the 3
 /// unified global root signatures (`GlobalMesh`, `GlobalVs`, `GlobalCompute`),
 /// embedding all 27 canonical static samplers at `s0..s26, space2` (0 dwords)
@@ -6061,9 +6138,16 @@ fn try_global_root_signature<'a>(
     const PS_MAX_UD: u32 = 24;
     const CS_MAX_UD: u32 = 24;
     const GLOBAL_CS_DIRECT_SRVS: u8 = 6;
-    const GLOBAL_GFX_PS_DIRECT_SRVS: u8 = 3;
-    let direct_srv_global = larp_shader::emit::direct_views() && !larp_shader::emit::direct_cbv();
-    let direct_cbv_global = larp_shader::emit::direct_views() && larp_shader::emit::direct_cbv();
+    let layout = global_root_layout(
+        larp_shader::emit::user_data_layout().0,
+        larp_shader::emit::direct_views(),
+        larp_shader::emit::direct_cbv(),
+        larp_shader::emit::direct_sm66_bindless(),
+        larp_shader::emit::direct_buffers_srv(),
+    );
+    let direct_srv_global = layout.direct_srv_global;
+    let direct_cbv_global = layout.direct_cbv_global;
+    let gfx_ps_direct_slots = layout.gfx_ps_direct_slots;
     let use_global_gfx = !compute && larp_shader::emit::global_gfx_rs_enabled();
 
     let mut bindings = Vec::with_capacity(stages.len());
@@ -6151,7 +6235,8 @@ fn try_global_root_signature<'a>(
                 return None;
             }
             let expected_reg = if is_pixel { larp_shader::emit::PS_USER_DATA_REG } else { 0 };
-            if dwords > VS_MAX_UD || (dwords > 0 && u32::from(t.user_data_reg) != expected_reg) {
+            let max_ud = if is_pixel { layout.ps_max_ud } else { layout.vs_max_ud };
+            if dwords > max_ud || (dwords > 0 && u32::from(t.user_data_reg) != expected_reg) {
                 return None;
             }
             let mut root_cbvs = Vec::with_capacity(t.root_cbvs.len());
@@ -6160,7 +6245,7 @@ fn try_global_root_signature<'a>(
                     s if direct_cbv_global
                         && is_pixel
                         && s >= larp_shader::emit::SLOT_DIRECT_BASE
-                        && s < larp_shader::emit::SLOT_DIRECT_BASE + GLOBAL_GFX_PS_DIRECT_SRVS =>
+                        && s < larp_shader::emit::SLOT_DIRECT_BASE + gfx_ps_direct_slots =>
                     {
                         8 + u32::from(s - larp_shader::emit::SLOT_DIRECT_BASE)
                     }
@@ -6180,7 +6265,7 @@ fn try_global_root_signature<'a>(
                     s if direct_srv_global
                         && is_pixel
                         && s >= larp_shader::emit::SLOT_DIRECT_BASE
-                        && s < larp_shader::emit::SLOT_DIRECT_BASE + GLOBAL_GFX_PS_DIRECT_SRVS =>
+                        && s < larp_shader::emit::SLOT_DIRECT_BASE + gfx_ps_direct_slots =>
                     {
                         8 + u32::from(s - larp_shader::emit::SLOT_DIRECT_BASE)
                     }
@@ -6342,7 +6427,7 @@ fn try_global_root_signature<'a>(
                 D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
                     | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED
             }
-            // 3 = GlobalGfx (Phase 20A unified VS+PS and MS+PS, 58 + 3×2 direct SRV/CBV = 64 dwords)
+            // 3 = GlobalGfx (Phase 20A unified VS+PS and MS+PS, 58 + 3×2 or dense 50 + 7×2 = 64 dwords)
             3 => {
                 let pvis = D3D12_SHADER_VISIBILITY_PIXEL;
                 push_desc(&mut params, &mut param_keys, srv, larp_shader::emit::SLOT_STRIDES, vol, all);
@@ -6351,18 +6436,18 @@ fn try_global_root_signature<'a>(
                 push_table(&mut params, &mut ranges, &mut param_keys, larp_shader::emit::SLOT_TABLES_PS, pvis);
                 push_desc(&mut params, &mut param_keys, srv, 2, vol, all);
                 push_desc(&mut params, &mut param_keys, srv, 3, vol, all);
-                push_user_data(&mut params, &mut param_keys, VS_MAX_UD, 0, all);
+                push_user_data(&mut params, &mut param_keys, layout.vs_max_ud, 0, all);
                 push_user_data(
                     &mut params,
                     &mut param_keys,
-                    PS_MAX_UD,
+                    layout.ps_max_ud,
                     u32::from(larp_shader::emit::PS_USER_DATA_REG),
                     pvis,
                 );
                 if direct_srv_global || direct_cbv_global {
                     let direct_pt = if direct_cbv_global { cbv } else { srv };
                     let direct_flags = if direct_cbv_global { stat } else { vol };
-                    for k in 0..GLOBAL_GFX_PS_DIRECT_SRVS {
+                    for k in 0..gfx_ps_direct_slots {
                         push_desc(
                             &mut params,
                             &mut param_keys,

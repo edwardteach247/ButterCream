@@ -40,6 +40,10 @@ const CACHE_VERSION: u32 = 3;
 const VERSION_RV: u32 = 5;
 
 /// Root-view switches omitted from the `LARP_CACHE_KEY_RV` neutral key (`11d`).
+/// Note: `LARP_DIRECT_SM66_BINDLESS`, `LARP_USER_DATA_DENSE`, and `LARP_UNIFIED_ABI_PLANNER`
+/// are already registered in `larp_shader::SWITCHES` (hashed when set/non-empty, omitted when
+/// unset/empty). Do NOT add `LARP_DIRECT_SM66_BINDLESS` or `LARP_USER_DATA_DENSE` here: both
+/// alter DXIL even for shaders with zero direct-view candidates (`lower.rs:13194`, `21671+`).
 const RV_SWITCHES: [&str; 5] = [
     "LARP_ROOT_VIEWS",
     "LARP_DIRECT_CBV",
@@ -48,6 +52,65 @@ const RV_SWITCHES: [&str; 5] = [
     "LARP_DIRECT_BUFFERS_SRV",
 ];
 const RV_TAG: &[u8] = b"COMPILE-SPEED-1 rv-neutral key v1";
+
+#[cfg(test)]
+mod fn2_switch_tests {
+    use super::{RV_SWITCHES, hash_active_switches_from};
+
+    const FN2_SWITCHES: [&str; 3] = [
+        "LARP_DIRECT_SM66_BINDLESS",
+        "LARP_USER_DATA_DENSE",
+        "LARP_UNIFIED_ABI_PLANNER",
+    ];
+
+    #[test]
+    fn fn2_abi_switches_are_keyed_and_never_omitted_from_rv_neutral_key() {
+        let digest = |omit_rv: bool, vars: &[(&str, &str)]| {
+            let mut h = blake3::Hasher::new();
+            hash_active_switches_from(&mut h, larp_shader::SWITCHES, omit_rv, |name| {
+                vars.iter()
+                    .find(|(k, _)| *k == name)
+                    .map(|(_, v)| std::ffi::OsString::from(v))
+            });
+            *h.finalize().as_bytes()
+        };
+
+        for &sw in &FN2_SWITCHES {
+            assert!(
+                larp_shader::SWITCHES.contains(&sw),
+                "{sw} must stay registered in larp_shader::SWITCHES"
+            );
+            assert!(
+                !RV_SWITCHES.contains(&sw),
+                "{sw} must not be omitted from LARP_CACHE_KEY_RV neutral keys"
+            );
+        }
+
+        for omit_rv in [false, true] {
+            let base = digest(omit_rv, &[]);
+            assert_eq!(
+                base,
+                digest(
+                    omit_rv,
+                    &[
+                        ("LARP_DIRECT_SM66_BINDLESS", ""),
+                        ("LARP_USER_DATA_DENSE", ""),
+                        ("LARP_UNIFIED_ABI_PLANNER", ""),
+                    ],
+                )
+            );
+            let d_sm66 = digest(omit_rv, &[("LARP_DIRECT_SM66_BINDLESS", "1")]);
+            let d_dense = digest(omit_rv, &[("LARP_USER_DATA_DENSE", "1")]);
+            let d_abi = digest(omit_rv, &[("LARP_UNIFIED_ABI_PLANNER", "1")]);
+            assert_ne!(base, d_sm66);
+            assert_ne!(base, d_dense);
+            assert_ne!(base, d_abi);
+            assert_ne!(d_sm66, d_dense);
+            assert_ne!(d_sm66, d_abi);
+            assert_ne!(d_dense, d_abi);
+        }
+    }
+}
 
 /// `LARP_CACHE_KEY_RV` mode (`0`/`off`, `1`/`on`, `check`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

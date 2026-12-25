@@ -1825,7 +1825,7 @@ fn lower_with_word_cap(parts: &Parts) -> Result<Lowered, ShaderError> {
     // Keep list words under the stage's cap (within ButterCream's 64-DWORD `GlobalGfx` budget).
     // A program that exceeds its cap is lowered again with only the words that leave room for
     // its other user data plus the reclaimed table bases, then without words if that still passes.
-    if user_table_words()
+    if user_data_dense()
         && let Ok(l) = &lowered
         && rounded_user_dwords(l) > user_words_cap(parts.native.stage)
         && l.user_data.iter().any(is_table_word)
@@ -2324,12 +2324,17 @@ fn direct_candidates_unified(
 ) -> Vec<((u8, u32), u32, u32)> {
     use super::abi::{self, Bundle, Candidate, Kind};
     let stage = parts.native.stage;
+    let dense = user_data_dense();
     let max_direct_dwords = (stage_cap as u32).saturating_mul(2);
-    let non_ud_dwords = direct_budget(stage).saturating_sub(if user_data_dense() {
-        user_words_cap(stage)
+    let non_ud_dwords = if stage != HwStage::Cs && dense {
+        abi::GLOBAL_GFX_FREE_WITH_DENSE_DWORDS
     } else {
-        0
-    });
+        direct_budget(stage).saturating_sub(if dense {
+            user_words_cap(stage)
+        } else {
+            0
+        })
+    };
     let budget = max_direct_dwords.min(non_ud_dwords);
     if budget < 2 {
         return Vec::new();
@@ -2458,11 +2463,18 @@ fn lower_with_ieee<'a>(
     let (mut ask, mut together, mut wavewise) = (HashSet::new(), HashSet::new(), HashSet::new());
     // V3-5.5: cap direct root constants/views to the unified global root-signature
     // capacity per stage so `LARP_DIRECT_CBV=1` / `LARP_DIRECT_ALONE=1` never kicks
-    // shaders off `GlobalCompute` (6 slots) or `GlobalGfx` (PS: 3 slots, VS/MS/GS: 0).
+    // shaders off `GlobalCompute` (6 slots) or `GlobalGfx` (PS: 3 slots, or 7 with
+    // `LARP_USER_DATA_DENSE=1`; VS/MS/GS: 0).
     let stage_cap = if global_root_sig_enabled() {
         match parts.native.stage {
             HwStage::Cs => 6usize,
-            HwStage::Ps if global_gfx_rs_enabled() => 3usize,
+            HwStage::Ps if global_gfx_rs_enabled() => {
+                if user_data_dense() {
+                    (super::abi::GLOBAL_GFX_FREE_WITH_DENSE_DWORDS / 2) as usize
+                } else {
+                    (super::abi::GLOBAL_GFX_FREE_DWORDS / 2) as usize
+                }
+            }
             _ if global_gfx_rs_enabled() => 0usize,
             _ => usize::from(super::shader::MAX_DIRECT_SLOTS),
         }
