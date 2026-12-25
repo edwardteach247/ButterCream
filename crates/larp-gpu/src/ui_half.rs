@@ -111,6 +111,10 @@ pub(crate) fn wanted(
         && !custom_layout
 }
 
+fn shares_for_ui_half(share_pool: bool, budget: Option<u64>, fits_half: bool) -> bool {
+    share_pool || (fits_half && budget.is_some_and(crate::texheap::is_ultra_low_vram_budget))
+}
+
 pub(crate) fn wanted_now(
     width: u64,
     height: u32,
@@ -124,6 +128,7 @@ pub(crate) fn wanted_now(
         return false;
     }
     let fits = crate::output_mode::fits(HALF.0 as u32, HALF.1);
+    let budget = crate::cardmem::figures().map(|f| f.budget);
     enabled_now(fits)
         && wanted(
             width,
@@ -132,7 +137,7 @@ pub(crate) fn wanted_now(
             flags,
             mips,
             at,
-            crate::cardmem::share_pool(),
+            shares_for_ui_half(crate::cardmem::share_pool(), budget, fits),
             fits,
             custom_layout,
         )
@@ -279,6 +284,16 @@ mod tests {
             assert!(enabled_for(Some(on), gtx_1080, false), "on={on}");
         }
         assert!(!ui(0, true, false, false));
+
+        // Ultra-low-VRAM (<= 4.5 GiB) with <= 1080p output decouples from `cardmem::share_pool()`,
+        // which returns false when `rt_off && !on_wine && !has_explicit && budget < 10 GiB`.
+        assert!(shares_for_ui_half(false, gtx_970m, true));
+        assert!(shares_for_ui_half(false, boundary, true));
+        assert!(!shares_for_ui_half(false, gtx_970m, false));
+        assert!(!shares_for_ui_half(false, above_boundary, true));
+        assert!(!shares_for_ui_half(false, gtx_1080, true));
+        assert!(!shares_for_ui_half(false, rtx_3080ti, true));
+        assert!(shares_for_ui_half(true, rtx_3080ti, true));
     }
 
     #[test]
