@@ -29,138 +29,16 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-/// Stall threshold above which the two-stage limiter resets its reserve and phase.
-pub(crate) const STALL_RESET_GAP: Duration = Duration::from_millis(250);
-const RESERVE_MIN: Duration = Duration::from_millis(1);
-const RESERVE_MAX: Duration = Duration::from_millis(6);
-const RESERVE_MARGIN: Duration = Duration::from_micros(300);
-const RESERVE_INITIAL: Duration = Duration::from_millis(4);
-/// Overrun reporting threshold (sub-100 us pre-`Present()` precision target).
-const REPORT_OVERRUN: Duration = Duration::from_micros(100);
-/// Final QPC spin tail budget (`<= 200 us`).
-const SPIN_TAIL: Duration = Duration::from_micros(200);
-const MIN_CAPPED_FPS: u32 = 30;
-const MAX_CAPPED_FPS: u32 = 240;
-
-/// Single mutually-exclusive pacing owner for the current frame.
-#[repr(u8)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum CadenceAuthority {
-    VendorLatencySdk = 0,
-    UncappedRenderGate = 1,
-    TwoStageFlatLimiter = 2,
-    FrameGenPaced = 3,
-}
-
-impl CadenceAuthority {
-    #[inline]
-    pub(crate) const fn from_u8(v: u8) -> Self {
-        match v {
-            0 => Self::VendorLatencySdk,
-            1 => Self::UncappedRenderGate,
-            2 => Self::TwoStageFlatLimiter,
-            3 => Self::FrameGenPaced,
-            _ => Self::UncappedRenderGate,
-        }
-    }
-
-    #[inline]
-    pub(crate) const fn as_str(self) -> &'static str {
-        match self {
-            Self::VendorLatencySdk => "VendorLatencySdk",
-            Self::UncappedRenderGate => "UncappedRenderGate",
-            Self::TwoStageFlatLimiter => "TwoStageFlatLimiter",
-            Self::FrameGenPaced => "FrameGenPaced",
-        }
-    }
-}
-
-/// Pure inputs determining which [`CadenceAuthority`] owns pacing.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct AuthorityInputs {
-    pub(crate) fg_active: bool,
-    pub(crate) reflex_sleep_pacing: bool,
-    pub(crate) reflex_has_limit: bool,
-    pub(crate) antilag_ready: bool,
-    pub(crate) cap_fps: u32,
-    pub(crate) present_gate_enabled: bool,
-}
-
-/// Resolves the single mutually-exclusive [`CadenceAuthority`] from runtime inputs.
-#[inline]
-pub(crate) const fn select_authority(inputs: AuthorityInputs) -> CadenceAuthority {
-    let capped = inputs.cap_fps >= MIN_CAPPED_FPS && inputs.cap_fps <= MAX_CAPPED_FPS;
-    if inputs.fg_active {
-        CadenceAuthority::FrameGenPaced
-    } else if inputs.reflex_sleep_pacing && (!capped || inputs.reflex_has_limit) {
-        CadenceAuthority::VendorLatencySdk
-    } else if inputs.antilag_ready && !capped {
-        CadenceAuthority::VendorLatencySdk
-    } else if capped && inputs.present_gate_enabled {
-        CadenceAuthority::TwoStageFlatLimiter
-    } else {
-        CadenceAuthority::UncappedRenderGate
-    }
-}
-
-/// Whether Mode B (`present_pacer.rs` closed-loop render gate) is permitted to sleep.
-#[inline]
-pub(crate) const fn allows_render_gate_sleep(
-    authority: CadenceAuthority,
-    present_pacer_enabled: bool,
-) -> bool {
-    matches!(authority, CadenceAuthority::UncappedRenderGate) && present_pacer_enabled
-}
-
-/// Whether legacy `frame.rs` origin sleep is permitted. Always `false` under
-/// the single-authority engine: Mode A uses vendor SDK sleep, Mode B uses
-/// `present_pacer`, Mode C splits `FLIP` + [`pre_present_gate`], Mode D uses FG.
-#[inline]
-pub(crate) const fn allows_origin_sleep(_authority: CadenceAuthority) -> bool {
-    false
-}
-
-/// Whether Mode C (`TwoStageFlatLimiter`) owns the `FLIP` split deadline + pre-`Present()` gate.
-#[inline]
-pub(crate) const fn allows_two_stage_gate(authority: CadenceAuthority) -> bool {
-    matches!(authority, CadenceAuthority::TwoStageFlatLimiter)
-}
-
-/// Whether Mode A (`VendorLatencySdk`) owns submission sleep.
-#[inline]
-pub(crate) const fn allows_vendor_sdk_sleep(authority: CadenceAuthority) -> bool {
-    matches!(authority, CadenceAuthority::VendorLatencySdk)
-}
-
-/// Maximum absorption jitter before restarting the grid: `min(3% of interval, 500 us)`.
-#[inline]
-pub(crate) fn wake_tolerance(interval: Duration) -> Duration {
-    (interval.saturating_mul(3) / 100).min(Duration::from_micros(500))
-}
-
-/// Refines rounded microsecond intervals for standard refresh caps (`30/60/92/120/144/165/240`)
-/// to exact integer-nanosecond periods (sub-0.5 ns drift per frame).
-pub(crate) fn precise_period(period: Duration) -> Duration {
-    let us = period.as_micros();
-    if us == 0 {
-        return period;
-    }
-    let fps = (1_000_000 + us / 2) / us;
-    if fps > 0 {
-        let rounded_us = (1_000_000 + fps / 2) / fps;
-        if rounded_us == us {
-            return Duration::from_nanos(((1_000_000_000 + fps / 2) / fps) as u64);
-        }
-    }
-    period
-}
-
-fn parse_default_on(raw: Option<&str>) -> bool {
-    !matches!(
-        raw.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
-        Some("0" | "off" | "false" | "no")
-    )
-}
+pub(crate) use larp_d3d12_exec::cadence::{
+    AuthorityInputs, CadenceAuthority, TwoStageState, allows_render_gate_sleep,
+    allows_two_stage_gate, parse_default_on, select_authority,
+};
+#[cfg(test)]
+pub(crate) use larp_d3d12_exec::cadence::{
+    RESERVE_INITIAL, allows_origin_sleep, allows_vendor_sdk_sleep,
+    precise_period, wake_tolerance,
+};
+use larp_d3d12_exec::cadence::SPIN_TAIL;
 
 /// Kill-switch for Mode C Two-Stage Flat Limiter (`LARP_PRESENT_GATE=0` disables; default ON).
 pub(crate) fn present_gate_enabled() -> bool {
@@ -277,124 +155,6 @@ pub(crate) fn two_plane_fg_frames() -> u64 {
     TWO_PLANE_FG_FRAMES.load(Ordering::Relaxed)
 }
 
-/// Pending second-stage deadline armed at `FLIP` for consumption right before `Present()`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct GateToken {
-    pub(crate) deadline: Instant,
-    pub(crate) released: Instant,
-    pub(crate) reserve: Duration,
-    pub(crate) interval: Duration,
-}
-
-/// Outcome of one [`TwoStageState::complete_gate`] call.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct GateOutcome {
-    pub(crate) held: bool,
-    pub(crate) overrun: bool,
-    pub(crate) stall_reset: bool,
-    pub(crate) blocked: Duration,
-    pub(crate) late: Duration,
-    pub(crate) anchored_deadline: Instant,
-    pub(crate) reserve: Duration,
-}
-
-/// Pure, testable state machine for Mode C (`TwoStageFlatLimiter`).
-#[derive(Default)]
-pub(crate) struct TwoStageState {
-    pending: Option<GateToken>,
-    last_complete: Option<Instant>,
-    peak_work: Duration,
-}
-
-impl TwoStageState {
-    pub(crate) const fn new() -> Self {
-        Self {
-            pending: None,
-            last_complete: None,
-            peak_work: Duration::ZERO,
-        }
-    }
-
-    /// Computes the stage-1 coarse release time (`deadline - reserve`) and arms
-    /// the stage-2 pre-`Present()` [`GateToken`] on one shared `FLIP` deadline.
-    pub(crate) fn split_flip(
-        &mut self,
-        now: Instant,
-        interval: Duration,
-        deadline: Instant,
-        planned: Duration,
-    ) -> Option<Instant> {
-        let period = precise_period(interval);
-        if period < Duration::from_millis(4) || planned.is_zero() {
-            self.pending = None;
-            return None;
-        }
-        if self.pending.take().is_some()
-            || self
-                .last_complete
-                .is_none_or(|prev| now.saturating_duration_since(prev) > STALL_RESET_GAP)
-        {
-            self.peak_work = RESERVE_INITIAL;
-        }
-        // Allow up to 55% of the frame interval within the 6 ms ceiling (120 FPS headroom).
-        let reserve =
-            (self.peak_work + RESERVE_MARGIN).clamp(RESERVE_MIN, RESERVE_MAX.min(period * 55 / 100));
-        let release_at = deadline.checked_sub(reserve.min(planned))?;
-        self.pending = Some(GateToken {
-            deadline,
-            released: release_at,
-            reserve,
-            interval: period,
-        });
-        Some(release_at)
-    }
-
-    /// Consumes the armed [`GateToken`] right before `Present()`, running `wait_fn`
-    /// only when arriving ahead of `deadline`, resetting cleanly on `>250 ms` stalls.
-    pub(crate) fn complete_gate(
-        &mut self,
-        ready: Instant,
-        wait_fn: impl FnOnce(Instant) -> Instant,
-    ) -> Option<GateOutcome> {
-        let token = self.pending.take()?;
-        let held = ready < token.deadline;
-        let entry = if held { wait_fn(token.deadline) } else { ready };
-        let blocked = entry.saturating_duration_since(ready);
-        let late = entry.saturating_duration_since(token.deadline);
-        let stall_reset = entry.saturating_duration_since(token.released) > STALL_RESET_GAP;
-        let overrun = held && late > REPORT_OVERRUN;
-        if stall_reset {
-            self.peak_work = RESERVE_INITIAL;
-            self.last_complete = None;
-        } else {
-            let work = ready.saturating_duration_since(token.released);
-            self.peak_work = work
-                .max(self.peak_work.saturating_sub(self.peak_work / 500))
-                .min(RESERVE_MAX - RESERVE_MARGIN);
-            self.last_complete = Some(entry);
-        }
-        let anchored_deadline = if ready <= token.deadline && late <= wake_tolerance(token.interval) {
-            token.deadline
-        } else {
-            entry
-        };
-        Some(GateOutcome {
-            held,
-            overrun,
-            stall_reset,
-            blocked,
-            late,
-            anchored_deadline,
-            reserve: token.reserve,
-        })
-    }
-
-    #[cfg(test)]
-    fn peak(&self) -> Duration {
-        self.peak_work
-    }
-}
-
 static TWO_STAGE: Mutex<TwoStageState> = Mutex::new(TwoStageState::new());
 static GATE_ARMED: AtomicBool = AtomicBool::new(false);
 
@@ -422,7 +182,7 @@ pub(crate) fn clear_two_stage_gate() {
     if !GATE_ARMED.swap(false, Ordering::AcqRel) {
         return;
     }
-    TWO_STAGE.lock().unwrap_or_else(|e| e.into_inner()).pending = None;
+    TWO_STAGE.lock().unwrap_or_else(|e| e.into_inner()).clear_pending();
 }
 
 /// Sub-100 us pre-`Present()` high-resolution wait for Mode C (`TwoStageFlatLimiter`).
@@ -443,10 +203,10 @@ pub(crate) fn pre_present_gate() {
     let ready = Instant::now();
     let outcome = {
         let mut state = TWO_STAGE.lock().unwrap_or_else(|e| e.into_inner());
-        let token = state.pending.take();
+        let token = state.take_pending();
         GATE_ARMED.store(false, Ordering::Release);
         let Some(token) = token else { return };
-        state.pending = Some(token);
+        state.set_pending(token);
         drop(state);
         // Perform the sleep outside `TWO_STAGE` lock so `FLIP` never blocks on it.
         let entry = if ready < token.deadline {
@@ -470,7 +230,7 @@ pub(crate) fn pre_present_gate() {
             ready
         };
         let mut state = TWO_STAGE.lock().unwrap_or_else(|e| e.into_inner());
-        state.pending = Some(token);
+        state.set_pending(token);
         state.complete_gate(ready, |_| entry)
     };
     if let Some(out) = outcome {
@@ -663,7 +423,7 @@ mod tests {
         assert!(!out3.held);
         assert!(out3.stall_reset);
         assert_eq!(out3.anchored_deadline, stalled_at);
-        assert_eq!(st.peak(), RESERVE_INITIAL);
+        assert_eq!(st.peak_work(), RESERVE_INITIAL);
         assert_eq!(effective_flip_queue_depth(), 1);
     }
 

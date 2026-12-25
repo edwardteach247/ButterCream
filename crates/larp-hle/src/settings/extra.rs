@@ -812,4 +812,86 @@ mod tests {
         let ts = &STARTS[start("texture_sharpness").expect("texture_sharpness")];
         assert_eq!(ts.values.iter().map(|v| v.0).collect::<Vec<_>>(), vec!["sharp", "soft", "off"]);
     }
+
+    #[test]
+    fn starts_match_settings_schema_and_restart_forwarding() {
+        use larp_game::settings::{
+            SETTINGS_SCHEMA, SettingStore, map_menu_ini_value, restart_forwarded_env_vars,
+            setting_def,
+        };
+        use std::collections::HashSet;
+
+        let forwarded: HashSet<&str> = restart_forwarded_env_vars()
+            .into_iter()
+            .map(|e| e.key)
+            .collect();
+
+        let mut start_keys = HashSet::new();
+        for o in STARTS {
+            assert!(start_keys.insert(o.key), "duplicate STARTS key: {}", o.key);
+            let def = setting_def(o.key)
+                .unwrap_or_else(|| panic!("STARTS key `{}` missing from SETTINGS_SCHEMA", o.key));
+            let expected_store = match o.store {
+                Store::Menu => SettingStore::MenuStyle,
+                Store::Controls => SettingStore::ControlsIni,
+                Store::NrIni => SettingStore::NrIni,
+                Store::SettingsIni => SettingStore::SettingsIni,
+            };
+            assert_eq!(def.store, expected_store, "store mismatch for {}", o.key);
+            let expected_env = o.first.filter(|f| !f.starts_with("--")).unwrap_or("");
+            assert_eq!(def.env, expected_env, "env mismatch for {}", o.key);
+            assert!(!def.consumer_id.is_empty(), "empty consumer_id for {}", o.key);
+
+            if o.store == Store::Menu && !expected_env.is_empty() {
+                assert!(
+                    forwarded.contains(o.key),
+                    "Store::Menu key `{}` ({expected_env}) is NOT forwarded by restart_forwarded_env_vars()",
+                    o.key
+                );
+                let any_mapped = o
+                    .values
+                    .iter()
+                    .any(|(raw, _)| map_menu_ini_value(o.key, raw).is_some());
+                assert!(
+                    any_mapped,
+                    "map_menu_ini_value(`{}`) returned None for every declared value",
+                    o.key
+                );
+                assert_eq!(
+                    map_menu_ini_value(o.key, "__invalid_sentinel__"),
+                    None,
+                    "map_menu_ini_value(`{}`) accepted invalid sentinel",
+                    o.key
+                );
+            }
+        }
+
+        // Bidirectional check: every MenuStyle / ControlsIni / NrIni schema entry must exist in STARTS.
+        for def in SETTINGS_SCHEMA {
+            if matches!(
+                def.store,
+                SettingStore::MenuStyle | SettingStore::ControlsIni | SettingStore::NrIni
+            ) {
+                assert!(
+                    start_keys.contains(def.key),
+                    "SETTINGS_SCHEMA entry `{}` ({:?}) missing from extra::STARTS",
+                    def.key,
+                    def.store
+                );
+            }
+        }
+
+        // Explicit verification of the 6 previously drifted Store::Menu keys.
+        for key in [
+            "panel_advanced_info",
+            "upscaler_sharpener",
+            "raw_reflections",
+            "texture_sharpness",
+            "color_filter",
+            "phone_touch",
+        ] {
+            assert!(start_keys.contains(key), "missing {key} in STARTS");
+            assert!(forwarded.contains(key), "missing {key} in restart_forwarded_env_vars()");
+        }
+    }
 }

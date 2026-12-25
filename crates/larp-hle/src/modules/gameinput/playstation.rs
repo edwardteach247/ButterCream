@@ -19,11 +19,15 @@
 //! reader opens Sony's pads only; other HID pads are [`super::generic`]'s.
 
 use super::{
-    A, B, DOWN, GUIDE, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PadState, RIGHT, RIGHT_SHOULDER,
-    RIGHT_STICK, UP, VIEW, X, Y,
+    A, B, DOWN, EDGE_FN_L, EDGE_FN_R, EDGE_LEFT_PADDLE, EDGE_RIGHT_PADDLE, GUIDE, LEFT,
+    LEFT_SHOULDER, LEFT_STICK, MENU, PadState, RIGHT, RIGHT_SHOULDER, RIGHT_STICK, UP, VIEW, X, Y,
 };
+#[cfg(any(windows, test))]
+use super::EDGE_BUTTONS_MASK;
 
 const SONY: u16 = 0x054C;
+/// DualSense Edge product ID (`0x0DF2`).
+pub(super) const DUALSENSE_EDGE_PID: u16 = 0x0DF2;
 /// The DualShock 4 wireless adapter: a USB device that sends the USB
 /// reports of the pad paired with it, and reports while no pad is.
 const DONGLE: u16 = 0x0BA0;
@@ -716,6 +720,29 @@ fn stick_axis(v: u8) -> f32 {
     (from_centre / if v < 128 { 128.0 } else { 127.0 }).clamp(-1.0, 1.0)
 }
 
+/// Decodes DualSense Edge (`PID 0x0DF2`) extended bits from `buttons[2]`
+/// per Linux `hid-playstation.c`:
+/// - bit 4 (`0x10`): FnL (`DS_EDGE_BUTTONS_FN1`)
+/// - bit 5 (`0x20`): FnR (`DS_EDGE_BUTTONS_FN2`)
+/// - bit 6 (`0x40`): Left back paddle (`L4` / `DS_EDGE_BUTTONS_LEFT_PADDLE`)
+/// - bit 7 (`0x80`): Right back paddle (`R4` / `DS_EDGE_BUTTONS_RIGHT_PADDLE`)
+fn parse_edge_buttons(byte2: u8) -> u32 {
+    let mut out = 0u32;
+    if byte2 & 0x10 != 0 {
+        out |= EDGE_FN_L;
+    }
+    if byte2 & 0x20 != 0 {
+        out |= EDGE_FN_R;
+    }
+    if byte2 & 0x40 != 0 {
+        out |= EDGE_LEFT_PADDLE;
+    }
+    if byte2 & 0x80 != 0 {
+        out |= EDGE_RIGHT_PADDLE;
+    }
+    out
+}
+
 /// The pad in one input report, `None` for a report of another kind.
 /// `bluetooth`: the pad is connected over Bluetooth, where the DualSense's
 /// full report is 0x31 (one byte further in) and 0x01 is the short report
@@ -724,15 +751,29 @@ fn stick_axis(v: u8) -> f32 {
 /// triggers, as in the DualSense's short one), and its full Bluetooth report
 /// 0x11 is that two bytes further in; 0x11 is never a USB report, so it
 /// needs no transport.
+#[cfg(test)]
 pub(super) fn parse(pad: Sony, report: &[u8], bluetooth: bool) -> Option<PadState> {
+    parse_with_edge(pad, report, bluetooth, false)
+}
+
+/// Same as [`parse`], additionally decoding DualSense Edge (`PID 0x0DF2`)
+/// back-paddle and Fn buttons from full USB (`0x01`) / BT (`0x31`) reports
+/// when `is_edge` is true.
+pub(super) fn parse_with_edge(
+    pad: Sony,
+    report: &[u8],
+    bluetooth: bool,
+    is_edge: bool,
+) -> Option<PadState> {
     // Offsets of the sticks (LX LY RX RY), the triggers (L2 R2) and the
     // three button bytes.
-    let (sticks, triggers, buttons) = match (pad, report.first()?, bluetooth) {
-        (Sony::DualSense, 0x01, false) => (1, 5, 8),
-        (Sony::DualSense, 0x31, true) => (2, 6, 9),
-        (Sony::DualSense, 0x01, true) => (1, 8, 5),
-        (Sony::DualShock4, 0x01, _) => (1, 8, 5),
-        (Sony::DualShock4, 0x11, _) => (3, 10, 7),
+    let first = *report.first()?;
+    let (sticks, triggers, buttons, full_ds) = match (pad, first, bluetooth) {
+        (Sony::DualSense, 0x01, false) => (1, 5, 8, true),
+        (Sony::DualSense, 0x31, true) => (2, 6, 9, true),
+        (Sony::DualSense, 0x01, true) => (1, 8, 5, false),
+        (Sony::DualShock4, 0x01, _) => (1, 8, 5, false),
+        (Sony::DualShock4, 0x11, _) => (3, 10, 7, false),
         _ => return None,
     };
     if report.len() < sticks + 4 || report.len() < triggers + 2 || report.len() < buttons + 3 {
@@ -741,11 +782,15 @@ pub(super) fn parse(pad: Sony, report: &[u8], bluetooth: bool) -> Option<PadStat
     let bytes = &report[buttons..buttons + 3];
     // 0 to 255 with 128 centred; down is positive on the pad, up here.
     let axis = stick_axis;
+    let mut btn_bits = BUTTONS
+        .iter()
+        .filter(|&&(byte, mask, _)| bytes[byte] & mask != 0)
+        .fold(hat(bytes[0]), |all, &(_, _, bit)| all | bit);
+    if is_edge && full_ds {
+        btn_bits |= parse_edge_buttons(bytes[2]);
+    }
     Some(PadState {
-        buttons: BUTTONS
-            .iter()
-            .filter(|&&(byte, mask, _)| bytes[byte] & mask != 0)
-            .fold(hat(bytes[0]), |all, &(_, _, bit)| all | bit),
+        buttons: btn_bits,
         left_trigger: f32::from(report[triggers]) / 255.0,
         right_trigger: f32::from(report[triggers + 1]) / 255.0,
         left_x: axis(report[sticks]),
@@ -998,18 +1043,73 @@ pub(super) fn present() -> bool {
             .any(|path| in_path(&String::from_utf16_lossy(path)).is_some())
 }
 
-/// The PlayStation pad a HID device path names by its vendor and product
-/// id: `vid_054c&pid_0ce6` on USB, `vid&0002054c_pid&0ce6` on Bluetooth.
-pub(super) fn in_path(path: &str) -> Option<Sony> {
+fn vid_pid_in_path(path: &str) -> Option<(u16, u16)> {
     let path = path.to_ascii_lowercase();
     let hex = |key: &str| -> Option<u16> {
         let at = path.find(key)? + key.len();
         let digits = path.get(at..at + 4)?;
-        digits.bytes().all(|b| b.is_ascii_hexdigit()).then(|| u16::from_str_radix(digits, 16).ok()).flatten()
+        digits
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit())
+            .then(|| u16::from_str_radix(digits, 16).ok())
+            .flatten()
     };
     let vendor = hex("vid_").or_else(|| hex("vid&0002"))?;
     let product = hex("pid_").or_else(|| hex("pid&"))?;
+    Some((vendor, product))
+}
+
+/// The PlayStation pad a HID device path names by its vendor and product
+/// id: `vid_054c&pid_0ce6` on USB, `vid&0002054c_pid&0ce6` on Bluetooth.
+pub(super) fn in_path(path: &str) -> Option<Sony> {
+    let (vendor, product) = vid_pid_in_path(path)?;
     Sony::of(vendor, product)
+}
+
+/// Returns true when a HID device path identifies a DualSense Edge (`PID 0x0DF2`).
+pub(super) fn is_dualsense_edge_path(path: &str) -> bool {
+    vid_pid_in_path(path) == Some((SONY, DUALSENSE_EDGE_PID))
+}
+
+/// Transport deduplication action for the same controller MAC (`USB > BT`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TwinAction {
+    Open,
+    SkipTwin,
+    PreemptId(u64),
+}
+
+/// Decides whether a newly discovered PlayStation transport should open, be
+/// recorded as a redundant twin, or preempt an existing Bluetooth twin because
+/// USB always takes priority over Bluetooth for the same controller MAC.
+fn decide_twin_action(
+    existing: &[(u64, Option<[u8; 6]>, bool)],
+    mac: Option<[u8; 6]>,
+    bluetooth: bool,
+) -> TwinAction {
+    let Some(mac) = mac else {
+        return TwinAction::Open;
+    };
+    let Some(&(existing_id, _, existing_bt)) = existing.iter().find(|&&(_, m, _)| m == Some(mac))
+    else {
+        return TwinAction::Open;
+    };
+    if !bluetooth && existing_bt {
+        TwinAction::PreemptId(existing_id)
+    } else {
+        TwinAction::SkipTwin
+    }
+}
+
+fn is_bt_path_lower(lower: &str) -> bool {
+    lower.contains("{00001124-")
+}
+
+#[cfg(any(windows, test))]
+fn order_usb_before_bluetooth(paths: &[Vec<u16>]) -> Vec<&Vec<u16>> {
+    let mut ordered: Vec<&Vec<u16>> = paths.iter().collect();
+    ordered.sort_by_key(|path| is_bt_path_lower(&String::from_utf16_lossy(path).to_ascii_lowercase()));
+    ordered
 }
 
 /// XInput does not identify the corresponding physical HID device. Prefer
@@ -1051,7 +1151,8 @@ pub(super) fn slots(
 
 #[cfg(windows)]
 mod host {
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::{LazyLock, Mutex, PoisonError};
     use std::time::{Duration, Instant};
 
@@ -1079,9 +1180,9 @@ mod host {
     use windows_sys::Win32::System::Threading::CreateEventW;
 
     use super::{
-        DONGLE, PadState, SONY, Sony, Triggers, apply_split_click, dongle_empty, lightbar, mac,
-        parse, raw_clicks, resolve_trigger_transition, rumble_report_with_lightbar, serial_mac,
-        triggers,
+        DONGLE, EDGE_BUTTONS_MASK, PadState, SONY, Sony, Triggers, apply_split_click,
+        dongle_empty, lightbar, mac, parse_with_edge, raw_clicks, resolve_trigger_transition,
+        rumble_report_with_lightbar, serial_mac, triggers,
     };
 
     /// How often to look for newly connected pads.
@@ -1103,8 +1204,12 @@ mod host {
         kind: Sony,
         path: Vec<u16>,
         /// The pad's Bluetooth address, the same over USB and Bluetooth:
-        /// one pad seen through both is opened once.
+        /// one pad seen through both is opened once, preferring USB.
         mac: Option<[u8; 6]>,
+        /// Whether this open reader uses Bluetooth (USB preempts BT for same MAC).
+        bluetooth: bool,
+        /// Set when a USB twin connects for the same MAC so this BT reader exits cleanly.
+        preempted: Arc<AtomicBool>,
         /// `None` until the first report, and while the pad is silent.
         state: Option<PadState>,
         /// The motor speeds (low, high) the title asked for last; the
@@ -1319,7 +1424,8 @@ mod host {
         {
             let pads = lock();
             // A twin whose pad went away is opened again: over USB, say,
-            // after the Bluetooth link dropped with the cable still in.
+            // after the Bluetooth link dropped with the cable still in (or
+            // back over Bluetooth after the USB cable is unplugged).
             TWINS
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -1327,7 +1433,7 @@ mod host {
                     paths.contains(path) && pads.iter().any(|pad| pad.mac == Some(*mac))
                 });
         }
-        for path in paths.iter() {
+        for path in super::order_usb_before_bluetooth(&paths) {
             // Cheap filter before opening anything: Sony's vendor id is in
             // the path, as `vid_054c` (USB) or `vid&0002054c` (Bluetooth).
             let lower = String::from_utf16_lossy(path).to_ascii_lowercase();
@@ -1348,11 +1454,15 @@ mod host {
             };
             // The Bluetooth HID service in the path; reports longer than USB's
             // 64 bytes are Bluetooth's too.
-            let bluetooth = lower.contains("{00001124-") || reports.input.len() > 64;
+            let bluetooth = super::is_bt_path_lower(&lower) || reports.input.len() > 64;
+            let is_edge = super::is_dualsense_edge_path(&lower);
+            let preempted = Arc::new(AtomicBool::new(false));
             let link = Link {
                 pad,
                 dongle,
                 bluetooth,
+                is_edge,
+                preempted: preempted.clone(),
             };
             let name = pad.name();
             // A paired pad that is switched off can still be listed over
@@ -1366,23 +1476,67 @@ mod host {
             }
             let mac = address(handle, pad, bluetooth, &mut reports.feature);
             static NEXT_ID: AtomicU64 = AtomicU64::new(0);
-            let id = {
+            let (id, preempted_bt) = {
                 let mut pads = lock();
-                let twin = mac.is_some() && pads.iter().any(|pad| pad.mac == mac);
-                (!twin).then(|| {
-                    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-                    pads.push(Pad {
-                        id,
-                        kind: pad,
-                        path: path.clone(),
-                        mac,
-                        state: None,
-                        rumble: (0, 0),
-                        pulse: None,
-                    });
-                    id
-                })
+                let summary: Vec<(u64, Option<[u8; 6]>, bool)> = pads
+                    .iter()
+                    .map(|p| (p.id, p.mac, p.bluetooth))
+                    .collect();
+                match super::decide_twin_action(&summary, mac, bluetooth) {
+                    super::TwinAction::Open => {
+                        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+                        pads.push(Pad {
+                            id,
+                            kind: pad,
+                            path: path.clone(),
+                            mac,
+                            bluetooth,
+                            preempted,
+                            state: None,
+                            rumble: (0, 0),
+                            pulse: None,
+                        });
+                        (Some(id), None)
+                    }
+                    super::TwinAction::SkipTwin => (None, None),
+                    super::TwinAction::PreemptId(bt_id) => {
+                        let bt_info = pads
+                            .iter()
+                            .position(|p| p.id == bt_id)
+                            .map(|idx| {
+                                let mut bt = pads.remove(idx);
+                                bt.rumble = (0, 0);
+                                bt.preempted.store(true, Ordering::Release);
+                                (bt.path, bt.mac)
+                            });
+                        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+                        pads.push(Pad {
+                            id,
+                            kind: pad,
+                            path: path.clone(),
+                            mac,
+                            bluetooth,
+                            preempted,
+                            state: None,
+                            rumble: (0, 0),
+                            pulse: None,
+                        });
+                        (Some(id), bt_info)
+                    }
+                }
             };
+            if let Some((bt_path, Some(bt_mac))) = preempted_bt {
+                super::super::note_usb_over_bt_preempt();
+                TWINS
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push((bt_path, bt_mac));
+                tracing::info!(
+                    path = %lower,
+                    pad = name,
+                    "PlayStation USB preempted Bluetooth twin for same controller MAC"
+                );
+            }
             let Some(id) = id else {
                 tracing::info!(path = %lower, pad = name, bluetooth, "PlayStation pad already open over the other transport");
                 if let Some(mac) = mac {
@@ -1395,7 +1549,7 @@ mod host {
                 unsafe { CloseHandle(handle) };
                 continue;
             };
-            tracing::info!(path = %lower, pad = name, bluetooth, "PlayStation pad connected");
+            tracing::info!(path = %lower, pad = name, bluetooth, is_edge, "PlayStation pad connected");
             let raw = handle as usize;
             if let Err(error) = std::thread::Builder::new()
                 .name("PlayStation pad reader".into())
@@ -1410,12 +1564,16 @@ mod host {
     }
 
     /// What a reader needs to know about its pad.
-    #[derive(Clone, Copy)]
+    #[derive(Clone)]
     struct Link {
         pad: Sony,
         /// The DualShock 4 adapter, which reports while no pad is paired.
         dongle: bool,
         bluetooth: bool,
+        /// DualSense Edge (`PID 0x0DF2`) exposes back-paddle and Fn bits.
+        is_edge: bool,
+        /// Signaled when USB preempts this Bluetooth reader for the same MAC.
+        preempted: Arc<AtomicBool>,
     }
 
     /// Reads reports until the pad goes away, then forgets it. Between
@@ -1427,6 +1585,8 @@ mod host {
             pad: kind,
             dongle,
             bluetooth,
+            is_edge,
+            preempted,
         } = link;
         // Sets the state + optional touchpad pulse update, and tells the motor speeds.
         let set = |state: Option<PadState>, pulse: Option<Option<(u32, Instant)>>| {
@@ -1460,10 +1620,30 @@ mod host {
         let mut sent_lightbar: Option<[u8; 3]> = None;
         let mut sent_streaming = false;
         let mut write_failed = false;
+        let mut prev_edge_bits = 0u32;
         let mut retry = super::ReleaseRetry::default();
+        let silence_on_preempt = |wrote: HANDLE, sent: (u16, u16)| {
+            if sent != (0, 0) && reports.output > 0 && !wrote.is_null() {
+                let stop = rumble_report_with_lightbar(
+                    kind,
+                    bluetooth,
+                    reports.output,
+                    0,
+                    0,
+                    Triggers::default(),
+                    None,
+                    false,
+                );
+                let _ = write(handle, wrote, &stop);
+            }
+        };
         let why = 'pad: loop {
             if event.is_null() {
                 break 'pad "no event";
+            }
+            if preempted.load(Ordering::Acquire) {
+                silence_on_preempt(wrote, sent);
+                break 'pad "preempted by USB";
             }
             let wanted_triggers = triggers();
             let lightbar = lightbar();
@@ -1541,6 +1721,15 @@ mod host {
                 if unsafe { GetLastError() } != WAIT_TIMEOUT {
                     break 'pad "read failed";
                 }
+                if preempted.load(Ordering::Acquire) {
+                    // SAFETY: cancel pending read and wait before returning.
+                    unsafe {
+                        CancelIoEx(handle, &overlapped);
+                        GetOverlappedResult(handle, &overlapped, &mut got, 1);
+                    }
+                    silence_on_preempt(wrote, sent);
+                    break 'pad "preempted by USB";
+                }
                 // Silent: whatever was held is not held any more, and the
                 // pad may be gone without the read failing.
                 touchpad.reset();
@@ -1564,7 +1753,15 @@ mod host {
                 pulse_update = Some(None);
                 Some(None)
             } else {
-                parse(kind, report, bluetooth).map(|mut state| {
+                parse_with_edge(kind, report, bluetooth, is_edge).map(|mut state| {
+                    if is_edge {
+                        let edge = state.buttons & EDGE_BUTTONS_MASK;
+                        let rising = edge & !prev_edge_bits;
+                        prev_edge_bits = edge;
+                        if rising != 0 {
+                            super::super::note_edge_paddle_event();
+                        }
+                    }
                     if kind == Sony::DualSense {
                         super::full_press_short_of_end(&mut state);
                     }
@@ -2400,5 +2597,94 @@ mod tests {
         retry.failed(active, resolve_trigger_transition(active, Triggers::default()));
         assert_eq!(retry.prepare(active), active);
         assert!(!retry.pending());
+    }
+
+    #[test]
+    fn usb_preempts_bluetooth_twin_on_same_mac() {
+        let mac = [0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF];
+        let other = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66];
+        // No open pad with this MAC -> open.
+        assert_eq!(decide_twin_action(&[], Some(mac), true), TwinAction::Open);
+        assert_eq!(decide_twin_action(&[], Some(mac), false), TwinAction::Open);
+        // BT is open (id 7); USB arrives for same MAC -> preempt BT id 7!
+        assert_eq!(
+            decide_twin_action(&[(7, Some(mac), true)], Some(mac), false),
+            TwinAction::PreemptId(7)
+        );
+        // BT is open (id 7); another BT arrives for same MAC -> skip twin.
+        assert_eq!(
+            decide_twin_action(&[(7, Some(mac), true)], Some(mac), true),
+            TwinAction::SkipTwin
+        );
+        // USB is open (id 9); BT arrives for same MAC -> skip twin (USB stays).
+        assert_eq!(
+            decide_twin_action(&[(9, Some(mac), false)], Some(mac), true),
+            TwinAction::SkipTwin
+        );
+        // Different MAC -> open independently.
+        assert_eq!(
+            decide_twin_action(&[(9, Some(other), true)], Some(mac), false),
+            TwinAction::Open
+        );
+        // None MAC -> open independently.
+        assert_eq!(
+            decide_twin_action(&[(9, Some(mac), true)], None, false),
+            TwinAction::Open
+        );
+        // Initial scan orders USB paths before Bluetooth paths.
+        let bt: Vec<u16> =
+            r"\\?\HID#{00001124-0000-1000-8000-00805f9b34fb}_VID&0002054C_PID&0CE6#8"
+                .encode_utf16()
+                .collect();
+        let usb: Vec<u16> =
+            r"\\?\HID#VID_054C&PID_0DF2#7&aa&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}"
+                .encode_utf16()
+                .collect();
+        let paths = vec![bt.clone(), usb.clone()];
+        let ordered = order_usb_before_bluetooth(&paths);
+        assert_eq!(ordered, vec![&usb, &bt]);
+    }
+
+    #[test]
+    fn dualsense_edge_back_paddles_and_fn_buttons_decode_usb_and_bt() {
+        let edge_usb =
+            r"\\?\HID#VID_054C&PID_0DF2#7&aa&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}";
+        let edge_bt =
+            r"\\?\HID#{00001124-0000-1000-8000-00805f9b34fb}_VID&0002054C_PID&0DF2#8";
+        let ds_usb =
+            r"\\?\HID#VID_054C&PID_0CE6#7&aa&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}";
+        assert!(is_dualsense_edge_path(edge_usb));
+        assert!(is_dualsense_edge_path(edge_bt));
+        assert!(!is_dualsense_edge_path(ds_usb));
+
+        // USB full report 0x01: buttons[2] is byte 10.
+        let mut usb = [0u8; 64];
+        usb[0] = 0x01;
+        usb[1..5].fill(128);
+        usb[8] = 0x08; // neutral hat
+        usb[10] = 0x10 | 0x40; // FnL + Left Paddle (L4)
+        let st = parse_with_edge(Sony::DualSense, &usb, false, true).expect("usb edge");
+        assert_eq!(st.buttons & EDGE_BUTTONS_MASK, EDGE_FN_L | EDGE_LEFT_PADDLE);
+        // Non-Edge DualSense ignores bits 4..=7.
+        let non_edge = parse_with_edge(Sony::DualSense, &usb, false, false).expect("usb regular");
+        assert_eq!(non_edge.buttons & EDGE_BUTTONS_MASK, 0);
+
+        // BT full report 0x31: buttons[2] is byte 11.
+        let mut bt = [0u8; 78];
+        bt[0] = 0x31;
+        bt[2..6].fill(128);
+        bt[9] = 0x08; // neutral hat
+        bt[11] = 0x20 | 0x80; // FnR + Right Paddle (R4)
+        let st_bt = parse_with_edge(Sony::DualSense, &bt, true, true).expect("bt edge");
+        assert_eq!(st_bt.buttons & EDGE_BUTTONS_MASK, EDGE_FN_R | EDGE_RIGHT_PADDLE);
+
+        // Short BT report 0x01 must NOT decode Edge paddles.
+        let mut bt_short = [0u8; 16];
+        bt_short[0] = 0x01;
+        bt_short[1..5].fill(128);
+        bt_short[5] = 0x08;
+        bt_short[7] = 0xF0;
+        let st_short = parse_with_edge(Sony::DualSense, &bt_short, true, true).expect("bt short");
+        assert_eq!(st_short.buttons & EDGE_BUTTONS_MASK, 0);
     }
 }

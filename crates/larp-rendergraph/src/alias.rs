@@ -115,14 +115,14 @@ pub fn pack_transient_aliases(
         } else {
             ExclusionReason::UserPinned
         };
-        let aligned_size = align_up(desc.byte_size, 64 << 10);
+        let aligned_size = align_up(desc.byte_size, larp_vram::TRANSIENT_PAGE_BYTES);
         stats.unaliased_bytes = stats.unaliased_bytes.saturating_add(aligned_size);
         let bucket = heap_bucket(desc.kind, unified_tier2_heap);
         items.push((
             res_id,
             bucket,
             aligned_size,
-            desc.alignment.max(64 << 10),
+            desc.alignment.max(larp_vram::TRANSIENT_PAGE_BYTES),
             first_slot,
             last_slot,
             eff_first,
@@ -132,66 +132,71 @@ pub fn pack_transient_aliases(
         ));
     }
 
-    // Largest-first greedy interval coloring per heap bucket.
-    items.sort_by_key(|it| (it.1, std::cmp::Reverse(it.2), it.0.0));
-    let mut heap_placed: BTreeMap<u32, Vec<(u64, u64, usize, usize, ResourceId, bool)>> =
-        BTreeMap::new();
-    let mut heap_ends: BTreeMap<u32, Vec<u64>> = BTreeMap::new();
-
+    // Largest-first greedy interval coloring per heap bucket via `larp_vram::TransientAliasPacker`.
+    let mut by_bucket: BTreeMap<
+        u32,
+        Vec<(ResourceId, u64, u64, usize, usize, usize, usize, bool, ExclusionReason)>,
+    > = BTreeMap::new();
     for (res_id, bucket, size, align, first, last, eff_first, eff_last, eligible, excluded_reason) in
         items
     {
-        let placed = heap_placed.entry(bucket).or_default();
-        let ends = heap_ends.entry(bucket).or_insert_with(|| vec![0]);
-
-        let offset = ends
-            .iter()
-            .map(|&e| align_up(e, align))
-            .find(|&cand| {
-                let cand_end = cand.saturating_add(size);
-                placed.iter().all(|&(p0, p1, f0, l0, _, p_eligible)| {
-                    if p1 <= cand || p0 >= cand_end {
-                        return true;
-                    }
-                    // Excluded resources (`!eligible` or `!p_eligible`) may NEVER overlap anything.
-                    if !eligible || !p_eligible {
-                        return false;
-                    }
-                    // Aliasable resources overlap ONLY when widened lifetimes are strictly disjoint.
-                    eff_last < f0 || l0 < eff_first
-                })
-            })
-            .unwrap_or_else(|| {
-                let top = placed.iter().map(|p| p.1).max().unwrap_or(0);
-                align_up(top, align)
-            });
-
-        let end = offset.saturating_add(size);
-        placed.push((offset, end, eff_first, eff_last, res_id, eligible));
-        if let Err(pos) = ends.binary_search(&end) {
-            ends.insert(pos, end);
-        }
-
-        stats.placements.push(AliasPlacement {
-            resource: res_id,
-            heap_index: bucket,
-            offset,
+        by_bucket.entry(bucket).or_default().push((
+            res_id,
             size,
-            alignment: align,
-            first_slot: first,
-            last_slot: last,
-            effective_first_slot: eff_first,
-            effective_last_slot: eff_last,
+            align,
+            first,
+            last,
+            eff_first,
+            eff_last,
+            eligible,
             excluded_reason,
-        });
+        ));
+    }
+
+    let packer = larp_vram::TransientAliasPacker::new(larp_vram::TRANSIENT_PAGE_BYTES);
+    let mut heap_tops: BTreeMap<u32, u64> = BTreeMap::new();
+
+    for (bucket, bucket_items) in by_bucket {
+        let intervals: Vec<larp_vram::TransientInterval> = bucket_items
+            .iter()
+            .map(|&(res_id, size, align, _first, _last, eff_first, eff_last, eligible, _)| {
+                let desc = &resources[&res_id];
+                larp_vram::TransientInterval {
+                    id: u64::from(res_id.0),
+                    size,
+                    alignment: align,
+                    first_pass: eff_first,
+                    last_pass: eff_last,
+                    can_alias: eligible,
+                    is_buffer: desc.kind == ResourceKind::Buffer,
+                    dxgi_format: desc.dxgi_format,
+                }
+            })
+            .collect();
+        let plan = packer.pack(&intervals, dlss_rr_active);
+        heap_tops.insert(bucket, plan.packed_bytes);
+        for (idx, (res_id, size, align, first, last, eff_first, eff_last, _eligible, excluded_reason)) in
+            bucket_items.into_iter().enumerate()
+        {
+            stats.placements.push(AliasPlacement {
+                resource: res_id,
+                heap_index: bucket,
+                offset: plan.offsets[idx],
+                size,
+                alignment: align,
+                first_slot: first,
+                last_slot: last,
+                effective_first_slot: eff_first,
+                effective_last_slot: eff_last,
+                excluded_reason,
+            });
+        }
     }
 
     // Compute packed heap totals.
-    let max_bucket = heap_placed.keys().copied().max();
-    if let Some(mb) = max_bucket {
+    if let Some(mb) = heap_tops.keys().copied().max() {
         stats.heap_sizes = vec![0; (mb + 1) as usize];
-        for (&bucket, placed) in &heap_placed {
-            let top = placed.iter().map(|p| p.1).max().unwrap_or(0);
+        for (bucket, top) in heap_tops {
             stats.heap_sizes[bucket as usize] = top;
             stats.packed_bytes = stats.packed_bytes.saturating_add(top);
         }

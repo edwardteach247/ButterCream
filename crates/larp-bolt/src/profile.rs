@@ -457,7 +457,11 @@ fn parse_addr_token(
     require_title_module: bool,
     expected_hash: Option<&str>,
 ) -> Option<RawAddr> {
-    let clean = tok.trim().trim_matches('"').trim_matches('\'');
+    let trimmed = tok.trim().trim_matches('"').trim_matches('\'');
+    // Strip trailing symbol annotations such as `larp-image-...dll!0x140001000 (fn+0x4)`.
+    let clean = trimmed
+        .split_once(' ')
+        .map_or(trimmed, |(head, _)| head.trim_end_matches([',', ';']));
     let lower = clean.to_ascii_lowercase();
     if let Some(bang) = lower.find("!0x") {
         let module = &clean[..bang];
@@ -617,6 +621,15 @@ impl StackParseState {
         }
         if lower.starts_with("function:") || lower.starts_with("symbol:") {
             self.reset_butterfly_chain();
+            return true;
+        }
+        if matches!(
+            lower.trim_end_matches(':'),
+            "callers" | "parents" | "callees" | "children"
+        ) && !self.in_uprof_callgraph
+        {
+            self.reset_butterfly_chain();
+            self.in_butterfly_section = true;
             return true;
         }
 
@@ -789,8 +802,21 @@ impl StackParseState {
     }
 }
 
+fn normalize_uprof_banner(lower: &str) -> &str {
+    let trimmed = lower
+        .trim()
+        .trim_end_matches(',')
+        .trim()
+        .trim_matches('"')
+        .trim()
+        .trim_end_matches(':');
+    trimmed
+        .split_once('(')
+        .map_or(trimmed, |(head, _)| head.trim())
+}
+
 fn is_uprof_callgraph_banner(lower: &str) -> bool {
-    let t = lower.trim().trim_matches('"').trim_end_matches(':');
+    let t = normalize_uprof_banner(lower);
     matches!(
         t,
         "call graph"
@@ -806,7 +832,7 @@ fn is_uprof_callgraph_banner(lower: &str) -> bool {
 }
 
 fn is_uprof_other_section_banner(lower: &str) -> bool {
-    let t = lower.trim().trim_matches('"').trim_end_matches(':');
+    let t = normalize_uprof_banner(lower);
     matches!(
         t,
         "hot functions"
@@ -822,7 +848,7 @@ fn is_uprof_other_section_banner(lower: &str) -> bool {
 }
 
 fn parse_uprof_role_banner(lower: &str) -> Option<CssRole> {
-    let t = lower.trim().trim_matches('"').trim_end_matches(':').trim();
+    let t = normalize_uprof_banner(lower);
     if matches!(t, "parents" | "callers" | "parent" | "caller") {
         Some(CssRole::Parent)
     } else if matches!(t, "children" | "callees" | "child" | "callee") {
@@ -973,7 +999,7 @@ fn parse_butterfly_head_line(line: &str, expected_hash: Option<&str>) -> Option<
     if !(weight.is_finite() && weight > 0.0) {
         return None;
     }
-    let second = parts.next()?;
+    let second = parts.next()?.trim_end_matches(',');
     let frame_tok = if second.ends_with('%') {
         parts.next()?
     } else {
@@ -1509,5 +1535,47 @@ HOT FUNCTIONS
         assert!((p.edges[&(0x2000, 0x3000)] - 120.0).abs() < 1e-9);
         assert!(!p.edges.contains_key(&(0x2000, 0x4000)), "foreign callee must be skipped");
         assert!(!p.edges.contains_key(&(0x9000, 0x5000)), "foreign pivot must clear current_fn");
+    }
+
+    #[test]
+    fn parses_annotated_uprof_banners_and_comma_butterfly_rows() {
+        let aslr = 0x7ff6_c000_0000u64;
+        let text = format!(
+            "# aslr_base=0x{aslr:x}\n\
+             \"CALL GRAPH (CYCLES_NOT_IN_HALT)\",\n\
+             FUNCTION,SELF SAMPLES,INCLUSIVE SAMPLES\n\
+             \"larp-image-b99f876b74d4a77f.dll!0x{:x} (sym)\",10,100\n\
+             \"PARENTS (CALLERS)\",\n\
+             \"larp-image-b99f876b74d4a77f.dll!0x{:x}\",0,85\n\
+             \"CHILDREN (CALLEES)\",\n\
+             \"larp-image-b99f876b74d4a77f.dll!0x{:x}\",0,60\n\
+             HOT FUNCTIONS (SELF SAMPLES),\n\
+             \"larp-image-b99f876b74d4a77f.dll!0x{:x}\",5.0%,1.0%\n\
+             \n\
+             Function: larp-image-b99f876b74d4a77f.dll!0x{:x}\n\
+             Callers:\n\
+               400, 4.0%, larp-image-b99f876b74d4a77f.dll!0x{:x}\n\
+                          -> larp-image-b99f876b74d4a77f.dll!0x{:x}\n\
+             Stack, 999999, 4100, larp-image-b99f876b74d4a77f.dll!0x{:x} (leaf), larp-image-b99f876b74d4a77f.dll!0x{:x}\n",
+            aslr + 0x2000,
+            aslr + 0x1000,
+            aslr + 0x3000,
+            aslr + 0x4000,
+            aslr + 0x2000,
+            aslr + 0x1000,
+            aslr + 0x2000,
+            aslr + 0x3000,
+            aslr + 0x2000,
+        );
+        let mut p = ProfileData::default();
+        p.set_expected_module_hash(Some("b99f876b74d4a77f"));
+        let samples = p.parse_str(&text, 0x1_4000_0000, 0x1000, 0x10000);
+        assert_eq!(samples, 2);
+        assert!((p.samples[&0x2000] - 10.0).abs() < 1e-9);
+        assert!((p.samples[&0x4000] - 5.0).abs() < 1e-9);
+        // Edges: uProf (0x1000->0x2000: 85, 0x2000->0x3000: 60) + butterfly (0x1000->0x2000: 400) + dumper (0x2000->0x3000: 1).
+        assert_eq!(p.edges_matched, 4);
+        assert!((p.edges[&(0x1000, 0x2000)] - 485.0).abs() < 1e-9);
+        assert!((p.edges[&(0x2000, 0x3000)] - 61.0).abs() < 1e-9);
     }
 }

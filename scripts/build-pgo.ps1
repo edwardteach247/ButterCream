@@ -43,6 +43,9 @@ param(
     [Alias('CsPgo')]
     [switch]$ContextSensitive,
     [switch]$SkipTrain,
+    [ValidateRange(0.0, 100.0)]
+    [double]$MaxPgoMismatchPct = 5.0,
+    [switch]$AllowPgoMismatch,
     [switch]$AlsoBuildDiag,
     [switch]$AlsoBuildDiagAndTracy
 )
@@ -61,6 +64,213 @@ $remapFlags = @(
     "--remap-path-prefix=$($env:USERPROFILE)=~",
     "--remap-path-prefix=$repoRoot=/src"
 )
+
+function Assert-PgoSymbolMatch {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [AllowEmptyCollection()]
+        [string[]]$LogLines,
+        [string]$ProfDataPath = '',
+        [string]$ProfDataTool = '',
+        [string[]]$HotPrefixes = @('larp_gpu', 'larp_hle', 'larp_shader'),
+        [ValidateRange(0.0, 100.0)]
+        [double]$MaxPgoMismatchPct = 5.0,
+        [switch]$AllowPgoMismatch
+    )
+
+    $totalFuncs = 0
+    $matchedFuncs = 0
+    $mismatchedFuncs = 0
+    $discardedFuncs = 0
+    $sawAggregateMatch = $false
+    $sawAggregateBad = $false
+    $sawExplicitHotMatchLine = $false
+
+    $hotMatched = @{}
+    $hotBad = @{}
+    $hotPatterns = @{}
+    foreach ($prefix in $HotPrefixes) {
+        $hotMatched[$prefix] = 0
+        $hotBad[$prefix] = 0
+        $escaped = [regex]::Escape($prefix) -replace '_', '[_-]?'
+        $hotPatterns[$prefix] = "(?i)$escaped"
+    }
+
+    foreach ($raw in $LogLines) {
+        if ($null -eq $raw) { continue }
+        $line = [string]$raw
+        if ([string]::IsNullOrWhiteSpace($line)) { continue }
+
+        # Aggregate MSVC link.exe /USEPROFILE summary lines (check negative wording first
+        # so "were not compiled with profile data" never registers as a positive match).
+        if ($line -match '(?i)\b(\d+)\s+of\s+(\d+)\s+functions?\b.*\b(?:were\s+not\s+compiled|mismatched|discarded|ignored|no\s+profile)\b') {
+            $b = [int]$Matches[1]
+            $t = [int]$Matches[2]
+            if ($t -gt $totalFuncs) { $totalFuncs = $t }
+            if ($line -match '(?i)\b(?:discarded|no\s+profile|not\s+compiled)\b') {
+                $discardedFuncs += $b
+            } else {
+                $mismatchedFuncs += $b
+            }
+            $sawAggregateBad = $true
+        } elseif ($line -match '(?i)\b(\d+)\s+of\s+(\d+)\s+functions?\b.*\b(?:compiled\s+with\s+(?:profile|pgo)|matched|optimized)\b') {
+            $m = [int]$Matches[1]
+            $t = [int]$Matches[2]
+            if ($t -gt $totalFuncs) { $totalFuncs = $t }
+            if ($m -gt $matchedFuncs) { $matchedFuncs = $m }
+            $sawAggregateMatch = $true
+        }
+
+        # Aggregate LLVM/rustc -C profile-use summary lines.
+        if ($line -match '(?i)\bof\s+(\d+)\s+functions?,\s+(\d+)\s+have\s+(mismatched|no)\s+data\b') {
+            $t = [int]$Matches[1]
+            $b = [int]$Matches[2]
+            if ($t -gt $totalFuncs) { $totalFuncs = $t }
+            if ($Matches[3] -match '(?i)^no$') {
+                $discardedFuncs += $b
+            } else {
+                $mismatchedFuncs += $b
+            }
+            $sawAggregateBad = $true
+        }
+
+        # Structured key=value or key: value lines (link wrappers / diagnostics).
+        if ($line -match '(?i)\bmatched\s*[:=]\s*(\d+)\b') {
+            $matchedFuncs = [Math]::Max($matchedFuncs, [int]$Matches[1])
+            $sawAggregateMatch = $true
+        }
+        if ($line -match '(?i)\bmismatched\s*[:=]\s*(\d+)\b') {
+            $mismatchedFuncs = [Math]::Max($mismatchedFuncs, [int]$Matches[1])
+            $sawAggregateBad = $true
+        }
+        if ($line -match '(?i)\bdiscarded\s*[:=]\s*(\d+)\b') {
+            $discardedFuncs = [Math]::Max($discardedFuncs, [int]$Matches[1])
+            $sawAggregateBad = $true
+        }
+        if ($line -match '(?i)\btotal\s*[:=]\s*(\d+)\b') {
+            $totalFuncs = [Math]::Max($totalFuncs, [int]$Matches[1])
+        }
+
+        # Function-level match / mismatch / discard records (especially hot crates).
+        $isBadLine = $line -match '(?i)\b(?:mismatched|discarded|ignored|no\s+profile\s+data|does\s+not\s+match|hash\s+mismatch|cfg\s+mismatch|PG0188|PG0190)\b'
+        $isMatchLine = (-not $isBadLine) -and ($line -match '(?i)\b(?:matched|applied|compiled\s+with\s+profile|profile\s+hit|useprofile.*using)\b')
+        $isFuncSummary = $line -match '(?i)\bof\s+\d+\s+functions?\b|\bmatched\s*[:=]|\bmismatched\s*[:=]|\bdiscarded\s*[:=]'
+
+        if ($isBadLine -and -not $isFuncSummary) {
+            $sawBadHot = $false
+            foreach ($prefix in $HotPrefixes) {
+                if ($line -match $hotPatterns[$prefix]) {
+                    $hotBad[$prefix]++
+                    $sawBadHot = $true
+                }
+            }
+            if (-not $sawAggregateBad -and ($sawBadHot -or $line -match '(?i)\bfunction\b|::|!')) {
+                if ($line -match '(?i)\b(?:discarded|no\s+profile\s+data)\b') {
+                    $discardedFuncs++
+                } else {
+                    $mismatchedFuncs++
+                }
+            }
+        } elseif ($isMatchLine -and -not $isFuncSummary) {
+            foreach ($prefix in $HotPrefixes) {
+                if ($line -match $hotPatterns[$prefix]) {
+                    $hotMatched[$prefix]++
+                    $sawExplicitHotMatchLine = $true
+                }
+            }
+        }
+    }
+
+    $badTotal = $mismatchedFuncs + $discardedFuncs
+    if ($totalFuncs -eq 0) {
+        $totalFuncs = $matchedFuncs + $badTotal
+    } elseif (-not $sawAggregateMatch -and $matchedFuncs -eq 0 -and $totalFuncs -ge $badTotal) {
+        $matchedFuncs = $totalFuncs - $badTotal
+    }
+
+    $hotMatchedTotal = 0
+    foreach ($prefix in $HotPrefixes) { $hotMatchedTotal += $hotMatched[$prefix] }
+
+    # When link.exe /USEPROFILE or LLVM profile-use succeeds silently without printing
+    # every matched symbol name, cross-check the top hot functions inside merged.profdata
+    # (only if the log did not report 0 matched functions or explicit hot mismatches).
+    $explicitZeroMatch = $sawAggregateMatch -and ($matchedFuncs -eq 0)
+    if ($hotMatchedTotal -eq 0 -and -not $explicitZeroMatch -and -not $sawExplicitHotMatchLine -and $ProfDataPath -and $ProfDataTool) {
+        if ((Test-Path -LiteralPath $ProfDataPath -PathType Leaf) -and (Test-Path -LiteralPath $ProfDataTool -PathType Leaf)) {
+            $prevEap = $ErrorActionPreference
+            try {
+                $ErrorActionPreference = 'Continue'
+                $topLines = @(& $ProfDataTool show --topn=200 $ProfDataPath 2>&1 | ForEach-Object { [string]$_ })
+                $topExit = $LASTEXITCODE
+            } finally {
+                $ErrorActionPreference = $prevEap
+            }
+            if ($topExit -eq 0) {
+                foreach ($tline in $topLines) {
+                    foreach ($prefix in $HotPrefixes) {
+                        if ($tline -match $hotPatterns[$prefix]) {
+                            $hotMatched[$prefix]++
+                        }
+                    }
+                }
+                $hotMatchedTotal = 0
+                foreach ($prefix in $HotPrefixes) { $hotMatchedTotal += $hotMatched[$prefix] }
+            }
+        }
+    }
+
+    $mismatchPct = if ($totalFuncs -gt 0) {
+        [math]::Round((100.0 * $badTotal) / $totalFuncs, 3)
+    } else {
+        0.0
+    }
+
+    $breakdown = ($HotPrefixes | ForEach-Object { "${_}=$($hotMatched[$_])/$($hotBad[$_])" }) -join ', '
+    Write-Host "[pgo-verify] total=$totalFuncs matched=$matchedFuncs mismatched=$mismatchedFuncs discarded=$discardedFuncs mismatch_pct=${mismatchPct}% max=${MaxPgoMismatchPct}% | hot(ok/bad): $breakdown"
+
+    $failures = New-Object System.Collections.Generic.List[string]
+    if ($explicitZeroMatch) {
+        $failures.Add("PGO symbol match reported 0 matched functions (mismatched=$mismatchedFuncs, discarded=$discardedFuncs).")
+    }
+    if ($hotMatchedTotal -eq 0) {
+        $failures.Add("0 hot functions matched across prefixes ($($HotPrefixes -join ', ')).")
+    } else {
+        foreach ($prefix in $HotPrefixes) {
+            if ($hotMatched[$prefix] -eq 0) {
+                Write-Warning "[pgo-verify] 0 hot functions matched for prefix '$prefix' (bad=$($hotBad[$prefix]))."
+            }
+        }
+    }
+    if ($mismatchPct -gt $MaxPgoMismatchPct) {
+        $failures.Add("PGO mismatch ratio ${mismatchPct}% exceeds -MaxPgoMismatchPct ${MaxPgoMismatchPct}% (mismatched=$mismatchedFuncs, discarded=$discardedFuncs, total=$totalFuncs).")
+    }
+
+    $passed = ($failures.Count -eq 0)
+    $result = [pscustomobject]@{
+        Passed          = $passed
+        TotalFuncs      = $totalFuncs
+        MatchedFuncs    = $matchedFuncs
+        MismatchedFuncs = $mismatchedFuncs
+        DiscardedFuncs  = $discardedFuncs
+        MismatchPct     = $mismatchPct
+        MaxMismatchPct  = $MaxPgoMismatchPct
+        HotMatchedTotal = $hotMatchedTotal
+        HotMatched      = $hotMatched
+        HotMismatched   = $hotBad
+        Failures        = @($failures)
+    }
+
+    if (-not $passed) {
+        $msg = "Assert-PgoSymbolMatch failed: $($failures -join ' | ')"
+        if ($AllowPgoMismatch) {
+            Write-Warning "$msg (continuing because -AllowPgoMismatch was specified)"
+        } else {
+            throw $msg
+        }
+    }
+    return $result
+}
 
 function Invoke-PgoTrainTours {
     param(
@@ -278,8 +488,21 @@ try {
         Write-Host "[build-pgo] Linker: $lldLink (symbol order -> $symbolOrderPath)"
     }
     $env:CARGO_ENCODED_RUSTFLAGS = ($stage2Rustflags -join $sep)
-    & cargo @stage2CargoArgs
-    if ($LASTEXITCODE -ne 0) { throw "Stage 2 PGO release build failed (exit $LASTEXITCODE)." }
+    $stage2BuildLines = New-Object System.Collections.Generic.List[string]
+    $prevBuildEap = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = 'Continue'
+        & cargo @stage2CargoArgs 2>&1 | ForEach-Object {
+            $s = [string]$_
+            $stage2BuildLines.Add($s)
+            Write-Host $s
+        }
+        $stage2Exit = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prevBuildEap
+    }
+    if ($stage2Exit -ne 0) { throw "Stage 2 PGO release build failed (exit $stage2Exit)." }
+    $null = Assert-PgoSymbolMatch -LogLines @($stage2BuildLines) -ProfDataPath $stage2ProfData -ProfDataTool $profdata -MaxPgoMismatchPct $MaxPgoMismatchPct -AllowPgoMismatch:$AllowPgoMismatch
     [Environment]::SetEnvironmentVariable('CARGO_PROFILE_RELEASE_LTO', $null, 'Process')
     [Environment]::SetEnvironmentVariable('CARGO_PROFILE_RELEASE_CODEGEN_UNITS', $null, 'Process')
 

@@ -22,14 +22,16 @@ impl Takeover {
     }
 
     /// One poll: takes the pad that is on the stand-in's device out of its
-    /// host slot in `pads` and returns it. `own`: per host slot, its own
-    /// device was connected at the last poll; `stand_in`: the stand-in's was.
-    pub(super) fn poll(
+    /// host slot in `pads` and returns it alongside up to two slots whose
+    /// rumble should be zeroed on a takeover transition (previous and/or new
+    /// slot; `W18A-8`, `02-larpcity b2d062162`).
+    pub(super) fn poll_transition(
         &mut self,
         pads: &mut [Option<PadState>; PADS],
         own: [bool; PADS],
         stand_in: bool,
-    ) -> Option<PadState> {
+    ) -> (Option<PadState>, [Option<usize>; 2]) {
+        let prev = self.slot;
         if self.slot.is_some_and(|slot| pads[slot].is_none()) {
             tracing::info!("input: the pad on the stand-in pad's device is gone");
             self.slot = None;
@@ -43,7 +45,25 @@ impl Takeover {
                 );
             }
         }
-        pads[self.slot?].take()
+        let next = self.slot;
+        let zero_slots = if prev != next {
+            [prev, next.filter(|&n| Some(n) != prev)]
+        } else {
+            [None, None]
+        };
+        let taken = next.and_then(|slot| pads[slot].take());
+        (taken, zero_slots)
+    }
+
+    /// One poll returning only the taken-over pad state.
+    #[cfg(test)]
+    pub(super) fn poll(
+        &mut self,
+        pads: &mut [Option<PadState>; PADS],
+        own: [bool; PADS],
+        stand_in: bool,
+    ) -> Option<PadState> {
+        self.poll_transition(pads, own, stand_in).0
     }
 }
 
@@ -107,5 +127,31 @@ mod tests {
         let mut pads = [None, None, pad(2), pad(3)];
         assert_eq!(t.poll(&mut pads, seen, true), pad(3));
         assert_eq!(pads, [None, None, pad(2), None]);
+    }
+
+    #[test]
+    fn takeover_transitions_report_slots_requiring_zero_rumble() {
+        let mut t = Takeover::default();
+        // Idle: nothing zeroed.
+        let mut pads = NONE;
+        assert_eq!(t.poll_transition(&mut pads, NO_DEVICE, true), (None, [None, None]));
+        // Slot 1 takes over stand-in: zero stale rumble on slot 1.
+        let mut pads = [None, pad(1), None, None];
+        assert_eq!(t.poll_transition(&mut pads, NO_DEVICE, true), (pad(1), [None, Some(1)]));
+        // Steady state on slot 1: do not cancel active rumble.
+        let mut pads = [None, pad(2), None, None];
+        assert_eq!(t.poll_transition(&mut pads, NO_DEVICE, true), (pad(2), [None, None]));
+        // Slot 1 leaves while slot 2 arrives: zero BOTH departing slot 1 and entering slot 2.
+        let mut pads = [None, None, pad(4), None];
+        assert_eq!(
+            t.poll_transition(&mut pads, NO_DEVICE, true),
+            (pad(4), [Some(1), Some(2)])
+        );
+        // Slot 2 leaves with no replacement: zero departing slot 2.
+        let mut pads = NONE;
+        assert_eq!(t.poll_transition(&mut pads, NO_DEVICE, true), (None, [Some(2), None]));
+        // Still empty: nothing zeroed.
+        let mut pads = NONE;
+        assert_eq!(t.poll_transition(&mut pads, NO_DEVICE, true), (None, [None, None]));
     }
 }
