@@ -150,76 +150,18 @@ pub(crate) fn is_dlss_rr_gbuffer_excluded(desc: &D3D12_RESOURCE_DESC, rr_active:
         )
 }
 
-/// Pure RenderGraph lifetime interval input for [`pack_rg_transient_intervals`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct RgTransientInterval {
-    pub(crate) id: u64,
-    pub(crate) size: u64,
-    pub(crate) alignment: u64,
-    pub(crate) first_pass: usize,
-    pub(crate) last_pass: usize,
-    pub(crate) can_alias: bool,
-    pub(crate) is_buffer: bool,
-    pub(crate) dxgi_format: u32,
-}
+/// Pure RenderGraph lifetime interval input (re-exported from `larp_vram`).
+pub(crate) use larp_vram::{
+    TransientAliasPlan as RgTransientAliasPlan, TransientInterval as RgTransientInterval,
+};
 
-/// Output of [`pack_rg_transient_intervals`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct RgTransientAliasPlan {
-    pub(crate) offsets: Vec<u64>,
-    pub(crate) unaliased_bytes: u64,
-    pub(crate) packed_bytes: u64,
-    pub(crate) saved_bytes: u64,
-}
-
-/// Largest-first greedy interval colorer for pass-disjoint RenderGraph transient resources
-/// honoring alignment rounding, `can_alias` flags, and `W18A-6` DLSS-RR `R8G8B8A8` exclusion.
+/// Largest-first greedy interval colorer delegating to `larp_vram::TransientAliasPacker`.
 #[allow(dead_code)]
 pub(crate) fn pack_rg_transient_intervals(
     items: &[RgTransientInterval],
     rr_active: bool,
 ) -> RgTransientAliasPlan {
-    let n = items.len();
-    let mut offsets = vec![0u64; n];
-    let mut unaliased_bytes = 0u64;
-    let mut order: Vec<usize> = (0..n).collect();
-    order.sort_by_key(|&i| (std::cmp::Reverse(items[i].size), items[i].id));
-    let mut placed: Vec<(u64, u64, usize, usize, bool)> = Vec::with_capacity(n);
-    let mut ends: Vec<u64> = vec![0];
-    for &i in &order {
-        let it = items[i];
-        let align = it.alignment.max(PAGE as u64);
-        let size = it.size.next_multiple_of(PAGE as u64);
-        unaliased_bytes = unaliased_bytes.saturating_add(size);
-        let rr_excl = rr_active && !it.is_buffer && matches!(it.dxgi_format, 27 | 28 | 29);
-        let eligible = it.can_alias && !rr_excl && size > 0;
-        let at = ends
-            .iter()
-            .map(|&e| e.next_multiple_of(align))
-            .find(|&cand| {
-                let cand_end = cand.saturating_add(size);
-                placed.iter().all(|&(p0, p1, f0, l0, p_elig)| {
-                    if p1 <= cand || p0 >= cand_end {
-                        return true;
-                    }
-                    eligible && p_elig && (it.last_pass < f0 || l0 < it.first_pass)
-                })
-            })
-            .unwrap_or_else(|| placed.iter().map(|p| p.1).max().unwrap_or(0).next_multiple_of(align));
-        offsets[i] = at;
-        let end = at.saturating_add(size);
-        placed.push((at, end, it.first_pass, it.last_pass, eligible));
-        if let Err(pos) = ends.binary_search(&end) {
-            ends.insert(pos, end);
-        }
-    }
-    let packed_bytes = placed.iter().map(|p| p.1).max().unwrap_or(0);
-    RgTransientAliasPlan {
-        offsets,
-        unaliased_bytes,
-        packed_bytes,
-        saved_bytes: unaliased_bytes.saturating_sub(packed_bytes),
-    }
+    larp_vram::TransientAliasPacker::new(PAGE as u64).pack(items, rr_active)
 }
 
 /// Whether `poolheap` heaps are created with `D3D12_HEAP_FLAG_CREATE_NOT_ZEROED`.

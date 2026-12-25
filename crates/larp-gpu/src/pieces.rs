@@ -300,16 +300,9 @@ struct Piece {
     bound: bool,
 }
 
-/// Immutable interval-dedup master entry scoped to a single `pager` block generation.
-#[derive(Clone, Copy)]
-struct MasterPieceEntry {
-    address: u64,
-    id: u64,
-    system_start: usize,
-    system_end: usize,
-}
+pub(crate) use larp_vram::{DedupMiss, GeometrySlabIndex, SlabProbe, is_gpu_only_decommit_bind, is_gpu_writable_bind};
 
-/// Read-only aliased buffer object sharing a live `MasterPieceEntry`'s VRAM with
+/// Read-only aliased buffer object sharing a live master piece's VRAM with
 /// 0 upload bytes and 0 extra allocation (`FN2-MEM.2`).
 #[derive(Clone, Copy)]
 struct AliasView {
@@ -340,14 +333,6 @@ fn interval_dedup_enabled() -> bool {
     })
 }
 
-/// Returns `true` for GPU-writable buffer bind flags: UAV (`0x80`) or
-/// copy-destination (`0x100`, covering `0x104`/`0x108` per `bufobj.rs:547`
-/// and `wcheap.rs:158`).
-#[inline]
-const fn is_gpu_writable_bind(bind: u16) -> bool {
-    (bind & (0x80 | 0x100)) != 0
-}
-
 /// Only non-empty read-only `Kind::Placed` / `Kind::Other` buffers (never
 /// `VertexCopy`, never UAV `0x80`, never copy-destination `0x100` such as
 /// `0x104`/`0x108`) may share or be a dedup master. Read-only CBVs (`0x04`)
@@ -357,16 +342,7 @@ const fn is_gpu_writable_bind(bind: u16) -> bool {
 /// `try_alias_attempt` for CBV alias views).
 #[inline]
 const fn is_interval_dedup_eligible(kind: Kind, bind: u16, len: usize) -> bool {
-    matches!(kind, Kind::Placed | Kind::Other) && len > 0 && !is_gpu_writable_bind(bind)
-}
-
-/// Only pure-GPU placed vertex/index buffers (`bind == 1` VB without SRV bit-8,
-/// `bind == 2` IB, or `bind == 3` VB|IB) may enter default-ON pure-GPU physical
-/// RAM decommit. `bind & 8` (`bind=9` CPU-read VBs), CBV (`0x04`), GPU-writable
-/// (`0x80` / `0x100`), and plain `bind == 0` buffers stay excluded unless explicitly opted in.
-#[inline]
-const fn is_gpu_only_decommit_bind(bind: u16) -> bool {
-    matches!(bind, 1 | 2 | 3)
+    larp_vram::is_interval_dedup_eligible_flags(matches!(kind, Kind::Placed | Kind::Other), bind, len)
 }
 
 const BIND_HIST_SLOTS: usize = 16;
@@ -836,8 +812,8 @@ struct State {
     by_system: crate::host::FastMap<usize, Vec<SystemEntry>>,
     /// A buffer object's piece.
     by_object: crate::host::FastMap<usize, u64>,
-    /// Per-`pager`-block interval index of immutable read-only `Kind::Placed` masters (`FN2-MEM.2`).
-    masters_by_gen: crate::host::FastMap<u64, Vec<MasterPieceEntry>>,
+    /// Per-`pager`-block interval index of immutable read-only `Kind::Placed` masters (`FN2-MEM.2`, `larp-vram`).
+    masters_by_gen: GeometrySlabIndex,
     /// Aliased read-only buffer objects mapped onto an existing master piece (`FN2-MEM.2`).
     by_alias_object: crate::host::FastMap<usize, AliasView>,
     /// Reverse index from `master_address` -> aliased objects for O(aliases) pager eviction.
@@ -1141,13 +1117,6 @@ fn slot_address(slot: u32) -> u64 {
     RANGE[0].load(Relaxed) + u64::from(slot) * LARGE
 }
 
-/// Reason a same-generation interval-dedup lookup missed an overlapping master.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum DedupMiss {
-    Partial,
-    Reverse,
-}
-
 /// Outcome of probing `masters_by_gen` for an exact or subrange match.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AliasAttempt {
@@ -1202,9 +1171,6 @@ impl State {
         if pager_block_gen == 0 || len == 0 {
             return;
         }
-        let Some(system_end) = system.checked_add(len) else {
-            return;
-        };
         let Some(p) = self.pieces.get(&address) else {
             return;
         };
@@ -1214,38 +1180,19 @@ impl State {
         if !is_interval_dedup_eligible(p.kind, p.bind, p.used) {
             return;
         }
-        let list = self.masters_by_gen.entry(pager_block_gen).or_default();
-        if !list.iter().any(|e| e.address == address && e.id == id) {
-            list.push(MasterPieceEntry { address, id, system_start: system, system_end });
-        }
+        self.masters_by_gen.register(address, id, pager_block_gen, system, len);
     }
 
     fn unregister_master(&mut self, pager_block_gen: u64, address: u64, id: u64) {
-        if pager_block_gen == 0 {
-            return;
-        }
-        if let Some(list) = self.masters_by_gen.get_mut(&pager_block_gen) {
-            list.retain(|e| !(e.address == address && e.id == id));
-            if list.is_empty() {
-                self.masters_by_gen.remove(&pager_block_gen);
-            }
-        }
+        self.masters_by_gen.unregister(pager_block_gen, address, id);
     }
 
     fn invalidate_masters_overlapping(&mut self, a: usize, b: usize) {
-        if a >= b || self.masters_by_gen.is_empty() {
-            return;
-        }
-        self.masters_by_gen.retain(|_, list| {
-            list.retain(|e| !(e.system_start < b && a < e.system_end));
-            !list.is_empty()
-        });
+        self.masters_by_gen.invalidate_overlapping(a, b);
     }
 
-    /// Probes `masters_by_gen` for a live immutable master piece covering
-    /// `[system, system + len)`. Aliases immediately when `ready == true`,
-    /// reports `Pending` when a matching pre-registered master is still uploading,
-    /// and classifies reverse-order / partial overlaps when missed.
+    /// Probes `masters_by_gen` via `larp_vram::GeometrySlabIndex` for a live
+    /// immutable master piece covering `[system, system + len)`.
     fn try_alias_attempt(
         &mut self,
         object: usize,
@@ -1254,81 +1201,41 @@ impl State {
         system: usize,
         len: usize,
     ) -> AliasAttempt {
-        if pager_block_gen == 0 || len == 0 {
-            return AliasAttempt::Miss(None);
-        }
-        let Some(end) = system.checked_add(len) else {
-            return AliasAttempt::Miss(None);
-        };
-        let mut ready_candidate: Option<MasterPieceEntry> = None;
-        let mut pending: Option<(u64, u64, Option<std::thread::ThreadId>)> = None;
-        let mut saw_reverse = false;
-        let mut saw_partial = false;
-        if let Some(list) = self.masters_by_gen.get(&pager_block_gen) {
-            for &e in list {
-                if !(e.system_start < end && system < e.system_end) {
-                    continue;
-                }
-                let Some(p) = self.pieces.get(&e.address) else {
-                    continue;
-                };
-                if p.id != e.id
-                    || p.pager_block_gen != pager_block_gen
-                    || p.written
-                    || p.alias_refs >= u32::MAX
-                    || !is_interval_dedup_eligible(p.kind, p.bind, p.used)
-                {
-                    continue;
-                }
-                if e.system_start <= system && end <= e.system_end {
-                    let delta = (system - e.system_start) as u64;
-                    // CBV descriptor views (`bind & 0x04`) require 256-byte (`UNIT`) alignment.
-                    if (bind & 0x04) != 0 && (delta & (UNIT - 1)) != 0 {
-                        saw_partial = true;
-                        continue;
-                    }
-                    if p.ready.load(Ordering::Acquire) {
-                        ready_candidate = Some(e);
-                        break;
-                    }
-                    pending.get_or_insert((e.address, e.id, p.uploader));
-                } else if system <= e.system_start && e.system_end <= end {
-                    saw_reverse = true;
-                } else {
-                    saw_partial = true;
-                }
+        let probe = self.masters_by_gen.probe(bind, pager_block_gen, system, len, |e| {
+            let p = self.pieces.get(&e.address)?;
+            if p.id != e.id
+                || p.pager_block_gen != pager_block_gen
+                || p.written
+                || p.alias_refs >= u32::MAX
+                || !is_interval_dedup_eligible(p.kind, p.bind, p.used)
+            {
+                return None;
             }
+            Some(p.ready.load(Ordering::Acquire))
+        });
+        match probe {
+            SlabProbe::Ready { master, view_address } => {
+                let Some(p) = self.pieces.get_mut(&master.address) else {
+                    return AliasAttempt::Miss(None);
+                };
+                p.alias_refs += 1;
+                let view = AliasView {
+                    master_address: master.address,
+                    master_id: master.id,
+                    view_address,
+                    system,
+                    used: len,
+                };
+                self.by_alias_object.insert(object, view);
+                self.aliases_by_master.entry(master.address).or_default().push(object);
+                AliasAttempt::Hit(view_address)
+            }
+            SlabProbe::Pending { master } => {
+                let uploader = self.pieces.get(&master.address).and_then(|p| p.uploader);
+                AliasAttempt::Pending { master_address: master.address, master_id: master.id, uploader }
+            }
+            SlabProbe::Miss(miss) => AliasAttempt::Miss(miss),
         }
-        if let Some(candidate) = ready_candidate {
-            let delta = (system - candidate.system_start) as u64;
-            let Some(view_address) = candidate.address.checked_add(delta) else {
-                return AliasAttempt::Miss(None);
-            };
-            let Some(p) = self.pieces.get_mut(&candidate.address) else {
-                return AliasAttempt::Miss(None);
-            };
-            p.alias_refs += 1;
-            let view = AliasView {
-                master_address: candidate.address,
-                master_id: candidate.id,
-                view_address,
-                system,
-                used: len,
-            };
-            self.by_alias_object.insert(object, view);
-            self.aliases_by_master.entry(candidate.address).or_default().push(object);
-            return AliasAttempt::Hit(view_address);
-        }
-        if let Some((master_address, master_id, uploader)) = pending {
-            return AliasAttempt::Pending { master_address, master_id, uploader };
-        }
-        if saw_reverse {
-            return AliasAttempt::Miss(Some(DedupMiss::Reverse));
-        }
-        if saw_partial {
-            return AliasAttempt::Miss(Some(DedupMiss::Partial));
-        }
-        AliasAttempt::Miss(None)
     }
 
     /// Finds a live ready immutable master piece in `pager_block_gen` wholly
