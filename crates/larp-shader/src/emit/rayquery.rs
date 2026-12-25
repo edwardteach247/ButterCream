@@ -64,6 +64,23 @@ pub fn rayquery_dynamic_tmin_count() -> u64 {
     STAT_RAYQUERY_DYNAMIC_TMIN.load(Ordering::Relaxed)
 }
 
+/// `LARP_SUN_LEAF_ALPHA` (default ON; `=0|off|false|no` burn-in kill-switch):
+/// emits native DXIL parity with `shaders/replace/sun_leaf_alpha.hlsli` for the 20
+/// `RTShadowTrace32*` sun-shadow shaders (`emit_sun_alpha_commits()`).
+fn sun_leaf_alpha_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("LARP_SUN_LEAF_ALPHA")
+                .ok()
+                .as_deref()
+                .map(|v| v.trim().to_ascii_lowercase())
+                .as_deref(),
+            Some("0" | "off" | "false" | "no")
+        )
+    })
+}
+
 /// Sentinel encoding for "miss / no committed hit" across loop & merge phis (`W18D-5`).
 const COMMITTED_HIT_SENTINEL: u32 = 0;
 /// Marker encoding for a proven `COMMITTED_TRIANGLE_HIT` across loop & merge phis (`W18D-5`).
@@ -888,7 +905,12 @@ impl<'a> Lower<'a> {
         self.s.m.terminate(trace, Term::Br(join));
         self.cur = join;
         let zero = self.s.m.i32(COMMITTED_HIT_SENTINEL);
+        let one = self.s.m.i32(1);
+        // Hoist `if (traced)` outside the Proceed() loop: E branches directly to `out` when
+        // `PROCEED == 0` so untraced lanes bypass the loop header entirely.
+        let proceed_init = self.s.m.select(join, traced, one, zero);
         self.write_placed(inst, s.proceed_count(), zero, None);
+        self.write_placed(inst, s.proceed(), proceed_init, None);
         self.ray_queries.insert(
             s.site,
             OpenQuery {
@@ -910,26 +932,24 @@ impl<'a> Lower<'a> {
         Ok((q.rq, q.traced, q.ray))
     }
 
-    /// At the loop head: the proceed flag, 1 where the query has a candidate (in the lanes
-    /// that traced, capped at `RAY_QUERY_CANDIDATE_CAP`), else 0, in every lane; diagnostics
-    /// builds count the candidates.
+    /// At the loop head (reached only by lanes that traced; `E` already bypassed untraced
+    /// lanes straight to `out`): steps `Proceed()` with a single `RAY_QUERY_CANDIDATE_CAP`
+    /// counter and returns flag 1 on candidate, else 0. Diagnostics builds count candidates.
     fn ray_proceed(&mut self, inst: &Inst, s: Synthetic) -> Result<(), Why> {
-        let (rq, traced, _) = self.open_query(s)?;
+        let (rq, _, _) = self.open_query(s)?;
         let (i1, i32t, void) = (self.s.t.i1, self.s.t.i32, self.s.t.void);
         let c = self.cur;
         let count = inst.read(s.proceed_count()).ok_or("an unread ray-query candidate count")?;
         let count = self.i32_of(count)?;
-        let (check, abort, step, candidate, join) = (
-            self.s.m.new_block(),
+        let (abort, step, candidate, join) = (
             self.s.m.new_block(),
             self.s.m.new_block(),
             self.s.m.new_block(),
             self.s.m.new_block(),
         );
-        self.s.m.terminate(c, Term::CondBr(traced, check, join));
         let cap = self.s.m.i32(RAY_QUERY_CANDIDATE_CAP);
-        let at_cap = self.s.m.cmp(check, pred::IUGE, count, cap);
-        self.s.m.terminate(check, Term::CondBr(at_cap, abort, step));
+        let at_cap = self.s.m.cmp(c, pred::IUGE, count, cap);
+        self.s.m.terminate(c, Term::CondBr(at_cap, abort, step));
         self.s.op(abort, "rayQuery_Abort", Attr::NoUnwind, void, 181, &[rq]);
         self.s.m.terminate(abort, Term::Br(join));
         let more = self.s.op(step, "rayQuery_Proceed.i1", Attr::NoUnwind, i1, 180, &[rq]);
@@ -942,30 +962,13 @@ impl<'a> Lower<'a> {
         self.s.m.terminate(candidate, Term::Br(join));
         self.cur = join;
         let count_phi = self.s.m.phi(join, i32t);
-        self.s.m.set_phi(count_phi, vec![(count, c), (count, abort), (count, step), (next, candidate)]);
+        self.s.m.set_phi(count_phi, vec![(count, abort), (count, step), (next, candidate)]);
         let flag = self.s.m.phi(join, i32t);
         let zero = self.s.m.i32(COMMITTED_HIT_SENTINEL);
-        self.s.m.set_phi(flag, vec![(zero, c), (zero, abort), (zero, step), (one, candidate)]);
-        // `W18D-5`: preserve `CommittedHitSentinel` across candidate-loop proceed merge phis so
-        // aborted / untraced / exhausted iterations remain cleanly distinguished from hits.
-        let prev_sentinel = self
-            .ray_queries
-            .get(&s.site)
-            .map_or(zero, |q| q.committed_sentinel);
-        let sentinel_phi = self.s.m.phi(join, i32t);
-        self.s.m.set_phi(
-            sentinel_phi,
-            vec![
-                (zero, c),
-                (prev_sentinel, abort),
-                (prev_sentinel, step),
-                (prev_sentinel, candidate),
-            ],
-        );
-        if let Some(q) = self.ray_queries.get_mut(&s.site) {
-            q.committed_sentinel = sentinel_phi;
-            STAT_RAYQUERY_PHI_HIT_ORIGIN.fetch_add(1, Ordering::Relaxed);
-        }
+        self.s.m.set_phi(flag, vec![(zero, abort), (zero, step), (one, candidate)]);
+        // `W18D-5`: keep `q.committed_sentinel` pointing at `E`'s dominating `zero` so direct
+        // `E -> out` (untraced) and `commit/back -> out` (accept-first) edges stay SSA-valid.
+        STAT_RAYQUERY_PHI_HIT_ORIGIN.fetch_add(1, Ordering::Relaxed);
         self.write_placed(inst, s.proceed_count(), count_phi, None);
         self.write_placed(inst, s.proceed(), flag, None);
         Ok(())
@@ -1058,7 +1061,10 @@ impl<'a> Lower<'a> {
     }
 
     /// At J: `CommitNonOpaqueTriangleHit` where the decision register holds the commit
-    /// value, under J's guard; diagnostics builds count the commits.
+    /// value (or, for the 20 `RTShadowTrace32*` sun-shadow shaders, where native
+    /// `emit_sun_alpha_commits()` approves paths 2 & 3), under J's guard. On
+    /// `ACCEPT_FIRST_HIT_AND_END_SEARCH` sites, clears `PROCEED` on committed lanes so
+    /// `sites::body_loop` breaks straight to `out` without re-entering `Proceed()`.
     fn ray_commit(&mut self, inst: &Inst, b: usize, i: usize, s: Synthetic, site: &sites::Site) -> Result<(), Why> {
         let body = site.body.as_ref().ok_or("a commit at a site without a body")?;
         let (rq, _, _) = self.open_query(s)?;
@@ -1066,26 +1072,521 @@ impl<'a> Lower<'a> {
         let guard = self.guard(b, i)?;
         let d = inst.read(Reg::V(body.decision)).ok_or("an unread decision register")?;
         let d = self.i32_of(d)?;
+        let accept_first = site.flags & sites::ACCEPT_FIRST_HIT_AND_END_SEARCH != 0;
+        let prev_flag = if accept_first {
+            let f = inst.read(s.proceed()).ok_or("an unread ray-query proceed flag at commit")?;
+            Some(self.i32_of(f)?)
+        } else {
+            None
+        };
         let c = self.cur;
         let (p, value) = match body.commit {
             sites::Commit::Eq(k) => (pred::EQ, k),
             sites::Commit::Ne(k) => (pred::NE, k),
         };
         let want = self.s.m.i32(value);
-        let yes = self.s.m.cmp(c, p, d, want);
-        let yes = match guard {
-            Some(g) => self.s.m.bin(c, Bin::And, g, yes),
-            None => yes,
+        let console_yes = self.s.m.cmp(c, p, d, want);
+        let yes = if sun_leaf_alpha_enabled() && sites::is_sun_leaf_alpha_site(s.site) {
+            let records = self.sun_records_slot(site)?;
+            let sampler = self.sun_body_sampler(b, i)?;
+            self.emit_sun_alpha_commits(rq, guard, console_yes, records, sampler)?
+        } else {
+            match guard {
+                Some(g) => self.s.m.bin(c, Bin::And, g, console_yes),
+                None => console_yes,
+            }
         };
+        let dec_blk = self.cur;
         let (commit, join) = (self.s.m.new_block(), self.s.m.new_block());
-        self.s.m.terminate(c, Term::CondBr(yes, commit, join));
+        self.s.m.terminate(dec_blk, Term::CondBr(yes, commit, join));
         self.s.op(commit, "rayQuery_CommitNonOpaqueTriangleHit", Attr::NoUnwind, void, 182, &[rq]);
         if sites::counted() && !sites::is_dynamic(s.site) {
             self.body_count(commit, s, 2);
         }
         self.s.m.terminate(commit, Term::Br(join));
         self.cur = join;
+        if let Some(prev) = prev_flag {
+            let zero = self.s.m.i32(0);
+            let keep_going = self.s.m.select(join, yes, zero, prev);
+            self.write_placed(inst, s.proceed(), keep_going, guard);
+        }
         Ok(())
+    }
+
+    /// Resolves the `records` (`R`) view heap slot at byte offset `+0x100` in the same
+    /// `RootType::Table` parameter that holds `site.view` (all 20 `RTShadowTrace32*` shaders).
+    fn sun_records_slot(&mut self, site: &sites::Site) -> Result<V, Why> {
+        let at = self
+            .x
+            .p
+            .blocks
+            .iter()
+            .enumerate()
+            .find_map(|(b, block)| {
+                block
+                    .insts
+                    .iter()
+                    .position(|i| i.machine.offset == site.view_load())
+                    .map(|i| (b, i))
+            })
+            .ok_or("a sun ray-query site's structure view load is gone")?;
+        let a = self
+            .scalar
+            .get(&at)
+            .copied()
+            .ok_or("an untracked sun ray-query structure view load")?;
+        let rp = *self
+            .x
+            .native
+            .layout
+            .get(a.param)
+            .ok_or("a sun structure view not in a table")?;
+        if rp.root != RootType::Table {
+            return Err("a sun structure view not in a table");
+        }
+        let super::Val::I32(u) = self.user(a.param, 0) else {
+            return Err("a sun records table base is not an integer user word");
+        };
+        let c = self.cur;
+        if crate::emit::direct_sm66_bindless() {
+            let five = self.s.m.i32(5);
+            let base_slot = self.s.m.bin(c, Bin::LShr, u, five);
+            let eight = self.s.m.i32(8);
+            let raw = self.s.m.bin(c, Bin::Add, base_slot, eight);
+            Ok(match crate::emit::shader::view_title_limit() {
+                0 => raw,
+                limit => {
+                    let end = self.s.m.i32(limit);
+                    self.s.op(c, "binary.i32", Attr::ReadNone, self.s.t.i32, 40, &[raw, end])
+                }
+            })
+        } else {
+            let base_byte = self.table_byte_base(a.param, u);
+            let off = self.s.m.i32(0x100 >> 3);
+            let byte = self.s.m.bin(c, Bin::Add, base_byte, off);
+            let tables_slot = self.s.tables_slot();
+            Ok(self.host_table_dword(tables_slot, byte))
+        }
+    }
+
+    /// Finds and binds the candidate body's own `SamplerState` handle (matching
+    /// `sun_leaf_alpha.hlsli`'s `s` parameter — e.g. global static sampler in `space2`, never
+    /// an unbound `space0` slot) by walking backward from `Kind::Commit` `(b, i)` to
+    /// `Kind::Candidate`.
+    fn sun_body_sampler(&mut self, b: usize, i: usize) -> Result<V, Why> {
+        let mut work = vec![(b, i)];
+        let mut seen = vec![false; self.x.p.blocks.len()];
+        let mut found: Option<((usize, usize), super::Source)> = None;
+        'search: while let Some((cb, limit)) = work.pop() {
+            let blk = &self.x.p.blocks[cb];
+            for ci in (0..limit.min(blk.insts.len())).rev() {
+                if let Some(syn) = sites::Synthetic::of(&blk.insts[ci].machine)
+                    && syn.kind == Kind::Candidate
+                {
+                    continue 'search;
+                }
+                if let Some(ss) = self.descriptors.get(&((cb, ci), true)) {
+                    found = Some(((cb, ci), (*ss).clone()));
+                    break 'search;
+                }
+            }
+            if !std::mem::replace(&mut seen[cb], true) {
+                for &pred_b in &blk.preds {
+                    if !seen[pred_b] {
+                        work.push((pred_b, self.x.p.blocks[pred_b].insts.len()));
+                    }
+                }
+            }
+        }
+        let ((sb, si), ss) = found.ok_or("a sun alpha commit site has no candidate-body sampler")?;
+        self.handle((sb, si), &ss, true, (14, 0))
+    }
+
+    /// Resolves a record's 27-bit virtual view heap slot (`word & 0x07FFFFFFu`) without
+    /// shifting past 32 bits, matching `sun_leaf_alpha.hlsli::sun_leaf_slot()`.
+    fn sun_resolve_virt_slot(&mut self, block: usize, word: V) -> V {
+        let i32t = self.s.t.i32;
+        let mask27 = self.s.m.i32(0x07FF_FFFF);
+        let idx = self.s.m.bin(block, Bin::And, word, mask27);
+        if crate::emit::shader::indirection_table_enabled() && !crate::emit::direct_sm66_bindless() {
+            let vmax = self.s.m.i32(crate::emit::shader::VIRTUAL_VIEWS_MAX);
+            let virt = self.s.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[idx, vmax]);
+            let two = self.s.m.i32(2);
+            let byte = self.s.m.bin(block, Bin::Shl, virt, two);
+            let h = self.s.indirection_table_handle();
+            let iu = self.s.m.undef(i32t);
+            let mask = self.s.m.i8(1);
+            let align = self.s.m.i32(4);
+            let ret = self.s.m.named_struct("dx.types.ResRet.i32", vec![i32t; 5]);
+            let r = self.s.op(
+                block,
+                "rawBufferLoad.i32",
+                Attr::ReadOnly,
+                ret,
+                139,
+                &[h, byte, iu, mask, align],
+            );
+            let phys = self.s.m.extract(block, r, 0);
+            match crate::emit::shader::view_title_limit() {
+                0 => phys,
+                limit => {
+                    let end = self.s.m.i32(limit);
+                    self.s.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[phys, end])
+                }
+            }
+        } else {
+            match crate::emit::shader::view_title_limit() {
+                0 => idx,
+                limit => {
+                    let end = self.s.m.i32(limit);
+                    self.s.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[idx, end])
+                }
+            }
+        }
+    }
+
+    /// Native DXIL parity with `shaders/replace/sun_leaf_alpha.hlsli::sun_alpha_commits()`
+    /// for the 20 `RTShadowTrace32*` sun-shadow shaders. Uses strictly bitwise IEEE-754
+    /// threshold checks (zero `isfinite()` / `fcmp` on threshold).
+    fn emit_sun_alpha_commits(
+        &mut self,
+        rq: V,
+        guard: Option<V>,
+        console_yes: V,
+        records: V,
+        sampler_h: V,
+    ) -> Result<V, Why> {
+        sites::note_sun_alpha_site_emitted();
+        let i1 = self.s.t.i1;
+        let i32t = self.s.t.i32;
+        let f32t = self.s.t.f32;
+        let entry = self.cur;
+        let (alpha_check, alpha_test, alpha_face, alpha_sample, uv_f32_blk, uv_snorm_blk, alpha_interp, merge) = (
+            self.s.m.new_block(),
+            self.s.m.new_block(),
+            self.s.m.new_block(),
+            self.s.m.new_block(),
+            self.s.m.new_block(),
+            self.s.m.new_block(),
+            self.s.m.new_block(),
+            self.s.m.new_block(),
+        );
+        let fls = self.s.m.bool(false);
+        let mut merge_in: Vec<(V, usize)> = Vec::with_capacity(5);
+        match guard {
+            Some(g) => {
+                self.s.m.terminate(entry, Term::CondBr(g, alpha_check, merge));
+                merge_in.push((fls, entry));
+            }
+            None => {
+                self.s.m.terminate(entry, Term::Br(alpha_check));
+            }
+        }
+
+        let ret_i32 = self.s.m.named_struct("dx.types.ResRet.i32", vec![i32t; 5]);
+        let iu = self.s.m.undef(i32t);
+        let fu = self.s.m.undef(f32t);
+        let align4 = self.s.m.i32(4);
+        let max_off = self.s.m.i32(2_147_483_584);
+        let align_mask = self.s.m.i32(!3u32);
+        let mask1 = self.s.m.i8(1);
+        let mask2 = self.s.m.i8(3);
+        let mask4 = self.s.m.i8(15);
+        let zero_i = self.s.m.i32(0);
+
+        let sun_off = |s: &mut crate::emit::shader::Shader, b: usize, shift: V, off: V| -> V {
+            let clamped_raw = s.op(b, "binary.i32", Attr::ReadNone, i32t, 40, &[off, max_off]);
+            let clamped = s.m.bin(b, Bin::And, clamped_raw, align_mask);
+            let sum = s.m.bin(b, Bin::Add, clamped, shift);
+            let wrapped = s.m.cmp(b, pred::IULT, sum, shift);
+            s.m.select(b, wrapped, clamped, sum)
+        };
+        let raw_load = |s: &mut crate::emit::shader::Shader, b: usize, h: V, byte: V, mask: V| -> V {
+            s.op(
+                b,
+                "rawBufferLoad.i32",
+                Attr::ReadOnly,
+                ret_i32,
+                139,
+                &[h, byte, iu, mask, align4],
+            )
+        };
+
+        // Helper block position for `shift_at` inside `alpha_check`.
+        self.cur = alpha_check;
+        let rec_h = self.s.heap_handle(alpha_check, records, false, false, (11, 0));
+        let rec_shift = self.shift_at(records);
+        let contrib = self.s.op(alpha_check, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 202, &[rq]);
+        let geom = self.s.op(alpha_check, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 203, &[rq]);
+        let m3fff = self.s.m.i32(0x3FFF);
+        let contrib_lo = self.s.m.bin(alpha_check, Bin::And, contrib, m3fff);
+        let r = self.s.m.bin(alpha_check, Bin::Add, contrib_lo, geom);
+        let k116 = self.s.m.i32(116);
+        let at = self.s.m.bin(alpha_check, Bin::Mul, r, k116);
+        let k4 = self.s.m.i32(4);
+        let at_p4 = self.s.m.bin(alpha_check, Bin::Add, at, k4);
+        let off_p4 = sun_off(&mut self.s, alpha_check, rec_shift, at_p4);
+        let flags_r = raw_load(&mut self.s, alpha_check, rec_h, off_p4, mask1);
+        let flags_w = self.s.m.extract(alpha_check, flags_r, 0);
+        let k32 = self.s.m.i32(32);
+        let bit5 = self.s.m.bin(alpha_check, Bin::And, flags_w, k32);
+        let is_path_23 = self.s.m.cmp(alpha_check, pred::EQ, bit5, zero_i);
+        // Path 1 (`bit 5` set) keeps the console's decision untouched.
+        self.s.m.terminate(alpha_check, Term::CondBr(is_path_23, alpha_test, merge));
+        merge_in.push((console_yes, alpha_check));
+
+        // Path 2/3: check `R[r] & 0x3C000` and bitwise IEEE-754 `!(0.0f < threshold)`
+        // (exact IEEE-754: `0.0f < threshold` iff `(bits.wrapping_sub(1)) < 0x7F80_0000`).
+        let off_at = sun_off(&mut self.s, alpha_test, rec_shift, at);
+        let kinds_r = raw_load(&mut self.s, alpha_test, rec_h, off_at, mask1);
+        let kinds = self.s.m.extract(alpha_test, kinds_r, 0);
+        let k84 = self.s.m.i32(84);
+        let at_p84 = self.s.m.bin(alpha_test, Bin::Add, at, k84);
+        let off_p84 = sun_off(&mut self.s, alpha_test, rec_shift, at_p84);
+        let thresh_r = raw_load(&mut self.s, alpha_test, rec_h, off_p84, mask1);
+        let thresh_bits = self.s.m.extract(alpha_test, thresh_r, 0);
+        let k_skip = self.s.m.i32(0x3C000);
+        let skip_bits = self.s.m.bin(alpha_test, Bin::And, kinds, k_skip);
+        let skip_kind = self.s.m.cmp(alpha_test, pred::NE, skip_bits, zero_i);
+        let one_i = self.s.m.i32(1);
+        let thresh_m1 = self.s.m.bin(alpha_test, Bin::Sub, thresh_bits, one_i);
+        let pos_inf = self.s.m.i32(0x7F80_0000);
+        let thresh_pos = self.s.m.cmp(alpha_test, pred::IULT, thresh_m1, pos_inf);
+        let tru = self.s.m.bool(true);
+        let not_pos = self.s.m.bin(alpha_test, Bin::Xor, thresh_pos, tru);
+        let no_test = self.s.m.bin(alpha_test, Bin::Or, skip_kind, not_pos);
+        let k7 = self.s.m.i32(7);
+        let k3 = self.s.m.i32(3);
+        let kind_lo = self.s.m.bin(alpha_test, Bin::And, kinds, k7);
+        let whole = self.s.m.cmp(alpha_test, pred::EQ, kind_lo, k3);
+        self.s.m.terminate(alpha_test, Term::CondBr(no_test, merge, alpha_face));
+        merge_in.push((whole, alpha_test));
+
+        // Path 3 (`!whole`): reject decals (`bit 9`) and back-face one-sided (`!front && !bit 8`).
+        let cand_front = self.s.op(alpha_face, "rayQuery_StateScalar.i1", Attr::ReadOnly, i1, 191, &[rq]);
+        let k512 = self.s.m.i32(512);
+        let decal_bits = self.s.m.bin(alpha_face, Bin::And, kinds, k512);
+        let is_decal = self.s.m.cmp(alpha_face, pred::NE, decal_bits, zero_i);
+        let k256 = self.s.m.i32(256);
+        let two_bits = self.s.m.bin(alpha_face, Bin::And, kinds, k256);
+        let not_two_sided = self.s.m.cmp(alpha_face, pred::EQ, two_bits, zero_i);
+        let back_face = self.s.m.bin(alpha_face, Bin::Xor, cand_front, tru);
+        let back_one_sided = self.s.m.bin(alpha_face, Bin::And, back_face, not_two_sided);
+        let bad_face = self.s.m.bin(alpha_face, Bin::Or, is_decal, back_one_sided);
+        let not_whole = self.s.m.bin(alpha_face, Bin::Xor, whole, tru);
+        let reject_p3 = self.s.m.bin(alpha_face, Bin::And, not_whole, bad_face);
+        self.s.m.terminate(alpha_face, Term::CondBr(reject_p3, merge, alpha_sample));
+        merge_in.push((fls, alpha_face));
+
+        // Fetch `rec4` (`R[r]+4..+16`), triangle cluster vertex indices, and stream header.
+        self.cur = alpha_sample;
+        let rec4 = raw_load(&mut self.s, alpha_sample, rec_h, off_p4, mask4);
+        let rec4_x = self.s.m.extract(alpha_sample, rec4, 0);
+        let rec4_z = self.s.m.extract(alpha_sample, rec4, 2);
+        let rec4_w = self.s.m.extract(alpha_sample, rec4, 3);
+        let k6 = self.s.m.i32(6);
+        let sw_sh = self.s.m.bin(alpha_sample, Bin::LShr, rec4_x, k6);
+        let sw_bit = self.s.m.bin(alpha_sample, Bin::And, sw_sh, one_i);
+        let swapped = self.s.m.cmp(alpha_sample, pred::EQ, sw_bit, one_i);
+
+        let geo_slot = self.sun_resolve_virt_slot(alpha_sample, rec4_z);
+        let uv_slot = self.sun_resolve_virt_slot(alpha_sample, rec4_w);
+        let geo_h = self.s.heap_handle(alpha_sample, geo_slot, false, true, (11, 0));
+        let geo_shift = self.shift_at(geo_slot);
+        let head_off = sun_off(&mut self.s, alpha_sample, geo_shift, zero_i);
+        let head_r = raw_load(&mut self.s, alpha_sample, geo_h, head_off, mask2);
+        let head_x = self.s.m.extract(alpha_sample, head_r, 0);
+        let head_y = self.s.m.extract(alpha_sample, head_r, 1);
+        let hx_sh = self.s.m.bin(alpha_sample, Bin::Shl, head_x, k4);
+        let k_words = self.s.m.i32(2_097_136);
+        let hx_m = self.s.m.bin(alpha_sample, Bin::And, hx_sh, k_words);
+        let k12 = self.s.m.i32(12);
+        let words = self.s.m.bin(alpha_sample, Bin::Or, hx_m, k12);
+
+        let primitive = self.s.op(alpha_sample, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 204, &[rq]);
+        let two_i = self.s.m.i32(2);
+        let prim_sh = self.s.m.bin(alpha_sample, Bin::Shl, primitive, two_i);
+        let p_at = self.s.m.bin(alpha_sample, Bin::Add, prim_sh, words);
+        let p_off = sun_off(&mut self.s, alpha_sample, geo_shift, p_at);
+        let p_r = raw_load(&mut self.s, alpha_sample, geo_h, p_off, mask1);
+        let pv = self.s.m.extract(alpha_sample, p_r, 0);
+        let k17 = self.s.m.i32(17);
+        let cl_sh = self.s.m.bin(alpha_sample, Bin::LShr, pv, k17);
+        let k32752 = self.s.m.i32(32_752);
+        let cl_m = self.s.m.bin(alpha_sample, Bin::And, cl_sh, k32752);
+        let cluster = self.s.m.bin(alpha_sample, Bin::Add, k12, cl_m);
+        let cl_off = sun_off(&mut self.s, alpha_sample, geo_shift, cluster);
+        let cl_r = raw_load(&mut self.s, alpha_sample, geo_h, cl_off, mask2);
+        let cl_x = self.s.m.extract(alpha_sample, cl_r, 0);
+        let cl_y = self.s.m.extract(alpha_sample, cl_r, 1);
+        let hy_sh = self.s.m.bin(alpha_sample, Bin::Shl, head_y, two_i);
+        let list_base = self.s.m.bin(alpha_sample, Bin::Add, words, hy_sh);
+        let clx_sh = self.s.m.bin(alpha_sample, Bin::Shl, cl_x, two_i);
+        let k65536 = self.s.m.i32(65_536);
+        let clx_m = self.s.m.bin(alpha_sample, Bin::And, clx_sh, k65536);
+        let k65535 = self.s.m.i32(65_535);
+        let cly_m = self.s.m.bin(alpha_sample, Bin::And, cl_y, k65535);
+        let cl_comb = self.s.m.bin(alpha_sample, Bin::Or, clx_m, cly_m);
+        let cl_comb_sh = self.s.m.bin(alpha_sample, Bin::Shl, cl_comb, one_i);
+        let list = self.s.m.bin(alpha_sample, Bin::Add, list_base, cl_comb_sh);
+
+        let k254 = self.s.m.i32(254);
+        let k16 = self.s.m.i32(16);
+        let k13 = self.s.m.i32(13);
+        let load_vtx = |s: &mut crate::emit::shader::Shader, sh_off: V| -> V {
+            let vtx_at = s.m.bin(alpha_sample, Bin::Add, list, sh_off);
+            let off = sun_off(s, alpha_sample, geo_shift, vtx_at);
+            let w_r = raw_load(s, alpha_sample, geo_h, off, mask1);
+            let w = s.m.extract(alpha_sample, w_r, 0);
+            let hi_bit = s.m.bin(alpha_sample, Bin::LShr, vtx_at, one_i);
+            let is_hi = s.m.bin(alpha_sample, Bin::And, hi_bit, one_i);
+            let is_hi_b = s.m.cmp(alpha_sample, pred::EQ, is_hi, one_i);
+            let hi = s.m.bin(alpha_sample, Bin::LShr, w, k16);
+            let lo = s.m.bin(alpha_sample, Bin::And, w, k65535);
+            s.m.select(alpha_sample, is_hi_b, hi, lo)
+        };
+        let p_l1 = self.s.m.bin(alpha_sample, Bin::Shl, pv, one_i);
+        let o0 = self.s.m.bin(alpha_sample, Bin::And, p_l1, k254);
+        let p_r6 = self.s.m.bin(alpha_sample, Bin::LShr, pv, k6);
+        let o1 = self.s.m.bin(alpha_sample, Bin::And, p_r6, k254);
+        let p_r13 = self.s.m.bin(alpha_sample, Bin::LShr, pv, k13);
+        let o2 = self.s.m.bin(alpha_sample, Bin::And, p_r13, k254);
+        let corner0 = load_vtx(&mut self.s, o0);
+        let corner1 = load_vtx(&mut self.s, o1);
+        let corner2 = load_vtx(&mut self.s, o2);
+        let c0 = self.s.m.select(alpha_sample, swapped, corner2, corner0);
+        let c2 = self.s.m.select(alpha_sample, swapped, corner0, corner2);
+
+        let uv_h = self.s.heap_handle(alpha_sample, uv_slot, false, true, (11, 0));
+        let uv_shift = self.shift_at(uv_slot);
+        let st_off = sun_off(&mut self.s, alpha_sample, uv_shift, k12);
+        let st_r = raw_load(&mut self.s, alpha_sample, uv_h, st_off, mask1);
+        let stream = self.s.m.extract(alpha_sample, st_r, 0);
+        let k15 = self.s.m.i32(15);
+        let st_kind = self.s.m.bin(alpha_sample, Bin::And, stream, k15);
+        let floats = self.s.m.cmp(alpha_sample, pred::EQ, st_kind, two_i);
+        let k3_sh = self.s.m.bin(alpha_sample, Bin::LShr, stream, k3);
+        let k60 = self.s.m.i32(60);
+        let stride = self.s.m.bin(alpha_sample, Bin::And, k3_sh, k60);
+        let k7_sh = self.s.m.bin(alpha_sample, Bin::LShr, stream, k7);
+        let k_first = self.s.m.i32(33_554_428);
+        let first = self.s.m.bin(alpha_sample, Bin::And, k7_sh, k_first);
+        let k_vtx = self.s.m.i32(0x00FF_FFFF);
+        let uv_byte = |s: &mut crate::emit::shader::Shader, corner: V| -> V {
+            let cm = s.m.bin(alpha_sample, Bin::And, corner, k_vtx);
+            let mul = s.m.bin(alpha_sample, Bin::Mul, cm, stride);
+            let add = s.m.bin(alpha_sample, Bin::Add, mul, first);
+            sun_off(s, alpha_sample, uv_shift, add)
+        };
+        let uv_off0 = uv_byte(&mut self.s, c0);
+        let uv_off1 = uv_byte(&mut self.s, corner1);
+        let uv_off2 = uv_byte(&mut self.s, c2);
+        self.s.m.terminate(alpha_sample, Term::CondBr(floats, uv_f32_blk, uv_snorm_blk));
+
+        // Branch A: 2x f32 UV.
+        let mut f_uv = [fu; 6];
+        for (idx, off) in [uv_off0, uv_off1, uv_off2].into_iter().enumerate() {
+            let r2 = raw_load(&mut self.s, uv_f32_blk, uv_h, off, mask2);
+            let x = self.s.m.extract(uv_f32_blk, r2, 0);
+            let y = self.s.m.extract(uv_f32_blk, r2, 1);
+            f_uv[idx * 2] = self.s.m.cast(uv_f32_blk, Cast::Bitcast, x, f32t);
+            f_uv[idx * 2 + 1] = self.s.m.cast(uv_f32_blk, Cast::Bitcast, y, f32t);
+        }
+        self.s.m.terminate(uv_f32_blk, Term::Br(alpha_interp));
+
+        // Branch B: 2x snorm16 UV * scale at +124.
+        let k124 = self.s.m.i32(124);
+        let sc_off = sun_off(&mut self.s, uv_snorm_blk, uv_shift, k124);
+        let sc_r = raw_load(&mut self.s, uv_snorm_blk, uv_h, sc_off, mask1);
+        let sc_w = self.s.m.extract(uv_snorm_blk, sc_r, 0);
+        let scale = self.s.m.cast(uv_snorm_blk, Cast::Bitcast, sc_w, f32t);
+        let inv_32767 = self.s.m.f32((1.0f32 / 32767.0f32).to_bits());
+        let neg_one = self.s.m.f32((-1.0f32).to_bits());
+        let mut s_uv = [fu; 6];
+        for (idx, off) in [uv_off0, uv_off1, uv_off2].into_iter().enumerate() {
+            let r1 = raw_load(&mut self.s, uv_snorm_blk, uv_h, off, mask1);
+            let w = self.s.m.extract(uv_snorm_blk, r1, 0);
+            let lx = self.s.m.bin(uv_snorm_blk, Bin::Shl, w, k16);
+            let ix = self.s.m.bin(uv_snorm_blk, Bin::AShr, lx, k16);
+            let iy = self.s.m.bin(uv_snorm_blk, Bin::AShr, w, k16);
+            let fx = self.s.m.cast(uv_snorm_blk, Cast::SiToFp, ix, f32t);
+            let fy = self.s.m.cast(uv_snorm_blk, Cast::SiToFp, iy, f32t);
+            let nx = self.s.m.bin(uv_snorm_blk, Bin::Mul, fx, inv_32767);
+            let ny = self.s.m.bin(uv_snorm_blk, Bin::Mul, fy, inv_32767);
+            let cx = self.s.op(uv_snorm_blk, "binary.f32", Attr::ReadNone, f32t, 35, &[nx, neg_one]);
+            let cy = self.s.op(uv_snorm_blk, "binary.f32", Attr::ReadNone, f32t, 35, &[ny, neg_one]);
+            s_uv[idx * 2] = self.s.m.bin(uv_snorm_blk, Bin::Mul, scale, cx);
+            s_uv[idx * 2 + 1] = self.s.m.bin(uv_snorm_blk, Bin::Mul, scale, cy);
+        }
+        self.s.m.terminate(uv_snorm_blk, Term::Br(alpha_interp));
+
+        // Interpolate UVs with candidate barycentrics (op 193), transform via R[r]+68..+80,
+        // wrap with frac() (op 22), sample alpha from NonUniform Texture2D at s3 LOD 0.0.
+        let mut uvs = [fu; 6];
+        for k in 0..6 {
+            let phi = self.s.m.phi(alpha_interp, f32t);
+            self.s.m.set_phi(phi, vec![(f_uv[k], uv_f32_blk), (s_uv[k], uv_snorm_blk)]);
+            uvs[k] = phi;
+        }
+        let [bx, by] = emit_query_barycentrics(&mut self.s, alpha_interp, rq, false);
+        let one_f = self.s.m.f32(1.0f32.to_bits());
+        let w0a = self.s.m.bin(alpha_interp, Bin::Sub, one_f, bx);
+        let w0 = self.s.m.bin(alpha_interp, Bin::Sub, w0a, by);
+        let interp = |s: &mut crate::emit::shader::Shader, c0v: V, c1v: V, c2v: V| -> V {
+            let t0 = s.m.bin(alpha_interp, Bin::Mul, c0v, w0);
+            let t1 = s.m.bin(alpha_interp, Bin::Mul, c1v, bx);
+            let t2 = s.m.bin(alpha_interp, Bin::Mul, c2v, by);
+            let t01 = s.m.bin(alpha_interp, Bin::Add, t0, t1);
+            s.m.bin(alpha_interp, Bin::Add, t01, t2)
+        };
+        let u = interp(&mut self.s, uvs[0], uvs[2], uvs[4]);
+        let v = interp(&mut self.s, uvs[1], uvs[3], uvs[5]);
+        let k68 = self.s.m.i32(68);
+        let at_p68 = self.s.m.bin(alpha_interp, Bin::Add, at, k68);
+        let off_p68 = sun_off(&mut self.s, alpha_interp, rec_shift, at_p68);
+        let fit_r = raw_load(&mut self.s, alpha_interp, rec_h, off_p68, mask4);
+        let fit_f = |s: &mut crate::emit::shader::Shader, lane: u32| -> V {
+            let raw = s.m.extract(alpha_interp, fit_r, lane);
+            s.m.cast(alpha_interp, Cast::Bitcast, raw, f32t)
+        };
+        let fx = fit_f(&mut self.s, 0);
+        let fy = fit_f(&mut self.s, 1);
+        let fz = fit_f(&mut self.s, 2);
+        let fw = fit_f(&mut self.s, 3);
+        let tu0 = self.s.m.bin(alpha_interp, Bin::Mul, fx, u);
+        let tu = self.s.m.bin(alpha_interp, Bin::Add, tu0, fz);
+        let tv0 = self.s.m.bin(alpha_interp, Bin::Mul, fy, v);
+        let tv = self.s.m.bin(alpha_interp, Bin::Add, tv0, fw);
+        let wu = self.s.op(alpha_interp, "unary.f32", Attr::ReadNone, f32t, 22, &[tu]);
+        let wv = self.s.op(alpha_interp, "unary.f32", Attr::ReadNone, f32t, 22, &[tv]);
+
+        let k52 = self.s.m.i32(52);
+        let at_p52 = self.s.m.bin(alpha_interp, Bin::Add, at, k52);
+        let off_p52 = sun_off(&mut self.s, alpha_interp, rec_shift, at_p52);
+        let img_r = raw_load(&mut self.s, alpha_interp, rec_h, off_p52, mask1);
+        let img_w = self.s.m.extract(alpha_interp, img_r, 0);
+        let img_slot = self.sun_resolve_virt_slot(alpha_interp, img_w);
+        let tex_h = self.s.heap_handle(alpha_interp, img_slot, false, true, (2, 0x409));
+        let sh = sampler_h;
+        let zero_f = self.s.m.f32(0);
+        let sample_r = self.s.op(
+            alpha_interp,
+            "sampleLevel.f32",
+            Attr::ReadOnly,
+            self.s.t.res_ret,
+            62,
+            &[tex_h, sh, wu, wv, fu, fu, zero_i, zero_i, iu, zero_f],
+        );
+        let alpha = self.s.m.extract(alpha_interp, sample_r, 3);
+        let threshold = self.s.m.cast(alpha_interp, Cast::Bitcast, thresh_bits, f32t);
+        let alpha_pass = self.s.m.cmp(alpha_interp, pred::OGE, alpha, threshold);
+        self.s.m.terminate(alpha_interp, Term::Br(merge));
+        merge_in.push((alpha_pass, alpha_interp));
+
+        let final_yes = self.s.m.phi(merge, i1);
+        self.s.m.set_phi(final_yes, merge_in);
+        self.cur = merge;
+        Ok(final_yes)
     }
 
     /// Reads committed ray-query state only for traced lanes (`run`), and branches on

@@ -755,15 +755,37 @@ impl Bools {
         if v == TERMINAL {
             return b;
         }
+        if f == Bool::TRUE {
+            return self.restrict(b, v, true, &mut Map::default());
+        }
+        if f == Bool::FALSE {
+            return self.restrict(b, v, false, &mut Map::default());
+        }
         let hi = self.restrict(b, v, true, &mut Map::default());
         let lo = self.restrict(b, v, false, &mut Map::default());
         self.ite(f, hi, lo)
     }
 
-    /// `b` with every atom born at a reverse-postorder index for which `gone` holds
-    /// existentially quantified: what still holds for some value of those atoms.
-    pub(crate) fn forget_where(&mut self, b: Bool, gone: &dyn Fn(usize) -> bool) -> Bool {
-        fn go(s: &mut Bools, b: Bool, gone: &dyn Fn(usize) -> bool, memo: &mut Map<Bool, Bool>) -> Bool {
+    /// Internal ROBDD variable index of a [`Self::var`] node, if non-terminal.
+    pub(crate) fn var_index(&self, var: Bool) -> Option<usize> {
+        let v = self.nodes[var.0 as usize].0;
+        (v != TERMINAL).then_some(v as usize)
+    }
+
+    /// Simultaneously restricts every variable with `vars[v] == true` to `Bool::TRUE` in a
+    /// single memoized ROBDD pass (replacing `O(|vars|)` sequential `compose(..., TRUE)` folds).
+    pub(crate) fn restrict_vars_true_cached(
+        &mut self,
+        b: Bool,
+        vars: &[bool],
+        memo: &mut crate::det::HashMap<Bool, Bool>,
+    ) -> Bool {
+        fn go(
+            s: &mut Bools,
+            b: Bool,
+            vars: &[bool],
+            memo: &mut crate::det::HashMap<Bool, Bool>,
+        ) -> Bool {
             let (v, lo, hi) = s.nodes[b.0 as usize];
             if v == TERMINAL {
                 return b;
@@ -771,17 +793,69 @@ impl Bools {
             if let Some(&r) = memo.get(&b) {
                 return r;
             }
-            let lo = go(s, lo, gone, memo);
-            let hi = go(s, hi, gone, memo);
-            let r = if gone(s.born[(v ^ s.flip) as usize]) {
-                s.or(lo, hi)
+            let r = if vars.get(v as usize).copied().unwrap_or(false) {
+                go(s, hi, vars, memo)
             } else {
-                s.mk(v, lo, hi)
+                let lo_r = go(s, lo, vars, memo);
+                let hi_r = go(s, hi, vars, memo);
+                if lo_r == lo && hi_r == hi {
+                    b
+                } else {
+                    s.mk(v, lo_r, hi_r)
+                }
             };
             memo.insert(b, r);
             r
         }
-        go(self, b, gone, &mut Map::default())
+        go(self, b, vars, memo)
+    }
+
+    /// `b` with every atom born at a reverse-postorder index for which `gone` holds
+    /// existentially quantified: what still holds for some value of those atoms.
+    /// Current BDD node count (for profiling / diagnostics).
+    #[cfg(test)]
+    pub(crate) fn node_count(&self) -> usize {
+        self.nodes.len()
+    }
+
+    /// [`Bools::forget_where`] against a precomputed RPO-indexed bitset with a caller-owned
+    /// persistent memo (BDD nodes are immutable, so entries remain valid across calls).
+    pub(crate) fn forget_where_cached(
+        &mut self,
+        b: Bool,
+        gone: &[bool],
+        memo: &mut crate::det::HashMap<Bool, Bool>,
+    ) -> Bool {
+        fn go(
+            s: &mut Bools,
+            b: Bool,
+            gone: &[bool],
+            memo: &mut crate::det::HashMap<Bool, Bool>,
+        ) -> Bool {
+            let (v, lo, hi) = s.nodes[b.0 as usize];
+            if v == TERMINAL {
+                return b;
+            }
+            if let Some(&r) = memo.get(&b) {
+                return r;
+            }
+            let lo_r = go(s, lo, gone, memo);
+            let hi_r = go(s, hi, gone, memo);
+            let r = if gone
+                .get(s.born[(v ^ s.flip) as usize])
+                .copied()
+                .unwrap_or(false)
+            {
+                s.or(lo_r, hi_r)
+            } else if lo_r == lo && hi_r == hi {
+                b
+            } else {
+                s.mk(v, lo_r, hi_r)
+            };
+            memo.insert(b, r);
+            r
+        }
+        go(self, b, gone, memo)
     }
 
     /// `b` with each atom that `known` decides replaced by its value, in a single
@@ -3168,5 +3242,33 @@ mod given_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn restrict_vars_true_cached_and_forget_where_cached_match_reference() {
+        let mut b = Bools::new();
+        let a = b.mk(0, Bool::FALSE, Bool::TRUE);
+        let c = b.mk(1, Bool::FALSE, Bool::TRUE);
+        let d = b.mk(2, Bool::FALSE, Bool::TRUE);
+        b.born = vec![0, 1, 2];
+        let nc = b.not(c);
+        let ac = b.and(a, c);
+        let ncd = b.and(nc, d);
+        let expr = b.or(ac, ncd);
+        let folded = [a, d].iter().fold(expr, |x, &v| b.compose(x, v, Bool::TRUE));
+        let mut vars = vec![false; 3];
+        vars[b.var_index(a).unwrap()] = true;
+        vars[b.var_index(d).unwrap()] = true;
+        let mut memo = crate::det::HashMap::default();
+        assert_eq!(b.restrict_vars_true_cached(expr, &vars, &mut memo), folded);
+        assert_eq!(b.restrict_vars_true_cached(expr, &vars, &mut memo), folded);
+        let c_or_d = b.or(c, d);
+        assert_eq!(b.compose(expr, a, Bool::TRUE), c_or_d);
+        assert_eq!(b.compose(expr, a, Bool::FALSE), ncd);
+        let mut gone = vec![false; 3];
+        gone[0] = true;
+        let mut fmemo = crate::det::HashMap::default();
+        let fg = b.forget_where_cached(expr, &gone, &mut fmemo);
+        assert_eq!(fg, c_or_d);
     }
 }

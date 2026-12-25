@@ -5794,6 +5794,11 @@ impl Module {
         if order.len() < 2 {
             return false;
         }
+        // Preserve Intel Arc `igc-default64` safety: drivers crash on 18+ coalesced RayQuery
+        // handles (the case that motivated `.unshared.hlsli`), while NVIDIA/AMD coalesce to 1.
+        if crate::emit::host_intel_windows() && order.len() >= 18 {
+            return false;
+        }
         let mut uses: FxHashMap<u32, Vec<(usize, usize)>> = FxHashMap::default();
         for b in 0..n {
             let blk = &self.blocks[b];
@@ -11136,6 +11141,25 @@ impl Module {
         }
     }
 
+    /// Whether `i` is an inline ray-query intrinsic (`allocateRayQuery` or `rayQuery_*`).
+    /// These mutate only the opaque ray-query object and cannot alias SRV heap memory
+    /// (`t252` / `ByteAddressBuffer` / `Texture2D`). They keep `Effect::Writes` in `effect()`
+    /// so DCE/LICM still anchor and preserve ray-query ordering, while SRV load regioning and
+    /// `DOM_LOADS` / raw-read coalescers ignore them.
+    fn is_ray_query_op(&self, i: u32) -> bool {
+        let Op::Call(f, _) = &self.insts[i as usize].op else {
+            return false;
+        };
+        let name = self.funcs[*f as usize].name.as_str();
+        name == "dx.op.allocateRayQuery" || name.starts_with("dx.op.rayQuery_")
+    }
+
+    /// True when instruction `i` may mutate shader-visible buffer/texture/LDS memory (unlike
+    /// inline ray-query state ops, which touch only their opaque `RayQuery` handle).
+    fn writes_memory(&self, effects: &[Effect], i: u32) -> bool {
+        self.class(effects, i) == Effect::Writes && !self.is_ray_query_op(i)
+    }
+
     /// Whether the program holds a store to a buffer or an atomic (texture
     /// stores change no buffer).
     pub(super) fn stores_to_buffers(&self) -> bool {
@@ -11347,7 +11371,7 @@ impl Module {
                     .body
                     .iter()
                     .rev()
-                    .find(|&&i| self.class(effects, i) == Effect::Writes)
+                    .find(|&&i| self.writes_memory(effects, i))
                     .map_or(entry[b], |&i| n + i as usize),
             );
         }
@@ -12072,7 +12096,7 @@ impl Module {
                             width = 0;
                         }
                     }
-                } else if self.class(&effects, i) == Effect::Writes {
+                } else if self.writes_memory(&effects, i) {
                     // Even an SRV may alias a writable view. Stop at writes
                     // and barriers without needing an alias analysis.
                     self.widen_raw_reads(&mut pending, &mut lanes);
@@ -12211,6 +12235,10 @@ impl Module {
         let fixed = (passes & FIXED != 0).then_some(immutable_reads);
         let regions = (cfg.dom_loads && passes & DOM_LOADS != 0)
             .then(|| self.memory_regions(&tree, &effects));
+        let has_ray_query = self
+            .funcs
+            .iter()
+            .any(|f| f.name == "dx.op.allocateRayQuery" || f.name.starts_with("dx.op.rayQuery_"));
         let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
         let mut uniform = (passes & IDIOMS != 0).then(|| vec![false; self.insts.len()]);
         let mut changed = false;
@@ -12450,7 +12478,9 @@ impl Module {
                             class == Effect::Reads || self.is_host_table_or_extract(i)
                         }
                         CseScope::LocalPressureOps => {
-                            class == Effect::Reads || self.is_pressure_local_op(i)
+                            class == Effect::Reads
+                                || (self.is_pressure_local_op(i)
+                                    && !(has_ray_query && self.is_host_table_or_extract(i)))
                         }
                         CseScope::AllBlockLocal => true,
                     };
@@ -12528,7 +12558,7 @@ impl Module {
                         continue;
                     }
                 }
-                if class == Effect::Writes {
+                if self.writes_memory(&effects, i) {
                     region = self.blocks.len() + i as usize;
                     read.clear();
                 }
@@ -13089,7 +13119,7 @@ impl Module {
                 BTreeMap::new();
             for pos in 0..body_len {
                 let id = self.blocks[b].body[pos];
-                if self.class(&effects, id) == Effect::Writes {
+                if self.writes_memory(&effects, id) {
                     region_id += 1;
                     continue;
                 }
@@ -28894,5 +28924,58 @@ mod b2_blackwell_pipeline_tests {
         assert!(r1 > r0, "expected use_recompute_applied > 0");
         assert!(s.m.verify().is_ok());
         assert!(!s.m.write().is_empty());
+    }
+
+    #[test]
+    fn ray_query_ops_do_not_clobber_srv_memory_regions_or_dom_loads() {
+        let mut s = Shader::new(false);
+        let entry = s.entry;
+        let next = s.m.new_block();
+        let zero = s.m.i32(0);
+        let iu = s.m.undef(s.t.i32);
+        let mask = s.m.i8(1);
+        let align = s.m.i32(4);
+        let ret_i32 = s.m.named_struct("dx.types.ResRet.i32", vec![s.t.i32; 5]);
+        let srv = s.heap_handle(entry, zero, false, false, (11, 0));
+        let load1 = s.op(entry, "rawBufferLoad.i32", Attr::ReadOnly, ret_i32, 139, &[srv, zero, iu, mask, align]);
+        let v1 = s.m.extract(entry, load1, 0);
+        let rq = s.op(entry, "allocateRayQuery", Attr::NoUnwind, s.t.i32, 178, &[zero]);
+        let _more = s.op(entry, "rayQuery_Proceed.i1", Attr::NoUnwind, s.t.i1, 180, &[rq]);
+        s.m.terminate(entry, Term::Br(next));
+        let load2 = s.op(next, "rawBufferLoad.i32", Attr::ReadOnly, ret_i32, 139, &[srv, zero, iu, mask, align]);
+        let v2 = s.m.extract(next, load2, 0);
+        let sum = s.m.bin(next, Bin::Add, v1, v2);
+        let out_h = s.root_uav_handle(0);
+        s.op(next, "rawBufferStore.i32", Attr::NoUnwind, s.t.void, 140, &[out_h, zero, iu, sum, sum, sum, sum, mask, align]);
+        s.m.terminate(next, Term::Ret);
+
+        let effects = s.m.effects();
+        let V::Inst(rq_id) = rq else { panic!("rq inst") };
+        assert!(s.m.is_ray_query_op(rq_id));
+        assert!(!s.m.writes_memory(&effects, rq_id));
+        assert!(s.m.has_effect(&effects, rq_id));
+        let tree = s.m.dominator_tree();
+        let regions = s.m.memory_regions(&tree, &effects);
+        assert_eq!(regions[entry], regions[next], "rayQuery_Proceed must not break SRV memory region");
+
+        let cfg = OptConfig {
+            cse: CseScope::AllCrossBlock,
+            dom_loads: true,
+            hoist_heap_handles: true,
+            licm: LicmMode::None,
+            descriptors: DescMode::None,
+            sink_remat: SinkRematMode::None,
+            wide_shifted_loads: false,
+        };
+        s.m.merge(DOM_LOADS | REUSE | LOADS, cfg, &mut None);
+        let raw_loads = s
+            .m
+            .blocks
+            .iter()
+            .flat_map(|b| &b.body)
+            .filter(|&&i| matches!(s.m.insts[i as usize].op, Op::Call(f, _) if s.m.funcs[f as usize].name == "dx.op.rawBufferLoad.i32"))
+            .count();
+        assert_eq!(raw_loads, 1, "DOM_LOADS must CSE second rawBufferLoad across rayQuery_Proceed");
+        assert!(s.m.verify().is_ok());
     }
 }
