@@ -118,6 +118,11 @@ pub(super) const STARTS: &[Start] = &[
         store: Store::Menu,
         values: &[
             ("buttercream", "ButterCream"),
+            ("buttercream_bright", "Bright ButterCream"),
+            ("buttercream_dark", "Dark ButterCream"),
+            ("tokyo_hc", "Tokyo (High Contrast)"),
+            ("vice_city", "Vice City"),
+            ("matrix", "Matrix Green"),
             ("velvet", "Red Velvet"),
             ("midnight", "Vice Night"),
             ("obsidian", "Obsidian"),

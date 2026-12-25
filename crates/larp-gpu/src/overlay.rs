@@ -584,6 +584,101 @@ impl OverlayPalette {
         danger: [0xB8, 0x38, 0x4A],
     };
 
+    /// Bright ButterCream: Airy vanilla-cream light theme with rich caramel gold & deep berry.
+    pub const BUTTERCREAM_BRIGHT: Self = Self {
+        bg: [0xFB, 0xF5, 0xEB],
+        bg_elevated: [0xFF, 0xFB, 0xF4],
+        surface: [0xF2, 0xE7, 0xD6],
+        surface_hover: [0xE5, 0xD4, 0xBB],
+        border: [0xD4, 0xC0, 0xA6],
+        border_strong: [0xA9, 0x8B, 0x68],
+        fg: [0x1C, 0x12, 0x0D],
+        fg_muted: [0x5A, 0x46, 0x38],
+        fg_subtle: [0x80, 0x69, 0x58],
+        accent: [0x9F, 0x65, 0x10],
+        accent_2: [0xC8, 0x4B, 0x7A],
+        accent_fg: [0xFF, 0xFB, 0xF4],
+        ok: [0x1E, 0x7A, 0x4D],
+        warn: [0x9C, 0x62, 0x0C],
+        danger: [0xB8, 0x2D, 0x42],
+    };
+
+    /// Dark ButterCream: Ultra-deep obsidian cocoa with warm amber gold & deep berry rose.
+    pub const BUTTERCREAM_DARK: Self = Self {
+        bg: [0x0A, 0x08, 0x07],
+        bg_elevated: [0x10, 0x0C, 0x0A],
+        surface: [0x17, 0x12, 0x0F],
+        surface_hover: [0x26, 0x1D, 0x18],
+        border: [0x2B, 0x22, 0x1D],
+        border_strong: [0x4B, 0x3B, 0x31],
+        fg: [0xF5, 0xE9, 0xD6],
+        fg_muted: [0xAE, 0x9B, 0x88],
+        fg_subtle: [0x76, 0x64, 0x54],
+        accent: [0xE6, 0xB8, 0x63],
+        accent_2: [0xD9, 0x5C, 0x88],
+        accent_fg: [0x12, 0x0C, 0x08],
+        ok: [0x5B, 0xD4, 0x96],
+        warn: [0xE6, 0xA9, 0x3B],
+        danger: [0xE6, 0x5C, 0x6E],
+    };
+
+    /// Tokyo High Contrast: Deep indigo-black, electric sky-cyan, sakura magenta & pure white ink.
+    pub const TOKYO_HC: Self = Self {
+        bg: [0x09, 0x0B, 0x12],
+        bg_elevated: [0x10, 0x14, 0x20],
+        surface: [0x17, 0x1D, 0x2E],
+        surface_hover: [0x27, 0x31, 0x4F],
+        border: [0x3A, 0x46, 0x68],
+        border_strong: [0x6C, 0x82, 0xB5],
+        fg: [0xFF, 0xFF, 0xFF],
+        fg_muted: [0xCB, 0xD5, 0xEE],
+        fg_subtle: [0x8E, 0x9F, 0xC4],
+        accent: [0x4E, 0xE1, 0xFF],
+        accent_2: [0xFF, 0x5C, 0xA8],
+        accent_fg: [0x06, 0x10, 0x18],
+        ok: [0x4E, 0xFF, 0xA1],
+        warn: [0xFF, 0xD1, 0x52],
+        danger: [0xFF, 0x5C, 0x72],
+    };
+
+    /// Vice City: Miami twilight blue & synthwave purple.
+    pub const VICE_CITY: Self = Self {
+        bg: [0x0D, 0x09, 0x1B],
+        bg_elevated: [0x15, 0x0E, 0x2A],
+        surface: [0x1F, 0x14, 0x3D],
+        surface_hover: [0x35, 0x22, 0x66],
+        border: [0x43, 0x2B, 0x78],
+        border_strong: [0x7A, 0x52, 0xC7],
+        fg: [0xF4, 0xF2, 0xFF],
+        fg_muted: [0xC4, 0xB8, 0xEA],
+        fg_subtle: [0x8B, 0x7B, 0xB8],
+        accent: [0x38, 0xBD, 0xF8],
+        accent_2: [0xC0, 0x6B, 0xFF],
+        accent_fg: [0x0B, 0x07, 0x18],
+        ok: [0x5E, 0xEA, 0xD4],
+        warn: [0xFB, 0xBF, 0x24],
+        danger: [0xFB, 0x71, 0x85],
+    };
+
+    /// Matrix Green: Phosphor green on CRT void black.
+    pub const MATRIX: Self = Self {
+        bg: [0x04, 0x0A, 0x05],
+        bg_elevated: [0x08, 0x12, 0x0A],
+        surface: [0x0D, 0x1D, 0x10],
+        surface_hover: [0x18, 0x35, 0x1E],
+        border: [0x1B, 0x40, 0x22],
+        border_strong: [0x2F, 0x75, 0x3B],
+        fg: [0xDC, 0xFF, 0xE8],
+        fg_muted: [0x85, 0xC9, 0x9A],
+        fg_subtle: [0x4E, 0x8A, 0x61],
+        accent: [0x00, 0xE6, 0x5A],
+        accent_2: [0x10, 0xB9, 0x81],
+        accent_fg: [0x03, 0x10, 0x06],
+        ok: [0x4D, 0xFF, 0x91],
+        warn: [0xC4, 0xF0, 0x42],
+        danger: [0xFF, 0x6B, 0x6B],
+    };
+
     // Legacy VODKA aliases preserved for `LARP_OVERLAY_THEME` compatibility.
     const EMBER: Self = Self {
         bg: [0x0C, 0x0B, 0x0A],
@@ -678,6 +773,15 @@ impl OverlayPalette {
     fn from_preset(name: &str) -> Option<(&'static str, Self)> {
         match name.trim().to_ascii_lowercase().as_str() {
             "buttercream" | "default" => Some(("buttercream", Self::BUTTERCREAM)),
+            "buttercream_bright" | "buttercream-bright" | "bright_buttercream" | "bright-buttercream" | "butterc_bright" | "bright" => {
+                Some(("buttercream_bright", Self::BUTTERCREAM_BRIGHT))
+            }
+            "buttercream_dark" | "buttercream-dark" | "dark_buttercream" | "dark-buttercream" | "dark" => {
+                Some(("buttercream_dark", Self::BUTTERCREAM_DARK))
+            }
+            "tokyo_hc" | "tokyo-hc" | "tokyo" | "tokyo_high_contrast" => Some(("tokyo_hc", Self::TOKYO_HC)),
+            "vice_city" | "vice-city" | "vicecity" => Some(("vice_city", Self::VICE_CITY)),
+            "matrix" | "matrix_green" | "matrix-green" => Some(("matrix", Self::MATRIX)),
             "velvet" | "red-velvet" | "red_velvet" => Some(("velvet", Self::VELVET)),
             "midnight" | "vice" | "vice-night" | "vice_night" => Some(("midnight", Self::MIDNIGHT)),
             "obsidian" => Some(("obsidian", Self::OBSIDIAN)),
@@ -3100,6 +3204,13 @@ mod palette_and_slider_tests {
         assert_eq!(OverlayPalette::parse(""), OverlayPalette::BUTTERCREAM);
         assert_eq!(OverlayPalette::parse("unknown_theme"), OverlayPalette::BUTTERCREAM);
         assert_eq!(OverlayPalette::parse("buttercream"), OverlayPalette::BUTTERCREAM);
+        assert_eq!(OverlayPalette::parse("buttercream_bright"), OverlayPalette::BUTTERCREAM_BRIGHT);
+        assert_eq!(OverlayPalette::parse("bright"), OverlayPalette::BUTTERCREAM_BRIGHT);
+        assert_eq!(OverlayPalette::parse("buttercream_dark"), OverlayPalette::BUTTERCREAM_DARK);
+        assert_eq!(OverlayPalette::parse("tokyo_hc"), OverlayPalette::TOKYO_HC);
+        assert_eq!(OverlayPalette::parse("tokyo"), OverlayPalette::TOKYO_HC);
+        assert_eq!(OverlayPalette::parse("vice_city"), OverlayPalette::VICE_CITY);
+        assert_eq!(OverlayPalette::parse("matrix"), OverlayPalette::MATRIX);
         assert_eq!(OverlayPalette::parse("VELVET"), OverlayPalette::VELVET);
         assert_eq!(OverlayPalette::parse("midnight"), OverlayPalette::MIDNIGHT);
         assert_eq!(OverlayPalette::parse("obsidian"), OverlayPalette::OBSIDIAN);
