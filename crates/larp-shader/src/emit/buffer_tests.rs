@@ -285,6 +285,7 @@ mod gpu {
             user_data_reg: l.user_data_reg,
             packed_t252: l.packed_t252,
             direct_constants: l.direct_constants,
+            direct_manifest: None,
         };
         if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
             let mut copy = shader.dxil.clone();

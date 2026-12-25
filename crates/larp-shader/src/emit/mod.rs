@@ -161,7 +161,9 @@ use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
 pub use abi::{AbiStage0Stats, stage0_stats as abi_stage0_stats};
-pub use tables::{DirectBindingManifest, DirectBindingStats, direct_binding_stats};
+pub use tables::{
+    DirectBindingManifest, DirectBindingStats, DirectBindingSummary, direct_binding_stats,
+};
 pub use amd::separate_texture_size_handles;
 pub use bitcode::opt::{
     b2_blackwell_stage0_stats, flm3_stage0_stats, opt_stage0_stats, scene_opt_enabled,
@@ -1102,6 +1104,10 @@ pub struct HostShader {
     /// Table constant/buffer views promoted directly to root SRVs/CBVs
     /// (`SLOT_DIRECT_BASE + k`, `LARP_ROOT_VIEWS` / `LARP_DIRECT_*`).
     pub direct_constants: Vec<DirectConstant>,
+    /// Exported `FN2-SHD.4` direct-binding manifest for this shader (populated when
+    /// `LARP_DIRECT_SM66_BINDLESS=1` or `LARP_USER_DATA_DENSE=1`), persisted in
+    /// `shader_cache` so warm cache hits restore `last_direct_binding_manifest()`.
+    pub direct_manifest: Option<DirectBindingManifest>,
 }
 
 /// A table's constant or raw-buffer view promoted directly to a root SRV/CBV
@@ -1362,6 +1368,7 @@ pub fn quad_mask_ps(first: &[u8]) -> Result<HostShader, ShaderError> {
         user_data_reg: ud_reg,
         packed_t252: false,
         direct_constants: Vec::new(),
+        direct_manifest: None,
     })
 }
 
@@ -2322,6 +2329,13 @@ pub fn last_direct_binding_manifest() -> Option<DirectBindingManifest> {
     LAST_DIRECT_MANIFEST.with(|slot| slot.borrow().clone())
 }
 
+/// Sets or clears the thread-local [`DirectBindingManifest`] returned by
+/// [`last_direct_binding_manifest`] so warm `shader_cache` hits expose the
+/// decoded shader's manifest without leaking a prior shader's entry.
+pub fn set_last_direct_binding_manifest(manifest: Option<DirectBindingManifest>) {
+    LAST_DIRECT_MANIFEST.with(|slot| *slot.borrow_mut() = manifest);
+}
+
 pub fn quad_branches_taken() -> u32 {
     QUADS_TOGETHER.take()
 }
@@ -2373,6 +2387,8 @@ pub fn emit(
         let manifest = tables::DirectBindingManifest::from_registers(native.stage, &abi_regs);
         tables::record_direct_manifest(&manifest, abi_plan.bundled.len());
         LAST_DIRECT_MANIFEST.with(|slot| *slot.borrow_mut() = Some(manifest));
+    } else {
+        LAST_DIRECT_MANIFEST.with(|slot| *slot.borrow_mut() = None);
     }
     // `LARP_INTERP_HIGH_HALF` (report or 1): the program's f16 interpolations counted once.
     if interphigh::interp_high_half() != interphigh::InterpHigh::Off {
@@ -3815,6 +3831,7 @@ fn emit_program(
         user_data_reg: l.user_data_reg,
         packed_t252: l.packed_t252,
         direct_constants: l.direct_constants,
+        direct_manifest: last_direct_binding_manifest(),
     };
     Ok((shader, wave_size))
 }

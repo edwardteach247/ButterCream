@@ -833,6 +833,7 @@ mod tests {
             user_data_reg: 0,
             packed_t252: true,
             direct_constants: Vec::new(),
+            direct_manifest: None,
         };
         assert!(interface_holds(c, &t));
         t.half_views.pop();
@@ -877,6 +878,7 @@ mod tests {
                 user_data_reg: 0,
                 packed_t252: true,
                 direct_constants: Vec::new(),
+                direct_manifest: None,
             };
             assert!(interface_holds(c, &t), "{}", n.hash);
             let CheckKind::Texel { dword, tol_rel, tol_abs } = c.check else { panic!("{} checks texels", n.hash) };

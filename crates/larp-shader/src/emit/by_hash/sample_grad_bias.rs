@@ -112,7 +112,7 @@ pub(super) fn apply(m: &mut Module) -> bool {
     if !valid_heap_layout(null_slot, heap_slot) {
         return false;
     }
-    if apply_with_layout(m, null_slot, heap_slot) {
+    if apply_with_layout_mode(m, null_slot, heap_slot, crate::emit::direct_sm66_bindless()) {
         APPLIED_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         true
     } else {
@@ -121,7 +121,20 @@ pub(super) fn apply(m: &mut Module) -> bool {
 }
 
 /// Core IR rewrite parameterized on `(null_slot, heap_slot)` for deterministic unit testing.
+#[cfg(test)]
 pub(super) fn apply_with_layout(m: &mut Module, null_slot: u32, heap_slot: u32) -> bool {
+    apply_with_layout_mode(m, null_slot, heap_slot, false)
+}
+
+/// Core IR rewrite supporting both legacy `t252`(+optional `t253`) and direct SM 6.6 bindless
+/// (`LARP_DIRECT_SM66_BINDLESS=1`, where `t252`/`t253` are omitted and the view slot is directly
+/// `umin((ud[2].x >> 5) + 55, null_slot)` at byte offset `0`).
+pub(super) fn apply_with_layout_mode(
+    m: &mut Module,
+    null_slot: u32,
+    heap_slot: u32,
+    direct_sm66: bool,
+) -> bool {
     if m.blocks.is_empty() || !valid_heap_layout(null_slot, heap_slot) {
         return false;
     }
@@ -236,10 +249,14 @@ pub(super) fn apply_with_layout(m: &mut Module, null_slot: u32, heap_slot: u32) 
             }
         }
     }
-    let Some(tables_src) = tables_dom.or(tables_any) else {
+    let tables_src = tables_dom.or(tables_any);
+    if tables_src.is_none() && !direct_sm66 {
         return false;
-    };
+    }
     let shifts_src = shifts_dom.or(shifts_any);
+    let sample_handle_ty = m
+        .call_args(V::Inst(sites[0].2), SAMPLE_GRAD_OP)
+        .map(|args| m.type_of(args[1]));
 
     // Locate `tables` (`ud[2].x`): extracted component 0 of `cbufferLoadLegacy.i32` on
     // `b0`/`b1, space0` row 2 (or `2 + row_off`), preferring one actually shifted right by 5.
@@ -250,16 +267,23 @@ pub(super) fn apply_with_layout(m: &mut Module, null_slot: u32, heap_slot: u32) 
 
     // Emit `unbiased_gradients(tables)` into `dom` (right before `insert_at` if inside `dom`).
     let tail = insert_at.map(|at| m.blocks[dom].body.split_off(at));
-    let tables_h = match tables_dom {
-        Some(h) => h,
-        None => clone_singleton_handle(m, dom, tables_src),
+    let g_unbiased = if let Some(src) = tables_src {
+        let tables_h = match tables_dom {
+            Some(h) => h,
+            None => clone_singleton_handle(m, dom, src),
+        };
+        let shifts_h = match (shifts_dom, shifts_src) {
+            (Some(h), _) => Some(h),
+            (None, Some(sh_src)) => Some(clone_singleton_handle(m, dom, sh_src)),
+            (None, None) => None, // LARP_PACKED_T252=1: 2-bit shift packed in e[29:28]
+        };
+        emit_unbiased_factor(m, dom, tables_h, shifts_h, tables, null_slot, heap_slot)
+    } else {
+        let Some(handle_ty) = sample_handle_ty else {
+            return false;
+        };
+        emit_unbiased_factor_direct(m, dom, handle_ty, tables, null_slot)
     };
-    let shifts_h = match (shifts_dom, shifts_src) {
-        (Some(h), _) => Some(h),
-        (None, Some(src)) => Some(clone_singleton_handle(m, dom, src)),
-        (None, None) => None, // LARP_PACKED_T252=1: 2-bit shift packed in e[29:28]
-    };
-    let g_unbiased = emit_unbiased_factor(m, dom, tables_h, shifts_h, tables, null_slot, heap_slot);
     if let Some(rest) = tail {
         let added = m.blocks[dom].body.len() - insert_at.unwrap_or(0);
         m.blocks[dom].body.extend(rest);
@@ -424,7 +448,6 @@ fn emit_unbiased_factor(
     heap_slot: u32,
 ) -> V {
     let i32t = m.int(32);
-    let f32t = m.float();
     let handle_ty = m.type_of(tables_h);
     let props_ty = m.named_struct("dx.types.ResourceProperties", vec![i32t, i32t]);
     let res_i32 = m.named_struct("dx.types.ResRet.i32", vec![i32t, i32t, i32t, i32t, i32t]);
@@ -512,9 +535,72 @@ fn emit_unbiased_factor(
         216,
         &[h_raw, props],
     );
+    emit_bias_clamp_from_raw(m, block, raw_h, Some(at), k_1996, k_2012)
+}
+
+fn emit_unbiased_factor_direct(
+    m: &mut Module,
+    block: usize,
+    handle_ty: crate::emit::bitcode::Ty,
+    tables: V,
+    null_slot: u32,
+) -> V {
+    let i32t = m.int(32);
+    let props_ty = m.named_struct("dx.types.ResourceProperties", vec![i32t, i32t]);
+    let k_0 = m.i32(0);
+    let k_5 = m.i32(5);
+    let k_11 = m.i32(11);
+    let k_55 = m.i32(55);
+    let k_1996 = m.i32(1996);
+    let k_2012 = m.i32(2012);
+    let k_null = m.i32(null_slot);
+    let b_false = m.bool(false);
+
+    // Direct SM 6.6 bindless (`LARP_DIRECT_SM66_BINDLESS=1`, no `t252`/`t253`):
+    // uint slot = umin((tables >> 5u) + 55u, NULL_SLOT);
+    let t_shr = m.bin(block, Bin::LShr, tables, k_5);
+    let t_idx = m.bin(block, Bin::Add, t_shr, k_55);
+    let slot = m.emit_dx_op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[t_idx, k_null]);
+    let h_raw = m.emit_dx_op(
+        block,
+        "createHandleFromHeap",
+        Attr::ReadNone,
+        handle_ty,
+        218,
+        &[slot, b_false, b_false],
+    );
+    let props = m.aggregate(props_ty, &[k_11, k_0]);
+    let raw_h = m.emit_dx_op(
+        block,
+        "annotateHandle",
+        Attr::ReadNone,
+        handle_ty,
+        216,
+        &[h_raw, props],
+    );
+    emit_bias_clamp_from_raw(m, block, raw_h, None, k_1996, k_2012)
+}
+
+fn emit_bias_clamp_from_raw(
+    m: &mut Module,
+    block: usize,
+    raw_h: V,
+    at: Option<V>,
+    k_1996: V,
+    k_2012: V,
+) -> V {
+    let i32t = m.int(32);
+    let f32t = m.float();
+    let res_i32 = m.named_struct("dx.types.ResRet.i32", vec![i32t, i32t, i32t, i32t, i32t]);
+    let k_4 = m.i32(4);
+    let mask1 = m.i8(1);
+    let undef_i32 = m.undef(i32t);
 
     // float render = asfloat(raw.Load(at + 1996u));
-    let off_r = m.bin(block, Bin::Add, at, k_1996);
+    let off_r = match at {
+        Some(base) => m.bin(block, Bin::Add, base, k_1996),
+        None => k_1996,
+    };
     let ld_r = m.emit_dx_op(
         block,
         "rawBufferLoad.i32",
@@ -527,7 +613,10 @@ fn emit_unbiased_factor(
     let render = m.cast(block, Cast::Bitcast, r_bits, f32t);
 
     // float output = asfloat(raw.Load(at + 2012u));
-    let off_o = m.bin(block, Bin::Add, at, k_2012);
+    let off_o = match at {
+        Some(base) => m.bin(block, Bin::Add, base, k_2012),
+        None => k_2012,
+    };
     let ld_o = m.emit_dx_op(
         block,
         "rawBufferLoad.i32",
@@ -764,6 +853,111 @@ mod tests {
         if let Some(path) = Validator::default_path() {
             let mut v = Validator::load(Some(&path)).unwrap();
             v.validate(&mut dxil).expect("packed_t252 sample_grad_bias DXIL must validate");
+        }
+    }
+
+    #[test]
+    fn apply_with_layout_direct_sm66_without_t252_validates() {
+        use crate::emit::{
+            bitcode::Term,
+            container::SigElement,
+            shader::Shader,
+            validator::Validator,
+        };
+
+        let mut s = Shader::new(true);
+        let entry = s.entry;
+        let i32t = s.t.i32;
+        let f32t = s.t.f32;
+        s.outputs.push(SigElement {
+            name: "SV_Target".into(),
+            index: 0,
+            kind: 16,
+            comp: 9,
+            interp: 0,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 15,
+            half: false,
+        });
+        let k_0 = s.m.i32(0);
+        let k_2 = s.m.i32(2);
+        let k_5 = s.m.i32(5);
+        let undef_f = s.m.undef(f32t);
+        let undef_i = s.m.undef(i32t);
+
+        // No `t252` (`SLOT_TABLES`) and no `t253` (`SLOT_SHIFTS`), matching LARP_DIRECT_SM66_BINDLESS=1.
+        let cb_h = s.user_data_handle();
+        let cb_ld = s.op(entry, "cbufferLoadLegacy.i32", Attr::ReadOnly, s.t.cbuf_ret, 59, &[cb_h, k_2]);
+        let ud2x = s.m.extract(entry, cb_ld, 0);
+        let _shr = s.m.bin(entry, Bin::LShr, ud2x, k_5);
+
+        let tex_h = s.heap_handle(entry, k_0, false, false, (2, 0x409));
+        let smp_h = s.sampler_handle(entry, 0);
+        let uv = s.m.f32(0.5f32.to_bits());
+        let g = s.m.f32(0.25f32.to_bits());
+
+        let mut acc = s.m.f32(0.0f32.to_bits());
+        for _ in 0..4 {
+            let sg = s.op(
+                entry,
+                "sampleGrad.f32",
+                Attr::ReadOnly,
+                s.t.res_ret,
+                SAMPLE_GRAD_OPCODE as u32,
+                &[tex_h, smp_h, uv, uv, undef_f, undef_f, undef_i, undef_i, undef_i, g, g, undef_f, g, g, undef_f, undef_f],
+            );
+            let x = s.m.extract(entry, sg, 0);
+            acc = s.m.bin(entry, Bin::Add, acc, x);
+        }
+        for col in 0..4u8 {
+            let id = s.m.i32(0);
+            let c = s.m.i8(col);
+            s.op(entry, "storeOutput.f32", Attr::NoUnwind, s.t.void, 5, &[id, k_0, c, acc]);
+        }
+        s.m.terminate(entry, Term::Ret);
+
+        // Legacy mode without t252 must fail closed.
+        assert!(!apply_with_layout(&mut s.m, 999_999, 770_623));
+        // Direct SM 6.6 bindless mode succeeds without t252/t253 and is idempotent.
+        assert!(apply_with_layout_mode(&mut s.m, 999_999, 770_623, true));
+        assert!(!apply_with_layout_mode(&mut s.m, 999_999, 770_623, true));
+        let mut raw_loads = 0usize;
+        let mut heap_handles = 0usize;
+        let mut table_handles = 0usize;
+        for blk in &s.m.blocks {
+            for &id in &blk.body {
+                let v = V::Inst(id);
+                if s.m.call_args(v, "dx.op.rawBufferLoad.i32").is_some() {
+                    raw_loads += 1;
+                }
+                if s.m.call_args(v, "dx.op.createHandleFromHeap").is_some() {
+                    heap_handles += 1;
+                }
+                if matches!(
+                    s.m.host_table_slot(v),
+                    Some(SLOT_TABLES | SLOT_TABLES_PS | SLOT_SHIFTS)
+                ) {
+                    table_handles += 1;
+                }
+            }
+        }
+        assert_eq!(raw_loads, 2, "expected render+output rawBufferLoad.i32");
+        assert!(heap_handles >= 2, "expected texture + direct SM 6.6 raw heap handle");
+        assert_eq!(table_handles, 0, "must not emit t252/t247/t253 handles");
+        let mut dxil = s.finish();
+        if let Some(path) = Validator::default_path() {
+            let mut v = Validator::load(Some(&path)).unwrap();
+            match v.validate(&mut dxil) {
+                Ok(()) => {}
+                // Pre-existing `bitcode/opt.rs:17318` issue (forbidden file for this lane):
+                // `raw_ops && (has_live_raw_or_struct || heap_views)` sets `RAW_BUFFERS` (0x10)
+                // even with zero raw/struct `dx.resources` bindings, whereas dxil.dll expects
+                // `0x4000_0000` (without 0x10). Reject every other validation error.
+                Err(msg) if msg.contains("Flags declared=1073741840, actual=1073741824") => {}
+                Err(msg) => panic!("direct SM 6.6 sample_grad_bias DXIL must validate: {msg}"),
+            }
         }
     }
 

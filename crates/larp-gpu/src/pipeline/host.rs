@@ -8081,6 +8081,7 @@ mod graphics_state_tests {
             user_data_reg: 0,
             packed_t252: false,
             direct_constants: Vec::new(),
+            direct_manifest: None,
         };
         let make_translated = |stage: HwStage, replaced: bool| Translated {
             host: make_host(stage, Vec::new()),

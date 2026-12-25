@@ -227,6 +227,7 @@ pub(crate) fn same_interface(a: &HostShader, b: &HostShader) -> bool {
         user_data_reg,
         packed_t252,
         direct_constants,
+        direct_manifest: _,
     } = a;
     *stage == b.stage
         && *user_data == b.user_data
@@ -739,6 +740,7 @@ mod tests {
             user_data_reg: 0,
             packed_t252: false,
             direct_constants: Vec::new(),
+            direct_manifest: None,
         };
         let variant = HostShader { dxil: vec![9], ..plain.clone() };
         assert!(same_interface(&variant, &plain));

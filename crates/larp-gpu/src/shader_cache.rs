@@ -24,7 +24,10 @@ use std::time::{Duration, Instant};
 
 use larp_pipeline::cert::{Armed, Cert, CertError, CertLookup, FLAG_QUAD_MASK};
 use larp_pipeline::{Cache, CacheKey};
-use larp_shader::emit::{DirectConstant, HostShader, StaticSampler, StoreKind, StoreProvenance, UserData};
+use larp_shader::emit::{
+    DirectBindingManifest, DirectConstant, HostShader, StaticSampler, StoreKind, StoreProvenance,
+    UserData,
+};
 use larp_shader::resource::RootIndexedView;
 use larp_shader::{HwStage, RootType};
 
@@ -32,7 +35,7 @@ use larp_shader::{HwStage, RootType};
 /// Bump whenever the encoded layout changes instead of hashing `shader_cache.rs`
 /// source text (which would unnecessarily invalidate the entire shader cache on
 /// unrelated edits to lookup logic or comments).
-pub(crate) const FORMAT_VERSION: u32 = 5;
+pub(crate) const FORMAT_VERSION: u32 = 6;
 /// Converter version for [`CacheKey`] (v1 lacked wave32 host separation; v3 covers
 /// the coordinated Wave 11D+11D+ translator changes and `LRPCHK1\0` async framing).
 const CACHE_VERSION: u32 = 3;
@@ -189,6 +192,7 @@ static LEGACY_CORNER_HITS: AtomicU64 = AtomicU64::new(0);
 static LEGACY_CORNER_MISSES: AtomicU64 = AtomicU64::new(0);
 static LEGACY_EXPANDED_HITS: AtomicU64 = AtomicU64::new(0);
 static LEGACY_EXPANDED_MISSES: AtomicU64 = AtomicU64::new(0);
+static WARM_CACHE_MANIFESTS_RESTORED: AtomicU64 = AtomicU64::new(0);
 static DISK_PAUSED: AtomicBool = AtomicBool::new(false);
 static DISK_CHECK_COUNT: AtomicU64 = AtomicU64::new(0);
 static ANY_REPLACING: AtomicBool = AtomicBool::new(false);
@@ -651,6 +655,13 @@ pub(crate) fn flush() {
 /// Shaders found in the cache and translated since the start.
 pub(crate) fn counts() -> (u64, u64) {
     (HITS.load(Ordering::Relaxed), MISSES.load(Ordering::Relaxed))
+}
+
+/// Number of warm disk cache decodes that restored a `Some(DirectBindingManifest)`
+/// into `larp_shader::emit::set_last_direct_binding_manifest` (Stage 0 counter).
+#[allow(dead_code)]
+pub(crate) fn warm_cache_manifests_restored() -> u64 {
+    WARM_CACHE_MANIFESTS_RESTORED.load(Ordering::Relaxed)
 }
 
 /// Legacy `MeshCorner` disk-cache `(hits, misses)` since start.
@@ -2071,6 +2082,55 @@ fn encode(s: &HostShader) -> Vec<u8> {
         word(&mut out, d.entry);
         word(&mut out, d.end);
     }
+    match &s.direct_manifest {
+        None => word(&mut out, 0),
+        Some(m) => {
+            word(&mut out, 1);
+            let m_stage = STAGES.iter().position(|&x| x == m.stage).unwrap_or(0) as u32;
+            word(&mut out, m_stage);
+            word(&mut out, m.cbvs.len() as u32);
+            for &((tp, entry), slot) in &m.cbvs {
+                word(&mut out, u32::from(tp) | (u32::from(slot) << 8));
+                word(&mut out, entry);
+            }
+            word(&mut out, m.root_srvs.len() as u32);
+            for &((tp, entry), slot, max_bytes) in &m.root_srvs {
+                word(&mut out, u32::from(tp) | (u32::from(slot) << 8));
+                word(&mut out, entry);
+                word(&mut out, max_bytes);
+            }
+            word(&mut out, m.views.len() as u32);
+            for &((tp, entry), reg, shape, props1) in &m.views {
+                word(&mut out, u32::from(tp) | (u32::from(reg) << 8));
+                word(&mut out, entry);
+                word(&mut out, shape);
+                word(&mut out, props1);
+            }
+            match m.shared_from {
+                None => word(&mut out, u32::MAX),
+                Some(sf) => word(&mut out, u32::from(sf)),
+            }
+            word(&mut out, u32::from(m.bundle_raw) | (u32::from(m.unordered_shift_base) << 8));
+            word(&mut out, m.unordered.len() as u32);
+            for &((tp, entry), reg, shape, props1) in &m.unordered {
+                word(&mut out, u32::from(tp) | (u32::from(reg) << 8));
+                word(&mut out, entry);
+                word(&mut out, shape);
+                word(&mut out, props1);
+            }
+            word(&mut out, m.sampler_runs.len() as u32);
+            for &(base_reg, first, count) in &m.sampler_runs {
+                word(&mut out, u32::from(base_reg) | (u32::from(count) << 8));
+                word(&mut out, first);
+            }
+            word(&mut out, m.raw_shifts.len() as u32);
+            for &((tp, entry), idx) in &m.raw_shifts {
+                word(&mut out, u32::from(tp) | (u32::from(idx) << 8));
+                word(&mut out, entry);
+            }
+            word(&mut out, m.dwords);
+        }
+    }
     out
 }
 
@@ -2171,6 +2231,109 @@ fn decode_with_stores(bytes: &[u8]) -> Option<(HostShader, Option<StoreProvenanc
             end: r.word()?,
         });
     }
+    let direct_manifest = match r.word()? {
+        0 => None,
+        1 => {
+            let m_stage = *STAGES.get(r.word()? as usize)?;
+            let n = r.word()? as usize;
+            if n > 256 {
+                return None;
+            }
+            let mut cbvs = Vec::with_capacity(n);
+            for _ in 0..n {
+                let p = r.word()?;
+                if p >> 16 != 0 {
+                    return None;
+                }
+                cbvs.push((((p & 0xFF) as u8, r.word()?), ((p >> 8) & 0xFF) as u8));
+            }
+            let n = r.word()? as usize;
+            if n > 256 {
+                return None;
+            }
+            let mut root_srvs = Vec::with_capacity(n);
+            for _ in 0..n {
+                let p = r.word()?;
+                if p >> 16 != 0 {
+                    return None;
+                }
+                root_srvs.push((((p & 0xFF) as u8, r.word()?), ((p >> 8) & 0xFF) as u8, r.word()?));
+            }
+            let n = r.word()? as usize;
+            if n > 256 {
+                return None;
+            }
+            let mut views = Vec::with_capacity(n);
+            for _ in 0..n {
+                let p = r.word()?;
+                if p >> 16 != 0 {
+                    return None;
+                }
+                views.push((((p & 0xFF) as u8, r.word()?), ((p >> 8) & 0xFF) as u8, r.word()?, r.word()?));
+            }
+            let shared_from = match r.word()? {
+                u32::MAX => None,
+                v => Some(u8::try_from(v).ok()?),
+            };
+            let flags = r.word()?;
+            if flags >> 16 != 0 || (flags & 0xFE) != 0 {
+                return None;
+            }
+            let bundle_raw = (flags & 1) != 0;
+            let unordered_shift_base = ((flags >> 8) & 0xFF) as u8;
+            let n = r.word()? as usize;
+            if n > 256 {
+                return None;
+            }
+            let mut unordered = Vec::with_capacity(n);
+            for _ in 0..n {
+                let p = r.word()?;
+                if p >> 16 != 0 {
+                    return None;
+                }
+                unordered.push((((p & 0xFF) as u8, r.word()?), ((p >> 8) & 0xFF) as u8, r.word()?, r.word()?));
+            }
+            let n = r.word()? as usize;
+            if n > 256 {
+                return None;
+            }
+            let mut sampler_runs = Vec::with_capacity(n);
+            for _ in 0..n {
+                let p = r.word()?;
+                if p >> 16 != 0 {
+                    return None;
+                }
+                sampler_runs.push(((p & 0xFF) as u8, r.word()?, ((p >> 8) & 0xFF) as u8));
+            }
+            let n = r.word()? as usize;
+            if n > 256 {
+                return None;
+            }
+            let mut raw_shifts = Vec::with_capacity(n);
+            for _ in 0..n {
+                let p = r.word()?;
+                if p >> 16 != 0 {
+                    return None;
+                }
+                raw_shifts.push((((p & 0xFF) as u8, r.word()?), ((p >> 8) & 0xFF) as u8));
+            }
+            let dwords = r.word()?;
+            Some(DirectBindingManifest {
+                stage: m_stage,
+                cbvs,
+                root_srvs,
+                views,
+                shared_from,
+                bundle_raw,
+                unordered,
+                unordered_shift_base,
+                sampler_runs,
+                raw_shifts,
+                dwords,
+            })
+        }
+        _ => return None,
+    };
     let stores = if r.0.is_empty() {
         None
     } else {
@@ -2201,6 +2364,15 @@ fn decode_with_stores(bytes: &[u8]) -> Option<(HostShader, Option<StoreProvenanc
         }
         Some(StoreProvenance { store_flags, accesses_resources, written_table_uavs })
     };
+    // Restore (or clear) the thread-local direct-binding manifest on every valid
+    // cache decode so `capture_last_direct_manifest` works on warm caches and never
+    // leaks a prior shader's manifest.
+    if let Some(ref m) = direct_manifest {
+        larp_shader::emit::set_last_direct_binding_manifest(Some(m.clone()));
+        WARM_CACHE_MANIFESTS_RESTORED.fetch_add(1, Ordering::Relaxed);
+    } else {
+        larp_shader::emit::set_last_direct_binding_manifest(None);
+    }
     Some((
         HostShader {
             stage,
@@ -2209,6 +2381,7 @@ fn decode_with_stores(bytes: &[u8]) -> Option<(HostShader, Option<StoreProvenanc
             user_data_reg,
             packed_t252,
             direct_constants,
+            direct_manifest,
             samplers,
             static_samplers,
             global_samplers_mask,
@@ -2249,6 +2422,7 @@ fn store_provenance_trailer_and_direct_dxil_reload_roundtrip() {
         constant_reads: Vec::new(),
         slot_views: Vec::new(),
         direct_constants: Vec::new(),
+        direct_manifest: None,
     };
     let sp = StoreProvenance {
         store_flags: StoreProvenance::STORES_FIXED_TABLE_BUF | StoreProvenance::HAS_ATOMICS,
@@ -2328,6 +2502,7 @@ fn viccert1_rekeys_certified_entry_and_rejects_tampered_payload() {
         constant_reads: Vec::new(),
         slot_views: Vec::new(),
         direct_constants: Vec::new(),
+        direct_manifest: None,
     };
     let encoded = encode(&hs);
     let flags = [1u8, 0u8];
@@ -2466,6 +2641,7 @@ fn encoded_dxil_starts_at_fixed_dxil_offset() {
         constant_reads: Vec::new(),
         slot_views: Vec::new(),
         direct_constants: Vec::new(),
+        direct_manifest: None,
     };
     let enc = encode(&hs);
     let off = DXIL_OFFSET as usize;
@@ -2476,6 +2652,103 @@ fn encoded_dxil_starts_at_fixed_dxil_offset() {
     assert_eq!(dec.dxil, payload);
     assert_eq!(u32::from(dec.user_data_reg), larp_shader::emit::PS_USER_DATA_REG);
     assert!(dec.packed_t252);
+}
+
+#[cfg(test)]
+#[test]
+fn direct_binding_manifest_roundtrip_and_warm_cache_restore() {
+    let manifest = DirectBindingManifest {
+        stage: HwStage::Ps,
+        cbvs: vec![((0, 0), 128), ((0, 1), 129)],
+        root_srvs: vec![((1, 0), 130, 256)],
+        views: vec![((1, 1), 0, 11, 0), ((2, 0), 1, 2, 0x409)],
+        shared_from: Some(0),
+        bundle_raw: true,
+        unordered: vec![((3, 0), 0, 0x100b, 0)],
+        unordered_shift_base: 1,
+        sampler_runs: vec![(0, 4, 3)],
+        raw_shifts: vec![((1, 0), 2), ((1, 1), 15), ((3, 0), 14)],
+        dwords: 10,
+    };
+    let hs_with = HostShader {
+        stage: HwStage::Ps,
+        dxil: vec![1, 2, 3, 4],
+        user_data: Vec::new(),
+        user_data_reg: 1,
+        packed_t252: false,
+        samplers: Vec::new(),
+        static_samplers: Vec::new(),
+        global_samplers_mask: 0,
+        root_cbvs: vec![128, 129],
+        root_srvs: vec![130],
+        root_uavs: Vec::new(),
+        root_indexed_views: Vec::new(),
+        half_views: Vec::new(),
+        half_accesses: 0,
+        lds_meetings: [0, 0],
+        constant_reads: Vec::new(),
+        slot_views: Vec::new(),
+        direct_constants: Vec::new(),
+        direct_manifest: Some(manifest.clone()),
+    };
+    let hs_none = HostShader {
+        direct_manifest: None,
+        ..hs_with.clone()
+    };
+
+    assert_eq!(FORMAT_VERSION, 6);
+    // Clear thread-local state first, then decode `Some(manifest)` and verify counter + restore.
+    larp_shader::emit::set_last_direct_binding_manifest(None);
+    let before = warm_cache_manifests_restored();
+    let enc_with = encode(&hs_with);
+    assert_eq!(&enc_with[0..4], MAGIC);
+    assert_eq!(&enc_with[DXIL_OFFSET as usize..DXIL_OFFSET as usize + 4], &[1, 2, 3, 4]);
+    let dec_with = decode(&enc_with).expect("decode with manifest");
+    assert_eq!(dec_with, hs_with);
+    assert_eq!(larp_shader::emit::last_direct_binding_manifest(), Some(manifest.clone()));
+    assert_eq!(warm_cache_manifests_restored(), before + 1);
+
+    // Decoding an entry with `direct_manifest: None` must clear the stale manifest on this thread.
+    let enc_none = encode(&hs_none);
+    let dec_none = decode(&enc_none).expect("decode without manifest");
+    assert_eq!(dec_none, hs_none);
+    assert_eq!(larp_shader::emit::last_direct_binding_manifest(), None);
+    assert_eq!(warm_cache_manifests_restored(), before + 1);
+
+    // Also verify `encode_with_stores` / `decode_with_stores` preserves `direct_manifest` + `STP1`.
+    let sp = StoreProvenance {
+        store_flags: StoreProvenance::STORES_FIXED_TABLE_BUF,
+        accesses_resources: true,
+        written_table_uavs: vec![(3, 0, StoreKind::Buffer)],
+    };
+    let enc_sp = encode_with_stores(&hs_with, Some(&sp));
+    let (dec_sp_hs, dec_sp) = decode_with_stores(&enc_sp).expect("decode with manifest + stores");
+    assert_eq!(dec_sp_hs, hs_with);
+    assert_eq!(dec_sp, Some(sp));
+    assert_eq!(larp_shader::emit::last_direct_binding_manifest(), Some(manifest));
+    assert_eq!(warm_cache_manifests_restored(), before + 2);
+
+    // Invalid manifest tag must be rejected without touching the last valid manifest.
+    let mut bad = enc_with;
+    let tag_pos = bad.len() - (enc_with_tail_len(&hs_with));
+    bad[tag_pos] = 2;
+    assert!(decode(&bad).is_none());
+}
+
+#[cfg(test)]
+fn enc_with_tail_len(s: &HostShader) -> usize {
+    let m = s.direct_manifest.as_ref().expect("manifest");
+    4 // tag
+        + 4 // stage
+        + 4 + m.cbvs.len() * 8
+        + 4 + m.root_srvs.len() * 12
+        + 4 + m.views.len() * 16
+        + 4 // shared_from
+        + 4 // bundle_raw | unordered_shift_base
+        + 4 + m.unordered.len() * 16
+        + 4 + m.sampler_runs.len() * 8
+        + 4 + m.raw_shifts.len() * 8
+        + 4 // dwords
 }
 
 #[cfg(test)]
@@ -2593,6 +2866,7 @@ fn legacy_corner_disk_cache_roundtrip_and_key_separation() {
         constant_reads: Vec::new(),
         slot_views: Vec::new(),
         direct_constants: Vec::new(),
+        direct_manifest: None,
     };
 
     let before = legacy_corner_counts();

@@ -645,6 +645,80 @@ impl DirectBindingManifest {
             && self.unordered.is_empty()
             && self.sampler_runs.is_empty()
     }
+
+    /// True when this manifest carries at least one promoted or tabulated binding.
+    pub fn has_direct_bindings(&self) -> bool {
+        !self.is_empty()
+    }
+
+    /// Number of promoted root descriptor slots (`cbvs` + `root_srvs`, starting at `SLOT_DIRECT_BASE`).
+    pub fn direct_slot_count(&self) -> usize {
+        self.cbvs.len() + self.root_srvs.len()
+    }
+
+    /// Counts of every binding class and the source plan's root-signature DWORD footprint.
+    pub fn summary_counts(&self) -> DirectBindingSummary {
+        DirectBindingSummary {
+            cbvs: self.cbvs.len(),
+            root_srvs: self.root_srvs.len(),
+            views: self.views.len(),
+            unordered: self.unordered.len(),
+            sampler_runs: self.sampler_runs.len(),
+            raw_shifts: self.raw_shifts.len(),
+            dwords: self.dwords,
+        }
+    }
+
+    /// True when all slots, counts, shift indices, and the DWORD footprint fit the stage's
+    /// 64-DWORD root-signature contract (including `LARP_USER_DATA_DENSE=1` + SM 6.6).
+    pub fn is_complete_for_stage(&self) -> bool {
+        if !abi::stage_within_root_sig_budget(self.stage, true, self.dwords) {
+            return false;
+        }
+        if self.cbvs.len() > abi::MOST_CBVS || self.unordered.len() > abi::MOST_UAVS {
+            return false;
+        }
+        let max_slot = SLOT_DIRECT_BASE.saturating_add(MAX_DIRECT_SLOTS);
+        if self
+            .cbvs
+            .iter()
+            .any(|&(_, slot)| slot < SLOT_DIRECT_BASE || slot >= max_slot)
+            || self
+                .root_srvs
+                .iter()
+                .any(|&(_, slot, _)| slot < SLOT_DIRECT_BASE || slot >= max_slot)
+        {
+            return false;
+        }
+        if self.bundle_raw && self.shared_from != Some(0) {
+            return false;
+        }
+        if self.raw_shifts.len() > abi::RAW_VIEWS
+            || self.raw_shifts.iter().any(|&(_, idx)| usize::from(idx) >= abi::RAW_VIEWS)
+        {
+            return false;
+        }
+        let mut raw_expected = self.root_srvs.len();
+        raw_expected += self.views.iter().filter(|&&(_, _, shape, _)| shape == 11).count();
+        raw_expected += self
+            .unordered
+            .iter()
+            .filter(|&&(_, _, shape, _)| shape == 0x100b)
+            .count();
+        raw_expected <= abi::RAW_VIEWS && self.raw_shifts.len() == raw_expected
+    }
+}
+
+/// Read-only per-class counts returned by [`DirectBindingManifest::summary_counts`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DirectBindingSummary {
+    pub cbvs: usize,
+    pub root_srvs: usize,
+    pub views: usize,
+    pub unordered: usize,
+    pub sampler_runs: usize,
+    pub raw_shifts: usize,
+    pub dwords: u32,
 }
 
 /// Stage 0 counters for materialized [`DirectBindingManifest`] records (`FN2-SHD.4`).
@@ -1186,5 +1260,61 @@ mod tests {
         assert_eq!(after.direct_root_srv_slots, before.direct_root_srv_slots + 1);
         assert_eq!(after.direct_bundled_views, before.direct_bundled_views + 2);
         assert_eq!(after.direct_sampler_runs, before.direct_sampler_runs + 1);
+
+        assert!(manifest.has_direct_bindings());
+        assert_eq!(manifest.direct_slot_count(), 3);
+        assert!(manifest.is_complete_for_stage());
+        assert_eq!(
+            manifest.summary_counts(),
+            DirectBindingSummary {
+                cbvs: 2,
+                root_srvs: 1,
+                views: 4,
+                unordered: 1,
+                sampler_runs: 1,
+                raw_shifts: 3,
+                dwords: plan.dwords(),
+            }
+        );
+
+        let empty = DirectBindingManifest::from_registers(
+            HwStage::Vs,
+            &TableRegisters::from_plan_dwords_only(&Plan::default()),
+        );
+        assert!(!empty.has_direct_bindings());
+        assert_eq!(empty.direct_slot_count(), 0);
+        assert!(empty.is_complete_for_stage());
+
+        // Exceeding DENSE+SM66 DWORD budget fails completeness.
+        let mut over_budget = manifest.clone();
+        over_budget.dwords = abi::GLOBAL_GFX_FREE_WITH_DENSE_DWORDS + 1;
+        assert!(!over_budget.is_complete_for_stage());
+
+        // Out-of-range direct slot fails completeness.
+        let mut bad_slot = manifest.clone();
+        bad_slot.cbvs[0].1 = SLOT_DIRECT_BASE + MAX_DIRECT_SLOTS;
+        assert!(!bad_slot.is_complete_for_stage());
+
+        // Missing raw shift entry fails completeness.
+        let mut missing_shift = manifest.clone();
+        missing_shift.raw_shifts.pop();
+        assert!(!missing_shift.is_complete_for_stage());
+
+        // `bundle_raw=true` requires `shared_from == Some(0)`.
+        let mut bad_bundle = manifest.clone();
+        bad_bundle.bundle_raw = true;
+        bad_bundle.shared_from = Some(1);
+        assert!(!bad_bundle.is_complete_for_stage());
+
+        // DENSE + SM66 contract across all stage families (`<= 64` DWORDs).
+        for stage in [HwStage::Vs, HwStage::Ms, HwStage::Ps] {
+            let max_plan = abi::stage_free_dwords(stage, true);
+            assert!(abi::stage_within_root_sig_budget(stage, true, max_plan));
+            assert!(!abi::stage_within_root_sig_budget(stage, true, max_plan + 1));
+            assert_eq!(abi::total_root_sig_dwords(stage, true, max_plan), 64);
+        }
+        assert!(abi::stage_within_root_sig_budget(HwStage::Cs, true, 12));
+        assert_eq!(abi::total_root_sig_dwords(HwStage::Cs, true, 12), 63);
+        assert!(!abi::stage_within_root_sig_budget(HwStage::Cs, true, 13));
     }
 }

@@ -352,6 +352,7 @@ fn digest(shader: &HostShader) -> Digest {
         user_data_reg,
         packed_t252,
         direct_constants,
+        direct_manifest: _,
     } = shader;
     let mut f = by_hash::Feed(blake3::Hasher::new_derive_key("ButterCream HostShader v1"));
     f.u8(*stage as u8);

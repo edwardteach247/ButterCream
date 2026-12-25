@@ -792,6 +792,7 @@ pub fn translate_corner_mesh_built_filtered(
         user_data_reg: l.user_data_reg,
         packed_t252: l.packed_t252,
         direct_constants: l.direct_constants,
+        direct_manifest: None,
     };
     Ok(CornerMesh {
         vertex,

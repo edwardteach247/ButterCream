@@ -110,6 +110,7 @@ fn abi_difference(a: &larp_shader::emit::HostShader, b: &larp_shader::emit::Host
         half_accesses: 0,
         lds_meetings: [0; 2],
         constant_reads: Vec::new(),
+        direct_manifest: None,
         ..shader.clone()
     };
     (bare(a) != bare(b)).then_some("other")

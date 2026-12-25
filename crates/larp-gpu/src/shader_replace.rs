@@ -280,6 +280,15 @@ static REFUSED: AtomicU64 = AtomicU64::new(0);
 static UNTRANSLATED: AtomicU64 = AtomicU64::new(0);
 /// Programs replaced without a translation (an interface from the layout and the file).
 static WITHOUT: AtomicU64 = AtomicU64::new(0);
+/// Stage 0 counter: replacements whose legacy `t252` (`SLOT_TABLES`) root SRV was restored
+/// after `LARP_DIRECT_SM66_BINDLESS=1` dropped it from the translation interface.
+static RESTORED_SM66_TABLES: AtomicU64 = AtomicU64::new(0);
+
+/// Number of times `ensure_heap_table_srvs` restored `SLOT_TABLES` (`t252`) for a replacement.
+#[allow(dead_code)]
+pub fn restored_sm66_tables() -> u64 {
+    RESTORED_SM66_TABLES.load(Relaxed)
+}
 
 /// The programs whose replacement in use picks structures from the view heap, by hash.
 static HEAP: RwLock<Option<crate::host::FastSet<ReplacementHash>>> = RwLock::new(None);
@@ -3335,9 +3344,11 @@ fn strip_unused_rt_bindings(
     });
 }
 
-/// Ensures `SLOT_SHIFTS` (`t253, space1`) and `SLOT_STRIDES` (`t255, space1`, W11B-3
-/// `intel_table_atomics.hlsli`) are present in `root_srvs` when a replacement DXIL
-/// binds them on a program that already uses the view heap or descriptor tables.
+/// Ensures `SLOT_TABLES` (`t252, space1`), `SLOT_SHIFTS` (`t253, space1`), and
+/// `SLOT_STRIDES` (`t255, space1`, W11B-3 `intel_table_atomics.hlsli`) are present
+/// in `root_srvs` when a replacement DXIL binds them on a program that uses the
+/// view heap or descriptor tables (including under `LARP_DIRECT_SM66_BINDLESS=1`,
+/// where the translation omits `t252` / `t247`).
 fn ensure_heap_table_srvs(bindings: &[Binding], has_table_or_heap: bool, root_srvs: &mut Vec<u8>) {
     if !(has_table_or_heap
         || root_srvs.contains(&SLOT_TABLES)
@@ -3346,7 +3357,7 @@ fn ensure_heap_table_srvs(bindings: &[Binding], has_table_or_heap: bool, root_sr
     {
         return;
     }
-    for slot in [SLOT_SHIFTS, SLOT_STRIDES] {
+    for slot in [SLOT_TABLES, SLOT_SHIFTS, SLOT_STRIDES] {
         let wants = bindings.iter().any(|b| {
             b.kind == 4
                 && b.space == ROOT_CBV_SPACE
@@ -3355,6 +3366,9 @@ fn ensure_heap_table_srvs(bindings: &[Binding], has_table_or_heap: bool, root_sr
         });
         if wants && !root_srvs.contains(&slot) {
             root_srvs.push(slot);
+            if slot == SLOT_TABLES {
+                RESTORED_SM66_TABLES.fetch_add(1, Relaxed);
+            }
         }
     }
 }
@@ -4155,6 +4169,7 @@ pub fn without_translation(hash: &str, stage: &str, native: &NativeProgram) -> O
         constant_reads: Vec::new(),
         slot_views: Vec::new(),
         direct_constants: Vec::new(),
+        direct_manifest: None,
     };
     for p in &native.layout {
         match p.root {
@@ -5137,6 +5152,7 @@ mod tests {
             constant_reads: Vec::new(),
             slot_views: Vec::new(),
             direct_constants: Vec::new(),
+            direct_manifest: None,
         };
         let views = [View { k: 0, slot: 1, dword: 32, positions: true }];
         let without = with_views(&base, &views, false).expect("with_views without rt_counts");
@@ -5319,6 +5335,94 @@ mod tests {
         let mut heap_only = Vec::new();
         ensure_heap_table_srvs(&struct_srv, true, &mut heap_only);
         assert!(heap_only.is_empty());
+    }
+
+    #[test]
+    fn ensure_heap_table_srvs_restores_t252_for_sm66_and_dense_replacements() {
+        let raw_srv = |reg: u8| Binding {
+            kind: 4,
+            space: ROOT_CBV_SPACE,
+            lower: u32::from(reg),
+            upper: u32::from(reg),
+            structure: false,
+        };
+        let ud_b0 = Binding {
+            kind: 2,
+            space: USER_DATA_SPACE,
+            lower: 0,
+            upper: 0,
+            structure: false,
+        };
+        let make_host = |stage: HwStage, user_data: Vec<UserData>, root_srvs: Vec<u8>| HostShader {
+            stage,
+            dxil: Vec::new(),
+            user_data,
+            user_data_reg: 0,
+            packed_t252: false,
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            global_samplers_mask: 0,
+            root_cbvs: Vec::new(),
+            root_srvs,
+            root_uavs: Vec::new(),
+            root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
+            half_accesses: 0,
+            lds_meetings: [0; 2],
+            constant_reads: Vec::new(),
+            slot_views: Vec::new(),
+            direct_constants: Vec::new(),
+            direct_manifest: None,
+        };
+
+        // Case 1: TOPO(19) VS replacement (`e732a8b4bea4c0dd.vertex.hlsl`) under
+        // LARP_DIRECT_SM66_BINDLESS=1 + LARP_USER_DATA_DENSE=1 (console layout keeps b0 slots,
+        // direct SM 6.6 drops `t252` from `root_srvs`, `user_data` retains `RootType::Table`).
+        let vs_bindings = [ud_b0, raw_srv(SLOT_TABLES)];
+        let mut vs_host = make_host(
+            HwStage::Vs,
+            vec![
+                UserData { index: 0, slot: 0, root: RootType::Constants, dword: 0 },
+                UserData { index: 2, slot: 1, root: RootType::Table, dword: 0 },
+            ],
+            Vec::new(), // dropped by LARP_DIRECT_SM66_BINDLESS=1
+        );
+        let before = restored_sm66_tables();
+        let has_table_or_heap = vs_host.user_data.iter().any(|u| u.root == RootType::Table);
+        ensure_heap_table_srvs(&vs_bindings, has_table_or_heap, &mut vs_host.root_srvs);
+        assert_eq!(vs_host.root_srvs, vec![SLOT_TABLES]);
+        assert_eq!(restored_sm66_tables(), before + 1);
+        assert!(vs_bindings.iter().all(|b| (b.lower..=b.upper).all(|r| declared(&vs_host, b, r))));
+        assert!(user_data_fits(4, vs_host.user_data_dwords()));
+
+        // Case 2: Compute `t252 + t253` replacement (`191ecaed` / `f0c91b4d` / Big 5) under
+        // LARP_DIRECT_SM66_BINDLESS=1 + LARP_USER_DATA_DENSE=1.
+        let cs_bindings = [ud_b0, raw_srv(SLOT_TABLES), raw_srv(SLOT_SHIFTS)];
+        let mut cs_host = make_host(
+            HwStage::Cs,
+            vec![
+                UserData { index: 4, slot: 0, root: RootType::Table, dword: 0 },
+                UserData { index: 5, slot: 1, root: RootType::Table, dword: 0 },
+            ],
+            Vec::new(), // dropped by LARP_DIRECT_SM66_BINDLESS=1
+        );
+        let has_table_or_heap = cs_host.user_data.iter().any(|u| u.root == RootType::Table);
+        ensure_heap_table_srvs(&cs_bindings, has_table_or_heap, &mut cs_host.root_srvs);
+        assert_eq!(cs_host.root_srvs, vec![SLOT_TABLES, SLOT_SHIFTS]);
+        assert_eq!(restored_sm66_tables(), before + 2);
+        assert!(cs_bindings.iter().all(|b| (b.lower..=b.upper).all(|r| declared(&cs_host, b, r))));
+        assert!(user_data_fits(8, cs_host.user_data_dwords()));
+        // Re-running is idempotent and does not double-count `restored_sm66_tables`.
+        ensure_heap_table_srvs(&cs_bindings, has_table_or_heap, &mut cs_host.root_srvs);
+        assert_eq!(cs_host.root_srvs, vec![SLOT_TABLES, SLOT_SHIFTS]);
+        assert_eq!(restored_sm66_tables(), before + 2);
+
+        // Case 3: Structure/RTAS binding at t252 is NOT restored as a raw table SRV.
+        let rtas_252 = [Binding { structure: true, ..raw_srv(SLOT_TABLES) }];
+        let mut empty = Vec::new();
+        ensure_heap_table_srvs(&rtas_252, true, &mut empty);
+        assert!(empty.is_empty());
+        assert_eq!(restored_sm66_tables(), before + 2);
     }
 
     /// W11B-3 (`51-larp-battlemage bf77580`, GPL-3.0-or-later): ensures every raw heap
@@ -5935,6 +6039,7 @@ mod tests {
             constant_reads: Vec::new(),
             slot_views: Vec::new(),
             direct_constants: Vec::new(),
+            direct_manifest: None,
         };
         let b_s3 = Binding {
             kind: 1,

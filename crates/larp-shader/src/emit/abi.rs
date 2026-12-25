@@ -45,20 +45,6 @@ pub fn stage0_stats() -> AbiStage0Stats {
     }
 }
 
-/// Free promoted-binding DWORD budget for `stage` under ButterCream's root signatures.
-/// - Graphics (base): [`GLOBAL_GFX_FREE_DWORDS`] = `6` (`3 × 2` direct slots).
-/// - Graphics (`dense`): [`GLOBAL_GFX_FREE_WITH_DENSE_DWORDS`] = `14` (`7 × 2` direct slots).
-/// - Compute: `12` (`6 × 2` `GlobalCompute` direct slots).
-pub(crate) const fn stage_free_dwords(stage: HwStage, dense: bool) -> u32 {
-    if matches!(stage, HwStage::Cs) {
-        12
-    } else if dense {
-        GLOBAL_GFX_FREE_WITH_DENSE_DWORDS
-    } else {
-        GLOBAL_GFX_FREE_DWORDS
-    }
-}
-
 /// Plans promoted bindings for `stage` under the active root-signature DWORD budget
 /// and records Stage 0 telemetry counters ([`stage0_stats`]).
 pub(crate) fn plan_for_stage(
@@ -103,6 +89,48 @@ pub(crate) const GLOBAL_GFX_FREE_DWORDS: u32 =
 /// `lower::user_words_cap` (`Ms=20`, `Ps=20`, `Vs=16`) under `LARP_USER_DATA_DENSE=1` (`64 - 50 = 14`).
 pub(crate) const GLOBAL_GFX_FREE_WITH_DENSE_DWORDS: u32 =
     GLOBAL_GFX_TOTAL_DWORDS - (GLOBAL_GFX_FIXED_DESCRIPTORS + 20 + 20);
+/// Fixed non-promoted DWORDs in `GlobalCompute` (`51`: `t253`, `t255`, `t254`, `u253`, `t252`,
+/// `t2`, `t3`, 3 RTAS, 4 UAVs, `CS_MAX_UD=24`), leaving `12` promoted DWORDs (`63 <= 64`).
+pub(crate) const GLOBAL_COMPUTE_FIXED_DWORDS: u32 = 51;
+/// Free promoted-binding DWORDs in `GlobalCompute` (`6 × 2 = 12`).
+pub(crate) const GLOBAL_COMPUTE_FREE_DWORDS: u32 = 12;
+
+/// Free promoted-binding DWORD budget for `stage` under ButterCream's root signatures.
+/// - Graphics (base): [`GLOBAL_GFX_FREE_DWORDS`] = `6` (`3 × 2` direct slots).
+/// - Graphics (`dense`): [`GLOBAL_GFX_FREE_WITH_DENSE_DWORDS`] = `14` (`7 × 2` direct slots).
+/// - Compute: [`GLOBAL_COMPUTE_FREE_DWORDS`] = `12` (`6 × 2` `GlobalCompute` direct slots).
+pub(crate) const fn stage_free_dwords(stage: HwStage, dense: bool) -> u32 {
+    if matches!(stage, HwStage::Cs) {
+        GLOBAL_COMPUTE_FREE_DWORDS
+    } else if dense {
+        GLOBAL_GFX_FREE_WITH_DENSE_DWORDS
+    } else {
+        GLOBAL_GFX_FREE_DWORDS
+    }
+}
+
+/// Total root-signature DWORDs consumed by a graphics stage (`GlobalGfx`) or compute stage
+/// (`GlobalCompute`) when combining user-data layout (`dense`) with `plan_dwords`.
+pub(crate) const fn total_root_sig_dwords(stage: HwStage, dense: bool, plan_dwords: u32) -> u32 {
+    if matches!(stage, HwStage::Cs) {
+        GLOBAL_COMPUTE_FIXED_DWORDS + plan_dwords
+    } else if dense {
+        (GLOBAL_GFX_FIXED_DESCRIPTORS + 20 + 20) + plan_dwords
+    } else {
+        GLOBAL_GFX_FIXED_BASE_DWORDS + plan_dwords
+    }
+}
+
+/// True when `plan_dwords` fits both the stage's free promoted budget and D3D12's 64-DWORD cap
+/// under the selected `dense` (`LARP_USER_DATA_DENSE`) user-data layout.
+pub(crate) const fn stage_within_root_sig_budget(
+    stage: HwStage,
+    dense: bool,
+    plan_dwords: u32,
+) -> bool {
+    plan_dwords <= stage_free_dwords(stage, dense)
+        && total_root_sig_dwords(stage, dense, plan_dwords) <= GLOBAL_GFX_TOTAL_DWORDS
+}
 
 /// What one use inside a loop counts for, per loop level: a binding read in
 /// an inner loop is read that much more often than one read once.

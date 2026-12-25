@@ -272,6 +272,7 @@ pub(crate) fn translate_expanded_mesh_built(
         user_data_reg: l.user_data_reg,
         packed_t252: l.packed_t252,
         direct_constants: l.direct_constants,
+        direct_manifest: None,
     };
     let bary_exact = bary::bary_mode() == bary::BaryMode::Exact;
     let vs_dxil = build_pull_vs(&layout, ps_inputs, bary_exact)?;
@@ -294,6 +295,7 @@ pub(crate) fn translate_expanded_mesh_built(
         user_data_reg: 0,
         packed_t252: false,
         direct_constants: Vec::new(),
+        direct_manifest: None,
     };
     let vertices_per_group = layout.corners();
     Ok(ExpandedMesh {

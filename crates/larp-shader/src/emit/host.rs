@@ -682,5 +682,6 @@ fn stub(pixel: bool, outputs: Vec<SigElement>) -> HostShader {
         user_data_reg: 0,
         packed_t252: false,
         direct_constants: Vec::new(),
+        direct_manifest: None,
     }
 }
