@@ -493,7 +493,11 @@ pub(crate) fn decide_with_dag_guarded(
     full_plane_coverage: bool,
 ) -> Act {
     let base = decide(whitelist, at, poison, non_zero_clear);
+    // Never elide a PengVIn `need = 1` row (e.g. row 13 R11G11B10_FLOAT half-res
+    // reflection radiance) empirically proven to be read before full overwrite.
+    let pengvin_needs_zero = matches!(at, Some((_, true)));
     if base == Act::Zero
+        && !pengvin_needs_zero
         && dag_elide
         && dag_proven
         && !non_zero_clear
@@ -1621,9 +1625,11 @@ mod tests {
         assert_eq!(decide_with_dag(false, false, true, need_row, &DiscardPoison::None, false, 1), Act::Zero);
         assert_eq!(decide_with_dag(true, false, false, skip_row, &DiscardPoison::None, false, 1), Act::Skip);
 
-        // With `dag_elide = true` AND `dag_proven = true`, single-sample zero-clear elides to Skip.
+        // With `dag_elide = true` AND `dag_proven = true`, single-sample zero-clear elides to Skip,
+        // while PengVIn `need = 1` rows ALWAYS fail closed to `Act::Zero`.
         assert_eq!(decide_with_dag(false, true, true, None, &DiscardPoison::None, false, 1), Act::Skip);
-        assert_eq!(decide_with_dag(false, true, true, need_row, &DiscardPoison::None, false, 1), Act::Skip);
+        assert_eq!(decide_with_dag(false, true, true, skip_row, &DiscardPoison::None, false, 1), Act::Skip);
+        assert_eq!(decide_with_dag(false, true, true, need_row, &DiscardPoison::None, false, 1), Act::Zero);
 
         // Fail-closed guards: unproven, MSAA (samples > 1), non-zero clear, partial DS plane, and Poison override.
         assert_eq!(decide_with_dag(false, true, false, None, &DiscardPoison::None, false, 1), Act::Zero);

@@ -140,9 +140,13 @@ pub(crate) struct Readback {
     pub(crate) start: usize,
     pub(crate) len: usize,
     /// True for a recurring non-`owned` feedback `Shadow` dynamically promoted
-    /// onto an explicit [`ReadbackRing`] (skips `OBJECTS` registration and
-    /// `fast_hash256` CPU baseline hashing since `closing()` never runs on it).
+    /// onto an explicit [`ReadbackRing`] (skips `OBJECTS` registration, while
+    /// keeping `hash` baseline checks alive before landing so any later CPU
+    /// write immediately demotes back to safe `merge_piece` diffing).
     promoted: bool,
+    /// Owning [`Shadow::id`] when `promoted == true` (0 otherwise), used to
+    /// call [`mark_cpu_conflict`] if a concurrent CPU write is observed on land.
+    shadow_id: u64,
     /// In the coherent heap (else the write-combined heap).
     #[cfg(feature = "diagnostics")]
     coherent: bool,
@@ -508,11 +512,18 @@ struct PromotedEntry {
 static PROMOTED: RwLock<BTreeMap<u64, PromotedEntry>> = RwLock::new(BTreeMap::new());
 static ANY_PROMOTED: AtomicBool = AtomicBool::new(false);
 
-fn new_readback(start: usize, len: usize, coherent: bool, promoted: bool) -> Arc<Readback> {
+fn new_readback(
+    start: usize,
+    len: usize,
+    coherent: bool,
+    promoted: bool,
+    shadow_id: u64,
+) -> Arc<Readback> {
     let rb = Arc::new(Readback {
         start,
         len,
         promoted,
+        shadow_id,
         #[cfg(feature = "diagnostics")]
         coherent,
         alive: Mutex::new(true),
@@ -541,12 +552,10 @@ fn new_readback(start: usize, len: usize, coherent: bool, promoted: bool) -> Arc
         #[cfg(feature = "diagnostics")]
         said: AtomicBool::new(false),
     });
-    if !promoted {
-        // What the layer leaves there to begin with is what the creation left:
-        // a lock closed before the card copy is made (the title's forced reads)
-        // is then judged against it, not taken for a CPU write.
-        *rb.hash.lock().unwrap_or_else(|e| e.into_inner()) = title_hash(&rb);
-    }
+    // Record the initial title-memory baseline for both explicit readback objects
+    // and dynamically promoted feedback buffers so any concurrent CPU write before
+    // landing is detected immediately (demoting promoted rings back to merge_piece).
+    *rb.hash.lock().unwrap_or_else(|e| e.into_inner()) = title_hash(&rb);
     let _ = coherent;
     rb
 }
@@ -619,7 +628,7 @@ pub(crate) fn try_promote_ring_write(shadow: &Arc<Shadow>, write_len: usize) -> 
         return false;
     }
     let coherent = crate::regions::in_coherent(start, len);
-    let rb = new_readback(start, len, coherent, true);
+    let rb = new_readback(start, len, coherent, true, id);
     rb.copy_made(shadow);
     entry.rb = Some(rb);
     ANY_PROMOTED.store(true, Ordering::Release);
@@ -678,7 +687,7 @@ static VERIFY_WAITING: AtomicBool = AtomicBool::new(false);
 /// taken as the GPU's (`crate::wcheap::registering`). Another one still
 /// standing over its bytes (its release not seen) is let go (counted).
 pub(crate) fn created(start: usize, len: usize, coherent: bool) {
-    let rb = new_readback(start, len, coherent, false);
+    let rb = new_readback(start, len, coherent, false, 0);
     let end = start + len;
     let mut map = objects_mut();
     let over: Vec<usize> = map.range(..end).rev().take_while(|(s, r)| *s + r.len > start).map(|(s, _)| *s).collect();
@@ -1236,6 +1245,26 @@ pub(crate) fn land(backs: Vec<Back>) {
             add(GONE, 1);
             continue;
         }
+        // Soundness guard (`FN2-MEM.6`): before blindly writing a promoted
+        // feedback buffer's GPU bytes into title RAM, verify the title CPU did
+        // not concurrently mutate title memory since our previous landing/init.
+        // On mismatch, immediately demote back to safe `merge_piece` diffing
+        // and skip overwriting the CPU's newer bytes.
+        if rb.promoted {
+            let expected = *rb.hash.lock().unwrap_or_else(|e| e.into_inner());
+            if let (Some(prev), Some(now)) = (expected, title_hash(rb))
+                && now != prev
+            {
+                mark_cpu_conflict(rb.shadow_id);
+                tracing::debug!(
+                    shadow_id = rb.shadow_id,
+                    start = format_args!("{:#x}", rb.start),
+                    len = rb.len,
+                    "copyback: promoted ReadbackRing detected concurrent CPU write before landing; demoting to merge_piece"
+                );
+                continue;
+            }
+        }
         let mut data = std::ptr::null_mut();
         let read = D3D12_RANGE { Begin: c.ranges[0].0, End: c.ranges.last().unwrap().1 };
         // SAFETY: this submission has completed and the alive guard pins the destination.
@@ -1257,13 +1286,9 @@ pub(crate) fn land(backs: Vec<Back>) {
                 })
             },
             |_| {
-                // Promoted non-`owned` ReadbackRing entries never run `closing()`,
-                // so skip `fast_hash256` baseline hashing completely.
-                if rb.promoted {
-                    return None;
-                }
                 // When a single range covered the whole readback and `write_mapped` succeeded,
-                // hash the already-mapped GPU buffer directly before `Unmap`.
+                // hash the already-mapped GPU buffer directly before `Unmap` (including for
+                // promoted ReadbackRing entries so post-promotion CPU writes stay detectable).
                 if c.ranges.len() == 1 && c.ranges[0] == (0, rb.len) {
                     // SAFETY: `[0, rb.len)` is mapped and was written to title memory unchanged.
                     Some(fast_hash256(unsafe {
@@ -1273,7 +1298,7 @@ pub(crate) fn land(backs: Vec<Back>) {
                     None
                 }
             },
-            || if rb.promoted { None } else { title_hash(rb) },
+            || title_hash(rb),
         ) {
             Delivery::Unmapped => {
                 add(NOT_MAPPED, 1);

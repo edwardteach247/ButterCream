@@ -31035,8 +31035,10 @@ fn pod_skip_worker_com(list_id: u64) -> bool {
     crate::host::cmd_sink::pod_only_active(list_id)
 }
 
-/// Pure `FN2-MEM.5` fullscreen draw classifier covering fullscreen triangles,
-/// quads, two-triangle fullscreen draws, and single fullscreen `RECTANGLES`.
+/// Pure `FN2-MEM.5` fullscreen draw classifier covering fullscreen triangles
+/// (`count == 3`) and single fullscreen `RECTANGLES` (`orig_count == 3`).
+/// Rejects arbitrary 4- or 6-vertex opaque quads/billboards/decals that may
+/// cover only a sub-rectangle of the RT even with depth/blend off.
 #[inline]
 fn is_fullscreen_draw(
     count: u32,
@@ -31046,7 +31048,7 @@ fn is_fullscreen_draw(
     orig_count: u32,
 ) -> bool {
     instances == 1
-        && (matches!(count, 3 | 4 | 6)
+        && (count == 3
             || (is_rect_topo
                 && rect_mode != crate::pipeline::host::RectMode::None
                 && orig_count == 3))

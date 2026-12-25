@@ -4033,7 +4033,7 @@ const BYTES_IN_HEAP_SAFE_REPLACEMENTS: &[u64] = &[
     // 0x8dd8_d739_047f_e557 retired: corrupted RT shader bins (water glints & dim reflections); native Rule::ConsoleBranches is clean
     0xb8f3_f797_9d6b_bc50, // CS_WriteRasterClassificationResults (W9B-3)
     0xc06a_a621_12ff_ba4c, // ptfx_CS_lightAtlas_Trail (bc_table_abi.hlsli, native Wave64 tile64)
-    0xc9da_71da_40af_2e28, // ptfx_CS_PreRenderSprite (wave-agnostic, 0 barriers, 16 skips restored)
+    // 0xc9da_71da_40af_2e28 retired: hand-written ptfx_CS_PreRenderSprite (e5c8b945) inverted (s52 & 0x80000)==0 direct/indirect count branch, reused int s7_hdr as float cull distance, and reused camera ray v48..v50 as quad span (causing blinking/vanishing explosion plumes & fire); native Rule::WaveWideMade in whole.rs is clean
     0xdf11_dcd0_12cd_7382, // TAA resolve (W9B-4)
     0xe9f0_44cc_2135_ac16, // volumetric fog upsample B (volumetric_fog_upsample.hlsli, W9B-4)
     0xeae3_498e_6553_afa8, // CS_CalcRasterClassificationListCounts
