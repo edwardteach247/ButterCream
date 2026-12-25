@@ -1202,6 +1202,8 @@ fn emit_rules_stamp() -> Option<[u8; 32]> {
     let amd_src = larp_shader::emit::amd::source();
     h.update(&(amd_src.len() as u64).to_le_bytes());
     h.update(amd_src.as_bytes());
+    h.update(b"host_ultra_gi_reflections=");
+    h.update(&[u8::from(larp_shader::emit::host_ultra_gi_reflections())]);
     for name in [
         "LARP_GLASS_RAYS",
         "LARP_REFLECTION_QUALITY",
@@ -2341,5 +2343,19 @@ mod tests {
         assert_eq!(rev.get(&0xAAAA_BBBB_CCCC_DDDD).map(Vec::as_slice), Some(&[key_a, key_b][..]));
         assert_eq!(rev.get(&0x1111_2222_3333_4444).map(Vec::as_slice), Some(&[key_a][..]));
         assert!(!rev.contains_key(&0xDEAD_BEEF));
+    }
+
+    #[test]
+    fn emit_rules_stamp_tracks_ultra_gi_reflections_without_busting_global_profile() {
+        let prev = larp_shader::emit::host_ultra_gi_reflections();
+        larp_shader::emit::set_host_ultra_gi_reflections(false);
+        let stamp_off = emit_rules_stamp();
+        let prof_off = crate::shader_cache::host_profile_hash(false);
+        larp_shader::emit::set_host_ultra_gi_reflections(true);
+        let stamp_on = emit_rules_stamp();
+        let prof_on = crate::shader_cache::host_profile_hash(false);
+        larp_shader::emit::set_host_ultra_gi_reflections(prev);
+        assert_ne!(stamp_off, stamp_on, "created-rules.idx must refresh on ultra_gi_reflections toggle");
+        assert_eq!(prof_off, prof_on, "global host_profile_hash must not bust all 87k shaders for 2 reflection shaders");
     }
 }

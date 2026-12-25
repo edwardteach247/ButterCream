@@ -1762,7 +1762,9 @@ fn translation_settings_for(float_bits: u32) -> [u8; 32] {
         u8::from(larp_shader::emit::repeated_tests_enabled()),
         u8::from(larp_shader::emit::join_edges()),
         u8::from(larp_shader::emit::postfx_grid_enabled()),
-        u8::from(larp_shader::emit::host_ultra_gi_reflections()),
+        // Scoped per-shader via `by_hash::rules_for` (tag 12) -> `entry_scope_for` +
+        // `created::emit_rules_stamp`; constant `0u8` keeps existing warm manifests intact.
+        0u8,
     ]);
     hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
     crate::shader_cache::hash_active_switches(&mut hash, false);

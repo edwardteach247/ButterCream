@@ -714,7 +714,7 @@ pub(crate) fn hash_active_switches(hash: &mut blake3::Hasher, omit_rv_switches: 
     });
 }
 
-fn host_profile_hash(omit_rv_switches: bool) -> [u8; 32] {
+pub(crate) fn host_profile_hash(omit_rv_switches: bool) -> [u8; 32] {
     // Latch HDR join settings before capturing host-dependent translation keys.
     let _ = crate::hdr::hdr_enabled();
     let limit = larp_shader::emit::loop_limit();
@@ -791,7 +791,10 @@ fn host_profile_hash(omit_rv_switches: bool) -> [u8; 32] {
         u8::from(larp_shader::emit::repeated_tests_enabled()),
         u8::from(larp_shader::emit::join_edges()),
         u8::from(larp_shader::emit::postfx_grid_enabled()),
-        u8::from(larp_shader::emit::host_ultra_gi_reflections()),
+        // `host_ultra_gi_reflections` only affects 2 temporal-resolve shaders and is already
+        // scoped per-shader via `by_hash::rules_for` (tag 12) + `created::emit_rules_stamp`.
+        // Keeping a constant `0u8` byte here preserves existing default caches with 0 bust.
+        0u8,
     ]);
     hash_active_switches(&mut hash, omit_rv_switches);
     hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
