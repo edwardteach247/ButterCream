@@ -7,6 +7,8 @@
 //!   leaves the title's count untouched).
 //! - `LARP_JOBPOOL_LOG=1` (opt-in; uses the shared timer wheel when unified pool is active).
 
+#[path = "jobpool_look.rs"]
+pub mod look;
 #[path = "jobpool_timer.rs"]
 pub mod timer;
 
@@ -208,6 +210,8 @@ fn sample(at: Places, element_size: u32) {
 /// Retargets the pool maker's size lookup (default 4x via `LARP_JOBPOOL_SCALE`)
 /// and optionally starts the 5 s logger (`LARP_JOBPOOL_LOG=1`). Call before the title runs.
 pub fn install(blake3_hex: &str, base: usize) {
+    // Opt-in >=12 LP worker spin-look (`LARP_PC_JOB_LOOK`, default OFF; hard-refused <12 LP).
+    look::install(blake3_hex, base, larp_hle::cpus::usable());
     let log = log_on(std::env::var("LARP_JOBPOOL_LOG").ok().as_deref());
     let scale = match parse_scale(std::env::var("LARP_JOBPOOL_SCALE").ok().as_deref()) {
         Ok(scale) => scale,
