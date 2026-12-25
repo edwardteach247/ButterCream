@@ -908,11 +908,13 @@ impl State {
             && cur_ind_epoch != self.pass_boundary_epoch;
         if pass_epoch_mismatch {
             // Mid-pass indirect epoch bump (copy/compute/clear/store): flush any active
-            // MDEI run and staged pre-pass draws in exact order before closing the boundary.
+            // MDEI run and staged pre-pass draws in exact order before starting a new
+            // boundary epoch (keeping `pass_has_drawn = true` so non-CornerVs runs stay gated).
             if self.mdei_run.active || self.mdei_run.prepass_pending {
                 self.flush_mdei(list);
             }
             self.pass_has_drawn = true;
+            self.pass_boundary_epoch = cur_ind_epoch;
             if let Some(batch) = self.pass_gather_batch.as_deref_mut() {
                 batch.clear();
             }
@@ -920,8 +922,9 @@ impl State {
         let allow_corner_prepass = corner_mdei
             && mdei_base_eligible
             && !is_compute
-            && corner_prepass_allowed(
+            && corner_prepass_allowed_with_midpass(
                 crate::indirect::corner_prepass_enabled(),
+                crate::indirect::corner_midpass_enabled(),
                 pass_hoist_mode,
                 self.pass_boundary_epoch,
                 cur_ind_epoch,

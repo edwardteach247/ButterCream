@@ -1037,7 +1037,7 @@ impl State {
                 }
             }
         }
-        match classify_append_fallback_flush(
+        match classify_append_fallback_flush_with_midpass(
             is_compute,
             p.window_visibility_barrier,
             mdei_pass_hoist_mode(),
@@ -1047,6 +1047,9 @@ impl State {
             p.any_uav_writes || p.any_stores,
             self.mdei_run.pass_hoist,
             self.mdei_run.writes_uav,
+            crate::indirect::corner_midpass_enabled(),
+            self.mdei_run.corner_verts_per_group,
+            corner_vpg,
         ) {
             PreMdeiFlush::OnlyRun => self.flush_mdei_only(list),
             PreMdeiFlush::RunAndPrepass => {
@@ -2089,9 +2092,10 @@ impl State {
         } else {
             crate::indirect::mdei_gather_ready()
         };
-        let defer_prepass = mdei_defer_prepass_ok(
+        let defer_prepass = mdei_defer_prepass_ok_with_midpass(
             corner_vpg,
             corner_prepass_on,
+            crate::indirect::corner_midpass_enabled(),
             pass_hoist,
             mode,
             compute,
@@ -3195,12 +3199,14 @@ impl State {
             (dst_buf, dst_off)
         } else if pass_hoist {
             let mode = mdei_pass_hoist_mode();
+            let corner_midpass = corner_vpg != 0 && crate::indirect::corner_midpass_enabled();
             // `V6-E2` Bucket 1 guardrail: in `PrePass` mode, once Draw #0 has executed
-            // (`pass_has_drawn == true`), NEVER emit a mid-pass `gather_cs` WFI switch.
-            if mode == PassHoistMode::PrePass && self.pass_has_drawn {
+            // (`pass_has_drawn == true`), NEVER emit a mid-pass `gather_cs` WFI switch
+            // for non-CornerVs runs (CornerVs batches consecutive runs into chunked flushes).
+            if mode == PassHoistMode::PrePass && self.pass_has_drawn && !corner_midpass {
                 return MdeiEmitOutcome::Failed;
             }
-            // Cycle 6C: `CornerVs` `pass_hoist` is strictly `PrePass`-deferred (never mid-pass).
+            // Cycle 6C: `CornerVs` `pass_hoist` is strictly `PrePass`-deferred (never unbatched mid-pass).
             if corner_vpg != 0
                 && (mode != PassHoistMode::PrePass
                     || !allow_defer_prepass
@@ -3220,7 +3226,7 @@ impl State {
                 .is_some_and(|q| !q.entries.is_empty());
             let will_defer_prepass = allow_defer_prepass
                 && mode == PassHoistMode::PrePass
-                && !self.pass_has_drawn
+                && (!self.pass_has_drawn || corner_midpass)
                 && matches!(kind, 0 | 1)
                 && (corner_vpg == 0 || crate::indirect::corner_prepass_enabled());
             let batch_non_empty = self.pass_gather_batch.as_deref().is_some_and(|b| !b.is_empty());
@@ -3264,7 +3270,7 @@ impl State {
             } else {
                 None
             };
-            let staged_ok = {
+            let mut staged_ok = {
                 let batch = self
                     .pass_gather_batch
                     .get_or_insert_with(|| Box::new(crate::indirect::PassGatherBatch::new()));
@@ -3285,6 +3291,47 @@ impl State {
                     corner_vpg,
                 )
             };
+            if !staged_ok && corner_midpass && has_staged_prepass && will_defer_prepass {
+                // `PassGatherBatch` hit capacity mid-chunk: drain staged runs `0..K` in exact
+                // order (preserving `self.sent` for the already-snapshotted `prepass_entry`)
+                // and retry staging run `K+1` into the freshly cleared batch.
+                let _ = self.flush_prepass_queue_inner(list, true);
+                crate::indirect::note_corner_midpass_overflow();
+                let fresh_epoch = list.indirect_epoch();
+                self.pass_boundary_epoch = fresh_epoch;
+                let batch = self
+                    .pass_gather_batch
+                    .get_or_insert_with(|| Box::new(crate::indirect::PassGatherBatch::new()));
+                staged_ok = stage_mdei_run_into_pass_batch_with_corner(
+                    batch,
+                    fresh_epoch,
+                    fresh_epoch,
+                    dst_buf.as_raw() as usize,
+                    dst_off,
+                    stride_dw,
+                    prefix_dw,
+                    args_dw,
+                    &self.mdei_run.buf_raws,
+                    &self.mdei_run.entry_scratch,
+                    &self.mdei_run.prefix_scratch,
+                    &mut self.mdei_run.pass_hoist_offsets,
+                    false,
+                    corner_vpg,
+                );
+                if !staged_ok
+                    && let Some(ref entry) = prepass_entry
+                {
+                    // Restore live GPU baseline to match preserved `self.sent` before fallback.
+                    // SAFETY: open list; `entry` captures this run's live Draw #0 state.
+                    unsafe { self.rebind_prepass_baseline(list, entry) };
+                    self.host_pipeline = entry.pso_raw;
+                    self.host_roots[0] = entry.root_raw;
+                    if matches!(entry.kind, 0 | 1) {
+                        self.v2_bind.set_topology(entry.host_topology as i32);
+                    }
+                    return MdeiEmitOutcome::Failed;
+                }
+            }
             if !staged_ok {
                 if !has_staged_prepass
                     && let Some(batch) = self.pass_gather_batch.as_deref_mut()
@@ -3552,11 +3599,12 @@ impl State {
         corner_vpg: u32,
         plain_sig_raw: usize,
     ) -> bool {
+        let corner_midpass = corner_vpg != 0 && crate::indirect::corner_midpass_enabled();
         if corner_vpg == 0
             || plain_sig_raw == 0
             || self.mdei_run.draws.len() != 1
             || mdei_pass_hoist_mode() != PassHoistMode::PrePass
-            || self.pass_has_drawn
+            || (self.pass_has_drawn && !corner_midpass)
             || self.mdei_run.writes_uav
             || self.mdei_run.window_visibility_barrier
             || !crate::indirect::corner_prepass_enabled()
@@ -3614,7 +3662,7 @@ impl State {
         ) else {
             return false;
         };
-        let staged_ok = {
+        let mut staged_ok = {
             let batch = self
                 .pass_gather_batch
                 .get_or_insert_with(|| Box::new(crate::indirect::PassGatherBatch::new()));
@@ -3636,6 +3684,42 @@ impl State {
                 corner_vpg,
             )
         };
+        if !staged_ok && corner_midpass && has_staged_prepass {
+            let _ = self.flush_prepass_queue_inner(list, true);
+            crate::indirect::note_corner_midpass_overflow();
+            let fresh_epoch = list.indirect_epoch();
+            self.pass_boundary_epoch = fresh_epoch;
+            let solo_entry = [(d0_src_buf_idx, d0_src_at)];
+            let batch = self
+                .pass_gather_batch
+                .get_or_insert_with(|| Box::new(crate::indirect::PassGatherBatch::new()));
+            staged_ok = stage_mdei_run_into_pass_batch_with_corner(
+                batch,
+                fresh_epoch,
+                fresh_epoch,
+                dst_buf.as_raw() as usize,
+                dst_off,
+                4,
+                0,
+                4,
+                &self.mdei_run.buf_raws,
+                &solo_entry,
+                &[],
+                &mut self.mdei_run.pass_hoist_offsets,
+                false,
+                corner_vpg,
+            );
+            if !staged_ok {
+                // SAFETY: open list; `entry` captures this solo draw's live GPU state.
+                unsafe { self.rebind_prepass_baseline(list, &entry) };
+                self.host_pipeline = entry.pso_raw;
+                self.host_roots[0] = entry.root_raw;
+                if matches!(entry.kind, 0 | 1) {
+                    self.v2_bind.set_topology(entry.host_topology as i32);
+                }
+                return false;
+            }
+        }
         if !staged_ok {
             if !has_staged_prepass
                 && let Some(batch) = self.pass_gather_batch.as_deref_mut()
@@ -3978,6 +4062,7 @@ impl State {
     #[cold]
     #[inline(never)]
     pub(super) fn flush_prepass_queue_inner(&mut self, list: &HostList, restore_gfx_sent: bool) -> bool {
+        let was_midpass = self.pass_has_drawn;
         self.mdei_run.prepass_pending = false;
         let Some(mut queue) = self.prepass_queue.take() else {
             if let Some(batch) = self.pass_gather_batch.as_deref_mut() {
@@ -4150,6 +4235,9 @@ impl State {
         }
         if corner_solo_draws > 0 || corner_mdei_draws > 0 {
             crate::indirect::note_corner_prepass_batch(corner_solo_draws, corner_mdei_draws);
+            if was_midpass {
+                crate::indirect::note_corner_midpass_chunk(corner_solo_draws + corner_mdei_draws);
+            }
         }
         // Unconditionally close the pre-pass boundary after Draw #0..#K so ZERO
         // mid-pass `Gfx -> Compute -> Gfx` switches can ever occur in this render pass.
@@ -4245,6 +4333,36 @@ pub(super) const fn classify_append_fallback_flush(
     } else {
         PreMdeiFlush::All
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+pub(super) const fn classify_append_fallback_flush_with_midpass(
+    is_compute: bool,
+    window_visibility_barrier: bool,
+    mode: PassHoistMode,
+    mdei_eligible: bool,
+    allow_pass_hoist: bool,
+    pass_has_drawn: bool,
+    next_writes_uav: bool,
+    run_pass_hoist: bool,
+    run_writes_uav: bool,
+    corner_midpass_on: bool,
+    run_corner_vpg: u32,
+    next_corner_vpg: u32,
+) -> PreMdeiFlush {
+    let relax_drawn = corner_midpass_on && run_corner_vpg != 0 && next_corner_vpg != 0;
+    classify_append_fallback_flush(
+        is_compute,
+        window_visibility_barrier,
+        mode,
+        mdei_eligible,
+        allow_pass_hoist,
+        pass_has_drawn && !relax_drawn,
+        next_writes_uav,
+        run_pass_hoist,
+        run_writes_uav,
+    )
 }
 
 pub(super) const PREPASS_MAX_RUNS: usize = 64;
@@ -4795,6 +4913,28 @@ pub(super) const fn corner_prepass_allowed(
 }
 
 #[inline(always)]
+pub(super) const fn corner_prepass_allowed_with_midpass(
+    corner_prepass_on: bool,
+    corner_midpass_on: bool,
+    pass_hoist_mode: PassHoistMode,
+    pass_boundary_epoch: u64,
+    cur_ind_epoch: u64,
+    pass_has_drawn: bool,
+    writes_uav: bool,
+    window_visibility_barrier: bool,
+) -> bool {
+    corner_prepass_allowed(
+        corner_prepass_on,
+        pass_hoist_mode,
+        pass_boundary_epoch,
+        cur_ind_epoch,
+        pass_has_drawn && !corner_midpass_on,
+        writes_uav,
+        window_visibility_barrier,
+    )
+}
+
+#[inline(always)]
 pub(super) const fn mdei_fsr_and_mesh_allowed(
     is_compute: bool,
     corner_mdei: bool,
@@ -4840,6 +4980,42 @@ pub(super) const fn mdei_defer_prepass_ok(
         && n >= min_run
         && gather_ready
         && can_defer_entry
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+pub(super) const fn mdei_defer_prepass_ok_with_midpass(
+    corner_vpg: u32,
+    corner_prepass_on: bool,
+    corner_midpass_on: bool,
+    pass_hoist: bool,
+    mode: PassHoistMode,
+    compute: bool,
+    kind: u32,
+    writes_uav: bool,
+    pass_has_drawn: bool,
+    window_visibility_barrier: bool,
+    n: usize,
+    min_run: usize,
+    gather_ready: bool,
+    can_defer_entry: bool,
+) -> bool {
+    let relax_drawn = corner_vpg != 0 && corner_midpass_on;
+    mdei_defer_prepass_ok(
+        corner_vpg,
+        corner_prepass_on,
+        pass_hoist,
+        mode,
+        compute,
+        kind,
+        writes_uav,
+        pass_has_drawn && !relax_drawn,
+        window_visibility_barrier,
+        n,
+        min_run,
+        gather_ready,
+        can_defer_entry,
+    )
 }
 
 /// Eligibility predicate for batched `CornerVs` arg-expand MDEI (`LARP_CORNER_MDEI`),
@@ -5023,6 +5199,7 @@ pub(super) fn stage_mdei_run_into_pass_batch_with_corner(
     if reset_per_run || batch.is_empty() || batch.pass_boundary_epoch() != pass_boundary_epoch {
         batch.begin_pass(pass_boundary_epoch);
     }
+    let cp = batch.checkpoint();
     let mut run_start = 0usize;
     while run_start < entries.len() {
         let src_idx = entries[run_start].0;
@@ -5031,9 +5208,11 @@ pub(super) fn stage_mdei_run_into_pass_batch_with_corner(
             run_end += 1;
         }
         let Some(&src_buf_raw) = buf_raws.get(usize::from(src_idx)) else {
+            batch.rollback(cp);
             return false;
         };
         let Some(sub_dst_off) = dst_off.checked_add((run_start as u64).saturating_mul(stride_bytes)) else {
+            batch.rollback(cp);
             return false;
         };
         offsets_scratch.clear();
@@ -5052,9 +5231,109 @@ pub(super) fn stage_mdei_run_into_pass_batch_with_corner(
             corner_vpg,
         };
         if batch.push_run(desc).is_err() {
+            batch.rollback(cp);
             return false;
         }
         run_start = run_end;
     }
     !batch.is_empty()
+}
+
+#[cfg(test)]
+mod corner_midpass_tests {
+    use super::*;
+
+    #[test]
+    fn corner_prepass_allowed_relaxes_drawn_only_when_midpass_on() {
+        assert!(!corner_prepass_allowed_with_midpass(
+            true, false, PassHoistMode::PrePass, 10, 10, true, false, false
+        ));
+        assert!(corner_prepass_allowed_with_midpass(
+            true, true, PassHoistMode::PrePass, 10, 10, true, false, false
+        ));
+        // Epoch mismatch, UAV write, visibility barrier, kill-switch, and non-PrePass stay blocked.
+        assert!(!corner_prepass_allowed_with_midpass(
+            true, true, PassHoistMode::PrePass, 10, 11, true, false, false
+        ));
+        assert!(!corner_prepass_allowed_with_midpass(
+            true, true, PassHoistMode::PrePass, 10, 10, true, true, false
+        ));
+        assert!(!corner_prepass_allowed_with_midpass(
+            true, true, PassHoistMode::PrePass, 10, 10, true, false, true
+        ));
+        assert!(!corner_prepass_allowed_with_midpass(
+            false, true, PassHoistMode::PrePass, 10, 10, true, false, false
+        ));
+        assert!(!corner_prepass_allowed_with_midpass(
+            true, true, PassHoistMode::Legacy, 10, 10, true, false, false
+        ));
+    }
+
+    #[test]
+    fn mdei_defer_prepass_ok_never_relaxes_non_corner_midpass() {
+        assert!(mdei_defer_prepass_ok_with_midpass(
+            384, true, true, true, PassHoistMode::PrePass, false, 0, false, true, false, 1, 1, true, true
+        ));
+        assert!(!mdei_defer_prepass_ok_with_midpass(
+            384, true, false, true, PassHoistMode::PrePass, false, 0, false, true, false, 1, 1, true, true
+        ));
+        assert!(!mdei_defer_prepass_ok_with_midpass(
+            0, true, true, true, PassHoistMode::PrePass, false, 0, false, true, false, 4, 2, true, true
+        ));
+        assert!(!mdei_defer_prepass_ok_with_midpass(
+            384, true, true, true, PassHoistMode::PrePass, false, 0, true, true, false, 1, 1, true, true
+        ));
+    }
+
+    #[test]
+    fn classify_append_fallback_keeps_only_run_strictly_between_corner_runs() {
+        assert_eq!(
+            classify_append_fallback_flush_with_midpass(
+                false, false, PassHoistMode::PrePass, true, true, true, false, true, false, true, 384, 256
+            ),
+            PreMdeiFlush::OnlyRun
+        );
+        // Non-CornerVs next draw MUST flush chunk first to preserve exact draw order.
+        assert_eq!(
+            classify_append_fallback_flush_with_midpass(
+                false, false, PassHoistMode::PrePass, true, true, true, false, true, false, true, 384, 0
+            ),
+            PreMdeiFlush::All
+        );
+        // Active non-CornerVs run MUST flush when followed by CornerVs mid-pass.
+        assert_eq!(
+            classify_append_fallback_flush_with_midpass(
+                false, false, PassHoistMode::PrePass, true, true, true, false, true, false, true, 0, 384
+            ),
+            PreMdeiFlush::All
+        );
+        // Kill-switch restores PreMdeiFlush::All mid-pass.
+        assert_eq!(
+            classify_append_fallback_flush_with_midpass(
+                false, false, PassHoistMode::PrePass, true, true, true, false, true, false, false, 384, 256
+            ),
+            PreMdeiFlush::All
+        );
+    }
+
+    #[test]
+    fn pass_gather_batch_rolls_back_atomically_on_overflow() {
+        let mut batch = crate::indirect::PassGatherBatch::new();
+        batch.begin_pass(5);
+        let ok = stage_mdei_run_into_pass_batch_with_corner(
+            &mut batch, 5, 5, 0x2000, 0, 4, 0, 4,
+            &[0x1000], &[(0, 0)], &[], &mut Vec::new(), false, 384,
+        );
+        assert!(ok);
+        assert_eq!(batch.job_count(), 1);
+        assert_eq!(batch.run_count(), 1);
+        // Second entry uses an out-of-bounds src_idx so push fails after first succeeds.
+        let bad = stage_mdei_run_into_pass_batch_with_corner(
+            &mut batch, 5, 5, 0x2000, 64, 4, 0, 4,
+            &[0x1000], &[(0, 16), (99, 32)], &[], &mut Vec::new(), false, 384,
+        );
+        assert!(!bad);
+        assert_eq!(batch.job_count(), 1);
+        assert_eq!(batch.run_count(), 1);
+    }
 }

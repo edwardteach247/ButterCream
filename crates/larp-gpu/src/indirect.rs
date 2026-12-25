@@ -1120,6 +1120,12 @@ static CORNER_PREPASS_STATE_SKIPS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 static CORNER_PREPASS_ROOT_ARG_SKIPS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
+static CORNER_MIDPASS_CHUNKS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static CORNER_MIDPASS_DRAWS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static CORNER_MIDPASS_OVERFLOW_FLUSHES: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
 /// Stage 0 rejection counters explaining why a `corner_mdei` draw did not enter `PrePass`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(usize)]
@@ -1174,6 +1180,39 @@ pub(crate) fn corner_prepass_enabled() -> bool {
             tracing::info!(
                 on,
                 "indirect: hoist CornerVs arg-expand into PrePass (LARP_CORNER_PREPASS, Cycle 6C)"
+            );
+            on
+        });
+        STATE.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+        on
+    }
+    init()
+}
+
+/// Burn-in kill-switch for mid-pass chunked `CornerVs` prepass batching
+/// (`LARP_CORNER_MIDPASS=0|off|false|no` restores the `!pass_has_drawn` gate
+/// so post-Draw-#0 `CornerVs` draws fall back to per-run `inline_gather`;
+/// default ON when [`corner_prepass_enabled`] is active).
+#[inline(always)]
+pub(crate) fn corner_midpass_enabled() -> bool {
+    if !corner_prepass_enabled() {
+        return false;
+    }
+    static STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    let s = STATE.load(std::sync::atomic::Ordering::Relaxed);
+    if s != 0 {
+        return s == 2;
+    }
+    #[cold]
+    #[inline(never)]
+    fn init() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let on = *ON.get_or_init(|| {
+            let on =
+                parse_bool_default_on(std::env::var("LARP_CORNER_MIDPASS").ok().as_deref());
+            tracing::info!(
+                on,
+                "indirect: mid-pass chunked CornerVs prepass batching (LARP_CORNER_MIDPASS)"
             );
             on
         });
@@ -1373,6 +1412,34 @@ pub(crate) fn corner_prepass_rebind_skip_stats() -> (u64, u64) {
     )
 }
 
+/// Stage 0 counter: mid-pass chunked `CornerVs` batches flushed after Draw #0.
+#[inline]
+pub(crate) fn note_corner_midpass_chunk(draws: u64) {
+    if draws == 0 {
+        return;
+    }
+    let c = CORNER_MIDPASS_CHUNKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    CORNER_MIDPASS_DRAWS.fetch_add(draws, std::sync::atomic::Ordering::Relaxed);
+    if c == 1 || c.is_multiple_of(50_000) {
+        report_corner_indirect_stats();
+    }
+}
+
+/// Stage 0 counter: mid-pass `CornerVs` chunk flushed cleanly on `PassGatherBatch` capacity overflow.
+#[inline]
+pub(crate) fn note_corner_midpass_overflow() {
+    CORNER_MIDPASS_OVERFLOW_FLUSHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Snapshot of `(corner_midpass_chunks, corner_midpass_draws, corner_midpass_overflow_flushes)`.
+pub(crate) fn corner_midpass_stats() -> (u64, u64, u64) {
+    (
+        CORNER_MIDPASS_CHUNKS.load(std::sync::atomic::Ordering::Relaxed),
+        CORNER_MIDPASS_DRAWS.load(std::sync::atomic::Ordering::Relaxed),
+        CORNER_MIDPASS_OVERFLOW_FLUSHES.load(std::sync::atomic::Ordering::Relaxed),
+    )
+}
+
 /// Stage 0 counter: records why a `corner_mdei` draw did not enter `PrePass`.
 #[inline]
 pub(crate) fn note_corner_prepass_reject(reason: CornerPrepassReject) {
@@ -1399,6 +1466,8 @@ pub(crate) fn report_corner_indirect_stats() {
         corner_prepass_stats();
     let (corner_prepass_state_skips, corner_prepass_root_arg_skips) =
         corner_prepass_rebind_skip_stats();
+    let (corner_midpass_chunks, corner_midpass_draws, corner_midpass_overflows) =
+        corner_midpass_stats();
     let rej = corner_prepass_reject_stats();
     tracing::info!(
         corner_topo_elided,
@@ -1411,6 +1480,9 @@ pub(crate) fn report_corner_indirect_stats() {
         corner_prepass_mdei_draws,
         corner_prepass_state_skips,
         corner_prepass_root_arg_skips,
+        corner_midpass_chunks,
+        corner_midpass_draws,
+        corner_midpass_overflows,
         corner_prepass_rej_drawn = rej[CornerPrepassReject::Drawn as usize],
         corner_prepass_rej_epoch = rej[CornerPrepassReject::Epoch as usize],
         corner_prepass_rej_kill = rej[CornerPrepassReject::KillOrUav as usize],
@@ -5102,10 +5174,50 @@ pub(crate) struct PassGatherBatch {
     prior_write_jobs: u32,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PassGatherCheckpoint {
+    src_bufs: usize,
+    dst_bufs: usize,
+    dst_ranges: usize,
+    prefix_words: usize,
+    jobs: usize,
+    has_corner_jobs: bool,
+    run_count: usize,
+    prior_write_jobs: u32,
+}
+
 #[allow(dead_code)]
 impl PassGatherBatch {
     pub(crate) fn new() -> Self {
         Self::default()
+    }
+
+    /// Captures the current lengths/counters so multi-run staging can roll back atomically on overflow.
+    #[inline]
+    pub(crate) fn checkpoint(&self) -> PassGatherCheckpoint {
+        PassGatherCheckpoint {
+            src_bufs: self.src_bufs.len(),
+            dst_bufs: self.dst_bufs.len(),
+            dst_ranges: self.dst_ranges.len(),
+            prefix_words: self.prefix_words.len(),
+            jobs: self.jobs.len(),
+            has_corner_jobs: self.has_corner_jobs,
+            run_count: self.run_count,
+            prior_write_jobs: self.prior_write_jobs,
+        }
+    }
+
+    /// Restores the batch to a previously captured [`PassGatherCheckpoint`].
+    #[inline]
+    pub(crate) fn rollback(&mut self, cp: PassGatherCheckpoint) {
+        self.src_bufs.truncate(cp.src_bufs);
+        self.dst_bufs.truncate(cp.dst_bufs);
+        self.dst_ranges.truncate(cp.dst_ranges);
+        self.prefix_words.truncate(cp.prefix_words);
+        self.jobs.truncate(cp.jobs);
+        self.has_corner_jobs = cp.has_corner_jobs;
+        self.run_count = cp.run_count;
+        self.prior_write_jobs = cp.prior_write_jobs;
     }
 
     /// Resets and arms the batch for a new render pass starting at `pass_boundary_epoch`.
