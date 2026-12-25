@@ -3368,7 +3368,6 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     let depth_inverted = ctx.flags & FFX_DEPTH_INVERTED != 0;
     crate::list::with_state(title_list, |list, state| {
         ran = true;
-        list.materialize_pod_prefix(crate::host::frame_compiler::PodFallbackReason::Other);
         let found = (input(list, color), input(list, depth), input(list, vectors), output(list, out));
         let (Some(color), Some(depth), Some(vectors), Some(out)) = found else {
             if ctx.rr && crate::rr::under_pressure(crate::rr::vram_headroom()) {
@@ -3388,6 +3387,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             }
             return;
         };
+        list.materialize_pod_prefix(crate::host::frame_compiler::PodFallbackReason::Other);
         let exposure = input(list, exposure);
         if exposure.is_none() {
             NO_EXPOSURE.fetch_add(1, Relaxed);
