@@ -119,6 +119,9 @@ fn total_ram_gib() -> Option<u64> {
 /// `opts.manifest` in bounded batches and emitting `@pc ` line-protocol events
 /// to stdout.
 pub(crate) fn run_worker(opts: WorkerOptions) -> Result<()> {
+    // Prevent headless precompile worker processes from being parked on E-cores
+    // under Windows 11 EcoQoS (`FN2-P0.6`).
+    let _ = larp_hle::runtime::disable_power_throttling();
     larp_hle::precompile::set_expected_sdk_version(
         crate::agility::D3D12SDKVersion.load(Ordering::Relaxed),
     );
@@ -178,6 +181,9 @@ pub(crate) fn run_worker(opts: WorkerOptions) -> Result<()> {
 
 /// Runs the parent multiprocess LPT precompile orchestrator (`Command::Precompile`).
 pub(crate) fn run(opts: Options) -> Result<()> {
+    // Prevent headless precompile parent process from being parked on E-cores
+    // under Windows 11 EcoQoS (`FN2-P0.6`).
+    let _ = larp_hle::runtime::disable_power_throttling();
     larp_hle::precompile::set_expected_sdk_version(
         crate::agility::D3D12SDKVersion.load(Ordering::Relaxed),
     );
@@ -668,12 +674,32 @@ pub(crate) fn run(opts: Options) -> Result<()> {
     let made = made_count.into_inner();
     let driver_loaded = driver_loaded_count.into_inner();
     let faulty = faulty_count.into_inner();
+    // Persist the completed compile stamp BEFORE the non-fatal NVIDIA LRU tail
+    // rewarm so cancelling during the tail never discards a finished catalog build.
+    if opts.limit.is_none() {
+        write_stamp(&stamp, &stamp_inputs, opts.used_only, total, plan.listed);
+    }
     // Re-open the active `used` / `dispatched` / `quad` set LAST after a full
     // catalog compile so trailing ~86k permutations do not leave the playing set
     // evicted from NVIDIA's LRU driver cache (`ReVIctory ca7681d`).
     if !opts.used_only && opts.limit.is_none() && opts.keep_disk_cache && !todo_indices.is_empty() {
+        println!("precompile     rewarming early set for NVIDIA driver cache...");
+        let _ = std::io::stdout().flush();
         let rw_threads = worker_threads.clamp(2, 8);
-        match larp_hle::precompile::rewarm_used(rw_threads) {
+        let emit_progress = opts.progress;
+        let last_pct = Mutex::new(usize::MAX);
+        match larp_hle::precompile::rewarm_used_with_progress(rw_threads, |done_n, total_n| {
+            if !emit_progress || total_n == 0 {
+                return;
+            }
+            let pct = done_n.saturating_mul(100) / total_n;
+            let mut guard = last_pct.lock().unwrap_or_else(|e| e.into_inner());
+            if *guard != pct || done_n == total_n {
+                *guard = pct;
+                println!("progress {done_n}/{total_n} rewarming {pct}");
+                let _ = std::io::stdout().flush();
+            }
+        }) {
             Ok(rw) if !rw.skipped_non_nvidia && rw.selected > 0 => {
                 println!(
                     "precompile     rewarmed early set last: {} loaded, {} compiled, {} missing of {} in {:.1}s",
@@ -690,9 +716,6 @@ pub(crate) fn run(opts: Options) -> Result<()> {
                 tracing::warn!(error = %e, "precompile: post-full early-set tail rewarm failed (non-fatal)");
             }
         }
-    }
-    if opts.limit.is_none() {
-        write_stamp(&stamp, &stamp_inputs, opts.used_only, total, plan.listed);
     }
     if opts.progress {
         println!("progress {total}/{total} done 100");
@@ -811,6 +834,7 @@ const STAMP_RUNTIME_ONLY: &[&str] = &[
     "LARP_WORK_QUEUE_THREADS",
     "LARP_D3D_BG_IDLE",
     "LARP_D3D_BG_CORES",
+    "LARP_DXCACHE_READAHEAD",
     "LARP_ECOQOS",
     "LARP_CORES_BG",
     "LARP_BG_ECORES",

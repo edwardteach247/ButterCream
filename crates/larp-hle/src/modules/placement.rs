@@ -490,46 +490,19 @@ fn preload_masks(system: u64) -> Option<(u64, u64)> {
 }
 
 /// Opts the process out of Windows 11 EcoQoS execution-speed throttling and
-/// timer-resolution throttling (`17-revive 9eb20e8`; `LARP_ECOQOS=1` keeps EcoQoS).
-/// Safe no-op on Wine and older Windows builds.
+/// timer-resolution throttling (`FN2-P0.6`; `LARP_ECOQOS=1` keeps EcoQoS).
+/// Delegates to [`crate::runtime::disable_power_throttling`] so `placement` and
+/// `runtime` share the exact combined-mask + Win10 fallback without clobbering
+/// `EXECUTION_SPEED`.
 pub fn opt_out_ecoqos() {
     static DONE: std::sync::Once = std::sync::Once::new();
     DONE.call_once(|| {
-        if matches!(
-            std::env::var("LARP_ECOQOS").ok().map(|v| v.trim().to_ascii_lowercase()).as_deref(),
-            Some("1" | "on" | "true" | "yes")
-        ) {
-            return;
-        }
-        #[repr(C)]
-        struct ProcessPowerThrottlingState {
-            version: u32,
-            control_mask: u32,
-            state_mask: u32,
-        }
-        const PROCESS_POWER_THROTTLING: u32 = 4;
-        const CURRENT_VERSION: u32 = 1;
-        const EXECUTION_SPEED: u32 = 0x1;
-        const IGNORE_TIMER_RESOLUTION: u32 = 0x4;
-        let Some(addr) = crate::host::function("kernel32.dll", "SetProcessInformation") else {
-            return;
-        };
-        // SAFETY: `SetProcessInformation` has this standard Win32 signature.
-        let set_info: extern "system" fn(*mut c_void, u32, *const c_void, u32) -> i32 =
-            unsafe { std::mem::transmute(addr) };
-        let process = host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void)();
-        let state = ProcessPowerThrottlingState {
-            version: CURRENT_VERSION,
-            control_mask: EXECUTION_SPEED | IGNORE_TIMER_RESOLUTION,
-            state_mask: 0,
-        };
-        let ok = set_info(
-            process,
-            PROCESS_POWER_THROTTLING,
-            (&raw const state).cast(),
-            std::mem::size_of::<ProcessPowerThrottlingState>() as u32,
-        ) != 0;
-        tracing::debug!(ok, "thread placement: process EcoQoS opt-out (LARP_ECOQOS=1 keeps EcoQoS)");
+        let (applied, readback) = crate::runtime::disable_power_throttling();
+        tracing::debug!(
+            applied = format_args!("{applied:#x}"),
+            readback = ?readback,
+            "thread placement: process EcoQoS opt-out (LARP_ECOQOS=1 keeps EcoQoS)"
+        );
     });
 }
 

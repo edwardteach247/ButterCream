@@ -1751,6 +1751,206 @@ fn working_set() -> u64 {
     c.WorkingSetSize as u64
 }
 
+/// Minimum physical RAM reserved for the game before sequential `D3DSCache`
+/// read-ahead touches Windows' page cache (`FN2-P0.6`, `121-cointosser`).
+const D3DSCACHE_READAHEAD_RESERVE_BYTES: u64 = 12 << 30;
+/// 4 MiB sequential read chunk for `D3DSCache\*_VEN_*.dxcache` page-cache priming.
+const D3DSCACHE_READAHEAD_CHUNK_BYTES: usize = 4 << 20;
+/// Bytes sequentially read ahead from `%LOCALAPPDATA%\D3DSCache\<bucket>\*_VEN_*.dxcache`.
+static D3DSCACHE_READAHEAD_BYTES: AtomicU64 = AtomicU64::new(0);
+
+fn parse_dxcache_readahead(raw: Option<&str>) -> bool {
+    !matches!(
+        raw.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "off" | "false" | "no")
+    )
+}
+
+fn dxcache_readahead_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        parse_dxcache_readahead(std::env::var("LARP_DXCACHE_READAHEAD").ok().as_deref())
+    })
+}
+
+/// Total bytes primed into the OS page cache by [`spawn_d3dscache_readahead`].
+pub(crate) fn d3dscache_readahead_bytes() -> u64 {
+    D3DSCACHE_READAHEAD_BYTES.load(Ordering::Relaxed)
+}
+
+/// Extracts a valid hex bucket directory name from an NT mapped path under
+/// `\AppData\Local\D3DSCache\<hex-bucket>\...`.
+fn parse_d3dscache_bucket(nt_path: &str) -> Option<String> {
+    let lower = nt_path.to_ascii_lowercase();
+    const NEEDLE: &str = r"\appdata\local\d3dscache\";
+    let start = lower.find(NEEDLE)? + NEEDLE.len();
+    let rest = &nt_path[start..];
+    let (bucket, _) = rest.split_once('\\')?;
+    if (1..=32).contains(&bucket.len()) && bucket.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(bucket.to_owned())
+    } else {
+        None
+    }
+}
+
+/// Locates the largest `*_VEN_*.dxcache` file inside `<local>\D3DSCache\<bucket>\`.
+fn select_ven_dxcache_file(local: &std::path::Path, bucket: &str) -> Option<(std::path::PathBuf, u64)> {
+    if !(1..=32).contains(&bucket.len()) || !bucket.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let dir = local.join("D3DSCache").join(bucket);
+    let rd = std::fs::read_dir(&dir).ok()?;
+    rd.flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("dxcache"))
+                && path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.to_ascii_uppercase().contains("_VEN_"))
+        })
+        .filter_map(|path| std::fs::metadata(&path).ok().map(|m| (path, m.len())))
+        .filter(|(_, len)| *len > 0)
+        .max_by_key(|(_, len)| *len)
+}
+
+/// Reads `path` sequentially in 4 MiB chunks into the OS page cache if its size
+/// fits within `max_bytes` (`ullAvailPhys.saturating_sub(12 GiB)`). Returns
+/// `Ok(None)` when skipped due to insufficient free physical RAM.
+fn read_through_with_headroom(path: &std::path::Path, max_bytes: u64) -> std::io::Result<Option<u64>> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)?;
+    let len = file.metadata()?.len();
+    if len == 0 || len > max_bytes {
+        return Ok(None);
+    }
+    let mut buf = vec![0u8; D3DSCACHE_READAHEAD_CHUNK_BYTES];
+    let mut total = 0u64;
+    loop {
+        match file.read(&mut buf)? {
+            0 => return Ok(Some(total)),
+            n => total = total.saturating_add(n as u64),
+        }
+    }
+}
+
+/// Scans this process's mapped data-file VADs (zero PTE walk) for the active
+/// `D3DSCache\<hex-bucket>\` directory mapped by Windows D3D12.
+fn find_mapped_d3dscache_bucket() -> Option<String> {
+    use windows_sys::Win32::System::ProcessStatus::K32GetMappedFileNameW;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut found: Option<String> = None;
+    let mut views = Vec::new();
+    let _ = find_stepped_matching(0, 0, &mut views, None, |base, name| {
+        if found.is_some() {
+            return false;
+        }
+        // SAFETY: queries mapped file name for our own process into `name`.
+        let n = unsafe {
+            K32GetMappedFileNameW(
+                GetCurrentProcess(),
+                base as *const _,
+                name.as_mut_ptr(),
+                name.len() as u32,
+            )
+        };
+        if n > 0 {
+            let text = String::from_utf16_lossy(&name[..n as usize]);
+            if let Some(bucket) = parse_d3dscache_bucket(&text) {
+                found = Some(bucket);
+                return true;
+            }
+        }
+        false
+    });
+    found
+}
+
+/// Spawns a detached warm-startup sequential 4 MiB read-ahead of Windows'
+/// `%LOCALAPPDATA%\D3DSCache\<app-bucket>\*_VEN_*.dxcache` into the OS page
+/// cache when `ullAvailPhys > 12 GiB` (`FN2-P0.6`, `121-cointosser`), turning
+/// hundreds of small random driver lookups during warmup & first-draws into
+/// fast page-cache hits (`LARP_DXCACHE_READAHEAD=0` disables).
+pub(crate) fn spawn_d3dscache_readahead() {
+    static SPAWNED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    if crate::host::on_wine() || !dxcache_readahead_enabled() {
+        return;
+    }
+    if SPAWNED.set(()).is_err() {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("larp-d3dscache-readahead".into())
+        .spawn(|| {
+            let Some(local) = std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from) else {
+                return;
+            };
+            // Windows maps the app's `D3DSCache\<bucket>\*.dxcache-shm` on first
+            // D3D12 shader-cache access, which may happen slightly after `listed()`
+            // launches; poll briefly before giving up cleanly.
+            let mut bucket = find_mapped_d3dscache_bucket();
+            for _ in 0..40 {
+                if bucket.is_some() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(250));
+                bucket = find_mapped_d3dscache_bucket();
+            }
+            let Some(bucket) = bucket else {
+                tracing::info!(
+                    dxcache_readahead_bytes = 0u64,
+                    "D3DSCache read-ahead skipped: no mapped D3DSCache bucket found"
+                );
+                return;
+            };
+            let Some((path, file_len)) = select_ven_dxcache_file(&local, &bucket) else {
+                tracing::info!(
+                    bucket = %bucket,
+                    dxcache_readahead_bytes = 0u64,
+                    "D3DSCache read-ahead skipped: no *_VEN_*.dxcache file in bucket"
+                );
+                return;
+            };
+            let avail = crate::host::available_physical_ram().unwrap_or(0);
+            let headroom = avail.saturating_sub(D3DSCACHE_READAHEAD_RESERVE_BYTES);
+            let t0 = Instant::now();
+            match read_through_with_headroom(&path, headroom) {
+                Ok(Some(bytes)) => {
+                    D3DSCACHE_READAHEAD_BYTES.store(bytes, Ordering::Relaxed);
+                    tracing::info!(
+                        bucket = %bucket,
+                        file = %path.file_name().and_then(|n| n.to_str()).unwrap_or(""),
+                        dxcache_readahead_bytes = bytes,
+                        dxcache_readahead_mib = bytes >> 20,
+                        avail_mib = avail >> 20,
+                        ms = t0.elapsed().as_millis() as u64,
+                        "D3DSCache sequential 4 MiB read-ahead complete (LARP_DXCACHE_READAHEAD=0 disables)"
+                    );
+                }
+                Ok(None) => {
+                    tracing::info!(
+                        bucket = %bucket,
+                        file_mib = file_len >> 20,
+                        avail_mib = avail >> 20,
+                        reserve_mib = D3DSCACHE_READAHEAD_RESERVE_BYTES >> 20,
+                        dxcache_readahead_bytes = 0u64,
+                        "D3DSCache read-ahead skipped: insufficient free physical RAM (>12 GiB reserve)"
+                    );
+                }
+                Err(e) => {
+                    tracing::info!(
+                        bucket = %bucket,
+                        error = %e,
+                        dxcache_readahead_bytes = 0u64,
+                        "D3DSCache read-ahead skipped on I/O error"
+                    );
+                }
+            }
+        });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2237,5 +2437,53 @@ mod tests {
         // W15A-0 preserved: on_low_ram is a no-op when LARP_DRIVER_CACHE_RETRIM is unset.
         assert!(!retrim_enabled());
         assert!(!on_low_ram(Some((8 * large, large))));
+    }
+
+    #[test]
+    fn d3dscache_bucket_selection_and_readahead_respect_ram_headroom() {
+        assert!(parse_dxcache_readahead(None));
+        assert!(parse_dxcache_readahead(Some("1")));
+        assert!(!parse_dxcache_readahead(Some("0")));
+        assert!(!parse_dxcache_readahead(Some("off")));
+
+        assert_eq!(
+            parse_d3dscache_bucket(
+                r"\Device\HarddiskVolume3\Users\User\AppData\Local\D3DSCache\5b2c7ac7e4c6900b\6F75_VEN_10DE.dxcache-shm"
+            )
+            .as_deref(),
+            Some("5b2c7ac7e4c6900b")
+        );
+        assert_eq!(
+            parse_d3dscache_bucket(r"\Device\HarddiskVolume3\Users\User\AppData\Local\D3DSCache\..\bad\a.dxcache"),
+            None
+        );
+        assert_eq!(
+            parse_d3dscache_bucket(r"\Device\HarddiskVolume3\Users\User\AppData\Local\NVIDIA\DXCache\1234.nvph"),
+            None
+        );
+
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!("larp-d3dscache-ra-{}-{unique}", std::process::id()));
+        let bucket_dir = base.join("D3DSCache").join("5b2c7ac7e4c6900b");
+        std::fs::create_dir_all(&bucket_dir).unwrap();
+        let other = bucket_dir.join("F4EB.dxcache");
+        let ven_wal = bucket_dir.join("6F75_VEN_10DE&DEV_2F04.dxcache-wal");
+        let ven = bucket_dir.join("6F75_VEN_10DE&DEV_2F04.dxcache");
+        std::fs::write(&other, vec![1u8; 8192]).unwrap();
+        std::fs::write(&ven_wal, vec![2u8; 16384]).unwrap();
+        assert_eq!(select_ven_dxcache_file(&base, "5b2c7ac7e4c6900b"), None);
+
+        let payload = vec![7u8; (4 << 20) + 123];
+        std::fs::write(&ven, &payload).unwrap();
+        let (picked, len) = select_ven_dxcache_file(&base, "5b2c7ac7e4c6900b").unwrap();
+        assert_eq!(picked, ven);
+        assert_eq!(len, payload.len() as u64);
+        assert_eq!(read_through_with_headroom(&picked, 5 << 20).unwrap(), Some(payload.len() as u64));
+        assert_eq!(read_through_with_headroom(&picked, 4 << 20).unwrap(), None);
+        assert!(read_through_with_headroom(&base.join("missing.dxcache"), u64::MAX).is_err());
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

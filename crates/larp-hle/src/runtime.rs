@@ -317,14 +317,97 @@ pub fn title() -> Title {
 /// timer resolution and CPU execution speed (EcoQoS) while the window is
 /// unfocused or occluded (e.g. Alt-Tabbed behind a browser during pipeline
 /// compilation) unless the process explicitly opts out. Process-wide, for the
+/// Opts this process out of Windows 11 EcoQoS execution-speed throttling and
+/// timer-resolution throttling in a single `SetProcessInformation` call so a
+/// second call cannot clobber `EXECUTION_SPEED` back to Windows default, with a
+/// Win10 fallback to `EXECUTION_SPEED` alone (`FN2-P0.6`, `121-cointosser` /
+/// `09-darner`). Respects `LARP_ECOQOS=1` to keep EcoQoS.
+///
+/// Returns `(applied_control_mask, queried_control_and_state)` for Stage 0
+/// logging and unit tests.
+pub fn disable_power_throttling() -> (u32, Option<(u32, u32)>) {
+    use std::sync::OnceLock;
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, GetProcessInformation, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+        PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION, PROCESS_POWER_THROTTLING_STATE,
+        ProcessPowerThrottling, SetProcessInformation,
+    };
+
+    static LOGGED: OnceLock<()> = OnceLock::new();
+    let keep_ecoqos = std::env::var("LARP_ECOQOS").ok().is_some_and(|v| {
+        matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
+    });
+    if keep_ecoqos {
+        LOGGED.get_or_init(|| {
+            tracing::info!(
+                power_throttling_mask = "0x0",
+                kept_ecoqos = true,
+                "process power throttling: kept default (LARP_ECOQOS=1)"
+            );
+        });
+        return (0, None);
+    }
+
+    const SPEED: u32 = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
+    const BOTH: u32 = SPEED | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION;
+    let mut applied = 0u32;
+    // Both flags MUST be passed together: each `SetProcessInformation` call
+    // replaces the full `ControlMask`, reverting any omitted bit to Windows
+    // default. Win10 rejects `IGNORE_TIMER_RESOLUTION`, so fall back to `SPEED`.
+    for mask in [BOTH, SPEED] {
+        let state = PROCESS_POWER_THROTTLING_STATE {
+            Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            ControlMask: mask,
+            StateMask: 0,
+        };
+        // SAFETY: plain process setting; `state` outlives the call.
+        let ok = unsafe {
+            SetProcessInformation(
+                GetCurrentProcess(),
+                ProcessPowerThrottling,
+                (&raw const state).cast(),
+                size_of_val(&state) as u32,
+            )
+        };
+        if ok != 0 {
+            applied = mask;
+            break;
+        }
+    }
+
+    let mut queried = PROCESS_POWER_THROTTLING_STATE {
+        Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: 0,
+        StateMask: 0,
+    };
+    // SAFETY: queries this process's power throttling state into a sized buffer.
+    let got = unsafe {
+        GetProcessInformation(
+            GetCurrentProcess(),
+            ProcessPowerThrottling,
+            (&raw mut queried).cast(),
+            size_of_val(&queried) as u32,
+        )
+    };
+    let readback = (got != 0).then_some((queried.ControlMask, queried.StateMask));
+    LOGGED.get_or_init(|| {
+        tracing::info!(
+            power_throttling_mask = format_args!("{applied:#x}"),
+            queried_control = format_args!("{:#x}", readback.map_or(0, |r| r.0)),
+            queried_state = format_args!("{:#x}", readback.map_or(0, |r| r.1)),
+            queried_ok = readback.is_some(),
+            "process power throttling: EcoQoS disabled (LARP_ECOQOS=1 keeps EcoQoS)"
+        );
+    });
+    (applied, readback)
+}
+
 /// whole run.
 pub fn use_console_timers() {
     use windows_sys::Win32::Media::timeBeginPeriod;
     use windows_sys::Win32::System::Threading::{
-        ABOVE_NORMAL_PRIORITY_CLASS, GetCurrentProcess, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-        PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
-        PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION, PROCESS_POWER_THROTTLING_STATE,
-        ProcessPowerThrottling, SetPriorityClass, SetProcessInformation,
+        ABOVE_NORMAL_PRIORITY_CLASS, GetCurrentProcess, SetPriorityClass,
     };
     // Raise process priority to ABOVE_NORMAL so background desktop apps cannot
     // preempt frame-pacing / recording threads (`LARP_PROCESS_PRIORITY=normal|0` opts out).
@@ -337,27 +420,7 @@ pub fn use_console_timers() {
             SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS);
         }
     }
-    // Call separately so Windows 10 (which does not know IGNORE_TIMER_RESOLUTION)
-    // still applies the EXECUTION_SPEED opt-out cleanly.
-    for flag in [
-        PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
-        PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
-    ] {
-        let keep = PROCESS_POWER_THROTTLING_STATE {
-            Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-            ControlMask: flag,
-            StateMask: 0,
-        };
-        // SAFETY: plain process settings; `keep` outlives the call.
-        unsafe {
-            SetProcessInformation(
-                GetCurrentProcess(),
-                ProcessPowerThrottling,
-                (&raw const keep).cast(),
-                size_of_val(&keep) as u32,
-            );
-        }
-    }
+    let _ = disable_power_throttling();
     // SAFETY: process-wide timer resolution request (Wave B.1 / Wall V2-6: request
     // 0.5 ms `NtSetTimerResolution(5000)` alongside `timeBeginPeriod(1)` so hot RAGE
     // `Sleep(1)` polling loops don't overshoot to 1.5–1.8 ms).
@@ -438,6 +501,25 @@ mod title_manifest_tests {
         for mb in [17_592_186_044_415_u64, 17_592_186_044_416, 17_592_186_044_417, u64::MAX] {
             let xml = format!("<Game><PersistentLocalStorage><SizeMB>{mb}</SizeMB></PersistentLocalStorage></Game>");
             assert_eq!(Title::from_manifest(&xml).storage_bytes, MAX_ALIGNED);
+        }
+    }
+
+    #[test]
+    fn power_throttling_disables_execution_speed_without_self_clobber() {
+        use windows_sys::Win32::System::Threading::PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
+        if std::env::var("LARP_ECOQOS").ok().is_some_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
+        }) {
+            return;
+        }
+        let (applied, readback) = disable_power_throttling();
+        if let Some((control, state)) = readback {
+            assert_ne!(
+                control & PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+                0,
+                "EXECUTION_SPEED was clobbered back to Windows default (applied={applied:#x}, control={control:#x}, state={state:#x})"
+            );
+            assert_eq!(state, 0, "process must not be EcoQoS-throttled");
         }
     }
 }

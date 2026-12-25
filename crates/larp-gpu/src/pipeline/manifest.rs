@@ -611,6 +611,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_REFLECTION_RATES",
     "LARP_FG_NOTICE",
     "LARP_DXCACHE_WARM",
+    "LARP_DXCACHE_READAHEAD",
     // Cycle 7 & BuildWatch Wave 10 zero-cache runtime-only env vars
     "LARP_FAST_BUF_MIRROR",
     "LARP_STAGE_CACHE_WAYS",
@@ -1212,6 +1213,19 @@ pub(crate) fn expected(key: &str, scope: [u8; 16]) -> Option<String> {
     let key = hex16(key)?;
     let &(stored_scope, name) = state_read(loaded).entries.get(&key)?;
     (stored_scope == scope).then(|| to_hex(&name))
+}
+
+/// Fast O(1) presence test in the active-fingerprint warm manifest (used by
+/// `precompile::ScopeHold::compiled` to avoid decoding `GraphicsState` for
+/// records not present in the current build's manifest).
+pub(crate) fn contains_key(key: &str) -> bool {
+    let Some(loaded) = MANIFEST.get() else {
+        return false;
+    };
+    let Some(key) = hex16(key) else {
+        return false;
+    };
+    state_read(loaded).entries.contains_key(&key)
 }
 
 /// Returns sorted, deduplicated 16-byte on-disk blob keys recorded in the loaded

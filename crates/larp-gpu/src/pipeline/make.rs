@@ -2073,13 +2073,15 @@ fn ready_slow(p: &Arc<Pending>) -> Option<&HostPipeline> {
             ) {
                 WarmUnseenAction::AsyncGeometry => {
                     let budget = unseen_budget.unwrap();
-                    start(p, REQUESTED);
-                    // Warm gameplay past world entry: if a cached PSO blob already exists
-                    // on disk, spend at most a brief micro-wait (<= 2 ms) so fast blob
-                    // loads draw on the very first frame with zero pop-in; slow/uncached
-                    // compiles return asynchronously without stalling the recording thread.
-                    if has_blob(p) {
+                    let blob = has_blob(p);
+                    if blob {
+                        // Cached-blob live draws jump ahead of speculative
+                        // siblings/compiles onto the urgent-blob lane so the
+                        // 2 ms micro-wait lands cleanly without pop-in.
+                        start_urgent(p);
                         wait_budgeted(p, frame, budget.min(Duration::from_millis(2)));
+                    } else {
+                        start(p, REQUESTED);
                     }
                 }
                 WarmUnseenAction::BoundedDepthNoWrite => {
@@ -4123,17 +4125,20 @@ fn preload_cache_begin() {
         return;
     }
     // SAFETY: live device, documented implicit cache kind and disable flag.
+    // Disable ONLY `IMPLICIT_DRIVER_MANAGED` (`NVIDIA\DXCache`, which bloats RAM
+    // and stalls on cold map) — NEVER `IMPLICIT_D3D_CACHE_FOR_DRIVER` (Windows
+    // `D3DSCache`, which holds the final GPU ISA; `FN2-P0.6` / `121-cointosser`).
     match unsafe {
         device.ShaderCacheControl(
-            D3D12_SHADER_CACHE_KIND_FLAG_IMPLICIT_D3D_CACHE_FOR_DRIVER,
+            D3D12_SHADER_CACHE_KIND_FLAG_IMPLICIT_DRIVER_MANAGED,
             D3D12_SHADER_CACHE_CONTROL_FLAG_DISABLE,
         )
     } {
         Ok(()) => {
             *slot = Some(device);
-            tracing::info!("implicit D3D shader cache disabled during pipeline warmup (LARP_PRELOAD_D3D_CACHE_OFF=1)");
+            tracing::info!("implicit driver-managed shader cache disabled during pipeline warmup (LARP_PRELOAD_D3D_CACHE_OFF=1, keeping Windows D3DSCache enabled)");
         }
-        Err(e) => tracing::warn!(error = %e, "implicit D3D shader cache unchanged"),
+        Err(e) => tracing::warn!(error = %e, "implicit driver-managed shader cache unchanged"),
     }
 }
 
@@ -4144,15 +4149,15 @@ fn preload_cache_end() {
         // SAFETY: restore only the cache this device successfully disabled.
         match unsafe {
             device.ShaderCacheControl(
-                D3D12_SHADER_CACHE_KIND_FLAG_IMPLICIT_D3D_CACHE_FOR_DRIVER,
+                D3D12_SHADER_CACHE_KIND_FLAG_IMPLICIT_DRIVER_MANAGED,
                 D3D12_SHADER_CACHE_CONTROL_FLAG_ENABLE,
             )
         } {
             Ok(()) => {
                 *slot = None;
-                tracing::info!("implicit D3D shader cache restored");
+                tracing::info!("implicit driver-managed shader cache restored");
             }
-            Err(e) => tracing::warn!(error = %e, "could not restore implicit D3D shader cache"),
+            Err(e) => tracing::warn!(error = %e, "could not restore implicit driver-managed shader cache"),
         }
     }
 }
@@ -4627,6 +4632,9 @@ fn listed() {
             active.extend(super::created::dispatched());
             active.extend(with_variant.iter().cloned());
             super::blobs::spawn_premap_manifest_shards(active);
+        }
+        if has_cache {
+            crate::drivercache::spawn_d3dscache_readahead();
         }
         let used_raw: crate::host::FastSet<[u8; 16]> = used_exact
             .iter()

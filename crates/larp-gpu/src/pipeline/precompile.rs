@@ -702,6 +702,15 @@ const REWARM_TAIL_BUDGET: std::time::Duration = std::time::Duration::from_secs(1
 /// precompile so NVIDIA's LRU driver cache (`D3DSCache`) holds the active playing
 /// set rather than the ~86k trailing unused permutations (`ReVIctory ca7681d`).
 pub fn rewarm_used(threads: usize) -> Result<RewarmSummary, String> {
+    rewarm_used_with_progress(threads, |_, _| {})
+}
+
+/// Like [`rewarm_used`], invoking `on_progress(done, total)` periodically so
+/// CLI/Launcher UIs do not appear stalled during the bounded NVIDIA tail pass.
+pub fn rewarm_used_with_progress(
+    threads: usize,
+    on_progress: impl Fn(usize, usize) + Sync,
+) -> Result<RewarmSummary, String> {
     let host = crate::host::host().ok_or("no D3D12 host device")?;
     if host.adapter_vendor() != Some(0x10DE) {
         return Ok(RewarmSummary { skipped_non_nvidia: true, ..Default::default() });
@@ -728,11 +737,13 @@ pub fn rewarm_used(threads: usize) -> Result<RewarmSummary, String> {
     drop(pipe_idx);
     drop(pipe_cat);
     let next = AtomicUsize::new(0);
+    let done = AtomicUsize::new(0);
     let loaded = AtomicUsize::new(0);
     let compiled = AtomicUsize::new(0);
     let missing = AtomicUsize::new(0);
     let deadline = started + REWARM_TAIL_BUDGET;
     let total = plan.records.len();
+    on_progress(0, total);
     std::thread::scope(|s| {
         for _ in 0..threads.clamp(1, total.max(1)) {
             s.spawn(|| {
@@ -764,10 +775,18 @@ pub fn rewarm_used(threads: usize) -> Result<RewarmSummary, String> {
                     } else {
                         compiled.fetch_add(1, Ordering::Relaxed);
                     }
+                    let finished = done.fetch_add(1, Ordering::Relaxed) + 1;
+                    if finished == total || finished.is_multiple_of(64) {
+                        on_progress(finished, total);
+                    }
                 }
             });
         }
     });
+    let final_done = done.into_inner();
+    if final_done < total {
+        on_progress(final_done, total);
+    }
     Ok(RewarmSummary {
         selected: total,
         loaded: loaded.into_inner(),
@@ -810,21 +829,71 @@ impl ScopeHold {
     }
 
     /// Which of `plan`'s records already have a valid precompile marker whose
-    /// referenced blobs exist on disk (or a faulty-skip marker).
+    /// referenced blobs exist on disk (or a faulty-skip marker), falling back
+    /// to the active-fingerprint `warm-manifest-v2` + `LibShardVault` so PSOs
+    /// already compiled during normal gameplay are recognized without needless
+    /// recompilation.
     pub fn compiled(&self, plan: &Plan) -> Result<Vec<bool>, String> {
         crate::host::host().ok_or("no D3D12 host device")?;
+        let quads = created::quads();
         let records: Vec<(&str, [u8; 32])> = plan
             .records
             .iter()
             .map(|r| (r.key.as_str(), r.inputs))
             .collect();
-        Ok(compiled_in(
+        let mut done = compiled_in(
             &self.store,
             &identity(),
-            &created::quads(),
+            &quads,
             &records,
             super::blobs::has_blob_on_disk,
-        ))
+        );
+        super::manifest::load();
+        let any_manifest_candidates = done
+            .iter()
+            .enumerate()
+            .any(|(i, &hit)| !hit && super::manifest::contains_key(&plan.records[i].key));
+        if any_manifest_candidates {
+            let pipe_cat = created::pipeline_catalog();
+            let pipe_idx = created::open_pipeline_index(&pipe_cat);
+            for (i, hit) in done.iter_mut().enumerate() {
+                if *hit {
+                    continue;
+                }
+                let rec = &plan.records[i];
+                if !super::manifest::contains_key(&rec.key) {
+                    continue;
+                }
+                let Some(shaders) = plan.resolved.get(i) else {
+                    continue;
+                };
+                let gfx = pipe_idx
+                    .entries
+                    .get(rec.ordinal as usize)
+                    .and_then(|e| created::prepare_at(pipe_cat.bytes(), e))
+                    .and_then(|p| p.graphics());
+                let scope = super::make::entry_scope_for(shaders, gfx.as_deref(), false);
+                let base_ok = super::manifest::expected(&rec.key, scope)
+                    .is_some_and(|blob| super::blobs::has_blob_on_disk(&blob));
+                if !base_ok {
+                    continue;
+                }
+                let quad_ok = if quads.contains(&rec.key) && gfx.is_some() {
+                    super::manifest::parse_key16(&rec.key).is_some_and(|raw| {
+                        let q_key = hex16_string(&super::make::quad_key_bytes(raw));
+                        let q_scope = super::make::entry_scope_for(shaders, gfx.as_deref(), true);
+                        super::manifest::expected(&q_key, q_scope)
+                            .is_some_and(|blob| super::blobs::has_blob_on_disk(&blob))
+                    })
+                } else {
+                    true
+                };
+                if quad_ok {
+                    *hit = true;
+                }
+            }
+        }
+        Ok(done)
     }
 
     /// Releases the hold and merges all finished worker marker shards beside it.

@@ -17,8 +17,12 @@ use std::sync::{Mutex, OnceLock};
 use windows::Win32::Foundation::{E_FAIL, E_INVALIDARG};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE, D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT, D3D12_HEAP_DESC,
-    D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_CUSTOM, D3D12_MEMORY_POOL_L0,
-    ID3D12Device, ID3D12Heap,
+    D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS, D3D12_HEAP_FLAG_CREATE_NOT_ZEROED, D3D12_HEAP_FLAGS,
+    D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_CUSTOM, D3D12_MEMORY_POOL_L0, ID3D12Device, ID3D12Heap,
+};
+use windows::Win32::Graphics::Dxgi::{
+    CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, DXGI_MEMORY_SEGMENT_GROUP_LOCAL,
+    DXGI_QUERY_VIDEO_MEMORY_INFO, IDXGIAdapter3, IDXGIFactory4,
 };
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
 use windows::core::{GUID, Interface, PCSTR, w};
@@ -83,8 +87,15 @@ type QueryCvvFn = unsafe extern "C" fn(*mut c_void, *mut u64, *mut u64) -> i32;
 type CreateHeap2Fn =
     unsafe extern "C" fn(*mut c_void, *const D3D12_HEAP_DESC, *const NvHeapParams, *const GUID, *mut *mut c_void) -> i32;
 
+/// Trial heap size used when `NvAPI_D3D12_QueryCpuVisibleVidmem` is unsupported
+/// (e.g., Win10 22H2 + RTX 5060 Ti driver 621.47, `FN2-P0.6` / `121-cointosser`).
+/// Exceeds `MIN_EXPANDED_BAR_BYTES` (`256 MiB`) so a successful local-VRAM
+/// placement empirically proves expanded BAR1 / ReBAR support.
+const CVV_TRIAL_HEAP_BYTES: u64 = 512 << 20;
+const CVV_TRIAL_MIN_LOCAL_DELTA: u64 = CVV_TRIAL_HEAP_BYTES / 2;
+
 struct NvApi {
-    query_cvv: QueryCvvFn,
+    query_cvv: Option<QueryCvvFn>,
     create_heap2: CreateHeap2Fn,
 }
 
@@ -94,6 +105,13 @@ fn parse_env_bool(value: &str) -> Option<bool> {
         "0" | "off" | "false" | "no" => Some(false),
         _ => None,
     }
+}
+
+fn cvv_explicitly_disabled() -> bool {
+    std::env::var("LARP_CVV")
+        .ok()
+        .and_then(|v| parse_env_bool(&v))
+        == Some(false)
 }
 
 fn cvv_asked() -> bool {
@@ -106,7 +124,8 @@ fn cvv_asked() -> bool {
 }
 
 /// Dynamically load `nvapi64.dll` from `System32`, initialise NVAPI once, and resolve the CVV
-/// entry points. The module handle is intentionally kept loaded for the lifetime of the process.
+/// entry points. `NvAPI_D3D12_QueryCpuVisibleVidmem` is optional (`FN2-P0.6`): when absent or
+/// unsupported (Win10 22H2 + newer drivers), [`probe_cvv_trial`] verifies `CreateHeap2` directly.
 fn api() -> Option<&'static NvApi> {
     static API: OnceLock<Option<NvApi>> = OnceLock::new();
     API.get_or_init(|| {
@@ -121,8 +140,8 @@ fn api() -> Option<&'static NvApi> {
             let init_raw = qi(ID_INITIALIZE);
             let query_raw = qi(ID_QUERY_CPU_VISIBLE_VIDMEM);
             let heap2_raw = qi(ID_CREATE_HEAP2);
-            if init_raw.is_null() || query_raw.is_null() || heap2_raw.is_null() {
-                tracing::warn!("nvapi64.dll is missing required CVV entry points");
+            if init_raw.is_null() || heap2_raw.is_null() {
+                tracing::warn!("nvapi64.dll is missing required CreateHeap2 entry point");
                 return None;
             }
             let init = std::mem::transmute::<*mut c_void, InitializeFn>(init_raw);
@@ -132,7 +151,8 @@ fn api() -> Option<&'static NvApi> {
                 return None;
             }
             Some(NvApi {
-                query_cvv: std::mem::transmute::<*mut c_void, QueryCvvFn>(query_raw),
+                query_cvv: (!query_raw.is_null())
+                    .then(|| std::mem::transmute::<*mut c_void, QueryCvvFn>(query_raw)),
                 create_heap2: std::mem::transmute::<*mut c_void, CreateHeap2Fn>(heap2_raw),
             })
         }
@@ -151,36 +171,104 @@ pub(crate) fn has_expanded_bar(total: u64) -> bool {
     total > MIN_EXPANDED_BAR_BYTES
 }
 
-/// Total bytes of NVAPI CPU-visible video memory reported for `device`, cached once per process.
-/// Opt-in via F10 (`nvapi_cvv = on`) or `LARP_CVV=1`.
+fn trial_delta_proves_local_vram(before: u64, after: u64) -> bool {
+    after >= before.saturating_add(CVV_TRIAL_MIN_LOCAL_DELTA)
+}
+
+fn query_local_vram_usage(device: &ID3D12Device) -> Option<u64> {
+    // SAFETY: plain DXGI adapter query for the device's adapter LUID.
+    unsafe {
+        let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
+        let adapter: IDXGIAdapter3 = factory.EnumAdapterByLuid(device.GetAdapterLuid()).ok()?;
+        let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+        adapter
+            .QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut info)
+            .ok()?;
+        Some(info.CurrentUsage)
+    }
+}
+
+/// Empirically probes whether `NvAPI_D3D12_CreateHeap2` places a `512 MiB`
+/// `CREATE_NOT_ZEROED` heap in local GPU VRAM (`FN2-P0.6`, `121-cointosser`),
+/// immediately dropping the trial heap before returning.
+fn probe_cvv_trial(device: &ID3D12Device) -> bool {
+    let Some(before) = query_local_vram_usage(device) else {
+        return false;
+    };
+    let Ok(trial_heap) = create_cpu_visible_heap_with_flags(
+        device,
+        CVV_TRIAL_HEAP_BYTES,
+        D3D12_HEAP_FLAG_CREATE_NOT_ZEROED,
+    ) else {
+        return false;
+    };
+    let after = query_local_vram_usage(device);
+    drop(trial_heap);
+    let ok = after.is_some_and(|now| trial_delta_proves_local_vram(before, now));
+    tracing::info!(
+        nvapi_cvv_trial_ok = ok,
+        trial_mib = CVV_TRIAL_HEAP_BYTES >> 20,
+        local_before_mib = before >> 20,
+        local_after_mib = after.unwrap_or(0) >> 20,
+        "NVAPI CreateHeap2 empirical 512 MiB local-VRAM trial probe"
+    );
+    ok
+}
+
+/// Total bytes of NVAPI CPU-visible video memory reported or empirically probed
+/// for `device`, cached once per process.
+///
+/// Called only on discrete NVIDIA cards when D3D12 `GPUUploadHeapSupported` is
+/// false (e.g., Win10 22H2 / pre-24H2 or Turing), unless explicitly disabled
+/// via `LARP_CVV=0`. Tries `NvAPI_D3D12_QueryCpuVisibleVidmem` first; if
+/// unavailable or `NVAPI_NOT_SUPPORTED`, falls back to [`probe_cvv_trial`]
+/// (`FN2-P0.6`, `121-cointosser`).
 pub(crate) fn cpu_visible_vidmem(device: &ID3D12Device) -> Option<u64> {
     static TOTAL: OnceLock<Option<u64>> = OnceLock::new();
     *TOTAL.get_or_init(|| {
-        if !cvv_asked() {
+        if cvv_explicitly_disabled() {
             return None;
         }
         let api = api()?;
-        let mut total = 0u64;
-        let mut free = 0u64;
-        // SAFETY: `device.as_raw()` is a live `ID3D12Device` pointer and `total`/`free` are valid
-        // writable out-parameters matching `NvAPI_D3D12_QueryCpuVisibleVidmem`.
-        let status = unsafe { (api.query_cvv)(device.as_raw(), &raw mut total, &raw mut free) };
-        if status != 0 || total == 0 {
-            tracing::warn!(status, total, "NvAPI_D3D12_QueryCpuVisibleVidmem unavailable");
-            return None;
+        if let Some(query_cvv) = api.query_cvv {
+            let mut total = 0u64;
+            let mut free = 0u64;
+            // SAFETY: `device.as_raw()` is a live `ID3D12Device` pointer and `total`/`free` are
+            // valid writable out-parameters matching `NvAPI_D3D12_QueryCpuVisibleVidmem`.
+            let status = unsafe { query_cvv(device.as_raw(), &raw mut total, &raw mut free) };
+            if status == 0 && total > 0 {
+                tracing::info!(
+                    total_mib = total >> 20,
+                    free_mib = free >> 20,
+                    "NVAPI CPU-visible vidmem"
+                );
+                return Some(total);
+            }
+            tracing::info!(
+                status,
+                total,
+                asked = cvv_asked(),
+                "NvAPI_D3D12_QueryCpuVisibleVidmem unavailable; running 512 MiB CreateHeap2 trial probe"
+            );
         }
-        tracing::info!(
-            total_mib = total >> 20,
-            free_mib = free >> 20,
-            "NVAPI CPU-visible vidmem"
-        );
-        Some(total)
+        if probe_cvv_trial(device) {
+            return Some(CVV_TRIAL_HEAP_BYTES);
+        }
+        None
     })
 }
 
 /// Create a CPU-visible VRAM heap via `NvAPI_D3D12_CreateHeap2` (`CUSTOM` + `WRITE_COMBINE` + `L0`,
 /// which honours `NV_D3D12_HEAP_FLAG_CPUVISIBLE_VIDMEM` while permitting UAV + `COMMON`).
 pub(crate) fn create_cpu_visible_heap(device: &ID3D12Device, size: u64) -> windows::core::Result<ID3D12Heap> {
+    create_cpu_visible_heap_with_flags(device, size, D3D12_HEAP_FLAGS(0))
+}
+
+fn create_cpu_visible_heap_with_flags(
+    device: &ID3D12Device,
+    size: u64,
+    extra_flags: D3D12_HEAP_FLAGS,
+) -> windows::core::Result<ID3D12Heap> {
     let api = api().ok_or_else(|| windows::core::Error::from(E_FAIL))?;
     let bytes = heap_size_bytes(size).ok_or_else(|| windows::core::Error::from(E_INVALIDARG))?;
     let desc = D3D12_HEAP_DESC {
@@ -192,7 +280,7 @@ pub(crate) fn create_cpu_visible_heap(device: &ID3D12Device, size: u64) -> windo
             ..Default::default()
         },
         Alignment: u64::from(D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT),
-        Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+        Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS | extra_flags,
     };
     let params = NvHeapParams {
         version: NV_HEAP_PARAMS_VER1,
@@ -249,5 +337,13 @@ mod tests {
         assert_eq!(parse_env_bool("0"), Some(false));
         assert_eq!(parse_env_bool("off"), Some(false));
         assert_eq!(parse_env_bool(""), None);
+    }
+
+    #[test]
+    fn trial_probe_delta_requires_half_trial_heap_in_local_vram() {
+        assert!(has_expanded_bar(CVV_TRIAL_HEAP_BYTES));
+        assert!(!trial_delta_proves_local_vram(1 << 30, (1 << 30) + (256 << 20) - 1));
+        assert!(trial_delta_proves_local_vram(1 << 30, (1 << 30) + (256 << 20)));
+        assert!(trial_delta_proves_local_vram(1 << 30, (1 << 30) + (512 << 20)));
     }
 }
