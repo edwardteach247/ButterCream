@@ -36,7 +36,6 @@ use std::time::SystemTime;
 /// night haze. Compiled into pure-compute `cs_6_6` `.compute.miss.dxil` variants
 /// with zero DXR 1.1 / `RaytracingAccelerationStructure` bindings.
 const RT_MISS_STUB_HASHES: &[&str] = &[
-    "0873f80dd84a3c5c",
     "17829ac71aab4e8d",
     "32ed072b9f845048",
     "3592426e3e9142d8",
@@ -47,7 +46,6 @@ const RT_MISS_STUB_HASHES: &[&str] = &[
     "caf96a3229145fa6",
     "e8c962358d862e3f",
     "f22a76fcb967ee59",
-    "f607780aa8e502d0",
 ];
 
 const RT_MISS_QUERY_STUB: &str = r#"// Auto-generated pure-compute clean-miss stub (GH #47, zero DXR 1.1 / RTAS bindings).

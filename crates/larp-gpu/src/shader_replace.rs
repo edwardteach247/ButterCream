@@ -649,16 +649,13 @@ const AMD_EXCLUDED: &[&str] = &[
 /// + `shader_ab` parity verification.
 const BVH_LIFT_PILOT_HASHES: &[&str] = &[
     // Unlisted root RT compute replacements (no `positions`, no `heap_structures`).
-    "0f9382de73901605",
     "43ce3255529b200a",
     "47c46db387f30d7e",
     // Dual-covered `sites::table` / `AMD_EXCLUDED` RT compute replacements (no `positions`, no `heap_structures`).
-    "0873f80dd84a3c5c",
     "32ed072b9f845048",
     "3592426e3e9142d8",
     "36f04a4ed0ad1d9b",
     "f22a76fcb967ee59",
-    "f607780aa8e502d0",
 ];
 
 fn bvh_lift_pilot_enabled_for(val: Option<&str>) -> bool {
@@ -4021,7 +4018,6 @@ const BYTES_IN_HEAP_SAFE_REPLACEMENTS: &[u64] = &[
     // Hand-written high-draw-count pixel / mesh / vertex replacements:
     0x2d0c_ace6_5bc0_5bb2, // hair pixel
     0x456f_02b5_2910_aabc, // DoF bokeh pixel
-    0x6318_f669_e4f1_7d65, // pixel
     0x64ea_0f34_28db_6a24, // prop/foliage g-buffer pixel (prop_foliage_gbuffer.hlsli)
     0x6539_386a_badf_88c7, // prop/foliage g-buffer pixel (prop_foliage_gbuffer.hlsli)
     0x89a6_2261_7919_c92a, // foliage mesh (foliage_mesh_common.hlsli)
@@ -4029,15 +4025,12 @@ const BYTES_IN_HEAP_SAFE_REPLACEMENTS: &[u64] = &[
     0xe732_a8b4_bea4_c0dd, // DoF vertex
     // Verified compute replacements (`bc_table_abi.hlsli` + hand-written `open_raw`):
     0x2620_6188_6907_2a85, // extended local-shadow tile classifier (W9B-5)
-    0x27ed_a70a_9b51_b1b7, // DDGI probe octahedral filter
     0x2809_db6c_31de_483d, // wave-coalesced atomic compute
-    0x488b_12f5_81b3_7bfc, // disocclusion depth dilation
     0x4e0a_71f8_c27a_9b74, // CS_WavePerSplineConstraint_32 (groupshared H2 hair fix, pinned variant)
     0x5772_4872_8544_d74b, // volumetric fog upsample A (volumetric_fog_upsample.hlsli, W9B-4)
     0x5da8_3868_971a_cee9, // CS_WavePerSplineConstraint_32 (groupshared H2 hair fix)
     0x7188_3e40_620a_567a, // RT reflections temporal reprojection (W9B-4)
     // 0x8dd8_d739_047f_e557 retired: corrupted RT shader bins (water glints & dim reflections); native Rule::ConsoleBranches is clean
-    0xa25e_d0e3_d4d5_21ba, // compute
     0xb8f3_f797_9d6b_bc50, // CS_WriteRasterClassificationResults (W9B-3)
     0xc06a_a621_12ff_ba4c, // ptfx_CS_lightAtlas_Trail (bc_table_abi.hlsli, native Wave64 tile64)
     0xc9da_71da_40af_2e28, // ptfx_CS_PreRenderSprite (wave-agnostic, 0 barriers, 16 skips restored)
