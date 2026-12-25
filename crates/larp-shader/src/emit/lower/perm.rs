@@ -354,5 +354,20 @@ mod tests {
         let before_dup = m.inst_count();
         let _ = emit_indexed_read(&mut m, c, raw_m0, vec![r0, r0]);
         assert_eq!(m.inst_count() - before_dup, 2);
+
+        // Unpopulated placeholder phi M0 (as during `Lower` before `fill_phis`) must NOT fold
+        // to `r0`: it must keep the full select tree and trailing span guard like `raw_m0`.
+        let phi_m0 = m.phi(c, i32t);
+        let before_phi = m.inst_count();
+        let phi_res = emit_indexed_read(&mut m, c, phi_m0, vec![r0, r1, r2, r3]);
+        let delta_phi = m.inst_count() - before_phi;
+        assert_ne!(phi_res, r0);
+        assert_eq!(delta_phi, delta_u, "empty-phi M0 must emit full select tree + guard");
+
+        // A masked placeholder phi still folds to the mask's upper bound.
+        let phi_masked = m.bin(c, Bin::And, phi_m0, k1);
+        let before_pm = m.inst_count();
+        let _ = emit_indexed_read(&mut m, c, phi_masked, vec![r0, r1, r2, r3]);
+        assert_eq!(m.inst_count() - before_pm, delta_b);
     }
 }
