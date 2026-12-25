@@ -13779,6 +13779,35 @@ mod slab {
     use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
     pub(super) const SLAB_BYTES: u64 = 8 << 20;
+    const SLAB_BYTES_ULTRA_LOW: u64 = 4 << 20;
+
+    fn slab_bytes_for(ultra_low: bool, env: Option<&str>) -> u64 {
+        let on = match env.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+            Some("1" | "on" | "true" | "yes") => true,
+            Some("0" | "off" | "false" | "no") => false,
+            _ => ultra_low,
+        };
+        if on { SLAB_BYTES_ULTRA_LOW } else { SLAB_BYTES }
+    }
+
+    fn slab_bytes() -> u64 {
+        static BYTES: OnceLock<u64> = OnceLock::new();
+        *BYTES.get_or_init(|| {
+            let env = std::env::var("LARP_SHADOW_SLAB_4MB").ok();
+            let ultra = crate::cardmem::cached_figures()
+                .or_else(crate::cardmem::figures)
+                .is_some_and(|f| crate::texheap::is_ultra_low_vram_budget(f.budget));
+            let bytes = slab_bytes_for(ultra, env.as_deref());
+            if bytes != SLAB_BYTES {
+                tracing::info!(
+                    slab_mb = bytes >> 20,
+                    ultra_low_vram = ultra,
+                    "shadow slabs: using 4 MiB slabs (LARP_SHADOW_SLAB_4MB=0 restores 8 MiB)"
+                );
+            }
+            bytes
+        })
+    }
     /// `3 * 512 = 1536`: divisible by 1, 2, 4, 8, 12 (`R32G32B32`), 16 (`raw_window`),
     /// 256 (CBV), and 512 (`D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT`).
     pub(super) const ALIGN: u64 = 1536;
@@ -13851,7 +13880,8 @@ mod slab {
         buffer: ID3D12Resource,
         data: *mut u8,
         gpu: u64,
-        /// Bump frontier of guaranteed-zeroed virgin memory `[virgin, SLAB_BYTES)`.
+        cap: u64,
+        /// Bump frontier of guaranteed-zeroed virgin memory `[virgin, cap)`.
         virgin: u64,
         /// Coalesced freed intervals `(base -> len)` returned after GPU retirement.
         free: BTreeMap<u64, u64>,
@@ -13862,11 +13892,11 @@ mod slab {
 
     impl Slab {
         fn is_empty(&self) -> bool {
-            self.free_bytes + (SLAB_BYTES - self.virgin) == SLAB_BYTES
+            self.free_bytes + (self.cap - self.virgin) == self.cap
         }
 
         fn alloc_virgin(&mut self, slot: u64) -> Option<u64> {
-            if self.virgin + slot <= SLAB_BYTES {
+            if self.virgin + slot <= self.cap {
                 let base = self.virgin;
                 self.virgin += slot;
                 Some(base)
@@ -13996,8 +14026,9 @@ mod slab {
             }
         }
         let host = crate::host::host()?;
-        let buffer = host.uav_buffer(crate::hostmem::Pool::Copies, SLAB_BYTES)?;
-        crate::host::name(&buffer, || "shadow small-buffer slab (4 MiB)".into());
+        let cap = slab_bytes();
+        let buffer = host.uav_buffer(crate::hostmem::Pool::Copies, cap)?;
+        crate::host::name(&buffer, || format!("shadow small-buffer slab ({} MiB)", cap >> 20));
         // SAFETY: live D3D12 buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
         let mut pool = SLABS.lock().unwrap_or_else(|e| e.into_inner());
@@ -14007,6 +14038,7 @@ mod slab {
                     buffer: buffer.clone(),
                     data: std::ptr::null_mut(),
                     gpu,
+                    cap,
                     virgin: slot,
                     free: BTreeMap::new(),
                     free_bytes: 0,
@@ -14019,6 +14051,7 @@ mod slab {
                     buffer: buffer.clone(),
                     data: std::ptr::null_mut(),
                     gpu,
+                    cap,
                     virgin: slot,
                     free: BTreeMap::new(),
                     free_bytes: 0,
@@ -14051,8 +14084,9 @@ mod slab {
             }
         }
         let host = crate::host::host()?;
-        let (buffer, data) = host.uav_buffer_direct(crate::hostmem::Pool::Copies, SLAB_BYTES)?;
-        crate::host::name(&buffer, || "shadow direct GPU_UPLOAD slab (4 MiB)".into());
+        let cap = slab_bytes();
+        let (buffer, data) = host.uav_buffer_direct(crate::hostmem::Pool::Copies, cap)?;
+        crate::host::name(&buffer, || format!("shadow direct GPU_UPLOAD slab ({} MiB)", cap >> 20));
         // SAFETY: live D3D12 buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
         let mut pool = DIRECT_SLABS.lock().unwrap_or_else(|e| e.into_inner());
@@ -14062,6 +14096,7 @@ mod slab {
                     buffer: buffer.clone(),
                     data,
                     gpu,
+                    cap,
                     virgin: slot,
                     free: BTreeMap::new(),
                     free_bytes: 0,
@@ -14074,6 +14109,7 @@ mod slab {
                     buffer: buffer.clone(),
                     data,
                     gpu,
+                    cap,
                     virgin: slot,
                     free: BTreeMap::new(),
                     free_bytes: 0,
@@ -14130,6 +14166,11 @@ mod slab {
             assert_eq!(MAX_LEN % ALIGN, 0);
             assert_eq!(SMALL_UPLOAD_MAX_LEN % ALIGN, 0);
             assert_eq!(SLAB_BYTES % 65536, 0);
+            assert_eq!(SLAB_BYTES_ULTRA_LOW % 65536, 0);
+            assert_eq!(slab_bytes_for(true, None), SLAB_BYTES_ULTRA_LOW);
+            assert_eq!(slab_bytes_for(false, None), SLAB_BYTES);
+            assert_eq!(slab_bytes_for(true, Some("0")), SLAB_BYTES);
+            assert_eq!(slab_bytes_for(false, Some("1")), SLAB_BYTES_ULTRA_LOW);
         }
 
         #[test]
