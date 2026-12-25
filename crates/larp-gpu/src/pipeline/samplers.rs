@@ -17,12 +17,16 @@
 //! what it holds, and pipelines without static samplers, AMD, Intel and Wine
 //! are as before.
 
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use larp_shader::emit::StaticSampler;
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1, IDXGIFactory4};
+use windows::core::Interface;
 
 /// Filter, the three address modes, LOD bias (bits), anisotropy, comparison,
 /// border, least and greatest LOD (bits).
@@ -437,6 +441,488 @@ fn root_with(device: &ID3D12Device, w: &Words) -> windows::core::Result<ID3D12Ro
     }
 }
 
+/// `HPCPLAC2` 6-probe NVIDIA static-sampler drift detector (`FN2-P0.9` #1,
+/// `121-cointosser` `sampler_places.rs`).
+///
+/// Pre-saves `READY = 6` never-executed 27-sampler probe PSO blobs in
+/// `<scope>/places.bin`, consumes 1 fresh probe per launch (replenishing back
+/// to 6 on clean starts), and bypasses disk PSO blobs (`drifted() == true`) if
+/// an injected overlay/mod shifted NVIDIA's internal static-sampler table.
+const PLACES_FILE: &str = "places.bin";
+const PLACES_TAG: &[u8; 8] = b"HPCPLAC2";
+const PLACES_READY: usize = 6;
+
+/// Expected outputs when sampling a 2×2 `R32_FLOAT` texture (`[[0, 1], [1, 1]]`)
+/// at `(0.5, 0.0)` through each of the 27 canonical `TITLE` static samplers.
+const PROBE_READS: [f32; 27] = [
+    0.5, 0.75, 1.0, 0.5, 0.75, 0.75, 0.25, 1.0, 0.5, 0.75, 0.75, 1.0, 0.75, 0.75, 0.25, 0.25, 0.5, 0.5, 0.75, 0.75,
+    0.75, 0.25, 0.25, 1.0, 0.5, 0.5, 1.0,
+];
+
+const PROBE_27_HLSL: &str = r#"
+Texture2D<float> from : register(t0, space0);
+RWStructuredBuffer<float> to : register(u0, space0);
+SamplerState how_a[4] : register(s0, space0);
+SamplerComparisonState cmp4 : register(s4, space0);
+SamplerState how_b[3] : register(s5, space0);
+SamplerComparisonState cmp8 : register(s8, space0);
+SamplerState how_c[18] : register(s9, space0);
+[numthreads(1, 1, 1)]
+void main() {
+    float2 at = float2(0.5, 0.0);
+    [unroll] for (uint i = 0; i < 4; ++i) { to[i] = from.SampleLevel(how_a[i], at, 0); }
+    to[4] = from.SampleCmpLevelZero(cmp4, at, 0.5);
+    [unroll] for (uint j = 0; j < 3; ++j) { to[5 + j] = from.SampleLevel(how_b[j], at, 0); }
+    to[8] = from.SampleCmpLevelZero(cmp8, at, 0.5);
+    [unroll] for (uint k = 0; k < 18; ++k) { to[9 + k] = from.SampleLevel(how_c[k], at, 0); }
+}
+"#;
+
+static SAMPLER_DRIFTED: AtomicBool = AtomicBool::new(false);
+static PROBES_CHECKED: OnceLock<()> = OnceLock::new();
+
+fn parse_sampler_probes(raw: Option<&str>) -> bool {
+    !matches!(
+        raw.map(str::trim).map(str::to_ascii_lowercase).as_deref(),
+        Some("0" | "off" | "false" | "no")
+    )
+}
+
+fn sampler_probes_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_sampler_probes(std::env::var("LARP_SAMPLER_PROBES").ok().as_deref()))
+}
+
+/// True when the `HPCPLAC2` 6-probe detector observed static-sampler table
+/// drift on this launch; `blobs.rs` bypasses on-disk PSO blobs for this run.
+pub(crate) fn drifted() -> bool {
+    SAMPLER_DRIFTED.load(Ordering::Acquire)
+}
+
+type KeptProbe = (u32, Vec<u8>);
+
+fn parse_probes(mut file: &[u8]) -> Vec<KeptProbe> {
+    let Some(rest) = file.strip_prefix(PLACES_TAG) else {
+        return Vec::new();
+    };
+    file = rest;
+    let mut all = Vec::new();
+    while let Some((&[a, b, c, d, e, f, g, h], rest)) = file.split_first_chunk::<8>() {
+        let len = u32::from_le_bytes([e, f, g, h]) as usize;
+        let Some((blob, after)) = rest.split_at_checked(len) else {
+            break;
+        };
+        all.push((u32::from_le_bytes([a, b, c, d]), blob.to_vec()));
+        file = after;
+    }
+    all
+}
+
+fn encode_probes(all: &[KeptProbe]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(
+        PLACES_TAG.len() + all.iter().map(|(_, b)| 8 + b.len()).sum::<usize>(),
+    );
+    out.extend_from_slice(PLACES_TAG);
+    for (number, blob) in all {
+        out.extend_from_slice(&number.to_le_bytes());
+        out.extend_from_slice(&(blob.len() as u32).to_le_bytes());
+        out.extend_from_slice(blob);
+    }
+    out
+}
+
+fn advance_probes(
+    file: &[u8],
+    ask: &mut dyn FnMut(&KeptProbe) -> Result<Option<usize>, String>,
+    make: &mut dyn FnMut(bool) -> Result<KeptProbe, String>,
+) -> Result<(usize, Vec<KeptProbe>), String> {
+    if file == PLACES_TAG {
+        return Ok((TITLE.len(), Vec::new()));
+    }
+    let mut left = parse_probes(file).into_iter();
+    let mut said = None;
+    while said.is_none()
+        && let Some(one) = left.next()
+    {
+        said = ask(&one)?;
+    }
+    let (others, mut ready) = (said.unwrap_or(0), left.collect::<Vec<_>>());
+    while others == 0 && ready.len() < PLACES_READY {
+        ready.push(make(said.is_none() && ready.is_empty())?);
+    }
+    Ok((others, ready))
+}
+
+fn probe_root_sig(device: &ID3D12Device, number: u32) -> Result<ID3D12RootSignature, String> {
+    let samplers: Vec<D3D12_STATIC_SAMPLER_DESC> = TITLE
+        .iter()
+        .enumerate()
+        .map(|(reg, w)| {
+            let mut d = sampler_desc(w);
+            d.ShaderRegister = reg as u32;
+            d.RegisterSpace = 0;
+            d.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+            d
+        })
+        .collect();
+    let ranges = [
+        D3D12_DESCRIPTOR_RANGE {
+            RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+            NumDescriptors: 1,
+            BaseShaderRegister: 0,
+            RegisterSpace: 0,
+            OffsetInDescriptorsFromTableStart: 0,
+        },
+        D3D12_DESCRIPTOR_RANGE {
+            RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
+            NumDescriptors: 1,
+            BaseShaderRegister: 0,
+            RegisterSpace: 0,
+            OffsetInDescriptorsFromTableStart: 1,
+        },
+    ];
+    let params = [
+        D3D12_ROOT_PARAMETER {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+            Anonymous: D3D12_ROOT_PARAMETER_0 {
+                DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE {
+                    NumDescriptorRanges: ranges.len() as u32,
+                    pDescriptorRanges: ranges.as_ptr(),
+                },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        },
+        D3D12_ROOT_PARAMETER {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+            Anonymous: D3D12_ROOT_PARAMETER_0 {
+                Constants: D3D12_ROOT_CONSTANTS {
+                    ShaderRegister: 1,
+                    RegisterSpace: 2 + (number & 0x3fff_ffff),
+                    Num32BitValues: 1,
+                },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        },
+    ];
+    let desc = D3D12_ROOT_SIGNATURE_DESC {
+        NumParameters: params.len() as u32,
+        pParameters: params.as_ptr(),
+        NumStaticSamplers: samplers.len() as u32,
+        pStaticSamplers: samplers.as_ptr(),
+        Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
+    };
+    let mut blob: Option<ID3DBlob> = None;
+    // SAFETY: descriptors live for the duration of the D3D12 calls.
+    unsafe {
+        D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1_0, &mut blob, None)
+            .map_err(|e| format!("serialize probe root sig: {e}"))?;
+        let blob = blob.ok_or("serialize probe root sig returned null")?;
+        let bytes = std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
+        device
+            .CreateRootSignature(0, bytes)
+            .map_err(|e| format!("create probe root sig: {e}"))
+    }
+}
+
+fn build_probe_pso(
+    device: &ID3D12Device,
+    bytecode: &[u8],
+    number: u32,
+    cached: &[u8],
+) -> Result<(ID3D12RootSignature, ID3D12PipelineState), String> {
+    let root = probe_root_sig(device, number)?;
+    let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+        // SAFETY: `root` stays alive for the duration of `CreateComputePipelineState`.
+        pRootSignature: unsafe { std::mem::transmute_copy(&root) },
+        CS: D3D12_SHADER_BYTECODE {
+            pShaderBytecode: bytecode.as_ptr().cast(),
+            BytecodeLength: bytecode.len(),
+        },
+        CachedPSO: if cached.is_empty() {
+            D3D12_CACHED_PIPELINE_STATE::default()
+        } else {
+            D3D12_CACHED_PIPELINE_STATE {
+                pCachedBlob: cached.as_ptr().cast(),
+                CachedBlobSizeInBytes: cached.len(),
+            }
+        },
+        ..Default::default()
+    };
+    // SAFETY: live device, root signature, bytecode, and optional cached blob.
+    let pso: ID3D12PipelineState = unsafe { device.CreateComputePipelineState(&desc) }
+        .map_err(|e| format!("create probe pso: {e}"))?;
+    Ok((root, pso))
+}
+
+fn run_probe_pso(
+    device: &ID3D12Device,
+    queue: &ID3D12CommandQueue,
+    root: &ID3D12RootSignature,
+    pso: &ID3D12PipelineState,
+) -> Result<[f32; 27], String> {
+    let heap_props = |ty| D3D12_HEAP_PROPERTIES { Type: ty, ..Default::default() };
+    let buf_desc = |bytes: u64, flags| D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: bytes,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: DXGI_FORMAT_UNKNOWN,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        Flags: flags,
+        ..Default::default()
+    };
+    let tex_desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Width: 2,
+        Height: 2,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: DXGI_FORMAT_R32_FLOAT,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        ..Default::default()
+    };
+    let make_res = |ty, desc: &D3D12_RESOURCE_DESC, state| -> Result<ID3D12Resource, String> {
+        let mut r: Option<ID3D12Resource> = None;
+        // SAFETY: valid D3D12 committed resource description.
+        unsafe { device.CreateCommittedResource(&heap_props(ty), D3D12_HEAP_FLAG_NONE, desc, state, None, &mut r) }
+            .map_err(|e| format!("probe resource: {e}"))?;
+        r.ok_or_else(|| "probe resource null".to_owned())
+    };
+    let out_bytes = (27 * size_of::<f32>()) as u64;
+    let pitch = 256u64; // D3D12_TEXTURE_DATA_PITCH_ALIGNMENT
+    let tex = make_res(D3D12_HEAP_TYPE_DEFAULT, &tex_desc, D3D12_RESOURCE_STATE_COPY_DEST)?;
+    let up = make_res(D3D12_HEAP_TYPE_UPLOAD, &buf_desc(pitch * 2, D3D12_RESOURCE_FLAG_NONE), D3D12_RESOURCE_STATE_GENERIC_READ)?;
+    let out_buf = make_res(D3D12_HEAP_TYPE_DEFAULT, &buf_desc(out_bytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS), D3D12_RESOURCE_STATE_UNORDERED_ACCESS)?;
+    let back = make_res(D3D12_HEAP_TYPE_READBACK, &buf_desc(out_bytes, D3D12_RESOURCE_FLAG_NONE), D3D12_RESOURCE_STATE_COPY_DEST)?;
+    // Upload 2×2 texels: row 0 = [0.0, 1.0], row 1 = [1.0, 1.0].
+    unsafe {
+        let mut ptr = std::ptr::null_mut();
+        up.Map(0, None, Some(&mut ptr)).map_err(|e| format!("map upload: {e}"))?;
+        let base = ptr.cast::<u8>();
+        std::ptr::write_bytes(base, 0, (pitch * 2) as usize);
+        std::ptr::copy_nonoverlapping([0.0f32, 1.0f32].as_ptr().cast::<u8>(), base, 8);
+        std::ptr::copy_nonoverlapping([1.0f32, 1.0f32].as_ptr().cast::<u8>(), base.add(pitch as usize), 8);
+        up.Unmap(0, None);
+    }
+    let desc_heap: ID3D12DescriptorHeap = unsafe {
+        device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+            Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            NumDescriptors: 2,
+            Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+            ..Default::default()
+        })
+    }
+    .map_err(|e| format!("probe heap: {e}"))?;
+    let inc = unsafe { device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) } as usize;
+    let cpu0 = unsafe { desc_heap.GetCPUDescriptorHandleForHeapStart() };
+    let cpu1 = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu0.ptr + inc };
+    let gpu0 = unsafe { desc_heap.GetGPUDescriptorHandleForHeapStart() };
+    unsafe {
+        device.CreateShaderResourceView(
+            &tex,
+            Some(&D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_FLOAT,
+                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() },
+                },
+            }),
+            cpu0,
+        );
+        device.CreateUnorderedAccessView(
+            &out_buf,
+            None,
+            Some(&D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: DXGI_FORMAT_UNKNOWN,
+                ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                    Buffer: D3D12_BUFFER_UAV {
+                        NumElements: 27,
+                        StructureByteStride: 4,
+                        ..Default::default()
+                    },
+                },
+            }),
+            cpu1,
+        );
+    }
+    let alloc: ID3D12CommandAllocator = unsafe { device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }
+        .map_err(|e| format!("probe alloc: {e}"))?;
+    let list: ID3D12GraphicsCommandList =
+        unsafe { device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, pso) }
+            .map_err(|e| format!("probe list: {e}"))?;
+    let dst = D3D12_TEXTURE_COPY_LOCATION {
+        pResource: std::mem::ManuallyDrop::new(Some(tex.clone())),
+        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+    };
+    let src = D3D12_TEXTURE_COPY_LOCATION {
+        pResource: std::mem::ManuallyDrop::new(Some(up.clone())),
+        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+            PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                Offset: 0,
+                Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                    Format: DXGI_FORMAT_R32_FLOAT,
+                    Width: 2,
+                    Height: 2,
+                    Depth: 1,
+                    RowPitch: pitch as u32,
+                },
+            },
+        },
+    };
+    let barrier = |res: &ID3D12Resource, before, after| D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                pResource: std::mem::ManuallyDrop::new(Some(res.clone())),
+                Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                StateBefore: before,
+                StateAfter: after,
+            }),
+        },
+    };
+    unsafe {
+        list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+        let b1 = [barrier(&tex, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)];
+        list.ResourceBarrier(&b1);
+        for mut b in b1 {
+            std::mem::ManuallyDrop::drop(&mut (*b.Anonymous.Transition).pResource);
+            std::mem::ManuallyDrop::drop(&mut b.Anonymous.Transition);
+        }
+        list.SetDescriptorHeaps(&[Some(desc_heap.clone())]);
+        list.SetComputeRootSignature(root);
+        list.SetComputeRootDescriptorTable(0, gpu0);
+        list.Dispatch(1, 1, 1);
+        let b2 = [barrier(&out_buf, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)];
+        list.ResourceBarrier(&b2);
+        for mut b in b2 {
+            std::mem::ManuallyDrop::drop(&mut (*b.Anonymous.Transition).pResource);
+            std::mem::ManuallyDrop::drop(&mut b.Anonymous.Transition);
+        }
+        list.CopyBufferRegion(&back, 0, &out_buf, 0, out_bytes);
+        let mut dst = dst;
+        let mut src = src;
+        std::mem::ManuallyDrop::drop(&mut dst.pResource);
+        std::mem::ManuallyDrop::drop(&mut src.pResource);
+        list.Close().map_err(|e| format!("probe close: {e}"))?;
+        let cmd: ID3D12CommandList = list.cast().map_err(|e| format!("probe cast: {e}"))?;
+        queue.ExecuteCommandLists(&[Some(cmd)]);
+        let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).map_err(|e| format!("probe fence: {e}"))?;
+        let ev = windows::Win32::System::Threading::CreateEventW(None, false, false, None)
+            .map_err(|e| format!("probe event: {e}"))?;
+        queue.Signal(&fence, 1).map_err(|e| format!("probe signal: {e}"))?;
+        fence.SetEventOnCompletion(1, ev).map_err(|e| format!("probe wait: {e}"))?;
+        windows::Win32::System::Threading::WaitForSingleObject(ev, 5_000);
+        let _ = windows::Win32::Foundation::CloseHandle(ev);
+        let mut ptr = std::ptr::null_mut();
+        back.Map(0, None, Some(&mut ptr)).map_err(|e| format!("map back: {e}"))?;
+        let mut read = [0.0f32; 27];
+        std::ptr::copy_nonoverlapping(ptr.cast::<f32>(), read.as_mut_ptr(), 27);
+        back.Unmap(0, None);
+        Ok(read)
+    }
+}
+
+/// Runs the one-shot `HPCPLAC2` 6-probe NVIDIA static-sampler drift check in
+/// `scope_dir` (`places.bin`) right before disk PSO blobs are loaded.
+/// Safe no-op on Wine, AMD/Intel, when `LARP_SAMPLER_PROBES=0`, or when
+/// `LARP_ANISOTROPY` overrides sampler anisotropy.
+pub(crate) fn verify_probes_once(device: &ID3D12Device, scope_dir: &Path) {
+    if !sampler_probes_enabled()
+        || crate::host::on_wine()
+        || !nvidia(device)
+        || crate::sampler::anisotropy_floor().is_some()
+        || MADE.get().is_none()
+    {
+        return;
+    }
+    PROBES_CHECKED.get_or_init(|| {
+        let Ok(bytecode) = crate::host::compile(PROBE_27_HLSL, windows::core::s!("main"), windows::core::s!("cs_5_1")) else {
+            tracing::debug!("static samplers (HPCPLAC2): probe shader compile unavailable; skipping check");
+            return;
+        };
+        let queue: ID3D12CommandQueue = match unsafe {
+            device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                ..Default::default()
+            })
+        } {
+            Ok(q) => q,
+            Err(e) => {
+                tracing::debug!(error = %e, "static samplers (HPCPLAC2): could not create probe queue");
+                return;
+            }
+        };
+        let path = scope_dir.join(PLACES_FILE);
+        let existing = std::fs::read(&path).unwrap_or_default();
+        let wrong = |(root, pso): &(ID3D12RootSignature, ID3D12PipelineState)| -> Result<usize, String> {
+            let read = run_probe_pso(device, &queue, root, pso)?;
+            Ok(read
+                .iter()
+                .zip(&PROBE_READS)
+                .filter(|(a, b)| (*a - *b).abs() > 1e-3)
+                .count())
+        };
+        let mut ask = |(number, blob): &KeptProbe| {
+            build_probe_pso(device, &bytecode, *number, blob)
+                .ok()
+                .map(|pair| wrong(&pair))
+                .transpose()
+        };
+        let mut seq = 0u32;
+        let mut make = |first: bool| -> Result<KeptProbe, String> {
+            seq = seq.wrapping_add(1);
+            let number = std::time::UNIX_EPOCH
+                .elapsed()
+                .map_or(seq, |t| ((t.as_nanos() / 100) as u32).wrapping_add(seq));
+            let pair = build_probe_pso(device, &bytecode, number, &[])?;
+            if first {
+                let n = wrong(&pair)?;
+                if n > 0 {
+                    return Err(format!("{n}/{} samplers mismatched on fresh probe", PROBE_READS.len()));
+                }
+            }
+            // SAFETY: live PSO returning its cached blob.
+            let blob = unsafe {
+                let b = pair.1.GetCachedBlob().map_err(|e| format!("probe GetCachedBlob: {e}"))?;
+                std::slice::from_raw_parts(b.GetBufferPointer().cast::<u8>(), b.GetBufferSize()).to_vec()
+            };
+            Ok((number, blob))
+        };
+        match advance_probes(&existing, &mut ask, &mut make) {
+            Ok((others, ready)) => {
+                let tmp = path.with_extension(format!("bin.{}.tmp", std::process::id()));
+                if std::fs::write(&tmp, encode_probes(&ready)).is_ok() {
+                    let _ = std::fs::rename(&tmp, &path);
+                }
+                if others > 0 {
+                    SAMPLER_DRIFTED.store(true, Ordering::Release);
+                    tracing::warn!(
+                        mismatched_samplers = others,
+                        probes_remaining = ready.len(),
+                        "static samplers (HPCPLAC2): NVIDIA sampler table drifted (overlay/mod registered samplers first); bypassing disk PSO blobs for this run (LARP_SAMPLER_PROBES=0 disables)"
+                    );
+                } else {
+                    tracing::info!(
+                        mismatched_samplers = 0usize,
+                        probes_ready = ready.len(),
+                        "static samplers (HPCPLAC2): 6-probe NVIDIA sampler-order check passed (LARP_SAMPLER_PROBES=0 disables)"
+                    );
+                }
+            }
+            Err(e) => {
+                tracing::debug!(error = %e, "static samplers (HPCPLAC2): probe check skipped");
+            }
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -573,5 +1059,73 @@ mod tests {
         assert_eq!(dedup_static_sampler_max_lod(&mut colliding_pair), vec![1]);
         assert_eq!(colliding_pair[0].MaxLOD, 12.0);
         assert_eq!(colliding_pair[1].MaxLOD, 13.0);
+    }
+
+    #[test]
+    fn hpcplac2_round_trips_rotates_and_flags_drift() {
+        assert!(parse_sampler_probes(None));
+        assert!(!parse_sampler_probes(Some("0")));
+
+        // Cold start: creates READY = 6 fresh probes and reports 0 drift.
+        let mut next_id = 10u32;
+        let (others, ready) = advance_probes(
+            &[],
+            &mut |_| Ok(None),
+            &mut |_| {
+                next_id += 1;
+                Ok((next_id, vec![next_id as u8; 8]))
+            },
+        )
+        .unwrap();
+        assert_eq!(others, 0);
+        assert_eq!(ready.len(), PLACES_READY);
+        let encoded = encode_probes(&ready);
+        assert_eq!(parse_probes(&encoded), ready);
+
+        // Clean run: consumes 1 probe (11) and replenishes back to 6.
+        let mut asked = Vec::new();
+        let (others2, ready2) = advance_probes(
+            &encoded,
+            &mut |p| {
+                asked.push(p.0);
+                Ok(Some(0))
+            },
+            &mut |_| {
+                next_id += 1;
+                Ok((next_id, vec![next_id as u8; 8]))
+            },
+        )
+        .unwrap();
+        assert_eq!(others2, 0);
+        assert_eq!(asked, vec![11]);
+        assert_eq!(ready2.len(), PLACES_READY);
+        assert_eq!(ready2[0].0, 12);
+
+        // Drifted run: consumes 1 probe, reports drift > 0, does NOT replenish.
+        let encoded2 = encode_probes(&ready2);
+        let (others3, ready3) = advance_probes(
+            &encoded2,
+            &mut |_| Ok(Some(24)),
+            &mut |_| panic!("must not make probes during drift"),
+        )
+        .unwrap();
+        assert_eq!(others3, 24);
+        assert_eq!(ready3.len(), PLACES_READY - 1);
+
+        // Exhausted file (`PLACES_TAG` alone) flags full drift.
+        let (others4, ready4) = advance_probes(PLACES_TAG, &mut |_| Ok(None), &mut |_| panic!("exhausted")).unwrap();
+        assert_eq!(others4, TITLE.len());
+        assert!(ready4.is_empty());
+    }
+
+    #[test]
+    fn probe_27_hlsl_compiles_with_fxc_cs_5_1() {
+        let bytecode = crate::host::compile(
+            PROBE_27_HLSL,
+            windows::core::s!("main"),
+            windows::core::s!("cs_5_1"),
+        );
+        assert!(bytecode.is_ok(), "PROBE_27_HLSL must compile cleanly under cs_5_1: {:?}", bytecode.err());
+        assert!(!bytecode.unwrap().is_empty());
     }
 }
