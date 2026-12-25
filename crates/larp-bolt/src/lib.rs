@@ -10,6 +10,7 @@
 //! strictly sorted `.pdata2` unwind table, and appends a `BCBOLT01` provenance
 //! footer verified by `apps/larp/src/run.rs`.
 
+pub mod large_pages;
 pub mod pdata;
 pub mod pe_emit;
 pub mod pinned;
@@ -451,16 +452,19 @@ pub fn optimize_pe(
             if let Some(lbr_list) = lbr_out_list.get(&fidx) {
                 let total_w = lbr_out_total.get(&fidx).copied().unwrap_or(1.0).max(1e-12);
                 for &(cidx, raw_w) in lbr_list {
-                    // Normalize LBR counts onto the sample-score scale so mixed callers compare cleanly.
-                    let edge_w = if samples_empty {
+                    // Preserve raw dynamic call-edge weights for HFSort/C3 so thin wrapper
+                    // callers (few self-samples, heavy dynamic edge counts) still win clustering.
+                    *c3_edges.entry((fidx, cidx)).or_insert(0.0) += raw_w;
+                    // Scale score propagation onto the sample-score unit so mixed sources
+                    // (e.g. uProf `%` flat samples + ETW count edges) remain balanced.
+                    let prop_w = if samples_empty {
                         raw_w
                     } else {
                         caller_score.max(1e-6) * (raw_w / total_w)
                     };
-                    *c3_edges.entry((fidx, cidx)).or_insert(0.0) += edge_w;
-                    if hop < opts.callgraph_hops && edge_w > 0.0 {
+                    if hop < opts.callgraph_hops && prop_w > 0.0 {
                         let size_bonus = (256.0 / (f64::from(funcs[cidx].size()).max(64.0))).min(2.0);
-                        let prop = edge_w * 0.30 * size_bonus;
+                        let prop = prop_w * 0.30 * size_bonus;
                         let entry = scores.entry(cidx).or_insert(0.0);
                         if *entry == 0.0 {
                             next_frontier.push(cidx);
@@ -945,5 +949,72 @@ mod tests {
         bad[p2_off..p2_off + 12].copy_from_slice(&second);
         bad[p2_off + 12..p2_off + 24].copy_from_slice(&first);
         assert!(verify_pe(&bad, None).is_err(), "unsorted .pdata2 must fail verification");
+    }
+
+    #[test]
+    fn optimize_pe_dynamic_edges_pack_2mib_texthot_with_thin_wrapper_caller() {
+        const BASE: u64 = 0x1_4000_0000;
+        let mut text = vec![0x90u8; 0x80];
+        // Func 0 (0x1000..0x1010): entry point (auto-pinned).
+        text[0x0F] = 0xC3;
+        // Func 1 (0x1010..0x1020): incidental hot caller with high self samples (100) but weak dynamic edge to Func 3.
+        text[0x1F] = 0xC3;
+        // Func 2 (0x1020..0x1030): thin wrapper caller with low self samples (1) but dominant dynamic edge to Func 3.
+        text[0x2F] = 0xC3;
+        // Func 3 (0x1030..0x1040): hot callee.
+        text[0x3F] = 0xC3;
+        let mut rdata = vec![0u8; 0x40];
+        rdata[0..4].copy_from_slice(&[0x01, 0x00, 0x00, 0x00]);
+        let pdata = [
+            (0x1000, 0x1010, 0x2000),
+            (0x1010, 0x1020, 0x2000),
+            (0x1020, 0x1030, 0x2000),
+            (0x1030, 0x1040, 0x2000),
+        ];
+        let orig = build_synthetic_pe(&text, &rdata, &pdata, &[]);
+
+        // Combine flat samples + ETW dumper/uProf dynamic edges.
+        let profile_txt = format!(
+            "0x1010,100\n0x1020,1\n0x1030,50\n\
+             CALLER,CALLEE,INCLUSIVE SAMPLES\n\
+             0x{:x},0x{:x},5\n\
+             0x{:x},0x{:x},5000\n",
+            BASE + 0x1010,
+            BASE + 0x1030,
+            BASE + 0x1020,
+            BASE + 0x1030,
+        );
+        let mut prof = profile::ProfileData::default();
+        let _ = prof.parse_str(&profile_txt, BASE, 0x1000, 0x1080);
+        assert_eq!(prof.edges_matched, 2);
+
+        let (out, report) = optimize_pe(&orig, &prof, &BoltOptions::default()).expect("optimize_pe");
+        assert_eq!(report.moved_funcs, 3);
+        assert_eq!(report.profile_edges_used, 2);
+        assert_eq!(report.hot_section_va & ((2 << 20) - 1), 0);
+
+        // Thin wrapper (0x1020) and callee (0x1030) must be placed contiguously in `.texthot`.
+        let out_info = ImageInfo::parse(&out).unwrap();
+        let p2_off = out_info.rva_to_file_offset(report.pdata2_va).unwrap() as usize;
+        let mut placed: Vec<(u32, u32)> = (0..4)
+            .map(|i| {
+                let b = u32::from_le_bytes(out[p2_off + i * 12..p2_off + i * 12 + 4].try_into().unwrap());
+                let e = u32::from_le_bytes(out[p2_off + i * 12 + 4..p2_off + i * 12 + 8].try_into().unwrap());
+                (b, e)
+            })
+            .filter(|&(b, _)| b >= report.hot_section_va)
+            .collect();
+        placed.sort_unstable_by_key(|&(b, _)| b);
+        assert_eq!(placed.len(), 3);
+        // Expected cluster order: [0x1010] (density 100/16), then [0x1020, 0x1030] (density 51/32).
+        // Verify 0x1020 -> 0x1030 is directly adjacent (gap == 0).
+        assert_eq!(placed[1].1, placed[2].0);
+
+        // `large_pages::detect_texthot_in_pe_bytes` must detect the 2 MiB-aligned RX `.texthot`.
+        let detected = large_pages::detect_texthot_in_pe_bytes(&out).expect("detect .texthot");
+        assert_eq!(detected.rva, report.hot_section_va);
+        assert_eq!(detected.virtual_size, report.hot_bytes);
+        assert!(detected.two_mib_aligned);
+        assert!(detected.is_rx());
     }
 }
