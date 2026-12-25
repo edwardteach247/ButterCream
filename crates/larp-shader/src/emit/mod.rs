@@ -167,6 +167,7 @@ pub use bitcode::opt::{
     b2_blackwell_stage0_stats, flm3_stage0_stats, opt_stage0_stats, scene_opt_enabled,
     wavec_ir_stage0_stats,
 };
+pub use bitcode::opt::sample_grad_bias::applied_count as road_sample_grad_bias_applied;
 pub use bvh_lift::{LiftStatsSnapshot as BvhLiftStats, lift_stats as bvh_lift_stats};
 pub use by_hash::{
     glass_rays, glass_rays_refused, reflection_program, reflection_quality,

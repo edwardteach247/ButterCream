@@ -87,7 +87,6 @@ pub(in crate::emit) fn enabled() -> bool {
 
 static APPLIED_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-#[cfg(test)]
 pub(in crate::emit) fn applied_count() -> u64 {
     APPLIED_COUNT.load(std::sync::atomic::Ordering::Relaxed)
 }
@@ -521,103 +520,95 @@ mod tests {
 
     #[test]
     fn apply_with_layout_scales_four_sample_grad_sites_and_is_idempotent() {
-        let mut m = Module::new(crate::HwStage::Ps);
-        let entry = m.block("entry");
-        let i32t = m.int(32);
-        let f32t = m.float();
-        let handle_ty = m.named_struct("dx.types.Handle", vec![m.ptr(m.int(8))]);
-        let cb_ret = m.named_struct("dx.types.CBufRet.i32", vec![i32t, i32t, i32t, i32t]);
-        let res_f32 = m.named_struct("dx.types.ResRet.f32", vec![f32t, f32t, f32t, f32t, i32t]);
-        let props_ty = m.named_struct("dx.types.ResourceProperties", vec![i32t, i32t]);
+        use crate::emit::{
+            bitcode::Term,
+            container::SigElement,
+            shader::Shader,
+            validator::Validator,
+        };
 
-        // Declare singleton bindings: b0 space0 (user data), t252 (tables), t253 (shifts)
-        let k_0 = m.i32(0);
-        let k_2 = m.i32(2);
-        let k_5 = m.i32(5);
-        let k_11 = m.i32(11);
-        let k_13 = m.i32(13);
-        let b_false = m.bool(false);
-        let undef_f = m.undef(f32t);
-        let undef_i = m.undef(i32t);
+        let mut s = Shader::new(true);
+        let entry = s.entry;
+        let i32t = s.t.i32;
+        let f32t = s.t.f32;
+        s.inputs.push(SigElement {
+            name: "TEXCOORD".into(),
+            index: 0,
+            kind: 0,
+            comp: 9,
+            interp: 2,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 15,
+            half: false,
+        });
+        s.outputs.push(SigElement {
+            name: "SV_Target".into(),
+            index: 0,
+            kind: 16,
+            comp: 9,
+            interp: 0,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 15,
+            half: false,
+        });
+        s.samplers = 1;
+        let k_0 = s.m.i32(0);
+        let k_2 = s.m.i32(2);
+        let k_5 = s.m.i32(5);
+        let undef_f = s.m.undef(f32t);
+        let undef_i = s.m.undef(i32t);
 
-        let cb_idx = m.add_cbuffer(0, 0, USER_DATA_SPACE, 1, 16);
-        let tbl_idx = m.add_srv(0, SLOT_TABLES, 0, 1, 11);
-        let sh_idx = m.add_srv(1, SLOT_SHIFTS, 0, 1, 11);
+        let cb_h = s.user_data_handle();
+        let cb_ld = s.op(entry, "cbufferLoadLegacy.i32", Attr::ReadOnly, s.t.cbuf_ret, 59, &[cb_h, k_2]);
+        let ud2x = s.m.extract(entry, cb_ld, 0);
+        let _shr = s.m.bin(entry, Bin::LShr, ud2x, k_5);
+        let _tbl_h = s.root_srv_handle(SLOT_TABLES);
+        let _sh_h = s.root_srv_handle(SLOT_SHIFTS);
 
-        let cb_h = m.emit_dx_op(
-            entry,
-            "createHandleForLib.dx.types.Handle",
-            Attr::ReadNone,
-            handle_ty,
-            217,
-            &[m.i32(cb_idx as u32)],
-        );
-        let cb_props = m.aggregate(props_ty, &[k_13, k_0]);
-        let cb_ann = m.emit_dx_op(entry, "annotateHandle", Attr::ReadNone, handle_ty, 216, &[cb_h, cb_props]);
-        let cb_ld = m.emit_dx_op(
-            entry,
-            "cbufferLoadLegacy.i32",
-            Attr::ReadOnly,
-            cb_ret,
-            59,
-            &[cb_ann, k_2],
-        );
-        let ud2x = m.extract(entry, cb_ld, 0);
-        let _shr = m.bin(entry, Bin::LShr, ud2x, k_5);
-
-        let tbl_raw = m.emit_dx_op(
-            entry,
-            "createHandleForLib.dx.types.Handle",
-            Attr::ReadNone,
-            handle_ty,
-            217,
-            &[m.i32(tbl_idx as u32)],
-        );
-        let raw_props = m.aggregate(props_ty, &[k_11, k_0]);
-        let _tbl_h = m.emit_dx_op(entry, "annotateHandle", Attr::ReadNone, handle_ty, 216, &[tbl_raw, raw_props]);
-
-        let sh_raw = m.emit_dx_op(
-            entry,
-            "createHandleForLib.dx.types.Handle",
-            Attr::ReadNone,
-            handle_ty,
-            217,
-            &[m.i32(sh_idx as u32)],
-        );
-        let _sh_h = m.emit_dx_op(entry, "annotateHandle", Attr::ReadNone, handle_ty, 216, &[sh_raw, raw_props]);
-
-        let tex_h = m.emit_dx_op(entry, "createHandleFromHeap", Attr::ReadNone, handle_ty, 218, &[k_0, b_false, b_false]);
-        let smp_h = m.emit_dx_op(entry, "createHandleFromHeap", Attr::ReadNone, handle_ty, 218, &[k_0, m.bool(true), b_false]);
-        let uv = m.f32(0.5f32.to_bits());
-        let g = m.f32(0.25f32.to_bits());
+        let tex_h = s.heap_handle(entry, k_0, false, false, (2, 0x409));
+        let smp_h = s.sampler_handle(entry, 0);
+        let uv = s.m.f32(0.5f32.to_bits());
+        let g = s.m.f32(0.25f32.to_bits());
 
         let mut sg_ids = Vec::new();
+        let mut acc = s.m.f32(0.0f32.to_bits());
         for _ in 0..4 {
-            let sg = m.emit_dx_op(
+            let sg = s.op(
                 entry,
-                SAMPLE_GRAD_OP,
+                "sampleGrad.f32",
                 Attr::ReadOnly,
-                res_f32,
+                s.t.res_ret,
                 SAMPLE_GRAD_OPCODE as u32,
                 &[tex_h, smp_h, uv, uv, undef_f, undef_f, undef_i, undef_i, undef_i, g, g, undef_f, g, g, undef_f, undef_f],
             );
             if let V::Inst(id) = sg {
                 sg_ids.push(id);
             }
+            let x = s.m.extract(entry, sg, 0);
+            acc = s.m.bin(entry, Bin::Add, acc, x);
         }
-        m.ret(entry);
+        for col in 0..4u8 {
+            let id = s.m.i32(0);
+            let c = s.m.i8(col);
+            s.op(entry, "storeOutput.f32", Attr::NoUnwind, s.t.void, 5, &[id, k_0, c, acc]);
+        }
+        s.m.terminate(entry, Term::Ret);
 
         // Must fail closed on unknown layout and succeed once on valid 1M layout
-        assert!(!apply_with_layout(&mut m, 0, 1));
-        assert!(apply_with_layout(&mut m, 999_999, 606_783));
+        assert!(!apply_with_layout(&mut s.m, 0, 1));
+        assert!(apply_with_layout(&mut s.m, 999_999, 606_783));
         // Second pass must be idempotent
-        assert!(!apply_with_layout(&mut m, 999_999, 606_783));
+        assert!(!apply_with_layout(&mut s.m, 999_999, 606_783));
         // Every sampleGrad site's 4 gradient args must now be multiplied by a common Select(..., 1.0)
         let mut common = None;
         for id in sg_ids {
-            let args = m.call_args(V::Inst(id), SAMPLE_GRAD_OP).unwrap();
+            let args = s.m.call_args(V::Inst(id), SAMPLE_GRAD_OP).unwrap();
             for &idx in &GRAD_ARG_INDICES {
-                let Some(&Op::Bin(Bin::Mul, scale, orig)) = m.op_of(args[idx]) else {
+                let Some(&Op::Bin(Bin::Mul, scale, orig)) = s.m.op_of(args[idx]) else {
                     panic!("expected Mul scale on grad arg {idx}");
                 };
                 assert_eq!(orig, g);
@@ -629,5 +620,10 @@ mod tests {
             }
         }
         assert!(common.is_some());
+        let mut dxil = s.finish();
+        if let Some(path) = Validator::default_path() {
+            let mut v = Validator::load(Some(&path)).unwrap();
+            v.validate(&mut dxil).expect("sample_grad_bias DXIL must validate");
+        }
     }
 }
