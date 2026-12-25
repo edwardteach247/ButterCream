@@ -808,6 +808,81 @@ fn open_batch_handles(path: &Path) -> Option<(std::fs::File, std::fs::File)> {
     Some((overlapped, sync))
 }
 
+/// Reset a nearly-full store (`< 1/8` free space) when fewer than 50% of
+/// sampled entries match current retail archives after a title patch
+/// (`121-cointosser` `system/store.rs:141-196`).
+const STALE_FREE_DIVISOR: u64 = 8;
+const STALE_SAMPLE_LIMIT: usize = 64;
+
+fn archive_matches_host(path: &str, size: u64, time: u64) -> bool {
+    let wide: Vec<u16> = path.encode_utf16().collect();
+    let (host_path, translated) = match crate::modules::files::translate_small(&wide) {
+        Some(translated) => {
+            if !crate::modules::files::mounted_root_exists(&wide) {
+                return true;
+            }
+            let s = translated.as_slice();
+            let trimmed = s.strip_suffix(&[0]).unwrap_or(s);
+            (PathBuf::from(String::from_utf16_lossy(trimmed)), true)
+        }
+        None => (PathBuf::from(path), false),
+    };
+    if !translated {
+        // Fail safe if the host drive/volume is unmounted or disconnected
+        // (e.g. before `mount_at('G', ..)` or on an offline volume).
+        let root_ready = host_path.ancestors().last().is_some_and(Path::exists);
+        if !root_ready {
+            return true;
+        }
+    }
+    match std::fs::metadata(&host_path) {
+        Ok(meta) => meta.file_size() == size && meta.last_write_time() == time,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        // Fail safe on transient OS/permission errors.
+        Err(_) => true,
+    }
+}
+
+fn should_reset_stale_store(
+    cap: u64,
+    data_len: u64,
+    data: &std::fs::File,
+    map: &IndexMap,
+    same: impl Fn(&str, u64, u64) -> bool,
+) -> Option<(usize, usize)> {
+    let threshold = cap.saturating_sub(cap / STALE_FREE_DIVISOR);
+    if data_len <= threshold || map.is_empty() {
+        return None;
+    }
+    let mut seen: HashSet<[u64; 3]> = HashSet::with_capacity(STALE_SAMPLE_LIMIT);
+    let mut sampled = 0usize;
+    let mut matched = 0usize;
+    for (key, loc) in map {
+        if sampled >= STALE_SAMPLE_LIMIT {
+            break;
+        }
+        let path_hash = u64::from_le_bytes(key.0[0..8].try_into().unwrap_or_default());
+        let size = u64::from_le_bytes(key.0[8..16].try_into().unwrap_or_default());
+        let time = u64::from_le_bytes(key.0[16..24].try_into().unwrap_or_default());
+        if !seen.insert([path_hash, size, time]) {
+            continue;
+        }
+        let name_len = (loc.path_len as usize).min(1 << 10);
+        let mut name_buf = vec![0u8; name_len];
+        let ok = read_all_at(data, &mut name_buf, loc.offset + RECORD_HEAD as u64).is_ok();
+        let still = if !ok {
+            true
+        } else {
+            std::str::from_utf8(&name_buf).map_or(true, |name| same(name, size, time))
+        };
+        sampled += 1;
+        if still {
+            matched += 1;
+        }
+    }
+    (sampled > 0 && matched * 2 < sampled).then_some((sampled, matched))
+}
+
 /// Opens the two files (emptied if another identity made them) and reads
 /// the index.
 fn load(store: &Store, dir: &Path) -> std::io::Result<Files> {
@@ -887,12 +962,34 @@ fn load(store: &Store, dir: &Path) -> std::io::Result<Files> {
     }
     EVICTED.store(0, Relaxed);
     files.index_end = HEADER + (whole * INDEX_RECORD) as u64;
-    if index_len > files.index_end {
-        index.set_len(files.index_end)?;
-    }
     // Data past every entry's end is named by none (a run killed while
     // writing, or a smaller cap).
     files.data_len = map.values().map(|l| l.offset + l.record_len()).max().unwrap_or(HEADER);
+    if let Some((sampled, matched)) = should_reset_stale_store(
+        store.cap,
+        files.data_len,
+        &files.data,
+        &map,
+        archive_matches_host,
+    ) {
+        let old_mb = files.data_len >> 20;
+        tracing::info!(
+            dir = %dir.display(),
+            old_mb,
+            cap_gb = store.cap >> 30,
+            sampled,
+            matched,
+            "dstorage store: resetting stale store after title patch (<1/8 free and <50% sampled entries match)"
+        );
+        map.clear();
+        files.by_off.clear();
+        files.head = HEADER;
+        files.data_len = HEADER;
+        files.index_end = HEADER;
+        index.set_len(HEADER)?;
+    } else if index_len > files.index_end {
+        index.set_len(files.index_end)?;
+    }
     if data_len > files.data_len {
         files.data.set_len(files.data_len)?;
     }
@@ -2108,6 +2205,49 @@ mod tests {
         assert!(claims().lock().unwrap().contains(&k1));
         drop(active);
         assert!(!claims().lock().unwrap().contains(&k1));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stale_patch_detection_triggers_only_when_low_free_and_under_half_match() {
+        let dir = dir("stale-patch");
+        let n = 128usize;
+        let f1 = {
+            let p: Box<str> = "x:\\pack\\a.rpf".into();
+            FileId { path_hash: fnv(p.as_bytes()), path: p, size: 100, time: 1 }
+        };
+        let f2 = {
+            let p: Box<str> = "x:\\pack\\b.rpf".into();
+            FileId { path_hash: fnv(p.as_bytes()), path: p, size: 200, time: 2 }
+        };
+        let f3 = {
+            let p: Box<str> = "x:\\pack\\c.rpf".into();
+            FileId { path_hash: fnv(p.as_bytes()), path: p, size: 300, time: 3 }
+        };
+        let rec = (RECORD_HEAD + f1.path.len() + n) as u64;
+        let cap = HEADER + rec * 3 + 16; // > 7/8 full once 3 records stored.
+        let (store, mut files) = reopen(&dir, cap);
+        put(&store, &mut files, &f1, 0, &bytes(1, n));
+        put(&store, &mut files, &f2, 0, &bytes(2, n));
+        put(&store, &mut files, &f3, 0, &bytes(3, n));
+        let mut map = IndexMap::default();
+        for f in [&f1, &f2, &f3] {
+            let k = Key::of(f, &request(0, n as u32));
+            map.insert(k, store.index.get(&k).unwrap());
+        }
+        // >= 1/8 free: never triggers even if 0% match.
+        assert_eq!(should_reset_stale_store(cap * 2, files.data_len, &files.data, &map, |_, _, _| false), None);
+        // 2/3 match: keeps store.
+        assert_eq!(
+            should_reset_stale_store(cap, files.data_len, &files.data, &map, |p, _, _| p != "x:\\pack\\c.rpf"),
+            None
+        );
+        // 1/3 match (<50%) and <1/8 free: resets store.
+        assert_eq!(
+            should_reset_stale_store(cap, files.data_len, &files.data, &map, |p, _, _| p == "x:\\pack\\a.rpf"),
+            Some((3, 1))
+        );
+        drop(files);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

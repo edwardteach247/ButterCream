@@ -16,7 +16,7 @@
 use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use windows_sys::Win32::Globalization::{CP_ACP, MultiByteToWideChar};
@@ -47,6 +47,9 @@ struct DriveEntry {
 const EMPTY_DRIVE: AtomicPtr<DriveEntry> = AtomicPtr::new(std::ptr::null_mut());
 /// Lock-free O(1) virtual drive table indexed by `(letter.to_ascii_uppercase() - b'A')`.
 static DRIVES: [AtomicPtr<DriveEntry>; 26] = [EMPTY_DRIVE; 26];
+/// Bitmask of mounted drive slots whose host root is a non-root directory (length > 3),
+/// allowing lock-free zero-alloc `Drive::holds` prefix checks (`121-cointosser` `files.rs:36-77`).
+static NON_ROOT_MOUNT_MASK: AtomicU32 = AtomicU32::new(0);
 /// Write-only lock serializing rare startup `mount`/`mount_at` mutations.
 static MOUNT_LOCK: Mutex<()> = Mutex::new(());
 /// Replaced `DriveEntry` allocations retained for process lifetime (zero UAF risk).
@@ -85,6 +88,92 @@ fn lookup_drive(letter: u16) -> Option<&'static [u16]> {
     }
 }
 
+fn strip_verbatim_prefix(path: &[u16]) -> &[u16] {
+    const DOS_DEV: [u16; 4] = [b'\\' as u16, b'?' as u16, b'?' as u16, b'\\' as u16];
+    const SHORT_DEV: [u16; 3] = [b'\\' as u16, b'?' as u16, b'\\' as u16];
+    if let Some(rest) = path.strip_prefix(&VERBATIM[..]) {
+        rest
+    } else if let Some(rest) = path.strip_prefix(&DOS_DEV[..]) {
+        rest
+    } else if let Some(rest) = path.strip_prefix(&SHORT_DEV[..]) {
+        rest
+    } else {
+        path
+    }
+}
+
+/// Whether `root` is a non-root host directory (`len > 3`, e.g. `G:\GTAVI`, not `G:\`).
+fn is_non_root_dir(root: &[u16]) -> bool {
+    let mut core = strip_verbatim_prefix(root);
+    while core.last().is_some_and(|c| SEPARATORS.contains(c)) {
+        core = &core[..core.len() - 1];
+    }
+    core.len() > 3
+}
+
+/// Lock-free, allocation-free check for whether `path` already starts with
+/// the non-root mounted host directory `root` (`Drive::holds`).
+fn root_holds(root: &[u16], path: &[u16]) -> bool {
+    let mut root_core = strip_verbatim_prefix(root);
+    while root_core.last().is_some_and(|c| SEPARATORS.contains(c)) {
+        root_core = &root_core[..root_core.len() - 1];
+    }
+    if root_core.len() <= 3 {
+        return false;
+    }
+    let path_core = strip_verbatim_prefix(path);
+    let fold = |u: u16| -> u16 {
+        if u == u16::from(b'/') {
+            u16::from(b'\\')
+        } else if u < 128 {
+            u16::from((u as u8).to_ascii_lowercase())
+        } else {
+            u
+        }
+    };
+    let fast_match = path_core.len() >= root_core.len()
+        && root_core
+            .iter()
+            .zip(path_core.iter())
+            .all(|(&r, &p)| fold(r) == fold(p));
+    let (matched, rest) = if fast_match {
+        (true, &path_core[root_core.len()..])
+    } else if root_core.iter().any(|&u| u >= 128) || path_core.iter().any(|&u| u >= 128) {
+        // Unicode lowercase fallback without heap allocation.
+        let norm = |u: char| if u == '/' { '\\' } else { u };
+        let mut r_chars = char::decode_utf16(root_core.iter().copied())
+            .flat_map(|c| norm(c.unwrap_or(char::REPLACEMENT_CHARACTER)).to_lowercase());
+        let mut p_chars = char::decode_utf16(path_core.iter().copied())
+            .flat_map(|c| norm(c.unwrap_or(char::REPLACEMENT_CHARACTER)).to_lowercase());
+        if !r_chars.all(|rc| p_chars.next() == Some(rc)) {
+            return false;
+        }
+        return matches!(p_chars.next(), None | Some('\\'));
+    } else {
+        (false, &[][..])
+    };
+    matched && rest.first().is_none_or(|c| SEPARATORS.contains(c))
+}
+
+/// Returns `true` when `path` already points inside any mounted non-root host
+/// directory (fixes installs living on a real `G:\` or `T:\` drive).
+fn any_drive_holds(path: &[u16]) -> bool {
+    let mut mask = NON_ROOT_MOUNT_MASK.load(Ordering::Acquire);
+    while mask != 0 {
+        let idx = mask.trailing_zeros() as usize;
+        mask &= mask - 1;
+        let ptr = DRIVES[idx].load(Ordering::Acquire);
+        if !ptr.is_null() {
+            // SAFETY: entries stored in `DRIVES` live for process lifetime (`RETIRED_DRIVES`).
+            let root = unsafe { &(*ptr).root };
+            if root_holds(root, path) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn store_drive_slot(slot: &AtomicPtr<DriveEntry>, root: Vec<u16>) {
     let new_ptr = Box::into_raw(Box::new(DriveEntry {
         root: root.into_boxed_slice(),
@@ -97,6 +186,15 @@ fn store_drive_slot(slot: &AtomicPtr<DriveEntry>, root: Vec<u16>) {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push(unsafe { Box::from_raw(old) });
+    }
+}
+
+fn set_non_root_mask(idx: usize, non_root: bool) {
+    let bit = 1u32 << idx;
+    if non_root {
+        NON_ROOT_MOUNT_MASK.fetch_or(bit, Ordering::Release);
+    } else {
+        NON_ROOT_MOUNT_MASK.fetch_and(!bit, Ordering::Release);
     }
 }
 
@@ -219,7 +317,10 @@ pub fn mount(root: &Path) -> Option<char> {
         host >> idx & 1 == 0 && DRIVES[idx].load(Ordering::Relaxed).is_null()
     })?;
     tracing::debug!(drive = %char::from(letter), root = %root.display(), "virtual drive: mounted");
-    store_drive_slot(&DRIVES[usize::from(letter - b'A')], wide);
+    let idx = usize::from(letter - b'A');
+    let non_root = is_non_root_dir(&wide);
+    store_drive_slot(&DRIVES[idx], wide);
+    set_non_root_mask(idx, non_root);
     Some(letter.into())
 }
 
@@ -238,7 +339,10 @@ pub fn mount_at(letter: char, root: &Path) {
     let hides_host_drive = unsafe { GetLogicalDrives() } >> index & 1 != 0;
     tracing::debug!(drive = %letter, root = %root.display(), hides_host_drive, "virtual drive: mounted");
     let _guard = MOUNT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    store_drive_slot(&DRIVES[index as usize], root_wide(root));
+    let wide = root_wide(root);
+    let non_root = is_non_root_dir(&wide);
+    store_drive_slot(&DRIVES[index as usize], wide);
+    set_non_root_mask(index as usize, non_root);
     if letter == 'T' {
         let abs = std::path::absolute(root).unwrap_or_else(|_| root.to_owned());
         if let Some(parent) = abs.parent() {
@@ -296,7 +400,7 @@ impl SmallWidePath {
         }
     }
 
-    fn as_slice(&self) -> &[u16] {
+    pub(crate) fn as_slice(&self) -> &[u16] {
         match self {
             Self::Inline { buf, len } => &buf[..*len],
             Self::Heap(v) => v.as_slice(),
@@ -425,10 +529,25 @@ fn split_virtual(path: &[u16]) -> Option<(&[u16], u16, &[u16])> {
     Some((prefix, u16::from(letter.to_ascii_uppercase()), &rest[2..]))
 }
 
+/// Lock-free check for whether the virtual drive backing `path` is mounted and
+/// its host root directory currently exists on disk.
+pub(crate) fn mounted_root_exists(path: &[u16]) -> bool {
+    let Some((_, letter, _)) = split_virtual(path) else {
+        return false;
+    };
+    let Some(root) = lookup_drive(letter) else {
+        return false;
+    };
+    PathBuf::from(String::from_utf16_lossy(root)).is_dir()
+}
+
 /// Lock-free stack-buffered virtual path rewrite (`0` locks, `0` allocs <= 260 units).
 pub(crate) fn translate_small(path: &[u16]) -> Option<SmallWidePath> {
     let (prefix, letter, tail) = split_virtual(path)?;
     let root = lookup_drive(letter)?;
+    if any_drive_holds(path) {
+        return None;
+    }
     record_fast_hit();
     Some(mounted_path_small(prefix, root, tail))
 }
@@ -515,6 +634,9 @@ fn build_game_overlay(prefix: &[u16], game_root: &[u16], overlay_root: &[u16], t
 fn game_overlay_for_slice(path: &[u16]) -> Option<GameOverlay> {
     let (prefix, letter, tail) = split_virtual(path)?;
     if letter != u16::from(b'G') {
+        return None;
+    }
+    if any_drive_holds(path) {
         return None;
     }
     let overlay_root = active_overlay_root()?;
@@ -2275,6 +2397,7 @@ mod tests {
         OVERLAY_HAS_FILES.store(false, Ordering::Release);
         OVERLAY_HAS_TOMBSTONES.store(false, Ordering::Release);
         OVERLAY_ENV_OVERRIDE.store(0, Ordering::Relaxed);
+        NON_ROOT_MOUNT_MASK.store(0, Ordering::Release);
     }
 
     #[test]
@@ -2416,5 +2539,55 @@ mod tests {
 
         clear_global_mounts_for_test();
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn drive_holds_prevents_double_prefix_for_real_g_and_t_installs() {
+        let _serial = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        clear_global_mounts_for_test();
+        mount_at('G', Path::new(r"G:\GTAVI"));
+        mount_at('T', Path::new(r"G:\GTAVI_Temp"));
+
+        // Already-expanded host paths on G:\ or T:\ pass through untouched.
+        for already in [
+            r"G:\GTAVI",
+            r"G:\GTAVI\data\pack.rpf",
+            r"g:/gtavi/data/pack.rpf",
+            r"\\?\G:\GTAVI\data\pack.rpf",
+            r"G:\GTAVI_Temp\scratch.tmp",
+        ] {
+            let w: Vec<u16> = already.encode_utf16().collect();
+            assert!(translate_small(&w).is_none(), "must not double-prefix {already}");
+            assert!(game_overlay_for_slice(&w).is_none(), "overlay must skip {already}");
+        }
+
+        // Virtual G:\ paths outside the mounted prefix still expand normally.
+        let virt: Vec<u16> = r"G:\data\pack.rpf".encode_utf16().collect();
+        assert_eq!(
+            String::from_utf16(translate_small(&virt).unwrap().as_slice()).unwrap(),
+            "G:\\GTAVI\\data\\pack.rpf\0"
+        );
+        // Sibling directory sharing a string prefix must still expand.
+        let sib: Vec<u16> = r"G:\GTAVI_backup\a.bin".encode_utf16().collect();
+        assert_eq!(
+            String::from_utf16(translate_small(&sib).unwrap().as_slice()).unwrap(),
+            "G:\\GTAVI\\GTAVI_backup\\a.bin\0"
+        );
+        // Drive root alone must never claim to hold every path on its drive.
+        assert!(!root_holds(&root_wide(Path::new(r"G:\")), &virt));
+        assert!(root_holds(
+            &root_wide(Path::new(r"G:\GTAVI")),
+            &r"G:\GTAVI\x.rpf".encode_utf16().collect::<Vec<_>>()
+        ));
+        assert!(root_holds(
+            &root_wide(Path::new(r"G:\JÖE\GTAVI")),
+            &r"g:/jöe/gtavi/x.rpf".encode_utf16().collect::<Vec<_>>()
+        ));
+        assert!(!root_holds(
+            &root_wide(Path::new(r"G:\JÖE\GTAVI")),
+            &r"g:/jöe/gtavi_2/x.rpf".encode_utf16().collect::<Vec<_>>()
+        ));
+
+        clear_global_mounts_for_test();
     }
 }
