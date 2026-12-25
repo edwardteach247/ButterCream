@@ -2270,7 +2270,7 @@ pub(crate) fn scoped_gates_for_test(
     program: Option<&crate::NativeProgram>,
     sited: bool,
     alike: bool,
-) -> [(&'static str, bool); 21] {
+) -> [(&'static str, bool); 22] {
     scoped_gates(h, program, sited, alike)
 }
 

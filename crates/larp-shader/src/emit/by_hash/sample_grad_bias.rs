@@ -87,7 +87,7 @@ pub(in crate::emit) fn enabled() -> bool {
 
 static APPLIED_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-pub(in crate::emit) fn applied_count() -> u64 {
+pub fn applied_count() -> u64 {
     APPLIED_COUNT.load(std::sync::atomic::Ordering::Relaxed)
 }
 
