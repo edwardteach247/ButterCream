@@ -26,6 +26,7 @@ const SCOPED_SOURCES: &[&str] = &[
     "emit/bitcode/opt/use_recompute/measured.rs",
     "emit/bitcode/pairs.rs",
     "emit/bvh_lift.rs",
+    "emit/by_hash/sample_grad_bias.rs",
     "emit/exchanges.rs",
     "emit/intersect.rs",
     "emit/legacy/bary.rs",

@@ -5627,6 +5627,7 @@ fn log_translator_stage0_totals() {
     let (wavec_barriers, wavec_lds, cbuffer_rows_fused, loop_guard_breaks) =
         larp_shader::emit::wavec_ir_stage0_stats();
     let abi = larp_shader::emit::abi_stage0_stats();
+    let direct = larp_shader::emit::direct_binding_stats();
     let sm66_direct_heap_ops = larp_shader::emit::sm66_direct_heap_ops();
     if flm3_guards > 0
         || flm3_fmads > 0
@@ -5640,6 +5641,7 @@ fn log_translator_stage0_totals() {
         || abi.promoted_cbvs > 0
         || abi.promoted_srvs > 0
         || abi.bundled_views > 0
+        || direct.direct_manifests > 0
         || sm66_direct_heap_ops > 0
     {
         tracing::info!(
@@ -5655,6 +5657,11 @@ fn log_translator_stage0_totals() {
             abi_cbvs = abi.promoted_cbvs,
             abi_srvs = abi.promoted_srvs,
             abi_bundled = abi.bundled_views,
+            direct_manifests = direct.direct_manifests,
+            direct_cbv_slots = direct.direct_cbv_slots,
+            direct_root_srv_slots = direct.direct_root_srv_slots,
+            direct_bundled_views = direct.direct_bundled_views,
+            direct_sampler_runs = direct.direct_sampler_runs,
             sm66_direct_heap_ops,
             "shader translator: Audit Wave B session totals (FLM3/Blackwell-4K/WaveC-IR/ABI)"
         );

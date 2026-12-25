@@ -71,6 +71,8 @@ mod loop_guard_break;
 mod mesh_fold_v2;
 pub(super) mod pressure;
 mod revert;
+#[path = "../by_hash/sample_grad_bias.rs"]
+pub(in crate::emit) mod sample_grad_bias;
 pub(crate) mod scene;
 mod signs;
 pub(in crate::emit) mod sm120_picks;
@@ -3267,6 +3269,7 @@ impl Module {
         // stay at the join they are made in.
         if crate::emit::by_hash::current_hash() == ROAD_MATERIAL && !self.blocks.is_empty() {
             p.run(self, "road_normal_gradients", Self::road_normal_gradients);
+            p.run(self, "sample_grad_bias", sample_grad_bias::apply);
         }
         // Last: side-entered loop tail duplication (`17-revive` / `Edynu`, 1/8 budget rollback).
         if passes & TAILS != 0 && !self.blocks.is_empty() {

@@ -356,49 +356,6 @@ fn skip_quad_fallback(hash: &str, stage: &str) -> bool {
     })
 }
 
-/// `W17B-2` (`01-vodka 1951ae2f` + `31f7b409`, `#4431/#5267`): concrete road
-/// material pixel shader (`PS_TexturedDeferred`) that takes back the title's
-/// negative upscaler mip bias on its four normal-map `SampleGrad` reads only.
-///
-/// ButterCream builds `d4f7cbbbf181e452.pixel.hlsl` against `view_heap_layout.hlsli`
-/// (`TITLE_LIMIT`/`HEAP_VIEW_SLOT`/`NULL_SLOT`), so both the 1M (`999_999` /
-/// `606_783`) and 2M (`2_097_151` / `1_703_935`) heap variants are emitted.
-/// It is still gated so it only runs when:
-/// - the active view-heap layout matches a complete published pair (never unset
-///   `(0, 1)` or half-published `(999_999, 1)` / `(999_999, 606_782)`), and
-/// - the title's secondary upscaler mip bias is active without a non-zero numeric
-///   `LARP_MIP_BIAS` override (`crate::sampler::secondary_bias_enabled()`, default
-///   OFF in ButterCream; `manual_mip_bias` in settings is currently `untested` with
-///   no runtime reader).
-const ROADS: &[ReplacementKey] = &[(ReplacementHash(0xd4f7_cbbb_f181_e452), "pixel")];
-
-fn is_packaged_road(hash: ReplacementHash, stage: &str) -> bool {
-    ROADS.contains(&(hash, stage))
-}
-
-fn upscaler_bias_is_whole_for(secondary_bias: bool, mip_bias_raw: Option<&str>) -> bool {
-    let by_hand = mip_bias_raw.is_some_and(|v| {
-        matches!(crate::mip_bias::parse(v), crate::mip_bias::Mode::Offset(off) if off != 0.0)
-    });
-    secondary_bias && !by_hand
-}
-
-fn upscaler_bias_is_whole() -> bool {
-    static WHOLE: OnceLock<bool> = OnceLock::new();
-    *WHOLE.get_or_init(|| {
-        upscaler_bias_is_whole_for(
-            crate::sampler::secondary_bias_enabled(),
-            std::env::var(crate::mip_bias::SWITCH).ok().as_deref(),
-        )
-    })
-}
-
-fn road_supported(null: u32, heap_view: u32, whole_bias: bool) -> bool {
-    let known_layout =
-        (null == 999_999 && heap_view == 606_783) || (null == 2_097_151 && heap_view == 1_703_935);
-    known_layout && whole_bias
-}
-
 /// `W16A-11 #12` (`01-vodka 6a35f10`, #4902): reject known pre-v0.9.0 8-bit lighting-tile
 /// replacement DXIL packs before gameplay or shader preparation.
 const LEGACY_TILE_DXIL: &[(usize, &str)] = &[
@@ -1090,15 +1047,6 @@ fn file(hash: ReplacementHash, stage: &str) -> Option<&'static File> {
     if skip_raw_material(hash, stage) {
         return None;
     }
-    if is_packaged_road(hash, stage)
-        && !road_supported(
-            larp_shader::emit::view_heap_limit(),
-            larp_shader::emit::heap_view_slot(),
-            upscaler_bias_is_whole(),
-        )
-    {
-        return None;
-    }
     let file = files().get(&(hash, stage))?;
     select_variant(hash, file)
 }
@@ -1328,7 +1276,6 @@ fn folder_identity(dir: &Path) -> [u8; 32] {
         u8::from(larp_shader::emit::indirection_table_enabled()),
         u8::from(intel_low_scratch()),
         u8::from(battlemage_copies()),
-        u8::from(upscaler_bias_is_whole()),
         u8::from(sprite_wave64_allowed_by_env()),
         u8::from(trail_wave64_allowed_by_env()),
     ]);
@@ -5935,86 +5882,6 @@ mod tests {
         // Positions-reading and non-RT hashes must never be deferred by the pilot cohort.
         assert!(!skip_bvh_lift_pilot_for("08e50a381bf0a55d", "compute", true));
         assert!(!skip_bvh_lift_pilot_for("a1bf269d5b19f025", "compute", true));
-    }
-
-    #[test]
-    fn packaged_road_needs_known_heap_layout_and_whole_bias() {
-        assert!(road_supported(999_999, 606_783, true));
-        assert!(road_supported(2_097_151, 1_703_935, true));
-        for (null, heap_view, whole) in [
-            (999_999, 606_783, false),
-            (2_097_151, 1_703_935, false),
-            (999_999, 606_782, true),
-            (2_097_151, 606_783, true),
-            // Half published, and not told at all.
-            (999_999, 1, true),
-            (0, 1, true),
-        ] {
-            assert!(!road_supported(null, heap_view, whole), "{null}/{heap_view}/{whole}");
-        }
-        let road = ReplacementHash(0xd4f7_cbbb_f181_e452);
-        assert!(is_packaged_road(road, "pixel"));
-        assert!(!is_packaged_road(road, "compute"));
-        assert!(!is_packaged_road(ReplacementHash(0x1234), "pixel"));
-    }
-
-    /// Ported from `01-vodka 31f7b409`: agrees across env parsing and process-global
-    /// `upscaler_bias_is_whole()` using ButterCream's `LARP_SAMPLER_SECONDARY_BIAS`
-    /// and `LARP_MIP_BIAS` levers.
-    #[test]
-    fn preparation_and_the_game_agree_on_the_upscaler_bias() {
-        for secondary in [false, true] {
-            for (mip_bias, expected) in [
-                (None, secondary),
-                (Some(""), secondary),
-                (Some("auto"), secondary),
-                (Some("auto-soft"), secondary),
-                (Some("0"), secondary),
-                (Some("-0.5"), false),
-                (Some("0.5"), false),
-            ] {
-                assert_eq!(
-                    upscaler_bias_is_whole_for(secondary, mip_bias),
-                    expected,
-                    "secondary={secondary} mip_bias={mip_bias:?}"
-                );
-            }
-        }
-        const CHILD: &str = "LARP_TEST_WHOLE_BIAS";
-        let cases: [(Option<&str>, Option<&str>, bool); 6] = [
-            (None, None, false),
-            (Some("0"), None, false),
-            (Some("1"), None, true),
-            (Some("1"), Some("auto"), true),
-            (Some("1"), Some("-0.5"), false),
-            (Some("1"), Some("0"), true),
-        ];
-        let Ok(case) = std::env::var(CHILD) else {
-            for (n, &(sec, mip, _)) in cases.iter().enumerate() {
-                let mut child = std::process::Command::new(std::env::current_exe().unwrap());
-                child
-                    .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
-                    .env(CHILD, n.to_string());
-                match sec {
-                    Some(v) => child.env("LARP_SAMPLER_SECONDARY_BIAS", v),
-                    None => child.env_remove("LARP_SAMPLER_SECONDARY_BIAS"),
-                };
-                match mip {
-                    Some(v) => child.env(crate::mip_bias::SWITCH, v),
-                    None => child.env_remove(crate::mip_bias::SWITCH),
-                };
-                let output = child.output().unwrap();
-                let stdout = String::from_utf8_lossy(&output.stdout);
-                assert!(
-                    output.status.success() && stdout.contains("1 passed;"),
-                    "case {n}: {stdout}{}",
-                    String::from_utf8_lossy(&output.stderr)
-                );
-            }
-            return;
-        };
-        let n = case.parse::<usize>().unwrap();
-        assert_eq!(upscaler_bias_is_whole(), cases[n].2);
     }
 
     #[test]

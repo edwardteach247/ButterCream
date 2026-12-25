@@ -1354,6 +1354,7 @@ const SHADOW_ATLAS_LINEAR_IR_TAG: u64 = 61;
 const FINITE_DECALS_TAG: u64 = 62;
 const FENCED_MEETINGS_TAG: u64 = 63;
 const UINT_IMAGE_TAG: u64 = 64;
+const ROAD_SAMPLE_GRAD_BIAS_TAG: u64 = 65;
 
 /// The lowering details of the program in `c`.
 pub(super) fn lowering(c: &Container) -> Lowering {
@@ -2157,6 +2158,14 @@ fn rules_for_with_phone(
             any = true;
         }
     }
+    // (tag 65) `ROAD_MATERIAL` (`d4f7cbbbf181e452`) native normal-map `sampleGrad` bias undo
+    // when `LARP_SAMPLER_SECONDARY_BIAS=1` (retires 4,986-LOC `d4f7cbbbf181e452.pixel.hlsl`).
+    if h == 0xd4f7_cbbb_f181_e452 && super::bitcode::opt::sample_grad_bias::enabled() {
+        f.u64(ROAD_SAMPLE_GRAD_BIAS_TAG);
+        f.u32(super::shader::view_heap_limit());
+        f.u32(super::shader::heap_view_slot());
+        any = true;
+    }
     any |= raw_sites::feed_rr_raw(h, &mut f);
     if any { *f.0.finalize().as_bytes() } else { NO_RULES }
 }
@@ -2170,7 +2179,7 @@ fn scoped_gates(
     program: Option<&crate::NativeProgram>,
     sited: bool,
     alike: bool,
-) -> [(&'static str, bool); 21] {
+) -> [(&'static str, bool); 22] {
     let all = program.is_none() || sited;
     let ms = program.as_ref().is_none_or(|p| {
         p.stage == crate::HwStage::Ms || matches!(p.io, crate::native::StageIo::Ms(_))
@@ -2219,6 +2228,7 @@ fn scoped_gates(
         ("emit/bitcode/opt/use_recompute.rs", b2_recompute),
         ("emit/bitcode/opt/use_recompute/measured.rs", b2_recompute_measured),
         ("emit/bitcode/pairs.rs", needs_pairs),
+        ("emit/by_hash/sample_grad_bias.rs", h == 0xd4f7_cbbb_f181_e452),
         ("emit/exchanges.rs", all || wave32_cs64),
         ("emit/intersect.rs", all || features.bvh),
         ("emit/lower/perm.rs", all || features.perm_or_movrel),
