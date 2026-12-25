@@ -7524,7 +7524,8 @@ fn record_plain_pod_or_com(
     if crate::host::frame_compiler::enabled() {
         let pod_only = pod_skip_worker_com(list.id());
         if pod_only {
-            if !list.has_unrecorded_barriers()
+            let unrec = list.has_unrecorded_barriers();
+            if !unrec
                 && crate::host::frame_compiler::pod_record_host_barriers(
                     list.id(),
                     pod_queue_id(list),
@@ -7534,6 +7535,18 @@ fn record_plain_pod_or_com(
                 )
             {
                 return;
+            }
+            static LOGGED_SUB: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+            let bit = if unrec { 1u8 } else { 2u8 };
+            if (LOGGED_SUB.fetch_or(bit, std::sync::atomic::Ordering::Relaxed) & bit) == 0 {
+                tracing::info!(
+                    target: "larp_gpu::barriers",
+                    unrecorded_barriers = unrec,
+                    globals = globals.len(),
+                    buffers = buffers.len(),
+                    textures = textures.len(),
+                    "barriers: record_plain_pod_or_com TexBarrier fallback sub-reason (logged once)"
+                );
             }
             list.materialize_pod_prefix(
                 crate::host::frame_compiler::PodFallbackReason::TexBarrier,

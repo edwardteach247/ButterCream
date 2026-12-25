@@ -62,6 +62,7 @@ pub enum IrOpcode {
     Marker = 38,
     SyncBoundary = 39,
     RtBuild = 40,
+    WriteBufferImmediate = 41,
 }
 
 impl IrOpcode {
@@ -108,6 +109,7 @@ impl IrOpcode {
             38 => Self::Marker,
             39 => Self::SyncBoundary,
             40 => Self::RtBuild,
+            41 => Self::WriteBufferImmediate,
             _ => return None,
         })
     }
@@ -330,6 +332,14 @@ pub struct RtBuildIr {
     pub build_kind: u32,
 }
 
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct WriteBufferImmediateIr {
+    pub gpu_va: u64,
+    pub value: u32,
+    pub mode: u32,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum IrCmd {
     Nop,
@@ -461,6 +471,7 @@ pub enum IrCmd {
         kind: SyncKind,
     },
     RtBuild(RtBuildIr),
+    WriteBufferImmediate(WriteBufferImmediateIr),
 }
 
 /// Read-only buffer access summary exposed to `larp-rendergraph` (Lane 3).
@@ -1024,6 +1035,12 @@ fn encode_cmd_payload(cmd: &IrCmd, w: &mut BufWriter) -> (IrOpcode, u8, u16) {
             w.u32(rb.build_kind);
             (IrOpcode::RtBuild, 0, 0)
         }
+        IrCmd::WriteBufferImmediate(wb) => {
+            w.u64(wb.gpu_va);
+            w.u32(wb.value);
+            w.u32(wb.mode);
+            (IrOpcode::WriteBufferImmediate, 0, 0)
+        }
     }
 }
 
@@ -1366,6 +1383,11 @@ fn decode_cmd_payload(
             input_gpu_va: r.u64()?,
             prim_or_inst_count: r.u32()?,
             build_kind: r.u32()?,
+        }),
+        IrOpcode::WriteBufferImmediate => IrCmd::WriteBufferImmediate(WriteBufferImmediateIr {
+            gpu_va: r.u64()?,
+            value: r.u32()?,
+            mode: r.u32()?,
         }),
     };
     if r.rem() != 0 {
@@ -1894,6 +1916,10 @@ pub fn summarize_ir_stream(batch_index: u32, stream: &IrStream) -> Result<PodPas
                 s.rt_build_count += 1;
                 s.weight += 16;
             }
+            IrCmd::WriteBufferImmediate(_) => {
+                s.copy_count += 1;
+                s.weight += 1;
+            }
             IrCmd::SyncBoundary { fence_value, kind, .. } => match kind {
                 SyncKind::FenceWait => s.wait_fence = Some(fence_value),
                 SyncKind::FenceSignal => s.signal_fence = Some(fence_value),
@@ -2237,5 +2263,28 @@ mod tests {
         assert_eq!(summary.kind, PodPassKind::ComputePass);
         assert!(summary.is_compute_only);
         assert_eq!(summary.dispatch_count, 1);
+
+        let mut lbl = IrStream::new(0, 0, 2);
+        lbl.push(&IrCmd::WriteBufferImmediate(WriteBufferImmediateIr {
+            gpu_va: 0x0000_0001_2345_6780,
+            value: 0xCAFE_BABE,
+            mode: 2,
+        }));
+        let decoded = lbl.decode_all().unwrap();
+        assert_eq!(
+            decoded,
+            vec![IrCmd::WriteBufferImmediate(WriteBufferImmediateIr {
+                gpu_va: 0x0000_0001_2345_6780,
+                value: 0xCAFE_BABE,
+                mode: 2,
+            })]
+        );
+        let trace = BcpodTrace { frame_index: 7, flags: 0, streams: vec![lbl] };
+        let mut wire = Vec::new();
+        trace.write_to(&mut wire).unwrap();
+        let rt = BcpodTrace::read_from(&mut &wire[..]).unwrap();
+        assert_eq!(rt.streams[0].decode_all().unwrap(), decoded);
+        let lbl_sum = summarize_ir_stream(1, &rt.streams[0]).unwrap();
+        assert_eq!(lbl_sum.copy_count, 1);
     }
 }

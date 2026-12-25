@@ -140,6 +140,9 @@ pub enum SymbolId {
     // FN2-AUD.4 & FN2-P0.9: pre-free reverb room-block teardown and WM_ENTERSIZEMOVE watchdog heartbeat.
     ReverbBlocksFree,
     WatchdogHeartbeat,
+    // FN2-GFX.1: Baphomet Patch (`09-darner` `9fb71388`) loose segment list split & unawaited label word.
+    ListSplits,
+    LabelWord,
 }
 
 /// Declarative symbol descriptor stored in a [`TitleDb`].
@@ -507,6 +510,27 @@ pub const RETAIL_1_0_2_1_SYMBOLS: &[SymbolEntry] = &[
             0x56, 0x48, 0x83, 0xEC, 0x30, 0x48, 0x8D, 0x74, 0x24, 0x28, 0x48, 0x89, 0xF1
         ],
         subsystem: Subsystem::Scheduler,
+    },
+    // FN2-GFX.1: Baphomet Patch (`09-darner` `9fb71388`), verified from retail 1.0.2.1 `game_scarlett_master.exe`.
+    SymbolEntry {
+        id: SymbolId::ListSplits,
+        name: "list_splits",
+        rva: 0x0504_03A0,
+        prologue_mask: exact_bytes![
+            0x56, 0x57, 0x48, 0x83, 0xEC, 0x28, 0x8B, 0x41, 0x08, 0x48, 0x89, 0xCE, 0x39, 0xD0,
+            0x0F, 0x94
+        ],
+        subsystem: Subsystem::Graphics,
+    },
+    SymbolEntry {
+        id: SymbolId::LabelWord,
+        name: "label_word",
+        rva: 0x04ED_4670,
+        prologue_mask: exact_bytes![
+            0x56, 0x57, 0x48, 0x83, 0xEC, 0x28, 0x48, 0x8B, 0x79, 0x48, 0x89, 0xD6, 0x48, 0x85,
+            0xFF, 0x74
+        ],
+        subsystem: Subsystem::Graphics,
     },
 ];
 
@@ -1277,5 +1301,33 @@ mod tests {
                 / fn2_p07::INSTANCE_LIST_BATCH_STRIDE,
             5_500
         );
+    }
+
+    #[test]
+    fn fn2_gfx1_baphomet_symbols_and_prologues_verified() {
+        let db = TitleDb::retail_1_0_2_1();
+        let split = db.get(SymbolId::ListSplits).expect("ListSplits registered");
+        let label = db.get(SymbolId::LabelWord).expect("LabelWord registered");
+        assert_eq!(split.rva, 0x0504_03A0);
+        assert_eq!(label.rva, 0x04ED_4670);
+        assert_eq!(split.subsystem, Subsystem::Graphics);
+        assert_eq!(label.subsystem, Subsystem::Graphics);
+        assert_eq!(db.find_by_rva(0x0504_03A0).unwrap().id, SymbolId::ListSplits);
+        assert_eq!(db.find_by_rva(0x04ED_4670).unwrap().id, SymbolId::LabelWord);
+
+        let split_bytes = [
+            0x56, 0x57, 0x48, 0x83, 0xEC, 0x28, 0x8B, 0x41, 0x08, 0x48, 0x89, 0xCE, 0x39, 0xD0,
+            0x0F, 0x94,
+        ];
+        let label_bytes = [
+            0x56, 0x57, 0x48, 0x83, 0xEC, 0x28, 0x48, 0x8B, 0x79, 0x48, 0x89, 0xD6, 0x48, 0x85,
+            0xFF, 0x74,
+        ];
+        assert_eq!(db.verify_prologue_slice(&split_bytes, split, None).unwrap().bytes_checked, 16);
+        assert_eq!(db.verify_prologue_slice(&label_bytes, label, None).unwrap().bytes_checked, 16);
+        assert!(matches!(
+            db.verify_prologue_slice(&label_bytes, split, None),
+            Err(TitleDbError::PrologueMismatch { name: "list_splits", offset: 6, .. })
+        ));
     }
 }

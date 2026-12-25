@@ -31,7 +31,8 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_UAV_DIMENSION_TEXTURE2D, D3D12_UAV_DIMENSION_TEXTURE2DARRAY,
     D3D12_UAV_DIMENSION_TEXTURE2DMS, D3D12_UAV_DIMENSION_TEXTURE2DMSARRAY,
     D3D12_UAV_DIMENSION_TEXTURE3D, D3D12_UNORDERED_ACCESS_VIEW_DESC, ID3D12CommandSignature,
-    ID3D12DescriptorHeap, ID3D12PipelineState, ID3D12Resource, ID3D12RootSignature,
+    ID3D12DescriptorHeap, ID3D12PipelineState, ID3D12QueryHeap, ID3D12Resource,
+    ID3D12RootSignature,
 };
 use windows::core::Interface;
 
@@ -137,6 +138,145 @@ static STATS_FB_INDIRECT: AtomicU64 = AtomicU64::new(0);
 static STATS_FB_STATE: AtomicU64 = AtomicU64::new(0);
 static STATS_FB_OTHER: AtomicU64 = AtomicU64::new(0);
 static STATS_POD_TEX_LEGALIZED: AtomicU64 = AtomicU64::new(0);
+static STATS_BAPHOMET_LOOSE_SPLITS: AtomicU64 = AtomicU64::new(0);
+static STATS_BAPHOMET_INLINE_LABELS: AtomicU64 = AtomicU64::new(0);
+static STATS_HOST_BAR_FAIL_LOGGED: AtomicU8 = AtomicU8::new(0);
+static BAPHOMET_COALESCE_CACHE: AtomicU8 = AtomicU8::new(0);
+
+thread_local! {
+    static BAPHOMET_TLS: std::cell::Cell<(bool, bool)> = const { std::cell::Cell::new((false, false)) };
+}
+
+fn parse_baphomet_flag(raw: Option<&str>) -> bool {
+    !matches!(
+        raw.map(str::trim),
+        Some(v)
+            if v == "0"
+                || v.eq_ignore_ascii_case("off")
+                || v.eq_ignore_ascii_case("false")
+                || v.eq_ignore_ascii_case("no")
+    )
+}
+
+/// Kill-switch `LARP_BAPHOMET_COALESCE=0|1` (default `1`).
+#[inline(always)]
+pub fn baphomet_enabled() -> bool {
+    match BAPHOMET_COALESCE_CACHE.load(Ordering::Relaxed) {
+        2 => true,
+        1 => false,
+        _ => init_baphomet_enabled(),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn init_baphomet_enabled() -> bool {
+    let on = parse_baphomet_flag(std::env::var("LARP_BAPHOMET_COALESCE").ok().as_deref());
+    BAPHOMET_COALESCE_CACHE.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+    tracing::info!(
+        on,
+        "frame_compiler: Baphomet loose-split & inline label coalescing (LARP_BAPHOMET_COALESCE)"
+    );
+    on
+}
+
+/// Baphomet Patch (`0x0504_03A0` `ListSplits`, `09-darner` `9fb71388`):
+/// Marks the current recording thread `loose = true` so the open `PodStream`
+/// carries across RAGE's intra-segment list-token rotation without splitting.
+#[inline(always)]
+pub fn set_baphomet_loose_split(loose: bool) {
+    if loose && !baphomet_enabled() {
+        return;
+    }
+    if loose {
+        STATS_BAPHOMET_LOOSE_SPLITS.fetch_add(1, Ordering::Relaxed);
+    }
+    let _ = BAPHOMET_TLS.try_with(|c| {
+        let (_, label) = c.get();
+        c.set((loose, label));
+    });
+}
+
+#[inline(always)]
+pub fn baphomet_loose_split() -> bool {
+    if !baphomet_enabled() {
+        return false;
+    }
+    BAPHOMET_TLS.try_with(|c| c.get().0).unwrap_or(false)
+}
+
+#[inline(always)]
+pub fn consume_baphomet_loose_split() -> bool {
+    BAPHOMET_TLS
+        .try_with(|c| {
+            let (loose, label) = c.get();
+            if loose {
+                c.set((false, label));
+            }
+            loose && baphomet_enabled()
+        })
+        .unwrap_or(false)
+}
+
+/// Baphomet Patch (`0x04ED_4670` `LabelWord`, `09-darner` `9fb71388`):
+/// Classifies the next guest progress label write `goes_on(false)` so it stays
+/// inline inside the open `PodStream` instead of splitting or falling back.
+#[inline(always)]
+pub fn mark_unawaited_label_word() {
+    if !baphomet_enabled() {
+        return;
+    }
+    STATS_BAPHOMET_INLINE_LABELS.fetch_add(1, Ordering::Relaxed);
+    let _ = BAPHOMET_TLS.try_with(|c| {
+        let (loose, _) = c.get();
+        c.set((loose, true));
+    });
+}
+
+#[inline(always)]
+pub fn consume_unawaited_label_word() -> bool {
+    BAPHOMET_TLS
+        .try_with(|c| {
+            let (loose, label) = c.get();
+            if label {
+                c.set((loose, false));
+            }
+            label && baphomet_enabled()
+        })
+        .unwrap_or(false)
+}
+
+/// Records an unawaited Baphomet `LabelWord` inline as `WriteBufferImmediate`
+/// inside `list_id`'s open `PodStream` when `LARP_POD_FRAME_COMPILER=1` and
+/// `LARP_BAPHOMET_COALESCE=1`.
+#[inline(always)]
+pub fn baphomet_inline_label_word(
+    list_id: u64,
+    queue_id: u32,
+    dst_va: u64,
+    value: u32,
+    mode: u32,
+) -> bool {
+    if !enabled() || !baphomet_enabled() || dst_va == 0 {
+        return false;
+    }
+    let _ = consume_unawaited_label_word();
+    STATS_BAPHOMET_INLINE_LABELS.fetch_add(1, Ordering::Relaxed);
+    pod_record_write_buffer_immediate(list_id, queue_id, dst_va, value, mode);
+    true
+}
+
+/// C-ABI bridge called by `apps/larp/src/baphomet.rs` (`0x0504_03A0`).
+#[unsafe(no_mangle)]
+pub extern "C" fn larp_baphomet_set_loose_split(loose: bool) {
+    set_baphomet_loose_split(loose);
+}
+
+/// C-ABI bridge called by `apps/larp/src/baphomet.rs` (`0x04ED_4670`).
+#[unsafe(no_mangle)]
+pub extern "C" fn larp_baphomet_mark_unawaited_label_word() {
+    mark_unawaited_label_word();
+}
 pub(crate) static STATS_POD_REJ: [AtomicU64; 10] = [
     AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
     AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
@@ -216,6 +356,8 @@ pub(crate) struct FrameCompilerStats {
     pub(crate) fb_indirect: u64,
     pub(crate) fb_state: u64,
     pub(crate) fb_other: u64,
+    pub(crate) baphomet_loose_splits: u64,
+    pub(crate) baphomet_inline_labels: u64,
 }
 
 pub(crate) fn frame_compiler_stats() -> FrameCompilerStats {
@@ -243,6 +385,8 @@ pub(crate) fn frame_compiler_stats() -> FrameCompilerStats {
         fb_indirect: STATS_FB_INDIRECT.load(Ordering::Relaxed),
         fb_state: STATS_FB_STATE.load(Ordering::Relaxed),
         fb_other: STATS_FB_OTHER.load(Ordering::Relaxed),
+        baphomet_loose_splits: STATS_BAPHOMET_LOOSE_SPLITS.load(Ordering::Relaxed),
+        baphomet_inline_labels: STATS_BAPHOMET_INLINE_LABELS.load(Ordering::Relaxed),
     }
 }
 
@@ -499,6 +643,7 @@ pub(crate) struct PodListCapture {
     heap_map: FastMap<usize, u64>,
     resource_map: FastMap<usize, u64>,
     cmd_sig_map: FastMap<usize, u64>,
+    query_heap_map: FastMap<usize, u64>,
     rtv_map: FastMap<ViewSnapshotKey, u64>,
     dsv_map: FastMap<ViewSnapshotKey, u64>,
     uav_map: FastMap<ViewSnapshotKey, u64>,
@@ -519,6 +664,7 @@ impl PodListCapture {
             heap_map: FastMap::default(),
             resource_map: FastMap::default(),
             cmd_sig_map: FastMap::default(),
+            query_heap_map: FastMap::default(),
             rtv_map: FastMap::default(),
             dsv_map: FastMap::default(),
             uav_map: FastMap::default(),
@@ -539,6 +685,7 @@ impl PodListCapture {
             heap_map: FastMap::default(),
             resource_map: FastMap::default(),
             cmd_sig_map: FastMap::default(),
+            query_heap_map: FastMap::default(),
             rtv_map: FastMap::default(),
             dsv_map: FastMap::default(),
             uav_map: FastMap::default(),
@@ -563,6 +710,7 @@ impl PodListCapture {
         self.heap_map.clear();
         self.resource_map.clear();
         self.cmd_sig_map.clear();
+        self.query_heap_map.clear();
         self.rtv_map.clear();
         self.dsv_map.clear();
         self.uav_map.clear();
@@ -582,6 +730,7 @@ impl PodListCapture {
         self.heap_map.clear();
         self.resource_map.clear();
         self.cmd_sig_map.clear();
+        self.query_heap_map.clear();
         self.rtv_map.clear();
         self.dsv_map.clear();
         self.uav_map.clear();
@@ -659,6 +808,18 @@ impl PodListCapture {
     }
 
     #[inline]
+    fn intern_query_heap(&mut self, heap: &ID3D12QueryHeap) -> u64 {
+        let key = heap.as_raw() as usize;
+        if !self.query_heap_map.contains_key(&key) {
+            let idx = self.res.query_heaps.len() as u64;
+            self.res.query_heaps.push(heap.clone());
+            self.query_heap_map.insert(key, idx);
+        }
+        // Return the pinned raw COM pointer so `OffsetRemap` sub-slices never mis-index.
+        key as u64
+    }
+
+    #[inline]
     fn intern_rtv(
         &mut self,
         res: Option<&ID3D12Resource>,
@@ -731,6 +892,7 @@ impl PodListCapture {
             self.heap_map.clear();
             self.resource_map.clear();
             self.cmd_sig_map.clear();
+            self.query_heap_map.clear();
             self.rtv_map.clear();
             self.dsv_map.clear();
             self.uav_map.clear();
@@ -1074,6 +1236,8 @@ pub(crate) fn seal_list_stream(list_id: u64) {
 
 #[inline(never)]
 fn seal_list_stream_slow(list_id: u64) {
+    let _ = consume_baphomet_loose_split();
+    let _ = consume_unawaited_label_word();
     let taken_from_tls = TLS_POD_CACHE
         .try_with(|cell| {
             let mut cache = cell.borrow_mut();
@@ -1890,6 +2054,152 @@ pub(crate) fn pod_record_shading_rate(
 }
 
 #[inline(always)]
+pub(crate) fn pod_record_shading_rate_image(
+    list_id: u64,
+    queue_id: u32,
+    image: Option<&ID3D12Resource>,
+) {
+    if !enabled() {
+        return;
+    }
+    with_active_capture(list_id, queue_id, |entry| {
+        let idx = image.map_or(POD_HANDLE_NONE, |res| entry.intern_resource(res));
+        let stream = entry.ensure_stream(queue_id, list_id);
+        write_state_bind(
+            &mut PodStreamWriter::new(stream),
+            StateBindOp::ShadingRateImage(idx),
+        );
+    });
+}
+
+#[inline(always)]
+pub(crate) fn pod_record_write_buffer_immediate(
+    list_id: u64,
+    queue_id: u32,
+    dst_gpu_va: u64,
+    value: u32,
+    mode: u32,
+) {
+    if !enabled() || dst_gpu_va == 0 {
+        return;
+    }
+    with_active_capture(list_id, queue_id, |entry| {
+        let payload = WriteBufferImmediatePod { dst_gpu_va, value, mode };
+        let stream = entry.ensure_stream(queue_id, list_id);
+        PodStreamWriter::new(stream).write_copy(
+            CopyOp {
+                src_addr: POD_HANDLE_NONE,
+                dst_addr: POD_HANDLE_NONE,
+                len_bytes: 1,
+                kind: COPY_KIND_WRITE_BUFFER_IMMEDIATE,
+                flags: 0,
+            },
+            OPCODE_FLAG_HAS_PAYLOAD,
+            pod_slice_bytes(std::slice::from_ref(&payload)),
+        );
+    });
+}
+
+#[inline(always)]
+pub(crate) fn pod_record_begin_query(
+    list_id: u64,
+    queue_id: u32,
+    heap: &ID3D12QueryHeap,
+    query_type: i32,
+    index: u32,
+) {
+    if !enabled() {
+        return;
+    }
+    with_active_capture(list_id, queue_id, |entry| {
+        let query_heap_raw = entry.intern_query_heap(heap);
+        let payload = QueryOpPod { query_heap_raw, query_type, index };
+        let stream = entry.ensure_stream(queue_id, list_id);
+        PodStreamWriter::new(stream).write_copy(
+            CopyOp {
+                src_addr: POD_HANDLE_NONE,
+                dst_addr: POD_HANDLE_NONE,
+                len_bytes: 1,
+                kind: COPY_KIND_BEGIN_QUERY,
+                flags: 0,
+            },
+            OPCODE_FLAG_HAS_PAYLOAD,
+            pod_slice_bytes(std::slice::from_ref(&payload)),
+        );
+    });
+}
+
+#[inline(always)]
+pub(crate) fn pod_record_end_query(
+    list_id: u64,
+    queue_id: u32,
+    heap: &ID3D12QueryHeap,
+    query_type: i32,
+    index: u32,
+) {
+    if !enabled() {
+        return;
+    }
+    with_active_capture(list_id, queue_id, |entry| {
+        let query_heap_raw = entry.intern_query_heap(heap);
+        let payload = QueryOpPod { query_heap_raw, query_type, index };
+        let stream = entry.ensure_stream(queue_id, list_id);
+        PodStreamWriter::new(stream).write_copy(
+            CopyOp {
+                src_addr: POD_HANDLE_NONE,
+                dst_addr: POD_HANDLE_NONE,
+                len_bytes: 1,
+                kind: COPY_KIND_END_QUERY,
+                flags: 0,
+            },
+            OPCODE_FLAG_HAS_PAYLOAD,
+            pod_slice_bytes(std::slice::from_ref(&payload)),
+        );
+    });
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn pod_record_resolve_query_data(
+    list_id: u64,
+    queue_id: u32,
+    heap: &ID3D12QueryHeap,
+    query_type: i32,
+    start_index: u32,
+    num_queries: u32,
+    dst_buffer: &ID3D12Resource,
+    dst_buffer_offset: u64,
+) {
+    if !enabled() || num_queries == 0 {
+        return;
+    }
+    with_active_capture(list_id, queue_id, |entry| {
+        let query_heap_raw = entry.intern_query_heap(heap);
+        let dst_idx = entry.intern_resource(dst_buffer);
+        let payload = ResolveQueryDataPod {
+            query_heap_raw,
+            start_index,
+            num_queries,
+            query_type,
+            _pad: 0,
+            dst_buffer_offset,
+        };
+        let stream = entry.ensure_stream(queue_id, list_id);
+        PodStreamWriter::new(stream).write_copy(
+            CopyOp {
+                src_addr: POD_HANDLE_NONE,
+                dst_addr: dst_idx,
+                len_bytes: u64::from(num_queries),
+                kind: COPY_KIND_RESOLVE_QUERY_DATA,
+                flags: 0,
+            },
+            OPCODE_FLAG_HAS_PAYLOAD,
+            pod_slice_bytes(std::slice::from_ref(&payload)),
+        );
+    });
+}
+
+#[inline(always)]
 pub(crate) fn pod_record_copy_resource(
     list_id: u64,
     queue_id: u32,
@@ -2374,18 +2684,36 @@ pub(crate) fn pod_record_host_barriers(
 
     // Pre-validate buffers and textures with zero allocations so any fail-closed
     // case exits cleanly without mutating the stream.
+    let log_bar_fail = |bit: u8, why: &'static str, extra: u32| {
+        let prev = STATS_HOST_BAR_FAIL_LOGGED.fetch_or(bit, Ordering::Relaxed);
+        if (prev & bit) == 0 {
+            tracing::info!(
+                target: "larp_gpu::frame_compiler",
+                why,
+                extra,
+                "frame_compiler: pod_record_host_barriers fail-closed sub-reason (logged once)"
+            );
+        }
+    };
     for b in buffers {
         let (_, _, raw, _, _) = b.pod_fields();
         if raw.is_null() {
+            log_bar_fail(1 << 0, "null_buf", 0);
             return false;
         }
     }
     for t in textures {
         let (sync, access, layout, raw, sub, _) = t.pod_fields();
-        if raw.is_null()
-            || !is_valid_pod_tex_sub(sub)
-            || legalize_pod_tex_after(sync[1], access[1], layout[1]).is_none()
-        {
+        if raw.is_null() {
+            log_bar_fail(1 << 1, "null_tex", 0);
+            return false;
+        }
+        if !is_valid_pod_tex_sub(sub) {
+            log_bar_fail(1 << 2, "bad_sub", sub[1]);
+            return false;
+        }
+        if legalize_pod_tex_after(sync[1], access[1], layout[1]).is_none() {
+            log_bar_fail(1 << 3, "bad_after_undef", sync[1]);
             return false;
         }
     }
@@ -2713,7 +3041,12 @@ pub(crate) fn maybe_log_stats() {
             sink_mat_double_skipped = sink_stats.mat_double_skipped,
             sink_mat_empty = sink_stats.mat_empty,
             sink_mat_errors = sink_stats.mat_errors,
-            "frame_compiler: logical={} physical={} coalesced={} pod_recorded={} pod_fallback={} pod_phys_submitted={} fb=[rtv={} tex={} mesh={} dmesh={} copy={} ind={} state={} other={}]",
+            baphomet_loose_splits = s.baphomet_loose_splits,
+            baphomet_inline_labels = s.baphomet_inline_labels,
+            pod_fb_tex = s.fb_tex_barrier,
+            pod_fb_other = s.fb_other,
+            pod_physical_lists_per_frame = format_args!("{:.1}", d_physical as f64 / frames),
+            "frame_compiler: logical={} physical={} coalesced={} pod_recorded={} pod_fallback={} pod_phys_submitted={} fb=[rtv={} tex={} mesh={} dmesh={} copy={} ind={} state={} other={}] baphomet=[loose={} labels={}]",
             s.logical_lists,
             s.physical_lists,
             s.coalesced_lists,
@@ -2728,6 +3061,8 @@ pub(crate) fn maybe_log_stats() {
             s.fb_indirect,
             s.fb_state,
             s.fb_other,
+            s.baphomet_loose_splits,
+            s.baphomet_inline_labels,
         );
     }
 }
@@ -2751,6 +3086,7 @@ pub(crate) const STATE_STENCIL_REF: u16 = 0x1B;
 pub(crate) const STATE_DEPTH_BOUNDS: u16 = 0x1C;
 pub(crate) const STATE_DEPTH_BIAS: u16 = 0x1D;
 pub(crate) const STATE_SHADING_RATE: u16 = 0x1E;
+pub(crate) const STATE_SHADING_RATE_IMAGE: u16 = 0x1F;
 
 /// `DispatchOp::flags` bit indicating `DispatchMesh` instead of compute `Dispatch`.
 pub(crate) const DISPATCH_FLAG_MESH: u32 = 1;
@@ -2767,6 +3103,40 @@ pub(crate) const COPY_KIND_DISCARD_RESOURCE: u32 = 6;
 pub(crate) const COPY_KIND_CLEAR_UAV_UINT: u32 = 7;
 pub(crate) const COPY_KIND_CLEAR_UAV_FLOAT: u32 = 8;
 pub(crate) const COPY_KIND_RESOLVE: u32 = 9;
+pub(crate) const COPY_KIND_WRITE_BUFFER_IMMEDIATE: u32 = 10;
+pub(crate) const COPY_KIND_BEGIN_QUERY: u32 = 11;
+pub(crate) const COPY_KIND_END_QUERY: u32 = 12;
+pub(crate) const COPY_KIND_RESOLVE_QUERY_DATA: u32 = 13;
+
+/// POD payload describing a `WriteBufferImmediate` (Baphomet inline `LabelWord`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct WriteBufferImmediatePod {
+    pub(crate) dst_gpu_va: u64,
+    pub(crate) value: u32,
+    pub(crate) mode: u32,
+}
+
+/// POD payload describing a `BeginQuery` / `EndQuery` call.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct QueryOpPod {
+    pub(crate) query_heap_raw: u64,
+    pub(crate) query_type: i32,
+    pub(crate) index: u32,
+}
+
+/// POD payload describing a `ResolveQueryData` call (`dst_buffer` in `CopyOp::dst_addr`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct ResolveQueryDataPod {
+    pub(crate) query_heap_raw: u64,
+    pub(crate) start_index: u32,
+    pub(crate) num_queries: u32,
+    pub(crate) query_type: i32,
+    pub(crate) _pad: u32,
+    pub(crate) dst_buffer_offset: u64,
+}
 
 /// POD payload describing a `ResolveSubresource` / `ResolveSubresourceRegion` call.
 #[repr(C)]
@@ -2890,6 +3260,7 @@ pub(crate) enum StateBindOp<'a> {
     DepthBounds { min: f32, max: f32 },
     DepthBias([f32; 3]),
     ShadingRate { base_rate: i32, combiners: Option<[i32; 2]> },
+    ShadingRateImage(u64),
 }
 
 unsafe impl Pod for VertexBufferViewPod {}
@@ -2900,6 +3271,9 @@ unsafe impl Pod for ClearRectPod {}
 unsafe impl Pod for CopyTextureRegionPod {}
 unsafe impl Pod for ExecuteIndirectPod {}
 unsafe impl Pod for ResolvePod {}
+unsafe impl Pod for WriteBufferImmediatePod {}
+unsafe impl Pod for QueryOpPod {}
+unsafe impl Pod for ResolveQueryDataPod {}
 
 // ---------------------------------------------------------------------------
 // Live Physical D3D12 Pipeline State Tracker (Cross-List Elision)
@@ -2926,6 +3300,7 @@ pub(crate) struct PhysicalPipelineState {
     pub(crate) last_depth_bounds: Option<[u32; 2]>,
     pub(crate) last_depth_bias: Option<[u32; 3]>,
     pub(crate) last_shading_rate: Option<(i32, Option<[i32; 2]>)>,
+    pub(crate) last_shading_rate_image: Option<u64>,
     pub(crate) elided: u64,
     pub(crate) emitted: u64,
 }
@@ -2956,6 +3331,7 @@ impl PhysicalPipelineState {
             last_depth_bounds: None,
             last_depth_bias: None,
             last_shading_rate: None,
+            last_shading_rate_image: None,
             elided: 0,
             emitted: 0,
         }
@@ -2980,6 +3356,7 @@ impl PhysicalPipelineState {
         self.last_depth_bounds = None;
         self.last_depth_bias = None;
         self.last_shading_rate = None;
+        self.last_shading_rate_image = None;
     }
 
     #[inline]
@@ -3041,6 +3418,17 @@ impl PhysicalPipelineState {
             return false;
         }
         self.last_shading_rate = Some(key);
+        self.emitted += 1;
+        true
+    }
+
+    #[inline]
+    pub(crate) fn should_bind_shading_rate_image(&mut self, res_idx: u64) -> bool {
+        if self.last_shading_rate_image == Some(res_idx) {
+            self.elided += 1;
+            return false;
+        }
+        self.last_shading_rate_image = Some(res_idx);
         self.emitted += 1;
         true
     }
@@ -3396,6 +3784,20 @@ fn write_state_bind(w: &mut PodStreamWriter<'_>, state: StateBindOp<'_>) {
                 pod_slice_bytes(&words),
             );
         }
+        StateBindOp::ShadingRateImage(res_idx) => {
+            w.write_bind_table(
+                BindTableOp {
+                    gpu_handle: res_idx,
+                    root_param: 0,
+                    heap_kind: STATE_SHADING_RATE_IMAGE,
+                    word_count: 0,
+                    stage_mask: 0,
+                    flags: 0,
+                },
+                0,
+                &[],
+            );
+        }
     }
 }
 
@@ -3503,7 +3905,8 @@ impl PodCommandListRecorder {
             | StateBindOp::StencilRef(_)
             | StateBindOp::DepthBounds { .. }
             | StateBindOp::DepthBias(_)
-            | StateBindOp::ShadingRate { .. } => {
+            | StateBindOp::ShadingRate { .. }
+            | StateBindOp::ShadingRateImage(_) => {
                 write_state_bind(&mut PodStreamWriter::new(&mut self.stream), state);
             }
         }
@@ -3777,6 +4180,7 @@ pub(crate) trait ReplaySink {
     fn set_depth_bounds(&mut self, _min: f32, _max: f32) {}
     fn set_depth_bias(&mut self, _bias: [f32; 3]) {}
     fn set_shading_rate(&mut self, _base_rate: i32, _combiners: Option<[i32; 2]>) {}
+    fn set_shading_rate_image(&mut self, _res_idx: u64) {}
     fn bind_table(&mut self, op: BindTableOp);
     fn set_root_const(&mut self, root_param: u16, dest_offset: u16, words: &[u32]);
     fn set_root_const_staged(
@@ -3876,6 +4280,7 @@ pub(crate) fn compile_and_replay_streams_remapped<S: ReplaySink, R: HandleRemapp
     const PEND_STENCIL: u8 = 1 << 1;
     const PEND_DEPTH_BOUNDS: u8 = 1 << 2;
     const PEND_SHADING_RATE: u8 = 1 << 3;
+    const PEND_SHADING_RATE_IMG: u8 = 1 << 4;
     let flush_pending_defaults =
         |pending: &mut u8, state: &mut PhysicalPipelineState, sink: &mut dyn ReplaySink| {
             if *pending == 0 {
@@ -3903,6 +4308,12 @@ pub(crate) fn compile_and_replay_streams_remapped<S: ReplaySink, R: HandleRemapp
             {
                 sink.set_shading_rate(0, None);
                 state.last_shading_rate = Some((0, None));
+            }
+            if (*pending & PEND_SHADING_RATE_IMG) != 0
+                && state.last_shading_rate_image.is_some_and(|img| img != POD_HANDLE_NONE)
+            {
+                sink.set_shading_rate_image(POD_HANDLE_NONE);
+                state.last_shading_rate_image = Some(POD_HANDLE_NONE);
             }
             *pending = 0;
         };
@@ -3932,6 +4343,9 @@ pub(crate) fn compile_and_replay_streams_remapped<S: ReplaySink, R: HandleRemapp
                 }
                 if state.last_shading_rate.is_some_and(|sr| sr != (0, None)) {
                     pending_defaults |= PEND_SHADING_RATE;
+                }
+                if state.last_shading_rate_image.is_some_and(|img| img != POD_HANDLE_NONE) {
+                    pending_defaults |= PEND_SHADING_RATE_IMG;
                 }
             }
             prev_stream = Some(s_idx);
@@ -4107,6 +4521,17 @@ pub(crate) fn compile_and_replay_streams_remapped<S: ReplaySink, R: HandleRemapp
                                     }
                                 }
                             }
+                            STATE_SHADING_RATE_IMAGE => {
+                                pending_defaults &= !PEND_SHADING_RATE_IMG;
+                                let mapped = if bt.gpu_handle == POD_HANDLE_NONE {
+                                    POD_HANDLE_NONE
+                                } else {
+                                    remapper.map_resource(s_idx, bt.gpu_handle)
+                                };
+                                if state.should_bind_shading_rate_image(mapped) {
+                                    sink.set_shading_rate_image(mapped);
+                                }
+                            }
                             _ => sink.bind_table(bt),
                         }
                     }
@@ -4197,6 +4622,15 @@ pub(crate) fn compile_and_replay_streams_remapped<S: ReplaySink, R: HandleRemapp
                                 COPY_KIND_RESOLVE => {
                                     c.dst_addr = remapper.map_resource(s_idx, c.dst_addr);
                                     c.src_addr = remapper.map_resource(s_idx, c.src_addr);
+                                    sink.copy_with_payload(c, op.header.flags, op.payload_bytes());
+                                }
+                                COPY_KIND_WRITE_BUFFER_IMMEDIATE
+                                | COPY_KIND_BEGIN_QUERY
+                                | COPY_KIND_END_QUERY => {
+                                    sink.copy_with_payload(c, op.header.flags, op.payload_bytes());
+                                }
+                                COPY_KIND_RESOLVE_QUERY_DATA => {
+                                    c.dst_addr = remapper.map_resource(s_idx, c.dst_addr);
                                     sink.copy_with_payload(c, op.header.flags, op.payload_bytes());
                                 }
                                 _ => sink.copy_with_payload(c, op.header.flags, op.payload_bytes()),
@@ -4685,6 +5119,21 @@ pub(crate) fn pod_stream_to_ir_stream(stream: &PodStream) -> IrStream {
                                     right: rp.rect.right,
                                     bottom: rp.rect.bottom,
                                 },
+                            }));
+                        }
+                        COPY_KIND_WRITE_BUFFER_IMMEDIATE if raw.len() >= std::mem::size_of::<WriteBufferImmediatePod>() => {
+                            let mut wb = WriteBufferImmediatePod::default();
+                            unsafe {
+                                std::ptr::copy_nonoverlapping(
+                                    raw.as_ptr(),
+                                    std::ptr::from_mut(&mut wb).cast::<u8>(),
+                                    std::mem::size_of::<WriteBufferImmediatePod>(),
+                                );
+                            }
+                            out.push(&IrCmd::WriteBufferImmediate(larp_ir_cmd::WriteBufferImmediateIr {
+                                gpu_va: wb.dst_gpu_va,
+                                value: wb.value,
+                                mode: wb.mode,
                             }));
                         }
                         _ => {}
@@ -5910,6 +6359,140 @@ mod tests {
                 "db:0.0:1.0",
                 "vrs:0:false",
                 "draw:6",
+            ]
+        );
+    }
+
+    #[test]
+    fn baphomet_and_query_vrs_wbi_pod_roundtrip() {
+        let _stats_guard = TEST_POD_STATS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(parse_baphomet_flag(None));
+        assert!(parse_baphomet_flag(Some("1")));
+        assert!(!parse_baphomet_flag(Some("0")));
+
+        // Verify Baphomet TLS loose-split & unawaited label-word transitions.
+        let before_loose = STATS_BAPHOMET_LOOSE_SPLITS.load(Ordering::Relaxed);
+        let before_label = STATS_BAPHOMET_INLINE_LABELS.load(Ordering::Relaxed);
+        set_baphomet_loose_split(true);
+        assert!(baphomet_loose_split());
+        assert!(consume_baphomet_loose_split());
+        assert!(!baphomet_loose_split());
+        mark_unawaited_label_word();
+        assert!(consume_unawaited_label_word());
+        assert!(!consume_unawaited_label_word());
+        assert!(STATS_BAPHOMET_LOOSE_SPLITS.load(Ordering::Relaxed) >= before_loose + 1);
+        assert!(STATS_BAPHOMET_INLINE_LABELS.load(Ordering::Relaxed) >= before_label + 1);
+
+        // Verify WriteBufferImmediate, QueryOp, ResolveQueryData, and ShadingRateImage round-trip.
+        #[derive(Default)]
+        struct Sink {
+            events: Vec<String>,
+        }
+        impl ReplaySink for Sink {
+            fn begin_batch(&mut self, _: &CompiledBatch) {}
+            fn set_pso(&mut self, _: u64) {}
+            fn set_gfx_root_signature(&mut self, _: u64) {}
+            fn set_cmp_root_signature(&mut self, _: u64) {}
+            fn set_descriptor_heaps(&mut self, _: u64, _: u64) {}
+            fn set_topology(&mut self, _: u32) {}
+            fn set_render_targets(&mut self, _: &[u64], _: u64) {}
+            fn set_vertex_buffers(&mut self, _: u16, _: &[VertexBufferViewPod]) {}
+            fn set_index_buffer(&mut self, _: IndexBufferViewPod) {}
+            fn set_viewports(&mut self, _: &[ViewportPod]) {}
+            fn set_scissors(&mut self, _: &[ScissorPod]) {}
+            fn set_shading_rate_image(&mut self, idx: u64) {
+                self.events.push(format!("vrs_img:{idx}"));
+            }
+            fn bind_table(&mut self, _: BindTableOp) {}
+            fn set_root_const(&mut self, _: u16, _: u16, _: &[u32]) {}
+            fn draw(&mut self, op: DrawOp, _: u8) {
+                self.events.push(format!("draw:{}", op.vertex_or_index_count));
+            }
+            fn dispatch(&mut self, _: DispatchOp, _: u8) {}
+            fn copy(&mut self, _: CopyOp, _: u8) {}
+            fn copy_with_payload(&mut self, op: CopyOp, _: u8, payload: &[u8]) {
+                self.events.push(format!("copy:{}:{}:{}", op.kind, op.dst_addr, payload.len()));
+            }
+            fn barrier(&mut self, _: u32, _: u32, _: u32, _: &[u8]) {}
+            fn marker(&mut self, _: MarkerOp, _: &str) {}
+            fn end_batch(&mut self, _: &CompiledBatch) {}
+        }
+
+        let wb = WriteBufferImmediatePod { dst_gpu_va: 0xDEAD_0000, value: 42, mode: 2 };
+        let qp = QueryOpPod { query_heap_raw: 0xBEEF, query_type: 0, index: 3 };
+        let rq = ResolveQueryDataPod {
+            query_heap_raw: 0xBEEF,
+            start_index: 0,
+            num_queries: 4,
+            query_type: 0,
+            _pad: 0,
+            dst_buffer_offset: 64,
+        };
+        let mut s0 = PodStream::new(4096, 0, 0, 10);
+        {
+            let mut w = PodStreamWriter::new(&mut s0);
+            write_state_bind(&mut w, StateBindOp::ShadingRateImage(7));
+            write_state_bind(&mut w, StateBindOp::ShadingRateImage(7)); // elided
+            w.write_copy(
+                CopyOp { src_addr: POD_HANDLE_NONE, dst_addr: POD_HANDLE_NONE, len_bytes: 1, kind: COPY_KIND_WRITE_BUFFER_IMMEDIATE, flags: 0 },
+                OPCODE_FLAG_HAS_PAYLOAD,
+                pod_slice_bytes(std::slice::from_ref(&wb)),
+            );
+            w.write_copy(
+                CopyOp { src_addr: POD_HANDLE_NONE, dst_addr: POD_HANDLE_NONE, len_bytes: 1, kind: COPY_KIND_BEGIN_QUERY, flags: 0 },
+                OPCODE_FLAG_HAS_PAYLOAD,
+                pod_slice_bytes(std::slice::from_ref(&qp)),
+            );
+            w.write_draw(DrawOp { pso_id: 0, vertex_or_index_count: 3, instance_count: 1, first_vertex_or_index: 0, base_vertex: 0, first_instance: 0, pass_id: 0, flags: 0 }, 0, &[]);
+            w.write_copy(
+                CopyOp { src_addr: POD_HANDLE_NONE, dst_addr: POD_HANDLE_NONE, len_bytes: 1, kind: COPY_KIND_END_QUERY, flags: 0 },
+                OPCODE_FLAG_HAS_PAYLOAD,
+                pod_slice_bytes(std::slice::from_ref(&qp)),
+            );
+            w.write_copy(
+                CopyOp { src_addr: POD_HANDLE_NONE, dst_addr: 2, len_bytes: 4, kind: COPY_KIND_RESOLVE_QUERY_DATA, flags: 0 },
+                OPCODE_FLAG_HAS_PAYLOAD,
+                pod_slice_bytes(std::slice::from_ref(&rq)),
+            );
+        }
+        let mut s1 = PodStream::new(4096, 0, 0, 11);
+        {
+            let mut w = PodStreamWriter::new(&mut s1);
+            w.write_draw(DrawOp { pso_id: 0, vertex_or_index_count: 6, instance_count: 1, first_vertex_or_index: 0, base_vertex: 0, first_instance: 0, pass_id: 0, flags: 0 }, 0, &[]);
+        }
+
+        // Verify IR conversion emits `IrCmd::WriteBufferImmediate`.
+        let ir = pod_stream_to_ir_stream(&s0).decode_all().unwrap();
+        assert!(ir.iter().any(|c| matches!(
+            c,
+            larp_ir_cmd::IrCmd::WriteBufferImmediate(w)
+                if w.gpu_va == 0xDEAD_0000 && w.value == 42 && w.mode == 2
+        )));
+
+        let mut sink = Sink::default();
+        compile_and_replay_streams_remapped(
+            &[s0, s1],
+            FrameCompilerConfig {
+                target_min_batches: 1,
+                target_max_batches: 1,
+                min_ops_for_split: u32::MAX,
+                min_weight_for_split: u64::MAX,
+                max_weight_per_batch: 0,
+            },
+            &IdentityRemapper,
+            &mut sink,
+        );
+        assert_eq!(
+            sink.events,
+            vec![
+                "vrs_img:7".to_string(),
+                format!("copy:{COPY_KIND_WRITE_BUFFER_IMMEDIATE}:{POD_HANDLE_NONE}:{}", std::mem::size_of::<WriteBufferImmediatePod>()),
+                format!("copy:{COPY_KIND_BEGIN_QUERY}:{POD_HANDLE_NONE}:{}", std::mem::size_of::<QueryOpPod>()),
+                "draw:3".to_string(),
+                format!("copy:{COPY_KIND_END_QUERY}:{POD_HANDLE_NONE}:{}", std::mem::size_of::<QueryOpPod>()),
+                format!("copy:{COPY_KIND_RESOLVE_QUERY_DATA}:2:{}", std::mem::size_of::<ResolveQueryDataPod>()),
+                format!("vrs_img:{POD_HANDLE_NONE}"),
+                "draw:6".to_string(),
             ]
         );
     }

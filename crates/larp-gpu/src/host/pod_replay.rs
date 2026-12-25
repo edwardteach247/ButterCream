@@ -29,13 +29,14 @@ use super::frame_arena::{
 };
 use super::frame_compiler::{
     self, BIND_CMP_CBV, BIND_CMP_SRV, BIND_CMP_TABLE, BIND_CMP_UAV, BIND_GFX_CBV, BIND_GFX_SRV,
-    BIND_GFX_TABLE, BIND_GFX_UAV, COPY_KIND_BUFFER_REGION, COPY_KIND_CLEAR_DSV,
-    COPY_KIND_CLEAR_RTV, COPY_KIND_CLEAR_UAV_FLOAT, COPY_KIND_CLEAR_UAV_UINT,
-    COPY_KIND_DISCARD_RESOURCE, COPY_KIND_EXECUTE_INDIRECT, COPY_KIND_RESOLVE, COPY_KIND_RESOURCE,
-    COPY_KIND_TEXTURE_REGION, CopyTextureRegionPod, DISPATCH_FLAG_MESH, ExecuteIndirectPod,
-    HandleRemapper, IndexBufferViewPod, POD_HANDLE_NONE, ROOT_STAGE_CMP, ReplaySink, ResolvePod,
-    ScissorPod, VertexBufferViewPod, ViewSnapshotKey, ViewportPod, dsv_snapshot_key,
-    rtv_snapshot_key, uav_snapshot_key,
+    BIND_GFX_TABLE, BIND_GFX_UAV, COPY_KIND_BEGIN_QUERY, COPY_KIND_BUFFER_REGION,
+    COPY_KIND_CLEAR_DSV, COPY_KIND_CLEAR_RTV, COPY_KIND_CLEAR_UAV_FLOAT, COPY_KIND_CLEAR_UAV_UINT,
+    COPY_KIND_DISCARD_RESOURCE, COPY_KIND_END_QUERY, COPY_KIND_EXECUTE_INDIRECT, COPY_KIND_RESOLVE,
+    COPY_KIND_RESOLVE_QUERY_DATA, COPY_KIND_RESOURCE, COPY_KIND_TEXTURE_REGION,
+    COPY_KIND_WRITE_BUFFER_IMMEDIATE, CopyTextureRegionPod, DISPATCH_FLAG_MESH, ExecuteIndirectPod,
+    HandleRemapper, IndexBufferViewPod, POD_HANDLE_NONE, QueryOpPod, ROOT_STAGE_CMP, ReplaySink,
+    ResolvePod, ResolveQueryDataPod, ScissorPod, VertexBufferViewPod, ViewSnapshotKey, ViewportPod,
+    WriteBufferImmediatePod, dsv_snapshot_key, rtv_snapshot_key, uav_snapshot_key,
 };
 use super::FastMap;
 
@@ -80,6 +81,7 @@ pub(crate) struct PodReplayResources {
     pub(crate) heaps: Vec<ID3D12DescriptorHeap>,
     pub(crate) resources: Vec<ID3D12Resource>,
     pub(crate) cmd_sigs: Vec<ID3D12CommandSignature>,
+    pub(crate) query_heaps: Vec<ID3D12QueryHeap>,
     pub(crate) rtv_snapshots: Vec<RtvSnapshot>,
     pub(crate) dsv_snapshots: Vec<DsvSnapshot>,
     pub(crate) uav_snapshots: Vec<UavSnapshot>,
@@ -1138,6 +1140,20 @@ impl ReplaySink for D3d12ReplaySink {
         }
     }
 
+    fn set_shading_rate_image(&mut self, res_idx: u64) {
+        if !crate::vrs::image_active() {
+            return;
+        }
+        let Some(list7) = self.list7() else { return };
+        let res = if res_idx == POD_HANDLE_NONE {
+            None
+        } else {
+            self.resources.resources.get(res_idx as usize)
+        };
+        // SAFETY: open Tier-2 VRS list; resource (if `Some`) is pinned in `self.resources`.
+        unsafe { list7.RSSetShadingRateImage(res) };
+    }
+
     fn bind_table(&mut self, op: BindTableOp) {
         if self.failed.is_some() {
             return;
@@ -1256,6 +1272,10 @@ impl ReplaySink for D3d12ReplaySink {
             COPY_KIND_RESOLVE => "resolve",
             COPY_KIND_EXECUTE_INDIRECT => "execute_indirect",
             COPY_KIND_DISCARD_RESOURCE => "discard_resource",
+            COPY_KIND_WRITE_BUFFER_IMMEDIATE => "write_buffer_immediate",
+            COPY_KIND_BEGIN_QUERY => "begin_query",
+            COPY_KIND_END_QUERY => "end_query",
+            COPY_KIND_RESOLVE_QUERY_DATA => "resolve_query_data",
             _ => "copy_other",
         };
         self.note_op(op_tag);
@@ -1601,6 +1621,118 @@ impl ReplaySink for D3d12ReplaySink {
                     } else {
                         list7.ResolveSubresource(dst, rp.dst_sub, src, rp.src_sub, fmt);
                     }
+                }
+            }
+            COPY_KIND_WRITE_BUFFER_IMMEDIATE => {
+                if payload.len() < std::mem::size_of::<WriteBufferImmediatePod>() {
+                    self.fail(
+                        ReplayErrStage::CopyInvalid,
+                        windows::core::Error::from(windows::Win32::Foundation::E_INVALIDARG),
+                    );
+                    return;
+                }
+                let mut wb = WriteBufferImmediatePod::default();
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        payload.as_ptr(),
+                        std::ptr::from_mut(&mut wb).cast::<u8>(),
+                        std::mem::size_of::<WriteBufferImmediatePod>(),
+                    );
+                }
+                if wb.dst_gpu_va == 0 {
+                    return;
+                }
+                let param = D3D12_WRITEBUFFERIMMEDIATE_PARAMETER {
+                    Dest: wb.dst_gpu_va,
+                    Value: wb.value,
+                };
+                let mode = D3D12_WRITEBUFFERIMMEDIATE_MODE(wb.mode as i32);
+                // SAFETY: `ID3D12GraphicsCommandList7` inherits `ID3D12GraphicsCommandList2`.
+                unsafe { list7.WriteBufferImmediate(1, &param, Some(&mode)) };
+            }
+            COPY_KIND_BEGIN_QUERY | COPY_KIND_END_QUERY => {
+                if payload.len() < std::mem::size_of::<QueryOpPod>() {
+                    self.fail(
+                        ReplayErrStage::CopyInvalid,
+                        windows::core::Error::from(windows::Win32::Foundation::E_INVALIDARG),
+                    );
+                    return;
+                }
+                let mut qp = QueryOpPod::default();
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        payload.as_ptr(),
+                        std::ptr::from_mut(&mut qp).cast::<u8>(),
+                        std::mem::size_of::<QueryOpPod>(),
+                    );
+                }
+                let Some(heap) = self
+                    .resources
+                    .query_heaps
+                    .iter()
+                    .find(|qh| qh.as_raw() as u64 == qp.query_heap_raw)
+                else {
+                    self.fail(
+                        ReplayErrStage::CopyInvalid,
+                        windows::core::Error::from(windows::Win32::Foundation::E_INVALIDARG),
+                    );
+                    return;
+                };
+                let qtype = D3D12_QUERY_TYPE(qp.query_type);
+                // SAFETY: open list; strong `ID3D12QueryHeap` COM ref pinned in `self.resources.query_heaps`.
+                unsafe {
+                    if op.kind == COPY_KIND_BEGIN_QUERY {
+                        list7.BeginQuery(heap, qtype, qp.index);
+                    } else {
+                        list7.EndQuery(heap, qtype, qp.index);
+                    }
+                }
+            }
+            COPY_KIND_RESOLVE_QUERY_DATA => {
+                if payload.len() < std::mem::size_of::<ResolveQueryDataPod>() {
+                    self.fail(
+                        ReplayErrStage::CopyInvalid,
+                        windows::core::Error::from(windows::Win32::Foundation::E_INVALIDARG),
+                    );
+                    return;
+                }
+                let mut rq = ResolveQueryDataPod::default();
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        payload.as_ptr(),
+                        std::ptr::from_mut(&mut rq).cast::<u8>(),
+                        std::mem::size_of::<ResolveQueryDataPod>(),
+                    );
+                }
+                let Some(heap) = self
+                    .resources
+                    .query_heaps
+                    .iter()
+                    .find(|qh| qh.as_raw() as u64 == rq.query_heap_raw)
+                else {
+                    self.fail(
+                        ReplayErrStage::CopyInvalid,
+                        windows::core::Error::from(windows::Win32::Foundation::E_INVALIDARG),
+                    );
+                    return;
+                };
+                let Some(dst) = self.resources.resources.get(op.dst_addr as usize) else {
+                    self.fail(
+                        ReplayErrStage::CopyInvalid,
+                        windows::core::Error::from(windows::Win32::Foundation::E_INVALIDARG),
+                    );
+                    return;
+                };
+                // SAFETY: open list; query heap and readback buffer pinned in `self.resources`.
+                unsafe {
+                    list7.ResolveQueryData(
+                        heap,
+                        D3D12_QUERY_TYPE(rq.query_type),
+                        rq.start_index,
+                        rq.num_queries,
+                        dst,
+                        rq.dst_buffer_offset,
+                    );
                 }
             }
             _ => {}
@@ -1991,6 +2123,7 @@ fn merge_pod_resources(inputs: &[PodRunInput]) -> (PodReplayResources, MergedRem
     let mut heap_dedup = FastMap::<usize, u64>::default();
     let mut res_dedup = FastMap::<usize, u64>::default();
     let mut sig_dedup = FastMap::<usize, u64>::default();
+    let mut qheap_dedup = FastMap::<usize, u64>::default();
     let mut rtv_dedup = FastMap::<ViewSnapshotKey, u64>::default();
     let mut dsv_dedup = FastMap::<ViewSnapshotKey, u64>::default();
     let mut uav_dedup = FastMap::<ViewSnapshotKey, u64>::default();
@@ -2035,6 +2168,14 @@ fn merge_pod_resources(inputs: &[PodRunInput]) -> (PodReplayResources, MergedRem
                 &mut merged.cmd_sigs,
                 &mut sig_dedup,
             ));
+        }
+        for qh in &input.resources.query_heaps {
+            let _ = intern_by_key(
+                qh.as_raw() as usize,
+                qh,
+                &mut merged.query_heaps,
+                &mut qheap_dedup,
+            );
         }
         for rtv in &input.resources.rtv_snapshots {
             let key = rtv_snapshot_key(rtv.resource.as_ref(), rtv.desc.as_ref());
@@ -2382,6 +2523,9 @@ pub(crate) fn build_pod_stream_pass_spec_one(
                             | COPY_KIND_CLEAR_DSV
                             | COPY_KIND_EXECUTE_INDIRECT
                             | COPY_KIND_RESOLVE
+                            | COPY_KIND_BEGIN_QUERY
+                            | COPY_KIND_END_QUERY
+                            | COPY_KIND_RESOLVE_QUERY_DATA
                     ) {
                         saw_non_compute_state = true;
                     }
