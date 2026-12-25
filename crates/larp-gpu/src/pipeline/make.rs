@@ -1841,7 +1841,7 @@ fn prewarm_cached_siblings_for_hashes(hashes: &[u64]) -> usize {
     if candidate_keys.is_empty() {
         return 0;
     }
-    let to_queue: Vec<Arc<Pending>> = {
+    let candidates: Vec<Arc<Pending>> = {
         let shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
         let Some(map) = shared.as_ref() else {
             return 0;
@@ -1855,7 +1855,6 @@ fn prewarm_cached_siblings_for_hashes(hashes: &[u64]) -> usize {
                     || p.queue_state.load(Ordering::Relaxed) != NOT_QUEUED
                     || p.shaders.is_empty()
                     || super::skipped_shader(&p.shaders).is_some()
-                    || !has_blob(p)
                 {
                     return None;
                 }
@@ -1863,6 +1862,7 @@ fn prewarm_cached_siblings_for_hashes(hashes: &[u64]) -> usize {
             })
             .collect()
     };
+    let to_queue: Vec<Arc<Pending>> = candidates.into_iter().filter(|p| has_blob(p)).collect();
     if to_queue.is_empty() {
         return 0;
     }
@@ -4132,6 +4132,23 @@ fn queue(p: &Arc<Pending>, from_title: bool) -> bool {
         {
             return false;
         }
+    } else if !p.computes()
+        && !OFFLINE_PRECOMPILE.load(Ordering::Relaxed)
+        && HOLD.load(Ordering::Acquire)
+        && let Some(keep_eager) = super::opening::bg_keep_eager_graphics()
+        && super::opening::should_defer_gfx_to_bg(
+            super::opening::bg_gfx_enabled(),
+            true,
+            has_blob(p) || BG_COMPUTE_VAULT_FALLBACK.load(Ordering::Acquire),
+            keep_eager.contains(p.key()),
+            p.culls() || p.lasting(),
+            false,
+            fast_play().enabled,
+            true,
+        )
+        && defer_gfx_to_bg(p)
+    {
+        return false;
     }
     if warm::defers(p) {
         return false;
@@ -8334,10 +8351,14 @@ fn maybe_evict_disk_backed() {
 fn say_drained() {
     use super::blobs::{LOADED, MADE};
     if PEAK.swap(0, Ordering::Relaxed) >= 10 {
+        let (sp_draws, sp_hashes, sp_queued) = stream_prewarm_stats();
         tracing::info!(
             driver_loaded = LOADED.load(Ordering::Relaxed),
             compiled_new = MADE.load(Ordering::Relaxed),
             passed_over = super::blobs::PASSED_OVER.load(Ordering::Relaxed),
+            stream_prewarm_draws = sp_draws,
+            stream_prewarm_hashes = sp_hashes,
+            stream_prewarm_queued = sp_queued,
             "pipeline queue drained (session totals)"
         );
         tracing::debug!(

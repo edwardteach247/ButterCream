@@ -460,20 +460,21 @@ const PROBE_READS: [f32; 27] = [
 ];
 
 const PROBE_27_HLSL: &str = r#"
-Texture2D<float> from : register(t0);
-RWStructuredBuffer<float> to : register(u0);
-#define EACH(X) X(0) X(1) X(2) X(3) X(5) X(6) X(7) X(9) X(10) X(11) X(12) X(13) X(14) X(15) X(16) X(17) X(18) X(19) X(20) X(21) X(22) X(23) X(24) X(25) X(26)
-#define THERE(n) SamplerState how##n : register(s##n);
-#define READ(n) to[n] = from.SampleLevel(how##n, at, 0);
-EACH(THERE)
-SamplerComparisonState how4 : register(s4);
-SamplerComparisonState how8 : register(s8);
+Texture2D<float> from : register(t0, space0);
+RWStructuredBuffer<float> to : register(u0, space0);
+SamplerState how_a[4] : register(s0, space0);
+SamplerComparisonState cmp4 : register(s4, space0);
+SamplerState how_b[3] : register(s5, space0);
+SamplerComparisonState cmp8 : register(s8, space0);
+SamplerState how_c[18] : register(s9, space0);
 [numthreads(1, 1, 1)]
 void main() {
     float2 at = float2(0.5, 0.0);
-    EACH(READ)
-    to[4] = from.SampleCmpLevelZero(how4, at, 0.5);
-    to[8] = from.SampleCmpLevelZero(how8, at, 0.5);
+    [unroll] for (uint i = 0; i < 4; ++i) { to[i] = from.SampleLevel(how_a[i], at, 0); }
+    to[4] = from.SampleCmpLevelZero(cmp4, at, 0.5);
+    [unroll] for (uint j = 0; j < 3; ++j) { to[5 + j] = from.SampleLevel(how_b[j], at, 0); }
+    to[8] = from.SampleCmpLevelZero(cmp8, at, 0.5);
+    [unroll] for (uint k = 0; k < 18; ++k) { to[9 + k] = from.SampleLevel(how_c[k], at, 0); }
 }
 "#;
 
@@ -596,7 +597,7 @@ fn probe_root_sig(device: &ID3D12Device, number: u32) -> Result<ID3D12RootSignat
             Anonymous: D3D12_ROOT_PARAMETER_0 {
                 Constants: D3D12_ROOT_CONSTANTS {
                     ShaderRegister: 1,
-                    RegisterSpace: number & 0x7fff_ffff,
+                    RegisterSpace: 2 + (number & 0x3fff_ffff),
                     Num32BitValues: 1,
                 },
             },
@@ -1115,5 +1116,16 @@ mod tests {
         let (others4, ready4) = advance_probes(PLACES_TAG, &mut |_| Ok(None), &mut |_| panic!("exhausted")).unwrap();
         assert_eq!(others4, TITLE.len());
         assert!(ready4.is_empty());
+    }
+
+    #[test]
+    fn probe_27_hlsl_compiles_with_fxc_cs_5_1() {
+        let bytecode = crate::host::compile(
+            PROBE_27_HLSL,
+            windows::core::s!("main"),
+            windows::core::s!("cs_5_1"),
+        );
+        assert!(bytecode.is_ok(), "PROBE_27_HLSL must compile cleanly under cs_5_1: {:?}", bytecode.err());
+        assert!(!bytecode.unwrap().is_empty());
     }
 }
