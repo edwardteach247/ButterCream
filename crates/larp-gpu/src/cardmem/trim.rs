@@ -327,6 +327,16 @@ pub(crate) fn stats() -> TrimStats {
     COUNTERS.stats()
 }
 
+/// Even when `reclaimed == 0` (e.g. `mips::trim_kept_try` returns void), wake
+/// compaction on the backoff cadence (500 ms -> 10 s) whenever trapped free
+/// space inside streamed texture heaps is at least `128 MiB`.
+const STFR_WAKE_COMPACT_FLOOR: u64 = 128 << 20;
+
+#[inline]
+const fn allow_wake_with_slack(allow_wake_compaction: bool, vram_urgent: bool, streamed_free: u64) -> bool {
+    allow_wake_compaction || (vram_urgent && streamed_free >= STFR_WAKE_COMPACT_FLOOR)
+}
+
 fn tick_step(
     enabled: bool,
     snap: super::Snapshot,
@@ -335,6 +345,7 @@ fn tick_step(
     wake: &AtomicBool,
     now: Instant,
     counters: &Counters,
+    streamed_free: impl FnOnce() -> u64,
     execute: impl FnOnce(TrimActions, u64, bool) -> u64,
 ) {
     if !enabled {
@@ -367,15 +378,20 @@ fn tick_step(
     }
     counters.ticks.fetch_add(1, Ordering::Relaxed);
     let actions = plan_actions(bands);
+    let allow_wake = if actions.vram_urgent && !decision.allow_wake_compaction {
+        allow_wake_with_slack(false, true, streamed_free())
+    } else {
+        decision.allow_wake_compaction
+    };
     if actions.vram_urgent {
         counters.urgent_runs.fetch_add(1, Ordering::Relaxed);
         counters.over_budget_urgent.fetch_add(1, Ordering::Relaxed);
-        if !decision.allow_wake_compaction {
+        if !allow_wake {
             counters.compaction_wakes_skipped.fetch_add(1, Ordering::Relaxed);
         }
     }
     let over_bytes = snap.local.used.saturating_sub(snap.local.budget);
-    let reclaimed = execute(actions, over_bytes, decision.allow_wake_compaction);
+    let reclaimed = execute(actions, over_bytes, allow_wake);
     if reclaimed > 0 {
         counters.reclaimed_bytes.fetch_add(reclaimed, Ordering::Relaxed);
     }
@@ -399,6 +415,7 @@ pub(crate) fn tick(snap: super::Snapshot) {
         &WAKE,
         Instant::now(),
         &COUNTERS,
+        || crate::texheap::sweep_bytes().map_or(0, |[h, t]| h.saturating_sub(t)),
         |actions, over_bytes, allow_wake_compaction| {
             let mut reclaimed = 0u64;
 
@@ -736,7 +753,7 @@ mod tests {
 
         // Kill-switch (`LARP_VRAM_TRIM=0`) returns early without mutating wake or counters.
         let mut called = 0u32;
-        tick_step(false, over, CommitPressure::Normal, &gate, &wake, t0, &counters, |_, _, _| {
+        tick_step(false, over, CommitPressure::Normal, &gate, &wake, t0, &counters, || 0, |_, _, _| {
             called += 1;
             0
         });
@@ -755,7 +772,7 @@ mod tests {
         );
 
         // Calm band stays zero-work.
-        tick_step(true, calm, CommitPressure::Normal, &gate, &wake, t0, &counters, |_, _, _| {
+        tick_step(true, calm, CommitPressure::Normal, &gate, &wake, t0, &counters, || 0, |_, _, _| {
             called += 1;
             0
         });
@@ -765,7 +782,7 @@ mod tests {
         // First OverBudget tick increments both urgent counters, allows compaction wake, and passes overshoot bytes.
         wake.store(false, Ordering::Relaxed);
         let mut seen = None;
-        tick_step(true, over, CommitPressure::Normal, &gate, &wake, t0, &counters, |a, ob, allow_wake| {
+        tick_step(true, over, CommitPressure::Normal, &gate, &wake, t0, &counters, || 0, |a, ob, allow_wake| {
             seen = Some((a, ob, allow_wake));
             64 * MB
         });
@@ -804,6 +821,7 @@ mod tests {
             &wake,
             t0 + Duration::from_millis(25),
             &counters,
+            || 0,
             |_, _, _| {
                 called += 1;
                 MB
@@ -825,6 +843,7 @@ mod tests {
             &wake,
             t0 + Duration::from_millis(30),
             &counters,
+            || 0,
             |_, _, allow_wake| {
                 woke_allow = Some(allow_wake);
                 0
@@ -846,6 +865,7 @@ mod tests {
             &wake,
             t0 + Duration::from_millis(80),
             &counters,
+            || 0,
             |_, _, _| {
                 called += 1;
                 0
@@ -855,7 +875,7 @@ mod tests {
         assert_eq!(counters.stats().ticks, 2);
         assert_eq!(counters.stats().backoff_skips, 1);
 
-        // After the full 500 ms backoff (t0+530ms), fires with compaction wake skipped.
+        // After the full 500 ms backoff (t0+530ms), fires with compaction wake skipped when slack < 128 MiB.
         // Returning 0 again advances to streak 2 (2_000 ms backoff).
         let mut backoff_allow = None;
         tick_step(
@@ -866,6 +886,7 @@ mod tests {
             &wake,
             t0 + Duration::from_millis(530),
             &counters,
+            || 128 * MB - 1,
             |_, _, allow_wake| {
                 backoff_allow = Some(allow_wake);
                 0
@@ -884,6 +905,7 @@ mod tests {
             &wake,
             t0 + Duration::from_millis(1_030),
             &counters,
+            || 256 * MB,
             |_, _, _| {
                 called += 1;
                 0
@@ -901,6 +923,7 @@ mod tests {
             &wake,
             t0 + Duration::from_millis(1_040),
             &counters,
+            || 0,
             |_, _, _| {
                 called += 1;
                 0
@@ -916,6 +939,7 @@ mod tests {
             &wake,
             t0 + Duration::from_millis(1_050),
             &counters,
+            || 0,
             |_, _, allow_wake| {
                 reenter_allow = Some(allow_wake);
                 MB
@@ -938,6 +962,7 @@ mod tests {
             &wake,
             t0 + Duration::from_millis(1_100),
             &counters,
+            || 0,
             |a, ob, allow_wake| {
                 pc_seen = Some((a, ob, allow_wake));
                 0
@@ -968,6 +993,12 @@ mod tests {
                 compaction_wakes_skipped: 1,
             }
         );
+
+        // Verify >= 128 MiB streamed-heap slack re-enables compaction wake on OverBudget backoff ticks.
+        assert!(!allow_wake_with_slack(false, true, 128 * MB - 1));
+        assert!(allow_wake_with_slack(false, true, 128 * MB));
+        assert!(!allow_wake_with_slack(false, false, 256 * MB));
+        assert!(allow_wake_with_slack(true, false, 0));
 
         // Simulate 2 explicit OOM `trim_urgent()` calls and verify summary formatting.
         counters.urgent_runs.fetch_add(2, Ordering::Relaxed);

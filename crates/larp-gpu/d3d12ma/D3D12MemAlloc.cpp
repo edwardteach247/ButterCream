@@ -5565,6 +5565,9 @@ Thread-safety: This class must be externally synchronized.
 // (`BlockVector::ReleaseOldestEmptyBlock`) instead of being deleted immediately
 // in `Free`. Set before the allocator is made (`SetKeepEmptyBlocks`).
 static std::atomic<bool> g_KeepEmptyBlocks{false};
+// larp: thread-local placement filter for `larp_d3d12ma_relocate` (zero cost when null).
+static thread_local const ID3D12Heap* g_LarpRelocateExcludeHeap = nullptr;
+static thread_local UINT64 g_LarpRelocateMinTaken = 0;
 
 class NormalBlock : public MemoryBlock
 {
@@ -5574,6 +5577,9 @@ public:
     UINT64 m_EmptySinceMs = 0;
     // larp: allocate here last until empty or reused (`02-larpcity e20f8f16f`).
     bool m_LarpDraining = false;
+    // larp: compaction evacuated a texture from here; defer new placements until empty or pass-1 reuse
+    // without distorting thin-heap `m_LarpDraining` accounting in `LarpState`/`LarpSparse`.
+    bool m_LarpCompactDrain = false;
 
     NormalBlock(
         AllocatorPimpl* allocator,
@@ -5931,6 +5937,7 @@ public:
     void LarpState(UINT64* revision, UINT64* pending, UINT64* draining, UINT64* blocks, UINT64* taken);
     bool LarpSparse(UINT64 revision, UINT64 most, UINT64* pairs, UINT64 capacity, UINT64* count);
     bool LarpDrain(UINT64 heap, UINT64 taken);
+    bool LarpCompactDrain(UINT64 heap);
     void LarpLeaving(Allocation* piece);
     void LarpReturned(Allocation* piece, NormalBlock* block);
 
@@ -5960,6 +5967,7 @@ private:
     UINT64 m_LarpPending = 0;
     UINT64 m_LarpTaken = 0;
     UINT64 m_LarpDraining = 0;
+    UINT64 m_LarpCompactDraining = 0;
     D3D12MA_RW_MUTEX m_Mutex;
 #ifdef _WIN32
     // larp: single-flight guard per BlockVector (protected by m_Mutex) so concurrent
@@ -8900,11 +8908,20 @@ void BlockVector::LarpReturned(Allocation* piece, NormalBlock* block)
         m_LarpPending = (m_LarpPending >= sz) ? (m_LarpPending - sz) : 0;
         piece->m_Placed.leaving = false;
     }
-    if (block->m_LarpDraining && block->m_pMetadata->IsEmpty())
+    if (block->m_pMetadata->IsEmpty())
     {
-        block->m_LarpDraining = false;
-        if (m_LarpDraining > 0)
-            --m_LarpDraining;
+        if (block->m_LarpDraining)
+        {
+            block->m_LarpDraining = false;
+            if (m_LarpDraining > 0)
+                --m_LarpDraining;
+        }
+        if (block->m_LarpCompactDrain)
+        {
+            block->m_LarpCompactDrain = false;
+            if (m_LarpCompactDraining > 0)
+                --m_LarpCompactDraining;
+        }
     }
 }
 
@@ -9179,6 +9196,12 @@ bool BlockVector::ReleaseOldestEmptyBlock()
             if (m_LarpDraining > 0)
                 --m_LarpDraining;
         }
+        if (released->m_LarpCompactDrain)
+        {
+            released->m_LarpCompactDrain = false;
+            if (m_LarpCompactDraining > 0)
+                --m_LarpCompactDraining;
+        }
         ++m_LarpRevision;
     }
     D3D12MA_DELETE(m_hAllocator->GetAllocs(), released);
@@ -9231,6 +9254,33 @@ bool BlockVector::LarpDrain(UINT64 heap, UINT64 taken)
             return false;
         block->m_LarpDraining = true;
         ++m_LarpDraining;
+        ++m_LarpRevision;
+        return true;
+    }
+    return false;
+}
+
+bool BlockVector::LarpCompactDrain(UINT64 heap)
+{
+    MutexLockWrite lock(m_Mutex, m_hAllocator->UseMutex());
+    // Never mark more than half the pool's blocks draining so normal placements
+    // and compaction targets always retain open blocks (while still allowing a
+    // 2-block pool to empty its sparser half into its denser half).
+    if (m_Blocks.size() < 2 || (m_LarpDraining + m_LarpCompactDraining) * 2 >= m_Blocks.size())
+        return false;
+    for (size_t i = 0; i < m_Blocks.size(); ++i)
+    {
+        NormalBlock* block = m_Blocks[i];
+        if (reinterpret_cast<UINT64>(block->GetHeap()) != heap)
+            continue;
+        if (block->m_LarpDraining || block->m_LarpCompactDrain)
+            return false;
+        const UINT64 blockSize = block->GetSize();
+        const UINT64 freeSize = block->m_pMetadata->GetSumFreeSize();
+        if (freeSize >= blockSize)
+            return false;
+        block->m_LarpCompactDrain = true;
+        ++m_LarpCompactDraining;
         ++m_LarpRevision;
         return true;
     }
@@ -9302,21 +9352,45 @@ HRESULT BlockVector::AllocatePage(
             freeMemory = (budget.UsageBytes < budget.BudgetBytes) ? (budget.BudgetBytes - budget.UsageBytes) : 0;
         }
 
-        // 1. Search existing allocations. larp: try draining blocks last, before growing.
-        for (unsigned pass = 0; pass <= (m_LarpDraining != 0 ? 1u : 0u); ++pass)
+        const ID3D12Heap* const relocExclude = g_LarpRelocateExcludeHeap;
+        const UINT64 relocMinTaken = g_LarpRelocateMinTaken;
+        const bool hasDraining = (m_LarpDraining != 0 || m_LarpCompactDraining != 0);
+        // 1. Search existing allocations. larp: try draining blocks last, before growing;
+        // during `larp_d3d12ma_relocate`, scan only non-draining blocks (pass 0) and
+        // skip `relocExclude` or blocks sparser than `(relocMinTaken, relocExclude)`.
+        const unsigned maxPass = (relocExclude == nullptr && hasDraining) ? 1u : 0u;
+        for (unsigned pass = 0; pass <= maxPass; ++pass)
         {
             // Forward order in m_Blocks - prefer blocks with smallest amount of free space.
             for (size_t blockIndex = 0; blockIndex < m_Blocks.size(); ++blockIndex)
             {
                 NormalBlock* const pCurrBlock = m_Blocks[blockIndex];
                 D3D12MA_ASSERT(pCurrBlock);
-                if (pCurrBlock->m_LarpDraining != (pass != 0))
+                const bool isDraining = pCurrBlock->m_LarpDraining || pCurrBlock->m_LarpCompactDrain;
+                if (isDraining != (pass != 0))
                 {
                     continue;
                 }
-                if (pCurrBlock->m_pMetadata->GetSumFreeSize() < size)
+                const UINT64 freeSize = pCurrBlock->m_pMetadata->GetSumFreeSize();
+                if (freeSize < size)
                 {
                     continue;
+                }
+                if (relocExclude != nullptr)
+                {
+                    const ID3D12Heap* const currHeap = pCurrBlock->GetHeap();
+                    if (currHeap == relocExclude)
+                    {
+                        continue;
+                    }
+                    const UINT64 blockSize = pCurrBlock->GetSize();
+                    const UINT64 liveTaken = (blockSize >= freeSize) ? (blockSize - freeSize) : 0;
+                    if (liveTaken < relocMinTaken ||
+                        (liveTaken == relocMinTaken &&
+                         reinterpret_cast<uintptr_t>(currHeap) <= reinterpret_cast<uintptr_t>(relocExclude)))
+                    {
+                        continue;
+                    }
                 }
                 HRESULT hr = AllocateFromBlock(
                     pCurrBlock,
@@ -9467,6 +9541,12 @@ HRESULT BlockVector::CommitAllocationRequest(
         pBlock->m_LarpDraining = false;
         if (m_LarpDraining > 0)
             --m_LarpDraining;
+    }
+    if (pBlock->m_LarpCompactDrain)
+    {
+        pBlock->m_LarpCompactDrain = false;
+        if (m_LarpCompactDraining > 0)
+            --m_LarpCompactDraining;
     }
     // We no longer have an empty Allocation.
     if (pBlock->m_pMetadata->IsEmpty())
@@ -10716,9 +10796,20 @@ BOOL Pool::LarpDrain(UINT64 heap, UINT64 taken)
     return m_Pimpl->GetBlockVector()->LarpDrain(heap, taken);
 }
 
+BOOL Pool::LarpCompactDrain(UINT64 heap)
+{
+    return m_Pimpl->GetBlockVector()->LarpCompactDrain(heap);
+}
+
 void SetKeepEmptyBlocks(BOOL keep)
 {
     g_KeepEmptyBlocks.store(keep != FALSE, std::memory_order_relaxed);
+}
+
+void SetLarpRelocateFilter(const ID3D12Heap* excludeHeap, UINT64 minTaken)
+{
+    g_LarpRelocateExcludeHeap = excludeHeap;
+    g_LarpRelocateMinTaken = minTaken;
 }
 
 HRESULT Pool::BeginDefragmentation(const DEFRAGMENTATION_DESC* pDesc, DefragmentationContext** ppContext)

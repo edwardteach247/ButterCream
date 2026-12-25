@@ -77,6 +77,7 @@ static bool probe_tight_alignment(ID3D12Device* device) {
 // preserving O(1) TLSF first-fit (`ALLOCATION_FLAG_NONE`) on `>= 10 GiB` cards.
 static std::atomic<int> g_texheap_low_vram{0};
 static std::atomic<int> g_texheap_ultra_low_vram{0};
+static std::atomic<UINT64> g_texheap_ultra_large_mb{16};
 
 extern "C" void larp_d3d12ma_set_low_vram(int low_vram) {
     g_texheap_low_vram.store(low_vram ? 1 : 0, std::memory_order_relaxed);
@@ -84,6 +85,11 @@ extern "C" void larp_d3d12ma_set_low_vram(int low_vram) {
 
 extern "C" void larp_d3d12ma_set_ultra_low_vram(int ultra_low_vram) {
     g_texheap_ultra_low_vram.store(ultra_low_vram ? 1 : 0, std::memory_order_relaxed);
+}
+
+extern "C" void larp_d3d12ma_set_ultra_large_mb(UINT64 mb) {
+    const UINT64 clamped = mb < 16ULL ? 16ULL : (mb > 64ULL ? 64ULL : mb);
+    g_texheap_ultra_large_mb.store(clamped, std::memory_order_relaxed);
 }
 
 static D3D12MA::ALLOCATION_FLAGS texheap_fit_strategy() {
@@ -216,12 +222,12 @@ static UINT64 small_block_for(UINT64 block) {
 
 static UINT64 large_block_for(UINT64 block, bool ultra_low_blocks) {
     const UINT64 doubled = block * 2ULL;
-    // On ultra_low_vram with 4 MiB regular blocks (LARP_TEXHEAP_4MB), lower the
-    // large-pool floor to 16 MiB so 4..8 MiB textures don't spill into 32 MiB
-    // blocks; keep 32 MiB floor for 8 MiB regular blocks and 64 MiB otherwise.
-    const UINT64 floor = ultra_low_blocks
-        ? ((block <= (4ULL << 20)) ? (16ULL << 20) : (32ULL << 20))
-        : (64ULL << 20);
+    // On ultra_low_vram (<= 4.5 GiB), default the large-pool floor to 16 MiB
+    // even at 8 MiB regular blocks (LARP_TEXHEAP_ULTRA_LARGE_MB=16..=64 overrides;
+    // =32 restores the prior 32 MiB floor) so 9..16 MiB textures don't pin 32 MiB blocks.
+    const UINT64 ultra_mb = g_texheap_ultra_large_mb.load(std::memory_order_relaxed);
+    const UINT64 ultra_floor = (ultra_mb < 16ULL ? 16ULL : (ultra_mb > 64ULL ? 64ULL : ultra_mb)) << 20;
+    const UINT64 floor = ultra_low_blocks ? ultra_floor : (64ULL << 20);
     return doubled > floor ? doubled : floor;
 }
 
@@ -979,17 +985,26 @@ extern "C" void larp_d3d12ma_sparse(Heaps* heaps, UINT64 most, UINT64* sparse, U
         int current_pool = 0;
         std::vector<std::tuple<UINT64, int, ID3D12Heap*>> found;
         UINT64 elsewhere[POOL_COUNT] = {};
+        UINT64 sparse_count[POOL_COUNT] = {};
+        UINT64 sparse_free[POOL_COUNT] = {};
+        UINT64 max_sparse_free[POOL_COUNT] = {};
     };
-    CollectCtx* ctx = new (std::nothrow) CollectCtx{most, 0, {}, {}};
+    CollectCtx* ctx = new (std::nothrow) CollectCtx{most, 0, {}, {}, {}, {}, {}};
     if (!ctx) return;
     auto cb = [](ID3D12Heap* heap, UINT64 taken, UINT64 block_size, void* raw) {
         auto* c = static_cast<CollectCtx*>(raw);
         if (taken == 0 || block_size == 0) return;
+        const UINT64 avail = block_size - (std::min)(taken, block_size);
         try {
             if (taken * 1000 <= block_size * c->most) {
                 c->found.emplace_back(taken, c->current_pool, heap);
+                c->sparse_count[c->current_pool] += 1;
+                c->sparse_free[c->current_pool] += avail;
+                if (avail > c->max_sparse_free[c->current_pool]) {
+                    c->max_sparse_free[c->current_pool] = avail;
+                }
             } else {
-                c->elsewhere[c->current_pool] += block_size - (std::min)(taken, block_size);
+                c->elsewhere[c->current_pool] += avail;
             }
         } catch (...) {
         }
@@ -1003,23 +1018,42 @@ extern "C" void larp_d3d12ma_sparse(Heaps* heaps, UINT64 most, UINT64* sparse, U
     bool listed[POOL_COUNT] = {};
     for (const auto& [bytes, pool, heap] : ctx->found) {
         if (*count == cap) break;
-        if (pool < 0 || pool >= POOL_COUNT || ctx->elsewhere[pool] == 0) continue;
+        if (pool < 0 || pool >= POOL_COUNT) continue;
+        // Also consolidate pools where >= 2 sparse heaps exist even when no heap
+        // exceeds `most` (otherwise `elsewhere == 0` permanently skips the pool).
+        if (ctx->elsewhere[pool] == 0 && ctx->sparse_count[pool] < 2) continue;
         sparse[(*count)++] = reinterpret_cast<UINT64>(heap);
         listed[pool] = true;
     }
     UINT64 room = 0;
     for (int i = 0; i < POOL_COUNT; ++i) {
-        if (listed[i]) room += ctx->elsewhere[i];
+        if (!listed[i]) continue;
+        if (ctx->elsewhere[i] > 0) {
+            room += ctx->elsewhere[i];
+        } else if (ctx->sparse_count[i] >= 2) {
+            room += ctx->sparse_free[i] - (std::min)(ctx->max_sparse_free[i], ctx->sparse_free[i]);
+        }
     }
     *free = room;
     delete ctx;
 }
 
-// Relocates `old` into a denser existing heap of the same non-target pool
-// (`NEVER_ALLOCATE` — never mints a new heap; lock-free density check).
+// Relocates `old` into a denser non-draining existing heap of the same non-target pool
+// (`NEVER_ALLOCATE` — never mints a new heap). Filters `old_heap`, draining blocks,
+// and sparser blocks inside `BlockVector::AllocatePage` so TLSF never wastes its
+// single attempt colliding with `old_heap` or a sparser block.
+struct RelocateFilterGuard {
+    RelocateFilterGuard(const ID3D12Heap* exclude, UINT64 min_taken) {
+        D3D12MA::SetLarpRelocateFilter(exclude, min_taken);
+    }
+    ~RelocateFilterGuard() {
+        D3D12MA::SetLarpRelocateFilter(nullptr, 0);
+    }
+};
+
 extern "C" HRESULT larp_d3d12ma_relocate(Heaps* heaps, ID3D12Device* device, ID3D12Resource* old,
-                                         D3D12_RESOURCE_STATES state, ID3D12Resource** texture, UINT64* out_heap,
-                                         UINT64* bytes) {
+                                         D3D12_RESOURCE_STATES state, int mark_drain, ID3D12Resource** texture,
+                                         UINT64* out_heap, UINT64* bytes) {
     *texture = nullptr;
     if (out_heap) *out_heap = 0;
     *bytes = 0;
@@ -1050,8 +1084,14 @@ extern "C" HRESULT larp_d3d12ma_relocate(Heaps* heaps, ID3D12Device* device, ID3
     in.pPrivateData = encode_pool_idx(pool);
     in.Flags = static_cast<D3D12MA::ALLOCATION_FLAGS>(texheap_fit_strategy() | D3D12MA::ALLOCATION_FLAG_NEVER_ALLOCATE);
     D3D12MA::Allocation* allocation = nullptr;
-    HRESULT hr = heaps->allocator->AllocateMemory(&in, &info, &allocation);
-    if (FAILED(hr) || !allocation) return FAILED(hr) ? hr : E_FAIL;
+    HRESULT hr = E_FAIL;
+    {
+        RelocateFilterGuard filter_guard(old_heap, old_taken);
+        hr = heaps->allocator->AllocateMemory(&in, &info, &allocation);
+    }
+    // `NEVER_ALLOCATE` never calls `CreateHeap`; map filter miss (`E_OUTOFMEMORY`)
+    // back to `E_FAIL` so Rust classifies it as `RefusalKind::NoFit`, not OOM.
+    if (FAILED(hr) || !allocation) return (hr == E_OUTOFMEMORY || SUCCEEDED(hr)) ? E_FAIL : hr;
     bool denser = false;
     if (allocation->GetHeap() != old_heap) {
         const UINT64 new_size = allocation->GetSize();
@@ -1065,7 +1105,12 @@ extern "C" HRESULT larp_d3d12ma_relocate(Heaps* heaps, ID3D12Device* device, ID3
     }
     const UINT64 size = allocation->GetSize();
     hr = made_at(device, allocation, &desc, state, texture, out_heap);
-    if (SUCCEEDED(hr)) *bytes = size;
+    if (SUCCEEDED(hr)) {
+        *bytes = size;
+        if (mark_drain != 0 && old_heap != nullptr) {
+            heaps->pools[pool]->LarpCompactDrain(reinterpret_cast<UINT64>(old_heap));
+        }
+    }
     return hr;
 }
 

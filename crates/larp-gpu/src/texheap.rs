@@ -124,14 +124,56 @@ pub(crate) fn ultra_low_blocks_enabled() -> bool {
     })
 }
 
-/// Burn-in kill-switch for `4 MiB` regular / `16 MiB` large D3D12MA blocks on
-/// `ultra_low_vram` (`<= 4,608 MiB`, when `LARP_TEXHEAP_ULTRA_LOW_BLOCKS` is ON).
-/// Default ON; `LARP_TEXHEAP_4MB=0` restores `8 MiB` regular / `32 MiB` large.
+/// Opt-in `4 MiB` regular D3D12MA blocks on `ultra_low_vram` (`<= 4,608 MiB`,
+/// when `LARP_TEXHEAP_ULTRA_LOW_BLOCKS` is ON). Default OFF (`8 MiB` regular
+/// avoids `4,091 ms` `create_heap` churn under `LARP_VIRTUAL_MIPS=0`); set
+/// `LARP_TEXHEAP_4MB=1` to opt in.
+fn parse_ultra_low_4mb_enabled(val: Option<&str>) -> bool {
+    matches!(
+        val.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("1" | "on" | "true" | "yes")
+    )
+}
+
 pub(crate) fn ultra_low_4mb_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        parse_ultra_low_blocks_enabled(
-            std::env::var("LARP_TEXHEAP_4MB").ok().as_deref(),
+        parse_ultra_low_4mb_enabled(std::env::var("LARP_TEXHEAP_4MB").ok().as_deref())
+    })
+}
+
+const ULTRA_LARGE_MB_DEFAULT: u64 = 16;
+
+fn parse_ultra_large_mb(val: Option<&str>) -> u64 {
+    val.and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|mb| mb.clamp(16, 64))
+        .unwrap_or(ULTRA_LARGE_MB_DEFAULT)
+}
+
+/// Large-pool floor (`LARGE_NON_RT_POOL` / `LARGE_RT_DS_POOL`) on
+/// `ultra_low_vram` (`<= 4,608 MiB`). Defaults to `16 MiB` even at `8 MiB`
+/// regular blocks so 9..16 MiB textures don't pin 32 MiB blocks; override via
+/// `LARP_TEXHEAP_ULTRA_LARGE_MB=16..=64` (`=32` restores the prior 32 MiB floor).
+pub(crate) fn ultra_large_mb() -> u64 {
+    static MB: OnceLock<u64> = OnceLock::new();
+    *MB.get_or_init(|| parse_ultra_large_mb(std::env::var("LARP_TEXHEAP_ULTRA_LARGE_MB").ok().as_deref()))
+}
+
+/// Burn-in kill-switch for marking compaction source heaps `m_LarpCompactDrain`
+/// once a texture is evacuated out of them (`LARP_COMPACT_DRAIN_BLOCKS`, default
+/// ON; `0|off|false|no` lets new allocations refill evacuating heaps).
+fn parse_compact_drain_blocks_enabled(val: Option<&str>) -> bool {
+    !matches!(
+        val.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "off" | "false" | "no")
+    )
+}
+
+pub(crate) fn compact_drain_blocks_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        parse_compact_drain_blocks_enabled(
+            std::env::var("LARP_COMPACT_DRAIN_BLOCKS").ok().as_deref(),
         )
     })
 }
@@ -983,18 +1025,25 @@ pub(crate) const fn small_block_size_for(block: u64) -> u64 {
 }
 
 #[inline]
-fn small_block_size() -> u64 {
+pub(crate) fn small_block_size() -> u64 {
     small_block_size_for(block_size())
 }
 
 #[inline]
-const fn large_block_size_for_tier(block: u64, ultra_low_blocks: bool) -> u64 {
+const fn large_block_size_for_tier(block: u64, ultra_low_blocks: bool, ultra_large_mb_val: u64) -> u64 {
     let doubled = block.saturating_mul(2);
-    // Keep large-pool floor >= 16 MiB for 4 MiB ultra-low blocks (preventing
-    // 4..8 MiB textures from spilling into 32 MiB blocks), >= 32 MiB for 8 MiB
-    // ultra-low blocks, and >= 64 MiB otherwise. Must mirror `shim.cpp`.
+    // On `ultra_low_vram` (<= 4.5 GiB), default the large-pool floor to 16 MiB
+    // even at 8 MiB regular blocks (`LARP_TEXHEAP_ULTRA_LARGE_MB=16..=64`); keep
+    // 64 MiB otherwise. Must mirror `shim.cpp`.
     let floor = if ultra_low_blocks {
-        if block <= (4 << 20) { 16 << 20 } else { 32 << 20 }
+        let mb = if ultra_large_mb_val < 16 {
+            16
+        } else if ultra_large_mb_val > 64 {
+            64
+        } else {
+            ultra_large_mb_val
+        };
+        mb << 20
     } else {
         64 << 20
     };
@@ -1004,13 +1053,13 @@ const fn large_block_size_for_tier(block: u64, ultra_low_blocks: bool) -> u64 {
 #[cfg(test)]
 #[inline]
 const fn large_block_size_for(block: u64) -> u64 {
-    large_block_size_for_tier(block, false)
+    large_block_size_for_tier(block, false, ULTRA_LARGE_MB_DEFAULT)
 }
 
 #[inline]
-fn large_block_size() -> u64 {
+pub(crate) fn large_block_size() -> u64 {
     let cfg = block_config();
-    large_block_size_for_tier(cfg.block, cfg.ultra_low_blocks)
+    large_block_size_for_tier(cfg.block, cfg.ultra_low_blocks, cfg.ultra_large_mb)
 }
 
 #[inline]
@@ -1340,7 +1389,11 @@ fn adaptive_cap_bytes_with_floor(
     ) as u64)
         .saturating_mul(small_block_size_for(regular_block));
     let large_bytes = if prewarm_rtds && large_bucket_target_for_tier(effective, low_vram, ultra_low_vram, true) > 0 {
-        2u64.saturating_mul(large_block_size_for_tier(regular_block, ultra_low_vram))
+        2u64.saturating_mul(large_block_size_for_tier(
+            regular_block,
+            ultra_low_vram,
+            ULTRA_LARGE_MB_DEFAULT,
+        ))
     } else {
         0u64
     };
@@ -2212,6 +2265,7 @@ pub extern "C" fn larp_texheap_record_sync_create_heap(us: u64, bytes: u64) {
 unsafe extern "C" {
     fn larp_d3d12ma_set_low_vram(low_vram: i32);
     fn larp_d3d12ma_set_ultra_low_vram(ultra_low_vram: i32);
+    fn larp_d3d12ma_set_ultra_large_mb(mb: u64);
     fn larp_d3d12ma_create(
         device: *mut c_void,
         adapter: *mut c_void,
@@ -2262,6 +2316,7 @@ unsafe extern "C" {
         device: *mut c_void,
         old: *mut c_void,
         state: i32,
+        mark_drain: i32,
         texture: *mut *mut c_void,
         out_heap: *mut u64,
         bytes: *mut u64,
@@ -2569,6 +2624,7 @@ fn parse_block_mb_env(primary: Option<&str>, lnx_alias: Option<&str>) -> Option<
 struct BlockConfig {
     block: u64,
     ultra_low_blocks: bool,
+    ultra_large_mb: u64,
 }
 
 #[inline]
@@ -2600,13 +2656,14 @@ fn choose_block_size_for_tier_ex(
 }
 
 #[inline]
-fn block_sizes_for_budget_ex(
+fn block_sizes_for_budget_full(
     budget: Option<u64>,
     low_vram: bool,
     pixels: u64,
     env_mb: Option<u64>,
     kill_switch_on: bool,
     ultra_low_4mb_on: bool,
+    ultra_large_mb_val: u64,
 ) -> (u64, u64, u64, bool) {
     let ultra_low_blocks = kill_switch_on && budget.is_some_and(is_ultra_low_vram_budget);
     let reg = choose_block_size_for_tier_ex(
@@ -2618,8 +2675,29 @@ fn block_sizes_for_budget_ex(
         ultra_low_blocks && ultra_low_4mb_on,
     );
     let small = small_block_size_for(reg);
-    let large = large_block_size_for_tier(reg, ultra_low_blocks);
+    let large = large_block_size_for_tier(reg, ultra_low_blocks, ultra_large_mb_val);
     (reg, small, large, ultra_low_blocks)
+}
+
+#[cfg(test)]
+#[inline]
+fn block_sizes_for_budget_ex(
+    budget: Option<u64>,
+    low_vram: bool,
+    pixels: u64,
+    env_mb: Option<u64>,
+    kill_switch_on: bool,
+    ultra_low_4mb_on: bool,
+) -> (u64, u64, u64, bool) {
+    block_sizes_for_budget_full(
+        budget,
+        low_vram,
+        pixels,
+        env_mb,
+        kill_switch_on,
+        ultra_low_4mb_on,
+        ULTRA_LARGE_MB_DEFAULT,
+    )
 }
 
 #[cfg(test)]
@@ -2665,20 +2743,30 @@ fn block_config() -> BlockConfig {
             );
         }
         if env_mb.is_none() && crate::host::uma_opt() {
-            return BlockConfig { block: 16 << 20, ultra_low_blocks: false };
+            return BlockConfig {
+                block: 16 << 20,
+                ultra_low_blocks: false,
+                ultra_large_mb: ULTRA_LARGE_MB_DEFAULT,
+            };
         }
         let budget = crate::cardmem::figures().map(|f| f.budget);
         let (w, h) = crate::output_mode::selected().unwrap_or((0, 0));
         let pixels = u64::from(w).saturating_mul(u64::from(h));
-        let (block, _, _, ultra_low_blocks) = block_sizes_for_budget_ex(
+        let large_mb = ultra_large_mb();
+        let (block, _, _, ultra_low_blocks) = block_sizes_for_budget_full(
             budget,
             crate::cardmem::low_vram(),
             pixels,
             env_mb,
             ultra_low_blocks_enabled(),
             ultra_low_4mb_enabled(),
+            large_mb,
         );
-        BlockConfig { block, ultra_low_blocks }
+        BlockConfig {
+            block,
+            ultra_low_blocks,
+            ultra_large_mb: large_mb,
+        }
     })
 }
 
@@ -2826,7 +2914,7 @@ fn preseed_boot_spares(block: u64) {
     let effective = effective_spare_target();
     let ultra_low_blocks = ultra_low_blocks_active();
     let small = small_block_size_for(block);
-    let large = large_block_size_for_tier(block, ultra_low_blocks);
+    let large = large_block_size_for_tier(block, ultra_low_blocks, ultra_large_mb());
     let small_floor = small_spare_floor_now();
     let small_cap = small_bucket_target_with_floor(
         effective,
@@ -2947,6 +3035,7 @@ fn make_allocator(host: &crate::host::Host) -> Option<Allocator> {
             let mut allocator = std::ptr::null_mut();
             larp_d3d12ma_set_low_vram(i32::from(crate::cardmem::low_vram()));
             larp_d3d12ma_set_ultra_low_vram(i32::from(cfg.ultra_low_blocks));
+            larp_d3d12ma_set_ultra_large_mb(cfg.ultra_large_mb);
             larp_d3d12ma_keep_empty_heaps(i32::from(keep_empty_on()));
             larp_d3d12ma_create(
                 host.device.as_raw(),
@@ -2965,7 +3054,7 @@ fn make_allocator(host: &crate::host::Host) -> Option<Allocator> {
             // SAFETY: live allocator pointer just returned by `larp_d3d12ma_create`.
             let tight = unsafe { larp_d3d12ma_tight_alignment(allocator.0) } != 0;
             let small_mb = small_block_size_for(block) >> 20;
-            let large_mb = large_block_size_for_tier(block, cfg.ultra_low_blocks) >> 20;
+            let large_mb = large_block_size_for_tier(block, cfg.ultra_low_blocks, cfg.ultra_large_mb) >> 20;
             let min_blocks = u32::from(!cfg.ultra_low_blocks);
             tracing::info!(
                 tight_alignment = tight,
@@ -3930,6 +4019,7 @@ pub(crate) fn relocate(host: &crate::host::Host, old: &ID3D12Resource) -> Option
             host.device.as_raw(),
             old.as_raw(),
             initial.0,
+            i32::from(compact_drain_blocks_enabled()),
             &mut texture,
             &mut heap_id,
             &mut bytes,
@@ -4737,7 +4827,19 @@ mod tests {
         assert!(!parse_ultra_low_blocks_enabled(Some("FALSE")));
         assert!(!parse_ultra_low_blocks_enabled(Some("no")));
 
-        // ultra_low_vram with LARP_TEXHEAP_4MB=1 (default ON): (4 MiB, 4 MiB, 16 MiB, true).
+        // LARP_TEXHEAP_4MB defaults OFF (opt-in 1|on|true|yes); LARP_COMPACT_DRAIN_BLOCKS defaults ON.
+        assert!(!super::parse_ultra_low_4mb_enabled(None));
+        assert!(!super::parse_ultra_low_4mb_enabled(Some("0")));
+        assert!(super::parse_ultra_low_4mb_enabled(Some("1")));
+        assert!(super::parse_ultra_low_4mb_enabled(Some("on")));
+        assert!(super::parse_compact_drain_blocks_enabled(None));
+        assert!(!super::parse_compact_drain_blocks_enabled(Some("0")));
+        assert_eq!(super::parse_ultra_large_mb(None), 16);
+        assert_eq!(super::parse_ultra_large_mb(Some("32")), 32);
+        assert_eq!(super::parse_ultra_large_mb(Some("8")), 16);
+        assert_eq!(super::parse_ultra_large_mb(Some("128")), 64);
+
+        // ultra_low_vram with LARP_TEXHEAP_4MB=1 (opt-in): (4 MiB, 4 MiB, 16 MiB, true).
         assert_eq!(
             super::block_sizes_for_budget_ex(Some(2_494 * MIB), true, PX_720P, None, true, true),
             (4 * MIB, 4 * MIB, 16 * MIB, true)
@@ -4752,13 +4854,18 @@ mod tests {
             super::block_sizes_for_budget_ex(Some(2_494 * MIB), true, PX_720P, Some(4), true, false),
             (4 * MIB, 4 * MIB, 16 * MIB, true)
         );
-        // ultra_low_vram (<= 4,608 MiB): (8 MiB, 4 MiB, 32 MiB) + MinBlockCount = 0 flag.
+        // ultra_low_vram default (<= 4,608 MiB): (8 MiB, 4 MiB, 16 MiB) + MinBlockCount = 0 flag.
         assert_eq!(
             block_sizes_for_budget(Some(2_488 * MIB), true, PX_540P, None, true),
-            (8 * MIB, 4 * MIB, 32 * MIB, true)
+            (8 * MIB, 4 * MIB, 16 * MIB, true)
         );
         assert_eq!(
             block_sizes_for_budget(Some(4_608 * MIB), true, PX_720P, None, true),
+            (8 * MIB, 4 * MIB, 16 * MIB, true)
+        );
+        // LARP_TEXHEAP_ULTRA_LARGE_MB=32 restores the prior 32 MiB large-pool floor.
+        assert_eq!(
+            super::block_sizes_for_budget_full(Some(2_488 * MIB), true, PX_720P, None, true, false, 32),
             (8 * MIB, 4 * MIB, 32 * MIB, true)
         );
         // Kill-switch off restores legacy (32 MiB, 8 MiB, 64 MiB) + MinBlockCount = 1.

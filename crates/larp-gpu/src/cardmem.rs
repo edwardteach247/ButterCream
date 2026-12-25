@@ -2431,8 +2431,11 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
             )
         });
         format!(
-            "; the streamed textures' heaps: {blocks} of {} MB, {} MB in heaps of one texture{empty}",
+            "; the streamed textures' heaps: {blocks} heaps ({} MB pooled; reg {} / small {} / large {} MB), {} MB in heaps of one texture{empty}",
+            mb(pooled),
             mb(crate::texheap::block_size()),
+            mb(crate::texheap::small_block_size()),
+            mb(crate::texheap::large_block_size()),
             mb(all.saturating_sub(pooled))
         )
     });

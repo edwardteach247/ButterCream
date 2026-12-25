@@ -1067,6 +1067,7 @@ public:
     void LarpState(UINT64* revision, UINT64* pending, UINT64* draining, UINT64* blocks, UINT64* taken);
     BOOL LarpSparse(UINT64 revision, UINT64 most, UINT64* pairs, UINT64 capacity, UINT64* count);
     BOOL LarpDrain(UINT64 heap, UINT64 taken);
+    BOOL LarpCompactDrain(UINT64 heap);
 
     /** \brief Begins defragmentation process of the current pool.
 
@@ -1772,6 +1773,11 @@ D3D12MA_API HRESULT CreateAllocator(const ALLOCATOR_DESC* pDesc, Allocator** ppA
 /** \brief larp: whether a block that empties is kept until `Pool::ReleaseOldestEmptyBlock`
 deletes it, instead of `Free` deleting it immediately. Set before any allocator is made. */
 D3D12MA_API void SetKeepEmptyBlocks(BOOL keep);
+
+/** \brief larp: thread-local filter for `larp_d3d12ma_relocate` so `BlockVector::AllocatePage`
+skips draining blocks, `excludeHeap`, and blocks sparser than `(minTaken, excludeHeap)`
+(canonical heap-pointer tie-break prevents A<->B ping-pong). Pass `NULL, 0` to clear. */
+D3D12MA_API void SetLarpRelocateFilter(const ID3D12Heap* excludeHeap, UINT64 minTaken);
 
 /** \brief Creates new D3D12MA::VirtualBlock object and returns it through `ppVirtualBlock`.
 
