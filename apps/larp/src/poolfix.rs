@@ -33,6 +33,12 @@ use larp_game::hooks::{Function, RecordPools};
 /// them (4 MiB each, rounded to 64 KiB by the title).
 const R3_EXTRA_BYTES: u64 = 4 * 1024 * 1024;
 const R4_EXTRA_BYTES: u64 = 4 * 1024 * 1024;
+/// Extra R3 bytes added for the `18 -> 64 MiB` material constant pool (`09-darner`
+/// `pool.rs`), composed cleanly with `R3_EXTRA_BYTES` (`+50 MiB` total in R3).
+const MATCB_EXTRA_BYTES: u64 = 46 * 1024 * 1024;
+const MATCB_EXTRA_KIB: u32 = (MATCB_EXTRA_BYTES >> 10) as u32;
+/// Offset of `sizes[7]` (material constant pool KiB) in `FUN_140cc8170`'s config block.
+const MATCB_SIZE_OFFSET: usize = 0x1C;
 /// Alignment and safety headroom reserved inside each extra slab allocation.
 const SLAB_HEADROOM_BYTES: u64 = 1024 * 1024;
 
@@ -62,7 +68,47 @@ struct At {
 
 static AT: OnceLock<At> = OnceLock::new();
 static SLABS_GROWN: AtomicBool = AtomicBool::new(false);
+static MATCB_ARMED: AtomicBool = AtomicBool::new(false);
+static MATCB_GROWN: AtomicBool = AtomicBool::new(false);
+static ON256_ROLLBACK_CB: AtomicUsize = AtomicUsize::new(0);
 static LOGGED_RECORD32: AtomicBool = AtomicBool::new(false);
+
+/// Returns `true` when `poolfix` installed cleanly and armed `+46 MiB` material
+/// constant pool expansion (`+50 MiB` total with `R3_EXTRA_BYTES`).
+pub fn material_pool_armed() -> bool {
+    MATCB_ARMED.load(Ordering::Acquire)
+}
+
+/// Returns `true` after `FUN_145c5ff00` succeeded with the `+46 MiB` R3 expansion.
+pub fn material_pool_grown() -> bool {
+    MATCB_GROWN.load(Ordering::Acquire)
+}
+
+/// Disarms the `+46 MiB` material pool bump (e.g., `LARP_ON256_EXTENDED=0` or patch failure).
+pub fn disarm_material_pool() {
+    MATCB_ARMED.store(false, Ordering::Release);
+    MATCB_GROWN.store(false, Ordering::Release);
+}
+
+/// Registers the rollback function invoked if `FUN_145c5ff00` fails with expanded slabs.
+pub fn set_on256_rollback(cb: fn(usize)) {
+    ON256_ROLLBACK_CB.store(cb as usize, Ordering::Release);
+}
+
+fn r3_total_extra_bytes(matcb_armed: bool) -> u64 {
+    R3_EXTRA_BYTES + if matcb_armed { MATCB_EXTRA_BYTES } else { 0 }
+}
+
+fn on256_env_enabled() -> bool {
+    !matches!(
+        std::env::var("LARP_ON256_EXTENDED")
+            .ok()
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .as_deref(),
+        Some("0" | "off" | "false" | "no")
+    )
+}
 
 static ORIG_GPU_SLABS_INIT: AtomicUsize = AtomicUsize::new(0);
 static ORIG_FRAMEHEAP_LAYOUT_INIT: AtomicUsize = AtomicUsize::new(0);
@@ -141,7 +187,9 @@ extern "system" fn hook_gpu_slabs_init() -> u64 {
         return orig();
     }
 
-    let new_r3 = old_r3.saturating_add(R3_EXTRA_BYTES);
+    let matcb_armed = MATCB_ARMED.load(Ordering::Acquire);
+    let r3_extra = r3_total_extra_bytes(matcb_armed);
+    let new_r3 = old_r3.saturating_add(r3_extra);
     let new_r4 = old_r4.saturating_add(R4_EXTRA_BYTES);
     unsafe {
         r3_ptr.write_unaligned(new_r3);
@@ -151,10 +199,13 @@ extern "system" fn hook_gpu_slabs_init() -> u64 {
     let ret = orig();
     if (ret as u8) != 0 {
         SLABS_GROWN.store(true, Ordering::Release);
+        MATCB_GROWN.store(matcb_armed, Ordering::Release);
         tracing::info!(
-            "poolfix: grew GPU slabs R3 {} -> {} MiB, R4 {} -> {} MiB",
+            "poolfix: grew GPU slabs R3 {} -> {} MiB (+{} MiB; matcb +{} MiB), R4 {} -> {} MiB",
             old_r3 >> 20,
             new_r3 >> 20,
+            r3_extra >> 20,
+            if matcb_armed { MATCB_EXTRA_BYTES >> 20 } else { 0 },
             old_r4 >> 20,
             new_r4 >> 20
         );
@@ -162,13 +213,22 @@ extern "system" fn hook_gpu_slabs_init() -> u64 {
     }
 
     // `FUN_145c5ff00` already tore down and zeroed its partial allocation via
-    // `FUN_142481c30`; restore stock slab sizes and retry cleanly.
+    // `FUN_142481c30`; restore stock slab sizes, roll back extended `on256` sites
+    // so 256 B stride can never overflow the stock 18 MiB pool, and retry cleanly.
     SLABS_GROWN.store(false, Ordering::Release);
+    MATCB_GROWN.store(false, Ordering::Release);
+    MATCB_ARMED.store(false, Ordering::Release);
+    let cb = ON256_ROLLBACK_CB.load(Ordering::Acquire);
+    if cb != 0 {
+        // SAFETY: function pointer registered via `set_on256_rollback`.
+        let rollback: fn(usize) = unsafe { std::mem::transmute(cb) };
+        rollback(t.base);
+    }
     unsafe {
         r3_ptr.write_unaligned(old_r3);
         r4_ptr.write_unaligned(old_r4);
     }
-    tracing::warn!("poolfix: expanded R3/R4 slab allocation failed; retrying with stock slab sizes");
+    tracing::warn!("poolfix: expanded R3/R4 slab allocation failed; rolled back matcb/on256 and retrying with stock slab sizes");
     orig()
 }
 
@@ -190,6 +250,19 @@ extern "system" fn hook_frameheap_layout_init(cfg_ptr: usize, r4_bytes: usize, p
             unsafe { count_ptr.write_unaligned(new_n) };
             let extra_kib = (u64::from(new_n - old_n) * RECORD48_STRIDE) >> 10;
             tracing::info!("poolfix: 48-byte render record pool {old_n} -> {new_n} (+{extra_kib} KiB in R3)");
+        }
+    }
+    if MATCB_GROWN.load(Ordering::Acquire) && cfg_ptr != 0 {
+        let matcb_ptr = (cfg_ptr + MATCB_SIZE_OFFSET) as *mut u32;
+        // SAFETY: `cfg_ptr + 0x1C` is `sizes[7]` (material constant pool KiB) verified in `0x0CC_8170`.
+        let old_kib = unsafe { matcb_ptr.read_unaligned() };
+        if old_kib > 0 && old_kib < (1 << 20) {
+            let new_kib = old_kib.saturating_add(MATCB_EXTRA_KIB);
+            unsafe { matcb_ptr.write_unaligned(new_kib) };
+            tracing::info!(
+                "poolfix: material constant pool {old_kib} -> {new_kib} KiB (+{} MiB in R3 for 18 on256 sites)",
+                MATCB_EXTRA_BYTES >> 20
+            );
         }
     }
 
@@ -329,7 +402,12 @@ fn install_record_pools(blake3_hex: &str, base: usize) {
     ) {
         Ok(placed) => {
             let _ = AT.set(At { rp, base, cfg });
-            tracing::info!("poolfix: record48 + 32-byte GPU pool expansion installed ({placed}/3 hooks)");
+            let arm_matcb = on256_env_enabled()
+                && larp_game::hooks::hooks(blake3_hex).is_some_and(|h| h.on256_extended.is_some());
+            MATCB_ARMED.store(arm_matcb, Ordering::Release);
+            tracing::info!(
+                "poolfix: record48 + 32-byte GPU pool expansion installed ({placed}/3 hooks; matcb +46 MiB armed={arm_matcb})"
+            );
         }
         Err(why) => {
             tracing::warn!("poolfix: {why}");
@@ -1362,5 +1440,13 @@ mod tests {
                 rva: CTX_MASK16_INIT_RVA,
             }
         );
+    }
+
+    #[test]
+    fn matcb_46mib_composes_with_4mib_r3_extra() {
+        assert_eq!(r3_total_extra_bytes(false), 4 << 20);
+        assert_eq!(r3_total_extra_bytes(true), 50 << 20);
+        assert_eq!(MATCB_EXTRA_KIB, 47_104);
+        assert_eq!(MATCB_SIZE_OFFSET, 0x1C);
     }
 }

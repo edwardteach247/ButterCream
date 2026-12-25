@@ -62,8 +62,11 @@ use crate::shadow::Shadow;
 use crate::staging::{Made, Staging, Want};
 
 mod keep;
+pub(crate) mod space;
+pub(crate) mod turns;
 #[allow(unused_imports)]
 pub(crate) use keep::keep as keep_upload;
+pub use space::contiguous_gfx_heap_enabled;
 
 /// What the title's announcement was (for the counts only).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -505,6 +508,152 @@ static HEAPFEED_L0_OPEN_ERRORS: AtomicU64 = AtomicU64::new(0);
 static CARDS_OWN_RECLAIMED_BYTES: AtomicU64 = AtomicU64::new(0);
 static CARDS_OWN_DISCARDED_BYTES: AtomicU64 = AtomicU64::new(0);
 static LAST_SPLIT_HEAP_LOG_STEP: AtomicU64 = AtomicU64::new(0);
+
+/// `FN2-MEM.3` (`121-cointosser` contiguous 4 GiB reserved-resource split + `09-darner` `on256`).
+static CONTIGUOUS_ACTIVE: AtomicBool = AtomicBool::new(false);
+static CONTIGUOUS_REBAR_END: AtomicUsize = AtomicUsize::new(0);
+static CONTIGUOUS_WINDOW: OnceLock<Arc<space::ContiguousWindow>> = OnceLock::new();
+static CONTIGUOUS_TURNS: OnceLock<turns::Turns> = OnceLock::new();
+static CONTIGUOUS_FRAME_COUNTER: AtomicU64 = AtomicU64::new(0);
+static ON256_SITES_PATCHED: AtomicU64 = AtomicU64::new(0);
+
+/// Registers the active contiguous 4 GiB `CreateReservedResource` split window
+/// created by `Shadow::fed_copy` when `LARP_CONTIGUOUS_GFX_HEAP=1`.
+pub(crate) fn register_contiguous_window(win: Arc<space::ContiguousWindow>) {
+    let rebar_end = (win.title_start + win.rebar_bytes) as usize;
+    let _ = CONTIGUOUS_WINDOW.set(win);
+    CONTIGUOUS_REBAR_END.store(rebar_end, Ordering::Release);
+    CONTIGUOUS_ACTIVE.store(true, Ordering::Release);
+}
+
+/// Records the total patched `on256` CBV alignment sites (`6` base or `18` extended).
+pub fn record_on256_sites_patched(count: u64) {
+    ON256_SITES_PATCHED.store(count, Ordering::Relaxed);
+    tracing::info!(
+        on256_sites_patched = count,
+        "fn2_mem3_cointosser: on256 CBV alignment sites active"
+    );
+}
+
+/// Explicit unbatched `92 B` draw-record copy (`+0x35A_3B80` `drawpacket_built`).
+/// Increments `contiguous_draw92_copies` and copies into `DEFAULT` VRAM tiles
+/// when the record lies in the upper cached-RAM split.
+pub fn record_draw92_copy(at: usize, bytes: usize) {
+    if at == 0 || bytes == 0 {
+        return;
+    }
+    space::CONTIGUOUS_DRAW92_COPIES.fetch_add(1, Ordering::Relaxed);
+    if CONTIGUOUS_ACTIVE.load(Ordering::Acquire)
+        && let Some(win) = CONTIGUOUS_WINDOW.get()
+    {
+        let _ = win.clwb_copy(at, bytes);
+    }
+}
+
+/// Advances the 6-frame granule tracker (`121-cointosser` `space.rs:1044` double-leave guard).
+pub fn contiguous_advance_frame() {
+    if !CONTIGUOUS_ACTIVE.load(Ordering::Acquire) {
+        return;
+    }
+    let now = CONTIGUOUS_FRAME_COUNTER.fetch_add(1, Ordering::Relaxed) + 1;
+    if let Some(win) = CONTIGUOUS_WINDOW.get() {
+        win.advance_frame(now);
+    }
+}
+
+/// Initializes the `turns::Turns` snapshot queue for `+0x30_2810` / `+0x267_8250`
+/// / `+0x267_84B0` (`121-cointosser` `turns.rs`).
+pub fn turns_init(
+    base: usize,
+    count_rva: usize,
+    fh_cur_rva: usize,
+    fh_at_rva: usize,
+    lasting_rva: usize,
+) {
+    let _ = CONTIGUOUS_TURNS.set(turns::Turns::new(turns::TurnsLayout {
+        base,
+        count_rva,
+        frame_heaps_cur_rva: fh_cur_rva,
+        frame_heaps_at_rva: fh_at_rva,
+        lasting_rva,
+    }));
+}
+
+struct ContiguousCardSink<'a>(&'a space::ContiguousWindow);
+
+impl turns::CardSink for ContiguousCardSink<'_> {
+    fn copy_whole(&self, at: usize, bytes: usize) {
+        let _ = self.0.whole_copy(at, bytes);
+    }
+
+    fn count_completed(&self, _count: u64) {
+        // Count advancement already ordered strictly inside `Turns::drain_next`.
+    }
+}
+
+/// Called at `+0x30_2810` (`counts`) to snapshot FH1–FH3 *before* `frameheap_flip`.
+pub fn turns_on_count() -> u64 {
+    if !CONTIGUOUS_ACTIVE.load(Ordering::Acquire) {
+        return 0;
+    }
+    let Some(t) = CONTIGUOUS_TURNS.get() else {
+        return 0;
+    };
+    // SAFETY: `turns_init` received verified retail `1.0.2.1` RVAs for the mapped image.
+    unsafe { t.counts() }
+}
+
+/// Called in `+0x267_8250` (`FRAME_DONE`) to drain the oldest snapshot plus `LASTING`.
+pub fn turns_on_frame_done() -> bool {
+    if !CONTIGUOUS_ACTIVE.load(Ordering::Acquire) {
+        return false;
+    }
+    let (Some(t), Some(win)) = (CONTIGUOUS_TURNS.get(), CONTIGUOUS_WINDOW.get()) else {
+        return false;
+    };
+    let sink = ContiguousCardSink(win);
+    // SAFETY: `turns_init` received verified retail `1.0.2.1` RVAs for the mapped image.
+    unsafe { t.job(&sink) }
+}
+
+/// Called right before `+0x267_84B0` (`frameheap_flip`) rotates bases.
+pub fn turns_on_flip_begin() {
+    if !CONTIGUOUS_ACTIVE.load(Ordering::Acquire) {
+        return;
+    }
+    if let Some(t) = CONTIGUOUS_TURNS.get() {
+        // SAFETY: `turns_init` received verified retail `1.0.2.1` RVAs.
+        unsafe { t.turning() };
+    }
+}
+
+/// Called right after `+0x267_84B0` (`frameheap_flip`) rotates bases to ensure no
+/// reused heap base overwrites an uncopied snapshot.
+pub fn turns_on_flip_end() {
+    if !CONTIGUOUS_ACTIVE.load(Ordering::Acquire) {
+        return;
+    }
+    if let (Some(t), Some(win)) = (CONTIGUOUS_TURNS.get(), CONTIGUOUS_WINDOW.get()) {
+        let sink = ContiguousCardSink(win);
+        // SAFETY: `turns_init` received verified retail `1.0.2.1` RVAs.
+        unsafe { t.turned(&sink) };
+    }
+}
+
+/// Snapshot of all six `FN2-MEM.3` Stage-0 counters.
+pub fn contiguous_stage0_stats() -> (u64, u64, u64, u64, u64, u64) {
+    let turns_snaps = CONTIGUOUS_TURNS
+        .get()
+        .map_or(0, |t| t.snapshots.load(Ordering::Relaxed));
+    (
+        space::CONTIGUOUS_REBAR_TILES.load(Ordering::Relaxed),
+        space::CONTIGUOUS_CLWB_BYTES.load(Ordering::Relaxed),
+        space::CONTIGUOUS_DRAW92_COPIES.load(Ordering::Relaxed),
+        turns_snaps,
+        space::GRANULE_DOUBLE_LEAVE_SAVED.load(Ordering::Relaxed),
+        ON256_SITES_PATCHED.load(Ordering::Relaxed),
+    )
+}
 
 thread_local! {
     static LOCAL_DIRECT_BYTES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -1178,6 +1327,10 @@ fn reconcile_l0_frame_heaps(named: &[Region]) {
                 tried.push((base, size));
             }
             if let Some(existing) = try_open_l0_constant_subrange(base, size) {
+                if !existing.ensure_resident_on_host() {
+                    record_l0_open_error();
+                    continue;
+                }
                 let gpu = existing.gpu;
                 let shadow = Arc::new(crate::shadow::Shadow::from_existing_l0(existing));
                 entries.push((base, end, gpu, Some(shadow)));
@@ -3375,6 +3528,47 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
     let (start, len) = shadow.span();
     let (start, end) = (start as usize, (start + len) as usize);
     let direct = shadow.fed_direct_ptr() as usize;
+    if CONTIGUOUS_ACTIVE.load(Ordering::Acquire)
+        && let Some(win) = CONTIGUOUS_WINDOW.get()
+    {
+        let mut feed = feed();
+        if feed.heap.is_some() {
+            return false;
+        }
+        let rebar_len = (win.rebar_bytes as usize).min(end - start);
+        const CHUNK: usize = 64 << 10;
+        let mut off = 0usize;
+        while off < rebar_len {
+            let step = (rebar_len - off).min(CHUNK);
+            // SAFETY: non-overlapping initial fill into mapped `GPU_UPLOAD` ReBAR tiles.
+            unsafe {
+                space::stream_copy_wc(
+                    (start + off) as *const u8,
+                    win.rebar_cpu_ptr.add(off),
+                    step,
+                );
+            }
+            off += step;
+        }
+        if let Some(cached) = &win.cached {
+            let (own_start, cached_len) = cached.span();
+            let _ = win.whole_copy(own_start, cached_len);
+        }
+        feed.heap = Some(Heap { start, end, shadow: shadow.clone() });
+        let _ = FED.set(shadow.clone());
+        META.direct_ptr.store(win.rebar_cpu_ptr as usize, Ordering::Release);
+        META.range[0].store(start as u64, Ordering::Release);
+        META.range[1].store(end as u64, Ordering::Release);
+        drop(feed);
+        tracing::info!(
+            start = format_args!("{start:#x}"),
+            len_mib = len >> 20,
+            rebar_mib = win.rebar_bytes >> 20,
+            cached_mib = win.cached_bytes >> 20,
+            "the title's graphics heap: contiguous 4 GiB CreateReservedResource split active (LARP_CONTIGUOUS_GFX_HEAP=1)"
+        );
+        return true;
+    }
     if direct != 0 && !check_on() {
         let mut feed = feed();
         if feed.heap.is_some() {
@@ -3934,6 +4128,28 @@ pub fn written(address: usize, len: usize, event: Event) {
     // structures stay warm in L2/L3. Tiny announcements (`< 256 B`, e.g. 92 B
     // `drawpacket_build`) are freshly written in L1D.
     let copy_len = to - from;
+    if CONTIGUOUS_ACTIVE.load(Ordering::Acquire) {
+        let rebar_end = CONTIGUOUS_REBAR_END.load(Ordering::Acquire);
+        if from >= rebar_end {
+            if event == Event::WriteBack
+                && let Some(win) = CONTIGUOUS_WINDOW.get()
+            {
+                let _ = win.clwb_copy(from, copy_len);
+            }
+            return;
+        }
+        if to > rebar_end {
+            if event == Event::WriteBack
+                && let Some(win) = CONTIGUOUS_WINDOW.get()
+            {
+                let _ = win.clwb_copy(rebar_end, to - rebar_end);
+            }
+            // Fall through strictly for the lower ReBAR prefix `[from, rebar_end)`.
+            let rebar_copy = rebar_end - from;
+            dispatch_direct_write(start, direct, from, from + rebar_copy, event, lockless_direct_enabled(), false);
+            return;
+        }
+    }
     if copy_len >= 4096 {
         crate::safecopy::prefetch_read_nta(from as *const u8, copy_len);
     } else if copy_len >= 256 {
@@ -5250,6 +5466,8 @@ pub(crate) fn line(frames: f64) {
     let l0_zc_bytes = HEAPFEED_L0_ZERO_COPY_BYTES.load(Ordering::Relaxed);
     let l0_regions = l0_region_count();
     let l0_errors = HEAPFEED_L0_OPEN_ERRORS.load(Ordering::Relaxed);
+    let (rebar_tiles, clwb_bytes, draw92_copies, turns_snaps, double_leave_saved, on256_sites) =
+        contiguous_stage0_stats();
     tracing::debug!(
         "mem_singletruth_heap: heapfeed_l0_zero_copy_bytes={l0_zc_bytes} \
          heapfeed_rebar_copy_bytes={rebar_bytes} heapfeed_l0_bytes={l0_bytes} \
@@ -5257,6 +5475,12 @@ pub(crate) fn line(frames: f64) {
          heapfeed_cards_own_reclaimed_mib={reclaimed_mib} (decommitted_mib={}, discarded_mib={})",
         CARDS_OWN_RECLAIMED_BYTES.load(Ordering::Relaxed) >> 20,
         CARDS_OWN_DISCARDED_BYTES.load(Ordering::Relaxed) >> 20,
+    );
+    tracing::debug!(
+        "fn2_mem3_cointosser: contiguous_rebar_tiles={rebar_tiles} \
+         contiguous_clwb_bytes={clwb_bytes} contiguous_draw92_copies={draw92_copies} \
+         turns_snapshots={turns_snaps} granule_double_leave_saved={double_leave_saved} \
+         on256_sites_patched={on256_sites}"
     );
     maybe_log_split_heap_stage0();
     lie_line(frames);

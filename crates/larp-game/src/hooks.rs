@@ -1371,6 +1371,47 @@ pub struct Hooks {
     /// earlier is followed by a new one. With 100h the constants lie on
     /// 256 bytes, which a constant buffer view on the PC must.
     pub constant_alignments: &'static [usize],
+    /// Extended `on256` CBV alignment sites (11 extra `mov r8d, <1|16>` sites +
+    /// call-site detour `0x39F_2261` -> allocator `0x3_1E30`) strictly gated on
+    /// `poolfix.rs` expanding `0xA94_3918` (`r3_slab_size`) and `sizes[7]` (`+0x1C`)
+    /// by `+46 MiB` (`18 -> 64 MiB` material constant pool, `09-darner` `on256.rs`).
+    pub on256_extended: Option<On256Extended>,
+    /// Retail frame-turn snapshot hooks (`0x30_2810` `counts`, `0x267_8250`
+    /// `FRAME_DONE`) paired with `heapfeed::turns` (`121-cointosser` `turns.rs`).
+    pub frame_turns: Option<FrameTurns>,
+}
+
+/// One `mov r8d, <from_align>` (`41 B8 <imm32>`) CBV alignment site expanded to 256.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct On256Site {
+    pub rva: usize,
+    pub from_align: u8,
+}
+
+/// Additional 12 `on256` CBV alignment sites complementing the base 6 in
+/// `Hooks::constant_alignments` (`6 -> 18` total), paired with `+46 MiB`
+/// material constant pool expansion (`apps/larp/src/on256_turns.rs`).
+#[derive(Debug, Clone, Copy)]
+pub struct On256Extended {
+    pub sites: &'static [On256Site],
+    pub call_site_rva: usize,
+    pub call_site_bytes: [u8; 5],
+    pub allocator_rva: usize,
+    pub allocator_entry: &'static [u8],
+    pub matcb_extra_bytes: u64,
+    pub matcb_size_offset: usize,
+}
+
+/// Frame-turn snapshot hooks synchronizing `+0x30_2810` (`counts`),
+/// `+0x267_8250` (`FRAME_DONE`), and `+0x267_84B0` (`frameheap_flip`).
+#[derive(Debug, Clone, Copy)]
+pub struct FrameTurns {
+    pub counts: Function,
+    pub frame_done: Function,
+    pub count_global: usize,
+    pub frame_heaps_cur: usize,
+    pub frame_heaps_at: usize,
+    pub lasting_global: usize,
 }
 
 /// The title's per-instance shader constant heap globals, read-only watched
@@ -1603,6 +1644,50 @@ const HOOKS: &[Hooks] = &[Hooks {
         ],
     }),
     constant_alignments: &[0x4D9_F530, 0x4EE_CCD0, 0x3_78DD, 0x4_C11D, 0x248_D6ED, 0x248_D79D],
+    // Verified against retail 1.0.2.1 `game_scarlett_master.exe` (`09-darner` `on256.rs`).
+    on256_extended: Some(On256Extended {
+        sites: &[
+            On256Site { rva: 0x49_474F, from_align: 16 },
+            On256Site { rva: 0x1F_1CE2, from_align: 1 },
+            On256Site { rva: 0x22_A4DE, from_align: 1 },
+            On256Site { rva: 0x22_A572, from_align: 1 },
+            On256Site { rva: 0x22_FAFB, from_align: 1 },
+            On256Site { rva: 0x2A_8A99, from_align: 1 },
+            On256Site { rva: 0x2E_AD44, from_align: 1 },
+            On256Site { rva: 0x3A_E752, from_align: 1 },
+            On256Site { rva: 0x2BD_271A, from_align: 1 },
+            On256Site { rva: 0x501_7CC8, from_align: 1 },
+            On256Site { rva: 0x52E_52A0, from_align: 1 },
+        ],
+        // Calls thunk `0x4E3_19C0`, which forwards `(bytes, from_top=1, whose, align=1, heap)` to `0x3_1E30`.
+        call_site_rva: 0x39F_2261,
+        call_site_bytes: [0xE8, 0x5A, 0xF7, 0x43, 0x01],
+        allocator_rva: 0x3_1E30,
+        allocator_entry: &[
+            0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x38,
+        ],
+        matcb_extra_bytes: 46 << 20,
+        matcb_size_offset: 0x1C,
+    }),
+    // Verified against retail 1.0.2.1 `game_scarlett_master.exe` (`121-cointosser` `turns.rs`).
+    frame_turns: Some(FrameTurns {
+        // `inc qword ptr [rip + 0x0658F1E9]; ret` -> `0x689_1A00` (`COUNT`).
+        counts: Function {
+            rva: 0x30_2810,
+            entry: &[0x48, 0xFF, 0x05, 0xE9, 0xF1, 0x58, 0x06, 0xC3],
+            rip_relative: &[3],
+        },
+        // `sub rsp, 28h; mov edx, [rip + 0x051360EE]` -> `0x77A_E348` (`FRAME_HEAPS[1]`).
+        frame_done: Function {
+            rva: 0x267_8250,
+            entry: &[0x48, 0x83, 0xEC, 0x28, 0x8B, 0x15, 0xEE, 0x60, 0x13, 0x05],
+            rip_relative: &[6],
+        },
+        count_global: 0x689_1A00,
+        frame_heaps_cur: 0x77A_E340,
+        frame_heaps_at: 0x77A_E310,
+        lasting_global: 0x77A_E390,
+    }),
     pieces: Some(Pieces {
         create: Function {
             rva: 0x006_DC20,
@@ -2839,5 +2924,36 @@ mod tests {
         let disp = i32::from_le_bytes(f.entry[13..17].try_into().unwrap()) as isize;
         assert_eq!((f.rva + f.entry.len()).checked_add_signed(disp), Some(c.bitmap + 0xC));
         assert_eq!((c.heap, c.bitmap, c.made), (0x760_E158, 0x760_E170, 0x760_E1E0));
+    }
+
+    #[test]
+    fn on256_extended_and_frame_turns_match_retail_1021() {
+        let h = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+            .expect("retail build hooks");
+        let ext = h.on256_extended.expect("on256_extended");
+        let mut all_rvas: Vec<usize> = h.constant_alignments.to_vec();
+        for s in ext.sites {
+            assert!(matches!(s.from_align, 1 | 16));
+            all_rvas.push(s.rva);
+        }
+        all_rvas.push(ext.call_site_rva);
+        assert_eq!(all_rvas.len(), 18, "expected 6 + 11 + 1 = 18 unique on256 sites");
+        all_rvas.sort_unstable();
+        all_rvas.dedup();
+        assert_eq!(all_rvas.len(), 18, "on256 site RVAs must be unique");
+        assert_eq!(ext.call_site_bytes[0], 0xE8);
+        assert_eq!(ext.matcb_extra_bytes, 46 << 20);
+        assert_eq!(ext.matcb_size_offset, 0x1C);
+
+        let ft = h.frame_turns.expect("frame_turns");
+        let c_disp = i32::from_le_bytes(ft.counts.entry[3..7].try_into().unwrap()) as isize;
+        assert_eq!((ft.counts.rva + 7).checked_add_signed(c_disp), Some(ft.count_global));
+        let fd_disp = i32::from_le_bytes(ft.frame_done.entry[6..10].try_into().unwrap()) as isize;
+        assert_eq!((ft.frame_done.rva + 10).checked_add_signed(fd_disp), Some(ft.frame_heaps_cur + 8));
+        #[cfg(windows)]
+        {
+            assert!(larp_loader::whole_instructions(ft.counts.entry));
+            assert!(larp_loader::whole_instructions(ft.frame_done.entry));
+        }
     }
 }

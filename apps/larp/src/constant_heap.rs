@@ -290,8 +290,9 @@ unsafe fn run(base: usize, table: ConstantHeap) {
         samples += 1;
         if said_made != Some((g.words_at, g.units)) {
             said_made = Some((g.words_at, g.units));
+            let expected_mib = if crate::poolfix::material_pool_grown() { 64 } else { 18 };
             tracing::info!(
-                "constant heap: watching {} units ({} KiB; heap {} KiB), {} bitmap words ({SWITCH}=0 disables)",
+                "constant heap: watching {} units ({} KiB; heap {} KiB, expected ~{expected_mib} MiB), {} bitmap words ({SWITCH}=0 disables)",
                 g.units,
                 kib(g.units),
                 g.heap_bytes >> 10,
@@ -400,5 +401,13 @@ mod tests {
         assert!(!plausible(&Globals { words_at: 0x1002, ..good }));
         assert!(!plausible(&Globals { words: 36_865, ..good }));
         assert!(!plausible(&Globals { heap_bytes: (18 << 20) - 16, ..good }));
+        let expanded_64m = Globals {
+            made: true,
+            heap_bytes: 64 << 20,
+            words_at: 0x1000,
+            words: 131_072,
+            units: 4_194_304,
+        };
+        assert!(plausible(&expanded_64m));
     }
 }
