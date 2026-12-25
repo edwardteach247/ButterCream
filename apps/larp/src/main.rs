@@ -17,6 +17,7 @@ macro_rules! eprintln {
 mod advisor;
 mod agility;
 mod audio_ring;
+mod baphomet;
 
 /// Exported title static TLS slot index for native script hosts (VISE 0.6.0,
 /// `50-larp-nerr a122699`). Returns `u32::MAX` before the title image is mapped.
@@ -55,6 +56,7 @@ mod mips;
 mod mods;
 #[cfg(windows)]
 mod nvprofile;
+mod on256_turns;
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod p78_parallel;
 mod pieces;

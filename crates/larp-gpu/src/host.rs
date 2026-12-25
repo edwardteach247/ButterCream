@@ -1589,6 +1589,13 @@ fn copy_submit_worker(is_stream_worker: bool) {
         (!is_stream_worker).then(|| open_copy_cmd(&mut closed_pool));
     let mut ready_stream: Option<(crate::allocators::Lease, CopyCmd)> =
         (is_stream_worker && stream_copy_queue_on()).then(|| open_copy_cmd(&mut closed_pool));
+    let mut stream_upload_ring: std::collections::VecDeque<u64> =
+        std::collections::VecDeque::with_capacity(8);
+    // SAFETY: thread-owned Win32 auto-reset event used solely by `larp-copy-stream` to
+    // enforce `LARP_COPY_STREAM_MAX_FLYING` (`FN2-MEM.2`, zero per-upload handle churn).
+    let stream_fly_ev: Option<HANDLE> = is_stream_worker
+        .then(|| unsafe { CreateEventW(None, false, false, None).ok() })
+        .flatten();
 
     let exec_refs = |target_queue: &ID3D12CommandQueue,
                      copies: &[CopyRef<'_>],
@@ -2316,6 +2323,37 @@ fn copy_submit_worker(is_stream_worker: bool) {
                 bytes,
                 payload,
             } => {
+                // FN2-MEM.2 (`LARP_COPY_STREAM_MAX_FLYING`, default 3): bound concurrent
+                // in-flight background texture DMA uploads on `larp-copy-stream` and reap
+                // finished staging buffers before queuing the next upload.
+                if is_stream_worker {
+                    let max_flying = crate::mips::copy_stream_max_flying();
+                    if max_flying > 0 {
+                        let done = fence_completed_value(&host.upload_fence);
+                        while stream_upload_ring.front().is_some_and(|&v| v <= done) {
+                            stream_upload_ring.pop_front();
+                        }
+                        while stream_upload_ring.len() >= max_flying {
+                            let Some(oldest) = stream_upload_ring.pop_front() else {
+                                break;
+                            };
+                            let cur = fence_completed_value(&host.upload_fence);
+                            if cur != u64::MAX && cur < oldest {
+                                crate::mips::note_copy_stream_flying_wait();
+                                if let Some(ev) = stream_fly_ev {
+                                    // SAFETY: `oldest` was already submitted & signalled on
+                                    // `stream_copy_queue` by this thread; `ev` is thread-owned.
+                                    unsafe {
+                                        if host.upload_fence.SetEventOnCompletion(oldest, ev).is_ok() {
+                                            wait_card(ev, "copy_stream FLYING cap");
+                                        }
+                                    }
+                                }
+                            }
+                            reap_completed_copy_retirements();
+                        }
+                    }
+                }
                 // Execute on hardware `COPY` DMA (`stream_copy_queue` when 2 COPY queues
                 // are enabled, else the single unified `copy_queue` clone).
                 let target_queue = &host.stream_copy_queue;
@@ -2329,6 +2367,9 @@ fn copy_submit_worker(is_stream_worker: bool) {
                 };
                 if let Err(e) = ran {
                     fail(format_args!("async COPY DMA texture upload submit failed ({e})"));
+                }
+                if is_stream_worker && crate::mips::copy_stream_max_flying() > 0 {
+                    stream_upload_ring.push_back(signal_upload_val);
                 }
                 // Closed command list can be immediately recycled after `ExecuteCommandLists`.
                 READY_COPY_LISTS

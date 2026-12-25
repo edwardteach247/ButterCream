@@ -513,6 +513,8 @@ pub fn run(
     // and guard vehicle GPU buffer pool free-list walks & double-allocs (vehfree + vehlock).
     crate::jobpool::install(&hash, image.base());
     crate::poolfix::install(&hash, image.base());
+    crate::on256_turns::install(&hash, image.base());
+    crate::baphomet::install(&hash, image.base());
     crate::poolfull::install(&hash, image.base());
     crate::vehfree::install(&hash, image.base(), image.info().size_of_image as usize);
     // Opt-in water disturber generation ordering and intra-pass count-tear guard
