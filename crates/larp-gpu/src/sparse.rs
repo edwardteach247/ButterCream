@@ -1178,7 +1178,157 @@ static TEX_REGISTRY: Mutex<TexRegistry> = Mutex::new(TexRegistry {
 
 static TEX_PENDING: AtomicBool = AtomicBool::new(false);
 static TEX_UNMAP_PENDING: AtomicBool = AtomicBool::new(false);
+static HAS_LIVE_UNMAP: AtomicBool = AtomicBool::new(false);
 static TEX_FALLBACK_INELIGIBLE: AtomicU64 = AtomicU64::new(0);
+static TEX_CREATE_RESERVED_FAIL: AtomicU64 = AtomicU64::new(0);
+static LIVE_UNMAP_BATCHES: AtomicU64 = AtomicU64::new(0);
+static LIVE_UNMAP_DEFERRED: AtomicU64 = AtomicU64::new(0);
+static LIVE_UNMAP_OVER_BUDGET: AtomicU64 = AtomicU64::new(0);
+static LIVE_UNMAP_CRITICAL: AtomicU64 = AtomicU64::new(0);
+static LIVE_UNMAP_TIGHT: AtomicU64 = AtomicU64::new(0);
+static LIVE_UNMAP_TILES_BATCHED: AtomicU64 = AtomicU64::new(0);
+static LIVE_UNMAP_DEAD_RECLAIMED: AtomicU64 = AtomicU64::new(0);
+static LIVE_UNMAP_FIGURES_SKIPPED: AtomicU64 = AtomicU64::new(0);
+
+/// Kill-switch for bounded 8 GB / 3 GB virtual-mip live-unmap micro-batching
+/// (`LARP_SPARSE_UNMAP_BATCH=0` restores immediate-every-frame drain when `< 1.5 GiB` free).
+#[inline]
+fn sparse_unmap_batch_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !matches!(
+            std::env::var("LARP_SPARSE_UNMAP_BATCH")
+                .ok()
+                .as_deref()
+                .map(|s| s.trim().to_ascii_lowercase()),
+            Some(ref s) if matches!(s.as_str(), "0" | "off" | "false" | "no")
+        );
+        tracing::info!(
+            on,
+            "sparse: bounded virtual-mip live-unmap batching (LARP_SPARSE_UNMAP_BATCH=0 disables)"
+        );
+        on
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UnmapTier {
+    OverBudget,
+    Critical,
+    Tight,
+    Healthy,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LiveUnmapPolicy {
+    tier: UnmapTier,
+    allow: bool,
+    max_ops: usize,
+}
+
+const LIVE_UNMAP_HEALTHY_FREE_BYTES: u64 = 1536u64 << 20;
+const LIVE_UNMAP_CRITICAL_FREE_BYTES: u64 = 256u64 << 20;
+const LIVE_UNMAP_CADENCE_HEALTHY: u64 = 30;
+const LIVE_UNMAP_CADENCE_TIGHT: u64 = 8;
+const LIVE_UNMAP_CADENCE_CRITICAL: u64 = 4;
+
+/// Computes whether live `mip_out` tile unmaps should execute `host.tiles_send(true, ...)`
+/// this frame and how many subresources to coalesce.
+///
+/// On `<= 8 GB` / `3 GB` GPUs (`GTX 1080`, `RTX 5060 Ti`, `GTX 970M`), headroom is almost
+/// always `< 1536 MiB`. Unconditional per-frame `tiles_send(true)` stalls `GRAPHICS` behind
+/// `COMPUTE`, `copy_queue`, `stream_copy_queue`, `rt_tiles`, and `rt::buildq` on every single
+/// frame a mip unmaps. Micro-batching at `8` frames (`< 1536 MiB`) / `4` frames (`< 256 MiB`)
+/// cuts those cross-queue stalls by `75-87.5%` while over-budget (`used >= budget`) still
+/// drains immediately and unboundedly to keep 3 GB cards safe from OOM.
+fn live_unmap_policy(
+    batch_on: bool,
+    cur_frame: u64,
+    last_frame: u64,
+    budget_and_used: Option<(u64, u64)>,
+) -> LiveUnmapPolicy {
+    let elapsed = cur_frame.saturating_sub(last_frame);
+    if !batch_on {
+        let tight = budget_and_used
+            .is_some_and(|(budget, used)| budget.saturating_sub(used) < LIVE_UNMAP_HEALTHY_FREE_BYTES);
+        if tight {
+            return LiveUnmapPolicy {
+                tier: UnmapTier::Tight,
+                allow: true,
+                max_ops: usize::MAX,
+            };
+        }
+        return LiveUnmapPolicy {
+            tier: UnmapTier::Healthy,
+            allow: elapsed >= LIVE_UNMAP_CADENCE_HEALTHY,
+            max_ops: 64,
+        };
+    }
+    let Some((budget, used)) = budget_and_used else {
+        return LiveUnmapPolicy {
+            tier: UnmapTier::Tight,
+            allow: elapsed >= LIVE_UNMAP_CADENCE_TIGHT,
+            max_ops: 128,
+        };
+    };
+    if budget > 0 && used >= budget {
+        return LiveUnmapPolicy {
+            tier: UnmapTier::OverBudget,
+            allow: true,
+            max_ops: usize::MAX,
+        };
+    }
+    let free = budget.saturating_sub(used);
+    if free < LIVE_UNMAP_CRITICAL_FREE_BYTES {
+        LiveUnmapPolicy {
+            tier: UnmapTier::Critical,
+            allow: elapsed >= LIVE_UNMAP_CADENCE_CRITICAL,
+            max_ops: 256,
+        }
+    } else if free < LIVE_UNMAP_HEALTHY_FREE_BYTES {
+        LiveUnmapPolicy {
+            tier: UnmapTier::Tight,
+            allow: elapsed >= LIVE_UNMAP_CADENCE_TIGHT,
+            max_ops: 128,
+        }
+    } else {
+        LiveUnmapPolicy {
+            tier: UnmapTier::Healthy,
+            allow: elapsed >= LIVE_UNMAP_CADENCE_HEALTHY,
+            max_ops: 64,
+        }
+    }
+}
+
+fn maybe_log_sparse_unmap_stats() {
+    static LAST_LOG_MS: AtomicU64 = AtomicU64::new(0);
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64);
+    let prev = LAST_LOG_MS.load(Ordering::Relaxed);
+    if now_ms.saturating_sub(prev) < 5_000 {
+        return;
+    }
+    if LAST_LOG_MS
+        .compare_exchange(prev, now_ms, Ordering::Relaxed, Ordering::Relaxed)
+        .is_err()
+    {
+        return;
+    }
+    tracing::info!(
+        batch_on = sparse_unmap_batch_enabled(),
+        batches = LIVE_UNMAP_BATCHES.load(Ordering::Relaxed),
+        deferred = LIVE_UNMAP_DEFERRED.load(Ordering::Relaxed),
+        over_budget = LIVE_UNMAP_OVER_BUDGET.load(Ordering::Relaxed),
+        critical = LIVE_UNMAP_CRITICAL.load(Ordering::Relaxed),
+        tight = LIVE_UNMAP_TIGHT.load(Ordering::Relaxed),
+        tiles_batched = LIVE_UNMAP_TILES_BATCHED.load(Ordering::Relaxed),
+        dead_reclaimed = LIVE_UNMAP_DEAD_RECLAIMED.load(Ordering::Relaxed),
+        figures_skipped = LIVE_UNMAP_FIGURES_SKIPPED.load(Ordering::Relaxed),
+        create_reserved_fail = TEX_CREATE_RESERVED_FAIL.load(Ordering::Relaxed),
+        "sparse_unmap_batch: virtual mip live-unmap batching counters"
+    );
+}
 
 fn tex_registry() -> std::sync::MutexGuard<'static, TexRegistry> {
     TEX_REGISTRY.lock().unwrap_or_else(|e| e.into_inner())
@@ -1338,6 +1488,7 @@ impl VirtualTex {
                 .CreateReservedResource(&vdesc, initial_state, None, &mut made)
         };
         let Some(resource) = hr.as_ref().ok().and(made) else {
+            TEX_CREATE_RESERVED_FAIL.fetch_add(1, Ordering::Relaxed);
             static SAID: std::sync::Once = std::sync::Once::new();
             SAID.call_once(|| {
                 tracing::warn!(
@@ -1345,6 +1496,10 @@ impl VirtualTex {
                     width = vdesc.Width,
                     height = vdesc.Height,
                     mips = vdesc.MipLevels,
+                    format = vdesc.Format.0,
+                    array = vdesc.DepthOrArraySize,
+                    flags = vdesc.Flags.0,
+                    layout = vdesc.Layout.0,
                     "sparse: CreateReservedResource for virtual mip texture failed; falling back to placed swaps (said once)"
                 );
             });
@@ -1548,6 +1703,7 @@ impl VirtualTex {
                 }
             }
             if pending_unmap {
+                HAS_LIVE_UNMAP.store(true, Ordering::Release);
                 TEX_UNMAP_PENDING.store(true, Ordering::Release);
             }
         }
@@ -1572,6 +1728,7 @@ impl VirtualTex {
                 }
             }
             if armed {
+                HAS_LIVE_UNMAP.store(true, Ordering::Release);
                 TEX_UNMAP_PENDING.store(true, Ordering::Release);
             }
         }
@@ -1717,20 +1874,35 @@ pub(crate) fn send_texture_maps_now(host: &crate::host::Host) {
 
 /// Reclaims retired dead virtual textures (zero `UpdateTileMappings(NULL)` once both
 /// `GRAPHICS`/`COMPUTE` and `upload_fence` complete — releasing the reserved `ID3D12Resource`
-/// frees its page table natively without stalling `GRAPHICS`!) and paces live `mip_out`
-/// tile unmaps to at most once every 30 frames under healthy VRAM (`< 1.5 GiB` tight VRAM
-/// drains immediately) so `HighwayGlide` incurs near-zero `GPUWait`.
+/// frees its page table natively without stalling `GRAPHICS`!) and micro-batches live `mip_out`
+/// tile unmaps (`LARP_SPARSE_UNMAP_BATCH=0` disables): `30` frames healthy, `8` frames tight
+/// (`< 1.5 GiB` free), `4` frames critical (`< 256 MiB` free), immediate unbounded drain when
+/// over budget (`used >= budget`). Skips `cardmem::figures()` when only `dead` entries exist.
 pub(crate) fn send_texture_unmaps(host: &crate::host::Host) {
     if !TEX_UNMAP_PENDING.load(Ordering::Acquire) {
         return;
     }
     static LAST_TEX_UNMAP_FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    const LIVE_UNMAP_CADENCE_FRAMES: u64 = 30;
+    let batch_on = sparse_unmap_batch_enabled();
     let cur_frame = crate::frame::current();
-    let tight_vram = crate::cardmem::figures().is_some_and(|f| f.budget.saturating_sub(f.used) < (1536u64 << 20));
-    let allow_live_unmap = tight_vram
-        || cur_frame.saturating_sub(LAST_TEX_UNMAP_FRAME.load(Ordering::Relaxed)) >= LIVE_UNMAP_CADENCE_FRAMES;
-    let max_live_unmaps = if tight_vram { usize::MAX } else { 64 };
+    let last_frame = LAST_TEX_UNMAP_FRAME.load(Ordering::Relaxed);
+    let has_live = HAS_LIVE_UNMAP.load(Ordering::Acquire);
+    let policy = if has_live {
+        let fig = crate::cardmem::figures().map(|f| (f.budget, f.used));
+        live_unmap_policy(batch_on, cur_frame, last_frame, fig)
+    } else {
+        LIVE_UNMAP_FIGURES_SKIPPED.fetch_add(1, Ordering::Relaxed);
+        LiveUnmapPolicy {
+            tier: UnmapTier::Healthy,
+            allow: false,
+            max_ops: 0,
+        }
+    };
+    if has_live && !policy.allow {
+        LIVE_UNMAP_DEFERRED.fetch_add(1, Ordering::Relaxed);
+    }
+    let allow_live_unmap = has_live && policy.allow;
+    let max_live_unmaps = policy.max_ops;
     let finished = crate::host::finished();
     let mut unmaps = Vec::new();
     let mut live_back: Vec<crate::heaps::Tiles> = Vec::new();
@@ -1743,7 +1915,7 @@ pub(crate) fn send_texture_unmaps(host: &crate::host::Host) {
     {
         let mut r = tex_registry();
         let TexRegistry { entries, dead, .. } = &mut *r;
-        let mut still_pending = false;
+        let mut still_live = false;
 
         // 1. Reclaim dead `VirtualTex` entries once BOTH `host::finished` and `upload_fence`
         // have landed on the GPU. Zero `UpdateTileMappings`, zero `behind_upload_all`, zero `GPUWait`!
@@ -1775,7 +1947,7 @@ pub(crate) fn send_texture_unmaps(host: &crate::host::Host) {
         }
         *dead = keep_dead;
 
-        // 2. Pace live `mip_out` unmaps to once every 30 frames (or immediately under tight VRAM).
+        // 2. Drain live `mip_out` unmaps under the computed batch policy.
         if allow_live_unmap {
             for entry in entries.values_mut().filter(|e| !e.dead) {
                 let mut ready_keys = Vec::new();
@@ -1786,10 +1958,10 @@ pub(crate) fn send_texture_unmaps(host: &crate::host::Host) {
                                 ready_keys.push(k);
                                 ops_budget_used += 1;
                             } else {
-                                still_pending = true;
+                                still_live = true;
                             }
                         } else {
-                            still_pending = true;
+                            still_live = true;
                         }
                     }
                 }
@@ -1814,12 +1986,11 @@ pub(crate) fn send_texture_unmaps(host: &crate::host::Host) {
                     }
                 }
             }
-        } else {
-            still_pending = entries.values().any(|e| {
-                !e.dead && e.standard.values().any(|s| s.unmap_after_finished.is_some())
-            });
+        } else if has_live {
+            still_live = true;
         }
-        TEX_UNMAP_PENDING.store(still_pending || !dead.is_empty(), Ordering::Release);
+        HAS_LIVE_UNMAP.store(still_live, Ordering::Release);
+        TEX_UNMAP_PENDING.store(still_live || !dead.is_empty(), Ordering::Release);
     }
     if freed_bytes > 0 {
         HELD[Class::StreamedMips as usize].fetch_sub(freed_bytes, Ordering::Relaxed);
@@ -1828,10 +1999,19 @@ pub(crate) fn send_texture_unmaps(host: &crate::host::Host) {
     drop(dead_resources);
     drop(dead_back);
     if dead_reclaimed_tiles > 0 {
+        LIVE_UNMAP_DEAD_RECLAIMED.fetch_add(dead_reclaimed_tiles, Ordering::Relaxed);
         UNMAPS[Class::StreamedMips as usize].fetch_add(dead_reclaimed_tiles, Ordering::Relaxed);
     }
     if !unmaps.is_empty() {
         LAST_TEX_UNMAP_FRAME.store(cur_frame, Ordering::Relaxed);
+        LIVE_UNMAP_BATCHES.fetch_add(1, Ordering::Relaxed);
+        LIVE_UNMAP_TILES_BATCHED.fetch_add(unmapped_tiles, Ordering::Relaxed);
+        match policy.tier {
+            UnmapTier::OverBudget => LIVE_UNMAP_OVER_BUDGET.fetch_add(1, Ordering::Relaxed),
+            UnmapTier::Critical => LIVE_UNMAP_CRITICAL.fetch_add(1, Ordering::Relaxed),
+            UnmapTier::Tight => LIVE_UNMAP_TIGHT.fetch_add(1, Ordering::Relaxed),
+            UnmapTier::Healthy => 0,
+        };
         host.tiles_send(true, |queue| update_tex_ops(queue, &mut unmaps));
         host.geometry_tiles_sent();
         UNMAPS[Class::StreamedMips as usize].fetch_add(unmapped_tiles, Ordering::Relaxed);
@@ -1839,6 +2019,7 @@ pub(crate) fn send_texture_unmaps(host: &crate::host::Host) {
     if !live_back.is_empty() {
         crate::host::retire_release(0, live_back);
     }
+    maybe_log_sparse_unmap_stats();
 }
 
 /// Issues coalesced `ID3D12CommandQueue::UpdateTileMappings` for virtual texture ops.
@@ -2461,6 +2642,62 @@ mod tests {
         assert_eq!(split_tile_chunks(1200, 512), vec![512, 512, 176]);
         let coord = tile_start_coord(0, 16, 35);
         assert_eq!((coord.Subresource, coord.X, coord.Y, coord.Z), (0, 3, 2, 0));
+    }
+
+    #[test]
+    fn live_unmap_policy_batches_tight_vram_and_protects_over_budget_oom() {
+        let b8 = 7_291u64 << 20;
+        let b3 = 2_600u64 << 20;
+
+        // Over budget (3 GB Laptop-970M or 8 GB GTX 1080 emergency): ALWAYS immediate & unbounded.
+        assert_eq!(
+            live_unmap_policy(true, 100, 100, Some((b3, b3))),
+            LiveUnmapPolicy { tier: UnmapTier::OverBudget, allow: true, max_ops: usize::MAX }
+        );
+        assert_eq!(
+            live_unmap_policy(true, 101, 100, Some((b8, b8 + (64 << 20)))),
+            LiveUnmapPolicy { tier: UnmapTier::OverBudget, allow: true, max_ops: usize::MAX }
+        );
+
+        // Critical (<256 MiB free, e.g. GTX 1080 peak 101-200 MiB): 4-frame batch, cap 256.
+        assert_eq!(
+            live_unmap_policy(true, 103, 100, Some((b8, b8 - (101 << 20)))),
+            LiveUnmapPolicy { tier: UnmapTier::Critical, allow: false, max_ops: 256 }
+        );
+        assert_eq!(
+            live_unmap_policy(true, 104, 100, Some((b8, b8 - (101 << 20)))),
+            LiveUnmapPolicy { tier: UnmapTier::Critical, allow: true, max_ops: 256 }
+        );
+
+        // Tight (256 MiB..1536 MiB free): 8-frame batch, cap 128.
+        assert_eq!(
+            live_unmap_policy(true, 107, 100, Some((b8, b8 - (512 << 20)))),
+            LiveUnmapPolicy { tier: UnmapTier::Tight, allow: false, max_ops: 128 }
+        );
+        assert_eq!(
+            live_unmap_policy(true, 108, 100, Some((b8, b8 - (512 << 20)))),
+            LiveUnmapPolicy { tier: UnmapTier::Tight, allow: true, max_ops: 128 }
+        );
+
+        // Healthy (>=1536 MiB free): unchanged 30-frame batch, cap 64.
+        assert_eq!(
+            live_unmap_policy(true, 129, 100, Some((b8, b8 - (2048 << 20)))),
+            LiveUnmapPolicy { tier: UnmapTier::Healthy, allow: false, max_ops: 64 }
+        );
+        assert_eq!(
+            live_unmap_policy(true, 130, 100, Some((b8, b8 - (2048 << 20)))),
+            LiveUnmapPolicy { tier: UnmapTier::Healthy, allow: true, max_ops: 64 }
+        );
+
+        // Kill-switch OFF restores legacy immediate unbounded tight drain.
+        assert_eq!(
+            live_unmap_policy(false, 101, 100, Some((b8, b8 - (512 << 20)))),
+            LiveUnmapPolicy { tier: UnmapTier::Tight, allow: true, max_ops: usize::MAX }
+        );
+        assert_eq!(
+            live_unmap_policy(false, 101, 100, Some((b8, b8 - (2048 << 20)))),
+            LiveUnmapPolicy { tier: UnmapTier::Healthy, allow: false, max_ops: 64 }
+        );
     }
 }
 
