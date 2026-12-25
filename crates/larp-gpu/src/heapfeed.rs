@@ -600,7 +600,7 @@ pub fn turns_on_count() -> u64 {
         return 0;
     };
     // SAFETY: `turns_init` received verified retail `1.0.2.1` RVAs for the mapped image.
-    unsafe { t.counts() }
+    unsafe { t.counts_observed() }
 }
 
 /// Called in `+0x267_8250` (`FRAME_DONE`) to drain the oldest snapshot plus `LASTING`.

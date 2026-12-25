@@ -125,11 +125,38 @@ impl Turns {
         })
     }
 
+    /// Called at `+0x30_2810` (`counts`) when RAGE's own original function will
+    /// also run immediately afterwards: snapshots FH1–FH3 *before* `orig()` and
+    /// `frameheap_flip` without double-incrementing `+0x689_1A00`.
+    ///
+    /// # Safety
+    /// `self.layout` describes the mapped title image.
+    pub(crate) unsafe fn counts_observed(&self) -> u64 {
+        let mut frames = self.lock();
+        // SAFETY: title global counter `+0x689_1A00` is aligned u64; `orig()` performs the increment.
+        let count = unsafe {
+            AtomicU64::from_ptr((self.layout.base + self.layout.count_rva) as *mut u64)
+                .load(Acquire)
+                .wrapping_add(1)
+        };
+        // SAFETY: caller contract.
+        let heaps = unsafe { self.read_now() };
+        frames.push_back(FrameSnapshot {
+            count,
+            heaps,
+            since: Instant::now(),
+            taken: false,
+            over: false,
+        });
+        self.snapshots.fetch_add(1, Relaxed) + 1
+    }
+
     /// Called at `+0x30_2810` (`counts`): atomically increments the title's
     /// frame counter and records the FH1–FH3 snapshot *before* `frameheap_flip`.
     ///
     /// # Safety
     /// `self.layout` describes the mapped title image.
+    #[allow(dead_code)]
     pub(crate) unsafe fn counts(&self) -> u64 {
         let mut frames = self.lock();
         // SAFETY: title global counter `+0x689_1A00` is aligned u64.

@@ -164,24 +164,24 @@ pub fn install_on256_extended(blake3_hex: &str, base: usize) {
     }
 }
 
-/// Detour for `+0x30_2810` (`counts`): snapshots FH1–FH3 *before* `frameheap_flip`.
-extern "system" fn hook_counts() {
-    let snap = heapfeed::turns_on_count();
-    if snap == 0 {
-        let orig: extern "system" fn() =
-            unsafe { std::mem::transmute(ORIG_COUNTS.load(Ordering::Acquire)) };
-        orig();
-    }
+/// Detour for `+0x30_2810` (`counts`): snapshots FH1–FH3 *before* `orig()` and
+/// `frameheap_flip`, then unconditionally runs RAGE's original `+0x30_2810` so
+/// RAGE updates its own frame-count and internal queue state.
+extern "system" fn hook_counts(a0: usize, a1: usize, a2: usize, a3: usize) {
+    let _ = heapfeed::turns_on_count();
+    let orig: extern "system" fn(usize, usize, usize, usize) =
+        unsafe { std::mem::transmute(ORIG_COUNTS.load(Ordering::Acquire)) };
+    orig(a0, a1, a2, a3);
 }
 
-/// Detour for `+0x267_8250` (`FRAME_DONE`): drains oldest snapshot + `LASTING`.
-extern "system" fn hook_frame_done() -> u64 {
-    if heapfeed::turns_on_frame_done() {
-        return 1;
-    }
-    let orig: extern "system" fn() -> u64 =
+/// Detour for `+0x267_8250` (`FRAME_DONE`): drains oldest snapshot + `LASTING`
+/// to the contiguous DEFAULT tiles, then unconditionally runs RAGE's original
+/// `+0x267_8250` so RAGE signals its own GPU completion fence/event.
+extern "system" fn hook_frame_done(a0: usize, a1: usize, a2: usize, a3: usize) -> u64 {
+    let _ = heapfeed::turns_on_frame_done();
+    let orig: extern "system" fn(usize, usize, usize, usize) -> u64 =
         unsafe { std::mem::transmute(ORIG_FRAME_DONE.load(Ordering::Acquire)) };
-    orig()
+    orig(a0, a1, a2, a3)
 }
 
 /// Installs the `+0x30_2810` (`counts`) and `+0x267_8250` (`FRAME_DONE`) snapshot
