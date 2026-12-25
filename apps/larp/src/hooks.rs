@@ -5719,13 +5719,42 @@ pub fn spatial_audio_init(blake3_hex: &str, base: usize) {
 }
 
 /// Installs the default-ON visibility instance-list (`add` + `add_batch` +
-/// 5,500-slot batch table), proactive `+0x31F50` loading-screen race guard, and
-/// clean-room `WL3-A2..A4` guards (`FN2-P0.7`). Called right after
-/// `subrender::recording_threads` finishes so relocated `marks[]` are picked up.
+/// 5,500-slot batch table), proactive `+0x31F50` loading-screen race guard,
+/// clean-room `WL3-A2..A4` guards (`FN2-P0.7`), `0x116_5F8F` pre-free reverb
+/// teardown (`FN2-AUD.4`), and `0x221_59F0` `WM_ENTERSIZEMOVE` watchdog
+/// heartbeat (`FN2-P0.9`). Called right after `subrender::recording_threads`
+/// finishes so relocated `marks[]` are picked up.
 pub fn install_instance_list_guard(hash: &str, base: usize, size_of_image: usize) {
     crate::instance_list::install(hash, base, size_of_image);
     crate::loading_frame::install(hash, base, size_of_image);
     crate::wl3_guards::install(hash, base, size_of_image);
+    // SAFETY: mapped retail title image `base`; runs before title threads start.
+    if let Err(e) = unsafe { crate::reverb_free::install(hash, base) } {
+        tracing::warn!("{e}");
+    }
+    if larp_game::hooks::hooks(hash).is_some() {
+        let db = larp_loader::larp_titledb::TitleDb::retail_1_0_2_1();
+        if let Some(entry) = db.get(larp_loader::larp_titledb::SymbolId::WatchdogHeartbeat) {
+            let rva = entry.rva as usize;
+            let len = entry.mask_byte_len();
+            if rva.saturating_add(len) <= size_of_image {
+                // SAFETY: bounds checked against `size_of_image` of the mapped title image.
+                match unsafe { db.verify_prologue(base, entry) } {
+                    Ok(_) => {
+                        larp_hle::modules::lifecycle::register_watchdog_heartbeat(base + rva);
+                        tracing::info!(
+                            site = format_args!("title+{rva:#x}"),
+                            "lifecycle: registered WM_ENTERSIZEMOVE watchdog heartbeat"
+                        );
+                    }
+                    Err(e) => tracing::warn!(
+                        site = format_args!("title+{rva:#x}"),
+                        "lifecycle: watchdog heartbeat prologue mismatch; skipped: {e}"
+                    ),
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]

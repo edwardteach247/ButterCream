@@ -277,12 +277,14 @@ mod tests {
 
         // Mark bit 8 set & heap1 == 0 -> proactive apply fires before update!
         marks[4] = LOADING_FRAME_MARKED_BIT;
+        std::hint::black_box(&marks);
         assert_eq!(unsafe { places.call_update(tls_block.as_ptr() as usize, 0xA, 0x3) }, 0x9);
         assert_eq!(TEST_APPLIED.load(Ordering::SeqCst), ctx_val);
 
         // Once heap1 is initialized, proactive apply stays silent.
         TEST_APPLIED.store(0, Ordering::SeqCst);
         heap1 = 0x1000;
+        std::hint::black_box(&heap1);
         assert_eq!(unsafe { places.call_update(tls_block.as_ptr() as usize, 0xA, 0x3) }, 0x9);
         assert_eq!(TEST_APPLIED.load(Ordering::SeqCst), 0);
         assert_eq!(TEST_UPDATED.load(Ordering::SeqCst), 3);

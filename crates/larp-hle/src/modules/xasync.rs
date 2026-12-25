@@ -1379,12 +1379,32 @@ impl OwnBlock {
     }
 }
 
+/// Bounded FIFO quarantine of retired `OwnBlock` allocations (`256 × 56 B ≈ 14 KiB`).
+/// Prevents immediate heap-allocator ABA address reuse right after `XAsyncCancel` /
+/// retirement so a late worker calling `XAsyncComplete(old_own_addr)` can never
+/// collide with a newly started call's `OwnBlock` address in `OWN_CALLS`.
+const RETIRED_OWN_BLOCK_CAP: usize = 256;
+static RETIRED_OWN_BLOCKS: Mutex<VecDeque<usize>> = Mutex::new(VecDeque::new());
+
 impl Drop for OwnBlock {
     fn drop(&mut self) {
         if !self.0.is_null() {
-            lock(&OWN_CALLS).remove(&(self.0 as usize));
-            // SAFETY: allocated via `Box::into_raw` in `OwnBlock::copy_from`.
-            drop(unsafe { Box::from_raw(self.0) });
+            let addr = self.0 as usize;
+            lock(&OWN_CALLS).remove(&addr);
+            let evicted = {
+                let mut q = lock(&RETIRED_OWN_BLOCKS);
+                q.push_back(addr);
+                if q.len() > RETIRED_OWN_BLOCK_CAP {
+                    q.pop_front()
+                } else {
+                    None
+                }
+            };
+            if let Some(old) = evicted {
+                // SAFETY: allocated via `Box::into_raw` in `OwnBlock::copy_from`
+                // and removed from `OWN_CALLS` before entering quarantine.
+                drop(unsafe { Box::from_raw(old as *mut AsyncBlock) });
+            }
         }
     }
 }

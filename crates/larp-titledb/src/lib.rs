@@ -137,6 +137,9 @@ pub enum SymbolId {
     ModCarRecordList3,
     ModCarRecordList4,
     ModCarRecordList5,
+    // FN2-AUD.4 & FN2-P0.9: pre-free reverb room-block teardown and WM_ENTERSIZEMOVE watchdog heartbeat.
+    ReverbBlocksFree,
+    WatchdogHeartbeat,
 }
 
 /// Declarative symbol descriptor stored in a [`TitleDb`].
@@ -487,6 +490,23 @@ pub const RETAIL_1_0_2_1_SYMBOLS: &[SymbolEntry] = &[
         rva: 0x032D_8910,
         prologue_mask: exact_bytes![0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x28],
         subsystem: Subsystem::Memory,
+    },
+    // FN2-AUD.4 & FN2-P0.9: verified against retail 1.0.2.1 `game_scarlett_master.exe`.
+    SymbolEntry {
+        id: SymbolId::ReverbBlocksFree,
+        name: "reverb_blocks_free",
+        rva: 0x0116_5F8F,
+        prologue_mask: exact_bytes![0xE8, 0xBC, 0x00, 0x00, 0x00],
+        subsystem: Subsystem::Audio,
+    },
+    SymbolEntry {
+        id: SymbolId::WatchdogHeartbeat,
+        name: "watchdog_heartbeat",
+        rva: 0x0221_59F0,
+        prologue_mask: exact_bytes![
+            0x56, 0x48, 0x83, 0xEC, 0x30, 0x48, 0x8D, 0x74, 0x24, 0x28, 0x48, 0x89, 0xF1
+        ],
+        subsystem: Subsystem::Scheduler,
     },
 ];
 

@@ -232,8 +232,11 @@ extern "system" fn corners_hook(which: usize, out: *mut Corners, settings: usize
 }
 
 extern "system" fn haze_hook(settings: usize) -> u8 {
-    // SAFETY: engine's DoF object slot inside the mapped image, updated before RAGE reads it.
-    unsafe { update_focus(LIVE_BASE.load(Ordering::Relaxed) + FOCUS_OBJECT_RVA) };
+    let base = LIVE_BASE.load(Ordering::Acquire);
+    if base != 0 {
+        // SAFETY: engine's DoF object slot inside the mapped image, updated before RAGE reads it.
+        unsafe { update_focus(base + FOCUS_OBJECT_RVA) };
+    }
     if left_out(HAZE) {
         note_skip(HAZE);
         return 0;
@@ -297,7 +300,7 @@ fn install_live(base: usize, size: usize) -> String {
     {
         return "left out: the title's live-fx bytes are not the ones expected (another build?)".into();
     }
-    LIVE_BASE.store(base, Ordering::Relaxed);
+    LIVE_BASE.store(base, Ordering::Release);
     let mut installed = 0u64;
     let specs: [(usize, &[u8], usize, &AtomicUsize, &str); 3] = [
         (EDGES_RVA, &EDGES_ENTRY, edges_hook as *const () as usize, &ORIG_EDGES, "dark edges"),

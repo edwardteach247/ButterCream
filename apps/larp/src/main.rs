@@ -68,6 +68,7 @@ mod rage_opt;
 mod ramhooks;
 mod recguard;
 mod record_room;
+mod reverb_free;
 mod run;
 mod safe_mode;
 mod shader;
