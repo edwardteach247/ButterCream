@@ -1117,6 +1117,8 @@ static VIRTUAL_OPS_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::A
 /// Stage 0 counters for persistent virtual streamed mip textures (`FN2-MEM.1`).
 static VIRTUAL_ACTIVE_HANDLES: AtomicU64 = AtomicU64::new(0);
 static VIRTUAL_MIP_UPDATES: AtomicU64 = AtomicU64::new(0);
+static VIRTUAL_STORE_HITS: AtomicU64 = AtomicU64::new(0);
+static VIRTUAL_STORE_MISSES: AtomicU64 = AtomicU64::new(0);
 static WHOLE_TEX_SWAPS: AtomicU64 = AtomicU64::new(0);
 static MIP_COPY_BYTES_ELIDED: AtomicU64 = AtomicU64::new(0);
 
@@ -2058,12 +2060,18 @@ fn record_in(slots: &mut [Slot], handle: u64) -> Result<&mut Record, usize> {
 fn open_change(
     store: &mut Store,
     prewarm: &mut Vec<Arc<Hosted>>,
+    pending_vops: &[(u64, Arc<Hosted>, u32, Op)],
     r: &mut Record,
     first: u32,
     new: (u32, u32),
     precomputed_shape: Option<Option<Arc<Shape>>>,
 ) {
     let mut virtual_map_failed = false;
+    let base_name = r
+        .range
+        .content
+        .filter(|_| !r.range.cpu_read)
+        .map(|c| Name { path: c.path, index: c.index, first });
     let (shape, hosted, found, found_hashes) = if let Some((full_shape, vhosted)) = r.virtual_state.clone() {
         let mut ok = true;
         if let Some(vtex) = vhosted.virtual_tex() {
@@ -2076,50 +2084,71 @@ fn open_change(
         (Some(full_shape), Some(vhosted), false, None)
     } else {
         let shape = precomputed_shape.unwrap_or_else(|| crate::texevents::handle_shape(&r.key, first));
-        // Initial `Kind::InPlace` hand-out: try persistent `CreateReservedResource` virtual mip pool.
-        let virtual_made = if r.shown.is_none()
+        let try_virtual = r.shown.is_none()
             && r.changes.is_empty()
             && r.range.kind == Kind::InPlace
             && !r.range.cpu_read
             && !r.range.shifted
-            && crate::sparse::virtual_mips_enabled()
-        {
-            match crate::texevents::handle_shape(&r.key, 0) {
-                Some(full_shape) if full_shape.levels().0 == 0 => {
-                    if let Some(host_desc) = crate::resource::placed_host_desc(full_shape.desc())
-                        && let Some(vtex) = crate::sparse::VirtualTex::new(&host_desc, first)
-                    {
-                        let vhosted = Hosted::for_virtual_handle(&full_shape, vtex, first);
-                        r.virtual_state = Some((full_shape.clone(), vhosted.clone()));
-                        VIRTUAL_ACTIVE_HANDLES.fetch_add(1, Relaxed);
-                        Some((full_shape, vhosted))
-                    } else {
-                        crate::sparse::note_virtual_fallback_ineligible();
-                        None
-                    }
-                }
-                _ => {
-                    crate::sparse::note_virtual_fallback_ineligible();
-                    None
-                }
-            }
+            && crate::sparse::virtual_mips_enabled();
+        let full_shape = if try_virtual {
+            crate::texevents::handle_shape(&r.key, 0)
         } else {
-            if r.shown.is_none() && r.changes.is_empty() && r.range.kind == Kind::InPlace {
-                crate::sparse::note_virtual_fallback_ineligible();
-            }
             None
         };
-        if let Some((full_shape, vhosted)) = virtual_made {
-            (Some(full_shape), Some(vhosted), false, None)
-        } else {
-            let name = r.range.content.filter(|_| !r.range.cpu_read).map(|c| Name { path: c.path, index: c.index, first });
-            let found = match (&shape, name) {
-                (Some(_), Some(name)) => store.find(name, &r.key, r.range.texinfo),
-                _ => None,
-            };
-            let (hosted, found, found_hashes) = match found {
-                Some((hosted, hashes)) => (Some(hosted), true, hashes),
-                None => {
+        let allow_virtual_reuse = try_virtual && full_shape.as_ref().is_some_and(|fs| fs.levels().0 == 0);
+        let hit = match (&shape, base_name) {
+            (Some(_), Some(name)) => store.find_for_open(name, &r.key, r.range.texinfo, allow_virtual_reuse, pending_vops),
+            _ => StoreHit::Miss,
+        };
+        match hit {
+            StoreHit::Virtual(vhosted, hashes) => {
+                let fs = full_shape.expect("allow_virtual_reuse requires full_shape");
+                r.virtual_state = Some((fs.clone(), vhosted.clone()));
+                VIRTUAL_ACTIVE_HANDLES.fetch_add(1, Relaxed);
+                VIRTUAL_STORE_HITS.fetch_add(1, Relaxed);
+                (Some(fs), Some(vhosted), true, hashes)
+            }
+            StoreHit::Placed(hosted, hashes) => (shape, Some(hosted), true, hashes),
+            StoreHit::Miss => {
+                let virtual_made = if try_virtual {
+                    match &full_shape {
+                        Some(fs) if fs.levels().0 == 0 => {
+                            if let Some(host_desc) = crate::resource::placed_host_desc(fs.desc()) {
+                                match crate::sparse::VirtualTex::try_new(&host_desc, first) {
+                                    crate::sparse::VirtualCreate::Created(vtex) => {
+                                        if base_name.is_some() {
+                                            VIRTUAL_STORE_MISSES.fetch_add(1, Relaxed);
+                                        }
+                                        let vhosted = Hosted::for_virtual_handle(fs, vtex, first);
+                                        r.virtual_state = Some((fs.clone(), vhosted.clone()));
+                                        VIRTUAL_ACTIVE_HANDLES.fetch_add(1, Relaxed);
+                                        Some((fs.clone(), vhosted))
+                                    }
+                                    crate::sparse::VirtualCreate::SkippedSmall => None,
+                                    crate::sparse::VirtualCreate::Fallback => {
+                                        crate::sparse::note_virtual_fallback_ineligible();
+                                        None
+                                    }
+                                }
+                            } else {
+                                crate::sparse::note_virtual_fallback_ineligible();
+                                None
+                            }
+                        }
+                        _ => {
+                            crate::sparse::note_virtual_fallback_ineligible();
+                            None
+                        }
+                    }
+                } else {
+                    if r.shown.is_none() && r.changes.is_empty() && r.range.kind == Kind::InPlace {
+                        crate::sparse::note_virtual_fallback_ineligible();
+                    }
+                    None
+                };
+                if let Some((fs, vhosted)) = virtual_made {
+                    (Some(fs), Some(vhosted), false, None)
+                } else {
                     let h = shape.as_deref().and_then(Hosted::for_handle);
                     if let Some(hosted) = &h {
                         match decide_ahead_enqueue(hosted.settled(), crate::commit_pressure::current()) {
@@ -2133,17 +2162,12 @@ fn open_change(
                             AheadEnqueue::Settled => {}
                         }
                     }
-                    (h, false, None)
+                    (shape, h, false, None)
                 }
-            };
-            (shape, hosted, found, found_hashes)
+            }
         }
     };
-    let name = if r.virtual_state.is_some() {
-        None
-    } else {
-        r.range.content.filter(|_| !r.range.cpu_read).map(|c| Name { path: c.path, index: c.index, first })
-    };
+    let name = base_name;
     if shape.is_none() {
         premise(PLACE, || {
             format!(
@@ -2201,7 +2225,15 @@ pub fn hand_out(range: &Range) -> u64 {
     let mips = shape.as_deref().map_or(0, |s| s.layout().desc.mips);
     let precomputed_shape = Some(shape);
     with_mips(|m| {
-        open_change(&mut m.store, &mut m.prewarm_hosted, &mut record, range.first, (range.first, mips.max(range.first)), precomputed_shape);
+        open_change(
+            &mut m.store,
+            &mut m.prewarm_hosted,
+            &m.pending_virtual_ops,
+            &mut record,
+            range.first,
+            (range.first, mips.max(range.first)),
+            precomputed_shape,
+        );
         insert(m, record)
     })
 }
@@ -2269,7 +2301,15 @@ pub fn set_levels(handle: u64, first: u32) {
         let Ok(r) = record_in(&mut m.slots, handle) else { return };
         let before = r.target;
         add(if first < before { GROWN } else { SHRUNK }, 1);
-        open_change(&mut m.store, &mut m.prewarm_hosted, r, first, (first, before.max(first)), None);
+        open_change(
+            &mut m.store,
+            &mut m.prewarm_hosted,
+            &m.pending_virtual_ops,
+            r,
+            first,
+            (first, before.max(first)),
+            None,
+        );
     });
 }
 
@@ -3360,8 +3400,25 @@ fn complete(
 ) {
     let (Some(shape), Some(hosted)) = (c.shape, c.hosted) else { return };
     // Persistent virtual streamed mip handle (`FN2-MEM.1`): ZERO whole-texture
-    // allocation, ZERO GPU-to-GPU kept-mip copy, ZERO `Store` caching.
+    // allocation, ZERO GPU-to-GPU kept-mip copy, integrated with `mips::Store`
+    // via exclusive ownership (`users == 0` checkout + rekey on mip changes).
     if hosted.is_virtual() {
+        if c.found {
+            if r.shown.as_ref().is_some_and(|(_, _, h)| Arc::ptr_eq(h, &hosted)) {
+                if let Some(name) = c.name {
+                    store.release(name, &hosted);
+                }
+                return;
+            }
+            debug_assert!(!pending_vops.iter().any(|(h, ..)| *h == handle));
+            exchange(handle, r, c.first, shape.clone(), hosted.clone(), Vec::new());
+            release_shown(store, r);
+            if let Some((_, _, prev)) = r.shown.replace((c.first, shape, hosted)) {
+                store.evicted_hosted.push(prev);
+            }
+            (r.shown_name, r.shown_whole, r.shown_hashes) = (c.name, true, c.found_hashes);
+            return;
+        }
         let layout = shape.layout();
         let missing = missing_pieces(&shape, c.new, &c.done);
         if missing > 0 {
@@ -3376,6 +3433,7 @@ fn complete(
         if c.new.0 == c.new.1 && r.shown.as_ref().is_some_and(|(first, ..)| *first == c.first) {
             return;
         }
+        let mut hashes = c.hashes;
         let kept: Vec<u32> = (c.first..layout.desc.mips).filter(|l| !(c.new.0..c.new.1).contains(l)).collect();
         if r.shown.is_some() && !kept.is_empty() {
             let slices = if layout.desc.dimension == larp_formats::texture::Dimension::Tex3d { 1 } else { layout.slices };
@@ -3384,6 +3442,9 @@ fn complete(
                 for slice in 0..slices {
                     if let Some(sub) = subresource(&shape, &hosted, level, slice) {
                         elided += footprint(hosted.desc(), sub).map_or(0, |f| f.3);
+                    }
+                    if let Some(&h) = r.shown_hashes.as_ref().and_then(|h| h.get(&(level, slice))) {
+                        hashes.insert((level, slice), h);
                     }
                 }
             }
@@ -3426,8 +3487,20 @@ fn complete(
         } else {
             exchange(handle, r, safe_first, shape.clone(), hosted.clone(), Vec::new());
         }
+        let hashes = kept_check().then(|| Arc::new(hashes));
+        let target_name = c.name.map(|n| Name { first: safe_first, ..n });
+        let indexed = update_virtual_store(
+            store,
+            r.shown_name,
+            target_name,
+            whole,
+            r.key,
+            &hosted,
+            hashes.clone(),
+            r.range.slot,
+        );
         r.shown = Some((safe_first, shape, hosted));
-        (r.shown_name, r.shown_whole, r.shown_hashes) = (None, whole, None);
+        (r.shown_name, r.shown_whole, r.shown_hashes) = (indexed, whole, hashes);
         return;
     }
     if c.found {
@@ -3709,8 +3782,97 @@ fn select_thin_heaps(
 
 #[inline]
 fn mark_hosted_leaving(hosted: &Hosted) {
-    if let Some(tex) = hosted.made() {
+    if !hosted.is_virtual()
+        && let Some(tex) = hosted.made()
+    {
         let _ = crate::texheap::mark_leaving(tex);
+    }
+}
+
+/// Tile-backed byte size for `VirtualTex`, or placed byte size for normal `Hosted` textures.
+#[inline]
+fn stored_hosted_bytes(hosted: &Hosted) -> Option<u64> {
+    if let Some(vtex) = hosted.virtual_tex() {
+        Some(vtex.held_bytes())
+    } else {
+        hosted.bytes()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VirtualReuseCheck {
+    NotVirtual,
+    Reuse,
+    Reject,
+}
+
+/// Pure admission gate for reusing a cached `VirtualTex` from `mips::Store`.
+/// Enforces exclusive ownership (`users == 0`), matching `min_lod`, fully mapped
+/// unscheduled standard mips, and zero in-flight staged uploads.
+#[inline]
+fn virtual_store_reuse_gate(
+    is_virtual: bool,
+    allow_virtual_reuse: bool,
+    users: u32,
+    min_lod: Option<u32>,
+    wanted_first: u32,
+    all_standard_held: bool,
+    has_pending_vop: bool,
+) -> VirtualReuseCheck {
+    if !is_virtual {
+        return VirtualReuseCheck::NotVirtual;
+    }
+    if allow_virtual_reuse
+        && users == 0
+        && min_lod == Some(wanted_first)
+        && all_standard_held
+        && !has_pending_vop
+    {
+        VirtualReuseCheck::Reuse
+    } else {
+        VirtualReuseCheck::Reject
+    }
+}
+
+enum StoreHit {
+    Miss,
+    Placed(Arc<Hosted>, Option<Arc<Hashes>>),
+    Virtual(Arc<Hosted>, Option<Arc<Hashes>>),
+}
+
+/// Keeps a `VirtualTex`'s `mips::Store` registration aligned with its live `safe_first`
+/// without ever leaving a ghost `users == 0` kept alias at the old mip key.
+#[allow(clippy::too_many_arguments)]
+fn update_virtual_store(
+    store: &mut Store,
+    old_name: Option<Name>,
+    target_name: Option<Name>,
+    whole: bool,
+    key: [u32; 14],
+    hosted: &Arc<Hosted>,
+    hashes: Option<Arc<Hashes>>,
+    slot: Option<TitleSlot>,
+) -> Option<Name> {
+    match (old_name, target_name) {
+        (None, Some(new)) if whole => store.enter(new, key, hosted, hashes, slot).then_some(new),
+        (None, _) => None,
+        (Some(old), Some(new)) if old == new && whole => {
+            if let Some(s) = store.by_name.get_mut(&old)
+                && Arc::ptr_eq(&s.hosted, hosted)
+            {
+                s.hashes = hashes;
+                Some(old)
+            } else {
+                None
+            }
+        }
+        (Some(old), Some(new)) if whole => {
+            store.rekey_virtual(old, new, key, hosted, hashes, slot).then_some(new)
+        }
+        (Some(old), _) => {
+            store.remove_virtual_user(old, hosted);
+            None
+        }
     }
 }
 
@@ -3785,14 +3947,60 @@ impl Store {
     /// The texture of `name` for a change of a handle of description `key`
     /// (texinfo `texinfo`, for the premise), now one of its users, with its
     /// hashes; none: not on the card (counted).
+    #[cfg(test)]
     fn find(&mut self, name: Name, key: &[u32; 14], texinfo: usize) -> Option<(Arc<Hosted>, Option<Arc<Hashes>>)> {
+        match self.find_with(name, key, texinfo, |_users, _hosted| VirtualReuseCheck::NotVirtual) {
+            StoreHit::Placed(h, hashes) | StoreHit::Virtual(h, hashes) => Some((h, hashes)),
+            StoreHit::Miss => None,
+        }
+    }
+
+    fn find_for_open(
+        &mut self,
+        name: Name,
+        key: &[u32; 14],
+        texinfo: usize,
+        allow_virtual_reuse: bool,
+        pending_vops: &[(u64, Arc<Hosted>, u32, Op)],
+    ) -> StoreHit {
+        self.find_with(name, key, texinfo, |users, hosted| {
+            if !hosted.is_virtual() {
+                return VirtualReuseCheck::NotVirtual;
+            }
+            let min_lod = hosted.virtual_min_lod();
+            let all_held = allow_virtual_reuse
+                && users == 0
+                && min_lod == Some(name.first)
+                && hosted
+                    .virtual_tex()
+                    .is_some_and(|vt| vt.all_standard_held(name.first));
+            let has_pending = all_held
+                && pending_vops
+                    .iter()
+                    .any(|(_, ph, _, _)| Arc::ptr_eq(ph, hosted));
+            virtual_store_reuse_gate(
+                true,
+                allow_virtual_reuse,
+                users,
+                min_lod,
+                name.first,
+                all_held,
+                has_pending,
+            )
+        })
+    }
+
+    fn find_with<F>(&mut self, name: Name, key: &[u32; 14], texinfo: usize, check_virtual: F) -> StoreHit
+    where
+        F: FnOnce(u32, &Arc<Hosted>) -> VirtualReuseCheck,
+    {
         let kept_total = self.kept_len();
         let Some(s) = self.by_name.get_mut(&name) else {
             if keptagain::on() {
                 self.again.asked((name.path, name.index, name.first), keptagain::now_ms(), keptagain::limit(kept_total));
             }
             add(NOT_FOUND, 1);
-            return None;
+            return StoreHit::Miss;
         };
         if s.key != *key {
             let other = s.key;
@@ -3800,12 +4008,18 @@ impl Store {
                 format!("{name:?} (texinfo {texinfo:#x}) asked for with description {key:x?}; the store's is of {other:x?}")
             });
             add(NOT_FOUND, 1);
-            return None;
+            return StoreHit::Miss;
         }
         if s.hosted.unmade() {
             add(NOT_FOUND, 1);
-            return None;
+            return StoreHit::Miss;
         }
+        let vcheck = check_virtual(s.users, &s.hosted);
+        if vcheck == VirtualReuseCheck::Reject {
+            add(NOT_FOUND, 1);
+            return StoreHit::Miss;
+        }
+        let is_virtual_hit = vcheck == VirtualReuseCheck::Reuse;
         if s.users == 0 {
             let since = s.since;
             let prot = s.protected_seg;
@@ -3821,11 +4035,43 @@ impl Store {
                 self.again.found((name.path, name.index, name.first), keptagain::now_ms());
             }
             add(FROM_KEPT, 1);
-            return Some(out);
+            return if is_virtual_hit {
+                StoreHit::Virtual(out.0, out.1)
+            } else {
+                StoreHit::Placed(out.0, out.1)
+            };
         }
         add(FROM_SHOWN, 1);
         s.users += 1;
-        Some((s.hosted.clone(), s.hashes.clone()))
+        StoreHit::Placed(s.hosted.clone(), s.hashes.clone())
+    }
+
+    /// Removes a live virtual handle's current store key (`users == 1`) without
+    /// parking a ghost `users == 0` kept alias behind it.
+    fn remove_virtual_user(&mut self, name: Name, hosted: &Arc<Hosted>) {
+        if self
+            .by_name
+            .get(&name)
+            .is_some_and(|s| Arc::ptr_eq(&s.hosted, hosted))
+        {
+            self.by_name.remove(&name);
+        }
+    }
+
+    /// Moves a live virtual handle's store entry from `old_name` to `new_name`
+    /// while preserving `users == 1` (zero ghost kept alias at `old_name`).
+    /// Returns `false` if `new_name` is already occupied by another live user.
+    fn rekey_virtual(
+        &mut self,
+        old_name: Name,
+        new_name: Name,
+        key: [u32; 14],
+        hosted: &Arc<Hosted>,
+        hashes: Option<Arc<Hashes>>,
+        slot: Option<TitleSlot>,
+    ) -> bool {
+        self.remove_virtual_user(old_name, hosted);
+        self.enter(new_name, key, hosted, hashes, slot)
     }
 
     /// `hosted`, a complete texture of `name` that a handle shows from now
@@ -3870,12 +4116,16 @@ impl Store {
     /// another texture shown in its place, a found change discarded). With
     /// none left it is kept, if the host made it; else it leaves the store.
     fn release(&mut self, name: Name, hosted: &Arc<Hosted>) {
+        self.release_with_bytes(name, hosted, stored_hosted_bytes(hosted));
+    }
+
+    fn release_with_bytes(&mut self, name: Name, hosted: &Arc<Hosted>, bytes: Option<u64>) {
         let Some(s) = self.by_name.get_mut(&name).filter(|s| Arc::ptr_eq(&s.hosted, hosted)) else { return };
         s.users = s.users.saturating_sub(1);
         if s.users > 0 {
             return;
         }
-        let Some(bytes) = s.hosted.bytes() else {
+        let Some(bytes) = bytes else {
             if let Some(old) = self.by_name.remove(&name) {
                 mark_hosted_leaving(&old.hosted);
                 notify_pooled_release(&old.hosted);
@@ -4665,6 +4915,115 @@ mod kept_cap_tests {
         assert!(store.kept_is_empty());
         assert_eq!(store.kept_bytes, 0);
     }
+
+    #[test]
+    fn virtual_store_exclusive_checkout_rekey_and_eviction() {
+        use super::{
+            Name, Store, StoreHit, VirtualReuseCheck, update_virtual_store,
+            virtual_store_reuse_gate,
+        };
+        use crate::texevents::Hosted;
+        use std::sync::Arc;
+
+        let mut store = Store::default();
+        let key = [7u32; 14];
+        let n3 = Name { path: 42, index: 9, first: 3 };
+        let n1 = Name { path: 42, index: 9, first: 1 };
+        let h = Hosted::dummy_for_test();
+        let tile_bytes = 512u64 << 10;
+
+        // Seed a non-zero kept budget so Store::release_with_bytes parks the entry instead of
+        // immediately trimming under unit-test lack of DXGI cardmem figures.
+        store.looked = Some(crate::frame::current());
+        store.card_look = crate::cardmem::look_count();
+        store.limit = 16 << 20;
+        store.over_budget = false;
+
+        // Initial enter + release parks the virtual texture in Store using its tile bytes.
+        assert!(store.enter(n3, key, &h, None, None));
+        store.release_with_bytes(n3, &h, Some(tile_bytes));
+        assert_eq!(store.kept_len(), 1);
+        assert_eq!(store.kept_bytes, tile_bytes);
+
+        // Gate rejects non-exclusive, stale min_lod, unheld standard mips, pending vops, or disabled reuse.
+        assert_eq!(
+            virtual_store_reuse_gate(true, true, 0, Some(3), 3, true, false),
+            VirtualReuseCheck::Reuse
+        );
+        assert_eq!(
+            virtual_store_reuse_gate(true, false, 0, Some(3), 3, true, false),
+            VirtualReuseCheck::Reject
+        );
+        assert_eq!(
+            virtual_store_reuse_gate(true, true, 1, Some(3), 3, true, false),
+            VirtualReuseCheck::Reject
+        );
+        assert_eq!(
+            virtual_store_reuse_gate(true, true, 0, Some(2), 3, true, false),
+            VirtualReuseCheck::Reject
+        );
+        assert_eq!(
+            virtual_store_reuse_gate(true, true, 0, Some(3), 3, false, false),
+            VirtualReuseCheck::Reject
+        );
+        assert_eq!(
+            virtual_store_reuse_gate(true, true, 0, Some(3), 3, true, true),
+            VirtualReuseCheck::Reject
+        );
+        assert_eq!(
+            virtual_store_reuse_gate(false, false, 1, None, 3, false, true),
+            VirtualReuseCheck::NotVirtual
+        );
+
+        // Exclusive checkout hits Store (`StoreHit::Virtual`), removes kept bytes, sets users = 1.
+        let hit = store.find_with(n3, &key, 0, |users, _| {
+            virtual_store_reuse_gate(true, true, users, Some(3), 3, true, false)
+        });
+        assert!(matches!(hit, StoreHit::Virtual(ref got, None) if Arc::ptr_eq(got, &h)));
+        assert_eq!(store.kept_len(), 0);
+        assert_eq!(store.kept_bytes, 0);
+        assert_eq!(store.by_name[&n3].users, 1);
+
+        // Second concurrent handle cannot alias the live virtual texture.
+        let alias = store.find_with(n3, &key, 0, |users, _| {
+            virtual_store_reuse_gate(true, true, users, Some(3), 3, true, false)
+        });
+        assert!(matches!(alias, StoreHit::Miss));
+
+        // Mip-in rekey (n3 -> n1) leaves zero ghost kept alias at n3 and keeps users == 1 at n1.
+        let indexed = update_virtual_store(&mut store, Some(n3), Some(n1), true, key, &h, None, None);
+        assert_eq!(indexed, Some(n1));
+        assert!(!store.by_name.contains_key(&n3));
+        assert_eq!(store.by_name[&n1].users, 1);
+
+        // Rekeying onto an already-live name drops old key without colliding with live owner.
+        let h_other = Hosted::dummy_for_test();
+        assert!(store.enter(n3, key, &h_other, None, None));
+        let conflict = update_virtual_store(&mut store, Some(n1), Some(n3), true, key, &h, None, None);
+        assert_eq!(conflict, None);
+        assert!(!store.by_name.contains_key(&n1));
+        assert!(Arc::ptr_eq(&store.by_name[&n3].hosted, &h_other));
+        assert_eq!(store.by_name[&n3].users, 1);
+
+        // Re-enter h at n1, park via release_with_bytes, then evict once cleanly via drop_for.
+        assert_eq!(
+            update_virtual_store(&mut store, None, Some(n1), true, key, &h, None, None),
+            Some(n1)
+        );
+        store.looked = Some(crate::frame::current());
+        store.card_look = crate::cardmem::look_count();
+        store.limit = 16 << 20;
+        store.over_budget = false;
+        store.release_with_bytes(n1, &h, Some(tile_bytes));
+        assert_eq!(store.kept_bytes, tile_bytes);
+        let before_evicted = store.evicted.len();
+        let freed = store.drop_for(tile_bytes, 1, crate::cardmem::KeptDrop::Target);
+        assert_eq!(freed, tile_bytes);
+        assert_eq!(store.kept_bytes, 0);
+        assert!(!store.by_name.contains_key(&n1));
+        assert_eq!(store.evicted.len(), before_evicted + 1);
+        assert!(Arc::ptr_eq(&store.evicted[before_evicted].hosted, &h));
+    }
 }
 /// The bytes of the kept textures (`crate::hostmem`'s line).
 /// Lock-free atomic shadow so `cardmem::log_driver_reserve` (called inside
@@ -4745,14 +5104,22 @@ fn log_virtual_mips() {
     let on = crate::sparse::virtual_mips_enabled();
     let active_handles = VIRTUAL_ACTIVE_HANDLES.load(Relaxed);
     let virtual_mip_updates = VIRTUAL_MIP_UPDATES.load(Relaxed);
+    let virtual_store_hits = VIRTUAL_STORE_HITS.load(Relaxed);
+    let virtual_store_misses = VIRTUAL_STORE_MISSES.load(Relaxed);
     let whole_tex_swaps = WHOLE_TEX_SWAPS.load(Relaxed);
-    let (_vactive, tiles_mapped, tiles_unmapped, fallback_ineligible) =
-        crate::sparse::virtual_tex_counters();
+    let c = crate::sparse::virtual_tex_counters();
     let mip_copy_bytes_elided = MIP_COPY_BYTES_ELIDED.load(Relaxed);
     tracing::info!(
         "virtual_mips: on={on} active_handles={active_handles} virtual_mip_updates={virtual_mip_updates} \
-         whole_tex_swaps={whole_tex_swaps} tiles_mapped={tiles_mapped} tiles_unmapped={tiles_unmapped} \
-         mip_copy_bytes_elided={mip_copy_bytes_elided} fallback_ineligible={fallback_ineligible}"
+         virtual_store_hits={virtual_store_hits} virtual_store_misses={virtual_store_misses} \
+         virtual_skipped_small={} whole_tex_swaps={whole_tex_swaps} tile_map_calls={} \
+         tiles_mapped={} tiles_unmapped={} mip_copy_bytes_elided={mip_copy_bytes_elided} \
+         fallback_ineligible={}",
+        c.skipped_small,
+        c.tile_map_calls,
+        c.tiles_mapped,
+        c.tiles_unmapped,
+        c.fallback_ineligible
     );
 }
 

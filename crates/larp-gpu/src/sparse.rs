@@ -948,11 +948,9 @@ pub(crate) fn send(host: &crate::host::Host) {
 // or `UpdateTileMappings`.
 // ---------------------------------------------------------------------------
 
-/// Parses the `LARP_VIRTUAL_MIPS` opt-in gate (`FN2-MEM.1`, **default OFF** — Bucket 1
-/// triage: `mips.rs::open_change` currently sets `found = false` and `name = None` for
-/// `VirtualTex`, bypassing `mips::Store` kept-texture reuse across streaming cycles and
-/// causing `-5.7 FPS (-9.5%)` `infgpu`, `+11.8` `1% Low` loss, `+506 MB` RAM, and
-/// `+433 MiB` VRAM fragmentation on small/medium textures; `1|on|true|yes` opts in).
+/// Parses the `LARP_VIRTUAL_MIPS` opt-in gate (`FN2-MEM.1`, **default OFF** until
+/// Stage 0/1/2 + `visual-guard` sign-off on the `mips::Store` integration & 256 KiB /
+/// 4-tile eligibility floor; `1|on|true|yes` opts in).
 #[inline]
 pub(crate) fn parse_virtual_mips_enabled(raw: Option<&str>) -> bool {
     raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
@@ -977,98 +975,190 @@ pub(crate) fn virtual_mips_tier_ok(tier: i32) -> bool {
     tier >= D3D12_TILED_RESOURCES_TIER_3.0
 }
 
-/// Formats supported for `D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE` virtual
-/// streamed non-RT/DS 2D/Array textures (`BC1`–`BC7`, common RGBA/RG/R/HDR formats
-/// and their typeless variants; rejects depth/stencil, multi-plane/YUV, and unknown).
+/// Minimum standard 64 KiB tile count required for a multi-mip texture to enter
+/// `VirtualTex` (`FN2-MEM.1`). Smaller textures stay on 4 KiB-packed `texheap` +
+/// `mips::Store` to eliminate 64 KiB internal tile fragmentation and `UpdateTileMappings` churn.
+pub(crate) const VIRTUAL_MIPS_MIN_TILES: u32 = 4;
+/// Minimum full mip-chain byte footprint (`256 KiB` = 4 × 64 KiB tiles) for `VirtualTex`.
+pub(crate) const VIRTUAL_MIPS_MIN_BYTES: u64 = VIRTUAL_MIPS_MIN_TILES as u64 * TILE;
+
+/// Returns `(block_dim_px, bytes_per_block)` for formats supported by
+/// `D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE` virtual streamed non-RT/DS 2D/Array
+/// textures (`BC1`–`BC7`, common RGBA/RG/R/HDR formats and their typeless variants;
+/// rejects depth/stencil, multi-plane/YUV, and unknown).
 #[inline]
+pub(crate) fn virtual_mip_format_layout(
+    fmt: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
+) -> Option<(u64, u64)> {
+    use windows::Win32::Graphics::Dxgi::Common::*;
+    match fmt {
+        DXGI_FORMAT_BC1_TYPELESS
+        | DXGI_FORMAT_BC1_UNORM
+        | DXGI_FORMAT_BC1_UNORM_SRGB
+        | DXGI_FORMAT_BC4_TYPELESS
+        | DXGI_FORMAT_BC4_UNORM
+        | DXGI_FORMAT_BC4_SNORM => Some((4, 8)),
+        DXGI_FORMAT_BC2_TYPELESS
+        | DXGI_FORMAT_BC2_UNORM
+        | DXGI_FORMAT_BC2_UNORM_SRGB
+        | DXGI_FORMAT_BC3_TYPELESS
+        | DXGI_FORMAT_BC3_UNORM
+        | DXGI_FORMAT_BC3_UNORM_SRGB
+        | DXGI_FORMAT_BC5_TYPELESS
+        | DXGI_FORMAT_BC5_UNORM
+        | DXGI_FORMAT_BC5_SNORM
+        | DXGI_FORMAT_BC6H_TYPELESS
+        | DXGI_FORMAT_BC6H_UF16
+        | DXGI_FORMAT_BC6H_SF16
+        | DXGI_FORMAT_BC7_TYPELESS
+        | DXGI_FORMAT_BC7_UNORM
+        | DXGI_FORMAT_BC7_UNORM_SRGB => Some((4, 16)),
+        DXGI_FORMAT_R32G32B32A32_TYPELESS
+        | DXGI_FORMAT_R32G32B32A32_FLOAT
+        | DXGI_FORMAT_R32G32B32A32_UINT
+        | DXGI_FORMAT_R32G32B32A32_SINT => Some((1, 16)),
+        DXGI_FORMAT_R16G16B16A16_TYPELESS
+        | DXGI_FORMAT_R16G16B16A16_FLOAT
+        | DXGI_FORMAT_R16G16B16A16_UNORM
+        | DXGI_FORMAT_R16G16B16A16_UINT
+        | DXGI_FORMAT_R16G16B16A16_SNORM
+        | DXGI_FORMAT_R16G16B16A16_SINT
+        | DXGI_FORMAT_R32G32_TYPELESS
+        | DXGI_FORMAT_R32G32_FLOAT
+        | DXGI_FORMAT_R32G32_UINT
+        | DXGI_FORMAT_R32G32_SINT => Some((1, 8)),
+        DXGI_FORMAT_R8G8B8A8_TYPELESS
+        | DXGI_FORMAT_R8G8B8A8_UNORM
+        | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
+        | DXGI_FORMAT_R8G8B8A8_UINT
+        | DXGI_FORMAT_R8G8B8A8_SNORM
+        | DXGI_FORMAT_R8G8B8A8_SINT
+        | DXGI_FORMAT_B8G8R8A8_TYPELESS
+        | DXGI_FORMAT_B8G8R8A8_UNORM
+        | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
+        | DXGI_FORMAT_B8G8R8X8_TYPELESS
+        | DXGI_FORMAT_B8G8R8X8_UNORM
+        | DXGI_FORMAT_B8G8R8X8_UNORM_SRGB
+        | DXGI_FORMAT_R10G10B10A2_TYPELESS
+        | DXGI_FORMAT_R10G10B10A2_UNORM
+        | DXGI_FORMAT_R10G10B10A2_UINT
+        | DXGI_FORMAT_R11G11B10_FLOAT
+        | DXGI_FORMAT_R16G16_TYPELESS
+        | DXGI_FORMAT_R16G16_FLOAT
+        | DXGI_FORMAT_R16G16_UNORM
+        | DXGI_FORMAT_R16G16_UINT
+        | DXGI_FORMAT_R16G16_SNORM
+        | DXGI_FORMAT_R16G16_SINT
+        | DXGI_FORMAT_R32_TYPELESS
+        | DXGI_FORMAT_R32_FLOAT
+        | DXGI_FORMAT_R32_UINT
+        | DXGI_FORMAT_R32_SINT => Some((1, 4)),
+        DXGI_FORMAT_R8G8_TYPELESS
+        | DXGI_FORMAT_R8G8_UNORM
+        | DXGI_FORMAT_R8G8_UINT
+        | DXGI_FORMAT_R8G8_SNORM
+        | DXGI_FORMAT_R8G8_SINT
+        | DXGI_FORMAT_R16_TYPELESS
+        | DXGI_FORMAT_R16_FLOAT
+        | DXGI_FORMAT_R16_UNORM
+        | DXGI_FORMAT_R16_UINT
+        | DXGI_FORMAT_R16_SNORM
+        | DXGI_FORMAT_R16_SINT => Some((1, 2)),
+        DXGI_FORMAT_R8_TYPELESS
+        | DXGI_FORMAT_R8_UNORM
+        | DXGI_FORMAT_R8_UINT
+        | DXGI_FORMAT_R8_SNORM
+        | DXGI_FORMAT_R8_SINT => Some((1, 1)),
+        _ => None,
+    }
+}
+
+/// Formats supported for `D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE` virtual
+/// streamed non-RT/DS 2D/Array textures.
+#[inline]
+#[cfg(test)]
 pub(crate) fn is_virtual_mip_format_supported(
     fmt: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
 ) -> bool {
-    use windows::Win32::Graphics::Dxgi::Common::*;
-    matches!(
-        fmt,
-        DXGI_FORMAT_BC1_TYPELESS
-            | DXGI_FORMAT_BC1_UNORM
-            | DXGI_FORMAT_BC1_UNORM_SRGB
-            | DXGI_FORMAT_BC2_TYPELESS
-            | DXGI_FORMAT_BC2_UNORM
-            | DXGI_FORMAT_BC2_UNORM_SRGB
-            | DXGI_FORMAT_BC3_TYPELESS
-            | DXGI_FORMAT_BC3_UNORM
-            | DXGI_FORMAT_BC3_UNORM_SRGB
-            | DXGI_FORMAT_BC4_TYPELESS
-            | DXGI_FORMAT_BC4_UNORM
-            | DXGI_FORMAT_BC4_SNORM
-            | DXGI_FORMAT_BC5_TYPELESS
-            | DXGI_FORMAT_BC5_UNORM
-            | DXGI_FORMAT_BC5_SNORM
-            | DXGI_FORMAT_BC6H_TYPELESS
-            | DXGI_FORMAT_BC6H_UF16
-            | DXGI_FORMAT_BC6H_SF16
-            | DXGI_FORMAT_BC7_TYPELESS
-            | DXGI_FORMAT_BC7_UNORM
-            | DXGI_FORMAT_BC7_UNORM_SRGB
-            | DXGI_FORMAT_R8G8B8A8_TYPELESS
-            | DXGI_FORMAT_R8G8B8A8_UNORM
-            | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
-            | DXGI_FORMAT_R8G8B8A8_UINT
-            | DXGI_FORMAT_R8G8B8A8_SNORM
-            | DXGI_FORMAT_R8G8B8A8_SINT
-            | DXGI_FORMAT_B8G8R8A8_TYPELESS
-            | DXGI_FORMAT_B8G8R8A8_UNORM
-            | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
-            | DXGI_FORMAT_B8G8R8X8_TYPELESS
-            | DXGI_FORMAT_B8G8R8X8_UNORM
-            | DXGI_FORMAT_B8G8R8X8_UNORM_SRGB
-            | DXGI_FORMAT_R10G10B10A2_TYPELESS
-            | DXGI_FORMAT_R10G10B10A2_UNORM
-            | DXGI_FORMAT_R10G10B10A2_UINT
-            | DXGI_FORMAT_R11G11B10_FLOAT
-            | DXGI_FORMAT_R16G16B16A16_TYPELESS
-            | DXGI_FORMAT_R16G16B16A16_FLOAT
-            | DXGI_FORMAT_R16G16B16A16_UNORM
-            | DXGI_FORMAT_R16G16B16A16_UINT
-            | DXGI_FORMAT_R16G16B16A16_SNORM
-            | DXGI_FORMAT_R16G16B16A16_SINT
-            | DXGI_FORMAT_R32G32B32A32_TYPELESS
-            | DXGI_FORMAT_R32G32B32A32_FLOAT
-            | DXGI_FORMAT_R32G32B32A32_UINT
-            | DXGI_FORMAT_R32G32B32A32_SINT
-            | DXGI_FORMAT_R16G16_TYPELESS
-            | DXGI_FORMAT_R16G16_FLOAT
-            | DXGI_FORMAT_R16G16_UNORM
-            | DXGI_FORMAT_R16G16_UINT
-            | DXGI_FORMAT_R16G16_SNORM
-            | DXGI_FORMAT_R16G16_SINT
-            | DXGI_FORMAT_R32G32_TYPELESS
-            | DXGI_FORMAT_R32G32_FLOAT
-            | DXGI_FORMAT_R32G32_UINT
-            | DXGI_FORMAT_R32G32_SINT
-            | DXGI_FORMAT_R8G8_TYPELESS
-            | DXGI_FORMAT_R8G8_UNORM
-            | DXGI_FORMAT_R8G8_UINT
-            | DXGI_FORMAT_R8G8_SNORM
-            | DXGI_FORMAT_R8G8_SINT
-            | DXGI_FORMAT_R32_TYPELESS
-            | DXGI_FORMAT_R32_FLOAT
-            | DXGI_FORMAT_R32_UINT
-            | DXGI_FORMAT_R32_SINT
-            | DXGI_FORMAT_R16_TYPELESS
-            | DXGI_FORMAT_R16_FLOAT
-            | DXGI_FORMAT_R16_UNORM
-            | DXGI_FORMAT_R16_UINT
-            | DXGI_FORMAT_R16_SNORM
-            | DXGI_FORMAT_R16_SINT
-            | DXGI_FORMAT_R8_TYPELESS
-            | DXGI_FORMAT_R8_UNORM
-            | DXGI_FORMAT_R8_UINT
-            | DXGI_FORMAT_R8_SNORM
-            | DXGI_FORMAT_R8_SINT
-    )
+    virtual_mip_format_layout(fmt).is_some()
+}
+
+/// Estimates the full mip-chain byte footprint for a supported 2D/Array texture
+/// without creating a D3D12 resource.
+pub(crate) fn virtual_mip_chain_bytes(desc: &D3D12_RESOURCE_DESC) -> Option<u64> {
+    let (block_px, block_bytes) = virtual_mip_format_layout(desc.Format)?;
+    if desc.Width == 0 || desc.Height == 0 || desc.MipLevels == 0 || desc.DepthOrArraySize == 0 {
+        return None;
+    }
+    let mut per_slice = 0u64;
+    for mip in 0..u32::from(desc.MipLevels) {
+        let w = desc.Width.checked_shr(mip).unwrap_or(0).max(1);
+        let h = u64::from(desc.Height).checked_shr(mip).unwrap_or(0).max(1);
+        let bw = w.div_ceil(block_px);
+        let bh = h.div_ceil(block_px);
+        let level_bytes = bw.checked_mul(bh)?.checked_mul(block_bytes)?;
+        per_slice = per_slice.saturating_add(level_bytes);
+    }
+    Some(per_slice.saturating_mul(u64::from(desc.DepthOrArraySize)))
+}
+
+/// Verifies a queried `TexTilePlan` has at least one standard mip and `min_tiles`
+/// standard 64 KiB tiles across the texture (preventing tiny/packed-only textures
+/// from entering `VirtualTex`).
+#[inline]
+pub(crate) fn virtual_mip_plan_large_enough(plan: &TexTilePlan, min_tiles: u32) -> bool {
+    plan.num_standard_mips >= 1 && plan.standard_tiles_from(0) >= min_tiles
+}
+
+/// Classification of a `Kind::InPlace` candidate for `VirtualTex` placement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum VirtualCandidate {
+    Eligible,
+    /// Single-mip or `< 256 KiB` / `< 4` tile texture kept on 4 KiB-packed `texheap`.
+    SkippedSmall,
+    /// Disabled, Tier < 3, unsupported format/dim/flags, `cpu_read`, `shifted`, or non-zero base.
+    Ineligible,
+}
+
+/// Pure classifier distinguishing small/single-mip textures (`SkippedSmall`) from
+/// structural/tier/flag exclusions (`Ineligible`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn classify_virtual_mip_candidate(
+    desc: &D3D12_RESOURCE_DESC,
+    is_in_place: bool,
+    cpu_read: bool,
+    shifted: bool,
+    base_zero: bool,
+    tier: i32,
+    enabled: bool,
+) -> VirtualCandidate {
+    if !enabled
+        || !virtual_mips_tier_ok(tier)
+        || !is_in_place
+        || cpu_read
+        || shifted
+        || !base_zero
+        || desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        || desc.Width == 0
+        || desc.Height == 0
+        || desc.DepthOrArraySize < 1
+        || desc.SampleDesc.Count != 1
+        || desc.Flags != D3D12_RESOURCE_FLAG_NONE
+        || virtual_mip_format_layout(desc.Format).is_none()
+    {
+        return VirtualCandidate::Ineligible;
+    }
+    if desc.MipLevels < 2
+        || virtual_mip_chain_bytes(desc).is_none_or(|bytes| bytes < VIRTUAL_MIPS_MIN_BYTES)
+    {
+        return VirtualCandidate::SkippedSmall;
+    }
+    VirtualCandidate::Eligible
 }
 
 /// Pure eligibility gate for persistent virtual streamed mip textures.
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 pub(crate) fn is_virtual_mip_eligible(
     desc: &D3D12_RESOURCE_DESC,
     is_in_place: bool,
@@ -1078,20 +1168,8 @@ pub(crate) fn is_virtual_mip_eligible(
     tier: i32,
     enabled: bool,
 ) -> bool {
-    enabled
-        && virtual_mips_tier_ok(tier)
-        && is_in_place
-        && !cpu_read
-        && !shifted
-        && base_zero
-        && desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
-        && desc.Width > 0
-        && desc.Height > 0
-        && desc.DepthOrArraySize >= 1
-        && desc.MipLevels >= 2
-        && desc.SampleDesc.Count == 1
-        && desc.Flags == D3D12_RESOURCE_FLAG_NONE
-        && is_virtual_mip_format_supported(desc.Format)
+    classify_virtual_mip_candidate(desc, is_in_place, cpu_read, shifted, base_zero, tier, enabled)
+        == VirtualCandidate::Eligible
 }
 
 pub(crate) use larp_vram::{
@@ -1157,6 +1235,8 @@ struct TexEntry {
     packed_mapped: bool,
     /// Standard (non-packed) subresources keyed by `(mip, slice)`.
     standard: BTreeMap<(u32, u32), SubTileState>,
+    /// Lock-free mirror of tile bytes owned by this entry for `mips::Store` accounting.
+    held_bytes: Arc<AtomicU64>,
     dead: bool,
 }
 
@@ -1184,7 +1264,9 @@ static TEX_PENDING: AtomicBool = AtomicBool::new(false);
 static TEX_UNMAP_PENDING: AtomicBool = AtomicBool::new(false);
 static HAS_LIVE_UNMAP: AtomicBool = AtomicBool::new(false);
 static TEX_FALLBACK_INELIGIBLE: AtomicU64 = AtomicU64::new(0);
+static TEX_SKIPPED_SMALL: AtomicU64 = AtomicU64::new(0);
 static TEX_CREATE_RESERVED_FAIL: AtomicU64 = AtomicU64::new(0);
+static TILE_MAP_CALLS: AtomicU64 = AtomicU64::new(0);
 static LIVE_UNMAP_BATCHES: AtomicU64 = AtomicU64::new(0);
 static LIVE_UNMAP_DEFERRED: AtomicU64 = AtomicU64::new(0);
 static LIVE_UNMAP_OVER_BUDGET: AtomicU64 = AtomicU64::new(0);
@@ -1350,16 +1432,39 @@ pub(crate) fn note_virtual_fallback_ineligible() {
     TEX_FALLBACK_INELIGIBLE.fetch_add(1, Ordering::Relaxed);
 }
 
-/// Stage 0 counters for virtual streamed mip textures:
-/// `(active_handles, tiles_mapped, tiles_unmapped, fallback_ineligible)`.
-pub(crate) fn virtual_tex_counters() -> (u64, u64, u64, u64) {
+/// Stage 0 counters for virtual streamed mip textures (`FN2-MEM.1`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct VirtualTexCounters {
+    pub(crate) active_handles: u64,
+    pub(crate) tiles_mapped: u64,
+    pub(crate) tiles_unmapped: u64,
+    pub(crate) fallback_ineligible: u64,
+    /// Single-mip or `< 256 KiB` / `< 4` tile textures kept on 4 KiB-packed `texheap`.
+    pub(crate) skipped_small: u64,
+    /// Total `ID3D12CommandQueue::UpdateTileMappings` calls issued by `update_tex_ops`.
+    pub(crate) tile_map_calls: u64,
+}
+
+/// Snapshot of Stage 0 counters for virtual streamed mip textures.
+pub(crate) fn virtual_tex_counters() -> VirtualTexCounters {
     let i = Class::StreamedMips as usize;
-    (
-        BUFFERS[i].load(Ordering::Relaxed),
-        MAPS[i].load(Ordering::Relaxed),
-        UNMAPS[i].load(Ordering::Relaxed),
-        TEX_FALLBACK_INELIGIBLE.load(Ordering::Relaxed),
-    )
+    VirtualTexCounters {
+        active_handles: BUFFERS[i].load(Ordering::Relaxed),
+        tiles_mapped: MAPS[i].load(Ordering::Relaxed),
+        tiles_unmapped: UNMAPS[i].load(Ordering::Relaxed),
+        fallback_ineligible: TEX_FALLBACK_INELIGIBLE.load(Ordering::Relaxed),
+        skipped_small: TEX_SKIPPED_SMALL.load(Ordering::Relaxed),
+        tile_map_calls: TILE_MAP_CALLS.load(Ordering::Relaxed),
+    }
+}
+
+/// Outcome of attempting to allocate a `VirtualTex` for a `Kind::InPlace` handle.
+pub(crate) enum VirtualCreate {
+    Created(Arc<VirtualTex>),
+    /// Rejected due to `< 256 KiB`, `< 4` standard 64 KiB tiles, or single-mip chain.
+    SkippedSmall,
+    /// Disabled, Tier < 3, unsupported format/flags, creation failure, or tile OOM.
+    Fallback,
 }
 
 /// Allocates `total_tiles` worth of `heaps::Tiles` from `Kind::CardTexTiles`
@@ -1458,6 +1563,8 @@ pub(crate) struct VirtualTex {
     array_size: u32,
     mip_levels: u32,
     has_packed: bool,
+    /// Lock-free mirror of tile bytes currently owned in `TEX_REGISTRY`.
+    held_bytes: Arc<AtomicU64>,
 }
 
 // SAFETY: D3D12 resources are free-threaded.
@@ -1468,16 +1575,23 @@ unsafe impl Sync for VirtualTex {}
 impl VirtualTex {
     /// Creates a reserved 64 KiB-tiled 2D/Array texture (`D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE`)
     /// with its packed mip tail pinned and initial standard mips `[initial_first, num_standard_mips)`
-    /// allocated and queued for mapping on `GRAPHICS`. Returns `None` if disabled, Tier < 3,
-    /// unsupported format/layout, or out of tile memory.
-    pub(crate) fn new(desc: &D3D12_RESOURCE_DESC, initial_first: u32) -> Option<Arc<VirtualTex>> {
+    /// allocated and queued for mapping on `GRAPHICS`. Returns [`VirtualCreate::SkippedSmall`] for
+    /// single-mip, `< 256 KiB`, or `< 4` standard-tile textures so they stay on 4 KiB-packed `texheap`.
+    pub(crate) fn try_new(desc: &D3D12_RESOURCE_DESC, initial_first: u32) -> VirtualCreate {
         if !virtual_mips_enabled() {
-            return None;
+            return VirtualCreate::Fallback;
         }
-        let host = crate::host::host()?;
+        let Some(host) = crate::host::host() else {
+            return VirtualCreate::Fallback;
+        };
         let t = tier(&host.device);
-        if !is_virtual_mip_eligible(desc, true, false, false, true, t, true) {
-            return None;
+        match classify_virtual_mip_candidate(desc, true, false, false, true, t, true) {
+            VirtualCandidate::Eligible => {}
+            VirtualCandidate::SkippedSmall => {
+                TEX_SKIPPED_SMALL.fetch_add(1, Ordering::Relaxed);
+                return VirtualCreate::SkippedSmall;
+            }
+            VirtualCandidate::Ineligible => return VirtualCreate::Fallback,
         }
         let vdesc = virtual_tex_desc(desc);
         let initial_state = if crate::resource::copy_queue_eligible(&vdesc) {
@@ -1507,16 +1621,24 @@ impl VirtualTex {
                     "sparse: CreateReservedResource for virtual mip texture failed; falling back to placed swaps (said once)"
                 );
             });
-            return None;
+            return VirtualCreate::Fallback;
         };
-        let plan = query_tex_tile_plan(&host.device, &resource, &vdesc)?;
+        let Some(plan) = query_tex_tile_plan(&host.device, &resource, &vdesc) else {
+            return VirtualCreate::Fallback;
+        };
+        if !virtual_mip_plan_large_enough(&plan, VIRTUAL_MIPS_MIN_TILES) {
+            TEX_SKIPPED_SMALL.fetch_add(1, Ordering::Relaxed);
+            return VirtualCreate::SkippedSmall;
+        }
         // Allocate packed mip tails + initial standard mips outside `TEX_REGISTRY`.
         let mut packed_allocs = Vec::new();
         let mut held_bytes = 0u64;
         if plan.num_packed_mips > 0 {
             packed_allocs.reserve(plan.array_size as usize);
             for slice in 0..plan.array_size {
-                let runs = alloc_tex_tile_runs(&host.device, plan.num_tiles_for_packed)?;
+                let Some(runs) = alloc_tex_tile_runs(&host.device, plan.num_tiles_for_packed) else {
+                    return VirtualCreate::Fallback;
+                };
                 held_bytes += u64::from(plan.num_tiles_for_packed) * TILE;
                 packed_allocs.push((slice, runs));
             }
@@ -1524,7 +1646,9 @@ impl VirtualTex {
         let mut standard_allocs = BTreeMap::new();
         for (mip, slice) in standard_mip_keys(initial_first, plan.num_standard_mips, plan.array_size) {
             let st = plan.standard[mip as usize];
-            let runs = alloc_tex_tile_runs(&host.device, st.tile_count)?;
+            let Some(runs) = alloc_tex_tile_runs(&host.device, st.tile_count) else {
+                return VirtualCreate::Fallback;
+            };
             held_bytes += u64::from(st.tile_count) * TILE;
             standard_allocs.insert(
                 (mip, slice),
@@ -1540,6 +1664,7 @@ impl VirtualTex {
         let num_standard_mips = plan.num_standard_mips;
         let array_size = plan.array_size;
         let mip_levels = plan.mip_levels;
+        let held_counter = Arc::new(AtomicU64::new(held_bytes));
         let id = {
             let mut r = tex_registry();
             let id = r.next;
@@ -1558,6 +1683,7 @@ impl VirtualTex {
                     packed: packed_allocs,
                     packed_mapped: !has_packed,
                     standard: standard_allocs,
+                    held_bytes: held_counter.clone(),
                     dead: false,
                 },
             );
@@ -1569,7 +1695,7 @@ impl VirtualTex {
         let cls = Class::StreamedMips as usize;
         BUFFERS[cls].fetch_add(1, Ordering::Relaxed);
         HELD[cls].fetch_add(held_bytes, Ordering::Relaxed);
-        Some(Arc::new(VirtualTex {
+        VirtualCreate::Created(Arc::new(VirtualTex {
             id,
             resource,
             desc: vdesc,
@@ -1577,7 +1703,14 @@ impl VirtualTex {
             array_size,
             mip_levels,
             has_packed,
+            held_bytes: held_counter,
         }))
+    }
+
+    /// Lock-free tile byte count currently owned by this virtual texture for `mips::Store`.
+    #[inline]
+    pub(crate) fn held_bytes(&self) -> u64 {
+        self.held_bytes.load(Ordering::Relaxed)
     }
 
     #[inline]
@@ -1651,6 +1784,7 @@ impl VirtualTex {
                         TEX_PENDING.store(true, Ordering::Release);
                     }
                     if added_bytes > 0 {
+                        entry.held_bytes.fetch_add(added_bytes, Ordering::Relaxed);
                         HELD[Class::StreamedMips as usize].fetch_add(added_bytes, Ordering::Relaxed);
                     }
                     return true;
@@ -1706,6 +1840,9 @@ impl VirtualTex {
                     dropped_runs.push(sub.runs);
                 }
             }
+            if freed_bytes > 0 {
+                entry.held_bytes.fetch_sub(freed_bytes, Ordering::Relaxed);
+            }
             if pending_unmap {
                 HAS_LIVE_UNMAP.store(true, Ordering::Release);
                 TEX_UNMAP_PENDING.store(true, Ordering::Release);
@@ -1755,6 +1892,29 @@ impl VirtualTex {
         }
         true
     }
+
+    /// Returns `true` iff this entry is alive, its packed tail (if any) is mapped, and
+    /// every standard mip in `[first, num_standard_mips)` across all slices is mapped
+    /// with no unmap scheduled (safe for zero-read `mips::Store` checkout).
+    pub(crate) fn all_standard_held(&self, first: u32) -> bool {
+        let r = tex_registry();
+        let Some(entry) = r.entries.get(&self.id) else { return false };
+        if entry.dead || (self.has_packed && !entry.packed_mapped) {
+            return false;
+        }
+        for mip in first..self.num_standard_mips {
+            for slice in 0..self.array_size {
+                if !entry
+                    .standard
+                    .get(&(mip, slice))
+                    .is_some_and(|s| s.mapped && s.unmap_after_finished.is_none())
+                {
+                    return false;
+                }
+            }
+        }
+        true
+    }
 }
 
 impl Drop for VirtualTex {
@@ -1788,6 +1948,9 @@ impl Drop for VirtualTex {
                     dropped_runs.push(runs);
                 }
                 entry.packed_mapped = true;
+            }
+            if freed_bytes > 0 {
+                entry.held_bytes.fetch_sub(freed_bytes, Ordering::Relaxed);
             }
             if entry.standard.is_empty() && entry.packed.is_empty() {
                 BUFFERS[Class::StreamedMips as usize].fetch_sub(1, Ordering::Relaxed);
@@ -1932,19 +2095,24 @@ pub(crate) fn send_texture_unmaps(host: &crate::host::Host) {
                 continue;
             }
             let Some(entry) = entries.remove(&id) else { continue };
+            let mut entry_freed = 0u64;
             for (_, runs) in entry.packed {
                 for run in runs {
                     dead_reclaimed_tiles += u64::from(run.tile_count);
-                    freed_bytes += u64::from(run.tile_count) * TILE;
+                    entry_freed += u64::from(run.tile_count) * TILE;
                     dead_back.push(run.tiles);
                 }
             }
             for (_, sub_state) in entry.standard {
                 for run in sub_state.runs {
                     dead_reclaimed_tiles += u64::from(run.tile_count);
-                    freed_bytes += u64::from(run.tile_count) * TILE;
+                    entry_freed += u64::from(run.tile_count) * TILE;
                     dead_back.push(run.tiles);
                 }
+            }
+            if entry_freed > 0 {
+                entry.held_bytes.fetch_sub(entry_freed, Ordering::Relaxed);
+                freed_bytes += entry_freed;
             }
             BUFFERS[Class::StreamedMips as usize].fetch_sub(1, Ordering::Relaxed);
             dead_resources.push(entry.resource);
@@ -1969,6 +2137,7 @@ pub(crate) fn send_texture_unmaps(host: &crate::host::Host) {
                         }
                     }
                 }
+                let mut entry_freed = 0u64;
                 for (mip, slice) in ready_keys {
                     if let Some(sub_state) = entry.standard.remove(&(mip, slice)) {
                         let sub = entry.plan.subresource(mip, slice);
@@ -1984,10 +2153,14 @@ pub(crate) fn send_texture_unmaps(host: &crate::host::Host) {
                                 heap: None,
                             });
                             unmapped_tiles += u64::from(run.tile_count);
-                            freed_bytes += u64::from(run.tile_count) * TILE;
+                            entry_freed += u64::from(run.tile_count) * TILE;
                             live_back.push(run.tiles);
                         }
                     }
+                }
+                if entry_freed > 0 {
+                    entry.held_bytes.fetch_sub(entry_freed, Ordering::Relaxed);
+                    freed_bytes += entry_freed;
                 }
             }
         } else if has_live {
@@ -2094,6 +2267,7 @@ pub(crate) fn update_tex_ops(queue: &ID3D12CommandQueue, ops: &mut [TexOp]) {
             }
         }
         let n = coords.len() as u32;
+        TILE_MAP_CALLS.fetch_add(1, Ordering::Relaxed);
         // SAFETY: live queue, reserved texture, heap (when mapping), and matching slices of length `n`.
         unsafe {
             queue.UpdateTileMappings(
@@ -2629,6 +2803,100 @@ mod tests {
         desc.Flags = D3D12_RESOURCE_FLAG_NONE;
         desc.DepthOrArraySize = 6;
         assert!(is_virtual_mip_eligible(&desc, true, false, false, true, t3, true));
+    }
+
+    #[test]
+    fn virtual_mips_size_floor_skips_small_and_single_mip_textures() {
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        let t3 = D3D12_TILED_RESOURCES_TIER_3.0;
+        let mk = |w: u64, h: u32, mips: u16, array: u16, fmt| D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: w,
+            Height: h,
+            DepthOrArraySize: array,
+            MipLevels: mips,
+            Format: fmt,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Flags: D3D12_RESOURCE_FLAG_NONE,
+            ..Default::default()
+        };
+
+        assert_eq!(VIRTUAL_MIPS_MIN_TILES, 4);
+        assert_eq!(VIRTUAL_MIPS_MIN_BYTES, 256 << 10);
+
+        // Small textures (<256 KiB full mip chain) stay on 4 KiB-packed texheap (`SkippedSmall`).
+        let bc7_256 = mk(256, 256, 9, 1, DXGI_FORMAT_BC7_UNORM);
+        assert!(virtual_mip_chain_bytes(&bc7_256).unwrap() < VIRTUAL_MIPS_MIN_BYTES);
+        assert_eq!(
+            classify_virtual_mip_candidate(&bc7_256, true, false, false, true, t3, true),
+            VirtualCandidate::SkippedSmall
+        );
+        let bc1_512 = mk(512, 512, 10, 1, DXGI_FORMAT_BC1_UNORM);
+        assert!(virtual_mip_chain_bytes(&bc1_512).unwrap() < VIRTUAL_MIPS_MIN_BYTES);
+        assert_eq!(
+            classify_virtual_mip_candidate(&bc1_512, true, false, false, true, t3, true),
+            VirtualCandidate::SkippedSmall
+        );
+        let rgba_128 = mk(128, 128, 8, 1, DXGI_FORMAT_R8G8B8A8_UNORM);
+        assert_eq!(
+            classify_virtual_mip_candidate(&rgba_128, true, false, false, true, t3, true),
+            VirtualCandidate::SkippedSmall
+        );
+        // Single-mip texture (even 2048x2048) cannot stream mips -> `SkippedSmall`.
+        let single_mip = mk(2048, 2048, 1, 1, DXGI_FORMAT_BC7_UNORM);
+        assert_eq!(
+            classify_virtual_mip_candidate(&single_mip, true, false, false, true, t3, true),
+            VirtualCandidate::SkippedSmall
+        );
+        // Extreme MipLevels never panics on shift overflow.
+        let extreme_mips = mk(1024, 1024, 100, 1, DXGI_FORMAT_BC7_UNORM);
+        assert!(virtual_mip_chain_bytes(&extreme_mips).unwrap() >= VIRTUAL_MIPS_MIN_BYTES);
+
+        // Multi-mip textures >= 256 KiB are eligible.
+        for desc in [
+            mk(512, 512, 10, 1, DXGI_FORMAT_BC7_UNORM),
+            mk(1024, 1024, 11, 1, DXGI_FORMAT_BC1_UNORM),
+            mk(256, 256, 9, 1, DXGI_FORMAT_R8G8B8A8_UNORM),
+            mk(2048, 2048, 12, 1, DXGI_FORMAT_BC7_UNORM),
+        ] {
+            assert!(virtual_mip_chain_bytes(&desc).unwrap() >= VIRTUAL_MIPS_MIN_BYTES);
+            assert_eq!(
+                classify_virtual_mip_candidate(&desc, true, false, false, true, t3, true),
+                VirtualCandidate::Eligible
+            );
+        }
+
+        // Post-`GetResourceTiling` floor rejects packed-only or <4-tile plans (e.g. tiny-slice arrays).
+        let packed_only = TexTilePlan {
+            mip_levels: 8,
+            array_size: 20,
+            num_standard_mips: 0,
+            num_packed_mips: 8,
+            num_tiles_for_packed: 1,
+            standard: Vec::new(),
+        };
+        assert!(!virtual_mip_plan_large_enough(&packed_only, VIRTUAL_MIPS_MIN_TILES));
+        let three_tiles = TexTilePlan {
+            mip_levels: 8,
+            array_size: 1,
+            num_standard_mips: 2,
+            num_packed_mips: 6,
+            num_tiles_for_packed: 1,
+            standard: vec![
+                StandardMipTiling { width_in_tiles: 2, height_in_tiles: 1, tile_count: 2 },
+                StandardMipTiling { width_in_tiles: 1, height_in_tiles: 1, tile_count: 1 },
+            ],
+        };
+        assert!(!virtual_mip_plan_large_enough(&three_tiles, VIRTUAL_MIPS_MIN_TILES));
+        let four_tiles = TexTilePlan {
+            mip_levels: 8,
+            array_size: 1,
+            num_standard_mips: 1,
+            num_packed_mips: 7,
+            num_tiles_for_packed: 1,
+            standard: vec![StandardMipTiling { width_in_tiles: 2, height_in_tiles: 2, tile_count: 4 }],
+        };
+        assert!(virtual_mip_plan_large_enough(&four_tiles, VIRTUAL_MIPS_MIN_TILES));
     }
 
     #[test]
