@@ -3127,14 +3127,6 @@ impl Module {
                 cfg_cache.invalidate_values();
             }
             if !self.blocks.is_empty()
-                && !crate::emit::host_blackwell()
-                && cbv_remat::cbv_shifts_at_use_enabled()
-                && !cliff
-                && p.run(self, "shifts_at_use", Self::shifts_at_use)
-            {
-                cfg_cache.invalidate_values();
-            }
-            if !self.blocks.is_empty()
                 && crate::emit::w32_cbv_remat_enabled()
                 && !cliff
                 && p.run(self, "pass_w32_cbv_remat", Self::pass_w32_cbv_remat)

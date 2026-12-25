@@ -15,31 +15,6 @@ use super::*;
 static FLM3_SIMPLIFIED: AtomicU64 = AtomicU64::new(0);
 static FLM3_FMAD_FUSED: AtomicU64 = AtomicU64::new(0);
 
-#[cfg(test)]
-thread_local! {
-    static TEST_FLM3_RSQRT_FMAX: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
-}
-
-/// `LARP_FLM3_RSQRT_FMAX` (default ON; `0`/`off`/`false`/`no` disables dropping
-/// `select(c == 0.0, +0.0, c * rsqrt(fmax(dot, MIN_POSITIVE)))` when `!zero_sign`).
-fn flm3_rsqrt_fmax_enabled() -> bool {
-    #[cfg(test)]
-    if let Some(on) = TEST_FLM3_RSQRT_FMAX.get() {
-        return on;
-    }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        !matches!(
-            std::env::var("LARP_FLM3_RSQRT_FMAX")
-                .ok()
-                .as_deref()
-                .map(|v| v.trim().to_ascii_lowercase())
-                .as_deref(),
-            Some("0" | "off" | "false" | "no")
-        )
-    })
-}
-
 /// Stage 0 counters for strictly sound `LARP_FLM3`: `(flm3_simplified, flm3_fmad_fused)`.
 pub fn flm3_stage0_stats() -> (u64, u64) {
     (
@@ -264,7 +239,7 @@ impl Module {
                     {
                         continue;
                     }
-                    let Op::Select(cond, zero_v, mul_v) = m.insts[i as usize].op else {
+                    let Op::Select(_, zero_v, mul_v) = m.insts[i as usize].op else {
                         continue;
                     };
                     if !m.float_k(zero_v).is_some_and(|k| k.to_bits() == 0) {
@@ -293,11 +268,6 @@ impl Module {
                         (fa && fb)
                             || (fa && m.is_nonzero_float_g(a, 6, dom_guard))
                             || (fb && m.is_nonzero_float_g(b_op, 6, dom_guard))
-                            // `09-darner 1cbe1e10` (`LARP_FLM3_RSQRT_FMAX`, strictly `!zero_sign`
-                            // so `-0.0` sign under `SOUND_LEGACY_MULS` is never altered).
-                            || (flm3_rsqrt_fmax_enabled()
-                                && m.guarded_normalize_parts(cond, zero_v, mul_v, dom_guard)
-                                    .is_some_and(|(_, arg)| m.rsqrt_fmax_min_positive(arg, dom_guard)))
                     };
                     if safe {
                         repl[i as usize] = Some(mul_v);
@@ -1758,29 +1728,6 @@ impl Module {
         }
     }
 
-    /// True when `arg` is `fmax(dot, eps)` with a finite normal positive constant `eps`
-    /// (`>= f32::MIN_POSITIVE`) and `dot` cannot produce NaN/Inf.
-    fn rsqrt_fmax_min_positive(&self, arg: V, guard: Option<Guard>) -> bool {
-        let V::Inst(ai) = self.peel_guarded_float(arg, guard) else {
-            return false;
-        };
-        let Op::Call(f, args) = &self.insts[ai as usize].op else {
-            return false;
-        };
-        if !self.flm3_is_dx_op(*f)
-            || args.len() != 3
-            || !self.int_k(args[0]).is_some_and(|(_, c)| c == 35)
-        {
-            return false;
-        }
-        let check_pair = |dot: V, eps_v: V| -> bool {
-            self.float_k(eps_v)
-                .is_some_and(|k| k.is_normal() && k > 0.0)
-                && !self.may_produce_nonfinite_g(dot, 64, guard)
-        };
-        check_pair(args[1], args[2]) || check_pair(args[2], args[1])
-    }
-
     fn zero_guard_covers(&self, asked: V, target: V, guard: Option<Guard>) -> bool {
         let is_target_or_abs = |v: V| -> bool {
             let pv = self.peel_guarded_float(v, guard);
@@ -2701,72 +2648,5 @@ mod flm3_tests {
             "LARP_FLM3=1 must strip signed finite guard via exp_bounds"
         );
         assert!(after.0 > before.0, "FLM3_SIMPLIFIED must increment");
-    }
-
-    #[test]
-    fn rsqrt_fmax_min_positive_drops_zero_select_only_when_sound() {
-        let build = |taint_dot: bool| {
-            let mut s = crate::emit::shader::Shader::new(false);
-            let b = s.entry;
-            let ptr = s.m.global("in", s.t.f32, 3);
-            let [cx, cy] = std::array::from_fn(|_| s.m.load(b, ptr));
-            let cx2 = s.m.bin(b, Bin::Mul, cx, cx);
-            let cy_term = if taint_dot {
-                let d = s.m.bin(b, Bin::SDiv, cy, cx);
-                s.m.bin(b, Bin::Mul, d, d)
-            } else {
-                s.m.bin(b, Bin::Mul, cy, cy)
-            };
-            let dot = s.m.bin(b, Bin::Add, cx2, cy_term);
-            let eps = s.m.f32(f32::MIN_POSITIVE.to_bits());
-            let clamped = make_binary(&mut s.m, b, 35, dot, eps);
-            let r = make_unary(&mut s.m, b, 25, clamped);
-            let prod = s.m.bin(b, Bin::Mul, cx, r);
-            let zero = s.m.f32(0);
-            let c = s.m.cmp(b, pred::OEQ, cx, zero);
-            let g = s.m.select(b, c, zero, prod);
-            s.m.mark_legacy_mul_guard(g);
-            let (zero_i32, col) = (s.m.i32(0), s.m.i8(0));
-            s.op(
-                b,
-                "storeOutput.f32",
-                Attr::NoUnwind,
-                s.t.void,
-                5,
-                &[zero_i32, zero_i32, col, g],
-            );
-            s.m.terminate(b, Term::Ret);
-            let V::Inst(gid) = g else { unreachable!() };
-            (s.m, b, gid)
-        };
-
-        // Default ON + `!zero_sign` + finite dot: zero-select dropped.
-        let (mut m_ok, b_ok, gid_ok) = build(false);
-        let prev = TEST_FLM3_RSQRT_FMAX.replace(Some(true));
-        let (changed_ok, _) = m_ok.simplify_legacy_mul_guards(false);
-        TEST_FLM3_RSQRT_FMAX.set(prev);
-        assert!(changed_ok && !m_ok.blocks[b_ok].body.contains(&gid_ok));
-        assert_eq!(m_ok.verify(), Ok(()));
-
-        // Kill-switch `LARP_FLM3_RSQRT_FMAX=0`: guard kept.
-        let (mut m_off, b_off, gid_off) = build(false);
-        let prev = TEST_FLM3_RSQRT_FMAX.replace(Some(false));
-        let (changed_off, _) = m_off.simplify_legacy_mul_guards(false);
-        TEST_FLM3_RSQRT_FMAX.set(prev);
-        assert!(!changed_off && m_off.blocks[b_off].body.contains(&gid_off));
-
-        // `SOUND_LEGACY_MULS` (`zero_sign == true`): guard kept to preserve `-0.0` sign.
-        let (mut m_zs, b_zs, gid_zs) = build(false);
-        let prev = TEST_FLM3_RSQRT_FMAX.replace(Some(true));
-        let (changed_zs, _) = m_zs.simplify_legacy_mul_guards(true);
-        TEST_FLM3_RSQRT_FMAX.set(prev);
-        assert!(!changed_zs && m_zs.blocks[b_zs].body.contains(&gid_zs));
-
-        // Tainted non-finite dot (`SDiv`): guard kept.
-        let (mut m_taint, b_taint, gid_taint) = build(true);
-        let prev = TEST_FLM3_RSQRT_FMAX.replace(Some(true));
-        let (changed_taint, _) = m_taint.simplify_legacy_mul_guards(false);
-        TEST_FLM3_RSQRT_FMAX.set(prev);
-        assert!(!changed_taint && m_taint.blocks[b_taint].body.contains(&gid_taint));
     }
 }
