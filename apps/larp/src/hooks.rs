@@ -2503,15 +2503,31 @@ fn flush_relay_mode() -> FlushRelayMode {
     })
 }
 
+static ORIG_FLUSH_DRAW_STATE: AtomicUsize = AtomicUsize::new(0);
 static ORIG_FLUSH_DRAW_BINDINGS: AtomicUsize = AtomicUsize::new(0);
 static ORIG_FLUSH_COMPUTE_WIDE: AtomicUsize = AtomicUsize::new(0);
 static ORIG_FLUSH_COMPUTE_NARROW: AtomicUsize = AtomicUsize::new(0);
 static GRC_FLUSH_VERIFIED: AtomicU64 = AtomicU64::new(0);
 static GRC_FLUSH_MISMATCHES: AtomicU64 = AtomicU64::new(0);
+static GRC_FLUSH_NATIVE_CALLS: AtomicU64 = AtomicU64::new(0);
 static TABLE_FILL_VERIFIED: AtomicU64 = AtomicU64::new(0);
 static TABLE_FILL_MISMATCHES: AtomicU64 = AtomicU64::new(0);
+/// Optional native `CmdSink` callbacks `[draw_state, draw_bindings, compute_wide, compute_narrow]`
+/// registered once Wave FN2-4B `FN2-SHD.4` enables the SM 6.6 root signature. While `0`,
+/// `LARP_NATIVE_GRC_FLUSH=1` executes `HookMode::Replace` thunks that safely delegate to `orig`.
+static NATIVE_FLUSH_SINKS: [AtomicUsize; 4] = [const { AtomicUsize::new(0) }; 4];
 static FLUSH_RELAY_HANDLES: std::sync::OnceLock<Vec<larp_loader::AtomicRelayHook>> =
     std::sync::OnceLock::new();
+
+#[inline]
+fn flush_hook_mode(mode: FlushRelayMode) -> larp_loader::larp_titledb::HookMode {
+    use larp_loader::larp_titledb::HookMode;
+    match mode {
+        FlushRelayMode::Off => HookMode::Off,
+        FlushRelayMode::Verify => HookMode::VerifyShadow,
+        FlushRelayMode::Native => HookMode::Replace,
+    }
+}
 
 #[inline]
 fn maybe_log_grc_flush_verify(total: u64) {
@@ -2520,9 +2536,22 @@ fn maybe_log_grc_flush_verify(total: u64) {
             target: "larp::grc_flush",
             grc_flush_verified = GRC_FLUSH_VERIFIED.load(Ordering::Relaxed),
             grc_flush_mismatches = GRC_FLUSH_MISMATCHES.load(Ordering::Relaxed),
+            grc_flush_native_calls = GRC_FLUSH_NATIVE_CALLS.load(Ordering::Relaxed),
             table_fill_verified = TABLE_FILL_VERIFIED.load(Ordering::Relaxed),
             table_fill_mismatches = TABLE_FILL_MISMATCHES.load(Ordering::Relaxed),
             "grc_flush verify progress"
+        );
+    }
+}
+
+#[inline]
+fn record_native_flush_call() {
+    let calls = GRC_FLUSH_NATIVE_CALLS.fetch_add(1, Ordering::Relaxed) + 1;
+    if (calls & 0xFFFF) == 0 {
+        tracing::info!(
+            target: "larp::grc_flush",
+            grc_flush_native_calls = calls,
+            "grc_flush native relay progress"
         );
     }
 }
@@ -2577,6 +2606,82 @@ unsafe fn verify_table_fill_gfx_readonly(block: u64, layout: u64, table: u64) {
             }
         }
     }
+}
+
+extern "system" fn verify_draw_state_thunk(ctx: u64, dirty: u64) -> u64 {
+    let orig: extern "system" fn(u64, u64) -> u64 =
+        unsafe { std::mem::transmute(ORIG_FLUSH_DRAW_STATE.load(Ordering::Acquire)) };
+    if ctx == 0 {
+        return orig(ctx, dirty);
+    }
+    let c = ctx as *const u8;
+    // Verified retail 1.0.2.1 offsets (`FlushLayout::retail_1_0_2_1`):
+    // `given_pipeline = +0x12330`, `applied_pipeline = +0x123B0`.
+    let given_pipeline = unsafe { c.add(0x12330).cast::<u64>().read_unaligned() };
+    let ret = orig(ctx, dirty);
+    let ok = if given_pipeline != 0 {
+        let applied = unsafe { c.add(0x123B0).cast::<u64>().read_unaligned() };
+        applied == given_pipeline
+    } else {
+        true
+    };
+    let total = if ok {
+        GRC_FLUSH_VERIFIED.fetch_add(1, Ordering::Relaxed) + 1
+    } else {
+        GRC_FLUSH_MISMATCHES.fetch_add(1, Ordering::Relaxed);
+        larp_loader::record_verify_mismatch();
+        GRC_FLUSH_VERIFIED.load(Ordering::Relaxed)
+    };
+    maybe_log_grc_flush_verify(total);
+    ret
+}
+
+extern "system" fn native_draw_state_thunk(ctx: u64, dirty: u64) -> u64 {
+    record_native_flush_call();
+    let sink = NATIVE_FLUSH_SINKS[0].load(Ordering::Acquire);
+    if sink != 0 {
+        let f: extern "system" fn(u64, u64) -> u64 = unsafe { std::mem::transmute(sink) };
+        return f(ctx, dirty);
+    }
+    let orig: extern "system" fn(u64, u64) -> u64 =
+        unsafe { std::mem::transmute(ORIG_FLUSH_DRAW_STATE.load(Ordering::Acquire)) };
+    orig(ctx, dirty)
+}
+
+extern "system" fn native_draw_bindings_thunk(ctx: u64, dirty: u64) -> u64 {
+    record_native_flush_call();
+    let sink = NATIVE_FLUSH_SINKS[1].load(Ordering::Acquire);
+    if sink != 0 {
+        let f: extern "system" fn(u64, u64) -> u64 = unsafe { std::mem::transmute(sink) };
+        return f(ctx, dirty);
+    }
+    let orig: extern "system" fn(u64, u64) -> u64 =
+        unsafe { std::mem::transmute(ORIG_FLUSH_DRAW_BINDINGS.load(Ordering::Acquire)) };
+    orig(ctx, dirty)
+}
+
+extern "system" fn native_compute_wide_thunk(ctx: u64) -> u64 {
+    record_native_flush_call();
+    let sink = NATIVE_FLUSH_SINKS[2].load(Ordering::Acquire);
+    if sink != 0 {
+        let f: extern "system" fn(u64) -> u64 = unsafe { std::mem::transmute(sink) };
+        return f(ctx);
+    }
+    let orig: extern "system" fn(u64) -> u64 =
+        unsafe { std::mem::transmute(ORIG_FLUSH_COMPUTE_WIDE.load(Ordering::Acquire)) };
+    orig(ctx)
+}
+
+extern "system" fn native_compute_narrow_thunk(ctx: u64) -> u64 {
+    record_native_flush_call();
+    let sink = NATIVE_FLUSH_SINKS[3].load(Ordering::Acquire);
+    if sink != 0 {
+        let f: extern "system" fn(u64) -> u64 = unsafe { std::mem::transmute(sink) };
+        return f(ctx);
+    }
+    let orig: extern "system" fn(u64) -> u64 =
+        unsafe { std::mem::transmute(ORIG_FLUSH_COMPUTE_NARROW.load(Ordering::Acquire)) };
+    orig(ctx)
 }
 
 extern "system" fn verify_draw_bindings_thunk(ctx: u64, dirty: u64) -> u64 {
@@ -2729,7 +2834,7 @@ pub fn install_grc_flush_relays(blake3_hex: &str, base: usize, image_size: usize
     if mode == FlushRelayMode::Off {
         return 0;
     }
-    use larp_loader::larp_titledb::{HookMode, SymbolId, TitleDb};
+    use larp_loader::larp_titledb::{SymbolId, TitleDb};
     let db = TitleDb::retail_1_0_2_1();
     if !db.build().matches_hex(blake3_hex) {
         return 0;
@@ -2739,30 +2844,34 @@ pub fn install_grc_flush_relays(blake3_hex: &str, base: usize, image_size: usize
         return 0;
     };
     let mut installed = Vec::new();
-    let specs: [(SymbolId, usize, &AtomicUsize); 4] = [
-        (SymbolId::GrcFlushDrawState, 0, &ORIG_FLUSH_DRAW_BINDINGS),
+    let specs: [(SymbolId, usize, usize, &AtomicUsize); 4] = [
+        (
+            SymbolId::GrcFlushDrawState,
+            native_draw_state_thunk as *const () as usize,
+            verify_draw_state_thunk as *const () as usize,
+            &ORIG_FLUSH_DRAW_STATE,
+        ),
         (
             SymbolId::GrcFlushDrawBindings,
+            native_draw_bindings_thunk as *const () as usize,
             verify_draw_bindings_thunk as *const () as usize,
             &ORIG_FLUSH_DRAW_BINDINGS,
         ),
         (
             SymbolId::GrcFlushComputeWide,
+            native_compute_wide_thunk as *const () as usize,
             verify_compute_wide_thunk as *const () as usize,
             &ORIG_FLUSH_COMPUTE_WIDE,
         ),
         (
             SymbolId::GrcFlushComputeNarrow,
+            native_compute_narrow_thunk as *const () as usize,
             verify_compute_narrow_thunk as *const () as usize,
             &ORIG_FLUSH_COMPUTE_NARROW,
         ),
     ];
-    let hook_mode = match mode {
-        FlushRelayMode::Verify => HookMode::VerifyShadow,
-        FlushRelayMode::Native => HookMode::Off, // passes through until FN2-1/2 CmdSink bridge registers
-        FlushRelayMode::Off => HookMode::Off,
-    };
-    for (id, verify_fn, orig_slot) in specs {
+    let hook_mode = flush_hook_mode(mode);
+    for (id, native_fn, verify_fn, orig_slot) in specs {
         let Some(entry) = db.get(id) else {
             continue;
         };
@@ -2778,20 +2887,21 @@ pub fn install_grc_flush_relays(blake3_hex: &str, base: usize, image_size: usize
             tracing::warn!(symbol = entry.name, %err, "grc_flush: prologue mismatch, skipped");
             continue;
         }
-        if verify_fn == 0 {
+        if verify_fn == 0 || native_fn == 0 {
             continue;
         }
         let target = base + entry.rva as usize;
         // SAFETY: prologue verified against retail 1.0.2.1 TitleDb before patching.
-        match unsafe { zone.install_with_verify(target, 0, 0, verify_fn, hook_mode) } {
+        match unsafe { zone.install_with_verify(target, 0, native_fn, verify_fn, hook_mode) } {
             Ok(relay) => {
-                if mode == FlushRelayMode::Verify {
+                if matches!(mode, FlushRelayMode::Verify | FlushRelayMode::Native) {
                     orig_slot.store(relay.original(), Ordering::Release);
                 }
                 tracing::info!(
                     target: "larp::grc_flush",
                     symbol = entry.name,
                     ?mode,
+                    ?hook_mode,
                     "grc_flush: AtomicRelayHook installed"
                 );
                 installed.push(relay);
@@ -2858,7 +2968,7 @@ pub fn descriptor_tables(blake3_hex: &str, base: usize) {
                     0,
                     hook,
                     hook,
-                    larp_loader::larp_titledb::HookMode::VerifyShadow,
+                    flush_hook_mode(mode),
                 )
             } {
                 Ok(relay) => {
@@ -2886,6 +2996,30 @@ pub fn descriptor_tables(blake3_hex: &str, base: usize) {
             Ok(()) => tracing::debug!("hook: {name} at title+{:#x} (descriptor tables)", f.rva),
             Err(e) => tracing::error!("hook: {name} at title+{:#x} not placed: {e}; {WITHOUT}", f.rva),
         }
+    }
+}
+
+#[cfg(test)]
+mod grc_flush_step_b_tests {
+    use super::*;
+
+    #[test]
+    fn flush_hook_mode_maps_native_to_replace_and_verify_to_shadow() {
+        use larp_loader::larp_titledb::HookMode;
+        assert_eq!(flush_hook_mode(FlushRelayMode::Off), HookMode::Off);
+        assert_eq!(flush_hook_mode(FlushRelayMode::Verify), HookMode::VerifyShadow);
+        assert_eq!(flush_hook_mode(FlushRelayMode::Native), HookMode::Replace);
+
+        extern "system" fn mock_orig(_ctx: u64, dirty: u64) -> u64 {
+            dirty + 7
+        }
+        ORIG_FLUSH_DRAW_STATE.store(mock_orig as *const () as usize, Ordering::Release);
+        NATIVE_FLUSH_SINKS[0].store(0, Ordering::Release);
+        assert_eq!(native_draw_state_thunk(0, 10), 17);
+
+        let mut ctx = vec![0u8; 0x12400];
+        let ptr = ctx.as_mut_ptr() as u64;
+        assert_eq!(verify_draw_state_thunk(ptr, 5), 12);
     }
 }
 
