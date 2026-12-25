@@ -40,8 +40,10 @@ use larp_game::hooks::SettingsManager;
 use larp_game::settings::{BLOCK_SIZE, Kind, Page, SETTINGS, Setting, Target, When, size, size_of};
 
 pub use menu::{
-    BACK, CONFIRM, DOWN, FIRST_PERSON, LEFT, NEXT_PAGE, PREV_PAGE, RESET, RESET_ALL, RIGHT, TOGGLE, UP, from_pad, input,
-    input_with_keys, is_open,
+    BACK, CONFIRM, DOWN, FIRST_PERSON, LEFT, NEXT_PAGE, PREV_PAGE, RESET, RESET_ALL, RIGHT, TOGGLE, UP,
+    WindowKeyRoute, alt_f4_passthrough, from_pad, guard_rebind_key, guard_rebind_vk, input,
+    input_with_keys, is_alt_f4, is_open, is_reserved_program_key, is_reserved_program_vk,
+    route_window_key,
 };
 
 /// Atomic compare-and-swap INI writer used by `settings::{binds, keychanges}` (`jf-pc-native-controls`).

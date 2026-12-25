@@ -27,6 +27,7 @@ mod native_pool;
 mod native_rev;
 mod native_steer;
 mod nitrous;
+pub mod pause_ui;
 mod phone_overlay;
 mod photo;
 mod presets;
@@ -70,6 +71,9 @@ pub fn install(blake3_hex: &str, base: usize) {
         prompt_rebind::install(base);
         item_use::install(base);
         photo::install(base);
+        // Opt-in pause-menu tab click (`LARP_MENU_TABS=1`) & see-through (`LARP_MENU_SEE_THROUGH=1`).
+        // SAFETY: `blake3_hex` matched `mouselook::BUILD` above and title threads are not running yet.
+        unsafe { pause_ui::install(base) };
         tracing::info!(
             installed = larp_hle::native::enabled(),
             dir = %dir.display(),

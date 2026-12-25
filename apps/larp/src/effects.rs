@@ -1,7 +1,10 @@
 //! Two of ZiZc3's VI-Patch effects (github.com/ZiZc3/VI-Patch), as Darner/GIMZZY
 //! port them (`darner-loader`'s `vi_patch`, GPL-3.0): no vignette when aiming or
-//! moving fast (`LARP_NO_AIM_VIGNETTE=1`) and no lens flare (`LARP_NO_LENS_FLARE=1`).
-//! Each is off without its switch, and each compares the title's bytes first:
+//! moving fast (`LARP_NO_AIM_VIGNETTE=1`) and no lens flare (`LARP_NO_LENS_FLARE=1`),
+//! plus zero-recompile live engine post-FX hooks adapted from `121-cointosser`
+//! (`Hustler v2.1`, `crates/hustler-pc/src/engine/effects.rs`, GPL-3.0-or-later):
+//! darker edges (`+0x25F_2A60`), vignette (`+0x67_E110`), heat haze (`+0xAA_1290`),
+//! and Depth of Field (`+0x9E2_4E70`). Each compares the title's bytes first so
 //! another build of the title is left alone. Zero shader-cache invalidation.
 //!
 //! What the title does (game_scarlett_master.exe 1.0.2.1, image offsets): +0x496970 applies
@@ -14,6 +17,7 @@
 //! `PhotoMode_LensFlaresMin` (`postfx_lens_flares_intensity` 0) at full strength, every frame.
 
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 /// `cmp byte [rip+...], 1 ; jne +27h`: `SPOTMETER_aiming`'s block.
 const AIM: (usize, &[u8]) = (0x49_6aaf, &[0x80, 0x3d, 0xf6, 0x0f, 0x70, 0x07, 0x01, 0x75, 0x27]);
@@ -60,6 +64,263 @@ pub fn install(base: usize, size: usize) {
         tracing::info!("title patch: {msg}");
         println!("title patch    {msg}");
     }
+    if live_fx_enabled() {
+        let msg = install_live(base, size);
+        tracing::info!("live effects: {msg}");
+        println!("live effects   {msg}");
+    }
+}
+
+/// Live engine post-FX toggles (`FN2-INP.3`, zero shader recompile).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LiveEffect {
+    Vignette,
+    DarkEdges,
+    HeatHaze,
+    DepthOfField,
+}
+
+impl LiveEffect {
+    const fn index(self) -> usize {
+        match self {
+            LiveEffect::Vignette => CORNERS,
+            LiveEffect::DarkEdges => EDGES,
+            LiveEffect::HeatHaze => HAZE,
+            LiveEffect::DepthOfField => FOCUS,
+        }
+    }
+}
+
+/// Stage-0 counter snapshot for zero-recompile live engine post-FX skips.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EffectsLiveSnapshot {
+    pub hooks_installed: u64,
+    pub effects_live_skips: u64,
+    pub vignette_skips: u64,
+    pub dark_edges_skips: u64,
+    pub heat_haze_skips: u64,
+    pub dof_skips: u64,
+}
+
+const CORNERS: usize = 0;
+const EDGES: usize = 1;
+const HAZE: usize = 2;
+const FOCUS: usize = 3;
+
+static WITHOUT: [AtomicBool; 4] = [const { AtomicBool::new(false) }; 4];
+static SKIP_COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static LIVE_HOOKS_INSTALLED: AtomicU64 = AtomicU64::new(0);
+static LIVE_BASE: AtomicUsize = AtomicUsize::new(0);
+static ORIG_EDGES: AtomicUsize = AtomicUsize::new(0);
+static ORIG_CORNERS: AtomicUsize = AtomicUsize::new(0);
+static ORIG_HAZE: AtomicUsize = AtomicUsize::new(0);
+
+/// Returns whether the live post-FX hook family is enabled (`LARP_LIVE_FX=0` kill-switch).
+fn live_fx_enabled() -> bool {
+    !std::env::var("LARP_LIVE_FX").is_ok_and(|v| {
+        matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+    })
+}
+
+/// Enables or disables a screen effect live; takes effect from the next frame with zero recompile.
+#[allow(dead_code)]
+pub fn set_enabled(effect: LiveEffect, enabled: bool) {
+    WITHOUT[effect.index()].store(!enabled, Ordering::Relaxed);
+}
+
+/// Whether `effect` is currently enabled.
+#[allow(dead_code)]
+pub fn is_enabled(effect: LiveEffect) -> bool {
+    !WITHOUT[effect.index()].load(Ordering::Relaxed)
+}
+
+fn left_out(effect: usize) -> bool {
+    WITHOUT[effect].load(Ordering::Relaxed)
+}
+
+fn note_skip(effect: usize) {
+    SKIP_COUNTS[effect].fetch_add(1, Ordering::Relaxed);
+}
+
+/// Returns Stage-0 skip counters for live engine post-FX hooks.
+#[allow(dead_code)]
+pub fn live_snapshot() -> EffectsLiveSnapshot {
+    let vignette_skips = SKIP_COUNTS[CORNERS].load(Ordering::Relaxed);
+    let dark_edges_skips = SKIP_COUNTS[EDGES].load(Ordering::Relaxed);
+    let heat_haze_skips = SKIP_COUNTS[HAZE].load(Ordering::Relaxed);
+    let dof_skips = SKIP_COUNTS[FOCUS].load(Ordering::Relaxed);
+    EffectsLiveSnapshot {
+        hooks_installed: LIVE_HOOKS_INSTALLED.load(Ordering::Relaxed),
+        effects_live_skips: vignette_skips + dark_edges_skips + heat_haze_skips + dof_skips,
+        vignette_skips,
+        dark_edges_skips,
+        heat_haze_skips,
+        dof_skips,
+    }
+}
+
+/// Emits the Stage-0 `effects_live:` summary line.
+#[allow(dead_code)]
+pub fn log_live_summary() {
+    let s = live_snapshot();
+    tracing::info!(
+        hooks_installed = s.hooks_installed,
+        effects_live_skips = s.effects_live_skips,
+        vignette_skips = s.vignette_skips,
+        dark_edges_skips = s.dark_edges_skips,
+        heat_haze_skips = s.heat_haze_skips,
+        dof_skips = s.dof_skips,
+        "effects_live: hooks_installed={} effects_live_skips={} vignette={} dark_edges={} heat_haze={} dof={}",
+        s.hooks_installed,
+        s.effects_live_skips,
+        s.vignette_skips,
+        s.dark_edges_skips,
+        s.heat_haze_skips,
+        s.dof_skips,
+    );
+}
+
+/// Dark edges (`+0x25F_2A60`): 6 RGB multipliers + 6 additive terms.
+const EDGES_RVA: usize = 0x25F_2A60;
+const EDGES_ENTRY: [u8; 7] = [0x48, 0x81, 0xEC, 0xD8, 0, 0, 0];
+type Edges = [f32; 40];
+const EDGE_COLOURS: [usize; 6] = [0, 4, 8, 17, 21, 25];
+const EDGE_MORE: [usize; 6] = [14, 15, 16, 31, 32, 33];
+
+/// Vignette / darker corners (`+0x67_E110`): always-on corner entry at `+0x765_9A80`.
+const CORNERS_RVA: usize = 0x67_E110;
+const CORNERS_ENTRY: [u8; 10] = [0x56, 0x57, 0x53, 0x48, 0x81, 0xEC, 0xA0, 0, 0, 0];
+type Corners = [f32; 16];
+const CORNERS_HOW_MUCH: usize = 7;
+const CORNERS_ALWAYS_RVA: usize = 0x765_9A80;
+
+/// Heat haze / shimmering air (`+0xAA_1290`): returns `0` to skip the entire pass live.
+const HAZE_RVA: usize = 0xAA_1290;
+const HAZE_ENTRY: [u8; 5] = [0x56, 0x48, 0x83, 0xEC, 0x20];
+
+/// Depth of Field runtime object pointer (`+0x9E2_4E70`).
+const FOCUS_OBJECT_RVA: usize = 0x9E2_4E70;
+const FOCUS_WAY: usize = 0x1B8;
+const FOCUS_MADE_FOR: usize = 0xA4;
+
+extern "system" fn edges_hook(settings: usize, out: *mut Edges) {
+    // SAFETY: trampoline to the original engine function with its own arguments.
+    let out = unsafe {
+        let engine: extern "system" fn(usize, *mut Edges) =
+            std::mem::transmute(ORIG_EDGES.load(Ordering::Acquire));
+        engine(settings, out);
+        &mut *out
+    };
+    if left_out(EDGES) {
+        EDGE_COLOURS.iter().for_each(|&c| out[c..c + 3].fill(1.0));
+        EDGE_MORE.iter().for_each(|&m| out[m] = 0.0);
+        note_skip(EDGES);
+    }
+}
+
+extern "system" fn corners_hook(which: usize, out: *mut Corners, settings: usize) {
+    // SAFETY: trampoline to the original engine function with its own arguments.
+    unsafe {
+        let engine: extern "system" fn(usize, *mut Corners, usize) =
+            std::mem::transmute(ORIG_CORNERS.load(Ordering::Acquire));
+        engine(which, out, settings);
+        if left_out(CORNERS) && which == LIVE_BASE.load(Ordering::Relaxed) + CORNERS_ALWAYS_RVA {
+            (*out)[CORNERS_HOW_MUCH] = 0.0;
+            note_skip(CORNERS);
+        }
+    }
+}
+
+extern "system" fn haze_hook(settings: usize) -> u8 {
+    // SAFETY: engine's DoF object slot inside the mapped image, updated before RAGE reads it.
+    unsafe { update_focus(LIVE_BASE.load(Ordering::Relaxed) + FOCUS_OBJECT_RVA) };
+    if left_out(HAZE) {
+        note_skip(HAZE);
+        return 0;
+    }
+    // SAFETY: trampoline to the original engine function with its own argument.
+    unsafe {
+        let engine: extern "system" fn(usize) -> u8 =
+            std::mem::transmute(ORIG_HAZE.load(Ordering::Acquire));
+        engine(settings)
+    }
+}
+
+/// # Safety
+/// `kept` points to the engine's DoF object pointer slot (0 when uninitialized).
+unsafe fn update_focus(kept: usize) {
+    // SAFETY: by contract.
+    unsafe {
+        let object = (kept as *const usize).read();
+        if object == 0 {
+            return;
+        }
+        let way = (object + FOCUS_WAY) as *mut u32;
+        let disabled = left_out(FOCUS);
+        let wanted = if disabled {
+            0
+        } else {
+            ((object + FOCUS_MADE_FOR) as *const u32).read()
+        };
+        if way.read() != wanted {
+            way.write(wanted);
+        }
+        if disabled {
+            note_skip(FOCUS);
+        }
+    }
+}
+
+fn env_disabled(name: &str) -> bool {
+    std::env::var(name).is_ok_and(|v| {
+        matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+    })
+}
+
+fn install_live(base: usize, size: usize) -> String {
+    if asked("LARP_NO_VIGNETTE") {
+        set_enabled(LiveEffect::Vignette, false);
+    }
+    if asked("LARP_NO_DARK_EDGES") {
+        set_enabled(LiveEffect::DarkEdges, false);
+    }
+    if asked("LARP_NO_DOF") {
+        set_enabled(LiveEffect::DepthOfField, false);
+    }
+    if env_disabled("LARP_HEAT_HAZE") {
+        set_enabled(LiveEffect::HeatHaze, false);
+    }
+    if FOCUS_OBJECT_RVA.checked_add(8).is_none_or(|end| end > size)
+        || !matches(base, size, EDGES_RVA, &EDGES_ENTRY)
+        || !matches(base, size, CORNERS_RVA, &CORNERS_ENTRY)
+        || !matches(base, size, HAZE_RVA, &HAZE_ENTRY)
+    {
+        return "left out: the title's live-fx bytes are not the ones expected (another build?)".into();
+    }
+    LIVE_BASE.store(base, Ordering::Relaxed);
+    let mut installed = 0u64;
+    let specs: [(usize, &[u8], usize, &AtomicUsize, &str); 3] = [
+        (EDGES_RVA, &EDGES_ENTRY, edges_hook as *const () as usize, &ORIG_EDGES, "dark edges"),
+        (CORNERS_RVA, &CORNERS_ENTRY, corners_hook as *const () as usize, &ORIG_CORNERS, "vignette"),
+        (HAZE_RVA, &HAZE_ENTRY, haze_hook as *const () as usize, &ORIG_HAZE, "heat haze/dof"),
+    ];
+    for (rva, entry, hook, orig, name) in specs {
+        // SAFETY: exact prologue verified above, whole instructions, zero RIP-relative ops.
+        match unsafe { larp_loader::detour(base + rva, entry, &[], hook, orig) } {
+            Ok(()) => installed += 1,
+            Err(e) => {
+                tracing::warn!(effect = name, rva = format_args!("{rva:#x}"), error = %e, "live effects: hook failed");
+            }
+        }
+    }
+    LIVE_HOOKS_INSTALLED.store(installed, Ordering::Relaxed);
+    format!(
+        "installed {installed}/3 zero-recompile hooks (vignette={} dark_edges={} heat_haze={} dof={})",
+        is_enabled(LiveEffect::Vignette),
+        is_enabled(LiveEffect::DarkEdges),
+        is_enabled(LiveEffect::HeatHaze),
+        is_enabled(LiveEffect::DepthOfField),
+    )
 }
 
 fn aim_vignette(base: usize, size: usize) -> String {
@@ -140,5 +401,72 @@ mod tests {
         assert!(!matches(base, 16, AIM.0, AIM.1));
         assert!(aim_vignette(base, image.len()).contains("left out"));
         assert!(lens_flare(base, image.len()).contains("left out"));
+        assert!(install_live(base, image.len()).contains("left out"));
+        assert_eq!(LIVE_HOOKS_INSTALLED.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn live_fx_edges_corners_haze_and_dof_skip_and_restore() {
+        static GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        for c in &SKIP_COUNTS {
+            c.store(0, Ordering::Relaxed);
+        }
+        extern "system" fn orig_edges(settings: usize, out: *mut Edges) {
+            unsafe { *out = std::array::from_fn(|i| (settings + i) as f32) };
+        }
+        extern "system" fn orig_corners(_: usize, out: *mut Corners, settings: usize) {
+            unsafe { *out = [settings as f32; 16] };
+        }
+        extern "system" fn orig_haze(_settings: usize) -> u8 {
+            1
+        }
+        ORIG_EDGES.store(orig_edges as *const () as usize, Ordering::Release);
+        ORIG_CORNERS.store(orig_corners as *const () as usize, Ordering::Release);
+        ORIG_HAZE.store(orig_haze as *const () as usize, Ordering::Release);
+        LIVE_BASE.store(0, Ordering::Relaxed);
+
+        let mut buf = [0.0f32; 40];
+        set_enabled(LiveEffect::DarkEdges, false);
+        edges_hook(10, &mut buf);
+        for (c, m) in EDGE_COLOURS.into_iter().zip(EDGE_MORE) {
+            assert_eq!((&buf[c..c + 3], buf[m]), (&[1.0; 3][..], 0.0));
+        }
+        set_enabled(LiveEffect::DarkEdges, true);
+        edges_hook(10, &mut buf);
+        assert_eq!(buf, std::array::from_fn(|i| (10 + i) as f32));
+
+        let mut cbuf = [0.0f32; 16];
+        set_enabled(LiveEffect::Vignette, false);
+        corners_hook(CORNERS_ALWAYS_RVA, &mut cbuf, 5);
+        assert_eq!(cbuf[CORNERS_HOW_MUCH], 0.0);
+        corners_hook(CORNERS_ALWAYS_RVA + 0x110, &mut cbuf, 5);
+        assert_eq!(cbuf[CORNERS_HOW_MUCH], 5.0);
+        set_enabled(LiveEffect::Vignette, true);
+
+        let mut obj = vec![0u32; 0x200 / 4];
+        obj[FOCUS_WAY / 4] = 4;
+        obj[FOCUS_MADE_FOR / 4] = 4;
+        let ptr = obj.as_mut_ptr() as usize;
+        set_enabled(LiveEffect::DepthOfField, false);
+        unsafe { update_focus(&raw const ptr as usize) };
+        assert_eq!(obj[FOCUS_WAY / 4], 0);
+        set_enabled(LiveEffect::DepthOfField, true);
+        unsafe { update_focus(&raw const ptr as usize) };
+        assert_eq!(obj[FOCUS_WAY / 4], 4);
+        let null_ptr = 0usize;
+        unsafe { update_focus(&raw const null_ptr as usize) };
+
+        set_enabled(LiveEffect::HeatHaze, false);
+        assert_eq!(haze_hook(0), 0);
+        set_enabled(LiveEffect::HeatHaze, true);
+        assert_eq!(haze_hook(0), 1);
+
+        let snap = live_snapshot();
+        assert_eq!(snap.dark_edges_skips, 1);
+        assert_eq!(snap.vignette_skips, 1);
+        assert_eq!(snap.dof_skips, 1);
+        assert_eq!(snap.heat_haze_skips, 1);
+        assert_eq!(snap.effects_live_skips, 4);
     }
 }

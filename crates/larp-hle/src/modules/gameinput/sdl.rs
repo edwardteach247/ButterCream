@@ -335,6 +335,8 @@ struct Shared {
     pad_kind: AtomicU8,
     /// Native PlayStation / Switch HID pad IDs filling empty SDL slots (`u64::MAX` = none).
     ps_slot_ids: [AtomicU64; PADS],
+    /// Most-recently-active PlayStation HID pad ID for slot-0 rumble routing.
+    last_active_ps_hid: AtomicU64,
 }
 
 /// The source: SDL's pads plus native PlayStation & Switch HID pads filling empty slots.
@@ -342,6 +344,113 @@ pub(super) struct Sdl {
     shared: Arc<Shared>,
     packets: Packets,
     ps_cache: Vec<(u64, PadState)>,
+}
+
+/// Merges two PlayStation HID pad states so an idle DualSense charging on USB
+/// never monopolizes player-1 slot 0 when a second pad is actively used
+/// (`FN2-INP.3`, adapted from `121-cointosser` `frame.rs:143-145` & `joined.rs`).
+pub(super) fn merge_ps_state(a: PadState, b: PadState) -> PadState {
+    let pick_axis = |x: f32, y: f32| if y.abs() > x.abs() { y } else { x };
+    PadState {
+        buttons: a.buttons | b.buttons,
+        left_trigger: a.left_trigger.max(b.left_trigger),
+        right_trigger: a.right_trigger.max(b.right_trigger),
+        left_x: pick_axis(a.left_x, b.left_x),
+        left_y: pick_axis(a.left_y, b.left_y),
+        right_x: pick_axis(a.right_x, b.right_x),
+        right_y: pick_axis(a.right_y, b.right_y),
+    }
+}
+
+/// Resolves the HID pad for an empty host slot (`empty_before`).
+/// When multiple PlayStation HID pads are connected, ORs their states onto
+/// player-1 slot 0 and routes rumble to `last_active` (switching to whichever
+/// pad is actively pressed without oscillating when both move). Switch HID pads
+/// fill subsequent slots without duplicating idle PlayStation pads.
+pub(super) fn select_ps_hid_slot(
+    cache: &[(u64, PadState)],
+    empty_before: usize,
+    last_active: &AtomicU64,
+) -> Option<(u64, PadState)> {
+    let mut ps_count = 0usize;
+    let mut first_ps: Option<(u64, PadState)> = None;
+    let mut merged = PadState::default();
+    let mut prev_active_present = false;
+    let mut prev_active_pressed = false;
+    let mut first_pressed_id: Option<u64> = None;
+    let prev_active = last_active.load(Ordering::Relaxed);
+    for &(id, pad) in cache
+        .iter()
+        .filter(|(id, _)| *id != u64::MAX && *id < super::switch::ID_BASE)
+    {
+        if ps_count == 0 {
+            first_ps = Some((id, pad));
+            merged = pad;
+        } else {
+            merged = merge_ps_state(merged, pad);
+        }
+        ps_count += 1;
+        let pressed = pad.pressed();
+        if id == prev_active {
+            prev_active_present = true;
+            prev_active_pressed = pressed;
+        }
+        if pressed && first_pressed_id.is_none() {
+            first_pressed_id = Some(id);
+        }
+    }
+    if ps_count > 0 {
+        if empty_before == 0 {
+            let target_id = if prev_active_pressed {
+                prev_active
+            } else if let Some(active_id) = first_pressed_id {
+                if prev_active != active_id {
+                    last_active.store(active_id, Ordering::Relaxed);
+                    if prev_active != u64::MAX && prev_active_present {
+                        super::note_ps_rumble_handoff();
+                    }
+                }
+                active_id
+            } else if prev_active_present {
+                prev_active
+            } else {
+                let id = first_ps.map_or(u64::MAX, |(id, _)| id);
+                last_active.store(id, Ordering::Relaxed);
+                id
+            };
+            if ps_count > 1 && merged.pressed() {
+                super::note_ps_multi_merge();
+            }
+            return Some((target_id, merged));
+        }
+        return cache
+            .iter()
+            .copied()
+            .filter(|(id, _)| *id >= super::switch::ID_BASE && *id != u64::MAX)
+            .nth(empty_before - 1);
+    }
+    cache.get(empty_before).copied()
+}
+
+/// Suppresses any button already held in a controller's very first report until
+/// released once (`W20E-1`, adapted from `09-darner` `generic.rs:273-290`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct StuckButtons {
+    initialized: bool,
+    held_from_first: u32,
+}
+
+impl StuckButtons {
+    /// Returns `(visible_buttons, suppressed_on_first_report)`.
+    fn filter(&mut self, buttons: u32) -> (u32, bool) {
+        if !self.initialized {
+            self.initialized = true;
+            self.held_from_first = buttons;
+            return (0, buttons != 0);
+        }
+        self.held_from_first &= buttons;
+        (buttons & !self.held_from_first, false)
+    }
 }
 
 /// Replaces the PlayStation HID route stored for `slot`. When a PlayStation
@@ -416,7 +525,9 @@ impl Source for Sdl {
             return Some(pad.state);
         }
         let empty_before = (0..slot).filter(|&i| pads[i].is_none()).count();
-        if let Some(&(hid_id, hid_pad)) = self.ps_cache.get(empty_before) {
+        if let Some((hid_id, hid_pad)) =
+            select_ps_hid_slot(&self.ps_cache, empty_before, &self.shared.last_active_ps_hid)
+        {
             if swap_ps_slot_route(&self.shared.ps_slot_ids[slot], hid_id, |hid| {
                 super::playstation::rumble(hid, 0, 0);
             }) {
@@ -476,6 +587,7 @@ pub(super) fn start() -> Result<Box<dyn Source>, String> {
         rumble: Mutex::new([None; PADS]),
         pad_kind: AtomicU8::new(ConnectedPad::None as u8),
         ps_slot_ids: [const { AtomicU64::new(u64::MAX) }; PADS],
+        last_active_ps_hid: AtomicU64::new(u64::MAX),
     });
     // Unbuffered: a thread that starts after the wait gave up finds no one
     // to tell, and stops SDL.
@@ -565,6 +677,8 @@ struct Pad {
     gamepad: Gamepad,
     name: String,
     raw: Raw,
+    /// Suppresses buttons already held on the controller's first report (`W20E-1`).
+    stuck_buttons: StuckButtons,
     /// Main motor speeds being held, and when they were last sent.
     rumble: Option<((u16, u16), Instant)>,
     /// Independent resend state for Xbox impulse triggers.
@@ -903,12 +1017,24 @@ impl Thread<'_> {
                 "host pads: connected: {name}"
             );
             let parity = self.dualsense_parity(gamepad);
-            let raw = Raw::read(&self.api, gamepad, parity.is_some());
+            let mut raw = Raw::read(&self.api, gamepad, parity.is_some());
+            let mut stuck_buttons = StuckButtons::default();
+            let (filtered, suppressed) = stuck_buttons.filter(raw.buttons);
+            if suppressed {
+                super::note_stuck_buttons_suppressed();
+                tracing::warn!(
+                    slot,
+                    held_mask = format_args!("{:#010x}", raw.buttons),
+                    "host pads: button held in first report for {name}; suppressed until released once"
+                );
+            }
+            raw.buttons = filtered;
             self.pads[slot] = Some(Pad {
                 id,
                 gamepad,
                 name,
                 raw,
+                stuck_buttons,
                 rumble: None,
                 trigger_rumble_held: None,
                 trigger_rumble,
@@ -945,7 +1071,8 @@ impl Thread<'_> {
             let Some(pad) = pad else {
                 continue;
             };
-            let raw = Raw::read(&self.api, pad.gamepad, pad.parity.is_some());
+            let mut raw = Raw::read(&self.api, pad.gamepad, pad.parity.is_some());
+            raw.buttons = pad.stuck_buttons.filter(raw.buttons).0;
             if raw != pad.raw {
                 pad.raw = raw;
                 self.changes[slot] = self.changes[slot].wrapping_add(1);
@@ -1400,5 +1527,80 @@ mod throttle_tests {
         slot.store(2, Ordering::Relaxed);
         assert!(swap_ps_slot_route(&slot, 5, |id| stopped.push(id)));
         assert_eq!(stopped, vec![7, 2]);
+    }
+
+    #[test]
+    fn multi_dualsense_merges_active_input_and_routes_rumble_to_last_used() {
+        let last = AtomicU64::new(u64::MAX);
+        let idle = PadState::default();
+        let pad2_a = PadState {
+            buttons: A,
+            left_x: 0.8,
+            right_trigger: 0.9,
+            ..Default::default()
+        };
+        let pad1_b = PadState {
+            buttons: B,
+            left_x: -0.4,
+            left_trigger: 0.6,
+            ..Default::default()
+        };
+        let sw = PadState {
+            buttons: X,
+            ..Default::default()
+        };
+        let sw_id = super::super::switch::ID_BASE + 1;
+
+        // Only idle pad #1 initially: slot 0 gets pad #1.
+        let got = select_ps_hid_slot(&[(1, idle), (2, idle)], 0, &last).unwrap();
+        assert_eq!((got.0, got.1.buttons), (1, 0));
+
+        // Pad #1 sits idle charging while pad #2 is used: slot 0 gets pad #2 input & rumble.
+        let got = select_ps_hid_slot(&[(1, idle), (2, pad2_a), (sw_id, sw)], 0, &last).unwrap();
+        assert_eq!(got.0, 2);
+        assert_eq!(got.1.buttons, A);
+        assert_eq!(got.1.left_x, 0.8);
+        assert_eq!(got.1.right_trigger, 0.9);
+        // Switch pad lands cleanly at slot 1 without duplicating idle PS pad #1.
+        let got_slot1 = select_ps_hid_slot(&[(1, idle), (2, pad2_a), (sw_id, sw)], 1, &last).unwrap();
+        assert_eq!(got_slot1.0, sw_id);
+
+        // Both active: ORs buttons, picks largest-magnitude stick, keeps last-used rumble (2).
+        let got = select_ps_hid_slot(&[(1, pad1_b), (2, pad2_a)], 0, &last).unwrap();
+        assert_eq!(got.0, 2);
+        assert_eq!(got.1.buttons, A | B);
+        assert_eq!(got.1.left_x, 0.8);
+        assert_eq!(got.1.left_trigger, 0.6);
+        assert_eq!(got.1.right_trigger, 0.9);
+
+        // Both go idle: rumble stays on last-used pad #2.
+        let got = select_ps_hid_slot(&[(1, idle), (2, idle)], 0, &last).unwrap();
+        assert_eq!(got.0, 2);
+
+        // Pad #1 activates alone: rumble hands off to pad #1.
+        let got = select_ps_hid_slot(&[(1, pad1_b), (2, idle)], 0, &last).unwrap();
+        assert_eq!(got.0, 1);
+
+        // Pad #1 disconnects: falls back to remaining pad #2 cleanly.
+        let got = select_ps_hid_slot(&[(2, idle)], 0, &last).unwrap();
+        assert_eq!(got.0, 2);
+    }
+
+    #[test]
+    fn first_report_stuck_buttons_suppressed_until_released_once() {
+        let mut stuck = StuckButtons::default();
+        // Button A held on very first report: suppressed.
+        assert_eq!(stuck.filter(A), (0, true));
+        // Still held next report: stays suppressed; newly pressed B passes through.
+        assert_eq!(stuck.filter(A | B), (B, false));
+        // A released once: clears stuck bit permanently; B still works.
+        assert_eq!(stuck.filter(B), (B, false));
+        // A pressed again intentionally: now passes through normally.
+        assert_eq!(stuck.filter(A), (A, false));
+
+        // Clean first report suppresses nothing.
+        let mut clean = StuckButtons::default();
+        assert_eq!(clean.filter(0), (0, false));
+        assert_eq!(clean.filter(X), (X, false));
     }
 }
