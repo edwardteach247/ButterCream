@@ -1,0 +1,895 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Adapted from `121-cointosser` (`Hustler v2.1`, `3d9f4b95a2`,
+// `crates/hustler-pc/src/render/{space.rs,cached.rs}`, GPL-3.0-or-later).
+//! Contiguous 4 GiB `CreateReservedResource` graphics heap window splitting
+//! write-only arena / material constants (`120 MiB` direct `GPU_UPLOAD` ReBAR
+//! 64 KiB tiles) from cached host RAM (`100 MiB` FH1–FH3, transform pools,
+//! lasting world data copied to `DEFAULT` VRAM 64 KiB tiles ONLY at `clwb`,
+//! unbatched `92 B` draw records, and `turns::counts` / `FRAME_DONE`).
+//!
+//! Opt-in behind `LARP_CONTIGUOUS_GFX_HEAP=1` pending coordinator Stage 0 +
+//! `visual-guard` + `uProf safecopy` + `A-B-A-B` promotion. The mandatory
+//! 6-frame granule double-leave UAF guard (`left.get(&g) != Some(&since)`) and
+//! unmap-to-NULL-before-free invariant stay unconditionally active whenever
+//! [`GranuleTracker`] runs.
+
+use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::{Acquire, Relaxed, SeqCst}};
+use std::sync::{Mutex, OnceLock};
+
+use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+use windows::core::{HSTRING, Interface};
+
+/// Virtual window stride (`2 GiB`); each reserved window covers `2 * STEP = 4 GiB`
+/// so no single `ByteAddressBuffer` SRV sees holes or crosses a 32-bit copy offset.
+pub(crate) const STEP: u64 = 2 << 30;
+pub(crate) const WINDOW_BYTES: u64 = 2 * STEP;
+/// D3D12 tile / backing granule size (`64 KiB`).
+pub(crate) const GRANULE: u64 = 64 << 10;
+/// Backing heap slab size (`4 MiB` = 64 tiles).
+pub(crate) const HEAP_BYTES: u64 = 4 << 20;
+/// First `120 MiB` of the graphics heap: write-only arena & material constants,
+/// mapped directly to `GPU_UPLOAD` ReBAR 64 KiB tiles (`0` staging copies).
+pub(crate) const REBAR_SPLIT_BYTES: u64 = 120 << 20;
+/// Upper `100 MiB` budget: FH1–FH3, transform pools, lasting world data backed
+/// by cached host RAM + `DEFAULT` VRAM 64 KiB tiles.
+pub(crate) const CACHED_SPLIT_BYTES: u64 = 100 << 20;
+/// Frames a released granule must stay unheld before reuse / unmap-to-NULL.
+pub(crate) const FRAMES_BEFORE_FREE: u64 = 6;
+/// Cache-line width for non-temporal streaming writes into WC/ReBAR memory.
+const CACHE_LINE: usize = 64;
+/// Maximum retry loops in [`CachedSplit::whole_with`] if a writer never stops.
+const WHOLE_MAX_RETRIES: usize = 1000;
+
+/// Stage-0 counters for `FN2-MEM.3` (`mem_singletruth_heap` / `fn2_mem3_cointosser`).
+pub(crate) static CONTIGUOUS_REBAR_TILES: AtomicU64 = AtomicU64::new(0);
+pub(crate) static CONTIGUOUS_CLWB_BYTES: AtomicU64 = AtomicU64::new(0);
+pub(crate) static CONTIGUOUS_DRAW92_COPIES: AtomicU64 = AtomicU64::new(0);
+pub(crate) static GRANULE_DOUBLE_LEAVE_SAVED: AtomicU64 = AtomicU64::new(0);
+
+/// `LARP_CONTIGUOUS_GFX_HEAP` (`FN2-MEM.3`, **opt-in** `=1`/`on`/`true`/`yes`):
+/// enables the contiguous 4 GiB `CreateReservedResource` `120 MiB ReBAR / 100 MiB
+/// cached-RAM clwb/turns` graphics heap split.
+pub fn contiguous_gfx_heap_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_opt_in(std::env::var("LARP_CONTIGUOUS_GFX_HEAP").ok().as_deref());
+        tracing::info!(
+            on,
+            "heapfeed: contiguous 4 GiB CreateReservedResource 120/100 MiB split (LARP_CONTIGUOUS_GFX_HEAP)"
+        );
+        on
+    })
+}
+
+fn parse_opt_in(val: Option<&str>) -> bool {
+    val.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+}
+
+/// Computes `(rebar_bytes, cached_bytes)` rounded cleanly to `GRANULE` (64 KiB)
+/// for a graphics heap of length `total_len`.
+pub(crate) const fn split_lengths(total_len: u64) -> (u64, u64) {
+    let aligned = (total_len + (GRANULE - 1)) & !(GRANULE - 1);
+    let rebar = if aligned < REBAR_SPLIT_BYTES { aligned } else { REBAR_SPLIT_BYTES };
+    let cached = aligned.saturating_sub(rebar);
+    (rebar, cached)
+}
+
+/// A tile allocation returned to be unmapped to NULL strictly before freeing its
+/// backing heap.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RetiredTile {
+    pub(crate) granule: u64,
+    pub(crate) heap: u32,
+    pub(crate) tile: u32,
+}
+
+/// Pure-Rust 6-frame granule lifetime tracker with mandatory double-leave UAF
+/// guard (`121-cointosser` `space.rs:1044`).
+#[derive(Default)]
+pub(crate) struct GranuleTracker {
+    held: HashMap<u64, u32>,
+    places: HashMap<u64, (u32, u32)>,
+    leaving: VecDeque<(u64, u64)>,
+    left: HashMap<u64, u64>,
+    free: BTreeSet<(u32, u32)>,
+    heap_used: Vec<u32>,
+    empty_heaps: VecDeque<(u64, u32)>,
+    double_leave_saved: u64,
+}
+
+impl GranuleTracker {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    /// Registers a new backing heap whose `tile_count` tiles are free to allocate.
+    pub(crate) fn add_heap(&mut self, tile_count: u32) -> u32 {
+        let id = self.heap_used.len() as u32;
+        self.heap_used.push(0);
+        for t in 0..tile_count {
+            self.free.insert((id, t));
+        }
+        id
+    }
+
+    /// Pins granule `g` (allocating a tile if unmapped). Returns `Some((heap, tile))`
+    /// if a new tile mapping must be submitted to the window.
+    pub(crate) fn hold(&mut self, g: u64) -> Option<(u32, u32)> {
+        *self.held.entry(g).or_default() += 1;
+        if self.places.contains_key(&g) {
+            return None;
+        }
+        let tile = self.free.pop_first()?;
+        self.places.insert(g, tile);
+        if let Some(used) = self.heap_used.get_mut(tile.0 as usize) {
+            *used += 1;
+        }
+        Some(tile)
+    }
+
+    /// Releases one holder of granule `g` at frame `now`. When the last holder
+    /// leaves, records `(now, g)` in `leaving` and overwrites `left[g] = now`
+    /// so any earlier queue entry for `g` is rejected by the double-leave guard.
+    pub(crate) fn let_go(&mut self, g: u64, now: u64) {
+        let Some(cnt) = self.held.get_mut(&g) else {
+            return;
+        };
+        *cnt -= 1;
+        if *cnt == 0 {
+            self.held.remove(&g);
+            self.leaving.push_back((now, g));
+            self.left.insert(g, now);
+        }
+    }
+
+    /// Advances to frame `now`, returning `(tiles_to_unmap_null, empty_heap_ids)`.
+    /// Backing heaps MUST NOT be dropped until `tiles_to_unmap_null` are unmapped
+    /// to `D3D12_TILE_RANGE_FLAG_NULL` and the mapper fence has completed.
+    pub(crate) fn advance_frame(&mut self, now: u64) -> (Vec<RetiredTile>, Vec<u32>) {
+        let mut to_unmap = Vec::new();
+        while let Some(&(since, g)) = self.leaving.front() {
+            if since + FRAMES_BEFORE_FREE > now {
+                break;
+            }
+            self.leaving.pop_front();
+            // Mandatory 6-frame granule double-leave UAF guard (`space.rs:1044`):
+            // if `g` was re-held and left again after `since`, an older frame's
+            // queue entry sits ahead of the newer timestamp; skip it so live
+            // inflight command lists never read recycled/unmapped tiles.
+            if self.left.get(&g) != Some(&since) {
+                self.double_leave_saved += 1;
+                GRANULE_DOUBLE_LEAVE_SAVED.fetch_add(1, Relaxed);
+                continue;
+            }
+            self.left.remove(&g);
+            if !self.held.contains_key(&g)
+                && let Some((heap, tile)) = self.places.remove(&g)
+            {
+                if let Some(used) = self.heap_used.get_mut(heap as usize) {
+                    *used = used.saturating_sub(1);
+                    if *used == 0 {
+                        self.empty_heaps.push_back((now, heap));
+                    }
+                }
+                to_unmap.push(RetiredTile { granule: g, heap, tile });
+            }
+        }
+        let mut retired_heaps = Vec::new();
+        while let Some(&(empty_since, heap)) = self.empty_heaps.front() {
+            if empty_since + FRAMES_BEFORE_FREE > now {
+                break;
+            }
+            self.empty_heaps.pop_front();
+            if self.heap_used.get(heap as usize).copied() == Some(0) {
+                retired_heaps.push(heap);
+            }
+        }
+        (to_unmap, retired_heaps)
+    }
+
+    /// Returns tiles to the free list ONLY after `UpdateTileMappings(NULL)` has
+    /// completed on the GPU fence.
+    pub(crate) fn recycle_unmapped(&mut self, unmapped: &[RetiredTile]) {
+        for r in unmapped {
+            self.free.insert((r.heap, r.tile));
+        }
+    }
+
+    pub(crate) fn double_leave_saved(&self) -> u64 {
+        self.double_leave_saved
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_mapped(&self, g: u64) -> bool {
+        self.places.contains_key(&g)
+    }
+}
+
+/// Cached host-RAM tracker for the upper `100 MiB` split (`121-cointosser` `cached.rs`):
+/// tracks per-64-KiB-granule generation counters so concurrent `clwb` announcements
+/// always beat bulk `FRAME_DONE` (`written_back_whole`) copies via `_mm_mfence`.
+pub(crate) struct CachedSplit {
+    own_start: usize,
+    len: usize,
+    pieces: Box<[AtomicU32]>,
+    again: AtomicU64,
+}
+
+impl CachedSplit {
+    pub(crate) fn new(own_start: usize, len: usize) -> Self {
+        let blocks = len.div_ceil(GRANULE as usize).max(1);
+        let pieces = (0..blocks).map(|_| AtomicU32::new(0)).collect();
+        Self {
+            own_start,
+            len,
+            pieces,
+            again: AtomicU64::new(0),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn inside(&self, at: usize, bytes: usize) -> Option<(usize, usize)> {
+        let end = self.own_start.saturating_add(self.len);
+        let from = at.max(self.own_start);
+        let to = at.saturating_add(bytes).min(end);
+        (from < to).then(|| (from - self.own_start, to - from))
+    }
+
+    /// Records a targeted `clwb` / `draw92` write inside `[own_start, own_start + len)`,
+    /// bumps touched 64 KiB block counters with `SeqCst`, and invokes `copy(off, n)`.
+    pub(crate) fn written_back_with(&self, at: usize, bytes: usize, copy: impl FnOnce(usize, usize)) -> bool {
+        let Some((off, n)) = self.inside(at, bytes) else {
+            return false;
+        };
+        let first = off / GRANULE as usize;
+        let last = (off + n - 1) / GRANULE as usize;
+        for p in &self.pieces[first..=last] {
+            p.fetch_add(1, SeqCst);
+        }
+        copy(off, n);
+        CONTIGUOUS_CLWB_BYTES.fetch_add(n as u64, Relaxed);
+        true
+    }
+
+    /// Copies a bulk region (FH1–FH3 or lasting world data) in `64 KiB` granules,
+    /// executing `_mm_mfence` after each granule and re-copying if a concurrent
+    /// `clwb` bumped the granule counter mid-copy.
+    pub(crate) fn whole_with(&self, at: usize, bytes: usize, mut copy: impl FnMut(usize, usize)) -> usize {
+        let Some((off, n)) = self.inside(at, bytes) else {
+            return 0;
+        };
+        let mut copied_total = 0usize;
+        let mut from = off;
+        let end = off + n;
+        while from < end {
+            let block_idx = from / GRANULE as usize;
+            let block = &self.pieces[block_idx];
+            let to = ((block_idx + 1) * GRANULE as usize).min(end);
+            let span = to - from;
+            for _ in 0..WHOLE_MAX_RETRIES {
+                let before = block.load(Acquire);
+                copy(from, span);
+                copied_total = copied_total.saturating_add(span);
+                #[cfg(target_arch = "x86_64")]
+                // SAFETY: `_mm_mfence` is baseline on x86-64.
+                unsafe {
+                    std::arch::x86_64::_mm_mfence();
+                }
+                if block.load(Acquire) == before {
+                    break;
+                }
+                self.again.fetch_add(1, Relaxed);
+            }
+            from = to;
+        }
+        CONTIGUOUS_CLWB_BYTES.fetch_add(copied_total as u64, Relaxed);
+        copied_total
+    }
+
+    pub(crate) fn retries(&self) -> u64 {
+        self.again.load(Relaxed)
+    }
+
+    pub(crate) fn span(&self) -> (usize, usize) {
+        (self.own_start, self.len)
+    }
+}
+
+/// Copies `bytes` from cached RAM `from` into write-combined/ReBAR memory `to`
+/// using 64-byte AVX non-temporal stores on aligned interior lines + `_mm_sfence()`.
+///
+/// # Safety
+/// `from` and `to` are valid non-overlapping spans of `bytes` bytes with equal
+/// alignment modulo `CACHE_LINE` (64).
+pub(crate) unsafe fn stream_copy_wc(from: *const u8, to: *mut u8, bytes: usize) {
+    if bytes == 0 {
+        return;
+    }
+    let head = (from as usize).wrapping_neg() % CACHE_LINE;
+    let head = head.min(bytes);
+    let lines = (bytes - head) / CACHE_LINE * CACHE_LINE;
+    // SAFETY: caller guarantees valid non-overlapping buffers.
+    unsafe {
+        std::ptr::copy_nonoverlapping(from, to, head);
+        if lines != 0 && (from as usize + head) % CACHE_LINE == (to as usize + head) % CACHE_LINE {
+            #[cfg(target_arch = "x86_64")]
+            stream_lines_avx(from.add(head), to.add(head), lines);
+            #[cfg(not(target_arch = "x86_64"))]
+            std::ptr::copy_nonoverlapping(from.add(head), to.add(head), lines);
+        } else {
+            std::ptr::copy_nonoverlapping(from.add(head), to.add(head), lines);
+        }
+        let tail = head + lines;
+        std::ptr::copy_nonoverlapping(from.add(tail), to.add(tail), bytes - tail);
+        #[cfg(target_arch = "x86_64")]
+        std::arch::x86_64::_mm_sfence();
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx")]
+unsafe fn stream_lines_avx(from: *const u8, to: *mut u8, bytes: usize) {
+    use std::arch::x86_64::{_mm256_loadu_si256, _mm256_stream_si256};
+    let mut off = 0;
+    while off < bytes {
+        // SAFETY: `to + off` is 64-byte aligned (so 32-byte aligned for NT store).
+        unsafe {
+            let a = _mm256_loadu_si256(from.add(off).cast());
+            let b = _mm256_loadu_si256(from.add(off + 32).cast());
+            _mm256_stream_si256(to.add(off).cast(), a);
+            _mm256_stream_si256(to.add(off + 32).cast(), b);
+        }
+        off += CACHE_LINE;
+    }
+}
+
+/// D3D12 contiguous 4 GiB `CreateReservedResource` tile-backed window with a
+/// dedicated `UpdateTileMappings` / copy queue (`DIRECT` for universal driver
+/// compatibility, zero edits to `host.rs`).
+pub(crate) struct ContiguousWindow {
+    device: ID3D12Device,
+    /// Single 4 GiB reserved buffer so RAGE's `ByteAddressBuffer` SRV sees zero holes.
+    pub(crate) reserved: ID3D12Resource,
+    pub(crate) gpu_va: u64,
+    /// Backing `GPU_UPLOAD` ReBAR heaps covering `[0, rebar_bytes)`.
+    rebar_heaps: Vec<ID3D12Heap>,
+    /// Placed resource over `rebar_heaps` providing persistent WC CPU write pointer
+    /// for `[0, rebar_bytes)` (`0` copies!).
+    _rebar_placed: Vec<ID3D12Resource>,
+    pub(crate) rebar_cpu_ptr: *mut u8,
+    pub(crate) rebar_bytes: u64,
+    /// Backing `DEFAULT` VRAM heaps covering `[rebar_bytes, rebar_bytes + cached_bytes)`.
+    default_heaps: Vec<ID3D12Heap>,
+    pub(crate) cached_bytes: u64,
+    /// Dedicated staging buffer + command list/allocator for `clwb`/`draw92`/`turns`
+    /// copies into the `DEFAULT` tile region of `reserved`.
+    mapper_queue: ID3D12CommandQueue,
+    mapper_fence: ID3D12Fence,
+    mapper_event: windows::Win32::Foundation::HANDLE,
+    fence_next: AtomicU64,
+    copy_state: Mutex<CopyState>,
+    tracker: Mutex<GranuleTracker>,
+    pub(crate) cached: Option<CachedSplit>,
+    /// Base title VA (`start`).
+    pub(crate) title_start: u64,
+    /// Unaligned original heap length (`len`).
+    pub(crate) title_len: u64,
+    /// Pending heaps awaiting unmap-to-NULL fence completion before Drop.
+    retired_heaps: Mutex<VecDeque<(u64, ID3D12Heap)>>,
+}
+
+struct CopyState {
+    allocator: ID3D12CommandAllocator,
+    list: ID3D12GraphicsCommandList,
+    staging: ID3D12Resource,
+    staging_ptr: *mut u8,
+    staging_cap: usize,
+}
+
+// SAFETY: D3D12 COM objects are free-threaded; mutable staging & tracker state
+// are serialized behind mutexes; `rebar_cpu_ptr` is permanently mapped for the
+// lifetime of `_rebar_placed`.
+unsafe impl Send for ContiguousWindow {}
+// SAFETY: as above.
+unsafe impl Sync for ContiguousWindow {}
+
+impl Drop for ContiguousWindow {
+    fn drop(&mut self) {
+        let _ = self.wait_idle();
+        if !self.mapper_event.is_invalid() {
+            // SAFETY: owned Win32 event handle.
+            unsafe {
+                let _ = windows::Win32::Foundation::CloseHandle(self.mapper_event);
+            }
+        }
+    }
+}
+
+fn buffer_desc(bytes: u64, flags: D3D12_RESOURCE_FLAGS) -> D3D12_RESOURCE_DESC {
+    D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Alignment: 0,
+        Width: bytes,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_UNKNOWN,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        Flags: flags,
+    }
+}
+
+impl ContiguousWindow {
+    fn wait_fence(&self, target: u64) {
+        // SAFETY: live fence and event owned by `self`.
+        unsafe {
+            if self.mapper_fence.GetCompletedValue() >= target {
+                return;
+            }
+            if self.mapper_fence.SetEventOnCompletion(target, self.mapper_event).is_ok() {
+                let _ = windows::Win32::System::Threading::WaitForSingleObject(
+                    self.mapper_event,
+                    windows::Win32::System::Threading::INFINITE,
+                );
+            }
+        }
+    }
+
+    fn signal_and_wait(&self) -> u64 {
+        let val = self.fence_next.fetch_add(1, Relaxed) + 1;
+        // SAFETY: live command queue and fence.
+        if unsafe { self.mapper_queue.Signal(&self.mapper_fence, val) }.is_ok() {
+            self.wait_fence(val);
+        }
+        val
+    }
+
+    fn wait_idle(&self) -> u64 {
+        self.signal_and_wait()
+    }
+
+    /// Creates a contiguous 4 GiB `CreateReservedResource` buffer backed by
+    /// `120 MiB` `GPU_UPLOAD` ReBAR tiles + `100 MiB` `DEFAULT` VRAM tiles.
+    /// Returns `None` cleanly (falling back to standard `fed_copy`) if the GPU
+    /// lacks `GPU_UPLOAD` ReBAR or rejects the reserved/tiled mapping.
+    pub(crate) fn create(host: &crate::host::Host, start: u64, len: u64) -> Option<Self> {
+        if !contiguous_gfx_heap_enabled() || !host.gpu_upload_supported() || len == 0 || len > STEP {
+            return None;
+        }
+        let device = host.device.clone();
+        let (rebar_bytes, cached_bytes) = split_lengths(len);
+        // Reserve a single 4 GiB virtual window (2 * STEP) with UAV access.
+        let mut reserved: Option<ID3D12Resource> = None;
+        // SAFETY: plain `CreateReservedResource` buffer creation.
+        if let Err(err) = unsafe {
+            device.CreateReservedResource(
+                &buffer_desc(WINDOW_BYTES, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+                &mut reserved,
+            )
+        } {
+            tracing::warn!(%err, "heapfeed contiguous: CreateReservedResource(4 GiB) failed; falling back");
+            return None;
+        }
+        let reserved = reserved?;
+        // SAFETY: live reserved resource.
+        let _ = unsafe {
+            reserved.SetName(&HSTRING::from(format!(
+                "contiguous gfx heap window 4GiB ({start:#x}+{len:#x})"
+            )))
+        };
+        // SAFETY: live resource.
+        let gpu_va = unsafe { reserved.GetGPUVirtualAddress() };
+
+        // Dedicated DIRECT queue for universal `UpdateTileMappings` + `DEFAULT` tile copies.
+        let qdesc = D3D12_COMMAND_QUEUE_DESC {
+            Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+            Priority: D3D12_COMMAND_QUEUE_PRIORITY_NORMAL.0,
+            Flags: D3D12_COMMAND_QUEUE_FLAG_NONE,
+            NodeMask: 0,
+        };
+        // SAFETY: plain queue & fence creation.
+        let mapper_queue: ID3D12CommandQueue = unsafe { device.CreateCommandQueue(&qdesc) }.ok()?;
+        let mapper_fence: ID3D12Fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.ok()?;
+        let mapper_event = unsafe { windows::Win32::System::Threading::CreateEventW(None, false, false, None) }.ok()?;
+
+        // Allocate `GPU_UPLOAD` ReBAR backing for `[0, rebar_bytes)` as one contiguous heap
+        // (so `rebar_cpu_ptr` is one flat WC mapping for the zero-copy hot fast path) and
+        // map its 64 KiB tiles into the reserved window starting at tile 0.
+        let mut rebar_heaps = Vec::new();
+        let mut rebar_placed = Vec::new();
+        let mut rebar_cpu_ptr = std::ptr::null_mut();
+        let mut tracker = GranuleTracker::new();
+        if rebar_bytes != 0 {
+            let hdesc = D3D12_HEAP_DESC {
+                SizeInBytes: rebar_bytes,
+                Properties: D3D12_HEAP_PROPERTIES {
+                    Type: D3D12_HEAP_TYPE_GPU_UPLOAD,
+                    ..Default::default()
+                },
+                Alignment: 0,
+                Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+            };
+            let mut heap: Option<ID3D12Heap> = None;
+            // SAFETY: plain GPU_UPLOAD heap creation.
+            if let Err(err) = unsafe { device.CreateHeap(&hdesc, &mut heap) } {
+                tracing::warn!(%err, rebar_bytes, "heapfeed contiguous: GPU_UPLOAD heap creation failed; falling back");
+                return None;
+            }
+            let heap = heap?;
+            let mut mapped_res: Option<ID3D12Resource> = None;
+            // SAFETY: placed buffer covering the entire GPU_UPLOAD heap for CPU WC writes.
+            if let Err(err) = unsafe {
+                device.CreatePlacedResource(
+                    &heap,
+                    0,
+                    &buffer_desc(rebar_bytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
+                    D3D12_RESOURCE_STATE_COMMON,
+                    None,
+                    &mut mapped_res,
+                )
+            } {
+                tracing::warn!(%err, "heapfeed contiguous: placed CPU view over GPU_UPLOAD heap failed; falling back");
+                return None;
+            }
+            let mapped_res = mapped_res?;
+            let mut ptr = std::ptr::null_mut();
+            // SAFETY: buffer is in `GPU_UPLOAD`.
+            if let Err(err) = unsafe { mapped_res.Map(0, None, Some(&mut ptr)) } {
+                tracing::warn!(%err, "heapfeed contiguous: GPU_UPLOAD Map failed; falling back");
+                return None;
+            }
+            let tiles = (rebar_bytes / GRANULE) as u32;
+            let coord = D3D12_TILED_RESOURCE_COORDINATE { X: 0, Y: 0, Z: 0, Subresource: 0 };
+            let rsize = D3D12_TILE_REGION_SIZE { NumTiles: tiles, UseBox: false.into(), ..Default::default() };
+            let rflag = D3D12_TILE_RANGE_FLAG_NONE;
+            let start_off = 0u32;
+            // SAFETY: maps `tiles` contiguous 64 KiB tiles into the 4 GiB reserved buffer.
+            unsafe {
+                mapper_queue.UpdateTileMappings(
+                    &reserved,
+                    1,
+                    Some(&coord),
+                    Some(&rsize),
+                    &heap,
+                    1,
+                    Some(&rflag),
+                    Some(&start_off),
+                    Some(&tiles),
+                    D3D12_TILE_MAPPING_FLAG_NONE,
+                );
+            }
+            tracker.add_heap(tiles);
+            for g in 0..u64::from(tiles) {
+                let _ = tracker.hold(g);
+            }
+            CONTIGUOUS_REBAR_TILES.fetch_add(u64::from(tiles), Relaxed);
+            rebar_cpu_ptr = ptr.cast();
+            rebar_heaps.push(heap);
+            rebar_placed.push(mapped_res);
+        }
+
+        // Allocate `DEFAULT` VRAM tiles covering `[rebar_bytes, rebar_bytes + cached_bytes)`.
+        let mut default_heaps = Vec::new();
+        if cached_bytes != 0 {
+            let hdesc = D3D12_HEAP_DESC {
+                SizeInBytes: cached_bytes,
+                Properties: D3D12_HEAP_PROPERTIES {
+                    Type: D3D12_HEAP_TYPE_DEFAULT,
+                    ..Default::default()
+                },
+                Alignment: 0,
+                Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+            };
+            let mut heap: Option<ID3D12Heap> = None;
+            // SAFETY: plain DEFAULT heap creation.
+            if let Err(err) = unsafe { device.CreateHeap(&hdesc, &mut heap) } {
+                tracing::warn!(%err, cached_bytes, "heapfeed contiguous: DEFAULT cached-split heap failed; falling back");
+                return None;
+            }
+            let heap = heap?;
+            let base_tile = (rebar_bytes / GRANULE) as u32;
+            let tiles = (cached_bytes / GRANULE) as u32;
+            let coord = D3D12_TILED_RESOURCE_COORDINATE { X: base_tile, Y: 0, Z: 0, Subresource: 0 };
+            let rsize = D3D12_TILE_REGION_SIZE { NumTiles: tiles, UseBox: false.into(), ..Default::default() };
+            let rflag = D3D12_TILE_RANGE_FLAG_NONE;
+            let start_off = 0u32;
+            // SAFETY: maps `tiles` contiguous DEFAULT 64 KiB tiles right behind the ReBAR split.
+            unsafe {
+                mapper_queue.UpdateTileMappings(
+                    &reserved,
+                    1,
+                    Some(&coord),
+                    Some(&rsize),
+                    &heap,
+                    1,
+                    Some(&rflag),
+                    Some(&start_off),
+                    Some(&tiles),
+                    D3D12_TILE_MAPPING_FLAG_NONE,
+                );
+            }
+            tracker.add_heap(tiles);
+            for g in u64::from(base_tile)..u64::from(base_tile + tiles) {
+                let _ = tracker.hold(g);
+            }
+            default_heaps.push(heap);
+        }
+
+        // Reusable staging upload buffer for `clwb`/`draw92`/`turns` -> DEFAULT tile copies.
+        let staging_cap = (16usize << 20).max((cached_bytes as usize).min(32usize << 20)).max(GRANULE as usize);
+        let mut staging: Option<ID3D12Resource> = None;
+        let up_props = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_UPLOAD,
+            ..Default::default()
+        };
+        // SAFETY: plain committed UPLOAD staging resource.
+        unsafe {
+            device.CreateCommittedResource(
+                &up_props,
+                D3D12_HEAP_FLAG_NONE,
+                &buffer_desc(staging_cap as u64, D3D12_RESOURCE_FLAG_NONE),
+                D3D12_RESOURCE_STATE_GENERIC_READ,
+                None,
+                &mut staging,
+            )
+        }
+        .ok()?;
+        let staging = staging?;
+        let mut staging_ptr = std::ptr::null_mut();
+        // SAFETY: UPLOAD resource is persistently CPU-mappable.
+        unsafe { staging.Map(0, None, Some(&mut staging_ptr)) }.ok()?;
+        // SAFETY: command allocator and list bound to DIRECT mapper queue.
+        let allocator: ID3D12CommandAllocator = unsafe { device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }.ok()?;
+        let list: ID3D12GraphicsCommandList = unsafe {
+            device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)
+        }
+        .ok()?;
+        // SAFETY: immediately close so first copy resets cleanly.
+        let _ = unsafe { list.Close() };
+
+        let cached = (cached_bytes != 0).then(|| CachedSplit::new((start + rebar_bytes) as usize, cached_bytes as usize));
+        let win = Self {
+            device,
+            reserved,
+            gpu_va,
+            rebar_heaps,
+            _rebar_placed: rebar_placed,
+            rebar_cpu_ptr,
+            rebar_bytes,
+            default_heaps,
+            cached_bytes,
+            mapper_queue,
+            mapper_fence,
+            mapper_event,
+            fence_next: AtomicU64::new(0),
+            copy_state: Mutex::new(CopyState {
+                allocator,
+                list,
+                staging,
+                staging_ptr: staging_ptr.cast(),
+                staging_cap,
+            }),
+            tracker: Mutex::new(tracker),
+            cached,
+            title_start: start,
+            title_len: len,
+            retired_heaps: Mutex::new(VecDeque::new()),
+        };
+        // Wait for initial `UpdateTileMappings` before any shader/copy touches `reserved`.
+        win.signal_and_wait();
+        tracing::info!(
+            start = format_args!("{start:#x}"),
+            len_mib = len >> 20,
+            rebar_mib = rebar_bytes >> 20,
+            cached_mib = cached_bytes >> 20,
+            rebar_tiles = rebar_bytes / GRANULE,
+            gpu_va = format_args!("{gpu_va:#x}"),
+            "heapfeed contiguous: created 4 GiB CreateReservedResource split window"
+        );
+        Some(win)
+    }
+
+    /// Returns `true` if title address `addr` lies in the upper cached-RAM split.
+    #[inline]
+    pub(crate) fn in_cached_split(&self, addr: usize, len: usize) -> bool {
+        self.cached.as_ref().is_some_and(|c| c.inside(addr, len).is_some())
+    }
+
+    /// Copies `[own_addr, own_addr + bytes)` from cached host RAM into `reserved`
+    /// `DEFAULT` VRAM tiles via the dedicated staging buffer + mapper queue.
+    pub(crate) fn copy_cached_span(&self, off_in_cached: usize, bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
+        let Some(cached) = &self.cached else {
+            return;
+        };
+        let st = self.copy_state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut at = 0usize;
+        while at < bytes {
+            let step = (bytes - at).min(st.staging_cap);
+            let src = (cached.own_start + off_in_cached + at) as *const u8;
+            let dst_off = self.rebar_bytes + (off_in_cached + at) as u64;
+            // SAFETY: `src` is inside cached host RAM split; `staging_ptr` holds `staging_cap` bytes.
+            unsafe {
+                std::ptr::copy_nonoverlapping(src, st.staging_ptr, step);
+                if st.allocator.Reset().is_err() || st.list.Reset(&st.allocator, None).is_err() {
+                    return;
+                }
+                st.list.CopyBufferRegion(&self.reserved, dst_off, &st.staging, 0, step as u64);
+                if st.list.Close().is_err() {
+                    return;
+                }
+                let lists = [Some(st.list.cast::<ID3D12CommandList>().unwrap())];
+                self.mapper_queue.ExecuteCommandLists(&lists);
+            }
+            self.signal_and_wait();
+            at += step;
+        }
+    }
+
+    /// Copies a `clwb` or `draw92` write inside the cached split into `DEFAULT` tiles.
+    pub(crate) fn clwb_copy(&self, addr: usize, bytes: usize) -> bool {
+        let Some(cached) = &self.cached else {
+            return false;
+        };
+        cached.written_back_with(addr, bytes, |off, n| self.copy_cached_span(off, n))
+    }
+
+    /// Copies a bulk FH1–FH3 or lasting-data region with `_mm_mfence` dirty-granule
+    /// re-copy so concurrent `clwb` writes always win.
+    pub(crate) fn whole_copy(&self, addr: usize, bytes: usize) -> usize {
+        let Some(cached) = &self.cached else {
+            return 0;
+        };
+        cached.whole_with(addr, bytes, |off, n| self.copy_cached_span(off, n))
+    }
+
+    /// Advances the 6-frame granule tracker, unmapping any released tiles to NULL
+    /// strictly before dropping retired backing heaps.
+    pub(crate) fn advance_frame(&self, now_frame: u64) {
+        let (unmap, retired_ids) = self
+            .tracker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .advance_frame(now_frame);
+        if !unmap.is_empty() {
+            let null_flag = D3D12_TILE_RANGE_FLAG_NULL;
+            for r in &unmap {
+                let coord = D3D12_TILED_RESOURCE_COORDINATE {
+                    X: r.granule as u32,
+                    Y: 0,
+                    Z: 0,
+                    Subresource: 0,
+                };
+                let rsize = D3D12_TILE_REGION_SIZE {
+                    NumTiles: 1,
+                    UseBox: false.into(),
+                    ..Default::default()
+                };
+                // SAFETY: unmaps retired tile to NULL before backing heap is freed.
+                unsafe {
+                    self.mapper_queue.UpdateTileMappings(
+                        &self.reserved,
+                        1,
+                        Some(&coord),
+                        Some(&rsize),
+                        None,
+                        1,
+                        Some(&null_flag),
+                        None,
+                        Some(&1u32),
+                        D3D12_TILE_MAPPING_FLAG_NONE,
+                    );
+                }
+            }
+            let fence_val = self.signal_and_wait();
+            self.tracker
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .recycle_unmapped(&unmap);
+            let _ = (retired_ids, fence_val);
+        }
+        // Drain any retired heaps whose unmap-to-NULL fence has completed.
+        // SAFETY: live fence.
+        let completed = unsafe { self.mapper_fence.GetCompletedValue() };
+        let mut rh = self.retired_heaps.lock().unwrap_or_else(|e| e.into_inner());
+        while rh.front().is_some_and(|(f, _)| *f <= completed) {
+            let _ = rh.pop_front();
+        }
+        let _ = (&self.device, &self.rebar_heaps, &self.default_heaps);
+    }
+
+    pub(crate) fn shadow_view(&self) -> (ID3D12Resource, *mut u8, u64) {
+        (self.reserved.clone(), self.rebar_cpu_ptr, self.gpu_va)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn split_lengths_preserve_120_rebar_and_100_cached() {
+        let (rebar, cached) = split_lengths(220 << 20);
+        assert_eq!(rebar, 120 << 20);
+        assert_eq!(cached, 100 << 20);
+        assert_eq!(split_lengths(80 << 20), (80 << 20, 0));
+        assert_eq!(split_lengths(120 << 20), (120 << 20, 0));
+        assert_eq!(split_lengths((120 << 20) + 1), (120 << 20, GRANULE));
+    }
+
+    #[test]
+    fn double_leave_guard_blocks_premature_tile_unmap_and_recycle() {
+        let mut t = GranuleTracker::new();
+        t.add_heap(4);
+        assert_eq!(t.hold(10), Some((0, 0)));
+        assert!(t.is_mapped(10));
+
+        // Leave at frame 1, re-hold at frame 3, leave again at frame 4.
+        t.let_go(10, 1);
+        assert_eq!(t.hold(10), None, "still mapped while awaiting 6-frame expiry");
+        t.let_go(10, 4);
+
+        // At frame 7 (1 + 6), the stale frame-1 entry MUST be skipped (`double_leave_saved == 1`).
+        let (unmap7, _) = t.advance_frame(7);
+        assert!(unmap7.is_empty(), "stale leave must NOT unmap tile early");
+        assert_eq!(t.double_leave_saved(), 1);
+        assert!(t.is_mapped(10));
+
+        // At frame 10 (4 + 6), the authoritative leave retires tile (0, 0) for NULL unmap.
+        let (unmap10, _) = t.advance_frame(10);
+        assert_eq!(unmap10, vec![RetiredTile { granule: 10, heap: 0, tile: 0 }]);
+        assert!(!t.is_mapped(10));
+        // Tile cannot be reallocated until caller confirms `UpdateTileMappings(NULL)` completed.
+        assert_eq!(t.hold(20), Some((0, 1)));
+        t.recycle_unmapped(&unmap10);
+        assert_eq!(t.hold(21), Some((0, 0)));
+    }
+
+    #[test]
+    fn cached_split_retries_dirty_64k_granule_after_concurrent_clwb() {
+        const LEN: usize = 2 * GRANULE as usize;
+        let own = vec![0u32; LEN / 4];
+        let mut card = vec![0u32; LEN / 4];
+        let base = own.as_ptr() as usize;
+        let split = CachedSplit::new(base, LEN);
+        let calls = std::cell::Cell::new(0usize);
+        let copied = split.whole_with(base, LEN, |off, n| {
+            let step = calls.get();
+            calls.set(step + 1);
+            if step == 0 {
+                // Simulate concurrent `clwb` bumping granule 0 mid-copy.
+                let _ = split.written_back_with(base + 16, 64, |_, _| {});
+                // Write stale bytes first; retry must overwrite them cleanly.
+                let src = unsafe { std::slice::from_raw_parts((base + off) as *const u8, n) };
+                let dst = unsafe { std::slice::from_raw_parts_mut(card.as_mut_ptr().cast::<u8>().add(off), n) };
+                dst.copy_from_slice(src);
+                dst[16] = 0xAA;
+            } else {
+                let src = unsafe { std::slice::from_raw_parts((base + off) as *const u8, n) };
+                let dst = unsafe { std::slice::from_raw_parts_mut(card.as_mut_ptr().cast::<u8>().add(off), n) };
+                dst.copy_from_slice(src);
+            }
+        });
+        assert_eq!(split.retries(), 1);
+        assert_eq!(copied, 3 * GRANULE as usize);
+        assert_eq!(card[4], 0, "retry overwrote stale granule 0 bytes");
+        assert!(!split.written_back_with(base + LEN, 64, |_, _| {}));
+    }
+
+    #[test]
+    fn opt_in_flag_parser_requires_explicit_enable() {
+        assert!(!parse_opt_in(None));
+        assert!(!parse_opt_in(Some("0")));
+        assert!(!parse_opt_in(Some("auto")));
+        assert!(parse_opt_in(Some("1")));
+        assert!(parse_opt_in(Some("TRUE")));
+        assert!(parse_opt_in(Some("on")));
+    }
+}

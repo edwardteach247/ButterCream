@@ -285,7 +285,10 @@ extern "system" fn flipping() -> u64 {
         }
     }
     larp_recomp::alloc::on_frameheap_flip_begin();
+    heapfeed::turns_on_flip_begin();
     let result = original();
+    heapfeed::turns_on_flip_end();
+    heapfeed::contiguous_advance_frame();
     larp_recomp::alloc::on_frameheap_flip_end();
     if let Some((t, image)) = TABLE.get() {
         // SAFETY: `original()` (`frameheap_flip`) just rotated `g_frameheap_base[h]`
@@ -1581,6 +1584,7 @@ extern "system" fn drawpacket_built(item: usize, model: usize, a: u64, b: u64, e
         let record: usize = unsafe { load(item + t.draw_record_at) };
         if record != 0 {
             heapfeed::written(record, t.draw_record, Event::WriteBack);
+            heapfeed::record_draw92_copy(record, t.draw_record);
         }
     }
     result

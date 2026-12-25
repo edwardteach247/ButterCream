@@ -4578,6 +4578,20 @@ impl Shadow {
         const PAD: u64 = 2 << 16;
         let size = len.next_multiple_of(1 << 16);
         let host = host()?;
+        if !crate::heapfeed::check_on()
+            && crate::heapfeed::space::contiguous_gfx_heap_enabled()
+            && let Some(win) = crate::heapfeed::space::ContiguousWindow::create(host, start, len)
+        {
+            let win = Arc::new(win);
+            let (buffer, fed_direct, gpu) = win.shadow_view();
+            crate::heapfeed::register_contiguous_window(win);
+            let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), gpu, start, len);
+            *shadow.watched.get_mut() = NOT_WATCHED;
+            shadow.fed_direct = fed_direct;
+            shadow.lines = None;
+            shadow.recompute_hot_flags(true, true, false, false, false, false);
+            return Some(shadow);
+        }
         let (buffer, heap, fed_direct) = if !crate::heapfeed::check_on()
             && crate::heapfeed::direct_graphics_heap_enabled()
             && let Some((b, h, d)) = host.uav_buffer_in_heap_direct_at(crate::hostmem::Pool::FedHeap, size, PAD)
@@ -15871,6 +15885,106 @@ pub(crate) struct ExistingL0Heap {
     pub(crate) gpu: u64,
     pub(crate) base: usize,
     pub(crate) size: u64,
+    pub(crate) resident: std::sync::atomic::AtomicBool,
+}
+
+impl ExistingL0Heap {
+    /// Makes the underlying cross-adapter heap resident on demand before first
+    /// GPU bind/read (paired with immediate `Evict()` right after opening).
+    pub(crate) fn ensure_resident(&self, device: &windows::Win32::Graphics::Direct3D12::ID3D12Device) -> bool {
+        if self.resident.load(Ordering::Acquire) {
+            return true;
+        }
+        use windows::core::Interface;
+        let Ok(pageable) = self.heap.cast::<windows::Win32::Graphics::Direct3D12::ID3D12Pageable>() else {
+            return false;
+        };
+        // SAFETY: `self.heap` is a live heap opened on brand-new zero-writer memory.
+        if unsafe { device.MakeResident(&[Some(pageable)]) }.is_ok() {
+            self.resident.store(true, Ordering::Release);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Makes the heap resident on demand via the global `Host` device.
+    pub(crate) fn ensure_resident_on_host(&self) -> bool {
+        let Some(h) = host() else {
+            return false;
+        };
+        self.ensure_resident(&h.device)
+    }
+
+    /// Evicts the underlying cross-adapter heap when idle so pages return to Windows.
+    #[allow(dead_code)]
+    pub(crate) fn evict(&self, device: &windows::Win32::Graphics::Direct3D12::ID3D12Device) {
+        if !self.resident.swap(false, Ordering::AcqRel) {
+            return;
+        }
+        use windows::core::Interface;
+        if let Ok(pageable) = self.heap.cast::<windows::Win32::Graphics::Direct3D12::ID3D12Pageable>() {
+            // SAFETY: caller ensures no active GPU work reads `self.buffer`.
+            let _ = unsafe { device.Evict(&[Some(pageable)]) };
+        }
+    }
+}
+
+/// Brand-new zero-writer guard for `OpenExistingHeapFromAddress*` (`121-cointosser`
+/// `space.rs` / `pieces.rs` invariant): Windows reads and rewrites the first byte of
+/// every opened page during heap creation, silently clobbering concurrent writers on
+/// live/streamed memory. Only explicitly registered brand-new zero-writer regions may
+/// be opened, and each registration is consumed once.
+#[derive(Default)]
+struct BrandNewHeapGuard {
+    registered: std::collections::HashSet<(usize, usize)>,
+    opened: std::collections::HashSet<(usize, usize)>,
+}
+
+impl BrandNewHeapGuard {
+    fn register(&mut self, base: usize, size: usize) -> bool {
+        if !validate_open_existing_heap_args(base, size) || self.opened.contains(&(base, size)) {
+            return false;
+        }
+        self.registered.insert((base, size))
+    }
+
+    fn claim_for_open(&mut self, base: usize, size: usize) -> bool {
+        if !self.registered.remove(&(base, size)) {
+            return false;
+        }
+        self.opened.insert((base, size))
+    }
+
+    fn mark_dirty_or_released(&mut self, base: usize, size: usize) {
+        self.registered.remove(&(base, size));
+    }
+}
+
+static BRAND_NEW_L0_GUARD: std::sync::OnceLock<Mutex<BrandNewHeapGuard>> = std::sync::OnceLock::new();
+
+fn brand_new_l0_guard() -> &'static Mutex<BrandNewHeapGuard> {
+    BRAND_NEW_L0_GUARD.get_or_init(|| Mutex::new(BrandNewHeapGuard::default()))
+}
+
+/// Registers a freshly allocated zero-writer region eligible for a single
+/// `OpenExistingHeapFromAddress*` open followed immediately by `Evict()`.
+#[allow(dead_code)]
+pub(crate) fn register_brand_new_l0_region(base: usize, size: usize) -> bool {
+    brand_new_l0_guard()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .register(base, size)
+}
+
+/// Marks a region dirty/non-brand-new so future `OpenExistingHeapFromAddress*`
+/// calls refuse it cleanly (`0` concurrent page corruption).
+#[allow(dead_code)]
+pub(crate) fn taint_l0_region(base: usize, size: usize) {
+    brand_new_l0_guard()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .mark_dirty_or_released(base, size);
 }
 
 /// Verifies `OpenExistingHeapFromAddress*` 64 KiB alignment and overflow invariants.
@@ -15905,6 +16019,19 @@ pub(crate) fn open_existing_heap_l0(base: usize, size: usize, allow_uav: bool) -
         || !crate::heapfeed::l0_direct_enabled()
         || !validate_open_existing_heap_args(base, size)
     {
+        return None;
+    }
+    if !brand_new_l0_guard()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .claim_for_open(base, size)
+    {
+        crate::heapfeed::record_l0_open_error();
+        tracing::warn!(
+            base = format_args!("{base:#x}"),
+            size = format_args!("{size:#x}"),
+            "heapfeed L0: refused OpenExistingHeapFromAddress* on non-brand-new/unregistered memory (zero-writer invariant)"
+        );
         return None;
     }
     let h = host()?;
@@ -15959,6 +16086,12 @@ pub(crate) fn open_existing_heap_l0(base: usize, size: usize, allow_uav: bool) -
             }
         }
     };
+    // Mandatory immediate `Evict()` right after opening brand-new zero-writer memory:
+    // pages stay unpinned until `ensure_resident()` / `MakeResident()` is called on demand.
+    if let Ok(pageable) = heap.cast::<windows::Win32::Graphics::Direct3D12::ID3D12Pageable>() {
+        // SAFETY: freshly opened brand-new zero-writer heap with zero placed resources bound yet.
+        let _ = unsafe { h.device.Evict(&[Some(pageable)]) };
+    }
     // SAFETY: live ID3D12Heap returned above.
     let heap_size = unsafe { heap.GetDesc() }.SizeInBytes;
     if heap_size < size as u64 {
@@ -16063,7 +16196,34 @@ pub(crate) fn open_existing_heap_l0(base: usize, size: usize, allow_uav: bool) -
         base = format_args!("{base:#x}"),
         size = format_args!("{size:#x}"),
         gpu = format_args!("{gpu:#x}"),
-        "heapfeed L0: opened zero-copy WRITE_BACK heap via OpenExistingHeapFromAddress*"
+        "heapfeed L0: opened zero-copy brand-new WRITE_BACK heap via OpenExistingHeapFromAddress* (evicted until MakeResident)"
     );
-    Some(ExistingL0Heap { buffer, heap, gpu, base, size: size as u64 })
+    Some(ExistingL0Heap {
+        buffer,
+        heap,
+        gpu,
+        base,
+        size: size as u64,
+        resident: std::sync::atomic::AtomicBool::new(false),
+    })
+}
+
+#[cfg(test)]
+mod l0_brand_new_tests {
+    use super::*;
+
+    #[test]
+    fn brand_new_guard_allows_single_open_and_rejects_unregistered_or_tainted() {
+        let mut g = BrandNewHeapGuard::default();
+        assert!(!g.claim_for_open(0x10_0000, 0x1_0000), "unregistered must fail closed");
+        assert!(!g.register(0x10_0001, 0x1_0000), "unaligned base rejected");
+        assert!(g.register(0x10_0000, 0x1_0000));
+        assert!(g.claim_for_open(0x10_0000, 0x1_0000), "first open on brand-new succeeds");
+        assert!(!g.claim_for_open(0x10_0000, 0x1_0000), "re-open rejected");
+        assert!(!g.register(0x10_0000, 0x1_0000), "already-opened range cannot re-register");
+
+        assert!(g.register(0x20_0000, 0x2_0000));
+        g.mark_dirty_or_released(0x20_0000, 0x2_0000);
+        assert!(!g.claim_for_open(0x20_0000, 0x2_0000), "tainted/dirty range rejected");
+    }
 }
