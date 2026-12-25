@@ -11,10 +11,10 @@
 //! unchanged).
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-use windows::Win32::Foundation::{E_FAIL, E_INVALIDARG};
+use windows::Win32::Foundation::{E_FAIL, E_INVALIDARG, E_OUTOFMEMORY};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE, D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT, D3D12_HEAP_DESC,
     D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS, D3D12_HEAP_FLAG_CREATE_NOT_ZEROED, D3D12_HEAP_FLAGS,
@@ -22,7 +22,7 @@ use windows::Win32::Graphics::Direct3D12::{
 };
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, DXGI_MEMORY_SEGMENT_GROUP_LOCAL,
-    DXGI_QUERY_VIDEO_MEMORY_INFO, IDXGIAdapter3, IDXGIFactory4,
+    DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, DXGI_QUERY_VIDEO_MEMORY_INFO, IDXGIAdapter3, IDXGIFactory4,
 };
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
 use windows::core::{GUID, Interface, PCSTR, w};
@@ -38,6 +38,84 @@ const NV_D3D12_HEAP_FLAG_CPUVISIBLE_VIDMEM: u32 = 1;
 /// Stock non-ReBAR RTX 20/30 cards report 200-256 MiB of CVV; only treat CVV as a
 /// Resizable-BAR-class mapped VRAM pool when the aperture exceeds 256 MiB.
 pub(crate) const MIN_EXPANDED_BAR_BYTES: u64 = 256 << 20;
+
+/// BAR1 headroom reserved for the driver and other processes (`02-larpcity 1c664e652`, `#1197`).
+const BAR_RESERVE: u64 = 32 << 20;
+
+/// Consecutive heaps placed in system RAM after which CVV is disabled for the run.
+const MISPLACED_MOST: u32 = 4;
+
+/// Bytes of CVV heaps allowed before re-querying NVAPI free BAR1 (saves ~0.2 ms/query).
+struct Allowance(AtomicU64);
+
+impl Allowance {
+    fn take(&self, bytes: u64, free: impl FnOnce() -> Option<u64>) -> bool {
+        if self.0.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| left.checked_sub(bytes)).is_ok() {
+            return true;
+        }
+        let room = free().unwrap_or(0).saturating_sub(BAR_RESERVE);
+        let fits = bytes <= room;
+        self.0.store(if fits { (room / 2).saturating_sub(bytes) } else { 0 }, Ordering::Relaxed);
+        fits
+    }
+}
+
+static ALLOWANCE: Allowance = Allowance(AtomicU64::new(0));
+static MISPLACED: AtomicU32 = AtomicU32::new(0);
+
+/// Whether CVV has been stopped for this run after [`MISPLACED_MOST`] consecutive spills.
+#[allow(dead_code)]
+pub(crate) fn stopped() -> bool {
+    MISPLACED.load(Ordering::Relaxed) >= MISPLACED_MOST
+}
+
+fn went_to_the_pc(bytes: u64, before: [u64; 2], after: [u64; 2]) -> bool {
+    let card_delta = after[0].saturating_sub(before[0]);
+    let pc_delta = after[1].saturating_sub(before[1]);
+    card_delta < bytes && pc_delta >= bytes
+}
+
+fn check_placed(bytes: u64, before: Option<[u64; 2]>, after: Option<[u64; 2]>) -> windows::core::Result<()> {
+    let (Some(before), Some(after)) = (before, after) else {
+        return Ok(());
+    };
+    if !went_to_the_pc(bytes, before, after) {
+        MISPLACED.store(0, Ordering::Relaxed);
+        return Ok(());
+    }
+    let count = MISPLACED.fetch_add(1, Ordering::Relaxed) + 1;
+    tracing::warn!(
+        bytes,
+        count,
+        max = MISPLACED_MOST,
+        local_before = before[0],
+        local_after = after[0],
+        sys_before = before[1],
+        sys_after = after[1],
+        "NVAPI CVV heap landed in system RAM instead of VRAM; releasing"
+    );
+    if count == MISPLACED_MOST {
+        tracing::warn!("NVAPI CVV disabled for this run after 4 consecutive system-RAM placements");
+        note_status("stopped: driver placed CVV memory in system RAM (4 consecutive)");
+    }
+    Err(windows::core::Error::new(E_OUTOFMEMORY, "CVV heap landed in system RAM"))
+}
+
+/// Actionable diagnostic hint for NVAPI CVV failures (`FN2-P0.10 #5`, `50-larp-nerr 0bc68f8`).
+pub(crate) fn cvv_failure_hint(stage: &str, status: i32) -> String {
+    match stage {
+        "QueryCpuVisibleVidmem" => format!(
+            "NvAPI_D3D12_QueryCpuVisibleVidmem failed ({status}); falling back to 512 MiB CreateHeap2 trial probe (ensure Resizable BAR is enabled in BIOS and NVIDIA DRS `0x000F_00BA`/`0x000F_00BB`/`0x000F_00FF`)"
+        ),
+        "CreateHeap2" => format!(
+            "NvAPI_D3D12_CreateHeap2 failed ({status}); check Resizable BAR in BIOS, driver R465+, and run `larp nv-profile --mb 1024` to apply DRS rBAR settings"
+        ),
+        "CreatePlacedResource" | "Map" => format!(
+            "NVAPI CVV {stage} failed ({status}); verify BAR1 has >32 MiB free headroom or set LARP_CVV=0 to fall back to upload memory"
+        ),
+        _ => format!("NVAPI CVV {stage} failed ({status}); set LARP_CVV=0 to fall back to upload memory"),
+    }
+}
 
 /// Whether CVV was requested via `settings.ini` / F10 (`nvapi_cvv = on`) at boot.
 static ASKED: AtomicBool = AtomicBool::new(false);
@@ -176,16 +254,33 @@ fn trial_delta_proves_local_vram(before: u64, after: u64) -> bool {
 }
 
 fn query_local_vram_usage(device: &ID3D12Device) -> Option<u64> {
+    query_video_memory_groups(device).map(|[local, _]| local)
+}
+
+fn query_video_memory_groups(device: &ID3D12Device) -> Option<[u64; 2]> {
     // SAFETY: plain DXGI adapter query for the device's adapter LUID.
     unsafe {
         let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
         let adapter: IDXGIAdapter3 = factory.EnumAdapterByLuid(device.GetAdapterLuid()).ok()?;
-        let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+        let mut local = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+        let mut non_local = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
         adapter
-            .QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut info)
+            .QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut local)
             .ok()?;
-        Some(info.CurrentUsage)
+        adapter
+            .QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &mut non_local)
+            .ok()?;
+        Some([local.CurrentUsage, non_local.CurrentUsage])
     }
+}
+
+fn query_free_bar1(device: &ID3D12Device) -> Option<u64> {
+    let query = api()?.query_cvv?;
+    let mut total = 0u64;
+    let mut free = 0u64;
+    // SAFETY: valid device pointer and writable out-parameters matching `nvapi.h`.
+    let status = unsafe { query(device.as_raw(), &raw mut total, &raw mut free) };
+    (status == 0 && total > 0).then_some(free)
 }
 
 /// Empirically probes whether `NvAPI_D3D12_CreateHeap2` places a `512 MiB`
@@ -195,7 +290,7 @@ fn probe_cvv_trial(device: &ID3D12Device) -> bool {
     let Some(before) = query_local_vram_usage(device) else {
         return false;
     };
-    let Ok(trial_heap) = create_cpu_visible_heap_with_flags(
+    let Ok(trial_heap) = create_cpu_visible_heap_raw(
         device,
         CVV_TRIAL_HEAP_BYTES,
         D3D12_HEAP_FLAG_CREATE_NOT_ZEROED,
@@ -248,6 +343,7 @@ pub(crate) fn cpu_visible_vidmem(device: &ID3D12Device) -> Option<u64> {
                 status,
                 total,
                 asked = cvv_asked(),
+                hint = %cvv_failure_hint("QueryCpuVisibleVidmem", status),
                 "NvAPI_D3D12_QueryCpuVisibleVidmem unavailable; running 512 MiB CreateHeap2 trial probe"
             );
         }
@@ -265,6 +361,48 @@ pub(crate) fn create_cpu_visible_heap(device: &ID3D12Device, size: u64) -> windo
 }
 
 fn create_cpu_visible_heap_with_flags(
+    device: &ID3D12Device,
+    size: u64,
+    extra_flags: D3D12_HEAP_FLAGS,
+) -> windows::core::Result<ID3D12Heap> {
+    if stopped() {
+        return Err(windows::core::Error::new(E_OUTOFMEMORY, "NVAPI CVV stopped after system-RAM spills"));
+    }
+    let bytes = heap_size_bytes(size).ok_or_else(|| windows::core::Error::from(E_INVALIDARG))?;
+    // Enforce 32 MiB BAR1 headroom whenever `QueryCpuVisibleVidmem` is supported on this driver.
+    if api().and_then(|a| a.query_cvv).is_some() {
+        let mut queried = false;
+        let mut supported = true;
+        let fits = ALLOWANCE.take(bytes, || {
+            queried = true;
+            let free = query_free_bar1(device);
+            supported = free.is_some();
+            free
+        });
+        if queried && supported && !fits {
+            tracing::warn!(
+                bytes,
+                reserve = BAR_RESERVE,
+                hint = %cvv_failure_hint("CreatePlacedResource", E_OUTOFMEMORY.0),
+                "NVAPI CVV skipped: insufficient BAR1 headroom above 32 MiB reserve"
+            );
+            return Err(windows::core::Error::new(E_OUTOFMEMORY, "insufficient BAR1 headroom"));
+        }
+        if !fits && !queried {
+            return Err(windows::core::Error::new(E_OUTOFMEMORY, "insufficient BAR1 headroom"));
+        }
+    }
+    let before = query_video_memory_groups(device);
+    let heap = create_cpu_visible_heap_raw(device, bytes, extra_flags)?;
+    let after = query_video_memory_groups(device);
+    if let Err(err) = check_placed(bytes, before, after) {
+        drop(heap);
+        return Err(err);
+    }
+    Ok(heap)
+}
+
+fn create_cpu_visible_heap_raw(
     device: &ID3D12Device,
     size: u64,
     extra_flags: D3D12_HEAP_FLAGS,
@@ -293,7 +431,7 @@ fn create_cpu_visible_heap_with_flags(
     // returns an owning COM reference to `ID3D12Heap`, which `from_raw` adopts.
     let status = unsafe { (api.create_heap2)(device.as_raw(), &raw const desc, &raw const params, &raw const iid, &raw mut raw) };
     if status != 0 || raw.is_null() {
-        tracing::warn!(status, bytes, "NvAPI_D3D12_CreateHeap2 failed");
+        tracing::warn!(status, bytes, hint = %cvv_failure_hint("CreateHeap2", status), "NvAPI_D3D12_CreateHeap2 failed");
         return Err(windows::core::Error::from(E_FAIL));
     }
     // SAFETY: `raw` is a non-null owning `ID3D12Heap` COM pointer returned by `CreateHeap2`.
@@ -345,5 +483,75 @@ mod tests {
         assert!(!trial_delta_proves_local_vram(1 << 30, (1 << 30) + (256 << 20) - 1));
         assert!(trial_delta_proves_local_vram(1 << 30, (1 << 30) + (256 << 20)));
         assert!(trial_delta_proves_local_vram(1 << 30, (1 << 30) + (512 << 20)));
+    }
+
+    const MIB: u64 = 1 << 20;
+
+    #[test]
+    fn heap_needs_room_beyond_bar_reserve() {
+        let ask = |free: Option<u64>, bytes: u64| Allowance(AtomicU64::new(0)).take(bytes, || free);
+        assert!(ask(Some(BAR_RESERVE + MIB), MIB));
+        assert!(!ask(Some(BAR_RESERVE + MIB - 1), MIB));
+        assert!(!ask(Some(MIB), MIB));
+        assert!(!ask(Some(0), MIB));
+        assert!(!ask(None, MIB));
+    }
+
+    #[test]
+    fn allowance_requeries_after_half_free_bar1() {
+        let allowance = Allowance(AtomicU64::new(0));
+        let asked = std::cell::Cell::new(0u32);
+        let free = std::cell::Cell::new(BAR_RESERVE + 64 * MIB);
+        let mut made = 0u32;
+        while allowance.take(4 * MIB, || {
+            asked.set(asked.get() + 1);
+            Some(free.get())
+        }) {
+            free.set(free.get() - 4 * MIB);
+            made += 1;
+            assert!(free.get() >= BAR_RESERVE);
+        }
+        assert_eq!(made, 16);
+        assert!((3..=8).contains(&asked.get()), "queries={}", asked.get());
+        free.set(BAR_RESERVE + 4 * MIB);
+        assert!(allowance.take(4 * MIB, || Some(free.get())));
+    }
+
+    #[test]
+    fn only_heap_in_system_memory_is_misplaced() {
+        const HEAP: u64 = 4 * MIB;
+        let before = [1000 * MIB, 200 * MIB];
+        assert!(went_to_the_pc(HEAP, before, [before[0], before[1] + HEAP]));
+        assert!(!went_to_the_pc(HEAP, before, [before[0] + HEAP, before[1]]));
+        assert!(!went_to_the_pc(HEAP, before, [before[0] + HEAP, before[1] + HEAP]));
+        assert!(!went_to_the_pc(HEAP, before, before));
+        assert!(!went_to_the_pc(HEAP, before, [before[0] - HEAP, before[1]]));
+    }
+
+    #[test]
+    fn four_consecutive_spills_disable_cvv() {
+        static TEST_LOCK: Mutex<()> = Mutex::new(());
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        MISPLACED.store(0, Ordering::Relaxed);
+        let (before, pc, card) = (Some([0, 0]), Some([0, 4 * MIB]), Some([4 * MIB, 0]));
+        for _ in 1..MISPLACED_MOST {
+            assert!(check_placed(4 * MIB, before, pc).is_err());
+        }
+        assert!(check_placed(4 * MIB, before, card).is_ok());
+        assert!(check_placed(4 * MIB, None, pc).is_ok());
+        for _ in 0..MISPLACED_MOST {
+            assert!(!stopped());
+            assert!(check_placed(4 * MIB, before, pc).is_err());
+        }
+        assert!(stopped());
+        MISPLACED.store(0, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn cvv_failure_hint_names_stage_and_rebar() {
+        assert!(cvv_failure_hint("QueryCpuVisibleVidmem", -104).contains("0x000F_00BA"));
+        assert!(cvv_failure_hint("CreateHeap2", -1).contains("Resizable BAR"));
+        assert!(cvv_failure_hint("CreatePlacedResource", -2147024882).contains("32 MiB"));
+        assert!(cvv_failure_hint("Map", -2147467259).contains("LARP_CVV=0"));
     }
 }

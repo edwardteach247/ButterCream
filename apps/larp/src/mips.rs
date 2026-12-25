@@ -238,7 +238,21 @@ impl At {
         // SAFETY: `tex_release_ref(texture)`.
         unsafe { self.call1(self.m.calls.release_ref, texture) };
     }
-    fn set_min_mip(&self, texture: u64, first: u32) {
+    /// The texture's view from level `first` on; `caller` (the title call RVA this replaces)
+    /// and its class are logged once if the texture has no view (`+0x28 == 0`), avoiding an AV
+    /// inside the title's `desc_texture_srv_set_min_mip` (`02-larpcity eb3e34e56`, `#1159`).
+    fn set_min_mip(&self, texture: u64, first: u32, caller: u64, class: Class) {
+        // SAFETY: the title's texture object stores its view pointer at +0x28.
+        if !has_view(texture, |texture| unsafe { get::<u64>(texture + 0x28) }) {
+            warn(Warn::NoView, || {
+                format!(
+                    "texture {texture:#x} has no view to show its levels from {first} on (in place of {caller:#x}, class {:#x}, late view: {}); skipped",
+                    class.key(),
+                    class.late_view()
+                )
+            });
+            return;
+        }
         // SAFETY: `desc_texture_srv_set_min_mip(texture, 2, first)`.
         unsafe { self.call3(self.m.calls.set_min_mip, texture, 2, u64::from(first)) };
     }
@@ -444,10 +458,17 @@ fn set_memory(texture: u64, value: u64) {
     unsafe { put(texture as usize + 0x18, value) }
 }
 
+/// Whether a title texture object has a non-null view pointer at `+0x28`.
+fn has_view(texture: u64, view_at: impl FnOnce(usize) -> u64) -> bool {
+    texture != 0 && view_at(texture as usize) != 0
+}
+
 /// What a premise of these replacements that turns out wrong looks like;
 /// each said once (a release build prints them).
 #[derive(Clone, Copy)]
 enum Warn {
+    /// A texture whose view is to be updated has none (`+0x28 == 0` or null texture).
+    NoView,
     /// A value the title gives back, or asks about, as a handle is not one.
     NotHandle,
     /// A small handle given back with no size counted for it, or at another
@@ -480,7 +501,7 @@ enum Warn {
     RampTexture,
 }
 
-static WARNED: [AtomicBool; 11] = [const { AtomicBool::new(false) }; 11];
+static WARNED: [AtomicBool; 12] = [const { AtomicBool::new(false) }; 12];
 
 fn warn(kind: Warn, what: impl FnOnce() -> String) {
     if !WARNED[kind as usize].swap(true, Ordering::Relaxed) {
@@ -907,7 +928,7 @@ fn drop_levels(t: &At, texinfo: usize, entry: Entry, counter: &mut i32) {
     if keep {
         // 0x1443C4F88
         t.take_storage(slot.texture(), 0);
-        t.set_min_mip(slot.texture(), 0);
+        t.set_min_mip(slot.texture(), 0, 0x1_443C_4F88, class);
     } else {
         // 0x1443C4F5F
         t.release_ref(slot.texture());
@@ -950,7 +971,7 @@ extern "system" fn release_levels(texinfo: u64, entry: u64) -> u64 {
             let first = slot.shown(class);
             if class.late_view() {
                 // 0x140121E9A
-                t.set_min_mip(slot.texture(), first);
+                t.set_min_mip(slot.texture(), first, 0x1_4012_1E9A, class);
             } else {
                 // 0x140121E82
                 t.slot_set_min_mip(texinfo, first);
@@ -1094,7 +1115,7 @@ fn swap_levels(t: &At, texinfo: usize, entry: Entry) {
     // 0x1443C4D1E
     if !class.late_view() || entry.memory() == 0 {
         // 0x1443C4D8B
-        t.set_min_mip(slot.texture(), slot.shown(class));
+        t.set_min_mip(slot.texture(), slot.shown(class), 0x1_443C_4D8B, class);
     }
 }
 
@@ -1386,10 +1407,19 @@ extern "system" fn write_view(view: u64, texture: u64, params: u64) -> u64 {
 /// other kind, where the title shifted the description to start at the
 /// level (a range laid out coarsest first, cut at its address).
 extern "system" fn rewrite_view(view: u64, first: u64, mode: u64) -> u64 {
-    let t = at();
+    if view == 0 {
+        return 0;
+    }
     let view = view as usize;
     // SAFETY: the title's view and its texture.
     let tex = unsafe { get::<usize>(view + 8) };
+    if tex == 0 {
+        warn(Warn::NoView, || {
+            format!("rewrite_view called with view {view:#x} whose texture pointer (+8) is null; skipped")
+        });
+        return 0;
+    }
+    let t = at();
     let slot = unsafe { get::<u64>(view + 0x18) };
     let tb = |o: usize| unsafe { get::<u8>(tex + o) };
     let format = u32::from(tb(0x3F));
@@ -3023,5 +3053,23 @@ mod ramp_tests {
         layer::keep_ramp_in(rk::OFF, handle, rk::FORMAT, &placed);
         assert!(matches!(layer::kept_ramp(handle), rk::Answer::Nothing));
         layer::field_names(handle, false);
+    }
+}
+
+#[cfg(test)]
+mod view_tests {
+    use super::{has_view, rewrite_view};
+
+    #[test]
+    fn missing_view_or_texture_is_skipped_without_deref() {
+        assert_eq!(rewrite_view(0, 3, 2), 0);
+        assert!(!has_view(0, |_| panic!("must not read address 0")));
+        assert!(!has_view(0x1000, |at| {
+            assert_eq!(at, 0x1000);
+            0
+        }));
+        assert!(has_view(0x1000, |_| 0x2000));
+        let mut fake_view = [0u64; 4];
+        assert_eq!(rewrite_view(fake_view.as_mut_ptr() as u64, 2, 2), 0);
     }
 }

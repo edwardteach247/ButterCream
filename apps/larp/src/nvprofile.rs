@@ -19,6 +19,13 @@ pub const SHADER_HEAP_SETTING: u32 = 0x001A_BC0F;
 pub const SHADER_DISK_CACHE_PATH_SETTING: u32 = 0x0019_9FFF;
 /// The driver setting: NVIDIA `PS_SHADERDISKCACHE_MAX_SIZE` in MiB (`DWORD`).
 pub const SHADER_DISK_CACHE_MAX_SIZE_SETTING: u32 = 0x00AC_8497;
+/// NVIDIA DRS Resizable BAR profile settings (`rBAR - Feature`, `rBAR - Options`, `rBAR - Size Limit`)
+/// enabled best-effort alongside `0x001A_BC0F` (`50-larp-nerr 0bc68f8`).
+pub const RBAR_FEATURE_SETTING: u32 = 0x000F_00BA;
+pub const RBAR_OPTIONS_SETTING: u32 = 0x000F_00BB;
+pub const RBAR_SIZE_LIMIT_SETTING: u32 = 0x000F_00FF;
+/// Minimum profile ReBAR size limit (1 GiB, encoded as binary `u64`).
+pub const RBAR_MIN_SIZE_LIMIT: u64 = 1 << 30;
 /// `PS_SHADERDISKCACHE_MAX_SIZE` value for an unlimited shader disk cache.
 pub const SHADER_DISK_CACHE_UNLIMITED: u32 = u32::MAX;
 /// Minimum finite shader disk-cache cap accepted when configuring a profile (MiB).
@@ -33,6 +40,7 @@ pub const SIZES_MB: [u32; 2] = [1024, 2048];
 /// Fits inside `NvMemMapStoragex.dll`'s 256-unit buffer with room for `\<16-hex-id>.nvph` + NUL.
 const MAX_DXCACHE_DIR_UTF16: usize = 230;
 const NVDRS_DWORD_TYPE: u32 = 0;
+const NVDRS_BINARY_TYPE: u32 = 1;
 const NVDRS_WSTRING_TYPE: u32 = 3;
 const DRIVE_FIXED: u32 = 3;
 const DRIVE_RAMDISK: u32 = 6;
@@ -140,6 +148,19 @@ fn decode_wstring(src: &[u8; 4100]) -> Option<String> {
         .take_while(|&u| u != 0)
         .collect();
     (!units.is_empty()).then(|| String::from_utf16_lossy(&units))
+}
+
+/// Encodes a `u64` into an `NVDRS_BINARY_SETTING` union slot (`u32` byte length + LE payload).
+fn encode_binary_u64(value: u64, dst: &mut [u8; 4100]) {
+    dst.fill(0);
+    dst[..4].copy_from_slice(&8u32.to_le_bytes());
+    dst[4..12].copy_from_slice(&value.to_le_bytes());
+}
+
+/// Decodes a `u64` from an `NVDRS_BINARY_SETTING` union slot when `length >= 8`.
+fn decode_binary_u64(src: &[u8; 4100]) -> Option<u64> {
+    let len = u32::from_le_bytes(src[..4].try_into().ok()?);
+    (len >= 8).then(|| u64::from_le_bytes(src[4..12].try_into().expect("8 bytes")))
 }
 
 /// Parses `--dxcache-mb`: finite `4096..=1048576` MiB or `unlimited`.
@@ -624,6 +645,53 @@ impl Drs {
         Ok(())
     }
 
+    fn get_binary_u64(&self, profile: Handle, id: u32, what: &str) -> Result<Option<u64>> {
+        Ok(self
+            .get_setting(profile, id, NVDRS_BINARY_TYPE, what)?
+            .and_then(|s| decode_binary_u64(&s.current)))
+    }
+
+    fn set_binary_u64(&self, profile: Handle, id: u32, value: u64) -> Result<()> {
+        let mut setting = zeroed::<Setting>();
+        setting.version = version::<Setting>(1);
+        setting.id = id;
+        setting.kind = NVDRS_BINARY_TYPE;
+        encode_binary_u64(value, &mut setting.current);
+        // SAFETY: live session, valid profile handle, versioned BINARY setting.
+        let status = unsafe { (self.api.set_setting)(self.session, profile, &mut *setting) };
+        if status != OK {
+            return Err(write_failed("NvAPI_DRS_SetSetting", status));
+        }
+        Ok(())
+    }
+
+    /// Best-effort Resizable BAR profile enablement (`50-larp-nerr 0bc68f8`).
+    /// Never fails shader-heap setup on drivers that reject rBAR DRS IDs.
+    fn ensure_rbar(&self, profile: Handle) -> bool {
+        let mut changed = false;
+        for (id, want, what) in [
+            (RBAR_FEATURE_SETTING, 1u32, "rBAR feature"),
+            (RBAR_OPTIONS_SETTING, 1u32, "rBAR options"),
+        ] {
+            let needs_write = match self.get_dword(profile, id, what) {
+                Ok(cur) => cur != Some(want),
+                Err(_) => continue,
+            };
+            if needs_write && self.set_dword(profile, id, want).is_ok() {
+                changed = true;
+            }
+        }
+        if let Ok(cur_limit) = self.get_binary_u64(profile, RBAR_SIZE_LIMIT_SETTING, "rBAR size limit") {
+            let want_limit = cur_limit.unwrap_or(0).max(RBAR_MIN_SIZE_LIMIT);
+            if cur_limit != Some(want_limit)
+                && self.set_binary_u64(profile, RBAR_SIZE_LIMIT_SETTING, want_limit).is_ok()
+            {
+                changed = true;
+            }
+        }
+        changed
+    }
+
     fn heap(&self, profile: Handle) -> Result<Option<u32>> {
         self.get_dword(profile, SHADER_HEAP_SETTING, "shader heap")
     }
@@ -729,6 +797,9 @@ trait DrsBackend {
     fn dxcache_cap(&self, profile: Self::ProfileHandle) -> Result<Option<u32>>;
     fn global_dxcache_cap(&self) -> Result<Option<u32>>;
     fn global_or_base_heap(&self) -> Result<Option<u32>>;
+    fn ensure_rbar(&mut self, _profile: Self::ProfileHandle) -> bool {
+        false
+    }
     fn save(&mut self) -> Result<()>;
 }
 
@@ -787,9 +858,17 @@ impl DrsBackend for Drs {
         Drs::global_or_base_heap(self)
     }
 
+    fn ensure_rbar(&mut self, profile: Handle) -> bool {
+        Drs::ensure_rbar(self, profile)
+    }
+
     fn save(&mut self) -> Result<()> {
         Drs::save(self)
     }
+}
+
+fn apply_rbar_to<B: DrsBackend>(drs: &mut B, profile: B::ProfileHandle) -> bool {
+    drs.ensure_rbar(profile)
 }
 
 fn apply_options<B: DrsBackend>(
@@ -799,6 +878,13 @@ fn apply_options<B: DrsBackend>(
 ) -> Result<()> {
     if let Some(mb) = opts.heap_mb {
         drs.set_heap(profile, bytes_of(mb))?;
+        let rbar_changed = apply_rbar_to(drs, profile);
+        if rbar_changed {
+            tracing::info!(
+                rbar_min_gib = RBAR_MIN_SIZE_LIMIT >> 30,
+                "NVIDIA DRS: enabled Resizable BAR profile settings alongside shader heap"
+            );
+        }
     }
     if let Some(ref dir) = opts.dxcache_dir {
         drs.set_dxcache_dir(profile, dir)?;
@@ -1394,5 +1480,64 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(slash.profile, 9);
+    }
+
+    #[test]
+    fn binary_u64_round_trip_and_short_length_rejected() {
+        let mut buf = [0xAAu8; 4100];
+        encode_binary_u64(RBAR_MIN_SIZE_LIMIT, &mut buf);
+        assert_eq!(u32::from_le_bytes(buf[..4].try_into().unwrap()), 8);
+        assert_eq!(decode_binary_u64(&buf), Some(RBAR_MIN_SIZE_LIMIT));
+        buf[..4].copy_from_slice(&4u32.to_le_bytes());
+        assert_eq!(decode_binary_u64(&buf), None);
+        let large = 4u64 << 30;
+        encode_binary_u64(large, &mut buf);
+        assert_eq!(decode_binary_u64(&buf), Some(large));
+    }
+
+    #[test]
+    fn apply_options_enables_rbar_only_when_configuring_shader_heap() {
+        #[derive(Default)]
+        struct FakeDrs {
+            heap: Option<u32>,
+            rbar_calls: u32,
+        }
+        impl DrsBackend for FakeDrs {
+            type ProfileHandle = u32;
+            fn find_profile(&self, _: &str) -> Result<Option<u32>> { Ok(Some(1)) }
+            fn create_profile(&mut self, _: &str) -> Result<u32> { Ok(1) }
+            fn application(&self, _: &str) -> Result<Option<MatchedApp<u32>>> { Ok(None) }
+            fn profile_name(&self, _: u32) -> Result<String> { Ok(PROFILE.into()) }
+            fn heap(&self, _: u32) -> Result<Option<u32>> { Ok(self.heap) }
+            fn dxcache_dir(&self, _: u32) -> Result<Option<String>> { Ok(None) }
+            fn add_app(&mut self, _: u32, _: &str) -> Result<()> { Ok(()) }
+            fn set_heap(&mut self, _: u32, bytes: u32) -> Result<()> { self.heap = Some(bytes); Ok(()) }
+            fn set_dxcache_dir(&mut self, _: u32, _: &str) -> Result<()> { Ok(()) }
+            fn set_dxcache_cap(&mut self, _: u32, _: u32) -> Result<()> { Ok(()) }
+            fn dxcache_cap(&self, _: u32) -> Result<Option<u32>> { Ok(None) }
+            fn global_dxcache_cap(&self) -> Result<Option<u32>> { Ok(None) }
+            fn global_or_base_heap(&self) -> Result<Option<u32>> { Ok(None) }
+            fn ensure_rbar(&mut self, _: u32) -> bool { self.rbar_calls += 1; true }
+            fn save(&mut self) -> Result<()> { Ok(()) }
+        }
+        let mut fake = FakeDrs::default();
+        let cache_only = InstallOptions {
+            heap_mb: None,
+            dxcache_dir: Some(r"C:\Cache\nv".to_owned()),
+            dxcache_mb: None,
+            allow_existing_profile: false,
+        };
+        apply_options(&mut fake, 1, &cache_only).unwrap();
+        assert_eq!(fake.rbar_calls, 0);
+
+        let with_heap = InstallOptions {
+            heap_mb: Some(1024),
+            dxcache_dir: None,
+            dxcache_mb: None,
+            allow_existing_profile: false,
+        };
+        apply_options(&mut fake, 1, &with_heap).unwrap();
+        assert_eq!(fake.heap, Some(bytes_of(1024)));
+        assert_eq!(fake.rbar_calls, 1);
     }
 }

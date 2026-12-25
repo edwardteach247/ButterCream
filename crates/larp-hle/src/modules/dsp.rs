@@ -57,6 +57,67 @@ static DSP_SILENT_IR_BYPASSED: AtomicU64 = AtomicU64::new(0);
 static DSP_SILENT_FALLBACKS: AtomicU64 = AtomicU64::new(0);
 static DSP_NONFINITE_RESETS: AtomicU64 = AtomicU64::new(0);
 static DSP_PREFREE_EVICTIONS: AtomicU64 = AtomicU64::new(0);
+static DSP_DRY_BYPASSED: AtomicU64 = AtomicU64::new(0);
+
+const AUTO_GAIN_MIN: f32 = 0.25;
+const AUTO_GAIN_MAX: f32 = 4.0;
+
+fn parse_bypass_gain_for(spec: Option<&str>, response_level: f32) -> f32 {
+    let safe_level = if response_level.is_finite() && response_level > 0.0 {
+        response_level
+    } else {
+        1.0
+    };
+    let Some(raw) = spec.map(str::trim).filter(|s| !s.is_empty()) else {
+        return safe_level;
+    };
+    if raw.eq_ignore_ascii_case("auto") {
+        return safe_level.clamp(AUTO_GAIN_MIN, AUTO_GAIN_MAX);
+    }
+    if raw.eq_ignore_ascii_case("off") {
+        return 1.0;
+    }
+    let db_str = raw
+        .strip_suffix("dB")
+        .or_else(|| raw.strip_suffix("db"))
+        .unwrap_or(raw)
+        .trim();
+    match db_str.parse::<f32>() {
+        Ok(db) if db.is_finite() => 10f32.powf(db.clamp(-24.0, 24.0) / 20.0),
+        _ => 1.0,
+    }
+}
+
+fn bypass_gain(response_level: f32) -> f32 {
+    static SPEC: OnceLock<Option<String>> = OnceLock::new();
+    let spec = SPEC.get_or_init(|| std::env::var("LARP_DSP_BYPASS_GAIN").ok());
+    parse_bypass_gain_for(spec.as_deref(), response_level)
+}
+
+/// Dry bypass of a convolution stream with a linear gain ramp (`86-aetos 758bf4f`),
+/// silencing non-finite input/output samples. Safe when `input` and `output` alias.
+fn dry_passthrough(input: &[f32], output: &mut [f32], gains: [f32; 2]) -> u64 {
+    let n = output.len().min(input.len());
+    let step = (gains[1] - gains[0]) / n.max(1) as f32;
+    let mut bad = 0u64;
+    for i in 0..n {
+        let sample = input[i];
+        let clean_in = if sample.is_finite() {
+            sample
+        } else {
+            bad += 1;
+            0.0
+        };
+        let value = clean_in * (gains[0] + step * i as f32);
+        output[i] = if value.is_finite() {
+            value
+        } else {
+            bad += 1;
+            0.0
+        };
+    }
+    bad
+}
 
 /// Returns `(dsp_blocks_processed, dsp_silent_ir_bypassed, dsp_silent_fallbacks)`.
 #[allow(dead_code)]
@@ -507,6 +568,7 @@ struct StreamInner {
     frames: u32,
     channels: u32,
     has_convolution: bool,
+    dry_bypass_gain: Option<f32>,
     ir_start: usize,
     ir_end: usize,
     last_input: AtomicUsize,
@@ -907,16 +969,31 @@ fn valid(desc: &StreamDesc) -> bool {
     shape && (options & STEREO_OPTIONS == 0 || channels >= 2)
 }
 
+fn convolve_disabled_by(get: impl Fn(&str) -> Option<String>) -> bool {
+    ["LARP_DSP_CONVOLVE", "LARP_DSP_CONVOLUTION", "LARP_AUDIO_REVERB"]
+        .into_iter()
+        .any(|name| get(name).is_some_and(|v| v.trim() == "0"))
+}
+
 fn convolution_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = ["LARP_DSP_CONVOLUTION", "LARP_AUDIO_REVERB"]
-            .into_iter()
-            .all(|name| std::env::var(name).map_or(true, |value| value.trim() != "0"));
+        let on = !convolve_disabled_by(|name| std::env::var(name).ok());
         if !on {
-            tracing::info!("audio DSP: convolution reverb disabled");
+            tracing::info!(
+                dry_bypass = dry_bypass_enabled(),
+                "audio DSP: convolution reverb disabled"
+            );
         }
         on
+    })
+}
+
+fn dry_bypass_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_DSP_CONVOLVE").is_ok_and(|v| v.trim() == "0")
+            || std::env::var("LARP_DSP_DRY_BYPASS").is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true"))
     })
 }
 
@@ -955,12 +1032,15 @@ pub extern "system" fn XDspActivate(
     {
         return E_OUTOFMEMORY;
     }
-    let conv = if kind == CONVOLUTION && convolution_enabled() {
+    let conv_on = convolution_enabled();
+    let conv = if kind == CONVOLUTION && conv_on {
         ConvolutionState::from_desc(desc)
     } else {
         None
     };
     let has_convolution = conv.is_some();
+    let dry_bypass_gain = (!conv_on && kind == CONVOLUTION && dry_bypass_enabled())
+        .then(|| bypass_gain(1.0));
     let (ir_start, ir_end) = if !desc.ir.is_null() && desc.ir_floats > 0 {
         let start = desc.ir as usize;
         let len_bytes = (desc.ir_floats as usize).saturating_mul(std::mem::size_of::<f32>());
@@ -977,6 +1057,7 @@ pub extern "system" fn XDspActivate(
         frames: desc.frames,
         channels: desc.channels,
         has_convolution,
+        dry_bypass_gain,
         ir_start,
         ir_end,
         last_input: AtomicUsize::new(0),
@@ -1099,6 +1180,20 @@ pub extern "system" fn XDspSubmitCommand(
                 // SAFETY: title provides `block * channels` floats for both input and output;
                 // `process_raw` copies into disjoint scratch buffers first so `input == output` is safe.
                 unsafe { conv.process_raw(command.input, command.output, command.gains) };
+            } else if let Some(gain) = inner.dry_bypass_gain
+                && !command.input.is_null()
+            {
+                let samples = (inner.frames * inner.channels) as usize;
+                let gains = [command.gains[0] * gain, command.gains[1] * gain];
+                // SAFETY: title supplies `samples` f32s for both buffers; `dry_passthrough` reads before writing.
+                let (input, output) = unsafe {
+                    (
+                        std::slice::from_raw_parts(command.input, samples),
+                        std::slice::from_raw_parts_mut(command.output, samples),
+                    )
+                };
+                let _bad = dry_passthrough(input, output, gains);
+                DSP_DRY_BYPASSED.fetch_add(1, Ordering::Relaxed);
             } else {
                 let samples = (inner.frames * inner.channels) as usize;
                 // SAFETY: the title's output buffer holds one block of the stream (`samples` f32s).
@@ -1744,5 +1839,32 @@ mod tests {
         assert!(unsafe { &*status2 }.completed.load(Ordering::Acquire) >= ticket);
         assert_eq!(XDspDeactivate(stream2), S_OK);
         assert_eq!(XDspDisconnect(dsp), S_OK);
+    }
+
+    #[test]
+    fn dry_passthrough_ramps_gain_and_silences_nonfinite() {
+        let input = [1.0f32, f32::NAN, 2.0, f32::INFINITY];
+        let mut output = [0.0f32; 4];
+        let bad = dry_passthrough(&input, &mut output, [0.0, 2.0]);
+        assert_eq!(bad, 2);
+        assert!(output.iter().all(|s| s.is_finite()));
+        assert_eq!(output[0], 0.0);
+        assert_eq!(output[1], 0.0);
+        assert!((output[2] - 2.0).abs() < 1e-6);
+        assert_eq!(output[3], 0.0);
+    }
+
+    #[test]
+    fn bypass_gain_handles_auto_db_and_off() {
+        assert_eq!(parse_bypass_gain_for(None, 3.0), 3.0);
+        assert_eq!(parse_bypass_gain_for(Some("auto"), 0.01), AUTO_GAIN_MIN);
+        assert_eq!(parse_bypass_gain_for(Some("auto"), 1000.0), AUTO_GAIN_MAX);
+        assert_eq!(parse_bypass_gain_for(Some("auto"), f32::NAN), 1.0);
+        assert_eq!(parse_bypass_gain_for(Some("off"), 3.0), 1.0);
+        assert!((parse_bypass_gain_for(Some("6"), 1.0) - 1.9953).abs() < 1e-3);
+        assert!((parse_bypass_gain_for(Some("-6 dB"), 1.0) - 0.5012).abs() < 1e-3);
+        assert_eq!(parse_bypass_gain_for(Some("nonsense"), 1.0), 1.0);
+        assert!(convolve_disabled_by(|k| (k == "LARP_DSP_CONVOLVE").then(|| "0".into())));
+        assert!(!convolve_disabled_by(|_| None));
     }
 }

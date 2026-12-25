@@ -338,6 +338,22 @@ fn readable_version(v: &Version) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Whether version folder `version` inside container folder `dir` has a
+/// readable manifest naming that container (`02-larpcity e55155691`, `#499`).
+fn names_this(dir: &Path, version: &Path) -> bool {
+    let Some(name) = std::fs::read(version.join(MANIFEST))
+        .ok()
+        .and_then(|b| parse_manifest(&b))
+        .map(|mut n| n.swap_remove(0))
+    else {
+        return false;
+    };
+    let expected = container_dir(Path::new(""), &name);
+    dir.file_name()
+        .zip(expected.file_name())
+        .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+}
+
 /// Checks whether committed version `number` inside `dir` has a valid manifest,
 /// matching sentinel count, matching container folder name, and all blob files.
 fn is_whole_version(dir: &Path, number: u64) -> bool {
@@ -748,7 +764,13 @@ fn current_inner(
             if Some(*old) == began {
                 continue;
             }
-            let _ = std::fs::remove_dir_all(dir.join(format!("v{old}")));
+            let old = dir.join(format!("v{old}"));
+            if names_this(dir, &old) {
+                let _ = std::fs::remove_dir_all(&old);
+            } else {
+                // Only remove an empty leftover directory; never wipe a foreign/unreadable folder.
+                let _ = std::fs::remove_dir(&old);
+            }
         }
         return Ok(Some(Version { dir: path, highest, name, display, blobs, blob_sizes }));
     }
@@ -2657,6 +2679,25 @@ mod read_tests {
         let recovered = scan_result_with(&root, true, None, &oor).unwrap();
         assert_eq!(recovered.found.len(), 2);
         assert!(oor.lock().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn current_prunes_only_matching_old_versions_or_empty_leftovers() {
+        let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("larp-xgamesave-names-{}-{unique}", std::process::id()));
+        let dir = container_dir(&root, "Campaign");
+        commit(&dir, 1, "Campaign", "One", &[("s", Source::Data(b"old-own"))]).unwrap();
+        commit(&dir, 2, "OtherSlot", "Foreign", &[("s", Source::Data(b"keep-foreign"))]).unwrap();
+        std::fs::create_dir_all(dir.join("v3")).unwrap();
+        commit(&dir, 4, "Campaign", "Latest", &[("s", Source::Data(b"cur"))]).unwrap();
+        let began = Mutex::new(BTreeMap::new());
+        let cur = current_inner(&dir, false, &began).unwrap().unwrap();
+        assert_eq!(cur.name, "Campaign");
+        assert!(!dir.join("v1").exists(), "matching older version pruned");
+        assert!(dir.join("v2").join("0").is_file(), "foreign older version preserved");
+        assert!(!dir.join("v3").exists(), "empty leftover directory removed");
+        assert!(dir.join("v4").is_dir(), "latest version kept");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -2066,24 +2066,63 @@ pub fn finished_with(
 
 /// Like [`finished_with`], but the result comes from `work`, run on a
 /// thread of ours; the call stays pending until it returns (a dialog, say).
+/// If `XAsyncCancel` arrives first, `cancel` runs once on the cancelling
+/// thread so blocking work can close promptly (`02-larpcity 102514e1a`, `#1051`).
 pub fn pending_with(
     block: *mut AsyncBlock,
     identity: *const c_void,
     work: impl FnOnce() -> Result<Vec<u8>, HRESULT> + Send + 'static,
+    cancel: impl FnOnce() + Send + 'static,
 ) -> HRESULT {
-    type Data = Mutex<(Option<Box<dyn FnOnce() -> Result<Vec<u8>, HRESULT> + Send>>, Vec<u8>)>;
+    type WorkFn = Box<dyn FnOnce() -> Result<Vec<u8>, HRESULT> + Send>;
+    type CancelFn = Box<dyn FnOnce() + Send>;
+    struct PendingData {
+        inner: Mutex<(Option<WorkFn>, Option<CancelFn>, Vec<u8>)>,
+        cleaned: AtomicBool,
+    }
     extern "system" fn provider(op: u32, data: *const ProviderData) -> HRESULT {
-        // SAFETY: the runtime passes valid provider data; the context is the
-        // boxed state until cleanup frees it.
+        // SAFETY: the runtime passes valid provider data; the context holds an
+        // owned `Arc<PendingData>` reference until `OP_CLEANUP` consumes it once.
         let data = unsafe { &*data };
-        let state = data.context.cast::<Data>();
+        let state = data.context.cast::<PendingData>();
         match op {
-            // SAFETY: boxed in `pending_with`; nothing runs after cleanup.
-            OP_CLEANUP => drop(unsafe { Box::from_raw(state) }),
+            OP_CANCEL => {
+                let cancel = {
+                    // SAFETY: `OP_CLEANUP` has not run yet.
+                    let pending = unsafe { &*state };
+                    pending
+                        .inner
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .1
+                        .take()
+                };
+                if let Some(cancel) = cancel {
+                    cancel();
+                }
+            }
+            OP_CLEANUP => {
+                // SAFETY: owned `Arc` reference from `pending_with`.
+                let arc = unsafe { Arc::from_raw(state) };
+                if arc.cleaned.swap(true, Ordering::AcqRel) {
+                    // Defensive against duplicate cleanup; restore refcount leak-free? Never hit under runtime.
+                    std::mem::forget(arc);
+                }
+            }
             OP_BEGIN => {
-                // SAFETY: as above; cleanup waits for completion.
-                let work = unsafe { &*state }.lock().unwrap_or_else(|e| e.into_inner()).0.take();
-                let (block, state) = (data.block as usize, state as usize);
+                // SAFETY: `OP_CLEANUP` cannot run before `OP_BEGIN` returns.
+                let (work, worker_state) = unsafe {
+                    Arc::increment_strong_count(state);
+                    let worker_state = Arc::from_raw(state);
+                    let work = worker_state
+                        .inner
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .0
+                        .take();
+                    (work, worker_state)
+                };
+                let block = data.block as usize;
                 std::thread::spawn(move || {
                     larp_tracy::thread_name("xasync: asynchronous work");
                     // (Its completion can run the title's callback on this thread.)
@@ -2094,30 +2133,37 @@ pub fn pending_with(
                         Err(hr) => (*hr, 0),
                     };
                     if let Ok(bytes) = result {
-                        // SAFETY: the call is pending, so its state lives.
-                        let state = unsafe { &*(state as *const Data) };
-                        state.lock().unwrap_or_else(|e| e.into_inner()).1 = bytes;
+                        worker_state
+                            .inner
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .2 = bytes;
                     }
+                    // Keep `worker_state` alive across `XAsyncComplete` so `context` stays valid.
                     XAsyncComplete(block as *mut AsyncBlock, hr, len);
+                    drop(worker_state);
                 });
             }
             // SAFETY: as above; the runtime checked the buffer's size.
             OP_GET_RESULT => unsafe {
-                let state = (*state).lock().unwrap_or_else(|e| e.into_inner());
+                let inner = (*state).inner.lock().unwrap_or_else(|e| e.into_inner());
                 data.buffer
                     .cast::<u8>()
-                    .copy_from(state.1.as_ptr(), state.1.len());
+                    .copy_from(inner.2.as_ptr(), inner.2.len());
             },
             _ => {}
         }
         S_OK
     }
-    let state: Box<Data> = Box::new(Mutex::new((Some(Box::new(work)), Vec::new())));
-    let context = Box::into_raw(state);
-    let hr = XAsyncBegin(block, context.cast(), identity, std::ptr::null(), Some(provider));
+    let state = Arc::new(PendingData {
+        inner: Mutex::new((Some(Box::new(work)), Some(Box::new(cancel)), Vec::new())),
+        cleaned: AtomicBool::new(false),
+    });
+    let context = Arc::into_raw(state);
+    let hr = XAsyncBegin(block, context.cast_mut().cast(), identity, std::ptr::null(), Some(provider));
     if hr < 0 {
         // SAFETY: refused before the call existed; still ours.
-        drop(unsafe { Box::from_raw(context) });
+        drop(unsafe { Arc::from_raw(context) });
     }
     hr
 }
@@ -3084,6 +3130,44 @@ mod tests {
         XAsyncComplete(own_addr as *mut AsyncBlock, S_OK, 128);
         assert_eq!(XAsyncGetStatus(&mut block, false), E_PENDING);
         XAsyncCancel(&mut block);
+        XTaskQueueCloseHandle(q);
+    }
+
+    #[test]
+    fn pending_with_invokes_cancel_once_before_worker_finishes() {
+        let q = manual_queue();
+        let mut block = AsyncBlock {
+            queue: q,
+            context: std::ptr::null_mut(),
+            callback: None,
+            internal: [0; 4],
+        };
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let (cancel_tx, cancel_rx) = std::sync::mpsc::channel::<()>();
+        let identity = 0x1111usize as *const c_void;
+        assert_eq!(
+            pending_with(
+                &mut block,
+                identity,
+                move || {
+                    let _ = rx.recv();
+                    let _ = done_tx.send(());
+                    Ok(vec![1, 2, 3, 4])
+                },
+                move || {
+                    let _ = cancel_tx.send(());
+                },
+            ),
+            S_OK
+        );
+        XAsyncCancel(&mut block);
+        XAsyncCancel(&mut block);
+        assert!(cancel_rx.recv_timeout(std::time::Duration::from_secs(2)).is_ok());
+        assert!(cancel_rx.try_recv().is_err());
+        let _ = tx.send(());
+        assert!(done_rx.recv_timeout(std::time::Duration::from_secs(2)).is_ok());
+        assert_eq!(XAsyncGetStatus(&mut block, false), E_ABORT);
         XTaskQueueCloseHandle(q);
     }
 }

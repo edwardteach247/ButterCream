@@ -1326,16 +1326,20 @@ impl<'a> DecoderContext<'a> {
         self.live.set_field(word, shift, bits, value);
     }
 
-    /// The title can refill an input as soon as its valid bit clears. The last
-    /// frame can keep the ring full until then, so select the other queued input
-    /// before clearing the exhausted valid bit (`18-larpcity-neo 7efded34`).
+    /// The title can refill an input as soon as its valid bit clears. Clear the
+    /// read bit offset first, switch to the waiting buffer if live-valid, clear
+    /// the exhausted valid bit, and re-check the live word in case the title
+    /// refilled `other` during the window (`113-build-z3r0 428519c`, `18-larpcity-neo 7efded34`).
     fn finish_input(&mut self, current: u32) {
         let other = 1 - current;
-        if self.field(0, 20 + other, 1) != 0 {
+        self.set_field(2, 0, 26, 0);
+        if self.live.field(0, 20 + other, 1) != 0 {
             self.set_field(4, 31, 1, other);
         }
-        self.set_field(2, 0, 26, 0);
         self.set_field(0, 20 + current, 1, 0);
+        if self.live.field(0, 20 + other, 1) != 0 {
+            self.set_field(4, 31, 1, other);
+        }
     }
 }
 
@@ -3570,6 +3574,31 @@ mod tests {
             assert_eq!(context.field(0, 20, 1), 0);
             assert_eq!(context.field(0, 27, 5), (flips - 1) % 32);
         }
+    }
+
+    #[test]
+    fn finish_input_clears_offset_before_switching_to_waiting_input() {
+        let mut live_words = [0u32; 16];
+        live_words[0] = 0b11 << 20;
+        live_words[2] = 1234;
+        let ring = Mutex::new(Taken { blocks: 0, takes: 0, partial_takes: 0 });
+        let mut ctx = DecoderContext::new(Context(live_words.as_mut_ptr()), &ring);
+        ctx.finish_input(0);
+        assert_eq!(ctx.live.field(2, 0, 26), 0);
+        assert_eq!(ctx.live.field(0, 20, 2), 0b10);
+        assert_eq!(ctx.live.field(4, 31, 1), 1);
+
+        // Simulate the other input already empty: current remains 1 until refilled.
+        ctx.finish_input(1);
+        assert_eq!(ctx.live.field(0, 20, 2), 0);
+        assert_eq!(ctx.live.field(4, 31, 1), 1);
+
+        // Simulate a stale snapshot where `other` (0) becomes valid live before finish_input runs.
+        ctx.live.set_field(0, 20, 1, 1);
+        ctx.live.set_field(0, 21, 1, 1);
+        ctx.finish_input(1);
+        assert_eq!(ctx.live.field(0, 20, 2), 0b01);
+        assert_eq!(ctx.live.field(4, 31, 1), 0);
     }
 
     #[test]

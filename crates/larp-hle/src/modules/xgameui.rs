@@ -6,6 +6,7 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::ffi::{c_char, c_void};
+use std::sync::Arc;
 
 use super::xasync::{self, AsyncBlock, E_ABORT};
 use super::xgameruntime::{
@@ -62,8 +63,12 @@ extern "system" fn text_entry_async(
 ) -> HRESULT {
     let [title, description, default] = [title, description, default].map(|t| text(t).unwrap_or_default());
     tracing::debug!(title, description, max_length, "text entry: asked");
-    xasync::pending_with(block, (&raw const TEXT).cast(), move || {
-        match dialog::ask(&title, &description, &default, max_length) {
+    let cancel = Arc::new(dialog::CancelState::default());
+    let worker_cancel = Arc::clone(&cancel);
+    xasync::pending_with(
+        block,
+        (&raw const TEXT).cast(),
+        move || match dialog::ask(&title, &description, &default, max_length, worker_cancel) {
             Some(typed) => {
                 tracing::debug!(length = typed.chars().count(), "text entry: done");
                 let mut bytes = limit(&typed, max_length).into_bytes();
@@ -74,8 +79,9 @@ extern "system" fn text_entry_async(
                 tracing::debug!("text entry: cancelled");
                 Err(E_ABORT)
             }
-        }
-    })
+        },
+        move || cancel.cancel(),
+    )
 }
 /// Bytes of the result, its NUL included.
 extern "system" fn text_entry_size(_: This, block: *mut AsyncBlock, out: *mut u32) -> HRESULT {
@@ -111,6 +117,8 @@ fn limit(typed: &str, max: u32) -> String {
 }
 
 mod dialog {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
     use windows_sys::Win32::Foundation::{HWND, LPARAM, WPARAM};
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus;
@@ -121,16 +129,47 @@ mod dialog {
     const EM_SETSEL: u32 = 0xb1;
     const EM_LIMITTEXT: u32 = 0xc5;
 
+    /// Coordinates async cancellation with the dialog's owning thread (`02-larpcity 102514e1a`, `#1051`).
+    #[derive(Default)]
+    pub(super) struct CancelState {
+        cancelled: AtomicBool,
+        hwnd: AtomicIsize,
+    }
+
+    impl CancelState {
+        /// Requests cancellation, closing an open dialog or preventing it from appearing.
+        pub(super) fn cancel(&self) {
+            // Dekker ordering with `WM_INITDIALOG`: only `SeqCst` prevents both threads missing each other.
+            self.cancelled.store(true, Ordering::SeqCst);
+            let hwnd = self.hwnd.load(Ordering::SeqCst);
+            if hwnd != 0 {
+                // SAFETY: `hwnd` was published by this dialog's `WM_INITDIALOG` and cleared in `WM_NCDESTROY`.
+                unsafe { wm::PostMessageW(hwnd as HWND, wm::WM_CLOSE, 0, 0) };
+            }
+        }
+
+        pub(super) fn is_cancelled(&self) -> bool {
+            self.cancelled.load(Ordering::SeqCst)
+        }
+    }
+
     /// The dialog's state, behind its user data while it runs.
     struct Entry {
         max: u32,
         typed: Option<String>,
+        cancel: Arc<CancelState>,
     }
 
     /// The description, an edit box with the default text, OK and Cancel,
     /// from an in-memory template (dialog units, the system font); Enter
     /// accepts, Esc cancels; `None` if dismissed.
-    pub(super) fn ask(title: &str, description: &str, default: &str, max: u32) -> Option<String> {
+    pub(super) fn ask(
+        title: &str,
+        description: &str,
+        default: &str,
+        max: u32,
+        cancel: Arc<CancelState>,
+    ) -> Option<String> {
         let mut t: Vec<u16> = Vec::new();
         fn dword(t: &mut Vec<u16>, v: u32) {
             t.extend([v as u16, (v >> 16) as u16]);
@@ -163,14 +202,14 @@ mod dialog {
         item(edit_style, [7, 20, 226, 12], EDIT as u16, edit, default);
         let ok = wm::BS_DEFPUSHBUTTON as u32 | tab;
         item(ok, [129, 40, 50, 14], wm::IDOK as u16, button, "OK");
-        let cancel = wm::BS_PUSHBUTTON as u32 | tab;
-        item(cancel, [183, 40, 50, 14], wm::IDCANCEL as u16, button, "Cancel");
+        let cancel_btn = wm::BS_PUSHBUTTON as u32 | tab;
+        item(cancel_btn, [183, 40, 50, 14], wm::IDCANCEL as u16, button, "Cancel");
         // The template must start on a DWORD.
         let template: Vec<u32> = t
             .chunks(2)
             .map(|c| u32::from(c[0]) | u32::from(c.get(1).copied().unwrap_or(0)) << 16)
             .collect();
-        let mut entry = Entry { max, typed: None };
+        let mut entry = Entry { max, typed: None, cancel };
         // SAFETY: a complete template and our dialog procedure; `entry`
         // outlives the modal dialog.
         unsafe {
@@ -193,19 +232,48 @@ mod dialog {
             match message {
                 wm::WM_INITDIALOG => {
                     wm::SetWindowLongPtrW(dialog, wm::GWLP_USERDATA, lparam);
-                    let entry = &*(lparam as *const Entry);
-                    wm::SendMessageW(edit, EM_LIMITTEXT, entry.max as WPARAM, 0);
-                    wm::SendMessageW(edit, EM_SETSEL, 0, -1);
-                    SetFocus(edit);
+                    if lparam != 0 {
+                        let entry = &*(lparam as *const Entry);
+                        // Publish `hwnd` before reading `cancelled` (both SeqCst; see `CancelState::cancel`).
+                        entry.cancel.hwnd.store(dialog as isize, Ordering::SeqCst);
+                        if entry.cancel.is_cancelled() {
+                            wm::EndDialog(dialog, 0);
+                            return 0;
+                        }
+                        if !edit.is_null() {
+                            wm::SendMessageW(edit, EM_LIMITTEXT, entry.max as WPARAM, 0);
+                            wm::SendMessageW(edit, EM_SETSEL, 0, -1);
+                            SetFocus(edit);
+                        }
+                    }
                     0 // focus set here
                 }
+                wm::WM_CLOSE => {
+                    wm::EndDialog(dialog, 0);
+                    1
+                }
+                wm::WM_NCDESTROY => {
+                    let user = wm::GetWindowLongPtrW(dialog, wm::GWLP_USERDATA);
+                    if user != 0 {
+                        let entry = &*(user as *const Entry);
+                        entry.cancel.hwnd.store(0, Ordering::SeqCst);
+                    }
+                    0
+                }
                 wm::WM_COMMAND => {
-                    let entry = &mut *(wm::GetWindowLongPtrW(dialog, wm::GWLP_USERDATA) as *mut Entry);
+                    let user = wm::GetWindowLongPtrW(dialog, wm::GWLP_USERDATA);
+                    if user == 0 {
+                        return 0;
+                    }
+                    let entry = &mut *(user as *mut Entry);
                     match (wparam & 0xffff) as i32 {
                         wm::IDOK => {
-                            let mut buffer = vec![0u16; wm::GetWindowTextLengthW(edit) as usize + 1];
-                            let n = wm::GetWindowTextW(edit, buffer.as_mut_ptr(), buffer.len() as i32);
-                            entry.typed = Some(String::from_utf16_lossy(&buffer[..n.max(0) as usize]));
+                            if !edit.is_null() {
+                                let len = wm::GetWindowTextLengthW(edit).max(0) as usize;
+                                let mut buffer = vec![0u16; len + 1];
+                                let n = wm::GetWindowTextW(edit, buffer.as_mut_ptr(), buffer.len() as i32);
+                                entry.typed = Some(String::from_utf16_lossy(&buffer[..n.max(0) as usize]));
+                            }
                             wm::EndDialog(dialog, 1);
                         }
                         wm::IDCANCEL => {
@@ -284,3 +352,16 @@ static VTABLE: Methods<59> = Methods([
     missing::<57> as *const (),
     missing::<58> as *const (),
 ]);
+
+#[cfg(test)]
+mod tests {
+    use super::dialog::CancelState;
+
+    #[test]
+    fn cancel_state_records_cancellation_before_dialog_init() {
+        let state = CancelState::default();
+        assert!(!state.is_cancelled());
+        state.cancel();
+        assert!(state.is_cancelled());
+    }
+}

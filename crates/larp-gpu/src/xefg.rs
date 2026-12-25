@@ -838,6 +838,36 @@ static SIM_START_SKIPS: AtomicU64 = AtomicU64::new(0);
 static SIM_END_SKIPS: AtomicU64 = AtomicU64::new(0);
 static SUBMIT_SKIPS: AtomicU64 = AtomicU64::new(0);
 
+/// Consecutive presents showing fewer pictures than requested before warning once per multiplier
+/// (`60-vodka-rdna a9cf333`).
+const SHORT_STREAK_WARN: u32 = 180;
+
+#[derive(Default)]
+struct ShortRun {
+    streak: u32,
+    last_mult: u32,
+    warned_mult: u32,
+}
+
+impl ShortRun {
+    fn presented(&mut self, shown: u32, multiplier: u32) -> bool {
+        if self.last_mult != multiplier {
+            self.last_mult = multiplier;
+            self.streak = 0;
+        }
+        if multiplier < 2 || shown == 0 || shown >= multiplier {
+            self.streak = 0;
+            return false;
+        }
+        self.streak = self.streak.saturating_add(1);
+        if self.streak >= SHORT_STREAK_WARN && self.warned_mult != multiplier {
+            self.warned_mult = multiplier;
+            return true;
+        }
+        false
+    }
+}
+
 struct Running {
     fg: Handle,
     xell: Handle,
@@ -850,6 +880,8 @@ struct Running {
     tagged: bool,
     /// Consecutive tagged presents (`W16A-8` clean-room hysteresis for opt-in `xellSleep`).
     tagged_streak: u32,
+    /// Consecutive presents showing fewer pictures than the multiplier.
+    short: ShortRun,
     /// Timestamp of the last tagged present for `frame_render_time` when legacy markers drive `tag()`.
     last_present: Option<Instant>,
 }
@@ -1156,6 +1188,7 @@ fn build(
         enabled: false,
         tagged: false,
         tagged_streak: 0,
+        short: ShortRun::default(),
         last_present: None,
     };
     Ok((swap_chain, running, actual_mult))
@@ -1432,7 +1465,8 @@ const TAGGED: usize = 0;
 const NO_INPUTS: usize = 1;
 const PRESENTS: usize = 2;
 const WITH_GENERATED: usize = 3;
-static COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+const SHORT_PRESENTS: usize = 4;
+static COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 static LAST_RESULT: AtomicI32 = AtomicI32::new(0);
 static LAST_ENABLED: AtomicU32 = AtomicU32::new(0);
 
@@ -1448,12 +1482,14 @@ fn report() {
         }
         _ => *last = Some(now),
     }
-    let [tagged, no_inputs, presents, with_generated] = COUNTS.each_ref().map(|c| c.swap(0, Relaxed));
+    let [tagged, no_inputs, presents, with_generated, short_presents] =
+        COUNTS.each_ref().map(|c| c.swap(0, Relaxed));
     tracing::info!(
         presents,
         tagged,
         no_upscaler_inputs = no_inputs,
         with_generated,
+        short_presents,
         last_result = LAST_RESULT.load(Relaxed),
         reported_enabled = LAST_ENABLED.load(Relaxed),
         "XeSS frame generation: status over the last 5 s"
@@ -1552,6 +1588,20 @@ pub(crate) fn after_present() {
     }
     if status.frames_presented > 1 {
         COUNTS[WITH_GENERATED].fetch_add(1, Relaxed);
+    }
+    if r.enabled && status.is_frame_gen_enabled != 0 {
+        let shown = status.frames_presented;
+        let multiplier = r.interpolated.saturating_add(1);
+        if shown > 0 && shown < multiplier {
+            COUNTS[SHORT_PRESENTS].fetch_add(1, Relaxed);
+        }
+        if r.short.presented(shown, multiplier) {
+            tracing::warn!(
+                shown,
+                multiplier,
+                "XeSS frame generation: Intel's library keeps showing fewer pictures than the multiplier (said once a multiplier)"
+            );
+        }
     }
     LAST_RESULT.store(status.frame_gen_result, Relaxed);
     LAST_ENABLED.store(status.is_frame_gen_enabled, Relaxed);
@@ -1789,5 +1839,23 @@ mod tests {
             boost.observe(true, false, 16_666_667.0, 2);
         }
         assert!(boost.late_boost_ns < after_one);
+    }
+
+    #[test]
+    fn short_run_warns_once_per_multiplier_and_resets_on_full_present() {
+        let mut run = ShortRun::default();
+        for _ in 1..SHORT_STREAK_WARN {
+            assert!(!run.presented(1, 2));
+        }
+        assert!(run.presented(1, 2));
+        assert!(!run.presented(1, 2));
+        assert!(!run.presented(2, 2));
+        for _ in 0..SHORT_STREAK_WARN {
+            assert!(!run.presented(1, 2));
+        }
+        for _ in 1..SHORT_STREAK_WARN {
+            assert!(!run.presented(2, 4));
+        }
+        assert!(run.presented(2, 4));
     }
 }
