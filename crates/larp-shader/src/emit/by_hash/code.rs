@@ -1861,6 +1861,55 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
     Code { len: 16512, fnv: 0xdba2_8495_e5b3_36c0, from: 0x39c8, to: 0x39cc, every_host: true, words: &[0xBE94_0330] },
     Code { len: 16512, fnv: 0xdba2_8495_e5b3_36c0, from: 0x3a84, to: 0x3a88, every_host: true, words: &[0xBE94_0330] },
     Code { len: 16512, fnv: 0xdba2_8495_e5b3_36c0, from: 0x3b34, to: 0x3b38, every_host: true, words: &[0xBE84_0330] },
+    // CS_ScreenProbes_TemporalResolve_ReflectiveCaustics (`34fb51b8a0312e82`, GH #73, ported
+    // from `119-tempo` `by_hash/{corner_history,light_history}.rs` &
+    // `docs/notes/screen-probe-history.md`, GPL-3.0-or-later):
+    // 1. At `0x1094`: drop the noisy openness-delta factor (`v25`), which collapsed history in
+    //    corners/stairwells to 4-7 frames and let the title's 32-frame probe wave boil through
+    //    bright wall patches beside small windows (`PC-5060 Ti`: L/R `16.24/21.85 -> 11.76/12.96`).
+    // 2. At `0x10e8..0x1138`: extend full probe history from 16 to 32 frames (matching the
+    //    title's 32-frame wrapped counter; at 60 FPS, 32 frames matches console 16 frames at
+    //    30 FPS wall-clock time). Combined on GH #73 stairwell: L `det_p99 16.24->7.34` (-55%,
+    //    `k1 72.3->30.7`), R `21.85->6.68` (-69%, `k1 90.5->26.0`), `ftf99 7.43/6.57->4.14/4.00`.
+    // Cache: PER-SHADER ONLY (`34fb51b8a0312e82`, 0 global cache bust).
+    Code {
+        len: 7808,
+        fnv: 0xe36f_ad00_adf6_e332,
+        from: 0x1094,
+        to: 0x1098,
+        every_host: true,
+        words: &[
+            0x0E30_30F2, // v_mul_legacy_f32 v24, 1.0, v24 (was by v25, change of openness)
+        ],
+    },
+    Code {
+        len: 7808,
+        fnv: 0xe36f_ad00_adf6_e332,
+        from: 0x10e8,
+        to: 0x1138,
+        every_host: true,
+        words: &[
+            0x0E46_3601, // v_mul_legacy_f32 v35, s1, v27
+            0x7C28_50F0, // v_cmpx_gt_f32 exec_lo, 0.5, v40
+            0x0E30_30FF, 0x4200_0000, // v_mul_legacy_f32 v24, 32.0, v24 (was 16.0)
+            0x0E30_4718, // v_mul_legacy_f32 v24, v24, v35 (was by v27, then by s1)
+            0x2030_30F2, // v_max_f32 v24, 1.0, v24
+            0x7E30_1118, // v_cvt_i32_f32 v24, v24
+            0x2248_4B18, // v_min_i32 v36, v24, v37
+            0xBEFE_0300, // s_mov_b32 exec_lo, s0
+            0x7E30_0229, // v_mov_b32 v24, s41
+            0x7E4E_6729, // v_sqrt_f32 v39, v41
+            0x0236_3028, // v_cndmask_b32 v27, s40, v24, vcc_lo
+            0x7C02_52F2, // v_cmp_lt_f32 vcc_lo, 1.0, v41
+            0x7E34_672B, // v_sqrt_f32 v26, v43
+            0x2230_491B, // v_min_i32 v24, v27, v36
+            0x0232_4F29, // v_cndmask_b32 v25, v41, v39, vcc_lo
+            0x7C02_56F2, // v_cmp_lt_f32 vcc_lo, 1.0, v43
+            0x2C36_3084, // v_lshrrev_b32 v27, 4, v24 (added: 16 -> 32)
+            0x3430_311B, // v_lshlrev_b32 v24, v27, v24 (added: 16 -> 32)
+            0x7E36_672A, // v_sqrt_f32 v27, v42
+        ],
+    },
     // Note: the `28-vodka-gtx10` `5c29a39` `L^1.5/512` emissive override for
     // `909d7b7af414d9e0` (`PS_DeferredTextured`, `fnv: 0x9d88_3fda_e7bb_eed0`) was
     // removed because on RTGI-capable GPUs it multiplied phone-screen emissive up to
