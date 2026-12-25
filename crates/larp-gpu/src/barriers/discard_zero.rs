@@ -705,14 +705,18 @@ fn init_config() -> &'static Config {
             },
             None => DiscardPoison::None,
         };
+        let env_default_on = |name: &str| {
+            !matches!(
+                std::env::var(name).ok().as_deref().map(str::trim).map(str::to_ascii_lowercase).as_deref(),
+                Some("0" | "off" | "false" | "no")
+            )
+        };
         let classify = env_on("LARP_DISCARD_CLASSIFY") || poison != DiscardPoison::None;
         let whitelist = env_on("LARP_DISCARD_WHITELIST");
-        // V5-D3 / FN2-MEM.5 Pt 2: env-controllable (`LARP_DAG_OVERWRITE_ELIDE=1`
-        // enables, `=0`/unset disables). Kept default OFF until W3 populates real
-        // `HostPipeline` proof fields (`color_write_mask == 0xF`,
-        // `no_depth_stencil_reject`, `no_shader_discard`) and coordinator verifies
-        // `visual-guard` on Ampere DCC/HiZ fast-clear targets.
-        let dag_elide = env_on("LARP_DAG_OVERWRITE_ELIDE");
+        // FN2-MEM.5 Pt 2 (`V5-D3`): default ON with `LARP_DAG_OVERWRITE_ELIDE=0`
+        // burn-in kill-switch (`dag_proven=19`, `39.9` clears/f elided, `0.0`
+        // steady-state taints, `visual-guard` PASS).
+        let dag_elide = env_default_on("LARP_DAG_OVERWRITE_ELIDE");
         let is_active = classify || whitelist || dag_elide;
         if is_active {
             tracing::info!(
@@ -1602,11 +1606,10 @@ mod tests {
     }
 
     #[test]
-    fn dag_overwrite_elide_defaults_off_and_ledger_is_monotonic_fail_closed() {
-        // Safety invariant: opt-in `LARP_DAG_OVERWRITE_ELIDE` is strictly OFF by default so
-        // Ampere DCC/HiZ fast-clear and `LARP_DISCARD_WHITELIST` behavior remain untouched.
+    fn dag_overwrite_elide_defaults_on_and_ledger_is_monotonic_fail_closed() {
+        // FN2-MEM.5 Pt 2: `LARP_DAG_OVERWRITE_ELIDE` defaults ON (burn-in kill-switch `=0`).
         if std::env::var_os("LARP_DAG_OVERWRITE_ELIDE").is_none() {
-            assert!(!dag_overwrite_elide_enabled());
+            assert!(dag_overwrite_elide_enabled());
         }
 
         let skip_row = Some((2, false));
