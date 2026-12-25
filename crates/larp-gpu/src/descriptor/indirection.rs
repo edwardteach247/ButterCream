@@ -1850,22 +1850,27 @@ pub(crate) fn log_v2_bypass_shutdown() {
 // (Pure table implementation extracted into `crates/larp-bindless`.)
 // ============================================================================
 
-pub use larp_bindless::PersistentBindlessTable;
+pub use larp_bindless::{BindlessHeapKind, BorrowTracker, ShardedPersistentBindlessTable};
 
-/// Global persistent 1:1 SM 6.6 bindless index bridge shared by `grc_flush` and `descriptor`.
+/// Global lock-free-read, 64-shard persistent 1:1 SM 6.6 bindless index bridge
+/// shared by `grc_flush` and `descriptor` (zero per-draw global mutex contention).
 #[inline]
-pub fn persistent_bindless_table() -> &'static Mutex<PersistentBindlessTable> {
-    static TABLE: OnceLock<Mutex<PersistentBindlessTable>> = OnceLock::new();
-    TABLE.get_or_init(|| Mutex::new(PersistentBindlessTable::new()))
+pub fn persistent_bindless_table() -> &'static ShardedPersistentBindlessTable {
+    static TABLE: OnceLock<ShardedPersistentBindlessTable> = OnceLock::new();
+    TABLE.get_or_init(ShardedPersistentBindlessTable::new)
+}
+
+/// Global 120-frame scratch-slot borrow cooldown tracker (`CoinTosser` `places.rs`).
+#[inline]
+pub fn persistent_borrow_tracker() -> &'static BorrowTracker {
+    static BORROWS: OnceLock<BorrowTracker> = OnceLock::new();
+    BORROWS.get_or_init(|| BorrowTracker::new(VIRTUAL_VIEWS_MAX))
 }
 
 /// Lock-free Stage 0 count of live persistent 1:1 SM 6.6 bindless slots.
 #[inline(always)]
 pub fn persistent_bindless_slot_count() -> u64 {
-    persistent_bindless_table()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .len() as u64
+    persistent_bindless_table().slot_count_u64()
 }
 
 #[cfg(test)]
@@ -1933,6 +1938,50 @@ mod tests {
         assert_eq!(reused, p0);
         tbl.publish(201, reused);
         assert_eq!(tbl.read_gpu_entry(201), p0);
+    }
+
+    #[test]
+    fn persistent_bindless_bridge_is_sharded_lock_free_with_all_four_invariants() {
+        let tbl = persistent_bindless_table();
+        let addr = 0xDEAD_0001_0000_u64;
+        let view_a = 0xBEEF_0000_0001_u64;
+        let view_b = 0xBEEF_0000_0002_u64;
+        let s1 = tbl
+            .get_or_assign_for_object(view_a, BindlessHeapKind::Resource, 500_001, addr, 1, 10)
+            .expect("assign slot 500_001");
+        assert_eq!(tbl.lookup_slot(view_a), Some(500_001));
+        assert_eq!(tbl.lookup_slot_checked(view_a, s1.generation), Some(500_001));
+        assert!(persistent_bindless_slot_count() >= 1);
+
+        // Quarantined release holds slot for 6 frames before reuse.
+        let _ = tbl
+            .release_quarantined(view_a, 1_000)
+            .expect("release quarantined");
+        assert_eq!(tbl.lookup_slot(view_a), None);
+        assert!(
+            tbl.get_or_assign_for_object(view_b, BindlessHeapKind::Resource, 500_001, addr, 2, 11)
+                .is_none()
+        );
+        assert_eq!(tbl.reclaim_quarantined(1_005), 0);
+        let _ = tbl.reclaim_quarantined(1_006);
+        let s2 = tbl
+            .get_or_assign_for_object(view_b, BindlessHeapKind::Resource, 500_001, addr, 2, 11)
+            .expect("reclaimed slot 500_001 reusable after 6 frames");
+        assert_ne!(s2.generation, s1.generation);
+        let (fb, used_fb) = tbl.resolve_or_null_rt(view_b, s1.generation, addr, 4);
+        assert!(used_fb);
+        assert!(tbl.null_rt_slots().is_fallback_slot(fb));
+        let _ = tbl.release(view_b);
+
+        // Borrow tracker enforces 120-frame cooldown on the global tracker.
+        let bt = persistent_borrow_tracker();
+        let h1 = larp_bindless::hash_descriptor_words(&[1, 2, 3, 4]);
+        let h2 = larp_bindless::hash_descriptor_words(&[5, 6, 7, 8]);
+        assert!(bt.on_lender_written(900_000, h1).is_empty());
+        assert_eq!(bt.try_borrow(900_001, 900_000, h1), Some(true));
+        assert_eq!(bt.on_lender_written(900_000, h2), vec![900_001]);
+        bt.own(900_001);
+        assert_eq!(bt.try_borrow(900_001, 900_000, h2), None);
     }
 
     #[test]

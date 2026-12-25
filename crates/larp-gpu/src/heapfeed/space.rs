@@ -254,38 +254,87 @@ impl CachedSplit {
     }
 
     /// Copies a bulk region (FH1–FH3 or lasting world data) in `64 KiB` granules,
-    /// executing `_mm_mfence` after each granule and re-copying if a concurrent
-    /// `clwb` bumped the granule counter mid-copy.
-    pub(crate) fn whole_with(&self, at: usize, bytes: usize, mut copy: impl FnMut(usize, usize)) -> usize {
+    /// coalescing contiguous dirty spans into one batch per submission, executing
+    /// `_mm_mfence` after each batch, and retrying ONLY granules whose counter
+    /// bumped concurrently during `clwb`.
+    pub(crate) fn whole_batched_with(
+        &self,
+        at: usize,
+        bytes: usize,
+        mut copy_batch: impl FnMut(&[(usize, usize)]),
+    ) -> usize {
         let Some((off, n)) = self.inside(at, bytes) else {
             return 0;
         };
-        let mut copied_total = 0usize;
-        let mut from = off;
         let end = off + n;
+        let first_block = off / GRANULE as usize;
+        let last_block = (end - 1) / GRANULE as usize;
+        let mut pending: Vec<(usize, usize, usize)> =
+            Vec::with_capacity(last_block - first_block + 1);
+        let mut from = off;
         while from < end {
             let block_idx = from / GRANULE as usize;
-            let block = &self.pieces[block_idx];
             let to = ((block_idx + 1) * GRANULE as usize).min(end);
-            let span = to - from;
-            for _ in 0..WHOLE_MAX_RETRIES {
-                let before = block.load(Acquire);
-                copy(from, span);
-                copied_total = copied_total.saturating_add(span);
-                #[cfg(target_arch = "x86_64")]
-                // SAFETY: `_mm_mfence` is baseline on x86-64.
-                unsafe {
-                    std::arch::x86_64::_mm_mfence();
-                }
-                if block.load(Acquire) == before {
-                    break;
-                }
-                self.again.fetch_add(1, Relaxed);
-            }
+            pending.push((block_idx, from, to - from));
             from = to;
+        }
+        let mut copied_total = 0usize;
+        let mut befores = Vec::with_capacity(pending.len());
+        let mut coalesced: Vec<(usize, usize)> = Vec::with_capacity(16);
+        let mut next_pending = Vec::new();
+        for _ in 0..WHOLE_MAX_RETRIES {
+            if pending.is_empty() {
+                break;
+            }
+            befores.clear();
+            coalesced.clear();
+            for &(block_idx, g_off, g_len) in &pending {
+                befores.push(self.pieces[block_idx].load(Acquire));
+                copied_total = copied_total.saturating_add(g_len);
+                if let Some(last) = coalesced.last_mut()
+                    && last.0 + last.1 == g_off
+                {
+                    last.1 += g_len;
+                } else {
+                    coalesced.push((g_off, g_len));
+                }
+            }
+            copy_batch(&coalesced);
+            #[cfg(target_arch = "x86_64")]
+            // SAFETY: `_mm_mfence` is baseline on x86-64.
+            unsafe {
+                std::arch::x86_64::_mm_mfence();
+            }
+            next_pending.clear();
+            for (&item, &before) in pending.iter().zip(&befores) {
+                if self.pieces[item.0].load(Acquire) != before {
+                    self.again.fetch_add(1, Relaxed);
+                    next_pending.push(item);
+                }
+            }
+            std::mem::swap(&mut pending, &mut next_pending);
         }
         CONTIGUOUS_CLWB_BYTES.fetch_add(copied_total as u64, Relaxed);
         copied_total
+    }
+
+    /// Copies a bulk region (FH1–FH3 or lasting world data) in `64 KiB` granules,
+    /// executing `_mm_mfence` after each granule and re-copying if a concurrent
+    /// `clwb` bumped the granule counter mid-copy.
+    #[cfg(test)]
+    pub(crate) fn whole_with(&self, at: usize, bytes: usize, mut copy: impl FnMut(usize, usize)) -> usize {
+        self.whole_batched_with(at, bytes, |runs| {
+            for &(off, len) in runs {
+                let mut cur = off;
+                let end = off + len;
+                while cur < end {
+                    let block_end = ((cur / GRANULE as usize) + 1) * GRANULE as usize;
+                    let next = block_end.min(end);
+                    copy(cur, next - cur);
+                    cur = next;
+                }
+            }
+        })
     }
 
     pub(crate) fn retries(&self) -> u64 {
@@ -360,8 +409,14 @@ pub(crate) struct ContiguousWindow {
     _rebar_placed: Vec<ID3D12Resource>,
     pub(crate) rebar_cpu_ptr: *mut u8,
     pub(crate) rebar_bytes: u64,
-    /// Backing `DEFAULT` VRAM heaps covering `[rebar_bytes, rebar_bytes + cached_bytes)`.
+    /// Backing VRAM heaps covering `[rebar_bytes, rebar_bytes + cached_bytes)`.
+    /// Prefers `GPU_UPLOAD` (`cached_cpu_ptr != null`) for lock-free zero-fence
+    /// direct WC stream copies matching `121-cointosser` `Cached::copy`, falling
+    /// back to `DEFAULT` + batched staging copy only if a second `GPU_UPLOAD` heap
+    /// cannot be allocated.
     default_heaps: Vec<ID3D12Heap>,
+    _cached_placed: Vec<ID3D12Resource>,
+    cached_cpu_ptr: *mut u8,
     pub(crate) cached_bytes: u64,
     /// Dedicated staging buffer + command list/allocator for `clwb`/`draw92`/`turns`
     /// copies into the `DEFAULT` tile region of `reserved`.
@@ -573,32 +628,77 @@ impl ContiguousWindow {
             rebar_placed.push(mapped_res);
         }
 
-        // Allocate `DEFAULT` VRAM tiles covering `[rebar_bytes, rebar_bytes + cached_bytes)`.
+        // Allocate VRAM tiles covering `[rebar_bytes, rebar_bytes + cached_bytes)`.
+        // Prefer `GPU_UPLOAD` with a persistent WC CPU pointer (`cached_cpu_ptr`) so
+        // `clwb_copy` and `whole_copy` perform zero-fence direct `stream_copy_wc`
+        // (matching `121-cointosser` `Cached::copy`), falling back to `DEFAULT` +
+        // batched staging copies only if a second `GPU_UPLOAD` heap fails.
         let mut default_heaps = Vec::new();
+        let mut cached_placed = Vec::new();
+        let mut cached_cpu_ptr = std::ptr::null_mut();
         if cached_bytes != 0 {
-            let hdesc = D3D12_HEAP_DESC {
-                SizeInBytes: cached_bytes,
-                Properties: D3D12_HEAP_PROPERTIES {
-                    Type: D3D12_HEAP_TYPE_DEFAULT,
-                    ..Default::default()
-                },
-                Alignment: 0,
-                Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+            let try_gpu_upload = || -> Option<(ID3D12Heap, ID3D12Resource, *mut u8)> {
+                let hdesc = D3D12_HEAP_DESC {
+                    SizeInBytes: cached_bytes,
+                    Properties: D3D12_HEAP_PROPERTIES {
+                        Type: D3D12_HEAP_TYPE_GPU_UPLOAD,
+                        ..Default::default()
+                    },
+                    Alignment: 0,
+                    Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+                };
+                let mut heap: Option<ID3D12Heap> = None;
+                // SAFETY: plain GPU_UPLOAD heap creation.
+                unsafe { device.CreateHeap(&hdesc, &mut heap) }.ok()?;
+                let heap = heap?;
+                let mut mapped_res: Option<ID3D12Resource> = None;
+                // SAFETY: placed CPU view over the entire cached-split GPU_UPLOAD heap.
+                unsafe {
+                    device.CreatePlacedResource(
+                        &heap,
+                        0,
+                        &buffer_desc(cached_bytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
+                        D3D12_RESOURCE_STATE_COMMON,
+                        None,
+                        &mut mapped_res,
+                    )
+                }
+                .ok()?;
+                let mapped_res = mapped_res?;
+                let mut ptr = std::ptr::null_mut();
+                // SAFETY: GPU_UPLOAD buffer is persistently CPU-mappable.
+                unsafe { mapped_res.Map(0, None, Some(&mut ptr)) }.ok()?;
+                Some((heap, mapped_res, ptr.cast()))
             };
-            let mut heap: Option<ID3D12Heap> = None;
-            // SAFETY: plain DEFAULT heap creation.
-            if let Err(err) = unsafe { device.CreateHeap(&hdesc, &mut heap) } {
-                tracing::warn!(%err, cached_bytes, "heapfeed contiguous: DEFAULT cached-split heap failed; falling back");
-                return None;
-            }
-            let heap = heap?;
+            let heap = if let Some((heap, res, ptr)) = try_gpu_upload() {
+                cached_placed.push(res);
+                cached_cpu_ptr = ptr;
+                heap
+            } else {
+                let hdesc = D3D12_HEAP_DESC {
+                    SizeInBytes: cached_bytes,
+                    Properties: D3D12_HEAP_PROPERTIES {
+                        Type: D3D12_HEAP_TYPE_DEFAULT,
+                        ..Default::default()
+                    },
+                    Alignment: 0,
+                    Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+                };
+                let mut heap: Option<ID3D12Heap> = None;
+                // SAFETY: plain DEFAULT heap creation fallback.
+                if let Err(err) = unsafe { device.CreateHeap(&hdesc, &mut heap) } {
+                    tracing::warn!(%err, cached_bytes, "heapfeed contiguous: DEFAULT cached-split heap failed; falling back");
+                    return None;
+                }
+                heap?
+            };
             let base_tile = (rebar_bytes / GRANULE) as u32;
             let tiles = (cached_bytes / GRANULE) as u32;
             let coord = D3D12_TILED_RESOURCE_COORDINATE { X: base_tile, Y: 0, Z: 0, Subresource: 0 };
             let rsize = D3D12_TILE_REGION_SIZE { NumTiles: tiles, UseBox: false.into(), ..Default::default() };
             let rflag = D3D12_TILE_RANGE_FLAG_NONE;
             let start_off = 0u32;
-            // SAFETY: maps `tiles` contiguous DEFAULT 64 KiB tiles right behind the ReBAR split.
+            // SAFETY: maps `tiles` contiguous 64 KiB tiles right behind the ReBAR split.
             unsafe {
                 mapper_queue.UpdateTileMappings(
                     &reserved,
@@ -662,6 +762,8 @@ impl ContiguousWindow {
             rebar_cpu_ptr,
             rebar_bytes,
             default_heaps,
+            _cached_placed: cached_placed,
+            cached_cpu_ptr,
             cached_bytes,
             mapper_queue,
             mapper_fence,
@@ -687,6 +789,7 @@ impl ContiguousWindow {
             len_mib = len >> 20,
             rebar_mib = rebar_bytes >> 20,
             cached_mib = cached_bytes >> 20,
+            cached_direct_wc = !cached_cpu_ptr.is_null(),
             rebar_tiles = rebar_bytes / GRANULE,
             gpu_va = format_args!("{gpu_va:#x}"),
             "heapfeed contiguous: created 4 GiB CreateReservedResource split window"
@@ -733,21 +836,125 @@ impl ContiguousWindow {
         }
     }
 
-    /// Copies a `clwb` or `draw92` write inside the cached split into `DEFAULT` tiles.
+    /// Copies a slice of `(off_in_cached, len)` spans in as few command-list
+    /// submissions and GPU fence waits as `staging_cap` allows (turning ~1,000
+    /// per-64-KiB synchronous round-trips into 1–2 batched transfers).
+    fn copy_cached_batch(&self, runs: &[(usize, usize)]) {
+        if runs.is_empty() {
+            return;
+        }
+        let Some(cached) = &self.cached else {
+            return;
+        };
+        let st = self.copy_state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cursor = 0usize;
+        let mut open = false;
+        let flush = |open: &mut bool, cursor: &mut usize| {
+            if !*open {
+                return;
+            }
+            // SAFETY: open recording command list on `st.allocator`.
+            unsafe {
+                if st.list.Close().is_ok() {
+                    let lists = [Some(st.list.cast::<ID3D12CommandList>().unwrap())];
+                    self.mapper_queue.ExecuteCommandLists(&lists);
+                    self.signal_and_wait();
+                }
+            }
+            *open = false;
+            *cursor = 0;
+        };
+        for &(base_off, total_len) in runs {
+            let mut at = 0usize;
+            while at < total_len {
+                let avail = st.staging_cap.saturating_sub(cursor);
+                if avail == 0 {
+                    flush(&mut open, &mut cursor);
+                    continue;
+                }
+                let step = (total_len - at).min(avail);
+                if !open {
+                    // SAFETY: previous batch completed via `signal_and_wait`.
+                    if unsafe { st.allocator.Reset().is_err() || st.list.Reset(&st.allocator, None).is_err() }
+                    {
+                        return;
+                    }
+                    open = true;
+                }
+                let src = (cached.own_start + base_off + at) as *const u8;
+                let dst_off = self.rebar_bytes + (base_off + at) as u64;
+                // SAFETY: `src` is inside cached host RAM split; `cursor + step <= staging_cap`.
+                unsafe {
+                    if step >= CACHE_LINE * 2 {
+                        stream_copy_wc(src, st.staging_ptr.add(cursor), step);
+                    } else {
+                        std::ptr::copy_nonoverlapping(src, st.staging_ptr.add(cursor), step);
+                    }
+                    st.list.CopyBufferRegion(
+                        &self.reserved,
+                        dst_off,
+                        &st.staging,
+                        cursor as u64,
+                        step as u64,
+                    );
+                }
+                cursor = (cursor + step).next_multiple_of(CACHE_LINE).min(st.staging_cap);
+                at += step;
+            }
+        }
+        flush(&mut open, &mut cursor);
+    }
+
+    /// Copies a `clwb` / announcement / `draw92` write inside the cached split into
+    /// VRAM tiles (lock-free zero-fence `stream_copy_wc` when `cached_cpu_ptr` is
+    /// mapped on `GPU_UPLOAD`, else `copy_cached_span` staging fallback).
     pub(crate) fn clwb_copy(&self, addr: usize, bytes: usize) -> bool {
+        if !self.in_cached_split(addr, bytes) {
+            return false;
+        }
         let Some(cached) = &self.cached else {
             return false;
         };
-        cached.written_back_with(addr, bytes, |off, n| self.copy_cached_span(off, n))
+        if !self.cached_cpu_ptr.is_null() {
+            let dst_base = self.cached_cpu_ptr;
+            let src_base = cached.own_start;
+            cached.written_back_with(addr, bytes, |off, n| {
+                // SAFETY: `off..off+n` is verified inside `cached.len == cached_bytes`;
+                // `src_base` and `dst_base` are both 64 KiB aligned and non-overlapping.
+                unsafe {
+                    stream_copy_wc((src_base + off) as *const u8, dst_base.add(off), n);
+                }
+            })
+        } else {
+            cached.written_back_with(addr, bytes, |off, n| self.copy_cached_span(off, n))
+        }
     }
 
-    /// Copies a bulk FH1–FH3 or lasting-data region with `_mm_mfence` dirty-granule
-    /// re-copy so concurrent `clwb` writes always win.
+    /// Copies a bulk FH1–FH3 or lasting-data region directly into WC VRAM tiles
+    /// (zero fences when `cached_cpu_ptr` is mapped) or coalesced batched transfers
+    /// (`DEFAULT` fallback), with `_mm_mfence` dirty-granule re-copy so concurrent
+    /// `clwb` writes always win.
     pub(crate) fn whole_copy(&self, addr: usize, bytes: usize) -> usize {
+        if !self.in_cached_split(addr, bytes) {
+            return 0;
+        }
         let Some(cached) = &self.cached else {
             return 0;
         };
-        cached.whole_with(addr, bytes, |off, n| self.copy_cached_span(off, n))
+        if !self.cached_cpu_ptr.is_null() {
+            let dst_base = self.cached_cpu_ptr;
+            let src_base = cached.own_start;
+            cached.whole_batched_with(addr, bytes, |runs| {
+                for &(off, len) in runs {
+                    // SAFETY: each `(off, len)` is inside `cached.len == cached_bytes`.
+                    unsafe {
+                        stream_copy_wc((src_base + off) as *const u8, dst_base.add(off), len);
+                    }
+                }
+            })
+        } else {
+            cached.whole_batched_with(addr, bytes, |runs| self.copy_cached_batch(runs))
+        }
     }
 
     /// Advances the 6-frame granule tracker, unmapping any released tiles to NULL
@@ -891,5 +1098,32 @@ mod tests {
         assert!(parse_opt_in(Some("1")));
         assert!(parse_opt_in(Some("TRUE")));
         assert!(parse_opt_in(Some("on")));
+    }
+
+    #[test]
+    fn whole_batched_coalesces_contiguous_granules_and_retries_only_dirty() {
+        const LEN: usize = 4 * GRANULE as usize;
+        let own = vec![0u8; LEN];
+        let base = own.as_ptr() as usize;
+        let split = CachedSplit::new(base, LEN);
+        let mut batches: Vec<Vec<(usize, usize)>> = Vec::new();
+        let copied = split.whole_batched_with(base, LEN, |runs| {
+            batches.push(runs.to_vec());
+            if batches.len() == 1 {
+                // Concurrent clwb touches only granule 2; only granule 2 should be re-sent.
+                let _ = split.written_back_with(base + 2 * GRANULE as usize + 8, 32, |_, _| {});
+            }
+        });
+        assert_eq!(batches.len(), 2);
+        assert_eq!(batches[0], vec![(0, LEN)], "initial pass coalesces all 4 granules into 1 span");
+        assert_eq!(
+            batches[1],
+            vec![(2 * GRANULE as usize, GRANULE as usize)],
+            "retry re-submits only bumped granule 2"
+        );
+        assert_eq!(split.retries(), 1);
+        assert_eq!(copied, LEN + GRANULE as usize);
+        assert!(split.inside(base + GRANULE as usize, 64).is_some());
+        assert!(split.inside(base - 16, 16).is_none());
     }
 }

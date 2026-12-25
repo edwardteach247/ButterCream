@@ -108,6 +108,13 @@ static WATCH_SYSCALLS_VERIFY: AtomicU64 = AtomicU64::new(0);
 static VEH_WRITE_TRAPS: AtomicU64 = AtomicU64::new(0);
 static WATCH_CONTRACT_SKIPS: AtomicU64 = AtomicU64::new(0);
 static WCHEAP_SCRATCH_CONTRACT_SKIPS: AtomicU64 = AtomicU64::new(0);
+static WRITES_FRESH_CONTRACT_SKIPS: AtomicU64 = AtomicU64::new(0);
+static WRITES_FRESH_UNCONTRACTED: AtomicU64 = AtomicU64::new(0);
+static WRITES_FRESH_UNCONTRACTED_TAKEN: AtomicU64 = AtomicU64::new(0);
+static WRITES_FRESH_UNCONTRACTED_BUFOBJ_IN: AtomicU64 = AtomicU64::new(0);
+static WRITES_FRESH_UNCONTRACTED_BUFOBJ_LEFT: AtomicU64 = AtomicU64::new(0);
+static WRITES_FRESH_UNCONTRACTED_OTHER: AtomicU64 = AtomicU64::new(0);
+static TAKEN_AUTO_REGISTERED: AtomicU64 = AtomicU64::new(0);
 static WATCH_VERIFY_MISMATCHES: AtomicU64 = AtomicU64::new(0);
 static WATCH_LAST_LOG_FRAME: AtomicU64 = AtomicU64::new(0);
 
@@ -183,12 +190,19 @@ fn log_stage0() {
     let vt = VEH_WRITE_TRAPS.load(Ordering::Relaxed);
     let cs = WATCH_CONTRACT_SKIPS.load(Ordering::Relaxed);
     let scs = WCHEAP_SCRATCH_CONTRACT_SKIPS.load(Ordering::Relaxed);
+    let wf_cs = WRITES_FRESH_CONTRACT_SKIPS.load(Ordering::Relaxed);
+    let wf_unc = WRITES_FRESH_UNCONTRACTED.load(Ordering::Relaxed);
+    let wf_unc_t = WRITES_FRESH_UNCONTRACTED_TAKEN.load(Ordering::Relaxed);
+    let wf_unc_bi = WRITES_FRESH_UNCONTRACTED_BUFOBJ_IN.load(Ordering::Relaxed);
+    let wf_unc_bl = WRITES_FRESH_UNCONTRACTED_BUFOBJ_LEFT.load(Ordering::Relaxed);
+    let wf_unc_o = WRITES_FRESH_UNCONTRACTED_OTHER.load(Ordering::Relaxed);
+    let tar = TAKEN_AUTO_REGISTERED.load(Ordering::Relaxed);
     let vm = WATCH_VERIFY_MISMATCHES.load(Ordering::Relaxed);
     let wr = watch_retire();
     let wv = watch_verify();
     let ca = crate::wcheap::contract_all_enabled();
     tracing::info!(
-        "fn2_mem4_watch: watch_syscalls={ws} ask_run={ar} writes_fresh={wf} writes_marked={wm} verify_syscalls={vs} veh_write_traps={vt} watch_contract_skips={cs} wcheap_scratch_contract_skips={scs} watch_verify_mismatches={vm} watch_retire={wr} watch_verify={wv} wcheap_contract_all={ca}"
+        "fn2_mem4_watch: watch_syscalls={ws} ask_run={ar} writes_fresh={wf} writes_marked={wm} verify_syscalls={vs} veh_write_traps={vt} watch_contract_skips={cs} wcheap_scratch_contract_skips={scs} writes_fresh_contract_skips={wf_cs} writes_fresh_uncontracted={wf_unc} (taken={wf_unc_t} bufobj_in={wf_unc_bi} bufobj_left={wf_unc_bl} other={wf_unc_o}) taken_auto_registered={tar} watch_verify_mismatches={vm} watch_retire={wr} watch_verify={wv} wcheap_contract_all={ca}"
     );
 }
 
@@ -223,6 +237,19 @@ pub(crate) fn stage0_breakdown() -> (u64, u64, u64, u64, u64) {
         WATCH_SYSCALLS_WRITES_MARKED.load(Ordering::Relaxed),
         WATCH_SYSCALLS_VERIFY.load(Ordering::Relaxed),
         WCHEAP_SCRATCH_CONTRACT_SKIPS.load(Ordering::Relaxed),
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn stage0_writes_fresh_breakdown() -> (u64, u64, u64, u64, u64, u64, u64) {
+    (
+        WRITES_FRESH_CONTRACT_SKIPS.load(Ordering::Relaxed),
+        WRITES_FRESH_UNCONTRACTED.load(Ordering::Relaxed),
+        WRITES_FRESH_UNCONTRACTED_TAKEN.load(Ordering::Relaxed),
+        WRITES_FRESH_UNCONTRACTED_BUFOBJ_IN.load(Ordering::Relaxed),
+        WRITES_FRESH_UNCONTRACTED_BUFOBJ_LEFT.load(Ordering::Relaxed),
+        WRITES_FRESH_UNCONTRACTED_OTHER.load(Ordering::Relaxed),
+        TAKEN_AUTO_REGISTERED.load(Ordering::Relaxed),
     )
 }
 
@@ -373,6 +400,24 @@ pub(crate) fn contract_register(start: usize, end: usize, initial_data: bool) {
 /// separately from immutable/ring contracts (`FN2-MEM.4`).
 pub(crate) fn contract_register_scratch(start: usize, end: usize, initial_data: bool) {
     contract_register_inner(start, end, initial_data, true);
+}
+
+/// Registers `[start, end)` iff it is not already wholly covered by `CONTRACTS`,
+/// preserving existing `open_locks` and `open_ranges` (`FN2-MEM.4`).
+pub(crate) fn contract_ensure_registered(
+    start: usize,
+    end: usize,
+    initial_data: bool,
+    is_scratch: bool,
+) -> bool {
+    if start == 0 || start >= end {
+        return false;
+    }
+    if contract_covered(start, end) {
+        return false;
+    }
+    contract_register_inner(start, end, initial_data, is_scratch);
+    true
 }
 
 fn contract_register_inner(start: usize, end: usize, initial_data: bool, is_scratch: bool) {
@@ -634,6 +679,9 @@ fn contract_try_query(
     WATCH_CONTRACT_SKIPS.fetch_add(1, Ordering::Relaxed);
     if any_scratch {
         WCHEAP_SCRATCH_CONTRACT_SKIPS.fetch_add(1, Ordering::Relaxed);
+    }
+    if site == 2 {
+        WRITES_FRESH_CONTRACT_SKIPS.fetch_add(1, Ordering::Relaxed);
     }
     maybe_log_stage0();
     Some((now, out, !has_open))
@@ -1490,8 +1538,45 @@ pub(crate) fn writes_fresh(start: usize, end: usize) -> Option<(u64, Vec<(usize,
         return Some((ASKED.load(Ordering::Acquire), Vec::new(), true));
     }
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
-    if let Some(ans) = contract_try_query(start, end, first, last, 1, None) {
+    if let Some(ans) = contract_try_query(start, end, first, last, 2, None) {
         return Some(ans);
+    }
+    let len = end - start;
+    // Under `LARP_WCHEAP_CONTRACT_ALL=1`, lazily register live `bufobj` and
+    // `taken` (`taken_ring` direct shadow) ranges that missed creation-time
+    // registration (`wcheap::created` skips `!taken`, and `bufobj::first_use`
+    // can fire before `gbuf_create_resource` returns). `wcheap::locked` /
+    // `unlocking` already call `contract_lock_open` / `contract_lock_close`, and
+    // `LARP_WATCH_VERIFY=1` continues shadow-checking every query via `GetWriteWatch`.
+    if watch_retire() && crate::wcheap::contract_all_enabled() {
+        let registered = if crate::bufobj::in_one(start, len) {
+            contract_ensure_registered(start, end, true, false)
+        } else if crate::regions::in_taken(start, len) {
+            let added = contract_ensure_registered(start, end, true, true);
+            if added {
+                TAKEN_AUTO_REGISTERED.fetch_add(1, Ordering::Relaxed);
+            }
+            added
+        } else {
+            false
+        };
+        if registered
+            && let Some(ans) = contract_try_query(start, end, first, last, 2, None)
+        {
+            return Some(ans);
+        }
+    }
+    WRITES_FRESH_UNCONTRACTED.fetch_add(1, Ordering::Relaxed);
+    if crate::regions::in_taken(start, len) {
+        WRITES_FRESH_UNCONTRACTED_TAKEN.fetch_add(1, Ordering::Relaxed);
+    } else if let Some(obj) = crate::bufobj::holding(start) {
+        if obj.in_class() {
+            WRITES_FRESH_UNCONTRACTED_BUFOBJ_IN.fetch_add(1, Ordering::Relaxed);
+        } else {
+            WRITES_FRESH_UNCONTRACTED_BUFOBJ_LEFT.fetch_add(1, Ordering::Relaxed);
+        }
+    } else {
+        WRITES_FRESH_UNCONTRACTED_OTHER.fetch_add(1, Ordering::Relaxed);
     }
     let once_before = ONCE_STARTED.load(Ordering::Acquire);
     let in_flight_before = ONCE_IN_FLIGHT.load(Ordering::Acquire) != 0;
@@ -5698,6 +5783,62 @@ mod watch_tests {
         assert_eq!(vs2, vs1 + 1, "verify must bump verify_syscalls breakdown");
 
         journal_clear_range(start / PAGE, end.div_ceil(PAGE));
+        WATCH_RETIRE_HERE.set(None);
+        WATCH_VERIFY_HERE.set(None);
+    }
+
+    #[test]
+    fn writes_fresh_contract_all_closes_taken_and_bufobj_and_keeps_verify() {
+        let _serial = WATCH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let alloc = WriteWatchAlloc::new(2);
+        let (start, end) = (alloc.base, alloc.base + alloc.len);
+        let len = end - start;
+        WATCH_RETIRE_HERE.set(Some(true));
+        WATCH_VERIFY_HERE.set(Some(false));
+        crate::wcheap::CONTRACT_ALL_HERE.set(Some(true));
+
+        // Uncontracted non-taken, non-bufobj range records `other` breakdown.
+        let (cs0, unc0, _, _, _, oth0, tar0) = stage0_writes_fresh_breakdown();
+        let _ = writes_fresh(start, end).expect("uncontracted other");
+        let (cs1, unc1, _, _, _, oth1, _) = stage0_writes_fresh_breakdown();
+        assert_eq!(cs1, cs0);
+        assert_eq!(unc1, unc0 + 1);
+        assert_eq!(oth1, oth0 + 1);
+
+        // Mark range as `taken` (simulating `taken_ring`) -> auto-registered under
+        // `LARP_WCHEAP_CONTRACT_ALL=1`, zero `writes_fresh` syscalls!
+        assert!(crate::regions::take(start, len));
+        let (ar0, wf0, _, vs0, _) = stage0_breakdown();
+        let (ask1, dirty1, fresh1) = writes_fresh(start, end).expect("taken auto-contract");
+        assert!(fresh1);
+        assert!(dirty1.iter().any(|&(p, a)| p == start / PAGE && a <= ask1));
+        let (ar1, wf1, _, vs1, _) = stage0_breakdown();
+        let (cs2, unc2, _, _, _, _, tar1) = stage0_writes_fresh_breakdown();
+        assert_eq!(ar1, ar0);
+        assert_eq!(wf1, wf0, "contracted taken range must issue 0 writes_fresh GetWriteWatch syscalls");
+        assert_eq!(vs1, vs0);
+        assert_eq!(cs2, cs1 + 1);
+        assert_eq!(unc2, unc1);
+        assert_eq!(tar1, tar0 + 1);
+
+        // Verify mode still catches unannounced writes on auto-registered `taken` range.
+        WATCH_VERIFY_HERE.set(Some(true));
+        let (_, _, _, vm0) = stage0_counters();
+        // SAFETY: writable allocation owned by this test.
+        unsafe { (start as *mut u8).write_volatile(0x99) };
+        let _ = writes_fresh(start, end).expect("first verify clears initial announced");
+        unsafe { ((start + PAGE) as *mut u8).write_volatile(0x88) };
+        let _ = writes_fresh(start, end).expect("second verify catches unannounced");
+        let (_, _, _, vm1) = stage0_counters();
+        let (_, wf2, _, vs2, _) = stage0_breakdown();
+        assert_eq!(wf2, wf0, "verify path must still count under verify_syscalls, not writes_fresh");
+        assert!(vs2 >= vs0 + 2);
+        assert!(vm1 > vm0, "LARP_WATCH_VERIFY=1 must catch unannounced writes on taken contracts");
+
+        let _ = crate::regions::untake(start);
+        contract_unregister(start, end, false);
+        journal_clear_range(start / PAGE, end.div_ceil(PAGE));
+        crate::wcheap::CONTRACT_ALL_HERE.set(None);
         WATCH_RETIRE_HERE.set(None);
         WATCH_VERIFY_HERE.set(None);
     }

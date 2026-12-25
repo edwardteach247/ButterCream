@@ -377,9 +377,19 @@ impl Object {
         self.chain
     }
 
-    /// Its copy is made: the first use.
+    /// Its copy is made: the first use. Ensures its engine watch contract is
+    /// registered even if first use happens inside `gbuf_create_resource` before
+    /// `bufobj::created` runs on return (`FN2-MEM.4`).
     pub(crate) fn first_use(&self) {
         self.used.store(true, Relaxed);
+        if self.in_class() && self.len > 0 {
+            let _ = crate::watch::contract_ensure_registered(
+                self.start,
+                self.start.saturating_add(self.len),
+                true,
+                false,
+            );
+        }
     }
 }
 
@@ -1539,5 +1549,18 @@ mod tests {
         assert!(gone.is_some());
         crate::watch::contract_unregister(start, end, false);
         crate::memory::unregister_slab(start as u64);
+    }
+
+    #[test]
+    fn first_use_ensures_watch_contract_before_created_returns() {
+        let start = 0x7000_6000_0000usize;
+        let len = 128 << 10;
+        let end = start + len;
+        let obj = Object::new(start, len, 0, 0, Heap::WcHeap, true, false);
+        assert!(!crate::watch::contract_is_covered_for_test(start, end));
+        obj.first_use();
+        assert!(crate::watch::contract_is_covered_for_test(start, end));
+        crate::watch::contract_unregister(start, end, false);
+        assert!(!crate::watch::contract_is_covered_for_test(start, end));
     }
 }

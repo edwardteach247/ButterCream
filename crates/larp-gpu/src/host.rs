@@ -22980,10 +22980,32 @@ impl Host {
                 crate::gpu_detile::take_scratch(&self.device, gpu_scratch_need, finished())
         {
             let batch_refs: Vec<&crate::gpu_detile::Batch> = gpu_batches.iter().map(|&(_, b)| b).collect();
-            // SAFETY: `list` is open on `larp-mips-encode`; `scratch` and `batch.src_buffer`s are retained.
-            if let Some(offsets) = unsafe {
-                crate::gpu_detile::record_dispatches(&self.device, list, &scratch, scratch_state, &batch_refs)
-            } {
+            // SAFETY: `scratch` and `batch.src_buffer`s remain alive until submission finishes on `GRAPHICS`.
+            let async_res = unsafe {
+                crate::gpu_detile::submit_async_compute(&self.device, &scratch, scratch_state, &batch_refs)
+            };
+            let dispatched = if let Some((offsets, fence, val)) = async_res {
+                self.queue_op(crate::queues::GRAPHICS);
+                let waited = {
+                    let _qlock = lock_graphics_queue();
+                    // SAFETY: `fence` is already signaled to `val` on the async COMPUTE queue;
+                    // `GRAPHICS` waits before `CopyTextureRegion` reads `scratch` (`COMMON -> COPY_SOURCE`).
+                    unsafe { queue_wait(&self.queues[crate::queues::GRAPHICS], &fence, val) }
+                };
+                if let Err(e) = waited {
+                    tracing::warn!(error = %e, val, "gpu_detile: async compute queue_wait failed");
+                    crate::gpu_detile::note_async_fallback();
+                    None
+                } else {
+                    Some(offsets)
+                }
+            } else {
+                // SAFETY: `list` is open on `larp-mips-encode`; `scratch` and `batch.src_buffer`s are retained.
+                unsafe {
+                    crate::gpu_detile::record_dispatches(&self.device, list, &scratch, scratch_state, &batch_refs)
+                }
+            };
+            if let Some(offsets) = dispatched {
                 for (&(idx, _), off) in gpu_batches.iter().zip(offsets) {
                     gpu_op_offsets.insert(idx, off);
                 }
@@ -23834,10 +23856,32 @@ impl Host {
                 crate::gpu_detile::take_scratch(&self.device, gpu_scratch_need, finished())
         {
             let batch_refs: Vec<&crate::gpu_detile::Batch> = gpu_batches.iter().map(|&(_, b)| b).collect();
-            // SAFETY: `list` is open; `scratch` and all `batch.src_buffer`s are retained in `buffers`.
-            if let Some(offsets) = unsafe {
-                crate::gpu_detile::record_dispatches(&self.device, &list, &scratch, scratch_state, &batch_refs)
-            } {
+            // SAFETY: `scratch` and all `batch.src_buffer`s remain alive until submission finishes on `GRAPHICS`.
+            let async_res = unsafe {
+                crate::gpu_detile::submit_async_compute(&self.device, &scratch, scratch_state, &batch_refs)
+            };
+            let dispatched = if let Some((offsets, fence, val)) = async_res {
+                self.queue_op(crate::queues::GRAPHICS);
+                let waited = {
+                    let _qlock = lock_graphics_queue();
+                    // SAFETY: `fence` is already signaled to `val` on the async COMPUTE queue;
+                    // `GRAPHICS` waits before `CopyTextureRegion` reads `scratch` (`COMMON -> COPY_SOURCE`).
+                    unsafe { queue_wait(&self.queues[crate::queues::GRAPHICS], &fence, val) }
+                };
+                if let Err(e) = waited {
+                    tracing::warn!(error = %e, val, "gpu_detile: async compute queue_wait failed");
+                    crate::gpu_detile::note_async_fallback();
+                    None
+                } else {
+                    Some(offsets)
+                }
+            } else {
+                // SAFETY: `list` is open; `scratch` and all `batch.src_buffer`s are retained in `buffers`.
+                unsafe {
+                    crate::gpu_detile::record_dispatches(&self.device, &list, &scratch, scratch_state, &batch_refs)
+                }
+            };
+            if let Some(offsets) = dispatched {
                 for (&(idx, _), off) in gpu_batches.iter().zip(offsets) {
                     gpu_op_offsets.insert(idx, off);
                 }
