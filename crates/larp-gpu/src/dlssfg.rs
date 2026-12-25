@@ -1724,9 +1724,48 @@ fn ngx_compute_asked() -> bool {
     })
 }
 
+struct StackTransitions<'a> {
+    stack: [(&'a ID3D12Resource, D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATES); 8],
+    count: usize,
+    heap: Option<Vec<(&'a ID3D12Resource, D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATES)>>,
+}
+
+impl<'a> StackTransitions<'a> {
+    #[inline]
+    fn new(seed: &'a ID3D12Resource) -> Self {
+        Self {
+            stack: std::array::from_fn(|_| (seed, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_PRESENT)),
+            count: 0,
+            heap: None,
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, entry: (&'a ID3D12Resource, D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATES)) {
+        if let Some(v) = &mut self.heap {
+            v.push(entry);
+        } else if self.count < self.stack.len() {
+            self.stack[self.count] = entry;
+            self.count += 1;
+        } else {
+            let mut v = Vec::with_capacity(self.stack.len() + 4);
+            v.extend_from_slice(&self.stack[..self.count]);
+            v.push(entry);
+            self.heap = Some(v);
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[(&'a ID3D12Resource, D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATES)] {
+        match &self.heap {
+            Some(v) => v.as_slice(),
+            None => &self.stack[..self.count],
+        }
+    }
+}
+
 fn settle_pictures(list: &ID3D12GraphicsCommandList, pictures: &Pictures, hudless: Option<&ID3D12Resource>) {
-    let mut transitions: Vec<(&ID3D12Resource, D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATES)> =
-        Vec::with_capacity(pictures.generated.len() + 2);
+    let mut transitions = StackTransitions::new(&pictures.kept);
     for g in &pictures.generated {
         transitions.push((g, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, PICTURE_REST));
     }
@@ -1742,7 +1781,7 @@ fn settle_pictures(list: &ID3D12GraphicsCommandList, pictures: &Pictures, hudles
         D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
         PICTURE_REST,
     ));
-    crate::barriers::record_state_transitions(list, &transitions);
+    crate::barriers::record_state_transitions(list, transitions.as_slice());
 }
 
 /// Records the car's marks into `list` (`crate::fgcar`, W8C-3) and returns the
@@ -3121,6 +3160,7 @@ fn precreate_enabled() -> bool {
 
 struct PrecreateState {
     last_picture_format: Option<i32>,
+    active_for: Option<Made>,
     inflight: Option<Made>,
     ready: Option<Arc<Feature>>,
     failed_for: Option<Made>,
@@ -3176,7 +3216,7 @@ fn precreate_headroom_ok(own_mb: u32, budget_free: Option<(u64, u64)>) -> bool {
 
 impl PrecreateState {
     const fn new() -> Self {
-        Self { last_picture_format: None, inflight: None, ready: None, failed_for: None }
+        Self { last_picture_format: None, active_for: None, inflight: None, ready: None, failed_for: None }
     }
 
     fn take_ready(&mut self, wanted: Made) -> Option<Arc<Feature>> {
@@ -3196,7 +3236,8 @@ impl PrecreateState {
         {
             return false;
         }
-        if self.ready.as_ref().is_some_and(|f| f.made_for == wanted)
+        if self.active_for == Some(wanted)
+            || self.ready.as_ref().is_some_and(|f| f.made_for == wanted)
             || self.inflight == Some(wanted)
             || self.failed_for == Some(wanted)
         {
@@ -3222,7 +3263,7 @@ impl PrecreateState {
             self.inflight = None;
         }
         match feature {
-            Some(f) if still_wanted => {
+            Some(f) if still_wanted && self.active_for != Some(wanted) => {
                 self.failed_for = None;
                 self.ready = Some(f);
                 false
@@ -3242,6 +3283,7 @@ impl PrecreateState {
     }
 
     fn clear(&mut self) {
+        self.active_for = None;
         self.ready = None;
         self.failed_for = None;
     }
@@ -3262,6 +3304,10 @@ fn note_picture_format(format: i32) {
 
 fn last_picture_format() -> Option<i32> {
     held(&PRECREATE).last_picture_format
+}
+
+fn set_precreate_active(active: Option<Made>) {
+    held(&PRECREATE).active_for = active.filter(|m| m.generator == Generator::Dlss);
 }
 
 fn take_precreated(wanted: Made) -> Option<Arc<Feature>> {
@@ -3307,7 +3353,8 @@ fn request_precreate(wanted: Made) -> bool {
     // Check cached state before querying DXGI video-memory info every frame.
     {
         let state = held(&PRECREATE);
-        if state.inflight.is_some()
+        if state.active_for == Some(wanted)
+            || state.inflight.is_some()
             || state.ready.as_ref().is_some_and(|f| f.made_for == wanted)
             || state.failed_for == Some(wanted)
         {
@@ -4059,6 +4106,7 @@ pub(crate) fn present_with_descs(
     {
         match poll_or_start_precreate(wanted) {
             PrecreateStatus::Ready(pre) => {
+                set_precreate_active(Some(pre.made_for));
                 p.feature = Some(pre.clone());
                 feature = Some(pre);
             }
@@ -4079,6 +4127,7 @@ pub(crate) fn present_with_descs(
         if !fence_device_removed(finished) {
             p.retiring.retain(|(value, _)| *value > finished);
             if let Some(old) = p.feature.take() {
+                set_precreate_active(None);
                 if Arc::strong_count(&old) == 1 {
                     drop(old);
                 } else {
@@ -4133,28 +4182,25 @@ pub(crate) fn present_with_descs(
                 unread.extend(from);
             }
             crate::barriers::record_textures(list, &read);
-            crate::barriers::record_state_transitions(
-                list,
-                &[(&pictures.kept, PICTURE_REST, D3D12_RESOURCE_STATE_COPY_DEST)],
-            );
+            // Batch `kept` + all `over` pre-copy transitions into one Enhanced Barrier call.
+            let mut copy_in = StackTransitions::new(&pictures.kept);
+            copy_in.push((&pictures.kept, PICTURE_REST, D3D12_RESOURCE_STATE_COPY_DEST));
+            for ((ours, _, _), _) in pictures.over.iter().zip(over) {
+                copy_in.push((ours, OVER_REST, D3D12_RESOURCE_STATE_COPY_DEST));
+            }
+            crate::barriers::record_state_transitions(list, copy_in.as_slice());
             list.CopyResource(&pictures.kept, &shown.texture);
             for ((ours, _, _), plane) in pictures.over.iter().zip(over) {
-                crate::barriers::record_state_transitions(
-                    list,
-                    &[(ours, OVER_REST, D3D12_RESOURCE_STATE_COPY_DEST)],
-                );
                 list.CopyResource(ours, &plane.0.texture);
-                crate::barriers::record_state_transitions(
-                    list,
-                    &[(ours, D3D12_RESOURCE_STATE_COPY_DEST, OVER_REST)],
-                );
             }
             crate::barriers::record_textures(list, &unread);
             if let Some(feature) = &feature {
-                // Batch `kept`, generated outputs, and optional `hudless`
-                // transitions into one `ID3D12GraphicsCommandList7::Barrier` call.
-                let mut pre_transitions: Vec<(&ID3D12Resource, D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATES)> =
-                    Vec::with_capacity(pictures.generated.len() + 2);
+                // Batch `over` post-copy, `kept`, generated outputs, and optional `hudless`
+                // transitions into one `ID3D12GraphicsCommandList7::Barrier` call (stack-buffered).
+                let mut pre_transitions = StackTransitions::new(&pictures.kept);
+                for ((ours, _, _), _) in pictures.over.iter().zip(over) {
+                    pre_transitions.push((ours, D3D12_RESOURCE_STATE_COPY_DEST, OVER_REST));
+                }
                 pre_transitions.push((
                     &pictures.kept,
                     D3D12_RESOURCE_STATE_COPY_DEST,
@@ -4172,7 +4218,7 @@ pub(crate) fn present_with_descs(
                         D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                     ));
                 }
-                crate::barriers::record_state_transitions(list, &pre_transitions);
+                crate::barriers::record_state_transitions(list, pre_transitions.as_slice());
                 if use_beside_fsr {
                     // Defer FSR 3.1 FG + `fgcar` + `mvfg::border` onto the dedicated high-priority
                     // compute queue immediately after this graphics copy list runs.
@@ -4328,8 +4374,7 @@ pub(crate) fn present_with_descs(
                         }
                     }
                 }
-                let mut post_transitions: Vec<(&ID3D12Resource, D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATES)> =
-                    Vec::with_capacity(pictures.generated.len() + 2);
+                let mut post_transitions = StackTransitions::new(&pictures.kept);
                 for g in &pictures.generated {
                     post_transitions.push((g, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, PICTURE_REST));
                 }
@@ -4345,12 +4390,14 @@ pub(crate) fn present_with_descs(
                     D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                     PICTURE_REST,
                 ));
-                crate::barriers::record_state_transitions(list, &post_transitions);
+                crate::barriers::record_state_transitions(list, post_transitions.as_slice());
             } else {
-                crate::barriers::record_state_transitions(
-                    list,
-                    &[(&pictures.kept, D3D12_RESOURCE_STATE_COPY_DEST, PICTURE_REST)],
-                );
+                let mut post_none = StackTransitions::new(&pictures.kept);
+                for ((ours, _, _), _) in pictures.over.iter().zip(over) {
+                    post_none.push((ours, D3D12_RESOURCE_STATE_COPY_DEST, OVER_REST));
+                }
+                post_none.push((&pictures.kept, D3D12_RESOURCE_STATE_COPY_DEST, PICTURE_REST));
+                crate::barriers::record_state_transitions(list, post_none.as_slice());
             }
         }
     });
@@ -4502,9 +4549,11 @@ pub(crate) fn present_with_descs(
                     "MVFG frame generation: context made"
                 );
             }
+            let made_for = new.made_for;
             if let Some(old) = p.feature.replace(new) {
                 p.retire(Box::new(old));
             }
+            set_precreate_active(Some(made_for));
         }
         Some(None) => p.refused = Some(wanted),
         None => {}
@@ -4523,6 +4572,7 @@ pub(crate) fn present_with_descs(
             if !ngx_compute_failed && remakes_after(eval_platform_error, p.platform_remade, platform_retry()) {
                 p.platform_remade = true;
                 if let Some(old) = p.feature.take() {
+                    set_precreate_active(None);
                     p.retire(Box::new(old));
                 }
                 p.refused = None;
@@ -4619,10 +4669,20 @@ pub(crate) fn present_with_descs(
     true
 }
 
+fn skodar_hudless_ring_len(own_mb: u32, generated_count: u32) -> usize {
+    let most = (MOST_GENERATED as usize + 1).max(COPY_SETS);
+    if own_mb != 0 && own_mb < SMALL_CARD_MB {
+        (generated_count.max(1) as usize + 1).clamp(COPY_SETS, most)
+    } else {
+        most
+    }
+}
+
 fn skodar_hudless_texture(window: [u32; 2], format: DXGI_FORMAT) -> Option<ID3D12Resource> {
+    let want_len = skodar_hudless_ring_len(crate::vendor::own_mb(), asked());
     let mut slot = held(&SKODAR_HUDLESS);
     let recreate = match slot.as_ref() {
-        Some((_, _, size, fmt)) => *size != window || *fmt != format.0,
+        Some((made, _, size, fmt)) => *size != window || *fmt != format.0 || made.len() < want_len,
         None => true,
     };
     if recreate {
@@ -4638,8 +4698,7 @@ fn skodar_hudless_texture(window: [u32; 2], format: DXGI_FORMAT) -> Option<ID3D1
             Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
             ..Default::default()
         };
-        let ring_len = (MOST_GENERATED as usize + 1).max(COPY_SETS);
-        let made = (0..ring_len).map(|_| texture(&desc, PICTURE_REST)).collect::<Option<Vec<_>>>()?;
+        let made = (0..want_len).map(|_| texture(&desc, PICTURE_REST)).collect::<Option<Vec<_>>>()?;
         *slot = Some((made, 0, window, format.0));
     }
     let (textures, next, _, _) = slot.as_mut()?;
@@ -6384,6 +6443,35 @@ mod fg_mv_and_generation_tests {
             wait_for_lists(7, def, || 7, || panic!("already reached"), Duration::from_secs(1))
         }).unwrap().unwrap());
         assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn skodar_hudless_ring_sizes_to_mfg_factor_on_low_vram() {
+        assert_eq!(super::skodar_hudless_ring_len(8151, 1), 4);
+        assert_eq!(super::skodar_hudless_ring_len(8151, 2), 4);
+        assert_eq!(super::skodar_hudless_ring_len(8151, 3), 4);
+        assert_eq!(super::skodar_hudless_ring_len(8151, 4), 5);
+        assert_eq!(super::skodar_hudless_ring_len(8151, 5), 6);
+        assert_eq!(super::skodar_hudless_ring_len(12288, 1), 6);
+        assert_eq!(super::skodar_hudless_ring_len(0, 1), 6);
+    }
+
+    #[test]
+    fn precreate_state_blocks_duplicate_for_active_feature() {
+        let mut st = super::PrecreateState::new();
+        let wanted = super::Made {
+            generator: super::Generator::Dlss,
+            picture: (2560, 1440, 28),
+            render: [1712, 960],
+            flags: 0,
+        };
+        assert!(st.begin(wanted));
+        st.inflight = None;
+        st.active_for = Some(wanted);
+        assert!(!st.begin(wanted));
+        st.clear();
+        assert_eq!(st.active_for, None);
+        assert!(st.begin(wanted));
     }
 
     #[test]
