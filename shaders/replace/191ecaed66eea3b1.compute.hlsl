@@ -105,6 +105,7 @@ ByteAddressBuffer heap_bab(uint i) { ByteAddressBuffer r = ResourceDescriptorHea
 Buffer<uint> heap_buffer(uint i) { Buffer<uint> r = ResourceDescriptorHeap[i]; return r; }
 RWBuffer<uint> heap_rwbuffer(uint i) { RWBuffer<uint> r = ResourceDescriptorHeap[i]; return r; }
 Texture2D<float4> heap_texture(uint i) { Texture2D<float4> r = ResourceDescriptorHeap[i]; return r; }
+Texture2D<uint4> heap_utexture(uint i) { Texture2D<uint4> r = ResourceDescriptorHeap[i]; return r; }
 Texture2DArray<float4> heap_texture_array(uint i) { Texture2DArray<float4> r = ResourceDescriptorHeap[i]; return r; }
 RWTexture2D<float4> heap_rwtexture(uint i) { RWTexture2D<float4> r = ResourceDescriptorHeap[i]; return r; }
 
@@ -143,6 +144,7 @@ uint typed_rw_x(uint e, uint i) { return heap_rwbuffer(min(e, NULL_SLOT))[min(i,
 void mark_tile(uint e, uint i) { InterlockedOr(heap_rwbuffer(min(e, NULL_SLOT))[min(i, MAX_INDEX)], 0x4000u); }
 
 Texture2D<float4> tex(uint e) { return heap_texture(min(e, NULL_SLOT)); }
+Texture2D<uint4> utex(uint e) { return heap_utexture(min(e, NULL_SLOT)); }
 Texture2DArray<float4> tex_array(uint e) { return heap_texture_array(min(e, NULL_SLOT)); }
 RWTexture2D<float4> rwtex(uint e) { return heap_rwtexture(min(e, NULL_SLOT)); }
 Texture2D<float4> heap_tex(uint x) { return heap_texture(resolve_virt_slot(x >> 5u)); }
@@ -468,7 +470,7 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
         float  gb3c0_w = tex(e_0_3c0).Load(pix_coord).w;
         float4 gb560 = tex(e_0_560).Load(pix_coord);
         uint   depth_bits = asuint(tex(e_0_540).Load(pix_coord).x);
-        uint   stencil_y = asuint(tex(e_0_320).Load(pix_coord).y);
+        uint   stencil_y = utex(e_0_320).Load(pix_coord).y;
         float4 gb440 = tex(e_0_440).Load(pix_coord);
 
         // View ray (v28, v25, v26) and shadow-space ray (v31, v32, v33).
@@ -1307,10 +1309,10 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
                             float hd2 = tex(e_0_6a0).Load(p2).x;
                             float hd3 = tex(e_0_6a0).Load(p3).x;
 
-                            uint hs0 = asuint(tex(e_0_6e0).Load(p0).x);
-                            uint hs1 = asuint(tex(e_0_6e0).Load(p1).x);
-                            uint hs2 = asuint(tex(e_0_6e0).Load(p2).x);
-                            uint hs3 = asuint(tex(e_0_6e0).Load(p3).x);
+                            uint hs0 = utex(e_0_6e0).Load(p0).x;
+                            uint hs1 = utex(e_0_6e0).Load(p1).x;
+                            uint hs2 = utex(e_0_6e0).Load(p2).x;
+                            uint hs3 = utex(e_0_6e0).Load(p3).x;
 
                             // Keep the depth rejection and normalise over surviving taps.
                             float z_a = abs(z_eval);
@@ -1334,7 +1336,7 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
                         }
                         else
                         {
-                            uint hsc = asuint(tex(e_0_6e0).Load(pix_coord).x);
+                            uint hsc = utex(e_0_6e0).Load(pix_coord).x;
                             float sc_v = fmul(0.00392156886f, float(hsc & 0xffu));
                             ao_base = saturate(fmad(sc_v, sc_v, ao_base));
                         }

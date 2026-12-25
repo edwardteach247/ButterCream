@@ -1285,8 +1285,7 @@ void main(uint3 g_gid : SV_GroupID, uint3 g_gtid : SV_GroupThreadID, uint g_tid 
     // blk 64 @3
     float v65 = (v39 * v20);
     float v66 = (v65 + v19);
-    float v67 = (3.0f * v66);
-    uint v68 = (uint)(v67);
+    uint v68 = 3u * (uint)(v66);
     uint v69 = (2u + v68);
     uint v70 = (v14 + 96u);
     uint v71 = (v70 >> 5u);

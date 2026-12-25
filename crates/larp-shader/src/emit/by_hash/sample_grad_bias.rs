@@ -1,0 +1,509 @@
+//! Native Mid-IR replacement for `shaders/replace/d4f7cbbbf181e452.pixel.hlsl` (`W17B-2`).
+//!
+//! [`Module::road_normal_gradients`] (`emit/bitcode/opt.rs`) already converts the four
+//! concrete-road normal-map `dx.op.sample.f32` reads of `d4f7cbbbf181e452` (`ROAD_MATERIAL`)
+//! into `dx.op.sampleGrad.f32` calls using hoisted fine derivatives at the dominating join.
+//!
+//! When `LARP_SAMPLER_SECONDARY_BIAS=1` and no non-zero numeric `LARP_MIP_BIAS` override is
+//! active, the console applies a negative upscaler LOD bias (`log2(render / output) - 1`,
+//! never below `-2`) to material samplers. Concrete road grooves alias under that bias and
+//! produce moving headlight rings. This pass mirrors `d4f7cbbbf181e452.pixel.hlsl`'s
+//! `unbiased_gradients()` verbatim on the four `dx.op.sampleGrad.f32` normal-map reads:
+//!
+//! ```text
+//! e      = t_tables.Load(((ud[2].x >> 5) + 55) << 2)
+//! heap   = int(e) < 0
+//! slot   = umin(heap ? HEAP_VIEW_SLOT : e, NULL_SLOT)
+//! at     = heap ? ((e << 4) | ((e >> 26) & 12)) : t_shifts.Load(umin(e, SLOT_STRIDES_COUNT - 1) << 2)
+//! render = asfloat(ResourceDescriptorHeap[slot].Load(at + 1996))
+//! output = asfloat(ResourceDescriptorHeap[slot].Load(at + 2012))
+//! sizes  = render >= 1.0 && render <= 16384.0 && output >= 1.0 && output <= 16384.0
+//! g      = sizes ? clamp(2.0 * output / render, 1.0, 4.0) : 1.0
+//! ```
+//!
+//! Includes W8D-3 off-16 `BYTES_IN_HEAP` bit-28..29 unpacking (`(e >> 26) & 12`).
+//! Fail-closed: makes zero changes unless the active shader hash is `ROAD_MATERIAL`, the
+//! secondary mip-bias gate is enabled, a valid published view-heap limit is active, exactly
+//! four `dx.op.sampleGrad.f32` sites exist, and dominating `t252`, `t253`, and `ud[2].x`
+//! definitions are found.
+//!
+//! Zero `isfinite()` calls; purely IEEE-754 ordered range checks (`OGE`/`OLE`).
+//!
+//! ## Coordinator Wiring (2 places, 0 visibility changes)
+//! 1. Inside `crates/larp-shader/src/emit/bitcode/opt.rs` (child module of `opt`, full access
+//!    to `Module` internals):
+//!    ```rust
+//!    #[path = "../by_hash/sample_grad_bias.rs"]
+//!    mod sample_grad_bias;
+//!    ```
+//! 2. Immediately after `p.run(self, "road_normal_gradients", Self::road_normal_gradients);`:
+//!    ```rust
+//!    if crate::emit::by_hash::current_hash() == ROAD_MATERIAL && !self.blocks.is_empty() {
+//!        p.run(self, "sample_grad_bias", sample_grad_bias::apply);
+//!    }
+//!    ```
+//! 3. Once wired (and `LARP_SAMPLER_SECONDARY_BIAS` / `LARP_MIP_BIAS` fed into the per-hash
+//!    cache key for `ROAD_MATERIAL` in `by_hash.rs`), delete
+//!    `shaders/replace/d4f7cbbbf181e452.pixel.hlsl` and remove `ROADS` gating from
+//!    `crates/larp-gpu/src/shader_replace.rs` (`-4,986` LOC).
+
+use std::collections::HashMap;
+
+use super::{Attr, Bin, Cast, Module, Op, ROAD_MATERIAL, V, pred};
+use crate::emit::shader::{
+    PS_USER_DATA_REG, SLOT_SHIFTS, SLOT_STRIDES_COUNT, SLOT_TABLES, SLOT_TABLES_PS,
+    USER_DATA_SPACE, heap_view_slot, view_heap_limit,
+};
+
+/// `dx.op.sampleGrad.f32` opcode and argument positions (including opcode at `[0]`).
+const SAMPLE_GRAD_OP: &str = "dx.op.sampleGrad.f32";
+const SAMPLE_GRAD_OPCODE: i64 = 63;
+const SAMPLE_GRAD_ARGS: usize = 17;
+/// `[ddx0, ddx1, ddy0, ddy1]` indices inside `dx.op.sampleGrad.f32` call args.
+const GRAD_ARG_INDICES: [usize; 4] = [10, 11, 13, 14];
+
+/// Pure gate matching `crates/larp-gpu/src/shader_replace.rs::upscaler_bias_is_whole_for`.
+/// Enabled strictly when `LARP_SAMPLER_SECONDARY_BIAS=1` and no non-zero numeric
+/// `LARP_MIP_BIAS` override is set.
+pub(super) fn enabled_for(secondary_bias: bool, mip_bias_raw: Option<&str>) -> bool {
+    if !secondary_bias {
+        return false;
+    }
+    let by_hand = mip_bias_raw.is_some_and(|v| {
+        let s = v.trim();
+        if s.is_empty() || s.eq_ignore_ascii_case("auto") || s.eq_ignore_ascii_case("auto-soft") {
+            return false;
+        }
+        s.parse::<f32>().is_ok_and(|off| off != 0.0)
+    });
+    !by_hand
+}
+
+fn enabled() -> bool {
+    let sec = std::env::var("LARP_SAMPLER_SECONDARY_BIAS").is_ok_and(|v| v.trim() == "1");
+    let mip = std::env::var("LARP_MIP_BIAS").ok();
+    enabled_for(sec, mip.as_deref())
+}
+
+/// Pure test for whether a view-heap limit pair is a valid published layout.
+pub(super) fn valid_heap_layout(null_slot: u32, heap_slot: u32) -> bool {
+    (null_slot == 999_999 && heap_slot == 606_783)
+        || (null_slot == 2_097_151 && heap_slot == 1_703_935)
+}
+
+/// Scales the four normal-map `dx.op.sampleGrad.f32` gradients of `ROAD_MATERIAL`
+/// (`d4f7cbbbf181e452`) by `unbiased_gradients(ud[2].x)` when `LARP_SAMPLER_SECONDARY_BIAS=1`.
+pub(super) fn apply(m: &mut Module) -> bool {
+    if crate::emit::by_hash::current_hash() != ROAD_MATERIAL {
+        return false;
+    }
+    if !enabled() {
+        return false;
+    }
+    let null_slot = view_heap_limit();
+    let heap_slot = heap_view_slot();
+    if !valid_heap_layout(null_slot, heap_slot) {
+        return false;
+    }
+    apply_with_layout(m, null_slot, heap_slot)
+}
+
+/// Core IR rewrite parameterized on `(null_slot, heap_slot)` for deterministic unit testing.
+pub(super) fn apply_with_layout(m: &mut Module, null_slot: u32, heap_slot: u32) -> bool {
+    if m.blocks.is_empty() || !valid_heap_layout(null_slot, heap_slot) {
+        return false;
+    }
+    let reached = m.reached();
+    let mut def_block: HashMap<u32, usize> = HashMap::new();
+    let mut def_pos: HashMap<u32, usize> = HashMap::new();
+    for (b, blk) in m.blocks.iter().enumerate() {
+        if !reached[b] {
+            continue;
+        }
+        for &id in &blk.phis {
+            def_block.insert(id, b);
+        }
+        for (pos, &id) in blk.body.iter().enumerate() {
+            def_block.insert(id, b);
+            def_pos.insert(id, pos);
+        }
+    }
+
+    // Collect the four normal-map `sampleGrad.f32` reads produced by `road_normal_gradients`.
+    let mut sites: Vec<(usize, usize, u32)> = Vec::new();
+    for (b, blk) in m.blocks.iter().enumerate() {
+        if !reached[b] {
+            continue;
+        }
+        for (at, &id) in blk.body.iter().enumerate() {
+            let Some(args) = m.call_args(V::Inst(id), SAMPLE_GRAD_OP) else {
+                continue;
+            };
+            if args.len() != SAMPLE_GRAD_ARGS
+                || m.int_value(args[0]) != Some(SAMPLE_GRAD_OPCODE)
+                || !m.undef_value(args[12])
+                || !m.undef_value(args[15])
+            {
+                continue;
+            }
+            sites.push((b, at, id));
+        }
+    }
+    if sites.len() != 4 {
+        return false;
+    }
+
+    // Idempotence guard: skip if all four sites are already scaled by a common `select`.
+    if already_scaled(m, &sites) {
+        return false;
+    }
+
+    let tree = m.dominator_tree();
+    let mut dom = sites[0].0;
+    for &(b, _, _) in &sites[1..] {
+        dom = tree.common(dom, b);
+    }
+    if !sites.iter().all(|&(b, _, _)| super::dominates(&tree.idom, dom, b)) {
+        return false;
+    }
+
+    // If any site lies inside `dom` itself, insert right before the earliest one.
+    let insert_at = sites
+        .iter()
+        .filter(|&&(b, _, _)| b == dom)
+        .map(|&(_, at, _)| at)
+        .min();
+
+    let dominates_site = |id: u32| -> bool {
+        let Some(&b) = def_block.get(&id) else {
+            return false;
+        };
+        if b == dom {
+            match insert_at {
+                Some(limit) => def_pos.get(&id).is_some_and(|&pos| pos < limit),
+                None => true,
+            }
+        } else {
+            super::dominates(&tree.idom, b, dom)
+        }
+    };
+
+    // Locate existing dominating handles for `t_tables` (`t252`) and `t_shifts` (`t253`).
+    let mut tables_h: Option<V> = None;
+    let mut shifts_h: Option<V> = None;
+    for (b, blk) in m.blocks.iter().enumerate() {
+        if !reached[b] {
+            continue;
+        }
+        for &id in &blk.body {
+            if !dominates_site(id) {
+                continue;
+            }
+            let h = V::Inst(id);
+            match m.host_table_slot(h) {
+                Some(SLOT_TABLES | SLOT_TABLES_PS) if tables_h.is_none() => tables_h = Some(h),
+                Some(SLOT_SHIFTS) if shifts_h.is_none() => shifts_h = Some(h),
+                _ => {}
+            }
+        }
+    }
+    let (Some(tables_h), Some(shifts_h)) = (tables_h, shifts_h) else {
+        return false;
+    };
+
+    // Locate `tables` (`ud[2].x`): extracted component 0 of `cbufferLoadLegacy.i32` on
+    // `b0`/`b1, space0` row 2 (or `2 + row_off`), preferring one actually shifted right by 5.
+    let tables = find_tables_dword(m, &reached, &dominates_site);
+    let Some(tables) = tables else {
+        return false;
+    };
+
+    // Emit `unbiased_gradients(tables)` into `dom` (right before `insert_at` if inside `dom`).
+    let tail = insert_at.map(|at| m.blocks[dom].body.split_off(at));
+    let g_unbiased = emit_unbiased_factor(m, dom, tables_h, shifts_h, tables, null_slot, heap_slot);
+    if let Some(rest) = tail {
+        let added = m.blocks[dom].body.len() - insert_at.unwrap_or(0);
+        m.blocks[dom].body.extend(rest);
+        // Adjust indices for any sites that sit inside `dom`.
+        for s in &mut sites {
+            if s.0 == dom && s.1 >= insert_at.unwrap_or(0) {
+                s.1 += added;
+            }
+        }
+    }
+
+    // Scale `ddx.xy` and `ddy.xy` on all four `sampleGrad.f32` sites (reverse order keeps `at`).
+    sites.sort_unstable_by_key(|&(b, at, _)| (b, at));
+    for &(block, at, id) in sites.iter().rev() {
+        let rest = m.blocks[block].body.split_off(at);
+        let mut new_args = match &m.insts[id as usize].op {
+            Op::Call(_, args) => args.clone(),
+            _ => unreachable!(),
+        };
+        for &idx in &GRAD_ARG_INDICES {
+            new_args[idx] = m.bin(block, Bin::Mul, g_unbiased, new_args[idx]);
+        }
+        if let Op::Call(_, ref mut args) = m.insts[id as usize].op {
+            *args = new_args;
+        }
+        m.blocks[block].body.extend(rest);
+    }
+    true
+}
+
+fn already_scaled(m: &Module, sites: &[(usize, usize, u32)]) -> bool {
+    let mut common: Option<V> = None;
+    for &(_, _, id) in sites {
+        let Some(args) = m.call_args(V::Inst(id), SAMPLE_GRAD_OP) else {
+            return false;
+        };
+        for &idx in &GRAD_ARG_INDICES {
+            let Some(&Op::Bin(Bin::Mul, scale, _)) = m.op_of(args[idx]) else {
+                return false;
+            };
+            if let Some(prev) = common {
+                if prev != scale {
+                    return false;
+                }
+            } else {
+                common = Some(scale);
+            }
+        }
+    }
+    let Some(scale) = common else {
+        return false;
+    };
+    matches!(
+        m.op_of(scale),
+        Some(&Op::Select(_, _, fallback))
+            if m.float_k(fallback) == Some(1.0)
+    )
+}
+
+fn find_tables_dword(
+    m: &Module,
+    reached: &[bool],
+    dominates_site: &impl Fn(u32) -> bool,
+) -> Option<V> {
+    let mut shifted_by_5 = std::collections::HashSet::new();
+    for (b, blk) in m.blocks.iter().enumerate() {
+        if !reached[b] {
+            continue;
+        }
+        for &id in &blk.body {
+            if let Op::Bin(Bin::LShr, V::Inst(src), amt) = m.insts[id as usize].op
+                && m.int_k(amt) == Some((32, 5))
+            {
+                shifted_by_5.insert(src);
+            }
+        }
+    }
+
+    let mut fallback = None;
+    for (b, blk) in m.blocks.iter().enumerate() {
+        if !reached[b] {
+            continue;
+        }
+        for &id in &blk.body {
+            if !dominates_site(id) {
+                continue;
+            }
+            let Op::Extract(cb_load, 0) = m.insts[id as usize].op else {
+                continue;
+            };
+            let Some(&[_, h, row]) = m.call_args(cb_load, "dx.op.cbufferLoadLegacy.i32") else {
+                continue;
+            };
+            let Some((reg, space, class)) = m.singleton_binding(h) else {
+                continue;
+            };
+            if class != 2
+                || space != u64::from(USER_DATA_SPACE)
+                || (reg != 0 && reg != u64::from(PS_USER_DATA_REG))
+            {
+                continue;
+            }
+            let is_row2 = m.int_k(row) == Some((32, 2))
+                || matches!(
+                    m.op_of(row),
+                    Some(&Op::Bin(Bin::Add, a, b))
+                        if m.int_k(a) == Some((32, 2)) || m.int_k(b) == Some((32, 2))
+                );
+            if !is_row2 {
+                continue;
+            }
+            if shifted_by_5.contains(&id) {
+                return Some(V::Inst(id));
+            }
+            if fallback.is_none() {
+                fallback = Some(V::Inst(id));
+            }
+        }
+    }
+    fallback
+}
+
+fn emit_unbiased_factor(
+    m: &mut Module,
+    block: usize,
+    tables_h: V,
+    shifts_h: V,
+    tables: V,
+    null_slot: u32,
+    heap_slot: u32,
+) -> V {
+    let i32t = m.int(32);
+    let f32t = m.float();
+    let handle_ty = m.type_of(tables_h);
+    let props_ty = m.named_struct("dx.types.ResourceProperties", vec![i32t, i32t]);
+    let res_i32 = m.named_struct("dx.types.ResRet.i32", vec![i32t, i32t, i32t, i32t, i32t]);
+
+    let k_0 = m.i32(0);
+    let k_2 = m.i32(2);
+    let k_4 = m.i32(4);
+    let k_5 = m.i32(5);
+    let k_12 = m.i32(12);
+    let k_26 = m.i32(26);
+    let k_55 = m.i32(55);
+    let k_1996 = m.i32(1996);
+    let k_2012 = m.i32(2012);
+    let k_null = m.i32(null_slot);
+    let k_heap = m.i32(heap_slot);
+    let k_shift_max = m.i32(SLOT_STRIDES_COUNT - 1);
+    let mask1 = m.i8(1);
+    let undef_i32 = m.undef(i32t);
+    let b_false = m.bool(false);
+
+    // uint e = t_tables.Load(((tables >> 5u) + 55u) << 2u);
+    let t_shr = m.bin(block, Bin::LShr, tables, k_5);
+    let t_idx = m.bin(block, Bin::Add, t_shr, k_55);
+    let t_off = m.bin(block, Bin::Shl, t_idx, k_2);
+    let ld_e = m.emit_dx_op(
+        block,
+        "rawBufferLoad.i32",
+        Attr::ReadOnly,
+        res_i32,
+        139,
+        &[tables_h, t_off, undef_i32, mask1, k_4],
+    );
+    let e = m.extract(block, ld_e, 0);
+
+    // bool heap = int(e) < 0;
+    let is_heap = m.cmp(block, pred::SLT, e, k_0);
+    // uint slot = umin(heap ? HEAP_VIEW_SLOT : e, NULL_SLOT);
+    let raw_slot = m.select(block, is_heap, k_heap, e);
+    let slot = m.emit_dx_op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[raw_slot, k_null]);
+
+    // W8D-3 off-16 BYTES_IN_HEAP decode: (e << 4) | ((e >> 26) & 12)
+    let e_shl4 = m.bin(block, Bin::Shl, e, k_4);
+    let e_shr26 = m.bin(block, Bin::LShr, e, k_26);
+    let e_sub = m.bin(block, Bin::And, e_shr26, k_12);
+    let at_heap = m.bin(block, Bin::Or, e_shl4, e_sub);
+
+    // uint at_shift = t_shifts.Load(umin(e, SLOT_STRIDES_COUNT - 1) << 2u);
+    let sh_idx = m.emit_dx_op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[e, k_shift_max]);
+    let sh_off = m.bin(block, Bin::Shl, sh_idx, k_2);
+    let ld_sh = m.emit_dx_op(
+        block,
+        "rawBufferLoad.i32",
+        Attr::ReadOnly,
+        res_i32,
+        139,
+        &[shifts_h, sh_off, undef_i32, mask1, k_4],
+    );
+    let at_shift = m.extract(block, ld_sh, 0);
+    let at = m.select(block, is_heap, at_heap, at_shift);
+
+    // ByteAddressBuffer raw = ResourceDescriptorHeap[slot]; (RawBuffer SRV = kind 11)
+    let h_raw = m.emit_dx_op(
+        block,
+        "createHandleFromHeap",
+        Attr::ReadNone,
+        handle_ty,
+        218,
+        &[slot, b_false, b_false],
+    );
+    let k_11 = m.i32(11);
+    let props = m.aggregate(props_ty, &[k_11, k_0]);
+    let raw_h = m.emit_dx_op(
+        block,
+        "annotateHandle",
+        Attr::ReadNone,
+        handle_ty,
+        216,
+        &[h_raw, props],
+    );
+
+    // float render = asfloat(raw.Load(at + 1996u));
+    let off_r = m.bin(block, Bin::Add, at, k_1996);
+    let ld_r = m.emit_dx_op(
+        block,
+        "rawBufferLoad.i32",
+        Attr::ReadOnly,
+        res_i32,
+        139,
+        &[raw_h, off_r, undef_i32, mask1, k_4],
+    );
+    let r_bits = m.extract(block, ld_r, 0);
+    let render = m.cast(block, Cast::Bitcast, r_bits, f32t);
+
+    // float output = asfloat(raw.Load(at + 2012u));
+    let off_o = m.bin(block, Bin::Add, at, k_2012);
+    let ld_o = m.emit_dx_op(
+        block,
+        "rawBufferLoad.i32",
+        Attr::ReadOnly,
+        res_i32,
+        139,
+        &[raw_h, off_o, undef_i32, mask1, k_4],
+    );
+    let o_bits = m.extract(block, ld_o, 0);
+    let output = m.cast(block, Cast::Bitcast, o_bits, f32t);
+
+    // bool sizes = render >= 1.0 && render <= 16384.0 && output >= 1.0 && output <= 16384.0;
+    let f_1 = m.f32(1.0f32.to_bits());
+    let f_2 = m.f32(2.0f32.to_bits());
+    let f_4 = m.f32(4.0f32.to_bits());
+    let f_16384 = m.f32(16384.0f32.to_bits());
+    let r_ge = m.cmp(block, pred::OGE, render, f_1);
+    let r_le = m.cmp(block, pred::OLE, render, f_16384);
+    let o_ge = m.cmp(block, pred::OGE, output, f_1);
+    let o_le = m.cmp(block, pred::OLE, output, f_16384);
+    let r_ok = m.bin(block, Bin::And, r_ge, r_le);
+    let o_ok = m.bin(block, Bin::And, o_ge, o_le);
+    let sizes = m.bin(block, Bin::And, r_ok, o_ok);
+
+    // return sizes ? clamp(2.0 * output / render, 1.0, 4.0) : 1.0;
+    let twice_o = m.bin(block, Bin::Mul, f_2, output);
+    let ratio = m.bin(block, Bin::SDiv, twice_o, render);
+    let lo_c = m.emit_dx_op(block, "binary.f32", Attr::ReadNone, f32t, 35, &[ratio, f_1]); // FMax
+    let clamped = m.emit_dx_op(block, "binary.f32", Attr::ReadNone, f32t, 36, &[lo_c, f_4]); // FMin
+    m.select(block, sizes, clamped, f_1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gate_matches_shader_replace_contract() {
+        assert!(!enabled_for(false, None));
+        assert!(!enabled_for(false, Some("auto")));
+        assert!(enabled_for(true, None));
+        assert!(enabled_for(true, Some("")));
+        assert!(enabled_for(true, Some("auto")));
+        assert!(enabled_for(true, Some("auto-soft")));
+        assert!(enabled_for(true, Some("0")));
+        assert!(!enabled_for(true, Some("-0.5")));
+        assert!(!enabled_for(true, Some("0.5")));
+    }
+
+    #[test]
+    fn heap_layout_accepts_only_published_pairs() {
+        assert!(valid_heap_layout(999_999, 606_783));
+        assert!(valid_heap_layout(2_097_151, 1_703_935));
+        assert!(!valid_heap_layout(0, 1));
+        assert!(!valid_heap_layout(999_999, 606_782));
+        assert!(!valid_heap_layout(2_097_151, 606_783));
+    }
+}

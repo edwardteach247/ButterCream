@@ -234,7 +234,6 @@ void comp_main()
             float _579 = 1.0f - abs(_544);
             uint _581 = 76u + _513;
             uint _590 = 80u + _513;
-            float _598 = 3.0f * _548;
             uint _602 = 16u + _513;
             uint _610 = 20u + _513;
             uint _619 = 24u + _513;
@@ -261,7 +260,7 @@ void comp_main()
             float4 _754 = asfloat(uint4(heap_ByteAddressBuffer(_673).Load<uint>(_741 * 4 + 0), heap_ByteAddressBuffer(_673).Load<uint>((_741 + 1u) * 4 + 0), heap_ByteAddressBuffer(_673).Load<uint>((_741 + 2u) * 4 + 0), heap_ByteAddressBuffer(_673).Load<uint>((_741 + 3u) * 4 + 0)));
             float _759 = (-0.0f) - _654;
             float _767 = clamp(((asuint(_759) & 2147483647u) == 0u) ? _759 : max(_759, _759), 0.0f, 1.0f);
-            uint _768 = min(uint((_548 == 0.0f) ? 0.0f : _598), 134217727u);
+            uint _768 = min((_548 == 0.0f) ? 0u : (3u * uint(_548)), 134217727u);
             float4 _769 = heap_RWBuffer_float4(min(asuint(asfloat(table_lists.Load<uint>((_460 >> 2u) * 4 + 0))), NULL_SLOT))[_768].xxxx;
             uint _771 = asuint(_769.x);
             float _774 = (-0.0f) - _767;
