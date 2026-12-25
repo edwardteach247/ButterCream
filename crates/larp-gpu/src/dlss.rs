@@ -2400,6 +2400,9 @@ struct Context {
     /// Reconstruction (`[1]`) (`50-larp-nerr d0d2777`): a temporary RR -> SR
     /// fallback leaves RR intact so returning is 0 ms without NGX stalls.
     feature: Mutex<[Option<Arc<Feature>>; 2]>,
+    /// Lock-free shadow of `feature[0].is_some()` so RR frames skip `feature`/`sr_idle`
+    /// locks and DXGI memory queries once standby SR is released on `<10 GiB` GPUs.
+    sr_slot_live: AtomicBool,
     /// Idle-SR VRAM reclamation state on `<10 GiB` GPUs (`01-vodka 90aeb8f`).
     sr_idle: Mutex<SrIdle>,
     /// What the last feature that could not be made was asked for (render
@@ -2572,6 +2575,7 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
         max_render,
         max_upscale: [read(desc, 0x1C), read(desc, 0x20)],
         feature: Mutex::new([None, None]),
+        sr_slot_live: AtomicBool::new(false),
         sr_idle: Mutex::new(SrIdle::default()),
         refused: Mutex::new(None),
         remake: Mutex::new(Remake::default()),
@@ -3458,7 +3462,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     .position(|f| taken_fits(f, ctx.flags, wanted_render, upscale, auto_exposure, rr));
                 at.map(|i| spares.remove(i))
             };
-            if fits {
+            let outcome = if fits {
                 (slot.clone(), None, true, false)
             } else if let Some(feature) = kept {
                 reused = true;
@@ -3571,7 +3575,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     *slot = feature.clone();
                     (feature, None, false, create_oom)
                 }
-            }
+            };
+            ctx.sr_slot_live.store(slots[0].is_some(), std::sync::atomic::Ordering::Release);
+            outcome
         };
         // Keep replaced feature in per-context pool (VRAM-gated) on reuse/flip, or drop outside the lock.
         if let Some(old) = old {
@@ -3615,7 +3621,12 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                             output = format_args!("{}x{}", upscale[0], upscale[1]),
                             "DLSS: pre-warmed standby SR feature in SR slot alongside RR (LARP_RR_PREWARM_SR)"
                         );
-                        let old_sr = ctx.feature.lock().unwrap_or_else(|e| e.into_inner())[0].replace(Arc::new(standby));
+                        let old_sr = {
+                            let mut slots = ctx.feature.lock().unwrap_or_else(|e| e.into_inner());
+                            let old = slots[0].replace(Arc::new(standby));
+                            ctx.sr_slot_live.store(true, std::sync::atomic::Ordering::Release);
+                            old
+                        };
                         drop(old_sr);
                     }
                     Err(MakeError::OutOfMemory) => {
@@ -3930,7 +3941,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     RR_LIVE_STATE.store(if reset { 1 } else { 2 }, Relaxed);
                     // Reclaim idle SR slot on `<10 GiB` GPUs or `<1 GiB` free VRAM after >=4 consecutive RR dispatches & >=3 s (`01-vodka 90aeb8f`).
                     let keep = keep_sr_override();
-                    if keep != Some(true) {
+                    if keep != Some(true) && ctx.sr_slot_live.load(std::sync::atomic::Ordering::Acquire) {
                         let released = {
                             let mut slots = ctx.feature.lock().unwrap_or_else(|e| e.into_inner());
                             if slots[0].is_some()
@@ -3942,7 +3953,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                                     || crate::cardmem::figures().is_some_and(|m| keep_sr_room(m.budget, m.used)),
                                 )
                             {
-                                slots[0].take()
+                                let out = slots[0].take();
+                                ctx.sr_slot_live.store(false, std::sync::atomic::Ordering::Release);
+                                out
                             } else {
                                 None
                             }
@@ -4005,6 +4018,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 let (released, kept_old) = {
                     let mut slots = ctx.feature.lock().unwrap_or_else(|e| e.into_inner());
                     let released = slots[usize::from(rr)].take();
+                    ctx.sr_slot_live.store(slots[0].is_some(), std::sync::atomic::Ordering::Release);
                     if !rr {
                         *ctx.refused.lock().unwrap_or_else(|e| e.into_inner()) =
                             Some((wanted_render, upscale, auto_exposure, false));
