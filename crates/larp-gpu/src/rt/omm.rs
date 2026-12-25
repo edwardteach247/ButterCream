@@ -1835,6 +1835,9 @@ struct BakeCounts {
     tier0_leaf_all_non_opaque: AtomicU64,
     tier0_leaf_mixed: AtomicU64,
     tier0_leaf_oob_gi: AtomicU64,
+    /// Ada+ (`omm_enabled`) per-triangle OMM arrays committed via `commit_prepared`.
+    /// Decoupled from RTX 3080 Ti Tier-0 whole-geometry `FLAG_OPAQUE` promotion.
+    per_tri_omm_built: AtomicU64,
 }
 
 static BAKE_COUNTS: BakeCounts = BakeCounts {
@@ -1854,6 +1857,7 @@ static BAKE_COUNTS: BakeCounts = BakeCounts {
     tier0_leaf_all_non_opaque: AtomicU64::new(0),
     tier0_leaf_mixed: AtomicU64::new(0),
     tier0_leaf_oob_gi: AtomicU64::new(0),
+    per_tri_omm_built: AtomicU64::new(0),
 };
 
 /// Snapshot of dehydrated leaf-flag histogram counters collected by
@@ -1936,6 +1940,21 @@ pub(crate) fn tier0_stage0_counts() -> (u64, u64, u64) {
         BAKE_COUNTS.tier0_hit_records_synced.load(Ordering::Relaxed),
         BAKE_COUNTS.tier0_kept_non_opaque.load(Ordering::Relaxed),
     )
+}
+
+/// Ada+ (`omm_enabled`) per-triangle OMM arrays built and committed since start.
+/// Returns `0` on Tier-0-only hosts (e.g., Ampere RTX 3080 Ti) where 4-state OMM is off.
+#[inline]
+pub(crate) fn per_tri_omm_built() -> u64 {
+    BAKE_COUNTS.per_tri_omm_built.load(Ordering::Relaxed)
+}
+
+/// Records `n` committed Ada+ per-triangle OMM array builds.
+#[cfg(test)]
+fn note_per_tri_omm_built_for_test(n: u64) {
+    if n != 0 {
+        BAKE_COUNTS.per_tri_omm_built.fetch_add(n, Ordering::Relaxed);
+    }
 }
 
 /// Default fallback alpha-test cutoff when no CBV hint or env override applies.
@@ -4365,6 +4384,11 @@ pub(crate) fn record_prepared_on_host(
 }
 
 /// Commits `prepared`'s `OmmLink`s and `baked_generation` after recording succeeded.
+///
+/// Only runs on Ada+ / DXR 1.2 hosts where `omm_enabled` (`linkable() && is_capture_active()
+/// && tier_1_2_supported`) is true; Ampere RTX 3080 Ti stays on the Tier-0 path above and
+/// leaves `mixed_geoms` non-opaque because RAGE mixes opaque and alpha-cutout triangles inside
+/// the same BLAS geometry.
 pub(crate) fn commit_prepared(prepared: &PreparedBake) {
     for item in &prepared.items {
         let keep = vec![item.out_indices.clone()];
@@ -4383,6 +4407,7 @@ pub(crate) fn commit_prepared(prepared: &PreparedBake) {
             }
         }
         BAKE_COUNTS.dispatched.fetch_add(1, Ordering::Relaxed);
+        BAKE_COUNTS.per_tri_omm_built.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -4431,12 +4456,14 @@ pub(crate) fn summary() -> String {
     let tier0_hit_records_synced = tier0_hit_records_synced();
     let ld = tier0_leaf_diag();
     format!(
-        "omm_sources={total} (ia={ia} mesh={mesh} bindless={bindless}) omm_linked={} omm_bake_dispatched={} omm_bake_cached={} omm_bake_failed={} omm_deferred_rebuilds={} tier0_checked={tier0_checked} tier0_promoted={tier0_promoted} tier0_hit_records_synced={tier0_hit_records_synced} tier0_non_opaque_kept={tier0_kept_non_opaque} tier0_kept_non_opaque={tier0_kept_non_opaque} tier0_guard_blocked={tier0_guard_blocked} tier0_leaf_scanned={} tier0_leaf_bits={:?} tier0_leaf_geoms=(zero={},all_op={},all_non={},mixed={},oob_gi={})",
+        "omm_sources={total} (ia={ia} mesh={mesh} bindless={bindless}) omm_linked={} omm_bake_dispatched={} omm_bake_cached={} omm_bake_failed={} omm_deferred_rebuilds={} mixed_geoms={} per_tri_omm_built={} tier0_checked={tier0_checked} tier0_promoted={tier0_promoted} tier0_hit_records_synced={tier0_hit_records_synced} tier0_non_opaque_kept={tier0_kept_non_opaque} tier0_kept_non_opaque={tier0_kept_non_opaque} tier0_guard_blocked={tier0_guard_blocked} tier0_leaf_scanned={} tier0_leaf_bits={:?} tier0_leaf_geoms=(zero={},all_op={},all_non={},mixed={},oob_gi={})",
         linked(),
         BAKE_COUNTS.dispatched.load(Ordering::Relaxed),
         BAKE_COUNTS.skipped_cached.load(Ordering::Relaxed),
         BAKE_COUNTS.failed.load(Ordering::Relaxed),
         BAKE_COUNTS.deferred_rebuilds.load(Ordering::Relaxed),
+        ld.mixed_geoms,
+        per_tri_omm_built(),
         ld.leaves_scanned,
         ld.bit_hist,
         ld.zero_geoms,
@@ -5540,6 +5567,13 @@ mod tests {
         assert!(d1.all_opaque_geoms >= d0.all_opaque_geoms + 2);
         assert!(d1.all_non_opaque_geoms >= d0.all_non_opaque_geoms + 3);
         assert!(d1.mixed_geoms >= d0.mixed_geoms + 4);
+        let b0 = per_tri_omm_built();
+        note_per_tri_omm_built_for_test(2);
+        let b1 = per_tri_omm_built();
+        assert_eq!(b1, b0 + 2);
+        let line = summary();
+        assert!(line.contains(&format!("mixed_geoms={}", d1.mixed_geoms)));
+        assert!(line.contains(&format!("per_tri_omm_built={b1}")));
         assert!(d1.oob_gi >= d0.oob_gi + 1);
         let s = summary();
         assert!(s.contains("tier0_leaf_scanned="));

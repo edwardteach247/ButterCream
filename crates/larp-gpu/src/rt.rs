@@ -3799,6 +3799,9 @@ fn put_with_keep<K>(
 /// OUTSIDE `MAP.write()` (avoiding nested `POOL`/`SPARSE`/`SLABS`/`DECODE_SLABS` locks).
 #[must_use]
 fn put(m: &mut StructureMap, at: u64, s: Structure) -> Option<Structure> {
+    if !s.top && s.size > 0 && FADING_NONEMPTY.load(Ordering::Acquire) {
+        fading_on_alloc_defer_drop(at, s.size);
+    }
     put_with_keep(m, at, s, |_, _| None::<()>).0
 }
 
@@ -4891,8 +4894,279 @@ impl Drop for EndedRemakeGuard {
     }
 }
 
+// `FN2-GFX.5` Part B: Darner fence-deferred BLAS `places`/`fading` retirement
+// (`09-darner/native/crates/darner-pc/src/render/rays.rs:570-590, 625-645, 715-735`,
+// GPL-3.0-or-later). Keeps retired BLAS metadata slots and position-pool `Range`
+// handles alive for `FADING_FRAMES` (6 frames) unless an overlapping BLAS at a
+// *different* start address is allocated (`from != at && from < at + bytes && at < from + len`).
+// Default ON; `LARP_RT_DEFER_BLAS_PLACES=0` disables.
+const FADING_FRAMES: u64 = 6;
+
+static FADING_DEFERRED: AtomicU64 = AtomicU64::new(0);
+static FADING_OVERLAP_CLEARED: AtomicU64 = AtomicU64::new(0);
+static FADING_RETIRED: AtomicU64 = AtomicU64::new(0);
+static FADING_ACTIVE_PRESERVED: AtomicU64 = AtomicU64::new(0);
+static FADING_NONEMPTY: AtomicBool = AtomicBool::new(false);
+static FADING_LAST_FRAME: AtomicU64 = AtomicU64::new(0);
+static FADING_PLACES: Mutex<Option<FadingPlaces>> = Mutex::new(None);
+
+fn defer_blas_places_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("LARP_RT_DEFER_BLAS_PLACES")
+                .ok()
+                .map(|v| v.trim().to_ascii_lowercase())
+                .as_deref(),
+            Some("0" | "off" | "false" | "no")
+        )
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FadingSlotMeta {
+    len: u64,
+    build_gen: u64,
+    geom_sig: u64,
+}
+
+struct FadingEntry<K> {
+    retire_frame: u64,
+    addr: u64,
+    len: u64,
+    keep: Option<K>,
+}
+
+struct FadingPlaces<K = Arc<Range>> {
+    /// Quarantine list of retired BLAS address ranges `(retire_frame, addr, len, keep)`.
+    fading: Vec<FadingEntry<K>>,
+    /// Preserved BLAS `places` metadata lookup slots keyed by BLAS start address.
+    slots: std::collections::HashMap<u64, FadingSlotMeta>,
+    /// Removed `keep` handles waiting to be dropped outside `MAP` and `FADING_PLACES`.
+    pending_drop: Vec<K>,
+}
+
+impl<K> Default for FadingPlaces<K> {
+    fn default() -> Self {
+        Self {
+            fading: Vec::new(),
+            slots: std::collections::HashMap::new(),
+            pending_drop: Vec::new(),
+        }
+    }
+}
+
+impl<K> FadingPlaces<K> {
+    fn on_retire(&mut self, now: u64, addr: u64, len: u64, meta: FadingSlotMeta, keep: Option<K>) {
+        let mut evicted = Vec::new();
+        self.fading.retain_mut(|f| {
+            if f.addr == addr {
+                if let Some(old) = f.keep.take() {
+                    evicted.push(old);
+                }
+                false
+            } else {
+                true
+            }
+        });
+        self.pending_drop.extend(evicted);
+        self.slots.insert(addr, meta);
+        self.fading.push(FadingEntry { retire_frame: now, addr, len, keep });
+        FADING_DEFERRED.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Immediately clears overlapping `fading` entries starting at a *different* address
+    /// (`from != at && from < at + bytes && at < from + len`). Never clobbers exact
+    /// same-address rebuilds (`from == at`).
+    fn on_alloc(&mut self, at: u64, bytes: u64) -> Vec<K> {
+        if bytes == 0 || self.fading.is_empty() {
+            return Vec::new();
+        }
+        let end = at.saturating_add(bytes);
+        let mut cleared = 0u64;
+        let mut dropped = Vec::new();
+        let slots = &mut self.slots;
+        self.fading.retain_mut(|f| {
+            let from = f.addr;
+            let f_end = from.saturating_add(f.len);
+            let over = from != at && from < end && at < f_end;
+            if over {
+                slots.remove(&from);
+                if let Some(old) = f.keep.take() {
+                    dropped.push(old);
+                }
+                cleared += 1;
+            }
+            !over
+        });
+        if cleared != 0 {
+            FADING_OVERLAP_CLEARED.fetch_add(cleared, Ordering::Relaxed);
+        }
+        dropped
+    }
+
+    /// Returns addresses whose `retire_frame + FADING_FRAMES <= now`.
+    fn expired_candidates(&self, now: u64) -> Vec<u64> {
+        self.fading
+            .iter()
+            .filter(|f| f.retire_frame.saturating_add(FADING_FRAMES) <= now)
+            .map(|f| f.addr)
+            .collect()
+    }
+
+    /// Retires expired entries (`retire_frame + FADING_FRAMES <= now`): clears `slots[addr]`
+    /// only when `!is_active(addr)`, otherwise preserves the active rebuilt BLAS's slot.
+    fn retire_expired(&mut self, now: u64, is_active: impl Fn(u64) -> bool) -> (u64, u64, Vec<K>) {
+        let mut retired = 0u64;
+        let mut preserved = 0u64;
+        let mut dropped = Vec::new();
+        let slots = &mut self.slots;
+        self.fading.retain_mut(|f| {
+            let stays = f.retire_frame.saturating_add(FADING_FRAMES) > now;
+            if !stays {
+                if let Some(old) = f.keep.take() {
+                    dropped.push(old);
+                }
+                if !is_active(f.addr) {
+                    slots.remove(&f.addr);
+                    retired += 1;
+                } else {
+                    preserved += 1;
+                }
+            }
+            stays
+        });
+        if retired != 0 {
+            FADING_RETIRED.fetch_add(retired, Ordering::Relaxed);
+        }
+        if preserved != 0 {
+            FADING_ACTIVE_PRESERVED.fetch_add(preserved, Ordering::Relaxed);
+        }
+        (retired, preserved, dropped)
+    }
+
+    fn take_pending_drop(&mut self) -> Vec<K> {
+        std::mem::take(&mut self.pending_drop)
+    }
+}
+
+fn fading_defer_batch(items: &[(u64, u64, FadingSlotMeta, Option<Arc<Range>>)]) {
+    if items.is_empty() || !defer_blas_places_enabled() {
+        return;
+    }
+    let now = crate::frame::current();
+    let pending = {
+        let mut guard = FADING_PLACES.lock().unwrap_or_else(|e| e.into_inner());
+        let fp = guard.get_or_insert_with(FadingPlaces::default);
+        for (addr, len, meta, keep) in items {
+            fp.on_retire(now, *addr, *len, *meta, keep.clone());
+        }
+        FADING_NONEMPTY.store(!fp.fading.is_empty(), Ordering::Release);
+        fp.take_pending_drop()
+    };
+    drop(pending);
+    fading_advance_if_new_frame(now);
+}
+
+fn fading_defer_structure(s: &Structure) {
+    if s.top || s.size == 0 || !defer_blas_places_enabled() {
+        return;
+    }
+    let meta = FadingSlotMeta { len: s.size, build_gen: s.build_gen, geom_sig: s.geom_sig };
+    let keep = s.range.as_ref().map(RangeOwner::arc);
+    fading_defer_batch(&[(s.gpu, s.size, meta, keep)]);
+}
+
+fn fading_on_alloc_defer_drop(at: u64, bytes: u64) {
+    if bytes == 0 || !FADING_NONEMPTY.load(Ordering::Acquire) {
+        return;
+    }
+    let mut guard = FADING_PLACES.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(fp) = guard.as_mut() else { return };
+    let dropped = fp.on_alloc(at, bytes);
+    fp.pending_drop.extend(dropped);
+    FADING_NONEMPTY.store(!fp.fading.is_empty(), Ordering::Release);
+}
+
+fn fading_on_alloc(at: u64, bytes: u64) {
+    if bytes == 0 || !FADING_NONEMPTY.load(Ordering::Acquire) {
+        return;
+    }
+    let dropped = {
+        let mut guard = FADING_PLACES.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(fp) = guard.as_mut() else { return };
+        let mut d = fp.on_alloc(at, bytes);
+        d.extend(fp.take_pending_drop());
+        FADING_NONEMPTY.store(!fp.fading.is_empty(), Ordering::Release);
+        d
+    };
+    drop(dropped);
+}
+
+fn fading_advance_if_new_frame(now: u64) {
+    if now == 0 || !FADING_NONEMPTY.load(Ordering::Acquire) {
+        return;
+    }
+    let last = FADING_LAST_FRAME.load(Ordering::Relaxed);
+    if now <= last
+        || FADING_LAST_FRAME
+            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_err()
+    {
+        return;
+    }
+    let (candidates, pending) = {
+        let mut guard = FADING_PLACES.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(fp) = guard.as_mut() else { return };
+        (fp.expired_candidates(now), fp.take_pending_drop())
+    };
+    drop(pending);
+    if candidates.is_empty() {
+        return;
+    }
+    let active_addrs: Vec<u64> = {
+        let m = map_read();
+        match m.as_ref() {
+            Some(m) => {
+                let mut v: Vec<u64> = candidates
+                    .into_iter()
+                    .filter(|a| m.get(a).is_some_and(|s| !s.top))
+                    .collect();
+                v.sort_unstable();
+                v.dedup();
+                v
+            }
+            None => Vec::new(),
+        }
+    };
+    let dropped = {
+        let mut guard = FADING_PLACES.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(fp) = guard.as_mut() else { return };
+        let (_, _, d) = fp.retire_expired(now, |addr| active_addrs.binary_search(&addr).is_ok());
+        FADING_NONEMPTY.store(!fp.fading.is_empty(), Ordering::Release);
+        d
+    };
+    drop(dropped);
+}
+
+fn fading_places_summary() -> (u64, u64, u64, u64, usize) {
+    let live = FADING_PLACES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map_or(0, |fp| fp.fading.len());
+    (
+        FADING_DEFERRED.load(Ordering::Relaxed),
+        FADING_OVERLAP_CLEARED.load(Ordering::Relaxed),
+        FADING_RETIRED.load(Ordering::Relaxed),
+        FADING_ACTIVE_PRESERVED.load(Ordering::Relaxed),
+        live,
+    )
+}
+
 fn retire_structure(old: Option<Structure>) {
     if let Some(old) = old {
+        fading_defer_structure(&old);
         let bytes = old.size;
         crate::host::retire_as(crate::host::Retiring::RtStructure, bytes, old);
     }
@@ -4906,6 +5180,21 @@ fn retire_structures(dropped: &mut Vec<Structure>) {
         0 => {}
         1 => retire_structure(dropped.pop()),
         _ => {
+            if defer_blas_places_enabled() {
+                let items: Vec<(u64, u64, FadingSlotMeta, Option<Arc<Range>>)> = dropped
+                    .iter()
+                    .filter(|s| !s.top && s.size > 0)
+                    .map(|s| {
+                        (
+                            s.gpu,
+                            s.size,
+                            FadingSlotMeta { len: s.size, build_gen: s.build_gen, geom_sig: s.geom_sig },
+                            s.range.as_ref().map(RangeOwner::arc),
+                        )
+                    })
+                    .collect();
+                fading_defer_batch(&items);
+            }
             let bytes = dropped.iter().fold(0u64, |acc, s| acc.saturating_add(s.size));
             let batch = std::mem::take(dropped);
             crate::host::retire_as(crate::host::Retiring::RtStructure, bytes, batch);
@@ -6261,7 +6550,12 @@ fn range_at(dest: u64) -> Option<BlockRange> {
 /// acceleration structure invalidates its contents). Else refused and counted; the caller ends
 /// the record at `dest` in submission order (`#6887`).
 fn placed(dest: u64, need: u64, what: &'static str) -> Option<(BlockRange, Option<Arc<Span>>)> {
-    placed_from_block(dest, range_at(dest), need, what)
+    let out = placed_from_block(dest, range_at(dest), need, what);
+    if out.is_some() {
+        fading_on_alloc(dest, need);
+        fading_advance_if_new_frame(crate::frame::current());
+    }
+    out
 }
 
 /// `W14C-6` (`37-legend b68b046`): private RTAS refit overflow diagnostics & pure classifier.
@@ -18671,6 +18965,25 @@ static FAILURES_SEEN: AtomicU64 = AtomicU64::new(0);
 pub(crate) fn second() {
     slim::second();
     refit_line();
+    fading_advance_if_new_frame(crate::frame::current());
+    {
+        static LAST_FADING_SIG: AtomicU64 = AtomicU64::new(0);
+        let (def, ov, ret, pres, live) = fading_places_summary();
+        let sig = def
+            .wrapping_add(ov.rotate_left(17))
+            .wrapping_add(ret.rotate_left(33))
+            .wrapping_add(pres.rotate_left(49));
+        if sig != 0 && LAST_FADING_SIG.swap(sig, Ordering::Relaxed) != sig {
+            tracing::info!(
+                rt_fading_deferred = def,
+                rt_fading_overlap_cleared = ov,
+                rt_fading_retired = ret,
+                rt_fading_active_preserved = pres,
+                rt_fading_live = live,
+                "rt::fading_places (Stage 0)"
+            );
+        }
+    }
     {
         static LAST_P78_SIG: AtomicU64 = AtomicU64::new(0);
         let c = scene_graph::p78_stage0_counters();
@@ -18761,6 +19074,19 @@ pub(crate) fn report(frames: f64) {
     cache::log(frames);
     if let Some(msg) = scene_graph::p78_soa_telemetry() {
         tracing::info!("rt::p78_retained_soa (shutdown): {msg}");
+    }
+    {
+        let (def, ov, ret, pres, live) = fading_places_summary();
+        if def > 0 || ov > 0 || ret > 0 || pres > 0 {
+            tracing::info!(
+                rt_fading_deferred = def,
+                rt_fading_overlap_cleared = ov,
+                rt_fading_retired = ret,
+                rt_fading_active_preserved = pres,
+                rt_fading_live = live,
+                "rt::fading_places (shutdown)"
+            );
+        }
     }
     let (tier0_promoted, tier0_hit_records_synced, tier0_non_opaque_kept) =
         omm::tier0_stage0_counts();
@@ -21525,5 +21851,49 @@ mod live_parts_tests {
         assert!(ring.get_matching(dest, h).is_some());
         assert_eq!(ring.stats().admit_rejected, 0);
         assert_eq!(ring.stats().hits, 1);
+    }
+
+    #[test]
+    fn fading_places_defers_six_frames_clears_overlap_and_preserves_same_addr() {
+        let mut fp: super::FadingPlaces<u32> = super::FadingPlaces::default();
+        let meta = |len, build_gen| super::FadingSlotMeta { len, build_gen, geom_sig: 0xAA };
+
+        // Retire BLAS A at [0x1000, 0x2000) on frame 10 and BLAS B at [0x4000, 0x5000).
+        fp.on_retire(10, 0x1000, 0x1000, meta(0x1000, 1), Some(101));
+        fp.on_retire(10, 0x4000, 0x1000, meta(0x1000, 2), Some(202));
+        assert!(fp.slots.contains_key(&0x1000));
+        assert!(fp.slots.contains_key(&0x4000));
+
+        // Same-address rebuild at 0x1000 must NOT clobber its fading entry.
+        let dropped_same = fp.on_alloc(0x1000, 0x1000);
+        assert!(dropped_same.is_empty());
+        assert!(fp.slots.contains_key(&0x1000));
+        assert_eq!(fp.fading.len(), 2);
+
+        // Overlapping allocation at [0x4800, 0x5800) (`from != at`) MUST immediately clear B.
+        let dropped_over = fp.on_alloc(0x4800, 0x1000);
+        assert_eq!(dropped_over, vec![202]);
+        assert!(!fp.slots.contains_key(&0x4000));
+        assert!(fp.slots.contains_key(&0x1000));
+
+        // Frame 15 (10 + 6 > 15): A stays quarantined.
+        let (r15, p15, d15) = fp.retire_expired(15, |_| false);
+        assert_eq!((r15, p15), (0, 0));
+        assert!(d15.is_empty());
+        assert!(fp.slots.contains_key(&0x1000));
+
+        // Frame 16 with active rebuilt BLAS at 0x1000: slot is PRESERVED, expired entry dropped.
+        let (r16, p16, d16) = fp.retire_expired(16, |a| a == 0x1000);
+        assert_eq!((r16, p16), (0, 1));
+        assert_eq!(d16, vec![101]);
+        assert!(fp.slots.contains_key(&0x1000));
+
+        // Retire BLAS C at 0x8000 on frame 20, then advance to frame 26 with NO active BLAS:
+        // slot is cleared and retired counter advances.
+        fp.on_retire(20, 0x8000, 0x1000, meta(0x1000, 3), Some(303));
+        let (r26, p26, d26) = fp.retire_expired(26, |_| false);
+        assert_eq!((r26, p26), (1, 0));
+        assert_eq!(d26, vec![303]);
+        assert!(!fp.slots.contains_key(&0x8000));
     }
 }

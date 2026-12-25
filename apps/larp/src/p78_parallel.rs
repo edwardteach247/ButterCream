@@ -2370,25 +2370,31 @@ extern "system" fn p78_hook_3261fd0_entry(bucket: usize) -> u64 {
     };
 
     let upstream_on = upstream_soa_enabled() || p78_retained_soa_enabled();
+    let bypass_on = upstream_bypass_enabled();
     let verify_on = soa_verify_enabled();
-    let (pre_d918, pre_647e, pre_644c) = if upstream_on || verify_on {
-        if bidx == 0 && upstream_on {
-            let epoch = UPSTREAM_FRAME_EPOCH.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
-            publish_upstream_frustum(base, epoch);
+    let prof = crate::subrender_lpt::p78_profile_enabled();
+    let want_frustum = upstream_on || bypass_on;
+    let want_cursors = upstream_on || bypass_on || verify_on;
+
+    let frustum_state = if want_frustum && bidx == 0 {
+        let epoch = UPSTREAM_FRAME_EPOCH.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+        let st = read_upstream_frustum(base, epoch);
+        if upstream_on && let Some(ref f) = st {
+            unsafe { larp_rt_soa_set_frustum(f) };
         }
-        unsafe {
-            (
-                ((base + BSS_D918) as *const u16).read(),
-                ((base + BSS_647E) as *const u16).read(),
-                ((base + BSS_644C) as *const u32).read(),
-            )
-        }
+        st
+    } else if bypass_on {
+        let epoch = UPSTREAM_FRAME_EPOCH.load(Ordering::Relaxed);
+        read_upstream_frustum(base, epoch)
     } else {
-        (0, 0, 0)
+        None
     };
 
-    let prof = crate::subrender_lpt::p78_profile_enabled();
-    let t0 = if prof { crate::subrender_order::rdtsc_now() } else { 0 };
+    let pre_cursors = if want_cursors {
+        unsafe { read_staging_cursors(base) }
+    } else {
+        UpstreamBypassCursors::default()
+    };
 
     let (n0, n1) = unsafe {
         (
@@ -2398,12 +2404,79 @@ extern "system" fn p78_hook_3261fd0_entry(bucket: usize) -> u64 {
     };
     let total = n0.saturating_add(n1);
 
+    let bypass_key = if bypass_on {
+        let snap = snapshot_upstream_meta();
+        frustum_state
+            .as_ref()
+            .filter(|f| f.valid != 0)
+            .map(|f| (
+                UpstreamBypassKey {
+                    bidx,
+                    bucket_ptr: bucket,
+                    n0,
+                    n1,
+                    pre: pre_cursors,
+                    frustum_hash: frustum_fingerprint(f),
+                    entity_hash: snap.snapshot_hash,
+                    tlas_dest_key: snap.tlas_dest_key,
+                },
+                snap.snapshot_count,
+                snap.last_mut_count,
+            ))
+    } else {
+        None
+    };
+
+    let mut verify_expected: Option<UpstreamBypassEntry> = None;
+    if let Some((key, snap_count, last_mut_count)) = bypass_key {
+        let decision = UPSTREAM_BYPASS_CACHE.with_borrow(|c| {
+            c.evaluate(key, snap_count, last_mut_count, verify_on)
+        });
+        match decision {
+            BypassDecision::Hit(entry) => {
+                // SAFETY: `pre + delta` is overflow-checked and `d918`/`647e` fit in `u16`;
+                // `LARP_P78_UPSTREAM_BYPASS` stays opt-in `=0` until `LARP_RT_SOA_VERIFY=1` +
+                // `Tracy` + `visual-guard` prove backing staging slots remain intact.
+                if unsafe { try_replay_staging_cursors(base, pre_cursors, entry.deltas) } {
+                    P78_BYPASS_HITS.fetch_add(1, Ordering::Relaxed);
+                    P78_BYPASS_SAVED_US.fetch_add(entry.last_exec_us, Ordering::Relaxed);
+                    maybe_log_upstream_bypass();
+                    if prof {
+                        crate::subrender_lpt::record_p78_3261fd0_profile(bidx, 0);
+                    }
+                    return entry.ret_val;
+                }
+            }
+            BypassDecision::VerifyHit(entry) => {
+                verify_expected = Some(entry);
+            }
+            BypassDecision::Miss => {}
+        }
+    }
+
+    let bypass_t0 = if bypass_on { crate::subrender_order::rdtsc_now() } else { 0 };
+    let t0 = if prof {
+        if bypass_on { bypass_t0 } else { crate::subrender_order::rdtsc_now() }
+    } else {
+        0
+    };
+
     if total < MIN_SLICE_ITEMS {
         let orig: extern "system" fn(usize) -> u64 =
             unsafe { std::mem::transmute(base + R_MAIN_START) };
         let r = orig(bucket);
-        if upstream_on || verify_on {
-            record_upstream_bucket_exit(base, bidx, total, pre_d918, pre_647e, pre_644c, verify_on);
+        if want_cursors {
+            finish_upstream_bucket_exit(
+                base,
+                bidx,
+                total,
+                pre_cursors,
+                r,
+                bypass_key.map(|(k, _, _)| k),
+                verify_expected,
+                bypass_t0,
+                verify_on,
+            );
         }
         if prof {
             let dt = crate::subrender_order::tsc_delta_us(
@@ -2455,8 +2528,18 @@ extern "system" fn p78_hook_3261fd0_entry(bucket: usize) -> u64 {
         let orig: extern "system" fn(usize) -> u64 =
             unsafe { std::mem::transmute(base + R_MAIN_START) };
         let r = orig(bucket);
-        if upstream_on || verify_on {
-            record_upstream_bucket_exit(base, bidx, total, pre_d918, pre_647e, pre_644c, verify_on);
+        if want_cursors {
+            finish_upstream_bucket_exit(
+                base,
+                bidx,
+                total,
+                pre_cursors,
+                r,
+                bypass_key.map(|(k, _, _)| k),
+                verify_expected,
+                bypass_t0,
+                verify_on,
+            );
         }
         if prof {
             let dt = crate::subrender_order::tsc_delta_us(
@@ -2509,8 +2592,18 @@ extern "system" fn p78_hook_3261fd0_entry(bucket: usize) -> u64 {
     unsafe {
         merge_worker_partitions(base, d918_slice_cap, &c647e_starts, &c644c_starts);
     }
-    if upstream_on || verify_on {
-        record_upstream_bucket_exit(base, bidx, total, pre_d918, pre_647e, pre_644c, verify_on);
+    if want_cursors {
+        finish_upstream_bucket_exit(
+            base,
+            bidx,
+            total,
+            pre_cursors,
+            0,
+            bypass_key.map(|(k, _, _)| k),
+            verify_expected,
+            bypass_t0,
+            verify_on,
+        );
     }
 
     let n_disp = PARALLEL_DISPATCHES.fetch_add(1, Ordering::Relaxed) + 1;
@@ -3534,9 +3627,303 @@ const _: () = assert!(std::mem::offset_of!(UpstreamFrustumState, max_dist) == 12
 
 static UPSTREAM_SOA_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 static P78_RETAINED_SOA_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+static UPSTREAM_BYPASS_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 static SOA_VERIFY_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 static UPSTREAM_VIEWPORTS: OnceLock<larp_game::hooks::Viewports> = OnceLock::new();
 static UPSTREAM_FRAME_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+// `FN2-GFX.5` Part A Stage 0 counters for opt-in `LARP_P78_UPSTREAM_BYPASS=1` (default OFF).
+static P78_BYPASS_HITS: AtomicU64 = AtomicU64::new(0);
+static P78_BYPASS_MISSES: AtomicU64 = AtomicU64::new(0);
+static P78_BYPASS_VERIFY_MISMATCHES: AtomicU64 = AtomicU64::new(0);
+static P78_BYPASS_SAVED_US: AtomicU64 = AtomicU64::new(0);
+static P78_BYPASS_DCB0_REFUSED: AtomicU64 = AtomicU64::new(0);
+static P78_BYPASS_LAST_LOG: AtomicU64 = AtomicU64::new(0);
+static P78_BYPASS_WARNED: AtomicU32 = AtomicU32::new(0);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct UpstreamSnapshotMeta {
+    frame_epoch: u64,
+    snapshot_count: u64,
+    snapshot_hash: u64,
+    tlas_dest_key: u64,
+    last_mut_count: u64,
+}
+
+static UPSTREAM_SNAPSHOT_EPOCH: AtomicU64 = AtomicU64::new(0);
+static UPSTREAM_SNAPSHOT_COUNT: AtomicU64 = AtomicU64::new(0);
+static UPSTREAM_SNAPSHOT_HASH: AtomicU64 = AtomicU64::new(0);
+static UPSTREAM_SNAPSHOT_TLAS_KEY: AtomicU64 = AtomicU64::new(0);
+static UPSTREAM_SNAPSHOT_MUTS: AtomicU64 = AtomicU64::new(u64::MAX);
+
+#[inline]
+fn upstream_bypass_enabled() -> bool {
+    match UPSTREAM_BYPASS_MODE.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            let on = matches!(
+                std::env::var("LARP_P78_UPSTREAM_BYPASS")
+                    .ok()
+                    .map(|v| v.trim().to_ascii_lowercase())
+                    .as_deref(),
+                Some("1" | "on" | "true" | "yes")
+            );
+            UPSTREAM_BYPASS_MODE.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+            if on {
+                register_upstream_bypass_exit_log();
+                tracing::info!(
+                    "p78_parallel: LARP_P78_UPSTREAM_BYPASS=1 enabled (opt-in retained cursor replay; verify with LARP_RT_SOA_VERIFY=1)"
+                );
+            }
+            on
+        }
+    }
+}
+
+fn register_upstream_bypass_exit_log() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        unsafe extern "C" {
+            fn atexit(func: extern "C" fn()) -> std::ffi::c_int;
+        }
+        extern "C" fn log_at_exit() {
+            log_upstream_bypass_stage0();
+        }
+        unsafe {
+            let _ = atexit(log_at_exit);
+        }
+    });
+}
+
+fn log_upstream_bypass_stage0() {
+    let hits = P78_BYPASS_HITS.load(Ordering::Relaxed);
+    let misses = P78_BYPASS_MISSES.load(Ordering::Relaxed);
+    let mismatches = P78_BYPASS_VERIFY_MISMATCHES.load(Ordering::Relaxed);
+    let saved_us = P78_BYPASS_SAVED_US.load(Ordering::Relaxed);
+    let dcb0_refused = P78_BYPASS_DCB0_REFUSED.load(Ordering::Relaxed);
+    if hits > 0 || misses > 0 || mismatches > 0 || dcb0_refused > 0 {
+        tracing::info!(
+            "p78_upstream_bypass: p78_upstream_bypass_hits={hits} p78_upstream_bypass_misses={misses} p78_upstream_bypass_verify_mismatches={mismatches} p78_upstream_bypass_saved_us={saved_us} p78_upstream_bypass_dcb0_refused={dcb0_refused}"
+        );
+    }
+}
+
+#[inline]
+fn maybe_log_upstream_bypass() {
+    let total = P78_BYPASS_HITS
+        .load(Ordering::Relaxed)
+        .saturating_add(P78_BYPASS_MISSES.load(Ordering::Relaxed));
+    let last = P78_BYPASS_LAST_LOG.load(Ordering::Relaxed);
+    if total >= last.saturating_add(240)
+        && P78_BYPASS_LAST_LOG
+            .compare_exchange(last, total, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    {
+        log_upstream_bypass_stage0();
+    }
+}
+
+#[inline]
+fn snapshot_upstream_meta() -> UpstreamSnapshotMeta {
+    UpstreamSnapshotMeta {
+        frame_epoch: UPSTREAM_SNAPSHOT_EPOCH.load(Ordering::Acquire),
+        snapshot_count: UPSTREAM_SNAPSHOT_COUNT.load(Ordering::Acquire),
+        snapshot_hash: UPSTREAM_SNAPSHOT_HASH.load(Ordering::Acquire),
+        tlas_dest_key: UPSTREAM_SNAPSHOT_TLAS_KEY.load(Ordering::Acquire),
+        last_mut_count: UPSTREAM_SNAPSHOT_MUTS.load(Ordering::Acquire),
+    }
+}
+
+#[inline]
+fn hash_mix_u64(h: u64, v: u64) -> u64 {
+    let mut x = h ^ v.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x ^ (x >> 27)
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct UpstreamBypassCursors {
+    d918: u16,
+    c647e: u16,
+    c644c: u32,
+    dc54: u32,
+    dcb0_len: u32,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct UpstreamBypassDeltas {
+    d918: u16,
+    c647e: u16,
+    c644c: u32,
+    dc54: u32,
+    dcb0_len: u32,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct UpstreamBypassKey {
+    bidx: usize,
+    bucket_ptr: usize,
+    n0: u32,
+    n1: u32,
+    pre: UpstreamBypassCursors,
+    frustum_hash: u64,
+    entity_hash: u64,
+    tlas_dest_key: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct UpstreamBypassEntry {
+    key: UpstreamBypassKey,
+    deltas: UpstreamBypassDeltas,
+    ret_val: u64,
+    last_exec_us: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BypassDecision {
+    Hit(UpstreamBypassEntry),
+    VerifyHit(UpstreamBypassEntry),
+    Miss,
+}
+
+/// Per-bucket (`bidx = 0..4`) retained cursor-delta cache for opt-in
+/// `LARP_P78_UPSTREAM_BYPASS=1`. Note: backing staging-array base pointers for
+/// `d918`/`647e`/`644c`/`dc54` are not yet verified RVAs in `p78_parallel.rs`,
+/// so this cache fails closed whenever `dcb0_len` grows, any mutation occurred,
+/// the frustum/entity/TLAS fingerprint changed, or any cursor delta overflows.
+#[derive(Default)]
+struct UpstreamBypassCache {
+    slots: [Option<UpstreamBypassEntry>; 4],
+}
+
+impl UpstreamBypassCache {
+    fn evaluate(
+        &self,
+        key: UpstreamBypassKey,
+        snapshot_count: u64,
+        last_mut_count: u64,
+        verify_on: bool,
+    ) -> BypassDecision {
+        if snapshot_count == 0 || last_mut_count != 0 {
+            return BypassDecision::Miss;
+        }
+        let Some(entry) = self.slots.get(key.bidx).and_then(|s| *s) else {
+            return BypassDecision::Miss;
+        };
+        if entry.key != key || entry.deltas.dcb0_len != 0 {
+            return BypassDecision::Miss;
+        }
+        if verify_on {
+            BypassDecision::VerifyHit(entry)
+        } else {
+            BypassDecision::Hit(entry)
+        }
+    }
+
+    fn verify_against(
+        &mut self,
+        expected: UpstreamBypassEntry,
+        actual_deltas: UpstreamBypassDeltas,
+        actual_ret: u64,
+        exec_us: u64,
+    ) -> bool {
+        let ok = expected.deltas == actual_deltas && expected.ret_val == actual_ret;
+        if actual_deltas.dcb0_len != 0 {
+            self.slots[expected.key.bidx] = None;
+        } else {
+            self.slots[expected.key.bidx] = Some(UpstreamBypassEntry {
+                key: expected.key,
+                deltas: actual_deltas,
+                ret_val: actual_ret,
+                last_exec_us: exec_us,
+            });
+        }
+        ok
+    }
+
+    fn record_miss(
+        &mut self,
+        key: UpstreamBypassKey,
+        deltas: UpstreamBypassDeltas,
+        ret_val: u64,
+        exec_us: u64,
+    ) -> bool {
+        let slot = match self.slots.get_mut(key.bidx) {
+            Some(s) => s,
+            None => return false,
+        };
+        if deltas.dcb0_len != 0 {
+            *slot = None;
+            return false;
+        }
+        *slot = Some(UpstreamBypassEntry {
+            key,
+            deltas,
+            ret_val,
+            last_exec_us: exec_us,
+        });
+        true
+    }
+}
+
+thread_local! {
+    static UPSTREAM_BYPASS_CACHE: std::cell::RefCell<UpstreamBypassCache> =
+        std::cell::RefCell::new(UpstreamBypassCache::default());
+}
+
+#[inline]
+unsafe fn read_staging_cursors(base: usize) -> UpstreamBypassCursors {
+    unsafe {
+        UpstreamBypassCursors {
+            d918: ((base + BSS_D918) as *const u16).read(),
+            c647e: ((base + BSS_647E) as *const u16).read(),
+            c644c: ((base + BSS_644C) as *const u32).read(),
+            dc54: ((base + BSS_DC54) as *const u32).read(),
+            dcb0_len: ((base + BSS_DCB0_LEN) as *const u32).read(),
+        }
+    }
+}
+
+#[inline]
+unsafe fn try_replay_staging_cursors(
+    base: usize,
+    pre: UpstreamBypassCursors,
+    deltas: UpstreamBypassDeltas,
+) -> bool {
+    if deltas.dcb0_len != 0 {
+        return false;
+    }
+    let Some(next_d918) = pre.d918.checked_add(deltas.d918) else { return false };
+    let Some(next_647e) = pre.c647e.checked_add(deltas.c647e) else { return false };
+    let Some(next_644c) = pre.c644c.checked_add(deltas.c644c) else { return false };
+    let Some(next_dc54) = pre.dc54.checked_add(deltas.dc54) else { return false };
+    unsafe {
+        ((base + BSS_D918) as *mut u16).write(next_d918);
+        ((base + BSS_647E) as *mut u16).write(next_647e);
+        ((base + BSS_644C) as *mut u32).write(next_644c);
+        ((base + BSS_DC54) as *mut u32).write(next_dc54);
+    }
+    true
+}
+
+#[inline]
+fn frustum_fingerprint(f: &UpstreamFrustumState) -> u64 {
+    let mut h = 0x517C_C1B7_2722_0A95u64;
+    for plane in &f.planes {
+        for &c in plane {
+            // Canonicalize -0.0 -> +0.0 before hashing bits.
+            let q = if c == 0.0 { 0u32 } else { c.to_bits() };
+            h = hash_mix_u64(h, u64::from(q));
+        }
+    }
+    for &c in &f.cam_pos {
+        let q = if c == 0.0 { 0u32 } else { c.to_bits() };
+        h = hash_mix_u64(h, u64::from(q));
+    }
+    let md = if f.max_dist == 0.0 { 0u32 } else { f.max_dist.to_bits() };
+    hash_mix_u64(h, u64::from(md))
+}
 
 #[inline]
 fn upstream_soa_enabled() -> bool {
@@ -3695,22 +4082,20 @@ fn extract_frustum_from_camera(
     }
 }
 
-fn publish_upstream_frustum(base: usize, frame_epoch: u64) {
-    let Some(v) = UPSTREAM_VIEWPORTS.get() else {
-        return;
-    };
+fn read_upstream_frustum(base: usize, frame_epoch: u64) -> Option<UpstreamFrustumState> {
+    let v = UPSTREAM_VIEWPORTS.get()?;
     // SAFETY: mirrors `apps/larp/src/hooks.rs::camera()` using the exact verified
     // `larp_game::hooks::Viewports` offsets for retail 1.0.2.1.
     let state = unsafe {
         let block = larp_loader::current_title_tls_block();
         if block == 0 {
-            return;
+            return None;
         }
         let flags = ((block + v.thread_flags) as *const u32).read_unaligned();
         let index =
             ((base + v.index[usize::from(flags & v.thread_mask != 0)]) as *const i32).read_volatile();
         if !(0..16).contains(&index) {
-            return;
+            return None;
         }
         let record = base + v.table + index as usize * v.record;
         let matrix = ((record + v.camera) as *const [[f32; 4]; 4]).read_volatile();
@@ -3718,36 +4103,75 @@ fn publish_upstream_frustum(base: usize, frame_epoch: u64) {
             ((record + v.perspective) as *const [f32; 4]).read_volatile();
         extract_frustum_from_camera(matrix, near, far, fov_degrees, aspect, frame_epoch)
     };
-    if state.valid != 0 {
-        unsafe { larp_rt_soa_set_frustum(&state) };
-    }
+    (state.valid != 0).then_some(state)
 }
 
-fn record_upstream_bucket_exit(
+#[allow(clippy::too_many_arguments)]
+fn finish_upstream_bucket_exit(
     base: usize,
     bidx: usize,
     total: u32,
-    pre_d918: u16,
-    pre_647e: u16,
-    pre_644c: u32,
+    pre: UpstreamBypassCursors,
+    ret_val: u64,
+    bypass_key: Option<UpstreamBypassKey>,
+    verify_expected: Option<UpstreamBypassEntry>,
+    bypass_t0: u64,
     verify_on: bool,
 ) {
-    let (post_d918, post_647e, post_644c) = unsafe {
-        (
-            ((base + BSS_D918) as *const u16).read(),
-            ((base + BSS_647E) as *const u16).read(),
-            ((base + BSS_644C) as *const u32).read(),
-        )
+    let post = unsafe { read_staging_cursors(base) };
+    let deltas = UpstreamBypassDeltas {
+        d918: post.d918.saturating_sub(pre.d918),
+        c647e: post.c647e.saturating_sub(pre.c647e),
+        c644c: post.c644c.saturating_sub(pre.c644c),
+        dc54: post.dc54.saturating_sub(pre.dc54),
+        dcb0_len: post.dcb0_len.saturating_sub(pre.dcb0_len),
     };
-    let d918_delta = post_d918.saturating_sub(pre_d918);
-    let c647e_delta = post_647e.saturating_sub(pre_647e);
-    let c644c_delta = post_644c.saturating_sub(pre_644c);
+    if let Some(key) = bypass_key {
+        let exec_us = u64::from(crate::subrender_order::tsc_delta_us(
+            crate::subrender_order::rdtsc_now().wrapping_sub(bypass_t0),
+        ));
+        if let Some(expected) = verify_expected {
+            let ok = UPSTREAM_BYPASS_CACHE.with_borrow_mut(|c| {
+                c.verify_against(expected, deltas, ret_val, exec_us)
+            });
+            if !ok {
+                let n = P78_BYPASS_VERIFY_MISMATCHES.fetch_add(1, Ordering::Relaxed) + 1;
+                if P78_BYPASS_WARNED.fetch_add(1, Ordering::Relaxed) < 8 {
+                    tracing::warn!(
+                        bidx,
+                        total,
+                        exp_d918 = expected.deltas.d918,
+                        got_d918 = deltas.d918,
+                        exp_647e = expected.deltas.c647e,
+                        got_647e = deltas.c647e,
+                        exp_644c = expected.deltas.c644c,
+                        got_644c = deltas.c644c,
+                        exp_dc54 = expected.deltas.dc54,
+                        got_dc54 = deltas.dc54,
+                        exp_ret = expected.ret_val,
+                        got_ret = ret_val,
+                        mismatches = n,
+                        "p78_upstream_bypass: verify mismatch against live 0x143261FD0 (first 8)"
+                    );
+                }
+            }
+        } else {
+            P78_BYPASS_MISSES.fetch_add(1, Ordering::Relaxed);
+            let stored = UPSTREAM_BYPASS_CACHE.with_borrow_mut(|c| {
+                c.record_miss(key, deltas, ret_val, exec_us)
+            });
+            if !stored && deltas.dcb0_len != 0 {
+                P78_BYPASS_DCB0_REFUSED.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        maybe_log_upstream_bypass();
+    }
     if verify_on && bidx == 0 {
         let epoch = UPSTREAM_FRAME_EPOCH.load(Ordering::Relaxed);
         let mut h = 0x9E37_79B9_7F4A_7C15u64 ^ u64::from(total);
-        h = (h ^ u64::from(d918_delta)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        h = (h ^ u64::from(c647e_delta)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        h ^= u64::from(c644c_delta);
+        h = (h ^ u64::from(deltas.d918)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        h = (h ^ u64::from(deltas.c647e)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        h ^= u64::from(deltas.c644c);
         unsafe { larp_rt_soa_verify_serial(epoch, total, h) };
     }
 }
@@ -3958,16 +4382,34 @@ extern "C" fn p78_upstream_snapshot_tap(
     if ptr.is_null() || len == 0 {
         return;
     }
-    if !(upstream_soa_enabled() || p78_retained_soa_enabled() || soa_verify_enabled()) {
+    let bypass_on = upstream_bypass_enabled();
+    let soa_on = upstream_soa_enabled() || p78_retained_soa_enabled();
+    if !(soa_on || bypass_on || soa_verify_enabled()) {
         return;
     }
     // SAFETY: `larp-gpu` guarantees `ptr` references `len` initialized `RawGuestInstDesc` items.
     let descs = unsafe { std::slice::from_raw_parts(ptr, len) };
-    if upstream_soa_enabled() || p78_retained_soa_enabled() {
+    if soa_on || bypass_on {
         UPSTREAM_TAP_TLS.with_borrow_mut(|st| {
             raw_descs_to_snapshot_entries(descs, &mut st.entries, &mut st.occ);
-            let _ = st.batcher.diff_frame(&st.entries, frame_epoch);
-            st.batcher.flush(frame_epoch);
+            let mut_count = st.batcher.diff_frame(&st.entries, frame_epoch).len() as u64;
+            if bypass_on {
+                let mut snap_hash = 0x9E37_79B9_7F4A_7C15u64;
+                let mut tlas_key = 0xBF58_476D_1CE4_E5B9u64;
+                for e in &st.entries {
+                    snap_hash = hash_mix_u64(snap_hash, e.entity_key);
+                    snap_hash = hash_mix_u64(snap_hash, e.blas_gpu_va);
+                    tlas_key = hash_mix_u64(tlas_key, e.blas_gpu_va);
+                }
+                UPSTREAM_SNAPSHOT_COUNT.store(st.entries.len() as u64, Ordering::Release);
+                UPSTREAM_SNAPSHOT_HASH.store(snap_hash, Ordering::Release);
+                UPSTREAM_SNAPSHOT_TLAS_KEY.store(tlas_key, Ordering::Release);
+                UPSTREAM_SNAPSHOT_MUTS.store(mut_count, Ordering::Release);
+                UPSTREAM_SNAPSHOT_EPOCH.store(frame_epoch, Ordering::Release);
+            }
+            if soa_on {
+                st.batcher.flush(frame_epoch);
+            }
         });
     }
     if soa_verify_enabled() {
@@ -4089,5 +4531,76 @@ mod upstream_soa_tests {
         assert_ne!(entries[0].entity_key, entries[1].entity_key);
         assert_eq!(entries[0].flags_sbt, 0x0100_0002);
         assert_eq!(entries[0].aabb_min[0], 42.0);
+    }
+
+    #[test]
+    fn upstream_bypass_cache_hit_miss_dcb0_and_verify() {
+        let mut cache = UpstreamBypassCache::default();
+        let pre = UpstreamBypassCursors { d918: 4, c647e: 2, c644c: 8, dc54: 1, dcb0_len: 10 };
+        let key = UpstreamBypassKey {
+            bidx: 0,
+            bucket_ptr: 0x1_4840_A500,
+            n0: 120,
+            n1: 30,
+            pre,
+            frustum_hash: 0xDEAD_BEEF,
+            entity_hash: 0xCAFE_BABE,
+            tlas_dest_key: 0x1234_5678,
+        };
+        let deltas = UpstreamBypassDeltas { d918: 16, c647e: 6, c644c: 24, dc54: 3, dcb0_len: 0 };
+
+        // Cold bucket misses.
+        assert_eq!(cache.evaluate(key, 100, 0, false), BypassDecision::Miss);
+        // Populated steady bucket hits when mutation count == 0 and snapshot_count > 0.
+        assert!(cache.record_miss(key, deltas, 0x55, 850));
+        match cache.evaluate(key, 100, 0, false) {
+            BypassDecision::Hit(e) => {
+                assert_eq!(e.deltas, deltas);
+                assert_eq!(e.ret_val, 0x55);
+                assert_eq!(e.last_exec_us, 850);
+            }
+            other => panic!("expected Hit, got {other:?}"),
+        }
+
+        // Any entity mutation, empty snapshot, frustum change, or bucket count change misses.
+        assert_eq!(cache.evaluate(key, 100, 1, false), BypassDecision::Miss);
+        assert_eq!(cache.evaluate(key, 0, 0, false), BypassDecision::Miss);
+        let mut changed_frustum = key;
+        changed_frustum.frustum_hash ^= 1;
+        assert_eq!(cache.evaluate(changed_frustum, 100, 0, false), BypassDecision::Miss);
+        let mut changed_n0 = key;
+        changed_n0.n0 += 1;
+        assert_eq!(cache.evaluate(changed_n0, 100, 0, false), BypassDecision::Miss);
+
+        // Verify mode returns VerifyHit and detects mismatch / refreshes cache.
+        let entry = match cache.evaluate(key, 100, 0, true) {
+            BypassDecision::VerifyHit(e) => e,
+            other => panic!("expected VerifyHit, got {other:?}"),
+        };
+        assert!(cache.verify_against(entry, deltas, 0x55, 900));
+        let mut drifted = deltas;
+        drifted.dc54 += 1;
+        assert!(!cache.verify_against(entry, drifted, 0x55, 910));
+
+        // Buckets that append to 0x14840DCB0 refuse bypass and clear slot.
+        let mut dcb0_mut = deltas;
+        dcb0_mut.dcb0_len = 2;
+        assert!(!cache.record_miss(key, dcb0_mut, 0, 700));
+        assert_eq!(cache.evaluate(key, 100, 0, false), BypassDecision::Miss);
+    }
+
+    #[test]
+    fn upstream_bypass_frustum_fingerprint_canonicalizes_neg_zero() {
+        let mut f1 = UpstreamFrustumState {
+            valid: 1,
+            cam_pos: [0.0, 1.0, 2.0],
+            max_dist: 100.0,
+            ..Default::default()
+        };
+        let mut f2 = f1;
+        f2.cam_pos[0] = -0.0;
+        assert_eq!(frustum_fingerprint(&f1), frustum_fingerprint(&f2));
+        f1.cam_pos[0] = 0.25;
+        assert_ne!(frustum_fingerprint(&f1), frustum_fingerprint(&f2));
     }
 }
