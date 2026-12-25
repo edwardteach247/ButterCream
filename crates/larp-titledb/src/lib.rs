@@ -338,14 +338,17 @@ pub const RETAIL_1_0_2_1_SYMBOLS: &[SymbolEntry] = &[
         prologue_mask: exact_bytes![0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54],
         subsystem: Subsystem::Graphics,
     },
-    // FN2-GFX.3: 4 `grcContext::Flush` entry points (RVAs & prologues verified against
-    // `crates/larp-recomp/src/render.rs:34-36,57,99-112`; `GrcFlushDrawState` prologue
-    // mask remains empty and fails closed until captured live).
+    // FN2-GFX.3: 4 `grcContext::Flush` entry points (RVAs & 24-byte prologues verified
+    // against retail 1.0.2.1 `game_scarlett_master.exe` `.text` and
+    // `crates/larp-recomp/src/render.rs:34-36,57,99-112`).
     SymbolEntry {
         id: SymbolId::GrcFlushDrawState,
         name: "grc_flush_draw_state",
         rva: 0x0003_2520,
-        prologue_mask: &[],
+        prologue_mask: exact_bytes![
+            0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53,
+            0x48, 0x81, 0xEC, 0x18, 0x03, 0x00, 0x00, 0x4C, 0x8B, 0xB1, 0xC8, 0x27
+        ],
         subsystem: Subsystem::Graphics,
     },
     SymbolEntry {
@@ -1266,11 +1269,16 @@ mod tests {
             assert_eq!(db.find_by_rva(entry.rva).unwrap().id, entry.id);
         }
 
-        // `GrcFlushDrawState` has no captured prologue bytes yet -> must fail closed.
-        assert!(!draw_state.has_verified_prologue());
+        // `GrcFlushDrawState` retail 1.0.2.1 24-byte prologue (`push r15..rbx; sub rsp, 0x318; mov r14, [rcx+0x27c8]`).
+        assert!(draw_state.has_verified_prologue());
+        let state_bytes = [
+            0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53,
+            0x48, 0x81, 0xEC, 0x18, 0x03, 0x00, 0x00, 0x4C, 0x8B, 0xB1, 0xC8, 0x27,
+        ];
+        assert_eq!(db.verify_prologue_slice(&state_bytes, draw_state, None).unwrap().bytes_checked, 24);
         assert!(matches!(
             db.verify_prologue_slice(&[0x41; 24], draw_state, None),
-            Err(TitleDbError::EmptyPrologue("grc_flush_draw_state"))
+            Err(TitleDbError::PrologueMismatch { name: "grc_flush_draw_state", offset: 1, .. })
         ));
 
         // Captured prologues verify exact bytes and reject mutations.

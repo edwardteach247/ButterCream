@@ -409,8 +409,14 @@ pub(crate) struct ContiguousWindow {
     _rebar_placed: Vec<ID3D12Resource>,
     pub(crate) rebar_cpu_ptr: *mut u8,
     pub(crate) rebar_bytes: u64,
-    /// Backing `DEFAULT` VRAM heaps covering `[rebar_bytes, rebar_bytes + cached_bytes)`.
+    /// Backing VRAM heaps covering `[rebar_bytes, rebar_bytes + cached_bytes)`.
+    /// Prefers `GPU_UPLOAD` (`cached_cpu_ptr != null`) for lock-free zero-fence
+    /// direct WC stream copies matching `121-cointosser` `Cached::copy`, falling
+    /// back to `DEFAULT` + batched staging copy only if a second `GPU_UPLOAD` heap
+    /// cannot be allocated.
     default_heaps: Vec<ID3D12Heap>,
+    _cached_placed: Vec<ID3D12Resource>,
+    cached_cpu_ptr: *mut u8,
     pub(crate) cached_bytes: u64,
     /// Dedicated staging buffer + command list/allocator for `clwb`/`draw92`/`turns`
     /// copies into the `DEFAULT` tile region of `reserved`.
@@ -622,32 +628,77 @@ impl ContiguousWindow {
             rebar_placed.push(mapped_res);
         }
 
-        // Allocate `DEFAULT` VRAM tiles covering `[rebar_bytes, rebar_bytes + cached_bytes)`.
+        // Allocate VRAM tiles covering `[rebar_bytes, rebar_bytes + cached_bytes)`.
+        // Prefer `GPU_UPLOAD` with a persistent WC CPU pointer (`cached_cpu_ptr`) so
+        // `clwb_copy` and `whole_copy` perform zero-fence direct `stream_copy_wc`
+        // (matching `121-cointosser` `Cached::copy`), falling back to `DEFAULT` +
+        // batched staging copies only if a second `GPU_UPLOAD` heap fails.
         let mut default_heaps = Vec::new();
+        let mut cached_placed = Vec::new();
+        let mut cached_cpu_ptr = std::ptr::null_mut();
         if cached_bytes != 0 {
-            let hdesc = D3D12_HEAP_DESC {
-                SizeInBytes: cached_bytes,
-                Properties: D3D12_HEAP_PROPERTIES {
-                    Type: D3D12_HEAP_TYPE_DEFAULT,
-                    ..Default::default()
-                },
-                Alignment: 0,
-                Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+            let try_gpu_upload = || -> Option<(ID3D12Heap, ID3D12Resource, *mut u8)> {
+                let hdesc = D3D12_HEAP_DESC {
+                    SizeInBytes: cached_bytes,
+                    Properties: D3D12_HEAP_PROPERTIES {
+                        Type: D3D12_HEAP_TYPE_GPU_UPLOAD,
+                        ..Default::default()
+                    },
+                    Alignment: 0,
+                    Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+                };
+                let mut heap: Option<ID3D12Heap> = None;
+                // SAFETY: plain GPU_UPLOAD heap creation.
+                unsafe { device.CreateHeap(&hdesc, &mut heap) }.ok()?;
+                let heap = heap?;
+                let mut mapped_res: Option<ID3D12Resource> = None;
+                // SAFETY: placed CPU view over the entire cached-split GPU_UPLOAD heap.
+                unsafe {
+                    device.CreatePlacedResource(
+                        &heap,
+                        0,
+                        &buffer_desc(cached_bytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
+                        D3D12_RESOURCE_STATE_COMMON,
+                        None,
+                        &mut mapped_res,
+                    )
+                }
+                .ok()?;
+                let mapped_res = mapped_res?;
+                let mut ptr = std::ptr::null_mut();
+                // SAFETY: GPU_UPLOAD buffer is persistently CPU-mappable.
+                unsafe { mapped_res.Map(0, None, Some(&mut ptr)) }.ok()?;
+                Some((heap, mapped_res, ptr.cast()))
             };
-            let mut heap: Option<ID3D12Heap> = None;
-            // SAFETY: plain DEFAULT heap creation.
-            if let Err(err) = unsafe { device.CreateHeap(&hdesc, &mut heap) } {
-                tracing::warn!(%err, cached_bytes, "heapfeed contiguous: DEFAULT cached-split heap failed; falling back");
-                return None;
-            }
-            let heap = heap?;
+            let heap = if let Some((heap, res, ptr)) = try_gpu_upload() {
+                cached_placed.push(res);
+                cached_cpu_ptr = ptr;
+                heap
+            } else {
+                let hdesc = D3D12_HEAP_DESC {
+                    SizeInBytes: cached_bytes,
+                    Properties: D3D12_HEAP_PROPERTIES {
+                        Type: D3D12_HEAP_TYPE_DEFAULT,
+                        ..Default::default()
+                    },
+                    Alignment: 0,
+                    Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+                };
+                let mut heap: Option<ID3D12Heap> = None;
+                // SAFETY: plain DEFAULT heap creation fallback.
+                if let Err(err) = unsafe { device.CreateHeap(&hdesc, &mut heap) } {
+                    tracing::warn!(%err, cached_bytes, "heapfeed contiguous: DEFAULT cached-split heap failed; falling back");
+                    return None;
+                }
+                heap?
+            };
             let base_tile = (rebar_bytes / GRANULE) as u32;
             let tiles = (cached_bytes / GRANULE) as u32;
             let coord = D3D12_TILED_RESOURCE_COORDINATE { X: base_tile, Y: 0, Z: 0, Subresource: 0 };
             let rsize = D3D12_TILE_REGION_SIZE { NumTiles: tiles, UseBox: false.into(), ..Default::default() };
             let rflag = D3D12_TILE_RANGE_FLAG_NONE;
             let start_off = 0u32;
-            // SAFETY: maps `tiles` contiguous DEFAULT 64 KiB tiles right behind the ReBAR split.
+            // SAFETY: maps `tiles` contiguous 64 KiB tiles right behind the ReBAR split.
             unsafe {
                 mapper_queue.UpdateTileMappings(
                     &reserved,
@@ -711,6 +762,8 @@ impl ContiguousWindow {
             rebar_cpu_ptr,
             rebar_bytes,
             default_heaps,
+            _cached_placed: cached_placed,
+            cached_cpu_ptr,
             cached_bytes,
             mapper_queue,
             mapper_fence,
@@ -736,6 +789,7 @@ impl ContiguousWindow {
             len_mib = len >> 20,
             rebar_mib = rebar_bytes >> 20,
             cached_mib = cached_bytes >> 20,
+            cached_direct_wc = !cached_cpu_ptr.is_null(),
             rebar_tiles = rebar_bytes / GRANULE,
             gpu_va = format_args!("{gpu_va:#x}"),
             "heapfeed contiguous: created 4 GiB CreateReservedResource split window"
@@ -851,7 +905,9 @@ impl ContiguousWindow {
         flush(&mut open, &mut cursor);
     }
 
-    /// Copies a `clwb` or `draw92` write inside the cached split into `DEFAULT` tiles.
+    /// Copies a `clwb` / announcement / `draw92` write inside the cached split into
+    /// VRAM tiles (lock-free zero-fence `stream_copy_wc` when `cached_cpu_ptr` is
+    /// mapped on `GPU_UPLOAD`, else `copy_cached_span` staging fallback).
     pub(crate) fn clwb_copy(&self, addr: usize, bytes: usize) -> bool {
         if !self.in_cached_split(addr, bytes) {
             return false;
@@ -859,11 +915,25 @@ impl ContiguousWindow {
         let Some(cached) = &self.cached else {
             return false;
         };
-        cached.written_back_with(addr, bytes, |off, n| self.copy_cached_span(off, n))
+        if !self.cached_cpu_ptr.is_null() {
+            let dst_base = self.cached_cpu_ptr;
+            let src_base = cached.own_start;
+            cached.written_back_with(addr, bytes, |off, n| {
+                // SAFETY: `off..off+n` is verified inside `cached.len == cached_bytes`;
+                // `src_base` and `dst_base` are both 64 KiB aligned and non-overlapping.
+                unsafe {
+                    stream_copy_wc((src_base + off) as *const u8, dst_base.add(off), n);
+                }
+            })
+        } else {
+            cached.written_back_with(addr, bytes, |off, n| self.copy_cached_span(off, n))
+        }
     }
 
-    /// Copies a bulk FH1–FH3 or lasting-data region as coalesced batched transfers
-    /// with `_mm_mfence` dirty-granule re-copy so concurrent `clwb` writes always win.
+    /// Copies a bulk FH1–FH3 or lasting-data region directly into WC VRAM tiles
+    /// (zero fences when `cached_cpu_ptr` is mapped) or coalesced batched transfers
+    /// (`DEFAULT` fallback), with `_mm_mfence` dirty-granule re-copy so concurrent
+    /// `clwb` writes always win.
     pub(crate) fn whole_copy(&self, addr: usize, bytes: usize) -> usize {
         if !self.in_cached_split(addr, bytes) {
             return 0;
@@ -871,7 +941,20 @@ impl ContiguousWindow {
         let Some(cached) = &self.cached else {
             return 0;
         };
-        cached.whole_batched_with(addr, bytes, |runs| self.copy_cached_batch(runs))
+        if !self.cached_cpu_ptr.is_null() {
+            let dst_base = self.cached_cpu_ptr;
+            let src_base = cached.own_start;
+            cached.whole_batched_with(addr, bytes, |runs| {
+                for &(off, len) in runs {
+                    // SAFETY: each `(off, len)` is inside `cached.len == cached_bytes`.
+                    unsafe {
+                        stream_copy_wc((src_base + off) as *const u8, dst_base.add(off), len);
+                    }
+                }
+            })
+        } else {
+            cached.whole_batched_with(addr, bytes, |runs| self.copy_cached_batch(runs))
+        }
     }
 
     /// Advances the 6-frame granule tracker, unmapping any released tiles to NULL

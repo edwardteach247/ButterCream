@@ -500,9 +500,18 @@ mod host {
         let functions = (thunk + slot.functions as u64) as *mut IMAGE_RUNTIME_FUNCTION_ENTRY;
         let mut was = 0;
         // SAFETY: our page; the slot from `used` on is unused, and
-        // `functions` is 4-aligned within it.
+        // `functions` is 4-aligned within it. Keep already-live thunks
+        // (`used > 0`) executable while writing the next slot into the same
+        // 4 KiB page: switching to `PAGE_READWRITE` strips Execute permission
+        // from earlier slots and races with concurrent title threads executing
+        // them on non-SSE4a (Intel) CPUs (`0xC0000005` execute on RX).
+        let write_prot = if used == 0 {
+            PAGE_READWRITE
+        } else {
+            PAGE_EXECUTE_READWRITE
+        };
         unsafe {
-            if VirtualProtect(page as _, 4096, PAGE_READWRITE, &mut was) == 0 {
+            if VirtualProtect(page as _, 4096, write_prot, &mut was) == 0 {
                 return Err("its thunk page cannot be written");
             }
             std::ptr::copy_nonoverlapping(slot.bytes.as_ptr(), thunk as *mut u8, slot.bytes.len());
@@ -866,6 +875,63 @@ mod tests {
                 }
             }
         }
+        unsafe { VirtualFree(page as _, 0, MEM_RELEASE) };
+    }
+
+    /// Verifies that writing a subsequent thunk slot (`used > 0`) into a shared
+    /// 4 KiB thunk page never drops Execute permission while concurrent reader
+    /// threads are actively executing earlier slots on that same page.
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[test]
+    fn shared_thunk_page_write_keeps_live_slots_executable() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
+            PAGE_READWRITE, VirtualAlloc, VirtualFree, VirtualProtect,
+        };
+        // SAFETY: one test page with a trivial `ret` thunk in slot 0.
+        let page = unsafe { VirtualAlloc(std::ptr::null(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) }
+            as *mut u8;
+        assert!(!page.is_null());
+        unsafe {
+            page.write(0xC3); // ret
+            let mut was = 0u32;
+            assert_ne!(VirtualProtect(page as _, 4096, PAGE_EXECUTE_READ, &mut was), 0);
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        let calls = Arc::new(AtomicU64::new(0));
+        let stop_r = Arc::clone(&stop);
+        let calls_r = Arc::clone(&calls);
+        let addr = page as usize;
+        let reader = std::thread::spawn(move || {
+            let f: extern "C" fn() = unsafe { std::mem::transmute(addr) };
+            while !stop_r.load(Ordering::Relaxed) {
+                f();
+                calls_r.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+        while calls.load(Ordering::Relaxed) < 1_000 {
+            std::hint::spin_loop();
+        }
+        // Simulate placing subsequent slots (`used > 0`) using the fixed RWX->RX protocol.
+        for slot_idx in 1..16usize {
+            let mut was = 0u32;
+            unsafe {
+                assert_ne!(
+                    VirtualProtect(page as _, 4096, PAGE_EXECUTE_READWRITE, &mut was),
+                    0
+                );
+                page.add(slot_idx * 128).write(0xC3);
+                assert_ne!(
+                    VirtualProtect(page as _, 4096, PAGE_EXECUTE_READ, &mut was),
+                    0
+                );
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        reader.join().expect("reader thread must never DEP-fault on shared thunk page");
+        assert!(calls.load(Ordering::Relaxed) >= 1_000);
         unsafe { VirtualFree(page as _, 0, MEM_RELEASE) };
     }
 

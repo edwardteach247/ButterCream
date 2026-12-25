@@ -4105,13 +4105,14 @@ pub fn written(address: usize, len: usize, event: Event) {
     if len == 0 || !on() {
         return;
     }
-    let end = address.saturating_add(len);
+    let mut end = address.saturating_add(len);
+    let mut len = len;
     // `fill()` stores `direct_ptr` and `range[0]` before `range[1]` (`Release`),
     // so once `stop != 0` is observed `Acquire`, both are visible via `Relaxed`.
     let stop = META.range[1].load(Ordering::Acquire) as usize;
     let start = META.range[0].load(Ordering::Relaxed) as usize;
     let from = address.max(start);
-    let to = end.min(stop);
+    let mut to = end.min(stop);
     if from >= to {
         if stop == 0 {
             written_fallback(address, end, len, start, stop, META.direct_ptr.load(Ordering::Relaxed), event);
@@ -4123,33 +4124,34 @@ pub fn written(address: usize, len: usize, event: Event) {
         written_fallback(address, end, len, start, stop, direct, event);
         return;
     }
+    if CONTIGUOUS_ACTIVE.load(Ordering::Acquire) {
+        let rebar_end = CONTIGUOUS_REBAR_END.load(Ordering::Acquire);
+        if from >= rebar_end {
+            // Route ALL announcements (`WriteBack`, `Flip`, `Transient*`,
+            // `Material`, `RecordPool`, `InstanceLists`, `Layer`) in the upper
+            // cached split to `clwb_copy` (lock-free zero-fence `stream_copy_wc`
+            // into `cached_cpu_ptr`) so shadow/transient/material writes are never dropped.
+            if let Some(win) = CONTIGUOUS_WINDOW.get() {
+                let _ = win.clwb_copy(from, to - from);
+            }
+            return;
+        }
+        if to > rebar_end {
+            if let Some(win) = CONTIGUOUS_WINDOW.get() {
+                let _ = win.clwb_copy(rebar_end, to - rebar_end);
+            }
+            // Clamp the lower prefix strictly to `[from, rebar_end)` and let the
+            // normal ReBAR / frame-ahead / copy-fence path handle it safely.
+            to = rebar_end;
+            end = end.min(rebar_end);
+            len = end.saturating_sub(address);
+        }
+    }
     // Reserve `prefetchnta` for `>= 4096 B` single-pass streaming transfers;
     // use `prefetcht0` for `256..4096 B` shared frame-heap lines so reusable
     // structures stay warm in L2/L3. Tiny announcements (`< 256 B`, e.g. 92 B
     // `drawpacket_build`) are freshly written in L1D.
     let copy_len = to - from;
-    if CONTIGUOUS_ACTIVE.load(Ordering::Acquire) {
-        let rebar_end = CONTIGUOUS_REBAR_END.load(Ordering::Acquire);
-        if from >= rebar_end {
-            if event == Event::WriteBack
-                && let Some(win) = CONTIGUOUS_WINDOW.get()
-            {
-                let _ = win.clwb_copy(from, copy_len);
-            }
-            return;
-        }
-        if to > rebar_end {
-            if event == Event::WriteBack
-                && let Some(win) = CONTIGUOUS_WINDOW.get()
-            {
-                let _ = win.clwb_copy(rebar_end, to - rebar_end);
-            }
-            // Fall through strictly for the lower ReBAR prefix `[from, rebar_end)`.
-            let rebar_copy = rebar_end - from;
-            dispatch_direct_write(start, direct, from, from + rebar_copy, event, lockless_direct_enabled(), false);
-            return;
-        }
-    }
     if copy_len >= 4096 {
         crate::safecopy::prefetch_read_nta(from as *const u8, copy_len);
     } else if copy_len >= 256 {
