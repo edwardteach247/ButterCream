@@ -1236,36 +1236,84 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     // `LAYOUT_SHADER_RESOURCE` (`V3-4.4` `LARP_EXACT_SRV_LAYOUT=1`), and keep
     // our private FG copies in `INPUT_REST`.
     crate::barriers::loom_work(list);
-    let (mut there, mut back) = crate::barriers::bracket_layer_copy(list, &depth_copy, None);
+    let (there, back) = crate::barriers::bracket_layer_copy(list, &depth_copy, None);
     let (v_there, v_back) = crate::barriers::bracket_layer_copy(list, &vectors_copy, None);
-    there.extend(v_there);
-    back.extend(v_back);
+    // SAFETY: live open command list; query queue type once for Enhanced Barrier sync masks.
+    let list_type = unsafe { list.list7.GetType() };
+    let copies_in = [
+        crate::barriers::state_transition_texture(
+            &copies.depth,
+            INPUT_REST,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            list_type,
+        ),
+        crate::barriers::state_transition_texture(
+            &copies.vectors,
+            INPUT_REST,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            list_type,
+        ),
+    ];
+    let copies_out = [
+        crate::barriers::state_transition_texture(
+            &copies.depth,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            INPUT_REST,
+            list_type,
+        ),
+        crate::barriers::state_transition_texture(
+            &copies.vectors,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            INPUT_REST,
+            list_type,
+        ),
+    ];
     list.mark_gpu_work();
     list.materialize_pod_prefix(crate::host::frame_compiler::PodFallbackReason::CopyClear);
-    crate::barriers::record_textures7(&list.list7, &there);
-    crate::barriers::record_state_transitions7(
-        &list.list7,
-        &[
-            (&copies.depth, INPUT_REST, D3D12_RESOURCE_STATE_COPY_DEST),
-            (&copies.vectors, INPUT_REST, D3D12_RESOURCE_STATE_COPY_DEST),
-        ],
-    );
+    // Fuse title + private FG copy transitions into 2 Enhanced Barrier calls (was 4), stack-buffered.
+    let pre_total = there.len() + v_there.len() + copies_in.len();
+    if pre_total <= 8 {
+        let mut pre = [copies_in[0]; 8];
+        let mut n = 0;
+        for t in there.iter().chain(v_there.iter()).chain(copies_in.iter()) {
+            pre[n] = *t;
+            n += 1;
+        }
+        crate::barriers::record_textures7(&list.list7, &pre[..n]);
+    } else {
+        let mut pre = Vec::with_capacity(pre_total);
+        pre.extend_from_slice(&there);
+        pre.extend_from_slice(&v_there);
+        pre.extend_from_slice(&copies_in);
+        crate::barriers::record_textures7(&list.list7, &pre);
+    }
     // SAFETY: live resources transitioned to COPY_DEST / COPY_SOURCE above.
     unsafe {
         list.list.CopyResource(&copies.depth, depth);
         list.list.CopyResource(&copies.vectors, vectors);
     }
-    crate::barriers::record_state_transitions7(
-        &list.list7,
-        &[
-            (&copies.depth, D3D12_RESOURCE_STATE_COPY_DEST, INPUT_REST),
-            (&copies.vectors, D3D12_RESOURCE_STATE_COPY_DEST, INPUT_REST),
-        ],
-    );
-    crate::barriers::record_textures7(&list.list7, &back);
+    let post_total = copies_out.len() + back.len() + v_back.len();
+    if post_total <= 8 {
+        let mut post = [copies_out[0]; 8];
+        let mut n = 0;
+        for t in copies_out.iter().chain(back.iter()).chain(v_back.iter()) {
+            post[n] = *t;
+            n += 1;
+        }
+        crate::barriers::record_textures7(&list.list7, &post[..n]);
+    } else {
+        let mut post = Vec::with_capacity(post_total);
+        post.extend_from_slice(&copies_out);
+        post.extend_from_slice(&back);
+        post.extend_from_slice(&v_back);
+        crate::barriers::record_textures7(&list.list7, &post);
+    }
     list.hold(Box::new(copies.clone()));
     COPIED.fetch_add(1, Relaxed);
-    if dlss_chosen() && asked() != 0 && precreate_enabled()
+    if !crate::slfg::live()
+        && dlss_chosen()
+        && asked() != 0
+        && precreate_enabled()
         && let Some(format) = last_picture_format()
     {
         request_precreate(Made {
@@ -3624,12 +3672,50 @@ fn trim_running_copies() {
             Err(std::sync::TryLockError::WouldBlock) => return,
             Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
         };
-        let slots: Vec<_> = pool.sets.iter().map(|pair| (Arc::strong_count(pair) == 1, pair.made_for)).collect();
-        let surplus = surplus_copies(&slots, pressure);
-        if surplus.is_empty() {
+        if pool.sets.is_empty() {
             return;
         }
-        surplus.into_iter().rev().map(|index| pool.sets.swap_remove(index)).collect::<Vec<_>>()
+        let mut detached_now: Option<Vec<Arc<InputCopies>>> = None;
+        if pool.sets.len() <= 8 {
+            let mut slots = [(false, pool.sets[0].made_for); 8];
+            let count = pool.sets.len();
+            for (i, pair) in pool.sets.iter().enumerate() {
+                slots[i] = (Arc::strong_count(pair) == 1, pair.made_for);
+            }
+            let current = slots[..count].iter().find(|(idle, _)| !idle).map(|(_, shape)| *shape);
+            let mut kept = 0usize;
+            let mut drop_idx = [0usize; 8];
+            let mut drop_len = 0usize;
+            for (index, (idle, shape)) in slots[..count].iter().enumerate() {
+                if !idle {
+                    continue;
+                }
+                if current.is_some_and(|c| c != *shape) || (pressure && kept >= KEEP_IDLE_COPIES) {
+                    drop_idx[drop_len] = index;
+                    drop_len += 1;
+                } else {
+                    kept += 1;
+                }
+            }
+            if drop_len == 0 {
+                return;
+            }
+            let mut v = Vec::with_capacity(drop_len);
+            for &index in drop_idx[..drop_len].iter().rev() {
+                v.push(pool.sets.swap_remove(index));
+            }
+            detached_now = Some(v);
+        } else {
+            let slots: Vec<_> = pool.sets.iter().map(|pair| (Arc::strong_count(pair) == 1, pair.made_for)).collect();
+            let surplus = surplus_copies(&slots, pressure);
+            if surplus.is_empty() {
+                return;
+            }
+            detached_now = Some(
+                surplus.into_iter().rev().map(|index| pool.sets.swap_remove(index)).collect::<Vec<_>>(),
+            );
+        }
+        detached_now.unwrap()
     };
     static SAID: AtomicBool = AtomicBool::new(false);
     if !SAID.swap(true, Relaxed) {
@@ -3889,6 +3975,10 @@ fn switch(
         }
         if wanted == 0 {
             clear_precreated();
+            *held(&SKODAR_HUDLESS) = None;
+            if !crate::slfg::live() {
+                *held(&SL_HUDLESS_SCRATCH) = None;
+            }
             return None;
         }
     }
@@ -4152,8 +4242,12 @@ pub(crate) fn present_with_descs(
     let mut replaced_history = None;
     let mut car = p.car.take();
     let mut old_car = None;
-    // SAFETY: our fence.
-    let tables_in_use = p.mvfg_tables.in_use(unsafe { p.fence.GetCompletedValue() });
+    // SAFETY: our fence; only MVFG tracks table reuse slots.
+    let tables_in_use = if generator == Generator::Mvfg {
+        p.mvfg_tables.in_use(unsafe { p.fence.GetCompletedValue() })
+    } else {
+        0
+    };
     let mut tables_taken = 0u32;
     let mut tables_full = false;
     let ran = p.run(host, |list| {
@@ -4730,11 +4824,11 @@ fn skodar_hudless(
     let ran = p.run(host, |list| {
         // SAFETY: open list; live resources bracketed cleanly back to rest states.
         unsafe {
-            crate::barriers::record_state_transitions(
-                list,
-                &[(&target, PICTURE_REST, D3D12_RESOURCE_STATE_RENDER_TARGET)],
-            );
             if !over.is_empty() {
+                crate::barriers::record_state_transitions(
+                    list,
+                    &[(&target, PICTURE_REST, D3D12_RESOURCE_STATE_RENDER_TARGET)],
+                );
                 let (read, unread) = crate::barriers::bracket(shown, crate::barriers::ACCESS_SHADER_RESOURCE);
                 crate::barriers::record_textures(list, &read);
                 drawn = crate::planes::record(
@@ -4749,15 +4843,22 @@ fn skodar_hudless(
                     crate::planes::UiFlags::default(),
                 );
                 crate::barriers::record_textures(list, &unread);
+                crate::barriers::record_state_transitions(
+                    list,
+                    &[(&target, D3D12_RESOURCE_STATE_RENDER_TARGET, PICTURE_REST)],
+                );
             } else if let Some(copy) = copy {
                 let viewed = copy.GetDesc().Format;
                 crate::barriers::record_state_transitions(
                     list,
-                    &[(
-                        copy,
-                        D3D12_RESOURCE_STATE_COPY_DEST,
-                        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-                    )],
+                    &[
+                        (&target, PICTURE_REST, D3D12_RESOURCE_STATE_RENDER_TARGET),
+                        (
+                            copy,
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                        ),
+                    ],
                 );
                 drawn = crate::planes::record(
                     host,
@@ -4772,17 +4873,16 @@ fn skodar_hudless(
                 );
                 crate::barriers::record_state_transitions(
                     list,
-                    &[(
-                        copy,
-                        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-                        D3D12_RESOURCE_STATE_COPY_DEST,
-                    )],
+                    &[
+                        (
+                            copy,
+                            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                        ),
+                        (&target, D3D12_RESOURCE_STATE_RENDER_TARGET, PICTURE_REST),
+                    ],
                 );
             }
-            crate::barriers::record_state_transitions(
-                list,
-                &[(&target, D3D12_RESOURCE_STATE_RENDER_TARGET, PICTURE_REST)],
-            );
         }
     });
     p.retire(Box::new((target.clone(), copy.cloned())));
