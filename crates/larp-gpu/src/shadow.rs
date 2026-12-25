@@ -2787,14 +2787,33 @@ fn find_pieces(scans: Vec<(usize, usize, usize, usize, usize)>) -> Vec<Vec<(usiz
 /// ranges compared in windows and in buffers' copies.
 static BACK_CLASS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 
-/// For the frame-rate line: where the CPU's search for shader writes goes
-/// (per frame). A copy of a title buffer can go to the card's memory,
-/// where the card does the search ([`CARD_LEAST`]); a
-/// window outside buffers cannot as the code stands.
-pub(crate) fn back_line(frames: f64) {
+/// Periodic always-on Stage 0 `FN2-MEM.6` readback/diff summary logged at `INFO`
+/// level (not gated on `RUST_LOG=debug`) once every 5 s in gameplay (`host.rs`).
+pub(crate) fn mem6_periodic_log() {
     ensure_mem6_shutdown_log();
+    static LAST_MEM6_TICK: AtomicU64 = AtomicU64::new(0);
+    let now_s = crate::host::now_ms() / 1000;
+    let prev_s = LAST_MEM6_TICK.load(Ordering::Relaxed);
+    if now_s < prev_s.saturating_add(5) {
+        return;
+    }
+    if LAST_MEM6_TICK
+        .compare_exchange(prev_s, now_s, Ordering::Relaxed, Ordering::Relaxed)
+        .is_err()
     {
-        static LAST_MEM6: Mutex<Mem6Counters> = Mutex::new(Mem6Counters {
+        return;
+    }
+    static LAST_MEM6: Mutex<Option<Mem6Counters>> = Mutex::new(None);
+    let now = mem6_counters();
+    let prev = {
+        let mut last = LAST_MEM6.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = *last;
+        *last = Some(now);
+        prev
+    };
+    let changed = prev.is_none_or(|p| p != now);
+    if changed {
+        let p = prev.unwrap_or(Mem6Counters {
             merge_piece_bytes: 0,
             merge_piece_calls: 0,
             store_runs_bytes: 0,
@@ -2803,52 +2822,51 @@ pub(crate) fn back_line(frames: f64) {
             readback_ring_bytes: 0,
             gpu_internal_taken_skips: 0,
         });
-        let now = mem6_counters();
-        let prev = {
-            let mut last = LAST_MEM6.lock().unwrap_or_else(|e| e.into_inner());
-            let prev = *last;
-            *last = now;
-            prev
-        };
-        if now != prev {
-            let ring = crate::copyback::readbacks::ring_totals();
-            let (pr_calls, pr_bufs) = crate::copyback::post_read_barrier_totals();
-            tracing::info!(
-                frames = format_args!("{frames:.1}"),
-                d_merge_piece_bytes = now.merge_piece_bytes.saturating_sub(prev.merge_piece_bytes),
-                d_merge_piece_calls = now.merge_piece_calls.saturating_sub(prev.merge_piece_calls),
-                d_declared_writes = now.declared_writes_total.saturating_sub(prev.declared_writes_total),
-                d_readback_ring_bytes = now.readback_ring_bytes.saturating_sub(prev.readback_ring_bytes),
-                d_taken_skips = now.gpu_internal_taken_skips.saturating_sub(prev.gpu_internal_taken_skips),
-                shadow_merge_piece_bytes = now.merge_piece_bytes,
-                shadow_merge_piece_calls = now.merge_piece_calls,
-                shadow_store_runs_bytes = now.store_runs_bytes,
-                shadow_store_runs_calls = now.store_runs_calls,
-                shadow_declared_writes_total = now.declared_writes_total,
-                shadow_readback_ring_bytes = now.readback_ring_bytes,
-                shadow_gpu_internal_taken_skips = now.gpu_internal_taken_skips,
-                ring_reused = ring.reused,
-                ring_wraps = ring.wraps,
-                ring_retired = ring.retired,
-                ring_overflows = ring.overflows,
-                ring_promoted_buffers = ring.promoted_buffers,
-                ring_promoted_bytes = ring.promoted_bytes,
-                ring_demoted_conflicts = ring.demoted_conflicts,
-                post_read_barriers = pr_calls,
-                post_read_sources = pr_bufs,
-                "FN2-MEM.6 readback/diff counters"
-            );
-            if readback_audit_enabled() {
-                let map = READBACK_AUDIT.lock().unwrap_or_else(|e| e.into_inner());
-                if !map.is_empty() {
-                    tracing::info!(
-                        offenders = %format_readback_audit_summary(&map),
-                        "FN2-MEM.6 LARP_READBACK_AUDIT top offenders"
-                    );
-                }
+        let ring = crate::copyback::readbacks::ring_totals();
+        let (pr_calls, pr_bufs) = crate::copyback::post_read_barrier_totals();
+        tracing::info!(
+            d_merge_piece_bytes = now.merge_piece_bytes.saturating_sub(p.merge_piece_bytes),
+            d_merge_piece_calls = now.merge_piece_calls.saturating_sub(p.merge_piece_calls),
+            d_declared_writes = now.declared_writes_total.saturating_sub(p.declared_writes_total),
+            d_readback_ring_bytes = now.readback_ring_bytes.saturating_sub(p.readback_ring_bytes),
+            d_taken_skips = now.gpu_internal_taken_skips.saturating_sub(p.gpu_internal_taken_skips),
+            shadow_merge_piece_bytes = now.merge_piece_bytes,
+            shadow_merge_piece_calls = now.merge_piece_calls,
+            shadow_store_runs_bytes = now.store_runs_bytes,
+            shadow_store_runs_calls = now.store_runs_calls,
+            shadow_declared_writes_total = now.declared_writes_total,
+            shadow_readback_ring_bytes = now.readback_ring_bytes,
+            shadow_gpu_internal_taken_skips = now.gpu_internal_taken_skips,
+            ring_reused = ring.reused,
+            ring_wraps = ring.wraps,
+            ring_retired = ring.retired,
+            ring_overflows = ring.overflows,
+            ring_promoted_buffers = ring.promoted_buffers,
+            ring_promoted_bytes = ring.promoted_bytes,
+            ring_demoted_conflicts = ring.demoted_conflicts,
+            post_read_barriers = pr_calls,
+            post_read_sources = pr_bufs,
+            "FN2-MEM.6 readback/diff counters"
+        );
+        if readback_audit_enabled() {
+            let map = READBACK_AUDIT.lock().unwrap_or_else(|e| e.into_inner());
+            if !map.is_empty() {
+                tracing::info!(
+                    offenders = %format_readback_audit_summary(&map),
+                    "FN2-MEM.6 LARP_READBACK_AUDIT top offenders"
+                );
             }
         }
     }
+}
+
+/// For the frame-rate line: where the CPU's search for shader writes goes
+/// (per frame). A copy of a title buffer can go to the card's memory,
+/// where the card does the search ([`CARD_LEAST`]); a
+/// window outside buffers cannot as the code stands.
+pub(crate) fn back_line(frames: f64) {
+    mem6_periodic_log();
+    let _ = frames;
     #[cfg(feature = "diagnostics")]
     cold_skip_log(frames);
     #[cfg(feature = "diagnostics")]

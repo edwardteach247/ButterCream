@@ -40559,6 +40559,7 @@ fn ensure_housekeeping_worker() {
                         crate::pipeline::pressure_pass();
                         crate::rt::second();
                         crate::placedrt::second();
+                        crate::shadow::mem6_periodic_log();
                         bgthreads::second();
                     }
                     if let Some(frames) = debug_frames {

@@ -1022,9 +1022,11 @@ pub fn created(resource: Resource, initial_data: bool) {
         check::now(resource.memory);
     }
     // A taken buffer and a buffer object have no final range: nothing
-    // refreshes their copies.
-    if !uploaded && !resource.texture() {
-        crate::watch::contract_register(resource.memory, end, initial_data);
+    // refreshes their copies. Register only genuinely engine-contracted
+    // (`initial_data` immutable or `ring` lock/unlock) buffers in `watch.rs`
+    // and mark initial bytes dirty once so boot writes never miss (`FN2-MEM.4`).
+    if !uploaded && !taken && !resource.texture() && (initial_data || ring) {
+        crate::watch::contract_register(resource.memory, end, true);
     }
     if !resource.texture()
         && resource.len >= (64 << 10)
