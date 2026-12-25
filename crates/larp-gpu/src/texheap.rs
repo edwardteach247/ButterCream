@@ -124,6 +124,18 @@ pub(crate) fn ultra_low_blocks_enabled() -> bool {
     })
 }
 
+/// Burn-in kill-switch for `4 MiB` regular / `16 MiB` large D3D12MA blocks on
+/// `ultra_low_vram` (`<= 4,608 MiB`, when `LARP_TEXHEAP_ULTRA_LOW_BLOCKS` is ON).
+/// Default ON; `LARP_TEXHEAP_4MB=0` restores `8 MiB` regular / `32 MiB` large.
+pub(crate) fn ultra_low_4mb_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        parse_ultra_low_blocks_enabled(
+            std::env::var("LARP_TEXHEAP_4MB").ok().as_deref(),
+        )
+    })
+}
+
 /// Burn-in kill-switch for post-trim spare-heap cooldown, exponential backoff,
 /// and refill hysteresis (`LARP_TEXHEAP_TRIM_COOLDOWN`, default ON;
 /// `0|off|false|no` restores legacy immediate refill).
@@ -978,9 +990,14 @@ fn small_block_size() -> u64 {
 #[inline]
 const fn large_block_size_for_tier(block: u64, ultra_low_blocks: bool) -> u64 {
     let doubled = block.saturating_mul(2);
-    // Keep large-pool floor >= 32 MiB even on ultra_low_vram so 16-32 MiB textures
-    // stay pooled (with MinBlockCount=0) instead of spilling into committed own-heaps.
-    let floor = if ultra_low_blocks { 32 << 20 } else { 64 << 20 };
+    // Keep large-pool floor >= 16 MiB for 4 MiB ultra-low blocks (preventing
+    // 4..8 MiB textures from spilling into 32 MiB blocks), >= 32 MiB for 8 MiB
+    // ultra-low blocks, and >= 64 MiB otherwise. Must mirror `shim.cpp`.
+    let floor = if ultra_low_blocks {
+        if block <= (4 << 20) { 16 << 20 } else { 32 << 20 }
+    } else {
+        64 << 20
+    };
     if doubled > floor { doubled } else { floor }
 }
 
@@ -2533,6 +2550,7 @@ extern "C" fn late_may_grow(block: u64) -> i32 {
 pub(crate) const BLOCK: u64 = 64 << 20;
 const BLOCK_LOW_VRAM: u64 = 32 << 20;
 const BLOCK_LOW_VRAM_4K: u64 = 8 << 20;
+const BLOCK_ULTRA_LOW_VRAM: u64 = 4 << 20;
 const BLOCK_TIGHT_UNDER: u64 = 9 << 30;
 const BLOCK_4K_PIXELS: u64 = 4_000_000;
 
@@ -2554,20 +2572,25 @@ struct BlockConfig {
 }
 
 #[inline]
-fn choose_block_size_for_tier(
+fn choose_block_size_for_tier_ex(
     budget: Option<u64>,
     low_vram: bool,
     pixels: u64,
     env_mb: Option<u64>,
     ultra_low_blocks: bool,
+    ultra_low_4mb: bool,
 ) -> u64 {
     if let Some(mb) = env_mb {
-        return mb.clamp(8, 256) << 20;
+        return mb.clamp(4, 256) << 20;
     }
     const HIGH_VRAM_BUDGET: u64 = 13 << 30;
-    if (ultra_low_blocks && budget.is_some_and(is_ultra_low_vram_budget))
-        || (budget.is_some_and(|b| b > 0 && b < BLOCK_TIGHT_UNDER) && pixels > BLOCK_4K_PIXELS)
-    {
+    if ultra_low_blocks && budget.is_some_and(is_ultra_low_vram_budget) {
+        if ultra_low_4mb {
+            BLOCK_ULTRA_LOW_VRAM
+        } else {
+            BLOCK_LOW_VRAM_4K
+        }
+    } else if budget.is_some_and(|b| b > 0 && b < BLOCK_TIGHT_UNDER) && pixels > BLOCK_4K_PIXELS {
         BLOCK_LOW_VRAM_4K
     } else if low_vram || budget.is_some_and(|b| b < HIGH_VRAM_BUDGET) {
         BLOCK_LOW_VRAM
@@ -2577,6 +2600,42 @@ fn choose_block_size_for_tier(
 }
 
 #[inline]
+fn block_sizes_for_budget_ex(
+    budget: Option<u64>,
+    low_vram: bool,
+    pixels: u64,
+    env_mb: Option<u64>,
+    kill_switch_on: bool,
+    ultra_low_4mb_on: bool,
+) -> (u64, u64, u64, bool) {
+    let ultra_low_blocks = kill_switch_on && budget.is_some_and(is_ultra_low_vram_budget);
+    let reg = choose_block_size_for_tier_ex(
+        budget,
+        low_vram,
+        pixels,
+        env_mb,
+        ultra_low_blocks,
+        ultra_low_blocks && ultra_low_4mb_on,
+    );
+    let small = small_block_size_for(reg);
+    let large = large_block_size_for_tier(reg, ultra_low_blocks);
+    (reg, small, large, ultra_low_blocks)
+}
+
+#[cfg(test)]
+#[inline]
+fn choose_block_size_for_tier(
+    budget: Option<u64>,
+    low_vram: bool,
+    pixels: u64,
+    env_mb: Option<u64>,
+    ultra_low_blocks: bool,
+) -> u64 {
+    choose_block_size_for_tier_ex(budget, low_vram, pixels, env_mb, ultra_low_blocks, false)
+}
+
+#[cfg(test)]
+#[inline]
 fn block_sizes_for_budget(
     budget: Option<u64>,
     low_vram: bool,
@@ -2584,11 +2643,7 @@ fn block_sizes_for_budget(
     env_mb: Option<u64>,
     kill_switch_on: bool,
 ) -> (u64, u64, u64, bool) {
-    let ultra_low_blocks = kill_switch_on && budget.is_some_and(is_ultra_low_vram_budget);
-    let reg = choose_block_size_for_tier(budget, low_vram, pixels, env_mb, ultra_low_blocks);
-    let small = small_block_size_for(reg);
-    let large = large_block_size_for_tier(reg, ultra_low_blocks);
-    (reg, small, large, ultra_low_blocks)
+    block_sizes_for_budget_ex(budget, low_vram, pixels, env_mb, kill_switch_on, false)
 }
 
 #[cfg(test)]
@@ -2615,12 +2670,13 @@ fn block_config() -> BlockConfig {
         let budget = crate::cardmem::figures().map(|f| f.budget);
         let (w, h) = crate::output_mode::selected().unwrap_or((0, 0));
         let pixels = u64::from(w).saturating_mul(u64::from(h));
-        let (block, _, _, ultra_low_blocks) = block_sizes_for_budget(
+        let (block, _, _, ultra_low_blocks) = block_sizes_for_budget_ex(
             budget,
             crate::cardmem::low_vram(),
             pixels,
             env_mb,
             ultra_low_blocks_enabled(),
+            ultra_low_4mb_enabled(),
         );
         BlockConfig { block, ultra_low_blocks }
     })
@@ -4681,6 +4737,21 @@ mod tests {
         assert!(!parse_ultra_low_blocks_enabled(Some("FALSE")));
         assert!(!parse_ultra_low_blocks_enabled(Some("no")));
 
+        // ultra_low_vram with LARP_TEXHEAP_4MB=1 (default ON): (4 MiB, 4 MiB, 16 MiB, true).
+        assert_eq!(
+            super::block_sizes_for_budget_ex(Some(2_494 * MIB), true, PX_720P, None, true, true),
+            (4 * MIB, 4 * MIB, 16 * MIB, true)
+        );
+        // 8 GB at 4K stays (8, 4, 64, false) even when ultra_low_4mb_on=true.
+        assert_eq!(
+            super::block_sizes_for_budget_ex(Some(7_162 * MIB), true, PX_4K, None, true, true),
+            (8 * MIB, 4 * MIB, 64 * MIB, false)
+        );
+        // Explicit LARP_TEXHEAP_BLOCK_MB=4 allowed on ultra_low_vram.
+        assert_eq!(
+            super::block_sizes_for_budget_ex(Some(2_494 * MIB), true, PX_720P, Some(4), true, false),
+            (4 * MIB, 4 * MIB, 16 * MIB, true)
+        );
         // ultra_low_vram (<= 4,608 MiB): (8 MiB, 4 MiB, 32 MiB) + MinBlockCount = 0 flag.
         assert_eq!(
             block_sizes_for_budget(Some(2_488 * MIB), true, PX_540P, None, true),
