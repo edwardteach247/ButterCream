@@ -261,6 +261,22 @@ pub(crate) struct Output {
 unsafe impl Send for Output {}
 unsafe impl Sync for Output {}
 
+/// Output format for `LARP_RR_SPECULAR` hit distance (`LARP_RR_SPEC_FP16=0|1`,
+/// default `1` -> `R16_FLOAT`, matching `hlsl` `min(t, 65504.0)` clamp and `rrraw`
+/// `-50%` VRAM/bandwidth). `=0` restores legacy `R32_FLOAT` for A/B bisection.
+fn parse_fp16(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+fn spec_fp16_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_fp16(std::env::var("LARP_RR_SPEC_FP16").ok().as_deref()))
+}
+
+fn hit_output_format(fp16: bool) -> DXGI_FORMAT {
+    if fp16 { DXGI_FORMAT_R16_FLOAT } else { DXGI_FORMAT_R32_FLOAT }
+}
+
 static OUTPUT: Mutex<Option<Arc<Output>>> = Mutex::new(None);
 struct Heaps(Vec<ID3D12DescriptorHeap>);
 // SAFETY: D3D12 objects are free-threaded.
@@ -313,6 +329,7 @@ fn make_on(list: &crate::host::HostList, gbuffer: [u32; 2], render: [u32; 2]) ->
     let format = view_format(d.Format).ok_or("the hit distance texture's format is not a float one")?;
     let size = [d.Width as u32, d.Height];
     let scale = [size[0] as f32 / gbuffer[0].max(1) as f32, size[1] as f32 / gbuffer[1].max(1) as f32];
+    let out_format = hit_output_format(spec_fp16_enabled());
     let output = {
         let mut slot = OUTPUT.lock().unwrap_or_else(|e| e.into_inner());
         match slot.as_ref().filter(|o| o.size == render) {
@@ -320,8 +337,18 @@ fn make_on(list: &crate::host::HostList, gbuffer: [u32; 2], render: [u32; 2]) ->
             None => {
                 let made = Arc::new(Output {
                     size: render,
-                    texture: crate::rrdecode::output(device, render, DXGI_FORMAT_R32_FLOAT)?,
+                    texture: crate::rrdecode::output(device, render, out_format)?,
                 });
+                let bytes_kb = (u64::from(render[0]) * u64::from(render[1])
+                    * if out_format == DXGI_FORMAT_R16_FLOAT { 2 } else { 4 })
+                    / 1024;
+                tracing::info!(
+                    size = format_args!("{}x{}", render[0], render[1]),
+                    format = if out_format == DXGI_FORMAT_R16_FLOAT { "R16_FLOAT" } else { "R32_FLOAT" },
+                    bytes_kb,
+                    rr_spec_fp16 = out_format == DXGI_FORMAT_R16_FLOAT,
+                    "LARP_RR_SPECULAR: hit distance output allocated (LARP_RR_SPEC_FP16=0 restores R32_FLOAT)"
+                );
                 *slot = Some(made.clone());
                 made
             }
@@ -367,7 +394,7 @@ fn make_on(list: &crate::host::HostList, gbuffer: [u32; 2], render: [u32; 2]) ->
         };
         device.CreateShaderResourceView(Some(input), Some(&srv), cpu);
         let uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
-            Format: DXGI_FORMAT_R32_FLOAT,
+            Format: out_format,
             ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
             Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
                 Texture2D: D3D12_TEX2D_UAV { MipSlice: 0, PlaneSlice: 0 },
@@ -389,6 +416,7 @@ fn make_on(list: &crate::host::HostList, gbuffer: [u32; 2], render: [u32; 2]) ->
         l.Dispatch(render[0].div_ceil(GROUP), render[1].div_ceil(GROUP), 1);
         crate::barriers::record_state_transitions(l, &[(&output.texture, unordered, read)]);
     }
+    list.keep(&heap);
     list.hold(Box::new(output.clone()));
     Ok(output)
 }
@@ -412,6 +440,10 @@ mod tests {
         assert_eq!(view_format(DXGI_FORMAT_R32_TYPELESS), Some(DXGI_FORMAT_R32_FLOAT));
         assert_eq!(view_format(DXGI_FORMAT_R32_UINT), None);
         assert!(source().contains("65504.0"));
+        assert!(parse_fp16(None) && parse_fp16(Some("1")) && parse_fp16(Some("on")));
+        assert!(!parse_fp16(Some("0")) && !parse_fp16(Some("off")) && !parse_fp16(Some("false")));
+        assert_eq!(hit_output_format(true), DXGI_FORMAT_R16_FLOAT);
+        assert_eq!(hit_output_format(false), DXGI_FORMAT_R32_FLOAT);
         {
             let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
             seen[0] = Some((0xDEAD, 42));
