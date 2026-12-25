@@ -3670,7 +3670,8 @@ fn host_texture(
     }
     let host = crate::host::host()?;
     let mut d = host_desc(desc);
-    // Opt-in `LARP_UI_HALF=1` (`57-larp-more-better`, `W9C+-4`): halve 4K UI RTs to 1080p.
+    // Opt-in `LARP_UI_HALF=1` (`57-larp-more-better`, `W9C+-4`): halve 4K UI RTs
+    // and 4K `D32_S8X24` UI DSVs (matched in `poolheap::member`) to 1080p.
     let half = title.is_some()
         && crate::ui_half::wanted_now(
             d.width,
@@ -4505,9 +4506,21 @@ fn create_at_address_inner(
                 None,
             );
         } else if let Some(title) = footprint(&desc) {
-            // Match `host_texture`'s `#6604` / `V3-4.3` promoted RT flag so the
-            // pool layout and placed resource agree (`poolheap::same`).
-            let d = clearable_desc(host_desc(&desc));
+            // Match `host_texture`'s `#6604` / `V3-4.3` promoted RT flag and `ui_half`
+            // 4K `D32_S8X24` UI DSV halving so the pool layout and placed resource agree
+            // (`poolheap::same`).
+            let mut d = clearable_desc(host_desc(&desc));
+            if crate::ui_half::wanted_now(
+                d.width,
+                d.height,
+                d.format,
+                d.flags,
+                d.mip_levels,
+                address as usize,
+                crate::hud_layout::active(),
+            ) {
+                (d.width, d.height) = crate::ui_half::HALF;
+            }
             // SAFETY: the description has the host layout (as in
             // `host_texture`).
             let plain = unsafe { std::ptr::from_ref(&d).cast::<windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC>().read() };

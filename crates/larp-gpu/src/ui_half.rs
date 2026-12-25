@@ -99,11 +99,14 @@ pub(crate) fn wanted(
     fits: bool,
     custom_layout: bool,
 ) -> bool {
-    let color_ui = format == FORMAT && flags & 7 == TARGET_UNORDERED;
+    let color_ui = at == 0 && format == FORMAT && flags & 7 == TARGET_UNORDERED;
+    // The title places both 4K UI `D32_S8X24` DSVs at non-zero guest addresses
+    // (one standalone outside the alias pool and one inside `poolheap`);
+    // halving them identically in `poolheap::member` and `host_texture` avoids
+    // `halved=1 plain=1` 2x UI zoom and saves ~48 MiB each (~143 MiB total).
     let depth_ui = matches!(format, FORMAT_R32G8X24_TYPELESS | FORMAT_D32_FLOAT_S8X24_UINT)
         && flags & 7 == DEPTH_STENCIL_ONLY;
-    at == 0
-        && (width, height) == FULL
+    (width, height) == FULL
         && (color_ui || depth_ui)
         && mips == 1
         && shares
@@ -155,13 +158,19 @@ pub(crate) fn halved(texture: &ID3D12Resource) {
     }
     ANY.store(true, Ordering::Release);
     let count = HALVED_TARGETS.fetch_add(1, Ordering::Relaxed) + 1;
-    static SAID: std::sync::Once = std::sync::Once::new();
-    SAID.call_once(|| {
+    if count <= 4 {
+        // SAFETY: live D3D12 resource.
+        let desc = unsafe { texture.GetDesc() };
         tracing::info!(
             halved_targets = count,
+            w = desc.Width,
+            h = desc.Height,
+            fmt = desc.Format.0,
+            flags = desc.Flags.0,
+            mips = desc.MipLevels,
             "interface targets: host copies made 1920x1080 (color + D32_S8X24 DSV) for a card sharing its alias pool and a <= 1080p output (ultra_low_vram auto or LARP_UI_HALF=1; LARP_UI_HALF=0 disables)"
-        )
-    });
+        );
+    }
 }
 
 pub(crate) fn is_halved(texture: &ID3D12Resource) -> bool {
@@ -234,6 +243,14 @@ mod tests {
         assert!(ui(0, true, true, false));
         assert!(wanted(3840, 2160, 19, 2, 1, 0, true, true, false), "4K R32G8X24_TYPELESS UI DSV");
         assert!(wanted(3840, 2160, 20, 2, 1, 0, true, true, false), "4K D32_FLOAT_S8X24_UINT UI DSV");
+        assert!(
+            wanted(3840, 2160, 19, 2, 1, 0x9d9df0000, true, true, false),
+            "standalone placed 4K UI DSV must halve alongside UI color target"
+        );
+        assert!(
+            wanted(3840, 2160, 19, 2, 1, 0x1336150000, true, true, false),
+            "alias-pool 4K UI DSV must halve identically with poolheap::member"
+        );
         assert!(!wanted(3840, 2160, 19, 2, 1, 0, false, true, false));
         assert!(!wanted(3840, 2160, 19, 2, 1, 0, true, false, false));
         assert!(!wanted(3840, 2160, 19, 6, 1, 0, true, true, false), "depth+UAV must not halve");

@@ -7269,6 +7269,11 @@ impl State {
             Some(host.dsv(texture, dd.as_ref()))
         });
         let next_ui_halved = crate::ui_half::rescales_with_depth(ui_half_rt_counts, ui_half_depth);
+        if ui_half_rt_counts[1] + usize::from(ui_half_depth == crate::ui_half::DepthAttachment::Halved) > 0
+            && ui_half_rt_counts[0] + usize::from(ui_half_depth == crate::ui_half::DepthAttachment::Plain) > 0
+        {
+            self.log_ui_half_mismatch_cold();
+        }
         if next_ui_halved != self.ui_halved {
             self.ui_halved = next_ui_halved;
             self.ff_host_set &= !(FF_VIEWPORTS | FF_SCISSORS);
@@ -17333,6 +17338,49 @@ impl State {
             return;
         }
         emit_scissors_halved_cold(list, rects);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn log_ui_half_mismatch_cold(&self) {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            for (slot, record) in self.target_views.iter().enumerate() {
+                if let Some(tex) = crate::resource::host_resource(record.resource) {
+                    // SAFETY: live D3D12 resource.
+                    let d = unsafe { tex.GetDesc() };
+                    tracing::warn!(
+                        slot,
+                        res = format_args!("{:#x}", record.resource as usize),
+                        halved = crate::ui_half::is_halved(tex),
+                        w = d.Width,
+                        h = d.Height,
+                        fmt = d.Format.0,
+                        flags = d.Flags.0,
+                        mips = d.MipLevels,
+                        view_fmt = record.desc().map_or(0, |vd| vd.Format.0),
+                        "interface targets mismatch: RTV"
+                    );
+                }
+            }
+            if let Some(record) = self.depth_view
+                && let Some(tex) = crate::resource::host_resource(record.resource)
+            {
+                // SAFETY: live D3D12 resource.
+                let d = unsafe { tex.GetDesc() };
+                tracing::warn!(
+                    res = format_args!("{:#x}", record.resource as usize),
+                    halved = crate::ui_half::is_halved(tex),
+                    w = d.Width,
+                    h = d.Height,
+                    fmt = d.Format.0,
+                    flags = d.Flags.0,
+                    mips = d.MipLevels,
+                    view_fmt = record.depth_desc().map_or(0, |vd| vd.Format.0),
+                    "interface targets mismatch: DSV"
+                );
+            }
+        });
     }
 
     /// Reads the dimensions (`width | (height << 16)`) of the first live texture
