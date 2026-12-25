@@ -446,9 +446,9 @@ pub fn set_by_menu(var: &'static str) {
 
 /// Whether a `STARTS` row has a change waiting for the next start.
 pub(super) fn pending(s: &State, i: usize) -> bool {
-    STARTS[i].key == "heat_haze"
-        && !fixed(i)
-        && s.heat_haze_wanted.unwrap_or(true) != s.heat_haze_running
+    // `FN2-INP.3`: `heat_haze` is live (zero restart / zero shader-cache invalidation).
+    let _ = (s, i);
+    false
 }
 
 /// A start option set to its value `to` and kept.
@@ -464,6 +464,8 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
         let kept = value == "1";
         let ini_val = if kept { "on" } else { "off" };
         s.heat_haze_wanted = Some(kept);
+        s.heat_haze_running = kept;
+        larp_gpu::ask_heat_haze(kept);
         s.file.set("heat_haze", ini_val, larp_game::settings::Page::Picture);
         s.sync.record("heat_haze", ini_val);
         let saved = if !s.writable {
@@ -474,7 +476,7 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
                 Err(e) => format!("not written to {} ({e})", s.path.display()),
             }
         };
-        println!("settings       menu: heat_haze at the next start -> {ini_val}; {saved}");
+        println!("settings       menu: heat_haze (live) -> {ini_val}; {saved}");
         return;
     }
     match o.store {

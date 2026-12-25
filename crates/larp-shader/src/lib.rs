@@ -124,6 +124,7 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/lower/keep_old.rs"),
         include_str!("emit/lower/reflection_color.rs"),
         include_str!("emit/lower/reflections.rs"),
+        include_str!("emit/lower/tables.rs"),
         include_str!("emit/made.rs"),
         include_str!("emit/mesh_bounds.rs"),
         include_str!("emit/mesh_link.rs"),

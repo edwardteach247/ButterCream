@@ -12,14 +12,81 @@
 //!   shrinking `VS_MAX_UD`/`PS_MAX_UD` in `pipeline/host.rs` to `20 + 20` drops fixed overhead to
 //!   `50` DWORDs, giving `abi::plan` [`GLOBAL_GFX_FREE_WITH_DENSE_DWORDS`] = `14` DWORDs!
 //!
-//! This module is pure (candidates in, [`Plan`] out, nothing of the program read) and is kept
-//! decoupled from `lower.rs` until `pipeline/host.rs` coordinates the reclaimed `GlobalGfx` budget.
-
-#![allow(dead_code)]
+//! This module is pure (candidates in, [`Plan`] out, nothing of the program read) and feeds
+//! [`super::tables`] (unified `TableRegisters` + `target_ir::MidIrOp` seam) and [`stage0_stats`].
 
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::ir::Block;
+use crate::native::HwStage;
+
+/// Stage 0 activation counters for [`plan_for_stage`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AbiStage0Stats {
+    pub plans_built: u64,
+    pub promoted_cbvs: u64,
+    pub promoted_srvs: u64,
+    pub bundled_views: u64,
+}
+
+static ABI_PLANS_BUILT: AtomicU64 = AtomicU64::new(0);
+static ABI_PROMOTED_CBVS: AtomicU64 = AtomicU64::new(0);
+static ABI_PROMOTED_SRVS: AtomicU64 = AtomicU64::new(0);
+static ABI_BUNDLED_VIEWS: AtomicU64 = AtomicU64::new(0);
+
+/// Snapshot of Stage 0 counters recorded by [`plan_for_stage`].
+pub fn stage0_stats() -> AbiStage0Stats {
+    AbiStage0Stats {
+        plans_built: ABI_PLANS_BUILT.load(Ordering::Relaxed),
+        promoted_cbvs: ABI_PROMOTED_CBVS.load(Ordering::Relaxed),
+        promoted_srvs: ABI_PROMOTED_SRVS.load(Ordering::Relaxed),
+        bundled_views: ABI_BUNDLED_VIEWS.load(Ordering::Relaxed),
+    }
+}
+
+/// Free promoted-binding DWORD budget for `stage` under ButterCream's root signatures.
+/// - Graphics (base): [`GLOBAL_GFX_FREE_DWORDS`] = `6` (`3 × 2` direct slots).
+/// - Graphics (`dense`): [`GLOBAL_GFX_FREE_WITH_DENSE_DWORDS`] = `14` (`7 × 2` direct slots).
+/// - Compute: `12` (`6 × 2` `GlobalCompute` direct slots).
+pub(crate) const fn stage_free_dwords(stage: HwStage, dense: bool) -> u32 {
+    if matches!(stage, HwStage::Cs) {
+        12
+    } else if dense {
+        GLOBAL_GFX_FREE_WITH_DENSE_DWORDS
+    } else {
+        GLOBAL_GFX_FREE_DWORDS
+    }
+}
+
+/// Plans promoted bindings for `stage` under the active root-signature DWORD budget
+/// and records Stage 0 telemetry counters ([`stage0_stats`]).
+pub(crate) fn plan_for_stage(
+    stage: HwStage,
+    candidates: &[Candidate],
+    dense: bool,
+    bundle: Bundle,
+    raw_views: usize,
+    raw_tables: bool,
+    uavs: usize,
+) -> Plan {
+    let p = plan(
+        candidates,
+        Limits {
+            budget: stage_free_dwords(stage, dense),
+            bundle,
+            raw_views,
+            raw_tables,
+            allow_bundle_raw: matches!(stage, HwStage::Ps | HwStage::Cs),
+            uavs,
+        },
+    );
+    ABI_PLANS_BUILT.fetch_add(1, Ordering::Relaxed);
+    ABI_PROMOTED_CBVS.fetch_add(p.cbvs.len() as u64, Ordering::Relaxed);
+    ABI_PROMOTED_SRVS.fetch_add((p.root_srvs.len() + p.raw_tables.len()) as u64, Ordering::Relaxed);
+    ABI_BUNDLED_VIEWS.fetch_add(p.bundled.len() as u64, Ordering::Relaxed);
+    p
+}
 
 /// Exact D3D12 root-signature DWORD limit.
 pub(crate) const GLOBAL_GFX_TOTAL_DWORDS: u32 = 64;
@@ -842,5 +909,50 @@ mod tests {
         assert_eq!(use_weight(0), 1);
         assert_eq!(use_weight(2), LOOP_BOOST * LOOP_BOOST);
         assert_eq!(use_weight(9), use_weight(LOOP_LEVELS));
+    }
+
+    #[test]
+    fn plan_for_stage_respects_budget_and_records_stage0_stats() {
+        assert_eq!(stage_free_dwords(HwStage::Ps, false), GLOBAL_GFX_FREE_DWORDS);
+        assert_eq!(
+            stage_free_dwords(HwStage::Ps, true),
+            GLOBAL_GFX_FREE_WITH_DENSE_DWORDS
+        );
+        assert_eq!(stage_free_dwords(HwStage::Ms, false), 6);
+        assert_eq!(stage_free_dwords(HwStage::Ms, true), 14);
+        assert_eq!(stage_free_dwords(HwStage::Cs, false), 12);
+
+        let before = stage0_stats();
+        let c = [
+            cand((0, 0), Kind::Cbv, 64),
+            cand((0, 1), Kind::ConstRaw { max_bytes: 256 }, 40),
+            cand((0, 2), Kind::Raw, 30),
+            view(3, 25),
+            view(4, 24),
+            view(5, 23),
+        ];
+        let p_base = plan_for_stage(HwStage::Ps, &c, false, Bundle::Overflow, RAW_VIEWS, true, 0);
+        assert!(p_base.dwords() <= GLOBAL_GFX_FREE_DWORDS);
+        let p_dense = plan_for_stage(HwStage::Ps, &c, true, Bundle::Overflow, RAW_VIEWS, true, 0);
+        assert!(p_dense.dwords() <= GLOBAL_GFX_FREE_WITH_DENSE_DWORDS);
+        assert!(p_dense.dwords() >= p_base.dwords());
+        let after = stage0_stats();
+        assert_eq!(after.plans_built, before.plans_built + 2);
+        assert_eq!(
+            after.promoted_cbvs,
+            before.promoted_cbvs + (p_base.cbvs.len() + p_dense.cbvs.len()) as u64
+        );
+        assert_eq!(
+            after.promoted_srvs,
+            before.promoted_srvs
+                + (p_base.root_srvs.len()
+                    + p_base.raw_tables.len()
+                    + p_dense.root_srvs.len()
+                    + p_dense.raw_tables.len()) as u64
+        );
+        assert_eq!(
+            after.bundled_views,
+            before.bundled_views + (p_base.bundled.len() + p_dense.bundled.len()) as u64
+        );
     }
 }
