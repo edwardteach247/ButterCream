@@ -129,6 +129,39 @@ pub fn dump_stacks() {
     eprint!("{out}");
 }
 
+/// `STATUS_PENDING` / `STILL_ACTIVE`: `THREAD_BASIC_INFORMATION.ExitStatus`
+/// for a thread that has not exited.
+const STILL_ACTIVE: i32 = 0x103;
+
+/// Reads `(stack_high, stack_low)` from a thread's `NT_TIB` (`teb + 8` and
+/// `teb + 0x10`) via `ReadProcessMemory` so a concurrently exiting thread
+/// whose TEB was unmapped fails cleanly instead of faulting.
+/// Zero heap allocation and zero raw dereference of `teb`.
+fn read_teb_stack_bounds(teb: *const usize) -> Option<(usize, usize)> {
+    if teb.is_null() {
+        return None;
+    }
+    let addr = (teb as usize).checked_add(size_of::<usize>())?;
+    let mut bounds = [0usize; 2];
+    let mut read = 0usize;
+    // SAFETY: kernel-guarded read into stack-allocated `bounds`; zero heap
+    // allocation and zero raw dereference of `teb`.
+    let ok = unsafe {
+        ReadProcessMemory(
+            GetCurrentProcess(),
+            addr as *const c_void,
+            bounds.as_mut_ptr().cast(),
+            size_of::<[usize; 2]>(),
+            &mut read,
+        )
+    };
+    if ok == 0 || read != size_of::<[usize; 2]>() {
+        return None;
+    }
+    let [high, low] = bounds;
+    (low < high).then_some((high, low))
+}
+
 /// The thread's frames and its current and base scheduling priority (0-31).
 fn frames_of(thread: HANDLE) -> (Vec<u64>, (i32, i32)) {
     let mut frames = Vec::with_capacity(MAX_FRAMES);
@@ -153,20 +186,17 @@ fn frames_of(thread: HANDLE) -> (Vec<u64>, (i32, i32)) {
             std::ptr::null_mut(),
         )
     };
-    if status != 0 || info.teb.is_null() {
+    if status != 0 || info.exit_status != STILL_ACTIVE || info.teb.is_null() {
         return (frames, (0, 0));
     }
-    // SAFETY: the TEB of a live thread of this process: its NT_TIB holds
-    // the stack base at +8 and the stack limit at +0x10.
-    let (high, low) = unsafe { (info.teb.add(1).read(), info.teb.add(2).read()) };
     // SAFETY: zeroed is a valid CONTEXT.
     let mut context = Aligned(unsafe { std::mem::zeroed() });
     context.0.ContextFlags = CONTEXT_FULL_AMD64;
-    // The stack is copied while the thread is suspended and unwound after
-    // the resume, in the copy (`unwind_copy`): unwinding the live stack can
-    // read pages the thread never committed and fault. The read goes through
-    // the kernel, which fails where memory is missing instead of faulting;
-    // the buffer was made before the suspend.
+    // The TEB stack bounds and stack bytes are read while the thread is
+    // suspended via `ReadProcessMemory` and unwound after resume in the copy
+    // (`unwind_copy`): raw TEB dereferences raced concurrent thread exit/unmap
+    // and unwinding the live stack can read uncommitted pages. The buffer was
+    // made before the suspend.
     COPY.with(|copy| {
         let mut copy = copy.borrow_mut();
         let mut got = None;
@@ -177,7 +207,9 @@ fn frames_of(thread: HANDLE) -> (Vec<u64>, (i32, i32)) {
             if SuspendThread(thread) == u32::MAX {
                 return;
             }
-            if GetThreadContext(thread, &mut context.0) != 0 {
+            if let Some((high, low)) = read_teb_stack_bounds(info.teb)
+                && GetThreadContext(thread, &mut context.0) != 0
+            {
                 let rsp = context.0.Rsp as usize;
                 let want = high.saturating_sub(rsp).min(COPY_BYTES);
                 let mut read = 0usize;
@@ -190,11 +222,17 @@ fn frames_of(thread: HANDLE) -> (Vec<u64>, (i32, i32)) {
                         want,
                         &mut read,
                     ) != 0;
-                got = Some(if ok { want } else { read });
+                let copied = if ok { want } else { read.min(want) };
+                if copied > 0 {
+                    got = Some(copied);
+                }
             }
             ResumeThread(thread);
         }
-        if let Some(len) = got {
+        if let Some(len) = got
+            && len > 0
+            && len <= copy.len()
+        {
             copy[len..].fill(0);
             unwind_copy(context.0, &copy, len, &mut frames);
         }
@@ -228,5 +266,26 @@ fn name_of(thread: HANDLE) -> String {
         let text = String::from_utf16_lossy(std::slice::from_raw_parts(name, len));
         LocalFree(name.cast::<c_void>());
         text
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_teb_stack_bounds_handles_invalid_and_valid_addresses() {
+        assert_eq!(read_teb_stack_bounds(std::ptr::null()), None);
+        assert_eq!(read_teb_stack_bounds(0x1000 as *const usize), None);
+        assert_eq!(read_teb_stack_bounds(usize::MAX as *const usize), None);
+
+        let valid_teb = [0usize, 0x2000usize, 0x1000usize];
+        assert_eq!(read_teb_stack_bounds(valid_teb.as_ptr()), Some((0x2000, 0x1000)));
+
+        let inverted_teb = [0usize, 0x1000usize, 0x2000usize];
+        assert_eq!(read_teb_stack_bounds(inverted_teb.as_ptr()), None);
+
+        let empty_teb = [0usize, 0x1000usize, 0x1000usize];
+        assert_eq!(read_teb_stack_bounds(empty_teb.as_ptr()), None);
     }
 }

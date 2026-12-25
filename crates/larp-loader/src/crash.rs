@@ -1448,11 +1448,18 @@ fn register(context: &CONTEXT, n: u8) -> u64 {
 /// Registers that point into the copied range are moved into the copy; a
 /// frame register that points elsewhere ends the walk.
 pub(crate) fn unwind_copy(context: CONTEXT, copy: &[u8], len: usize, frames: &mut Vec<u64>) {
+    if len == 0 || len > copy.len() {
+        return;
+    }
     let mut aligned = Aligned16(context);
     let context = &mut aligned.0;
-    frames.push(context.Rip);
     let (real_lo, buf_lo) = (context.Rsp as usize, copy.as_ptr() as usize);
-    let (real_hi, buf_hi) = (real_lo + len, buf_lo + len);
+    let (Some(real_hi), Some(buf_hi)) = (real_lo.checked_add(len), buf_lo.checked_add(len)) else {
+        return;
+    };
+    if frames.len() < MAX_FRAMES {
+        frames.push(context.Rip);
+    }
     let moved = |x: u64| -> u64 {
         let x = x as usize;
         (if x >= real_lo && x < real_hi { x - real_lo + buf_lo } else { x }) as u64
@@ -1469,22 +1476,46 @@ pub(crate) fn unwind_copy(context: CONTEXT, copy: &[u8], len: usize, frames: &mu
     move_all(context);
     while frames.len() < MAX_FRAMES {
         let rsp = context.Rsp as usize;
-        if rsp < buf_lo || rsp + 8 > buf_hi {
+        let Some(rsp_end) = rsp.checked_add(8) else {
+            break;
+        };
+        if rsp < buf_lo || rsp_end > buf_hi {
             break;
         }
         let mut image = 0;
         // SAFETY: looks up the function table entry covering `Rip`, if any.
         let entry = unsafe { RtlLookupFunctionEntry(context.Rip, &mut image, null_mut()) };
         if entry.is_null() {
-            // SAFETY: `rsp` is inside the copy.
+            // SAFETY: `rsp..rsp + 8` is inside `copy[..len]`.
             context.Rip = unsafe { (rsp as *const u64).read_unaligned() };
-            context.Rsp += 8;
+            context.Rsp = rsp_end as u64;
         } else {
-            // SAFETY: as in `unwind_into`.
-            let frame_register = unsafe {
-                let info = image as usize + (*entry).Anonymous.UnwindInfoAddress as usize;
-                (info as *const u8).add(3).read() & 0x0F
+            use windows_sys::Win32::System::Diagnostics::Debug::IMAGE_RUNTIME_FUNCTION_ENTRY;
+            // Guard against concurrent DLL unload between `RtlLookupFunctionEntry`
+            // and reading the entry / unwind header byte (`ReadProcessMemory`).
+            // SAFETY: zeroed is a valid POD `IMAGE_RUNTIME_FUNCTION_ENTRY`.
+            let mut rt_entry: IMAGE_RUNTIME_FUNCTION_ENTRY = unsafe { std::mem::zeroed() };
+            // SAFETY: `rt_entry` is exclusively owned local stack storage.
+            let entry_bytes = unsafe {
+                std::slice::from_raw_parts_mut(
+                    (&raw mut rt_entry).cast::<u8>(),
+                    size_of::<IMAGE_RUNTIME_FUNCTION_ENTRY>(),
+                )
             };
+            if !diagnostic_read(entry as usize, entry_bytes) {
+                break;
+            }
+            // SAFETY: `rt_entry` is a copied local `IMAGE_RUNTIME_FUNCTION_ENTRY`.
+            let unwind_rva = unsafe { rt_entry.Anonymous.UnwindInfoAddress as usize };
+            let Some(byte3) = (image as usize)
+                .checked_add(unwind_rva)
+                .and_then(|info| info.checked_add(3))
+                .and_then(diagnostic_bytes::<1>)
+                .map(|b| b[0])
+            else {
+                break;
+            };
+            let frame_register = byte3 & 0x0F;
             if frame_register != 0 {
                 let register = match frame_register {
                     1 => &mut context.Rcx,
@@ -2307,6 +2338,31 @@ mod w11_crash_tests {
             assert_eq!(lower.matches("larp: unhandled exception 0xc0000374 at ").count(), 1, "{report}");
             assert!(!lower.contains("0xc0000005"), "{report}");
         }
+    }
+
+    #[test]
+    fn unwind_copy_guards_empty_overflow_and_zeroed_buffer() {
+        let copy = [0u8; 64];
+        let mut frames = Vec::new();
+        // SAFETY: zeroed `CONTEXT` is valid for unit testing early guards.
+        let mut ctx: CONTEXT = unsafe { std::mem::zeroed() };
+        ctx.Rip = 0x1234;
+        ctx.Rsp = 0x1000;
+
+        unwind_copy(ctx, &copy, 0, &mut frames);
+        assert!(frames.is_empty());
+
+        unwind_copy(ctx, &copy, copy.len() + 1, &mut frames);
+        assert!(frames.is_empty());
+
+        ctx.Rsp = u64::MAX - 4;
+        unwind_copy(ctx, &copy, 16, &mut frames);
+        assert!(frames.is_empty());
+
+        ctx.Rip = 0;
+        ctx.Rsp = 0x1000;
+        unwind_copy(ctx, &copy, copy.len(), &mut frames);
+        assert_eq!(frames, [0]);
     }
 
     #[test]
