@@ -49,7 +49,7 @@ pub const PRESET_B: u32 = 2;
 pub const PRECISION_FP8: u32 = 1;
 /// Non-fatal NGX out-of-GPU-memory error code (`0xBAD0_000D`).
 pub const NGX_RESULT_FAIL_OUT_OF_GPU_MEMORY: u32 = crate::dlss::NVSDK_NGX_RESULT_FAIL_OUT_OF_GPU_MEMORY;
-/// Output texture state after [`record_world_plane0`] completes on the list.
+/// Output texture state after [`record_world_plane0_with_guides`] completes on the list.
 pub(crate) const WORLD_OUT_AFTER: D3D12_RESOURCE_STATES =
     D3D12_RESOURCE_STATES(D3D12_RESOURCE_STATE_COPY_SOURCE.0 | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0);
 
@@ -1879,29 +1879,6 @@ fn supported_output_format(format: DXGI_FORMAT) -> bool {
     matches!(
         format,
         DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R10G10B10A2_UNORM | DXGI_FORMAT_R16G16B16A16_FLOAT
-    )
-}
-
-/// Evaluates official signed NGX Feature 18 (`DLSS 5 Neural Rendering`) on active
-/// World Plane 0 (`scene_tex` in `LAYOUT_SHADER_RESOURCE`), returning our owned
-/// blended output texture in [`WORLD_OUT_AFTER`] state (`None` on any gate miss,
-/// unsupported format, or non-fatal `0xBAD0_000D` OOM fallback).
-pub(crate) fn record_world_plane0(
-    device: &ID3D12Device,
-    list: &ID3D12GraphicsCommandList,
-    scene_tex: &ID3D12Resource,
-    size: [u32; 2],
-    format: DXGI_FORMAT,
-    is_world_plane_0: bool,
-) -> Option<ID3D12Resource> {
-    record_world_plane0_with_guides(
-        device,
-        list,
-        scene_tex,
-        size,
-        format,
-        is_world_plane_0,
-        GuideInputs::default(),
     )
 }
 
