@@ -439,6 +439,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_PANEL_SCALE",
     "LARP_PANEL_COLOR",
     "LARP_OVERLAY_THEME",
+    "LARP_NO_ADVISOR",
     "LARP_PANEL_SMALL_DETAIL",
     "LARP_LAUNCHER_SYNC",
     "LARP_RR",
@@ -2366,5 +2367,86 @@ mod tests {
         assert!(decode(&linked, &identity(Some("0"))).is_none());
         let unlinked = encode(&identity(Some("0")), recs);
         assert!(decode(&unlinked, &identity(None)).is_none());
+    }
+
+    #[test]
+    fn settings_schema_cache_flags_match_manifest() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .expect("crates/larp-gpu must live under workspace root");
+        let path = root.join("crates/larp-game/src/settings.rs");
+        let src = std::fs::read_to_string(&path).expect("read larp-game/src/settings.rs");
+        let start = src
+            .find("pub const SETTINGS_SCHEMA: &[SettingDef] = &[")
+            .expect("SETTINGS_SCHEMA declaration");
+        let rest = &src[start..];
+        let end = rest.find("\n];").expect("SETTINGS_SCHEMA closing bracket");
+        let body = &rest[..end];
+
+        let mut seen_keys = std::collections::HashSet::new();
+        let mut count = 0usize;
+        let mut cache_affecting = Vec::new();
+
+        for line in body.lines() {
+            let trimmed = line.trim();
+            if !trimmed.starts_with("SettingDef {") {
+                continue;
+            }
+            let field = |name: &str| -> String {
+                let needle = format!("{name}: \"");
+                let i = trimmed
+                    .find(&needle)
+                    .unwrap_or_else(|| panic!("missing {name} in: {trimmed}"))
+                    + needle.len();
+                let j = trimmed[i..]
+                    .find('"')
+                    .unwrap_or_else(|| panic!("unterminated {name} in: {trimmed}"));
+                trimmed[i..i + j].to_owned()
+            };
+            let key = field("key");
+            let env = field("env");
+            let affects = if trimmed.contains("affects_shader_cache: true") {
+                true
+            } else if trimmed.contains("affects_shader_cache: false") {
+                false
+            } else {
+                panic!("missing affects_shader_cache bool in: {trimmed}");
+            };
+            assert!(
+                seen_keys.insert(key.clone()),
+                "duplicate key in SETTINGS_SCHEMA: {key}"
+            );
+            count += 1;
+            if affects {
+                cache_affecting.push(key.clone());
+            }
+            if !env.is_empty() {
+                assert_eq!(
+                    affects,
+                    affects_blobs(OsStr::new(&env)),
+                    "manifest drift for {key} ({env}): schema affects_shader_cache={affects} vs manifest affects_blobs={}",
+                    affects_blobs(OsStr::new(&env))
+                );
+            }
+        }
+
+        assert!(count >= 197, "expected >= 197 SETTINGS_SCHEMA entries, found {count}");
+        assert_eq!(
+            cache_affecting,
+            vec!["distant_rt_shadows".to_owned(), "heat_haze".to_owned()]
+        );
+        for drifted in [
+            "panel_advanced_info",
+            "upscaler_sharpener",
+            "raw_reflections",
+            "texture_sharpness",
+            "color_filter",
+            "phone_touch",
+            "advisor",
+        ] {
+            assert!(seen_keys.contains(drifted), "missing key in SETTINGS_SCHEMA: {drifted}");
+        }
+        assert!(!affects_blobs(OsStr::new("LARP_NO_ADVISOR")));
     }
 }
