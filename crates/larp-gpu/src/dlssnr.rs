@@ -1515,7 +1515,9 @@ fn create_uav_texture(
     unsafe {
         device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut out)?;
     }
-    out.ok_or_else(windows::core::Error::empty)
+    let res = out.ok_or_else(windows::core::Error::empty)?;
+    crate::hostmem::committed(crate::hostmem::Pool::Sharpen, &heap, &res);
+    Ok(res)
 }
 
 fn supported_output_format(format: DXGI_FORMAT) -> bool {
