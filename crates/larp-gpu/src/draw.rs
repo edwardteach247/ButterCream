@@ -12351,15 +12351,8 @@ impl State {
                                 *dst = val;
                             }
                         }
-                        // SAFETY: open compute root signature matching `stage.user_data`.
-                        unsafe {
-                            list.list.SetComputeRoot32BitConstants(
-                                param,
-                                vals.len() as u32,
-                                vals.as_ptr().cast(),
-                                0,
-                            );
-                        }
+                        crate::host::cmd_sink::ListRecorder::new(list)
+                            .set_compute_root_32bit_constants(param, &vals, 0);
                     }
                     for &(slot, param) in &stage.root_cbvs {
                         let gpu = if larp_shader::emit::is_direct_constant_slot(slot) {
@@ -12381,22 +12374,20 @@ impl State {
                         let Some(gpu) = gpu else {
                             return false;
                         };
-                        // SAFETY: open list; 256 B-aligned live CBV or global zero buffer.
-                        unsafe { list.list.SetComputeRootConstantBufferView(param, gpu) };
+                        crate::host::cmd_sink::ListRecorder::new(list)
+                            .set_compute_root_cbv(param, gpu);
                     }
                     if let Some(param) = stage.tables_param
                         && let Some((arg, handle)) = list_view
                     {
-                        // SAFETY: open list; live heap table or raw SRV address.
-                        unsafe {
-                            match arg {
-                                Arg::Table => list.list.SetComputeRootDescriptorTable(
-                                    param,
-                                    D3D12_GPU_DESCRIPTOR_HANDLE { ptr: handle },
-                                ),
-                                Arg::Srv => list.list.SetComputeRootShaderResourceView(param, handle),
-                                _ => {}
-                            }
+                        let rec = crate::host::cmd_sink::ListRecorder::new(list);
+                        match arg {
+                            Arg::Table => rec.set_compute_root_descriptor_table(
+                                param,
+                                D3D12_GPU_DESCRIPTOR_HANDLE { ptr: handle },
+                            ),
+                            Arg::Srv => rec.set_compute_root_srv(param, handle),
+                            _ => {}
                         }
                     }
                     if let Some(param) = stage.strides_param {
@@ -12406,8 +12397,8 @@ impl State {
                         else {
                             return false;
                         };
-                        // SAFETY: live heap strides table or zero buffer.
-                        unsafe { list.list.SetComputeRootShaderResourceView(param, gpu) };
+                        crate::host::cmd_sink::ListRecorder::new(list)
+                            .set_compute_root_srv(param, gpu);
                     }
                     if let Some(param) = stage.shifts_param {
                         let Some(gpu) = self
@@ -12416,8 +12407,8 @@ impl State {
                         else {
                             return false;
                         };
-                        // SAFETY: live heap shifts table or zero buffer.
-                        unsafe { list.list.SetComputeRootShaderResourceView(param, gpu) };
+                        crate::host::cmd_sink::ListRecorder::new(list)
+                            .set_compute_root_srv(param, gpu);
                     }
                     for &(slot, param) in &stage.root_srvs {
                         let gpu = if larp_shader::emit::is_direct_constant_slot(slot) {
@@ -12437,14 +12428,14 @@ impl State {
                         let Some(gpu) = gpu else {
                             return false;
                         };
-                        // SAFETY: live SRV or global zero buffer.
-                        unsafe { list.list.SetComputeRootShaderResourceView(param, gpu) };
+                        crate::host::cmd_sink::ListRecorder::new(list)
+                            .set_compute_root_srv(param, gpu);
                     }
                     for &(slot, param) in &stage.root_uavs {
                         if slot == larp_shader::emit::SLOT_FAULTS {
                             if let Some(ref m) = memory {
-                                // SAFETY: live process-lifetime faults buffer.
-                                unsafe { list.list.SetComputeRootUnorderedAccessView(param, m.faults) };
+                                crate::host::cmd_sink::ListRecorder::new(list)
+                                    .set_compute_root_uav(param, m.faults);
                             }
                             continue;
                         }
@@ -19524,9 +19515,6 @@ impl State {
             tracing::info!(program = %stage.shader.hash, ?size, depth = layout.depth, stencil = ?stencil.map(|_| 464),
                 uav = ?offset, run_cache, run_clamp, "RT off gloss resolved views");
         });
-        list.materialize_pod_prefix(
-            crate::host::frame_compiler::PodFallbackReason::Other,
-        );
         let ran = gloss::record(list, size, depth, stencil, target, run_clamp);
         ran.then_some(())
     }
@@ -19574,9 +19562,6 @@ impl State {
         else {
             return false;
         };
-        list.materialize_pod_prefix(
-            crate::host::frame_compiler::PodFallbackReason::Other,
-        );
         let ran = crate::ambient::zero_distances(list, handle, [d.Width as u32, d.Height], share);
         ran
     }
@@ -19845,9 +19830,6 @@ impl State {
             once!("light records: not raised, no view");
             return false;
         };
-        list.materialize_pod_prefix(
-            crate::host::frame_compiler::PodFallbackReason::Other,
-        );
         let ran = crate::ambient::after_light_records(list, &view, filled);
         ran
     }
@@ -20130,9 +20112,6 @@ impl State {
                 && of.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
                 && of.Format.0 == 26;
             if eligible {
-                list.materialize_pod_prefix(
-                    crate::host::frame_compiler::PodFallbackReason::Other,
-                );
                 crate::ambient::without_depth(list, image, [of.Width as u32, of.Height])
             } else {
                 false
@@ -20184,9 +20163,6 @@ impl State {
         });
         let stencil = stencil_resolved.map(|(h, _)| h);
         let stencil_at = stencil_resolved.map(|(_, at)| at);
-        list.materialize_pod_prefix(
-            crate::host::frame_compiler::PodFallbackReason::Other,
-        );
         let ran = crate::ambient::after(list, role, &Views {
             image,
             depth,

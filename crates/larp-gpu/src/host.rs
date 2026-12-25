@@ -31194,11 +31194,11 @@ impl HostList {
                 && self.has_unrecorded_barriers()
             {
                 if cmd_sink::pod_only_active(self.id()) {
-                    self.materialize_pod_prefix(frame_compiler::PodFallbackReason::Other);
+                    self.materialize_pod_prefix(frame_compiler::PodFallbackReason::TexBarrier);
                 } else {
                     frame_compiler::mark_pod_fallback_reason(
                         self.id(),
-                        frame_compiler::PodFallbackReason::Other,
+                        frame_compiler::PodFallbackReason::TexBarrier,
                     );
                 }
             }

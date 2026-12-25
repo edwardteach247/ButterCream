@@ -6936,6 +6936,138 @@ mod tests {
     }
 
     #[test]
+    fn fn2_6_ambient_gloss_mesh_expand_and_corner_replay_without_fb_other() {
+        let _stats_guard = TEST_POD_STATS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let before = frame_compiler_stats();
+
+        #[derive(Default)]
+        struct Sink {
+            events: Vec<String>,
+        }
+        impl ReplaySink for Sink {
+            fn begin_batch(&mut self, _: &CompiledBatch) {}
+            fn set_pso(&mut self, k: u64) { self.events.push(format!("pso:{k}")); }
+            fn set_gfx_root_signature(&mut self, k: u64) { self.events.push(format!("groot:{k}")); }
+            fn set_cmp_root_signature(&mut self, k: u64) { self.events.push(format!("croot:{k}")); }
+            fn set_descriptor_heaps(&mut self, _: u64, _: u64) {}
+            fn set_topology(&mut self, t: u32) { self.events.push(format!("topo:{t}")); }
+            fn set_render_targets(&mut self, _: &[u64], _: u64) {}
+            fn set_vertex_buffers(&mut self, _: u16, _: &[VertexBufferViewPod]) {}
+            fn set_index_buffer(&mut self, _: IndexBufferViewPod) {}
+            fn set_viewports(&mut self, _: &[ViewportPod]) {}
+            fn set_scissors(&mut self, _: &[ScissorPod]) {}
+            fn bind_table(&mut self, op: BindTableOp) {
+                self.events.push(format!("bind:{}:{}:{}", op.heap_kind, op.root_param, op.gpu_handle));
+            }
+            fn set_root_const(&mut self, rp: u16, off: u16, w: &[u32]) {
+                self.events.push(format!("rc:{rp}:{off}:{}", w.len()));
+            }
+            fn set_root_const_staged(&mut self, rp: u16, off: u16, stage: u32, w: &[u32]) {
+                self.events.push(format!("rcs:{stage}:{rp}:{off}:{}", w.len()));
+            }
+            fn draw(&mut self, op: DrawOp, _: u8) {
+                self.events.push(format!("draw:{}:{}:{}", op.vertex_or_index_count, op.instance_count, op.flags));
+            }
+            fn dispatch(&mut self, op: DispatchOp, _: u8) {
+                self.events.push(format!("dispatch:{}:{}:{}", op.groups_x, op.groups_y, op.groups_z));
+            }
+            fn copy(&mut self, _: CopyOp, _: u8) {}
+            fn copy_with_payload(&mut self, op: CopyOp, _: u8, payload: &[u8]) {
+                self.events.push(format!("copy:{}:{}:{}:{}", op.kind, op.dst_addr, op.len_bytes, payload.len()));
+            }
+            fn barrier(&mut self, count: u32, _elem: u32, scope: u32, _: &[u8]) {
+                self.events.push(format!("barrier:{scope}:{count}"));
+            }
+            fn marker(&mut self, _: MarkerOp, _: &str) {}
+            fn end_batch(&mut self, _: &CompiledBatch) {}
+        }
+
+        // Emulate: ambient/gloss compute pass -> mesh_expand direct -> mesh_expand indirect -> mesh_corner draw.
+        let mut s = PodStream::new(8192, 0, 0, 0x6F01);
+        {
+            let mut w = PodStreamWriter::new(&mut s);
+            // ambient / gloss compute pass sequence
+            write_state_bind(&mut w, StateBindOp::ComputeRootSignature(10));
+            w.write_root_const(0, 0, ROOT_STAGE_CMP, 0, 0, &[1280, 720, 1, 1]);
+            w.write_bind_table(
+                BindTableOp { gpu_handle: 0x1000, root_param: 1, heap_kind: BIND_CMP_TABLE, word_count: 0, stage_mask: 0, flags: 0 },
+                0,
+                &[],
+            );
+            w.write_bind_table(
+                BindTableOp { gpu_handle: 0x2000, root_param: 4, heap_kind: BIND_CMP_UAV, word_count: 0, stage_mask: 0, flags: 0 },
+                0,
+                &[],
+            );
+            write_state_bind(&mut w, StateBindOp::Pso(20));
+            w.write_dispatch(DispatchOp { pso_id: 0, groups_x: 20, groups_y: 12, groups_z: 1, pass_id: 0, flags: 0 }, 0, &[]);
+            write_barrier_raw(&mut w, 1, 16, pod_replay::BARRIER_SCOPE_GLOBAL, &[0u8; 16]);
+            // mesh_expand direct CS -> global barrier -> pull-VS draw
+            write_state_bind(&mut w, StateBindOp::ComputeRootSignature(11));
+            write_state_bind(&mut w, StateBindOp::Pso(21));
+            w.write_dispatch(DispatchOp { pso_id: 0, groups_x: 8, groups_y: 1, groups_z: 1, pass_id: 0, flags: 0 }, 0, &[]);
+            write_barrier_raw(&mut w, 1, 16, pod_replay::BARRIER_SCOPE_GLOBAL, &[0u8; 16]);
+            write_state_bind(&mut w, StateBindOp::GraphicsRootSignature(12));
+            write_state_bind(&mut w, StateBindOp::Pso(22));
+            w.write_bind_table(
+                BindTableOp { gpu_handle: 0x3000, root_param: 0, heap_kind: BIND_GFX_SRV, word_count: 0, stage_mask: 0, flags: 0 },
+                0,
+                &[],
+            );
+            write_state_bind(&mut w, StateBindOp::Topology(4));
+            w.write_draw(DrawOp { pso_id: 0, vertex_or_index_count: 192, instance_count: 8, first_vertex_or_index: 0, base_vertex: 0, first_instance: 0, pass_id: 0, flags: 0 }, 0, &[]);
+            // mesh_expand indirect dispatch/draw
+            let ei = ExecuteIndirectPod { sig_idx: 3, arg_offset: 0, count_offset: 0 };
+            w.write_copy(
+                CopyOp { src_addr: POD_HANDLE_NONE, dst_addr: 5, len_bytes: 1, kind: COPY_KIND_EXECUTE_INDIRECT, flags: 0 },
+                OPCODE_FLAG_HAS_PAYLOAD,
+                pod_slice_bytes(std::slice::from_ref(&ei)),
+            );
+            // mesh_corner DrawInstanced
+            w.write_draw(DrawOp { pso_id: 0, vertex_or_index_count: 384, instance_count: 4, first_vertex_or_index: 0, base_vertex: 0, first_instance: 0, pass_id: 0, flags: 0 }, 0, &[]);
+        }
+
+        let mut sink = Sink::default();
+        compile_and_replay_streams_remapped(
+            &[s],
+            FrameCompilerConfig {
+                target_min_batches: 1,
+                target_max_batches: 1,
+                min_ops_for_split: u32::MAX,
+                min_weight_for_split: u64::MAX,
+                max_weight_per_batch: 0,
+            },
+            &IdentityRemapper,
+            &mut sink,
+        );
+        assert_eq!(
+            sink.events,
+            vec![
+                "croot:10".to_string(),
+                format!("rcs:{ROOT_STAGE_CMP}:0:0:4"),
+                format!("bind:{BIND_CMP_TABLE}:1:4096"),
+                format!("bind:{BIND_CMP_UAV}:4:8192"),
+                "pso:20".to_string(),
+                "dispatch:20:12:1".to_string(),
+                format!("barrier:{}:1", pod_replay::BARRIER_SCOPE_GLOBAL),
+                "croot:11".to_string(),
+                "pso:21".to_string(),
+                "dispatch:8:1:1".to_string(),
+                format!("barrier:{}:1", pod_replay::BARRIER_SCOPE_GLOBAL),
+                "groot:12".to_string(),
+                "pso:22".to_string(),
+                format!("bind:{BIND_GFX_SRV}:0:12288"),
+                "topo:4".to_string(),
+                "draw:192:8:0".to_string(),
+                format!("copy:{COPY_KIND_EXECUTE_INDIRECT}:5:1:{}", std::mem::size_of::<ExecuteIndirectPod>()),
+                "draw:384:4:0".to_string(),
+            ]
+        );
+        let after = frame_compiler_stats();
+        assert_eq!(after.fb_other, before.fb_other);
+    }
+
+    #[test]
     fn cross_list_barrier_and_depth_bias_reset_on_coalesced_streams() {
         assert!(parse_cross_list_barrier_flag(None, true));
         assert!(parse_cross_list_barrier_flag(None, false));

@@ -527,30 +527,28 @@ pub(crate) fn dispatch_expanded_mesh_with_epoch(
     let records_va = ring.records_gpu[half] + slot.rec_off;
     let meta_va = ring.meta_gpu[half] + slot.meta_off;
     let verts = pipe.max_primitives.saturating_mul(3);
-    list.materialize_pod_prefix(crate::host::frame_compiler::PodFallbackReason::Other);
-    // SAFETY: open graphics command list; `pipe` holds live CS/VS PSOs and root sigs,
-    // and `records_va` / `meta_va` are 256 B / 16 B aligned slices of the live ring.
-    unsafe {
-        if slot.needs_reuse_barrier {
-            emit_global_barrier(&list.list7, vs_to_cs_reuse_barrier());
-        }
-        list.list.SetComputeRootSignature(&pipe.cs_root);
-        list.list.SetPipelineState(&pipe.cs_pso);
-        if !bind_cs_stage(list) {
-            list.list.SetGraphicsRootSignature(&pipe.root);
-            list.list.SetPipelineState(&pipe.vs_pso);
-            return false;
-        }
-        list.list.SetComputeRootUnorderedAccessView(pipe.cs_records_param, records_va);
-        list.list.SetComputeRootUnorderedAccessView(pipe.cs_meta_param, meta_va);
-        list.list.Dispatch(group_count_x, 1, 1);
-        emit_cs_to_vs_barrier(&list.list7);
-        list.list.SetGraphicsRootSignature(&pipe.root);
-        list.list.SetPipelineState(&pipe.vs_pso);
-        list.list.SetGraphicsRootShaderResourceView(pipe.vs_srv_param, records_va);
-        list.list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-        list.list.DrawInstanced(verts, group_count_x, 0, 0);
+    let mut rec = crate::host::cmd_sink::ListRecorder::new(list);
+    if slot.needs_reuse_barrier {
+        rec.global_barrier(vs_to_cs_reuse_barrier());
     }
+    rec.set_compute_root_signature(&pipe.cs_root);
+    rec.set_pipeline_state(&pipe.cs_pso);
+    if !bind_cs_stage(list) {
+        rec.refresh();
+        rec.set_graphics_root_signature(&pipe.root);
+        rec.set_pipeline_state(&pipe.vs_pso);
+        return false;
+    }
+    rec.refresh();
+    rec.set_compute_root_uav(pipe.cs_records_param, records_va);
+    rec.set_compute_root_uav(pipe.cs_meta_param, meta_va);
+    rec.dispatch(group_count_x, 1, 1);
+    rec.global_barrier(cs_to_vs_global_barrier());
+    rec.set_graphics_root_signature(&pipe.root);
+    rec.set_pipeline_state(&pipe.vs_pso);
+    rec.set_graphics_root_srv(pipe.vs_srv_param, records_va);
+    rec.set_topology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    rec.draw_instanced(verts, group_count_x, 0, 0);
     note_tier_b_draw(false, !slot.needs_reuse_barrier, slot.wrapped);
     true
 }
@@ -621,26 +619,26 @@ pub(crate) fn dispatch_expanded_mesh_indirect_with_epoch(
     // Reset all three cursors and latch `needs_reuse_barrier = true` so a following direct
     // Tier-B draw emits `vs_to_cs_reuse_barrier()` before writing offset 0.
     let _ = epoch.reset_for_full_half_indirect(aligned_group_bytes);
-    // SAFETY: open graphics command list with `&pipe.root` + pixel bindings already set;
+    // Open graphics command list with `&pipe.root` + pixel bindings already set;
     // `dst` holds 32 B (`DISPATCH` at `dst_at`, `DRAW` at `dst_at + 16`) ordered by the
     // fused buffer+global barrier emitted inside `expand_tier_b_mesh_args_with_barrier`.
-    list.materialize_pod_prefix(crate::host::frame_compiler::PodFallbackReason::Other);
-    unsafe {
-        list.list.SetComputeRootSignature(&pipe.cs_root);
-        list.list.SetPipelineState(&pipe.cs_pso);
-        if !bind_cs_stage(list) {
-            list.list.SetPipelineState(&pipe.vs_pso);
-            return false;
-        }
-        list.list.SetComputeRootUnorderedAccessView(pipe.cs_records_param, records_va);
-        list.list.SetComputeRootUnorderedAccessView(pipe.cs_meta_param, meta_va);
-        list.list.ExecuteIndirect(dispatch_sig, 1, &dst, dst_at, None, 0);
-        emit_cs_to_vs_barrier(&list.list7);
-        list.list.SetPipelineState(&pipe.vs_pso);
-        list.list.SetGraphicsRootShaderResourceView(pipe.vs_srv_param, records_va);
-        list.list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-        list.list.ExecuteIndirect(draw_sig, 1, &dst, dst_at + 16, None, 0);
+    let mut rec = crate::host::cmd_sink::ListRecorder::new(list);
+    rec.set_compute_root_signature(&pipe.cs_root);
+    rec.set_pipeline_state(&pipe.cs_pso);
+    if !bind_cs_stage(list) {
+        rec.refresh();
+        rec.set_pipeline_state(&pipe.vs_pso);
+        return false;
     }
+    rec.refresh();
+    rec.set_compute_root_uav(pipe.cs_records_param, records_va);
+    rec.set_compute_root_uav(pipe.cs_meta_param, meta_va);
+    rec.execute_indirect(dispatch_sig, 1, &dst, dst_at);
+    rec.global_barrier(cs_to_vs_global_barrier());
+    rec.set_pipeline_state(&pipe.vs_pso);
+    rec.set_graphics_root_srv(pipe.vs_srv_param, records_va);
+    rec.set_topology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    rec.execute_indirect(draw_sig, 1, &dst, dst_at + 16);
     note_tier_b_draw(true, false, false);
     true
 }

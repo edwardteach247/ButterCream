@@ -282,17 +282,15 @@ pub(crate) fn after_light_records(
     ];
     list.keep(&amb.cells);
     crate::barriers::compute_uav_sync(list);
-    // SAFETY: open list with live root signature, PSO, and GPU-visible UAV buffers.
-    unsafe {
-        let cells_gpu = amb.cells.GetGPUVirtualAddress();
-        let l = &list.list;
-        l.SetComputeRootSignature(&lr.root);
-        l.SetPipelineState(&lr.raise);
-        l.SetComputeRoot32BitConstants(0, 4, words.as_ptr().cast(), 0);
-        l.SetComputeRootUnorderedAccessView(1, copy.gpu(at));
-        l.SetComputeRootUnorderedAccessView(2, cells_gpu);
-        l.Dispatch(count.div_ceil(LIGHT_RECORDS_GROUP), 1, 1);
-    }
+    // SAFETY: `amb.cells` is a live process-lifetime UAV buffer; `copy` is live for the list.
+    let cells_gpu = unsafe { amb.cells.GetGPUVirtualAddress() };
+    let rec = crate::host::cmd_sink::ListRecorder::new(list);
+    rec.set_compute_root_signature(&lr.root);
+    rec.set_pipeline_state(&lr.raise);
+    rec.set_compute_root_32bit_constants(0, &words, 0);
+    rec.set_compute_root_uav(1, copy.gpu(at));
+    rec.set_compute_root_uav(2, cells_gpu);
+    rec.dispatch(count.div_ceil(LIGHT_RECORDS_GROUP), 1, 1);
     crate::barriers::compute_uav_sync(list);
     true
 }
@@ -2054,18 +2052,14 @@ pub(crate) fn zero_distances(list: &HostList, image: D3D12_GPU_DESCRIPTOR_HANDLE
     };
     static SAID: std::sync::Once = std::sync::Once::new();
     SAID.call_once(|| tracing::info!(?size, "RT off, indoors: the sky gathers' distances are zeroed (LARP_RT_OFF_SKY_GATHER)"));
-    let l = &list.list;
     crate::barriers::compute_uav_sync(list);
-    // SAFETY: an open list with the view heap set; the title's program has just
-    // written the image through this view, so it is in the UAV state.
-    unsafe {
-        l.SetComputeRootSignature(root);
-        let words = [size[0], size[1], share.clamp(0.0, 1.0).to_bits(), 0];
-        l.SetComputeRoot32BitConstants(0, 4, words.as_ptr().cast(), 0);
-        l.SetComputeRootDescriptorTable(1, image);
-        l.SetPipelineState(pso);
-        l.Dispatch(size[0].div_ceil(8), size[1].div_ceil(8), 1);
-    }
+    let rec = crate::host::cmd_sink::ListRecorder::new(list);
+    let words = [size[0], size[1], share.clamp(0.0, 1.0).to_bits(), 0];
+    rec.set_compute_root_signature(root);
+    rec.set_compute_root_32bit_constants(0, &words, 0);
+    rec.set_compute_root_descriptor_table(1, image);
+    rec.set_pipeline_state(pso);
+    rec.dispatch(size[0].div_ceil(8), size[1].div_ceil(8), 1);
     crate::barriers::compute_uav_sync(list);
     true
 }
@@ -2370,19 +2364,19 @@ pub(crate) fn without_depth(list: &HostList, image: D3D12_GPU_DESCRIPTOR_HANDLE,
     }
     words[16] = filter().to_bits();
     words[17] = scrub_bits(false);
-    let l = &list.list;
     crate::barriers::compute_uav_sync(list);
-    // SAFETY: an open list with the view heap set; image is already in UAV state
-    // and RS_BOUND matches bound_light's UAV/root-UAV slots with no unused SRV table.
-    unsafe {
-        l.SetComputeRootSignature(bound_root);
-        l.SetComputeRoot32BitConstants(0, WORDS as u32, words.as_ptr().cast(), 0);
-        l.SetComputeRootDescriptorTable(1, image);
-        l.SetComputeRootUnorderedAccessView(2, pass.cells.GetGPUVirtualAddress());
-        l.SetComputeRootUnorderedAccessView(3, pass.points.GetGPUVirtualAddress());
-        l.SetPipelineState(bound_pso);
-        l.Dispatch(size[0].div_ceil(8), size[1].div_ceil(8), 1);
-    }
+    // SAFETY: `pass.cells` and `pass.points` are live process-lifetime UAV buffers.
+    let (cells_va, points_va) = unsafe {
+        (pass.cells.GetGPUVirtualAddress(), pass.points.GetGPUVirtualAddress())
+    };
+    let rec = crate::host::cmd_sink::ListRecorder::new(list);
+    rec.set_compute_root_signature(bound_root);
+    rec.set_compute_root_32bit_constants(0, &words, 0);
+    rec.set_compute_root_descriptor_table(1, image);
+    rec.set_compute_root_uav(2, cells_va);
+    rec.set_compute_root_uav(3, points_va);
+    rec.set_pipeline_state(bound_pso);
+    rec.dispatch(size[0].div_ceil(8), size[1].div_ceil(8), 1);
     crate::barriers::compute_uav_sync(list);
     true
 }
@@ -2638,125 +2632,138 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         }
     }
     words[20] = u32::from(est_only);
-    let l = &list.list;
     crate::barriers::compute_uav_sync(list);
-    // SAFETY: an open list with the heap of the views set; the title's
-    // program has just used both views, so their textures are in the states
-    // these views need; buffers the list keeps.
-    unsafe {
-        l.SetComputeRootSignature(&pass.root);
-        l.SetComputeRoot32BitConstants(0, WORDS as u32, words.as_ptr().cast(), 0);
-        l.SetComputeRootDescriptorTable(1, views.depth);
-        l.SetComputeRootDescriptorTable(2, views.image);
-        l.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
-        l.SetComputeRootUnorderedAccessView(4, pass.points.GetGPUVirtualAddress());
-        match role {
-            Role::Radiance => {
-                l.SetPipelineState(&pass.keep);
-                l.Dispatch(8, 9, 1);
-                crate::barriers::compute_uav_sync(list);
-                l.SetPipelineState(&pass.mean);
-                l.Dispatch(1, 1, 1);
-                crate::barriers::compute_uav_sync(list);
-                if let Some(m) = meter() {
-                    list.keep(&m.buffer);
-                    crate::barriers::transition_buffer_enhanced7(
-                        &list.list7,
-                        &pass.cells,
-                        crate::barriers::SYNC_COMPUTE_SHADING,
-                        crate::barriers::SYNC_COPY,
-                        crate::barriers::ACCESS_UNORDERED_ACCESS,
-                        crate::barriers::ACCESS_COPY_SOURCE,
-                    );
-                    l.CopyBufferRegion(&m.buffer, 0, &pass.cells, INT_META_AT, 16);
-                    l.CopyBufferRegion(&m.buffer, 16, &pass.cells, OPEN_AT, 16);
-                    crate::barriers::transition_buffer_enhanced7(
-                        &list.list7,
-                        &pass.cells,
-                        crate::barriers::SYNC_COPY,
-                        crate::barriers::SYNC_COMPUTE_SHADING,
-                        crate::barriers::ACCESS_COPY_SOURCE,
-                        crate::barriers::ACCESS_UNORDERED_ACCESS,
-                    );
-                    METERED_FRAME.store(crate::queue::presented(), Ordering::Relaxed);
-                }
-                KEPT.store(true, Ordering::Relaxed);
+    // SAFETY: `pass.cells` and `pass.points` are live process-lifetime UAV buffers.
+    let (cells_va, points_va) = unsafe {
+        (pass.cells.GetGPUVirtualAddress(), pass.points.GetGPUVirtualAddress())
+    };
+    let mut rec = crate::host::cmd_sink::ListRecorder::new(list);
+    rec.set_compute_root_signature(&pass.root);
+    rec.set_compute_root_32bit_constants(0, &words, 0);
+    rec.set_compute_root_descriptor_table(1, views.depth);
+    rec.set_compute_root_descriptor_table(2, views.image);
+    rec.set_compute_root_uav(3, cells_va);
+    rec.set_compute_root_uav(4, points_va);
+    match role {
+        Role::Radiance => {
+            rec.set_pipeline_state(&pass.keep);
+            rec.dispatch(8, 9, 1);
+            crate::barriers::compute_uav_sync(list);
+            rec.refresh();
+            rec.set_pipeline_state(&pass.mean);
+            rec.dispatch(1, 1, 1);
+            crate::barriers::compute_uav_sync(list);
+            rec.refresh();
+            if let Some(m) = meter() {
+                list.keep(&m.buffer);
+                rec.buffer_barrier(
+                    &pass.cells,
+                    crate::barriers::SYNC_COMPUTE_SHADING,
+                    crate::barriers::SYNC_COPY,
+                    crate::barriers::ACCESS_UNORDERED_ACCESS,
+                    crate::barriers::ACCESS_COPY_SOURCE,
+                );
+                rec.copy_buffer_region(&m.buffer, 0, &pass.cells, INT_META_AT, 16);
+                rec.copy_buffer_region(&m.buffer, 16, &pass.cells, OPEN_AT, 16);
+                rec.buffer_barrier(
+                    &pass.cells,
+                    crate::barriers::SYNC_COPY,
+                    crate::barriers::SYNC_COMPUTE_SHADING,
+                    crate::barriers::ACCESS_COPY_SOURCE,
+                    crate::barriers::ACCESS_UNORDERED_ACCESS,
+                );
+                METERED_FRAME.store(crate::queue::presented(), Ordering::Relaxed);
             }
-            Role::Air => {
-                l.SetPipelineState(&pass.air);
-                l.Dispatch(views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2));
-                crate::barriers::compute_uav_sync(list);
-            }
-            Role::Alpha => {
-                l.SetPipelineState(&pass.alpha);
-                l.Dispatch(views.size[0].div_ceil(8), views.size[1].div_ceil(4), views.slices.div_ceil(2));
-                crate::barriers::compute_uav_sync(list);
-            }
-            Role::Resolve => {
-                if constant == 0.0 {
-                    if let (Some(stencil), Some((st_root, place_st, gather_st))) =
-                        (views.stencil, pass.stencil.as_ref())
-                    {
-                        l.SetComputeRootSignature(st_root);
-                        l.SetComputeRoot32BitConstants(0, WORDS as u32, words.as_ptr().cast(), 0);
-                        l.SetComputeRootDescriptorTable(1, views.depth);
-                        l.SetComputeRootDescriptorTable(2, stencil);
-                        l.SetComputeRootDescriptorTable(3, views.image);
-                        l.SetComputeRootUnorderedAccessView(4, pass.cells.GetGPUVirtualAddress());
-                        l.SetComputeRootUnorderedAccessView(5, pass.points.GetGPUVirtualAddress());
-                        l.SetPipelineState(place_st);
-                        l.Dispatch(8, 9, 1);
-                        crate::barriers::compute_uav_sync(list);
-                        l.SetPipelineState(gather_st);
-                        l.Dispatch(20, 12, 1);
-                        crate::barriers::compute_uav_sync(list);
-                        // Rebind the main root signature before `raise`.
-                        l.SetComputeRootSignature(&pass.root);
-                        l.SetComputeRoot32BitConstants(0, WORDS as u32, words.as_ptr().cast(), 0);
-                        l.SetComputeRootDescriptorTable(1, views.depth);
-                        l.SetComputeRootDescriptorTable(2, views.image);
-                        l.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
-                        l.SetComputeRootUnorderedAccessView(4, pass.points.GetGPUVirtualAddress());
-                    } else {
-                        l.SetPipelineState(&pass.place);
-                        l.Dispatch(8, 9, 1);
-                        crate::barriers::compute_uav_sync(list);
-                        l.SetPipelineState(&pass.gather);
-                        l.Dispatch(20, 12, 1);
-                        crate::barriers::compute_uav_sync(list);
-                    }
-                    GATHERED.store(true, Ordering::Relaxed);
-                    GATHERED_FRAME.store(crate::queue::presented(), Ordering::Relaxed);
-                }
-                let raise = pass.raise_untraced_outliers.as_ref().unwrap_or(&pass.raise);
-                l.SetPipelineState(raise);
-                l.Dispatch(views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
-                crate::barriers::compute_uav_sync(list);
-            }
-            Role::LightRecords => return false,
-            Role::Miss => {
-                // Reuse the room points already gathered on this frame or the
-                // immediately preceding frame when `LARP_AMBIENT` is an estimate
-                // (preserving interior stencil flags for `Role::Alpha` under the
-                // `Air -> Radiance -> Miss -> Alpha -> Resolve` dispatch order and
-                // saving a redundant ~5 ms gather pass). If `Role::Resolve` was
-                // skipped for 2+ frames or has never run yet, run `place` + `gather`
-                // so `reflect_light` never reads stale or uninitialized buffers.
-                let frame = crate::queue::presented();
-                if miss_needs_gather(set(), GATHERED_FRAME.load(Ordering::Relaxed), frame) {
-                    l.SetPipelineState(&pass.place);
-                    l.Dispatch(8, 9, 1);
+            KEPT.store(true, Ordering::Relaxed);
+        }
+        Role::Air => {
+            rec.set_pipeline_state(&pass.air);
+            rec.dispatch(
+                views.size[0].div_ceil(8),
+                views.size[1].div_ceil(8),
+                views.slices.div_ceil(2),
+            );
+            crate::barriers::compute_uav_sync(list);
+        }
+        Role::Alpha => {
+            rec.set_pipeline_state(&pass.alpha);
+            rec.dispatch(
+                views.size[0].div_ceil(8),
+                views.size[1].div_ceil(4),
+                views.slices.div_ceil(2),
+            );
+            crate::barriers::compute_uav_sync(list);
+        }
+        Role::Resolve => {
+            if constant == 0.0 {
+                if let (Some(stencil), Some((st_root, place_st, gather_st))) =
+                    (views.stencil, pass.stencil.as_ref())
+                {
+                    rec.set_compute_root_signature(st_root);
+                    rec.set_compute_root_32bit_constants(0, &words, 0);
+                    rec.set_compute_root_descriptor_table(1, views.depth);
+                    rec.set_compute_root_descriptor_table(2, stencil);
+                    rec.set_compute_root_descriptor_table(3, views.image);
+                    rec.set_compute_root_uav(4, cells_va);
+                    rec.set_compute_root_uav(5, points_va);
+                    rec.set_pipeline_state(place_st);
+                    rec.dispatch(8, 9, 1);
                     crate::barriers::compute_uav_sync(list);
-                    l.SetPipelineState(&pass.gather);
-                    l.Dispatch(20, 12, 1);
+                    rec.refresh();
+                    rec.set_pipeline_state(gather_st);
+                    rec.dispatch(20, 12, 1);
                     crate::barriers::compute_uav_sync(list);
-                    GATHERED.store(true, Ordering::Relaxed);
-                    GATHERED_FRAME.store(frame, Ordering::Relaxed);
+                    rec.refresh();
+                    // Rebind the main root signature before `raise`.
+                    rec.set_compute_root_signature(&pass.root);
+                    rec.set_compute_root_32bit_constants(0, &words, 0);
+                    rec.set_compute_root_descriptor_table(1, views.depth);
+                    rec.set_compute_root_descriptor_table(2, views.image);
+                    rec.set_compute_root_uav(3, cells_va);
+                    rec.set_compute_root_uav(4, points_va);
+                } else {
+                    rec.set_pipeline_state(&pass.place);
+                    rec.dispatch(8, 9, 1);
+                    crate::barriers::compute_uav_sync(list);
+                    rec.refresh();
+                    rec.set_pipeline_state(&pass.gather);
+                    rec.dispatch(20, 12, 1);
+                    crate::barriers::compute_uav_sync(list);
+                    rec.refresh();
                 }
-                l.SetPipelineState(&pass.reflect);
-                l.Dispatch(views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
-                crate::barriers::compute_uav_sync(list);
+                GATHERED.store(true, Ordering::Relaxed);
+                GATHERED_FRAME.store(crate::queue::presented(), Ordering::Relaxed);
             }
+            let raise = pass.raise_untraced_outliers.as_ref().unwrap_or(&pass.raise);
+            rec.set_pipeline_state(raise);
+            rec.dispatch(views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
+            crate::barriers::compute_uav_sync(list);
+        }
+        Role::LightRecords => return false,
+        Role::Miss => {
+            // Reuse the room points already gathered on this frame or the
+            // immediately preceding frame when `LARP_AMBIENT` is an estimate
+            // (preserving interior stencil flags for `Role::Alpha` under the
+            // `Air -> Radiance -> Miss -> Alpha -> Resolve` dispatch order and
+            // saving a redundant ~5 ms gather pass). If `Role::Resolve` was
+            // skipped for 2+ frames or has never run yet, run `place` + `gather`
+            // so `reflect_light` never reads stale or uninitialized buffers.
+            let frame = crate::queue::presented();
+            if miss_needs_gather(set(), GATHERED_FRAME.load(Ordering::Relaxed), frame) {
+                rec.set_pipeline_state(&pass.place);
+                rec.dispatch(8, 9, 1);
+                crate::barriers::compute_uav_sync(list);
+                rec.refresh();
+                rec.set_pipeline_state(&pass.gather);
+                rec.dispatch(20, 12, 1);
+                crate::barriers::compute_uav_sync(list);
+                rec.refresh();
+                GATHERED.store(true, Ordering::Relaxed);
+                GATHERED_FRAME.store(frame, Ordering::Relaxed);
+            }
+            rec.set_pipeline_state(&pass.reflect);
+            rec.dispatch(views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
+            crate::barriers::compute_uav_sync(list);
         }
     }
     true

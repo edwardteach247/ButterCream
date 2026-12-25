@@ -197,7 +197,6 @@ pub(crate) fn record(
     let (Some(p), Some(ambient)) = (PASS.get_or_init(make), super::pass()) else {
         return false;
     };
-    let l = &list.list;
     // Stamp with the recording frame counter (`frame::current()`), NOT `queue::presented()`,
     // so async presentation between `depth == 688` (`cache_interior`) and `depth == 752`
     // (`clamp_spec`) can never mismatch `cell.y != frame` mid-frame.
@@ -209,30 +208,30 @@ pub(crate) fn record(
         u32::from(stencil.is_some()),
     ];
     crate::barriers::compute_uav_sync(list);
-    // SAFETY: live descriptors from this dispatch, persistent buffers. The smooth
+    // Live descriptors from this dispatch, persistent buffers. The smooth
     // path never loads t1, and cache-only rough passes never touch u0; bind valid
     // descriptors in unused slots to satisfy D3D12 descriptor-table validation.
-    unsafe {
-        l.SetComputeRootSignature(&p.root);
-        l.SetComputeRoot32BitConstants(0, 4, words.as_ptr().cast(), 0);
-        l.SetComputeRootDescriptorTable(1, depth);
-        l.SetComputeRootDescriptorTable(2, stencil.unwrap_or(depth));
-        l.SetComputeRootDescriptorTable(3, target.unwrap_or(depth));
-        l.SetComputeRootUnorderedAccessView(4, p.mask.GetGPUVirtualAddress());
-        l.SetComputeRootUnorderedAccessView(
-            5,
-            ambient.cells.GetGPUVirtualAddress() + INT_META_AT - 16,
-        );
-        if stencil.is_some() {
-            l.SetPipelineState(&p.cache);
-            l.Dispatch(20, 12, 1);
-            crate::barriers::compute_uav_sync(list);
-        }
-        if run_clamp && target.is_some() {
-            l.SetPipelineState(&p.clamp);
-            l.Dispatch(size[0].div_ceil(8), size[1].div_ceil(8), 1);
-            crate::barriers::compute_uav_sync(list);
-        }
+    let mut rec = crate::host::cmd_sink::ListRecorder::new(list);
+    // SAFETY: `p.mask` and `ambient.cells` are process-lifetime buffers.
+    let mask_va = unsafe { p.mask.GetGPUVirtualAddress() };
+    let cells_va = unsafe { ambient.cells.GetGPUVirtualAddress() } + INT_META_AT - 16;
+    rec.set_compute_root_signature(&p.root);
+    rec.set_compute_root_32bit_constants(0, &words, 0);
+    rec.set_compute_root_descriptor_table(1, depth);
+    rec.set_compute_root_descriptor_table(2, stencil.unwrap_or(depth));
+    rec.set_compute_root_descriptor_table(3, target.unwrap_or(depth));
+    rec.set_compute_root_uav(4, mask_va);
+    rec.set_compute_root_uav(5, cells_va);
+    if stencil.is_some() {
+        rec.set_pipeline_state(&p.cache);
+        rec.dispatch(20, 12, 1);
+        crate::barriers::compute_uav_sync(list);
+        rec.refresh();
+    }
+    if run_clamp && target.is_some() {
+        rec.set_pipeline_state(&p.clamp);
+        rec.dispatch(size[0].div_ceil(8), size[1].div_ceil(8), 1);
+        crate::barriers::compute_uav_sync(list);
     }
     true
 }
