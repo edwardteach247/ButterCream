@@ -139,6 +139,26 @@ static IORING_REGISTERED_BYTES: AtomicU64 = AtomicU64::new(0);
 static IORING_UNBUF_READS: AtomicU64 = AtomicU64::new(0);
 static IORING_FALLBACK_READS: AtomicU64 = AtomicU64::new(0);
 static IORING_LAST_LOG: AtomicU64 = AtomicU64::new(0);
+/// Set once after `mods::load_all` inspects `NtReadFile` (`FN2-IO.4`, `09-darner` `file_reads.rs`).
+/// When `true`, all `IoRing` submissions fall back to synchronous Win32 `ReadFile` handles so
+/// file-replacement `.asi` mods intercept every read cleanly (`0.0` overhead when `false`).
+static NTREADFILE_HOOKED: AtomicBool = AtomicBool::new(false);
+
+/// Records whether an `.asi`/`.dll` mod hooked `NtReadFile`.
+pub fn set_ntreadfile_hooked(hooked: bool) {
+    NTREADFILE_HOOKED.store(hooked, Ordering::Release);
+}
+
+/// Returns `true` when an `.asi`/`.dll` mod was detected hooking `NtReadFile`.
+#[inline(always)]
+pub fn ntreadfile_hooked() -> bool {
+    NTREADFILE_HOOKED.load(Ordering::Acquire)
+}
+
+#[inline(always)]
+fn effective_use_ioring(enabled: bool, hooked: bool) -> bool {
+    enabled && !hooked
+}
 
 /// Stage 0 snapshot of `IoRing v3` registered unbuffered slab telemetry.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -770,10 +790,26 @@ pub(super) fn read_unbuf_slab(
     offset: u64,
     sector: usize,
 ) -> io::Result<usize> {
+    read_unbuf_slab_inner(unbuf_file, fallback_file, out, offset, sector, ntreadfile_hooked())
+}
+
+fn read_unbuf_slab_inner(
+    unbuf_file: &File,
+    fallback_file: &File,
+    out: &mut [u8],
+    offset: u64,
+    sector: usize,
+    hooked: bool,
+) -> io::Result<usize> {
     if out.is_empty() {
         return Ok(0);
     }
-    if !unbuf_slab_on() || sector < 512 || sector > UNBUF_SLAB_ALIGN || !sector.is_power_of_two() {
+    if hooked
+        || !unbuf_slab_on()
+        || sector < 512
+        || sector > UNBUF_SLAB_ALIGN
+        || !sector.is_power_of_two()
+    {
         note_fallback_read();
         return fallback_file.seek_read(out, offset);
     }
@@ -946,8 +982,23 @@ fn read_with_reg(
     offset: u64,
     use_reg: bool,
 ) -> io::Result<usize> {
+    read_with_reg_inner(ioring_file, fallback_file, out, offset, use_reg, ntreadfile_hooked())
+}
+
+fn read_with_reg_inner(
+    ioring_file: &File,
+    fallback_file: &File,
+    out: &mut [u8],
+    offset: u64,
+    use_reg: bool,
+    hooked: bool,
+) -> io::Result<usize> {
     if out.is_empty() {
         return Ok(0);
+    }
+    if hooked {
+        note_fallback_read();
+        return fallback_file.seek_read(out, offset);
     }
     let Some(res) = with_ring(|ring| read_on_ring(ring, ioring_file, out, offset, use_reg)) else {
         note_fallback_read();
@@ -1137,7 +1188,18 @@ pub(super) struct BatchReadOp<'a> {
 /// multiple distinct DirectStorage requests in a SINGLE `SubmitIoRing` syscall
 /// per round (true NVMe QD=16–32 per worker, QD=64–128 process-wide!).
 pub(super) fn read_batch(ops: &mut [BatchReadOp<'_>]) {
+    read_batch_inner(ops, ntreadfile_hooked());
+}
+
+fn read_batch_inner(ops: &mut [BatchReadOp<'_>], hooked: bool) {
     if ops.is_empty() {
+        return;
+    }
+    if hooked {
+        for op in ops.iter_mut() {
+            note_fallback_read();
+            fallback_read_op(op);
+        }
         return;
     }
     if ops.len() == 1 {
@@ -1729,6 +1791,64 @@ mod tests {
         assert_eq!(read_unbuf_slab(&f, &f, &mut fb, 10, 8192).unwrap(), 1024);
         assert_eq!(fb, data[10..1034]);
         assert!(IORING_FALLBACK_READS.load(Ordering::Relaxed) >= before_fb + 1);
+
+        drop(f);
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn ntreadfile_hook_forces_win32_fallback_on_all_ioring_paths() {
+        assert!(effective_use_ioring(true, false));
+        assert!(!effective_use_ioring(true, true));
+        assert!(!effective_use_ioring(false, false));
+        assert!(!effective_use_ioring(false, true));
+
+        let p = std::env::temp_dir().join(format!("larp-ioring-hooked-{}.bin", std::process::id()));
+        let data: Vec<u8> = (0..16_384u32).map(|x| (x.wrapping_mul(13) ^ 0x55) as u8).collect();
+        std::fs::write(&p, &data).unwrap();
+        let f = File::open(&p).unwrap();
+
+        let fb_before = IORING_FALLBACK_READS.load(Ordering::Relaxed);
+        let mut buf = vec![0u8; 4096];
+        assert_eq!(read_with_reg_inner(&f, &f, &mut buf, 128, true, true).unwrap(), 4096);
+        assert_eq!(buf, data[128..4224]);
+
+        let mut slab_buf = vec![0u8; 3000];
+        assert_eq!(read_unbuf_slab_inner(&f, &f, &mut slab_buf, 77, 4096, true).unwrap(), 3000);
+        assert_eq!(slab_buf, data[77..3077]);
+
+        let mut b1 = vec![0u8; 2048];
+        let mut b2 = vec![0u8; 2048];
+        let mut ops = [
+            BatchReadOp {
+                ioring_file: &f,
+                fallback_file: &f,
+                offset: 0,
+                out: &mut b1,
+                zero_copy: false,
+                unbuf_sector: None,
+                done: 0,
+                err: None,
+            },
+            BatchReadOp {
+                ioring_file: &f,
+                fallback_file: &f,
+                offset: 4096,
+                out: &mut b2,
+                zero_copy: true,
+                unbuf_sector: Some(4096),
+                done: 0,
+                err: None,
+            },
+        ];
+        read_batch_inner(&mut ops, true);
+        assert_eq!(ops[0].done, 2048);
+        assert!(ops[0].err.is_none());
+        assert_eq!(&ops[0].out[..], &data[..2048]);
+        assert_eq!(ops[1].done, 2048);
+        assert!(ops[1].err.is_none());
+        assert_eq!(&ops[1].out[..], &data[4096..6144]);
+        assert!(IORING_FALLBACK_READS.load(Ordering::Relaxed) >= fb_before + 4);
 
         drop(f);
         let _ = std::fs::remove_file(&p);

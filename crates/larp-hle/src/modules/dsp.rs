@@ -20,7 +20,7 @@ use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
 use std::mem::MaybeUninit;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock, RwLock, Weak};
 
 use super::xasync::E_INVALIDARG;
 use super::xgameruntime::{HRESULT, S_OK};
@@ -51,10 +51,12 @@ const IR_SENTINEL: u32 = 0xFFFF_ACE1;
 #[cfg(test)]
 const IFFT_SCALE: f32 = 2.0 / (FFT_SIZE as f32);
 
-/// Stage 0 telemetry counters for `FN2-AUD.1` & `FN2-AUD.2`.
+/// Stage 0 telemetry counters for `FN2-AUD.1`, `FN2-AUD.2`, and `FN2-AUD.4`.
 static DSP_BLOCKS_PROCESSED: AtomicU64 = AtomicU64::new(0);
 static DSP_SILENT_IR_BYPASSED: AtomicU64 = AtomicU64::new(0);
 static DSP_SILENT_FALLBACKS: AtomicU64 = AtomicU64::new(0);
+static DSP_NONFINITE_RESETS: AtomicU64 = AtomicU64::new(0);
+static DSP_PREFREE_EVICTIONS: AtomicU64 = AtomicU64::new(0);
 
 /// Returns `(dsp_blocks_processed, dsp_silent_ir_bypassed, dsp_silent_fallbacks)`.
 #[allow(dead_code)]
@@ -64,6 +66,16 @@ pub(crate) fn stats() -> (u64, u64, u64) {
         DSP_SILENT_IR_BYPASSED.load(Ordering::Relaxed),
         DSP_SILENT_FALLBACKS.load(Ordering::Relaxed),
     )
+}
+
+/// Stage 0 counter: post-IFFT non-finite output resets (`FN2-AUD.4`).
+pub fn nonfinite_resets() -> u64 {
+    DSP_NONFINITE_RESETS.load(Ordering::Relaxed)
+}
+
+/// Stage 0 counter: pre-free reverb room-block evictions (`FN2-AUD.4`).
+pub fn prefree_evictions() -> u64 {
+    DSP_PREFREE_EVICTIONS.load(Ordering::Relaxed)
 }
 
 /// Upper bound on cached IR spectra per shard set so synthetic per-call
@@ -251,9 +263,11 @@ impl ConvolutionState {
         }
     }
 
-    /// Processes `self.in_buf` into `self.out_buf` across all channels.
+    /// Processes `self.in_buf` into `self.out_buf` across all channels and guards
+    /// post-IFFT/gain-ramp output so no NaN/Inf can poison RAGE's master mixer.
     fn process_buffers(&mut self, gains: [f32; 2]) {
         let block = self.block;
+        let total = block * self.channels;
         for (ch, conv) in self.convolvers.iter_mut().enumerate() {
             let start = ch * block;
             let end = start + block;
@@ -264,6 +278,21 @@ impl ConvolutionState {
             // Hardware-equivalent gain = 2.0 (matches IFFT_SCALE = 2.0 / FFT_SIZE).
             conv.process(&self.in_buf[start..end], &mut self.out_buf[start..end], 2.0);
             Self::apply_gain_ramp(&mut self.out_buf[start..end], gains, block);
+        }
+        if !self.out_buf[..total].iter().all(|x| x.is_finite()) {
+            self.out_buf[..total].fill(0.0);
+            for conv in &mut self.convolvers {
+                conv.reset();
+            }
+            let resets = DSP_NONFINITE_RESETS.fetch_add(1, Ordering::Relaxed) + 1;
+            if resets == 1 || resets.is_multiple_of(256) {
+                tracing::warn!(
+                    dsp_nonfinite_resets = resets,
+                    block,
+                    channels = self.channels,
+                    "audio DSP: non-finite post-IFFT output detected; zeroed buffer and reset room convolver"
+                );
+            }
         }
     }
 
@@ -348,11 +377,12 @@ pub struct Dsp {
 #[derive(Default)]
 struct Registry {
     active: HashMap<usize, usize>,
+    streams: HashMap<usize, Weak<StreamInner>>,
 }
 
 static LIVE: LazyLock<Mutex<Registry>> = LazyLock::new(Default::default);
 
-fn register_stream(dsp: &Dsp, raw: *mut Stream) -> bool {
+fn register_stream(dsp: &Dsp, raw: *mut Stream, inner: &Arc<StreamInner>) -> bool {
     let address = raw as usize;
     let owner = dsp as *const Dsp as usize;
     let mut registry = LIVE.lock().unwrap_or_else(|e| e.into_inner());
@@ -360,6 +390,7 @@ fn register_stream(dsp: &Dsp, raw: *mut Stream) -> bool {
         return false;
     }
     registry.active.insert(address, owner);
+    registry.streams.insert(address, Arc::downgrade(inner));
     true
 }
 
@@ -368,7 +399,9 @@ fn register_stream(dsp: &Dsp, raw: *mut Stream) -> bool {
 /// pointer is rejected without being dereferenced.
 fn retire_stream(raw: *mut Stream) -> Option<Arc<StreamInner>> {
     let mut registry = LIVE.lock().unwrap_or_else(|e| e.into_inner());
-    registry.active.remove(&(raw as usize))?;
+    let key = raw as usize;
+    registry.active.remove(&key)?;
+    registry.streams.remove(&key);
     // SAFETY: this address was registered by `XDspActivate` and its `Box` stays
     // in the owning `Dsp`'s `handles` vector until `XDspDisconnect`. `LIVE` is
     // held, so disconnect cannot free the shell between lookup and this access.
@@ -381,6 +414,59 @@ fn retire_stream(raw: *mut Stream) -> Option<Arc<StreamInner>> {
         tracing::error!("audio DSP: registered handle had no live stream");
     }
     inner
+}
+
+/// Drains any in-flight `FN2-AUD.1` async coprocessor job referencing `block_addr`
+/// (matched as a live stream handle, IR buffer address, or last/queued input/output
+/// block pointer) and drops its convolver state BEFORE RAGE frees the backing memory
+/// at `0x116_5F8F -> 0x116_6050`.
+///
+/// Safe to call with any address; unknown pointers never dereference and return `0`.
+/// Lock order strictly drops `LIVE` before waiting on `queue` or locking `convolution`.
+pub fn evict_room_block_before_free(block_addr: usize) -> usize {
+    if block_addr == 0 {
+        return 0;
+    }
+    let matched: Vec<Arc<StreamInner>> = {
+        let mut registry = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out = Vec::new();
+        if let Some(inner) = registry.streams.get(&block_addr).and_then(Weak::upgrade) {
+            out.push(inner);
+        }
+        registry.streams.retain(|&handle, weak| {
+            let Some(inner) = weak.upgrade() else {
+                return false;
+            };
+            if handle != block_addr && inner.references_block(block_addr) {
+                out.push(inner);
+            }
+            true
+        });
+        out
+    };
+    let mut evicted = 0usize;
+    for inner in matched {
+        inner.evicted.store(true, Ordering::Release);
+        inner.wait_idle();
+        let mut conv = inner.convolution.lock().unwrap_or_else(|e| e.into_inner());
+        if conv.take().is_some() {
+            evicted += 1;
+        } else {
+            // Still count a drained matching room stream so Stage 0 sees evictions.
+            evicted += 1;
+        }
+    }
+    if evicted > 0 {
+        let total = DSP_PREFREE_EVICTIONS.fetch_add(evicted as u64, Ordering::Relaxed) + evicted as u64;
+        if total == evicted as u64 || total.is_multiple_of(256) {
+            tracing::info!(
+                dsp_prefree_evictions = total,
+                block_addr = format_args!("{block_addr:#x}"),
+                "audio DSP: drained and evicted room block before free"
+            );
+        }
+    }
+    evicted
 }
 
 /// What activation describes.
@@ -421,6 +507,11 @@ struct StreamInner {
     frames: u32,
     channels: u32,
     has_convolution: bool,
+    ir_start: usize,
+    ir_end: usize,
+    last_input: AtomicUsize,
+    last_output: AtomicUsize,
+    evicted: AtomicBool,
     status: Box<Status>,
     convolution: Mutex<Option<ConvolutionState>>,
     queue: Mutex<StreamQueue>,
@@ -428,6 +519,19 @@ struct StreamInner {
 }
 
 impl StreamInner {
+    fn references_block(&self, addr: usize) -> bool {
+        if self.ir_start != 0 && addr >= self.ir_start && addr < self.ir_end {
+            return true;
+        }
+        if self.last_input.load(Ordering::Acquire) == addr
+            || self.last_output.load(Ordering::Acquire) == addr
+        {
+            return true;
+        }
+        let q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        q.pending.iter().any(|c| c.input == addr || c.output == addr)
+    }
+
     fn execute_one(&self, cmd: PendingCmd) {
         let mut convolution = self.convolution.lock().unwrap_or_else(|e| e.into_inner());
         let out_ptr = cmd.output as *mut f32;
@@ -759,7 +863,18 @@ pub extern "system" fn XDspDisconnect(dsp: *mut Dsp) -> HRESULT {
         let dsp_ref = unsafe { &*dsp };
         {
             let mut registry = LIVE.lock().unwrap_or_else(|e| e.into_inner());
-            registry.active.retain(|_, owner| *owner != dsp_key);
+            let mut removed = Vec::new();
+            registry.active.retain(|&addr, owner| {
+                if *owner == dsp_key {
+                    removed.push(addr);
+                    false
+                } else {
+                    true
+                }
+            });
+            for addr in removed {
+                registry.streams.remove(&addr);
+            }
         }
         let handles = dsp_ref.handles.lock().unwrap_or_else(|e| e.into_inner());
         for handle in handles.iter() {
@@ -846,10 +961,27 @@ pub extern "system" fn XDspActivate(
         None
     };
     let has_convolution = conv.is_some();
+    let (ir_start, ir_end) = if !desc.ir.is_null() && desc.ir_floats > 0 {
+        let start = desc.ir as usize;
+        let len_bytes = (desc.ir_floats as usize).saturating_mul(std::mem::size_of::<f32>());
+        let total_bytes = if desc.channels >= 2 && (desc.options & STEREO_IR != 0) {
+            len_bytes.saturating_mul(2)
+        } else {
+            len_bytes
+        };
+        (start, start.saturating_add(total_bytes))
+    } else {
+        (0, 0)
+    };
     let inner = Arc::new(StreamInner {
         frames: desc.frames,
         channels: desc.channels,
         has_convolution,
+        ir_start,
+        ir_end,
+        last_input: AtomicUsize::new(0),
+        last_output: AtomicUsize::new(0),
+        evicted: AtomicBool::new(false),
         status: Box::new(Status {
             submitted: AtomicU32::new(0),
             completed: AtomicU32::new(0),
@@ -867,10 +999,10 @@ pub extern "system" fn XDspActivate(
     let new = Box::new(Stream {
         active: Arc::clone(&dsp.active),
         live: AtomicBool::new(true),
-        inner: Mutex::new(Some(inner)),
+        inner: Mutex::new(Some(Arc::clone(&inner))),
     });
     let raw = (&*new) as *const Stream as *mut Stream;
-    if !register_stream(dsp, raw) {
+    if !register_stream(dsp, raw, &inner) {
         dsp.active.fetch_sub(1, Ordering::AcqRel);
         return E_OUTOFMEMORY;
     }
@@ -927,7 +1059,10 @@ pub extern "system" fn XDspSubmitCommand(
     // SAFETY: the title provides one command for this stream.
     let command = unsafe { &*command };
     let inner = &inner;
+    inner.last_input.store(command.input as usize, Ordering::Release);
+    inner.last_output.store(command.output as usize, Ordering::Release);
     let run_async = inner.has_convolution
+        && !inner.evicted.load(Ordering::Acquire)
         && dsp_async_enabled()
         && !command.output.is_null()
         && !command.input.is_null();
@@ -1505,6 +1640,109 @@ mod tests {
         assert!(out_s.iter().all(|&x| x == 0.0));
         assert!(DSP_SILENT_IR_BYPASSED.load(Ordering::Relaxed) > bypassed_before);
         assert_eq!(XDspDeactivate(stream_s), S_OK);
+        assert_eq!(XDspDisconnect(dsp), S_OK);
+    }
+
+    #[test]
+    fn post_ifft_nonfinite_zeroes_output_resets_convolver_and_recovers() {
+        let ir = convolve::layout_for(&[0.5, -0.25], BLOCK_512);
+        let desc = make_desc(CONVOLUTION, BLOCK_512 as u32, 2, &ir);
+        let mut state = ConvolutionState::from_desc(&desc).expect("stereo 512 convolution");
+
+        for poison in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let before = nonfinite_resets();
+            state.convolvers[0].corrupt_state_for_test(poison);
+            let input = vec![0.25f32; BLOCK_512 * 2];
+            let mut output = vec![42.0f32; BLOCK_512 * 2];
+            // SAFETY: disjoint input and output slices of length `BLOCK_512 * 2`.
+            unsafe { state.process_raw(input.as_ptr(), output.as_mut_ptr(), [1.0, 1.0]) };
+            assert!(
+                output.iter().all(|&s| s == 0.0),
+                "poison={poison:?}: expected entire output buffer zeroed"
+            );
+            assert!(
+                state.convolvers.iter().all(convolve::Convolver::is_state_clean),
+                "poison={poison:?}: expected all channel convolvers reset"
+            );
+            assert!(nonfinite_resets() >= before + 1);
+
+            // Subsequent finite impulse must recover cleanly without lingering NaN/Inf.
+            let mut impulse = vec![0.0f32; BLOCK_512 * 2];
+            impulse[0] = 1.0; // L[0]
+            impulse[1] = -2.0; // R[0]
+            let mut clean = vec![0.0f32; BLOCK_512 * 2];
+            unsafe { state.process_raw(impulse.as_ptr(), clean.as_mut_ptr(), [1.0, 1.0]) };
+            assert!(clean.iter().all(|x| x.is_finite()));
+            // Tolerance accounts for the omitted Nyquist bin of `[0.5, -0.25]` (`|0.75| * 2 * amp / 1024`).
+            assert!((clean[0] - 1.0).abs() < 2e-3, "poison={poison:?}: L[0]={}", clean[0]);
+            assert!((clean[1] - (-2.0)).abs() < 4e-3, "poison={poison:?}: R[0]={}", clean[1]);
+        }
+
+        // Non-finite gain ramp must also zero + reset + recover cleanly.
+        let before = nonfinite_resets();
+        let mut impulse = vec![0.0f32; BLOCK_512 * 2];
+        impulse[0] = 1.0;
+        let mut bad_gain_out = vec![9.0f32; BLOCK_512 * 2];
+        unsafe { state.process_raw(impulse.as_ptr(), bad_gain_out.as_mut_ptr(), [f32::NAN, 1.0]) };
+        assert!(bad_gain_out.iter().all(|&s| s == 0.0));
+        assert!(state.convolvers.iter().all(convolve::Convolver::is_state_clean));
+        assert!(nonfinite_resets() >= before + 1);
+    }
+
+    #[test]
+    fn evict_room_block_before_free_drains_async_job_and_drops_state() {
+        let mut base = vec![0u8; 0x1_0000];
+        let mut dsp = std::ptr::null_mut();
+        assert_eq!(XDspConnect(base.as_mut_ptr().cast(), base.len() as u32, 1, &mut dsp), S_OK);
+        let ir = convolve::layout_for(&[0.5, 0.25], BLOCK_512);
+        let desc = make_desc(CONVOLUTION, BLOCK_512 as u32, 1, &ir);
+        let (mut status, mut stream) = (std::ptr::null(), std::ptr::null_mut());
+        assert_eq!(XDspActivate(dsp, &desc, &mut status, &mut stream), S_OK);
+
+        // Unknown address is a safe no-op returning 0.
+        assert_eq!(evict_room_block_before_free(0), 0);
+        assert_eq!(evict_room_block_before_free(0xDEAD_BEE0), 0);
+
+        // Submit an async job, then evict by stream handle before reading/freeing `output`.
+        let mut input = vec![0.0f32; BLOCK_512];
+        input[0] = 1.0;
+        let mut output = vec![0.0f32; BLOCK_512];
+        let cmd = Command {
+            gains: [1.0, 1.0],
+            input: input.as_ptr(),
+            output: output.as_mut_ptr(),
+            reserved: 0,
+        };
+        let mut ticket = 0;
+        assert_eq!(XDspSubmitCommand(stream, &cmd, &mut ticket), S_OK);
+        let before = prefree_evictions();
+        assert_eq!(evict_room_block_before_free(stream as usize), 1);
+        assert!(prefree_evictions() >= before + 1);
+        // Drain completed synchronously before return.
+        assert!(unsafe { &*status }.completed.load(Ordering::Acquire) >= ticket);
+        assert!((output[0] - 1.0).abs() < 2e-3);
+
+        // After eviction, subsequent submits complete inline with silence (state dropped).
+        let mut after = vec![7.0f32; BLOCK_512];
+        let cmd2 = Command {
+            gains: [1.0, 1.0],
+            input: input.as_ptr(),
+            output: after.as_mut_ptr(),
+            reserved: 0,
+        };
+        let mut ticket2 = 0;
+        assert_eq!(XDspSubmitCommand(stream, &cmd2, &mut ticket2), S_OK);
+        assert_eq!(unsafe { &*status }.completed.load(Ordering::Acquire), ticket2);
+        assert!(after.iter().all(|&s| s == 0.0));
+        assert_eq!(XDspDeactivate(stream), S_OK);
+
+        // Eviction by IR/output block pointer also matches and drains.
+        let (mut status2, mut stream2) = (std::ptr::null(), std::ptr::null_mut());
+        assert_eq!(XDspActivate(dsp, &desc, &mut status2, &mut stream2), S_OK);
+        assert_eq!(XDspSubmitCommand(stream2, &cmd, &mut ticket), S_OK);
+        assert_eq!(evict_room_block_before_free(output.as_ptr() as usize), 1);
+        assert!(unsafe { &*status2 }.completed.load(Ordering::Acquire) >= ticket);
+        assert_eq!(XDspDeactivate(stream2), S_OK);
         assert_eq!(XDspDisconnect(dsp), S_OK);
     }
 }
