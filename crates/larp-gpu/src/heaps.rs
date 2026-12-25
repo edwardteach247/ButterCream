@@ -198,13 +198,34 @@ pub(crate) fn rt_tile_kind() -> Kind {
 }
 
 #[inline]
-const fn heap_size_for_card_bytes(kind: usize, card_heap_bytes: u64) -> u64 {
+const fn heap_size_for_card_bytes_ex(kind: usize, card_heap_bytes: u64, textiles_follow_card: bool) -> u64 {
     match kind {
         1 => HEAP_UPLOAD,
         8 => FIXED_TILE_HEAP,
         0 | 4 | 5 | 6 | 7 => card_heap_bytes,
+        9 if textiles_follow_card => card_heap_bytes,
         _ => HEAP_SMALL,
     }
+}
+
+#[inline]
+const fn heap_size_for_card_bytes(kind: usize, card_heap_bytes: u64) -> u64 {
+    heap_size_for_card_bytes_ex(kind, card_heap_bytes, true)
+}
+
+/// Independent burn-in kill-switch (`LARP_TEXTILES_8MB=0` keeps `CardTexTiles`
+/// at `32 MiB` for isolated A/B; default ON lets `CardTexTiles` follow
+/// `card_heap_bytes` so `ultra_low_vram` uses `8 MiB` heaps instead of `32 MiB`,
+/// curing `142..332 MiB` trapped empty VRAM on 3 GiB GPUs).
+fn textiles_follow_card_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_env_tristate(std::env::var("LARP_TEXTILES_8MB").ok().as_deref()).unwrap_or(true);
+        if !on {
+            tracing::info!("heaps: CardTexTiles kept at 32 MiB (LARP_TEXTILES_8MB=0)");
+        }
+        on
+    })
 }
 
 #[cfg(test)]
@@ -341,7 +362,7 @@ pub(crate) fn heap_size(kind: Kind) -> u64 {
 
 #[inline]
 fn heap_size_idx(kind: usize) -> u64 {
-    heap_size_for_card_bytes(kind, heap_tier().card_heap_bytes)
+    heap_size_for_card_bytes_ex(kind, heap_tier().card_heap_bytes, textiles_follow_card_enabled())
 }
 
 /// Largest single tile allocation (`bytes`) accepted by [`tiles`] for `kind`.
@@ -2549,6 +2570,9 @@ mod tests {
         );
         assert_eq!(heap_desc(Kind::Card).Flags, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS | D3D12_HEAP_FLAG_CREATE_NOT_ZEROED);
         assert_eq!(max_tile_chunk_bytes(Kind::CardTexTiles), MOST);
+        assert_eq!(heap_size_for_card_bytes(9, 8 << 20), 8 << 20);
+        assert_eq!(heap_size_for_card_bytes(9, 16 << 20), 16 << 20);
+        assert_eq!(heap_size_for_card_bytes_ex(9, 8 << 20, false), 32 << 20);
         assert_eq!(heap_size(Kind::Upload), 64 << 20);
         assert!(warm_threshold(Kind::Upload) > MOST);
         assert_eq!(warm_threshold(Kind::CardGeometry), 24 << 20);
