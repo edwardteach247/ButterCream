@@ -813,11 +813,12 @@ pub(crate) fn eligible(
     if pipeline(&host.device).is_none() {
         return false;
     }
-    // Pre-allocate an 8 MiB reusable staging buffer once on this background IO thread
+    // Pre-allocate a reusable staging buffer once on this background IO thread
     // so `Host::mips_send` never stalls the submit thread inside `CreateCommittedResource`.
     static PREWARMED: OnceLock<()> = OnceLock::new();
     PREWARMED.get_or_init(|| {
-        if let Some((buf, size, state)) = alloc_scratch(&host.device, 8 * 1024 * 1024) {
+        let prewarm = scratch_alloc_bytes(2 * 1024 * 1024, host.adapter_memory());
+        if let Some((buf, size, state)) = alloc_scratch(&host.device, prewarm) {
             return_scratch(buf, size, state, 0);
         }
     });
@@ -989,6 +990,17 @@ unsafe impl Send for ScratchEntry {}
 
 static SCRATCH_POOL: Mutex<Vec<ScratchEntry>> = Mutex::new(Vec::new());
 
+/// Right-sizes scratch allocations by VRAM tier: avoids forcing an `8 MiB` floor
+/// per in-flight batch on `< 20 GiB` GPUs while keeping the `8 MiB` pool slab on `>= 20 GiB`.
+#[inline]
+fn scratch_alloc_bytes(want: u64, adapter_vram: u64) -> u64 {
+    if adapter_vram >= AUTO_VRAM_THRESHOLD {
+        want.max(8 * 1024 * 1024)
+    } else {
+        want
+    }
+}
+
 fn alloc_scratch(device: &ID3D12Device, want: u64) -> Option<(ID3D12Resource, u64, D3D12_RESOURCE_STATES)> {
     let heap = D3D12_HEAP_PROPERTIES {
         Type: D3D12_HEAP_TYPE_DEFAULT,
@@ -1022,6 +1034,7 @@ fn alloc_scratch(device: &ID3D12Device, want: u64) -> Option<(ID3D12Resource, u6
         return None;
     }
     let buf = out?;
+    crate::hostmem::committed(crate::hostmem::Pool::Streamed, &heap, &buf);
     crate::host::name(&buf, || format!("gpu_detile scratch ({} KiB)", want / 1024));
     Some((buf, want, D3D12_RESOURCE_STATE_COMMON))
 }
@@ -1051,7 +1064,8 @@ pub(crate) fn take_scratch(
             return Some((e.buffer, e.size, D3D12_RESOURCE_STATE_COMMON));
         }
     }
-    alloc_scratch(device, want.max(8 * 1024 * 1024))
+    let vram = crate::host::host().map_or(0, |h| h.adapter_memory());
+    alloc_scratch(device, scratch_alloc_bytes(want, vram))
 }
 
 /// Returns a staging buffer to the pool after submission `submission` finishes.
@@ -1062,9 +1076,9 @@ pub(crate) fn return_scratch(buffer: ID3D12Resource, size: u64, state: D3D12_RES
     if current_bytes.saturating_add(size) <= budget {
         pool.push(ScratchEntry { ready_after: submission, size, state, buffer });
     } else {
-        // Drop off-thread via reaper (keep alive until submission completes by caller's `buffers`).
+        // Drop off-thread via reaper with real byte charge (caller retains ref until submission completes).
         drop(pool);
-        crate::host::reap_now(0, buffer);
+        crate::host::reap_now(usize::try_from(size).unwrap_or(usize::MAX), buffer);
     }
 }
 
@@ -1101,8 +1115,8 @@ unsafe fn record_batch_dispatches(
             let src_gpu = batch.src_buffer.resource().GetGPUVirtualAddress() + batch.src_offset;
             if use_fused && let Some((jobs_base, total_groups)) = batch.batch_table {
                 if bound_mode != 2 {
-                    list.SetPipelineState(&pipe.batch_pso);
                     list.SetComputeRootSignature(&pipe.batch_root);
+                    list.SetPipelineState(&pipe.batch_pso);
                     bound_mode = 2;
                 }
                 let constants = [jobs_base, batch.jobs.len() as u32];
@@ -1117,8 +1131,8 @@ unsafe fn record_batch_dispatches(
                 }
             } else {
                 if bound_mode != 1 {
-                    list.SetPipelineState(&pipe.pso);
                     list.SetComputeRootSignature(&pipe.root);
+                    list.SetPipelineState(&pipe.pso);
                     bound_mode = 1;
                 }
                 list.SetComputeRootShaderResourceView(1, src_gpu);
@@ -1493,6 +1507,15 @@ mod tests {
         assert!(!parse_async_compute_flag(Some("off")));
         assert!(!parse_async_compute_flag(Some("false")));
         assert!(!parse_async_compute_flag(Some("NO")));
+    }
+
+    #[test]
+    fn scratch_alloc_bytes_right_sizes_low_vram() {
+        assert_eq!(scratch_alloc_bytes(256 * 1024, 8 << 30), 256 * 1024);
+        assert_eq!(scratch_alloc_bytes(2 * 1024 * 1024, 8 << 30), 2 * 1024 * 1024);
+        assert_eq!(scratch_alloc_bytes(12 * 1024 * 1024, 8 << 30), 12 * 1024 * 1024);
+        assert_eq!(scratch_alloc_bytes(256 * 1024, 24 << 30), 8 * 1024 * 1024);
+        assert_eq!(scratch_alloc_bytes(12 * 1024 * 1024, 24 << 30), 12 * 1024 * 1024);
     }
 
     #[test]
