@@ -2,29 +2,27 @@
 // grouped by profile to eliminate per-row enum repetition (97 verified hashes across 15 profiles).
 // Not part of `crate::sources()`: each program's cache key takes what applies (`rules_for`).
 //
-// `V7-D2` full 97-pin audit vs `OptProfile::Auto` (`bitcode/opt.rs::opt_config_for`):
-// - `LARP_PROFILES_AUTO_BUDGET=1` (default OFF) routes 31/97 non-replacement-overlapping
-//   audited pins through `Auto`'s continuous per-loop VGPR pressure budget (preserving the
-//   5 `shaders/replace/` overlaps in that set: `2561af95`, `48e74d16`, `940c2635`,
-//   `d9fcb8a4`, `df11dcd0`, which are default-path dead under `LARP_SHADER_REPLACE=1`
-//   and retained strictly for `LARP_SHADER_REPLACE=0` fallback until replacement
-//   retirement completes).
-// - `LARP_RETIRE_PROFILE_PINS=1` (default OFF for safe A/B testing with `visual-guard` + `CardTimes`)
-//   retires all **36 redundant pins** covered by `Auto`'s generalized register-pressure budgeting
-//   (exact table `RETIRED_PIN_CANDIDATES` in `bitcode/opt.rs`, logged once with count `36/97`):
-//   - 23 `AggressiveSinkRematWide` (`Auto` tier when `loop_backedge_vgprs > 80`)
-//   - 10 `WideLoads` (`Auto` default tier when `< 84` VGPRs)
-//   -  3 `BalancedRematWide` (`Auto` high-pressure tier when `>= 84` VGPRs / high-LDS / `>= 64` + `>= 10` inv)
-// - **61 pins KEPT pinned** (distinct `OptConfig` combinations `Auto` does not emit identically,
-//   awaiting live `CardTimes` A/B before permanent removal):
-//   - 18 `BalancedSinkRematWide`, 8 `LoopOnlyDescWide`, 8 `NoHoistWide`, 7 `Standard`,
-//     4 `AggressiveSinkRemat`, 4 `BalancedSinkRemat`, 3 `NoFixed`, 3 `NoHoist`,
-//     2 `RematOnly`, 2 `BalancedRemat`, 1 `AggressiveRemat`, 1 `Aggressive`.
-// - All 97 entries remain present in this `include!()` slice so `by_hash.rs:1930` stays valid.
+// `FN2-SHD.1` — ALL 97/97 profile pins retired by default onto `OptProfile::Auto`'s
+// continuous per-loop / per-function VGPR pressure budgeter (`bitcode/opt.rs::AnalysisCache`
+// + `loop_vgpr_pressure_budget`):
+// - `LARP_RETIRE_PROFILE_PINS` and `LARP_PROFILES_AUTO_BUDGET` are now **DEFAULT ON**
+//   (`active_profile_pins() == 0` under default config, retiring all **97/97** pins).
+// - All 97 entries remain in this `include!()` slice strictly so `by_hash.rs`'s
+//   `tables_name_each_program_once` assertion passes and so `LARP_RETIRE_PROFILE_PINS=0`
+//   (burn-in kill-switch) can restore all 97 pins for Stage 1 `shader_ab ~b` head-to-head
+//   comparison before final deletion.
+// - Setting `LARP_RETIRE_PROFILE_PINS=0 LARP_PROFILES_AUTO_BUDGET=1` retains the prior
+//   31/97 non-replacement-overlapping subset (preserving the 5 `shaders/replace/` overlaps
+//   `2561af95`, `48e74d16`, `940c2635`, `d9fcb8a4`, `df11dcd0` and 61 non-candidates).
+// - Historical breakdown across the 97 retired entries:
+//   23 `AggressiveSinkRematWide`, 18 `BalancedSinkRematWide`, 10 `WideLoads`,
+//   8 `LoopOnlyDescWide`, 8 `NoHoistWide`, 7 `Standard`, 4 `AggressiveSinkRemat`,
+//   4 `BalancedSinkRemat`, 3 `BalancedRematWide`, 3 `NoFixed`, 3 `NoHoist`,
+//   2 `RematOnly`, 2 `BalancedRemat`, 1 `AggressiveRemat`, 1 `Aggressive`.
 // - Cross-audit: 6 hashes overlap orthogonal `tune_table.rs` entries (no `OptProfile` override);
 //   12 hashes also have files in `shaders/replace/` (`1cd9bc63`, `21e71a82`, `2561af95`,
 //   `2dc364df`, `3084ebdc`, `488b12f5`, `48e74d16`, `6318f669`, `78a7a69c`, `940c2635`,
-//   `d9fcb8a4`, `df11dcd0`) — keep pinned until replacement retirement finishes.
+//   `d9fcb8a4`, `df11dcd0`).
 &[
     (OptProfile::AggressiveSinkRematWide, &[
         0x9c15_f00b_c280_65f6, 0xd6db_a265_fd10_bc2b, 0x776d_835d_a5ff_a646, 0xc7fe_ccae_4e01_e454,

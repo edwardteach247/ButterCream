@@ -1442,6 +1442,15 @@ const LOOP_LIMITS: &[(u64, u32)] = include!("by_hash/loop_limits.rs");
 /// AMD to avoid RDNA 3 `amdxc64.dll+0xe6c340` crashes (`05-larp-dilih eec2485`, `W12D-3`).
 const LATCHES_KEPT: &[u64] = include!("by_hash/latches_kept.rs");
 
+/// Compute loops nested inside an outer loop whose iteration count is provably bounded by
+/// title code (`Mangrove origin/vir 557362c2e2`, credit `Marsietiss`, `W18D-3`):
+/// `(program_hash, loop_header_console_offset, max_rounds)`.
+/// - `CS_Visibility` (`369cbe906ea72764`): inner loop at `0x1a8` masks `round & 31` (max 32
+///   views -> 64-round cap), leaving the outer `0xf8` item loop at the compute `4096` bound.
+const BOUNDED_LOOPS: &[(u64, usize, u32)] = &[
+    (0x369c_be90_6ea7_2764, 0x1a8, 64),
+];
+
 const FIRE_LIST_TAG: u64 = 50;
 const LOOP_LIMIT_TAG: u64 = 51;
 const LATCHES_KEPT_TAG: u64 = 52;
@@ -1451,6 +1460,7 @@ const LAMP_PROFILES_TAG: u64 = 56;
 const LOCAL_VISIBILITY_TAG: u64 = 57;
 const DIFFUSE_GUARD_TAG: u64 = 58;
 const FAST_MATH_DENY_TAG: u64 = 59;
+const BOUNDED_LOOP_TAG: u64 = 60;
 const USE_RECOMPUTE_TAG: u64 = 0x5553_4552_4543_4f4d;
 
 /// CS_ProjDecalResolve_Vectorized and CS_ProjDecalResolve_Scalarized (64 x 1 x 1, one console
@@ -1524,6 +1534,20 @@ pub(crate) fn own_loop_limit(h: u64) -> Option<u32> {
 /// Per-program loop iteration cap override for the shader currently being lowered on this thread.
 pub(crate) fn current_loop_limit() -> Option<u32> {
     own_loop_limit(current_hash())
+}
+
+/// Specific nested loop `(console_offset, max_rounds)` bound for program `h`, if listed in
+/// [`BOUNDED_LOOPS`] (`W18D-3`).
+pub(crate) fn bound_of(h: u64) -> Option<(usize, u32)> {
+    BOUNDED_LOOPS.iter().find(|e| e.0 == h).map(|e| (e.1, e.2))
+}
+
+/// Per-block loop round cap for the loop whose header resides at console byte offset `offset`
+/// in the shader currently being lowered on this thread (`W18D-3`).
+pub(crate) fn bound_rounds_at(offset: usize) -> Option<u32> {
+    bound_of(current_hash())
+        .filter(|&(at, _)| at == offset)
+        .map(|(_, rounds)| rounds)
 }
 
 /// Whether program `h` keeps its loop latches unfolded on AMD (`LATCHES_KEPT`).
@@ -1907,6 +1931,13 @@ fn rules_for_with_phone(
     if let Some(limit) = loop_limit_of(h) {
         f.u64(LOOP_LIMIT_TAG);
         f.u32(limit);
+        any = true;
+    }
+    // (tag 60) `BOUNDED_LOOPS`: per-header nested loop cap (`W18D-3`, `CS_Visibility` `0x1a8`)
+    if let Some((at, rounds)) = bound_of(h) {
+        f.u64(BOUNDED_LOOP_TAG);
+        f.usize(at);
+        f.u32(rounds);
         any = true;
     }
     // (tag 52) `LATCHES_KEPT`: AMD-only unfolded loop latches for the 6 RT reflection V-buffer shaders

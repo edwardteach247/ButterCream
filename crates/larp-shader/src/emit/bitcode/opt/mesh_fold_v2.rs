@@ -20,6 +20,22 @@ const STEADY_READS: [&str; 7] = [
 
 type Hoist = Vec<(usize, u32)>;
 
+/// Result of the post-dominator control-dependence fixpoint (`W18D-1`,
+/// ref `02-larpcity` `5c02896cd`, `GPL-3.0-or-later`).
+#[derive(Debug, Clone)]
+pub(super) struct ControlDep {
+    /// Immediate post-dominator per block (`blocks.len()` for virtual exit,
+    /// `usize::MAX` for unreachable blocks).
+    #[allow(dead_code)]
+    pub(super) ipdom: Vec<usize>,
+    /// Instructions whose value may differ across lanes via data OR control
+    /// dependence (including join phis where a divergent branch's arms merge).
+    pub(super) dep_insts: HashSet<u32>,
+    /// Blocks reachable from a divergent branch before its immediate
+    /// post-dominator (blocks only a subset of lanes may execute).
+    pub(super) split_blocks: Vec<bool>,
+}
+
 fn keeps_occupancy(before: usize, after: usize) -> bool {
     let (before, after) = (before.div_ceil(HALF_REG), after.div_ceil(HALF_REG));
     if before >= SPILL_REGS {
@@ -88,11 +104,114 @@ impl Module {
         false
     }
 
+    /// Collects lane-varying seed instructions (`threadId*`, `flattenedThreadId*`,
+    /// `wave*`, `quad*` excluding uniform `waveReadLaneFirst`).
+    pub(super) fn mesh_thread_seeds(&self) -> HashSet<u32> {
+        let mut seeds = HashSet::default();
+        for blk in &self.blocks {
+            for &i in &blk.body {
+                if self.call_named(i, &["wave", "quad", "threadId", "flattenedThreadId"])
+                    && !self.call_named(i, &["waveReadLaneFirst"])
+                {
+                    seeds.insert(i);
+                }
+            }
+        }
+        seeds
+    }
+
+    /// Computes post-dominator control-dependence fixpoint (`W18D-1`,
+    /// ref `02-larpcity` `5c02896cd`, `GPL-3.0-or-later`) reusing a precomputed
+    /// `ipdom` vector from [`post_dominators`] / [`AnalysisCache`].
+    pub(super) fn control_dep_with_ipdom(
+        &self,
+        seeds: &HashSet<u32>,
+        reached: &[bool],
+        ipdom: &[usize],
+    ) -> ControlDep {
+        let n = self.blocks.len();
+        let mut dep_insts = seeds.clone();
+        let mut split_blocks = vec![false; n];
+        let mut taken = vec![false; n];
+        loop {
+            let mut changed = false;
+            for b in (0..n).filter(|&b| reached.get(b).copied().unwrap_or(false)) {
+                for &i in self.blocks[b].phis.iter().chain(&self.blocks[b].body) {
+                    if dep_insts.contains(&i) {
+                        continue;
+                    }
+                    let mut d = split_blocks[b];
+                    for_each_operand(&self.insts[i as usize].op, |v| {
+                        d |= matches!(v, V::Inst(x) if dep_insts.contains(&x));
+                    });
+                    if d {
+                        dep_insts.insert(i);
+                        changed = true;
+                    }
+                }
+            }
+            for b in (0..n).filter(|&b| reached.get(b).copied().unwrap_or(false)) {
+                let Some(Term::CondBr(V::Inst(cond), t, f)) = self.blocks[b].term else {
+                    continue;
+                };
+                if taken[b] || t == f || !dep_insts.contains(&cond) {
+                    continue;
+                }
+                taken[b] = true;
+                changed = true;
+                let join = ipdom.get(b).copied().unwrap_or(n);
+                let mut inside = vec![false; n];
+                let mut stack = vec![t, f];
+                while let Some(x) = stack.pop() {
+                    if x >= n || x == join || std::mem::replace(&mut inside[x], true) {
+                        continue;
+                    }
+                    split_blocks[x] = true;
+                    stack.extend(successors(self.blocks[x].term).iter().copied());
+                }
+                if join < n {
+                    for &p in &self.blocks[join].phis {
+                        if let Op::Phi(inc) = &self.insts[p as usize].op
+                            && inc
+                                .iter()
+                                .any(|&(_, from)| from == b || (from < n && inside[from]))
+                        {
+                            dep_insts.insert(p);
+                        }
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        ControlDep {
+            ipdom: ipdom.to_vec(),
+            dep_insts,
+            split_blocks,
+        }
+    }
+
+    /// Computes post-dominator control-dependence fixpoint (`W18D-1`,
+    /// ref `02-larpcity` `5c02896cd`, `GPL-3.0-or-later`).
+    pub(super) fn control_dep(&self, seeds: &HashSet<u32>, reached: &[bool]) -> ControlDep {
+        let tree = self.dominator_tree();
+        let ipdom = post_dominators(self, &tree);
+        self.control_dep_with_ipdom(seeds, reached, &ipdom)
+    }
+
     pub(super) fn steady_read_hoists(&self, chain: &[usize]) -> Vec<Hoist> {
         let effects = self.effects();
+        let seeds = self.mesh_thread_seeds();
+        let reached = self.reached();
+        let cdep = self.control_dep(&seeds, &reached);
+        super::record_mesh_fold_cdep_applied(1);
         let mut steady = HashSet::default();
         for &i in &self.blocks[0].body {
-            if !self.lane_dependent_call(i) && self.operands_within(i, &steady) {
+            if !cdep.dep_insts.contains(&i)
+                && !self.lane_dependent_call(i)
+                && self.operands_within(i, &steady)
+            {
                 steady.insert(i);
             }
         }
@@ -100,8 +219,14 @@ impl Module {
         let mut hoists = Vec::new();
         let mut rank = 0;
         for &b in chain {
+            if cdep.split_blocks.get(b).copied().unwrap_or(true) {
+                continue;
+            }
             for &i in &self.blocks[b].body {
                 rank += 1;
+                if cdep.dep_insts.contains(&i) {
+                    continue;
+                }
                 let mut invariant = true;
                 for_each_operand(&self.insts[i as usize].op, |v| {
                     if let V::Inst(d) = v
@@ -223,11 +348,17 @@ impl Module {
                 _ => 1,
             }
         };
-        // Precompute total uses per instruction inside blocks outside the prologue (loop body).
-        let tree_all = self.dominator_tree();
+        // Precompute total uses per instruction inside blocks outside the prologue (loop body)
+        // and run post-dominator control-dependence fixpoint (`W18D-1`) reusing one `Tree`.
+        let tree = self.dominator_tree();
+        let reached: Vec<bool> = tree.idom.iter().map(|&d| d != usize::MAX).collect();
+        let ipdom = post_dominators(self, &tree);
+        let seeds = self.mesh_thread_seeds();
+        let cdep = self.control_dep_with_ipdom(&seeds, &reached, &ipdom);
+        super::record_mesh_fold_cdep_applied(1);
         let mut loop_uses = vec![0u32; self.insts.len()];
         for (bb, blk) in self.blocks.iter().enumerate() {
-            if tree_all.dominates(bb, preheader) {
+            if tree.dominates(bb, preheader) {
                 continue;
             }
             for &id in blk.phis.iter().chain(&blk.body) {
@@ -241,7 +372,6 @@ impl Module {
                 loop_uses[u as usize] = loop_uses[u as usize].saturating_add(1);
             }
         }
-        let tree = self.dominator_tree();
         // Seed `steady` with all non-lane-dependent values defined in blocks dominating `preheader`.
         let mut steady = HashSet::default();
         for &b in &tree.order {
@@ -249,12 +379,17 @@ impl Module {
                 continue;
             }
             for &p in &self.blocks[b].phis {
-                // Prologue PHIs in blocks strictly dominating or equal to preheader are uniform
-                // (verified by fold_mesh_wave32_dyn).
-                steady.insert(p);
+                // Prologue PHIs in blocks dominating `preheader` are uniform only when
+                // control-dependence fixpoint proves they cannot differ across lanes.
+                if !cdep.dep_insts.contains(&p) {
+                    steady.insert(p);
+                }
             }
             for &i in &self.blocks[b].body {
-                if !self.lane_dependent_call(i) && self.operands_within(i, &steady) {
+                if !cdep.dep_insts.contains(&i)
+                    && !self.lane_dependent_call(i)
+                    && self.operands_within(i, &steady)
+                {
                     steady.insert(i);
                 }
             }
@@ -264,8 +399,14 @@ impl Module {
         let mut hoists: Vec<(Hoist, usize)> = Vec::new();
         let mut rank = 0usize;
         for &b in &chain {
+            if cdep.split_blocks.get(b).copied().unwrap_or(true) {
+                continue;
+            }
             for &i in &self.blocks[b].body {
                 rank += 1;
+                if cdep.dep_insts.contains(&i) {
+                    continue;
+                }
                 let mut invariant = true;
                 for_each_operand(&self.insts[i as usize].op, |v| {
                     if let V::Inst(d) = v
@@ -585,5 +726,197 @@ mod tests {
             !in_entry(&s, shared),
             "a read below an early out stays inside the loop"
         );
+    }
+
+    #[test]
+    fn w18d1_control_dep_fixpoint_diamond_early_exit_and_loop() {
+        use std::collections::HashSet;
+        use crate::emit::bitcode::{Module, Op};
+
+        // 1. Diamond: thread-dependent branch marks arms & join phi, leaves uniform sibling clean;
+        //    group-dependent branch leaves arms & join phi clean.
+        for on_thread in [true, false] {
+            let mut m = Module::default();
+            let i32t = m.int(32);
+            let fty = m.func_ty(i32t, vec![i32t]);
+            let id_fn = m.function(
+                if on_thread {
+                    "dx.op.flattenedThreadIdInGroup.i32"
+                } else {
+                    "dx.op.groupId.i32"
+                },
+                fty,
+                Some(Attr::ReadNone),
+                false,
+            );
+            let (b0, a, b_arm, j) = (m.new_block(), m.new_block(), m.new_block(), m.new_block());
+            let code = m.i32(if on_thread { 96 } else { 94 });
+            let k64 = m.i32(64);
+            let k0 = m.i32(0);
+            let k1 = m.i32(1);
+            let k7 = m.i32(7);
+            let idx = m.call(b0, id_fn, vec![code]);
+            let cond = m.cmp(b0, pred::IULT, idx, k64);
+            m.terminate(b0, Term::CondBr(cond, a, b_arm));
+            let va = m.bin(a, Bin::Add, k0, k1);
+            m.terminate(a, Term::Br(j));
+            let vb = m.bin(b_arm, Bin::Add, k1, k1);
+            m.terminate(b_arm, Term::Br(j));
+            let phi = m.phi(j, i32t);
+            m.set_phi(phi, vec![(va, a), (vb, b_arm)]);
+            let uniform_join = m.bin(j, Bin::Add, k7, k1);
+            let _ = m.bin(j, Bin::Add, phi, uniform_join);
+            m.terminate(j, Term::Ret);
+
+            let seeds = m.mesh_thread_seeds();
+            let cdep = m.control_dep(&seeds, &m.reached());
+            assert_eq!(cdep.ipdom[b0], j);
+            assert_eq!(cdep.split_blocks[a], on_thread);
+            assert_eq!(cdep.split_blocks[b_arm], on_thread);
+            assert!(!cdep.split_blocks[j]);
+            assert_eq!(cdep.dep_insts.contains(&inst_of(va)), on_thread);
+            assert_eq!(cdep.dep_insts.contains(&inst_of(vb)), on_thread);
+            assert_eq!(cdep.dep_insts.contains(&inst_of(phi)), on_thread);
+            assert!(!cdep.dep_insts.contains(&inst_of(uniform_join)));
+        }
+
+        // 2. Multi-round fixpoint: a branch on a phi decided by a thread-dependent diamond
+        //    marks the second diamond's arms and join phi as thread-dependent too.
+        {
+            let mut m = Module::default();
+            let i32t = m.int(32);
+            let fty = m.func_ty(i32t, vec![i32t]);
+            let tid_fn = m.function("dx.op.flattenedThreadIdInGroup.i32", fty, Some(Attr::ReadNone), false);
+            let (b0, a1, j1, d2, j2) = (
+                m.new_block(),
+                m.new_block(),
+                m.new_block(),
+                m.new_block(),
+                m.new_block(),
+            );
+            let k96 = m.i32(96);
+            let k1 = m.i32(1);
+            let k0 = m.i32(0);
+            let tid = m.call(b0, tid_fn, vec![k96]);
+            let c1 = m.cmp(b0, pred::IULT, tid, k1);
+            m.terminate(b0, Term::CondBr(c1, a1, j1));
+            m.terminate(a1, Term::Br(j1));
+            let p1 = m.phi(j1, i32t);
+            m.set_phi(p1, vec![(k1, a1), (k0, b0)]);
+            let c2 = m.cmp(j1, pred::NE, p1, k0);
+            m.terminate(j1, Term::CondBr(c2, d2, j2));
+            m.terminate(d2, Term::Br(j2));
+            let p2 = m.phi(j2, i32t);
+            m.set_phi(p2, vec![(k1, d2), (k0, j1)]);
+            m.terminate(j2, Term::Ret);
+
+            let seeds: HashSet<u32> = [inst_of(tid)].into_iter().collect();
+            let cdep = m.control_dep(&seeds, &m.reached());
+            assert!(cdep.split_blocks[a1] && cdep.split_blocks[d2]);
+            assert!(!cdep.split_blocks[j1] && !cdep.split_blocks[j2]);
+            assert!(cdep.dep_insts.contains(&inst_of(p1)));
+            assert!(cdep.dep_insts.contains(&inst_of(c2)));
+            assert!(cdep.dep_insts.contains(&inst_of(p2)));
+        }
+
+        // 3. Early exit: divergent branch has virtual-exit ipdom -> both arms are split blocks.
+        {
+            let mut m = Module::default();
+            let i32t = m.int(32);
+            let fty = m.func_ty(i32t, vec![i32t]);
+            let tid_fn = m.function("dx.op.flattenedThreadIdInGroup.i32", fty, Some(Attr::ReadNone), false);
+            let (b0, cont, done) = (m.new_block(), m.new_block(), m.new_block());
+            let k96 = m.i32(96);
+            let k32 = m.i32(32);
+            let k7 = m.i32(7);
+            let tid = m.call(b0, tid_fn, vec![k96]);
+            let inside = m.cmp(b0, pred::IULT, tid, k32);
+            m.terminate(b0, Term::CondBr(inside, cont, done));
+            let in_cont = m.bin(cont, Bin::Add, k7, k32);
+            m.terminate(cont, Term::Ret);
+            let in_done = m.bin(done, Bin::Add, k7, k7);
+            m.terminate(done, Term::Ret);
+
+            let seeds = m.mesh_thread_seeds();
+            let cdep = m.control_dep(&seeds, &m.reached());
+            assert_eq!(cdep.ipdom[b0], m.blocks.len());
+            assert!(cdep.split_blocks[cont] && cdep.split_blocks[done]);
+            assert!(cdep.dep_insts.contains(&inst_of(in_cont)));
+            assert!(cdep.dep_insts.contains(&inst_of(in_done)));
+        }
+
+        // 4. Loop exited on a thread-dependent condition: header & body split, loop & exit phis dep.
+        {
+            let mut m = Module::default();
+            let i32t = m.int(32);
+            let fty = m.func_ty(i32t, vec![i32t]);
+            let tid_fn = m.function("dx.op.flattenedThreadIdInGroup.i32", fty, Some(Attr::ReadNone), false);
+            let (b0, h, body, exit) = (m.new_block(), m.new_block(), m.new_block(), m.new_block());
+            let k96 = m.i32(96);
+            let k0 = m.i32(0);
+            let k1 = m.i32(1);
+            let tid = m.call(b0, tid_fn, vec![k96]);
+            m.terminate(b0, Term::Br(h));
+            let iv = m.phi(h, i32t);
+            let cond = m.cmp(h, pred::IULT, iv, tid);
+            m.terminate(h, Term::CondBr(cond, body, exit));
+            let next = m.bin(body, Bin::Add, iv, k1);
+            m.terminate(body, Term::Br(h));
+            m.set_phi(iv, vec![(k0, b0), (next, body)]);
+            let out_phi = m.phi(exit, i32t);
+            m.set_phi(out_phi, vec![(iv, h)]);
+            m.terminate(exit, Term::Ret);
+
+            let seeds = m.mesh_thread_seeds();
+            let cdep = m.control_dep(&seeds, &m.reached());
+            assert_eq!((cdep.ipdom[b0], cdep.ipdom[h], cdep.ipdom[body]), (h, exit, h));
+            assert!(cdep.split_blocks[h] && cdep.split_blocks[body]);
+            assert!(!cdep.split_blocks[exit]);
+            assert!(cdep.dep_insts.contains(&inst_of(iv)));
+            assert!(cdep.dep_insts.contains(&inst_of(next)));
+            assert!(cdep.dep_insts.contains(&inst_of(out_phi)));
+            let _ = Op::Phi(vec![]);
+        }
+
+        // 5. Integration: `waveReadLaneFirst(div_phi)` stays inside loop (not hoisted to preheader).
+        {
+            let mut s = mesh_shell();
+            let b = s.entry;
+            let (void, i32t) = (s.t.void, s.t.i32);
+            let tid = s.op(b, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[]);
+            let count = s.m.i32(128);
+            s.op(b, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[count, count]);
+            let pre = s.m.new_block();
+            let header = s.m.new_block();
+            let side = s.m.new_block();
+            let join = s.m.new_block();
+            let done = s.m.new_block();
+            s.m.terminate(b, Term::Br(pre));
+            s.m.terminate(pre, Term::Br(header));
+            let k0 = s.m.i32(0);
+            let k1 = s.m.i32(1);
+            let k4 = s.m.i32(4);
+            let k5 = s.m.i32(5);
+            let pass_phi = s.m.phi(header, i32t);
+            let near = s.m.cmp(header, pred::IULT, tid, k5);
+            s.m.terminate(header, Term::CondBr(near, side, join));
+            s.m.terminate(side, Term::Br(join));
+            let div_phi = s.m.phi(join, i32t);
+            s.m.set_phi(div_phi, vec![(k1, side), (k0, header)]);
+            let lane_div = s.op(join, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[div_phi]);
+            let _ = row_read(&mut s, join, lane_div);
+            let next_pass = s.m.bin(join, Bin::Add, pass_phi, k1);
+            let more = s.m.cmp(join, pred::IULT, next_pass, k4);
+            s.m.terminate(join, Term::CondBr(more, header, done));
+            s.m.set_phi(pass_phi, vec![(k0, pre), (next_pass, join)]);
+            s.m.terminate(done, Term::Ret);
+            let before = crate::emit::bitcode::opt::fn2_shd1_stage0_stats().3;
+            let moved = crate::emit::with_e3_mesh_fold_dyn(true, || {
+                s.m.hoist_folded_mesh_reads_at(pre, header, join)
+            });
+            assert_eq!(moved, 0, "waveReadLaneFirst of divergent join phi must not hoist");
+            assert!(!s.m.blocks[pre].body.contains(&inst_of(lane_div)));
+            assert!(crate::emit::bitcode::opt::fn2_shd1_stage0_stats().3 > before);
+        }
     }
 }

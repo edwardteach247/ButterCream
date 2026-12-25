@@ -36,6 +36,9 @@
 //!                     outputs' values at E where it missed -> X
 //! ```
 
+use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use super::super::sites::{
     self, CULL_BACK_FACING_TRIANGLES, CULL_FRONT_FACING_TRIANGLES, DynamicSsa, Kind, Meaning,
     RTAS_VIEWS, SLOT_RT_COUNTS, SLOT_RTAS, SAMPLE_DWORDS, SAMPLE_SITES, SAMPLES_AT, SAMPLES_KEPT,
@@ -43,6 +46,65 @@ use super::super::sites::{
 };
 use super::{Attr, Bin, Cast, Inst, Lower, Reg, Rmw, Term, V, Why, pred};
 use crate::native::RootType;
+
+/// Always-on Stage 0 `AtomicU64` counters for `W18D-5` `HitOrigin` / `CommittedHitSentinel`
+/// phi propagation and dynamic SSA `tmin` lowering.
+static STAT_RAYQUERY_PHI_HIT_ORIGIN: AtomicU64 = AtomicU64::new(0);
+static STAT_RAYQUERY_DYNAMIC_TMIN: AtomicU64 = AtomicU64::new(0);
+
+/// Returns cumulative `HitOrigin` / `CommittedHitSentinel` merge phis emitted by `rayquery`.
+#[allow(dead_code)]
+pub fn rayquery_phi_hit_origin_count() -> u64 {
+    STAT_RAYQUERY_PHI_HIT_ORIGIN.load(Ordering::Relaxed)
+}
+
+/// Returns cumulative dynamic SSA `tmin` operands lowered by `rayquery`.
+#[allow(dead_code)]
+pub fn rayquery_dynamic_tmin_count() -> u64 {
+    STAT_RAYQUERY_DYNAMIC_TMIN.load(Ordering::Relaxed)
+}
+
+/// Sentinel encoding for "miss / no committed hit" across loop & merge phis (`W18D-5`).
+const COMMITTED_HIT_SENTINEL: u32 = 0;
+/// Marker encoding for a proven `COMMITTED_TRIANGLE_HIT` across loop & merge phis (`W18D-5`).
+const COMMITTED_HIT_VALUE: u32 = 1;
+
+/// Symbolic origin set identifying which ray-query site(s) produced a committed hit across
+/// loop and merge phis (`W18D-5`, clean-room after `L1-pengvin` `stenvro` `4c3fc095`/`7f1493f1`,
+/// `GPL-3.0-or-later`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(super) enum HitOrigin {
+    None,
+    Single(u32),
+    Multi(BTreeSet<u32>),
+}
+
+impl HitOrigin {
+    #[allow(dead_code)]
+    fn join(&self, other: &Self) -> Self {
+        match (self, other) {
+            (Self::None, x) | (x, Self::None) => x.clone(),
+            (Self::Single(a), Self::Single(b)) if a == b => Self::Single(*a),
+            (Self::Single(a), Self::Single(b)) => {
+                let mut s = BTreeSet::new();
+                s.insert(*a);
+                s.insert(*b);
+                Self::Multi(s)
+            }
+            (Self::Single(a), Self::Multi(s)) | (Self::Multi(s), Self::Single(a)) => {
+                let mut out = s.clone();
+                out.insert(*a);
+                Self::Multi(out)
+            }
+            (Self::Multi(a), Self::Multi(b)) => {
+                let mut out = a.clone();
+                out.extend(b.iter().copied());
+                Self::Multi(out)
+            }
+        }
+    }
+}
 
 /// `RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES` (`0x200`): all BLASes built by
 /// `larp-gpu::rt` contain triangle geometry only (no procedural AABBs), so
@@ -102,6 +164,9 @@ fn rq_proceed_cap() -> u32 {
 struct Traced {
     /// Whether it hit (false in lanes it does not run).
     hit: V,
+    /// `W18D-5` `CommittedHitSentinel` phi (`COMMITTED_HIT_VALUE` on hit,
+    /// `COMMITTED_HIT_SENTINEL` on miss/untraced).
+    sentinel: V,
     /// The committed t (0 where it did not hit), when the site gives it.
     t: Option<V>,
     /// Extended fields (`sites::Site::extended_fields`): committed front face, barycentrics,
@@ -147,6 +212,12 @@ pub(super) struct OpenQuery {
     traced: V,
     /// The ray as traced, as dwords: origin, direction, t min, t max.
     ray: [V; 8],
+    /// `W18D-5` symbolic origin of this query's committed hits across candidate-loop phis.
+    hit_origin: HitOrigin,
+    /// `WorldRayOrigin` float components captured at `E` for phi propagation.
+    world_origin: [V; 3],
+    /// `CommittedHitSentinel` value propagated across `E -> P -> X'` (`0` until hit committed).
+    committed_sentinel: V,
 }
 
 impl<'a> Lower<'a> {
@@ -280,14 +351,14 @@ impl<'a> Lower<'a> {
     /// The value of output `reg` with this meaning after the query `q`, the register's value
     /// at E read from `inst`.
     fn output(&mut self, inst: &Inst, reg: u8, meaning: Meaning, q: &Traced) -> Result<V, Why> {
-        let (one, zero) = (self.s.m.i32(1), self.s.m.i32(0));
+        let zero = self.s.m.i32(COMMITTED_HIT_SENTINEL);
         let hit = q.hit;
         let at_e = |l: &mut Self| -> Result<V, Why> {
             let v = inst.read(Reg::V(reg)).ok_or("an unread output register")?;
             l.i32_of(v)
         };
         Ok(match meaning {
-            Meaning::Hit => self.s.m.select(self.cur, hit, one, zero),
+            Meaning::Hit => q.sentinel,
             Meaning::Zero => zero,
             Meaning::CommittedTOrEntry => {
                 let entry = at_e(self)?;
@@ -295,7 +366,7 @@ impl<'a> Lower<'a> {
                 let t = self.as_int(t);
                 self.s.m.select(self.cur, hit, t, entry)
             }
-            Meaning::Instance if q.front.is_some() => self.s.m.select(self.cur, hit, one, zero),
+            Meaning::Instance if q.front.is_some() => q.sentinel,
             Meaning::HitKind if q.front.is_some() => {
                 let entry = at_e(self)?;
                 let kind = self.hit_kind(self.cur, q.front.expect("checked"));
@@ -334,31 +405,46 @@ impl<'a> Lower<'a> {
         rq
     }
 
-    /// Reads dynamic `SsaU32::Reg` operands for `flags` and `mask` in `self.cur` (before
-    /// branching into `trace`, which `self.cur` strictly dominates).
-    fn read_dyn_flags_and_mask(
+    /// Reads dynamic `SsaU32::Reg` operands for `flags`, `mask`, and dynamic `Tmin::Reg`
+    /// in `self.cur` (before branching into `trace`, which `self.cur` strictly dominates).
+    fn read_dyn_inputs(
         &mut self,
         inst: &Inst,
+        site: &sites::Site,
         dyn_ssa: Option<DynamicSsa>,
-    ) -> Result<(Option<V>, Option<(V, bool)>), Why> {
-        let Some(ssa) = dyn_ssa else {
-            return Ok((None, None));
-        };
-        let dyn_flags = match ssa.flags {
-            SsaU32::Reg(r) => {
+    ) -> Result<(Option<V>, Option<(V, bool)>, Option<(V, bool)>), Why> {
+        let dyn_flags = match dyn_ssa.map(|d| d.flags) {
+            Some(SsaU32::Reg(r)) => {
                 let v = inst.read(r).ok_or("an unread ray flags register")?;
                 Some(self.i32_of(v)?)
             }
-            SsaU32::Const(_) => None,
+            _ => None,
         };
-        let dyn_mask = match ssa.mask {
-            SsaU32::Reg(r) => {
+        let dyn_mask = match dyn_ssa.map(|d| d.mask) {
+            Some(SsaU32::Reg(r)) => {
                 let v = inst.read(r).ok_or("an unread ray mask register")?;
-                Some((self.i32_of(v)?, ssa.mask_shifted_24))
+                Some((self.i32_of(v)?, dyn_ssa.is_some_and(|d| d.mask_shifted_24)))
             }
-            SsaU32::Const(_) => None,
+            _ => None,
         };
-        Ok((dyn_flags, dyn_mask))
+        let dyn_tmin = match dyn_ssa.map(|d| d.tmin).unwrap_or(site.tmin) {
+            Tmin::Reg { reg, .. } => {
+                let v = inst.read(Reg::V(reg)).ok_or("an unread dynamic t min register")?;
+                let bits = self.i32_of(v)?;
+                STAT_RAYQUERY_DYNAMIC_TMIN.fetch_add(1, Ordering::Relaxed);
+                Some((self.as_float(bits), true))
+            }
+            Tmin::Const(f) if dyn_ssa.is_some() => {
+                let clamp = !(!f.is_nan() && f >= 0.0 && !f.is_sign_negative());
+                if matches!(site.tmin, Tmin::Const(sf) if sf.to_bits() == f.to_bits()) {
+                    None
+                } else {
+                    Some((self.s.m.f32(f.to_bits()), clamp))
+                }
+            }
+            Tmin::Const(_) => None,
+        };
+        Ok((dyn_flags, dyn_mask, dyn_tmin))
     }
 
     /// Emits `TraceRayInline` ray flags in `blk`: `static_flags` (with
@@ -413,7 +499,11 @@ impl<'a> Lower<'a> {
         let fls = self.s.m.bool(false);
         let no_t = self.s.m.f32(0);
         let gate = self.begin_guarded(guard);
-        let (dyn_flags, dyn_mask) = self.read_dyn_flags_and_mask(inst, dyn_ssa)?;
+        let (dyn_flags, dyn_mask, dyn_tmin) = self.read_dyn_inputs(inst, site, dyn_ssa)?;
+        let (tmin, clamp_tmin) = match dyn_tmin {
+            Some((dt, dc)) => (dt, dc),
+            None => (tmin, clamp_tmin),
+        };
         let c = self.cur;
         let (mut valid, tmin, tmax) = self.ray_valid(tmin, clamp_tmin, tmax, origin, direction);
         if let Some(in_heap) = in_heap {
@@ -463,7 +553,8 @@ impl<'a> Lower<'a> {
         // Every candidate is an opaque triangle: nothing to decide between the steps.
         // Cap Proceed iterations via LARP_RQ_PROCEED_CAP (S4, default 512) to prevent GPU TDRs.
         let cap = rq_proceed_cap();
-        if flags_static & 1 != 0 {
+        let miss_sentinel = self.s.m.i32(COMMITTED_HIT_SENTINEL);
+        if flags_static & 1 != 0 && dyn_flags.is_none() {
             let _ = self.s.op(walk, "rayQuery_Proceed.i1", Attr::NoUnwind, i1, 180, &[rq]);
             self.s.m.terminate(walk, Term::Br(done));
         } else if cap > 0 {
@@ -472,12 +563,14 @@ impl<'a> Lower<'a> {
             let one_i = self.s.m.i32(1);
             let cap_v = self.s.m.i32(cap);
             let iter = self.s.m.phi(walk, i32t);
+            let sentinel_loop = self.s.m.phi(walk, i32t);
             let more = self.s.op(walk, "rayQuery_Proceed.i1", Attr::NoUnwind, i1, 180, &[rq]);
             self.s.m.terminate(walk, Term::CondBr(more, cont, done));
             let next = self.s.m.bin(cont, Bin::Add, iter, one_i);
             let under = self.s.m.cmp(cont, pred::IULT, next, cap_v);
             self.s.m.terminate(cont, Term::CondBr(under, walk, abort_blk));
             self.s.m.set_phi(iter, vec![(zero_i, trace), (next, cont)]);
+            self.s.m.set_phi(sentinel_loop, vec![(miss_sentinel, trace), (sentinel_loop, cont)]);
             self.s.op(abort_blk, "rayQuery_Abort", Attr::NoUnwind, void, 181, &[rq]);
             self.s.m.terminate(abort_blk, Term::Br(done));
         } else {
@@ -486,10 +579,10 @@ impl<'a> Lower<'a> {
         }
         let status = self.s.op(done, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 184, &[rq]);
         // (COMMITTED_TRIANGLE_HIT)
-        let one = self.s.m.i32(1);
+        let one = self.s.m.i32(COMMITTED_HIT_VALUE);
         let hit = self.s.m.cmp(done, pred::EQ, status, one);
         let extended = site.extended_fields();
-        let (end, hit_there, t, front, bary, committed) = if site.needs_t() || extended {
+        let (end, hit_there, hit_sentinel_val, t, front, bary, committed) = if site.needs_t() || extended {
             // V7-A3: execute CommittedRayT (op 200) and all committed getters strictly inside
             // the hit-guarded block across all vendors (including NVIDIA).
             let read_hit = self.s.m.new_block();
@@ -512,13 +605,28 @@ impl<'a> Lower<'a> {
             }
             let end = self.cur;
             self.s.m.terminate(end, Term::Br(join));
-            (end, self.s.m.bool(true), t, front, bary, committed)
+            (end, self.s.m.bool(true), one, t, front, bary, committed)
         } else {
             self.s.m.terminate(done, Term::Br(join));
-            (done, hit, None, None, None, Vec::new())
+            let sent = self.s.m.select(done, hit, one, miss_sentinel);
+            (done, hit, sent, None, None, None, Vec::new())
         };
         self.cur = join;
-        let mut values = Vec::new();
+        let hit_phi_state = emit_hit_origin_sentinel_phi(
+            &mut self.s,
+            join,
+            HitOrigin::Single(s.site),
+            origin,
+            hit_there,
+            hit_sentinel_val,
+            miss_sentinel,
+            end,
+            (site.needs_t() || extended).then_some((fls, miss_sentinel, done)),
+            (fls, miss_sentinel, c),
+            false,
+            rq,
+        );
+        let mut values = vec![(hit_phi_state.hit, fls), (hit_phi_state.sentinel, miss_sentinel)];
         let mut join_value = |l: &mut Self, v: V, none: V| {
             let ty = l.s.m.type_of(v);
             let phi = l.s.m.phi(join, ty);
@@ -530,7 +638,6 @@ impl<'a> Lower<'a> {
             l.s.m.set_phi(phi, incoming);
             values.push((phi, none));
         };
-        join_value(self, hit_there, fls);
         if let Some(tv) = t {
             join_value(self, tv, no_t);
         }
@@ -547,11 +654,12 @@ impl<'a> Lower<'a> {
         let mut out = self.end_guarded(gate, &values).into_iter();
         let mut next = || out.next().expect("one value each");
         let hit = next();
+        let sentinel = next();
         let t = t.map(|_| next());
         let front = front.map(|_| next());
         let bary = bary.map(|_| [next(), next()]);
         let committed = committed.iter().map(|_| next()).collect();
-        Ok(Traced { hit, t, front, bary, committed })
+        Ok(Traced { hit, sentinel, t, front, bary, committed })
     }
 
     /// Extended committed fields after the five (`sites::Site::extended_fields`), as dwords
@@ -723,7 +831,11 @@ impl<'a> Lower<'a> {
         let dyn_ssa = sites::dynamic_ssa(s.site);
         let flags_static = dyn_ssa.map_or(site.flags, |d| d.flags_static);
         let skip_proc = sites::skip_procedural();
-        let (dyn_flags, dyn_mask) = self.read_dyn_flags_and_mask(inst, dyn_ssa)?;
+        let (dyn_flags, dyn_mask, dyn_tmin) = self.read_dyn_inputs(inst, site, dyn_ssa)?;
+        let (tmin, clamp_tmin) = match dyn_tmin {
+            Some((dt, dc)) => (dt, dc),
+            None => (tmin, clamp_tmin),
+        };
         let (i32t, void) = (self.s.t.i32, self.s.t.void);
         let c = self.cur;
         let raw_flags = if rq_honor_opaque_b58e()
@@ -775,9 +887,19 @@ impl<'a> Lower<'a> {
         }
         self.s.m.terminate(trace, Term::Br(join));
         self.cur = join;
-        let zero = self.s.m.i32(0);
+        let zero = self.s.m.i32(COMMITTED_HIT_SENTINEL);
         self.write_placed(inst, s.proceed_count(), zero, None);
-        self.ray_queries.insert(s.site, OpenQuery { rq, traced, ray });
+        self.ray_queries.insert(
+            s.site,
+            OpenQuery {
+                rq,
+                traced,
+                ray,
+                hit_origin: HitOrigin::Single(s.site),
+                world_origin: origin,
+                committed_sentinel: zero,
+            },
+        );
         Ok(())
     }
 
@@ -822,8 +944,28 @@ impl<'a> Lower<'a> {
         let count_phi = self.s.m.phi(join, i32t);
         self.s.m.set_phi(count_phi, vec![(count, c), (count, abort), (count, step), (next, candidate)]);
         let flag = self.s.m.phi(join, i32t);
-        let zero = self.s.m.i32(0);
+        let zero = self.s.m.i32(COMMITTED_HIT_SENTINEL);
         self.s.m.set_phi(flag, vec![(zero, c), (zero, abort), (zero, step), (one, candidate)]);
+        // `W18D-5`: preserve `CommittedHitSentinel` across candidate-loop proceed merge phis so
+        // aborted / untraced / exhausted iterations remain cleanly distinguished from hits.
+        let prev_sentinel = self
+            .ray_queries
+            .get(&s.site)
+            .map_or(zero, |q| q.committed_sentinel);
+        let sentinel_phi = self.s.m.phi(join, i32t);
+        self.s.m.set_phi(
+            sentinel_phi,
+            vec![
+                (zero, c),
+                (prev_sentinel, abort),
+                (prev_sentinel, step),
+                (prev_sentinel, candidate),
+            ],
+        );
+        if let Some(q) = self.ray_queries.get_mut(&s.site) {
+            q.committed_sentinel = sentinel_phi;
+            STAT_RAYQUERY_PHI_HIT_ORIGIN.fetch_add(1, Ordering::Relaxed);
+        }
         self.write_placed(inst, s.proceed_count(), count_phi, None);
         self.write_placed(inst, s.proceed(), flag, None);
         Ok(())
@@ -981,6 +1123,14 @@ impl<'a> Lower<'a> {
     /// hits and keep samples of them.
     fn ray_committed(&mut self, inst: &Inst, b: usize, i: usize, s: Synthetic, site: &sites::Site) -> Result<(), Why> {
         let (rq, traced, ray) = self.open_query(s)?;
+        let (hit_origin, world_origin, miss_sentinel_in) = self
+            .ray_queries
+            .get(&s.site)
+            .map(|q| (q.hit_origin.clone(), q.world_origin, q.committed_sentinel))
+            .unwrap_or_else(|| {
+                let z = self.s.m.f32(0);
+                (HitOrigin::Single(s.site), [z, z, z], self.s.m.i32(COMMITTED_HIT_SENTINEL))
+            });
         let i32t = self.s.t.i32;
         let guard = self.guard(b, i)?;
         let c = self.cur;
@@ -1000,14 +1150,14 @@ impl<'a> Lower<'a> {
         } else {
             None
         };
-        let (j, out) = if extended {
+        let (j, out, sentinel_phi) = if extended {
             let (i1, f32t) = (self.s.t.i1, self.s.t.f32);
             let test = self.s.m.new_block();
             let read = self.s.m.new_block();
             let join = self.s.m.new_block();
             self.s.m.terminate(c, Term::CondBr(run, test, join));
             let status = self.s.op(test, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 184, &[rq]);
-            let one = self.s.m.i32(1);
+            let one = self.s.m.i32(COMMITTED_HIT_VALUE);
             let hit = self.s.m.cmp(test, pred::EQ, status, one);
             self.s.m.terminate(test, Term::CondBr(hit, read, join));
             let (fls, tru, zero, no_t) = (
@@ -1016,7 +1166,7 @@ impl<'a> Lower<'a> {
                 self.s.m.i32(0),
                 self.s.m.f32(0),
             );
-            let mut vals = vec![(tru, fls, fls)];
+            let mut vals = Vec::new();
             if needs_t {
                 let tv = self.s.op(read, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 200, &[rq]);
                 vals.push((tv, no_t, no_t));
@@ -1038,18 +1188,39 @@ impl<'a> Lower<'a> {
             let end = self.cur;
             vals.extend(flds.into_iter().map(|v| (v, zero, zero)));
             self.s.m.terminate(end, Term::Br(join));
-            let mut phis = Vec::with_capacity(vals.len());
+            let hit_phi_state = emit_hit_origin_sentinel_phi(
+                &mut self.s,
+                join,
+                hit_origin,
+                world_origin,
+                tru,
+                one,
+                miss_sentinel_in,
+                end,
+                Some((fls, miss_sentinel_in, test)),
+                (fls, zero, c),
+                false,
+                rq,
+            );
+            let mut phis = Vec::with_capacity(vals.len() + 1);
+            phis.push(hit_phi_state.hit);
             for (on_hit, on_miss, untraced) in vals {
                 let phi = self.s.m.phi(join, self.s.m.type_of(on_hit));
                 self.s.m.set_phi(phi, vec![(on_hit, end), (on_miss, test), (untraced, c)]);
                 phis.push(phi);
             }
-            (join, phis)
+            (join, phis, hit_phi_state.sentinel)
         } else {
-            self.committed_record(c, run, rq, needs_t, needs_front, counted, needs_bary, needs_fields)
+            let (join, phis) =
+                self.committed_record(c, run, rq, needs_t, needs_front, counted, needs_bary, needs_fields);
+            let one = self.s.m.i32(COMMITTED_HIT_VALUE);
+            let zero = self.s.m.i32(COMMITTED_HIT_SENTINEL);
+            let sent = self.s.m.select(join, phis[0], one, zero);
+            STAT_RAYQUERY_PHI_HIT_ORIGIN.fetch_add(1, Ordering::Relaxed);
+            (join, phis, sent)
         };
         self.cur = j;
-        let (fls, zero, one) = (self.s.m.bool(false), self.s.m.i32(0), self.s.m.i32(1));
+        let (fls, zero) = (self.s.m.bool(false), self.s.m.i32(COMMITTED_HIT_SENTINEL));
         let mut cursor = 0usize;
         let hit = out[cursor];
         cursor += 1;
@@ -1082,7 +1253,7 @@ impl<'a> Lower<'a> {
                 l.i32_of(v)
             };
             let v = match meaning {
-                Meaning::Hit | Meaning::Instance => self.s.m.select(j, hit, one, zero),
+                Meaning::Hit | Meaning::Instance => sentinel_phi,
                 Meaning::Zero => zero,
                 Meaning::CommittedTOrEntry => {
                     let e = at_e(self)?;
@@ -1429,9 +1600,90 @@ fn clamp_tmax_inf(s: &mut crate::emit::shader::Shader, c: usize, tmax: V) -> (V,
     (clamped_bits, clamped_tmax)
 }
 
+/// Result of propagating `HitOrigin` and `CommittedHitSentinel` across a merge block (`W18D-5`).
+#[allow(dead_code)]
+struct CommittedHitPhi {
+    origin: HitOrigin,
+    hit: V,
+    sentinel: V,
+    world_origin: [V; 3],
+    object_origin: Option<[V; 3]>,
+}
+
+/// Emits merge phis for `hit: i1`, `CommittedHitSentinel: i32`, and `HitOrigin`
+/// (`WorldRayOrigin` / optional `ObjectRayOrigin`, op `211` strictly inside `hit_block`)
+/// across `(hit_block, optional miss_block, untraced_block)`.
+#[allow(clippy::too_many_arguments)]
+fn emit_hit_origin_sentinel_phi(
+    s: &mut crate::emit::shader::Shader,
+    join: usize,
+    origin: HitOrigin,
+    world_origin: [V; 3],
+    hit_flag: V,
+    hit_sentinel: V,
+    miss_sentinel_val: V,
+    hit_block: usize,
+    miss: Option<(V, V, usize)>,
+    untraced: (V, V, usize),
+    fetch_object_origin: bool,
+    rq: V,
+) -> CommittedHitPhi {
+    let i1 = s.t.i1;
+    let i32t = s.t.i32;
+    let f32t = s.t.f32;
+    let hit_phi = s.m.phi(join, i1);
+    let mut hit_in = vec![(hit_flag, hit_block)];
+    if let Some((m_hit, _, m_blk)) = miss {
+        hit_in.push((m_hit, m_blk));
+    }
+    hit_in.push((untraced.0, untraced.2));
+    s.m.set_phi(hit_phi, hit_in);
+
+    let sent_phi = s.m.phi(join, i32t);
+    let mut sent_in = vec![(hit_sentinel, hit_block)];
+    if let Some((_, m_sent, m_blk)) = miss {
+        sent_in.push((m_sent, m_blk));
+    }
+    sent_in.push((untraced.1, untraced.2));
+    s.m.set_phi(sent_phi, sent_in);
+
+    let zero_f = s.m.f32(0);
+    let object_origin = if fetch_object_origin {
+        let obj_hit: [V; 3] = std::array::from_fn(|k| {
+            let comp = s.m.i8(k as u8);
+            // DXIL opcode 211: RayQuery_CommittedObjectRayOrigin (hit-guarded block only).
+            s.op(hit_block, "rayQuery_StateVector.f32", Attr::ReadOnly, f32t, 211, &[rq, comp])
+        });
+        Some(std::array::from_fn(|k| {
+            let phi = s.m.phi(join, f32t);
+            let mut inc = vec![(obj_hit[k], hit_block)];
+            if let Some((_, _, m_blk)) = miss {
+                inc.push((zero_f, m_blk));
+            }
+            inc.push((zero_f, untraced.2));
+            s.m.set_phi(phi, inc);
+            phi
+        }))
+    } else {
+        None
+    };
+
+    let _ = miss_sentinel_val;
+    STAT_RAYQUERY_PHI_HIT_ORIGIN.fetch_add(1, Ordering::Relaxed);
+    CommittedHitPhi {
+        origin,
+        hit: hit_phi,
+        sentinel: sent_phi,
+        world_origin,
+        object_origin,
+    }
+}
+
 /// Checks that the ray is ordered (no NaN) and its non-negative lower bound fits inside TMax,
 /// clamping `+Inf` `TMax` to `f32::MAX` (`WL-D1`) BEFORE ordering checks so `tmin == +Inf,
 /// tmax == +Inf` is cleanly rejected instead of passing `TMin > TMax` to `TraceRayInline`.
+/// Dynamic `tmin` additionally validates bitwise IEEE-754 finiteness
+/// `(asuint(tmin) & 0x7F80_0000) != 0x7F80_0000` (zero `fcmp`, zero `isfinite()`).
 /// Compares the endpoint bits so the guard agrees with the range passed to TraceRayInline
 /// even when floating-point comparisons flush subnormals (`larpcity/larp#4550`), and uses
 /// bit-exact integer NaN detection (`umax(bitcast(v) & 0x7FFF_FFFF) <= 0x7F80_0000`) instead
@@ -1449,6 +1701,7 @@ fn emit_ray_valid(
     let i32t = s.t.i32;
     let inf = s.m.i32(f32::INFINITY.to_bits());
     let abs_mask = s.m.i32(0x7FFF_FFFF);
+    let exp_mask = s.m.i32(0x7F80_0000);
     let (max_bits, clamped_tmax) = clamp_tmax_inf(s, c, tmax);
     let neg_zero = s.m.i32((-0.0_f32).to_bits());
     let max_is_neg_zero = s.m.cmp(c, pred::EQ, max_bits, neg_zero);
@@ -1471,11 +1724,15 @@ fn emit_ray_valid(
             // A signed comparison rejects negative TMax, except that -0 is the same endpoint as +0.
             let max_key = s.m.select(c, max_is_neg_zero, zero, max_bits);
             let in_order = s.m.cmp(c, pred::SLE, bits, max_key);
+            // Bitwise IEEE-754 finite guard for dynamic `tmin`: `(asuint(tmin) & 0x7F800000) != 0x7F800000`.
+            let tmin_exp = s.m.bin(c, Bin::And, bits, exp_mask);
+            let tmin_finite = s.m.cmp(c, pred::NE, tmin_exp, exp_mask);
+            let order_ok = s.m.bin(c, Bin::And, in_order, tmin_finite);
             // Bit-exact non-NaN check on original `tmin` & `tmax` folded into `max_abs`.
             let min_mag = s.m.bin(c, Bin::And, min_bits, abs_mask);
             let max_mag = s.m.bin(c, Bin::And, max_bits, abs_mask);
             let endpoints_mag = s.op(c, "binary.i32", Attr::ReadNone, i32t, 39, &[min_mag, max_mag]);
-            (in_order, clamped, Some(endpoints_mag))
+            (order_ok, clamped, Some(endpoints_mag))
         };
     for &v in origin.iter().chain(&direction) {
         let bits = s.m.cast(c, Cast::Bitcast, v, i32t);
@@ -1667,5 +1924,88 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn hit_origin_join_tracks_none_single_and_multi() {
+        let mut a = HitOrigin::None;
+        a = a.join(&HitOrigin::Single(3));
+        assert_eq!(a, HitOrigin::Single(3));
+        assert_eq!(a.join(&HitOrigin::Single(3)), HitOrigin::Single(3));
+        let multi = a.join(&HitOrigin::Single(7));
+        let expected: BTreeSet<u32> = [3, 7].into_iter().collect();
+        assert_eq!(multi, HitOrigin::Multi(expected.clone()));
+        let expected3: BTreeSet<u32> = [3, 7, 9].into_iter().collect();
+        assert_eq!(multi.join(&HitOrigin::Single(9)), HitOrigin::Multi(expected3));
+    }
+
+    #[test]
+    fn hit_origin_sentinel_phi_propagates_and_guards_object_origin() {
+        let before = rayquery_phi_hit_origin_count();
+        let mut s = Shader::new(false);
+        let entry = s.entry;
+        let rq_flags = s.m.i32(0);
+        let rq = s.op(entry, "allocateRayQuery", Attr::NoUnwind, s.t.i32, 178, &[rq_flags]);
+        let hit_blk = s.m.new_block();
+        let miss_blk = s.m.new_block();
+        let join = s.m.new_block();
+        let cond = s.m.bool(true);
+        s.m.terminate(entry, Term::CondBr(cond, hit_blk, join));
+        s.m.terminate(hit_blk, Term::Br(join));
+        s.m.terminate(miss_blk, Term::Br(join));
+        let tru = s.m.bool(true);
+        let fls = s.m.bool(false);
+        let one = s.m.i32(COMMITTED_HIT_VALUE);
+        let zero = s.m.i32(COMMITTED_HIT_SENTINEL);
+        let origin = [
+            s.m.f32(1.0_f32.to_bits()),
+            s.m.f32(2.0_f32.to_bits()),
+            s.m.f32(3.0_f32.to_bits()),
+        ];
+        let phi = emit_hit_origin_sentinel_phi(
+            &mut s,
+            join,
+            HitOrigin::Single(42),
+            origin,
+            tru,
+            one,
+            zero,
+            hit_blk,
+            Some((fls, zero, miss_blk)),
+            (fls, zero, entry),
+            true,
+            rq,
+        );
+        assert_eq!(phi.origin, HitOrigin::Single(42));
+        assert!(phi.object_origin.is_some());
+        s.m.terminate(join, Term::Ret);
+        let ir = s.m.print_ir();
+        assert!(rayquery_phi_hit_origin_count() > before);
+        assert!(ir.contains("Int(211)"), "expected CommittedObjectRayOrigin opcode 211:\n{ir}");
+        assert!(!ir.contains("fcmp"), "hit_origin_sentinel_phi must not emit fcmp:\n{ir}");
+        assert!(!ir.contains("isfinite"), "must never emit SM6 isfinite:\n{ir}");
+    }
+
+    #[test]
+    fn emit_ray_valid_dynamic_tmin_uses_bitwise_finite_guard() {
+        let mut s = Shader::new(false);
+        let entry = s.entry;
+        let dyn_tmin = s.m.f32(0.25_f32.to_bits());
+        let tmax = s.m.f32(100.0_f32.to_bits());
+        let origin = [s.m.f32(0); 3];
+        let dir = [s.m.f32(0), s.m.f32(0), s.m.f32(1.0_f32.to_bits())];
+        let (_valid, _tmin_out, _tmax_out) =
+            emit_ray_valid(&mut s, entry, dyn_tmin, true, tmax, origin, dir);
+        let ir = s.m.print_ir();
+        assert!(
+            ir.contains("2139095040"),
+            "expected bitwise exponent mask 0x7F80_0000 in dynamic tmin check:\n{ir}"
+        );
+        assert!(
+            ir.contains("Cmp(33,"),
+            "expected bitwise (asuint(tmin) & 0x7F80_0000) != 0x7F80_0000 (ICMP_NE=33) check:\n{ir}"
+        );
+        assert!(!ir.contains("fcmp"), "dynamic tmin guard must not emit fcmp:\n{ir}");
+        assert!(!ir.contains("isfinite"), "must never emit SM6 isfinite:\n{ir}");
     }
 }

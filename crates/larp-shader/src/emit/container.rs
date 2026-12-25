@@ -116,6 +116,530 @@ pub(crate) fn signature(elements: &[SigElement], input: bool) -> Vec<u8> {
     out
 }
 
+/// Inspects LLVM 3.7 bitcode (`BC\xC0\xDE`) for surviving `addrspace(3)`
+/// (groupshared / LDS) `GLOBALVAR` declarations and sums their byte size.
+///
+/// Handles both unabbreviated records (emitted by `Module::write()`) and
+/// abbreviated bitcode with `BLOCKINFO_BLOCK` / `DEFINE_ABBREV` (emitted by
+/// `dxcompiler.dll`). Returns `Some(0)` when no `addrspace(3)` global survives
+/// (or all surviving ones are zero-length), `Some(bytes)` when live LDS globals
+/// survive (each rounded up to 4-byte allocation alignment), or `None` if the
+/// bitcode is malformed or contains an unsized/unsupported LDS type (fail closed).
+pub(crate) fn bitcode_live_lds_bytes(bitcode: &[u8]) -> Option<u32> {
+    const BLOCKINFO_BLOCK: u64 = 0;
+    const MODULE_BLOCK: u64 = 8;
+    const TYPE_BLOCK: u64 = 17;
+
+    const END_BLOCK: u64 = 0;
+    const ENTER_SUBBLOCK: u64 = 1;
+    const DEFINE_ABBREV: u64 = 2;
+    const UNABBREV_RECORD: u64 = 3;
+
+    const MAX_RECORDS_GUARD: usize = 65_536;
+
+    #[derive(Clone, Copy)]
+    enum AbbrevOp {
+        Literal(u64),
+        Fixed(u32),
+        Vbr(u32),
+        Char6,
+    }
+
+    #[derive(Clone)]
+    enum AbbrevItem {
+        Scalar(AbbrevOp),
+        Array(AbbrevOp),
+        Blob,
+    }
+
+    enum BcType {
+        Scalar { bytes: u64, align: u64 },
+        Ptr { pointee: usize, space: u32 },
+        Array { count: u64, elem: usize },
+        Vector { count: u64, elem: usize },
+        Struct { fields: Vec<usize>, packed: bool },
+        Unsized,
+    }
+
+    struct Bits<'a> {
+        data: &'a [u8],
+        pos: usize,
+    }
+
+    impl<'a> Bits<'a> {
+        fn new(data: &'a [u8]) -> Self {
+            Self { data, pos: 0 }
+        }
+
+        fn remaining(&self) -> usize {
+            self.data.len().saturating_mul(8).saturating_sub(self.pos)
+        }
+
+        fn read(&mut self, width: u32) -> Option<u64> {
+            if width == 0 {
+                return Some(0);
+            }
+            if width > 64 || self.remaining() < width as usize {
+                return None;
+            }
+            let mut out = 0u64;
+            let mut got = 0u32;
+            while got < width {
+                let byte = *self.data.get(self.pos / 8)? as u64;
+                let bit = (self.pos % 8) as u32;
+                let take = (width - got).min(8 - bit);
+                let mask = if take == 8 { 0xff } else { (1u64 << take) - 1 };
+                out |= ((byte >> bit) & mask) << got;
+                self.pos += take as usize;
+                got += take;
+            }
+            Some(out)
+        }
+
+        fn vbr(&mut self, width: u32) -> Option<u64> {
+            if width < 2 || width > 32 {
+                return None;
+            }
+            let data_bits = width - 1;
+            let data_mask = (1u64 << data_bits) - 1;
+            let cont_bit = 1u64 << data_bits;
+            let mut out = 0u64;
+            let mut shift = 0u32;
+            loop {
+                let chunk = self.read(width)?;
+                let piece = chunk & data_mask;
+                if shift >= 64 || (shift > 0 && (piece << shift) >> shift != piece) {
+                    return None;
+                }
+                out |= piece << shift;
+                if chunk & cont_bit == 0 {
+                    return Some(out);
+                }
+                shift = shift.checked_add(data_bits)?;
+            }
+        }
+
+        fn align32(&mut self) -> Option<()> {
+            let aligned = self.pos.checked_add(31)? & !31;
+            if aligned > self.data.len().checked_mul(8)? {
+                return None;
+            }
+            self.pos = aligned;
+            Some(())
+        }
+
+        fn skip_bits(&mut self, n: usize) -> Option<()> {
+            if self.remaining() < n {
+                return None;
+            }
+            self.pos += n;
+            Some(())
+        }
+
+        fn read_abbrev_op(&mut self) -> Option<AbbrevOp> {
+            let is_lit = self.read(1)?;
+            if is_lit == 1 {
+                return Some(AbbrevOp::Literal(self.vbr(8)?));
+            }
+            match self.read(3)? {
+                1 => Some(AbbrevOp::Fixed(self.vbr(5)? as u32)),
+                2 => Some(AbbrevOp::Vbr(self.vbr(5)? as u32)),
+                4 => Some(AbbrevOp::Char6),
+                _ => None,
+            }
+        }
+
+        fn read_define_abbrev(&mut self) -> Option<Vec<AbbrevItem>> {
+            let count = self.vbr(5)? as usize;
+            if count == 0 || count > 256 {
+                return None;
+            }
+            let mut items = Vec::with_capacity(count);
+            let mut i = 0;
+            while i < count {
+                let is_lit = self.read(1)?;
+                if is_lit == 1 {
+                    items.push(AbbrevItem::Scalar(AbbrevOp::Literal(self.vbr(8)?)));
+                    i += 1;
+                    continue;
+                }
+                match self.read(3)? {
+                    1 => items.push(AbbrevItem::Scalar(AbbrevOp::Fixed(self.vbr(5)? as u32))),
+                    2 => items.push(AbbrevItem::Scalar(AbbrevOp::Vbr(self.vbr(5)? as u32))),
+                    3 => {
+                        if i + 2 != count {
+                            return None;
+                        }
+                        let elem = self.read_abbrev_op()?;
+                        items.push(AbbrevItem::Array(elem));
+                        break;
+                    }
+                    4 => items.push(AbbrevItem::Scalar(AbbrevOp::Char6)),
+                    5 => {
+                        if i + 1 != count {
+                            return None;
+                        }
+                        items.push(AbbrevItem::Blob);
+                        break;
+                    }
+                    _ => return None,
+                }
+                i += 1;
+            }
+            Some(items)
+        }
+
+        fn eval_op(&mut self, op: AbbrevOp) -> Option<u64> {
+            match op {
+                AbbrevOp::Literal(v) => Some(v),
+                AbbrevOp::Fixed(w) => self.read(w),
+                AbbrevOp::Vbr(w) => self.vbr(w),
+                AbbrevOp::Char6 => {
+                    let c = self.read(6)? as u8;
+                    let ch = match c {
+                        0..=25 => b'a' + c,
+                        26..=51 => b'A' + (c - 26),
+                        52..=61 => b'0' + (c - 52),
+                        62 => b'.',
+                        63 => b'_',
+                        _ => return None,
+                    };
+                    Some(u64::from(ch))
+                }
+            }
+        }
+
+        fn read_record(&mut self, abbrev_id: u64, abbrevs: &[Vec<AbbrevItem>], out: &mut Vec<u64>) -> Option<Option<u64>> {
+            out.clear();
+            if abbrev_id == UNABBREV_RECORD {
+                let code = self.vbr(6)?;
+                let len = self.vbr(6)? as usize;
+                if len > MAX_RECORDS_GUARD {
+                    return None;
+                }
+                out.reserve(len);
+                for _ in 0..len {
+                    out.push(self.vbr(6)?);
+                }
+                return Some(Some(code));
+            }
+            let idx = usize::try_from(abbrev_id.checked_sub(4)?).ok()?;
+            let items = abbrevs.get(idx)?;
+            let mut code = None;
+            let mut push_val = |v: u64| {
+                if code.is_none() {
+                    code = Some(v);
+                } else {
+                    out.push(v);
+                }
+            };
+            for item in items {
+                match *item {
+                    AbbrevItem::Scalar(op) => push_val(self.eval_op(op)?),
+                    AbbrevItem::Array(elem) => {
+                        let len = self.vbr(6)? as usize;
+                        if len > MAX_RECORDS_GUARD {
+                            return None;
+                        }
+                        for _ in 0..len {
+                            push_val(self.eval_op(elem)?);
+                        }
+                    }
+                    AbbrevItem::Blob => {
+                        let len = self.vbr(6)? as usize;
+                        self.align32()?;
+                        self.skip_bits(len.checked_mul(8)?)?;
+                        self.align32()?;
+                        return Some(None);
+                    }
+                }
+            }
+            Some(code)
+        }
+    }
+
+    fn type_layout(types: &[BcType], idx: usize, depth: u32) -> Option<(u64, u64)> {
+        if depth > 16 {
+            return None;
+        }
+        match types.get(idx)? {
+            BcType::Scalar { bytes, align } => Some((*bytes, *align)),
+            BcType::Array { count, elem } => {
+                if *count == 0 {
+                    let (_, align) = type_layout(types, *elem, depth + 1)?;
+                    return Some((0, align));
+                }
+                let (size, align) = type_layout(types, *elem, depth + 1)?;
+                let stride = size.checked_next_multiple_of(align.max(1))?;
+                Some((stride.checked_mul(*count)?, align.max(1)))
+            }
+            BcType::Vector { count, elem } => {
+                let (size, align) = type_layout(types, *elem, depth + 1)?;
+                let total = size.checked_mul(*count)?;
+                let vec_align = total.next_power_of_two().max(align).min(16);
+                Some((total, vec_align))
+            }
+            BcType::Struct { fields, packed } => {
+                let mut offset = 0u64;
+                let mut max_align = 1u64;
+                for &f in fields {
+                    let (size, align) = type_layout(types, f, depth + 1)?;
+                    let eff_align = if *packed { 1 } else { align.max(1) };
+                    offset = offset.checked_next_multiple_of(eff_align)?;
+                    offset = offset.checked_add(size)?;
+                    max_align = max_align.max(eff_align);
+                }
+                let total = if *packed {
+                    offset
+                } else {
+                    offset.checked_next_multiple_of(max_align)?
+                };
+                Some((total, max_align))
+            }
+            BcType::Ptr { .. } | BcType::Unsized => None,
+        }
+    }
+
+    fn parse_blockinfo(
+        r: &mut Bits<'_>,
+        abbrev_w: u32,
+        defaults: &mut std::collections::HashMap<u64, Vec<Vec<AbbrevItem>>>,
+    ) -> Option<()> {
+        let mut ops = Vec::new();
+        let mut current_bid: Option<u64> = None;
+        loop {
+            let abbrev = r.read(abbrev_w)?;
+            match abbrev {
+                END_BLOCK => {
+                    r.align32()?;
+                    return Some(());
+                }
+                ENTER_SUBBLOCK => {
+                    let _bid = r.vbr(8)?;
+                    let _nw = r.vbr(4)?;
+                    r.align32()?;
+                    let words = r.read(32)? as usize;
+                    r.skip_bits(words.checked_mul(32)?)?;
+                }
+                DEFINE_ABBREV => {
+                    let ab = r.read_define_abbrev()?;
+                    if let Some(bid) = current_bid {
+                        let list = defaults.entry(bid).or_default();
+                        if list.len() > MAX_RECORDS_GUARD {
+                            return None;
+                        }
+                        list.push(ab);
+                    }
+                }
+                other => {
+                    if let Some(1) = r.read_record(other, &[], &mut ops)? {
+                        current_bid = ops.first().copied();
+                    }
+                }
+            }
+        }
+    }
+
+    fn parse_type_block(
+        r: &mut Bits<'_>,
+        abbrev_w: u32,
+        defaults: &std::collections::HashMap<u64, Vec<Vec<AbbrevItem>>>,
+        types: &mut Vec<BcType>,
+    ) -> Option<()> {
+        let mut abbrevs = defaults.get(&TYPE_BLOCK).cloned().unwrap_or_default();
+        let mut ops = Vec::new();
+        loop {
+            let abbrev = r.read(abbrev_w)?;
+            match abbrev {
+                END_BLOCK => {
+                    r.align32()?;
+                    return Some(());
+                }
+                ENTER_SUBBLOCK => {
+                    let _bid = r.vbr(8)?;
+                    let _nw = r.vbr(4)?;
+                    r.align32()?;
+                    let words = r.read(32)? as usize;
+                    r.skip_bits(words.checked_mul(32)?)?;
+                }
+                DEFINE_ABBREV => {
+                    if abbrevs.len() > MAX_RECORDS_GUARD {
+                        return None;
+                    }
+                    abbrevs.push(r.read_define_abbrev()?);
+                }
+                other => {
+                    let Some(code) = r.read_record(other, &abbrevs, &mut ops)? else {
+                        continue;
+                    };
+                    if types.len() > MAX_RECORDS_GUARD {
+                        return None;
+                    }
+                    match code {
+                        1 | 19 => {} // NUMENTRY / STRUCT_NAME
+                        2 | 5 | 6 | 9 | 13 | 14 | 15 | 16 | 21 => types.push(BcType::Unsized),
+                        3 => types.push(BcType::Scalar { bytes: 4, align: 4 }),
+                        4 => types.push(BcType::Scalar { bytes: 8, align: 8 }),
+                        7 => {
+                            let bits = *ops.first()?;
+                            let bytes = bits.div_ceil(8).max(1);
+                            let align = bytes.next_power_of_two().min(8);
+                            types.push(BcType::Scalar { bytes, align });
+                        }
+                        8 => {
+                            let pointee = usize::try_from(*ops.first()?).ok()?;
+                            let space = u32::try_from(ops.get(1).copied().unwrap_or(0)).ok()?;
+                            types.push(BcType::Ptr { pointee, space });
+                        }
+                        10 => types.push(BcType::Scalar { bytes: 2, align: 2 }),
+                        11 => {
+                            let count = *ops.first()?;
+                            let elem = usize::try_from(*ops.get(1)?).ok()?;
+                            types.push(BcType::Array { count, elem });
+                        }
+                        12 => {
+                            let count = *ops.first()?;
+                            let elem = usize::try_from(*ops.get(1)?).ok()?;
+                            types.push(BcType::Vector { count, elem });
+                        }
+                        18 | 20 => {
+                            let packed = ops.first().copied().unwrap_or(0) != 0;
+                            let mut fields = Vec::with_capacity(ops.len().saturating_sub(1));
+                            for &f in ops.iter().skip(1) {
+                                fields.push(usize::try_from(f).ok()?);
+                            }
+                            types.push(BcType::Struct { fields, packed });
+                        }
+                        _ => types.push(BcType::Unsized),
+                    }
+                }
+            }
+        }
+    }
+
+    if bitcode.len() < 8 || &bitcode[0..4] != b"BC\xC0\xDE" {
+        return None;
+    }
+    let mut r = Bits::new(&bitcode[4..]);
+    let mut defaults: std::collections::HashMap<u64, Vec<Vec<AbbrevItem>>> =
+        std::collections::HashMap::new();
+    let mut types: Vec<BcType> = Vec::new();
+    let mut lds_globals: Vec<(usize, bool)> = Vec::new();
+    let mut saw_module = false;
+
+    while r.remaining() >= 2 {
+        let abbrev = r.read(2)?;
+        if abbrev == END_BLOCK {
+            break;
+        }
+        if abbrev != ENTER_SUBBLOCK {
+            return None;
+        }
+        let bid = r.vbr(8)?;
+        let nw = r.vbr(4)? as u32;
+        r.align32()?;
+        let words = r.read(32)? as usize;
+        let end_pos = r.pos.checked_add(words.checked_mul(32)?)?;
+        if end_pos > r.data.len().checked_mul(8)? {
+            return None;
+        }
+        if bid == BLOCKINFO_BLOCK {
+            parse_blockinfo(&mut r, nw, &mut defaults)?;
+            r.pos = end_pos;
+            continue;
+        }
+        if bid != MODULE_BLOCK {
+            r.pos = end_pos;
+            continue;
+        }
+        saw_module = true;
+        let mut abbrevs = defaults.get(&MODULE_BLOCK).cloned().unwrap_or_default();
+        let mut ops = Vec::new();
+        while r.pos < end_pos {
+            let ab = r.read(nw)?;
+            match ab {
+                END_BLOCK => {
+                    r.align32()?;
+                    break;
+                }
+                ENTER_SUBBLOCK => {
+                    let sub_id = r.vbr(8)?;
+                    let sub_w = r.vbr(4)? as u32;
+                    r.align32()?;
+                    let sub_words = r.read(32)? as usize;
+                    let sub_end = r.pos.checked_add(sub_words.checked_mul(32)?)?;
+                    if sub_end > end_pos {
+                        return None;
+                    }
+                    match sub_id {
+                        BLOCKINFO_BLOCK => {
+                            let prev_len = defaults.get(&MODULE_BLOCK).map_or(0, Vec::len);
+                            parse_blockinfo(&mut r, sub_w, &mut defaults)?;
+                            if let Some(list) = defaults.get(&MODULE_BLOCK)
+                                && list.len() > prev_len
+                            {
+                                let added = list[prev_len..].iter().cloned();
+                                let tail = abbrevs.split_off(prev_len.min(abbrevs.len()));
+                                abbrevs.extend(added);
+                                abbrevs.extend(tail);
+                            }
+                        }
+                        TYPE_BLOCK => parse_type_block(&mut r, sub_w, &defaults, &mut types)?,
+                        _ => {}
+                    }
+                    r.pos = sub_end;
+                }
+                DEFINE_ABBREV => {
+                    if abbrevs.len() > MAX_RECORDS_GUARD {
+                        return None;
+                    }
+                    abbrevs.push(r.read_define_abbrev()?);
+                }
+                other => {
+                    if let Some(7) = r.read_record(other, &abbrevs, &mut ops)? {
+                        if ops.len() < 2 {
+                            return None;
+                        }
+                        let ty_idx = usize::try_from(ops[0]).ok()?;
+                        let flags = ops[1];
+                        let explicit_type = (flags & 2) != 0;
+                        if explicit_type {
+                            let space = (flags >> 2) as u32;
+                            if space == 3 {
+                                lds_globals.push((ty_idx, true));
+                            }
+                        } else {
+                            lds_globals.push((ty_idx, false));
+                        }
+                    }
+                }
+            }
+        }
+        r.pos = end_pos;
+    }
+
+    if !saw_module {
+        return None;
+    }
+    let mut total_bytes = 0u64;
+    for (ty_idx, explicit_type) in lds_globals {
+        let pointee = if explicit_type {
+            ty_idx
+        } else {
+            match types.get(ty_idx)? {
+                BcType::Ptr { pointee, space: 3 } => *pointee,
+                BcType::Ptr { .. } => continue,
+                _ => return None,
+            }
+        };
+        let (size, _) = type_layout(&types, pointee, 0)?;
+        if size > 0 {
+            total_bytes = total_bytes.checked_add(size.checked_next_multiple_of(4)?)?;
+        }
+    }
+    u32::try_from(total_bytes).ok()
+}
+
 /// The most a mesh shader's outputs may take, in bytes (D3D12).
 pub(crate) const MESH_OUTPUT_LIMIT: u64 = 32 * 1024;
 
@@ -712,6 +1236,153 @@ mod tests {
         for len in (0..=200).chain([511, 512, 1023, 1024, 4096]) {
             assert_eq!(hash(&buf[..len]), hash_reference(&buf[..len]), "mismatch at len={len}");
         }
+    }
+
+    #[test]
+    fn bitcode_live_lds_bytes_handles_unabbrev_abbreviated_and_malformed() {
+        use super::super::bitcode::{Bin, Term};
+        use super::super::shader::Shader;
+
+        // 1. No addrspace(3) globals -> Some(0).
+        let mut s_none = Shader::new(false);
+        s_none.threads = Some([64, 1, 1]);
+        let b0 = s_none.entry;
+        let z = s_none.m.i32(0);
+        let _ = s_none.m.bin(b0, Bin::Add, z, z);
+        s_none.m.terminate(b0, Term::Ret);
+        let bc_none = s_none.m.write();
+        assert_eq!(bitcode_live_lds_bytes(&bc_none), Some(0));
+
+        // 2. [0 x i32] addrspace(3) -> Some(0).
+        let mut s_zero = Shader::new(false);
+        s_zero.threads = Some([64, 1, 1]);
+        s_zero.lds_dwords = 0;
+        let _ = s_zero.lds();
+        s_zero.m.terminate(s_zero.entry, Term::Ret);
+        assert_eq!(bitcode_live_lds_bytes(&s_zero.m.write()), Some(0));
+
+        // 3. [64 x i32] addrspace(3) -> Some(256).
+        let mut s_live = Shader::new(false);
+        s_live.threads = Some([64, 1, 1]);
+        s_live.lds_dwords = 64;
+        let lds = s_live.lds();
+        let i0 = s_live.m.i32(0);
+        let p0 = s_live.m.element(s_live.entry, lds, i0);
+        s_live.m.store(s_live.entry, p0, i0);
+        s_live.m.terminate(s_live.entry, Term::Ret);
+        assert_eq!(bitcode_live_lds_bytes(&s_live.m.write()), Some(256));
+
+        // 4. Multiple addrspace(3) globals (struct + array) + non-explicit-type ptr GLOBALVAR.
+        struct BitOut {
+            bytes: Vec<u8>,
+            cur: u64,
+            bits: u32,
+        }
+        impl BitOut {
+            fn new() -> Self {
+                Self { bytes: b"BC\xC0\xDE".to_vec(), cur: 0, bits: 0 }
+            }
+            fn emit(&mut self, v: u64, w: u32) {
+                self.cur |= v << self.bits;
+                self.bits += w;
+                while self.bits >= 8 {
+                    self.bytes.push(self.cur as u8);
+                    self.cur >>= 8;
+                    self.bits -= 8;
+                }
+            }
+            fn vbr(&mut self, mut v: u64, w: u32) {
+                let d = w - 1;
+                let mask = (1u64 << d) - 1;
+                while v >= (1u64 << d) {
+                    self.emit((v & mask) | (1u64 << d), w);
+                    v >>= d;
+                }
+                self.emit(v, w);
+            }
+            fn align32(&mut self) {
+                while self.bits != 0 || self.bytes.len() % 4 != 0 {
+                    self.emit(0, 1);
+                }
+            }
+            fn enter(&mut self, id: u64, w: u32, cur_w: u32) -> usize {
+                self.emit(1, cur_w);
+                self.vbr(id, 8);
+                self.vbr(u64::from(w), 4);
+                self.align32();
+                let patch = self.bytes.len();
+                self.bytes.extend_from_slice(&0u32.to_le_bytes());
+                patch
+            }
+            fn exit(&mut self, patch: usize, cur_w: u32) {
+                self.emit(0, cur_w);
+                self.align32();
+                let words = ((self.bytes.len() - (patch + 4)) / 4) as u32;
+                self.bytes[patch..patch + 4].copy_from_slice(&words.to_le_bytes());
+            }
+            fn unabbrev(&mut self, code: u64, ops: &[u64], cur_w: u32) {
+                self.emit(3, cur_w);
+                self.vbr(code, 6);
+                self.vbr(ops.len() as u64, 6);
+                for &o in ops {
+                    self.vbr(o, 6);
+                }
+            }
+            fn finish(mut self) -> Vec<u8> {
+                self.align32();
+                self.bytes
+            }
+        }
+        let mut bw = BitOut::new();
+        let mp = bw.enter(8, 3, 2); // MODULE_BLOCK
+        // BLOCKINFO defining abbrev #4 for MODULE_BLOCK: [lit 7, vbr6, vbr6, lit 0, lit 0]
+        let bp = bw.enter(0, 2, 3);
+        bw.unabbrev(1, &[8], 2); // SETBID = MODULE_BLOCK
+        bw.emit(2, 2); // DEFINE_ABBREV
+        bw.vbr(5, 5); // 5 ops
+        // lit 7
+        bw.emit(1, 1);
+        bw.vbr(7, 8);
+        // vbr6 (ty)
+        bw.emit(0, 1);
+        bw.emit(2, 3);
+        bw.vbr(6, 5);
+        // vbr6 (flags)
+        bw.emit(0, 1);
+        bw.emit(2, 3);
+        bw.vbr(6, 5);
+        // lit 0 (init)
+        bw.emit(1, 1);
+        bw.vbr(0, 8);
+        // lit 0 (linkage)
+        bw.emit(1, 1);
+        bw.vbr(0, 8);
+        bw.exit(bp, 2);
+
+        let tp = bw.enter(17, 4, 3); // TYPE_BLOCK
+        bw.unabbrev(1, &[5], 4);
+        bw.unabbrev(7, &[32], 4); // 0: i32 (4B)
+        bw.unabbrev(7, &[64], 4); // 1: i64 (8B)
+        bw.unabbrev(18, &[0, 0, 1], 4); // 2: { i32, i64 } (16B padded)
+        bw.unabbrev(11, &[4, 2], 4); // 3: [4 x { i32, i64 }] (64B)
+        bw.unabbrev(8, &[3, 3], 4); // 4: ptr addrspace(3) to [4 x { i32, i64 }]
+        bw.exit(tp, 4);
+
+        // Emit abbreviated GLOBALVAR #4 referencing pointer type 4 (explicit_type = 0).
+        bw.emit(4, 3);
+        bw.vbr(4, 6);
+        bw.vbr(0, 6);
+        // Emit unabbreviated GLOBALVAR explicit_type=1, space=3 to [4 x { i32, i64 }] (64B).
+        bw.unabbrev(7, &[3, (3u64 << 2) | 2, 0, 0], 3);
+        // Emit unabbreviated GLOBALVAR space=0 (must NOT be counted).
+        bw.unabbrev(7, &[0, 2, 0, 0], 3);
+        bw.exit(mp, 3);
+        assert_eq!(bitcode_live_lds_bytes(&bw.finish()), Some(128));
+
+        // 5. Malformed/truncated bitcode -> None (fail closed).
+        assert_eq!(bitcode_live_lds_bytes(b""), None);
+        assert_eq!(bitcode_live_lds_bytes(b"NOPE1234"), None);
+        assert_eq!(bitcode_live_lds_bytes(b"BC\xC0\xDE\xff\xff\xff\xff"), None);
     }
 
     #[test]

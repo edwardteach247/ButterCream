@@ -2079,7 +2079,9 @@ pub fn direct_cbv() -> bool {
 
 /// Whether direct root-view promotion is active for any table view kind.
 pub fn direct_views() -> bool {
-    root_views() || (direct_alone() && (direct_cbv() || direct_buffers()))
+    root_views()
+        || (direct_alone() && (direct_cbv() || direct_buffers()))
+        || super::direct_sm66_bindless()
 }
 
 thread_local! {
@@ -2249,7 +2251,10 @@ fn direct_candidates_of(
                 .is_some_and(|u| u.kind == ResourceType::Srv);
             let buffers = every_kind
                 || (direct_buffers() && !super::by_hash::current_lowering().bounded_scalar_reads);
-            let constants = every_kind || root_views() || direct_cbv();
+            let constants = every_kind
+                || root_views()
+                || direct_cbv()
+                || super::direct_sm66_bindless();
             let read = (d.role == Role::Resource
                 && matches!(d.source, Source::Loaded { .. })
                 && if srv { buffers } else { constants })
@@ -2339,7 +2344,7 @@ fn direct_candidates_unified(
                 .max_by_key(|u| u.table_offset_dwords)
                 .is_some_and(|u| u.kind == ResourceType::Srv);
             let buffers = direct_buffers() && !super::by_hash::current_lowering().bounded_scalar_reads;
-            let constants = root_views() || direct_cbv();
+            let constants = root_views() || direct_cbv() || super::direct_sm66_bindless();
             let read = (d.role == Role::Resource
                 && matches!(d.source, Source::Loaded { .. })
                 && if srv { buffers } else { constants })
@@ -2564,6 +2569,46 @@ pub(crate) fn norm_quotient_consts(w: u32) -> (u32, u32) {
 const F16_RNE_STEP: u32 = 1024u32.wrapping_sub(1 << 23);
 /// [`Lower::f16_bits_rne`]: `bits(C) - (n - 113) * 2^10 - n * (2^23 - 2^10)`.
 const F16_RNE_K: u32 = (13 << 23) + (113 << 10);
+
+/// Added to a fetched 16-bit depth stand-in step before `v_cvt_u32_f32` (`Lower::fetched_step`):
+/// larger than 24-bit depth stand-in rounding error across all 65,536 values (`0.015625f32`),
+/// and too small to cross an integer step boundary (`skuza-oss/vodka#5124`).
+/// Adapted from `103-pinacolada fc397cd` / larp-ultimate v0.7 (GPL-3.0-or-later).
+const STEP_BIAS: f32 = 1.0 / 64.0;
+
+static STEP_BIAS_APPLIED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static AMD_NONUNIFORM_VGPR_MARKED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static WAVE_SCANS_LOWERED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static SM66_DIRECT_HEAP_OPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Stage 0 counter: 16-bit depth stand-in `STEP_BIAS` additions emitted (`WL2-D1 #5124`).
+pub fn step_bias_applied() -> u64 {
+    STEP_BIAS_APPLIED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Stage 0 counter: pixel heap handles marked `NonUniformResourceIndex` specifically by the
+/// AMD-gated extended VGPR/load/phi/`wavePrefixOp` provenance walk (`WL2-D2`).
+pub fn amd_nonuniform_vgpr_marked() -> u64 {
+    AMD_NONUNIFORM_VGPR_MARKED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Stage 0 counter: post-divergent-loop reductions/prefix scans lowered to native Wave32
+/// intrinsics instead of LDS `scan_blocks` (`WL2-D3`).
+pub fn wave_scans_lowered() -> u64 {
+    WAVE_SCANS_LOWERED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Stage 0 counter: direct SM 6.6 heap handles and promoted root-CBV handles emitted via
+/// `target_ir::TargetEmitter` (`FN2-SHD.4`).
+pub fn sm66_direct_heap_ops() -> u64 {
+    SM66_DIRECT_HEAP_OPS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[inline]
+pub(super) fn note_sm66_direct_heap_op() {
+    SM66_DIRECT_HEAP_OPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
 
 /// Whether an immediate console sampler rounds point-sampled coordinates (`trunc_coord`
 /// bit 27 clear, point mag/min filter bits 20-23 == 0, point or none mip filter bits 26-27 <= 1;
@@ -3171,6 +3216,8 @@ pub(super) struct Lower<'a> {
     /// Post-divergent-loop LDS-backed reduction/scan scratch `(base_dword, width, per_block)`
     /// (`57-larp-more-better` `5c6340c`, W11D-4a).
     pub(super) scan: Option<(u32, u32, Vec<bool>)>,
+    /// True when `scan` skipped LDS reservation and lowers through Wave32 intrinsics (`WL2-D3`).
+    scan_wave_only: bool,
     /// Guest LDS dword allocation before translator wave-exchange scratch (`18-larpcity-neo #164`).
     guest_lds_words: Option<u32>,
     /// Pre-lowering scalar-pressure predicate matching `opt.rs:2972` `OptProfile::Auto` tiers
@@ -9863,6 +9910,7 @@ impl<'a> Lower<'a> {
         let mut gone_slot: Option<u32> = None;
         let mut gone_pp: (u32, u32, u32) = (1, 1, 0);
         let mut scan: Option<(u32, u32, Vec<bool>)> = None;
+        let mut scan_wave_only = false;
         let mut guest_lds_words: Option<u32> = None;
         let mut bounds: Option<(u32, HashSet<Value>)> = None;
         let in_loop = &shared.in_loop[..];
@@ -10209,10 +10257,20 @@ impl<'a> Lower<'a> {
                 && !LOCAL_WAVES.get()
                 && let Some(every_scan) = every_scan
                 && let Some(blocks) = scan_blocks(p, x.st, &every_scan, exchange.is_none())
-                && s.lds_dwords.saturating_add(group.next_multiple_of(width)) <= 8192
             {
-                scan = Some((s.lds_dwords, width, blocks));
-                s.lds_dwords += group.next_multiple_of(width);
+                let use_wave_scan = super::wave_scans()
+                    && host_uses_wave32()
+                    && (width == 32 || (width == 64 && exchange.is_some()));
+                let dwords = if use_wave_scan {
+                    0
+                } else {
+                    group.next_multiple_of(width)
+                };
+                if s.lds_dwords.saturating_add(dwords) <= 8192 {
+                    scan = Some((s.lds_dwords, width, blocks));
+                    scan_wave_only = use_wave_scan;
+                    s.lds_dwords += dwords;
+                }
             }
             // A compute shader with a non-waterfall `v_readfirstlane_b32` must run at the
             // console's wave width on Wave64-capable hosts (AMD) so Wave32 passes do not
@@ -10541,6 +10599,7 @@ impl<'a> Lower<'a> {
             gone_slot,
             gone_own: None,
             scan,
+            scan_wave_only,
             guest_lds_words,
             high_scalar_pressure,
             bounds,
@@ -11195,6 +11254,23 @@ impl<'a> Lower<'a> {
         {
             return Err("a wave reduction in a mesh shader");
         }
+        let elides =
+            self.exchange.is_some() && prefix.is_none() && self.can_elide_reduction(op, src, mask);
+        let scans = self.scans(self.cur_ir)
+            && !elides
+            && (prefix.is_none() || matches!(op, Op::AddU | Op::AddF));
+        let wave_scan_ok = scans
+            && self.scan_wave_only
+            && host_uses_wave32()
+            && self.scan.as_ref().is_some_and(|&(_, w, _)| {
+                w == 32 || (w == 64 && self.exchange.is_some() && self.all_lanes(self.cur_ir))
+            });
+        if wave_scan_ok {
+            // Reconverge post-divergent-loop lanes at the group barrier before native Wave32
+            // intrinsic scan/reduction (`WL2-D3`, `103-pinacolada 22f8937` / `mandy d18ad6757`).
+            self.close_span();
+            self.group_sync(self.cur);
+        }
         let c = self.cur;
         let &m = self
             .x
@@ -11213,10 +11289,10 @@ impl<'a> Lower<'a> {
                 None => self.half_sum(x),
             };
         }
-        let elides =
-            self.exchange.is_some() && prefix.is_none() && self.can_elide_reduction(op, src, mask);
-        if self.scans(self.cur_ir) && !elides && (prefix.is_none() || matches!(op, Op::AddU | Op::AddF))
-        {
+        if scans && !wave_scan_ok {
+            if self.scan_wave_only {
+                return Err("a post-divergent wave scan without Wave32 reconvergence");
+            }
             return Ok(self.lds_reduction(op, x, prefix, ident));
         }
         let float = matches!(op, Op::AddF | Op::MinF | Op::MaxF);
@@ -11224,51 +11300,77 @@ impl<'a> Lower<'a> {
         let arg = if float { self.as_float(x) } else { x };
         let ty = if float { f32t } else { i32t };
         let sfx = if float { "f32" } else { "i32" };
-        let r = match (op, prefix) {
-            (Op::AddU | Op::AddF, Some(inclusive)) => {
-                let (k0, k1) = (self.s.m.i8(0), self.s.m.i8(1));
-                let r = self.s.op(
-                    c,
-                    &format!("wavePrefixOp.{sfx}"),
-                    Attr::NoUnwind,
-                    ty,
-                    121,
-                    &[arg, k0, k1],
-                );
-                if inclusive {
-                    self.s.m.bin(c, Bin::Add, r, arg)
-                } else {
-                    r
+        let r = if wave_scan_ok {
+            use super::target_ir::{MidIrVal, TargetEmitter, WaveScanOp, dxil_adapter::DxilDirectEmitter};
+            let scan_op = match op {
+                Op::AddU => WaveScanOp::AddU,
+                Op::AddF => WaveScanOp::AddF,
+                Op::MinU => WaveScanOp::MinU,
+                Op::MinI => WaveScanOp::MinI,
+                Op::MinF => WaveScanOp::MinF,
+                Op::MaxU => WaveScanOp::MaxU,
+                Op::MaxI => WaveScanOp::MaxI,
+                Op::MaxF => WaveScanOp::MaxF,
+                Op::And => WaveScanOp::And,
+                Op::Or => WaveScanOp::Or,
+                Op::Xor => WaveScanOp::Xor,
+                Op::AddH => unreachable!("handled above"),
+            };
+            let vals = [arg];
+            let mut emitter = DxilDirectEmitter::new(&mut self.s, c, &vals);
+            let emitted = match prefix {
+                Some(inclusive) => emitter.emit_wave_scan(scan_op, MidIrVal(0), inclusive)?,
+                None => emitter.emit_wave_reduce(scan_op, MidIrVal(0))?,
+            };
+            WAVE_SCANS_LOWERED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            emitted
+        } else {
+            match (op, prefix) {
+                (Op::AddU | Op::AddF, Some(inclusive)) => {
+                    let (k0, k1) = (self.s.m.i8(0), self.s.m.i8(1));
+                    let r = self.s.op(
+                        c,
+                        &format!("wavePrefixOp.{sfx}"),
+                        Attr::NoUnwind,
+                        ty,
+                        121,
+                        &[arg, k0, k1],
+                    );
+                    if inclusive {
+                        self.s.m.bin(c, Bin::Add, r, arg)
+                    } else {
+                        r
+                    }
                 }
-            }
-            (_, Some(_)) => return Err("a wave prefix of an operation other than a sum"),
-            (Op::Or | Op::And | Op::Xor, None) => {
-                let k = self.s.m.i8(match op {
-                    Op::And => 0,
-                    Op::Or => 1,
-                    _ => 2,
-                });
-                self.s
-                    .op(c, "waveActiveBit.i32", Attr::NoUnwind, i32t, 120, &[arg, k])
-            }
-            (_, None) => {
-                let (code, unsigned) = match op {
-                    Op::AddU => (0, 1),
-                    Op::AddF => (0, 0),
-                    Op::MinU => (2, 1),
-                    Op::MaxU => (3, 1),
-                    Op::MinI | Op::MinF => (2, 0),
-                    _ => (3, 0),
-                };
-                let (k, u) = (self.s.m.i8(code), self.s.m.i8(unsigned));
-                self.s.op(
-                    c,
-                    &format!("waveActiveOp.{sfx}"),
-                    Attr::NoUnwind,
-                    ty,
-                    119,
-                    &[arg, k, u],
-                )
+                (_, Some(_)) => return Err("a wave prefix of an operation other than a sum"),
+                (Op::Or | Op::And | Op::Xor, None) => {
+                    let k = self.s.m.i8(match op {
+                        Op::And => 0,
+                        Op::Or => 1,
+                        _ => 2,
+                    });
+                    self.s
+                        .op(c, "waveActiveBit.i32", Attr::NoUnwind, i32t, 120, &[arg, k])
+                }
+                (_, None) => {
+                    let (code, unsigned) = match op {
+                        Op::AddU => (0, 1),
+                        Op::AddF => (0, 0),
+                        Op::MinU => (2, 1),
+                        Op::MaxU => (3, 1),
+                        Op::MinI | Op::MinF => (2, 0),
+                        _ => (3, 0),
+                    };
+                    let (k, u) = (self.s.m.i8(code), self.s.m.i8(unsigned));
+                    self.s.op(
+                        c,
+                        &format!("waveActiveOp.{sfx}"),
+                        Attr::NoUnwind,
+                        ty,
+                        119,
+                        &[arg, k, u],
+                    )
+                }
             }
         };
         // two host waves of 32 hold the console's 64 lanes: their results combine
@@ -17080,14 +17182,26 @@ impl<'a> Lower<'a> {
 
     /// Whether the scalar load at `load` (a descriptor's) reads at an address made from a
     /// first-lane/lane read that helper lanes take their own value of ([`Self::helper_reads_own`],
-    /// `helper_own`), through scalar instructions and phis (`09-darner` `f5456b63`, `#1118`).
-    /// Its descriptor then may differ between lanes of the host wave, and a handle made from it
-    /// must say `NonUniformResourceIndex`: AMD compilers otherwise scalarise to one lane's
-    /// descriptor (RX 9070 XT TDR in `35dff737`).
+    /// `helper_own`). On non-AMD hosts this follows scalar instructions and phis only
+    /// (`09-darner` `f5456b63`, `#1118`, guaranteeing `0` NVIDIA digest diff). Strictly when
+    /// `host_amd() && nonuniform_helper_on()`, extends provenance through VGPR ops, memory/LDS
+    /// loads, phis, and `wavePrefixOp` (`WL2-D2`, `113-build-z3r0 abd1fd2`/`6731d44`,
+    /// GPL-3.0-or-later) while stopping at wave-uniform `Shape::Active` reductions.
     fn helper_address(&self, load: Site) -> bool {
         if self.helper_own.is_empty() || !super::nonuniform_helper_on() {
             return false;
         }
+        if self.helper_address_scalar(load) {
+            return true;
+        }
+        if super::nonuniform_helper_extended_on() && self.helper_address_extended_amd(load) {
+            AMD_NONUNIFORM_VGPR_MARKED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return true;
+        }
+        false
+    }
+
+    fn helper_address_scalar(&self, load: Site) -> bool {
         let p = self.x.p;
         let li = &p.blocks[load.0].insts[load.1];
         let mut todo: Vec<Value> = li
@@ -17121,6 +17235,86 @@ impl<'a> Lower<'a> {
                             .filter(|r| !matches!(r.0, Reg::V(_)))
                             .map(|r| r.1),
                     );
+                }
+            }
+        }
+        false
+    }
+
+    fn helper_address_extended_amd(&self, load: Site) -> bool {
+        let is_exec = |reg: Reg| matches!(reg, Reg::S(r) if r == EXEC || r == EXEC + 1);
+        let p = self.x.p;
+        let li = &p.blocks[load.0].insts[load.1];
+        let mut todo: Vec<Value> = li
+            .reads
+            .iter()
+            .filter(|r| !is_exec(r.0))
+            .map(|r| r.1)
+            .collect();
+        let mut seen: HashSet<Value> = HashSet::new();
+        while let Some(v) = todo.pop() {
+            if self.helper_own.contains(&v) {
+                return true;
+            }
+            if !seen.insert(v) {
+                continue;
+            }
+            if seen.len() > 4096 {
+                return true;
+            }
+            if let Some(&(b, i)) = self.phi_at.get(&v) {
+                todo.extend(p.blocks[b].phis[i].args.iter().copied());
+            } else if let Some(&b) = self.def_block.get(&v) {
+                // Distinguish per-lane `wavePrefixOp` (`Shape::Prefix`) from wave-uniform
+                // reductions (`Shape::Active` / `Shape::ActiveF64`), matching `113-build-z3r0 6731d44`.
+                if let Some(secs) = self.sections.get(&b)
+                    && let Some(shape) = secs.values().find_map(|sec| sec.shapes.get(&v))
+                {
+                    match *shape {
+                        super::wave::Shape::Prefix(_, src, mask, _, _) => {
+                            if self.helper_own.contains(&mask) {
+                                return true;
+                            }
+                            todo.push(src);
+                        }
+                        super::wave::Shape::Value(src) => todo.push(src),
+                        super::wave::Shape::Masked(src, mask, _) => {
+                            if self.helper_own.contains(&mask) {
+                                return true;
+                            }
+                            todo.push(src);
+                        }
+                        super::wave::Shape::K(_)
+                        | super::wave::Shape::Active(..)
+                        | super::wave::Shape::ActiveF64(..) => {}
+                    }
+                    continue;
+                }
+                let def = p.blocks[b]
+                    .insts
+                    .iter()
+                    .find(|i| i.writes.iter().any(|w| w.1 == v));
+                if let Some(def) = def {
+                    let nm = def.name();
+                    let propagates = nm != "v_readfirstlane_b32"
+                        && (nm.starts_with("s_")
+                            || nm.starts_with("v_")
+                            || nm.starts_with("buffer_load")
+                            || nm.starts_with("tbuffer_load")
+                            || nm.starts_with("image_load")
+                            || nm.starts_with("image_sample")
+                            || nm.starts_with("image_gather")
+                            || nm.starts_with("global_load")
+                            || nm.starts_with("flat_load")
+                            || nm.starts_with("ds_read"));
+                    if propagates {
+                        todo.extend(
+                            def.reads
+                                .iter()
+                                .filter(|r| !is_exec(r.0))
+                                .map(|r| r.1),
+                        );
+                    }
                 }
             }
         }
@@ -19003,8 +19197,19 @@ impl<'a> Lower<'a> {
                 else {
                     return Err(self.clash(place));
                 };
-                let as_cbv = direct_cbv() && !direct_buffers_srv();
-                let h = if as_cbv {
+                let as_cbv =
+                    (direct_cbv() || super::direct_sm66_bindless()) && !direct_buffers_srv();
+                let h = if as_cbv && super::direct_sm66_bindless() {
+                    use super::target_ir::{
+                        PromotedRootCbv, TargetEmitter, dxil_adapter::DxilDirectEmitter,
+                    };
+                    let mut emitter = DxilDirectEmitter::new(&mut self.s, self.cur, &[]);
+                    emitter.emit_promoted_cbv_load(&PromotedRootCbv {
+                        slot: d.root_slot,
+                        row: 0,
+                        dynamic_offset: false,
+                    })?
+                } else if as_cbv {
                     self.s.root_cbv_handle(d.root_slot)
                 } else {
                     self.s.root_srv_handle(d.root_slot)
@@ -20043,9 +20248,23 @@ impl<'a> Lower<'a> {
                 } else {
                     props
                 };
-                let h = self
-                    .s
-                    .heap_handle(self.cur, index, sampler, per_lane, props);
+                let h = if super::direct_sm66_bindless() {
+                    use super::target_ir::{
+                        DescriptorClass, DirectHeapAccess, MidIrVal, TargetEmitter,
+                        dxil_adapter::DxilDirectEmitter,
+                    };
+                    let vals = [index];
+                    let mut emitter = DxilDirectEmitter::new(&mut self.s, self.cur, &vals);
+                    emitter.emit_direct_heap_handle(&DirectHeapAccess {
+                        class: DescriptorClass::from_props(sampler, props.0),
+                        index: MidIrVal(0),
+                        non_uniform: per_lane,
+                        props,
+                    })?
+                } else {
+                    self.s
+                        .heap_handle(self.cur, index, sampler, per_lane, props)
+                };
                 self.handles.insert(key, h);
                 Ok(h)
             }
@@ -20510,7 +20729,17 @@ impl<'a> Lower<'a> {
                     if !end.is_some_and(|end| end <= d.end) {
                         return Err(self.clash(place));
                     }
-                    let h = if direct_cbv() {
+                    let h = if super::direct_sm66_bindless() {
+                        use super::target_ir::{
+                            PromotedRootCbv, TargetEmitter, dxil_adapter::DxilDirectEmitter,
+                        };
+                        let mut emitter = DxilDirectEmitter::new(&mut self.s, self.cur, &[]);
+                        emitter.emit_promoted_cbv_load(&PromotedRootCbv {
+                            slot: d.root_slot,
+                            row: 0,
+                            dynamic_offset: false,
+                        })?
+                    } else if direct_cbv() {
                         self.s.root_cbv_handle(d.root_slot)
                     } else {
                         self.s.root_srv_handle(d.root_slot)
@@ -21298,6 +21527,7 @@ impl<'a> Lower<'a> {
             && a.dynamic.is_none()
             && user_table_words()
             && !TABLE_WORDS_OFF.get()
+            && !super::direct_sm66_bindless()
             && let Some(total) = a.offset.checked_add(4 * u32::from(first))
             && total & 31 == 0
         {
@@ -21324,6 +21554,7 @@ impl<'a> Lower<'a> {
         if root == RootType::Table
             && !sampler
             && a.dynamic.is_none()
+            && !super::direct_sm66_bindless()
             && let Some(total) = a.offset.checked_add(4 * u32::from(first))
             && total & 31 == 0
             && total <= 0x0100_0000
@@ -21365,6 +21596,7 @@ impl<'a> Lower<'a> {
         if root == RootType::Table
             && !sampler
             && a.dynamic.is_none()
+            && !super::direct_sm66_bindless()
             && matches!(soffset, Operand::Scalar { code: NULL, .. })
             && k_val & 31 == 0
             && k_val < 0x1000_0000
@@ -21407,6 +21639,17 @@ impl<'a> Lower<'a> {
         }
         let i32t = self.s.t.i32;
         match root {
+            RootType::Table if super::direct_sm66_bindless() => {
+                // `FN2-SHD.4`: direct 1:1 SM 6.6 `ResourceDescriptorHeap[idx]` slot without
+                // `SLOT_TABLES` (`t252`) indirection load.
+                match super::shader::view_title_limit() {
+                    0 => index,
+                    limit => {
+                        let end = self.s.m.i32(limit);
+                        self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[index, end])
+                    }
+                }
+            }
             RootType::Table => {
                 let two = self.s.m.i32(2);
                 let byte = self.s.m.bin(c, Bin::Shl, index, two);
@@ -21414,7 +21657,7 @@ impl<'a> Lower<'a> {
                 self.host_table_dword(tables_slot, byte)
             }
             RootType::ResourceHeap => {
-                if super::shader::indirection_table_enabled() {
+                if super::shader::indirection_table_enabled() && !super::direct_sm66_bindless() {
                     // `V3-5.1` Option B: virtual title slot -> physical heap slot via
                     // permanent `IndirectionTable` raw SRV at `indirection_view_slot()`.
                     // Clamping to `VIRTUAL_VIEWS_MAX` hits the `title_null` sentinel on OOB.
@@ -21456,6 +21699,40 @@ impl<'a> Lower<'a> {
             }
             _ => index,
         }
+    }
+
+    /// Whether `inst` is a `v_cvt_u32_f32` converting a 16-bit step fetched from an image
+    /// (`v_mul[_legacy]_f32(image_load(...), 65535.0)`).
+    /// Adapted from `103-pinacolada fc397cd` / larp-ultimate v0.7 / `skuza-oss/vodka#5124` (GPL-3.0-or-later).
+    fn fetched_step(&self, inst: &Inst) -> bool {
+        let def = |v: Value| {
+            let b = *self.def_block.get(&v)?;
+            self.x.p.blocks[b]
+                .insts
+                .iter()
+                .find(|i| i.writes.iter().any(|w| w.1 == v))
+        };
+        let source = |i: &Inst, operand: Option<&Operand>| match operand {
+            Some(&Operand::Vector { reg, .. }) => i.read(Reg::V(reg)).and_then(def),
+            _ => None,
+        };
+        let Fields::Valu(convert) = &inst.fields else {
+            return false;
+        };
+        let Some(product) = source(inst, convert.src.first()) else {
+            return false;
+        };
+        let Fields::Valu(factors) = &product.fields else {
+            return false;
+        };
+        let steps = Operand::Literal(65535.0f32.to_bits());
+        matches!(product.name(), "v_mul_f32" | "v_mul_legacy_f32")
+            && factors.src.iter().take(2).any(|s| *s == steps)
+            && factors
+                .src
+                .iter()
+                .take(2)
+                .any(|s| source(product, Some(s)).is_some_and(|d| d.name().starts_with("image_load")))
     }
 
     fn valu(&mut self, inst: &Inst, b: usize, i: usize) -> Result<(), Why> {
@@ -22378,6 +22655,15 @@ impl<'a> Lower<'a> {
                     a = self.s.m.select(c, up, next, down);
                 } else if name == "v_cvt_flr_i32_f32" {
                     a = self.unary(27, a);
+                }
+                if name == "v_cvt_u32_f32" && self.fetched_step(inst) {
+                    use super::target_ir::{
+                        MidIrVal, TargetEmitter, dxil_adapter::DxilDirectEmitter,
+                    };
+                    let vals = [a];
+                    let mut emitter = DxilDirectEmitter::new(&mut self.s, c, &vals);
+                    a = emitter.emit_step_bias(MidIrVal(0), STEP_BIAS.to_bits())?;
+                    STEP_BIAS_APPLIED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
                 // D3D's conversions saturate and give 0 for NaN, as the
                 // hardware does (checked on the RX 6700 XT and WARP).
@@ -28450,7 +28736,12 @@ impl<'a> Lower<'a> {
             LOOP_LIMIT if self.wave_loops.contains(&to) => 1 << 12,
             LOOP_LIMIT if self.s.pixel => 1 << 7,
             LOOP_LIMIT if self.s.mesh.is_some() || self.s.threads.is_none() => 1 << 8,
-            LOOP_LIMIT => super::by_hash::current_loop_limit().unwrap_or(1 << 12),
+            LOOP_LIMIT => {
+                let offset = self.x.p.blocks[to].offset;
+                super::by_hash::bound_rounds_at(offset)
+                    .or_else(super::by_hash::current_loop_limit)
+                    .unwrap_or(1 << 12)
+            }
             named => named,
         }
     }
@@ -31393,7 +31684,7 @@ mod w9d_phase1_tests {
 
     const fn image_load_2d(vdata: u8, vaddr: u8, srsrc: u8, dmask: u8) -> [u32; 2] {
         [
-            0x3C << 26 | (1u32 << 21) | (dmask as u32) << 8,
+            0x3C << 26 | (dmask as u32 & 0xF) << 8 | 1 << 3,
             ((srsrc as u32 >> 2) & 0x1F) << 16 | (vdata as u32) << 8 | vaddr as u32,
         ]
     }
@@ -33555,5 +33846,491 @@ mod peg_wave1_tests {
             !ir.contains("waveAnyTrue"),
             "gone_site under corner.is_some() must never emit waveAnyTrue:\n{ir}"
         );
+    }
+}
+
+#[cfg(test)]
+mod fn2_p4_w3_tests {
+    use super::*;
+    use crate::native::{ComputeIo, RootParam};
+
+    const S_ENDPGM: u32 = 0xBF81_0000;
+
+    const fn vop1(op: u32, vdst: u32, src0: u32) -> u32 {
+        0x7E00_0000 | vdst << 17 | op << 9 | src0
+    }
+
+    const fn vop2(op: u32, vdst: u32, vsrc1: u32, src0: u32) -> u32 {
+        op << 25 | vdst << 17 | vsrc1 << 9 | src0
+    }
+
+    const fn image_load_2d(vdata: u8, vaddr: u8, srsrc: u8, dmask: u8) -> [u32; 2] {
+        [
+            0x3C << 26 | (dmask as u32 & 0xF) << 8 | 1 << 3,
+            ((srsrc as u32 >> 2) & 0x1F) << 16 | (vdata as u32) << 8 | vaddr as u32,
+        ]
+    }
+
+    #[test]
+    fn step_bias_constant_is_exact_and_fetched_step_applies_only_to_image_load_65535() {
+        assert_eq!(STEP_BIAS, 0.015625f32);
+        assert_eq!(STEP_BIAS.to_bits(), 0x3C80_0000);
+        // Synthesize: s_mov_b32 s1, 0x80; s_load_dwordx8 s[8:15], s[0:1], 0;
+        // image_load v0, v0, s[8:15]; v_mul_f32 v1, 65535.0, v0; v_cvt_u32_f32 v2, v1;
+        // plus an unrelated v_cvt_u32_f32 v3, v0 (must NOT apply STEP_BIAS).
+        let s_mov_b32 = |dst: u32, imm: u32| 0xBE80_0000 | dst << 16 | 0x03 << 8 | imm;
+        let s_load_dwordx8 = |dst: u8, base: u8| -> [u32; 2] {
+            [
+                0x3D << 26 | 0x03 << 18 | (dst as u32) << 6 | (base as u32 >> 1),
+                125 << 25,
+            ]
+        };
+        let mut words = Vec::new();
+        words.push(s_mov_b32(1, 0x80));
+        words.extend_from_slice(&s_load_dwordx8(8, 0));
+        words.extend_from_slice(&image_load_2d(0, 0, 8, 0x1));
+        words.push(vop2(0x08, 1, 0, 0xFF)); // v_mul_f32 v1, literal, v0
+        words.push(65535.0f32.to_bits());
+        words.push(vop1(0x07, 2, 256 + 1)); // v_cvt_u32_f32 v2, v1
+        words.push(vop1(0x07, 3, 256 + 0)); // v_cvt_u32_f32 v3, v0
+        words.push(S_ENDPGM);
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let p = crate::ir::build(&code, false, 8).expect("ir::build");
+        assert_eq!(p.blocks[0].insts[2].name(), "image_load");
+        assert_eq!(p.blocks[0].insts[3].name(), "v_mul_f32");
+        assert_eq!(p.blocks[0].insts[4].name(), "v_cvt_u32_f32");
+        assert_eq!(p.blocks[0].insts[5].name(), "v_cvt_u32_f32");
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 8,
+            layout: vec![RootParam {
+                root: RootType::ResourceHeap,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 0,
+                slot: 0,
+            }],
+            used: Vec::new(),
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 0,
+                threads: [32, 1, 1],
+            }),
+            code,
+        };
+        let st = crate::structure::structure(&p).expect("structure");
+        let res = crate::resource::track(&p, &native.layout, native.stage, Some(&st))
+            .expect("resource::track");
+        let stage_io = crate::io::raise(&p, &native).expect("io::raise");
+        let parts = Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &stage_io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        };
+        let shared = Shared::of(&parts);
+        let bad = HashMap::new();
+        let empty = HashSet::new();
+        let direct = Direct::of(&[]);
+        let mut lower = Lower::new(
+            &parts,
+            &shared,
+            &shared.ieee,
+            &bad,
+            &empty,
+            &empty,
+            &empty,
+            &direct,
+        );
+        assert!(lower.fetched_step(&p.blocks[0].insts[4]));
+        assert!(!lower.fetched_step(&p.blocks[0].insts[5]));
+        let before = step_bias_applied();
+        lower.cur = lower.s.entry;
+        let zero_v = lower.s.m.f32(0);
+        let src_v1 = p.blocks[0].insts[3].writes[0].1;
+        let src_v0 = p.blocks[0].insts[2].writes[0].1;
+        let zero_i = lower.as_int(zero_v);
+        lower.vals.insert(src_v1, Val::I32(zero_i));
+        lower.vals.insert(src_v0, Val::I32(zero_i));
+        lower.valu(&p.blocks[0].insts[4], 0, 4).expect("valu cvt biased");
+        lower.valu(&p.blocks[0].insts[5], 0, 5).expect("valu cvt plain");
+        assert_eq!(step_bias_applied(), before + 1);
+        let ir = lower.s.m.print_ir();
+        assert!(
+            ir.contains("Bin(Add,"),
+            "expected STEP_BIAS fadd in emitted IR:\n{ir}"
+        );
+    }
+
+    #[test]
+    fn wl2_d2_extended_helper_provenance_is_strictly_host_amd_gated() {
+        // v_readfirstlane_b32 s2, v0 -> v_mov_b32 v4, s2 -> v_add_nc_u32 v5, 1, v4
+        // -> phi -> buffer_load_dword v7 -> {use_vgpr, wavePrefixOp, waveActiveOp}.
+        let mut words = Vec::new();
+        words.push(vop1(0x002, 2, 256 + 0)); // v_readfirstlane_b32 s2, v0 (seed helper_own)
+        words.push(vop1(0x001, 4, 2)); // v_mov_b32 v4, s2
+        words.push(vop2(0x25, 5, 4, 128 + 1)); // v_add_nc_u32 v5, 1, v4
+        words.push(S_ENDPGM);
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let p = crate::ir::build(&code, false, 8).expect("ir::build");
+        let v_seed = p.blocks[0].insts[0].writes[0].1;
+        let v_v4 = p.blocks[0].insts[1].writes[0].1;
+        let v_v5 = p.blocks[0].insts[2].writes[0].1;
+        let v_phi = Value(900);
+        let v_load = Value(901);
+        let v_prefix = Value(902);
+        let v_active = Value(903);
+        let v_dst_prefix = Value(904);
+        let v_dst_active = Value(905);
+        let no_cache = crate::gfx10::Cache {
+            glc: false,
+            slc: false,
+            dlc: false,
+        };
+        let mk_load = Inst {
+            machine: crate::gfx10::Instruction {
+                offset: 0,
+                encoding: crate::gfx10::Encoding::Mubuf,
+                opcode: 0x0C,
+                words: crate::gfx10::Words::empty(),
+            },
+            fields: Fields::Smem {
+                data: Some(Operand::Vector { reg: 7, dwords: 1 }),
+                base: Operand::Scalar { code: 0, dwords: 2 },
+                offset: 0,
+                soffset: Operand::Scalar { code: NULL, dwords: 1 },
+                cache: no_cache,
+            },
+            reads: vec![(Reg::V(6), v_phi)],
+            writes: vec![(Reg::V(7), v_load)],
+        };
+        assert!(mk_load.name().starts_with("buffer_load"));
+        let mk_use = |rv: Value, out: Value| Inst {
+            machine: crate::gfx10::Instruction {
+                offset: 0,
+                encoding: crate::gfx10::Encoding::Smem,
+                opcode: 0,
+                words: crate::gfx10::Words::empty(),
+            },
+            fields: Fields::Smem {
+                data: Some(Operand::Scalar { code: 8, dwords: 1 }),
+                base: Operand::Scalar { code: 0, dwords: 2 },
+                offset: 0,
+                soffset: Operand::Scalar { code: NULL, dwords: 1 },
+                cache: no_cache,
+            },
+            reads: vec![(Reg::V(7), rv)],
+            writes: vec![(Reg::S(8), out)],
+        };
+
+        let native = NativeProgram {
+            stage: HwStage::Ps,
+            wave64: false,
+            vgprs: 8,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: StageIo::Ps {
+                inputs: Vec::new(),
+                input_addr: 0,
+                db_shader_control: 0,
+                cb_shader_mask: 0,
+                patches: Vec::new(),
+            },
+            code,
+        };
+        let st = crate::structure::structure(&p).expect("structure");
+        let res = crate::resource::track(&p, &native.layout, native.stage, Some(&st))
+            .expect("resource::track");
+        let stage_io = crate::io::raise(&p, &native).expect("io::raise");
+        let mut p_ext = p.clone();
+        p_ext.blocks[0].phis.push(crate::ir::Phi {
+            reg: Reg::V(6),
+            value: v_phi,
+            args: vec![v_v5],
+        });
+        let load_idx = p_ext.blocks[0].insts.len();
+        p_ext.blocks[0].insts.push(mk_load);
+        let use_vgpr_idx = p_ext.blocks[0].insts.len();
+        p_ext.blocks[0].insts.push(mk_use(v_load, Value(906)));
+        let use_prefix_idx = p_ext.blocks[0].insts.len();
+        p_ext.blocks[0].insts.push(mk_use(v_prefix, v_dst_prefix));
+        let use_active_idx = p_ext.blocks[0].insts.len();
+        p_ext.blocks[0].insts.push(mk_use(v_active, v_dst_active));
+        let parts = Parts {
+            native: &native,
+            p: &p_ext,
+            st: &st,
+            io: &stage_io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        };
+        let mut shared = Shared::of(&parts);
+        shared.def_block.insert(v_v4, 0);
+        shared.def_block.insert(v_v5, 0);
+        shared.phi_at.insert(v_phi, (0, 0));
+        shared.def_block.insert(v_load, 0);
+        shared.def_block.insert(v_prefix, 0);
+        shared.def_block.insert(v_active, 0);
+        let bad = HashMap::new();
+        let empty = HashSet::new();
+        let direct = Direct::of(&[]);
+        let mut lower = Lower::new(
+            &parts,
+            &shared,
+            &shared.ieee,
+            &bad,
+            &empty,
+            &empty,
+            &empty,
+            &direct,
+        );
+        lower.helper_own.insert(v_seed);
+        let mut shapes = HashMap::new();
+        shapes.insert(
+            v_prefix,
+            super::super::wave::Shape::Prefix(super::super::wave::Op::AddU, v_load, v_seed, 0, false),
+        );
+        shapes.insert(
+            v_active,
+            super::super::wave::Shape::Active(super::super::wave::Op::AddU, v_load, v_seed, 0),
+        );
+        lower
+            .sections
+            .entry(0)
+            .or_default()
+            .insert(0, super::super::wave::Section { end: 0, shapes });
+        assert_eq!(p_ext.blocks[0].insts[load_idx].writes[0].1, v_load);
+
+        // Non-AMD (`host_amd == false`): extended VGPR/load/phi/wavePrefixOp MUST be false
+        // and produce identical output regardless of `LARP_SHADER_NONUNIFORM_HELPER`.
+        let prev_amd = TEST_HOST_AMD.replace(Some(false));
+        let prev_nu = TEST_NONUNIFORM_HELPER.replace(Some(true));
+        let nv_on = (
+            lower.helper_address((0, use_vgpr_idx)),
+            lower.helper_address((0, use_prefix_idx)),
+            lower.helper_address((0, use_active_idx)),
+        );
+        TEST_NONUNIFORM_HELPER.set(Some(false));
+        let nv_off = (
+            lower.helper_address((0, use_vgpr_idx)),
+            lower.helper_address((0, use_prefix_idx)),
+            lower.helper_address((0, use_active_idx)),
+        );
+        assert_eq!(nv_on, (false, false, false));
+        assert_eq!(nv_on, nv_off);
+
+        // AMD (`host_amd == true`) with `LARP_SHADER_NONUNIFORM_HELPER=1`:
+        // VGPR/load/phi & `Shape::Prefix` MUST return true; `Shape::Active` MUST return false.
+        let before = amd_nonuniform_vgpr_marked();
+        TEST_HOST_AMD.set(Some(true));
+        TEST_NONUNIFORM_HELPER.set(Some(true));
+        assert!(lower.helper_address((0, use_vgpr_idx)));
+        assert!(lower.helper_address((0, use_prefix_idx)));
+        assert!(!lower.helper_address((0, use_active_idx)));
+        assert!(amd_nonuniform_vgpr_marked() >= before + 2);
+
+        // Kill switch `LARP_SHADER_NONUNIFORM_HELPER=0` turns it off on AMD too.
+        TEST_NONUNIFORM_HELPER.set(Some(false));
+        assert!(!lower.helper_address((0, use_vgpr_idx)));
+        assert!(!lower.helper_address((0, use_prefix_idx)));
+        TEST_NONUNIFORM_HELPER.set(prev_nu);
+        TEST_HOST_AMD.set(prev_amd);
+    }
+
+    #[test]
+    fn w18d3_cs_visibility_bounds_inner_loop_0x1a8_only() {
+        const CS_VIS: u64 = 0x369c_be90_6ea7_2764;
+        assert_eq!(super::super::by_hash::fire_list_limit_of(CS_VIS), None);
+        assert_eq!(super::super::by_hash::own_loop_limit(CS_VIS), None);
+        assert_eq!(super::super::by_hash::bound_of(CS_VIS), Some((0x1a8, 64)));
+        let _g = super::super::by_hash::enter_hash(CS_VIS);
+        assert_eq!(super::super::by_hash::bound_rounds_at(0x1a8), Some(64));
+        assert_eq!(super::super::by_hash::bound_rounds_at(0xf8), None);
+    }
+
+    #[test]
+    fn wl2_d3_wave_scans_replaces_lds_with_wave32_intrinsics() {
+        let code = S_ENDPGM.to_le_bytes().to_vec();
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 8,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 0,
+                threads: [32, 1, 1],
+            }),
+            code,
+        };
+        let p = crate::ir::build(&native.code, false, 8).expect("ir::build");
+        let mut st = crate::structure::structure(&p).expect("structure");
+        let mask_v = Value(2);
+        st.masks.insert(mask_v, crate::structure::Bool::TRUE);
+        let res = crate::resource::track(&p, &native.layout, native.stage, Some(&st))
+            .expect("resource::track");
+        let stage_io = crate::io::raise(&p, &native).expect("io::raise");
+        let parts = Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &stage_io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        };
+        let shared = Shared::of(&parts);
+        let bad = HashMap::new();
+        let empty = HashSet::new();
+        let direct = Direct::of(&[]);
+        let prev_w32 = TEST_HOST_WAVE32.replace(Some(true));
+        let prev_ws = super::super::TEST_WAVE_SCANS.replace(Some(true));
+        assert!(host_uses_wave32());
+        assert!(super::super::wave_scans());
+        let mut l = Lower::new(
+            &parts,
+            &shared,
+            &shared.ieee,
+            &bad,
+            &empty,
+            &empty,
+            &empty,
+            &direct,
+        );
+        l.scan = Some((0, 32, vec![true]));
+        l.scan_wave_only = true;
+        l.cur = l.s.entry;
+        l.cur_ir = 0;
+        let x_val = l.s.m.i32(7);
+        let src_v = Value(1);
+        l.vals.insert(src_v, Val::I32(x_val));
+        let before = wave_scans_lowered();
+        let _r = l
+            .shape(
+                super::super::wave::Shape::Prefix(
+                    super::super::wave::Op::AddU,
+                    src_v,
+                    mask_v,
+                    0,
+                    true,
+                ),
+                Value(3),
+            )
+            .expect("wave_scan prefix");
+        assert_eq!(wave_scans_lowered(), before + 1);
+        let ir = l.s.m.print_ir();
+        assert!(ir.contains("Int(121)"), "expected dx.op.wavePrefixOp (121):\n{ir}");
+        assert!(ir.contains("Int(80)"), "expected reconvergence dx.op.barrier (80):\n{ir}");
+        assert!(!ir.contains("Store("), "wave_scan must not use LDS store:\n{ir}");
+        super::super::TEST_WAVE_SCANS.set(Some(false));
+        assert!(!super::super::wave_scans());
+        super::super::TEST_WAVE_SCANS.set(prev_ws);
+        TEST_HOST_WAVE32.set(prev_w32);
+    }
+
+    #[test]
+    fn fn2_shd4_direct_sm66_bindless_bypasses_slot_tables_and_promotes_cbv() {
+        let code = S_ENDPGM.to_le_bytes().to_vec();
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 8,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 0,
+                threads: [32, 1, 1],
+            }),
+            code,
+        };
+        let p = crate::ir::build(&native.code, false, 8).expect("ir::build");
+        let st = crate::structure::structure(&p).expect("structure");
+        let res = crate::resource::track(&p, &native.layout, native.stage, Some(&st))
+            .expect("resource::track");
+        let stage_io = crate::io::raise(&p, &native).expect("io::raise");
+        let parts = Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &stage_io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        };
+        let shared = Shared::of(&parts);
+        let bad = HashMap::new();
+        let empty = HashSet::new();
+        let direct = Direct::of(&[]);
+        let prev_sm66 = super::super::TEST_DIRECT_SM66_BINDLESS.replace(Some(true));
+        let prev_amd = TEST_HOST_AMD.replace(Some(true));
+        assert!(super::super::direct_sm66_bindless());
+        assert!(direct_views(), "direct_sm66_bindless must enable cross-vendor direct_views");
+        let before = sm66_direct_heap_ops();
+        let mut l = Lower::new(
+            &parts,
+            &shared,
+            &shared.ieee,
+            &bad,
+            &empty,
+            &empty,
+            &empty,
+            &direct,
+        );
+        l.cur = l.s.entry;
+        let byte_addr = l.s.m.i32(64);
+        let slot = l.heap_slot(RootType::Table, byte_addr, false);
+        assert_ne!(slot, byte_addr);
+        {
+            use super::super::target_ir::{
+                DescriptorClass, DirectHeapAccess, MidIrVal, PromotedRootCbv, TargetEmitter,
+                dxil_adapter::DxilDirectEmitter,
+            };
+            let vals = [slot];
+            let mut em = DxilDirectEmitter::new(&mut l.s, l.cur, &vals);
+            let _h = em
+                .emit_direct_heap_handle(&DirectHeapAccess {
+                    class: DescriptorClass::Srv,
+                    index: MidIrVal(0),
+                    non_uniform: false,
+                    props: (11, 0),
+                })
+                .expect("direct heap handle");
+            let _cbv = em
+                .emit_promoted_cbv_load(&PromotedRootCbv {
+                    slot: super::super::shader::SLOT_DIRECT_BASE,
+                    row: 0,
+                    dynamic_offset: false,
+                })
+                .expect("promoted cbv");
+        }
+        assert_eq!(sm66_direct_heap_ops(), before + 2);
+        let ir = l.s.m.print_ir();
+        assert!(
+            ir.contains("Int(218)"),
+            "expected direct SM 6.6 createHandleFromHeap (218):\n{ir}"
+        );
+        assert!(
+            ir.contains("Int(217)") && ir.contains("Int(128)"),
+            "expected promoted root CBV createHandleFromBinding (217) at SLOT_DIRECT_BASE (128):\n{ir}"
+        );
+        assert!(
+            !ir.contains("Int(139)"),
+            "direct SM 6.6 Table slot must bypass SLOT_TABLES/IndirectionTable rawBufferLoad (139):\n{ir}"
+        );
+        TEST_HOST_AMD.set(prev_amd);
+        super::super::TEST_DIRECT_SM66_BINDLESS.set(prev_sm66);
     }
 }
