@@ -590,15 +590,25 @@ impl Shader {
                 let zone = larp_tracy::zone!("shader translation", "{} {}", self.stage, self.hash);
                 let mut dxil_cache_path = None;
                 let force_space0 = crate::shader_replace::binds_space0_sampler(&self.hash, self.stage);
-                let with_lists = larp_shader::emit::direct_views()
-                    && crate::shader_replace::has_file(&self.hash, self.stage);
+                let has_replacement = crate::shader_replace::has_file(&self.hash, self.stage);
+                let with_lists = larp_shader::emit::direct_views() && has_replacement;
+                let console_layout = larp_shader::emit::moves_user_data() && has_replacement;
                 let spec_report = spec::mode() != spec::Mode::Off;
                 if spec_report {
                     let _ = larp_shader::emit::flag_gates_lowered();
                 }
                 let parsed = parse_native_programs(&container);
                 let mut done = match &parsed {
-                    Ok(programs) => translate_with_programs(&container, programs, false, force_space0, with_lists, false).map(|(t, path)| {
+                    Ok(programs) => translate_with_programs(
+                        &container,
+                        programs,
+                        false,
+                        force_space0,
+                        with_lists,
+                        console_layout,
+                        false,
+                    )
+                    .map(|(t, path)| {
                         dxil_cache_path = path;
                         t
                     }),
@@ -1279,7 +1289,7 @@ fn translate(
     unpacked: bool,
 ) -> Result<(Translated, Option<std::path::PathBuf>), String> {
     let programs = parse_native_programs(container)?;
-    translate_with_programs(container, &programs, quad_masked, force_space0, with_lists, unpacked)
+    translate_with_programs(container, &programs, quad_masked, force_space0, with_lists, false, unpacked)
 }
 
 fn translate_with_programs(
@@ -1288,6 +1298,7 @@ fn translate_with_programs(
     quad_masked: bool,
     force_space0: bool,
     with_lists: bool,
+    console_layout: bool,
     unpacked: bool,
 ) -> Result<(Translated, Option<std::path::PathBuf>), String> {
     // The translation depends on it (a view index past a capped heap).
@@ -1300,15 +1311,15 @@ fn translate_with_programs(
             (false, false) => crate::shader_cache::host_shader_unpacked_cached(container, force_space0)?,
         };
         (h, p, None)
-    } else if !quad_masked && !with_lists && crate::shader_cache::store_provenance_enabled() {
+    } else if !quad_masked && !with_lists && !console_layout && crate::shader_cache::store_provenance_enabled() {
         let (h, prov, p) = crate::shader_cache::host_shader_with_stores_cached(container, force_space0)?;
         (h, p, Some(prov))
     } else {
         let (h, p) = match (quad_masked, with_lists) {
             (true, true) => crate::shader_cache::host_shader_quad_unpromoted_cached(container)?,
             (true, false) => crate::shader_cache::host_shader_quad_masked_cached(container)?,
-            (false, true) => crate::shader_cache::host_shader_with_lists_cached(container, force_space0)?,
-            (false, false) => crate::shader_cache::host_shader_cached_opts(container, force_space0)?,
+            (false, true) => crate::shader_cache::host_shader_with_lists_cached(container, force_space0, console_layout)?,
+            (false, false) => crate::shader_cache::host_shader_cached_opts(container, force_space0, console_layout)?,
         };
         (h, p, None)
     };

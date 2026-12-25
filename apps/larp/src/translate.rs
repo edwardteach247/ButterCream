@@ -587,7 +587,15 @@ fn translate_program(
             if let (Some(r), Some(i), Some(s)) = (res, raised, structured) {
                 let label = || format!("{} {:?}", example(), p.stage);
                 *counter(t, p.stage, 0) += 1;
-                match emit::emit(container, p, &program, &s, &i, &r) {
+                let console_layout = emit::moves_user_data()
+                    && shader_replace::stage_name(p.stage)
+                        .is_some_and(|stage| shader_replace::has_file(hash, stage));
+                let emit_result = if console_layout {
+                    emit::with_console_layout(|| emit::emit(container, p, &program, &s, &i, &r))
+                } else {
+                    emit::emit(container, p, &program, &s, &i, &r)
+                };
+                match emit_result {
                     Ok(mut shader) => {
                         *counter(t, p.stage, 1) += 1;
                         emitted = true;

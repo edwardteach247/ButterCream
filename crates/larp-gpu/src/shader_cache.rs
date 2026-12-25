@@ -1107,24 +1107,56 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
 /// Like [`host_shader`], also returning the immutable on-disk cache path when
 /// the translation is backed by `shader_cache` (for zero-I/O post-warmup RAM eviction).
 pub(crate) fn host_shader_cached(container: &[u8]) -> Result<(HostShader, Option<PathBuf>), String> {
-    host_shader_cached_opts(container, false)
+    host_shader_cached_opts(container, false, false)
+}
+
+fn shader_cache_id(with_lists: bool, force_space0: bool, console_layout: bool) -> &'static str {
+    match (with_lists, force_space0, console_layout) {
+        (false, false, false) => "shader.dxil",
+        (false, true, false) => "shader-s0.dxil",
+        (false, false, true) => "shader-console.dxil",
+        (false, true, true) => "shader-console-s0.dxil",
+        (true, false, false) => "shader-lists.dxil",
+        (true, true, false) => "shader-lists-s0.dxil",
+        (true, false, true) => "shader-lists-console.dxil",
+        (true, true, true) => "shader-lists-console-s0.dxil",
+    }
+}
+
+fn run_with_layout_opts<T>(
+    force_space0: bool,
+    console_layout: bool,
+    f: impl FnOnce() -> T,
+) -> T {
+    let run = || {
+        if force_space0 {
+            larp_shader::emit::with_space0_samplers(f)
+        } else {
+            f()
+        }
+    };
+    if console_layout {
+        larp_shader::emit::with_console_layout(run)
+    } else {
+        run()
+    }
 }
 
 /// Like [`host_shader_cached`], optionally forcing `space0` immediate samplers
-/// so pre-compiled `shader-replace` DXIL files binding `s<n> space0` validate.
+/// and/or console user-data layout (`with_console_layout`) so pre-compiled
+/// `shader-replace` DXIL files binding `s<n> space0` and console `b0`/`b1` slots
+/// validate even under `LARP_USER_DATA_DENSE=1`.
 pub(crate) fn host_shader_cached_opts(
     container: &[u8],
     force_space0: bool,
+    console_layout: bool,
 ) -> Result<(HostShader, Option<PathBuf>), String> {
-    if force_space0 {
-        let translate = |c: &[u8]| {
-            larp_shader::emit::with_space0_samplers(|| larp_shader::emit::translate(c)).map_err(|e| e.to_string())
-        };
-        translation(container, "shader-s0.dxil", translate)
-    } else {
-        let translate = |c: &[u8]| larp_shader::emit::translate(c).map_err(|e| e.to_string());
-        translation(container, "shader.dxil", translate)
-    }
+    let id = shader_cache_id(false, force_space0, console_layout);
+    let translate = |c: &[u8]| {
+        run_with_layout_opts(force_space0, console_layout, || larp_shader::emit::translate(c))
+            .map_err(|e| e.to_string())
+    };
+    translation(container, id, translate)
 }
 
 /// The quad mask variant of a pixel program's translation
@@ -1142,20 +1174,22 @@ pub(crate) fn host_shader_quad_masked_cached(container: &[u8]) -> Result<(HostSh
 }
 
 /// Unpromoted (`with_lists`) translation for shader replacements or lean >64-dword fallback.
+/// When `console_layout` is true, translates inside [`larp_shader::emit::with_console_layout`]
+/// so pre-compiled `.dxil`/`.miss.dxil` replacements keep sparse console `b0`/`b1` slots under
+/// `LARP_USER_DATA_DENSE=1`.
 pub(crate) fn host_shader_with_lists_cached(
     container: &[u8],
     force_space0: bool,
+    console_layout: bool,
 ) -> Result<(HostShader, Option<PathBuf>), String> {
-    if force_space0 {
-        let translate = |c: &[u8]| {
-            larp_shader::emit::with_space0_samplers(|| larp_shader::emit::translate_with_lists(c))
-                .map_err(|e| e.to_string())
-        };
-        translation(container, "shader-lists-s0.dxil", translate)
-    } else {
-        let translate = |c: &[u8]| larp_shader::emit::translate_with_lists(c).map_err(|e| e.to_string());
-        translation(container, "shader-lists.dxil", translate)
-    }
+    let id = shader_cache_id(true, force_space0, console_layout);
+    let translate = |c: &[u8]| {
+        run_with_layout_opts(force_space0, console_layout, || {
+            larp_shader::emit::translate_with_lists(c)
+        })
+        .map_err(|e| e.to_string())
+    };
+    translation(container, id, translate)
 }
 
 /// Unpromoted (`lean`) quad-mask pixel variant (`Whiskey` `host_shader_quad_unpromoted`),
@@ -1239,7 +1273,7 @@ pub(crate) fn host_shader_with_stores_cached(
     force_space0: bool,
 ) -> Result<(HostShader, Option<StoreProvenance>, Option<PathBuf>), String> {
     if !store_provenance_enabled() {
-        let (shader, path) = host_shader_cached_opts(container, force_space0)?;
+        let (shader, path) = host_shader_cached_opts(container, force_space0, false)?;
         return Ok((shader, None, path));
     }
     let _ = crate::hdr::hdr_enabled();
@@ -2870,4 +2904,27 @@ fn mix_program_tags_ignores_heat_haze() {
         mix_program_tags(base, container, larp_shader::emit::Strips::default()),
         mix_program_tags(base, container, vig)
     );
+}
+
+#[cfg(test)]
+#[test]
+fn console_layout_cache_ids_are_distinct_and_backward_compatible() {
+    assert_eq!(shader_cache_id(false, false, false), "shader.dxil");
+    assert_eq!(shader_cache_id(false, true, false), "shader-s0.dxil");
+    assert_eq!(shader_cache_id(true, false, false), "shader-lists.dxil");
+    assert_eq!(shader_cache_id(true, true, false), "shader-lists-s0.dxil");
+
+    let mut seen = std::collections::HashSet::new();
+    for with_lists in [false, true] {
+        for force_space0 in [false, true] {
+            for console_layout in [false, true] {
+                let id = shader_cache_id(with_lists, force_space0, console_layout);
+                assert!(seen.insert(id), "duplicate cache id {id}");
+                if console_layout {
+                    assert!(id.contains("-console"), "console layout must separate cache key: {id}");
+                }
+            }
+        }
+    }
+    assert_eq!(seen.len(), 8);
 }

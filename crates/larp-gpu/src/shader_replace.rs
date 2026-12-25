@@ -3344,8 +3344,9 @@ fn skip_gated_mesh_foliage(hash: &str, stage: &str) -> bool {
 }
 
 /// Whether `hash` of `stage` has an active replacement file (so `Shader::translated`
-/// translates with `SLOT_TABLES` lists instead of `DirectConstant` root views).
-pub(crate) fn has_file(hash: &str, stage: &str) -> bool {
+/// translates with `SLOT_TABLES` lists instead of `DirectConstant` root views and keeps
+/// console `b0`/`b1 space0` user-data slots under `LARP_USER_DATA_DENSE=1`).
+pub fn has_file(hash: &str, stage: &str) -> bool {
     if skipped_by_filter(hash)
         || skip_gated_mesh_foliage(hash, stage)
         || skip_shadow_classifier(hash, stage)
