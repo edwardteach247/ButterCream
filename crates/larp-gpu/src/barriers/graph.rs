@@ -272,6 +272,26 @@ pub(super) fn note_dag_clear_skipped() {
     count(C_RG_DAG_CLEARS_SKIPPED, 1);
 }
 
+/// Snapshot of RenderGraph async-compute & barrier Stage-0 counters (`FN2-GFX.2`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AsyncStage0Counters {
+    pub rg_async_windows_found: u64,
+    pub rg_async_passes_routed: u64,
+    pub rg_sync_splits: u64,
+    pub rg_subchsw_saved: u64,
+}
+
+/// Reads current cumulative Stage-0 counters without clearing them.
+#[inline]
+pub fn async_stage0_counters() -> AsyncStage0Counters {
+    AsyncStage0Counters {
+        rg_async_windows_found: C[C_RG_ASYNC_WINDOWS].load(Relaxed),
+        rg_async_passes_routed: C[C_RG_ASYNC_ROUTED].load(Relaxed),
+        rg_sync_splits: C[C_RG_SPLITS_HOISTED].load(Relaxed),
+        rg_subchsw_saved: C[C_RG_SUBCHSW_SAVED].load(Relaxed),
+    }
+}
+
 static C: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
 
 #[inline(always)]
@@ -372,6 +392,10 @@ pub(super) fn report(frames: f64) {
         partial_windows = format_args!("{:.1}", vals[C_RG_ASYNC_PARTIAL_WINDOWS]),
         rg_verified_windows = format_args!("{:.1}", vals[C_RG_RG_VERIFIED_WINDOWS]),
         async_routed = format_args!("{:.1}", vals[C_RG_ASYNC_ROUTED]),
+        rg_async_windows_found = format_args!("{:.1}", vals[C_RG_ASYNC_WINDOWS]),
+        rg_async_passes_routed = format_args!("{:.1}", vals[C_RG_ASYNC_ROUTED]),
+        rg_sync_splits = format_args!("{:.1}", vals[C_RG_SPLITS_HOISTED]),
+        rg_subchsw_saved = format_args!("{:.1}", vals[C_RG_SUBCHSW_SAVED]),
         rg_alias_vram_saved_kb = format_args!("{:.1}", vals[C_RG_ALIAS_VRAM_SAVED_BYTES] / 1024.0),
         overwrite_elided = format_args!("{:.1}", vals[C_RG_ALIAS_CLEARS_ELIDED]),
         overwrite_draws = format_args!("{:.1}", vals[C_RG_OVERWRITE_DRAWS]),
@@ -384,7 +408,7 @@ pub(super) fn report(frames: f64) {
         discard_taint_all = format_args!("{:.1}", vals[C_RG_DISCARD_TAINT_ALL]),
         discard_taint_res = format_args!("{:.1}", vals[C_RG_DISCARD_TAINT_RES]),
         dag_clears_skipped = format_args!("{:.1}", vals[C_RG_DAG_CLEARS_SKIPPED]),
-        "rendergraph: passes={:.1} sync_splits={:.1} subchsw_saved={:.1} async_windows={:.1} partial_windows={:.1} async_routed={:.1} rg_verified={:.1} overwrite_elided={:.1} dag_clears_skipped={:.1}",
+        "rendergraph: passes={:.1} sync_splits={:.1} subchsw_saved={:.1} async_windows={:.1} partial_windows={:.1} async_routed={:.1} rg_verified={:.1} overwrite_elided={:.1} dag_clears_skipped={:.1} rg_async_windows_found={:.1} rg_async_passes_routed={:.1} rg_sync_splits={:.1} rg_subchsw_saved={:.1}",
         vals[C_RG_PASS_GRAPH_PASSES],
         vals[C_RG_SPLITS_HOISTED],
         vals[C_RG_SUBCHSW_SAVED],
@@ -394,6 +418,10 @@ pub(super) fn report(frames: f64) {
         vals[C_RG_RG_VERIFIED_WINDOWS],
         vals[C_RG_ALIAS_CLEARS_ELIDED],
         vals[C_RG_DAG_CLEARS_SKIPPED],
+        vals[C_RG_ASYNC_WINDOWS],
+        vals[C_RG_ASYNC_ROUTED],
+        vals[C_RG_SPLITS_HOISTED],
+        vals[C_RG_SUBCHSW_SAVED],
     );
     tracing::info!(
         globals_merged = format_args!("{:.1}", vals[C_GLOBALS_MERGED]),
@@ -2422,6 +2450,10 @@ pub(super) fn record_batches(list7: &ID3D12GraphicsCommandList7, batches: &[Batc
                     if !plan.windows.is_empty() {
                         count(C_RG_ASYNC_PLANNED_WINDOWS, plan.windows.len() as u64);
                     }
+                    if plan.subchsw_saved > 0 {
+                        // Already recorded inside `evaluate_async_compute_window -> cluster_passes`.
+                        pp = pp.max(plan.async_pass_count as u64);
+                    }
                 }
             }
             (h, b, narrow_sum, pp)
@@ -4113,7 +4145,7 @@ pub(crate) struct PodStreamTextureAccess {
 
 /// Per-stream POD metadata fed into [`build_dag_from_pod_streams`] so conflict-free
 /// compute `Dispatch` segments inside POD streams can be split onto a `COMPUTE`-typed
-/// physical command-list batch (`LARP_RG_ASYNC_OVERLAP=1`).
+/// physical command-list batch (`LARP_RG_ASYNC_OVERLAP`, default ON; `=0` disables).
 #[derive(Clone, Debug, Default)]
 pub(crate) struct PodStreamPassSpec {
     pub(crate) has_draw: bool,
@@ -4238,42 +4270,17 @@ pub(crate) fn plan_pass_graph(
         };
     }
     let dag = build_dag_from_pod_streams(specs, span_of);
-    let cluster_plan = cluster_passes(&dag);
-    let async_plan = evaluate_async_compute_window(&dag, min_independent_passes)
-        .unwrap_or(empty_async);
     let sync_splits_hoisted = if render_graph_split_on() {
         dag.plan_split_hoists_min_gap(2).iter().filter(|p| p.hoisted).count()
     } else {
         0
     };
-    let fg = lower_dag_to_frame_graph(&dag);
-    let make_rg_cfg = |enable_clustering: bool| rg::ScheduleConfig {
-        enable_sync_split: render_graph_split_on(),
-        enable_clustering,
-        enable_async_compute: rg_async_overlap_on(),
-        enable_aliasing: true,
-        dlss_rr_active: false,
-        unified_tier2_heap: true,
-        async_cost_model: rg::AsyncCostModel {
-            min_dispatches: min_independent_passes.max(1) as u32,
-            min_window_gpu_us: 0,
-            fence_overhead_us: 0,
-        },
-    };
-    let (mut rg_verified_windows, mut rg_alias_vram_saved_bytes) = fg
-        .compile(&make_rg_cfg(true))
-        .map_or((0, 0), |sched| {
-            (sched.metrics.async_windows, sched.metrics.alias_vram_saved_bytes)
-        });
-    // `larp_rendergraph::cluster::cluster_passes` prefers starting on `Graphics`,
-    // and `find_independent_graphics_overlap` scans forward only; retry unclustered
-    // order when clustering hid valid compute-before-graphics async windows.
-    if rg_verified_windows == 0 && !async_plan.windows.is_empty()
-        && let Ok(sched) = fg.compile(&make_rg_cfg(false))
-    {
-        rg_verified_windows = sched.metrics.async_windows;
-        rg_alias_vram_saved_bytes = rg_alias_vram_saved_bytes.max(sched.metrics.alias_vram_saved_bytes);
-    }
+    // Single unified pass through `cluster_passes`, `classify_async_compute_batches`,
+    // and `larp_rendergraph::FrameGraph::compile` (forwards real `dispatch_count` and
+    // `has_global_barrier` from `specs` with zero counter double-counting!).
+    let (async_plan, cluster_plan, rg_verified_windows, rg_alias_vram_saved_bytes) =
+        evaluate_async_compute_window_with_specs(&dag, Some(specs), min_independent_passes)
+            .unwrap_or_else(|| (empty_async, empty_cluster, 0, 0));
     let async_windows = async_plan.windows.len();
     let async_routed = async_plan.async_pass_count;
     let subchsw_saved = cluster_plan.subchsw_saved;
@@ -4281,12 +4288,6 @@ pub(crate) fn plan_pass_graph(
     count(C_RG_PASS_GRAPH_PASSES, dag.passes.len() as u64);
     if async_windows > 0 {
         count(C_RG_ASYNC_PLANNED_WINDOWS, async_windows as u64);
-    }
-    if rg_verified_windows > 0 {
-        count(C_RG_RG_VERIFIED_WINDOWS, rg_verified_windows as u64);
-    }
-    if rg_alias_vram_saved_bytes > 0 {
-        count(C_RG_ALIAS_VRAM_SAVED_BYTES, rg_alias_vram_saved_bytes);
     }
     if sync_splits_hoisted > 0 {
         count(C_RG_SPLITS_HOISTED, sync_splits_hoisted as u64);
@@ -4479,7 +4480,8 @@ pub(crate) struct AsyncSubmitRunMeta {
     pub(crate) is_barrier_only: bool,
 }
 
-/// Hoisted pre-queue-selection async-compute overlap decision (`LARP_RG_ASYNC_OVERLAP=1`).
+/// Hoisted pre-queue-selection async-compute overlap decision
+/// (`LARP_RG_ASYNC_OVERLAP`, default ON; `=0` or `LARP_ASYNC_COMPUTE=0` disables).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct AsyncSubmitDecision {
     pub(crate) plan: Option<AsyncOverlapPlan>,
@@ -4494,7 +4496,7 @@ pub(crate) struct AsyncSubmitDecision {
     pub(crate) fallback_reasons: Vec<AsyncFallbackReason>,
 }
 
-/// Records one cross-queue wait genuinely avoided by a `LARP_RG_ASYNC_OVERLAP=1` route.
+/// Records one cross-queue wait genuinely avoided by a `LARP_RG_ASYNC_OVERLAP` route.
 #[inline]
 pub(crate) fn record_async_saved_wait() {
     count(C_RG_ASYNC_SAVED_WAITS, 1);
@@ -4702,7 +4704,8 @@ fn plan_submission_async_overlap_inner(
 }
 
 /// Live entry point hoisted into `Host::submit` (strictly before queue ordering
-/// and `send_groups`, gated behind `LARP_RG_ASYNC_OVERLAP=1`, default OFF `=0`).
+/// and `send_groups`, gated behind `LARP_RG_ASYNC_OVERLAP`, default ON; `=0` or
+/// `LARP_ASYNC_COMPUTE=0` disables).
 pub(crate) fn plan_submission_async_overlap(
     ctx: AsyncSubmitContext,
     dag: &RenderGraphDag,
@@ -4899,8 +4902,12 @@ const fn d3d12_sync_to_rg_sync(s: u32) -> u32 {
 /// Lowers a live [`RenderGraphDag`] into a pure-Rust `larp_rendergraph::FrameGraph`
 /// so `cluster::cluster_passes`, `async_compute::plan_async_compute_windows`,
 /// `alias::pack_transient_aliases`, and `NullGpuBackend::verify` execute against real
-/// production pass graphs (`FN2-GFX.2`).
-fn lower_dag_to_frame_graph(dag: &RenderGraphDag) -> rg::FrameGraph {
+/// production pass graphs (`FN2-GFX.2`), preserving `PodStreamPassSpec.dispatch_count`
+/// and `has_global_barrier` when `pod_specs` is supplied.
+fn lower_dag_to_frame_graph_with_specs(
+    dag: &RenderGraphDag,
+    pod_specs: Option<&[PodStreamPassSpec]>,
+) -> rg::FrameGraph {
     let mut fg = rg::FrameGraph::new();
     let mut res_ids: crate::host::FastMap<(usize, bool), rg::ResourceId> =
         crate::host::FastMap::default();
@@ -4920,10 +4927,19 @@ fn lower_dag_to_frame_graph(dag: &RenderGraphDag) -> rg::FrameGraph {
         let has_unknown_span = accs
             .iter()
             .any(|&a| a.dep.span.is_none() && !is_bounded_title_va_dep(a.dep));
+        let spec_opt = pod_specs.and_then(|s| s.get(pass_idx));
         let mut rg_pass = rg::PassNode::new(rg::PassId(pass_idx as u32), "", rg_kind);
-        rg_pass.has_global_barrier = node.kind == PassKind::BarrierPass || accs.is_empty();
-        rg_pass.allow_async = rg_kind == rg::PassKind::Compute && !node.has_discard && !has_unknown_span;
-        rg_pass.dispatch_count = u32::from(rg_kind == rg::PassKind::Compute);
+        rg_pass.has_global_barrier = node.kind == PassKind::BarrierPass
+            || accs.is_empty()
+            || spec_opt.is_some_and(|sp| sp.has_global_barrier);
+        rg_pass.allow_async = rg_kind == rg::PassKind::Compute
+            && !node.has_discard
+            && !has_unknown_span
+            && !rg_pass.has_global_barrier;
+        rg_pass.dispatch_count = match spec_opt {
+            Some(sp) if rg_kind == rg::PassKind::Compute => sp.dispatch_count.max(1),
+            _ => u32::from(rg_kind == rg::PassKind::Compute),
+        };
         rg_pass.estimated_gpu_us = 100;
 
         for acc in accs {
@@ -5075,6 +5091,12 @@ fn lower_dag_to_frame_graph(dag: &RenderGraphDag) -> rg::FrameGraph {
     fg
 }
 
+#[cfg(test)]
+#[inline]
+fn lower_dag_to_frame_graph(dag: &RenderGraphDag) -> rg::FrameGraph {
+    lower_dag_to_frame_graph_with_specs(dag, None)
+}
+
 fn count_engine_switches(seq: impl Iterator<Item = ClusterEngine>) -> usize {
     rg::cluster::count_subchsw(seq.filter_map(|eng| match eng {
         ClusterEngine::Graphics => Some(rg::PassKind::Graphics),
@@ -5133,109 +5155,66 @@ pub(crate) fn cluster_passes(dag: &RenderGraphDag) -> PassClusterPlan {
     PassClusterPlan { clusters, subchsw_before, subchsw_after, subchsw_saved }
 }
 
-/// Live entry point (`LARP_RG_ASYNC_OVERLAP=1`) running
-/// [`classify_async_compute_batches`], [`cluster_passes`], AND `larp_rendergraph`'s
-/// pass-level async-window verifier + interval alias colorer on `dag`, emitting
-/// `rg_async_windows`, `rg_async_passes`, `rg_verified_windows`,
-/// `rg_alias_vram_saved_bytes`, and `rg_subchsw_saved` telemetry.
+/// Live entry point (`LARP_RG_ASYNC_OVERLAP`, default ON; `=0` or `LARP_ASYNC_COMPUTE=0`
+/// disables) running [`classify_async_compute_batches`], [`cluster_passes`], AND
+/// `larp_rendergraph`'s pass-level async-window verifier + interval alias colorer on `dag`,
+/// emitting `rg_async_windows_found`, `rg_async_passes_routed`, `rg_sync_splits`,
+/// `rg_verified_windows`, `rg_alias_vram_saved_bytes`, and `rg_subchsw_saved` telemetry.
 pub(crate) fn evaluate_async_compute_window(
     dag: &RenderGraphDag,
     min_independent_passes: usize,
 ) -> Option<AsyncOverlapPlan> {
+    evaluate_async_compute_window_with_specs(dag, None, min_independent_passes)
+        .map(|(plan, _, _, _)| plan)
+}
+
+fn evaluate_async_compute_window_with_specs(
+    dag: &RenderGraphDag,
+    pod_specs: Option<&[PodStreamPassSpec]>,
+    min_independent_passes: usize,
+) -> Option<(AsyncOverlapPlan, PassClusterPlan, usize, u64)> {
     if !on() || !rg_async_overlap_on() || dag.passes.is_empty() {
         return None;
     }
     let mut plan = classify_async_compute_batches(dag, min_independent_passes);
     let clustered = cluster_passes(dag);
     plan.subchsw_saved = clustered.subchsw_saved;
-    if dag.passes.len() >= 2 && !plan.windows.is_empty() {
-        let fg = lower_dag_to_frame_graph(dag);
-        let rg_cluster = rg::cluster::cluster_passes(&fg.passes);
-        let mut scheduled: Vec<rg::ScheduledPass> = rg_cluster
-            .order
-            .iter()
-            .enumerate()
-            .map(|(slot, &idx)| {
-                let p = &fg.passes[idx];
-                rg::ScheduledPass {
-                    slot,
-                    pass_id: p.id,
-                    name: p.name.clone(),
-                    kind: p.kind,
-                    queue: if p.kind == rg::PassKind::Copy {
-                        rg::PassKind::Copy
-                    } else {
-                        rg::PassKind::Graphics
-                    },
-                    async_window: None,
-                    pre_barriers: Vec::new(),
-                    post_barriers: Vec::new(),
-                    pre_fences: Vec::new(),
-                    post_fences: Vec::new(),
-                    clears_required: Vec::new(),
-                    clears_elided: Vec::new(),
-                }
-            })
-            .collect();
-        let mut rg_async = rg::async_compute::plan_async_compute_windows(
-            &fg.passes,
-            &rg_cluster.order,
-            &mut scheduled,
-            rg::AsyncCostModel {
+    let mut rg_verified_windows = 0usize;
+    let mut rg_alias_vram_saved_bytes = 0u64;
+    if dag.passes.len() >= 2 && (!plan.windows.is_empty() || pod_specs.is_some()) {
+        let fg = lower_dag_to_frame_graph_with_specs(dag, pod_specs);
+        let make_rg_cfg = |enable_clustering: bool| rg::ScheduleConfig {
+            enable_sync_split: render_graph_split_on(),
+            enable_clustering,
+            enable_async_compute: rg_async_overlap_on(),
+            enable_aliasing: true,
+            dlss_rr_active: false,
+            unified_tier2_heap: true,
+            async_cost_model: rg::AsyncCostModel {
                 min_dispatches: min_independent_passes.max(1) as u32,
                 min_window_gpu_us: 0,
                 fence_overhead_us: 0,
             },
-        );
-        let mut active_order: &[usize] = &rg_cluster.order;
-        let natural_order: Vec<usize>;
-        if rg_async.windows.is_empty() {
-            // `cluster_passes` prefers Graphics at slot 0; retry natural order so
-            // compute-before-graphics forward overlap windows remain visible.
-            natural_order = (0..fg.passes.len()).collect();
-            for (slot, &idx) in natural_order.iter().enumerate() {
-                let p = &fg.passes[idx];
-                scheduled[slot].slot = slot;
-                scheduled[slot].pass_id = p.id;
-                scheduled[slot].kind = p.kind;
-                scheduled[slot].queue = if p.kind == rg::PassKind::Copy {
-                    rg::PassKind::Copy
-                } else {
-                    rg::PassKind::Graphics
-                };
-                scheduled[slot].async_window = None;
-                scheduled[slot].pre_fences.clear();
-                scheduled[slot].post_fences.clear();
-            }
-            rg_async = rg::async_compute::plan_async_compute_windows(
-                &fg.passes,
-                &natural_order,
-                &mut scheduled,
-                rg::AsyncCostModel {
-                    min_dispatches: min_independent_passes.max(1) as u32,
-                    min_window_gpu_us: 0,
-                    fence_overhead_us: 0,
-                },
-            );
-            active_order = &natural_order;
+        };
+        if let Ok(sched) = fg.compile(&make_rg_cfg(true)) {
+            rg_verified_windows = sched.metrics.async_windows;
+            rg_alias_vram_saved_bytes = sched.metrics.alias_vram_saved_bytes;
         }
-        let rg_alias = rg::alias::pack_transient_aliases(
-            &fg.resources,
-            &fg.passes,
-            active_order,
-            &rg_async.windows,
-            &mut scheduled,
-            false,
-            true,
-        );
-        if !rg_async.windows.is_empty() {
-            count(C_RG_RG_VERIFIED_WINDOWS, rg_async.windows.len() as u64);
+        if rg_verified_windows == 0 && !plan.windows.is_empty()
+            && let Ok(sched) = fg.compile(&make_rg_cfg(false))
+        {
+            rg_verified_windows = sched.metrics.async_windows;
+            rg_alias_vram_saved_bytes =
+                rg_alias_vram_saved_bytes.max(sched.metrics.alias_vram_saved_bytes);
         }
-        if rg_alias.vram_saved_bytes > 0 {
-            count(C_RG_ALIAS_VRAM_SAVED_BYTES, rg_alias.vram_saved_bytes);
+        if rg_verified_windows > 0 {
+            count(C_RG_RG_VERIFIED_WINDOWS, rg_verified_windows as u64);
+        }
+        if rg_alias_vram_saved_bytes > 0 {
+            count(C_RG_ALIAS_VRAM_SAVED_BYTES, rg_alias_vram_saved_bytes);
         }
     }
-    Some(plan)
+    Some((plan, clustered, rg_verified_windows, rg_alias_vram_saved_bytes))
 }
 
 /// True iff compute access `c_acc` can safely run asynchronously alongside `g_acc`:
@@ -5267,8 +5246,8 @@ fn async_access_conflicts(c_acc: PassAccess, g_acc: PassAccess) -> bool {
 }
 
 /// Classifies compute/RT-build passes in `dag` against all graphics/copy/raytrace
-/// passes in the frame window (`V7-E2`, gated by `LARP_RG_ASYNC_OVERLAP=1` /
-/// `LARP_ASYNC_COMPUTE=1`).
+/// passes in the frame window (`V7-E2`, gated by `LARP_RG_ASYNC_OVERLAP` and
+/// `LARP_ASYNC_COMPUTE`, default ON; `=0` disables).
 ///
 /// Groups contiguous independent compute/RT-build batches into single-fence
 /// [`AsyncWindow`]s containing at least `min_independent_passes` passes so fence
@@ -7799,13 +7778,37 @@ mod tests {
         assert!(plan_pod_async_compute_split(&global, &span_of, 2).windows.is_empty());
 
         // `plan_pass_graph` returns full PassGraphPlan with pass_count, async_windows,
-        // async_routed, cluster_plan, and sync_splits_hoisted populated.
+        // async_routed, cluster_plan, and sync_splits_hoisted populated — WITHOUT
+        // double-counting `C_RG_RG_VERIFIED_WINDOWS` or `C_RG_SUBCHSW_SAVED`.
         let before_passes = C[C_RG_PASS_GRAPH_PASSES].load(Relaxed);
+        let before_verified = C[C_RG_RG_VERIFIED_WINDOWS].load(Relaxed);
+        let before_stage0 = async_stage0_counters();
         let pg = plan_pass_graph(&specs, &span_of, 2);
+        let after_stage0 = async_stage0_counters();
         assert_eq!(pg.pass_count, 3);
         assert_eq!(pg.async_windows, 1);
         assert_eq!(pg.async_routed, 2);
         assert!(C[C_RG_PASS_GRAPH_PASSES].load(Relaxed) >= before_passes + 3);
+        assert_eq!(
+            C[C_RG_RG_VERIFIED_WINDOWS].load(Relaxed) - before_verified,
+            pg.rg_verified_windows as u64,
+            "plan_pass_graph must not double-count rg_verified_windows"
+        );
+        assert!(after_stage0.rg_async_windows_found >= before_stage0.rg_async_windows_found + 1);
+        // Verify real `dispatch_count` forwarding into `larp_rendergraph`.
+        let mut specs_disp = specs.to_vec();
+        specs_disp[1].dispatch_count = 5;
+        specs_disp[2].dispatch_count = 3;
+        let dag_disp = build_dag_from_pod_streams(&specs_disp, &span_of);
+        let fg_disp = lower_dag_to_frame_graph_with_specs(&dag_disp, Some(&specs_disp));
+        assert_eq!(fg_disp.passes[1].dispatch_count, 5);
+        assert_eq!(fg_disp.passes[2].dispatch_count, 3);
+        let mut specs_glob = specs.to_vec();
+        specs_glob[1].has_global_barrier = true;
+        let dag_glob = build_dag_from_pod_streams(&specs_glob, &span_of);
+        let fg_glob = lower_dag_to_frame_graph_with_specs(&dag_glob, Some(&specs_glob));
+        assert!(fg_glob.passes[1].has_global_barrier);
+        assert!(!fg_glob.passes[1].allow_async);
     }
 
     #[test]

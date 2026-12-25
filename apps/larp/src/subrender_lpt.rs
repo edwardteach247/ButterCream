@@ -2604,13 +2604,151 @@ larp_p11_at_6d:
 /// Replaces `0x43c42ac: call 0x4e9b640` (`lock(queue_mutex)` in worker pop loop).
 /// Promotes newly-ready heavy phases (`>= 3 ms` EMA) while preserving >= 2 FIFO
 /// workers AND enforcing `REACH = 60` so the 64-slot handoff ring never deadlocks.
+/// When `LARP_GUEST_ASYNC_BESIDE` is active, also acquires spare secondary async
+/// contexts before returning `queue_mutex` locked (unlocking + waiting on
+/// `WaitOnAddress` if only async jobs remain and all contexts are busy).
 extern "system" fn lpt_worker_lock_and_pick(mutex: usize) -> usize {
     let base = LPT_BASE.load(Ordering::Relaxed);
     let lock_fn: extern "system" fn(usize) -> usize =
         unsafe { std::mem::transmute(base + 0x04E9_B640) };
+    let unlock_fn: extern "system" fn(usize) -> usize =
+        unsafe { std::mem::transmute(base + 0x04E9_B630) };
+    let beside_on = crate::subrender::beside::is_active();
+    let dyn_pop = lpt_dynamic_pop_enabled();
+
+    if beside_on && base != 0 {
+        loop {
+            let res = lock_fn(mutex);
+            // SAFETY: we exclusively hold `queue_mutex` right before `0x43c42b1` pops `slot0`.
+            unsafe {
+                let count = ((base + COUNT) as *const u32).read_volatile() as usize;
+                if count == 0 || count > 120 {
+                    return res;
+                }
+                let read_idx = ((base + TAKEN) as *const u32).read_volatile() as usize;
+                let ring = (base + RING) as *mut usize;
+                let slot0 = (read_idx + 1) & (RING_LEN - 1);
+                let head_ptr = ring.add(slot0).read();
+                if head_ptr == 0 {
+                    return res;
+                }
+                let task_num = |ptr: usize| -> u32 {
+                    (ptr.wrapping_sub(base + TASKS) / TASK_SIZE) as u32
+                };
+                let mut ring_cache = [(0usize, 0u32); RING_LEN];
+                let mut min_num = u32::MAX;
+                let mut max_num = 0u32;
+                let mut min_async_num = u32::MAX;
+                let mut valid_len = 0usize;
+                for j in 0..count {
+                    let ptr = ring.add((read_idx + 1 + j) & (RING_LEN - 1)).read();
+                    if ptr == 0 {
+                        break;
+                    }
+                    let num = task_num(ptr);
+                    min_num = min_num.min(num);
+                    max_num = max_num.max(num);
+                    if crate::subrender::beside::task_needs_context(ptr as u64) {
+                        min_async_num = min_async_num.min(num);
+                    }
+                    ring_cache[valid_len] = (ptr, num);
+                    valid_len += 1;
+                }
+                if valid_len == 0 {
+                    return res;
+                }
+                let all_in_reach = max_num.saturating_sub(min_num) < REACH;
+                let mut chosen_j: Option<usize> = None;
+                let mut chosen_num = 0u32;
+                let mut chosen_needs = false;
+                if dyn_pop {
+                    let workers = WORKER_COUNT.load(Ordering::Relaxed).max(5);
+                    let pop_idx = LPT_WAVE_POPS.fetch_add(1, Ordering::Relaxed);
+                    let max_hoisted = workers.saturating_sub(2).max(1) as u32;
+                    let allow_lpt = (pop_idx as usize) >= workers
+                        && ACTIVE_DYN_HOISTED.load(Ordering::Acquire) < max_hoisted;
+                    const DYN_HEAVY_US: u32 = 1_500;
+                    let mut best_w = 0u32;
+                    let mut best_j: Option<usize> = None;
+                    let mut low_run_j: Option<usize> = None;
+                    let mut low_run_num = u32::MAX;
+                    for (idx, &(ptr, num)) in ring_cache[..valid_len].iter().enumerate() {
+                        let needs = crate::subrender::beside::task_needs_context(ptr as u64);
+                        let ok_ctx = !needs
+                            || crate::subrender::beside::can_try_acquire(true, num == min_async_num);
+                        if !ok_ctx {
+                            continue;
+                        }
+                        if num < low_run_num {
+                            low_run_num = num;
+                            low_run_j = Some(idx);
+                        }
+                        if allow_lpt && (all_in_reach || num.saturating_sub(min_num) < REACH) {
+                            let phase = (ptr as *const usize).read();
+                            let (ready, w) = lpt_eval_phase(phase, base);
+                            if ready && w > best_w && w >= DYN_HEAVY_US {
+                                best_w = w;
+                                best_j = Some(idx);
+                            }
+                        }
+                    }
+                    if let Some(j) = best_j.or(low_run_j) {
+                        chosen_j = Some(j);
+                        chosen_num = ring_cache[j].1;
+                        chosen_needs =
+                            crate::subrender::beside::task_needs_context(ring_cache[j].0 as u64);
+                        if best_j.is_some() && j > 0 {
+                            ACTIVE_DYN_HOISTED.fetch_add(1, Ordering::AcqRel);
+                            TLS_DYN_HOISTED.with(|c| c.set(true));
+                            DYN_HOIST_COUNT.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                } else {
+                    for (idx, &(ptr, num)) in ring_cache[..valid_len].iter().enumerate() {
+                        let needs = crate::subrender::beside::task_needs_context(ptr as u64);
+                        let ok_ctx = !needs
+                            || crate::subrender::beside::can_try_acquire(true, num == min_async_num);
+                        if ok_ctx {
+                            chosen_j = Some(idx);
+                            chosen_num = num;
+                            chosen_needs = needs;
+                            break;
+                        }
+                    }
+                }
+                let Some(pick_j) = chosen_j else {
+                    // Only async tasks remain and no context is free: release mutex while waiting.
+                    unlock_fn(mutex);
+                    crate::subrender::beside::wait_for_context(5);
+                    continue;
+                };
+                if chosen_needs {
+                    let Some(lease) =
+                        crate::subrender::beside::try_acquire(chosen_num == min_async_num)
+                    else {
+                        unlock_fn(mutex);
+                        crate::subrender::beside::wait_for_context(5);
+                        continue;
+                    };
+                    crate::subrender::beside::stash_lease(lease);
+                }
+                if pick_j > 0 {
+                    let pick_ptr = ring.add((read_idx + 1 + pick_j) & (RING_LEN - 1)).read();
+                    for k in (1..=pick_j).rev() {
+                        let src = (read_idx + 1 + k - 1) & (RING_LEN - 1);
+                        let dst = (read_idx + 1 + k) & (RING_LEN - 1);
+                        ring.add(dst).write(ring.add(src).read());
+                    }
+                    ring.add(slot0).write(pick_ptr);
+                }
+                return res;
+            }
+        }
+    }
+
     let res = lock_fn(mutex);
 
-    if base == 0 || !lpt_dynamic_pop_enabled() {
+    if base == 0 || !dyn_pop {
         return res;
     }
 
@@ -3052,7 +3190,15 @@ extern "system" fn fallback_exec_task(task: usize, gctx: usize, async_ctx: usize
     on_exec_enter(task);
     let exec: extern "system" fn(usize, usize, usize) -> u64 =
         unsafe { std::mem::transmute(base + 0x043C_4370) };
-    let res = exec(task, gctx, async_ctx);
+    let res = unsafe {
+        crate::subrender::beside::exec_with_lease(
+            base,
+            task as u64,
+            gctx as u64,
+            async_ctx as u64,
+            |t, g, a| exec(t as usize, g as usize, a as usize),
+        )
+    };
     let dt_us = u64::from(crate::subrender_order::tsc_delta_us(
         crate::subrender_order::rdtsc_now().saturating_sub(t0),
     ));
@@ -3089,7 +3235,7 @@ pub fn install(blake3_hex: &str, base: usize, threads: usize, order_active: bool
     const EXEC_OLD: [u8; 5] = [0xE8, 0x5C, 0x00, 0x00, 0x00];
     // SAFETY: exact 5-byte `call rel32` sites verified on retail 1.0.2.1 before title runs.
     unsafe {
-        if lpt_dynamic_pop_enabled()
+        if (lpt_dynamic_pop_enabled() || crate::subrender::beside::is_active())
             && !crate::subrender_order::lf_ring_active()
             && !crate::subrender_order::ready_owns_take_call()
         {

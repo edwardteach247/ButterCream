@@ -48,6 +48,9 @@ use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 use larp_game::subrender::{Act, Built, By, Fill, Site, Subrender, Table};
 
+#[path = "subrender_beside.rs"]
+pub(crate) mod beside;
+
 /// Maximum context slots supported by widened `CONTEXT_SLOT_MASK` + `+0x130` inline `track_slots`
 /// (24 slots = render thread + up to 11 workers × 2 contexts when Guest Async Compute is enabled).
 const MAX_TRACK_SLOTS: usize = 24;
@@ -1403,7 +1406,9 @@ fn place(live: &Live, tls: u32) -> Result<(), String> {
         0xF0, 0x08, 0x05, 0xB6, 0xA0, 0x15, 0x05,
         0xC3,
     ];
-    let keep_async = guest_async_compute_enabled();
+    let keep_async_legacy = guest_async_compute_enabled();
+    let beside_may = beside::requested_kinds(s.beside.all_kinds, s.beside.good_kinds);
+    let keep_async = keep_async_legacy || beside_may.is_some();
     let slot_count = if keep_async {
         (1 + threads * 2).min(MAX_TRACK_SLOTS)
     } else {
@@ -1448,7 +1453,34 @@ fn place(live: &Live, tls: u32) -> Result<(), String> {
         patch("the contexts' slot mask", s.context_slots.rva, s.context_slots.old, &with_last(&s.context_slots, &[((1u32 << threads) - 1) as u8]))?;
     }
     detour("frame_run_render_phases", s.run_phases, run_phases as *const () as usize, &RUN_PHASES)?;
-    if !keep_async || !wide_ctx_ok {
+    let mut beside_ok = false;
+    if let Some(may) = beside_may {
+        if wide_ctx_ok {
+            // SAFETY: title is mapped at `base` and no worker threads run yet.
+            match unsafe { beside::install(&s.beside, base, threads, may) } {
+                Ok(contexts) => {
+                    beside_ok = true;
+                    tracing::info!(
+                        beside_ring_widened = beside::COUNT,
+                        contexts,
+                        threads,
+                        "recording threads: LARP_GUEST_ASYNC_BESIDE active"
+                    );
+                }
+                Err(why) => {
+                    tracing::warn!(
+                        error = %why,
+                        "recording threads: LARP_GUEST_ASYNC_BESIDE skipped; falling back"
+                    );
+                }
+            }
+        } else {
+            tracing::warn!(
+                "recording threads: LARP_GUEST_ASYNC_BESIDE requires widened context_slots; skipped"
+            );
+        }
+    }
+    if !(keep_async_legacy || beside_ok) || !wide_ctx_ok {
         patch("async compute's switch", s.async_compute.rva, s.async_compute.old, &with_last(&s.async_compute, &[0]))?;
     }
     patch("the count", s.count.rva, s.count.old, &with_last(&s.count, &(threads as u32).to_le_bytes()))?;

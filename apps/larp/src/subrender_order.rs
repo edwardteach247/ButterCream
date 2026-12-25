@@ -541,19 +541,44 @@ impl LfTaskRing {
 
             // SAFETY: `cands[0..n]` were all initialized above, and `n <= LF_RING_CAP`.
             let active = unsafe { std::slice::from_raw_parts(cands.as_ptr().cast::<Cand>(), n) };
+            let beside_on = crate::subrender::beside::is_active();
+            let min_async_num = if beside_on {
+                active
+                    .iter()
+                    .filter(|c| crate::subrender::beside::task_needs_context(c.task))
+                    .map(|c| c.num)
+                    .min()
+                    .unwrap_or(u32::MAX)
+            } else {
+                u32::MAX
+            };
             let mut best_ready_idx: Option<usize> = None;
             let mut best_ready_w: u32 = 0;
             let mut best_ready_num: u32 = u32::MAX;
-            let mut lowest_idx: usize = 0;
-            let mut lowest_num: u32 = u32::MAX;
+            let mut lowest_runnable_idx: Option<usize> = None;
+            let mut lowest_runnable_num: u32 = u32::MAX;
+            let mut lowest_fallback_idx: Option<usize> = None;
+            let mut lowest_fallback_num: u32 = u32::MAX;
 
             for (idx, c) in active.iter().enumerate() {
-                if c.num < lowest_num {
-                    lowest_num = c.num;
-                    lowest_idx = idx;
+                let needs_ctx = beside_on && crate::subrender::beside::task_needs_context(c.task);
+                let is_first_async = needs_ctx && c.num == min_async_num;
+                let ctx_ok = !needs_ctx || crate::subrender::beside::can_try_acquire(true, is_first_async);
+                if !ctx_ok {
+                    // Never pick an async task when no context is available (prevents
+                    // running with `async_ctx == 0` or starving non-async tasks).
+                    continue;
+                }
+                if c.num < lowest_fallback_num {
+                    lowest_fallback_num = c.num;
+                    lowest_fallback_idx = Some(idx);
                 }
                 if c.num.saturating_sub(min_num) >= reach {
                     continue;
+                }
+                if c.num < lowest_runnable_num {
+                    lowest_runnable_num = c.num;
+                    lowest_runnable_idx = Some(idx);
                 }
                 if is_ready(c.task) {
                     let better = match best_ready_idx {
@@ -568,17 +593,37 @@ impl LfTaskRing {
                 }
             }
 
-            let chosen = active[best_ready_idx.unwrap_or(lowest_idx)];
+            let Some(chosen_idx) = best_ready_idx.or(lowest_runnable_idx).or(lowest_fallback_idx) else {
+                // Only async tasks remain in the ring and all spare contexts are lent:
+                // wait on `return_epoch` (`WaitOnAddress`) until a worker frees one.
+                crate::subrender::beside::wait_for_context(5);
+                continue 'outer;
+            };
+            let chosen = active[chosen_idx];
+            let lease = if beside_on && crate::subrender::beside::task_needs_context(chosen.task) {
+                let Some(l) = crate::subrender::beside::try_acquire(chosen.num == min_async_num) else {
+                    // Another worker grabbed the last spare context; re-scan cleanly.
+                    continue 'outer;
+                };
+                Some(l)
+            } else {
+                None
+            };
             let slot = chosen.slot as usize;
             if self.slots[slot]
                 .seq
                 .compare_exchange(chosen.seq, chosen.seq.wrapping_add(1), Ordering::AcqRel, Relaxed)
                 .is_ok()
             {
+                if let Some(l) = lease {
+                    crate::subrender::beside::stash_lease(l);
+                }
                 self.occ_mask[slot >> 6].0.fetch_and(!(1u64 << (slot & 63)), Ordering::SeqCst);
                 self.wake_producer();
                 return chosen.task;
             }
+            // Contended steal on that exact slot: drop `lease` (returns context + wakes) and retry.
+            drop(lease);
             // Contended steal on that exact slot: loop immediately and pick next best.
         }
     }
@@ -1156,7 +1201,12 @@ unsafe extern "win64" fn run_wrapper(task: u64, gctx: u64, async_ctx: u64) -> u6
     // SAFETY: verified target `sub_1443C4370` with matching 3-GPR Win64 ABI.
     let orig: unsafe extern "win64" fn(u64, u64, u64) -> u64 =
         unsafe { std::mem::transmute(base + RUN) };
-    let ret = unsafe { orig(task, gctx, async_ctx) };
+    // SAFETY: `exec_with_lease` pairs any pre-acquired async context or signals `nothing(number)`.
+    let ret = unsafe {
+        crate::subrender::beside::exec_with_lease(base, task, gctx, async_ctx, |t, g, a| {
+            orig(t, g, a)
+        })
+    };
     ready::ended(number);
     ready::lower(was);
     let raw_us = tsc_delta_us(rdtsc_now().saturating_sub(began_tsc));
@@ -1234,6 +1284,11 @@ pub unsafe fn install(base: usize) -> bool {
     let lf_active = lf_ring_enabled() && unsafe { install_lf_ring(base) };
     // SAFETY: the caller's promise; installs `LARP_RECORD_READY` / `WAITS_APART` / `BOOST`.
     unsafe { ready::install(base, lf_active) };
+    if crate::subrender::beside::is_active() && !lf_active && ready::checking() {
+        tracing::warn!(
+            "subrender_beside: LARP_LF_RING=0 with LARP_RECORD_READY active bypasses pre-acquire; defensive exec_with_lease blocking will guard async contexts"
+        );
+    }
     // Hook `ROW_CALL` first (without it no row's reserve is raised), then `RUN_CALL`,
     // via direct Win64 `call_site` wrappers (balanced CALL/RET, zero RSB poisoning).
     // SAFETY: verified 5-byte `call rel32` sites on build 1.0.2.1; no title thread runs yet.

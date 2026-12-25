@@ -152,6 +152,61 @@ pub struct Particles {
     pub uses: &'static [(usize, usize)],
 }
 
+/// Retail 1.0.2.1 offsets for `subrender_beside` (`121-cointosser` GPL-3.0-or-later):
+/// selective lending of spare guest async-compute contexts across recording threads
+/// plus a 256-slot `cmpxchg16b` atomic sender ring.
+#[derive(Debug, Clone, Copy)]
+pub struct Beside {
+    /// Call site making a recording thread's second context (`0x43C_39A3 -> 0x591_89E0`).
+    pub make: CallSite,
+    /// Branch immediately after `make` that stops creating workers when `make` returns 0.
+    pub without: Site,
+    /// `g_rdev_async_compute_enabled_q` byte RVA.
+    pub switch: usize,
+    /// All 16-bit async dispatch kind flags RAGE exposes (`0xDE4F`).
+    pub all_kinds: u32,
+    /// Proven net-positive dispatch kinds (`0x40|0x1800|0x4000|0x2|0x1|0x400 == 0x5C43`).
+    /// Keeps lighting (`0x4|0x8|0x8000`) on graphics so it never hoards a context for ~12 ms.
+    pub good_kinds: u32,
+    /// Two `u32` words holding active dispatch kinds (prepared frame, recorded frame).
+    pub kinds: usize,
+    /// Call site handing prepared-frame `kinds` over to recorded-frame `kinds`.
+    pub handed: CallSite,
+    /// Total guest contexts in RAGE's 12-bit pool (`1` render + workers + spare async).
+    pub contexts: usize,
+    /// Offsets inside a recording thread's seat entry: primary gfx ctx and lent async ctx.
+    pub drawn_with: usize,
+    pub at: usize,
+    /// Offsets inside a context: paired context pointer and shared 32-bit mark.
+    pub pair: usize,
+    pub mark: usize,
+    /// Offset of the recording function pointer inside a task record.
+    pub record: usize,
+    /// Sorted RVAs of phase recorders that never touch the second context.
+    pub drawing: &'static [usize],
+    /// Sorted `(rva, kind_mask)` of phase recorders that conditionally touch the second context.
+    pub uses: &'static [(usize, u32)],
+    /// In lighting ray dispatch: call asking whether ray structures build beside drawing,
+    /// and function reporting whether this pass's rays go beside drawing.
+    pub structures: CallSite,
+    pub rays: usize,
+    /// Call sites asking whether uncategorized general work goes beside drawing (`0x522_DD70`).
+    pub general: &'static [CallSite],
+    /// Thread TLS block offsets: flags byte, recorder flag mask, second context pointer.
+    pub thread_flags: usize,
+    pub records: u8,
+    pub second: usize,
+    /// Pointer to RAGE's async sender object and the 3 ring functions replaced by 256-slot ring.
+    pub sender: usize,
+    pub place: Site,
+    pub pass_on: Site,
+    pub frame_begins: Site,
+    /// Sender helpers left as RAGE's own code.
+    pub pick: usize,
+    pub send: usize,
+    pub unused: usize,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct Subrender {
     pub tables: &'static [Table],
@@ -183,6 +238,8 @@ pub struct Subrender {
     pub rank_bounds: [Site; 3],
     /// `mov byte [g_rdev_async_compute_enabled_q], 1`.
     pub async_compute: Site,
+    /// Selective guest async-compute context lending (`LARP_GUEST_ASYNC_BESIDE`).
+    pub beside: Beside,
     pub async_queue: AsyncQueue,
     /// `mov byte [mask], 0x1F`: a bit for each recording thread's context,
     /// which takes its "queue slot" (`ctx+0x12300`) from this mask when it
@@ -250,6 +307,82 @@ pub(crate) const SUBRENDER: Subrender = Subrender {
         Site { rva: 0x4DE_B657, old: &[0x48, 0x83, 0xF8, 0x04] },
     ],
     async_compute: Site { rva: 0x19F_4F78, old: &[0xC6, 0x05, 0xDA, 0xE9, 0xF4, 0x08, 0x01] },
+    beside: Beside {
+        make: CallSite { rva: 0x43C_39A3, bytes: [0xE8, 0x38, 0x50, 0x55, 0x01] },
+        without: Site { rva: 0x43C_3935, old: &[0x0F, 0x85, 0x80, 0x00, 0x00, 0x00] },
+        switch: 0xA94_3959,
+        all_kinds: 0xDE4F,
+        good_kinds: 0x5C43,
+        kinds: 0x76B_8FE0,
+        handed: CallSite { rva: 0x3D9_5E49, bytes: [0xE8, 0xE2, 0x36, 0x89, 0xFE] },
+        contexts: 12,
+        drawn_with: 0x28,
+        at: 0x30,
+        pair: 0x1_2188,
+        mark: 8,
+        record: 8,
+        drawing: &[
+            0x28_0000, 0x44_13B0, 0x48_D680, 0x48_D6B0, 0x4A_DB60, 0x52_7B80, 0x55_7A90, 0x65_2950,
+            0x65_7280, 0x7E_5BE0, 0x7E_8BF0, 0x82_F3A0, 0x8D_8210, 0x8E_8EB0, 0x96_A610, 0x98_6AE0,
+            0x9A_D240, 0xC4_B6C0, 0xD0_1B10, 0xD6_06A0, 0xD8_5520, 0xD8_B440, 0xDB_6500, 0xDC_0120,
+            0xDC_05C0, 0xE5_0C80, 0xEC_9F30, 0xF0_8D20, 0xF2_3EA0, 0xFC_5720, 0xFD_2D80, 0xFD_AAD0,
+            0x115_44B0, 0x119_1BF0, 0x11C_E190, 0x122_D9C0, 0x12E_2BB0, 0x132_B9A0, 0x135_3D40,
+            0x200_9790, 0x224_6990, 0x224_6A40, 0x329_7500, 0x329_7510, 0x329_7520, 0x329_7530,
+            0x329_7540, 0x329_7550, 0x329_7560, 0x329_7570, 0x329_7580, 0x329_7590, 0x329_75A0,
+            0x329_75B0, 0x329_75C0, 0x329_9F90, 0x329_C020, 0x329_D910, 0x32B_9E50,
+        ],
+        uses: &[
+            (0x47_DF60, 0x2),
+            (0x6B_6700, 0x4),
+            (0x93_CD10, 0x40),
+            (0xA8_DD00, 0x200),
+            (0xC0_2530, 0x3900),
+            (0xC4_CE50, 0x205),
+            (0xCE_F7E0, 0x3B00),
+            (0xD2_99F0, 0x4),
+            (0xD3_AC60, 0x40A0),
+            (0x125_8AD0, 0x4600),
+            (0x130_4DD0, 0x400),
+            (0x15B_4AA0, 0x820C),
+        ],
+        structures: CallSite { rva: 0x337_5E31, bytes: [0xE8, 0x5A, 0x0F, 0x34, 0xFD] },
+        rays: 0x6B_6DA0,
+        general: &[
+            CallSite { rva: 0x38_FCB8, bytes: [0xE8, 0xB3, 0xE0, 0xE9, 0x04] },
+            CallSite { rva: 0x3D_E981, bytes: [0xE8, 0xEA, 0xF3, 0xE4, 0x04] },
+            CallSite { rva: 0x47_E0A4, bytes: [0xE8, 0xC7, 0xFC, 0xDA, 0x04] },
+            CallSite { rva: 0x47_E124, bytes: [0xE8, 0x47, 0xFC, 0xDA, 0x04] },
+            CallSite { rva: 0x47_E208, bytes: [0xE8, 0x63, 0xFB, 0xDA, 0x04] },
+            CallSite { rva: 0x47_E339, bytes: [0xE8, 0x32, 0xFA, 0xDA, 0x04] },
+            CallSite { rva: 0x200_F704, bytes: [0xE8, 0x67, 0xE6, 0x21, 0x03] },
+            CallSite { rva: 0x25D_85C9, bytes: [0xE8, 0xA2, 0x57, 0xC5, 0x02] },
+            CallSite { rva: 0x25D_8632, bytes: [0xE8, 0x39, 0x57, 0xC5, 0x02] },
+            CallSite { rva: 0x25D_87C1, bytes: [0xE8, 0xAA, 0x55, 0xC5, 0x02] },
+            CallSite { rva: 0x329_9E34, bytes: [0xE8, 0x37, 0x3F, 0xF9, 0x01] },
+            CallSite { rva: 0x329_9EB4, bytes: [0xE8, 0xB7, 0x3E, 0xF9, 0x01] },
+            CallSite { rva: 0x5D4_45C4, bytes: [0xE8, 0xA7, 0x97, 0x4E, 0xFF] },
+            CallSite { rva: 0x5D4_4644, bytes: [0xE8, 0x27, 0x97, 0x4E, 0xFF] },
+        ],
+        thread_flags: 0x12D8,
+        records: 6,
+        second: 0x1108,
+        sender: 0x75E_7088,
+        place: Site {
+            rva: 0x537_8C70,
+            old: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC],
+        },
+        pass_on: Site {
+            rva: 0x4FD_FD70,
+            old: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83],
+        },
+        frame_begins: Site {
+            rva: 0x55A_CD00,
+            old: &[0x48, 0xB8, 0x00, 0x00, 0x00, 0x00, 0x01, 0xFF, 0x00, 0x00, 0xC5, 0xF8, 0x57, 0xC0],
+        },
+        pick: 0x4FD_FFD0,
+        send: 0x4FE_0070,
+        unused: 0x4FE_0020,
+    },
     context_slots: Site { rva: 0x247_0CE4, old: &[0xC6, 0x05, 0x91, 0xCE, 0x16, 0x05, 0x1F] },
     track_slots: [
         Site { rva: 0x4DB_D74D, old: &[0x4D, 0x8B, 0x64, 0xFD, 0x00] },

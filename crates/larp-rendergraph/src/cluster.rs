@@ -112,8 +112,11 @@ pub fn cluster_passes(passes: &[PassNode]) -> ClusterResult {
     // conflicting pair `(i < j)`.
     let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
     let mut indeg: Vec<usize> = vec![0; n];
+    // Track per-resource and per-non-zero-`alias_space` touches so Kahn sorting
+    // never reorders passes across aliased physical memory ranges.
     let mut last_write: BTreeMap<ResourceId, Vec<usize>> = BTreeMap::new();
     let mut last_readers: BTreeMap<ResourceId, Vec<usize>> = BTreeMap::new();
+    let mut last_alias_touch: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
     let mut last_global: Option<usize> = None;
 
     for j in 0..n {
@@ -149,6 +152,11 @@ pub fn cluster_passes(passes: &[PassNode]) -> ClusterResult {
                         }
                     }
                 }
+                if r.alias_space != 0
+                    && let Some(ts) = last_alias_touch.get(&r.alias_space)
+                {
+                    deps.extend(ts.iter().copied());
+                }
             }
             for &w in &passes[j].writes {
                 if let Some(ws) = last_write.get(&w.resource) {
@@ -173,6 +181,11 @@ pub fn cluster_passes(passes: &[PassNode]) -> ClusterResult {
                         }
                     }
                 }
+                if w.alias_space != 0
+                    && let Some(ts) = last_alias_touch.get(&w.alias_space)
+                {
+                    deps.extend(ts.iter().copied());
+                }
             }
         }
         deps.sort_unstable();
@@ -183,9 +196,15 @@ pub fn cluster_passes(passes: &[PassNode]) -> ClusterResult {
         }
         for &r in &passes[j].reads {
             last_readers.entry(r.resource).or_default().push(j);
+            if r.alias_space != 0 {
+                last_alias_touch.entry(r.alias_space).or_default().push(j);
+            }
         }
         for &w in &passes[j].writes {
             last_write.entry(w.resource).or_default().push(j);
+            if w.alias_space != 0 {
+                last_alias_touch.entry(w.alias_space).or_default().push(j);
+            }
         }
     }
 
