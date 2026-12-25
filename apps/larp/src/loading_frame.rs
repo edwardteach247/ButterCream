@@ -88,19 +88,20 @@ fn current_thread_block() -> usize {
     let Some(tls_index) = larp_loader::title_tls_index() else {
         return 0;
     };
-    let mut block: usize;
+    let tls_array: usize;
     // SAFETY: Windows x64 TEB `gs:[0x58]` holds the static TLS pointer array;
     // `tls_index` came from the loaded title image's TLS directory.
     unsafe {
         std::arch::asm!(
-            "mov {out}, gs:[0x58]",
-            "mov {out}, [{out} + {slot}]",
-            out = lateout(reg) block,
-            slot = in(reg) (tls_index as usize) * 8,
+            "mov {}, gs:[0x58]",
+            out(reg) tls_array,
             options(nostack, readonly, preserves_flags),
         );
+        if tls_array == 0 {
+            return 0;
+        }
+        (tls_array as *const usize).add(tls_index as usize).read()
     }
-    block
 }
 
 #[cfg(not(all(windows, target_arch = "x86_64")))]
