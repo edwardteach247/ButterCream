@@ -34,6 +34,10 @@ pub(super) fn paint(s: &Snapshot, height: u32) -> Canvas {
     }
     groups.push(fps_group);
 
+    if let Some((tag, col)) = super::super::perf::dlssnr_badge() {
+        groups.push(vec![(tag.into(), 600, col)]);
+    }
+
     if show_detail && s.counted {
         groups.push(vec![
             ("1%".into(), 400, O_LABEL),

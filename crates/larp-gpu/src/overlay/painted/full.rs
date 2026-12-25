@@ -115,6 +115,13 @@ pub(super) fn paint(s: &Snapshot, output_w: u32, output_h: u32) -> Canvas {
                 color: *col,
             });
         }
+        if let Some((tag, col)) = super::super::perf::dlssnr_badge() {
+            kv.push(KvItem {
+                label: "NR",
+                value: tag.to_owned(),
+                color: col,
+            });
+        }
         if let Some((txt, col)) = &fd.shown {
             kv.push(KvItem {
                 label: "Shown",

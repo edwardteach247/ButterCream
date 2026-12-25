@@ -1218,7 +1218,7 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     // Streamline's frame generation (`crate::slfg` or `crate::skodar`) or Intel XeFG tags the same copies.
     let sl_active = crate::slfg::live() && (dlss_chosen() || crate::slfg::generating() != 0);
     let streamline = sl_active || (skodar_asked() && crate::skodar::ready());
-    if !armed() && !(streamline && asked() != 0) && !crate::xefg::on() {
+    if !armed() && !(streamline && asked() != 0) && !crate::xefg::on() && !crate::dlssnr::enabled() {
         return;
     }
     let _zone = larp_tracy::zone!("frame generation: copy the frame's inputs");
@@ -6777,5 +6777,59 @@ mod fg_mv_and_generation_tests {
         assert!(!ngx_feature_not_supported(NGX_INVALID_PARAMETER));
         assert!(!ngx_feature_not_supported(PLATFORM_ERROR));
         assert!(!ngx_feature_not_supported(0));
+    }
+}
+
+/// Rest state of private depth/motion-vector guide copies between command lists.
+pub(crate) const GUIDE_REST_STATE: D3D12_RESOURCE_STATES = INPUT_REST;
+
+/// Depth and motion-vector guide copies leased for DLSS 5 Neural Rendering.
+pub(crate) struct DlssNrGuides {
+    pub(crate) depth: ID3D12Resource,
+    pub(crate) vectors: ID3D12Resource,
+    pub(crate) lease: CopyLease,
+}
+
+/// Borrows (`consume == false`, keeping `SUBMITTED` intact for Streamline FG / XeFG)
+/// or takes (`consume == true`, preventing stale guides when FG is off) the latest
+/// copied depth and motion-vector textures in [`GUIDE_REST_STATE`].
+pub(crate) fn peek_for_dlssnr(consume: bool) -> Option<DlssNrGuides> {
+    let mut slot = held(&SUBMITTED);
+    if consume {
+        let taken = slot.take()?;
+        return Some(DlssNrGuides {
+            depth: taken.copies.depth.clone(),
+            vectors: taken.copies.vectors.clone(),
+            lease: CopyLease { _copies: taken.copies },
+        });
+    }
+    let borrowed = slot.as_ref()?;
+    Some(DlssNrGuides {
+        depth: borrowed.copies.depth.clone(),
+        vectors: borrowed.copies.vectors.clone(),
+        lease: CopyLease { _copies: borrowed.copies.clone() },
+    })
+}
+
+/// Safely retires DLSS guide-copy textures when FG and XeFG are both off so
+/// disabling DLSS 5 Neural Rendering returns guide VRAM to `0 B`.
+pub(crate) fn trim_idle_copies_if_fg_off() {
+    if armed() || asked() != 0 || crate::xefg::on() {
+        return;
+    }
+    let dropped_pending = {
+        let mut pending = held(&PENDING);
+        PENDING_ANY.store(false, Relaxed);
+        std::mem::take(&mut *pending)
+    };
+    let dropped_submitted = held(&SUBMITTED).take();
+    let retired_sets = {
+        let mut copies = held(&COPIES);
+        copies.next = 0;
+        copies.generation = copies.generation.wrapping_add(1).max(1);
+        std::mem::take(&mut copies.sets)
+    };
+    if !dropped_pending.is_empty() || dropped_submitted.is_some() || !retired_sets.is_empty() {
+        crate::host::retire((dropped_pending, dropped_submitted, retired_sets));
     }
 }

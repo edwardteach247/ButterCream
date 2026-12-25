@@ -40696,7 +40696,8 @@ impl Host {
         // generated frames during a live switch to FSR/Skodar).
         let streamline = crate::slfg::live() && (crate::dlssfg::dlss_chosen() || crate::slfg::generating() != 0);
         let xefg_live = !streamline && crate::xefg::presents();
-        if nr_enabled && !streamline && !xefg_live && crate::dlssfg::generated_each() != 0 {
+        let nr_fg_conflict = nr_enabled && !streamline && !xefg_live && crate::dlssfg::generated_each() != 0;
+        if nr_fg_conflict {
             static NR_FG_ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
             if !NR_FG_ONCE.swap(true, Ordering::Relaxed) {
                 tracing::info!(
@@ -40938,16 +40939,55 @@ impl Host {
                 unread.extend(from);
             }
             crate::barriers::record_textures(list, &read);
-            let nr_scene = if nr_enabled {
+            let nr_scene = if nr_enabled && !nr_fg_conflict {
                 let world_plane_0 = own.0 > 0 && own.1 > 0 && crate::hitch::world_frames_drawn() > 0;
-                crate::dlssnr::record_world_plane0(
+                // Borrow guides when Streamline FG / XeFG still needs `SUBMITTED`;
+                // consume when FG is off so guides never linger stale across transitions.
+                let nr_guides = if world_plane_0 {
+                    crate::dlssfg::peek_for_dlssnr(!streamline && !xefg_live)
+                } else {
+                    None
+                };
+                let (guide_depth, guide_vectors) = match nr_guides.as_ref() {
+                    Some(g) => (Some(&g.depth), Some(&g.vectors)),
+                    None => (None, None),
+                };
+                let need_guide_barrier =
+                    crate::dlssfg::GUIDE_REST_STATE != D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+                if need_guide_barrier && let Some(g) = nr_guides.as_ref() {
+                    crate::barriers::record_state_transitions(
+                        list,
+                        &[
+                            (&g.depth, crate::dlssfg::GUIDE_REST_STATE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                            (&g.vectors, crate::dlssfg::GUIDE_REST_STATE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                        ],
+                    );
+                }
+                let out = crate::dlssnr::record_world_plane0_with_guides(
                     &self.device,
                     list,
                     texture,
                     [own.0, own.1],
                     format,
                     world_plane_0,
-                )
+                    crate::dlssnr::GuideInputs {
+                        depth: guide_depth,
+                        motion_vectors: guide_vectors,
+                    },
+                );
+                if need_guide_barrier && let Some(g) = nr_guides.as_ref() {
+                    crate::barriers::record_state_transitions(
+                        list,
+                        &[
+                            (&g.depth, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, crate::dlssfg::GUIDE_REST_STATE),
+                            (&g.vectors, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, crate::dlssfg::GUIDE_REST_STATE),
+                        ],
+                    );
+                }
+                if let Some(g) = nr_guides {
+                    copy.hold(Box::new(g.lease));
+                }
+                out
             } else {
                 None
             };
@@ -41185,6 +41225,12 @@ impl Host {
                         state: state.0 as u32,
                         extent: [width, height],
                     })
+                } else if nr_scene.is_some() {
+                    // Single-plane `3B` parity: Feature 18 is stateful temporal and ran once on
+                    // `shown` (now in `back`). Omit pre-NR `sl_hudless` rather than mixing
+                    // pre-NR `HUDLessColor` with post-NR `back` (which causes FG flicker) or
+                    // evaluating Feature 18 twice per frame.
+                    None
                 } else if let Some(h) = sl_hudless.as_ref() {
                     let d = h.GetDesc();
                     let needs_draw = d.Width as u32 != width
@@ -41270,6 +41316,10 @@ impl Host {
                 // Intel XeFG: tag depth, motion vectors, and HUD-less back buffer before UI planes.
                 let mut xefg_hudless_matched: Option<ID3D12Resource> = None;
                 let (h_tex, h_state) = if !over.is_empty() {
+                    (&back, state)
+                } else if nr_scene.is_some() {
+                    // Single-plane `3B` parity: tag post-NR `&back` instead of pre-NR
+                    // `sl_hudless` so XeFG never interpolates across pre-NR and post-NR frames.
                     (&back, state)
                 } else if let Some(h) = sl_hudless.as_ref() {
                     let d = h.GetDesc();

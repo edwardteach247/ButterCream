@@ -102,6 +102,29 @@ pub fn fg_status() -> FgStatus {
     fg_status_from(source)
 }
 
+/// Compact DLSS 5 NR F9 badge mapped strictly to Whipped ButterCream status colors.
+/// Emits `None` when OFF, waiting, or unavailable so F9 stays uncluttered.
+pub(super) fn dlssnr_badge_for(
+    state: crate::dlssnr::StatusKind,
+    pal: &super::OverlayPalette,
+) -> Option<(&'static str, [u8; 3])> {
+    match state {
+        crate::dlssnr::StatusKind::Active => Some(("DLSS5", pal.ok)),
+        crate::dlssnr::StatusKind::DisabledOom => Some(("DLSS5 OOM", pal.danger)),
+        crate::dlssnr::StatusKind::SkippedFgConflict => Some(("DLSS5 FG?", pal.warn)),
+        _ => None,
+    }
+}
+
+/// Live DLSS 5 NR badge for F9 panels (~0 ns two-atomic fast path when OFF).
+pub(super) fn dlssnr_badge() -> Option<(&'static str, [u8; 3])> {
+    if !crate::dlssnr::enabled() && !crate::dlssnr::oom_tripped() {
+        return None;
+    }
+    let pal = super::palette();
+    dlssnr_badge_for(crate::dlssnr::status().state, &pal)
+}
+
 /// Mean absolute frame-to-frame delta (ms) over valid samples (`57-larp-more-better af6892c`).
 pub fn jitter_ms(samples: impl IntoIterator<Item = f32>) -> f32 {
     let mut prev: Option<f32> = None;
@@ -1112,6 +1135,12 @@ mod sampler {
         }
     }
 
+    /// DLSS 5 Neural Rendering status row (`None` when OFF or unavailable).
+    fn dlssnr_row(badge: Option<(&'static str, [u8; 3])>) -> Option<Row> {
+        let (text, rgb) = badge?;
+        Some(line("NR", text, Tone::Rgb(rgb)))
+    }
+
     /// Frame-generation health row styled strictly with ButterCream semantic status tokens.
     fn fg_row(fg: super::FgStatus) -> Option<Row> {
         let (text, tone) = match fg.health {
@@ -1549,6 +1578,9 @@ mod sampler {
             if let Some(fg) = fg_row(super::fg_status()) {
                 rows.push(fg);
             }
+            if let Some(nr) = dlssnr_row(super::dlssnr_badge()) {
+                rows.push(nr);
+            }
             if self.times.len() >= 4 {
                 let tail = self.times.len().saturating_sub(60);
                 rows.push(pacing_row(super::jitter_ms(self.times.iter().skip(tail).copied())));
@@ -1950,6 +1982,33 @@ mod sampler {
             let p_row = pacing_row(1.4);
             assert_eq!(p_row.spans[1].text, "1.4 ms jtr");
             assert_eq!(p_row.spans[1].column + p_row.spans[1].text.len() as u16, COLUMNS);
+
+            let pal = super::super::super::palette();
+            assert_eq!(
+                super::super::dlssnr_badge_for(crate::dlssnr::StatusKind::Active, &pal),
+                Some(("DLSS5", pal.ok))
+            );
+            assert_eq!(
+                super::super::dlssnr_badge_for(crate::dlssnr::StatusKind::DisabledOom, &pal),
+                Some(("DLSS5 OOM", pal.danger))
+            );
+            assert_eq!(
+                super::super::dlssnr_badge_for(crate::dlssnr::StatusKind::SkippedFgConflict, &pal),
+                Some(("DLSS5 FG?", pal.warn))
+            );
+            for hidden in [
+                crate::dlssnr::StatusKind::OffReady,
+                crate::dlssnr::StatusKind::UnavailableNonNvidia,
+                crate::dlssnr::StatusKind::UnavailableArch,
+                crate::dlssnr::StatusKind::UnavailableDriver,
+                crate::dlssnr::StatusKind::UnavailableMissingDll,
+                crate::dlssnr::StatusKind::Backoff,
+            ] {
+                assert_eq!(super::super::dlssnr_badge_for(hidden, &pal), None);
+            }
+            let nr_oom = dlssnr_row(Some(("DLSS5 OOM", pal.danger))).unwrap();
+            assert_eq!(nr_oom.spans[1].text, "DLSS5 OOM");
+            assert!(nr_oom.spans[1].column + nr_oom.spans[1].text.len() as u16 <= COLUMNS);
         }
 
         #[test]

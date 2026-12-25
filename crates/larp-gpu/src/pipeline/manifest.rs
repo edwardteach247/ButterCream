@@ -1080,6 +1080,7 @@ const RUNTIME_ONLY_PREFIXES: &[&str] = &[
     "LARP_FSR_REACTIVE_",
     "LARP_RT_OMM_",
     "LARP_CONTIGUOUS_",
+    "LARP_DLSS_NR_",
 ];
 
 const PLACES: &[&str] = &[

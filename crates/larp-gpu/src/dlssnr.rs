@@ -19,12 +19,14 @@
 //!    skips menus, FMVs, and loading overlays).
 //! 5. Valid non-zero target dimensions before `dlssfg`/`slfg`/present.
 //!
-//! Runs at a 16 px-aligned `67%` `RGBA16F` working resolution using Preset B
-//! FP8 parameter keys, tracks [`LastEvalConfig`] (including
-//! `paper_white_bits: u32`) to update/recreate cleanly on HDR/paper-white/size
-//! changes, upsamples via a 3x3 local-affine guided residual shader with HDR10
-//! PQ / `scRGB` highlight ratio blending, and trips a non-fatal one-way OOM
-//! fallback on `0xBAD0_000D` (`NVSDK_NGX_RESULT_FAIL_OUT_OF_GPU_MEMORY`).
+//! Runs at a 16 px-aligned `67%` (configurable `50%`/`67%`/`75%`/`100%`)
+//! `RGBA16F` working resolution using Preset B FP8 parameter keys, tracks
+//! [`LastEvalConfig`] (including `paper_white_bits: u32`) to update/recreate
+//! cleanly on HDR/paper-white/scale/size changes, upsamples via a 3x3
+//! local-affine guided residual shader with HDR10 PQ / `scRGB` highlight ratio
+//! blending, backs off for [`RELAPSE_FRAMES`] on non-OOM NGX failures, and
+//! trips a non-fatal one-way OOM fallback on `0xBAD0_000D`
+//! (`NVSDK_NGX_RESULT_FAIL_OUT_OF_GPU_MEMORY`).
 
 use std::ffi::{CStr, c_void};
 use std::path::{Path, PathBuf};
@@ -53,12 +55,8 @@ pub(crate) const WORLD_OUT_AFTER: D3D12_RESOURCE_STATES =
 
 /// Minimum driver version (`610.88`) required for Blackwell `SignedDirect` Feature 18.
 pub const MIN_DIRECT_DRIVER: u32 = 61088;
-/// Minimum chained pass count (`1x`).
-pub const PASSES_MIN: u32 = 1;
-/// Maximum chained pass count (`3x`, gated on `dedicated VRAM > 8 GiB`).
-pub const PASSES_MAX: u32 = 3;
-/// Strict dedicated VRAM floor (`> 8 GiB`) required before multi-pass stacking (`2x`/`3x`).
-pub const STACK_MIN_VRAM_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+/// Number of frames to back off after a non-OOM NGX create/evaluate failure (`FN2-P0.11`).
+pub const RELAPSE_FRAMES: u64 = 600;
 /// `DLSSNR.Style` values.
 pub const STYLE_STANDARD: u32 = 0;
 pub const STYLE_NATURAL: u32 = 1;
@@ -264,41 +262,72 @@ pub fn select_route(
     Err("NGX did not offer signed DLSS 5 Feature 18 on this adapter/driver")
 }
 
-/// Caps requested Feature 18 stacking count (`1x..=3x`) to `1x` unless dedicated VRAM
-/// strictly exceeds `8 GiB` and memory pressure is not tight.
+/// Live DLSS 5 Neural Rendering status classification for F10 / F9.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StatusKind {
+    Active,
+    OffReady,
+    UnavailableNonNvidia,
+    UnavailableArch,
+    UnavailableDriver,
+    UnavailableMissingDll,
+    SkippedFgConflict,
+    DisabledOom,
+    Backoff,
+}
+
+/// Live DLSS 5 Neural Rendering status snapshot (zero VRAM allocation).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Status {
+    pub state: StatusKind,
+    pub route: Option<Route>,
+    pub scale_label: &'static str,
+    pub detail: String,
+}
+
+/// Returns `true` while non-OOM relapse backoff is active for `seq`.
 #[inline]
-pub const fn effective_passes(requested: u32, dedicated_vram_bytes: u64, pressure_tight: bool) -> u32 {
-    let clamped = if requested < PASSES_MIN {
-        PASSES_MIN
-    } else if requested > PASSES_MAX {
-        PASSES_MAX
-    } else {
-        requested
-    };
-    if dedicated_vram_bytes <= STACK_MIN_VRAM_BYTES || pressure_tight {
-        PASSES_MIN
-    } else {
-        clamped
+pub const fn in_relapse_backoff(seq: u64, relapse_until_seq: u64) -> bool {
+    relapse_until_seq != 0 && seq < relapse_until_seq
+}
+
+/// Computes the next frame sequence number at which a backed-off session retries.
+#[inline]
+pub const fn next_relapse_until(seq: u64) -> u64 {
+    seq.saturating_add(RELAPSE_FRAMES)
+}
+
+static ASKED_SCALE_QUARTERS: AtomicU32 = AtomicU32::new(0);
+static ASKED_STYLE: AtomicU32 = AtomicU32::new(STYLE_NATURAL);
+static ASKED_INTENSITY: AtomicU32 = AtomicU32::new(1.0_f32.to_bits());
+
+/// Parses `LARP_DLSS_NR_STYLE` (`"0"|"standard"`, `"1"|"natural"`, `"2"|"cinematic"`).
+pub fn parse_style(raw: Option<&str>) -> Option<u32> {
+    match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        Some("0" | "standard") => Some(STYLE_STANDARD),
+        Some("1" | "natural") => Some(STYLE_NATURAL),
+        Some("2" | "cinematic") => Some(STYLE_CINEMATIC),
+        _ => None,
     }
 }
 
-static ASKED_PASSES: AtomicU32 = AtomicU32::new(PASSES_MIN);
-static ACTIVE_PASSES: AtomicU32 = AtomicU32::new(PASSES_MIN);
-static ASKED_STYLE: AtomicU32 = AtomicU32::new(STYLE_NATURAL);
-static ASKED_INTENSITY: AtomicU32 = AtomicU32::new(1.0_f32.to_bits());
-static ASKED_LOCAL_STRUCTURE: AtomicU32 = AtomicU32::new(1.0_f32.to_bits());
-static ASKED_LOCAL_TONE: AtomicU32 = AtomicU32::new(0.0_f32.to_bits());
-static ASKED_SKIN_STRUCTURE: AtomicU32 = AtomicU32::new((-1.0_f32).to_bits());
-static ASKED_AUTO_MASK: AtomicBool = AtomicBool::new(true);
+pub fn ask_scale_quarters(q: Option<u32>) {
+    let encoded = match q {
+        Some(2) => 2,
+        Some(3) => 3,
+        Some(4) => 4,
+        _ => 0,
+    };
+    ASKED_SCALE_QUARTERS.store(encoded, Ordering::Relaxed);
+}
 
-pub fn ask_passes(count: Option<u32>) {
-    ASKED_PASSES.store(count.map_or(PASSES_MIN, |n| n.clamp(PASSES_MIN, PASSES_MAX)), Ordering::Relaxed);
-}
-pub fn passes() -> u32 {
-    ASKED_PASSES.load(Ordering::Relaxed)
-}
-pub fn active_passes() -> u32 {
-    ACTIVE_PASSES.load(Ordering::Relaxed)
+pub fn scale_label_for(quarters: Option<u32>) -> &'static str {
+    match quarters {
+        Some(2) => "50%",
+        Some(3) => "75%",
+        Some(4) => "100%",
+        _ => "67%",
+    }
 }
 
 pub fn ask_style(style: Option<u32>) {
@@ -321,48 +350,11 @@ pub fn intensity() -> f32 {
     f32::from_bits(ASKED_INTENSITY.load(Ordering::Relaxed))
 }
 
-pub fn ask_local_structure(detail: Option<f64>) {
-    let v = detail.filter(|v| v.is_finite()).map_or(1.0, |v| (v as f32).clamp(0.0, 1.0));
-    ASKED_LOCAL_STRUCTURE.store(v.to_bits(), Ordering::Relaxed);
-}
-pub fn local_structure() -> f32 {
-    f32::from_bits(ASKED_LOCAL_STRUCTURE.load(Ordering::Relaxed))
-}
-
-pub fn ask_local_tone(tone: Option<f64>) {
-    let v = tone.filter(|v| v.is_finite()).map_or(0.0, |v| (v as f32).clamp(0.0, 1.0));
-    ASKED_LOCAL_TONE.store(v.to_bits(), Ordering::Relaxed);
-}
-pub fn local_tone() -> f32 {
-    f32::from_bits(ASKED_LOCAL_TONE.load(Ordering::Relaxed))
-}
-
-pub fn ask_skin_structure(skin: Option<f64>) {
-    let v = match skin.filter(|v| v.is_finite()) {
-        Some(s) if s >= 0.0 => (s as f32).clamp(0.0, 1.0),
-        _ => -1.0,
-    };
-    ASKED_SKIN_STRUCTURE.store(v.to_bits(), Ordering::Relaxed);
-}
-pub fn skin_structure() -> f32 {
-    f32::from_bits(ASKED_SKIN_STRUCTURE.load(Ordering::Relaxed))
-}
-
-pub fn ask_auto_mask(on: Option<bool>) {
-    ASKED_AUTO_MASK.store(on.unwrap_or(true), Ordering::Relaxed);
-}
-pub fn auto_mask() -> bool {
-    ASKED_AUTO_MASK.load(Ordering::Relaxed)
-}
-
 pub fn live_tuning() -> LiveTuning {
     LiveTuning {
         style: style(),
         intensity: intensity(),
-        local_structure_strength: local_structure(),
-        local_tone_strength: local_tone(),
-        skin_structure_strength: skin_structure(),
-        use_auto_mask: auto_mask(),
+        ..LiveTuning::default()
     }
 }
 
@@ -375,7 +367,7 @@ pub fn verify_nvidia_signature(path: &Path) -> Result<(), VerifyError> {
 /// Official DLL filename searched in NGX core folders (never unsigned alternatives).
 pub const OFFICIAL_DLL_NAME: &str = "nvngx_dlssnr.dll";
 const OFFICIAL_SIGNER: &str = "nvidia corporation";
-const OUTPUT_RING: usize = 4;
+const OUTPUT_RING: usize = 3;
 const DEFAULT_PAPER_WHITE_NITS: f32 = 203.0;
 const MIN_PAPER_WHITE_NITS: f32 = 80.0;
 const MAX_PAPER_WHITE_NITS: f32 = 1000.0;
@@ -567,21 +559,27 @@ pub const fn align16(v: u32) -> u32 {
 }
 
 /// `W14C-11` (`87-lnx-xsp 9f82bd2`): selectable working-resolution quarters via
-/// `LARP_DLSS_NR_SCALE` (`2` = 50%, `3` = 75%, `4` = 100%; unset keeps default 67%).
+/// `LARP_DLSS_NR_SCALE` (`2`/`50`/`50%` = 50%, `3`/`75`/`75%` = 75%,
+/// `4`/`100`/`100%` = 100%; `67`/`67%`/`default`/empty/unset keeps default 67%).
 /// Runs ONLY with official Authenticode-signed `nvngx_dlssnr.dll` (signed-only).
 pub fn parse_nr_scale_quarters(raw: Option<&str>) -> Option<u32> {
-    match raw.map(str::trim) {
+    match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
         Some("2" | "50" | "50%") => Some(2),
         Some("3" | "75" | "75%") => Some(3),
         Some("4" | "100" | "100%") => Some(4),
+        Some("67" | "67%" | "default" | "") | None => None,
         _ => None,
     }
 }
 
-/// Active `LARP_DLSS_NR_SCALE` override (`None` = default `67%`).
+/// Live DLSS 5 working-resolution override (`None` = default `67%`).
 pub fn nr_scale_quarters() -> Option<u32> {
-    static Q: OnceLock<Option<u32>> = OnceLock::new();
-    *Q.get_or_init(|| parse_nr_scale_quarters(std::env::var("LARP_DLSS_NR_SCALE").ok().as_deref()))
+    match ASKED_SCALE_QUARTERS.load(Ordering::Relaxed) {
+        2 => Some(2),
+        3 => Some(3),
+        4 => Some(4),
+        _ => None,
+    }
 }
 
 // V7-A7c: dead test-only NR_PROXY_RATIO_HLSL and lighting_ratio_apply removed until wired to RTX 50 official signed nvngx_dlssnr.dll.
@@ -1107,8 +1105,28 @@ fn registry_text(key: &str, value: &str) -> Option<String> {
     Some(String::from_utf16_lossy(&buf[..len]))
 }
 
+fn is_reparse_point(meta: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
+fn push_dir_candidate(out: &mut Vec<PathBuf>, path: PathBuf) {
+    let dir = if path.is_file() {
+        let Some(parent) = path.parent() else { return };
+        parent.to_path_buf()
+    } else {
+        path
+    };
+    let candidate = dir.join(OFFICIAL_DLL_NAME);
+    if !out.iter().any(|existing| existing == &candidate) {
+        out.push(candidate);
+    }
+}
+
 fn candidate_dll_paths() -> Vec<PathBuf> {
     let mut out = Vec::new();
+    // 1. Explicit LARP_DLSS_NR_PATH (must be official filename nvngx_dlssnr.dll).
     if let Ok(explicit) = std::env::var("LARP_DLSS_NR_PATH") {
         let trimmed = explicit.trim();
         if !trimmed.is_empty() {
@@ -1124,16 +1142,79 @@ fn candidate_dll_paths() -> Vec<PathBuf> {
             }
         }
     }
+    // 2. Sibling/env DLSS & Streamline folders (mirroring `framewarp/mod.rs`).
+    for var in ["LARP_DLSS_PATH", "LARP_STREAMLINE_DIR"] {
+        if let Ok(val) = std::env::var(var) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                push_dir_candidate(&mut out, PathBuf::from(trimmed));
+            }
+        }
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        for rel in ["", "dlss", "streamline", r"streamline\bin\x64"] {
+            let folder = if rel.is_empty() { dir.to_path_buf() } else { dir.join(rel) };
+            push_dir_candidate(&mut out, folder);
+        }
+    }
+    // 3. HKLM NGXCore registry folders.
     for (key, value) in [
         (r"SYSTEM\CurrentControlSet\Services\nvlddmkm\Parameters\NGXCore", "NGXPath"),
         (r"SYSTEM\CurrentControlSet\Services\nvlddmkm\NGXCore", "NGXPath"),
         (r"SOFTWARE\NVIDIA Corporation\Global\NGXCore", "FullPath"),
     ] {
         if let Some(dir) = registry_text(key, value) {
-            out.push(PathBuf::from(dir.trim_end_matches('\\')).join(OFFICIAL_DLL_NAME));
+            push_dir_candidate(&mut out, PathBuf::from(dir.trim_end_matches('\\')));
         }
     }
     out
+}
+
+fn find_verified_recursive(dir: &Path, target: &str, max_depth: usize) -> Option<PathBuf> {
+    if max_depth == 0 || !dir.is_dir() {
+        return None;
+    }
+    let root_meta = std::fs::symlink_metadata(dir).ok()?;
+    if is_reparse_point(&root_meta) {
+        return None;
+    }
+    for entry in std::fs::read_dir(dir).ok()?.flatten() {
+        let p = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if is_reparse_point(&meta) {
+            continue;
+        }
+        if meta.is_file()
+            && p.file_name().is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(target))
+        {
+            match verify_official_signature(&p) {
+                Ok(()) => {
+                    tracing::info!(
+                        path = %p.display(),
+                        "dlssnr: verified official NVIDIA Authenticode signature on nvngx_dlssnr.dll (NGX OTA)"
+                    );
+                    return Some(p);
+                }
+                Err(VerifyError::MissingFile(_)) => {}
+                Err(err) => {
+                    tracing::warn!(
+                        path = %p.display(),
+                        ?err,
+                        "dlssnr: rejected nvngx_dlssnr.dll in NGX OTA cache (failed Authenticode / NVIDIA signer verification)"
+                    );
+                }
+            }
+        } else if meta.is_dir()
+            && let Some(hit) = find_verified_recursive(&p, target, max_depth - 1)
+        {
+            return Some(hit);
+        }
+    }
+    None
 }
 
 fn probe_official_dll() -> Option<PathBuf> {
@@ -1156,7 +1237,9 @@ fn probe_official_dll() -> Option<PathBuf> {
             }
         }
     }
-    None
+    // 4. Recursive depth-4 scan of NVIDIA NGX OTA dlssnr model cache (reparse points skipped).
+    let ota_root = Path::new(r"C:\ProgramData\NVIDIA\NGX\models\dlssnr");
+    find_verified_recursive(ota_root, OFFICIAL_DLL_NAME, 4)
 }
 
 fn probe_ngx_capabilities() -> Option<NrCapabilities> {
@@ -1188,11 +1271,212 @@ fn probe_ngx_capabilities() -> Option<NrCapabilities> {
     *CAPS.get_or_init(|| Some(probed))
 }
 
-fn probe_adapter_card() -> Option<NrCard> {
+#[derive(Clone, Copy, Debug)]
+struct AdapterInfo {
+    vendor_id: u32,
+    on_wine: bool,
+    card: Option<NrCard>,
+}
+
+fn probe_adapter_info() -> Option<AdapterInfo> {
+    static INFO: OnceLock<AdapterInfo> = OnceLock::new();
+    if let Some(&cached) = INFO.get() {
+        return Some(cached);
+    }
     let host = crate::host::host()?;
     let desc = unsafe { host.adapter()?.GetDesc1().ok()? };
     let name = String::from_utf16_lossy(&desc.Description);
-    classify_nr_card(desc.VendorId, crate::host::on_wine(), &name)
+    let on_wine = crate::host::on_wine();
+    let info = AdapterInfo {
+        vendor_id: desc.VendorId,
+        on_wine,
+        card: classify_nr_card(desc.VendorId, on_wine, &name),
+    };
+    Some(*INFO.get_or_init(|| info))
+}
+
+#[derive(Clone, Copy, Debug)]
+struct EligibilityProbe {
+    adapter: Option<AdapterInfo>,
+    driver: Option<u32>,
+    dll_ok: bool,
+    caps: Option<NrCapabilities>,
+    route: Option<Route>,
+}
+
+fn probe_eligibility() -> EligibilityProbe {
+    let adapter = probe_adapter_info();
+    let driver = crate::dlss::driver_version();
+    let hw_candidate = adapter.is_some_and(|a| {
+        a.vendor_id == 0x10DE && !a.on_wine && a.card.is_some()
+    });
+    let driver_ok = driver.is_none_or(|v| v >= MIN_DIRECT_DRIVER);
+    // Avoid WinVerifyTrust / OTA disk scan on non-NVIDIA, Wine, pre-RTX, or old-driver setups.
+    let dll_ok = if hw_candidate && driver_ok {
+        PROBED.get_or_init(probe_official_dll).is_some()
+    } else {
+        false
+    };
+    let caps = if dll_ok { probe_ngx_capabilities() } else { None };
+    let route = match (dll_ok, adapter.and_then(|a| a.card), caps) {
+        (true, Some(card), Some(caps)) => select_route(card, true, driver, caps).ok(),
+        (true, None, Some(caps)) if caps.available == Some(1) => Some(Route::SignedNgx),
+        _ => None,
+    };
+    EligibilityProbe {
+        adapter,
+        driver,
+        dll_ok,
+        caps,
+        route,
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct StatusInputs {
+    enabled: bool,
+    oom: bool,
+    fg_conflict: bool,
+    backoff: bool,
+    active_running: bool,
+    adapter: Option<AdapterInfo>,
+    driver: Option<u32>,
+    dll_ok: bool,
+    caps: Option<NrCapabilities>,
+    route: Option<Route>,
+    scale_quarters: Option<u32>,
+}
+
+fn classify_status(inputs: StatusInputs) -> Status {
+    let scale_label = scale_label_for(inputs.scale_quarters);
+    let make = |state, route, detail: &str| Status {
+        state,
+        route,
+        scale_label,
+        detail: detail.to_owned(),
+    };
+    if inputs.oom {
+        return make(
+            StatusKind::DisabledOom,
+            None,
+            "Disabled after GPU out-of-memory (0xBAD0000D) for this session",
+        );
+    }
+    let Some(adapter) = inputs.adapter else {
+        return make(StatusKind::UnavailableArch, None, "Adapter not initialized yet");
+    };
+    if adapter.vendor_id != 0x10DE {
+        return make(
+            StatusKind::UnavailableNonNvidia,
+            None,
+            "Requires NVIDIA RTX GPU (official signed NGX Feature 18)",
+        );
+    }
+    if adapter.on_wine || adapter.card.is_none() {
+        return make(
+            StatusKind::UnavailableArch,
+            None,
+            "Requires native Windows NVIDIA Blackwell RTX GPU",
+        );
+    }
+    if inputs.driver.is_some_and(|v| v < MIN_DIRECT_DRIVER)
+        || inputs.caps.is_some_and(NrCapabilities::needs_update)
+    {
+        return make(
+            StatusKind::UnavailableDriver,
+            None,
+            "NVIDIA driver 610.88 or newer required for DLSS 5 NR",
+        );
+    }
+    if !inputs.dll_ok {
+        return make(
+            StatusKind::UnavailableMissingDll,
+            None,
+            "Official signed nvngx_dlssnr.dll not found",
+        );
+    }
+    let Some(route) = inputs.route else {
+        return make(
+            StatusKind::UnavailableArch,
+            None,
+            "NGX did not offer signed DLSS 5 Feature 18 on this GPU/driver",
+        );
+    };
+    if !inputs.enabled {
+        return make(
+            StatusKind::OffReady,
+            Some(route),
+            "Ready (official signed nvngx_dlssnr.dll verified)",
+        );
+    }
+    if inputs.fg_conflict {
+        return make(
+            StatusKind::SkippedFgConflict,
+            Some(route),
+            "Paused: switch FG Backend to Streamline (auto) to combine DLSS 5 + DLSS-FG",
+        );
+    }
+    if inputs.backoff {
+        return make(
+            StatusKind::Backoff,
+            Some(route),
+            "Paused after NGX error; retrying automatically",
+        );
+    }
+    if inputs.active_running {
+        let detail = match route {
+            Route::SignedNgx => "Active (SignedNgx)",
+            Route::SignedDirect => "Active (SignedDirect)",
+        };
+        return make(StatusKind::Active, Some(route), detail);
+    }
+    make(StatusKind::OffReady, Some(route), "Armed (waiting for World Plane 0)")
+}
+
+/// Checks Blackwell / NGX Feature 18 + driver `>= 610.88` + verified signed
+/// `nvngx_dlssnr.dll` + valid route (cached, zero VRAM allocation, zero D3D12 work).
+pub fn is_eligible() -> bool {
+    let p = probe_eligibility();
+    p.adapter.is_some_and(|a| a.card == Some(NrCard::Blackwell))
+        && p.driver.is_some_and(|v| v >= MIN_DIRECT_DRIVER)
+        && p.dll_ok
+        && p.route.is_some()
+}
+
+/// Live DLSS 5 Neural Rendering status snapshot (zero VRAM allocation).
+pub fn status() -> Status {
+    if OOM_TRIPPED.load(Ordering::Relaxed) {
+        return classify_status(StatusInputs {
+            enabled: false,
+            oom: true,
+            fg_conflict: false,
+            backoff: false,
+            active_running: false,
+            adapter: None,
+            driver: None,
+            dll_ok: false,
+            caps: None,
+            route: None,
+            scale_quarters: nr_scale_quarters(),
+        });
+    }
+    let p = probe_eligibility();
+    let fg_conflict = !crate::slfg::live()
+        && !crate::xefg::presents()
+        && crate::dlssfg::generated_each() != 0;
+    classify_status(StatusInputs {
+        enabled: ENABLED.load(Ordering::Relaxed),
+        oom: false,
+        fg_conflict,
+        backoff: BACKOFF_ACTIVE.load(Ordering::Relaxed),
+        active_running: ACTIVE_RUNNING.load(Ordering::Relaxed),
+        adapter: p.adapter,
+        driver: p.driver,
+        dll_ok: p.dll_ok,
+        caps: p.caps,
+        route: p.route,
+        scale_quarters: nr_scale_quarters(),
+    })
 }
 
 fn populate_create_params(map: &crate::dlss::Map, cfg: EvalConfig, tuning: LiveTuning) {
@@ -1300,17 +1584,82 @@ enum DispatchRoute {
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static OOM_TRIPPED: AtomicBool = AtomicBool::new(false);
+static NEED_RESET: AtomicBool = AtomicBool::new(false);
+static BACKOFF_ACTIVE: AtomicBool = AtomicBool::new(false);
+static ACTIVE_RUNNING: AtomicBool = AtomicBool::new(false);
 static PROBED: OnceLock<Option<PathBuf>> = OnceLock::new();
 static RUNTIME: Mutex<Option<RuntimeState>> = Mutex::new(None);
 static FRAME_SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// Reads `LARP_DLSS_NR` once during host device startup. Default OFF (0 bytes allocated).
+/// Hydrates all 4 DLSS 5 controls from env once during host device startup.
+/// Default OFF (0 bytes VRAM allocated).
 pub(crate) fn init_from_env() {
+    ask_scale_quarters(parse_nr_scale_quarters(
+        std::env::var("LARP_DLSS_NR_SCALE").ok().as_deref(),
+    ));
+    ask_style(parse_style(std::env::var("LARP_DLSS_NR_STYLE").ok().as_deref()));
+    let intensity_env = std::env::var("LARP_DLSS_NR_INTENSITY")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<f64>().ok());
+    ask_intensity(intensity_env);
     let on = parse_env_flag(std::env::var("LARP_DLSS_NR").ok().as_deref());
-    ENABLED.store(on, Ordering::Relaxed);
+    ENABLED.store(on, Ordering::Release);
+    NEED_RESET.store(on, Ordering::Release);
     if on {
-        tracing::info!("dlssnr: opt-in LARP_DLSS_NR=1 enabled (official signed nvngx_dlssnr.dll + Feature 18 required)");
+        tracing::info!(
+            scale = scale_label_for(nr_scale_quarters()),
+            style = style(),
+            intensity = intensity(),
+            "dlssnr: opt-in LARP_DLSS_NR=1 enabled (official signed nvngx_dlssnr.dll + Feature 18 required)"
+        );
     }
+}
+
+/// Safely retires all DLSS 5 NGX feature handles & slot textures (`2A`) and trims
+/// idle DLSS guide copies when FG/XeFG are off, returning VRAM to `0 B`.
+fn reclaim_runtime() {
+    let (retired_handle, retired_slots) = {
+        let mut guard = RUNTIME.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(state) = guard.as_mut() {
+            let h = state.handle.take();
+            let slots = take_retired_slots(&mut state.slots);
+            state.last_cfg = LastEvalConfig::new();
+            state.relapse_until_seq = 0;
+            (h, slots)
+        } else {
+            (None, Vec::new())
+        }
+    };
+    if retired_handle.is_some() || !retired_slots.is_empty() {
+        crate::host::retire((retired_handle, retired_slots));
+    }
+    crate::dlssfg::trim_idle_copies_if_fg_off();
+}
+
+/// Enables or disables DLSS 5 Neural Rendering live.
+/// Turning OFF clears state and retires handle + slots (`2A`, returning to `0 B` VRAM).
+/// Turning ON requests a clean temporal reset and clears relapse backoff.
+pub fn set_live_enabled(on: bool) {
+    if on {
+        ENABLED.store(true, Ordering::Release);
+        NEED_RESET.store(true, Ordering::Release);
+        BACKOFF_ACTIVE.store(false, Ordering::Release);
+        if let Some(state) = RUNTIME.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            state.relapse_until_seq = 0;
+        }
+    } else {
+        ENABLED.store(false, Ordering::Release);
+        NEED_RESET.store(false, Ordering::Release);
+        BACKOFF_ACTIVE.store(false, Ordering::Release);
+        ACTIVE_RUNNING.store(false, Ordering::Release);
+        reclaim_runtime();
+    }
+}
+
+/// Toggles DLSS 5 Neural Rendering live and returns the new [`enabled()`] state.
+pub fn toggle_live() -> bool {
+    set_live_enabled(!ENABLED.load(Ordering::Relaxed));
+    enabled()
 }
 
 /// Fast-path relaxed atomic check (~0 ns idle when default OFF).
@@ -1326,6 +1675,8 @@ pub fn oom_tripped() -> bool {
 }
 
 fn trip_oom(stage: &str) {
+    ACTIVE_RUNNING.store(false, Ordering::Release);
+    BACKOFF_ACTIVE.store(false, Ordering::Release);
     if !OOM_TRIPPED.swap(true, Ordering::AcqRel) {
         tracing::warn!(
             code = format_args!("{NGX_RESULT_FAIL_OUT_OF_GPU_MEMORY:#x}"),
@@ -1363,10 +1714,13 @@ impl Drop for OwnedNgxHandle {
 
 struct SlotResources {
     work_tex: ID3D12Resource,
-    ping_tex: Option<ID3D12Resource>,
     out_tex: ID3D12Resource,
     format: DXGI_FORMAT,
     cfg: EvalConfig,
+}
+
+fn take_retired_slots(slots: &mut [Option<SlotResources>; OUTPUT_RING]) -> Vec<SlotResources> {
+    slots.iter_mut().filter_map(Option::take).collect()
 }
 
 struct UpsamplePipeline {
@@ -1385,6 +1739,7 @@ struct RuntimeState {
     slots: [Option<SlotResources>; OUTPUT_RING],
     pipe: Option<UpsamplePipeline>,
     oom: OomGuard,
+    relapse_until_seq: u64,
 }
 
 // SAFETY: D3D12 interfaces are free-threaded; handle access is serialized under `RUNTIME` + `dlss::lock()`.
@@ -1551,8 +1906,9 @@ pub(crate) fn record_world_plane0(
 }
 
 /// Evaluates official signed NGX Feature 18 (`DLSS 5 Neural Rendering`) with optional
-/// Depth and MotionVector guides, 6 live per-frame knobs, VRAM-capped `1x..3x` stacking
-/// (`dedicated > 8 GiB`), and Blackwell `SignedDirect` (`MIN_DRIVER=61088` + `WinVerifyTrust`).
+/// Depth and MotionVector guides, single-pass execution, live scale/style/intensity
+/// controls, relapse backoff (`RELAPSE_FRAMES`), and Blackwell `SignedDirect`
+/// (`MIN_DIRECT_DRIVER=61088` + `WinVerifyTrust`).
 pub(crate) fn record_world_plane0_with_guides(
     device: &ID3D12Device,
     list: &ID3D12GraphicsCommandList,
@@ -1565,20 +1921,11 @@ pub(crate) fn record_world_plane0_with_guides(
     if !enabled() {
         return None;
     }
-    let dll_path = PROBED.get_or_init(probe_official_dll).as_ref();
-    let dll_ok = dll_path.is_some();
-    let caps = if dll_ok { probe_ngx_capabilities() } else { None };
-    let card = probe_adapter_card();
-    let driver = crate::dlss::driver_version();
-    let route_choice = match (dll_ok, card, caps) {
-        (true, Some(card), Some(caps)) => select_route(card, true, driver, caps).ok(),
-        (true, None, Some(caps)) if caps.available == Some(1) => Some(Route::SignedNgx),
-        _ => None,
-    };
+    let probe = probe_eligibility();
     let verdict = evaluate_gates(GateInputs {
         env_enabled: true,
-        signed_dll_verified: dll_ok,
-        ngx_feature_18: route_choice.is_some(),
+        signed_dll_verified: probe.dll_ok,
+        ngx_feature_18: probe.route.is_some(),
         world_plane_0: is_world_plane_0,
         width: size[0],
         height: size[1],
@@ -1586,17 +1933,18 @@ pub(crate) fn record_world_plane0_with_guides(
     if verdict != GateVerdict::Ready || !supported_output_format(format) {
         return None;
     }
-    let route_choice = route_choice?;
+    let route_choice = probe.route?;
+    let dll_path = PROBED.get().and_then(Option::as_ref);
+    let driver = probe.driver;
     let hdr = HdrTransfer::from_active();
     let paper_white = crate::hdr::paper_white();
     let cfg = EvalConfig::new(size[0], size[1], hdr, paper_white)?;
     let tuning = live_tuning();
-    let dedicated_vram = crate::host::host().map_or(0, |h| h.adapter_memory());
-    let pressure_tight = crate::cardmem::figures().is_some_and(|f| f.used >= f.target());
-    let eff_passes = effective_passes(passes(), dedicated_vram, pressure_tight);
     let ngx = crate::dlss::ngx()?;
-    let slot_idx = (FRAME_SEQ.fetch_add(1, Ordering::Relaxed) as usize) % OUTPUT_RING;
+    let seq = FRAME_SEQ.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+    let slot_idx = (seq as usize) % OUTPUT_RING;
     let mut retired_handle: Option<OwnedNgxHandle> = None;
+    let mut retired_slots: Vec<SlotResources> = Vec::new();
 
     let result = {
         let mut guard = RUNTIME.lock().unwrap_or_else(|e| e.into_inner());
@@ -1604,11 +1952,15 @@ pub(crate) fn record_world_plane0_with_guides(
             route: None,
             handle: None,
             last_cfg: LastEvalConfig::new(),
-            slots: [None, None, None, None],
+            slots: [None, None, None],
             pipe: None,
             oom: OomGuard::new(),
+            relapse_until_seq: 0,
         });
         if state.oom.is_tripped() {
+            return None;
+        }
+        if in_relapse_backoff(seq, state.relapse_until_seq) {
             return None;
         }
         if state.route.is_none() {
@@ -1621,6 +1973,14 @@ pub(crate) fn record_world_plane0_with_guides(
                     // SAFETY: NGX capability export under `dlss::lock()`.
                     let rc = unsafe { (ngx.capability)(&mut caps_ptr) };
                     if !crate::dlss::succeeded(rc) || caps_ptr.is_null() {
+                        state.relapse_until_seq = next_relapse_until(seq);
+                        BACKOFF_ACTIVE.store(true, Ordering::Release);
+                        ACTIVE_RUNNING.store(false, Ordering::Release);
+                        tracing::warn!(
+                            code = format_args!("{rc:#x}"),
+                            retry_in_frames = RELAPSE_FRAMES,
+                            "dlssnr: capability query failed for SignedDirect; backing off"
+                        );
                         return None;
                     }
                     match SignedDirectExports::open(dll, device, caps_ptr) {
@@ -1640,7 +2000,14 @@ pub(crate) fn record_world_plane0_with_guides(
                             unsafe {
                                 let _ = (ngx.destroy)(caps_ptr);
                             }
-                            tracing::warn!(%why, "dlssnr: Blackwell SignedDirect initialization refused");
+                            state.relapse_until_seq = next_relapse_until(seq);
+                            BACKOFF_ACTIVE.store(true, Ordering::Release);
+                            ACTIVE_RUNNING.store(false, Ordering::Release);
+                            tracing::warn!(
+                                %why,
+                                retry_in_frames = RELAPSE_FRAMES,
+                                "dlssnr: Blackwell SignedDirect initialization refused; backing off"
+                            );
                             return None;
                         }
                     }
@@ -1657,54 +2024,48 @@ pub(crate) fn record_world_plane0_with_guides(
                 }
             }
         }
-        let need_ping = eff_passes > 1;
         let slot_stale = state.slots[slot_idx].as_ref().is_none_or(|s| {
             s.cfg.target_w != cfg.target_w
                 || s.cfg.target_h != cfg.target_h
                 || s.cfg.work_w != cfg.work_w
                 || s.cfg.work_h != cfg.work_h
                 || s.format != format
-                || (need_ping && s.ping_tex.is_none())
         });
         if slot_stale {
             let work_tex = match create_uav_texture(device, cfg.work_w, cfg.work_h, WORKING_FORMAT) {
                 Ok(t) => t,
                 Err(_) => {
                     let _ = state.oom.classify(NGX_RESULT_FAIL_OUT_OF_GPU_MEMORY);
-                    state.slots = [None, None, None, None];
-                    let old = state.handle.take();
+                    retired_slots = take_retired_slots(&mut state.slots);
+                    retired_handle = state.handle.take();
                     drop(guard);
-                    if let Some(h) = old {
-                        crate::host::retire(h);
-                    }
+                    crate::host::retire((retired_handle, retired_slots));
                     trip_oom("working texture alloc");
                     return None;
                 }
-            };
-            let ping_tex = if need_ping {
-                create_uav_texture(device, cfg.work_w, cfg.work_h, WORKING_FORMAT).ok()
-            } else {
-                None
             };
             let out_tex = match create_uav_texture(device, cfg.target_w, cfg.target_h, format) {
                 Ok(t) => t,
                 Err(_) => {
                     let _ = state.oom.classify(NGX_RESULT_FAIL_OUT_OF_GPU_MEMORY);
-                    state.slots = [None, None, None, None];
-                    let old = state.handle.take();
+                    retired_slots = take_retired_slots(&mut state.slots);
+                    retired_handle = state.handle.take();
                     drop(guard);
-                    if let Some(h) = old {
-                        crate::host::retire(h);
-                    }
+                    crate::host::retire((retired_handle, retired_slots, work_tex));
                     trip_oom("output texture alloc");
                     return None;
                 }
             };
-            state.slots[slot_idx] = Some(SlotResources { work_tex, ping_tex, out_tex, format, cfg });
+            if let Some(old_slot) =
+                state.slots[slot_idx].replace(SlotResources { work_tex, out_tex, format, cfg })
+            {
+                retired_slots.push(old_slot);
+            }
         }
         let action = state.last_cfg.record(cfg);
         let need_create = action == ConfigAction::Recreate || state.handle.is_none();
-        let reset = action != ConfigAction::Reuse;
+        let forced_reset = NEED_RESET.swap(false, Ordering::AcqRel);
+        let reset = action != ConfigAction::Reuse || state.handle.is_none() || forced_reset;
 
         let ngx_guard = crate::dlss::lock();
         let mut params_ptr = std::ptr::null_mut();
@@ -1712,14 +2073,27 @@ pub(crate) fn record_world_plane0_with_guides(
         let alloc_rc = unsafe { (ngx.allocate)(&mut params_ptr) };
         if !crate::dlss::succeeded(alloc_rc) || params_ptr.is_null() {
             if state.oom.classify(alloc_rc) == EvalOutcome::DisabledOom {
-                state.slots = [None, None, None, None];
+                retired_slots = take_retired_slots(&mut state.slots);
                 retired_handle = state.handle.take();
                 drop(ngx_guard);
                 drop(guard);
-                if let Some(h) = retired_handle {
-                    crate::host::retire(h);
-                }
+                crate::host::retire((retired_handle, retired_slots));
                 trip_oom("allocate parameters");
+            } else {
+                state.relapse_until_seq = next_relapse_until(seq);
+                BACKOFF_ACTIVE.store(true, Ordering::Release);
+                ACTIVE_RUNNING.store(false, Ordering::Release);
+                NEED_RESET.store(true, Ordering::Release);
+                tracing::warn!(
+                    code = format_args!("{alloc_rc:#x}"),
+                    retry_in_frames = RELAPSE_FRAMES,
+                    "dlssnr: parameter allocation failed; backing off"
+                );
+                drop(ngx_guard);
+                drop(guard);
+                if !retired_slots.is_empty() {
+                    crate::host::retire(retired_slots);
+                }
             }
             return None;
         }
@@ -1756,12 +2130,10 @@ pub(crate) fn record_world_plane0_with_guides(
                     unsafe {
                         let _ = (ngx.destroy)(params_ptr);
                     }
-                    state.slots = [None, None, None, None];
+                    retired_slots = take_retired_slots(&mut state.slots);
                     drop(ngx_guard);
                     drop(guard);
-                    if let Some(h) = retired_handle {
-                        crate::host::retire(h);
-                    }
+                    crate::host::retire((retired_handle, retired_slots));
                     trip_oom("create feature 18");
                     return None;
                 }
@@ -1769,10 +2141,19 @@ pub(crate) fn record_world_plane0_with_guides(
                     unsafe {
                         let _ = (ngx.destroy)(params_ptr);
                     }
+                    state.relapse_until_seq = next_relapse_until(seq);
+                    BACKOFF_ACTIVE.store(true, Ordering::Release);
+                    ACTIVE_RUNNING.store(false, Ordering::Release);
+                    NEED_RESET.store(true, Ordering::Release);
+                    tracing::warn!(
+                        code = format_args!("{create_rc:#x}"),
+                        retry_in_frames = RELAPSE_FRAMES,
+                        "dlssnr: Feature 18 create failed; backing off"
+                    );
                     drop(ngx_guard);
                     drop(guard);
-                    if let Some(h) = retired_handle {
-                        crate::host::retire(h);
+                    if retired_handle.is_some() || !retired_slots.is_empty() {
+                        crate::host::retire((retired_handle, retired_slots));
                     }
                     return None;
                 }
@@ -1786,7 +2167,6 @@ pub(crate) fn record_world_plane0_with_guides(
             return None;
         };
         let slot = state.slots[slot_idx].as_ref()?;
-        let run_passes = if slot.ping_tex.is_some() { eff_passes } else { 1 };
         crate::barriers::record_state_transitions(
             list,
             &[
@@ -1794,64 +2174,11 @@ pub(crate) fn record_world_plane0_with_guides(
                 (&slot.out_tex, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
             ],
         );
-        if let Some(ping) = slot.ping_tex.as_ref() {
-            crate::barriers::record_state_transitions(
-                list,
-                &[(ping, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)],
-            );
-        }
-        let mut eval_rc = 0x0000_0001u32;
-        let mut final_work = &slot.work_tex;
-        let mut work_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-        let mut ping_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-        for pass_idx in 0..run_passes {
-            let (in_tex, out_tex) = if pass_idx == 0 {
-                (scene_tex, &slot.work_tex)
-            } else if pass_idx % 2 == 1 {
-                let ping = slot.ping_tex.as_ref().unwrap_or(&slot.work_tex);
-                if work_state != D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE {
-                    crate::barriers::record_state_transitions(
-                        list,
-                        &[(&slot.work_tex, work_state, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)],
-                    );
-                    work_state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-                }
-                if ping_state != D3D12_RESOURCE_STATE_UNORDERED_ACCESS {
-                    crate::barriers::record_state_transitions(
-                        list,
-                        &[(ping, ping_state, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)],
-                    );
-                    ping_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-                }
-                (&slot.work_tex, ping)
-            } else {
-                let ping = slot.ping_tex.as_ref().unwrap_or(&slot.work_tex);
-                if ping_state != D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE {
-                    crate::barriers::record_state_transitions(
-                        list,
-                        &[(ping, ping_state, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)],
-                    );
-                    ping_state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-                }
-                if work_state != D3D12_RESOURCE_STATE_UNORDERED_ACCESS {
-                    crate::barriers::record_state_transitions(
-                        list,
-                        &[(&slot.work_tex, work_state, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)],
-                    );
-                    work_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-                }
-                (ping, &slot.work_tex)
-            };
-            tuning.apply(&map);
-            map.set_resource(params::COLOR, in_tex.as_raw());
-            map.set_resource(params::OUTPUT, out_tex.as_raw());
-            // SAFETY: evaluates Feature 18 on live list under `dlss::lock()` through signed route.
-            eval_rc = unsafe { (eval_fn)(list.as_raw(), handle, params_ptr, std::ptr::null()) };
-            final_work = out_tex;
-            if !crate::dlss::succeeded(eval_rc) {
-                break;
-            }
-        }
+        tuning.apply(&map);
+        map.set_resource(params::COLOR, scene_tex.as_raw());
+        map.set_resource(params::OUTPUT, slot.work_tex.as_raw());
+        // SAFETY: evaluates Feature 18 on live list under `dlss::lock()` through signed route.
+        let eval_rc = unsafe { (eval_fn)(list.as_raw(), handle, params_ptr, std::ptr::null()) };
         unsafe {
             let _ = (ngx.destroy)(params_ptr);
         }
@@ -1859,7 +2186,9 @@ pub(crate) fn record_world_plane0_with_guides(
 
         match state.oom.classify(eval_rc) {
             EvalOutcome::Applied => {
-                ACTIVE_PASSES.store(run_passes, Ordering::Relaxed);
+                state.relapse_until_seq = 0;
+                BACKOFF_ACTIVE.store(false, Ordering::Release);
+                ACTIVE_RUNNING.store(true, Ordering::Release);
                 let pipe = state.pipe.as_ref()?;
                 let base_idx = slot_idx * 3;
                 let cpu = |offset: usize| D3D12_CPU_DESCRIPTOR_HANDLE {
@@ -1906,18 +2235,13 @@ pub(crate) fn record_world_plane0_with_guides(
                     crate::barriers::record_state_transitions(
                         list,
                         &[(
-                            final_work,
+                            &slot.work_tex,
                             D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                             D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                         )],
                     );
-                    if std::ptr::eq(final_work, &slot.work_tex) {
-                        work_state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-                    } else {
-                        ping_state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-                    }
                     device.CreateShaderResourceView(scene_tex, Some(&srv_scene), cpu(0));
-                    device.CreateShaderResourceView(final_work, Some(&srv_work), cpu(1));
+                    device.CreateShaderResourceView(&slot.work_tex, Some(&srv_work), cpu(1));
                     device.CreateUnorderedAccessView(&slot.out_tex, None, Some(&uav_out), cpu(2));
                     list.SetDescriptorHeaps(&[Some(pipe.heap.clone())]);
                     list.SetComputeRootSignature(&pipe.root);
@@ -1929,16 +2253,10 @@ pub(crate) fn record_world_plane0_with_guides(
                     crate::barriers::record_state_transitions(
                         list,
                         &[
-                            (&slot.work_tex, work_state, D3D12_RESOURCE_STATE_COMMON),
+                            (&slot.work_tex, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON),
                             (&slot.out_tex, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, WORLD_OUT_AFTER),
                         ],
                     );
-                    if let Some(ping) = slot.ping_tex.as_ref() {
-                        crate::barriers::record_state_transitions(
-                            list,
-                            &[(ping, ping_state, D3D12_RESOURCE_STATE_COMMON)],
-                        );
-                    }
                 }
                 Some(slot.out_tex.clone())
             }
@@ -1946,17 +2264,11 @@ pub(crate) fn record_world_plane0_with_guides(
                 crate::barriers::record_state_transitions(
                     list,
                     &[
-                        (&slot.work_tex, work_state, D3D12_RESOURCE_STATE_COMMON),
+                        (&slot.work_tex, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON),
                         (&slot.out_tex, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON),
                     ],
                 );
-                if let Some(ping) = slot.ping_tex.as_ref() {
-                    crate::barriers::record_state_transitions(
-                        list,
-                        &[(ping, ping_state, D3D12_RESOURCE_STATE_COMMON)],
-                    );
-                }
-                state.slots = [None, None, None, None];
+                retired_slots.extend(take_retired_slots(&mut state.slots));
                 if let Some(old) = state.handle.take() {
                     retired_handle = Some(old);
                 }
@@ -1967,23 +2279,26 @@ pub(crate) fn record_world_plane0_with_guides(
                 crate::barriers::record_state_transitions(
                     list,
                     &[
-                        (&slot.work_tex, work_state, D3D12_RESOURCE_STATE_COMMON),
+                        (&slot.work_tex, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON),
                         (&slot.out_tex, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON),
                     ],
                 );
-                if let Some(ping) = slot.ping_tex.as_ref() {
-                    crate::barriers::record_state_transitions(
-                        list,
-                        &[(ping, ping_state, D3D12_RESOURCE_STATE_COMMON)],
-                    );
-                }
+                state.relapse_until_seq = next_relapse_until(seq);
+                BACKOFF_ACTIVE.store(true, Ordering::Release);
+                ACTIVE_RUNNING.store(false, Ordering::Release);
+                NEED_RESET.store(true, Ordering::Release);
+                tracing::warn!(
+                    code = format_args!("{eval_rc:#x}"),
+                    retry_in_frames = RELAPSE_FRAMES,
+                    "dlssnr: Feature 18 evaluate failed; backing off"
+                );
                 None
             }
         }
     };
 
-    if let Some(old) = retired_handle {
-        crate::host::retire(old);
+    if retired_handle.is_some() || !retired_slots.is_empty() {
+        crate::host::retire((retired_handle, retired_slots));
     }
     result
 }
@@ -1995,8 +2310,19 @@ mod tests {
     #[test]
     fn five_gate_filter_blocks_off_and_invalid_states() {
         assert_eq!(parse_nr_scale_quarters(Some("2")), Some(2));
+        assert_eq!(parse_nr_scale_quarters(Some("50")), Some(2));
+        assert_eq!(parse_nr_scale_quarters(Some("50%")), Some(2));
+        assert_eq!(parse_nr_scale_quarters(Some("3")), Some(3));
+        assert_eq!(parse_nr_scale_quarters(Some("75")), Some(3));
         assert_eq!(parse_nr_scale_quarters(Some("75%")), Some(3));
         assert_eq!(parse_nr_scale_quarters(Some("4")), Some(4));
+        assert_eq!(parse_nr_scale_quarters(Some("100")), Some(4));
+        assert_eq!(parse_nr_scale_quarters(Some("100%")), Some(4));
+        assert_eq!(parse_nr_scale_quarters(Some("67")), None);
+        assert_eq!(parse_nr_scale_quarters(Some("67%")), None);
+        assert_eq!(parse_nr_scale_quarters(Some("default")), None);
+        assert_eq!(parse_nr_scale_quarters(Some(" DEFAULT ")), None);
+        assert_eq!(parse_nr_scale_quarters(Some("")), None);
         assert_eq!(parse_nr_scale_quarters(None), None);
         let full = working_size_for_scale(1920, 1080, Some(4)).unwrap();
         assert_eq!((full.work_w, full.work_h), (1920, 1080));
@@ -2145,7 +2471,7 @@ mod tests {
     }
 
     #[test]
-    fn rtx_pro_5000_blackwell_signed_direct_and_vram_capped_stacking() {
+    fn rtx_pro_5000_blackwell_signed_direct_and_single_pass_controls() {
         assert_eq!(
             classify_nr_card(0x10DE, false, "NVIDIA RTX PRO 5000 48GB Blackwell"),
             Some(NrCard::Blackwell)
@@ -2174,36 +2500,124 @@ mod tests {
         assert!(select_route(NrCard::Ada, true, Some(MIN_DIRECT_DRIVER), silent).is_err());
         assert!(select_route(NrCard::Legacy, true, Some(MIN_DIRECT_DRIVER), silent).is_err());
 
-        // Strict > 8 GiB VRAM stacking gate.
-        let eight_gib = 8 * 1024 * 1024 * 1024;
-        assert_eq!(effective_passes(3, eight_gib, false), 1);
-        assert_eq!(effective_passes(3, eight_gib + 1, false), 3);
-        assert_eq!(effective_passes(3, eight_gib + 1, true), 1);
-        assert_eq!(effective_passes(9, 16 * 1024 * 1024 * 1024, false), 3);
-        assert_eq!(effective_passes(0, 16 * 1024 * 1024 * 1024, false), 1);
+        assert_eq!(OUTPUT_RING, 3);
+        assert_eq!(parse_style(Some("0")), Some(STYLE_STANDARD));
+        assert_eq!(parse_style(Some("Standard")), Some(STYLE_STANDARD));
+        assert_eq!(parse_style(Some("1")), Some(STYLE_NATURAL));
+        assert_eq!(parse_style(Some("natural")), Some(STYLE_NATURAL));
+        assert_eq!(parse_style(Some("2")), Some(STYLE_CINEMATIC));
+        assert_eq!(parse_style(Some("CINEMATIC")), Some(STYLE_CINEMATIC));
+        assert_eq!(parse_style(Some("invalid")), None);
 
-        // Live 6-knob bounds and parameter key coverage.
+        // Live style/intensity/scale controls keep flicker-safe defaults locked.
+        ask_scale_quarters(Some(3));
+        assert_eq!(nr_scale_quarters(), Some(3));
+        assert_eq!(scale_label_for(nr_scale_quarters()), "75%");
+        ask_scale_quarters(None);
+        assert_eq!(nr_scale_quarters(), None);
+        assert_eq!(scale_label_for(nr_scale_quarters()), "67%");
+
         ask_style(Some(STYLE_CINEMATIC));
         ask_intensity(Some(0.05));
-        ask_local_structure(Some(0.6));
-        ask_local_tone(Some(0.4));
-        ask_skin_structure(Some(0.75));
-        ask_auto_mask(Some(false));
         let t = live_tuning();
         assert_eq!(t.style, STYLE_CINEMATIC);
         assert!((t.intensity - 0.2).abs() < 1e-6);
-        assert!((t.local_structure_strength - 0.6).abs() < 1e-6);
-        assert!((t.local_tone_strength - 0.4).abs() < 1e-6);
-        assert!((t.skin_structure_strength - 0.75).abs() < 1e-6);
-        assert!(!t.use_auto_mask);
+        assert!((t.local_structure_strength - 1.0).abs() < 1e-6);
+        assert!((t.local_tone_strength - 0.0).abs() < 1e-6);
+        assert!((t.skin_structure_strength - (-1.0)).abs() < 1e-6);
+        assert!(t.use_auto_mask);
         assert_eq!(params::DEPTH.to_str().unwrap(), "Depth");
         assert_eq!(params::MOTION_VECTORS.to_str().unwrap(), "MotionVectors");
-        // Restore defaults.
         ask_style(None);
         ask_intensity(None);
-        ask_local_structure(None);
-        ask_local_tone(None);
-        ask_skin_structure(None);
-        ask_auto_mask(None);
+    }
+
+    #[test]
+    fn relapse_backoff_live_toggle_and_status_classification() {
+        assert_eq!(RELAPSE_FRAMES, 600);
+        assert!(!in_relapse_backoff(10, 0));
+        let until = next_relapse_until(10);
+        assert_eq!(until, 610);
+        assert!(in_relapse_backoff(10, until));
+        assert!(in_relapse_backoff(609, until));
+        assert!(!in_relapse_backoff(610, until));
+        assert_eq!(next_relapse_until(u64::MAX - 5), u64::MAX);
+
+        // 2A live toggle transitions.
+        let prev_en = ENABLED.load(Ordering::Relaxed);
+        let prev_reset = NEED_RESET.load(Ordering::Relaxed);
+        let prev_backoff = BACKOFF_ACTIVE.load(Ordering::Relaxed);
+        let prev_active = ACTIVE_RUNNING.load(Ordering::Relaxed);
+        set_live_enabled(false);
+        assert!(!enabled());
+        assert!(!NEED_RESET.load(Ordering::Relaxed));
+        assert!(!ACTIVE_RUNNING.load(Ordering::Relaxed));
+        assert!(!BACKOFF_ACTIVE.load(Ordering::Relaxed));
+        set_live_enabled(true);
+        assert!(NEED_RESET.load(Ordering::Relaxed));
+        assert!(!BACKOFF_ACTIVE.load(Ordering::Relaxed));
+        if !OOM_TRIPPED.load(Ordering::Relaxed) {
+            assert!(enabled());
+            assert!(!toggle_live());
+            assert!(!enabled());
+            assert!(toggle_live());
+            assert!(enabled());
+        }
+        ENABLED.store(prev_en, Ordering::Relaxed);
+        NEED_RESET.store(prev_reset, Ordering::Relaxed);
+        BACKOFF_ACTIVE.store(prev_backoff, Ordering::Relaxed);
+        ACTIVE_RUNNING.store(prev_active, Ordering::Relaxed);
+
+        let bw = Some(AdapterInfo { vendor_id: 0x10DE, on_wine: false, card: Some(NrCard::Blackwell) });
+        let base = StatusInputs {
+            enabled: true,
+            oom: false,
+            fg_conflict: false,
+            backoff: false,
+            active_running: true,
+            adapter: bw,
+            driver: Some(MIN_DIRECT_DRIVER),
+            dll_ok: true,
+            caps: Some(NrCapabilities::default()),
+            route: Some(Route::SignedDirect),
+            scale_quarters: Some(4),
+        };
+        let active = classify_status(base);
+        assert_eq!(active.state, StatusKind::Active);
+        assert_eq!(active.route, Some(Route::SignedDirect));
+        assert_eq!(active.scale_label, "100%");
+        assert_eq!(classify_status(StatusInputs { enabled: false, ..base }).state, StatusKind::OffReady);
+        assert_eq!(classify_status(StatusInputs { oom: true, ..base }).state, StatusKind::DisabledOom);
+        assert_eq!(classify_status(StatusInputs { fg_conflict: true, ..base }).state, StatusKind::SkippedFgConflict);
+        assert_eq!(classify_status(StatusInputs { backoff: true, ..base }).state, StatusKind::Backoff);
+        assert_eq!(
+            classify_status(StatusInputs {
+                adapter: Some(AdapterInfo { vendor_id: 0x1002, on_wine: false, card: None }),
+                ..base
+            })
+            .state,
+            StatusKind::UnavailableNonNvidia
+        );
+        assert_eq!(
+            classify_status(StatusInputs {
+                adapter: Some(AdapterInfo { vendor_id: 0x10DE, on_wine: false, card: Some(NrCard::Ada) }),
+                route: None,
+                ..base
+            })
+            .state,
+            StatusKind::UnavailableArch
+        );
+        assert_eq!(
+            classify_status(StatusInputs { driver: Some(MIN_DIRECT_DRIVER - 1), route: None, ..base }).state,
+            StatusKind::UnavailableDriver
+        );
+        assert_eq!(
+            classify_status(StatusInputs { dll_ok: false, route: None, ..base }).state,
+            StatusKind::UnavailableMissingDll
+        );
+        assert_eq!(
+            classify_status(StatusInputs { active_running: false, ..base }).state,
+            StatusKind::OffReady
+        );
     }
 }
