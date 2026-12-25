@@ -21973,7 +21973,8 @@ impl Host {
                 ahead_waited = true;
             }
         }
-        let mut waited_any = false;
+        let mut waited_copy = false;
+        let mut waited_stream = false;
         if async_copy_submit_on() {
             let value = self.copy_queued.load(Ordering::Acquire).min(max_copy_val);
             let s_val = if stream_copy_queue_on() {
@@ -22002,7 +22003,7 @@ impl Host {
                             fail(format_args!("a host queue could not be told to wait for the copy queue ({e})"));
                         }
                         COPY_WAITS[1].fetch_add(1, Ordering::Relaxed);
-                        waited_any = true;
+                        waited_copy = true;
                     }
                 }
                 if need_stream {
@@ -22015,7 +22016,7 @@ impl Host {
                             fail(format_args!("a host queue could not be told to wait for the stream copy queue ({e})"));
                         }
                         COPY_WAITS[1].fetch_add(1, Ordering::Relaxed);
-                        waited_any = true;
+                        waited_stream = true;
                     }
                 }
             }
@@ -22041,7 +22042,7 @@ impl Host {
                         fail(format_args!("a host queue could not be told to wait for the copy queue ({e})"));
                     }
                     COPY_WAITS[1].fetch_add(1, Ordering::Relaxed);
-                    waited_any = true;
+                    waited_copy = true;
                 }
             }
             if stream_copy_queue_on() {
@@ -22056,15 +22057,18 @@ impl Host {
                             fail(format_args!("a host queue could not be told to wait for the stream copy queue ({e})"));
                         }
                         COPY_WAITS[1].fetch_add(1, Ordering::Relaxed);
-                        waited_any = true;
+                        waited_stream = true;
                     }
                 }
             }
         }
-        if waited_any {
+        if waited_copy {
             crate::cardzones::behind(queue, crate::cardzones::WAIT_COPY);
         }
-        ahead_waited || waited_any
+        if waited_stream {
+            crate::cardzones::behind(queue, crate::cardzones::WAIT_STREAM_COPY);
+        }
+        ahead_waited || waited_copy || waited_stream
     }
 
     /// Pre-allocates the monotonic `upload_fence` value for a `COPY_STREAM`
@@ -22172,7 +22176,7 @@ impl Host {
             fail(format_args!("a host queue could not wait for the async upload queue ({e})"));
         }
         UPLOAD_WAITS[0].fetch_add(1, Ordering::Relaxed);
-        crate::cardzones::behind(queue, crate::cardzones::WAIT_COPY);
+        crate::cardzones::behind(queue, crate::cardzones::WAIT_UPLOAD);
         true
     }
 
@@ -39612,6 +39616,7 @@ fn ensure_housekeeping_worker() {
                         crate::rt::second();
                         crate::placedrt::second();
                         crate::shadow::mem6_periodic_log();
+                        crate::hostmem::second();
                         bgthreads::second();
                     }
                     if let Some(frames) = debug_frames {
@@ -39694,7 +39699,6 @@ fn log_intervals(intervals: &mut Vec<u32>, samples: &[(u64, u32, u64)]) {
 }
 
 fn run_second_debug(frames: f64) {
-    crate::hostmem::second();
     crate::heapfeed::line(frames);
     copy_line(frames);
     presents_ahead_line();

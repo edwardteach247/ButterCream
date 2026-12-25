@@ -567,12 +567,16 @@ pub(crate) fn layer_close(list: &ID3D12GraphicsCommandList) {
 }
 
 /// A wait a host queue was told to make before it runs what is sent to it
-/// from then on ([`behind`]): for the copy queue's fence.
+/// from then on ([`behind`]): for the copy queue's fence (`copy_fence`).
 pub(crate) const WAIT_COPY: u8 = 1;
 /// For the other host queue's fence.
 pub(crate) const WAIT_OTHER: u8 = 2;
 /// The compute queue's, for the relay's fetch of card copies.
 pub(crate) const WAIT_FETCH: u8 = 4;
+/// For the streaming copy queue's fence (`stream_copy_fence`).
+pub(crate) const WAIT_STREAM_COPY: u8 = 8;
+/// For the async texture-upload fence (`upload_fence`).
+pub(crate) const WAIT_UPLOAD: u8 = 16;
 
 /// The waits (`WAIT_`) put on each host queue since a submission's first
 /// lists were last sent to it.
@@ -594,6 +598,8 @@ fn behind_name(behind: u8) -> &'static str {
         WAIT_COPY => "behind a wait for the copy queue",
         WAIT_OTHER => "behind a wait for the other queue",
         WAIT_FETCH => "behind a wait for the relay's fetch",
+        WAIT_STREAM_COPY => "behind a wait for the stream copy queue",
+        WAIT_UPLOAD => "behind a wait for the async upload queue",
         _ => "behind waits of several kinds",
     }
 }
@@ -927,14 +933,14 @@ struct Gaps {
     /// Before a submission's first list, from when it was sent; and by the
     /// waits put on the queue ahead of the submission (`WAIT_` bits).
     sent: Sum,
-    sent_behind: [Sum; 8],
+    sent_behind: [Sum; 32],
     /// Of `sent_behind`, the stretches before a submission sent less than
     /// [`SENT_LATE_MS`] before the list ahead of it ended, or after: what
     /// the queue was told to wait for may still have been running.
-    sent_late: [Sum; 8],
+    sent_late: [Sum; 32],
     /// By the same waits: how long a submission had been sent when the
     /// list ahead of it ended, of those sent before that.
-    sent_lead: [Sum; 8],
+    sent_lead: [Sum; 32],
     /// Before a submission's first list, when it was sent not read.
     unknown: Sum,
     /// `inside` and `sent`, by the last kind of work before the stretch.
@@ -985,7 +991,7 @@ fn between(queue: usize, late: u64) -> Gaps {
                 let cut = s.sent.clock.clamp(spans.reach, s.start);
                 gaps.unsent.add(cut - spans.reach);
                 gaps.sent.add(s.start - cut);
-                let behind = usize::from(s.sent.behind & 7);
+                let behind = usize::from(s.sent.behind & 31);
                 gaps.sent_behind[behind].add(s.start - cut);
                 let lead = spans.reach.saturating_sub(s.sent.clock);
                 gaps.sent_lead[behind].add(lead);

@@ -502,6 +502,7 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool, warn_first: bool) {
             .join(", ")
     };
     let card = a.total(Place::Card);
+    let [up_copies, up_bytes] = crate::shadow::uploaded_copies();
     let system = groups.map_or_else(
         || "the system reports no figures".to_owned(),
         |[own, shared]| {
@@ -519,7 +520,8 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool, warn_first: bool) {
     );
     let msg = format!(
         "the layer's memory on the host device, MB{}: on the card {}: {}; free in the layer's heaps there {} (of it in the \
-         streamed textures' heaps {}); in the PC's memory {}: {}; free in the layer's heaps there {}; {}{}{}{}",
+         streamed textures' heaps {}); in the PC's memory {}: {}; free in the layer's heaps there {}; uploaded bufobj \
+         copies {} ({} MB); {}{}{}{}",
         if passed { ", as the card's use passes its budget" } else { "" },
         mb(card),
         list(Place::Card),
@@ -528,6 +530,8 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool, warn_first: bool) {
         mb(a.total(Place::Pc)),
         list(Place::Pc),
         mb(a.free[1]),
+        up_copies,
+        mb(up_bytes),
         system,
         match title_wc_heap_use() {
             Some([used, size, largest]) if size > 0 => format!(
