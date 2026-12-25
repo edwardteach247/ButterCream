@@ -264,6 +264,7 @@ impl FrameGraph {
             async_windows: async_stats.windows.len(),
             async_compute_passes: async_stats.async_compute_passes,
             async_blocked_cost_model: async_stats.blocked_cost_model,
+            async_blocked_dependency: async_stats.blocked_dependency,
             alias_unaliased_bytes: alias_stats.unaliased_bytes,
             alias_packed_bytes: alias_stats.packed_bytes,
             alias_vram_saved_bytes: alias_stats.vram_saved_bytes,

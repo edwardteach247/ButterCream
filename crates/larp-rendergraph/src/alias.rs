@@ -95,7 +95,7 @@ pub fn pack_transient_aliases(
         let desc = &resources[&res_id];
         let (mut eff_first, mut eff_last) = (first_slot, last_slot);
         for w in async_windows {
-            let span_start = w.first_slot;
+            let span_start = w.overlap_start.min(w.first_slot);
             let span_end = w.overlap_end.max(w.last_slot);
             if first_slot <= span_end && span_start <= last_slot {
                 eff_first = eff_first.min(span_start);

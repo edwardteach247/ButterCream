@@ -699,3 +699,161 @@ fn rar_elision_drops_redundant_same_layout_reads_and_preserves_subresource_range
     assert!(SubresourceRange::ALL.covers(SubresourceRange::single(0, 0)));
     assert!(!SubresourceRange::single(0, 0).overlaps(SubresourceRange::single(1, 0)));
 }
+
+#[test]
+fn full_frame_pod_async_windows_route_disjoint_compute_and_block_conflicts() {
+    let t0 = Instant::now();
+    let mut fg = FrameGraph::new();
+    let mib = |n: u64| n << 20;
+
+    let scene_cb = fg.add_persistent_resource("SceneCB", ResourceKind::Buffer, 0, mib(1), ResourceLayout::Common);
+    let gbuf_rt = fg.add_transient_resource("GBuf_RT", ResourceKind::TextureRtDs, dxgi_fmt::R11G11B10_FLOAT, mib(8), 64 << 10);
+    let gfx_indep = fg.add_transient_resource("Gfx_Indep", ResourceKind::TextureRtDs, dxgi_fmt::R11G11B10_FLOAT, mib(8), 64 << 10);
+    let backbuffer = fg.add_persistent_resource("Backbuffer", ResourceKind::TextureRtDs, dxgi_fmt::R8G8B8A8_UNORM, mib(8), ResourceLayout::Present);
+
+    let particles = fg.add_transient_resource("CS_UpdateParticles_Out", ResourceKind::Buffer, 0, mib(2), 64 << 10);
+    let irradiance = fg.add_transient_resource("CS_IrradianceCache_Out", ResourceKind::Buffer, 0, mib(2), 64 << 10);
+    let blas = fg.add_transient_resource("RT_BLAS_Scratch", ResourceKind::Buffer, 0, mib(4), 64 << 10);
+    let decomp = fg.add_transient_resource("FN2_IO1_GpuDecomp_Out", ResourceKind::Buffer, 0, mib(4), 64 << 10);
+    let l2_conflict = fg.add_transient_resource("L2_Conflict_Buf", ResourceKind::Buffer, 0, mib(4), 64 << 10);
+
+    // 0: Graphics G-buffer producer.
+    let p_gbuf = fg.new_pass("GBuffer_Pass", PassKind::Graphics);
+    {
+        let p = fg.pass_mut(p_gbuf).unwrap();
+        p.reads.push(ResourceUsage::buffer(scene_cb, sync::ALL_SHADING, access::CONSTANT_BUFFER));
+        p.writes.push(ResourceUsage::texture(gbuf_rt, sync::RENDER_TARGET, access::RENDER_TARGET, ResourceLayout::RenderTarget).with_discard());
+        p.estimated_gpu_us = 900;
+    }
+    // 1..=4: Disjoint heavy compute window (all 4 target passes).
+    for (name, buf, us, dispatches) in [
+        ("CS_UpdateParticles", particles, 1170u32, 4u32),
+        ("CS_IrradianceCache_GatherVBuffer", irradiance, 2670, 6),
+        ("RT_BLAS_Build", blas, 1290, 3),
+        ("FN2_IO1_GpuDecomp", decomp, 420, 4),
+    ] {
+        let pc = fg.new_pass(name, PassKind::Compute);
+        let p = fg.pass_mut(pc).unwrap();
+        p.reads.push(ResourceUsage::buffer(scene_cb, sync::COMPUTE_SHADING, access::CONSTANT_BUFFER));
+        p.writes.push(ResourceUsage::buffer(buf, sync::COMPUTE_SHADING, access::UNORDERED_ACCESS));
+        p.dispatch_count = dispatches;
+        p.estimated_gpu_us = us;
+        p.allow_async = true;
+    }
+    // 5: Independent graphics pass providing overlap window on DIRECT.
+    let p_indep = fg.new_pass("Shadow_Overlap", PassKind::Graphics);
+    {
+        let p = fg.pass_mut(p_indep).unwrap();
+        p.writes.push(ResourceUsage::texture(gfx_indep, sync::RENDER_TARGET, access::RENDER_TARGET, ResourceLayout::RenderTarget).with_discard());
+        p.estimated_gpu_us = 1800;
+    }
+    // 6: Hazard/L2-conflicting compute pass sharing `gbuf_rt` directly with the next pass
+    //    AND marked `allow_async = false` (L2/bandwidth contention gate).
+    let p_l2 = fg.new_pass("CS_L2_BandwidthConflict", PassKind::Compute);
+    {
+        let p = fg.pass_mut(p_l2).unwrap();
+        p.reads.push(ResourceUsage::texture(gbuf_rt, sync::COMPUTE_SHADING, access::SHADER_RESOURCE, ResourceLayout::ShaderResource));
+        p.writes.push(ResourceUsage::buffer(l2_conflict, sync::COMPUTE_SHADING, access::UNORDERED_ACCESS));
+        p.dispatch_count = 8;
+        p.estimated_gpu_us = 950;
+        p.allow_async = false;
+    }
+    // 7: Final compose waiting on all compute outputs + overlapping graphics pass.
+    let p_final = fg.new_pass("DeferredCompose", PassKind::Graphics);
+    {
+        let p = fg.pass_mut(p_final).unwrap();
+        p.reads.push(ResourceUsage::texture(gfx_indep, sync::PIXEL_SHADING, access::SHADER_RESOURCE, ResourceLayout::ShaderResource));
+        p.reads.push(ResourceUsage::buffer(particles, sync::VERTEX_SHADING, access::SHADER_RESOURCE));
+        p.reads.push(ResourceUsage::buffer(irradiance, sync::PIXEL_SHADING, access::SHADER_RESOURCE));
+        p.reads.push(ResourceUsage::buffer(blas, sync::RAYTRACING, access::SHADER_RESOURCE));
+        p.reads.push(ResourceUsage::buffer(decomp, sync::PIXEL_SHADING, access::SHADER_RESOURCE));
+        p.reads.push(ResourceUsage::buffer(l2_conflict, sync::PIXEL_SHADING, access::SHADER_RESOURCE));
+        p.writes.push(ResourceUsage::texture(backbuffer, sync::RENDER_TARGET, access::RENDER_TARGET, ResourceLayout::RenderTarget));
+        p.estimated_gpu_us = 600;
+    }
+
+    let sched = fg.compile(&ScheduleConfig { enable_clustering: false, ..Default::default() }).expect("compile ok");
+    let metrics = NullGpuBackend::verify(&sched).expect("null-gpu verify ok");
+    assert!(t0.elapsed().as_millis() < 50);
+    assert_eq!(metrics.async_windows, 1);
+    assert_eq!(metrics.async_compute_passes, 4);
+    for slot in 1..=4 {
+        assert_eq!(sched.passes[slot].queue, PassKind::Compute, "disjoint compute must route to COMPUTE");
+        assert_eq!(sched.passes[slot].async_window, Some(0));
+    }
+    assert_eq!(sched.passes[5].queue, PassKind::Graphics, "overlap pass stays on DIRECT");
+    assert_eq!(sched.passes[6].queue, PassKind::Graphics, "L2-conflicting compute stays serialized on DIRECT");
+    assert_eq!(sched.passes[6].async_window, None);
+    assert!(!sched.passes[0].post_fences.is_empty());
+    assert!(!sched.passes[1].pre_fences.is_empty());
+    assert!(!sched.passes[4].post_fences.is_empty());
+    // Join wait sits on slot 6 (immediately after overlapped Graphics slot 5, before L2-conflicting compute continues on DIRECT).
+    assert!(!sched.passes[6].pre_fences.is_empty());
+}
+
+#[test]
+fn backward_async_overlap_after_clustering_stays_verified_and_preserves_alias_space() {
+    let mut fg = FrameGraph::new();
+    let mib = |n: u64| n << 20;
+    let g_pre = fg.add_transient_resource("G_Pre", ResourceKind::TextureRtDs, dxgi_fmt::R11G11B10_FLOAT, mib(4), 64 << 10);
+    let g_ov = fg.add_transient_resource("G_Overlap", ResourceKind::TextureRtDs, dxgi_fmt::R11G11B10_FLOAT, mib(4), 64 << 10);
+    let c_buf = fg.add_transient_resource("C_Async", ResourceKind::Buffer, 0, mib(4), 64 << 10);
+    let g_end = fg.add_persistent_resource("G_End", ResourceKind::TextureRtDs, dxgi_fmt::R8G8B8A8_UNORM, mib(4), ResourceLayout::Present);
+
+    let p0 = fg.new_pass("SeedGfx", PassKind::Graphics);
+    fg.pass_mut(p0).unwrap().writes.push(ResourceUsage::texture(g_pre, sync::RENDER_TARGET, access::RENDER_TARGET, ResourceLayout::RenderTarget));
+    fg.pass_mut(p0).unwrap().estimated_gpu_us = 200;
+
+    let p1 = fg.new_pass("IndepGfx", PassKind::Graphics);
+    fg.pass_mut(p1).unwrap().writes.push(ResourceUsage::texture(g_ov, sync::RENDER_TARGET, access::RENDER_TARGET, ResourceLayout::RenderTarget));
+    fg.pass_mut(p1).unwrap().estimated_gpu_us = 700;
+
+    // Placed AFTER `IndepGfx`: only backward overlap matches!
+    let p2 = fg.new_pass("CS_Backward", PassKind::Compute);
+    {
+        let p = fg.pass_mut(p2).unwrap();
+        p.writes.push(ResourceUsage::buffer(c_buf, sync::COMPUTE_SHADING, access::UNORDERED_ACCESS));
+        p.dispatch_count = 4;
+        p.estimated_gpu_us = 600;
+        p.allow_async = true;
+    }
+
+    let p3 = fg.new_pass("ConsumeAll", PassKind::Graphics);
+    {
+        let p = fg.pass_mut(p3).unwrap();
+        p.reads.push(ResourceUsage::texture(g_pre, sync::PIXEL_SHADING, access::SHADER_RESOURCE, ResourceLayout::ShaderResource));
+        p.reads.push(ResourceUsage::texture(g_ov, sync::PIXEL_SHADING, access::SHADER_RESOURCE, ResourceLayout::ShaderResource));
+        p.reads.push(ResourceUsage::buffer(c_buf, sync::PIXEL_SHADING, access::SHADER_RESOURCE));
+        p.writes.push(ResourceUsage::texture(g_end, sync::RENDER_TARGET, access::RENDER_TARGET, ResourceLayout::RenderTarget));
+    }
+
+    let sched = fg.compile(&ScheduleConfig { enable_clustering: false, ..Default::default() }).expect("compile ok");
+    let metrics = NullGpuBackend::verify(&sched).expect("backward overlap valid");
+    assert_eq!(metrics.async_windows, 1);
+    assert_eq!(sched.passes[2].queue, PassKind::Compute);
+    assert!(sched.async_windows[0].overlap_end < sched.async_windows[0].first_slot);
+    // Transient `c_buf` and `g_ov` must NOT alias each other across backward overlap!
+    let pc = sched.alias_placements.iter().find(|p| p.resource == c_buf).unwrap();
+    let pg = sched.alias_placements.iter().find(|p| p.resource == g_ov).unwrap();
+    assert!(pc.offset + pc.size <= pg.offset || pg.offset + pg.size <= pc.offset);
+
+    // Verify `cluster_passes` preserves non-zero `alias_space` ordering strictly!
+    let mut fg_alias = FrameGraph::new();
+    let a = fg_alias.add_transient_resource("AliasA", ResourceKind::Buffer, 0, mib(1), 64 << 10);
+    let b = fg_alias.add_transient_resource("AliasB", ResourceKind::Buffer, 0, mib(1), 64 << 10);
+    let c = fg_alias.add_transient_resource("IndepC", ResourceKind::TextureRtDs, dxgi_fmt::R11G11B10_FLOAT, mib(1), 64 << 10);
+    let mut ua = ResourceUsage::buffer(a, sync::COMPUTE_SHADING, access::UNORDERED_ACCESS);
+    ua.alias_space = 7;
+    let mut ub = ResourceUsage::buffer(b, sync::PIXEL_SHADING, access::SHADER_RESOURCE);
+    ub.alias_space = 7;
+    let q0 = fg_alias.new_pass("AliasWrite", PassKind::Compute);
+    fg_alias.pass_mut(q0).unwrap().writes.push(ua);
+    let q1 = fg_alias.new_pass("AliasRead", PassKind::Graphics);
+    fg_alias.pass_mut(q1).unwrap().reads.push(ub);
+    let q2 = fg_alias.new_pass("GfxOther", PassKind::Graphics);
+    fg_alias.pass_mut(q2).unwrap().writes.push(ResourceUsage::texture(c, sync::RENDER_TARGET, access::RENDER_TARGET, ResourceLayout::RenderTarget));
+    let clustered = larp_rendergraph::cluster_passes(&fg_alias.passes);
+    let pos_w = clustered.order.iter().position(|&i| i == 0).unwrap();
+    let pos_r = clustered.order.iter().position(|&i| i == 1).unwrap();
+    assert!(pos_w < pos_r, "alias_space conflict must stay serialized, got order={:?}", clustered.order);
+}

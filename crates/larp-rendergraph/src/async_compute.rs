@@ -33,10 +33,11 @@ pub struct AsyncPlanStats {
     pub windows: Vec<AsyncComputeWindow>,
     pub async_compute_passes: usize,
     pub blocked_cost_model: usize,
+    pub blocked_dependency: usize,
 }
 
 /// Identifies legal async-compute windows in `scheduled`, updates queue/fence edges
-/// in place, and returns all planned windows and cost-model rejections.
+/// in place, and returns all planned windows and cost-model / dependency rejections.
 pub fn plan_async_compute_windows(
     passes: &[PassNode],
     order: &[usize],
@@ -73,6 +74,7 @@ pub fn plan_async_compute_windows(
         // compute run to overlap against.
         let overlap_range = find_independent_graphics_overlap(passes, order, start, end);
         let Some((ov_start, ov_end)) = overlap_range else {
+            stats.blocked_dependency += end - start + 1;
             continue;
         };
 
@@ -100,18 +102,28 @@ pub fn plan_async_compute_windows(
         let fork_fence_id = next_fence_id;
         let join_fence_id = next_fence_id + 1;
         next_fence_id += 2;
+        let is_backward = ov_end < start;
 
-        // Fork edge: producer right before `start` signals; compute window waits.
-        if start > 0 {
-            scheduled[start - 1].post_fences.push(FenceOp {
+        // Fork edge:
+        // - Forward overlap (`ov_start > end`): pass immediately before `start` signals;
+        //   compute window waits.
+        // - Backward overlap (`ov_end < start`): pass immediately before `ov_start` signals;
+        //   compute window waits so it executes concurrently with `ov_start..=ov_end`.
+        let fork_signal_slot = if is_backward {
+            ov_start.checked_sub(1)
+        } else {
+            start.checked_sub(1)
+        };
+        if let Some(sig_slot) = fork_signal_slot {
+            scheduled[sig_slot].post_fences.push(FenceOp {
                 fence_id: fork_fence_id,
-                signal_queue: scheduled[start - 1].queue,
+                signal_queue: scheduled[sig_slot].queue,
                 wait_queue: PassKind::Compute,
                 is_signal: true,
             });
             scheduled[start].pre_fences.push(FenceOp {
                 fence_id: fork_fence_id,
-                signal_queue: scheduled[start - 1].queue,
+                signal_queue: scheduled[sig_slot].queue,
                 wait_queue: PassKind::Compute,
                 is_signal: false,
             });
@@ -122,16 +134,20 @@ pub fn plan_async_compute_windows(
             slot.async_window = Some(window_id);
         }
 
-        // Join edge: last compute pass signals; first pass AFTER the overlapped graphics
-        // range waits so compute genuinely overlaps graphics on the async queue!
-        scheduled[end].post_fences.push(FenceOp {
-            fence_id: join_fence_id,
-            signal_queue: PassKind::Compute,
-            wait_queue: PassKind::Graphics,
-            is_signal: true,
-        });
-        let join_wait_slot = (ov_end + 1).min(n - 1);
-        if join_wait_slot > end {
+        // Join edge: last compute pass signals; first pass AFTER the overlapped region
+        // waits so compute genuinely overlaps graphics on the async queue!
+        let join_wait_slot = if is_backward {
+            end + 1
+        } else {
+            (ov_end + 1).min(n - 1)
+        };
+        if join_wait_slot < n && join_wait_slot > end {
+            scheduled[end].post_fences.push(FenceOp {
+                fence_id: join_fence_id,
+                signal_queue: PassKind::Compute,
+                wait_queue: PassKind::Graphics,
+                is_signal: true,
+            });
             scheduled[join_wait_slot].pre_fences.push(FenceOp {
                 fence_id: join_fence_id,
                 signal_queue: PassKind::Compute,
@@ -163,9 +179,14 @@ fn find_independent_graphics_overlap(
     start: usize,
     end: usize,
 ) -> Option<(usize, usize)> {
+    const MAX_BACKWARD_OVERLAP_PASSES: usize = 4;
     let n = order.len();
+    let compute_gpu_us: u32 = (start..=end)
+        .map(|s| passes[order[s]].estimated_gpu_us)
+        .sum();
     // Prefer overlapping forward with subsequent independent Graphics passes.
     let mut ov_end = None;
+    let mut fwd_us = 0u32;
     for g in (end + 1)..n {
         let gp = &passes[order[g]];
         if gp.kind != PassKind::Graphics || gp.has_global_barrier {
@@ -176,9 +197,43 @@ fn find_independent_graphics_overlap(
             break;
         }
         ov_end = Some(g);
+        fwd_us = fwd_us.saturating_add(gp.estimated_gpu_us);
+        if compute_gpu_us > 0 && fwd_us >= compute_gpu_us {
+            break;
+        }
     }
     if let Some(last) = ov_end {
         return Some((end + 1, last));
+    }
+    // Otherwise check immediately preceding independent Graphics passes when a
+    // trailing join waiter slot exists (`end + 1 < n`), enabling overlap even after
+    // `cluster_passes` places Graphics first. Cap the backward span so a small
+    // compute window never widens unrelated transient RT alias lifetimes frame-wide.
+    if end + 1 < n && start > 0 {
+        let mut ov_start = None;
+        let mut back_us = 0u32;
+        let mut back_count = 0usize;
+        for g in (0..start).rev() {
+            let gp = &passes[order[g]];
+            if gp.kind != PassKind::Graphics || gp.has_global_barrier {
+                break;
+            }
+            let conflicts = (start..=end).any(|c| passes_have_dependency(&passes[order[c]], gp));
+            if conflicts {
+                break;
+            }
+            ov_start = Some(g);
+            back_count += 1;
+            back_us = back_us.saturating_add(gp.estimated_gpu_us);
+            if back_count >= MAX_BACKWARD_OVERLAP_PASSES
+                || (compute_gpu_us > 0 && back_us >= compute_gpu_us)
+            {
+                break;
+            }
+        }
+        if let Some(first) = ov_start {
+            return Some((first, start - 1));
+        }
     }
     None
 }

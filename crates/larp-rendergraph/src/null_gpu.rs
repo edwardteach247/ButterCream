@@ -48,6 +48,7 @@ pub struct ScheduleMetrics {
     pub async_windows: usize,
     pub async_compute_passes: usize,
     pub async_blocked_cost_model: usize,
+    pub async_blocked_dependency: usize,
     pub alias_unaliased_bytes: u64,
     pub alias_packed_bytes: u64,
     pub alias_vram_saved_bytes: u64,
