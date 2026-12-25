@@ -1035,6 +1035,26 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_STREAM_PREWARM",
     "LARP_ASK_WHY",
     "LARP_KB_THROTTLE_RAMP",
+    // A1/A4/B3/B4 unified manifest runtime-only controls (zero shader-codegen impact).
+    "LARP_WARM_BG_GFX",
+    "LARP_SAMPLER_PROBES",
+    "LARP_D3DSCACHE_WARM_TRACK",
+    "LARP_ADAPTER",
+    "LARP_CRASH_DUMP",
+    "LARP_D3D12_DEBUG",
+    "LARP_D3D12_GBV",
+    "LARP_GPU_TIMING",
+    "LARP_HOST_NAME",
+    "LARP_DSTORAGE_STAGING_MB",
+    "LARP_DSTORAGE_WORKERS",
+    "LARP_RAM_BUDGET_MB",
+    "LARP_LOW_VRAM",
+    "LARP_UMA_MODE",
+    "LARP_FAST_PLAY_BASE",
+    "LARP_TLS_DIRECT",
+    "LARP_MAP_MOUSE",
+    "LARP_TRAINER",
+    "LARP_DLSS_NR",
 ];
 
 const RUNTIME_ONLY_PREFIXES: &[&str] = &[
@@ -1082,6 +1102,9 @@ const PLACES: &[&str] = &[
     "LARP_IGDEXT_PATH",
     "LARP_AGS_PATH",
     "LARP_AFTERMATH_PATH",
+    "LARP_SETTINGS_PATH",
+    "LARP_STREAMLINE_PATH",
+    "LARP_SKODAR_PATH",
     "LARP_NR",
 ];
 

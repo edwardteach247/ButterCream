@@ -705,6 +705,13 @@ pub fn rewarm_used(threads: usize) -> Result<RewarmSummary, String> {
     rewarm_used_with_progress(threads, |_, _| {})
 }
 
+/// Removes only this process's mapped `NVIDIA\DXCache\<hex>.nvph` after offline
+/// precompile finishes so a temporary multi-GiB `.nvph` is not left behind
+/// (`B1` / `121-cointosser` `driver::forget`).
+pub fn forget_app_nvph() -> u64 {
+    crate::drivercache::forget_app_nvph()
+}
+
 /// Like [`rewarm_used`], invoking `on_progress(done, total)` periodically so
 /// CLI/Launcher UIs do not appear stalled during the bounded NVIDIA tail pass.
 pub fn rewarm_used_with_progress(

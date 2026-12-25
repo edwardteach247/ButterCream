@@ -1012,15 +1012,20 @@ impl LibShardVault {
 
     #[inline]
     fn contains(&self, key: &[u8; 16]) -> bool {
+        self.shard_of(key).is_some()
+    }
+
+    /// Returns the sealed `shard_id` holding `key` if present and healthy (O(1)
+    /// lock-sharded lookup used by `make.rs` to group warm loads by shard).
+    fn shard_of(&self, key: &[u8; 16]) -> Option<u32> {
         let s = (key[0] as usize) & (PACK_INDEX_SHARDS - 1);
-        let Some(&shard_idx) = self.index[s].read().unwrap_or_else(|e| e.into_inner()).get(key) else {
-            return false;
-        };
+        let &shard_idx = self.index[s].read().unwrap_or_else(|e| e.into_inner()).get(key)?;
         self.sealed
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .get(shard_idx as usize)
             .is_some_and(|slot| !slot.failed.load(Acquire))
+            .then_some(shard_idx)
     }
 
     #[inline]
@@ -4171,6 +4176,17 @@ pub(crate) fn has_blob_on_disk(name: &str) -> bool {
     store().is_some_and(|s| s.on_disk(name))
 }
 
+/// Returns the `LibShardVault` sealed shard ID containing `name` (if indexed),
+/// allowing warm startup queues to group consecutive PSO loads by shard (`A3`).
+pub(crate) fn shard_id_for_blob(name: &str) -> Option<u32> {
+    let key = parse_blob_key(name)?;
+    store()?
+        .lib_vault
+        .get()
+        .and_then(|v| v.as_ref())
+        .and_then(|v| v.shard_of(&key))
+}
+
 /// Zero-copy blob storage returned by [`read`]: either an in-flight writer
 /// `Arc<[u8]>` or the raw file bytes read from disk (avoiding a redundant
 /// `Arc::from(&bytes[HEADER..])` full-blob copy on every cached PSO load).
@@ -4687,6 +4703,15 @@ pub(crate) fn pipeline_with_lib(
             }
         }
         return pipeline_in_mode(store, name, kind, &wrapped_create, cached_blob, false);
+    }
+    if let Some(s) = store
+        && let Some(dir) = s.entries.as_deref()
+        && let Some(h) = crate::host::host()
+    {
+        super::samplers::verify_probes_once(&h.device, dir);
+    }
+    if super::samplers::drifted() {
+        return create(None);
     }
     if let Some(s) = store
         && let Some(key) = parse_blob_key(name)

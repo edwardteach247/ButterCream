@@ -1868,6 +1868,92 @@ fn find_mapped_d3dscache_bucket() -> Option<String> {
     found
 }
 
+/// Extracts a valid hex filename stem from `\AppData\Local\NVIDIA\DXCache\<hex>.nvph`.
+fn parse_app_nvph_relative(nt_path: &str) -> Option<String> {
+    let lower = nt_path.to_ascii_lowercase();
+    const NEEDLE: &str = r"\appdata\local\nvidia\dxcache\";
+    let start = lower.find(NEEDLE)? + NEEDLE.len();
+    let rest = &nt_path[start..];
+    if rest.contains('\\') || rest.contains('/') {
+        return None;
+    }
+    let stem = rest
+        .strip_suffix(".nvph")
+        .or_else(|| rest.strip_suffix(".NVPH"))?;
+    if (1..=32).contains(&stem.len()) && stem.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(format!(r"NVIDIA\DXCache\{rest}"))
+    } else {
+        None
+    }
+}
+
+fn forget_app_nvph_in(local: &std::path::Path, nt_paths: &[String]) -> u64 {
+    let mut unique = std::collections::BTreeSet::new();
+    for p in nt_paths {
+        if let Some(rel) = parse_app_nvph_relative(p) {
+            unique.insert(local.join(rel));
+        }
+    }
+    let mut removed = 0u64;
+    for path in unique {
+        let len = std::fs::metadata(&path).map_or(0, |m| m.len());
+        match std::fs::remove_file(&path) {
+            Ok(()) => removed = removed.saturating_add(len),
+            Err(e) => tracing::debug!(path = %path.display(), error = %e, "drivercache: app .nvph kept (in use or absent)"),
+        }
+    }
+    removed
+}
+
+/// Deletes only this process's mapped `NVIDIA\DXCache\<hex>.nvph` file(s)
+/// (never touching Windows `D3DSCache` or other apps' `.nvph`, `121-cointosser`
+/// `driver::forget`). Called after offline precompile finishes so a fresh
+/// multi-GiB `.nvph` is not left behind to stall later launches.
+pub fn forget_app_nvph() -> u64 {
+    use windows_sys::Win32::System::ProcessStatus::K32GetMappedFileNameW;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    if crate::host::on_wine() {
+        return 0;
+    }
+    let Some(local) = std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from) else {
+        return 0;
+    };
+    let mut paths = Vec::new();
+    let mut views = Vec::new();
+    let _ = find_stepped_matching(0, 0, &mut views, None, |base, name| {
+        // SAFETY: queries mapped file name for our own process into `name`.
+        let n = unsafe {
+            K32GetMappedFileNameW(
+                GetCurrentProcess(),
+                base as *const _,
+                name.as_mut_ptr(),
+                name.len() as u32,
+            )
+        };
+        if n > 0 {
+            let text = String::from_utf16_lossy(&name[..n as usize]);
+            if parse_app_nvph_relative(&text).is_some() {
+                paths.push(text);
+                return true;
+            }
+        }
+        false
+    });
+    let removed = forget_app_nvph_in(&local, &paths);
+    if removed > 0 {
+        tracing::info!(
+            removed_mib = removed >> 20,
+            "drivercache: removed precompile NVIDIA\\DXCache .nvph (keeping Windows D3DSCache intact)"
+        );
+    }
+    removed
+}
+
+fn bucket_hash_u64(bucket: &str) -> u64 {
+    let h = blake3::hash(bucket.as_bytes());
+    u64::from_le_bytes(h.as_bytes()[..8].try_into().unwrap_or_default())
+}
+
 /// Spawns a detached warm-startup sequential 4 MiB read-ahead of Windows'
 /// `%LOCALAPPDATA%\D3DSCache\<app-bucket>\*_VEN_*.dxcache` into the OS page
 /// cache when `ullAvailPhys > 12 GiB` (`FN2-P0.6`, `121-cointosser`), turning
@@ -1875,15 +1961,17 @@ fn find_mapped_d3dscache_bucket() -> Option<String> {
 /// fast page-cache hits (`LARP_DXCACHE_READAHEAD=0` disables).
 pub(crate) fn spawn_d3dscache_readahead() {
     static SPAWNED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
-    if crate::host::on_wine() || !dxcache_readahead_enabled() {
+    if crate::host::on_wine() {
         return;
     }
     if SPAWNED.set(()).is_err() {
         return;
     }
+    let do_readahead = dxcache_readahead_enabled();
     let _ = std::thread::Builder::new()
         .name("larp-d3dscache-readahead".into())
-        .spawn(|| {
+        .spawn(move || {
+            use std::os::windows::fs::MetadataExt;
             let Some(local) = std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from) else {
                 return;
             };
@@ -1913,6 +2001,17 @@ pub(crate) fn spawn_d3dscache_readahead() {
                 );
                 return;
             };
+            // Initialize B4 per-key D3DSCache warmth tracking scoped to this
+            // executable's bucket + file creation timestamp.
+            if let Ok(meta) = std::fs::metadata(&path) {
+                crate::pipeline::opening::init_d3dscache_warm(
+                    bucket_hash_u64(&bucket),
+                    meta.creation_time(),
+                );
+            }
+            if !do_readahead {
+                return;
+            }
             let avail = crate::host::available_physical_ram().unwrap_or(0);
             let headroom = avail.saturating_sub(D3DSCACHE_READAHEAD_RESERVE_BYTES);
             let t0 = Instant::now();
@@ -2484,6 +2583,39 @@ mod tests {
         assert_eq!(read_through_with_headroom(&picked, 5 << 20).unwrap(), Some(payload.len() as u64));
         assert_eq!(read_through_with_headroom(&picked, 4 << 20).unwrap(), None);
         assert!(read_through_with_headroom(&base.join("missing.dxcache"), u64::MAX).is_err());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn forget_app_nvph_deletes_only_our_mapped_nvph_files() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!("larp-forget-nvph-{}-{unique}", std::process::id()));
+        let make = |rel: &str| {
+            let p = base.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, [9u8; 64]).unwrap();
+        };
+        let ours = [r"NVIDIA\DXCache\0002a91ab3aa6b95.nvph", r"NVIDIA\DXCache\7c2aa91a6a9d96db.nvph"];
+        let keep = [
+            r"NVIDIA\DXCache\deadbeef12345678.nvph",
+            r"NVIDIA\DXCache\settings.txt",
+            r"D3DSCache\5b2c7ac7e4c6900b\6F75_VEN_10DE.dxcache",
+        ];
+        for f in ours.iter().chain(&keep) {
+            make(f);
+        }
+        let mapped = vec![
+            r"\Device\HarddiskVolume3\Users\U\AppData\Local\NVIDIA\DXCache\0002a91ab3aa6b95.nvph".to_owned(),
+            r"\Device\HarddiskVolume3\Users\U\AppData\Local\NVIDIA\DXCache\7c2aa91a6a9d96db.nvph".to_owned(),
+            r"\Device\HarddiskVolume3\Users\U\AppData\Local\NVIDIA\DXCache\settings.txt".to_owned(),
+            r"\Device\HarddiskVolume3\Users\U\AppData\Local\D3DSCache\5b2c7ac7e4c6900b\6F75_VEN_10DE.dxcache".to_owned(),
+        ];
+        assert_eq!(forget_app_nvph_in(&base, &mapped), 128);
+        assert!(ours.iter().all(|f| !base.join(f).exists()));
+        assert!(keep.iter().all(|f| base.join(f).exists()));
         let _ = std::fs::remove_dir_all(&base);
     }
 }

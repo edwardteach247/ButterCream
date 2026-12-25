@@ -12,7 +12,11 @@ use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 
 const DIRECTORY: &str = "opening-compute-v1";
+const GFX_DIRECTORY: &str = "opening-graphics-v1";
 const SLOW_FILE: &str = "slow-compute-keys.txt";
+const SLOW_GFX_FILE: &str = "slow-graphics-keys.txt";
+const D3DSCACHE_WARM_FILE: &str = "d3dscache-warm.bin";
+const D3DSCACHE_WARM_MAGIC: &[u8; 8] = b"BCW3D1\0\0";
 const LAZY_COMPUTE_MAX_VRAM_BYTES: u64 = 4_608 << 20;
 
 fn parse_bg_compute(raw: Option<&str>) -> bool {
@@ -20,6 +24,40 @@ fn parse_bg_compute(raw: Option<&str>) -> bool {
         raw.map(str::trim).map(str::to_ascii_lowercase).as_deref(),
         Some("0" | "off" | "false" | "no")
     )
+}
+
+/// A1 (`LARP_WARM_BG_GFX`, default ON; `=0` disables): keeps only observed
+/// opening-scene + slow + cull + lasting graphics PSOs inside blocking `HOLD`
+/// and streams the remaining cached `used` graphics PSOs in background right
+/// after `finish_warm_hold()`.
+pub(super) fn bg_gfx_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_bg_compute(std::env::var("LARP_WARM_BG_GFX").ok().as_deref()))
+}
+
+/// Pure predicate deciding whether a cached `used` graphics PSO may skip
+/// blocking `HOLD` and warm asynchronously right after `finish_warm_hold()`.
+/// Only activates once `opening-graphics-v1` has recorded at least one opening
+/// session (`has_opening_set = true`), keeping cull/lasting/opening/slow and
+/// uncached PSOs inside `HOLD`.
+pub(super) fn should_defer_gfx_to_bg(
+    bg_enabled: bool,
+    has_opening_set: bool,
+    has_blob: bool,
+    is_keep_eager: bool,
+    is_cull_or_lasting: bool,
+    is_offline: bool,
+    is_fast_play: bool,
+    holding: bool,
+) -> bool {
+    bg_enabled
+        && has_opening_set
+        && has_blob
+        && !is_keep_eager
+        && !is_cull_or_lasting
+        && !is_offline
+        && !is_fast_play
+        && holding
 }
 
 /// Cycle 9 Lane 2 (`LARP_WARM_BG_COMPUTE`, default ON; `=0` restores
@@ -217,6 +255,61 @@ pub(super) fn record(keys: Vec<String>) {
 }
 
 static FRESH_SLOW: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static FRESH_SLOW_GFX: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn read_slow_from(dir: &Path, file: &str) -> HashSet<String> {
+    let Ok(slow) = fs::read_to_string(dir.join(file)) else {
+        return HashSet::new();
+    };
+    slow.lines()
+        .filter(|k| k.len() == 32 && k.bytes().all(|b| b.is_ascii_hexdigit()))
+        .map(str::to_owned)
+        .collect()
+}
+
+fn read_keep_eager_graphics(dir: &Path) -> HashSet<String> {
+    let mut keys = read(&dir.join(GFX_DIRECTORY));
+    if !keys.is_empty() {
+        keys.extend(read_slow_from(dir, SLOW_GFX_FILE));
+    }
+    keys
+}
+
+/// Returns the set of graphics keys that must stay blocking inside `HOLD` when
+/// `LARP_WARM_BG_GFX` is active (`None` until at least one opening session has
+/// been recorded into `opening-graphics-v1/`, or when disabled via `=0`).
+pub(super) fn bg_keep_eager_graphics() -> Option<&'static HashSet<String>> {
+    if !bg_gfx_enabled() {
+        return None;
+    }
+    static KEYS: OnceLock<HashSet<String>> = OnceLock::new();
+    let dir = super::blobs::dir()?;
+    let keys = KEYS.get_or_init(|| {
+        let keys = read_keep_eager_graphics(dir);
+        tracing::info!(
+            keep_eager_graphics = keys.len(),
+            active = !keys.is_empty(),
+            "startup: post-HOLD background graphics warming configured (LARP_WARM_BG_GFX=0 disables)"
+        );
+        keys
+    });
+    (!keys.is_empty()).then_some(keys)
+}
+
+pub(super) fn record_graphics(keys: Vec<String>) {
+    if !bg_gfx_enabled() || keys.is_empty() {
+        return;
+    }
+    let Some(dir) = super::blobs::dir() else { return };
+    if bg_keep_eager_graphics().is_some_and(|known| keys.iter().all(|k| known.contains(k))) {
+        return;
+    }
+    let graphics = keys.len();
+    match write(&dir.join(GFX_DIRECTORY), keys) {
+        Ok(()) => tracing::info!(graphics, "startup: saved graphics pipelines used in the opening scene"),
+        Err(error) => tracing::warn!(%error, "startup: could not save the opening scene's graphics pipelines"),
+    }
+}
 
 pub(super) fn note_slow(key: &str) {
     if previous().is_some_and(|known| !known.contains(key))
@@ -226,13 +319,22 @@ pub(super) fn note_slow(key: &str) {
     }
 }
 
-pub(super) fn slow_waiting() -> bool {
-    !FRESH_SLOW.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+pub(super) fn note_slow_graphics(key: &str) {
+    if bg_gfx_enabled()
+        && bg_keep_eager_graphics().is_none_or(|known| !known.contains(key))
+    {
+        FRESH_SLOW_GFX.lock().unwrap_or_else(|e| e.into_inner()).push(key.to_owned());
+    }
 }
 
-pub(super) fn save_slow() {
-    let Some(dir) = super::blobs::dir() else { return };
-    let mut keys = std::mem::take(&mut *FRESH_SLOW.lock().unwrap_or_else(|e| e.into_inner()));
+pub(super) fn slow_waiting() -> bool {
+    !FRESH_SLOW.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+        || !FRESH_SLOW_GFX.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+        || d3dscache_warm_dirty()
+}
+
+fn append_slow_keys(dir: &Path, file: &str, queue: &Mutex<Vec<String>>, label: &str) {
+    let mut keys = std::mem::take(&mut *queue.lock().unwrap_or_else(|e| e.into_inner()));
     if keys.is_empty() {
         return;
     }
@@ -242,11 +344,151 @@ pub(super) fn save_slow() {
     let result = fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(dir.join(SLOW_FILE))
-        .and_then(|mut file| file.write_all(batch.as_bytes()));
+        .open(dir.join(file))
+        .and_then(|mut f| f.write_all(batch.as_bytes()));
     if let Err(error) = result {
-        FRESH_SLOW.lock().unwrap_or_else(|e| e.into_inner()).extend(keys);
-        tracing::warn!(%error, "could not save slow compute pipeline keys");
+        queue.lock().unwrap_or_else(|e| e.into_inner()).extend(keys);
+        tracing::warn!(%error, "could not save {label} pipeline keys");
+    }
+}
+
+pub(super) fn save_slow() {
+    let Some(dir) = super::blobs::dir() else { return };
+    append_slow_keys(dir, SLOW_FILE, &FRESH_SLOW, "slow compute");
+    append_slow_keys(dir, SLOW_GFX_FILE, &FRESH_SLOW_GFX, "slow graphics");
+    save_d3dscache_warm();
+}
+
+// --- B4: Per-key D3DSCache warmth tracking (`d3dscache-warm.bin`) -------------
+
+fn parse_d3dscache_warm_track(raw: Option<&str>) -> bool {
+    !matches!(
+        raw.map(str::trim).map(str::to_ascii_lowercase).as_deref(),
+        Some("0" | "off" | "false" | "no")
+    )
+}
+
+pub(super) fn d3dscache_warm_track_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        parse_d3dscache_warm_track(std::env::var("LARP_D3DSCACHE_WARM_TRACK").ok().as_deref())
+    })
+}
+
+struct D3dCacheWarmState {
+    bucket_hash: u64,
+    file_made: u64,
+    loaded: bool,
+    dirty: bool,
+    keys: Option<crate::host::FastSet<[u8; 16]>>,
+}
+
+static D3DSCACHE_WARM: Mutex<D3dCacheWarmState> = Mutex::new(D3dCacheWarmState {
+    bucket_hash: 0,
+    file_made: 0,
+    loaded: false,
+    dirty: false,
+    keys: None,
+});
+
+fn d3dscache_warm_dirty() -> bool {
+    D3DSCACHE_WARM
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .dirty
+}
+
+fn encode_d3dscache_warm(bucket_hash: u64, file_made: u64, keys: &crate::host::FastSet<[u8; 16]>) -> Vec<u8> {
+    let mut sorted: Vec<[u8; 16]> = keys.iter().copied().collect();
+    sorted.sort_unstable();
+    let mut out = Vec::with_capacity(24 + sorted.len() * 16);
+    out.extend_from_slice(D3DSCACHE_WARM_MAGIC);
+    out.extend_from_slice(&bucket_hash.to_le_bytes());
+    out.extend_from_slice(&file_made.to_le_bytes());
+    for k in sorted {
+        out.extend_from_slice(&k);
+    }
+    out
+}
+
+fn decode_d3dscache_warm(bytes: &[u8], expected_bucket: u64, expected_made: u64) -> Option<crate::host::FastSet<[u8; 16]>> {
+    let rest = bytes.strip_prefix(D3DSCACHE_WARM_MAGIC)?;
+    let (b_raw, rest) = rest.split_first_chunk::<8>()?;
+    let (m_raw, rest) = rest.split_first_chunk::<8>()?;
+    let bucket = u64::from_le_bytes(*b_raw);
+    let made = u64::from_le_bytes(*m_raw);
+    if bucket != expected_bucket || made != expected_made || !rest.len().is_multiple_of(16) {
+        return None;
+    }
+    let mut set = crate::host::FastSet::with_capacity_and_hasher(rest.len() / 16, Default::default());
+    for chunk in rest.chunks_exact(16) {
+        let mut key = [0u8; 16];
+        key.copy_from_slice(chunk);
+        set.insert(key);
+    }
+    Some(set)
+}
+
+/// Loads `d3dscache-warm.bin` scoped to this executable's active Windows
+/// `D3DSCache` bucket `(bucket_hash, file_creation_time)` so stale entries
+/// auto-reset if the user clears `D3DSCache` or moves `larp.exe`.
+pub(crate) fn init_d3dscache_warm(bucket_hash: u64, file_made: u64) {
+    if !d3dscache_warm_track_enabled() || bucket_hash == 0 {
+        return;
+    }
+    let loaded_keys = super::blobs::entries_dir()
+        .and_then(|dir| fs::read(dir.join(D3DSCACHE_WARM_FILE)).ok())
+        .and_then(|bytes| decode_d3dscache_warm(&bytes, bucket_hash, file_made));
+    let mut state = D3DSCACHE_WARM.lock().unwrap_or_else(|e| e.into_inner());
+    state.bucket_hash = bucket_hash;
+    state.file_made = file_made;
+    state.loaded = true;
+    let restored = loaded_keys.as_ref().map_or(0, |s| s.len());
+    if let Some(prev) = loaded_keys {
+        state.keys.get_or_insert_with(crate::host::FastSet::default).extend(prev);
+    }
+    tracing::info!(
+        d3dscache_warm_keys = restored,
+        bucket_hash = format_args!("{bucket_hash:016x}"),
+        "D3DSCache per-key warmth index initialized (LARP_D3DSCACHE_WARM_TRACK=0 disables)"
+    );
+}
+
+pub(super) fn is_d3dscache_warm(key: &[u8; 16]) -> bool {
+    if !d3dscache_warm_track_enabled() {
+        return false;
+    }
+    let state = D3DSCACHE_WARM.lock().unwrap_or_else(|e| e.into_inner());
+    state.loaded && state.keys.as_ref().is_some_and(|s| s.contains(key))
+}
+
+pub(super) fn note_d3dscache_warm(key: [u8; 16]) {
+    if !d3dscache_warm_track_enabled() {
+        return;
+    }
+    let mut state = D3DSCACHE_WARM.lock().unwrap_or_else(|e| e.into_inner());
+    if state.keys.get_or_insert_with(crate::host::FastSet::default).insert(key) {
+        state.dirty = true;
+    }
+}
+
+pub(super) fn save_d3dscache_warm() {
+    if !d3dscache_warm_track_enabled() {
+        return;
+    }
+    let Some(dir) = super::blobs::entries_dir() else { return };
+    let payload = {
+        let mut state = D3DSCACHE_WARM.lock().unwrap_or_else(|e| e.into_inner());
+        if !state.dirty || !state.loaded || state.bucket_hash == 0 {
+            return;
+        }
+        state.dirty = false;
+        let Some(ref keys) = state.keys else { return };
+        encode_d3dscache_warm(state.bucket_hash, state.file_made, keys)
+    };
+    let tmp = dir.join(format!("{D3DSCACHE_WARM_FILE}.{}.tmp", std::process::id()));
+    if fs::write(&tmp, &payload).is_ok() {
+        let _ = fs::rename(&tmp, dir.join(D3DSCACHE_WARM_FILE));
     }
 }
 
@@ -358,5 +600,34 @@ mod tests {
         write(&dir.join(DIRECTORY), vec![open.clone()]).unwrap();
         assert_eq!(read_keep_eager(&dir), HashSet::from([slow, open]));
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn bg_gfx_policy_defers_only_cached_non_opening_non_cull_graphics_in_hold() {
+        assert!(should_defer_gfx_to_bg(true, true, true, false, false, false, false, true));
+        assert!(!should_defer_gfx_to_bg(false, true, true, false, false, false, false, true));
+        assert!(!should_defer_gfx_to_bg(true, false, true, false, false, false, false, true));
+        assert!(!should_defer_gfx_to_bg(true, true, false, false, false, false, false, true));
+        assert!(!should_defer_gfx_to_bg(true, true, true, true, false, false, false, true));
+        assert!(!should_defer_gfx_to_bg(true, true, true, false, true, false, false, true));
+        assert!(!should_defer_gfx_to_bg(true, true, true, false, false, true, false, true));
+        assert!(!should_defer_gfx_to_bg(true, true, true, false, false, false, true, true));
+        assert!(!should_defer_gfx_to_bg(true, true, true, false, false, false, false, false));
+    }
+
+    #[test]
+    fn d3dscache_warm_round_trips_and_rejects_mismatched_bucket() {
+        let mut set = crate::host::FastSet::default();
+        let k1 = [0x11u8; 16];
+        let k2 = [0x22u8; 16];
+        set.insert(k1);
+        set.insert(k2);
+        let bytes = encode_d3dscache_warm(0xCAFE_BABE, 123_456, &set);
+        let ok = decode_d3dscache_warm(&bytes, 0xCAFE_BABE, 123_456).unwrap();
+        assert_eq!(ok.len(), 2);
+        assert!(ok.contains(&k1) && ok.contains(&k2));
+        assert!(decode_d3dscache_warm(&bytes, 0xDEAD_BEEF, 123_456).is_none());
+        assert!(decode_d3dscache_warm(&bytes, 0xCAFE_BABE, 999_999).is_none());
+        assert!(decode_d3dscache_warm(&bytes[..bytes.len() - 3], 0xCAFE_BABE, 123_456).is_none());
     }
 }

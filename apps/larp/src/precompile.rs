@@ -717,6 +717,7 @@ pub(crate) fn run(opts: Options) -> Result<()> {
             }
         }
     }
+    let _ = larp_hle::precompile::forget_app_nvph();
     if opts.progress {
         println!("progress {total}/{total} done 100");
         let _ = std::io::stdout().flush();
@@ -835,6 +836,27 @@ const STAMP_RUNTIME_ONLY: &[&str] = &[
     "LARP_D3D_BG_IDLE",
     "LARP_D3D_BG_CORES",
     "LARP_DXCACHE_READAHEAD",
+    "LARP_WARM_BG_GFX",
+    "LARP_SAMPLER_PROBES",
+    "LARP_D3DSCACHE_WARM_TRACK",
+    "LARP_SETTINGS_PATH",
+    "LARP_STREAMLINE_PATH",
+    "LARP_SKODAR_PATH",
+    "LARP_PAD_FILE",
+    "LARP_ADAPTER",
+    "LARP_CRASH_DUMP",
+    "LARP_GPU_TIMING",
+    "LARP_HOST_NAME",
+    "LARP_DSTORAGE_STAGING_MB",
+    "LARP_DSTORAGE_WORKERS",
+    "LARP_RAM_BUDGET_MB",
+    "LARP_LOW_VRAM",
+    "LARP_UMA_MODE",
+    "LARP_FAST_PLAY_BASE",
+    "LARP_TLS_DIRECT",
+    "LARP_MAP_MOUSE",
+    "LARP_TRAINER",
+    "LARP_DLSS_NR",
     "LARP_ECOQOS",
     "LARP_CORES_BG",
     "LARP_BG_ECORES",

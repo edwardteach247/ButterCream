@@ -1306,6 +1306,9 @@ impl Pending {
                 "pipeline: made after refusals for want of memory"
             );
         }
+        if made.is_some() {
+            super::opening::note_d3dscache_warm(self.key_raw());
+        }
         let compute = made.is_some() && self.computes() && !self.lazy.load(Ordering::Relaxed);
         let retain_compute = compute && keep_compute(&self.key);
         let resident_keep = resident && !PRELOAD_CARD.is_stopped();
@@ -1815,6 +1818,86 @@ fn record_stream_reverse_index(p: &Pending) {
     }
 }
 
+/// Pre-warms cached-blob (`has_blob`) sibling PSOs referencing unseen draw
+/// shader hashes (`B2`, `FN2-GFX.4` Part 2) on background workers at `QUEUED`
+/// priority so newly streamed highway/district shader families warm before the
+/// camera pans onto their other permutations (zero cold compiles).
+fn prewarm_cached_siblings_for_hashes(hashes: &[u64]) -> usize {
+    if !stream_prewarm_enabled() || hashes.is_empty() || HOLD.load(Ordering::Acquire) {
+        return 0;
+    }
+    let Some(rev) = STREAM_REVERSE_INDEX.get() else {
+        return 0;
+    };
+    let candidate_keys = {
+        let mut guard = rev.write().unwrap_or_else(|e| e.into_inner());
+        guard.collect_candidates(
+            hashes,
+            MAX_STREAM_PREWARM_PER_HASH,
+            MAX_STREAM_PREWARM_PER_CALL,
+            |_| false,
+        )
+    };
+    if candidate_keys.is_empty() {
+        return 0;
+    }
+    let to_queue: Vec<Arc<Pending>> = {
+        let shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(map) = shared.as_ref() else {
+            return 0;
+        };
+        candidate_keys
+            .into_iter()
+            .filter_map(|key| {
+                let p = map.get(&key)?;
+                if p.made.get().is_some()
+                    || p.warmed.load(Ordering::Relaxed)
+                    || p.queue_state.load(Ordering::Relaxed) != NOT_QUEUED
+                    || p.shaders.is_empty()
+                    || super::skipped_shader(&p.shaders).is_some()
+                    || !has_blob(p)
+                {
+                    return None;
+                }
+                Some(Arc::clone(p))
+            })
+            .collect()
+    };
+    if to_queue.is_empty() {
+        return 0;
+    }
+    STREAM_PREWARM_CHUNKS.fetch_add(1, Ordering::Relaxed);
+    STREAM_PREWARM_HASHES.fetch_add(hashes.len() as u64, Ordering::Relaxed);
+    let (added, _, _) = start_priority_batch_counted(&to_queue, QUEUED);
+    if added > 0 {
+        STREAM_PREWARM_QUEUED.fetch_add(added, Ordering::Relaxed);
+    }
+    added as usize
+}
+
+fn maybe_prewarm_draw_shaders(p: &Pending) {
+    if p.computes() || HOLD.load(Ordering::Relaxed) || AT_PHASES.load(Ordering::Relaxed) || !stream_prewarm_enabled() {
+        return;
+    }
+    static SEEN_SHADERS: Mutex<Option<crate::host::FastSet<u64>>> = Mutex::new(None);
+    let mut unseen = Vec::with_capacity(p.shaders.len());
+    {
+        let mut guard = SEEN_SHADERS.lock().unwrap_or_else(|e| e.into_inner());
+        let set = guard.get_or_insert_with(crate::host::FastSet::default);
+        for s in &p.shaders {
+            if matches!(s.stage, "mesh" | "vertex" | "pixel")
+                && let Ok(h) = u64::from_str_radix(&s.hash, 16)
+                && set.insert(h)
+            {
+                unseen.push(h);
+            }
+        }
+    }
+    if !unseen.is_empty() {
+        let _ = prewarm_cached_siblings_for_hashes(&unseen);
+    }
+}
+
 /// Predictive stream-ahead PSO prewarm (`FN2-GFX.4`, default ON;
 /// `LARP_STREAM_PREWARM=0` disables): looks up un-warmed PSOs referencing
 /// `hashes` in the `created.rs` + live `SHARED` shader-to-PSO reverse index,
@@ -1915,6 +1998,7 @@ fn ready_slow(p: &Arc<Pending>) -> Option<&HostPipeline> {
     {
         super::drivercomp::promote(p.demand());
         warm::note_ask(p);
+        maybe_prewarm_draw_shaders(p);
         if !p.computes() && !p.lasting() && p.base.is_none() {
             ASKED_GRAPHICS.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::clone(p));
         }
@@ -2426,19 +2510,21 @@ fn worker_wait_limit(
 /// thread (`make_here`) rather than handing it off to a background worker:
 /// - Never if a prior in-world wait on `p` already timed out (`slow`).
 /// - Always during `startup`, for `culls` chains, when `cold_dxcache` is false,
-///   or when `p` already has a cached on-disk blob (`cached_blob`: loads from
-///   `ID3D12PipelineLibrary1`/`blobs.pack` without triggering `.nvph` map).
-/// - Defers only genuinely uncached in-world non-cull compiles while NVIDIA's
-///   `.nvph` is still cold (`cold_dxcache && !cached_blob`), keeping the 4–12 s
-///   initial `.nvph` map off foreground encode/render threads (`V5-A4`).
+///   or when `p` is BOTH cached on disk AND known warm in this executable's
+///   Windows `D3DSCache` (`known_warm_d3ds`: guaranteed fast load without
+///   triggering NVIDIA's lazy 1.8–12 s `.nvph` map on a foreground draw thread,
+///   `B1` / `B4`).
+/// - Defers uncached or non-`D3DSCache`-warm in-world non-cull PSOs while
+///   NVIDIA's `.nvph` is still cold (`cold_dxcache && !known_warm_d3ds`),
+///   keeping the initial `.nvph` map strictly off foreground draw threads.
 fn can_claim_for_sync_wait(
     startup: bool,
     cold_dxcache: bool,
-    cached_blob: bool,
+    known_warm_d3ds: bool,
     culls: bool,
     slow: bool,
 ) -> bool {
-    !slow && (startup || !cold_dxcache || cached_blob || culls)
+    !slow && (startup || !cold_dxcache || known_warm_d3ds || culls)
 }
 
 /// Records an expired in-world `wait_for` timeout on `p`: sets `slow` (returns
@@ -2846,12 +2932,13 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         let startup = HOLD.load(Ordering::Acquire) || AT_PHASES.load(Ordering::Acquire);
         let cold_dxcache = !startup && crate::drivercache::cold_dxcache();
         let cached_blob = cold_dxcache && has_blob(p);
-        let is_cold_gfx = cold_dxcache && !cached_blob && !p.lasting() && !p.culls();
-        let mut limit = worker_wait_limit(p, startup, cold_dxcache, cached_blob, urgent_fix);
+        let known_warm_d3ds = cached_blob && super::opening::is_d3dscache_warm(&p.key_raw());
+        let is_cold_gfx = cold_dxcache && !known_warm_d3ds && !p.lasting() && !p.culls();
+        let mut limit = worker_wait_limit(p, startup, cold_dxcache, known_warm_d3ds, urgent_fix);
         let can_claim = can_claim_for_sync_wait(
             startup,
             cold_dxcache,
-            cached_blob,
+            known_warm_d3ds,
             p.culls(),
             p.slow.load(Ordering::Relaxed),
         );
@@ -2968,6 +3055,9 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
     }
     if p.computes() && waited >= Duration::from_millis(5) && p.made.get().is_some_and(Option::is_some) {
         super::opening::note_slow(p.key());
+    } else if !p.computes() && waited >= Duration::from_millis(50) && p.made.get().is_some_and(Option::is_some) {
+        super::opening::note_slow_graphics(p.key());
+        super::created::note_used(p.key());
     }
     if waited >= Duration::from_millis(50) {
         let kind = if p.computes() {
@@ -4105,19 +4195,25 @@ pub fn on_warm_hold_ended(f: fn()) {
 }
 
 fn preload_cache_requested(value: Option<&str>, wine: bool) -> bool {
-    !wine && value.map(str::trim) == Some("1")
+    if wine {
+        return false;
+    }
+    !matches!(
+        value.map(str::trim).map(str::to_ascii_lowercase).as_deref(),
+        Some("0" | "off" | "false" | "no")
+    )
 }
 
 fn preload_cache_begin() {
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::core::Interface;
-    let Ok(value) = std::env::var("LARP_PRELOAD_D3D_CACHE_OFF") else { return };
-    if !preload_cache_requested(Some(&value), crate::host::on_wine()) {
+    let value = std::env::var("LARP_PRELOAD_D3D_CACHE_OFF").ok();
+    if !preload_cache_requested(value.as_deref(), crate::host::on_wine()) {
         return;
     }
     let Some(h) = crate::host::host() else { return };
     let Ok(device) = h.device.cast::<ID3D12Device9>() else {
-        tracing::warn!("pipeline cache control unavailable: ID3D12Device9 missing");
+        tracing::debug!("pipeline cache control unavailable: ID3D12Device9 missing");
         return;
     };
     let mut slot = PRELOAD_CACHE.lock().unwrap_or_else(|e| e.into_inner());
@@ -4127,7 +4223,7 @@ fn preload_cache_begin() {
     // SAFETY: live device, documented implicit cache kind and disable flag.
     // Disable ONLY `IMPLICIT_DRIVER_MANAGED` (`NVIDIA\DXCache`, which bloats RAM
     // and stalls on cold map) — NEVER `IMPLICIT_D3D_CACHE_FOR_DRIVER` (Windows
-    // `D3DSCache`, which holds the final GPU ISA; `FN2-P0.6` / `121-cointosser`).
+    // `D3DSCache`, which holds the final GPU ISA; `FN2-P0.6` / `A3` / `121-cointosser`).
     match unsafe {
         device.ShaderCacheControl(
             D3D12_SHADER_CACHE_KIND_FLAG_IMPLICIT_DRIVER_MANAGED,
@@ -4136,9 +4232,9 @@ fn preload_cache_begin() {
     } {
         Ok(()) => {
             *slot = Some(device);
-            tracing::info!("implicit driver-managed shader cache disabled during pipeline warmup (LARP_PRELOAD_D3D_CACHE_OFF=1, keeping Windows D3DSCache enabled)");
+            tracing::info!("implicit driver-managed shader cache disabled during pipeline warmup (LARP_PRELOAD_D3D_CACHE_OFF=0 restores, keeping Windows D3DSCache enabled)");
         }
-        Err(e) => tracing::warn!(error = %e, "implicit driver-managed shader cache unchanged"),
+        Err(e) => tracing::debug!(error = %e, "implicit driver-managed shader cache unchanged (Developer Mode off or unsupported)"),
     }
 }
 
@@ -4168,6 +4264,7 @@ static HOLD_HOST_NS: AtomicU64 = AtomicU64::new(0);
 static SIBLINGS_DEFERRED: AtomicU64 = AtomicU64::new(0);
 static BG_COMPUTE_QUEUED: AtomicU64 = AtomicU64::new(0);
 static BG_COMPUTE_VAULT_FALLBACK: AtomicBool = AtomicBool::new(false);
+static BG_GFX_QUEUED: AtomicU64 = AtomicU64::new(0);
 
 fn select_bg_compute_defers(
     bg_enabled: bool,
@@ -4241,12 +4338,110 @@ impl BgComputeState {
 }
 
 static BG_COMPUTE: Mutex<BgComputeState> = Mutex::new(BgComputeState::new());
+static BG_GFX: Mutex<BgComputeState> = Mutex::new(BgComputeState::new());
 
 fn bg_compute_pending_handoff() -> bool {
     BG_COMPUTE
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .has_unstarted_or_queuing()
+        || BG_GFX
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .has_unstarted_or_queuing()
+}
+
+fn defer_gfx_to_bg(p: &Arc<Pending>) -> bool {
+    let mut state = BG_GFX.lock().unwrap_or_else(|e| e.into_inner());
+    if state.started {
+        return false;
+    }
+    if !p.deferred.swap(true, Ordering::Relaxed) {
+        state.pending.push(Arc::clone(p));
+        BG_GFX_QUEUED.fetch_add(1, Ordering::Relaxed);
+    }
+    true
+}
+
+fn start_bg_gfx_warm() {
+    if !super::opening::bg_gfx_enabled()
+        || warm::mode() == warm::WarmMode::Off
+        || OFFLINE_PRECOMPILE.load(Ordering::Relaxed)
+    {
+        return;
+    }
+    let _ = std::thread::Builder::new().name("larp-bg-gfx-warm".into()).spawn(|| {
+        struct HandoffGuard;
+        impl Drop for HandoffGuard {
+            fn drop(&mut self) {
+                BG_GFX.lock().unwrap_or_else(|e| e.into_inner()).finish_handoff();
+            }
+        }
+        let wait_start = Instant::now();
+        while !LISTED_QUEUED.load(Ordering::Acquire) && wait_start.elapsed() < Duration::from_secs(30) {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let pending = BG_GFX.lock().unwrap_or_else(|e| e.into_inner()).begin_handoff();
+        let handoff = HandoffGuard;
+        if pending.is_empty()
+            || PRELOAD_CARD.is_stopped()
+            || crate::commit_pressure::play_warm_stopped()
+        {
+            drop(handoff);
+            maybe_evict_disk_backed();
+            return;
+        }
+        let mut batch: Vec<Arc<Pending>> = Vec::with_capacity(pending.len());
+        for p in pending {
+            p.deferred.store(false, Ordering::Relaxed);
+            if p.made.get().is_some()
+                || p.queue_state.load(Ordering::Relaxed) != NOT_QUEUED
+                || p.warmed.load(Ordering::Relaxed)
+                || p.shaders.is_empty()
+                || is_bad_key(p.key())
+                || crashed::is_listed(p.key())
+                || super::skipped_shader(&p.shaders).is_some()
+            {
+                continue;
+            }
+            batch.push(p);
+        }
+        if batch.is_empty() {
+            drop(handoff);
+            maybe_evict_disk_backed();
+            return;
+        }
+        sort_batch_by_lib_shard(&mut batch);
+        let began = Instant::now();
+        let (added, blob_ms, push_ms) = start_priority_batch_counted(&batch, QUEUED);
+        drop(handoff);
+        if added == 0 {
+            maybe_evict_disk_backed();
+        }
+        tracing::info!(
+            queued = added,
+            candidates = batch.len(),
+            waiting = WAITING.load(Ordering::Relaxed),
+            blob_ms,
+            push_ms,
+            ms = began.elapsed().as_millis() as u64,
+            "pipelines: post-HOLD background cached graphics warming queued (LARP_WARM_BG_GFX=0 disables)"
+        );
+    });
+}
+
+/// Groups a warm batch by `LibShardVault` sealed shard ID (`A3`) so parallel
+/// startup workers load consecutive PSOs from the same mapped shard instead of
+/// contending across 165+ shards in random order.
+fn sort_batch_by_lib_shard(batch: &mut [Arc<Pending>]) {
+    if batch.len() < 2 {
+        return;
+    }
+    batch.sort_by_cached_key(|p| {
+        super::manifest::expected(p.key(), p.entry_scope())
+            .and_then(|name| super::blobs::shard_id_for_blob(&name))
+            .unwrap_or(u32::MAX)
+    });
 }
 
 fn should_evict_disk_backed_on_drain(
@@ -4350,6 +4545,7 @@ fn finish_warm_hold() {
             siblings_deferred = SIBLINGS_DEFERRED.load(Ordering::Relaxed),
             bg_compute_queued = BG_COMPUTE_QUEUED.load(Ordering::Relaxed),
             bg_compute_vault_fallback = BG_COMPUTE_VAULT_FALLBACK.load(Ordering::Relaxed),
+            bg_gfx_queued = BG_GFX_QUEUED.load(Ordering::Relaxed),
             shards_premapped,
             load_slot_calls,
             load_slot_ms,
@@ -4374,6 +4570,7 @@ fn finish_warm_hold() {
         }
         super::drivercomp::start();
         start_bg_compute_warm();
+        start_bg_gfx_warm();
         start_post_warm_prebind();
         // Warm-map NVIDIA DXCache asynchronously right after warm hold so the
         // first uncached in-world PSO never triggers a lazy 4-12 s driver map freeze.
@@ -4709,6 +4906,7 @@ fn listed() {
         let pending_t0 = Instant::now();
         let mut sibling_candidates: Vec<([u8; 16], Arc<Pending>)> = Vec::new();
         let mut bg_compute_candidates: Vec<Arc<Pending>> = Vec::new();
+        let mut bg_gfx_candidates: Vec<Arc<Pending>> = Vec::new();
         let mut base_batch: Vec<Arc<Pending>> = Vec::new();
         let mut queued_batch: Vec<Arc<Pending>> = Vec::new();
         let mut kept_resident_total = used_exact.len();
@@ -4719,6 +4917,9 @@ fn listed() {
         let opening = (!offline).then(super::opening::previous).flatten();
         let bg_keep = (!offline && !super::opening::enabled())
             .then(super::opening::bg_keep_eager)
+            .flatten();
+        let bg_keep_gfx = (!offline && !fp.enabled)
+            .then(super::opening::bg_keep_eager_graphics)
             .flatten();
         let [mut queued, mut variants, mut without_shader] = [0u64; 3];
         let prepare_for_batch = |p: &Arc<Pending>, base: &mut Vec<Arc<Pending>>, bulk: &mut Vec<Arc<Pending>>| -> bool {
@@ -4782,6 +4983,15 @@ fn listed() {
                 && super::skipped_shader(&p.shaders).is_none()
             {
                 bg_compute_candidates.push(Arc::clone(&p));
+            } else if is_graphics
+                && bg_keep_gfx.is_some_and(|keep_eager| !keep_eager.contains(p.key()))
+                && !p.culls()
+                && !p.lasting()
+                && !p.warmed.load(Ordering::Relaxed)
+                && !p.shaders.is_empty()
+                && super::skipped_shader(&p.shaders).is_none()
+            {
+                bg_gfx_candidates.push(Arc::clone(&p));
             } else if prepare_for_batch(&p, &mut base_batch, &mut queued_batch) {
                 queued += 1;
             }
@@ -4830,6 +5040,29 @@ fn listed() {
                 }
             }
         }
+        let mut bg_gfx_deferred = 0usize;
+        if !bg_gfx_candidates.is_empty() {
+            let cached_flags = has_blob_batch(&bg_gfx_candidates, None);
+            let bg_on = super::opening::bg_gfx_enabled();
+            let holding = HOLD.load(Ordering::Relaxed);
+            for (p, has_b) in bg_gfx_candidates.into_iter().zip(cached_flags) {
+                let defer = super::opening::should_defer_gfx_to_bg(
+                    bg_on,
+                    bg_keep_gfx.is_some(),
+                    has_b,
+                    false,
+                    p.culls() || p.lasting(),
+                    offline,
+                    fp.enabled,
+                    holding,
+                );
+                if defer && defer_gfx_to_bg(&p) {
+                    bg_gfx_deferred += 1;
+                } else if prepare_for_batch(&p, &mut base_batch, &mut queued_batch) {
+                    queued += 1;
+                }
+            }
+        }
         SIBLINGS_DEFERRED.fetch_add(siblings_deferred as u64, Ordering::Relaxed);
         let sib_t0 = Instant::now();
         if promote_siblings && !used_shader_sets.is_empty() {
@@ -4866,6 +5099,47 @@ fn listed() {
             }
         }
         let queue_t0 = Instant::now();
+        // A2: Pre-warm disk-cached DXIL of the compact HOLD opening shader set
+        // in parallel so workers do not contend on per-shader OnceLocks.
+        if !offline && HOLD.load(Ordering::Relaxed) && has_cache {
+            let mut seen_ptrs: crate::host::FastSet<usize> = crate::host::FastSet::default();
+            let mut hold_shaders: Vec<(Arc<Shader>, bool)> = Vec::new();
+            for p in base_batch.iter().chain(queued_batch.iter()) {
+                let is_quad = p.base.is_some();
+                for s in &p.shaders {
+                    let key_ptr = (Arc::as_ptr(s) as usize) ^ usize::from(is_quad && s.stage == "pixel");
+                    if seen_ptrs.insert(key_ptr) {
+                        hold_shaders.push((Arc::clone(s), is_quad && s.stage == "pixel"));
+                    }
+                }
+            }
+            if hold_shaders.len() >= 16 {
+                let next = AtomicUsize::new(0);
+                let n_threads = std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(4)
+                    .clamp(2, 8);
+                std::thread::scope(|scope| {
+                    for _ in 0..n_threads {
+                        scope.spawn(|| {
+                            while let Some((s, quad_px)) = hold_shaders.get(next.fetch_add(1, Ordering::Relaxed)) {
+                                if *quad_px {
+                                    let _ = s.quad_translated();
+                                } else {
+                                    let _ = s.translated();
+                                }
+                            }
+                        });
+                    }
+                });
+            }
+        }
+        // A3: Sort queued warm PSOs by LibShardVault shard ID to maximize
+        // sequential shard locality and cut worker lock contention.
+        if warm_replay_opt_enabled() && has_cache {
+            sort_batch_by_lib_shard(&mut base_batch);
+            sort_batch_by_lib_shard(&mut queued_batch);
+        }
         let (mut blob_ms, mut push_ms) = (0u64, 0u64);
         if !base_batch.is_empty() {
             let (bm, pm) = start_priority_batch(&base_batch, BASE);
@@ -4878,6 +5152,7 @@ fn listed() {
             push_ms += pm;
         }
         let queue_ms = queue_t0.elapsed().as_millis() as u64;
+        let _ = bg_gfx_deferred;
         let decode_queue_ms = resolve_ms + pending_ms + queue_ms;
         let (unique_states, intern_calls) = GraphicsState::intern_stats();
         tracing::info!(
@@ -6217,18 +6492,27 @@ fn progress() {
                 && crate::hitch::world_frames_drawn() >= 600
                 && !OPENING_RECORDED.swap(true, Ordering::Relaxed)
             {
-                let keys: Vec<String> = SHARED
+                let (compute_keys, gfx_keys): (Vec<String>, Vec<String>) = SHARED
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .as_ref()
                     .map(|m| {
-                        m.values()
-                            .filter(|p| p.computes() && p.asked.load(Ordering::Relaxed) != u64::MAX)
-                            .map(|p| p.key().to_owned())
-                            .collect()
+                        let mut c = Vec::new();
+                        let mut g = Vec::new();
+                        for p in m.values() {
+                            if p.asked.load(Ordering::Relaxed) != u64::MAX {
+                                if p.computes() {
+                                    c.push(p.key().to_owned());
+                                } else {
+                                    g.push(p.key().to_owned());
+                                }
+                            }
+                        }
+                        (c, g)
                     })
                     .unwrap_or_default();
-                super::opening::record(keys);
+                super::opening::record(compute_keys);
+                super::opening::record_graphics(gfx_keys);
             }
             let at_phases = AT_PHASES.load(Ordering::Relaxed);
             let now_us = crate::host::now_us();
@@ -9703,11 +9987,14 @@ mod tests {
     }
 
     #[test]
-    fn preload_cache_is_opt_in_and_native_only() {
-        for value in [None, Some(""), Some("0"), Some("true")] {
+    fn preload_cache_is_default_on_native_and_disabled_on_wine_or_zero() {
+        for value in [None, Some(""), Some("1"), Some("true")] {
+            assert!(preload_cache_requested(value, false));
+        }
+        for value in [Some("0"), Some("off"), Some("false"), Some("no")] {
             assert!(!preload_cache_requested(value, false));
         }
-        assert!(preload_cache_requested(Some("1"), false));
+        assert!(!preload_cache_requested(None, true));
         assert!(!preload_cache_requested(Some("1"), true));
     }
 
