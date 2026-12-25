@@ -231,7 +231,7 @@ pub(crate) fn record_cross_list_barrier() {
     STATS_CROSS_LIST_BARRIERS.fetch_add(1, Ordering::Relaxed);
 }
 
-fn parse_cross_list_barrier_flag(raw: Option<&str>, is_amd: bool) -> bool {
+fn parse_cross_list_barrier_flag(raw: Option<&str>, _is_amd: bool) -> bool {
     match raw.map(str::trim) {
         Some(v)
             if v == "1"
@@ -249,12 +249,17 @@ fn parse_cross_list_barrier_flag(raw: Option<&str>, is_amd: bool) -> bool {
         {
             false
         }
-        _ => is_amd,
+        // Coalescing two write-bearing logical lists into one physical D3D12
+        // command list removes the implicit inter-ExecuteCommandLists pipeline
+        // flush; both AMD RDNA2 (1-frame diagonal shadow stripe) and NVIDIA
+        // Blackwell (`pc-5060ti` 0x887A0006 TDR at sub ~19.8k -> 0 TDRs / 75.4
+        // FPS PASS with `=1`) require the Enhanced Global Barrier by default.
+        _ => true,
     }
 }
 
 /// Controls Enhanced Global Barrier insertion between coalesced logical lists
-/// that wrote GPU memory (`LARP_POD_CROSS_LIST_BARRIER=auto|0|1`; `auto` = ON on AMD).
+/// that wrote GPU memory (`LARP_POD_CROSS_LIST_BARRIER=auto|0|1`; `auto` = ON on all vendors).
 #[inline(always)]
 pub(crate) fn cross_list_barrier_enabled() -> bool {
     match CROSS_LIST_BARRIER_CACHE.load(Ordering::Relaxed) {
@@ -6933,13 +6938,14 @@ mod tests {
     #[test]
     fn cross_list_barrier_and_depth_bias_reset_on_coalesced_streams() {
         assert!(parse_cross_list_barrier_flag(None, true));
-        assert!(!parse_cross_list_barrier_flag(None, false));
+        assert!(parse_cross_list_barrier_flag(None, false));
         assert!(parse_cross_list_barrier_flag(Some("auto"), true));
-        assert!(!parse_cross_list_barrier_flag(Some("auto"), false));
+        assert!(parse_cross_list_barrier_flag(Some("auto"), false));
         assert!(parse_cross_list_barrier_flag(Some("1"), false));
         assert!(parse_cross_list_barrier_flag(Some("on"), false));
         assert!(parse_cross_list_barrier_flag(Some("TRUE"), false));
         assert!(!parse_cross_list_barrier_flag(Some("0"), true));
+        assert!(!parse_cross_list_barrier_flag(Some("0"), false));
         assert!(!parse_cross_list_barrier_flag(Some("off"), true));
         assert!(!parse_cross_list_barrier_flag(Some("false"), true));
 
