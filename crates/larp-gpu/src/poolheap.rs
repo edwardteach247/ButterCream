@@ -3656,11 +3656,45 @@ pub(crate) mod shared_depth {
         }
     }
 
+    fn decide_enabled(env: Option<bool>, share_pool: bool, ultra_low_vram: bool) -> bool {
+        match env {
+            Some(v) => v,
+            None => share_pool || ultra_low_vram,
+        }
+    }
+
     fn enabled() -> bool {
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| {
-            !matches!(std::env::var("LARP_SHARE_DEPTH_ALIAS").ok().as_deref(), Some("0" | "false" | "off"))
-        }) && crate::cardmem::share_pool()
+        static ENV: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+        static LOGGED: std::sync::Once = std::sync::Once::new();
+        let env = *ENV.get_or_init(|| match std::env::var("LARP_SHARE_DEPTH_ALIAS").ok().as_deref().map(str::trim) {
+            Some(v) if v.eq_ignore_ascii_case("1") || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes") => Some(true),
+            Some(v) if v.eq_ignore_ascii_case("0") || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("no") => Some(false),
+            _ => None,
+        });
+        let share_pool = crate::cardmem::share_pool();
+        let ultra_low_vram = crate::cardmem::cached_figures()
+            .or_else(crate::cardmem::figures)
+            .is_some_and(|f| crate::texheap::is_ultra_low_vram_budget(f.budget));
+        let on = decide_enabled(env, share_pool, ultra_low_vram);
+        LOGGED.call_once(|| {
+            tracing::info!(
+                on,
+                share_pool,
+                ultra_low_vram,
+                "shared-address depth alias: gate resolved (LARP_SHARE_DEPTH_ALIAS=0 disables)"
+            );
+        });
+        on
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn depth_alias_gate_decouples_ultra_low_vram_and_honors_env() {
+        assert!(!decide_enabled(Some(false), true, true));
+        assert!(decide_enabled(Some(true), false, false));
+        assert!(decide_enabled(None, true, false));
+        assert!(decide_enabled(None, false, true));
+        assert!(!decide_enabled(None, false, false));
     }
 
     /// Registers a non-poolheap single-plane depth+UAV texture object created at
