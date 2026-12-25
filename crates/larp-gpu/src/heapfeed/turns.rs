@@ -35,6 +35,9 @@ const STAGE0_LOG_EVERY: u64 = 300;
 
 /// `(base_addr, bottom_used_bytes)` snapshot of FH1–FH3.
 pub(crate) type Heaps = [(usize, usize); HEAP_COUNT];
+/// `(start_addr, end_addr)` spans copied by a single [`Turns::job_with_spans`]
+/// drain (FH1–FH3 + `LASTING`; `(0, 0)` for empty entries).
+pub(crate) type CopiedSpans = [(usize, usize); HEAP_COUNT + 1];
 
 /// Retail-image RVA layout passed from `larp_game::hooks::FrameTurns`.
 #[derive(Clone, Copy, Debug)]
@@ -70,6 +73,12 @@ impl FrameSnapshot {
 /// publishing monotonic completed frame counts.
 pub(crate) trait CardSink {
     fn copy_whole(&self, at: usize, bytes: usize);
+    fn copy_whole_fh(&self, at: usize, bytes: usize) {
+        self.copy_whole(at, bytes);
+    }
+    fn copy_whole_lasting(&self, at: usize, bytes: usize) {
+        self.copy_whole(at, bytes);
+    }
     fn count_completed(&self, count: u64);
 }
 
@@ -229,19 +238,68 @@ impl Turns {
         total
     }
 
+    /// Claims an `Event::Flip` range `[from, to)` for an un-taken snapshot so
+    /// `heapfeed::written()` skips copying bytes that `Turns::job()` /
+    /// `Turns::turned()` will bulk-copy via `whole_copy`. Grows the matching
+    /// snapshot's cursor to at least `to - base` under the `frames` lock so
+    /// there is zero race with a concurrent `job()` drain. Returns `false` if
+    /// `[from, to)` is outside FH1–FH3 or no un-taken snapshot still owns it
+    /// (e.g. post-`FRAME_DONE` tail, `Material`, or `Transient*`).
+    ///
+    /// # Safety
+    /// `self.layout` describes the mapped title image.
+    pub(crate) unsafe fn claim_flip_range(&self, from: usize, to: usize) -> bool {
+        if from >= to {
+            return false;
+        }
+        // SAFETY: caller contract.
+        let now = unsafe { self.read_now() };
+        let mut hit = None;
+        for (i, &(base, cur)) in now.iter().enumerate() {
+            if base != 0 && from >= base && to <= base.saturating_add(cur) {
+                hit = Some((i, base, to - base));
+                break;
+            }
+        }
+        let Some((i, base, need)) = hit else {
+            return false;
+        };
+        let mut frames = self.lock();
+        for f in frames.iter_mut().rev() {
+            if !f.taken && !f.over && f.heaps[i].0 == base {
+                f.heaps[i].1 = f.heaps[i].1.max(need);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Called in `+0x267_8250` (`frame_done`): drains the oldest un-taken frame
+    /// snapshot plus the lasting world data pool (`+0x77A_E390`), returning the
+    /// exact `(start, end)` spans copied so the caller can skip redundant
+    /// `Event::WriteBack` calls made by `orig()` on the same thread.
+    ///
+    /// # Safety
+    /// `self.layout` describes the mapped title image.
+    pub(crate) unsafe fn job_with_spans(&self, sink: &impl CardSink) -> Option<CopiedSpans> {
+        // SAFETY: caller contract.
+        unsafe { self.drain_specific(sink, None) }
+    }
+
     /// Called in `+0x267_8250` (`frame_done`): drains the oldest un-taken frame
     /// snapshot plus the lasting world data pool (`+0x77A_E390`).
     ///
     /// # Safety
     /// `self.layout` describes the mapped title image.
+    #[cfg(test)]
     pub(crate) unsafe fn job(&self, sink: &impl CardSink) -> bool {
         // SAFETY: caller contract.
-        unsafe { self.drain_specific(sink, None) }
+        unsafe { self.drain_specific(sink, None).is_some() }
     }
 
     /// # Safety
     /// `self.layout` describes the mapped title image.
-    unsafe fn drain_specific(&self, sink: &impl CardSink, target_count: Option<u64>) -> bool {
+    unsafe fn drain_specific(&self, sink: &impl CardSink, target_count: Option<u64>) -> Option<CopiedSpans> {
         // SAFETY: caller contract; `[base, len]` at `lasting_rva` is initialized once.
         let (now, lasting) = unsafe {
             let now = self.read_now();
@@ -254,18 +312,22 @@ impl Turns {
                 Some(want) => frames.iter_mut().find(|f| f.count == want && !f.taken),
                 None => frames.iter_mut().find(|f| !f.taken),
             };
-            let Some(frame) = frame else {
-                return false;
-            };
+            let frame = frame?;
             frame.taken = true;
             frame.grow_same_base(&now);
             (frame.count, frame.heaps, frame.since)
         };
         let began = Instant::now();
-        for (at, bytes) in heaps.into_iter().chain([(lasting[0], lasting[1])]) {
+        let mut copied = [(0usize, 0usize); HEAP_COUNT + 1];
+        for (idx, (at, bytes)) in heaps.into_iter().enumerate() {
             if at != 0 && bytes != 0 {
-                sink.copy_whole(at, bytes);
+                sink.copy_whole_fh(at, bytes);
+                copied[idx] = (at, at.saturating_add(bytes));
             }
+        }
+        if lasting[0] != 0 && lasting[1] != 0 {
+            sink.copy_whole_lasting(lasting[0], lasting[1]);
+            copied[HEAP_COUNT] = (lasting[0], lasting[0].saturating_add(lasting[1]));
         }
         self.went.fetch_add(1, Relaxed);
         self.before_ns.fetch_add(began.saturating_duration_since(since).as_nanos() as u64, Relaxed);
@@ -288,7 +350,7 @@ impl Turns {
         }
         drop(frames);
         self.ended.notify_all();
-        true
+        Some(copied)
     }
 
     /// Called right before `+0x267_84B0` (`frameheap_flip`) rotates bases.
@@ -602,6 +664,36 @@ mod tests {
             );
             assert_eq!(e.turns.stalled.load(Relaxed), 1);
             assert!(e.turns.held.load(Relaxed) >= 1);
+        }
+    }
+
+    #[test]
+    fn claim_flip_range_skips_only_untaken_fh_ranges_and_grows_snapshot() {
+        let mut e = FakeEngine::new();
+        let seen = Seen::default();
+        // SAFETY: `FakeEngine::mem` stays alive for the test.
+        unsafe {
+            e.fill(16);
+            assert_eq!(e.turns.counts(), 1);
+            // Heap grows before `Event::Flip` arrives.
+            e.fill(128);
+            let fh1 = FakeEngine::heap_addr(0, 0);
+            let fh2 = FakeEngine::heap_addr(1, 0);
+            // FH1 range inside active snapshot is claimed and grows snapshot cursor to 128.
+            assert!(e.turns.claim_flip_range(fh1 + 16, fh1 + 128));
+            // Non-FH / LASTING / out-of-range spans must NOT be skipped.
+            assert!(!e.turns.claim_flip_range(LASTING.0, LASTING.0 + LASTING.1));
+            assert!(!e.turns.claim_flip_range(0x5000_0000, 0x5000_0100));
+            assert!(!e.turns.claim_flip_range(fh1, fh1 + 200));
+
+            let spans = e.turns.job_with_spans(&seen).expect("snapshot drained");
+            assert_eq!(spans[0], (fh1, fh1 + 128));
+            assert_eq!(spans[3], (LASTING.0, LASTING.0 + LASTING.1));
+            assert_eq!(seen.take_copied()[0], (fh1, 128));
+
+            // Once taken/drained, a post-FRAME_DONE Flip tail must NOT be skipped.
+            e.fill(256);
+            assert!(!e.turns.claim_flip_range(fh2 + 128, fh2 + 256));
         }
     }
 }

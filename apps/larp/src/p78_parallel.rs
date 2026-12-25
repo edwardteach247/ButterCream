@@ -2220,6 +2220,11 @@ pub fn install(blake3_hex: &str, base: usize) -> bool {
     }
     unsafe {
         larp_rt_soa_set_snapshot_tap(Some(p78_upstream_snapshot_tap));
+        // Only hook the default-ON `emit_tlas_instances_p78_retained_soa` delta tap when
+        // `LARP_P78_UPSTREAM_BYPASS=1` so default Release pays a single zero check.
+        if upstream_bypass_enabled() {
+            larp_rt_soa_set_delta_tap(Some(p78_upstream_delta_tap));
+        }
     }
     install_build_b_recomp_and_prof(blake3_hex, base);
     if !enabled() {
@@ -2395,6 +2400,11 @@ extern "system" fn p78_hook_3261fd0_entry(bucket: usize) -> u64 {
     } else {
         UpstreamBypassCursors::default()
     };
+    let pre_side = if bypass_on {
+        unsafe { read_side_cursors(base, bucket) }
+    } else {
+        UpstreamSideCursors::default()
+    };
 
     let (n0, n1) = unsafe {
         (
@@ -2428,15 +2438,25 @@ extern "system" fn p78_hook_3261fd0_entry(bucket: usize) -> u64 {
     };
 
     let mut verify_expected: Option<UpstreamBypassEntry> = None;
-    if let Some((key, snap_count, last_mut_count)) = bypass_key {
-        let decision = UPSTREAM_BYPASS_CACHE.with_borrow(|c| {
-            c.evaluate(key, snap_count, last_mut_count, verify_on)
+    let mut miss_counted = false;
+    if bypass_on && bypass_key.is_none() {
+        record_bypass_miss(bidx, BypassMissReason::NoFrustum);
+        miss_counted = true;
+    } else if let Some((key, snap_count, last_mut_count)) = bypass_key {
+        let eval = UPSTREAM_BYPASS_CACHE.with_borrow(|c| {
+            c.evaluate_detailed(key, snap_count, last_mut_count, verify_on)
         });
-        match decision {
+        if eval.would_hit_ignoring_pre {
+            P78_BYPASS_WOULD_HIT_IGN_PRE.fetch_add(1, Ordering::Relaxed);
+        }
+        if eval.would_hit_ignoring_muts {
+            P78_BYPASS_WOULD_HIT_IGN_MUTS.fetch_add(1, Ordering::Relaxed);
+        }
+        match eval.decision {
             BypassDecision::Hit(entry) => {
-                // SAFETY: `pre + delta` is overflow-checked and `d918`/`647e` fit in `u16`;
-                // `LARP_P78_UPSTREAM_BYPASS` stays opt-in `=0` until `LARP_RT_SOA_VERIFY=1` +
-                // `Tracy` + `visual-guard` prove backing staging slots remain intact.
+                // SAFETY: `try_replay_staging_cursors` fails closed while
+                // `PAYLOAD_REPLAY_VERIFIED` is `false` so `0x143261FD0` is never skipped
+                // without restoring staging payloads, `bucket+0x38`, `b1`, and `dcb0`.
                 if unsafe { try_replay_staging_cursors(base, pre_cursors, entry.deltas) } {
                     P78_BYPASS_HITS.fetch_add(1, Ordering::Relaxed);
                     P78_BYPASS_SAVED_US.fetch_add(entry.last_exec_us, Ordering::Relaxed);
@@ -2446,11 +2466,22 @@ extern "system" fn p78_hook_3261fd0_entry(bucket: usize) -> u64 {
                     }
                     return entry.ret_val;
                 }
-            }
-            BypassDecision::VerifyHit(entry) => {
+                record_bypass_miss(bidx, BypassMissReason::PayloadUnverified);
+                miss_counted = true;
                 verify_expected = Some(entry);
             }
-            BypassDecision::Miss => {}
+            BypassDecision::VerifyHit(entry) => {
+                P78_BYPASS_VERIFY_HITS.fetch_add(1, Ordering::Relaxed);
+                verify_expected = Some(entry);
+            }
+            BypassDecision::Miss => {
+                let reason = eval.miss_reason.unwrap_or(BypassMissReason::KeyNew);
+                if reason == BypassMissReason::Mutated {
+                    record_last_mut_stat(last_mut_count);
+                }
+                record_bypass_miss(bidx, reason);
+                miss_counted = true;
+            }
         }
     }
 
@@ -2468,12 +2499,15 @@ extern "system" fn p78_hook_3261fd0_entry(bucket: usize) -> u64 {
         if want_cursors {
             finish_upstream_bucket_exit(
                 base,
+                bucket,
                 bidx,
                 total,
                 pre_cursors,
+                pre_side,
                 r,
                 bypass_key.map(|(k, _, _)| k),
                 verify_expected,
+                miss_counted,
                 bypass_t0,
                 verify_on,
             );
@@ -2531,12 +2565,15 @@ extern "system" fn p78_hook_3261fd0_entry(bucket: usize) -> u64 {
         if want_cursors {
             finish_upstream_bucket_exit(
                 base,
+                bucket,
                 bidx,
                 total,
                 pre_cursors,
+                pre_side,
                 r,
                 bypass_key.map(|(k, _, _)| k),
                 verify_expected,
+                miss_counted,
                 bypass_t0,
                 verify_on,
             );
@@ -2595,12 +2632,15 @@ extern "system" fn p78_hook_3261fd0_entry(bucket: usize) -> u64 {
     if want_cursors {
         finish_upstream_bucket_exit(
             base,
+            bucket,
             bidx,
             total,
             pre_cursors,
+            pre_side,
             0,
             bypass_key.map(|(k, _, _)| k),
             verify_expected,
+            miss_counted,
             bypass_t0,
             verify_on,
         );
@@ -3548,6 +3588,9 @@ unsafe extern "C" {
     fn larp_rt_soa_set_snapshot_tap(
         cb: Option<extern "C" fn(*const RawGuestInstDesc, usize, u64)>,
     );
+    fn larp_rt_soa_set_delta_tap(
+        cb: Option<extern "C" fn(u64, u64, usize, u64, u64)>,
+    );
     fn larp_rt_soa_instance_set_hash(
         ptr: *const RawGuestInstDesc,
         len: usize,
@@ -3633,13 +3676,106 @@ static UPSTREAM_VIEWPORTS: OnceLock<larp_game::hooks::Viewports> = OnceLock::new
 static UPSTREAM_FRAME_EPOCH: AtomicU64 = AtomicU64::new(0);
 
 // `FN2-GFX.5` Part A Stage 0 counters for opt-in `LARP_P78_UPSTREAM_BYPASS=1` (default OFF).
+//
+// Soundness proof (`PAYLOAD_REPLAY_VERIFIED = false`):
+// `0x143261FD0(bucket)` mutates far more than the 4 staging cursor integers in
+// `UpstreamBypassCursors`:
+//   1. Backing staging arrays for `d918` (material staging), `647e`, `644c`, and `dc54`
+//      (72-byte staging array) — base pointer RVAs & element strides are not yet verified
+//      in this repo.
+//   2. `0x14840DCB0` (`cap` at `0x0840_DCA8`, `len` at `0x0840_DCAC`, grown by `0x145D425E0`),
+//      written by `0x140291A00` and read by `0x144E93BD0` — pointer-vs-inline layout and
+//      element stride are not yet verified in this repo (so blind memcpy is unsafe).
+//   3. Forwarded instances in `bucket+0x38` (`+0x24`, `+0x10C`) and `b0->+0xE0 == b1`
+//      (`+0x110` in `R_H1`) via `FN_BUCKET_APPEND` (`0x144E93BD0`).
+//   4. Shared SwissTable A (`0x14840D870`), SwissTable B (`0x14840D850`), `0x14840647A`,
+//      `0x14840647C`, `0x14840D894`, `0x14840DB10`, `0x14840634C`, and `0x14840635C`.
+// Until full backing-payload replay is proven from verified retail 1.0.2.1 RVAs,
+// `try_replay_staging_cursors` fails closed so `LARP_P78_UPSTREAM_BYPASS=1` runs purely
+// as an exact Stage 0 shadow-telemetry / parity probe without skipping `0x143261FD0`.
+const PAYLOAD_REPLAY_VERIFIED: bool = false;
+
 static P78_BYPASS_HITS: AtomicU64 = AtomicU64::new(0);
+static P78_BYPASS_VERIFY_HITS: AtomicU64 = AtomicU64::new(0);
+static P78_BYPASS_VERIFY_OK: AtomicU64 = AtomicU64::new(0);
 static P78_BYPASS_MISSES: AtomicU64 = AtomicU64::new(0);
 static P78_BYPASS_VERIFY_MISMATCHES: AtomicU64 = AtomicU64::new(0);
 static P78_BYPASS_SAVED_US: AtomicU64 = AtomicU64::new(0);
+static P78_BYPASS_VERIFY_SAVED_US: AtomicU64 = AtomicU64::new(0);
 static P78_BYPASS_DCB0_REFUSED: AtomicU64 = AtomicU64::new(0);
+static P78_BYPASS_DCB0_DELTA_SUM: AtomicU64 = AtomicU64::new(0);
+static P78_BYPASS_DCB0_DELTA_MAX: AtomicU64 = AtomicU64::new(0);
+static P78_BYPASS_DCB0_BY_B: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static P78_BYPASS_MISS_BY_B: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static P78_BYPASS_SIDE_MUTS_OBS: AtomicU64 = AtomicU64::new(0);
+static P78_BYPASS_WOULD_HIT_IGN_PRE: AtomicU64 = AtomicU64::new(0);
+static P78_BYPASS_WOULD_HIT_IGN_MUTS: AtomicU64 = AtomicU64::new(0);
+static P78_BYPASS_LAST_MUT_MAX: AtomicU64 = AtomicU64::new(0);
+static P78_BYPASS_DELTA_TAP_CALLS: AtomicU64 = AtomicU64::new(0);
 static P78_BYPASS_LAST_LOG: AtomicU64 = AtomicU64::new(0);
 static P78_BYPASS_WARNED: AtomicU32 = AtomicU32::new(0);
+
+const MISS_REASON_COUNT: usize = 10;
+static P78_BYPASS_MISS_REASONS: [AtomicU64; MISS_REASON_COUNT] =
+    [const { AtomicU64::new(0) }; MISS_REASON_COUNT];
+
+#[repr(usize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BypassMissReason {
+    NoFrustum = 0,
+    SnapEmpty = 1,
+    Mutated = 2,
+    KeyNew = 3,
+    Frustum = 4,
+    Entity = 5,
+    Tlas = 6,
+    BucketCount = 7,
+    PreCursor = 8,
+    PayloadUnverified = 9,
+}
+
+#[inline]
+fn record_bypass_miss(bidx: usize, reason: BypassMissReason) {
+    P78_BYPASS_MISSES.fetch_add(1, Ordering::Relaxed);
+    P78_BYPASS_MISS_REASONS[reason as usize].fetch_add(1, Ordering::Relaxed);
+    P78_BYPASS_MISS_BY_B[bidx.min(3)].fetch_add(1, Ordering::Relaxed);
+}
+
+#[inline]
+fn record_last_mut_stat(mut_count: u64) {
+    let mut prev = P78_BYPASS_LAST_MUT_MAX.load(Ordering::Relaxed);
+    while mut_count > prev {
+        match P78_BYPASS_LAST_MUT_MAX.compare_exchange_weak(
+            prev,
+            mut_count,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => break,
+            Err(actual) => prev = actual,
+        }
+    }
+}
+
+#[inline]
+fn record_dcb0_delta_stat(bidx: usize, delta: u32) {
+    let d = u64::from(delta);
+    P78_BYPASS_DCB0_REFUSED.fetch_add(1, Ordering::Relaxed);
+    P78_BYPASS_DCB0_DELTA_SUM.fetch_add(d, Ordering::Relaxed);
+    P78_BYPASS_DCB0_BY_B[bidx.min(3)].fetch_add(1, Ordering::Relaxed);
+    let mut prev = P78_BYPASS_DCB0_DELTA_MAX.load(Ordering::Relaxed);
+    while d > prev {
+        match P78_BYPASS_DCB0_DELTA_MAX.compare_exchange_weak(
+            prev,
+            d,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => break,
+            Err(actual) => prev = actual,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct UpstreamSnapshotMeta {
@@ -3650,11 +3786,21 @@ struct UpstreamSnapshotMeta {
     last_mut_count: u64,
 }
 
-static UPSTREAM_SNAPSHOT_EPOCH: AtomicU64 = AtomicU64::new(0);
-static UPSTREAM_SNAPSHOT_COUNT: AtomicU64 = AtomicU64::new(0);
-static UPSTREAM_SNAPSHOT_HASH: AtomicU64 = AtomicU64::new(0);
-static UPSTREAM_SNAPSHOT_TLAS_KEY: AtomicU64 = AtomicU64::new(0);
-static UPSTREAM_SNAPSHOT_MUTS: AtomicU64 = AtomicU64::new(u64::MAX);
+static UPSTREAM_SNAPSHOT_META: std::sync::Mutex<UpstreamSnapshotMeta> =
+    std::sync::Mutex::new(UpstreamSnapshotMeta {
+        frame_epoch: 0,
+        snapshot_count: 0,
+        snapshot_hash: 0,
+        tlas_dest_key: 0,
+        last_mut_count: u64::MAX,
+    });
+
+#[inline]
+fn publish_upstream_meta(meta: UpstreamSnapshotMeta) {
+    *UPSTREAM_SNAPSHOT_META
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = meta;
+}
 
 #[inline]
 fn upstream_bypass_enabled() -> bool {
@@ -3673,7 +3819,8 @@ fn upstream_bypass_enabled() -> bool {
             if on {
                 register_upstream_bypass_exit_log();
                 tracing::info!(
-                    "p78_parallel: LARP_P78_UPSTREAM_BYPASS=1 enabled (opt-in retained cursor replay; verify with LARP_RT_SOA_VERIFY=1)"
+                    payload_replay_verified = PAYLOAD_REPLAY_VERIFIED,
+                    "p78_parallel: LARP_P78_UPSTREAM_BYPASS=1 enabled (shadow-verify telemetry; fail-closed until staging/dcb0 payload RVAs are verified)"
                 );
             }
             on
@@ -3698,13 +3845,42 @@ fn register_upstream_bypass_exit_log() {
 
 fn log_upstream_bypass_stage0() {
     let hits = P78_BYPASS_HITS.load(Ordering::Relaxed);
+    let verify_hits = P78_BYPASS_VERIFY_HITS.load(Ordering::Relaxed);
+    let verify_ok = P78_BYPASS_VERIFY_OK.load(Ordering::Relaxed);
     let misses = P78_BYPASS_MISSES.load(Ordering::Relaxed);
     let mismatches = P78_BYPASS_VERIFY_MISMATCHES.load(Ordering::Relaxed);
     let saved_us = P78_BYPASS_SAVED_US.load(Ordering::Relaxed);
+    let verify_saved_us = P78_BYPASS_VERIFY_SAVED_US.load(Ordering::Relaxed);
     let dcb0_refused = P78_BYPASS_DCB0_REFUSED.load(Ordering::Relaxed);
-    if hits > 0 || misses > 0 || mismatches > 0 || dcb0_refused > 0 {
+    let dcb0_sum = P78_BYPASS_DCB0_DELTA_SUM.load(Ordering::Relaxed);
+    let dcb0_max = P78_BYPASS_DCB0_DELTA_MAX.load(Ordering::Relaxed);
+    let side_muts = P78_BYPASS_SIDE_MUTS_OBS.load(Ordering::Relaxed);
+    let ign_pre = P78_BYPASS_WOULD_HIT_IGN_PRE.load(Ordering::Relaxed);
+    let ign_muts = P78_BYPASS_WOULD_HIT_IGN_MUTS.load(Ordering::Relaxed);
+    let mut_max = P78_BYPASS_LAST_MUT_MAX.load(Ordering::Relaxed);
+    let delta_taps = P78_BYPASS_DELTA_TAP_CALLS.load(Ordering::Relaxed);
+    if hits > 0 || verify_hits > 0 || misses > 0 || mismatches > 0 || dcb0_refused > 0 {
+        let mr = |r: BypassMissReason| P78_BYPASS_MISS_REASONS[r as usize].load(Ordering::Relaxed);
         tracing::info!(
-            "p78_upstream_bypass: p78_upstream_bypass_hits={hits} p78_upstream_bypass_misses={misses} p78_upstream_bypass_verify_mismatches={mismatches} p78_upstream_bypass_saved_us={saved_us} p78_upstream_bypass_dcb0_refused={dcb0_refused}"
+            "p78_upstream_bypass: p78_upstream_bypass_hits={hits} p78_upstream_bypass_verify_hits={verify_hits} p78_upstream_bypass_verify_ok={verify_ok} p78_upstream_bypass_misses={misses} p78_upstream_bypass_verify_mismatches={mismatches} p78_upstream_bypass_saved_us={saved_us} p78_upstream_bypass_verify_saved_us={verify_saved_us} p78_upstream_bypass_dcb0_refused={dcb0_refused} dcb0_sum={dcb0_sum} dcb0_max={dcb0_max} dcb0_b={}/{}/{}/{} miss_b={}/{}/{}/{} miss_no_frustum={} miss_snap_empty={} miss_mutated={} miss_key_new={} miss_frustum={} miss_entity={} miss_tlas={} miss_bucket={} miss_pre={} miss_payload_unverified={} would_hit_ign_pre={ign_pre} would_hit_ign_muts={ign_muts} last_mut_max={mut_max} side_muts_obs={side_muts} delta_taps={delta_taps}",
+            P78_BYPASS_DCB0_BY_B[0].load(Ordering::Relaxed),
+            P78_BYPASS_DCB0_BY_B[1].load(Ordering::Relaxed),
+            P78_BYPASS_DCB0_BY_B[2].load(Ordering::Relaxed),
+            P78_BYPASS_DCB0_BY_B[3].load(Ordering::Relaxed),
+            P78_BYPASS_MISS_BY_B[0].load(Ordering::Relaxed),
+            P78_BYPASS_MISS_BY_B[1].load(Ordering::Relaxed),
+            P78_BYPASS_MISS_BY_B[2].load(Ordering::Relaxed),
+            P78_BYPASS_MISS_BY_B[3].load(Ordering::Relaxed),
+            mr(BypassMissReason::NoFrustum),
+            mr(BypassMissReason::SnapEmpty),
+            mr(BypassMissReason::Mutated),
+            mr(BypassMissReason::KeyNew),
+            mr(BypassMissReason::Frustum),
+            mr(BypassMissReason::Entity),
+            mr(BypassMissReason::Tlas),
+            mr(BypassMissReason::BucketCount),
+            mr(BypassMissReason::PreCursor),
+            mr(BypassMissReason::PayloadUnverified),
         );
     }
 }
@@ -3713,6 +3889,7 @@ fn log_upstream_bypass_stage0() {
 fn maybe_log_upstream_bypass() {
     let total = P78_BYPASS_HITS
         .load(Ordering::Relaxed)
+        .saturating_add(P78_BYPASS_VERIFY_HITS.load(Ordering::Relaxed))
         .saturating_add(P78_BYPASS_MISSES.load(Ordering::Relaxed));
     let last = P78_BYPASS_LAST_LOG.load(Ordering::Relaxed);
     if total >= last.saturating_add(240)
@@ -3726,13 +3903,9 @@ fn maybe_log_upstream_bypass() {
 
 #[inline]
 fn snapshot_upstream_meta() -> UpstreamSnapshotMeta {
-    UpstreamSnapshotMeta {
-        frame_epoch: UPSTREAM_SNAPSHOT_EPOCH.load(Ordering::Acquire),
-        snapshot_count: UPSTREAM_SNAPSHOT_COUNT.load(Ordering::Acquire),
-        snapshot_hash: UPSTREAM_SNAPSHOT_HASH.load(Ordering::Acquire),
-        tlas_dest_key: UPSTREAM_SNAPSHOT_TLAS_KEY.load(Ordering::Acquire),
-        last_mut_count: UPSTREAM_SNAPSHOT_MUTS.load(Ordering::Acquire),
-    }
+    *UPSTREAM_SNAPSHOT_META
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
 }
 
 #[inline]
@@ -3761,6 +3934,54 @@ struct UpstreamBypassDeltas {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct UpstreamSideCursors {
+    out_inst: u32,
+    c647a: u16,
+    c647c: u16,
+    d894: u32,
+    c634c: u32,
+    c635c: u32,
+    db10: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct UpstreamSideDeltas {
+    out_inst: u32,
+    c647a: u16,
+    c647c: u16,
+    d894: u32,
+    c634c: u32,
+    c635c: u32,
+    db10: u64,
+}
+
+impl UpstreamSideDeltas {
+    #[inline]
+    fn from_pre_post(pre: UpstreamSideCursors, post: UpstreamSideCursors) -> Self {
+        Self {
+            out_inst: post.out_inst.wrapping_sub(pre.out_inst),
+            c647a: post.c647a.wrapping_sub(pre.c647a),
+            c647c: post.c647c.wrapping_sub(pre.c647c),
+            d894: post.d894.wrapping_sub(pre.d894),
+            c634c: post.c634c.wrapping_sub(pre.c634c),
+            c635c: post.c635c.wrapping_sub(pre.c635c),
+            db10: post.db10.wrapping_sub(pre.db10),
+        }
+    }
+
+    #[inline]
+    fn any_nonzero(self) -> bool {
+        self.out_inst != 0
+            || self.c647a != 0
+            || self.c647c != 0
+            || self.d894 != 0
+            || self.c634c != 0
+            || self.c635c != 0
+            || self.db10 != 0
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct UpstreamBypassKey {
     bidx: usize,
     bucket_ptr: usize,
@@ -3776,6 +3997,7 @@ struct UpstreamBypassKey {
 struct UpstreamBypassEntry {
     key: UpstreamBypassKey,
     deltas: UpstreamBypassDeltas,
+    side_deltas: UpstreamSideDeltas,
     ret_val: u64,
     last_exec_us: u64,
 }
@@ -3787,17 +4009,119 @@ enum BypassDecision {
     Miss,
 }
 
-/// Per-bucket (`bidx = 0..4`) retained cursor-delta cache for opt-in
-/// `LARP_P78_UPSTREAM_BYPASS=1`. Note: backing staging-array base pointers for
-/// `d918`/`647e`/`644c`/`dc54` are not yet verified RVAs in `p78_parallel.rs`,
-/// so this cache fails closed whenever `dcb0_len` grows, any mutation occurred,
-/// the frustum/entity/TLAS fingerprint changed, or any cursor delta overflows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BypassEval {
+    decision: BypassDecision,
+    miss_reason: Option<BypassMissReason>,
+    would_hit_ignoring_pre: bool,
+    would_hit_ignoring_muts: bool,
+}
+
+/// Per-bucket (`bidx = 0..4`) retained cursor-delta cache & Stage 0 telemetry probe
+/// for opt-in `LARP_P78_UPSTREAM_BYPASS=1`. Fails closed whenever `dcb0_len` grows,
+/// any mutation occurred, the frustum/entity/TLAS fingerprint changed, or any cursor
+/// delta overflows; actual skipping is additionally gated on `PAYLOAD_REPLAY_VERIFIED`.
 #[derive(Default)]
 struct UpstreamBypassCache {
     slots: [Option<UpstreamBypassEntry>; 4],
 }
 
 impl UpstreamBypassCache {
+    #[inline]
+    fn core_key_matches(a: UpstreamBypassKey, b: UpstreamBypassKey) -> bool {
+        a.bidx == b.bidx
+            && a.bucket_ptr == b.bucket_ptr
+            && a.n0 == b.n0
+            && a.n1 == b.n1
+            && a.frustum_hash == b.frustum_hash
+            && a.entity_hash == b.entity_hash
+            && a.tlas_dest_key == b.tlas_dest_key
+    }
+
+    fn evaluate_detailed(
+        &self,
+        key: UpstreamBypassKey,
+        snapshot_count: u64,
+        last_mut_count: u64,
+        verify_on: bool,
+    ) -> BypassEval {
+        let slot_entry = self.slots.get(key.bidx).and_then(|s| *s);
+        let would_hit_ignoring_muts = slot_entry
+            .is_some_and(|e| e.key == key && e.deltas.dcb0_len == 0 && last_mut_count != 0);
+        let would_hit_ignoring_pre = slot_entry.is_some_and(|e| {
+            e.deltas.dcb0_len == 0
+                && snapshot_count > 0
+                && last_mut_count == 0
+                && Self::core_key_matches(e.key, key)
+                && e.key.pre != key.pre
+        });
+        if snapshot_count == 0 {
+            return BypassEval {
+                decision: BypassDecision::Miss,
+                miss_reason: Some(BypassMissReason::SnapEmpty),
+                would_hit_ignoring_pre: false,
+                would_hit_ignoring_muts: false,
+            };
+        }
+        if last_mut_count != 0 {
+            return BypassEval {
+                decision: BypassDecision::Miss,
+                miss_reason: Some(BypassMissReason::Mutated),
+                would_hit_ignoring_pre: false,
+                would_hit_ignoring_muts,
+            };
+        }
+        let Some(entry) = slot_entry else {
+            return BypassEval {
+                decision: BypassDecision::Miss,
+                miss_reason: Some(BypassMissReason::KeyNew),
+                would_hit_ignoring_pre: false,
+                would_hit_ignoring_muts: false,
+            };
+        };
+        if entry.deltas.dcb0_len != 0 {
+            return BypassEval {
+                decision: BypassDecision::Miss,
+                miss_reason: Some(BypassMissReason::KeyNew),
+                would_hit_ignoring_pre: false,
+                would_hit_ignoring_muts: false,
+            };
+        }
+        if entry.key != key {
+            let reason = if entry.key.frustum_hash != key.frustum_hash {
+                BypassMissReason::Frustum
+            } else if entry.key.entity_hash != key.entity_hash {
+                BypassMissReason::Entity
+            } else if entry.key.tlas_dest_key != key.tlas_dest_key {
+                BypassMissReason::Tlas
+            } else if entry.key.n0 != key.n0
+                || entry.key.n1 != key.n1
+                || entry.key.bucket_ptr != key.bucket_ptr
+            {
+                BypassMissReason::BucketCount
+            } else {
+                BypassMissReason::PreCursor
+            };
+            return BypassEval {
+                decision: BypassDecision::Miss,
+                miss_reason: Some(reason),
+                would_hit_ignoring_pre,
+                would_hit_ignoring_muts: false,
+            };
+        }
+        BypassEval {
+            decision: if verify_on {
+                BypassDecision::VerifyHit(entry)
+            } else {
+                BypassDecision::Hit(entry)
+            },
+            miss_reason: None,
+            would_hit_ignoring_pre: false,
+            would_hit_ignoring_muts: false,
+        }
+    }
+
+    #[cfg(test)]
     fn evaluate(
         &self,
         key: UpstreamBypassKey,
@@ -3805,36 +4129,28 @@ impl UpstreamBypassCache {
         last_mut_count: u64,
         verify_on: bool,
     ) -> BypassDecision {
-        if snapshot_count == 0 || last_mut_count != 0 {
-            return BypassDecision::Miss;
-        }
-        let Some(entry) = self.slots.get(key.bidx).and_then(|s| *s) else {
-            return BypassDecision::Miss;
-        };
-        if entry.key != key || entry.deltas.dcb0_len != 0 {
-            return BypassDecision::Miss;
-        }
-        if verify_on {
-            BypassDecision::VerifyHit(entry)
-        } else {
-            BypassDecision::Hit(entry)
-        }
+        self.evaluate_detailed(key, snapshot_count, last_mut_count, verify_on)
+            .decision
     }
 
     fn verify_against(
         &mut self,
         expected: UpstreamBypassEntry,
         actual_deltas: UpstreamBypassDeltas,
+        actual_side: UpstreamSideDeltas,
         actual_ret: u64,
         exec_us: u64,
     ) -> bool {
-        let ok = expected.deltas == actual_deltas && expected.ret_val == actual_ret;
+        let ok = expected.deltas == actual_deltas
+            && expected.side_deltas == actual_side
+            && expected.ret_val == actual_ret;
         if actual_deltas.dcb0_len != 0 {
             self.slots[expected.key.bidx] = None;
         } else {
             self.slots[expected.key.bidx] = Some(UpstreamBypassEntry {
                 key: expected.key,
                 deltas: actual_deltas,
+                side_deltas: actual_side,
                 ret_val: actual_ret,
                 last_exec_us: exec_us,
             });
@@ -3846,6 +4162,7 @@ impl UpstreamBypassCache {
         &mut self,
         key: UpstreamBypassKey,
         deltas: UpstreamBypassDeltas,
+        side_deltas: UpstreamSideDeltas,
         ret_val: u64,
         exec_us: u64,
     ) -> bool {
@@ -3860,6 +4177,7 @@ impl UpstreamBypassCache {
         *slot = Some(UpstreamBypassEntry {
             key,
             deltas,
+            side_deltas,
             ret_val,
             last_exec_us: exec_us,
         });
@@ -3886,12 +4204,31 @@ unsafe fn read_staging_cursors(base: usize) -> UpstreamBypassCursors {
 }
 
 #[inline]
+unsafe fn read_side_cursors(base: usize, bucket: usize) -> UpstreamSideCursors {
+    unsafe {
+        UpstreamSideCursors {
+            out_inst: if bucket != 0 {
+                ((bucket + 0x24) as *const u32).read()
+            } else {
+                0
+            },
+            c647a: ((base + BSS_647A) as *const u16).read(),
+            c647c: ((base + BSS_647C) as *const u16).read(),
+            d894: ((base + BSS_D894) as *const u32).read(),
+            c634c: ((base + 0x0840_634C) as *const u32).read(),
+            c635c: ((base + 0x0840_635C) as *const u32).read(),
+            db10: ((base + BSS_DB10) as *const u64).read(),
+        }
+    }
+}
+
+#[inline]
 unsafe fn try_replay_staging_cursors(
     base: usize,
     pre: UpstreamBypassCursors,
     deltas: UpstreamBypassDeltas,
 ) -> bool {
-    if deltas.dcb0_len != 0 {
+    if !PAYLOAD_REPLAY_VERIFIED || deltas.dcb0_len != 0 {
         return false;
     }
     let Some(next_d918) = pre.d918.checked_add(deltas.d918) else { return false };
@@ -4109,12 +4446,15 @@ fn read_upstream_frustum(base: usize, frame_epoch: u64) -> Option<UpstreamFrustu
 #[allow(clippy::too_many_arguments)]
 fn finish_upstream_bucket_exit(
     base: usize,
+    bucket: usize,
     bidx: usize,
     total: u32,
     pre: UpstreamBypassCursors,
+    pre_side: UpstreamSideCursors,
     ret_val: u64,
     bypass_key: Option<UpstreamBypassKey>,
     verify_expected: Option<UpstreamBypassEntry>,
+    miss_counted: bool,
     bypass_t0: u64,
     verify_on: bool,
 ) {
@@ -4127,14 +4467,29 @@ fn finish_upstream_bucket_exit(
         dcb0_len: post.dcb0_len.saturating_sub(pre.dcb0_len),
     };
     if let Some(key) = bypass_key {
+        let side_deltas = UpstreamSideDeltas::from_pre_post(
+            pre_side,
+            unsafe { read_side_cursors(base, bucket) },
+        );
+        if side_deltas.any_nonzero() {
+            P78_BYPASS_SIDE_MUTS_OBS.fetch_add(1, Ordering::Relaxed);
+        }
         let exec_us = u64::from(crate::subrender_order::tsc_delta_us(
             crate::subrender_order::rdtsc_now().wrapping_sub(bypass_t0),
         ));
+        if deltas.dcb0_len != 0 {
+            record_dcb0_delta_stat(bidx, deltas.dcb0_len);
+        }
         if let Some(expected) = verify_expected {
             let ok = UPSTREAM_BYPASS_CACHE.with_borrow_mut(|c| {
-                c.verify_against(expected, deltas, ret_val, exec_us)
+                c.verify_against(expected, deltas, side_deltas, ret_val, exec_us)
             });
-            if !ok {
+            if ok {
+                if !miss_counted {
+                    P78_BYPASS_VERIFY_OK.fetch_add(1, Ordering::Relaxed);
+                    P78_BYPASS_VERIFY_SAVED_US.fetch_add(expected.last_exec_us, Ordering::Relaxed);
+                }
+            } else {
                 let n = P78_BYPASS_VERIFY_MISMATCHES.fetch_add(1, Ordering::Relaxed) + 1;
                 if P78_BYPASS_WARNED.fetch_add(1, Ordering::Relaxed) < 8 {
                     tracing::warn!(
@@ -4148,6 +4503,22 @@ fn finish_upstream_bucket_exit(
                         got_644c = deltas.c644c,
                         exp_dc54 = expected.deltas.dc54,
                         got_dc54 = deltas.dc54,
+                        exp_dcb0 = expected.deltas.dcb0_len,
+                        got_dcb0 = deltas.dcb0_len,
+                        exp_out_inst = expected.side_deltas.out_inst,
+                        got_out_inst = side_deltas.out_inst,
+                        exp_647a = expected.side_deltas.c647a,
+                        got_647a = side_deltas.c647a,
+                        exp_647c = expected.side_deltas.c647c,
+                        got_647c = side_deltas.c647c,
+                        exp_d894 = expected.side_deltas.d894,
+                        got_d894 = side_deltas.d894,
+                        exp_634c = expected.side_deltas.c634c,
+                        got_634c = side_deltas.c634c,
+                        exp_635c = expected.side_deltas.c635c,
+                        got_635c = side_deltas.c635c,
+                        exp_db10 = expected.side_deltas.db10,
+                        got_db10 = side_deltas.db10,
                         exp_ret = expected.ret_val,
                         got_ret = ret_val,
                         mismatches = n,
@@ -4156,14 +4527,12 @@ fn finish_upstream_bucket_exit(
                 }
             }
         } else {
-            P78_BYPASS_MISSES.fetch_add(1, Ordering::Relaxed);
-            let stored = UPSTREAM_BYPASS_CACHE.with_borrow_mut(|c| {
-                c.record_miss(key, deltas, ret_val, exec_us)
+            let _ = UPSTREAM_BYPASS_CACHE.with_borrow_mut(|c| {
+                c.record_miss(key, deltas, side_deltas, ret_val, exec_us)
             });
-            if !stored && deltas.dcb0_len != 0 {
-                P78_BYPASS_DCB0_REFUSED.fetch_add(1, Ordering::Relaxed);
-            }
         }
+        maybe_log_upstream_bypass();
+    } else if miss_counted {
         maybe_log_upstream_bypass();
     }
     if verify_on && bidx == 0 {
@@ -4360,6 +4729,111 @@ fn raw_descs_to_snapshot_entries(
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct UpstreamTlasDeltaSlot {
+    tlas_dest: u64,
+    last_epoch: u64,
+    count: u64,
+    deltas: u64,
+    content_hash: u64,
+}
+
+const MAX_UPSTREAM_TLAS_SLOTS: usize = 16;
+const UPSTREAM_TLAS_STALE_EPOCHS: u64 = 8;
+
+/// Aggregates per-`tlas_dest` delta reports from default-ON
+/// `emit_tlas_instances_p78_retained_soa` without cross-TLAS thrashing.
+#[derive(Default)]
+struct UpstreamTlasAggregator {
+    slots: Vec<UpstreamTlasDeltaSlot>,
+}
+
+impl UpstreamTlasAggregator {
+    fn update(
+        &mut self,
+        tlas_dest: u64,
+        frame_epoch: u64,
+        count: u64,
+        deltas: u64,
+        content_hash: u64,
+    ) -> UpstreamSnapshotMeta {
+        if let Some(slot) = self.slots.iter_mut().find(|s| s.tlas_dest == tlas_dest) {
+            slot.last_epoch = frame_epoch;
+            slot.count = count;
+            slot.deltas = deltas;
+            slot.content_hash = content_hash;
+        } else if self.slots.len() < MAX_UPSTREAM_TLAS_SLOTS {
+            self.slots.push(UpstreamTlasDeltaSlot {
+                tlas_dest,
+                last_epoch: frame_epoch,
+                count,
+                deltas,
+                content_hash,
+            });
+        } else if let Some((oldest_idx, _)) = self
+            .slots
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, s)| s.last_epoch)
+        {
+            self.slots[oldest_idx] = UpstreamTlasDeltaSlot {
+                tlas_dest,
+                last_epoch: frame_epoch,
+                count,
+                deltas,
+                content_hash,
+            };
+        }
+        self.slots
+            .retain(|s| frame_epoch.saturating_sub(s.last_epoch) <= UPSTREAM_TLAS_STALE_EPOCHS);
+        self.slots.sort_unstable_by_key(|s| s.tlas_dest);
+
+        let mut total_count = 0u64;
+        let mut total_deltas = 0u64;
+        let mut snap_hash = 0x9E37_79B9_7F4A_7C15u64;
+        let mut tlas_key = 0xBF58_476D_1CE4_E5B9u64;
+        for s in &self.slots {
+            total_count = total_count.saturating_add(s.count);
+            total_deltas = total_deltas.saturating_add(s.deltas);
+            snap_hash = hash_mix_u64(snap_hash, s.tlas_dest);
+            snap_hash = hash_mix_u64(snap_hash, s.content_hash);
+            tlas_key = hash_mix_u64(tlas_key, s.tlas_dest);
+        }
+        UpstreamSnapshotMeta {
+            frame_epoch,
+            snapshot_count: total_count,
+            snapshot_hash: snap_hash,
+            tlas_dest_key: tlas_key,
+            last_mut_count: total_deltas,
+        }
+    }
+}
+
+static UPSTREAM_TLAS_AGG: std::sync::Mutex<UpstreamTlasAggregator> =
+    std::sync::Mutex::new(UpstreamTlasAggregator { slots: Vec::new() });
+
+/// Lightweight per-`tlas_dest` callback invoked by default-ON
+/// `emit_tlas_instances_p78_retained_soa` when `LARP_P78_UPSTREAM_BYPASS=1`.
+/// Fixes the `UPSTREAM_SNAPSHOT_COUNT == 0` blind spot without cross-TLAS thrashing
+/// or a redundant `HashMap` diff.
+extern "C" fn p78_upstream_delta_tap(
+    tlas_dest: u64,
+    frame_epoch: u64,
+    guest_count: usize,
+    deltas: u64,
+    content_hash: u64,
+) {
+    if guest_count == 0 || !upstream_bypass_enabled() {
+        return;
+    }
+    P78_BYPASS_DELTA_TAP_CALLS.fetch_add(1, Ordering::Relaxed);
+    let meta = UPSTREAM_TLAS_AGG
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .update(tlas_dest, frame_epoch, guest_count as u64, deltas, content_hash);
+    publish_upstream_meta(meta);
+}
+
 #[derive(Default)]
 struct UpstreamTapState {
     batcher: UpstreamMutationBatcher,
@@ -4401,11 +4875,13 @@ extern "C" fn p78_upstream_snapshot_tap(
                     snap_hash = hash_mix_u64(snap_hash, e.blas_gpu_va);
                     tlas_key = hash_mix_u64(tlas_key, e.blas_gpu_va);
                 }
-                UPSTREAM_SNAPSHOT_COUNT.store(st.entries.len() as u64, Ordering::Release);
-                UPSTREAM_SNAPSHOT_HASH.store(snap_hash, Ordering::Release);
-                UPSTREAM_SNAPSHOT_TLAS_KEY.store(tlas_key, Ordering::Release);
-                UPSTREAM_SNAPSHOT_MUTS.store(mut_count, Ordering::Release);
-                UPSTREAM_SNAPSHOT_EPOCH.store(frame_epoch, Ordering::Release);
+                publish_upstream_meta(UpstreamSnapshotMeta {
+                    frame_epoch,
+                    snapshot_count: st.entries.len() as u64,
+                    snapshot_hash: snap_hash,
+                    tlas_dest_key: tlas_key,
+                    last_mut_count: mut_count,
+                });
             }
             if soa_on {
                 st.batcher.flush(frame_epoch);
@@ -4548,45 +5024,122 @@ mod upstream_soa_tests {
             tlas_dest_key: 0x1234_5678,
         };
         let deltas = UpstreamBypassDeltas { d918: 16, c647e: 6, c644c: 24, dc54: 3, dcb0_len: 0 };
+        let side = UpstreamSideDeltas { out_inst: 12, c647a: 2, c647c: 1, d894: 4, c634c: 3, c635c: 1, db10: 64 };
 
-        // Cold bucket misses.
-        assert_eq!(cache.evaluate(key, 100, 0, false), BypassDecision::Miss);
+        // Cold bucket misses with KeyNew.
+        let cold = cache.evaluate_detailed(key, 100, 0, false);
+        assert_eq!(cold.decision, BypassDecision::Miss);
+        assert_eq!(cold.miss_reason, Some(BypassMissReason::KeyNew));
+
         // Populated steady bucket hits when mutation count == 0 and snapshot_count > 0.
-        assert!(cache.record_miss(key, deltas, 0x55, 850));
+        assert!(cache.record_miss(key, deltas, side, 0x55, 850));
         match cache.evaluate(key, 100, 0, false) {
             BypassDecision::Hit(e) => {
                 assert_eq!(e.deltas, deltas);
+                assert_eq!(e.side_deltas, side);
                 assert_eq!(e.ret_val, 0x55);
                 assert_eq!(e.last_exec_us, 850);
             }
             other => panic!("expected Hit, got {other:?}"),
         }
 
-        // Any entity mutation, empty snapshot, frustum change, or bucket count change misses.
-        assert_eq!(cache.evaluate(key, 100, 1, false), BypassDecision::Miss);
-        assert_eq!(cache.evaluate(key, 0, 0, false), BypassDecision::Miss);
+        // Exact miss-reason classification for every invalidation axis.
+        let ev_mut = cache.evaluate_detailed(key, 100, 1, false);
+        assert_eq!(ev_mut.decision, BypassDecision::Miss);
+        assert_eq!(ev_mut.miss_reason, Some(BypassMissReason::Mutated));
+        assert!(ev_mut.would_hit_ignoring_muts);
+
+        let ev_empty = cache.evaluate_detailed(key, 0, 0, false);
+        assert_eq!(ev_empty.decision, BypassDecision::Miss);
+        assert_eq!(ev_empty.miss_reason, Some(BypassMissReason::SnapEmpty));
+
         let mut changed_frustum = key;
         changed_frustum.frustum_hash ^= 1;
-        assert_eq!(cache.evaluate(changed_frustum, 100, 0, false), BypassDecision::Miss);
+        assert_eq!(
+            cache.evaluate_detailed(changed_frustum, 100, 0, false).miss_reason,
+            Some(BypassMissReason::Frustum)
+        );
+
+        let mut changed_entity = key;
+        changed_entity.entity_hash ^= 1;
+        assert_eq!(
+            cache.evaluate_detailed(changed_entity, 100, 0, false).miss_reason,
+            Some(BypassMissReason::Entity)
+        );
+
+        let mut changed_tlas = key;
+        changed_tlas.tlas_dest_key ^= 1;
+        assert_eq!(
+            cache.evaluate_detailed(changed_tlas, 100, 0, false).miss_reason,
+            Some(BypassMissReason::Tlas)
+        );
+
         let mut changed_n0 = key;
         changed_n0.n0 += 1;
-        assert_eq!(cache.evaluate(changed_n0, 100, 0, false), BypassDecision::Miss);
+        assert_eq!(
+            cache.evaluate_detailed(changed_n0, 100, 0, false).miss_reason,
+            Some(BypassMissReason::BucketCount)
+        );
 
-        // Verify mode returns VerifyHit and detects mismatch / refreshes cache.
+        let mut changed_pre = key;
+        changed_pre.pre.d918 += 1;
+        let ev_pre = cache.evaluate_detailed(changed_pre, 100, 0, false);
+        assert_eq!(ev_pre.miss_reason, Some(BypassMissReason::PreCursor));
+        assert!(ev_pre.would_hit_ignoring_pre);
+
+        // Verify mode returns VerifyHit and detects drift in both staging and side outputs.
         let entry = match cache.evaluate(key, 100, 0, true) {
             BypassDecision::VerifyHit(e) => e,
             other => panic!("expected VerifyHit, got {other:?}"),
         };
-        assert!(cache.verify_against(entry, deltas, 0x55, 900));
+        assert!(cache.verify_against(entry, deltas, side, 0x55, 900));
         let mut drifted = deltas;
         drifted.dc54 += 1;
-        assert!(!cache.verify_against(entry, drifted, 0x55, 910));
+        assert!(!cache.verify_against(entry, drifted, side, 0x55, 910));
+        let mut drifted_side = side;
+        drifted_side.out_inst += 1;
+        assert!(!cache.verify_against(entry, deltas, drifted_side, 0x55, 915));
 
         // Buckets that append to 0x14840DCB0 refuse bypass and clear slot.
         let mut dcb0_mut = deltas;
         dcb0_mut.dcb0_len = 2;
-        assert!(!cache.record_miss(key, dcb0_mut, 0, 700));
+        assert!(!cache.record_miss(key, dcb0_mut, side, 0, 700));
         assert_eq!(cache.evaluate(key, 100, 0, false), BypassDecision::Miss);
+
+        // Soundness gate: cursor-only replay stays fail-closed until payload RVAs are verified.
+        assert!(!PAYLOAD_REPLAY_VERIFIED);
+        assert!(!unsafe { try_replay_staging_cursors(0, pre, deltas) });
+    }
+
+    #[test]
+    fn upstream_tlas_aggregator_tracks_per_tlas_without_thrashing() {
+        let mut agg = UpstreamTlasAggregator::default();
+        // Frame 1: two distinct TLASes spawn independently.
+        let m1 = agg.update(0x2000, 1, 100, 100, 0xAA);
+        assert_eq!(m1.snapshot_count, 100);
+        assert_eq!(m1.last_mut_count, 100);
+        let m2 = agg.update(0x1000, 1, 50, 50, 0xBB);
+        assert_eq!(m2.snapshot_count, 150);
+        assert_eq!(m2.last_mut_count, 150);
+
+        // Frame 2: both TLASes unchanged in reversed submission order => deterministic hash & 0 muts!
+        let _ = agg.update(0x1000, 2, 50, 0, 0xBB);
+        let m4 = agg.update(0x2000, 2, 100, 0, 0xAA);
+        assert_eq!(m4.snapshot_count, 150);
+        assert_eq!(m4.last_mut_count, 0);
+        assert_eq!(m4.snapshot_hash, m2.snapshot_hash);
+        assert_eq!(m4.tlas_dest_key, m2.tlas_dest_key);
+
+        // Frame 3: single TLAS delta marks aggregate mutated without forgetting the other TLAS.
+        let m5 = agg.update(0x1000, 3, 50, 3, 0xCC);
+        assert_eq!(m5.snapshot_count, 150);
+        assert_eq!(m5.last_mut_count, 3);
+        assert_ne!(m5.snapshot_hash, m4.snapshot_hash);
+
+        // Frame 20: stale TLAS 0x2000 pruned (> 8 epochs old) so dead TLAS cannot pin muts > 0.
+        let m6 = agg.update(0x1000, 20, 50, 0, 0xCC);
+        assert_eq!(m6.snapshot_count, 50);
+        assert_eq!(m6.last_mut_count, 0);
     }
 
     #[test]

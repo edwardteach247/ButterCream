@@ -15,10 +15,11 @@ fn full_overwrite_pso_eligibility_checks_all_proof_flags() {
 fn full_overwrite_fullscreen_and_bound_dsv_eligibility() {
     use crate::pipeline::host::RectMode;
 
-    // Accepts fullscreen triangle (3), quad (4), two-triangle (6), and single RECTANGLES (3).
+    // Accepts fullscreen triangle (3) and single fullscreen RECTANGLES (orig_count == 3);
+    // rejects arbitrary 4- or 6-vertex non-RECTANGLES quads/billboards/decals.
     assert!(is_fullscreen_draw(3, 1, false, RectMode::None, 3));
-    assert!(is_fullscreen_draw(4, 1, false, RectMode::None, 4));
-    assert!(is_fullscreen_draw(6, 1, false, RectMode::None, 6));
+    assert!(!is_fullscreen_draw(4, 1, false, RectMode::None, 4));
+    assert!(!is_fullscreen_draw(6, 1, false, RectMode::None, 6));
     assert!(is_fullscreen_draw(6, 1, true, RectMode::ExpandTriangles, 3));
     assert!(is_fullscreen_draw(3, 1, true, RectMode::GeometryShader, 3));
     assert!(!is_fullscreen_draw(3, 2, false, RectMode::None, 3));
