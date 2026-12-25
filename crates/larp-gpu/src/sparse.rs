@@ -948,13 +948,17 @@ pub(crate) fn send(host: &crate::host::Host) {
 // or `UpdateTileMappings`.
 // ---------------------------------------------------------------------------
 
-/// Parses the `LARP_VIRTUAL_MIPS` burn-in kill-switch (default ON; `0|off|false|no` disables).
+/// Parses the `LARP_VIRTUAL_MIPS` opt-in gate (`FN2-MEM.1`, **default OFF** — Bucket 1
+/// triage: `mips.rs::open_change` currently sets `found = false` and `name = None` for
+/// `VirtualTex`, bypassing `mips::Store` kept-texture reuse across streaming cycles and
+/// causing `-5.7 FPS (-9.5%)` `infgpu`, `+11.8` `1% Low` loss, `+506 MB` RAM, and
+/// `+433 MiB` VRAM fragmentation on small/medium textures; `1|on|true|yes` opts in).
 #[inline]
 pub(crate) fn parse_virtual_mips_enabled(raw: Option<&str>) -> bool {
-    !raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
 }
 
-/// Whether persistent virtual streamed mip textures are enabled (kill-switch `LARP_VIRTUAL_MIPS=0`).
+/// Whether persistent virtual streamed mip textures are enabled (opt-in `LARP_VIRTUAL_MIPS=1`).
 pub(crate) fn virtual_mips_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
@@ -2551,9 +2555,11 @@ mod tests {
     #[test]
     fn virtual_mips_kill_switch_and_eligibility_filter() {
         use windows::Win32::Graphics::Dxgi::Common::*;
-        assert!(parse_virtual_mips_enabled(None));
+        assert!(!parse_virtual_mips_enabled(None));
         assert!(parse_virtual_mips_enabled(Some("1")));
         assert!(parse_virtual_mips_enabled(Some("on")));
+        assert!(parse_virtual_mips_enabled(Some(" TRUE ")));
+        assert!(parse_virtual_mips_enabled(Some("yes")));
         assert!(!parse_virtual_mips_enabled(Some("0")));
         assert!(!parse_virtual_mips_enabled(Some(" OFF ")));
         assert!(!parse_virtual_mips_enabled(Some("false")));
