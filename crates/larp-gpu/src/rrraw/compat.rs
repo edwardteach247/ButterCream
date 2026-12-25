@@ -81,15 +81,55 @@ pub(crate) fn transition_buffer(
     );
 }
 
-/// Emits Enhanced whole-buffer barriers given `(sync, access)` pairs on `list7`.
+/// Emits Enhanced whole-buffer barriers given `(sync, access)` pairs in ONE `Barrier()` call on `list7`.
 pub(crate) fn record_whole_buffers(
     list7: &ID3D12GraphicsCommandList7,
     items: &[([u32; 2], [u32; 2], &ID3D12Resource)],
 ) {
-    for &(sync, access, res) in items {
-        barriers::transition_buffer_enhanced7(
-            list7, res, sync[0], sync[1], access[0], access[1],
-        );
+    const STACK_CAP: usize = 4;
+    if items.is_empty() {
+        return;
+    }
+    let make = |(sync, access, res): ([u32; 2], [u32; 2], &ID3D12Resource)| D3D12_BUFFER_BARRIER {
+        SyncBefore: D3D12_BARRIER_SYNC(sync[0] as i32),
+        SyncAfter: D3D12_BARRIER_SYNC(sync[1] as i32),
+        AccessBefore: D3D12_BARRIER_ACCESS(access[0] as i32),
+        AccessAfter: D3D12_BARRIER_ACCESS(access[1] as i32),
+        pResource: std::mem::ManuallyDrop::new(Some(res.clone())),
+        Offset: 0,
+        Size: u64::MAX,
+    };
+    let submit = |barriers: &mut [D3D12_BUFFER_BARRIER]| {
+        let group = D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_BUFFER,
+            NumBarriers: barriers.len() as u32,
+            Anonymous: D3D12_BARRIER_GROUP_0 {
+                pBufferBarriers: barriers.as_ptr(),
+            },
+        };
+        // SAFETY: `barriers` holds live cloned `ID3D12Resource` handles for the duration of
+        // `Barrier`, and each `ManuallyDrop` handle is explicitly dropped immediately after.
+        unsafe {
+            list7.Barrier(&[group]);
+            for barrier in barriers {
+                std::mem::ManuallyDrop::drop(&mut barrier.pResource);
+            }
+        }
+    };
+    if items.len() <= STACK_CAP {
+        let mut stack: [std::mem::MaybeUninit<D3D12_BUFFER_BARRIER>; STACK_CAP] =
+            [const { std::mem::MaybeUninit::uninit() }; STACK_CAP];
+        for (slot, &item) in stack.iter_mut().zip(items.iter()) {
+            slot.write(make(item));
+        }
+        // SAFETY: the first `items.len()` elements were just initialized.
+        let slice = unsafe {
+            std::slice::from_raw_parts_mut(stack.as_mut_ptr().cast::<D3D12_BUFFER_BARRIER>(), items.len())
+        };
+        submit(slice);
+    } else {
+        let mut raw: Vec<D3D12_BUFFER_BARRIER> = items.iter().copied().map(make).collect();
+        submit(&mut raw);
     }
 }
 

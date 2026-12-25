@@ -521,10 +521,227 @@ pub(crate) fn resolve_gpu_constant_slice<const N: usize>(
     read_constants(address, size).map(ConstantSlice::Cpu)
 }
 
-fn snapshot_water_bias(list: &HostList, source: energy::BufferSlice<'_>) -> Option<ID3D12Resource> {
+const WATER_BIAS_SLOT_BYTES: u64 = 1024;
+const WATER_BIAS_RING_SLOTS: usize = 64;
+const WATER_BIAS_POOL_BYTES: u64 = WATER_BIAS_SLOT_BYTES * WATER_BIAS_RING_SLOTS as u64;
+
+const _: () = assert!(WATER_BIAS_SLOT_BYTES as usize >= surfaces::BIAS_BYTES);
+const _: () = assert!(WATER_BIAS_SLOT_BYTES % 256 == 0);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BiasSlotState {
+    Free,
+    Pending,
+    InFlight(compat::QueueFence),
+}
+
+struct BiasSlotRing {
+    generation: u64,
+    next: usize,
+    dirty: bool,
+    slots: [BiasSlotState; WATER_BIAS_RING_SLOTS],
+}
+
+impl Default for BiasSlotRing {
+    fn default() -> Self {
+        Self {
+            generation: 1,
+            next: 0,
+            dirty: false,
+            slots: [BiasSlotState::Free; WATER_BIAS_RING_SLOTS],
+        }
+    }
+}
+
+impl BiasSlotRing {
+    fn acquire(&mut self, completed: impl Fn(usize) -> u64) -> Option<(u64, usize, bool)> {
+        let len = self.slots.len();
+        for step in 0..len {
+            let idx = (self.next + step) % len;
+            let free = match self.slots[idx] {
+                BiasSlotState::Free => true,
+                BiasSlotState::Pending => false,
+                BiasSlotState::InFlight(fence) => fence.reached(&completed),
+            };
+            if free {
+                self.slots[idx] = BiasSlotState::Pending;
+                self.next = (idx + 1) % len;
+                let was_dirty = self.dirty;
+                self.dirty = true;
+                return Some((self.generation, idx, was_dirty));
+            }
+        }
+        None
+    }
+
+    fn mark_fence(&mut self, generation: u64, idx: usize, fence: compat::QueueFence) {
+        if self.generation == generation
+            && let Some(slot) = self.slots.get_mut(idx)
+            && *slot == BiasSlotState::Pending
+        {
+            *slot = BiasSlotState::InFlight(fence);
+        }
+    }
+
+    fn release_pending(&mut self, generation: u64, idx: usize) {
+        if self.generation == generation
+            && let Some(slot) = self.slots.get_mut(idx)
+            && *slot == BiasSlotState::Pending
+        {
+            *slot = BiasSlotState::Free;
+        }
+    }
+
+    fn reset(&mut self) {
+        self.generation = self.generation.wrapping_add(1).max(1);
+        self.next = 0;
+        self.dirty = false;
+        self.slots = [BiasSlotState::Free; WATER_BIAS_RING_SLOTS];
+    }
+}
+
+struct WaterBiasPool {
+    buffer: Option<ID3D12Resource>,
+    ring: BiasSlotRing,
+}
+
+impl Default for WaterBiasPool {
+    fn default() -> Self {
+        Self {
+            buffer: None,
+            ring: BiasSlotRing::default(),
+        }
+    }
+}
+
+static WATER_BIAS_POOL: Mutex<WaterBiasPool> = Mutex::new(WaterBiasPool {
+    buffer: None,
+    ring: BiasSlotRing {
+        generation: 1,
+        next: 0,
+        dirty: false,
+        slots: [BiasSlotState::Free; WATER_BIAS_RING_SLOTS],
+    },
+});
+static WATER_BIAS_POOL_HITS: AtomicU64 = AtomicU64::new(0);
+static WATER_BIAS_POOL_FALLBACKS: AtomicU64 = AtomicU64::new(0);
+
+/// `LARP_RR_BIAS_POOL` (default ON; `=0` restores per-call 64 KiB `CreateCommittedResource`
+/// + `SYNC_ALL` barriers for A/B bisection).
+fn water_bias_pool_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_RR_BIAS_POOL")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
+}
+
+fn bias_pool_mark_fence(generation: u64, slot_idx: usize, fence: compat::QueueFence) {
+    let mut pool = WATER_BIAS_POOL.lock().unwrap_or_else(|e| e.into_inner());
+    pool.ring.mark_fence(generation, slot_idx, fence);
+}
+
+struct BiasSlotGuard {
+    generation: u64,
+    slot_idx: usize,
+    armed: bool,
+}
+
+impl BiasSlotGuard {
+    fn mark_fence(mut self, fence: compat::QueueFence) {
+        self.armed = false;
+        bias_pool_mark_fence(self.generation, self.slot_idx, fence);
+    }
+}
+
+impl Drop for BiasSlotGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut pool = WATER_BIAS_POOL.lock().unwrap_or_else(|e| e.into_inner());
+            pool.ring.release_pending(self.generation, self.slot_idx);
+        }
+    }
+}
+
+fn bias_pool_clear() {
+    let mut pool = WATER_BIAS_POOL.lock().unwrap_or_else(|e| e.into_inner());
+    pool.buffer = None;
+    pool.ring.reset();
+}
+
+fn acquire_water_bias_slot(device: &ID3D12Device) -> Option<(ID3D12Resource, u64, u64, usize, bool)> {
+    let mut pool = WATER_BIAS_POOL.lock().unwrap_or_else(|e| e.into_inner());
+    if pool.buffer.is_none() {
+        let buffer = hit::make_buffer(
+            device,
+            WATER_BIAS_POOL_BYTES,
+            D3D12_HEAP_TYPE_DEFAULT,
+            D3D12_RESOURCE_FLAG_NONE,
+            D3D12_RESOURCE_STATE_COMMON,
+        )
+        .ok()?;
+        pool.buffer = Some(buffer);
+        pool.ring.dirty = false;
+    }
+    let (generation, idx, was_dirty) = pool.ring.acquire(compat::capture_completed)?;
+    let buffer = pool.buffer.as_ref()?.clone();
+    Some((buffer, (idx as u64) * WATER_BIAS_SLOT_BYTES, generation, idx, was_dirty))
+}
+
+fn snapshot_water_bias(list: &HostList, source: energy::BufferSlice<'_>) -> Option<(ID3D12Resource, u64)> {
     let size = surfaces::BIAS_BYTES as u64;
     energy::validate_slice(&source, size as u32).ok()?;
     let host = crate::host::host()?;
+    use crate::barriers::{
+        ACCESS_COMMON, ACCESS_COPY_DEST, ACCESS_COPY_SOURCE, ACCESS_SHADER_RESOURCE, SYNC_ALL,
+        SYNC_COMPUTE_SHADING, SYNC_COPY,
+    };
+    if water_bias_pool_on()
+        && let Some((buffer, offset, generation, slot_idx, was_dirty)) = acquire_water_bias_slot(&host.device)
+    {
+        crate::rrraw::compat::flush_barriers(list);
+        list.materialize_pod_prefix(crate::host::frame_compiler::PodFallbackReason::Other);
+        // The title's buffer may be one no shader writes: only COMMON access is legal for every kind.
+        if was_dirty {
+            crate::rrraw::compat::record_whole_buffers(
+                &list.list7,
+                &[
+                    ([SYNC_ALL, SYNC_COPY], [ACCESS_COMMON, ACCESS_COPY_SOURCE], source.resource),
+                    ([SYNC_COMPUTE_SHADING, SYNC_COPY], [ACCESS_SHADER_RESOURCE, ACCESS_COPY_DEST], &buffer),
+                ],
+            );
+        } else {
+            crate::rrraw::compat::record_whole_buffers(
+                &list.list7,
+                &[([SYNC_ALL, SYNC_COPY], [ACCESS_COMMON, ACCESS_COPY_SOURCE], source.resource)],
+            );
+        }
+        // SAFETY: validated source range and dedicated non-overlapping pooled slot kept by `list` until fence completes.
+        unsafe { list.list.CopyBufferRegion(&buffer, offset, source.resource, source.offset, size) };
+        crate::rrraw::compat::record_whole_buffers(
+            &list.list7,
+            &[
+                ([SYNC_COPY, SYNC_ALL], [ACCESS_COPY_SOURCE, ACCESS_COMMON], source.resource),
+                ([SYNC_COPY, SYNC_COMPUTE_SHADING], [ACCESS_COPY_DEST, ACCESS_SHADER_RESOURCE], &buffer),
+            ],
+        );
+        let guard = BiasSlotGuard { generation, slot_idx, armed: true };
+        crate::rrraw::compat::after_signal(list, move |fence| guard.mark_fence(fence));
+        list.mark_gpu_work();
+        list.keep(source.resource);
+        list.keep(&buffer);
+        let hits = WATER_BIAS_POOL_HITS.fetch_add(1, Relaxed) + 1;
+        if hits == 1 || hits.is_multiple_of(512) {
+            tracing::info!(
+                rr_water_bias_pool_hits = hits,
+                rr_water_bias_pool_fallbacks = WATER_BIAS_POOL_FALLBACKS.load(Relaxed),
+                "rrraw: pooled 64 KiB water-bias snapshot active (LARP_RR_BIAS_POOL=0 disables)"
+            );
+        }
+        return Some((buffer, offset));
+    }
+    WATER_BIAS_POOL_FALLBACKS.fetch_add(1, Relaxed);
     let buffer = hit::make_buffer(
         &host.device, size, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_NONE,
         D3D12_RESOURCE_STATE_COMMON,
@@ -532,7 +749,6 @@ fn snapshot_water_bias(list: &HostList, source: energy::BufferSlice<'_>) -> Opti
     crate::rrraw::compat::flush_barriers(list);
     list.materialize_pod_prefix(crate::host::frame_compiler::PodFallbackReason::Other);
     // The title's buffer may be one no shader writes: only COMMON access is legal for every kind.
-    use crate::barriers::{ACCESS_COMMON, ACCESS_COPY_DEST, ACCESS_COPY_SOURCE, SYNC_ALL, SYNC_COPY};
     crate::rrraw::compat::record_whole_buffers(
         &list.list7,
         &[([SYNC_ALL, SYNC_COPY], [ACCESS_COMMON, ACCESS_COPY_SOURCE], source.resource)],
@@ -549,7 +765,7 @@ fn snapshot_water_bias(list: &HostList, source: energy::BufferSlice<'_>) -> Opti
     list.mark_gpu_work();
     list.keep(source.resource);
     list.keep(&buffer);
-    Some(buffer)
+    Some((buffer, 0))
 }
 
 /// Makes a texture of the raw reflections' own. One that could not be made is not tried again
@@ -760,9 +976,9 @@ pub(crate) fn dispatched(list: &HostList, program: u64, lookup: Lookup<'_>, boot
                     ConstantSlice::Cpu(bytes) => surfaces::Bias::of_bytes(&bytes),
                     gpu => {
                         let backing = gpu.gpu()?;
-                        let buffer = snapshot_water_bias(list, backing)?;
+                        let (buffer, offset) = snapshot_water_bias(list, backing)?;
                         surfaces::Bias::of_slice(energy::BufferSlice {
-                            resource: &buffer, offset: 0, size: surfaces::BIAS_BYTES as u32,
+                            resource: &buffer, offset, size: surfaces::BIAS_BYTES as u32,
                         })
                     }
                 }
@@ -1697,6 +1913,7 @@ fn drop_held() {
     seen.readbacks.clear();
     drop(seen);
     crate::rrraw::compat::rr_bridge::release_raw_picture();
+    bias_pool_clear();
     UNMADE.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clear();
     EVAL_RAW.store(false, Relaxed);
 }
@@ -1725,7 +1942,7 @@ mod tests {
             mapped.add(bias_at as usize).cast::<u32>().write_unaligned(0.375f32.to_bits());
             list.list.CopyBufferRegion(&source, 0, &upload, 0, size);
         }
-        let snapshot = snapshot_water_bias(&list, energy::BufferSlice {
+        let (snapshot, snap_off) = snapshot_water_bias(&list, energy::BufferSlice {
             resource: &source, offset: 0, size: size as u32,
         }).unwrap();
         assert_ne!(snapshot, source);
@@ -1736,12 +1953,12 @@ mod tests {
         crate::rrraw::compat::record_whole_buffers(
             &list.list7,
             &[(
-                [crate::barriers::SYNC_ALL, crate::barriers::SYNC_COPY],
+                [crate::barriers::SYNC_COMPUTE_SHADING, crate::barriers::SYNC_COPY],
                 [crate::barriers::ACCESS_SHADER_RESOURCE, crate::barriers::ACCESS_COPY_SOURCE],
                 &snapshot,
             )],
         );
-        unsafe { list.list.CopyBufferRegion(&readback, 0, &snapshot, bias_at, 4) };
+        unsafe { list.list.CopyBufferRegion(&readback, 0, &snapshot, snap_off + bias_at, 4) };
         list.close();
         crate::rrraw::compat::wait_for_test(&host, &[&list]);
         let mut mapped = std::ptr::null_mut();
@@ -1750,6 +1967,38 @@ mod tests {
             assert_eq!(mapped.cast::<u32>().read_unaligned(), 0.375f32.to_bits());
             readback.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }));
         }
+    }
+
+    #[test]
+    fn rrraw_bias_slot_ring_respects_pending_fence_device_loss_and_generation() {
+        let mut ring = BiasSlotRing::default();
+        let (g0, i0, d0) = ring.acquire(|_| 0).unwrap();
+        assert_eq!((i0, d0), (0, false));
+        let (g1, i1, d1) = ring.acquire(|_| 0).unwrap();
+        assert_eq!((g1, i1, d1), (g0, 1, true));
+        // Fill remaining 62 slots; full ring returns None instead of aliasing.
+        for expected in 2..WATER_BIAS_RING_SLOTS {
+            assert_eq!(ring.acquire(|_| 0).unwrap().1, expected);
+        }
+        assert!(ring.acquire(|_| 0).is_none());
+        // Mark slot 0 fenced at 10; pending/unreached/device-loss (u64::MAX) never reclaim.
+        ring.mark_fence(g0, 0, compat::QueueFence { queue: 0, value: 10 });
+        assert!(ring.acquire(|_| 9).is_none());
+        assert!(ring.acquire(|_| u64::MAX).is_none());
+        // Reaches fence 10 -> reuses slot 0.
+        assert_eq!(ring.acquire(|_| 10).unwrap().1, 0);
+        // Reset bumps generation so stale callbacks are ignored.
+        ring.reset();
+        let (g_new, idx_new, d_new) = ring.acquire(|_| 0).unwrap();
+        assert_ne!(g_new, g0);
+        assert_eq!((idx_new, d_new), (0, false));
+        ring.mark_fence(g0, 0, compat::QueueFence { queue: 0, value: 1 });
+        assert_eq!(ring.slots[0], BiasSlotState::Pending);
+        // Unsubmitted command-list drop releases Pending immediately without leaking slots.
+        ring.release_pending(g0, 0);
+        assert_eq!(ring.slots[0], BiasSlotState::Pending);
+        ring.release_pending(g_new, 0);
+        assert_eq!(ring.slots[0], BiasSlotState::Free);
     }
 
     #[test]
