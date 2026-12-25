@@ -300,6 +300,65 @@ static CBUFFER_ROWS_FUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::Ato
 static LOOP_GUARD_BREAKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static WAVEC_IR_STAGE0_LOGGED: std::sync::Once = std::sync::Once::new();
 
+// FN2-4E-IR unified Stage 0 counters.
+static INVERSE_SELECT_APPLIED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static CBUF_DWORD_DIRECT_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static HALF_INDEPENDENT_SPLIT_HITS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static OWN_PART_LDS_BARRIERS_DROPPED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static CONSERVATIVE_DEPTH_APPLIED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static MESH_COUNTS_NON_UNIFORM_REJECTED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static RECT_SKIP_BUILT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static FN2_4E_STAGE0_LOGGED: std::sync::Once = std::sync::Once::new();
+
+pub(crate) fn record_cbuffer_dword_direct_hit(n: u64) {
+    CBUF_DWORD_DIRECT_HITS.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(crate) fn record_half_independent_split_hit(n: u64) {
+    HALF_INDEPENDENT_SPLIT_HITS.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(crate) fn record_own_part_lds_barrier_dropped(n: u64) {
+    OWN_PART_LDS_BARRIERS_DROPPED.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(crate) fn record_conservative_depth_applied(n: u64) {
+    CONSERVATIVE_DEPTH_APPLIED.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(crate) fn record_mesh_counts_non_uniform_rejected(n: u64) {
+    MESH_COUNTS_NON_UNIFORM_REJECTED.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(crate) fn record_rect_skip_built(n: u64) {
+    RECT_SKIP_BUILT.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Always-on Stage 0 counters for Wave `FN2-4E-IR`:
+/// `(inverse_select_applied, cbuffer_dword_direct_hits, half_independent_split_hits,
+///   own_part_lds_barriers_dropped, conservative_depth_applied,
+///   mesh_counts_non_uniform_rejected, rect_skip_built)`.
+pub fn fn2_4e_ir_stage0_stats() -> (u64, u64, u64, u64, u64, u64, u64) {
+    (
+        INVERSE_SELECT_APPLIED.load(std::sync::atomic::Ordering::Relaxed),
+        CBUF_DWORD_DIRECT_HITS.load(std::sync::atomic::Ordering::Relaxed),
+        HALF_INDEPENDENT_SPLIT_HITS.load(std::sync::atomic::Ordering::Relaxed),
+        OWN_PART_LDS_BARRIERS_DROPPED.load(std::sync::atomic::Ordering::Relaxed),
+        CONSERVATIVE_DEPTH_APPLIED.load(std::sync::atomic::Ordering::Relaxed),
+        MESH_COUNTS_NON_UNIFORM_REJECTED.load(std::sync::atomic::Ordering::Relaxed),
+        RECT_SKIP_BUILT.load(std::sync::atomic::Ordering::Relaxed),
+    )
+}
+
+fn inverse_select_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| env_switch_default_on("LARP_INVERSE_SELECT"))
+}
+
 pub(super) fn record_f32_zero_mul_propagated(n: u64) {
     F32_ZERO_MUL_PROPAGATED.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
 }
@@ -3313,6 +3372,22 @@ impl Module {
                 ));
             });
         }
+        let (inv_sel, cbuf_dw, half_ind, own_part, cons_d, mesh_nu, rect_skip) =
+            fn2_4e_ir_stage0_stats();
+        if inv_sel != 0
+            || cbuf_dw != 0
+            || half_ind != 0
+            || own_part != 0
+            || cons_d != 0
+            || mesh_nu != 0
+            || rect_skip != 0
+        {
+            FN2_4E_STAGE0_LOGGED.call_once(|| {
+                larp_core::out::stderr(format_args!(
+                    "larp-shader: stage0 fn2_4e inverse_select={inv_sel} cbuf_dword_direct={cbuf_dw} half_independent_split={half_ind} own_part_lds_dropped={own_part} conservative_depth={cons_d} mesh_counts_non_uniform={mesh_nu} rect_skip_built={rect_skip}\n"
+                ));
+            });
+        }
         (
             OptSummary {
                 used_sink_remat,
@@ -4710,6 +4785,81 @@ impl Module {
                 });
             }
             self.blocks[b].body = body;
+        }
+    }
+
+    /// `W20D-4c` (`09-darner 73c3d781`): returns `(offset_in_row, aligned_base)`
+    /// when byte address `a` has a proven offset mod 16 (`0 | 4 | 8 | 12`):
+    /// - `None` if unknown or not dword-aligned.
+    /// - `Some((off, None))` for pure constants `k` (`off = k & 15`).
+    /// - `Some((off, Some((base, hi))))` where `base` is 16-byte aligned and
+    ///   `a == base + hi + off` (mod 2^32, `hi & 15 == 0`, so `(base + hi) >> 4 == a >> 4`).
+    pub(crate) fn row_place(&self, a: V) -> Option<(u32, Option<(V, u32)>)> {
+        fn is_aligned_16(m: &Module, v: V, depth: u8) -> bool {
+            if let Some((32, k)) = m.int_k(v) {
+                return (k & 15) == 0;
+            }
+            if depth == 0 {
+                return false;
+            }
+            let V::Inst(id) = v else { return false };
+            match m.insts[id as usize].op {
+                Op::Bin(Bin::Shl, _, s) => m.int_k(s).is_some_and(|(_, k)| k >= 4 && k < 32),
+                Op::Bin(Bin::Mul, x, y) => {
+                    m.int_k(x).is_some_and(|(_, k)| (k & 15) == 0)
+                        || m.int_k(y).is_some_and(|(_, k)| (k & 15) == 0)
+                }
+                Op::Bin(Bin::And, x, y) => {
+                    m.int_k(x).is_some_and(|(_, k)| (k & 15) == 0)
+                        || m.int_k(y).is_some_and(|(_, k)| (k & 15) == 0)
+                }
+                Op::Bin(Bin::Add | Bin::Or, x, y) => {
+                    is_aligned_16(m, x, depth - 1) && is_aligned_16(m, y, depth - 1)
+                }
+                _ => false,
+            }
+        }
+        if let Some((32, k)) = self.int_k(a) {
+            let k = k as u32;
+            return ((k & 3) == 0).then_some((k & 15, None));
+        }
+        let V::Inst(id) = a else { return None };
+        match self.insts[id as usize].op {
+            Op::Bin(Bin::Add, x, y) => {
+                if let Some((32, k)) = self.int_k(y)
+                    && (k & 3) == 0
+                    && is_aligned_16(self, x, 6)
+                {
+                    let k = k as u32;
+                    return Some((k & 15, Some((x, k & !15))));
+                }
+                if let Some((32, k)) = self.int_k(x)
+                    && (k & 3) == 0
+                    && is_aligned_16(self, y, 6)
+                {
+                    let k = k as u32;
+                    return Some((k & 15, Some((y, k & !15))));
+                }
+                is_aligned_16(self, a, 6).then_some((0, Some((a, 0))))
+            }
+            Op::Bin(Bin::Or, x, y) => {
+                if let Some((32, k)) = self.int_k(y)
+                    && (k & 3) == 0
+                    && k < 16
+                    && is_aligned_16(self, x, 6)
+                {
+                    return Some((k as u32, Some((x, 0))));
+                }
+                if let Some((32, k)) = self.int_k(x)
+                    && (k & 3) == 0
+                    && k < 16
+                    && is_aligned_16(self, y, 6)
+                {
+                    return Some((k as u32, Some((y, 0))));
+                }
+                is_aligned_16(self, a, 6).then_some((0, Some((a, 0))))
+            }
+            _ => is_aligned_16(self, a, 6).then_some((0, Some((a, 0)))),
         }
     }
 
@@ -18390,10 +18540,122 @@ impl Module {
         matches!(v, V::Const(i) if self.consts[i as usize].1 == Const::Undef)
     }
 
-    /// Rewrites single-use `select i1 (c, a, and(a, b))` into `and(a, or(c, b))`
-    /// and `select i1 (c, or(a, b), a)` into `or(a, and(c, b))` in place (`15-larpception`),
+    /// If `v` is `xor(x, true)` on `i1`, returns `Some(x)`.
+    fn is_i1_not(&self, v: V) -> Option<V> {
+        let V::Inst(id) = v else { return None };
+        if self.int_bits(self.insts[id as usize].ty) != Some(1) {
+            return None;
+        }
+        let Op::Bin(Bin::Xor, a, b) = self.insts[id as usize].op else {
+            return None;
+        };
+        if self.int_k(b) == Some((1, 1)) {
+            Some(a)
+        } else if self.int_k(a) == Some((1, 1)) {
+            Some(b)
+        } else {
+            None
+        }
+    }
+
+    /// Conservative check that an `i1` value cannot be `undef`/poison before
+    /// exposing it to an eager `and`/`or` (outside a masking `select`).
+    fn i1_defined_for_eager(&self, v: V, depth: u8) -> bool {
+        match v {
+            V::Const(i) => matches!(self.consts.get(i as usize), Some((_, Const::Int(_)))),
+            V::Inst(id) if depth > 0 => match self.insts[id as usize].op {
+                Op::Bin(Bin::And | Bin::Or | Bin::Xor, a, b) => {
+                    self.i1_defined_for_eager(a, depth - 1)
+                        && self.i1_defined_for_eager(b, depth - 1)
+                }
+                Op::Select(c, t, f) => {
+                    self.i1_defined_for_eager(c, depth - 1)
+                        && self.i1_defined_for_eager(t, depth - 1)
+                        && self.i1_defined_for_eager(f, depth - 1)
+                }
+                Op::Cmp(_, a, b) => !self.is_undef_val(a) && !self.is_undef_val(b),
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    /// `W20D-3c` (`02-larpcity #727`): factor inverse conditions at boolean `select`
+    /// (`select(c, !f, f) -> xor(c, f)`, `select(c, t, true) -> or(!c, t)`,
+    /// `select(c, false, f) -> and(!c, f)`, and factored `and`/`or` arms), keeping
+    /// the masking `select` when an extra operand is not proven poison-free.
+    fn inverse_select(&mut self, b: usize, c: V, t: V, f: V, uses: &[u32]) -> Option<Op> {
+        if self.is_i1_not(t) == Some(f) {
+            return Some(Op::Bin(Bin::Xor, c, f));
+        }
+        let (outer, other, shared) = if self.is_i1_not(f) == Some(t) {
+            (Bin::Xor, t, None)
+        } else if self.int_k(f) == Some((1, 1)) && self.int_k(t).is_none() {
+            (Bin::Or, t, None)
+        } else if self.int_k(t) == Some((1, 0)) && self.int_k(f).is_none() {
+            (Bin::And, f, None)
+        } else {
+            let mut found = None;
+            for (arm, common, op) in [(t, f, Bin::And), (f, t, Bin::Or)] {
+                if let V::Inst(i) = arm
+                    && uses[i as usize] == 1
+                    && let Op::Bin(kind, x, y) = self.insts[i as usize].op
+                    && kind == op
+                    && (x == common || y == common)
+                {
+                    found = Some((op, if x == common { y } else { x }, Some(common)));
+                    break;
+                }
+            }
+            found?
+        };
+        if other == c || self.is_undef_val(other) {
+            return None;
+        }
+        let inner = match (shared, outer) {
+            (Some(_), Bin::And) => Bin::Or,
+            (Some(_), Bin::Or) => Bin::And,
+            _ => outer,
+        };
+        let eager = inner == Bin::Xor || self.i1_defined_for_eager(other, 4);
+        if !eager {
+            let common = shared?;
+            let identity = self.bool(outer == Bin::And);
+            let term = if outer == Bin::And {
+                self.select(b, c, other, identity)
+            } else {
+                self.select(b, c, identity, other)
+            };
+            return Some(Op::Bin(outer, common, term));
+        }
+        let yes = self.bool(true);
+        let (op, a, bval) = if inner != Bin::Xor
+            && let Some(x) = self.is_i1_not(other)
+        {
+            // De Morgan avoids a second negated input.
+            let dual = if inner == Bin::And {
+                Bin::Or
+            } else {
+                Bin::And
+            };
+            (Bin::Xor, self.bin(b, dual, c, x), yes)
+        } else {
+            (inner, self.bin(b, Bin::Xor, c, yes), other)
+        };
+        Some(if let Some(common) = shared {
+            Op::Bin(outer, common, self.bin(b, op, a, bval))
+        } else {
+            Op::Bin(op, a, bval)
+        })
+    }
+
+    /// Factor inverse conditions at the select (`W20D-3c`), then rewrite single-use
+    /// `select i1 (c, a, and(a, b))` into `and(a, or(c, b))` and
+    /// `select i1 (c, or(a, b), a)` into `or(a, and(c, b))` in place (`15-larpception`),
     /// unlocking `FACTS` `learn(And/Or)` and CSE.
     fn factor_select_i1(&mut self) -> bool {
+        let factor_inverse =
+            inverse_select_enabled() && !crate::emit::lower::host_runs_wave64();
         let n_insts = self.insts.len();
         if self.blocks.is_empty() || n_insts == 0 {
             return false;
@@ -18436,6 +18698,7 @@ impl Module {
                 continue;
             }
             let body_len = self.blocks[b].body.len();
+            let mut inserts: Vec<(usize, std::ops::Range<usize>)> = Vec::new();
             for idx in 0..body_len {
                 let id = self.blocks[b].body[idx];
                 let ty = self.insts[id as usize].ty;
@@ -18450,6 +18713,18 @@ impl Module {
                     || self.is_undef_val(t)
                     || self.is_undef_val(f)
                 {
+                    continue;
+                }
+                let before = self.blocks[b].body.len();
+                if factor_inverse && let Some(op) = self.inverse_select(b, c, t, f, &use_count) {
+                    self.insts[id as usize].op = op;
+                    let after = self.blocks[b].body.len();
+                    if before < after {
+                        inserts.push((idx, before..after));
+                    }
+                    mutated[id as usize] = true;
+                    changed = true;
+                    INVERSE_SELECT_APPLIED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     continue;
                 }
                 let c_doms_u = |u: u32| -> bool {
@@ -18522,6 +18797,21 @@ impl Module {
                         changed = true;
                     }
                 }
+            }
+            if !inserts.is_empty() {
+                let old_body = std::mem::take(&mut self.blocks[b].body);
+                let mut new_body = Vec::with_capacity(old_body.len());
+                let mut ins_i = 0;
+                for (pos, &inst_id) in old_body[..body_len].iter().enumerate() {
+                    if let Some((at, range)) = inserts.get(ins_i)
+                        && *at == pos
+                    {
+                        new_body.extend_from_slice(&old_body[range.clone()]);
+                        ins_i += 1;
+                    }
+                    new_body.push(inst_id);
+                }
+                self.blocks[b].body = new_body;
             }
         }
         changed
@@ -29157,5 +29447,74 @@ mod b2_blackwell_pipeline_tests {
             let sat = s.op(e, "unary.f32", Attr::ReadNone, f32t, 7, &[diff]);
             assert_eq!(s.m.rest_of_max(sat), None);
         }
+    }
+
+    #[test]
+    fn inverse_select_truth_tables_and_undef_safety() {
+        for case in 0..4u8 {
+            let mut s = Shader::new(false);
+            let e = s.entry;
+            let i32t = s.t.i32;
+            let ptr = s.m.global("in", i32t, 3);
+            let x = s.m.load(e, ptr);
+            let y = s.m.load(e, ptr);
+            let k0 = s.m.i32(0);
+            let k1 = s.m.i32(1);
+            let c = s.m.cmp(e, pred::EQ, x, k0);
+            let o = s.m.cmp(e, pred::EQ, y, k1);
+            let yes = s.m.bool(true);
+            let no = s.m.bool(false);
+            let out = match case {
+                0 => {
+                    let not_o = s.m.bin(e, Bin::Xor, o, yes);
+                    s.m.select(e, c, not_o, o)
+                }
+                1 => {
+                    let not_o = s.m.bin(e, Bin::Xor, o, yes);
+                    s.m.select(e, c, o, not_o)
+                }
+                2 => s.m.select(e, c, o, yes),
+                _ => s.m.select(e, c, no, o),
+            };
+            let _ = s.m.cast(e, Cast::ZExt, out, i32t);
+            s.m.terminate(e, Term::Ret);
+            let before = fn2_4e_ir_stage0_stats().0;
+            assert!(s.m.factor_select_i1(), "case {case}");
+            let after = fn2_4e_ir_stage0_stats().0;
+            assert!(after >= before + 1, "case {case} counter");
+            let V::Inst(id) = out else { panic!("expected inst") };
+            assert!(
+                !matches!(s.m.insts[id as usize].op, Op::Select(..)),
+                "case {case} still select: {:?}",
+                s.m.insts[id as usize].op
+            );
+        }
+    }
+
+    #[test]
+    fn row_place_matches_aligned_cbuffer_addresses() {
+        let mut s = Shader::new(false);
+        let e = s.entry;
+        let ptr = s.m.global("in", s.t.i32, 3);
+        let idx = s.m.load(e, ptr);
+        let k4 = s.m.i32(4);
+        let k8 = s.m.i32(8);
+        let k20 = s.m.i32(20);
+        let k32 = s.m.i32(32);
+        let base_shl = s.m.bin(e, Bin::Shl, idx, k4);
+        let base_mul = s.m.bin(e, Bin::Mul, idx, k32);
+        let addr_shl_8 = s.m.bin(e, Bin::Add, base_shl, k8);
+        let addr_mul_20 = s.m.bin(e, Bin::Add, base_mul, k20);
+        let addr_or_4 = s.m.bin(e, Bin::Or, base_shl, k4);
+        let unaligned = s.m.bin(e, Bin::Add, idx, k4);
+
+        assert_eq!(s.m.row_place(k20), Some((4, None)));
+        assert_eq!(s.m.row_place(base_shl), Some((0, Some((base_shl, 0)))));
+        assert_eq!(s.m.row_place(addr_shl_8), Some((8, Some((base_shl, 0)))));
+        assert_eq!(s.m.row_place(addr_mul_20), Some((4, Some((base_mul, 16)))));
+        assert_eq!(s.m.row_place(addr_or_4), Some((4, Some((base_shl, 0)))));
+        assert_eq!(s.m.row_place(unaligned), None);
+        let k3 = s.m.i32(3);
+        assert_eq!(s.m.row_place(k3), None);
     }
 }

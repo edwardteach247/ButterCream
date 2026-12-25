@@ -6080,6 +6080,7 @@ fn lds_meetings(
             if all[b] && !all[t] {
                 let r = find(&mut region, t);
                 meet[b].exit |= reads[r] || writes[r];
+                meet[b].exit_reads |= reads[r];
                 meet[b].exit_writes |= writes[r];
             } else if !all[b] && all[t] {
                 let r = find(&mut region, b);
@@ -6097,6 +6098,8 @@ struct Meetings {
     start: bool,
     /// They meet before its exit: it enters a region with LDS accesses.
     exit: bool,
+    /// One of the regions it enters reads LDS.
+    exit_reads: bool,
     /// One of the regions it enters writes LDS.
     exit_writes: bool,
 }
@@ -7237,6 +7240,17 @@ fn lds_left_out(
     meet: Option<&[Meetings]>,
     threads: [u32; 3],
 ) -> LdsLeft {
+    lds_left_out_with(p, st, all, meet, threads, false)
+}
+
+fn lds_left_out_with(
+    p: &Program,
+    st: &Structured,
+    all: &[bool],
+    meet: Option<&[Meetings]>,
+    threads: [u32; 3],
+    own_part: bool,
+) -> LdsLeft {
     let n = p.blocks.len().min(st.exits.len()).min(all.len());
     let none = Meetings::default();
     let meet_at = |b: usize| meet.map_or(none, |m| m.get(b).copied().unwrap_or(none));
@@ -7647,7 +7661,12 @@ fn lds_left_out(
     let walk = |b: usize, mut s: LdsState, mut left: Option<&mut LdsLeft>| -> LdsState {
         let m = meet_at(b);
         if m.start {
-            if !s.dirty_write() || (smart_writes && matches!(s.actor, LdsActor::Single(_))) {
+            if own_part {
+                if let Some(l) = left.as_deref_mut() {
+                    l.start[b] = true;
+                    super::bitcode::opt::record_own_part_lds_barrier_dropped(1);
+                }
+            } else if !s.dirty_write() || (smart_writes && matches!(s.actor, LdsActor::Single(_))) {
                 if let Some(l) = left.as_deref_mut() {
                     l.start[b] = true;
                 }
@@ -7688,11 +7707,15 @@ fn lds_left_out(
                     let same_const = const_word.is_some() && last_const_write == const_word;
                     if lowered
                         && own(b)
-                        && ((smart_writes && (!s.any() || same_single || disjoint_from_burst))
+                        && ((own_part && !s.read)
+                            || (smart_writes && (!s.any() || same_single || disjoint_from_burst))
                             || same_const)
                     {
                         if let Some(l) = left.as_deref_mut() {
                             l.reads.insert((b, i));
+                            if own_part && s.write {
+                                super::bitcode::opt::record_own_part_lds_barrier_dropped(1);
+                            }
                         }
                         s.write = true;
                         s.actor = if s.actor == LdsActor::None { act } else { s.actor.join(act) };
@@ -7716,14 +7739,18 @@ fn lds_left_out(
                 LdsUse::CommAtomic(k) => {
                     last_const_write = None;
                     let bit = 1u8 << k;
-                    let can_omit = smart_writes
-                        && (same_single
-                            || (!s.read && !s.write && (s.atomics == 0 || s.atomics == bit))
-                            || disjoint_from_burst);
+                    let can_omit = (own_part && !s.read)
+                        || (smart_writes
+                            && (same_single
+                                || (!s.read && !s.write && (s.atomics == 0 || s.atomics == bit))
+                                || disjoint_from_burst));
                     if lowered && own(b) {
                         if can_omit {
                             if let Some(l) = left.as_deref_mut() {
                                 l.reads.insert((b, i));
+                                if own_part && s.write {
+                                    super::bitcode::opt::record_own_part_lds_barrier_dropped(1);
+                                }
                             }
                             s.atomics |= bit;
                             s.actor = if s.actor == LdsActor::None { act } else { s.actor.join(act) };
@@ -7778,25 +7805,38 @@ fn lds_left_out(
             }
         }
         if m.exit {
-            let ea = exit_actor[b];
-            let exit_same_single = smart_writes
-                && matches!((s.actor, ea), (LdsActor::Single(a), LdsActor::Single(c)) if a == c);
-            let omit = exit_same_single
-                || if m.exit_writes {
-                    smart_writes && !s.any()
-                } else {
-                    !s.dirty_write()
-                };
-            if omit {
-                if let Some(l) = left.as_deref_mut() {
+            if own_part {
+                let conflict =
+                    (m.exit_reads && s.dirty_write()) || (m.exit_writes && s.read);
+                if conflict {
+                    s = LdsState::default();
+                } else if let Some(l) = left.as_deref_mut() {
                     l.exit[b] = true;
+                    super::bitcode::opt::record_own_part_lds_barrier_dropped(1);
                 }
-                if !m.exit_writes && !exit_same_single {
-                    s.read = true;
-                    s.actor = if s.actor == LdsActor::None { ea } else { s.actor.join(ea) };
-                }
+                s.read |= m.exit_reads;
+                s.write |= m.exit_writes;
             } else {
-                s = LdsState::default();
+                let ea = exit_actor[b];
+                let exit_same_single = smart_writes
+                    && matches!((s.actor, ea), (LdsActor::Single(a), LdsActor::Single(c)) if a == c);
+                let omit = exit_same_single
+                    || if m.exit_writes {
+                        smart_writes && !s.any()
+                    } else {
+                        !s.dirty_write()
+                    };
+                if omit {
+                    if let Some(l) = left.as_deref_mut() {
+                        l.exit[b] = true;
+                    }
+                    if !m.exit_writes && !exit_same_single {
+                        s.read = true;
+                        s.actor = if s.actor == LdsActor::None { ea } else { s.actor.join(ea) };
+                    }
+                } else {
+                    s = LdsState::default();
+                }
             }
         }
         s
@@ -7906,7 +7946,7 @@ fn holds_only_with(st: &Structured, b: Bool, a: Atom, memo: &mut HashMap<(Bool, 
 
 /// Masks held as numbers or constant lane sets in guards or lane branches: the lane tests its
 /// own bit by its console lane.
-fn lane_constant_masks(st: &Structured) -> bool {
+pub(super) fn lane_constant_masks(st: &Structured) -> bool {
     let whens = st.exits.iter().filter_map(|e| match *e {
         LaneExit::Branch { when, .. } => Some(when),
         _ => None,
@@ -9582,6 +9622,52 @@ fn unsupported(offset: usize, what: Why) -> Stop {
 /// or such an output), which the host cannot test before it has run.
 /// Without it the host tests after the program, and what the program
 /// stores through unordered views is stored for pixels the test rejects.
+/// `L12-bloody 20c0057`: upgrade pixel `SV_Depth` (`17`) to `SV_DepthLessEqual` (`18`)
+/// or `SV_DepthGreaterEqual` (`19`) from `DB_SHADER_CONTROL.CONSERVATIVE_Z_EXPORT`
+/// (bits 13..=14 when `Z_EXPORT_ENABLE` bit 0 is set; default ON,
+/// `LARP_CONSERVATIVE_DEPTH=0` disables).
+fn conservative_depth_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_switch_default_on("LARP_CONSERVATIVE_DEPTH"))
+}
+
+fn conservative_depth_mode(io: &StageIo) -> Option<u8> {
+    const DB_Z_EXPORT_ENABLE: u32 = 1;
+    let StageIo::Ps {
+        db_shader_control, ..
+    } = io
+    else {
+        return None;
+    };
+    if db_shader_control & DB_Z_EXPORT_ENABLE == 0 {
+        return None;
+    }
+    match (db_shader_control >> 13) & 3 {
+        1 => Some(18), // SV_DepthLessEqual
+        2 => Some(19), // SV_DepthGreaterEqual
+        _ => None,
+    }
+}
+
+/// `W20D-4a` (`09-darner 8ea42618`): compute shaders where every LDS write goes
+/// to a slice no other thread writes (exposure grid `0xfd46_5200_3220_8bed`:
+/// 8x8, 32 dwords/thread at `(8x+y)*128`, clamped via `v_min_u32 31`).
+/// Note: runs as `Rule::LanePairs` on `by_hash/whole.rs:289`; this applies on
+/// split-wave Wave32 fallback paths (`LARP_OWN_PART_LDS=0` disables).
+const OWN_PART_LDS: &[u64] = &[0xfd46_5200_3220_8bed];
+
+fn own_part_lds_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_switch_default_on("LARP_OWN_PART_LDS"))
+}
+
+/// `W20D-4c` (`09-darner 73c3d781`): direct 16-byte-row extraction for computed
+/// constant-buffer dword reads (default ON, `LARP_CBUF_DWORD=0` disables).
+fn cbuffer_dword_direct_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_switch_default_on("LARP_CBUF_DWORD"))
+}
+
 pub(super) fn early_depth(io: &StageIo, outputs: &[SigElement]) -> bool {
     const DEPTH_BEFORE_SHADER: u32 = 1 << 12;
     // Z_EXPORT_ENABLE, STENCIL_TEST_VAL_EXPORT_ENABLE,
@@ -9962,6 +10048,28 @@ impl<'a> Lower<'a> {
                 half: false,
             });
         }
+        if s.pixel
+            && conservative_depth_enabled()
+            && let Some(depth_kind) = conservative_depth_mode(&x.native.io)
+        {
+            let mut upgraded = false;
+            for e in &mut s.outputs {
+                if e.kind == 17 {
+                    e.kind = depth_kind;
+                    upgraded = true;
+                }
+            }
+            if upgraded {
+                // DXIL requires centroid (5) or per-sample (7) SV_Position interpolation
+                // whenever conservative depth is declared (matching `emit/mod.rs:3736`).
+                for e in s.inputs.iter_mut().filter(|e| e.kind == 3) {
+                    if !matches!(e.interp, 5 | 7) {
+                        e.interp = 5;
+                    }
+                }
+                super::bitcode::opt::record_conservative_depth_applied(1);
+            }
+        }
         if !quad_mask && early_depth(&x.native.io, &x.outputs) {
             s.flags |= flags::EARLY_DEPTH;
         }
@@ -10017,6 +10125,7 @@ impl<'a> Lower<'a> {
             StageIo::Ms(ms) if expanded => Some(([ms.threads, 1, 1], ms.lds_bytes.div_ceil(4), false)),
             _ => None,
         };
+        let mut pre_own_bits: Option<super::own_bits::OwnBits> = None;
         if let Some((cs_threads, init_lds_dwords, is_real_cs)) = compute_like {
             s.threads = Some(cs_threads);
             s.lds_dwords = init_lds_dwords;
@@ -10076,7 +10185,7 @@ impl<'a> Lower<'a> {
             // masks), nor when LDS may be shared within the console wave without barriers (a
             // group over 32 threads with LDS): those still need 64-lane waves.
             if wave == 64 && host_uses_wave32() && (console_lanes || one_wave && s.lds_dwords > 0) {
-                let crosses = insts().any(|i| {
+                let mut crosses = insts().any(|i| {
                     let n = i.name();
                     n.starts_with("v_mbcnt")
                         || matches!(n, "v_readlane_b32" | "v_writelane_b32")
@@ -10084,6 +10193,18 @@ impl<'a> Lower<'a> {
                         || reads_mask_as_data(x.st, i)
                 }) || lane_constant_masks(x.st)
                     || !x.st.wide.is_empty();
+                if crosses
+                    && s.lds_dwords == 0
+                    && is_real_cs
+                    && !LOCAL_WAVES.get()
+                    && super::own_bits::half_independent_split_enabled()
+                {
+                    let ob = super::own_bits::find(p, x.st);
+                    if super::own_bits::half_independent_split(p, x.st, &ob, s.lds_dwords) {
+                        crosses = false;
+                    }
+                    pre_own_bits = Some(ob);
+                }
                 if !crosses && (s.lds_dwords == 0 || group <= 32) {
                     wave = 32;
                 } else {
@@ -10186,7 +10307,16 @@ impl<'a> Lower<'a> {
                                     Some((blocks, meet)) => (&blocks[..], Some(&meet[..])),
                                     None => (&all[..], None),
                                 };
-                                lds_left = lds_left_out(p, x.st, blocks, meet, cs_threads);
+                                let own_part = own_part_lds_enabled()
+                                    && OWN_PART_LDS.contains(&super::by_hash::current_hash());
+                                lds_left = lds_left_out_with(
+                                    p,
+                                    x.st,
+                                    blocks,
+                                    meet,
+                                    cs_threads,
+                                    own_part,
+                                );
                             }
                             if crosses {
                                 // lanes 32..63 are the other host wave: masks, lane reads and lane
@@ -10467,11 +10597,15 @@ impl<'a> Lower<'a> {
                 }
             }
         }
-        let own_bits: super::own_bits::OwnBits = match &exchange {
-            Some((_, false, _)) if !LOCAL_WAVES.get() => {
-                super::own_bits::find(p, x.st)
+        let own_bits: super::own_bits::OwnBits = if let Some(ob) = pre_own_bits {
+            ob
+        } else {
+            match &exchange {
+                Some((_, false, _)) if !LOCAL_WAVES.get() => {
+                    super::own_bits::find(p, x.st)
+                }
+                _ => Default::default(),
             }
-            _ => Default::default(),
         };
         let mut per_lane = x.res.waterfall.reads.clone();
         per_lane.extend(own_bits.totals.iter().chain(&own_bits.alike).copied());
@@ -20034,8 +20168,24 @@ impl<'a> Lower<'a> {
     /// The dword at a computed byte address of a constant buffer.
     fn cbuffer_dword(&mut self, h: V, a: V) -> V {
         let c = self.cur;
+        // W20D-4c (`CBUF_DWORD`): if `a` has a proven byte offset mod 16, read the
+        // aligned row base directly (so sibling dwords share one `cbufferLoadLegacy`)
+        // and extract the lane instead of emitting `lshr`/`and`/3x `icmp`+`select`.
+        let known = if cbuffer_dword_direct_enabled() {
+            self.s.m.row_place(a)
+        } else {
+            None
+        };
+        let row_addr = match known {
+            Some((_, Some((base, 0)))) => base,
+            Some((_, Some((base, hi)))) => {
+                let k = self.s.m.i32(hi);
+                self.s.m.bin(c, Bin::Add, base, k)
+            }
+            _ => a,
+        };
         let four = self.s.m.i32(4);
-        let ri = self.s.m.bin(c, Bin::LShr, a, four);
+        let ri = self.s.m.bin(c, Bin::LShr, row_addr, four);
         let r = self.s.op(
             c,
             "cbufferLoadLegacy.i32",
@@ -20044,6 +20194,10 @@ impl<'a> Lower<'a> {
             59,
             &[h, ri],
         );
+        if let Some((place, _)) = known {
+            super::bitcode::opt::record_cbuffer_dword_direct_hit(1);
+            return self.s.m.extract(c, r, place / 4);
+        }
         let two = self.s.m.i32(2);
         let three = self.s.m.i32(3);
         let comp = self.s.m.bin(c, Bin::LShr, a, two);
@@ -35410,5 +35564,86 @@ mod fn2_p4_w3_tests {
         assert_eq!(built_descriptor_stride(&built(CODE, 64)), None);
         assert_eq!(built_descriptor_stride(&built(MEMORY, 64)), None);
         assert_eq!(built_descriptor_stride(&Source::Constant(vec![0; 4])), None);
+    }
+
+    #[test]
+    fn conservative_depth_mode_matches_db_shader_control_bits() {
+        let db = |z: u32, mode: u32| StageIo::Ps {
+            inputs: Vec::new(),
+            input_addr: 0,
+            db_shader_control: z | (mode << 13),
+            cb_shader_mask: 0,
+            patches: Vec::new(),
+        };
+        assert_eq!(conservative_depth_mode(&db(1, 0)), None);
+        assert_eq!(conservative_depth_mode(&db(1, 1)), Some(18));
+        assert_eq!(conservative_depth_mode(&db(1, 2)), Some(19));
+        assert_eq!(conservative_depth_mode(&db(1, 3)), None);
+        assert_eq!(conservative_depth_mode(&db(0, 1)), None);
+        assert_eq!(
+            conservative_depth_mode(&StageIo::Ps {
+                inputs: Vec::new(),
+                input_addr: 0,
+                db_shader_control: 1 | (2 << 13) | (1 << 4) | (1 << 6) | (1 << 12) | (1 << 16),
+                cb_shader_mask: 0,
+                patches: Vec::new(),
+            }),
+            Some(19)
+        );
+    }
+
+    #[test]
+    fn own_part_lds_omits_write_after_write_but_keeps_write_read_barriers() {
+        // Two consecutive `ds_write_b32 v[0], v[1]` in block 0, then `ds_read_b32 v[2], v[0]`,
+        // then `s_endpgm`.
+        let words: [u32; 7] = [
+            0xD834_0000, 0x0000_0100, // ds_write_b32 v0, v1
+            0xD834_0000, 0x0000_0100, // ds_write_b32 v0, v1
+            0xD8D8_0000, 0x0200_0000, // ds_read_b32 v2, v0
+            0xBF81_0000,              // s_endpgm
+        ];
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let p = crate::ir::build(&code, true, 4).expect("ir::build");
+        let st = crate::structure::structure(&p).expect("structure");
+        let left = lds_left_out_with(&p, &st, &[true], None, [64, 1, 1], true);
+        // Second write (inst 1) omits barrier against first write (inst 0),
+        // while the read (inst 2) must keep its barrier against prior writes.
+        assert!(left.reads.contains(&(0, 1)), "W->W must be omitted under own_part");
+        assert!(!left.reads.contains(&(0, 2)), "W->R must keep barrier under own_part");
+    }
+
+    #[test]
+    fn half_input_partners_resolves_row2_eq_row() {
+        let io = StageIo::Ps {
+            inputs: vec![crate::native::PsInput {
+                usage: crate::native::Usage::Generic,
+                row: 0,
+                mask: 0xf,
+                attr: 0,
+                flat: false,
+                fp16: true,
+                pack2: true,
+                row2: 0,
+            }],
+            input_addr: 0,
+            db_shader_control: 0,
+            cb_shader_mask: 0,
+            patches: Vec::new(),
+        };
+        let sig_el = |row: u32, half: bool| SigElement {
+            name: "TEXCOORD".into(),
+            index: row,
+            kind: 0,
+            comp: 9,
+            interp: 2,
+            row: Some(row),
+            col: 0,
+            cols: 4,
+            usage: 15,
+            half,
+        };
+        let inputs = vec![sig_el(0, true), sig_el(1, false), sig_el(2, true)];
+        let packs = input_packs(&io, &inputs);
+        assert_eq!(packs, vec![(0, Some(2))]);
     }
 }

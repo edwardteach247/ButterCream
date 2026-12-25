@@ -11,22 +11,235 @@
 //! - [`settled`] tallies each program by class and, in verify, lowers the
 //!   exact form as well and compares the two.
 
+use std::collections::{HashMap, HashSet};
+
 use super::super::bitcode::{Attr, Bin, Cast, Term, V, pred};
 use super::super::meshexact::{self, MeshExact, Shape};
 use super::super::shader::{MESH_REPORT_BUCKETS, MESH_REPORT_DWORDS, flags, mesh_report_cell as cell};
-use super::{Lower, Lowered, Parts, Why};
+use super::{FxHashMap, Lower, Lowered, Parts, Why};
+use crate::gfx10::{Fields, NULL, Operand};
+use crate::io::Input;
+use crate::ir::{EXEC, PARKED, Program, Reg, VCC, Value};
+use crate::structure::{Atom, Bool, Bools};
+
+/// `L14-leotux c662d7c6` (`s35-meshexact-fix`): fail-closed group-uniformity
+/// guard on `setMeshOutputCounts` vertex/primitive count cones (default ON;
+/// `LARP_MESH_COUNTS_UNIFORM_GUARD=0` disables only for isolated bisect).
+fn mesh_counts_uniform_guard_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| super::parse_switch_default_on("LARP_MESH_COUNTS_UNIFORM_GUARD"))
+}
+
+const NOT_UNIFORM: &str = "counts not uniform";
+
+struct Uniformity<'a> {
+    params: &'a FxHashMap<Value, (usize, u32)>,
+    inputs: &'a [(Value, Input)],
+    masks: &'a HashMap<Value, Bool>,
+    highs: &'a HashMap<Value, Value>,
+    bools: &'a Bools,
+    guards: &'a [Vec<Option<Bool>>],
+}
+
+/// Conservatively proves both mesh count values are identical across every lane
+/// of the group (`setMeshOutputCounts` requirement). Any un-proven cone fails
+/// closed (`false`) so the caller keeps the declared maxima.
+fn counts_uniform(p: &Program, values: [Value; 2], u: &Uniformity<'_>) -> bool {
+    let mut def: HashMap<Value, (usize, usize)> = HashMap::new();
+    for (b, blk) in p.blocks.iter().enumerate() {
+        for (i, inst) in blk.insts.iter().enumerate() {
+            for &(_, w) in &inst.writes {
+                def.insert(w, (b, i));
+            }
+        }
+    }
+    let mut check = UniformityCheck {
+        p,
+        def: &def,
+        u,
+        live_in: p.inputs.iter().map(|&(_, v)| v).collect(),
+        inputs: u.inputs.iter().copied().collect(),
+        memo: HashMap::new(),
+        visiting: HashSet::new(),
+    };
+    values.iter().all(|&v| check.value(v))
+}
+
+struct UniformityCheck<'a, 'b> {
+    p: &'a Program,
+    def: &'a HashMap<Value, (usize, usize)>,
+    u: &'a Uniformity<'b>,
+    live_in: HashSet<Value>,
+    inputs: HashMap<Value, Input>,
+    memo: HashMap<Value, bool>,
+    visiting: HashSet<Value>,
+}
+
+impl UniformityCheck<'_, '_> {
+    fn value(&mut self, v: Value) -> bool {
+        if let Some(&ok) = self.memo.get(&v) {
+            return ok;
+        }
+        if !self.visiting.insert(v) {
+            return false;
+        }
+        let ok = self.value_inner(v);
+        self.visiting.remove(&v);
+        self.memo.insert(v, ok);
+        ok
+    }
+
+    fn value_inner(&mut self, v: Value) -> bool {
+        let u = self.u;
+        if u.masks.contains_key(&v) || u.highs.contains_key(&v) {
+            return false;
+        }
+        if u.params.contains_key(&v) {
+            return true;
+        }
+        if let Some(&input) = self.inputs.get(&v) {
+            return matches!(input, Input::GroupId(_) | Input::MeshGroup);
+        }
+        if self.live_in.contains(&v) {
+            return false;
+        }
+        let Some(&(b, i)) = self.def.get(&v) else {
+            return false;
+        };
+        let Some(inst) = self.p.blocks.get(b).and_then(|blk| blk.insts.get(i)) else {
+            return false;
+        };
+        if u.guards.get(b).and_then(|g| g.get(i)).is_some_and(|g| g.is_some()) {
+            return false;
+        }
+        match &inst.fields {
+            Fields::Sop { src, .. } => {
+                if matches!(
+                    inst.name(),
+                    "s_getreg_b32" | "s_memtime" | "s_memrealtime" | "s_getpc_b64"
+                ) {
+                    return false;
+                }
+                if src.iter().any(|o| matches!(*o, Operand::Const(251 | 252))) {
+                    return false;
+                }
+                for &(reg, rv) in &inst.reads {
+                    let lane = match reg {
+                        Reg::V(_) => true,
+                        Reg::S(c) => {
+                            c == EXEC
+                                || c == EXEC + 1
+                                || c == VCC
+                                || c == VCC + 1
+                                || c >= PARKED
+                        }
+                        _ => false,
+                    };
+                    if lane || !self.value(rv) {
+                        return false;
+                    }
+                }
+                true
+            }
+            Fields::Valu(valu) => {
+                if valu.dpp.is_some() || valu.sdwa.is_some() {
+                    return false;
+                }
+                match inst.name() {
+                    "v_readfirstlane_b32" | "v_readlane_b32" | "v_mov_b32" => {
+                        valu.src.first().is_some_and(|op| self.operand(inst, op))
+                    }
+                    "v_cndmask_b32" => {
+                        valu.src.len() >= 3
+                            && self.operand(inst, &valu.src[0])
+                            && self.operand(inst, &valu.src[1])
+                            && self.mask(inst, &valu.src[2])
+                    }
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
+    }
+
+    fn operand(&mut self, inst: &crate::ir::Inst, op: &Operand) -> bool {
+        match *op {
+            Operand::Const(251 | 252) => false,
+            Operand::Const(253) => inst.read(Reg::Scc).is_some_and(|scc| self.value(scc)),
+            Operand::Const(_) | Operand::Literal(_) => true,
+            Operand::Scalar { code: NULL, .. } => true,
+            Operand::Scalar { code, dwords } => {
+                if code == EXEC
+                    || code == EXEC + 1
+                    || code == VCC
+                    || code == VCC + 1
+                    || code >= PARKED
+                {
+                    return false;
+                }
+                (0..dwords).all(|k| inst.read(Reg::S(code + k)).is_some_and(|x| self.value(x)))
+            }
+            Operand::Vector { reg, dwords } => {
+                (0..dwords).all(|k| inst.read(Reg::V(reg + k)).is_some_and(|x| self.value(x)))
+            }
+            _ => false,
+        }
+    }
+
+    fn mask(&mut self, inst: &crate::ir::Inst, op: &Operand) -> bool {
+        match *op {
+            Operand::Scalar { code: NULL, .. } => true,
+            Operand::Scalar { code, .. } => {
+                let Some(mv) = inst.read(Reg::S(code)) else {
+                    return false;
+                };
+                let Some(&mb) = self.u.masks.get(&mv) else {
+                    return false;
+                };
+                self.bool_uniform(mb)
+            }
+            _ => false,
+        }
+    }
+
+    fn bool_uniform(&mut self, b: Bool) -> bool {
+        self.u.bools.support(b).into_iter().all(|atom| match atom {
+            Atom::Uniform(v) => self.value(v),
+            Atom::Constant(k) => k == 0 || k == u64::MAX,
+            _ => false,
+        })
+    }
+}
 
 impl Lower<'_> {
+    fn plan_counts_uniform(&self, plan: meshexact::Plan) -> bool {
+        if !mesh_counts_uniform_guard_enabled() {
+            return true;
+        }
+        let u = Uniformity {
+            params: self.params,
+            inputs: &self.x.io.inputs,
+            masks: &self.x.st.masks,
+            highs: &self.x.st.highs,
+            bools: &self.x.st.bools,
+            guards: &self.x.st.guards,
+        };
+        counts_uniform(self.x.p, [plan.vertices, plan.primitives], &u)
+    }
+
     /// Whether the count call and the culls wait for the plan's block
     /// (`LARP_MESH_EXACT=1` and a plan that holds). First drops a plan whose
     /// block lies behind a branch a stripped form left out, or not every
-    /// lane runs.
+    /// lane runs, or whose count values are not provably group-uniform.
     pub(super) fn mesh_exact_live(&mut self) -> bool {
         if let Some(plan) = self.mesh_plan {
             let why = if self.inner.get(plan.block).copied().flatten().is_some() {
                 Some("gone region")
             } else if !self.all_lanes(plan.block) {
                 Some("not every lane")
+            } else if !self.plan_counts_uniform(plan) {
+                super::super::bitcode::opt::record_mesh_counts_non_uniform_rejected(1);
+                Some(NOT_UNIFORM)
             } else {
                 None
             };
@@ -61,6 +274,30 @@ impl Lower<'_> {
     pub(super) fn mesh_counts_at(&mut self) -> Result<(), Why> {
         let Some(plan) = self.mesh_plan else { return Ok(()) };
         let mesh = self.s.mesh.ok_or("mesh counts outside a mesh program")?;
+        if !self.plan_counts_uniform(plan) {
+            self.mesh_plan = None;
+            self.mesh_class = Some(NOT_UNIFORM);
+            super::super::bitcode::opt::record_mesh_counts_non_uniform_rejected(1);
+            if self.mesh_mode == MeshExact::Live {
+                let void = self.s.t.void;
+                let (v, p) = (
+                    self.s.m.i32(mesh.max_vertices),
+                    self.s.m.i32(mesh.max_primitives),
+                );
+                let c = self.cur;
+                self.s.op(c, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[v, p]);
+                self.mesh_counted(c);
+                let pre_cull = if self.mesh_static_pre_cull_skip(mesh) {
+                    super::PreCullMode::Skip
+                } else {
+                    super::PreCullMode::Static
+                };
+                self.mesh_pre_cull(mesh, p, pre_cull);
+            } else if self.mesh_mode.counts() {
+                self.mesh_fallback_group();
+            }
+            return Ok(());
+        }
         let counts = match (self.i32_of(plan.vertices), self.i32_of(plan.primitives)) {
             (Ok(v), Ok(p)) => Some((v, p)),
             _ => None,
@@ -301,4 +538,102 @@ fn alike(a: &Shape, b: &Shape) -> bool {
         && a.max == b.max
         && a.wave == b.wave
         && b.dominated
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn counts_uniform_accepts_uniform_cone_and_rejects_non_uniform() {
+        // Build a minimal GFX10 program with:
+        //   s_add_u32 s2, s0, 1      (uniform if s0 is GroupId/param)
+        //   s_endpgm
+        let words = [0x8002_8100u32, 0xBF81_0000u32];
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let p = crate::ir::build(&code, false, 4).expect("ir::build");
+        let s0 = p.blocks[0].insts[0].read(Reg::S(0)).expect("s0");
+        let s2 = p.blocks[0].insts[0].writes[0].1;
+        let st = crate::structure::structure(&p).expect("structure");
+        let bools = &st.bools;
+        let guards = vec![vec![None; p.blocks[0].insts.len()]];
+        let masks = HashMap::new();
+        let highs = HashMap::new();
+
+        // 1. User-data param -> uniform.
+        let mut params = FxHashMap::default();
+        params.insert(s0, (0, 0));
+        let inputs = Vec::new();
+        let u_param = Uniformity {
+            params: &params,
+            inputs: &inputs,
+            masks: &masks,
+            highs: &highs,
+            bools,
+            guards: &guards,
+        };
+        assert!(counts_uniform(&p, [s2, s0], &u_param));
+
+        // 2. MeshGroup hardware input -> uniform.
+        let params_empty = FxHashMap::default();
+        let inputs_mg = vec![(s0, Input::MeshGroup)];
+        let u_mg = Uniformity {
+            params: &params_empty,
+            inputs: &inputs_mg,
+            masks: &masks,
+            highs: &highs,
+            bools,
+            guards: &guards,
+        };
+        assert!(counts_uniform(&p, [s2, s0], &u_mg));
+
+        // 3. MergedWaveInfo -> rejected (differs per console wave).
+        let inputs_mw = vec![(s0, Input::MergedWaveInfo)];
+        let u_mw = Uniformity {
+            params: &params_empty,
+            inputs: &inputs_mw,
+            masks: &masks,
+            highs: &highs,
+            bools,
+            guards: &guards,
+        };
+        assert!(!counts_uniform(&p, [s2, s0], &u_mw));
+
+        // 4. Unknown live-in -> rejected.
+        let u_unk = Uniformity {
+            params: &params_empty,
+            inputs: &inputs,
+            masks: &masks,
+            highs: &highs,
+            bools,
+            guards: &guards,
+        };
+        assert!(!counts_uniform(&p, [s2, s0], &u_unk));
+
+        // 5. Guarded definition -> rejected.
+        let mut guarded = guards.clone();
+        guarded[0][0] = Some(Bool::TRUE);
+        let u_guarded = Uniformity {
+            params: &params,
+            inputs: &inputs,
+            masks: &masks,
+            highs: &highs,
+            bools,
+            guards: &guarded,
+        };
+        assert!(!counts_uniform(&p, [s2, s0], &u_guarded));
+
+        // 6. Mask read as number -> rejected.
+        let mut masks_bad = HashMap::new();
+        masks_bad.insert(s2, Bool::TRUE);
+        let u_mask = Uniformity {
+            params: &params,
+            inputs: &inputs,
+            masks: &masks_bad,
+            highs: &highs,
+            bools,
+            guards: &guards,
+        };
+        assert!(!counts_uniform(&p, [s2, s0], &u_mask));
+    }
 }

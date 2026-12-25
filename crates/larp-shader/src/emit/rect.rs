@@ -47,6 +47,14 @@ const MAX_SCALARS: u32 = 1024;
 /// register, so it links with both. A pixel shader that declares a
 /// primitive id gets the rectangle's number, which the host leaves to the
 /// geometry stage when there is one.
+/// `LARP_RECT_SKIP` (default ON; `0`/`off`/`false`/`no` turns it off):
+/// a rectangle with a NaN in `x`, `y`, or `w` emits nothing (tiled lighting
+/// leaves out unused tiles with NaN positions).
+fn rect_skip_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| super::lower::parse_switch_default_on("LARP_RECT_SKIP"))
+}
+
 pub fn rect_list_gs(vs: &[u8], ps: Option<&[u8]>) -> Result<Vec<u8>, ShaderError> {
     let sig = |c: &Container<'_>, fourcc| -> Result<Vec<SigElement>, ShaderError> {
         match c.part(fourcc) {
@@ -79,7 +87,7 @@ pub fn rect_list_gs(vs: &[u8], ps: Option<&[u8]>) -> Result<Vec<u8>, ShaderError
         }
         None => (Vec::new(), false),
     };
-    build(outputs, &wanted, vertex_order)
+    build(outputs, &wanted, vertex_order, rect_skip_enabled())
 }
 
 /// [`rect_list_gs`] from the vertex shader's outputs and the pixel
@@ -88,6 +96,7 @@ fn build(
     mut outputs: Vec<SigElement>,
     ps_inputs: &[SigElement],
     vertex_order: bool,
+    skip_nan: bool,
 ) -> Result<Vec<u8>, ShaderError> {
     let unsupported = |what| ShaderError::Unsupported { offset: 0, what };
     if outputs.iter().any(|e| e.row.is_none()) {
@@ -153,7 +162,8 @@ fn build(
         ));
     }
     s.outputs = outputs;
-    let b = s.entry;
+    let entry = s.entry;
+    let mut b = entry;
 
     // Every input of the three vertices: [element][column][vertex].
     let mut corners: Vec<Vec<[V; 3]>> = Vec::new();
@@ -201,6 +211,33 @@ fn build(
     }
     let first_two = either(&mut s, corner[0], corner[1]);
     let is_rect = either(&mut s, first_two, corner[2]);
+
+    // W20D-4d (`RECT_SKIP`): emit nothing when any vertex has NaN in x, y, or w
+    // (tiled lighting drops unused tiles via NaN positions). Five `ORD` compares
+    // cover all nine coordinates.
+    let skip_end = if skip_nan {
+        let pairs = [
+            (x[0], x[1]),
+            (x[2], y[0]),
+            (y[1], y[2]),
+            (w[0], w[1]),
+            (w[2], x[0]),
+        ];
+        let mut kept = s.m.cmp(entry, pred::ORD, pairs[0].0, pairs[0].1);
+        for (lhs, rhs) in pairs.into_iter().skip(1) {
+            let ordered = s.m.cmp(entry, pred::ORD, lhs, rhs);
+            kept = both(&mut s, kept, ordered);
+        }
+        let emit = s.m.new_block();
+        let end = s.m.new_block();
+        s.m.terminate(entry, Term::CondBr(kept, emit, end));
+        s.m.terminate(end, Term::Ret);
+        super::bitcode::opt::record_rect_skip_built(1);
+        b = emit;
+        Some(end)
+    } else {
+        None
+    };
 
     // What the emitted vertices carry: [element][column][vertex].
     let mut emitted: Vec<Vec<[V; 6]>> = Vec::new();
@@ -257,6 +294,7 @@ fn build(
         number = Some((id, n));
     }
     let stream = s.m.i8(0);
+    let emit_head = b;
     let mut block = b;
     for vertex in 0..max_vertices as usize {
         if !vertex_order && vertex == 3 {
@@ -288,12 +326,17 @@ fn build(
         }
     }
     if vertex_order {
-        s.m.terminate(b, Term::Ret);
+        s.m.terminate(
+            emit_head,
+            skip_end.map_or(Term::Ret, Term::Br),
+        );
     } else {
-        let end = s.m.new_block();
-        s.m.terminate(b, Term::CondBr(is_rect, block, end));
+        let end = skip_end.unwrap_or_else(|| s.m.new_block());
+        s.m.terminate(emit_head, Term::CondBr(is_rect, block, end));
         s.m.terminate(block, Term::Br(end));
-        s.m.terminate(end, Term::Ret);
+        if skip_end.is_none() {
+            s.m.terminate(end, Term::Ret);
+        }
     }
     Ok(s.finish())
 }
@@ -429,14 +472,45 @@ mod tests {
         let mut validator = super::super::validator::Validator::default_path()
             .map(|path| super::super::validator::Validator::load(Some(&path)).unwrap());
         for (vertex_order, count) in [(false, 4u16), (true, 6)] {
-            let mut shader =
-                build(vec![position.clone(), flat.clone()], &[], vertex_order).unwrap();
-            let container = Container::parse(&shader).unwrap();
-            let psv = container.part(FourCC::PSV0).unwrap().data;
-            assert_eq!(&psv[30..32], &count.to_le_bytes());
-            if let Some(validator) = &mut validator {
-                validator.validate(&mut shader).unwrap();
+            for skip_nan in [false, true] {
+                let mut shader =
+                    build(vec![position.clone(), flat.clone()], &[], vertex_order, skip_nan)
+                        .unwrap();
+                let container = Container::parse(&shader).unwrap();
+                let psv = container.part(FourCC::PSV0).unwrap().data;
+                assert_eq!(&psv[30..32], &count.to_le_bytes());
+                if let Some(validator) = &mut validator {
+                    validator.validate(&mut shader).unwrap();
+                }
             }
         }
+    }
+
+    #[test]
+    fn rect_skip_adds_nan_guard_and_stage0_counter() {
+        let position = SigElement {
+            name: "SV_Position".into(),
+            index: 0,
+            kind: 3,
+            comp: 9,
+            interp: 0,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 15,
+            half: false,
+        };
+        let before = super::super::bitcode::opt::fn2_4e_ir_stage0_stats().6;
+        for vertex_order in [false, true] {
+            let no_skip = build(vec![position.clone()], &[], vertex_order, false).unwrap();
+            let with_skip = build(vec![position.clone()], &[], vertex_order, true).unwrap();
+            assert_ne!(no_skip, with_skip, "vertex_order={vertex_order}");
+            assert!(
+                with_skip.len() > no_skip.len(),
+                "expected NaN skip branch bytes for vertex_order={vertex_order}"
+            );
+        }
+        let after = super::super::bitcode::opt::fn2_4e_ir_stage0_stats().6;
+        assert!(after >= before + 2);
     }
 }

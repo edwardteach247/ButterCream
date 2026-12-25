@@ -740,6 +740,102 @@ impl Ctx<'_> {
     }
 }
 
+/// `W18D-4b` clean-room `half_independent_split` (`LARP_HALF_INDEPENDENT_SPLIT`,
+/// default ON; `0`/`off`/`false`/`no` disables).
+pub(super) fn half_independent_split_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| super::lower::parse_switch_default_on("LARP_HALF_INDEPENDENT_SPLIT"))
+}
+
+/// Clean-room proof (`W18D-4b`) that a wave64 compute program can run as two
+/// independent 32-lane host waves with zero LDS exchange and zero group barriers:
+/// - zero declared LDS and no `s_barrier` or shared `ds_*` ops,
+/// - no wide branches (`st.wide`),
+/// - no cross-half ops (`v_mbcnt*`, `v_readlane_b32`, `v_writelane_b32`,
+///   `ds_permute*`, masks read as data, or lane-constant masks),
+/// - no `v_readfirstlane_b32` outside `own_bits.alike`,
+/// - at least one externally-used wave section reduction, and every such
+///   reduction is `Shape::Active(Op::Or, _, _, 0)` proven in `own_bits.totals`.
+pub(super) fn half_independent_split(
+    p: &Program,
+    st: &Structured,
+    own_bits: &OwnBits,
+    lds_dwords: u32,
+) -> bool {
+    if !half_independent_split_enabled()
+        || lds_dwords != 0
+        || !st.wide.is_empty()
+        || own_bits.totals.is_empty()
+        || super::lower::lane_constant_masks(st)
+    {
+        return false;
+    }
+    let mut def_users: HashMap<Value, Vec<(usize, usize)>> = HashMap::new();
+    for (b, blk) in p.blocks.iter().enumerate() {
+        for (i, inst) in blk.insts.iter().enumerate() {
+            let name = inst.name();
+            let is_shared_lds = matches!(inst.fields, Fields::Ds { .. })
+                && !(name.starts_with("ds_swizzle") || name.contains("permute"));
+            if name == "s_barrier"
+                || is_shared_lds
+                || name.starts_with("v_mbcnt")
+                || matches!(name, "v_readlane_b32" | "v_writelane_b32")
+                || name.starts_with("ds_permute")
+                || super::lower::reads_mask_as_data(st, inst)
+            {
+                return false;
+            }
+            if name == "v_readfirstlane_b32" {
+                let is_alike = matches!(
+                    &inst.fields,
+                    Fields::Valu(v)
+                        if matches!(
+                            v.src.first(),
+                            Some(&Operand::Vector { reg, .. })
+                                if inst.read(Reg::V(reg)).is_some_and(|x| own_bits.alike.contains(&x))
+                        )
+                );
+                if !is_alike {
+                    return false;
+                }
+            }
+            for &(_, v) in &inst.reads {
+                def_users.entry(v).or_default().push((b, i));
+            }
+        }
+        for phi in &blk.phis {
+            for &a in &phi.args {
+                def_users.entry(a).or_default().push((b, usize::MAX));
+            }
+        }
+    }
+    let mut saw_own_or = false;
+    for b in 0..p.blocks.len() {
+        let sections = wave::sections(p, b);
+        for (&s, sec) in &sections {
+            for (&t, &shape) in &sec.shapes {
+                let external = def_users.get(&t).is_some_and(|us| {
+                    us.iter()
+                        .any(|&(ub, ui)| !(ub == b && ui > s && ui < sec.end))
+                });
+                if !external {
+                    continue;
+                }
+                match shape {
+                    Shape::Active(Op::Or, _, _, 0) if own_bits.totals.contains(&t) => {
+                        saw_own_or = true;
+                    }
+                    _ => return false,
+                }
+            }
+        }
+    }
+    if saw_own_or {
+        super::bitcode::opt::record_half_independent_split_hit(1);
+    }
+    saw_own_or
+}
+
 /// The wave ORs of `p` that only steer a loop over each lane's own bits (see the module
 /// notes).
 pub(super) fn find(p: &Program, st: &Structured) -> OwnBits {
@@ -771,4 +867,38 @@ pub(super) fn find(p: &Program, st: &Structured) -> OwnBits {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn half_independent_split_rejects_empty_barrier_wide_and_cross_lane() {
+        // Minimal `s_endpgm`.
+        let end_code = 0xBF81_0000u32.to_le_bytes();
+        let p = crate::ir::build(&end_code, true, 4).expect("ir::build");
+        let st = crate::structure::structure(&p).expect("structure");
+        let empty = OwnBits::default();
+        assert!(!half_independent_split(&p, &st, &empty, 0));
+
+        // Even with a fake total, `lds_dwords > 0` must fail closed.
+        let mut fake = OwnBits::default();
+        fake.totals.insert(Value(1));
+        assert!(!half_independent_split(&p, &st, &fake, 1));
+
+        // `s_barrier` must fail closed.
+        let bar_code: Vec<u8> = [0xBF8A_0000u32, 0xBF81_0000u32]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        let p_bar = crate::ir::build(&bar_code, true, 4).expect("ir::build bar");
+        let st_bar = crate::structure::structure(&p_bar).expect("structure bar");
+        assert!(!half_independent_split(&p_bar, &st_bar, &fake, 0));
+
+        // `st.wide` non-empty must fail closed.
+        let mut st_wide = crate::structure::structure(&p).expect("structure wide");
+        st_wide.wide.insert(0);
+        assert!(!half_independent_split(&p, &st_wide, &fake, 0));
+    }
 }
