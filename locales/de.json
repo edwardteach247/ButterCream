@@ -343,6 +343,8 @@
     "setting.pom_quality.label": "POM-Qualität",
     "setting.reflection_quality.about": "Qualität von Reflexionen.",
     "setting.reflection_quality.label": "Reflexionsqualität",
+    "setting.reflection_resolution.about": "Immer volle Renderauflösung (full) statt Konsolen-Halbauflösung für alle Raytracing-Reflexionen verwenden: beseitigt Flimmern auf glänzenden Böden/Glas und deaktiviert den halbformatigen Raumfilter. Ersetzt die reine Autolack-Option. Wirkt ab dem nächsten Start.",
+    "setting.reflection_resolution.label": "Reflexionsauflösung (alle)",
     "setting.reflex.about": "Startet jeden Frame-Tick so spät wie möglich für geringere Eingabelatenz. Boost hält den höchsten Takt (NVIDIA).",
     "setting.reflex.label": "NVIDIA Reflex",
     "setting.resolution.about": "Ausgabegröße des Titels: Fenster, Backbuffer und davon skalierte Ziele.",

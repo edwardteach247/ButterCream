@@ -340,6 +340,8 @@
     "setting.pom_quality.label": "POM kalitesi",
     "setting.reflection_quality.about": "Yansıma kalitesi.",
     "setting.reflection_quality.label": "Yansıma kalitesi",
+    "setting.reflection_resolution.about": "Tüm ışın izlemeli yansımalar için konsol yarım çözünürlüğü yerine her zaman tam işleme çözünürlüğünü (full) kullan: parlak zemin/cam titremesini giderir ve yarım boyutlu uzamsal filtreyi kapatır. Yalnızca araç boyası tam yansımalarının yerini alır. Bir sonraki başlatmada geçerli olur.",
+    "setting.reflection_resolution.label": "Yansıma çözünürlüğü (tümü)",
     "setting.reflex.about": "Daha düşük giriş gecikmesi için oyun adımını en geç başlatır. Boost en yüksek saat hızını korur (NVIDIA).",
     "setting.reflex.label": "NVIDIA Reflex",
     "setting.resolution.about": "Oyunun çıktı boyutu: pencere, arka tamponlar ve çıktıya göre ölçeklenen hedefler.",

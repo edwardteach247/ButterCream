@@ -343,6 +343,8 @@
     "setting.pom_quality.label": "视差遮蔽品质",
     "setting.reflection_quality.about": "反射品质。",
     "setting.reflection_quality.label": "反射品质",
+    "setting.reflection_resolution.about": "始终对所有光线追踪反射使用完整渲染分辨率（full）而非主机半分辨率：消除光滑地面/玻璃闪烁并禁用半尺寸空间滤波器。取代仅限车漆的全尺寸反射。下次启动生效。",
+    "setting.reflection_resolution.label": "反射分辨率（全部）",
     "setting.reflex.about": "驱动尽量延迟每帧游戏逻辑以降低手柄延迟；增强模式还会锁定显卡高频。仅限 NVIDIA 显卡。",
     "setting.reflex.label": "NVIDIA Reflex",
     "setting.resolution.about": "游戏渲染输出尺寸：包含窗口、后台缓冲区及按输出缩放的渲染目标。",

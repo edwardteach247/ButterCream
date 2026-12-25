@@ -339,6 +339,8 @@
     "setting.pom_quality.label": "Jakość POM",
     "setting.reflection_quality.about": "Jakość odbić.",
     "setting.reflection_quality.label": "Jakość odbić",
+    "setting.reflection_resolution.about": "Zawsze używaj pełnej rozdzielczości renderowania (full) zamiast konsolowej połowy dla wszystkich odbić ray tracingu: eliminuje migotanie na lśniących podłogach/szkle i wyłącza filtr przestrzenny w połowie rozdzielczości. Zastępuje pełne odbicia tylko na lakierze. Działa od następnego uruchomienia.",
+    "setting.reflection_resolution.label": "Rozdzielczość odbić (wszystkie)",
     "setting.reflex.about": "Opóźnia logikę klatki dla mniejszego opóźnienia wejścia. Boost utrzymuje najwyższy zegar (NVIDIA).",
     "setting.reflex.label": "NVIDIA Reflex",
     "setting.resolution.about": "Rozmiar wyjściowy gry: okno, bufory tylne i cele renderowania.",

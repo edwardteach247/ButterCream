@@ -343,6 +343,8 @@
     "setting.pom_quality.label": "Qualité POM",
     "setting.reflection_quality.about": "Qualité des reflets.",
     "setting.reflection_quality.label": "Qualité reflets",
+    "setting.reflection_resolution.about": "Toujours utiliser la pleine résolution de rendu (full) au lieu de la demi-résolution console pour tous les reflets ray-tracés : supprime le scintillement sur sols brillants/verre et désactive le filtre spatial demi-taille. Remplace les reflets pleine taille réservés à la carrosserie. Prend effet au prochain démarrage.",
+    "setting.reflection_resolution.label": "Résolution des reflets (tous)",
     "setting.reflex.about": "Démarre la logique de jeu au plus tard pour réduire la latence. Boost maintient l'horloge max (NVIDIA).",
     "setting.reflex.label": "NVIDIA Reflex",
     "setting.resolution.about": "Taille de sortie du titre : fenêtre, tampons arrière et cibles associées.",

@@ -342,6 +342,8 @@
     "setting.pom_quality.label": "視差遮蔽品質",
     "setting.reflection_quality.about": "反射品質。",
     "setting.reflection_quality.label": "反射品質",
+    "setting.reflection_resolution.about": "始終對所有光線追蹤反射使用完整算繪解析度（full）而非主機半解析度：消除光滑地面/玻璃閃爍並停用半尺寸空間濾波器。取代僅限車漆的全尺寸反射。下次啟動生效。",
+    "setting.reflection_resolution.label": "反射解析度（全部）",
     "setting.reflex.about": "驅動程式盡量延遲每幀遊戲邏輯以降低控制器延遲；增強模式還會鎖定顯示卡高頻。僅限 NVIDIA 顯示卡。",
     "setting.reflex.label": "NVIDIA Reflex",
     "setting.resolution.about": "遊戲算圖輸出尺寸：包含視窗、後台緩衝區及依輸出縮放的算圖目標。",
