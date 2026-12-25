@@ -459,22 +459,39 @@ const PROBE_READS: [f32; 27] = [
     0.75, 0.25, 0.25, 1.0, 0.5, 0.5, 1.0,
 ];
 
-const PROBE_27_HLSL: &str = r#"
+/// First 14 canonical static samplers (`0..14`) as scalar `s0..s13, space0`
+/// bindings (D3D12 static samplers require `Count = 1` scalar bindings and FXC
+/// `cs_5_1` caps distinct sampler bindings at 16 per shader).
+const PROBE_LO_HLSL: &str = r#"
 Texture2D<float> from : register(t0, space0);
 RWStructuredBuffer<float> to : register(u0, space0);
-SamplerState how_a[4] : register(s0, space0);
-SamplerComparisonState cmp4 : register(s4, space0);
-SamplerState how_b[3] : register(s5, space0);
-SamplerComparisonState cmp8 : register(s8, space0);
-SamplerState how_c[18] : register(s9, space0);
+#define EACH_LO(X) X(0) X(1) X(2) X(3) X(5) X(6) X(7) X(9) X(10) X(11) X(12) X(13)
+#define THERE(n) SamplerState how##n : register(s##n, space0);
+#define READ(n) to[n] = from.SampleLevel(how##n, at, 0);
+EACH_LO(THERE)
+SamplerComparisonState how4 : register(s4, space0);
+SamplerComparisonState how8 : register(s8, space0);
 [numthreads(1, 1, 1)]
 void main() {
     float2 at = float2(0.5, 0.0);
-    [unroll] for (uint i = 0; i < 4; ++i) { to[i] = from.SampleLevel(how_a[i], at, 0); }
-    to[4] = from.SampleCmpLevelZero(cmp4, at, 0.5);
-    [unroll] for (uint j = 0; j < 3; ++j) { to[5 + j] = from.SampleLevel(how_b[j], at, 0); }
-    to[8] = from.SampleCmpLevelZero(cmp8, at, 0.5);
-    [unroll] for (uint k = 0; k < 18; ++k) { to[9 + k] = from.SampleLevel(how_c[k], at, 0); }
+    EACH_LO(READ)
+    to[4] = from.SampleCmpLevelZero(how4, at, 0.5);
+    to[8] = from.SampleCmpLevelZero(how8, at, 0.5);
+}
+"#;
+
+/// Remaining 13 canonical static samplers (`14..27`) as scalar `s0..s12, space1`.
+const PROBE_HI_HLSL: &str = r#"
+Texture2D<float> from : register(t0, space0);
+RWStructuredBuffer<float> to : register(u0, space0);
+#define EACH_HI(X) X(14, 0) X(15, 1) X(16, 2) X(17, 3) X(18, 4) X(19, 5) X(20, 6) X(21, 7) X(22, 8) X(23, 9) X(24, 10) X(25, 11) X(26, 12)
+#define THERE(n, r) SamplerState how##n : register(s##r, space1);
+#define READ(n, r) to[n] = from.SampleLevel(how##n, at, 0);
+EACH_HI(THERE)
+[numthreads(1, 1, 1)]
+void main() {
+    float2 at = float2(0.5, 0.0);
+    EACH_HI(READ)
 }
 "#;
 
@@ -499,7 +516,7 @@ pub(crate) fn drifted() -> bool {
     SAMPLER_DRIFTED.load(Ordering::Acquire)
 }
 
-type KeptProbe = (u32, Vec<u8>);
+type KeptProbe = (u32, Vec<u8>, Vec<u8>);
 
 fn parse_probes(mut file: &[u8]) -> Vec<KeptProbe> {
     let Some(rest) = file.strip_prefix(PLACES_TAG) else {
@@ -508,25 +525,34 @@ fn parse_probes(mut file: &[u8]) -> Vec<KeptProbe> {
     file = rest;
     let mut all = Vec::new();
     while let Some((&[a, b, c, d, e, f, g, h], rest)) = file.split_first_chunk::<8>() {
-        let len = u32::from_le_bytes([e, f, g, h]) as usize;
-        let Some((blob, after)) = rest.split_at_checked(len) else {
+        let len_lo = u32::from_le_bytes([e, f, g, h]) as usize;
+        let Some((blob_lo, after_lo)) = rest.split_at_checked(len_lo) else {
             break;
         };
-        all.push((u32::from_le_bytes([a, b, c, d]), blob.to_vec()));
-        file = after;
+        let Some((&[i, j, k, l], rest_hi)) = after_lo.split_first_chunk::<4>() else {
+            break;
+        };
+        let len_hi = u32::from_le_bytes([i, j, k, l]) as usize;
+        let Some((blob_hi, after_hi)) = rest_hi.split_at_checked(len_hi) else {
+            break;
+        };
+        all.push((u32::from_le_bytes([a, b, c, d]), blob_lo.to_vec(), blob_hi.to_vec()));
+        file = after_hi;
     }
     all
 }
 
 fn encode_probes(all: &[KeptProbe]) -> Vec<u8> {
     let mut out = Vec::with_capacity(
-        PLACES_TAG.len() + all.iter().map(|(_, b)| 8 + b.len()).sum::<usize>(),
+        PLACES_TAG.len() + all.iter().map(|(_, lo, hi)| 12 + lo.len() + hi.len()).sum::<usize>(),
     );
     out.extend_from_slice(PLACES_TAG);
-    for (number, blob) in all {
+    for (number, blob_lo, blob_hi) in all {
         out.extend_from_slice(&number.to_le_bytes());
-        out.extend_from_slice(&(blob.len() as u32).to_le_bytes());
-        out.extend_from_slice(blob);
+        out.extend_from_slice(&(blob_lo.len() as u32).to_le_bytes());
+        out.extend_from_slice(blob_lo);
+        out.extend_from_slice(&(blob_hi.len() as u32).to_le_bytes());
+        out.extend_from_slice(blob_hi);
     }
     out
 }
@@ -559,8 +585,13 @@ fn probe_root_sig(device: &ID3D12Device, number: u32) -> Result<ID3D12RootSignat
         .enumerate()
         .map(|(reg, w)| {
             let mut d = sampler_desc(w);
-            d.ShaderRegister = reg as u32;
-            d.RegisterSpace = 0;
+            if reg < 14 {
+                d.ShaderRegister = reg as u32;
+                d.RegisterSpace = 0;
+            } else {
+                d.ShaderRegister = (reg - 14) as u32;
+                d.RegisterSpace = 1;
+            }
             d.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
             d
         })
@@ -624,41 +655,49 @@ fn probe_root_sig(device: &ID3D12Device, number: u32) -> Result<ID3D12RootSignat
     }
 }
 
-fn build_probe_pso(
+fn build_probe_pair(
     device: &ID3D12Device,
-    bytecode: &[u8],
+    bc_lo: &[u8],
+    bc_hi: &[u8],
     number: u32,
-    cached: &[u8],
-) -> Result<(ID3D12RootSignature, ID3D12PipelineState), String> {
+    cached_lo: &[u8],
+    cached_hi: &[u8],
+) -> Result<(ID3D12RootSignature, ID3D12PipelineState, ID3D12PipelineState), String> {
     let root = probe_root_sig(device, number)?;
-    let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
-        // SAFETY: `root` stays alive for the duration of `CreateComputePipelineState`.
-        pRootSignature: unsafe { std::mem::transmute_copy(&root) },
-        CS: D3D12_SHADER_BYTECODE {
-            pShaderBytecode: bytecode.as_ptr().cast(),
-            BytecodeLength: bytecode.len(),
-        },
-        CachedPSO: if cached.is_empty() {
-            D3D12_CACHED_PIPELINE_STATE::default()
-        } else {
-            D3D12_CACHED_PIPELINE_STATE {
-                pCachedBlob: cached.as_ptr().cast(),
-                CachedBlobSizeInBytes: cached.len(),
-            }
-        },
-        ..Default::default()
+    let make_one = |bc: &[u8], cached: &[u8]| -> Result<ID3D12PipelineState, String> {
+        let mut desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            pRootSignature: std::mem::ManuallyDrop::new(Some(root.clone())),
+            CS: D3D12_SHADER_BYTECODE {
+                pShaderBytecode: bc.as_ptr().cast(),
+                BytecodeLength: bc.len(),
+            },
+            CachedPSO: if cached.is_empty() {
+                D3D12_CACHED_PIPELINE_STATE::default()
+            } else {
+                D3D12_CACHED_PIPELINE_STATE {
+                    pCachedBlob: cached.as_ptr().cast(),
+                    CachedBlobSizeInBytes: cached.len(),
+                }
+            },
+            ..Default::default()
+        };
+        // SAFETY: live device, root signature, bytecode, and optional cached blob.
+        let res = unsafe { device.CreateComputePipelineState(&desc) }
+            .map_err(|e| format!("create probe pso: {e}"));
+        unsafe { std::mem::ManuallyDrop::drop(&mut desc.pRootSignature) };
+        res
     };
-    // SAFETY: live device, root signature, bytecode, and optional cached blob.
-    let pso: ID3D12PipelineState = unsafe { device.CreateComputePipelineState(&desc) }
-        .map_err(|e| format!("create probe pso: {e}"))?;
-    Ok((root, pso))
+    let pso_lo = make_one(bc_lo, cached_lo)?;
+    let pso_hi = make_one(bc_hi, cached_hi)?;
+    Ok((root, pso_lo, pso_hi))
 }
 
-fn run_probe_pso(
+fn run_probe_pair(
     device: &ID3D12Device,
     queue: &ID3D12CommandQueue,
     root: &ID3D12RootSignature,
-    pso: &ID3D12PipelineState,
+    pso_lo: &ID3D12PipelineState,
+    pso_hi: &ID3D12PipelineState,
 ) -> Result<[f32; 27], String> {
     let heap_props = |ty| D3D12_HEAP_PROPERTIES { Type: ty, ..Default::default() };
     let buf_desc = |bytes: u64, flags| D3D12_RESOURCE_DESC {
@@ -752,7 +791,7 @@ fn run_probe_pso(
     let alloc: ID3D12CommandAllocator = unsafe { device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }
         .map_err(|e| format!("probe alloc: {e}"))?;
     let list: ID3D12GraphicsCommandList =
-        unsafe { device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, pso) }
+        unsafe { device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, pso_lo) }
             .map_err(|e| format!("probe list: {e}"))?;
     let dst = D3D12_TEXTURE_COPY_LOCATION {
         pResource: std::mem::ManuallyDrop::new(Some(tex.clone())),
@@ -799,6 +838,8 @@ fn run_probe_pso(
         list.SetComputeRootSignature(root);
         list.SetComputeRootDescriptorTable(0, gpu0);
         list.Dispatch(1, 1, 1);
+        list.SetPipelineState(pso_hi);
+        list.Dispatch(1, 1, 1);
         let b2 = [barrier(&out_buf, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)];
         list.ResourceBarrier(&b2);
         for mut b in b2 {
@@ -843,8 +884,11 @@ pub(crate) fn verify_probes_once(device: &ID3D12Device, scope_dir: &Path) {
         return;
     }
     PROBES_CHECKED.get_or_init(|| {
-        let Ok(bytecode) = crate::host::compile(PROBE_27_HLSL, windows::core::s!("main"), windows::core::s!("cs_5_1")) else {
-            tracing::debug!("static samplers (HPCPLAC2): probe shader compile unavailable; skipping check");
+        let (Ok(bc_lo), Ok(bc_hi)) = (
+            crate::host::compile(PROBE_LO_HLSL, windows::core::s!("main"), windows::core::s!("cs_5_1")),
+            crate::host::compile(PROBE_HI_HLSL, windows::core::s!("main"), windows::core::s!("cs_5_1")),
+        ) else {
+            tracing::warn!("static samplers (HPCPLAC2): probe shader compile unavailable; skipping check");
             return;
         };
         let queue: ID3D12CommandQueue = match unsafe {
@@ -855,24 +899,24 @@ pub(crate) fn verify_probes_once(device: &ID3D12Device, scope_dir: &Path) {
         } {
             Ok(q) => q,
             Err(e) => {
-                tracing::debug!(error = %e, "static samplers (HPCPLAC2): could not create probe queue");
+                tracing::warn!(error = %e, "static samplers (HPCPLAC2): could not create probe queue");
                 return;
             }
         };
         let path = scope_dir.join(PLACES_FILE);
         let existing = std::fs::read(&path).unwrap_or_default();
-        let wrong = |(root, pso): &(ID3D12RootSignature, ID3D12PipelineState)| -> Result<usize, String> {
-            let read = run_probe_pso(device, &queue, root, pso)?;
+        let wrong = |(root, pso_lo, pso_hi): &(ID3D12RootSignature, ID3D12PipelineState, ID3D12PipelineState)| -> Result<usize, String> {
+            let read = run_probe_pair(device, &queue, root, pso_lo, pso_hi)?;
             Ok(read
                 .iter()
                 .zip(&PROBE_READS)
                 .filter(|(a, b)| (*a - *b).abs() > 1e-3)
                 .count())
         };
-        let mut ask = |(number, blob): &KeptProbe| {
-            build_probe_pso(device, &bytecode, *number, blob)
+        let mut ask = |(number, blob_lo, blob_hi): &KeptProbe| {
+            build_probe_pair(device, &bc_lo, &bc_hi, *number, blob_lo, blob_hi)
                 .ok()
-                .map(|pair| wrong(&pair))
+                .map(|triple| wrong(&triple))
                 .transpose()
         };
         let mut seq = 0u32;
@@ -881,19 +925,21 @@ pub(crate) fn verify_probes_once(device: &ID3D12Device, scope_dir: &Path) {
             let number = std::time::UNIX_EPOCH
                 .elapsed()
                 .map_or(seq, |t| ((t.as_nanos() / 100) as u32).wrapping_add(seq));
-            let pair = build_probe_pso(device, &bytecode, number, &[])?;
+            let triple = build_probe_pair(device, &bc_lo, &bc_hi, number, &[], &[])?;
             if first {
-                let n = wrong(&pair)?;
+                let n = wrong(&triple)?;
                 if n > 0 {
                     return Err(format!("{n}/{} samplers mismatched on fresh probe", PROBE_READS.len()));
                 }
             }
-            // SAFETY: live PSO returning its cached blob.
-            let blob = unsafe {
-                let b = pair.1.GetCachedBlob().map_err(|e| format!("probe GetCachedBlob: {e}"))?;
-                std::slice::from_raw_parts(b.GetBufferPointer().cast::<u8>(), b.GetBufferSize()).to_vec()
+            let get_blob = |pso: &ID3D12PipelineState| -> Result<Vec<u8>, String> {
+                // SAFETY: live PSO returning its cached blob.
+                unsafe {
+                    let b = pso.GetCachedBlob().map_err(|e| format!("probe GetCachedBlob: {e}"))?;
+                    Ok(std::slice::from_raw_parts(b.GetBufferPointer().cast::<u8>(), b.GetBufferSize()).to_vec())
+                }
             };
-            Ok((number, blob))
+            Ok((number, get_blob(&triple.1)?, get_blob(&triple.2)?))
         };
         match advance_probes(&existing, &mut ask, &mut make) {
             Ok((others, ready)) => {
@@ -917,7 +963,7 @@ pub(crate) fn verify_probes_once(device: &ID3D12Device, scope_dir: &Path) {
                 }
             }
             Err(e) => {
-                tracing::debug!(error = %e, "static samplers (HPCPLAC2): probe check skipped");
+                tracing::warn!(error = %e, "static samplers (HPCPLAC2): probe check skipped");
             }
         }
     });
@@ -1073,7 +1119,7 @@ mod tests {
             &mut |_| Ok(None),
             &mut |_| {
                 next_id += 1;
-                Ok((next_id, vec![next_id as u8; 8]))
+                Ok((next_id, vec![next_id as u8; 8], vec![(next_id + 100) as u8; 6]))
             },
         )
         .unwrap();
@@ -1092,7 +1138,7 @@ mod tests {
             },
             &mut |_| {
                 next_id += 1;
-                Ok((next_id, vec![next_id as u8; 8]))
+                Ok((next_id, vec![next_id as u8; 8], vec![(next_id + 100) as u8; 6]))
             },
         )
         .unwrap();
@@ -1120,12 +1166,62 @@ mod tests {
 
     #[test]
     fn probe_27_hlsl_compiles_with_fxc_cs_5_1() {
-        let bytecode = crate::host::compile(
-            PROBE_27_HLSL,
+        let bc_lo = crate::host::compile(
+            PROBE_LO_HLSL,
             windows::core::s!("main"),
             windows::core::s!("cs_5_1"),
         );
-        assert!(bytecode.is_ok(), "PROBE_27_HLSL must compile cleanly under cs_5_1: {:?}", bytecode.err());
-        assert!(!bytecode.unwrap().is_empty());
+        let bc_hi = crate::host::compile(
+            PROBE_HI_HLSL,
+            windows::core::s!("main"),
+            windows::core::s!("cs_5_1"),
+        );
+        assert!(bc_lo.is_ok(), "PROBE_LO_HLSL must compile cleanly under cs_5_1: {:?}", bc_lo.err());
+        assert!(bc_hi.is_ok(), "PROBE_HI_HLSL must compile cleanly under cs_5_1: {:?}", bc_hi.err());
+        assert!(!bc_lo.unwrap().is_empty());
+        assert!(!bc_hi.unwrap().is_empty());
+    }
+
+    #[test]
+    #[ignore = "requires a native Windows NVIDIA D3D12 hardware adapter"]
+    fn hpcplac2_hw_probe_executes_and_rotates() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        let mut dev: Option<ID3D12Device> = None;
+        unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut dev) }.expect("D3D12CreateDevice");
+        let device = dev.unwrap();
+        prime(&device);
+        let bc_lo = crate::host::compile(PROBE_LO_HLSL, windows::core::s!("main"), windows::core::s!("cs_5_1"))
+            .expect("compile PROBE_LO_HLSL");
+        let bc_hi = crate::host::compile(PROBE_HI_HLSL, windows::core::s!("main"), windows::core::s!("cs_5_1"))
+            .expect("compile PROBE_HI_HLSL");
+        let queue: ID3D12CommandQueue = unsafe {
+            device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                ..Default::default()
+            })
+        }
+        .expect("CreateCommandQueue");
+        let (root, pso_lo, pso_hi) =
+            build_probe_pair(&device, &bc_lo, &bc_hi, 42, &[], &[]).expect("build_probe_pair");
+        let read = run_probe_pair(&device, &queue, &root, &pso_lo, &pso_hi).expect("run_probe_pair");
+        eprintln!("read = {read:?}");
+        let mut diffs = Vec::new();
+        for (i, (&a, &b)) in read.iter().zip(&PROBE_READS).enumerate() {
+            if (a - b).abs() > 1e-3 {
+                diffs.push((i, a, b));
+            }
+        }
+        assert!(diffs.is_empty(), "PROBE_READS mismatches: {diffs:?}");
+        let get_blob = |pso: &ID3D12PipelineState| unsafe {
+            let b = pso.GetCachedBlob().expect("GetCachedBlob");
+            std::slice::from_raw_parts(b.GetBufferPointer().cast::<u8>(), b.GetBufferSize()).to_vec()
+        };
+        let blob_lo = get_blob(&pso_lo);
+        let blob_hi = get_blob(&pso_hi);
+        assert!(!blob_lo.is_empty() && !blob_hi.is_empty());
+        let (root2, pso_lo2, pso_hi2) =
+            build_probe_pair(&device, &bc_lo, &bc_hi, 42, &blob_lo, &blob_hi).expect("build_probe_pair cached");
+        let read2 = run_probe_pair(&device, &queue, &root2, &pso_lo2, &pso_hi2).expect("run_probe_pair cached");
+        assert_eq!(read, read2);
     }
 }
