@@ -258,28 +258,29 @@ fn record_copy_barriers(
         AccessAfter: D3D12_BARRIER_ACCESS(crate::barriers::ACCESS_COPY_SOURCE as i32),
     };
     // SAFETY: `barriers::Texture` is `#[repr(C)]` with size/align asserted against
-    // `D3D12_TEXTURE_BARRIER` above.
-    let textures: Vec<D3D12_TEXTURE_BARRIER> = to
-        .iter()
-        .map(|t| unsafe { std::mem::transmute_copy(t) })
-        .collect();
-    let mut groups = Vec::with_capacity(2);
+    // `D3D12_TEXTURE_BARRIER` above, so casting the slice pointer directly is zero-alloc.
+    let mut groups = [D3D12_BARRIER_GROUP::default(); 2];
+    let mut n_groups = 0usize;
     if has_buffer_copies {
-        groups.push(D3D12_BARRIER_GROUP {
+        groups[n_groups] = D3D12_BARRIER_GROUP {
             Type: D3D12_BARRIER_TYPE_GLOBAL,
             NumBarriers: 1,
             Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: &global },
-        });
+        };
+        n_groups += 1;
     }
-    if !textures.is_empty() {
-        groups.push(D3D12_BARRIER_GROUP {
+    if !to.is_empty() {
+        groups[n_groups] = D3D12_BARRIER_GROUP {
             Type: D3D12_BARRIER_TYPE_TEXTURE,
-            NumBarriers: textures.len() as u32,
-            Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: textures.as_ptr() },
-        });
+            NumBarriers: to.len() as u32,
+            Anonymous: D3D12_BARRIER_GROUP_0 {
+                pTextureBarriers: to.as_ptr().cast::<D3D12_TEXTURE_BARRIER>(),
+            },
+        };
+        n_groups += 1;
     }
-    // SAFETY: `list7` is open and local barrier structs/textures outlive the call.
-    unsafe { list7.Barrier(&groups) };
+    // SAFETY: `list7` is open and local barrier structs/`to` slice outlive the call.
+    unsafe { list7.Barrier(&groups[..n_groups]) };
 }
 
 /// Post-read `BufferCopyAfter` enhanced barriers emitted behind `readbacks::record_raw`
@@ -392,40 +393,68 @@ fn record_post_read_barriers(
         Err(e) => crate::host::fail(format_args!("a host list is no ID3D12GraphicsCommandList7 ({e})")),
     };
     let rt = crate::rt::active();
-    let buffers: Vec<RawBufferBarrier> = sources
-        .into_iter()
-        .filter(|&ptr| !crate::heapfeed::is_l0_buffer_raw(ptr as usize))
-        .map(|ptr| post_read_buffer_barrier(ptr, rt))
-        .collect();
-    if buffers.is_empty() {
+    const INLINE_BUF_BARRIERS: usize = 8;
+    let mut inline = [RawBufferBarrier {
+        sync_before: 0,
+        sync_after: 0,
+        access_before: 0,
+        access_after: 0,
+        resource: std::ptr::null_mut(),
+        offset: 0,
+        size: 0,
+    }; INLINE_BUF_BARRIERS];
+    let mut inline_len = 0usize;
+    let mut overflow: Vec<RawBufferBarrier> = Vec::new();
+    for ptr in sources {
+        if crate::heapfeed::is_l0_buffer_raw(ptr as usize) {
+            continue;
+        }
+        let b = post_read_buffer_barrier(ptr, rt);
+        if overflow.is_empty() && inline_len < INLINE_BUF_BARRIERS {
+            inline[inline_len] = b;
+            inline_len += 1;
+        } else {
+            if overflow.is_empty() {
+                overflow.reserve(inline_len + 4);
+                overflow.extend_from_slice(&inline[..inline_len]);
+            }
+            overflow.push(b);
+        }
+    }
+    let buf_slice: &[RawBufferBarrier] = if overflow.is_empty() {
+        &inline[..inline_len]
+    } else {
+        &overflow
+    };
+    if buf_slice.is_empty() {
         crate::barriers::record_textures(list, from);
         return;
     }
     // SAFETY: `barriers::Texture` is `#[repr(C)]` with size/align asserted against
-    // `D3D12_TEXTURE_BARRIER` above.
-    let textures: Vec<D3D12_TEXTURE_BARRIER> = from
-        .iter()
-        .map(|t| unsafe { std::mem::transmute_copy(t) })
-        .collect();
-    let mut groups = Vec::with_capacity(2);
-    groups.push(D3D12_BARRIER_GROUP {
+    // `D3D12_TEXTURE_BARRIER` above, so casting the slice pointer directly is zero-alloc.
+    let mut groups = [D3D12_BARRIER_GROUP::default(); 2];
+    groups[0] = D3D12_BARRIER_GROUP {
         Type: D3D12_BARRIER_TYPE_BUFFER,
-        NumBarriers: buffers.len() as u32,
+        NumBarriers: buf_slice.len() as u32,
         Anonymous: D3D12_BARRIER_GROUP_0 {
-            pBufferBarriers: buffers.as_ptr().cast::<D3D12_BUFFER_BARRIER>(),
+            pBufferBarriers: buf_slice.as_ptr().cast::<D3D12_BUFFER_BARRIER>(),
         },
-    });
-    if !textures.is_empty() {
-        groups.push(D3D12_BARRIER_GROUP {
+    };
+    let mut n_groups = 1usize;
+    if !from.is_empty() {
+        groups[1] = D3D12_BARRIER_GROUP {
             Type: D3D12_BARRIER_TYPE_TEXTURE,
-            NumBarriers: textures.len() as u32,
-            Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: textures.as_ptr() },
-        });
+            NumBarriers: from.len() as u32,
+            Anonymous: D3D12_BARRIER_GROUP_0 {
+                pTextureBarriers: from.as_ptr().cast::<D3D12_TEXTURE_BARRIER>(),
+            },
+        };
+        n_groups = 2;
     }
     // SAFETY: `list7` is open; `copies` keeps every source `Arc<Shadow>` alive
-    // and local barrier arrays outlive the call.
-    unsafe { list7.Barrier(&groups) };
-    let n_bufs = buffers.len() as u64;
+    // and local barrier arrays/`from` slice outlive the call.
+    unsafe { list7.Barrier(&groups[..n_groups]) };
+    let n_bufs = buf_slice.len() as u64;
     let calls = POST_READ_BARRIERS.fetch_add(1, Relaxed) + 1;
     let total_res = POST_READ_RESOURCES.fetch_add(n_bufs, Relaxed) + n_bufs;
     if calls == 1 {
