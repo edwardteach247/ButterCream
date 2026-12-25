@@ -949,15 +949,8 @@ mod tests {
         let mut dxil = s.finish();
         if let Some(path) = Validator::default_path() {
             let mut v = Validator::load(Some(&path)).unwrap();
-            match v.validate(&mut dxil) {
-                Ok(()) => {}
-                // Pre-existing `bitcode/opt.rs:17318` issue (forbidden file for this lane):
-                // `raw_ops && (has_live_raw_or_struct || heap_views)` sets `RAW_BUFFERS` (0x10)
-                // even with zero raw/struct `dx.resources` bindings, whereas dxil.dll expects
-                // `0x4000_0000` (without 0x10). Reject every other validation error.
-                Err(msg) if msg.contains("Flags declared=1073741840, actual=1073741824") => {}
-                Err(msg) => panic!("direct SM 6.6 sample_grad_bias DXIL must validate: {msg}"),
-            }
+            v.validate(&mut dxil)
+                .expect("direct SM 6.6 sample_grad_bias DXIL must validate cleanly");
         }
     }
 

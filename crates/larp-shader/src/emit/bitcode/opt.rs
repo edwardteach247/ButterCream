@@ -17462,10 +17462,11 @@ impl Module {
         if doubles {
             out_flags |= flags::DOUBLES;
         }
-        // `m_bEnableRawAndStructuredBuffers` (`RAW_BUFFERS`, bit 4) matches DXIL validator
-        // usage only when a live raw/structured op targets a declared raw/structured
-        // `dx.resources` binding or a descriptor-heap view.
-        if raw_ops && (has_live_raw_or_struct || heap_views) {
+        // `m_bEnableRawAndStructuredBuffers` (`RAW_BUFFERS`, bit 4) matches DXC's
+        // `DxilShaderFlags::CollectShaderFlags`: set only when a live raw/structured op
+        // targets a declared raw/structured `dx.resources` binding (NOT pure SM 6.6
+        // `ResourceDescriptorHeap` handles, which `dxil.dll` validates without bit 4).
+        if raw_ops && has_live_raw_or_struct {
             out_flags |= flags::RAW_BUFFERS;
         }
         if msad {
