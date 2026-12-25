@@ -1087,7 +1087,7 @@ impl<'a> Lower<'a> {
         let want = self.s.m.i32(value);
         let console_yes = self.s.m.cmp(c, p, d, want);
         let yes = if sun_leaf_alpha_enabled() && sites::is_sun_leaf_alpha_site(s.site) {
-            let records = self.sun_records_slot(site)?;
+            let records = self.sun_body_records(b, i)?;
             let sampler = self.sun_body_sampler(b, i)?;
             self.emit_sun_alpha_commits(rq, guard, console_yes, records, sampler)?
         } else {
@@ -1113,59 +1113,56 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
-    /// Resolves the `records` (`R`) view heap slot at byte offset `+0x100` in the same
-    /// `RootType::Table` parameter that holds `site.view` (all 20 `RTShadowTrace32*` shaders).
-    fn sun_records_slot(&mut self, site: &sites::Site) -> Result<V, Why> {
-        let at = self
-            .x
-            .p
-            .blocks
-            .iter()
-            .enumerate()
-            .find_map(|(b, block)| {
-                block
-                    .insts
-                    .iter()
-                    .position(|i| i.machine.offset == site.view_load())
-                    .map(|i| (b, i))
-            })
-            .ok_or("a sun ray-query site's structure view load is gone")?;
-        let a = self
-            .scalar
-            .get(&at)
-            .copied()
-            .ok_or("an untracked sun ray-query structure view load")?;
-        let rp = *self
-            .x
-            .native
-            .layout
-            .get(a.param)
-            .ok_or("a sun structure view not in a table")?;
-        if rp.root != RootType::Table {
-            return Err("a sun structure view not in a table");
+    /// Resolves the candidate body's own `records` (`R`) view heap slot (at byte offset
+    /// `+0x100` in the body's `RootType::Table` parameter, which is distinct from `site.view`'s
+    /// TLAS table parameter!) by walking backward from `Kind::Commit` `(b, i)` to
+    /// `Kind::Candidate`, matching `sun_body_sampler`.
+    fn sun_body_records(&mut self, b: usize, i: usize) -> Result<V, Why> {
+        let mut work = vec![(b, i)];
+        let mut seen = vec![false; self.x.p.blocks.len()];
+        let mut found: Option<((usize, usize), u8)> = None;
+        'search: while let Some((cb, limit)) = work.pop() {
+            let blk = &self.x.p.blocks[cb];
+            for ci in (0..limit.min(blk.insts.len())).rev() {
+                if let Some(syn) = sites::Synthetic::of(&blk.insts[ci].machine)
+                    && syn.kind == Kind::Candidate
+                {
+                    continue 'search;
+                }
+                if let Some(super::Source::Loaded { load, first }) =
+                    self.descriptors.get(&((cb, ci), false))
+                    && let Some(a) = self.scalar.get(load)
+                    && self
+                        .x
+                        .native
+                        .layout
+                        .get(a.param)
+                        .is_some_and(|rp| rp.root == RootType::Table)
+                    && a.offset.checked_add(4 * u32::from(*first)) == Some(0x100)
+                {
+                    found = Some((*load, *first));
+                    break 'search;
+                }
+            }
+            if !std::mem::replace(&mut seen[cb], true) {
+                for &pred_b in &blk.preds {
+                    if !seen[pred_b] {
+                        work.push((pred_b, self.x.p.blocks[pred_b].insts.len()));
+                    }
+                }
+            }
         }
-        let super::Val::I32(u) = self.user(a.param, 0) else {
-            return Err("a sun records table base is not an integer user word");
-        };
-        let c = self.cur;
+        let (load, first) = found.ok_or("a sun alpha commit site has no candidate-body +0x100 records load")?;
+        let raw = self.heap_index(load, first, false)?;
         if crate::emit::direct_sm66_bindless() {
-            let five = self.s.m.i32(5);
-            let base_slot = self.s.m.bin(c, Bin::LShr, u, five);
-            let eight = self.s.m.i32(8);
-            let raw = self.s.m.bin(c, Bin::Add, base_slot, eight);
             Ok(match crate::emit::shader::view_title_limit() {
                 0 => raw,
                 limit => {
                     let end = self.s.m.i32(limit);
-                    self.s.op(c, "binary.i32", Attr::ReadNone, self.s.t.i32, 40, &[raw, end])
+                    self.s.op(self.cur, "binary.i32", Attr::ReadNone, self.s.t.i32, 40, &[raw, end])
                 }
             })
         } else {
-            let base_byte = self.table_byte_base(a.param, u);
-            let off = self.s.m.i32(0x100 >> 3);
-            let byte = self.s.m.bin(c, Bin::Add, base_byte, off);
-            let tables_slot = self.s.tables_slot();
-            let raw = self.host_table_dword(tables_slot, byte);
             // Strip `LARP_PACKED_T252` high shift/in-heap bits (`TABLE_SLOT_MASK`) so
             // `heap_handle` and `shift_at` receive the physical view-heap slot rather than
             // clamping a shifted `t252` entry to `NULL_SLOT`.
