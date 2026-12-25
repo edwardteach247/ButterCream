@@ -822,18 +822,60 @@ fn used_at_start() -> &'static HashSet<String> {
 /// Each kept host pipeline's code lives in card memory outside any pool tracked
 /// by `cardmem`, so an ever-growing `used-pipelines.txt` can crowd out streamed
 /// world textures on 8-12 GB cards and trigger `0x887A0006` on warm starts.
-/// Six tenths leaves streamed world copies a fifth of budget under their 8/10 cap.
+/// Six tenths leaves streamed world copies a fifth of budget under their 8/10 cap
+/// on 8-12 GB cards. On `ultra_low_vram` (`<= 4,608 MiB`, e.g. 3 GiB GTX 970M),
+/// boot textures alone hit `~1,556 / 2,564 MiB` (`60.7%`), turning `6/10` into a
+/// 20 MiB coin-flip that permanently skips `1,746-2,977` hot `used_keys` PSOs
+/// (`-0.8..1.0 FPS`, `3.3-5.1 s` stalls, `+400-550 ms` bursts, `+5..49` drops).
+/// Use `9/10` on `ultra_low_vram` (still stops before OOM); override via
+/// `LARP_PRELOAD_CARD_TENTHS=1..=10` (`=6` restores the legacy ceiling).
 const PRELOAD_CARD_TENTHS: u64 = 6;
+const PRELOAD_CARD_TENTHS_ULTRA_LOW: u64 = 9;
 const PRELOAD_CARD_SAMPLE_STRIDE: u64 = 32;
 
+fn preload_card_tenths_for(ultra_low_vram: bool, env: Option<&str>) -> u64 {
+    if let Some(t) = env.and_then(|v| v.trim().parse::<u64>().ok()).filter(|&t| (1..=10).contains(&t)) {
+        return t;
+    }
+    if ultra_low_vram {
+        PRELOAD_CARD_TENTHS_ULTRA_LOW
+    } else {
+        PRELOAD_CARD_TENTHS
+    }
+}
+
+fn preload_card_tenths() -> u64 {
+    static TENTHS: OnceLock<u64> = OnceLock::new();
+    *TENTHS.get_or_init(|| {
+        let env = std::env::var("LARP_PRELOAD_CARD_TENTHS").ok();
+        let ultra_low_vram = crate::cardmem::cached_figures()
+            .or_else(crate::cardmem::figures)
+            .is_some_and(|f| crate::texheap::is_ultra_low_vram_budget(f.budget));
+        let tenths = preload_card_tenths_for(ultra_low_vram, env.as_deref());
+        if ultra_low_vram || env.is_some() {
+            tracing::info!(
+                tenths,
+                ultra_low_vram,
+                "pipelines: preload card ceiling configured (LARP_PRELOAD_CARD_TENTHS=1..=10 overrides)"
+            );
+        }
+        tenths
+    })
+}
+
 /// Whether the card's `(budget, used)` leaves room to keep another warm-start
-/// preloaded pipeline resident ([`PRELOAD_CARD_TENTHS`]). With no figures (or
-/// an uninitialized zero budget), it does.
-fn card_allows_preload(card: Option<(u64, u64)>) -> bool {
+/// preloaded pipeline resident for the given `tenths` ceiling. With no figures
+/// (or an uninitialized zero budget), it does.
+fn card_allows_preload_at(card: Option<(u64, u64)>, tenths: u64) -> bool {
     match card {
-        Some((budget, used)) if budget > 0 => used <= budget / 10 * PRELOAD_CARD_TENTHS,
+        Some((budget, used)) if budget > 0 => used <= budget / 10 * tenths,
         _ => true,
     }
+}
+
+#[cfg(test)]
+fn card_allows_preload(card: Option<(u64, u64)>) -> bool {
+    card_allows_preload_at(card, PRELOAD_CARD_TENTHS)
 }
 
 struct PreloadCardGuard {
@@ -851,20 +893,21 @@ impl PreloadCardGuard {
         }
     }
 
-    fn allows(&self, sample: impl FnOnce() -> Option<(u64, u64)>) -> bool {
+    fn allows(&self, tenths: u64, sample: impl FnOnce() -> Option<(u64, u64)>) -> bool {
         if self.stopped.load(Ordering::Relaxed) {
             self.skipped.fetch_add(1, Ordering::Relaxed);
             return false;
         }
         if self.checks.fetch_add(1, Ordering::Relaxed).is_multiple_of(PRELOAD_CARD_SAMPLE_STRIDE) {
             let card = sample();
-            if !card_allows_preload(card) {
+            if !card_allows_preload_at(card, tenths) {
                 if !self.stopped.swap(true, Ordering::Relaxed) {
                     let (budget_mb, used_mb) = card.map_or((0, 0), |(b, u)| (b >> 20, u >> 20));
                     tracing::info!(
                         card_used_mb = used_mb,
                         card_budget_mb = budget_mb,
-                        ceiling_mb = (budget_mb / 10) * PRELOAD_CARD_TENTHS,
+                        tenths,
+                        ceiling_mb = (budget_mb / 10) * tenths,
                         "pipelines: card memory reached the preload ceiling; the remaining preloads load on demand"
                     );
                 }
@@ -887,7 +930,7 @@ impl PreloadCardGuard {
 static PRELOAD_CARD: PreloadCardGuard = PreloadCardGuard::new();
 
 fn preload_card_allows() -> bool {
-    PRELOAD_CARD.allows(|| crate::cardmem::figures().map(|f| (f.budget, f.used)))
+    PRELOAD_CARD.allows(preload_card_tenths(), || crate::cardmem::figures().map(|f| (f.budget, f.used)))
 }
 
 fn should_keep_resident(key: &str, computes: bool) -> bool {
@@ -10818,18 +10861,31 @@ mod tests {
         assert!(card_allows_preload(Some((0, 100))));
 
         let guard = PreloadCardGuard::new();
-        assert!(guard.allows(|| Some((budget, ceiling))));
+        assert!(guard.allows(PRELOAD_CARD_TENTHS, || Some((budget, ceiling))));
         assert!(!guard.is_stopped());
         // Next checks before sample stride pass without sampling; at stride, over-ceiling latches stop.
         for _ in 1..PRELOAD_CARD_SAMPLE_STRIDE {
-            assert!(guard.allows(|| Some((budget, budget))));
+            assert!(guard.allows(PRELOAD_CARD_TENTHS, || Some((budget, budget))));
         }
-        assert!(!guard.allows(|| Some((budget, ceiling + 1))));
+        assert!(!guard.allows(PRELOAD_CARD_TENTHS, || Some((budget, ceiling + 1))));
         assert!(guard.is_stopped());
         assert_eq!(guard.skipped(), 1);
         // Once stopped, stays latched without calling sampler.
-        assert!(!guard.allows(|| Some((budget, 0))));
+        assert!(!guard.allows(PRELOAD_CARD_TENTHS, || Some((budget, 0))));
         assert_eq!(guard.skipped(), 2);
+
+        // ultra_low_vram raises ceiling to 9/10 so boot textures (1,558 / 2,564 MiB)
+        // never permanently evict hot `used_keys` PSOs; >4.5 GiB stays 6/10.
+        assert_eq!(preload_card_tenths_for(true, None), 9);
+        assert_eq!(preload_card_tenths_for(false, None), 6);
+        assert_eq!(preload_card_tenths_for(true, Some("6")), 6);
+        assert_eq!(preload_card_tenths_for(false, Some("10")), 10);
+        assert_eq!(preload_card_tenths_for(true, Some("0")), 9);
+        assert_eq!(preload_card_tenths_for(false, Some("11")), 6);
+        let b970 = 2_564u64 << 20;
+        assert!(!card_allows_preload_at(Some((b970, 1_558u64 << 20)), preload_card_tenths_for(true, Some("6"))));
+        assert!(card_allows_preload_at(Some((b970, 1_558u64 << 20)), preload_card_tenths_for(true, None)));
+        assert!(!card_allows_preload_at(Some((b970, 2_400u64 << 20)), preload_card_tenths_for(true, None)));
     }
 
     #[test]
