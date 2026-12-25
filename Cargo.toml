@@ -30,6 +30,9 @@ larp-bolt = { path = "crates/larp-bolt" }
 larp-titledb = { path = "crates/larp-titledb" }
 larp-ir-cmd = { path = "crates/larp-ir-cmd" }
 larp-rendergraph = { path = "crates/larp-rendergraph" }
+larp-bindless = { path = "crates/larp-bindless" }
+larp-vram = { path = "crates/larp-vram" }
+larp-d3d12-exec = { path = "crates/larp-d3d12-exec" }
 viper-link = { path = "crates/viper-link" }
 
 # External crates

@@ -1507,6 +1507,476 @@ pub const SETTINGS: &[Setting] = &[
     untested("physics_quality", "Physics quality", "Quality of rigid-body and world physics simulation.", 0x6e8, Kind::I32, QUALITY, When::Now),
 ];
 
+/// Persisted file that owns a setting (`FN2-INP.2`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingStore {
+    /// `settings.ini` beside the saves (`[picture]` / `[untested]`).
+    SettingsIni,
+    /// `menu_style.ini` beside `settings.ini` (forwarded at startup by `apps/larp/src/run.rs`).
+    MenuStyle,
+    /// `controls.ini` (mouse and camera options read by `larp_hle::modules::gameinput`).
+    ControlsIni,
+    /// `dlssnr-amd.ini` beside `kgnr.dll` (DLSS 5 Neural Rendering).
+    NrIni,
+}
+
+impl SettingStore {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            SettingStore::SettingsIni => "settings.ini",
+            SettingStore::MenuStyle => "menu_style.ini",
+            SettingStore::ControlsIni => "controls.ini",
+            SettingStore::NrIni => "dlssnr-amd.ini",
+        }
+    }
+}
+
+/// When a changed value takes effect (`FN2-INP.2`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingApplyWhen {
+    Live,
+    FrameReset,
+    Restart,
+}
+
+impl SettingApplyWhen {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            SettingApplyWhen::Live => "live",
+            SettingApplyWhen::FrameReset => "frame_reset",
+            SettingApplyWhen::Restart => "restart",
+        }
+    }
+}
+
+/// Compile-time single-source definition for every player-facing setting across
+/// `SETTINGS`, `larp-hle::settings::extra::STARTS`, `run.rs` restart forwarding,
+/// and `larp-gpu::pipeline::manifest::RUNTIME_ONLY` cache-key exclusion (`FN2-INP.2`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SettingDef {
+    pub key: &'static str,
+    pub env: &'static str,
+    pub store: SettingStore,
+    pub default: &'static str,
+    pub domain: &'static str,
+    pub when: SettingApplyWhen,
+    pub affects_shader_cache: bool,
+    pub f10_page: &'static str,
+    pub consumer_id: &'static str,
+}
+
+/// Startup environment forwarding descriptor derived from [`SETTINGS_SCHEMA`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RestartForwardVar {
+    pub key: &'static str,
+    pub env: &'static str,
+    pub store: SettingStore,
+}
+
+/// Schema format version emitted by [`dump_settings_schema_json`].
+pub const SETTINGS_SCHEMA_VERSION: u32 = 1;
+
+/// Single-source declarative table of every player-facing setting (`SETTINGS` + `STARTS`).
+pub const SETTINGS_SCHEMA: &[SettingDef] = &[
+    SettingDef { key: "language", env: "LARP_LANGUAGE", store: SettingStore::SettingsIni, default: "auto", domain: "en|de|fr|pl|tr|zh-CN|zh-TW|es|pt-BR", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "System", consumer_id: "larp_core::i18n" },
+    SettingDef { key: "resolution", env: "LARP_RESOLUTION", store: SettingStore::SettingsIni, default: "title", domain: "7680x1440|5760x1080|5120x2880|5120x2160|3840x2400|3840x2160|3840x1200|3440x1440|3200x2000|3200x1800|2880x1800|2560x1600|2560x1440|1920x1200|1920x1080|1680x1050|1664x936|1280x800|1280x720|1024x576|960x540", when: SettingApplyWhen::Restart, affects_shader_cache: false, f10_page: "Display", consumer_id: "title::settings_block+0x654/0x658" },
+    SettingDef { key: "frame_rate", env: "LARP_FRAME_RATE", store: SettingStore::SettingsIni, default: "title", domain: "30|40|60|72|90|92|120|144|165|240|uncapped", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Performance", consumer_id: "title::settings_block+0x660" },
+    SettingDef { key: "upscaler", env: "LARP_UPSCALER", store: SettingStore::SettingsIni, default: "DLSS where the card has it, else FSR", domain: "off|dlss|fsr|dittosr|dlss-rr|xess", when: SettingApplyWhen::Restart, affects_shader_cache: false, f10_page: "Performance", consumer_id: "larp_gpu::dlss" },
+    SettingDef { key: "fsr_version", env: "LARP_FSR_VERSION", store: SettingStore::SettingsIni, default: "auto", domain: "fsr3|fsr4|cyboman_exact|cyboman_lite_exact", when: SettingApplyWhen::FrameReset, affects_shader_cache: false, f10_page: "Performance", consumer_id: "larp_gpu::fsr" },
+    SettingDef { key: "upscaler_mode", env: "LARP_UPSCALER_SCALE", store: SettingStore::SettingsIni, default: "performance", domain: "native|ultra quality|quality|balanced|performance|ultra performance", when: SettingApplyWhen::Restart, affects_shader_cache: false, f10_page: "Performance", consumer_id: "larp::run::fsr_render_size" },
+    SettingDef { key: "upscaler_sharpening", env: "LARP_SHARPENING", store: SettingStore::SettingsIni, default: "off", domain: "off|0.1|0.2|0.3|0.4|0.5|0.6|0.7|0.8|0.9|1", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Performance", consumer_id: "larp_gpu::sharpen" },
+    SettingDef { key: "hud_placement", env: "LARP_HUD_PLACEMENT", store: SettingStore::SettingsIni, default: "centered", domain: "centered|screen edges", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Display", consumer_id: "larp_gpu::hud_layout" },
+    SettingDef { key: "hud_scale", env: "LARP_HUD_SCALE", store: SettingStore::SettingsIni, default: "100%", domain: "50%|75%|100%|125%|150%", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Display", consumer_id: "larp_gpu::hud_layout" },
+    SettingDef { key: "exposure", env: "LARP_EXPOSURE", store: SettingStore::SettingsIni, default: "0.0 EV", domain: "-2.0|-1.5|-1.0|-0.75|-0.5|-0.25|0.0|+0.25|+0.5|+0.75|+1.0|+1.5|+2.0", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Display", consumer_id: "larp_gpu::planes" },
+    SettingDef { key: "hdr", env: "LARP_HDR", store: SettingStore::SettingsIni, default: "off", domain: "off|on", when: SettingApplyWhen::Restart, affects_shader_cache: false, f10_page: "Display", consumer_id: "larp_gpu::hdr" },
+    SettingDef { key: "hdr_peak_brightness", env: "", store: SettingStore::SettingsIni, default: "title", domain: "400|500|600|700|800|900|1000|1100|1200|1300|1400|1500|1600|1700|1800|1900|2000|2500|3000|4000", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Display", consumer_id: "title::settings_block+0x484" },
+    SettingDef { key: "hdr_black_level", env: "", store: SettingStore::SettingsIni, default: "title", domain: "0..100 (step 5)", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Display", consumer_id: "title::settings_block+0x488" },
+    SettingDef { key: "hdr_brightness", env: "", store: SettingStore::SettingsIni, default: "title", domain: "0..100 (step 5)", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Display", consumer_id: "title::settings_block+0x474" },
+    SettingDef { key: "hdr_paper_white", env: "LARP_HDR_PAPER_WHITE", store: SettingStore::SettingsIni, default: "Windows SDR white", domain: "80|100|120|150|180|200|220|240|260|300|350|400|500|600|800|1000|1500|2000", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Display", consumer_id: "larp_gpu::hdr" },
+    SettingDef { key: "hdr_max_nits", env: "LARP_HDR_MAX_NITS", store: SettingStore::SettingsIni, default: "auto", domain: "auto|200|300|400|600|800|1000|1500|2000|4000|10000", when: SettingApplyWhen::Restart, affects_shader_cache: false, f10_page: "Display", consumer_id: "larp_gpu::hdr" },
+    SettingDef { key: "hdr_tonemap", env: "LARP_HDR_TONEMAP", store: SettingStore::SettingsIni, default: "off", domain: "off|game|renodrt|aces|dice|reinhard", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Display", consumer_id: "larp_gpu::tonemap::field_0" },
+    SettingDef { key: "hdr_peak_nits", env: "LARP_HDR_PEAK_NITS", store: SettingStore::SettingsIni, default: "display", domain: "display|400|600|800|1000|1500|2000|4000", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Display", consumer_id: "larp_gpu::tonemap::field_1" },
+    SettingDef { key: "hdr_game_nits", env: "LARP_HDR_GAME_NITS", store: SettingStore::SettingsIni, default: "203", domain: "150|175|203|250|300", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Display", consumer_id: "larp_gpu::tonemap::field_2" },
+    SettingDef { key: "hdr_black_floor", env: "LARP_HDR_FLARE", store: SettingStore::SettingsIni, default: "0", domain: "0|0.05|0.1|0.15|0.2|0.3", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Display", consumer_id: "larp_gpu::tonemap::field_11" },
+    SettingDef { key: "hdr_highlights", env: "LARP_HDR_HIGHLIGHTS", store: SettingStore::SettingsIni, default: "1", domain: "0.5|0.75|0.9|1|1.1|1.25|1.5", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Display", consumer_id: "larp_gpu::tonemap::field_5" },
+    SettingDef { key: "hdr_shadows", env: "LARP_HDR_SHADOWS", store: SettingStore::SettingsIni, default: "1", domain: "0.5|0.75|0.9|1|1.1|1.25|1.5", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Display", consumer_id: "larp_gpu::tonemap::field_6" },
+    SettingDef { key: "hdr_contrast", env: "LARP_HDR_CONTRAST", store: SettingStore::SettingsIni, default: "1", domain: "0.75|0.9|1|1.1|1.25", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Display", consumer_id: "larp_gpu::tonemap::field_7" },
+    SettingDef { key: "hdr_saturation", env: "LARP_HDR_SATURATION", store: SettingStore::SettingsIni, default: "1", domain: "0.75|0.9|1|1.1|1.25", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Display", consumer_id: "larp_gpu::tonemap::field_8" },
+    SettingDef { key: "hdr_vignette", env: "LARP_HDR_VIGNETTE", store: SettingStore::SettingsIni, default: "1", domain: "0|0.25|0.5|0.75|1", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Display", consumer_id: "larp_gpu::tonemap::field_14" },
+    SettingDef { key: "hdr_full_frame_nits", env: "LARP_HDR_FULL_FRAME_NITS", store: SettingStore::SettingsIni, default: "auto", domain: "auto|150|200|250|300|400|600|800|1000|1500|2000|4000", when: SettingApplyWhen::Restart, affects_shader_cache: false, f10_page: "Display", consumer_id: "larp_gpu::hdr" },
+    SettingDef { key: "hdr_min_nits", env: "LARP_HDR_MIN_NITS", store: SettingStore::SettingsIni, default: "auto", domain: "auto|0.0000|0.0001|0.0005|0.001|0.005|0.01|0.02|0.05|0.1", when: SettingApplyWhen::Restart, affects_shader_cache: false, f10_page: "Display", consumer_id: "larp_gpu::hdr" },
+    SettingDef { key: "frame_generation", env: "LARP_FRAME_GENERATION", store: SettingStore::SettingsIni, default: "off", domain: "off|2x|3x|4x|5x|6x", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Performance", consumer_id: "larp_gpu::dlssfg" },
+    SettingDef { key: "frame_generator", env: "LARP_FRAME_GENERATOR", store: SettingStore::SettingsIni, default: "DLSS where the card has it, else FSR", domain: "dlss|fsr|mvfg|ditto|skodar|xess", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Performance", consumer_id: "larp_gpu::dlssfg" },
+    SettingDef { key: "dlss_mfg_unlock", env: "LARP_DLSSG_UNLOCK", store: SettingStore::SettingsIni, default: "off", domain: "off|on", when: SettingApplyWhen::Restart, affects_shader_cache: false, f10_page: "Performance", consumer_id: "larp_gpu::mfg_unlock" },
+    SettingDef { key: "mfg_unlocker", env: "LARP_MFG_UNLOCKER", store: SettingStore::SettingsIni, default: "off", domain: "off|on", when: SettingApplyWhen::Restart, affects_shader_cache: false, f10_page: "Performance", consumer_id: "larp_gpu::mfg_unlocker" },
+    SettingDef { key: "reflex", env: "LARP_REFLEX", store: SettingStore::SettingsIni, default: "on (NVIDIA)", domain: "off|on|boost", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Performance", consumer_id: "larp_gpu::reflex" },
+    SettingDef { key: "anti_lag2", env: "LARP_ANTILAG2", store: SettingStore::SettingsIni, default: "off", domain: "off|on", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Performance", consumer_id: "larp_gpu::antilag" },
+    SettingDef { key: "texture_detail", env: "LARP_TEXTURE_DETAIL", store: SettingStore::SettingsIni, default: "full", domain: "full|1 level down|2 levels down|3 levels down", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Performance", consumer_id: "larp_gpu::cardmem::ask_texture_drop" },
+    SettingDef { key: "texture_cache", env: "LARP_KEPT_MIPS_MB", store: SettingStore::SettingsIni, default: "auto", domain: "256mb|512mb|1gb|2gb|4gb|no cap", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Performance", consumer_id: "larp_gpu::mips::set_kept_mips_cap" },
+    SettingDef { key: "ray_tracing", env: "LARP_RAY_TRACING", store: SettingStore::SettingsIni, default: "full", domain: "off|reduced|full", when: SettingApplyWhen::Restart, affects_shader_cache: false, f10_page: "Performance", consumer_id: "larp_hle::settings::apply_ray_tracing" },
+    SettingDef { key: "distant_rt_shadows", env: "LARP_DISTANT_RT_SHADOWS", store: SettingStore::SettingsIni, default: "on", domain: "off|on", when: SettingApplyWhen::Restart, affects_shader_cache: true, f10_page: "Performance", consumer_id: "larp_gpu::pipeline::distant_rt_shadows" },
+    SettingDef { key: "reflection_resolution", env: "LARP_REFLECTION_RESOLUTION", store: SettingStore::SettingsIni, default: "half", domain: "half|full", when: SettingApplyWhen::Restart, affects_shader_cache: false, f10_page: "Performance", consumer_id: "larp_hle::settings::apply_reflection_resolution" },
+    SettingDef { key: "full_size_reflections", env: "", store: SettingStore::SettingsIni, default: "off", domain: "off|on", when: SettingApplyWhen::Restart, affects_shader_cache: false, f10_page: "Performance", consumer_id: "larp::rr_reflections" },
+    SettingDef { key: "fsr4_int8", env: "LARP_FSR4_INT8", store: SettingStore::SettingsIni, default: "off", domain: "off|on", when: SettingApplyWhen::Restart, affects_shader_cache: false, f10_page: "Performance", consumer_id: "larp_gpu::fsr" },
+    SettingDef { key: "graphics", env: "LARP_GRAPHICS", store: SettingStore::SettingsIni, default: "default", domain: "default|ultra", when: SettingApplyWhen::Restart, affects_shader_cache: false, f10_page: "Performance", consumer_id: "larp_hle::settings::apply_graphics" },
+    SettingDef { key: "key_icons", env: "LARP_KEY_ICONS", store: SettingStore::SettingsIni, default: "on", domain: "off|on", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Controls", consumer_id: "larp_game::prompts::hook" },
+    SettingDef { key: "nvapi_cvv", env: "LARP_CVV", store: SettingStore::SettingsIni, default: "off", domain: "off|on", when: SettingApplyWhen::Restart, affects_shader_cache: false, f10_page: "Performance", consumer_id: "larp_gpu::nvapi_cvv" },
+    SettingDef { key: "ray_reconstruction", env: "LARP_RR", store: SettingStore::SettingsIni, default: "off", domain: "off|auto|fsr|wronggpu", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Performance", consumer_id: "larp_gpu::rr" },
+    SettingDef { key: "wronggpu_sr", env: "LARP_WRONGGPU_SR", store: SettingStore::SettingsIni, default: "off", domain: "off|on", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Performance", consumer_id: "larp_gpu::rr::wronggpu_sr" },
+    SettingDef { key: "first_person", env: "LARP_FIRST_PERSON", store: SettingStore::SettingsIni, default: "off", domain: "off|on", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Display", consumer_id: "larp_hle::firstperson" },
+    SettingDef { key: "fov_third_on_foot", env: "", store: SettingStore::SettingsIni, default: "title", domain: "80|85|90|95|100|105|110|115|120", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Display", consumer_id: "larp_hle::fov" },
+    SettingDef { key: "fov_third_vehicle", env: "", store: SettingStore::SettingsIni, default: "title", domain: "80|85|90|95|100|105|110|115|120", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Display", consumer_id: "larp_hle::fov" },
+    SettingDef { key: "fov_first_on_foot", env: "", store: SettingStore::SettingsIni, default: "title", domain: "80|85|90|95|100|105|110|115|120", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Display", consumer_id: "larp_hle::fov" },
+    SettingDef { key: "fov_first_vehicle", env: "", store: SettingStore::SettingsIni, default: "title", domain: "80|85|90|95|100|105|110|115|120", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Display", consumer_id: "larp_hle::fov" },
+    SettingDef { key: "exit_game", env: "LARP_EXIT_GAME", store: SettingStore::SettingsIni, default: "off", domain: "off|on", when: SettingApplyWhen::Restart, affects_shader_cache: false, f10_page: "System", consumer_id: "larp_hle::exitgame" },
+    SettingDef { key: "ds_trigger_strength", env: "LARP_DS_TRIGGER_STRENGTH", store: SettingStore::SettingsIni, default: "100%", domain: "25%|50%|75%|100%", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Controls", consumer_id: "larp_hle::modules::gameinput::playstation" },
+    SettingDef { key: "frame_cap", env: "LARP_FRAME_CAP", store: SettingStore::SettingsIni, default: "off", domain: "off|auto|60|90|120|144|165|240", when: SettingApplyWhen::Restart, affects_shader_cache: false, f10_page: "Performance", consumer_id: "larp_gpu::framecap" },
+    SettingDef { key: "frame_pacing", env: "LARP_FRAME_PACING", store: SettingStore::SettingsIni, default: "cap", domain: "cap|smooth", when: SettingApplyWhen::Restart, affects_shader_cache: false, f10_page: "Performance", consumer_id: "larp_gpu::framecap" },
+    SettingDef { key: "draw_scale", env: "LARP_DRAW_SCALE", store: SettingStore::SettingsIni, default: "100%", domain: "20%|30%|40%|50%|60%|70%|80%|90%|100%|125%|150%", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Performance", consumer_id: "larp_hle::settings::apply_draw_scale" },
+    SettingDef { key: "crowd_density", env: "LARP_CROWD_DENSITY", store: SettingStore::SettingsIni, default: "100%", domain: "0%|10%|25%|40%|50%|65%|75%|85%|100%|125%|150%", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Performance", consumer_id: "larp_hle::population" },
+    SettingDef { key: "traffic_density", env: "LARP_TRAFFIC_DENSITY", store: SettingStore::SettingsIni, default: "100%", domain: "0%|10%|25%|40%|50%|65%|75%|85%|100%|125%|150%", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Performance", consumer_id: "larp_hle::population" },
+    SettingDef { key: "monitor", env: "LARP_MONITOR", store: SettingStore::SettingsIni, default: "primary", domain: "primary|1|2|3|4", when: SettingApplyWhen::Restart, affects_shader_cache: false, f10_page: "Display", consumer_id: "larp_gpu::monitor" },
+    SettingDef { key: "scaling_mode", env: "", store: SettingStore::SettingsIni, default: "title", domain: "1/1|1/2|2/3|3/4|4/5|5/6|7/8|9/10|11/12|14/15|29/30", when: SettingApplyWhen::FrameReset, affects_shader_cache: false, f10_page: "Performance", consumer_id: "title::settings_block+0x594" },
+    SettingDef { key: "taa", env: "", store: SettingStore::SettingsIni, default: "title", domain: "0|1|2", when: SettingApplyWhen::FrameReset, affects_shader_cache: false, f10_page: "Performance", consumer_id: "title::settings_block+0x4CC" },
+    SettingDef { key: "motion_blur", env: "", store: SettingStore::SettingsIni, default: "title", domain: "off|on", when: SettingApplyWhen::FrameReset, affects_shader_cache: false, f10_page: "Display", consumer_id: "title::settings_block+0x56C" },
+    SettingDef { key: "motion_blur_limit", env: "", store: SettingStore::SettingsIni, default: "title", domain: "4|8|12|16|24|32", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Display", consumer_id: "title::settings_block+0x570" },
+    SettingDef { key: "motion_blur_scale", env: "", store: SettingStore::SettingsIni, default: "title", domain: "0.25|0.5|0.75|1|1.5|2", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Display", consumer_id: "title::settings_block+0x574" },
+    SettingDef { key: "gamma", env: "", store: SettingStore::SettingsIni, default: "title", domain: "0..30 (31 values)", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Display", consumer_id: "title::settings_block+0x490" },
+    SettingDef { key: "sync_interval", env: "", store: SettingStore::SettingsIni, default: "title", domain: "1|2|3|4", when: SettingApplyWhen::FrameReset, affects_shader_cache: false, f10_page: "Performance", consumer_id: "title::settings_block+0x664" },
+    SettingDef { key: "ambient_lighting_quality", env: "", store: SettingStore::SettingsIni, default: "title", domain: "low|medium|high|ultra", when: SettingApplyWhen::FrameReset, affects_shader_cache: false, f10_page: "Graphics", consumer_id: "title::settings_block+0x494" },
+    SettingDef { key: "desired_fps", env: "", store: SettingStore::SettingsIni, default: "title", domain: "30|40|60|92|120|144", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Graphics", consumer_id: "title::settings_block+0x49c" },
+    SettingDef { key: "directional_shadow_quality", env: "", store: SettingStore::SettingsIni, default: "title", domain: "low|medium|high|ultra", when: SettingApplyWhen::FrameReset, affects_shader_cache: false, f10_page: "Graphics", consumer_id: "title::settings_block+0x4a0" },
+    SettingDef { key: "global_illumination_quality", env: "", store: SettingStore::SettingsIni, default: "title", domain: "low|medium|high|ultra", when: SettingApplyWhen::Restart, affects_shader_cache: false, f10_page: "Graphics", consumer_id: "title::settings_block+0x4a8" },
+    SettingDef { key: "graphics_quality_preset", env: "", store: SettingStore::SettingsIni, default: "title", domain: "0|1|2|3", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Graphics", consumer_id: "title::settings_block+0x4ac" },
+    SettingDef { key: "hair_display_quality", env: "", store: SettingStore::SettingsIni, default: "title", domain: "low|medium|high|ultra", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Graphics", consumer_id: "title::settings_block+0x4b0" },
+    SettingDef { key: "lighting_quality", env: "", store: SettingStore::SettingsIni, default: "title", domain: "low|medium|high|ultra", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Graphics", consumer_id: "title::settings_block+0x4b4" },
+    SettingDef { key: "local_shadow_quality", env: "", store: SettingStore::SettingsIni, default: "title", domain: "low|medium|high|ultra", when: SettingApplyWhen::FrameReset, affects_shader_cache: false, f10_page: "Graphics", consumer_id: "title::settings_block+0x4b8" },
+    SettingDef { key: "mirror_quality", env: "", store: SettingStore::SettingsIni, default: "title", domain: "low|medium|high|ultra", when: SettingApplyWhen::FrameReset, affects_shader_cache: false, f10_page: "Graphics", consumer_id: "title::settings_block+0x4bc" },
+    SettingDef { key: "particle_quality", env: "", store: SettingStore::SettingsIni, default: "title", domain: "low|medium|high|ultra", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Graphics", consumer_id: "title::settings_block+0x4c0" },
+    SettingDef { key: "reflection_quality", env: "", store: SettingStore::SettingsIni, default: "title", domain: "low|medium|high|ultra", when: SettingApplyWhen::FrameReset, affects_shader_cache: false, f10_page: "Graphics", consumer_id: "title::settings_block+0x4c4" },
+    SettingDef { key: "subsurface_scatter_quality", env: "", store: SettingStore::SettingsIni, default: "title", domain: "low|medium|high|ultra", when: SettingApplyWhen::FrameReset, affects_shader_cache: false, f10_page: "Graphics", consumer_id: "title::settings_block+0x4c8" },
+    SettingDef { key: "tessellation", env: "", store: SettingStore::SettingsIni, default: "title", domain: "low|medium|high|ultra", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Graphics", consumer_id: "title::settings_block+0x4d0" },
+    SettingDef { key: "texture_quality", env: "", store: SettingStore::SettingsIni, default: "title", domain: "low|medium|high|ultra", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Graphics", consumer_id: "title::settings_block+0x4d4" },
+    SettingDef { key: "volumetrics_quality", env: "", store: SettingStore::SettingsIni, default: "title", domain: "low|medium|high|ultra", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Graphics", consumer_id: "title::settings_block+0x4d8" },
+    SettingDef { key: "water_quality", env: "", store: SettingStore::SettingsIni, default: "title", domain: "low|medium|high|ultra", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Graphics", consumer_id: "title::settings_block+0x4dc" },
+    SettingDef { key: "async_compute_enabled", env: "", store: SettingStore::SettingsIni, default: "title", domain: "off|on", when: SettingApplyWhen::Restart, affects_shader_cache: false, f10_page: "Graphics", consumer_id: "title::settings_block+0x4f0" },
+    SettingDef { key: "alpha_transmission", env: "", store: SettingStore::SettingsIni, default: "title", domain: "low|medium|high|ultra", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Graphics", consumer_id: "title::settings_block+0x4f4" },
+    SettingDef { key: "bvh_quality", env: "", store: SettingStore::SettingsIni, default: "title", domain: "low|medium|high|ultra|ultra+", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Graphics", consumer_id: "title::settings_block+0x4f8" },
+    SettingDef { key: "damage_models_enabled", env: "", store: SettingStore::SettingsIni, default: "title", domain: "off|on", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Graphics", consumer_id: "title::settings_block+0x4fc" },
+    SettingDef { key: "decal_quality", env: "", store: SettingStore::SettingsIni, default: "title", domain: "low|medium|high|ultra", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Graphics", consumer_id: "title::settings_block+0x500" },
+    SettingDef { key: "decoration_resolution_shift", env: "", store: SettingStore::SettingsIni, default: "title", domain: "0|1|2|3", when: SettingApplyWhen::FrameReset, affects_shader_cache: false, f10_page: "Graphics", consumer_id: "title::settings_block+0x504" },
+    SettingDef { key: "deepsurface_quality", env: "", store: SettingStore::SettingsIni, default: "title", domain: "low|medium|high|ultra", when: SettingApplyWhen::FrameReset, affects_shader_cache: false, f10_page: "Graphics", consumer_id: "title::settings_block+0x508" },
+    SettingDef { key: "directional_screen_space_shadow_quality", env: "", store: SettingStore::SettingsIni, default: "title", domain: "0|0.25|0.5|0.75|1", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Graphics", consumer_id: "title::settings_block+0x50c" },
+    SettingDef { key: "fur_display_quality", env: "", store: SettingStore::SettingsIni, default: "title", domain: "low|medium|high|ultra", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Graphics", consumer_id: "title::settings_block+0x514" },
+    SettingDef { key: "grass_lod", env: "", store: SettingStore::SettingsIni, default: "title", domain: "0.25|0.5|0.75|1|1.5|2|4", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Graphics", consumer_id: "title::settings_block+0x518" },
+    SettingDef { key: "hair_gpu_memory_budget", env: "", store: SettingStore::SettingsIni, default: "title", domain: "low|medium|high|ultra", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Graphics", consumer_id: "title::settings_block+0x51c" },
+    SettingDef { key: "hair_simulation_quality", env: "", store: SettingStore::SettingsIni, default: "title", domain: "low|medium|high|ultra", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Graphics", consumer_id: "title::settings_block+0x520" },
+    SettingDef { key: "lod_scale", env: "", store: SettingStore::SettingsIni, default: "title", domain: "0.25|0.5|0.75|1|1.5|2|4", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Graphics", consumer_id: "title::settings_block+0x524" },
+    SettingDef { key: "tex_lod_scale_global", env: "", store: SettingStore::SettingsIni, default: "title", domain: "0.25|0.5|0.75|1|1.5|2|4", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Graphics", consumer_id: "title::settings_block+0x528" },
+    SettingDef { key: "tex_lod_scale_mat_high", env: "", store: SettingStore::SettingsIni, default: "title", domain: "0.0625|0.125|0.1875|0.25|0.375|0.5|1", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Graphics", consumer_id: "title::settings_block+0x52c" },
+    SettingDef { key: "tex_lod_scale_mat_med", env: "", store: SettingStore::SettingsIni, default: "title", domain: "0.125|0.25|0.375|0.5|0.75|1|2", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Graphics", consumer_id: "title::settings_block+0x530" },
+    SettingDef { key: "tex_lod_scale_mat_low", env: "", store: SettingStore::SettingsIni, default: "title", domain: "0.25|0.5|0.75|1|1.5|2|4", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Graphics", consumer_id: "title::settings_block+0x534" },
+    SettingDef { key: "tex_lod_scale_buildings", env: "", store: SettingStore::SettingsIni, default: "title", domain: "0.25|0.5|0.75|1|1.5|2|4", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Graphics", consumer_id: "title::settings_block+0x538" },
+    SettingDef { key: "tex_lod_scale_objects", env: "", store: SettingStore::SettingsIni, default: "title", domain: "0.25|0.5|0.75|1|1.5|2|4", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Graphics", consumer_id: "title::settings_block+0x53c" },
+    SettingDef { key: "tex_lod_scale_hd", env: "", store: SettingStore::SettingsIni, default: "title", domain: "0.25|0.5|0.75|1|1.5|2|4", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Graphics", consumer_id: "title::settings_block+0x540" },
+    SettingDef { key: "tex_lod_scale_orphan_hd", env: "", store: SettingStore::SettingsIni, default: "title", domain: "0.25|0.5|0.75|1|1.5|2|4", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Graphics", consumer_id: "title::settings_block+0x544" },
+    SettingDef { key: "tex_lod_scale_lod", env: "", store: SettingStore::SettingsIni, default: "title", domain: "0.5|1|1.5|2|3|4|8", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Graphics", consumer_id: "title::settings_block+0x548" },
+    SettingDef { key: "tex_lod_scale_slod1", env: "", store: SettingStore::SettingsIni, default: "title", domain: "1|2|3|4|6|8|16", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Graphics", consumer_id: "title::settings_block+0x54c" },
+    SettingDef { key: "tex_lod_scale_slod2", env: "", store: SettingStore::SettingsIni, default: "title", domain: "2|4|6|8|12|16|32", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Graphics", consumer_id: "title::settings_block+0x550" },
+    SettingDef { key: "tex_lod_scale_slod3", env: "", store: SettingStore::SettingsIni, default: "title", domain: "4|8|12|16|24|32|64", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Graphics", consumer_id: "title::settings_block+0x554" },
+    SettingDef { key: "tex_lod_scale_slod4", env: "", store: SettingStore::SettingsIni, default: "title", domain: "8|16|24|32|48|64|128", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Graphics", consumer_id: "title::settings_block+0x558" },
+    SettingDef { key: "small_cull_threshold", env: "", store: SettingStore::SettingsIni, default: "title", domain: "0|0.5|1|2|4", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Graphics", consumer_id: "title::settings_block+0x55c" },
+    SettingDef { key: "max_tex_upgrades_per_frame", env: "", store: SettingStore::SettingsIni, default: "title", domain: "1|2|5|10|20|40", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Graphics", consumer_id: "title::settings_block+0x560" },
+    SettingDef { key: "texture_streaming_quality", env: "", store: SettingStore::SettingsIni, default: "title", domain: "low|medium|high|ultra", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Graphics", consumer_id: "title::settings_block+0x564" },
+    SettingDef { key: "lens_flares_screen_res_div_exponent", env: "", store: SettingStore::SettingsIni, default: "title", domain: "0|1|2|3|4", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Graphics", consumer_id: "title::settings_block+0x568" },
+    SettingDef { key: "particle_lighting_quality", env: "", store: SettingStore::SettingsIni, default: "title", domain: "low|medium|high|ultra", when: SettingApplyWhen::FrameReset, affects_shader_cache: false, f10_page: "Graphics", consumer_id: "title::settings_block+0x578" },
+    SettingDef { key: "ped_max_texture_quality", env: "", store: SettingStore::SettingsIni, default: "title", domain: "low|medium|high|ultra", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Graphics", consumer_id: "title::settings_block+0x57c" },
+    SettingDef { key: "ped_prop_max_texture_quality", env: "", store: SettingStore::SettingsIni, default: "title", domain: "low|medium|high|ultra", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Graphics", consumer_id: "title::settings_block+0x580" },
+    SettingDef { key: "pom_quality", env: "", store: SettingStore::SettingsIni, default: "title", domain: "low|medium|high|ultra", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Graphics", consumer_id: "title::settings_block+0x584" },
+    SettingDef { key: "rt_directional_shadows", env: "", store: SettingStore::SettingsIni, default: "title", domain: "low|medium|high|ultra", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Graphics", consumer_id: "title::settings_block+0x588" },
+    SettingDef { key: "rt_local_shadows", env: "", store: SettingStore::SettingsIni, default: "title", domain: "low|medium|high|ultra", when: SettingApplyWhen::Restart, affects_shader_cache: false, f10_page: "Graphics", consumer_id: "title::settings_block+0x58c" },
+    SettingDef { key: "rt_lod_light_shadows", env: "", store: SettingStore::SettingsIni, default: "title", domain: "off|on", when: SettingApplyWhen::Restart, affects_shader_cache: false, f10_page: "Graphics", consumer_id: "title::settings_block+0x590" },
+    SettingDef { key: "rt_dynamic_shadows", env: "", store: SettingStore::SettingsIni, default: "title", domain: "off|on", when: SettingApplyWhen::Restart, affects_shader_cache: false, f10_page: "Graphics", consumer_id: "title::settings_block+0x591" },
+    SettingDef { key: "shadow_alpha_shadow_quality", env: "", store: SettingStore::SettingsIni, default: "title", domain: "low|medium|high", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Graphics", consumer_id: "title::settings_block+0x59c" },
+    SettingDef { key: "shadow_alpha_tinted_shadows", env: "", store: SettingStore::SettingsIni, default: "title", domain: "off|on", when: SettingApplyWhen::Restart, affects_shader_cache: false, f10_page: "Graphics", consumer_id: "title::settings_block+0x5a0" },
+    SettingDef { key: "shadow_grass_shadows", env: "", store: SettingStore::SettingsIni, default: "title", domain: "low|medium|high|ultra", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Graphics", consumer_id: "title::settings_block+0x5a4" },
+    SettingDef { key: "shadow_long_shadows", env: "", store: SettingStore::SettingsIni, default: "title", domain: "off|on", when: SettingApplyWhen::Restart, affects_shader_cache: false, f10_page: "Graphics", consumer_id: "title::settings_block+0x5a8" },
+    SettingDef { key: "shadow_particle_shadows", env: "", store: SettingStore::SettingsIni, default: "title", domain: "off|on", when: SettingApplyWhen::Restart, affects_shader_cache: false, f10_page: "Graphics", consumer_id: "title::settings_block+0x5a9" },
+    SettingDef { key: "shadow_soft_shadows", env: "", store: SettingStore::SettingsIni, default: "title", domain: "low|medium|high|ultra", when: SettingApplyWhen::FrameReset, affects_shader_cache: false, f10_page: "Graphics", consumer_id: "title::settings_block+0x5ac" },
+    SettingDef { key: "internal_sharpen", env: "", store: SettingStore::SettingsIni, default: "title", domain: "off|on", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Graphics", consumer_id: "title::settings_block+0x5b0" },
+    SettingDef { key: "sharpen_intensity", env: "", store: SettingStore::SettingsIni, default: "title", domain: "0|0.25|0.5|0.75|1|1.25|1.5|2", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Graphics", consumer_id: "title::settings_block+0x2c8" },
+    SettingDef { key: "ssro_sample_count", env: "", store: SettingStore::SettingsIni, default: "title", domain: "1|2|4|8", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Graphics", consumer_id: "title::settings_block+0x5b8" },
+    SettingDef { key: "terrain_virtual_texture_quality", env: "", store: SettingStore::SettingsIni, default: "title", domain: "low|medium|high", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Graphics", consumer_id: "title::settings_block+0x5bc" },
+    SettingDef { key: "transfer_queues_enabled", env: "", store: SettingStore::SettingsIni, default: "title", domain: "off|on", when: SettingApplyWhen::Restart, affects_shader_cache: false, f10_page: "Graphics", consumer_id: "title::settings_block+0x5c4" },
+    SettingDef { key: "tree_quality", env: "", store: SettingStore::SettingsIni, default: "title", domain: "low|medium|high|ultra", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Graphics", consumer_id: "title::settings_block+0x5c8" },
+    SettingDef { key: "tree_tessellation_enabled", env: "", store: SettingStore::SettingsIni, default: "title", domain: "off|on", when: SettingApplyWhen::Restart, affects_shader_cache: false, f10_page: "Graphics", consumer_id: "title::settings_block+0x5cc" },
+    SettingDef { key: "imposter_quality", env: "", store: SettingStore::SettingsIni, default: "title", domain: "low|medium|high|ultra", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Graphics", consumer_id: "title::settings_block+0x5d0" },
+    SettingDef { key: "vehicle_lod_bias", env: "", store: SettingStore::SettingsIni, default: "title", domain: "-1|-0.5|0|0.5|1", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Graphics", consumer_id: "title::settings_block+0x5d4" },
+    SettingDef { key: "vehicle_max_texture_quality", env: "", store: SettingStore::SettingsIni, default: "title", domain: "low|medium|high|ultra", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Graphics", consumer_id: "title::settings_block+0x5d8" },
+    SettingDef { key: "vehicle_hd_count", env: "", store: SettingStore::SettingsIni, default: "title", domain: "0|1|2|3|4|6|8", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Graphics", consumer_id: "title::settings_block+0x5dc" },
+    SettingDef { key: "volumetrics_lighting_quality", env: "", store: SettingStore::SettingsIni, default: "title", domain: "low|medium|high|ultra", when: SettingApplyWhen::FrameReset, affects_shader_cache: false, f10_page: "Graphics", consumer_id: "title::settings_block+0x5e0" },
+    SettingDef { key: "volumetrics_raymarch_quality", env: "", store: SettingStore::SettingsIni, default: "title", domain: "low|medium|high|ultra", when: SettingApplyWhen::FrameReset, affects_shader_cache: false, f10_page: "Graphics", consumer_id: "title::settings_block+0x5e4" },
+    SettingDef { key: "volumetrics_raymarch_resolution_unclamped", env: "", store: SettingStore::SettingsIni, default: "title", domain: "off|on", when: SettingApplyWhen::Restart, affects_shader_cache: false, f10_page: "Graphics", consumer_id: "title::settings_block+0x5e8" },
+    SettingDef { key: "water_lighting_quality", env: "", store: SettingStore::SettingsIni, default: "title", domain: "low|medium|high|ultra", when: SettingApplyWhen::FrameReset, affects_shader_cache: false, f10_page: "Graphics", consumer_id: "title::settings_block+0x5ec" },
+    SettingDef { key: "water_reflection_res_x", env: "", store: SettingStore::SettingsIni, default: "title", domain: "256|512|1024|2048", when: SettingApplyWhen::Restart, affects_shader_cache: false, f10_page: "Graphics", consumer_id: "title::settings_block+0x5f0" },
+    SettingDef { key: "water_reflection_res_y", env: "", store: SettingStore::SettingsIni, default: "title", domain: "128|256|512|1024", when: SettingApplyWhen::Restart, affects_shader_cache: false, f10_page: "Graphics", consumer_id: "title::settings_block+0x5f4" },
+    SettingDef { key: "water_reflection_ssr", env: "", store: SettingStore::SettingsIni, default: "title", domain: "off|on", when: SettingApplyWhen::Restart, affects_shader_cache: false, f10_page: "Graphics", consumer_id: "title::settings_block+0x5f8" },
+    SettingDef { key: "water_simulation_quality", env: "", store: SettingStore::SettingsIni, default: "title", domain: "low|medium|high|ultra", when: SettingApplyWhen::FrameReset, affects_shader_cache: false, f10_page: "Graphics", consumer_id: "title::settings_block+0x604" },
+    SettingDef { key: "water_surface_wave_sim_quality", env: "", store: SettingStore::SettingsIni, default: "title", domain: "low|medium|high|ultra", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Graphics", consumer_id: "title::settings_block+0x608" },
+    SettingDef { key: "water_tessellation_quality", env: "", store: SettingStore::SettingsIni, default: "title", domain: "low|medium|high|ultra", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Graphics", consumer_id: "title::settings_block+0x60c" },
+    SettingDef { key: "weapon_max_texture_quality", env: "", store: SettingStore::SettingsIni, default: "title", domain: "low|medium|high|ultra", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Graphics", consumer_id: "title::settings_block+0x610" },
+    SettingDef { key: "world_height_shadow_quality", env: "", store: SettingStore::SettingsIni, default: "title", domain: "0|0.25|0.5|0.75|1", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Graphics", consumer_id: "title::settings_block+0x614" },
+    SettingDef { key: "map_msaa", env: "", store: SettingStore::SettingsIni, default: "title", domain: "off|on", when: SettingApplyWhen::Restart, affects_shader_cache: false, f10_page: "Graphics", consumer_id: "title::settings_block+0x618" },
+    SettingDef { key: "vrs_enabled", env: "", store: SettingStore::SettingsIni, default: "title", domain: "off|on", when: SettingApplyWhen::Restart, affects_shader_cache: false, f10_page: "Graphics", consumer_id: "title::settings_block+0x619" },
+    SettingDef { key: "timecycle_quality", env: "", store: SettingStore::SettingsIni, default: "title", domain: "low|medium|high|ultra", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Graphics", consumer_id: "title::settings_block+0x61c" },
+    SettingDef { key: "manual_mip_bias", env: "", store: SettingStore::SettingsIni, default: "title", domain: "-2|-1|-0.5|0|0.5|1", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Graphics", consumer_id: "title::settings_block+0x620" },
+    SettingDef { key: "ai_behavior_quality", env: "", store: SettingStore::SettingsIni, default: "title", domain: "low|medium|high|ultra", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Graphics", consumer_id: "title::settings_block+0x688" },
+    SettingDef { key: "ai_components_quality", env: "", store: SettingStore::SettingsIni, default: "title", domain: "low|medium|high|ultra", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Graphics", consumer_id: "title::settings_block+0x68c" },
+    SettingDef { key: "ai_motion_quality", env: "", store: SettingStore::SettingsIni, default: "title", domain: "low|medium|high|ultra", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Graphics", consumer_id: "title::settings_block+0x690" },
+    SettingDef { key: "ai_timeslicing_quality", env: "", store: SettingStore::SettingsIni, default: "title", domain: "low|medium|high|ultra", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Graphics", consumer_id: "title::settings_block+0x694" },
+    SettingDef { key: "physics_quality", env: "", store: SettingStore::SettingsIni, default: "title", domain: "low|medium|high|ultra", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Graphics", consumer_id: "title::settings_block+0x6e8" },
+    SettingDef { key: "vehicle_auto_center", env: "LARP_VEHICLE_AUTO_CENTER", store: SettingStore::ControlsIni, default: "1", domain: "1|auto|0", when: SettingApplyWhen::Restart, affects_shader_cache: false, f10_page: "Controls", consumer_id: "larp_hle::modules::gameinput::mouse" },
+    SettingDef { key: "sensitivity", env: "LARP_MOUSE_SENS", store: SettingStore::ControlsIni, default: "1", domain: "1|0.25|0.5|0.75|1.25|1.5|2|3", when: SettingApplyWhen::Restart, affects_shader_cache: false, f10_page: "Controls", consumer_id: "larp_hle::modules::gameinput::mouse" },
+    SettingDef { key: "invert_y", env: "LARP_MOUSE_INVERT_Y", store: SettingStore::ControlsIni, default: "0", domain: "0|1", when: SettingApplyWhen::Restart, affects_shader_cache: false, f10_page: "Controls", consumer_id: "larp_hle::modules::gameinput::mouse" },
+    SettingDef { key: "wheel_invert", env: "LARP_WHEEL_SCROLL_INVERT", store: SettingStore::ControlsIni, default: "0", domain: "0|1", when: SettingApplyWhen::Restart, affects_shader_cache: false, f10_page: "Controls", consumer_id: "larp_hle::modules::gameinput::mouse" },
+    SettingDef { key: "mouse_linear_look", env: "LARP_MOUSE_LINEAR_LOOK", store: SettingStore::ControlsIni, default: "1", domain: "1|0", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Controls", consumer_id: "larp_hle::mousehook::linearlook" },
+    SettingDef { key: "prompts", env: "LARP_PROMPTS", store: SettingStore::MenuStyle, default: "auto", domain: "auto|xbox|playstation|nintendo|keys", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Controls", consumer_id: "larp_game::prompts::hook::set_mode" },
+    SettingDef { key: "ds_triggers", env: "LARP_DS_TRIGGERS", store: SettingStore::MenuStyle, default: "0", domain: "0|1", when: SettingApplyWhen::Restart, affects_shader_cache: false, f10_page: "Controls", consumer_id: "larp_hle::modules::gameinput::playstation" },
+    SettingDef { key: "perf_overlay", env: "LARP_PERF_OVERLAY", store: SettingStore::MenuStyle, default: "0", domain: "0|1", when: SettingApplyWhen::Restart, affects_shader_cache: false, f10_page: "System", consumer_id: "larp_gpu::overlay::perf" },
+    SettingDef { key: "panel_style", env: "LARP_PANEL_STYLE", store: SettingStore::MenuStyle, default: "sleek", domain: "sleek|classic", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "System", consumer_id: "larp_gpu::overlay::perf::set_panel_style" },
+    SettingDef { key: "panel_corner", env: "LARP_PANEL_CORNER", store: SettingStore::MenuStyle, default: "top-left", domain: "top-left|top-right|bottom-left|bottom-right", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "System", consumer_id: "larp_gpu::overlay::panels::set" },
+    SettingDef { key: "panel_scale", env: "LARP_PANEL_SCALE", store: SettingStore::MenuStyle, default: "100", domain: "100|75|125|150", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "System", consumer_id: "larp_gpu::overlay::panels::set" },
+    SettingDef { key: "panel_opacity", env: "LARP_PANEL_OPACITY", store: SettingStore::MenuStyle, default: "50", domain: "50|0|25|75|90", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "System", consumer_id: "larp_gpu::overlay::panels::set" },
+    SettingDef { key: "panel_color", env: "LARP_PANEL_COLOR", store: SettingStore::MenuStyle, default: "buttercream", domain: "buttercream|black|plum|graphite|navy|petrol|forest|wine|violet|brown|midnight", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "System", consumer_id: "larp_gpu::overlay::panels::set" },
+    SettingDef { key: "panel_small_detail", env: "LARP_PANEL_SMALL_DETAIL", store: SettingStore::MenuStyle, default: "1", domain: "1|0", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "System", consumer_id: "larp_gpu::overlay::panels::set" },
+    SettingDef { key: "panel_advanced_info", env: "LARP_PANEL_ADVANCED_INFO", store: SettingStore::MenuStyle, default: "0", domain: "0|1", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "System", consumer_id: "larp_gpu::overlay::panels::set" },
+    SettingDef { key: "overlay_theme", env: "LARP_OVERLAY_THEME", store: SettingStore::MenuStyle, default: "buttercream", domain: "buttercream|velvet|midnight|obsidian|frosting", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "System", consumer_id: "larp_gpu::overlay::set_theme" },
+    SettingDef { key: "advisor", env: "LARP_NO_ADVISOR", store: SettingStore::MenuStyle, default: "1", domain: "1|0", when: SettingApplyWhen::Restart, affects_shader_cache: false, f10_page: "System", consumer_id: "larp::advisor::check" },
+    SettingDef { key: "display_mode", env: "LARP_DISPLAY_MODE", store: SettingStore::MenuStyle, default: "windowed", domain: "windowed|borderless", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Display", consumer_id: "larp_gpu::set_borderless" },
+    SettingDef { key: "stretch", env: "LARP_STRETCH", store: SettingStore::MenuStyle, default: "0", domain: "0|1", when: SettingApplyWhen::Restart, affects_shader_cache: false, f10_page: "Display", consumer_id: "larp_gpu::planes" },
+    SettingDef { key: "stream_budget", env: "", store: SettingStore::MenuStyle, default: "default", domain: "default|2000|3000|4000|5000|6000", when: SettingApplyWhen::Restart, affects_shader_cache: false, f10_page: "Performance", consumer_id: "larp::run::stream_budget" },
+    SettingDef { key: "card_budget", env: "", store: SettingStore::MenuStyle, default: "default", domain: "default|4096|6144|8192|10240|12288", when: SettingApplyWhen::Restart, affects_shader_cache: false, f10_page: "Performance", consumer_id: "larp::run::card_budget" },
+    SettingDef { key: "nr_enabled", env: "", store: SettingStore::NrIni, default: "1", domain: "1|0", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Performance", consumer_id: "larp_gpu::nr::set_live_enabled" },
+    SettingDef { key: "nr_style", env: "", store: SettingStore::NrIni, default: "0", domain: "0|1|2", when: SettingApplyWhen::Restart, affects_shader_cache: false, f10_page: "Performance", consumer_id: "larp_gpu::nr::ini" },
+    SettingDef { key: "nr_intensity", env: "", store: SettingStore::NrIni, default: "0.50", domain: "0.50|0.75|1.00|1.15|1.25|1.50|1.75|2.00", when: SettingApplyWhen::Restart, affects_shader_cache: false, f10_page: "Performance", consumer_id: "larp_gpu::nr::ini" },
+    SettingDef { key: "nr_structure", env: "", store: SettingStore::NrIni, default: "0.50", domain: "0.50|0.75|1.00|1.15|1.25|1.50", when: SettingApplyWhen::Restart, affects_shader_cache: false, f10_page: "Performance", consumer_id: "larp_gpu::nr::ini" },
+    SettingDef { key: "nr_tone", env: "", store: SettingStore::NrIni, default: "0.00", domain: "0.00|0.20|0.40|0.60|0.80|1.00", when: SettingApplyWhen::Restart, affects_shader_cache: false, f10_page: "Performance", consumer_id: "larp_gpu::nr::ini" },
+    SettingDef { key: "nr_skin", env: "", store: SettingStore::NrIni, default: "0.25", domain: "0.25|0.50|-1.00", when: SettingApplyWhen::Restart, affects_shader_cache: false, f10_page: "Performance", consumer_id: "larp_gpu::nr::ini" },
+    SettingDef { key: "nr_color", env: "", store: SettingStore::NrIni, default: "0.75", domain: "0.75|0.85|0.95|1.00|1.15", when: SettingApplyWhen::Restart, affects_shader_cache: false, f10_page: "Performance", consumer_id: "larp_gpu::nr::ini" },
+    SettingDef { key: "nr_scale", env: "", store: SettingStore::NrIni, default: "0.65", domain: "0.65|0.75|0.85|1.00", when: SettingApplyWhen::Restart, affects_shader_cache: false, f10_page: "Performance", consumer_id: "larp_gpu::nr::ini" },
+    SettingDef { key: "heat_haze", env: "LARP_HEAT_HAZE", store: SettingStore::SettingsIni, default: "1", domain: "1|0", when: SettingApplyWhen::Restart, affects_shader_cache: true, f10_page: "Display", consumer_id: "larp_gpu::ask_heat_haze" },
+    SettingDef { key: "legacy_bary_mode", env: "LARP_LEGACY_BARY", store: SettingStore::MenuStyle, default: "fast", domain: "fast|exact", when: SettingApplyWhen::Restart, affects_shader_cache: false, f10_page: "System", consumer_id: "larp_gpu::legacy" },
+    SettingDef { key: "legacy_skip_shadow_mesh", env: "LARP_SKIP_SHADOW_MESH", store: SettingStore::MenuStyle, default: "off", domain: "off|far|mid", when: SettingApplyWhen::Restart, affects_shader_cache: false, f10_page: "System", consumer_id: "larp_gpu::legacy" },
+    SettingDef { key: "legacy_skip_grass", env: "LARP_LEGACY_SKIP_GRASS", store: SettingStore::MenuStyle, default: "0", domain: "0|1", when: SettingApplyWhen::Restart, affects_shader_cache: false, f10_page: "System", consumer_id: "larp_gpu::legacy" },
+    SettingDef { key: "legacy_nan_scrub", env: "LARP_NAN_SCRUB", store: SettingStore::MenuStyle, default: "0", domain: "0|1", when: SettingApplyWhen::Restart, affects_shader_cache: false, f10_page: "System", consumer_id: "larp_gpu::legacy" },
+    SettingDef { key: "native_input", env: "LARP_NATIVE_INPUT", store: SettingStore::MenuStyle, default: "1", domain: "1|0", when: SettingApplyWhen::Restart, affects_shader_cache: false, f10_page: "Controls", consumer_id: "larp_hle::native" },
+    SettingDef { key: "upscaler_sharpener", env: "LARP_SHARPEN_MODE", store: SettingStore::MenuStyle, default: "rcas", domain: "rcas|cas|nis", when: SettingApplyWhen::Restart, affects_shader_cache: false, f10_page: "Performance", consumer_id: "larp_gpu::sharpen" },
+    SettingDef { key: "raw_reflections", env: "LARP_RR_RAW", store: SettingStore::MenuStyle, default: "1", domain: "1|0", when: SettingApplyWhen::Restart, affects_shader_cache: false, f10_page: "Performance", consumer_id: "larp_gpu::rrraw" },
+    SettingDef { key: "texture_sharpness", env: "LARP_TEXTURE_SHARPNESS", store: SettingStore::MenuStyle, default: "sharp", domain: "sharp|soft|off", when: SettingApplyWhen::Restart, affects_shader_cache: false, f10_page: "Performance", consumer_id: "larp_gpu::sampler::ask_texture_sharpness" },
+    SettingDef { key: "color_filter", env: "LARP_COLOR_FILTER", store: SettingStore::MenuStyle, default: "0", domain: "0|10|20|30|40|50|60|70|80|90|100", when: SettingApplyWhen::Restart, affects_shader_cache: false, f10_page: "Display", consumer_id: "larp_gpu::color_filter" },
+    SettingDef { key: "phone_touch", env: "LARP_PHONE_TOUCH", store: SettingStore::MenuStyle, default: "0", domain: "0|1", when: SettingApplyWhen::Restart, affects_shader_cache: false, f10_page: "Controls", consumer_id: "larp_hle::native::phone_touch" },
+];
+
+/// Looks up a single-source [`SettingDef`] by its canonical key.
+pub fn setting_def(key: &str) -> Option<&'static SettingDef> {
+    SETTINGS_SCHEMA.iter().find(|def| def.key == key)
+}
+
+/// Whether `apps/larp/src/run.rs::menu_choices` forwards this setting from
+/// `menu_style.ini` into its process environment variable before startup.
+/// Includes every env-backed `SettingStore::MenuStyle` key plus legacy
+/// `menu_style.ini` compatibility for `mfg_unlocker`.
+pub const fn should_forward_menu_ini(def: &SettingDef) -> bool {
+    !def.env.is_empty()
+        && (matches!(def.store, SettingStore::MenuStyle)
+            || matches!(def.key.as_bytes(), b"mfg_unlocker"))
+}
+
+/// All restart-forwarded `(key, env, store)` tuples derived directly from [`SETTINGS_SCHEMA`].
+pub fn restart_forwarded_env_vars() -> Vec<RestartForwardVar> {
+    SETTINGS_SCHEMA
+        .iter()
+        .filter(|def| should_forward_menu_ini(def))
+        .map(|def| RestartForwardVar {
+            key: def.key,
+            env: def.env,
+            store: def.store,
+        })
+        .collect()
+}
+
+/// Maps a persisted `menu_style.ini` value for `key` to the environment variable
+/// value forwarded by `apps/larp/src/run.rs::menu_choices`.
+/// Returning `None` preserves defaults and auto-gating (e.g., `raw_reflections = "1"`
+/// leaves `LARP_RR_RAW` unset so `rrraw::Mode::Auto` stays gated to DLSS + RR).
+pub fn map_menu_ini_value(key: &str, value: &str) -> Option<&'static str> {
+    match key {
+        "prompts" => match value {
+            "xbox" => Some("xbox"),
+            "playstation" => Some("playstation"),
+            "nintendo" => Some("nintendo"),
+            "keys" => Some("keys"),
+            _ => None,
+        },
+        "ds_triggers" | "mfg_unlocker" | "perf_overlay" | "panel_advanced_info" | "stretch"
+        | "legacy_skip_grass" | "legacy_nan_scrub" | "phone_touch" => {
+            (value == "1").then_some("1")
+        }
+        "panel_style" => match value {
+            "sleek" => Some("sleek"),
+            "classic" => Some("classic"),
+            _ => None,
+        },
+        "panel_corner" => match value {
+            "top-left" => Some("top-left"),
+            "top-right" => Some("top-right"),
+            "bottom-left" => Some("bottom-left"),
+            "bottom-right" => Some("bottom-right"),
+            _ => None,
+        },
+        "panel_scale" => match value {
+            "75" => Some("75"),
+            "100" => Some("100"),
+            "125" => Some("125"),
+            "150" => Some("150"),
+            _ => None,
+        },
+        "panel_opacity" => match value {
+            "0" => Some("0"),
+            "25" => Some("25"),
+            "50" => Some("50"),
+            "75" => Some("75"),
+            "90" => Some("90"),
+            _ => None,
+        },
+        "panel_color" => match value {
+            "buttercream" => Some("buttercream"),
+            "black" => Some("black"),
+            "plum" => Some("plum"),
+            "graphite" => Some("graphite"),
+            "navy" => Some("navy"),
+            "petrol" => Some("petrol"),
+            "forest" => Some("forest"),
+            "wine" => Some("wine"),
+            "violet" => Some("violet"),
+            "brown" => Some("brown"),
+            "midnight" => Some("midnight"),
+            _ => None,
+        },
+        "overlay_theme" => match value {
+            "buttercream" => Some("buttercream"),
+            "velvet" => Some("velvet"),
+            "midnight" => Some("midnight"),
+            "obsidian" => Some("obsidian"),
+            "frosting" => Some("frosting"),
+            _ => None,
+        },
+        "panel_small_detail" | "raw_reflections" => (value == "0").then_some("0"),
+        "advisor" => (value == "0").then_some("1"),
+        "display_mode" => match value {
+            "windowed" => Some("windowed"),
+            "borderless" => Some("borderless"),
+            _ => None,
+        },
+        "legacy_bary_mode" => (value == "exact").then_some("exact"),
+        "legacy_skip_shadow_mesh" => match value {
+            "far" => Some("far"),
+            "mid" => Some("mid"),
+            _ => None,
+        },
+        "native_input" => match value {
+            "0" => Some("0"),
+            "1" => Some("1"),
+            _ => None,
+        },
+        "upscaler_sharpener" => match value {
+            "rcas" => Some("rcas"),
+            "cas" => Some("cas"),
+            "nis" => Some("nis"),
+            _ => None,
+        },
+        "texture_sharpness" => match value {
+            "sharp" => Some("sharp"),
+            "soft" => Some("soft"),
+            "off" => Some("off"),
+            _ => None,
+        },
+        "color_filter" => match value {
+            "0" => Some("0"),
+            "10" => Some("10"),
+            "20" => Some("20"),
+            "30" => Some("30"),
+            "40" => Some("40"),
+            "50" => Some("50"),
+            "60" => Some("60"),
+            "70" => Some("70"),
+            "80" => Some("80"),
+            "90" => Some("90"),
+            "100" => Some("100"),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn push_json_str(out: &mut String, s: &str) {
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\x08' => out.push_str("\\b"),
+            '\x0c' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+/// Serializes [`SETTINGS_SCHEMA`] into deterministic JSON with zero external dependencies.
+pub fn dump_settings_schema_json() -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(SETTINGS_SCHEMA.len() * 220 + 128);
+    let _ = writeln!(out, "{{");
+    let _ = writeln!(out, "  \"schema_version\": {SETTINGS_SCHEMA_VERSION},");
+    let _ = writeln!(out, "  \"count\": {},", SETTINGS_SCHEMA.len());
+    out.push_str("  \"settings\": [\n");
+    for (idx, def) in SETTINGS_SCHEMA.iter().enumerate() {
+        out.push_str("    {\n");
+        out.push_str("      \"key\": ");
+        push_json_str(&mut out, def.key);
+        out.push_str(",\n      \"env\": ");
+        push_json_str(&mut out, def.env);
+        out.push_str(",\n      \"store\": ");
+        push_json_str(&mut out, def.store.as_str());
+        out.push_str(",\n      \"default\": ");
+        push_json_str(&mut out, def.default);
+        out.push_str(",\n      \"domain\": ");
+        push_json_str(&mut out, def.domain);
+        out.push_str(",\n      \"when\": ");
+        push_json_str(&mut out, def.when.as_str());
+        let _ = writeln!(out, ",\n      \"affects_shader_cache\": {},", def.affects_shader_cache);
+        out.push_str("      \"f10_page\": ");
+        push_json_str(&mut out, def.f10_page);
+        out.push_str(",\n      \"consumer_id\": ");
+        push_json_str(&mut out, def.consumer_id);
+        out.push_str("\n    }");
+        if idx + 1 < SETTINGS_SCHEMA.len() {
+            out.push(',');
+        }
+        out.push('\n');
+    }
+    out.push_str("  ]\n}");
+    out
+}
+
 #[cfg(test)]
 mod level_tests {
     use super::{BVH_QUALITY, Kind, QUALITY, SETTINGS, field};
@@ -1811,5 +2281,86 @@ mod level_tests {
         assert_eq!(super::ui_plane(0, 1440), (3840, 2160));
         assert_eq!(super::ui_plane(2560, 1080), (5120, 2160));
         assert_eq!(super::ui_plane(3440, 1440), (5160, 2160));
+    }
+
+    #[test]
+    fn settings_schema_covers_all_settings_with_zero_drift() {
+        use std::collections::HashSet;
+
+        let mut seen = HashSet::with_capacity(super::SETTINGS_SCHEMA.len());
+        for def in super::SETTINGS_SCHEMA {
+            assert!(
+                seen.insert(def.key),
+                "duplicate SETTINGS_SCHEMA key: {}",
+                def.key
+            );
+            assert!(!def.key.is_empty(), "empty key in SETTINGS_SCHEMA");
+            assert!(!def.domain.is_empty(), "empty domain for {}", def.key);
+            assert!(!def.default.is_empty(), "empty default for {}", def.key);
+            assert!(!def.f10_page.is_empty(), "empty f10_page for {}", def.key);
+            assert!(
+                !def.consumer_id.is_empty(),
+                "empty consumer_id for {}",
+                def.key
+            );
+        }
+
+        for s in SETTINGS {
+            let def = super::setting_def(s.key)
+                .unwrap_or_else(|| panic!("SETTINGS key `{}` missing from SETTINGS_SCHEMA", s.key));
+            assert_eq!(def.store, super::SettingStore::SettingsIni, "{}", s.key);
+            assert_eq!(def.env, s.env.unwrap_or(""), "env mismatch for {}", s.key);
+            let expected_when = match s.when {
+                super::When::Now => super::SettingApplyWhen::Live,
+                super::When::Reset => super::SettingApplyWhen::FrameReset,
+                super::When::Start(_) => super::SettingApplyWhen::Restart,
+            };
+            assert_eq!(def.when, expected_when, "when mismatch for {}", s.key);
+        }
+
+        // The 6 previously drifted Store::Menu keys must exist with real consumer IDs.
+        for (key, env) in [
+            ("panel_advanced_info", "LARP_PANEL_ADVANCED_INFO"),
+            ("upscaler_sharpener", "LARP_SHARPEN_MODE"),
+            ("raw_reflections", "LARP_RR_RAW"),
+            ("texture_sharpness", "LARP_TEXTURE_SHARPNESS"),
+            ("color_filter", "LARP_COLOR_FILTER"),
+            ("phone_touch", "LARP_PHONE_TOUCH"),
+        ] {
+            let def = super::setting_def(key).unwrap_or_else(|| panic!("missing {key}"));
+            assert_eq!(def.store, super::SettingStore::MenuStyle, "{key}");
+            assert_eq!(def.env, env, "{key}");
+            assert!(!def.consumer_id.is_empty(), "{key}");
+        }
+
+        // Restart forwarding must cover all env-backed MenuStyle entries + legacy mfg_unlocker.
+        let forwarded = super::restart_forwarded_env_vars();
+        assert_eq!(forwarded.len(), 25, "expected 24 MenuStyle env keys + mfg_unlocker");
+        let fwd_keys: HashSet<&str> = forwarded.iter().map(|e| e.key).collect();
+        assert_eq!(fwd_keys.len(), forwarded.len(), "duplicate forwarded key");
+        for def in super::SETTINGS_SCHEMA {
+            if def.store == super::SettingStore::MenuStyle && !def.env.is_empty() {
+                assert!(
+                    fwd_keys.contains(def.key),
+                    "MenuStyle key `{}` not forwarded",
+                    def.key
+                );
+            }
+        }
+        assert!(fwd_keys.contains("mfg_unlocker"));
+    }
+
+    #[test]
+    fn dump_settings_schema_json_is_deterministic_and_well_formed() {
+        let a = super::dump_settings_schema_json();
+        let b = super::dump_settings_schema_json();
+        assert_eq!(a, b);
+        assert!(a.starts_with("{\n  \"schema_version\": 1,\n"));
+        assert!(a.contains(&format!("  \"count\": {},\n", super::SETTINGS_SCHEMA.len())));
+        assert!(a.ends_with("  ]\n}"));
+        assert_eq!(a.matches("    {\n      \"key\": ").count(), super::SETTINGS_SCHEMA.len());
+        let mut escaped = String::new();
+        super::push_json_str(&mut escaped, "a\"b\\c\n\t\x01");
+        assert_eq!(escaped, "\"a\\\"b\\\\c\\n\\t\\u0001\"");
     }
 }

@@ -317,6 +317,11 @@ impl Module {
             },
             Op::Select(_, t, f) => self.umax(t, memo, depth).max(self.umax(f, memo, depth)),
             Op::Phi(ref incoming) => {
+                // Unpopulated placeholder phis exist during `Lower` (before `fill_phis`) and
+                // for detached scrubbed ops; an empty phi has no proven upper bound.
+                if incoming.is_empty() {
+                    return top;
+                }
                 let mut m = 0;
                 for &(x, _) in incoming {
                     m = m.max(self.umax(x, memo, depth));
@@ -456,5 +461,38 @@ mod tests {
         m.terminate(b, Term::Ret);
         let found = m.prove_clamps();
         assert_eq!(found, Found { seen: 4, proven: 2 });
+    }
+
+    #[test]
+    fn umax_of_empty_phi_is_unbounded() {
+        let mut m = Module::default();
+        let i32t = m.int(32);
+        let b0 = m.new_block();
+        let b1 = m.new_block();
+        let k0 = m.i32(0);
+        let k1 = m.i32(1);
+        let k3 = m.i32(3);
+        let k7 = m.i32(7);
+
+        // Unpopulated placeholder phi (as seen during lowering before `fill_phis`).
+        let empty = m.phi(b1, i32t);
+        let empty_plus_one = m.bin(b1, Bin::Add, empty, k1);
+        let empty_masked = m.bin(b1, Bin::And, empty, k7);
+
+        let mut memo = HashMap::new();
+        assert_eq!(m.umax(empty, &mut memo, 0), U32);
+        assert_eq!(m.umax(empty_plus_one, &mut memo, 0), U32);
+        assert_eq!(m.umax(empty_masked, &mut memo, 0), 7);
+
+        // Populated bounded join phi stays bounded; self-incrementing loop phi stays unbounded.
+        let bounded = m.phi(b1, i32t);
+        m.set_phi(bounded, vec![(k0, b0), (k3, b1)]);
+        let loop_iv = m.phi(b1, i32t);
+        let next_iv = m.bin(b1, Bin::Add, loop_iv, k1);
+        m.set_phi(loop_iv, vec![(k0, b0), (next_iv, b1)]);
+
+        memo.clear();
+        assert_eq!(m.umax(bounded, &mut memo, 0), 3);
+        assert_eq!(m.umax(loop_iv, &mut memo, 0), U32);
     }
 }

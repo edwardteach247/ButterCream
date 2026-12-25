@@ -451,6 +451,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "larp-bindless"
+version = "0.1.0"
+dependencies = [
+ "larp-ir-cmd",
+]
+
+[[package]]
 name = "larp-bolt"
 version = "0.1.0"
 dependencies = [
@@ -470,6 +477,13 @@ dependencies = [
  "anyhow",
  "thiserror 2.0.21",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "larp-d3d12-exec"
+version = "0.1.0"
+dependencies = [
+ "larp-ir-cmd",
 ]
 
 [[package]]
@@ -504,13 +518,16 @@ dependencies = [
  "anyhow",
  "blake3",
  "cc",
+ "larp-bindless",
  "larp-core",
+ "larp-d3d12-exec",
  "larp-formats",
  "larp-ir-cmd",
  "larp-pipeline",
  "larp-rendergraph",
  "larp-shader",
  "larp-tracy",
+ "larp-vram",
  "memchr",
  "mimalloc",
  "proc-macro2",
@@ -620,6 +637,12 @@ dependencies = [
 [[package]]
 name = "larp-rendergraph"
 version = "0.1.0"
+dependencies = [
+ "larp-bindless",
+ "larp-d3d12-exec",
+ "larp-ir-cmd",
+ "larp-vram",
+]
 
 [[package]]
 name = "larp-shader"
@@ -661,6 +684,10 @@ dependencies = [
  "tracy-client-sys",
  "windows-sys",
 ]
+
+[[package]]
+name = "larp-vram"
+version = "0.1.0"
 
 [[package]]
 name = "lazy_static"

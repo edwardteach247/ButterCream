@@ -1090,103 +1090,25 @@ pub(crate) fn is_virtual_mip_eligible(
         && is_virtual_mip_format_supported(desc.Format)
 }
 
-/// One standard (non-packed) mip level's tile geometry from `GetResourceTiling`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct StandardMipTiling {
-    pub(crate) width_in_tiles: u32,
-    pub(crate) height_in_tiles: u32,
-    pub(crate) tile_count: u32,
-}
+pub(crate) use larp_vram::{
+    StandardMipTiling, TexTilePlan, split_tile_chunks, standard_mip_keys, validate_tex_tile_plan,
+};
 
-/// Subresource tile layout plan for a 2D / 2D-Array `CreateReservedResource` texture.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct TexTilePlan {
-    pub(crate) mip_levels: u32,
-    pub(crate) array_size: u32,
-    pub(crate) num_standard_mips: u32,
-    pub(crate) num_packed_mips: u32,
-    pub(crate) num_tiles_for_packed: u32,
-    pub(crate) standard: Vec<StandardMipTiling>,
-}
-
-impl TexTilePlan {
-    #[inline]
-    pub(crate) fn subresource(&self, mip: u32, slice: u32) -> u32 {
-        slice * self.mip_levels + mip
-    }
-}
-
-/// Validates a `TexTilePlan` queried from `GetResourceTiling` so callers fail
-/// closed on inconsistent driver tiling metadata.
-pub(crate) fn validate_tex_tile_plan(plan: &TexTilePlan) -> bool {
-    if plan.mip_levels < 2 || plan.array_size == 0 {
-        return false;
-    }
-    if plan.num_standard_mips.saturating_add(plan.num_packed_mips) != plan.mip_levels {
-        return false;
-    }
-    if plan.num_packed_mips > 0 && plan.num_tiles_for_packed == 0 {
-        return false;
-    }
-    if plan.standard.len() != plan.num_standard_mips as usize {
-        return false;
-    }
-    plan.standard.iter().all(|s| {
-        s.width_in_tiles > 0
-            && s.height_in_tiles > 0
-            && s.width_in_tiles.checked_mul(s.height_in_tiles) == Some(s.tile_count)
-            && s.tile_count > 0
-    })
-}
-
-/// Splits `total_tiles` into contiguous chunks each at most `max_chunk_tiles`
-/// so allocations stay within `heaps::max_tile_chunk_bytes(Kind::CardTexTiles)`.
-pub(crate) fn split_tile_chunks(mut total_tiles: u32, max_chunk_tiles: u32) -> Vec<u32> {
-    if total_tiles == 0 || max_chunk_tiles == 0 {
-        return Vec::new();
-    }
-    let mut out = Vec::with_capacity(total_tiles.div_ceil(max_chunk_tiles) as usize);
-    while total_tiles > 0 {
-        let take = total_tiles.min(max_chunk_tiles);
-        out.push(take);
-        total_tiles -= take;
-    }
-    out
-}
-
-/// Computes the raster-order start coordinate inside `subresource` for linear
-/// tile offset `tile_offset` (when a subresource spans multiple `heaps::Tiles`).
+/// Computes the raster-order D3D12 start coordinate inside `subresource` for linear
+/// tile offset `tile_offset` (delegating geometry math to `larp_vram`).
 #[inline]
 pub(crate) fn tile_start_coord(
     subresource: u32,
     width_in_tiles: u32,
     tile_offset: u32,
 ) -> D3D12_TILED_RESOURCE_COORDINATE {
-    let w = width_in_tiles.max(1);
+    let c = larp_vram::tile_start_coord_xyz(subresource, width_in_tiles, tile_offset);
     D3D12_TILED_RESOURCE_COORDINATE {
-        X: tile_offset % w,
-        Y: tile_offset / w,
-        Z: 0,
-        Subresource: subresource,
+        X: c.x,
+        Y: c.y,
+        Z: c.z,
+        Subresource: c.subresource,
     }
-}
-
-/// Returns the `(mip, slice)` keys for standard mips in `[desired_first, num_standard_mips)`.
-pub(crate) fn standard_mip_keys(
-    desired_first: u32,
-    num_standard_mips: u32,
-    array_size: u32,
-) -> Vec<(u32, u32)> {
-    if desired_first >= num_standard_mips || array_size == 0 {
-        return Vec::new();
-    }
-    let mut out = Vec::with_capacity(((num_standard_mips - desired_first) * array_size) as usize);
-    for mip in desired_first..num_standard_mips {
-        for slice in 0..array_size {
-            out.push((mip, slice));
-        }
-    }
-    out
 }
 
 /// Converts `desc` into the reserved-resource 64 KiB undefined-swizzle description.

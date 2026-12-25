@@ -85,6 +85,9 @@ const RUMBLE_RESEND: Duration = Duration::from_secs(1);
 const TRIGGER_DOWN: i16 = 16384;
 
 const SDL_INIT_GAMEPAD: u32 = 0x2000;
+/// `SDL_HintPriority::SDL_HINT_OVERRIDE`: overrides environment variables
+/// (`W18A-8`, `02-larpcity b2d062162` GPL-3.0-or-later).
+const SDL_HINT_OVERRIDE: c_int = 2;
 const SDL_JOYSTICK_CONNECTION_WIRELESS: c_int = 2;
 /// `SDL_GAMEPAD_BUTTON_BACK`: Xbox View, a DualSense's Create.
 const BACK: c_int = 4;
@@ -189,6 +192,7 @@ api! {
         rumble_gamepad: c"SDL_RumbleGamepad" => unsafe extern "C" fn(Gamepad, u16, u16, u32) -> bool,
     }
     optional {
+        set_hint_with_priority: c"SDL_SetHintWithPriority" => unsafe extern "C" fn(*const c_char, *const c_char, c_int) -> bool,
         rumble_gamepad_triggers: c"SDL_RumbleGamepadTriggers" => unsafe extern "C" fn(Gamepad, u16, u16, u32) -> bool,
         get_gamepad_properties: c"SDL_GetGamepadProperties" => unsafe extern "C" fn(Gamepad) -> u32,
         get_boolean_property: c"SDL_GetBooleanProperty" => unsafe extern "C" fn(u32, *const c_char, bool) -> bool,
@@ -340,6 +344,53 @@ pub(super) struct Sdl {
     ps_cache: Vec<(u64, PadState)>,
 }
 
+/// Replaces the PlayStation HID route stored for `slot`. When a PlayStation
+/// HID pad leaves the slot (e.g. an SDL/XInput pad takes over or the slot
+/// shifts/disconnects), calls `stop_hid` so motors cannot keep spinning
+/// (`W18A-8`, `02-larpcity b2d062162` GPL-3.0-or-later).
+fn swap_ps_slot_route(
+    slot_id: &AtomicU64,
+    new_hid: u64,
+    stop_hid: impl FnOnce(u64),
+) -> bool {
+    let prev = slot_id.swap(new_hid, Ordering::Relaxed);
+    if prev != new_hid && prev != u64::MAX && prev < super::switch::ID_BASE {
+        stop_hid(prev);
+        return true;
+    }
+    false
+}
+
+/// Sets an SDL hint at `SDL_HINT_OVERRIDE` (2) when `SDL_SetHintWithPriority`
+/// is present, falling back to `SDL_SetHint` otherwise.
+/// Returns `(used_override, succeeded)`.
+fn set_hint_override(
+    name: &CStr,
+    value: &CStr,
+    set_with_priority: Option<impl FnOnce(&CStr, &CStr, c_int) -> bool>,
+    set_fallback: impl FnOnce(&CStr, &CStr) -> bool,
+) -> (bool, bool) {
+    if let Some(f) = set_with_priority {
+        let ok = f(name, value, SDL_HINT_OVERRIDE);
+        if !ok {
+            tracing::warn!(
+                hint = ?name,
+                "host pads: SDL_SetHintWithPriority(SDL_HINT_OVERRIDE) refused"
+            );
+        }
+        (true, ok)
+    } else {
+        let ok = set_fallback(name, value);
+        if !ok {
+            tracing::warn!(
+                hint = ?name,
+                "host pads: SDL_SetHint fallback refused (SDL3.dll lacks SDL_SetHintWithPriority)"
+            );
+        }
+        (false, ok)
+    }
+}
+
 impl Source for Sdl {
     fn pad(&mut self, slot: usize) -> Option<PadState> {
         if slot == 0 {
@@ -352,16 +403,32 @@ impl Source for Sdl {
         }
         let pads = *lock(&self.shared.pads);
         if let Some(pad) = pads[slot] {
-            self.shared.ps_slot_ids[slot].store(u64::MAX, Ordering::Relaxed);
+            if swap_ps_slot_route(&self.shared.ps_slot_ids[slot], u64::MAX, |hid| {
+                super::playstation::rumble(hid, 0, 0);
+            }) {
+                super::note_takeover_rumble_zeroed();
+                tracing::info!(
+                    slot,
+                    "input: zeroed PlayStation HID rumble on SDL/XInput slot takeover"
+                );
+            }
             self.packets.read(slot, pad.changes, pad.down, &pad.state);
             return Some(pad.state);
         }
         let empty_before = (0..slot).filter(|&i| pads[i].is_none()).count();
         if let Some(&(hid_id, hid_pad)) = self.ps_cache.get(empty_before) {
-            self.shared.ps_slot_ids[slot].store(hid_id, Ordering::Relaxed);
+            if swap_ps_slot_route(&self.shared.ps_slot_ids[slot], hid_id, |hid| {
+                super::playstation::rumble(hid, 0, 0);
+            }) {
+                super::note_takeover_rumble_zeroed();
+            }
             return Some(hid_pad);
         }
-        self.shared.ps_slot_ids[slot].store(u64::MAX, Ordering::Relaxed);
+        if swap_ps_slot_route(&self.shared.ps_slot_ids[slot], u64::MAX, |hid| {
+            super::playstation::rumble(hid, 0, 0);
+        }) {
+            super::note_takeover_rumble_zeroed();
+        }
         self.packets.gone(slot);
         None
     }
@@ -444,18 +511,32 @@ fn sdl() -> Result<(Api, String), String> {
     unsafe {
         // SDL_Init refuses a process whose entry point is not SDL's without it.
         (api.set_main_ready)();
+        let apply_hint = |name: &CStr, value: &CStr| {
+            let prio_fn = api
+                .set_hint_with_priority
+                .map(|f| move |n: &CStr, v: &CStr, p: c_int| f(n.as_ptr(), v.as_ptr(), p));
+            let (used_override, ok) = set_hint_override(
+                name,
+                value,
+                prio_fn,
+                |n, v| (api.set_hint)(n.as_ptr(), v.as_ptr()),
+            );
+            if used_override && ok {
+                super::note_sdl_hint_override();
+            }
+        };
         for (name, value) in HINTS {
-            (api.set_hint)(name.as_ptr(), value.as_ptr());
+            apply_hint(name, value);
         }
         // When native PlayStation HID is active (`LARP_DS_HID != 0`), let our
         // HID reader own PS4/PS5 so touchpad, adaptive triggers, lightbar and
         // BT haptics work alongside SDL3 Xbox/Switch controllers.
         if super::playstation::mode() != super::playstation::Mode::Off {
-            (api.set_hint)(c"SDL_JOYSTICK_HIDAPI_PS4".as_ptr(), c"0".as_ptr());
-            (api.set_hint)(c"SDL_JOYSTICK_HIDAPI_PS5".as_ptr(), c"0".as_ptr());
+            apply_hint(c"SDL_JOYSTICK_HIDAPI_PS4", c"0");
+            apply_hint(c"SDL_JOYSTICK_HIDAPI_PS5", c"0");
         }
         if super::switch::enabled() {
-            (api.set_hint)(c"SDL_JOYSTICK_HIDAPI_SWITCH".as_ptr(), c"0".as_ptr());
+            apply_hint(c"SDL_JOYSTICK_HIDAPI_SWITCH", c"0");
         }
         if !(api.init)(SDL_INIT_GAMEPAD) {
             let why = api.error();
@@ -1253,5 +1334,71 @@ mod throttle_tests {
             sdl_candidates(Some(std::ffi::OsStr::new(r"C:\bin\sdl3.dll")), exe),
             vec![PathBuf::from(r"C:\bin\sdl3.dll")]
         );
+    }
+
+    #[test]
+    fn sdl_hint_override_prefers_priority_2_and_falls_back_when_absent() {
+        assert_eq!(SDL_HINT_OVERRIDE, 2);
+        let mut seen_prio = None;
+        let mut fallback_called = false;
+        let res = set_hint_override(
+            c"SDL_JOYSTICK_HIDAPI_PS5",
+            c"0",
+            Some(|name: &CStr, value: &CStr, prio: c_int| {
+                seen_prio = Some((name.to_owned(), value.to_owned(), prio));
+                true
+            }),
+            |_n, _v| {
+                fallback_called = true;
+                true
+            },
+        );
+        assert_eq!(res, (true, true));
+        assert_eq!(
+            seen_prio,
+            Some((
+                c"SDL_JOYSTICK_HIDAPI_PS5".to_owned(),
+                c"0".to_owned(),
+                SDL_HINT_OVERRIDE
+            ))
+        );
+        assert!(!fallback_called);
+
+        let res_refused = set_hint_override(
+            c"SDL_JOYSTICK_HIDAPI_PS4",
+            c"0",
+            Some(|_: &CStr, _: &CStr, _: c_int| false),
+            |_: &CStr, _: &CStr| {
+                fallback_called = true;
+                true
+            },
+        );
+        assert_eq!(res_refused, (true, false));
+        assert!(!fallback_called);
+
+        let no_prio: Option<fn(&CStr, &CStr, c_int) -> bool> = None;
+        let res_fallback = set_hint_override(c"SDL_TIMER_RESOLUTION", c"0", no_prio, |n, v| {
+            fallback_called = n == c"SDL_TIMER_RESOLUTION" && v == c"0";
+            true
+        });
+        assert_eq!(res_fallback, (false, true));
+        assert!(fallback_called);
+    }
+
+    #[test]
+    fn swap_ps_slot_route_zeroes_departing_playstation_hid_on_takeover() {
+        let slot = AtomicU64::new(7);
+        let mut stopped = Vec::new();
+        assert!(!swap_ps_slot_route(&slot, 7, |id| stopped.push(id)));
+        assert!(stopped.is_empty());
+        assert!(swap_ps_slot_route(&slot, u64::MAX, |id| stopped.push(id)));
+        assert_eq!(stopped, vec![7]);
+        assert!(!swap_ps_slot_route(&slot, u64::MAX, |id| stopped.push(id)));
+        slot.store(super::super::switch::ID_BASE + 3, Ordering::Relaxed);
+        assert!(!swap_ps_slot_route(&slot, u64::MAX, |id| stopped.push(id)));
+        assert_eq!(stopped, vec![7]);
+        slot.store(2, Ordering::Relaxed);
+        assert!(swap_ps_slot_route(&slot, 5, |id| stopped.push(id)));
+        assert_eq!(stopped, vec![7, 2]);
     }
 }
