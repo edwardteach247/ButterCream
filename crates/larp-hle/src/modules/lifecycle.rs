@@ -142,6 +142,114 @@ pub extern "system" fn UnregisterAppConstrainedChangeNotification(registration: 
 
 /// The window procedure a title window had before ours.
 const TITLE_PROC: PCWSTR = w!("larp.wndproc");
+/// Timer id and cadence for feeding RAGE's watchdog while Windows runs the
+/// modal move/size loop (`WM_ENTERSIZEMOVE`..`WM_EXITSIZEMOVE`).
+const SIZE_MOVE_TIMER_ID: usize = 0x0850;
+const SIZE_MOVE_HEARTBEAT_MS: u32 = 1_000;
+const WM_POPUPSYSTEMMENU: u32 = 0x0313;
+
+static WATCHDOG_HEARTBEAT_FN: AtomicUsize = AtomicUsize::new(0);
+
+/// Registers the title's watchdog heartbeat callback (`title+0x221_59F0`,
+/// `extern "C" fn()`) fired once per second during `WM_ENTERSIZEMOVE` so
+/// dragging/resizing a window for >30 s never trips RAGE's hang detector.
+pub fn register_watchdog_heartbeat(fn_ptr: usize) {
+    WATCHDOG_HEARTBEAT_FN.store(fn_ptr, Ordering::Release);
+}
+
+fn feed_watchdog_during_sizemove() {
+    let raw = WATCHDOG_HEARTBEAT_FN.load(Ordering::Acquire);
+    if raw != 0 {
+        // SAFETY: stored exclusively via `register_watchdog_heartbeat` with the
+        // title's no-arg watchdog heartbeat entry point (`title+0x221_59F0`).
+        let heartbeat: extern "C" fn() = unsafe { std::mem::transmute(raw) };
+        heartbeat();
+    }
+}
+
+/// Messages that launch Windows' modal system-menu loop on the title's window
+/// thread, freezing frames and input until dismissed (`121-cointosser` `window.rs`).
+fn is_modal_menu_message(message: u32, wparam: WPARAM) -> bool {
+    match message {
+        wm::WM_SYSCOMMAND => matches!(
+            (wparam & 0xFFF0) as u32,
+            wm::SC_KEYMENU | wm::SC_MOUSEMENU
+        ),
+        wm::WM_NCLBUTTONDOWN => wparam as u32 == wm::HTSYSMENU,
+        wm::WM_NCRBUTTONDOWN | wm::WM_NCRBUTTONUP | WM_POPUPSYSTEMMENU => true,
+        _ => false,
+    }
+}
+
+fn is_stretch_mode() -> bool {
+    std::env::var("LARP_STRETCH").is_ok_and(|v| v.trim() == "1")
+}
+
+fn is_windowed_resizable(hwnd: HWND) -> bool {
+    // SAFETY: plain style query on a live window handle.
+    let style = unsafe { wm::GetWindowLongPtrW(hwnd, wm::GWL_STYLE) } as u32;
+    (style & wm::WS_CAPTION) != 0 && (style & wm::WS_THICKFRAME) != 0
+}
+
+fn frame_of(hwnd: HWND) -> Option<[i32; 2]> {
+    let (mut win, mut client) = (RECT::default(), RECT::default());
+    // SAFETY: plain geometry queries on a live window handle.
+    let ok = unsafe {
+        wm::GetWindowRect(hwnd, &mut win) != 0 && wm::GetClientRect(hwnd, &mut client) != 0
+    };
+    ok.then(|| {
+        [
+            ((win.right - win.left) - (client.right - client.left)).max(0),
+            ((win.bottom - win.top) - (client.bottom - client.top)).max(0),
+        ]
+    })
+}
+
+fn picture_size() -> Option<[i32; 2]> {
+    let (w, h) = larp_gpu::overlay::perf::output_size();
+    let (w, h) = if w > 0 && h > 0 {
+        (w, h)
+    } else {
+        larp_core::NATIVE_OUTPUT.get().copied()?
+    };
+    (w > 0 && h > 0).then_some([w as i32, h as i32])
+}
+
+/// Adjusts a `WM_SIZING` window rectangle so its client area keeps `picture`'s
+/// aspect ratio (`09-darner` `window.rs:125-146`), preventing letterbox bars
+/// that break Streamline DLSS-FG in non-stretch windowed mode.
+fn in_shape(to: &RECT, edge: u32, picture: [i32; 2], frame: [i32; 2]) -> RECT {
+    if picture[0] <= 0 || picture[1] <= 0 {
+        return *to;
+    }
+    let [pw, ph] = picture.map(i64::from);
+    let [fw, fh] = frame.map(|n| n.max(0));
+    let [across, down] = [
+        ((to.right - to.left) - fw).max(1) as i64,
+        ((to.bottom - to.top) - fh).max(1) as i64,
+    ];
+    let by_width = match edge {
+        wm::WMSZ_LEFT | wm::WMSZ_RIGHT => true,
+        wm::WMSZ_TOP | wm::WMSZ_BOTTOM => false,
+        _ => across * ph >= down * pw,
+    };
+    let [client_w, client_h] = if by_width {
+        [across, (across * ph / pw).max(1)]
+    } else {
+        [(down * pw / ph).max(1), down]
+    };
+    let [total_w, total_h] = [client_w as i32 + fw, client_h as i32 + fh];
+    let mut r = *to;
+    match edge {
+        wm::WMSZ_LEFT | wm::WMSZ_TOPLEFT | wm::WMSZ_BOTTOMLEFT => r.left = r.right - total_w,
+        _ => r.right = r.left + total_w,
+    }
+    match edge {
+        wm::WMSZ_TOP | wm::WMSZ_TOPLEFT | wm::WMSZ_TOPRIGHT => r.top = r.bottom - total_h,
+        _ => r.bottom = r.top + total_h,
+    }
+    r
+}
 
 pub extern "system" fn CreateWindowExW(
     ex_style: u32,
@@ -298,14 +406,36 @@ extern "system" fn window_proc(
         end_title(why, Box::new(|| {}));
         return 0;
     }
-    // Alt or F10 puts a window into menu mode: the system runs a modal menu
-    // loop on the thread that owns the window, which is the title's. The
-    // title then stops (no frames, no input) until a key ends the loop, and
-    // nothing shows it, since the window has no menu bar;
-    // the title aborts itself about half a minute later. A console has no window
-    // menu. The mouse still opens it from the title bar.
-    if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_KEYMENU as usize {
+    // Alt/F10, title-bar icon click, or non-client right-click opens a modal
+    // system menu loop on the title thread, freezing frames and input until
+    // dismissed and tripping the 30 s hang detector.
+    if is_modal_menu_message(message, wparam) {
         return 0;
+    }
+    // Keep RAGE's watchdog alive while Windows owns the modal drag/resize loop.
+    if message == wm::WM_ENTERSIZEMOVE {
+        // SAFETY: valid hooked window on its owning thread.
+        unsafe { wm::SetTimer(hwnd, SIZE_MOVE_TIMER_ID, SIZE_MOVE_HEARTBEAT_MS, None) };
+    } else if message == wm::WM_EXITSIZEMOVE {
+        // SAFETY: valid hooked window on its owning thread.
+        unsafe { wm::KillTimer(hwnd, SIZE_MOVE_TIMER_ID) };
+    } else if message == wm::WM_TIMER && wparam == SIZE_MOVE_TIMER_ID {
+        feed_watchdog_during_sizemove();
+        return 0;
+    }
+    // Lock client aspect ratio in non-stretch windowed mode so letterbox bars
+    // never break Streamline DLSS-FG.
+    if message == wm::WM_SIZING
+        && lparam != 0
+        && larp_gpu::is_title_window(hwnd)
+        && !is_stretch_mode()
+        && is_windowed_resizable(hwnd)
+        && let (Some(picture), Some(frame)) = (picture_size(), frame_of(hwnd))
+    {
+        // SAFETY: `WM_SIZING` passes a mutable `RECT*` in `lparam`.
+        let to = unsafe { &mut *(lparam as *mut RECT) };
+        *to = in_shape(to, wparam as u32, picture, frame);
+        return 1;
     }
     // Alt+Enter is the layer's (a console title has no such key): the
     // window the picture is shown in becomes a borderless one over its
@@ -343,6 +473,7 @@ extern "system" fn window_proc(
     unsafe {
         let title = wm::GetPropW(hwnd, TITLE_PROC);
         if message == wm::WM_NCDESTROY {
+            wm::KillTimer(hwnd, SIZE_MOVE_TIMER_ID);
             larp_gpu::window_destroyed(hwnd);
             larp_gpu::forget_title_window(hwnd);
             wm::RemovePropW(hwnd, TITLE_PROC);
@@ -393,6 +524,54 @@ mod keep_active_tests {
         assert!(swallowed_when_kept(wm::WM_KILLFOCUS, 0));
         assert!(!swallowed_when_kept(wm::WM_SETFOCUS, 0));
         assert!(!swallowed_when_kept(wm::WM_SIZE, 0));
+    }
+
+    #[test]
+    fn modal_menu_messages_are_suppressed() {
+        assert!(is_modal_menu_message(wm::WM_SYSCOMMAND, wm::SC_KEYMENU as usize));
+        assert!(is_modal_menu_message(wm::WM_SYSCOMMAND, wm::SC_MOUSEMENU as usize));
+        assert!(is_modal_menu_message(wm::WM_SYSCOMMAND, (wm::SC_MOUSEMENU | 3) as usize));
+        assert!(!is_modal_menu_message(wm::WM_SYSCOMMAND, wm::SC_MINIMIZE as usize));
+        assert!(is_modal_menu_message(wm::WM_NCLBUTTONDOWN, wm::HTSYSMENU as usize));
+        assert!(!is_modal_menu_message(wm::WM_NCLBUTTONDOWN, wm::HTCAPTION as usize));
+        assert!(is_modal_menu_message(wm::WM_NCRBUTTONDOWN, 0));
+        assert!(is_modal_menu_message(wm::WM_NCRBUTTONUP, 0));
+        assert!(is_modal_menu_message(WM_POPUPSYSTEMMENU, 0));
+    }
+
+    #[test]
+    fn wm_sizing_locks_aspect_ratio_across_all_edges_and_frames() {
+        let frame = [16, 39];
+        let pic = [16, 9];
+        let base = RECT { left: 100, top: 100, right: 100 + 1600 + 16, bottom: 100 + 1200 + 39 };
+        // Right edge drives width -> height follows 16:9 (1600 -> 900).
+        let r = in_shape(&base, wm::WMSZ_RIGHT, pic, frame);
+        assert_eq!((r.left, r.top, r.right - r.left - 16, r.bottom - r.top - 39), (100, 100, 1600, 900));
+        // Left edge anchors right.
+        let l = in_shape(&base, wm::WMSZ_LEFT, pic, frame);
+        assert_eq!((l.right, l.bottom - l.top - 39), (base.right, 900));
+        // Bottom edge drives height -> width follows 16:9 (1200 -> 2133).
+        let b = in_shape(&base, wm::WMSZ_BOTTOM, pic, frame);
+        assert_eq!((b.top, b.right - b.left - 16, b.bottom - b.top - 39), (100, 2133, 1200));
+        // Top-left corner anchors bottom-right and uses dominant axis.
+        let tl = in_shape(&base, wm::WMSZ_TOPLEFT, pic, frame);
+        assert_eq!((tl.right, tl.bottom), (base.right, base.bottom));
+        assert_eq!((tl.right - tl.left - 16, tl.bottom - tl.top - 39), (2133, 1200));
+        // Zero picture leaves rectangle untouched.
+        assert_eq!(in_shape(&base, wm::WMSZ_RIGHT, [0, 9], frame).bottom, base.bottom);
+    }
+
+    #[test]
+    fn watchdog_heartbeat_registration_fires_callback() {
+        static HITS: AtomicUsize = AtomicUsize::new(0);
+        extern "C" fn bump() {
+            HITS.fetch_add(1, Ordering::Relaxed);
+        }
+        let before = HITS.load(Ordering::Relaxed);
+        register_watchdog_heartbeat(bump as *const () as usize);
+        feed_watchdog_during_sizemove();
+        assert_eq!(HITS.load(Ordering::Relaxed), before + 1);
+        register_watchdog_heartbeat(0);
     }
 }
 

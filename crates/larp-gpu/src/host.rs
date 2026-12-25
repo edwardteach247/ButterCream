@@ -36,6 +36,7 @@ pub(crate) mod frame_arena;
 pub(crate) mod frame_compiler;
 mod heap_copies;
 pub(crate) mod line_dir;
+mod mpo;
 mod neutral;
 pub(crate) mod pod_replay;
 pub(crate) mod presentq;
@@ -38589,6 +38590,8 @@ struct Presenter {
     /// Optional `IDXGISwapChain2::GetFrameLatencyWaitableObject()` handle when
     /// created with `DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT`.
     waitable_handle: Option<windows::Win32::Foundation::HANDLE>,
+    /// DXGI/MPO `OverlayTestMode` and hardware-composition transition diagnostics.
+    mpo: mpo::MpoDiagnostics,
 }
 
 /// Unattended programmatic GPU capture triggers for Microsoft PIX (`LARP_PIX_CAPTURE_FRAME=<N>`)
@@ -40337,8 +40340,12 @@ impl Host {
                     // Presents sent ahead and Streamline FG can both hold back buffers.
                     // Defer ResizeBuffers to the next present if Streamline cannot release them (`#6869`).
                     let resized = change_presenter(p, || self.prepare_swap_chain_change(), |p| {
+                        // Zero cached dimensions before `ResizeBuffers` so any failed resize
+                        // retries cleanly on the next present (`121-cointosser` `screen.rs:932-941`).
+                        let (prev_w, prev_h) = (p.width, p.height);
+                        (p.width, p.height) = (0, 0);
                         // SAFETY: no back buffer is held; every submission was waited for.
-                        unsafe {
+                        let res = unsafe {
                             p.swap_chain.ResizeBuffers(
                                 buffers(),
                                 width,
@@ -40346,11 +40353,23 @@ impl Host {
                                 format,
                                 swap_chain_flags(p.tearing, p.waitable),
                             )
+                        };
+                        if let Err(ref e) = res {
+                            tracing::warn!(
+                                error = %e,
+                                prev_w,
+                                prev_h,
+                                width,
+                                height,
+                                "swap chain: ResizeBuffers failed; cached size zeroed for retry"
+                            );
                         }
+                        res
                     })?;
                     match resized {
                         Ok(()) => {
                             (p.width, p.height, p.format) = (width, height, format);
+                            p.mpo.reset();
                             policy.publish();
                             crate::indirect::set_output_size(width, height);
                             crate::hdr::apply_swap_chain(&p.swap_chain, format);
@@ -40376,6 +40395,12 @@ impl Host {
             }
         }
         let p = presenter.as_mut()?;
+        p.mpo.sample(
+            &p.swap_chain,
+            !borderless_now(p.hwnd.0 as usize),
+            !window_focused(),
+            OVERSIZED_SWAPCHAIN.load(Ordering::Relaxed),
+        );
         let _ = crate::hdr::refresh_swap_chain_once(&p.swap_chain, p.format);
         // Frame generation shows the frame itself, behind the frames it
         // generates before it, unless the frame is read back at once.
@@ -40511,6 +40536,18 @@ impl Host {
                 None => &p.copy,
             };
             copy.reset();
+            struct AbortedPresentListGuard<'a>(&'a HostList);
+            impl Drop for AbortedPresentListGuard<'_> {
+                fn drop(&mut self) {
+                    // SAFETY: armed right after `copy.reset()` and disarmed right after `copy.close()`.
+                    unsafe {
+                        let _ = self.0.list.Close();
+                    }
+                    self.0.closed_side(LEASE_LIST);
+                    self.0.end_live_stamp();
+                }
+            }
+            let abort_list_guard = AbortedPresentListGuard(copy);
             copy.mark_gpu_work();
             let list = &copy.list;
             // Its card time under its own name; it goes with the
@@ -41123,6 +41160,7 @@ impl Host {
                 copy.hold(Box::new(panel.clone()));
             }
             copy.close();
+            std::mem::forget(abort_list_guard);
             let copy_t0 = crate::hitch::enabled().then(std::time::Instant::now);
             let flown = if pq_live {
                 let sync_wait = slot.is_none();
@@ -41700,6 +41738,7 @@ impl Host {
                 tearing: policy.tearing,
                 waitable: is_waitable,
                 waitable_handle,
+                mpo: mpo::MpoDiagnostics::default(),
             })
         }
     }

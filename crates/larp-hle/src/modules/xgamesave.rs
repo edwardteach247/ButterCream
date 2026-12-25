@@ -19,6 +19,7 @@
 //! ever needs a sync.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{CString, c_char, c_void};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -300,6 +301,138 @@ fn recover_zero_id_saves(saves: &Path) -> std::io::Result<usize> {
 /// FIFO order for synchronous access and accepted background save commits
 /// (`01-vodka` `xgamesave/order.rs`): mutex never wraps disk I/O.
 static SAVES: LazyLock<Arc<order::Order>> = LazyLock::new(Arc::default);
+/// Per-container session-start committed version retained alongside the latest
+/// version so one session's saves never wipe out the pre-session rollback point
+/// (`121-cointosser` `saves.rs:34,365-371`).
+static AS_IT_BEGAN: Mutex<BTreeMap<PathBuf, u64>> = Mutex::new(BTreeMap::new());
+/// Containers quarantined after a Windows OS I/O error (locked/unreadable on
+/// disk) so one inaccessible slot never blocks enumeration of healthy slots
+/// (`121-cointosser` `saves.rs:222-267`).
+static OUT_OF_REACH: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+
+fn is_windows_io_err(e: &std::io::Error) -> bool {
+    e.raw_os_error().is_some()
+}
+
+fn note_out_of_reach(dir: &Path, e: &std::io::Error) {
+    if is_windows_io_err(e) {
+        OUT_OF_REACH
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(dir.to_path_buf());
+    }
+}
+
+fn version_of(v: &Version) -> u64 {
+    v.dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .and_then(version_number)
+        .unwrap_or(0)
+}
+
+fn readable_version(v: &Version) -> std::io::Result<()> {
+    for i in 0..v.blobs.len() {
+        let _ = std::fs::read(v.blob(i))?;
+    }
+    Ok(())
+}
+
+/// Checks whether committed version `number` inside `dir` has a valid manifest,
+/// matching sentinel count, matching container folder name, and all blob files.
+fn is_whole_version(dir: &Path, number: u64) -> bool {
+    let path = dir.join(format!("v{number}"));
+    let Ok(bytes) = std::fs::read(path.join(MANIFEST)) else {
+        return false;
+    };
+    let Some(mut names) = parse_manifest(&bytes) else {
+        return false;
+    };
+    let blobs = names.split_off(2);
+    let Ok([name, _display]) = <[String; 2]>::try_from(names) else {
+        return false;
+    };
+    match std::fs::read(path.join(BLOB_COUNT)) {
+        Ok(count) if count == (blobs.len() as u32).to_le_bytes() => {}
+        Ok(_) => return false,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return false,
+    }
+    let expected = container_dir(Path::new(""), &name);
+    if !dir
+        .file_name()
+        .zip(expected.file_name())
+        .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+    {
+        return false;
+    }
+    (0..blobs.len()).all(|b| std::fs::metadata(path.join(b.to_string())).is_ok_and(|m| m.is_file()))
+}
+
+/// Moves unreadable corrupt `v<n>` version directories aside to `v<n>.broken`
+/// (using numbered fallback if already occupied) without ever deleting user saves.
+fn set_aside_broken(dir: &Path) -> std::io::Result<u64> {
+    let mut nums = Vec::new();
+    for entry in retry_transient_fs(|| std::fs::read_dir(dir))? {
+        let entry = entry?;
+        if let Some(n) = version_number(&entry.file_name().to_string_lossy()) {
+            nums.push(n);
+        }
+    }
+    nums.sort_unstable_by(|a, b| b.cmp(a));
+    for n in &nums {
+        let from = dir.join(format!("v{n}"));
+        let to = unused_save_path(&from, "broken")?;
+        retry_transient_fs(|| std::fs::rename(&from, &to))?;
+    }
+    tracing::warn!(
+        dir = %dir.display(),
+        versions = nums.len(),
+        "game save: no readable version found; moved unreadable version(s) aside to .broken (never deleted)"
+    );
+    Ok(nums.first().copied().unwrap_or(0))
+}
+
+/// Retains the newly committed version (`new_number`), the immediately preceding
+/// version (`last`), and the session-start snapshot (`AS_IT_BEGAN`); corrupt older
+/// versions are renamed aside to `.broken` rather than deleted.
+fn prune_old_versions(
+    dir: &Path,
+    new_number: u64,
+    last: u64,
+    began_map: &Mutex<BTreeMap<PathBuf, u64>>,
+) {
+    let began = *began_map
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entry(dir.to_path_buf())
+        .or_insert(last);
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut nums = Vec::new();
+    for entry in entries.flatten() {
+        if let Some(n) = version_number(&entry.file_name().to_string_lossy()) {
+            nums.push(n);
+        }
+    }
+    for old in nums {
+        if old >= new_number || old == last || old == began {
+            continue;
+        }
+        let path = dir.join(format!("v{old}"));
+        if is_whole_version(dir, old) {
+            let _ = std::fs::remove_dir_all(&path);
+        } else if let Ok(broken) = unused_save_path(&path, "broken") {
+            let _ = std::fs::rename(&path, &broken);
+            tracing::warn!(
+                from = %path.display(),
+                to = %broken.display(),
+                "game save: moved unreadable older version aside to .broken (never deleted)"
+            );
+        }
+    }
+}
 
 fn saves_lock() -> order::Turn<'static> {
     SAVES.enter()
@@ -535,9 +668,22 @@ fn is_gone_dir(file: &str) -> bool {
 /// VIctory's recovery rule: establish a readable version before pruning
 /// any older one. A broken newer directory keeps its number, not its priority.
 fn current(dir: &Path) -> std::io::Result<Option<Version>> {
+    current_inner(dir, true, &AS_IT_BEGAN)
+}
+
+fn current_no_retry(dir: &Path) -> std::io::Result<Option<Version>> {
+    current_inner(dir, false, &AS_IT_BEGAN)
+}
+
+fn current_inner(
+    dir: &Path,
+    retry: bool,
+    began_map: &Mutex<BTreeMap<PathBuf, u64>>,
+) -> std::io::Result<Option<Version>> {
+    let waits: &[u64] = if retry { &TRANSIENT_FS_WAITS_MS } else { &[] };
     let mut committed = Vec::new();
     let mut highest = 0;
-    for entry in retry_transient_fs(|| std::fs::read_dir(dir))? {
+    for entry in retry_transient_fs_with_waits(waits, || std::fs::read_dir(dir))? {
         let entry = entry?;
         let file = entry.file_name();
         let file = file.to_string_lossy();
@@ -545,7 +691,7 @@ fn current(dir: &Path) -> std::io::Result<Option<Version>> {
             highest = highest.max(n);
             // Follow symlinks/junctions on save version folders (`c230027`),
             // retrying metadata on transient AV locks so a valid version is never skipped.
-            match retry_transient_fs(|| std::fs::metadata(entry.path())) {
+            match retry_transient_fs_with_waits(waits, || std::fs::metadata(entry.path())) {
                 Ok(m) if m.is_dir() => committed.push(n),
                 Ok(_) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -558,7 +704,7 @@ fn current(dir: &Path) -> std::io::Result<Option<Version>> {
     committed.sort_unstable_by(|a, b| b.cmp(a));
     for (i, number) in committed.iter().enumerate() {
         let path = dir.join(format!("v{number}"));
-        let manifest = match retry_transient_fs(|| std::fs::read(path.join(MANIFEST))) {
+        let manifest = match retry_transient_fs_with_waits(waits, || std::fs::read(path.join(MANIFEST))) {
             Ok(bytes) => bytes,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(e) => return Err(e),
@@ -569,7 +715,7 @@ fn current(dir: &Path) -> std::io::Result<Option<Version>> {
         // A manifest truncated at a string boundary can still parse with fewer blob
         // names whose files exist; `blobs` (written before `manifest`, `#5264`)
         // catches torn manifests while leaving older pre-sentinel saves readable.
-        match retry_transient_fs(|| std::fs::read(path.join(BLOB_COUNT))) {
+        match retry_transient_fs_with_waits(waits, || std::fs::read(path.join(BLOB_COUNT))) {
             Ok(count) if count == (blobs.len() as u32).to_le_bytes() => {}
             Ok(_) => continue,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -583,7 +729,7 @@ fn current(dir: &Path) -> std::io::Result<Option<Version>> {
         let mut blob_sizes = Vec::with_capacity(blobs.len());
         let mut complete = true;
         for b in 0..blobs.len() {
-            match retry_transient_fs(|| std::fs::metadata(path.join(b.to_string()))) {
+            match retry_transient_fs_with_waits(waits, || std::fs::metadata(path.join(b.to_string()))) {
                 Ok(m) if m.is_file() => blob_sizes.push(m.len()),
                 Ok(_) => complete = false,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => complete = false,
@@ -593,7 +739,15 @@ fn current(dir: &Path) -> std::io::Result<Option<Version>> {
         if !complete || blob_sizes.len() != blobs.len() {
             continue;
         }
+        let began = began_map
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(dir)
+            .copied();
         for old in &committed[i + 1..] {
+            if Some(*old) == began {
+                continue;
+            }
             let _ = std::fs::remove_dir_all(dir.join(format!("v{old}")));
         }
         return Ok(Some(Version { dir: path, highest, name, display, blobs, blob_sizes }));
@@ -772,15 +926,26 @@ fn migration_stamp() -> String {
     format!("{y:04}{mo:02}{d:02}-{h:02}{m:02}{s:02}")
 }
 
-/// Scans containers under `root`, propagating non-`NotFound` I/O errors fail-closed
-/// (`02-larpcity #246`) while distinguishing corrupt/incomplete versions (`InvalidData`)
-/// and unknown user backup folders (`05-larp-dilih #350`).
+/// Scans containers under `root`, propagating the first Windows I/O error for
+/// a newly locked slot fail-closed while quarantining it in `OUT_OF_REACH` so
+/// subsequent scans keep healthy slots accessible (`121-cointosser` `saves.rs`,
+/// `02-larpcity #246`).
 fn scan_result(
     root: &Path,
     do_migrate: bool,
     checked: Option<(&Path, Option<&Version>)>,
 ) -> std::io::Result<Scan> {
+    scan_result_with(root, do_migrate, checked, &OUT_OF_REACH)
+}
+
+fn scan_result_with(
+    root: &Path,
+    do_migrate: bool,
+    checked: Option<(&Path, Option<&Version>)>,
+    out_of_reach: &Mutex<BTreeSet<PathBuf>>,
+) -> std::io::Result<Scan> {
     let mut scan = Scan { found: Vec::new(), skipped: Vec::new() };
+    let mut first_err: Option<std::io::Error> = None;
     let entries = match retry_transient_fs(|| std::fs::read_dir(root)) {
         Ok(entries) => entries,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(scan),
@@ -811,13 +976,58 @@ fn scan_result(
                 }
                 continue;
             }
-            match current(&path) {
-                Ok(Some(v)) => scan.found.push(Summary::from_version(path, &v)),
-                Ok(None) => scan.skipped.push((file, Skip::NoVersion)),
+            let quarantined = out_of_reach
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&path);
+            let look = if quarantined {
+                current_no_retry(&path).and_then(|v| {
+                    if let Some(ref ver) = v {
+                        readable_version(ver)?;
+                    }
+                    Ok(v)
+                })
+            } else {
+                current(&path)
+            };
+            match look {
+                Ok(Some(v)) => {
+                    if quarantined {
+                        out_of_reach
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .remove(&path);
+                    }
+                    scan.found.push(Summary::from_version(path, &v));
+                }
+                Ok(None) => {
+                    if quarantined {
+                        out_of_reach
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .remove(&path);
+                    }
+                    scan.skipped.push((file, Skip::NoVersion));
+                }
                 Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
                     scan.skipped.push((file, Skip::NoWholeVersion));
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) if is_windows_io_err(&e) => {
+                    tracing::warn!(
+                        dir = %path.display(),
+                        %e,
+                        quarantined,
+                        "game save: slot inaccessible (quarantined in OUT_OF_REACH)"
+                    );
+                    if !quarantined {
+                        out_of_reach
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(path);
+                        first_err = first_err.or(Some(e));
+                    }
+                }
                 Err(e) => return Err(e),
             }
         } else {
@@ -841,6 +1051,9 @@ fn scan_result(
                 },
             }
         }
+    }
+    if let Some(e) = first_err {
+        return Err(e);
     }
     scan.found.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.dir.cmp(&b.dir)));
     scan.found.dedup_by(|a, b| a.name == b.name && a.dir == b.dir);
@@ -1186,10 +1399,22 @@ impl Update {
         _turn: order::Turn<'_>,
         space: impl FnOnce(&Path, Option<(&Path, Option<&Version>)>) -> std::io::Result<(u64, Option<u64>)>,
     ) -> HRESULT {
-        let current = match current(&self.dir) {
-            Ok(v) => v,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(e) => return io_error("submit", &self.name, &self.dir, &e),
+        let (current, highest) = match current(&self.dir) {
+            Ok(v) => {
+                let highest = v.as_ref().map_or(0, |v| v.highest);
+                (v, highest)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (None, 0),
+            // Move unreadable corrupt versions aside to `.broken` (never delete saves)
+            // so the slot remains writable (`121-cointosser` `saves.rs:334-396`).
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => match set_aside_broken(&self.dir) {
+                Ok(highest) => (None, highest),
+                Err(err) => return io_error("submit", &self.name, &self.dir, &err),
+            },
+            Err(e) => {
+                note_out_of_reach(&self.dir, &e);
+                return io_error("submit", &self.name, &self.dir, &e);
+            }
         };
         if current.as_ref().is_some_and(|v| v.name != self.name) {
             // Another container's name hashes alike: never mix the two.
@@ -1244,16 +1469,16 @@ impl Update {
         }
         let display = self.display.as_deref();
         let display = display.or(current.as_ref().map(|v| v.display.as_str()));
-        let Some(number) = current.as_ref().map_or(Some(1), |v| v.highest.checked_add(1)) else {
+        let Some(number) = highest.checked_add(1) else {
             return save_status("submit", &self.name, NO_ACCESS, "version number overflow");
         };
         if let Err(e) = commit(&self.dir, number, &self.name, display.unwrap_or(""), &blobs) {
             return io_error("submit", &self.name, &self.dir, &e);
         }
-        // The old version is garbage now; a crash here leaves it for later.
-        if let Some(old) = &current {
-            let _ = std::fs::remove_dir_all(&old.dir);
-        }
+        // Retain latest committed version + session-start snapshot (`AS_IT_BEGAN`);
+        // rename unreadable older versions aside to `.broken` instead of deleting.
+        let last = current.as_ref().map_or(0, version_of);
+        prune_old_versions(&self.dir, number, last, &AS_IT_BEGAN);
         S_OK
     }
 }
@@ -1309,10 +1534,15 @@ fn reportable_size(size: u64) -> Option<u32> {
 }
 
 fn read_blob(dir: &Path, path: &Path, name: &str) -> Result<Vec<u8>, HRESULT> {
-    let mut file = retry_transient_fs(|| std::fs::File::open(path))
-        .map_err(|e| io_error("read", name, path, &e))?;
+    let mut file = retry_transient_fs(|| std::fs::File::open(path)).map_err(|e| {
+        note_out_of_reach(dir, &e);
+        io_error("read", name, path, &e)
+    })?;
     let len = retry_transient_fs(|| file.metadata())
-        .map_err(|e| io_error("read", name, path, &e))?
+        .map_err(|e| {
+            note_out_of_reach(dir, &e);
+            io_error("read", name, path, &e)
+        })?
         .len();
     #[cfg(test)]
     read_tests::resize_after_metadata(path).map_err(|e| io_error("read", name, path, &e))?;
@@ -1383,7 +1613,10 @@ fn read_blob_from<R: std::io::Read>(
 fn read(c: &Container, names: Option<Vec<String>>) -> Result<Vec<(String, Vec<u8>)>, HRESULT> {
     let _saves = saves_lock();
     let version = current_named(&c.dir, &c.name)
-        .map_err(|e| io_error("read", &c.name, &c.dir, &e))?
+        .map_err(|e| {
+            note_out_of_reach(&c.dir, &e);
+            io_error("read", &c.name, &c.dir, &e)
+        })?
         .ok_or_else(|| save_status("read", &c.name, BLOB_NOT_FOUND, "container missing"))?;
     let names = names.unwrap_or_else(|| version.blobs.clone());
     names
@@ -2234,19 +2467,12 @@ mod read_tests {
             .open(bad_dir.join("v1").join(MANIFEST))
             .unwrap();
 
-        // Provider quota and new submit fail closed when another container cannot be scanned.
+        // First encounter with a locked slot fails closed and quarantines it in `OUT_OF_REACH`.
         let provider = Provider { root: root.clone() };
         assert_eq!(provider.remaining(), 0);
-        let new_update = Update {
-            dir: container_dir(&root, "NewSlot"),
-            name: "NewSlot".into(),
-            display: None,
-            changes: vec![("a".into(), Some(b"new".to_vec()))],
-        };
-        assert_eq!(new_update.submit(saves_lock()), NO_ACCESS);
-        assert!(!new_update.dir.exists());
+        assert!(OUT_OF_REACH.lock().unwrap().contains(&bad_dir));
 
-        // Whole-provider enumeration propagates error with zero callbacks.
+        // Subsequent enumeration and writes isolate the quarantined slot so healthy slots proceed.
         extern "system" fn count_cb(_info: *const ContainerInfo, ctx: *mut c_void) -> bool {
             // SAFETY: pointer to local usize counter.
             unsafe { *(ctx.cast::<usize>()) += 1 };
@@ -2255,9 +2481,18 @@ mod read_tests {
         let mut enum_hits = 0usize;
         assert_eq!(
             report(&root, |_| true, (&raw mut enum_hits).cast(), count_cb),
-            NO_ACCESS
+            S_OK
         );
-        assert_eq!(enum_hits, 0);
+        assert_eq!(enum_hits, 1, "GoodSlot enumerated while LockedSlot quarantined");
+
+        let new_update = Update {
+            dir: container_dir(&root, "NewSlot"),
+            name: "NewSlot".into(),
+            display: None,
+            changes: vec![("a".into(), Some(b"new".to_vec()))],
+        };
+        assert_eq!(new_update.submit(saves_lock()), S_OK);
+        assert!(new_update.dir.join("v1").join(MANIFEST).is_file());
 
         // Single-container query on GoodSlot stays isolated and succeeds despite LockedSlot.
         let good = container_summary(&root, "GoodSlot").unwrap().expect("GoodSlot readable");
@@ -2265,9 +2500,11 @@ mod read_tests {
         assert_eq!(good.total_size, 8);
         assert!(container_summary(&root, "LockedSlot").is_err());
 
+        // Releasing the lock lifts the quarantine automatically on the next scan.
         drop(held);
         assert!(provider.remaining() > 0);
-        assert_eq!(used_bytes(&root, None).unwrap(), 16);
+        assert!(!OUT_OF_REACH.lock().unwrap().contains(&bad_dir));
+        assert_eq!(used_bytes(&root, None).unwrap(), 19);
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -2343,5 +2580,83 @@ mod read_tests {
 
         let _ = std::fs::remove_dir_all(&data);
         let _ = std::fs::remove_dir_all(&data2);
+    }
+
+    #[test]
+    fn session_start_snapshot_retained_and_middle_versions_pruned() {
+        let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("larp-xgamesave-began-{}-{unique}", std::process::id()));
+        let dir = container_dir(&root, "Campaign");
+        commit(&dir, 1, "Campaign", "One", &[("s", Source::Data(b"v1"))]).unwrap();
+        let began = Mutex::new(BTreeMap::new());
+        for (n, payload) in [(2u64, &b"v2"[..]), (3, b"v3"), (4, b"v4")] {
+            commit(&dir, n, "Campaign", "Next", &[("s", Source::Data(payload))]).unwrap();
+            prune_old_versions(&dir, n, n - 1, &began);
+        }
+        assert!(dir.join("v1").is_dir(), "AS_IT_BEGAN snapshot v1 preserved");
+        assert!(!dir.join("v2").exists(), "superseded middle version v2 pruned");
+        assert!(dir.join("v3").is_dir(), "previous committed version v3 preserved");
+        assert!(dir.join("v4").is_dir(), "latest committed version v4 preserved");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn unreadable_versions_are_set_aside_to_broken_without_deletion() {
+        let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("larp-xgamesave-broken-{}-{unique}", std::process::id()));
+        let dir = container_dir(&root, "CorruptSlot");
+        std::fs::create_dir_all(dir.join("v1")).unwrap();
+        std::fs::write(dir.join("v1").join(MANIFEST), b"bad-manifest-1").unwrap();
+        std::fs::create_dir_all(dir.join("v2")).unwrap();
+        std::fs::write(dir.join("v2").join(MANIFEST), b"bad-manifest-2").unwrap();
+        // Pre-existing v2.broken must never be overwritten.
+        std::fs::create_dir_all(dir.join("v2.broken")).unwrap();
+        std::fs::write(dir.join("v2.broken").join("old"), b"keep").unwrap();
+
+        let update = Update {
+            dir: dir.clone(),
+            name: "CorruptSlot".into(),
+            display: Some("Fresh".into()),
+            changes: vec![("blob".into(), Some(b"recovered".to_vec()))],
+        };
+        assert_eq!(update.submit(saves_lock()), S_OK);
+        assert_eq!(std::fs::read(dir.join("v1.broken").join(MANIFEST)).unwrap(), b"bad-manifest-1");
+        assert_eq!(std::fs::read(dir.join("v2.broken").join("old")).unwrap(), b"keep");
+        assert_eq!(std::fs::read(dir.join("v2.1.broken").join(MANIFEST)).unwrap(), b"bad-manifest-2");
+        assert_eq!(
+            read(&Container { dir: dir.clone(), name: "CorruptSlot".into() }, None).unwrap(),
+            vec![("blob".to_owned(), b"recovered".to_vec())]
+        );
+        assert!(dir.join("v3").is_dir());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn out_of_reach_quarantines_locked_slot_and_recovers_on_unlock() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("larp-xgamesave-oor-{}-{unique}", std::process::id()));
+        let bad = container_dir(&root, "BadSlot");
+        let ok = container_dir(&root, "OkSlot");
+        commit(&bad, 1, "BadSlot", "Bad", &[("b", Source::Data(b"locked"))]).unwrap();
+        commit(&ok, 1, "OkSlot", "Ok", &[("b", Source::Data(b"healthy"))]).unwrap();
+
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(bad.join("v1").join(MANIFEST))
+            .unwrap();
+        let oor = Mutex::new(BTreeSet::new());
+        assert!(scan_result_with(&root, true, None, &oor).is_err());
+        assert!(oor.lock().unwrap().contains(&bad));
+        let second = scan_result_with(&root, true, None, &oor).unwrap();
+        assert_eq!(second.found.len(), 1);
+        assert_eq!(second.found[0].name, "OkSlot");
+        drop(held);
+        let recovered = scan_result_with(&root, true, None, &oor).unwrap();
+        assert_eq!(recovered.found.len(), 2);
+        assert!(oor.lock().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

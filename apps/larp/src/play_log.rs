@@ -11,6 +11,110 @@ const PREFIX: &str = "larp-play-";
 const KEEP: usize = 10;
 /// Clean-room per-session rotating log cap (30 MiB, `CR-9`).
 const MAX_LOG_BYTES: u64 = 30 << 20;
+const USER_MASK: &[u8] = b"<user>";
+
+fn is_path_sep(b: u8) -> bool {
+    matches!(b, b'/' | b'\\')
+}
+
+enum MatchState {
+    No,
+    Perhaps,
+    Name(usize, usize),
+}
+
+/// Streaming `%USERPROFILE%` redactor (`09-darner` `masked.rs`, GPL-3.0-or-later):
+/// masks the Windows username segment across `\` / `/` / `\\` forms and split
+/// pipe reads inside the async `play.log` writer (`0` frame-thread cost).
+struct Mask {
+    parts: Vec<Vec<u8>>,
+    held: Vec<u8>,
+}
+
+impl Mask {
+    fn new() -> Self {
+        Self::of(&std::env::var("USERPROFILE").unwrap_or_default())
+    }
+
+    fn of(profile: &str) -> Self {
+        let parts: Vec<Vec<u8>> = profile
+            .trim()
+            .split(['/', '\\'])
+            .filter(|p| !p.is_empty())
+            .map(|p| p.as_bytes().to_vec())
+            .collect();
+        Self {
+            parts: if parts.len() < 2 { Vec::new() } else { parts },
+            held: Vec::new(),
+        }
+    }
+
+    fn look(&self, text: &[u8]) -> MatchState {
+        let (mut at, mut name) = (0, 0);
+        for (i, part) in self.parts.iter().enumerate() {
+            if i > 0 {
+                let run = text[at..].iter().take_while(|b| is_path_sep(**b)).count();
+                match (run, at + run == text.len()) {
+                    (_, true) => return MatchState::Perhaps,
+                    (0, _) => return MatchState::No,
+                    _ => at += run,
+                }
+            }
+            name = at;
+            let here = &text[at..];
+            let len = part.len().min(here.len());
+            if !here[..len].eq_ignore_ascii_case(&part[..len]) {
+                return MatchState::No;
+            }
+            if len < part.len() {
+                return MatchState::Perhaps;
+            }
+            at += len;
+        }
+        match text.get(at) {
+            None => MatchState::Perhaps,
+            Some(b) if b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-') || !b.is_ascii() => {
+                MatchState::No
+            }
+            Some(_) => MatchState::Name(name, at),
+        }
+    }
+
+    fn next(&mut self, text: &[u8]) -> Vec<u8> {
+        if self.parts.is_empty() {
+            return text.to_vec();
+        }
+        self.held.extend_from_slice(text);
+        let first = self.parts[0][0];
+        let (mut out, mut copied, mut at) = (Vec::with_capacity(self.held.len()), 0, 0);
+        while at < self.held.len() {
+            if self.held[at].eq_ignore_ascii_case(&first) {
+                match self.look(&self.held[at..]) {
+                    MatchState::No => {}
+                    MatchState::Perhaps => break,
+                    MatchState::Name(from, to) => {
+                        out.extend_from_slice(&self.held[copied..at + from]);
+                        out.extend_from_slice(USER_MASK);
+                        copied = at + to;
+                        at = copied;
+                        continue;
+                    }
+                }
+            }
+            at += 1;
+        }
+        out.extend_from_slice(&self.held[copied..at]);
+        self.held.drain(..at);
+        out
+    }
+
+    fn rest(&mut self) -> Vec<u8> {
+        let mut out = self.next(b"\n");
+        out.append(&mut self.held);
+        out.pop();
+        out
+    }
+}
 
 /// Rotates `active_path` to `<stem>.1.log` once written bytes reach `max_bytes`,
 /// returning a fresh handle at `active_path` so runaway sessions stay bounded.
@@ -179,6 +283,7 @@ unsafe fn tee(mut file: std::fs::File, active_path: PathBuf) -> bool {
                 let console = console_at as HANDLE;
                 let mut buf = vec![0u8; 1 << 16];
                 let mut held: Vec<u8> = Vec::new();
+                let mut mask = Mask::new();
                 let mut written = 0u64;
                 loop {
                     let n = match pipe.read(&mut buf) {
@@ -187,8 +292,9 @@ unsafe fn tee(mut file: std::fs::File, active_path: PathBuf) -> bool {
                     };
                     let chunk = &buf[..n];
                     let stripped = plain(chunk);
-                    if file.write_all(&stripped).is_ok() {
-                        written = written.saturating_add(stripped.len() as u64);
+                    let redacted = mask.next(&stripped);
+                    if !redacted.is_empty() && file.write_all(&redacted).is_ok() {
+                        written = written.saturating_add(redacted.len() as u64);
                         maybe_rotate_log(&mut file, &active_path, &mut written, MAX_LOG_BYTES);
                     }
                     let _ = file.flush();
@@ -219,6 +325,12 @@ unsafe fn tee(mut file: std::fs::File, active_path: PathBuf) -> bool {
                     }
                     held.drain(..upto);
                 }
+                let tail = mask.rest();
+                if !tail.is_empty() && file.write_all(&tail).is_ok() {
+                    written = written.saturating_add(tail.len() as u64);
+                    maybe_rotate_log(&mut file, &active_path, &mut written, MAX_LOG_BYTES);
+                }
+                let _ = file.flush();
             });
         if started.is_err() {
             return false;
@@ -276,5 +388,41 @@ mod tests {
         drop(f);
         assert_eq!(std::fs::read_to_string(&active).unwrap(), "123");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn masked(profile: &str, text: &str) -> String {
+        let mut mask = Mask::of(profile);
+        let mut out = mask.next(text.as_bytes());
+        out.extend(mask.rest());
+        String::from_utf8(out).unwrap()
+    }
+
+    #[test]
+    fn userprofile_is_masked_case_insensitively_for_both_separators() {
+        for (input, expected) in [
+            (r"file=C:\Users\Al Ice\AppData\x.bin end", r"file=C:\Users\<user>\AppData\x.bin end"),
+            (r"c:/users/AL ICE/a and C:\Users\Al Ice\b", r"c:/users/<user>/a and C:\Users\<user>\b"),
+            (r#"{"at":"C:\\Users\\Al Ice\\x"}"#, r#"{"at":"C:\\Users\\<user>\\x"}"#),
+            (r"home C:\Users\Al Ice", r"home C:\Users\<user>"),
+            (r"C:\Users\Al Ice2\x C:\Users\Bob\x", r"C:\Users\Al Ice2\x C:\Users\Bob\x"),
+            ("C:\\Users\\Al Ice\nnext C", "C:\\Users\\<user>\nnext C"),
+        ] {
+            assert_eq!(masked(r"C:\Users\Al Ice", input), expected);
+        }
+        assert_eq!(masked(r"D:\Profiles\Zoë", r"D:\Profiles\Zoë\x"), r"D:\Profiles\<user>\x");
+        assert_eq!(masked("", r"C:\Users\Al Ice\x"), r"C:\Users\Al Ice\x");
+        assert_eq!(masked("C:", r"C:\x"), r"C:\x");
+    }
+
+    #[test]
+    fn userprofile_mask_handles_arbitrary_split_boundaries() {
+        let text = r"a CC:\Users\Alice\x c:/users/ALICE, C:\User C:\Users\Alicent C:";
+        let expected = r"a CC:\Users\<user>\x c:/users/<user>, C:\User C:\Users\Alicent C:";
+        for size in 1..text.len() {
+            let mut mask = Mask::of(r"C:\Users\Alice");
+            let mut out: Vec<u8> = text.as_bytes().chunks(size).flat_map(|c| mask.next(c)).collect();
+            out.extend(mask.rest());
+            assert_eq!(String::from_utf8(out).unwrap(), expected, "chunk={size}");
+        }
     }
 }
