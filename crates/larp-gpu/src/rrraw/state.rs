@@ -2521,17 +2521,26 @@ fn chain() -> MutexGuard<'static, Chain> {
     CHAIN.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-fn mode() -> Mode {
-    static MODE: OnceLock<Mode> = OnceLock::new();
-    match ASKED.load(Relaxed) {
+fn mode_for(asked: u8, env: Mode) -> Mode {
+    if env == Mode::Off {
+        return Mode::Off;
+    }
+    match asked {
         ASKED_OFF => Mode::Off,
         ASKED_ON => Mode::Wanted,
-        _ => *MODE.get_or_init(|| parse_mode(std::env::var("LARP_RR_RAW").ok().as_deref())),
+        _ => env,
     }
 }
 
-/// Asks for raw reflections (the setting `raw_reflections`, or `LARP_RR_RAW` over it). Taken at
-/// the start and kept for the run.
+fn mode() -> Mode {
+    static ENV_MODE: OnceLock<Mode> = OnceLock::new();
+    let env = *ENV_MODE.get_or_init(|| parse_mode(std::env::var("LARP_RR_RAW").ok().as_deref()));
+    mode_for(ASKED.load(Relaxed), env)
+}
+
+/// Asks for raw reflections (gated by `apps/larp/src/run.rs` from `raw_reflections`,
+/// DLSS/RR availability, and `LARP_RR_RAW`). Explicit `LARP_RR_RAW=0|off|false|no`
+/// always overrides [`ask(true)`]; [`ask(false)`] always disables raw reflections.
 pub fn ask(on: bool) {
     ASKED.store(if on { ASKED_ON } else { ASKED_OFF }, Relaxed);
 }
@@ -5721,6 +5730,18 @@ pub(crate) mod tests {
         assert_eq!(hooked.bind(CULL, 100), Token::STOCK);
         assert_eq!(hooked.counters.token_mismatches, 1, "there an unexplained value binds stock and is counted");
         assert_eq!(hooked.counters.held_title_stock_frames, 0);
+    }
+
+    #[test]
+    fn rr_raw_mode_respects_env_kill_switch_and_ask_off_gate() {
+        assert_eq!(mode_for(ASKED_BY_ENV, Mode::Auto), Mode::Auto);
+        assert_eq!(mode_for(ASKED_BY_ENV, Mode::Wanted), Mode::Wanted);
+        assert_eq!(mode_for(ASKED_BY_ENV, Mode::Off), Mode::Off);
+        assert_eq!(mode_for(ASKED_OFF, Mode::Auto), Mode::Off);
+        assert_eq!(mode_for(ASKED_OFF, Mode::Wanted), Mode::Off);
+        assert_eq!(mode_for(ASKED_ON, Mode::Auto), Mode::Wanted);
+        assert_eq!(mode_for(ASKED_ON, Mode::Wanted), Mode::Wanted);
+        assert_eq!(mode_for(ASKED_ON, Mode::Off), Mode::Off);
     }
 
     #[test]
