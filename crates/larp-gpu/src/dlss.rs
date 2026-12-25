@@ -3782,9 +3782,11 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         };
         // Clean non-finite colour and motion vectors (and negative colour) before NGX evaluates
         // so NaN/Inf texels cannot spread into black squares in temporal history (`LARP_DLSS_SANITIZE=0` opts out).
-        let color = sanitize::record(list, state, color, sanitize::Kind::Color, render).unwrap_or(color);
         let vector_area = if ctx.flags & FFX_DISPLAY_RESOLUTION_MV != 0 { upscale } else { render };
-        let vectors = sanitize::record(list, state, vectors, sanitize::Kind::Vectors, vector_area).unwrap_or(vectors);
+        let (clean_color, clean_vectors) =
+            sanitize::record_pair(list, state, color, render, vectors, vector_area);
+        let color = clean_color.unwrap_or(color);
+        let vectors = clean_vectors.unwrap_or(vectors);
         let hdr = ctx.flags & FFX_HDR != 0;
         let sharpen_src = crate::sharpen::prepare_dlss_target(out, hdr);
         let dlss_out = sharpen_src.as_ref().map_or(out, |(r, _, _)| {

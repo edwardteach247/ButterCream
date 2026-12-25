@@ -32,7 +32,7 @@ use windows::core::{Interface, s};
 const GROUP: u32 = 8;
 const RING: usize = 2;
 const HEAPS: usize = 16;
-const VIEWS: u32 = 2;
+const VIEWS: u32 = 4;
 const CONSTANTS: u32 = 3;
 const REST: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
 const NON_NEGATIVE: u32 = 1;
@@ -169,6 +169,20 @@ pub(super) enum Kind {
 
 static CLEANED: AtomicU64 = AtomicU64::new(0);
 static PASSED: AtomicU64 = AtomicU64::new(0);
+static BATCHED_PAIRS: AtomicU64 = AtomicU64::new(0);
+static BATCH_FALLBACKS: AtomicU64 = AtomicU64::new(0);
+
+/// Whether paired Color + Vectors sanitization shares one descriptor heap,
+/// root/PSO bind, and batched pre/post barriers (`LARP_DLSS_SANITIZE_BATCH=0|1`,
+/// default `1`; `=0` restores back-to-back single-resource dispatches).
+pub(super) fn batch_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| enabled_for(std::env::var("LARP_DLSS_SANITIZE_BATCH").ok().as_deref()))
+}
+
+fn should_log_batch(count: u64) -> bool {
+    count == 1 || count.is_multiple_of(512)
+}
 
 fn enabled_for(value: Option<&str>) -> bool {
     let Some(v) = value.map(str::trim) else {
@@ -422,21 +436,27 @@ fn area(render: [u32; 2], source: [u32; 2]) -> [u32; 2] {
     [render[0].min(source[0]), render[1].min(source[1])]
 }
 
-/// Records the cleaning of `input` (in `NON_PIXEL_SHADER_RESOURCE`) into a
-/// pooled copy left in `NON_PIXEL_SHADER_RESOURCE`, and returns the copy; or
-/// `None` (bind `input` as it is) for a format with no NaN, or on any failure.
-pub(super) fn record(
-    list: &crate::host::HostList,
-    state: &mut crate::draw::State,
+struct Prepared {
+    source: ID3D12Resource,
+    out: ID3D12Resource,
+    format: DXGI_FORMAT,
+    width: u32,
+    height: u32,
+    words: [u32; 3],
+}
+
+fn prepare_item(
+    device: &ID3D12Device,
     input: *mut c_void,
     kind: Kind,
     render: [u32; 2],
-) -> Option<*mut c_void> {
-    if input.is_null() || render[0] == 0 || render[1] == 0 || !enabled() {
+    clamp: bool,
+) -> Option<Prepared> {
+    if input.is_null() || render[0] == 0 || render[1] == 0 {
         return None;
     }
     // SAFETY: a live host resource the caller named; borrowed, not released.
-    let source = unsafe { ID3D12Resource::from_raw_borrowed(&input) }?;
+    let source = unsafe { ID3D12Resource::from_raw_borrowed(&input) }?.clone();
     // SAFETY: a live D3D12 resource.
     let desc = unsafe { source.GetDesc() };
     if desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
@@ -454,63 +474,196 @@ pub(super) fn record(
         return None;
     };
     let size = [desc.Width as u32, desc.Height];
-    let host = crate::host::host()?;
-    let device = &host.device;
-    let pass = pass(device)?;
     let out = acquire_output(device, Key { kind, format, size })?;
-    let heap = acquire_heap(device)?;
     let [width, height] = area(render, size);
-    let words: [u32; 3] = [width, height, flags_for(kind, firefly_clamp())];
+    let words = [width, height, flags_for(kind, clamp)];
+    Some(Prepared { source, out, format, width, height, words })
+}
+
+unsafe fn write_pair_views(
+    device: &ID3D12Device,
+    cpu: D3D12_CPU_DESCRIPTOR_HANDLE,
+    step: usize,
+    base_slot: usize,
+    item: &Prepared,
+) {
+    let at = |i: usize| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu.ptr + (base_slot + i) * step };
+    let srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: item.format,
+        ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() },
+        },
+    };
+    unsafe { device.CreateShaderResourceView(Some(&item.source), Some(&srv), at(0)) };
+    let uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        Format: item.format,
+        ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+        Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+            Texture2D: D3D12_TEX2D_UAV { MipSlice: 0, PlaneSlice: 0 },
+        },
+    };
+    unsafe { device.CreateUnorderedAccessView(Some(&item.out), None::<&ID3D12Resource>, Some(&uav), at(1)) };
+}
+
+/// Records cleaning of both `color` and `vectors` in one batched descriptor-heap
+/// switch, one root/PSO bind, and one pre/post Enhanced Barrier pair when
+/// `LARP_DLSS_SANITIZE_BATCH=1` (default ON; `=0` falls back to two single calls).
+pub(super) fn record_pair(
+    list: &crate::host::HostList,
+    state: &mut crate::draw::State,
+    color: *mut c_void,
+    color_render: [u32; 2],
+    vectors: *mut c_void,
+    vector_render: [u32; 2],
+) -> (Option<*mut c_void>, Option<*mut c_void>) {
+    if !enabled() {
+        return (None, None);
+    }
+    if !batch_enabled() {
+        BATCH_FALLBACKS.fetch_add(1, Relaxed);
+        return (
+            record(list, state, color, Kind::Color, color_render),
+            record(list, state, vectors, Kind::Vectors, vector_render),
+        );
+    }
+    let Some(host) = crate::host::host() else {
+        return (None, None);
+    };
+    let device = &host.device;
+    let Some(pass) = pass(device) else {
+        return (None, None);
+    };
+    let clamp = firefly_clamp();
+    let c = prepare_item(device, color, Kind::Color, color_render, clamp);
+    let v = prepare_item(device, vectors, Kind::Vectors, vector_render, clamp);
+    let (c, v) = match (c, v) {
+        (Some(c), Some(v)) => (c, v),
+        (Some(item), None) => return (record_prepared(list, state, device, pass, item), None),
+        (None, Some(item)) => return (None, record_prepared(list, state, device, pass, item)),
+        (None, None) => return (None, None),
+    };
+    let Some(heap) = acquire_heap(device) else {
+        return (None, None);
+    };
     crate::barriers::loom_work(list);
     list.mark_gpu_work();
     crate::cardzones::own(list, "layer: DLSS input cleaning");
-    // SAFETY: an open host list; `source` is in NON_PIXEL_SHADER_RESOURCE (the
-    // caller declared that use); `out` rests in REST.
+    // SAFETY: open host list; both sources are in NON_PIXEL_SHADER_RESOURCE; both
+    // outputs are distinct pooled textures (`Kind::Color` vs `Kind::Vectors`) resting in REST.
     unsafe {
         let step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
         let cpu = heap.GetCPUDescriptorHandleForHeapStart();
-        let at = |i: usize| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu.ptr + i * step };
-        let srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
-            Format: format,
-            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
-            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() },
-            },
-        };
-        device.CreateShaderResourceView(Some(source), Some(&srv), at(0));
-        let uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
-            Format: format,
-            ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
-            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
-                Texture2D: D3D12_TEX2D_UAV { MipSlice: 0, PlaneSlice: 0 },
-            },
-        };
-        device.CreateUnorderedAccessView(Some(&out), None::<&ID3D12Resource>, Some(&uav), at(1));
+        write_pair_views(device, cpu, step, 0, &c);
+        write_pair_views(device, cpu, step, 2, &v);
 
         list.materialize_pod_prefix(crate::host::frame_compiler::PodFallbackReason::Other);
         let raw_list = &list.list;
         let ua = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-        crate::barriers::record_state_transitions7(&list.list7, &[(&out, REST, ua)]);
+        crate::barriers::record_state_transitions7(&list.list7, &[(&c.out, REST, ua), (&v.out, REST, ua)]);
         raw_list.SetDescriptorHeaps(&[Some(heap.clone())]);
         raw_list.SetComputeRootSignature(&pass.root);
         raw_list.SetPipelineState(&pass.pso);
-        raw_list.SetComputeRoot32BitConstants(0, words.len() as u32, words.as_ptr().cast(), 0);
+        let gpu0 = heap.GetGPUDescriptorHandleForHeapStart();
+        let gpu2 = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: gpu0.ptr + (2 * step) as u64 };
+        raw_list.SetComputeRoot32BitConstants(0, c.words.len() as u32, c.words.as_ptr().cast(), 0);
+        raw_list.SetComputeRootDescriptorTable(1, gpu0);
+        raw_list.Dispatch(c.width.div_ceil(GROUP), c.height.div_ceil(GROUP), 1);
+        raw_list.SetComputeRoot32BitConstants(0, v.words.len() as u32, v.words.as_ptr().cast(), 0);
+        raw_list.SetComputeRootDescriptorTable(1, gpu2);
+        raw_list.Dispatch(v.width.div_ceil(GROUP), v.height.div_ceil(GROUP), 1);
+        crate::barriers::record_state_transitions7(&list.list7, &[(&c.out, ua, REST), (&v.out, ua, REST)]);
+    }
+    state.after_foreign(list);
+    CLEANED.fetch_add(2, Relaxed);
+    let batched = BATCHED_PAIRS.fetch_add(1, Relaxed) + 1;
+    if should_log_batch(batched) {
+        tracing::info!(
+            dlss_sanitize_batched_pairs = batched,
+            dlss_sanitize_batch_fallbacks = BATCH_FALLBACKS.load(Relaxed),
+            "DLSS: batched Color+Vectors input cleaning active (LARP_DLSS_SANITIZE_BATCH=0 disables)"
+        );
+    }
+    let c_raw = c.out.as_raw();
+    let v_raw = v.out.as_raw();
+    list.keep(&c.out);
+    list.keep(&v.out);
+    list.keep(&heap);
+    (Some(c_raw), Some(v_raw))
+}
+
+fn record_prepared(
+    list: &crate::host::HostList,
+    state: &mut crate::draw::State,
+    device: &ID3D12Device,
+    pass: &Pass,
+    item: Prepared,
+) -> Option<*mut c_void> {
+    let heap = acquire_heap(device)?;
+    crate::barriers::loom_work(list);
+    list.mark_gpu_work();
+    crate::cardzones::own(list, "layer: DLSS input cleaning");
+    // SAFETY: an open host list; `item.source` is in NON_PIXEL_SHADER_RESOURCE;
+    // `item.out` rests in REST.
+    unsafe {
+        let step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
+        let cpu = heap.GetCPUDescriptorHandleForHeapStart();
+        write_pair_views(device, cpu, step, 0, &item);
+
+        list.materialize_pod_prefix(crate::host::frame_compiler::PodFallbackReason::Other);
+        let raw_list = &list.list;
+        let ua = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        crate::barriers::record_state_transitions7(&list.list7, &[(&item.out, REST, ua)]);
+        raw_list.SetDescriptorHeaps(&[Some(heap.clone())]);
+        raw_list.SetComputeRootSignature(&pass.root);
+        raw_list.SetPipelineState(&pass.pso);
+        raw_list.SetComputeRoot32BitConstants(0, item.words.len() as u32, item.words.as_ptr().cast(), 0);
         raw_list.SetComputeRootDescriptorTable(1, heap.GetGPUDescriptorHandleForHeapStart());
-        raw_list.Dispatch(width.div_ceil(GROUP), height.div_ceil(GROUP), 1);
-        crate::barriers::record_state_transitions7(&list.list7, &[(&out, ua, REST)]);
+        raw_list.Dispatch(item.width.div_ceil(GROUP), item.height.div_ceil(GROUP), 1);
+        crate::barriers::record_state_transitions7(&list.list7, &[(&item.out, ua, REST)]);
     }
     state.after_foreign(list);
     CLEANED.fetch_add(1, Relaxed);
-    let raw = out.as_raw();
-    list.keep(&out);
+    let raw = item.out.as_raw();
+    list.keep(&item.out);
     list.keep(&heap);
     Some(raw)
+}
+
+/// Records the cleaning of `input` (in `NON_PIXEL_SHADER_RESOURCE`) into a
+/// pooled copy left in `NON_PIXEL_SHADER_RESOURCE`, and returns the copy; or
+/// `None` (bind `input` as it is) for a format with no NaN, or on any failure.
+pub(super) fn record(
+    list: &crate::host::HostList,
+    state: &mut crate::draw::State,
+    input: *mut c_void,
+    kind: Kind,
+    render: [u32; 2],
+) -> Option<*mut c_void> {
+    if !enabled() {
+        return None;
+    }
+    let host = crate::host::host()?;
+    let device = &host.device;
+    let pass = pass(device)?;
+    let item = prepare_item(device, input, kind, render, firefly_clamp())?;
+    record_prepared(list, state, device, pass, item)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn batch_switch_and_views_layout() {
+        assert_eq!(VIEWS, 4);
+        assert!(should_log_batch(1));
+        assert!(!should_log_batch(2));
+        assert!(should_log_batch(512));
+        assert!(enabled_for(None) && enabled_for(Some("1")));
+        assert!(!enabled_for(Some("0")) && !enabled_for(Some("off")));
+    }
 
     #[test]
     fn sanitize_shader_compiles() {
