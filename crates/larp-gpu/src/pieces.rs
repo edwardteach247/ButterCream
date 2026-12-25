@@ -134,8 +134,51 @@ const OWN: u64 = LARGE / 2;
 /// Override with `LARP_GEOMETRY_CHUNK_MB` (`1`, `2`, `4`, or `8` MiB).
 const SMALL_CARD_THRESHOLD: u64 = 10 << 30;
 
+static HELD_FIT_HITS: AtomicU64 = AtomicU64::new(0);
+static HELD_FIT_MISSES: AtomicU64 = AtomicU64::new(0);
+
+fn decide_held_fit(env: Option<&str>, compact_chunks: bool, ultra_low_vram: bool) -> bool {
+    match env.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("1" | "on" | "true" | "yes") => true,
+        Some("0" | "off" | "false" | "no") => false,
+        _ => compact_chunks || ultra_low_vram,
+    }
+}
+
+/// Prefer already-mapped `1 MiB` sparse geometry chunks before allocating fresh
+/// chunks (`LARP_PIECES_HELD_FIT=0|1`). Auto-enabled on `ultra_low_vram`
+/// (`<= 4,608 MiB`) and whenever `LARP_CHUNK_COMPACT=1`, with zero chunk moves.
+fn held_fit_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if let Some(&on) = ON.get() {
+        return on;
+    }
+    let compact = crate::compact::chunks();
+    let env = std::env::var("LARP_PIECES_HELD_FIT").ok();
+    let cached = crate::cardmem::cached_figures();
+    if cached.is_none() && crate::host::host_if_initialized().is_none() {
+        return decide_held_fit(env.as_deref(), compact, false);
+    }
+    let ultra_low_vram = cached
+        .or_else(crate::cardmem::figures)
+        .is_some_and(|f| crate::texheap::is_ultra_low_vram_budget(f.budget));
+    *ON.get_or_init(|| {
+        let on = decide_held_fit(env.as_deref(), compact, ultra_low_vram);
+        if on || env.is_some() {
+            tracing::info!(
+                on,
+                compact,
+                ultra_low_vram,
+                "pieces: held_fit enabled (LARP_PIECES_HELD_FIT=0 disables)"
+            );
+        }
+        on
+    })
+}
+
 /// Free runs of a large buffer checked for room inside already-mapped sparse
-/// chunks before falling back to best-fit (`LARP_CHUNK_COMPACT`, `#5692`).
+/// chunks before falling back to best-fit (`LARP_CHUNK_COMPACT`, `#5692`, or
+/// `ultra_low_vram` via `LARP_PIECES_HELD_FIT`).
 const FIT_LOOK: usize = 128;
 
 fn parse_chunk_bytes(raw: Option<&str>, vram_bytes: u64, compact_chunks: bool) -> u64 {
@@ -1496,7 +1539,7 @@ impl State {
             return Some(RoomReservation::NeedNewBuffer { slot, slots, size, large: false, n: 0 });
         }
         let n = (len / UNIT) as u32;
-        let mut found = if crate::compact::chunks() { self.held_fit(n) } else { None };
+        let mut found = if held_fit_enabled() { self.held_fit(n) } else { None };
         if found.is_none() {
             for (&slot, b) in &mut self.buffers {
                 let Some(free) = b.free.as_mut() else { continue };
@@ -1539,9 +1582,18 @@ impl State {
             if let Some(i) = sparse.first_held(&ranges) {
                 let (run, at) = tries[i];
                 take_at(free, run, at, n);
+                let hits = HELD_FIT_HITS.fetch_add(1, Ordering::Relaxed) + 1;
+                if hits == 1 || hits.is_power_of_two() && hits >= 64 {
+                    tracing::info!(
+                        hits,
+                        misses = HELD_FIT_MISSES.load(Ordering::Relaxed),
+                        "pieces: held_fit reused already-mapped sparse chunk"
+                    );
+                }
                 return Some((slot, at));
             }
         }
+        HELD_FIT_MISSES.fetch_add(1, Ordering::Relaxed);
         None
     }
 
@@ -3832,6 +3884,11 @@ mod tests {
         assert_eq!(parse_chunk_bytes(Some("4"), 8 << 30, true), 4 << 20);
         assert_eq!(parse_chunk_bytes(Some("8"), 12 << 30, false), 8 << 20);
         assert_eq!(parse_chunk_bytes(Some("3"), 8 << 30, false), 1 << 20);
+        assert!(decide_held_fit(None, false, true));
+        assert!(decide_held_fit(None, true, false));
+        assert!(!decide_held_fit(None, false, false));
+        assert!(!decide_held_fit(Some("0"), true, true));
+        assert!(decide_held_fit(Some("1"), false, false));
     }
 
     #[test]
