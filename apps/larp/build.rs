@@ -1265,6 +1265,26 @@ fn replacements() {
             else {
                 continue;
             };
+            if kind == "views" || kind == "interface" {
+                let Some(_) = profile(name) else {
+                    failed.push(format!("{}: not named <16 hex digits>.<raygen|compute>.{kind}", path.display()));
+                    continue;
+                };
+                if compiler_6_9.is_none() {
+                    continue;
+                }
+                let file_name = format!("{name}.{kind}");
+                let dir_6_9 = out.join("6_9");
+                expected_by_dir.entry(dir_6_9.clone()).or_default().insert(file_name.clone());
+                std::fs::create_dir_all(&dir_6_9).unwrap_or_else(|e| panic!("{}: {e}", dir_6_9.display()));
+                let to = dir_6_9.join(&file_name);
+                if modified(&to) < modified(path)
+                    && let Err(e) = std::fs::copy(path, &to)
+                {
+                    failed.push(format!("{}: {e}", to.display()));
+                }
+                continue;
+            }
             if kind != "hlsl" {
                 continue;
             }
@@ -1327,6 +1347,23 @@ fn replacements() {
             else {
                 continue;
             };
+            if kind == "views" || kind == "interface" {
+                let Some(_) = profile(name) else {
+                    failed.push(format!("{}: not named <16 hex digits>.<compute|pixel|vertex|mesh>.{kind}", path.display()));
+                    continue;
+                };
+                let file_name = format!("{name}.{kind}");
+                let dir_bmg = out.join("battlemage");
+                expected_by_dir.entry(dir_bmg.clone()).or_default().insert(file_name.clone());
+                std::fs::create_dir_all(&dir_bmg).unwrap_or_else(|e| panic!("{}: {e}", dir_bmg.display()));
+                let to = dir_bmg.join(&file_name);
+                if modified(&to) < modified(path)
+                    && let Err(e) = std::fs::copy(path, &to)
+                {
+                    failed.push(format!("{}: {e}", to.display()));
+                }
+                continue;
+            }
             if kind != "hlsl" {
                 continue;
             }
@@ -1377,6 +1414,23 @@ fn replacements() {
             else {
                 continue;
             };
+            if kind == "views" || kind == "interface" {
+                let Some(_) = profile(name) else {
+                    failed.push(format!("{}: not named <16 hex digits>.<compute|pixel|vertex|mesh>.{kind}", path.display()));
+                    continue;
+                };
+                let file_name = format!("{name}.{kind}");
+                let dir_bmg = out.join("battlemage");
+                expected_by_dir.entry(dir_bmg.clone()).or_default().insert(file_name.clone());
+                std::fs::create_dir_all(&dir_bmg).unwrap_or_else(|e| panic!("{}: {e}", dir_bmg.display()));
+                let to = dir_bmg.join(&file_name);
+                if modified(&to) < modified(path)
+                    && let Err(e) = std::fs::copy(path, &to)
+                {
+                    failed.push(format!("{}: {e}", to.display()));
+                }
+                continue;
+            }
             if kind != "hlsl" {
                 continue;
             }

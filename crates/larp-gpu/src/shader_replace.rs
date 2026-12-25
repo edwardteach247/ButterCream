@@ -138,7 +138,7 @@ impl std::fmt::Display for Binding {
 
 /// A file's canonical short hash, kept inline rather than allocated at
 /// every lookup, including shaders with no replacement.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct ReplacementHash(u64);
 
 impl ReplacementHash {
@@ -193,6 +193,10 @@ struct File {
     /// `DispatchRays` ONLY when `hostcaps::ser_actually_reorders()` and `LARP_RT_SER`
     /// are enabled (never fed to `CreateComputePipelineState`).
     raygen_6_9: Option<Box<File>>,
+    /// Standalone 2M-heap DXR 1.2 RayGen SER `lib_6_9` replacement
+    /// (`heap-2097152/6_9/<hash>.raygen.dxil`) used when no top-level
+    /// `heap-2097152/<hash>.compute.dxil` parent exists.
+    raygen_6_9_wide: Option<Box<File>>,
     /// V4-C3: `IndirectionTable` variant of [`Self::raygen_6_9`] (`indirection/6_9/<hash>.raygen.dxil`),
     /// loaded independently of [`Self::indirection`] so standalone indirection RayGen libraries work
     /// even when the parent compute replacement has no `indirection/` variant.
@@ -231,9 +235,10 @@ struct File {
     /// True on the loaded clean-miss `File` itself so `apply()` strips unbound RTAS/memory
     /// root slots inherited from the original translation.
     is_miss: bool,
-    /// True on synthetic parent entries created for standalone `<hash>.compute.miss.dxil`
-    /// files with no base `<hash>.compute.dxil` (GH #47 `b58eb3ca6ee46427`): never selected
-    /// when RT is active.
+    /// True on synthetic parent entries created for standalone variant files
+    /// (`<hash>.compute.miss.dxil`, `battlemage/<hash>.compute.dxil`, or
+    /// `6_9/<hash>.raygen.dxil`) with no base `<hash>.compute.dxil` (GH #47 `b58eb3ca6ee46427`,
+    /// `FN2-SHD.2`): never selected as a base replacement on RTX/RDNA when RT is active.
     miss_only: bool,
 }
 
@@ -920,16 +925,18 @@ fn requires_rt(file: &File) -> bool {
 /// (`shadow-history*`, `noise-shuffle`, `tile64`, picking their `indirection/` sub-variant
 /// when `LARP_INDIRECTION_TABLE=1`), or V3-5.1 `indirection/`, then wide-heap
 /// (`heap-2097152/`) on 2M-slot heaps, then SM 6.10 (`6_10/`), then SM 6.9 (`6_9/`), else base.
-fn select_variant_for_tile64(
+fn select_variant_for_env(
     hash: ReplacementHash,
     file: &File,
     rt_active: bool,
     tile64_on: bool,
+    indirection_on: bool,
+    battlemage_on: bool,
+    wide_heap: bool,
 ) -> Option<&File> {
     if file.intel_only && !intel_low_scratch() {
         return None;
     }
-    let indirection_on = larp_shader::emit::indirection_table_enabled();
     if !rt_active {
         let miss = if indirection_on {
             file.indirection
@@ -940,7 +947,7 @@ fn select_variant_for_tile64(
             file.miss.as_deref()
         };
         if let Some(miss) = miss {
-            return if larp_shader::emit::view_heap_limit() == (1 << 21) - 1 {
+            return if wide_heap {
                 miss.wide.as_deref().or(Some(miss))
             } else {
                 Some(miss)
@@ -950,14 +957,30 @@ fn select_variant_for_tile64(
         // replacements cleanly rather than handing a DXR 1.1 RayQuery shader to
         // a non-RT host (prevents 46x fallback WARNs on GTX 10xx/16xx and bogus
         // `positions_read=true` with RT off; GH #62/#65).
-        if requires_rt(file) {
+        if requires_rt(file) || file.miss_only {
             return None;
         }
     }
     if file.miss_only {
+        if battlemage_on
+            && let Some(bmg) = file.battlemage.as_deref()
+        {
+            let overlay = if indirection_on
+                && let Some(ind) = bmg.indirection.as_deref()
+            {
+                ind
+            } else {
+                bmg
+            };
+            return if wide_heap {
+                overlay.wide.as_deref()
+            } else {
+                Some(overlay)
+            };
+        }
         return None;
     }
-    let overlay = if battlemage_copies()
+    let overlay = if battlemage_on
         && let Some(bmg) = file.battlemage.as_deref()
     {
         if indirection_on && let Some(ind) = bmg.indirection.as_deref() {
@@ -993,7 +1016,7 @@ fn select_variant_for_tile64(
             tile64_on,
         )
     };
-    let base = if larp_shader::emit::view_heap_limit() == (1 << 21) - 1 {
+    let base = if wide_heap {
         overlay.wide.as_deref()?
     } else {
         overlay
@@ -1009,6 +1032,23 @@ fn select_variant_for_tile64(
         return Some(&**at);
     }
     Some(base)
+}
+
+fn select_variant_for_tile64(
+    hash: ReplacementHash,
+    file: &File,
+    rt_active: bool,
+    tile64_on: bool,
+) -> Option<&File> {
+    select_variant_for_env(
+        hash,
+        file,
+        rt_active,
+        tile64_on,
+        larp_shader::emit::indirection_table_enabled(),
+        battlemage_copies(),
+        larp_shader::emit::view_heap_limit() == (1 << 21) - 1,
+    )
 }
 
 fn select_variant_for(hash: ReplacementHash, file: &File, rt_active: bool) -> Option<&File> {
@@ -1094,7 +1134,9 @@ pub(crate) fn set_dxr12_ser(supported: bool) {
         .map_or((0, 0), |f| {
             (
                 f.values().filter(|f| f.at_6_9.is_some()).count(),
-                f.values().filter(|f| f.raygen_6_9.is_some()).count(),
+                f.values()
+                    .filter(|f| f.raygen_6_9.is_some() || f.raygen_6_9_wide.is_some())
+                    .count(),
             )
         });
     tracing::info!(
@@ -1430,7 +1472,7 @@ pub(super) fn missing_wide_variants() -> usize {
         .map_or(0, |files| {
             files
                 .values()
-                .filter(|file| (!file.intel_only || intel_on) && file.wide.is_none())
+                .filter(|file| (!file.intel_only || intel_on) && !file.miss_only && file.wide.is_none())
                 .count()
         })
 }
@@ -1622,38 +1664,40 @@ fn read(dir: &Path, bundled: bool) -> Result<Replacements, String> {
             legacy.join(", ")
         ));
     }
+    let mut unmatched_views: Vec<(ReplacementKey, PathBuf)> = Vec::new();
     for path in declarations {
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
-        let declared = key(name, ".views").ok_or_else(|| {
-            "not named <16 lower-case hex digits>.<vertex|pixel|compute|mesh>.views".to_owned()
-        });
-        let declared = declared.and_then(|(hash, stage, _)| {
-            let key = (hash, stage);
-            if !files.contains_key(&key) {
-                return Err(format!(
-                    "a declaration of structure views with no usable {}.{}.dxil beside it",
-                    key.0, key.1
-                ));
-            }
-            let views = views(&path);
-            match views {
-                Ok((views, heap, keep_translation_views)) => {
-                    let file = files.get_mut(&key).expect("checked above");
-                    file.views = views;
-                    file.heap = heap;
-                    file.keep_translation_views = keep_translation_views;
-                    Ok(())
-                }
-                Err(why) => {
-                    // The container was written to trace these views: without them it is not used.
-                    let name = files.remove(&key).map(|f| f.path.display().to_string()).unwrap_or_default();
-                    Err(format!("{why}; the replacement {name} beside it is not used"))
-                }
-            }
-        });
-        if let Err(why) = declared {
+        let Some((hash, stage, _)) = key(name, ".views") else {
             refused += 1;
-            tracing::warn!(file = %path.display(), "shader replacement refused: {why}; the translation is used");
+            tracing::warn!(
+                file = %path.display(),
+                "shader replacement refused: not named <16 lower-case hex digits>.<vertex|pixel|compute|mesh>.views; the translation is used"
+            );
+            continue;
+        };
+        let k = (hash, stage);
+        if !files.contains_key(&k) {
+            // Defer until standalone `battlemage/` and `6_9/` entries are scanned so a
+            // top-level `<hash>.compute.views` can serve as fallback metadata without refusal.
+            unmatched_views.push((k, path));
+            continue;
+        }
+        match views(&path) {
+            Ok((views, heap, keep_translation_views)) => {
+                let file = files.get_mut(&k).expect("checked above");
+                file.views = views;
+                file.heap = heap;
+                file.keep_translation_views = keep_translation_views;
+            }
+            Err(why) => {
+                // The container was written to trace these views: without them it is not used.
+                let name = files.remove(&k).map(|f| f.path.display().to_string()).unwrap_or_default();
+                refused += 1;
+                tracing::warn!(
+                    file = %path.display(),
+                    "shader replacement refused: {why}; the replacement {name} beside it is not used; the translation is used"
+                );
+            }
         }
     }
     for path in interfaces {
@@ -1695,6 +1739,63 @@ fn read(dir: &Path, bundled: bool) -> Result<Replacements, String> {
             }
         }
     };
+    fn apply_views_tree(target: &mut File, v: &[View], heap: bool, keep_translation_views: bool) {
+        target.views = v.to_vec();
+        target.heap = heap;
+        target.keep_translation_views = keep_translation_views;
+        if let Some(w) = target.wide.as_deref_mut() {
+            w.views = v.to_vec();
+            w.heap = heap;
+            w.keep_translation_views = keep_translation_views;
+        }
+        if let Some(ind) = target.indirection.as_deref_mut() {
+            apply_views_tree(ind, v, heap, keep_translation_views);
+        }
+    }
+    fn empty_standalone_parent(path: PathBuf) -> File {
+        File {
+            path,
+            bytes: Vec::new(),
+            digest_set: false,
+            bindings: Vec::new(),
+            user_data_dwords: 0,
+            views: Vec::new(),
+            heap: false,
+            keep_translation_views: false,
+            interface: None,
+            wide: None,
+            at_6_9: None,
+            raygen_6_9: None,
+            raygen_6_9_wide: None,
+            raygen_6_9_indirection: None,
+            raygen_6_9_indirection_wide: None,
+            at_6_10: None,
+            intel: None,
+            intel_only: false,
+            battlemage: None,
+            indirection: None,
+            quad: None,
+            shadow_history: None,
+            noise_shuffle: None,
+            tile64: None,
+            miss: None,
+            is_miss: false,
+            miss_only: true,
+        }
+    }
+    let read_sidecar_views = |path: &Path, label: &str, refused: &mut u64| -> Option<Result<(Vec<View>, bool, bool), ()>> {
+        if !path.is_file() {
+            return None;
+        }
+        match views(path) {
+            Ok(parsed) => Some(Ok(parsed)),
+            Err(why) => {
+                *refused += 1;
+                tracing::warn!(file = %path.display(), "shader replacement ({label}) views refused: {why}");
+                Some(Err(()))
+            }
+        }
+    };
     let load_overlay = |parent: &File, sub: &Path, label: &str, refused: &mut u64| -> Option<Box<File>> {
         let fname = parent.path.file_name()?;
         let mut child = load_child(parent, &sub.join(fname), label, refused)?;
@@ -1703,6 +1804,16 @@ fn read(dir: &Path, bundled: bool) -> Result<Replacements, String> {
         }
         Some(Box::new(child))
     };
+    let load_overlay_named =
+        |parent: &File, sub: &Path, fname: &str, label: &str, refused: &mut u64| -> Option<Box<File>> {
+            let mut child = load_child(parent, &sub.join(fname), label, refused)?;
+            if let Some(wide) =
+                load_child(parent, &sub.join("heap-2097152").join(fname), &format!("{label} wide"), refused)
+            {
+                child.wide = Some(Box::new(wide));
+            }
+            Some(Box::new(child))
+        };
     let attach_model = |parent: &mut File, sub: &Path, label: &str, is_6_10: bool, refused: &mut u64| {
         let Some(fname) = parent.path.file_name() else { return };
         let path = sub.join(fname);
@@ -1889,7 +2000,42 @@ fn read(dir: &Path, bundled: bool) -> Result<Replacements, String> {
         }
         if let Some(mut bmg) = load_overlay(file, &bmg_dir, "Battlemage", &mut refused) {
             bmg.indirection = load_overlay(&bmg, &bmg_ind_dir, "Battlemage indirection", &mut refused);
-            file.battlemage = Some(bmg);
+            let bmg_views_path = bmg_dir.join(format!("{}.{}.views", k.0, k.1));
+            match read_sidecar_views(&bmg_views_path, "Battlemage", &mut refused) {
+                Some(Ok((v, heap, keep))) => {
+                    apply_views_tree(&mut bmg, &v, heap, keep);
+                    file.battlemage = Some(bmg);
+                }
+                Some(Err(())) => {}
+                None => file.battlemage = Some(bmg),
+            }
+        }
+        if k.1 == "compute" {
+            let rg_views_path = dir_6_9.join(format!("{}.raygen.views", k.0));
+            match read_sidecar_views(&rg_views_path, "6.9 raygen", &mut refused) {
+                Some(Ok((v, heap, keep))) => {
+                    for slot in [
+                        file.raygen_6_9.as_deref_mut(),
+                        file.wide.as_deref_mut().and_then(|w| w.raygen_6_9.as_deref_mut()),
+                        file.raygen_6_9_indirection.as_deref_mut(),
+                        file.raygen_6_9_indirection_wide.as_deref_mut(),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    {
+                        apply_views_tree(slot, &v, heap, keep);
+                    }
+                }
+                Some(Err(())) => {
+                    file.raygen_6_9 = None;
+                    if let Some(w) = file.wide.as_deref_mut() {
+                        w.raygen_6_9 = None;
+                    }
+                    file.raygen_6_9_indirection = None;
+                    file.raygen_6_9_indirection_wide = None;
+                }
+                None => {}
+            }
         }
         if let Some(ref d) = sh_dir
             && let Some(mut sh) = load_overlay(file, d, "shadow-history", &mut refused)
@@ -1998,34 +2144,8 @@ fn read(dir: &Path, bundled: bool) -> Result<Replacements, String> {
                             }
                         }
                     }
-                    let mut parent = File {
-                        path: mpath.clone(),
-                        bytes: Vec::new(),
-                        digest_set: false,
-                        bindings: Vec::new(),
-                        user_data_dwords: 0,
-                        views: Vec::new(),
-                        heap: false,
-                        keep_translation_views: false,
-                        interface: None,
-                        wide: None,
-                        at_6_9: None,
-                        raygen_6_9: None,
-                        raygen_6_9_indirection: None,
-                        raygen_6_9_indirection_wide: None,
-                        at_6_10: None,
-                        intel: None,
-                        intel_only: false,
-                        battlemage: None,
-                        indirection: None,
-                        quad: None,
-                        shadow_history: None,
-                        noise_shuffle: None,
-                        tile64: None,
-                        miss: Some(Box::new(m)),
-                        is_miss: false,
-                        miss_only: true,
-                    };
+                    let mut parent = empty_standalone_parent(mpath.clone());
+                    parent.miss = Some(Box::new(m));
                     let ind_mpath = ind_dir.join(name);
                     if ind_mpath.is_file() {
                         match load(&ind_mpath, bundled) {
@@ -2044,35 +2164,8 @@ fn read(dir: &Path, bundled: bool) -> Result<Replacements, String> {
                                         }
                                     }
                                 }
-                                let mut ind_parent = File {
-                                    path: ind_mpath,
-                                    bytes: Vec::new(),
-                                    digest_set: false,
-                                    bindings: Vec::new(),
-                                    user_data_dwords: 0,
-                                    views: Vec::new(),
-                                    heap: false,
-                                    keep_translation_views: false,
-                                    interface: None,
-                                    wide: None,
-                                    at_6_9: None,
-                                    raygen_6_9: None,
-                                    raygen_6_9_indirection: None,
-                                    raygen_6_9_indirection_wide: None,
-                                    at_6_10: None,
-                                    intel: None,
-                                    intel_only: false,
-                                    battlemage: None,
-                                    indirection: None,
-                                    quad: None,
-                                    shadow_history: None,
-                                    noise_shuffle: None,
-                                    tile64: None,
-                                    miss: Some(Box::new(im)),
-                                    is_miss: false,
-                                    miss_only: true,
-                                };
-                                ind_parent.miss.as_mut().unwrap().is_miss = true;
+                                let mut ind_parent = empty_standalone_parent(ind_mpath);
+                                ind_parent.miss = Some(Box::new(im));
                                 parent.indirection = Some(Box::new(ind_parent));
                             }
                             Err(why) => {
@@ -2087,6 +2180,180 @@ fn read(dir: &Path, bundled: bool) -> Result<Replacements, String> {
                     refused += 1;
                     tracing::warn!(file = %mpath.display(), "standalone clean-miss shader refused: {why}");
                 }
+            }
+        }
+    }
+    // `FN2-SHD.2`: standalone Battlemage variants (`battlemage/<hash>.compute.dxil`) with no
+    // top-level `<hash>.compute.dxil`. Loaded onto `miss_only = true` parents so RTX/RDNA
+    // never select them while Battlemage dispatches them cleanly with their `.views`.
+    let mut bmg_has_own_views: crate::host::FastSet<ReplacementKey> = crate::host::FastSet::default();
+    if let Ok(bmg_entries) = std::fs::read_dir(&bmg_dir) {
+        let mut bmg_paths: Vec<PathBuf> = bmg_entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_file() && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("dxil")))
+            .collect();
+        bmg_paths.sort();
+        for bpath in bmg_paths {
+            let name = bpath.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+            let Some((h, stage, _)) = key(name, ".dxil") else {
+                continue;
+            };
+            let k = (h, stage);
+            if files.get(&k).is_some_and(|f| !f.miss_only || f.battlemage.is_some()) {
+                continue;
+            }
+            let bmg_views_path = bmg_dir.join(format!("{h}.{stage}.views"));
+            let own_views = match read_sidecar_views(&bmg_views_path, "Battlemage", &mut refused) {
+                Some(Ok(parsed)) => Some(parsed),
+                Some(Err(())) => continue,
+                None => None,
+            };
+            let seed = empty_standalone_parent(bpath.clone());
+            let Some(mut bmg) = load_overlay_named(&seed, &bmg_dir, name, "standalone Battlemage", &mut refused)
+            else {
+                continue;
+            };
+            bmg.indirection = load_overlay_named(
+                &bmg,
+                &bmg_ind_dir,
+                name,
+                "standalone Battlemage indirection",
+                &mut refused,
+            );
+            if let Some((v, heap, keep)) = own_views {
+                apply_views_tree(&mut bmg, &v, heap, keep);
+                bmg_has_own_views.insert(k);
+            }
+            let parent = files.entry(k).or_insert_with(|| empty_standalone_parent(bpath.clone()));
+            parent.battlemage = Some(bmg);
+        }
+    }
+    // `FN2-SHD.2`: standalone DXR 1.2 RayGen SER (`6_9/<hash>.raygen.dxil` + wide/indirection)
+    // with no top-level `<hash>.compute.dxil`. Loaded onto `miss_only = true` compute parents so
+    // `ser_raygen()` finds them while compute replacement selection returns `None` on RTX/RDNA.
+    let mut rg_has_own_views: crate::host::FastSet<ReplacementKey> = crate::host::FastSet::default();
+    let mut standalone_rg_hashes: std::collections::BTreeSet<ReplacementHash> = std::collections::BTreeSet::new();
+    for scan_dir in [&dir_6_9, &wide_6_9, &ind_6_9, &ind_wide_6_9] {
+        if let Ok(entries) = std::fs::read_dir(scan_dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if !p.is_file() {
+                    continue;
+                }
+                let name = p.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+                if let Some((h, "raygen", _)) = key(name, ".dxil") {
+                    standalone_rg_hashes.insert(h);
+                }
+            }
+        }
+    }
+    for h in standalone_rg_hashes {
+        let k = (h, "compute");
+        if files.get(&k).is_some_and(|f| !f.miss_only) {
+            continue;
+        }
+        let rg_views_path = dir_6_9.join(format!("{h}.raygen.views"));
+        let own_views = match read_sidecar_views(&rg_views_path, "6.9 raygen", &mut refused) {
+            Some(Ok(parsed)) => Some(parsed),
+            Some(Err(())) => continue,
+            None => None,
+        };
+        let seed_path = dir_6_9.join(format!("{h}.raygen.dxil"));
+        let seed = empty_standalone_parent(seed_path.clone());
+        let rg = load_raygen(&seed, &dir_6_9, k, "standalone 6.9", &mut refused);
+        let rg_wide = load_raygen(&seed, &wide_6_9, k, "standalone 6.9 wide", &mut refused);
+        let rg_ind = load_raygen(&seed, &ind_6_9, k, "standalone 6.9 indirection", &mut refused);
+        let rg_ind_wide = load_raygen(&seed, &ind_wide_6_9, k, "standalone 6.9 indirection wide", &mut refused);
+        if rg.is_none() && rg_wide.is_none() && rg_ind.is_none() && rg_ind_wide.is_none() {
+            continue;
+        }
+        let parent = files.entry(k).or_insert_with(|| empty_standalone_parent(seed_path));
+        if parent.raygen_6_9.is_none() {
+            parent.raygen_6_9 = rg;
+        }
+        if parent.raygen_6_9_wide.is_none() {
+            parent.raygen_6_9_wide = rg_wide;
+        }
+        if parent.raygen_6_9_indirection.is_none() {
+            parent.raygen_6_9_indirection = rg_ind;
+        }
+        if parent.raygen_6_9_indirection_wide.is_none() {
+            parent.raygen_6_9_indirection_wide = rg_ind_wide;
+        }
+        if let Some((v, heap, keep)) = own_views {
+            for slot in [
+                parent.raygen_6_9.as_deref_mut(),
+                parent.raygen_6_9_wide.as_deref_mut(),
+                parent.raygen_6_9_indirection.as_deref_mut(),
+                parent.raygen_6_9_indirection_wide.as_deref_mut(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                apply_views_tree(slot, &v, heap, keep);
+            }
+            rg_has_own_views.insert(k);
+        }
+    }
+    // Resolve deferred top-level `.views` files: allow them as fallback metadata for standalone
+    // `battlemage/` and/or `6_9/` entries that do not ship their own sidecar `.views`.
+    for (k, path) in unmatched_views {
+        let has_standalone_rt = files.get(&k).is_some_and(|f| {
+            f.miss_only
+                && (f.battlemage.is_some()
+                    || f.raygen_6_9.is_some()
+                    || f.raygen_6_9_wide.is_some()
+                    || f.raygen_6_9_indirection.is_some()
+                    || f.raygen_6_9_indirection_wide.is_some())
+        });
+        if !has_standalone_rt {
+            refused += 1;
+            tracing::warn!(
+                file = %path.display(),
+                "shader replacement refused: a declaration of structure views with no usable {}.{}.dxil beside it; the translation is used",
+                k.0, k.1
+            );
+            continue;
+        }
+        match views(&path) {
+            Ok((v, heap, keep)) => {
+                let parent = files.get_mut(&k).expect("checked above");
+                if !bmg_has_own_views.contains(&k)
+                    && let Some(bmg) = parent.battlemage.as_deref_mut()
+                {
+                    apply_views_tree(bmg, &v, heap, keep);
+                }
+                if !rg_has_own_views.contains(&k) {
+                    for slot in [
+                        parent.raygen_6_9.as_deref_mut(),
+                        parent.raygen_6_9_wide.as_deref_mut(),
+                        parent.raygen_6_9_indirection.as_deref_mut(),
+                        parent.raygen_6_9_indirection_wide.as_deref_mut(),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    {
+                        apply_views_tree(slot, &v, heap, keep);
+                    }
+                }
+            }
+            Err(why) => {
+                let parent = files.get_mut(&k).expect("checked above");
+                if !bmg_has_own_views.contains(&k) {
+                    parent.battlemage = None;
+                }
+                if !rg_has_own_views.contains(&k) {
+                    parent.raygen_6_9 = None;
+                    parent.raygen_6_9_wide = None;
+                    parent.raygen_6_9_indirection = None;
+                    parent.raygen_6_9_indirection_wide = None;
+                }
+                refused += 1;
+                tracing::warn!(
+                    file = %path.display(),
+                    "shader replacement refused: {why}; standalone variants depending on it are not used"
+                );
             }
         }
     }
@@ -2294,6 +2561,7 @@ fn load(path: &Path, bundled: bool) -> Result<(ReplacementKey, File), String> {
         wide: None,
         at_6_9: None,
         raygen_6_9: None,
+        raygen_6_9_wide: None,
         raygen_6_9_indirection: None,
         raygen_6_9_indirection_wide: None,
         at_6_10: None,
@@ -3415,7 +3683,15 @@ fn select_ser_raygen_for(file: &File, indirection_on: bool, wide: bool) -> Optio
             file.raygen_6_9_indirection.as_deref()
         };
     }
-    let base = if wide { file.wide.as_deref()? } else { file };
+    let base = if wide {
+        return file
+            .wide
+            .as_deref()
+            .and_then(|w| w.raygen_6_9.as_deref())
+            .or(file.raygen_6_9_wide.as_deref());
+    } else {
+        file
+    };
     base.raygen_6_9.as_deref()
 }
 
@@ -4195,6 +4471,7 @@ mod tests {
             wide: None,
             at_6_9: None,
             raygen_6_9: None,
+            raygen_6_9_wide: None,
             raygen_6_9_indirection: None,
             raygen_6_9_indirection_wide: None,
             at_6_10: None,
@@ -4287,6 +4564,7 @@ mod tests {
             wide: None,
             at_6_9: None,
             raygen_6_9: None,
+            raygen_6_9_wide: None,
             raygen_6_9_indirection: None,
             raygen_6_9_indirection_wide: None,
             at_6_10: None,
@@ -4541,6 +4819,7 @@ mod tests {
             wide: None,
             at_6_9: None,
             raygen_6_9: None,
+            raygen_6_9_wide: None,
             raygen_6_9_indirection: None,
             raygen_6_9_indirection_wide: None,
             at_6_10: None,
@@ -4933,6 +5212,7 @@ mod tests {
             wide: None,
             at_6_9: None,
             raygen_6_9: None,
+            raygen_6_9_wide: None,
             raygen_6_9_indirection: None,
             raygen_6_9_indirection_wide: None,
             at_6_10: None,
@@ -5801,5 +6081,161 @@ mod tests {
         assert!(!declared(&host, &b_s3_sp0, 3));
         host.global_samplers_mask = 0;
         assert!(!declared(&host, &b_s3, 3));
+    }
+
+    #[test]
+    fn standalone_battlemage_raygen_and_miss_decouple_from_base_compute() {
+        let h_bmg = ReplacementHash::parse("3592426e3e9142d8").unwrap();
+        let h_rg = ReplacementHash::parse("645f920002a6a43f").unwrap();
+        let h_all = ReplacementHash::parse("32ed072b9f845048").unwrap();
+
+        // 1. Pure selection matrix: standalone battlemage only (Some on Battlemage, None on RTX/RDNA/RT-off).
+        let mut bmg_only = dummy_file("battlemage/3592426e3e9142d8.compute.dxil");
+        bmg_only.miss_only = true;
+        let mut bmg_child = dummy_file("battlemage/3592426e3e9142d8.compute.dxil");
+        bmg_child.views = vec![View { k: 0, slot: 1, dword: 32, positions: false }];
+        let mut bmg_wide = dummy_file("battlemage/heap-2097152/3592426e3e9142d8.compute.dxil");
+        bmg_wide.views.clone_from(&bmg_child.views);
+        let mut bmg_ind = dummy_file("battlemage/indirection/3592426e3e9142d8.compute.dxil");
+        bmg_ind.views.clone_from(&bmg_child.views);
+        bmg_child.wide = Some(Box::new(bmg_wide));
+        bmg_child.indirection = Some(Box::new(bmg_ind));
+        bmg_only.battlemage = Some(Box::new(bmg_child));
+        assert!(select_variant_for_env(h_bmg, &bmg_only, true, false, false, false, false).is_none());
+        assert!(select_variant_for_env(h_bmg, &bmg_only, true, false, false, false, true).is_none());
+        assert!(select_variant_for_env(h_bmg, &bmg_only, false, false, false, true, false).is_none());
+        let sel = select_variant_for_env(h_bmg, &bmg_only, true, false, false, true, false).unwrap();
+        assert_eq!(sel.path, Path::new("battlemage/3592426e3e9142d8.compute.dxil"));
+        assert_eq!(sel.views.len(), 1);
+        let sel_w = select_variant_for_env(h_bmg, &bmg_only, true, false, false, true, true).unwrap();
+        assert_eq!(sel_w.path, Path::new("battlemage/heap-2097152/3592426e3e9142d8.compute.dxil"));
+        let sel_i = select_variant_for_env(h_bmg, &bmg_only, true, false, true, true, false).unwrap();
+        assert_eq!(sel_i.path, Path::new("battlemage/indirection/3592426e3e9142d8.compute.dxil"));
+
+        // 2. Pure selection matrix: standalone 6_9/*.raygen.dxil only (None for compute PSO, Some for SER lookup).
+        let mut rg_only = dummy_file("6_9/645f920002a6a43f.raygen.dxil");
+        rg_only.miss_only = true;
+        let mut rg_1m = dummy_file("6_9/645f920002a6a43f.raygen.dxil");
+        rg_1m.views = vec![View { k: 0, slot: 1, dword: 8, positions: false }];
+        let mut rg_2m = dummy_file("heap-2097152/6_9/645f920002a6a43f.raygen.dxil");
+        rg_2m.views.clone_from(&rg_1m.views);
+        rg_only.raygen_6_9 = Some(Box::new(rg_1m));
+        rg_only.raygen_6_9_wide = Some(Box::new(rg_2m));
+        assert!(select_variant_for_env(h_rg, &rg_only, true, false, false, false, false).is_none());
+        assert!(select_variant_for_env(h_rg, &rg_only, true, false, false, true, false).is_none());
+        assert!(select_variant_for_env(h_rg, &rg_only, false, false, false, false, false).is_none());
+        assert_eq!(
+            select_ser_raygen_for(&rg_only, false, false).unwrap().path,
+            Path::new("6_9/645f920002a6a43f.raygen.dxil")
+        );
+        assert_eq!(
+            select_ser_raygen_for(&rg_only, false, true).unwrap().path,
+            Path::new("heap-2097152/6_9/645f920002a6a43f.raygen.dxil")
+        );
+
+        // 3. End-to-end `read()` test with real compiled DXILs (NO top-level `<hash>.compute.dxil`).
+        let sr = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("target")
+            .join("shader-replace");
+        let bmg_src = sr.join(BATTLEMAGE_DIR).join("32ed072b9f845048.compute.dxil");
+        let bmg_wide_src = sr.join(BATTLEMAGE_DIR).join("heap-2097152").join("32ed072b9f845048.compute.dxil");
+        let rg_src = sr.join(AT_6_9).join("32ed072b9f845048.raygen.dxil");
+        let rg_wide_src = sr.join("heap-2097152").join(AT_6_9).join("32ed072b9f845048.raygen.dxil");
+        let miss_src = sr.join("32ed072b9f845048.compute.miss.dxil");
+        if sr.is_dir() && bmg_src.is_file() && miss_src.is_file() {
+            struct TempDir(PathBuf);
+            impl Drop for TempDir {
+                fn drop(&mut self) {
+                    let _ = std::fs::remove_dir_all(&self.0);
+                }
+            }
+            let tmp = TempDir(std::env::temp_dir().join(format!("larp-sr-standalone-rt-{}", std::process::id())));
+            let _ = std::fs::remove_dir_all(&tmp.0);
+            std::fs::create_dir_all(tmp.0.join(BATTLEMAGE_DIR).join("heap-2097152")).unwrap();
+            std::fs::create_dir_all(tmp.0.join(AT_6_9)).unwrap();
+            std::fs::create_dir_all(tmp.0.join("heap-2097152").join(AT_6_9)).unwrap();
+
+            // Coexisting standalone battlemage + (optional 6_9) + miss_only with NO top-level
+            // 32ed072b.compute.dxil, plus sidecar `.views` directly inside `battlemage/` and `6_9/`.
+            std::fs::copy(&miss_src, tmp.0.join("32ed072b9f845048.compute.miss.dxil")).unwrap();
+            std::fs::copy(&bmg_src, tmp.0.join(BATTLEMAGE_DIR).join("32ed072b9f845048.compute.dxil")).unwrap();
+            if bmg_wide_src.is_file() {
+                std::fs::copy(
+                    &bmg_wide_src,
+                    tmp.0.join(BATTLEMAGE_DIR).join("heap-2097152").join("32ed072b9f845048.compute.dxil"),
+                )
+                .unwrap();
+            }
+            std::fs::write(
+                tmp.0.join(BATTLEMAGE_DIR).join("32ed072b9f845048.compute.views"),
+                "0 1 8\n",
+            )
+            .unwrap();
+            let has_rg = rg_src.is_file();
+            if has_rg {
+                std::fs::copy(&rg_src, tmp.0.join(AT_6_9).join("32ed072b9f845048.raygen.dxil")).unwrap();
+                if rg_wide_src.is_file() {
+                    std::fs::copy(
+                        &rg_wide_src,
+                        tmp.0.join("heap-2097152").join(AT_6_9).join("32ed072b9f845048.raygen.dxil"),
+                    )
+                    .unwrap();
+                }
+                std::fs::write(tmp.0.join(AT_6_9).join("32ed072b9f845048.raygen.views"), "0 1 8\n").unwrap();
+            }
+
+            // Standalone battlemage-only with fallback top-level `.views` (no sidecar inside battlemage/).
+            std::fs::copy(&bmg_src, tmp.0.join(BATTLEMAGE_DIR).join("3592426e3e9142d8.compute.dxil")).unwrap();
+            std::fs::write(tmp.0.join("3592426e3e9142d8.compute.views"), "0 1 32\n").unwrap();
+
+            // Standalone 6_9-only with sidecar `.views` inside `6_9/`.
+            if has_rg {
+                std::fs::copy(&rg_src, tmp.0.join(AT_6_9).join("645f920002a6a43f.raygen.dxil")).unwrap();
+                std::fs::write(tmp.0.join(AT_6_9).join("645f920002a6a43f.raygen.views"), "0 1 8\n").unwrap();
+            }
+
+            // Orphan top-level `.views` with NO base, NO battlemage, NO 6_9 must still be refused.
+            std::fs::write(tmp.0.join("000000000000beef.compute.views"), "0 1 8\n").unwrap();
+
+            let _guard = REFUSED_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let before = REFUSED.load(Relaxed);
+            let loaded = read(&tmp.0, false).expect("read standalone RT variants");
+            assert_eq!(REFUSED.load(Relaxed), before + 1, "only the orphan .views must be refused");
+
+            // Check 32ed072b (battlemage + 6_9 + miss_only all coexisting).
+            let f_all = loaded.get(&(h_all, "compute")).expect("32ed072b parent");
+            assert!(f_all.miss_only);
+            assert!(select_variant_for_env(h_all, f_all, true, false, false, false, false).is_none());
+            let bmg = select_variant_for_env(h_all, f_all, true, false, false, true, false).unwrap();
+            assert_eq!(bmg.views, vec![View { k: 0, slot: 1, dword: 8, positions: false }]);
+            let miss = select_variant_for_env(h_all, f_all, false, false, false, false, false).unwrap();
+            assert!(miss.is_miss);
+            if has_rg {
+                let rg = select_ser_raygen_for(f_all, false, false).unwrap();
+                assert_eq!(rg.views, vec![View { k: 0, slot: 1, dword: 8, positions: false }]);
+                if rg_wide_src.is_file() {
+                    let rg_w = select_ser_raygen_for(f_all, false, true).unwrap();
+                    assert_eq!(rg_w.views, vec![View { k: 0, slot: 1, dword: 8, positions: false }]);
+                }
+            }
+
+            // Check 3592426e (standalone battlemage + fallback top-level `.views`).
+            let f_bmg = loaded.get(&(h_bmg, "compute")).expect("3592426e parent");
+            assert!(f_bmg.miss_only);
+            assert!(select_variant_for_env(h_bmg, f_bmg, true, false, false, false, false).is_none());
+            let bmg2 = select_variant_for_env(h_bmg, f_bmg, true, false, false, true, false).unwrap();
+            assert_eq!(bmg2.views, vec![View { k: 0, slot: 1, dword: 32, positions: false }]);
+
+            // Check 645f9200 (standalone 6_9 + sidecar `.views`).
+            if has_rg {
+                let f_rg = loaded.get(&(h_rg, "compute")).expect("645f9200 parent");
+                assert!(f_rg.miss_only);
+                assert!(select_variant_for_env(h_rg, f_rg, true, false, false, false, false).is_none());
+                let rg2 = select_ser_raygen_for(f_rg, false, false).unwrap();
+                assert_eq!(rg2.views, vec![View { k: 0, slot: 1, dword: 8, positions: false }]);
+            }
+        }
     }
 }
