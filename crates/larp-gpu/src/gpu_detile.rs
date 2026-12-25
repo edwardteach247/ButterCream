@@ -9,12 +9,14 @@
 //! - `1` / `on` / `true`: GPU compute detile for eligible textures `>= 64 KiB`.
 //! - `<N>` (positive integer in KiB, e.g. `256`): GPU compute detile for `>= N KiB`.
 
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 
+use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::System::Threading::CreateEventW;
 use windows::core::s;
 
 use larp_formats::texture::{Dimension, Layout, Swizzle};
@@ -201,6 +203,197 @@ pub(crate) fn record_fused_telemetry(batches: u64, blocks: u64, elapsed_us: u64,
             tracing::info!("gpu_io: fused_batches={b} blocks={blks} avg_us={avg_us} fallback={fb}");
         }
     }
+}
+
+static ASYNC_BATCHES: AtomicU64 = AtomicU64::new(0);
+static ASYNC_DISPATCHES: AtomicU64 = AtomicU64::new(0);
+static ASYNC_FALLBACKS: AtomicU64 = AtomicU64::new(0);
+static ASYNC_LAST_LOG: AtomicU64 = AtomicU64::new(0);
+
+const ASYNC_RING_SLOTS: usize = 4;
+
+fn parse_async_compute_flag(raw: Option<&str>) -> bool {
+    !raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+/// Whether GPU detile batches route to the dedicated async `COMPUTE` queue
+/// (`LARP_GPU_DETILE_ASYNC_COMPUTE=0|1`, default `1` whenever GPU detile runs).
+#[inline]
+pub fn async_compute_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_async_compute_flag(std::env::var("LARP_GPU_DETILE_ASYNC_COMPUTE").ok().as_deref());
+        tracing::info!(
+            on,
+            "gpu_detile: LARP_GPU_DETILE_ASYNC_COMPUTE (async COMPUTE queue default-ON when gpu_detile runs; =0 inline DIRECT fallback)"
+        );
+        on
+    })
+}
+
+/// Stage 0 counters for async `COMPUTE` GPU detile submissions.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AsyncDetileStats {
+    pub gpu_detile_async_batches: u64,
+    pub gpu_detile_async_dispatches: u64,
+    pub gpu_detile_async_fallbacks: u64,
+}
+
+#[inline]
+pub fn async_stats() -> AsyncDetileStats {
+    AsyncDetileStats {
+        gpu_detile_async_batches: ASYNC_BATCHES.load(Relaxed),
+        gpu_detile_async_dispatches: ASYNC_DISPATCHES.load(Relaxed),
+        gpu_detile_async_fallbacks: ASYNC_FALLBACKS.load(Relaxed),
+    }
+}
+
+fn log_async_stats(batches: u64, dispatches: u64, fallbacks: u64, force_fallback: bool) {
+    let last = ASYNC_LAST_LOG.load(Relaxed);
+    if batches == 1
+        || batches.saturating_sub(last) >= 64
+        || (force_fallback && fallbacks == 1)
+    {
+        if force_fallback
+            || ASYNC_LAST_LOG
+                .compare_exchange(last, batches, Relaxed, Relaxed)
+                .is_ok()
+        {
+            tracing::info!(
+                "gpu_detile: gpu_detile_async_batches={} gpu_detile_async_dispatches={} gpu_detile_async_fallbacks={}",
+                batches, dispatches, fallbacks
+            );
+        }
+    }
+}
+
+#[inline]
+pub(crate) fn note_async_fallback() {
+    let fb = ASYNC_FALLBACKS.fetch_add(1, Relaxed) + 1;
+    log_async_stats(
+        ASYNC_BATCHES.load(Relaxed),
+        ASYNC_DISPATCHES.load(Relaxed),
+        fb,
+        true,
+    );
+}
+
+/// One resource-state transition planned for a `D3D12_COMMAND_LIST_TYPE_COMPUTE` list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct AsyncBarrierStep {
+    pub(crate) before: D3D12_RESOURCE_STATES,
+    pub(crate) after: D3D12_RESOURCE_STATES,
+}
+
+/// Returns `true` strictly for buffer states legal on a `COMPUTE` command list
+/// (`COMMON`, `UNORDERED_ACCESS`, `NON_PIXEL_SHADER_RESOURCE`).
+#[inline]
+pub(crate) fn is_compute_legal_state(state: D3D12_RESOURCE_STATES) -> bool {
+    let disallowed = D3D12_RESOURCE_STATE_COPY_SOURCE.0
+        | D3D12_RESOURCE_STATE_COPY_DEST.0
+        | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0
+        | D3D12_RESOURCE_STATE_RENDER_TARGET.0
+        | D3D12_RESOURCE_STATE_DEPTH_WRITE.0
+        | D3D12_RESOURCE_STATE_DEPTH_READ.0
+        | D3D12_RESOURCE_STATE_INDEX_BUFFER.0
+        | D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER.0;
+    (state.0 & disallowed) == 0
+        && (state == D3D12_RESOURCE_STATE_COMMON
+            || state == D3D12_RESOURCE_STATE_UNORDERED_ACCESS
+            || state == D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)
+}
+
+/// Barrier plan emitted after detile dispatches on the dedicated `COMPUTE` list.
+/// Releases `scratch` from `UNORDERED_ACCESS -> COMMON` so `DIRECT`/`COPY` can
+/// wait on the signaled fence and implicitly promote `COMMON -> COPY_SOURCE`.
+#[inline]
+pub(crate) fn compute_scratch_barrier_plan() -> [AsyncBarrierStep; 1] {
+    [AsyncBarrierStep {
+        before: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        after: D3D12_RESOURCE_STATE_COMMON,
+    }]
+}
+
+struct AsyncSlot {
+    allocator: ID3D12CommandAllocator,
+    list: ID3D12GraphicsCommandList,
+    fence: Option<ID3D12Fence>,
+    fence_value: u64,
+    event: HANDLE,
+}
+
+// SAFETY: D3D12 allocator/list/fence handles and manual-reset Win32 event are
+// exclusively owned by the per-slot `Mutex<AsyncSlot>`.
+unsafe impl Send for AsyncSlot {}
+
+impl Drop for AsyncSlot {
+    fn drop(&mut self) {
+        if !self.event.is_invalid() {
+            // SAFETY: valid Win32 event created in `AsyncSlot::new`.
+            unsafe {
+                let _ = CloseHandle(self.event);
+            }
+        }
+    }
+}
+
+impl AsyncSlot {
+    fn new(device: &ID3D12Device) -> windows::core::Result<Self> {
+        // SAFETY: creating a closed COMPUTE allocator + command list + fence event.
+        unsafe {
+            let allocator: ID3D12CommandAllocator =
+                device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COMPUTE)?;
+            let list: ID3D12GraphicsCommandList =
+                device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COMPUTE, &allocator, None)?;
+            list.Close()?;
+            let event = CreateEventW(None, false, false, None)?;
+            Ok(Self {
+                allocator,
+                list,
+                fence: None,
+                fence_value: 0,
+                event,
+            })
+        }
+    }
+}
+
+struct AsyncDetileRing {
+    next_idx: AtomicUsize,
+    slots: [Mutex<AsyncSlot>; ASYNC_RING_SLOTS],
+}
+
+impl AsyncDetileRing {
+    fn new(device: &ID3D12Device) -> windows::core::Result<Self> {
+        let slots = [
+            Mutex::new(AsyncSlot::new(device)?),
+            Mutex::new(AsyncSlot::new(device)?),
+            Mutex::new(AsyncSlot::new(device)?),
+            Mutex::new(AsyncSlot::new(device)?),
+        ];
+        Ok(Self {
+            next_idx: AtomicUsize::new(0),
+            slots,
+        })
+    }
+}
+
+fn async_ring(device: &ID3D12Device) -> Option<&'static AsyncDetileRing> {
+    static RING: OnceLock<Option<AsyncDetileRing>> = OnceLock::new();
+    RING.get_or_init(|| match AsyncDetileRing::new(device) {
+        Ok(ring) => {
+            tracing::info!(
+                slots = ASYNC_RING_SLOTS,
+                "gpu_detile: async COMPUTE 4-slot command ring ready"
+            );
+            Some(ring)
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "gpu_detile: async COMPUTE ring init failed; falling back to inline DIRECT");
+            None
+        }
+    })
+    .as_ref()
 }
 
 /// RDNA2 `AddrLib` non-XOR tiled-to-linear mapping exported for `gpu_decomp::main_blocks_detile`.
@@ -853,7 +1046,9 @@ pub(crate) fn take_scratch(
         }
         if let Some(i) = best {
             let e = pool.swap_remove(i);
-            return Some((e.buffer, e.size, e.state));
+            // D3D12 buffers automatically decay back to `COMMON` when their prior
+            // submission finishes (`e.ready_after <= completed_submission`).
+            return Some((e.buffer, e.size, D3D12_RESOURCE_STATE_COMMON));
         }
     }
     alloc_scratch(device, want.max(8 * 1024 * 1024))
@@ -873,23 +1068,17 @@ pub(crate) fn return_scratch(buffer: ID3D12Resource, size: u64, state: D3D12_RES
     }
 }
 
-/// Records all GPU detile compute dispatches for `batches` into `list`, writing into
-/// disjoint `SCRATCH_ALIGN`-aligned slices of `scratch`, then transitions `scratch`
-/// into `D3D12_RESOURCE_STATE_COPY_SOURCE`.
-///
-/// Returns the byte offset inside `scratch` assigned to each batch.
+/// Encodes compute dispatches for `batches` into `list`, returning `(offsets, dispatch_count)`.
 ///
 /// # Safety
 /// `list` must be an open `DIRECT` or `COMPUTE` command list; all batch upload buffers
 /// and `scratch` must remain alive until the submission completes.
-pub(crate) unsafe fn record_dispatches(
-    device: &ID3D12Device,
+unsafe fn record_batch_dispatches(
+    pipe: &Pipeline,
     list: &ID3D12GraphicsCommandList,
     scratch: &ID3D12Resource,
-    scratch_state: D3D12_RESOURCE_STATES,
     batches: &[&Batch],
-) -> Option<Vec<u64>> {
-    let pipe = pipeline(device)?;
+) -> (Vec<u64>, u64) {
     let mut offsets = Vec::with_capacity(batches.len());
     let mut cur = 0u64;
     for b in batches {
@@ -897,18 +1086,8 @@ pub(crate) unsafe fn record_dispatches(
         offsets.push(cur);
         cur += b.dst_total;
     }
+    let mut dispatch_count = 0u64;
     unsafe {
-        if scratch_state != D3D12_RESOURCE_STATE_COMMON && scratch_state != D3D12_RESOURCE_STATE_UNORDERED_ACCESS {
-            let (before_sync, before_access, _) = crate::barriers::state_to_barrier_sync_access_layout(scratch_state);
-            crate::barriers::transition_buffer_enhanced(
-                list,
-                scratch,
-                before_sync,
-                crate::barriers::SYNC_COMPUTE_SHADING,
-                before_access,
-                crate::barriers::ACCESS_UNORDERED_ACCESS,
-            );
-        }
         let scratch_gpu = scratch.GetGPUVirtualAddress();
         // Track which compute PSO is bound (`0` = none, `1` = single-job, `2` = batched)
         // so consecutive batches share PSO + root signature state without redundant binds.
@@ -932,6 +1111,7 @@ pub(crate) unsafe fn record_dispatches(
                 list.SetComputeRootUnorderedAccessView(2, scratch_gpu + slice_base);
                 list.Dispatch(total_groups, 1, 1);
                 fused_jobs += 1;
+                dispatch_count += 1;
                 for job in &batch.jobs {
                     fused_blocks += u64::from(job.params[0]) * u64::from(job.params[1]) * u64::from(job.params[2]);
                 }
@@ -947,6 +1127,7 @@ pub(crate) unsafe fn record_dispatches(
                     list.SetComputeRoot32BitConstants(0, 21, job.params.as_ptr().cast(), 0);
                     list.Dispatch(job.groups[0], job.groups[1], job.groups[2]);
                     fallback_jobs += 1;
+                    dispatch_count += 1;
                 }
             }
         }
@@ -958,6 +1139,121 @@ pub(crate) unsafe fn record_dispatches(
                 fallback_jobs,
             );
         }
+    }
+    (offsets, dispatch_count)
+}
+
+/// Submits all GPU detile compute dispatches for `batches` on the shared dedicated
+/// `D3D12_COMMAND_LIST_TYPE_COMPUTE` queue (reusing `gpu_decomp`'s queue + monotonic
+/// fence with a bounded 4-slot allocator/list ring).
+///
+/// Emits strictly `COMPUTE`-legal barriers (`UNORDERED_ACCESS -> COMMON` via
+/// [`compute_scratch_barrier_plan`]) and returns `(slice_offsets, fence, value)` so
+/// the caller issues `queue_wait(target_queue, &fence, value)` before `CopyTextureRegion`
+/// implicitly promotes `COMMON -> COPY_SOURCE`.
+///
+/// Returns `None` when `LARP_GPU_DETILE_ASYNC_COMPUTE=0` (silent kill-switch) or if
+/// compute queue/ring init or submission fails (increments `gpu_detile_async_fallbacks`,
+/// caller falls back to inline [`record_dispatches`]).
+///
+/// # Safety
+/// All `batch.src_buffer`s and `scratch` must remain alive until the consuming
+/// `DIRECT`/`COPY` submission (gated by the returned fence value) completes.
+pub(crate) unsafe fn submit_async_compute(
+    device: &ID3D12Device,
+    scratch: &ID3D12Resource,
+    _scratch_state: D3D12_RESOURCE_STATES,
+    batches: &[&Batch],
+) -> Option<(Vec<u64>, ID3D12Fence, u64)> {
+    if batches.is_empty() || !async_compute_enabled() {
+        return None;
+    }
+    // Ensure the shared COMPUTE queue exists before allocating/resetting a ring slot.
+    if crate::gpu_decomp::shared_compute_queue(device).is_none() {
+        note_async_fallback();
+        return None;
+    }
+    let pipe = pipeline(device)?;
+    let Some(ring) = async_ring(device) else {
+        note_async_fallback();
+        return None;
+    };
+    let slot_idx = ring.next_idx.fetch_add(1, Relaxed) % ASYNC_RING_SLOTS;
+    let mut slot = ring.slots[slot_idx].lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(prev_fence) = slot.fence.as_ref()
+        && slot.fence_value > 0
+        && crate::gpu_decomp::wait_compute_fence(device, prev_fence, slot.event, slot.fence_value).is_err()
+    {
+        note_async_fallback();
+        return None;
+    }
+    let recorded = unsafe {
+        if slot.allocator.Reset().is_err() || slot.list.Reset(&slot.allocator, Some(&pipe.pso)).is_err() {
+            note_async_fallback();
+            return None;
+        }
+        // `scratch` begins in `COMMON` (decayed at previous queue boundary) and
+        // implicitly promotes to `UNORDERED_ACCESS` on the shader's first UAV write.
+        let (offsets, dispatch_count) = record_batch_dispatches(pipe, &slot.list, scratch, batches);
+        let plan = compute_scratch_barrier_plan();
+        let mut barriers = [const { std::mem::MaybeUninit::<D3D12_RESOURCE_BARRIER>::uninit() }; 1];
+        for (dst, step) in barriers.iter_mut().zip(&plan) {
+            debug_assert!(is_compute_legal_state(step.before));
+            debug_assert!(is_compute_legal_state(step.after));
+            dst.write(crate::host::transition(scratch, step.before, step.after));
+        }
+        let barriers_slice =
+            std::slice::from_raw_parts(barriers.as_ptr().cast::<D3D12_RESOURCE_BARRIER>(), plan.len());
+        slot.list.ResourceBarrier(barriers_slice);
+        if slot.list.Close().is_err() {
+            note_async_fallback();
+            return None;
+        }
+        (offsets, dispatch_count)
+    };
+    let Some((fence, val)) = crate::gpu_decomp::submit_shared_compute_list(device, &slot.list) else {
+        note_async_fallback();
+        return None;
+    };
+    slot.fence = Some(fence.clone());
+    slot.fence_value = val;
+    let b = ASYNC_BATCHES.fetch_add(1, Relaxed) + 1;
+    let d = ASYNC_DISPATCHES.fetch_add(recorded.1, Relaxed) + recorded.1;
+    let fb = ASYNC_FALLBACKS.load(Relaxed);
+    log_async_stats(b, d, fb, false);
+    Some((recorded.0, fence, val))
+}
+
+/// Records all GPU detile compute dispatches for `batches` into `list`, writing into
+/// disjoint `SCRATCH_ALIGN`-aligned slices of `scratch`, then transitions `scratch`
+/// into `D3D12_RESOURCE_STATE_COPY_SOURCE`.
+///
+/// Returns the byte offset inside `scratch` assigned to each batch.
+///
+/// # Safety
+/// `list` must be an open `DIRECT` or `COMPUTE` command list; all batch upload buffers
+/// and `scratch` must remain alive until the submission completes.
+pub(crate) unsafe fn record_dispatches(
+    device: &ID3D12Device,
+    list: &ID3D12GraphicsCommandList,
+    scratch: &ID3D12Resource,
+    scratch_state: D3D12_RESOURCE_STATES,
+    batches: &[&Batch],
+) -> Option<Vec<u64>> {
+    let pipe = pipeline(device)?;
+    let offsets = unsafe {
+        if scratch_state != D3D12_RESOURCE_STATE_COMMON && scratch_state != D3D12_RESOURCE_STATE_UNORDERED_ACCESS {
+            let (before_sync, before_access, _) = crate::barriers::state_to_barrier_sync_access_layout(scratch_state);
+            crate::barriers::transition_buffer_enhanced(
+                list,
+                scratch,
+                before_sync,
+                crate::barriers::SYNC_COMPUTE_SHADING,
+                before_access,
+                crate::barriers::ACCESS_UNORDERED_ACCESS,
+            );
+        }
+        let (offsets, _) = record_batch_dispatches(pipe, list, scratch, batches);
         crate::barriers::transition_buffer_enhanced(
             list,
             scratch,
@@ -966,7 +1262,8 @@ pub(crate) unsafe fn record_dispatches(
             crate::barriers::ACCESS_UNORDERED_ACCESS,
             crate::barriers::ACCESS_COPY_SOURCE,
         );
-    }
+        offsets
+    };
     Some(offsets)
 }
 
@@ -1156,5 +1453,62 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn async_compute_barrier_plan_is_compute_legal_only() {
+        let plan = compute_scratch_barrier_plan();
+        assert_eq!(plan.len(), 1);
+        assert_eq!(plan[0].before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        assert_eq!(plan[0].after, D3D12_RESOURCE_STATE_COMMON);
+        for step in plan {
+            assert!(is_compute_legal_state(step.before), "illegal before state: {:?}", step.before);
+            assert!(is_compute_legal_state(step.after), "illegal after state: {:?}", step.after);
+            assert_eq!(step.before.0 & D3D12_RESOURCE_STATE_COPY_SOURCE.0, 0);
+            assert_eq!(step.after.0 & D3D12_RESOURCE_STATE_COPY_SOURCE.0, 0);
+            assert_eq!(step.before.0 & D3D12_RESOURCE_STATE_COPY_DEST.0, 0);
+            assert_eq!(step.after.0 & D3D12_RESOURCE_STATE_COPY_DEST.0, 0);
+            assert_eq!(step.before.0 & D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0, 0);
+            assert_eq!(step.after.0 & D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0, 0);
+        }
+        assert!(is_compute_legal_state(D3D12_RESOURCE_STATE_COMMON));
+        assert!(is_compute_legal_state(D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+        assert!(is_compute_legal_state(D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE));
+        assert!(!is_compute_legal_state(D3D12_RESOURCE_STATE_COPY_SOURCE));
+        assert!(!is_compute_legal_state(D3D12_RESOURCE_STATE_COPY_DEST));
+        assert!(!is_compute_legal_state(D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE));
+        assert!(!is_compute_legal_state(D3D12_RESOURCE_STATE_RENDER_TARGET));
+        assert!(!is_compute_legal_state(D3D12_RESOURCE_STATE_DEPTH_WRITE));
+        assert!(!is_compute_legal_state(D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER));
+    }
+
+    #[test]
+    fn async_compute_flag_defaults_on_and_honors_kill_switch() {
+        assert!(parse_async_compute_flag(None));
+        assert!(parse_async_compute_flag(Some("")));
+        assert!(parse_async_compute_flag(Some("1")));
+        assert!(parse_async_compute_flag(Some("on")));
+        assert!(parse_async_compute_flag(Some("TRUE")));
+        assert!(!parse_async_compute_flag(Some("0")));
+        assert!(!parse_async_compute_flag(Some("off")));
+        assert!(!parse_async_compute_flag(Some("false")));
+        assert!(!parse_async_compute_flag(Some("NO")));
+    }
+
+    #[test]
+    fn async_compute_fence_monotonicity_and_stats_snapshot() {
+        let mut cur = 0u64;
+        for expected in 1..=5u64 {
+            let next = crate::gpu_decomp::next_fence_value(cur).expect("monotonic increment");
+            assert_eq!(next, expected);
+            assert!(next > cur);
+            cur = next;
+        }
+        assert_eq!(crate::gpu_decomp::next_fence_value(u64::MAX - 1), None);
+        assert_eq!(crate::gpu_decomp::next_fence_value(u64::MAX), None);
+        let snap = async_stats();
+        assert_eq!(snap.gpu_detile_async_batches, ASYNC_BATCHES.load(Relaxed));
+        assert_eq!(snap.gpu_detile_async_dispatches, ASYNC_DISPATCHES.load(Relaxed));
+        assert_eq!(snap.gpu_detile_async_fallbacks, ASYNC_FALLBACKS.load(Relaxed));
     }
 }

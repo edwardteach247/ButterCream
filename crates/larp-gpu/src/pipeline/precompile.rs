@@ -661,6 +661,14 @@ fn merge_marker_shards(scope: &Path) -> Result<(MarkerStore, Merged), String> {
     if let Err(error) = super::manifest::merge_shards(scope) {
         tracing::warn!(%error, scope = %scope.display(), "precompile: could not merge warm-manifest shards");
     }
+    let pack_merged = super::blobs::merge_pack_shards(scope);
+    if pack_merged > 0 {
+        tracing::info!(
+            merged_records = pack_merged,
+            scope = %scope.display(),
+            "precompile: merged PackVault worker shards"
+        );
+    }
     merged.entries = store.entries.len();
     merged.data_bytes = store.data_bytes;
     Ok((store, merged))
@@ -1704,6 +1712,30 @@ mod tests {
         std::fs::write(scope.join(MARKER_FILE), &bytes).unwrap();
         let keys = made_blob_keys(&scope);
         assert_eq!(keys, vec![[0xAA; 16], [0xBB; 16]]);
+        let _ = std::fs::remove_dir_all(&scope);
+    }
+
+    #[test]
+    fn merge_marker_shards_also_merges_packvault_shards() {
+        let scope = base("merge-packvault-shards");
+        std::fs::create_dir_all(&scope).unwrap();
+        let shard_path = scope.join("blobs.pack.shard-99999.bin");
+        let payload = b"worker-pso-blob";
+        let hash16: [u8; 16] = blake3::hash(payload).as_bytes()[..16].try_into().unwrap();
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"VICPSH01");
+        bytes.extend_from_slice(&[0x77u8; 16]);
+        bytes.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(&hash16);
+        bytes.extend_from_slice(payload);
+        while !bytes.len().is_multiple_of(8) {
+            bytes.push(0);
+        }
+        std::fs::write(&shard_path, &bytes).unwrap();
+        let _ = merge(&scope).unwrap();
+        assert!(!shard_path.exists(), "PackVault shard must be merged and removed");
+        assert!(scope.join("blobs.pack").is_file());
+        assert!(scope.join("blobs.pack.idx").is_file());
         let _ = std::fs::remove_dir_all(&scope);
     }
 }
