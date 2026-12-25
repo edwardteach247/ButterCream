@@ -3067,10 +3067,6 @@ pub(crate) fn substitute_eligible_pod_runs_mapped<R, J>(
                     rej[0].fetch_add(1, Ordering::Relaxed);
                     return false;
                 }
-                if r.has_at_close.load(Ordering::Relaxed) {
-                    rej[1].fetch_add(1, Ordering::Relaxed);
-                    return false;
-                }
             }
             if r.has_unrecorded_barriers() {
                 rej[3].fetch_add(1, Ordering::Relaxed);

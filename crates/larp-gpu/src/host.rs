@@ -31182,18 +31182,10 @@ impl HostList {
             self.card_budget_out();
         }
         // The fills held for the close (`crate::fillclose`), on the thread
-        // that closes the list.
+        // that closes the list. `AtClose::run` is pure CPU memcpy into the
+        // list's already-allocated scratch buffer (zero D3D12 command-list
+        // calls), so it must NOT trigger POD fallback/materialization.
         if self.has_at_close.load(Ordering::Relaxed) && self.has_at_close.swap(false, Ordering::Relaxed) {
-            if frame_compiler::enabled() && !frame_compiler::is_list_fallback_fast(self.id()) {
-                if cmd_sink::pod_only_active(self.id()) {
-                    self.materialize_pod_prefix(frame_compiler::PodFallbackReason::Other);
-                } else {
-                    frame_compiler::mark_pod_fallback_reason(
-                        self.id(),
-                        frame_compiler::PodFallbackReason::Other,
-                    );
-                }
-            }
             self.deferred().at_close.run(true);
         }
         // After everything else the list records.
