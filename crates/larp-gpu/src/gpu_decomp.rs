@@ -242,6 +242,9 @@ pub enum DecompError {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DecompStats {
     pub batches_submitted: u64,
+    pub gpu_decomp_async_batches: u64,
+    pub gpu_decomp_blocks: u64,
+    pub gpu_decomp_avg_us: u64,
     pub jobs_submitted: u64,
     pub gpu_completed: u64,
     pub bytes_in: u64,
@@ -252,6 +255,9 @@ pub struct DecompStats {
 }
 
 static BATCHES_SUBMITTED: AtomicU64 = AtomicU64::new(0);
+static ASYNC_BATCHES: AtomicU64 = AtomicU64::new(0);
+static BLOCKS_DECODED: AtomicU64 = AtomicU64::new(0);
+static TOTAL_GPU_US: AtomicU64 = AtomicU64::new(0);
 static JOBS_SUBMITTED: AtomicU64 = AtomicU64::new(0);
 static GPU_COMPLETED: AtomicU64 = AtomicU64::new(0);
 static BYTES_IN: AtomicU64 = AtomicU64::new(0);
@@ -397,8 +403,13 @@ pub mod global_pool {
 
 /// Returns current telemetry counters.
 pub fn stats() -> DecompStats {
+    let batches_submitted = BATCHES_SUBMITTED.load(Ordering::Relaxed);
+    let total_gpu_us = TOTAL_GPU_US.load(Ordering::Relaxed);
     DecompStats {
-        batches_submitted: BATCHES_SUBMITTED.load(Ordering::Relaxed),
+        batches_submitted,
+        gpu_decomp_async_batches: ASYNC_BATCHES.load(Ordering::Relaxed),
+        gpu_decomp_blocks: BLOCKS_DECODED.load(Ordering::Relaxed),
+        gpu_decomp_avg_us: total_gpu_us.checked_div(batches_submitted).unwrap_or(0),
         jobs_submitted: JOBS_SUBMITTED.load(Ordering::Relaxed),
         gpu_completed: GPU_COMPLETED.load(Ordering::Relaxed),
         bytes_in: BYTES_IN.load(Ordering::Relaxed),
@@ -421,21 +432,32 @@ pub fn detile_fused_dispatches() -> u64 {
     DETILE_FUSED_DISPATCHES.load(Ordering::Relaxed)
 }
 
+fn format_stage0_summary(s: DecompStats) -> String {
+    format!(
+        "gpu_decomp: gpu_decomp_batches={} gpu_decomp_async_batches={} gpu_decomp_blocks={} gpu_decomp_fallbacks={} gpu_decomp_avg_us={} gpu_decomp_jobs={} gpu_decomp_bytes={} gpu_decomp_bytes_in={} gpu_decomp_concurrent_peak={} gpu_detile_fused_dispatches={}",
+        s.batches_submitted,
+        s.gpu_decomp_async_batches,
+        s.gpu_decomp_blocks,
+        s.cpu_fallbacks,
+        s.gpu_decomp_avg_us,
+        s.jobs_submitted,
+        s.bytes_out,
+        s.bytes_in,
+        s.concurrent_peak,
+        s.detile_fused_dispatches,
+    )
+}
+
 fn log_stage0_stats() {
-    let jobs = JOBS_SUBMITTED.load(Ordering::Relaxed);
+    let s = stats();
+    let marker = s.jobs_submitted.max(s.batches_submitted);
     let last = LAST_STAGE0_LOG.load(Ordering::Relaxed);
-    if (jobs == 1 || jobs.saturating_sub(last) >= 64)
-        && LAST_STAGE0_LOG.compare_exchange(last, jobs, Ordering::Relaxed, Ordering::Relaxed).is_ok()
+    if (marker == 1 || marker.saturating_sub(last) >= 64)
+        && LAST_STAGE0_LOG
+            .compare_exchange(last, marker, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
     {
-        tracing::info!(
-            "gpu_decomp: gpu_decomp_jobs={} gpu_decomp_bytes={} gpu_decomp_bytes_in={} gpu_decomp_concurrent_peak={} gpu_detile_fused_dispatches={} cpu_fallbacks={}",
-            jobs,
-            BYTES_OUT.load(Ordering::Relaxed),
-            BYTES_IN.load(Ordering::Relaxed),
-            CONCURRENT_PEAK.load(Ordering::Relaxed),
-            DETILE_FUSED_DISPATCHES.load(Ordering::Relaxed),
-            CPU_FALLBACKS.load(Ordering::Relaxed),
-        );
+        tracing::info!("{}", format_stage0_summary(s));
     }
 }
 
@@ -2921,6 +2943,100 @@ fn wait_for_fence_value(
     }
 }
 
+/// Computes the next monotonic fence value, returning `None` if advancing would
+/// collide with D3D12's `u64::MAX` TDR sentinel.
+#[inline]
+pub(crate) fn next_fence_value(current: u64) -> Option<u64> {
+    let next = current.checked_add(1)?;
+    (next < u64::MAX).then_some(next)
+}
+
+/// Shared dedicated `D3D12_COMMAND_LIST_TYPE_COMPUTE` queue + monotonic fence
+/// reused by both `gpu_decomp` and `gpu_detile`'s async compute path.
+pub(crate) struct SharedComputeQueue {
+    queue: ID3D12CommandQueue,
+    fence: ID3D12Fence,
+    submit_fence: Mutex<u64>,
+}
+
+// SAFETY: D3D12 command queue and fence handles are free-threaded; queue submission
+// and monotonic fence progression are serialized by `submit_fence`.
+unsafe impl Send for SharedComputeQueue {}
+unsafe impl Sync for SharedComputeQueue {}
+
+impl SharedComputeQueue {
+    fn new(device: &ID3D12Device) -> Result<Self, DecompError> {
+        let q_desc = D3D12_COMMAND_QUEUE_DESC {
+            Type: D3D12_COMMAND_LIST_TYPE_COMPUTE,
+            Priority: D3D12_COMMAND_QUEUE_PRIORITY_NORMAL.0,
+            Flags: D3D12_COMMAND_QUEUE_FLAG_NONE,
+            NodeMask: 0,
+        };
+        let queue: ID3D12CommandQueue =
+            unsafe { device.CreateCommandQueue(&q_desc) }.map_err(|_| DecompError::DeviceUnavailable)?;
+        let fence: ID3D12Fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }
+            .map_err(|_| DecompError::DeviceUnavailable)?;
+        Ok(Self {
+            queue,
+            fence,
+            submit_fence: Mutex::new(0),
+        })
+    }
+
+    fn submit_command_list(&self, cmd_list: &ID3D12GraphicsCommandList) -> Result<u64, DecompError> {
+        let list: ID3D12CommandList =
+            windows::core::Interface::cast(cmd_list).map_err(|_| DecompError::GpuDispatchFailed)?;
+        let mut next = self.submit_fence.lock().unwrap_or_else(|e| e.into_inner());
+        let target = next_fence_value(*next).ok_or(DecompError::DeviceLost)?;
+        unsafe {
+            self.queue.ExecuteCommandLists(&[Some(list)]);
+            *next = target;
+            self.queue.Signal(&self.fence, target).map_err(|_| DecompError::DeviceLost)?;
+        }
+        Ok(target)
+    }
+}
+
+/// Lazily initializes and returns the process-wide dedicated `COMPUTE` queue + fence.
+/// Does NOT allocate `GpuDecompRuntime` staging buffers or load `bcpack` DXIL when
+/// `LARP_GPU_DECOMP=0`.
+pub(crate) fn shared_compute_queue(device: &ID3D12Device) -> Option<Arc<SharedComputeQueue>> {
+    static SHARED_COMPUTE: OnceLock<Option<Arc<SharedComputeQueue>>> = OnceLock::new();
+    SHARED_COMPUTE
+        .get_or_init(|| match SharedComputeQueue::new(device) {
+            Ok(q) => {
+                tracing::info!("gpu_decomp: shared dedicated COMPUTE queue + fence ready");
+                Some(Arc::new(q))
+            }
+            Err(err) => {
+                tracing::warn!(?err, "gpu_decomp: shared COMPUTE queue init failed");
+                None
+            }
+        })
+        .clone()
+}
+
+/// Executes a closed `D3D12_COMMAND_LIST_TYPE_COMPUTE` command list on the shared
+/// dedicated `COMPUTE` queue and signals its monotonic fence, returning `(fence, value)`.
+pub(crate) fn submit_shared_compute_list(
+    device: &ID3D12Device,
+    cmd_list: &ID3D12GraphicsCommandList,
+) -> Option<(ID3D12Fence, u64)> {
+    let shared = shared_compute_queue(device)?;
+    let target = shared.submit_command_list(cmd_list).ok()?;
+    Some((shared.fence.clone(), target))
+}
+
+/// Waits on a fence signaled by [`SharedComputeQueue`], checking for `u64::MAX` TDR.
+pub(crate) fn wait_compute_fence(
+    device: &ID3D12Device,
+    fence: &ID3D12Fence,
+    event: HANDLE,
+    target: u64,
+) -> Result<(), DecompError> {
+    wait_for_fence_value(device, fence, event, target)
+}
+
 /// Real D3D12 Async Compute decompression runtime with dedicated COMPUTE queue,
 /// triple-buffered (3-slot) independent allocator/staging/pattern/timestamp ring,
 /// batched Enhanced Barriers (`ID3D12GraphicsCommandList7::Barrier`), `bcpack-tables`
@@ -2931,9 +3047,7 @@ fn wait_for_fence_value(
 /// concurrently across all 3 slots.
 pub struct GpuDecompRuntime {
     device: ID3D12Device,
-    queue: ID3D12CommandQueue,
-    fence: ID3D12Fence,
-    submit_fence: Mutex<u64>,
+    shared: Arc<SharedComputeQueue>,
     slot_pool: Arc<SlotPool>,
     pipeline: GpuDecompPipeline,
     block_detile_pipeline: Option<GpuBlockDetilePipeline>,
@@ -2944,17 +3058,19 @@ pub struct GpuDecompRuntime {
 }
 
 // SAFETY: D3D12 device/queue/fence/resource handles are free-threaded; mutable queue
-// submission is serialized by `submit_fence`, and each slot is exclusively leased via
+// submission is serialized by `shared.submit_fence`, and each slot is exclusively leased via
 // `slot_pool` and guarded by its own `Mutex`.
 unsafe impl Send for GpuDecompRuntime {}
 unsafe impl Sync for GpuDecompRuntime {}
 
 impl GpuDecompRuntime {
     /// Creates an Async Compute runtime from embedded precompiled `cs_6_6` DXIL
-    /// (`MAIN_DXIL` and `BLOCK_DETILE_DXIL`) and pre-uploads `bcpack-tables.bin`.
+    /// (`MAIN_DXIL` and `BLOCK_DETILE_DXIL`), reusing the shared dedicated `COMPUTE`
+    /// queue + fence and pre-uploading `bcpack-tables.bin`.
     /// Zero runtime `dxc.exe` dependency on end-user PCs.
     pub fn new_builtin(device: &ID3D12Device) -> Result<Self, DecompError> {
-        let mut rt = Self::new(device, MAIN_DXIL, larp_formats::bcpack::IDENTITY[1])?;
+        let shared = shared_compute_queue(device).ok_or(DecompError::DeviceUnavailable)?;
+        let mut rt = Self::new_with_shared(device, shared, MAIN_DXIL, larp_formats::bcpack::IDENTITY[1])?;
         rt.attach_block_detile_dxil(BLOCK_DETILE_DXIL)?;
         Ok(rt)
     }
@@ -2967,26 +3083,27 @@ impl GpuDecompRuntime {
         Ok(())
     }
 
-    /// Creates a triple-buffered Async Compute runtime from pre-compiled DXIL and
-    /// raw `bcpack-tables.bin`. Requires `ID3D12GraphicsCommandList7` Enhanced Barriers.
+    /// Creates a triple-buffered Async Compute runtime with an isolated queue/fence
+    /// from pre-compiled DXIL and raw `bcpack-tables.bin`. Requires
+    /// `ID3D12GraphicsCommandList7` Enhanced Barriers.
     pub fn new(
         device: &ID3D12Device,
+        dxil_bytes: &[u8],
+        raw_tables: &[u8],
+    ) -> Result<Self, DecompError> {
+        let shared = Arc::new(SharedComputeQueue::new(device)?);
+        Self::new_with_shared(device, shared, dxil_bytes, raw_tables)
+    }
+
+    fn new_with_shared(
+        device: &ID3D12Device,
+        shared: Arc<SharedComputeQueue>,
         dxil_bytes: &[u8],
         raw_tables: &[u8],
     ) -> Result<Self, DecompError> {
         let packed_tables = pack_bcpack_tables(raw_tables)?;
         let pipeline = GpuDecompPipeline::from_dxil(device, dxil_bytes)
             .map_err(|_| DecompError::GpuDispatchFailed)?;
-        let q_desc = D3D12_COMMAND_QUEUE_DESC {
-            Type: D3D12_COMMAND_LIST_TYPE_COMPUTE,
-            Priority: D3D12_COMMAND_QUEUE_PRIORITY_NORMAL.0,
-            Flags: D3D12_COMMAND_QUEUE_FLAG_NONE,
-            NodeMask: 0,
-        };
-        let queue: ID3D12CommandQueue =
-            unsafe { device.CreateCommandQueue(&q_desc) }.map_err(|_| DecompError::DeviceUnavailable)?;
-        let fence: ID3D12Fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }
-            .map_err(|_| DecompError::DeviceUnavailable)?;
 
         let tables_buf = create_buffer(
             device,
@@ -3022,7 +3139,7 @@ impl GpuDecompRuntime {
             zero_status_upload.Unmap(0, None);
         }
 
-        let ts_freq = unsafe { queue.GetTimestampFrequency().unwrap_or(0) };
+        let ts_freq = unsafe { shared.queue.GetTimestampFrequency().unwrap_or(0) };
         let timestamps_enabled = ts_freq > 0;
         let slots = [
             Mutex::new(DecompRingSlot::new(device, &pipeline.pso, timestamps_enabled)?),
@@ -3032,9 +3149,7 @@ impl GpuDecompRuntime {
 
         Ok(Self {
             device: device.clone(),
-            queue,
-            fence,
-            submit_fence: Mutex::new(0),
+            shared,
             slot_pool: SlotPool::new(RING_SLOTS),
             pipeline,
             block_detile_pipeline: None,
@@ -3054,19 +3169,7 @@ impl GpuDecompRuntime {
     /// Executes `cmd_list` and signals the monotonic fence under the short `submit_fence`
     /// mutex, returning immediately so fence waiting and readback run unlocked.
     fn submit_command_list(&self, cmd_list: &ID3D12GraphicsCommandList) -> Result<u64, DecompError> {
-        let list: ID3D12CommandList =
-            windows::core::Interface::cast(cmd_list).map_err(|_| DecompError::GpuDispatchFailed)?;
-        let mut next = self.submit_fence.lock().unwrap_or_else(|e| e.into_inner());
-        let target = next.saturating_add(1);
-        if target == u64::MAX {
-            return Err(DecompError::DeviceLost);
-        }
-        unsafe {
-            self.queue.ExecuteCommandLists(&[Some(list)]);
-            *next = target;
-            self.queue.Signal(&self.fence, target).map_err(|_| DecompError::DeviceLost)?;
-        }
-        Ok(target)
+        self.shared.submit_command_list(cmd_list)
     }
 
     /// Dispatches Stage 2 `main_blocks_detile` (`Dispatch(ceil(num_blocks / 64), 1, 1)`)
@@ -3090,7 +3193,7 @@ impl GpuDecompRuntime {
 
         let _lease = self.acquire_slot();
         let mut slot = self.slots[_lease.slot_index].lock().unwrap_or_else(|e| e.into_inner());
-        wait_for_fence_value(&self.device, &self.fence, slot.fence_event, slot.fence_value)?;
+        wait_for_fence_value(&self.device, &self.shared.fence, slot.fence_event, slot.fence_value)?;
         slot.ensure_capacity_sizes(&self.device, 0, batch.packed_src.len(), dst_len, 0)?;
         slot.ensure_patterns_capacity(&self.device, patterns.len())?;
 
@@ -3183,8 +3286,10 @@ impl GpuDecompRuntime {
 
             let target = self.submit_command_list(&slot.cmd_list)?;
             slot.fence_value = target;
+            BATCHES_SUBMITTED.fetch_add(1, Ordering::Relaxed);
+            ASYNC_BATCHES.fetch_add(1, Ordering::Relaxed);
             // Unlocked w.r.t. `submit_fence` and the other 2 slots while waiting + reading back.
-            wait_for_fence_value(&self.device, &self.fence, slot.fence_event, target)?;
+            wait_for_fence_value(&self.device, &self.shared.fence, slot.fence_event, target)?;
 
             let status_range = D3D12_RANGE { Begin: 0, End: 8 };
             let mut st_ptr = std::ptr::null_mut();
@@ -3222,6 +3327,10 @@ impl GpuDecompRuntime {
             } else {
                 None
             };
+            BLOCKS_DECODED.fetch_add(u64::from(params.num_blocks), Ordering::Relaxed);
+            if let Some(us) = gpu_us {
+                TOTAL_GPU_US.fetch_add(us, Ordering::Relaxed);
+            }
             Ok((dst_len, gpu_us))
         }
     }
@@ -3233,7 +3342,7 @@ impl GpuDecompRuntime {
         let slot_index = lease.slot_index;
         let mut slot = self.slots[slot_index].lock().unwrap_or_else(|e| e.into_inner());
         // Reclaim only this ring slot's prior GPU submission (allows 2 other slots in flight).
-        wait_for_fence_value(&self.device, &self.fence, slot.fence_event, slot.fence_value)?;
+        wait_for_fence_value(&self.device, &self.shared.fence, slot.fence_event, slot.fence_value)?;
         slot.ensure_capacity_sizes(
             &self.device,
             batch.jobs.len(),
@@ -3325,6 +3434,8 @@ impl GpuDecompRuntime {
 
             let target = self.submit_command_list(&slot.cmd_list)?;
             slot.fence_value = target;
+            BATCHES_SUBMITTED.fetch_add(1, Ordering::Relaxed);
+            ASYNC_BATCHES.fetch_add(1, Ordering::Relaxed);
 
             Ok(InFlightBatch {
                 slot_index,
@@ -3343,7 +3454,7 @@ impl GpuDecompRuntime {
         inflight: InFlightBatch,
     ) -> Result<Vec<(u32, Vec<u8>)>, DecompError> {
         let slot = self.slots[inflight.slot_index].lock().unwrap_or_else(|e| e.into_inner());
-        wait_for_fence_value(&self.device, &self.fence, slot.fence_event, inflight.fence_value)?;
+        wait_for_fence_value(&self.device, &self.shared.fence, slot.fence_event, inflight.fence_value)?;
         unsafe {
             let mut out = Vec::with_capacity(inflight.jobs.len());
             let status_bytes = inflight.jobs.len() * 4;
@@ -4373,5 +4484,35 @@ mod tests {
                 "Stage 2 1MiB BC7 GPU kernel took {gms:.4} ms (target < 0.20 ms/MiB!)"
             );
         }
+    }
+
+    #[test]
+    fn stage0_summary_and_ring_counters_format_expected_keys() {
+        let sample = DecompStats {
+            batches_submitted: 4,
+            gpu_decomp_async_batches: 4,
+            gpu_decomp_blocks: 256,
+            gpu_decomp_avg_us: 120,
+            jobs_submitted: 6,
+            gpu_completed: 5,
+            bytes_in: 1024,
+            bytes_out: 4096,
+            cpu_fallbacks: 1,
+            concurrent_peak: 3,
+            detile_fused_dispatches: 2,
+        };
+        let line = format_stage0_summary(sample);
+        for key in [
+            "gpu_decomp_batches=4",
+            "gpu_decomp_async_batches=4",
+            "gpu_decomp_blocks=256",
+            "gpu_decomp_fallbacks=1",
+            "gpu_decomp_avg_us=120",
+        ] {
+            assert!(line.contains(key), "missing {key} in {line}");
+        }
+        assert_eq!(next_fence_value(0), Some(1));
+        assert_eq!(next_fence_value(u64::MAX - 1), None);
+        assert_eq!(next_fence_value(u64::MAX), None);
     }
 }

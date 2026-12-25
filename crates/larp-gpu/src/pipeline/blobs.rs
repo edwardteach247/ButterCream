@@ -1615,11 +1615,15 @@ struct PackVault {
     pack_hits: AtomicU64,
     pack_appends: AtomicU64,
     pack_migrated: AtomicU64,
+    packvault_lookups: AtomicU64,
+    packvault_loose_fallbacks: AtomicU64,
     packfile_shard_writes: AtomicU64,
     packfile_shard_merged: AtomicU64,
     packfile_corrupt_preserved: AtomicU64,
     packfile_index_hits: AtomicU64,
 }
+
+static PACKVAULT_SHARDS_MERGED_GLOBAL: AtomicU64 = AtomicU64::new(0);
 
 /// Acquires an exclusive non-blocking OS lock on the sidecar `blobs.pack.lock`
 /// file (`57-larp-more-better af6892c`, W11C+-2). Locking a sidecar rather than
@@ -1669,6 +1673,10 @@ fn blobs_pack_enabled() -> bool {
 
 impl PackVault {
     fn open(dir: &Path) -> Arc<Self> {
+        Self::open_inner(dir, true)
+    }
+
+    fn open_inner(dir: &Path, map_view: bool) -> Arc<Self> {
         let pack_path = dir.join(PACK_FILE);
         let idx_path = dir.join(PACK_IDX_FILE);
         let lock_path = dir.join(PACK_LOCK_FILE);
@@ -1758,6 +1766,7 @@ impl PackVault {
             );
             if merged > 0 {
                 shard_merged = merged;
+                PACKVAULT_SHARDS_MERGED_GLOBAL.fetch_add(merged, Relaxed);
                 dirty = true;
                 tracing::info!(
                     merged_records = merged,
@@ -1767,7 +1776,8 @@ impl PackVault {
             }
         }
 
-        let mapped = if valid_len > PACK_MAGIC.len() as u64
+        let mapped = if map_view
+            && valid_len > PACK_MAGIC.len() as u64
             && let Ok(map_len) = usize::try_from(valid_len)
         {
             PackMapping::open(&pack_path, map_len).ok().map(Arc::new)
@@ -1810,6 +1820,8 @@ impl PackVault {
             pack_hits: AtomicU64::new(0),
             pack_appends: AtomicU64::new(0),
             pack_migrated: AtomicU64::new(0),
+            packvault_lookups: AtomicU64::new(0),
+            packvault_loose_fallbacks: AtomicU64::new(0),
             packfile_shard_writes: AtomicU64::new(0),
             packfile_shard_merged: AtomicU64::new(shard_merged),
             packfile_corrupt_preserved: AtomicU64::new(corrupt_preserved),
@@ -2210,9 +2222,13 @@ impl PackVault {
     }
 
     fn read_bounded(&self, key: &[u8; 16], max_payload: usize) -> Option<BlobData> {
-        let entry = self.index.get(key)?;
+        let Some(entry) = self.index.get(key) else {
+            self.packvault_lookups.fetch_add(1, Relaxed);
+            return None;
+        };
         let len = usize::try_from(entry.len).ok()?;
         if len == 0 || len > max_payload {
+            self.packvault_lookups.fetch_add(1, Relaxed);
             return None;
         }
         match self.read(key) {
@@ -2286,6 +2302,7 @@ impl PackVault {
     }
 
     fn read(&self, key: &[u8; 16]) -> Found {
+        self.packvault_lookups.fetch_add(1, Relaxed);
         let Some(entry) = self.index.get(key) else {
             if self.shard_count.load(Relaxed) > 0 {
                 return self.read_from_shard(key);
@@ -4272,6 +4289,9 @@ fn read_for_hydration(store: &Store, name: &str, max_payload: usize) -> Option<B
     {
         return None;
     }
+    if let Some(pack) = &store.pack {
+        pack.packvault_loose_fallbacks.fetch_add(1, Relaxed);
+    }
     Some(BlobData::File(bytes))
 }
 
@@ -4312,14 +4332,18 @@ fn read(store: &Store, name: &str) -> Found {
                 // Transparently compact accessed loose blobs into `blobs.pack`
                 // on the background writer thread so subsequent runs read via
                 // zero-copy mmap with zero NTFS opens or cache invalidation.
-                if let Some(pack) = &store.pack
-                    && !pack.is_read_only()
-                    && let Some(key) = parse_blob_key(name)
-                    && pack.mark_migrating(key)
-                {
-                    let copy: Arc<[u8]> = Arc::from(&bytes[HEADER..]);
-                    if !send(Job::PackMigrate { pack: Arc::clone(pack), key, blob: copy }) {
-                        pack.unmark_migrating(&key);
+                if let Some(pack) = &store.pack {
+                    pack.packvault_loose_fallbacks.fetch_add(1, Relaxed);
+                    if !pack.is_read_only()
+                        && let Some(key) = parse_blob_key(name)
+                        && pack.mark_migrating(key)
+                    {
+                        let copy: Arc<[u8]> = Arc::from(&bytes[HEADER..]);
+                        if !send(Job::PackMigrate { pack: Arc::clone(pack), key, blob: copy }) {
+                            pack.unmark_migrating(&key);
+                        }
+                    } else {
+                        crate::cacheprune::touch_if_stale(&path);
                     }
                 } else {
                     crate::cacheprune::touch_if_stale(&path);
@@ -5237,11 +5261,24 @@ fn send(job: Job) -> bool {
 }
 
 /// Appends a compiled blob into `blobs.pack` (single append syscall instead of
-/// NTFS create+write+rename per PSO), updating `disk_index` on success.
+/// NTFS create+write+rename per PSO), retrying through a lock-free
+/// `.shard-<pid>.bin` file on transient `blobs.pack` errors before ever falling
+/// back to a loose file.
 fn write_packed(pack: &PackVault, dir: &Path, key: [u8; 16], name: &str, blob: &[u8], replace: bool) {
     let _zone = larp_tracy::zone!("pipeline blob: write packed");
     let began = Instant::now();
-    match pack.append(key, blob, replace) {
+    let result = match pack.append(key, blob, replace) {
+        Ok(written) => Ok(written),
+        Err(e) if !pack.is_read_only() => match pack.append_shard(key, blob, replace) {
+            Ok(written) => {
+                tracing::warn!(error = %e, path = %pack.pack_path.display(), "pipeline blobs: packed append failed; routed to .shard-<pid>.bin");
+                Ok(written)
+            }
+            Err(_) => Err(e),
+        },
+        Err(e) => Err(e),
+    };
+    match result {
         Ok(true) => {
             COUNTS.write.add(began.elapsed());
             COUNTS.written.fetch_add(1, Relaxed);
@@ -5261,12 +5298,34 @@ fn write_packed(pack: &PackVault, dir: &Path, key: [u8; 16], name: &str, blob: &
         Ok(false) => {}
         Err(e) => {
             COUNTS.write.add(began.elapsed());
+            pack.packvault_loose_fallbacks.fetch_add(1, Relaxed);
             if COUNTS.write_failed.fetch_add(1, Relaxed) == 0 {
-                tracing::warn!(error = %e, path = %pack.pack_path.display(), "pipeline blobs: packed append failed; falling back to loose file");
+                tracing::warn!(error = %e, path = %pack.pack_path.display(), "pipeline blobs: packed append + shard failed; falling back to loose file");
             }
             write(dir, name, blob, replace);
         }
     }
+}
+
+/// Merges any finished `blobs.pack.shard-*.bin` files inside `dir` into
+/// `blobs.pack` + `blobs.pack.idx` without creating a read-only memory mapping.
+/// Returns the number of merged records (0 if no shards exist or the pack lock is held).
+pub(super) fn merge_pack_shards(dir: &Path) -> u64 {
+    let has_shards = std::fs::read_dir(dir).is_ok_and(|rd| {
+        rd.flatten().any(|e| {
+            e.file_name().into_string().is_ok_and(|name| {
+                name.starts_with(PACK_SHARD_PREFIX) && name.ends_with(PACK_SHARD_SUFFIX)
+            })
+        })
+    });
+    if !has_shards {
+        return 0;
+    }
+    let vault = PackVault::open_inner(dir, false);
+    if vault.is_read_only() {
+        return 0;
+    }
+    vault.packfile_shard_merged.load(Relaxed)
 }
 
 /// How [`place`] put a written blob in place (`26-mandy 1520c8932`).
@@ -5526,8 +5585,40 @@ pub(crate) fn end() {
     if let Some(pack) = store().and_then(|s| s.pack.as_ref()) {
         pack.flush_index();
     }
+    log_packvault_summary();
     log_translator_stage0_totals();
     say("the end");
+}
+
+fn packvault_counters() -> (u64, u64, u64, u64) {
+    let merged = PACKVAULT_SHARDS_MERGED_GLOBAL.load(Relaxed);
+    match store().and_then(|s| s.pack.as_ref()) {
+        Some(p) => (
+            p.packvault_lookups.load(Relaxed),
+            p.pack_hits.load(Relaxed),
+            p.packvault_loose_fallbacks.load(Relaxed),
+            merged,
+        ),
+        None => (0, 0, 0, merged),
+    }
+}
+
+fn log_packvault_summary() {
+    let (packvault_lookups, packvault_hits, packvault_loose_fallbacks, packvault_shards_merged) =
+        packvault_counters();
+    if packvault_lookups > 0
+        || packvault_hits > 0
+        || packvault_loose_fallbacks > 0
+        || packvault_shards_merged > 0
+    {
+        tracing::info!(
+            "packvault: packvault_lookups={} packvault_hits={} packvault_loose_fallbacks={} packvault_shards_merged={}",
+            packvault_lookups,
+            packvault_hits,
+            packvault_loose_fallbacks,
+            packvault_shards_merged
+        );
+    }
 }
 
 fn log_translator_stage0_totals() {
@@ -5586,6 +5677,7 @@ pub(super) fn finish_offline_writes() -> Result<(), &'static str> {
     if let Some(pack) = store().and_then(|s| s.pack.as_ref()) {
         pack.flush_index();
     }
+    log_packvault_summary();
     crate::shader_cache::flush();
     {
         let (rust_finalized, dxc_fallback, double_write_saved) = larp_shader::emit::dxc_finalize_stats();
@@ -5683,6 +5775,8 @@ fn say(at: &str) {
                 v.lib_sealed.load(Relaxed),
             )
         });
+    let (packvault_lookups, packvault_hits, packvault_loose_fallbacks, packvault_shards_merged) =
+        packvault_counters();
     let warming_root_sig_skipped = WARMING_ROOT_SIG_SKIPPED.load(Relaxed);
     tracing::debug!(
         at,
@@ -5696,6 +5790,10 @@ fn say(at: &str) {
         pack_hits,
         pack_appends,
         pack_migrated,
+        packvault_lookups,
+        packvault_hits,
+        packvault_loose_fallbacks,
+        packvault_shards_merged,
         packfile_shard_writes,
         packfile_shard_merged,
         packfile_corrupt_preserved,
@@ -7633,5 +7731,89 @@ mod w11_blobs_tests {
         assert!(premapped > 0, "expected shards_premapped > 0 on empty-manifest fallback");
         assert_eq!(premapped, 2);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn packvault_counters_track_lookups_hits_loose_fallbacks_and_shard_merges() {
+        let root = temp_dir("packvault-telemetry");
+        let store = Store::new_with_options(&root, Scope::Wine { pix: false, vkd3d: None }, true, false);
+        let entries = store.entries.as_ref().unwrap().clone();
+        let pack = store.pack.as_ref().unwrap();
+
+        let k_pack = "11111111111111111111111111111111";
+        let k_loose = "22222222222222222222222222222222";
+        let k_miss = "33333333333333333333333333333333";
+        let k_hyd = "44444444444444444444444444444444";
+
+        // 1. Packed blob hit increments both lookups and hits, zero loose fallbacks.
+        let kp = parse_blob_key(k_pack).unwrap();
+        assert!(pack.append(kp, b"packed-blob-data", false).unwrap());
+        pack.flush_index();
+        match read(&store, k_pack) {
+            Found::Blob(b) => assert_eq!(b.as_slice(), b"packed-blob-data"),
+            _ => panic!("expected packed blob hit"),
+        }
+        assert_eq!(pack.packvault_lookups.load(Relaxed), 1);
+        assert_eq!(pack.pack_hits.load(Relaxed), 1);
+        assert_eq!(pack.packvault_loose_fallbacks.load(Relaxed), 0);
+
+        // 2. Cold missing blob increments lookups, NOT hits or loose fallbacks.
+        assert!(matches!(read(&store, k_miss), Found::Absent));
+        assert_eq!(pack.packvault_lookups.load(Relaxed), 2);
+        assert_eq!(pack.pack_hits.load(Relaxed), 1);
+        assert_eq!(pack.packvault_loose_fallbacks.load(Relaxed), 0);
+
+        // 3. Loose file read fallback increments lookups and loose fallbacks.
+        write(&entries, k_loose, b"loose-fallback-data", false);
+        match read(&store, k_loose) {
+            Found::Blob(b) => assert_eq!(b.as_slice(), b"loose-fallback-data"),
+            _ => panic!("expected loose fallback hit"),
+        }
+        assert_eq!(pack.packvault_lookups.load(Relaxed), 3);
+        assert_eq!(pack.pack_hits.load(Relaxed), 1);
+        assert_eq!(pack.packvault_loose_fallbacks.load(Relaxed), 1);
+
+        // 4. Streaming hydration loose fallback increments lookups and loose fallbacks.
+        write(&entries, k_hyd, b"hydrated-loose-data", false);
+        assert!(read_for_hydration(&store, k_hyd, 1024).is_some());
+        assert_eq!(pack.packvault_lookups.load(Relaxed), 4);
+        assert_eq!(pack.packvault_loose_fallbacks.load(Relaxed), 2);
+
+        // 5. write_packed routes into PackVault (zero loose file created for normal key).
+        let k_wp = "55555555555555555555555555555555";
+        let kwp = parse_blob_key(k_wp).unwrap();
+        write_packed(pack, &entries, kwp, k_wp, b"written-packed", false);
+        assert!(pack.contains(&kwp));
+        assert!(!path_of(&entries, k_wp).exists());
+
+        // 6. merge_pack_shards consolidates worker shards without mmap once owner drops.
+        // Use a dedicated directory so Step 3's async `Job::PackMigrate` Arc clone
+        // cannot hold `blobs.pack.lock` across `drop(store)`.
+        drop(store);
+        let shard_dir = temp_dir("packvault-merge-shards");
+        let owner = PackVault::open(&shard_dir);
+        let seed = [0x65u8; 16];
+        assert!(owner.append(seed, b"owner-seed", false).unwrap());
+        owner.flush_index();
+        let contended = PackVault::open(&shard_dir);
+        assert!(contended.is_read_only());
+        let ks = [0x66u8; 16];
+        assert!(contended.append(ks, b"precompile-worker-shard", false).unwrap());
+        drop(contended);
+        drop(owner);
+
+        let before_global = PACKVAULT_SHARDS_MERGED_GLOBAL.load(Relaxed);
+        let merged = merge_pack_shards(&shard_dir);
+        assert_eq!(merged, 1);
+        assert!(PACKVAULT_SHARDS_MERGED_GLOBAL.load(Relaxed) >= before_global + 1);
+        assert_eq!(merge_pack_shards(&shard_dir), 0, "second merge finds no leftover shards");
+
+        let reopened = PackVault::open(&shard_dir);
+        assert!(reopened.contains(&seed));
+        assert!(reopened.contains(&ks));
+        assert_eq!(reopened.packfile_index_hits.load(Relaxed), 1);
+        drop(reopened);
+        let _ = std::fs::remove_dir_all(&shard_dir);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
