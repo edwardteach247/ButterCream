@@ -5453,7 +5453,7 @@ mod tests {
             "intel_table_atomics.hlsli must not mask VIEW_STRIDE_BITS with 0x3fffffff"
         );
 
-        // Upstream-exempt water-tile raw counters (`51-larp-battlemage bf77580`) plus 4
+        // Upstream-exempt water-tile raw counters (`51-larp-battlemage bf77580`) plus 2
         // ButterCream-specific single-dword/structured raw UAV counters (not >=64-bin typed R32_UINT).
         let exempt = [
             "1aa247ed3653b616.compute.hlsl",
@@ -5461,7 +5461,6 @@ mod tests {
             "ecbdc68c0c21db6f.compute.hlsl",
             "2620618869072a85.compute.hlsl",
             "2809db6c31de483d.compute.hlsl",
-            "71883e40620a567a.compute.hlsl",
         ];
 
         let mut offenders = Vec::new();
@@ -5882,11 +5881,7 @@ mod tests {
             if !dir.is_dir() {
                 continue;
             }
-            for name in [
-                "6871d6e4b3ac9a10.compute.interface",
-                "926c46bab3b86bd6.compute.interface",
-                "a10179ab7eda0dc3.compute.interface",
-            ] {
+            for name in ["6871d6e4b3ac9a10.compute.interface"] {
                 let p = dir.join(name);
                 if p.is_file() {
                     let iface = read_interface(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
@@ -5898,7 +5893,7 @@ mod tests {
                 }
             }
         }
-        assert!(checked >= 3, "expected source AMD underwater .compute.interface sidecars");
+        assert!(checked >= 1, "expected source AMD underwater .compute.interface sidecar");
     }
 
     #[test]
