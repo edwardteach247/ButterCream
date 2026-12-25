@@ -269,6 +269,60 @@ static LAST_STAGE0_LOG: AtomicU64 = AtomicU64::new(0);
 
 static ATTACHED_DEVICE: OnceLock<ID3D12Device> = OnceLock::new();
 static RUNTIME: OnceLock<Option<GpuDecompRuntime>> = OnceLock::new();
+static RUNTIME_STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static INIT_SKIPPED: AtomicU64 = AtomicU64::new(0);
+
+struct SendDevice(ID3D12Device);
+// SAFETY: D3D12 ID3D12Device methods used during pipeline/resource creation are free-threaded.
+unsafe impl Send for SendDevice {}
+
+fn start_runtime_init(device: &ID3D12Device) {
+    if RUNTIME.get().is_some() || RUNTIME_STARTED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let dev = SendDevice(device.clone());
+    let spawned = std::thread::Builder::new()
+        .name("larp-gpu-decomp-init".into())
+        .spawn(move || {
+            let t0 = std::time::Instant::now();
+            let dev = dev;
+            let built = match GpuDecompRuntime::new_builtin(&dev.0) {
+                Ok(rt) => {
+                    tracing::info!(
+                        slots = RING_SLOTS,
+                        main_dxil_bytes = MAIN_DXIL.len(),
+                        block_detile_dxil_bytes = BLOCK_DETILE_DXIL.len(),
+                        init_ms = t0.elapsed().as_millis() as u64,
+                        init_skipped = INIT_SKIPPED.load(Ordering::Relaxed),
+                        "gpu_decomp: D3D12 Async Compute 3-slot queue + embedded cs_6_6 DXIL PSOs ready (async)"
+                    );
+                    Some(rt)
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        ?err,
+                        init_ms = t0.elapsed().as_millis() as u64,
+                        "gpu_decomp: Async Compute init failed; staying on CPU bcpack"
+                    );
+                    None
+                }
+            };
+            let _ = RUNTIME.set(built);
+        });
+    if spawned.is_err() {
+        tracing::warn!("gpu_decomp: failed to spawn async init thread; staying on CPU bcpack");
+        let _ = RUNTIME.set(None);
+    }
+}
+
+fn runtime_ready_or_start(device: &ID3D12Device) -> Option<&'static GpuDecompRuntime> {
+    if let Some(opt) = RUNTIME.get() {
+        return opt.as_ref();
+    }
+    start_runtime_init(device);
+    INIT_SKIPPED.fetch_add(1, Ordering::Relaxed);
+    None
+}
 
 fn parse_enabled(raw: Option<&str>) -> bool {
     raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
@@ -295,6 +349,9 @@ pub fn enabled() -> bool {
 /// to a dedicated `D3D12_COMMAND_LIST_TYPE_COMPUTE` queue when `LARP_GPU_DECOMP=1`.
 pub fn attach_device(device: &ID3D12Device) {
     let _ = ATTACHED_DEVICE.set(device.clone());
+    if enabled() {
+        start_runtime_init(device);
+    }
 }
 
 /// Process-wide dispatch hooks connecting `larp-gpu` and `larp-hle` onto the
@@ -566,6 +623,10 @@ pub fn try_decode_xbox_bcpack_with_layout(
         CPU_FALLBACKS.fetch_add(1, Ordering::Relaxed);
         return Ok(None);
     };
+    if runtime_ready_or_start(device).is_none() {
+        CPU_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+        return Ok(None);
+    }
     let (block_count, params, pat_bytes) = resolve_block_detile_params(bc, tile, dst.len())?;
     let stage1 = stage1_decode_bcpack_tokens(bc, src, block_count, builtin_cpu_tables()?)?;
     match try_decode_bcpack_blocks_detile(device, &stage1, &params, &pat_bytes, dst) {
@@ -595,22 +656,7 @@ pub fn try_decode_bcpack_blocks_detile(
     patterns: &[u8],
     dst: &mut [u8],
 ) -> Result<Option<usize>, DecompError> {
-    let runtime_opt = RUNTIME.get_or_init(|| match GpuDecompRuntime::new_builtin(device) {
-        Ok(rt) => {
-            tracing::info!(
-                slots = RING_SLOTS,
-                main_dxil_bytes = MAIN_DXIL.len(),
-                block_detile_dxil_bytes = BLOCK_DETILE_DXIL.len(),
-                "gpu_decomp: D3D12 Async Compute 3-slot queue + embedded cs_6_6 DXIL PSOs ready"
-            );
-            Some(rt)
-        }
-        Err(err) => {
-            tracing::warn!(?err, "gpu_decomp: Async Compute init failed; staying on CPU bcpack");
-            None
-        }
-    });
-    let Some(rt) = runtime_opt.as_ref() else {
+    let Some(rt) = runtime_ready_or_start(device) else {
         return Ok(None);
     };
     let (written, gpu_us) = rt.submit_and_read_blocks_detile(batch, params, patterns, dst)?;
