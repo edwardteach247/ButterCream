@@ -108,7 +108,6 @@ pub(crate) fn should_dispatch_for_submit(
 /// a dirty descriptor batch (all legacy/unhooked command paths), and `false` when
 /// the command already bypassed descriptor tables via direct native `grcContext::Flush`
 /// persistent 1:1 SM 6.6 bindless slots (avoiding double-patching).
-#[cfg_attr(not(test), allow(dead_code))]
 #[inline(always)]
 pub(crate) fn should_route_legacy_patch(
     from_native_grc_flush: bool,
@@ -122,7 +121,6 @@ pub(crate) fn should_route_legacy_patch(
 }
 
 /// Returns whether the legacy/unhooked `patcher_v2` async `COMPUTE` path is armed.
-#[cfg_attr(not(test), allow(dead_code))]
 #[inline(always)]
 pub(crate) fn patcher_v2_legacy_path_ready() -> bool {
     super::gpu_desc_patcher_enabled() && super::gpu_desc_patcher_v2_enabled()
@@ -2486,14 +2484,26 @@ fn peek_pending_dirty_state() -> (usize, bool) {
         if !should_gpu_patch_heap(ind.skip_cpu_mirror(), sync_meta) {
             return;
         }
-        if ind.needs_full_sync() {
+        let cur_epoch = heap.dirty_ring().epoch();
+        let prev_epoch = heap.patch_encoder().last_epoch();
+        let delta = if heap.dirty_ring().is_heap_unchanged(prev_epoch) {
+            0usize
+        } else {
+            cur_epoch.wrapping_sub(prev_epoch) as usize
+        };
+        let needs_sync = ind.needs_full_sync();
+        if !should_route_legacy_patch(
+            crate::grc_flush::native_bypass_active(),
+            delta,
+            needs_sync,
+        ) {
+            return;
+        }
+        if needs_sync {
             has_full_sync = true;
             return;
         }
-        let cur_epoch = heap.dirty_ring().epoch();
-        let prev_epoch = heap.patch_encoder().last_epoch();
-        let delta = cur_epoch.saturating_sub(prev_epoch);
-        dirty_est = dirty_est.saturating_add(delta as usize);
+        dirty_est = dirty_est.saturating_add(delta);
     });
     (dirty_est, has_full_sync)
 }
@@ -2540,8 +2550,22 @@ fn collect_pending_heaps(
         if !should_gpu_patch_heap(skip_cpu, sync_meta) {
             return;
         }
-        let force_full_sync = ind.take_full_sync();
         let dirty = heap.dirty_ring();
+        let prev_epoch = heap.patch_encoder().last_epoch();
+        let delta = if dirty.is_heap_unchanged(prev_epoch) {
+            0usize
+        } else {
+            dirty.epoch().wrapping_sub(prev_epoch) as usize
+        };
+        let needs_sync = ind.needs_full_sync();
+        if !should_route_legacy_patch(
+            crate::grc_flush::native_bypass_active(),
+            delta,
+            needs_sync,
+        ) {
+            return;
+        }
+        let force_full_sync = ind.take_full_sync();
         let mut enc = heap.patch_encoder();
         if force_full_sync {
             let cur_epoch = dirty.epoch();
@@ -2734,10 +2758,7 @@ pub(crate) fn dispatch_async_compute_pending_if_needed(
     compute_queue: Option<&ID3D12CommandQueue>,
     is_frame_boundary: bool,
 ) -> Option<(ID3D12Fence, u64)> {
-    if !super::gpu_desc_patcher_enabled()
-        || !super::gpu_desc_patcher_v2_enabled()
-        || crate::host::lost()
-    {
+    if !patcher_v2_legacy_path_ready() || crate::host::lost() {
         return None;
     }
     let _zone = larp_tracy::zone!("desc_patcher_v2: dispatch_async_compute_pending");

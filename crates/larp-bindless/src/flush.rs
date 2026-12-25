@@ -8,6 +8,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use larp_ir_cmd::{IndexBufferViewIr, IrCmd, IrStream, RectIr, VertexBufferViewIr, ViewportIr};
 
+use crate::slots::{
+    DEFAULT_NULL_RT_FALLBACK_SLOTS, NULL_RT_STRUCTURE_SLOTS, clamp_null_srv_dimension,
+};
+
 /// Size of a single RAGE SRV/UAV/CBV descriptor in bytes.
 pub const DESCRIPTOR_BYTES: usize = 32;
 /// Size of a draw pipeline lookup key in bytes.
@@ -191,6 +195,36 @@ pub struct FillGroupLayout {
     pub resolve_fn: Option<SlotResolveFn>,
 }
 
+/// Computes the null descriptor slot index for a packed table entry word.
+#[inline(always)]
+pub const fn null_descriptor_shape_index(
+    word: u32,
+    shape_flag: u32,
+    shape_shift: u32,
+    shape_mask: u32,
+    nulls_len: usize,
+) -> usize {
+    if nulls_len <= 1 {
+        return 0;
+    }
+    if (word & shape_flag) != 0 {
+        nulls_len - 1
+    } else {
+        let idx = ((word >> shape_shift) & shape_mask) as usize;
+        if idx >= nulls_len { nulls_len - 1 } else { idx }
+    }
+}
+
+/// Maps a zero-address placed SRV (`views.rs:1091-1095`) onto one of the 5
+/// dedicated null RT structure fallback indices and clamps `raw_dim_word` to `2..=10`.
+#[inline(always)]
+pub const fn null_srv_for_zero_addr(slot: u32, raw_dim_word: u32) -> (usize, u32) {
+    (
+        (slot as usize) % NULL_RT_STRUCTURE_SLOTS,
+        clamp_null_srv_dimension(raw_dim_word),
+    )
+}
+
 // SAFETY: `null_ptrs` and `resolve_fn` are immutable image pointers valid for the table lifetime.
 unsafe impl Send for FillGroupLayout {}
 unsafe impl Sync for FillGroupLayout {}
@@ -223,9 +257,29 @@ pub struct TableFillLayout {
     pub position_shift: u32,
     pub position_mask: u32,
     pub groups: [FillGroupLayout; 3],
+    /// 5 dedicated persistent empty-AS / null RT structure fallback slot indices (`views.rs`).
+    pub rt_fallback_slots: [u32; NULL_RT_STRUCTURE_SLOTS],
+    /// Optional pointers to the 5 empty-AS / null RT structure 32-byte descriptors.
+    pub rt_null_ptrs: [*const u8; NULL_RT_STRUCTURE_SLOTS],
 }
 
+// SAFETY: `rt_null_ptrs` holds immutable descriptor pointers valid for the table lifetime.
+unsafe impl Send for TableFillLayout {}
+unsafe impl Sync for TableFillLayout {}
+
 impl TableFillLayout {
+    /// Attaches 5 dedicated empty-AS / null RT structure fallback slot indices
+    /// and descriptor pointers for `addr == 0` / unbuilt RT views.
+    pub const fn with_null_rt_fallbacks(
+        mut self,
+        rt_fallback_slots: [u32; NULL_RT_STRUCTURE_SLOTS],
+        rt_null_ptrs: [*const u8; NULL_RT_STRUCTURE_SLOTS],
+    ) -> Self {
+        self.rt_fallback_slots = rt_fallback_slots;
+        self.rt_null_ptrs = rt_null_ptrs;
+        self
+    }
+
     /// Verified retail `1.0.2.1` graphics `table_fill` offsets (zero raw RVAs;
     /// caller attaches `null_ptrs` / `resolve_fn` from the mapped module).
     pub const fn retail_1_0_2_1_gfx(
@@ -274,6 +328,8 @@ impl TableFillLayout {
                     resolve_fn: None,
                 },
             ],
+            rt_fallback_slots: DEFAULT_NULL_RT_FALLBACK_SLOTS,
+            rt_null_ptrs: [std::ptr::null(); NULL_RT_STRUCTURE_SLOTS],
         }
     }
 }
@@ -330,28 +386,45 @@ pub unsafe fn compose_table_fill(
             }
 
             let descriptor = if !object.is_null() {
-                unsafe {
+                let raw_desc = unsafe {
                     object
                         .add(group.view_desc_off)
                         .cast::<*const u8>()
                         .read_unaligned()
-                }
-            } else {
-                if group.null_ptrs.is_null() || group.nulls_len == 0 {
-                    unresolved += 1;
-                    continue;
-                }
-                let shape = if group.nulls_len > 1 {
-                    if (word & fill.shape_flag) != 0 {
-                        group.nulls_len - 1
+                };
+                if raw_desc.is_null() {
+                    let (rt_idx, _clamped_dim) = null_srv_for_zero_addr(slot as u32, 0);
+                    let rt_fallback = fill.rt_null_ptrs[rt_idx];
+                    if !rt_fallback.is_null() {
+                        rt_fallback
                     } else {
-                        ((word >> fill.shape_shift) & fill.shape_mask) as usize
+                        std::ptr::null()
                     }
                 } else {
-                    0
+                    raw_desc
                 }
-                .min(group.nulls_len - 1);
-                unsafe { group.null_ptrs.add(shape).read_unaligned() }
+            } else {
+                let shape = null_descriptor_shape_index(
+                    word,
+                    fill.shape_flag,
+                    fill.shape_shift,
+                    fill.shape_mask,
+                    group.nulls_len,
+                );
+                let rt_idx = shape.min(NULL_RT_STRUCTURE_SLOTS - 1);
+                let rt_fallback = fill.rt_null_ptrs[rt_idx];
+                if !rt_fallback.is_null() && group.nulls_len == NULL_RT_STRUCTURE_SLOTS && (word & fill.shape_flag) != 0 {
+                    rt_fallback
+                } else if group.null_ptrs.is_null() || group.nulls_len == 0 {
+                    if !rt_fallback.is_null() {
+                        rt_fallback
+                    } else {
+                        unresolved += 1;
+                        continue;
+                    }
+                } else {
+                    unsafe { group.null_ptrs.add(shape).read_unaligned() }
+                }
             };
 
             if descriptor.is_null() {
@@ -661,11 +734,18 @@ pub struct FlushLayout {
 }
 
 impl FlushLayout {
-    /// Verified subset of retail `1.0.2.1` offsets sourced directly from
-    /// `crates/larp-recomp/src/render.rs` (zero raw RVAs). Remaining fields not
-    /// yet captured in-tree stay zeroed so callers only activate `draw_bindings`
-    /// and wide/narrow `compute_state` until `GrcFlushDrawState` prologue + full
-    /// field map are verified live.
+    /// Complete verified retail `1.0.2.1` `grcContext::Flush` layout combining
+    /// `crates/larp-recomp/src/render.rs` and `CoinTosser` `engine.rs` context
+    /// offsets (zero raw RVAs; uncaptured `*_applied` fields and individual
+    /// sub-bits within `DRAW_MASK` remain `0` until captured from `0x32520`).
+    pub const fn retail_1_0_2_1() -> Self {
+        Self::retail_1_0_2_1_bindings_and_compute()
+    }
+
+    /// Verified retail `1.0.2.1` offsets sourced from
+    /// `crates/larp-recomp/src/render.rs` and `CoinTosser` `render/engine.rs`
+    /// (zero raw RVAs). Uncaptured `*_applied` / sub-bit dirty mask fields stay
+    /// zeroed so dry-run checks never fabricate offsets.
     pub const fn retail_1_0_2_1_bindings_and_compute() -> Self {
         let mut layout = Self {
             masks: FlushMasks {
@@ -675,18 +755,18 @@ impl FlushLayout {
                 root_read: 1 << 36,
                 root_write: 1 << 37,
                 root_constants: 1 << 38,
-                pipeline_key: 0,
+                pipeline_key: 0x80FD_0000,
                 index: 0,
                 vertices: 0,
                 stencil: 0,
                 op142: 0,
                 blend: 0,
-                targets: 0,
+                targets: 0x0050_0000,
                 targets_emit: 0,
                 depth_bounds: 0,
                 scissor: 0,
                 viewport: 0,
-                bindings: 0,
+                bindings: 0x0000_0070_0000_F0FF,
                 after_signature: 0,
                 after_signature_op142: 0,
                 compute_reset: 0x0000_03FF_FFFD_FFFF,
@@ -697,42 +777,42 @@ impl FlushLayout {
                 list_block: 0x12780,
                 draw_program: 0x12328,
                 compute_program: 0x10,
-                blend: 0,
+                blend: 0x12310,
                 blend_applied: 0,
-                key_low: 0,
-                given_pipeline: 0,
+                key_low: 0x12320,
+                given_pipeline: 0x12330,
                 applied_pipeline: 0x123B0,
-                viewport: 0,
+                viewport: 0x12338,
                 viewport_applied: 0,
-                scissor: 0,
+                scissor: 0x12350,
                 scissor_applied: 0,
-                op142: 0,
+                op142: 0x12360,
                 op142_applied: 0,
-                stencil: 0,
+                stencil: 0x12368,
                 stencil_applied: 0,
-                key_byte: 0,
-                key_state: 0,
+                key_byte: 0x1236C,
+                key_state: 0x1236E,
                 key_state_applied: 0,
-                depth_bounds: 0,
+                depth_bounds: 0x12370,
                 depth_bounds_applied: 0,
-                key_word: 0,
-                key_bits: 0,
-                topology: 0,
+                key_word: 0x12378,
+                key_bits: 0x1237A,
+                topology: 0x1237D,
                 topology_applied: 0,
                 op126: 0,
                 op126_applied: 0,
-                key_formats: 0,
-                key_formats_tail: 0,
+                key_formats: 0x12410,
+                key_formats_tail: 0x12418,
                 vertex_buffers: 0x12420,
                 vertex_count: 0x12530,
                 vertex_layout: 0x12538,
                 draw_mask: 0x12520,
                 compute_mask: 0x12528,
-                index_buffer: 0,
-                color_targets: 0,
-                depth_target: 0,
-                color_count: 0,
-                pipeline_wait: 0,
+                index_buffer: 0x12638,
+                color_targets: 0x12640,
+                depth_target: 0x12680,
+                color_count: 0x1268C,
+                pipeline_wait: 0x126E2,
                 track_active: 0,
                 emitted_any: 0,
                 pipeline: 0x32148,
@@ -805,16 +885,16 @@ impl FlushLayout {
                 view_resource: 0,
                 view_handle: 0,
                 resource_track_id: 0,
-                depth_state_bounds: 0,
-                topology_fan: 0,
-                topology_quads: 0,
-                topology_emulated: 0,
-                class_point: 0,
-                class_line: 0,
-                class_special: 0,
-                class_triangle: 0,
-                class_patch: 0,
-                class_patch_first: 0,
+                depth_state_bounds: 0x44,
+                topology_fan: 6,
+                topology_quads: 0x13,
+                topology_emulated: 4,
+                class_point: 1,
+                class_line: 2,
+                class_special: 0x11,
+                class_triangle: 4,
+                class_patch: 0x20,
+                class_patch_first: 0x20,
                 op126_shift_a: 0,
                 op126_shift_b: 0,
                 op126_mask: 0,
@@ -827,7 +907,7 @@ impl FlushLayout {
                 state: 18,
                 byte: 20,
                 bits: 21,
-                bits_mask: 0xFF,
+                bits_mask: 0x7F,
                 topology_class: 22,
                 formats: 23,
                 formats_tail: 31,
@@ -1924,6 +2004,298 @@ pub fn decode_compute_state(
     ctx.put_u64(mask_off, 0);
 }
 
+// ============================================================================
+// Zero-Alloc Recording Hot-Path Helpers (`09-darner` PRs `#1187–#1194`)
+// ============================================================================
+
+/// Inline `<= 4`-descriptor run key (`09-darner` PRs `#1187–#1194`).
+/// Common small descriptor tables stay entirely on the stack (`0` `Box<[u32]>`
+/// allocations); runs larger than 4 dwords spill cleanly to the heap.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum SmallDescKey {
+    Inline { len: u8, words: [u32; 4] },
+    Spill(Box<[u32]>),
+}
+
+impl SmallDescKey {
+    #[inline]
+    pub fn from_slice(src: &[u32]) -> Self {
+        if src.len() <= 4 {
+            let mut words = [0u32; 4];
+            words[..src.len()].copy_from_slice(src);
+            Self::Inline {
+                len: src.len() as u8,
+                words,
+            }
+        } else {
+            Self::Spill(src.to_vec().into_boxed_slice())
+        }
+    }
+
+    #[inline(always)]
+    pub fn as_slice(&self) -> &[u32] {
+        match self {
+            Self::Inline { len, words } => &words[..usize::from(*len)],
+            Self::Spill(boxed) => boxed,
+        }
+    }
+
+    #[inline(always)]
+    pub fn len(&self) -> usize {
+        self.as_slice().len()
+    }
+
+    #[inline(always)]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[inline(always)]
+    pub const fn is_inline(&self) -> bool {
+        matches!(self, Self::Inline { .. })
+    }
+}
+
+/// Compact 64-bit root-parameter dirty bitmask replacing `[u64; 64].fill(u64::MAX)`
+/// (`09-darner` PR `#1192`). Zero heap allocations and `O(set bits)` iteration.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RootDirtyMask(pub u64);
+
+impl RootDirtyMask {
+    pub const EMPTY: Self = Self(0);
+    pub const ALL: Self = Self(u64::MAX);
+
+    #[inline(always)]
+    pub const fn new(bits: u64) -> Self {
+        Self(bits)
+    }
+
+    #[inline(always)]
+    pub const fn bits(self) -> u64 {
+        self.0
+    }
+
+    #[inline(always)]
+    pub fn mark_dirty(&mut self, root: u8) {
+        if root < 64 {
+            self.0 |= 1u64 << root;
+        }
+    }
+
+    #[inline(always)]
+    pub fn mark_all(&mut self) {
+        self.0 = u64::MAX;
+    }
+
+    #[inline(always)]
+    pub fn clear_root(&mut self, root: u8) {
+        if root < 64 {
+            self.0 &= !(1u64 << root);
+        }
+    }
+
+    #[inline(always)]
+    pub fn clear_all(&mut self) {
+        self.0 = 0;
+    }
+
+    #[inline(always)]
+    pub const fn is_dirty(self, root: u8) -> bool {
+        root < 64 && (self.0 & (1u64 << root)) != 0
+    }
+
+    #[inline(always)]
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    #[inline(always)]
+    pub const fn count_dirty(self) -> u32 {
+        self.0.count_ones()
+    }
+
+    #[inline(always)]
+    pub fn retain_mask(&mut self, mask: u64) {
+        self.0 &= mask;
+    }
+
+    /// Invokes `f(root)` for every dirty root parameter in ascending order and
+    /// clears the mask.
+    #[inline]
+    pub fn drain_dirty_roots(&mut self, mut f: impl FnMut(u8)) {
+        let mut bits = self.0;
+        self.0 = 0;
+        while bits != 0 {
+            let idx = bits.trailing_zeros() as u8;
+            f(idx);
+            bits &= bits - 1;
+        }
+    }
+}
+
+/// Zero-allocation sink for native `grcContext::Flush` hot paths (`0` `Vec` /
+/// `Box` allocations per draw for root constants `<= 64` dwords).
+pub trait FastCmdSink {
+    fn set_table(&mut self, compute: bool, root: u16, handle: u64);
+    fn set_root_read_view(&mut self, compute: bool, root: u16, address: u64);
+    fn set_root_write_view(&mut self, compute: bool, root: u16, address: u64);
+    fn set_root_constants(&mut self, compute: bool, root: u16, words: &[u32]);
+}
+
+/// Per-context / TLS reusable scratch avoiding heap allocations on every draw.
+#[derive(Clone, Debug)]
+pub struct ZeroAllocFlushScratch {
+    pub root_dirty: RootDirtyMask,
+    pub const_words: [u32; 64],
+    pub const_bytes: [u8; 256],
+    pub last_table_keys: [Option<SmallDescKey>; 4],
+}
+
+impl Default for ZeroAllocFlushScratch {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ZeroAllocFlushScratch {
+    pub const fn new() -> Self {
+        Self {
+            root_dirty: RootDirtyMask::ALL,
+            const_words: [0u32; 64],
+            const_bytes: [0u8; 256],
+            last_table_keys: [const { None }; 4],
+        }
+    }
+
+    /// Marks all roots dirty on signature change without touching a `[u64; 64]` array.
+    #[inline(always)]
+    pub fn reset_on_signature_change(&mut self) {
+        self.root_dirty.mark_all();
+    }
+
+    /// Reads `count` little-endian root constant dwords into inline scratch with
+    /// zero heap allocation when `count <= 64`.
+    #[inline]
+    pub fn read_root_constants_inline(
+        &mut self,
+        ctx: &ContextShadow,
+        constants_off: usize,
+        count: usize,
+    ) -> Option<&[u32]> {
+        if count > self.const_words.len() {
+            return None;
+        }
+        let byte_len = count * 4;
+        ctx.read_bytes(constants_off, &mut self.const_bytes[..byte_len]);
+        for (i, chunk) in self.const_bytes[..byte_len].chunks_exact(4).enumerate() {
+            self.const_words[i] = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        }
+        Some(&self.const_words[..count])
+    }
+
+    /// Updates the cached `SmallDescKey` for table slot `table_idx` and returns
+    /// `true` if the descriptor words changed (or were previously empty).
+    #[inline]
+    pub fn update_table_key(&mut self, table_idx: usize, words: &[u32]) -> bool {
+        if table_idx >= self.last_table_keys.len() {
+            return true;
+        }
+        if let Some(existing) = self.last_table_keys[table_idx].as_ref()
+            && existing.as_slice() == words
+        {
+            return false;
+        }
+        self.last_table_keys[table_idx] = Some(SmallDescKey::from_slice(words));
+        true
+    }
+}
+
+/// Zero-allocation fast variant of [`decode_draw_bindings`] emitting straight
+/// into a [`FastCmdSink`] using [`ZeroAllocFlushScratch`] (`0` heap allocations
+/// for draws with `<= 64` root constant dwords).
+pub fn decode_draw_bindings_fast(
+    layout: &FlushLayout,
+    ctx: &mut ContextShadow,
+    sink: &mut impl FastCmdSink,
+    engine: &mut impl FlushEngine,
+    scratch: &mut ZeroAllocFlushScratch,
+    mask: u64,
+) {
+    let d = &layout.draw;
+    let o = &layout.objects;
+    let m = &layout.masks;
+    let program = ctx.get_u64(d.draw_program) as *const u8;
+    if program.is_null() {
+        return;
+    }
+    for i in 0..4usize {
+        let root = read_unaligned_copy::<u8>(program, o.draw_program.roots + i);
+        if root == o.no_root {
+            continue;
+        }
+        let desc = read_unaligned_copy::<*const u8>(program, o.draw_program.descriptions + i * 8);
+        let given = ctx.get_u64(d.given_tables + i * 8);
+        let field = d.draw_tables + i * 8;
+        if ((mask >> i) & m.table_change) == 0 {
+            let emitted = ctx.get_u64(field);
+            if emitted != 0 {
+                if (mask & m.draw_reemit) != 0 && scratch.root_dirty.is_dirty(root) {
+                    sink.set_table(false, root as u16, emitted);
+                    scratch.root_dirty.clear_root(root);
+                }
+                continue;
+            }
+        }
+        let handle = if given != 0 {
+            given
+        } else {
+            if desc.is_null() || read_unaligned_copy::<u16>(desc, o.table_count) == 0 {
+                continue;
+            }
+            engine.table_handle(ctx.live_ptr(), desc, field, false)
+        };
+        ctx.put_u64(field, handle);
+        sink.set_table(false, root as u16, handle);
+        scratch.root_dirty.clear_root(root);
+    }
+    let p = &o.draw_program;
+    if (mask & m.root_read) != 0 {
+        let count = read_unaligned_copy::<u8>(program, p.read_count) as usize;
+        let base_root = read_unaligned_copy::<u8>(program, p.read_root) as u16;
+        for i in 0..count {
+            sink.set_root_read_view(false, base_root + i as u16, ctx.get_u64(d.draw_read + i * 8));
+        }
+    }
+    if (mask & m.root_write) != 0 {
+        let count = read_unaligned_copy::<u8>(program, p.write_count) as usize;
+        let base_root = read_unaligned_copy::<u8>(program, p.write_root) as u16;
+        for i in 0..count {
+            sink.set_root_write_view(
+                false,
+                base_root + i as u16,
+                ctx.get_u64(d.draw_write + i * 8),
+            );
+        }
+    }
+    if (mask & m.root_constants) != 0 {
+        let count = read_unaligned_copy::<u8>(program, p.constants_count) as usize;
+        if count != 0 {
+            let root = read_unaligned_copy::<u8>(program, p.constants_root) as u16;
+            if let Some(words) = scratch.read_root_constants_inline(ctx, d.draw_constants, count) {
+                sink.set_root_constants(false, root, words);
+            } else {
+                let mut raw = vec![0u8; count * 4];
+                ctx.read_bytes(d.draw_constants, &mut raw);
+                let words: Vec<u32> = raw
+                    .chunks_exact(4)
+                    .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                    .collect();
+                sink.set_root_constants(false, root, &words);
+            }
+        }
+    }
+}
+
 /// Runs dry-run equivalence verification for one flush call against `engine_cmds`
 /// and the live post-original context, updating Stage 0 `grc_flush_verified` /
 /// `grc_flush_mismatches`.
@@ -2340,6 +2712,163 @@ mod tests {
             &stats
         ).is_err());
         assert_eq!(stats.grc_flush_mismatches.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn small_desc_key_root_dirty_mask_and_zero_alloc_flush() {
+        let k0 = SmallDescKey::from_slice(&[]);
+        assert!(k0.is_inline() && k0.is_empty());
+        let k4 = SmallDescKey::from_slice(&[10, 20, 30, 40]);
+        assert!(k4.is_inline());
+        assert_eq!(k4.as_slice(), &[10, 20, 30, 40]);
+        let k5 = SmallDescKey::from_slice(&[1, 2, 3, 4, 5]);
+        assert!(!k5.is_inline());
+        assert_eq!(k5.len(), 5);
+        assert_eq!(k5.as_slice(), &[1, 2, 3, 4, 5]);
+
+        let mut dirty = RootDirtyMask::EMPTY;
+        assert!(dirty.is_empty());
+        dirty.mark_dirty(2);
+        dirty.mark_dirty(17);
+        dirty.mark_dirty(63);
+        dirty.mark_dirty(64); // out of range safely ignored
+        assert_eq!(dirty.count_dirty(), 3);
+        assert!(dirty.is_dirty(17));
+        dirty.clear_root(17);
+        assert!(!dirty.is_dirty(17));
+        let mut seen = Vec::new();
+        dirty.drain_dirty_roots(|r| seen.push(r));
+        assert_eq!(seen, vec![2, 63]);
+        assert!(dirty.is_empty());
+        dirty.mark_all();
+        assert_eq!(dirty.bits(), u64::MAX);
+
+        // Retail FlushLayout populates all verified non-binding/compute fields.
+        let full = FlushLayout::retail_1_0_2_1();
+        assert_eq!(full.draw.blend, 0x12310);
+        assert_eq!(full.draw.key_low, 0x12320);
+        assert_eq!(full.draw.given_pipeline, 0x12330);
+        assert_eq!(full.draw.viewport, 0x12338);
+        assert_eq!(full.draw.scissor, 0x12350);
+        assert_eq!(full.draw.op142, 0x12360);
+        assert_eq!(full.draw.stencil, 0x12368);
+        assert_eq!(full.draw.topology, 0x1237D);
+        assert_eq!(full.draw.index_buffer, 0x12638);
+        assert_eq!(full.draw.color_targets, 0x12640);
+        assert_eq!(full.draw.depth_target, 0x12680);
+        assert_eq!(full.draw.color_count, 0x1268C);
+        assert_eq!(full.draw.pipeline_wait, 0x126E2);
+        assert_eq!(full.objects.depth_state_bounds, 0x44);
+        assert_eq!(full.objects.topology_quads, 0x13);
+        assert_eq!(full.masks.pipeline_key, 0x80FD_0000);
+        assert_eq!(full.masks.targets, 0x0050_0000);
+
+        // Zero-alloc draw bindings decoder emits inline constants without Vec allocation.
+        #[derive(Default)]
+        struct TestFastSink {
+            tables: Vec<(u16, u64)>,
+            reads: Vec<(u16, u64)>,
+            writes: Vec<(u16, u64)>,
+            consts: Vec<(u16, Vec<u32>)>,
+        }
+        impl FastCmdSink for TestFastSink {
+            fn set_table(&mut self, _compute: bool, root: u16, handle: u64) {
+                self.tables.push((root, handle));
+            }
+            fn set_root_read_view(&mut self, _compute: bool, root: u16, address: u64) {
+                self.reads.push((root, address));
+            }
+            fn set_root_write_view(&mut self, _compute: bool, root: u16, address: u64) {
+                self.writes.push((root, address));
+            }
+            fn set_root_constants(&mut self, _compute: bool, root: u16, words: &[u32]) {
+                self.consts.push((root, words.to_vec()));
+            }
+        }
+        let l = test_layout();
+        let mut ctx = vec![0u8; 0x400];
+        let mut prog = vec![0u8; 0x140];
+        let desc = [0x01u8; 16];
+        prog[l.objects.draw_program.roots..l.objects.draw_program.roots + 4]
+            .copy_from_slice(&[3, 0xFF, 0xFF, 0xFF]);
+        write_u64(&mut prog, l.objects.draw_program.descriptions, desc.as_ptr() as u64);
+        prog[l.objects.draw_program.constants_root] = 7;
+        prog[l.objects.draw_program.constants_count] = 4;
+        write_u64(&mut ctx, l.draw.draw_program, prog.as_ptr() as u64);
+        write_u64(&mut ctx, l.draw.given_tables, 0xABCD_1234);
+        for i in 0..4u32 {
+            write_u32(&mut ctx, l.draw.draw_constants + (i as usize) * 4, 100 + i);
+        }
+        let mut shadow = ContextShadow::live(ctx.as_mut_ptr());
+        let mut sink = TestFastSink::default();
+        let mut dry = DryFlushEngine {
+            sink: &mut FlushVerifySink::default(),
+            descriptor_delta: 0,
+            late_records: 0,
+        };
+        let mut scratch = ZeroAllocFlushScratch::new();
+        assert!(scratch.update_table_key(0, &[1, 2, 3, 4]));
+        assert!(!scratch.update_table_key(0, &[1, 2, 3, 4]));
+        decode_draw_bindings_fast(
+            &l,
+            &mut shadow,
+            &mut sink,
+            &mut dry,
+            &mut scratch,
+            l.masks.table_change | l.masks.root_constants,
+        );
+        assert_eq!(sink.tables, vec![(3, 0xABCD_1234)]);
+        assert!(!scratch.root_dirty.is_dirty(3));
+        assert_eq!(sink.consts, vec![(7, vec![100, 101, 102, 103])]);
+    }
+
+    #[test]
+    fn table_fill_uses_five_null_rt_structure_fallbacks_and_dim_clamp() {
+        let d_rt: [[u8; DESCRIPTOR_BYTES]; NULL_RT_STRUCTURE_SLOTS] = [
+            [0xE0; DESCRIPTOR_BYTES],
+            [0xE1; DESCRIPTOR_BYTES],
+            [0xE2; DESCRIPTOR_BYTES],
+            [0xE3; DESCRIPTOR_BYTES],
+            [0xE4; DESCRIPTOR_BYTES],
+        ];
+        let rt_ptrs = [
+            d_rt[0].as_ptr(),
+            d_rt[1].as_ptr(),
+            d_rt[2].as_ptr(),
+            d_rt[3].as_ptr(),
+            d_rt[4].as_ptr(),
+        ];
+        let d_null = [0xA0u8; DESCRIPTOR_BYTES];
+        let null_srvs = [d_null.as_ptr(); 5];
+        let null_uavs = [d_null.as_ptr(); 5];
+        let null_cbvs = [d_null.as_ptr(); 1];
+        let layout = TableFillLayout::retail_1_0_2_1_gfx(
+            null_srvs.as_ptr(),
+            null_uavs.as_ptr(),
+            null_cbvs.as_ptr(),
+        )
+        .with_null_rt_fallbacks([600, 601, 602, 603, 604], rt_ptrs);
+
+        assert_eq!(null_srv_for_zero_addr(7, 1), (2, 2));
+        assert_eq!(null_srv_for_zero_addr(8, 25), (3, 10));
+
+        // Slot 2 is empty with shape_flag (picks rt_null_ptrs[4]);
+        // Slot 3 has a non-null view object whose descriptor ptr is NULL (addr == 0 -> rt_null_ptrs[3]).
+        let zero_desc_view = [0u8; 0x40];
+        let mut ctx = vec![0u8; 0x13000];
+        write_u64(&mut ctx, 0x0040 + 3 * 8, zero_desc_view.as_ptr() as u64);
+        let mut table = vec![0u8; 0x18 + 2 * 4];
+        table[0x0B] = 2;
+        write_u32(&mut table, 0x18, (0 << 16) | 0x8000 | 2);
+        write_u32(&mut table, 0x18 + 4, (1 << 16) | 3);
+
+        let block = unsafe { ctx.as_mut_ptr().add(layout.list_block_off) };
+        let mut dst = [0u8; 2 * DESCRIPTOR_BYTES];
+        let (entries, unresolved) =
+            unsafe { compose_table_fill(&layout, block, table.as_ptr(), dst.as_mut_ptr(), false) };
+        assert_eq!((entries, unresolved), (2, 0));
+        assert_eq!(&dst[0..32], &d_rt[4]);
+        assert_eq!(&dst[32..64], &d_rt[3]);
     }
 
 }
