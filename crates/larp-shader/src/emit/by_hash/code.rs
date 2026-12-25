@@ -1821,6 +1821,46 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
     Code { len: 448, fnv: 0x75cb_95ef_e872_bb60, every_host: true, from: 0xd0, to: 0xd8,
         words: &[0x7E16_0280],
     },
+    // TemporalResolve1_Alpha (`34992f2b65a789a5`, CoinTosser CT-A6, GPL-3.0-or-later):
+    // Narrow glass panes whose half-res pick misses the pane have no ray of their own; holding
+    // their 98% history to the surrounding neighborhood box pulled in neighboring pane colors
+    // and flashed dark for 1..few frames. Hold history to neighborhood clamp ONLY when the
+    // pixel traced its own ray (`s2 != 0`; `vcc` is dead between `0x224c` and `0x235c`).
+    Code {
+        len: 9728,
+        fnv: 0x4a91_3b36_d8c4_f41d,
+        from: 0x224c,
+        to: 0x2250,
+        every_host: true,
+        words: &[
+            0xBEEA_0402, // 224c s_mov_b64 vcc, s2 (replaces unused s_waitcnt)
+        ],
+    },
+    Code {
+        len: 9728,
+        fnv: 0x4a91_3b36_d8c4_f41d,
+        from: 0x2320,
+        to: 0x232c,
+        every_host: true,
+        words: &[
+            0x0224_0B12, // 2320 v_cndmask_b32 v18, v18, v5
+            0x0226_2D13, // 2324 v_cndmask_b32 v19, v19, v22
+            0x0228_0F14, // 2328 v_cndmask_b32 v20, v20, v7
+        ],
+    },
+    // CS_GenerateMaterialMasks (`f0c91b4d2578f5bf`, larp-more-better PR #552 by Bionov via
+    // CoinTosser CT-A5, GPL-3.0-or-later): replaces 9 `frame & 7` roughness-fade noise reads
+    // (which phase-locked to the 8-frame upscaler jitter cycle as static grain on half-rough
+    // floors) with the full frame counter (`s48`, 256-frame cycle).
+    Code { len: 16512, fnv: 0xdba2_8495_e5b3_36c0, from: 0x32ac, to: 0x32b0, every_host: true, words: &[0xBE97_0330] },
+    Code { len: 16512, fnv: 0xdba2_8495_e5b3_36c0, from: 0x3368, to: 0x336c, every_host: true, words: &[0xBE97_0330] },
+    Code { len: 16512, fnv: 0xdba2_8495_e5b3_36c0, from: 0x3428, to: 0x342c, every_host: true, words: &[0xBE97_0330] },
+    Code { len: 16512, fnv: 0xdba2_8495_e5b3_36c0, from: 0x3690, to: 0x3694, every_host: true, words: &[0xBE97_0330] },
+    Code { len: 16512, fnv: 0xdba2_8495_e5b3_36c0, from: 0x374c, to: 0x3750, every_host: true, words: &[0xBE97_0330] },
+    Code { len: 16512, fnv: 0xdba2_8495_e5b3_36c0, from: 0x37fc, to: 0x3800, every_host: true, words: &[0xBE97_0330] },
+    Code { len: 16512, fnv: 0xdba2_8495_e5b3_36c0, from: 0x39c8, to: 0x39cc, every_host: true, words: &[0xBE94_0330] },
+    Code { len: 16512, fnv: 0xdba2_8495_e5b3_36c0, from: 0x3a84, to: 0x3a88, every_host: true, words: &[0xBE94_0330] },
+    Code { len: 16512, fnv: 0xdba2_8495_e5b3_36c0, from: 0x3b34, to: 0x3b38, every_host: true, words: &[0xBE84_0330] },
     // Note: the `28-vodka-gtx10` `5c29a39` `L^1.5/512` emissive override for
     // `909d7b7af414d9e0` (`PS_DeferredTextured`, `fnv: 0x9d88_3fda_e7bb_eed0`) was
     // removed because on RTGI-capable GPUs it multiplied phone-screen emissive up to
