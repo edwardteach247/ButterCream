@@ -30,7 +30,8 @@ pub(crate) fn generation(device_id: u32) -> Option<AmdGen> {
     match device_id {
         0x7310..=0x737f => Some(AmdGen::Rdna1),
         // RX 7600M XT (0x73F0, Navi 33) is an RDNA 3 exception inside the Navi 23 range (`17-revive 8e77947`).
-        0x73f0 | 0x7440..=0x749f => Some(AmdGen::Rdna3),
+        // Phoenix (0x15BF, 0x15C8) and Hawk Point (0x1900, 0x1901) are RDNA 3 APUs (`WL3-A5`, clean-room).
+        0x73f0 | 0x7440..=0x749f | 0x15bf | 0x15c8 | 0x1900 | 0x1901 => Some(AmdGen::Rdna3),
         // RX 6000 discrete + Rembrandt RDNA 2 APU (`0x1681`, `gfx1035`, `L10-univied ff0ef27`).
         0x73a0..=0x73ff | 0x7420..=0x743f | 0x1681 => Some(AmdGen::Rdna2),
         // Strix Halo (0x1586: Radeon 8060S/8050S/8040S), Strix Point (0x150e: 890M/880M),
@@ -126,6 +127,10 @@ mod tests {
         assert_eq!(generation(0x73F0), Some(AmdGen::Rdna3)); // RX 7600M XT (Navi 33)
         assert_eq!(generation(0x744C), Some(AmdGen::Rdna3));
         assert_eq!(generation(0x7480), Some(AmdGen::Rdna3));
+        assert_eq!(generation(0x15BF), Some(AmdGen::Rdna3)); // Phoenix
+        assert_eq!(generation(0x15C8), Some(AmdGen::Rdna3)); // Phoenix 2
+        assert_eq!(generation(0x1900), Some(AmdGen::Rdna3)); // Hawk Point
+        assert_eq!(generation(0x1901), Some(AmdGen::Rdna3)); // Hawk Point
         assert_eq!(generation(0x1586), Some(AmdGen::Rdna35));
         assert_eq!(generation(0x150E), Some(AmdGen::Rdna35));
         assert_eq!(generation(0x1114), Some(AmdGen::Rdna35));

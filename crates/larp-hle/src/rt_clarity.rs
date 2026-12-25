@@ -39,7 +39,7 @@
 //! a frame's clarity value only over the build's own, a tile pointer only where it equals its
 //! pair's. PR #282 by sov87 (RicerBoy/DropItLikeItsHot), reviewed and changed here.
 
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU8, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, TryLockError};
 
 use larp_game::hooks::RtClarity;
@@ -151,6 +151,12 @@ static MODE: AtomicU8 = AtomicU8::new(Mode::Off as u8);
 static HIGH_PLUS: AtomicBool = AtomicBool::new(false);
 static NAN_GUARD: AtomicBool = AtomicBool::new(false);
 static Q3_PROBES: AtomicU8 = AtomicU8::new(Q3Probes::Stock as u8);
+static PROBE_CLAMP_RESETS: AtomicU64 = AtomicU64::new(0);
+
+/// Number of times `rtgi_probe_clamp` (`0x6B4_DC88`) was unconditionally reset back to `32`.
+pub fn probe_clamp_resets() -> u64 {
+    PROBE_CLAMP_RESETS.load(Ordering::Relaxed)
+}
 
 /// The image and table, and which groups [`Installed::check`] verified, for [`before_sr_destroy`]
 /// (which takes no lock: it touches only the tile pointer arrays, which nothing else of larp's
@@ -362,7 +368,7 @@ pub fn status() -> String {
             } else {
                 "refused"
             },
-        ),
+        ) + &format!(" (clamp_resets={})", probe_clamp_resets()),
     }
 }
 
@@ -755,24 +761,42 @@ impl Installed {
         }
     }
 
-    /// Writes decoupled Q3 ScreenProbes density (`LARP_GI_ULTRA_PROBES=32|16|8`) and resets the
-    /// sticky `rtgi_probe_clamp` (`0x6B4_DC88`) before `sr_init_reset` computes `min(clamp, spacing)`.
+    /// Unconditionally resets the sticky `rtgi_probe_clamp` (`0x6B4_DC88`) back to stock `32`
+    /// before `sr_init_reset` computes `min(clamp, spacing)` (`CT-A9`), so lowering GI from
+    /// Ultra -> High/Med never stays stuck at `8 px` probe spacing for default `Stock` users.
+    /// When `LARP_GI_ULTRA_PROBES=32|16|8` is set, also writes the decoupled Q3 ScreenProbes row.
     unsafe fn apply_q3_probes(&self) {
-        let Some((spacing, mult, scale)) = q3_probes().params() else {
-            return;
-        };
-        if !self.ok().q3_probes || !self.ok().q3 {
+        if !self.ok().q3_probes {
             return;
         }
         let t = self.table;
+        // SAFETY: checked address of the image's data.
+        unsafe {
+            let prev_clamp = self.get::<i32>(t.rtgi_probe_clamp);
+            if prev_clamp != STOCK_RTGI_PROBE_CLAMP {
+                self.put(t.rtgi_probe_clamp, STOCK_RTGI_PROBE_CLAMP);
+                let count = PROBE_CLAMP_RESETS.fetch_add(1, Ordering::Relaxed) + 1;
+                if count <= 8 || count.is_power_of_two() {
+                    tracing::info!(
+                        prev = prev_clamp,
+                        reset_to = STOCK_RTGI_PROBE_CLAMP,
+                        resets = count,
+                        "rt tuning: reset sticky rtgi_probe_clamp (0x6B4_DC88) to 32 (CT-A9)"
+                    );
+                }
+            }
+        }
+        let Some((spacing, mult, scale)) = q3_probes().params() else {
+            return;
+        };
+        if !self.ok().q3 {
+            return;
+        }
         // SAFETY: checked addresses of the image's data.
         unsafe {
             self.put(t.q3_probe_spacing, spacing);
             self.put(t.q3_probe_mult, mult);
             self.put(t.q3_probe_scale, scale);
-            // Reset the sticky min(clamp, spacing) accumulator to stock 32 so sub_141EE7BC0
-            // derives the exact chosen spacing (32, 16, or 8) cleanly on every reset.
-            self.put(t.rtgi_probe_clamp, STOCK_RTGI_PROBE_CLAMP);
         }
     }
 
@@ -1071,6 +1095,7 @@ mod tests {
         HIGH_PLUS.store(false, Ordering::Release);
         NAN_GUARD.store(false, Ordering::Release);
         Q3_PROBES.store(Q3Probes::Stock as u8, Ordering::Release);
+        PROBE_CLAMP_RESETS.store(0, Ordering::Relaxed);
         *installed() = None;
         FRAME_BASE.store(0, Ordering::Release);
         FRAME_TABLE.store(std::ptr::null_mut(), Ordering::Release);
@@ -1327,6 +1352,40 @@ mod tests {
         before_sr_destroy();
         assert!(!installed().as_ref().unwrap().checked.unwrap().q3);
         assert_eq!(img.0, before);
+        reset_statics();
+    }
+
+    /// `CT-A9`: `rtgi_probe_clamp` (`0x6B4_DC88`) resets unconditionally to `32` when GI drops
+    /// from Ultra -> High/Med even with `LARP_GI_ULTRA_PROBES=Stock` and even if `q3` is refused,
+    /// while refusing to touch it when `q3_probes` verification failed.
+    #[test]
+    fn probe_clamp_resets_unconditionally_when_q3_probes_stock() {
+        let _s = statics();
+        let mut img = Img::new(2);
+        img.put(0xD4, 0u8); // Refuse `q3` group while keeping `q3_probes` verified.
+        Q3_PROBES.store(Q3Probes::Stock as u8, Ordering::Release);
+        // SAFETY: the fake image `TABLE` describes.
+        unsafe { hooked(img.base(), &TABLE) };
+        before_sr_reset();
+        let checked = installed().as_ref().unwrap().checked.unwrap();
+        assert!(!checked.q3);
+        assert!(checked.q3_probes);
+        assert_eq!(probe_clamp_resets(), 0);
+        // Simulate GI Ultra having clamped `rtgi_probe_clamp` down to 8 px.
+        img.put(0xD8, 8i32);
+        before_sr_reset();
+        assert_eq!(img.get::<i32>(0xD8), STOCK_RTGI_PROBE_CLAMP);
+        assert_eq!(probe_clamp_resets(), 1);
+        assert_eq!(img.get::<i32>(0x08), STOCK_Q3_PROBE_SPACING, "Stock mode leaves Q3 row untouched");
+        // Verify refused `q3_probes` never writes `rtgi_probe_clamp`.
+        reset_statics();
+        let mut bad = Img::new(2);
+        bad.put(0xD8, 8i32);
+        unsafe { hooked(bad.base(), &TABLE) };
+        before_sr_reset();
+        assert!(!installed().as_ref().unwrap().checked.unwrap().q3_probes);
+        assert_eq!(bad.get::<i32>(0xD8), 8i32);
+        assert_eq!(probe_clamp_resets(), 0);
         reset_statics();
     }
 }

@@ -107,8 +107,17 @@ use crate::reflex::Presentation;
 /// `NVSDK_NGX_Feature_FrameGeneration`.
 const NGX_FEATURE_FRAME_GENERATION: i32 = 11;
 
+/// `NVSDK_NGX_Result_FAIL_FeatureNotSupported` (`09-darner 5f10fae1`):
+/// holds for every picture/size, so Auto FG falls back to FSR-FG immediately without parking.
+const NGX_FEATURE_NOT_SUPPORTED: u32 = 0xBAD0_0001;
+
 /// `NVSDK_NGX_Result_FAIL_InvalidParameter` (`02-larpcity #3782`).
 const NGX_INVALID_PARAMETER: u32 = 0xBAD0_0005;
+
+#[inline]
+fn ngx_feature_not_supported(result: u32) -> bool {
+    result == NGX_FEATURE_NOT_SUPPORTED
+}
 
 /// The most frames generated to one of the title's (a 6x rate).
 pub(crate) const MOST_GENERATED: u32 = 5;
@@ -3053,6 +3062,13 @@ fn make_ngx(list: &ID3D12GraphicsCommandList, picture: (u32, u32, i32), render: 
     if !succeeded(result) || handle.is_null() {
         // SAFETY: a map from `allocate`.
         unsafe { (ngx.destroy)(params) };
+        if ngx_feature_not_supported(result) {
+            give_up(
+                Generator::Dlss,
+                format_args!("this card or its driver does not support DLSS frame generation ({result:#x})"),
+            );
+            return None;
+        }
         tracing::error!(
             result = format_args!("{result:#x}"),
             picture = format_args!("{}x{} format {}", picture.0, picture.1, picture.2),
@@ -6506,5 +6522,15 @@ mod fg_mv_and_generation_tests {
         assert!(refs.iter().all(|r| r.upgrade().is_some()));
         drop(detached);
         assert!(refs.iter().all(|r| r.upgrade().is_none()));
+    }
+
+    #[test]
+    fn ngx_feature_not_supported_triggers_immediate_give_up() {
+        use super::{NGX_FEATURE_NOT_SUPPORTED, NGX_INVALID_PARAMETER, PLATFORM_ERROR, ngx_feature_not_supported};
+        assert!(ngx_feature_not_supported(NGX_FEATURE_NOT_SUPPORTED));
+        assert!(ngx_feature_not_supported(0xBAD0_0001));
+        assert!(!ngx_feature_not_supported(NGX_INVALID_PARAMETER));
+        assert!(!ngx_feature_not_supported(PLATFORM_ERROR));
+        assert!(!ngx_feature_not_supported(0));
     }
 }

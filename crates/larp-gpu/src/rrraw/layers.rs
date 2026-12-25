@@ -175,8 +175,45 @@ void main(uint3 id : SV_DispatchThreadID) {
     bool filled = (word & (1u << 29u)) != 0u;
     if (word == 0xffffffffu || (filled && count == 0u && (flags & 1u) != 0u)) return;
 
+    // 3x3 neighbor-mean adaptive reflection clamp (09-darner 3918ba48):
+    // isolated fireflies rescale proportionally to max(48.0, mean3x3(min(peak, 1024.0)))
+    // while bright sunlit clouds (256+) survive intact. Bitwise IEEE-754 finite guard.
+    // Avoid `continue` inside `[unroll]` for strict fxc cs_5_1 codegen reliability.
+    float around = 0.0;
+    float near_count = 0.0;
+    [unroll]
+    for (int dy = -1; dy <= 1; ++dy) {
+        [unroll]
+        for (int dx = -1; dx <= 1; ++dx) {
+            int2 at = int2(id.xy) + int2(dx, dy);
+            bool in_bounds = (dx != 0 || dy != 0)
+                && at.x >= 0 && at.y >= 0
+                && at.x < int(extent.x) && at.y < int(extent.y);
+            if (in_bounds) {
+                uint near_word = owners[at];
+                bool near_filled = (near_word & (1u << 29u)) != 0u;
+                bool near_valid = near_word != 0xffffffffu
+                    && !(near_filled && count == 0u && (flags & 1u) != 0u);
+                if (near_valid) {
+                    float3 c = samples[at].rgb;
+                    if (all((asuint(c) & 0x7F800000u) != 0x7F800000u)) {
+                        around += min(max(0.0, max(c.r, max(c.g, c.b))), 1024.0);
+                        near_count += 1.0;
+                    }
+                }
+            }
+        }
+    }
+    float limit = max(48.0, near_count > 0.0 ? around / near_count : 0.0);
     float3 color = samples[id.xy].rgb;
-    if (!all(color > -65000.0 && color < 48.0)) color = 0.0;
+    bool3 finite_c = (asuint(color) & 0x7F800000u) != 0x7F800000u;
+    color = float3(
+        finite_c.r ? clamp(color.r, 0.0, 65408.0) : 0.0,
+        finite_c.g ? clamp(color.g, 0.0, 65408.0) : 0.0,
+        finite_c.b ? clamp(color.b, 0.0, 65408.0) : 0.0
+    );
+    float raw_top = max(color.r, max(color.g, color.b));
+    if (raw_top > limit) color *= limit / raw_top;
     float scale = 1.0;
     if ((word & (1u << 31u)) != 0u) {
         uint tag = (word >> 24u) & 3u;
@@ -380,5 +417,110 @@ mod tests {
         for (reads, expected) in results {
             assert!(reads.iter().all(|read| read.u32_words() == [expected]));
         }
+    }
+
+    fn unpack_rgb9e5_peak(word: u32) -> f32 {
+        let exp = (word >> 27) as i32 - 24;
+        let scale = exp2_i32(exp);
+        let r = (word & 0x1ff) as f32 * scale;
+        let g = ((word >> 9) & 0x1ff) as f32 * scale;
+        let b = ((word >> 18) & 0x1ff) as f32 * scale;
+        r.max(g).max(b)
+    }
+
+    fn exp2_i32(e: i32) -> f32 {
+        2.0f32.powi(e)
+    }
+
+    #[test]
+    fn rrraw_layers_adaptive_3x3_clamp_kills_fireflies_and_keeps_clouds() {
+        let size = [3, 3];
+        // Case 1: isolated firefly (256.0 center surrounded by 1.0) -> rescaled to 48.0 (not 0 or 256).
+        let mut firefly_px = vec![[1.0f32, 1.0, 1.0, 1.0]; 9];
+        firefly_px[4] = [256.0, 256.0, 256.0, 1.0];
+        let firefly_bytes: Vec<u8> = firefly_px
+            .iter()
+            .flat_map(|p| p.iter().flat_map(|v| v.to_le_bytes()))
+            .collect();
+        // Case 2: sunlit cloud (256.0 across 3x3) -> survives at 256.0.
+        let cloud_px = vec![[256.0f32, 256.0, 256.0, 1.0]; 9];
+        let cloud_bytes: Vec<u8> = cloud_px
+            .iter()
+            .flat_map(|p| p.iter().flat_map(|v| v.to_le_bytes()))
+            .collect();
+        // Case 3: NaN/Inf neighbors + NaN center -> finite neighbors survive, NaN center -> 0.
+        let mut nan_px = vec![[256.0f32, 256.0, 256.0, 1.0]; 9];
+        nan_px[0] = [f32::NAN, 1.0, 1.0, 1.0];
+        nan_px[1] = [f32::INFINITY, 1.0, 1.0, 1.0];
+        nan_px[4] = [f32::NAN, 256.0, 256.0, 1.0];
+        let nan_bytes: Vec<u8> = nan_px
+            .iter()
+            .flat_map(|p| p.iter().flat_map(|v| v.to_le_bytes()))
+            .collect();
+
+        let run_case = |bytes: &[u8]| {
+            let mut f = Fixture::new();
+            let pass = f.pass(ROOT, PACKING, SOURCE);
+            let owners = f.texture(
+                size,
+                DXGI_FORMAT_R32_UINT,
+                4,
+                &bytes_u32([0x80000000; 9]),
+                READ,
+                false,
+            );
+            let samples = f.texture(
+                size,
+                DXGI_FORMAT_R32G32B32A32_FLOAT,
+                16,
+                bytes,
+                READ,
+                false,
+            );
+            let targets = std::array::from_fn(|_| {
+                f.texture(size, DXGI_FORMAT_R32_UINT, 4, &bytes_u32([u32::MAX; 9]), UAV, true)
+            });
+            let (reads, writes, words) = bindings(
+                Layer::Alpha,
+                Inputs {
+                    samples: &samples,
+                    sample_format: DXGI_FORMAT_R32G32B32A32_FLOAT,
+                    sample_srv: None,
+                    owners: &owners,
+                    owner_srv: None,
+                },
+                targets.each_ref().map(packed),
+                size,
+                0x444,
+                1.0,
+            )
+            .unwrap();
+            f.dispatch(&pass, &reads, &writes, &words, groups(size, 8), OutputState::Uav);
+            let out = f.read(&targets[0], 4, UAV);
+            f.run();
+            out.u32_words()
+        };
+
+        let ff_words = run_case(&firefly_bytes);
+        let cloud_words = run_case(&cloud_bytes);
+        let nan_words = run_case(&nan_bytes);
+
+        let ff_center = unpack_rgb9e5_peak(ff_words[4]);
+        assert!(
+            (ff_center - 48.0).abs() < 1.0,
+            "firefly center should rescale to 48.0, got {ff_center} (out={ff_words:#x?})"
+        );
+        let cl_center = unpack_rgb9e5_peak(cloud_words[4]);
+        assert!(
+            (cl_center - 256.0).abs() < 2.0,
+            "sunlit cloud center should stay 256.0, got {cl_center} (out={cloud_words:#x?})"
+        );
+        let nan_r = (nan_words[4] & 0x1ff) as f32;
+        assert_eq!(nan_r, 0.0, "NaN red channel must be zeroed (out={nan_words:#x?})");
+        let neighbor_peak = unpack_rgb9e5_peak(nan_words[5]);
+        assert!(
+            (neighbor_peak - 256.0).abs() < 2.0,
+            "NaN/Inf neighbors must not poison mean, got {neighbor_peak} (out={nan_words:#x?})"
+        );
     }
 }

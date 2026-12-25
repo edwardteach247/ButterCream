@@ -8,7 +8,7 @@
 #![allow(dead_code)]
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D12::{D3D12_VIEWPORT, ID3D12Resource};
@@ -17,10 +17,27 @@ use windows::core::GUID;
 pub(crate) const FULL: (u64, u32) = (3840, 2160);
 pub(crate) const HALF: (u64, u32) = (1920, 1080);
 const FORMAT: u32 = 28;
+/// `DXGI_FORMAT_R32G8X24_TYPELESS` (19) and `DXGI_FORMAT_D32_FLOAT_S8X24_UINT` (20) (`WL3-A6`, clean-room).
+const FORMAT_R32G8X24_TYPELESS: u32 = 19;
+const FORMAT_D32_FLOAT_S8X24_UINT: u32 = 20;
+const DEPTH_STENCIL_ONLY: u32 = 2;
 const TARGET_UNORDERED: u32 = 5;
 const MARK: GUID = GUID::from_u128(0x5d2c_8a71_3e46_4b09_a1f7_c03b_96e4_2d58);
 
 static ANY: AtomicBool = AtomicBool::new(false);
+static HALVED_TARGETS: AtomicU64 = AtomicU64::new(0);
+
+/// Depth attachment state tracked separately from RTV counts (`WL3-A6`, clean-room).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DepthAttachment {
+    None,
+    Plain,
+    Halved,
+}
+
+pub(crate) fn halved_count() -> u64 {
+    HALVED_TARGETS.load(Ordering::Relaxed)
+}
 
 fn parse_override(raw: Option<&str>) -> Option<bool> {
     match raw.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
@@ -82,10 +99,12 @@ pub(crate) fn wanted(
     fits: bool,
     custom_layout: bool,
 ) -> bool {
+    let color_ui = format == FORMAT && flags & 7 == TARGET_UNORDERED;
+    let depth_ui = matches!(format, FORMAT_R32G8X24_TYPELESS | FORMAT_D32_FLOAT_S8X24_UINT)
+        && flags & 7 == DEPTH_STENCIL_ONLY;
     at == 0
         && (width, height) == FULL
-        && format == FORMAT
-        && flags & 7 == TARGET_UNORDERED
+        && (color_ui || depth_ui)
         && mips == 1
         && shares
         && fits
@@ -130,10 +149,12 @@ pub(crate) fn halved(texture: &ID3D12Resource) {
         return;
     }
     ANY.store(true, Ordering::Release);
+    let count = HALVED_TARGETS.fetch_add(1, Ordering::Relaxed) + 1;
     static SAID: std::sync::Once = std::sync::Once::new();
     SAID.call_once(|| {
         tracing::info!(
-            "interface targets: host copies made 1920x1080 for a card sharing its alias pool and a <= 1080p output (ultra_low_vram auto or LARP_UI_HALF=1; LARP_UI_HALF=0 disables)"
+            halved_targets = count,
+            "interface targets: host copies made 1920x1080 (color + D32_S8X24 DSV) for a card sharing its alias pool and a <= 1080p output (ultra_low_vram auto or LARP_UI_HALF=1; LARP_UI_HALF=0 disables)"
         )
     });
 }
@@ -161,6 +182,14 @@ pub(crate) fn rescales([plain, halved]: [usize; 2]) -> bool {
         return false;
     }
     halved > 0
+}
+
+/// Evaluates whether viewports/scissors should rescale given RTV counts `[plain, halved]`
+/// and a separately tracked [`DepthAttachment`] (`WL3-A6`, clean-room).
+pub(crate) fn rescales_with_depth([plain_rt, halved_rt]: [usize; 2], depth: DepthAttachment) -> bool {
+    let plain = plain_rt + usize::from(depth == DepthAttachment::Plain);
+    let halved = halved_rt + usize::from(depth == DepthAttachment::Halved);
+    rescales([plain, halved])
 }
 
 pub(crate) fn viewport(v: &D3D12_VIEWPORT) -> D3D12_VIEWPORT {
@@ -198,11 +227,17 @@ mod tests {
     #[test]
     fn only_the_interface_targets_on_a_sharing_card_with_a_1080p_output_are_halved() {
         assert!(ui(0, true, true, false));
+        assert!(wanted(3840, 2160, 19, 2, 1, 0, true, true, false), "4K R32G8X24_TYPELESS UI DSV");
+        assert!(wanted(3840, 2160, 20, 2, 1, 0, true, true, false), "4K D32_FLOAT_S8X24_UINT UI DSV");
+        assert!(!wanted(3840, 2160, 19, 2, 1, 0, false, true, false));
+        assert!(!wanted(3840, 2160, 19, 2, 1, 0, true, false, false));
+        assert!(!wanted(3840, 2160, 19, 6, 1, 0, true, true, false), "depth+UAV must not halve");
+        assert!(!wanted(3840, 2160, 19, 3, 1, 0, true, true, false), "RT+depth must not halve");
+        assert!(!wanted(3840, 2160, 40, 2, 1, 0, true, true, false), "D32_FLOAT is not D32_S8X24");
         assert!(!ui(0, false, true, false));
         assert!(!ui(0, true, false, false));
         assert!(!ui(0, true, true, true));
         assert!(!ui(0x1518000000, true, true, false));
-        assert!(!wanted(3840, 2160, 19, 2, 1, 0, true, true, false));
         assert!(!wanted(3840, 2160, 28, 1, 1, 0, true, true, false));
         assert!(!wanted(3840, 2160, 28, 5, 2, 0, true, true, false));
         assert!(!wanted(1920, 1080, 28, 5, 1, 0, true, true, false));
@@ -276,5 +311,11 @@ mod tests {
         assert!(rescales([0, 3]));
         assert!(!rescales([2, 0]));
         assert!(!rescales([1, 1]));
+        assert!(!rescales_with_depth([0, 0], DepthAttachment::None));
+        assert!(rescales_with_depth([0, 0], DepthAttachment::Halved));
+        assert!(rescales_with_depth([0, 1], DepthAttachment::Halved));
+        assert!(!rescales_with_depth([0, 1], DepthAttachment::Plain));
+        assert!(!rescales_with_depth([1, 0], DepthAttachment::Halved));
+        assert!(!rescales_with_depth([1, 0], DepthAttachment::Plain));
     }
 }

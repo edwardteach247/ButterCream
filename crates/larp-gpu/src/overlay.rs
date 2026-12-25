@@ -1811,7 +1811,7 @@ pub(crate) use copy::{CompositePanel, CompositePrep, Held, prepare_composite, re
 /// one triangle whose pixel shader reads the picture from an upload
 /// buffer (after Darner's see-through pass, host/overlay.rs).
 mod blend {
-    use std::sync::atomic::{AtomicU8, Ordering};
+    use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
     use std::sync::{Mutex, OnceLock};
 
     use windows::Win32::Foundation::RECT;
@@ -1821,10 +1821,15 @@ mod blend {
 
     use crate::host::Host;
 
-    const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=8, b0), SRV(t0)"
-cbuffer Set : register(b0) { uint left; uint top; uint pitch; uint linear_light; uint wide; uint high; uint pq; float paper_white; };
+    pub(super) const HEADER_SLOTS: usize = 256;
+    pub(super) const HEADER_STRIDE: usize = 256;
+
+    pub(super) const SOURCE: &str = r#"
+#define RS "SRV(t0), SRV(t1)"
 ByteAddressBuffer picture : register(t0);
+// Per-panel header in bytes 0..32 of its own ByteAddressBuffer instead of root constants:
+// under NVIDIA Reflex, multi-panel draws (F9 + F10 + toast) cross-read root constants (121-cointosser).
+ByteAddressBuffer header : register(t1);
 static const float PQ_M1 = 0.1593017578125, PQ_M2 = 78.84375;
 static const float PQ_C1 = 0.8359375, PQ_C2 = 18.8515625, PQ_C3 = 18.6875;
 static const float3x3 BT709_TO_BT2020 = {
@@ -1838,6 +1843,11 @@ float4 corner(uint i : SV_VertexID) : SV_Position {
 }
 [RootSignature(RS)]
 float4 shade(float4 at : SV_Position) : SV_Target {
+    uint4 h0 = header.Load4(0);
+    uint4 h1 = header.Load4(16);
+    uint left = h0.x, top = h0.y, pitch = h0.z, linear_light = h0.w;
+    uint wide = h1.x, high = h1.y, pq = h1.z;
+    float paper_white = asfloat(h1.w);
     // Kept inside the picture: helper lanes past its edge must not read
     // outside the buffer (a root view has no bounds check).
     uint2 p = uint2(clamp(int2(at.xy) - int2(left, top), int2(0, 0), int2(wide, high) - 1));
@@ -1860,10 +1870,40 @@ float4 shade(float4 at : SV_Position) : SV_Target {
 }
 "#;
 
+    #[inline]
+    pub(super) fn pack_panel_header(
+        at: (u32, u32),
+        pitch: u32,
+        linear: u32,
+        size: (u32, u32),
+        pq: u32,
+        paper_white: f32,
+    ) -> [u32; 8] {
+        [at.0, at.1, pitch, linear, size.0.max(1), size.1.max(1), pq, paper_white.to_bits()]
+    }
+
+    #[inline]
+    pub(super) fn header_slot_offset(ticket: usize) -> usize {
+        (ticket % HEADER_SLOTS) * HEADER_STRIDE
+    }
+
+    struct HeaderRing {
+        _buffer: ID3D12Resource,
+        gpu_va: u64,
+        data: *mut u8,
+        next: AtomicUsize,
+    }
+    // SAFETY: UPLOAD buffer is persistently mapped in GENERIC_READ; each draw claims a
+    // distinct 256-byte-aligned slot atomically before writing bytes 0..32.
+    unsafe impl Send for HeaderRing {}
+    // SAFETY: as above.
+    unsafe impl Sync for HeaderRing {}
+
     struct Pass {
         root: ID3D12RootSignature,
         vs: Vec<u8>,
         ps: Vec<u8>,
+        headers: HeaderRing,
         /// Lock-free probed/ready bitmask across the 4 supported swapchain formats
         /// (`bits 0..4 = probed`, `bits 4..8 = ready`).
         ready_mask: AtomicU8,
@@ -1882,7 +1922,19 @@ float4 shade(float4 at : SV_Position) : SV_Target {
                 let ps = crate::host::compile(SOURCE, s!("shade"), s!("ps_5_1"))?;
                 // SAFETY: the root signature is inside the pixel shader.
                 let root: ID3D12RootSignature = unsafe { host.device.CreateRootSignature(0, &ps[..])? };
-                Ok(Pass { root, vs, ps, ready_mask: AtomicU8::new(0), made: Mutex::default() })
+                let bytes = (HEADER_SLOTS * HEADER_STRIDE) as u64;
+                let (buffer, data) = host
+                    .upload_buffer(crate::hostmem::Pool::Upload, bytes)
+                    .ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_OUTOFMEMORY))?;
+                // SAFETY: live committed upload buffer.
+                let gpu_va = unsafe { buffer.GetGPUVirtualAddress() };
+                let headers = HeaderRing {
+                    _buffer: buffer,
+                    gpu_va,
+                    data,
+                    next: AtomicUsize::new(0),
+                };
+                Ok(Pass { root, vs, ps, headers, ready_mask: AtomicU8::new(0), made: Mutex::default() })
             };
             made().inspect_err(|e| tracing::warn!(error = %e, "overlay: no blend pass, the menu is drawn solid")).ok()
         })
@@ -1996,15 +2048,22 @@ float4 shade(float4 at : SV_Position) : SV_Target {
         let linear = u32::from(format == DXGI_FORMAT_R16G16B16A16_FLOAT);
         let pq = u32::from(format == DXGI_FORMAT_R10G10B10A2_UNORM && crate::hdr::hdr_pq_active());
         let pw = if crate::hdr::hdr_active() { crate::hdr::paper_white() } else { 80.0 };
-        let words = [at.0, at.1, pitch, linear, size.0.max(1), size.1.max(1), pq, pw.to_bits()];
+        let words = pack_panel_header(at, pitch, linear, size, pq, pw);
+        let offset = header_slot_offset(pass.headers.next.fetch_add(1, Ordering::Relaxed));
+        let header_va = pass.headers.gpu_va + offset as u64;
         let rect = RECT {
             left: at.0 as i32,
             top: at.1 as i32,
             right: (at.0 + size.0).min(width) as i32,
             bottom: (at.1 + size.1).min(height) as i32,
         };
-        // SAFETY: an open list; live resources; the pass lives as long as the process.
+        // SAFETY: an open list; live resources; the pass (and its HeaderRing) lives as long
+        // as the process; `offset + 32 <= HEADER_SLOTS * HEADER_STRIDE`.
         unsafe {
+            let dst = pass.headers.data.add(offset).cast::<u32>();
+            std::ptr::copy_nonoverlapping(words.as_ptr(), dst, words.len());
+            #[cfg(target_arch = "x86_64")]
+            std::arch::x86_64::_mm_sfence();
             if *state != D3D12_RESOURCE_STATE_RENDER_TARGET {
                 crate::barriers::record_state_transitions(
                     list,
@@ -2014,8 +2073,8 @@ float4 shade(float4 at : SV_Position) : SV_Target {
             }
             list.SetGraphicsRootSignature(&pass.root);
             list.SetPipelineState(&pipeline);
-            list.SetGraphicsRoot32BitConstants(0, words.len() as u32, words.as_ptr().cast(), 0);
-            list.SetGraphicsRootShaderResourceView(1, picture.GetGPUVirtualAddress());
+            list.SetGraphicsRootShaderResourceView(0, picture.GetGPUVirtualAddress());
+            list.SetGraphicsRootShaderResourceView(1, header_va);
             list.OMSetRenderTargets(1, Some(&rtv), false, None);
             list.RSSetViewports(&[D3D12_VIEWPORT {
                 TopLeftX: 0.0,
@@ -3183,5 +3242,23 @@ mod palette_and_slider_tests {
         gate.reset();
         // Mid-play big load (>= 2000): shows immediately and marks loading.
         assert_eq!(gate.evaluate(t0, 500, Some(2500), 2000), (true, true));
+    }
+
+    #[test]
+    fn blend_shader_uses_per_panel_header_srv_and_compiles() {
+        assert!(!blend::SOURCE.contains("RootConstants"), "overlay blend must not use root constants under Reflex");
+        assert!(blend::SOURCE.contains("SRV(t0), SRV(t1)"));
+        assert!(blend::SOURCE.contains("header.Load4(0)"));
+        assert!(blend::SOURCE.contains("header.Load4(16)"));
+        let hdr = blend::pack_panel_header((12, 34), 1024, 1, (0, 200), 1, 203.0);
+        assert_eq!(hdr, [12, 34, 1024, 1, 1, 200, 1, 203.0f32.to_bits()]);
+        assert_eq!(blend::header_slot_offset(0), 0);
+        assert_eq!(blend::header_slot_offset(1), blend::HEADER_STRIDE);
+        assert_eq!(blend::header_slot_offset(blend::HEADER_SLOTS), 0);
+        assert_eq!(blend::header_slot_offset(3) % 256, 0);
+        let vs = crate::host::compile(blend::SOURCE, windows::core::s!("corner"), windows::core::s!("vs_5_1"));
+        let ps = crate::host::compile(blend::SOURCE, windows::core::s!("shade"), windows::core::s!("ps_5_1"));
+        assert!(vs.is_ok(), "overlay blend VS failed: {:?}", vs.err());
+        assert!(ps.is_ok(), "overlay blend PS failed: {:?}", ps.err());
     }
 }
