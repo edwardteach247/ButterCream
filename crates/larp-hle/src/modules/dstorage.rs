@@ -56,6 +56,16 @@ pub mod score {
     pub use super::notice::{dropped, enable, enabled, frame, held, observe_queue, oldest_us};
 }
 
+/// Records whether an `.asi`/`.dll` mod hooked `NtReadFile` (`FN2-IO.4`).
+pub fn set_ntreadfile_hooked(hooked: bool) {
+    ioring::set_ntreadfile_hooked(hooked);
+}
+
+/// Returns `true` when an `.asi`/`.dll` mod hooked `NtReadFile` (`FN2-IO.4`).
+pub fn ntreadfile_hooked() -> bool {
+    ioring::ntreadfile_hooked()
+}
+
 use stats::{Phase, Served, Stamp};
 
 use super::xasync::{E_INVALIDARG, E_NOTIMPL, E_PENDING};
@@ -3369,6 +3379,9 @@ fn native_ioring_v3_available() -> bool {
 }
 
 fn ioring_v3_enabled() -> bool {
+    if ioring::ntreadfile_hooked() {
+        return false;
+    }
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let asked = parse_ioring_v3_override(
@@ -4655,9 +4668,10 @@ fn work(
     let mut is_below_normal = false;
     let mut backlog_unpinned = false;
     let do_prefetch = prefetch_enabled();
-    let use_ioring = ioring_v3_enabled();
+    let ntreadfile_hooked = ioring::ntreadfile_hooked();
+    let use_ioring = !ntreadfile_hooked && ioring_v3_enabled();
     let mip_normal = mip_normal_priority_enabled();
-    let par_large = par_large_enabled();
+    let par_large = !ntreadfile_hooked && par_large_enabled();
     let bulk_prio = bulk_prio_enabled();
     let usable_cpus = larp_gpu::cpus::usable();
     let unified_on = larp_gpu::gpu_decomp::global_pool::is_installed();
@@ -8576,8 +8590,12 @@ fn read_entry_into(entry: &File, offset: u64, out: &mut [u8], use_ioring: bool) 
     if out.is_empty() {
         return Ok(());
     }
+    let hooked = ioring::ntreadfile_hooked();
+    let use_ioring = use_ioring && !hooked;
     let foreground = READ_FOREGROUND.get();
-    if let Some(res) = read_from_unbuffered(entry, offset, out, use_ioring, foreground) {
+    if !hooked
+        && let Some(res) = read_from_unbuffered(entry, offset, out, use_ioring, foreground)
+    {
         if res.is_ok() || !should_retry_unbuffered_as_buffered(out.len()) {
             return res;
         }
@@ -8592,10 +8610,15 @@ fn read_entry_into(entry: &File, offset: u64, out: &mut [u8], use_ioring: bool) 
         }
     }
     let small_non_ioring = !use_ioring && out.len() < UNBUFFERED_MIN_BYTES;
-    let ov_handle = (!small_non_ioring)
+    let ov_handle = (!hooked && !small_non_ioring)
         .then(|| entry.overlapped_for(foreground))
         .flatten();
-    let path = buffered_read_path(use_ioring, overlapped_io_enabled(), ov_handle.is_some(), out.len());
+    let path = buffered_read_path(
+        use_ioring,
+        !hooked && overlapped_io_enabled(),
+        ov_handle.is_some(),
+        out.len(),
+    );
     if path == BufferedReadPath::Win32SyncShared {
         NON_IORING_SMALL_SYNC_READS.fetch_add(1, Ordering::Relaxed);
     }

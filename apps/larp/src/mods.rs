@@ -32,7 +32,217 @@ const NVIDIA_VENDOR_ID: u32 = 0x10DE;
 
 static MFG_LOADED: AtomicBool = AtomicBool::new(false);
 static DLSS_UNLOCKED_LOADED: AtomicBool = AtomicBool::new(false);
+static NTREADFILE_HOOKED: AtomicBool = AtomicBool::new(false);
 static WINMM_PROXY: OnceLock<PathBuf> = OnceLock::new();
+
+/// Returns `true` when an `.asi`/`.dll` mod hooked `NtReadFile` (`FN2-IO.4`).
+#[allow(dead_code)]
+pub fn ntreadfile_hooked() -> bool {
+    NTREADFILE_HOOKED.load(Ordering::Acquire)
+}
+
+/// Detects common x86-64 inline JMP/CALL/push-ret/int3 detour prologues on
+/// `ntdll!NtReadFile` (or `kernelbase!ReadFile`) without false-positiving on
+/// legitimate unhooked syscall stubs across Windows builds.
+fn looks_like_inline_hook(prologue: &[u8]) -> bool {
+    match prologue {
+        [0xE9, ..] | [0xEB, ..] | [0xCC, ..] => true,
+        [0xFF, 0x25, ..] | [0xFF, 0x15, ..] => true,
+        [0x48, 0xB8, _, _, _, _, _, _, _, _, 0xFF, 0xE0, ..] => true,
+        [0x49, 0xBB, _, _, _, _, _, _, _, _, 0x41, 0xFF, 0xE3, ..] => true,
+        [0x49, 0xBA, _, _, _, _, _, _, _, _, 0x41, 0xFF, 0xE2, ..] => true,
+        [0x68, _, _, _, _, 0xC3, ..] => true,
+        _ => false,
+    }
+}
+
+/// Pure evaluation of IAT redirections and inline detours for `NtReadFile`.
+fn evaluate_ntreadfile_hook(
+    kernelbase_iat: Option<usize>,
+    exe_iat: Option<usize>,
+    ntdll_ntreadfile: Option<usize>,
+    ntdll_prologue: &[u8],
+    kernelbase_readfile_prologue: &[u8],
+) -> Option<&'static str> {
+    if let Some(expected) = ntdll_ntreadfile {
+        if kernelbase_iat.is_some_and(|slot| slot != expected) {
+            return Some("kernelbase_iat");
+        }
+        if exe_iat.is_some_and(|slot| slot != expected) {
+            return Some("exe_iat");
+        }
+    }
+    if looks_like_inline_hook(ntdll_prologue) {
+        return Some("ntdll_inline");
+    }
+    if looks_like_inline_hook(kernelbase_readfile_prologue) {
+        return Some("kernelbase_readfile_inline");
+    }
+    None
+}
+
+/// Bounds-checked PE32+ import-address-table slot lookup within a mapped image slice.
+/// Returns the RVA of the IAT slot for `(dll_name, func_name)` if present.
+fn pe_iat_slot_rva(image: &[u8], dll_name: &[u8], func_name: &[u8]) -> Option<usize> {
+    let read_u16 = |off: usize| -> Option<u16> {
+        let s = image.get(off..off.checked_add(2)?)?;
+        Some(u16::from_le_bytes([s[0], s[1]]))
+    };
+    let read_u32 = |off: usize| -> Option<u32> {
+        let s = image.get(off..off.checked_add(4)?)?;
+        Some(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+    };
+    let read_u64 = |off: usize| -> Option<u64> {
+        let s = image.get(off..off.checked_add(8)?)?;
+        Some(u64::from_le_bytes(s.try_into().ok()?))
+    };
+    let read_cstr = |off: usize| -> Option<&[u8]> {
+        let tail = image.get(off..image.len().min(off.saturating_add(128)))?;
+        let end = tail.iter().position(|&b| b == 0)?;
+        Some(&tail[..end])
+    };
+    if image.get(0..2) != Some(b"MZ") {
+        return None;
+    }
+    let pe_off = read_u32(0x3C)? as usize;
+    if image.get(pe_off..pe_off.checked_add(4)?) != Some(b"PE\0\0") {
+        return None;
+    }
+    let opt_size = read_u16(pe_off.checked_add(20)?)? as usize;
+    let opt_off = pe_off.checked_add(24)?;
+    if opt_size < 0x80 || read_u16(opt_off)? != 0x20B {
+        return None;
+    }
+    let import_rva = read_u32(opt_off + 0x78)? as usize;
+    let import_size = read_u32(opt_off + 0x7C)? as usize;
+    if import_rva == 0 || import_size < 20 {
+        return None;
+    }
+    let mut entry = import_rva;
+    let end = import_rva.checked_add(import_size)?.min(image.len());
+    while entry.checked_add(20)? <= end {
+        let int_rva = read_u32(entry)? as usize;
+        let name_rva = read_u32(entry + 12)? as usize;
+        let iat_rva = read_u32(entry + 16)? as usize;
+        if int_rva == 0 && name_rva == 0 && iat_rva == 0 {
+            break;
+        }
+        if int_rva != 0
+            && name_rva != 0
+            && iat_rva != 0
+            && read_cstr(name_rva).is_some_and(|n| n.eq_ignore_ascii_case(dll_name))
+        {
+            for i in 0..4096usize {
+                let thunk = read_u64(int_rva.checked_add(i.checked_mul(8)?)?)?;
+                if thunk == 0 {
+                    break;
+                }
+                if thunk >> 63 == 0 {
+                    let hint_name = usize::try_from(thunk).ok()?;
+                    if read_cstr(hint_name.checked_add(2)?) == Some(func_name) {
+                        return iat_rva.checked_add(i.checked_mul(8)?);
+                    }
+                }
+            }
+        }
+        entry += 20;
+    }
+    None
+}
+
+#[cfg(windows)]
+unsafe fn pe_iat_entry_value(base: usize, dll_name: &[u8], func_name: &[u8]) -> Option<usize> {
+    if base == 0 {
+        return None;
+    }
+    // SAFETY: `base` is a loaded PE32+ module handle whose `SizeOfImage` bounds its mapping.
+    unsafe {
+        let dos = std::slice::from_raw_parts(base as *const u8, 0x40);
+        if &dos[0..2] != b"MZ" {
+            return None;
+        }
+        let pe_off = u32::from_le_bytes(dos[0x3C..0x40].try_into().ok()?) as usize;
+        if pe_off > 0x10_0000 {
+            return None;
+        }
+        let hdr = std::slice::from_raw_parts((base + pe_off) as *const u8, 0x90);
+        if &hdr[0..4] != b"PE\0\0" || u16::from_le_bytes(hdr[24..26].try_into().ok()?) != 0x20B {
+            return None;
+        }
+        let size_of_image = u32::from_le_bytes(hdr[24 + 0x38..24 + 0x3C].try_into().ok()?) as usize;
+        if size_of_image < pe_off + 0x90 {
+            return None;
+        }
+        let image = std::slice::from_raw_parts(base as *const u8, size_of_image);
+        let slot_rva = pe_iat_slot_rva(image, dll_name, func_name)?;
+        if slot_rva.checked_add(std::mem::size_of::<usize>())? > size_of_image {
+            return None;
+        }
+        Some(((base + slot_rva) as *const usize).read_unaligned())
+    }
+}
+
+/// Inspects `kernelbase.dll` IAT, host EXE IAT, `ntdll!NtReadFile`, and `kernelbase!ReadFile`
+/// once after mod loading finishes (including clean zero-mod startups) so `IoRing` falls back
+/// automatically when an `.asi`/`.dll` mod intercepts file reads (`FN2-IO.4`, `09-darner`).
+fn detect_ntreadfile_hook() {
+    #[cfg(windows)]
+    let reason = {
+        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+        use windows_sys::core::w;
+
+        // SAFETY: inspecting permanent OS modules (`ntdll.dll`, `kernelbase.dll`, host EXE).
+        unsafe {
+            let ntdll = GetModuleHandleW(w!("ntdll.dll"));
+            let kernelbase = GetModuleHandleW(w!("kernelbase.dll"));
+            let exe = GetModuleHandleW(std::ptr::null());
+            let ntdll_ntreadfile = if !ntdll.is_null() {
+                GetProcAddress(ntdll, c"NtReadFile".as_ptr().cast()).map(|f| f as usize)
+            } else {
+                None
+            };
+            let kernelbase_readfile = if !kernelbase.is_null() {
+                GetProcAddress(kernelbase, c"ReadFile".as_ptr().cast()).map(|f| f as usize)
+            } else {
+                None
+            };
+            let mut ntdll_bytes = [0u8; 16];
+            let ntdll_prologue = match ntdll_ntreadfile {
+                Some(addr) if addr != 0 => {
+                    std::ptr::copy_nonoverlapping(addr as *const u8, ntdll_bytes.as_mut_ptr(), 16);
+                    &ntdll_bytes[..]
+                }
+                _ => &[],
+            };
+            let mut rf_bytes = [0u8; 16];
+            let rf_prologue = match kernelbase_readfile {
+                Some(addr) if addr != 0 => {
+                    std::ptr::copy_nonoverlapping(addr as *const u8, rf_bytes.as_mut_ptr(), 16);
+                    &rf_bytes[..]
+                }
+                _ => &[],
+            };
+            let kernelbase_iat = pe_iat_entry_value(kernelbase as usize, b"ntdll.dll", b"NtReadFile");
+            let exe_iat = pe_iat_entry_value(exe as usize, b"ntdll.dll", b"NtReadFile");
+            evaluate_ntreadfile_hook(kernelbase_iat, exe_iat, ntdll_ntreadfile, ntdll_prologue, rf_prologue)
+        }
+    };
+    #[cfg(not(windows))]
+    let reason: Option<&'static str> = None;
+
+    let hooked = reason.is_some();
+    NTREADFILE_HOOKED.store(hooked, Ordering::Release);
+    larp_hle::modules::dstorage::set_ntreadfile_hooked(hooked);
+    if let Some(reason) = reason {
+        tracing::info!(
+            ntreadfile_hooked = true,
+            reason,
+            "dstorage_io: ntreadfile_hooked=true — falling back off IoRing to synchronous Win32 ReadFile handles for mod compatibility"
+        );
+    } else {
+        tracing::info!(ntreadfile_hooked = false, "dstorage_io: ntreadfile_hooked=false");
+    }
+}
 
 #[allow(dead_code)]
 pub fn mfg_loaded() -> bool {
@@ -952,6 +1162,7 @@ pub fn load_all(host: crate::host_name::Guard) {
     } else {
         load_from_skipping(&dirs, &preloaded, (pre_loaded, pre_failed), load_library, report);
     }
+    detect_ntreadfile_hook();
     drop(host);
 }
 
@@ -1387,5 +1598,54 @@ mod tests {
         assert!(events.contains(&ModEvent::Loaded(p_native)));
         assert!(events.contains(&ModEvent::SkippedWrongLoader(p_viper, WrongLoaderKind::Viper.message())));
         assert!(events.contains(&ModEvent::SkippedWrongLoader(p_zrox, WrongLoaderKind::Zrox.message())));
+    }
+
+    #[test]
+    fn ntreadfile_inline_hook_and_iat_detection() {
+        use super::{evaluate_ntreadfile_hook, looks_like_inline_hook, pe_iat_slot_rva};
+
+        // Typical unhooked Win11 x64 ntdll!NtReadFile syscall stub.
+        let clean_syscall = [0x4C, 0x8B, 0xD1, 0xB8, 0x06, 0x00, 0x00, 0x00, 0xF6, 0x04, 0x25, 0x08, 0x03, 0xFE, 0x7F, 0x01];
+        assert!(!looks_like_inline_hook(&clean_syscall));
+        assert!(!looks_like_inline_hook(&[]));
+
+        // Common inline hook / detour encodings.
+        assert!(looks_like_inline_hook(&[0xE9, 0x10, 0x20, 0x30, 0x40]));
+        assert!(looks_like_inline_hook(&[0xEB, 0x05]));
+        assert!(looks_like_inline_hook(&[0xFF, 0x25, 0x00, 0x00, 0x00, 0x00]));
+        assert!(looks_like_inline_hook(&[0xFF, 0x15, 0x00, 0x00, 0x00, 0x00]));
+        assert!(looks_like_inline_hook(&[0x48, 0xB8, 1, 2, 3, 4, 5, 6, 7, 8, 0xFF, 0xE0]));
+        assert!(looks_like_inline_hook(&[0x49, 0xBB, 1, 2, 3, 4, 5, 6, 7, 8, 0x41, 0xFF, 0xE3]));
+        assert!(looks_like_inline_hook(&[0x68, 0x11, 0x22, 0x33, 0x44, 0xC3]));
+        assert!(looks_like_inline_hook(&[0xCC, 0x90, 0x90]));
+
+        // Evaluation matrix: unhooked vs IAT redirection vs inline detour.
+        assert_eq!(evaluate_ntreadfile_hook(Some(0x1000), Some(0x1000), Some(0x1000), &clean_syscall, &clean_syscall), None);
+        assert_eq!(evaluate_ntreadfile_hook(None, None, Some(0x1000), &clean_syscall, &[]), None);
+        assert_eq!(evaluate_ntreadfile_hook(Some(0x2000), Some(0x1000), Some(0x1000), &clean_syscall, &[]), Some("kernelbase_iat"));
+        assert_eq!(evaluate_ntreadfile_hook(Some(0x1000), Some(0x3000), Some(0x1000), &clean_syscall, &[]), Some("exe_iat"));
+        assert_eq!(evaluate_ntreadfile_hook(Some(0x1000), Some(0x1000), Some(0x1000), &[0xE9, 0, 0, 0, 0], &[]), Some("ntdll_inline"));
+        assert_eq!(evaluate_ntreadfile_hook(Some(0x1000), Some(0x1000), Some(0x1000), &clean_syscall, &[0xFF, 0x25, 0, 0, 0, 0]), Some("kernelbase_readfile_inline"));
+
+        // Synthetic PE32+ image with mapped RVAs == file offsets for bounds-checked IAT lookup.
+        let mut img = vec![0u8; 0x600];
+        img[0..2].copy_from_slice(b"MZ");
+        img[0x3C..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        img[0x80..0x84].copy_from_slice(b"PE\0\0");
+        img[0x80 + 20..0x80 + 22].copy_from_slice(&0xF0u16.to_le_bytes());
+        let opt = 0x80 + 24;
+        img[opt..opt + 2].copy_from_slice(&0x20Bu16.to_le_bytes());
+        img[opt + 0x78..opt + 0x7C].copy_from_slice(&0x200u32.to_le_bytes()); // Import dir RVA
+        img[opt + 0x7C..opt + 0x80].copy_from_slice(&40u32.to_le_bytes()); // Import dir size
+        // IMAGE_IMPORT_DESCRIPTOR at 0x200 -> INT at 0x240, DLL name at 0x260, IAT at 0x280.
+        img[0x200..0x204].copy_from_slice(&0x240u32.to_le_bytes());
+        img[0x20C..0x210].copy_from_slice(&0x260u32.to_le_bytes());
+        img[0x210..0x214].copy_from_slice(&0x280u32.to_le_bytes());
+        img[0x240..0x248].copy_from_slice(&0x2A0u64.to_le_bytes()); // Hint/Name at 0x2A0
+        img[0x260..0x26A].copy_from_slice(b"NTDLL.DLL\0");
+        img[0x2A2..0x2AD].copy_from_slice(b"NtReadFile\0");
+        assert_eq!(pe_iat_slot_rva(&img, b"ntdll.dll", b"NtReadFile"), Some(0x280));
+        assert_eq!(pe_iat_slot_rva(&img, b"ntdll.dll", b"OtherFunc"), None);
+        assert_eq!(pe_iat_slot_rva(&img[..32], b"ntdll.dll", b"NtReadFile"), None);
     }
 }

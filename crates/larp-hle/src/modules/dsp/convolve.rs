@@ -2211,6 +2211,52 @@ impl Convolver {
         self.ir.silent
     }
 
+    /// Clears all delay-line history and sparse active-partition tracking while
+    /// preserving the parsed IR spectrum and any working-set pins.
+    pub(super) fn reset(&mut self) {
+        if !self.x_re.is_empty() {
+            zero_f32(&mut self.x_re);
+        }
+        if !self.x_im.is_empty() {
+            zero_f32(&mut self.x_im);
+        }
+        if !self.x_tiled.is_empty() {
+            zero_f32(&mut self.x_tiled);
+        }
+        self.dense_synced = self.x_tiled.is_empty();
+        self.inputs_nonzero.fill(false);
+        self.active_inputs = 0;
+        self.active_pairs.clear();
+        #[cfg(target_arch = "x86_64")]
+        self.active_tiled_pairs.clear();
+        self.head = 0;
+    }
+
+    #[cfg(test)]
+    pub(super) fn corrupt_state_for_test(&mut self, value: f32) {
+        if !self.x_tiled.is_empty() {
+            self.x_tiled.fill(value);
+        }
+        if !self.x_re.is_empty() {
+            self.x_re.fill(value);
+        }
+        if !self.x_im.is_empty() {
+            self.x_im.fill(value);
+        }
+        self.inputs_nonzero.fill(true);
+        self.active_inputs = self.ir.parts;
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_state_clean(&self) -> bool {
+        self.active_inputs == 0
+            && self.head == 0
+            && self.inputs_nonzero.iter().all(|&nz| !nz)
+            && self.x_re.iter().all(|&x| x == 0.0)
+            && self.x_im.iter().all(|&x| x == 0.0)
+            && self.x_tiled.iter().all(|&x| x == 0.0)
+    }
+
     #[cfg(test)]
     pub(super) fn spectrum_ptr(&self) -> *const IrSpectrum {
         Arc::as_ptr(&self.ir)
