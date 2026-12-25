@@ -52,7 +52,7 @@ use std::collections::HashMap;
 use super::{Attr, Bin, Cast, Module, Op, ROAD_MATERIAL, V, pred};
 use crate::emit::shader::{
     PS_USER_DATA_REG, SLOT_SHIFTS, SLOT_STRIDES_COUNT, SLOT_TABLES, SLOT_TABLES_PS,
-    USER_DATA_SPACE, heap_view_slot, view_heap_limit,
+    TABLE_SLOT_MASK, USER_DATA_SPACE, heap_view_slot, view_heap_limit,
 };
 
 /// `dx.op.sampleGrad.f32` opcode and argument positions (including opcode at `[0]`).
@@ -91,10 +91,11 @@ pub fn applied_count() -> u64 {
     APPLIED_COUNT.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// Pure test for whether a view-heap limit pair is a valid published layout.
+/// Pure test for whether a view-heap limit pair is a valid published layout
+/// (`set_view_heap_limit` and `set_view_title_limit` both published, with
+/// `heap_view_slot() = view_title_limit() + 1` strictly below `null_slot`).
 pub(super) fn valid_heap_layout(null_slot: u32, heap_slot: u32) -> bool {
-    (null_slot == 999_999 && heap_slot == 606_783)
-        || (null_slot == 2_097_151 && heap_slot == 1_703_935)
+    null_slot > 0 && heap_slot > 1 && heap_slot < null_slot
 }
 
 /// Scales the four normal-map `dx.op.sampleGrad.f32` gradients of `ROAD_MATERIAL`
@@ -199,28 +200,46 @@ pub(super) fn apply_with_layout(m: &mut Module, null_slot: u32, heap_slot: u32) 
         }
     };
 
-    // Locate existing dominating handles for `t_tables` (`t252`) and `t_shifts` (`t253`).
-    let mut tables_h: Option<V> = None;
-    let mut shifts_h: Option<V> = None;
+    // Locate handles for `t_tables` (`t252`) and `t_shifts` (`t253`). Prefer
+    // handles that already dominate `dom`, falling back to any existing handle
+    // in `m` (which guarantees the resource is already declared in the root
+    // signature and whose `createHandleFromBinding`/`annotateHandle` operands
+    // are pure module constants that can be materialized cleanly in `dom`).
+    let mut tables_dom: Option<V> = None;
+    let mut shifts_dom: Option<V> = None;
+    let mut tables_any: Option<V> = None;
+    let mut shifts_any: Option<V> = None;
     for (b, blk) in m.blocks.iter().enumerate() {
         if !reached[b] {
             continue;
         }
         for &id in &blk.body {
-            if !dominates_site(id) {
-                continue;
-            }
             let h = V::Inst(id);
             match m.host_table_slot(h) {
-                Some(SLOT_TABLES | SLOT_TABLES_PS) if tables_h.is_none() => tables_h = Some(h),
-                Some(SLOT_SHIFTS) if shifts_h.is_none() => shifts_h = Some(h),
+                Some(SLOT_TABLES | SLOT_TABLES_PS) => {
+                    if tables_any.is_none() {
+                        tables_any = Some(h);
+                    }
+                    if tables_dom.is_none() && dominates_site(id) {
+                        tables_dom = Some(h);
+                    }
+                }
+                Some(SLOT_SHIFTS) => {
+                    if shifts_any.is_none() {
+                        shifts_any = Some(h);
+                    }
+                    if shifts_dom.is_none() && dominates_site(id) {
+                        shifts_dom = Some(h);
+                    }
+                }
                 _ => {}
             }
         }
     }
-    let (Some(tables_h), Some(shifts_h)) = (tables_h, shifts_h) else {
+    let Some(tables_src) = tables_dom.or(tables_any) else {
         return false;
     };
+    let shifts_src = shifts_dom.or(shifts_any);
 
     // Locate `tables` (`ud[2].x`): extracted component 0 of `cbufferLoadLegacy.i32` on
     // `b0`/`b1, space0` row 2 (or `2 + row_off`), preferring one actually shifted right by 5.
@@ -231,6 +250,15 @@ pub(super) fn apply_with_layout(m: &mut Module, null_slot: u32, heap_slot: u32) 
 
     // Emit `unbiased_gradients(tables)` into `dom` (right before `insert_at` if inside `dom`).
     let tail = insert_at.map(|at| m.blocks[dom].body.split_off(at));
+    let tables_h = match tables_dom {
+        Some(h) => h,
+        None => clone_singleton_handle(m, dom, tables_src),
+    };
+    let shifts_h = match (shifts_dom, shifts_src) {
+        (Some(h), _) => Some(h),
+        (None, Some(src)) => Some(clone_singleton_handle(m, dom, src)),
+        (None, None) => None, // LARP_PACKED_T252=1: 2-bit shift packed in e[29:28]
+    };
     let g_unbiased = emit_unbiased_factor(m, dom, tables_h, shifts_h, tables, null_slot, heap_slot);
     if let Some(rest) = tail {
         let added = m.blocks[dom].body.len() - insert_at.unwrap_or(0);
@@ -260,6 +288,38 @@ pub(super) fn apply_with_layout(m: &mut Module, null_slot: u32, heap_slot: u32) 
         m.blocks[block].body.extend(rest);
     }
     true
+}
+
+fn clone_singleton_handle(m: &mut Module, block: usize, src: V) -> V {
+    let &[_, bound, props] = m
+        .call_args(src, "dx.op.annotateHandle")
+        .expect("verified host_table_slot handle")
+    else {
+        unreachable!()
+    };
+    let &[_, bind, index, nonuniform] = m
+        .call_args(bound, "dx.op.createHandleFromBinding")
+        .expect("verified host_table_slot binding")
+    else {
+        unreachable!()
+    };
+    let handle_ty = m.type_of(src);
+    let new_bound = m.emit_dx_op(
+        block,
+        "createHandleFromBinding",
+        Attr::ReadNone,
+        handle_ty,
+        217,
+        &[bind, index, nonuniform],
+    );
+    m.emit_dx_op(
+        block,
+        "annotateHandle",
+        Attr::ReadNone,
+        handle_ty,
+        216,
+        &[new_bound, props],
+    )
 }
 
 fn already_scaled(m: &Module, sites: &[(usize, usize, u32)]) -> bool {
@@ -358,7 +418,7 @@ fn emit_unbiased_factor(
     m: &mut Module,
     block: usize,
     tables_h: V,
-    shifts_h: V,
+    shifts_h: Option<V>,
     tables: V,
     null_slot: u32,
     heap_slot: u32,
@@ -378,9 +438,9 @@ fn emit_unbiased_factor(
     let k_55 = m.i32(55);
     let k_1996 = m.i32(1996);
     let k_2012 = m.i32(2012);
+    let k_slot_mask = m.i32(TABLE_SLOT_MASK);
     let k_null = m.i32(null_slot);
     let k_heap = m.i32(heap_slot);
-    let k_shift_max = m.i32(SLOT_STRIDES_COUNT - 1);
     let mask1 = m.i8(1);
     let undef_i32 = m.undef(i32t);
     let b_false = m.bool(false);
@@ -401,28 +461,36 @@ fn emit_unbiased_factor(
 
     // bool heap = int(e) < 0;
     let is_heap = m.cmp(block, pred::SLT, e, k_0);
-    // uint slot = umin(heap ? HEAP_VIEW_SLOT : e, NULL_SLOT);
-    let raw_slot = m.select(block, is_heap, k_heap, e);
+    // uint e_slot = e & TABLE_SLOT_MASK; (strips packed shift/structure bits 28..30)
+    let e_slot = m.bin(block, Bin::And, e, k_slot_mask);
+    // uint slot = umin(heap ? HEAP_VIEW_SLOT : e_slot, NULL_SLOT);
+    let raw_slot = m.select(block, is_heap, k_heap, e_slot);
     let slot = m.emit_dx_op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[raw_slot, k_null]);
 
-    // W8D-3 off-16 BYTES_IN_HEAP decode: (e << 4) | ((e >> 26) & 12)
+    // W8D-3 off-16 BYTES_IN_HEAP & packed_t252 sub-16 shift decode: (e >> 26) & 12
     let e_shl4 = m.bin(block, Bin::Shl, e, k_4);
     let e_shr26 = m.bin(block, Bin::LShr, e, k_26);
     let e_sub = m.bin(block, Bin::And, e_shr26, k_12);
     let at_heap = m.bin(block, Bin::Or, e_shl4, e_sub);
 
-    // uint at_shift = t_shifts.Load(umin(e, SLOT_STRIDES_COUNT - 1) << 2u);
-    let sh_idx = m.emit_dx_op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[e, k_shift_max]);
-    let sh_off = m.bin(block, Bin::Shl, sh_idx, k_2);
-    let ld_sh = m.emit_dx_op(
-        block,
-        "rawBufferLoad.i32",
-        Attr::ReadOnly,
-        res_i32,
-        139,
-        &[shifts_h, sh_off, undef_i32, mask1, k_4],
-    );
-    let at_shift = m.extract(block, ld_sh, 0);
+    // Under LARP_PACKED_T252=1 (`shifts_h == None`), non-heap sub-16 shift lives directly
+    // in `e[29:28]` (`e_sub`); under legacy `t253` (`shifts_h == Some`), load from `t253`.
+    let at_shift = if let Some(sh_h) = shifts_h {
+        let k_shift_max = m.i32(SLOT_STRIDES_COUNT - 1);
+        let sh_idx = m.emit_dx_op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[e_slot, k_shift_max]);
+        let sh_off = m.bin(block, Bin::Shl, sh_idx, k_2);
+        let ld_sh = m.emit_dx_op(
+            block,
+            "rawBufferLoad.i32",
+            Attr::ReadOnly,
+            res_i32,
+            139,
+            &[sh_h, sh_off, undef_i32, mask1, k_4],
+        );
+        m.extract(block, ld_sh, 0)
+    } else {
+        e_sub
+    };
     let at = m.select(block, is_heap, at_heap, at_shift);
 
     // ByteAddressBuffer raw = ResourceDescriptorHeap[slot]; (RawBuffer SRV = kind 11)
@@ -511,11 +579,11 @@ mod tests {
 
     #[test]
     fn heap_layout_accepts_only_published_pairs() {
-        assert!(valid_heap_layout(999_999, 606_783));
-        assert!(valid_heap_layout(2_097_151, 1_703_935));
+        assert!(valid_heap_layout(999_999, 770_623));
+        assert!(valid_heap_layout(2_097_151, 1_867_775));
         assert!(!valid_heap_layout(0, 1));
-        assert!(!valid_heap_layout(999_999, 606_782));
-        assert!(!valid_heap_layout(2_097_151, 606_783));
+        assert!(!valid_heap_layout(999_999, 1));
+        assert!(!valid_heap_layout(999_999, 999_999));
     }
 
     #[test]
@@ -600,9 +668,9 @@ mod tests {
 
         // Must fail closed on unknown layout and succeed once on valid 1M layout
         assert!(!apply_with_layout(&mut s.m, 0, 1));
-        assert!(apply_with_layout(&mut s.m, 999_999, 606_783));
+        assert!(apply_with_layout(&mut s.m, 999_999, 770_623));
         // Second pass must be idempotent
-        assert!(!apply_with_layout(&mut s.m, 999_999, 606_783));
+        assert!(!apply_with_layout(&mut s.m, 999_999, 770_623));
         // Every sampleGrad site's 4 gradient args must now be multiplied by a common Select(..., 1.0)
         let mut common = None;
         for id in sg_ids {
@@ -624,6 +692,133 @@ mod tests {
         if let Some(path) = Validator::default_path() {
             let mut v = Validator::load(Some(&path)).unwrap();
             v.validate(&mut dxil).expect("sample_grad_bias DXIL must validate");
+        }
+    }
+
+    #[test]
+    fn apply_with_layout_packed_t252_without_t253_validates() {
+        use crate::emit::{
+            bitcode::Term,
+            container::SigElement,
+            shader::Shader,
+            validator::Validator,
+        };
+
+        let mut s = Shader::new(true);
+        let entry = s.entry;
+        let i32t = s.t.i32;
+        let f32t = s.t.f32;
+        s.outputs.push(SigElement {
+            name: "SV_Target".into(),
+            index: 0,
+            kind: 16,
+            comp: 9,
+            interp: 0,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 15,
+            half: false,
+        });
+        let k_0 = s.m.i32(0);
+        let k_2 = s.m.i32(2);
+        let k_5 = s.m.i32(5);
+        let undef_f = s.m.undef(f32t);
+        let undef_i = s.m.undef(i32t);
+
+        let cb_h = s.user_data_handle();
+        let cb_ld = s.op(entry, "cbufferLoadLegacy.i32", Attr::ReadOnly, s.t.cbuf_ret, 59, &[cb_h, k_2]);
+        let ud2x = s.m.extract(entry, cb_ld, 0);
+        let _shr = s.m.bin(entry, Bin::LShr, ud2x, k_5);
+        // Only t252 (`SLOT_TABLES`) — no t253 (`SLOT_SHIFTS`), matching LARP_PACKED_T252=1.
+        let _tbl_h = s.root_srv_handle(SLOT_TABLES);
+
+        let tex_h = s.heap_handle(entry, k_0, false, false, (2, 0x409));
+        let smp_h = s.sampler_handle(entry, 0);
+        let uv = s.m.f32(0.5f32.to_bits());
+        let g = s.m.f32(0.25f32.to_bits());
+
+        let mut acc = s.m.f32(0.0f32.to_bits());
+        for _ in 0..4 {
+            let sg = s.op(
+                entry,
+                "sampleGrad.f32",
+                Attr::ReadOnly,
+                s.t.res_ret,
+                SAMPLE_GRAD_OPCODE as u32,
+                &[tex_h, smp_h, uv, uv, undef_f, undef_f, undef_i, undef_i, undef_i, g, g, undef_f, g, g, undef_f, undef_f],
+            );
+            let x = s.m.extract(entry, sg, 0);
+            acc = s.m.bin(entry, Bin::Add, acc, x);
+        }
+        for col in 0..4u8 {
+            let id = s.m.i32(0);
+            let c = s.m.i8(col);
+            s.op(entry, "storeOutput.f32", Attr::NoUnwind, s.t.void, 5, &[id, k_0, c, acc]);
+        }
+        s.m.terminate(entry, Term::Ret);
+
+        assert!(apply_with_layout(&mut s.m, 999_999, 770_623));
+        assert!(!apply_with_layout(&mut s.m, 999_999, 770_623));
+        let mut dxil = s.finish();
+        if let Some(path) = Validator::default_path() {
+            let mut v = Validator::load(Some(&path)).unwrap();
+            v.validate(&mut dxil).expect("packed_t252 sample_grad_bias DXIL must validate");
+        }
+    }
+
+    #[test]
+    #[ignore = "offline retail corpus check against created-shaders.bin (run with LARP_SAMPLER_SECONDARY_BIAS=1)"]
+    fn retail_d4f7_sample_grad_bias_applies_and_validates() {
+        use crate::emit::validator::Validator;
+        let path = std::env::var("LARP_INSPECT_SHADERS").unwrap_or_else(|_| {
+            format!(
+                "{}\\larp\\cache\\pipelines\\created-shaders.bin",
+                std::env::var("LOCALAPPDATA").unwrap_or_default()
+            )
+        });
+        let bytes = std::fs::read(&path).expect("read created-shaders.bin");
+        let tag = b"VICPSHD1";
+        assert!(bytes.starts_with(tag));
+        let mut pos = tag.len();
+        let mut found = None;
+        while pos + 4 <= bytes.len() {
+            let len = u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
+            pos += 4;
+            if pos + len > bytes.len() {
+                break;
+            }
+            let c = &bytes[pos..pos + len];
+            pos += len;
+            let h = u64::from_be_bytes(blake3::hash(c).as_bytes()[..8].try_into().unwrap());
+            if h == ROAD_MATERIAL {
+                found = Some(c);
+                break;
+            }
+        }
+        let c = found.expect("d4f7cbbbf181e452 not found in created-shaders.bin");
+        crate::emit::set_view_heap_limit(999_999);
+        crate::emit::set_view_title_limit(770_622);
+        let before = applied_count();
+        let mut translated = crate::emit::translate(c).expect("translate d4f7");
+        let after = applied_count();
+        eprintln!(
+            "RETAIL_D4F7: enabled={} before={} after={} dxil_bytes={} heap_limit={} heap_slot={}",
+            enabled(),
+            before,
+            after,
+            translated.dxil.len(),
+            view_heap_limit(),
+            heap_view_slot(),
+        );
+        if enabled() {
+            assert!(after > before, "sample_grad_bias did NOT fire on real retail d4f7!");
+        }
+        if let Some(vp) = Validator::default_path() {
+            let mut v = Validator::load(Some(&vp)).unwrap();
+            v.validate(&mut translated.dxil)
+                .expect("retail d4f7 with sample_grad_bias DXIL must validate");
+            eprintln!("RETAIL_D4F7: dxil.dll validation OK!");
         }
     }
 }

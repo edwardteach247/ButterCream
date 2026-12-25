@@ -7767,6 +7767,10 @@ impl Module {
 
         // The normals are the only reads of two channels (dmask 3) at a
         // selected pair. Register and block numbers differ between hosts.
+        // When `live_quads` is active (default on NVIDIA), dead lanes wrap the
+        // inner `Select(cond, u, s)` in an outer `Select(guard, inner, prev)`;
+        // unwrap at most one matching guard so live lanes still get hoisted
+        // fine gradients from the dominating `join` phis.
         let mut sites = Vec::new();
         for (block, b) in blocks() {
             for (at, &id) in b.body.iter().enumerate() {
@@ -7776,17 +7780,25 @@ impl Module {
                 if *f != sample || args.len() != 11 || channels.get(&id) != Some(&3) {
                     continue;
                 }
-                let (Some(&Op::Select(cond, u, s)), Some(&Op::Select(other, v, t))) =
-                    (self.op_of(args[3]), self.op_of(args[4]))
-                else {
-                    continue;
-                };
-                let uv = [u, v, s, t];
-                let Some(&join) = joins.get(&u) else {
-                    continue;
-                };
-                if cond == other && uv.iter().all(|x| joins.get(x) == Some(&join)) {
-                    sites.push((block, at, id, cond, join, uv));
+                let mut pair = (args[3], args[4]);
+                for _ in 0..2 {
+                    let (Some(&Op::Select(cond, u, s)), Some(&Op::Select(other, v, t))) =
+                        (self.op_of(pair.0), self.op_of(pair.1))
+                    else {
+                        break;
+                    };
+                    if cond != other {
+                        break;
+                    }
+                    let uv = [u, v, s, t];
+                    if let Some(&join) = joins.get(&u)
+                        && uv.iter().all(|x| joins.get(x) == Some(&join))
+                    {
+                        sites.push((block, at, id, cond, join, uv));
+                        break;
+                    }
+                    // Try unwrapping one matching `live_quads` lane-active guard.
+                    pair = (u, v);
                 }
             }
         }
