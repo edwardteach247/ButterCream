@@ -28206,27 +28206,18 @@ mod pr3145_tests {
         assert!(after.1 > before.1, "global cfg_analysis_reused counter must increment");
         assert!(after.2 > before.2, "global cfg_analysis_rebuilt counter must increment");
 
-        // Verify all 5 `REPLACE_OVERLAP_PINS` are strictly sorted and exist in `shaders/replace/`.
+        // Verify `REPLACE_OVERLAP_PINS` are strictly sorted and belong to `RETIRED_PIN_CANDIDATES`.
+        // Note: `FN2-SHD.3` progressively retires `.hlsl` files under `shaders/replace/`
+        // (e.g. Wave 1 `d2169bd4` retired `48e74d16cbfa45e3` and `d9fcb8a4425fc59b`), so tests
+        // must not require historical overlap `.hlsl` files to remain on disk forever.
         for w in REPLACE_OVERLAP_PINS.windows(2) {
             assert!(w[0] < w[1], "REPLACE_OVERLAP_PINS must be strictly sorted");
         }
-        let replace_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("..")
-            .join("shaders")
-            .join("replace");
-        if replace_dir.is_dir() {
-            let names: Vec<String> = std::fs::read_dir(&replace_dir)
-                .unwrap()
-                .filter_map(|e| e.ok().map(|e| e.file_name().to_string_lossy().into_owned()))
-                .collect();
-            for &h in REPLACE_OVERLAP_PINS {
-                let prefix = format!("{h:016x}.");
-                assert!(
-                    names.iter().any(|n| n.starts_with(&prefix) && n.ends_with(".hlsl")),
-                    "expected shaders/replace/{prefix}*.hlsl for overlap pin {h:#018x}"
-                );
-            }
+        for &h in REPLACE_OVERLAP_PINS {
+            assert!(
+                RETIRED_PIN_CANDIDATES.binary_search(&h).is_ok(),
+                "REPLACE_OVERLAP_PINS entry {h:#018x} must belong to RETIRED_PIN_CANDIDATES"
+            );
         }
     }
 
