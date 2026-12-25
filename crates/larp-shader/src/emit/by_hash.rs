@@ -2408,7 +2408,7 @@ mod loops_open_tests {
             .flat_map(|&(_, hashes)| hashes.iter().copied())
             .collect();
         assert_eq!(profiles.len(), 97);
-        let tables: [(&str, Vec<u64>); 18] = [
+        let tables: [(&str, Vec<u64>); 19] = [
             ("TABLE", TABLE.iter().map(|e| e.0).collect()),
             ("WHOLE", WHOLE.iter().map(|e| e.0).collect()),
             ("OWN_BARRIERS", OWN_BARRIERS.iter().map(|e| e.0).collect()),

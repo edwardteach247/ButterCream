@@ -7,6 +7,7 @@
 //! Note: any float classification added here must remain bitwise IEEE-754
 //! `(asuint(x) & 0x7F800000u) != 0x7F800000u`.
 
+#[cfg(test)]
 use crate::native::HwStage;
 
 /// Target-independent SSA value identifier inside a [`MidIrProgram`] lowering step.
@@ -80,8 +81,8 @@ pub(crate) enum WaveScanOp {
 }
 
 /// Pure backend-agnostic Mid-IR operation lowered through [`TargetEmitter`].
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)]
 pub(crate) enum MidIrOp {
     DirectHeapHandle(DirectHeapAccess),
     PromotedCbvLoad(PromotedRootCbv),
@@ -101,6 +102,7 @@ pub(crate) enum MidIrOp {
 }
 
 /// Single basic block of target-independent Mid-IR operations.
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct MidIrBlock {
     pub id: usize,
@@ -108,6 +110,7 @@ pub(crate) struct MidIrBlock {
 }
 
 /// Minimal target-independent Structured Mid-IR container passed to [`emit_mid_ir`].
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct MidIrProgram {
     pub stage: HwStage,
@@ -154,6 +157,7 @@ pub(crate) trait TargetEmitter {
 }
 
 /// Drives every operation in `program` through `emitter` in block order.
+#[cfg(test)]
 pub(crate) fn emit_mid_ir<E: TargetEmitter>(
     program: &MidIrProgram,
     emitter: &mut E,

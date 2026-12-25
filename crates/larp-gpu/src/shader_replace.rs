@@ -4293,7 +4293,7 @@ fn bytes_in_heap_replace_enabled() -> bool {
 const BYTES_IN_HEAP_SAFE_REPLACEMENTS: &[u64] = &[
     // Hand-written high-draw-count pixel / mesh / vertex replacements:
     0x2d0c_ace6_5bc0_5bb2, // hair pixel
-    0x456f_02b5_2910_aabc, // DoF bokeh pixel
+    // 0x456f_02b5_2910_aabc retired in Wave FN2-4C (native DoF pixel matches 1:1)
     0x64ea_0f34_28db_6a24, // prop/foliage g-buffer pixel (prop_foliage_gbuffer.hlsli)
     0x6539_386a_badf_88c7, // prop/foliage g-buffer pixel (prop_foliage_gbuffer.hlsli)
     0x89a6_2261_7919_c92a, // foliage mesh (foliage_mesh_common.hlsli)
@@ -4305,12 +4305,12 @@ const BYTES_IN_HEAP_SAFE_REPLACEMENTS: &[u64] = &[
     0x4e0a_71f8_c27a_9b74, // CS_WavePerSplineConstraint_32 (groupshared H2 hair fix, pinned variant)
     0x5772_4872_8544_d74b, // volumetric fog upsample A (volumetric_fog_upsample.hlsli, W9B-4)
     0x5da8_3868_971a_cee9, // CS_WavePerSplineConstraint_32 (groupshared H2 hair fix)
-    0x7188_3e40_620a_567a, // RT reflections temporal reprojection (W9B-4)
+    // 0x7188_3e40_620a_567a retired in Wave FN2-4C (native 12x16 LDS active via a445b219)
     // 0x8dd8_d739_047f_e557 retired: corrupted RT shader bins (water glints & dim reflections); native Rule::ConsoleBranches is clean
     0xb8f3_f797_9d6b_bc50, // CS_WriteRasterClassificationResults (W9B-3)
     0xc06a_a621_12ff_ba4c, // ptfx_CS_lightAtlas_Trail (bc_table_abi.hlsli, native Wave64 tile64)
     // 0xc9da_71da_40af_2e28 retired: hand-written ptfx_CS_PreRenderSprite (e5c8b945) inverted (s52 & 0x80000)==0 direct/indirect count branch, reused int s7_hdr as float cull distance, and reused camera ray v48..v50 as quad span (causing blinking/vanishing explosion plumes & fire); native Rule::WaveWideMade in whole.rs is clean
-    0xdf11_dcd0_12cd_7382, // TAA resolve (W9B-4)
+    // 0xdf11_dcd0_12cd_7382 retired in Wave FN2-4C (unseen in top-60, native clean)
     0xe9f0_44cc_2135_ac16, // volumetric fog upsample B (volumetric_fog_upsample.hlsli, W9B-4)
     0xeae3_498e_6553_afa8, // CS_CalcRasterClassificationListCounts
     0xfd46_5200_3220_8bed, // auto-exposure histogram
