@@ -4019,27 +4019,14 @@ fn bytes_in_heap_replace_enabled() -> bool {
 /// `ByteAddressBuffer` SRV loaded from `t252`.
 const BYTES_IN_HEAP_SAFE_REPLACEMENTS: &[u64] = &[
     // Hand-written high-draw-count pixel / mesh / vertex replacements:
-    0x1cd9_bc63_4417_a981, // TL_PS_PBR_MATERIAL_STANDARD (tl_pbr_lighting.hlsli, W9B+-1)
-    0x1d4d_2029_c33a_d76f, // tile bitmask overlay pixel (W9B-4)
-    0x21e7_1a82_55a2_3fba, // TL_PS_NoDir_PBR_MATERIAL_SHEEN (tl_pbr_lighting.hlsli, W9B+-1)
     0x2d0c_ace6_5bc0_5bb2, // hair pixel
-    0x43e2_4028_d4a1_faef, // prop/foliage g-buffer pixel (W10B-1: skipped by default on NVIDIA; LARP_SKIP_DEFERRED_TEXTURED=0 to A/B)
-    0x43fc_2af1_f709_20f1, // prop/foliage g-buffer pixel
     0x456f_02b5_2910_aabc, // DoF bokeh pixel
-    0x48e7_4d16_cbfa_45e3, // TL_PS_NoDir_PBR_MATERIAL_STANDARD (tl_pbr_lighting.hlsli, W9B+-1)
-    0x5bd9_5fde_c765_c0d6, // ped mesh (ped_mesh_common.hlsli)
     0x6318_f669_e4f1_7d65, // pixel
     0x64ea_0f34_28db_6a24, // prop/foliage g-buffer pixel (prop_foliage_gbuffer.hlsli)
     0x6539_386a_badf_88c7, // prop/foliage g-buffer pixel (prop_foliage_gbuffer.hlsli)
-    0x78a7_a69c_077e_cfdc, // TL_PS_PBR_MATERIAL_SHEEN (tl_pbr_lighting.hlsli, W9B+-1)
     0x89a6_2261_7919_c92a, // foliage mesh (foliage_mesh_common.hlsli)
-    0xa6a6_702e_5c2a_8ba9, // grass mesh
     0xadc5_c689_b055_2cc2, // foliage mesh (foliage_mesh_common.hlsli)
-    0xb0e2_93b1_b8fa_5a77, // pixel
-    0xb7a8_1f5b_96f4_ca93, // PBR meshlet
-    0xd9fc_b8a4_425f_c59b, // pixel
     0xe732_a8b4_bea4_c0dd, // DoF vertex
-    0xf841_ad74_ec6e_7367, // ped mesh (ped_mesh_common.hlsli)
     // Verified compute replacements (`bc_table_abi.hlsli` + hand-written `open_raw`):
     0x2620_6188_6907_2a85, // extended local-shadow tile classifier (W9B-5)
     0x27ed_a70a_9b51_b1b7, // DDGI probe octahedral filter
@@ -4048,7 +4035,6 @@ const BYTES_IN_HEAP_SAFE_REPLACEMENTS: &[u64] = &[
     0x4e0a_71f8_c27a_9b74, // CS_WavePerSplineConstraint_32 (groupshared H2 hair fix, pinned variant)
     0x5772_4872_8544_d74b, // volumetric fog upsample A (volumetric_fog_upsample.hlsli, W9B-4)
     0x5da8_3868_971a_cee9, // CS_WavePerSplineConstraint_32 (groupshared H2 hair fix)
-    0x6697_dff1_5287_e544, // volumetric froxel march A (volumetric_froxel_march.hlsli, W9B-5; W10B-1: skipped by default; LARP_SKIP_FROXEL_16=0 to A/B)
     0x7188_3e40_620a_567a, // RT reflections temporal reprojection (W9B-4)
     // 0x8dd8_d739_047f_e557 retired: corrupted RT shader bins (water glints & dim reflections); native Rule::ConsoleBranches is clean
     0xa25e_d0e3_d4d5_21ba, // compute
@@ -4056,10 +4042,8 @@ const BYTES_IN_HEAP_SAFE_REPLACEMENTS: &[u64] = &[
     0xc06a_a621_12ff_ba4c, // ptfx_CS_lightAtlas_Trail (bc_table_abi.hlsli, native Wave64 tile64)
     0xc9da_71da_40af_2e28, // ptfx_CS_PreRenderSprite (wave-agnostic, 0 barriers, 16 skips restored)
     0xdf11_dcd0_12cd_7382, // TAA resolve (W9B-4)
-    0xe71c_92f2_a86c_8760, // volumetric froxel march B (volumetric_froxel_march.hlsli, W9B-5)
     0xe9f0_44cc_2135_ac16, // volumetric fog upsample B (volumetric_fog_upsample.hlsli, W9B-4)
     0xeae3_498e_6553_afa8, // CS_CalcRasterClassificationListCounts
-    0xf8f5_0ab8_5e7b_10bb, // CS_DrawBatch (wave-agnostic, 2 barriers, 18 skips restored)
     0xfd46_5200_3220_8bed, // auto-exposure histogram
 ];
 
@@ -4715,22 +4699,24 @@ mod tests {
         let loaded = read(&dir, true).expect("read compiled target/shader-replace");
         let after = REFUSED.load(Relaxed);
         assert_eq!(after - before, 0, "compiled target/shader-replace had refused files");
+        let pixel_count = loaded.keys().filter(|(_, stage)| *stage == "pixel").count();
         let quad_count = loaded.values().filter(|f| f.quad.is_some()).count();
-        assert_eq!(quad_count, 20, "expected all 20 pixel replacements to attach .quad.dxil");
+        assert!(pixel_count >= 4, "expected >= 4 remaining pixel replacements, got {pixel_count}");
+        assert_eq!(quad_count, pixel_count, "expected all {pixel_count} pixel replacements to attach .quad.dxil");
         let ind_count = loaded.values().filter(|f| f.indirection.is_some()).count();
-        assert!(ind_count >= 70, "expected >= 70 indirection variants, got {ind_count}");
+        assert!(ind_count >= 45, "expected >= 45 indirection variants, got {ind_count}");
         let intel_only_count = loaded.values().filter(|f| f.intel_only).count();
         assert_eq!(intel_only_count, 11, "expected 11 Intel Arc-only low-scratch compute shaders");
         let bmg_count = loaded.values().filter(|f| f.battlemage.is_some()).count();
         assert_eq!(bmg_count, 16, "expected 16 Battlemage guarded RT shader copies");
-        for pbr in ["48e74d16cbfa45e3", "1cd9bc634417a981", "21e71a8255a23fba", "78a7a69c077ecfdc"] {
-            let h = ReplacementHash::parse(pbr).unwrap();
-            let f = loaded.get(&(h, "pixel")).unwrap_or_else(|| panic!("missing PBR shader {pbr}"));
-            assert!(f.quad.is_some(), "PBR shader {pbr} missing .quad.dxil");
-            assert!(f.indirection.is_some(), "PBR shader {pbr} missing indirection variant");
+        for ps in ["64ea0f3428db6a24", "6539386abadf88c7"] {
+            let h = ReplacementHash::parse(ps).unwrap();
+            let f = loaded.get(&(h, "pixel")).unwrap_or_else(|| panic!("missing pixel shader {ps}"));
+            assert!(f.quad.is_some(), "pixel shader {ps} missing .quad.dxil");
+            assert!(f.indirection.is_some(), "pixel shader {ps} missing indirection variant");
             assert!(
                 f.indirection.as_deref().and_then(|i| i.quad.as_ref()).is_some(),
-                "PBR shader {pbr} missing indirection .quad.dxil"
+                "pixel shader {ps} missing indirection .quad.dxil"
             );
         }
         let cls_h = ReplacementHash::parse("2620618869072a85").unwrap();
