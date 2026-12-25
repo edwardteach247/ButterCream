@@ -350,6 +350,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_MEM_LINES",
     "LARP_LOG",
     "LARP_CARD_TIMES",
+    "LARP_CARD_TIMES_SLOW",
     "LARP_TRACY_FINE",
     "LARP_TRACY_WAIT",
     "LARP_HITCH_MS",
@@ -1078,6 +1079,7 @@ const RUNTIME_ONLY_PREFIXES: &[&str] = &[
     "LARP_HDR_",
     "LARP_FSR_REACTIVE_",
     "LARP_RT_OMM_",
+    "LARP_CONTIGUOUS_",
 ];
 
 const PLACES: &[&str] = &[
