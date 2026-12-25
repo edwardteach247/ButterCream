@@ -221,8 +221,8 @@ pub(super) fn default_text() -> String {
         }
         if page == Page::Picture {
             out.push('\n');
-            out.push_str("; Heat haze shimmer. Atmospheric heat-haze distortion pass; turning off strips heat-haze shimmer shaders to remove shimmer and save GPU work.\n");
-            out.push_str("; Values: default, off, on. Takes effect at the next start (heat-haze shaders are translated once at startup). LARP_HEAT_HAZE wins over it.\n");
+            out.push_str("; Heat haze shimmer. Atmospheric heat-haze distortion pass; turning off skips the pass live at zero GPU pass cost.\n");
+            out.push_str("; Values: default, off, on. Takes effect live with zero shader-cache invalidation. LARP_HEAT_HAZE wins over it.\n");
             out.push_str("heat_haze = default\n");
         }
     }

@@ -357,7 +357,7 @@ fn start_about(key: &str) -> String {
         "nr_color" => "Adjusts color strength in dlssnr-amd.ini. Takes effect at the next start.",
         "nr_scale" => "Adjusts the neural network working resolution scale in dlssnr-amd.ini. Takes effect at the next start.",
         "mouse_linear_look" => "Removes console stick turn-speed ramp while mouse and keyboard are active; controllers keep the title's ramp. Works immediately.",
-        "heat_haze" => "Atmospheric heat-haze shimmer distortion. Turning off strips heat-haze shaders to remove shimmer and save GPU work (LARP_HEAT_HAZE). Takes effect at the next start.",
+        "heat_haze" => "Atmospheric heat-haze shimmer distortion. Toggles live with zero shader-cache invalidation (LARP_HEAT_HAZE).",
         "legacy_bary_mode" => "Chooses zero-GS Fast barycentrics (default, highest FPS) or Accurate exact weights (`LARP_LEGACY_BARY=exact`) on GPUs lacking SV_Barycentrics. Uses an isolated -compat cache scope. Takes effect at the next start.",
         "legacy_skip_shadow_mesh" => "Opt-in shadow cascade mesh skip (`LARP_SKIP_SHADOW_MESH=far|mid`; Off keeps full stock shadows) for extra FPS on GTX 1060/1070/1080 GPUs. Takes effect at the next start.",
         "legacy_skip_grass" => "Opt-in grass mesh draw skip (`LARP_LEGACY_SKIP_GRASS=1`; Off keeps full foliage) for extra FPS on GTX 1060/1070/1080 GPUs. Takes effect at the next start.",

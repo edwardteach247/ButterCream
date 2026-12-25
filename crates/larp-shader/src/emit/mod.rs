@@ -131,6 +131,8 @@ mod lds;
 mod levers;
 mod local_visibility;
 mod lower;
+#[path = "lower/tables.rs"]
+pub(crate) mod tables;
 mod made;
 mod mesh_bounds;
 pub mod mesh_link;
@@ -158,6 +160,7 @@ use crate::dxbc::{Container, FourCC};
 use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
+pub use abi::{AbiStage0Stats, stage0_stats as abi_stage0_stats};
 pub use amd::separate_texture_size_handles;
 pub use bitcode::opt::{
     b2_blackwell_stage0_stats, flm3_stage0_stats, opt_stage0_stats, scene_opt_enabled,
@@ -2299,6 +2302,14 @@ pub fn quad_branches_on() -> bool {
 
 thread_local! {
     static QUADS_TOGETHER: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    static LAST_ABI_PLAN: std::cell::Cell<Option<(HwStage, u32, u8, u8, u8)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Summary `(stage, dwords, cbvs, srvs, bundled)` of the most recent [`abi::plan_for_stage`]
+/// computed on this thread inside [`emit`] (`FN2-SHD.4`).
+pub fn last_abi_plan() -> Option<(HwStage, u32, u8, u8, u8)> {
+    LAST_ABI_PLAN.get()
 }
 
 pub fn quad_branches_taken() -> u32 {
@@ -2333,6 +2344,18 @@ pub fn emit(
     res: &resource::Resources,
 ) -> Result<HostShader, ShaderError> {
     let _zone = larp_tracy::zone!("shader: emit");
+    // Stage 0 unified ABI binding plan (`FN2-SHD.4`): runs deterministically without
+    // altering emitted DXIL while `LARP_DIRECT_SM66_BINDLESS=0`, recording live counts.
+    let (abi_plan, abi_regs) = tables::plan_stage_tables(native, p, res, lower::user_data_dense());
+    LAST_ABI_PLAN.with(|slot| {
+        slot.set(Some((
+            native.stage,
+            abi_regs.dwords,
+            abi_plan.cbvs.len() as u8,
+            (abi_plan.root_srvs.len() + abi_plan.raw_tables.len()) as u8,
+            abi_plan.bundled.len() as u8,
+        )));
+    });
     // `LARP_INTERP_HIGH_HALF` (report or 1): the program's f16 interpolations counted once.
     if interphigh::interp_high_half() != interphigh::InterpHigh::Off {
         interphigh::scan(by_hash::hash(c), native.stage, p);

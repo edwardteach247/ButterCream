@@ -643,7 +643,8 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_D3D_BG_CORES",
     // BuildWatch Wave 11 zero-cache runtime-only env vars (`LARP_FG_VBLANK_PACE` and
     // `LARP_HDR_*` are already covered by `LARP_FG_` / `LARP_HDR_` prefixes below;
-    // `LARP_HEAT_HAZE` intentionally remains shader-keyed).
+    // `LARP_HEAT_HAZE` is now runtime-only via `apps/larp/src/effects.rs` `+0xAA_1290`, `FN2-INP.3`).
+    "LARP_HEAT_HAZE",
     "LARP_POOL_ROOM",
     "LARP_VIEW_FINISH_GUARD",
     "LARP_INSTANCE_LIST_GUARD",
@@ -1918,7 +1919,7 @@ mod tests {
         assert!(affects_blobs(OsStr::new("LARP_GLOBAL_ROOT_SIG")));
         assert!(affects_blobs(OsStr::new("LARP_DISTANT_RT_SHADOWS")));
         assert!(affects_blobs(OsStr::new("LARP_SHADER_REPLACE")));
-        assert!(affects_blobs(OsStr::new("LARP_HEAT_HAZE")), "LARP_HEAT_HAZE must remain shader-keyed");
+        assert!(!affects_blobs(OsStr::new("LARP_HEAT_HAZE")), "LARP_HEAT_HAZE is live via effects.rs (+0xAA_1290), zero shader-cache impact");
         for var in [
             "LARP_SHADOW_CLASSIFIER_EXT",
             "LARP_NATIVE_QUAD",
@@ -2208,7 +2209,6 @@ mod tests {
 
         // Critical non-SWITCHES shader-keyed vars must remain cache-affecting (`affects_blobs == true`).
         for shader_keyed in [
-            "LARP_HEAT_HAZE",
             "LARP_HOST_FLOAT",
             "LARP_PS_UNIFORM_SKIP",
             "LARP_GLOBAL_ROOT_SIG",
@@ -2474,7 +2474,7 @@ mod tests {
         assert!(count >= 197, "expected >= 197 SETTINGS_SCHEMA entries, found {count}");
         assert_eq!(
             cache_affecting,
-            vec!["distant_rt_shadows".to_owned(), "heat_haze".to_owned()]
+            vec!["distant_rt_shadows".to_owned()]
         );
         for drifted in [
             "panel_advanced_info",

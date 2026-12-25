@@ -154,7 +154,6 @@ pub(crate) trait TargetEmitter {
 }
 
 /// Drives every operation in `program` through `emitter` in block order.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn emit_mid_ir<E: TargetEmitter>(
     program: &MidIrProgram,
     emitter: &mut E,

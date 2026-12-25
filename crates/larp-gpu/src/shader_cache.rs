@@ -979,19 +979,31 @@ fn mix_program_tags(
         h.update(&tag.to_le_bytes());
         rules = *h.finalize().as_bytes();
     }
-    if applied_strips.any() {
+    let applied = larp_shader::emit::Strips {
+        heat_haze: false,
+        ..applied_strips
+    };
+    if applied.any() {
         let mut h = blake3::Hasher::new();
         h.update(&rules);
         h.update(b"postfx_strips=");
         h.update(&[
-            u8::from(applied_strips.vignette),
-            u8::from(applied_strips.gradient),
-            u8::from(applied_strips.dof),
-            u8::from(applied_strips.heat_haze),
+            u8::from(applied.vignette),
+            u8::from(applied.gradient),
+            u8::from(applied.dof),
+            0,
         ]);
         rules = *h.finalize().as_bytes();
     }
     rules
+}
+
+fn asked_shader_strips() -> larp_shader::emit::Strips {
+    let mut asked = crate::postfx::asked_strips();
+    // `FN2-INP.3`: `heat_haze` toggles live via `apps/larp/src/effects.rs` (`+0xAA_1290`),
+    // never keyed or stripped inside shader translations.
+    asked.heat_haze = false;
+    asked
 }
 
 /// Content-addressed translation inputs digest for a single shader container
@@ -1004,7 +1016,7 @@ pub(crate) fn program_inputs(container: &[u8]) -> [u8; 32] {
 /// so callers with indexed shader catalogs do not re-hash container bytes.
 pub(crate) fn program_inputs_with_hash(container: &[u8], container_hash: [u8; 32]) -> [u8; 32] {
     let _ = crate::hdr::hdr_enabled();
-    let asked = crate::postfx::asked_strips();
+    let asked = asked_shader_strips();
     let applied = if asked.any() {
         larp_shader::emit::postfx_strips_for(container, asked)
     } else {
@@ -1168,7 +1180,7 @@ pub(crate) fn host_shader_with_stores_cached(
         return Ok((shader, None, path));
     }
     let _ = crate::hdr::hdr_enabled();
-    let asked = crate::postfx::asked_strips();
+    let asked = asked_shader_strips();
     let applied_strips = if asked.any() {
         larp_shader::emit::postfx_strips_for(container, asked)
     } else {
@@ -1294,7 +1306,7 @@ fn translation(
 ) -> Result<(HostShader, Option<PathBuf>), String> {
     // Ensure HDR join settings are latched before reading rules or translating.
     let _ = crate::hdr::hdr_enabled();
-    let asked = crate::postfx::asked_strips();
+    let asked = asked_shader_strips();
     let applied_strips = if asked.any() {
         larp_shader::emit::postfx_strips_for(container, asked)
     } else {
@@ -2762,4 +2774,37 @@ fn page_boundary_shader_cache_replays_dispatch() {
     });
     assert_eq!(counts(), (before.0 + 1, before.1 + 1), "warm dispatch must load from disk");
     std::fs::remove_dir_all(dir).expect("remove test shader cache");
+}
+
+#[cfg(test)]
+#[test]
+fn mix_program_tags_ignores_heat_haze() {
+    let base = [0x42u8; 32];
+    let container = b"PS_EarlyComposite_HeatHaze";
+    let with_haze = larp_shader::emit::Strips {
+        heat_haze: true,
+        ..larp_shader::emit::Strips::default()
+    };
+    assert_eq!(
+        mix_program_tags(base, container, larp_shader::emit::Strips::default()),
+        mix_program_tags(base, container, with_haze)
+    );
+    let vig = larp_shader::emit::Strips {
+        vignette: true,
+        heat_haze: false,
+        ..larp_shader::emit::Strips::default()
+    };
+    let vig_haze = larp_shader::emit::Strips {
+        vignette: true,
+        heat_haze: true,
+        ..larp_shader::emit::Strips::default()
+    };
+    assert_eq!(
+        mix_program_tags(base, container, vig),
+        mix_program_tags(base, container, vig_haze)
+    );
+    assert_ne!(
+        mix_program_tags(base, container, larp_shader::emit::Strips::default()),
+        mix_program_tags(base, container, vig)
+    );
 }
