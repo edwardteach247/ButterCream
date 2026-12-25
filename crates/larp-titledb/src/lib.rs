@@ -119,6 +119,24 @@ pub enum SymbolId {
     GrcFlushDrawBindings,
     GrcFlushComputeWide,
     GrcFlushComputeNarrow,
+    // FN2-P0.7: instance list, null script list read, loading-screen race guard, and WL3-A2..A4.
+    InstanceListAdd,
+    InstanceListAddBatch,
+    ScriptListRead,
+    ScriptAfterList,
+    LoadingFrameUpdate,
+    LoadingFrameApplyMarked,
+    WaitEventTake,
+    WaitEventGive,
+    WaitLockTake,
+    WaitLockGive,
+    RecordSetReserve,
+    ModCarRecordList0,
+    ModCarRecordList1,
+    ModCarRecordList2,
+    ModCarRecordList3,
+    ModCarRecordList4,
+    ModCarRecordList5,
 }
 
 /// Declarative symbol descriptor stored in a [`TitleDb`].
@@ -350,7 +368,182 @@ pub const RETAIL_1_0_2_1_SYMBOLS: &[SymbolEntry] = &[
         ],
         subsystem: Subsystem::Graphics,
     },
+    // FN2-P0.7: verified against retail 1.0.2.1 `game_scarlett_master.exe`.
+    SymbolEntry {
+        id: SymbolId::InstanceListAdd,
+        name: "instance_list_add",
+        rva: 0x025E_6310,
+        prologue_mask: exact_bytes![0x56, 0x57, 0x53, 0xB8, 0x20, 0x00, 0x00, 0x00],
+        subsystem: Subsystem::Graphics,
+    },
+    SymbolEntry {
+        id: SymbolId::InstanceListAddBatch,
+        name: "instance_list_add_batch",
+        rva: 0x04F2_AAD0,
+        prologue_mask: exact_bytes![0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20],
+        subsystem: Subsystem::Graphics,
+    },
+    SymbolEntry {
+        id: SymbolId::ScriptListRead,
+        name: "script_list_read",
+        rva: 0x03DE_39F1,
+        prologue_mask: exact_bytes![0x3B, 0x50, 0x08, 0x73, 0x11, 0x0F, 0xAF, 0x50, 0x10],
+        subsystem: Subsystem::Other,
+    },
+    SymbolEntry {
+        id: SymbolId::ScriptAfterList,
+        name: "script_after_list",
+        rva: 0x03DE_82F7,
+        prologue_mask: exact_bytes![0x49, 0x83, 0x45, 0x00, 0xF8, 0xE9, 0x24, 0x13, 0x00, 0x00],
+        subsystem: Subsystem::Other,
+    },
+    SymbolEntry {
+        id: SymbolId::LoadingFrameUpdate,
+        name: "loading_frame_update",
+        rva: 0x04FD_1C39,
+        prologue_mask: exact_bytes![0xE8, 0x52, 0x05, 0x15, 0xFB],
+        subsystem: Subsystem::Graphics,
+    },
+    SymbolEntry {
+        id: SymbolId::LoadingFrameApplyMarked,
+        name: "loading_frame_apply_marked",
+        rva: 0x04E3_0830,
+        prologue_mask: exact_bytes![0x56, 0x53, 0x48, 0x83, 0xEC, 0x28],
+        subsystem: Subsystem::Graphics,
+    },
+    SymbolEntry {
+        id: SymbolId::WaitEventTake,
+        name: "wait_event_take",
+        rva: 0x055D_43A0,
+        prologue_mask: exact_bytes![0x48, 0x8B, 0x05, 0x59, 0x1B, 0xA1, 0x04],
+        subsystem: Subsystem::Scheduler,
+    },
+    SymbolEntry {
+        id: SymbolId::WaitEventGive,
+        name: "wait_event_give",
+        rva: 0x0503_0CD0,
+        prologue_mask: exact_bytes![0x48, 0x8D, 0x05, 0xE9, 0x4E, 0xFB, 0x04],
+        subsystem: Subsystem::Scheduler,
+    },
+    SymbolEntry {
+        id: SymbolId::WaitLockTake,
+        name: "wait_lock_take",
+        rva: 0x00AD_5DB0,
+        prologue_mask: exact_bytes![0x48, 0x8B, 0x05, 0x51, 0x01, 0x51, 0x09],
+        subsystem: Subsystem::Scheduler,
+    },
+    SymbolEntry {
+        id: SymbolId::WaitLockGive,
+        name: "wait_lock_give",
+        rva: 0x0044_8320,
+        prologue_mask: exact_bytes![0x48, 0x8D, 0x05, 0x99, 0xD8, 0xB9, 0x09],
+        subsystem: Subsystem::Scheduler,
+    },
+    SymbolEntry {
+        id: SymbolId::RecordSetReserve,
+        name: "record_set_reserve",
+        rva: 0x04DA_2E30,
+        prologue_mask: exact_bytes![0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x20],
+        subsystem: Subsystem::Memory,
+    },
+    SymbolEntry {
+        id: SymbolId::ModCarRecordList0,
+        name: "mod_car_record_list_0",
+        rva: 0x00ED_1640,
+        prologue_mask: exact_bytes![0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x28],
+        subsystem: Subsystem::Memory,
+    },
+    SymbolEntry {
+        id: SymbolId::ModCarRecordList1,
+        name: "mod_car_record_list_1",
+        rva: 0x02E0_ED80,
+        prologue_mask: exact_bytes![0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x28],
+        subsystem: Subsystem::Memory,
+    },
+    SymbolEntry {
+        id: SymbolId::ModCarRecordList2,
+        name: "mod_car_record_list_2",
+        rva: 0x032D_3770,
+        prologue_mask: exact_bytes![0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x28],
+        subsystem: Subsystem::Memory,
+    },
+    SymbolEntry {
+        id: SymbolId::ModCarRecordList3,
+        name: "mod_car_record_list_3",
+        rva: 0x032D_3B00,
+        prologue_mask: exact_bytes![0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x28],
+        subsystem: Subsystem::Memory,
+    },
+    SymbolEntry {
+        id: SymbolId::ModCarRecordList4,
+        name: "mod_car_record_list_4",
+        rva: 0x032D_8650,
+        prologue_mask: exact_bytes![0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x28],
+        subsystem: Subsystem::Memory,
+    },
+    SymbolEntry {
+        id: SymbolId::ModCarRecordList5,
+        name: "mod_car_record_list_5",
+        rva: 0x032D_8910,
+        prologue_mask: exact_bytes![0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x28],
+        subsystem: Subsystem::Memory,
+    },
 ];
+
+/// Data RVAs and verified structure offsets for `FN2-P0.7` retail `1.0.2.1` guards.
+pub mod fn2_p07 {
+    /// Visibility instance-list tables (47,500 records × 32 B, 5,500 batches × 16 B).
+    pub const INSTANCE_LIST_RECORDS_RVA: usize = 0x0940_BFF0;
+    pub const INSTANCE_LIST_NEXT_RVA: usize = 0x0957_F170;
+    pub const INSTANCE_LIST_BATCHES_RVA: usize = 0x093F_6820;
+    pub const INSTANCE_LIST_BATCHES_USED_RVA: usize = 0x0940_BFE0;
+    pub const INSTANCE_LIST_SCAN_NEXT_AT: usize = 0x0002_8578;
+    pub const INSTANCE_LIST_RECORD_STRIDE: usize = 32;
+    pub const INSTANCE_LIST_BATCH_STRIDE: usize = 16;
+
+    /// Script interpreter null-list read recovery (`+0x3DE39F1` -> `+0x3DE82F7`).
+    pub const SCRIPT_LIST_READ_RVA: usize = 0x03DE_39F1;
+    pub const SCRIPT_AFTER_LIST_RVA: usize = 0x03DE_82F7;
+
+    /// Proactive `+0x31F50` loading-screen race guard (`apply_marked` `lea r8, [rip+disp]`).
+    pub const LOADING_FRAME_HEAP_STATE_RVA: usize = 0x077A_E340;
+    pub const LOADING_FRAME_HEAP_1_OFFSET: usize = 8;
+    pub const LOADING_FRAME_DIRTY_WORDS_RVA: usize = 0x08FC_F880;
+    pub const LOADING_FRAME_APPLY_MARKED_LEA_OFFSET: usize = 0x46;
+    pub const LOADING_FRAME_MARKED_BIT: u32 = 8;
+    pub const LOADING_FRAME_CONTEXT_AT: usize = 0x12A8;
+    pub const LOADING_FRAME_INDEX_AT: usize = 0x1294;
+    pub const LOADING_FRAME_FLAG_AT: usize = 0x1110;
+
+    /// `WL3-A2`: 40-event and 16-lock wait-pool globals.
+    pub const WAIT_POOL_BASE_RVA: usize = 0x09FE_5BC0;
+    pub const WAIT_EVENT_POOL_COUNT: usize = 40;
+    pub const WAIT_EVENT_STRIDE: usize = 8;
+    pub const WAIT_LOCK_POOL_OFFSET: usize = 0x140;
+    pub const WAIT_LOCK_POOL_COUNT: usize = 16;
+    pub const WAIT_LOCK_STRIDE: usize = 32;
+    pub const WAIT_EVENT_MASK_RVA: usize = 0x09FE_5F00;
+    pub const WAIT_LOCK_MASK_RVA: usize = 0x09FE_5F08;
+
+    /// `WL3-A3`: record-set struct offsets (`0x4DA_2E30`).
+    pub const RECSET_BUF_OFF: usize = 0x08;
+    pub const RECSET_COUNT_OFF: usize = 0x24;
+    pub const RECSET_USED_OFF: usize = 0x26;
+    pub const RECSET_CAP_OFF: usize = 0x28;
+    pub const RECSET_FLAGS_OFF: usize = 0x2B;
+    pub const RECSET_MAX_USED_SAFE: u32 = 0xFEFF;
+
+    /// `WL3-A4`: six mod-car wheel/lamp record-list globals and shared offset pool.
+    pub const MOD_CAR_SHARED_POOL_RVA: usize = 0x0AB8_3EC0;
+    pub const MOD_CAR_LIST_GLOBALS_RVA: [usize; 6] = [
+        0x0856_8268,
+        0x07C8_09F8,
+        0x09A6_31E8,
+        0x093F_35D0,
+        0x0856_8208,
+        0x0856_8200,
+    ];
+}
 
 /// Summary of how a prologue mask matched actual instruction bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -1024,5 +1217,45 @@ mod tests {
             0x48, 0x83, 0xEC, 0x38, 0x48, 0x8B, 0xB9, 0x48, 0x23, 0x01, 0x00, 0x48,
         ];
         assert_eq!(db.verify_prologue_slice(&narrow_bytes, cmp_narrow, None).unwrap().bytes_checked, 24);
+    }
+
+    #[test]
+    fn fn2_p07_symbols_and_constants_registered_uniquely() {
+        let db = TitleDb::retail_1_0_2_1();
+        let expected: &[(SymbolId, u32)] = &[
+            (SymbolId::InstanceListAdd, 0x025E_6310),
+            (SymbolId::InstanceListAddBatch, 0x04F2_AAD0),
+            (SymbolId::ScriptListRead, 0x03DE_39F1),
+            (SymbolId::ScriptAfterList, 0x03DE_82F7),
+            (SymbolId::LoadingFrameUpdate, 0x04FD_1C39),
+            (SymbolId::LoadingFrameApplyMarked, 0x04E3_0830),
+            (SymbolId::WaitEventTake, 0x055D_43A0),
+            (SymbolId::WaitEventGive, 0x0503_0CD0),
+            (SymbolId::WaitLockTake, 0x00AD_5DB0),
+            (SymbolId::WaitLockGive, 0x0044_8320),
+            (SymbolId::RecordSetReserve, 0x04DA_2E30),
+            (SymbolId::ModCarRecordList0, 0x00ED_1640),
+            (SymbolId::ModCarRecordList1, 0x02E0_ED80),
+            (SymbolId::ModCarRecordList2, 0x032D_3770),
+            (SymbolId::ModCarRecordList3, 0x032D_3B00),
+            (SymbolId::ModCarRecordList4, 0x032D_8650),
+            (SymbolId::ModCarRecordList5, 0x032D_8910),
+        ];
+        for &(id, rva) in expected {
+            let entry = db.get(id).expect("symbol present");
+            assert_eq!(entry.rva, rva);
+            assert!(entry.has_verified_prologue(), "{id:?} must carry verified prologue bytes");
+            assert_eq!(db.find_by_rva(rva).unwrap().id, id);
+        }
+        assert_eq!(
+            (fn2_p07::INSTANCE_LIST_NEXT_RVA - fn2_p07::INSTANCE_LIST_RECORDS_RVA)
+                / fn2_p07::INSTANCE_LIST_RECORD_STRIDE,
+            47_500
+        );
+        assert_eq!(
+            (fn2_p07::INSTANCE_LIST_BATCHES_USED_RVA - fn2_p07::INSTANCE_LIST_BATCHES_RVA)
+                / fn2_p07::INSTANCE_LIST_BATCH_STRIDE,
+            5_500
+        );
     }
 }

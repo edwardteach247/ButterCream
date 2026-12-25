@@ -47,8 +47,10 @@ mod hooks;
 mod host_name;
 mod hud_virtual;
 mod inspect;
+mod instance_list;
 mod jobpool;
 mod letterbox;
+mod loading_frame;
 mod mips;
 mod mods;
 #[cfg(windows)]
@@ -86,6 +88,7 @@ mod vehlock;
 mod watchdog_table;
 mod water_order;
 mod weather;
+mod wl3_guards;
 mod zeroing;
 mod ziplogs;
 mod viper_load;

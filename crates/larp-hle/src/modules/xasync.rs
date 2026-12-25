@@ -193,19 +193,32 @@ impl Port {
         port
     }
 
-    fn submit(&self, task: Task) {
+    fn submit_checked(&self, task: Task, ended: impl Fn() -> bool) -> bool {
         match self.mode {
-            Mode::Immediate => task.run(false),
+            Mode::Immediate => {
+                if ended() {
+                    return false;
+                }
+                task.run(false);
+            }
             Mode::ThreadPool => {
+                if ended() {
+                    return false;
+                }
                 if let Err(task) = POOL.submit(task) {
                     task.run(false);
                 }
             }
             Mode::Manual | Mode::Serialized => {
-                lock(&self.tasks).push_back(task);
+                let mut tasks = lock(&self.tasks);
+                if ended() {
+                    return false;
+                }
+                tasks.push_back(task);
                 self.ready.notify_one();
             }
         }
+        true
     }
 
     /// The next queued task, waiting up to `timeout_ms`, or until `ended`
@@ -753,19 +766,16 @@ impl TimerWheel {
     }
 
     fn deliver_due(entry: TimerEntry) {
-        let (mut task, guard) = {
-            let delayed = lock(&entry.queue.delayed);
-            let mut delayed = delayed;
-            let Some(task) = delayed.remove(&entry.id) else {
-                return;
-            };
-            // Keep `term.outstanding` elevated across the handoff to the worker
-            // pool / monitor invocation so `XTaskQueueTerminate(wait=true)` waits.
-            let guard = WorkGuard::enter(&entry.queue);
-            (task, guard)
+        let mut delayed = lock(&entry.queue.delayed);
+        let Some(mut task) = delayed.remove(&entry.id) else {
+            return;
         };
+        // Keep `term.outstanding` elevated across the handoff to the worker
+        // pool / monitor invocation so `XTaskQueueTerminate(wait=true)` waits.
+        let guard = WorkGuard::enter(&entry.queue);
         task.owner = Some(Arc::downgrade(&entry.queue));
         if entry.queue.delayed_runs_title_code(entry.port) {
+            drop(delayed);
             let queue = entry.queue;
             let port = entry.port;
             task.in_flight = Some(guard);
@@ -779,7 +789,7 @@ impl TimerWheel {
                         // (no `Arc<Queue>` cycle) while keeping `outstanding`
                         // raised until `deliver` (and its monitors) returns.
                         let keep = task.in_flight.take();
-                        queue.deliver(port, task);
+                        let _ = queue.deliver(port, task);
                         drop(keep);
                     }
                 }))),
@@ -792,14 +802,25 @@ impl TimerWheel {
             }
             return;
         }
-        let queue = entry.queue;
+        // Hold `delayed` across `submit_checked` (lock order `delayed` -> `port.tasks`)
+        // so a delayed item cannot slip onto a shared port after termination drains it.
+        let queue = Arc::clone(&entry.queue);
         let port = entry.port;
+        let ended = || queue.terminated.load(Ordering::Acquire);
         if queue.ports[port as usize].mode != Mode::Manual {
             task.in_flight = Some(guard);
-            queue.ports[port as usize].submit(task);
+            let accepted = queue.ports[port as usize].submit_checked(task, ended);
+            drop(delayed);
+            if !accepted {
+                return;
+            }
         } else {
-            queue.ports[port as usize].submit(task);
+            let accepted = queue.ports[port as usize].submit_checked(task, ended);
+            drop(delayed);
             drop(guard);
+            if !accepted {
+                return;
+            }
         }
         let monitors = lock(&queue.monitors).clone();
         if !monitors.is_empty() {
@@ -943,7 +964,9 @@ impl Queue {
         }
         task.owner = Some(Arc::downgrade(self));
         if delay_ms == 0 {
-            self.deliver(port, task);
+            if !self.deliver(port, task) {
+                return E_ABORT;
+            }
         } else {
             let id = NEXT_DELAYED_ID.fetch_add(1, Ordering::Relaxed);
             {
@@ -974,14 +997,17 @@ impl Queue {
         }
     }
 
-    fn deliver(self: &Arc<Self>, port: u32, mut task: Task) {
+    fn deliver(self: &Arc<Self>, port: u32, mut task: Task) -> bool {
         if self.ports[port as usize].mode != Mode::Manual && task.in_flight.is_none() {
             task.in_flight = Some(WorkGuard::enter(self));
         }
-        self.ports[port as usize].submit(task);
+        if !self.ports[port as usize].submit_checked(task, || self.terminated.load(Ordering::Acquire)) {
+            return false;
+        }
         // Copied out: a monitor may unregister itself.
         let monitors = lock(&self.monitors).clone();
         self.invoke_monitors(port, monitors);
+        true
     }
 }
 
@@ -1144,8 +1170,23 @@ pub fn XTaskQueueTerminate(
     }
     TimerWheel::cancel_for(&queue);
     let mut pending: Vec<Task> = std::mem::take(&mut *lock(&queue.delayed)).into_values().collect();
+    // Shared-port cancel safety (`WL3-A1`): only cancel tasks owned by THIS queue
+    // so terminating a composite queue never discards another queue's pending work.
     for port in &queue.ports {
-        pending.extend(lock(&port.tasks).drain(..));
+        let mut tasks = lock(&port.tasks);
+        let mut kept = VecDeque::with_capacity(tasks.len());
+        while let Some(task) = tasks.pop_front() {
+            let mine = task
+                .owner
+                .as_ref()
+                .is_none_or(|w| std::ptr::eq(w.as_ptr(), Arc::as_ptr(&queue)));
+            if mine {
+                pending.push(task);
+            } else {
+                kept.push_back(task);
+            }
+        }
+        *tasks = kept;
         port.ready.notify_all();
     }
     if !wait {
@@ -1296,6 +1337,56 @@ pub(super) fn background(work: Background) -> Result<(), Background> {
 struct CallState {
     done: Option<HRESULT>,
     retiring: bool,
+    cancel_sent: bool,
+}
+
+/// Stable heap copy of the title's `AsyncBlock` passed to providers (`WL3-A1`,
+/// `113-build-z3r0 cd307a8` concept). Freed only when the last `Arc<Call>`
+/// drops so late workers never touch a freed or reused title block.
+struct OwnBlock(*mut AsyncBlock);
+
+// SAFETY: header fields are immutable after copy at `XAsyncBegin`; `internal`
+// status/size words are accessed via `AtomicUsize` just like the title block.
+unsafe impl Send for OwnBlock {}
+unsafe impl Sync for OwnBlock {}
+
+impl OwnBlock {
+    fn copy_from(title_block: *mut AsyncBlock) -> Self {
+        let (queue, context, callback) = if title_block.is_null() {
+            (std::ptr::null(), std::ptr::null_mut(), None)
+        } else {
+            // SAFETY: caller validated `title_block` is live at registration.
+            unsafe {
+                (
+                    (*title_block).queue,
+                    (*title_block).context,
+                    (*title_block).callback,
+                )
+            }
+        };
+        let copy = Box::new(AsyncBlock {
+            queue,
+            context,
+            callback,
+            internal: [0, E_PENDING as u32 as usize, 0, 0],
+        });
+        Self(Box::into_raw(copy))
+    }
+
+    #[inline]
+    fn as_ptr(&self) -> *mut AsyncBlock {
+        self.0
+    }
+}
+
+impl Drop for OwnBlock {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            lock(&OWN_CALLS).remove(&(self.0 as usize));
+            // SAFETY: allocated via `Box::into_raw` in `OwnBlock::copy_from`.
+            drop(unsafe { Box::from_raw(self.0) });
+        }
+    }
 }
 
 #[derive(Default)]
@@ -1316,8 +1407,10 @@ struct Call {
     provider: Provider,
     context: usize,
     identity: usize,
-    /// The block it runs on, for work queued for it ([`XAsyncSchedule`]).
+    /// The title's block address, for matching `CALLS`.
     block: usize,
+    /// Per-call heap copy handed to the provider (`WL3-A1`).
+    own_block: OwnBlock,
     /// Captured at registration for host status-only calls (`pending_status`)
     /// so completion delivery stays valid even if the title closes its queue
     /// handle before disk work finishes.
@@ -1363,7 +1456,8 @@ impl Drop for ProviderInFlightGuard<'_> {
             }
         };
         if let Some(block_addr) = run_cleanup {
-            self.0.run_cleanup_unchecked(block_addr as *mut AsyncBlock);
+            let _ = block_addr;
+            self.0.run_cleanup_unchecked(self.0.own_block_ptr());
         }
     }
 }
@@ -1373,21 +1467,31 @@ impl Call {
         provider: Provider,
         context: usize,
         identity: usize,
-        block: usize,
+        block: *mut AsyncBlock,
         host_completion: Option<(Arc<Queue>, Option<CompletionRoutine>)>,
     ) -> Arc<Call> {
-        Arc::new(Call {
+        let own_block = OwnBlock::copy_from(block);
+        let own_addr = own_block.as_ptr() as usize;
+        let call = Arc::new(Call {
             provider,
             context,
             identity,
-            block,
+            block: block as usize,
+            own_block,
             host_completion: Mutex::new(host_completion),
             state: Mutex::default(),
             finished: Condvar::new(),
             provider_in_flight: std::sync::atomic::AtomicU32::new(0),
             drain: Mutex::default(),
             provider_idle: Condvar::new(),
-        })
+        });
+        lock(&OWN_CALLS).insert(own_addr, Arc::downgrade(&call));
+        call
+    }
+
+    #[inline]
+    fn own_block_ptr(&self) -> *mut AsyncBlock {
+        self.own_block.as_ptr()
     }
 
     fn enter_provider(&self) -> ProviderInFlightGuard<'_> {
@@ -1474,11 +1578,17 @@ impl Call {
     }
 }
 
-/// Calls by block address.
+/// Calls by title block address.
 static CALLS: LazyLock<Mutex<HashMap<usize, Arc<Call>>>> = LazyLock::new(Default::default);
+/// Calls by per-call copied provider `AsyncBlock` address (`WL3-A1`, weak so calls drop cleanly).
+static OWN_CALLS: LazyLock<Mutex<HashMap<usize, std::sync::Weak<Call>>>> = LazyLock::new(Default::default);
 
 fn call(block: *mut AsyncBlock) -> Option<Arc<Call>> {
-    lock(&CALLS).get(&(block as usize)).cloned()
+    let addr = block as usize;
+    if let Some(c) = lock(&CALLS).get(&addr).cloned() {
+        return Some(c);
+    }
+    lock(&OWN_CALLS).get(&addr).and_then(std::sync::Weak::upgrade)
 }
 
 /// The block's status and result-size words.
@@ -1512,18 +1622,6 @@ fn retiring(calls: &HashMap<usize, Arc<Call>>, block: *mut AsyncBlock) -> bool {
         .is_some_and(|c| lock(&c.state).retiring)
 }
 
-fn take_call_if_eq(block: *mut AsyncBlock, target: &Arc<Call>) -> Option<Arc<Call>> {
-    let mut calls = lock(&CALLS);
-    if calls
-        .get(&(block as usize))
-        .is_some_and(|current| Arc::ptr_eq(current, target))
-    {
-        calls.remove(&(block as usize))
-    } else {
-        None
-    }
-}
-
 pub fn XAsyncBegin(
     block: *mut AsyncBlock,
     context: *mut c_void,
@@ -1541,7 +1639,7 @@ pub fn XAsyncBegin(
         provider,
         context as usize,
         identity as usize,
-        block as usize,
+        block,
         None,
     );
     let file = |calls: &mut HashMap<usize, Arc<Call>>| {
@@ -1571,14 +1669,14 @@ pub fn XAsyncBegin(
         }
     };
     if let Some(prev) = left_behind {
-        prev.cleanup(block);
+        prev.cleanup(prev.own_block_ptr());
         let mut calls = lock(&CALLS);
         file(&mut calls);
     }
     // A failed begin fails the call, so the completion routine still runs.
-    let hr = call.provider(OP_BEGIN, block, 0, std::ptr::null_mut());
+    let hr = call.provider(OP_BEGIN, call.own_block_ptr(), 0, std::ptr::null_mut());
     if hr < 0 {
-        complete_call(call, block, hr, 0);
+        complete_call(call, hr, 0);
     }
     S_OK
 }
@@ -1609,15 +1707,14 @@ pub(super) fn pending_status(
     if q.terminated.load(Ordering::Acquire) {
         return Err(E_ABORT);
     }
-    let call = Call::new(noop, 0, identity as usize, block as usize, Some((q, routine)));
+    let call = Call::new(noop, 0, identity as usize, block, Some((q, routine)));
     let (status, size) = words(block);
     size.store(0, Ordering::Release);
     status.store(E_PENDING as u32 as usize, Ordering::Release);
     calls.insert(block as usize, call.clone());
     drop(calls);
-    let address = block as usize;
     Ok(move |hr| -> Option<Background> {
-        let completion = publish_call(call, address as *mut AsyncBlock, hr, 0)?;
+        let completion = publish_call(call, hr, 0)?;
         completion.routine?;
         Some(Box::new(move || completion.deliver()))
     })
@@ -1634,18 +1731,20 @@ pub fn XAsyncSchedule(block: *mut AsyncBlock, delay_ms: u32) -> HRESULT {
         // SAFETY: a reference from `Arc::into_raw` below, taken back once:
         // a task runs at most once.
         let scheduled = unsafe { Arc::from_raw(context.cast_const().cast::<Call>()) };
-        let block = scheduled.block as *mut AsyncBlock;
-        let current = call(block).is_some_and(|call| Arc::ptr_eq(&call, &scheduled));
+        let title_block = scheduled.block as *mut AsyncBlock;
+        let current = lock(&CALLS)
+            .get(&(title_block as usize))
+            .is_some_and(|c| Arc::ptr_eq(c, &scheduled));
         if !current || lock(&scheduled.state).done.is_some() {
             return;
         }
         let hr = if canceled {
             E_ABORT
         } else {
-            scheduled.provider(OP_DO_WORK, block, 0, std::ptr::null_mut())
+            scheduled.provider(OP_DO_WORK, scheduled.own_block_ptr(), 0, std::ptr::null_mut())
         };
         if hr != E_PENDING {
-            complete_call(scheduled, block, hr, 0);
+            complete_call(scheduled, hr, 0);
         }
     }
     extern "system" fn drop_call(context: *mut c_void) {
@@ -1682,7 +1781,7 @@ pub fn XAsyncSchedule(block: *mut AsyncBlock, delay_ms: u32) -> HRESULT {
 /// completion routine on the block's completion port.
 pub fn XAsyncComplete(block: *mut AsyncBlock, result: HRESULT, required_size: usize) {
     let Some(call) = call(block) else { return };
-    complete_call(call, block, result, required_size);
+    complete_call(call, result, required_size);
 }
 
 struct Completion {
@@ -1705,15 +1804,14 @@ impl Completion {
     }
 }
 
-fn complete_call(call: Arc<Call>, block: *mut AsyncBlock, result: HRESULT, required_size: usize) {
-    if let Some(completion) = publish_call(call, block, result, required_size) {
+fn complete_call(call: Arc<Call>, result: HRESULT, required_size: usize) {
+    if let Some(completion) = publish_call(call, result, required_size) {
         completion.deliver();
     }
 }
 
 fn publish_call(
     call: Arc<Call>,
-    block: *mut AsyncBlock,
     result: HRESULT,
     required_size: usize,
 ) -> Option<Completion> {
@@ -1724,33 +1822,49 @@ fn publish_call(
     if state.done.is_some() {
         return None;
     }
-    // Read and retain before publishing: once the status is set, the title may
-    // free or reuse the block and close its queue handle.
+    let own = call.own_block_ptr();
+    let (own_status, own_size) = words(own);
+    own_size.store(required_size, Ordering::Release);
+    own_status.store(result as u32 as usize, Ordering::Release);
+
     let (completion_queue, routine) = match lock(&call.host_completion).take() {
         Some((q, routine)) => (Some(q), routine),
-        // SAFETY: an ordinary provider's block is valid until publication.
+        // SAFETY: `own` is owned by `call` and stays valid for its lifetime.
         None => unsafe {
-            let routine = (*block).callback;
-            let q = routine.and_then(|_| queue((*block).queue));
+            let routine = (*own).callback;
+            let q = routine.and_then(|_| queue((*own).queue));
             (q, routine)
         },
     };
-    let (status, size) = words(block);
-    let removed = if result < 0 || required_size == 0 {
-        take_call_if_eq(block, &call)
-    } else {
-        None
+    let title_block = call.block as *mut AsyncBlock;
+    // Update and detach `title_block` ONLY if it still belongs to this exact `call`
+    // (`WL3-A1`), so a late worker can never overwrite a reused block's next call.
+    let removed = {
+        let mut calls = lock(&CALLS);
+        let is_current = calls
+            .get(&(title_block as usize))
+            .is_some_and(|current| Arc::ptr_eq(current, &call));
+        if is_current {
+            let (status, size) = words(title_block);
+            size.store(required_size, Ordering::Release);
+            status.store(result as u32 as usize, Ordering::Release);
+            if result < 0 || required_size == 0 {
+                calls.remove(&(title_block as usize))
+            } else {
+                None
+            }
+        } else {
+            None
+        }
     };
-    size.store(required_size, Ordering::Release);
-    status.store(result as u32 as usize, Ordering::Release);
     state.done = Some(result);
     call.finished.notify_all();
     drop(state);
     if let Some(removed) = removed {
-        removed.cleanup(block);
+        removed.cleanup(removed.own_block_ptr());
     }
     Some(Completion {
-        address: block as usize,
+        address: call.block,
         queue: completion_queue,
         routine,
     })
@@ -1803,11 +1917,20 @@ pub fn XAsyncGetResultSize(block: *mut AsyncBlock, out: *mut usize) -> HRESULT {
 /// Asks the provider to cancel; the call fails with `E_ABORT` unless the
 /// provider completed it first.
 pub fn XAsyncCancel(block: *mut AsyncBlock) {
-    if let Some(call) = call(block)
-        && !lock(&call.state).retiring
-    {
-        call.provider(OP_CANCEL, block, 0, std::ptr::null_mut());
-        XAsyncComplete(block, E_ABORT, 0);
+    if let Some(call) = call(block) {
+        let should_cancel = {
+            let mut state = lock(&call.state);
+            if state.retiring || state.done.is_some() || state.cancel_sent {
+                false
+            } else {
+                state.cancel_sent = true;
+                true
+            }
+        };
+        if should_cancel {
+            call.provider(OP_CANCEL, call.own_block_ptr(), 0, std::ptr::null_mut());
+            complete_call(call, E_ABORT, 0);
+        }
     }
 }
 
@@ -1850,12 +1973,12 @@ pub fn XAsyncGetResult(
         }
         (calls.remove(&(block as usize)).expect("checked present"), size)
     };
-    let hr = call.provider(OP_GET_RESULT, block, buffer_size, buffer);
+    let hr = call.provider(OP_GET_RESULT, call.own_block_ptr(), buffer_size, buffer);
     if !used.is_null() {
         // SAFETY: checked non-null.
         unsafe { used.write(size) };
     }
-    call.cleanup(block);
+    call.cleanup(call.own_block_ptr());
     hr
 }
 
@@ -2752,7 +2875,7 @@ mod tests {
             gate_provider,
             Arc::as_ptr(&gate) as usize,
             0,
-            0,
+            std::ptr::null_mut(),
             None,
         );
         let worker_call = Arc::clone(&call);
@@ -2842,6 +2965,105 @@ mod tests {
         assert_eq!(CLEANUP_COUNT.load(Ordering::Acquire), 1);
         assert!(!SAW_INSIDE_BEGIN.load(Ordering::Acquire));
         assert_eq!(XAsyncGetStatus(&mut block, false), S_OK);
+        XTaskQueueCloseHandle(q);
+    }
+
+    #[test]
+    fn terminating_composite_queue_preserves_sibling_tasks_on_shared_port() {
+        static RAN_B: AtomicBool = AtomicBool::new(false);
+        static CANCELED_A: AtomicBool = AtomicBool::new(false);
+
+        extern "system" fn cb_a(_: *mut c_void, canceled: bool) {
+            CANCELED_A.store(canceled, Ordering::SeqCst);
+        }
+        extern "system" fn cb_b(_: *mut c_void, canceled: bool) {
+            assert!(!canceled, "sibling task on shared port must not be canceled");
+            RAN_B.store(true, Ordering::SeqCst);
+        }
+
+        RAN_B.store(false, Ordering::SeqCst);
+        CANCELED_A.store(false, Ordering::SeqCst);
+        let q_owner = manual_queue();
+        let mut shared_work: *const c_void = std::ptr::null();
+        let mut shared_comp: *const c_void = std::ptr::null();
+        assert_eq!(XTaskQueueGetPort(q_owner, WORK, &mut shared_work), S_OK);
+        assert_eq!(XTaskQueueGetPort(q_owner, COMPLETION, &mut shared_comp), S_OK);
+        let mut q_a: *const Queue = std::ptr::null();
+        let mut q_b: *const Queue = std::ptr::null();
+        assert_eq!(XTaskQueueCreateComposite(shared_work, shared_comp, &mut q_a), S_OK);
+        assert_eq!(XTaskQueueCreateComposite(shared_work, shared_comp, &mut q_b), S_OK);
+
+        assert_eq!(XTaskQueueSubmitDelayedCallback(q_a, WORK, 0, std::ptr::null_mut(), Some(cb_a)), S_OK);
+        assert_eq!(XTaskQueueSubmitDelayedCallback(q_b, WORK, 0, std::ptr::null_mut(), Some(cb_b)), S_OK);
+
+        assert_eq!(XTaskQueueTerminate(q_a, true, std::ptr::null_mut(), None), S_OK);
+        assert!(CANCELED_A.load(Ordering::SeqCst));
+        assert!(!RAN_B.load(Ordering::SeqCst));
+
+        assert!(XTaskQueueDispatch(q_b, WORK, 0));
+        assert!(RAN_B.load(Ordering::SeqCst));
+        XTaskQueueCloseHandle(q_a);
+        XTaskQueueCloseHandle(q_b);
+        XTaskQueueCloseHandle(q_owner);
+    }
+
+    #[test]
+    fn provider_receives_own_copied_async_block_and_cancel_is_idempotent() {
+        static FIRST_DATA_BLOCK: AtomicUsize = AtomicUsize::new(0);
+        static CANCEL_CALLS: AtomicU64 = AtomicU64::new(0);
+
+        extern "system" fn first_provider(op: u32, data: *const ProviderData) -> HRESULT {
+            // SAFETY: valid runtime provider data.
+            let data = unsafe { &*data };
+            match op {
+                OP_BEGIN => {
+                    FIRST_DATA_BLOCK.store(data.block as usize, Ordering::SeqCst);
+                    S_OK
+                }
+                OP_CANCEL => {
+                    CANCEL_CALLS.fetch_add(1, Ordering::SeqCst);
+                    S_OK
+                }
+                _ => S_OK,
+            }
+        }
+        extern "system" fn second_provider(op: u32, _: *const ProviderData) -> HRESULT {
+            let _ = op;
+            S_OK
+        }
+
+        FIRST_DATA_BLOCK.store(0, Ordering::SeqCst);
+        CANCEL_CALLS.store(0, Ordering::SeqCst);
+        let q = manual_queue();
+        let mut block = AsyncBlock {
+            queue: q,
+            context: std::ptr::null_mut(),
+            callback: None,
+            internal: [0; 4],
+        };
+        let title_addr = &raw mut block as usize;
+        assert_eq!(
+            XAsyncBegin(&mut block, std::ptr::null_mut(), std::ptr::null(), std::ptr::null(), Some(first_provider)),
+            S_OK
+        );
+        let own_addr = FIRST_DATA_BLOCK.load(Ordering::SeqCst);
+        assert_ne!(own_addr, 0);
+        assert_ne!(own_addr, title_addr, "provider must receive a per-call copied AsyncBlock");
+
+        XAsyncCancel(&mut block);
+        XAsyncCancel(&mut block);
+        assert_eq!(CANCEL_CALLS.load(Ordering::SeqCst), 1, "OP_CANCEL must be sent at most once");
+        assert_eq!(XAsyncGetStatus(&mut block, false), E_ABORT);
+
+        // Reuse title_block for a second call; stale completion on `own_addr` must NOT touch call 2!
+        assert_eq!(
+            XAsyncBegin(&mut block, std::ptr::null_mut(), std::ptr::null(), std::ptr::null(), Some(second_provider)),
+            S_OK
+        );
+        assert_eq!(XAsyncGetStatus(&mut block, false), E_PENDING);
+        XAsyncComplete(own_addr as *mut AsyncBlock, S_OK, 128);
+        assert_eq!(XAsyncGetStatus(&mut block, false), E_PENDING);
+        XAsyncCancel(&mut block);
         XTaskQueueCloseHandle(q);
     }
 }

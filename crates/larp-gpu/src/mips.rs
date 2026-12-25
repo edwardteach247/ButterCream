@@ -4949,8 +4949,27 @@ fn parse_compact_mode(v: Option<&str>) -> u8 {
     }
 }
 
+#[inline]
+const fn should_compact_textures(on_wine: bool, mode: u8) -> bool {
+    !on_wine && mode != 0
+}
+
 fn compact_enabled() -> bool {
-    compact_mode() != 0
+    should_compact_textures(crate::host::on_wine(), compact_mode())
+}
+
+#[cfg(test)]
+mod wine_compact_tests {
+    use super::should_compact_textures;
+
+    #[test]
+    fn wine_skips_texture_heap_compaction_while_windows_preserves_mode() {
+        assert!(!should_compact_textures(true, 1));
+        assert!(!should_compact_textures(true, 2));
+        assert!(!should_compact_textures(true, 3));
+        assert!(should_compact_textures(false, 1));
+        assert!(!should_compact_textures(false, 0));
+    }
 }
 
 fn single_plane_subresources(desc: &D3D12_RESOURCE_DESC) -> Option<u32> {

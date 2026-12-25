@@ -1522,7 +1522,12 @@ fn spare_pool() -> &'static Arc<SparePool> {
                                     st = pool.state.lock().unwrap_or_else(|e| e.into_inner());
                                     continue;
                                 }
-                                let excess = TRIM_EXCESS.swap(0, Ordering::AcqRel);
+                                let excess = if should_trim_empty_heaps(crate::host::on_wine()) {
+                                    TRIM_EXCESS.swap(0, Ordering::AcqRel)
+                                } else {
+                                    TRIM_EXCESS.store(0, Ordering::Relaxed);
+                                    0
+                                };
                                 if excess > 0 {
                                     let regular_block = block_size();
                                     let small_floor = small_spare_floor_now();
@@ -1590,18 +1595,20 @@ fn spare_pool() -> &'static Arc<SparePool> {
                                 let has_rtds = st.buckets.iter().any(|b| is_rtds(b.spec));
                                 let regular_block = block_size();
                                 let prewarm_rtds = prewarm_rtds_enabled();
+                                // First trim any bucket strictly above its own target (skipped on Wine/vkd3d-proton
+                                // so emptied heaps stay resident for reuse).
                                 let mut to_drop = Vec::new();
                                 let mut dropped_bytes = 0u64;
-                                // First trim any bucket strictly above its own target (e.g.
-                                // small bucket tapering, large gated off on 8 GB, or RT/DS share shrinking).
-                                for b in &mut st.buckets {
-                                    let cap = bucket_target(b.spec, effective, has_rtds);
-                                    while b.heaps.len() > cap {
-                                        if let Some(h) = b.heaps.pop() {
-                                            dropped_bytes += b.spec.size;
-                                            to_drop.push(h);
-                                        } else {
-                                            break;
+                                if should_trim_empty_heaps(crate::host::on_wine()) {
+                                    for b in &mut st.buckets {
+                                        let cap = bucket_target(b.spec, effective, has_rtds);
+                                        while b.heaps.len() > cap {
+                                            if let Some(h) = b.heaps.pop() {
+                                                dropped_bytes += b.spec.size;
+                                                to_drop.push(h);
+                                            } else {
+                                                break;
+                                            }
                                         }
                                     }
                                 }
@@ -1613,7 +1620,7 @@ fn spare_pool() -> &'static Arc<SparePool> {
                                     .filter(|b| counts_in_group_quota(b.spec, regular_block, prewarm_rtds))
                                     .map(|b| b.heaps.len())
                                     .sum();
-                                if group_heaps > effective {
+                                if should_trim_empty_heaps(crate::host::on_wine()) && group_heaps > effective {
                                     let drop_n = group_heaps - effective;
                                     for _ in 0..drop_n {
                                         if let Some(b) = st
@@ -2268,15 +2275,29 @@ fn parse_keep_empty(larp: Option<&str>, clancy: Option<&str>) -> bool {
     )
 }
 
-/// Whether D3D12MA pools retain emptied texture blocks under a headroom ceiling
-/// (`LARP_TEXHEAP_KEEP_EMPTY`, falling back to `CLANCY_TEXHEAP_KEEP_EMPTY`,
+/// Whether D3D12MA pools retain emptied texture blocks (always `true` on
+/// Wine/vkd3d-proton to avoid heap destroy/recreate churn, otherwise controlled
+/// by `LARP_TEXHEAP_KEEP_EMPTY`, falling back to `CLANCY_TEXHEAP_KEEP_EMPTY`,
 /// default ON; `0|off|false|no` disables — `47-clancy-larp c3da859` + `c56565b`).
+#[inline]
+pub(crate) const fn should_keep_empty_heaps(on_wine: bool, env_enabled: bool) -> bool {
+    on_wine || env_enabled
+}
+
+#[inline]
+pub(crate) const fn should_trim_empty_heaps(on_wine: bool) -> bool {
+    !on_wine
+}
+
 pub(crate) fn keep_empty_on() -> bool {
+    if crate::host::on_wine() {
+        return true;
+    }
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let larp = std::env::var("LARP_TEXHEAP_KEEP_EMPTY").ok();
         let clancy = std::env::var("CLANCY_TEXHEAP_KEEP_EMPTY").ok();
-        let on = parse_keep_empty(larp.as_deref(), clancy.as_deref());
+        let on = should_keep_empty_heaps(false, parse_keep_empty(larp.as_deref(), clancy.as_deref()));
         tracing::info!(
             on,
             "placed textures: empty D3D12MA heaps kept under room ceiling (LARP_TEXHEAP_KEEP_EMPTY)"
@@ -2298,6 +2319,9 @@ pub(crate) fn empty_bytes() -> u64 {
 /// Trims empty D3D12MA blocks oldest-first down to `ceiling` bytes and updates
 /// diagnostic high-water metrics for [`empty_since_line`].
 pub(crate) fn keep_empty(ceiling: u64) {
+    if !should_trim_empty_heaps(crate::host::on_wine()) {
+        return;
+    }
     let Some(allocator) = ALLOCATOR.get() else { return };
     EMPTY_CEILING.store(ceiling, Ordering::Relaxed);
     // SAFETY: live allocator for the run.
@@ -2312,6 +2336,9 @@ pub(crate) fn keep_empty(ceiling: u64) {
 /// Synchronously trims empty D3D12MA blocks down to `max_bytes` during
 /// `E_OUTOFMEMORY` / over-budget emergency reclaim; returns bytes released.
 pub(crate) fn drain_empty_blocks_now(max_bytes: u64) -> u64 {
+    if !should_trim_empty_heaps(crate::host::on_wine()) {
+        return 0;
+    }
     let Some(allocator) = ALLOCATOR.get() else { return 0 };
     if max_bytes == 0 {
         arm_trim_cooldown(crate::host::now_ms());
@@ -3338,6 +3365,9 @@ pub(crate) fn drain_spares_now(keep: usize) -> u64 {
 
 /// Wakes the spare-pool trimmer immediately when Windows commit pressure rises (`02-larpcity #123`).
 pub(crate) fn trim_empty_for_commit_pressure() {
+    if !should_trim_empty_heaps(crate::host::on_wine()) {
+        return;
+    }
     if let Some(pool) = SPARE_POOL.get() {
         pool.wake.notify_all();
     }
@@ -3769,7 +3799,8 @@ pub(crate) const fn compaction_wanted_for(
 #[cfg_attr(not(test), allow(dead_code))]
 #[inline]
 pub(crate) fn compaction_wanted(pooled: u64, taken: u64, block: u64, card_over: bool) -> bool {
-    compaction_wanted_for(pooled, taken, block, card_over, cached_ultra_low_vram())
+    !crate::host::on_wine()
+        && compaction_wanted_for(pooled, taken, block, card_over, cached_ultra_low_vram())
 }
 
 /// The pool heap holding `texture` as a non-zero ID (`None` for own-heap or unplaced).
@@ -4050,6 +4081,12 @@ mod tests {
 
         assert_eq!(compact_limits(false), (16 << 20, 16, 2));
         assert_eq!(compact_limits(true), (128 << 20, 192, 8));
+        // Wine/vkd3d-proton retains empty heaps unconditionally and skips trims.
+        assert!(super::should_keep_empty_heaps(true, false));
+        assert!(super::should_keep_empty_heaps(false, true));
+        assert!(!super::should_keep_empty_heaps(false, false));
+        assert!(!super::should_trim_empty_heaps(true));
+        assert!(super::should_trim_empty_heaps(false));
 
         let target = 7_000 << 20;
         // < 10 GiB uses COMPACT_NEAR_SMALL (512 MiB); >= 10 GiB preserves COMPACT_NEAR (256 MiB).

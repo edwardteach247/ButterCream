@@ -7527,14 +7527,16 @@ fn buffer_view_ok(format: DXGI_FORMAT, first: u64, count: u32, stride: u32, raw:
 /// Bytes a typed buffer view reaches past the last element the title gave it,
 /// within its host copy (`elements_inside` still bounds it there; fixes fog
 /// ray-tile list sky squares on camera turns, larpcity #5522).
-const VIEW_SLACK: u64 = 4096;
+/// Bytes a read-only typed SRV shows past its last element (mirrored from
+/// `larp_bindless::TYPED_SRV_VIEW_SLACK_BYTES`).
+#[cfg(test)]
+const VIEW_SLACK: u64 = larp_bindless::TYPED_SRV_VIEW_SLACK_BYTES;
 
-/// `count` elements of `element` bytes, plus [`VIEW_SLACK`] bytes more.
+/// `count` elements of `element` bytes, plus [`larp_bindless::TYPED_SRV_VIEW_SLACK_BYTES`]
+/// for read-only typed SRVs only (never UAVs).
+#[inline]
 fn with_slack(count: u32, element: u64) -> u32 {
-    if element == 0 || count == 0 {
-        return count;
-    }
-    count.saturating_add(u32::try_from(VIEW_SLACK / element).unwrap_or(0))
+    larp_bindless::typed_buffer_view_elements(count, element, false, false)
 }
 
 fn elements_inside(first: u64, count: u32, element: u64, width: u64) -> u32 {
@@ -8204,9 +8206,10 @@ fn buffer_uav(
     buffer.CounterOffsetInBytes = 0;
     let width = shadow.host_shape().0;
     let unit = if window.is_some() { 4 } else { element };
-    if window.is_none() {
-        buffer.NumElements = with_slack(buffer.NumElements, unit);
-    }
+    // Never add VIEW_SLACK to writable UAVs: ClearUnorderedAccessViewUint would
+    // zero 4 KiB past the buffer end into adjacent GPU structures (`FN2-P0.7`).
+    buffer.NumElements =
+        larp_bindless::typed_buffer_view_elements(buffer.NumElements, unit, true, window.is_some());
     buffer.NumElements = elements_inside(buffer.FirstElement, buffer.NumElements, unit, width);
     let (first, count, stride) = (buffer.FirstElement, buffer.NumElements, buffer.StructureByteStride);
     let raw = buffer.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0;
@@ -10329,10 +10332,17 @@ mod tests {
     #[test]
     fn typed_views_reach_the_ray_tile_lists_overflow_within_their_copy() {
         let count = with_slack(7200, 4);
+        assert_eq!(VIEW_SLACK, 4096);
         assert!(count >= 7280);
         assert_eq!(elements_inside(0, count, 4, 1 << 16), count);
         assert_eq!(elements_inside(0, count, 4, 28800), 7200);
         assert_eq!(with_slack(0, 4), 0);
+        // UAVs MUST keep exact NumElements with zero slack (no 4 KiB over-clear).
+        assert_eq!(larp_bindless::typed_buffer_view_elements(7200, 4, true, false), 7200);
+        assert_eq!(larp_bindless::typed_buffer_view_elements(16, 16, true, false), 16);
+        assert_eq!(larp_bindless::typed_buffer_view_elements(7200, 4, true, true), 7200);
+        assert_eq!(larp_bindless::typed_buffer_view_elements(7200, 4, false, false), count);
+        assert_eq!(larp_bindless::typed_buffer_view_elements(7200, 4, false, true), 7200);
     }
 
     #[test]

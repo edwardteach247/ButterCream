@@ -27,6 +27,8 @@ use windows_sys::Win32::System::Diagnostics::Debug::{CONTEXT, EXCEPTION_RECORD, 
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
 use crate::script_report::{LOAD_RVA, TITLE_HASH, read, script, word};
+use larp_titledb::fn2_p07::{SCRIPT_AFTER_LIST_RVA, SCRIPT_LIST_READ_RVA};
+use larp_titledb::{SymbolId, TitleDb};
 
 /// The interpreter's 32-bit load: `mov rcx,[r13]`, `mov rdx,[rcx-8]`, `mov edx,[rdx]` (the fault), `jmp`.
 const LOAD_START: usize = LOAD_RVA - 8;
@@ -70,10 +72,12 @@ const NO_MATCH: [u8; 21] = [
 /// The mapped image, or 0 if it is not the known one or the guard is off.
 static GUARDED_BASE: AtomicUsize = AtomicUsize::new(0);
 
-/// What was answered so far: the first handle, the second, entity searches. Then the repeats given up on.
-static COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// What was answered so far: the first handle, the second, entity searches,
+/// null script-list reads (`+0x3de39f1`), then repeats given up on.
+static COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 const SEARCHES: usize = 2;
-const GIVEN_UP: usize = 3;
+const LIST_READS: usize = 3;
+const GIVEN_UP: usize = 4;
 
 /// Arms the recovery for the known image. Call before running title code, with the original title hash and
 /// mapped base.
@@ -81,6 +85,37 @@ pub fn enable_script_guard(hash: &str, base: usize) -> bool {
     let on = hash == TITLE_HASH && base != 0 && load_code(base) && search_code(base);
     GUARDED_BASE.store(if on { base } else { 0 }, Ordering::Relaxed);
     on
+}
+
+fn has_symbol(base: usize, id: SymbolId) -> bool {
+    let db = TitleDb::retail_1_0_2_1();
+    let Some(entry) = db.get(id) else {
+        return false;
+    };
+    let len = entry.mask_byte_len();
+    if len == 0 || len > 32 {
+        return false;
+    }
+    let Some(addr) = base.checked_add(entry.rva as usize) else {
+        return false;
+    };
+    let mut buf = [0u8; 32];
+    let mut copied = 0;
+    // SAFETY: OS validates the readable range via `ReadProcessMemory`.
+    let ok = unsafe {
+        windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory(
+            GetCurrentProcess(),
+            addr as *const _,
+            buf.as_mut_ptr().cast(),
+            len,
+            &mut copied,
+        )
+    };
+    ok != 0 && copied == len && db.verify_prologue_slice(&buf[..len], entry, None).is_ok()
+}
+
+fn list_code(base: usize) -> bool {
+    has_symbol(base, SymbolId::ScriptListRead) && has_symbol(base, SymbolId::ScriptAfterList)
 }
 
 fn load_code(base: usize) -> bool {
@@ -97,7 +132,7 @@ fn has<const N: usize>(base: usize, rva: usize, code: [u8; N]) -> bool {
 }
 
 /// What the guard has done so far.
-pub(crate) struct Counts([u64; 4]);
+pub(crate) struct Counts([u64; 5]);
 
 /// The counts for a crash report, if the guard is on. No lock and no allocation.
 pub(crate) fn counts() -> Option<Counts> {
@@ -110,11 +145,11 @@ fn now() -> Counts {
 
 impl fmt::Display for Counts {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let [first, second, searches, given_up] = self.0;
+        let [first, second, searches, list_reads, given_up] = self.0;
         write!(
             f,
             "script guard: handles of a missing object skipped {first} and {second} times, entity searches without \
-             a model answered {searches} times, repeats given up {given_up}"
+             a model answered {searches} times, null list reads answered {list_reads} times, repeats given up {given_up}"
         )
     }
 }
@@ -122,7 +157,7 @@ impl fmt::Display for Counts {
 /// What a normal thread should log, if there is something new: each of the first eight of a kind, then each
 /// doubling. For one thread that asks now and then.
 pub fn script_guard_notice() -> Option<String> {
-    static SAID: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+    static SAID: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
     let counts = now();
     let new = |(said, &n): (&AtomicU64, &u64)| {
         let said = said.load(Ordering::Relaxed);
@@ -184,9 +219,29 @@ fn recover_for(
         }
         ctx.Rip = (base + NO_MATCH_RVA) as u64;
         Some(SEARCHES)
+    } else if rva == SCRIPT_LIST_READ_RVA {
+        // Lock-free, alloc-free null-list recovery (`09-darner e9f9f360` idea routed
+        // strictly through lock-free `COUNTS` + `>64/100ms` storm fuse, `FN2-P0.7`).
+        let place = null_list_read(base, address, ctx)?;
+        if !gets_on(place, now()) {
+            return Some(GIVEN_UP);
+        }
+        ctx.Rip = (base + SCRIPT_AFTER_LIST_RVA) as u64;
+        Some(LIST_READS)
     } else {
         None
     }
+}
+
+/// Verifies the interpreter's null-list read (`cmp edx, [rax+8]` with `rax == 0`),
+/// where the stack slot at `rcx` already holds `0` and `[r13]` sits two words above it.
+fn null_list_read(base: usize, address: usize, ctx: &CONTEXT) -> Option<usize> {
+    if address != 8 || ctx.Rax != 0 || !list_code(base) {
+        return None;
+    }
+    let place = ctx.Rcx as usize;
+    let stack_ok = word(ctx.R13 as usize) == Some(place.checked_add(16)?) && word(place) == Some(0);
+    stack_ok.then_some(ctx.Rsi as usize)
 }
 
 /// Which handle the script was about to release, and the script's stack top without the load's address, which
@@ -563,5 +618,71 @@ mod tests {
         assert!(script_guard_notice().is_some());
         assert!(!enable_script_guard("other image", base));
         assert!(!recover(&record, &mut { ctx }));
+    }
+
+    #[test]
+    fn null_script_list_read_advances_to_after_list_without_locks() {
+        let mut image = image();
+        let list_bytes = [0x3B, 0x50, 0x08, 0x73, 0x11, 0x0F, 0xAF, 0x50, 0x10];
+        let after_bytes = [0x49, 0x83, 0x45, 0x00, 0xF8, 0xE9, 0x24, 0x13, 0x00, 0x00];
+        image[SCRIPT_LIST_READ_RVA..][..list_bytes.len()].copy_from_slice(&list_bytes);
+        image[SCRIPT_AFTER_LIST_RVA..][..after_bytes.len()].copy_from_slice(&after_bytes);
+        let base = image.as_ptr() as usize;
+
+        // Valid null list read advances Rip to SCRIPT_AFTER_LIST_RVA.
+        let stack_local = [0u64, 3, 9];
+        let top_local = stack_local.as_ptr() as usize + 16;
+        let (rec, mut ctx) = fault(base + SCRIPT_LIST_READ_RVA, 8);
+        ctx.Rax = 0;
+        ctx.Rcx = stack_local.as_ptr() as u64;
+        ctx.R13 = &raw const top_local as u64;
+        ctx.Rsi = 0x1234;
+        assert_eq!(recover_for(base, &rec, &mut ctx, Instant::now), Some(LIST_READS));
+        assert_eq!(ctx.Rip as usize, base + SCRIPT_AFTER_LIST_RVA);
+
+        // Non-zero rax, wrong fault address, non-zero stack slot, and wrong stack top are rejected.
+        for (rax, addr, slot0, bad_top) in [
+            (0x10, 8, 0, false),
+            (0, 0x10, 0, false),
+            (0, 8, 1, false),
+            (0, 8, 0, true),
+        ] {
+            let stack_local = [slot0, 3, 9];
+            let top_local = stack_local.as_ptr() as usize + if bad_top { 8 } else { 16 };
+            let (rec, mut ctx) = fault(base + SCRIPT_LIST_READ_RVA, addr);
+            ctx.Rax = rax;
+            ctx.Rcx = stack_local.as_ptr() as u64;
+            ctx.R13 = &raw const top_local as u64;
+            ctx.Rsi = 0x1234;
+            let before = ctx.Rip;
+            assert_eq!(recover_for(base, &rec, &mut ctx, Instant::now), None);
+            assert_eq!(ctx.Rip, before);
+        }
+        // Storm fuse (>64 / 100 ms) gives up cleanly.
+        let stack_local = [0u64, 3, 9];
+        let top_local = stack_local.as_ptr() as usize + 16;
+        let t0 = Instant::now();
+        for _ in 0..MOST {
+            let (rec, mut ctx) = fault(base + SCRIPT_LIST_READ_RVA, 8);
+            ctx.Rax = 0;
+            ctx.Rcx = stack_local.as_ptr() as u64;
+            ctx.R13 = &raw const top_local as u64;
+            ctx.Rsi = 0x9999;
+            assert_eq!(recover_for(base, &rec, &mut ctx, || t0), Some(LIST_READS));
+        }
+        let (rec, mut ctx) = fault(base + SCRIPT_LIST_READ_RVA, 8);
+        ctx.Rax = 0;
+        ctx.Rcx = stack_local.as_ptr() as u64;
+        ctx.R13 = &raw const top_local as u64;
+        ctx.Rsi = 0x9999;
+        assert_eq!(recover_for(base, &rec, &mut ctx, || t0), Some(GIVEN_UP));
+        // Mutated instruction bytes fail closed.
+        image[SCRIPT_AFTER_LIST_RVA] ^= 1;
+        let (rec, mut ctx) = fault(base + SCRIPT_LIST_READ_RVA, 8);
+        ctx.Rax = 0;
+        ctx.Rcx = stack_local.as_ptr() as u64;
+        ctx.R13 = &raw const top_local as u64;
+        ctx.Rsi = 0x7777;
+        assert_eq!(recover_for(base, &rec, &mut ctx, Instant::now), None);
     }
 }
