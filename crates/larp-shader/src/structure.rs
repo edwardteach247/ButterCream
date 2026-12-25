@@ -766,14 +766,16 @@ impl Bools {
         self.ite(f, hi, lo)
     }
 
-    /// Internal ROBDD variable index of a [`Self::var`] node, if non-terminal.
+    /// Canonical (unflipped) atom index of a [`Self::var`] node, if non-terminal.
+    /// Always un-XORs [`Self::flip`] so callers indexing dense bitsets never see
+    /// `NEWEST_FIRST` (`u32::MAX ^ idx`) under reversed variable orderings!
     pub(crate) fn var_index(&self, var: Bool) -> Option<usize> {
         let v = self.nodes[var.0 as usize].0;
-        (v != TERMINAL).then_some(v as usize)
+        (v != TERMINAL).then_some((v ^ self.flip) as usize)
     }
 
-    /// Simultaneously restricts every variable with `vars[v] == true` to `Bool::TRUE` in a
-    /// single memoized ROBDD pass (replacing `O(|vars|)` sequential `compose(..., TRUE)` folds).
+    /// Simultaneously restricts every variable with `vars[v ^ flip] == true` to `Bool::TRUE`
+    /// in a single memoized ROBDD pass (replacing `O(|vars|)` sequential `compose(..., TRUE)` folds).
     pub(crate) fn restrict_vars_true_cached(
         &mut self,
         b: Bool,
@@ -793,7 +795,7 @@ impl Bools {
             if let Some(&r) = memo.get(&b) {
                 return r;
             }
-            let r = if vars.get(v as usize).copied().unwrap_or(false) {
+            let r = if vars.get((v ^ s.flip) as usize).copied().unwrap_or(false) {
                 go(s, hi, vars, memo)
             } else {
                 let lo_r = go(s, lo, vars, memo);
@@ -3246,29 +3248,35 @@ mod given_tests {
 
     #[test]
     fn restrict_vars_true_cached_and_forget_where_cached_match_reference() {
-        let mut b = Bools::new();
-        let a = b.mk(0, Bool::FALSE, Bool::TRUE);
-        let c = b.mk(1, Bool::FALSE, Bool::TRUE);
-        let d = b.mk(2, Bool::FALSE, Bool::TRUE);
-        b.born = vec![0, 1, 2];
-        let nc = b.not(c);
-        let ac = b.and(a, c);
-        let ncd = b.and(nc, d);
-        let expr = b.or(ac, ncd);
-        let folded = [a, d].iter().fold(expr, |x, &v| b.compose(x, v, Bool::TRUE));
-        let mut vars = vec![false; 3];
-        vars[b.var_index(a).unwrap()] = true;
-        vars[b.var_index(d).unwrap()] = true;
-        let mut memo = crate::det::HashMap::default();
-        assert_eq!(b.restrict_vars_true_cached(expr, &vars, &mut memo), folded);
-        assert_eq!(b.restrict_vars_true_cached(expr, &vars, &mut memo), folded);
-        let c_or_d = b.or(c, d);
-        assert_eq!(b.compose(expr, a, Bool::TRUE), c_or_d);
-        assert_eq!(b.compose(expr, a, Bool::FALSE), ncd);
-        let mut gone = vec![false; 3];
-        gone[0] = true;
-        let mut fmemo = crate::det::HashMap::default();
-        let fg = b.forget_where_cached(expr, &gone, &mut fmemo);
-        assert_eq!(fg, c_or_d);
+        for flip in [0u32, NEWEST_FIRST] {
+            let mut b = Bools::new();
+            b.flip = flip;
+            let a = b.mk(0 ^ flip, Bool::FALSE, Bool::TRUE);
+            let c = b.mk(1 ^ flip, Bool::FALSE, Bool::TRUE);
+            let d = b.mk(2 ^ flip, Bool::FALSE, Bool::TRUE);
+            b.born = vec![0, 1, 2];
+            assert_eq!(b.var_index(a), Some(0));
+            assert_eq!(b.var_index(c), Some(1));
+            assert_eq!(b.var_index(d), Some(2));
+            let nc = b.not(c);
+            let ac = b.and(a, c);
+            let ncd = b.and(nc, d);
+            let expr = b.or(ac, ncd);
+            let folded = [a, d].iter().fold(expr, |x, &v| b.compose(x, v, Bool::TRUE));
+            let mut vars = vec![false; 3];
+            vars[b.var_index(a).unwrap()] = true;
+            vars[b.var_index(d).unwrap()] = true;
+            let mut memo = crate::det::HashMap::default();
+            assert_eq!(b.restrict_vars_true_cached(expr, &vars, &mut memo), folded);
+            assert_eq!(b.restrict_vars_true_cached(expr, &vars, &mut memo), folded);
+            let c_or_d = b.or(c, d);
+            assert_eq!(b.compose(expr, a, Bool::TRUE), c_or_d);
+            assert_eq!(b.compose(expr, a, Bool::FALSE), ncd);
+            let mut gone = vec![false; 3];
+            gone[0] = true;
+            let mut fmemo = crate::det::HashMap::default();
+            let fg = b.forget_where_cached(expr, &gone, &mut fmemo);
+            assert_eq!(fg, c_or_d);
+        }
     }
 }
