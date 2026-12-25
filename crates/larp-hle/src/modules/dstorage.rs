@@ -3201,6 +3201,7 @@ fn enqueue_stream_prewarm_bytes(chunk: Vec<u8>) {
         let spawned = std::thread::Builder::new()
             .name("dstorage-prewarm".into())
             .spawn(move || {
+                below_normal();
                 while let Ok(buf) = rx.recv() {
                     let cb = PREWARM_CALLBACK
                         .get()
@@ -3280,7 +3281,7 @@ fn unified_bg_workers(usable_logical: usize, fast_cores: usize) -> usize {
         cap.saturating_sub(frame).max(1)
     } else {
         let frame = (cap / 4).clamp(4, 6);
-        (cap / 4).clamp(4, 8).min(cap.saturating_sub(frame).max(1))
+        (cap * 3 / 8).clamp(4, 10).min(cap.saturating_sub(frame).max(1))
     }
 }
 
@@ -3646,6 +3647,11 @@ fn burst_boost_enabled_for(
 /// Pending queue depth threshold at which bulk workers on `<= 12` logical-CPU
 /// hosts temporarily boost back to `THREAD_PRIORITY_NORMAL` during gameplay.
 const BULK_PRIO_BACKLOG_PENDING: usize = 32;
+/// Logical-CPU floor for backlog-triggered bulk priority boosting: on `<= 8T`
+/// laptops (e.g. 4C/8T i7-6700HQ), boosting all bulk workers to `NORMAL` during
+/// gameplay (`15,110` boosts/run on `Laptop-970M`) preempts render/title/audio
+/// threads on saturated physical cores while `6C/12T` (`9..=12T`) keeps the boost.
+const BULK_PRIO_BACKLOG_MIN_CPUS: usize = 9;
 /// Logical-CPU ceiling for backlog-triggered bulk priority boosting (leaves
 /// 16T+ `infgpu` CPU ceilings untouched during steady-state play).
 const BULK_PRIO_BACKLOG_MAX_CPUS: usize = 12;
@@ -3708,7 +3714,9 @@ fn bulk_want_below_normal_for_batch(
     if !bulk_prio_on || mode == 0 {
         return (true, false, false);
     }
-    let backlog_boost = usable_cpus <= BULK_PRIO_BACKLOG_MAX_CPUS && pending >= BULK_PRIO_BACKLOG_PENDING;
+    let backlog_boost = (BULK_PRIO_BACKLOG_MIN_CPUS..=BULK_PRIO_BACKLOG_MAX_CPUS)
+        .contains(&usable_cpus)
+        && pending >= BULK_PRIO_BACKLOG_PENDING;
     if has_large_rt_zlib || backlog_boost {
         (false, has_large_rt_zlib, backlog_boost)
     } else {
@@ -9939,9 +9947,9 @@ mod queue_tests {
 
     #[test]
     fn unified_detile_drainer_slices_fairly_and_strands_zero_items() {
-        assert_eq!(unified_subsystem_drainer_cap(16, 8), 2);
-        assert_eq!(unified_subsystem_drainer_cap(24, 12), 3);
-        assert_eq!(unified_subsystem_drainer_cap(32, 16), 4);
+        assert_eq!(unified_subsystem_drainer_cap(16, 8), 3);
+        assert_eq!(unified_subsystem_drainer_cap(24, 12), 4);
+        assert_eq!(unified_subsystem_drainer_cap(32, 16), 5);
         assert_eq!(unified_subsystem_drainer_cap(4, 4), 1);
 
         const PRODUCERS: usize = 4;
@@ -10145,7 +10153,8 @@ mod queue_tests {
 
         // Dynamic `LARP_DSTORAGE_BULK_PRIO` gameplay boost:
         // - boosts on large class=3 zlib regardless of core count or queue depth
-        // - boosts on deep backlog (`>= 32`) ONLY on `<= 12` logical-CPU hosts
+        // - boosts on deep backlog (`>= 32`) ONLY on `9..=12` logical-CPU hosts
+        //   (`<= 8T` stays BELOW_NORMAL to stop preempting saturated 4C/8T cores)
         // - stays BELOW_NORMAL on 16T+ light/non-RT streaming so `infgpu` CPU ceiling is untouched
         // - kill-switch (`bulk_prio_on = false`) and `LARP_DSTORAGE_BOOST=0` disable unconditionally.
         assert_eq!(
@@ -10155,6 +10164,14 @@ mod queue_tests {
         assert_eq!(
             bulk_want_below_normal_for_batch(1, false, 500, Some(WORLD_LOAD_SETTLE), 72, true, false, 12),
             (false, false, true)
+        );
+        assert_eq!(
+            bulk_want_below_normal_for_batch(1, false, 500, Some(WORLD_LOAD_SETTLE), 72, true, false, 8),
+            (true, false, false)
+        );
+        assert_eq!(
+            bulk_want_below_normal_for_batch(1, false, 500, Some(WORLD_LOAD_SETTLE), 72, true, true, 8),
+            (false, true, false)
         );
         assert_eq!(
             bulk_want_below_normal_for_batch(1, false, 500, Some(WORLD_LOAD_SETTLE), 31, true, false, 12),
