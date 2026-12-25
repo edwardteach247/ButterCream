@@ -1165,7 +1165,12 @@ impl<'a> Lower<'a> {
             let off = self.s.m.i32(0x100 >> 3);
             let byte = self.s.m.bin(c, Bin::Add, base_byte, off);
             let tables_slot = self.s.tables_slot();
-            Ok(self.host_table_dword(tables_slot, byte))
+            let raw = self.host_table_dword(tables_slot, byte);
+            // Strip `LARP_PACKED_T252` high shift/in-heap bits (`TABLE_SLOT_MASK`) so
+            // `heap_handle` and `shift_at` receive the physical view-heap slot rather than
+            // clamping a shifted `t252` entry to `NULL_SLOT`.
+            let (_, slot, _) = self.in_heap(raw);
+            Ok(slot)
         }
     }
 
@@ -1316,7 +1321,9 @@ impl<'a> Lower<'a> {
         self.cur = alpha_check;
         let rec_h = self.s.heap_handle(alpha_check, records, false, false, (11, 0));
         let rec_shift = self.shift_at(records);
-        let contrib = self.s.op(alpha_check, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 202, &[rq]);
+        // DXIL op 214 = `RayQuery_CandidateInstanceContributionToHitGroupIndex`
+        // (`Field::Contribution`; op 202 is `CandidateInstanceID`, NOT contribution!).
+        let contrib = self.s.op(alpha_check, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 214, &[rq]);
         let geom = self.s.op(alpha_check, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 203, &[rq]);
         let m3fff = self.s.m.i32(0x3FFF);
         let contrib_lo = self.s.m.bin(alpha_check, Bin::And, contrib, m3fff);
