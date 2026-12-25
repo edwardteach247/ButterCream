@@ -1,0 +1,13 @@
+[package]
+name = "larp-vram"
+description = "Pure-Rust Single-Truth VRAM planners: ReadbackRing, GeometrySlabIndex, VirtualMipLedger, and TransientAliasPacker (zero D3D12 COM)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

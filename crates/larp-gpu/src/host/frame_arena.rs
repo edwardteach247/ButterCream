@@ -2125,126 +2125,13 @@ fn init_frame_compiler_enabled() -> bool {
     on
 }
 
-/// Tuning knobs for [`FrameCompiler`] coalescing into `8-16` physical batches.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) struct FrameCompilerConfig {
-    pub(crate) target_min_batches: usize,
-    pub(crate) target_max_batches: usize,
-    pub(crate) min_ops_for_split: u32,
-    pub(crate) min_weight_for_split: u64,
-    /// `0` means auto-derive budget from total frame weight / target batches.
-    pub(crate) max_weight_per_batch: u64,
-}
-
-impl Default for FrameCompilerConfig {
-    fn default() -> Self {
-        Self {
-            target_min_batches: 8,
-            target_max_batches: 16,
-            min_ops_for_split: 16,
-            min_weight_for_split: 32,
-            max_weight_per_batch: 0,
-        }
-    }
-}
-
-/// Reason a [`CompiledBatch`] was closed.
-#[repr(u8)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) enum BatchSplitReason {
-    None = 0,
-    QueueChange = 1,
-    FenceWait = 2,
-    FenceSignal = 3,
-    Present = 4,
-    UavFlush = 5,
-    Budget = 6,
-    EndOfFrame = 7,
-    ExecSplit = 8,
-}
-
-/// Contiguous byte range of opcodes inside one [`PodStream`] chunk.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) struct BatchSpan {
-    pub(crate) stream_idx: u32,
-    pub(crate) chunk_idx: u32,
-    pub(crate) byte_start: u32,
-    pub(crate) byte_end: u32,
-    pub(crate) op_start: u32,
-    pub(crate) op_count: u32,
-}
-
-/// One physical D3D12 command-list batch produced by [`FrameCompiler`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) struct CompiledBatch {
-    pub(crate) batch_index: u32,
-    pub(crate) queue_id: u32,
-    pub(crate) span_start: u32,
-    pub(crate) span_len: u32,
-    pub(crate) op_count: u32,
-    pub(crate) draw_count: u32,
-    pub(crate) dispatch_count: u32,
-    pub(crate) copy_count: u32,
-    pub(crate) barrier_count: u32,
-    pub(crate) rt_build_count: u32,
-    pub(crate) weight: u64,
-    pub(crate) wait_fence: Option<u64>,
-    pub(crate) signal_fence: Option<u64>,
-    pub(crate) ends_with_present: bool,
-    pub(crate) split_reason: BatchSplitReason,
-}
-
-/// Summary telemetry for one [`FrameCompiler`] pass.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) struct CompileStats {
-    pub(crate) input_streams: usize,
-    pub(crate) input_ops: u64,
-    pub(crate) output_batches: usize,
-    pub(crate) coalesced_stream_joins: u64,
-    pub(crate) sync_splits: u64,
-    pub(crate) budget_splits: u64,
-    pub(crate) total_weight: u64,
-}
-
-/// Reusable compiled batch plan with flat span storage (zero per-batch `Vec`).
-#[derive(Default)]
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) struct CompiledFrame {
-    batches: Vec<CompiledBatch>,
-    spans: Vec<BatchSpan>,
-    stats: CompileStats,
-}
-
-#[cfg_attr(not(test), allow(dead_code))]
-impl CompiledFrame {
-    pub(crate) fn clear(&mut self) {
-        self.batches.clear();
-        self.spans.clear();
-        self.stats = CompileStats::default();
-    }
-
-    #[inline(always)]
-    pub(crate) fn batches(&self) -> &[CompiledBatch] {
-        &self.batches
-    }
-
-    #[inline(always)]
-    pub(crate) fn batch_spans(&self, batch: &CompiledBatch) -> &[BatchSpan] {
-        let start = batch.span_start as usize;
-        let end = start + batch.span_len as usize;
-        &self.spans[start..end]
-    }
-
-    #[inline(always)]
-    pub(crate) fn stats(&self) -> CompileStats {
-        self.stats
-    }
-}
+/// Re-exported pure batch-planning types from `larp-d3d12-exec` (`FN2-ARC.2`).
+#[cfg_attr(not(test), allow(unused_imports))]
+pub(crate) use larp_d3d12_exec::{
+    BatchSpan, BatchSplitReason, CompiledBatch,
+    FrameBatchConfig as FrameCompilerConfig, ListBatchPlan as CompiledFrame,
+};
+use larp_d3d12_exec::{ExecOpClass, ExecOpDesc, compile_list_batches};
 
 #[inline(always)]
 #[cfg_attr(not(test), allow(dead_code))]
@@ -2303,13 +2190,10 @@ impl FrameCompiler {
         streams: &[PodStream],
         out: &mut CompiledFrame,
     ) {
-        out.clear();
-        out.stats.input_streams = streams.len();
         if streams.is_empty() {
+            out.clear();
             return;
         }
-
-        // Pass 1: total ops and weight for balanced 8-16 batch budget sizing.
         let mut total_ops = 0u64;
         let mut total_weight = 0u64;
         for stream in streams {
@@ -2318,245 +2202,76 @@ impl FrameCompiler {
                 total_weight += op_weight(op.kind);
             }
         }
-        out.stats.input_ops = total_ops;
-        out.stats.total_weight = total_weight;
-        if total_ops == 0 {
-            return;
-        }
-
-        let min_b = config.target_min_batches.max(1);
-        let max_b = config.target_max_batches.max(min_b);
-        let target_b = ((min_b + max_b) / 2).clamp(1, total_ops as usize);
-        let explicit_budget = config.max_weight_per_batch > 0;
-        let batch_budget = if explicit_budget {
-            config.max_weight_per_batch
-        } else if total_ops < u64::from(config.min_ops_for_split)
-            || total_weight < config.min_weight_for_split
-        {
-            u64::MAX
-        } else {
-            total_weight.div_ceil(target_b as u64).max(1)
-        };
-
-        let mut cur: Option<CompiledBatch> = None;
-        let mut open_span: Option<BatchSpan> = None;
-        let mut last_stream_in_batch: Option<u32> = None;
-        let mut soft_splits_used = 0usize;
-
-        let flush_span = |cur: &mut CompiledBatch, open_span: &mut Option<BatchSpan>, spans: &mut Vec<BatchSpan>| {
-            if let Some(span) = open_span.take() {
-                spans.push(span);
-                cur.span_len += 1;
-            }
-        };
-
-        let flush_batch = |cur: &mut Option<CompiledBatch>,
-                           open_span: &mut Option<BatchSpan>,
-                           last_stream: &mut Option<u32>,
-                           out: &mut CompiledFrame,
-                           reason: BatchSplitReason| {
-            if let Some(mut batch) = cur.take() {
-                flush_span(&mut batch, open_span, &mut out.spans);
-                if batch.op_count > 0
-                    || batch.wait_fence.is_some()
-                    || batch.signal_fence.is_some()
-                    || batch.ends_with_present
-                {
-                    batch.batch_index = out.batches.len() as u32;
-                    batch.split_reason = reason;
-                    match reason {
-                        BatchSplitReason::QueueChange
-                        | BatchSplitReason::FenceWait
-                        | BatchSplitReason::FenceSignal
-                        | BatchSplitReason::Present
-                        | BatchSplitReason::UavFlush
-                        | BatchSplitReason::ExecSplit => out.stats.sync_splits += 1,
-                        BatchSplitReason::Budget => out.stats.budget_splits += 1,
-                        BatchSplitReason::None | BatchSplitReason::EndOfFrame => {}
-                    }
-                    out.batches.push(batch);
-                }
-            }
-            *last_stream = None;
-        };
-
-        fn ensure_batch(cur: &mut Option<CompiledBatch>, spans_len: usize, queue_id: u32) -> &mut CompiledBatch {
-            cur.get_or_insert(CompiledBatch {
-                batch_index: 0,
-                queue_id,
-                span_start: spans_len as u32,
-                span_len: 0,
-                op_count: 0,
-                draw_count: 0,
-                dispatch_count: 0,
-                copy_count: 0,
-                barrier_count: 0,
-                rt_build_count: 0,
-                weight: 0,
-                wait_fence: None,
-                signal_fence: None,
-                ends_with_present: false,
-                split_reason: BatchSplitReason::None,
-            })
-        }
-
-        for (stream_idx, stream) in streams.iter().enumerate() {
+        let iter = streams.iter().enumerate().flat_map(|(stream_idx, stream)| {
             let s_idx = stream_idx as u32;
-            if let Some(batch) = cur.as_ref()
-                && batch.queue_id != stream.queue_id
-            {
-                flush_batch(
-                    &mut cur,
-                    &mut open_span,
-                    &mut last_stream_in_batch,
-                    out,
-                    BatchSplitReason::QueueChange,
-                );
-            }
-
-            let mut op_idx = 0u32;
-            for op in stream.iter() {
-                let weight = op_weight(op.kind);
-
-                // Hard pre-op sync boundaries split cleanly before this op.
-                let is_sync_wait_op = op.kind == OpcodeKind::SyncBoundary
-                    && op.as_sync_boundary().is_some_and(|s| s.kind == SYNC_FENCE_WAIT);
-                let is_pre_sync_flag =
-                    (op.header.flags & (OPCODE_FLAG_SYNC_BEFORE | OPCODE_FLAG_FENCE_WAIT)) != 0;
-
-                if is_sync_wait_op {
-                    let wait_val = op.as_sync_boundary().map(|s| s.fence_value);
-                    if cur.as_ref().is_some_and(|b| b.op_count > 0 || b.wait_fence.is_some()) {
-                        flush_batch(
-                            &mut cur,
-                            &mut open_span,
-                            &mut last_stream_in_batch,
-                            out,
-                            BatchSplitReason::FenceWait,
-                        );
-                    }
-                    let batch = ensure_batch(&mut cur, out.spans.len(), stream.queue_id);
-                    batch.wait_fence = wait_val;
-                } else if is_pre_sync_flag && cur.as_ref().is_some_and(|b| b.op_count > 0) {
-                    flush_batch(
-                        &mut cur,
-                        &mut open_span,
-                        &mut last_stream_in_batch,
-                        out,
-                        BatchSplitReason::FenceWait,
-                    );
-                } else if cur.as_ref().is_some_and(|batch| {
-                    batch.op_count > 0
-                        && batch.weight >= batch_budget
-                        && (explicit_budget || soft_splits_used + 1 < max_b)
-                        && weight > 0
-                }) {
-                    flush_batch(
-                        &mut cur,
-                        &mut open_span,
-                        &mut last_stream_in_batch,
-                        out,
-                        BatchSplitReason::Budget,
-                    );
-                    soft_splits_used += 1;
-                }
-
-                let batch = ensure_batch(&mut cur, out.spans.len(), stream.queue_id);
-                if let Some(prev_s) = last_stream_in_batch
-                    && prev_s != s_idx
-                {
-                    out.stats.coalesced_stream_joins += 1;
-                }
-                last_stream_in_batch = Some(s_idx);
-
-                let extended = match open_span.as_mut() {
-                    Some(span)
-                        if span.stream_idx == s_idx
-                            && span.chunk_idx == op.chunk_idx
-                            && span.byte_end == op.byte_start =>
-                    {
-                        span.byte_end = op.byte_end;
-                        span.op_count += 1;
-                        true
-                    }
-                    _ => false,
-                };
-                if !extended {
-                    flush_span(batch, &mut open_span, &mut out.spans);
-                    open_span = Some(BatchSpan {
-                        stream_idx: s_idx,
-                        chunk_idx: op.chunk_idx,
-                        byte_start: op.byte_start,
-                        byte_end: op.byte_end,
-                        op_start: op_idx,
-                        op_count: 1,
-                    });
-                }
-
-                batch.op_count += 1;
-                batch.weight += weight;
-                match op.kind {
-                    OpcodeKind::Draw => batch.draw_count += 1,
-                    OpcodeKind::Dispatch => batch.dispatch_count += 1,
-                    OpcodeKind::Copy => batch.copy_count += 1,
-                    OpcodeKind::Barrier => batch.barrier_count += 1,
-                    OpcodeKind::RtBuild => batch.rt_build_count += 1,
+            let queue_id = stream.queue_id;
+            stream.iter().enumerate().map(move |(op_idx, op)| {
+                let class = match op.kind {
+                    OpcodeKind::Draw => ExecOpClass::Draw,
+                    OpcodeKind::Dispatch => ExecOpClass::Dispatch,
+                    OpcodeKind::Copy => ExecOpClass::Copy,
+                    OpcodeKind::Barrier => ExecOpClass::Barrier,
+                    OpcodeKind::RtBuild => ExecOpClass::RtBuild,
                     OpcodeKind::RootConst
                     | OpcodeKind::BindTable
                     | OpcodeKind::Marker
                     | OpcodeKind::Nop
-                    | OpcodeKind::SyncBoundary => {}
-                }
-
-                // Hard post-op sync boundaries close immediately after this op.
-                let mut post_reason = BatchSplitReason::None;
+                    | OpcodeKind::SyncBoundary => ExecOpClass::StateOrMeta,
+                };
+                let pre_wait_fence = if op.kind == OpcodeKind::SyncBoundary {
+                    op.as_sync_boundary()
+                        .filter(|s| s.kind == SYNC_FENCE_WAIT)
+                        .map(|s| s.fence_value)
+                } else {
+                    None
+                };
+                let pre_sync_flag = pre_wait_fence.is_none()
+                    && (op.header.flags & (OPCODE_FLAG_SYNC_BEFORE | OPCODE_FLAG_FENCE_WAIT)) != 0;
+                let mut post_split = BatchSplitReason::None;
+                let mut signal_fence = None;
+                let mut ends_with_present = false;
                 if op.kind == OpcodeKind::SyncBoundary
                     && let Some(sync) = op.as_sync_boundary()
                 {
                     match sync.kind {
                         SYNC_FENCE_SIGNAL => {
-                            batch.signal_fence = Some(sync.fence_value);
-                            post_reason = BatchSplitReason::FenceSignal;
+                            signal_fence = Some(sync.fence_value);
+                            post_split = BatchSplitReason::FenceSignal;
                         }
                         SYNC_PRESENT => {
-                            batch.ends_with_present = true;
-                            post_reason = BatchSplitReason::Present;
+                            ends_with_present = true;
+                            post_split = BatchSplitReason::Present;
                         }
-                        SYNC_UAV_FLUSH => {
-                            post_reason = BatchSplitReason::UavFlush;
-                        }
-                        SYNC_EXEC_SPLIT => {
-                            post_reason = BatchSplitReason::ExecSplit;
-                        }
+                        SYNC_UAV_FLUSH => post_split = BatchSplitReason::UavFlush,
+                        SYNC_EXEC_SPLIT => post_split = BatchSplitReason::ExecSplit,
                         _ => {}
                     }
                 } else if (op.header.flags & OPCODE_FLAG_PRESENT) != 0 {
-                    batch.ends_with_present = true;
-                    post_reason = BatchSplitReason::Present;
+                    ends_with_present = true;
+                    post_split = BatchSplitReason::Present;
                 } else if (op.header.flags & OPCODE_FLAG_FENCE_SIGNAL) != 0 {
-                    post_reason = BatchSplitReason::FenceSignal;
+                    post_split = BatchSplitReason::FenceSignal;
                 } else if (op.header.flags & OPCODE_FLAG_SYNC_AFTER) != 0 {
-                    post_reason = BatchSplitReason::UavFlush;
+                    post_split = BatchSplitReason::UavFlush;
                 }
-
-                if post_reason != BatchSplitReason::None {
-                    flush_batch(&mut cur, &mut open_span, &mut last_stream_in_batch, out, post_reason);
+                ExecOpDesc {
+                    stream_idx: s_idx,
+                    queue_id,
+                    chunk_idx: op.chunk_idx,
+                    byte_start: op.byte_start,
+                    byte_end: op.byte_end,
+                    op_index: op_idx as u32,
+                    class,
+                    weight: op_weight(op.kind),
+                    pre_wait_fence,
+                    pre_sync_flag,
+                    post_split,
+                    signal_fence,
+                    ends_with_present,
                 }
-
-                op_idx += 1;
-            }
-        }
-
-        if cur.is_some() {
-            flush_batch(
-                &mut cur,
-                &mut open_span,
-                &mut last_stream_in_batch,
-                out,
-                BatchSplitReason::EndOfFrame,
-            );
-        }
-        out.stats.output_batches = out.batches.len();
+            })
+        });
+        compile_list_batches(config, streams.len(), total_ops, total_weight, iter, out);
     }
 }
 
