@@ -407,14 +407,14 @@ fn make_on(list: &crate::host::HostList, gbuffer: [u32; 2], render: [u32; 2]) ->
             D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu.ptr + step },
         );
         let unordered = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-        crate::barriers::record_state_transitions(l, &[(&output.texture, read, unordered)]);
+        crate::barriers::record_state_transitions7(&list.list7, &[(&output.texture, read, unordered)]);
         l.SetDescriptorHeaps(&[Some(heap.clone())]);
         l.SetComputeRootSignature(&pass.root);
         l.SetPipelineState(&pass.pso);
         l.SetComputeRoot32BitConstants(0, 6, words.as_ptr().cast(), 0);
         l.SetComputeRootDescriptorTable(1, heap.GetGPUDescriptorHandleForHeapStart());
         l.Dispatch(render[0].div_ceil(GROUP), render[1].div_ceil(GROUP), 1);
-        crate::barriers::record_state_transitions(l, &[(&output.texture, unordered, read)]);
+        crate::barriers::record_state_transitions7(&list.list7, &[(&output.texture, unordered, read)]);
     }
     list.keep(&heap);
     list.hold(Box::new(output.clone()));

@@ -291,6 +291,7 @@ fn acquire_heap(device: &ID3D12Device) -> Option<ID3D12DescriptorHeap> {
 unsafe fn dispatch_into(
     device: &ID3D12Device,
     raw_list: &ID3D12GraphicsCommandList,
+    list7: &ID3D12GraphicsCommandList7,
     pass: &Pass,
     heap: &ID3D12DescriptorHeap,
     reactive: Option<&ID3D12Resource>,
@@ -346,14 +347,14 @@ unsafe fn dispatch_into(
         device.CreateUnorderedAccessView(Some(out_tex), None::<&ID3D12Resource>, Some(&uav_desc), at(2));
 
         let uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-        crate::barriers::record_state_transitions(raw_list, &[(out_tex, REST, uav)]);
+        crate::barriers::record_state_transitions7(list7, &[(out_tex, REST, uav)]);
         raw_list.SetDescriptorHeaps(&[Some(heap.clone())]);
         raw_list.SetComputeRootSignature(&pass.root);
         raw_list.SetPipelineState(&pass.pso);
         raw_list.SetComputeRoot32BitConstants(0, words.len() as u32, words.as_ptr().cast(), 0);
         raw_list.SetComputeRootDescriptorTable(1, heap.GetGPUDescriptorHandleForHeapStart());
         raw_list.Dispatch(render[0].div_ceil(GROUP), render[1].div_ceil(GROUP), 1);
-        crate::barriers::record_state_transitions(raw_list, &[(out_tex, uav, REST)]);
+        crate::barriers::record_state_transitions7(list7, &[(out_tex, uav, REST)]);
     }
     true
 }
@@ -386,7 +387,7 @@ pub(super) fn record(
     crate::cardzones::own(list, "layer: DLSS mask combine");
     // SAFETY: `list` is open; `reactive` and `transparency` are already in `NON_PIXEL_SHADER_RESOURCE`.
     let ok = unsafe {
-        dispatch_into(device, &list.list, pass, &heap, reactive, transparency, &out_tex, render)
+        dispatch_into(device, &list.list, &list.list7, pass, &heap, reactive, transparency, &out_tex, render)
     };
     state.after_foreign(list);
     if !ok {
