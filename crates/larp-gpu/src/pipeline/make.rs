@@ -3906,8 +3906,44 @@ static GRAVE_LEN: AtomicUsize = AtomicUsize::new(0);
 static PRESSURE_SHORT: AtomicBool = AtomicBool::new(false);
 static PRESSURE_NV_HEAP: AtomicBool = AtomicBool::new(false);
 static PRESSURE_RELEASED: AtomicU64 = AtomicU64::new(0);
+static PRESSURE_GROWTH_SKIPS: AtomicU64 = AtomicU64::new(0);
 static PRESSURE_RELOADED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static PRESSURE_WAIT_US: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Emergency physical-RAM floor below which PSO eviction runs even if the
+/// pagefile still has growth headroom on disk (`512 MiB`).
+const PRESSURE_PHYS_EMERGENCY_BYTES: u64 = 512 << 20;
+
+/// Kill-switch `LARP_PIPELINES_RELEASE_GROWTH_GUARD=0` restores legacy raw
+/// `commit_pct`-only PSO eviction on auto-expanding-pagefile PCs.
+fn release_growth_guard_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("LARP_PIPELINES_RELEASE_GROWTH_GUARD")
+                .ok()
+                .as_deref()
+                .map(str::trim),
+            Some("0" | "false" | "off" | "no")
+        )
+    })
+}
+
+/// Suppresses live-PSO commit eviction while Windows' auto-expanding pagefile
+/// keeps total usable commit headroom healthy (`>= commit_pressure::NORMAL_FROM`,
+/// 5 GiB) and free physical RAM is above the emergency floor (`512 MiB`).
+/// On fixed-pagefile PCs (`growth == 0`), `usable_headroom` drops below 5 GiB
+/// and eviction still engages to prevent Win32 `1455` crashes.
+#[inline]
+fn commit_headroom_guards_pso_release(
+    growth_guard_on: bool,
+    avail_phys: u64,
+    usable_headroom: Option<u64>,
+) -> bool {
+    growth_guard_on
+        && avail_phys >= PRESSURE_PHYS_EMERGENCY_BYTES
+        && usable_headroom.is_some_and(|h| h >= crate::commit_pressure::NORMAL_FROM)
+}
 
 struct PressureState {
     t0: Instant,
@@ -4057,10 +4093,32 @@ pub(crate) fn pressure_pass() {
             // commit is only ~85–88%, and evicting 150–430 PSOs frees only ~19–56 MB while
             // causing synchronous `40–85 ms` `PipelineMake` reload hitches (V3 §8)!
             let commit_pct = limit.checked_div(100).map_or(0, |u| commit.checked_div(u).unwrap_or(0));
-            if commit_pct >= 96 || (avail_phys < (1 << 30) && commit_pct >= 94) {
+            let raw_mem_trigger = commit_pct >= 94 || (avail_phys < (1 << 30) && commit_pct >= 90);
+            let growth_guard = raw_mem_trigger
+                && commit_headroom_guards_pso_release(
+                    release_growth_guard_on(),
+                    avail_phys,
+                    crate::commit_pressure::last_headroom_bytes(),
+                );
+            if growth_guard {
+                let skips = PRESSURE_GROWTH_SKIPS.fetch_add(1, Ordering::Relaxed) + 1;
+                if skips == 1 || skips.is_power_of_two() {
+                    tracing::info!(
+                        skips,
+                        commit_pct,
+                        private_mb = private >> 20,
+                        commit_mb = commit >> 20,
+                        limit_mb = limit >> 20,
+                        avail_phys_mb = avail_phys >> 20,
+                        usable_headroom_mb = crate::commit_pressure::last_headroom_bytes().unwrap_or(0) >> 20,
+                        "pipelines release: skipped commit/private eviction — auto-expanding pagefile headroom healthy (LARP_PIPELINES_RELEASE_GROWTH_GUARD=0 disables)"
+                    );
+                }
+            }
+            if !growth_guard && (commit_pct >= 96 || (avail_phys < (1 << 30) && commit_pct >= 94)) {
                 use_short_idle = true;
             }
-            let why_mem = if commit_pct < 94 && !(avail_phys < (1 << 30) && commit_pct >= 90) {
+            let why_mem = if !raw_mem_trigger || growth_guard {
                 None
             } else {
                 short_of_memory_with_free(was, private, commit, limit, ram, avail_phys, keep_min_free_bytes())
@@ -10178,6 +10236,23 @@ mod tests {
         // Hysteresis keeps pressure active until free RAM rises above floor + 512 MiB (3072 MiB).
         assert_eq!(short_of_memory_with_free(true, 0, 0, 100, 100, 2800 << 20, floor), Some("free RAM"));
         assert_eq!(short_of_memory_with_free(true, 0, 0, 100, 100, 3200 << 20, floor), None);
+    }
+
+    #[test]
+    fn pso_release_growth_guard_spares_auto_expanding_pagefile_and_protects_fixed_oom() {
+        let normal = crate::commit_pressure::NORMAL_FROM;
+        // Auto-expanding pagefile with healthy headroom and RAM >= 512 MiB suppresses eviction.
+        assert!(commit_headroom_guards_pso_release(true, 2000 << 20, Some(normal)));
+        assert!(commit_headroom_guards_pso_release(true, 512 << 20, Some(48 << 30)));
+        // Fixed pagefile / shrinking usable headroom still evicts to prevent Win32 1455.
+        assert!(!commit_headroom_guards_pso_release(true, 2000 << 20, Some(normal - 1)));
+        assert!(!commit_headroom_guards_pso_release(true, 2000 << 20, Some(0)));
+        // Unknown headroom fails safe (allows eviction).
+        assert!(!commit_headroom_guards_pso_release(true, 2000 << 20, None));
+        // Extreme physical-RAM exhaustion (< 512 MiB) still evicts even with pagefile growth.
+        assert!(!commit_headroom_guards_pso_release(true, 511 << 20, Some(48 << 30)));
+        // Kill-switch =0 disables guard.
+        assert!(!commit_headroom_guards_pso_release(false, 2000 << 20, Some(48 << 30)));
     }
 
     #[test]
