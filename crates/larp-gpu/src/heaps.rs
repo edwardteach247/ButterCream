@@ -2355,6 +2355,43 @@ pub(crate) fn card_census() -> [[u64; 3]; 3] {
     })
 }
 
+/// Non-blocking per-kind card-heap free-space breakdown for `LARP_VRAM_BREAKDOWN=1`.
+pub(crate) fn card_free_summary() -> String {
+    const CARDS: [(Kind, &str); 7] = [
+        (Kind::Card, "rt_tiles"),
+        (Kind::CardGeometry, "geom"),
+        (Kind::CardTransient, "transient"),
+        (Kind::CardPinned, "pinned"),
+        (Kind::CardUpload, "upload"),
+        (Kind::CardTilesFixed, "rt4m"),
+        (Kind::CardTexTiles, "textiles"),
+    ];
+    let mut parts = Vec::new();
+    for (kind, name) in CARDS {
+        let hs = heap_size(kind);
+        let Ok(p) = POOLS[kind as usize].try_lock() else {
+            parts.push(format!("{name}=busy"));
+            continue;
+        };
+        let count = p.heaps.iter().filter(|h| h.is_some()).count();
+        if count == 0 {
+            continue;
+        }
+        let total = (count as u64) * hs;
+        parts.push(format!(
+            "{name}={}MB/{}MB({count}h,{}e)",
+            p.total_free >> 20,
+            total >> 20,
+            p.empty_count
+        ));
+    }
+    if parts.is_empty() {
+        "none".to_owned()
+    } else {
+        parts.join(", ")
+    }
+}
+
 impl Drop for Tiles {
     fn drop(&mut self) {
         // Release our COM clone BEFORE `put_back` can remove the heap from `POOLS`,

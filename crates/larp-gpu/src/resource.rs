@@ -2932,6 +2932,51 @@ pub(crate) fn census() -> Census {
 pub(crate) static HOST_TEXTURES: [std::sync::atomic::AtomicU64; 2] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+type TexShapeKey = (u32, u32, u16, i32, u32, u32);
+static HOST_TEX_CENSUS: std::sync::Mutex<Option<std::collections::HashMap<TexShapeKey, (u64, u64)>>> =
+    std::sync::Mutex::new(None);
+
+fn record_tex_census(key: TexShapeKey, bytes: u64, add: bool) {
+    if !crate::hostmem::breakdown_info() {
+        return;
+    }
+    let mut g = HOST_TEX_CENSUS.lock().unwrap_or_else(|e| e.into_inner());
+    let map = g.get_or_insert_with(std::collections::HashMap::new);
+    if add {
+        let e = map.entry(key).or_insert((0, 0));
+        e.0 = e.0.saturating_add(1);
+        e.1 = e.1.saturating_add(bytes);
+    } else if let Some(e) = map.get_mut(&key) {
+        e.0 = e.0.saturating_sub(1);
+        e.1 = e.1.saturating_sub(bytes);
+        if e.0 == 0 {
+            map.remove(&key);
+        }
+    }
+}
+
+/// Top-15 live `HostTexture` shapes by bytes for `LARP_VRAM_BREAKDOWN=1`.
+pub(crate) fn top_host_texture_shapes() -> String {
+    if !crate::hostmem::breakdown_info() {
+        return String::new();
+    }
+    let mut rows: Vec<(TexShapeKey, u64, u64)> = {
+        let g = HOST_TEX_CENSUS.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(map) = g.as_ref() else {
+            return String::new();
+        };
+        map.iter().map(|(&k, &(n, b))| (k, n, b)).collect()
+    };
+    rows.sort_by_key(|&(_, _, b)| std::cmp::Reverse(b));
+    rows.truncate(15);
+    rows.into_iter()
+        .map(|((w, h, d, fmt, flags, mips), n, b)| {
+            format!("{}MB({n}x {w}x{h}x{d} L{mips} f{fmt} {flags:#x})", b >> 20)
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// The bytes the host allocates for a texture described by `desc`.
 fn host_bytes(desc: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC) -> u64 {
     let Some(host) = crate::host::host() else {
@@ -2951,18 +2996,25 @@ impl HostTexture {
         // SAFETY: a plain query on a live resource.
         let desc = unsafe { texture.GetDesc() };
         let bytes = host_bytes(desc);
+        let shape = shape_of(&texture, &desc);
+        let desc_width = desc.Width.min(u64::from(u32::MAX)) as u32;
         HOST_TEXTURES[0].fetch_add(1, Relaxed);
         HOST_TEXTURES[1].fetch_add(bytes, Relaxed);
+        record_tex_census(
+            (desc_width, desc.Height, desc.DepthOrArraySize, desc.Format.0, desc.Flags.0 as u32, shape[0].max(1)),
+            bytes,
+            true,
+        );
         HostTexture {
             layouts: std::sync::Mutex::new(Layouts::new(layout)),
-            shape: shape_of(&texture, &desc),
+            shape,
             texture,
             bytes,
             flags: desc.Flags.0 as u32,
             desc_format: desc.Format.0,
             desc_dimension: desc.Dimension.0,
             desc_samples: desc.SampleDesc.Count,
-            desc_width: desc.Width.min(u64::from(u32::MAX)) as u32,
+            desc_width,
             desc_height: desc.Height,
             desc_depth_or_array: desc.DepthOrArraySize,
             zero_footprints: std::sync::OnceLock::new(),
@@ -3328,6 +3380,11 @@ impl Drop for HostTexture {
         use std::sync::atomic::Ordering::Relaxed;
         HOST_TEXTURES[0].fetch_sub(1, Relaxed);
         HOST_TEXTURES[1].fetch_sub(self.bytes, Relaxed);
+        record_tex_census(
+            (self.desc_width, self.desc_height, self.desc_depth_or_array, self.desc_format, self.flags, self.shape[0].max(1)),
+            self.bytes,
+            false,
+        );
         if !self.casts.is_empty() {
             use crate::formatviews::{N, sub};
             sub(N::Alive, 1);

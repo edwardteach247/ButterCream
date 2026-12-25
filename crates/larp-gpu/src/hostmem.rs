@@ -562,6 +562,9 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool, warn_first: bool) {
         tracing::warn!("{msg}");
     } else if breakdown_info() {
         tracing::info!("{msg}");
+        let heaps_by_kind = crate::heaps::card_free_summary();
+        let top_tex = crate::resource::top_host_texture_shapes();
+        tracing::info!("vram breakdown extra: heaps_free_by_kind=[{heaps_by_kind}]; top_host_textures=[{top_tex}]");
     } else {
         tracing::debug!("{msg}");
     }
