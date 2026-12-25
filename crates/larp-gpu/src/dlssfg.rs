@@ -3296,21 +3296,37 @@ fn poll_or_start_precreate(wanted: Made) -> PrecreateStatus {
     }
 }
 
+fn precreate_should_log_skip(skipped: u64) -> bool {
+    skipped == 1 || skipped.is_multiple_of(256)
+}
+
 fn request_precreate(wanted: Made) -> bool {
     if !precreate_enabled() || wanted.generator != Generator::Dlss {
         return false;
+    }
+    // Check cached state before querying DXGI video-memory info every frame.
+    {
+        let state = held(&PRECREATE);
+        if state.inflight.is_some()
+            || state.ready.as_ref().is_some_and(|f| f.made_for == wanted)
+            || state.failed_for == Some(wanted)
+        {
+            return false;
+        }
     }
     let own_mb = crate::vendor::own_mb();
     let fig = crate::cardmem::figures();
     if !precreate_headroom_ok(own_mb, fig.map(|f| (f.budget, f.used))) {
         let skipped = PRECREATE_SKIPPED_LOW_VRAM.fetch_add(1, Relaxed) + 1;
-        tracing::info!(
-            own_mb,
-            budget_mb = fig.map_or(0, |f| f.budget >> 20),
-            used_mb = fig.map_or(0, |f| f.used >> 20),
-            dlssfg_precreate_skipped_low_vram = skipped,
-            "DLSS frame generation: skipped async pre-create due to low DXGI VRAM headroom"
-        );
+        if precreate_should_log_skip(skipped) {
+            tracing::info!(
+                own_mb,
+                budget_mb = fig.map_or(0, |f| f.budget >> 20),
+                used_mb = fig.map_or(0, |f| f.used >> 20),
+                dlssfg_precreate_skipped_low_vram = skipped,
+                "DLSS frame generation: skipped async pre-create due to low DXGI VRAM headroom (rate-limited)"
+            );
+        }
         return false;
     }
     if !held(&PRECREATE).begin(wanted) {
@@ -6613,6 +6629,11 @@ mod fg_mv_and_generation_tests {
         assert!(!st.finish_checked(dlss, None, false));
         assert_eq!(st.failed_for, None);
         assert!(st.begin(dlss));
+        // Skip log is rate-limited (1st + every 256th).
+        assert!(super::precreate_should_log_skip(1));
+        assert!(!super::precreate_should_log_skip(2));
+        assert!(!super::precreate_should_log_skip(255));
+        assert!(super::precreate_should_log_skip(256));
     }
 
     #[test]
