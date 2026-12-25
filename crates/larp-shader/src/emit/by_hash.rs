@@ -1104,6 +1104,53 @@ const ROUNDED_POINT_SAMPLES: &[u64] = include!("by_hash/rounded_point_samples.rs
 /// Programs whose dynamic-offset scalar buffer reads require a bounded slot view (`#3261`).
 const BOUNDED_SCALAR_READS: &[u64] = include!("by_hash/bounded_scalar_reads.rs");
 
+/// Programs whose LDS meetings (`lower::meeting_mode`: a console wave run as two host waves)
+/// also fence writes to buffers (`02-larpcity 50e7f89c7`, `#1129`).
+const FENCED_MEETINGS: &[u64] = include!("by_hash/fenced_meetings.rs");
+
+/// Reflection-ray programs that count the place of a pixel's words as `3 * (width * y + x)` in
+/// floats (`f32` loses odd indices above `2^24`; `20-tequila 732ce362`, `W20D-1a`).
+const WHOLE_PLACES: &[u64] = &[
+    0x0494_59e0_c78e_0d50,
+    0x06bb_6e72_8c7c_99bf,
+    0x0873_f80d_d84a_3c5c,
+    0x08e5_0a38_1bf0_a55d,
+    0x0fa0_a1fc_b90a_8d21,
+    0x130d_3d04_172e_5456,
+    0x381b_0f53_73ee_35d4,
+    0x381e_f164_94cc_782d,
+    0x3b91_b8b7_fbd3_6f87,
+    0x41d9_4341_5588_0e8a,
+    0x47c4_6db3_87f3_0d7e,
+    0x4be5_9685_cba3_5bdf,
+    0x51ad_a146_938b_49a2,
+    0x6254_3c14_e97e_7ed7,
+    0x645f_9200_02a6_a43f,
+    0x6d7f_e774_5ab9_c6d8,
+    0x7168_dd78_1ca7_efb9,
+    0x8e5d_070d_8d47_93ea,
+    0xa647_8bc7_f371_1c07,
+    0xbb85_ae39_b748_72a7,
+    0xbe1e_7049_f0bd_75d0,
+    0xc446_97c4_f620_d86e,
+    0xd1dd_30f4_25ea_54d4,
+    0xf8f7_1293_0c60_6707,
+    0xfd83_93c7_f4e0_e3da,
+];
+
+/// [`rules_for`]'s tag for [`whole_places_of`].
+const WHOLE_PLACES_TAG: u64 = u64::from_le_bytes(*b"wholeplc");
+
+fn whole_places_of(h: u64) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    WHOLE_PLACES.contains(&h)
+        && *ON.get_or_init(|| super::lower::parse_switch_default_on("LARP_WHOLE_PLACES"))
+}
+
+pub(super) fn whole_places() -> bool {
+    whole_places_of(current_hash())
+}
+
 /// `Rule::WaveWide` compute programs whose shadow-mask sampling body `[from, to)` runs wave-local
 /// on Wave32 hosts while keeping exact 64-lane `WaveWide` for the epilogue (`20-tequila 6cd1ff5`,
 /// VODKA PR `#1850`, W9D-5). `LARP_LOCAL_WAVE_BODY=0` turns it off.
@@ -1266,6 +1313,11 @@ pub(super) struct Lowering {
     pub shadow_atlas: bool,
     /// Finite decal roots/reciprocals (`FINITE_DECALS`, `CT-A7`, bitwise IEEE-754 checks).
     pub finite_decal: Option<FiniteDecal>,
+    /// [`FENCED_MEETINGS`]: fence buffer writes at existing Wave32 LDS meetings.
+    pub fenced_meetings: bool,
+    /// Table view containing an unsigned image UAV accessed as bitcast floats:
+    /// `(user_data, table_offset_dwords)` (`02-larpcity d35c29981`, `#1072`).
+    pub uint_image: Option<(u8, u32)>,
 }
 
 /// Seven local-light RT shaders whose shadow-mask atlas bytes are lowered to ButterCream's
@@ -1300,6 +1352,8 @@ pub(super) enum FiniteDecal {
 
 const SHADOW_ATLAS_LINEAR_IR_TAG: u64 = 61;
 const FINITE_DECALS_TAG: u64 = 62;
+const FENCED_MEETINGS_TAG: u64 = 63;
+const UINT_IMAGE_TAG: u64 = 64;
 
 /// The lowering details of the program in `c`.
 pub(super) fn lowering(c: &Container) -> Lowering {
@@ -1362,6 +1416,14 @@ fn lowering_for(h: u64, raw: &[u8]) -> Lowering {
         fast_math_denied: fast_math_denied(h),
         shadow_atlas: SHADOW_ATLAS_LINEAR_IR.contains(&h),
         finite_decal: FINITE_DECALS.iter().find(|e| e.0 == h).map(|e| e.1),
+        fenced_meetings: FENCED_MEETINGS.contains(&h),
+        // Water polygon clipping LUT baker accesses its R32_UINT atomic working texture through
+        // bitcast float stores/loads (asuint(1.0f) reset and asfloat() blit).
+        uint_image: match h {
+            0x6daa_3425_0391_4b24 => Some((4, 0)),
+            0x2dc3_0032_8b06_cea3 => Some((4, 8)),
+            _ => None,
+        },
     }
 }
 
@@ -1390,6 +1452,8 @@ thread_local! {
             fast_math_denied: false,
             shadow_atlas: false,
             finite_decal: None,
+            fenced_meetings: false,
+            uint_image: None,
         }) };
 }
 
@@ -1831,6 +1895,8 @@ fn rules_for_with_phone(
             fast_math_denied,
             shadow_atlas,
             finite_decal,
+            fenced_meetings,
+            uint_image,
         } = l;
         f.u64(4);
         for on in [alike, halves, batch, counted, chosen_samplers] {
@@ -1901,6 +1967,18 @@ fn rules_for_with_phone(
                 FiniteDecal::RootsAndReciprocals => 1,
             });
         }
+        if fenced_meetings {
+            f.u64(FENCED_MEETINGS_TAG);
+        }
+        if let Some((user_data, dword)) = uint_image {
+            f.u64(UINT_IMAGE_TAG);
+            f.u64(u64::from(user_data));
+            f.u32(dword);
+        }
+        any = true;
+    }
+    if whole_places_of(h) {
+        f.u64(WHOLE_PLACES_TAG);
         any = true;
     }
     if idle_lds_reads_of(h) {
@@ -2408,7 +2486,7 @@ mod loops_open_tests {
             .flat_map(|&(_, hashes)| hashes.iter().copied())
             .collect();
         assert_eq!(profiles.len(), 97);
-        let tables: [(&str, Vec<u64>); 19] = [
+        let tables: [(&str, Vec<u64>); 21] = [
             ("TABLE", TABLE.iter().map(|e| e.0).collect()),
             ("WHOLE", WHOLE.iter().map(|e| e.0).collect()),
             ("OWN_BARRIERS", OWN_BARRIERS.iter().map(|e| e.0).collect()),
@@ -2420,6 +2498,8 @@ mod loops_open_tests {
             ("CHOSEN_SAMPLERS", CHOSEN_SAMPLERS.to_vec()),
             ("ORDERED_VIEWS", ORDERED_VIEWS.to_vec()),
             ("EXCHANGED_ADDS", EXCHANGED_ADDS.to_vec()),
+            ("FENCED_MEETINGS", FENCED_MEETINGS.to_vec()),
+            ("WHOLE_PLACES", WHOLE_PLACES.to_vec()),
             ("STRIPPED_GONE", STRIPPED_GONE.to_vec()),
             ("SOUND_LEGACY_MULS", SOUND_LEGACY_MULS.to_vec()),
             ("LOOPS_OPEN", LOOPS_OPEN.to_vec()),
@@ -2533,6 +2613,43 @@ mod w9d_phase3a_by_hash_tests {
                 "{h:016x}"
             );
         }
+    }
+
+    #[test]
+    fn fenced_meetings_uint_image_and_whole_places_gate_exact_hashes() {
+        assert_eq!(FENCED_MEETINGS.len(), 6);
+        for &h in FENCED_MEETINGS {
+            let l = lowering_for(h, &[]);
+            assert!(l.fenced_meetings, "{h:016x}");
+            assert_ne!(
+                rules_for_with_phone(h, &[], Rules::default(), None, None, 0),
+                NO_RULES,
+                "{h:016x}"
+            );
+        }
+        assert!(!lowering_for(0x1c4b_3c05_47e3_e6fb, &[]).fenced_meetings);
+
+        assert_eq!(lowering_for(0x6daa_3425_0391_4b24, &[]).uint_image, Some((4, 0)));
+        assert_eq!(lowering_for(0x2dc3_0032_8b06_cea3, &[]).uint_image, Some((4, 8)));
+        assert_eq!(lowering_for(0x6daa_3425_0391_4b25, &[]).uint_image, None);
+        for h in [0x6daa_3425_0391_4b24, 0x2dc3_0032_8b06_cea3] {
+            assert_ne!(
+                rules_for_with_phone(h, &[], Rules::default(), None, None, 0),
+                NO_RULES,
+                "{h:016x}"
+            );
+        }
+
+        assert_eq!(WHOLE_PLACES.len(), 25);
+        for &h in WHOLE_PLACES {
+            assert!(whole_places_of(h), "{h:016x}");
+            assert_ne!(
+                rules_for_with_phone(h, &[], Rules::default(), None, None, 0),
+                NO_RULES,
+                "{h:016x}"
+            );
+        }
+        assert!(!whole_places_of(0x0494_59e0_c78e_0d51));
     }
 
     #[test]

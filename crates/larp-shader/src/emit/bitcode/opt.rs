@@ -11407,6 +11407,82 @@ impl Module {
         Some(&self.insts[i as usize].op)
     }
 
+    /// The whole factor and sum of `v` where it is `k * (w * float(y) + float(x))`, the place
+    /// of a pixel's record counted in floats (`by_hash::WHOLE_PLACES`, `20-tequila 732ce362`,
+    /// `W20D-1a`).
+    pub(crate) fn float_place(&self, v: V) -> Option<(u32, V)> {
+        let bare = |mut v: V| {
+            while let Some(&Op::Cast(Cast::Bitcast, inner)) = self.op_of(v) {
+                v = inner;
+            }
+            v
+        };
+        let whole = |v: V| matches!(self.op_of(bare(v)), Some(&Op::Cast(Cast::UiToFp, _)));
+        let product = |v: V| {
+            let mut v = bare(v);
+            // The console's legacy product is 0 where a factor is.
+            if let Some(&Op::Select(_, zero, m)) = self.op_of(v)
+                && self.float_k(zero) == Some(0.0)
+            {
+                v = bare(m);
+            }
+            match self.op_of(v) {
+                Some(&Op::Bin(Bin::Mul, a, b)) => Some((a, b)),
+                _ => None,
+            }
+        };
+        let (a, b) = product(v)?;
+        let (k, sum) = self
+            .float_k(a)
+            .map(|k| (k, b))
+            .or_else(|| self.float_k(b).map(|k| (k, a)))?;
+        let k = (k.fract() == 0.0 && (2.0..=64.0).contains(&k)).then_some(k as u32)?;
+        let place = match self.op_of(bare(sum))? {
+            &Op::Bin(Bin::Add, a, b) => {
+                let row = |m: V| product(m).is_some_and(|(w, y)| whole(w) || whole(y));
+                (whole(b) && row(a)) || (whole(a) && row(b))
+            }
+            Op::Call(..) => {
+                let &[op, w, y, x] = self.call_args(bare(sum), "dx.op.tertiary.f32")? else {
+                    return None;
+                };
+                // FMad.
+                self.int_k(op)?.1 == 46 && whole(x) && (whole(w) || whole(y))
+            }
+            _ => false,
+        };
+        place.then_some((k, sum))
+    }
+
+    /// The part of `v` that is `saturate(1 - max(..))`, what the largest of some values leaves
+    /// of 1: `v` itself, or where a lane guard selects between a new value and its old one, the
+    /// new one with `(guard, old)` (`20-tequila 7211fc13`, `W20D-1b`).
+    pub(crate) fn rest_of_max(&self, v: V) -> Option<(V, Option<(V, V)>)> {
+        let written = |v: V| match v {
+            V::Inst(i) => match self.insts[i as usize].op {
+                Op::Select(guard, new, old) => (new, Some((guard, old))),
+                _ => (v, None),
+            },
+            _ => (v, None),
+        };
+        let call = |v: V, name: &str, code: i64| -> Option<&[V]> {
+            let &[op, ref rest @ ..] = self.call_args(v, name)? else {
+                return None;
+            };
+            (self.int_value(op) == Some(code)).then_some(rest)
+        };
+        let (rest, guard) = written(v);
+        // 7 = Saturate, 35 = FMax
+        let &[V::Inst(whole)] = call(rest, "dx.op.unary.f32", 7)? else {
+            return None;
+        };
+        let Op::Bin(Bin::Sub, one, max) = self.insts[whole as usize].op else {
+            return None;
+        };
+        let max = call(written(max).0, "dx.op.binary.f32", 35);
+        (self.float_k(one) == Some(1.0) && max.is_some()).then_some((rest, guard))
+    }
+
     /// The two host tables store dwords, which lowering may read as float
     /// bits. Check the component was enabled and is not the load status.
     fn host_table_dword(&self, mut v: V) -> Option<u8> {
@@ -28977,5 +29053,94 @@ mod b2_blackwell_pipeline_tests {
             .count();
         assert_eq!(raw_loads, 1, "DOM_LOADS must CSE second rawBufferLoad across rayQuery_Proceed");
         assert!(s.m.verify().is_ok());
+    }
+
+    #[test]
+    fn float_place_matches_pixel_record_forms_and_rejects_non_places() {
+        let mut s = Shader::new(true);
+        let (entry, i32t, f32t) = (s.entry, s.t.i32, s.t.f32);
+        let (zero, undef) = (s.m.i32(0), s.m.undef(i32t));
+        let mut input = |c: u8, name: &str, ty: Ty| {
+            let (col, id) = (s.m.i8(c), s.m.i32(0));
+            s.op(entry, name, Attr::ReadNone, ty, 4, &[id, zero, col, undef])
+        };
+        let [w, y, x] = [0, 1, 2].map(|c| input(c, "loadInput.i32", i32t));
+        let loose = input(3, "loadInput.f32", f32t);
+        let wf = s.m.cast(entry, Cast::UiToFp, w, f32t);
+        let yf = s.m.cast(entry, Cast::UiToFp, y, f32t);
+        let xf = s.m.cast(entry, Cast::UiToFp, x, f32t);
+        let f0 = s.m.f32(0.0f32.to_bits());
+        let f3 = s.m.f32(3.0f32.to_bits());
+        for (legacy, bits, swapped) in (0..8).map(|n| (n & 1 != 0, n & 2 != 0, n & 4 != 0)) {
+            let mut row = s.m.bin(entry, Bin::Mul, wf, yf);
+            if legacy {
+                let none = s.m.cmp(entry, pred::OEQ, wf, f0);
+                row = s.m.select(entry, none, f0, row);
+            }
+            if bits {
+                let bi = s.m.cast(entry, Cast::Bitcast, row, i32t);
+                row = s.m.cast(entry, Cast::Bitcast, bi, f32t);
+            }
+            let sum = if swapped {
+                s.m.bin(entry, Bin::Add, xf, row)
+            } else {
+                s.m.bin(entry, Bin::Add, row, xf)
+            };
+            let mut place = s.m.bin(entry, Bin::Mul, sum, f3);
+            if bits {
+                let bi = s.m.cast(entry, Cast::Bitcast, place, i32t);
+                place = s.m.cast(entry, Cast::Bitcast, bi, f32t);
+            }
+            assert_eq!(s.m.float_place(place), Some((3, sum)));
+        }
+        let op46 = s.m.i32(46);
+        let fma_sum = s.op(entry, "tertiary.f32", Attr::ReadNone, f32t, 46, &[wf, yf, xf]);
+        let _ = op46;
+        let fma_place = s.m.bin(entry, Bin::Mul, f3, fma_sum);
+        assert_eq!(s.m.float_place(fma_place), Some((3, fma_sum)));
+        let row = s.m.bin(entry, Bin::Mul, wf, yf);
+        let sum = s.m.bin(entry, Bin::Add, row, xf);
+        for k in [0.5f32, 1.0, 3.5, 65.0, -3.0, f32::NAN] {
+            let kf = s.m.f32(k.to_bits());
+            let p = s.m.bin(entry, Bin::Mul, kf, sum);
+            assert_eq!(s.m.float_place(p), None, "{k}");
+        }
+        let open = s.m.bin(entry, Bin::Add, row, loose);
+        let open_p = s.m.bin(entry, Bin::Mul, f3, open);
+        assert_eq!(s.m.float_place(open_p), None);
+        assert_eq!(s.m.float_place(sum), None);
+    }
+
+    #[test]
+    fn rest_of_max_matches_saturate_one_minus_max_only() {
+        let mut s = Shader::new(false);
+        let e = s.entry;
+        let f32t = s.t.f32;
+        let ptr = s.m.global("in", f32t, 3);
+        let (x, y) = (s.m.load(e, ptr), s.m.load(e, ptr));
+        let k = |s: &mut Shader, v: f32| {
+            let bits = s.m.i32(v.to_bits());
+            s.m.cast(e, Cast::Bitcast, bits, f32t)
+        };
+        let (one, two) = (k(&mut s, 1.0), k(&mut s, 2.0));
+        let guard = s.m.cmp(e, pred::OLT, x, two);
+        let max = s.op(e, "binary.f32", Attr::ReadNone, f32t, 35, &[x, y]);
+        let guarded_max = s.m.select(e, guard, max, y);
+        for m in [max, guarded_max] {
+            let diff = s.m.bin(e, Bin::Sub, one, m);
+            assert_eq!(s.m.rest_of_max(diff), None);
+            let sat = s.op(e, "unary.f32", Attr::ReadNone, f32t, 7, &[diff]);
+            assert_eq!(s.m.rest_of_max(sat), Some((sat, None)));
+            let new = s.m.select(e, guard, sat, y);
+            assert_eq!(s.m.rest_of_max(new), Some((sat, Some((guard, y)))));
+            let old = s.m.select(e, guard, y, sat);
+            assert_eq!(s.m.rest_of_max(old), None);
+        }
+        let min = s.op(e, "binary.f32", Attr::ReadNone, f32t, 36, &[x, y]);
+        for (a, b) in [(one, x), (two, max), (max, one), (one, min)] {
+            let diff = s.m.bin(e, Bin::Sub, a, b);
+            let sat = s.op(e, "unary.f32", Attr::ReadNone, f32t, 7, &[diff]);
+            assert_eq!(s.m.rest_of_max(sat), None);
+        }
     }
 }
