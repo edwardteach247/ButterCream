@@ -9955,6 +9955,9 @@ fn object_send_has_resource_aliasing(resources: &[(usize, Option<(usize, u64, u6
 
 #[inline]
 unsafe fn record_buffer_copy_waw7(list7: &ID3D12GraphicsCommandList7, resource: &ID3D12Resource) {
+    if crate::heapfeed::is_l0_buffer_raw(resource.as_raw() as usize) {
+        return;
+    }
     let barrier = D3D12_BUFFER_BARRIER {
         SyncBefore: D3D12_BARRIER_SYNC_COPY,
         SyncAfter: D3D12_BARRIER_SYNC_COPY,
@@ -10048,6 +10051,9 @@ unsafe fn record_buffer_transition7(
     after: D3D12_RESOURCE_STATES,
     is_compute: bool,
 ) {
+    if crate::heapfeed::is_l0_buffer_raw(resource.as_raw() as usize) {
+        return;
+    }
     let (sync_before, access_before) = legacy_buffer_state_to_enhanced(before, is_compute);
     let (sync_after, access_after) = if after == D3D12_RESOURCE_STATE_COMMON {
         // Returning to COMMON flushes `sync_before` writes for any subsequent
@@ -10089,6 +10095,7 @@ unsafe fn record_buffer_transitions7(
     }
     let barriers: Vec<D3D12_BUFFER_BARRIER> = items
         .iter()
+        .filter(|&&(resource, _, _)| !crate::heapfeed::is_l0_buffer_raw(resource.as_raw() as usize))
         .map(|&(resource, before, after)| {
             let (sync_before, access_before) = legacy_buffer_state_to_enhanced(before, is_compute);
             let (sync_after, access_after) = if after == D3D12_RESOURCE_STATE_COMMON {
@@ -10108,6 +10115,9 @@ unsafe fn record_buffer_transitions7(
             }
         })
         .collect();
+    if barriers.is_empty() {
+        return;
+    }
     let group = D3D12_BARRIER_GROUP {
         Type: D3D12_BARRIER_TYPE_BUFFER,
         NumBarriers: barriers.len() as u32,
@@ -10133,6 +10143,7 @@ unsafe fn record_buffer_uavs7(
     };
     let barriers: Vec<D3D12_BUFFER_BARRIER> = resources
         .iter()
+        .filter(|&&resource| !crate::heapfeed::is_l0_buffer_raw(resource.as_raw() as usize))
         .map(|&resource| D3D12_BUFFER_BARRIER {
             SyncBefore: sync,
             SyncAfter: sync,
@@ -10144,6 +10155,9 @@ unsafe fn record_buffer_uavs7(
             Size: u64::MAX,
         })
         .collect();
+    if barriers.is_empty() {
+        return;
+    }
     let group = D3D12_BARRIER_GROUP {
         Type: D3D12_BARRIER_TYPE_BUFFER,
         NumBarriers: barriers.len() as u32,
@@ -11667,13 +11681,20 @@ fn twin_copy_indices(sub: [u32; 6], mips: u32, slices: u32) -> Vec<u32> {
 }
 
 fn record_twin_copy(
-    list: &ID3D12GraphicsCommandList,
-    list7: &ID3D12GraphicsCommandList7,
+    host_list: &HostList,
     depth: &crate::resource::HostTexture,
     twin: &crate::resource::Twin,
     sub: [u32; 6],
     colour: bool,
 ) -> bool {
+    let list = &host_list.list;
+    let list7 = &host_list.list7;
+    let list_id = host_list.id();
+    let pod_q = host_list.pod_queue_id();
+    let pod_on = frame_compiler::enabled()
+        && !host_list.has_unrecorded_barriers()
+        && !frame_compiler::is_list_fallback_fast(list_id);
+    let pod_only = pod_on && cmd_sink::pod_only_active(list_id);
     let whole = is_all_subresources(sub);
     let [mips, slices, _] = depth.shape();
     let depth = &depth.texture;
@@ -11700,14 +11721,54 @@ fn record_twin_copy(
             SubresourceIndex: index,
         },
     };
+    let sub_fp = |index: u32| -> [u8; 32] {
+        let mut bytes = [0u8; 32];
+        bytes[0..8].copy_from_slice(&u64::from(index).to_ne_bytes());
+        bytes
+    };
     let Some(through) = &twin.through else {
-        // SAFETY: an open list and two live textures of one shape.
-        unsafe {
-            if whole {
-                list.CopyResource(to, from);
-            } else {
-                for index in twin_copy_indices(sub, mips, slices) {
-                    list.CopyTextureRegion(&subresource(to, index), 0, 0, 0, &subresource(from, index), None);
+        if whole {
+            if pod_on {
+                frame_compiler::pod_record_copy_resource(list_id, pod_q, to, from);
+            }
+            if !pod_only {
+                // SAFETY: an open list and two live textures of one shape.
+                unsafe { list.CopyResource(to, from) };
+            }
+        } else {
+            for index in twin_copy_indices(sub, mips, slices) {
+                if pod_on {
+                    let fp = sub_fp(index);
+                    frame_compiler::pod_record_copy_texture_region(
+                        list_id,
+                        pod_q,
+                        to,
+                        from,
+                        frame_compiler::CopyTextureRegionPod {
+                            dst_x: 0,
+                            dst_y: 0,
+                            dst_z: 0,
+                            dst_kind: 0,
+                            src_kind: 0,
+                            has_box: 0,
+                            dst_footprint_bytes: fp,
+                            src_footprint_bytes: fp,
+                            source_box: [0; 6],
+                        },
+                    );
+                }
+                if !pod_only {
+                    // SAFETY: an open list and two live textures of one shape.
+                    unsafe {
+                        list.CopyTextureRegion(
+                            &subresource(to, index),
+                            0,
+                            0,
+                            0,
+                            &subresource(from, index),
+                            None,
+                        );
+                    }
                 }
             }
         }
@@ -11732,27 +11793,111 @@ fn record_twin_copy(
             PlacedFootprint: *row,
         },
     };
+    let placed_fp = |row: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT| -> [u8; 32] {
+        let mut bytes = [0u8; 32];
+        // SAFETY: `D3D12_PLACED_SUBRESOURCE_FOOTPRINT` is 32 packed bytes.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                std::ptr::from_ref(row).cast::<u8>(),
+                bytes.as_mut_ptr(),
+                32,
+            );
+        }
+        bytes
+    };
     let (common, source, dest) = (
         D3D12_RESOURCE_STATE_COMMON,
         D3D12_RESOURCE_STATE_COPY_SOURCE,
         D3D12_RESOURCE_STATE_COPY_DEST,
     );
+    let record_buf_tr = |before: D3D12_RESOURCE_STATES, after: D3D12_RESOURCE_STATES| {
+        if pod_on {
+            let (sb, ab) = legacy_buffer_state_to_enhanced(before, false);
+            let (sa, aa) = if after == D3D12_RESOURCE_STATE_COMMON {
+                (D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_ACCESS_COMMON)
+            } else {
+                legacy_buffer_state_to_enhanced(after, false)
+            };
+            frame_compiler::pod_record_enhanced_barriers(
+                list_id,
+                pod_q,
+                &[],
+                &[(
+                    through.clone(),
+                    sb.0 as u32,
+                    sa.0 as u32,
+                    ab.0 as u32,
+                    aa.0 as u32,
+                    0,
+                    u64::MAX,
+                )],
+            );
+        }
+        if !pod_only {
+            // SAFETY: open list and live `through` buffer.
+            unsafe { record_buffer_transition7(list7, through, before, after, false) };
+        }
+    };
     // SAFETY: an open list and live resources; the buffer was made as big
     // as these footprints, and rests in the common state between copies.
     // Enhanced `D3D12_BUFFER_BARRIER` replaces the 3 legacy buffer transitions.
-    unsafe {
-        record_buffer_transition7(list7, through, common, dest, false);
-        for (i, row) in rows.iter().enumerate() {
-            let index = first_from + i as u32;
-            list.CopyTextureRegion(&placed(row), 0, 0, 0, &subresource(from, index), None);
+    record_buf_tr(common, dest);
+    for (i, row) in rows.iter().enumerate() {
+        let index = first_from + i as u32;
+        if pod_on {
+            frame_compiler::pod_record_copy_texture_region(
+                list_id,
+                pod_q,
+                through,
+                from,
+                frame_compiler::CopyTextureRegionPod {
+                    dst_x: 0,
+                    dst_y: 0,
+                    dst_z: 0,
+                    dst_kind: 1,
+                    src_kind: 0,
+                    has_box: 0,
+                    dst_footprint_bytes: placed_fp(row),
+                    src_footprint_bytes: sub_fp(index),
+                    source_box: [0; 6],
+                },
+            );
         }
-        record_buffer_transition7(list7, through, dest, source, false);
-        for (i, row) in rows.iter().enumerate() {
-            let index = first_to + i as u32;
-            list.CopyTextureRegion(&subresource(to, index), 0, 0, 0, &placed(row), None);
+        if !pod_only {
+            unsafe {
+                list.CopyTextureRegion(&placed(row), 0, 0, 0, &subresource(from, index), None);
+            }
         }
-        record_buffer_transition7(list7, through, source, common, false);
     }
+    record_buf_tr(dest, source);
+    for (i, row) in rows.iter().enumerate() {
+        let index = first_to + i as u32;
+        if pod_on {
+            frame_compiler::pod_record_copy_texture_region(
+                list_id,
+                pod_q,
+                to,
+                through,
+                frame_compiler::CopyTextureRegionPod {
+                    dst_x: 0,
+                    dst_y: 0,
+                    dst_z: 0,
+                    dst_kind: 0,
+                    src_kind: 1,
+                    has_box: 0,
+                    dst_footprint_bytes: sub_fp(index),
+                    src_footprint_bytes: placed_fp(row),
+                    source_box: [0; 6],
+                },
+            );
+        }
+        if !pod_only {
+            unsafe {
+                list.CopyTextureRegion(&subresource(to, index), 0, 0, 0, &placed(row), None);
+            }
+        }
+    }
+    record_buf_tr(source, common);
     true
 }
 
@@ -13515,9 +13660,9 @@ struct Deferred {
     /// Fills of table constant views done at the list's close instead of
     /// as steps (`crate::fillclose`).
     at_close: crate::fillclose::AtClose,
-    /// Per-list pending aliased discard acquisitions awaiting an intra-list
-    /// `FullOverwriteProof` clear before any draw, dispatch, read, copy, or close (`V6-E2`).
-    pending_discards: Vec<crate::barriers::graph::PendingDiscard>,
+    /// Per-list recorded discard-overwrite events replayed in exact GPU order on
+    /// `Host::submit` (enabling cross-list barrier->clear/draw proofs for `FN2-MEM.5`).
+    pending_discards: Vec<crate::barriers::graph::DiscardEvent>,
     /// Work owed once the submission's fence value is known ([`HostList::after_signal`]).
     after_signal: Vec<AfterSignal>,
     /// Diagnostics: the constants the list reads in the heap view, and
@@ -13877,9 +14022,7 @@ impl Deferred {
         open_uses.reuse();
         at_close.reuse();
         if flags.has_pending_discards && !pending_discards.is_empty() {
-            for item in pending_discards.drain(..) {
-                crate::barriers::discard_zero::note_dag_rt_overwrite(item.class, false);
-            }
+            pending_discards.clear();
             pending_discards.reuse();
         }
         after_signal.clear();
@@ -29671,6 +29814,12 @@ impl Host {
         // ([`Host::graphics_send`], [`Host::graphics_lists`]). Compute
         // lists go behind the graphics queue's work they need, and no more
         // ([`Host::compute_lists`]).
+        // FN2-MEM.5 Pt 2 (`LARP_DAG_OVERWRITE_ELIDE=1`): replay per-list discard
+        // acquisitions/clears/draws/barriers in exact GPU submission order across
+        // command-list boundaries before queue execution. Zero cost when OFF.
+        if crate::barriers::discard_zero::dag_overwrite_elide_enabled() {
+            crate::barriers::graph::replay_submit_discard_events_for_lists(runs);
+        }
         // V7-E2 (`LARP_RG_ASYNC_OVERLAP=1`, default OFF): hoisted async-compute
         // window planning executed strictly BEFORE queue selection, `title_ordered`,
         // `compute_lists`/`graphics_lists`, and `send_groups`.
@@ -29955,8 +30104,13 @@ impl Host {
         let mut rt_at: Vec<(usize, crate::rt::buildq::Boundary)> = Vec::new();
         let mut pending_solo: Option<(usize, &HostList)> = None;
         let mut leading_solo: Option<&HostList> = None;
-        let materialize_solo = |pending_solo: &mut Option<(usize, &HostList)>, prelude: &mut Vec<PreludeWork<CardFill>>| {
-            if let Some((_, solo)) = pending_solo.take() {
+        let materialize_solo = |pending_solo: &mut Option<(usize, &HostList)>,
+                                prelude: &mut Vec<PreludeWork<CardFill>>,
+                                run_to_slot: &mut [Option<usize>]| {
+            if let Some((solo_i, solo)) = pending_solo.take() {
+                if !run_to_slot.is_empty() {
+                    run_to_slot[solo_i] = Some(pod_replay::SLOT_FOLDED);
+                }
                 if let Some(batches) = solo.fold_barriers(true, unique) {
                     queue_barriers(prelude, batches);
                 }
@@ -30002,7 +30156,7 @@ impl Host {
                     in_preludes = true;
                 }
                 let resolved = vb_meta[next_vb].1;
-                materialize_solo(&mut pending_solo, prelude);
+                materialize_solo(&mut pending_solo, prelude, &mut run_to_slot);
                 apply_layout_entries(&resolved.entries);
                 for shadow in &resolved.held_copies {
                     if shadow.tracks_inflight() {
@@ -30057,7 +30211,7 @@ impl Host {
                 if repeat_sync || list.has_card_fills.load(Ordering::Relaxed) {
                     let fills = list.prelude_fills(&mut noted);
                     if repeat_sync || !fills.is_empty() {
-                        materialize_solo(&mut pending_solo, prelude);
+                        materialize_solo(&mut pending_solo, prelude, &mut run_to_slot);
                     }
                     if let Some(batch) = list.take_fed_snapshots(&fills) {
                         if repeat_sync && !ends_in_full_wait(prelude) {
@@ -30072,7 +30226,7 @@ impl Host {
                 // following read-only lists into ONE coalesced prelude compute pass,
                 // eliminating mid-render-pass Graphics<->Compute switches.
                 if i >= mdei_hoisted_through && list.has_mdei_pre() {
-                    materialize_solo(&mut pending_solo, prelude);
+                    materialize_solo(&mut pending_solo, prelude, &mut run_to_slot);
                     let mdei_end = vb_meta
                         .get(next_vb)
                         .map_or(runs.len(), |&(p, _)| p.min(runs.len()));
@@ -30130,13 +30284,16 @@ impl Host {
                         }
                         continue;
                     }
-                    materialize_solo(&mut pending_solo, prelude);
+                    materialize_solo(&mut pending_solo, prelude, &mut run_to_slot);
                     if !read_bridges.is_empty() {
                         prelude.push(PreludeWork::ReadBridges(read_bridges));
                     }
                     if let Some(batches) = list.fold_barriers(true, unique) {
                         list.layouts_submitted();
                         queue_barriers(prelude, batches);
+                    }
+                    if fc_on {
+                        run_to_slot[i] = Some(pod_replay::SLOT_FOLDED);
                     }
                     let standalone = if write_mark || separate {
                         if parallel_preludes && !prelude.is_empty() {
@@ -30161,7 +30318,7 @@ impl Host {
                     continue;
                 }
                 if !read_bridges.is_empty() {
-                    materialize_solo(&mut pending_solo, prelude);
+                    materialize_solo(&mut pending_solo, prelude, &mut run_to_slot);
                     prelude.push(PreludeWork::ReadBridges(read_bridges));
                 }
                 let skip_empty = skip_empty_on
@@ -30189,7 +30346,7 @@ impl Host {
                         lists.push(Some(solo.list.clone().into()));
                         false
                     } else {
-                        materialize_solo(&mut pending_solo, prelude);
+                        materialize_solo(&mut pending_solo, prelude, &mut run_to_slot);
                         if parallel_preludes && !prelude.is_empty() {
                             let spare = free_prelude_vecs.pop().unwrap_or_default();
                             pending_preludes.push((lists.len(), std::mem::replace(prelude, spare)));
@@ -30265,7 +30422,7 @@ impl Host {
                 in_preludes = true;
             }
             let resolved = vb_meta[next_vb].1;
-            materialize_solo(&mut pending_solo, prelude);
+            materialize_solo(&mut pending_solo, prelude, &mut run_to_slot);
             apply_layout_entries(&resolved.entries);
             for shadow in &resolved.held_copies {
                 if shadow.tracks_inflight() {
@@ -30318,6 +30475,9 @@ impl Host {
             && let Some((solo_i, solo)) = pending_solo.take()
         {
             if share_trailing_prelude(true, late && fold_barriers) {
+                if fc_on {
+                    run_to_slot[solo_i] = Some(pod_replay::SLOT_FOLDED);
+                }
                 Some(SubmissionTail::SoloBarrier {
                     host: self,
                     solo,
@@ -30331,7 +30491,7 @@ impl Host {
                 None
             }
         } else {
-            materialize_solo(&mut pending_solo, prelude);
+            materialize_solo(&mut pending_solo, prelude, &mut run_to_slot);
             if share_trailing_prelude(!prelude.is_empty(), late && fold_barriers) {
                 Some(self.open_prelude(prelude))
             } else {
@@ -30655,7 +30815,9 @@ impl Host {
                 }
                 if fc_on {
                     for slot in run_to_slot.iter_mut().flatten() {
-                        *slot += pre_count;
+                        if *slot != pod_replay::SLOT_FOLDED {
+                            *slot += pre_count;
+                        }
                     }
                 }
                 if pre_count == 1 {
@@ -30898,20 +31060,43 @@ impl Host {
                 }
                 let res = if let Some(split) = async_split {
                     let split_at = split.split_slot.min(lists.len());
-                    if split_at > 0 {
-                        self.notify_title_send(queue);
-                        presentq::title_send(self, queue);
-                        crate::cardzones::sending(self, queue);
-                        self.execute_split(&mut submitted, queue, &lists[..split_at])?;
-                    }
-                    let fork_fence = self.signal_with(&mut submitted, queue, true)?;
+                    let pre_ends: Vec<usize> =
+                        ends.iter().copied().filter(|&e| e <= split_at).collect();
+                    let post_ends: Vec<usize> = ends
+                        .iter()
+                        .copied()
+                        .filter(|&e| e > split_at)
+                        .map(|e| e - split_at)
+                        .collect();
+                    let (mut pre_marks, fork_fence) = if split_at > 0 {
+                        self.send_groups_with(
+                            &mut submitted,
+                            queue,
+                            &lists[..split_at],
+                            &pre_ends,
+                            Vec::new(),
+                            true,
+                        )?
+                    } else {
+                        (Vec::new(), self.signal_with(&mut submitted, queue, true)?)
+                    };
                     let _ = self.order(crate::queues::COMPUTE, fork_fence, crate::queues::WHY_SHARED);
+                    let cmp_len = split.async_compute_lists.len() as u64;
                     let cmp_opts: Vec<Option<ID3D12CommandList>> =
                         split.async_compute_lists.into_iter().map(Some).collect();
                     self.execute_split(&mut submitted, crate::queues::COMPUTE, &cmp_opts)?;
+                    crate::barriers::graph::record_async_routed(cmp_len);
                     let join_fence = self.signal_with(&mut submitted, crate::queues::COMPUTE, true)?;
                     let _ = self.order(queue, join_fence, crate::queues::WHY_SHARED);
-                    self.send_groups(&mut submitted, queue, &lists[split_at..], &[], Vec::new())
+                    let (post_marks, fence) = self.send_groups(
+                        &mut submitted,
+                        queue,
+                        &lists[split_at..],
+                        &post_ends,
+                        Vec::new(),
+                    )?;
+                    pre_marks.extend(post_marks);
+                    Ok((pre_marks, fence))
                 } else if rt_at.is_empty() {
                     self.send_groups(&mut submitted, queue, &lists, &ends, jobs)
                 } else {
@@ -32068,7 +32253,6 @@ impl HostList {
     }
 
     fn prepare_close(&self) {
-        self.taint_pending_discards_if_any();
         if self.mesh_bound.load(Ordering::Relaxed) {
             self.leave_mesh_pipeline();
         }
@@ -32078,11 +32262,31 @@ impl HostList {
         }
         crate::query::close(self);
         if self.has_budget.load(Ordering::Relaxed) {
+            if frame_compiler::enabled() && !frame_compiler::is_list_fallback_fast(self.id()) {
+                if cmd_sink::pod_only_active(self.id()) {
+                    self.materialize_pod_prefix(frame_compiler::PodFallbackReason::Other);
+                } else {
+                    frame_compiler::mark_pod_fallback_reason(
+                        self.id(),
+                        frame_compiler::PodFallbackReason::Other,
+                    );
+                }
+            }
             self.card_budget_out();
         }
         // The fills held for the close (`crate::fillclose`), on the thread
         // that closes the list.
         if self.has_at_close.load(Ordering::Relaxed) && self.has_at_close.swap(false, Ordering::Relaxed) {
+            if frame_compiler::enabled() && !frame_compiler::is_list_fallback_fast(self.id()) {
+                if cmd_sink::pod_only_active(self.id()) {
+                    self.materialize_pod_prefix(frame_compiler::PodFallbackReason::Other);
+                } else {
+                    frame_compiler::mark_pod_fallback_reason(
+                        self.id(),
+                        frame_compiler::PodFallbackReason::Other,
+                    );
+                }
+            }
             self.deferred().at_close.run(true);
         }
         // After everything else the list records.
@@ -32328,7 +32532,6 @@ impl HostList {
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         self._alive.used();
-        self.taint_pending_discards_if_any();
         if spare {
             debug_assert!(self.released());
             debug_assert!(!self.dirty.load(Ordering::Relaxed));
@@ -33056,7 +33259,8 @@ impl HostList {
     /// Notes that this list recorded a ray-tracing structure/positions write so
     /// cross-queue submissions carrying RT reads or writes are ordered against it.
     pub(crate) fn note_rt_write(&self) {
-        self.taint_pending_discards_if_any();
+        self.materialize_pod_prefix(frame_compiler::PodFallbackReason::Other);
+        self.taint_non_rt_pending_discards_if_active();
         self.rt_write.store(true, Ordering::Relaxed);
         self.dirty.store(true, Ordering::Relaxed);
         self.loom.mark_rt_producers_dirty();
@@ -33832,9 +34036,34 @@ impl HostList {
         if from == to {
             return;
         }
-        let tr = [(&copy.texture, D3D12_RESOURCE_STATES(from as i32), D3D12_RESOURCE_STATES(to as i32))];
+        let from_s = D3D12_RESOURCE_STATES(from as i32);
+        let to_s = D3D12_RESOURCE_STATES(to as i32);
+        let pod_only = cmd_sink::pod_only_active(self.id());
+        let pod_ok = if frame_compiler::enabled()
+            && !self.has_unrecorded_barriers()
+            && !frame_compiler::is_list_fallback_fast(self.id())
+        {
+            // SAFETY: valid open command list.
+            let list_type = unsafe { self.list7.GetType() };
+            let tex = crate::barriers::state_transition_texture(&copy.texture, from_s, to_s, list_type);
+            frame_compiler::pod_record_host_barriers(
+                self.id(),
+                self.pod_queue_id(),
+                &[],
+                &[],
+                std::slice::from_ref(&tex),
+            )
+        } else {
+            false
+        };
+        if pod_only && !pod_ok {
+            self.materialize_pod_prefix(frame_compiler::PodFallbackReason::TexBarrier);
+        }
         self.mark_gpu_barrier_work();
-        crate::barriers::record_state_transitions7(&self.list7, &tr);
+        if !(pod_only && pod_ok) {
+            let tr = [(&copy.texture, from_s, to_s)];
+            crate::barriers::record_state_transitions7(&self.list7, &tr);
+        }
     }
 
     /// Before the close: every texture of the layer's own the list has out
@@ -33864,8 +34093,36 @@ impl HostList {
             })
             .collect();
         if !transitions.is_empty() {
-            self.mark_gpu_work();
-            crate::barriers::record_state_transitions7(&self.list7, &transitions);
+            let pod_only = cmd_sink::pod_only_active(self.id());
+            let pod_ok = if frame_compiler::enabled()
+                && !self.has_unrecorded_barriers()
+                && !frame_compiler::is_list_fallback_fast(self.id())
+            {
+                // SAFETY: valid open command list.
+                let list_type = unsafe { self.list7.GetType() };
+                let pod_texs: Vec<crate::barriers::Texture> = transitions
+                    .iter()
+                    .map(|&(res, from, to)| {
+                        crate::barriers::state_transition_texture(res, from, to, list_type)
+                    })
+                    .collect();
+                frame_compiler::pod_record_host_barriers(
+                    self.id(),
+                    self.pod_queue_id(),
+                    &[],
+                    &[],
+                    &pod_texs,
+                )
+            } else {
+                false
+            };
+            if pod_only && !pod_ok {
+                self.materialize_pod_prefix(frame_compiler::PodFallbackReason::TexBarrier);
+            }
+            self.mark_gpu_barrier_work();
+            if !(pod_only && pod_ok) {
+                crate::barriers::record_state_transitions7(&self.list7, &transitions);
+            }
         }
     }
 
@@ -33939,7 +34196,7 @@ impl HostList {
         } else {
             sub
         };
-        let copied = record_twin_copy(&self.list, &self.list7, depth, twin, sub, colour);
+        let copied = record_twin_copy(self, depth, twin, sub, colour);
         self.own_use(&twin.colour, UNORDERED_ACCESS);
         if copied && sync.is_some() {
             self.cold_lock().synced_twin = sync;
@@ -33960,41 +34217,81 @@ impl HostList {
         }
         // SAFETY: valid open command list.
         let list_type = unsafe { self.list7.GetType() };
-        let sync_after = D3D12_BARRIER_SYNC(crate::barriers::queue_safe_sync(
+        let sync_after_u32 = crate::barriers::queue_safe_sync(
             crate::barriers::SYNC_ALL_SHADING | crate::barriers::SYNC_CLEAR_UAV,
             list_type,
-        ) as i32);
-        let mut barriers = Vec::with_capacity(twins.len());
+        );
+        let sync_after = D3D12_BARRIER_SYNC(sync_after_u32 as i32);
+        let pod_on = frame_compiler::enabled()
+            && !self.has_unrecorded_barriers()
+            && !frame_compiler::is_list_fallback_fast(self.id());
+        let pod_only = pod_on && cmd_sink::pod_only_active(self.id());
+        let mut pod_texs = if pod_on { Vec::with_capacity(twins.len()) } else { Vec::new() };
         for twin in twins {
             self.holds_twin(twin);
-            barriers.push(D3D12_TEXTURE_BARRIER {
-                SyncBefore: D3D12_BARRIER_SYNC_ALL,
-                SyncAfter: sync_after,
-                AccessBefore: D3D12_BARRIER_ACCESS_NO_ACCESS,
-                AccessAfter: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
-                LayoutBefore: D3D12_BARRIER_LAYOUT_UNDEFINED,
-                LayoutAfter: D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
-                // SAFETY: borrowed pointer; `self.holds_twin` keeps it live until list reset.
-                pResource: unsafe { std::mem::transmute_copy(&twin.colour.texture) },
-                Subresources: D3D12_BARRIER_SUBRESOURCE_RANGE {
-                    IndexOrFirstMipLevel: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                    NumMipLevels: 0,
-                    FirstArraySlice: 0,
-                    NumArraySlices: 0,
-                    FirstPlane: 0,
-                    NumPlanes: 0,
-                },
-                Flags: D3D12_TEXTURE_BARRIER_FLAG_NONE,
-            });
+            if pod_on {
+                pod_texs.push(crate::barriers::graph::make_tex_barrier(
+                    [D3D12_BARRIER_SYNC_ALL.0 as u32, sync_after_u32],
+                    [
+                        D3D12_BARRIER_ACCESS_NO_ACCESS.0 as u32,
+                        D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 as u32,
+                    ],
+                    [
+                        D3D12_BARRIER_LAYOUT_UNDEFINED.0 as u32,
+                        D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS.0 as u32,
+                    ],
+                    twin.colour.texture.as_raw(),
+                    crate::barriers::WHOLE,
+                    0,
+                ));
+            }
         }
-        self.mark_gpu_work();
-        let group = D3D12_BARRIER_GROUP {
-            Type: D3D12_BARRIER_TYPE_TEXTURE,
-            NumBarriers: barriers.len() as u32,
-            Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: barriers.as_ptr() },
+        let pod_ok = if pod_on {
+            frame_compiler::pod_record_host_barriers(
+                self.id(),
+                self.pod_queue_id(),
+                &[],
+                &[],
+                &pod_texs,
+            )
+        } else {
+            false
         };
-        // SAFETY: open command list and live placed resources held by `self.twins`.
-        unsafe { self.list7.Barrier(&[group]) };
+        if pod_only && !pod_ok {
+            self.materialize_pod_prefix(frame_compiler::PodFallbackReason::TexBarrier);
+        }
+        self.mark_gpu_barrier_work();
+        if !(pod_only && pod_ok) {
+            let mut barriers = Vec::with_capacity(twins.len());
+            for twin in twins {
+                barriers.push(D3D12_TEXTURE_BARRIER {
+                    SyncBefore: D3D12_BARRIER_SYNC_ALL,
+                    SyncAfter: sync_after,
+                    AccessBefore: D3D12_BARRIER_ACCESS_NO_ACCESS,
+                    AccessAfter: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                    LayoutBefore: D3D12_BARRIER_LAYOUT_UNDEFINED,
+                    LayoutAfter: D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
+                    // SAFETY: borrowed pointer; `self.holds_twin` keeps it live until list reset.
+                    pResource: unsafe { std::mem::transmute_copy(&twin.colour.texture) },
+                    Subresources: D3D12_BARRIER_SUBRESOURCE_RANGE {
+                        IndexOrFirstMipLevel: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                        NumMipLevels: 0,
+                        FirstArraySlice: 0,
+                        NumArraySlices: 0,
+                        FirstPlane: 0,
+                        NumPlanes: 0,
+                    },
+                    Flags: D3D12_TEXTURE_BARRIER_FLAG_NONE,
+                });
+            }
+            let group = D3D12_BARRIER_GROUP {
+                Type: D3D12_BARRIER_TYPE_TEXTURE,
+                NumBarriers: barriers.len() as u32,
+                Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: barriers.as_ptr() },
+            };
+            // SAFETY: open command list and live placed resources held by `self.twins`.
+            unsafe { self.list7.Barrier(&[group]) };
+        }
     }
 
     /// V2 Loop 2A (`LARP_SCOPED_TWIN_BARRIER`): emits resource-scoped Enhanced
@@ -34007,47 +34304,93 @@ impl HostList {
         }
         // SAFETY: valid open command list.
         let list_type = unsafe { self.list7.GetType() };
-        let sync = D3D12_BARRIER_SYNC(crate::barriers::queue_safe_sync(
+        let sync_u32 = crate::barriers::queue_safe_sync(
             crate::barriers::SYNC_ALL_SHADING | crate::barriers::SYNC_CLEAR_UAV,
             list_type,
-        ) as i32);
-        let mut barriers = Vec::with_capacity(twins.len() * 2);
-        let push_tex = |out: &mut Vec<D3D12_TEXTURE_BARRIER>, res: &ID3D12Resource| {
-            out.push(D3D12_TEXTURE_BARRIER {
-                SyncBefore: sync,
-                SyncAfter: sync,
-                AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
-                AccessAfter: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
-                LayoutBefore: D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
-                LayoutAfter: D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
-                // SAFETY: borrowed pointer; `self.holds_twin` keeps it live until list reset.
-                pResource: unsafe { std::mem::transmute_copy(res) },
-                Subresources: D3D12_BARRIER_SUBRESOURCE_RANGE {
-                    IndexOrFirstMipLevel: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                    NumMipLevels: 0,
-                    FirstArraySlice: 0,
-                    NumArraySlices: 0,
-                    FirstPlane: 0,
-                    NumPlanes: 0,
-                },
-                Flags: D3D12_TEXTURE_BARRIER_FLAG_NONE,
-            });
+        );
+        let sync = D3D12_BARRIER_SYNC(sync_u32 as i32);
+        let pod_on = frame_compiler::enabled()
+            && !self.has_unrecorded_barriers()
+            && !frame_compiler::is_list_fallback_fast(self.id());
+        let pod_only = pod_on && cmd_sink::pod_only_active(self.id());
+        let mut pod_texs = if pod_on { Vec::with_capacity(twins.len() * 2) } else { Vec::new() };
+        let push_pod = |out: &mut Vec<crate::barriers::Texture>, res: &ID3D12Resource| {
+            out.push(crate::barriers::graph::make_tex_barrier(
+                [sync_u32, sync_u32],
+                [
+                    D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 as u32,
+                    D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 as u32,
+                ],
+                [
+                    D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS.0 as u32,
+                    D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS.0 as u32,
+                ],
+                res.as_raw(),
+                crate::barriers::WHOLE,
+                0,
+            ));
         };
         for twin in twins {
             self.holds_twin(twin);
-            push_tex(&mut barriers, &twin.colour.texture);
-            if let Some(plane) = twin.plane() {
-                push_tex(&mut barriers, &plane.texture);
+            if pod_on {
+                push_pod(&mut pod_texs, &twin.colour.texture);
+                if let Some(plane) = twin.plane() {
+                    push_pod(&mut pod_texs, &plane.texture);
+                }
             }
         }
-        self.mark_gpu_barrier_work();
-        let group = D3D12_BARRIER_GROUP {
-            Type: D3D12_BARRIER_TYPE_TEXTURE,
-            NumBarriers: barriers.len() as u32,
-            Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: barriers.as_ptr() },
+        let pod_ok = if pod_on {
+            frame_compiler::pod_record_host_barriers(
+                self.id(),
+                self.pod_queue_id(),
+                &[],
+                &[],
+                &pod_texs,
+            )
+        } else {
+            false
         };
-        // SAFETY: open command list and live resources in `UNORDERED_ACCESS` held by `self.twins`.
-        unsafe { self.list7.Barrier(&[group]) };
+        if pod_only && !pod_ok {
+            self.materialize_pod_prefix(frame_compiler::PodFallbackReason::TexBarrier);
+        }
+        self.mark_gpu_barrier_work();
+        if !(pod_only && pod_ok) {
+            let mut barriers = Vec::with_capacity(twins.len() * 2);
+            let push_tex = |out: &mut Vec<D3D12_TEXTURE_BARRIER>, res: &ID3D12Resource| {
+                out.push(D3D12_TEXTURE_BARRIER {
+                    SyncBefore: sync,
+                    SyncAfter: sync,
+                    AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                    AccessAfter: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                    LayoutBefore: D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
+                    LayoutAfter: D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
+                    // SAFETY: borrowed pointer; `self.holds_twin` keeps it live until list reset.
+                    pResource: unsafe { std::mem::transmute_copy(res) },
+                    Subresources: D3D12_BARRIER_SUBRESOURCE_RANGE {
+                        IndexOrFirstMipLevel: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                        NumMipLevels: 0,
+                        FirstArraySlice: 0,
+                        NumArraySlices: 0,
+                        FirstPlane: 0,
+                        NumPlanes: 0,
+                    },
+                    Flags: D3D12_TEXTURE_BARRIER_FLAG_NONE,
+                });
+            };
+            for twin in twins {
+                push_tex(&mut barriers, &twin.colour.texture);
+                if let Some(plane) = twin.plane() {
+                    push_tex(&mut barriers, &plane.texture);
+                }
+            }
+            let group = D3D12_BARRIER_GROUP {
+                Type: D3D12_BARRIER_TYPE_TEXTURE,
+                NumBarriers: barriers.len() as u32,
+                Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: barriers.as_ptr() },
+            };
+            // SAFETY: open command list and live resources in `UNORDERED_ACCESS` held by `self.twins`.
+            unsafe { self.list7.Barrier(&[group]) };
+        }
     }
 
     /// `W9C+-1` (`LARP_TWIN_KEEP`): invalidates kept twin state when `copy`
@@ -34217,6 +34560,19 @@ impl HostList {
         let prepared = prepare_plane_pass(self, &depth.texture, &plane.texture, sub);
         if prepared.is_none() {
             return false;
+        }
+        // `record_plane_pass` mutates descriptor heaps/SRV/DSV slots directly via
+        // native COM calls; materialize any prior `PodOnly` prefix ONCE first, or
+        // mark fallback in dual-COM mode so replay never drops the plane pass.
+        if frame_compiler::enabled() && !frame_compiler::is_list_fallback_fast(self.id()) {
+            if cmd_sink::pod_only_active(self.id()) {
+                self.materialize_pod_prefix(frame_compiler::PodFallbackReason::TexBarrier);
+            } else {
+                frame_compiler::mark_pod_fallback_reason(
+                    self.id(),
+                    frame_compiler::PodFallbackReason::TexBarrier,
+                );
+            }
         }
         let mut recorded_pass: Option<bool> = None;
         let mut skipped_exit = false;
@@ -34676,26 +35032,47 @@ impl HostList {
         (self.cold_dirty.load(Ordering::Relaxed) & COLD_PENDING_DISCARDS) != 0
     }
 
-    pub(crate) fn with_pending_discards<R>(
-        &self,
-        f: impl FnOnce(&mut Vec<crate::barriers::graph::PendingDiscard>) -> R,
-    ) -> R {
+    pub(crate) fn push_discard_event(&self, ev: crate::barriers::graph::DiscardEvent) {
+        use crate::barriers::graph::DiscardEvent;
         let mut deferred = self.deferred();
-        let out = f(&mut deferred.pending_discards);
-        if deferred.pending_discards.is_empty() {
-            if self.has_pending_discards() {
-                self.cold_dirty.fetch_and(!COLD_PENDING_DISCARDS, Ordering::Relaxed);
-            }
-        } else {
-            self.mark_cold(COLD_PENDING_DISCARDS);
+        let events = &mut deferred.pending_discards;
+        let redundant = match (events.last(), ev) {
+            (Some(DiscardEvent::TaintAll), DiscardEvent::TaintAll | DiscardEvent::TaintNonRt) => true,
+            (Some(DiscardEvent::TaintNonRt), DiscardEvent::TaintNonRt) => true,
+            (
+                Some(DiscardEvent::TaintResource { resource: prev, .. }),
+                DiscardEvent::TaintResource { resource: cur, .. },
+            ) if *prev == cur => true,
+            _ => false,
+        };
+        if !redundant {
+            events.push(ev);
         }
-        out
+        self.mark_cold(COLD_PENDING_DISCARDS);
+    }
+
+    pub(crate) fn take_discard_events(&self, out: &mut Vec<crate::barriers::graph::DiscardEvent>) {
+        let mut deferred = self.deferred();
+        if !deferred.pending_discards.is_empty() {
+            out.append(&mut deferred.pending_discards);
+        }
+        if self.has_pending_discards() {
+            self.cold_dirty.fetch_and(!COLD_PENDING_DISCARDS, Ordering::Relaxed);
+        }
+    }
+
+    #[allow(dead_code)]
+    #[inline(always)]
+    pub(crate) fn taint_pending_discards_if_any(&self) {
+        if crate::barriers::discard_zero::dag_overwrite_elide_enabled() {
+            crate::barriers::graph::taint_pending_discards_on(self);
+        }
     }
 
     #[inline(always)]
-    pub(crate) fn taint_pending_discards_if_any(&self) {
-        if self.has_pending_discards() {
-            crate::barriers::graph::taint_pending_discards_on(self);
+    pub(crate) fn taint_non_rt_pending_discards_if_active(&self) {
+        if crate::barriers::discard_zero::dag_overwrite_elide_enabled() {
+            crate::barriers::graph::taint_non_rt_pending_discards_on(self);
         }
     }
 
@@ -34707,7 +35084,7 @@ impl HostList {
 
     #[inline(always)]
     pub(crate) fn mark_gpu_work(&self) {
-        self.taint_pending_discards_if_any();
+        self.taint_non_rt_pending_discards_if_active();
         self.clear_last_global_barrier();
         self.note_gpu_commands(|| false);
     }
@@ -34716,7 +35093,7 @@ impl HostList {
     /// once instead of 3x per dispatch.
     #[inline(always)]
     pub(crate) fn note_compute_work(&self) {
-        self.taint_pending_discards_if_any();
+        self.taint_non_rt_pending_discards_if_active();
         self.clear_last_global_barrier();
         if self.gpu_work.load(Ordering::Relaxed) != GPU_COMMANDS {
             self.gpu_work.store(GPU_COMMANDS, Ordering::Relaxed);
@@ -34734,7 +35111,7 @@ impl HostList {
     /// once instead of 3x per draw / indirect draw.
     #[inline(always)]
     pub(crate) fn note_draw_work(&self, writes_uav: bool) {
-        self.taint_pending_discards_if_any();
+        self.taint_non_rt_pending_discards_if_active();
         self.clear_last_global_barrier();
         if self.gpu_work.load(Ordering::Relaxed) != GPU_COMMANDS {
             self.gpu_work.store(GPU_COMMANDS, Ordering::Relaxed);
@@ -34905,10 +35282,7 @@ impl HostList {
         };
         if !frame_compiler::pod_record_host_barriers(self.id(), q, globals, buffers, textures) {
             self.has_unrecorded_barriers.store(true, Ordering::Relaxed);
-            frame_compiler::mark_pod_fallback_reason(
-                self.id(),
-                frame_compiler::PodFallbackReason::TexBarrier,
-            );
+            self.materialize_pod_prefix(frame_compiler::PodFallbackReason::TexBarrier);
         }
     }
 
@@ -34920,7 +35294,15 @@ impl HostList {
     /// Transitions a `PodOnly` list into fallback mode and replays its recorded
     /// POD prefix onto `self.list7` ONCE before executing an unsupported native
     /// COM op (`cmd_sink::materialize_prefix_for_fallback`).
-    #[inline]
+    #[inline(always)]
+    fn pod_queue_id(&self) -> u32 {
+        if self.alloc_kind() == crate::allocators::COMPUTE {
+            crate::queues::COMPUTE as u32
+        } else {
+            crate::queues::GRAPHICS as u32
+        }
+    }
+
     pub(crate) fn materialize_pod_prefix(
         &self,
         reason: frame_compiler::PodFallbackReason,
@@ -34928,12 +35310,7 @@ impl HostList {
         if !frame_compiler::enabled() {
             return false;
         }
-        let q = if self.alloc_kind() == crate::allocators::COMPUTE {
-            crate::queues::COMPUTE as u32
-        } else {
-            crate::queues::GRAPHICS as u32
-        };
-        cmd_sink::materialize_prefix_for_fallback(self.id(), q, &self.list7, reason)
+        cmd_sink::materialize_prefix_for_fallback(self.id(), self.pod_queue_id(), &self.list7, reason)
     }
 
     /// Bumps the list's indirect-argument invalidation epoch when a GPU
@@ -35477,9 +35854,32 @@ impl HostList {
         // SAFETY: an open list; source, destination, and zero buffers are live and bounds-checked.
         unsafe {
             crate::barriers::card_copy_before(self, Some(&shadow.buffer), &buffer, was_readable);
-            self.list.CopyBufferRegion(&buffer, at, &shadow.buffer, offset, len);
+            let skip_com = cmd_sink::pod_only_active(self.id());
+            frame_compiler::pod_record_copy_buffer_region(
+                self.id(),
+                self.pod_queue_id(),
+                &buffer,
+                at,
+                &shadow.buffer,
+                offset,
+                len,
+            );
+            if !skip_com {
+                self.list.CopyBufferRegion(&buffer, at, &shadow.buffer, offset, len);
+            }
             if let Some(ref zb) = zero_buffer {
-                self.list.CopyBufferRegion(&buffer, at + len, zb, 0, zeros);
+                frame_compiler::pod_record_copy_buffer_region(
+                    self.id(),
+                    self.pod_queue_id(),
+                    &buffer,
+                    at + len,
+                    zb,
+                    0,
+                    zeros,
+                );
+                if !skip_com {
+                    self.list.CopyBufferRegion(&buffer, at + len, zb, 0, zeros);
+                }
             }
             crate::barriers::card_copy_after(self, Some(&shadow.buffer), &buffer);
             self.has_card_constants.store(true, Ordering::Relaxed);
@@ -35549,7 +35949,18 @@ impl HostList {
         self.mark_gpu_work();
         unsafe {
             crate::barriers::card_copy_before(self, Some(&shadow.buffer), &buffer, was_readable);
-            self.list.CopyBufferRegion(&buffer, at, &shadow.buffer, offset, len);
+            frame_compiler::pod_record_copy_buffer_region(
+                self.id(),
+                self.pod_queue_id(),
+                &buffer,
+                at,
+                &shadow.buffer,
+                offset,
+                len,
+            );
+            if !cmd_sink::pod_only_active(self.id()) {
+                self.list.CopyBufferRegion(&buffer, at, &shadow.buffer, offset, len);
+            }
             crate::barriers::card_copy_after(self, Some(&shadow.buffer), &buffer);
             self.has_card_constants.store(true, Ordering::Relaxed);
             {
@@ -35616,7 +36027,18 @@ impl HostList {
         // SAFETY: open list; live source and destination buffers with valid ranges.
         unsafe {
             crate::barriers::card_copy_before(self, None, &buffer, was_readable);
-            self.list.CopyBufferRegion(&buffer, at, source, offset, len);
+            frame_compiler::pod_record_copy_buffer_region(
+                self.id(),
+                self.pod_queue_id(),
+                &buffer,
+                at,
+                source,
+                offset,
+                len,
+            );
+            if !cmd_sink::pod_only_active(self.id()) {
+                self.list.CopyBufferRegion(&buffer, at, source, offset, len);
+            }
             crate::barriers::card_copy_after(self, None, &buffer);
             self.has_card_constants.store(true, Ordering::Relaxed);
             self.mark_cold(COLD_CARD_CONSTANTS);
@@ -35644,7 +36066,18 @@ impl HostList {
         unsafe {
             std::ptr::copy_nonoverlapping(bytes.as_ptr(), data, bytes.len());
             crate::barriers::card_copy_before(self, None, buffer, true);
-            self.list.CopyBufferRegion(buffer, at + byte, &*upload, from, bytes.len() as u64);
+            frame_compiler::pod_record_copy_buffer_region(
+                self.id(),
+                self.pod_queue_id(),
+                buffer,
+                at + byte,
+                &*upload,
+                from,
+                bytes.len() as u64,
+            );
+            if !cmd_sink::pod_only_active(self.id()) {
+                self.list.CopyBufferRegion(buffer, at + byte, &*upload, from, bytes.len() as u64);
+            }
             crate::barriers::card_copy_after(self, None, buffer);
         }
         true
@@ -36023,6 +36456,9 @@ impl HostList {
     /// this submission of the list, landed once it has run (`read_backs`).
     pub(crate) fn defer_readback_backs(&self, backs: Vec<crate::copyback::readbacks::Back>) {
         if !backs.is_empty() {
+            if backs.iter().any(|b| b.is_promoted()) {
+                self.has_raw_backs.store(true, Ordering::Relaxed);
+            }
             self.deferred().readback_backs.extend(backs);
             self.has_readback_objs.store(true, Ordering::Relaxed);
         }
@@ -40123,6 +40559,7 @@ fn ensure_housekeeping_worker() {
                         crate::pipeline::pressure_pass();
                         crate::rt::second();
                         crate::placedrt::second();
+                        crate::shadow::mem6_periodic_log();
                         bgthreads::second();
                     }
                     if let Some(frames) = debug_frames {
@@ -44816,6 +45253,7 @@ pub(crate) unsafe fn scoped_uav_barriers<'a>(
         let sync = D3D12_BARRIER_SYNC(crate::barriers::queue_safe_sync(sync_raw, list_type) as i32);
         let barriers: Vec<D3D12_BUFFER_BARRIER> = deduped
             .into_iter()
+            .filter(|res| !crate::heapfeed::is_l0_buffer_raw(res.as_raw() as usize))
             .map(|res| D3D12_BUFFER_BARRIER {
                 SyncBefore: sync,
                 SyncAfter: sync,
@@ -44828,6 +45266,9 @@ pub(crate) unsafe fn scoped_uav_barriers<'a>(
                 Size: u64::MAX,
             })
             .collect();
+        if barriers.is_empty() {
+            return;
+        }
         let group = D3D12_BARRIER_GROUP {
             Type: D3D12_BARRIER_TYPE_BUFFER,
             NumBarriers: barriers.len() as u32,
@@ -45892,7 +46333,20 @@ impl Host {
         let mut va_lookups: Vec<(usize, usize, bool)> = Vec::new();
         let mut shadow_spans: FastMap<usize, crate::barriers::discard_zero::Span> =
             FastMap::default();
+        let mut pod_specs: Option<Vec<crate::barriers::graph::PodStreamPassSpec>> = None;
+        let fc_on = frame_compiler::enabled();
+        let mut any_pod_spec = false;
+        let mut raw_pod_specs: Vec<Option<crate::barriers::graph::PodStreamPassSpec>> = if fc_on {
+            Vec::with_capacity(runs.len())
+        } else {
+            Vec::new()
+        };
         for (idx, r) in runs.iter().enumerate() {
+            if fc_on {
+                let sp = frame_compiler::inspect_list_pod_spec(r.id());
+                any_pod_spec |= sp.is_some();
+                raw_pod_specs.push(sp);
+            }
             let mut sync_after = 0u32;
             let mut has_discard = false;
             let mut textures = Vec::new();
@@ -46029,9 +46483,46 @@ impl Host {
                 buffers,
             });
         }
+        if any_pod_spec {
+            let mut built = Vec::with_capacity(runs.len());
+            for (idx, opt_spec) in raw_pod_specs.into_iter().enumerate() {
+                if let Some(spec) = opt_spec {
+                    built.push(spec);
+                } else {
+                    let s = &snaps[idx];
+                    let textures = s
+                        .textures
+                        .iter()
+                        .map(|&(raw, sub, readonly, discard)| {
+                            crate::barriers::graph::PodStreamTextureAccess {
+                                raw,
+                                sub,
+                                readonly,
+                                discard,
+                            }
+                        })
+                        .collect();
+                    built.push(crate::barriers::graph::PodStreamPassSpec {
+                        has_draw: !s.is_compute_list && s.has_gpu_work,
+                        has_dispatch: s.is_compute_list && s.has_gpu_work,
+                        dispatch_count: u32::from(s.is_compute_list && s.has_gpu_work),
+                        has_discard: s.has_discard,
+                        is_compute_only: s.is_compute_list && s.has_gpu_work && !s.has_discard,
+                        textures,
+                        buffers: s.buffers.clone(),
+                        ..Default::default()
+                    });
+                }
+            }
+            pod_specs = Some(built);
+        }
         let dag = with_cross_list_span_lookup(frame, |base_span_of| {
             if shadow_spans.is_empty() {
-                build_dag_from_run_snapshots(&snaps, base_span_of)
+                if let Some(specs) = pod_specs.as_deref() {
+                    crate::barriers::graph::build_dag_from_pod_streams(specs, base_span_of)
+                } else {
+                    build_dag_from_run_snapshots(&snaps, base_span_of)
+                }
             } else {
                 let span_of = |raw: *mut core::ffi::c_void| {
                     if let Some(&sp) = shadow_spans.get(&(raw as usize)) {
@@ -46039,7 +46530,11 @@ impl Host {
                     }
                     base_span_of(raw)
                 };
-                build_dag_from_run_snapshots(&snaps, &span_of)
+                if let Some(specs) = pod_specs.as_deref() {
+                    crate::barriers::graph::build_dag_from_pod_streams(specs, &span_of)
+                } else {
+                    build_dag_from_run_snapshots(&snaps, &span_of)
+                }
             }
         });
         plan_submission_async_overlap(ctx, &dag, &run_meta, 2)
@@ -46414,7 +46909,9 @@ fn coalesce_adjacent_preludes<T, L, R, J>(
     }
     if let Some(slots) = run_to_slot {
         for slot in slots.iter_mut().flatten() {
-            *slot = shift_boundary(*slot);
+            if *slot != pod_replay::SLOT_FOLDED {
+                *slot = shift_boundary(*slot);
+            }
         }
     }
     removed.len()

@@ -382,6 +382,7 @@ pub(super) fn record(
     let heap = acquire_heap(device)?;
     crate::barriers::loom_work(list);
     list.mark_gpu_work();
+    list.materialize_pod_prefix(crate::host::frame_compiler::PodFallbackReason::Other);
     crate::cardzones::own(list, "layer: DLSS mask combine");
     // SAFETY: `list` is open; `reactive` and `transparency` are already in `NON_PIXEL_SHADER_RESOURCE`.
     let ok = unsafe {

@@ -744,9 +744,17 @@ fn maybe_log_stage0_stats() {
     let large_zlib_non_direct_reqs = LARGE_ZLIB_NON_DIRECT_REQS.load(Ordering::Relaxed);
     let [shield_raises, shield_fallbacks, shield_contended_drops, shield_small_skipped] =
         shield::stats();
+    let stream_prewarm_chunks = STREAM_PREWARM_CHUNKS.load(Ordering::Relaxed);
+    let stream_prewarm_hashes = STREAM_PREWARM_HASHES.load(Ordering::Relaxed);
+    let stream_prewarm_queued = STREAM_PREWARM_QUEUED.load(Ordering::Relaxed);
+    let bcpack_nested_inline = BCPACK_NESTED_INLINE.load(Ordering::Relaxed);
+    let bcpack_saturated_inline = BCPACK_SATURATED_INLINE.load(Ordering::Relaxed);
     if large_reqs == 0
         && pool_batches == 0
         && unified_batches == 0
+        && bcpack_nested_inline == 0
+        && bcpack_saturated_inline == 0
+        && stream_prewarm_chunks == 0
         && uninit_allocs == 0
         && shared_pool_hits == 0
         && shared_pool_returns == 0
@@ -818,9 +826,14 @@ fn maybe_log_stage0_stats() {
         zlib_rs_fallbacks,
         bcpack_unified_batches = unified_batches,
         bcpack_unified_jobs = BCPACK_UNIFIED_JOBS.load(Ordering::Relaxed),
+        bcpack_nested_inline,
+        bcpack_saturated_inline,
         bcpack_pool_batches = pool_batches,
         bcpack_pool_jobs = PAR_BCPACK_POOL_JOBS.load(Ordering::Relaxed),
         bcpack_par_fallbacks = PAR_BCPACK_FALLBACKS.load(Ordering::Relaxed),
+        stream_prewarm_chunks,
+        stream_prewarm_hashes,
+        stream_prewarm_queued,
         barrier_prio = barrier_prio_enabled(),
         class3_fifo_picks,
         barrier_overrides = notice::barrier_override_count(),
@@ -3078,7 +3091,147 @@ pub fn global_pool_threads_avoided() -> u64 {
 /// Stage 0 counters for `LARP_UNIFIED_WORK_POOL=1` (`V7-E6a`).
 static BCPACK_UNIFIED_JOBS: AtomicU64 = AtomicU64::new(0);
 static BCPACK_PARALLEL_BATCHES: AtomicU64 = AtomicU64::new(0);
+static BCPACK_NESTED_INLINE: AtomicU64 = AtomicU64::new(0);
+static BCPACK_SATURATED_INLINE: AtomicU64 = AtomicU64::new(0);
+static ACTIVE_UNIFIED_BCPACK_HELPERS: AtomicUsize = AtomicUsize::new(0);
 static DETILE_SLICES: AtomicU64 = AtomicU64::new(0);
+
+/// Stage 0 counters and callback override for FN2-GFX.4 stream-ahead PSO prewarm.
+static STREAM_PREWARM_CHUNKS: AtomicU64 = AtomicU64::new(0);
+static STREAM_PREWARM_HASHES: AtomicU64 = AtomicU64::new(0);
+static STREAM_PREWARM_QUEUED: AtomicU64 = AtomicU64::new(0);
+static PREWARM_CALLBACK: OnceLock<fn(&[u64]) -> usize> = OnceLock::new();
+
+const MIN_PREWARM_SCAN_BYTES: usize = 64;
+const MAX_PREWARM_SCAN_BYTES: usize = 16 * 1024 * 1024;
+const MAX_PREWARM_COPY_BYTES: usize = 2 * 1024 * 1024;
+const PREWARM_HINT_BYTES: usize = 1024;
+const MAX_PREWARM_HASHES_PER_CHUNK: usize = 64;
+const PREWARM_QUEUE_CAP: usize = 16;
+
+/// Registers an optional override callback for stream-ahead PSO prewarming.
+/// When unset, `dstorage` dispatches directly to
+/// `larp_gpu::pipeline::prewarm_for_hashes` (default ON).
+pub fn set_prewarm_callback(cb: fn(&[u64]) -> usize) {
+    let _ = PREWARM_CALLBACK.set(cb);
+}
+
+fn stream_prewarm_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("LARP_STREAM_PREWARM").ok().as_deref().map(str::trim),
+            Some("0" | "off" | "OFF" | "false" | "FALSE" | "no" | "NO")
+        )
+    })
+}
+
+fn has_shader_signature_hint(head: &[u8]) -> bool {
+    if head.len() < 4 {
+        return false;
+    }
+    if matches!(&head[..4], b"DXBC" | b"RSC7" | b"RSC8")
+        || head.starts_with(b"VICPSHD1")
+    {
+        return true;
+    }
+    head.windows(4).any(|w| w == b"DXBC")
+}
+
+/// Scans a bounded chunk slice for valid `DXBC` shader containers and computes
+/// their 64-bit `created-shaders.bin` short hashes (first 8 bytes BE of BLAKE3).
+fn scan_chunk_for_shader_hashes(bytes: &[u8], out: &mut Vec<u64>) {
+    out.clear();
+    let limit = bytes.len().min(MAX_PREWARM_COPY_BYTES);
+    let mut pos = 0usize;
+    while pos + 32 <= limit && out.len() < MAX_PREWARM_HASHES_PER_CHUNK {
+        if &bytes[pos..pos + 4] == b"DXBC" {
+            let total_size = u32::from_le_bytes([
+                bytes[pos + 24],
+                bytes[pos + 25],
+                bytes[pos + 26],
+                bytes[pos + 27],
+            ]) as usize;
+            if total_size >= 32
+                && let Some(end) = pos.checked_add(total_size)
+                && end <= limit
+            {
+                let digest = blake3::hash(&bytes[pos..end]);
+                let short = u64::from_be_bytes(digest.as_bytes()[..8].try_into().unwrap());
+                out.push(short);
+                pos = end;
+                continue;
+            }
+        }
+        pos += 1;
+    }
+    out.sort_unstable();
+    out.dedup();
+}
+
+fn dispatch_prewarm_scan(bytes: &[u8], callback: impl FnOnce(&[u64]) -> usize) -> usize {
+    let mut hashes = Vec::new();
+    scan_chunk_for_shader_hashes(bytes, &mut hashes);
+    if hashes.is_empty() {
+        return 0;
+    }
+    STREAM_PREWARM_CHUNKS.fetch_add(1, Ordering::Relaxed);
+    STREAM_PREWARM_HASHES.fetch_add(hashes.len() as u64, Ordering::Relaxed);
+    let queued = callback(&hashes);
+    if queued > 0 {
+        STREAM_PREWARM_QUEUED.fetch_add(queued as u64, Ordering::Relaxed);
+    }
+    queued
+}
+
+fn enqueue_stream_prewarm_bytes(chunk: Vec<u8>) {
+    static TX: OnceLock<Option<std::sync::mpsc::SyncSender<Vec<u8>>>> = OnceLock::new();
+    let Some(tx) = TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(PREWARM_QUEUE_CAP);
+        let spawned = std::thread::Builder::new()
+            .name("dstorage-prewarm".into())
+            .spawn(move || {
+                while let Ok(buf) = rx.recv() {
+                    let cb = PREWARM_CALLBACK
+                        .get()
+                        .copied()
+                        .unwrap_or(larp_gpu::pipeline::prewarm_for_hashes);
+                    let _ = dispatch_prewarm_scan(&buf, cb);
+                }
+            });
+        spawned.ok().map(|_| tx)
+    }) else {
+        return;
+    };
+    let _ = tx.try_send(chunk);
+}
+
+fn maybe_enqueue_stream_prewarm(job: &Job) {
+    if !stream_prewarm_enabled() {
+        return;
+    }
+    let req = &job.request;
+    if (req.options & (PAGE_DESTINATION | BCPACK)) != 0
+        || req.destination.is_null()
+        || !matches!(job.into.as_ref(), Some(Destination::Title))
+    {
+        return;
+    }
+    let size = req.destination_size as usize;
+    if !(MIN_PREWARM_SCAN_BYTES..=MAX_PREWARM_SCAN_BYTES).contains(&size) {
+        return;
+    }
+    // SAFETY: called immediately after `execute_batch_slot` succeeds and BEFORE
+    // `lanes.finish_into` wakes the title status address, so `destination[..size]`
+    // holds our completed write without holding `scheduler.lock()`.
+    let bytes = unsafe { std::slice::from_raw_parts(req.destination.cast::<u8>(), size) };
+    let hint_len = size.min(PREWARM_HINT_BYTES);
+    if !has_shader_signature_hint(&bytes[..hint_len]) {
+        return;
+    }
+    let copy_len = size.min(MAX_PREWARM_COPY_BYTES);
+    enqueue_stream_prewarm_bytes(bytes[..copy_len].to_vec());
+}
 static INFLATE_BACKOFF_YIELDS: AtomicU64 = AtomicU64::new(0);
 static INFLATE_BACKOFF_SKIPPED: AtomicU64 = AtomicU64::new(0);
 static LAST_PENDING_READS: AtomicUsize = AtomicUsize::new(0);
@@ -3315,6 +3468,7 @@ fn drain_detile_slice<T>(
 }
 
 fn drain_detile_unified(scheduler: &'static Scheduler, pool: &'static DetilePool) {
+    let _bg_guard = BgPoolWorkerGuard::enter();
     let mut wakes: Vec<usize> = Vec::with_capacity(8);
     drain_detile_slice(
         &pool.queue,
@@ -4068,9 +4222,51 @@ fn is_parallel_bcpack_job(job: &Job, slot: Option<&BatchSlot>) -> bool {
 /// multiple BC6H/BC7 BCPack jobs concurrently on `global_pool::submit_bg` without
 /// spawning dedicated `larp bcpack` OS threads. Calling thread always helps drain
 /// remaining items so refusal or saturation of `submit_bg` can never deadlock.
+///
+/// `V7-E6a`: guards against nested BG-pool self-starvation on 8C/16T hosts by
+/// executing inline whenever already inside a BG/BCPack worker or when the
+/// shared helper slot budget (`active_helpers < max_helpers`) is saturated.
+fn try_reserve_helper_slot(active: &AtomicUsize, cap: usize) -> bool {
+    active
+        .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |cur| {
+            (cur < cap).then_some(cur + 1)
+        })
+        .is_ok()
+}
+
+struct HelperSlotGuard(&'static AtomicUsize);
+
+impl Drop for HelperSlotGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 fn run_parallel_bcpack_batch<T, R, S, F>(
     items: Vec<T>,
     max_helpers: usize,
+    submit_bg: S,
+    work: F,
+) -> Vec<Option<R>>
+where
+    T: Send + 'static,
+    R: Send + 'static,
+    S: FnMut(Box<dyn FnOnce() + Send + 'static>) -> bool,
+    F: Fn(T) -> R + Send + Sync + 'static,
+{
+    run_parallel_bcpack_batch_with_budget(
+        items,
+        max_helpers,
+        &ACTIVE_UNIFIED_BCPACK_HELPERS,
+        submit_bg,
+        work,
+    )
+}
+
+fn run_parallel_bcpack_batch_with_budget<T, R, S, F>(
+    items: Vec<T>,
+    max_helpers: usize,
+    active_helpers: &'static AtomicUsize,
     mut submit_bg: S,
     work: F,
 ) -> Vec<Option<R>>
@@ -4083,6 +4279,14 @@ where
     let n = items.len();
     if n <= 1 || max_helpers == 0 {
         return items.into_iter().map(|item| Some(work(item))).collect();
+    }
+    if IN_BCPACK_POOL_JOB.with(|c| c.get()) || IN_BG_POOL_WORKER.with(|c| c.get() > 0) {
+        BCPACK_NESTED_INLINE.fetch_add(1, Ordering::Relaxed);
+        PAR_BCPACK_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+        return items
+            .into_iter()
+            .map(|item| std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(item))).ok())
+            .collect();
     }
 
     struct Shared<T, R, F> {
@@ -4132,13 +4336,27 @@ where
     BCPACK_PARALLEL_BATCHES.fetch_add(1, Ordering::Relaxed);
     let helpers = (n - 1).min(max_helpers);
     for _ in 0..helpers {
+        if !try_reserve_helper_slot(active_helpers, max_helpers) {
+            BCPACK_SATURATED_INLINE.fetch_add(1, Ordering::Relaxed);
+            PAR_BCPACK_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+            break;
+        }
+        let slot = HelperSlotGuard(active_helpers);
         let s = Arc::clone(&shared);
-        if !submit_bg(Box::new(move || drain_shared(&s, true))) {
+        if !submit_bg(Box::new(move || {
+            let _slot = slot;
+            let _pool_guard = InBcpackPoolGuard::enter();
+            let _bg_guard = BgPoolWorkerGuard::enter();
+            drain_shared(&s, true);
+        })) {
             PAR_BCPACK_FALLBACKS.fetch_add(1, Ordering::Relaxed);
             break;
         }
     }
-    drain_shared(&shared, false);
+    {
+        let _self_guard = InBcpackPoolGuard::enter();
+        drain_shared(&shared, false);
+    }
     if shared.done.load(Ordering::Acquire) < n {
         let mut g = shared.wait_lock.lock().unwrap_or_else(|e| e.into_inner());
         while shared.done.load(Ordering::Acquire) < n {
@@ -4180,8 +4398,29 @@ fn bcpack_batch_mode(
 
 thread_local! {
     /// Marks threads currently executing a whole BCPack request inside `bcpack::Pool::run`
-    /// so `unpack_bcpack` passes `helpers = None` and can never recurse/deadlock on the pool.
+    /// or a unified BG helper so nested calls execute inline and never deadlock on the pool.
     static IN_BCPACK_POOL_JOB: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Nesting depth of unified BG pool worker callbacks on the current thread (`V7-E6a`).
+    static IN_BG_POOL_WORKER: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+struct BgPoolWorkerGuard(usize);
+
+impl BgPoolWorkerGuard {
+    fn enter() -> Self {
+        let prev = IN_BG_POOL_WORKER.with(|c| {
+            let old = c.get();
+            c.set(old + 1);
+            old
+        });
+        Self(prev)
+    }
+}
+
+impl Drop for BgPoolWorkerGuard {
+    fn drop(&mut self) {
+        IN_BG_POOL_WORKER.with(|c| c.set(self.0));
+    }
 }
 
 struct InBcpackPoolGuard(bool);
@@ -5171,6 +5410,9 @@ fn work(
                 let into = job.into.take().unwrap();
                 to_detile.push((job, into, result));
             } else {
+                if result.is_ok() {
+                    maybe_enqueue_stream_prewarm(&job);
+                }
                 if let Some(into) = job.into.take() {
                     larp_gpu::mips::landed(into, result.is_ok());
                 }
@@ -11309,5 +11551,114 @@ mod queue_tests {
         assert!(par_large_direct_eligible(true, 1, ZLIB, 1 << 20, 4 << 20, true));
         drop(entry);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn parallel_bcpack_batch_nested_and_saturated_execute_inline_without_deadlock() {
+        static TEST_ACTIVE: AtomicUsize = AtomicUsize::new(0);
+        let before_nested = BCPACK_NESTED_INLINE.load(Ordering::Relaxed);
+        let before_saturated = BCPACK_SATURATED_INLINE.load(Ordering::Relaxed);
+
+        // 1. Nested call inside a helper executes inline without calling submit_bg.
+        let handles = Arc::new(Mutex::new(Vec::new()));
+        let handles_ref = Arc::clone(&handles);
+        let nested_out = run_parallel_bcpack_batch_with_budget(
+            vec![1usize, 2, 3],
+            2,
+            &TEST_ACTIVE,
+            move |f| {
+                handles_ref.lock().unwrap().push(std::thread::spawn(f));
+                true
+            },
+            |v| {
+                let inner = run_parallel_bcpack_batch_with_budget(
+                    vec![v, v + 10],
+                    2,
+                    &TEST_ACTIVE,
+                    |_| panic!("nested BG batch must run inline, never resubmit"),
+                    |x| x * 3,
+                );
+                inner.into_iter().flatten().sum::<usize>()
+            },
+        );
+        for h in handles.lock().unwrap().drain(..) {
+            h.join().unwrap();
+        }
+        assert_eq!(nested_out, vec![Some(36), Some(42), Some(48)]);
+        assert_eq!(TEST_ACTIVE.load(Ordering::Relaxed), 0, "helper slots must release");
+        assert!(BCPACK_NESTED_INLINE.load(Ordering::Relaxed) >= before_nested);
+
+        // 2. Directly inside a BG pool worker guard, always inline.
+        let direct_before = BCPACK_NESTED_INLINE.load(Ordering::Relaxed);
+        {
+            let _bg = BgPoolWorkerGuard::enter();
+            let out = run_parallel_bcpack_batch_with_budget(
+                vec![5usize, 6],
+                2,
+                &TEST_ACTIVE,
+                |_| panic!("BG worker must not resubmit onto same pool"),
+                |x| x + 1,
+            );
+            assert_eq!(out, vec![Some(6), Some(7)]);
+        }
+        assert!(BCPACK_NESTED_INLINE.load(Ordering::Relaxed) > direct_before);
+
+        // 3. When helper slots are already saturated, executes inline without blocking.
+        static SAT_ACTIVE: AtomicUsize = AtomicUsize::new(2);
+        let sat_out = run_parallel_bcpack_batch_with_budget(
+            vec![10usize, 20, 30],
+            2,
+            &SAT_ACTIVE,
+            |_| panic!("saturated pool must not submit additional helpers"),
+            |x| x + 2,
+        );
+        assert_eq!(sat_out, vec![Some(12), Some(22), Some(32)]);
+        assert!(BCPACK_SATURATED_INLINE.load(Ordering::Relaxed) > before_saturated);
+        assert_eq!(SAT_ACTIVE.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn stream_prewarm_scanner_extracts_dxbc_hashes_and_dispatches_callback() {
+        let make_dxbc = |payload: &[u8]| -> Vec<u8> {
+            let total = 32 + payload.len();
+            let mut out = vec![0u8; total];
+            out[0..4].copy_from_slice(b"DXBC");
+            out[24..28].copy_from_slice(&(total as u32).to_le_bytes());
+            out[32..].copy_from_slice(payload);
+            out
+        };
+        let d1 = make_dxbc(b"shader-one-body-bytes");
+        let d2 = make_dxbc(b"shader-two-body-bytes");
+        let h1 = u64::from_be_bytes(blake3::hash(&d1).as_bytes()[..8].try_into().unwrap());
+        let h2 = u64::from_be_bytes(blake3::hash(&d2).as_bytes()[..8].try_into().unwrap());
+        let mut expected = vec![h1, h2];
+        expected.sort_unstable();
+
+        // Embed both DXBC containers (plus duplicate d1 and a truncated fake header) in a chunk.
+        let mut chunk = vec![0u8; 12];
+        chunk.extend_from_slice(&d1);
+        chunk.extend_from_slice(b"pad!");
+        chunk.extend_from_slice(&d2);
+        chunk.extend_from_slice(&d1);
+        chunk.extend_from_slice(b"DXBCbroken");
+        assert!(has_shader_signature_hint(&chunk));
+
+        let before_chunks = STREAM_PREWARM_CHUNKS.load(Ordering::Relaxed);
+        let before_hashes = STREAM_PREWARM_HASHES.load(Ordering::Relaxed);
+        let before_queued = STREAM_PREWARM_QUEUED.load(Ordering::Relaxed);
+        let mut seen = Vec::new();
+        let queued = dispatch_prewarm_scan(&chunk, |hashes| {
+            seen.extend_from_slice(hashes);
+            hashes.len()
+        });
+        assert_eq!(queued, 2);
+        assert_eq!(seen, expected);
+        assert_eq!(STREAM_PREWARM_CHUNKS.load(Ordering::Relaxed), before_chunks + 1);
+        assert_eq!(STREAM_PREWARM_HASHES.load(Ordering::Relaxed), before_hashes + 2);
+        assert_eq!(STREAM_PREWARM_QUEUED.load(Ordering::Relaxed), before_queued + 2);
+
+        // Non-matching chunk yields zero hashes and zero dispatches.
+        assert!(!has_shader_signature_hint(&vec![0x55u8; 128]));
+        assert_eq!(dispatch_prewarm_scan(&vec![0x55u8; 128], |_| panic!("must not call")), 0);
     }
 }

@@ -939,6 +939,15 @@ pub(crate) struct Back {
     frame: u64,
 }
 
+impl Back {
+    /// True when this readback came from a dynamically promoted non-`wcheap` feedback
+    /// buffer (must settle before `LARP_FRAME_AHEAD` fence waits return).
+    #[inline(always)]
+    pub(crate) fn is_promoted(&self) -> bool {
+        self.copy.rb.promoted
+    }
+}
+
 /// The ranges of readback objects the lists of `runs` declared written
 /// (`HostList::readback_writes`), joined per object generation, with one
 /// read-back buffer per object; with the check,

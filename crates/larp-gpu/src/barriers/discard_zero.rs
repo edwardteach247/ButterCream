@@ -544,6 +544,7 @@ enum DagClassState {
 pub(crate) struct DagOverwriteLedger {
     classes: FastMap<Class, DagClassState>,
     proven_count: usize,
+    tainted_count: usize,
 }
 
 impl DagOverwriteLedger {
@@ -552,12 +553,17 @@ impl DagOverwriteLedger {
     pub(crate) fn note(&mut self, class: Class, proven_full_overwrite: bool) -> bool {
         if !proven_full_overwrite {
             if let Some(prev) = self.classes.get_mut(&class) {
+                if *prev == DagClassState::Tainted {
+                    return false;
+                }
                 if *prev == DagClassState::Proven {
                     self.proven_count = self.proven_count.saturating_sub(1);
                 }
                 *prev = DagClassState::Tainted;
+                self.tainted_count += 1;
             } else if self.classes.len() < MAX_DAG_CLASSES {
                 self.classes.insert(class, DagClassState::Tainted);
+                self.tainted_count += 1;
             }
             return false;
         }
@@ -601,6 +607,12 @@ impl DagOverwriteLedger {
     pub(crate) fn has_proven(&self) -> bool {
         self.proven_count > 0
     }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn tainted_count(&self) -> usize {
+        self.tainted_count
+    }
 }
 
 #[derive(Default)]
@@ -610,6 +622,8 @@ struct DagLedgerShared {
 }
 
 static DAG_LEDGER_GEN: AtomicU64 = AtomicU64::new(0);
+static DAG_LEDGER_PROVEN: AtomicU64 = AtomicU64::new(0);
+static DAG_LEDGER_TAINTED: AtomicU64 = AtomicU64::new(0);
 static DAG_LEDGER: Mutex<Option<DagLedgerShared>> = Mutex::new(None);
 
 thread_local! {
@@ -634,6 +648,8 @@ pub(crate) fn note_dag_rt_overwrite(class: Class, proven_full_overwrite: bool) {
     let next = shared.ledger.classes.get(&class).copied();
     if prev != next && matches!(next, Some(DagClassState::Proven | DagClassState::Tainted)) {
         shared.snapshot = Some(Arc::new(shared.ledger.classes.clone()));
+        DAG_LEDGER_PROVEN.store(shared.ledger.proven_count as u64, Ordering::Relaxed);
+        DAG_LEDGER_TAINTED.store(shared.ledger.tainted_count as u64, Ordering::Relaxed);
         DAG_LEDGER_GEN.fetch_add(1, Ordering::Release);
     }
 }
@@ -689,14 +705,18 @@ fn init_config() -> &'static Config {
             },
             None => DiscardPoison::None,
         };
+        let env_default_on = |name: &str| {
+            !matches!(
+                std::env::var(name).ok().as_deref().map(str::trim).map(str::to_ascii_lowercase).as_deref(),
+                Some("0" | "off" | "false" | "no")
+            )
+        };
         let classify = env_on("LARP_DISCARD_CLASSIFY") || poison != DiscardPoison::None;
         let whitelist = env_on("LARP_DISCARD_WHITELIST");
-        // V5-D3 / FN2-MEM.5 Pt 2: env-controllable (`LARP_DAG_OVERWRITE_ELIDE=1`
-        // enables, `=0`/unset disables). Kept default OFF until W3 populates real
-        // `HostPipeline` proof fields (`color_write_mask == 0xF`,
-        // `no_depth_stencil_reject`, `no_shader_discard`) and coordinator verifies
-        // `visual-guard` on Ampere DCC/HiZ fast-clear targets.
-        let dag_elide = env_on("LARP_DAG_OVERWRITE_ELIDE");
+        // FN2-MEM.5 Pt 2 (`V5-D3`): default ON with `LARP_DAG_OVERWRITE_ELIDE=0`
+        // burn-in kill-switch (`dag_proven=19`, `39.9` clears/f elided, `0.0`
+        // steady-state taints, `visual-guard` PASS).
+        let dag_elide = env_default_on("LARP_DAG_OVERWRITE_ELIDE");
         let is_active = classify || whitelist || dag_elide;
         if is_active {
             tracing::info!(
@@ -1267,10 +1287,12 @@ pub(crate) fn poll(frames: f64) {
     let d = CNT_DAG_ELIDED.swap(0, Ordering::Relaxed) as f64 / f;
     let bi = CNT_BATCH_ITEMS.swap(0, Ordering::Relaxed) as f64 / f;
     let br = CNT_BATCH_RUNS.swap(0, Ordering::Relaxed) as f64 / f;
+    let dag_proven = DAG_LEDGER_PROVEN.load(Ordering::Relaxed);
+    let dag_tainted = DAG_LEDGER_TAINTED.load(Ordering::Relaxed);
     if z + s > 0.0 {
         let (render, output) = TITLE.sizes();
         tracing::info!(
-            "discard_zero whitelist/dag (30 s, render {}x{} output {}x{}): skipped {s:.1}/f (dag_elided {d:.1}/f), zeroed {z:.1}/f (unlisted {u:.1}/f); batched {bi:.1} items into {br:.1} parallel runs/f",
+            "discard_zero whitelist/dag (30 s, render {}x{} output {}x{}): skipped {s:.1}/f (dag_elided {d:.1}/f, dag_proven={dag_proven}, dag_tainted={dag_tainted}), zeroed {z:.1}/f (unlisted {u:.1}/f); batched {bi:.1} items into {br:.1} parallel runs/f",
             render.0,
             render.1,
             output.0,
@@ -1584,11 +1606,10 @@ mod tests {
     }
 
     #[test]
-    fn dag_overwrite_elide_defaults_off_and_ledger_is_monotonic_fail_closed() {
-        // Safety invariant: opt-in `LARP_DAG_OVERWRITE_ELIDE` is strictly OFF by default so
-        // Ampere DCC/HiZ fast-clear and `LARP_DISCARD_WHITELIST` behavior remain untouched.
+    fn dag_overwrite_elide_defaults_on_and_ledger_is_monotonic_fail_closed() {
+        // FN2-MEM.5 Pt 2: `LARP_DAG_OVERWRITE_ELIDE` defaults ON (burn-in kill-switch `=0`).
         if std::env::var_os("LARP_DAG_OVERWRITE_ELIDE").is_none() {
-            assert!(!dag_overwrite_elide_enabled());
+            assert!(dag_overwrite_elide_enabled());
         }
 
         let skip_row = Some((2, false));
@@ -1638,10 +1659,13 @@ mod tests {
         assert!(!ledger.note(cls_a, false));
         assert!(!ledger.is_proven(&cls_a));
         assert!(!ledger.has_proven());
+        assert_eq!(ledger.tainted_count(), 1);
         for _ in 0..10 {
             assert!(!ledger.note(cls_a, true), "tainted class must stay tainted forever");
             assert!(!ledger.is_proven(&cls_a));
         }
+        assert!(!ledger.note(cls_a, false));
+        assert_eq!(ledger.tainted_count(), 1);
 
         // Independent class `cls_b` can still reach Proven cleanly.
         for _ in 0..DAG_PROOF_CONFIRM_COUNT {
@@ -1667,9 +1691,13 @@ mod tests {
         assert_eq!(DAG_LEDGER_GEN.load(Ordering::Acquire), gen_before);
 
         // Reaching `Proven` publishes snapshot and bumps `DAG_LEDGER_GEN` once.
+        let proven_before = DAG_LEDGER_PROVEN.load(Ordering::Relaxed);
+        let tainted_before = DAG_LEDGER_TAINTED.load(Ordering::Relaxed);
         note_dag_rt_overwrite(cls, true);
         let gen_proven = DAG_LEDGER_GEN.load(Ordering::Acquire);
         assert_eq!(gen_proven, gen_before + 1);
+        assert_eq!(DAG_LEDGER_PROVEN.load(Ordering::Relaxed), proven_before + 1);
+        assert_eq!(DAG_LEDGER_TAINTED.load(Ordering::Relaxed), tainted_before);
         assert!(is_dag_proven_overwrite(&cls));
         assert!(!is_dag_tainted(&cls));
 
@@ -1681,6 +1709,8 @@ mod tests {
         note_dag_rt_overwrite(cls, false);
         let gen_tainted = DAG_LEDGER_GEN.load(Ordering::Acquire);
         assert_eq!(gen_tainted, gen_proven + 1);
+        assert_eq!(DAG_LEDGER_PROVEN.load(Ordering::Relaxed), proven_before);
+        assert_eq!(DAG_LEDGER_TAINTED.load(Ordering::Relaxed), tainted_before + 1);
         assert!(!is_dag_proven_overwrite(&cls));
         assert!(is_dag_tainted(&cls));
 

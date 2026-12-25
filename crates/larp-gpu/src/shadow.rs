@@ -2787,14 +2787,33 @@ fn find_pieces(scans: Vec<(usize, usize, usize, usize, usize)>) -> Vec<Vec<(usiz
 /// ranges compared in windows and in buffers' copies.
 static BACK_CLASS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 
-/// For the frame-rate line: where the CPU's search for shader writes goes
-/// (per frame). A copy of a title buffer can go to the card's memory,
-/// where the card does the search ([`CARD_LEAST`]); a
-/// window outside buffers cannot as the code stands.
-pub(crate) fn back_line(frames: f64) {
+/// Periodic always-on Stage 0 `FN2-MEM.6` readback/diff summary logged at `INFO`
+/// level (not gated on `RUST_LOG=debug`) once every 5 s in gameplay (`host.rs`).
+pub(crate) fn mem6_periodic_log() {
     ensure_mem6_shutdown_log();
+    static LAST_MEM6_TICK: AtomicU64 = AtomicU64::new(0);
+    let now_s = crate::host::now_ms() / 1000;
+    let prev_s = LAST_MEM6_TICK.load(Ordering::Relaxed);
+    if now_s < prev_s.saturating_add(5) {
+        return;
+    }
+    if LAST_MEM6_TICK
+        .compare_exchange(prev_s, now_s, Ordering::Relaxed, Ordering::Relaxed)
+        .is_err()
     {
-        static LAST_MEM6: Mutex<Mem6Counters> = Mutex::new(Mem6Counters {
+        return;
+    }
+    static LAST_MEM6: Mutex<Option<Mem6Counters>> = Mutex::new(None);
+    let now = mem6_counters();
+    let prev = {
+        let mut last = LAST_MEM6.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = *last;
+        *last = Some(now);
+        prev
+    };
+    let changed = prev.is_none_or(|p| p != now);
+    if changed {
+        let p = prev.unwrap_or(Mem6Counters {
             merge_piece_bytes: 0,
             merge_piece_calls: 0,
             store_runs_bytes: 0,
@@ -2803,52 +2822,51 @@ pub(crate) fn back_line(frames: f64) {
             readback_ring_bytes: 0,
             gpu_internal_taken_skips: 0,
         });
-        let now = mem6_counters();
-        let prev = {
-            let mut last = LAST_MEM6.lock().unwrap_or_else(|e| e.into_inner());
-            let prev = *last;
-            *last = now;
-            prev
-        };
-        if now != prev {
-            let ring = crate::copyback::readbacks::ring_totals();
-            let (pr_calls, pr_bufs) = crate::copyback::post_read_barrier_totals();
-            tracing::info!(
-                frames = format_args!("{frames:.1}"),
-                d_merge_piece_bytes = now.merge_piece_bytes.saturating_sub(prev.merge_piece_bytes),
-                d_merge_piece_calls = now.merge_piece_calls.saturating_sub(prev.merge_piece_calls),
-                d_declared_writes = now.declared_writes_total.saturating_sub(prev.declared_writes_total),
-                d_readback_ring_bytes = now.readback_ring_bytes.saturating_sub(prev.readback_ring_bytes),
-                d_taken_skips = now.gpu_internal_taken_skips.saturating_sub(prev.gpu_internal_taken_skips),
-                shadow_merge_piece_bytes = now.merge_piece_bytes,
-                shadow_merge_piece_calls = now.merge_piece_calls,
-                shadow_store_runs_bytes = now.store_runs_bytes,
-                shadow_store_runs_calls = now.store_runs_calls,
-                shadow_declared_writes_total = now.declared_writes_total,
-                shadow_readback_ring_bytes = now.readback_ring_bytes,
-                shadow_gpu_internal_taken_skips = now.gpu_internal_taken_skips,
-                ring_reused = ring.reused,
-                ring_wraps = ring.wraps,
-                ring_retired = ring.retired,
-                ring_overflows = ring.overflows,
-                ring_promoted_buffers = ring.promoted_buffers,
-                ring_promoted_bytes = ring.promoted_bytes,
-                ring_demoted_conflicts = ring.demoted_conflicts,
-                post_read_barriers = pr_calls,
-                post_read_sources = pr_bufs,
-                "FN2-MEM.6 readback/diff counters"
-            );
-            if readback_audit_enabled() {
-                let map = READBACK_AUDIT.lock().unwrap_or_else(|e| e.into_inner());
-                if !map.is_empty() {
-                    tracing::info!(
-                        offenders = %format_readback_audit_summary(&map),
-                        "FN2-MEM.6 LARP_READBACK_AUDIT top offenders"
-                    );
-                }
+        let ring = crate::copyback::readbacks::ring_totals();
+        let (pr_calls, pr_bufs) = crate::copyback::post_read_barrier_totals();
+        tracing::info!(
+            d_merge_piece_bytes = now.merge_piece_bytes.saturating_sub(p.merge_piece_bytes),
+            d_merge_piece_calls = now.merge_piece_calls.saturating_sub(p.merge_piece_calls),
+            d_declared_writes = now.declared_writes_total.saturating_sub(p.declared_writes_total),
+            d_readback_ring_bytes = now.readback_ring_bytes.saturating_sub(p.readback_ring_bytes),
+            d_taken_skips = now.gpu_internal_taken_skips.saturating_sub(p.gpu_internal_taken_skips),
+            shadow_merge_piece_bytes = now.merge_piece_bytes,
+            shadow_merge_piece_calls = now.merge_piece_calls,
+            shadow_store_runs_bytes = now.store_runs_bytes,
+            shadow_store_runs_calls = now.store_runs_calls,
+            shadow_declared_writes_total = now.declared_writes_total,
+            shadow_readback_ring_bytes = now.readback_ring_bytes,
+            shadow_gpu_internal_taken_skips = now.gpu_internal_taken_skips,
+            ring_reused = ring.reused,
+            ring_wraps = ring.wraps,
+            ring_retired = ring.retired,
+            ring_overflows = ring.overflows,
+            ring_promoted_buffers = ring.promoted_buffers,
+            ring_promoted_bytes = ring.promoted_bytes,
+            ring_demoted_conflicts = ring.demoted_conflicts,
+            post_read_barriers = pr_calls,
+            post_read_sources = pr_bufs,
+            "FN2-MEM.6 readback/diff counters"
+        );
+        if readback_audit_enabled() {
+            let map = READBACK_AUDIT.lock().unwrap_or_else(|e| e.into_inner());
+            if !map.is_empty() {
+                tracing::info!(
+                    offenders = %format_readback_audit_summary(&map),
+                    "FN2-MEM.6 LARP_READBACK_AUDIT top offenders"
+                );
             }
         }
     }
+}
+
+/// For the frame-rate line: where the CPU's search for shader writes goes
+/// (per frame). A copy of a title buffer can go to the card's memory,
+/// where the card does the search ([`CARD_LEAST`]); a
+/// window outside buffers cannot as the code stands.
+pub(crate) fn back_line(frames: f64) {
+    mem6_periodic_log();
+    let _ = frames;
     #[cfg(feature = "diagnostics")]
     cold_skip_log(frames);
     #[cfg(feature = "diagnostics")]
@@ -4121,10 +4139,7 @@ impl Shadow {
     /// on this very list may have written a source. CPU bytes go through
     /// list-private scratch, never through a mapping of the destination.
     fn gather_into(self: &Arc<Self>, list: &HostList) {
-        crate::host::frame_compiler::mark_pod_fallback_reason(
-            list.id(),
-            crate::host::frame_compiler::PodFallbackReason::CopyClear,
-        );
+        list.materialize_pod_prefix(crate::host::frame_compiler::PodFallbackReason::CopyClear);
         list.hold_copy(self);
         for source in &self.gather {
             list.hold_copy(source);
@@ -4600,6 +4615,13 @@ impl Shadow {
         shadow.l0_heap = Some(existing.heap);
         shadow.recompute_hot_flags(true, true, false, false, false, false);
         shadow
+    }
+
+    /// Whether this `Shadow` wraps a zero-copy `L0` (`OpenExistingHeapFromAddress*`)
+    /// CPU-written read-only heap (`allow_uav = false`).
+    #[inline(always)]
+    pub(crate) fn is_l0(&self) -> bool {
+        self.l0_heap.is_some()
     }
 
     /// Whether the copy's bytes can be had in a buffer on another element
@@ -11635,6 +11657,15 @@ pub(crate) fn existing_single_copy(address: u64, len: u64) -> Option<Arc<Shadow>
     Some(Arc::clone(shadow))
 }
 
+/// Invalidates per-thread `draw::Memo`, `KEPT`, and `BARRIER_COPY_CACHE`
+/// entries whenever `heapfeed` publishes or evicts an `L0` zero-copy sub-range
+/// so no thread retains a stale whole-heap `FED.buffer` `Bounded` span.
+pub(crate) fn invalidate_l0_caches() {
+    CACHE_EPOCHS.fed_opened.fetch_add(1, Ordering::Release);
+    CACHE_EPOCHS.opened_removed.fetch_add(1, Ordering::Release);
+    CACHE_EPOCHS.opened.fetch_add(1, Ordering::Release);
+}
+
 /// Like [`find`], returning the non-overlapping validity span `[from, until)`
 /// and buffer `end` when backed by a registered buffer entry so `draw::Memo`
 /// can hit across differing offsets inside the same buffer.
@@ -11672,13 +11703,14 @@ pub(crate) fn find_bounded(address: u64, len: u64) -> Option<Bounded> {
     if let Some(fed) = crate::heapfeed::copy_holding(address, len.max(1)) {
         #[cfg(feature = "diagnostics")]
         KEPT_ASKS[0].fetch_add(1, Ordering::Relaxed);
-        let (from, fed_end) = crate::heapfeed::range().unwrap_or_else(|| {
+        let (heap_from, fed_end) = crate::heapfeed::range().unwrap_or_else(|| {
             let (s, l) = fed.span();
             (s, s.saturating_add(l))
         });
+        let (from, until) = crate::heapfeed::fed_non_l0_gap(address, len.max(1), heap_from, fed_end);
         return Some(Bounded {
             from,
-            until: fed_end,
+            until,
             end: fed_end,
             opened: CACHE_EPOCHS.opened.load(Ordering::Acquire),
             object: None,
@@ -15861,7 +15893,8 @@ pub(crate) const fn validate_open_existing_heap_args(base: usize, size: usize) -
 /// by D3D12 (logging the exact `HRESULT`).
 pub(crate) fn open_existing_heap_l0(base: usize, size: usize, allow_uav: bool) -> Option<ExistingL0Heap> {
     use windows::Win32::Graphics::Direct3D12::{
-        D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER,
+        D3D12_BARRIER_LAYOUT_UNDEFINED, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DESC1,
+        D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER,
         D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON,
         D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ID3D12Device3, ID3D12Device13, ID3D12Heap,
     };
@@ -15880,7 +15913,7 @@ pub(crate) fn open_existing_heap_l0(base: usize, size: usize, allow_uav: bool) -
         tracing::warn!(
             base = format_args!("{base:#x}"),
             size = format_args!("{size:#x}"),
-            "heapfeed L0: skipped uncommitted/non-RW/guard sub-range before OpenExistingHeapFromAddress1"
+            "heapfeed L0: skipped uncommitted/non-RW/guard/multi-VAD sub-range before OpenExistingHeapFromAddress1"
         );
         return None;
     }
@@ -15929,11 +15962,31 @@ pub(crate) fn open_existing_heap_l0(base: usize, size: usize, allow_uav: bool) -
     // SAFETY: live ID3D12Heap returned above.
     let heap_size = unsafe { heap.GetDesc() }.SizeInBytes;
     if heap_size < size as u64 {
+        let vad_info = {
+            #[cfg(windows)]
+            {
+                use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
+                let mut mbi = MEMORY_BASIC_INFORMATION::default();
+                // SAFETY: queries our own address space into `mbi`.
+                if unsafe { VirtualQuery(base as *const _, &mut mbi, size_of::<MEMORY_BASIC_INFORMATION>()) } != 0 {
+                    (mbi.AllocationBase as usize, mbi.RegionSize, mbi.Type)
+                } else {
+                    (0, 0, 0)
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                (0usize, 0usize, 0u32)
+            }
+        };
         crate::heapfeed::record_l0_open_error();
         tracing::warn!(
             base = format_args!("{base:#x}"),
             size = format_args!("{size:#x}"),
             heap_size = format_args!("{heap_size:#x}"),
+            alloc_base = format_args!("{:#x}", vad_info.0),
+            region_size = format_args!("{:#x}", vad_info.1),
+            mem_type = format_args!("{:#x}", vad_info.2),
             "heapfeed L0: opened heap smaller than requested sub-range; keeping ReBAR copy"
         );
         return None;
@@ -15942,7 +15995,7 @@ pub(crate) fn open_existing_heap_l0(base: usize, size: usize, allow_uav: bool) -
     if allow_uav {
         flags |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
     }
-    let desc = D3D12_RESOURCE_DESC {
+    let desc1 = D3D12_RESOURCE_DESC1 {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
         Width: size as u64,
         Height: 1,
@@ -15954,23 +16007,51 @@ pub(crate) fn open_existing_heap_l0(base: usize, size: usize, allow_uav: bool) -
         ..Default::default()
     };
     let mut buffer: Option<ID3D12Resource> = None;
+    // Prefer Enhanced-Barrier-native `CreatePlacedResource2` (matches `host.rs` buffers);
+    // fall back to `CreatePlacedResource` only if `CreatePlacedResource2` rejects.
     // SAFETY: placed resource inside verified `OpenExistingHeapFromAddress*` heap of >= `size` bytes.
-    if let Err(err) = unsafe {
-        device3.CreatePlacedResource(
+    let created = unsafe {
+        device10.CreatePlacedResource2(
             &heap,
             0,
-            &desc,
-            D3D12_RESOURCE_STATE_COMMON,
+            &desc1,
+            D3D12_BARRIER_LAYOUT_UNDEFINED,
+            None,
             None,
             &mut buffer,
         )
-    } {
+    }
+    .or_else(|_| {
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: size as u64,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: flags,
+            ..Default::default()
+        };
+        // SAFETY: same verified heap & size.
+        unsafe {
+            device3.CreatePlacedResource(
+                &heap,
+                0,
+                &desc,
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+                &mut buffer,
+            )
+        }
+    });
+    if let Err(err) = created {
         crate::heapfeed::record_l0_open_error();
         tracing::warn!(
             base = format_args!("{base:#x}"),
             size = format_args!("{size:#x}"),
             hr = format_args!("{:#010x}", err.code().0 as u32),
-            "heapfeed L0: CreatePlacedResource failed; keeping ReBAR copy"
+            "heapfeed L0: CreatePlacedResource2/CreatePlacedResource failed; keeping ReBAR copy"
         );
         return None;
     }

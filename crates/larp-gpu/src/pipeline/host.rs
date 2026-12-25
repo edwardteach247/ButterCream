@@ -2076,19 +2076,50 @@ fn compute_no_depth_stencil_reject(depth: &D3D12_DEPTH_STENCIL_DESC, depth_bound
 }
 
 /// Scans a pixel shader DXIL container's `OSG1` (rejecting `SV_Coverage`, sys_val 14)
-/// and LLVM 3.7 module-level `VALUE_SYMTAB_BLOCK` (id 14, unabbreviated `VST_CODE_ENTRY`)
-/// to prove the shader contains no `dx.op.discard`. Fails closed (`false`) on non-pixel
-/// shaders, abbreviated bitcode (e.g. `dxc` replacements), missing symtab, or malformed bytes.
+/// and LLVM 3.7 module-level `VALUE_SYMTAB_BLOCK` (id 14) — supporting
+/// `BLOCKINFO_BLOCK` (id 0), local `DEFINE_ABBREV` (`abbrev == 2`), all LLVM 3.7
+/// operand encodings (`Literal`, `Fixed`, `VBR`, `Array`, `Char6`, `Blob`),
+/// `UNABBREV_RECORD` (`abbrev == 3`), and abbreviated `VST_CODE_ENTRY` (code 1) /
+/// `VST_CODE_FNENTRY` (code 3) — to prove the shader contains no `dx.op.discard`
+/// (exact or `dx.op.discard.` prefix). Fails closed (`false`) on non-pixel shaders,
+/// `SV_Coverage`, missing symtab, unknown symtab codes, or malformed bitcode.
 fn dxil_ps_no_discard(ps_dxil: &[u8]) -> bool {
+    const LLVM_BITCODE_MAGIC: [u8; 4] = [0x42, 0x43, 0xC0, 0xDE];
+    const BLOCKINFO_BLOCK: u64 = 0;
+    const MODULE_BLOCK: u64 = 8;
+    const VALUE_SYMTAB_BLOCK: u64 = 14;
+    const BLOCKINFO_SETBID: u64 = 1;
+    const BLOCKINFO_BLOCKNAME: u64 = 2;
+    const BLOCKINFO_SETRECORDNAME: u64 = 3;
+    const VST_CODE_ENTRY: u64 = 1;
+    const VST_CODE_BBENTRY: u64 = 2;
+    const VST_CODE_FNENTRY: u64 = 3;
+    const D3D_NAME_COVERAGE: u32 = 14;
+    const DISCARD_NAME: &[u8] = b"dx.op.discard";
+    const DISCARD_PREFIX: &[u8] = b"dx.op.discard.";
+    const CHAR6: &[u8; 64] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._";
+    const MAX_ABBREVS: usize = 256;
+    const MAX_ABBREV_OPS: usize = 64;
+
+    #[derive(Clone, Copy)]
+    enum AbbrevOp {
+        Literal(u64),
+        Fixed(u8),
+        Vbr(u8),
+        Array,
+        Char6,
+        Blob,
+    }
+
     struct BitReader<'a> {
         bytes: &'a [u8],
         pos: usize,
-        total_bits: usize,
+        end_bit: usize,
     }
     impl<'a> BitReader<'a> {
         #[inline]
         fn read(&mut self, width: usize) -> Option<u64> {
-            if width == 0 || width > 64 || self.pos.checked_add(width)? > self.total_bits {
+            if width == 0 || width > 64 || self.pos.checked_add(width)? > self.end_bit {
                 return None;
             }
             let mut out = 0u64;
@@ -2135,20 +2166,324 @@ fn dxil_ps_no_discard(ps_dxil: &[u8]) -> bool {
             let rem = self.pos & 31;
             if rem != 0 {
                 let next = self.pos.checked_add(32 - rem)?;
-                if next > self.total_bits {
+                if next > self.end_bit {
                     return None;
                 }
                 self.pos = next;
             }
             Some(())
         }
+        fn parse_abbrev(&mut self) -> Option<Vec<AbbrevOp>> {
+            let count = usize::try_from(self.vbr(5)?).ok()?;
+            if count == 0 || count > MAX_ABBREV_OPS {
+                return None;
+            }
+            let mut ops = Vec::with_capacity(count);
+            for idx in 0..count {
+                if self.read(1)? != 0 {
+                    ops.push(AbbrevOp::Literal(self.vbr(8)?));
+                } else {
+                    match self.read(3)? {
+                        1 => {
+                            let w = u8::try_from(self.vbr(5)?).ok()?;
+                            if !(1..=32).contains(&w) {
+                                return None;
+                            }
+                            ops.push(AbbrevOp::Fixed(w));
+                        }
+                        2 => {
+                            let w = u8::try_from(self.vbr(5)?).ok()?;
+                            if !(2..=32).contains(&w) {
+                                return None;
+                            }
+                            ops.push(AbbrevOp::Vbr(w));
+                        }
+                        3 => {
+                            // LLVM 3.7: Array must be the penultimate operand.
+                            if idx + 2 != count {
+                                return None;
+                            }
+                            ops.push(AbbrevOp::Array);
+                        }
+                        4 => ops.push(AbbrevOp::Char6),
+                        5 => {
+                            // LLVM 3.7: Blob must be the final operand.
+                            if idx + 1 != count {
+                                return None;
+                            }
+                            ops.push(AbbrevOp::Blob);
+                        }
+                        _ => return None,
+                    }
+                }
+            }
+            if count >= 2
+                && matches!(ops[count - 2], AbbrevOp::Array)
+                && !matches!(
+                    ops[count - 1],
+                    AbbrevOp::Fixed(_) | AbbrevOp::Vbr(_) | AbbrevOp::Char6
+                )
+            {
+                return None;
+            }
+            Some(ops)
+        }
+        #[inline]
+        fn read_scalar(&mut self, op: AbbrevOp) -> Option<u64> {
+            match op {
+                AbbrevOp::Literal(v) => Some(v),
+                AbbrevOp::Fixed(w) => self.read(usize::from(w)),
+                AbbrevOp::Vbr(w) => self.vbr(usize::from(w)),
+                AbbrevOp::Char6 => Some(u64::from(CHAR6[self.read(6)? as usize])),
+                AbbrevOp::Array | AbbrevOp::Blob => None,
+            }
+        }
+        fn read_record(&mut self, abbrev: Option<&[AbbrevOp]>, out: &mut Vec<u64>) -> Option<()> {
+            out.clear();
+            if let Some(mut ops) = abbrev {
+                while let Some((&op, rest)) = ops.split_first() {
+                    ops = rest;
+                    match op {
+                        AbbrevOp::Array => {
+                            let &[elem] = ops else { return None };
+                            if !matches!(elem, AbbrevOp::Fixed(_) | AbbrevOp::Vbr(_) | AbbrevOp::Char6) {
+                                return None;
+                            }
+                            let count = usize::try_from(self.vbr(6)?).ok()?;
+                            let rem_bits = self.end_bit.checked_sub(self.pos)?;
+                            if count > rem_bits {
+                                return None;
+                            }
+                            out.reserve(count);
+                            for _ in 0..count {
+                                out.push(self.read_scalar(elem)?);
+                            }
+                            break;
+                        }
+                        AbbrevOp::Blob => {
+                            if !ops.is_empty() {
+                                return None;
+                            }
+                            let count = usize::try_from(self.vbr(6)?).ok()?;
+                            self.align32()?;
+                            let start = self.pos / 8;
+                            let end = start.checked_add(count)?;
+                            if end > self.end_bit / 8 {
+                                return None;
+                            }
+                            out.extend(self.bytes.get(start..end)?.iter().map(|&b| u64::from(b)));
+                            self.pos = end.checked_mul(8)?;
+                            self.align32()?;
+                        }
+                        scalar => out.push(self.read_scalar(scalar)?),
+                    }
+                }
+            } else {
+                let code = self.vbr(6)?;
+                let count = usize::try_from(self.vbr(6)?).ok()?;
+                let rem_bits = self.end_bit.checked_sub(self.pos)?;
+                if count.checked_mul(6)? > rem_bits {
+                    return None;
+                }
+                out.reserve(count.saturating_add(1));
+                out.push(code);
+                for _ in 0..count {
+                    out.push(self.vbr(6)?);
+                }
+            }
+            (!out.is_empty()).then_some(())
+        }
+        fn enter_subblock(&mut self) -> Option<(u64, usize, usize)> {
+            let id = self.vbr(8)?;
+            let new_width = usize::try_from(self.vbr(4)?).ok()?;
+            if !(2..=32).contains(&new_width) {
+                return None;
+            }
+            self.align32()?;
+            let len_words = usize::try_from(self.read(32)?).ok()?;
+            let block_bits = len_words.checked_mul(32)?;
+            let block_end = self.pos.checked_add(block_bits)?;
+            if block_end > self.end_bit {
+                return None;
+            }
+            Some((id, new_width, block_end))
+        }
     }
 
-    const LLVM_BITCODE_MAGIC: [u8; 4] = [0x42, 0x43, 0xC0, 0xDE];
-    const MODULE_BLOCK: u64 = 8;
-    const VALUE_SYMTAB_BLOCK: u64 = 14;
-    const D3D_NAME_COVERAGE: u32 = 14;
-    const DISCARD_NAME: &[u8] = b"dx.op.discard";
+    #[inline]
+    fn name_is_discard(raw: &[u64]) -> Option<bool> {
+        let mut is_exact = raw.len() == DISCARD_NAME.len();
+        let mut is_prefix = raw.len() >= DISCARD_PREFIX.len();
+        for (idx, &ch) in raw.iter().enumerate() {
+            if ch > 255 {
+                return None;
+            }
+            let b = ch as u8;
+            if is_exact && b != DISCARD_NAME[idx] {
+                is_exact = false;
+            }
+            if is_prefix && idx < DISCARD_PREFIX.len() && b != DISCARD_PREFIX[idx] {
+                is_prefix = false;
+            }
+        }
+        Some(is_exact || is_prefix)
+    }
+
+    #[derive(Default)]
+    struct State {
+        blockinfo_0: Vec<Vec<AbbrevOp>>,
+        blockinfo_vst: Vec<Vec<AbbrevOp>>,
+        saw_module: bool,
+        saw_symtab: bool,
+        record: Vec<u64>,
+    }
+
+    impl State {
+        fn scan_blockinfo(&mut self, bytes: &[u8], start: usize, width: usize, end_bit: usize) -> Option<()> {
+            let mut br = BitReader { bytes, pos: start, end_bit };
+            let mut target_bid: Option<u64> = None;
+            while br.pos < br.end_bit {
+                match br.read(width)? {
+                    0 => {
+                        br.align32()?;
+                        return (br.pos == br.end_bit).then_some(());
+                    }
+                    2 => {
+                        let bid = target_bid?;
+                        let abbrev = br.parse_abbrev()?;
+                        let table = match bid {
+                            BLOCKINFO_BLOCK => Some(&mut self.blockinfo_0),
+                            VALUE_SYMTAB_BLOCK => Some(&mut self.blockinfo_vst),
+                            _ => None,
+                        };
+                        if let Some(table) = table {
+                            if table.len() >= MAX_ABBREVS {
+                                return None;
+                            }
+                            table.push(abbrev);
+                        }
+                    }
+                    abbrev if abbrev >= 3 => {
+                        let ops = if abbrev == 3 {
+                            None
+                        } else {
+                            Some(self.blockinfo_0.get((abbrev - 4) as usize)?.as_slice())
+                        };
+                        br.read_record(ops, &mut self.record)?;
+                        match self.record[0] {
+                            BLOCKINFO_SETBID => {
+                                target_bid = self.record.get(1).copied();
+                                if target_bid.is_none() {
+                                    return None;
+                                }
+                            }
+                            BLOCKINFO_BLOCKNAME | BLOCKINFO_SETRECORDNAME => {}
+                            _ => return None,
+                        }
+                    }
+                    _ => return None,
+                }
+            }
+            None
+        }
+
+        fn scan_symtab(&mut self, bytes: &[u8], start: usize, width: usize, end_bit: usize) -> Option<bool> {
+            let mut br = BitReader { bytes, pos: start, end_bit };
+            let mut abbrevs = self.blockinfo_vst.clone();
+            while br.pos < br.end_bit {
+                match br.read(width)? {
+                    0 => {
+                        br.align32()?;
+                        return (br.pos == br.end_bit).then_some(true);
+                    }
+                    2 => {
+                        if abbrevs.len() >= MAX_ABBREVS {
+                            return None;
+                        }
+                        abbrevs.push(br.parse_abbrev()?);
+                    }
+                    abbrev if abbrev >= 3 => {
+                        let ops = if abbrev == 3 {
+                            None
+                        } else {
+                            Some(abbrevs.get((abbrev - 4) as usize)?.as_slice())
+                        };
+                        br.read_record(ops, &mut self.record)?;
+                        match self.record[0] {
+                            VST_CODE_ENTRY => {
+                                if self.record.len() < 2 {
+                                    return None;
+                                }
+                                if name_is_discard(&self.record[2..])? {
+                                    return Some(false);
+                                }
+                            }
+                            VST_CODE_BBENTRY => {
+                                if self.record.len() < 2 {
+                                    return None;
+                                }
+                            }
+                            VST_CODE_FNENTRY => {
+                                if self.record.len() < 3 {
+                                    return None;
+                                }
+                                if name_is_discard(&self.record[3..])? {
+                                    return Some(false);
+                                }
+                            }
+                            _ => return None,
+                        }
+                    }
+                    _ => return None,
+                }
+            }
+            None
+        }
+
+        fn scan_module(&mut self, bytes: &[u8], start: usize, width: usize, end_bit: usize) -> Option<bool> {
+            let mut br = BitReader { bytes, pos: start, end_bit };
+            let mut abbrevs: Vec<Vec<AbbrevOp>> = Vec::new();
+            while br.pos < br.end_bit {
+                match br.read(width)? {
+                    0 => {
+                        br.align32()?;
+                        return (br.pos == br.end_bit).then_some(self.saw_symtab);
+                    }
+                    1 => {
+                        let (id, new_width, block_end) = br.enter_subblock()?;
+                        match id {
+                            BLOCKINFO_BLOCK => self.scan_blockinfo(bytes, br.pos, new_width, block_end)?,
+                            VALUE_SYMTAB_BLOCK => {
+                                self.saw_symtab = true;
+                                if !self.scan_symtab(bytes, br.pos, new_width, block_end)? {
+                                    return Some(false);
+                                }
+                            }
+                            MODULE_BLOCK => return None,
+                            _ => {}
+                        }
+                        br.pos = block_end;
+                    }
+                    2 => {
+                        if abbrevs.len() >= MAX_ABBREVS {
+                            return None;
+                        }
+                        abbrevs.push(br.parse_abbrev()?);
+                    }
+                    abbrev if abbrev >= 3 => {
+                        let ops = if abbrev == 3 {
+                            None
+                        } else {
+                            Some(abbrevs.get((abbrev - 4) as usize)?.as_slice())
+                        };
+                        br.read_record(ops, &mut self.record)?;
+                    }
+                    _ => return None,
+                }
+            }
+            None
+        }
+    }
 
     let Ok(container) = larp_shader::Container::parse(ps_dxil) else {
         return false;
@@ -2175,113 +2510,35 @@ fn dxil_ps_no_discard(ps_dxil: &[u8]) -> bool {
         return false;
     }
 
-    let mut br = BitReader {
+    let mut top = BitReader {
         bytes: bc,
         pos: 32,
-        total_bits: bc.len() * 8,
+        end_bit: bc.len() * 8,
     };
-    // Stack holds at most [MODULE_BLOCK, VALUE_SYMTAB_BLOCK]: `(block_id, abbrev_width, end_bit)`.
-    let mut stack = [(0u64, 0usize, 0usize); 2];
-    let mut depth = 0usize;
-    let mut saw_symtab = false;
-
-    while br.pos < br.total_bits {
-        let (cur_blk, width) = if depth == 0 {
-            (0u64, 2usize)
-        } else {
-            (stack[depth - 1].0, stack[depth - 1].1)
-        };
-        let Some(abbrev) = br.read(width) else {
+    let mut state = State::default();
+    while top.pos < top.end_bit {
+        let Some(1) = top.read(2) else {
             return false;
         };
-        match abbrev {
-            0 => {
-                // END_BLOCK
-                if depth == 0 || br.align32().is_none() {
+        let Some((id, new_width, block_end)) = top.enter_subblock() else {
+            return false;
+        };
+        match id {
+            BLOCKINFO_BLOCK => {
+                if state.scan_blockinfo(bc, top.pos, new_width, block_end).is_none() {
                     return false;
-                }
-                let expected_end = stack[depth - 1].2;
-                if br.pos != expected_end {
-                    return false;
-                }
-                depth -= 1;
-                if depth == 0 {
-                    return saw_symtab;
                 }
             }
-            1 => {
-                // ENTER_SUBBLOCK
-                let (Some(id), Some(new_width), Some(()), Some(len_words)) = (
-                    br.vbr(8),
-                    br.vbr(4).map(|w| w as usize),
-                    br.align32(),
-                    br.read(32).map(|w| w as usize),
-                ) else {
-                    return false;
-                };
-                if !(1..=32).contains(&new_width) {
-                    return false;
-                }
-                let Some(block_bits) = len_words.checked_mul(32) else {
-                    return false;
-                };
-                let Some(block_end) = br.pos.checked_add(block_bits) else {
-                    return false;
-                };
-                if block_end > br.total_bits {
-                    return false;
-                }
-                if depth == 0 {
-                    if id != MODULE_BLOCK {
-                        return false;
-                    }
-                    stack[0] = (id, new_width, block_end);
-                    depth = 1;
-                } else if depth == 1 && cur_blk == MODULE_BLOCK && id == VALUE_SYMTAB_BLOCK {
-                    saw_symtab = true;
-                    stack[1] = (id, new_width, block_end);
-                    depth = 2;
-                } else {
-                    // Skip non-VALUE_SYMTAB blocks (TYPE, CONSTANTS, FUNCTION, METADATA, BLOCKINFO).
-                    br.pos = block_end;
+            MODULE_BLOCK if !state.saw_module => {
+                state.saw_module = true;
+                match state.scan_module(bc, top.pos, new_width, block_end) {
+                    Some(true) => return true,
+                    _ => return false,
                 }
             }
-            3 => {
-                // UNABBREV_RECORD
-                let (Some(code), Some(n)) = (br.vbr(6), br.vbr(6).map(|v| v as usize)) else {
-                    return false;
-                };
-                if cur_blk == VALUE_SYMTAB_BLOCK && code == 1 && n > 1 {
-                    if br.vbr(6).is_none() {
-                        return false;
-                    }
-                    let name_len = n - 1;
-                    let mut matches_discard = name_len == DISCARD_NAME.len();
-                    for idx in 0..name_len {
-                        let Some(ch) = br.vbr(6) else {
-                            return false;
-                        };
-                        if ch > 255 {
-                            return false;
-                        }
-                        if matches_discard && ch as u8 != DISCARD_NAME[idx] {
-                            matches_discard = false;
-                        }
-                    }
-                    if matches_discard {
-                        return false;
-                    }
-                } else {
-                    for _ in 0..n {
-                        if br.vbr(6).is_none() {
-                            return false;
-                        }
-                    }
-                }
-            }
-            // DEFINE_ABBREV (2) or custom abbreviation (>= 4): fail closed.
             _ => return false,
         }
+        top.pos = block_end;
     }
     false
 }
@@ -4851,14 +5108,22 @@ impl HostPipeline {
             let alpha_blend = is_alpha_blend_pipeline(g);
             let hb = host_blend(&g.blend, &g.targets);
             let ff_reads = compute_ff_reads(&hb, &g.depth, depth_bounds);
-            let ps_dxil = stages.get(1).map(|s| s.translated().dxil());
+            let ps_bytes = linked
+                .as_deref()
+                .and_then(|p| p.pixel.as_deref())
+                .unwrap_or_else(|| code_bytes(&code(1)));
             let (
                 rt0_color_write_mask,
                 rt0_blend_enabled,
                 logic_op_enabled,
                 no_depth_stencil_reject,
                 no_shader_discard,
-            ) = compute_overwrite_flags(&hb, &g.depth, depth_bounds, ps_dxil.as_deref());
+            ) = compute_overwrite_flags(
+                &hb,
+                &g.depth,
+                depth_bounds,
+                (!ps_bytes.is_empty()).then_some(ps_bytes),
+            );
             return Some(HostPipeline {
                 depth_bias,
                 _shared_shadow: shared,
@@ -7313,14 +7578,298 @@ mod graphics_state_tests {
         assert!(!compute_overwrite_flags(&base, &stencil_on, false, Some(&ps_clean)).3);
         assert!(!compute_overwrite_flags(&base, &depth_off, true, Some(&ps_clean)).3);
 
-        // Discard, missing PS, abbreviated bitcode, missing symtab, SV_Coverage, non-PS, malformed.
+        // Discard, missing PS, malformed DEFINE_ABBREV, missing symtab, SV_Coverage, non-PS, malformed.
         assert!(!compute_overwrite_flags(&base, &depth_off, false, None).4);
         assert!(!compute_overwrite_flags(&base, &depth_off, false, Some(&ps_discard)).4);
-        assert!(!compute_overwrite_flags(&base, &depth_off, false, Some(&ps_abbrev)).4);
+        assert!(compute_overwrite_flags(&base, &depth_off, false, Some(&ps_abbrev)).4);
         assert!(!compute_overwrite_flags(&base, &depth_off, false, Some(&ps_no_symtab)).4);
         assert!(!compute_overwrite_flags(&base, &depth_off, false, Some(&ps_coverage)).4);
         assert!(!compute_overwrite_flags(&base, &depth_off, false, Some(&vs_clean)).4);
         assert!(!compute_overwrite_flags(&base, &depth_off, false, Some(b"not dxil")).4);
+    }
+
+    #[test]
+    fn dxil_ps_no_discard_handles_define_abbrev_blockinfo_fnentry_and_real_dxc() {
+        const CHAR6: &[u8; 64] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._";
+        fn char6_code(b: u8) -> u64 {
+            CHAR6.iter().position(|&c| c == b).unwrap() as u64
+        }
+        struct BcWriter {
+            bytes: Vec<u8>,
+            cur: u64,
+            bits: u32,
+            stack: Vec<(u32, usize)>,
+        }
+        impl BcWriter {
+            fn new() -> Self {
+                Self { bytes: b"\x42\x43\xC0\xDE".to_vec(), cur: 0, bits: 0, stack: Vec::new() }
+            }
+            fn width(&self) -> u32 {
+                self.stack.last().map_or(2, |b| b.0)
+            }
+            fn emit(&mut self, v: u64, w: u32) {
+                self.cur |= v << self.bits;
+                self.bits += w;
+                while self.bits >= 32 {
+                    self.bytes.extend_from_slice(&(self.cur as u32).to_le_bytes());
+                    self.cur >>= 32;
+                    self.bits -= 32;
+                }
+            }
+            fn vbr(&mut self, mut v: u64, w: u32) {
+                let hi = 1u64 << (w - 1);
+                while v >= hi {
+                    self.emit((v & (hi - 1)) | hi, w);
+                    v >>= w - 1;
+                }
+                self.emit(v, w);
+            }
+            fn align(&mut self) {
+                if self.bits > 0 {
+                    self.bytes.extend_from_slice(&(self.cur as u32).to_le_bytes());
+                    self.cur = 0;
+                    self.bits = 0;
+                }
+            }
+            fn enter(&mut self, id: u64, w: u32) {
+                self.emit(1, self.width());
+                self.vbr(id, 8);
+                self.vbr(u64::from(w), 4);
+                self.align();
+                self.bytes.extend_from_slice(&0u32.to_le_bytes());
+                self.stack.push((w, self.bytes.len()));
+            }
+            fn exit(&mut self) {
+                self.emit(0, self.width());
+                self.align();
+                let (_, start) = self.stack.pop().unwrap();
+                let words = ((self.bytes.len() - start) / 4) as u32;
+                self.bytes[start - 4..start].copy_from_slice(&words.to_le_bytes());
+            }
+            fn unabbrev(&mut self, code: u64, ops: &[u64]) {
+                self.emit(3, self.width());
+                self.vbr(code, 6);
+                self.vbr(ops.len() as u64, 6);
+                for &o in ops {
+                    self.vbr(o, 6);
+                }
+            }
+            fn define_abbrev_char6_entry(&mut self, code_lit: u64) {
+                // [Lit(code_lit), VBR(8), Array, Char6]
+                self.emit(2, self.width());
+                self.vbr(4, 5);
+                self.emit(1, 1);
+                self.vbr(code_lit, 8);
+                self.emit(0, 1);
+                self.emit(2, 3);
+                self.vbr(8, 5);
+                self.emit(0, 1);
+                self.emit(3, 3);
+                self.emit(0, 1);
+                self.emit(4, 3);
+            }
+            fn define_abbrev_blob_entry(&mut self, code_lit: u64) {
+                // [Lit(code_lit), VBR(8), Blob]
+                self.emit(2, self.width());
+                self.vbr(3, 5);
+                self.emit(1, 1);
+                self.vbr(code_lit, 8);
+                self.emit(0, 1);
+                self.emit(2, 3);
+                self.vbr(8, 5);
+                self.emit(0, 1);
+                self.emit(5, 3);
+            }
+            fn emit_char6_entry(&mut self, abbrev_id: u64, val_id: u64, name: &[u8]) {
+                self.emit(abbrev_id, self.width());
+                self.vbr(val_id, 8);
+                self.vbr(name.len() as u64, 6);
+                for &b in name {
+                    self.emit(char6_code(b), 6);
+                }
+            }
+            fn emit_blob_entry(&mut self, abbrev_id: u64, val_id: u64, name: &[u8]) {
+                self.emit(abbrev_id, self.width());
+                self.vbr(val_id, 8);
+                self.vbr(name.len() as u64, 6);
+                self.align();
+                self.bytes.extend_from_slice(name);
+                while !self.bytes.len().is_multiple_of(4) {
+                    self.bytes.push(0);
+                }
+            }
+        }
+        fn wrap_ps_dxil(bc: Vec<u8>) -> Vec<u8> {
+            let total_size = 24 + bc.len();
+            let mut dxil_part = Vec::with_capacity(total_size);
+            dxil_part.extend_from_slice(&0x0000_0066u32.to_le_bytes()); // Pixel SM 6.6
+            dxil_part.extend_from_slice(&((total_size / 4) as u32).to_le_bytes());
+            dxil_part.extend_from_slice(b"DXIL");
+            dxil_part.extend_from_slice(&0x0001_0006u32.to_le_bytes());
+            dxil_part.extend_from_slice(&16u32.to_le_bytes());
+            dxil_part.extend_from_slice(&(bc.len() as u32).to_le_bytes());
+            dxil_part.extend_from_slice(&bc);
+            let mut out = vec![0u8; 36];
+            out[0..4].copy_from_slice(b"DXBC");
+            out[28..32].copy_from_slice(&1u32.to_le_bytes());
+            out[32..36].copy_from_slice(&36u32.to_le_bytes());
+            out.extend_from_slice(b"DXIL");
+            out.extend_from_slice(&(dxil_part.len() as u32).to_le_bytes());
+            out.extend_from_slice(&dxil_part);
+            let total = out.len() as u32;
+            out[24..28].copy_from_slice(&total.to_le_bytes());
+            out
+        }
+
+        // 1. Unabbreviated `dx.op.discard.` prefix is rejected.
+        let discard_prefix = test_dxil_container(0, &[b"main", b"dx.op.discard.f32"], true, false, None);
+        assert!(!dxil_ps_no_discard(&discard_prefix));
+
+        // 2. Local DEFINE_ABBREV with Array(Char6) for VST_CODE_ENTRY (clean vs discard).
+        for (name, want) in [(b"dx.op.storeOutput.f32".as_slice(), true), (b"dx.op.discard".as_slice(), false)] {
+            let mut w = BcWriter::new();
+            w.enter(8, 3);
+            w.enter(14, 4);
+            w.define_abbrev_char6_entry(1);
+            w.emit_char6_entry(4, 0, b"main");
+            w.emit_char6_entry(4, 1, name);
+            w.exit();
+            w.exit();
+            assert_eq!(dxil_ps_no_discard(&wrap_ps_dxil(w.bytes)), want);
+        }
+
+        // 3. BLOCKINFO_BLOCK (SETBID=14 + Char6 abbrev 4 + Blob abbrev 5) inside MODULE_BLOCK.
+        for (name, use_blob, want) in [
+            (b"dx.op.storeOutput.f32".as_slice(), false, true),
+            (b"dx.op.discard".as_slice(), false, false),
+            (b"dx.op.storeOutput.f32".as_slice(), true, true),
+            (b"dx.op.discard.i1".as_slice(), true, false),
+        ] {
+            let mut w = BcWriter::new();
+            w.enter(8, 3);
+            w.enter(0, 3);
+            w.unabbrev(1, &[14]); // SETBID VALUE_SYMTAB_BLOCK
+            w.define_abbrev_char6_entry(1);
+            w.define_abbrev_blob_entry(1);
+            w.exit();
+            // MODULE_BLOCK local DEFINE_ABBREV [Lit(1), Fixed(8)] and abbreviated MODULE_CODE_VERSION.
+            w.emit(2, w.width());
+            w.vbr(2, 5);
+            w.emit(1, 1);
+            w.vbr(1, 8);
+            w.emit(0, 1);
+            w.emit(1, 3);
+            w.vbr(8, 5);
+            w.emit(4, w.width());
+            w.emit(1, 8);
+            w.enter(14, 4);
+            if use_blob {
+                w.emit_blob_entry(5, 0, name);
+            } else {
+                w.emit_char6_entry(4, 0, name);
+            }
+            w.exit();
+            w.exit();
+            assert_eq!(dxil_ps_no_discard(&wrap_ps_dxil(w.bytes)), want);
+        }
+
+        // 4. VST_CODE_FNENTRY (code 3: [value_id, offset, ...name]) clean vs discard.
+        for (name, want) in [(b"main".as_slice(), true), (b"dx.op.discard".as_slice(), false)] {
+            let mut w = BcWriter::new();
+            w.enter(8, 3);
+            w.enter(14, 4);
+            let mut ops = vec![0, 12];
+            ops.extend(name.iter().map(|&b| u64::from(b)));
+            w.unabbrev(3, &ops);
+            w.exit();
+            w.exit();
+            assert_eq!(dxil_ps_no_discard(&wrap_ps_dxil(w.bytes)), want);
+        }
+
+        // 4b. Top-level BLOCKINFO_BLOCK + Array(Fixed(8)) + malformed DEFINE_ABBREV / unknown encoding.
+        {
+            let mut w = BcWriter::new();
+            w.enter(0, 3);
+            w.unabbrev(1, &[14]);
+            // [Lit(1), VBR(8), Array, Fixed(8)]
+            w.emit(2, w.width());
+            w.vbr(4, 5);
+            w.emit(1, 1);
+            w.vbr(1, 8);
+            w.emit(0, 1);
+            w.emit(2, 3);
+            w.vbr(8, 5);
+            w.emit(0, 1);
+            w.emit(3, 3);
+            w.emit(0, 1);
+            w.emit(1, 3);
+            w.vbr(8, 5);
+            w.exit();
+            w.enter(8, 3);
+            w.enter(14, 4);
+            w.emit(4, w.width());
+            w.vbr(0, 8);
+            w.vbr(4, 6);
+            for &b in b"main" {
+                w.emit(u64::from(b), 8);
+            }
+            w.exit();
+            w.exit();
+            assert!(dxil_ps_no_discard(&wrap_ps_dxil(w.bytes)));
+
+            let mut bad_enc = BcWriter::new();
+            bad_enc.enter(8, 3);
+            bad_enc.enter(14, 4);
+            bad_enc.emit(2, bad_enc.width());
+            bad_enc.vbr(1, 5);
+            bad_enc.emit(0, 1);
+            bad_enc.emit(6, 3); // invalid LLVM 3.7 encoding tag
+            bad_enc.exit();
+            bad_enc.exit();
+            assert!(!dxil_ps_no_discard(&wrap_ps_dxil(bad_enc.bytes)));
+
+            let mut bad_code = BcWriter::new();
+            bad_code.enter(8, 3);
+            bad_code.enter(14, 4);
+            bad_code.unabbrev(9, &[0]); // unknown symtab record code
+            bad_code.exit();
+            bad_code.exit();
+            assert!(!dxil_ps_no_discard(&wrap_ps_dxil(bad_code.bytes)));
+        }
+
+        // 5. Real dxc-compiled pixel `.dxil` fixtures (if present in fn2-p12-int/target/shader-replace).
+        let replace_dir = std::path::Path::new(
+            r"C:\projects\GTAVI CL\runs\worktrees\fn2-p12-int\target\shader-replace",
+        );
+        if replace_dir.is_dir() {
+            let mut checked = 0usize;
+            let mut clean = 0usize;
+            let mut discarded = 0usize;
+            for entry in std::fs::read_dir(replace_dir).unwrap() {
+                let path = entry.unwrap().path();
+                let Some(fname) = path.file_name().and_then(|n| n.to_str()) else { continue };
+                if !fname.ends_with(".pixel.dxil") {
+                    continue;
+                }
+                let bytes = std::fs::read(&path).unwrap();
+                let ok = dxil_ps_no_discard(&bytes);
+                checked += 1;
+                if ok {
+                    clean += 1;
+                } else {
+                    discarded += 1;
+                }
+                if fname == "1cd9bc634417a981.pixel.dxil" {
+                    assert!(ok, "{fname} has no discard or SV_Coverage");
+                } else if fname == "2d0cace65bc05bb2.pixel.dxil"
+                    || fname == "59b1ba494f18c894.pixel.dxil"
+                {
+                    assert!(!ok, "{fname} contains dx.op.discard");
+                }
+            }
+            assert!(checked >= 20, "expected >=20 pixel DXIL fixtures, got {checked}");
+            assert_eq!((clean, discarded), (8, 12), "unexpected clean/discard split across {checked} pixel DXILs");
+        }
     }
 
     #[test]

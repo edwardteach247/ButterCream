@@ -10061,49 +10061,43 @@ impl Sent {
         let srv_k = Arg::Srv as u8;
         let tbl_k = Arg::Table as u8;
         let l = &list.list;
-        for p in 0..SENT_INLINE {
-            let k = self.kinds[c][p];
-            if k == cbv_k || k == srv_k || k == tbl_k {
-                let val = self.values[c][p];
-                if val != 0 {
-                    // SAFETY: open list; active root CBV/SRV/table slot already bound with live VA/handle.
-                    unsafe {
-                        if k == cbv_k {
-                            if compute {
-                                l.SetComputeRootConstantBufferView(p as u32, val);
-                            } else {
-                                l.SetGraphicsRootConstantBufferView(p as u32, val);
-                            }
-                        } else if k == srv_k {
-                            if compute {
-                                l.SetComputeRootShaderResourceView(p as u32, val);
-                            } else {
-                                l.SetGraphicsRootShaderResourceView(p as u32, val);
-                            }
-                        } else {
-                            let h = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: val };
-                            if compute {
-                                l.SetComputeRootDescriptorTable(p as u32, h);
-                            } else {
-                                l.SetGraphicsRootDescriptorTable(p as u32, h);
-                            }
-                        }
-                    }
+        let q = pod_queue_id(list);
+        let skip_com = pod_skip_worker_com(list.id());
+        let bind_one = |kind: u8, param: u32, val: u64| {
+            let hk = if kind == cbv_k {
+                if compute {
+                    crate::host::frame_compiler::BIND_CMP_CBV
+                } else {
+                    crate::host::frame_compiler::BIND_GFX_CBV
                 }
-            }
-        }
-        for (idx, &(k, val)) in self.extra[c].iter().enumerate() {
-            if (k == cbv_k || k == srv_k || k == tbl_k) && val != 0 {
-                let param = (SENT_INLINE + idx) as u32;
+            } else if kind == srv_k {
+                if compute {
+                    crate::host::frame_compiler::BIND_CMP_SRV
+                } else {
+                    crate::host::frame_compiler::BIND_GFX_SRV
+                }
+            } else if compute {
+                crate::host::frame_compiler::BIND_CMP_TABLE
+            } else {
+                crate::host::frame_compiler::BIND_GFX_TABLE
+            };
+            crate::host::frame_compiler::pod_record_bind_table(
+                list.id(),
+                q,
+                hk,
+                param as u16,
+                val,
+            );
+            if !skip_com {
                 // SAFETY: open list; active root CBV/SRV/table slot already bound with live VA/handle.
                 unsafe {
-                    if k == cbv_k {
+                    if kind == cbv_k {
                         if compute {
                             l.SetComputeRootConstantBufferView(param, val);
                         } else {
                             l.SetGraphicsRootConstantBufferView(param, val);
                         }
-                    } else if k == srv_k {
+                    } else if kind == srv_k {
                         if compute {
                             l.SetComputeRootShaderResourceView(param, val);
                         } else {
@@ -10118,6 +10112,20 @@ impl Sent {
                         }
                     }
                 }
+            }
+        };
+        for p in 0..SENT_INLINE {
+            let k = self.kinds[c][p];
+            if k == cbv_k || k == srv_k || k == tbl_k {
+                let val = self.values[c][p];
+                if val != 0 {
+                    bind_one(k, p as u32, val);
+                }
+            }
+        }
+        for (idx, &(k, val)) in self.extra[c].iter().enumerate() {
+            if (k == cbv_k || k == srv_k || k == tbl_k) && val != 0 {
+                bind_one(k, (SENT_INLINE + idx) as u32, val);
             }
         }
     }
@@ -10265,6 +10273,9 @@ impl Sent {
     /// after an in-line mid-list `gather_cs` clobbered the compute root signature.
     unsafe fn rebind_all_compute(&self, list: &HostList) {
         let c = 1usize;
+        let id = list.id();
+        let q = pod_queue_id(list);
+        let skip_com = pod_skip_worker_com(id);
         for p in 0..SENT_INLINE {
             let k = self.kinds[c][p];
             if k == 0 {
@@ -10274,31 +10285,87 @@ impl Sent {
             let val = self.values[c][p];
             unsafe {
                 if k == Arg::Srv as u8 {
-                    list.list.SetComputeRootShaderResourceView(param, val);
+                    crate::host::frame_compiler::pod_record_bind_table(
+                        id,
+                        q,
+                        crate::host::frame_compiler::BIND_CMP_SRV,
+                        param as u16,
+                        val,
+                    );
+                    if !skip_com {
+                        list.list.SetComputeRootShaderResourceView(param, val);
+                    }
                 } else if k == Arg::Cbv as u8 {
-                    list.list.SetComputeRootConstantBufferView(param, val);
+                    crate::host::frame_compiler::pod_record_bind_table(
+                        id,
+                        q,
+                        crate::host::frame_compiler::BIND_CMP_CBV,
+                        param as u16,
+                        val,
+                    );
+                    if !skip_com {
+                        list.list.SetComputeRootConstantBufferView(param, val);
+                    }
                 } else if k == Arg::Uav as u8 {
-                    list.list.SetComputeRootUnorderedAccessView(param, val);
+                    crate::host::frame_compiler::pod_record_bind_table(
+                        id,
+                        q,
+                        crate::host::frame_compiler::BIND_CMP_UAV,
+                        param as u16,
+                        val,
+                    );
+                    if !skip_com {
+                        list.list.SetComputeRootUnorderedAccessView(param, val);
+                    }
                 } else if k == Arg::Table as u8 {
-                    list.list
-                        .SetComputeRootDescriptorTable(param, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: val });
+                    crate::host::frame_compiler::pod_record_bind_table(
+                        id,
+                        q,
+                        crate::host::frame_compiler::BIND_CMP_TABLE,
+                        param as u16,
+                        val,
+                    );
+                    if !skip_com {
+                        list.list
+                            .SetComputeRootDescriptorTable(param, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: val });
+                    }
                 } else if k == Arg::Constants as u8 {
                     let s = self.const_slot[c][p];
                     if s != u8::MAX {
                         let ic = &self.inline_consts[c][s as usize];
                         if ic.len > 0 {
-                            list.list.SetComputeRoot32BitConstants(
-                                param,
-                                u32::from(ic.len),
-                                ic.words.as_ptr().cast(),
+                            crate::host::frame_compiler::pod_record_root_constants(
+                                id,
+                                q,
+                                true,
+                                param as u16,
                                 0,
+                                &ic.words[..usize::from(ic.len)],
                             );
+                            if !skip_com {
+                                list.list.SetComputeRoot32BitConstants(
+                                    param,
+                                    u32::from(ic.len),
+                                    ic.words.as_ptr().cast(),
+                                    0,
+                                );
+                            }
                         }
                     } else if let Some(w) = self.words[c].get(p)
                         && !w.is_empty()
                     {
-                        list.list
-                            .SetComputeRoot32BitConstants(param, w.len() as u32, w.as_ptr().cast(), 0);
+                        crate::host::frame_compiler::pod_record_root_constants(
+                            id,
+                            q,
+                            true,
+                            param as u16,
+                            0,
+                            w,
+                        );
+                        if !skip_com {
+                            list.list
+                                .SetComputeRoot32BitConstants(param, w.len() as u32, w.as_ptr().cast(), 0);
+                        }
                     }
                 }
             }
@@ -10310,20 +10377,66 @@ impl Sent {
             let param = (SENT_INLINE + idx) as u32;
             unsafe {
                 if k == Arg::Srv as u8 {
-                    list.list.SetComputeRootShaderResourceView(param, val);
+                    crate::host::frame_compiler::pod_record_bind_table(
+                        id,
+                        q,
+                        crate::host::frame_compiler::BIND_CMP_SRV,
+                        param as u16,
+                        val,
+                    );
+                    if !skip_com {
+                        list.list.SetComputeRootShaderResourceView(param, val);
+                    }
                 } else if k == Arg::Cbv as u8 {
-                    list.list.SetComputeRootConstantBufferView(param, val);
+                    crate::host::frame_compiler::pod_record_bind_table(
+                        id,
+                        q,
+                        crate::host::frame_compiler::BIND_CMP_CBV,
+                        param as u16,
+                        val,
+                    );
+                    if !skip_com {
+                        list.list.SetComputeRootConstantBufferView(param, val);
+                    }
                 } else if k == Arg::Uav as u8 {
-                    list.list.SetComputeRootUnorderedAccessView(param, val);
+                    crate::host::frame_compiler::pod_record_bind_table(
+                        id,
+                        q,
+                        crate::host::frame_compiler::BIND_CMP_UAV,
+                        param as u16,
+                        val,
+                    );
+                    if !skip_com {
+                        list.list.SetComputeRootUnorderedAccessView(param, val);
+                    }
                 } else if k == Arg::Table as u8 {
-                    list.list
-                        .SetComputeRootDescriptorTable(param, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: val });
+                    crate::host::frame_compiler::pod_record_bind_table(
+                        id,
+                        q,
+                        crate::host::frame_compiler::BIND_CMP_TABLE,
+                        param as u16,
+                        val,
+                    );
+                    if !skip_com {
+                        list.list
+                            .SetComputeRootDescriptorTable(param, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: val });
+                    }
                 } else if k == Arg::Constants as u8
                     && let Some(w) = self.words[c].get(param as usize)
                     && !w.is_empty()
                 {
-                    list.list
-                        .SetComputeRoot32BitConstants(param, w.len() as u32, w.as_ptr().cast(), 0);
+                    crate::host::frame_compiler::pod_record_root_constants(
+                        id,
+                        q,
+                        true,
+                        param as u16,
+                        0,
+                        w,
+                    );
+                    if !skip_com {
+                        list.list
+                            .SetComputeRoot32BitConstants(param, w.len() as u32, w.as_ptr().cast(), 0);
+                    }
                 }
             }
         }
@@ -12698,7 +12811,9 @@ impl State {
             false
         };
         if pod_on && !pod_rt_ok {
-            // FN2-W1-INTEGRATE: cmd_sink::materialize_prefix_for_fallback(list.id())
+            list.materialize_pod_prefix(
+                crate::host::frame_compiler::PodFallbackReason::RtvDsv,
+            );
         }
         if !pod_on || !pod_rt_ok || !pod_skip_worker_com(list.id()) {
             unsafe {
@@ -13129,9 +13244,7 @@ impl State {
     /// the next draw or dispatch sets the heaps, root signatures and
     /// pipeline, and the fixed-function state the title set is set again.
     pub(crate) fn after_foreign(&mut self, list: &HostList) {
-        // FN2-W1-INTEGRATE: cmd_sink::materialize_prefix_for_fallback(list.id())
-        crate::host::frame_compiler::mark_pod_fallback_reason(
-            list.id(),
+        list.materialize_pod_prefix(
             crate::host::frame_compiler::PodFallbackReason::Other,
         );
         self.flush_mdei(list);
@@ -13154,13 +13267,11 @@ impl State {
             .is_some_and(|p| p.stages.iter().any(|s| s.shader.composite));
         let Some(record) = self.target_views.first().copied().filter(|_| composite) else { return };
         let Some(target) = crate::resource::host_resource(record.resource) else { return };
+        list.materialize_pod_prefix(
+            crate::host::frame_compiler::PodFallbackReason::Other,
+        );
         if let Some(kept_heaps) = crate::postfx::record(list, target, record.desc()) {
             if kept_heaps {
-                // FN2-W1-INTEGRATE: call frame_compiler::pod_record_postfx_hook(...) or cmd_sink::materialize_prefix_for_fallback(list.id())
-                crate::host::frame_compiler::mark_pod_fallback_reason(
-                    list.id(),
-                    crate::host::frame_compiler::PodFallbackReason::Other,
-                );
                 self.set_again_after_plane_pass();
             } else {
                 self.after_foreign(list);
@@ -13592,7 +13703,9 @@ impl State {
                                     &pod[..slice.len()],
                                 );
                             } else {
-                                // FN2-W1-INTEGRATE: cmd_sink::materialize_prefix_for_fallback(list.id())
+                                list.materialize_pod_prefix(
+                                    crate::host::frame_compiler::PodFallbackReason::Other,
+                                );
                             }
                         }
                         if !vb_pod_ok || !pod_skip_worker_com(list.id()) {
@@ -15643,7 +15756,9 @@ impl State {
                         );
                     }
                     if !pod_uav_ok {
-                        // FN2-W1-INTEGRATE: cmd_sink::materialize_prefix_for_fallback(list.id())
+                        list.materialize_pod_prefix(
+                            crate::host::frame_compiler::PodFallbackReason::TexBarrier,
+                        );
                     }
                 }
                 if !pod_uav_ok || !pod_skip_worker_com(list.id()) {
@@ -16507,6 +16622,9 @@ impl State {
         };
         let native = crate::native::any_on() && self.native_dispatch(list, p, dx, dy, dz);
         let ser_dispatched = if !native && let Some(ser) = p.ser.as_ref() {
+            list.materialize_pod_prefix(
+                crate::host::frame_compiler::PodFallbackReason::Other,
+            );
             self.dispatch_ser_cold(list, p, ser, dx, dy, dz, rt_synced_before)
         } else {
             false
@@ -16517,8 +16635,9 @@ impl State {
                 && !p.post_temporal_barrier
                 && !crate::gametaa::follows(p);
             if crate::host::frame_compiler::enabled() && !pod_safe {
-                // FN2-W1-INTEGRATE: cmd_sink::materialize_prefix_for_fallback(list.id())
-                crate::host::frame_compiler::mark_pod_fallback(list.id());
+                list.materialize_pod_prefix(
+                    crate::host::frame_compiler::PodFallbackReason::Other,
+                );
             }
             self.sent.sync_cbvs(list, true);
             let max_x = if dy == 1 && dz == 1 {
@@ -16608,9 +16727,6 @@ impl State {
                     }
                 }
             }
-        } else if ser_dispatched && crate::host::frame_compiler::enabled() {
-            // FN2-W1-INTEGRATE: call frame_compiler::pod_record_ser_dispatch(...) or cmd_sink::materialize_prefix_for_fallback(list.id())
-            crate::host::frame_compiler::mark_pod_fallback(list.id());
         }
         if rt_order.after {
             crate::barriers::full(list);
@@ -17903,6 +18019,9 @@ impl State {
             if p.any_stores {
                 list.note_prior_gpu_write();
             }
+            if crate::barriers::discard_zero::dag_overwrite_elide_enabled() {
+                self.taint_bound_targets_for_discard(list, false);
+            }
             list.note_draw_work(if precise_gfx_uav_stage() { p.any_uav_writes } else { true });
             crate::barriers::loom_work(list);
             self.sent.sync_cbvs(list, false);
@@ -17922,9 +18041,7 @@ impl State {
                     }
                 }
                 crate::legacy::MeshExec::CornerVs { vertices_per_group } => {
-                    // FN2-W1-INTEGRATE: call frame_compiler::pod_record_corner_mesh(...) or cmd_sink::materialize_prefix_for_fallback(list.id())
-                    crate::host::frame_compiler::mark_pod_fallback_reason(
-                        list.id(),
+                    list.materialize_pod_prefix(
                         crate::host::frame_compiler::PodFallbackReason::DispatchMesh,
                     );
                     if vertices_per_group != 0 && mx != 0 {
@@ -17933,9 +18050,7 @@ impl State {
                     }
                 }
                 crate::legacy::MeshExec::ExpandedCs(ref pipe) => {
-                    // FN2-W1-INTEGRATE: call frame_compiler::pod_record_expanded_mesh(...) or cmd_sink::materialize_prefix_for_fallback(list.id())
-                    crate::host::frame_compiler::mark_pod_fallback_reason(
-                        list.id(),
+                    list.materialize_pod_prefix(
                         crate::host::frame_compiler::PodFallbackReason::DispatchMesh,
                     );
                     let _ = self.dispatch_expanded_mesh_cold(list, p, pipe, mx);
@@ -19999,7 +20114,8 @@ impl State {
                         hv_range.and_then(|(start, end)| {
                             (address >= start
                                 && address.saturating_add(u64::from(size)) <= end
-                                && (address - start).is_multiple_of(16))
+                                && (address - start).is_multiple_of(16)
+                                && !crate::heapfeed::overlaps_l0_subrange(address, u64::from(size)))
                             .then(|| Entry {
                                 word: larp_shader::emit::CONSTANTS_IN_HEAP | (((address - start) / 16) as u32),
                                 owed: false,
@@ -20483,7 +20599,8 @@ impl State {
                             hv_range.and_then(|(start, end)| {
                                 (address >= start
                                     && address.saturating_add(u64::from(size)) <= end
-                                    && (address - start).is_multiple_of(16))
+                                    && (address - start).is_multiple_of(16)
+                                    && !crate::heapfeed::overlaps_l0_subrange(address, u64::from(size)))
                                 .then(|| {
                                     const { assert!((larp_shader::emit::CONSTANTS_IN_HEAP as i32) < 0); }
                                     let word = larp_shader::emit::CONSTANTS_IN_HEAP | (((address - start) / 16) as u32);
@@ -24134,6 +24251,25 @@ impl State {
                 list.note_prior_gpu_write();
                 self.clear_rect_indirect_cache();
             }
+            // Evaluate full-RT overwrite proof BEFORE tainting bound targets (`FN2-MEM.5`).
+            if crate::barriers::discard_zero::dag_overwrite_elide_enabled() {
+                let mut proven_rt0 = false;
+                if hud.is_none()
+                    && frontend.is_none()
+                    && movie.is_none()
+                    && let Some(p) = prepared
+                {
+                    let is_fullscreen = is_fullscreen_draw(
+                        count,
+                        instances,
+                        self.topology == RECTANGLES,
+                        rect_mode,
+                        vertices,
+                    );
+                    proven_rt0 = self.try_record_full_overwrite_draw(list, p, is_fullscreen);
+                }
+                self.taint_bound_targets_for_discard(list, proven_rt0);
+            }
             list.note_draw_work(writes_uav);
             crate::query::before_draw(list);
             crate::host::frame_compiler::pod_record_draw(
@@ -24155,19 +24291,6 @@ impl State {
                     list.list
                         .DrawInstanced(count, instances, from, first_instance)
                 };
-            }
-            if hud.is_none()
-                && frontend.is_none()
-                && movie.is_none()
-                && crate::barriers::discard_zero::dag_overwrite_elide_enabled()
-                && list.has_pending_discards()
-                && let Some(p) = prepared
-            {
-                self.try_record_full_overwrite_draw(
-                    list,
-                    p,
-                    count == 3 && instances == 1 && !cpu_rects && !expand_rects,
-                );
             }
             if pass_hoist_should_latch_drawn(
                 mdei_pass_hoist_mode(),
@@ -24197,6 +24320,32 @@ impl State {
         }
     }
 
+    /// Records resource-targeted fail-closed discard taints for every currently bound
+    /// RTV (optionally skipping RT0 when just proven by a fullscreen opaque draw) and
+    /// DSV, leaving unrelated pending `RENDER_TARGET`/`DEPTH_STENCIL_WRITE` discards
+    /// untouched (`FN2-MEM.5` cross-list overwrite elision).
+    #[cold]
+    #[inline(never)]
+    fn taint_bound_targets_for_discard(&self, list: &HostList, skip_rt0: bool) {
+        let start = usize::from(skip_rt0);
+        for record in self.target_views.iter().skip(start) {
+            if let Some(tex) = crate::resource::host_resource(record.resource) {
+                crate::barriers::graph::taint_pending_discards_for_resource_on(
+                    list,
+                    tex.as_raw() as usize,
+                );
+            }
+        }
+        if let Some(record) = self.depth_view
+            && let Some(tex) = crate::resource::host_resource(record.resource)
+        {
+            crate::barriers::graph::taint_pending_discards_for_resource_on(
+                list,
+                tex.as_raw() as usize,
+            );
+        }
+    }
+
     /// V7-E2 / FN2-MEM.5 (`LARP_DAG_OVERWRITE_ELIDE=1`, strictly default OFF & fail-closed):
     /// invokes `barriers::graph::record_full_overwrite_draw_on` only when a single
     /// non-MSAA RT with full viewport/scissor receives a fullscreen opaque unmasked draw
@@ -24209,32 +24358,30 @@ impl State {
         list: &HostList,
         p: &HostPipeline,
         is_fullscreen: bool,
-    ) {
-        if !is_fullscreen
-            || p.samples != 1
-            || !full_overwrite_pso_eligible(
-                p.alpha_blend,
-                p.rt0_blend_enabled,
-                p.logic_op_enabled,
-                p.rt0_color_write_mask,
-                p.no_depth_stencil_reject,
-                p.no_shader_discard,
-            )
-            || self.depth != 0
-            || self.target_views.len() != 1
-            || self.viewports.len() != 1
-            || self.scissors.len() != 1
-        {
-            return;
+    ) -> bool {
+        if !full_overwrite_draw_eligible(
+            is_fullscreen,
+            p.samples,
+            p.alpha_blend,
+            p.rt0_blend_enabled,
+            p.logic_op_enabled,
+            p.rt0_color_write_mask,
+            p.no_depth_stencil_reject,
+            p.no_shader_discard,
+            self.target_views.len(),
+            self.viewports.len(),
+            self.scissors.len(),
+        ) {
+            return false;
         }
         let record = self.target_views[0];
         let Some(texture) = crate::resource::host_resource(record.resource) else {
-            return;
+            return false;
         };
         // SAFETY: live host texture.
         let tex_desc = unsafe { texture.GetDesc() };
         if tex_desc.MipLevels != 1 || tex_desc.DepthOrArraySize != 1 || tex_desc.SampleDesc.Count != 1 {
-            return;
+            return false;
         }
         let vp = self.viewports[0];
         let sc = self.scissors[0];
@@ -24259,9 +24406,9 @@ impl State {
             },
         };
         if !full_vp_sc || !full_rtv_desc {
-            return;
+            return false;
         }
-        let _ = crate::barriers::graph::record_full_overwrite_draw_on(
+        crate::barriers::graph::record_full_overwrite_draw_on(
             list,
             texture.as_raw() as usize,
             tex_desc.Format.0 as u32,
@@ -24275,7 +24422,7 @@ impl State {
             p.no_shader_discard,
             is_fullscreen,
             true,
-        );
+        ) > 0
     }
 
     /// A title draw on `list`, recorded on the host if `ran`: the title's
@@ -24727,6 +24874,21 @@ impl State {
                 list.note_prior_gpu_write();
                 self.clear_rect_indirect_cache();
             }
+            // Evaluate full-RT overwrite proof BEFORE tainting bound targets (`FN2-MEM.5`).
+            if crate::barriers::discard_zero::dag_overwrite_elide_enabled() {
+                let mut proven_rt0 = false;
+                if hud.is_none() && movie.is_none() {
+                    let is_fullscreen = is_fullscreen_draw(
+                        indices,
+                        instances,
+                        self.topology == RECTANGLES,
+                        p.rects,
+                        indices,
+                    );
+                    proven_rt0 = self.try_record_full_overwrite_draw(list, p, is_fullscreen);
+                }
+                self.taint_bound_targets_for_discard(list, proven_rt0);
+            }
             list.note_draw_work(writes_uav);
             self.sent.sync_cbvs(list, false);
             crate::query::before_draw(list);
@@ -24775,14 +24937,6 @@ impl State {
                             .DrawIndexedInstanced(indices, instances, first, base, first_instance)
                     }
                 };
-            }
-            if hud.is_none()
-                && movie.is_none()
-                && !expand_rects
-                && crate::barriers::discard_zero::dag_overwrite_elide_enabled()
-                && list.has_pending_discards()
-            {
-                self.try_record_full_overwrite_draw(list, p, indices == 3 && instances == 1);
             }
             if pass_hoist_should_latch_drawn(mdei_pass_hoist_mode(), p.any_stores || p.any_uav_writes) {
                 self.pass_has_drawn = true;
@@ -26189,6 +26343,9 @@ impl State {
             }
             self.before_fsr_reactive_target(list, p);
             self.sent.sync_cbvs(list, kind == DISPATCH);
+            if crate::barriers::discard_zero::dag_overwrite_elide_enabled() {
+                self.taint_bound_targets_for_discard(list, false);
+            }
             list.note_draw_work(if precise_gfx_uav_stage() { p.any_uav_writes } else { true });
             if pass_hoist_should_latch_drawn(mdei_pass_hoist_mode(), p.any_stores || p.any_uav_writes) {
                 self.pass_has_drawn = true;
@@ -26244,9 +26401,7 @@ impl State {
                         ID3D12CommandSignature::from_raw_borrowed(&signature_raw),
                     ) {
                         (Some(bounded), Some(signature)) => {
-                            // FN2-W1-INTEGRATE: call frame_compiler::pod_record_rt_pso1_execute_indirect(...) or cmd_sink::materialize_prefix_for_fallback(list.id())
-                            crate::host::frame_compiler::mark_pod_fallback_reason(
-                                list.id(),
+                            list.materialize_pod_prefix(
                                 crate::host::frame_compiler::PodFallbackReason::Indirect,
                             );
                             list4.SetPipelineState1(ser.state_object());
@@ -26273,6 +26428,9 @@ impl State {
                     && (crate::rrraw::armed() || crate::rrraw::state::watching())
                     && let Some(program) = p.raw_program()
                 {
+                    list.materialize_pod_prefix(
+                        crate::host::frame_compiler::PodFallbackReason::Indirect,
+                    );
                     // SAFETY: `bounded_raw` and `counter_raw` remain alive through this call.
                     unsafe {
                         ID3D12Resource::from_raw_borrowed(&bounded_raw).and_then(|bounded| {
@@ -26296,9 +26454,7 @@ impl State {
                     None
                 };
                 if matches!(raw_gate, Some(Ok(_))) {
-                    // FN2-W1-INTEGRATE: cmd_sink::materialize_prefix_for_fallback(list.id())
-                    crate::host::frame_compiler::mark_pod_fallback_reason(
-                        list.id(),
+                    list.materialize_pod_prefix(
                         crate::host::frame_compiler::PodFallbackReason::Indirect,
                     );
                     self.host_pipeline = 0;
@@ -27728,6 +27884,9 @@ impl State {
                 list.note_prior_gpu_write();
                 self.clear_rect_indirect_cache();
             }
+            if crate::barriers::discard_zero::dag_overwrite_elide_enabled() {
+                self.taint_bound_targets_for_discard(list, false);
+            }
             list.note_draw_work(writes_uav);
             crate::query::before_draw(list);
             crate::host::frame_compiler::pod_record_draw(
@@ -28220,11 +28379,6 @@ impl State {
         // staged pre-pass indirect runs under ONE single coalesced `gather_cs`
         // strictly BEFORE Draw #0 and latch `self.pass_has_drawn = true`.
         if self.mdei_run.prepass_pending {
-            // FN2-W1-INTEGRATE: call frame_compiler::pod_record_indirect_gather(...) or cmd_sink::materialize_prefix_for_fallback(list.id())
-            crate::host::frame_compiler::mark_pod_fallback_reason(
-                list.id(),
-                crate::host::frame_compiler::PodFallbackReason::Indirect,
-            );
             let baseline = self.snapshot_prepass_entry(0, 0, 0, 0, kind, false, false, corner_vpg);
             debug_assert!(
                 baseline.is_some(),
@@ -28247,6 +28401,9 @@ impl State {
             list.note_compute_work();
         } else {
             crate::barriers::loom_work(list);
+            if crate::barriers::discard_zero::dag_overwrite_elide_enabled() {
+                self.taint_bound_targets_for_discard(list, false);
+            }
             list.note_draw_work(if precise_gfx_uav_stage() { writes_uav } else { true });
         }
 
@@ -28293,11 +28450,6 @@ impl State {
                 // SAFETY: open list, immortal plain signature, live source buffer held by `list.hold_copy` / `rect_indirect_cache`.
                 unsafe {
                     if corner_vpg != 0 {
-                        // FN2-W1-INTEGRATE: call frame_compiler::pod_record_corner_mesh_indirect(...) or cmd_sink::materialize_prefix_for_fallback(list.id())
-                        crate::host::frame_compiler::mark_pod_fallback_reason(
-                            list.id(),
-                            crate::host::frame_compiler::PodFallbackReason::Indirect,
-                        );
                         let d0_stride = self.mdei_run.corner_d0_stride;
                         let d0_args = self.mdei_run.corner_d0_arguments;
                         let opt_on = crate::indirect::corner_indirect_opt_enabled();
@@ -28339,10 +28491,18 @@ impl State {
                             None
                         };
                         if let Some((_dst, dst_raw, dst_at, did_compute)) = expanded {
+                            let skip_com = pod_skip_worker_com(list.id());
                             if did_compute {
                                 let pso_ptr = self.mdei_run.pso_raw as *mut std::ffi::c_void;
                                 if let Some(pso) = ID3D12PipelineState::from_raw_borrowed(&pso_ptr) {
-                                    list.list.SetPipelineState(pso);
+                                    crate::host::frame_compiler::pod_record_pso(
+                                        list.id(),
+                                        pod_queue_id(list),
+                                        pso,
+                                    );
+                                    if !skip_com {
+                                        list.list.SetPipelineState(pso);
+                                    }
                                     self.host_pipeline = self.mdei_run.pso_raw;
                                 } else {
                                     self.host_pipeline = 0;
@@ -28358,7 +28518,18 @@ impl State {
                                 list.note_program(|| {
                                     format!("{} corner_vpg={corner_vpg} n=1", self.program_text("mdei_solo"))
                                 });
-                                list.list.ExecuteIndirect(sig, 1, dst_buf, dst_at, None, 0);
+                                crate::host::frame_compiler::pod_record_execute_indirect(
+                                    list.id(),
+                                    pod_queue_id(list),
+                                    sig,
+                                    1,
+                                    dst_buf,
+                                    dst_at,
+                                    None,
+                                );
+                                if !skip_com {
+                                    list.list.ExecuteIndirect(sig, 1, dst_buf, dst_at, None, 0);
+                                }
                             }
                         }
                     } else if infinite_gpu_sim() == InfiniteGpuSim::Tiny && kind == 2 {
@@ -28411,15 +28582,6 @@ impl State {
             }
             self.finish_mdei_flush(list, kind, compute, writes_uav, window_visibility_barrier);
             return;
-        }
-
-        // Non-direct multi-draw MDEI runs compute gather inside `indirect.rs`; keep it fail-closed.
-        if !direct {
-            // FN2-W1-INTEGRATE: call frame_compiler::pod_record_mdei_gather(...) or cmd_sink::materialize_prefix_for_fallback(list.id())
-            crate::host::frame_compiler::mark_pod_fallback_reason(
-                list.id(),
-                crate::host::frame_compiler::PodFallbackReason::Indirect,
-            );
         }
 
         if n >= min_run && self.try_emit_mdei_batch(list, kind, compute, direct, false) == MdeiEmitOutcome::Emitted {
@@ -28581,6 +28743,8 @@ impl State {
             {
                 let pso_ptr = self.mdei_run.pso_raw as *mut std::ffi::c_void;
                 let orig_pso = ID3D12PipelineState::from_raw_borrowed(&pso_ptr);
+                let id = list.id();
+                let q = pod_queue_id(list);
                 let mut did_compute = false;
                 for idx in 0..n {
                     let d = &self.mdei_run.draws[idx];
@@ -28601,6 +28765,7 @@ impl State {
                                 });
                             self.sent.constants(list, false, u32::from(param), slice);
                         }
+                        let skip_com = pod_skip_worker_com(id);
                         let vbv_slice = &self.mdei_run.vbv_entries
                             [d.vbv_off as usize..d.vbv_off as usize + usize::from(d.vbv_len)];
                         for &slot in &union_vbv_slots[..usize::from(union_vbv_len)] {
@@ -28608,7 +28773,19 @@ impl State {
                                 .iter()
                                 .find(|&&(s, _)| s == slot)
                                 .map_or(self.mdei_run.base_vbvs[usize::from(slot)], |&(_, v)| v);
-                            list.list.IASetVertexBuffers(u32::from(slot), Some(&[view]));
+                            crate::host::frame_compiler::pod_record_vertex_buffers(
+                                id,
+                                q,
+                                u16::from(slot),
+                                &[crate::host::frame_compiler::VertexBufferViewPod {
+                                    gpu_va: view.BufferLocation,
+                                    size_bytes: view.SizeInBytes,
+                                    stride_bytes: view.StrideInBytes,
+                                }],
+                            );
+                            if !skip_com {
+                                list.list.IASetVertexBuffers(u32::from(slot), Some(&[view]));
+                            }
                         }
                         if union_has_ibv {
                             let view = if d.ibv_idx != u16::MAX {
@@ -28616,7 +28793,18 @@ impl State {
                             } else {
                                 self.mdei_run.base_ibv
                             };
-                            list.list.IASetIndexBuffer(Some(&view));
+                            crate::host::frame_compiler::pod_record_index_buffer(
+                                id,
+                                q,
+                                crate::host::frame_compiler::IndexBufferViewPod {
+                                    gpu_va: view.BufferLocation,
+                                    size_bytes: view.SizeInBytes,
+                                    format: view.Format.0 as u32,
+                                },
+                            );
+                            if !skip_com {
+                                list.list.IASetIndexBuffer(Some(&view));
+                            }
                         }
                     }
                     let src_raw = self.mdei_run.buf_raws[usize::from(d.src_buf_idx)] as *mut std::ffi::c_void;
@@ -28630,15 +28818,24 @@ impl State {
                             corner_vpg,
                         )
                     {
+                        let skip_com = pod_skip_worker_com(id);
                         did_compute = true;
                         if let Some(pso) = orig_pso {
-                            list.list.SetPipelineState(pso);
+                            crate::host::frame_compiler::pod_record_pso(id, q, pso);
+                            if !skip_com {
+                                list.list.SetPipelineState(pso);
+                            }
                         }
                         #[cfg(not(feature = "diagnostics"))]
                         list.note_program(|| {
                             format!("{} corner_vpg={corner_vpg} idx={idx}/{n}", self.program_text("mdei_solo"))
                         });
-                        list.list.ExecuteIndirect(sig, 1, &dst_buf, dst_at, None, 0);
+                        crate::host::frame_compiler::pod_record_execute_indirect(
+                            id, q, sig, 1, &dst_buf, dst_at, None,
+                        );
+                        if !skip_com {
+                            list.list.ExecuteIndirect(sig, 1, &dst_buf, dst_at, None, 0);
+                        }
                     }
                 }
                 if did_compute {
@@ -28653,11 +28850,31 @@ impl State {
             } else if let Some(sig) = ID3D12CommandSignature::from_raw_borrowed(&plain_sig_raw) {
                 let tiny_dispatch = infinite_gpu_sim() == InfiniteGpuSim::Tiny && kind == 2;
                 let tiny_mesh = infinite_gpu_sim() == InfiniteGpuSim::Tiny && kind == 10;
+                let id = list.id();
+                let q = pod_queue_id(list);
+                let skip_com = pod_skip_worker_com(id);
                 let d0 = &self.mdei_run.draws[0];
                 if tiny_dispatch {
-                    list.list.Dispatch(1, 1, 1);
+                    crate::host::frame_compiler::pod_record_dispatch(
+                        id,
+                        q,
+                        crate::host::frame_arena::DispatchOp {
+                            pso_id: 0,
+                            groups_x: 1,
+                            groups_y: 1,
+                            groups_z: 1,
+                            pass_id: 0,
+                            flags: 0,
+                        },
+                    );
+                    if !skip_com {
+                        list.list.Dispatch(1, 1, 1);
+                    }
                 } else if tiny_mesh {
-                    list.list7.DispatchMesh(1, 1, 1);
+                    crate::host::frame_compiler::pod_record_dispatch_mesh(id, q, 1, 1, 1);
+                    if !skip_com {
+                        list.list7.DispatchMesh(1, 1, 1);
+                    }
                 } else {
                     let src_raw = self.mdei_run.buf_raws[usize::from(d0.src_buf_idx)] as *mut std::ffi::c_void;
                     if let Some(src_buf) = ID3D12Resource::from_raw_borrowed(&src_raw) {
@@ -28665,7 +28882,12 @@ impl State {
                         list.note_program(|| {
                             format!("{} kind={kind} idx=0/{n}", self.program_text("mdei_solo"))
                         });
-                        list.list.ExecuteIndirect(sig, 1, src_buf, d0.src_at, None, 0);
+                        crate::host::frame_compiler::pod_record_execute_indirect(
+                            id, q, sig, 1, src_buf, d0.src_at, None,
+                        );
+                        if !skip_com {
+                            list.list.ExecuteIndirect(sig, 1, src_buf, d0.src_at, None, 0);
+                        }
                     }
                 }
                 for idx in 1..n {
@@ -28693,7 +28915,19 @@ impl State {
                             .iter()
                             .find(|&&(s, _)| s == slot)
                             .map_or(self.mdei_run.base_vbvs[usize::from(slot)], |&(_, v)| v);
-                        list.list.IASetVertexBuffers(u32::from(slot), Some(&[view]));
+                        crate::host::frame_compiler::pod_record_vertex_buffers(
+                            id,
+                            q,
+                            u16::from(slot),
+                            &[crate::host::frame_compiler::VertexBufferViewPod {
+                                gpu_va: view.BufferLocation,
+                                size_bytes: view.SizeInBytes,
+                                stride_bytes: view.StrideInBytes,
+                            }],
+                        );
+                        if !skip_com {
+                            list.list.IASetVertexBuffers(u32::from(slot), Some(&[view]));
+                        }
                     }
                     if union_has_ibv {
                         let view = if d.ibv_idx != u16::MAX {
@@ -28701,12 +28935,40 @@ impl State {
                         } else {
                             self.mdei_run.base_ibv
                         };
-                        list.list.IASetIndexBuffer(Some(&view));
+                        crate::host::frame_compiler::pod_record_index_buffer(
+                            id,
+                            q,
+                            crate::host::frame_compiler::IndexBufferViewPod {
+                                gpu_va: view.BufferLocation,
+                                size_bytes: view.SizeInBytes,
+                                format: view.Format.0 as u32,
+                            },
+                        );
+                        if !skip_com {
+                            list.list.IASetIndexBuffer(Some(&view));
+                        }
                     }
                     if tiny_dispatch {
-                        list.list.Dispatch(1, 1, 1);
+                        crate::host::frame_compiler::pod_record_dispatch(
+                            id,
+                            q,
+                            crate::host::frame_arena::DispatchOp {
+                                pso_id: 0,
+                                groups_x: 1,
+                                groups_y: 1,
+                                groups_z: 1,
+                                pass_id: 0,
+                                flags: 0,
+                            },
+                        );
+                        if !skip_com {
+                            list.list.Dispatch(1, 1, 1);
+                        }
                     } else if tiny_mesh {
-                        list.list7.DispatchMesh(1, 1, 1);
+                        crate::host::frame_compiler::pod_record_dispatch_mesh(id, q, 1, 1, 1);
+                        if !skip_com {
+                            list.list7.DispatchMesh(1, 1, 1);
+                        }
                     } else {
                         let src_raw = self.mdei_run.buf_raws[usize::from(d.src_buf_idx)] as *mut std::ffi::c_void;
                         if let Some(src_buf) = ID3D12Resource::from_raw_borrowed(&src_raw) {
@@ -28714,7 +28976,12 @@ impl State {
                             list.note_program(|| {
                                 format!("{} kind={kind} idx={idx}/{n}", self.program_text("mdei_solo"))
                             });
-                            list.list.ExecuteIndirect(sig, 1, src_buf, d.src_at, None, 0);
+                            crate::host::frame_compiler::pod_record_execute_indirect(
+                                id, q, sig, 1, src_buf, d.src_at, None,
+                            );
+                            if !skip_com {
+                                list.list.ExecuteIndirect(sig, 1, src_buf, d.src_at, None, 0);
+                            }
                         }
                     }
                 }
@@ -29060,6 +29327,7 @@ impl State {
                     upload_gpu,
                     &self.mdei_run.inline_src_groups,
                     corner_vpg,
+                    Some(list),
                 ) {
                     return MdeiEmitOutcome::Failed;
                 }
@@ -29086,20 +29354,14 @@ impl State {
                     jobs_offset_dw,
                     job_count,
                 };
-                if !direct {
-                // FN2-W1-INTEGRATE: call frame_compiler::pod_record_mdei_gather_chained(...) or cmd_sink::materialize_prefix_for_fallback(list.id())
-                crate::host::frame_compiler::mark_pod_fallback_reason(
-                    list.id(),
-                    crate::host::frame_compiler::PodFallbackReason::Indirect,
-                );
-            }
-            if !crate::indirect::record_mdei_gather_with_chained_clamp(
+                if !crate::indirect::record_mdei_gather_with_chained_clamp(
                     &list.list,
                     &list.list7,
                     list.list10.as_ref(),
                     is_compute_queue,
                     &batch,
                     chained,
+                    Some(list),
                 ) {
                     return MdeiEmitOutcome::Failed;
                 }
@@ -29111,21 +29373,32 @@ impl State {
                 dst_buf,
                 upload_gpu,
                 &self.mdei_run.inline_src_groups,
+                Some(list),
             ) {
                 return MdeiEmitOutcome::Failed;
             }
             // Restore title PSO (and Compute Root Signature + args on compute batches) right before ExecuteIndirect.
             let pso = orig_pso.expect("resolved orig_pso for inline_gather");
+            let id = list.id();
+            let q = pod_queue_id(list);
+            let skip_com = pod_skip_worker_com(id);
             // SAFETY: open list; `root_sig`/`pso` are immortal; `self.sent` holds Draw #0's exact baseline.
             unsafe {
                 if compute {
-                    list.list.SetComputeRootSignature(root_sig);
-                    list.list.SetPipelineState(pso);
+                    crate::host::frame_compiler::pod_record_root_sig(id, q, true, root_sig);
+                    crate::host::frame_compiler::pod_record_pso(id, q, pso);
+                    if !skip_com {
+                        list.list.SetComputeRootSignature(root_sig);
+                        list.list.SetPipelineState(pso);
+                    }
                     self.sent.rebind_all_compute(list);
                     self.host_roots[1] = self.mdei_run.root_raw;
                     self.host_pipeline = self.mdei_run.pso_raw;
                 } else {
-                    list.list.SetPipelineState(pso);
+                    crate::host::frame_compiler::pod_record_pso(id, q, pso);
+                    if !skip_com {
+                        list.list.SetPipelineState(pso);
+                    }
                     self.host_pipeline = self.mdei_run.pso_raw;
                     self.host_roots[1] = 0;
                     self.sent.begin(true);
@@ -29250,7 +29523,7 @@ impl State {
             let batch = self
                 .pass_gather_batch
                 .get_or_insert_with(|| Box::new(crate::indirect::PassGatherBatch::new()));
-            if !crate::indirect::hoist_pass_gathers(&list.list, &list.list7, false, batch) {
+            if !crate::indirect::hoist_pass_gathers(&list.list, &list.list7, false, batch, Some(list)) {
                 return MdeiEmitOutcome::Failed;
             }
             if let Some(queue) = self.prepass_queue.as_deref_mut() {
@@ -29260,15 +29533,13 @@ impl State {
             self.mdei_run.prepass_pending = false;
             // Restore title graphics PSO after the pass-boundary compute gather; invalidate
             // compute root signature/args so any later compute work rebinds cleanly.
-            // FN2-W1-INTEGRATE: call frame_compiler::pod_record_hoist_pass_gathers(...) or cmd_sink::materialize_prefix_for_fallback(list.id())
-            crate::host::frame_compiler::mark_pod_fallback_reason(
-                list.id(),
-                crate::host::frame_compiler::PodFallbackReason::Indirect,
-            );
             let pso = orig_pso.expect("resolved orig_pso for pass_hoist");
+            crate::host::frame_compiler::pod_record_pso(list.id(), pod_queue_id(list), pso);
             // SAFETY: open list; `pso` is immortal; graphics root signature & args remain bound.
             unsafe {
-                list.list.SetPipelineState(pso);
+                if !pod_skip_worker_com(list.id()) {
+                    list.list.SetPipelineState(pso);
+                }
                 self.host_pipeline = self.mdei_run.pso_raw;
                 self.host_roots[1] = 0;
                 self.sent.begin(true);
@@ -29306,11 +29577,31 @@ impl State {
         // SAFETY: open list, immortal MDEI signature, `exec_buf` is immortal shared
         // fence-guarded 32 MiB ring (upload GENERIC_READ for direct, prelude- or
         // inline-barriered UAV->INDIRECT_ARGUMENT for indirect).
+        let id = list.id();
+        let q = pod_queue_id(list);
+        let skip_com = pod_skip_worker_com(id);
         unsafe {
             if !direct && infinite_gpu_sim() == InfiniteGpuSim::Tiny && kind == 2 {
-                list.list.Dispatch(1, 1, 1);
+                crate::host::frame_compiler::pod_record_dispatch(
+                    id,
+                    q,
+                    crate::host::frame_arena::DispatchOp {
+                        pso_id: 0,
+                        groups_x: 1,
+                        groups_y: 1,
+                        groups_z: 1,
+                        pass_id: 0,
+                        flags: 0,
+                    },
+                );
+                if !skip_com {
+                    list.list.Dispatch(1, 1, 1);
+                }
             } else if !direct && infinite_gpu_sim() == InfiniteGpuSim::Tiny && kind == 10 {
-                list.list7.DispatchMesh(1, 1, 1);
+                crate::host::frame_compiler::pod_record_dispatch_mesh(id, q, 1, 1, 1);
+                if !skip_com {
+                    list.list7.DispatchMesh(1, 1, 1);
+                }
             } else {
                 #[cfg(not(feature = "diagnostics"))]
                 list.note_program(|| {
@@ -29328,18 +29619,16 @@ impl State {
                         self.program_text("mdei")
                     )
                 });
-                if direct {
-                    crate::host::frame_compiler::pod_record_execute_indirect(
-                        list.id(),
-                        pod_queue_id(list),
-                        mdei_sig,
-                        n as u32,
-                        exec_buf,
-                        exec_off,
-                        None,
-                    );
-                }
-                if !direct || !pod_skip_worker_com(list.id()) {
+                crate::host::frame_compiler::pod_record_execute_indirect(
+                    id,
+                    q,
+                    mdei_sig,
+                    n as u32,
+                    exec_buf,
+                    exec_off,
+                    None,
+                );
+                if !skip_com {
                     list.list
                         .ExecuteIndirect(mdei_sig, n as u32, exec_buf, exec_off, None, 0);
                 }
@@ -29693,49 +29982,73 @@ impl State {
     ) {
         let root_ptr = entry.root_raw as *mut std::ffi::c_void;
         let pso_ptr = entry.pso_raw as *mut std::ffi::c_void;
+        if plan.bind_vrs_image && entry.vrs_bound.is_some() {
+            list.materialize_pod_prefix(
+                crate::host::frame_compiler::PodFallbackReason::Other,
+            );
+        }
+        let id = list.id();
+        let q = pod_queue_id(list);
+        let skip_com = pod_skip_worker_com(id);
         unsafe {
             if plan.bind_root
                 && let Some(root_sig) = ID3D12RootSignature::from_raw_borrowed(&root_ptr)
             {
-                list.list.SetGraphicsRootSignature(root_sig);
+                crate::host::frame_compiler::pod_record_root_sig(id, q, false, root_sig);
+                if !skip_com {
+                    list.list.SetGraphicsRootSignature(root_sig);
+                }
             }
             if plan.bind_pso
                 && let Some(pso) = ID3D12PipelineState::from_raw_borrowed(&pso_ptr)
             {
-                list.list.SetPipelineState(pso);
+                crate::host::frame_compiler::pod_record_pso(id, q, pso);
+                if !skip_com {
+                    list.list.SetPipelineState(pso);
+                }
             }
             if plan.bind_topology && matches!(entry.kind, 0 | 1) {
-                list.list
-                    .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(entry.host_topology as i32));
+                crate::host::frame_compiler::pod_record_topology(id, q, entry.host_topology);
+                if !skip_com {
+                    list.list
+                        .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(entry.host_topology as i32));
+                }
             }
             if plan.bind_viewports {
-                list.list
-                    .RSSetViewports(&entry.viewports[..usize::from(entry.viewport_len)]);
+                viewports(list, &entry.viewports[..usize::from(entry.viewport_len)]);
             }
             if plan.bind_scissors {
-                list.list
-                    .RSSetScissorRects(&entry.scissors[..usize::from(entry.scissor_len)]);
+                scissors(list, &entry.scissors[..usize::from(entry.scissor_len)]);
             }
             if plan.bind_blend
                 && let Some(blend) = entry.blend
             {
-                list.list.OMSetBlendFactor(Some(&blend));
+                crate::host::frame_compiler::pod_record_blend_factor(id, q, Some(blend));
+                if !skip_com {
+                    list.list.OMSetBlendFactor(Some(&blend));
+                }
             }
             if plan.bind_stencil
                 && let Some(stencil) = entry.stencil
             {
-                list.list.OMSetStencilRef(stencil);
+                crate::host::frame_compiler::pod_record_stencil_ref(id, q, stencil);
+                if !skip_com {
+                    list.list.OMSetStencilRef(stencil);
+                }
             }
             if plan.bind_depth_bounds
                 && let Some([min, max]) = entry.depth_bounds
                 && crate::host::host().is_some_and(|h| h.depth_bounds())
             {
-                list.list7.OMSetDepthBounds(min, max);
+                crate::host::frame_compiler::pod_record_depth_bounds(id, q, min, max);
+                if !skip_com {
+                    list.list7.OMSetDepthBounds(min, max);
+                }
             }
             if plan.bind_shading_rate
                 && let Some((base, combiners)) = entry.shading_rate
             {
-                crate::vrs::set_shading_rate(list, base, combiners);
+                shading_rate(list, base, combiners);
             }
             if plan.bind_vrs_image
                 && let Some(ref vrs_res) = entry.vrs_bound
@@ -29749,31 +30062,87 @@ impl State {
                 }
                 let param = u32::from(arg.param);
                 if arg.kind == Arg::Srv as u8 {
-                    list.list.SetGraphicsRootShaderResourceView(param, arg.val);
+                    crate::host::frame_compiler::pod_record_bind_table(
+                        id,
+                        q,
+                        crate::host::frame_compiler::BIND_GFX_SRV,
+                        param as u16,
+                        arg.val,
+                    );
+                    if !skip_com {
+                        list.list.SetGraphicsRootShaderResourceView(param, arg.val);
+                    }
                 } else if arg.kind == Arg::Cbv as u8 {
-                    list.list.SetGraphicsRootConstantBufferView(param, arg.val);
+                    crate::host::frame_compiler::pod_record_bind_table(
+                        id,
+                        q,
+                        crate::host::frame_compiler::BIND_GFX_CBV,
+                        param as u16,
+                        arg.val,
+                    );
+                    if !skip_com {
+                        list.list.SetGraphicsRootConstantBufferView(param, arg.val);
+                    }
                 } else if arg.kind == Arg::Uav as u8 {
-                    list.list.SetGraphicsRootUnorderedAccessView(param, arg.val);
+                    crate::host::frame_compiler::pod_record_bind_table(
+                        id,
+                        q,
+                        crate::host::frame_compiler::BIND_GFX_UAV,
+                        param as u16,
+                        arg.val,
+                    );
+                    if !skip_com {
+                        list.list.SetGraphicsRootUnorderedAccessView(param, arg.val);
+                    }
                 } else if arg.kind == Arg::Table as u8 {
-                    list.list
-                        .SetGraphicsRootDescriptorTable(param, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: arg.val });
+                    crate::host::frame_compiler::pod_record_bind_table(
+                        id,
+                        q,
+                        crate::host::frame_compiler::BIND_GFX_TABLE,
+                        param as u16,
+                        arg.val,
+                    );
+                    if !skip_com {
+                        list.list
+                            .SetGraphicsRootDescriptorTable(param, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: arg.val });
+                    }
                 } else if arg.kind == Arg::Constants as u8 {
                     if let Some(ref spill) = arg.spill_words {
                         if !spill.is_empty() {
+                            crate::host::frame_compiler::pod_record_root_constants(
+                                id,
+                                q,
+                                false,
+                                param as u16,
+                                0,
+                                spill,
+                            );
+                            if !skip_com {
+                                list.list.SetGraphicsRoot32BitConstants(
+                                    param,
+                                    spill.len() as u32,
+                                    spill.as_ptr().cast(),
+                                    0,
+                                );
+                            }
+                        }
+                    } else if arg.const_len > 0 {
+                        crate::host::frame_compiler::pod_record_root_constants(
+                            id,
+                            q,
+                            false,
+                            param as u16,
+                            0,
+                            &arg.const_words[..usize::from(arg.const_len)],
+                        );
+                        if !skip_com {
                             list.list.SetGraphicsRoot32BitConstants(
                                 param,
-                                spill.len() as u32,
-                                spill.as_ptr().cast(),
+                                u32::from(arg.const_len),
+                                arg.const_words.as_ptr().cast(),
                                 0,
                             );
                         }
-                    } else if arg.const_len > 0 {
-                        list.list.SetGraphicsRoot32BitConstants(
-                            param,
-                            u32::from(arg.const_len),
-                            arg.const_words.as_ptr().cast(),
-                            0,
-                        );
                     }
                 }
             }
@@ -29782,8 +30151,20 @@ impl State {
                 while mask != 0 {
                     let slot = mask.trailing_zeros() as usize;
                     mask &= mask - 1;
-                    list.list
-                        .IASetVertexBuffers(slot as u32, Some(&[entry.vbvs[slot]]));
+                    let view = entry.vbvs[slot];
+                    crate::host::frame_compiler::pod_record_vertex_buffers(
+                        id,
+                        q,
+                        slot as u16,
+                        &[crate::host::frame_compiler::VertexBufferViewPod {
+                            gpu_va: view.BufferLocation,
+                            size_bytes: view.SizeInBytes,
+                            stride_bytes: view.StrideInBytes,
+                        }],
+                    );
+                    if !skip_com {
+                        list.list.IASetVertexBuffers(slot as u32, Some(&[view]));
+                    }
                 }
             }
             if plan.bind_ibv
@@ -29791,7 +30172,18 @@ impl State {
                 && let Some(ibv) = entry.ibv
                 && ibv.BufferLocation != 0
             {
-                list.list.IASetIndexBuffer(Some(&ibv));
+                crate::host::frame_compiler::pod_record_index_buffer(
+                    id,
+                    q,
+                    crate::host::frame_compiler::IndexBufferViewPod {
+                        gpu_va: ibv.BufferLocation,
+                        size_bytes: ibv.SizeInBytes,
+                        format: ibv.Format.0 as u32,
+                    },
+                );
+                if !skip_com {
+                    list.list.IASetIndexBuffer(Some(&ibv));
+                }
             }
         }
     }
@@ -29821,16 +30213,11 @@ impl State {
             return false;
         }
         // Always emit pending barriers before the single coalesced pre-pass gather.
-        // FN2-W1-INTEGRATE: call frame_compiler::pod_record_hoist_pass_gathers(...) or cmd_sink::materialize_prefix_for_fallback(list.id())
-        crate::host::frame_compiler::mark_pod_fallback_reason(
-            list.id(),
-            crate::host::frame_compiler::PodFallbackReason::Indirect,
-        );
         crate::barriers::loom_work(list);
         list.note_draw_work(false);
         let gathered = match self.pass_gather_batch.as_deref_mut() {
             Some(batch) if !batch.is_empty() => {
-                crate::indirect::hoist_pass_gathers(&list.list, &list.list7, false, batch)
+                crate::indirect::hoist_pass_gathers(&list.list, &list.list7, false, batch, Some(list))
             }
             _ => false,
         };
@@ -29891,12 +30278,15 @@ impl State {
                 if plan.reset_depth_bounds
                     && crate::host::host().is_some_and(|h| h.depth_bounds())
                 {
-                    list.list7.OMSetDepthBounds(0.0, 1.0);
+                    depth_bounds(list, 0.0, 1.0);
                 }
                 if plan.reset_shading_rate {
-                    crate::vrs::set_shading_rate(list, 0, None);
+                    shading_rate(list, 0, None);
                 }
                 if plan.reset_vrs_image && crate::vrs::image_active() {
+                    list.materialize_pod_prefix(
+                        crate::host::frame_compiler::PodFallbackReason::Other,
+                    );
                     list.list7.RSSetShadingRateImage(None);
                 }
                 self.rebind_prepass_baseline_with_plan(list, entry, &plan);
@@ -29905,8 +30295,19 @@ impl State {
                     ID3D12CommandSignature::from_raw_borrowed(&sig_ptr),
                     ID3D12Resource::from_raw_borrowed(&dst_ptr),
                 ) {
-                    list.list
-                        .ExecuteIndirect(sig, entry.n, dst_buf, entry.dst_off, None, 0);
+                    crate::host::frame_compiler::pod_record_execute_indirect(
+                        list.id(),
+                        pod_queue_id(list),
+                        sig,
+                        entry.n,
+                        dst_buf,
+                        entry.dst_off,
+                        None,
+                    );
+                    if !pod_skip_worker_com(list.id()) {
+                        list.list
+                            .ExecuteIndirect(sig, entry.n, dst_buf, entry.dst_off, None, 0);
+                    }
                 }
             }
             if diff_rebind {
@@ -29940,13 +30341,15 @@ impl State {
             && self.depth_bounds.is_none()
             && crate::host::host().is_some_and(|h| h.depth_bounds())
         {
-            // SAFETY: open list on a device supporting depth bounds.
-            unsafe { list.list7.OMSetDepthBounds(0.0, 1.0) };
+            depth_bounds(list, 0.0, 1.0);
         }
         if last_shading_rate_set && self.shading_rate.is_none() {
-            crate::vrs::set_shading_rate(list, 0, None);
+            shading_rate(list, 0, None);
         }
         if last_vrs_raw != 0 && self.vrs_bound.is_none() && crate::vrs::image_active() {
+            list.materialize_pod_prefix(
+                crate::host::frame_compiler::PodFallbackReason::Other,
+            );
             // SAFETY: open list with Tier 2 VRS image support active.
             unsafe { list.list7.RSSetShadingRateImage(None) };
         }
@@ -30779,9 +31182,59 @@ fn record_compute_uav_barrier7(list: &HostList) {
 /// capturing into a POD-only `CmdSink` stream so worker threads skip live
 /// `ID3D12GraphicsCommandList` COM recording.
 #[inline(always)]
-fn pod_skip_worker_com(_list_id: u64) -> bool {
-    // FN2-W1-INTEGRATE: crate::host::cmd_sink::pod_only_active(_list_id)
-    false
+fn pod_skip_worker_com(list_id: u64) -> bool {
+    crate::host::cmd_sink::pod_only_active(list_id)
+}
+
+/// Pure `FN2-MEM.5` fullscreen draw classifier covering fullscreen triangles,
+/// quads, two-triangle fullscreen draws, and single fullscreen `RECTANGLES`.
+#[inline]
+fn is_fullscreen_draw(
+    count: u32,
+    instances: u32,
+    is_rect_topo: bool,
+    rect_mode: crate::pipeline::host::RectMode,
+    orig_count: u32,
+) -> bool {
+    instances == 1
+        && (matches!(count, 3 | 4 | 6)
+            || (is_rect_topo
+                && rect_mode != crate::pipeline::host::RectMode::None
+                && orig_count == 3))
+}
+
+/// Pure `FN2-MEM.5` draw-level gate for `State::try_record_full_overwrite_draw`.
+/// Does NOT reject a bound DSV (`depth != 0`) because `no_depth_stencil_reject`
+/// already proves depth/stencil testing cannot reject any pixel; allows multiple
+/// bound viewports/scissors as long as slot 0 exists (coverage checked separately).
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn full_overwrite_draw_eligible(
+    is_fullscreen: bool,
+    samples: u32,
+    alpha_blend: bool,
+    rt0_blend_enabled: bool,
+    logic_op_enabled: bool,
+    rt0_color_write_mask: u8,
+    no_depth_stencil_reject: bool,
+    no_shader_discard: bool,
+    num_rts: usize,
+    num_viewports: usize,
+    num_scissors: usize,
+) -> bool {
+    is_fullscreen
+        && samples == 1
+        && full_overwrite_pso_eligible(
+            alpha_blend,
+            rt0_blend_enabled,
+            logic_op_enabled,
+            rt0_color_write_mask,
+            no_depth_stencil_reject,
+            no_shader_discard,
+        )
+        && num_rts == 1
+        && num_viewports >= 1
+        && num_scissors >= 1
 }
 
 /// Pure `FN2-MEM.5` PSO gate for `State::try_record_full_overwrite_draw`.
@@ -33368,7 +33821,9 @@ pub(crate) fn viewports(list: &HostList, viewports: &[D3D12_VIEWPORT]) {
         }
         crate::host::frame_compiler::pod_record_viewports(list.id(), pod_queue_id(list), &pod[..n]);
     } else if pod_on && !viewports.is_empty() {
-        // FN2-W1-INTEGRATE: cmd_sink::materialize_prefix_for_fallback(list.id())
+        list.materialize_pod_prefix(
+            crate::host::frame_compiler::PodFallbackReason::Other,
+        );
     }
     // SAFETY: an open list.
     if !pod_ok || !pod_skip_worker_com(list.id()) {
@@ -33421,7 +33876,9 @@ pub(crate) fn scissors(list: &HostList, rects: &[RECT]) {
         }
         crate::host::frame_compiler::pod_record_scissors(list.id(), pod_queue_id(list), &pod[..n]);
     } else if pod_on && !rects.is_empty() {
-        // FN2-W1-INTEGRATE: cmd_sink::materialize_prefix_for_fallback(list.id())
+        list.materialize_pod_prefix(
+            crate::host::frame_compiler::PodFallbackReason::Other,
+        );
     }
     // SAFETY: an open list.
     if !pod_ok || !pod_skip_worker_com(list.id()) {
@@ -33467,7 +33924,6 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
 
 /// Forwards `RSSetShadingRate` via `crate::vrs` (Tier 1/2 clamping + screen-space combiner gate).
 pub(crate) fn shading_rate(list: &HostList, base: u32, combiners: Option<[u32; 2]>) {
-    crate::vrs::set_shading_rate(list, base, combiners);
     if crate::host::frame_compiler::enabled() {
         static VRS_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let vrs_on = *VRS_ON.get_or_init(|| {
@@ -33496,6 +33952,9 @@ pub(crate) fn shading_rate(list: &HostList, base: u32, combiners: Option<[u32; 2
             }
         }
     }
+    if !pod_skip_worker_com(list.id()) {
+        crate::vrs::set_shading_rate(list, base, combiners);
+    }
 }
 
 #[cfg(test)]
@@ -33511,6 +33970,58 @@ mod retained_capacity_tests {
         assert!(!full_overwrite_pso_eligible(false, false, false, 0x7, true, true));
         assert!(!full_overwrite_pso_eligible(false, false, false, 0xF, false, true));
         assert!(!full_overwrite_pso_eligible(false, false, false, 0xF, true, false));
+    }
+
+    #[test]
+    fn full_overwrite_fullscreen_and_bound_dsv_eligibility() {
+        use crate::pipeline::host::RectMode;
+
+        // Accepts fullscreen triangle (3), quad (4), two-triangle (6), and single RECTANGLES (3).
+        assert!(is_fullscreen_draw(3, 1, false, RectMode::None, 3));
+        assert!(is_fullscreen_draw(4, 1, false, RectMode::None, 4));
+        assert!(is_fullscreen_draw(6, 1, false, RectMode::None, 6));
+        assert!(is_fullscreen_draw(6, 1, true, RectMode::ExpandTriangles, 3));
+        assert!(is_fullscreen_draw(3, 1, true, RectMode::GeometryShader, 3));
+        assert!(!is_fullscreen_draw(3, 2, false, RectMode::None, 3));
+        assert!(!is_fullscreen_draw(9, 1, false, RectMode::None, 9));
+        assert!(!is_fullscreen_draw(1, 1, true, RectMode::GeometryShader, 1));
+        assert!(!is_fullscreen_draw(2, 1, true, RectMode::None, 2));
+
+        // Bound DSV (`depth != 0`) is permitted whenever `no_depth_stencil_reject == true`;
+        // multi-viewport/multi-scissor bindings are accepted as long as slot 0 exists.
+        assert!(full_overwrite_draw_eligible(
+            true, 1, false, false, false, 0xF, true, true, 1, 1, 1
+        ));
+        assert!(full_overwrite_draw_eligible(
+            true, 1, false, false, false, 0xF, true, true, 1, 2, 3
+        ));
+        assert!(!full_overwrite_draw_eligible(
+            true, 1, false, false, false, 0xF, false, true, 1, 2, 3
+        ));
+        assert!(!full_overwrite_draw_eligible(
+            true, 1, false, false, false, 0xF, true, true, 2, 1, 1
+        ));
+        assert!(!full_overwrite_draw_eligible(
+            true, 1, false, false, false, 0xF, true, true, 1, 0, 1
+        ));
+        assert!(!full_overwrite_draw_eligible(
+            true, 1, false, false, false, 0xF, true, true, 1, 1, 0
+        ));
+        assert!(!full_overwrite_draw_eligible(
+            false, 1, false, false, false, 0xF, true, true, 1, 1, 1
+        ));
+        assert!(!full_overwrite_draw_eligible(
+            true, 4, false, false, false, 0xF, true, true, 1, 1, 1
+        ));
+    }
+
+    #[test]
+    fn pod_skip_worker_com_delegates_to_cmd_sink() {
+        let id = 0xD000_0051u64;
+        assert_eq!(
+            super::pod_skip_worker_com(id),
+            crate::host::cmd_sink::pod_only_active(id)
+        );
     }
 
     #[test]
@@ -34844,9 +35355,7 @@ impl State {
         {
             // Disarm: `rr::hit::snapshot` owns invalidation on any failure path from here.
             rr_guard.0 = None;
-            // FN2-W1-INTEGRATE: cmd_sink::materialize_prefix_for_fallback(list.id())
-            crate::host::frame_compiler::mark_pod_fallback_reason(
-                list.id(),
+            list.materialize_pod_prefix(
                 crate::host::frame_compiler::PodFallbackReason::Other,
             );
             crate::rr::hit::snapshot(list, source, cbv_refl_size, frame);
@@ -34964,14 +35473,10 @@ impl State {
             tracing::info!(program = %stage.shader.hash, ?size, depth = layout.depth, stencil = ?stencil.map(|_| 464),
                 uav = ?offset, run_cache, run_clamp, "RT off gloss resolved views");
         });
+        list.materialize_pod_prefix(
+            crate::host::frame_compiler::PodFallbackReason::Other,
+        );
         let ran = gloss::record(list, size, depth, stencil, target, run_clamp);
-        if ran {
-            // FN2-W1-INTEGRATE: cmd_sink::materialize_prefix_for_fallback(list.id())
-            crate::host::frame_compiler::mark_pod_fallback_reason(
-                list.id(),
-                crate::host::frame_compiler::PodFallbackReason::Other,
-            );
-        }
         ran.then_some(())
     }
 
@@ -35018,14 +35523,10 @@ impl State {
         else {
             return false;
         };
+        list.materialize_pod_prefix(
+            crate::host::frame_compiler::PodFallbackReason::Other,
+        );
         let ran = crate::ambient::zero_distances(list, handle, [d.Width as u32, d.Height], share);
-        if ran {
-            // FN2-W1-INTEGRATE: cmd_sink::materialize_prefix_for_fallback(list.id())
-            crate::host::frame_compiler::mark_pod_fallback_reason(
-                list.id(),
-                crate::host::frame_compiler::PodFallbackReason::Other,
-            );
-        }
         ran
     }
 
@@ -35293,14 +35794,10 @@ impl State {
             once!("light records: not raised, no view");
             return false;
         };
+        list.materialize_pod_prefix(
+            crate::host::frame_compiler::PodFallbackReason::Other,
+        );
         let ran = crate::ambient::after_light_records(list, &view, filled);
-        if ran {
-            // FN2-W1-INTEGRATE: cmd_sink::materialize_prefix_for_fallback(list.id())
-            crate::host::frame_compiler::mark_pod_fallback_reason(
-                list.id(),
-                crate::host::frame_compiler::PodFallbackReason::Other,
-            );
-        }
         ran
     }
 
@@ -35578,18 +36075,17 @@ impl State {
             }),
         };
         let without_depth = |of: &D3D12_RESOURCE_DESC, image: D3D12_GPU_DESCRIPTOR_HANDLE| {
-            let ran = role == Role::Miss
+            let eligible = role == Role::Miss
                 && of.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
-                && of.Format.0 == 26
-                && crate::ambient::without_depth(list, image, [of.Width as u32, of.Height]);
-            if ran {
-                // FN2-W1-INTEGRATE: cmd_sink::materialize_prefix_for_fallback(list.id())
-                crate::host::frame_compiler::mark_pod_fallback_reason(
-                    list.id(),
+                && of.Format.0 == 26;
+            if eligible {
+                list.materialize_pod_prefix(
                     crate::host::frame_compiler::PodFallbackReason::Other,
                 );
+                crate::ambient::without_depth(list, image, [of.Width as u32, of.Height])
+            } else {
+                false
             }
-            ran
         };
         let (Some((of, image, image_at)), Some((seen, depth, depth_at))) = (image, depth) else {
             once!(?role, "no stand-in for the indirect light: other tables");
@@ -35637,6 +36133,9 @@ impl State {
         });
         let stencil = stencil_resolved.map(|(h, _)| h);
         let stencil_at = stencil_resolved.map(|(_, at)| at);
+        list.materialize_pod_prefix(
+            crate::host::frame_compiler::PodFallbackReason::Other,
+        );
         let ran = crate::ambient::after(list, role, &Views {
             image,
             depth,
@@ -35648,13 +36147,6 @@ impl State {
             depth_at,
             stencil_at,
         });
-        if ran {
-            // FN2-W1-INTEGRATE: cmd_sink::materialize_prefix_for_fallback(list.id())
-            crate::host::frame_compiler::mark_pod_fallback_reason(
-                list.id(),
-                crate::host::frame_compiler::PodFallbackReason::Other,
-            );
-        }
         if ran && role == Role::Miss {
             crate::ambient::note_miss(MissNote::Ran(layer));
         }

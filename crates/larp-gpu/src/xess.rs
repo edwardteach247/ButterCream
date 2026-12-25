@@ -959,6 +959,7 @@ pub(crate) fn dispatch(ctx: &Context, desc: *const u8, title_list: This) -> u32 
     let mut ran_list = false;
     crate::list::with_state(title_list, |list, state| {
         ran_list = true;
+        list.materialize_pod_prefix(crate::host::frame_compiler::PodFallbackReason::Other);
         const COMPUTE_READ: u32 = 1 << 2;
         const UNORDERED: u32 = 1 << 1;
         const EXPOSURE: usize = 3;

@@ -338,10 +338,7 @@ pub(crate) fn rebind_shading_rate_image(list: &HostList, dst: &ID3D12Resource) {
     if !image_active() {
         return;
     }
-    crate::host::frame_compiler::mark_pod_fallback_reason(
-        list.id(),
-        crate::host::frame_compiler::PodFallbackReason::Other,
-    );
+    list.materialize_pod_prefix(crate::host::frame_compiler::PodFallbackReason::Other);
     list.keep(dst);
     // SAFETY: `dst` is a validated `R8_UINT` host shading-rate image kept alive until list finishes.
     unsafe { list.list7.RSSetShadingRateImage(Some(dst)) };
@@ -419,10 +416,7 @@ pub(crate) fn set_shading_rate_image(
             return (false, false, None);
         }
         list.keep(&tex.texture);
-        crate::host::frame_compiler::mark_pod_fallback_reason(
-            list.id(),
-            crate::host::frame_compiler::PodFallbackReason::Other,
-        );
+        list.materialize_pod_prefix(crate::host::frame_compiler::PodFallbackReason::Other);
         #[cfg(feature = "diagnostics")]
         crate::capture::op(std::ptr::from_ref(list) as usize, || {
             format!("VRS IMAGE {img_w}x{img_h} (direct 1:1)")
@@ -930,10 +924,7 @@ fn downsample_rate_image(
         },
     )?;
     if cached {
-        crate::host::frame_compiler::mark_pod_fallback_reason(
-            list.id(),
-            crate::host::frame_compiler::PodFallbackReason::Other,
-        );
+        list.materialize_pod_prefix(crate::host::frame_compiler::PodFallbackReason::Other);
         // SAFETY: `dst` was already downsampled earlier on this command list with
         // the exact same `write_epoch`, resting in `SHADING_RATE_SOURCE`.
         unsafe { list.list7.RSSetShadingRateImage(Some(&dst)) };
@@ -976,10 +967,7 @@ fn downsample_rate_image(
         build_downsample_barriers(src.texture.as_raw(), src_layout, dst.as_raw());
 
     list.mark_gpu_work();
-    crate::host::frame_compiler::mark_pod_fallback_reason(
-        list.id(),
-        crate::host::frame_compiler::PodFallbackReason::Other,
-    );
+    list.materialize_pod_prefix(crate::host::frame_compiler::PodFallbackReason::Other);
     // Reuse the list's already-bound title descriptor heap (`alloc_bound_heap_slots(2)`)
     // whenever available to eliminate mid-frame `SetDescriptorHeaps` GPU pipeline flushes!
     let bound_slots = list.alloc_bound_heap_slots(2);

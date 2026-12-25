@@ -55,6 +55,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize,
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+use windows::core::Interface;
 
 use crate::host::{CopyClass, CopyRef};
 use crate::shadow::Shadow;
@@ -419,15 +420,28 @@ pub(crate) fn direct_graphics_heap_enabled() -> bool {
 }
 
 fn parse_l0_direct(val: Option<&str>) -> bool {
-    !val.is_some_and(|v| {
-        matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+    val.is_some_and(|v| {
+        matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
     })
 }
 
-/// `LARP_HEAPFEED_L0_DIRECT` (`FN2-MEM.3`, default ON when `LARP_DIRECT_GRAPHICS_HEAP != 0`;
-/// `0`/`off`/`false`/`no` disables): sub-kill-switch for Stage 2 `A-B-A-B` comparing
-/// `L0` zero-copy (`OpenExistingHeapFromAddress1`) vs ReBAR `safecopy`.
+/// `LARP_HEAPFEED_L0_DIRECT` (`FN2-MEM.3`, **default OFF** — Bucket 4 architectural
+/// opt-in `1`/`on`/`true`/`yes`): GTA VI RAGE binds the entire 182 MiB graphics heap
+/// (`0x3ff00000 + 190,840,832 B`) as a single `ByteAddressBuffer` SRV and indexes
+/// Frame Heaps 2–3 by raw byte offset inside shaders. Skipping `FED.buffer` copies
+/// for per-VAD `L0` sub-ranges leaves zero-filled holes inside that whole-heap SRV
+/// (verified by `visual-guard` `vg-20261224-214647-31` & `vg-20261224-221209-31`),
+/// while D3D12 forbids `ALLOW_UNORDERED_ACCESS` on `CPU_PAGE_PROPERTY_WRITE_BACK` L0
+/// heaps needed by Frame Heap 1 / `gpupool` / `cards_own`. Keep `LARP_DIRECT_GRAPHICS_HEAP=1`
+/// (`GPU_UPLOAD` ReBAR direct write-through + `cards_own` `MEM_DECOMMIT`) default ON.
+#[cfg(test)]
+static TEST_FORCE_L0_DIRECT: AtomicBool = AtomicBool::new(false);
+
 pub(crate) fn l0_direct_enabled() -> bool {
+    #[cfg(test)]
+    if TEST_FORCE_L0_DIRECT.load(Ordering::Acquire) {
+        return true;
+    }
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let on = direct_graphics_heap_enabled()
@@ -456,8 +470,8 @@ pub(crate) fn draw_l0_routed() -> bool {
     DRAW_L0_ROUTED.load(Ordering::Acquire)
 }
 
-/// Lock-free inline table of active `L0` zero-copy sub-ranges (`[start, end, gpu_base]`).
-const L0_SLOTS_CAP: usize = 16;
+/// Lock-free inline sorted table of active `L0` zero-copy sub-ranges (`[start, end, gpu_base]`).
+const L0_SLOTS_CAP: usize = 128;
 
 #[repr(align(64))]
 struct L0Meta {
@@ -475,9 +489,14 @@ static L0_META: L0Meta = L0Meta {
 };
 static L0_SLOTS: [[AtomicU64; 3]; L0_SLOTS_CAP] =
     [const { [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)] }; L0_SLOTS_CAP];
+static L0_RAW_PTRS: [AtomicUsize; L0_SLOTS_CAP] =
+    [const { AtomicUsize::new(0) }; L0_SLOTS_CAP];
 static L0_SHADOWS: RwLock<Vec<(usize, usize, u64, Option<Arc<Shadow>>)>> = RwLock::new(Vec::new());
 static L0_TRIED: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+static L0_UAV_EXCLUDED: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+static L0_LAST_NAMED_FH: Mutex<Vec<(&'static str, usize, usize)>> = Mutex::new(Vec::new());
 static L0_LAST_CARDS_OWN: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+static L0_LAST_FH_RANGES: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
 
 static HEAPFEED_DIRECT_BYTES: AtomicU64 = AtomicU64::new(0);
 static HEAPFEED_L0_BYTES: AtomicU64 = AtomicU64::new(0);
@@ -553,7 +572,12 @@ pub(crate) fn split_heap_stage0_stats() -> (u64, u64, u64) {
 }
 
 fn l0_region_count() -> usize {
-    L0_META.len.load(Ordering::Acquire)
+    let n = L0_META.len.load(Ordering::Acquire);
+    if n > L0_SLOTS_CAP {
+        L0_SHADOWS.read().unwrap_or_else(|e| e.into_inner()).len()
+    } else {
+        n
+    }
 }
 
 fn maybe_log_split_heap_stage0() {
@@ -602,8 +626,11 @@ fn outside_l0_envelope(from: usize, to: usize) -> bool {
     outside && L0_META.seq.load(Ordering::Relaxed) == s1
 }
 
+/// Zero-copy seqlock binary search for the first sorted, disjoint slot in
+/// `L0_SLOTS` whose `end > from`. Returns `None` if a writer is active or
+/// `entries.len() > L0_SLOTS_CAP` so the caller falls back to `L0_SHADOWS.read()`.
 #[inline]
-fn try_read_l0_inline() -> Option<(usize, [(usize, usize, u64); L0_SLOTS_CAP])> {
+fn try_lookup_l0_inline(from: usize) -> Option<Option<(usize, usize, u64)>> {
     let s1 = L0_META.seq.load(Ordering::Acquire);
     if s1 & 1 != 0 {
         return None;
@@ -612,33 +639,82 @@ fn try_read_l0_inline() -> Option<(usize, [(usize, usize, u64); L0_SLOTS_CAP])> 
     if len > L0_SLOTS_CAP {
         return None;
     }
-    let mut buf = [(0usize, 0usize, 0u64); L0_SLOTS_CAP];
-    for (dst, slot) in buf.iter_mut().take(len).zip(L0_SLOTS.iter()) {
-        *dst = (
-            slot[0].load(Ordering::Relaxed) as usize,
-            slot[1].load(Ordering::Relaxed) as usize,
-            slot[2].load(Ordering::Relaxed),
-        );
+    let mut lo = 0usize;
+    let mut hi = len;
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1);
+        let b = L0_SLOTS[mid][1].load(Ordering::Relaxed) as usize;
+        if b <= from {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    let found = if lo < len {
+        Some((
+            L0_SLOTS[lo][0].load(Ordering::Relaxed) as usize,
+            L0_SLOTS[lo][1].load(Ordering::Relaxed) as usize,
+            L0_SLOTS[lo][2].load(Ordering::Relaxed),
+        ))
+    } else {
+        None
+    };
+    std::sync::atomic::fence(Ordering::Acquire);
+    if L0_META.seq.load(Ordering::Relaxed) != s1 {
+        return None;
+    }
+    Some(found)
+}
+
+#[inline]
+fn try_collect_l0_overlaps_inline(from: usize, to: usize) -> Option<Vec<(usize, usize)>> {
+    let s1 = L0_META.seq.load(Ordering::Acquire);
+    if s1 & 1 != 0 {
+        return None;
+    }
+    let len = L0_META.len.load(Ordering::Relaxed);
+    if len > L0_SLOTS_CAP {
+        return None;
+    }
+    let mut lo = 0usize;
+    let mut hi = len;
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1);
+        let b = L0_SLOTS[mid][1].load(Ordering::Relaxed) as usize;
+        if b <= from {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    let mut skip = Vec::new();
+    for slot in &L0_SLOTS[lo..len] {
+        let a = slot[0].load(Ordering::Relaxed) as usize;
+        if a >= to {
+            break;
+        }
+        let b = slot[1].load(Ordering::Relaxed) as usize;
+        if a < to && b > from {
+            skip.push((a, b));
+        }
     }
     std::sync::atomic::fence(Ordering::Acquire);
     if L0_META.seq.load(Ordering::Relaxed) != s1 {
         return None;
     }
-    Some((len, buf))
+    Some(skip)
 }
 
 fn overlaps_l0_subrange_raw(from: usize, to: usize) -> bool {
     if from >= to || L0_META.len.load(Ordering::Acquire) == 0 || outside_l0_envelope(from, to) {
         return false;
     }
-    if let Some((len, buf)) = try_read_l0_inline() {
-        return buf[..len].iter().any(|&(a, b, _)| a < to && b > from);
+    if let Some(hit) = try_lookup_l0_inline(from) {
+        return hit.is_some_and(|(a, b, _)| a < to && b > from);
     }
-    L0_SHADOWS
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .iter()
-        .any(|&(a, b, _, _)| a < to && b > from)
+    let guard = L0_SHADOWS.read().unwrap_or_else(|e| e.into_inner());
+    let i = guard.partition_point(|&(_, b, _, _)| b <= from);
+    guard.get(i).is_some_and(|&(a, b, _, _)| a < to && b > from)
 }
 
 /// True iff `[addr, addr + len)` overlaps any active routed `L0` sub-range.
@@ -652,6 +728,46 @@ pub(crate) fn overlaps_l0_subrange(addr: u64, len: u64) -> bool {
     overlaps_l0_subrange_raw(from, to)
 }
 
+/// Lock-free check whether raw `ID3D12Resource*` belongs to an active read-only
+/// `L0` (`allow_uav = false`, `OpenExistingHeapFromAddress*`) buffer so
+/// `barriers.rs` never emits `ACCESS_UNORDERED_ACCESS` / `COPY_DEST` on it.
+#[inline]
+pub(crate) fn is_l0_buffer_raw(raw: usize) -> bool {
+    if raw == 0 || L0_META.len.load(Ordering::Relaxed) == 0 {
+        return false;
+    }
+    for _ in 0..4 {
+        let s0 = L0_META.seq.load(Ordering::Acquire);
+        if (s0 & 1) != 0 {
+            core::hint::spin_loop();
+            continue;
+        }
+        let len = L0_META.len.load(Ordering::Relaxed);
+        if len == 0 {
+            return false;
+        }
+        if len <= L0_SLOTS_CAP {
+            let mut found = false;
+            for slot in &L0_RAW_PTRS[..len] {
+                if slot.load(Ordering::Relaxed) == raw {
+                    found = true;
+                    break;
+                }
+            }
+            std::sync::atomic::fence(Ordering::Acquire);
+            if L0_META.seq.load(Ordering::Relaxed) == s0 {
+                return found;
+            }
+            continue;
+        }
+        break;
+    }
+    let guard = L0_SHADOWS.read().unwrap_or_else(|e| e.into_inner());
+    guard
+        .iter()
+        .any(|(_, _, _, s)| s.as_ref().is_some_and(|sh| sh.buffer.as_raw() as usize == raw))
+}
+
 /// True iff `[addr, addr + len)` lies wholly inside one active routed `L0` sub-range.
 #[inline(always)]
 pub(crate) fn is_l0_subrange(addr: usize, len: usize) -> bool {
@@ -662,14 +778,12 @@ pub(crate) fn is_l0_subrange(addr: usize, len: usize) -> bool {
     if outside_l0_envelope(addr, to) {
         return false;
     }
-    if let Some((n, buf)) = try_read_l0_inline() {
-        return buf[..n].iter().any(|&(a, b, _)| a <= addr && to <= b);
+    if let Some(hit) = try_lookup_l0_inline(addr) {
+        return hit.is_some_and(|(a, b, _)| a <= addr && to <= b);
     }
-    L0_SHADOWS
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .iter()
-        .any(|&(a, b, _, _)| a <= addr && to <= b)
+    let guard = L0_SHADOWS.read().unwrap_or_else(|e| e.into_inner());
+    let i = guard.partition_point(|&(_, b, _, _)| b <= addr);
+    guard.get(i).is_some_and(|&(a, b, _, _)| a <= addr && to <= b)
 }
 
 /// Returns `(remaining_width, gpu_address_at_addr)` when `[addr, addr + len)` lies
@@ -683,18 +797,79 @@ pub(crate) fn l0_direct_place(addr: usize, len: usize) -> Option<(u64, u64)> {
     if outside_l0_envelope(addr, to) {
         return None;
     }
-    if let Some((n, buf)) = try_read_l0_inline() {
-        return buf[..n]
-            .iter()
-            .find(|&&(a, b, _)| a <= addr && to <= b)
-            .map(|&(a, b, gpu)| ((b - addr) as u64, gpu.wrapping_add((addr - a) as u64)));
+    if let Some(hit) = try_lookup_l0_inline(addr) {
+        return hit
+            .filter(|&(a, b, _)| a <= addr && to <= b)
+            .map(|(a, b, gpu)| ((b - addr) as u64, gpu.wrapping_add((addr - a) as u64)));
     }
-    L0_SHADOWS
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .iter()
-        .find(|&&(a, b, _, _)| a <= addr && to <= b)
+    let guard = L0_SHADOWS.read().unwrap_or_else(|e| e.into_inner());
+    let i = guard.partition_point(|&(_, b, _, _)| b <= addr);
+    guard
+        .get(i)
+        .filter(|&&(a, b, _, _)| a <= addr && to <= b)
         .map(|&(a, b, gpu, _)| ((b - addr) as u64, gpu.wrapping_add((addr - a) as u64)))
+}
+
+/// Clamps `[heap_start, heap_end)` to the maximal non-`L0` gap containing
+/// `[addr, addr + len)` so `shadow::find_bounded` / `draw::Memo` never caches a
+/// `FED.buffer` `Bounded` span across an active `L0` zero-copy sub-range.
+#[inline]
+pub(crate) fn fed_non_l0_gap(addr: u64, len: u64, heap_start: u64, heap_end: u64) -> (u64, u64) {
+    if !l0_subranges_active() {
+        return (heap_start, heap_end);
+    }
+    let from = addr as usize;
+    let to = from.saturating_add(len.max(1) as usize);
+    let hs = heap_start as usize;
+    let he = heap_end as usize;
+    let s1 = L0_META.seq.load(Ordering::Acquire);
+    if (s1 & 1) == 0 {
+        let count = L0_META.len.load(Ordering::Relaxed);
+        if count <= L0_SLOTS_CAP {
+            let mut lo = hs;
+            let mut hi = he;
+            let mut overlaps = false;
+            for slot in &L0_SLOTS[..count] {
+                let a = slot[0].load(Ordering::Relaxed) as usize;
+                let b = slot[1].load(Ordering::Relaxed) as usize;
+                if b <= from {
+                    lo = lo.max(b);
+                } else if a >= to {
+                    hi = hi.min(a);
+                    break;
+                } else {
+                    overlaps = true;
+                    break;
+                }
+            }
+            std::sync::atomic::fence(Ordering::Acquire);
+            if L0_META.seq.load(Ordering::Relaxed) == s1 {
+                return if overlaps || lo > from || hi < to {
+                    (addr, addr.saturating_add(len.max(1)))
+                } else {
+                    (lo as u64, hi as u64)
+                };
+            }
+        }
+    }
+    let guard = L0_SHADOWS.read().unwrap_or_else(|e| e.into_inner());
+    let mut lo = hs;
+    let mut hi = he;
+    for &(a, b, _, _) in guard.iter() {
+        if b <= from {
+            lo = lo.max(b);
+        } else if a >= to {
+            hi = hi.min(a);
+            break;
+        } else {
+            return (addr, addr.saturating_add(len.max(1)));
+        }
+    }
+    if lo > from || hi < to {
+        (addr, addr.saturating_add(len.max(1)))
+    } else {
+        (lo as u64, hi as u64)
+    }
 }
 
 /// Returns the `Arc<Shadow>` backing `[addr, addr + len)` when wholly held by an
@@ -709,26 +884,23 @@ pub(crate) fn l0_shadow_holding(addr: u64, len: u64) -> Option<Arc<Shadow>> {
     if outside_l0_envelope(from, to) {
         return None;
     }
-    L0_SHADOWS
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .iter()
-        .find(|&&(a, b, _, _)| a <= from && to <= b)
+    let guard = L0_SHADOWS.read().unwrap_or_else(|e| e.into_inner());
+    let i = guard.partition_point(|&(_, b, _, _)| b <= from);
+    guard
+        .get(i)
+        .filter(|&&(a, b, _, _)| a <= from && to <= b)
         .and_then(|(_, _, _, s)| s.clone())
 }
 
 fn l0_outside_spans(from: usize, to: usize) -> Vec<(usize, usize)> {
-    let mut skip: Vec<(usize, usize)> = if let Some((n, buf)) = try_read_l0_inline() {
-        buf[..n]
-            .iter()
-            .filter(|&&(a, b, _)| a < to && b > from)
-            .map(|&(a, b, _)| (a, b))
-            .collect()
+    let skip = if let Some(found) = try_collect_l0_overlaps_inline(from, to) {
+        found
     } else {
-        L0_SHADOWS
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
+        let guard = L0_SHADOWS.read().unwrap_or_else(|e| e.into_inner());
+        let i = guard.partition_point(|&(_, b, _, _)| b <= from);
+        guard[i..]
             .iter()
+            .take_while(|&&(a, _, _, _)| a < to)
             .filter(|&&(a, b, _, _)| a < to && b > from)
             .map(|&(a, b, _, _)| (a, b))
             .collect()
@@ -736,12 +908,19 @@ fn l0_outside_spans(from: usize, to: usize) -> Vec<(usize, usize)> {
     if skip.is_empty() {
         return vec![(from, to)];
     }
-    skip.sort_unstable();
     outside(from, to, &skip)
 }
 
 fn publish_l0_table(mut entries: Vec<(usize, usize, u64, Option<Arc<Shadow>>)>) -> Vec<(usize, usize)> {
     entries.sort_unstable_by_key(|&(a, b, _, _)| (a, b));
+    let mut prev_end = 0usize;
+    entries.retain(|&(a, b, _, _)| {
+        if a >= b || a < prev_end {
+            return false;
+        }
+        prev_end = b;
+        true
+    });
     let mut changed_ranges = Vec::new();
     let mut guard = L0_SHADOWS.write().unwrap_or_else(|e| e.into_inner());
     for &(a, b, _, _) in guard.iter() {
@@ -762,10 +941,16 @@ fn publish_l0_table(mut entries: Vec<(usize, usize, u64, Option<Arc<Shadow>>)>) 
     L0_META.min.store(env_min, Ordering::Relaxed);
     L0_META.max.store(env_max, Ordering::Relaxed);
     if entries.len() <= L0_SLOTS_CAP {
-        for (slot, &(a, b, gpu, _)) in L0_SLOTS.iter().zip(entries.iter()) {
+        for ((slot, raw_slot), &(a, b, gpu, ref sh)) in
+            L0_SLOTS.iter().zip(L0_RAW_PTRS.iter()).zip(entries.iter())
+        {
             slot[0].store(a as u64, Ordering::Relaxed);
             slot[1].store(b as u64, Ordering::Relaxed);
             slot[2].store(gpu, Ordering::Relaxed);
+            raw_slot.store(
+                sh.as_ref().map_or(0, |s| s.buffer.as_raw() as usize),
+                Ordering::Relaxed,
+            );
         }
         L0_META.len.store(entries.len(), Ordering::Relaxed);
     } else {
@@ -775,6 +960,9 @@ fn publish_l0_table(mut entries: Vec<(usize, usize, u64, Option<Arc<Shadow>>)>) 
     let old = std::mem::replace(&mut *guard, entries);
     drop(guard);
     drop(old);
+    if !changed_ranges.is_empty() {
+        crate::shadow::invalidate_l0_caches();
+    }
     changed_ranges
 }
 
@@ -804,26 +992,18 @@ pub(crate) fn try_open_l0_constant_subrange(base: usize, size: usize) -> Option<
     crate::shadow::open_existing_heap_l0(base, size, false)
 }
 
-/// Reconciles active `L0` zero-copy sub-ranges against the latest `cards_own`
-/// (Frame Heaps 4 & 5) list: evicts any `L0` sub-range that now overlaps a
-/// page-expanded `cards_own` range BEFORE `reclaim_cards_own_host_ram()` runs,
-/// and opens newly discovered committed 64 KiB-aligned dynamic sub-ranges.
-fn reconcile_l0_subranges(cards_own: &[(usize, usize)]) {
-    if !direct_graphics_heap_enabled()
-        || !l0_direct_enabled()
-        || check_on()
-        || !draw_l0_routed()
-        || cards_own.is_empty()
-        || range().is_none()
-    {
-        return;
-    }
+/// Evicts any active `L0` sub-range overlapping page-expanded `cards_own`
+/// (Frame Heaps 4 & 5) strictly BEFORE `reclaim_cards_own_host_ram()` runs.
+/// Never opens `"the gpupool region"` or unnamed GPU-written sub-ranges.
+fn evict_l0_overlapping_cards_own(cards_own: &[(usize, usize)]) {
     {
         let mut last = L0_LAST_CARDS_OWN.lock().unwrap_or_else(|e| e.into_inner());
-        if *last == cards_own {
-            return;
+        if *last != cards_own {
+            *last = cards_own.to_vec();
         }
-        *last = cards_own.to_vec();
+    }
+    if cards_own.is_empty() || L0_META.len.load(Ordering::Acquire) == 0 {
+        return;
     }
     let page_own: Vec<(usize, usize)> = cards_own
         .iter()
@@ -833,33 +1013,194 @@ fn reconcile_l0_subranges(cards_own: &[(usize, usize)]) {
     let mut entries = L0_SHADOWS.read().unwrap_or_else(|e| e.into_inner()).clone();
     let prev_len = entries.len();
     entries.retain(|&(a, b, _, _)| !page_own.iter().any(|&(oa, ob)| oa < b && ob > a));
-    let mut changed = entries.len() != prev_len;
-    let candidates = crate::regions::graphics_heap_l0_candidates(cards_own, is_direct());
-    for c in candidates {
-        let (base, size) = (c.base, c.size);
-        let end = base.saturating_add(size);
-        if entries.iter().any(|&(a, b, _, _)| a <= base && end <= b) {
-            continue;
-        }
-        {
-            let mut tried = L0_TRIED.lock().unwrap_or_else(|e| e.into_inner());
-            if tried.contains(&(base, size)) {
-                continue;
-            }
-            tried.push((base, size));
-        }
-        if let Some(existing) = try_open_l0_constant_subrange(base, size) {
-            let gpu = existing.gpu;
-            let shadow = Arc::new(crate::shadow::Shadow::from_existing_l0(existing));
-            entries.push((base, end, gpu, Some(shadow)));
-            changed = true;
-        }
-    }
-    if changed {
+    if entries.len() != prev_len {
         let deltas = publish_l0_table(entries);
         for (a, b) in deltas {
             crate::descriptor::stage::changed(a as u64, b as u64);
         }
+    }
+}
+
+/// Returns `true` iff `name` identifies a verified 3-buffered pure CPU-written
+/// dynamic Frame Heap 2–3 buffer slot (`frame heap 1` is 2-buffered and receives
+/// GPU UAV views; `frame heap 4/5` are `cards_own`; `"the gpupool region"` is
+/// GPU-written UAV/scratch memory).
+#[inline]
+fn is_l0_cpu_frame_heap_name(name: &str) -> bool {
+    name.starts_with("frame heap 2,") || name.starts_with("frame heap 3,")
+}
+
+/// Evicts any active `L0` read-only sub-range overlapping `[addr, addr + len)`
+/// when the title creates a shader-writable UAV view inside it, permanently
+/// excludes the owning Frame Heap/VAD span from future `L0` mapping, syncs its
+/// current CPU bytes into `FED.buffer`, and invalidates staged views so the
+/// caller immediately retries against `FED.buffer` (`ALLOW_UNORDERED_ACCESS`).
+pub(crate) fn evict_l0_for_uav(addr: u64, len: u64) -> bool {
+    let from = addr as usize;
+    let to = from.saturating_add((len.max(1)) as usize);
+    let named_hit: Option<(&'static str, usize, usize)> = L0_LAST_NAMED_FH
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .copied()
+        .find(|&(_, a, b)| a < to && b > from);
+    let mut entries = L0_SHADOWS.read().unwrap_or_else(|e| e.into_inner()).clone();
+    let mut evicted: Vec<(usize, usize)> = Vec::new();
+    let (ex_lo, ex_hi) = named_hit.map_or((from, to), |(_, a, b)| (a.min(from), b.max(to)));
+    entries.retain(|&(a, b, _, _)| {
+        if a < ex_hi && b > ex_lo {
+            evicted.push((a, b));
+            false
+        } else {
+            true
+        }
+    });
+    if evicted.is_empty() {
+        return false;
+    }
+    {
+        let mut excl = L0_UAV_EXCLUDED.lock().unwrap_or_else(|e| e.into_inner());
+        excl.push((ex_lo, ex_hi));
+        for &(a, b) in &evicted {
+            excl.push((a, b));
+        }
+        *excl = coalesce_adjacent_spans(std::mem::take(&mut *excl));
+    }
+    let deltas = publish_l0_table(entries);
+    for &(a, b) in &evicted {
+        written(a, b.saturating_sub(a), Event::WriteBack);
+    }
+    for (a, b) in deltas {
+        crate::descriptor::stage::changed(a as u64, b as u64);
+    }
+    tracing::warn!(
+        address = format_args!("{addr:#x}"),
+        len,
+        region = named_hit.map_or("<unnamed>", |(n, _, _)| n),
+        evicted_vads = evicted.len(),
+        "heapfeed L0: evicted read-only L0 sub-range after UAV request and synced to FED.buffer"
+    );
+    true
+}
+
+/// Reconciles active `L0` zero-copy sub-ranges strictly for verified CPU-written
+/// Frame Heaps 1–3 (`"frame heap 1..3, buffer 0..2"`), leaving `"the gpupool region"`
+/// (which carries GPU UAV writes & `ACCESS_UNORDERED_ACCESS`) and `cards_own`
+/// (Frame Heaps 4 & 5) strictly off `L0`.
+fn reconcile_l0_frame_heaps(named: &[Region]) {
+    if !direct_graphics_heap_enabled()
+        || !l0_direct_enabled()
+        || check_on()
+        || !draw_l0_routed()
+        || named.is_empty()
+    {
+        return;
+    }
+    let Some((heap_start, heap_end)) = range() else {
+        return;
+    };
+    let (hs, he) = (heap_start as usize, heap_end as usize);
+    let named_fh: Vec<(&'static str, usize, usize)> = named
+        .iter()
+        .filter(|r| is_l0_cpu_frame_heap_name(r.name) && r.from < r.to)
+        .filter_map(|r| {
+            let a = r.from.max(hs);
+            let b = r.to.min(he);
+            (a < b).then_some((r.name, a, b))
+        })
+        .collect();
+    if named_fh.is_empty() {
+        return;
+    }
+    {
+        let mut last_named = L0_LAST_NAMED_FH.lock().unwrap_or_else(|e| e.into_inner());
+        if *last_named != named_fh {
+            static LOGGED_FH_MAP: AtomicBool = AtomicBool::new(false);
+            if !LOGGED_FH_MAP.swap(true, Ordering::Relaxed) {
+                for &(name, a, b) in &named_fh {
+                    tracing::info!(
+                        region = name,
+                        from = format_args!("{a:#x}"),
+                        to = format_args!("{b:#x}"),
+                        mib = b.saturating_sub(a) / (1 << 20),
+                        "heapfeed L0: candidate Frame Heap 1-3 region"
+                    );
+                }
+            }
+            *last_named = named_fh.clone();
+        }
+    }
+    let mut fh_spans: Vec<(usize, usize)> = named_fh.iter().map(|&(_, a, b)| (a, b)).collect();
+    fh_spans = coalesce_adjacent_spans(fh_spans);
+    let cards_own = L0_LAST_CARDS_OWN.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let uav_excl = L0_UAV_EXCLUDED.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    {
+        let mut last_fh = L0_LAST_FH_RANGES.lock().unwrap_or_else(|e| e.into_inner());
+        if *last_fh == fh_spans {
+            return;
+        }
+        *last_fh = fh_spans.clone();
+    }
+    let fh_mib: usize = fh_spans.iter().map(|&(a, b)| b.saturating_sub(a)).sum::<usize>() / (1 << 20);
+    let page_own: Vec<(usize, usize)> = cards_own
+        .iter()
+        .filter(|&&(a, b)| a < b)
+        .map(|&(a, b)| (a & !0xFFFF, b.saturating_add(0xFFFF) & !0xFFFF))
+        .collect();
+    let mut entries = L0_SHADOWS.read().unwrap_or_else(|e| e.into_inner()).clone();
+    let prev_len = entries.len();
+    entries.retain(|&(a, b, _, _)| {
+        a >= hs
+            && b <= he
+            && fh_spans.iter().any(|&(fa, fb)| fa <= a && b <= fb)
+            && !page_own.iter().any(|&(oa, ob)| oa < b && ob > a)
+            && !uav_excl.iter().any(|&(ua, ub)| ua < b && ub > a)
+    });
+    let mut changed = entries.len() != prev_len;
+    let runs_u64: Vec<(u64, u64)> = fh_spans.iter().map(|&(a, b)| (a as u64, b as u64)).collect();
+    let planned = crate::regions::plan_l0_subranges_from_runs(&runs_u64, &cards_own, is_direct());
+    const MIN_VAD_BYTES: usize = 256 << 10;
+    for sub in planned {
+        let sub_end = sub.base.saturating_add(sub.size);
+        for (base, end) in crate::regions::committed_rw_vad_runs_64k(sub.base, sub_end, MIN_VAD_BYTES) {
+            let size = end.saturating_sub(base);
+            if size < MIN_VAD_BYTES
+                || entries.iter().any(|&(a, b, _, _)| a < end && b > base)
+                || uav_excl.iter().any(|&(ua, ub)| ua < end && ub > base)
+            {
+                continue;
+            }
+            {
+                let mut tried = L0_TRIED.lock().unwrap_or_else(|e| e.into_inner());
+                if tried.contains(&(base, size)) {
+                    continue;
+                }
+                tried.push((base, size));
+            }
+            if let Some(existing) = try_open_l0_constant_subrange(base, size) {
+                let gpu = existing.gpu;
+                let shadow = Arc::new(crate::shadow::Shadow::from_existing_l0(existing));
+                entries.push((base, end, gpu, Some(shadow)));
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        let vads_opened = entries.len();
+        let l0_covered_bytes: usize = entries.iter().map(|&(a, b, _, _)| b.saturating_sub(a)).sum();
+        let deltas = publish_l0_table(entries);
+        for (a, b) in deltas {
+            crate::descriptor::stage::changed(a as u64, b as u64);
+        }
+        let l0_errors = HEAPFEED_L0_OPEN_ERRORS.load(Ordering::Relaxed);
+        tracing::info!(
+            vads_opened,
+            fh123_mib = fh_mib,
+            l0_mib = l0_covered_bytes / (1 << 20),
+            heap_mib = he.saturating_sub(hs) / (1 << 20),
+            heapfeed_l0_open_errors = l0_errors,
+            "heapfeed L0: active zero-copy WRITE_BACK Frame Heaps 1-3 VAD summary"
+        );
         maybe_log_split_heap_stage0();
     }
 }
@@ -3941,7 +4282,7 @@ pub fn cards_own(ranges: &[(usize, usize)]) {
     }
     let reclaim_snapshot = joined.clone();
     feed().cards_own = joined;
-    reconcile_l0_subranges(&reclaim_snapshot);
+    evict_l0_overlapping_cards_own(&reclaim_snapshot);
     reclaim_cards_own_host_ram(&reclaim_snapshot);
 }
 
@@ -3949,6 +4290,7 @@ pub fn cards_own(ranges: &[(usize, usize)]) {
 /// and pools, as the hooks know them): the check reports the bytes that
 /// differ by them. The hooks tell it at each frame flip.
 pub fn regions(named: &[Region]) {
+    reconcile_l0_frame_heaps(named);
     #[cfg(feature = "diagnostics")]
     if check_on() {
         let mut feed = feed();
@@ -3956,8 +4298,6 @@ pub fn regions(named: &[Region]) {
             feed.regions = named.to_vec();
         }
     }
-    #[cfg(not(feature = "diagnostics"))]
-    let _ = named;
 }
 
 /// The title's frame heaps flipped (after the flip's own [`written`]
@@ -6162,11 +6502,16 @@ mod tests {
         assert_eq!((q[2].arena, q[2].len), (Some(2), 16));
     }
 
+    static L0_TEST_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn l0_subrange_routing_killswitch_and_zero_copy_skip() {
-        assert!(parse_l0_direct(None));
+        let _guard = L0_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(!parse_l0_direct(None));
         assert!(parse_l0_direct(Some("1")));
+        assert!(parse_l0_direct(Some("on")));
         assert!(parse_l0_direct(Some("true")));
+        assert!(parse_l0_direct(Some("yes")));
         assert!(!parse_l0_direct(Some("0")));
         assert!(!parse_l0_direct(Some("off")));
         assert!(!parse_l0_direct(Some("false")));
@@ -6187,14 +6532,21 @@ mod tests {
         publish_l0_table(vec![(l0_start, l0_end, 0xCAFE_0000, None)]);
         assert!(overlaps_l0_subrange_raw(l0_start + 16, l0_start + 64));
 
-        // Standalone safety gate: with `DRAW_L0_ROUTED == false`, routing stays inactive.
+        // Standalone safety gate: with default `LARP_HEAPFEED_L0_DIRECT=0` (Bucket 4),
+        // routing stays inactive even when `DRAW_L0_ROUTED == true`.
+        TEST_FORCE_L0_DIRECT.store(false, Ordering::Release);
+        set_draw_l0_routed(true);
+        assert!(!l0_subranges_active());
+
+        // With opt-in `LARP_HEAPFEED_L0_DIRECT=1` and `DRAW_L0_ROUTED == false`, still inactive.
+        TEST_FORCE_L0_DIRECT.store(true, Ordering::Release);
         set_draw_l0_routed(false);
         assert!(!l0_subranges_active());
         assert!(!is_l0_subrange(l0_start, 0x1000));
         assert!(!overlaps_l0_subrange(l0_start as u64, 0x1000));
         assert_eq!(l0_direct_place(l0_start, 0x1000), None);
 
-        // Once `draw.rs` activates routing, queries and partial-overlap zero-copy skip engage.
+        // Once opt-in L0 + `draw.rs` routing are both active, queries and zero-copy skip engage.
         set_draw_l0_routed(true);
         assert!(l0_subranges_active());
         assert!(is_l0_subrange(l0_start + 0x100, 0x2000));
@@ -6217,7 +6569,67 @@ mod tests {
 
         // Clean up global test state.
         set_draw_l0_routed(false);
+        TEST_FORCE_L0_DIRECT.store(false, Ordering::Release);
         publish_l0_table(Vec::new());
         LOCAL_L0_ZERO_COPY_BYTES.with(|c| c.set(0));
+    }
+
+    #[test]
+    fn l0_slots_sorted_binary_search_across_more_than_8_regions() {
+        let _guard = L0_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        TEST_FORCE_L0_DIRECT.store(true, Ordering::Release);
+        // Publish 32 unsorted disjoint sub-ranges (> 8 and > old 16 cap), plus an overlapping
+        // duplicate that `publish_l0_table` must drop to preserve sorted disjointness.
+        let mut entries = Vec::with_capacity(33);
+        for k in (0..32usize).rev() {
+            let start = 0x2000_0000 + k * 0x20_0000;
+            let end = start + 0x10_0000; // 1 MiB region followed by 1 MiB gap
+            let gpu = 0xABCD_0000_0000 + (k as u64) * 0x10_0000;
+            entries.push((start, end, gpu, None));
+        }
+        // Overlapping entry with k=5 should be rejected by `publish_l0_table`.
+        entries.push((0x20A8_0000, 0x20B8_0000, 0xDEAD, None));
+
+        publish_l0_table(entries);
+        assert_eq!(L0_META.len.load(Ordering::Acquire), 32);
+        assert_eq!(l0_region_count(), 32);
+
+        set_draw_l0_routed(true);
+        assert!(l0_subranges_active());
+
+        for k in 0..32usize {
+            let start = 0x2000_0000 + k * 0x20_0000;
+            let end = start + 0x10_0000;
+            let gpu = 0xABCD_0000_0000 + (k as u64) * 0x10_0000;
+            assert!(is_l0_subrange(start, 0x10_0000));
+            assert!(is_l0_subrange(start + 0x1000, 0x2000));
+            assert!(overlaps_l0_subrange((start - 0x100) as u64, 0x200));
+            assert_eq!(
+                l0_direct_place(start + 0x4000, 0x1000),
+                Some((0xF_C000, gpu + 0x4000))
+            );
+            // Following 1 MiB gap must miss cleanly.
+            let gap = end;
+            assert!(!is_l0_subrange(gap, 0x1000));
+            assert!(!overlaps_l0_subrange(gap as u64, 0x10_0000));
+            assert_eq!(l0_direct_place(gap, 0x1000), None);
+        }
+
+        // Cross-region span covering regions 3 and 4 returns only the gaps around them.
+        let r3_s = 0x2000_0000 + 3 * 0x20_0000;
+        let r3_e = r3_s + 0x10_0000;
+        let r4_s = 0x2000_0000 + 4 * 0x20_0000;
+        let r4_e = r4_s + 0x10_0000;
+        assert_eq!(
+            l0_outside_spans(r3_s - 0x1000, r4_e + 0x1000),
+            vec![(r3_s - 0x1000, r3_s), (r3_e, r4_s), (r4_e, r4_e + 0x1000)]
+        );
+        assert!(!is_l0_subrange(r3_s, r4_e - r3_s));
+
+        // Clean up global test state.
+        set_draw_l0_routed(false);
+        TEST_FORCE_L0_DIRECT.store(false, Ordering::Release);
+        publish_l0_table(Vec::new());
+        assert_eq!(l0_region_count(), 0);
     }
 }

@@ -967,6 +967,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LNX_TEX_BLOCK_MB",
     // V7 Stroke 4 (Wave V7-E1..E6) zero-cache runtime-only env vars.
     "LARP_POD_FRAME_COMPILER",
+    "LARP_POD_SKIP_WORKER_COM",
     "LARP_LOCKFREE_QUEUE_RINGS",
     "LARP_RG_CROSS_LIST",
     "LARP_RG_ASYNC_OVERLAP",
@@ -1019,6 +1020,18 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_PAGER_DECOMMIT_GPU_ONLY",
     "LARP_PIECES_INTERVAL_DEDUP",
     "LARP_DECOMMIT_GEOMETRY",
+    // FullNativeV2 Phase 1–3 runtime-only & verifier flags (zero shader-cache impact).
+    "LARP_VIRTUAL_MIPS",
+    "LARP_RG_TRANSIENT_ALIAS",
+    "LARP_BINK_TIER2",
+    "LARP_VERIFY_FLUSH",
+    "LARP_RT_SOA_VERIFY",
+    "LARP_WATCH_VERIFY",
+    "LARP_WATCH_RETIRE",
+    "LARP_READBACK_AUDIT",
+    "LARP_EXPLICIT_READBACK_RINGS",
+    "LARP_STREAM_PREWARM",
+    "LARP_ASK_WHY",
 ];
 
 const RUNTIME_ONLY_PREFIXES: &[&str] = &[
@@ -1231,6 +1244,15 @@ pub(super) fn all_blob_keys() -> Vec<[u8; 16]> {
     out.sort_unstable();
     out.dedup();
     out
+}
+
+/// Returns whether raw 16-byte `pipeline_key` already has an entry recorded in
+/// the loaded warm manifest (used by `make::prewarm_for_hashes` deduplication).
+pub(super) fn has_entry(pipeline_key: &[u8; 16]) -> bool {
+    let Some(loaded) = MANIFEST.get() else {
+        return false;
+    };
+    state_read(loaded).entries.contains_key(pipeline_key)
 }
 
 pub(crate) fn note(key: &str, scope: [u8; 16], name: Option<String>, run_own: bool) {

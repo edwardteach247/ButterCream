@@ -252,12 +252,26 @@ struct Store {
 const PACK_FILE: &str = "blobs.pack";
 const PACK_IDX_FILE: &str = "blobs.pack.idx";
 const PACK_LOCK_FILE: &str = "blobs.pack.lock";
+const PACK_SHARD_PREFIX: &str = "blobs.pack.shard-";
+const PACK_SHARD_SUFFIX: &str = ".bin";
+const PACK_SHARD_MAGIC: &[u8; 8] = b"VICPSH01";
 const PACK_MAGIC: &[u8; 8] = b"VICPACK1";
 const PACK_IDX_MAGIC: &[u8; 8] = b"VICPIDX1";
 const PACK_REC_HDR: usize = 16 + 8 + 16; // key + len + blake3_16
 const PACK_IDX_HDR: usize = 8 + 8 + 8;   // magic + pack_len + count
 const PACK_IDX_REC: usize = 16 + 8 + 8 + 16; // key + offset + len + blake3_16
 const PACK_IDX_TRAILER: usize = 16;      // blake3_16 of header+records
+
+/// Outcome of loading `blobs.pack.idx` (adapted from `111-robo/packfile.rs`,
+/// `GPL-3.0-or-later`), separating missing, corrupt, and transient I/O errors
+/// so corrupt headers or transient lock errors never silently wipe the cache.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PackIndexOutcome {
+    Loaded(u64),
+    Missing,
+    Corrupt,
+    IoError,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct PackEntry {
@@ -1572,6 +1586,12 @@ struct PackWriterState {
     dirty: bool,
 }
 
+struct ShardWriterState {
+    path: PathBuf,
+    file: std::fs::File,
+    write_offset: u64,
+}
+
 struct PackVault {
     dir: PathBuf,
     pack_path: PathBuf,
@@ -1581,12 +1601,19 @@ struct PackVault {
     reader: OnceLock<std::fs::File>,
     index: ShardedPackIndex,
     writer: Mutex<PackWriterState>,
+    shard_writer: Mutex<Option<ShardWriterState>>,
+    shard_entries: RwLock<crate::host::FastMap<[u8; 16], (PathBuf, PackEntry)>>,
+    shard_count: AtomicUsize,
     read_only: AtomicBool,
     warned_read_only: AtomicBool,
     migrating: Mutex<crate::host::FastSet<[u8; 16]>>,
     pack_hits: AtomicU64,
     pack_appends: AtomicU64,
     pack_migrated: AtomicU64,
+    packfile_shard_writes: AtomicU64,
+    packfile_shard_merged: AtomicU64,
+    packfile_corrupt_preserved: AtomicU64,
+    packfile_index_hits: AtomicU64,
 }
 
 /// Acquires an exclusive non-blocking OS lock on the sidecar `blobs.pack.lock`
@@ -1659,25 +1686,79 @@ impl PackVault {
         let mut index = crate::host::FastMap::default();
         let mut valid_len = 0u64;
         let mut dirty = false;
+        let mut index_hits = 0u64;
+        let mut corrupt_preserved = 0u64;
+        let mut shard_merged = 0u64;
+        let mut writer_file = None;
 
         if let Ok(meta) = std::fs::metadata(&pack_path)
             && meta.is_file()
             && meta.len() >= PACK_MAGIC.len() as u64
         {
             let file_len = meta.len();
-            // Fast path: load verified `blobs.pack.idx` if it matches `file_len`.
-            let loaded_from_idx = Self::try_load_index(&idx_path, file_len, &mut index);
-            if let Some(indexed_len) = loaded_from_idx {
-                valid_len = indexed_len;
-                if indexed_len < file_len {
-                    // Crash recovery: scan any tail records appended after last idx flush.
-                    valid_len = Self::scan_tail(&pack_path, indexed_len, file_len, &mut index);
-                    dirty = true;
+            // Fast path: load verified `blobs.pack.idx`, distinguishing missing
+            // vs corrupt vs transient I/O errors so errors never wipe `blobs.pack`.
+            match Self::try_load_index(&idx_path, file_len, &mut index) {
+                PackIndexOutcome::Loaded(indexed_len) => {
+                    index_hits = 1;
+                    valid_len = indexed_len;
+                    if indexed_len < file_len {
+                        // Crash recovery: scan any tail records appended after last idx flush.
+                        valid_len = Self::scan_tail(&pack_path, indexed_len, file_len, &mut index);
+                        dirty = true;
+                    }
                 }
-            } else {
-                // No valid index: recover full index directly from `blobs.pack`.
-                valid_len = Self::scan_tail(&pack_path, 0, file_len, &mut index);
-                dirty = valid_len > 0;
+                PackIndexOutcome::Missing => {
+                    // No index yet: recover full index directly from `blobs.pack`.
+                    valid_len = Self::scan_tail(&pack_path, 0, file_len, &mut index);
+                    dirty = valid_len > 0;
+                }
+                PackIndexOutcome::Corrupt => {
+                    corrupt_preserved = 1;
+                    tracing::warn!(
+                        idx_path = %idx_path.display(),
+                        pack_path = %pack_path.display(),
+                        "pipeline blobs: blobs.pack.idx corrupt (magic/version/CRC mismatch); preserving cache and rebuilding index from verified pack tail"
+                    );
+                    if !read_only {
+                        let backup = idx_path.with_extension("idx.corrupt");
+                        if !backup.exists() {
+                            let _ = std::fs::copy(&idx_path, &backup);
+                        }
+                    }
+                    valid_len = Self::scan_tail(&pack_path, 0, file_len, &mut index);
+                    dirty = valid_len > 0 && !read_only;
+                }
+                PackIndexOutcome::IoError => {
+                    // Transient I/O / AV / sharing error: recover read view in memory
+                    // without marking dirty so we never overwrite a potentially valid index.
+                    tracing::warn!(
+                        idx_path = %idx_path.display(),
+                        pack_path = %pack_path.display(),
+                        "pipeline blobs: transient I/O error reading blobs.pack.idx; preserving on-disk index"
+                    );
+                    valid_len = Self::scan_tail(&pack_path, 0, file_len, &mut index);
+                    dirty = false;
+                }
+            }
+        }
+
+        if !read_only && dir.is_dir() {
+            let merged = Self::merge_shards(
+                dir,
+                &pack_path,
+                &mut writer_file,
+                &mut valid_len,
+                &mut index,
+            );
+            if merged > 0 {
+                shard_merged = merged;
+                dirty = true;
+                tracing::info!(
+                    merged_records = merged,
+                    dir = %dir.display(),
+                    "pipeline blobs: merged contended blobs.pack.shard-*.bin entries"
+                );
             }
         }
 
@@ -1695,11 +1776,13 @@ impl PackVault {
                 entries,
                 mb = format_args!("{:.1}", valid_len as f64 / (1024.0 * 1024.0)),
                 mapped = mapped.is_some(),
+                shard_merged,
+                corrupt_preserved,
                 "pipeline blobs: opened packed mmap vault (blobs.pack)"
             );
         }
 
-        Arc::new(Self {
+        let vault = Arc::new(Self {
             dir: dir.to_path_buf(),
             pack_path,
             idx_path,
@@ -1709,17 +1792,28 @@ impl PackVault {
             index: ShardedPackIndex::from_flat(index),
             writer: Mutex::new(PackWriterState {
                 lock,
-                file: None,
+                file: writer_file,
                 write_offset: valid_len,
                 dirty: dirty && !read_only,
             }),
+            shard_writer: Mutex::new(None),
+            shard_entries: RwLock::new(crate::host::FastMap::default()),
+            shard_count: AtomicUsize::new(0),
             read_only: AtomicBool::new(read_only),
             warned_read_only: AtomicBool::new(read_only),
             migrating: Mutex::new(crate::host::FastSet::default()),
             pack_hits: AtomicU64::new(0),
             pack_appends: AtomicU64::new(0),
             pack_migrated: AtomicU64::new(0),
-        })
+            packfile_shard_writes: AtomicU64::new(0),
+            packfile_shard_merged: AtomicU64::new(shard_merged),
+            packfile_corrupt_preserved: AtomicU64::new(corrupt_preserved),
+            packfile_index_hits: AtomicU64::new(index_hits),
+        });
+        if shard_merged > 0 && !read_only {
+            vault.flush_index();
+        }
+        vault
     }
 
     #[inline]
@@ -1732,7 +1826,7 @@ impl PackVault {
         if !self.warned_read_only.swap(true, Relaxed) {
             tracing::warn!(
                 path = %self.lock_path.display(),
-                "pipeline blobs: blobs.pack lock held by another handle, switching to read-only"
+                "pipeline blobs: blobs.pack lock held by another handle, routing appends to .shard-<pid>.bin"
             );
         }
     }
@@ -1741,44 +1835,266 @@ impl PackVault {
         idx_path: &Path,
         actual_pack_len: u64,
         out: &mut crate::host::FastMap<[u8; 16], PackEntry>,
-    ) -> Option<u64> {
-        let bytes = std::fs::read(idx_path).ok()?;
+    ) -> PackIndexOutcome {
+        let bytes = match std::fs::read(idx_path) {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return PackIndexOutcome::Missing;
+            }
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    path = %idx_path.display(),
+                    "pipeline blobs: failed reading blobs.pack.idx"
+                );
+                return PackIndexOutcome::IoError;
+            }
+        };
         if bytes.len() < PACK_IDX_HDR + PACK_IDX_TRAILER {
-            return None;
+            return PackIndexOutcome::Corrupt;
         }
         if &bytes[..8] != PACK_IDX_MAGIC {
-            return None;
+            return PackIndexOutcome::Corrupt;
         }
         let body_len = bytes.len() - PACK_IDX_TRAILER;
         if blake3::hash(&bytes[..body_len]).as_bytes()[..16] != bytes[body_len..] {
-            return None;
+            return PackIndexOutcome::Corrupt;
         }
-        let pack_len = u64::from_le_bytes(bytes[8..16].try_into().ok()?);
-        let count = u64::from_le_bytes(bytes[16..24].try_into().ok()?) as usize;
+        let Ok(pack_len_bytes) = bytes[8..16].try_into() else {
+            return PackIndexOutcome::Corrupt;
+        };
+        let Ok(count_bytes) = bytes[16..24].try_into() else {
+            return PackIndexOutcome::Corrupt;
+        };
+        let pack_len = u64::from_le_bytes(pack_len_bytes);
+        let count = u64::from_le_bytes(count_bytes) as usize;
         if pack_len > actual_pack_len || pack_len < PACK_MAGIC.len() as u64 {
-            return None;
+            return PackIndexOutcome::Corrupt;
         }
-        let expected_len = PACK_IDX_HDR.checked_add(count.checked_mul(PACK_IDX_REC)?)?;
+        let Some(expected_len) = count
+            .checked_mul(PACK_IDX_REC)
+            .and_then(|n| PACK_IDX_HDR.checked_add(n))
+        else {
+            return PackIndexOutcome::Corrupt;
+        };
         if body_len != expected_len {
-            return None;
+            return PackIndexOutcome::Corrupt;
         }
         out.reserve(count);
         let mut cursor = PACK_IDX_HDR;
         for _ in 0..count {
             let mut key = [0u8; 16];
             key.copy_from_slice(&bytes[cursor..cursor + 16]);
-            let offset = u64::from_le_bytes(bytes[cursor + 16..cursor + 24].try_into().ok()?);
-            let len = u64::from_le_bytes(bytes[cursor + 24..cursor + 32].try_into().ok()?);
+            let Ok(off_bytes) = bytes[cursor + 16..cursor + 24].try_into() else {
+                out.clear();
+                return PackIndexOutcome::Corrupt;
+            };
+            let Ok(len_bytes) = bytes[cursor + 24..cursor + 32].try_into() else {
+                out.clear();
+                return PackIndexOutcome::Corrupt;
+            };
+            let offset = u64::from_le_bytes(off_bytes);
+            let len = u64::from_le_bytes(len_bytes);
             let mut hash16 = [0u8; 16];
             hash16.copy_from_slice(&bytes[cursor + 32..cursor + 48]);
             cursor += PACK_IDX_REC;
             if len == 0 || offset.checked_add(len).is_none_or(|end| end > pack_len) {
                 out.clear();
-                return None;
+                return PackIndexOutcome::Corrupt;
             }
             out.insert(key, PackEntry { offset, len, hash16 });
         }
-        Some(pack_len)
+        PackIndexOutcome::Loaded(pack_len)
+    }
+
+    fn scan_shard_valid_end(file: &mut std::fs::File, file_len: u64) -> u64 {
+        use std::io::{Read, Seek, SeekFrom};
+        if file_len < PACK_SHARD_MAGIC.len() as u64 {
+            return 0;
+        }
+        let mut magic = [0u8; 8];
+        if file.seek(SeekFrom::Start(0)).is_err() || file.read_exact(&mut magic).is_err() || &magic != PACK_SHARD_MAGIC {
+            return 0;
+        }
+        let mut pos = PACK_SHARD_MAGIC.len() as u64;
+        let mut hdr = [0u8; PACK_REC_HDR];
+        while pos + PACK_REC_HDR as u64 <= file_len {
+            if file.read_exact(&mut hdr).is_err() {
+                break;
+            }
+            let len = u64::from_le_bytes(hdr[16..24].try_into().unwrap_or_default());
+            let payload_off = pos + PACK_REC_HDR as u64;
+            let Some(payload_end) = payload_off.checked_add(len) else {
+                break;
+            };
+            let next_pos = align8(payload_end);
+            if len == 0 || next_pos > file_len {
+                break;
+            }
+            if file.seek(SeekFrom::Start(next_pos)).is_err() {
+                break;
+            }
+            pos = next_pos;
+        }
+        pos
+    }
+
+    fn merge_shards(
+        dir: &Path,
+        pack_path: &Path,
+        writer_file: &mut Option<std::fs::File>,
+        valid_len: &mut u64,
+        index: &mut crate::host::FastMap<[u8; 16], PackEntry>,
+    ) -> u64 {
+        use std::io::{Read, Seek, SeekFrom, Write};
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE};
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            return 0;
+        };
+        let mut shard_paths: Vec<PathBuf> = rd
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name().into_string().ok()?;
+                (name.starts_with(PACK_SHARD_PREFIX) && name.ends_with(PACK_SHARD_SUFFIX))
+                    .then(|| e.path())
+            })
+            .collect();
+        if shard_paths.is_empty() {
+            return 0;
+        }
+        shard_paths.sort();
+
+        let mut merged_total = 0u64;
+        let pad = [0u8; 8];
+        for shard_path in shard_paths {
+            let mut shard = match std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+                .open(&shard_path)
+            {
+                Ok(f) => f,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => {
+                    tracing::warn!(error = %err, shard = %shard_path.display(), "pipeline blobs: shard open failed during merge");
+                    continue;
+                }
+            };
+            if shard.try_lock().is_err() {
+                continue;
+            }
+            let Ok(meta) = shard.metadata() else {
+                continue;
+            };
+            let shard_len = meta.len();
+            if shard_len < PACK_SHARD_MAGIC.len() as u64 {
+                continue;
+            }
+            let mut magic = [0u8; 8];
+            if shard.read_exact(&mut magic).is_err() || &magic != PACK_SHARD_MAGIC {
+                tracing::warn!(shard = %shard_path.display(), "pipeline blobs: shard magic mismatch, keeping untouched");
+                continue;
+            }
+
+            let mut pos = PACK_SHARD_MAGIC.len() as u64;
+            let mut hdr = [0u8; PACK_REC_HDR];
+            let mut payload = Vec::new();
+            let mut shard_merged = 0u64;
+            let mut write_failed = false;
+
+            while pos + PACK_REC_HDR as u64 <= shard_len {
+                if shard.seek(SeekFrom::Start(pos)).is_err() || shard.read_exact(&mut hdr).is_err() {
+                    break;
+                }
+                let mut key = [0u8; 16];
+                key.copy_from_slice(&hdr[0..16]);
+                let len = u64::from_le_bytes(hdr[16..24].try_into().unwrap_or_default());
+                let mut hash16 = [0u8; 16];
+                hash16.copy_from_slice(&hdr[24..40]);
+                let payload_off = pos + PACK_REC_HDR as u64;
+                let Some(payload_end) = payload_off.checked_add(len) else {
+                    break;
+                };
+                let next_pos = align8(payload_end);
+                if len == 0 || next_pos > shard_len {
+                    break;
+                }
+                let Ok(len_usize) = usize::try_from(len) else {
+                    break;
+                };
+                payload.resize(len_usize, 0);
+                if shard.read_exact(&mut payload).is_err() {
+                    break;
+                }
+                if blake3::hash(&payload).as_bytes()[..16] != hash16 {
+                    tracing::warn!(shard = %shard_path.display(), offset = pos, "pipeline blobs: shard record CRC mismatch; stopping shard replay");
+                    break;
+                }
+                if !index.contains_key(&key) {
+                    if writer_file.is_none() {
+                        match std::fs::OpenOptions::new()
+                            .read(true)
+                            .write(true)
+                            .create(true)
+                            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+                            .open(pack_path)
+                        {
+                            Ok(mut f) => {
+                                if *valid_len == 0 {
+                                    if f.seek(SeekFrom::Start(0)).is_err() || f.write_all(PACK_MAGIC).is_err() {
+                                        write_failed = true;
+                                        break;
+                                    }
+                                    *valid_len = PACK_MAGIC.len() as u64;
+                                }
+                                *writer_file = Some(f);
+                            }
+                            Err(err) => {
+                                tracing::warn!(error = %err, path = %pack_path.display(), "pipeline blobs: failed opening pack during shard merge");
+                                write_failed = true;
+                                break;
+                            }
+                        }
+                    }
+                    let dst = writer_file.as_mut().unwrap();
+                    let write_offset = *valid_len;
+                    let dst_payload_off = write_offset + PACK_REC_HDR as u64;
+                    let dst_payload_end = dst_payload_off + len;
+                    let dst_next = align8(dst_payload_end);
+                    let pad_len = (dst_next - dst_payload_end) as usize;
+                    if dst.seek(SeekFrom::Start(write_offset)).is_err()
+                        || dst.write_all(&hdr).is_err()
+                        || dst.write_all(&payload).is_err()
+                        || (pad_len > 0 && dst.write_all(&pad[..pad_len]).is_err())
+                    {
+                        write_failed = true;
+                        break;
+                    }
+                    *valid_len = dst_next;
+                    index.insert(key, PackEntry { offset: dst_payload_off, len, hash16 });
+                    shard_merged += 1;
+                }
+                pos = next_pos;
+            }
+
+            if write_failed {
+                break;
+            }
+            if shard_merged > 0
+                && let Some(dst) = writer_file.as_ref()
+                && let Err(err) = dst.sync_data()
+            {
+                tracing::warn!(error = %err, path = %pack_path.display(), "pipeline blobs: syncing pack after shard merge failed; retaining shard");
+                break;
+            }
+            merged_total += shard_merged;
+            drop(shard);
+            if let Err(err) = std::fs::remove_file(&shard_path) {
+                tracing::warn!(error = %err, shard = %shard_path.display(), "pipeline blobs: failed removing merged shard");
+            }
+        }
+        merged_total
     }
 
     fn scan_tail(
@@ -1836,7 +2152,13 @@ impl PackVault {
 
     #[inline]
     fn contains(&self, key: &[u8; 16]) -> bool {
-        self.index.contains_key(key)
+        if self.index.contains_key(key) {
+            return true;
+        }
+        if self.shard_count.load(Relaxed) > 0 {
+            return self.shard_entries.read().unwrap_or_else(|e| e.into_inner()).contains_key(key);
+        }
+        false
     }
 
     #[inline]
@@ -1894,8 +2216,75 @@ impl PackVault {
         }
     }
 
+    fn read_from_shard(&self, key: &[u8; 16]) -> Found {
+        use std::os::windows::fs::{FileExt, OpenOptionsExt};
+        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE};
+        let Some((path, entry)) = self
+            .shard_entries
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(key)
+            .cloned()
+        else {
+            return Found::Absent;
+        };
+        let Ok(len) = usize::try_from(entry.len) else {
+            return Found::Damaged;
+        };
+        let mut buf = vec![0u8; len];
+        let mut filled = 0usize;
+        // Read through the owning `shard_writer` handle first to avoid Windows
+        // mandatory-lock `ERROR_LOCK_VIOLATION` on a second handle to the same file.
+        let read_via_writer = {
+            let sw = self.shard_writer.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(state) = sw.as_ref().filter(|s| s.path == path) {
+                let mut ok = true;
+                while filled < len {
+                    match state.file.seek_read(&mut buf[filled..], entry.offset + filled as u64) {
+                        Ok(0) | Err(_) => {
+                            ok = false;
+                            break;
+                        }
+                        Ok(n) => filled += n,
+                    }
+                }
+                Some(ok)
+            } else {
+                None
+            }
+        };
+        if let Some(ok) = read_via_writer {
+            if !ok {
+                return Found::Damaged;
+            }
+        } else {
+            let Ok(file) = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+                .open(path)
+            else {
+                return Found::Damaged;
+            };
+            while filled < len {
+                match file.seek_read(&mut buf[filled..], entry.offset + filled as u64) {
+                    Ok(0) | Err(_) => return Found::Damaged,
+                    Ok(n) => filled += n,
+                }
+            }
+        }
+        if !blob_verify_on_read() || blake3::hash(&buf).as_bytes()[..16] == entry.hash16 {
+            self.pack_hits.fetch_add(1, Relaxed);
+            Found::Blob(BlobData::Raw(buf))
+        } else {
+            Found::Damaged
+        }
+    }
+
     fn read(&self, key: &[u8; 16]) -> Found {
         let Some(entry) = self.index.get(key) else {
+            if self.shard_count.load(Relaxed) > 0 {
+                return self.read_from_shard(key);
+            }
             return Found::Absent;
         };
         let Ok(offset) = usize::try_from(entry.offset) else {
@@ -1946,21 +2335,131 @@ impl PackVault {
         }
     }
 
+    fn open_shard_writer(dir: &Path) -> std::io::Result<ShardWriterState> {
+        use std::io::{Seek, SeekFrom, Write};
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE};
+        static SHARD_SEQ: AtomicU64 = AtomicU64::new(0);
+        std::fs::create_dir_all(dir)?;
+        let pid = std::process::id();
+        for attempt in 0..16u64 {
+            let path = if attempt == 0 {
+                dir.join(format!("{PACK_SHARD_PREFIX}{pid}{PACK_SHARD_SUFFIX}"))
+            } else {
+                let seq = SHARD_SEQ.fetch_add(1, Relaxed);
+                dir.join(format!("{PACK_SHARD_PREFIX}{pid}-{seq}{PACK_SHARD_SUFFIX}"))
+            };
+            let mut file = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .read(true)
+                .write(true)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+                .open(&path)?;
+            match file.try_lock() {
+                Ok(()) => {
+                    let file_len = file.metadata()?.len();
+                    let write_offset = if file_len == 0 {
+                        file.seek(SeekFrom::Start(0))?;
+                        file.write_all(PACK_SHARD_MAGIC)?;
+                        PACK_SHARD_MAGIC.len() as u64
+                    } else {
+                        let valid_end = Self::scan_shard_valid_end(&mut file, file_len);
+                        if valid_end == 0 {
+                            continue;
+                        }
+                        file.seek(SeekFrom::Start(valid_end))?;
+                        valid_end
+                    };
+                    return Ok(ShardWriterState { path, file, write_offset });
+                }
+                Err(std::fs::TryLockError::WouldBlock) => continue,
+                Err(std::fs::TryLockError::Error(err)) => return Err(err),
+            }
+        }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::WouldBlock,
+            "could not acquire a packfile shard writer",
+        ))
+    }
+
+    fn append_shard(&self, key: [u8; 16], blob: &[u8], replace: bool) -> std::io::Result<bool> {
+        use std::io::{Seek, SeekFrom, Write};
+        if blob.is_empty() {
+            return Ok(false);
+        }
+        if !replace && self.contains(&key) {
+            return Ok(false);
+        }
+        let mut sw = self.shard_writer.lock().unwrap_or_else(|e| e.into_inner());
+        if !replace && self.contains(&key) {
+            return Ok(false);
+        }
+        if sw.is_none() {
+            *sw = Some(Self::open_shard_writer(&self.dir)?);
+        }
+        let state = sw.as_mut().unwrap();
+        let hash16: [u8; 16] = blake3::hash(blob).as_bytes()[..16].try_into().unwrap();
+        let mut hdr = [0u8; PACK_REC_HDR];
+        hdr[0..16].copy_from_slice(&key);
+        hdr[16..24].copy_from_slice(&(blob.len() as u64).to_le_bytes());
+        hdr[24..40].copy_from_slice(&hash16);
+        let write_offset = state.write_offset;
+        let payload_off = write_offset + PACK_REC_HDR as u64;
+        let payload_end = payload_off + blob.len() as u64;
+        let next_off = align8(payload_end);
+        let pad_len = (next_off - payload_end) as usize;
+        let pad = [0u8; 8];
+        state.file.seek(SeekFrom::Start(write_offset))?;
+        state.file.write_all(&hdr)?;
+        state.file.write_all(blob)?;
+        if pad_len > 0 {
+            state.file.write_all(&pad[..pad_len])?;
+        }
+        state.write_offset = next_off;
+        let path = state.path.clone();
+        drop(sw);
+        {
+            let mut entries = self.shard_entries.write().unwrap_or_else(|e| e.into_inner());
+            entries.insert(
+                key,
+                (
+                    path,
+                    PackEntry {
+                        offset: payload_off,
+                        len: blob.len() as u64,
+                        hash16,
+                    },
+                ),
+            );
+            self.shard_count.store(entries.len(), Relaxed);
+        }
+        self.packfile_shard_writes.fetch_add(1, Relaxed);
+        Ok(true)
+    }
+
     /// Appends `(key, blob)` to `blobs.pack` and updates the in-memory index.
+    /// When `blobs.pack.lock` is held by another handle, falls back to an
+    /// append-only `.shard-<pid>.bin` file merged automatically on the next
+    /// writer open (`111-robo/packfile.rs`, `GPL-3.0-or-later`).
     /// Returns `Ok(true)` if written, `Ok(false)` if already present and `!replace`.
     fn append(&self, key: [u8; 16], blob: &[u8], replace: bool) -> std::io::Result<bool> {
         use std::io::{Seek, SeekFrom, Write};
         use std::os::windows::fs::OpenOptionsExt;
         use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE};
-        if blob.is_empty() || self.is_read_only() {
+        if blob.is_empty() {
             return Ok(false);
+        }
+        if self.is_read_only() {
+            return self.append_shard(key, blob, replace);
         }
         if !replace && self.contains(&key) {
             return Ok(false);
         }
         let mut ws = self.writer.lock().unwrap_or_else(|e| e.into_inner());
         if self.is_read_only() {
-            return Ok(false);
+            drop(ws);
+            return self.append_shard(key, blob, replace);
         }
         if !replace && self.contains(&key) {
             return Ok(false);
@@ -1971,7 +2470,8 @@ impl PackVault {
                 Some(lock) => ws.lock = Some(lock),
                 None => {
                     self.mark_read_only();
-                    return Ok(false);
+                    drop(ws);
+                    return self.append_shard(key, blob, replace);
                 }
             }
         }
@@ -2035,6 +2535,9 @@ impl PackVault {
         use std::io::Write;
         static IDX_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
         if self.is_read_only() {
+            if let Some(shard) = self.shard_writer.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                let _ = shard.file.sync_data();
+            }
             return Ok(false);
         }
         let pack_len = {
@@ -5121,15 +5624,29 @@ fn say(at: &str) {
         .join("; ");
     let loaded: u64 = COUNTS.with_blob.iter().map(Timed::n).sum();
     let made: u64 = COUNTS.without.iter().map(Timed::n).sum();
-    let (pack_hits, pack_appends, pack_migrated) = store()
+    let (
+        pack_hits,
+        pack_appends,
+        pack_migrated,
+        packfile_shard_writes,
+        packfile_shard_merged,
+        packfile_corrupt_preserved,
+        packfile_index_hits,
+    ) = store()
         .and_then(|s| s.pack.as_ref())
-        .map_or((0, 0, 0), |p| {
+        .map_or((0, 0, 0, 0, 0, 0, 0), |p| {
             (
                 p.pack_hits.load(Relaxed),
                 p.pack_appends.load(Relaxed),
                 p.pack_migrated.load(Relaxed),
+                p.packfile_shard_writes.load(Relaxed),
+                p.packfile_shard_merged.load(Relaxed),
+                p.packfile_corrupt_preserved.load(Relaxed),
+                p.packfile_index_hits.load(Relaxed),
             )
         });
+    let (stream_prewarm_chunks, stream_prewarm_hashes, stream_prewarm_queued) =
+        super::make::stream_prewarm_stats();
     let (lib_hits, lib_misses, lib_stored, lib_sealed) = store()
         .and_then(|s| s.lib_vault.get())
         .and_then(|v| v.as_ref())
@@ -5154,6 +5671,13 @@ fn say(at: &str) {
         pack_hits,
         pack_appends,
         pack_migrated,
+        packfile_shard_writes,
+        packfile_shard_merged,
+        packfile_corrupt_preserved,
+        packfile_index_hits,
+        stream_prewarm_chunks,
+        stream_prewarm_hashes,
+        stream_prewarm_queued,
         no_entry = COUNTS.absent.load(Relaxed),
         damaged = COUNTS.damaged.load(Relaxed),
         locked = COUNTS.locked.load(Relaxed),
@@ -6255,26 +6779,185 @@ mod w11_blobs_tests {
         assert!(dir.join(PACK_LOCK_FILE).exists());
 
         let second = PackVault::open(&dir);
-        assert!(second.is_read_only(), "contended handle must fall back to read-only");
+        assert!(second.is_read_only(), "contended handle must fall back to shard writer");
+        assert_eq!(second.packfile_index_hits.load(Relaxed), 1);
         match second.read(&k1) {
             Found::Blob(b) => assert_eq!(b.as_slice(), b"blob-one"),
-            _ => panic!("read-only handle must still read existing packed blob"),
+            _ => panic!("contended handle must still read existing packed blob"),
         }
         let idx_before = std::fs::read(dir.join(PACK_IDX_FILE)).unwrap();
         let pack_len_before = std::fs::metadata(dir.join(PACK_FILE)).unwrap().len();
-        assert!(!second.append(k2, b"blocked", false).unwrap());
+        assert!(second.append(k2, b"via-shard", false).unwrap());
+        assert_eq!(second.packfile_shard_writes.load(Relaxed), 1);
+        assert!(second.contains(&k2));
+        match second.read(&k2) {
+            Found::Blob(b) => assert_eq!(b.as_slice(), b"via-shard"),
+            _ => panic!("contended handle must read its own shard write"),
+        }
         assert!(!second.flush_index_with(|_| panic!("read-only flush must not sync")).unwrap());
         assert_eq!(std::fs::read(dir.join(PACK_IDX_FILE)).unwrap(), idx_before);
         assert_eq!(std::fs::metadata(dir.join(PACK_FILE)).unwrap().len(), pack_len_before);
-        assert!(!second.contains(&k2));
+        let shard_files: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|n| n.starts_with(PACK_SHARD_PREFIX) && n.ends_with(PACK_SHARD_SUFFIX))
+            .collect();
+        assert_eq!(shard_files.len(), 1, "expected one .shard-<pid>.bin fallback file");
 
         drop(second);
         drop(first);
 
         let third = PackVault::open(&dir);
         assert!(!third.is_read_only(), "lock must be released when owner drops");
-        assert!(third.append(k2, b"blob-two", false).unwrap());
+        assert_eq!(third.packfile_shard_merged.load(Relaxed), 1);
+        match third.read(&k1) {
+            Found::Blob(b) => assert_eq!(b.as_slice(), b"blob-one"),
+            _ => panic!("merged vault must preserve k1"),
+        }
+        match third.read(&k2) {
+            Found::Blob(b) => assert_eq!(b.as_slice(), b"via-shard"),
+            _ => panic!("merged vault must expose k2 from merged shard"),
+        }
+        let leftover_shards: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|n| n.starts_with(PACK_SHARD_PREFIX) && n.ends_with(PACK_SHARD_SUFFIX))
+            .collect();
+        assert!(leftover_shards.is_empty(), "merged shard must be removed");
         drop(third);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pack_vault_index_outcomes_missing_corrupt_io_error_preserve_cache() {
+        let dir = temp_dir("pack-outcomes");
+        let vault = PackVault::open(&dir);
+        let k1 = [0x41u8; 16];
+        let k2 = [0x42u8; 16];
+        assert!(vault.append(k1, b"keep-me-one", false).unwrap());
+        assert!(vault.append(k2, b"keep-me-two", false).unwrap());
+        vault.flush_index();
+        drop(vault);
+
+        let idx_path = dir.join(PACK_IDX_FILE);
+        let pack_path = dir.join(PACK_FILE);
+        let pack_len = std::fs::metadata(&pack_path).unwrap().len();
+        let mut out = crate::host::FastMap::default();
+
+        // Missing index
+        let missing_path = dir.join("missing.idx");
+        assert_eq!(
+            PackVault::try_load_index(&missing_path, pack_len, &mut out),
+            PackIndexOutcome::Missing
+        );
+
+        // Corrupt index (flipped CRC byte)
+        let saved_idx = std::fs::read(&idx_path).unwrap();
+        let mut bad_crc = saved_idx.clone();
+        let last = bad_crc.len() - 1;
+        bad_crc[last] ^= 0xFF;
+        std::fs::write(&idx_path, &bad_crc).unwrap();
+        assert_eq!(
+            PackVault::try_load_index(&idx_path, pack_len, &mut out),
+            PackIndexOutcome::Corrupt
+        );
+
+        // Corrupt magic
+        let mut bad_magic = saved_idx.clone();
+        bad_magic[0] ^= 0xFF;
+        std::fs::write(&idx_path, &bad_magic).unwrap();
+        assert_eq!(
+            PackVault::try_load_index(&idx_path, pack_len, &mut out),
+            PackIndexOutcome::Corrupt
+        );
+
+        // Reopening with corrupt index preserves cache entries & bumps counter.
+        std::fs::write(&idx_path, &bad_crc).unwrap();
+        let recovered = PackVault::open(&dir);
+        assert_eq!(recovered.packfile_corrupt_preserved.load(Relaxed), 1);
+        assert_eq!(recovered.packfile_index_hits.load(Relaxed), 0);
+        assert!(dir.join("blobs.pack.idx.corrupt").exists());
+        match recovered.read(&k1) {
+            Found::Blob(b) => assert_eq!(b.as_slice(), b"keep-me-one"),
+            _ => panic!("corrupt index must never wipe blobs.pack"),
+        }
+        match recovered.read(&k2) {
+            Found::Blob(b) => assert_eq!(b.as_slice(), b"keep-me-two"),
+            _ => panic!("corrupt index must recover all verified records"),
+        }
+        drop(recovered);
+
+        // IoError (directory at idx path) returns IoError and never wipes pack.
+        let io_dir = temp_dir("pack-io-err");
+        let v2 = PackVault::open(&io_dir);
+        assert!(v2.append(k1, b"still-here", false).unwrap());
+        v2.flush_index();
+        drop(v2);
+        let io_idx = io_dir.join(PACK_IDX_FILE);
+        std::fs::remove_file(&io_idx).unwrap();
+        std::fs::create_dir(&io_idx).unwrap();
+        let io_pack_len = std::fs::metadata(io_dir.join(PACK_FILE)).unwrap().len();
+        assert_eq!(
+            PackVault::try_load_index(&io_idx, io_pack_len, &mut out),
+            PackIndexOutcome::IoError
+        );
+        let reopened_io = PackVault::open(&io_dir);
+        assert_eq!(reopened_io.packfile_corrupt_preserved.load(Relaxed), 0);
+        assert!(!reopened_io.writer.lock().unwrap().dirty);
+        match reopened_io.read(&k1) {
+            Found::Blob(b) => assert_eq!(b.as_slice(), b"still-here"),
+            _ => panic!("IoError must keep blobs.pack readable"),
+        }
+        drop(reopened_io);
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&io_dir);
+    }
+
+    #[test]
+    fn pack_vault_concurrent_shard_writes_and_merge() {
+        let dir = temp_dir("pack-multi-shard");
+        let owner = PackVault::open(&dir);
+        let seed = [0x01u8; 16];
+        assert!(owner.append(seed, b"owner-seed", false).unwrap());
+        owner.flush_index();
+
+        let s1 = PackVault::open(&dir);
+        let s2 = PackVault::open(&dir);
+        assert!(s1.is_read_only() && s2.is_read_only());
+
+        let t1 = std::thread::spawn(move || {
+            for i in 0u8..8 {
+                let mut k = [0x10u8; 16];
+                k[15] = i;
+                assert!(s1.append(k, &[0xA0 + i; 16], false).unwrap());
+            }
+            assert_eq!(s1.packfile_shard_writes.load(Relaxed), 8);
+        });
+        let t2 = std::thread::spawn(move || {
+            for i in 0u8..8 {
+                let mut k = [0x20u8; 16];
+                k[15] = i;
+                assert!(s2.append(k, &[0xB0 + i; 16], false).unwrap());
+            }
+            assert_eq!(s2.packfile_shard_writes.load(Relaxed), 8);
+        });
+        t1.join().unwrap();
+        t2.join().unwrap();
+        drop(owner);
+
+        let merged = PackVault::open(&dir);
+        assert_eq!(merged.packfile_shard_merged.load(Relaxed), 16);
+        for i in 0u8..8 {
+            let mut k1 = [0x10u8; 16];
+            k1[15] = i;
+            let mut k2 = [0x20u8; 16];
+            k2[15] = i;
+            assert!(merged.contains(&k1));
+            assert!(merged.contains(&k2));
+        }
+        drop(merged);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -527,10 +527,7 @@ pub(crate) fn dispatch_expanded_mesh_with_epoch(
     let records_va = ring.records_gpu[half] + slot.rec_off;
     let meta_va = ring.meta_gpu[half] + slot.meta_off;
     let verts = pipe.max_primitives.saturating_mul(3);
-    crate::host::frame_compiler::mark_pod_fallback_reason(
-        list.id(),
-        crate::host::frame_compiler::PodFallbackReason::Other,
-    );
+    list.materialize_pod_prefix(crate::host::frame_compiler::PodFallbackReason::Other);
     // SAFETY: open graphics command list; `pipe` holds live CS/VS PSOs and root sigs,
     // and `records_va` / `meta_va` are 256 B / 16 B aligned slices of the live ring.
     unsafe {
@@ -627,10 +624,7 @@ pub(crate) fn dispatch_expanded_mesh_indirect_with_epoch(
     // SAFETY: open graphics command list with `&pipe.root` + pixel bindings already set;
     // `dst` holds 32 B (`DISPATCH` at `dst_at`, `DRAW` at `dst_at + 16`) ordered by the
     // fused buffer+global barrier emitted inside `expand_tier_b_mesh_args_with_barrier`.
-    crate::host::frame_compiler::mark_pod_fallback_reason(
-        list.id(),
-        crate::host::frame_compiler::PodFallbackReason::Other,
-    );
+    list.materialize_pod_prefix(crate::host::frame_compiler::PodFallbackReason::Other);
     unsafe {
         list.list.SetComputeRootSignature(&pipe.cs_root);
         list.list.SetPipelineState(&pipe.cs_pso);

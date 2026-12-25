@@ -559,10 +559,7 @@ pub(crate) fn before_target_draw(list: &HostList, target: This, pipeline: &HostP
         layout,
         crate::barriers::ACCESS_COPY_SOURCE,
     );
-    crate::host::frame_compiler::mark_pod_fallback_reason(
-        list.id(),
-        crate::host::frame_compiler::PodFallbackReason::CopyClear,
-    );
+    list.materialize_pod_prefix(crate::host::frame_compiler::PodFallbackReason::CopyClear);
     crate::barriers::record_textures(&list.list, std::slice::from_ref(&to));
     record_state_transitions(list, &[(&copy, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST)]);
     // SAFETY: an open list; source is in COPY_SOURCE layout, copy is in COPY_DEST,
@@ -650,10 +647,7 @@ pub(crate) fn after_title_copy(list: &HostList, src: This, from: &ID3D12Resource
         return;
     };
 
-    crate::host::frame_compiler::mark_pod_fallback_reason(
-        list.id(),
-        crate::host::frame_compiler::PodFallbackReason::CopyClear,
-    );
+    list.materialize_pod_prefix(crate::host::frame_compiler::PodFallbackReason::CopyClear);
     record_state_transitions(list, &[(&copy, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST)]);
     // SAFETY: `from` was just used as CopyResource source so it is already in COPY_SOURCE layout.
     unsafe { list.list.CopyResource(&copy, from) };
@@ -794,10 +788,7 @@ pub(crate) fn generate(
     let captured = take_opaque_copy(list, target_addr)?;
     let (reactive_tex, reactive_lease) = acquire_reactive_texture(render)?;
     let opaque_lease = lease_opaque(&captured.texture);
-    crate::host::frame_compiler::mark_pod_fallback_reason(
-        list.id(),
-        crate::host::frame_compiler::PodFallbackReason::CopyClear,
-    );
+    list.materialize_pod_prefix(crate::host::frame_compiler::PodFallbackReason::CopyClear);
 
     record_state_transitions(
         list,

@@ -505,6 +505,7 @@ pub(crate) struct PodListCapture {
     pub(crate) fallback: bool,
     pub(crate) sealed: bool,
     pub(crate) materialized: bool,
+    pub(crate) pod_skipped_com: bool,
     from_shard: bool,
 }
 
@@ -524,6 +525,7 @@ impl PodListCapture {
             fallback: false,
             sealed: false,
             materialized: false,
+            pod_skipped_com: super::cmd_sink::skip_worker_com_enabled(),
             from_shard: false,
         }
     }
@@ -543,6 +545,7 @@ impl PodListCapture {
             fallback: true,
             sealed: false,
             materialized: false,
+            pod_skipped_com: false,
             from_shard: false,
         }
     }
@@ -566,6 +569,7 @@ impl PodListCapture {
         self.fallback = fallback;
         self.sealed = false;
         self.materialized = false;
+        self.pod_skipped_com = !fallback && super::cmd_sink::skip_worker_com_enabled();
         self.from_shard = false;
     }
 
@@ -584,6 +588,7 @@ impl PodListCapture {
         self.fallback = false;
         self.sealed = false;
         self.materialized = false;
+        self.pod_skipped_com = false;
         self.from_shard = false;
     }
 
@@ -704,7 +709,21 @@ impl PodListCapture {
     #[inline]
     fn mark_fallback(&mut self, reason: PodFallbackReason) {
         if !self.fallback {
+            if self.pod_skipped_com
+                && !self.materialized
+                && self.stream.as_ref().is_some_and(|s| !s.is_empty())
+            {
+                static WARNED: std::sync::Once = std::sync::Once::new();
+                WARNED.call_once(|| {
+                    tracing::warn!(
+                        target: "larp_gpu::frame_compiler",
+                        reason = ?reason,
+                        "frame_compiler: PodOnly list marked fallback without prefix materialization (caller must use cmd_sink::materialize_prefix_for_fallback)"
+                    );
+                });
+            }
             self.fallback = true;
+            self.pod_skipped_com = false;
             self.stream = None;
             self.res = PodReplayResources::default();
             self.pso_map.clear();
@@ -723,7 +742,7 @@ impl PodListCapture {
 
 enum ShardPodEntry {
     Active(Box<PodListCapture>),
-    Sealed(PodStream, std::sync::Arc<PodReplayResources>),
+    Sealed(PodStream, std::sync::Arc<PodReplayResources>, bool),
     Fallback,
 }
 
@@ -860,14 +879,15 @@ impl TlsPodCache {
                     cap.from_shard = true;
                     cap
                 }
-                ShardPodEntry::Sealed(stream, res) => {
+                ShardPodEntry::Sealed(stream, res, pod_skipped_com) => {
                     let idx = pod_shard_idx(list_id);
                     let mut guard = pod_shard(idx).lock().unwrap_or_else(|e| e.into_inner());
                     let map = guard.get_or_insert_with(FastMap::default);
-                    map.insert(list_id, ShardPodEntry::Sealed(stream, res));
+                    map.insert(list_id, ShardPodEntry::Sealed(stream, res, pod_skipped_com));
                     POD_SHARD_COUNTS[idx].store(map.len(), Ordering::Release);
                     let mut cap = self.alloc_capture(queue_id, list_id, false);
                     cap.sealed = true;
+                    cap.pod_skipped_com = pod_skipped_com;
                     cap.from_shard = true;
                     cap
                 }
@@ -1022,7 +1042,7 @@ fn mark_pod_fallback_slow(list_id: u64, reason: PodFallbackReason) {
             entry.mark_fallback(reason);
         }
         Some(ShardPodEntry::Fallback) => {}
-        Some(ShardPodEntry::Sealed(_, _)) => {
+        Some(ShardPodEntry::Sealed(_, _, _)) => {
             STATS_POD_FALLBACK_LISTS.fetch_add(1, Ordering::Relaxed);
             bump_fallback_reason(reason);
             map.insert(list_id, ShardPodEntry::Fallback);
@@ -1075,10 +1095,11 @@ fn seal_list_stream_slow(list_id: u64) {
             if let Some(s) = stream
                 && !s.is_empty()
             {
+                let pod_skipped_com = cap.pod_skipped_com;
                 let res = std::sync::Arc::new(std::mem::take(&mut cap.res));
                 cache.recycle_capture(cap);
                 STATS_POD_RECORDED_LISTS.fetch_add(1, Ordering::Relaxed);
-                return Some(Some((s, res)));
+                return Some(Some((s, res, pod_skipped_com)));
             }
             let from_shard = cap.from_shard;
             cache.recycle_capture(cap);
@@ -1091,8 +1112,8 @@ fn seal_list_stream_slow(list_id: u64) {
         .flatten();
 
     if let Some(sealed) = taken_from_tls {
-        if let Some((stream, res)) = sealed {
-            shard_insert(list_id, ShardPodEntry::Sealed(stream, res));
+        if let Some((stream, res, pod_skipped_com)) = sealed {
+            shard_insert(list_id, ShardPodEntry::Sealed(stream, res, pod_skipped_com));
         }
         return;
     }
@@ -1118,8 +1139,9 @@ fn seal_list_stream_slow(list_id: u64) {
         && !stream.is_empty()
     {
         STATS_POD_RECORDED_LISTS.fetch_add(1, Ordering::Relaxed);
+        let pod_skipped_com = cap.pod_skipped_com;
         let res = std::sync::Arc::new(std::mem::take(&mut cap.res));
-        map.insert(list_id, ShardPodEntry::Sealed(stream, res));
+        map.insert(list_id, ShardPodEntry::Sealed(stream, res, pod_skipped_com));
     }
     POD_SHARD_COUNTS[shard_idx].store(map.len(), Ordering::Release);
 }
@@ -1153,8 +1175,9 @@ pub(crate) fn take_capture_for_materialization(
                 }
                 let stream = entry.stream.take();
                 let res = std::mem::take(&mut entry.res);
-                entry.mark_fallback(reason);
+                entry.pod_skipped_com = false;
                 entry.materialized = true;
+                entry.mark_fallback(reason);
                 return Some(MaterializeTake::Prefix { stream, res });
             }
             let shard_idx = pod_shard_idx(list_id);
@@ -1189,14 +1212,15 @@ pub(crate) fn take_capture_for_materialization(
             } else {
                 let stream = entry.stream.take();
                 let res = std::mem::take(&mut entry.res);
-                entry.mark_fallback(reason);
+                entry.pod_skipped_com = false;
                 entry.materialized = true;
+                entry.mark_fallback(reason);
                 map.insert(list_id, ShardPodEntry::Fallback);
                 MaterializeTake::Prefix { stream, res }
             }
         }
         Some(ShardPodEntry::Fallback) => MaterializeTake::AlreadyMaterialized,
-        Some(ShardPodEntry::Sealed(_, _)) => {
+        Some(ShardPodEntry::Sealed(_, _, _)) => {
             STATS_POD_FALLBACK_LISTS.fetch_add(1, Ordering::Relaxed);
             bump_fallback_reason(reason);
             map.insert(list_id, ShardPodEntry::Fallback);
@@ -1329,7 +1353,7 @@ fn take_list_stream_with_res_inner(
     }
 
     match shard_remove(list_id)? {
-        ShardPodEntry::Sealed(stream, res) => Some((stream, res)),
+        ShardPodEntry::Sealed(stream, res, _) => Some((stream, res)),
         ShardPodEntry::Active(mut cap) => {
             if cap.fallback {
                 return None;
@@ -1386,11 +1410,92 @@ pub(crate) fn has_list_pod_stream(list_id: u64) -> bool {
     }
     let guard = pod_shard(shard_idx).lock().unwrap_or_else(|e| e.into_inner());
     match guard.as_ref().and_then(|m| m.get(&list_id)) {
-        Some(ShardPodEntry::Sealed(_, _)) => true,
+        Some(ShardPodEntry::Sealed(_, _, _)) => true,
         Some(ShardPodEntry::Active(e)) => {
             !e.fallback && e.stream.as_ref().is_some_and(|s| !s.is_empty())
         }
         _ => false,
+    }
+}
+
+/// Returns `true` iff `list_id` holds a non-fallback, non-materialized POD
+/// capture recorded with worker COM skipping active (`PodOnly` mode), meaning
+/// its native `ID3D12CommandList` MUST NOT be submitted without replaying its
+/// [`PodStream`] (`min_run = 1`).
+#[inline(always)]
+pub(crate) fn is_list_pod_only(list_id: u64) -> bool {
+    if POD_FRAME_COMPILER_CACHE.load(Ordering::Relaxed) != 2 {
+        return false;
+    }
+    is_list_pod_only_inner(list_id)
+}
+
+fn is_list_pod_only_inner(list_id: u64) -> bool {
+    let tls_state = TLS_POD_CACHE
+        .try_with(|cell| {
+            let cache = cell.borrow();
+            let slot_idx = cache.find_slot(list_id)?;
+            let (_, cap) = cache.slots[slot_idx].as_ref()?;
+            if cap.sealed {
+                return None;
+            }
+            Some(
+                cap.pod_skipped_com
+                    && !cap.fallback
+                    && !cap.materialized
+                    && cap.stream.as_ref().is_some_and(|s| !s.is_empty()),
+            )
+        })
+        .ok()
+        .flatten();
+    if let Some(pod_only) = tls_state {
+        return pod_only;
+    }
+    let shard_idx = pod_shard_idx(list_id);
+    if POD_SHARD_COUNTS[shard_idx].load(Ordering::Acquire) == 0 {
+        return false;
+    }
+    let guard = pod_shard(shard_idx).lock().unwrap_or_else(|e| e.into_inner());
+    match guard.as_ref().and_then(|m| m.get(&list_id)) {
+        Some(ShardPodEntry::Sealed(_, _, pod_skipped_com)) => *pod_skipped_com,
+        Some(ShardPodEntry::Active(e)) => {
+            e.pod_skipped_com
+                && !e.fallback
+                && !e.materialized
+                && e.stream.as_ref().is_some_and(|s| !s.is_empty())
+        }
+        _ => false,
+    }
+}
+
+/// Zero-copy inspection of a sealed or active POD stream's pass specification
+/// for pre-submit `build_dag_from_pod_streams` planning (`FN2-GFX.2`).
+#[inline]
+pub(crate) fn inspect_list_pod_spec(
+    list_id: u64,
+) -> Option<crate::barriers::graph::PodStreamPassSpec> {
+    if POD_FRAME_COMPILER_CACHE.load(Ordering::Relaxed) != 2 {
+        return None;
+    }
+    inspect_list_pod_spec_inner(list_id)
+}
+
+fn inspect_list_pod_spec_inner(
+    list_id: u64,
+) -> Option<crate::barriers::graph::PodStreamPassSpec> {
+    let shard_idx = pod_shard_idx(list_id);
+    if POD_SHARD_COUNTS[shard_idx].load(Ordering::Acquire) == 0 {
+        return None;
+    }
+    let guard = pod_shard(shard_idx).lock().unwrap_or_else(|e| e.into_inner());
+    match guard.as_ref().and_then(|m| m.get(&list_id)) {
+        Some(ShardPodEntry::Sealed(stream, _, _)) => {
+            Some(pod_replay::build_pod_stream_pass_spec_one(stream))
+        }
+        Some(ShardPodEntry::Active(e)) if !e.fallback => {
+            e.stream.as_ref().map(pod_replay::build_pod_stream_pass_spec_one)
+        }
+        _ => None,
     }
 }
 
@@ -1405,6 +1510,11 @@ impl super::HostList {
     #[inline(always)]
     pub(crate) fn has_recorded_pod_stream(&self) -> bool {
         has_list_pod_stream(self.id())
+    }
+
+    #[inline(always)]
+    pub(crate) fn is_pod_only(&self) -> bool {
+        is_list_pod_only(self.id())
     }
 }
 
@@ -5171,6 +5281,72 @@ mod tests {
         assert!(take_list_stream_with_res_for_test(id_ok).is_none());
 
         assert!(take_list_stream_with_res_for_test(id_fb).is_none());
+    }
+
+    #[test]
+    fn twin_barrier_pod_legality_and_pod_only_seal_transition() {
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
+        };
+        let _stats_guard = TEST_POD_STATS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // Verify exact `twin_aliases` and `twin_uavs` barrier tuples pass POD checks.
+        let sync_uav = crate::barriers::SYNC_ALL_SHADING | crate::barriers::SYNC_CLEAR_UAV;
+        assert!(is_valid_pod_tex_sub(crate::barriers::WHOLE));
+        assert_eq!(
+            legalize_pod_tex_after(
+                sync_uav,
+                D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 as u32,
+                D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS.0 as u32,
+            ),
+            Some((sync_uav, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 as u32))
+        );
+
+        // Verify `PodOnly` tracking survives seal and feeds `inspect_list_pod_spec`.
+        let id_po = 0xDEAD_BEEF_0003u64;
+        clear_list_stream_slow(id_po);
+        with_active_capture_for_test(id_po, 0, |entry| {
+            entry.pod_skipped_com = true;
+            let s = entry.ensure_stream(0, id_po);
+            let mut w = PodStreamWriter::new(s);
+            w.write_dispatch(
+                DispatchOp { pso_id: 0, groups_x: 4, groups_y: 1, groups_z: 1, pass_id: 0, flags: 0 },
+                0,
+                &[],
+            );
+            w.write_dispatch(
+                DispatchOp { pso_id: 0, groups_x: 2, groups_y: 1, groups_z: 1, pass_id: 1, flags: 0 },
+                0,
+                &[],
+            );
+        });
+        assert!(is_list_pod_only_inner(id_po));
+        seal_list_stream_slow(id_po);
+        assert!(is_list_pod_only_inner(id_po));
+        let spec = inspect_list_pod_spec_inner(id_po).expect("sealed spec must be inspectable");
+        assert!(spec.is_compute_only);
+        assert_eq!(spec.dispatch_count, 2);
+        clear_list_stream_slow(id_po);
+        assert!(!is_list_pod_only_inner(id_po));
+
+        // Active `PodOnly` capture clears `pod_skipped_com` upon materialization take.
+        let id_mat = 0xDEAD_BEEF_0004u64;
+        clear_list_stream_slow(id_mat);
+        with_active_capture_for_test(id_mat, 0, |entry| {
+            entry.pod_skipped_com = true;
+            let s = entry.ensure_stream(0, id_mat);
+            PodStreamWriter::new(s).write_dispatch(
+                DispatchOp { pso_id: 0, groups_x: 1, groups_y: 1, groups_z: 1, pass_id: 0, flags: 0 },
+                0,
+                &[],
+            );
+        });
+        assert!(is_list_pod_only_inner(id_mat));
+        assert!(matches!(
+            take_capture_for_materialization(id_mat, PodFallbackReason::TexBarrier),
+            MaterializeTake::Prefix { stream: Some(_), .. }
+        ));
+        assert!(!is_list_pod_only_inner(id_mat));
+        clear_list_stream_slow(id_mat);
     }
 
     fn with_active_capture_for_test(list_id: u64, queue_id: u32, f: impl FnOnce(&mut PodListCapture)) {

@@ -14,7 +14,8 @@
 //!   `ID3D12CommandList` batches recycled cleanly on `on_fence_land`.
 
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY;
@@ -90,14 +91,161 @@ pub(crate) struct PodReplayResources {
     pub(crate) uav_handle_ptrs: Vec<usize>,
 }
 
-/// Allocates at most one non-shader-visible CPU RTV heap and one CPU DSV heap
-/// for all unique snapshotted views in `res` (never reusing per-thread scratch
-/// handles across replay!).
+/// Immortal lock-free ring buffers of non-shader-visible CPU descriptor heaps
+/// shared across all `PodReplay` / `cmd_sink` materializations.
+///
+/// D3D12 copies non-shader-visible CPU descriptors into the command list during
+/// recording (`OMSetRenderTargets`, `ClearRenderTargetView`, `ClearDepthStencilView`,
+/// `ClearUnorderedAccessView*`); only the underlying `ID3D12Resource` COM refs
+/// (pinned in `Arc<PodReplayResources>`) must remain live until GPU fence landing.
+/// Reusing 3 permanent 65,536-slot CPU rings eliminates per-batch
+/// `CreateDescriptorHeap` driver/kernel allocations and prevents `E_OUTOFMEMORY`
+/// handle exhaustion under `LARP_POD_SKIP_WORKER_COM=1`.
+const POD_CPU_DESC_RING_CAP: usize = 65_536;
+const POD_CPU_DESC_RING_MASK: usize = POD_CPU_DESC_RING_CAP - 1;
+
+struct PodCpuDescRing {
+    _heap: ID3D12DescriptorHeap,
+    base: usize,
+    inc: usize,
+    cursor: AtomicUsize,
+}
+
+// SAFETY: `ID3D12DescriptorHeap` is thread-safe for concurrent non-overlapping
+// `Create*View` writes into distinct slots assigned by `cursor.fetch_add`.
+unsafe impl Send for PodCpuDescRing {}
+unsafe impl Sync for PodCpuDescRing {}
+
+impl PodCpuDescRing {
+    fn new(
+        device: &ID3D12Device,
+        ty: D3D12_DESCRIPTOR_HEAP_TYPE,
+    ) -> windows::core::Result<Self> {
+        let desc = D3D12_DESCRIPTOR_HEAP_DESC {
+            Type: ty,
+            NumDescriptors: POD_CPU_DESC_RING_CAP as u32,
+            Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+            NodeMask: 0,
+        };
+        // SAFETY: live D3D12 device; non-shader-visible CPU descriptor heap.
+        let heap: ID3D12DescriptorHeap = unsafe { device.CreateDescriptorHeap(&desc)? };
+        let inc = unsafe { device.GetDescriptorHandleIncrementSize(ty) } as usize;
+        let base = unsafe { heap.GetCPUDescriptorHandleForHeapStart() }.ptr;
+        Ok(Self {
+            _heap: heap,
+            base,
+            inc,
+            cursor: AtomicUsize::new(0),
+        })
+    }
+
+    #[inline(always)]
+    fn alloc(&self, count: usize) -> usize {
+        self.cursor.fetch_add(count, Ordering::Relaxed)
+    }
+
+    #[inline(always)]
+    fn handle_at(&self, slot: usize) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+        D3D12_CPU_DESCRIPTOR_HANDLE {
+            ptr: self.base + (slot & POD_CPU_DESC_RING_MASK) * self.inc,
+        }
+    }
+}
+
+struct PodCpuDescRings {
+    device_raw: usize,
+    rtv: PodCpuDescRing,
+    dsv: PodCpuDescRing,
+    uav: PodCpuDescRing,
+}
+
+static POD_CPU_DESC_RINGS: OnceLock<PodCpuDescRings> = OnceLock::new();
+
+fn pod_cpu_desc_rings(device: &ID3D12Device) -> Option<&'static PodCpuDescRings> {
+    let dev_raw = device.as_raw() as usize;
+    if let Some(rings) = POD_CPU_DESC_RINGS.get() {
+        return (rings.device_raw == dev_raw).then_some(rings);
+    }
+    let rtv = PodCpuDescRing::new(device, D3D12_DESCRIPTOR_HEAP_TYPE_RTV).ok()?;
+    let dsv = PodCpuDescRing::new(device, D3D12_DESCRIPTOR_HEAP_TYPE_DSV).ok()?;
+    let uav = PodCpuDescRing::new(device, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV).ok()?;
+    let _ = POD_CPU_DESC_RINGS.set(PodCpuDescRings {
+        device_raw: dev_raw,
+        rtv,
+        dsv,
+        uav,
+    });
+    POD_CPU_DESC_RINGS
+        .get()
+        .filter(|rings| rings.device_raw == dev_raw)
+}
+
+/// Materializes CPU RTV/DSV/UAV descriptor handles for all snapshotted views in
+/// `res` using the immortal lock-free [`POD_CPU_DESC_RINGS`] (falling back to a
+/// per-batch CPU heap only if ring init fails or on a mismatched test device).
 pub(crate) fn materialize_descriptor_heaps(
     device: &ID3D12Device,
     res: &mut PodReplayResources,
 ) -> windows::core::Result<()> {
-    if !res.rtv_snapshots.is_empty() && res.rtv_heap.is_none() {
+    let need_rtv = !res.rtv_snapshots.is_empty() && res.rtv_handle_ptrs.len() != res.rtv_snapshots.len();
+    let need_dsv = !res.dsv_snapshots.is_empty() && res.dsv_handle_ptrs.len() != res.dsv_snapshots.len();
+    let need_uav = !res.uav_snapshots.is_empty() && res.uav_handle_ptrs.len() != res.uav_snapshots.len();
+    if !(need_rtv || need_dsv || need_uav) {
+        return Ok(());
+    }
+    if let Some(rings) = pod_cpu_desc_rings(device) {
+        if need_rtv {
+            let start = rings.rtv.alloc(res.rtv_snapshots.len());
+            res.rtv_handle_ptrs.clear();
+            res.rtv_handle_ptrs.reserve(res.rtv_snapshots.len());
+            for (i, snap) in res.rtv_snapshots.iter().enumerate() {
+                let handle = rings.rtv.handle_at(start.wrapping_add(i));
+                unsafe {
+                    device.CreateRenderTargetView(
+                        snap.resource.as_ref(),
+                        snap.desc.as_ref().map(|d| d as *const _),
+                        handle,
+                    );
+                }
+                res.rtv_handle_ptrs.push(handle.ptr);
+            }
+        }
+        if need_dsv {
+            let start = rings.dsv.alloc(res.dsv_snapshots.len());
+            res.dsv_handle_ptrs.clear();
+            res.dsv_handle_ptrs.reserve(res.dsv_snapshots.len());
+            for (i, snap) in res.dsv_snapshots.iter().enumerate() {
+                let handle = rings.dsv.handle_at(start.wrapping_add(i));
+                unsafe {
+                    device.CreateDepthStencilView(
+                        &snap.resource,
+                        snap.desc.as_ref().map(|d| d as *const _),
+                        handle,
+                    );
+                }
+                res.dsv_handle_ptrs.push(handle.ptr);
+            }
+        }
+        if need_uav {
+            let start = rings.uav.alloc(res.uav_snapshots.len());
+            res.uav_handle_ptrs.clear();
+            res.uav_handle_ptrs.reserve(res.uav_snapshots.len());
+            for (i, snap) in res.uav_snapshots.iter().enumerate() {
+                let handle = rings.uav.handle_at(start.wrapping_add(i));
+                unsafe {
+                    device.CreateUnorderedAccessView(
+                        &snap.resource,
+                        None::<&ID3D12Resource>,
+                        snap.desc.as_ref().map(|d| d as *const _),
+                        handle,
+                    );
+                }
+                res.uav_handle_ptrs.push(handle.ptr);
+            }
+        }
+        return Ok(());
+    }
+    if need_rtv && res.rtv_heap.is_none() {
         let desc = D3D12_DESCRIPTOR_HEAP_DESC {
             Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
             NumDescriptors: res.rtv_snapshots.len() as u32,
@@ -124,7 +272,7 @@ pub(crate) fn materialize_descriptor_heaps(
         }
         res.rtv_heap = Some(heap);
     }
-    if !res.dsv_snapshots.is_empty() && res.dsv_heap.is_none() {
+    if need_dsv && res.dsv_heap.is_none() {
         let desc = D3D12_DESCRIPTOR_HEAP_DESC {
             Type: D3D12_DESCRIPTOR_HEAP_TYPE_DSV,
             NumDescriptors: res.dsv_snapshots.len() as u32,
@@ -151,7 +299,7 @@ pub(crate) fn materialize_descriptor_heaps(
         }
         res.dsv_heap = Some(heap);
     }
-    if !res.uav_snapshots.is_empty() && res.uav_heap.is_none() {
+    if need_uav && res.uav_heap.is_none() {
         let desc = D3D12_DESCRIPTOR_HEAP_DESC {
             Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
             NumDescriptors: res.uav_snapshots.len() as u32,
@@ -791,7 +939,7 @@ impl ReplaySink for D3d12ReplaySink {
             return;
         }
         self.last_was_compute = false;
-        if let Some(list7) = self.active.as_ref().map(|b| &b.list7) {
+        if let Some(list7) = self.list7() {
             // SAFETY: open list; strong COM ref pinned inside `self.resources`.
             unsafe { list7.SetGraphicsRootSignature(&rs) };
         }
@@ -809,7 +957,7 @@ impl ReplaySink for D3d12ReplaySink {
             return;
         }
         self.last_was_compute = true;
-        if let Some(list7) = self.active.as_ref().map(|b| &b.list7) {
+        if let Some(list7) = self.list7() {
             // SAFETY: open list; strong COM ref pinned inside `self.resources`.
             unsafe { list7.SetComputeRootSignature(&rs) };
         }
@@ -1526,9 +1674,17 @@ impl ReplaySink for D3d12ReplaySink {
                         expected,
                     );
                     copied.set_len(count as usize);
+                    copied.retain(|b| {
+                        b.pResource.as_ref().is_none_or(|r| {
+                            !crate::heapfeed::is_l0_buffer_raw(r.as_raw() as usize)
+                        })
+                    });
+                    if copied.is_empty() {
+                        return;
+                    }
                     let group = D3D12_BARRIER_GROUP {
                         Type: D3D12_BARRIER_TYPE_BUFFER,
-                        NumBarriers: count,
+                        NumBarriers: copied.len() as u32,
                         Anonymous: D3D12_BARRIER_GROUP_0 {
                             pBufferBarriers: copied.as_ptr(),
                         },
@@ -2182,162 +2338,182 @@ const fn is_compute_queue_layout_safe(layout: u32) -> bool {
         || layout == (D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_COPY_DEST.0 as u32)
 }
 
+/// Extracts a single [`crate::barriers::graph::PodStreamPassSpec`] from a POD
+/// stream so conflict-free compute `Dispatch` segments can be identified both at
+/// pre-submit planning time (`host.rs::plan_async_overlap_for_submit`) and during
+/// `replay_contiguous_pod_runs_inner` (`LARP_RG_ASYNC_OVERLAP=1`, `FN2-GFX.2`).
+pub(crate) fn build_pod_stream_pass_spec_one(
+    stream: &PodStream,
+) -> crate::barriers::graph::PodStreamPassSpec {
+    use crate::barriers::graph::{
+        PodStreamPassSpec, PodStreamTextureAccess, RunBufferAccessSnap,
+        is_readonly_buf_barrier_access, is_readonly_tex_barrier_access,
+        is_readonly_texture_layout,
+    };
+    let mut spec = PodStreamPassSpec::default();
+    let mut saw_non_compute_state = false;
+    for op in stream.iter() {
+        match op.kind {
+            super::frame_arena::OpcodeKind::Draw => {
+                spec.has_draw = true;
+                saw_non_compute_state = true;
+            }
+            super::frame_arena::OpcodeKind::Dispatch => {
+                if let Some(d) = op.as_dispatch() {
+                    if (d.flags & DISPATCH_FLAG_MESH) != 0 {
+                        spec.has_draw = true;
+                        saw_non_compute_state = true;
+                    } else {
+                        spec.has_dispatch = true;
+                        spec.dispatch_count = spec.dispatch_count.saturating_add(1);
+                    }
+                }
+            }
+            super::frame_arena::OpcodeKind::Copy => {
+                if let Some(c) = op.as_copy() {
+                    if c.kind == COPY_KIND_DISCARD_RESOURCE {
+                        spec.has_discard = true;
+                    } else {
+                        spec.has_copy = true;
+                    }
+                    if matches!(
+                        c.kind,
+                        COPY_KIND_CLEAR_RTV
+                            | COPY_KIND_CLEAR_DSV
+                            | COPY_KIND_EXECUTE_INDIRECT
+                            | COPY_KIND_RESOLVE
+                    ) {
+                        saw_non_compute_state = true;
+                    }
+                }
+            }
+            super::frame_arena::OpcodeKind::Barrier => {
+                if let Some(b) = op.as_barrier() {
+                    match b.sync_scope {
+                        BARRIER_SCOPE_GLOBAL => spec.has_global_barrier = true,
+                        BARRIER_SCOPE_BUFFER => {
+                            let elem = std::mem::size_of::<D3D12_BUFFER_BARRIER>();
+                            let raw = op.payload_bytes();
+                            if b.elem_size as usize == elem {
+                                for i in 0..(raw.len() / elem) {
+                                    let mut bb = D3D12_BUFFER_BARRIER::default();
+                                    unsafe {
+                                        std::ptr::copy_nonoverlapping(
+                                            raw.as_ptr().add(i * elem),
+                                            std::ptr::from_mut(&mut bb).cast::<u8>(),
+                                            elem,
+                                        );
+                                    }
+                                    let ab = bb.AccessBefore.0 as u32;
+                                    let aa = bb.AccessAfter.0 as u32;
+                                    if !is_compute_queue_sync_safe(bb.SyncBefore.0 as u32)
+                                        || !is_compute_queue_sync_safe(bb.SyncAfter.0 as u32)
+                                        || !is_compute_queue_access_safe(ab)
+                                        || !is_compute_queue_access_safe(aa)
+                                    {
+                                        saw_non_compute_state = true;
+                                    }
+                                    let readonly = is_readonly_buf_barrier_access(ab)
+                                        && is_readonly_buf_barrier_access(aa);
+                                    let ptr = bb
+                                        .pResource
+                                        .as_ref()
+                                        .map_or(std::ptr::null_mut(), |r| r.as_raw());
+                                    spec.buffers.push(RunBufferAccessSnap {
+                                        raw: ptr,
+                                        offset: bb.Offset,
+                                        size: bb.Size,
+                                        readonly,
+                                    });
+                                }
+                            }
+                        }
+                        BARRIER_SCOPE_TEXTURE => {
+                            for t in decode_pod_tex_barriers(
+                                op.payload_bytes(),
+                                b.elem_size as usize,
+                            ) {
+                                let discard = crate::barriers::graph::tex_discards_contents(&t);
+                                if discard {
+                                    spec.has_discard = true;
+                                }
+                                if !is_compute_queue_sync_safe(t.sync[0])
+                                    || !is_compute_queue_sync_safe(t.sync[1])
+                                    || !is_compute_queue_access_safe(t.access[0])
+                                    || !is_compute_queue_access_safe(t.access[1])
+                                    || !is_compute_queue_layout_safe(t.layout[0])
+                                    || !is_compute_queue_layout_safe(t.layout[1])
+                                {
+                                    saw_non_compute_state = true;
+                                }
+                                let readonly = !discard
+                                    && is_readonly_texture_layout(t.layout[0])
+                                    && is_readonly_texture_layout(t.layout[1])
+                                    && is_readonly_tex_barrier_access(t.access[0])
+                                    && is_readonly_tex_barrier_access(t.access[1]);
+                                spec.textures.push(PodStreamTextureAccess {
+                                    raw: crate::barriers::graph::tex_resource(&t),
+                                    sub: t.sub,
+                                    readonly,
+                                    discard,
+                                });
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            super::frame_arena::OpcodeKind::BindTable => {
+                if let Some(bt) = op.as_bind_table()
+                    && matches!(
+                        bt.heap_kind,
+                        frame_compiler::STATE_RTS_DSV
+                            | frame_compiler::STATE_GFX_ROOT
+                            | frame_compiler::STATE_TOPOLOGY
+                            | frame_compiler::STATE_VERTEX_BUFFERS
+                            | frame_compiler::STATE_INDEX_BUFFER
+                            | frame_compiler::STATE_VIEWPORTS
+                            | frame_compiler::STATE_SCISSORS
+                            | frame_compiler::STATE_BLEND_FACTOR
+                            | frame_compiler::STATE_STENCIL_REF
+                            | frame_compiler::STATE_DEPTH_BOUNDS
+                            | frame_compiler::STATE_DEPTH_BIAS
+                            | frame_compiler::STATE_SHADING_RATE
+                            | BIND_GFX_TABLE
+                            | BIND_GFX_CBV
+                            | BIND_GFX_SRV
+                            | BIND_GFX_UAV
+                    )
+                {
+                    saw_non_compute_state = true;
+                }
+            }
+            super::frame_arena::OpcodeKind::RootConst => {
+                if let Some(rc) = op.as_root_const()
+                    && rc.stage_mask != ROOT_STAGE_CMP
+                {
+                    saw_non_compute_state = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    spec.is_compute_only = spec.has_dispatch
+        && !spec.has_draw
+        && !spec.has_copy
+        && !spec.has_discard
+        && !spec.has_global_barrier
+        && !saw_non_compute_state;
+    spec
+}
+
 /// Extracts [`crate::barriers::graph::PodStreamPassSpec`] summaries from POD
 /// streams so conflict-free compute `Dispatch` segments can run on a `COMPUTE`-typed
 /// `PhysicalCmdBatch` under `LARP_RG_ASYNC_OVERLAP=1` (`V7-E2`).
 pub(crate) fn build_pod_stream_pass_specs(
     streams: &[PodStream],
 ) -> Vec<crate::barriers::graph::PodStreamPassSpec> {
-    use crate::barriers::graph::{PodStreamPassSpec, PodStreamTextureAccess, RunBufferAccessSnap};
-    let mut specs = Vec::with_capacity(streams.len());
-    for stream in streams {
-        let mut spec = PodStreamPassSpec::default();
-        let mut saw_non_compute_state = false;
-        for op in stream.iter() {
-            match op.kind {
-                super::frame_arena::OpcodeKind::Draw => {
-                    spec.has_draw = true;
-                    saw_non_compute_state = true;
-                }
-                super::frame_arena::OpcodeKind::Dispatch => {
-                    if let Some(d) = op.as_dispatch() {
-                        if (d.flags & DISPATCH_FLAG_MESH) != 0 {
-                            spec.has_draw = true;
-                            saw_non_compute_state = true;
-                        } else {
-                            spec.has_dispatch = true;
-                        }
-                    }
-                }
-                super::frame_arena::OpcodeKind::Copy => {
-                    if let Some(c) = op.as_copy() {
-                        if c.kind == COPY_KIND_DISCARD_RESOURCE {
-                            spec.has_discard = true;
-                        } else {
-                            spec.has_copy = true;
-                        }
-                        if matches!(
-                            c.kind,
-                            COPY_KIND_CLEAR_RTV
-                                | COPY_KIND_CLEAR_DSV
-                                | COPY_KIND_EXECUTE_INDIRECT
-                                | COPY_KIND_RESOLVE
-                        ) {
-                            saw_non_compute_state = true;
-                        }
-                    }
-                }
-                super::frame_arena::OpcodeKind::Barrier => {
-                    if let Some(b) = op.as_barrier() {
-                        match b.sync_scope {
-                            BARRIER_SCOPE_GLOBAL => spec.has_global_barrier = true,
-                            BARRIER_SCOPE_BUFFER => {
-                                let elem = std::mem::size_of::<D3D12_BUFFER_BARRIER>();
-                                let raw = op.payload_bytes();
-                                if b.elem_size as usize == elem {
-                                    for i in 0..(raw.len() / elem) {
-                                        let mut bb = D3D12_BUFFER_BARRIER::default();
-                                        unsafe {
-                                            std::ptr::copy_nonoverlapping(
-                                                raw.as_ptr().add(i * elem),
-                                                std::ptr::from_mut(&mut bb).cast::<u8>(),
-                                                elem,
-                                            );
-                                        }
-                                        if !is_compute_queue_sync_safe(bb.SyncBefore.0 as u32)
-                                            || !is_compute_queue_sync_safe(bb.SyncAfter.0 as u32)
-                                            || !is_compute_queue_access_safe(bb.AccessBefore.0 as u32)
-                                            || !is_compute_queue_access_safe(bb.AccessAfter.0 as u32)
-                                        {
-                                            saw_non_compute_state = true;
-                                        }
-                                        let ptr = bb
-                                            .pResource
-                                            .as_ref()
-                                            .map_or(std::ptr::null_mut(), |r| r.as_raw());
-                                        spec.buffers.push(RunBufferAccessSnap {
-                                            raw: ptr,
-                                            offset: bb.Offset,
-                                            size: bb.Size,
-                                            readonly: false,
-                                        });
-                                    }
-                                }
-                            }
-                            BARRIER_SCOPE_TEXTURE => {
-                                for t in decode_pod_tex_barriers(
-                                    op.payload_bytes(),
-                                    b.elem_size as usize,
-                                ) {
-                                    let discard = crate::barriers::graph::tex_discards_contents(&t);
-                                    if discard {
-                                        spec.has_discard = true;
-                                    }
-                                    if !is_compute_queue_sync_safe(t.sync[0])
-                                        || !is_compute_queue_sync_safe(t.sync[1])
-                                        || !is_compute_queue_access_safe(t.access[0])
-                                        || !is_compute_queue_access_safe(t.access[1])
-                                        || !is_compute_queue_layout_safe(t.layout[0])
-                                        || !is_compute_queue_layout_safe(t.layout[1])
-                                    {
-                                        saw_non_compute_state = true;
-                                    }
-                                    spec.textures.push(PodStreamTextureAccess {
-                                        raw: crate::barriers::graph::tex_resource(&t),
-                                        sub: t.sub,
-                                        readonly: false,
-                                        discard,
-                                    });
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                super::frame_arena::OpcodeKind::BindTable => {
-                    if let Some(bt) = op.as_bind_table()
-                        && matches!(
-                            bt.heap_kind,
-                            frame_compiler::STATE_RTS_DSV
-                                | frame_compiler::STATE_GFX_ROOT
-                                | frame_compiler::STATE_TOPOLOGY
-                                | frame_compiler::STATE_VERTEX_BUFFERS
-                                | frame_compiler::STATE_INDEX_BUFFER
-                                | frame_compiler::STATE_VIEWPORTS
-                                | frame_compiler::STATE_SCISSORS
-                                | frame_compiler::STATE_BLEND_FACTOR
-                                | frame_compiler::STATE_STENCIL_REF
-                                | frame_compiler::STATE_DEPTH_BOUNDS
-                                | frame_compiler::STATE_DEPTH_BIAS
-                                | frame_compiler::STATE_SHADING_RATE
-                                | BIND_GFX_TABLE
-                                | BIND_GFX_CBV
-                                | BIND_GFX_SRV
-                                | BIND_GFX_UAV
-                        )
-                    {
-                        saw_non_compute_state = true;
-                    }
-                }
-                super::frame_arena::OpcodeKind::RootConst => {
-                    if let Some(rc) = op.as_root_const()
-                        && rc.stage_mask != ROOT_STAGE_CMP
-                    {
-                        saw_non_compute_state = true;
-                    }
-                }
-                _ => {}
-            }
-        }
-        spec.is_compute_only = spec.has_dispatch
-            && !spec.has_draw
-            && !spec.has_copy
-            && !spec.has_discard
-            && !spec.has_global_barrier
-            && !saw_non_compute_state;
-        specs.push(spec);
-    }
-    specs
+    streams.iter().map(build_pod_stream_pass_spec_one).collect()
 }
 
 /// Result of compiling and replaying one contiguous eligible run of `HostList`s.
@@ -2414,13 +2590,25 @@ pub(crate) fn replay_contiguous_pod_runs_inner(
         && crate::queues::compute_queue()
     {
         let specs = build_pod_stream_pass_specs(&streams);
+        let min_indep = if specs.iter().filter(|s| s.is_compute_only).count() >= 2 {
+            2
+        } else if specs.iter().any(|s| s.is_compute_only && s.dispatch_count >= 2) {
+            1
+        } else {
+            2
+        };
         let frame = crate::frame::current();
         crate::barriers::graph::with_cross_list_span_lookup(frame, |span_of| {
-            let plan = crate::barriers::graph::plan_pod_async_compute_split(&specs, span_of, 2);
+            let plan =
+                crate::barriers::graph::plan_pod_async_compute_split(&specs, span_of, min_indep);
             plan.windows
                 .iter()
                 .copied()
                 .filter_map(|w| validate_async_split_window(w, streams.len()))
+                .filter(|&w| {
+                    w.pass_count >= 2
+                        || crate::barriers::graph::pod_async_window_dispatches(&specs, w) >= 2
+                })
                 .max_by_key(|w| w.pass_count)
         })
     } else {
@@ -2590,17 +2778,29 @@ pub(crate) struct PodAsyncSplitExec {
     pub(crate) async_compute_lists: Vec<ID3D12CommandList>,
 }
 
-/// Plans contiguous runs of `>= 2` eligible `HostList`s whose exact `run_to_slot`
-/// mappings are `Some(slot)` and strictly adjacent inside `lists`, never crossing
-/// any hard `[boundaries]` cut or interleaved prelude/dropped slot.
+/// Sentinel stored in `run_to_slot[i]` when a barrier-only `HostList` was
+/// intentionally folded into a prelude or `SubmissionTail::SoloBarrier` (so
+/// `substitute_eligible_pod_runs_mapped` does NOT count it as `rej_slot` / `slot_none_bar`).
+pub(crate) const SLOT_FOLDED: usize = usize::MAX;
+
+/// Plans contiguous runs of eligible `HostList`s whose exact `run_to_slot`
+/// mappings are `Some(slot)` (excluding [`SLOT_FOLDED`]) and strictly adjacent
+/// inside `lists`, never crossing any hard `[boundaries]` cut or interleaved
+/// prelude/dropped slot.
+///
+/// Runs containing only dual-COM lists require length `>= 2`; runs containing
+/// ANY `PodOnly` list (`pod_only[i] == true`) allow length `>= 1` so a solo
+/// `PodOnly` list ALWAYS replays onto a pooled physical command list instead of
+/// submitting its empty native `ID3D12CommandList`.
 pub(crate) fn plan_pod_substitution_runs_mapped(
     eligible: &[bool],
+    pod_only: &[bool],
     run_to_slot: &[Option<usize>],
     boundaries: &[usize],
     lists_len: usize,
 ) -> Vec<MappedPodRun> {
-    let n = eligible.len().min(run_to_slot.len());
-    if n < 2 || lists_len < 2 {
+    let n = eligible.len().min(run_to_slot.len()).min(pod_only.len());
+    if n == 0 || lists_len == 0 {
         return Vec::new();
     }
     let mut is_cut = vec![false; lists_len + 1];
@@ -2609,22 +2809,26 @@ pub(crate) fn plan_pod_substitution_runs_mapped(
             is_cut[b] = true;
         }
     }
+    let flush_active =
+        |out: &mut Vec<MappedPodRun>, rs: usize, re: usize, ss: usize, ps: usize| {
+            let len = re - rs;
+            let has_pod_only = pod_only[rs..re].iter().any(|&p| p);
+            if len >= 2 || (len == 1 && has_pod_only) {
+                out.push(MappedPodRun { run_start: rs, run_end: re, slot_start: ss, slot_end: ps + 1 });
+            }
+        };
     let mut out = Vec::new();
     let mut active: Option<(usize, usize, usize)> = None; // (run_start, slot_start, prev_slot)
     for i in 0..n {
-        let Some(slot) = run_to_slot[i].filter(|&s| s < lists_len) else {
-            if let Some((rs, ss, ps)) = active.take()
-                && i - rs >= 2
-            {
-                out.push(MappedPodRun { run_start: rs, run_end: i, slot_start: ss, slot_end: ps + 1 });
+        let Some(slot) = run_to_slot[i].filter(|&s| s != SLOT_FOLDED && s < lists_len) else {
+            if let Some((rs, ss, ps)) = active.take() {
+                flush_active(&mut out, rs, i, ss, ps);
             }
             continue;
         };
         if !eligible[i] {
-            if let Some((rs, ss, ps)) = active.take()
-                && i - rs >= 2
-            {
-                out.push(MappedPodRun { run_start: rs, run_end: i, slot_start: ss, slot_end: ps + 1 });
+            if let Some((rs, ss, ps)) = active.take() {
+                flush_active(&mut out, rs, i, ss, ps);
             }
             continue;
         }
@@ -2633,23 +2837,14 @@ pub(crate) fn plan_pod_substitution_runs_mapped(
                 active = Some((rs, ss, slot));
             }
             Some((rs, ss, ps)) => {
-                if i - rs >= 2 {
-                    out.push(MappedPodRun {
-                        run_start: rs,
-                        run_end: i,
-                        slot_start: ss,
-                        slot_end: ps + 1,
-                    });
-                }
+                flush_active(&mut out, rs, i, ss, ps);
                 active = Some((i, slot, slot));
             }
             None => active = Some((i, slot, slot)),
         }
     }
-    if let Some((rs, ss, ps)) = active
-        && n - rs >= 2
-    {
-        out.push(MappedPodRun { run_start: rs, run_end: n, slot_start: ss, slot_end: ps + 1 });
+    if let Some((rs, ss, ps)) = active {
+        flush_active(&mut out, rs, n, ss, ps);
     }
     out
 }
@@ -2670,38 +2865,64 @@ pub(crate) fn substitute_eligible_pod_runs_mapped<R, J>(
     submission: u64,
     allow_async_split: bool,
 ) -> (usize, usize, Option<PodAsyncSplitExec>) {
-    if runs.len() < 2 || run_to_slot.len() != runs.len() {
+    if runs.is_empty() || run_to_slot.len() != runs.len() {
         return (0, 0, None);
     }
     use std::sync::atomic::Ordering;
+    let pod_only: Vec<bool> = runs.iter().map(|r| r.is_pod_only()).collect();
+    if runs.len() < 2 && !pod_only.iter().any(|&p| p) {
+        return (0, 0, None);
+    }
     let eligible: Vec<bool> = runs
         .iter()
         .enumerate()
         .map(|(i, r)| {
             let rej = &frame_compiler::STATS_POD_REJ;
-            if r.has_away.load(Ordering::Relaxed) {
-                rej[0].fetch_add(1, Ordering::Relaxed);
+            let is_po = pod_only[i];
+            if run_to_slot[i] == Some(SLOT_FOLDED) {
+                // Intentionally folded into a prelude or `SubmissionTail::SoloBarrier`.
                 return false;
             }
-            if r.has_at_close.load(Ordering::Relaxed) {
-                rej[1].fetch_add(1, Ordering::Relaxed);
-                return false;
-            }
-            if r.has_budget.load(Ordering::Relaxed) {
-                rej[2].fetch_add(1, Ordering::Relaxed);
-                return false;
+            if !is_po {
+                if r.has_away.load(Ordering::Relaxed) {
+                    rej[0].fetch_add(1, Ordering::Relaxed);
+                    return false;
+                }
+                if r.has_at_close.load(Ordering::Relaxed) {
+                    rej[1].fetch_add(1, Ordering::Relaxed);
+                    return false;
+                }
+                if r.has_budget.load(Ordering::Relaxed) {
+                    rej[2].fetch_add(1, Ordering::Relaxed);
+                    return false;
+                }
             }
             if r.has_unrecorded_barriers() {
                 rej[3].fetch_add(1, Ordering::Relaxed);
+                if is_po {
+                    tracing::error!(
+                        target: "larp_gpu::frame_compiler",
+                        list_id = r.id(),
+                        "pod_replay: PodOnly list reached submit with unrecorded barriers"
+                    );
+                }
                 return false;
             }
             if crate::barriers::graph::loom_has_pending_or_owed_or_rt(&r.loom) {
                 rej[4].fetch_add(1, Ordering::Relaxed);
+                if is_po {
+                    tracing::error!(
+                        target: "larp_gpu::frame_compiler",
+                        list_id = r.id(),
+                        "pod_replay: PodOnly list reached submit with pending Loom state"
+                    );
+                }
                 return false;
             }
-            if r.has_rt_boundary.load(Ordering::Relaxed)
-                || r.has_rt_wait.load(Ordering::Relaxed)
-                || r.has_queue_job.load(Ordering::Relaxed)
+            if !is_po
+                && (r.has_rt_boundary.load(Ordering::Relaxed)
+                    || r.has_rt_wait.load(Ordering::Relaxed)
+                    || r.has_queue_job.load(Ordering::Relaxed))
             {
                 rej[5].fetch_add(1, Ordering::Relaxed);
                 return false;
@@ -2740,7 +2961,8 @@ pub(crate) fn substitute_eligible_pod_runs_mapped<R, J>(
     for (p, _) in jobs.iter() {
         bounds.push(*p);
     }
-    let planned = plan_pod_substitution_runs_mapped(&eligible, run_to_slot, &bounds, lists.len());
+    let planned =
+        plan_pod_substitution_runs_mapped(&eligible, &pod_only, run_to_slot, &bounds, lists.len());
     if planned.is_empty() {
         if eligible.iter().any(|&e| e) {
             frame_compiler::STATS_POD_REJ[8].fetch_add(1, Ordering::Relaxed);
@@ -2751,14 +2973,14 @@ pub(crate) fn substitute_eligible_pod_runs_mapped<R, J>(
     let can_split_async = allow_async_split
         && alloc_kind == crate::allocators::DIRECT
         && rt_at.is_empty()
-        && jobs.is_empty()
-        && ends.is_empty();
+        && jobs.is_empty();
     let mut total_coalesced = 0usize;
     let mut total_physical = 0usize;
     let mut async_split_out: Option<PodAsyncSplitExec> = None;
 
     // Apply from right to left so earlier `lists` indices never shift.
     for run in planned.into_iter().rev() {
+        let run_has_pod_only = pod_only[run.run_start..run.run_end].iter().any(|&p| p);
         let mut inputs = Vec::with_capacity(run.run_end - run.run_start);
         let mut ok = true;
         for host_list in &runs[run.run_start..run.run_end] {
@@ -2769,9 +2991,17 @@ pub(crate) fn substitute_eligible_pod_runs_mapped<R, J>(
                 break;
             }
         }
-        if !ok || inputs.len() < 2 {
+        if !ok || inputs.is_empty() || (!run_has_pod_only && inputs.len() < 2) {
             frame_compiler::STATS_POD_REJ[9].fetch_add(1, Ordering::Relaxed);
             frame_compiler::STATS_POD_ERR[0].fetch_add(1, Ordering::Relaxed);
+            if run_has_pod_only {
+                tracing::error!(
+                    target: "larp_gpu::frame_compiler",
+                    run_start = run.run_start,
+                    run_end = run.run_end,
+                    "pod_replay: PodOnly run missing POD stream at replay time"
+                );
+            }
             for input in inputs {
                 let _ = frame_compiler::seal_worker_stream_for_fence(input.stream, submission);
             }
@@ -2781,13 +3011,16 @@ pub(crate) fn substitute_eligible_pod_runs_mapped<R, J>(
         let abs_end = run.slot_end;
         let span_len = abs_end - abs_start;
         let config = coalesce_run_config(span_len);
+        // Never emit async splits inside a run carrying a solo `PodOnly` boundary list
+        // when `inputs.len() < 2` (`replay_contiguous_pod_runs_inner` also guards this).
+        let try_split = can_split_async && async_split_out.is_none() && inputs.len() >= 2;
         match replay_contiguous_pod_runs_inner(
             device,
             alloc_kind,
             inputs,
             submission,
             config,
-            can_split_async && async_split_out.is_none(),
+            try_split,
         ) {
             Ok(result) if !result.async_compute_lists.is_empty() => {
                 let pre_len = result.lists.len();
@@ -2796,7 +3029,43 @@ pub(crate) fn substitute_eligible_pod_runs_mapped<R, J>(
                 let phys_total = pre_len + cmp_len + post_len;
                 let mut direct_lists = result.lists;
                 direct_lists.extend(result.post_direct_lists);
+                let direct_len = direct_lists.len();
                 lists.splice(abs_start..abs_end, direct_lists.into_iter().map(Some));
+                if direct_len < span_len {
+                    let removed = span_len - direct_len;
+                    for e in ends.iter_mut() {
+                        if *e >= abs_end {
+                            *e -= removed;
+                        }
+                    }
+                    for (p, _) in rt_at.iter_mut() {
+                        if *p >= abs_end {
+                            *p -= removed;
+                        }
+                    }
+                    for (p, _) in jobs.iter_mut() {
+                        if *p >= abs_end {
+                            *p -= removed;
+                        }
+                    }
+                } else if direct_len > span_len {
+                    let added = direct_len - span_len;
+                    for e in ends.iter_mut() {
+                        if *e >= abs_end {
+                            *e += added;
+                        }
+                    }
+                    for (p, _) in rt_at.iter_mut() {
+                        if *p >= abs_end {
+                            *p += added;
+                        }
+                    }
+                    for (p, _) in jobs.iter_mut() {
+                        if *p >= abs_end {
+                            *p += added;
+                        }
+                    }
+                }
                 total_coalesced += span_len.saturating_sub(phys_total);
                 total_physical += phys_total;
                 frame_compiler::record_pod_physical_lists_submitted(phys_total as u64);
@@ -2805,27 +3074,33 @@ pub(crate) fn substitute_eligible_pod_runs_mapped<R, J>(
                     async_compute_lists: result.async_compute_lists,
                 });
             }
-            Ok(result) if !result.lists.is_empty() && result.lists.len() < span_len => {
+            Ok(result)
+                if !result.lists.is_empty()
+                    && (result.lists.len() < span_len
+                        || (run_has_pod_only && result.lists.len() <= span_len)) =>
+            {
                 let phys_len = result.lists.len();
                 let removed = span_len - phys_len;
                 lists.splice(abs_start..abs_end, result.lists.into_iter().map(Some));
-                for e in ends.iter_mut() {
-                    if *e >= abs_end {
-                        *e -= removed;
+                if removed > 0 {
+                    for e in ends.iter_mut() {
+                        if *e >= abs_end {
+                            *e -= removed;
+                        }
                     }
-                }
-                for (p, _) in rt_at.iter_mut() {
-                    if *p >= abs_end {
-                        *p -= removed;
+                    for (p, _) in rt_at.iter_mut() {
+                        if *p >= abs_end {
+                            *p -= removed;
+                        }
                     }
-                }
-                for (p, _) in jobs.iter_mut() {
-                    if *p >= abs_end {
-                        *p -= removed;
+                    for (p, _) in jobs.iter_mut() {
+                        if *p >= abs_end {
+                            *p -= removed;
+                        }
                     }
-                }
-                if let Some(split) = async_split_out.as_mut() {
-                    shift_async_split_slot(&mut split.split_slot, abs_end, removed);
+                    if let Some(split) = async_split_out.as_mut() {
+                        shift_async_split_slot(&mut split.split_slot, abs_end, removed);
+                    }
                 }
                 total_coalesced += removed;
                 total_physical += phys_len;
@@ -2835,6 +3110,14 @@ pub(crate) fn substitute_eligible_pod_runs_mapped<R, J>(
                 // Fail-closed: leave original native command lists intact.
                 frame_compiler::STATS_POD_REJ[9].fetch_add(1, Ordering::Relaxed);
                 frame_compiler::STATS_POD_ERR[3].fetch_add(1, Ordering::Relaxed);
+                if run_has_pod_only {
+                    tracing::error!(
+                        target: "larp_gpu::frame_compiler",
+                        run_start = run.run_start,
+                        run_end = run.run_end,
+                        "pod_replay: PodOnly replay produced zero physical lists"
+                    );
+                }
             }
             Ok(_) => {
                 // Fail-closed: batch did not shrink list count (`lists.len() >= span_len`).
@@ -2847,6 +3130,15 @@ pub(crate) fn substitute_eligible_pod_runs_mapped<R, J>(
                 let bucket = usize::from(!e.is_compile());
                 frame_compiler::STATS_POD_ERR[bucket].fetch_add(1, Ordering::Relaxed);
                 log_replay_err_limited(&e, span_len, alloc_kind);
+                if run_has_pod_only {
+                    tracing::error!(
+                        target: "larp_gpu::frame_compiler",
+                        stage = e.stage.as_str(),
+                        run_start = run.run_start,
+                        run_end = run.run_end,
+                        "pod_replay: PodOnly replay failed; native list may be incomplete"
+                    );
+                }
             }
         }
     }
@@ -3050,15 +3342,17 @@ mod tests {
     fn plan_pod_substitution_runs_mapped_handles_sparse_and_interleaved_preludes() {
         // run 0 -> slot 1 (after pre_list at 0)
         // run 1 -> slot 2 (contiguous with run 0 -> MERGE [1..3))
-        // run 2 -> None (folded barrier!)
+        // run 2 -> SLOT_FOLDED (folded barrier!)
         // run 3 -> slot 4 (prelude at slot 3 separates run 3 from run 1!)
         // run 4 -> slot 5 (contiguous with run 3 -> MERGE [4..6))
         // run 5 -> slot 6 (cut at 6 splits [4..6) from [6..8)!)
         // run 6 -> slot 7
         let eligible = [true, true, true, true, true, true, true];
-        let run_to_slot = [Some(1), Some(2), None, Some(4), Some(5), Some(6), Some(7)];
+        let pod_only = [false; 7];
+        let run_to_slot = [Some(1), Some(2), Some(SLOT_FOLDED), Some(4), Some(5), Some(6), Some(7)];
         let bounds = [6usize];
-        let mapped = plan_pod_substitution_runs_mapped(&eligible, &run_to_slot, &bounds, 8);
+        let mapped =
+            plan_pod_substitution_runs_mapped(&eligible, &pod_only, &run_to_slot, &bounds, 8);
         assert_eq!(
             mapped,
             vec![
@@ -3067,6 +3361,77 @@ mod tests {
                 MappedPodRun { run_start: 5, run_end: 7, slot_start: 6, slot_end: 8 },
             ]
         );
+    }
+
+    #[test]
+    fn plan_pod_substitution_runs_mapped_guarantees_solo_pod_only_replay() {
+        // Single-list submission containing a solo PodOnly list MUST replay (`min_run = 1`).
+        let eligible = [true];
+        let pod_only = [true];
+        let run_to_slot = [Some(0)];
+        assert_eq!(
+            plan_pod_substitution_runs_mapped(&eligible, &pod_only, &run_to_slot, &[], 1),
+            vec![MappedPodRun { run_start: 0, run_end: 1, slot_start: 0, slot_end: 1 }]
+        );
+
+        // Solo PodOnly sandwiched between dual-COM fallback and a cut still replays solo,
+        // while an isolated dual-COM list does NOT replay.
+        let eligible2 = [false, true, true, false];
+        let pod_only2 = [false, true, false, false];
+        let slots2 = [Some(0), Some(1), Some(2), Some(3)];
+        assert_eq!(
+            plan_pod_substitution_runs_mapped(&eligible2, &pod_only2, &slots2, &[2], 4),
+            vec![MappedPodRun { run_start: 1, run_end: 2, slot_start: 1, slot_end: 2 }]
+        );
+
+        // Dual-COM solo list still requires min_run == 2.
+        assert!(plan_pod_substitution_runs_mapped(&[true], &[false], &[Some(0)], &[], 1).is_empty());
+    }
+
+    #[test]
+    fn build_pod_stream_pass_spec_tracks_dispatch_count_and_readonly_barriers() {
+        use super::super::frame_arena::PodStreamWriter;
+        let mut s = PodStream::new(2048, 0, 0, 42);
+        {
+            let mut w = PodStreamWriter::new(&mut s);
+            let bb_ro = D3D12_BUFFER_BARRIER {
+                SyncBefore: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                SyncAfter: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                AccessBefore: D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+                AccessAfter: D3D12_BARRIER_ACCESS_CONSTANT_BUFFER,
+                Offset: 0,
+                Size: 256,
+                ..Default::default()
+            };
+            #[repr(C)]
+            #[derive(Clone, Copy)]
+            struct RawB([u8; std::mem::size_of::<D3D12_BUFFER_BARRIER>()]);
+            unsafe impl super::super::frame_arena::Pod for RawB {}
+            let mut raw = RawB([0; std::mem::size_of::<D3D12_BUFFER_BARRIER>()]);
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    std::ptr::from_ref(&bb_ro).cast::<u8>(),
+                    raw.0.as_mut_ptr(),
+                    raw.0.len(),
+                );
+            }
+            w.write_barrier_pod(BARRIER_SCOPE_BUFFER, 0, 0, &[raw]);
+            w.write_dispatch(
+                DispatchOp { pso_id: 0, groups_x: 4, groups_y: 1, groups_z: 1, pass_id: 0, flags: 0 },
+                0,
+                &[],
+            );
+            w.write_dispatch(
+                DispatchOp { pso_id: 0, groups_x: 2, groups_y: 1, groups_z: 1, pass_id: 1, flags: 0 },
+                0,
+                &[],
+            );
+        }
+        let spec = build_pod_stream_pass_spec_one(&s);
+        assert!(spec.is_compute_only);
+        assert_eq!(spec.dispatch_count, 2);
+        assert_eq!(spec.buffers.len(), 1);
+        assert!(spec.buffers[0].readonly);
     }
 
     #[test]

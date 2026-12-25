@@ -394,8 +394,13 @@ fn record_post_read_barriers(
     let rt = crate::rt::active();
     let buffers: Vec<RawBufferBarrier> = sources
         .into_iter()
+        .filter(|&ptr| !crate::heapfeed::is_l0_buffer_raw(ptr as usize))
         .map(|ptr| post_read_buffer_barrier(ptr, rt))
         .collect();
+    if buffers.is_empty() {
+        crate::barriers::record_textures(list, from);
+        return;
+    }
     // SAFETY: `barriers::Texture` is `#[repr(C)]` with size/align asserted against
     // `D3D12_TEXTURE_BARRIER` above.
     let textures: Vec<D3D12_TEXTURE_BARRIER> = from

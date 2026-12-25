@@ -10,7 +10,7 @@
 //!   [`super::pod_replay::D3d12ReplaySink`], pins `Arc<PodReplayResources>`
 //!   until `clear_list_stream(list_id)`, and guards against double-materialization.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::{ID3D12Device, ID3D12GraphicsCommandList7};
@@ -53,17 +53,55 @@ pub(crate) fn stats() -> CmdSinkStats {
     }
 }
 
+static SKIP_WORKER_COM_CACHE: OnceLock<bool> = OnceLock::new();
+
+#[inline]
+fn parse_skip_worker_com(raw: Option<&str>) -> bool {
+    match raw.map(str::trim) {
+        Some(v)
+            if v == "0"
+                || v.eq_ignore_ascii_case("off")
+                || v.eq_ignore_ascii_case("false")
+                || v.eq_ignore_ascii_case("no") =>
+        {
+            false
+        }
+        _ => true,
+    }
+}
+
+/// Toggle `LARP_POD_SKIP_WORKER_COM=0|1` (default `1` when
+/// `LARP_POD_FRAME_COMPILER=1`; `=0` keeps dual native COM recording for clean
+/// dual-COM vs `PodOnly` A/B measurement).
+#[inline(always)]
+pub(crate) fn skip_worker_com_enabled() -> bool {
+    if !frame_compiler::enabled() {
+        return false;
+    }
+    *SKIP_WORKER_COM_CACHE.get_or_init(|| {
+        let raw = std::env::var("LARP_POD_SKIP_WORKER_COM").ok();
+        let on = parse_skip_worker_com(raw.as_deref());
+        tracing::info!(
+            on,
+            "cmd_sink: worker COM skipping (LARP_POD_SKIP_WORKER_COM, default 1 when LARP_POD_FRAME_COMPILER=1)"
+        );
+        on
+    })
+}
+
 /// Fast relaxed-load + TLS check returning `true` when `list_id` is recording
 /// strictly in `PodOnly` mode (skipping dual native COM calls on workers).
 #[inline(always)]
 pub(crate) fn pod_only_active(list_id: u64) -> bool {
-    frame_compiler::enabled() && !frame_compiler::is_list_fallback_fast(list_id)
+    frame_compiler::enabled()
+        && skip_worker_com_enabled()
+        && !frame_compiler::is_list_fallback_fast(list_id)
 }
 
 #[cfg(test)]
 #[inline(always)]
-fn pod_only_active_with(fc_enabled: bool, list_id: u64) -> bool {
-    fc_enabled && !frame_compiler::is_list_fallback_fast(list_id)
+fn pod_only_active_with(fc_enabled: bool, skip_worker_com: bool, list_id: u64) -> bool {
+    fc_enabled && skip_worker_com && !frame_compiler::is_list_fallback_fast(list_id)
 }
 
 /// Atomically marks `list_id` fallen back and replays its prior recorded
@@ -81,6 +119,10 @@ pub(crate) fn materialize_prefix_for_fallback(
     reason: FallbackReason,
 ) -> bool {
     if !frame_compiler::enabled() {
+        return false;
+    }
+    if !skip_worker_com_enabled() {
+        frame_compiler::mark_pod_fallback_reason(list_id, reason);
         return false;
     }
     let alloc_kind = if queue_id == crate::queues::COMPUTE as u32 {
@@ -228,22 +270,28 @@ mod tests {
     }
 
     #[test]
-    fn pod_only_active_respects_enabled_and_fallback() {
+    fn pod_only_active_respects_enabled_skip_toggle_and_fallback() {
         let _stats_guard = frame_compiler::TEST_POD_STATS_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let list_id = 0x51A0_0001u64;
         frame_compiler::clear_list_stream_for_test(list_id);
-        assert!(!pod_only_active_with(false, list_id));
-        assert!(pod_only_active_with(true, list_id));
+        assert!(!parse_skip_worker_com(Some("0")));
+        assert!(!parse_skip_worker_com(Some("false")));
+        assert!(!parse_skip_worker_com(Some("off")));
+        assert!(parse_skip_worker_com(Some("1")));
+        assert!(parse_skip_worker_com(None));
+        assert!(!pod_only_active_with(false, true, list_id));
+        assert!(!pod_only_active_with(true, false, list_id));
+        assert!(pod_only_active_with(true, true, list_id));
 
         let mut sink = MockSink::default();
         assert!(materialize_prefix_with_sink(list_id, FallbackReason::Other, &mut sink));
         assert!(sink.events.is_empty());
-        assert!(!pod_only_active_with(true, list_id));
+        assert!(!pod_only_active_with(true, true, list_id));
 
         frame_compiler::clear_list_stream_for_test(list_id);
-        assert!(pod_only_active_with(true, list_id));
+        assert!(pod_only_active_with(true, true, list_id));
     }
 
     #[test]
@@ -273,7 +321,7 @@ mod tests {
                 flags: 0,
             }],
         );
-        assert!(pod_only_active_with(true, list_id));
+        assert!(pod_only_active_with(true, true, list_id));
 
         let mut sink = MockSink::default();
         assert!(materialize_prefix_with_sink(
@@ -282,7 +330,7 @@ mod tests {
             &mut sink,
         ));
         assert_eq!(sink.events, vec!["topo:4", "draw:36"]);
-        assert!(!pod_only_active_with(true, list_id));
+        assert!(!pod_only_active_with(true, true, list_id));
 
         // Second call MUST NOT replay the prefix again (double-materialization guard).
         let mut sink2 = MockSink::default();

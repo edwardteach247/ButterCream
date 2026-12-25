@@ -258,7 +258,19 @@ pub(super) const C_RG_ALIAS_CLEARS_ELIDED: usize = 34;
 pub(super) const C_RG_ASYNC_PARTIAL_WINDOWS: usize = 35;
 pub(super) const C_RG_RG_VERIFIED_WINDOWS: usize = 36;
 pub(super) const C_RG_ALIAS_VRAM_SAVED_BYTES: usize = 37;
-const COUNTERS: usize = 38;
+pub(super) const C_RG_DISCARD_ACQS: usize = 38;
+pub(super) const C_RG_DISCARD_SKIP_TAINTED: usize = 39;
+pub(super) const C_RG_DISCARD_TAINT_ACQ: usize = 40;
+pub(super) const C_RG_DISCARD_TAINT_BAR: usize = 41;
+pub(super) const C_RG_DISCARD_TAINT_ALL: usize = 42;
+pub(super) const C_RG_DISCARD_TAINT_RES: usize = 43;
+pub(super) const C_RG_DAG_CLEARS_SKIPPED: usize = 44;
+const COUNTERS: usize = 45;
+
+#[inline(always)]
+pub(super) fn note_dag_clear_skipped() {
+    count(C_RG_DAG_CLEARS_SKIPPED, 1);
+}
 
 static C: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
 
@@ -365,7 +377,14 @@ pub(super) fn report(frames: f64) {
         overwrite_draws = format_args!("{:.1}", vals[C_RG_OVERWRITE_DRAWS]),
         overwrite_hits = format_args!("{:.1}", vals[C_RG_OVERWRITE_HITS]),
         overwrite_candidates = format_args!("{:.1}", vals[C_RG_OVERWRITE_CANDIDATES]),
-        "rendergraph: passes={:.1} sync_splits={:.1} subchsw_saved={:.1} async_windows={:.1} partial_windows={:.1} async_routed={:.1} rg_verified={:.1} overwrite_elided={:.1}",
+        discard_acqs = format_args!("{:.1}", vals[C_RG_DISCARD_ACQS]),
+        discard_skip_tainted = format_args!("{:.1}", vals[C_RG_DISCARD_SKIP_TAINTED]),
+        discard_taint_acq = format_args!("{:.1}", vals[C_RG_DISCARD_TAINT_ACQ]),
+        discard_taint_bar = format_args!("{:.1}", vals[C_RG_DISCARD_TAINT_BAR]),
+        discard_taint_all = format_args!("{:.1}", vals[C_RG_DISCARD_TAINT_ALL]),
+        discard_taint_res = format_args!("{:.1}", vals[C_RG_DISCARD_TAINT_RES]),
+        dag_clears_skipped = format_args!("{:.1}", vals[C_RG_DAG_CLEARS_SKIPPED]),
+        "rendergraph: passes={:.1} sync_splits={:.1} subchsw_saved={:.1} async_windows={:.1} partial_windows={:.1} async_routed={:.1} rg_verified={:.1} overwrite_elided={:.1} dag_clears_skipped={:.1}",
         vals[C_RG_PASS_GRAPH_PASSES],
         vals[C_RG_SPLITS_HOISTED],
         vals[C_RG_SUBCHSW_SAVED],
@@ -374,6 +393,7 @@ pub(super) fn report(frames: f64) {
         vals[C_RG_ASYNC_ROUTED],
         vals[C_RG_RG_VERIFIED_WINDOWS],
         vals[C_RG_ALIAS_CLEARS_ELIDED],
+        vals[C_RG_DAG_CLEARS_SKIPPED],
     );
     tracing::info!(
         globals_merged = format_args!("{:.1}", vals[C_GLOBALS_MERGED]),
@@ -514,6 +534,16 @@ const MULTI_ACCESS_LAYOUT_MASK: u32 = (1 << LAYOUT_COMMON)
 #[inline(always)]
 fn is_multi_access_layout(layout: u32) -> bool {
     (layout == LAYOUT_UNDEFINED) | ((layout < 32) && ((MULTI_ACCESS_LAYOUT_MASK >> layout) & 1) != 0)
+}
+
+#[inline(always)]
+pub(crate) fn is_readonly_tex_barrier_access(a: u32) -> bool {
+    is_tex_readonly_access(a)
+}
+
+#[inline(always)]
+pub(crate) fn is_readonly_buf_barrier_access(a: u32) -> bool {
+    is_buffer_readonly_access(a)
 }
 
 #[inline(always)]
@@ -1874,6 +1904,7 @@ pub(crate) fn invalidate_cross_list_resource(resource: usize) {
 #[allow(dead_code)] // Coordinator hook for present/DLSS/swapchain boundaries (`host.rs`).
 pub(crate) fn reset_cross_list_state() {
     bump_cross_list_epoch();
+    flush_frame_pending_discards();
     let mut guard = CROSS_LIST_STATE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(xstate) = guard.as_mut() {
         xstate.invalidate_external();
@@ -3058,6 +3089,45 @@ pub(crate) struct PendingDiscard {
     samples: u32,
     clear_color_is_zero: bool,
     full_plane_coverage: bool,
+    layout_after: u32,
+}
+
+impl PendingDiscard {
+    /// True when the discarded acquisition entered `RENDER_TARGET` or
+    /// `DEPTH_STENCIL_WRITE` layout (unreachable by compute/copy/RT commands
+    /// without an explicit texture barrier, which `BarrierTex` intercepts).
+    #[inline(always)]
+    fn is_rt_or_dsw(&self) -> bool {
+        self.layout_after == super::LAYOUT_RENDER_TARGET
+            || self.layout_after == super::LAYOUT_DEPTH_STENCIL_WRITE
+    }
+}
+
+/// Per-list recorded discard-tracking event replayed in exact GPU execution
+/// order on `Host::submit` (enabling cross-list barrier->clear/draw proofs for
+/// `FN2-MEM.5` with zero locks on worker threads and zero overhead when OFF).
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum DiscardEvent {
+    Acquire(PendingDiscard),
+    BarrierTex {
+        resource: usize,
+        sub: [u32; 6],
+        span: Span,
+    },
+    FullOverwriteClear {
+        proof: FullOverwriteProof,
+        clear_span: Span,
+    },
+    FullOverwriteDraw {
+        args: FullOverwriteDrawArgs,
+        clear_span: Span,
+    },
+    TaintResource {
+        resource: usize,
+        res_span: Span,
+    },
+    TaintNonRt,
+    TaintAll,
 }
 
 const MAX_PENDING_DISCARDS: usize = 256;
@@ -3069,6 +3139,7 @@ fn note_acquisition_in(pending: &mut Vec<PendingDiscard>, item: PendingDiscard) 
     if pending.len() >= MAX_PENDING_DISCARDS {
         // Overflow: flush oldest fail-closed (escaping acquisition taints class).
         let evicted = pending.remove(0);
+        count(C_RG_DISCARD_TAINT_ACQ, 1);
         super::discard_zero::note_dag_rt_overwrite(evicted.class, false);
     }
     // Replacing an unresolved discard on the same overlapping dep taints the prior one.
@@ -3076,6 +3147,7 @@ fn note_acquisition_in(pending: &mut Vec<PendingDiscard>, item: PendingDiscard) 
     while i < pending.len() {
         if pending[i].dep.conflicts_with(item.dep) {
             let old = pending.swap_remove(i);
+            count(C_RG_DISCARD_TAINT_ACQ, 1);
             super::discard_zero::note_dag_rt_overwrite(old.class, false);
         } else {
             i += 1;
@@ -3155,6 +3227,7 @@ fn observe_barriers_in(
         });
         if invalidated {
             let old = pending.swap_remove(i);
+            count(C_RG_DISCARD_TAINT_BAR, 1);
             let mut dag = RenderGraphDag::default();
             let a = dag.add_pass(
                 PassKind::BarrierPass,
@@ -3176,8 +3249,131 @@ fn observe_barriers_in(
 }
 
 fn taint_all_in(pending: &mut Vec<PendingDiscard>) {
+    let n = pending.len() as u64;
+    if n > 0 {
+        count(C_RG_DISCARD_TAINT_ALL, n);
+    }
     for item in pending.drain(..) {
         super::discard_zero::note_dag_rt_overwrite(item.class, false);
+    }
+}
+
+fn taint_non_rt_in(pending: &mut Vec<PendingDiscard>) {
+    let mut i = 0;
+    while i < pending.len() {
+        if !pending[i].is_rt_or_dsw() {
+            let old = pending.swap_remove(i);
+            count(C_RG_DISCARD_TAINT_ALL, 1);
+            super::discard_zero::note_dag_rt_overwrite(old.class, false);
+        } else {
+            i += 1;
+        }
+    }
+}
+
+fn observe_single_barrier_tex_in(
+    pending: &mut Vec<PendingDiscard>,
+    resource: usize,
+    sub: [u32; 6],
+    span: Span,
+) {
+    if pending.is_empty() || resource == 0 {
+        return;
+    }
+    let t_dep = ResourceDep::texture(resource, sub, span);
+    let mut i = 0;
+    while i < pending.len() {
+        if pending[i].dep.conflicts_with(t_dep) {
+            let old = pending.swap_remove(i);
+            count(C_RG_DISCARD_TAINT_BAR, 1);
+            let mut dag = RenderGraphDag::default();
+            let a = dag.add_pass(
+                PassKind::BarrierPass,
+                &[PassAccess { dep: old.dep, kind: PassAccessKind::DiscardWrite }],
+            );
+            let acq = DiscardAcquisition {
+                acq_pass: a,
+                dep: old.dep,
+                class: old.class,
+                samples: old.samples,
+                clear_color_is_zero: old.clear_color_is_zero,
+            };
+            dag.evaluate_discard_elisions(&[acq]);
+        } else {
+            i += 1;
+        }
+    }
+}
+
+/// Applies one recorded [`DiscardEvent`] to `pending` in exact GPU submission order.
+pub(crate) fn apply_discard_event_in(pending: &mut Vec<PendingDiscard>, ev: DiscardEvent) {
+    match ev {
+        DiscardEvent::Acquire(acq) => note_acquisition_in(pending, acq),
+        DiscardEvent::BarrierTex { resource, sub, span } => {
+            observe_single_barrier_tex_in(pending, resource, sub, span);
+        }
+        DiscardEvent::FullOverwriteClear { proof, clear_span } => {
+            let applied = apply_proof_in(pending, proof, clear_span);
+            if applied > 0 {
+                count(C_RG_OVERWRITE_HITS, applied as u64);
+                count(C_RG_ALIAS_CLEARS_ELIDED, applied as u64);
+            }
+        }
+        DiscardEvent::FullOverwriteDraw { args, clear_span } => {
+            let _ = apply_full_overwrite_draw_in(pending, args, clear_span);
+        }
+        DiscardEvent::TaintResource { resource, res_span } => {
+            taint_resource_in(pending, resource, res_span);
+        }
+        DiscardEvent::TaintNonRt => taint_non_rt_in(pending),
+        DiscardEvent::TaintAll => taint_all_in(pending),
+    }
+}
+
+/// Submit-thread persistent pending-discard queue surviving across command list
+/// boundaries within a single frame (`Host::submit` replays lists in execution order;
+/// `Host::present` -> `reset_cross_list_state` taints any frame-escaping discards).
+static SUBMIT_PENDING_DISCARDS: std::sync::Mutex<Vec<PendingDiscard>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Replays recorded per-list [`DiscardEvent`] streams in exact submission order on
+/// `Host::submit` (strictly serialized under `self.submitted`; zero worker-thread locks).
+pub(crate) fn replay_submit_discard_events_for_lists(runs: &[&crate::host::HostList]) {
+    if !super::discard_zero::dag_overwrite_elide_enabled() {
+        return;
+    }
+    let any = runs.iter().any(|l| l.has_pending_discards());
+    if !any {
+        return;
+    }
+    thread_local! {
+        static SCRATCH: std::cell::RefCell<Vec<DiscardEvent>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        let mut pending = SUBMIT_PENDING_DISCARDS.lock().unwrap_or_else(|e| e.into_inner());
+        for &list in runs {
+            if !list.has_pending_discards() {
+                continue;
+            }
+            scratch.clear();
+            list.take_discard_events(&mut scratch);
+            for &ev in scratch.iter() {
+                apply_discard_event_in(&mut pending, ev);
+            }
+        }
+    });
+}
+
+/// Fail-closed end-of-frame flush: any discard that survived the entire frame without
+/// a verified full-RT overwrite is permanently tainted so it stays cleared.
+pub(crate) fn flush_frame_pending_discards() {
+    if !super::discard_zero::dag_overwrite_elide_enabled() {
+        return;
+    }
+    let mut pending = SUBMIT_PENDING_DISCARDS.lock().unwrap_or_else(|e| e.into_inner());
+    if !pending.is_empty() {
+        taint_all_in(&mut pending);
     }
 }
 
@@ -3189,6 +3385,7 @@ fn taint_resource_in(pending: &mut Vec<PendingDiscard>, resource: usize, res_spa
             || (res_span.is_some() && super::discard_zero::meet(p.dep.span, res_span));
         if matches {
             let old = pending.swap_remove(i);
+            count(C_RG_DISCARD_TAINT_RES, 1);
             super::discard_zero::note_dag_rt_overwrite(old.class, false);
         } else {
             i += 1;
@@ -3218,7 +3415,14 @@ impl DiscardOverwriteTracker {
     ) {
         note_acquisition_in(
             &mut self.pending,
-            PendingDiscard { dep, class, samples, clear_color_is_zero, full_plane_coverage },
+            PendingDiscard {
+                dep,
+                class,
+                samples,
+                clear_color_is_zero,
+                full_plane_coverage,
+                layout_after: super::LAYOUT_RENDER_TARGET,
+            },
         );
     }
 
@@ -3266,6 +3470,7 @@ pub(super) fn make_pending_discard(
     }
     let class = super::discard_zero::class_of(host_tex, layout_after);
     if super::discard_zero::is_dag_tainted(&class) {
+        count(C_RG_DISCARD_SKIP_TAINTED, 1);
         return None;
     }
     let (_, format, _, samples, _, _) = host_tex.desc_meta();
@@ -3279,10 +3484,11 @@ pub(super) fn make_pending_discard(
         samples: samples.max(1),
         clear_color_is_zero: !non_zero_clear,
         full_plane_coverage,
+        layout_after,
     })
 }
 
-/// Registers newly acquired discarded RT entries strictly on `list` (zero global mutex).
+/// Records newly acquired discarded RT entries strictly on `list` (zero global mutex).
 #[inline]
 pub(super) fn note_discard_acquisitions_on(
     list: &crate::host::HostList,
@@ -3291,59 +3497,72 @@ pub(super) fn note_discard_acquisitions_on(
     if acqs.is_empty() || !super::discard_zero::dag_overwrite_elide_enabled() {
         return;
     }
-    list.with_pending_discards(|pending| {
-        for &acq in acqs {
-            note_acquisition_in(pending, acq);
-        }
-    });
+    count(C_RG_DISCARD_ACQS, acqs.len() as u64);
+    for &acq in acqs {
+        list.push_discard_event(DiscardEvent::Acquire(acq));
+    }
 }
 
-/// Evaluates pending discard acquisitions on `list` against incoming texture barriers.
-/// Fast-exits in 1 relaxed load when `list` holds no pending discards.
+/// Records incoming texture barriers onto `list` for exact cross-list submission replay.
+/// Fast-exits in 1 relaxed load when `LARP_DAG_OVERWRITE_ELIDE` is off.
 #[inline]
 pub(super) fn observe_discard_barriers_on(
     list: &crate::host::HostList,
     textures: &[Texture],
     res_spans: &[(usize, Span)],
 ) {
-    if !list.has_pending_discards() || textures.is_empty() {
+    if textures.is_empty() || !super::discard_zero::dag_overwrite_elide_enabled() {
         return;
     }
-    list.with_pending_discards(|pending| {
-        observe_barriers_in(pending, textures, res_spans);
-    });
+    for t in textures {
+        if t.resource.is_null() {
+            continue;
+        }
+        let span = lookup_tex_span(t.resource, res_spans);
+        list.push_discard_event(DiscardEvent::BarrierTex {
+            resource: t.resource as usize,
+            sub: t.sub,
+            span,
+        });
+    }
 }
 
-/// Permanently taints every unproven pending discard on `list` (called on draws,
-/// compute dispatches, non-clear GPU writes, list close, and list reset/release).
-/// Fast-exits in 1 relaxed load when `list` holds no pending discards.
+/// Records a fail-closed taint for all unproven pending discards on `list`.
 #[inline]
 pub(crate) fn taint_pending_discards_on(list: &crate::host::HostList) {
-    if !list.has_pending_discards() {
+    if !super::discard_zero::dag_overwrite_elide_enabled() {
         return;
     }
-    list.with_pending_discards(taint_all_in);
+    list.push_discard_event(DiscardEvent::TaintAll);
 }
 
-/// Permanently taints any unproven pending discard on `list` matching `resource`
-/// or overlapping its exact `poolheap` backing span (leaves disjoint pending RTs
-/// intact so sequential RT clears in a multi-RT pass remain independently provable).
+/// Records a layout-aware taint for non-RT/non-DSW pending discards (e.g. UAV/COMMON)
+/// when compute/RT/draw work runs; pure `RENDER_TARGET`/`DEPTH_STENCIL_WRITE` discards
+/// remain intact because D3D12 forbids non-OM access without a texture barrier.
+#[inline]
+pub(crate) fn taint_non_rt_pending_discards_on(list: &crate::host::HostList) {
+    if !super::discard_zero::dag_overwrite_elide_enabled() {
+        return;
+    }
+    list.push_discard_event(DiscardEvent::TaintNonRt);
+}
+
+/// Records a resource-targeted taint matching `resource` or overlapping its exact
+/// `poolheap` backing span (leaves disjoint pending RTs intact).
 #[inline]
 pub(crate) fn taint_pending_discards_for_resource_on(
     list: &crate::host::HostList,
     resource: usize,
 ) {
-    if !list.has_pending_discards() {
+    if resource == 0 || !super::discard_zero::dag_overwrite_elide_enabled() {
         return;
     }
     let res_span = super::discard_zero::pooled_span_from_raw(resource as *mut core::ffi::c_void);
-    list.with_pending_discards(|pending| {
-        taint_resource_in(pending, resource, res_span);
-    });
+    list.push_discard_event(DiscardEvent::TaintResource { resource, res_span });
 }
 
-/// Feeds a verified title clear [`FullOverwriteProof`] into `list`'s intra-list
-/// discard tracker (`list.rs::clear_rtv_on` / `clear_dsv_on`).
+/// Feeds a verified title clear [`FullOverwriteProof`] into `list`'s cross-list
+/// discard event stream (`list.rs::clear_rtv_on` / `clear_dsv_on`).
 #[inline]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn record_full_overwrite_clear_on(
@@ -3358,10 +3577,10 @@ pub(crate) fn record_full_overwrite_clear_on(
     full_channels_or_planes: bool,
     no_partial_load: bool,
 ) -> usize {
-    count(C_RG_OVERWRITE_CANDIDATES, 1);
-    if !list.has_pending_discards() {
+    if !super::discard_zero::dag_overwrite_elide_enabled() {
         return 0;
     }
+    count(C_RG_OVERWRITE_CANDIDATES, 1);
     let Some(proof) = FullOverwriteProof::from_clear_rects_checked(
         resource,
         dxgi_fmt,
@@ -3376,12 +3595,8 @@ pub(crate) fn record_full_overwrite_clear_on(
         return 0;
     };
     let clear_span = super::discard_zero::pooled_span_from_raw(resource as *mut core::ffi::c_void);
-    let applied = list.with_pending_discards(|pending| apply_proof_in(pending, proof, clear_span));
-    if applied > 0 {
-        count(C_RG_OVERWRITE_HITS, applied as u64);
-        count(C_RG_ALIAS_CLEARS_ELIDED, applied as u64);
-    }
-    applied
+    list.push_discard_event(DiscardEvent::FullOverwriteClear { proof, clear_span });
+    1
 }
 
 /// Parameters describing a fullscreen opaque draw candidate for
@@ -3456,8 +3671,26 @@ pub(crate) fn record_full_overwrite_draw_on(
     is_fullscreen: bool,
     no_partial_load: bool,
 ) -> usize {
+    if !super::discard_zero::dag_overwrite_elide_enabled() {
+        return 0;
+    }
     count(C_RG_OVERWRITE_CANDIDATES, 1);
-    if !list.has_pending_discards() {
+    if FullOverwriteProof::from_rt_overwrite_candidate(
+        resource,
+        dxgi_fmt,
+        sub,
+        extent,
+        samples,
+        full_viewport_scissor,
+        blend_enabled,
+        color_write_mask,
+        no_depth_stencil_reject,
+        no_shader_discard,
+        is_fullscreen,
+        no_partial_load,
+    )
+    .is_none()
+    {
         return 0;
     }
     let args = FullOverwriteDrawArgs {
@@ -3475,7 +3708,8 @@ pub(crate) fn record_full_overwrite_draw_on(
         no_partial_load,
     };
     let clear_span = super::discard_zero::pooled_span_from_raw(resource as *mut core::ffi::c_void);
-    list.with_pending_discards(|pending| apply_full_overwrite_draw_in(pending, args, clear_span))
+    list.push_discard_event(DiscardEvent::FullOverwriteDraw { args, clear_span });
+    1
 }
 
 /// Reusable pass-level RenderGraph DAG (`V5-D3`) tracking exact
@@ -3884,12 +4118,21 @@ pub(crate) struct PodStreamTextureAccess {
 pub(crate) struct PodStreamPassSpec {
     pub(crate) has_draw: bool,
     pub(crate) has_dispatch: bool,
+    pub(crate) dispatch_count: u32,
     pub(crate) has_copy: bool,
     pub(crate) has_discard: bool,
     pub(crate) has_global_barrier: bool,
     pub(crate) is_compute_only: bool,
     pub(crate) textures: Vec<PodStreamTextureAccess>,
     pub(crate) buffers: Vec<RunBufferAccessSnap>,
+}
+
+/// Total compute dispatches contained within `w` across `specs`.
+#[inline]
+pub(crate) fn pod_async_window_dispatches(specs: &[PodStreamPassSpec], w: AsyncWindow) -> u32 {
+    specs
+        .get(w.first_pass..=w.last_pass)
+        .map_or(0, |slice| slice.iter().map(|s| s.dispatch_count).sum())
 }
 
 /// Builds a [`RenderGraphDag`] directly over captured POD stream segments (`V7-E2`),
@@ -4255,6 +4498,13 @@ pub(crate) struct AsyncSubmitDecision {
 #[inline]
 pub(crate) fn record_async_saved_wait() {
     count(C_RG_ASYNC_SAVED_WAITS, 1);
+}
+
+/// Records compute-typed physical command lists genuinely dispatched onto
+/// `queues::COMPUTE` by `pod_replay` async-compute splitting (`FN2-GFX.2`).
+#[inline]
+pub(crate) fn record_async_routed(lists: u64) {
+    count(C_RG_ASYNC_ROUTED, lists);
 }
 
 #[cold]
@@ -7435,6 +7685,51 @@ mod tests {
     }
 
     #[test]
+    fn pod_async_multi_dispatch_single_stream_and_record_routed() {
+        let s_gfx = Some((1, 0x0, 0x1000));
+        let s_cmp = Some((2, 0x2000, 0x3000));
+        let span_of = |raw: *mut core::ffi::c_void| match raw as usize {
+            0x100 => s_gfx,
+            0x200 => s_cmp,
+            _ => None,
+        };
+        let specs = [
+            PodStreamPassSpec {
+                has_draw: true,
+                textures: vec![PodStreamTextureAccess {
+                    raw: 0x100 as *mut _,
+                    sub: WHOLE,
+                    readonly: false,
+                    discard: false,
+                }],
+                ..Default::default()
+            },
+            PodStreamPassSpec {
+                has_dispatch: true,
+                dispatch_count: 2,
+                is_compute_only: true,
+                buffers: vec![RunBufferAccessSnap {
+                    raw: 0x200 as *mut _,
+                    offset: 0,
+                    size: 256,
+                    readonly: false,
+                }],
+                ..Default::default()
+            },
+        ];
+        // Isolated single-pass compute stream blocked at min_run=2, allowed at min_run=1
+        // when `pod_async_window_dispatches >= 2` (amortizes fork/join fence).
+        assert!(plan_pod_async_compute_split(&specs, &span_of, 2).windows.is_empty());
+        let plan = plan_pod_async_compute_split(&specs, &span_of, 1);
+        assert_eq!(plan.windows.len(), 1);
+        assert_eq!(pod_async_window_dispatches(&specs, plan.windows[0]), 2);
+
+        let before = C[C_RG_ASYNC_ROUTED].load(Relaxed);
+        record_async_routed(1);
+        assert_eq!(C[C_RG_ASYNC_ROUTED].load(Relaxed), before + 1);
+    }
+
+    #[test]
     fn build_dag_from_pod_streams_extracts_only_conflict_free_compute_windows() {
         let s_gfx = Some((1, 0x0, 0x1000));
         let s_cmp0 = Some((2, 0x2000, 0x3000));
@@ -7750,5 +8045,128 @@ mod tests {
         assert_eq!(apply_full_overwrite_draw_in(&mut tracker.pending, valid, span), 1);
         assert!(C[C_RG_ALIAS_CLEARS_ELIDED].load(Relaxed) >= before_elided + 1);
         assert!(C[C_RG_OVERWRITE_DRAWS].load(Relaxed) >= before_draws + 1);
+    }
+
+    #[test]
+    fn cross_list_discard_events_preserve_rt_across_compute_and_taint_uav_and_escaping() {
+        use super::super::discard_zero::{
+            Class, DAG_PROOF_CONFIRM_COUNT, committed_span, is_dag_proven_overwrite, is_dag_tainted,
+        };
+
+        let cls_a = Class {
+            format: 28,
+            extent: (1281, 721, 1),
+            mips: 1,
+            layers: 1,
+            layout_after: LAYOUT_RENDER_TARGET,
+        };
+        let cls_b = Class {
+            format: 10,
+            extent: (1283, 723, 1),
+            mips: 1,
+            layers: 1,
+            layout_after: LAYOUT_RENDER_TARGET,
+        };
+        let cls_uav = Class {
+            format: 28,
+            extent: (1285, 725, 1),
+            mips: 1,
+            layers: 1,
+            layout_after: super::super::LAYOUT_UNORDERED_ACCESS,
+        };
+        let cls_escape = Class {
+            format: 28,
+            extent: (1287, 727, 1),
+            mips: 1,
+            layers: 1,
+            layout_after: LAYOUT_RENDER_TARGET,
+        };
+
+        let span_a = committed_span(0xA001, 1, 1, WHOLE);
+        let span_b = committed_span(0xB002, 1, 1, WHOLE);
+        let span_u = committed_span(0xC003, 1, 1, WHOLE);
+        let span_e = committed_span(0xD004, 1, 1, WHOLE);
+
+        let mut pending = Vec::new();
+        for _ in 0..DAG_PROOF_CONFIRM_COUNT {
+            // List 1 acquires RT_A, RT_B, and UAV_C; an intervening compute dispatch runs.
+            apply_discard_event_in(
+                &mut pending,
+                DiscardEvent::Acquire(PendingDiscard {
+                    dep: ResourceDep::texture(0xA001, WHOLE, span_a),
+                    class: cls_a,
+                    samples: 1,
+                    clear_color_is_zero: true,
+                    full_plane_coverage: true,
+                    layout_after: LAYOUT_RENDER_TARGET,
+                }),
+            );
+            apply_discard_event_in(
+                &mut pending,
+                DiscardEvent::Acquire(PendingDiscard {
+                    dep: ResourceDep::texture(0xB002, WHOLE, span_b),
+                    class: cls_b,
+                    samples: 1,
+                    clear_color_is_zero: true,
+                    full_plane_coverage: true,
+                    layout_after: LAYOUT_RENDER_TARGET,
+                }),
+            );
+            apply_discard_event_in(
+                &mut pending,
+                DiscardEvent::Acquire(PendingDiscard {
+                    dep: ResourceDep::texture(0xC003, WHOLE, span_u),
+                    class: cls_uav,
+                    samples: 1,
+                    clear_color_is_zero: true,
+                    full_plane_coverage: true,
+                    layout_after: super::super::LAYOUT_UNORDERED_ACCESS,
+                }),
+            );
+            // Compute work taints UAV_C fail-closed without tainting RT_A or RT_B.
+            apply_discard_event_in(&mut pending, DiscardEvent::TaintNonRt);
+            // List 2 clears RT_A, draws into RT_A (taints only RT_A), then clears RT_B.
+            let proof_a = FullOverwriteProof::from_clear_rects_checked(
+                0xA001, 28, WHOLE, (1281, 721), 1, 0, true, true, true,
+            )
+            .unwrap();
+            apply_discard_event_in(
+                &mut pending,
+                DiscardEvent::FullOverwriteClear { proof: proof_a, clear_span: span_a },
+            );
+            apply_discard_event_in(
+                &mut pending,
+                DiscardEvent::TaintResource { resource: 0xA001, res_span: span_a },
+            );
+            let proof_b = FullOverwriteProof::from_clear_rects_checked(
+                0xB002, 10, WHOLE, (1283, 723), 1, 0, true, true, true,
+            )
+            .unwrap();
+            apply_discard_event_in(
+                &mut pending,
+                DiscardEvent::FullOverwriteClear { proof: proof_b, clear_span: span_b },
+            );
+            assert!(pending.is_empty());
+        }
+        assert!(is_dag_proven_overwrite(&cls_a));
+        assert!(is_dag_proven_overwrite(&cls_b));
+        assert!(is_dag_tainted(&cls_uav));
+
+        // Escaping RT_E at end of frame is permanently tainted fail-closed.
+        apply_discard_event_in(
+            &mut pending,
+            DiscardEvent::Acquire(PendingDiscard {
+                dep: ResourceDep::texture(0xD004, WHOLE, span_e),
+                class: cls_escape,
+                samples: 1,
+                clear_color_is_zero: true,
+                full_plane_coverage: true,
+                layout_after: LAYOUT_RENDER_TARGET,
+            }),
+        );
+        apply_discard_event_in(&mut pending, DiscardEvent::TaintAll);
+        assert!(pending.is_empty());
+        assert!(is_dag_tainted(&cls_escape));
+        assert!(!is_dag_proven_overwrite(&cls_escape));
     }
 }

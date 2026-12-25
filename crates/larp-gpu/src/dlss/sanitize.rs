@@ -488,6 +488,7 @@ pub(super) fn record(
         };
         device.CreateUnorderedAccessView(Some(&out), None::<&ID3D12Resource>, Some(&uav), at(1));
 
+        list.materialize_pod_prefix(crate::host::frame_compiler::PodFallbackReason::Other);
         let raw_list = &list.list;
         let ua = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         crate::barriers::record_state_transitions7(&list.list7, &[(&out, REST, ua)]);
