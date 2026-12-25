@@ -125,7 +125,9 @@ pub(crate) fn explicit_rings_enabled() -> bool {
 }
 
 /// Default slot count per explicit fence-tagged `D3D12_HEAP_TYPE_READBACK` ring.
-pub(crate) const RING_SLOTS: usize = 4;
+/// Sized to `8` (up from `4`) to absorb multi-frame GPU latency tails without
+/// overflowing (`ring_overflows=38` on 3 GB GTX 970M).
+pub(crate) const RING_SLOTS: usize = 8;
 /// Maximum byte span eligible for dynamic `ReadbackRing` promotion of a
 /// dedicated non-window `Shadow` (covers exposure/luminance/query/water/VFX
 /// feedback buffers while keeping huge shared GPU heaps out of blind landings).
