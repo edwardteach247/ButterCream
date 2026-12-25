@@ -175,10 +175,12 @@ extern "system" fn hook_counts(a0: usize, a1: usize, a2: usize, a3: usize) {
 }
 
 /// Detour for `+0x267_8250` (`FRAME_DONE`): drains oldest snapshot + `LASTING`
-/// to the contiguous DEFAULT tiles, then unconditionally runs RAGE's original
-/// `+0x267_8250` so RAGE signals its own GPU completion fence/event.
+/// to the contiguous DEFAULT tiles, guards the immediately following `orig()`
+/// call on this thread so redundant `Event::WriteBack` calls skip re-copying,
+/// and unconditionally runs RAGE's original `+0x267_8250` so RAGE signals its
+/// own GPU completion fence/event.
 extern "system" fn hook_frame_done(a0: usize, a1: usize, a2: usize, a3: usize) -> u64 {
-    let _ = heapfeed::turns_on_frame_done();
+    let _guard = heapfeed::turns_on_frame_done_guard();
     let orig: extern "system" fn(usize, usize, usize, usize) -> u64 =
         unsafe { std::mem::transmute(ORIG_FRAME_DONE.load(Ordering::Acquire)) };
     orig(a0, a1, a2, a3)

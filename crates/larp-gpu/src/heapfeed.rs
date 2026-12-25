@@ -535,22 +535,157 @@ pub fn record_on256_sites_patched(count: u64) {
     );
 }
 
+thread_local! {
+    /// Last upper-split `[from, to)` handled by `written()` on this thread so
+    /// the immediate `record_draw92_copy()` call in `drawpacket_built` avoids
+    /// double-copying the exact same 92-byte draw record.
+    static LAST_CONTIG_CLWB_SPAN: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+    /// Spans just copied by `Turns::job_with_spans()` on this thread while
+    /// `hook_frame_done()` runs RAGE's original `+0x267_8250`, allowing
+    /// `written(..., Event::WriteBack)` to skip redundant re-copies.
+    static FRAME_DONE_COPIED: std::cell::Cell<Option<turns::CopiedSpans>> = const { std::cell::Cell::new(None) };
+}
+
+/// Restores the previous thread-local `FRAME_DONE_COPIED` spans when
+/// `hook_frame_done()` finishes calling RAGE's original `+0x267_8250`.
+#[must_use]
+pub struct FrameDoneGuard(Option<turns::CopiedSpans>);
+
+impl Drop for FrameDoneGuard {
+    #[inline]
+    fn drop(&mut self) {
+        FRAME_DONE_COPIED.set(self.0);
+    }
+}
+
+/// Subtracts up to 4 covered `(start, end)` spans from `[from, to)`, writing
+/// uncovered remaining intervals into `out` and returning the count (`<= 5`).
+#[inline]
+fn subtract_covered_spans(
+    from: usize,
+    to: usize,
+    covered: &[(usize, usize)],
+    out: &mut [(usize, usize); 5],
+) -> usize {
+    if from >= to {
+        return 0;
+    }
+    out[0] = (from, to);
+    let mut count = 1usize;
+    let mut tmp = [(0usize, 0usize); 5];
+    for &(sa, sb) in covered {
+        if sa >= sb {
+            continue;
+        }
+        let mut next = 0usize;
+        for &(a, b) in &out[..count] {
+            if sb <= a || sa >= b {
+                tmp[next] = (a, b);
+                next += 1;
+            } else {
+                if a < sa {
+                    tmp[next] = (a, sa);
+                    next += 1;
+                }
+                if sb < b {
+                    tmp[next] = (sb, b);
+                    next += 1;
+                }
+            }
+        }
+        out[..next].copy_from_slice(&tmp[..next]);
+        count = next;
+        if count == 0 {
+            break;
+        }
+    }
+    count
+}
+
+#[inline]
+fn take_draw92_deduped(at: usize, end: usize, rebar_end: usize) -> bool {
+    let (last_from, last_to) = LAST_CONTIG_CLWB_SPAN.replace((0, 0));
+    let upper_from = at.max(rebar_end);
+    upper_from >= last_from && end <= last_to && last_from < last_to
+}
+
+/// Routes an upper-split `[from, to)` announcement through either Turns-owned
+/// skip (`Event::Flip` on an un-taken FH1–FH3 snapshot), `FRAME_DONE_COPIED`
+/// subtraction (`Event::WriteBack` inside `hook_frame_done()` `orig()`), or
+/// `copy_span(a, b - a)`.
+#[inline]
+fn route_contiguous_upper(
+    from: usize,
+    to: usize,
+    event: Event,
+    turns: Option<&turns::Turns>,
+    mut copy_span: impl FnMut(usize, usize) -> bool,
+) {
+    if from >= to {
+        return;
+    }
+    if event == Event::Flip
+        && let Some(t) = turns
+    {
+        // SAFETY: caller provides a `Turns` wired to live title globals.
+        if unsafe { t.claim_flip_range(from, to) } {
+            space::record_flip_skipped_for_turns((to - from) as u64);
+            return;
+        }
+    }
+    if event == Event::WriteBack
+        && let Some(spans) = FRAME_DONE_COPIED.get()
+    {
+        let mut remain = [(0usize, 0usize); 5];
+        let count = subtract_covered_spans(from, to, &spans, &mut remain);
+        let kept: usize = remain[..count].iter().map(|&(a, b)| b - a).sum();
+        let skipped = (to - from).saturating_sub(kept);
+        if skipped != 0 {
+            space::record_wb_skipped_for_turns(skipped as u64);
+        }
+        for &(a, b) in &remain[..count] {
+            if copy_span(a, b - a) {
+                space::record_clwb_event(true, (b - a) as u64);
+            }
+        }
+        LAST_CONTIG_CLWB_SPAN.set((from, to));
+        return;
+    }
+    if copy_span(from, to - from) {
+        space::record_clwb_event(event == Event::WriteBack, (to - from) as u64);
+        LAST_CONTIG_CLWB_SPAN.set((from, to));
+    }
+}
+
 /// Explicit unbatched `92 B` draw-record copy (`+0x35A_3B80` `drawpacket_built`).
 /// Increments `contiguous_draw92_copies` and copies into `DEFAULT` VRAM tiles
-/// when the record lies in the upper cached-RAM split.
+/// when the record lies in the upper cached-RAM split and wasn't just copied by
+/// the preceding `heapfeed::written()` call on this thread.
 pub fn record_draw92_copy(at: usize, bytes: usize) {
     if at == 0 || bytes == 0 {
         return;
     }
     space::CONTIGUOUS_DRAW92_COPIES.fetch_add(1, Ordering::Relaxed);
-    if CONTIGUOUS_ACTIVE.load(Ordering::Acquire)
-        && let Some(win) = CONTIGUOUS_WINDOW.get()
-    {
+    if !CONTIGUOUS_ACTIVE.load(Ordering::Acquire) {
+        return;
+    }
+    let rebar_end = CONTIGUOUS_REBAR_END.load(Ordering::Relaxed);
+    let end = at.saturating_add(bytes);
+    if end <= rebar_end {
+        LAST_CONTIG_CLWB_SPAN.set((0, 0));
+        return;
+    }
+    if take_draw92_deduped(at, end, rebar_end) {
+        space::record_draw92_deduped();
+        return;
+    }
+    if let Some(win) = CONTIGUOUS_WINDOW.get() {
         let _ = win.clwb_copy(at, bytes);
     }
 }
 
-/// Advances the 6-frame granule tracker (`121-cointosser` `space.rs:1044` double-leave guard).
+/// Advances the 6-frame granule tracker (`121-cointosser` `space.rs:1044` double-leave guard)
+/// and emits the periodic 10s `fn2_mem3_contig_stats` Stage-0 breakdown.
 pub fn contiguous_advance_frame() {
     if !CONTIGUOUS_ACTIVE.load(Ordering::Acquire) {
         return;
@@ -558,6 +693,10 @@ pub fn contiguous_advance_frame() {
     let now = CONTIGUOUS_FRAME_COUNTER.fetch_add(1, Ordering::Relaxed) + 1;
     if let Some(win) = CONTIGUOUS_WINDOW.get() {
         win.advance_frame(now);
+        let turns_snaps = CONTIGUOUS_TURNS
+            .get()
+            .map_or(0, |t| t.snapshots.load(Ordering::Relaxed));
+        space::maybe_log_contig_stage0(win, turns_snaps);
     }
 }
 
@@ -586,8 +725,22 @@ impl turns::CardSink for ContiguousCardSink<'_> {
         let _ = self.0.whole_copy(at, bytes);
     }
 
+    fn copy_whole_fh(&self, at: usize, bytes: usize) {
+        let copied = self.0.whole_copy(at, bytes);
+        if copied != 0 {
+            space::record_whole_fh_bytes(copied as u64);
+        }
+    }
+
+    fn copy_whole_lasting(&self, at: usize, bytes: usize) {
+        let copied = self.0.whole_copy(at, bytes);
+        if copied != 0 {
+            space::record_whole_lasting_bytes(copied as u64);
+        }
+    }
+
     fn count_completed(&self, _count: u64) {
-        // Count advancement already ordered strictly inside `Turns::drain_next`.
+        // Count advancement already ordered strictly inside `Turns::drain_specific`.
     }
 }
 
@@ -603,17 +756,24 @@ pub fn turns_on_count() -> u64 {
     unsafe { t.counts_observed() }
 }
 
-/// Called in `+0x267_8250` (`FRAME_DONE`) to drain the oldest snapshot plus `LASTING`.
-pub fn turns_on_frame_done() -> bool {
+/// Called in `+0x267_8250` (`FRAME_DONE`) to drain the oldest snapshot plus `LASTING`
+/// and guard the immediately following `orig()` call so redundant `Event::WriteBack`
+/// announcements on the exact same thread are skipped without double-copying.
+pub fn turns_on_frame_done_guard() -> FrameDoneGuard {
+    let prev = FRAME_DONE_COPIED.get();
     if !CONTIGUOUS_ACTIVE.load(Ordering::Acquire) {
-        return false;
+        return FrameDoneGuard(prev);
     }
     let (Some(t), Some(win)) = (CONTIGUOUS_TURNS.get(), CONTIGUOUS_WINDOW.get()) else {
-        return false;
+        return FrameDoneGuard(prev);
     };
     let sink = ContiguousCardSink(win);
     // SAFETY: `turns_init` received verified retail `1.0.2.1` RVAs for the mapped image.
-    unsafe { t.job(&sink) }
+    let copied = unsafe { t.job_with_spans(&sink) };
+    if copied.is_some() {
+        FRAME_DONE_COPIED.set(copied);
+    }
+    FrameDoneGuard(prev)
 }
 
 /// Called right before `+0x267_84B0` (`frameheap_flip`) rotates bases.
@@ -4101,6 +4261,14 @@ fn written_stripe_or_fallback(
     written_fallback(address, end, len, start, stop, direct, event);
 }
 
+#[inline(never)]
+fn contiguous_write_upper(from: usize, to: usize, event: Event) {
+    let Some(win) = CONTIGUOUS_WINDOW.get() else {
+        return;
+    };
+    route_contiguous_upper(from, to, event, CONTIGUOUS_TURNS.get(), |a, n| win.clwb_copy(a, n));
+}
+
 pub fn written(address: usize, len: usize, event: Event) {
     if len == 0 || !on() {
         return;
@@ -4127,19 +4295,17 @@ pub fn written(address: usize, len: usize, event: Event) {
     if CONTIGUOUS_ACTIVE.load(Ordering::Acquire) {
         let rebar_end = CONTIGUOUS_REBAR_END.load(Ordering::Acquire);
         if from >= rebar_end {
-            // Route ALL announcements (`WriteBack`, `Flip`, `Transient*`,
-            // `Material`, `RecordPool`, `InstanceLists`, `Layer`) in the upper
-            // cached split to `clwb_copy` (lock-free zero-fence `stream_copy_wc`
-            // into `cached_cpu_ptr`) so shadow/transient/material writes are never dropped.
-            if let Some(win) = CONTIGUOUS_WINDOW.get() {
-                let _ = win.clwb_copy(from, to - from);
-            }
+            // Skip `Event::Flip` only when `Turns` still owns and grows an
+            // un-taken FH1–FH3 snapshot covering `[from, to)`, and skip
+            // `Event::WriteBack` slices already copied by `Turns::job_with_spans()`
+            // inside `hook_frame_done()` on this thread. All other announcements
+            // (`Transient*`, `Material`, `RecordPool`, `InstanceLists`, `Layer`,
+            // and uncovered `WriteBack` / `Flip` tails) route through `clwb_copy`.
+            contiguous_write_upper(from, to, event);
             return;
         }
         if to > rebar_end {
-            if let Some(win) = CONTIGUOUS_WINDOW.get() {
-                let _ = win.clwb_copy(rebar_end, to - rebar_end);
-            }
+            contiguous_write_upper(rebar_end, to, event);
             // Clamp the lower prefix strictly to `[from, rebar_end)` and let the
             // normal ReBAR / frame-ahead / copy-fence path handle it safely.
             to = rebar_end;
@@ -5942,6 +6108,113 @@ mod tests {
         assert!(!parse_lockless_direct(Some("FALSE")));
         assert!(!parse_lockless_direct(Some(" off ")));
         assert!(!parse_lockless_direct(Some("No")));
+    }
+
+    #[test]
+    fn route_contiguous_upper_skips_turns_owned_flip_and_keeps_non_fh_coherent() {
+        let mut mem = vec![0u64; 0x100 / 8];
+        let base = mem.as_mut_ptr() as usize;
+        const COUNT_RVA: usize = 0x00;
+        const CUR_RVA: usize = 0x10;
+        const AT_RVA: usize = 0x40;
+        const LASTING_RVA: usize = 0x80;
+        const FH1: usize = 0x2000_0000;
+        const FH2: usize = 0x2010_0000;
+        const FH3: usize = 0x2020_0000;
+        const LASTING: (usize, usize) = (0x2040_0000, 0x2000);
+        mem[LASTING_RVA / 8] = LASTING.0 as u64;
+        mem[LASTING_RVA / 8 + 1] = LASTING.1 as u64;
+        mem[(AT_RVA / 8) + 1] = FH1 as u64;
+        mem[(AT_RVA / 8) + 2] = FH2 as u64;
+        mem[(AT_RVA / 8) + 3] = FH3 as u64;
+        mem[(CUR_RVA / 8) + 1] = 0x1000;
+        mem[(CUR_RVA / 8) + 2] = 0x800;
+        mem[(CUR_RVA / 8) + 3] = 0x400;
+
+        let t = turns::Turns::new(turns::TurnsLayout {
+            base,
+            count_rva: COUNT_RVA,
+            frame_heaps_cur_rva: CUR_RVA,
+            frame_heaps_at_rva: AT_RVA,
+            lasting_rva: LASTING_RVA,
+        });
+        // SAFETY: `mem` outlives `t`.
+        unsafe {
+            assert_eq!(t.counts(), 1);
+        }
+        mem[(CUR_RVA / 8) + 1] = 0x2000;
+
+        let mut copied: Vec<(Event, usize, usize)> = Vec::new();
+        let record = |copied: &mut Vec<(Event, usize, usize)>, from: usize, to: usize, ev: Event| {
+            route_contiguous_upper(from, to, ev, Some(&t), |a, n| {
+                copied.push((ev, a, n));
+                true
+            });
+        };
+
+        // 1. Turns-owned FH1 Event::Flip is skipped (and grows snapshot cursor to 0x2000).
+        record(&mut copied, FH1 + 0x1000, FH1 + 0x2000, Event::Flip);
+        assert!(copied.is_empty(), "Turns-owned FH1 Flip must skip clwb_copy");
+
+        // 2. Non-FH events inside upper split (Material, Transient*, RecordPool,
+        //    InstanceLists, Layer, WriteBack outside FRAME_DONE) MUST still copy.
+        for ev in [
+            Event::Material,
+            Event::TransientRelease,
+            Event::TransientKick,
+            Event::TransientRetired,
+            Event::RecordPool,
+            Event::InstanceLists,
+            Event::Layer,
+            Event::WriteBack,
+        ] {
+            let addr = 0x2060_0000;
+            record(&mut copied, addr, addr + 256, ev);
+        }
+        assert_eq!(copied.len(), 8);
+        copied.clear();
+
+        // 3. Even Event::Flip outside FH1-FH3 MUST still copy.
+        record(&mut copied, 0x2060_0000, 0x2060_0200, Event::Flip);
+        assert_eq!(copied, vec![(Event::Flip, 0x2060_0000, 0x200)]);
+        copied.clear();
+
+        // 4. Inside FrameDoneGuard (`FRAME_DONE_COPIED`), covered WriteBack skips
+        //    re-copy while uncovered tail and disjoint Material still copy.
+        {
+            let _g = FrameDoneGuard(FRAME_DONE_COPIED.get());
+            FRAME_DONE_COPIED.set(Some([
+                (FH1, FH1 + 0x2000),
+                (FH2, FH2 + 0x800),
+                (FH3, FH3 + 0x400),
+                (LASTING.0, LASTING.0 + LASTING.1),
+            ]));
+            record(&mut copied, FH1, FH1 + 0x2000, Event::WriteBack);
+            assert!(copied.is_empty(), "covered WriteBack inside FRAME_DONE orig must skip");
+            record(&mut copied, FH1 + 0x1800, FH1 + 0x2400, Event::WriteBack);
+            assert_eq!(copied, vec![(Event::WriteBack, FH1 + 0x2000, 0x400)]);
+            copied.clear();
+            record(&mut copied, 0x2060_0000, 0x2060_0100, Event::Material);
+            assert_eq!(copied, vec![(Event::Material, 0x2060_0000, 0x100)]);
+        }
+
+        // 5. After guard drop, WriteBack copies again and draw92 dedup clears after 1 hit.
+        copied.clear();
+        record(&mut copied, FH1, FH1 + 0x100, Event::WriteBack);
+        assert_eq!(copied, vec![(Event::WriteBack, FH1, 0x100)]);
+        assert!(take_draw92_deduped(FH1, FH1 + 0x100, 0x1F00_0000));
+        assert!(!take_draw92_deduped(FH1, FH1 + 0x100, 0x1F00_0000));
+
+        // 6. Straddling draw92 dedup matches upper half `[rebar_end, end)`.
+        LAST_CONTIG_CLWB_SPAN.set((1000, 1052));
+        assert!(take_draw92_deduped(960, 1052, 1000));
+
+        // 7. `subtract_covered_spans` preserves all 5 uncovered gaps across 4 spans.
+        let mut out = [(0usize, 0usize); 5];
+        let covered = [(100, 200), (300, 400), (500, 600), (700, 800)];
+        assert_eq!(subtract_covered_spans(120, 180, &covered, &mut out), 0);
+        let n = subtract_covered_spans(50, 850, &covered, &mut out);
+        assert_eq!(&out[..n], &[(50, 100), (200, 300), (400, 500), (600, 700), (800, 850)]);
     }
 
     #[test]
