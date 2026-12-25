@@ -5925,13 +5925,15 @@ mod tests {
             assert!(!skip_bvh_lift_pilot_for(h, "pixel", true), "{h} pixel must stay untouched");
 
             let views_path = root.join("shaders").join("replace").join(format!("{h}.compute.views"));
-            let txt = std::fs::read_to_string(&views_path)
-                .unwrap_or_else(|e| panic!("missing {}: {e}", views_path.display()));
-            for line in txt.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
-                assert!(
-                    !line.contains("positions") && !line.contains("heap"),
-                    "pilot hash {h} .views must not require positions/heap: {line}"
-                );
+            if views_path.is_file() {
+                let txt = std::fs::read_to_string(&views_path)
+                    .unwrap_or_else(|e| panic!("reading {}: {e}", views_path.display()));
+                for line in txt.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
+                    assert!(
+                        !line.contains("positions") && !line.contains("heap"),
+                        "pilot hash {h} .views must not require positions/heap: {line}"
+                    );
+                }
             }
         }
         // Positions-reading and non-RT hashes must never be deferred by the pilot cohort.

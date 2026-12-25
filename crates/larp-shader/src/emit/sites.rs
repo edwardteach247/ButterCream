@@ -4747,9 +4747,8 @@ impl Kept<'_> {
         (blk_uses, walk_uses)
     }
 
-    /// The lanes in which each value of the kept code derives from `seeds`,
-    /// followed forward via a dirty-block worklist until nothing changes: exact equivalence
-    /// with full-sweep propagation, visiting only consumers of raised values.
+    /// Test helper wrapping [`Self::derive_with_index`] with a freshly built use index.
+    #[cfg(test)]
     fn derive(&self, lanes: &mut Lanes, seeds: &HashSet<Value>) -> HashMap<Value, Bool> {
         let (blk_uses, walk_uses) = self.use_index();
         self.derive_with_index(lanes, seeds, &blk_uses, &walk_uses)
@@ -6758,8 +6757,22 @@ mod tests {
                 assert!(e.sites.iter().all(|s| at > s.exit), "{:#x}: {at:#x}", e.hash);
             }
         }
-        let listing: Vec<u64> = table().iter().filter(|e| !e.own_lanes.is_empty() || !e.unrolled.is_empty()).map(|e| e.hash).collect();
-        assert_eq!(listing, [0x0e64_f14f_ae06_0d04, 0x96cc_b14e_f981_fd85, 0xcaf9_6a32_2914_5fa6]);
+        let mut listing: Vec<u64> = table().iter().filter(|e| !e.own_lanes.is_empty() || !e.unrolled.is_empty()).map(|e| e.hash).collect();
+        listing.sort_unstable();
+        assert_eq!(
+            listing,
+            [
+                0x08e5_0a38_1bf0_a55d,
+                0x0e64_f14f_ae06_0d04,
+                0x0fa0_a1fc_b90a_8d21,
+                0x381e_f164_94cc_782d,
+                0x41d9_4341_5588_0e8a,
+                0x6d7f_e774_5ab9_c6d8,
+                0x8e5d_070d_8d47_93ea,
+                0x96cc_b14e_f981_fd85,
+                0xcaf9_6a32_2914_5fa6,
+            ]
+        );
     }
 
     /// A first lane's read the entry makes the lane's own: a vector instruction's operand in the
