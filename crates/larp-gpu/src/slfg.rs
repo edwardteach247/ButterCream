@@ -1656,6 +1656,10 @@ pub(crate) fn before_present(
     }
 }
 
+fn should_query_retain_vram(changed: bool, on: bool, retained: bool) -> bool {
+    changed || (!on && retained)
+}
+
 fn switch(
     functions: &Functions,
     state: &mut State,
@@ -1712,15 +1716,18 @@ fn switch(
     };
     let max_gen = crate::dlssfg::cap_generated(crate::dlssfg::Generator::Dlss, max_gen);
     let generated = if on { crate::mfg_unlock::allowed(wanted.min(max_gen)) } else { 0 };
+    let changed = on != state.on
+        || generated != state.generated
+        || format_u32 != state.last_format
+        || size != state.last_size;
+    // Skip per-present DXGI QueryVideoMemoryInfo (2 WDDM kernel queries) on steady-state frames.
+    if !should_query_retain_vram(changed, on, state.retained) {
+        return;
+    }
     let base_retain = retain_when_off_flags() != 0;
     let retain = base_retain && state.focus.retain(on);
     let release_now = !on && !retain && state.retained;
-    if on == state.on
-        && generated == state.generated
-        && format_u32 == state.last_format
-        && size == state.last_size
-        && !release_now
-    {
+    if !changed && !release_now {
         return;
     }
     let mut options = abi::DlssgOptions::new(if on { abi::DLSSG_ON } else { abi::DLSSG_OFF });
@@ -2412,5 +2419,15 @@ mod slfg_stability_tests {
         // 2nd consecutive foreground present resumes FG.
         assert!(!gate.update(true));
         assert!(gate.retain(false));
+    }
+
+    #[test]
+    fn retain_vram_query_skips_steady_state_presents() {
+        assert!(!should_query_retain_vram(false, true, true));
+        assert!(!should_query_retain_vram(false, true, false));
+        assert!(!should_query_retain_vram(false, false, false));
+        assert!(should_query_retain_vram(false, false, true));
+        assert!(should_query_retain_vram(true, true, true));
+        assert!(should_query_retain_vram(true, false, false));
     }
 }
