@@ -69,7 +69,7 @@ void larp_rr_decode(uint3 id : SV_DispatchThreadID)
 {
     if (id.x >= width || id.y >= height)
         return;
-    albedo_out[id.xy] = float4(albedo_in[id.xy].rgb, 1.0);
+    albedo_out[id.xy] = float4(max(albedo_in[id.xy].rgb, 0.0), 1.0);
     float4 t = normals_in[id.xy];
     // Red holds smoothness.
     normal_roughness_out[id.xy] = float4(oct24(t), saturate(1.0 - t.x));
@@ -169,6 +169,8 @@ fn make() -> Option<Pass> {
 /// Every list that names them holds a share until it has run.
 pub(crate) struct Outputs {
     size: [u32; 2],
+    /// Format used for `albedo` and `specular` (`R11G11B10_FLOAT` when enabled & supported).
+    guide_format: DXGI_FORMAT,
     pub albedo: ID3D12Resource,
     pub normal_roughness: ID3D12Resource,
     pub specular: ID3D12Resource,
@@ -283,6 +285,46 @@ pub(crate) fn output(
     Ok(made)
 }
 
+fn parse_r11g11b10(value: Option<&str>) -> bool {
+    !matches!(
+        value.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "off" | "false" | "no")
+    )
+}
+
+/// Whether `LARP_RR_DECODE_R11G11B10` permits compact `R11G11B10_FLOAT` for linear
+/// `albedo` and `specular` outputs (default ON; `=0` restores `R16G16B16A16_FLOAT`).
+fn want_r11g11b10() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_r11g11b10(std::env::var("LARP_RR_DECODE_R11G11B10").ok().as_deref()))
+}
+
+fn r11g11b10_uav_supported(device: &ID3D12Device) -> bool {
+    let mut support = D3D12_FEATURE_DATA_FORMAT_SUPPORT {
+        Format: DXGI_FORMAT_R11G11B10_FLOAT,
+        ..Default::default()
+    };
+    // SAFETY: plain query into a struct of its own size on a live device.
+    let ok = unsafe {
+        device.CheckFeatureSupport(
+            D3D12_FEATURE_FORMAT_SUPPORT,
+            (&raw mut support).cast(),
+            std::mem::size_of_val(&support) as u32,
+        )
+    };
+    ok.is_ok()
+        && support.Support1.0 & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW.0 != 0
+        && support.Support2.0 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE.0 != 0
+}
+
+fn albedo_specular_format(enabled: bool, supported: bool) -> DXGI_FORMAT {
+    if enabled && supported {
+        DXGI_FORMAT_R11G11B10_FLOAT
+    } else {
+        DXGI_FORMAT_R16G16B16A16_FLOAT
+    }
+}
+
 /// Last decoded guide outputs matching `size`, if any (`crate::rrhold`).
 pub(crate) fn last(size: [u32; 2]) -> Option<Arc<Outputs>> {
     OUTPUTS
@@ -340,12 +382,30 @@ pub(crate) fn record(
         match slot.as_ref().filter(|o| o.size == size) {
             Some(o) => o.clone(),
             None => {
+                let guide_format = albedo_specular_format(want_r11g11b10(), r11g11b10_uav_supported(device));
                 let made = Arc::new(Outputs {
                     size,
-                    albedo: output(device, size, DXGI_FORMAT_R16G16B16A16_FLOAT)?,
+                    guide_format,
+                    albedo: output(device, size, guide_format)?,
                     normal_roughness: output(device, size, DXGI_FORMAT_R16G16B16A16_FLOAT)?,
-                    specular: output(device, size, DXGI_FORMAT_R16G16B16A16_FLOAT)?,
+                    specular: output(device, size, guide_format)?,
                 });
+                static SAID_FMT: AtomicBool = AtomicBool::new(false);
+                if !SAID_FMT.swap(true, Ordering::Relaxed) {
+                    let bpp = if guide_format == DXGI_FORMAT_R11G11B10_FLOAT { 4u64 } else { 8u64 };
+                    let pixels = u64::from(size[0]) * u64::from(size[1]);
+                    let bytes_kb = (pixels * bpp * 2) >> 10;
+                    let saved_kb = if bpp == 4 { (pixels * 4 * 2) >> 10 } else { 0 };
+                    tracing::info!(
+                        albedo_specular_format = if bpp == 4 { "R11G11B10_FLOAT" } else { "R16G16B16A16_FLOAT" },
+                        width = size[0],
+                        height = size[1],
+                        bytes_kb,
+                        saved_kb,
+                        rr_decode_r11g11b10 = bpp == 4,
+                        "DLSS Ray Reconstruction: guide decode albedo/specular targets allocated (LARP_RR_DECODE_R11G11B10=0 restores RGBA16F)"
+                    );
+                }
                 // The old ones go once the lists that named them have run.
                 *slot = Some(made.clone());
                 made
@@ -404,9 +464,14 @@ pub(crate) fn record(
                 };
                 device.CreateShaderResourceView(Some(*input), Some(&desc), at(i));
             }
+            let out_formats = [
+                outputs.guide_format,
+                DXGI_FORMAT_R16G16B16A16_FLOAT,
+                outputs.guide_format,
+            ];
             for (i, out) in outs.iter().enumerate() {
                 let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
-                    Format: DXGI_FORMAT_R16G16B16A16_FLOAT,
+                    Format: out_formats[i],
                     ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
                     Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
                         Texture2D: D3D12_TEX2D_UAV {
@@ -426,7 +491,7 @@ pub(crate) fn record(
         }
         let uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         let pre = outs.map(|o| (o, READ, uav));
-        crate::barriers::record_state_transitions(l, &pre);
+        crate::barriers::record_state_transitions7(&list.list7, &pre);
         l.SetDescriptorHeaps(&[Some(heap.heap.clone())]);
         l.SetComputeRootSignature(&pass.root);
         l.SetPipelineState(&pass.pso);
@@ -434,7 +499,7 @@ pub(crate) fn record(
         l.SetComputeRootDescriptorTable(1, heap.heap.GetGPUDescriptorHandleForHeapStart());
         l.Dispatch(size[0].div_ceil(GROUP), size[1].div_ceil(GROUP), 1);
         let post = outs.map(|o| (o, uav, READ));
-        crate::barriers::record_state_transitions(l, &post);
+        crate::barriers::record_state_transitions7(&list.list7, &post);
     }
     list.hold(Box::new(heap));
     list.hold(Box::new(outputs.clone()));
@@ -567,5 +632,12 @@ mod tests {
         d.SampleDesc.Count = 1;
         d.Format = DXGI_FORMAT_UNKNOWN;
         assert!(!valid_input_desc(&d, [640, 368]));
+        assert!(!s.contains("isfinite("));
+        assert!(s.contains("max(albedo_in[id.xy].rgb, 0.0)"));
+        assert!(parse_r11g11b10(None) && parse_r11g11b10(Some("")) && parse_r11g11b10(Some("1")) && parse_r11g11b10(Some("on")));
+        assert!(!parse_r11g11b10(Some("0")) && !parse_r11g11b10(Some("off")) && !parse_r11g11b10(Some("FALSE")));
+        assert_eq!(albedo_specular_format(true, true), DXGI_FORMAT_R11G11B10_FLOAT);
+        assert_eq!(albedo_specular_format(true, false), DXGI_FORMAT_R16G16B16A16_FLOAT);
+        assert_eq!(albedo_specular_format(false, true), DXGI_FORMAT_R16G16B16A16_FLOAT);
     }
 }
