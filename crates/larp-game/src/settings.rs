@@ -1773,6 +1773,10 @@ pub const SETTINGS_SCHEMA: &[SettingDef] = &[
     SettingDef { key: "nr_skin", env: "", store: SettingStore::NrIni, default: "0.25", domain: "0.25|0.50|-1.00", when: SettingApplyWhen::Restart, affects_shader_cache: false, f10_page: "Performance", consumer_id: "larp_gpu::nr::ini" },
     SettingDef { key: "nr_color", env: "", store: SettingStore::NrIni, default: "0.75", domain: "0.75|0.85|0.95|1.00|1.15", when: SettingApplyWhen::Restart, affects_shader_cache: false, f10_page: "Performance", consumer_id: "larp_gpu::nr::ini" },
     SettingDef { key: "nr_scale", env: "", store: SettingStore::NrIni, default: "0.65", domain: "0.65|0.75|0.85|1.00", when: SettingApplyWhen::Restart, affects_shader_cache: false, f10_page: "Performance", consumer_id: "larp_gpu::nr::ini" },
+    SettingDef { key: "dlss_nr", env: "LARP_DLSS_NR", store: SettingStore::MenuStyle, default: "0", domain: "0|1", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Performance", consumer_id: "larp_gpu::dlssnr::set_live_enabled" },
+    SettingDef { key: "dlss_nr_scale", env: "LARP_DLSS_NR_SCALE", store: SettingStore::MenuStyle, default: "67", domain: "50|67|75|100", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Performance", consumer_id: "larp_gpu::dlssnr::ask_scale_quarters" },
+    SettingDef { key: "dlss_nr_style", env: "LARP_DLSS_NR_STYLE", store: SettingStore::MenuStyle, default: "natural", domain: "standard|natural|cinematic", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Performance", consumer_id: "larp_gpu::dlssnr::ask_style" },
+    SettingDef { key: "dlss_nr_intensity", env: "LARP_DLSS_NR_INTENSITY", store: SettingStore::MenuStyle, default: "1.00", domain: "0.20|0.40|0.60|0.80|1.00", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Performance", consumer_id: "larp_gpu::dlssnr::ask_intensity" },
     SettingDef { key: "heat_haze", env: "LARP_HEAT_HAZE", store: SettingStore::SettingsIni, default: "1", domain: "1|0", when: SettingApplyWhen::Live, affects_shader_cache: false, f10_page: "Display", consumer_id: "larp_gpu::ask_heat_haze" },
     SettingDef { key: "legacy_bary_mode", env: "LARP_LEGACY_BARY", store: SettingStore::MenuStyle, default: "fast", domain: "fast|exact", when: SettingApplyWhen::Restart, affects_shader_cache: false, f10_page: "System", consumer_id: "larp_gpu::legacy" },
     SettingDef { key: "legacy_skip_shadow_mesh", env: "LARP_SKIP_SHADOW_MESH", store: SettingStore::MenuStyle, default: "off", domain: "off|far|mid", when: SettingApplyWhen::Restart, affects_shader_cache: false, f10_page: "System", consumer_id: "larp_gpu::legacy" },
@@ -1828,9 +1832,27 @@ pub fn map_menu_ini_value(key: &str, value: &str) -> Option<&'static str> {
             _ => None,
         },
         "ds_triggers" | "mfg_unlocker" | "perf_overlay" | "panel_advanced_info" | "stretch"
-        | "legacy_skip_grass" | "legacy_nan_scrub" | "phone_touch" => {
+        | "legacy_skip_grass" | "legacy_nan_scrub" | "phone_touch" | "dlss_nr" => {
             (value == "1").then_some("1")
         }
+        "dlss_nr_scale" => match value {
+            "50" | "2" => Some("50"),
+            "75" | "3" => Some("75"),
+            "100" | "4" => Some("100"),
+            _ => None,
+        },
+        "dlss_nr_style" => match value {
+            "standard" => Some("standard"),
+            "cinematic" => Some("cinematic"),
+            _ => None,
+        },
+        "dlss_nr_intensity" => match value {
+            "0.20" => Some("0.20"),
+            "0.40" => Some("0.40"),
+            "0.60" => Some("0.60"),
+            "0.80" => Some("0.80"),
+            _ => None,
+        },
         "panel_style" => match value {
             "sleek" => Some("sleek"),
             "classic" => Some("classic"),
@@ -2342,9 +2364,43 @@ mod level_tests {
             assert!(!def.consumer_id.is_empty(), "{key}");
         }
 
+        // Official DLSS 5 Neural Rendering live MenuStyle entries (`Cache: NONE`).
+        for (key, env, def_val, domain, consumer) in [
+            ("dlss_nr", "LARP_DLSS_NR", "0", "0|1", "larp_gpu::dlssnr::set_live_enabled"),
+            ("dlss_nr_scale", "LARP_DLSS_NR_SCALE", "67", "50|67|75|100", "larp_gpu::dlssnr::ask_scale_quarters"),
+            ("dlss_nr_style", "LARP_DLSS_NR_STYLE", "natural", "standard|natural|cinematic", "larp_gpu::dlssnr::ask_style"),
+            ("dlss_nr_intensity", "LARP_DLSS_NR_INTENSITY", "1.00", "0.20|0.40|0.60|0.80|1.00", "larp_gpu::dlssnr::ask_intensity"),
+        ] {
+            let def = super::setting_def(key).unwrap_or_else(|| panic!("missing {key}"));
+            assert_eq!(def.store, super::SettingStore::MenuStyle, "{key}");
+            assert_eq!(def.env, env, "{key}");
+            assert_eq!(def.default, def_val, "{key}");
+            assert_eq!(def.domain, domain, "{key}");
+            assert_eq!(def.when, super::SettingApplyWhen::Live, "{key}");
+            assert!(!def.affects_shader_cache, "{key}");
+            assert_eq!(def.f10_page, "Performance", "{key}");
+            assert_eq!(def.consumer_id, consumer, "{key}");
+        }
+        assert_eq!(super::map_menu_ini_value("dlss_nr", "1"), Some("1"));
+        assert_eq!(super::map_menu_ini_value("dlss_nr", "0"), None);
+        assert_eq!(super::map_menu_ini_value("dlss_nr_scale", "50"), Some("50"));
+        assert_eq!(super::map_menu_ini_value("dlss_nr_scale", "2"), Some("50"));
+        assert_eq!(super::map_menu_ini_value("dlss_nr_scale", "75"), Some("75"));
+        assert_eq!(super::map_menu_ini_value("dlss_nr_scale", "3"), Some("75"));
+        assert_eq!(super::map_menu_ini_value("dlss_nr_scale", "100"), Some("100"));
+        assert_eq!(super::map_menu_ini_value("dlss_nr_scale", "4"), Some("100"));
+        assert_eq!(super::map_menu_ini_value("dlss_nr_scale", "67"), None);
+        assert_eq!(super::map_menu_ini_value("dlss_nr_style", "standard"), Some("standard"));
+        assert_eq!(super::map_menu_ini_value("dlss_nr_style", "cinematic"), Some("cinematic"));
+        assert_eq!(super::map_menu_ini_value("dlss_nr_style", "natural"), None);
+        for v in ["0.20", "0.40", "0.60", "0.80"] {
+            assert_eq!(super::map_menu_ini_value("dlss_nr_intensity", v), Some(v));
+        }
+        assert_eq!(super::map_menu_ini_value("dlss_nr_intensity", "1.00"), None);
+
         // Restart forwarding must cover all env-backed MenuStyle entries + legacy mfg_unlocker.
         let forwarded = super::restart_forwarded_env_vars();
-        assert_eq!(forwarded.len(), 25, "expected 24 MenuStyle env keys + mfg_unlocker");
+        assert_eq!(forwarded.len(), 29, "expected 28 MenuStyle env keys + mfg_unlocker");
         let fwd_keys: HashSet<&str> = forwarded.iter().map(|e| e.key).collect();
         assert_eq!(fwd_keys.len(), forwarded.len(), "duplicate forwarded key");
         for def in super::SETTINGS_SCHEMA {
@@ -2357,6 +2413,9 @@ mod level_tests {
             }
         }
         assert!(fwd_keys.contains("mfg_unlocker"));
+        for key in ["dlss_nr", "dlss_nr_scale", "dlss_nr_style", "dlss_nr_intensity"] {
+            assert!(fwd_keys.contains(key), "missing {key} in restart_forwarded_env_vars()");
+        }
     }
 
     #[test]

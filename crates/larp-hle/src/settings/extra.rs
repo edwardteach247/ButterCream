@@ -188,6 +188,40 @@ pub(super) const STARTS: &[Start] = &[
         values: &[("0.65", "65% (Fastest)"), ("0.75", "75% (Balanced)"), ("0.85", "85% (Sharp)"), ("1.00", "100% (Full)")],
         first: None,
     },
+    Start { key: "dlss_nr", store: Store::Menu, values: OFF_ON, first: Some("LARP_DLSS_NR") },
+    Start {
+        key: "dlss_nr_scale",
+        store: Store::Menu,
+        values: &[
+            ("67", "67% (Default)"),
+            ("50", "50% (Fastest)"),
+            ("75", "75% (Sharp)"),
+            ("100", "100% (Native)"),
+        ],
+        first: Some("LARP_DLSS_NR_SCALE"),
+    },
+    Start {
+        key: "dlss_nr_style",
+        store: Store::Menu,
+        values: &[
+            ("natural", "Natural"),
+            ("standard", "Standard"),
+            ("cinematic", "Cinematic"),
+        ],
+        first: Some("LARP_DLSS_NR_STYLE"),
+    },
+    Start {
+        key: "dlss_nr_intensity",
+        store: Store::Menu,
+        values: &[
+            ("1.00", "100%"),
+            ("0.80", "80%"),
+            ("0.60", "60%"),
+            ("0.40", "40%"),
+            ("0.20", "20%"),
+        ],
+        first: Some("LARP_DLSS_NR_INTENSITY"),
+    },
     Start {
         key: "heat_haze",
         store: Store::SettingsIni,
@@ -323,6 +357,29 @@ pub(super) fn raw_reflections_status_note(s: &State) -> String {
     }
 }
 
+/// Human-readable live status badge and detail note for official signed DLSS 5 Neural Rendering.
+pub(super) fn dlss_nr_status_row() -> (String, String, larp_gpu::dlssnr::StatusKind) {
+    use larp_gpu::dlssnr::StatusKind;
+    let st = larp_gpu::dlssnr::status();
+    let (short, heading) = match st.state {
+        StatusKind::Active => (format!("Active ({})", st.scale_label), "Active"),
+        StatusKind::OffReady => ("Off (Ready)".to_owned(), "Ready"),
+        StatusKind::UnavailableNonNvidia => ("NVIDIA RTX 50 Only".to_owned(), "Unavailable"),
+        StatusKind::UnavailableArch => ("Requires RTX 50".to_owned(), "Unavailable"),
+        StatusKind::UnavailableDriver => ("Driver 610.88+ Req.".to_owned(), "Unavailable"),
+        StatusKind::UnavailableMissingDll => ("DLL Missing".to_owned(), "Unavailable"),
+        StatusKind::SkippedFgConflict => ("Paused (FG Conflict)".to_owned(), "Skipped"),
+        StatusKind::DisabledOom => ("Disabled (VRAM OOM)".to_owned(), "Disabled"),
+        StatusKind::Backoff => ("Backoff (Retrying)".to_owned(), "Backoff"),
+    };
+    let note = if st.detail.is_empty() {
+        heading.to_owned()
+    } else {
+        format!("{heading}\t{}", st.detail)
+    };
+    (short, note, st.state)
+}
+
 /// A value's name as shown.
 pub(super) fn name(text: &'static str) -> &'static str {
     larp_core::i18n::lookup(text).unwrap_or(text)
@@ -387,6 +444,34 @@ pub(super) fn current(s: &State, i: usize) -> usize {
     let o = &STARTS[i];
     if o.key == "nr_enabled" {
         return usize::from(!larp_gpu::nr::live_enabled());
+    }
+    if o.key == "dlss_nr" {
+        return usize::from(larp_gpu::dlssnr::enabled());
+    }
+    if o.key == "dlss_nr_scale" {
+        return match larp_gpu::dlssnr::nr_scale_quarters() {
+            Some(2) => 1,
+            Some(3) => 2,
+            Some(4) => 3,
+            _ => 0,
+        };
+    }
+    if o.key == "dlss_nr_style" {
+        return match larp_gpu::dlssnr::style() {
+            larp_gpu::dlssnr::STYLE_STANDARD => 1,
+            larp_gpu::dlssnr::STYLE_CINEMATIC => 2,
+            _ => 0,
+        };
+    }
+    if o.key == "dlss_nr_intensity" {
+        let cur = larp_gpu::dlssnr::intensity();
+        return o
+            .values
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, (raw, _))| raw.parse::<f32>().ok().map(|v| (idx, (v - cur).abs())))
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map_or(0, |(idx, _)| idx);
     }
     if o.key == "heat_haze" {
         let kept = s.heat_haze_env.or(s.heat_haze_wanted).unwrap_or(true);
@@ -504,6 +589,26 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
         Store::SettingsIni => return,
     }
     s.sync.record(o.key, value);
+    if o.key == "dlss_nr" {
+        larp_gpu::dlssnr::set_live_enabled(value == "1");
+        println!("settings       menu: {} -> {}", o.key, name(o.values[to].1));
+        return;
+    }
+    if o.key == "dlss_nr_scale" {
+        larp_gpu::dlssnr::ask_scale_quarters(larp_gpu::dlssnr::parse_nr_scale_quarters(Some(value)));
+        println!("settings       menu: {} -> {}", o.key, name(o.values[to].1));
+        return;
+    }
+    if o.key == "dlss_nr_style" {
+        larp_gpu::dlssnr::ask_style(larp_gpu::dlssnr::parse_style(Some(value)));
+        println!("settings       menu: {} -> {}", o.key, name(o.values[to].1));
+        return;
+    }
+    if o.key == "dlss_nr_intensity" {
+        larp_gpu::dlssnr::ask_intensity(value.parse::<f64>().ok());
+        println!("settings       menu: {} -> {}", o.key, name(o.values[to].1));
+        return;
+    }
     if o.key == "overlay_theme" {
         larp_gpu::overlay::set_theme(value);
         println!("settings       menu: overlay_theme -> {}", name(o.values[to].1));

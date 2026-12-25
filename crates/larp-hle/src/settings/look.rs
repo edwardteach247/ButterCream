@@ -53,6 +53,8 @@ pub(super) enum Item {
     BugBundle,
     /// Read-only automatic LegacyCompat wall status badge (hidden when inactive).
     LegacyStatus,
+    /// Read-only live status row for official signed DLSS 5 Neural Rendering.
+    DlssNrStatus,
     /// Starts the game again (two presses).
     Restart,
     /// Closes the game cleanly (two presses).
@@ -77,7 +79,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         "Performance",
         &[
             ("Upscaling", &["upscaler", "fsr_version", "upscaler_mode", "scaling_mode", "upscaler_sharpening", "+upscaler_sharpener", "fsr4_int8", "ray_reconstruction", "+raw_reflections", "wronggpu_sr", "taa"]),
-            ("Neural Rendering (DLSS 5)", &["+nr_enabled", "+nr_style", "+nr_intensity", "+nr_structure", "+nr_tone", "+nr_skin", "+nr_color", "+nr_scale"]),
+            ("Neural Rendering (DLSS 5)", &["*dlss_nr_status", "+dlss_nr", "+dlss_nr_scale", "+dlss_nr_style", "+dlss_nr_intensity", "+nr_enabled", "+nr_style", "+nr_intensity", "+nr_structure", "+nr_tone", "+nr_skin", "+nr_color", "+nr_scale"]),
             ("Frames & Latency", &["frame_rate", "frame_cap", "frame_pacing", "frame_generation", "frame_generator", "dlss_mfg_unlock", "mfg_unlocker", "reflex", "anti_lag2", "sync_interval"]),
             ("Detail & Density", &["texture_detail", "+texture_sharpness", "draw_scale", "crowd_density", "traffic_density", "ray_tracing", "distant_rt_shadows", "reflection_resolution", "full_size_reflections", "graphics"]),
             ("Memory & Budgets", &["+stream_budget", "+card_budget", "*heap", "texture_cache", "nvapi_cvv"]),
@@ -135,7 +137,16 @@ fn hidden_for_vendor(key: &str, vendor_id: u32) -> bool {
     }
     let nvidia_only = matches!(
         key,
-        "reflex" | "dlss_mfg_unlock" | "mfg_unlocker" | "*heap" | "nvapi_cvv"
+        "reflex"
+            | "dlss_mfg_unlock"
+            | "mfg_unlocker"
+            | "*heap"
+            | "nvapi_cvv"
+            | "*dlss_nr_status"
+            | "+dlss_nr"
+            | "+dlss_nr_scale"
+            | "+dlss_nr_style"
+            | "+dlss_nr_intensity"
     );
     let amd_only = matches!(key, "anti_lag2" | "fsr4_int8" | "ray_reconstruction" | "wronggpu_sr");
     (nvidia_only && vendor_id != NVIDIA) || (amd_only && vendor_id != AMD)
@@ -223,6 +234,9 @@ fn tabs(s: &State) -> Vec<Tab> {
                             if k == "*legacy_status" {
                                 return larp_gpu::legacy::is_active().then_some(Item::LegacyStatus);
                             }
+                            if k == "*dlss_nr_status" {
+                                return (!larp_gpu::nr::is_loaded()).then_some(Item::DlssNrStatus);
+                            }
                             if k == "*bug_bundle" {
                                 return Some(Item::BugBundle);
                             }
@@ -234,6 +248,9 @@ fn tabs(s: &State) -> Vec<Tab> {
                             }
                             if let Some(key) = k.strip_prefix('+') {
                                 if key.starts_with("nr_") && !larp_gpu::nr::is_loaded() {
+                                    return None;
+                                }
+                                if key.starts_with("dlss_nr") && larp_gpu::nr::is_loaded() {
                                     return None;
                                 }
                                 if key.starts_with("legacy_") && !larp_gpu::legacy::is_active() {
@@ -311,6 +328,10 @@ fn start_label(key: &str) -> String {
         "nr_skin" => "NR skin structure",
         "nr_color" => "NR color strength",
         "nr_scale" => "NR working scale",
+        "dlss_nr" => "DLSS 5 Neural Rendering (F6)",
+        "dlss_nr_scale" => "DLSS 5 working scale",
+        "dlss_nr_style" => "DLSS 5 style preset",
+        "dlss_nr_intensity" => "DLSS 5 intensity",
         "mouse_linear_look" => "No stick acceleration for mouse",
         "heat_haze" => "Heat haze shimmer",
         "legacy_bary_mode" => "Legacy barycentrics",
@@ -356,6 +377,10 @@ fn start_about(key: &str) -> String {
         "nr_skin" => "Adjusts skin detail handling in dlssnr-amd.ini (enables AutoMask when set to Soft/Natural). Takes effect at the next start.",
         "nr_color" => "Adjusts color strength in dlssnr-amd.ini. Takes effect at the next start.",
         "nr_scale" => "Adjusts the neural network working resolution scale in dlssnr-amd.ini. Takes effect at the next start.",
+        "dlss_nr" => "Official signed NVIDIA NGX Feature 18 (nvngx_dlssnr.dll) for RTX 50 Blackwell GPUs with driver 610.88+. Default Off; reclaims 0 B VRAM when Off. Toggle live with F6; pairs with Streamline Frame Generation.",
+        "dlss_nr_scale" => "Sets the internal working resolution for official DLSS 5 Neural Rendering (67% default, 50% fastest, 75% sharp, 100% native). Applies live; reclaims 0 B VRAM when Off. Pairs with Streamline Frame Generation.",
+        "dlss_nr_style" => "Selects the official NVIDIA NGX Feature 18 style preset (Natural default, Standard, Cinematic). Applies live; requires RTX 50 Blackwell, driver 610.88+, and signed nvngx_dlssnr.dll.",
+        "dlss_nr_intensity" => "Adjusts blend strength for official DLSS 5 Neural Rendering (100% default down to 20%). Applies live with F6 support and 0 B VRAM when Off.",
         "mouse_linear_look" => "Removes console stick turn-speed ramp while mouse and keyboard are active; controllers keep the title's ramp. Works immediately.",
         "heat_haze" => "Atmospheric heat-haze shimmer distortion. Toggles live with zero shader-cache invalidation (LARP_HEAT_HAZE).",
         "legacy_bary_mode" => "Chooses zero-GS Fast barycentrics (default, highest FPS) or Accurate exact weights (`LARP_LEGACY_BARY=exact`) on GPUs lacking SV_Barycentrics. Uses an isolated -compat cache scope. Takes effect at the next start.",
@@ -473,7 +498,7 @@ fn set_to(s: &mut State, item: Item, to: usize) {
                 menu::switch_console(s);
             }
         }
-        Item::BugBundle | Item::LegacyStatus | Item::Restart | Item::Quit => {}
+        Item::BugBundle | Item::LegacyStatus | Item::DlssNrStatus | Item::Restart | Item::Quit => {}
     }
 }
 
@@ -579,7 +604,7 @@ pub(super) fn act_on(s: &mut State, act: u32, repeat_for: std::time::Duration) {
     } else if act & (LEFT | RIGHT | CONFIRM | RESET) != 0 {
         let back = act & LEFT != 0;
         match list.get(at) {
-            Some(Item::LegacyStatus) => {}
+            Some(Item::LegacyStatus | Item::DlssNrStatus) => {}
             Some(Item::BugBundle) => {
                 if act & CONFIRM != 0 {
                     menu::trigger_bug_bundle(s, true);
@@ -684,6 +709,15 @@ pub(super) fn act_on(s: &mut State, act: u32, repeat_for: std::time::Duration) {
     }
 }
 
+/// Status color token routed through [`LookPalette`] for read-only status rows.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum StatusTone {
+    Ok,
+    Ready,
+    Warn,
+    Danger,
+}
+
 /// A row's control at the right of the list.
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Control {
@@ -691,6 +725,8 @@ enum Control {
     Switch(bool),
     /// One of a list: the value, its place ("2 / 5") and both arrows.
     Choice,
+    /// Read-only live status text colored by [`LookPalette`] status tokens.
+    Status(StatusTone),
 }
 
 /// A line of the list as it is laid out.
@@ -813,6 +849,28 @@ fn view(s: &State) -> View {
                         values: vec![status],
                         control: Control::Choice,
                         dim: true,
+                        pending: false,
+                    }
+                }
+                Item::DlssNrStatus => {
+                    let (status, _, state) = super::extra::dlss_nr_status_row();
+                    let tone = match state {
+                        larp_gpu::dlssnr::StatusKind::Active => StatusTone::Ok,
+                        larp_gpu::dlssnr::StatusKind::OffReady => StatusTone::Ready,
+                        larp_gpu::dlssnr::StatusKind::DisabledOom => StatusTone::Danger,
+                        larp_gpu::dlssnr::StatusKind::UnavailableNonNvidia
+                        | larp_gpu::dlssnr::StatusKind::UnavailableArch
+                        | larp_gpu::dlssnr::StatusKind::UnavailableDriver
+                        | larp_gpu::dlssnr::StatusKind::UnavailableMissingDll
+                        | larp_gpu::dlssnr::StatusKind::SkippedFgConflict
+                        | larp_gpu::dlssnr::StatusKind::Backoff => StatusTone::Warn,
+                    };
+                    Line::Row {
+                        label: "DLSS 5 Status".to_owned(),
+                        value: status.clone(),
+                        values: vec![status],
+                        control: Control::Status(tone),
+                        dim: false,
                         pending: false,
                     }
                 }
@@ -951,6 +1009,15 @@ fn view(s: &State) -> View {
             Vec::new(),
             vec!["Read-only hardware capability summary.".to_owned()],
         ),
+        Some(Item::DlssNrStatus) => {
+            let (_, note, _) = super::extra::dlss_nr_status_row();
+            (
+                "DLSS 5 Neural Rendering Status".to_owned(),
+                "Live status for official signed NVIDIA NGX Feature 18 (nvngx_dlssnr.dll). Requires RTX 50 Blackwell GPU and driver 610.88+. Reclaims 0 B VRAM when Off. Toggle live with F6; pairs with Streamline Frame Generation.".to_owned(),
+                Vec::new(),
+                vec![note],
+            )
+        }
         Some(Item::BugBundle) => (
             larp_core::i18n::lookup("look.bug_bundle.label")
                 .unwrap_or("Save bug report bundle")
@@ -1002,7 +1069,15 @@ fn view(s: &State) -> View {
             let at = super::extra::current(s, i);
             let live_start = matches!(
                 o.key,
-                "display_mode" | "prompts" | "overlay_theme" | "mouse_linear_look" | "nr_enabled"
+                "display_mode"
+                    | "prompts"
+                    | "overlay_theme"
+                    | "mouse_linear_look"
+                    | "nr_enabled"
+                    | "dlss_nr"
+                    | "dlss_nr_scale"
+                    | "dlss_nr_style"
+                    | "dlss_nr_intensity"
             ) || o.key.starts_with("panel_");
             let mut notes = if live_start { Vec::new() } else { vec![t("look.console.next").to_owned()] };
             if super::extra::fixed(i) {
@@ -1010,6 +1085,10 @@ fn view(s: &State) -> View {
             }
             if o.key == "raw_reflections" {
                 notes.push(super::extra::raw_reflections_status_note(s));
+            }
+            if o.key == "dlss_nr" || o.key.starts_with("dlss_nr_") {
+                let (_, note, _) = super::extra::dlss_nr_status_row();
+                notes.push(note);
             }
             (
                 start_label(o.key),
@@ -1885,6 +1964,22 @@ fn draw_control(
                 c.chevron(right, mid, chevron_h, true, ink);
             }
         }
+        Control::Status(tone) => {
+            let status_ink = if picked {
+                lp.accent_fg
+            } else {
+                match tone {
+                    StatusTone::Ok => lp.ok,
+                    StatusTone::Ready => lp.accent,
+                    StatusTone::Warn => lp.warn,
+                    StatusTone::Danger => lp.danger,
+                }
+            };
+            let end = geo.x(925.0);
+            let room = (end - label_end - geo.s(40.0)).max(geo.s(200.0));
+            let shown = c.fitted(value, font, room);
+            c.text_right(end, mid, &shown, font, status_ink);
+        }
     }
 }
 
@@ -2402,6 +2497,13 @@ mod tests {
         assert!(!hidden_for_vendor("anti_lag2", larp_gpu::vendor::AMD));
         assert!(!hidden_for_vendor("reflex", 0));
         assert!(!hidden_for_vendor("anti_lag2", 0));
+
+        for k in ["*dlss_nr_status", "+dlss_nr", "+dlss_nr_scale", "+dlss_nr_style", "+dlss_nr_intensity"] {
+            assert!(!hidden_for_vendor(k, larp_gpu::vendor::NVIDIA), "{k} on NVIDIA");
+            assert!(hidden_for_vendor(k, larp_gpu::vendor::AMD), "{k} on AMD");
+            assert!(hidden_for_vendor(k, larp_gpu::vendor::INTEL), "{k} on Intel");
+            assert!(!hidden_for_vendor(k, 0), "{k} on unknown");
+        }
     }
 
     #[test]
@@ -2718,6 +2820,11 @@ mod tests {
             "+perf_overlay",
             "full_size_reflections",
             "hdr_vignette",
+            "*dlss_nr_status",
+            "+dlss_nr",
+            "+dlss_nr_scale",
+            "+dlss_nr_style",
+            "+dlss_nr_intensity",
         ] {
             assert!(keys.contains(&required), "missing F10 LAYOUT entry: {required}");
         }

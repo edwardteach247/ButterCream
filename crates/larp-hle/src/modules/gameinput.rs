@@ -1607,11 +1607,16 @@ fn perf_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
         larp_gpu::overlay::perf::toggle_advisor();
     }
 
-    // F6 DLSS 5 Neural Rendering live toggle (only captured when LARP_NR is loaded)
+    // F6 DLSS 5 Neural Rendering live toggle (BYO LARP_NR if loaded, else eligible official Feature 18)
     let nr_loaded = larp_gpu::nr::is_loaded();
-    let f6 = nr_loaded && has(F6);
+    let dlss_nr_eligible = !nr_loaded && larp_gpu::dlssnr::is_eligible();
+    let f6 = (nr_loaded || dlss_nr_eligible) && has(F6);
     if F6_HELD.swap(f6, Ordering::Relaxed) != f6 && f6 {
-        larp_gpu::nr::toggle_live();
+        if nr_loaded {
+            larp_gpu::nr::toggle_live();
+        } else {
+            larp_gpu::dlssnr::toggle_live();
+        }
     }
 
     // F12 file screenshot (.png + HDR .jxr); skip Ctrl+F12 (reserved for bug_bundle)
@@ -1692,7 +1697,7 @@ fn perf_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
     keys.retain(|k| {
         !matches!(k.virtual_key, F9 | F12)
             && !(k.virtual_key == F2 && (shift || !panel_owns_f2))
-            && !(nr_loaded && k.virtual_key == F6)
+            && !((nr_loaded || dlss_nr_eligible) && k.virtual_key == F6)
             && !(clip && k.virtual_key == KEY_2)
             && !(spot && k.virtual_key == KEY_3)
             && !(profile_take && k.virtual_key == F11)
