@@ -15673,6 +15673,27 @@ fn compute_safe_finished(max_landed: u64, gfx_head: Option<u64>, cmp_head: Optio
     }
 }
 
+/// Returns whether any flight in `ready_flights` with `effects == true` ran at
+/// or before the first FIFO signal matching `(fence, value)` (56-bit wrapping
+/// `reached`). Fails closed to `any_effects` when no matching signal is present.
+fn effects_before_signal(
+    flight_effects_meta: impl IntoIterator<Item = (u64, bool)>,
+    any_effects: bool,
+    signal_afters: &[(u64, usize, u64)],
+    fence: usize,
+    value: u64,
+) -> bool {
+    let Some(&(after_number, _, _)) = signal_afters
+        .iter()
+        .find(|&&(_, f, v)| f == fence && crate::queue::ahead::reached(v, value))
+    else {
+        return any_effects;
+    };
+    flight_effects_meta
+        .into_iter()
+        .any(|(number, effects)| effects && number <= after_number)
+}
+
 /// Highest flight `number` published into `QUEUE_RINGS` so `late_signal` tags
 /// its `after_number` without holding `self.submitted`.
 static PUSHED_MAX: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -18176,8 +18197,10 @@ fn relay_worker() {
             );
             let both_empty = QUEUE_RINGS[0].is_empty() && QUEUE_RINGS[1].is_empty();
 
+            let ahead_on = crate::queue::ahead::on();
             let mut ready_writes: Vec<(usize, crate::queue::Written, usize)> = Vec::new();
             let mut ready_signals: Vec<(usize, u64)> = Vec::new();
+            let mut signal_afters: Vec<(u64, usize, u64)> = Vec::new();
             if SIDE_EVENTS_NONEMPTY.load(Ordering::Acquire) {
                 let mut line = line();
                 let mut remaining = std::collections::VecDeque::new();
@@ -18193,6 +18216,9 @@ fn relay_worker() {
                             }
                         }
                         SideEvent::Signal { after_number, fence, value } => {
+                            if ahead_on {
+                                signal_afters.push((after_number, fence, value));
+                            }
                             if both_empty || after_number <= safe_finished {
                                 ready_signals.push((fence, value));
                             } else {
@@ -18206,18 +18232,17 @@ fn relay_worker() {
             }
 
             if !ready_flights.is_empty() || !ready_writes.is_empty() || !ready_signals.is_empty() {
-                if crate::queue::ahead::on() {
+                if ahead_on {
                     let any_effects = ready_flights.iter().any(|f| f.effects);
                     BATCH_EFFECTS.store(any_effects, Ordering::Relaxed);
                     crate::queue::ahead::landing(|fence, value| {
-                        let sig_idx = ready_signals
-                            .iter()
-                            .position(|&(f, v)| f == fence && crate::queue::ahead::reached(v, value));
-                        if sig_idx.is_some() {
-                            any_effects
-                        } else {
-                            any_effects
-                        }
+                        effects_before_signal(
+                            ready_flights.iter().map(|f| (f.number, f.effects)),
+                            any_effects,
+                            &signal_afters,
+                            fence,
+                            value,
+                        )
                     });
                 }
                 host.relay_land_batch(
@@ -45994,3 +46019,6 @@ mod fault_clock_and_card_work_tests;
 
 #[cfg(test)]
 mod hold_copy_miss_and_gen_index_tests;
+
+#[cfg(test)]
+mod ahead_landing_tests;
