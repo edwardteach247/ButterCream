@@ -7,8 +7,8 @@
 //!
 //! For colour inputs, `LARP_DLSS_FIREFLY_CLAMP` (default on; `=0` reverts to
 //! legacy NaN-only zeroing) replaces non-finite RGB and isolated HDR firefly
-//! spikes (`mx > 1024.0 || (mx > 64.0 && mx > mn * 8.0 + 16.0)`) with a
-//! 4-neighbor finite average (hue-preserving clamp at `64.0`, zero only when
+//! spikes (`mx > 1024.0 || (mx > 512.0 && mx > mn * 8.0 + 16.0)`) with a
+//! 4-neighbor finite average (hue-preserving clamp at `512.0`, zero only when
 //! all 4 neighbors are also non-finite). Motion vectors always use bitwise
 //! non-finite -> `0.0` so signed negative vectors are preserved.
 //!
@@ -50,7 +50,7 @@ cbuffer Constants : register(b0)
 Texture2D<float4> source_in : register(t0);
 RWTexture2D<float4> clean_out : register(u0);
 
-static const float HDR_CAP = 64.0;
+static const float HDR_CAP = 512.0;
 
 float clean(float v, bool non_negative)
 {
