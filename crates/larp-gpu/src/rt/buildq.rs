@@ -705,6 +705,25 @@ impl Queue {
 
 static QUEUE: OnceLock<Option<Queue>> = OnceLock::new();
 
+/// Under `LARP_D3D12_DEBUG=1`, orders `queue` behind any already-signalled
+/// dedicated `rt::buildq` work (strictly acyclic). Zero-cost no-op in Release.
+pub(crate) fn wait_if_debug(queue: &ID3D12CommandQueue) {
+    if !crate::host::d3d12_debug() {
+        return;
+    }
+    let Some(Some(q)) = QUEUE.get() else {
+        return;
+    };
+    if windows::core::Interface::as_raw(queue) == windows::core::Interface::as_raw(&q.queue) {
+        return;
+    }
+    let sig = q.signaled.load(Ordering::Acquire);
+    if sig > 0 {
+        // SAFETY: `sig` was already signalled on `q.queue` before this call.
+        let _ = unsafe { crate::host::queue_wait(queue, &q.fence, sig) };
+    }
+}
+
 fn queue() -> Option<&'static Queue> {
     QUEUE
         .get_or_init(|| {

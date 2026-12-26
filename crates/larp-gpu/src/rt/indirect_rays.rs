@@ -24,11 +24,9 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_PIPELINE_STATE_FLAG_NONE, D3D12_RAYTRACING_SHADER_RECORD_BYTE_ALIGNMENT,
     D3D12_RAYTRACING_SHADER_TABLE_BYTE_ALIGNMENT, D3D12_ROOT_CONSTANTS, D3D12_ROOT_DESCRIPTOR,
     D3D12_ROOT_PARAMETER, D3D12_ROOT_PARAMETER_0, D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
-    D3D12_ROOT_PARAMETER_TYPE_SRV, D3D12_ROOT_PARAMETER_TYPE_UAV, D3D12_ROOT_SIGNATURE_DESC,
-    D3D12_ROOT_SIGNATURE_FLAG_NONE, D3D12_SHADER_BYTECODE, D3D12_SHADER_VISIBILITY_ALL,
-    D3D12_SHADER_IDENTIFIER_SIZE_IN_BYTES, D3D_ROOT_SIGNATURE_VERSION_1_0,
-    D3D12SerializeRootSignature, ID3D12CommandSignature, ID3D12Device, ID3D12GraphicsCommandList,
-    ID3D12PipelineState, ID3D12RootSignature,
+    D3D12_ROOT_PARAMETER_TYPE_SRV, D3D12_ROOT_PARAMETER_TYPE_UAV, D3D12_SHADER_BYTECODE,
+    D3D12_SHADER_VISIBILITY_ALL, D3D12_SHADER_IDENTIFIER_SIZE_IN_BYTES, ID3D12CommandSignature,
+    ID3D12Device, ID3D12GraphicsCommandList, ID3D12PipelineState, ID3D12RootSignature,
 };
 
 /// Architectural guardrail (`V5-B2`): ButterCream preserves **hint-only** DXR 1.2
@@ -815,26 +813,9 @@ impl IndirectRaysConverter {
                 ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
             },
         ];
-        let rs_desc = D3D12_ROOT_SIGNATURE_DESC {
-            NumParameters: params.len() as u32,
-            pParameters: params.as_ptr(),
-            NumStaticSamplers: 0,
-            pStaticSamplers: std::ptr::null(),
-            Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
-        };
-        let mut blob = None;
-        let mut err = None;
-        // SAFETY: `params` outlives `D3D12SerializeRootSignature`.
-        unsafe { D3D12SerializeRootSignature(&rs_desc, D3D_ROOT_SIGNATURE_VERSION_1_0, &mut blob, Some(&mut err)) }
-            .map_err(|e| format!("D3D12SerializeRootSignature (indirect_rays) failed: {e}"))?;
-        let blob = blob.ok_or_else(|| "serialized root signature blob was null".to_owned())?;
-        // SAFETY: `blob` exposes valid contiguous serialized root-signature bytes.
-        let rs_bytes = unsafe {
-            std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize())
-        };
-        // SAFETY: `device` is live and `rs_bytes` came directly from `D3D12SerializeRootSignature`.
-        let root_signature: ID3D12RootSignature = unsafe { device.CreateRootSignature(0, rs_bytes) }
-            .map_err(|e| format!("CreateRootSignature (indirect_rays) failed: {e}"))?;
+        let root_signature: ID3D12RootSignature =
+            crate::host::root_signature_from_params(device, &params)
+                .map_err(|e| format!("CreateRootSignature (indirect_rays) failed: {e}"))?;
 
         let pso_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
             pRootSignature: std::mem::ManuallyDrop::new(Some(root_signature.clone())),

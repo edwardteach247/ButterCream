@@ -629,7 +629,10 @@ impl State {
                         seen_cbvs_len += 1;
                         let mut bytes = [0u8; 256];
                         let n = (usize::try_from(size).unwrap_or(256).min(bytes.len())) & !3;
-                        if n == 0 || !crate::host::read_into(addr as *const u8, &mut bytes[..n]) {
+                        if n == 0
+                            || crate::regions::touches_taken(addr as usize, n)
+                            || !crate::host::read_into(addr as *const u8, &mut bytes[..n])
+                        {
                             return;
                         }
                         for chunk in bytes[..n].chunks_exact(4) {

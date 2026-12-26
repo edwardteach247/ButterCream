@@ -2322,23 +2322,8 @@ impl GpuBlockDetilePipeline {
                 ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
             },
         ];
-        let desc = D3D12_ROOT_SIGNATURE_DESC {
-            NumParameters: params.len() as u32,
-            pParameters: params.as_ptr(),
-            NumStaticSamplers: 0,
-            pStaticSamplers: std::ptr::null(),
-            Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
-        };
-        let mut blob = None;
-        let mut err = None;
-        unsafe {
-            D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, Some(&mut err))?;
-        }
-        let blob = blob.expect("block detile root signature blob");
-        let root_signature: ID3D12RootSignature = unsafe {
-            let bytes = std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
-            device.CreateRootSignature(0, bytes)?
-        };
+        let root_signature: ID3D12RootSignature =
+            crate::host::root_signature_from_params(device, &params)?;
         let mut pso_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
             pRootSignature: std::mem::ManuallyDrop::new(Some(root_signature.clone())),
             CS: D3D12_SHADER_BYTECODE {
@@ -2460,32 +2445,8 @@ impl GpuDecompPipeline {
                 ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
             },
         ];
-        let desc = D3D12_ROOT_SIGNATURE_DESC {
-            NumParameters: params.len() as u32,
-            pParameters: params.as_ptr(),
-            NumStaticSamplers: 0,
-            pStaticSamplers: std::ptr::null(),
-            Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
-        };
-        let mut blob = None;
-        let mut err = None;
-        // SAFETY: valid descriptors and out pointers.
-        unsafe {
-            D3D12SerializeRootSignature(
-                &desc,
-                D3D_ROOT_SIGNATURE_VERSION_1,
-                &mut blob,
-                Some(&mut err),
-            )?;
-        }
-        let blob = blob.expect("root signature blob");
-        let root_signature: ID3D12RootSignature = unsafe {
-            let bytes = std::slice::from_raw_parts(
-                blob.GetBufferPointer().cast::<u8>(),
-                blob.GetBufferSize(),
-            );
-            device.CreateRootSignature(0, bytes)?
-        };
+        let root_signature: ID3D12RootSignature =
+            crate::host::root_signature_from_params(device, &params)?;
         let mut pso_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
             pRootSignature: std::mem::ManuallyDrop::new(Some(root_signature.clone())),
             CS: D3D12_SHADER_BYTECODE {
@@ -3062,6 +3023,7 @@ pub(crate) struct SharedComputeQueue {
     queue: ID3D12CommandQueue,
     fence: ID3D12Fence,
     submit_fence: Mutex<u64>,
+    signalled: AtomicU64,
 }
 
 // SAFETY: D3D12 command queue and fence handles are free-threaded; queue submission
@@ -3079,12 +3041,14 @@ impl SharedComputeQueue {
         };
         let queue: ID3D12CommandQueue =
             unsafe { device.CreateCommandQueue(&q_desc) }.map_err(|_| DecompError::DeviceUnavailable)?;
+        crate::host::name(&queue, || "shared compute queue (gpu_decomp/detile)".into());
         let fence: ID3D12Fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }
             .map_err(|_| DecompError::DeviceUnavailable)?;
         Ok(Self {
             queue,
             fence,
             submit_fence: Mutex::new(0),
+            signalled: AtomicU64::new(0),
         })
     }
 
@@ -3093,12 +3057,33 @@ impl SharedComputeQueue {
             windows::core::Interface::cast(cmd_list).map_err(|_| DecompError::GpuDispatchFailed)?;
         let mut next = self.submit_fence.lock().unwrap_or_else(|e| e.into_inner());
         let target = next_fence_value(*next).ok_or(DecompError::DeviceLost)?;
+        crate::host::debug_order_cross_queue(&self.queue);
         unsafe {
             self.queue.ExecuteCommandLists(&[Some(list)]);
             *next = target;
             self.queue.Signal(&self.fence, target).map_err(|_| DecompError::DeviceLost)?;
         }
+        self.signalled.store(target, Ordering::Release);
         Ok(target)
+    }
+}
+
+/// Under `LARP_D3D12_DEBUG=1`, orders `queue` behind any already-signalled
+/// `SharedComputeQueue` work (strictly acyclic). Zero-cost no-op in Release.
+pub(crate) fn wait_shared_compute_if_debug(queue: &ID3D12CommandQueue) {
+    if !crate::host::d3d12_debug() {
+        return;
+    }
+    let Some(Some(shared)) = SHARED_COMPUTE.get() else {
+        return;
+    };
+    if windows::core::Interface::as_raw(queue) == windows::core::Interface::as_raw(&shared.queue) {
+        return;
+    }
+    let sig = shared.signalled.load(Ordering::Acquire);
+    if sig > 0 {
+        // SAFETY: `sig` was already signalled on `shared.queue` before this call.
+        let _ = unsafe { crate::host::queue_wait(queue, &shared.fence, sig) };
     }
 }
 

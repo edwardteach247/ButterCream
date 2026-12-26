@@ -1981,26 +1981,11 @@ fn make_bindless_pass(device: &ID3D12Device, what: &str, bytes: &[u8]) -> Option
         crate::host::root_param_constants(0, 4),
         crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, 0),
     ];
-    let desc = D3D12_ROOT_SIGNATURE_DESC {
-        NumParameters: params.len() as u32,
-        pParameters: params.as_ptr(),
-        NumStaticSamplers: 0,
-        pStaticSamplers: std::ptr::null(),
-        Flags: D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED,
-    };
-    // SAFETY: `desc` points at live `params`; serialized blob consumed before drop.
-    let root = match unsafe {
-        let mut blob: Option<windows::Win32::Graphics::Direct3D::ID3DBlob> = None;
-        D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None)
-            .and_then(|()| {
-                let blob = blob.ok_or_else(windows::core::Error::empty)?;
-                let rs_bytes = std::slice::from_raw_parts(
-                    blob.GetBufferPointer().cast::<u8>(),
-                    blob.GetBufferSize(),
-                );
-                device.CreateRootSignature(0, rs_bytes)
-            })
-    } {
+    let root = match crate::host::root_signature_from_params_with_flags(
+        device,
+        &params,
+        D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED,
+    ) {
         Ok(r) => r,
         Err(err) => {
             tracing::warn!(what, ?err, "rt megakernel bindless: root signature creation failed");

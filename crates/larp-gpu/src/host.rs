@@ -1014,6 +1014,9 @@ pub(crate) unsafe fn queue_execute(queue: &ID3D12CommandQueue, lists: &[Option<I
         return;
     }
     let _note = crate::stall::doing(crate::stall::Doing::CardSubmit, lists.len() as u64);
+    if d3d12_debug() {
+        debug_order_cross_queue(queue);
+    }
     // SAFETY: caller upholds D3D12 ExecuteCommandLists contract.
     unsafe { queue.ExecuteCommandLists(lists) };
 }
@@ -2743,7 +2746,7 @@ pub(crate) fn stream_copy_queue_on() -> bool {
         let on = match std::env::var("LARP_STREAM_COPY_QUEUE").ok().as_deref().map(str::trim) {
             Some(v) if v.eq_ignore_ascii_case("0") || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("no") => false,
             Some(v) if v.eq_ignore_ascii_case("1") || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes") => true,
-            _ => !on_wine() && !HOST_UMA.load(Ordering::Acquire),
+            _ => !on_wine() && !HOST_UMA.load(Ordering::Acquire) && !d3d12_debug(),
         };
         if on {
             tracing::info!("copy queue: 4-queue Dual Copy Engine active (COPY_FRAME + COPY_STREAM; LARP_STREAM_COPY_QUEUE=0 unifies)");
@@ -11929,6 +11932,7 @@ pub(crate) fn names_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         dred_on()
+            || d3d12_debug()
             || aftermath_wanted()
             || crate::device::ags::markers_wanted()
             || std::env::var_os("LARP_NAME_OBJECTS").is_some()
@@ -12651,6 +12655,16 @@ pub(crate) fn root_signature_from_params(
     device: &ID3D12Device,
     params: &[D3D12_ROOT_PARAMETER],
 ) -> windows::core::Result<ID3D12RootSignature> {
+    root_signature_from_params_with_flags(device, params, D3D12_ROOT_SIGNATURE_FLAG_NONE)
+}
+
+/// Variant of [`root_signature_from_params`] accepting explicit root signature
+/// `flags` (e.g. `D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED`).
+pub(crate) fn root_signature_from_params_with_flags(
+    device: &ID3D12Device,
+    params: &[D3D12_ROOT_PARAMETER],
+    flags: D3D12_ROOT_SIGNATURE_FLAGS,
+) -> windows::core::Result<ID3D12RootSignature> {
     let mut table_ranges: Vec<Vec<D3D12_DESCRIPTOR_RANGE1>> = Vec::new();
     let mut params1: Vec<D3D12_ROOT_PARAMETER1> = Vec::with_capacity(params.len());
     for p in params {
@@ -12734,7 +12748,7 @@ pub(crate) fn root_signature_from_params(
                 pParameters: params1.as_ptr(),
                 NumStaticSamplers: 0,
                 pStaticSamplers: std::ptr::null(),
-                Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
+                Flags: flags,
             },
         },
     };
@@ -12749,7 +12763,7 @@ pub(crate) fn root_signature_from_params(
                 pParameters: params.as_ptr(),
                 NumStaticSamplers: 0,
                 pStaticSamplers: std::ptr::null(),
-                Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
+                Flags: flags,
             };
             D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None)?;
         }
@@ -12758,6 +12772,45 @@ pub(crate) fn root_signature_from_params(
             std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
         device.CreateRootSignature(0, bytes)
     }
+}
+
+/// Under `LARP_D3D12_DEBUG=1`, orders `queue` behind every already-signalled
+/// fence on all other host/auxiliary queues so `d3d12sdklayers` never reports
+/// cross-queue `id=1047` on reused scratch/streaming/RT buffers. Strictly
+/// acyclic (every waited value was signalled before this call). Zero Release cost.
+#[cold]
+pub(crate) fn debug_order_cross_queue(queue: &ID3D12CommandQueue) {
+    if !d3d12_debug() {
+        return;
+    }
+    let q_raw = windows::core::Interface::as_raw(queue);
+    if let Some(host) = host_if_initialized() {
+        for idx in [crate::queues::GRAPHICS, crate::queues::COMPUTE] {
+            if q_raw != windows::core::Interface::as_raw(&host.queues[idx]) {
+                let sig = host.signalled[idx].load(Ordering::Acquire);
+                if sig > 0 {
+                    // SAFETY: `sig` was already signalled on `host.queues[idx]`.
+                    let _ = unsafe { queue_wait(queue, &host.fences[idx], sig) };
+                }
+            }
+        }
+        if q_raw != windows::core::Interface::as_raw(&host.copy_queue) {
+            let sig = host.copy_sent.load(Ordering::Acquire);
+            if sig > 0 {
+                let _ = unsafe { queue_wait(queue, &host.copy_fence, sig) };
+            }
+            let up_sig = host.upload_sent.load(Ordering::Acquire);
+            if up_sig > 0 {
+                let _ = unsafe { queue_wait(queue, &host.upload_fence, up_sig) };
+            }
+            let rt_sig = host.rt_tiles_submitted.load(Ordering::Acquire);
+            if rt_sig > 0 {
+                let _ = unsafe { queue_wait(queue, &host.rt_tiles_fence, rt_sig) };
+            }
+        }
+    }
+    crate::gpu_decomp::wait_shared_compute_if_debug(queue);
+    crate::rt::buildq::wait_if_debug(queue);
 }
 
 pub(crate) fn card_compare_root_signature(
@@ -21609,13 +21662,14 @@ impl Host {
     ) -> u64 {
         let stream_fence_val = self.stream_copy_queued.fetch_add(1, Ordering::AcqRel) + 1;
         crate::pieces::sent(&pieces);
+        let ahead_waits = self.compute_copy_ahead_barrier(true, false);
         let order_waits = self.signal_pieces_order();
         enqueue_copy_job(CopyJob::Batch {
             use_stream: true,
             signal_val: stream_fence_val,
             wait_tiles_fence,
             wait_copy_fence,
-            ahead_waits: [0; 2],
+            ahead_waits,
             reader_waits: [0; 2],
             order_waits,
             up: Vec::new(),
@@ -21707,6 +21761,12 @@ impl Host {
     }
 
     fn compute_copy_ahead_barrier(&self, use_stream: bool, needs_ahead_barrier: bool) -> [u64; 2] {
+        if d3d12_debug() {
+            return [
+                self.signalled[crate::queues::GRAPHICS].load(Ordering::Acquire),
+                self.signalled[crate::queues::COMPUTE].load(Ordering::Acquire),
+            ];
+        }
         if !needs_ahead_barrier || !crate::queue::ahead::on() {
             return [0; 2];
         }
