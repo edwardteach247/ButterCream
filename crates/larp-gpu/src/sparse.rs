@@ -2441,10 +2441,10 @@ fn span_chunks(width: u64, chunk: u64, at: u64, len: u64) -> Option<(u32, u32)> 
 }
 
 /// Opt-in sparse geometry chunk heap compaction (`LARP_CHUNK_COMPACT=1`, `#5692`).
-const MOVE_MOST: u64 = 16 << 20;
+const MOVE_MOST: u64 = 4 << 20;
 const MOVE_SLACK: u64 = 48 << 20;
 const MOVE_SPARSE_MILLI: u64 = 750;
-const MOVE_EVERY: u64 = 2;
+const MOVE_EVERY: u64 = 16;
 const MOVE_MOST_REFUSED: usize = 16;
 const MOVE_REST_US: u64 = 5_000_000;
 
