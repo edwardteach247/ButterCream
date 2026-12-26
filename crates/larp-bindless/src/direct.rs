@@ -4,7 +4,7 @@
 //! Zero `windows` / D3D12 COM dependencies and zero `larp-shader` dependency so
 //! `larp-bindless` stays fast to compile and unit-test headlessly.
 
-use larp_ir_cmd::{IrCmd, IrStream};
+use larp_rendergraph::trace::{IrCmd, IrStream};
 
 use crate::slots::{
     BorrowTracker, SHIFT_FLAG_RT_STRUCTURE, ShardedPersistentBindlessTable, ViewRecordTag,

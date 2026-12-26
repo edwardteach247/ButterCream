@@ -8,12 +8,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
-larp-ir-cmd.workspace = true
 larp-vram.workspace = true
-
-[dev-dependencies]
-larp-bindless.workspace = true
-larp-d3d12-exec.workspace = true
 
 [lints]
 workspace = true

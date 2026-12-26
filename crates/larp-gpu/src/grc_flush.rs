@@ -12,7 +12,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
 pub use larp_bindless::*;
-use larp_ir_cmd::IrStream;
+use larp_rendergraph::trace::IrStream;
 
 #[path = "descriptor/direct_manifest.rs"]
 pub mod direct_manifest;
@@ -1308,7 +1308,7 @@ pub fn native_flush_sink_addrs() -> [usize; 4] {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use larp_ir_cmd::IrCmd;
+    use larp_rendergraph::trace::IrCmd;
 
     #[test]
     fn pod_ir_emission_resolves_persistent_bindless_slots() {
