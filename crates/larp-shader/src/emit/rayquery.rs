@@ -48,9 +48,11 @@ use super::{Attr, Bin, Cast, Inst, Lower, Reg, Rmw, Term, V, Why, pred};
 use crate::native::RootType;
 
 /// Always-on Stage 0 `AtomicU64` counters for `W18D-5` `HitOrigin` / `CommittedHitSentinel`
-/// phi propagation and dynamic SSA `tmin` lowering.
+/// phi propagation, dynamic SSA `tmin` lowering, and `NS3-5.1` pure-HW 2-trace `FORCE_OPAQUE`
+/// backface-split lowering.
 static STAT_RAYQUERY_PHI_HIT_ORIGIN: AtomicU64 = AtomicU64::new(0);
 static STAT_RAYQUERY_DYNAMIC_TMIN: AtomicU64 = AtomicU64::new(0);
+static STAT_RAYQUERY_BACKFACE_SPLIT: AtomicU64 = AtomicU64::new(0);
 
 /// Returns cumulative `HitOrigin` / `CommittedHitSentinel` merge phis emitted by `rayquery`.
 #[allow(dead_code)]
@@ -63,6 +65,85 @@ pub fn rayquery_phi_hit_origin_count() -> u64 {
 pub fn rayquery_dynamic_tmin_count() -> u64 {
     STAT_RAYQUERY_DYNAMIC_TMIN.load(Ordering::Relaxed)
 }
+
+/// Returns cumulative `FORCE_NON_OPAQUE` `Commit::Ne(0xfe)` sites lowered via the
+/// pure-HW 2-trace `FORCE_OPAQUE` backface split (`LARP_RQ_BACKFACE_SPLIT`).
+#[allow(dead_code)]
+pub fn rayquery_backface_split_count() -> u64 {
+    STAT_RAYQUERY_BACKFACE_SPLIT.load(Ordering::Relaxed)
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_RQ_BACKFACE_SPLIT: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// `LARP_RQ_BACKFACE_SPLIT` (default ON; `=0|off|false|no` burn-in kill-switch):
+/// splits structurally eligible `FORCE_NON_OPAQUE` `Commit::Ne(0xfe)` sites (empty loads,
+/// single-block body) into two static pure-HW `FORCE_OPAQUE` traces (nearest back face, then
+/// nearest front face `<= back_t`), falling back to `FORCE_NON_OPAQUE` only if a
+/// `TRIANGLE_CULL_DISABLE` instance slips past face culling.
+fn rq_backface_split_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_RQ_BACKFACE_SPLIT.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("LARP_RQ_BACKFACE_SPLIT")
+                .ok()
+                .as_deref()
+                .map(|v| v.trim().to_ascii_lowercase())
+                .as_deref(),
+            Some("0" | "off" | "false" | "no")
+        )
+    })
+}
+
+/// Structural eligibility predicate for the pure-HW 2-trace `FORCE_OPAQUE` backface split
+/// (no hash hardcoding).
+fn is_backface_split_eligible(site: &sites::Site, dyn_ssa: Option<DynamicSsa>) -> bool {
+    if !rq_backface_split_enabled() || sites::counted() {
+        return false;
+    }
+    let Some(body) = site.body.as_ref() else {
+        return false;
+    };
+    site.flags == sites::FORCE_NON_OPAQUE
+        && site.lane_flags.is_none()
+        && dyn_ssa.is_none()
+        && matches!(body.commit, sites::Commit::Ne(0xfe))
+        && site.group.is_empty()
+        && site.loads.is_empty()
+        && !site.extended_fields()
+        && site
+            .outputs
+            .iter()
+            .all(|&(_, m)| matches!(m, Meaning::Hit | Meaning::CommittedTOrEntry | Meaning::Zero))
+        && body.loads.is_empty()
+        && body.scalars.iter().all(|&(_, m)| m == Meaning::Zero)
+        && body.candidates.iter().all(|&(_, m)| {
+            matches!(
+                m,
+                Meaning::T
+                    | Meaning::HitKind
+                    | Meaning::Facing
+                    | Meaning::Zero
+                    | Meaning::Hit
+                    | Meaning::Instance
+            )
+        })
+        && body.j > body.c
+        && body.j - body.c <= 64
+}
+
+/// `proceed_count` sentinel values marking fast-path single-shot candidate replay for
+/// [`BackfaceSplit`]: `FIRST` runs the candidate body once on the nearest front face;
+/// `DONE` terminates the loop on the subsequent `Kind::Proceed` step.
+const BACKFACE_SPLIT_SENTINEL_FIRST: u32 = 0x8000_0000;
+const BACKFACE_SPLIT_SENTINEL_DONE: u32 = 0x8000_0001;
 
 /// `LARP_SUN_LEAF_ALPHA` (default ON; `=0|off|false|no` burn-in kill-switch):
 /// emits native DXIL parity with `shaders/replace/sun_leaf_alpha.hlsli` for the 20
@@ -221,6 +302,21 @@ struct Ray {
     in_heap: Option<V>,
 }
 
+/// Pure-HW 2-trace `FORCE_OPAQUE` split state captured at `E` (`Kind::Trace`) and
+/// dominated through `head` / `cand` / `commit` / `out`.
+#[derive(Clone, Copy)]
+struct BackfaceSplit {
+    /// `i1`: true iff both opaque face-culled queries were free of `TRIANGLE_CULL_DISABLE`
+    /// face mismatches (false on untraced lanes and fallback lanes).
+    fast: V,
+    /// `i1`: nearest back-face hit flag (valid when `fast` is true).
+    fast_back_hit: V,
+    /// `i32` bits: nearest back-face committed `t` (0 when missed).
+    fast_back_t: V,
+    /// `i32` bits: nearest front-face committed `t` within `[tmin, back_t]` (0 when missed).
+    fast_front_t: V,
+}
+
 /// The query of a site with a candidate body, from its trace at E to its committed hit at
 /// X' ([`Kind::Trace`]).
 pub(super) struct OpenQuery {
@@ -235,6 +331,8 @@ pub(super) struct OpenQuery {
     world_origin: [V; 3],
     /// `CommittedHitSentinel` value propagated across `E -> P -> X'` (`0` until hit committed).
     committed_sentinel: V,
+    /// Present when lowered via the pure-HW 2-trace `FORCE_OPAQUE` backface split.
+    backface_split: Option<BackfaceSplit>,
 }
 
 impl<'a> Lower<'a> {
@@ -872,6 +970,12 @@ impl<'a> Lower<'a> {
             None => (tmin, clamp_tmin),
         };
         let (i32t, void) = (self.s.t.i32, self.s.t.void);
+        if is_backface_split_eligible(site, dyn_ssa) {
+            return self.ray_trace_backface_split(
+                inst, s, site, guard, target, in_heap, tmax, origin, direction, tmin, clamp_tmin,
+                ray, mask_reg, dyn_mask, skip_proc,
+            );
+        }
         let c = self.cur;
         let raw_flags = if rq_honor_opaque_b58e()
             && super::super::by_hash::current_hash() == 0xb58e_b3ca_6ee4_6427
@@ -938,8 +1042,223 @@ impl<'a> Lower<'a> {
                 hit_origin: HitOrigin::Single(s.site),
                 world_origin: origin,
                 committed_sentinel: zero,
+                backface_split: None,
             },
         );
+        Ok(())
+    }
+
+    /// Runs `Proceed()` on a static `FORCE_OPAQUE` query: a single call when
+    /// `SKIP_PROCEDURAL_PRIMITIVES` is set (triangle-only BLAS), or a capped loop otherwise.
+    fn emit_opaque_proceed(&mut self, blk: usize, rq: V, skip_proc: bool) -> usize {
+        let (i1, i32t, void) = (self.s.t.i1, self.s.t.i32, self.s.t.void);
+        if skip_proc {
+            let _ = self.s.op(blk, "rayQuery_Proceed.i1", Attr::NoUnwind, i1, 180, &[rq]);
+            return blk;
+        }
+        let done = self.s.m.new_block();
+        let cap = rq_proceed_cap();
+        if cap > 0 {
+            let (walk, cont, abort_blk) = (
+                self.s.m.new_block(),
+                self.s.m.new_block(),
+                self.s.m.new_block(),
+            );
+            let zero_i = self.s.m.i32(0);
+            let one_i = self.s.m.i32(1);
+            let cap_v = self.s.m.i32(cap);
+            self.s.m.terminate(blk, Term::Br(walk));
+            let iter = self.s.m.phi(walk, i32t);
+            let more = self.s.op(walk, "rayQuery_Proceed.i1", Attr::NoUnwind, i1, 180, &[rq]);
+            self.s.m.terminate(walk, Term::CondBr(more, cont, done));
+            let next = self.s.m.bin(cont, Bin::Add, iter, one_i);
+            let under = self.s.m.cmp(cont, pred::IULT, next, cap_v);
+            self.s.m.terminate(cont, Term::CondBr(under, walk, abort_blk));
+            self.s.m.set_phi(iter, vec![(zero_i, blk), (next, cont)]);
+            self.s.op(abort_blk, "rayQuery_Abort", Attr::NoUnwind, void, 181, &[rq]);
+            self.s.m.terminate(abort_blk, Term::Br(done));
+        } else {
+            let walk = self.s.m.new_block();
+            self.s.m.terminate(blk, Term::Br(walk));
+            let more = self.s.op(walk, "rayQuery_Proceed.i1", Attr::NoUnwind, i1, 180, &[rq]);
+            self.s.m.terminate(walk, Term::CondBr(more, walk, done));
+        }
+        done
+    }
+
+    /// Lowers an eligible `FORCE_NON_OPAQUE` `Commit::Ne(0xfe)` site at `E` into two static
+    /// pure-HW `FORCE_OPAQUE` traces:
+    /// 1. `rq_back` (`FORCE_OPAQUE | CULL_FRONT_FACING_TRIANGLES`) finds nearest back face.
+    /// 2. `rq_front` (`FORCE_OPAQUE | CULL_BACK_FACING_TRIANGLES`) finds nearest front face
+    ///    within `[tmin, back_t]` (skipped if `rq_back` hit a `CULL_DISABLE` front face).
+    /// 3. Self-verifies `CommittedTriangleFrontFace` on both committed hits; if either shows
+    ///    a `TRIANGLE_CULL_DISABLE` mismatch, traces `rq_fb` (`FORCE_NON_OPAQUE`) and enters
+    ///    the original software `Proceed()` loop seamlessly.
+    #[allow(clippy::too_many_arguments)]
+    fn ray_trace_backface_split(
+        &mut self,
+        inst: &Inst,
+        s: Synthetic,
+        site: &sites::Site,
+        guard: Option<V>,
+        target: RayTarget,
+        in_heap: Option<V>,
+        tmax: V,
+        origin: [V; 3],
+        direction: [V; 3],
+        tmin: V,
+        clamp_tmin: bool,
+        mut ray: [V; 8],
+        mask_reg: Option<V>,
+        dyn_mask: Option<(V, bool)>,
+        skip_proc: bool,
+    ) -> Result<(), Why> {
+        let (i1, i32t, f32t, void) = (self.s.t.i1, self.s.t.i32, self.s.t.f32, self.s.t.void);
+        let c = self.cur;
+        let back_flag_bits = ray_flags(
+            sites::FORCE_OPAQUE | CULL_FRONT_FACING_TRIANGLES,
+            skip_proc,
+        );
+        let front_flag_bits = ray_flags(
+            sites::FORCE_OPAQUE | CULL_BACK_FACING_TRIANGLES,
+            skip_proc,
+        );
+        let fb_flag_bits = ray_flags(sites::FORCE_NON_OPAQUE, skip_proc);
+        let flags_fb = self.s.m.i32(fb_flag_bits);
+        let rq_fb = self.s.op(c, "allocateRayQuery", Attr::NoUnwind, i32t, 178, &[flags_fb]);
+        let (mut valid, tmin, tmax) = self.ray_valid(tmin, clamp_tmin, tmax, origin, direction);
+        if let Some(in_heap) = in_heap {
+            let cc = self.cur;
+            valid = self.s.m.bin(cc, Bin::And, valid, in_heap);
+        }
+        ray[6] = self.as_int(tmin);
+        ray[7] = self.as_int(tmax);
+        let traced = match guard {
+            Some(g) => self.s.m.bin(self.cur, Bin::And, g, valid),
+            None => valid,
+        };
+        let trace = self.s.m.new_block();
+        let back_read = self.s.m.new_block();
+        let back_join = self.s.m.new_block();
+        let front_blk = self.s.m.new_block();
+        let front_read = self.s.m.new_block();
+        let front_join = self.s.m.new_block();
+        let fb_blk = self.s.m.new_block();
+        let join = self.s.m.new_block();
+        let head_c = self.cur;
+        self.s.m.terminate(head_c, Term::CondBr(traced, trace, join));
+
+        let fls = self.s.m.bool(false);
+        let tru = self.s.m.bool(true);
+        let zero = self.s.m.i32(COMMITTED_HIT_SENTINEL);
+        let one = self.s.m.i32(COMMITTED_HIT_VALUE);
+        let sentinel_first = self.s.m.i32(BACKFACE_SPLIT_SENTINEL_FIRST);
+
+        let handle = target.handle(&mut self.s, trace);
+        let mask = mask_reg.unwrap_or_else(|| self.emit_ray_mask(trace, site.mask, dyn_mask));
+
+        // Query 1: nearest back face (pure-HW static FORCE_OPAQUE | CULL_FRONT_FACING).
+        let flags_back = self.s.m.i32(back_flag_bits);
+        let rq_back = self.s.op(trace, "allocateRayQuery", Attr::NoUnwind, i32t, 178, &[flags_back]);
+        let mut back_args = vec![rq_back, handle, flags_back, mask];
+        back_args.extend(origin);
+        back_args.push(tmin);
+        back_args.extend(direction);
+        back_args.push(tmax);
+        self.s.op(trace, "rayQuery_TraceRayInline", Attr::NoUnwind, void, 179, &back_args);
+        let back_done = self.emit_opaque_proceed(trace, rq_back, skip_proc);
+        let back_status = self.s.op(back_done, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 184, &[rq_back]);
+        let back_hit = self.s.m.cmp(back_done, pred::EQ, back_status, one);
+        self.s.m.terminate(back_done, Term::CondBr(back_hit, back_read, back_join));
+
+        // V7-A3: read committed getters strictly inside hit-guarded block.
+        let back_is_front = self.s.op(back_read, "rayQuery_StateScalar.i1", Attr::ReadOnly, i1, 192, &[rq_back]);
+        let back_t_f = self.s.op(back_read, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 200, &[rq_back]);
+        let back_t_bits_r = self.s.m.cast(back_read, Cast::Bitcast, back_t_f, i32t);
+        self.s.m.terminate(back_read, Term::Br(back_join));
+
+        let fb1 = self.s.m.phi(back_join, i1);
+        self.s.m.set_phi(fb1, vec![(back_is_front, back_read), (fls, back_done)]);
+        let back_t_f_phi = self.s.m.phi(back_join, f32t);
+        self.s.m.set_phi(back_t_f_phi, vec![(back_t_f, back_read), (tmax, back_done)]);
+        let back_t_bits = self.s.m.phi(back_join, i32t);
+        self.s.m.set_phi(back_t_bits, vec![(back_t_bits_r, back_read), (zero, back_done)]);
+        self.s.m.terminate(back_join, Term::CondBr(fb1, fb_blk, front_blk));
+
+        // Query 2: nearest front face within [tmin, back_t] (pure-HW static FORCE_OPAQUE | CULL_BACK_FACING).
+        let flags_front = self.s.m.i32(front_flag_bits);
+        let rq_front = self.s.op(front_blk, "allocateRayQuery", Attr::NoUnwind, i32t, 178, &[flags_front]);
+        let mut front_args = vec![rq_front, handle, flags_front, mask];
+        front_args.extend(origin);
+        front_args.push(tmin);
+        front_args.extend(direction);
+        front_args.push(back_t_f_phi);
+        self.s.op(front_blk, "rayQuery_TraceRayInline", Attr::NoUnwind, void, 179, &front_args);
+        let front_done = self.emit_opaque_proceed(front_blk, rq_front, skip_proc);
+        let front_status = self.s.op(front_done, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 184, &[rq_front]);
+        let front_hit = self.s.m.cmp(front_done, pred::EQ, front_status, one);
+        self.s.m.terminate(front_done, Term::CondBr(front_hit, front_read, front_join));
+
+        let front_is_front = self.s.op(front_read, "rayQuery_StateScalar.i1", Attr::ReadOnly, i1, 192, &[rq_front]);
+        let front_t_f = self.s.op(front_read, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 200, &[rq_front]);
+        let front_t_bits_r = self.s.m.cast(front_read, Cast::Bitcast, front_t_f, i32t);
+        let fb2_r = self.s.m.bin(front_read, Bin::Xor, front_is_front, tru);
+        self.s.m.terminate(front_read, Term::Br(front_join));
+
+        let fb2 = self.s.m.phi(front_join, i1);
+        self.s.m.set_phi(fb2, vec![(fb2_r, front_read), (fls, front_done)]);
+        let front_hit_phi = self.s.m.phi(front_join, i1);
+        self.s.m.set_phi(front_hit_phi, vec![(tru, front_read), (fls, front_done)]);
+        let front_t_bits = self.s.m.phi(front_join, i32t);
+        self.s.m.set_phi(front_t_bits, vec![(front_t_bits_r, front_read), (zero, front_done)]);
+        self.s.m.terminate(front_join, Term::CondBr(fb2, fb_blk, join));
+
+        // Rare fallback when a TRIANGLE_CULL_DISABLE triangle slips into rq_back or rq_front.
+        let mut fb_args = vec![rq_fb, handle, flags_fb, mask];
+        fb_args.extend(origin);
+        fb_args.push(tmin);
+        fb_args.extend(direction);
+        fb_args.push(tmax);
+        self.s.op(fb_blk, "rayQuery_TraceRayInline", Attr::NoUnwind, void, 179, &fb_args);
+        self.s.m.terminate(fb_blk, Term::Br(join));
+
+        self.cur = join;
+        let fast = self.s.m.phi(join, i1);
+        self.s.m.set_phi(fast, vec![(fls, head_c), (tru, front_join), (fls, fb_blk)]);
+        let fast_back_hit = self.s.m.phi(join, i1);
+        self.s.m.set_phi(fast_back_hit, vec![(fls, head_c), (back_hit, front_join), (fls, fb_blk)]);
+        let fast_back_t = self.s.m.phi(join, i32t);
+        self.s.m.set_phi(fast_back_t, vec![(zero, head_c), (back_t_bits, front_join), (zero, fb_blk)]);
+        let fast_front_t = self.s.m.phi(join, i32t);
+        self.s.m.set_phi(fast_front_t, vec![(zero, head_c), (front_t_bits, front_join), (zero, fb_blk)]);
+
+        let fast_proceed = self.s.m.select(front_join, front_hit_phi, one, zero);
+        let fast_count = self.s.m.select(front_join, front_hit_phi, sentinel_first, zero);
+        let proceed_init = self.s.m.phi(join, i32t);
+        self.s.m.set_phi(proceed_init, vec![(zero, head_c), (fast_proceed, front_join), (one, fb_blk)]);
+        let count_init = self.s.m.phi(join, i32t);
+        self.s.m.set_phi(count_init, vec![(zero, head_c), (fast_count, front_join), (zero, fb_blk)]);
+
+        self.write_placed(inst, s.proceed_count(), count_init, None);
+        self.write_placed(inst, s.proceed(), proceed_init, None);
+        self.ray_queries.insert(
+            s.site,
+            OpenQuery {
+                rq: rq_fb,
+                traced,
+                ray,
+                hit_origin: HitOrigin::Single(s.site),
+                world_origin: origin,
+                committed_sentinel: zero,
+                backface_split: Some(BackfaceSplit {
+                    fast,
+                    fast_back_hit,
+                    fast_back_t,
+                    fast_front_t,
+                }),
+            },
+        );
+        STAT_RAYQUERY_BACKFACE_SPLIT.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 
@@ -950,29 +1269,52 @@ impl<'a> Lower<'a> {
         Ok((q.rq, q.traced, q.ray))
     }
 
+    /// The optional [`BackfaceSplit`] state for site `s`.
+    fn open_backface_split(&self, s: Synthetic) -> Result<Option<BackfaceSplit>, Why> {
+        let q = self.ray_queries.get(&s.site).ok_or("a ray query used before its trace")?;
+        Ok(q.backface_split)
+    }
+
     /// At the loop head (reached only by lanes that traced; `E` already bypassed untraced
     /// lanes straight to `out`): steps `Proceed()` with a single `RAY_QUERY_CANDIDATE_CAP`
     /// counter and returns flag 1 on candidate, else 0. Diagnostics builds count candidates.
     fn ray_proceed(&mut self, inst: &Inst, s: Synthetic) -> Result<(), Why> {
         let (rq, _, _) = self.open_query(s)?;
+        let bs = self.open_backface_split(s)?;
         let (i1, i32t, void) = (self.s.t.i1, self.s.t.i32, self.s.t.void);
         let c = self.cur;
         let count = inst.read(s.proceed_count()).ok_or("an unread ray-query candidate count")?;
         let count = self.i32_of(count)?;
+        let zero = self.s.m.i32(COMMITTED_HIT_SENTINEL);
+        let one = self.s.m.i32(1);
         let (abort, step, candidate, join) = (
             self.s.m.new_block(),
             self.s.m.new_block(),
             self.s.m.new_block(),
             self.s.m.new_block(),
         );
-        let cap = self.s.m.i32(RAY_QUERY_CANDIDATE_CAP);
-        let at_cap = self.s.m.cmp(c, pred::IUGE, count, cap);
-        self.s.m.terminate(c, Term::CondBr(at_cap, abort, step));
+        let fast_incoming = if let Some(bs) = bs {
+            let (fast_blk, slow_blk) = (self.s.m.new_block(), self.s.m.new_block());
+            self.s.m.terminate(c, Term::CondBr(bs.fast, fast_blk, slow_blk));
+            let sentinel_first = self.s.m.i32(BACKFACE_SPLIT_SENTINEL_FIRST);
+            let sentinel_done = self.s.m.i32(BACKFACE_SPLIT_SENTINEL_DONE);
+            let first_pass = self.s.m.cmp(fast_blk, pred::EQ, count, sentinel_first);
+            let fast_flag = self.s.m.select(fast_blk, first_pass, one, zero);
+            self.s.m.terminate(fast_blk, Term::Br(join));
+            let cap = self.s.m.i32(RAY_QUERY_CANDIDATE_CAP);
+            let at_cap = self.s.m.cmp(slow_blk, pred::IUGE, count, cap);
+            self.s.m.terminate(slow_blk, Term::CondBr(at_cap, abort, step));
+            Some((sentinel_done, fast_flag, fast_blk))
+        } else {
+            let cap = self.s.m.i32(RAY_QUERY_CANDIDATE_CAP);
+            let at_cap = self.s.m.cmp(c, pred::IUGE, count, cap);
+            self.s.m.terminate(c, Term::CondBr(at_cap, abort, step));
+            None
+        };
         self.s.op(abort, "rayQuery_Abort", Attr::NoUnwind, void, 181, &[rq]);
         self.s.m.terminate(abort, Term::Br(join));
         let more = self.s.op(step, "rayQuery_Proceed.i1", Attr::NoUnwind, i1, 180, &[rq]);
         self.s.m.terminate(step, Term::CondBr(more, candidate, join));
-        let one = self.s.m.i32(1);
         let next = self.s.m.bin(candidate, Bin::Add, count, one);
         if sites::counted() && !sites::is_dynamic(s.site) {
             self.body_count(candidate, s, 1);
@@ -980,10 +1322,15 @@ impl<'a> Lower<'a> {
         self.s.m.terminate(candidate, Term::Br(join));
         self.cur = join;
         let count_phi = self.s.m.phi(join, i32t);
-        self.s.m.set_phi(count_phi, vec![(count, abort), (count, step), (next, candidate)]);
         let flag = self.s.m.phi(join, i32t);
-        let zero = self.s.m.i32(COMMITTED_HIT_SENTINEL);
-        self.s.m.set_phi(flag, vec![(zero, abort), (zero, step), (one, candidate)]);
+        let mut count_in = vec![(count, abort), (count, step), (next, candidate)];
+        let mut flag_in = vec![(zero, abort), (zero, step), (one, candidate)];
+        if let Some((sentinel_done, fast_flag, fast_blk)) = fast_incoming {
+            count_in.push((sentinel_done, fast_blk));
+            flag_in.push((fast_flag, fast_blk));
+        }
+        self.s.m.set_phi(count_phi, count_in);
+        self.s.m.set_phi(flag, flag_in);
         // `W18D-5`: keep `q.committed_sentinel` pointing at `E`'s dominating `zero` so direct
         // `E -> out` (untraced) and `commit/back -> out` (accept-first) edges stay SSA-valid.
         STAT_RAYQUERY_PHI_HIT_ORIGIN.fetch_add(1, Ordering::Relaxed);
@@ -1017,54 +1364,112 @@ impl<'a> Lower<'a> {
     fn ray_candidate(&mut self, inst: &Inst, b: usize, i: usize, s: Synthetic, site: &sites::Site) -> Result<(), Why> {
         let body = site.body.as_ref().ok_or("a candidate at a site without a body")?;
         let (rq, _, _) = self.open_query(s)?;
-        let (i1, f32t) = (self.s.t.i1, self.s.t.f32);
+        let bs = self.open_backface_split(s)?;
+        let (i1, i32t, f32t) = (self.s.t.i1, self.s.t.i32, self.s.t.f32);
         let guard = self.guard(b, i)?;
         let gate = self.begin_guarded(guard);
-        let c = self.cur;
         let zero = self.s.m.i32(0);
-        let needs_t = body.candidates.iter().any(|o| o.1 == Meaning::T);
-        let needs_front = body
-            .candidates
-            .iter()
-            .any(|o| matches!(o.1, Meaning::HitKind | Meaning::Facing));
-        let t = needs_t.then(|| self.s.op(c, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 199, &[rq]));
-        let front = needs_front.then(|| self.s.op(c, "rayQuery_StateScalar.i1", Attr::ReadOnly, i1, 191, &[rq]));
-        let bary = body
-            .candidates
-            .iter()
-            .any(|o| matches!(o.1, Meaning::BaryI | Meaning::BaryJ))
-            .then(|| self.query_barycentrics(c, rq, false));
+        let one = self.s.m.i32(1);
         let mut regs = Vec::new();
         let mut values = Vec::new();
-        for &(reg, meaning) in body.candidates {
-            let v = match meaning {
-                Meaning::T => self.as_int(t.ok_or("candidate t not read")?),
-                Meaning::HitKind => self.hit_kind(c, front.ok_or("candidate front not read")?),
-                Meaning::Hit | Meaning::Instance => self.s.m.i32(1),
-                Meaning::BaryI | Meaning::BaryJ => {
-                    let [bi, bj] = bary.ok_or("barycentrics not read")?;
-                    self.as_int(if meaning == Meaning::BaryI { bi } else { bj })
-                }
-                Meaning::Zero => zero,
-                Meaning::Facing => {
-                    let f = front.ok_or("candidate front not read")?;
-                    let plus = self.s.m.f32(1.0f32.to_bits());
-                    let minus = self.s.m.f32((-1.0f32).to_bits());
-                    let facing = self.s.m.select(c, f, plus, minus);
-                    self.as_int(facing)
-                }
-                Meaning::CommittedTOrEntry | Meaning::Offset | Meaning::Stack => {
-                    return Err("a candidate register the query cannot give");
-                }
-            };
-            regs.push(Reg::V(reg));
-            values.push((v, zero));
-        }
-        let cand_fields: Vec<Reg> = s.candidate_fields().into_iter().collect();
-        if !cand_fields.is_empty() {
-            for (reg, v) in cand_fields.into_iter().zip(self.query_fields(c, rq, false).0) {
+        if let Some(bs) = bs {
+            // Fast path synthesizes the nearest front-face candidate directly from `bs.fast_front_t`
+            // with zero `RayQuery` getter ops; fallback reads from `rq_fb`.
+            let entry = self.cur;
+            let (fast_blk, slow_blk, merge_blk) = (
+                self.s.m.new_block(),
+                self.s.m.new_block(),
+                self.s.m.new_block(),
+            );
+            self.s.m.terminate(entry, Term::CondBr(bs.fast, fast_blk, slow_blk));
+            let needs_t = body.candidates.iter().any(|o| o.1 == Meaning::T);
+            let needs_front = body
+                .candidates
+                .iter()
+                .any(|o| matches!(o.1, Meaning::HitKind | Meaning::Facing));
+            let t = needs_t.then(|| self.s.op(slow_blk, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 199, &[rq]));
+            let front = needs_front.then(|| self.s.op(slow_blk, "rayQuery_StateScalar.i1", Attr::ReadOnly, i1, 191, &[rq]));
+            let fe = self.s.m.i32(0xFE);
+            let plus_one_bits = self.s.m.i32(1.0f32.to_bits());
+            let plus = self.s.m.f32(1.0f32.to_bits());
+            let minus = self.s.m.f32((-1.0f32).to_bits());
+            for &(reg, meaning) in body.candidates {
+                let (fast_v, slow_v) = match meaning {
+                    Meaning::T => (
+                        bs.fast_front_t,
+                        self.s.m.cast(slow_blk, Cast::Bitcast, t.ok_or("candidate t not read")?, i32t),
+                    ),
+                    Meaning::HitKind => (
+                        fe,
+                        self.hit_kind(slow_blk, front.ok_or("candidate front not read")?),
+                    ),
+                    Meaning::Hit | Meaning::Instance => (one, one),
+                    Meaning::Zero => (zero, zero),
+                    Meaning::Facing => {
+                        let f = front.ok_or("candidate front not read")?;
+                        let facing = self.s.m.select(slow_blk, f, plus, minus);
+                        (plus_one_bits, self.s.m.cast(slow_blk, Cast::Bitcast, facing, i32t))
+                    }
+                    Meaning::BaryI | Meaning::BaryJ | Meaning::CommittedTOrEntry | Meaning::Offset | Meaning::Stack => {
+                        return Err("a candidate register the backface split cannot give");
+                    }
+                };
+                let phi = self.s.m.phi(merge_blk, i32t);
+                self.s.m.set_phi(phi, vec![(fast_v, fast_blk), (slow_v, slow_blk)]);
+                regs.push(Reg::V(reg));
+                values.push((phi, zero));
+            }
+            self.s.m.terminate(fast_blk, Term::Br(merge_blk));
+            self.s.m.terminate(slow_blk, Term::Br(merge_blk));
+            self.cur = merge_blk;
+            for reg in s.candidate_fields() {
                 regs.push(reg);
+                values.push((zero, zero));
+            }
+        } else {
+            let c = self.cur;
+            let needs_t = body.candidates.iter().any(|o| o.1 == Meaning::T);
+            let needs_front = body
+                .candidates
+                .iter()
+                .any(|o| matches!(o.1, Meaning::HitKind | Meaning::Facing));
+            let t = needs_t.then(|| self.s.op(c, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 199, &[rq]));
+            let front = needs_front.then(|| self.s.op(c, "rayQuery_StateScalar.i1", Attr::ReadOnly, i1, 191, &[rq]));
+            let bary = body
+                .candidates
+                .iter()
+                .any(|o| matches!(o.1, Meaning::BaryI | Meaning::BaryJ))
+                .then(|| self.query_barycentrics(c, rq, false));
+            for &(reg, meaning) in body.candidates {
+                let v = match meaning {
+                    Meaning::T => self.as_int(t.ok_or("candidate t not read")?),
+                    Meaning::HitKind => self.hit_kind(c, front.ok_or("candidate front not read")?),
+                    Meaning::Hit | Meaning::Instance => one,
+                    Meaning::BaryI | Meaning::BaryJ => {
+                        let [bi, bj] = bary.ok_or("barycentrics not read")?;
+                        self.as_int(if meaning == Meaning::BaryI { bi } else { bj })
+                    }
+                    Meaning::Zero => zero,
+                    Meaning::Facing => {
+                        let f = front.ok_or("candidate front not read")?;
+                        let plus = self.s.m.f32(1.0f32.to_bits());
+                        let minus = self.s.m.f32((-1.0f32).to_bits());
+                        let facing = self.s.m.select(c, f, plus, minus);
+                        self.as_int(facing)
+                    }
+                    Meaning::CommittedTOrEntry | Meaning::Offset | Meaning::Stack => {
+                        return Err("a candidate register the query cannot give");
+                    }
+                };
+                regs.push(Reg::V(reg));
                 values.push((v, zero));
+            }
+            let cand_fields: Vec<Reg> = s.candidate_fields().into_iter().collect();
+            if !cand_fields.is_empty() {
+                for (reg, v) in cand_fields.into_iter().zip(self.query_fields(c, rq, false).0) {
+                    regs.push(reg);
+                    values.push((v, zero));
+                }
             }
         }
         let out = self.end_guarded(gate, &values);
@@ -1086,6 +1491,7 @@ impl<'a> Lower<'a> {
     fn ray_commit(&mut self, inst: &Inst, b: usize, i: usize, s: Synthetic, site: &sites::Site) -> Result<(), Why> {
         let body = site.body.as_ref().ok_or("a commit at a site without a body")?;
         let (rq, _, _) = self.open_query(s)?;
+        let bs = self.open_backface_split(s)?;
         let void = self.s.t.void;
         let guard = self.guard(b, i)?;
         let d = inst.read(Reg::V(body.decision)).ok_or("an unread decision register")?;
@@ -1113,6 +1519,13 @@ impl<'a> Lower<'a> {
                 Some(g) => self.s.m.bin(c, Bin::And, g, console_yes),
                 None => console_yes,
             }
+        };
+        let yes = if let Some(bs) = bs {
+            let tru = self.s.m.bool(true);
+            let not_fast = self.s.m.bin(self.cur, Bin::Xor, bs.fast, tru);
+            self.s.m.bin(self.cur, Bin::And, not_fast, yes)
+        } else {
+            yes
         };
         let dec_blk = self.cur;
         let (commit, join) = (self.s.m.new_block(), self.s.m.new_block());
@@ -1673,7 +2086,48 @@ impl<'a> Lower<'a> {
         } else {
             None
         };
-        let (j, out, sentinel_phi) = if extended {
+        let bs = self.open_backface_split(s)?;
+        let (j, out, sentinel_phi) = if let Some(bs) = bs {
+            // Fast path reads the nearest back face directly from `E`'s phis (zero
+            // `rayQuery_StateScalar` calls); fallback queries `rq_fb`.
+            let (i1, f32t) = (self.s.t.i1, self.s.t.f32);
+            let (fast_blk, fb_blk, merge_blk) = (
+                self.s.m.new_block(),
+                self.s.m.new_block(),
+                self.s.m.new_block(),
+            );
+            self.s.m.terminate(c, Term::CondBr(bs.fast, fast_blk, fb_blk));
+            let fls = self.s.m.bool(false);
+            let one = self.s.m.i32(COMMITTED_HIT_VALUE);
+            let zero = self.s.m.i32(COMMITTED_HIT_SENTINEL);
+            let no_t = self.s.m.f32(0);
+            let fast_hit = self.s.m.select(fast_blk, run, bs.fast_back_hit, fls);
+            let fast_sent = self.s.m.select(fast_blk, fast_hit, one, zero);
+            let fast_t = needs_t.then(|| {
+                let bt = self.s.m.cast(fast_blk, Cast::Bitcast, bs.fast_back_t, f32t);
+                self.s.m.select(fast_blk, run, bt, no_t)
+            });
+            self.s.m.terminate(fast_blk, Term::Br(merge_blk));
+
+            let (fb_join, fb_phis) =
+                self.committed_record(fb_blk, run, rq, needs_t, false, false, false, false);
+            let fb_sent = self.s.m.select(fb_join, fb_phis[0], one, zero);
+            self.s.m.terminate(fb_join, Term::Br(merge_blk));
+
+            let hit_phi = self.s.m.phi(merge_blk, i1);
+            self.s.m.set_phi(hit_phi, vec![(fast_hit, fast_blk), (fb_phis[0], fb_join)]);
+            let sent_phi = self.s.m.phi(merge_blk, i32t);
+            self.s.m.set_phi(sent_phi, vec![(fast_sent, fast_blk), (fb_sent, fb_join)]);
+            let mut phis = Vec::with_capacity(1 + usize::from(needs_t));
+            phis.push(hit_phi);
+            if let Some(ft) = fast_t {
+                let t_phi = self.s.m.phi(merge_blk, f32t);
+                self.s.m.set_phi(t_phi, vec![(ft, fast_blk), (fb_phis[1], fb_join)]);
+                phis.push(t_phi);
+            }
+            STAT_RAYQUERY_PHI_HIT_ORIGIN.fetch_add(1, Ordering::Relaxed);
+            (merge_blk, phis, sent_phi)
+        } else if extended {
             let (i1, f32t) = (self.s.t.i1, self.s.t.f32);
             let test = self.s.m.new_block();
             let read = self.s.m.new_block();
@@ -1767,7 +2221,12 @@ impl<'a> Lower<'a> {
         let bary_count = 2 * usize::from(needs_bary);
         let bary: Vec<V> = out[cursor..cursor + bary_count].iter().map(|&v| self.as_int(v)).collect();
         cursor += bary_count;
-        let fields: Vec<V> = out[cursor..].to_vec();
+        let bs_active = bs.is_some();
+        let fields: Vec<V> = if bs_active {
+            vec![zero; commit_fields.len()]
+        } else {
+            out[cursor..].to_vec()
+        };
         let kind = front.map(|f| self.hit_kind(j, f));
         let (mut regs, mut vals) = (Vec::new(), Vec::new());
         for &(reg, meaning) in site.outputs {
@@ -2812,5 +3271,367 @@ mod tests {
 
         assert!(miss_fail.is_empty(), "MISS failures:\n{}", miss_fail.join("\n"));
         assert!(bmg_fail.is_empty(), "BMG failures:\n{}", bmg_fail.join("\n"));
+    }
+
+    fn make_eligible_site() -> sites::Site {
+        static OUTS: &[(u8, Meaning)] = &[
+            (31, Meaning::Hit),
+            (16, Meaning::CommittedTOrEntry),
+            (49, Meaning::Zero),
+        ];
+        static CANDS: &[(u8, Meaning)] = &[
+            (46, Meaning::T),
+            (50, Meaning::HitKind),
+            (52, Meaning::Zero),
+            (29, Meaning::Hit),
+        ];
+        sites::Site {
+            entry: 0x2ff0,
+            exit: 0x3818,
+            test: 0x329c,
+            bottom: None,
+            ray: [16, 34, 36, 43, 33, 35, 38],
+            view: 0x2ef4,
+            roots: &[],
+            flags: sites::FORCE_NON_OPAQUE,
+            lane_flags: None,
+            mask: 0xff,
+            tmin: Tmin::Const(0.0),
+            outputs: OUTS,
+            loads: &[],
+            body: Some(sites::Body {
+                c: 0x3694,
+                j: 0x36b0,
+                decision: 50,
+                commit: sites::Commit::Ne(0xfe),
+                candidates: CANDS,
+                loads: &[],
+                scalars: &[],
+            }),
+            group: &[],
+        }
+    }
+
+    #[test]
+    fn backface_split_eligibility_predicate() {
+        let prev = TEST_RQ_BACKFACE_SPLIT.replace(Some(true));
+        let base = make_eligible_site();
+        assert!(is_backface_split_eligible(&base, None));
+
+        // Kill-switch off disables eligibility.
+        TEST_RQ_BACKFACE_SPLIT.set(Some(false));
+        assert!(!is_backface_split_eligible(&base, None));
+        TEST_RQ_BACKFACE_SPLIT.set(Some(true));
+
+        // Wrong commit kind.
+        let mut s = base.clone();
+        s.body.as_mut().unwrap().commit = sites::Commit::Eq(0xfe);
+        assert!(!is_backface_split_eligible(&s, None));
+        s.body.as_mut().unwrap().commit = sites::Commit::Ne(0xff);
+        assert!(!is_backface_split_eligible(&s, None));
+
+        // Wrong flags (not exact FORCE_NON_OPAQUE).
+        let mut s = base.clone();
+        s.flags = sites::CULL_BACK_FACING_TRIANGLES;
+        assert!(!is_backface_split_eligible(&s, None));
+        s.flags = sites::FORCE_NON_OPAQUE | sites::ACCEPT_FIRST_HIT_AND_END_SEARCH;
+        assert!(!is_backface_split_eligible(&s, None));
+
+        // lane_flags or dynamic SSA present.
+        let mut s = base.clone();
+        s.lane_flags = Some(12);
+        assert!(!is_backface_split_eligible(&s, None));
+        let dyn_ssa = DynamicSsa {
+            flags_static: sites::FORCE_NON_OPAQUE,
+            flags: SsaU32::Const(sites::FORCE_NON_OPAQUE),
+            mask: SsaU32::Const(0xff),
+            mask_shifted_24: false,
+            tmin: Tmin::Const(0.0),
+        };
+        assert!(!is_backface_split_eligible(&base, Some(dyn_ssa)));
+
+        // Non-empty site loads, body loads, or group.
+        static FAKE_LOADS: &[(usize, sites::Field)] = &[(0x100, sites::Field::InstanceId)];
+        let mut s = base.clone();
+        s.loads = FAKE_LOADS;
+        assert!(!is_backface_split_eligible(&s, None));
+        let mut s = base.clone();
+        s.body.as_mut().unwrap().loads = FAKE_LOADS;
+        assert!(!is_backface_split_eligible(&s, None));
+        let mut s = base.clone();
+        s.group = &[1];
+        assert!(!is_backface_split_eligible(&s, None));
+
+        // Disallowed output, candidate, or scalar meanings.
+        static BAD_OUTS: &[(u8, Meaning)] = &[(31, Meaning::HitKind)];
+        let mut s = base.clone();
+        s.outputs = BAD_OUTS;
+        assert!(!is_backface_split_eligible(&s, None));
+        static BAD_CANDS: &[(u8, Meaning)] = &[(46, Meaning::BaryI)];
+        let mut s = base.clone();
+        s.body.as_mut().unwrap().candidates = BAD_CANDS;
+        assert!(!is_backface_split_eligible(&s, None));
+        static OK_SCALARS: &[(u8, Meaning)] = &[(32, Meaning::Zero)];
+        static BAD_SCALARS: &[(u8, Meaning)] = &[(32, Meaning::Instance)];
+        let mut s = base.clone();
+        s.body.as_mut().unwrap().scalars = OK_SCALARS;
+        assert!(is_backface_split_eligible(&s, None));
+        s.body.as_mut().unwrap().scalars = BAD_SCALARS;
+        assert!(!is_backface_split_eligible(&s, None));
+
+        // Body size guard (j > c && j - c <= 64).
+        let mut s = base.clone();
+        s.body.as_mut().unwrap().j = s.body.as_ref().unwrap().c;
+        assert!(!is_backface_split_eligible(&s, None));
+        s.body.as_mut().unwrap().j = s.body.as_ref().unwrap().c + 65;
+        assert!(!is_backface_split_eligible(&s, None));
+        s.body.as_mut().unwrap().j = s.body.as_ref().unwrap().c + 64;
+        assert!(is_backface_split_eligible(&s, None));
+
+        // No body.
+        let mut s = base.clone();
+        s.body = None;
+        assert!(!is_backface_split_eligible(&s, None));
+
+        TEST_RQ_BACKFACE_SPLIT.set(prev);
+    }
+
+    /// Real-corpus validation of all 18 shaders / 26 `Commit::Ne(0xfe)` sites across
+    /// `nv_w32`, `amd_w32`, and `amd_w64` using `TEST_RQ_BACKFACE_SPLIT` to compare `=0`
+    /// vs `=1` in one binary, verifying `STAT_RAYQUERY_BACKFACE_SPLIT == 26` per target,
+    /// `dxil.dll val=OK`, `0` allocas, `0` SM6 `isfinite()`, and dumping `nv_w32` `~b` DXILs.
+    #[test]
+    #[ignore = "NS3-5.1 offline retail validation of 18 backface-split shaders (26 sites)"]
+    fn ns3_51_backface_split_corpus_18() {
+        use std::collections::{BTreeMap, HashSet};
+        use std::path::PathBuf;
+        use crate::dxbc::Container;
+        use crate::emit::sites;
+        use crate::emit::validator::Validator;
+
+        const SHADERS_18: &[&str] = &[
+            "08e50a381bf0a55d",
+            "0f9382de73901605",
+            "0fa0a1fcb90a8d21",
+            "306e8053bb5c7b83",
+            "3592426e3e9142d8",
+            "381ef16494cc782d",
+            "3adb6fc86da11a5b",
+            "41d9434155880e8a",
+            "6d7fe7745ab9c6d8",
+            "8e5d070d8d4793ea",
+            "9ac4b1d124bf5473",
+            "a74a0746279f960d",
+            "aeb93e0888250bd3",
+            "b58eb3ca6ee46427",
+            "ca91c1392fd098a4",
+            "d5f6125b52723fc9",
+            "f22a76fcb967ee59",
+            "f76abe011ea678b3",
+        ];
+        const DUMP_3: &[&str] = &[
+            "f22a76fcb967ee59",
+            "3592426e3e9142d8",
+            "b58eb3ca6ee46427",
+        ];
+
+        fn translate_strict(raw: &[u8]) -> Result<crate::emit::HostShader, String> {
+            let c = Container::parse(raw).map_err(|e| format!("parse: {e}"))?;
+            let mut native = crate::emit::translated_program(&c).map_err(|e| format!("decode: {e}"))?;
+            crate::emit::postfx::apply(&mut native);
+            let p = crate::spill::build(&native).map_err(|e| format!("spill: {e}"))?;
+            let q = sites::substituted(&c, &native, &p)
+                .ok_or_else(|| "sites::substituted returned None".to_owned())?;
+            crate::emit::translate_built(&c, &native, &q)
+                .map_err(|e| format!("translate_built: {e}"))
+        }
+
+        fn dump_dxil_ir(dxil: &[u8], tag: &str) -> String {
+            let tmp = std::env::temp_dir().join(format!("ns3-51-bs-{tag}-{}.dxil", std::process::id()));
+            std::fs::write(&tmp, dxil).expect("write temp dxil");
+            let dxc = r"C:\Program Files (x86)\Windows Kits\10\bin\10.0.26100.0\x64\dxc.exe";
+            let out = std::process::Command::new(dxc)
+                .args(["-dumpbin"])
+                .arg(&tmp)
+                .output()
+                .expect("run dxc -dumpbin");
+            let _ = std::fs::remove_file(&tmp);
+            assert!(
+                out.status.success(),
+                "dxc -dumpbin failed for {tag}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        }
+
+        fn count_insts(disasm: &str) -> usize {
+            disasm
+                .lines()
+                .filter(|l| {
+                    let t = l.trim_start();
+                    !t.is_empty()
+                        && !t.starts_with(';')
+                        && !t.starts_with('!')
+                        && !t.starts_with("define ")
+                        && !t.starts_with("declare ")
+                        && !t.starts_with("attributes ")
+                        && !t.starts_with("target ")
+                        && !t.starts_with("source_filename")
+                        && !t.starts_with('%')
+                        || t.contains(" = ")
+                        || t.starts_with("call ")
+                        || t.starts_with("br ")
+                        || t.starts_with("ret ")
+                        || t.starts_with("switch ")
+                        || t.starts_with("store ")
+                })
+                .filter(|l| {
+                    let t = l.trim_start();
+                    !t.starts_with(";")
+                        && !t.starts_with("!")
+                        && !t.starts_with("define ")
+                        && !t.starts_with("declare ")
+                        && !t.starts_with("attributes ")
+                        && !t.starts_with("target ")
+                        && !t.starts_with("source_filename")
+                        && !t.starts_with('%')
+                            || t.contains(" = ")
+                })
+                .filter(|l| {
+                    let t = l.trim_start();
+                    !t.starts_with("%dx.types.") && !t.starts_with("%struct.")
+                })
+                .count()
+        }
+
+        let local = std::env::var("LOCALAPPDATA").expect("LOCALAPPDATA");
+        let catalog = PathBuf::from(local).join(r"larp\cache\pipelines\created-shaders.bin");
+        let bytes = std::fs::read(&catalog).expect("read created-shaders.bin");
+        let mut rest = bytes.strip_prefix(b"VICPSHD1").expect("VICPSHD1 magic");
+        let mut need: HashSet<&str> = SHADERS_18.iter().copied().collect();
+        let mut containers: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+        while let Some((len, tail)) = rest.split_first_chunk::<4>() {
+            let n = u32::from_le_bytes(*len) as usize;
+            let Some((c, tail)) = tail.split_at_checked(n) else { break };
+            let h = blake3::hash(c).to_hex();
+            let short = &h[..16];
+            if need.remove(short) {
+                containers.insert(short.to_owned(), c.to_vec());
+                if need.is_empty() {
+                    break;
+                }
+            }
+            rest = tail;
+        }
+        assert!(need.is_empty(), "Missing retail containers: {need:?}");
+
+        let val_path = Validator::default_path().expect("dxil.dll not found");
+        let mut validator = Validator::load(Some(&val_path)).expect("load dxil.dll");
+        let dump_dir = PathBuf::from(r"C:\projects\GTAVI CL\runs\replace-bisect\ns3-51-w2-backface-dxil");
+        std::fs::create_dir_all(&dump_dir).expect("create dump dir");
+
+        let prev_nv = super::super::TEST_HOST_NVIDIA.get();
+        let prev_amd = super::super::TEST_HOST_AMD.get();
+        let prev_amd_win = super::super::TEST_HOST_AMD_WINDOWS.get();
+        let prev_w32 = super::super::TEST_HOST_WAVE32.get();
+        let prev_bs = TEST_RQ_BACKFACE_SPLIT.get();
+        let prev_rt_tier = crate::emit::host_rt_tier();
+        crate::emit::set_host_rt_tier(11);
+        sites::set_host_rt_mode(true, sites::TrianglePositions::Pool, false);
+
+        let targets = [
+            ("nv_w32", true, false, false, true),
+            ("amd_w32", false, true, true, true),
+            ("amd_w64", false, true, true, false),
+        ];
+        let mut fails = Vec::new();
+        for (tname, nv, amd, amd_win, w32) in targets {
+            super::super::TEST_HOST_NVIDIA.set(Some(nv));
+            super::super::TEST_HOST_AMD.set(Some(amd));
+            super::super::TEST_HOST_AMD_WINDOWS.set(Some(amd_win));
+            super::super::TEST_HOST_WAVE32.set(Some(w32));
+
+            let before_stat = rayquery_backface_split_count();
+            let mut ok_count = 0usize;
+            for &h in SHADERS_18 {
+                let raw = containers.get(h).expect("container");
+                TEST_RQ_BACKFACE_SPLIT.set(Some(false));
+                let base_hs = match translate_strict(raw) {
+                    Ok(mut hs) => {
+                        let _ = validator.validate(&mut hs.dxil);
+                        hs
+                    }
+                    Err(e) => {
+                        fails.push(format!("{tname} {h} base err: {e}"));
+                        continue;
+                    }
+                };
+                let base_ir = dump_dxil_ir(&base_hs.dxil, &format!("{tname}-{h}-off"));
+
+                TEST_RQ_BACKFACE_SPLIT.set(Some(true));
+                let mut split_hs = match translate_strict(raw) {
+                    Ok(hs) => hs,
+                    Err(e) => {
+                        fails.push(format!("{tname} {h} split err: {e}"));
+                        continue;
+                    }
+                };
+                let val_res = validator.validate(&mut split_hs.dxil);
+                let split_ir = dump_dxil_ir(&split_hs.dxil, &format!("{tname}-{h}-on"));
+                let allocas = split_ir.matches(" alloca ").count();
+                let isfin = split_ir.matches("isfinite").count();
+                let rq_alloc_0 = base_ir.matches("call i32 @dx.op.allocateRayQuery").count();
+                let rq_alloc_1 = split_ir.matches("call i32 @dx.op.allocateRayQuery").count();
+                let rq_proc_0 = base_ir.matches("call i1 @dx.op.rayQuery_Proceed.i1").count();
+                let rq_proc_1 = split_ir.matches("call i1 @dx.op.rayQuery_Proceed.i1").count();
+                let rq_trace_0 = base_ir.matches("@dx.op.rayQuery_TraceRayInline").count();
+                let rq_trace_1 = split_ir.matches("@dx.op.rayQuery_TraceRayInline").count();
+                let blocks_0 = base_ir.matches("; <label>:").count();
+                let blocks_1 = split_ir.matches("; <label>:").count();
+                let insts_0 = count_insts(&base_ir);
+                let insts_1 = count_insts(&split_ir);
+                let ok = val_res.is_ok() && allocas == 0 && isfin == 0;
+                println!(
+                    "BS {tname:7} {h}: val={} bytes={}->{} insts={}->{} blks={}->{} rq_alloc={}->{} trace={}->{} proc={}->{} allocas={allocas} isfin={isfin}",
+                    if val_res.is_ok() { "OK" } else { "ERR" },
+                    base_hs.dxil.len(),
+                    split_hs.dxil.len(),
+                    insts_0,
+                    insts_1,
+                    blocks_0,
+                    blocks_1,
+                    rq_alloc_0,
+                    rq_alloc_1,
+                    rq_trace_0,
+                    rq_trace_1,
+                    rq_proc_0,
+                    rq_proc_1,
+                );
+                if ok {
+                    ok_count += 1;
+                } else {
+                    fails.push(format!("{tname} {h}: val={val_res:?} allocas={allocas} isfin={isfin}"));
+                }
+                if tname == "nv_w32" && DUMP_3.contains(&h) {
+                    let out_path = dump_dir.join(format!("{h}.compute.dxil"));
+                    std::fs::write(&out_path, &split_hs.dxil).expect("write dumped dxil");
+                    println!("  DUMPED {}", out_path.display());
+                }
+            }
+            let delta = rayquery_backface_split_count() - before_stat;
+            println!("=== {tname}: {ok_count}/{} val=OK, STAT_RAYQUERY_BACKFACE_SPLIT delta={delta} ===", SHADERS_18.len());
+            if delta != 26 {
+                fails.push(format!("{tname}: expected STAT_RAYQUERY_BACKFACE_SPLIT delta=26, got {delta}"));
+            }
+        }
+
+        super::super::TEST_HOST_NVIDIA.set(prev_nv);
+        super::super::TEST_HOST_AMD.set(prev_amd);
+        super::super::TEST_HOST_AMD_WINDOWS.set(prev_amd_win);
+        super::super::TEST_HOST_WAVE32.set(prev_w32);
+        TEST_RQ_BACKFACE_SPLIT.set(prev_bs);
+        crate::emit::set_host_rt_tier(prev_rt_tier);
+
+        assert!(fails.is_empty(), "Backface split failures:\n{}", fails.join("\n"));
     }
 }
