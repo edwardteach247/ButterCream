@@ -1597,6 +1597,9 @@ extern "C" fn log_mem6_shutdown() {
         let c = mem6_counters();
         let ring = crate::copyback::readbacks::ring_totals();
         let (pr_calls, pr_bufs) = crate::copyback::post_read_barrier_totals();
+        let (rb_skipped, rb_direct) = crate::copyback::readbacks::stage0_counters();
+        let mem_faults = crate::memory::faults_seen();
+        let wc_saved = crate::wcheap::shadow_bytes_saved();
         tracing::info!(
             shadow_merge_piece_bytes = c.merge_piece_bytes,
             shadow_merge_piece_calls = c.merge_piece_calls,
@@ -1614,6 +1617,10 @@ extern "C" fn log_mem6_shutdown() {
             ring_demoted_conflicts = ring.demoted_conflicts,
             post_read_barriers = pr_calls,
             post_read_sources = pr_bufs,
+            readback_hash_scans_skipped = rb_skipped,
+            readback_direct_landings = rb_direct,
+            memory_faults_seen = mem_faults,
+            wcheap_shadow_bytes_saved = wc_saved,
             "FN2-MEM.6 shutdown summary"
         );
         if readback_audit_enabled()
@@ -2804,14 +2811,25 @@ pub(crate) fn mem6_periodic_log() {
         return;
     }
     static LAST_MEM6: Mutex<Option<Mem6Counters>> = Mutex::new(None);
+    static LAST_NS3_24: Mutex<Option<(u64, u64, u64, u64)>> = Mutex::new(None);
     let now = mem6_counters();
+    let (rb_skipped, rb_direct) = crate::copyback::readbacks::stage0_counters();
+    let mem_faults = crate::memory::faults_seen();
+    let wc_saved = crate::wcheap::shadow_bytes_saved();
+    let ns3_now = (rb_skipped, rb_direct, mem_faults, wc_saved);
     let prev = {
         let mut last = LAST_MEM6.lock().unwrap_or_else(|e| e.into_inner());
         let prev = *last;
         *last = Some(now);
         prev
     };
-    let changed = prev.is_none_or(|p| p != now);
+    let ns3_changed = {
+        let mut last = LAST_NS3_24.lock().unwrap_or_else(|e| e.into_inner());
+        let changed = *last != Some(ns3_now);
+        *last = Some(ns3_now);
+        changed
+    };
+    let changed = prev.is_none_or(|p| p != now) || ns3_changed;
     if changed {
         let p = prev.unwrap_or(Mem6Counters {
             merge_piece_bytes: 0,
@@ -2846,6 +2864,10 @@ pub(crate) fn mem6_periodic_log() {
             ring_demoted_conflicts = ring.demoted_conflicts,
             post_read_barriers = pr_calls,
             post_read_sources = pr_bufs,
+            readback_hash_scans_skipped = rb_skipped,
+            readback_direct_landings = rb_direct,
+            memory_faults_seen = mem_faults,
+            wcheap_shadow_bytes_saved = wc_saved,
             "FN2-MEM.6 readback/diff counters"
         );
         if readback_audit_enabled() {
@@ -4400,9 +4422,16 @@ impl Shadow {
         matches!(raw.map(str::trim), Some("1" | "true" | "TRUE" | "on" | "ON"))
     }
 
-    fn owned_copy(start: u64, len: u64, window: bool, taken_ring: bool) -> Option<Shadow> {
+    fn owned_copy(start: u64, len: u64, window: bool, taken_ring: bool, initial_data: bool) -> Option<Shadow> {
         let size = len.next_multiple_of(1 << 16);
         let taken = !window && crate::regions::in_taken(start as usize, len as usize);
+        let single_backing = crate::wcheap::should_route_single_backing(
+            crate::wcheap::contract_all_enabled(),
+            taken,
+            taken_ring,
+            initial_data,
+            len,
+        );
         let readback = if taken {
             crate::copyback::readbacks::of(start as usize, len as usize)
         } else {
@@ -4415,8 +4444,7 @@ impl Shadow {
             }
             buffer
         });
-        let direct_taken_slab = if taken
-            && taken_ring
+        let direct_taken_slab = if single_backing
             && pooled.is_none()
             && !window
             && readback.is_none()
@@ -4431,8 +4459,7 @@ impl Shadow {
             None
         };
         let direct_taken = if direct_taken_slab.is_none()
-            && taken
-            && taken_ring
+            && single_backing
             && pooled.is_none()
             && !window
             && readback.is_none()
@@ -4476,7 +4503,8 @@ impl Shadow {
             (shadow, slot_len)
         } else if let Some((buffer, direct, zeroed)) = direct_taken {
             crate::host::name(&buffer, || {
-                format!("title memory {start:#x}+{len:#x}, taken ring (GPU_UPLOAD direct)")
+                let kind = if taken_ring { "taken ring" } else { "wcheap write-once" };
+                format!("title memory {start:#x}+{len:#x}, {kind} (GPU_UPLOAD direct)")
             });
             // SAFETY: a live buffer.
             let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -6396,6 +6424,14 @@ impl<'a, S> HoldingEntry<'a, S> {
         match self {
             Self::Map(e) => e.taken_ring,
             Self::Wide(w) => w.taken_ring,
+        }
+    }
+
+    #[inline(always)]
+    fn upload(self) -> bool {
+        match self {
+            Self::Map(e) => e.upload,
+            Self::Wide(_) => false,
         }
     }
 }
@@ -12360,7 +12396,7 @@ enum Plan {
     Uploaded(Arc<crate::bufobj::Object>),
     /// Memory the GPU owns (`crate::regions::owned`): a copy in the card's
     /// memory and nothing else ([`Shadow::owned_copy`]).
-    Owned { taken_ring: bool },
+    Owned { taken_ring: bool, initial_data: bool },
     /// The title's graphics heap while it is fed (`crate::heapfeed`): the
     /// fed heap's copy, which the heap's title buffer `[.0, .1)` is made
     /// and filled as if it is not yet ([`fed_for`]).
@@ -12666,7 +12702,10 @@ fn lookup_impl<const NEED_BOUNDED: bool>(address: u64, len: u64, end: u64) -> Op
                 // for any title buffer.
                 Some(object) if object.in_class() => Plan::Uploaded(object.clone()),
                 _ if crate::regions::owned(key.0 as usize, bytes as usize) => {
-                    Plan::Owned { taken_ring: entry.taken_ring() }
+                    Plan::Owned {
+                        taken_ring: entry.taken_ring(),
+                        initial_data: entry.upload(),
+                    }
                 }
                 // The title's graphics heap, whatever the size: fed in the
                 // card's memory, another title buffer inside it sharing its
@@ -12693,7 +12732,9 @@ fn lookup_impl<const NEED_BOUNDED: bool>(address: u64, len: u64, end: u64) -> Op
         // Made with no lock held.
         let mut copy = match plan {
             Plan::Uploaded(object) => Arc::new(Shadow::uploaded_copy(object, false)?),
-            Plan::Owned { taken_ring } => Arc::new(Shadow::owned_copy(key.0, bytes, false, taken_ring)?),
+            Plan::Owned { taken_ring, initial_data } => {
+                Arc::new(Shadow::owned_copy(key.0, bytes, false, taken_ring, initial_data)?)
+            }
             Plan::Fed(from, to) => match fed_for(key.0, bytes, from, to) {
                 Some(fed) => fed,
                 None => Arc::new(mirrored(key.0, bytes)?),
@@ -12846,6 +12887,21 @@ fn lookup_impl<const NEED_BOUNDED: bool>(address: u64, len: u64, end: u64) -> Op
             reap_dir_retired(drained);
             if let Some(old) = old {
                 retire_copy(old);
+            }
+            if copy.has_direct() && copy.is_taken_flag() {
+                let saved = if copy.is_slab() {
+                    u64::from(copy.slot_len)
+                } else {
+                    copy.len.next_multiple_of(1 << 16)
+                };
+                crate::wcheap::note_shadow_bytes_saved(saved);
+            }
+            if copy.len >= (64 << 10)
+                && !copy.is_fed()
+                && copy.uploaded.is_none()
+                && ((copy.is_owned_flag() && !copy.is_window_flag()) || copy.card.is_some())
+            {
+                crate::memory::pre_register_slab(copy.start, copy.len);
             }
             note_small(&copy);
             crate::cardmem::placeline::note(&copy);
@@ -13155,7 +13211,7 @@ pub(crate) fn gather_view(start: usize, end: usize) -> Option<Found> {
         }
         drop(views);
         drop(map);
-        let mut view = Shadow::owned_copy(start as u64, (end - start) as u64, true, false)?;
+        let mut view = Shadow::owned_copy(start as u64, (end - start) as u64, true, false, false)?;
         view.gather = sources.clone().into_boxed_slice();
         view.set_gather_flag(!view.gather.is_empty());
         made = Some(Arc::new(view));
@@ -13293,7 +13349,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
     // buffer and texture objects only).
     if crate::regions::owned(start as usize, len as usize) {
         crate::regions::refused(crate::regions::Refused::Window, address as usize, (end - address) as usize);
-        let fresh = Arc::new(Shadow::owned_copy(start, len, true, false)?);
+        let fresh = Arc::new(Shadow::owned_copy(start, len, true, false, false)?);
         let mut map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(existing) = map.get(&(start, len)) {
             let winner = existing.clone();

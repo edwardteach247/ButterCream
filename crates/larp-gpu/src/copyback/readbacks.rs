@@ -124,6 +124,46 @@ pub(crate) fn explicit_rings_enabled() -> bool {
     }
 }
 
+/// Fast `OnceLock<bool>`-cached opt-in gate for `LARP_READBACK_VERIFY=1`
+/// (default `false` in release builds so full-buffer CPU `fast_hash256`
+/// conflict/verification scans execute `0` times in production).
+static READBACK_VERIFY_CACHE: OnceLock<bool> = OnceLock::new();
+#[cfg(test)]
+thread_local! {
+    pub(crate) static READBACK_VERIFY_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static FAST_HASH_CALLS_TLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+fn parse_readback_verify(val: Option<&str>) -> bool {
+    val.is_some_and(|v| {
+        matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes")
+    })
+}
+
+#[inline]
+pub(crate) fn readback_verify_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(v) = READBACK_VERIFY_HERE.get() {
+        return v;
+    }
+    *READBACK_VERIFY_CACHE.get_or_init(|| {
+        let on = parse_readback_verify(std::env::var("LARP_READBACK_VERIFY").ok().as_deref());
+        if on {
+            tracing::info!(
+                "copyback: LARP_READBACK_VERIFY=1 enabled (CPU fast_hash256 readback conflict checks)"
+            );
+        }
+        on
+    })
+}
+
+/// True only in `diagnostics` builds or when opt-in `LARP_READBACK_VERIFY=1`
+/// is set; always `false` by default in release builds.
+#[inline(always)]
+fn readback_hash_active() -> bool {
+    cfg!(feature = "diagnostics") || readback_verify_enabled()
+}
+
 /// Default slot count per explicit fence-tagged `D3D12_HEAP_TYPE_READBACK` ring.
 /// Sized to `8` (up from `4`) to absorb multi-frame GPU latency tails without
 /// overflowing (`ring_overflows=38` on 3 GB GTX 970M).
@@ -132,9 +172,10 @@ pub(crate) const RING_SLOTS: usize = 8;
 /// dedicated non-window `Shadow` (covers exposure/luminance/query/water/VFX
 /// feedback buffers while keeping huge shared GPU heaps out of blind landings).
 pub(crate) const PROMOTE_MAX_BYTES: usize = 4 * 1024 * 1024;
-/// Minimum recurring `gpu_writes` count with zero observed concurrent CPU
-/// mutation inside the declared write range before promoting to a `ReadbackRing`.
-pub(crate) const PROMOTE_AFTER_WRITES: u64 = 2;
+/// Minimum explicit GPU write count before deterministic `ReadbackRing`
+/// promotion (`1` = promote immediately on first GPU write, zero multi-frame
+/// legacy CPU snapshot diff warmup).
+pub(crate) const PROMOTE_AFTER_WRITES: u64 = 1;
 pub(crate) use larp_vram::{OVERFLOW_SLOT, ReadbackRing, RingTotals};
 
 /// A readback object.
@@ -295,42 +336,56 @@ impl Readback {
         self.seq.fetch_add(1, Ordering::Release);
     }
 
-    /// Publishes an uploaded hash and advances `seq` by 2 under `self.hash`.
-    fn finish_upload(&self, hash: [u8; 32]) {
+    /// Publishes an optional uploaded hash and advances `seq` by 2 under `self.hash`.
+    fn finish_upload(&self, hash: Option<[u8; 32]>) {
         let mut slot = self.hash.lock().unwrap_or_else(|e| e.into_inner());
-        self.unjudged.store(false, Relaxed);
-        *slot = Some(hash);
+        self.unjudged.store(hash.is_none(), Relaxed);
+        *slot = hash;
         self.seq.fetch_add(2, Ordering::Release);
     }
 
     /// One try at the upload's snapshot: with `seq` even, `out` filled through
-    /// `read` and its hash published under `self.hash` if `seq` has not moved
-    /// since. False if a landing was writing or ran meanwhile.
-    fn try_snapshot(&self, out: &mut [u8], read: &mut impl FnMut(&mut [u8])) -> bool {
+    /// `read` and its optional hash published under `self.hash` if `seq` has
+    /// not moved since. False if a landing was writing or ran meanwhile.
+    fn try_snapshot_with_mode(
+        &self,
+        out: &mut [u8],
+        hash_active: bool,
+        read: &mut impl FnMut(&mut [u8]),
+    ) -> bool {
         let seq = self.seq.load(Ordering::Acquire);
         if !seq.is_multiple_of(2) {
             return false;
         }
         read(out);
         std::sync::atomic::fence(Ordering::Acquire);
-        let hash = fast_hash256(out);
+        let hash = if hash_active {
+            Some(fast_hash256(out))
+        } else {
+            add(HASH_SCANS_SKIPPED, 1);
+            None
+        };
         let mut slot = self.hash.lock().unwrap_or_else(|e| e.into_inner());
         if self.seq.load(Ordering::Acquire) != seq {
             return false;
         }
-        self.unjudged.store(false, Relaxed);
-        *slot = Some(hash);
+        self.unjudged.store(hash.is_none(), Relaxed);
+        *slot = hash;
         self.seq.fetch_add(2, Ordering::Release);
         true
     }
 
-    /// Fills `out` with title memory through `read` and publishes its hash as
-    /// one snapshot under the `seq` seqlock ([`Self::try_snapshot`]), so a
-    /// concurrent landing neither uploads stale bytes nor leaves their hash
-    /// for the next close to mistake for a CPU write.
-    fn snapshot_upload(&self, out: &mut [u8], mut read: impl FnMut(&mut [u8])) {
+    /// Fills `out` with title memory through `read` and publishes its optional
+    /// hash as one snapshot under the `seq` seqlock ([`Self::try_snapshot_with_mode`]),
+    /// skipping CPU `fast_hash256` scans when `hash_active` is `false`.
+    fn snapshot_upload_with_mode(
+        &self,
+        out: &mut [u8],
+        hash_active: bool,
+        mut read: impl FnMut(&mut [u8]),
+    ) {
         for _ in 0..Self::TRIES {
-            if self.try_snapshot(out, &mut read) {
+            if self.try_snapshot_with_mode(out, hash_active, &mut read) {
                 return;
             }
             add(UPLOAD_RETRIED, 1);
@@ -344,13 +399,24 @@ impl Readback {
             }
             std::thread::yield_now();
         }
-        if self.try_snapshot(out, &mut read) {
+        if self.try_snapshot_with_mode(out, hash_active, &mut read) {
             return;
         }
         add(UPLOAD_UNSETTLED, 1);
         self.resend.store(true, Ordering::Release);
         read(out);
-        self.finish_upload(fast_hash256(out));
+        let hash = if hash_active {
+            Some(fast_hash256(out))
+        } else {
+            add(HASH_SCANS_SKIPPED, 1);
+            None
+        };
+        self.finish_upload(hash);
+    }
+
+    /// Fills `out` with title memory through `read` under the `seq` seqlock.
+    fn snapshot_upload(&self, out: &mut [u8], read: impl FnMut(&mut [u8])) {
+        self.snapshot_upload_with_mode(out, readback_hash_active(), read);
     }
 
     const TRIES: usize = 8;
@@ -479,12 +545,23 @@ const RING_OVERFLOWS: usize = 49;
 const PROMOTED_BUFFERS: usize = 50;
 const PROMOTED_BYTES: usize = 51;
 const DEMOTED_CONFLICTS: usize = 52;
-const N: usize = 53;
+const HASH_SCANS_SKIPPED: usize = 53;
+const DIRECT_LANDINGS: usize = 54;
+const N: usize = 55;
 
 static EVER: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
 
 fn add(i: usize, n: u64) {
     EVER[i].fetch_add(n, Relaxed);
+}
+
+/// Snapshot of always-on `NS3-2.4` readback fast-path counters:
+/// `(readback_hash_scans_skipped, readback_direct_landings)`.
+pub(crate) fn stage0_counters() -> (u64, u64) {
+    (
+        EVER[HASH_SCANS_SKIPPED].load(Relaxed),
+        EVER[DIRECT_LANDINGS].load(Relaxed),
+    )
 }
 
 /// Snapshot of always-on `ReadbackRing` lifecycle counters.
@@ -514,12 +591,13 @@ struct PromotedEntry {
 static PROMOTED: RwLock<BTreeMap<u64, PromotedEntry>> = RwLock::new(BTreeMap::new());
 static ANY_PROMOTED: AtomicBool = AtomicBool::new(false);
 
-fn new_readback(
+fn new_readback_with_mode(
     start: usize,
     len: usize,
     coherent: bool,
     promoted: bool,
     shadow_id: u64,
+    hash_active: bool,
 ) -> Arc<Readback> {
     let rb = Arc::new(Readback {
         start,
@@ -554,12 +632,27 @@ fn new_readback(
         #[cfg(feature = "diagnostics")]
         said: AtomicBool::new(false),
     });
-    // Record the initial title-memory baseline for both explicit readback objects
-    // and dynamically promoted feedback buffers so any concurrent CPU write before
-    // landing is detected immediately (demoting promoted rings back to merge_piece).
-    *rb.hash.lock().unwrap_or_else(|e| e.into_inner()) = title_hash(&rb);
+    // Record the initial title-memory baseline only when `diagnostics` or
+    // opt-in `LARP_READBACK_VERIFY=1` is enabled (0 release `fast_hash256` scans).
+    let init_hash = if hash_active {
+        title_hash(&rb)
+    } else {
+        add(HASH_SCANS_SKIPPED, 1);
+        None
+    };
+    *rb.hash.lock().unwrap_or_else(|e| e.into_inner()) = init_hash;
     let _ = coherent;
     rb
+}
+
+fn new_readback(
+    start: usize,
+    len: usize,
+    coherent: bool,
+    promoted: bool,
+    shadow_id: u64,
+) -> Arc<Readback> {
+    new_readback_with_mode(start, len, coherent, promoted, shadow_id, readback_hash_active())
 }
 
 /// Pure decision helper for whether a non-`owned` candidate `Shadow` should be
@@ -1057,8 +1150,11 @@ unsafe fn fast_hash256_avx512(bytes: &[u8]) -> [u8; 32] {
 
 /// Fast 256-bit non-cryptographic content fingerprint for internal readback
 /// dirty checks (AVX-512 128B/iter fast path on Zen 4/5; 4-lane scalar fallback).
+/// Executed only under `diagnostics` or opt-in `LARP_READBACK_VERIFY=1`.
 #[inline]
 fn fast_hash256(bytes: &[u8]) -> [u8; 32] {
+    #[cfg(test)]
+    FAST_HASH_CALLS_TLS.with(|c| c.set(c.get() + 1));
     #[cfg(target_arch = "x86_64")]
     if bytes.len() >= 128 && std::arch::is_x86_feature_detected!("avx512f") {
         // SAFETY: AVX-512F checked at runtime.
@@ -1217,11 +1313,58 @@ impl Drop for ReleaseSlot<'_> {
     }
 }
 
+/// Returns `false` when a promoted `ReadbackRing` detected a concurrent CPU
+/// write (under `diagnostics` or `LARP_READBACK_VERIFY=1`) and demoted back to
+/// safe `merge_piece` diffing. When `hash_active` is `false`, skips the CPU
+/// `title_hash` scan completely (`0` `fast_hash256` calls).
+#[inline]
+fn maybe_check_promoted_cpu_write(rb: &Readback, hash_active: bool) -> bool {
+    if !hash_active {
+        add(HASH_SCANS_SKIPPED, 1);
+        return true;
+    }
+    let expected = *rb.hash.lock().unwrap_or_else(|e| e.into_inner());
+    if let (Some(prev), Some(now)) = (expected, title_hash(rb))
+        && now != prev
+    {
+        mark_cpu_conflict(rb.shadow_id);
+        tracing::debug!(
+            shadow_id = rb.shadow_id,
+            start = format_args!("{:#x}", rb.start),
+            len = rb.len,
+            "copyback: promoted ReadbackRing detected concurrent CPU write before landing; demoting to merge_piece"
+        );
+        return false;
+    }
+    true
+}
+
+/// Computes the post-landing mapped-buffer fingerprint only when
+/// `hash_active` is `true` and a single range covered the whole readback.
+#[inline]
+fn whole_mapped_hash(
+    hash_active: bool,
+    ranges: &[(usize, usize)],
+    len: usize,
+    mapped: &[u8],
+) -> Option<[u8; 32]> {
+    if !hash_active {
+        add(HASH_SCANS_SKIPPED, 1);
+        return None;
+    }
+    if ranges.len() == 1 && ranges[0] == (0, len) {
+        Some(fast_hash256(mapped))
+    } else {
+        None
+    }
+}
+
 /// The copies of a submission that has run: each range written at the
 /// title's address as the layer's own write.
 pub(crate) fn land(backs: Vec<Back>) {
     let _zone = larp_tracy::zone!("copies back: readback objects land");
     let frame = crate::frame::current();
+    let hash_active = readback_hash_active();
     for back in backs {
         let c = &back.copy;
         let rb = &c.rb;
@@ -1247,25 +1390,11 @@ pub(crate) fn land(backs: Vec<Back>) {
             add(GONE, 1);
             continue;
         }
-        // Soundness guard (`FN2-MEM.6`): before blindly writing a promoted
-        // feedback buffer's GPU bytes into title RAM, verify the title CPU did
-        // not concurrently mutate title memory since our previous landing/init.
-        // On mismatch, immediately demote back to safe `merge_piece` diffing
-        // and skip overwriting the CPU's newer bytes.
-        if rb.promoted {
-            let expected = *rb.hash.lock().unwrap_or_else(|e| e.into_inner());
-            if let (Some(prev), Some(now)) = (expected, title_hash(rb))
-                && now != prev
-            {
-                mark_cpu_conflict(rb.shadow_id);
-                tracing::debug!(
-                    shadow_id = rb.shadow_id,
-                    start = format_args!("{:#x}", rb.start),
-                    len = rb.len,
-                    "copyback: promoted ReadbackRing detected concurrent CPU write before landing; demoting to merge_piece"
-                );
-                continue;
-            }
+        // Conflict verification (`FN2-MEM.6` / `NS3-2.4`): executed only when
+        // `diagnostics` or opt-in `LARP_READBACK_VERIFY=1` is active; release
+        // builds run `0` CPU `fast_hash256` scans per landing.
+        if rb.promoted && !maybe_check_promoted_cpu_write(rb, hash_active) {
+            continue;
         }
         let mut data = std::ptr::null_mut();
         let read = D3D12_RANGE { Begin: c.ranges[0].0, End: c.ranges.last().unwrap().1 };
@@ -1288,19 +1417,24 @@ pub(crate) fn land(backs: Vec<Back>) {
                 })
             },
             |_| {
-                // When a single range covered the whole readback and `write_mapped` succeeded,
-                // hash the already-mapped GPU buffer directly before `Unmap` (including for
-                // promoted ReadbackRing entries so post-promotion CPU writes stay detectable).
+                if !hash_active {
+                    add(HASH_SCANS_SKIPPED, 1);
+                    return None;
+                }
                 if c.ranges.len() == 1 && c.ranges[0] == (0, rb.len) {
                     // SAFETY: `[0, rb.len)` is mapped and was written to title memory unchanged.
-                    Some(fast_hash256(unsafe {
-                        std::slice::from_raw_parts(data.cast::<u8>().cast_const(), rb.len)
-                    }))
+                    let slice = unsafe { std::slice::from_raw_parts(data.cast::<u8>().cast_const(), rb.len) };
+                    whole_mapped_hash(true, &c.ranges, rb.len, slice)
                 } else {
                     None
                 }
             },
-            || title_hash(rb),
+            || {
+                if !hash_active {
+                    return None;
+                }
+                title_hash(rb)
+            },
         ) {
             Delivery::Unmapped => {
                 add(NOT_MAPPED, 1);
@@ -1318,6 +1452,7 @@ pub(crate) fn land(backs: Vec<Back>) {
         rb.landings.fetch_add(1, Relaxed);
         add(LANDED, 1);
         add(LANDED_BYTES, c.bytes());
+        add(DIRECT_LANDINGS, 1);
     }
 }
 
@@ -1400,25 +1535,38 @@ pub(crate) fn closing(rb: &Readback) {
     add(CLOSES, 1);
     // An upload that went up unsettled: sent again whatever is found.
     let resend = rb.resend.swap(false, Ordering::AcqRel);
-    match rb.compare_seqlocked(|| title_hash(rb)) {
-        Compared::NotJudged if !resend => {
-            add(CLOSE_NOT_JUDGED, 1);
-            return;
+    if !readback_hash_active() {
+        // Release fast path: write-mode unlocks (`lock.mode != 1`) upload
+        // deterministically without scanning title memory via `fast_hash256`.
+        add(HASH_SCANS_SKIPPED, 1);
+        add(CPU_WRITES, 1);
+        add(CPU_WRITE_BYTES, rb.len as u64);
+        #[cfg(feature = "diagnostics")]
+        rb.cpu_writes.fetch_add(1, Relaxed);
+        if !rb.in_air.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
+            add(CPU_WRITES_IN_AIR, 1);
         }
-        Compared::Equal(_, _) if !resend => {
-            add(CLOSE_UNCHANGED, 1);
-            return;
-        }
-        Compared::Different { .. } => {
-            add(CPU_WRITES, 1);
-            add(CPU_WRITE_BYTES, rb.len as u64);
-            #[cfg(feature = "diagnostics")]
-            rb.cpu_writes.fetch_add(1, Relaxed);
-            if !rb.in_air.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
-                add(CPU_WRITES_IN_AIR, 1);
+    } else {
+        match rb.compare_seqlocked(|| title_hash(rb)) {
+            Compared::NotJudged if !resend => {
+                add(CLOSE_NOT_JUDGED, 1);
+                return;
             }
+            Compared::Equal(_, _) if !resend => {
+                add(CLOSE_UNCHANGED, 1);
+                return;
+            }
+            Compared::Different { .. } => {
+                add(CPU_WRITES, 1);
+                add(CPU_WRITE_BYTES, rb.len as u64);
+                #[cfg(feature = "diagnostics")]
+                rb.cpu_writes.fetch_add(1, Relaxed);
+                if !rb.in_air.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
+                    add(CPU_WRITES_IN_AIR, 1);
+                }
+            }
+            _ => add(UPLOAD_RESENT, 1),
         }
-        _ => add(UPLOAD_RESENT, 1),
     }
     if let Some(shadow) = rb.cached_copy() {
         crate::shadow::readback_written_shadow(&shadow);
@@ -1661,6 +1809,11 @@ pub(super) fn report(frames: f64) {
         ever[VERIFY_EQUAL] + ever[VERIFY_DIFFERENT],
         ever[VERIFY_DIFFERENT],
     );
+    tracing::debug!(
+        "  readback fast path (NS3-2.4): readback_hash_scans_skipped={} readback_direct_landings={}",
+        ever[HASH_SCANS_SKIPPED],
+        ever[DIRECT_LANDINGS],
+    );
 }
 
 #[cfg(test)]
@@ -1784,8 +1937,10 @@ mod fast_hash_tests {
         assert!(!parse_explicit_rings(Some(" OFF ")));
         assert!(!parse_explicit_rings(Some("no")));
 
-        // Observation pass (write 1) stays on legacy CPU diffing; write 2 promotes.
-        assert!(!should_promote_candidate(true, 4096, 64, 1, false));
+        // Deterministic first-write promotion: write 0 stays unpromoted; write 1 promotes.
+        assert_eq!(PROMOTE_AFTER_WRITES, 1);
+        assert!(!should_promote_candidate(true, 4096, 64, 0, false));
+        assert!(should_promote_candidate(true, 4096, 64, 1, false));
         assert!(should_promote_candidate(true, 4096, 64, PROMOTE_AFTER_WRITES, false));
         // Kill-switch off, conflict observed, empty range, or oversized shared heap never promote.
         assert!(!should_promote_candidate(false, 4096, 64, PROMOTE_AFTER_WRITES, false));
@@ -1798,5 +1953,64 @@ mod fast_hash_tests {
             PROMOTE_AFTER_WRITES,
             false
         ));
+    }
+
+    #[test]
+    fn non_verify_mode_skips_all_fast_hash256_scans() {
+        use super::{
+            Delivery, FAST_HASH_CALLS_TLS, deliver, maybe_check_promoted_cpu_write,
+            new_readback_with_mode, parse_readback_verify, stage0_counters, whole_mapped_hash,
+        };
+        assert!(!parse_readback_verify(None));
+        assert!(!parse_readback_verify(Some("0")));
+        assert!(!parse_readback_verify(Some("false")));
+        assert!(parse_readback_verify(Some("1")));
+        assert!(parse_readback_verify(Some("true")));
+        assert!(parse_readback_verify(Some(" ON ")));
+
+        #[cfg(not(feature = "diagnostics"))]
+        assert!(!super::readback_hash_active());
+
+        let (skip0, direct0) = stage0_counters();
+        FAST_HASH_CALLS_TLS.with(|c| c.set(0));
+
+        // 1) Construction skips initial title_hash scan.
+        let rb = new_readback_with_mode(0x1000, 64, false, true, 42, false);
+        assert_eq!(*rb.hash.lock().unwrap(), None);
+
+        // 2) Promoted pre-land check + whole mapped post-land hash skip fast_hash256.
+        assert!(maybe_check_promoted_cpu_write(&rb, false));
+        let mut dst = [0u8; 64];
+        let src = [0xABu8; 64];
+        let res = deliver(
+            &rb,
+            7,
+            Some(src),
+            &[(0, 64)],
+            |m, from, to| {
+                dst[from..to].copy_from_slice(&m[from..to]);
+                true
+            },
+            |m| whole_mapped_hash(false, &[(0, 64)], 64, m),
+            || None,
+        );
+        assert_eq!(res, Delivery::Complete);
+        assert_eq!(dst, src);
+
+        // 3) Upload snapshot preserves seqlock copy without hashing.
+        let mut out = [0u8; 64];
+        rb.snapshot_upload_with_mode(&mut out, false, |buf| buf.fill(0xCD));
+        assert_eq!(out, [0xCDu8; 64]);
+
+        let calls = FAST_HASH_CALLS_TLS.with(|c| c.get());
+        assert_eq!(calls, 0, "default non-verify mode must execute 0 fast_hash256 calls");
+        let (skip1, _direct1) = stage0_counters();
+        assert!(
+            skip1 >= skip0 + 4,
+            "expected >=4 skipped hash scans (init + pre-land + post-land + snapshot), got {}",
+            skip1 - skip0
+        );
+        assert_eq!(rb.landed_sent.load(super::Ordering::Acquire), 8);
+        let _ = direct0;
     }
 }
