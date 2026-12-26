@@ -1,11 +1,11 @@
 //! GPU compute texture detiling (`cs_5_1`) for RDNA2 AddrLib non-XOR layouts.
 //!
 //! Controlled by `LARP_GPU_DETILE`:
-//! - `0` / `off` / `false` / `no`: CPU 4x WC-burst detile.
-//! - unset / `auto`: CPU detile on `< 20 GiB` cards (saves GPU cycles on GPU-bound cards),
-//!   auto-enabled GPU compute detile for `>= 16 KiB` mips on `>= 20 GiB` GPUs (RTX 4090/5090),
-//!   overridable in bytes via `LARP_AUTO_DETILE_BYTES` (e.g. `65536`–`262144`, `0` = all sizes;
-//!   `W10C-4`, after `extraSousacy` `0a0495e6`).
+//! - `0` / `off` / `false` / `no`: CPU 4x WC-burst detile (1-release burn-in kill-switch).
+//! - unset / `auto`: auto-ON GPU compute detile for `>= 16 KiB` mips on modern
+//!   `!legacy_compat && dedicated_vram >= 6 GiB` DX12 Tier-2+ GPUs (falling back to
+//!   CPU detile on legacy/`!mesh` or `<= 4.5 GiB` Maxwell GPUs), overridable in bytes
+//!   via `LARP_AUTO_DETILE_BYTES` (e.g. `65536`–`262144`, `0` = all sizes).
 //! - `1` / `on` / `true`: GPU compute detile for eligible textures `>= 64 KiB`.
 //! - `<N>` (positive integer in KiB, e.g. `256`): GPU compute detile for `>= N KiB`.
 
@@ -31,7 +31,7 @@ const POOL_BUDGET_HIGH_BYTES: u64 = 128 * 1024 * 1024;
 #[inline]
 fn pool_budget_bytes() -> u64 {
     let vram = crate::host::host().map_or(0, |h| h.adapter_memory());
-    if vram >= AUTO_VRAM_THRESHOLD { POOL_BUDGET_HIGH_BYTES } else { POOL_BUDGET_LOW_BYTES }
+    if vram >= HIGH_VRAM_POOL_THRESHOLD { POOL_BUDGET_HIGH_BYTES } else { POOL_BUDGET_LOW_BYTES }
 }
 
 /// Stride of each packed batch job record in `u32` words (21 params + `groups_x` + `groups_y` + `group_start`).
@@ -70,9 +70,13 @@ pub(crate) struct Batch {
 // SAFETY: D3D12 resources are free-threaded.
 unsafe impl Send for Batch {}
 
-/// Minimum dedicated VRAM to auto-offload mip detiles to GPU compute (Wave D.4).
-const AUTO_VRAM_THRESHOLD: u64 = 20 << 30;
-/// Default auto-offload floor (`16 KiB`) on `>= 20 GiB` GPUs until ABBA-profiled.
+/// Minimum dedicated VRAM (6 GiB) to auto-enable GPU compute detile on modern
+/// `!legacy_compat` DX12 Tier-2+ GPUs (keeps `<= 4.5 GiB` Maxwell GPUs on CPU).
+const AUTO_VRAM_THRESHOLD: u64 = 6 << 30;
+/// High-VRAM threshold (20 GiB) enabling the larger `128 MiB` scratch pool budget
+/// and `8 MiB` scratch floor slab without squeezing 6–19 GiB GPUs.
+const HIGH_VRAM_POOL_THRESHOLD: u64 = 20 << 30;
+/// Default auto-offload floor (`16 KiB`) on eligible GPUs until ABBA-profiled.
 const AUTO_DETILE_BYTES: u64 = 16 * 1024;
 /// Upper clamp for `LARP_AUTO_DETILE_BYTES` (above `MAX_OP_BYTES` disables GPU detile cleanly).
 const AUTO_DETILE_MAX_BYTES: u64 = MAX_OP_BYTES + 1;
@@ -94,15 +98,20 @@ fn parse_auto_detile_bytes(val: Option<&str>) -> u64 {
     }
 }
 
-/// VRAM-tier-aware auto-offload floor (`>= 20 GiB` GPUs only; `< 20 GiB` stays CPU
-/// unless `LARP_GPU_DETILE` explicitly opts in).
-fn auto_threshold_for_vram(adapter_vram: u64, auto_override: Option<&str>) -> Option<u64> {
-    (adapter_vram >= AUTO_VRAM_THRESHOLD).then(|| parse_auto_detile_bytes(auto_override))
+/// VRAM-tier and legacy-compat auto-offload floor (`!legacy_compat && >= 6 GiB`
+/// GPUs; legacy or `< 6 GiB` stay CPU unless `LARP_GPU_DETILE` explicitly opts in).
+fn auto_threshold_for(adapter_vram: u64, legacy_compat: bool, auto_override: Option<&str>) -> Option<u64> {
+    (!legacy_compat && adapter_vram >= AUTO_VRAM_THRESHOLD).then(|| parse_auto_detile_bytes(auto_override))
 }
 
-fn parse_threshold_for_vram(val: Option<&str>, auto_override: Option<&str>, adapter_vram: u64) -> Option<u64> {
+fn parse_threshold_for(
+    val: Option<&str>,
+    auto_override: Option<&str>,
+    adapter_vram: u64,
+    legacy_compat: bool,
+) -> Option<u64> {
     match val.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
-        None | Some("" | "auto") => auto_threshold_for_vram(adapter_vram, auto_override),
+        None | Some("" | "auto") => auto_threshold_for(adapter_vram, legacy_compat, auto_override),
         Some("0" | "off" | "false" | "no") => None,
         Some("1" | "on" | "true" | "yes") => Some(64 * 1024),
         Some(s) => match s.parse::<u64>() {
@@ -128,20 +137,26 @@ pub(crate) fn threshold_bytes() -> Option<u64> {
     // Do not latch (or create the device via `host()`) before the Host
     // exists: the `auto` tier would pin to the 0-VRAM fallback.
     let Some(host) = crate::host::host_if_initialized() else {
-        return parse_threshold_for_vram(env.as_deref(), auto_env.as_deref(), 0);
+        return parse_threshold_for(env.as_deref(), auto_env.as_deref(), 0, crate::legacy::is_active());
     };
     let vram = host.adapter_memory();
+    let legacy = crate::legacy::is_active();
     *THRESHOLD.get_or_init(|| {
-        let t = parse_threshold_for_vram(env.as_deref(), auto_env.as_deref(), vram);
+        let t = parse_threshold_for(env.as_deref(), auto_env.as_deref(), vram, legacy);
         match t {
             Some(bytes) => tracing::info!(
                 threshold_bytes = bytes,
                 threshold_kib = bytes / 1024,
                 vram_gib = vram >> 30,
-                "gpu_detile: LARP_GPU_DETILE active (compute detiling for >= {} KiB streamed mips)",
+                legacy_compat = legacy,
+                "gpu_detile: LARP_GPU_DETILE active (compute detiling for >= {} KiB streamed mips; LARP_GPU_DETILE=0 kill-switch)",
                 bytes / 1024
             ),
-            None => tracing::info!("gpu_detile: LARP_GPU_DETILE=0 (CPU detiling)"),
+            None => tracing::info!(
+                vram_gib = vram >> 30,
+                legacy_compat = legacy,
+                "gpu_detile: CPU detiling fallback (disabled, legacy, or <6 GiB VRAM)"
+            ),
         }
         t
     })
@@ -205,6 +220,7 @@ pub(crate) fn record_fused_telemetry(batches: u64, blocks: u64, elapsed_us: u64,
     }
 }
 
+static DETILE_BATCHES: AtomicU64 = AtomicU64::new(0);
 static ASYNC_BATCHES: AtomicU64 = AtomicU64::new(0);
 static ASYNC_DISPATCHES: AtomicU64 = AtomicU64::new(0);
 static ASYNC_FALLBACKS: AtomicU64 = AtomicU64::new(0);
@@ -231,17 +247,24 @@ pub fn async_compute_enabled() -> bool {
     })
 }
 
-/// Stage 0 counters for async `COMPUTE` GPU detile submissions.
+/// Stage 0 counters for GPU detile submissions (incl. async `COMPUTE` ring).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AsyncDetileStats {
+    pub gpu_detile_batches: u64,
     pub gpu_detile_async_batches: u64,
     pub gpu_detile_async_dispatches: u64,
     pub gpu_detile_async_fallbacks: u64,
 }
 
 #[inline]
+pub fn detile_batches() -> u64 {
+    DETILE_BATCHES.load(Relaxed)
+}
+
+#[inline]
 pub fn async_stats() -> AsyncDetileStats {
     AsyncDetileStats {
+        gpu_detile_batches: DETILE_BATCHES.load(Relaxed),
         gpu_detile_async_batches: ASYNC_BATCHES.load(Relaxed),
         gpu_detile_async_dispatches: ASYNC_DISPATCHES.load(Relaxed),
         gpu_detile_async_fallbacks: ASYNC_FALLBACKS.load(Relaxed),
@@ -249,8 +272,10 @@ pub fn async_stats() -> AsyncDetileStats {
 }
 
 fn log_async_stats(batches: u64, dispatches: u64, fallbacks: u64, force_fallback: bool) {
+    let total = DETILE_BATCHES.load(Relaxed);
     let last = ASYNC_LAST_LOG.load(Relaxed);
-    if batches == 1
+    if total == 1
+        || batches == 1
         || batches.saturating_sub(last) >= 64
         || (force_fallback && fallbacks == 1)
     {
@@ -260,8 +285,8 @@ fn log_async_stats(batches: u64, dispatches: u64, fallbacks: u64, force_fallback
                 .is_ok()
         {
             tracing::info!(
-                "gpu_detile: gpu_detile_async_batches={} gpu_detile_async_dispatches={} gpu_detile_async_fallbacks={}",
-                batches, dispatches, fallbacks
+                "gpu_detile: gpu_detile_batches={} gpu_detile_async_batches={} gpu_detile_async_dispatches={} gpu_detile_async_fallbacks={}",
+                total, batches, dispatches, fallbacks
             );
         }
     }
@@ -994,7 +1019,7 @@ static SCRATCH_POOL: Mutex<Vec<ScratchEntry>> = Mutex::new(Vec::new());
 /// per in-flight batch on `< 20 GiB` GPUs while keeping the `8 MiB` pool slab on `>= 20 GiB`.
 #[inline]
 fn scratch_alloc_bytes(want: u64, adapter_vram: u64) -> u64 {
-    if adapter_vram >= AUTO_VRAM_THRESHOLD {
+    if adapter_vram >= HIGH_VRAM_POOL_THRESHOLD {
         want.max(8 * 1024 * 1024)
     } else {
         want
@@ -1231,6 +1256,7 @@ pub(crate) unsafe fn submit_async_compute(
     };
     slot.fence = Some(fence.clone());
     slot.fence_value = val;
+    DETILE_BATCHES.fetch_add(1, Relaxed);
     let b = ASYNC_BATCHES.fetch_add(1, Relaxed) + 1;
     let d = ASYNC_DISPATCHES.fetch_add(recorded.1, Relaxed) + recorded.1;
     let fb = ASYNC_FALLBACKS.load(Relaxed);
@@ -1278,6 +1304,16 @@ pub(crate) unsafe fn record_dispatches(
         );
         offsets
     };
+    if !batches.is_empty() {
+        let total = DETILE_BATCHES.fetch_add(1, Relaxed) + 1;
+        if total == 1 || total % 64 == 0 {
+            tracing::info!(
+                gpu_detile_batches = total,
+                gpu_detile_async_batches = ASYNC_BATCHES.load(Relaxed),
+                "gpu_detile: inline DIRECT batch dispatched"
+            );
+        }
+    }
     Some(offsets)
 }
 
@@ -1338,24 +1374,29 @@ mod tests {
 
     #[test]
     fn threshold_parsing_handles_all_modes() {
-        assert_eq!(parse_threshold_for_vram(None, None, 12 << 30), None);
-        assert_eq!(parse_threshold_for_vram(Some("auto"), None, 12 << 30), None);
-        // `< 20 GiB` stays CPU in auto mode even when `LARP_AUTO_DETILE_BYTES` is set.
-        assert_eq!(parse_threshold_for_vram(None, Some("262144"), 12 << 30), None);
-        assert_eq!(parse_threshold_for_vram(Some("auto"), Some("65536"), (20 << 30) - 1), None);
-        // `>= 20 GiB` uses safe 16 KiB default and honors `LARP_AUTO_DETILE_BYTES` override.
-        assert_eq!(parse_threshold_for_vram(None, None, 20 << 30), Some(16 * 1024));
-        assert_eq!(parse_threshold_for_vram(None, None, 24 << 30), Some(16 * 1024));
-        assert_eq!(parse_threshold_for_vram(Some("auto"), None, 32 << 30), Some(16 * 1024));
-        assert_eq!(parse_threshold_for_vram(None, Some("65536"), 24 << 30), Some(64 * 1024));
-        assert_eq!(parse_threshold_for_vram(Some("auto"), Some(" 262144 "), 32 << 30), Some(256 * 1024));
-        assert_eq!(parse_threshold_for_vram(None, Some("0"), 24 << 30), Some(0));
-        assert_eq!(parse_threshold_for_vram(None, Some("bogus"), 24 << 30), Some(16 * 1024));
-        assert_eq!(parse_threshold_for_vram(None, Some("999999999999"), 32 << 30), Some(AUTO_DETILE_MAX_BYTES));
-        assert_eq!(parse_threshold_for_vram(Some("0"), Some("65536"), 32 << 30), None);
-        assert_eq!(parse_threshold_for_vram(Some("off"), Some("65536"), 32 << 30), None);
-        assert_eq!(parse_threshold_for_vram(Some("1"), None, 12 << 30), Some(64 * 1024));
-        assert_eq!(parse_threshold_for_vram(Some("512"), None, 12 << 30), Some(512 * 1024));
+        const GIB_4_5: u64 = (9 << 30) / 2;
+        // `< 6 GiB` (incl. 4.5 GiB Maxwell) and legacy GPUs stay CPU in auto mode.
+        assert_eq!(parse_threshold_for(None, None, 4 << 30, false), None);
+        assert_eq!(parse_threshold_for(Some("auto"), None, GIB_4_5, false), None);
+        assert_eq!(parse_threshold_for(None, Some("262144"), (6 << 30) - 1, false), None);
+        assert_eq!(parse_threshold_for(None, None, 12 << 30, true), None);
+        assert_eq!(parse_threshold_for(Some("auto"), Some("65536"), 24 << 30, true), None);
+        // Modern `!legacy_compat && >= 6 GiB` auto-enables 16 KiB floor and honors overrides.
+        assert_eq!(parse_threshold_for(None, None, 6 << 30, false), Some(16 * 1024));
+        assert_eq!(parse_threshold_for(None, None, 12 << 30, false), Some(16 * 1024));
+        assert_eq!(parse_threshold_for(None, None, 20 << 30, false), Some(16 * 1024));
+        assert_eq!(parse_threshold_for(Some("auto"), None, 32 << 30, false), Some(16 * 1024));
+        assert_eq!(parse_threshold_for(None, Some("65536"), 12 << 30, false), Some(64 * 1024));
+        assert_eq!(parse_threshold_for(Some("auto"), Some(" 262144 "), 32 << 30, false), Some(256 * 1024));
+        assert_eq!(parse_threshold_for(None, Some("0"), 24 << 30, false), Some(0));
+        assert_eq!(parse_threshold_for(None, Some("bogus"), 24 << 30, false), Some(16 * 1024));
+        assert_eq!(parse_threshold_for(None, Some("999999999999"), 32 << 30, false), Some(AUTO_DETILE_MAX_BYTES));
+        // Kill-switch (`=0` / `off`) disables even on 32 GiB modern GPUs.
+        assert_eq!(parse_threshold_for(Some("0"), Some("65536"), 32 << 30, false), None);
+        assert_eq!(parse_threshold_for(Some("off"), Some("65536"), 32 << 30, false), None);
+        // Explicit `=1` or KiB override still forces ON.
+        assert_eq!(parse_threshold_for(Some("1"), None, 4 << 30, true), Some(64 * 1024));
+        assert_eq!(parse_threshold_for(Some("512"), None, 4 << 30, false), Some(512 * 1024));
     }
 
     #[test]
@@ -1530,6 +1571,7 @@ mod tests {
         assert_eq!(crate::gpu_decomp::next_fence_value(u64::MAX - 1), None);
         assert_eq!(crate::gpu_decomp::next_fence_value(u64::MAX), None);
         let snap = async_stats();
+        assert_eq!(snap.gpu_detile_batches, DETILE_BATCHES.load(Relaxed));
         assert_eq!(snap.gpu_detile_async_batches, ASYNC_BATCHES.load(Relaxed));
         assert_eq!(snap.gpu_detile_async_dispatches, ASYNC_DISPATCHES.load(Relaxed));
         assert_eq!(snap.gpu_detile_async_fallbacks, ASYNC_FALLBACKS.load(Relaxed));

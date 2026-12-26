@@ -9,12 +9,13 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
+use std::hash::{BuildHasherDefault, Hasher};
 use std::io::Read;
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::AsRawHandle;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{LazyLock, Once};
+use std::sync::{LazyLock, Once, OnceLock, RwLock};
 use std::time::{Duration, SystemTime};
 
 use windows_sys::Win32::Foundation::GENERIC_READ;
@@ -28,6 +29,189 @@ type Key = [u8; 16];
 pub type Decode = fn(&[u8], &[u8; 32]) -> Option<HashMap<Key, Key>>;
 pub type Publish = fn(&Path, &[u8]) -> std::io::Result<()>;
 type GcResult<T> = Result<T, &'static str>;
+
+/// Fast non-cryptographic hasher for fixed 16-byte BLAKE3-derived cache keys.
+#[derive(Default)]
+struct KeyHasher(u64);
+
+impl Hasher for KeyHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        let mut h = self.0;
+        h ^= h >> 33;
+        h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+        h ^= h >> 33;
+        h
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        if bytes.len() >= 16 {
+            let lo = u64::from_le_bytes(bytes[0..8].try_into().unwrap());
+            let hi = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
+            self.0 = lo ^ hi.rotate_left(17);
+        } else {
+            for &b in bytes {
+                self.0 = (self.0 ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+            }
+        }
+    }
+}
+
+type KeySet = HashSet<Key, BuildHasherDefault<KeyHasher>>;
+
+/// Indexed metadata for a persisted graphics pipeline binary entry (`W20C-9`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BinaryMeta {
+    /// Entry byte size when known (`0` when loaded from legacy key-only `VICGFX01`).
+    pub size: u64,
+    /// Whether the entry belongs to the current live retained manifest union.
+    pub live: bool,
+}
+
+/// O(1) in-memory hash index (`binaries_by_key`) backed cleanly by the persisted
+/// `VICGFX01` graphics-history file (`gc-graphics-v1.bin`) so GC checks and lookups
+/// avoid linearly scanning up to `MAX_HISTORY` (2,000,000) entries.
+#[derive(Debug, Default)]
+pub(crate) struct CacheGcIndex {
+    pub(crate) binaries_by_key: HashMap<Key, BinaryMeta, BuildHasherDefault<KeyHasher>>,
+}
+
+impl CacheGcIndex {
+    pub(crate) fn with_capacity(cap: usize) -> Self {
+        Self {
+            binaries_by_key: HashMap::with_capacity_and_hasher(cap, Default::default()),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.binaries_by_key.len()
+    }
+
+    #[inline]
+    #[allow(dead_code)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.binaries_by_key.is_empty()
+    }
+
+    #[inline]
+    pub(crate) fn contains_key(&self, key: &Key) -> bool {
+        self.binaries_by_key.contains_key(key)
+    }
+
+    #[inline]
+    #[allow(dead_code)]
+    pub(crate) fn get(&self, key: &Key) -> Option<&BinaryMeta> {
+        self.binaries_by_key.get(key)
+    }
+
+    #[inline]
+    pub(crate) fn insert(&mut self, key: Key, meta: BinaryMeta) {
+        self.binaries_by_key.insert(key, meta);
+    }
+
+    #[inline]
+    pub(crate) fn remove(&mut self, key: &Key) -> Option<BinaryMeta> {
+        self.binaries_by_key.remove(key)
+    }
+
+    #[inline]
+    pub(crate) fn is_subset_of(&self, live: &KeySet) -> bool {
+        self.binaries_by_key.keys().all(|k| live.contains(k))
+    }
+
+    #[inline]
+    pub(crate) fn same_keys(&self, other: &Self) -> bool {
+        self.binaries_by_key.len() == other.binaries_by_key.len()
+            && self
+                .binaries_by_key
+                .keys()
+                .all(|k| other.binaries_by_key.contains_key(k))
+    }
+
+    pub(crate) fn from_live(live: &KeySet) -> Self {
+        let mut idx = Self::with_capacity(live.len());
+        for &key in live {
+            idx.insert(key, BinaryMeta { size: 0, live: true });
+        }
+        idx
+    }
+
+    pub(crate) fn load_persisted(path: &Path) -> GcResult<Self> {
+        let meta = match fs::symlink_metadata(path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(_) => return Err("unreadable graphics history"),
+        };
+        if !ordinary(&meta) || !meta.is_file() || meta.len() > (MAX_HISTORY * 16 + 40) as u64 {
+            return Err("unexpected graphics history type or size");
+        }
+        let bytes = fs::read(path).map_err(|_| "unreadable graphics history")?;
+        let (body, digest) = bytes
+            .split_last_chunk::<32>()
+            .ok_or("truncated graphics history")?;
+        let (keys, tail) = body
+            .strip_prefix(HISTORY_TAG)
+            .ok_or("unknown graphics history format")?
+            .as_chunks::<16>();
+        if !tail.is_empty() || blake3::hash(body).as_bytes() != digest {
+            return Err("damaged graphics history");
+        }
+        let mut idx = Self::with_capacity(keys.len());
+        for &key in keys {
+            idx.insert(key, BinaryMeta::default());
+        }
+        Ok(idx)
+    }
+
+    pub(crate) fn save_persisted(&self, path: &Path, publish: Publish) -> GcResult<()> {
+        if self.binaries_by_key.len() > MAX_HISTORY {
+            return Err("graphics history too large");
+        }
+        let mut bytes = Vec::with_capacity(40 + 16 * self.binaries_by_key.len());
+        bytes.extend_from_slice(HISTORY_TAG);
+        for key in self.binaries_by_key.keys() {
+            bytes.extend_from_slice(key);
+        }
+        bytes.extend_from_slice(blake3::hash(&bytes).as_bytes());
+        publish(path, &bytes).map_err(|_| "unable to publish graphics history")
+    }
+}
+
+static BINARY_INDEX: OnceLock<RwLock<CacheGcIndex>> = OnceLock::new();
+
+fn global_index() -> &'static RwLock<CacheGcIndex> {
+    BINARY_INDEX.get_or_init(|| RwLock::new(CacheGcIndex::default()))
+}
+
+/// O(1) lookup against the persisted `binaries_by_key` cache GC index.
+pub fn lookup_binary(key: &[u8; 16]) -> Option<BinaryMeta> {
+    global_index()
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .binaries_by_key
+        .get(key)
+        .copied()
+}
+
+/// Number of entries currently indexed in `binaries_by_key`.
+#[allow(dead_code)]
+pub fn indexed_binary_count() -> usize {
+    global_index()
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .len()
+}
+
+/// Removes `key` from the in-memory `binaries_by_key` index in O(1).
+#[allow(dead_code)]
+pub fn notify_removed(key: &[u8; 16]) {
+    global_index()
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(key);
+}
 
 fn grace(enabled: Option<&str>, days: Option<&str>) -> Option<Duration> {
     if enabled.is_some_and(|v| {
@@ -229,8 +413,8 @@ fn parse_hex_prefix8(hex: &str) -> Option<[u8; 8]> {
 // Refuse a partial union. Even one unreadable or invalid retained profile
 // may be the sole owner of a blob. An empty current manifest is not proof
 // that the title's graphics pipelines were successfully described.
-fn live_set(current: &Path, decode: Decode, idle: fn() -> bool) -> GcResult<HashSet<Key>> {
-    let mut live = HashSet::new();
+fn live_set(current: &Path, decode: Decode, idle: fn() -> bool) -> GcResult<KeySet> {
+    let mut live = KeySet::default();
     let mut found = false;
     let root = current.parent().ok_or("missing blob directory")?;
     for file in fs::read_dir(root).map_err(|_| "unreadable manifest directory")? {
@@ -294,42 +478,6 @@ fn live_set(current: &Path, decode: Decode, idle: fn() -> bool) -> GcResult<Hash
 // manifest qualify. This index is expendable; losing it postpones collection.
 const HISTORY_TAG: &[u8; 8] = b"VICGFX01";
 const MAX_HISTORY: usize = 2_000_000;
-
-fn graphics_history(path: &Path) -> GcResult<HashSet<Key>> {
-    let meta = match fs::symlink_metadata(path) {
-        Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(HashSet::new()),
-        Err(_) => return Err("unreadable graphics history"),
-    };
-    if !ordinary(&meta) || !meta.is_file() || meta.len() > (MAX_HISTORY * 16 + 40) as u64 {
-        return Err("unexpected graphics history type or size");
-    }
-    let bytes = fs::read(path).map_err(|_| "unreadable graphics history")?;
-    let (body, digest) = bytes
-        .split_last_chunk::<32>()
-        .ok_or("truncated graphics history")?;
-    let (keys, tail) = body
-        .strip_prefix(HISTORY_TAG)
-        .ok_or("unknown graphics history format")?
-        .as_chunks::<16>();
-    if !tail.is_empty() || blake3::hash(body).as_bytes() != digest {
-        return Err("damaged graphics history");
-    }
-    Ok(keys.iter().copied().collect())
-}
-
-fn save_history(path: &Path, known: &HashSet<Key>, publish: Publish) -> GcResult<()> {
-    if known.len() > MAX_HISTORY {
-        return Err("graphics history too large");
-    }
-    let mut bytes = Vec::with_capacity(40 + 16 * known.len());
-    bytes.extend_from_slice(HISTORY_TAG);
-    for key in known {
-        bytes.extend_from_slice(key);
-    }
-    bytes.extend_from_slice(blake3::hash(&bytes).as_bytes());
-    publish(path, &bytes).map_err(|_| "unable to publish graphics history")
-}
 
 #[derive(Default)]
 struct Stats {
@@ -433,7 +581,7 @@ fn collect(
     let before = stamp().ok_or("unreadable or linked blob directory")?;
     let live = live_set(current, decode, idle)?;
     let history = root.join("gc-graphics-v1.bin");
-    let known = graphics_history(&history)?;
+    let known = CacheGcIndex::load_persisted(&history)?;
     let check = || {
         if !idle() {
             Err("pipeline work resumed")
@@ -444,32 +592,35 @@ fn collect(
         }
     };
     check()?;
-    let mut next = live.clone();
-    if !known.is_subset(&live) {
+    let mut next = CacheGcIndex::from_live(&live);
+    if !known.is_subset_of(&live) {
         scan(
             root,
             cutoff,
             &check,
             |prefix, name| {
                 let key = blob_key(prefix, name)?;
-                (known.contains(&key) && !live.contains(&key)).then_some(key)
+                (known.contains_key(&key) && !live.contains(&key)).then_some(key)
             },
             |key, reclaimed| {
                 if let Some(bytes) = reclaimed {
                     removed(&key);
+                    notify_removed(&key);
                     stats.bytes += bytes;
                     stats.blobs += 1;
                 } else {
-                    next.insert(key);
+                    next.insert(key, BinaryMeta { size: 0, live: false });
                 }
             },
             false,
         )?;
     }
     check()?;
-    if next != known {
-        save_history(&history, &next, publish)?;
+    let changed = !next.same_keys(&known);
+    if changed {
+        next.save_persisted(&history, publish)?;
     }
+    *global_index().write().unwrap_or_else(|e| e.into_inner()) = next;
     // Shader eligibility is independent of graphics history and manifests.
     if let Some(parent) = root.parent().filter(|p| p.ends_with("pipelines")) {
         let shaders = parent.with_file_name("shaders");
@@ -613,6 +764,57 @@ mod tests {
             let mut rf = File::open(&p).unwrap();
             assert_eq!(old_shader(&mut rf), expect, "{:?}", magic);
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn binaries_by_key_persisted_roundtrip_and_o1_lookup() {
+        let dir = std::env::temp_dir().join(format!("bc_cache_gc_idx_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("gc-graphics-v1.bin");
+
+        let mut idx = CacheGcIndex::with_capacity(10_000);
+        for i in 0u64..10_000 {
+            let mut key = [0u8; 16];
+            key[..8].copy_from_slice(&i.to_le_bytes());
+            key[8..].copy_from_slice(&(i ^ 0xA5A5_5A5A_1234_5678).to_le_bytes());
+            idx.insert(key, BinaryMeta { size: i * 16, live: i % 2 == 0 });
+        }
+        let probe_key = {
+            let mut k = [0u8; 16];
+            k[..8].copy_from_slice(&4242u64.to_le_bytes());
+            k[8..].copy_from_slice(&(4242u64 ^ 0xA5A5_5A5A_1234_5678).to_le_bytes());
+            k
+        };
+        assert_eq!(idx.get(&probe_key), Some(&BinaryMeta { size: 4242 * 16, live: true }));
+        assert!(idx.contains_key(&probe_key));
+
+        idx.save_persisted(&path, |p, bytes| fs::write(p, bytes))
+            .expect("save persisted VICGFX01");
+        let loaded = CacheGcIndex::load_persisted(&path).expect("load persisted VICGFX01");
+        assert_eq!(loaded.len(), 10_000);
+        assert!(loaded.same_keys(&idx));
+        assert!(loaded.contains_key(&probe_key));
+
+        // Removing a key updates O(1) lookup and `same_keys`.
+        let mut trimmed = loaded;
+        assert!(trimmed.remove(&probe_key).is_some());
+        assert!(!trimmed.contains_key(&probe_key));
+        assert!(!trimmed.same_keys(&idx));
+
+        // Global lookup + notify_removed stay synchronized.
+        *global_index().write().unwrap() = idx;
+        assert!(lookup_binary(&probe_key).is_some());
+        notify_removed(&probe_key);
+        assert!(lookup_binary(&probe_key).is_none());
+
+        // Corrupted digest is rejected cleanly.
+        let mut bad = fs::read(&path).unwrap();
+        bad[HISTORY_TAG.len()] ^= 0xFF;
+        fs::write(&path, bad).unwrap();
+        assert!(CacheGcIndex::load_persisted(&path).is_err());
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

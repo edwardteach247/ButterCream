@@ -738,8 +738,10 @@ fn maybe_log_stage0_stats() {
         ZLIB_CACHE_NON_IORING_IO_SKIPPED.load(Ordering::Relaxed);
     let non_ioring_small_sync_reads = NON_IORING_SMALL_SYNC_READS.load(Ordering::Relaxed);
     let large_zlib_non_direct_reqs = LARGE_ZLIB_NON_DIRECT_REQS.load(Ordering::Relaxed);
-    let [shield_raises, shield_fallbacks, shield_contended_drops, shield_small_skipped] =
+    let [shield_raises, shield_fallbacks, shield_contended_drops, shield_small_skipped, shield_capped_waits] =
         shield::stats();
+    let dstorage_nobuf_reads = store::nobuf_reads();
+    let tls_read_buf_hits = TLS_READ_BUF_HITS.load(Ordering::Relaxed);
     let stream_prewarm_chunks = STREAM_PREWARM_CHUNKS.load(Ordering::Relaxed);
     let stream_prewarm_hashes = STREAM_PREWARM_HASHES.load(Ordering::Relaxed);
     let stream_prewarm_queued = STREAM_PREWARM_QUEUED.load(Ordering::Relaxed);
@@ -774,6 +776,9 @@ fn maybe_log_stage0_stats() {
         && zlib_cache_non_ioring_io_skipped == 0
         && non_ioring_small_sync_reads == 0
         && shield_small_skipped == 0
+        && shield_capped_waits == 0
+        && dstorage_nobuf_reads == 0
+        && tls_read_buf_hits == 0
     {
         return;
     }
@@ -837,6 +842,9 @@ fn maybe_log_stage0_stats() {
         shield_fallbacks,
         shield_contended_drops,
         shield_small_skipped,
+        shield_capped_waits,
+        dstorage_nobuf_reads,
+        tls_read_buf_hits,
         "dstorage: par_large stage0 counters"
     );
 }
@@ -1623,8 +1631,85 @@ fn holds_unbuf_scratch() -> bool {
     shared_aligned_pool().is_non_empty()
 }
 
+const TLS_READ_BUF_CAP: usize = 4 << 20;
+static TLS_READ_BUF_HITS: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    /// Lock-free reusable 4 MiB uninitialized sector-aligned read buffer (`120-redline`)
+    /// avoiding shared-pool mutex hops and page-fault zeroing on per-worker unbuffered reads.
+    static TLS_UNBUF_BUF: std::cell::RefCell<Option<AlignedBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+struct TlsAlignedGuard(Option<AlignedBuf>);
+
+impl TlsAlignedGuard {
+    fn as_mut(&mut self) -> &mut AlignedBuf {
+        self.0.as_mut().expect("tls aligned buffer present")
+    }
+}
+
+impl Drop for TlsAlignedGuard {
+    fn drop(&mut self) {
+        if let Some(buf) = self.0.take() {
+            if buf.cap() <= TLS_READ_BUF_CAP && buf.align() == UNBUFFERED_MIN_SECTOR {
+                let spilled = TLS_UNBUF_BUF.try_with(|cell| {
+                    if let Ok(mut slot) = cell.try_borrow_mut() {
+                        if slot.is_none() {
+                            *slot = Some(buf);
+                            return None;
+                        }
+                    }
+                    Some(buf)
+                });
+                if let Ok(Some(extra)) = spilled {
+                    shared_aligned_pool().give(extra);
+                }
+            } else {
+                shared_aligned_pool().give(buf);
+            }
+        }
+    }
+}
+
 fn release_unbuf_scratch() -> usize {
-    shared_aligned_pool().drain()
+    let tls = TLS_UNBUF_BUF
+        .try_with(|cell| cell.try_borrow_mut().ok().and_then(|mut s| s.take()).map_or(0, |b| b.cap()))
+        .unwrap_or(0);
+    tls + shared_aligned_pool().drain()
+}
+
+/// Lock-free 4 MiB TLS uninitialized sector-aligned read buffer (`120-redline`)
+/// for single-thread unbuffered reads; spills to `with_unbuf_aligned` when
+/// `len > TLS_READ_BUF_CAP`, `align > UNBUFFERED_MIN_SECTOR`, or re-entrant.
+fn with_tls_read_buf<R>(len: usize, align: usize, f: impl FnOnce(&mut AlignedBuf) -> R) -> Option<R> {
+    if len == 0 {
+        let mut empty = AlignedBuf::empty();
+        return Some(f(&mut empty));
+    }
+    if len <= TLS_READ_BUF_CAP && align <= UNBUFFERED_MIN_SECTOR {
+        let cached = TLS_UNBUF_BUF
+            .try_with(|cell| {
+                let mut slot = cell.try_borrow_mut().ok()?;
+                let buf = slot.take()?;
+                if buf.fits(len, UNBUFFERED_MIN_SECTOR) {
+                    Some(buf)
+                } else {
+                    None
+                }
+            })
+            .ok()
+            .flatten();
+        if let Some(buf) = cached {
+            TLS_READ_BUF_HITS.fetch_add(1, Ordering::Relaxed);
+            let mut guard = TlsAlignedGuard(Some(buf));
+            return Some(f(guard.as_mut()));
+        }
+        let want = bucket_aligned_len(len, TLS_READ_BUF_CAP);
+        let fresh = AlignedBuf::new_with_mode(want, UNBUFFERED_MIN_SECTOR, true)?;
+        let mut guard = TlsAlignedGuard(Some(fresh));
+        return Some(f(guard.as_mut()));
+    }
+    with_unbuf_aligned(len, align, f)
 }
 
 fn with_unbuf_aligned<R>(len: usize, align: usize, f: impl FnOnce(&mut AlignedBuf) -> R) -> Option<R> {
@@ -4982,9 +5067,11 @@ fn work(
 
             if planned_ops >= 2 {
                 let _zone = larp_tracy::zone!("dstorage: read");
+                let store_nobuf = store::batch_nobuf_handle();
                 hitch_phase(larp_gpu::hitch::DstoragePhase::Read, || stats::timed(Phase::Read, || {
                     let mut ops: Vec<ioring::BatchReadOp<'_>> = Vec::with_capacity(planned_ops);
                     let mut op_min_bytes: Vec<usize> = Vec::with_capacity(planned_ops);
+                    let mut op_is_store_nobuf: Vec<bool> = Vec::with_capacity(planned_ops);
                     for (idx, slot) in batch_slots.iter_mut().enumerate() {
                         let req = &batch[idx].request;
                         let foreground = read_is_foreground(mip_normal, batch[idx].class, batch[idx].into.as_ref());
@@ -4996,6 +5083,7 @@ fn work(
                                 let ioring_file = entry.state.overlapped_for(foreground).unwrap_or(sync_file);
                                 let out = unsafe { std::slice::from_raw_parts_mut(buf.as_mut_ptr(), *len) };
                                 op_min_bytes.push(out.len());
+                                op_is_store_nobuf.push(false);
                                 ops.push(ioring::BatchReadOp {
                                     ioring_file,
                                     fallback_file: sync_file,
@@ -5028,6 +5116,7 @@ fn work(
                                 // On EOF tails, Windows returns `file_len - range.offset < range.len`;
                                 // require only `head_skip + req_len` bytes to satisfy the request.
                                 op_min_bytes.push(range.head_skip + *req_len);
+                                op_is_store_nobuf.push(false);
                                 ops.push(ioring::BatchReadOp {
                                     ioring_file,
                                     fallback_file: sync_file,
@@ -5066,6 +5155,7 @@ fn work(
                                     entry.state.overlapped_for(foreground).unwrap_or(sync_file)
                                 };
                                 op_min_bytes.push(out.len());
+                                op_is_store_nobuf.push(false);
                                 ops.push(ioring::BatchReadOp {
                                     ioring_file,
                                     fallback_file: sync_file,
@@ -5092,7 +5182,18 @@ fn work(
                                         loc.decoded_len(),
                                     )
                                 };
+                                let body_off = loc.offset() + loc.head_len() as u64;
+                                let body_nobuf = store_nobuf.filter(|&(_, s)| {
+                                    body_out.len() >= UNBUFFERED_MIN_BYTES
+                                        && is_unbuffered_aligned(
+                                            body_out.as_ptr() as usize,
+                                            body_off,
+                                            body_out.len(),
+                                            s,
+                                        )
+                                });
                                 op_min_bytes.push(head_out.len());
+                                op_is_store_nobuf.push(false);
                                 ops.push(ioring::BatchReadOp {
                                     ioring_file: ov,
                                     fallback_file: sync,
@@ -5104,10 +5205,11 @@ fn work(
                                     err: None,
                                 });
                                 op_min_bytes.push(body_out.len());
+                                op_is_store_nobuf.push(body_nobuf.is_some());
                                 ops.push(ioring::BatchReadOp {
-                                    ioring_file: ov,
+                                    ioring_file: body_nobuf.map_or(ov, |(f, _)| f),
                                     fallback_file: sync,
-                                    offset: loc.offset() + loc.head_len() as u64,
+                                    offset: body_off,
                                     zero_copy: true,
                                     unbuf_sector: None,
                                     out: body_out,
@@ -5119,9 +5221,19 @@ fn work(
                                 let (ov, sync) = store_handles.unwrap();
                                 // SAFETY: `buf` is unique to `idx` with `buf.len() >= *len`.
                                 let out = unsafe { std::slice::from_raw_parts_mut(buf.as_mut_ptr(), *len) };
+                                let rec_nobuf = store_nobuf.filter(|&(_, s)| {
+                                    out.len() >= UNBUFFERED_MIN_BYTES
+                                        && is_unbuffered_aligned(
+                                            out.as_ptr() as usize,
+                                            loc.offset(),
+                                            out.len(),
+                                            s,
+                                        )
+                                });
                                 op_min_bytes.push(out.len());
+                                op_is_store_nobuf.push(rec_nobuf.is_some());
                                 ops.push(ioring::BatchReadOp {
-                                    ioring_file: ov,
+                                    ioring_file: rec_nobuf.map_or(ov, |(f, _)| f),
                                     fallback_file: sync,
                                     offset: loc.offset(),
                                     zero_copy: out.len() > IORING_REG_BOUNCE_MAX,
@@ -5136,12 +5248,15 @@ fn work(
                     }
                     ioring::read_batch(&mut ops);
                     batch_op_results.reserve(ops.len());
-                    for (op, min_bytes) in ops.iter().zip(op_min_bytes) {
+                    for ((op, min_bytes), is_nobuf) in ops.iter().zip(op_min_bytes).zip(op_is_store_nobuf) {
                         batch_op_results.push(if let Some(ref e) = op.err {
                             Err(from_win32(e))
                         } else if op.done < min_bytes {
                             Err(END_OF_FILE)
                         } else {
+                            if is_nobuf {
+                                store::note_nobuf_read();
+                            }
                             Ok(op.done)
                         });
                     }
@@ -8542,7 +8657,7 @@ fn read_from_unbuffered(
     }
     let range = align_unbuffered_range(offset, out.len(), sector)?;
     let required = range.head_skip + out.len();
-    let res = with_unbuf_aligned(range.len, sector, |scratch| {
+    let res = with_tls_read_buf(range.len, sector, |scratch| {
         let outcome = read_unbuffered_aligned_buf(
             entry,
             ub,
@@ -11714,5 +11829,32 @@ mod queue_tests {
         }
         assert!(warned <= SHORT_INFLATE_WARN_LIMIT as usize);
         assert_eq!(SHORT_INFLATE_WARNS.load(Ordering::Relaxed), before + 12);
+    }
+
+    #[test]
+    fn tls_unbuf_read_buf_reuses_uninit_4mib_without_zeroing() {
+        let _ = release_unbuf_scratch();
+        let hits_before = TLS_READ_BUF_HITS.load(Ordering::Relaxed);
+        let first_ptr = with_tls_read_buf(64 << 10, UNBUFFERED_MIN_SECTOR, |b| {
+            assert_eq!(b.init_len(), 0, "new TLS aligned buffer must skip zero-faulting");
+            assert!(b.cap() >= (64 << 10));
+            assert!(b.cap() <= TLS_READ_BUF_CAP);
+            b.as_ptr() as usize
+        })
+        .unwrap();
+        let second_ptr = with_tls_read_buf(64 << 10, UNBUFFERED_MIN_SECTOR, |b| {
+            // Nested call while outer holds TLS slot must not alias or panic.
+            let inner_ptr = with_tls_read_buf(64 << 10, UNBUFFERED_MIN_SECTOR, |inner| {
+                inner.as_ptr() as usize
+            })
+            .unwrap();
+            assert_ne!(inner_ptr, b.as_ptr() as usize);
+            b.as_ptr() as usize
+        })
+        .unwrap();
+        assert_eq!(first_ptr, second_ptr, "TLS read buffer must reuse same allocation");
+        assert!(TLS_READ_BUF_HITS.load(Ordering::Relaxed) >= hits_before + 1);
+        let released = release_unbuf_scratch();
+        assert!(released >= (64 << 10));
     }
 }

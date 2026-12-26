@@ -50,7 +50,7 @@ use std::hash::{BuildHasherDefault, Hash, Hasher};
 use std::os::windows::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{
-    AtomicBool, AtomicU8, AtomicU64,
+    AtomicBool, AtomicU8, AtomicU64, AtomicUsize,
     Ordering::{Acquire, Relaxed, Release},
 };
 use std::sync::{Condvar, Mutex, OnceLock, RwLock};
@@ -469,17 +469,109 @@ impl ShardedIndex {
     }
 }
 
+/// Minimum record/body size routed through `FILE_FLAG_NO_BUFFERING` on SSDs
+/// (smaller records stay buffered in `Ahead`'s 64 KiB read-ahead window).
+const NOBUF_MIN_BYTES: usize = 64 * 1024;
+
+static NOBUF_READS: AtomicU64 = AtomicU64::new(0);
+
+/// Total `dstorage/store.rs` `data.bin` reads completed via `FILE_FLAG_NO_BUFFERING`.
+#[inline]
+pub(crate) fn nobuf_reads() -> u64 {
+    NOBUF_READS.load(Relaxed)
+}
+
+#[inline]
+pub(crate) fn note_nobuf_read() {
+    NOBUF_READS.fetch_add(1, Relaxed);
+}
+
+#[inline]
+fn store_nobuf_enabled(seek_penalty: Option<bool>, sector: usize) -> bool {
+    seek_penalty == Some(false)
+        && (512..=65_536).contains(&sector)
+        && sector.is_power_of_two()
+}
+
+/// Plans a strictly sector-aligned `[aligned_offset, aligned_offset + aligned_len)`
+/// read covering `[offset, offset + len)` for `FILE_FLAG_NO_BUFFERING`.
+#[inline]
+pub(crate) fn plan_nobuf_read(offset: u64, len: usize, sector: usize) -> Option<super::AlignedRange> {
+    if !(512..=65_536).contains(&sector) || !sector.is_power_of_two() {
+        return None;
+    }
+    super::align_unbuffered_range(offset, len, sector)
+}
+
+/// Executes a strictly sector-aligned `FILE_FLAG_NO_BUFFERING` read into `ptr[..buf_len]`
+/// at `offset`, requiring at least `required` bytes (allows unaligned EOF tails).
+///
+/// # Safety
+/// `ptr` must be exclusively valid for writes of `buf_len` bytes until return.
+unsafe fn read_nobuf_into_raw(
+    file: &std::fs::File,
+    ptr: *mut u8,
+    buf_len: usize,
+    offset: u64,
+    required: usize,
+    sector: usize,
+) -> std::io::Result<usize> {
+    if required == 0 {
+        return Ok(0);
+    }
+    if required > buf_len || !super::is_unbuffered_aligned(ptr as usize, offset, buf_len, sector) {
+        return Err(std::io::Error::from_raw_os_error(87)); // ERROR_INVALID_PARAMETER
+    }
+    let mut got = 0usize;
+    while got < required {
+        let step = (buf_len - got).min(64 << 20);
+        // SAFETY: `got` stays sector-aligned until EOF returns a partial read; `ptr` owns `buf_len` bytes.
+        let dst = unsafe { std::slice::from_raw_parts_mut(ptr.add(got), step) };
+        match file.seek_read(dst, offset + got as u64)? {
+            0 => return Err(std::io::ErrorKind::UnexpectedEof.into()),
+            n => {
+                got += n;
+                if got >= required {
+                    break;
+                }
+                if !n.is_multiple_of(sector) {
+                    return Err(std::io::ErrorKind::UnexpectedEof.into());
+                }
+            }
+        }
+    }
+    Ok(got)
+}
+
+#[inline]
+fn free_space_covers(free: Option<u64>, need_bytes: u64, min_free: u64) -> bool {
+    free.is_some_and(|bytes| bytes >= min_free.saturating_add(need_bytes))
+}
+
+struct BatchHandles {
+    overlapped: std::fs::File,
+    sync: std::fs::File,
+    nobuf_overlapped: Option<(std::fs::File, usize)>,
+}
+
 struct Store {
+    dir: PathBuf,
     data: PathBuf,
     cap: u64,
+    /// True iff `cache_seek_penalty(&dir) == Some(false)` (confirmed SSD).
+    is_ssd: bool,
+    /// Active `FILE_FLAG_NO_BUFFERING` sector size on SSD (`0` = disabled/HDD/unknown).
+    nobuf_sector: AtomicUsize,
     /// Separate byte budget for opt-in plain-ZLIB records so they cannot starve BCPack entries.
     zlib_cap: u64,
     /// Live plain-ZLIB record bytes currently indexed in `index`.
     zlib_bytes: AtomicU64,
     /// By the exact 48-byte request key: where the entry's data record is (64-way sharded + bloom).
     index: ShardedIndex,
-    /// Shared `(overlapped, sync)` read-only handles on `data.bin` for Win11 `ioring::read_batch`.
-    batch_handles: OnceLock<(std::fs::File, std::fs::File)>,
+    /// Cached `(checked_at, free_bytes)` for `has_room(need_bytes)` (fail-closed on query error).
+    room: Mutex<Option<(Instant, u64)>>,
+    /// Shared `(overlapped, sync, optional nobuf_overlapped)` read-only handles on `data.bin`.
+    batch_handles: OnceLock<BatchHandles>,
     queue: Mutex<VecDeque<Entry>>,
     wake: Condvar,
 }
@@ -494,6 +586,28 @@ impl Store {
     fn sub_zlib_bytes(&self, bytes: u64) {
         let _ = self.zlib_bytes.fetch_update(Relaxed, Relaxed, |used| Some(used.saturating_sub(bytes)));
     }
+
+    /// Whether the store volume has at least `MIN_FREE + need_bytes` free space
+    /// (cached for [`ROOM_EVERY`], fail-closed when free space cannot be queried).
+    pub(crate) fn has_room(&self, need_bytes: u64) -> bool {
+        let mut slot = self.room.lock().unwrap_or_else(|e| e.into_inner());
+        let free = match *slot {
+            Some((at, cached)) if at.elapsed() < ROOM_EVERY => Some(cached),
+            _ => {
+                let queried = free_bytes(&self.dir);
+                *slot = Some((Instant::now(), queried.unwrap_or(0)));
+                queried
+            }
+        };
+        free_space_covers(free, need_bytes, MIN_FREE)
+    }
+}
+
+/// Public check whether the opened store drive has `MIN_FREE + need_bytes` available
+/// (`L12 b117392`: call before buffering/copying decoded bytes for persistence).
+#[allow(dead_code)]
+pub(crate) fn has_room(need_bytes: u64) -> bool {
+    STORE.get().is_some_and(|s| s.has_room(need_bytes))
 }
 
 /// Where an entry's data record is.
@@ -617,17 +731,23 @@ fn cache_seek_penalty(dir: &Path) -> Option<bool> {
 /// store is read on a thread of its own; until it is, nothing is served.
 pub(crate) fn open(dir: PathBuf) {
     let setting = std::env::var("LARP_DSTORAGE_CACHE_GB").ok();
-    let Some(cap) = store_cap(setting.as_deref(), || cache_seek_penalty(&dir)) else {
+    let seek_penalty = cache_seek_penalty(&dir);
+    let Some(cap) = store_cap(setting.as_deref(), || seek_penalty) else {
         tracing::info!(dir = %dir.display(), "dstorage store: disabled on cache volume with seek penalty");
         return;
     };
+    let is_ssd = seek_penalty == Some(false);
     let zlib_setting = std::env::var("LARP_DSTORAGE_ZLIB_CAP_MB").ok();
     let store = Store {
+        dir: dir.clone(),
         data: dir.join("data.bin"),
         cap,
+        is_ssd,
+        nobuf_sector: AtomicUsize::new(0),
         zlib_cap: parse_zlib_cap_bytes(zlib_setting.as_deref()),
         zlib_bytes: AtomicU64::new(0),
         index: ShardedIndex::new(),
+        room: Mutex::new(None),
         batch_handles: OnceLock::new(),
         queue: Mutex::new(VecDeque::new()),
         wake: Condvar::new(),
@@ -710,22 +830,23 @@ struct Files {
     data_len: u64,
     index_end: u64,
     by_off: BTreeMap<u64, Key>,
-    /// The drive's room, as last asked.
-    room: Option<(Instant, bool)>,
+    /// The drive's free space in bytes, as last asked.
+    room: Option<(Instant, u64)>,
 }
 
 impl Files {
-    /// Whether `data.bin`'s drive has `MIN_FREE` (asked every few seconds).
-    /// Fails closed when free space cannot be queried (`#5356` / `#5065`).
-    fn room(&mut self) -> bool {
-        match self.room {
-            Some((at, room)) if at.elapsed() < ROOM_EVERY => room,
+    /// Whether `data.bin`'s drive has at least `MIN_FREE + need_bytes` (asked every few seconds).
+    /// Fails closed when free space cannot be queried (`#5356` / `#5065` / `L12 b117392`).
+    pub(crate) fn has_room(&mut self, need_bytes: u64) -> bool {
+        let free = match self.room {
+            Some((at, cached)) if at.elapsed() < ROOM_EVERY => Some(cached),
             _ => {
-                let room = free_bytes(&self.dir).is_some_and(|free| free >= MIN_FREE);
-                self.room = Some((Instant::now(), room));
-                room
+                let queried = free_bytes(&self.dir);
+                self.room = Some((Instant::now(), queried.unwrap_or(0)));
+                queried
             }
-        }
+        };
+        free_space_covers(free, need_bytes, MIN_FREE)
     }
 }
 
@@ -789,11 +910,26 @@ pub(crate) fn batch_read_handles() -> Option<(&'static std::fs::File, &'static s
     if STATE.load(Acquire) != READY {
         return None;
     }
-    STORE.get()?.batch_handles.get().map(|(ov, sync)| (ov, sync))
+    STORE.get()?.batch_handles.get().map(|h| (&h.overlapped, &h.sync))
 }
 
-fn open_batch_handles(path: &Path) -> Option<(std::fs::File, std::fs::File)> {
-    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OVERLAPPED;
+/// Returns the SSD `FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED` handle and sector size
+/// for strictly sector-aligned `data.bin` batch reads (`None` on HDD or unknown volume).
+pub(crate) fn batch_nobuf_handle() -> Option<(&'static std::fs::File, usize)> {
+    if STATE.load(Acquire) != READY {
+        return None;
+    }
+    STORE
+        .get()?
+        .batch_handles
+        .get()?
+        .nobuf_overlapped
+        .as_ref()
+        .map(|(f, s)| (f, *s))
+}
+
+fn open_batch_handles(path: &Path, nobuf_sector: usize) -> Option<BatchHandles> {
+    use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_NO_BUFFERING, FILE_FLAG_OVERLAPPED};
     let overlapped = OpenOptions::new()
         .read(true)
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
@@ -805,7 +941,16 @@ fn open_batch_handles(path: &Path) -> Option<(std::fs::File, std::fs::File)> {
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
         .open(path)
         .ok()?;
-    Some((overlapped, sync))
+    let nobuf_overlapped = (nobuf_sector > 0).then(|| {
+        OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .custom_flags(FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED)
+            .open(path)
+            .ok()
+            .map(|f| (f, nobuf_sector))
+    }).flatten();
+    Some(BatchHandles { overlapped, sync, nobuf_overlapped })
 }
 
 /// Reset a nearly-full store (`< 1/8` free space) when fewer than 50% of
@@ -887,7 +1032,22 @@ fn should_reset_stale_store(
 /// the index.
 fn load(store: &Store, dir: &Path) -> std::io::Result<Files> {
     let (data, index) = (open_file(&dir.join("data.bin"))?, open_file(&dir.join("index.bin"))?);
-    if let Some(handles) = open_batch_handles(&store.data) {
+    let nobuf_sector = if store.is_ssd {
+        super::query_sector_size(&data)
+            .filter(|&s| store_nobuf_enabled(Some(false), s))
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    store.nobuf_sector.store(nobuf_sector, Release);
+    if nobuf_sector > 0 {
+        tracing::info!(
+            dir = %dir.display(),
+            sector = nobuf_sector,
+            "dstorage store: FILE_FLAG_NO_BUFFERING enabled for SSD data.bin reads (>= 64 KiB, buffered fallback on unaligned/error)"
+        );
+    }
+    if let Some(handles) = open_batch_handles(&store.data, nobuf_sector) {
         let _ = store.batch_handles.set(handles);
     }
     let header = header();
@@ -1134,7 +1294,7 @@ fn write_one_with(
     let turn = files.head + len > store.cap;
     loc.offset = if turn { HEADER } else { files.head };
     let end = loc.offset + len;
-    if end > files.data_len && !files.room() {
+    if end > files.data_len && !files.has_room(end.saturating_sub(files.data_len)) {
         NO_ROOM.fetch_add(1, Relaxed);
         return Ok(());
     }
@@ -1372,17 +1532,19 @@ impl Ahead {
     }
 }
 
-/// Per-thread reader handle, sequential read-ahead buffer, and reusable scratch
-/// buffer for cache hits.
+/// Per-thread reader handles (buffered + optional SSD `FILE_FLAG_NO_BUFFERING`),
+/// sequential read-ahead buffer, and reusable scratch buffers for cache hits.
 struct Reader {
     open: Option<(PathBuf, std::fs::File)>,
+    nobuf: Option<(PathBuf, std::fs::File)>,
     ahead: Ahead,
     scratch: Vec<u8>,
+    aligned_scratch: Option<super::AlignedBuf>,
 }
 
 impl Reader {
     const fn new() -> Self {
-        Self { open: None, ahead: Ahead::new(), scratch: Vec::new() }
+        Self { open: None, nobuf: None, ahead: Ahead::new(), scratch: Vec::new(), aligned_scratch: None }
     }
 
     fn file_for(&mut self, path: &Path) -> Option<(&std::fs::File, &mut Ahead)> {
@@ -1397,6 +1559,24 @@ impl Reader {
                 .map(|file| (path.to_path_buf(), file));
         }
         self.open.as_ref().map(|(_, file)| (file, &mut self.ahead))
+    }
+
+    fn nobuf_file_for(&mut self, path: &Path, sector: usize) -> Option<&std::fs::File> {
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_NO_BUFFERING;
+        if sector == 0 {
+            return None;
+        }
+        let matches = self.nobuf.as_ref().is_some_and(|(p, _)| p == path);
+        if !matches {
+            self.nobuf = OpenOptions::new()
+                .read(true)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+                .custom_flags(FILE_FLAG_NO_BUFFERING)
+                .open(path)
+                .ok()
+                .map(|file| (path.to_path_buf(), file));
+        }
+        self.nobuf.as_ref().map(|(_, file)| file)
     }
 
     fn take_scratch(&mut self, len: usize) -> Vec<u8> {
@@ -1415,15 +1595,49 @@ impl Reader {
             self.scratch = buf;
         }
     }
+
+    fn take_aligned(&mut self, len: usize, align: usize) -> Option<super::AlignedBuf> {
+        if let Some(buf) = self.aligned_scratch.take() {
+            if buf.fits(len, align) {
+                return Some(buf);
+            }
+            if buf.cap() <= SCRATCH_RETAIN_CAP && self.aligned_scratch.is_none() {
+                self.aligned_scratch = Some(buf);
+            }
+        }
+        let want = len.checked_next_multiple_of(align)?;
+        super::AlignedBuf::new_with_mode(want, align, true)
+    }
+
+    fn return_aligned(&mut self, buf: super::AlignedBuf) {
+        if buf.cap() > SCRATCH_RETAIN_CAP {
+            return;
+        }
+        let keep = self.aligned_scratch.as_ref().is_none_or(|cur| buf.cap() >= cur.cap());
+        if keep {
+            self.aligned_scratch = Some(buf);
+        }
+    }
 }
 
 pub(super) fn reader_scratch_capacity() -> usize {
-    READER.try_with(|c| c.try_borrow().map_or(0, |r| r.scratch.capacity())).unwrap_or(0)
+    READER
+        .try_with(|c| {
+            c.try_borrow().map_or(0, |r| {
+                r.scratch.capacity() + r.aligned_scratch.as_ref().map_or(0, super::AlignedBuf::cap)
+            })
+        })
+        .unwrap_or(0)
 }
 
 pub(super) fn release_reader_scratch() -> usize {
     READER
-        .try_with(|c| c.try_borrow_mut().map_or(0, |mut r| std::mem::take(&mut r.scratch).capacity()))
+        .try_with(|c| {
+            c.try_borrow_mut().map_or(0, |mut r| {
+                std::mem::take(&mut r.scratch).capacity()
+                    + r.aligned_scratch.take().map_or(0, |b| b.cap())
+            })
+        })
         .unwrap_or(0)
 }
 
@@ -1431,30 +1645,44 @@ thread_local! {
     static READER: RefCell<Reader> = const { RefCell::new(Reader::new()) };
 }
 
+enum StoredBuf {
+    Vec(Vec<u8>),
+    Aligned(super::AlignedBuf),
+}
+
 /// A stored result read back: the thread-local scratch buffer returned on
 /// drop, and the slice of decoded bytes inside it.
 pub(crate) struct Stored {
-    record: Vec<u8>,
+    record: StoredBuf,
     start: usize,
     end: usize,
 }
 
 impl Stored {
     pub(crate) fn bytes(&self) -> &[u8] {
-        &self.record[self.start..self.end]
+        match &self.record {
+            StoredBuf::Vec(v) => &v[self.start..self.end],
+            StoredBuf::Aligned(b) => &b.as_slice(self.end)[self.start..self.end],
+        }
     }
 }
 
 impl Drop for Stored {
     fn drop(&mut self) {
-        let buf = std::mem::take(&mut self.record);
-        if buf.capacity() <= SCRATCH_RETAIN_CAP && !buf.is_empty() {
-            let _ = READER.try_with(|cell| {
-                if let Ok(mut reader) = cell.try_borrow_mut() {
-                    reader.return_scratch(buf);
+        let buf = std::mem::replace(&mut self.record, StoredBuf::Vec(Vec::new()));
+        let _ = READER.try_with(|cell| {
+            if let Ok(mut reader) = cell.try_borrow_mut() {
+                match buf {
+                    StoredBuf::Vec(v) if v.capacity() <= SCRATCH_RETAIN_CAP && !v.is_empty() => {
+                        reader.return_scratch(v);
+                    }
+                    StoredBuf::Aligned(b) if b.cap() <= SCRATCH_RETAIN_CAP && b.cap() > 0 => {
+                        reader.return_aligned(b);
+                    }
+                    _ => {}
                 }
-            });
-        }
+            }
+        });
     }
 }
 
@@ -1578,7 +1806,53 @@ impl Wanted<'_> {
     fn read_checked(&self, store: &Store, loc: Loc, verify_crc: bool) -> Result<Stored, Unread> {
         let total = loc.record_len() as usize;
         let start = RECORD_HEAD + loc.path_len as usize;
+        let sector = store.nobuf_sector.load(Acquire);
         READER.with_borrow_mut(|reader| {
+            // Prefer SSD `FILE_FLAG_NO_BUFFERING` sector-aligned reads for >= 64 KiB
+            // records to stop Windows file-cache thrash; fall back cleanly to buffered
+            // `ahead.read` on HDD, small records, or driver/alignment errors.
+            if total >= NOBUF_MIN_BYTES
+                && sector > 0
+                && let Some(range) = plan_nobuf_read(loc.offset, total, sector)
+                && let Some(mut aligned) = reader.take_aligned(range.len, sector)
+            {
+                let required = range.head_skip + total;
+                let nobuf_done = if let Some(nf) = reader.nobuf_file_for(&store.data, sector) {
+                    // SAFETY: `aligned` exclusively owns `range.len` writable bytes.
+                    unsafe {
+                        read_nobuf_into_raw(
+                            nf,
+                            aligned.as_mut_ptr(),
+                            range.len,
+                            range.offset,
+                            required,
+                            sector,
+                        )
+                    }
+                    .ok()
+                } else {
+                    None
+                };
+                if let Some(done) = nobuf_done {
+                    // SAFETY: `read_nobuf_into_raw` wrote contiguous `[0..done]` with `done >= required`.
+                    unsafe { aligned.assume_init(done.min(range.len)) };
+                    note_nobuf_read();
+                    let rec = &aligned.as_slice(required)[range.head_skip..required];
+                    let ok = self.head_is_mine(&rec[..start], loc)
+                        && (!verify_crc || zlib_rs::crc32::crc32(0, &rec[start..total]) == loc.crc);
+                    return if ok {
+                        Ok(Stored {
+                            record: StoredBuf::Aligned(aligned),
+                            start: range.head_skip + start,
+                            end: range.head_skip + total,
+                        })
+                    } else {
+                        reader.return_aligned(aligned);
+                        Err(Unread::Bad)
+                    };
+                }
+                reader.return_aligned(aligned);
+            }
             let mut record = reader.take_scratch(total);
             let Some((f, ahead)) = reader.file_for(&store.data) else {
                 reader.return_scratch(record);
@@ -1588,7 +1862,7 @@ impl Wanted<'_> {
                 && self.head_is_mine(&record[..start], loc)
                 && (!verify_crc || zlib_rs::crc32::crc32(0, &record[start..total]) == loc.crc);
             if ok {
-                Ok(Stored { record, start, end: total })
+                Ok(Stored { record: StoredBuf::Vec(record), start, end: total })
             } else {
                 reader.return_scratch(record);
                 Err(Unread::Bad)
@@ -1607,6 +1881,7 @@ impl Wanted<'_> {
         let out = out.get_mut(..n).ok_or(Unread::NoReader)?;
         let head_len = RECORD_HEAD + loc.path_len as usize;
         let body = loc.offset + head_len as u64;
+        let sector = store.nobuf_sector.load(Acquire);
         READER.with_borrow_mut(|reader| {
             let mut stack_head = [0u8; 512];
             let mut heap_head = if head_len > stack_head.len() {
@@ -1618,13 +1893,8 @@ impl Wanted<'_> {
                 Some(v) => &mut v[..head_len],
                 None => &mut stack_head[..head_len],
             };
-            let ok = match reader.file_for(&store.data) {
-                Some((f, ahead)) => {
-                    ahead.read(f, head, loc.offset).is_ok()
-                        && ahead.read(f, out, body).is_ok()
-                        && self.head_is_mine(head, loc)
-                        && (!verify_crc || zlib_rs::crc32::crc32(0, out) == loc.crc)
-                }
+            let head_ok = match reader.file_for(&store.data) {
+                Some((f, ahead)) => ahead.read(f, head, loc.offset).is_ok(),
                 None => {
                     if let Some(v) = heap_head {
                         reader.return_scratch(v);
@@ -1632,6 +1902,48 @@ impl Wanted<'_> {
                     return Err(Unread::NoReader);
                 }
             };
+            let mut body_ok = false;
+            if head_ok && n >= NOBUF_MIN_BYTES && sector > 0 {
+                if super::is_unbuffered_aligned(out.as_ptr() as usize, body, n, sector) {
+                    if let Some(nf) = reader.nobuf_file_for(&store.data, sector)
+                        && unsafe { read_nobuf_into_raw(nf, out.as_mut_ptr(), n, body, n, sector) }.is_ok()
+                    {
+                        note_nobuf_read();
+                        body_ok = true;
+                    }
+                } else if let Some(range) = plan_nobuf_read(body, n, sector)
+                    && let Some(mut aligned) = reader.take_aligned(range.len, sector)
+                {
+                    let required = range.head_skip + n;
+                    if let Some(nf) = reader.nobuf_file_for(&store.data, sector)
+                        && let Ok(done) = unsafe {
+                            read_nobuf_into_raw(
+                                nf,
+                                aligned.as_mut_ptr(),
+                                range.len,
+                                range.offset,
+                                required,
+                                sector,
+                            )
+                        }
+                    {
+                        unsafe { aligned.assume_init(done.min(range.len)) };
+                        out.copy_from_slice(&aligned.as_slice(required)[range.head_skip..required]);
+                        note_nobuf_read();
+                        body_ok = true;
+                    }
+                    reader.return_aligned(aligned);
+                }
+            }
+            if head_ok && !body_ok {
+                body_ok = reader
+                    .file_for(&store.data)
+                    .is_some_and(|(f, ahead)| ahead.read(f, out, body).is_ok());
+            }
+            let ok = head_ok
+                && body_ok
+                && self.head_is_mine(head, loc)
+                && (!verify_crc || zlib_rs::crc32::crc32(0, out) == loc.crc);
             if let Some(v) = heap_head {
                 reader.return_scratch(v);
             }
@@ -1640,7 +1952,7 @@ impl Wanted<'_> {
     }
 
     /// A copy of `bytes` for the writer, if not already stored/claimed and the
-    /// queue has room under the current RAM-pressure limit.
+    /// queue has room under the current RAM-pressure and disk-space limits.
     pub(crate) fn keep(&self, bytes: &[u8]) -> Option<Kept> {
         if !WRITING.load(Acquire) || STATE.load(Acquire) == FAILED {
             return None;
@@ -1651,6 +1963,10 @@ impl Wanted<'_> {
                 return None;
             }
             let record_len = (RECORD_HEAD + self.file.path.len()).saturating_add(bytes.len()) as u64;
+            if !store.has_room(record_len) {
+                NO_ROOM.fetch_add(1, Relaxed);
+                return None;
+            }
             if self.key.plain_zlib() && !store.zlib_fits(record_len) {
                 OVER_CAP.fetch_add(1, Relaxed);
                 return None;
@@ -1764,11 +2080,12 @@ pub(crate) fn report() {
     );
     let (low_use, idle) = super::scratch::released();
     tracing::debug!(
-        "dstorage store writer: already claimed/stored {}, refused under RAM pressure {}, queued {:.1} MB; \
-         worker scratch released: low-use {:.1} MB, idle {:.1} MB",
+        "dstorage store writer: already claimed/stored {}, refused under RAM pressure {}, queued {:.1} MB, \
+         dstorage_nobuf_reads={}; worker scratch released: low-use {:.1} MB, idle {:.1} MB",
         take(&ALREADY_KEPT),
         take(&PRESSURE_SKIPS),
         PENDING.load(Relaxed) as f64 / 1e6,
+        nobuf_reads(),
         mb(low_use),
         mb(idle),
     );
@@ -1780,11 +2097,15 @@ mod tests {
 
     fn store_in(dir: &Path, cap: u64) -> Store {
         Store {
+            dir: dir.to_path_buf(),
             data: dir.join("data.bin"),
             cap,
+            is_ssd: false,
+            nobuf_sector: AtomicUsize::new(0),
             zlib_cap: DEFAULT_ZLIB_CAP_MB << 20,
             zlib_bytes: AtomicU64::new(0),
             index: ShardedIndex::new(),
+            room: Mutex::new(None),
             batch_handles: OnceLock::new(),
             queue: Mutex::new(VecDeque::new()),
             wake: Condvar::new(),
@@ -2276,5 +2597,85 @@ mod tests {
         assert_eq!(transient.unwrap_err().kind(), std::io::ErrorKind::PermissionDenied);
         let busy = check(Err(std::io::Error::from(std::io::ErrorKind::WouldBlock)));
         assert_eq!(busy.unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+    }
+
+    #[test]
+    fn nobuf_plan_enforces_sector_alignment_and_ssd_gate() {
+        assert!(store_nobuf_enabled(Some(false), 4096));
+        assert!(store_nobuf_enabled(Some(false), 512));
+        assert!(store_nobuf_enabled(Some(false), 65_536));
+        assert!(!store_nobuf_enabled(Some(true), 4096));
+        assert!(!store_nobuf_enabled(None, 4096));
+        assert!(!store_nobuf_enabled(Some(false), 3000));
+        assert!(!store_nobuf_enabled(Some(false), 256));
+
+        assert_eq!(plan_nobuf_read(0, 0, 4096), None);
+        assert_eq!(plan_nobuf_read(0, 4096, 3000), None);
+        assert_eq!(plan_nobuf_read(u64::MAX - 10, 4096, 4096), None);
+
+        let r1 = plan_nobuf_read(8192, 8192, 4096).unwrap();
+        assert_eq!((r1.offset, r1.len, r1.head_skip), (8192, 8192, 0));
+
+        let r2 = plan_nobuf_read(4096 + 123, 5000, 4096).unwrap();
+        assert_eq!(r2.offset % 4096, 0);
+        assert_eq!(r2.len % 4096, 0);
+        assert_eq!(r2.head_skip, 123);
+        assert!(r2.head_skip + 5000 <= r2.len);
+        assert_eq!(r2.offset, 4096);
+        assert_eq!(r2.len, 8192);
+    }
+
+    #[test]
+    fn nobuf_real_file_roundtrip_handles_unaligned_and_eof_tail() {
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_NO_BUFFERING;
+        let dir = dir("nobuf-rt");
+        let path = dir.join("data.bin");
+        let payload = bytes(17, 131_205); // Unaligned EOF length (> 64 KiB)
+        std::fs::write(&path, &payload).unwrap();
+        let Ok(file) = OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .custom_flags(FILE_FLAG_NO_BUFFERING)
+            .open(&path)
+        else {
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        };
+        let sector = super::super::query_sector_size(&file).unwrap_or(4096);
+        for (off, len) in [(0u64, 65_536usize), (123, 70_000), (120_000, 11_205)] {
+            let range = plan_nobuf_read(off, len, sector).unwrap();
+            let mut buf = super::super::AlignedBuf::new_with_mode(range.len, sector, true).unwrap();
+            let required = range.head_skip + len;
+            let got = unsafe {
+                read_nobuf_into_raw(&file, buf.as_mut_ptr(), range.len, range.offset, required, sector)
+            }
+            .expect("aligned NO_BUFFERING read succeeds");
+            assert!(got >= required);
+            unsafe { buf.assume_init(got.min(range.len)) };
+            assert_eq!(
+                &buf.as_slice(required)[range.head_skip..required],
+                &payload[off as usize..off as usize + len]
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn has_room_checks_min_free_plus_need_bytes_and_overflow() {
+        assert!(!free_space_covers(None, 0, MIN_FREE));
+        assert!(!free_space_covers(Some(MIN_FREE - 1), 0, MIN_FREE));
+        assert!(free_space_covers(Some(MIN_FREE), 0, MIN_FREE));
+        assert!(!free_space_covers(Some(MIN_FREE + 99), 100, MIN_FREE));
+        assert!(free_space_covers(Some(MIN_FREE + 100), 100, MIN_FREE));
+        assert!(!free_space_covers(Some(MIN_FREE), u64::MAX, MIN_FREE));
+
+        let dir = dir("has-room");
+        let store = store_in(&dir, 64 << 20);
+        // Live volume check handles real free bytes cleanly without panicking.
+        assert!(!store.has_room(u64::MAX));
+        let mut files = load(&store, &dir).unwrap();
+        assert!(!files.has_room(u64::MAX));
+        drop(files);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

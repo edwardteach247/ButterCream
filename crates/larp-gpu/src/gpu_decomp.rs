@@ -2,8 +2,11 @@
 //!
 //! Batches independent raw/LZ/BCPack-tile AND full Xbox BCPack (`BC1/3/4/5/6H/7`)
 //! decompression jobs on a dedicated `D3D12_COMMAND_LIST_TYPE_COMPUTE` queue
-//! behind `LARP_GPU_DECOMP=0|1` (default `0` for clean Tier 1 A/B). Zero
-//! allocations, zero threads, and zero locks when disabled.
+//! (zero extra `GRAPHICS` command lists / `subchsw`). Auto-ON on modern
+//! `!legacy_compat && dedicated_vram >= 6 GiB` DX12 Tier-2+ GPUs with a 1-release
+//! `LARP_GPU_DECOMP=0` burn-in kill-switch; auto-falls back to SIMD CPU on
+//! `!mesh`/legacy or low-VRAM GPUs (`<= 4.5 GiB` Maxwell). Zero allocations, zero
+//! threads, and zero locks when disabled.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -324,21 +327,75 @@ fn runtime_ready_or_start(device: &ID3D12Device) -> Option<&'static GpuDecompRun
     None
 }
 
-fn parse_enabled(raw: Option<&str>) -> bool {
-    raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+/// Minimum dedicated VRAM (6 GiB) to auto-enable Async Compute decompression on
+/// modern `!legacy_compat` DX12 Tier-2+ GPUs (keeps `<= 4.5 GiB` Maxwell GPUs on CPU).
+pub const AUTO_VRAM_THRESHOLD: u64 = 6 << 30;
+
+fn should_enable_for(raw: Option<&str>, legacy_compat: bool, dedicated_vram: u64) -> bool {
+    match raw.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("0" | "off" | "false" | "no") => false,
+        Some("1" | "on" | "true" | "yes") => true,
+        None | Some("" | "auto") => !legacy_compat && dedicated_vram >= AUTO_VRAM_THRESHOLD,
+        Some(other) => {
+            tracing::warn!(
+                value = other,
+                "gpu_decomp: LARP_GPU_DECOMP expected 0, 1, or auto; disabling"
+            );
+            false
+        }
+    }
 }
 
-/// Returns `true` when `LARP_GPU_DECOMP=1` (default `false`).
+/// Returns `true` when GPU decompression is active: auto-ON on modern
+/// `!legacy_compat && dedicated_vram >= 6 GiB` GPUs (`LARP_GPU_DECOMP=0` burn-in
+/// kill-switch; `=1` forces ON; auto-falls back to SIMD CPU on legacy or low-VRAM GPUs).
 #[inline]
 pub fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
+    if let Some(&on) = ON.get() {
+        return on;
+    }
+    let raw = std::env::var("LARP_GPU_DECOMP").ok();
+    match raw.as_deref().map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("0" | "off" | "false" | "no") => {
+            return *ON.get_or_init(|| {
+                tracing::info!("gpu_decomp: LARP_GPU_DECOMP=0 (CPU bcpack fallback)");
+                false
+            });
+        }
+        Some("1" | "on" | "true" | "yes") => {
+            return *ON.get_or_init(|| {
+                tracing::info!(
+                    min_bytes = MIN_ASYNC_BYTES,
+                    profile = SHADER_PROFILE,
+                    "gpu_decomp: LARP_GPU_DECOMP=1 active (Async Compute Xbox BCPack cs_6_6 pipeline; CPU fallback for serial RFC 1951 zlib)"
+                );
+                true
+            });
+        }
+        _ => {}
+    }
+    // Do not latch before `Host` exists so `auto` never pins to the 0-VRAM fallback.
+    let Some(host) = crate::host::host_if_initialized() else {
+        return false;
+    };
+    let vram = host.adapter_memory();
+    let legacy = crate::legacy::is_active();
     *ON.get_or_init(|| {
-        let on = parse_enabled(std::env::var("LARP_GPU_DECOMP").ok().as_deref());
+        let on = should_enable_for(raw.as_deref(), legacy, vram);
         if on {
             tracing::info!(
                 min_bytes = MIN_ASYNC_BYTES,
                 profile = SHADER_PROFILE,
-                "gpu_decomp: LARP_GPU_DECOMP=1 active (Async Compute Xbox BCPack cs_6_6 pipeline; CPU fallback for serial RFC 1951 zlib)"
+                vram_gib = vram >> 30,
+                legacy_compat = legacy,
+                "gpu_decomp: auto-ON active (Async Compute Xbox BCPack cs_6_6 on dedicated COMPUTE queue; LARP_GPU_DECOMP=0 kill-switch)"
+            );
+        } else {
+            tracing::info!(
+                vram_gib = vram >> 30,
+                legacy_compat = legacy,
+                "gpu_decomp: auto-fallback to SIMD CPU bcpack (legacy or <6 GiB VRAM)"
             );
         }
         on
@@ -3739,17 +3796,21 @@ mod tests {
     }
 
     #[test]
-    fn env_flag_defaults_off_and_parses_opt_in() {
-        assert!(!parse_enabled(None));
-        assert!(!parse_enabled(Some("0")));
-        assert!(!parse_enabled(Some("off")));
-        assert!(parse_enabled(Some("1")));
-        assert!(parse_enabled(Some("on")));
-        assert!(parse_enabled(Some("TRUE")));
-        if std::env::var_os("LARP_GPU_DECOMP").is_none() {
-            assert!(!enabled());
-            assert!(!observe_dstorage_request(DstorageHint::BcPack, 1 << 20, 1 << 20));
+    fn auto_tiering_and_kill_switch_policy() {
+        const GIB_4_5: u64 = (9 << 30) / 2;
+        assert!(should_enable_for(None, false, 12 << 30));
+        assert!(should_enable_for(Some("auto"), false, 6 << 30));
+        assert!(!should_enable_for(None, false, 4 << 30));
+        assert!(!should_enable_for(None, false, GIB_4_5));
+        assert!(!should_enable_for(None, true, 12 << 30));
+        assert!(!should_enable_for(Some("auto"), true, 24 << 30));
+        for kill in ["0", " OFF ", "false", "No"] {
+            assert!(!should_enable_for(Some(kill), false, 12 << 30), "kill={kill}");
         }
+        for force in ["1", "on", "TRUE", "yes"] {
+            assert!(should_enable_for(Some(force), true, 4 << 30), "force={force}");
+        }
+        assert!(!should_enable_for(Some("bogus"), false, 12 << 30));
     }
 
     #[test]

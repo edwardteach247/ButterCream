@@ -6,7 +6,7 @@
 use super::{Destination, Job, notice, set_worker_priority};
 use std::cell::Cell;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::CloseHandle;
@@ -22,18 +22,45 @@ const WINDOW: Duration = Duration::from_millis(100);
 /// `SetThreadPriority` + `BUDGET.lock()`.
 pub(super) const MIN_BYTES: u32 = 64 << 10;
 
+/// Hard ceiling on concurrent elevated `ShieldGuard` workers (`86-aetos`) so
+/// streaming bursts never oversubscribe CPU renderers.
+pub(super) const MAX_CONCURRENT_WORKERS: usize = 4;
+
 static RAISES: AtomicU64 = AtomicU64::new(0);
 static FALLBACKS: AtomicU64 = AtomicU64::new(0);
 static CONTENDED_DROPS: AtomicU64 = AtomicU64::new(0);
 static SMALL_SKIPPED: AtomicU64 = AtomicU64::new(0);
+static ACTIVE_WORKERS: AtomicUsize = AtomicUsize::new(0);
+static CAPPED_WAITS: AtomicU64 = AtomicU64::new(0);
 
-pub(super) fn stats() -> [u64; 4] {
+pub(super) fn stats() -> [u64; 5] {
     [
         RAISES.load(Relaxed),
         FALLBACKS.load(Relaxed),
         CONTENDED_DROPS.load(Relaxed),
         SMALL_SKIPPED.load(Relaxed),
+        CAPPED_WAITS.load(Relaxed),
     ]
+}
+
+#[inline]
+fn try_acquire_worker_slot(active: &AtomicUsize, cap: usize, capped: &AtomicU64) -> bool {
+    if active
+        .fetch_update(Acquire, Relaxed, |cur| (cur < cap).then_some(cur + 1))
+        .is_ok()
+    {
+        true
+    } else {
+        capped.fetch_add(1, Relaxed);
+        false
+    }
+}
+
+#[inline]
+fn release_worker_slot() {
+    if ACTIVE_SLOT.replace(false) {
+        ACTIVE_WORKERS.fetch_sub(1, Release);
+    }
 }
 
 #[inline]
@@ -109,6 +136,9 @@ enum Active {
 thread_local! {
     // Nested archive, recovery and store reads all use this worker's guard.
     static ACTIVE: Cell<Option<Active>> = const { Cell::new(None) };
+    // Tracks whether this thread holds one of `MAX_CONCURRENT_WORKERS` slots so
+    // `retry_wait()` + `Drop` never double-decrement `ACTIVE_WORKERS`.
+    static ACTIVE_SLOT: Cell<bool> = const { Cell::new(false) };
     #[cfg(test)]
     static FILE_READ_CALLS: Cell<u64> = const { Cell::new(0) };
 }
@@ -170,6 +200,11 @@ fn restore() {
 pub(super) struct Guard(std::marker::PhantomData<*mut ()>);
 
 pub(super) fn raise() -> Guard {
+    if !try_acquire_worker_slot(&ACTIVE_WORKERS, MAX_CONCURRENT_WORKERS, &CAPPED_WAITS) {
+        // Non-blocking fail-open: stay at NORMAL priority rather than stalling I/O.
+        return Guard(std::marker::PhantomData);
+    }
+    ACTIVE_SLOT.set(true);
     let available = BUDGET
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -192,6 +227,7 @@ fn raise_with(available: bool) -> Guard {
         }));
     } else {
         restore();
+        release_worker_slot();
         if !available {
             notice::shield(None);
         }
@@ -249,6 +285,7 @@ fn end() {
         }
         None => {}
     }
+    release_worker_slot();
 }
 
 impl Drop for Guard {
@@ -328,5 +365,36 @@ mod tests {
         assert_eq!(b.spent, ms(21));
         assert!(b.available(at + ms(130)));
         assert_eq!(b.spent, Duration::ZERO);
+    }
+
+    #[test]
+    fn concurrent_worker_cap_bounds_active_shields_at_four() {
+        assert_eq!(MAX_CONCURRENT_WORKERS, 4);
+        let active = AtomicUsize::new(0);
+        let capped = AtomicU64::new(0);
+        for expected in 1..=MAX_CONCURRENT_WORKERS {
+            assert!(try_acquire_worker_slot(&active, MAX_CONCURRENT_WORKERS, &capped));
+            assert_eq!(active.load(Relaxed), expected);
+        }
+        assert!(!try_acquire_worker_slot(&active, MAX_CONCURRENT_WORKERS, &capped));
+        assert_eq!(active.load(Relaxed), MAX_CONCURRENT_WORKERS);
+        assert_eq!(capped.load(Relaxed), 1);
+        active.fetch_sub(1, Release);
+        assert!(try_acquire_worker_slot(&active, MAX_CONCURRENT_WORKERS, &capped));
+        assert_eq!(capped.load(Relaxed), 1);
+
+        // Verify `retry_wait` + `Drop` releases the slot strictly once.
+        std::thread::spawn(|| {
+            let before = ACTIVE_WORKERS.load(Relaxed);
+            let guard = raise();
+            let after_raise = ACTIVE_WORKERS.load(Relaxed);
+            assert!(after_raise <= MAX_CONCURRENT_WORKERS);
+            retry_wait(Duration::ZERO);
+            assert!(ACTIVE_WORKERS.load(Relaxed) <= before);
+            drop(guard);
+            assert!(ACTIVE_WORKERS.load(Relaxed) <= before);
+        })
+        .join()
+        .unwrap();
     }
 }

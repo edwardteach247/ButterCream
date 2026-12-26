@@ -258,7 +258,7 @@ struct Noted {
 }
 
 impl Noted {
-    fn note(&mut self, key: &str, record: &Record, shaders: &[Arc<Shader>]) {
+    fn note(&mut self, key: &str, record: &Record, shaders: &[Arc<Shader>]) -> bool {
         let compact = CompactKey16::parse(key);
         if self.keys.insert(compact) {
             self.fresh.push((compact, record.body()));
@@ -267,7 +267,9 @@ impl Noted {
                     self.fresh_shaders.push(Arc::clone(shader));
                 }
             }
+            return true;
         }
+        false
     }
 
     fn note_dispatched(&mut self, key: &str) {
@@ -291,8 +293,25 @@ pub(crate) fn note(key: &str, record: &Record, shaders: &[Arc<Shader>]) {
     if super::blobs::dir().is_none() {
         return;
     }
-    let mut noted = NOTED.lock().unwrap_or_else(|e| e.into_inner());
-    noted.get_or_insert_with(Noted::default).note(key, record, shaders);
+    let inserted = {
+        let mut noted = NOTED.lock().unwrap_or_else(|e| e.into_inner());
+        noted.get_or_insert_with(Noted::default).note(key, record, shaders)
+    };
+    if inserted {
+        let mut prewarm_hashes = Vec::with_capacity(shaders.len());
+        for s in shaders {
+            if matches!(s.stage, "mesh" | "vertex" | "pixel")
+                && let Ok(h) = u64::from_str_radix(&s.hash, 16)
+            {
+                prewarm_hashes.push(h);
+            }
+        }
+        if !prewarm_hashes.is_empty() {
+            prewarm_hashes.sort_unstable();
+            prewarm_hashes.dedup();
+            let _ = super::make::queue_stream_prewarm(&prewarm_hashes);
+        }
+    }
 }
 
 /// A draw asked for the quad mask variant of the pipeline with `key`.
