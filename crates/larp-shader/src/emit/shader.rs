@@ -1660,10 +1660,6 @@ impl Shader {
                 }
                 self.m.skip_gates();
                 self.m.verify_after("skip_gates");
-            } else if self.pixel && super::bitcode::opt::ps_uniform_skip_enabled() {
-                if self.m.skip_gates_pixel_uniform() > 0 {
-                    self.m.verify_after("skip_gates_pixel_uniform");
-                }
             }
             if let Some(threads) = self.threads
                 && !self.pixel

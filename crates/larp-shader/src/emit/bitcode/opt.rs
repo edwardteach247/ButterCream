@@ -106,13 +106,9 @@ pub(crate) fn reset_wave4_notes() {
     lanes::DEDUPED.with(|n| n.set(0));
 }
 
-/// Opt-in (`LARP_PS_UNIFORM_SKIP=1`, default OFF): gate pixel-shader select cones on
-/// predicates strictly uniform including helper lanes, without `waveAnyTrue` (`20-tequila`
-/// `960efe5`, W11D-9a).
-pub(crate) fn ps_uniform_skip_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| env_switch_opt_in("LARP_PS_UNIFORM_SKIP"))
-}
+// Tombstones (NS3-4.4 / NS3-5.1 Bucket-4 sunset): `LARP_PS_UNIFORM_SKIP` & `LARP_DEDUP_DISCARDS`
+// (`8b36f9aa`, W11D-9a/b) remained default-OFF (0 production hits); removed cleanly to keep the
+// repo under the NS3-4.4 `<=5` unpromoted arch-flag gate (reconsider only with Stage 1B PS proof).
 
 /// On RDNA 2, sharing lane masks between blocks in the irradiance cache
 /// (`Shade` `0xa53a_7977_fe76_2268`, `ShadeVerify` `0x5a51_983c_7d66_607b`)
@@ -129,14 +125,6 @@ fn local_lane_masks() -> bool {
 
 fn local_lane_masks_for(hash: u64, amd: bool, rdna2: bool) -> bool {
     amd && rdna2 && matches!(hash, 0xa53a_7977_fe76_2268 | 0x5a51_983c_7d66_607b)
-}
-
-/// Opt-in (`LARP_DEDUP_DISCARDS=1`, default OFF): drop `discard(false)` and duplicate
-/// `dx.op.discard` calls with the exact same SSA predicate within one pixel-shader block
-/// (`01-vodka` `b487da3`, W11D-9b).
-fn dedup_discards_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| env_switch_opt_in("LARP_DEDUP_DISCARDS"))
 }
 
 /// Resolves effective pressure-budgeted loop hoisting with strict precedence:
@@ -3123,10 +3111,6 @@ impl Module {
             }
         }
         if passes & DEAD != 0 {
-            if ctx.pixel_stage && dedup_discards_enabled() {
-                p.run(self, "dedup_discards", Self::dedup_discards);
-                cfg_cache.invalidate_values();
-            }
             if crate::emit::shader_signs_enabled() {
                 p.run(self, "drop_zero_signs", Self::drop_zero_signs);
                 cfg_cache.invalidate_values();
@@ -12849,39 +12833,6 @@ impl Module {
         }
         self.rewrite_values(&repl);
         true
-    }
-
-    /// Idempotent `dx.op.discard` dedup within a single pixel-shader block (`01-vodka` `b487da3`, W11D-9b).
-    fn dedup_discards(&mut self) -> bool {
-        let Some(discard) = self.funcs.iter().position(|f| f.name == "dx.op.discard") else {
-            return false;
-        };
-        let mut changed = false;
-        let mut seen = Vec::new();
-        for b in 0..self.blocks.len() {
-            seen.clear();
-            let mut body = std::mem::take(&mut self.blocks[b].body);
-            let before = body.len();
-            body.retain(|&id| {
-                let Op::Call(f, args) = &self.insts[id as usize].op else {
-                    return true;
-                };
-                if *f as usize != discard || args.len() != 2 {
-                    return true;
-                }
-                let cond = args[1];
-                if self.int_k(cond) == Some((1, 0)) || seen.contains(&cond) {
-                    return false;
-                }
-                if matches!(cond, V::Inst(_)) {
-                    seen.push(cond);
-                }
-                true
-            });
-            changed |= body.len() != before;
-            self.blocks[b].body = body;
-        }
-        changed
     }
 
     /// `dx.op.legacyF16ToF32` consumes bits `0..15` only. Bypass register packing
