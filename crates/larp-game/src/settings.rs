@@ -413,7 +413,7 @@ const fn fov(key: &'static str, label: &'static str, about: &'static str, view: 
     }
 }
 
-/// The title's quality levels (its enum table 0x146D70D18 also has
+/// The title's quality levels (its enum table at RVA `0x6D70D18` also has
 /// Custom 4 and Special 5, which are not offered).
 const QUALITY: &[Choice] = &[c("low", 0.0), c("medium", 1.0), c("high", 2.0), c("ultra", 3.0)];
 /// Three-tier quality table (`0..=2`: low, medium, high).

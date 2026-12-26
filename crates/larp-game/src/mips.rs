@@ -49,7 +49,7 @@ pub struct Mips {
     /// `tex_rows_u32_read_from_memory_q(object)`: the rows of dwords an
     /// archetype extension object keeps, read from a texture's memory.
     pub rows_from_memory: Function,
-    /// The two calls inside `tex_colour_ramp_sample_cpu_q` 0x140779DA0 that
+    /// The two calls inside `tex_colour_ramp_sample_cpu_q` (RVA `0x779DA0`) that
     /// are made to call the layer (the function stands: 4.3 KB of vector
     /// math with these two in it): of `tex_cpu_address_of_q(memory,
     /// resource)` and of `tex_xg_layout_create_q(description block)`.

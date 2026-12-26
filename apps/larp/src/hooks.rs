@@ -5,6 +5,8 @@
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
+use larp_loader::larp_titledb::rvadb::{self, resolve_rva};
+
 static FENCE_WAIT_ORIG: AtomicUsize = AtomicUsize::new(0);
 static DEFAULT_COMPARE: AtomicUsize = AtomicUsize::new(0);
 static ORIG_SYSDEP_WAKE: AtomicUsize = AtomicUsize::new(0);
@@ -244,7 +246,7 @@ pub fn install_sysdep_futex(blake3_hex: &str, base: usize) {
     // SAFETY: exact 1.0.2.1 prologue/call bytes verified before patching; no title threads run yet.
     unsafe {
         if let Err(e) = larp_loader::detour(
-            base + 0x4DA_4240,
+            resolve_rva(base, rvadb::apps::SYSDEP_WAKE_WORKERS_RVA),
             WAKE_ENTRY,
             &[],
             sysdep_wake_workers as *const () as usize,
@@ -253,7 +255,11 @@ pub fn install_sysdep_futex(blake3_hex: &str, base: usize) {
             tracing::warn!("SysDependency futex: wake detour not placed: {e}");
             return;
         }
-        if let Err(e) = larp_loader::call_stub(base + 0x221_C3B9, WAIT_OLD, &stub) {
+        if let Err(e) = larp_loader::call_stub(
+            resolve_rva(base, rvadb::apps::SYSDEP_WORKER_WAIT_CALL_RVA),
+            WAIT_OLD,
+            &stub,
+        ) {
             tracing::warn!("SysDependency futex: wait stub not placed: {e}");
             return;
         }
@@ -714,12 +720,12 @@ fn ui_pool_load_stub(address: usize) -> Vec<u8> {
 /// and pool together before changing the mapped image or starting title threads.
 pub unsafe fn ultrawide_output(hash: &str, base: usize, series_s: bool, output: (u32, u32), legacy: (u32, u32)) -> anyhow::Result<()> {
     anyhow::ensure!(hash == RETAIL_BUILD, "unsupported build for native ultrawide output");
-    let mode = base + 0x0615_c100;
-    let scale = base + 0x028f_1e7e;
+    let mode = resolve_rva(base, rvadb::apps::ULTRAWIDE_SDR_MODE_RVA);
+    let scale = resolve_rva(base, rvadb::apps::ULTRAWIDE_TEMPORAL_SCALE_RVA);
     let (pool, stock_pool) = if series_s {
-        (base + 0x0247_ad45, [0xb8, 0, 0, 0x20, 5])
+        (resolve_rva(base, rvadb::apps::ULTRAWIDE_UI_POOL_SERIES_S_RVA), [0xb8, 0, 0, 0x20, 5])
     } else {
-        (base + 0x0247_ad4a, [0xb9, 0, 0, 0, 4])
+        (resolve_rva(base, rvadb::apps::ULTRAWIDE_UI_POOL_SERIES_X_RVA), [0xb9, 0, 0, 0, 4])
     };
     // SAFETY: the caller holds the mapped retail image, identified above.
     unsafe {
@@ -750,7 +756,7 @@ pub unsafe fn ultrawide_output(hash: &str, base: usize, series_s: bool, output: 
             // A live resize may temporarily need the previous layout's pool.
             // The title's assert assumes the pool is within 2 MiB of the
             // exact current allocation, which is not true if it has grown.
-            let check = base + 0x0247_af2b;
+            let check = resolve_rva(base, rvadb::apps::ULTRAWIDE_UI_POOL_SIZE_CHECK_RVA);
             let stock_check = [0x76, 0x01];
             let oversized_ok = [0xeb, 0x01];
             anyhow::ensure!((check as *const [u8; 2]).read_unaligned() == stock_check, "unexpected UI pool size check");
@@ -997,8 +1003,10 @@ mod ui_pool_tests {
 
     #[test]
     fn settings_copy_reads_the_shared_hud_size() {
-        let base = 0x1_4000_0000usize;
-        let stage = base + 0x0800_0000;
+        use larp_loader::larp_titledb::rvadb::{self, RETAIL_1_0_2_1_IMAGE_BASE, resolve_rva};
+
+        let base = RETAIL_1_0_2_1_IMAGE_BASE;
+        let stage = resolve_rva(base, rvadb::apps::TEST_SETTINGS_STAGE_OFFSET);
         let cave = settings_cave_bytes(base, (3440, 1440), (5160, 2160), Some(stage)).unwrap();
         let load = cave.windows(3).position(|bytes| bytes == [0x48, 0x8b, 0x05]).unwrap();
         let displacement = i32::from_le_bytes(cave[load + 3..load + 7].try_into().unwrap());
@@ -2013,7 +2021,7 @@ extern "system" fn pager_span_encode(_address: u64, _size: u64) -> u64 {
     0
 }
 
-/// In place of `xmem_readback_item_alloc_dest_q(item)` (0x1409799E0, read
+/// In place of `xmem_readback_item_alloc_dest_q(item)` (RVA `0x9799E0`, read
 /// in its disassembly): it sizes the item and says where the CPU reads the
 /// texture, as the title's does with three differences. The copy into a
 /// block of the general heap is made whenever `tex_readback_copy_wanted_q`
@@ -4523,7 +4531,7 @@ fn should_skip_global_cbuf_upload(table: u64, buf: u64, ring1_base: u64, ring1_s
 }
 
 extern "system" fn global_cbuf_upload_guarded(ctx: u64, table: u64, buf: u64) -> u64 {
-    // SAFETY: relocated original `global_cbuf_upload` (`0x144e310f0`).
+    // SAFETY: relocated original `global_cbuf_upload` (`rvadb::apps::GLOBAL_CBUF_UPLOAD_RVA`).
     let original: extern "system" fn(u64, u64, u64) -> u64 =
         unsafe { std::mem::transmute(GLOBAL_CBUF_UPLOAD.load(Ordering::Acquire)) };
     if table == 0 || buf != 0 || GLOBAL_CBUF_RING1_READY.load(Ordering::Acquire) {
@@ -5193,12 +5201,13 @@ mod retail_crash_guard_tests {
 
     #[test]
     fn global_cbuf_upload_skips_only_uninitialized_ring1_table_uploads() {
+        let table = rvadb::retail_va_u64(rvadb::apps::TEST_GLOBAL_CBUF_TABLE_RVA);
         assert!(!should_skip_global_cbuf_upload(0, 0, 0, 0));
-        assert!(!should_skip_global_cbuf_upload(0x14f2_808a0, 0x15d6_00000, 0, 0));
-        assert!(should_skip_global_cbuf_upload(0x14f2_808a0, 0, 0, 0));
-        assert!(should_skip_global_cbuf_upload(0x14f2_808a0, 0, 0, 0x0120_0000u64 << 32));
-        assert!(should_skip_global_cbuf_upload(0x14f2_808a0, 0, 0x2000_0000, 0));
-        assert!(!should_skip_global_cbuf_upload(0x14f2_808a0, 0, 0x2000_0000, 0x0120_0000u64 << 32));
+        assert!(!should_skip_global_cbuf_upload(table, 0x15d6_00000, 0, 0));
+        assert!(should_skip_global_cbuf_upload(table, 0, 0, 0));
+        assert!(should_skip_global_cbuf_upload(table, 0, 0, 0x0120_0000u64 << 32));
+        assert!(should_skip_global_cbuf_upload(table, 0, 0x2000_0000, 0));
+        assert!(!should_skip_global_cbuf_upload(table, 0, 0x2000_0000, 0x0120_0000u64 << 32));
     }
 
     #[test]
@@ -5883,8 +5892,6 @@ pub fn speech(blake3_hex: &str, base: usize) {
 }
 
 static SR_INIT_RESET: AtomicUsize = AtomicUsize::new(0);
-static SR_FRAME_UPDATE: AtomicUsize = AtomicUsize::new(0);
-static SR_DESTROY: AtomicUsize = AtomicUsize::new(0);
 
 extern "system" fn sr_init_reset_hook(arg: usize) {
     larp_hle::rt_clarity::before_sr_reset();
@@ -5895,51 +5902,251 @@ extern "system" fn sr_init_reset_hook(arg: usize) {
     larp_hle::rt_clarity::after_sr_reset();
 }
 
-/// Preserves caller volatile registers (`rcx..r11`, `xmm0..xmm5`, flags) across `$pre`
-/// before tail-jumping to `$original` (`DropItLikeItsHot` PR #282 / sov87).
-macro_rules! pre_hook {
-    ($name:ident, $pre:path, $original:ident) => {
-        #[unsafe(naked)]
-        extern "C" fn $name() {
-            core::arch::naked_asm!(
-                "pushfq",
-                "push rax",
-                "push rcx",
-                "push rdx",
-                "push r8",
-                "push r9",
-                "push r10",
-                "push r11",
-                "sub rsp, 0x88",
-                "movups [rsp + 0x20], xmm0",
-                "movups [rsp + 0x30], xmm1",
-                "movups [rsp + 0x40], xmm2",
-                "movups [rsp + 0x50], xmm3",
-                "movups [rsp + 0x60], xmm4",
-                "movups [rsp + 0x70], xmm5",
-                "call {pre}",
-                "movups xmm0, [rsp + 0x20]",
-                "movups xmm1, [rsp + 0x30]",
-                "movups xmm2, [rsp + 0x40]",
-                "movups xmm3, [rsp + 0x50]",
-                "movups xmm4, [rsp + 0x60]",
-                "movups xmm5, [rsp + 0x70]",
-                "add rsp, 0x88",
-                "pop r11",
-                "pop r10",
-                "pop r9",
-                "pop r8",
-                "pop rdx",
-                "pop rcx",
-                "pop rax",
-                "popfq",
-                "jmp qword ptr [rip + {original}]",
-                pre = sym $pre,
-                original = sym $original,
-            )
-        }
-    };
+unsafe extern "system" {
+    fn RtlDeleteFunctionTable(function_table: *mut c_void) -> u8;
 }
+
+const THUNK_SLAB_PAGE: usize = 0x1000;
+
+/// 19-byte prologue preserving `rflags` + volatile GPRs and allocating `0x88`
+/// bytes (`0x20` shadow space + `6 * 16` B `xmm0..xmm5` + 8 B align pad).
+const PRE_HOOK_PROLOGUE: [u8; 19] = [
+    0x9C, // pushfq (end=1)
+    0x50, // push rax (end=2)
+    0x51, // push rcx (end=3)
+    0x52, // push rdx (end=4)
+    0x41, 0x50, // push r8 (end=6)
+    0x41, 0x51, // push r9 (end=8)
+    0x41, 0x52, // push r10 (end=10)
+    0x41, 0x53, // push r11 (end=12)
+    0x48, 0x81, 0xEC, 0x88, 0x00, 0x00, 0x00, // sub rsp, 0x88 (end=19)
+];
+const PRE_HOOK_EPILOGUE: [u8; 19] = [
+    0x48, 0x81, 0xC4, 0x88, 0x00, 0x00, 0x00, // add rsp, 0x88
+    0x41, 0x5B, // pop r11
+    0x41, 0x5A, // pop r10
+    0x41, 0x59, // pop r9
+    0x41, 0x58, // pop r8
+    0x5A, // pop rdx
+    0x59, // pop rcx
+    0x58, // pop rax
+    0x9D, // popfq
+];
+/// Exact Windows x64 `UNWIND_INFO` for [`PRE_HOOK_PROLOGUE`]:
+/// version 1, prolog 19 bytes, 10 unwind-code slots (`4 + 10*2 = 24` bytes).
+const PRE_HOOK_UNWIND_INFO: [u8; 24] = [
+    0x01, 19, 10, 0x00,
+    19, 0x01, 0x11, 0x00, // UWOP_ALLOC_LARGE(OpInfo=0 -> 0x11 * 8 = 0x88)
+    12, 0x02,
+    10, 0x02,
+    8, 0x02,
+    6, 0x02,
+    4, 0x02,
+    3, 0x02,
+    2, 0x02,
+    1, 0x02,
+];
+/// `19` prologue + `30` xmm0..5 save + `6` call [rip] + `30` xmm0..5 restore +
+/// `19` epilogue + `6` jmp [rip] = `110` bytes.
+const PRE_HOOK_THUNK_SIZE: usize = 110;
+const PRE_HOOK_THUNK_STRIDE: usize = (PRE_HOOK_THUNK_SIZE + 15) & !15;
+
+fn write_thunk_rip_rel(
+    out: &mut [u8],
+    mut at: usize,
+    thunk_ip: u64,
+    opcode: &[u8],
+    target: u64,
+) -> Result<usize, String> {
+    out[at..at + opcode.len()].copy_from_slice(opcode);
+    at += opcode.len();
+    let next_ip = thunk_ip + (at + 4) as u64;
+    let disp = i32::try_from(target as i128 - next_ip as i128)
+        .map_err(|_| format!("hook thunk target {target:#x} out of rel32 range from {next_ip:#x}"))?;
+    out[at..at + 4].copy_from_slice(&disp.to_le_bytes());
+    Ok(at + 4)
+}
+
+/// Emits a `.pdata`-compatible x64 pre-call thunk preserving caller volatile
+/// registers (`rax, rcx, rdx, r8..r11, xmm0..xmm5, rflags`) across `pre()`
+/// before tail-jumping to `*orig_slot` (`DropItLikeItsHot` PR #282 / sov87).
+fn emit_pre_hook_thunk(
+    thunk_ip: u64,
+    pre_slot: u64,
+    orig_slot: u64,
+) -> Result<[u8; PRE_HOOK_THUNK_SIZE], String> {
+    let mut out = [0xCCu8; PRE_HOOK_THUNK_SIZE];
+    let mut at = 0usize;
+    out[at..at + PRE_HOOK_PROLOGUE.len()].copy_from_slice(&PRE_HOOK_PROLOGUE);
+    at += PRE_HOOK_PROLOGUE.len();
+    for i in 0..6u8 {
+        let save = [0x0F, 0x11, 0x44 | (i << 3), 0x24, 0x20 + i * 0x10];
+        out[at..at + save.len()].copy_from_slice(&save);
+        at += save.len();
+    }
+    at = write_thunk_rip_rel(&mut out, at, thunk_ip, &[0xFF, 0x15], pre_slot)?;
+    for i in 0..6u8 {
+        let restore = [0x0F, 0x10, 0x44 | (i << 3), 0x24, 0x20 + i * 0x10];
+        out[at..at + restore.len()].copy_from_slice(&restore);
+        at += restore.len();
+    }
+    out[at..at + PRE_HOOK_EPILOGUE.len()].copy_from_slice(&PRE_HOOK_EPILOGUE);
+    at += PRE_HOOK_EPILOGUE.len();
+    at = write_thunk_rip_rel(&mut out, at, thunk_ip, &[0xFF, 0x25], orig_slot)?;
+    debug_assert_eq!(at, PRE_HOOK_THUNK_SIZE);
+    Ok(out)
+}
+
+/// W^X 2-page `.pdata`-registered slab hosting `sr_frame_update` and `sr_destroy`
+/// pre-call thunks (`RtlAddFunctionTable` + `PAGE_EXECUTE_READ`).
+struct RtClarityThunkSlab {
+    base: usize,
+    table_ptr: usize,
+    thunks: [usize; 2],
+    orig_slots: [usize; 2],
+}
+
+// SAFETY: owned VirtualAlloc slab; mutable trampoline pointers live in atomic slots.
+unsafe impl Send for RtClarityThunkSlab {}
+unsafe impl Sync for RtClarityThunkSlab {}
+
+impl RtClarityThunkSlab {
+    fn new(pre_fns: [usize; 2]) -> Result<Self, String> {
+        use windows_sys::Win32::System::Diagnostics::Debug::{
+            FlushInstructionCache, IMAGE_RUNTIME_FUNCTION_ENTRY, IMAGE_RUNTIME_FUNCTION_ENTRY_0,
+            RtlAddFunctionTable,
+        };
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_READWRITE, VirtualAlloc,
+            VirtualFree, VirtualProtect,
+        };
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+        let base = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                THUNK_SLAB_PAGE * 2,
+                MEM_RESERVE | MEM_COMMIT,
+                PAGE_READWRITE,
+            )
+        } as usize;
+        if base == 0 {
+            return Err("rt tuning: VirtualAlloc for .pdata pre-hook slab failed".to_owned());
+        }
+        let cleanup = |base: usize| unsafe {
+            let _ = VirtualFree(base as *mut c_void, 0, MEM_RELEASE);
+        };
+
+        let data_base = base + THUNK_SLAB_PAGE;
+        let unwind_addr = data_base;
+        let table_addr = unwind_addr + PRE_HOOK_UNWIND_INFO.len(); // +0x18 (8-byte aligned)
+        let pre_slots_base = table_addr + 2 * std::mem::size_of::<IMAGE_RUNTIME_FUNCTION_ENTRY>();
+        let pre_slots = [pre_slots_base, pre_slots_base + 8];
+        let orig_slots = [pre_slots_base + 16, pre_slots_base + 24];
+        let thunks = [base, base + PRE_HOOK_THUNK_STRIDE];
+
+        unsafe {
+            std::ptr::write_bytes(base as *mut u8, 0xCC, THUNK_SLAB_PAGE);
+            std::ptr::copy_nonoverlapping(
+                PRE_HOOK_UNWIND_INFO.as_ptr(),
+                unwind_addr as *mut u8,
+                PRE_HOOK_UNWIND_INFO.len(),
+            );
+            for i in 0..2 {
+                (pre_slots[i] as *mut usize).write(pre_fns[i]);
+                (orig_slots[i] as *mut AtomicUsize).write(AtomicUsize::new(0));
+            }
+        }
+
+        for i in 0..2 {
+            let code = match emit_pre_hook_thunk(
+                thunks[i] as u64,
+                pre_slots[i] as u64,
+                orig_slots[i] as u64,
+            ) {
+                Ok(c) => c,
+                Err(e) => {
+                    cleanup(base);
+                    return Err(e);
+                }
+            };
+            unsafe {
+                std::ptr::copy_nonoverlapping(code.as_ptr(), thunks[i] as *mut u8, code.len());
+            }
+        }
+
+        let unwind_rva = (unwind_addr - base) as u32;
+        let entries = [
+            IMAGE_RUNTIME_FUNCTION_ENTRY {
+                BeginAddress: (thunks[0] - base) as u32,
+                EndAddress: (thunks[0] + PRE_HOOK_THUNK_SIZE - base) as u32,
+                Anonymous: IMAGE_RUNTIME_FUNCTION_ENTRY_0 {
+                    UnwindInfoAddress: unwind_rva,
+                },
+            },
+            IMAGE_RUNTIME_FUNCTION_ENTRY {
+                BeginAddress: (thunks[1] - base) as u32,
+                EndAddress: (thunks[1] + PRE_HOOK_THUNK_SIZE - base) as u32,
+                Anonymous: IMAGE_RUNTIME_FUNCTION_ENTRY_0 {
+                    UnwindInfoAddress: unwind_rva,
+                },
+            },
+        ];
+
+        let mut old = 0u32;
+        unsafe {
+            if VirtualProtect(
+                base as *const c_void,
+                THUNK_SLAB_PAGE,
+                PAGE_EXECUTE_READ,
+                &mut old,
+            ) == 0
+            {
+                cleanup(base);
+                return Err("rt tuning: VirtualProtect(PAGE_EXECUTE_READ) failed".to_owned());
+            }
+            FlushInstructionCache(GetCurrentProcess(), base as *const c_void, THUNK_SLAB_PAGE);
+            let tbl = table_addr as *mut IMAGE_RUNTIME_FUNCTION_ENTRY;
+            std::ptr::copy_nonoverlapping(entries.as_ptr(), tbl, entries.len());
+            if !RtlAddFunctionTable(tbl, entries.len() as u32, base as u64) {
+                cleanup(base);
+                return Err("rt tuning: RtlAddFunctionTable failed".to_owned());
+            }
+        }
+
+        Ok(Self {
+            base,
+            table_ptr: table_addr,
+            thunks,
+            orig_slots,
+        })
+    }
+
+    #[inline]
+    fn thunk_addr(&self, idx: usize) -> usize {
+        self.thunks[idx]
+    }
+
+    #[inline]
+    fn orig_slot(&self, idx: usize) -> &AtomicUsize {
+        // SAFETY: `orig_slots[idx]` lives inside the owned data page for `&self`.
+        unsafe { &*(self.orig_slots[idx] as *const AtomicUsize) }
+    }
+}
+
+impl Drop for RtClarityThunkSlab {
+    fn drop(&mut self) {
+        use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
+        // SAFETY: matches `RtlAddFunctionTable` and `VirtualAlloc` in `Self::new`.
+        unsafe {
+            let _ = RtlDeleteFunctionTable(self.table_ptr as *mut c_void);
+            let _ = VirtualFree(self.base as *mut c_void, 0, MEM_RELEASE);
+        }
+    }
+}
+
+static RT_CLARITY_THUNKS: std::sync::OnceLock<Result<RtClarityThunkSlab, String>> =
+    std::sync::OnceLock::new();
 
 extern "C" fn sr_frame_updating() {
     larp_hle::rt_clarity::on_sr_frame_update();
@@ -5948,9 +6155,6 @@ extern "C" fn sr_frame_updating() {
 extern "C" fn sr_destroying() {
     larp_hle::rt_clarity::before_sr_destroy();
 }
-
-pre_hook!(sr_frame_update_hook, sr_frame_updating, SR_FRAME_UPDATE);
-pre_hook!(sr_destroy_hook, sr_destroying, SR_DESTROY);
 
 /// Ultra RT 2.0 ray-tracing tuning (`DropItLikeItsHot` PR #282 / sov87): detours
 /// `sr_init_reset`, `sr_frame_update`, and (when Q3 guard is asked) `sr_destroy`
@@ -5993,40 +6197,57 @@ pub fn rt_clarity(blake3_hex: &str, base: usize) {
         Ok(()) => {
             // SAFETY: `base` is the mapped image `table` describes.
             unsafe { larp_hle::rt_clarity::hooked(base, table) };
-            let fu = &table.sr_frame_update;
-            match unsafe {
-                larp_loader::detour(
-                    base + fu.rva,
-                    fu.entry,
-                    fu.rip_relative,
-                    sr_frame_update_hook as *const () as usize,
-                    &SR_FRAME_UPDATE,
-                )
-            } {
-                Ok(()) => tracing::debug!("rt tuning: sr_frame_update at title+{:#x} hooked", fu.rva),
-                Err(e) => tracing::warn!(
-                    "rt tuning: sr_frame_update at title+{:#x} not placed: {e}; timecycle ticks may revert SR tuning",
-                    fu.rva
-                ),
-            }
-            if larp_hle::rt_clarity::q3_guard_asked() {
-                let fd = &table.sr_destroy;
+            let slab = match RT_CLARITY_THUNKS.get_or_init(|| {
+                RtClarityThunkSlab::new([
+                    sr_frame_updating as *const () as usize,
+                    sr_destroying as *const () as usize,
+                ])
+            }) {
+                Ok(slab) => Some(slab),
+                Err(why) => {
+                    tracing::warn!("{why}; sr_frame_update & sr_destroy hooks skipped");
+                    if larp_hle::rt_clarity::q3_guard_asked() {
+                        larp_hle::rt_clarity::disable_q3_guard();
+                    }
+                    None
+                }
+            };
+            if let Some(slab) = slab {
+                let fu = &table.sr_frame_update;
                 match unsafe {
                     larp_loader::detour(
-                        base + fd.rva,
-                        fd.entry,
-                        fd.rip_relative,
-                        sr_destroy_hook as *const () as usize,
-                        &SR_DESTROY,
+                        base + fu.rva,
+                        fu.entry,
+                        fu.rip_relative,
+                        slab.thunk_addr(0),
+                        slab.orig_slot(0),
                     )
                 } {
-                    Ok(()) => tracing::debug!("rt tuning: sr_destroy at title+{:#x} hooked (Q3 double-free guard)", fd.rva),
-                    Err(e) => {
-                        larp_hle::rt_clarity::disable_q3_guard();
-                        tracing::warn!(
-                            "rt tuning: sr_destroy at title+{:#x} not placed: {e}; Q3 guard disabled to avoid double-free",
-                            fd.rva
-                        );
+                    Ok(()) => tracing::debug!("rt tuning: sr_frame_update at title+{:#x} hooked", fu.rva),
+                    Err(e) => tracing::warn!(
+                        "rt tuning: sr_frame_update at title+{:#x} not placed: {e}; timecycle ticks may revert SR tuning",
+                        fu.rva
+                    ),
+                }
+                if larp_hle::rt_clarity::q3_guard_asked() {
+                    let fd = &table.sr_destroy;
+                    match unsafe {
+                        larp_loader::detour(
+                            base + fd.rva,
+                            fd.entry,
+                            fd.rip_relative,
+                            slab.thunk_addr(1),
+                            slab.orig_slot(1),
+                        )
+                    } {
+                        Ok(()) => tracing::debug!("rt tuning: sr_destroy at title+{:#x} hooked (Q3 double-free guard)", fd.rva),
+                        Err(e) => {
+                            larp_hle::rt_clarity::disable_q3_guard();
+                            tracing::warn!(
+                                "rt tuning: sr_destroy at title+{:#x} not placed: {e}; Q3 guard disabled to avoid double-free",
+                                fd.rva
+                            );
+                        }
                     }
                 }
             }
@@ -6042,40 +6263,207 @@ pub fn rt_clarity(blake3_hex: &str, base: usize) {
     }
 }
 
-static ORIG_PED_DESIRED_SCALE: AtomicUsize = AtomicUsize::new(0);
-static ORIG_PED_DENSITY: AtomicUsize = AtomicUsize::new(0);
-static ORIG_PED_SCENARIO_DENSITY: AtomicUsize = AtomicUsize::new(0);
-static ORIG_VEHICLE_DENSITY: AtomicUsize = AtomicUsize::new(0);
-static ORIG_VEHICLE_PARKED_DENSITY: AtomicUsize = AtomicUsize::new(0);
+/// 5-byte prologue for population density scale wrappers:
+/// `pushfq; sub rsp, 0x20` (`rsp % 16 == 0` with Win64 shadow space).
+const POP_DENSITY_PROLOGUE: [u8; 5] = [
+    0x9C, // pushfq (end=1)
+    0x48, 0x83, 0xEC, 0x20, // sub rsp, 0x20 (end=5)
+];
+/// Exact Windows x64 `UNWIND_INFO` for [`POP_DENSITY_PROLOGUE`]:
+/// version 1, prolog 5 bytes, 2 unwind-code slots (`4 + 2*2 = 8` bytes).
+const POP_DENSITY_UNWIND_INFO: [u8; 8] = [
+    0x01, 5, 2, 0x00,
+    5, 0x32, // UWOP_ALLOC_SMALL(OpInfo=3 -> 0x20 bytes)
+    1, 0x02, // UWOP_ALLOC_SMALL(OpInfo=0 -> 8 bytes for pushfq)
+];
+/// `5` prologue + `6` call [rip+orig] + `8` vmulss xmm0, xmm0, [rip+scale] +
+/// `4` add rsp, 0x20 + `1` popfq + `1` ret = `25` bytes.
+const POP_DENSITY_THUNK_SIZE: usize = 25;
+const POP_DENSITY_THUNK_STRIDE: usize = (POP_DENSITY_THUNK_SIZE + 15) & !15;
 
-static HOOK_CROWD_CAP: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1.0_f32.to_bits());
-static HOOK_CROWD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1.0_f32.to_bits());
-static HOOK_TRAFFIC: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1.0_f32.to_bits());
-
-macro_rules! pop_density_hook {
-    ($name:ident, $orig:ident, $scale:ident) => {
-        #[unsafe(naked)]
-        extern "C" fn $name() {
-            core::arch::naked_asm!(
-                "pushfq",
-                "sub rsp, 0x20",
-                "call qword ptr [rip + {orig}]",
-                "vmulss xmm0, xmm0, dword ptr [rip + {scale}]",
-                "add rsp, 0x20",
-                "popfq",
-                "ret",
-                orig = sym $orig,
-                scale = sym $scale,
-            )
-        }
-    };
+fn emit_pop_density_thunk(
+    thunk_ip: u64,
+    orig_slot: u64,
+    scale_slot: u64,
+) -> Result<[u8; POP_DENSITY_THUNK_SIZE], String> {
+    let mut out = [0xCCu8; POP_DENSITY_THUNK_SIZE];
+    let mut at = 0usize;
+    out[at..at + POP_DENSITY_PROLOGUE.len()].copy_from_slice(&POP_DENSITY_PROLOGUE);
+    at += POP_DENSITY_PROLOGUE.len();
+    at = write_thunk_rip_rel(&mut out, at, thunk_ip, &[0xFF, 0x15], orig_slot)?;
+    // vmulss xmm0, xmm0, dword ptr [rip + disp32]
+    at = write_thunk_rip_rel(&mut out, at, thunk_ip, &[0xC5, 0xFA, 0x59, 0x05], scale_slot)?;
+    let epilog = [0x48, 0x83, 0xC4, 0x20, 0x9D, 0xC3]; // add rsp, 0x20; popfq; ret
+    out[at..at + epilog.len()].copy_from_slice(&epilog);
+    at += epilog.len();
+    debug_assert_eq!(at, POP_DENSITY_THUNK_SIZE);
+    Ok(out)
 }
 
-pop_density_hook!(ped_desired_scale_hook, ORIG_PED_DESIRED_SCALE, HOOK_CROWD_CAP);
-pop_density_hook!(ped_density_hook, ORIG_PED_DENSITY, HOOK_CROWD);
-pop_density_hook!(ped_scenario_density_hook, ORIG_PED_SCENARIO_DENSITY, HOOK_CROWD);
-pop_density_hook!(vehicle_density_hook, ORIG_VEHICLE_DENSITY, HOOK_TRAFFIC);
-pop_density_hook!(vehicle_parked_density_hook, ORIG_VEHICLE_PARKED_DENSITY, HOOK_TRAFFIC);
+/// W^X 2-page `.pdata`-registered slab hosting the 5 population density scale
+/// wrappers plus their atomic `orig` trampoline slots and live `f32` scale slots.
+struct PopDensityThunkSlab {
+    base: usize,
+    table_ptr: usize,
+    thunks: [usize; 5],
+    orig_slots: [usize; 5],
+    scale_slots: [usize; 3], // [crowd_cap, crowd, traffic]
+}
+
+// SAFETY: owned VirtualAlloc slab; mutable trampoline and scale slots are atomic.
+unsafe impl Send for PopDensityThunkSlab {}
+unsafe impl Sync for PopDensityThunkSlab {}
+
+impl PopDensityThunkSlab {
+    fn new() -> Result<Self, String> {
+        use std::sync::atomic::AtomicU32;
+        use windows_sys::Win32::System::Diagnostics::Debug::{
+            FlushInstructionCache, IMAGE_RUNTIME_FUNCTION_ENTRY, IMAGE_RUNTIME_FUNCTION_ENTRY_0,
+            RtlAddFunctionTable,
+        };
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_READWRITE, VirtualAlloc,
+            VirtualFree, VirtualProtect,
+        };
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+        let base = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                THUNK_SLAB_PAGE * 2,
+                MEM_RESERVE | MEM_COMMIT,
+                PAGE_READWRITE,
+            )
+        } as usize;
+        if base == 0 {
+            return Err("population: VirtualAlloc for .pdata thunk slab failed".to_owned());
+        }
+        let cleanup = |base: usize| unsafe {
+            let _ = VirtualFree(base as *mut c_void, 0, MEM_RELEASE);
+        };
+
+        let data_base = base + THUNK_SLAB_PAGE;
+        let unwind_addr = data_base;
+        let table_addr = unwind_addr + POP_DENSITY_UNWIND_INFO.len(); // +0x08 (8-byte aligned)
+        let table_bytes = 5 * std::mem::size_of::<IMAGE_RUNTIME_FUNCTION_ENTRY>(); // 60 bytes
+        let orig_base = (table_addr + table_bytes + 7) & !7; // 8-byte aligned (+0x48)
+        let orig_slots = std::array::from_fn(|i| orig_base + i * 8);
+        let scale_base = orig_base + 5 * 8; // +0x70 (4-byte aligned)
+        let scale_slots = std::array::from_fn(|i| scale_base + i * 4);
+        let thunks = std::array::from_fn(|i| base + i * POP_DENSITY_THUNK_STRIDE);
+        // [ped_desired_scale -> crowd_cap, ped_density -> crowd, ped_scenario -> crowd,
+        //  vehicle_density -> traffic, vehicle_parked -> traffic]
+        const SCALE_MAP: [usize; 5] = [0, 1, 1, 2, 2];
+
+        unsafe {
+            std::ptr::write_bytes(base as *mut u8, 0xCC, THUNK_SLAB_PAGE);
+            std::ptr::copy_nonoverlapping(
+                POP_DENSITY_UNWIND_INFO.as_ptr(),
+                unwind_addr as *mut u8,
+                POP_DENSITY_UNWIND_INFO.len(),
+            );
+            for &slot in &orig_slots {
+                (slot as *mut AtomicUsize).write(AtomicUsize::new(0));
+            }
+            for &slot in &scale_slots {
+                (slot as *mut AtomicU32).write(AtomicU32::new(1.0_f32.to_bits()));
+            }
+        }
+
+        let unwind_rva = (unwind_addr - base) as u32;
+        let mut entries = [IMAGE_RUNTIME_FUNCTION_ENTRY {
+            BeginAddress: 0,
+            EndAddress: 0,
+            Anonymous: IMAGE_RUNTIME_FUNCTION_ENTRY_0 {
+                UnwindInfoAddress: unwind_rva,
+            },
+        }; 5];
+
+        for i in 0..5 {
+            let code = match emit_pop_density_thunk(
+                thunks[i] as u64,
+                orig_slots[i] as u64,
+                scale_slots[SCALE_MAP[i]] as u64,
+            ) {
+                Ok(c) => c,
+                Err(e) => {
+                    cleanup(base);
+                    return Err(e);
+                }
+            };
+            unsafe {
+                std::ptr::copy_nonoverlapping(code.as_ptr(), thunks[i] as *mut u8, code.len());
+            }
+            entries[i] = IMAGE_RUNTIME_FUNCTION_ENTRY {
+                BeginAddress: (thunks[i] - base) as u32,
+                EndAddress: (thunks[i] + POP_DENSITY_THUNK_SIZE - base) as u32,
+                Anonymous: IMAGE_RUNTIME_FUNCTION_ENTRY_0 {
+                    UnwindInfoAddress: unwind_rva,
+                },
+            };
+        }
+
+        let mut old = 0u32;
+        unsafe {
+            if VirtualProtect(
+                base as *const c_void,
+                THUNK_SLAB_PAGE,
+                PAGE_EXECUTE_READ,
+                &mut old,
+            ) == 0
+            {
+                cleanup(base);
+                return Err("population: VirtualProtect(PAGE_EXECUTE_READ) failed".to_owned());
+            }
+            FlushInstructionCache(GetCurrentProcess(), base as *const c_void, THUNK_SLAB_PAGE);
+            let tbl = table_addr as *mut IMAGE_RUNTIME_FUNCTION_ENTRY;
+            std::ptr::copy_nonoverlapping(entries.as_ptr(), tbl, entries.len());
+            if !RtlAddFunctionTable(tbl, entries.len() as u32, base as u64) {
+                cleanup(base);
+                return Err("population: RtlAddFunctionTable failed".to_owned());
+            }
+        }
+
+        Ok(Self {
+            base,
+            table_ptr: table_addr,
+            thunks,
+            orig_slots,
+            scale_slots,
+        })
+    }
+
+    #[inline]
+    fn thunk_addr(&self, idx: usize) -> usize {
+        self.thunks[idx]
+    }
+
+    #[inline]
+    fn orig_slot(&self, idx: usize) -> &AtomicUsize {
+        // SAFETY: `orig_slots[idx]` lives inside the owned data page for `&self`.
+        unsafe { &*(self.orig_slots[idx] as *const AtomicUsize) }
+    }
+
+    #[inline]
+    fn scale_slot(&self, idx: usize) -> &std::sync::atomic::AtomicU32 {
+        // SAFETY: `scale_slots[idx]` lives inside the owned data page for `&self`.
+        unsafe { &*(self.scale_slots[idx] as *const std::sync::atomic::AtomicU32) }
+    }
+}
+
+impl Drop for PopDensityThunkSlab {
+    fn drop(&mut self) {
+        use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
+        // SAFETY: matches `RtlAddFunctionTable` and `VirtualAlloc` in `Self::new`.
+        unsafe {
+            let _ = RtlDeleteFunctionTable(self.table_ptr as *mut c_void);
+            let _ = VirtualFree(self.base as *mut c_void, 0, MEM_RELEASE);
+        }
+    }
+}
+
+static POP_DENSITY_THUNKS: std::sync::OnceLock<Result<PopDensityThunkSlab, String>> =
+    std::sync::OnceLock::new();
 
 /// Detours the title's population density getters so crowd/traffic sliders adjust live (`larpcity` #2563 / `vodka`).
 pub fn population(blake3_hex: &str, base: usize) {
@@ -6083,6 +6471,14 @@ pub fn population(blake3_hex: &str, base: usize) {
         tracing::warn!("hook: none for this build (population): crowd/traffic sliders do nothing");
         larp_hle::population::mark_hooked(false, false);
         return;
+    };
+    let slab = match POP_DENSITY_THUNKS.get_or_init(PopDensityThunkSlab::new) {
+        Ok(slab) => slab,
+        Err(why) => {
+            tracing::warn!("hook: population .pdata thunk slab failed ({why}); sliders inactive");
+            larp_hle::population::mark_hooked(false, false);
+            return;
+        }
     };
     let place = |name: &str, f: &larp_game::hooks::Function, hook: usize, slot: &AtomicUsize| -> bool {
         // SAFETY: verified prologues in mapped image `base` before title execution starts.
@@ -6098,13 +6494,13 @@ pub fn population(blake3_hex: &str, base: usize) {
         }
     };
     let crowd_specs = [
-        ("ped desired scale", &p.ped_desired_scale, ped_desired_scale_hook as *const () as usize, &ORIG_PED_DESIRED_SCALE),
-        ("ped density", &p.ped_density, ped_density_hook as *const () as usize, &ORIG_PED_DENSITY),
-        ("ped scenario density", &p.ped_scenario_density, ped_scenario_density_hook as *const () as usize, &ORIG_PED_SCENARIO_DENSITY),
+        ("ped desired scale", &p.ped_desired_scale, slab.thunk_addr(0), slab.orig_slot(0)),
+        ("ped density", &p.ped_density, slab.thunk_addr(1), slab.orig_slot(1)),
+        ("ped scenario density", &p.ped_scenario_density, slab.thunk_addr(2), slab.orig_slot(2)),
     ];
     let traffic_specs = [
-        ("vehicle density", &p.vehicle_density, vehicle_density_hook as *const () as usize, &ORIG_VEHICLE_DENSITY),
-        ("vehicle parked density", &p.vehicle_parked_density, vehicle_parked_density_hook as *const () as usize, &ORIG_VEHICLE_PARKED_DENSITY),
+        ("vehicle density", &p.vehicle_density, slab.thunk_addr(3), slab.orig_slot(3)),
+        ("vehicle parked density", &p.vehicle_parked_density, slab.thunk_addr(4), slab.orig_slot(4)),
     ];
     let crowd_ok = crowd_specs.iter().all(|&(n, f, h, s)| place(n, f, h, s));
     let traffic_ok = traffic_specs.iter().all(|&(n, f, h, s)| place(n, f, h, s));
@@ -6115,7 +6511,7 @@ pub fn population(blake3_hex: &str, base: usize) {
         tracing::warn!("hook: traffic population hooks incomplete; traffic_density stays at 1.0");
     }
     larp_hle::population::mark_hooked(crowd_ok, traffic_ok);
-    larp_hle::population::set_hook_targets(&HOOK_CROWD_CAP, &HOOK_CROWD, &HOOK_TRAFFIC);
+    larp_hle::population::set_hook_targets(slab.scale_slot(0), slab.scale_slot(1), slab.scale_slot(2));
 }
 
 /// Installs the spatial audio virtual-device fallback detour (`DropItLikeItsHot` / `larpcity` v1.2.6-rc.1).
@@ -6323,5 +6719,112 @@ mod fence_wait_tests {
         ] {
             assert!(db.get(id).is_some(), "missing TitleDb symbol {id:?}");
         }
+    }
+
+    #[test]
+    fn pdata_rt_clarity_and_population_thunks_decode_unwind_and_execute() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        use windows_sys::Win32::System::Diagnostics::Debug::RtlLookupFunctionEntry;
+        use super::{
+            POP_DENSITY_THUNK_SIZE, PRE_HOOK_THUNK_SIZE, PopDensityThunkSlab, RtClarityThunkSlab,
+        };
+
+        static PRE_HITS: AtomicU32 = AtomicU32::new(0);
+        extern "C" fn pre0() {
+            PRE_HITS.fetch_add(1, Ordering::Relaxed);
+        }
+        extern "C" fn pre1() {
+            PRE_HITS.fetch_add(10, Ordering::Relaxed);
+        }
+        extern "system" fn sample_orig(a: u64, b: f32, c: u64) -> u64 {
+            a.wrapping_add(b.to_bits() as u64).wrapping_add(c * 7)
+        }
+
+        let rt_slab = RtClarityThunkSlab::new([
+            pre0 as *const () as usize,
+            pre1 as *const () as usize,
+        ])
+        .expect("create .pdata rt_clarity thunk slab");
+
+        for idx in 0..2 {
+            let addr = rt_slab.thunk_addr(idx);
+            let code = unsafe { std::slice::from_raw_parts(addr as *const u8, PRE_HOOK_THUNK_SIZE) };
+            let mut dec = iced_x86::Decoder::with_ip(64, code, addr as u64, iced_x86::DecoderOptions::NONE);
+            let mut count = 0usize;
+            while dec.can_decode() {
+                let insn = dec.decode();
+                assert!(!insn.is_invalid());
+                count += 1;
+            }
+            assert!(count >= 25);
+            let mut img_base = 0u64;
+            let rf = unsafe { RtlLookupFunctionEntry(addr as u64, &mut img_base, std::ptr::null_mut()) };
+            assert!(!rf.is_null(), "rt_clarity thunk {idx} missing .pdata");
+            assert_eq!(img_base, rt_slab.base as u64);
+            rt_slab.orig_slot(idx).store(sample_orig as *const () as usize, Ordering::Release);
+        }
+
+        let f0: extern "system" fn(u64, f32, u64) -> u64 =
+            unsafe { std::mem::transmute(rt_slab.thunk_addr(0)) };
+        let f1: extern "system" fn(u64, f32, u64) -> u64 =
+            unsafe { std::mem::transmute(rt_slab.thunk_addr(1)) };
+        assert_eq!(f0(13, 2.5, 9), sample_orig(13, 2.5, 9));
+        assert_eq!(f1(21, -4.25, 3), sample_orig(21, -4.25, 3));
+        assert_eq!(PRE_HITS.load(Ordering::Relaxed), 11);
+
+        let rt_addr0 = rt_slab.thunk_addr(0);
+        drop(rt_slab);
+        let mut after_base = 0u64;
+        assert!(unsafe { RtlLookupFunctionEntry(rt_addr0 as u64, &mut after_base, std::ptr::null_mut()) }.is_null());
+
+        extern "system" fn base_density(x: u64) -> f32 {
+            (x as f32) * 0.5
+        }
+        let pop_slab = PopDensityThunkSlab::new().expect("create .pdata population thunk slab");
+        for idx in 0..5 {
+            let addr = pop_slab.thunk_addr(idx);
+            let code = unsafe { std::slice::from_raw_parts(addr as *const u8, POP_DENSITY_THUNK_SIZE) };
+            let mut dec = iced_x86::Decoder::with_ip(64, code, addr as u64, iced_x86::DecoderOptions::NONE);
+            let mut mnemonics = Vec::new();
+            while dec.can_decode() {
+                let insn = dec.decode();
+                assert!(!insn.is_invalid());
+                mnemonics.push(insn.mnemonic());
+            }
+            assert_eq!(
+                mnemonics,
+                vec![
+                    iced_x86::Mnemonic::Pushfq,
+                    iced_x86::Mnemonic::Sub,
+                    iced_x86::Mnemonic::Call,
+                    iced_x86::Mnemonic::Vmulss,
+                    iced_x86::Mnemonic::Add,
+                    iced_x86::Mnemonic::Popfq,
+                    iced_x86::Mnemonic::Ret,
+                ]
+            );
+            let mut img_base = 0u64;
+            let rf = unsafe { RtlLookupFunctionEntry(addr as u64, &mut img_base, std::ptr::null_mut()) };
+            assert!(!rf.is_null(), "population thunk {idx} missing .pdata");
+            assert_eq!(img_base, pop_slab.base as u64);
+            pop_slab.orig_slot(idx).store(base_density as *const () as usize, Ordering::Release);
+        }
+
+        if std::is_x86_feature_detected!("avx") {
+            let p_cap: extern "system" fn(u64) -> f32 = unsafe { std::mem::transmute(pop_slab.thunk_addr(0)) };
+            let p_crowd: extern "system" fn(u64) -> f32 = unsafe { std::mem::transmute(pop_slab.thunk_addr(1)) };
+            let p_veh: extern "system" fn(u64) -> f32 = unsafe { std::mem::transmute(pop_slab.thunk_addr(3)) };
+            assert_eq!(p_cap(4), 2.0);
+            pop_slab.scale_slot(0).store(0.5_f32.to_bits(), Ordering::Release);
+            pop_slab.scale_slot(1).store(1.5_f32.to_bits(), Ordering::Release);
+            pop_slab.scale_slot(2).store(0.25_f32.to_bits(), Ordering::Release);
+            assert_eq!(p_cap(4), 1.0);
+            assert_eq!(p_crowd(4), 3.0);
+            assert_eq!(p_veh(8), 1.0);
+        }
+
+        let pop_addr0 = pop_slab.thunk_addr(0);
+        drop(pop_slab);
+        assert!(unsafe { RtlLookupFunctionEntry(pop_addr0 as u64, &mut after_base, std::ptr::null_mut()) }.is_null());
     }
 }

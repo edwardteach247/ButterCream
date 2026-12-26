@@ -597,7 +597,7 @@ pub struct MipCounts {
     /// `target` (a level count; more is a load). Returns 0 added, 1 the
     /// job's page budget (job+36) passed, 2 its ring full. Four register
     /// arguments, none on the stack; one caller,
-    /// `tex_mip_job_fill_from_requests_q` @0x144F9A598, which sets
+    /// `tex_mip_job_fill_from_requests_q` at RVA `0x4F9A598`, which sets
     /// `starved` on a 1.
     pub add_entry: Function,
     /// `tex_mip_request_eligible_q(class, slot, job, target, force) -> u8`:
@@ -607,7 +607,7 @@ pub struct MipCounts {
     /// `job+0x70 >= limits[1]`, or `job+0x74 > limits[2]`, in that order
     /// (n = class word +4 bits 24-26); then 0 when the slot's +10 word is
     /// nonzero and the class has n >= 2 (or n == 1 with more than one
-    /// level entry): one job per texture. One caller, the same @0x144F9A4C8.
+    /// level entry): one job per texture. One caller, the same at RVA `0x4F9A4C8`.
     pub eligible: Function,
     /// `tex_stream_budget_lower_caps(&saved, shortfall, lo, hi) -> u32`:
     /// lowers the lowest-priority owners' caps one band until the
