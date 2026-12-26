@@ -1777,8 +1777,6 @@ fn working_set() -> u64 {
 const D3DSCACHE_READAHEAD_RESERVE_BYTES: u64 = 12 << 30;
 /// 4 MiB sequential read chunk for `D3DSCache\*_VEN_*.dxcache` page-cache priming.
 const D3DSCACHE_READAHEAD_CHUNK_BYTES: usize = 4 << 20;
-/// Bytes sequentially read ahead from `%LOCALAPPDATA%\D3DSCache\<bucket>\*_VEN_*.dxcache`.
-static D3DSCACHE_READAHEAD_BYTES: AtomicU64 = AtomicU64::new(0);
 
 fn parse_dxcache_readahead(raw: Option<&str>) -> bool {
     !matches!(
@@ -1792,11 +1790,6 @@ fn dxcache_readahead_enabled() -> bool {
     *ON.get_or_init(|| {
         parse_dxcache_readahead(std::env::var("LARP_DXCACHE_READAHEAD").ok().as_deref())
     })
-}
-
-/// Total bytes primed into the OS page cache by [`spawn_d3dscache_readahead`].
-pub(crate) fn d3dscache_readahead_bytes() -> u64 {
-    D3DSCACHE_READAHEAD_BYTES.load(Ordering::Relaxed)
 }
 
 /// Extracts a valid hex bucket directory name from an NT mapped path under
@@ -2038,7 +2031,6 @@ pub(crate) fn spawn_d3dscache_readahead() {
             let t0 = Instant::now();
             match read_through_with_headroom(&path, headroom) {
                 Ok(Some(bytes)) => {
-                    D3DSCACHE_READAHEAD_BYTES.store(bytes, Ordering::Relaxed);
                     tracing::info!(
                         bucket = %bucket,
                         file = %path.file_name().and_then(|n| n.to_str()).unwrap_or(""),

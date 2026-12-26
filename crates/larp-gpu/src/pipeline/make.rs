@@ -1525,6 +1525,7 @@ fn inline_key_of<'a>(
     InlineKey::from_hash(key.finalize())
 }
 
+#[cfg(test)]
 pub(crate) fn key_of<'a>(
     shaders: impl Iterator<Item = (&'a str, &'a str)> + Clone,
     graphics: Option<&GraphicsState>,
@@ -3891,6 +3892,7 @@ pub(crate) fn sooner_eviction(a: (u64, u64), b: (u64, u64)) -> std::cmp::Orderin
     a.0.cmp(&b.0).then_with(|| if a.0 == 0 { b.1.cmp(&a.1) } else { a.1.cmp(&b.1) })
 }
 
+#[cfg(test)]
 fn pick_oldest(cands: &[u64], cutoff: u64, max: usize) -> Vec<usize> {
     let mut picked: Vec<usize> = (0..cands.len())
         .filter(|&i| cands[i] != u64::MAX && cands[i] <= cutoff)
@@ -4563,6 +4565,7 @@ impl BgComputeState {
         true
     }
 
+    #[cfg(test)]
     fn take_and_start(&mut self) -> Vec<Arc<Pending>> {
         self.started = true;
         std::mem::take(&mut self.pending)
@@ -5799,7 +5802,6 @@ pub fn holding_input() -> bool {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ProgressStage {
     Startup,
-    FastBase,
     RenderPhases,
     Background,
 }
@@ -5808,8 +5810,6 @@ fn progress_title_key(stage: ProgressStage, loading_cache: bool) -> &'static str
     match (stage, loading_cache) {
         (ProgressStage::Startup, false) => "overlay.compiling_startup_pipelines",
         (ProgressStage::Startup, true) => "overlay.loading_startup_pipelines",
-        (ProgressStage::FastBase, false) => "overlay.compiling_base_pipelines",
-        (ProgressStage::FastBase, true) => "overlay.loading_base_pipelines",
         (ProgressStage::RenderPhases, false) => "overlay.compiling_world_pipelines",
         (ProgressStage::RenderPhases, true) => "overlay.loading_world_pipelines",
         (ProgressStage::Background, false) => "overlay.compiling_background_pipelines",
@@ -9703,15 +9703,13 @@ mod tests {
         let keys = [
             progress_title_key(ProgressStage::Startup, false),
             progress_title_key(ProgressStage::Startup, true),
-            progress_title_key(ProgressStage::FastBase, false),
-            progress_title_key(ProgressStage::FastBase, true),
             progress_title_key(ProgressStage::RenderPhases, false),
             progress_title_key(ProgressStage::RenderPhases, true),
             progress_title_key(ProgressStage::Background, false),
             progress_title_key(ProgressStage::Background, true),
         ];
         let unique: HashSet<&str> = keys.into_iter().collect();
-        assert_eq!(unique.len(), 8);
+        assert_eq!(unique.len(), 6);
         let panel = progress_panel(
             ProgressStage::RenderPhases,
             12345,
@@ -9795,7 +9793,6 @@ mod tests {
         // Every bundled locale fits inside panel.columns without clipping.
         let stages = [
             ProgressStage::Startup,
-            ProgressStage::FastBase,
             ProgressStage::RenderPhases,
             ProgressStage::Background,
         ];

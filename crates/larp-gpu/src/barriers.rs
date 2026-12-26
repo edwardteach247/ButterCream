@@ -1879,6 +1879,7 @@ pub(crate) struct Buffer {
 }
 
 impl Buffer {
+    #[cfg(test)]
     #[inline(always)]
     pub(crate) fn pod_fields(&self) -> ([u32; 2], [u32; 2], *mut core::ffi::c_void, u64, u64) {
         (self.sync, self.access, self.resource, self.offset, self.size)
@@ -2044,6 +2045,7 @@ pub(crate) const WHOLE: [u32; 6] = [ALL_SUBRESOURCES, 0, 0, 0, 0, 0];
 const BARRIER_FLAG_DISCARD: u32 = 1;
 
 impl Texture {
+    #[cfg(test)]
     #[inline(always)]
     pub(crate) fn pod_fields(&self) -> ([u32; 2], [u32; 2], [u32; 2], *mut core::ffi::c_void, [u32; 6], u32) {
         (self.sync, self.access, self.layout, self.resource, self.sub, self.flags)
@@ -8751,10 +8753,6 @@ fn title_groups_rt_drain_cold(list: &HostList, read: &mut Read) {
         }
     }
 }
-
-const SE_TWINS: u8 = 1 << 0;
-const SE_TWIN_ALIASES: u8 = 1 << 1;
-const SE_TWIN_UAVS: u8 = 1 << 2;
 
 /// `HostList::twin_out`/`twin_in`, `twin_aliases`, and `twin_uavs` handle POD
 /// capture (or internal prefix materialization on rare native-only sub-cases)

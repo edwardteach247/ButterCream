@@ -82,13 +82,6 @@ static OBSERVED: AtomicU64 = AtomicU64::new(0);
 static DIRTY_SEQ: AtomicU64 = AtomicU64::new(0);
 static WRITTEN_SEQ: AtomicU64 = AtomicU64::new(0);
 
-fn parse_enabled(raw: Option<&str>) -> bool {
-    !matches!(
-        raw.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
-        Some("0" | "off" | "false" | "no")
-    )
-}
-
 /// `LARP_PSO_STALL_PRIORITY` (default ON; `0`/`off`/`false`/`no` disables).
 #[inline(always)]
 pub(super) const fn enabled() -> bool {
@@ -413,18 +406,6 @@ mod tests {
 
     fn key(n: u8) -> [u8; 16] {
         [n; 16]
-    }
-
-    #[test]
-    fn kill_switch_defaults_on_and_honors_off_values() {
-        assert!(parse_enabled(None));
-        assert!(parse_enabled(Some("")));
-        assert!(parse_enabled(Some("1")));
-        assert!(parse_enabled(Some("true")));
-        assert!(!parse_enabled(Some("0")));
-        assert!(!parse_enabled(Some("off")));
-        assert!(!parse_enabled(Some("FALSE")));
-        assert!(!parse_enabled(Some(" no ")));
     }
 
     #[test]

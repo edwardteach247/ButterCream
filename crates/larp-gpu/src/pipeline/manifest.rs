@@ -202,6 +202,7 @@ fn prune_manifests(dir: &Path, own: &Path, max_kept: usize) {
 use larp_game::flags::{PLACE_ENV_VARS as PLACES, RUNTIME_ONLY_ENV_VARS as RUNTIME_ONLY, RUNTIME_ONLY_PREFIXES};
 
 /// Returns the authoritative shared runtime-only slice pointer.
+#[cfg(test)]
 #[inline]
 pub fn runtime_only_slice() -> &'static [&'static str] {
     larp_game::flags::RUNTIME_ONLY_ENV_VARS
@@ -382,15 +383,6 @@ pub(super) fn all_blob_keys() -> Vec<[u8; 16]> {
     out.sort_unstable();
     out.dedup();
     out
-}
-
-/// Returns whether raw 16-byte `pipeline_key` already has an entry recorded in
-/// the loaded warm manifest (used by `make::prewarm_for_hashes` deduplication).
-pub(super) fn has_entry(pipeline_key: &[u8; 16]) -> bool {
-    let Some(loaded) = MANIFEST.get() else {
-        return false;
-    };
-    state_read(loaded).entries.contains_key(pipeline_key)
 }
 
 pub(crate) fn note(key: &str, scope: [u8; 16], name: Option<String>, run_own: bool) {

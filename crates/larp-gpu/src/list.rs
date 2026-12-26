@@ -1189,27 +1189,6 @@ pub(crate) fn has_any_host_lists(this: This) -> bool {
     !list.earlier.is_empty() || list.host.is_some() || has_pending_barriers(list)
 }
 
-/// Fast lock-free check used by `sendprep` so splitting never blocks the title's
-/// submit thread waiting for async parallel-encode workers to finish chunks.
-pub(crate) fn any_has_pending_chunks(lists: &[This]) -> bool {
-    for &this in lists {
-        if this.is_null() {
-            continue;
-        }
-        // SAFETY: closed title command lists passed to `ExecuteCommandLists`.
-        let list = unsafe { &*this.cast::<List>() };
-        if list.has_pending_chunks
-            && list
-                .earlier
-                .iter()
-                .any(|p| matches!(&p.host, PartHost::Pending(h) if !h.is_ready()))
-        {
-            return true;
-        }
-    }
-    false
-}
-
 struct PendingDetached {
     handle: crate::encode::ChunkHandle,
     /// Deferred `LARP_READBACKS_WHOLE` hold, forwarded to each resolved

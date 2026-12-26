@@ -1038,11 +1038,13 @@ pub(super) const ANOTHER_TRY: usize = 5;
 /// Whether a precompile run is safe to stamp as complete (`121-cointosser` `is_whole`).
 /// Refuses stamping when any PSO hit transient OOM (`another_time > 0`) or could
 /// not be persisted (`not_kept > 0`), or the run did not finish `through` all shards.
+#[cfg(test)]
 pub(crate) fn is_whole(through: bool, another_time: u64, not_kept: u64) -> bool {
     through && another_time == 0 && not_kept == 0
 }
 
 /// Returns `true` for transient OOM / page-file commitment-limit HRESULTs.
+#[cfg(test)]
 #[inline]
 pub(crate) const fn is_transient_oom_hr(hr: u32) -> bool {
     hr == 0x8007_000E || hr == 0x8007_05AF || hr == 1455

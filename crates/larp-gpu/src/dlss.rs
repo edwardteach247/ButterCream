@@ -1521,8 +1521,6 @@ fn preset() -> (u32, [u32; 6], &'static str) {
     }
 }
 
-use crate::rr::{RR_PRESET_E, RR_PRESET_F};
-
 /// Guards DLSS RR preset F on native NVIDIA drivers below `580.00` (`01-vodka 07f9db8`, `W16A-5`),
 /// delegating to the unified resolver in [`crate::rr::resolve_rr_preset_for`].
 fn rr_preset_for(raw: &str, wine: bool, driver: impl FnOnce() -> Option<u32>) -> (u32, Option<u32>, bool) {
@@ -4990,7 +4988,8 @@ mod jitter_sign_tests {
 
     #[test]
     fn rr_preset_f_falls_back_to_e_below_580_and_camera_carry_invalidates() {
-        use super::{RR_PRESET_E, RR_PRESET_F, RrCameraCarry, rr_preset_for};
+        use super::{RrCameraCarry, rr_preset_for};
+        use crate::rr::{RR_PRESET_E, RR_PRESET_F};
         assert_eq!(rr_preset_for("", false, || Some(57999)), (RR_PRESET_E, Some(57999), true));
         assert_eq!(rr_preset_for("f", false, || Some(57216)), (RR_PRESET_E, Some(57216), true));
         assert_eq!(rr_preset_for("f", false, || Some(58000)), (RR_PRESET_F, None, true));

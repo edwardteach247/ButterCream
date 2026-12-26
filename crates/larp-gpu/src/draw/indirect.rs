@@ -2056,20 +2056,6 @@ pub(super) fn direct_groups(mut groups: [u32; 3], split_x: bool, max_1d_x: u32) 
     groups
 }
 
-/// Opt-in gate (`LARP_WG_CHAINED_CLAMP=1`, default OFF) enabling Work Graphs 1.0
-/// fused `MdeiGatherNode -> IndirectClampSplitNode` dispatch when a chained clamp
-/// spec accompanies an MDEI batch (`V6-B3`).
-#[inline]
-pub(super) fn mdei_chained_clamp_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        matches!(
-            std::env::var("LARP_WG_CHAINED_CLAMP").ok().as_deref(),
-            Some("1" | "true" | "on")
-        )
-    })
-}
-
 /// Splits `groups` into overflow-safe slices of at most `crate::indirect::PART` (65,535),
 /// yielding `(first_group, count)` covering `0..groups` (`V6-A7`, ref `11-larp-rtx fc6d006a`).
 pub(super) fn parts(groups: u32) -> impl Iterator<Item = (u32, u32)> {

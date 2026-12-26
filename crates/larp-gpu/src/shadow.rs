@@ -3493,13 +3493,11 @@ pub(crate) fn memory_line() {
     );
     tracing::info!(
         "  copies numbered for shaders that read title memory by address {} alive {} MB, {} of them {} MB named by \
-         none lately, {} held by nothing else let go so far {} MB",
+         none lately",
         numbered[0],
         numbered[1] >> 20,
         numbered[2],
         numbered[3] >> 20,
-        numbered[4],
-        numbered[5] >> 20,
     );
 }
 
@@ -9825,8 +9823,6 @@ const SENT_PAGE: usize = 4096;
 /// Per-copy upload diff state protected by `Shadow::sent` (lock order: `shadow.sent` -> `OWNED_SENDS`).
 enum SentPages {
     Empty,
-    /// Legacy `LARP_OBJECT_PAGES` multiply-rotate fingerprints (`LARP_SHADOW_CRC_SKIP=0`).
-    Fingerprints(Vec<[u64; 4]>),
     /// `W14C-1` (`37-legend 850a781`+`69404f4`): CRC-32 + 4x interleaved CRC-32C.
     Crc(changed_crc::Last),
     /// Permanent whole uploads after `Shadow::reached_by_address()` (`69404f4`).
@@ -9837,14 +9833,6 @@ impl Default for SentPages {
     fn default() -> Self {
         Self::Empty
     }
-}
-
-/// Whether `W14C-1` hardware-accelerated 4x interleaved CRC-32C + CRC-32 page-skip
-/// is active for non-direct buffer-object uploads (`LARP_SHADOW_CRC_SKIP`, default ON;
-/// `0|off|false|no` falls back to legacy `LARP_OBJECT_PAGES` fingerprints for A/B).
-#[inline(always)]
-const fn shadow_crc_skip() -> bool {
-    true
 }
 
 /// Hardware-accelerated 4x interleaved CRC-32C (`_mm_crc32_u64` runtime SSE4.2,
@@ -10058,77 +10046,6 @@ fn object_pages() -> bool {
     })
 }
 
-/// Fast 256-bit 4-lane multiply-rotate fingerprint for one up-to-4KiB page
-/// (`30-port-gellhorn` `44c001c` / `17-revive` `d64150f`, GPL-3.0).
-fn fingerprint(bytes: &[u8]) -> [u64; 4] {
-    const K: [u64; 4] = [
-        0x9e37_79b9_7f4a_7c15,
-        0xc2b2_ae3d_27d4_eb4f,
-        0x1656_67b1_9e37_79f9,
-        0xff51_afd7_ed55_8ccd,
-    ];
-    let mut h = [bytes.len() as u64, 0, 0, 0];
-    let mut chunks = bytes.chunks_exact(32);
-    for chunk in &mut chunks {
-        for lane in 0..4 {
-            let off = lane * 8;
-            let w = u64::from_le_bytes(chunk[off..off + 8].try_into().unwrap());
-            h[lane] = (h[lane] ^ w).wrapping_mul(K[lane]).rotate_left(29);
-        }
-    }
-    let rem = chunks.remainder();
-    if !rem.is_empty() {
-        let mut tail = [0u8; 32];
-        tail[..rem.len()].copy_from_slice(rem);
-        for lane in 0..4 {
-            let off = lane * 8;
-            let w = u64::from_le_bytes(tail[off..off + 8].try_into().unwrap());
-            h[lane] = (h[lane] ^ w).wrapping_mul(K[lane]).rotate_left(29);
-        }
-    }
-    h
-}
-
-/// Compares each `SENT_PAGE` chunk of `shadow`'s title bytes against `prints`,
-/// returning coalesced `(at, len)` runs, the concatenated changed bytes, and
-/// `(page_index, new_fingerprint)` updates.
-fn changed_pages(
-    shadow: &Shadow,
-    prints: &[[u64; 4]],
-) -> (Vec<(u64, u64)>, Vec<u8>, Vec<(usize, [u64; 4])>) {
-    let mut runs: Vec<(u64, u64)> = Vec::new();
-    let mut bytes: Vec<u8> = Vec::new();
-    let mut updates: Vec<(usize, [u64; 4])> = Vec::new();
-    let mut page = [0u8; SENT_PAGE];
-    let len = shadow.len as usize;
-    let mut offset = 0usize;
-    let mut idx = 0usize;
-    while offset < len {
-        let take = (len - offset).min(SENT_PAGE);
-        let slice = &mut page[..take];
-        if !crate::host::read_title((shadow.start + offset as u64) as *const u8, slice) {
-            slice.fill(0);
-        }
-        let fp = fingerprint(slice);
-        if prints.get(idx).copied() != Some(fp) {
-            let at = offset as u64;
-            let n = take as u64;
-            if let Some(last) = runs.last_mut()
-                && last.0 + last.1 == at
-            {
-                last.1 += n;
-            } else {
-                runs.push((at, n));
-            }
-            bytes.extend_from_slice(slice);
-            updates.push((idx, fp));
-        }
-        offset += take;
-        idx += 1;
-    }
-    (runs, bytes, updates)
-}
-
 /// Copies `len` committed host bytes from `src` into write-combined staging
 /// memory `dst` using `safecopy::copy_known` (aligned 64B WC bursts + bounded
 /// `prefetchnta`), falling back to `copy_nonoverlapping` on non-x86_64 or an
@@ -10332,12 +10249,10 @@ fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
         }
         // Strict lock order: `shadow.sent` before `OWNED_SENDS` (never nested with `direct_lock`).
         let mut sent_guard = by_pages.then(|| shadow.sent.lock().unwrap_or_else(|e| e.into_inner()));
-        let use_crc = shadow_crc_skip();
         if let Some(ref mut guard) = sent_guard
             && !matches!(**guard, SentPages::Whole)
-            && use_crc
         {
-            if matches!(**guard, SentPages::Empty | SentPages::Fingerprints(_)) {
+            if matches!(**guard, SentPages::Empty) {
                 **guard = SentPages::Crc(changed_crc::Last::default());
             }
             let SentPages::Crc(last) = &mut **guard else { unreachable!() };
@@ -10412,79 +10327,6 @@ fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
             }
             continue;
         }
-        if let Some(ref mut guard) = sent_guard
-            && let SentPages::Fingerprints(prints) = &mut **guard
-        {
-            let (runs, bytes, updates) = changed_pages(shadow, prints);
-            if runs.is_empty() {
-                if let Some(object) = &shadow.uploaded {
-                    crate::bufobj::sent(object, crate::bufobj::Sent::Close, &[]);
-                }
-                drop(sent_guard);
-                drop(made);
-                return;
-            }
-            let total = bytes.len() as u64;
-            let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
-            match sends.staging.cut_from(total, &mut made) {
-                Ok(piece) => {
-                    let crate::staging::Piece { buffer: upload, offset, data, arena } = piece;
-                    let epoch = sends.epoch;
-                    let mut from = 0u64;
-                    for (i, &(at, len)) in runs.iter().enumerate() {
-                        if i > 0 {
-                            sends.staging.shared(arena);
-                        }
-                        sends.sends.push(OwnedSend {
-                            copy: shadow.clone(),
-                            upload: upload.clone(),
-                            offset: offset + from,
-                            at,
-                            len,
-                            tail: 0,
-                            arena,
-                            zero_buf: false,
-                        });
-                        from += len;
-                    }
-                    OWNED_IN_FLIGHT[epoch].fetch_add(1, Ordering::AcqRel);
-                    OWNED_WAITING.store(true, Ordering::Release);
-                    // Drop `OWNED_SENDS` BEFORE WC memcpy / fingerprint updates / `bufobj::sent`!
-                    drop(sends);
-                    let _flight = OwnedFlightGuard(epoch);
-                    // SAFETY: `piece` holds `total == bytes.len()` bytes of mapped upload memory;
-                    // `OwnedFlightGuard` keeps `owned_sends()` from submitting until this copy finishes.
-                    unsafe {
-                        copy_to_wc(bytes.as_ptr(), data, bytes.len());
-                    }
-                    drop(_flight);
-                    for (idx, fp) in updates {
-                        if idx < prints.len() {
-                            prints[idx] = fp;
-                        }
-                    }
-                    if let Some(object) = &shadow.uploaded {
-                        crate::bufobj::sent(object, crate::bufobj::Sent::Close, &bytes);
-                    }
-                    drop(sent_guard);
-                    drop(made);
-                    return;
-                }
-                Err(want) => {
-                    drop(sends);
-                    drop(sent_guard);
-                    drop(made.take());
-                    match want.make() {
-                        Some(m) => made = Some(m),
-                        None => {
-                            no_upload(shadow);
-                            return;
-                        }
-                    }
-                }
-            }
-            continue;
-        }
         let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
         match sends.staging.cut_from(shadow.len, &mut made) {
             Ok(piece) => {
@@ -10495,10 +10337,7 @@ fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
                 // Drop `OWNED_SENDS` IMMEDIATELY after reserving the upload slot so `larp-submit`
                 // and sibling uploaders never wait on `read_title` / WC memcpy / hashing!
                 drop(sends);
-                let legacy_seed = sent_guard
-                    .as_deref_mut()
-                    .filter(|s| !use_crc && !matches!(**s, SentPages::Whole));
-                fill_owned_upload(epoch, data, shadow, why, copy_len, legacy_seed);
+                fill_owned_upload(epoch, data, shadow, why, copy_len);
                 #[cfg(not(feature = "diagnostics"))]
                 if let Some(next_watch) = fallback_watch_update {
                     shadow.watch_since.store(next_watch, Ordering::Relaxed);
@@ -10594,7 +10433,6 @@ fn fill_owned_upload(
     shadow: &Arc<Shadow>,
     why: Upload,
     copy_len: u64,
-    sent: Option<&mut SentPages>,
 ) {
     let _flight = OwnedFlightGuard(epoch);
     let len = shadow.len;
@@ -10611,12 +10449,10 @@ fn fill_owned_upload(
                 Upload::First => crate::bufobj::Sent::First,
                 Upload::Written | Upload::Readback => crate::bufobj::Sent::Close,
             };
-            // Diagnostics builds' check hashes what goes up, and `LARP_OBJECT_PAGES`
-            // seeds per-4KiB fingerprints: read beside so we never read back from
-            // write-combined upload memory.
+            // Diagnostics builds' check hashes what goes up: read beside so we
+            // never read back from write-combined upload memory.
             #[cfg(feature = "diagnostics")]
             {
-                let _ = sent;
                 let mut beside = vec![0u8; len as usize];
                 if !crate::host::read_title(shadow.start as *const u8, &mut beside) {
                     beside.fill(0);
@@ -10629,19 +10465,7 @@ fn fill_owned_upload(
                 crate::bufobj::sent(object, why, &beside);
             }
             #[cfg(not(feature = "diagnostics"))]
-            if let Some(sent_slot) = sent {
-                let mut beside = vec![0u8; len as usize];
-                if !crate::host::read_title(shadow.start as *const u8, &mut beside) {
-                    beside.fill(0);
-                }
-                // SAFETY: `beside` and `into` are distinct slices of identical length `len`.
-                unsafe {
-                    copy_to_wc(beside.as_ptr(), into.as_mut_ptr(), beside.len());
-                }
-                drop(_flight);
-                *sent_slot = SentPages::Fingerprints(beside.chunks(SENT_PAGE).map(fingerprint).collect());
-                crate::bufobj::sent(object, why, &beside);
-            } else {
+            {
                 if !crate::host::read_title(shadow.start as *const u8, into) {
                     into.fill(0);
                 }
@@ -12687,7 +12511,7 @@ fn lookup_impl<const NEED_BOUNDED: bool>(address: u64, len: u64, end: u64) -> Op
                 } else {
                     match sends {
                         Some((epoch, data, copy_len)) => {
-                            fill_owned_upload(epoch, data, &copy, Upload::First, copy_len, None);
+                            fill_owned_upload(epoch, data, &copy, Upload::First, copy_len);
                         }
                         None if first => no_upload(&copy),
                         None => {}

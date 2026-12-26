@@ -1857,8 +1857,7 @@ pub(crate) struct CopyZeroInfo {
 
 mod idle;
 
-#[allow(unused_imports)]
-pub(crate) use idle::{priority_counts as idle_priority_counts, residency_tick};
+pub(crate) use idle::residency_tick;
 
 /// A title texture's host copy and the state it is in. The title's barriers
 /// name console states (looser than the host's), so we transition from this

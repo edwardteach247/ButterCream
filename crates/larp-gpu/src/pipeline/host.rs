@@ -1294,9 +1294,6 @@ pub(crate) struct Stage {
     pub(crate) heap_structures: bool,
     /// The stage runs its program's quad mask variant (`Shader::quad_translated`).
     pub(crate) quad: bool,
-    /// The stage runs the unpromoted (`with_lists`) form after promoted stages
-    /// exceeded D3D12's 64-DWORD root-signature budget (`Whiskey` lean fallback).
-    pub(crate) lean: bool,
     /// The stage fell back to the unreplaced translation after D3D12 refused
     /// a pipeline that used a shader replacement (`Shader::unreplaced_translated`).
     pub(crate) fallback: bool,
@@ -3517,7 +3514,6 @@ impl HostPipeline {
                             heap_structures: !stage_fallback
                                 && uses_heap_structures(&shader.hash, translated.replaced, &t.root_srvs),
                             quad,
-                            lean: stage_lean,
                             fallback: stage_fallback,
                             unpacked,
                             layer_constants,
@@ -4080,7 +4076,6 @@ impl HostPipeline {
                                         &translated.host.root_srvs,
                                     ),
                                 quad: stage_quad,
-                                lean: stage_lean,
                                 fallback: stage_fallback,
                                 unpacked: stage_unpacked,
                                 layer_constants,

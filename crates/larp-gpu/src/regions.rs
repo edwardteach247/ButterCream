@@ -2461,6 +2461,7 @@ pub(crate) fn committed_rw_vad_runs_64k(start: usize, end: usize, min_bytes: usi
 
 /// Scans `[start, end)` via `VirtualQuery` and returns maximal contiguous
 /// 64 KiB-aligned `MEM_COMMIT` `PAGE_READWRITE` (non-`PAGE_GUARD`) sub-ranges.
+#[cfg(test)]
 pub(crate) fn committed_rw_runs_64k(start: usize, end: usize) -> Vec<(usize, usize)> {
     const PAGE: usize = 0x10000;
     let mut out = Vec::new();
@@ -2624,32 +2625,6 @@ pub(crate) fn graphics_heap_l0_candidates(
     rebar_available: bool,
 ) -> Vec<ExistingHeapSubrange> {
     graphics_heap_l0_candidates_in_bounds(None, cards_own, rebar_available)
-}
-
-/// Whether `[at, at + len)` is a non-empty, pure GPU-owned graphics-heap
-/// sub-range (outside WC/coherent CPU-mapped heaps) eligible for L1-only placement.
-pub(crate) fn is_pure_gpu_graphics_subrange(at: usize, len: usize) -> bool {
-    let Some(end) = at.checked_add(len) else {
-        return false;
-    };
-    len != 0
-        && in_graphics_heap(at, end)
-        && !in_wc_heap(at, len)
-        && !in_coherent(at, len)
-        && owned(at, len)
-}
-
-/// Whether `[base, base + size)` is 64 KiB aligned and lies wholly inside the
-/// title's graphics heap (prerequisite for `ID3D12Device3::OpenExistingHeapFromAddress`).
-pub(crate) fn graphics_heap_subrange_aligned(base: usize, size: usize) -> bool {
-    let Some(end) = base.checked_add(size) else {
-        return false;
-    };
-    base != 0
-        && size != 0
-        && (base & 0xFFFF) == 0
-        && (size & 0xFFFF) == 0
-        && in_graphics_heap(base, end)
 }
 
 /// The title's graphics heap as runs of addresses `[start, end)`, in

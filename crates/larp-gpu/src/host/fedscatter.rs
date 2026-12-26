@@ -71,7 +71,6 @@ pub(crate) struct FedSnapshot {
 pub(crate) struct FedSnapshots {
     pub(crate) sources: Vec<Arc<Shadow>>,
     pub(crate) copies: Vec<FedSnapshot>,
-    pub(crate) zeros: Option<&'static ID3D12Resource>,
     /// One reference per destination slab, acquired only at submission.
     pub(crate) destinations: Vec<ID3D12Resource>,
     /// Scatter dispatch plan written into list scratch memory at submission.

@@ -623,6 +623,7 @@ struct ShardGcPlan {
 ///   when kept bytes still exceed `budget_bytes`, sparsest then oldest first, capped at
 ///   `LIB_GC_MAX_SPARSE_EVICT_KEYS` live keys per session so fragmented shards self-compact
 ///   without triggering a cold-compile storm.
+#[cfg(test)]
 fn plan_shard_gc(
     prev: &ShardEpochLedger,
     shards: &[ShardGcInfo],

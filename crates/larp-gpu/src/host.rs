@@ -4280,12 +4280,6 @@ fn hold_freed_asked(value: Option<&std::ffi::OsStr>, default: bool) -> bool {
     retire_hold_asked(value, default)
 }
 
-/// Returns whether `LARP_HOLD_FREED` / `LARP_RETIRE_HOLD*` is active.
-#[inline]
-pub(crate) fn hold_freed() -> bool {
-    retire_hold_mode() != RETIRE_MODE_OFF
-}
-
 #[cold]
 #[inline(never)]
 fn retire_hold_mode_slow() -> u8 {
@@ -4398,7 +4392,7 @@ impl LiveListSet {
             return Vec::new();
         }
         let mut evicted = Vec::new();
-        while let Some((&serial, entry)) = self.live.iter().next() {
+        while let Some((_, entry)) = self.live.iter().next() {
             let age_secs = now.saturating_duration_since(entry.opened_at).as_secs();
             if is_live_list_stale(entry.opened_frame, cur_frame, age_secs, held_bytes, held_objects) {
                 if let Some((k, v)) = self.live.pop_first() {
@@ -4435,6 +4429,7 @@ fn live_list_begin_for(list_id: u64) -> u64 {
     serial
 }
 
+#[cfg(test)]
 #[track_caller]
 fn live_list_begin() -> u64 {
     live_list_begin_for(0)
@@ -6650,6 +6645,7 @@ pub(super) fn persist_culprits_before_removal_query(
 /// Non-blocking snapshot of up to `LISTS_NAMED` in-flight culprit pipeline
 /// lists across `QUEUE_RINGS`, persisted via `save_failure_line` with zero
 /// locks held before querying `GetDeviceRemovedReason()`.
+#[cfg(not(feature = "diagnostics"))]
 #[cold]
 pub(super) fn persist_in_flight_culprits_before_query(
     host: &Host,
@@ -15500,6 +15496,7 @@ impl QueueFlightRing {
             && self.head.0.load(Ordering::Acquire) == (raw_t & !QUEUE_RING_OVERFLOW_BIT)
     }
 
+    #[cfg(test)]
     #[cold]
     #[inline(never)]
     fn push_overflow(&self, flight: Box<Flight>) {
@@ -27021,17 +27018,6 @@ impl Host {
             job(&self.queues[queue]);
         }
         Ok((marks, last))
-    }
-
-    /// Returns `true` when the graphics queue's GPU fence has reached every
-    /// submission signalled on it so far (used by `sendprep` to allow mid-frame
-    /// splits only when the GPU has actually drained).
-    #[inline]
-    pub(crate) fn graphics_gpu_idle(&self) -> bool {
-        fence_reached(
-            &self.fences[crate::queues::GRAPHICS],
-            self.signalled[crate::queues::GRAPHICS].load(Ordering::Acquire),
-        )
     }
 
     /// The flights of host queue `of` the card may still be running whose

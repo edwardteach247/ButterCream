@@ -328,11 +328,13 @@ const fn heap_size_for_tier_ex(
     }
 }
 
+#[cfg(test)]
 #[inline]
 const fn heap_size_for_card_bytes_ex(kind: usize, card_heap_bytes: u64, textiles_follow_card: bool) -> u64 {
     heap_size_for_tier_ex(kind, card_heap_bytes, textiles_follow_card, card_heap_bytes, card_heap_bytes)
 }
 
+#[cfg(test)]
 #[inline]
 const fn heap_size_for_card_bytes(kind: usize, card_heap_bytes: u64) -> u64 {
     heap_size_for_card_bytes_ex(kind, card_heap_bytes, true)

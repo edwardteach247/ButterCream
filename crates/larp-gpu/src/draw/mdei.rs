@@ -2763,8 +2763,6 @@ impl State {
         debug_assert_eq!(written, total_dw);
         unsafe { self.mdei_run.prefix_scratch.set_len(written) };
 
-        let mut chained_clamp: Option<&crate::host::workgraphs::MdeiChainedClampSpec> = None;
-        let _ = &mut chained_clamp;
         let (exec_buf, exec_off) = if direct {
             let Some((upload_buf, upload_off)) =
                 crate::indirect::mdei_alloc_upload_offset(&self.mdei_run.prefix_scratch, align)
@@ -2825,39 +2823,6 @@ impl State {
                     return MdeiEmitOutcome::Failed;
                 }
                 crate::indirect::note_corner_mdei_batch(n as u64);
-            } else if let Some(chained) = chained_clamp
-                && mdei_chained_clamp_enabled()
-                && !self.mdei_run.buf_raws.is_empty()
-                && let Some(src_raw) = self.mdei_run.buf_raws.first().copied()
-                && {
-                    let src_ptr = src_raw as *mut std::ffi::c_void;
-                    let src_opt = unsafe { ID3D12Resource::from_raw_borrowed(&src_ptr) };
-                    src_opt.is_some()
-                }
-            {
-                let src_ptr = self.mdei_run.buf_raws[0] as *mut std::ffi::c_void;
-                let src_res = unsafe { ID3D12Resource::from_raw_borrowed(&src_ptr) }.unwrap();
-                let jobs_offset_dw = written as u32;
-                let job_count = n as u32;
-                let batch = crate::indirect::MdeiDispatchBatch {
-                    src_buf: src_res.clone(),
-                    dst_buf: dst_buf.clone(),
-                    upload_buf: _upload_buf.clone(),
-                    upload_gpu,
-                    jobs_offset_dw,
-                    job_count,
-                };
-                if !crate::indirect::record_mdei_gather_with_chained_clamp(
-                    &list.list,
-                    &list.list7,
-                    list.list10.as_ref(),
-                    is_compute_queue,
-                    &batch,
-                    chained,
-                    Some(list),
-                ) {
-                    return MdeiEmitOutcome::Failed;
-                }
             } else if !crate::indirect::record_mdei_gather_inline(
                 &list.list,
                 &list.list7,
@@ -4812,6 +4777,7 @@ pub(super) const fn corner_mdei_eligible_with_uav_inline(
 /// Eligibility predicate for batched `CornerVs` arg-expand MDEI (`LARP_CORNER_MDEI`),
 /// matching all existing MDEI safety guards plus `stride >= 12` (4B-aligned),
 /// `verts_per_group != 0`, and `!any_uav_writes && !any_stores`.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 #[inline]
 pub(super) const fn corner_mdei_eligible(
@@ -4895,6 +4861,7 @@ pub(super) const fn corner_mdei_can_append_state(
 /// Accumulates into `batch` whenever `batch` already holds runs for
 /// `pass_boundary_epoch` (never wiping earlier runs unless `reset_per_run` or the
 /// epoch changed).
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn stage_mdei_run_into_pass_batch(
     batch: &mut crate::indirect::PassGatherBatch,
@@ -4926,6 +4893,7 @@ pub(super) fn stage_mdei_run_into_pass_batch(
     )
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn stage_mdei_run_into_pass_batch_with_epoch(
     batch: &mut crate::indirect::PassGatherBatch,
