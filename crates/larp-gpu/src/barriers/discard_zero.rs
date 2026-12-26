@@ -12,10 +12,10 @@
 //! - Contains work from Larp-Lite (oplite/Larp-Lite), GPL-3.0-or-later.
 //! - Delusion Native Trial (9.6)
 //!
-//! # Default Behavior (Conservative)
-//! All four switches are **off** by default so Windows D3D12 discard zeroing
-//! and Ampere DCC/HiZ fast-clear behavior are unchanged until empirically
-//! verified with `LARP_DISCARD_POISON` or opted in for profiled A/B:
+//! # Default Behavior
+//! `LARP_DISCARD_WHITELIST` and `LARP_DAG_OVERWRITE_ELIDE` default **on**
+//! (`=0` burn-in kill-switches); `LARP_DISCARD_POISON` and
+//! `LARP_DISCARD_CLASSIFY` default **off**:
 //! - `LARP_DISCARD_POISON` (default `none`): `1`/`on`/`true`/`yes`/`all`,
 //!   `skipped` (PengVIn `need=0` rows), `need` (PengVIn `need=1` rows), or
 //!   comma-separated row IDs/ranges (e.g. `13`, `3,7,20-40`). Auto-enables
@@ -23,15 +23,17 @@
 //! - `LARP_DISCARD_CLASSIFY` (default `0`): `1`/`on`/`true`/`yes` logs per-class
 //!   discard summaries and full `(format, extent/divisor, depth, mips, layers,
 //!   layout_after)` tables periodically and on process exit.
-//! - `LARP_DISCARD_WHITELIST` (default `0`): `1`/`on`/`true`/`yes` skips zeroing
-//!   only for PengVIn's `need=0` rows whose clear color is zero when render and
-//!   output sizes are known; row 13 (`DXGI_FORMAT_R11G11B10_FLOAT` half-res
-//!   reflection radiance), unknown classes, unknown sizes, and non-zero clear
-//!   colors remain zeroed.
-//! - `LARP_DAG_OVERWRITE_ELIDE` (default `0`, `V5-D3` opt-in): `1`/`on`/`true`/`yes`
-//!   enables DAG pass-liveness full-RT overwrite clear elision for classes proven
-//!   to be completely overwritten before any read with zero partial/alias failures
-//!   (single-sample, zero clear color only; never overrides `LARP_DISCARD_POISON`).
+//! - `LARP_DISCARD_WHITELIST` (default `1`, `=0` burn-in kill-switch): skips
+//!   zeroing for PengVIn's `need=0` rows whose clear color is zero (`row 209`
+//!   `R16_FLOAT` `32x16x64` 3D `UAV` and absolute `0..=166` rows resolve even
+//!   when `render == (0, 0)` / native); row 13 (`DXGI_FORMAT_R11G11B10_FLOAT`
+//!   half-res reflection radiance), unknown classes, relative rows with unknown
+//!   sizes, and non-zero clear colors remain zeroed.
+//! - `LARP_DAG_OVERWRITE_ELIDE` (default `1`, `=0` burn-in kill-switch,
+//!   `V5-D3`): enables DAG pass-liveness full-RT overwrite clear elision for
+//!   classes proven to be completely overwritten before any read with zero
+//!   partial/alias failures (single-sample, zero clear color only; never
+//!   overrides `LARP_DISCARD_POISON`).
 
 use std::cell::RefCell;
 use std::fmt;
@@ -323,6 +325,15 @@ fn rows_from(text: &str) -> Vec<Row> {
 
 const PERFORMANCE: ((u32, u32), (u32, u32)) = ((1920, 1080), (3840, 2160));
 const PERFORMANCE_ROWS: RangeInclusive<u32> = 167..=245;
+/// Fixed-size `PERFORMANCE_ROWS` verified safe/required at all render sizes
+/// (`row 209`: `R16_FLOAT` `32x16x64` 3D `UAV` — zeroing it caused pure `#000000`
+/// explosion smoke spheres on RDNA2 `17:30` `1706x960` native, cured by skipping).
+const VERIFIED_ALL_SIZES_ROWS: &[u32] = &[209];
+
+#[inline]
+fn is_absolute_row(row: &Row) -> bool {
+    matches!((row.width, row.height), (Side::Absolute(_), Side::Absolute(_)))
+}
 
 fn built_in() -> &'static [Row] {
     static ROWS: OnceLock<Vec<Row>> = OnceLock::new();
@@ -333,15 +344,21 @@ type Resolved = FastMap<Class, (u32, bool)>;
 
 /// Resolves `rows` at `(render, output)`. Any `need = true` row wins over a
 /// `need = false` row colliding on the same `Class`, regardless of row order.
-/// Unknown sizes (any side 0) yield an empty map.
+/// When any size side is `0` (e.g. `upscaler=off` native), only absolute-extent
+/// rows (no `r`/`o` factor) resolve so relative classes remain conservatively zeroed.
 fn resolve(rows: &[Row], render: (u32, u32), output: (u32, u32)) -> Resolved {
     let mut out: Resolved = FastMap::default();
-    if render.0 == 0 || render.1 == 0 || output.0 == 0 || output.1 == 0 {
-        return out;
-    }
+    let sizes_known = render.0 > 0 && render.1 > 0 && output.0 > 0 && output.1 > 0;
     out.reserve(rows.len());
     for row in rows {
-        if PERFORMANCE_ROWS.contains(&row.id) && !row.need && (render, output) != PERFORMANCE {
+        if !sizes_known && !is_absolute_row(row) {
+            continue;
+        }
+        if PERFORMANCE_ROWS.contains(&row.id)
+            && !row.need
+            && !VERIFIED_ALL_SIZES_ROWS.contains(&row.id)
+            && (render, output) != PERFORMANCE
+        {
             continue;
         }
         for w in row.width.at(render.0, output.0).into_iter().flatten() {
@@ -427,7 +444,7 @@ impl DiscardPoison {
 }
 
 /// Decides the discard action for a texture matching table row `at` (`None` = unlisted).
-/// Default (`whitelist = false, poison = None`) always returns [`Act::Zero`].
+/// With `whitelist = false, poison = None`, always returns [`Act::Zero`].
 #[inline(always)]
 pub(crate) fn decide(whitelist: bool, at: Option<(u32, bool)>, poison: &DiscardPoison, non_zero_clear: bool) -> Act {
     let listed_skip = at.is_some_and(|(_, need)| !need);
@@ -470,16 +487,16 @@ pub(crate) const fn sub_covers_all_planes(dxgi_fmt: u32, sub: [u32; 6]) -> bool 
 }
 
 /// Decides the discard action for a texture matching table row `at` (`None` = unlisted),
-/// combining `LARP_DISCARD_POISON`, `LARP_DISCARD_WHITELIST`, and opt-in
-/// `LARP_DAG_OVERWRITE_ELIDE` (`V5-D3`).
+/// combining `LARP_DISCARD_POISON`, `LARP_DISCARD_WHITELIST` (default ON), and
+/// `LARP_DAG_OVERWRITE_ELIDE` (`V5-D3`, default ON).
 ///
 /// Precedence (fail-closed):
 /// 1. `Poison` always wins when matched.
-/// 2. `Whitelist` skips PengVIn `need = 0` rows with zero clear color (`LARP_DISCARD_WHITELIST=1`).
-/// 3. Opt-in DAG full-RT overwrite elision (`dag_elide && dag_proven`) skips ONLY
+/// 2. `Whitelist` skips PengVIn `need = 0` rows with zero clear color (`LARP_DISCARD_WHITELIST=0` disables).
+/// 3. DAG full-RT overwrite elision (`dag_elide && dag_proven`) skips ONLY
 ///    single-sample (`samples <= 1`), zero-clear-color (`!non_zero_clear`),
 ///    full-plane (`full_plane_coverage`) acquisitions.
-/// 4. Otherwise returns [`Act::Zero`], keeping Ampere DCC/HiZ fast-clear intact by default.
+/// 4. Otherwise returns [`Act::Zero`], keeping DCC/HiZ fast-clear intact.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn decide_with_dag_guarded(
@@ -687,6 +704,13 @@ struct Config {
 static STATE: AtomicU8 = AtomicU8::new(0); // 0 = uninit, 1 = inactive, 2 = active
 static CONFIG: OnceLock<Config> = OnceLock::new();
 
+fn parse_default_on_val(raw: Option<&str>) -> bool {
+    !matches!(
+        raw.map(str::trim).map(str::to_ascii_lowercase).as_deref(),
+        Some("0" | "off" | "false" | "no")
+    )
+}
+
 #[cold]
 #[inline(never)]
 fn init_config() -> &'static Config {
@@ -709,18 +733,12 @@ fn init_config() -> &'static Config {
             },
             None => DiscardPoison::None,
         };
-        let env_default_on = |name: &str| {
-            !matches!(
-                std::env::var(name).ok().as_deref().map(str::trim).map(str::to_ascii_lowercase).as_deref(),
-                Some("0" | "off" | "false" | "no")
-            )
-        };
         let classify = env_on("LARP_DISCARD_CLASSIFY") || poison != DiscardPoison::None;
-        let whitelist = env_on("LARP_DISCARD_WHITELIST");
+        let whitelist = parse_default_on_val(std::env::var("LARP_DISCARD_WHITELIST").ok().as_deref());
         // FN2-MEM.5 Pt 2 (`V5-D3`): default ON with `LARP_DAG_OVERWRITE_ELIDE=0`
         // burn-in kill-switch (`dag_proven=19`, `39.9` clears/f elided, `0.0`
         // steady-state taints, `visual-guard` PASS).
-        let dag_elide = env_default_on("LARP_DAG_OVERWRITE_ELIDE");
+        let dag_elide = parse_default_on_val(std::env::var("LARP_DAG_OVERWRITE_ELIDE").ok().as_deref());
         let is_active = classify || whitelist || dag_elide;
         if is_active {
             tracing::info!(
@@ -924,9 +942,9 @@ impl TlsCache {
         let (render, output) = fetch_sizes();
         let key = extents.publish(render, output);
         self.frame = frame;
-        if self.key != key || (key != 0 && self.resolved.is_none()) {
+        if self.key != key || self.resolved.is_none() {
             self.key = key;
-            self.resolved = (key != 0).then(|| extents.resolved_for(key));
+            self.resolved = Some(extents.resolved_for(key));
         }
     }
 
@@ -1442,8 +1460,23 @@ mod tests {
         rev.reverse();
         assert_eq!(resolve(&rev, PERFORMANCE.0, PERFORMANCE.1).get(&radiance(PERFORMANCE.0)), Some(&(13, true)));
         assert_eq!(resolve(built_in(), QUALITY.0, QUALITY.1).get(&class(26, QUALITY.0, 1, 0x3)), Some(&(2, false)));
-        assert_eq!(resolve(built_in(), (0, 0), QUALITY.1).len(), 0);
-        assert_eq!(resolve(built_in(), QUALITY.0, (0, 0)).len(), 0);
+        // Unknown render or output keeps only absolute-extent `need=0` rows (incl. row 209)
+        // and never resolves `r`/`o`-relative rows or unverified `PERFORMANCE_ROWS`.
+        let row209 = Class { format: 54, extent: (32, 16, 64), mips: 1, layers: 1, layout_after: 0x3 };
+        let row167 = Class { format: 62, extent: (4096, 4608, 1), mips: 1, layers: 1, layout_after: 0x3 };
+        let zero_r = resolve(built_in(), (0, 0), QUALITY.1);
+        assert_eq!(zero_r.get(&row209), Some(&(209, false)));
+        assert_eq!(zero_r.get(&row167), None);
+        assert_eq!(zero_r.get(&class(26, QUALITY.0, 1, 0x3)), None);
+        assert_eq!(zero_r.get(&radiance(QUALITY.0)), None);
+        let zero_o = resolve(built_in(), QUALITY.0, (0, 0));
+        assert_eq!(zero_o.get(&row209), Some(&(209, false)));
+        assert_eq!(zero_o.get(&row167), None);
+        assert_eq!(resolve(built_in(), QUALITY.0, QUALITY.1).get(&row209), Some(&(209, false)));
+        assert!(parse_default_on_val(None));
+        assert!(parse_default_on_val(Some("1")));
+        assert!(!parse_default_on_val(Some("0")));
+        assert!(!parse_default_on_val(Some("off")));
     }
 
     #[test]
@@ -1542,14 +1575,18 @@ mod tests {
     #[test]
     fn discard_extents_pack_unpack_and_reclassify() {
         let ext = Extents::new();
-        assert_eq!(ext.resolved().len(), 0);
+        let row209 = Class { format: 54, extent: (32, 16, 64), mips: 1, layers: 1, layout_after: 0x3 };
+        assert_eq!(ext.resolved().get(&row209), Some(&(209, false)));
+        assert_eq!(ext.resolved().get(&radiance(QUALITY.0)), None);
         ext.publish(QUALITY.0, QUALITY.1);
         assert_eq!(ext.sizes(), QUALITY);
         assert!(ext.resolved().get(&class(26, QUALITY.0, 1, 0x3)).is_some_and(|&(_, need)| !need));
         assert!(ext.resolved().get(&radiance(QUALITY.0)).is_some_and(|&(_, need)| need));
-        // Invalid render > output resets resolved map to empty.
+        assert_eq!(ext.resolved().get(&row209), Some(&(209, false)));
+        // Invalid render > output resets relative entries (keeping only absolute rows).
         ext.publish((4096, 1440), QUALITY.1);
-        assert!(ext.resolved().is_empty());
+        assert_eq!(ext.resolved().get(&radiance(QUALITY.0)), None);
+        assert_eq!(ext.resolved().get(&row209), Some(&(209, false)));
         assert_eq!(unpack(pack(BALANCED.0, BALANCED.1)), BALANCED);
     }
 
@@ -1598,14 +1635,27 @@ mod tests {
         let (_, r5, a5) = cache.lookup_and_decide(3, &ext, fetch, &q_cls, true, &DiscardPoison::None, false);
         assert_eq!((r5, a5), (None, Act::Zero));
 
-        // Frame 4 with unknown (0, 0) render size: drops resolved table and returns conservative Act::Zero.
+        // Frame 4 with unknown (0, 0) render size: keeps absolute-only resolved table
+        // so row 209 (32x16x64 R16_FLOAT UAV) still skips while relative classes stay Act::Zero.
         size.set(((0, 0), QUALITY.1));
+        let row209 = Class { format: 54, extent: (32, 16, 64), mips: 1, layers: 1, layout_after: 0x3 };
         let (_, r6, a6) = cache.lookup_and_decide(4, &ext, fetch, &b_cls, true, &DiscardPoison::None, false);
         assert_eq!((r6, a6), (None, Act::Zero));
-        assert!(cache.resolved.is_none());
+        assert!(cache.resolved.is_some());
+        let ptr_zero = Arc::as_ptr(cache.resolved.as_ref().unwrap());
+        let (_, r7, a7) = cache.lookup_and_decide(4, &ext, fetch, &row209, true, &DiscardPoison::None, false);
+        assert_eq!((r7, a7), (Some((209, false)), Act::Skip));
+        // Frame 5 still at (0, 0): retains the cached absolute-only Arc without re-resolving.
+        let (_, r8, a8) = cache.lookup_and_decide(5, &ext, fetch, &row209, true, &DiscardPoison::None, false);
+        assert_eq!((r8, a8), (Some((209, false)), Act::Skip));
+        assert_eq!(Arc::as_ptr(cache.resolved.as_ref().unwrap()), ptr_zero);
 
-        // Local counts: 4 Zero (r2, r3, r5, r6), 0 Poison, 2 Skip (r1, r4), 3 unlisted (r3, r5, r6).
-        assert_eq!(cache.take_counts(), [4, 0, 2, 3]);
+        // Frame 6 with `whitelist=false` kill-switch: even row 209 returns Act::Zero.
+        let (_, r9, a9) = cache.lookup_and_decide(6, &ext, fetch, &row209, false, &DiscardPoison::None, false);
+        assert_eq!((r9, a9), (Some((209, false)), Act::Zero));
+
+        // Local counts: 5 Zero (r2, r3, r5, r6, r9), 0 Poison, 4 Skip (r1, r4, r7, r8), 3 unlisted (r3, r5, r6).
+        assert_eq!(cache.take_counts(), [5, 0, 4, 3]);
         assert_eq!(cache.take_counts(), [0, 0, 0, 0]);
     }
 
