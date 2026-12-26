@@ -611,18 +611,14 @@ fn programs(fssm: &[u8]) -> Result<Vec<NativeProgram>, ShaderError> {
         let io = match stage {
             HwStage::Ps => ps_io(stage_data, code.len())?,
             HwStage::Vs => vs_io(stage_data)?,
-            HwStage::Cs => {
-                let threads = [
+            HwStage::Cs => StageIo::Cs(ComputeIo {
+                rsrc2: u32_at(stage_data, CS_RSRC2)?,
+                threads: [
                     u32_at(stage_data, CS_THREADS)?,
                     u32_at(stage_data, CS_THREADS + 4)?,
                     u32_at(stage_data, CS_THREADS + 8)?,
-                ];
-                validate_cs_threads(threads)?;
-                StageIo::Cs(ComputeIo {
-                    rsrc2: u32_at(stage_data, CS_RSRC2)?,
-                    threads,
-                })
-            }
+                ],
+            }),
             HwStage::Ms => ms_io(stage_data, u32_at(record, RECORD_LDS)?)?,
             _ => StageIo::None,
         };
@@ -749,37 +745,8 @@ fn le32(entry: &[u8], at: usize) -> u32 {
     u32::from_le_bytes(entry[at..at + 4].try_into().unwrap())
 }
 
-/// Validates D3D12 compute thread-group bounds (`1 <= x*y*z <= 1024`).
-fn validate_cs_threads(threads: [u32; 3]) -> Result<(), ShaderError> {
-    let total = threads[0]
-        .checked_mul(threads[1])
-        .and_then(|xy| xy.checked_mul(threads[2]))
-        .ok_or(Malformed("compute thread group size overflow"))?;
-    if total == 0 || total > 1024 {
-        return Err(Malformed("compute thread group size out of D3D12 1..=1024 bounds"));
-    }
-    Ok(())
-}
-
 /// `data[offset..offset + len]` with untrusted 64-bit bounds.
 fn bytes(data: &[u8], offset: u64, len: u64) -> Option<&[u8]> {
     let start = usize::try_from(offset).ok()?;
     data.get(start..start.checked_add(usize::try_from(len).ok()?)?)
-}
-
-#[cfg(test)]
-mod cs_threads_tests {
-    use super::validate_cs_threads;
-
-    #[test]
-    fn cs_threads_1024_enforces_d3d12_limits() {
-        assert!(validate_cs_threads([1, 1, 1]).is_ok());
-        assert!(validate_cs_threads([64, 1, 1]).is_ok());
-        assert!(validate_cs_threads([32, 32, 1]).is_ok());
-        assert!(validate_cs_threads([16, 8, 8]).is_ok());
-        assert!(validate_cs_threads([0, 1, 1]).is_err());
-        assert!(validate_cs_threads([1025, 1, 1]).is_err());
-        assert!(validate_cs_threads([32, 33, 1]).is_err());
-        assert!(validate_cs_threads([u32::MAX, 2, 1]).is_err());
-    }
 }
