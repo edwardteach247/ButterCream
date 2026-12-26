@@ -76,9 +76,109 @@ pub(crate) static CONTIG_REBAR_DIRECT_BYTES: AtomicU64 = AtomicU64::new(0);
 pub(crate) static CONTIG_IPI_AVOIDED: AtomicU64 = AtomicU64::new(0);
 pub(crate) static CONTIG_IPI_CALLS: AtomicU64 = AtomicU64::new(0);
 pub(crate) static CONTIG_DRAW92_DEDUPED: AtomicU64 = AtomicU64::new(0);
+pub(crate) static CONTIG_DIRTY_RANGE_BYTES: AtomicU64 = AtomicU64::new(0);
+pub(crate) static CONTIG_FH_PREFIX_SKIPPED_BYTES: AtomicU64 = AtomicU64::new(0);
+pub(crate) static CONTIG_REBAR_ALIAS_EVICTED: AtomicU64 = AtomicU64::new(0);
+pub(crate) static CONTIG_REBAR_ALIAS_RESIDENT: AtomicU64 = AtomicU64::new(0);
 static LAST_CONTIG_LOG_MS: AtomicU64 = AtomicU64::new(0);
 static CONTIG_LOG_EPOCH: OnceLock<Instant> = OnceLock::new();
 const CONTIG_STAGE0_LOG_INTERVAL_MS: u64 = 10_000;
+
+/// Registry of freshly-allocated, zero-writer brand-new `[0, 120 MiB)`
+/// placeholder-replaced `MEM_PRIVATE` spans eligible for one-shot
+/// `OpenExistingHeapFromAddress*` + immediate `Evict()` / demand `MakeResident()`.
+///
+/// **Hard safety invariants:**
+/// - Only 64 KiB-aligned non-empty spans with `size <= REBAR_SPLIT_BYTES` (`120 MiB`)
+///   may be registered (never upper `[120, 220 MiB)` CPU-read RAM).
+/// - Every `XMemMapPhysicalPages` / `commit_placeholders_with` / `VirtualFree`
+///   call overlapping `[base, base + size)` immediately invalidates the entry
+///   so already-populated RAGE pages can NEVER be opened.
+/// - Claiming a span consumes it one-shot so it can never be opened twice.
+#[derive(Default)]
+struct BrandNewRebarPlaceholderRegistry {
+    eligible: Vec<(usize, usize)>,
+}
+
+impl BrandNewRebarPlaceholderRegistry {
+    fn register(&mut self, base: usize, size: usize) -> bool {
+        if !validate_brand_new_rebar_placeholder_args(base, size) {
+            return false;
+        }
+        let end = base + size;
+        // Drop any overlapping stale entry before inserting this fresh span.
+        self.eligible.retain(|&(b, s)| b.saturating_add(s) <= base || b >= end);
+        self.eligible.push((base, size));
+        true
+    }
+
+    fn invalidate(&mut self, base: usize, size: usize) {
+        if base == 0 || size == 0 {
+            return;
+        }
+        let end = base.saturating_add(size);
+        self.eligible.retain(|&(b, s)| b.saturating_add(s) <= base || b >= end);
+    }
+
+    fn claim(&mut self, base: usize, size: usize) -> bool {
+        if !validate_brand_new_rebar_placeholder_args(base, size) {
+            return false;
+        }
+        if let Some(pos) = self.eligible.iter().position(|&(b, s)| b == base && s == size) {
+            self.eligible.swap_remove(pos);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+static BRAND_NEW_REBAR_PLACEHOLDERS: OnceLock<Mutex<BrandNewRebarPlaceholderRegistry>> =
+    OnceLock::new();
+
+fn brand_new_rebar_placeholders() -> &'static Mutex<BrandNewRebarPlaceholderRegistry> {
+    BRAND_NEW_REBAR_PLACEHOLDERS
+        .get_or_init(|| Mutex::new(BrandNewRebarPlaceholderRegistry::default()))
+}
+
+#[inline]
+pub(crate) const fn validate_brand_new_rebar_placeholder_args(base: usize, size: usize) -> bool {
+    base != 0
+        && size != 0
+        && (size as u64) <= REBAR_SPLIT_BYTES
+        && (base & (GRANULE as usize - 1)) == 0
+        && (size & (GRANULE as usize - 1)) == 0
+        && base.checked_add(size).is_some()
+}
+
+/// Registers a freshly-allocated zero-writer brand-new placeholder replacement
+/// (`VirtualAlloc2(MEM_RESERVE | MEM_COMMIT | MEM_REPLACE_PLACEHOLDER)`) bounded
+/// strictly to `<= 120 MiB` so [`ContiguousWindow::create`] may alias it in-place
+/// via `OpenExistingHeapFromAddress*` + immediate `Evict()`.
+pub fn register_brand_new_rebar_placeholder(base: usize, size: usize) -> bool {
+    brand_new_rebar_placeholders()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .register(base, size)
+}
+
+/// Invalidates any registered brand-new placeholder overlapping `[base, base + size)`.
+/// Called on `XMemMapPhysicalPages`, placeholder commits, and `VirtualFree` so
+/// already-populated or freed RAGE pages can NEVER be opened by
+/// `OpenExistingHeapFromAddress*`.
+pub fn invalidate_brand_new_rebar_placeholder(base: usize, size: usize) {
+    brand_new_rebar_placeholders()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .invalidate(base, size);
+}
+
+fn claim_brand_new_rebar_placeholder(base: usize, size: usize) -> bool {
+    brand_new_rebar_placeholders()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .claim(base, size)
+}
 
 /// Cache-line-isolated wrapper (64 B) for zero false sharing across recorder
 /// TLS sequence epochs (`[CachePadded<AtomicU64>; 32]`).
@@ -168,6 +268,7 @@ pub(crate) fn current_tls_epoch_slot() -> Option<usize> {
 pub(crate) struct EpochSnapshot {
     pub(crate) slots: [u64; TLS_EPOCH_SLOTS],
     pub(crate) overflow_epoch: u64,
+    pub(crate) any_odd: bool,
 }
 
 /// Zero-IPI 32-slot `CachePadded` TLS sequence epoch table.
@@ -245,17 +346,6 @@ impl TlsEpochTable {
         }
     }
 
-    /// Enters an RAII TSO epoch guard on this thread.
-    #[inline(always)]
-    pub(crate) fn guard_tso(&self, slot: Option<usize>) -> TlsEpochGuard<'_> {
-        let token = self.enter_tso(slot);
-        TlsEpochGuard {
-            table: self,
-            slot,
-            token,
-        }
-    }
-
     /// Enters an RAII zero-IPI Dekker epoch guard on this thread.
     #[inline(always)]
     pub(crate) fn guard_dekker(&self, slot: Option<usize>) -> TlsEpochGuard<'_> {
@@ -297,6 +387,25 @@ impl TlsEpochTable {
         !self.is_any_odd(exclude_slot)
     }
 
+    /// Captures all 32 slot values without spinning (zero-spin retry pass).
+    #[inline]
+    pub(crate) fn snapshot(&self, exclude_slot: Option<usize>) -> EpochSnapshot {
+        let mut slots = [0u64; TLS_EPOCH_SLOTS];
+        let mut any_odd = self.overflow_depth.0.load(Acquire) != 0;
+        for (i, s) in self.slots.iter().enumerate() {
+            let v = s.0.load(Acquire);
+            slots[i] = v;
+            if exclude_slot != Some(i) && (v & 1) != 0 {
+                any_odd = true;
+            }
+        }
+        EpochSnapshot {
+            slots,
+            overflow_epoch: self.overflow_epoch.0.load(Acquire),
+            any_odd,
+        }
+    }
+
     /// Waits for idle even epochs and captures all 32 slot values in a single
     /// linear scan when uncontended (`< 150 ns`).
     pub(crate) fn wait_idle_and_snapshot(&self, exclude_slot: Option<usize>) -> EpochSnapshot {
@@ -315,6 +424,7 @@ impl TlsEpochTable {
                 return EpochSnapshot {
                     slots,
                     overflow_epoch: self.overflow_epoch.0.load(Acquire),
+                    any_odd: false,
                 };
             }
             if spin < EPOCH_WAIT_SPINS {
@@ -325,19 +435,14 @@ impl TlsEpochTable {
                 std::thread::sleep(std::time::Duration::from_micros(100));
             }
         }
-        for (i, s) in self.slots.iter().enumerate() {
-            slots[i] = s.0.load(Acquire);
-        }
-        EpochSnapshot {
-            slots,
-            overflow_epoch: self.overflow_epoch.0.load(Acquire),
-        }
+        self.snapshot(exclude_slot)
     }
 
     /// Returns `true` if any slot became odd or changed since `snap`.
     #[inline]
     pub(crate) fn changed_since(&self, snap: &EpochSnapshot) -> bool {
-        if self.overflow_depth.0.load(Acquire) != 0
+        if snap.any_odd
+            || self.overflow_depth.0.load(Acquire) != 0
             || self.overflow_epoch.0.load(Acquire) != snap.overflow_epoch
         {
             return true;
@@ -376,6 +481,7 @@ struct ContigTlsStats {
     wc_sfences_elided: u64,
     wc_sfences_emitted: u64,
     rebar_direct_bytes: u64,
+    dirty_range_bytes: u64,
     pending_events: u64,
 }
 
@@ -420,6 +526,10 @@ impl ContigTlsStats {
         if self.rebar_direct_bytes != 0 {
             CONTIG_REBAR_DIRECT_BYTES.fetch_add(self.rebar_direct_bytes, Relaxed);
             self.rebar_direct_bytes = 0;
+        }
+        if self.dirty_range_bytes != 0 {
+            CONTIG_DIRTY_RANGE_BYTES.fetch_add(self.dirty_range_bytes, Relaxed);
+            self.dirty_range_bytes = 0;
         }
         self.pending_events = 0;
     }
@@ -485,6 +595,24 @@ pub(crate) fn record_rebar_direct_bytes_tls(bytes: u64) {
     });
 }
 
+/// Single-borrow TLS update for a non-aliased `[0, 120 MiB)` ReBAR stream copy:
+/// marks WC dirty, records elided `_mm_sfence()` iff NT stores executed, and
+/// accumulates `rebar_direct_bytes` + `dirty_range_bytes`.
+#[inline(always)]
+pub(crate) fn record_rebar_direct_op_tls(bytes: u64, did_nt: bool) {
+    mark_wc_dirty();
+    let _ = CONTIG_TLS_STATS.try_with(|c| {
+        if let Ok(mut st) = c.try_borrow_mut() {
+            st.rebar_direct_bytes += bytes;
+            st.dirty_range_bytes += bytes;
+            if did_nt {
+                st.wc_sfences_elided += 1;
+            }
+            st.maybe_flush();
+        }
+    });
+}
+
 /// Drains this core's WC/NT store buffers with ONE single `_mm_sfence()` if
 /// this thread performed any deferred WC writes since the previous turn close.
 /// Returns `true` iff an `_mm_sfence()` was emitted.
@@ -513,35 +641,47 @@ pub(crate) fn flush_contig_tls_stats() {
     });
 }
 
-#[inline]
-fn record_clwb_bytes_tls(bytes: u64) {
-    let _ = CONTIG_TLS_STATS.try_with(|c| {
-        if let Ok(mut st) = c.try_borrow_mut() {
-            st.clwb_bytes += bytes;
-            st.maybe_flush();
-        }
-    });
-}
-
-#[inline]
-pub(crate) fn record_draw92_copy_tls() {
-    let _ = CONTIG_TLS_STATS.try_with(|c| {
-        if let Ok(mut st) = c.try_borrow_mut() {
-            st.draw92_copies += 1;
-            st.maybe_flush();
-        }
-    });
-}
-
-#[inline]
-pub(crate) fn record_clwb_event(is_writeback: bool, bytes: u64) {
+/// Single-borrow TLS update for a cached-split `clwb` event (`+0x4E4B670`).
+#[inline(always)]
+pub(crate) fn record_clwb_event_tls(is_writeback: bool, bytes: u64) {
     let _ = CONTIG_TLS_STATS.try_with(|c| {
         if let Ok(mut st) = c.try_borrow_mut() {
             st.clwb_calls += 1;
+            st.dirty_range_bytes += bytes;
             if is_writeback {
                 st.clwb_wb_bytes += bytes;
             } else {
                 st.clwb_other_bytes += bytes;
+            }
+            st.maybe_flush();
+        }
+    });
+}
+
+/// Single-borrow TLS update for an unbatched `92 B` draw-record site (`+0x35A3B80`).
+#[inline(always)]
+pub(crate) fn record_draw92_op_tls(deduped: bool, copied_bytes: u64) {
+    let _ = CONTIG_TLS_STATS.try_with(|c| {
+        if let Ok(mut st) = c.try_borrow_mut() {
+            st.draw92_copies += 1;
+            if deduped {
+                st.draw92_deduped += 1;
+            }
+            if copied_bytes != 0 {
+                st.dirty_range_bytes += copied_bytes;
+            }
+            st.maybe_flush();
+        }
+    });
+}
+
+#[inline]
+fn record_clwb_bytes_tls(bytes: u64, did_nt: bool) {
+    let _ = CONTIG_TLS_STATS.try_with(|c| {
+        if let Ok(mut st) = c.try_borrow_mut() {
+            st.clwb_bytes += bytes;
+            if did_nt {
+                st.wc_sfences_elided += 1;
             }
             st.maybe_flush();
         }
@@ -561,6 +701,7 @@ pub(crate) fn record_wb_skipped_for_turns(bytes: u64) {
 #[inline]
 pub(crate) fn record_whole_fh_bytes(bytes: u64) {
     CONTIG_WHOLE_FH_BYTES.fetch_add(bytes, Relaxed);
+    CONTIG_DIRTY_RANGE_BYTES.fetch_add(bytes, Relaxed);
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -575,9 +716,11 @@ pub(crate) struct LastingCopyStats {
 pub(crate) fn record_lasting_stats(stats: LastingCopyStats) {
     if stats.whole_bytes != 0 {
         CONTIG_WHOLE_LASTING_BYTES.fetch_add(stats.whole_bytes, Relaxed);
+        CONTIG_DIRTY_RANGE_BYTES.fetch_add(stats.whole_bytes, Relaxed);
     }
     if stats.incremental_bytes != 0 {
         CONTIG_LASTING_INCREMENTAL_BYTES.fetch_add(stats.incremental_bytes, Relaxed);
+        CONTIG_DIRTY_RANGE_BYTES.fetch_add(stats.incremental_bytes, Relaxed);
     }
     if stats.skipped_clean_bytes != 0 {
         CONTIG_LASTING_SKIPPED_CLEAN_BYTES.fetch_add(stats.skipped_clean_bytes, Relaxed);
@@ -585,16 +728,6 @@ pub(crate) fn record_lasting_stats(stats: LastingCopyStats) {
     if stats.initial_seed_bytes != 0 {
         CONTIG_LASTING_INITIAL_SEED_BYTES.fetch_add(stats.initial_seed_bytes, Relaxed);
     }
-}
-
-#[inline]
-pub(crate) fn record_draw92_deduped() {
-    let _ = CONTIG_TLS_STATS.try_with(|c| {
-        if let Ok(mut st) = c.try_borrow_mut() {
-            st.draw92_deduped += 1;
-            st.maybe_flush();
-        }
-    });
 }
 
 /// Logs a single 10s periodic `fn2_mem3_contig_stats` INFO breakdown with
@@ -627,9 +760,13 @@ pub(crate) fn maybe_log_contig_stage0(win: &ContiguousWindow, turns_snapshots: u
     let wc_sfences_elided = CONTIG_WC_SFENCES_ELIDED.swap(0, Relaxed);
     let wc_sfences_emitted = CONTIG_WC_SFENCES_EMITTED.swap(0, Relaxed);
     let rebar_direct_bytes = CONTIG_REBAR_DIRECT_BYTES.swap(0, Relaxed);
+    let dirty_range_bytes = CONTIG_DIRTY_RANGE_BYTES.swap(0, Relaxed);
+    let fh_prefix_skipped_bytes = CONTIG_FH_PREFIX_SKIPPED_BYTES.swap(0, Relaxed);
     let ipi_avoided = CONTIG_IPI_AVOIDED.swap(0, Relaxed);
     let ipi_calls = CONTIG_IPI_CALLS.load(Relaxed);
     let draw92_deduped = CONTIG_DRAW92_DEDUPED.swap(0, Relaxed);
+    let rebar_alias_evicted = CONTIG_REBAR_ALIAS_EVICTED.load(Relaxed);
+    let rebar_alias_resident = CONTIG_REBAR_ALIAS_RESIDENT.load(Relaxed);
     tracing::info!(
         interval_ms = now_ms.saturating_sub(prev),
         clwb_writeback_bytes,
@@ -643,10 +780,16 @@ pub(crate) fn maybe_log_contig_stage0(win: &ContiguousWindow, turns_snapshots: u
         lasting_skipped_clean_bytes,
         lasting_initial_seed_bytes,
         lasting_clean_fast_skips,
+        lastings_skipped = lasting_clean_fast_skips,
         tls_epoch_clean_skips,
         wc_sfences_elided,
         wc_sfences_emitted,
+        clwb_sfences = wc_sfences_emitted,
         rebar_direct_bytes,
+        dirty_range_bytes,
+        fh_prefix_skipped_bytes,
+        rebar_alias_evicted,
+        rebar_alias_resident,
         ipi_avoided,
         ipi_calls,
         draw92_deduped,
@@ -903,6 +1046,29 @@ impl Drop for InProgressGuard<'_> {
     }
 }
 
+/// RAII counter indicating one or more bulk `whole_*` copy passes are active.
+/// Paired asymmetrically (Dekker) with `TlsEpochTable::guard_dekker` in
+/// [`CachedSplit::written_back_with_nt`] so the `~4.5M/10s` `clwb`/`draw92`
+/// fast path skips all `pieces[]` cache-line writes when `whole_active == 0`
+/// and bumps touched `pieces[]` atomically (`SeqCst` before + `Release` after)
+/// whenever any bulk copy is active.
+struct WholeActiveCounterGuard<'a>(&'a AtomicU32);
+
+impl<'a> WholeActiveCounterGuard<'a> {
+    #[inline]
+    fn enter(counter: &'a AtomicU32) -> Self {
+        counter.fetch_add(1, SeqCst);
+        Self(counter)
+    }
+}
+
+impl Drop for WholeActiveCounterGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Release);
+    }
+}
+
 #[derive(Default)]
 struct WholeScratch {
     pending: Vec<(usize, usize, usize)>,
@@ -936,12 +1102,20 @@ pub(crate) struct CachedSplit {
     own_start: usize,
     len: usize,
     epochs: Box<TlsEpochTable>,
+    /// Active bulk `whole_*` pass count (cache-line isolated so the hot
+    /// `written_back_with_nt` fast path reads a clean shared L1D line).
+    whole_active: CachePadded<AtomicU32>,
     pieces: Box<[PieceSlot]>,
-    /// Per-64-KiB-granule dirty flag marked by `written_back_with` (zero RMW
-    /// when already dirty) and cleared before incremental `LASTING` sync copies.
+    /// Per-FH-slot (`FH1..=FH3`) `(base, synced_end)` high-water mark so
+    /// multi-turn frames sharing a buffer base stream only the dirty appended
+    /// tail `[synced_end, bytes)` until `frameheap_flip` resets the slot.
+    fh_synced: Mutex<[(usize, usize); 3]>,
+    /// Per-64-KiB-granule dirty flag marked by `written_back_with_nt` (zero RMW
+    /// when already dirty; bypassed completely when disjoint from seeded `LASTING`)
+    /// and cleared before incremental `LASTING` sync copies.
     lasting_dirty: Box<[AtomicU8]>,
     /// `O(1)` dirty summary generations: bumped only on a `0 -> 1` granule
-    /// transition in `written_back_with`; clean turns skip when equal.
+    /// transition in `written_back_with_nt`; clean turns skip when equal.
     lasting_dirty_gen: AtomicU64,
     lasting_clean_gen: AtomicU64,
     /// Last seeded `LASTING` offset/length inside `[0, len)`. `len == 0` means
@@ -967,7 +1141,9 @@ impl CachedSplit {
             own_start,
             len,
             epochs: Box::new(TlsEpochTable::new()),
+            whole_active: CachePadded(AtomicU32::new(0)),
             pieces,
+            fh_synced: Mutex::new([(0, 0); 3]),
             lasting_dirty,
             lasting_dirty_gen: AtomicU64::new(0),
             lasting_clean_gen: AtomicU64::new(0),
@@ -976,6 +1152,40 @@ impl CachedSplit {
             lasting_in_progress: AtomicU32::new(0),
             lasting_sync_lock: Mutex::new(()),
             again: AtomicU64::new(0),
+        }
+    }
+
+    /// Computes `(dirty_at, dirty_bytes, skipped_prefix)` for FH slot `0..3`
+    /// (`FH1..=FH3`): if `at` matches the previously-synced base and `bytes >= prev_end`,
+    /// streams only the newly appended dirty tail `[at + prev_end, at + bytes)`.
+    pub(crate) fn fh_dirty_tail(&self, slot: usize, at: usize, bytes: usize) -> (usize, usize, usize) {
+        if slot >= 3 || at == 0 || bytes == 0 {
+            return (at, bytes, 0);
+        }
+        let guard = self.fh_synced.lock().unwrap_or_else(|e| e.into_inner());
+        let (prev_base, prev_end) = guard[slot];
+        if prev_base == at && prev_end != 0 && bytes >= prev_end {
+            (at.saturating_add(prev_end), bytes - prev_end, prev_end)
+        } else {
+            (at, bytes, 0)
+        }
+    }
+
+    /// Records `(at, bytes)` as the latest synced high-water mark for FH slot `0..3`.
+    pub(crate) fn mark_fh_synced(&self, slot: usize, at: usize, bytes: usize) {
+        if slot >= 3 || at == 0 {
+            return;
+        }
+        let mut guard = self.fh_synced.lock().unwrap_or_else(|e| e.into_inner());
+        guard[slot] = (at, bytes);
+    }
+
+    /// Resets per-FH synced high-water marks for the newly-active bases after
+    /// `+0x267_84B0` (`frameheap_flip`) rotates buffers.
+    pub(crate) fn reset_fh_synced_for_bases(&self, bases: &[usize; 3]) {
+        let mut guard = self.fh_synced.lock().unwrap_or_else(|e| e.into_inner());
+        for (slot, &base) in bases.iter().enumerate() {
+            guard[slot] = (base, 0);
         }
     }
 
@@ -1004,48 +1214,83 @@ impl CachedSplit {
         self.lasting_seed_len.store(0, Release);
     }
 
-    /// Records a targeted `clwb` / `draw92` write inside `[own_start, own_start + len)`,
-    /// bracketing the write in this thread's zero-fence `CachePadded` TLS sequence
-    /// epoch (`odd` -> write -> `even`, `0` fences on x86-64 TSO!), marking touched
-    /// 64 KiB granules dirty + bumping `lasting_dirty_gen` only on `0 -> 1`
-    /// transitions, bumping touched `pieces[]` without `SeqCst` / IPIs, and
-    /// invoking `copy(off, n)`.
-    pub(crate) fn written_back_with(&self, at: usize, bytes: usize, copy: impl FnOnce(usize, usize)) -> bool {
+    /// Records a targeted `clwb` / `draw92` write inside `[own_start, own_start + len)`:
+    /// - Brackets the write in this thread's zero-IPI `CachePadded` TLS Dekker
+    ///   epoch (`odd` -> write -> `even`, thread-private L1D line, `0` kernel IPIs).
+    /// - Fast-skips `lasting_dirty[]` completely when `[off, off + n)` is disjoint
+    ///   from the seeded `LASTING` span (100% of FH `clwb` calls).
+    /// - Fast-skips `pieces[]` completely when `whole_active == 0` (zero `110 KiB`
+    ///   cache thrashing on steady-state `clwb`), and atomically bumps touched
+    ///   `pieces[]` (`SeqCst` before + `Release` after `copy`) whenever a bulk
+    ///   `whole_*` pass is active so concurrent `whole_*` retries ONLY overlapping
+    ///   granules (zero false retries from unrelated writers!).
+    pub(crate) fn written_back_with_nt(
+        &self,
+        at: usize,
+        bytes: usize,
+        copy: impl FnOnce(usize, usize) -> bool,
+    ) -> bool {
         let Some((off, n)) = self.inside(at, bytes) else {
             return false;
         };
         let slot = current_tls_epoch_slot();
-        let _epoch = self.epochs.guard_tso(slot);
+        let _epoch = self.epochs.guard_dekker(slot);
         let first = off / GRANULE as usize;
         let last = (off + n - 1) / GRANULE as usize;
-        let mut any_new_dirty = false;
-        for d in &self.lasting_dirty[first..=last] {
-            if d.load(Relaxed) == 0 {
-                d.store(1, Release);
-                any_new_dirty = true;
+        let seed_len = self.lasting_seed_len.load(Acquire);
+        if seed_len != 0 {
+            let seed_start = self.lasting_seed_start.load(Acquire);
+            if off < seed_start.saturating_add(seed_len) && off + n > seed_start {
+                let mut any_new_dirty = false;
+                for d in &self.lasting_dirty[first..=last] {
+                    if d.load(Relaxed) == 0 {
+                        d.store(1, Release);
+                        any_new_dirty = true;
+                    }
+                }
+                if any_new_dirty {
+                    self.lasting_dirty_gen.fetch_add(1, Release);
+                }
             }
         }
-        if any_new_dirty {
-            self.lasting_dirty_gen.fetch_add(1, Release);
+        let bumped_pieces = if self.whole_active.0.load(Acquire) != 0 {
+            for p in &self.pieces[first..=last] {
+                p.0.fetch_add(1, SeqCst);
+            }
+            true
+        } else {
+            false
+        };
+        let did_nt = copy(off, n);
+        if bumped_pieces || self.whole_active.0.load(Acquire) != 0 {
+            for p in &self.pieces[first..=last] {
+                p.0.fetch_add(1, Release);
+            }
         }
-        // Zero-fence x86-64 TSO update ordered strictly inside the odd TLS epoch;
-        // if two writers ever race on the same `pieces[]` slot, the snapshotter's
-        // per-thread `TlsEpochTable::changed_since` still detects both writers
-        // and conservatively retries the batch.
-        for p in &self.pieces[first..=last] {
-            let v = p.0.load(Relaxed);
-            p.0.store(v.wrapping_add(1), Release);
-        }
-        copy(off, n);
-        record_clwb_bytes_tls(n as u64);
+        record_clwb_bytes_tls(n as u64, did_nt);
         true
     }
 
-    /// Zero-allocation direct-WC bulk copy path using the 32-slot `CachePadded`
-    /// TLS sequence epoch table: executes **zero** per-64-KiB `_mm_mfence()`s
-    /// inside the granule loop (only one trailing `_mm_mfence()` per pass ahead
-    /// of the `< 150 ns` epoch + piece scan), retrying only dirty granules when
-    /// a concurrent writer raced the pass.
+    /// Convenience wrapper over [`Self::written_back_with_nt`] when `copy` does
+    /// not emit non-temporal streaming stores.
+    pub(crate) fn written_back_with(
+        &self,
+        at: usize,
+        bytes: usize,
+        copy: impl FnOnce(usize, usize),
+    ) -> bool {
+        self.written_back_with_nt(at, bytes, |off, n| {
+            copy(off, n);
+            false
+        })
+    }
+
+    /// Zero-allocation direct-WC bulk copy path (per-granule callback) using the
+    /// 32-slot `CachePadded` TLS sequence epoch table + Dekker `whole_active`:
+    /// executes **zero** per-64-KiB `_mm_mfence()`s inside the granule loop
+    /// (only one trailing `_mm_mfence()` per pass), and terminates immediately
+    /// (`0` retries) when concurrent `clwb` writers touched only unrelated granules.
+    #[cfg(test)]
     pub(crate) fn whole_direct_with(
         &self,
         at: usize,
@@ -1056,6 +1301,7 @@ impl CachedSplit {
             return 0;
         };
         CONTIG_IPI_AVOIDED.fetch_add(1, Relaxed);
+        let _whole = WholeActiveCounterGuard::enter(&self.whole_active.0);
         let my_slot = current_tls_epoch_slot();
         let end = off + n;
         let copied_total = with_whole_scratch(|s| {
@@ -1096,10 +1342,86 @@ impl CachedSplit {
                     }
                 }
                 if s.next_pending.is_empty() {
-                    self.again.fetch_add(1, Relaxed);
-                } else {
-                    std::mem::swap(&mut s.pending, &mut s.next_pending);
+                    // Concurrent writers touched only unrelated granules outside
+                    // `s.pending`: every granule we copied is clean (`0` retries!).
+                    break;
                 }
+                std::mem::swap(&mut s.pending, &mut s.next_pending);
+            }
+            copied_total
+        });
+        CONTIGUOUS_CLWB_BYTES.fetch_add(copied_total as u64, Relaxed);
+        copied_total
+    }
+
+    /// Coalesced direct-WC bulk copy path: merges contiguous granules into single
+    /// linear streaming spans so 256B-unrolled AVX2 `vmovntdq` + `_mm_prefetch(NTA)`
+    /// runs at full memory bandwidth with ONE trailing `_mm_mfence()` per pass and
+    /// **zero** false retries from concurrent writers on unrelated granules.
+    pub(crate) fn whole_direct_coalesced_with(
+        &self,
+        at: usize,
+        bytes: usize,
+        mut copy: impl FnMut(usize, usize),
+    ) -> usize {
+        let Some((off, n)) = self.inside(at, bytes) else {
+            return 0;
+        };
+        CONTIG_IPI_AVOIDED.fetch_add(1, Relaxed);
+        let _whole = WholeActiveCounterGuard::enter(&self.whole_active.0);
+        let my_slot = current_tls_epoch_slot();
+        let end = off + n;
+        let copied_total = with_whole_scratch(|s| {
+            s.pending.clear();
+            let mut from = off;
+            while from < end {
+                let block_idx = from / GRANULE as usize;
+                let to = ((block_idx + 1) * GRANULE as usize).min(end);
+                s.pending.push((block_idx, from, to - from));
+                from = to;
+            }
+            let mut copied_total = 0usize;
+            for _ in 0..WHOLE_MAX_RETRIES {
+                if s.pending.is_empty() {
+                    break;
+                }
+                let snap = self.epochs.wait_idle_and_snapshot(my_slot);
+                s.befores.clear();
+                s.coalesced.clear();
+                for &(block_idx, g_off, g_len) in &s.pending {
+                    s.befores.push(self.pieces[block_idx].0.load(Acquire));
+                    copied_total = copied_total.saturating_add(g_len);
+                    if let Some(last) = s.coalesced.last_mut()
+                        && last.0 + last.1 == g_off
+                    {
+                        last.1 += g_len;
+                    } else {
+                        s.coalesced.push((g_off, g_len));
+                    }
+                }
+                for &(run_off, run_len) in &s.coalesced {
+                    copy(run_off, run_len);
+                }
+                #[cfg(target_arch = "x86_64")]
+                // SAFETY: single trailing `_mm_mfence` per pass orders all NT/WC
+                // stores strictly ahead of the TLS epoch + `pieces[]` verification.
+                unsafe {
+                    std::arch::x86_64::_mm_mfence();
+                }
+                if !self.epochs.changed_since(&snap) {
+                    break;
+                }
+                s.next_pending.clear();
+                for (&item, &before) in s.pending.iter().zip(&s.befores) {
+                    if self.pieces[item.0].0.load(Acquire) != before {
+                        self.again.fetch_add(1, Relaxed);
+                        s.next_pending.push(item);
+                    }
+                }
+                if s.next_pending.is_empty() {
+                    break;
+                }
+                std::mem::swap(&mut s.pending, &mut s.next_pending);
             }
             copied_total
         });
@@ -1122,6 +1444,7 @@ impl CachedSplit {
             return 0;
         };
         CONTIG_IPI_AVOIDED.fetch_add(1, Relaxed);
+        let _whole = WholeActiveCounterGuard::enter(&self.whole_active.0);
         let my_slot = current_tls_epoch_slot();
         let end = off + n;
         let copied_total = with_whole_scratch(|s| {
@@ -1169,10 +1492,9 @@ impl CachedSplit {
                     }
                 }
                 if s.next_pending.is_empty() {
-                    self.again.fetch_add(1, Relaxed);
-                } else {
-                    std::mem::swap(&mut s.pending, &mut s.next_pending);
+                    break;
                 }
+                std::mem::swap(&mut s.pending, &mut s.next_pending);
             }
             copied_total
         });
@@ -1203,7 +1525,8 @@ impl CachedSplit {
     /// direct-WC path: seeds the entire span on first sight or span change/reset,
     /// fast-skips clean turns in **`O(1)`** when `lasting_dirty_gen == lasting_clean_gen`
     /// (zero locks/fences/IPIs/granule scans), and copies ONLY granules marked
-    /// dirty by `written_back_with` with a single trailing `_mm_mfence` per pass.
+    /// dirty by `written_back_with_nt` with a single trailing `_mm_mfence` per pass.
+    #[cfg(test)]
     pub(crate) fn whole_lasting_incremental_direct_with(
         &self,
         at: usize,
@@ -1235,8 +1558,14 @@ impl CachedSplit {
             };
         }
         let _in_prog = InProgressGuard::enter(&self.lasting_in_progress);
+        if is_seed {
+            // Clear `lasting_seed_len` before re-seeding so concurrent writers
+            // never observe a mismatched `(seed_start, seed_len)` pair.
+            self.lasting_seed_len.store(0, Release);
+        }
         let target_gen = self.lasting_dirty_gen.load(Acquire);
         CONTIG_IPI_AVOIDED.fetch_add(1, Relaxed);
+        let _whole = WholeActiveCounterGuard::enter(&self.whole_active.0);
         let my_slot = current_tls_epoch_slot();
         let end = off + n;
         let (copied_total, skipped_clean) = with_whole_scratch(|s| {
@@ -1283,10 +1612,9 @@ impl CachedSplit {
                     }
                 }
                 if s.next_pending.is_empty() {
-                    self.again.fetch_add(1, Relaxed);
-                } else {
-                    std::mem::swap(&mut s.pending, &mut s.next_pending);
+                    break;
                 }
+                std::mem::swap(&mut s.pending, &mut s.next_pending);
             }
             (copied_total, skipped_clean)
         });
@@ -1310,10 +1638,10 @@ impl CachedSplit {
         }
     }
 
-    /// Batched `DEFAULT`-fallback counterpart of
-    /// [`CachedSplit::whole_lasting_incremental_direct_with`], coalescing
-    /// contiguous dirty `64 KiB` granules via thread-local scratch buffers with
-    /// `O(1)` clean `LASTING` turn skipping and one trailing `_mm_mfence` per batch.
+    /// Coalesced incremental `LASTING` sync used by both direct-WC and `DEFAULT`
+    /// fallback paths: merges contiguous dirty `64 KiB` granules via thread-local
+    /// scratch buffers with `O(1)` clean `LASTING` turn skipping, one trailing
+    /// `_mm_mfence` per batch, and zero false retries from unrelated writers.
     pub(crate) fn whole_lasting_incremental_batched_with(
         &self,
         at: usize,
@@ -1345,8 +1673,12 @@ impl CachedSplit {
             };
         }
         let _in_prog = InProgressGuard::enter(&self.lasting_in_progress);
+        if is_seed {
+            self.lasting_seed_len.store(0, Release);
+        }
         let target_gen = self.lasting_dirty_gen.load(Acquire);
         CONTIG_IPI_AVOIDED.fetch_add(1, Relaxed);
+        let _whole = WholeActiveCounterGuard::enter(&self.whole_active.0);
         let my_slot = current_tls_epoch_slot();
         let end = off + n;
         let (copied_total, skipped_clean) = with_whole_scratch(|s| {
@@ -1401,10 +1733,9 @@ impl CachedSplit {
                     }
                 }
                 if s.next_pending.is_empty() {
-                    self.again.fetch_add(1, Relaxed);
-                } else {
-                    std::mem::swap(&mut s.pending, &mut s.next_pending);
+                    break;
                 }
+                std::mem::swap(&mut s.pending, &mut s.next_pending);
             }
             (copied_total, skipped_clean)
         });
@@ -1438,7 +1769,11 @@ impl CachedSplit {
 }
 
 /// Copies `bytes` from cached RAM `from` into write-combined/ReBAR memory `to`
-/// using 64-byte AVX non-temporal stores on aligned interior lines.
+/// using strictly-forward non-overlapping inline AVX stores for `< 4096 B` /
+/// unaligned head+tail (eliminating `vcruntime140!MoveSmall4` DLL calls and
+/// overlapping tail stores that re-open closed 64 B WC lines) and 256B-unrolled
+/// `_mm256_loadu_si256` + `_mm256_stream_si256` + `_mm_prefetch(_MM_HINT_NTA)`
+/// aligned on `to` for `>= 4096 B`.
 /// Returns `true` iff non-temporal streaming stores actually ran (caller must
 /// fence with `_mm_sfence()` or `_mm_mfence()` before ordering subsequent reads).
 ///
@@ -1449,31 +1784,30 @@ pub(crate) unsafe fn stream_copy_wc_unfenced(from: *const u8, to: *mut u8, bytes
         return false;
     }
     if bytes < WC_NT_MIN_BYTES {
-        // Plain WC stores coalesce naturally across back-to-back tiny
-        // `clwb_copy` / `draw92` writes without partial-WCB NT stalls or
-        // per-call `_mm_sfence()` drains.
+        // Inline strictly-forward non-overlapping WC stores coalesce naturally
+        // across back-to-back tiny `clwb_copy` / `draw92` writes without
+        // `vcruntime140!MoveSmall4` overlapping tail re-opens or `_mm_sfence()`.
         // SAFETY: caller guarantees valid non-overlapping buffers.
         unsafe {
-            std::ptr::copy_nonoverlapping(from, to, bytes);
+            copy_wc_small_nonoverlapping(from, to, bytes);
         }
         return false;
     }
-    let head = (from as usize).wrapping_neg() % CACHE_LINE;
-    let head = head.min(bytes);
-    let lines = (bytes - head) / CACHE_LINE * CACHE_LINE;
+    // Align destination `to` to a 64-byte cache line; `stream_lines_avx` uses
+    // `_mm256_loadu_si256` so NT stores run regardless of `from % 64`.
+    let head = ((to as usize).wrapping_neg() & (CACHE_LINE - 1)).min(bytes);
+    let lines = (bytes - head) & !(CACHE_LINE - 1);
     let mut did_nt = false;
     // SAFETY: caller guarantees valid non-overlapping buffers.
     unsafe {
         if head != 0 {
-            std::ptr::copy_nonoverlapping(from, to, head);
+            copy_wc_small_nonoverlapping(from, to, head);
         }
         if lines != 0 {
             #[cfg(target_arch = "x86_64")]
-            if (from as usize) % CACHE_LINE == (to as usize) % CACHE_LINE {
+            {
                 stream_lines_avx(from.add(head), to.add(head), lines);
                 did_nt = true;
-            } else {
-                std::ptr::copy_nonoverlapping(from.add(head), to.add(head), lines);
             }
             #[cfg(not(target_arch = "x86_64"))]
             std::ptr::copy_nonoverlapping(from.add(head), to.add(head), lines);
@@ -1481,14 +1815,14 @@ pub(crate) unsafe fn stream_copy_wc_unfenced(from: *const u8, to: *mut u8, bytes
         let tail = head + lines;
         let tail_len = bytes - tail;
         if tail_len != 0 {
-            std::ptr::copy_nonoverlapping(from.add(tail), to.add(tail), tail_len);
+            copy_wc_small_nonoverlapping(from.add(tail), to.add(tail), tail_len);
         }
     }
     did_nt
 }
 
 /// Copies `bytes` from cached RAM `from` into write-combined/ReBAR memory `to`
-/// using 64-byte AVX non-temporal stores on aligned interior lines, executing
+/// using 256B-unrolled AVX non-temporal stores on aligned interior lines, executing
 /// `_mm_sfence()` ONLY when non-temporal stores actually executed.
 ///
 /// # Safety
@@ -1508,23 +1842,299 @@ pub(crate) unsafe fn stream_copy_wc(from: *const u8, to: *mut u8, bytes: usize) 
     let _ = did_nt;
 }
 
+/// Strictly-forward non-overlapping copy into write-combining memory so no WC
+/// cache line is ever touched twice by an overlapping CRT tail store.
+///
+/// # Safety
+/// `from` and `to` are valid non-overlapping spans of `bytes` bytes.
+#[inline]
+unsafe fn copy_wc_small_nonoverlapping(from: *const u8, to: *mut u8, bytes: usize) {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: x86-64-v3 target (AVX available on all supported x86-64 hosts).
+    unsafe {
+        copy_wc_small_nonoverlapping_avx(from, to, bytes);
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    // SAFETY: caller contract.
+    unsafe {
+        std::ptr::copy_nonoverlapping(from, to, bytes);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx")]
+#[inline]
+unsafe fn copy_wc_small_nonoverlapping_avx(from: *const u8, to: *mut u8, bytes: usize) {
+    use std::arch::x86_64::{
+        _mm_loadu_si128, _mm_storeu_si128, _mm256_loadu_si256, _mm256_storeu_si256,
+    };
+    let mut off = 0usize;
+    while off + 64 <= bytes {
+        // SAFETY: `off + 64 <= bytes`; caller guarantees valid non-overlapping spans.
+        unsafe {
+            let a = _mm256_loadu_si256(from.add(off).cast());
+            let b = _mm256_loadu_si256(from.add(off + 32).cast());
+            _mm256_storeu_si256(to.add(off).cast(), a);
+            _mm256_storeu_si256(to.add(off + 32).cast(), b);
+        }
+        off += 64;
+    }
+    if off + 32 <= bytes {
+        // SAFETY: `off + 32 <= bytes`.
+        unsafe {
+            let v = _mm256_loadu_si256(from.add(off).cast());
+            _mm256_storeu_si256(to.add(off).cast(), v);
+        }
+        off += 32;
+    }
+    if off + 16 <= bytes {
+        // SAFETY: `off + 16 <= bytes`.
+        unsafe {
+            let v = _mm_loadu_si128(from.add(off).cast());
+            _mm_storeu_si128(to.add(off).cast(), v);
+        }
+        off += 16;
+    }
+    if off + 8 <= bytes {
+        // SAFETY: `off + 8 <= bytes`.
+        unsafe {
+            to.add(off)
+                .cast::<u64>()
+                .write_unaligned(from.add(off).cast::<u64>().read_unaligned());
+        }
+        off += 8;
+    }
+    if off + 4 <= bytes {
+        // SAFETY: `off + 4 <= bytes`.
+        unsafe {
+            to.add(off)
+                .cast::<u32>()
+                .write_unaligned(from.add(off).cast::<u32>().read_unaligned());
+        }
+        off += 4;
+    }
+    if off + 2 <= bytes {
+        // SAFETY: `off + 2 <= bytes`.
+        unsafe {
+            to.add(off)
+                .cast::<u16>()
+                .write_unaligned(from.add(off).cast::<u16>().read_unaligned());
+        }
+        off += 2;
+    }
+    if off < bytes {
+        // SAFETY: `off < bytes`.
+        unsafe {
+            to.add(off).write(from.add(off).read());
+        }
+    }
+}
+
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx")]
 unsafe fn stream_lines_avx(from: *const u8, to: *mut u8, bytes: usize) {
-    use std::arch::x86_64::{_mm256_load_si256, _mm256_stream_si256};
-    debug_assert_eq!((from as usize) % 32, 0);
-    debug_assert_eq!((to as usize) % 32, 0);
+    use std::arch::x86_64::{
+        _MM_HINT_NTA, _mm_prefetch, _mm256_loadu_si256, _mm256_stream_si256,
+    };
+    const PREFETCH_DIST: usize = 512;
+    debug_assert_eq!((to as usize) % CACHE_LINE, 0);
     debug_assert_eq!(bytes % CACHE_LINE, 0);
-    let mut off = 0;
-    while off < bytes {
-        // SAFETY: both `from + off` and `to + off` are 64-byte aligned (32-byte aligned).
+    let mut off = 0usize;
+    while off + 256 <= bytes {
+        // SAFETY: `to + off` is 64-byte aligned; `off + 256 <= bytes`.
         unsafe {
-            let a = _mm256_load_si256(from.add(off).cast());
-            let b = _mm256_load_si256(from.add(off + 32).cast());
+            if off + PREFETCH_DIST + 192 < bytes {
+                _mm_prefetch(from.add(off + PREFETCH_DIST).cast(), _MM_HINT_NTA);
+                _mm_prefetch(from.add(off + PREFETCH_DIST + 64).cast(), _MM_HINT_NTA);
+                _mm_prefetch(from.add(off + PREFETCH_DIST + 128).cast(), _MM_HINT_NTA);
+                _mm_prefetch(from.add(off + PREFETCH_DIST + 192).cast(), _MM_HINT_NTA);
+            }
+            let a0 = _mm256_loadu_si256(from.add(off).cast());
+            let a1 = _mm256_loadu_si256(from.add(off + 32).cast());
+            let b0 = _mm256_loadu_si256(from.add(off + 64).cast());
+            let b1 = _mm256_loadu_si256(from.add(off + 96).cast());
+            let c0 = _mm256_loadu_si256(from.add(off + 128).cast());
+            let c1 = _mm256_loadu_si256(from.add(off + 160).cast());
+            let d0 = _mm256_loadu_si256(from.add(off + 192).cast());
+            let d1 = _mm256_loadu_si256(from.add(off + 224).cast());
+            _mm256_stream_si256(to.add(off).cast(), a0);
+            _mm256_stream_si256(to.add(off + 32).cast(), a1);
+            _mm256_stream_si256(to.add(off + 64).cast(), b0);
+            _mm256_stream_si256(to.add(off + 96).cast(), b1);
+            _mm256_stream_si256(to.add(off + 128).cast(), c0);
+            _mm256_stream_si256(to.add(off + 160).cast(), c1);
+            _mm256_stream_si256(to.add(off + 192).cast(), d0);
+            _mm256_stream_si256(to.add(off + 224).cast(), d1);
+        }
+        off += 256;
+    }
+    while off < bytes {
+        // SAFETY: `to + off` is 64-byte aligned; `off + 64 <= bytes`.
+        unsafe {
+            let a = _mm256_loadu_si256(from.add(off).cast());
+            let b = _mm256_loadu_si256(from.add(off + 32).cast());
             _mm256_stream_si256(to.add(off).cast(), a);
             _mm256_stream_si256(to.add(off + 32).cast(), b);
         }
         off += CACHE_LINE;
+    }
+}
+
+/// In-place brand-new `[0, 120 MiB)` placeholder VA alias backed by
+/// `ID3D12Device13::OpenExistingHeapFromAddress1` (whole-alloc fallback
+/// `ID3D12Device3::OpenExistingHeapFromAddress`), immediately `Evict()`-ed on
+/// creation and made resident on first GPU demand via [`Self::ensure_resident`].
+///
+/// **Safety invariants:**
+/// - NEVER uses `OpenExistingHeapFromFileMapping` (leaks Windows commit).
+/// - NEVER opens already-populated RAGE pages (enforced by one-shot
+///   [`claim_brand_new_rebar_placeholder`] + `query_open_existing_heap_ready`).
+/// - NEVER maps `[120, 220 MiB)` CPU-read RAM (`size <= REBAR_SPLIT_BYTES`).
+/// - NEVER passes `heap` to `UpdateTileMappings` (which removes the device).
+/// - `buffer` is declared strictly before `heap` so Rust drops the placed
+///   resource before releasing the underlying heap.
+struct BrandNewRebarAlias {
+    buffer: ID3D12Resource,
+    heap: ID3D12Heap,
+    gpu_va: u64,
+    resident: AtomicBool,
+}
+
+impl BrandNewRebarAlias {
+    fn try_open_evicted(device: &ID3D12Device, base: usize, size: usize) -> Option<Self> {
+        if !validate_brand_new_rebar_placeholder_args(base, size) {
+            return None;
+        }
+        if !claim_brand_new_rebar_placeholder(base, size) {
+            return None;
+        }
+        if !crate::regions::query_open_existing_heap_ready(base, size) {
+            tracing::warn!(
+                base = format_args!("{base:#x}"),
+                size = format_args!("{size:#x}"),
+                "heapfeed contiguous: brand-new ReBAR placeholder failed VirtualQuery readiness; falling back to discrete GPU_UPLOAD"
+            );
+            return None;
+        }
+        let device3: ID3D12Device3 = device.cast().ok()?;
+        let heap: ID3D12Heap = if let Ok(device13) = device.cast::<ID3D12Device13>() {
+            // SAFETY: `base..base+size` is a verified one-shot brand-new zero-writer
+            // 64 KiB-aligned `MEM_PRIVATE` RW placeholder replacement (<= 120 MiB);
+            // NEVER uses `OpenExistingHeapFromFileMapping`.
+            match unsafe { device13.OpenExistingHeapFromAddress1(base as *const core::ffi::c_void, size) } {
+                Ok(h) => h,
+                Err(_) => unsafe { device3.OpenExistingHeapFromAddress(base as *const core::ffi::c_void) }.ok()?,
+            }
+        } else {
+            // SAFETY: same verified brand-new zero-writer placeholder span.
+            unsafe { device3.OpenExistingHeapFromAddress(base as *const core::ffi::c_void) }.ok()?
+        };
+        // Mandatory immediate `Evict()` right after opening brand-new zero-writer
+        // pages: stays unpinned until `ensure_resident()` on first GPU demand.
+        if let Ok(pageable) = heap.cast::<ID3D12Pageable>() {
+            // SAFETY: freshly opened brand-new heap with zero bound resources yet.
+            if unsafe { device.Evict(&[Some(pageable)]) }.is_ok() {
+                CONTIG_REBAR_ALIAS_EVICTED.fetch_add(1, Relaxed);
+            }
+        }
+        // SAFETY: live opened `ID3D12Heap`.
+        let heap_size = unsafe { heap.GetDesc() }.SizeInBytes;
+        if heap_size < size as u64 {
+            tracing::warn!(
+                base = format_args!("{base:#x}"),
+                size = format_args!("{size:#x}"),
+                heap_size = format_args!("{heap_size:#x}"),
+                "heapfeed contiguous: opened ReBAR placeholder heap smaller than requested span; falling back"
+            );
+            return None;
+        }
+        let flags = D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        let mut buffer: Option<ID3D12Resource> = None;
+        let created = if let Ok(device10) = device.cast::<ID3D12Device10>() {
+            let desc1 = D3D12_RESOURCE_DESC1 {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: size as u64,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                Flags: flags,
+                ..Default::default()
+            };
+            // SAFETY: placed resource inside verified opened heap of >= `size` bytes.
+            unsafe {
+                device10.CreatePlacedResource2(
+                    &heap,
+                    0,
+                    &desc1,
+                    D3D12_BARRIER_LAYOUT_UNDEFINED,
+                    None,
+                    None,
+                    &mut buffer,
+                )
+            }
+            .or_else(|_| unsafe {
+                device.CreatePlacedResource(
+                    &heap,
+                    0,
+                    &buffer_desc(size as u64, flags),
+                    D3D12_RESOURCE_STATE_COMMON,
+                    None,
+                    &mut buffer,
+                )
+            })
+        } else {
+            // SAFETY: placed resource inside verified opened heap of >= `size` bytes.
+            unsafe {
+                device.CreatePlacedResource(
+                    &heap,
+                    0,
+                    &buffer_desc(size as u64, flags),
+                    D3D12_RESOURCE_STATE_COMMON,
+                    None,
+                    &mut buffer,
+                )
+            }
+        };
+        if let Err(err) = created {
+            tracing::warn!(
+                %err,
+                base = format_args!("{base:#x}"),
+                size = format_args!("{size:#x}"),
+                "heapfeed contiguous: CreatePlacedResource over brand-new ReBAR alias failed; falling back"
+            );
+            return None;
+        }
+        let buffer = buffer?;
+        // SAFETY: live placed resource.
+        let gpu_va = unsafe { buffer.GetGPUVirtualAddress() };
+        Some(Self {
+            buffer,
+            heap,
+            gpu_va,
+            resident: AtomicBool::new(false),
+        })
+    }
+
+    /// Makes the evicted brand-new placeholder heap resident on first GPU demand.
+    #[inline]
+    fn ensure_resident(&self, device: &ID3D12Device) -> bool {
+        if self.resident.load(Acquire) {
+            return true;
+        }
+        let Ok(pageable) = self.heap.cast::<ID3D12Pageable>() else {
+            return false;
+        };
+        // SAFETY: live opened heap owned by `self`.
+        if unsafe { device.MakeResident(&[Some(pageable)]) }.is_ok() {
+            if !self.resident.swap(true, AcqRel) {
+                CONTIG_REBAR_ALIAS_RESIDENT.fetch_add(1, Relaxed);
+            }
+            true
+        } else {
+            false
+        }
     }
 }
 
@@ -1533,9 +2143,15 @@ unsafe fn stream_lines_avx(from: *const u8, to: *mut u8, bytes: usize) {
 /// compatibility, zero edits to `host.rs`).
 pub(crate) struct ContiguousWindow {
     device: ID3D12Device,
-    /// Single 4 GiB reserved buffer so RAGE's `ByteAddressBuffer` SRV sees zero holes.
+    /// Single 4 GiB reserved buffer (or placed resource over [`BrandNewRebarAlias`]
+    /// when `cached_bytes == 0` and brand-new placeholder aliasing succeeded) so
+    /// RAGE's `ByteAddressBuffer` SRV sees zero holes.
+    /// Declared strictly before `rebar_alias` so all COM refs to the placed
+    /// resource drop before the opened heap.
     pub(crate) reserved: ID3D12Resource,
     pub(crate) gpu_va: u64,
+    /// Optional in-place brand-new `[0, 120 MiB)` placeholder VA alias.
+    rebar_alias: Option<BrandNewRebarAlias>,
     /// Backing `GPU_UPLOAD` ReBAR heaps covering `[0, rebar_bytes)`.
     rebar_heaps: Vec<ID3D12Heap>,
     /// Placed resource over `rebar_heaps` providing persistent WC CPU write pointer
@@ -1654,6 +2270,73 @@ impl ContiguousWindow {
         }
         let device = host.device.clone();
         let (rebar_bytes, cached_bytes) = split_lengths(len);
+
+        // Dedicated DIRECT queue for universal `UpdateTileMappings` + `DEFAULT` tile copies.
+        let qdesc = D3D12_COMMAND_QUEUE_DESC {
+            Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+            Priority: D3D12_COMMAND_QUEUE_PRIORITY_NORMAL.0,
+            Flags: D3D12_COMMAND_QUEUE_FLAG_NONE,
+            NodeMask: 0,
+        };
+        // SAFETY: plain queue & fence creation.
+        let mapper_queue: ID3D12CommandQueue = unsafe { device.CreateCommandQueue(&qdesc) }.ok()?;
+        let mapper_fence: ID3D12Fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.ok()?;
+        let mapper_event = unsafe { windows::Win32::System::Threading::CreateEventW(None, false, false, None) }.ok()?;
+
+        // True in-place `[0, <= 120 MiB)` brand-new placeholder VA aliasing via
+        // `OpenExistingHeapFromAddress*` + immediate `Evict()` / demand `MakeResident()`.
+        // Strictly restricted to `cached_bytes == 0` (D3D12 forbids `UpdateTileMappings`
+        // on opened heaps, and upper `[120, 220 MiB)` RAM must never be aliased into WC)
+        // and one-shot registered zero-writer brand-new placeholder allocations.
+        if cached_bytes == 0
+            && rebar_bytes != 0
+            && let Some(alias) = BrandNewRebarAlias::try_open_evicted(&device, start as usize, rebar_bytes as usize)
+        {
+            let reserved = alias.buffer.clone();
+            let gpu_va = alias.gpu_va;
+            // SAFETY: live placed resource.
+            let _ = unsafe {
+                reserved.SetName(&HSTRING::from(format!(
+                    "contiguous gfx heap brand-new alias ({start:#x}+{rebar_bytes:#x})"
+                )))
+            };
+            let tiles = rebar_bytes / GRANULE;
+            CONTIGUOUS_REBAR_TILES.fetch_add(tiles, Relaxed);
+            tracing::info!(
+                start = format_args!("{start:#x}"),
+                len_mib = len >> 20,
+                rebar_mib = rebar_bytes >> 20,
+                rebar_aliased = true,
+                gpu_va = format_args!("{gpu_va:#x}"),
+                "heapfeed contiguous: aliased brand-new [0, 120 MiB) placeholder in-place via OpenExistingHeapFromAddress* (evicted until MakeResident)"
+            );
+            return Some(Self {
+                device,
+                reserved,
+                gpu_va,
+                rebar_alias: Some(alias),
+                rebar_heaps: Vec::new(),
+                _rebar_placed: Vec::new(),
+                rebar_cpu_ptr: start as *mut u8,
+                rebar_bytes,
+                rebar_aliased: AtomicBool::new(true),
+                default_heaps: Vec::new(),
+                _cached_placed: Vec::new(),
+                cached_cpu_ptr: std::ptr::null_mut(),
+                cached_bytes: 0,
+                mapper_queue,
+                mapper_fence,
+                mapper_event,
+                fence_next: AtomicU64::new(0),
+                copy_state: Mutex::new(None),
+                tracker: Mutex::new(GranuleTracker::new()),
+                cached: None,
+                title_start: start,
+                title_len: len,
+                retired_heaps: Mutex::new(VecDeque::new()),
+            });
+        }
+
         // Reserve a single 4 GiB virtual window (2 * STEP) with UAV access.
         let mut reserved: Option<ID3D12Resource> = None;
         // SAFETY: plain `CreateReservedResource` buffer creation.
@@ -1677,18 +2360,6 @@ impl ContiguousWindow {
         };
         // SAFETY: live resource.
         let gpu_va = unsafe { reserved.GetGPUVirtualAddress() };
-
-        // Dedicated DIRECT queue for universal `UpdateTileMappings` + `DEFAULT` tile copies.
-        let qdesc = D3D12_COMMAND_QUEUE_DESC {
-            Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
-            Priority: D3D12_COMMAND_QUEUE_PRIORITY_NORMAL.0,
-            Flags: D3D12_COMMAND_QUEUE_FLAG_NONE,
-            NodeMask: 0,
-        };
-        // SAFETY: plain queue & fence creation.
-        let mapper_queue: ID3D12CommandQueue = unsafe { device.CreateCommandQueue(&qdesc) }.ok()?;
-        let mapper_fence: ID3D12Fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.ok()?;
-        let mapper_event = unsafe { windows::Win32::System::Threading::CreateEventW(None, false, false, None) }.ok()?;
 
         // Allocate `GPU_UPLOAD` ReBAR backing for `[0, rebar_bytes)` as one contiguous heap
         // (so `rebar_cpu_ptr` is one flat WC mapping for the zero-copy hot fast path) and
@@ -1909,6 +2580,7 @@ impl ContiguousWindow {
             device,
             reserved,
             gpu_va,
+            rebar_alias: None,
             rebar_heaps,
             _rebar_placed: rebar_placed,
             rebar_cpu_ptr,
@@ -1976,12 +2648,7 @@ impl ContiguousWindow {
         let did_nt = unsafe {
             stream_copy_wc_unfenced(addr as *const u8, self.rebar_cpu_ptr.add(off), bytes)
         };
-        if did_nt {
-            record_wc_sfence_elided();
-        } else {
-            mark_wc_dirty();
-        }
-        record_rebar_direct_bytes_tls(bytes as u64);
+        record_rebar_direct_op_tls(bytes as u64, did_nt);
         bytes
     }
 
@@ -2113,19 +2780,16 @@ impl ContiguousWindow {
     }
 
     /// Copies a `clwb` / announcement / `draw92` write inside the cached split into
-    /// VRAM tiles (lock-free zero-fence `stream_copy_wc` when `cached_cpu_ptr` is
-    /// mapped on `GPU_UPLOAD`, else `copy_cached_span` staging fallback).
+    /// VRAM tiles (lock-free zero-fence `stream_copy_wc_unfenced` when `cached_cpu_ptr`
+    /// is mapped on `GPU_UPLOAD`, else `copy_cached_span` staging fallback).
     pub(crate) fn clwb_copy(&self, addr: usize, bytes: usize) -> bool {
-        if !self.in_cached_split(addr, bytes) {
-            return false;
-        }
         let Some(cached) = &self.cached else {
             return false;
         };
         if !self.cached_cpu_ptr.is_null() {
             let dst_base = self.cached_cpu_ptr;
             let src_base = cached.own_start;
-            cached.written_back_with(addr, bytes, |off, n| {
+            cached.written_back_with_nt(addr, bytes, |off, n| {
                 // SAFETY: `off..off+n` is verified inside `cached.len == cached_bytes`;
                 // `src_base` and `dst_base` are both 64 KiB aligned and non-overlapping.
                 // Coalesces WC/NT stores until one single trailing `_mm_sfence()` at
@@ -2133,11 +2797,8 @@ impl ContiguousWindow {
                 let did_nt = unsafe {
                     stream_copy_wc_unfenced((src_base + off) as *const u8, dst_base.add(off), n)
                 };
-                if did_nt {
-                    record_wc_sfence_elided();
-                } else {
-                    mark_wc_dirty();
-                }
+                mark_wc_dirty();
+                did_nt
             })
         } else {
             cached.written_back_with(addr, bytes, |off, n| self.copy_cached_span(off, n))
@@ -2145,23 +2806,20 @@ impl ContiguousWindow {
     }
 
     /// Copies a bulk FH1–FH3 or lasting-data region directly into WC VRAM tiles
-    /// (zero fences when `cached_cpu_ptr` is mapped) or coalesced batched transfers
-    /// (`DEFAULT` fallback), with `_mm_mfence` dirty-granule re-copy so concurrent
-    /// `clwb` writes always win.
+    /// (coalesced 256B-unrolled AVX streaming when `cached_cpu_ptr` is mapped)
+    /// or coalesced batched transfers (`DEFAULT` fallback), with ONE trailing
+    /// `_mm_mfence` per pass and zero false retries from unrelated `clwb` writers.
     pub(crate) fn whole_copy(&self, addr: usize, bytes: usize) -> usize {
-        if !self.in_cached_split(addr, bytes) {
-            return 0;
-        }
         let Some(cached) = &self.cached else {
             return 0;
         };
         if !self.cached_cpu_ptr.is_null() {
             let dst_base = self.cached_cpu_ptr;
             let src_base = cached.own_start;
-            cached.whole_direct_with(addr, bytes, |off, n| {
+            cached.whole_direct_coalesced_with(addr, bytes, |off, n| {
                 // SAFETY: `off..off+n` is inside `cached.len == cached_bytes`;
-                // `whole_direct_with` executes `_mm_mfence()` right after each granule,
-                // so `stream_copy_wc_unfenced` skips the redundant per-granule `_mm_sfence()`.
+                // `whole_direct_coalesced_with` executes one trailing `_mm_mfence()`
+                // per pass, so `stream_copy_wc_unfenced` skips per-span `_mm_sfence()`.
                 unsafe {
                     let _ = stream_copy_wc_unfenced((src_base + off) as *const u8, dst_base.add(off), n);
                 }
@@ -2171,9 +2829,38 @@ impl ContiguousWindow {
         }
     }
 
+    /// Dirty-range-only FH1–FH3 copy for `Turns::drain_specific`: skips any
+    /// already-synced prefix on the same active FH base (`fh_dirty_tail`) and
+    /// streams only `[dirty_at, dirty_at + dirty_bytes)` via coalesced AVX NT
+    /// stores (`0` false retries).
+    pub(crate) fn whole_fh_copy(&self, slot: usize, addr: usize, bytes: usize) -> usize {
+        let Some(cached) = &self.cached else {
+            return 0;
+        };
+        let (dirty_at, dirty_bytes, skipped_prefix) = cached.fh_dirty_tail(slot, addr, bytes);
+        if skipped_prefix != 0 {
+            CONTIG_FH_PREFIX_SKIPPED_BYTES.fetch_add(skipped_prefix as u64, Relaxed);
+        }
+        if dirty_bytes == 0 {
+            return 0;
+        }
+        let copied = self.whole_copy(dirty_at, dirty_bytes);
+        if copied != 0 {
+            cached.mark_fh_synced(slot, addr, bytes);
+        }
+        copied
+    }
+
+    /// Resets per-FH dirty high-water marks after `+0x267_84B0` (`frameheap_flip`).
+    pub(crate) fn reset_fh_synced_for_bases(&self, bases: &[usize; 3]) {
+        if let Some(cached) = &self.cached {
+            cached.reset_fh_synced_for_bases(bases);
+        }
+    }
+
     /// Syncs `LASTING` (`gpupool`) incrementally by default (initial full seed
-    /// on first sight or span change, then dirty-granule-only re-copies), or
-    /// falls back to legacy full `whole_copy` when
+    /// on first sight or span change, then dirty-granule-only coalesced re-copies),
+    /// or falls back to legacy full `whole_copy` when
     /// `LARP_CONTIGUOUS_LASTING_INCREMENTAL=0`.
     pub(crate) fn whole_lasting_copy(&self, addr: usize, bytes: usize) -> LastingCopyStats {
         if !self.in_cached_split(addr, bytes) {
@@ -2192,12 +2879,13 @@ impl ContiguousWindow {
         if !self.cached_cpu_ptr.is_null() {
             let dst_base = self.cached_cpu_ptr;
             let src_base = cached.own_start;
-            cached.whole_lasting_incremental_direct_with(addr, bytes, |off, n| {
-                // SAFETY: `off..off+n` is inside `cached.len == cached_bytes`;
-                // `_mm_mfence()` runs immediately after each granule inside
-                // `whole_lasting_incremental_direct_with`.
-                unsafe {
-                    let _ = stream_copy_wc_unfenced((src_base + off) as *const u8, dst_base.add(off), n);
+            cached.whole_lasting_incremental_batched_with(addr, bytes, |runs| {
+                for &(off, n) in runs {
+                    // SAFETY: `off..off+n` is inside `cached.len == cached_bytes`;
+                    // one trailing `_mm_mfence()` runs after the coalesced batch.
+                    unsafe {
+                        let _ = stream_copy_wc_unfenced((src_base + off) as *const u8, dst_base.add(off), n);
+                    }
                 }
             })
         } else {
@@ -2261,6 +2949,9 @@ impl ContiguousWindow {
     }
 
     pub(crate) fn shadow_view(&self) -> (ID3D12Resource, *mut u8, u64) {
+        if let Some(alias) = &self.rebar_alias {
+            let _ = alias.ensure_resident(&self.device);
+        }
         (self.reserved.clone(), self.rebar_cpu_ptr, self.gpu_va)
     }
 }
@@ -2395,9 +3086,10 @@ mod tests {
         assert!(CONTIG_LASTING_CLEAN_FAST_SKIPS.load(Relaxed) > fast_before);
         assert!(CONTIG_IPI_AVOIDED.load(Relaxed) > ipi_before);
 
-        // 3. A clwb touching only granule 2 marks ONLY granule 2 dirty and bumps pieces[2].
+        // 3. A clwb touching only granule 2 marks ONLY granule 2 dirty;
+        //    outside an active `whole_*` pass, `pieces[]` stays untouched (`0`).
         assert!(split.written_back_with(base + 2 * G + 64, 92, |_, _| {}));
-        assert_eq!(split.pieces[2].0.load(Relaxed), 1);
+        assert_eq!(split.pieces[2].0.load(Relaxed), 0);
         let s3 = split.whole_lasting_incremental_direct_with(lasting_addr, lasting_len, |off, n| {
             copied_spans.push((off, n));
         });
@@ -2470,10 +3162,11 @@ mod tests {
         let base = own.as_ptr() as usize;
         let split = CachedSplit::new(base, LEN);
 
-        // `121-cointosser` ordering: `written_back_with` always bumps `pieces[]`
-        // so `whole_direct_with` never issues OS-wide `FlushProcessWriteBuffers()`.
+        // Outside active `whole_*`, `written_back_with` skips `pieces[]` writes
+        // to avoid 110 KiB L1/L2 cache thrashing; inside active `whole_*`,
+        // Dekker `whole_active > 0` bumps `pieces[]` atomically before & after `copy`.
         assert!(split.written_back_with(base + 16, 92, |_, _| {}));
-        assert_eq!(split.pieces[0].0.load(Relaxed), 1);
+        assert_eq!(split.pieces[0].0.load(Relaxed), 0);
 
         let ipi_before = CONTIG_IPI_AVOIDED.load(Relaxed);
         let calls = std::cell::Cell::new(0usize);
@@ -2490,7 +3183,7 @@ mod tests {
             }
         });
         assert!(CONTIG_IPI_AVOIDED.load(Relaxed) > ipi_before);
-        assert_eq!(split.pieces[1].0.load(Relaxed), 1);
+        assert!(split.pieces[1].0.load(Relaxed) >= 2);
         assert_eq!(split.retries(), 1);
         assert_eq!(copied, LEN + GRANULE as usize);
         assert_eq!(card[GRANULE as usize + 8], 0x33, "retry overwrote stale granule 1 bytes");
@@ -2698,14 +3391,16 @@ mod tests {
         }
         let sizes = [1usize, 7, 63, 64, 92, 128, 512, 4096, 65536];
         let modes = [
-            (0usize, 0usize, true),
-            (13usize, 13usize, true),
-            (13usize, 29usize, false),
+            (0usize, 0usize),
+            (13usize, 13usize),
+            (13usize, 29usize),
         ];
-        for (src_off, dst_off, same_mod) in modes {
+        for (src_off, dst_off) in modes {
             for size in sizes {
                 dst.0.fill(0xA5);
-                let expect_nt = same_mod && size >= WC_NT_MIN_BYTES;
+                // `stream_lines_avx` aligns on `to` and uses `_mm256_loadu_si256`,
+                // so every `>= WC_NT_MIN_BYTES` span uses NT stores on x86-64.
+                let expect_nt = cfg!(target_arch = "x86_64") && size >= WC_NT_MIN_BYTES;
                 // SAFETY: non-overlapping heap buffers within bounds.
                 let did_nt = unsafe {
                     stream_copy_wc_unfenced(
@@ -2741,5 +3436,105 @@ mod tests {
                 assert!(dst.0[dst_off + size..].iter().all(|&b| b == 0x5A));
             }
         }
+    }
+
+    #[test]
+    fn unrelated_concurrent_clwb_causes_zero_whole_retries_and_zero_extra_bytes() {
+        use std::sync::Arc;
+        const G: usize = GRANULE as usize;
+        const LEN: usize = 4 * G;
+        let own = vec![0x7Au8; LEN];
+        let mut card = vec![0u8; LEN];
+        let base = own.as_ptr() as usize;
+        let split = Arc::new(CachedSplit::new(base, LEN));
+
+        // 1. Synchronous unrelated granule clwb during `whole_direct_coalesced_with`
+        //    must break immediately with 0 retries and 0 extra bytes copied.
+        let mut runs_seen = Vec::new();
+        let copied = split.whole_direct_coalesced_with(base, 2 * G, |off, n| {
+            runs_seen.push((off, n));
+            // Touch unrelated granule 3 outside `[0, 2*G)` while bulk copy runs.
+            assert!(split.written_back_with(base + 3 * G + 32, 92, |_, _| {}));
+            let src = unsafe { std::slice::from_raw_parts((base + off) as *const u8, n) };
+            let dst = unsafe { std::slice::from_raw_parts_mut(card.as_mut_ptr().add(off), n) };
+            dst.copy_from_slice(src);
+        });
+        assert_eq!(runs_seen, vec![(0, 2 * G)], "contiguous granules must coalesce into one run");
+        assert_eq!(copied, 2 * G, "unrelated granule write must NOT re-copy FH span");
+        assert_eq!(split.retries(), 0, "unrelated granule write must cause ZERO whole_retries");
+        assert!(card[..2 * G].iter().all(|&b| b == 0x7A));
+
+        // 2. Multi-threaded storm of `clwb` writes on unrelated granule 3 while
+        //    repeatedly bulk-copying granules `0..2`: still ZERO retries!
+        let done = Arc::new(AtomicBool::new(false));
+        let split_w = split.clone();
+        let done_w = done.clone();
+        let writer = std::thread::spawn(move || {
+            while !done_w.load(Acquire) {
+                let _ = split_w.written_back_with(base + 3 * G + 64, 128, |_, _| {});
+            }
+        });
+        let mut total = 0usize;
+        for _ in 0..64 {
+            total += split.whole_direct_coalesced_with(base, 2 * G, |_off, _n| {
+                std::hint::spin_loop();
+            });
+        }
+        done.store(true, Release);
+        writer.join().unwrap();
+        assert_eq!(total, 64 * 2 * G, "zero extra bytes under concurrent unrelated clwb storm");
+        assert_eq!(split.retries(), 0, "zero retries under concurrent unrelated clwb storm");
+    }
+
+    #[test]
+    fn fh_dirty_tail_skips_synced_prefix_and_resets_on_flip() {
+        const G: usize = GRANULE as usize;
+        let split = CachedSplit::new(0x4000_0000, 16 * G);
+        let fh1_a = 0x4000_0000usize;
+        let fh1_b = 0x4004_0000usize;
+
+        // First turn on FH1 buffer A copies full [0, 128 KiB).
+        assert_eq!(split.fh_dirty_tail(0, fh1_a, 2 * G), (fh1_a, 2 * G, 0));
+        split.mark_fh_synced(0, fh1_a, 2 * G);
+
+        // Second turn on same FH1 buffer A copies ONLY dirty tail [128 KiB, 192 KiB).
+        assert_eq!(split.fh_dirty_tail(0, fh1_a, 3 * G), (fh1_a + 2 * G, G, 2 * G));
+        split.mark_fh_synced(0, fh1_a, 3 * G);
+
+        // Exact repeat with zero new FH bytes skips completely.
+        assert_eq!(split.fh_dirty_tail(0, fh1_a, 3 * G), (fh1_a + 3 * G, 0, 3 * G));
+
+        // Flip rotating FH1 from A -> B resets high-water cleanly.
+        split.reset_fh_synced_for_bases(&[fh1_b, 0, 0]);
+        assert_eq!(split.fh_dirty_tail(0, fh1_b, G), (fh1_b, G, 0));
+        split.mark_fh_synced(0, fh1_b, G);
+
+        // Flip reusing the SAME base B resets synced_end to 0 so new frame copies from 0.
+        split.reset_fh_synced_for_bases(&[fh1_b, 0, 0]);
+        assert_eq!(split.fh_dirty_tail(0, fh1_b, 2 * G), (fh1_b, 2 * G, 0));
+    }
+
+    #[test]
+    fn brand_new_rebar_placeholder_registry_enforces_120_mib_one_shot_and_invalidation() {
+        let base_a = 0x0001_2000_0000usize;
+        let base_b = 0x0001_3000_0000usize;
+        let g = GRANULE as usize;
+
+        // Rejects zero, unaligned, and > 120 MiB spans (upper [120, 220 MiB) protection).
+        assert!(!register_brand_new_rebar_placeholder(0, g));
+        assert!(!register_brand_new_rebar_placeholder(base_a, 0));
+        assert!(!register_brand_new_rebar_placeholder(base_a + 4096, g));
+        assert!(!register_brand_new_rebar_placeholder(base_a, g + 4096));
+        assert!(!register_brand_new_rebar_placeholder(base_a, REBAR_SPLIT_BYTES as usize + g));
+
+        // Valid registration is strictly one-shot claimable.
+        assert!(register_brand_new_rebar_placeholder(base_a, 2 * g));
+        assert!(claim_brand_new_rebar_placeholder(base_a, 2 * g));
+        assert!(!claim_brand_new_rebar_placeholder(base_a, 2 * g));
+
+        // Overlapping invalidation (e.g., XMemMapPhysicalPages / VirtualFree) blocks claim.
+        assert!(register_brand_new_rebar_placeholder(base_b, 4 * g));
+        invalidate_brand_new_rebar_placeholder(base_b + g, 4096);
+        assert!(!claim_brand_new_rebar_placeholder(base_b, 4 * g));
     }
 }

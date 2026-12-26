@@ -158,6 +158,7 @@ impl RebarPlaceholder {
 impl Drop for RebarPlaceholder {
     fn drop(&mut self) {
         if self.base != 0 {
+            larp_gpu::heapfeed::invalidate_brand_new_rebar_placeholder(self.base, self.size);
             // SAFETY: `self.base` is an owned reservation returned by `VirtualAlloc2`.
             unsafe {
                 let _ = VirtualFree(self.base as *mut c_void, 0, MEM_RELEASE);
@@ -167,15 +168,19 @@ impl Drop for RebarPlaceholder {
 }
 
 /// Reserves a brand-new 64 KiB-aligned `MEM_RESERVE | MEM_RESERVE_PLACEHOLDER`
-/// VA window bounded to `<= 120 MiB` (`REBAR_ALIAS_MAX_BYTES`) so callers can
-/// pair it with `OpenExistingHeapFromAddress` + immediate `Evict`/`MakeResident`.
-/// Never uses `CreateFileMappingW` / `OpenExistingHeapFromFileMapping`.
+/// VA window bounded to `<= 120 MiB` (`REBAR_ALIAS_MAX_BYTES`), replaces it
+/// in-place with fresh zero-writer `MEM_PRIVATE` `PAGE_READWRITE` pages via
+/// `VirtualAlloc2(MEM_RESERVE | MEM_COMMIT | MEM_REPLACE_PLACEHOLDER)`, and
+/// registers the span in `larp_gpu::heapfeed` for one-shot
+/// `OpenExistingHeapFromAddress*` + immediate `Evict`/`MakeResident`.
+/// Never uses `CreateFileMappingW` / `OpenExistingHeapFromFileMapping` and
+/// never touches already-populated RAGE pages or `[120, 220 MiB)` RAM.
 pub fn reserve_brand_new_rebar_placeholder(size: usize) -> Option<RebarPlaceholder> {
     if !validate_rebar_placeholder_size(size) {
         return None;
     }
     // SAFETY: reserves fresh uncommitted placeholder VA in the current process.
-    let ptr = unsafe {
+    let placeholder = unsafe {
         VirtualAlloc2(
             GetCurrentProcess(),
             std::ptr::null(),
@@ -186,13 +191,32 @@ pub fn reserve_brand_new_rebar_placeholder(size: usize) -> Option<RebarPlacehold
             0,
         )
     };
-    if ptr.is_null() {
+    if placeholder.is_null() {
         return None;
     }
-    Some(RebarPlaceholder {
-        base: ptr as usize,
-        size,
-    })
+    // SAFETY: replaces the exact fresh placeholder we just reserved with brand-new
+    // zero-initialized `MEM_PRIVATE` pages (never `CreateFileMappingW`).
+    let committed = unsafe {
+        VirtualAlloc2(
+            GetCurrentProcess(),
+            placeholder,
+            size,
+            MEM_RESERVE | MEM_COMMIT | MEM_REPLACE_PLACEHOLDER,
+            PAGE_READWRITE,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if committed.is_null() {
+        // SAFETY: release failed placeholder reservation cleanly.
+        unsafe {
+            let _ = VirtualFree(placeholder, 0, MEM_RELEASE);
+        }
+        return None;
+    }
+    let base = committed as usize;
+    let _ = larp_gpu::heapfeed::register_brand_new_rebar_placeholder(base, size);
+    Some(RebarPlaceholder { base, size })
 }
 
 /// Standard memory the title has handed to the system.
@@ -1393,6 +1417,7 @@ pub(crate) fn on_title_virtual_free(
             va.placeholders.forget(base, rlen);
             forget_allocations(&mut va.private_commits, base, base.saturating_add(rlen));
             drop(va);
+            larp_gpu::heapfeed::invalidate_brand_new_rebar_placeholder(base, rlen);
             pages_table().forget_reservation_only(base, rlen);
             larp_gpu::regions::unreserved(base, rlen);
         }
@@ -3235,6 +3260,12 @@ pub extern "system" fn XMemMapPhysicalPages(
     else {
         return std::ptr::null_mut();
     };
+    // Any page mapped/unmapped into a reservation is no longer an untouched
+    // brand-new placeholder: invalidate immediately so `OpenExistingHeapFromAddress*`
+    // can never run on already-populated RAGE pages.
+    if total_len != 0 {
+        larp_gpu::heapfeed::invalidate_brand_new_rebar_placeholder(base, total_len);
+    }
     #[cfg(feature = "diagnostics")]
     count_change(n, !pages.is_null());
     // Acquire leaf lock `PAGES` briefly (< 1 us) to look up the reservation's
@@ -4203,6 +4234,7 @@ fn commit_placeholders_with(
         return invalid();
     }
     let aligned = base.is_multiple_of(PAGE) && len.is_multiple_of(PAGE) && end - start <= size;
+    larp_gpu::heapfeed::invalidate_brand_new_rebar_placeholder(base, len);
     let reports_placeholders = REPORTS_PLACEHOLDERS.load(Ordering::Acquire);
     let mut va = lock_va(&res_va);
     if va.awe_window {
@@ -6508,5 +6540,23 @@ mod working_set_tests {
         assert!(validate_rebar_placeholder_size(REBAR_ALIAS_MAX_BYTES));
         assert!(!validate_rebar_placeholder_size(REBAR_ALIAS_MAX_BYTES + (64 << 10)));
         assert!(!validate_rebar_placeholder_size(220 << 20));
+
+        // Real brand-new placeholder replacement allocates zeroed writable 64 KiB
+        // private pages (never file-mapping) and rejects sizes > 120 MiB.
+        assert!(reserve_brand_new_rebar_placeholder(0).is_none());
+        assert!(reserve_brand_new_rebar_placeholder(REBAR_ALIAS_MAX_BYTES + (64 << 10)).is_none());
+        let ph = reserve_brand_new_rebar_placeholder(128 << 10)
+            .expect("128 KiB brand-new placeholder commit should succeed");
+        assert_eq!(ph.base() & 0xFFFF, 0);
+        assert_eq!(ph.size(), 128 << 10);
+        assert!(query_open_existing_heap_ready(ph.base(), ph.size()));
+        // SAFETY: freshly committed private RW memory owned by `ph`.
+        unsafe {
+            let p = ph.base() as *mut u64;
+            assert_eq!(p.read(), 0);
+            p.write(0x1234_5678_9ABC_DEF0);
+            assert_eq!(p.read(), 0x1234_5678_9ABC_DEF0);
+        }
+        drop(ph);
     }
 }
