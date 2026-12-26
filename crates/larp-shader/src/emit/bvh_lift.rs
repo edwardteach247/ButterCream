@@ -457,25 +457,103 @@ pub(crate) fn discover_lifted_sites(
     let mut found: Vec<CandidateLift> = Vec::new();
     let mut seen_tests: HashSet<(usize, usize)> = HashSet::new();
 
+    let mut all_regions: Vec<((usize, usize), Region)> = Vec::new();
+    let mut reg_seen: HashSet<(usize, usize)> = HashSet::new();
     for &tb in &cfg.rpo {
         for (ti, inst) in p.blocks[tb].insts.iter().enumerate() {
-            if !is_bvh_test(inst) || seen_tests.contains(&(tb, ti)) {
+            if !is_bvh_test(inst) || reg_seen.contains(&(tb, ti)) {
                 continue;
             }
-            let Some((cand, covered)) = lift_one_test(p, res, &cfg, &defs, (tb, ti)) else {
+            let Some(region) = discover_region(p, &cfg, (tb, ti)) else {
                 STAT_REJECTED.fetch_add(1, Ordering::Relaxed);
+                STAT_REJECT_REGION.fetch_add(1, Ordering::Relaxed);
                 continue;
             };
-            // Avoid emitting overlapping candidate walks.
-            if found
+            if all_regions
                 .iter()
-                .any(|c| c.walk.iter().zip(&cand.walk).any(|(a, b)| *a && *b))
+                .any(|(_, prev)| prev.w.iter().zip(&region.w).any(|(a, b)| *a && *b))
             {
-                STAT_REJECTED.fetch_add(1, Ordering::Relaxed);
                 continue;
             }
-            seen_tests.extend(covered);
-            found.push(cand);
+            reg_seen.insert(region.test);
+            if let Some(b) = region.bottom {
+                reg_seen.insert(b);
+            }
+            all_regions.push(((tb, ti), region));
+        }
+    }
+
+    for (rk, &(test_pos, _)) in all_regions.iter().enumerate() {
+        if seen_tests.contains(&test_pos) {
+            continue;
+        }
+        let mut other_walks = vec![false; p.blocks.len()];
+        for (rj, (_, other)) in all_regions.iter().enumerate() {
+            if rj != rk {
+                for (b, &w) in other.w.iter().enumerate() {
+                    other_walks[b] |= w;
+                }
+            }
+        }
+        let ow = (all_regions.len() > 1).then_some(other_walks.as_slice());
+        let Some((cand, covered)) = lift_one_test(p, res, &cfg, &defs, test_pos, ow) else {
+            STAT_REJECTED.fetch_add(1, Ordering::Relaxed);
+            continue;
+        };
+        // Avoid emitting overlapping candidate walks.
+        if found
+            .iter()
+            .any(|c| c.walk.iter().zip(&cand.walk).any(|(a, b)| *a && *b))
+        {
+            STAT_REJECTED.fetch_add(1, Ordering::Relaxed);
+            continue;
+        }
+        seen_tests.extend(covered);
+        found.push(cand);
+    }
+
+    // Fail-closed shrink loop: `other_walks` above may skip a sibling region that later failed
+    // discovery. Re-check `live_out_of_walk` against only surviving `found` walks so no
+    // surviving site ever relies on skipping an unlifted walk (`0873f80d`, `43ce3255`,
+    // `81378347`, `afeea48b`, `c2d3fdef`, `e8c96235`).
+    if all_regions.len() > 1 && !found.is_empty() {
+        let mut shrunk = true;
+        while shrunk && !found.is_empty() {
+            shrunk = false;
+            let mut drop_idx: Option<usize> = None;
+            for k in 0..found.len() {
+                let mut ow = vec![false; p.blocks.len()];
+                for (j, other) in found.iter().enumerate() {
+                    if j != k {
+                        for (b, &w) in other.walk.iter().enumerate() {
+                            ow[b] |= w;
+                        }
+                    }
+                }
+                let reg = Region {
+                    e: found[k].entry_block,
+                    x: found[k].exit_block,
+                    test: (0, 0),
+                    bottom: None,
+                    w: found[k].walk.clone(),
+                };
+                let ow_opt = (found.len() > 1).then_some(ow.as_slice());
+                let live = live_out_of_walk(p, &reg, found[k].body_range.as_ref(), ow_opt);
+                let has_unlisted = live.into_iter().any(|r| match r {
+                    Reg::V(v) => !found[k].site.outputs.iter().any(|&(ov, _)| ov == v),
+                    _ => true,
+                });
+                if has_unlisted {
+                    drop_idx = Some(k);
+                    break;
+                }
+            }
+            if let Some(k) = drop_idx {
+                found.remove(k);
+                STAT_REJECTED.fetch_add(1, Ordering::Relaxed);
+                STAT_REJECT_OUTPUTS.fetch_add(1, Ordering::Relaxed);
+                shrunk = true;
+            }
         }
     }
 
@@ -600,6 +678,69 @@ pub(crate) fn discover_lifted_sites(
         }
         if changed_roots {
             found[k].site.roots = intern_usizes(kept);
+        }
+    }
+
+    // Fail closed on any post-grouping duplicate field-load offset across `found` (`e9c39e7e`
+    // `"the load at 0x9e80 is listed twice"`): remove any colliding ungrouped site (or group).
+    {
+        let mut load_owners: HashMap<usize, Vec<usize>> = HashMap::new();
+        for (k, c) in found.iter().enumerate() {
+            for &(o, _) in c
+                .site
+                .loads
+                .iter()
+                .chain(c.site.body.iter().flat_map(|b| b.loads.iter()))
+            {
+                let owners = load_owners.entry(o).or_default();
+                if !owners.contains(&k) {
+                    owners.push(k);
+                }
+            }
+        }
+        let mut bad: HashSet<usize> = HashSet::new();
+        for owners in load_owners.values() {
+            if owners.len() > 1 {
+                for &k in owners.iter().skip(1) {
+                    bad.insert(k);
+                }
+            }
+        }
+        if !bad.is_empty() {
+            let mut expand = true;
+            while expand {
+                expand = false;
+                for k in 0..found.len() {
+                    if !bad.contains(&k)
+                        && found[k].site.group.iter().any(|peer| bad.contains(peer))
+                    {
+                        bad.insert(k);
+                        expand = true;
+                    }
+                }
+            }
+            let mut old_to_new: Vec<Option<usize>> = vec![None; found.len()];
+            let mut kept_found: Vec<CandidateLift> = Vec::with_capacity(found.len() - bad.len());
+            for (k, c) in found.into_iter().enumerate() {
+                if !bad.contains(&k) {
+                    old_to_new[k] = Some(kept_found.len());
+                    kept_found.push(c);
+                } else {
+                    STAT_REJECTED.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            for c in &mut kept_found {
+                if !c.site.group.is_empty() {
+                    let remapped: Vec<usize> = c
+                        .site
+                        .group
+                        .iter()
+                        .filter_map(|&p| old_to_new[p])
+                        .collect();
+                    c.site.group = intern_usizes(remapped);
+                }
+            }
+            found = kept_found;
         }
     }
 
@@ -919,14 +1060,22 @@ fn discover_region(
         if exits.len() == 1 {
             let ex = exits[0];
             let succs = p.blocks[ex].exit.successors();
-            let ex_is_commit_before_exec_restore = succs.len() == 1
+            let ex_is_commit_before_merge = succs.len() == 1
                 && p.blocks[ex].preds.iter().all(|&q| loop_set[q])
                 && p.blocks[ex].insts.iter().all(|i| !is_bvh_test(i))
-                && p.blocks[succs[0]]
+                && !p.blocks[ex]
                     .insts
                     .first()
-                    .is_some_and(|i| is_exec_restore_mov(i, p.wave64));
-            if ex_is_commit_before_exec_restore {
+                    .is_some_and(|i| is_exec_restore_mov(i, p.wave64))
+                && (p.blocks[succs[0]]
+                    .insts
+                    .first()
+                    .is_some_and(|i| is_exec_restore_mov(i, p.wave64))
+                    || p.blocks[succs[0]]
+                        .preds
+                        .iter()
+                        .any(|&q| q != ex && !loop_set[q] && cfg.reachable(q)));
+            if ex_is_commit_before_merge {
                 let mut ex_only = vec![false; p.blocks.len()];
                 ex_only[ex] = true;
                 if walk_side_effect_free(p, &ex_only) {
@@ -935,32 +1084,10 @@ fn discover_region(
             }
             push_x(ex);
         } else {
-            // Try each immediate exit block directly (covers `[C1, C2, X]` where `C1/C2 -> X`).
-            // Prefer exits that receive edges from other exits or from reachable blocks outside
-            // `loop_set` so the true convergence block `X` is evaluated before cleanup blocks.
-            let mut direct: Vec<usize> = exits
-                .iter()
-                .copied()
-                .filter(|&ex| {
-                    exits.iter().all(|&other| {
-                        other == ex
-                            || (p.blocks[other].insts.iter().all(|i| !is_bvh_test(i))
-                                && !p.blocks[other].exit.successors().is_empty())
-                    })
-                })
-                .collect();
-            direct.sort_by_key(|&ex| {
-                let has_exit_pred = p.blocks[ex].preds.iter().any(|q| exits.contains(q));
-                let has_outside_pred = p.blocks[ex]
-                    .preds
-                    .iter()
-                    .any(|&q| !loop_set[q] && cfg.reachable(q));
-                (!(has_exit_pred || has_outside_pred), ex)
-            });
-            for ex in direct {
-                push_x(ex);
-            }
-            // Also try the common immediate successor if every exit is a single-successor cleanup.
+            // Try each immediate exit block directly (covers `[C1, C2, X]` where `C1/C2 -> X`),
+            // and compute any common immediate successor `targets[0]` reached by every single-
+            // successor non-BVH exit. Prefer exits with incoming exit/outside preds first, then
+            // `targets[0]`, then remaining direct exits (`c2d3fdef`, `1250dc06`, `fb515ca9`).
             let mut targets = Vec::new();
             let mut ok = true;
             for &ex in &exits {
@@ -975,8 +1102,40 @@ fn discover_region(
                     break;
                 }
             }
-            if ok && targets.len() == 1 {
-                push_x(targets[0]);
+            let common_target = if ok && targets.len() == 1 {
+                Some(targets[0])
+            } else {
+                None
+            };
+            let mut direct: Vec<usize> = exits
+                .iter()
+                .copied()
+                .filter(|&ex| {
+                    exits.iter().all(|&other| {
+                        other == ex
+                            || (p.blocks[other].insts.iter().all(|i| !is_bvh_test(i))
+                                && !p.blocks[other].exit.successors().is_empty())
+                    })
+                })
+                .collect();
+            let is_merge = |ex: usize| {
+                p.blocks[ex].preds.iter().any(|q| exits.contains(q))
+                    || p.blocks[ex]
+                        .preds
+                        .iter()
+                        .any(|&q| !loop_set[q] && cfg.reachable(q))
+            };
+            direct.sort_by_key(|&ex| (!is_merge(ex), ex));
+            for &ex in &direct {
+                if is_merge(ex) {
+                    push_x(ex);
+                }
+            }
+            if let Some(t) = common_target {
+                push_x(t);
+            }
+            for ex in direct {
+                push_x(ex);
             }
         }
 
@@ -1433,6 +1592,7 @@ fn find_add_delta(
             }
         }
         "v_add_u32" | "v_add_co_u32" | "v_add_nc_u32" | "s_add_u32" | "s_add_i32"
+        | "s_addc_u32" | "v_add_co_ci_u32"
             if src.len() >= 2 =>
         {
             if let Some(k) = operand_const(&src[0]) {
@@ -1458,16 +1618,145 @@ fn find_add_delta(
                     vis,
                 )
             } else {
-                // Handle `base_offset + node_ptr` (e.g., view/table base added to a BVH node ptr).
-                for (a, c) in [(&src[0], &src[1]), (&src[1], &src[0])] {
-                    let _ = c;
-                    if let Some(r) = sites::regs_of(a).into_iter().next()
-                        && let Some(av) = inst.read(r)
-                        && let Some(d) = find_add_delta(p, defs, av, base_vals, acc, depth - 1, vis)
-                    {
-                        return Some(d);
+                // Recognize `Field::Primitive` dynamic `+52` / `+56` offset select (e.g.
+                // `002e93a6`/`07c93bfb`/`0e64f14f`/`96ccb14e`/`dbdbf362`:
+                // `v_lshl_add_u32 v65, v_kind, 2, 52; v_cndmask_b32 v64, 52, v65, vcc` or
+                // `v_cndmask_b32 v_off, 52, 56, vcc`) before falling back to `acc = 0`.
+                if acc == 0 {
+                    for (off_op, ptr_op) in [(&src[0], &src[1]), (&src[1], &src[0])] {
+                        if let Some(or) = sites::regs_of(off_op).into_iter().next()
+                            && let Some(ov) = inst.read(or)
+                            && let Some(poff) = primitive_offset_const(p, defs, ov)
+                            && let Some(pr) = sites::regs_of(ptr_op).into_iter().next()
+                            && let Some(pv) = inst.read(pr)
+                            && let Some(d) =
+                                find_add_delta(p, defs, pv, base_vals, poff, depth - 1, vis)
+                        {
+                            return Some(d);
+                        }
                     }
                 }
+                // Handle `base_offset + node_ptr` (e.g., view/table base added to a BVH node ptr),
+                // preserving any constant field offset (`0..=60 | 112`) folded onto the sibling
+                // base operand (e.g. `base + 112` for `Field::InstanceIndex` in `645f9200` /
+                // `c44697c4` / `be1e7049` / `306e8053` instead of misclassifying as `ObjectToWorld(0)`).
+                for (a, c) in [(&src[0], &src[1]), (&src[1], &src[0])] {
+                    if let Some(r) = sites::regs_of(a).into_iter().next()
+                        && let Some(av) = inst.read(r)
+                    {
+                        let side_off = if acc == 0 {
+                            sites::regs_of(c)
+                                .into_iter()
+                                .next()
+                                .and_then(|cr| inst.read(cr))
+                                .and_then(|cv| side_field_offset(p, defs, cv, 4))
+                                .unwrap_or(0)
+                        } else {
+                            0
+                        };
+                        if let Some(d) =
+                            find_add_delta(p, defs, av, base_vals, acc + side_off, depth - 1, vis)
+                        {
+                            return Some(d);
+                        }
+                    }
+                }
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Extracts a single constant struct field offset (`0..=60 | 112`, 4-byte aligned) added or
+/// ORed onto the non-node-pointer operand of a `base + node_ptr` address addition.
+fn side_field_offset(p: &Program, defs: &DefMap, v: Value, depth: u32) -> Option<i64> {
+    if depth == 0 {
+        return None;
+    }
+    let &(b, i) = defs.inst.get(&v)?;
+    let inst = &p.blocks[b].insts[i];
+    let src: &[Operand] = match &inst.fields {
+        Fields::Valu(val) if plain_valu(val) => &val.src,
+        Fields::Sop { src, .. } => src,
+        _ => return None,
+    };
+    let is_field_k = |k: u32| matches!(k, 4..=60 | 112) && k % 4 == 0;
+    let op_k = |op: &Operand| -> Option<u32> {
+        sites::constant(op).or_else(|| {
+            let r = sites::regs_of(op).into_iter().next()?;
+            resolve_const_u32(p, defs, inst.read(r)?, 4)
+        })
+    };
+    match inst.name() {
+        "v_mov_b32" | "s_mov_b32" | "v_readfirstlane_b32" if !src.is_empty() => {
+            let r = sites::regs_of(&src[0]).into_iter().next()?;
+            side_field_offset(p, defs, inst.read(r)?, depth - 1)
+        }
+        "v_or_b32" | "s_or_b32" | "v_add_u32" | "v_add_co_u32" | "v_add_nc_u32"
+        | "s_add_u32" | "s_add_i32"
+            if src.len() >= 2 =>
+        {
+            if let Some(k) = op_k(&src[0]).filter(|&k| is_field_k(k)) {
+                Some(i64::from(k))
+            } else if let Some(k) = op_k(&src[1]).filter(|&k| is_field_k(k)) {
+                Some(i64::from(k))
+            } else {
+                let r0 = sites::regs_of(&src[0]).into_iter().next();
+                let r1 = sites::regs_of(&src[1]).into_iter().next();
+                r0.and_then(|r| inst.read(r))
+                    .and_then(|rv| side_field_offset(p, defs, rv, depth - 1))
+                    .or_else(|| {
+                        r1.and_then(|r| inst.read(r))
+                            .and_then(|rv| side_field_offset(p, defs, rv, depth - 1))
+                    })
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Recognizes RDNA2's triangle `Field::Primitive` offset select (`+52` or `+56` chosen by
+/// node-pointer kind `& 7`) so `const_offset_from` returns `Some(52)` instead of `Some(0)`.
+fn primitive_offset_const(p: &Program, defs: &DefMap, v: Value) -> Option<i64> {
+    let &(b, i) = defs.inst.get(&v)?;
+    let inst = &p.blocks[b].insts[i];
+    let src: &[Operand] = match &inst.fields {
+        Fields::Valu(val) if plain_valu(val) => &val.src,
+        Fields::Sop { src, .. } => src,
+        _ => return None,
+    };
+    let is_prim_k = |k: u32| matches!(k, 52 | 56);
+    let is_prim_expr = |op: &Operand| -> bool {
+        if sites::constant(op).is_some_and(is_prim_k) {
+            return true;
+        }
+        let Some(r) = sites::regs_of(op).into_iter().next() else {
+            return false;
+        };
+        let Some(rv) = inst.read(r) else {
+            return false;
+        };
+        let Some(&(eb, ei)) = defs.inst.get(&rv) else {
+            return false;
+        };
+        let eins = &p.blocks[eb].insts[ei];
+        match (eins.name(), &eins.fields) {
+            ("v_lshl_add_u32", Fields::Valu(ev)) if plain_valu(ev) && ev.src.len() >= 3 => {
+                sites::constant(&ev.src[1]) == Some(2)
+                    && sites::constant(&ev.src[2]) == Some(52)
+            }
+            ("v_add_nc_u32" | "v_add_u32", Fields::Valu(ev)) if plain_valu(ev) && ev.src.len() >= 2 => {
+                sites::constant(&ev.src[0]) == Some(52) || sites::constant(&ev.src[1]) == Some(52)
+            }
+            _ => false,
+        }
+    };
+    match inst.name() {
+        "v_cndmask_b32" | "s_cselect_b32" if src.len() >= 2 => {
+            if is_prim_expr(&src[0]) && is_prim_expr(&src[1]) {
+                Some(52)
+            } else {
                 None
             }
         }
@@ -2314,6 +2603,26 @@ fn discover_mask_from_seeds(
                         record_bit(mb);
                     }
                 }
+                "v_cmp_lt_i32" | "s_cmp_lt_i32" | "v_cmp_ge_i32" | "s_cmp_ge_i32"
+                | "v_cmp_gt_i32" | "s_cmp_gt_i32" | "v_cmp_le_i32" | "s_cmp_le_i32"
+                    if src.len() >= 2 =>
+                {
+                    // Signed sign-bit test on instance header `+48` (`s_cmp_lt_i32 s0, 0` in
+                    // `51ada146:s0` tests bit 31 -> mask `0x80`).
+                    let is_sign_test = matches!(
+                        inst.name(),
+                        "v_cmp_lt_i32" | "s_cmp_lt_i32" | "v_cmp_ge_i32" | "s_cmp_ge_i32"
+                    ) && reads_from(&src[0], &inst48_vals)
+                        && sites::constant(&src[1]) == Some(0)
+                        || matches!(
+                            inst.name(),
+                            "v_cmp_gt_i32" | "s_cmp_gt_i32" | "v_cmp_le_i32" | "s_cmp_le_i32"
+                        ) && sites::constant(&src[0]) == Some(0)
+                            && reads_from(&src[1], &inst48_vals);
+                    if is_sign_test && !record(SsaU32::Const(0x80), false) {
+                        return None;
+                    }
+                }
                 "v_cmp_ge_u32" | "v_cmp_lt_u32" | "v_cmp_gt_u32" | "v_cmp_le_u32"
                 | "s_cmp_ge_u32" | "s_cmp_lt_u32" | "s_cmp_gt_u32" | "s_cmp_le_u32"
                     if src.len() >= 2 =>
@@ -2505,13 +2814,15 @@ fn addr_chain_has_const_add(p: &Program, defs: &DefMap, inst: &Inst, want: i64) 
 fn discover_lane_flags(
     p: &Program,
     cfg: &Cfg,
+    defs: &DefMap,
     region: &Region,
     body: Option<&BodyRange>,
 ) -> Option<u8> {
     let in_body = |b: usize, i: usize| body.is_some_and(|r| r.contains(b, i));
-    let mut cand: Option<u8> = None;
-    let mut seen_non_opaque_bit = false;
-    let mut seen_cull_bits = false;
+    // Track `(reg, seen_cull, seen_non_opaque, seen_skip_proc)` per walk-invariant VGPR so an
+    // unrelated VGPR masked with `0x10`/`0x20`/`0x30`/`0x80`/`0x200` (e.g. `1250dc06:s11`,
+    // `a96bb7e1:s0,s1,s3`) does not abort discovery of the true `lane_flags` VGPR.
+    let mut cands: Vec<(u8, bool, bool, bool)> = Vec::new();
     for &b in &cfg.rpo {
         if !region.w[b] {
             continue;
@@ -2526,21 +2837,20 @@ fn discover_lane_flags(
             if !plain_valu(v) {
                 continue;
             }
-            let mut note_reg = |reg: u8, is_cull: bool, is_non_opaque: bool| -> bool {
+            let mut note_reg = |reg: u8, is_cull: bool, is_non_opaque: bool, is_skip_proc: bool| {
                 if reg_written_in_walk(p, &region.w, None, Reg::V(reg)) {
-                    return true;
+                    return;
                 }
-                match cand {
-                    None => cand = Some(reg),
-                    Some(prev) if prev != reg => return false,
-                    _ => {}
+                if let Some(entry) = cands.iter_mut().find(|c| c.0 == reg) {
+                    entry.1 |= is_cull;
+                    entry.2 |= is_non_opaque;
+                    entry.3 |= is_skip_proc;
+                } else {
+                    cands.push((reg, is_cull, is_non_opaque, is_skip_proc));
                 }
-                seen_cull_bits |= is_cull;
-                seen_non_opaque_bit |= is_non_opaque;
-                true
             };
             match inst.name() {
-                "v_bfe_u32" if v.src.len() >= 3 => {
+                "v_bfe_u32" | "v_bfe_i32" if v.src.len() >= 3 => {
                     if let (Operand::Vector { reg, dwords: 1 }, Some(off), Some(width)) = (
                         v.src[0],
                         sites::constant(&v.src[1]),
@@ -2548,8 +2858,9 @@ fn discover_lane_flags(
                     ) {
                         let is_cull = off == 4 && matches!(width, 1 | 2);
                         let is_non_opaque = off == 7 && width == 1;
-                        if (is_cull || is_non_opaque) && !note_reg(reg, is_cull, is_non_opaque) {
-                            return None;
+                        let is_skip_proc = off == 9 && width == 1;
+                        if is_cull || is_non_opaque || is_skip_proc {
+                            note_reg(reg, is_cull, is_non_opaque, is_skip_proc);
                         }
                     }
                 }
@@ -2567,10 +2878,8 @@ fn discover_lane_flags(
                         let is_cull = matches!(k, 0x10 | 0x20 | 0x30);
                         let is_non_opaque = k == CULL_NON_OPAQUE;
                         let is_skip_proc = k == SKIP_PROCEDURAL_PRIMITIVES;
-                        if (is_cull || is_non_opaque || is_skip_proc)
-                            && !note_reg(reg, is_cull, is_non_opaque)
-                        {
-                            return None;
+                        if is_cull || is_non_opaque || is_skip_proc {
+                            note_reg(reg, is_cull, is_non_opaque, is_skip_proc);
                         }
                     }
                 }
@@ -2578,10 +2887,131 @@ fn discover_lane_flags(
             }
         }
     }
-    if seen_cull_bits || seen_non_opaque_bit {
-        cand
+    let qualified: Vec<(u8, bool, bool, bool)> =
+        cands.into_iter().filter(|c| c.1 || c.2).collect();
+    if qualified.len() == 1 {
+        return Some(qualified[0].0);
+    }
+    if qualified.len() > 1 {
+        let must = ACCEPT_FIRST_HIT_AND_END_SEARCH | SKIP_PROCEDURAL_PRIMITIVES;
+        let const_0x204: Vec<u8> = qualified
+            .iter()
+            .filter(|c| (lane_flags_uncond_const_bits(p, defs, region, c.0) & must) == must)
+            .map(|c| c.0)
+            .collect();
+        if const_0x204.len() == 1 {
+            return Some(const_0x204[0]);
+        }
+        let all3: Vec<u8> = qualified
+            .iter()
+            .filter(|c| c.1 && c.2 && c.3)
+            .map(|c| c.0)
+            .collect();
+        if all3.len() == 1 {
+            return Some(all3[0]);
+        }
+        let both: Vec<u8> = qualified
+            .iter()
+            .filter(|c| c.1 && c.2)
+            .map(|c| c.0)
+            .collect();
+        if both.len() == 1 {
+            return Some(both[0]);
+        }
+    }
+    None
+}
+
+/// Returns constant ray-flag bits proven unconditionally set (`1`) on every lane in the
+/// `lane_flags` VGPR `lf_reg` at entry/reads inside `region` (follows copies, `v_or_b32`,
+/// `s_or_b32`, `v_and_or_b32`, and intersects phi arms).
+fn lane_flags_uncond_const_bits(
+    p: &Program,
+    defs: &DefMap,
+    region: &Region,
+    lf_reg: u8,
+) -> u32 {
+    fn bits_of(
+        p: &Program,
+        defs: &DefMap,
+        v: Value,
+        depth: u32,
+        vis: &mut HashSet<Value>,
+    ) -> u32 {
+        if depth == 0 || !vis.insert(v) {
+            return 0;
+        }
+        if let Some(&(pb, pk)) = defs.phi.get(&v) {
+            let mut acc = u32::MAX;
+            for &arg in &p.blocks[pb].phis[pk].args {
+                acc &= bits_of(p, defs, arg, depth - 1, vis);
+                if acc == 0 {
+                    return 0;
+                }
+            }
+            return if acc == u32::MAX { 0 } else { acc };
+        }
+        let Some(&(b, i)) = defs.inst.get(&v) else {
+            return 0;
+        };
+        let inst = &p.blocks[b].insts[i];
+        let op_bits = |op: &Operand, vis: &mut HashSet<Value>| -> u32 {
+            if let Some(k) = sites::constant(op) {
+                return k;
+            }
+            let Some(r) = sites::regs_of(op).into_iter().next() else {
+                return 0;
+            };
+            let Some(rv) = inst.read(r) else {
+                return 0;
+            };
+            if let Some(k) = resolve_const_u32(p, defs, rv, depth - 1) {
+                k
+            } else {
+                bits_of(p, defs, rv, depth - 1, vis)
+            }
+        };
+        let src: &[Operand] = match &inst.fields {
+            Fields::Valu(val) if plain_valu(val) => &val.src,
+            Fields::Sop { src, .. } => src,
+            _ => return 0,
+        };
+        match inst.name() {
+            "v_mov_b32" | "s_mov_b32" | "v_readfirstlane_b32" if !src.is_empty() => {
+                op_bits(&src[0], vis)
+            }
+            "v_or_b32" | "s_or_b32" if src.len() >= 2 => {
+                op_bits(&src[0], vis) | op_bits(&src[1], vis)
+            }
+            "v_and_or_b32" if src.len() >= 3 => {
+                (op_bits(&src[0], vis) & op_bits(&src[1], vis)) | op_bits(&src[2], vis)
+            }
+            "v_cndmask_b32" if src.len() >= 2 => {
+                op_bits(&src[0], vis) & op_bits(&src[1], vis)
+            }
+            _ => 0,
+        }
+    }
+
+    let reg = Reg::V(lf_reg);
+    let mut acc = u32::MAX;
+    let mut saw_read = false;
+    for (_b, blk) in p.blocks.iter().enumerate().filter(|(b, _)| region.w[*b]) {
+        for ins in &blk.insts {
+            if let Some(v) = ins.read(reg) {
+                saw_read = true;
+                let mut vis = HashSet::new();
+                acc &= bits_of(p, defs, v, 8, &mut vis);
+                if acc == 0 {
+                    return 0;
+                }
+            }
+        }
+    }
+    if saw_read && acc != u32::MAX {
+        acc
     } else {
-        None
+        0
     }
 }
 
@@ -2808,7 +3238,9 @@ fn discover_flags_ssa(
                                     }
                                 }
                                 _ => {
-                                    int_cull_ambiguous = true;
+                                    if lane_flags.is_none() {
+                                        int_cull_ambiguous = true;
+                                    }
                                 }
                             }
                             for &(_, val) in &inst.writes {
@@ -2850,7 +3282,9 @@ fn discover_flags_ssa(
                                     }
                                 }
                                 _ => {
-                                    int_cull_ambiguous = true;
+                                    if lane_flags.is_none() {
+                                        int_cull_ambiguous = true;
+                                    }
                                 }
                             }
                         }
@@ -2989,13 +3423,23 @@ fn discover_flags_ssa(
         }
         Some(bd) => {
             // If `body` has no opaque bypass branch jumping around C, force non-opaque.
+            // Recognize both direct jumps to `j_block` and jumps to `j_block`'s unique
+            // unconditional merge successor (e.g. `1250dc06`/`fb515ca9`/`ffd9788b`, where
+            // `v_cmpx_ne_u32 exec, 1, v_opq; s_cbranch_execz -> BB#159` skips straight to
+            // the block `j_block` (`BB#158`) unconditionally jumps into).
             let c_block = bd.range.c.0;
             let j_block = bd.range.j.0;
+            let j_merge = match p.blocks[j_block].exit {
+                ir::Exit::Jump(next) if region.w[next] => Some(next),
+                _ => None,
+            };
             let has_bypass_to_commit = p.blocks.iter().enumerate().any(|(b, blk)| {
                 region.w[b]
                     && !bd.range.blocks[b]
                     && b != c_block
-                    && blk.exit.successors().iter().any(|&s| s == j_block)
+                    && blk.exit.successors().iter().any(|&s| {
+                        s == j_block || j_merge.is_some_and(|m| s == m && b != j_block)
+                    })
             });
             if !has_bypass_to_commit {
                 flags |= FORCE_NON_OPAQUE;
@@ -3178,8 +3622,15 @@ fn discover_flags_ssa(
         && lane_flags.is_none()
     {
         flags |= ACCEPT_FIRST_HIT_AND_END_SEARCH;
-    } else if lane_flags.is_some() {
+    } else if let Some(lf_reg) = lane_flags {
+        // Check whether `lf_reg` is unconditionally ORed with constant D3D12 ray-flag bits
+        // (e.g. `1250dc06`/`fb515ca9`/`ffd9788b`: `v_or_b32 v48, 0x204, v37` sets
+        // `ACCEPT_FIRST_HIT_AND_END_SEARCH | SKIP_PROCEDURAL_PRIMITIVES` on every lane).
+        // Otherwise clear `ACCEPT_FIRST_HIT_AND_END_SEARCH` per `W18D-5`.
+        let static_lf = lane_flags_uncond_const_bits(p, defs, region, lf_reg);
+        let kept = static_lf & (ACCEPT_FIRST_HIT_AND_END_SEARCH | SKIP_PROCEDURAL_PRIMITIVES);
         flags &= !ACCEPT_FIRST_HIT_AND_END_SEARCH;
+        flags |= kept;
     }
 
     let ssa = match dynamic_flag_reg {
@@ -4109,116 +4560,563 @@ fn reg_bit(r: Reg) -> usize {
     }
 }
 
-#[inline]
-fn bit_to_reg(i: usize) -> Reg {
-    match i {
-        0..256 => Reg::S(i as u8),
-        256 => Reg::Scc,
-        257..=512 => Reg::V((i - 257) as u8),
-        513 => Reg::ModeIeee,
-        _ => unreachable!("bit index outside RegSet"),
-    }
-}
-
-/// Computes registers defined in `W` (outside `body`) that are live at exit `X`.
-/// Uses a stack-allocated `[u64; 9]` bitset (72 bytes/block) to stay linear on large shaders.
+/// Computes registers defined in `W` (outside `body`) that are live at exit `X` using
+/// SSA `Value`-flow over `W` and blocks reachable from `X` without re-entering `W`.
+/// Builds an SSA `EXEC`-narrowing subset lattice (`s_and_saveexec_*`, `s_and*`, `s_andn2*`,
+/// `v_cmpx*`, `s_mov` copies, uniform `phi`s) so a write under `E1` kills prior values for
+/// readers under any `E2 ⊆ E1`, while still exposing `old_v` whenever `EXEC` widens or a
+/// partial write (`v_writelane_b32`, `sdwa`/`dpp`, `keeps_dst_bits`) preserves inactive lanes.
 fn live_out_of_walk(
     p: &Program,
     region: &Region,
     body: Option<&BodyRange>,
+    other_walks: Option<&[bool]>,
 ) -> HashSet<Reg> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    struct Kills {
+        len: u8,
+        items: [(u32, u32); 4],
+    }
+    impl Kills {
+        const EMPTY: Self = Self {
+            len: 0,
+            items: [(u32::MAX, u32::MAX); 4],
+        };
+        fn as_slice(&self) -> &[(u32, u32)] {
+            &self.items[..self.len as usize]
+        }
+    }
+
     let n = p.blocks.len();
-    // Precompute per-block `(uses, defs)` bitsets once for blocks outside `W`.
-    let mut uses = vec![[0u64; 9]; n];
-    let mut defs = vec![[0u64; 9]; n];
-    for (b, blk) in p.blocks.iter().enumerate() {
-        if region.w[b] {
-            continue;
-        }
-        let mut blk_uses = [0u64; 9];
-        let mut blk_defs = [0u64; 9];
-        for inst in &blk.insts {
-            for r in ir::operand_reads(p, inst) {
-                let i = reg_bit(r);
-                let mask = 1u64 << (i & 63);
-                if (blk_defs[i >> 6] & mask) == 0 {
-                    blk_uses[i >> 6] |= mask;
-                }
-            }
-            // `v_writelane_b32` updates only a single lane, preserving the other lanes of `dst`.
-            let is_partial = inst.name() == "v_writelane_b32";
-            for &(r, _) in &inst.writes {
-                let i = reg_bit(r);
-                let mask = 1u64 << (i & 63);
-                if is_partial {
-                    if (blk_defs[i >> 6] & mask) == 0 {
-                        blk_uses[i >> 6] |= mask;
-                    }
-                } else {
-                    blk_defs[i >> 6] |= mask;
-                }
-            }
-        }
-        uses[b] = blk_uses;
-        defs[b] = blk_defs;
+    let in_other = |b: usize| other_walks.is_some_and(|ow| ow[b]);
+    let mut reach = vec![false; n];
+    let mut rqueue = Vec::new();
+    if region.x < n && !region.w[region.x] && !in_other(region.x) {
+        reach[region.x] = true;
+        rqueue.push(region.x);
     }
-
-    let mut live_in = vec![[0u64; 9]; n];
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for b in (0..n).rev() {
-            if region.w[b] {
-                continue;
-            }
-            let mut live_out = [0u64; 9];
-            for s in p.blocks[b].exit.successors() {
-                if !region.w[s] {
-                    let s_in = &live_in[s];
-                    for w in 0..9 {
-                        live_out[w] |= s_in[w];
-                    }
-                }
-            }
-            let mut now = [0u64; 9];
-            for w in 0..9 {
-                now[w] = uses[b][w] | (live_out[w] & !defs[b][w]);
-            }
-            if now != live_in[b] {
-                live_in[b] = now;
-                changed = true;
+    let mut qi = 0;
+    while qi < rqueue.len() {
+        let b = rqueue[qi];
+        qi += 1;
+        for s in p.blocks[b].exit.successors() {
+            if !region.w[s] && !in_other(s) && !reach[s] {
+                reach[s] = true;
+                rqueue.push(s);
             }
         }
     }
+    if rqueue.is_empty() {
+        return HashSet::new();
+    }
 
-    let mut walk_defs = [0u64; 9];
+    let mut max_val = 0usize;
+    for blk in &p.blocks {
+        for ph in &blk.phis {
+            max_val = max_val.max(ph.value.0 as usize);
+            for &a in &ph.args {
+                max_val = max_val.max(a.0 as usize);
+            }
+        }
+        for ins in &blk.insts {
+            for &(_, v) in &ins.reads {
+                max_val = max_val.max(v.0 as usize);
+            }
+            for &(_, v) in &ins.writes {
+                max_val = max_val.max(v.0 as usize);
+            }
+        }
+    }
+    let nv = max_val + 1;
+
+    // Build SSA `canon` + `narrow_parent` trees for `EXEC` (lo, and hi on wave64).
+    let mut canon_lo: Vec<u32> = (0..nv as u32).collect();
+    let mut canon_hi: Vec<u32> = (0..nv as u32).collect();
+    let mut parent_lo: Vec<u32> = vec![u32::MAX; nv];
+    let mut parent_hi: Vec<u32> = vec![u32::MAX; nv];
+    let is_sub = |mut child: u32, anc: u32, parent: &[u32]| -> bool {
+        if child == u32::MAX || anc == u32::MAX {
+            return false;
+        }
+        for _ in 0..16 {
+            if child == anc {
+                return true;
+            }
+            let p_next = parent[child as usize];
+            if p_next == u32::MAX || p_next == child {
+                return false;
+            }
+            child = p_next;
+        }
+        false
+    };
+    let set_alias = |canon: &mut [u32], dst: Value, src_canon: u32| -> bool {
+        let d = dst.0 as usize;
+        if canon[d] != src_canon {
+            canon[d] = src_canon;
+            true
+        } else {
+            false
+        }
+    };
+    let set_narrow = |canon: &[u32], parent: &mut [u32], dst: Value, p_val: Value| -> bool {
+        let dc = canon[dst.0 as usize];
+        let pc = canon[p_val.0 as usize];
+        if dc == pc || parent[dc as usize] == pc || is_sub(pc, dc, parent) {
+            return false;
+        }
+        parent[dc as usize] = pc;
+        true
+    };
+    let exec_lo_reg = Reg::S(EXEC);
+    let exec_hi_reg = Reg::S(EXEC + 1);
+    let mut ex_changed = true;
+    while ex_changed {
+        ex_changed = false;
+        for &b in &rqueue {
+            let blk = &p.blocks[b];
+            for ph in &blk.phis {
+                if !matches!(ph.reg, Reg::S(_)) {
+                    continue;
+                }
+                let mut same_lo: Option<u32> = None;
+                let mut ok_lo = true;
+                let mut same_hi: Option<u32> = None;
+                let mut ok_hi = true;
+                for (pi, &arg) in ph.args.iter().enumerate() {
+                    let Some(&pred) = blk.preds.get(pi) else {
+                        ok_lo = false;
+                        ok_hi = false;
+                        break;
+                    };
+                    if !reach[pred] {
+                        if region.w[pred] && !(b == region.x && is_exec(ph.reg, p.wave64)) {
+                            ok_lo = false;
+                            ok_hi = false;
+                            break;
+                        }
+                        continue;
+                    }
+                    let cl = canon_lo[arg.0 as usize];
+                    match same_lo {
+                        None => same_lo = Some(cl),
+                        Some(prev) if prev != cl => ok_lo = false,
+                        _ => {}
+                    }
+                    if p.wave64 {
+                        let ch = canon_hi[arg.0 as usize];
+                        match same_hi {
+                            None => same_hi = Some(ch),
+                            Some(prev) if prev != ch => ok_hi = false,
+                            _ => {}
+                        }
+                    }
+                }
+                if ok_lo && let Some(c) = same_lo {
+                    ex_changed |= set_alias(&mut canon_lo, ph.value, c);
+                }
+                if p.wave64 && ok_hi && let Some(c) = same_hi {
+                    ex_changed |= set_alias(&mut canon_hi, ph.value, c);
+                }
+            }
+            for ins in &blk.insts {
+                let name = ins.name();
+                if name.starts_with("v_cmpx_") {
+                    if let (Some(oe), Some(ne)) = (ins.read(exec_lo_reg), ins.write(exec_lo_reg)) {
+                        ex_changed |= set_narrow(&canon_lo, &mut parent_lo, ne, oe);
+                    }
+                    if p.wave64
+                        && let (Some(oe), Some(ne)) =
+                            (ins.read(exec_hi_reg), ins.write(exec_hi_reg))
+                    {
+                        ex_changed |= set_narrow(&canon_hi, &mut parent_hi, ne, oe);
+                    }
+                    continue;
+                }
+                let Fields::Sop {
+                    dst: Some(Operand::Scalar { code, dwords }),
+                    src,
+                    ..
+                } = &ins.fields
+                else {
+                    continue;
+                };
+                if name == "s_and_saveexec_b32" && *dwords == 1 {
+                    if let Some(oe) = ins.read(exec_lo_reg) {
+                        if let Some(sv) = ins.write(Reg::S(*code)) {
+                            let c = canon_lo[oe.0 as usize];
+                            ex_changed |= set_alias(&mut canon_lo, sv, c);
+                        }
+                        if let Some(ne) = ins.write(exec_lo_reg) {
+                            ex_changed |= set_narrow(&canon_lo, &mut parent_lo, ne, oe);
+                        }
+                    }
+                } else if name == "s_and_saveexec_b64" && *dwords == 2 {
+                    if let Some(oe) = ins.read(exec_lo_reg) {
+                        if let Some(sv) = ins.write(Reg::S(*code)) {
+                            let c = canon_lo[oe.0 as usize];
+                            ex_changed |= set_alias(&mut canon_lo, sv, c);
+                        }
+                        if let Some(ne) = ins.write(exec_lo_reg) {
+                            ex_changed |= set_narrow(&canon_lo, &mut parent_lo, ne, oe);
+                        }
+                    }
+                    if p.wave64 && let Some(oe) = ins.read(exec_hi_reg) {
+                        if let Some(sv) = ins.write(Reg::S(*code + 1)) {
+                            let c = canon_hi[oe.0 as usize];
+                            ex_changed |= set_alias(&mut canon_hi, sv, c);
+                        }
+                        if let Some(ne) = ins.write(exec_hi_reg) {
+                            ex_changed |= set_narrow(&canon_hi, &mut parent_hi, ne, oe);
+                        }
+                    }
+                } else if name == "s_or_saveexec_b32" && *dwords == 1 {
+                    if let (Some(oe), Some(sv)) = (ins.read(exec_lo_reg), ins.write(Reg::S(*code)))
+                    {
+                        let c = canon_lo[oe.0 as usize];
+                        ex_changed |= set_alias(&mut canon_lo, sv, c);
+                    }
+                } else if name == "s_or_saveexec_b64" && *dwords == 2 {
+                    if let (Some(oe), Some(sv)) = (ins.read(exec_lo_reg), ins.write(Reg::S(*code)))
+                    {
+                        let c = canon_lo[oe.0 as usize];
+                        ex_changed |= set_alias(&mut canon_lo, sv, c);
+                    }
+                    if p.wave64
+                        && let (Some(oe), Some(sv)) =
+                            (ins.read(exec_hi_reg), ins.write(Reg::S(*code + 1)))
+                    {
+                        let c = canon_hi[oe.0 as usize];
+                        ex_changed |= set_alias(&mut canon_hi, sv, c);
+                    }
+                } else if matches!(
+                    name,
+                    "s_and_b32" | "s_and_b64" | "s_andn2_b32" | "s_andn2_b64"
+                ) && *code == EXEC
+                {
+                    let pick_parent = |hi: bool| -> Option<Value> {
+                        let s0 = match src.first() {
+                            Some(&Operand::Scalar { code: sc, .. }) => {
+                                ins.read(Reg::S(sc + u8::from(hi)))
+                            }
+                            _ => None,
+                        };
+                        if matches!(name, "s_andn2_b32" | "s_andn2_b64") {
+                            return s0;
+                        }
+                        if s0.is_some() {
+                            return s0;
+                        }
+                        match src.get(1) {
+                            Some(&Operand::Scalar { code: sc, .. }) => {
+                                ins.read(Reg::S(sc + u8::from(hi)))
+                            }
+                            _ => None,
+                        }
+                    };
+                    if let (Some(pv), Some(ne)) = (pick_parent(false), ins.write(exec_lo_reg)) {
+                        ex_changed |= set_narrow(&canon_lo, &mut parent_lo, ne, pv);
+                    }
+                    if p.wave64
+                        && matches!(name, "s_and_b64" | "s_andn2_b64")
+                        && let (Some(pv), Some(ne)) = (pick_parent(true), ins.write(exec_hi_reg))
+                    {
+                        ex_changed |= set_narrow(&canon_hi, &mut parent_hi, ne, pv);
+                    }
+                } else if name == "s_mov_b32"
+                    && *dwords == 1
+                    && let Some(&Operand::Scalar {
+                        code: sc,
+                        dwords: 1,
+                    }) = src.first()
+                {
+                    if let (Some(sv), Some(dv)) = (ins.read(Reg::S(sc)), ins.write(Reg::S(*code))) {
+                        let cl = canon_lo[sv.0 as usize];
+                        ex_changed |= set_alias(&mut canon_lo, dv, cl);
+                        if p.wave64 {
+                            let ch = canon_hi[sv.0 as usize];
+                            ex_changed |= set_alias(&mut canon_hi, dv, ch);
+                        }
+                    }
+                } else if name == "s_mov_b64"
+                    && *dwords == 2
+                    && let Some(&Operand::Scalar {
+                        code: sc,
+                        dwords: 2,
+                    }) = src.first()
+                {
+                    if let (Some(sv), Some(dv)) = (ins.read(Reg::S(sc)), ins.write(Reg::S(*code))) {
+                        let cl = canon_lo[sv.0 as usize];
+                        ex_changed |= set_alias(&mut canon_lo, dv, cl);
+                    }
+                    if p.wave64
+                        && let (Some(sv), Some(dv)) =
+                            (ins.read(Reg::S(sc + 1)), ins.write(Reg::S(*code + 1)))
+                    {
+                        let ch = canon_hi[sv.0 as usize];
+                        ex_changed |= set_alias(&mut canon_hi, dv, ch);
+                    }
+                }
+            }
+        }
+    }
+
+    let exec_pair_sub = |r: (u32, u32), w: (u32, u32)| -> bool {
+        is_sub(r.0, w.0, &parent_lo) && (!p.wave64 || is_sub(r.1, w.1, &parent_hi))
+    };
+    let read_killed = |kills: Kills, reader: Option<(u32, u32)>| -> bool {
+        let Some(re) = reader else { return false };
+        kills.as_slice().iter().any(|&kw| exec_pair_sub(re, kw))
+    };
+    let add_kill = |kills: Kills, kw: (u32, u32)| -> Kills {
+        if kills.as_slice().iter().any(|&k| exec_pair_sub(kw, k)) {
+            return kills;
+        }
+        let mut out = Kills::EMPTY;
+        for &k in kills.as_slice() {
+            if !exec_pair_sub(k, kw) && (out.len as usize) < 4 {
+                out.items[out.len as usize] = k;
+                out.len += 1;
+            }
+        }
+        if (out.len as usize) < 4 {
+            out.items[out.len as usize] = kw;
+            out.len += 1;
+        }
+        out
+    };
+    let intersect_kills = |a: Kills, b: Kills| -> Kills {
+        let mut out = Kills::EMPTY;
+        for &ka in a.as_slice() {
+            if b.as_slice().iter().any(|&kb| exec_pair_sub(ka, kb)) && (out.len as usize) < 4 {
+                out.items[out.len as usize] = ka;
+                out.len += 1;
+            }
+        }
+        for &kb in b.as_slice() {
+            if a.as_slice().iter().any(|&ka| exec_pair_sub(kb, ka))
+                && !out.as_slice().iter().any(|&ko| exec_pair_sub(kb, ko))
+                && (out.len as usize) < 4
+            {
+                out.items[out.len as usize] = kb;
+                out.len += 1;
+            }
+        }
+        out
+    };
+
+    // Seed taint from `W \ body` definitions (`Unkilled` = live on all lanes).
+    let mut origin: Vec<Option<Reg>> = vec![None; nv];
+    let mut state: Vec<Option<Kills>> = vec![None; nv];
+    let mut work: Vec<Value> = Vec::new();
     for (b, blk) in p.blocks.iter().enumerate().filter(|(b, _)| region.w[*b]) {
         if body.is_none() {
             for ph in &blk.phis {
-                let i = reg_bit(ph.reg);
-                walk_defs[i >> 6] |= 1u64 << (i & 63);
+                if !is_exec_or_vcc(ph.reg, p.wave64) {
+                    let i = ph.value.0 as usize;
+                    if origin[i].is_none() {
+                        origin[i] = Some(ph.reg);
+                        state[i] = Some(Kills::EMPTY);
+                        work.push(ph.value);
+                    }
+                }
             }
         }
         for (idx, ins) in blk.insts.iter().enumerate() {
             if body.is_none_or(|r| !r.contains(b, idx)) {
-                for &(r, _) in &ins.writes {
-                    let i = reg_bit(r);
-                    walk_defs[i >> 6] |= 1u64 << (i & 63);
+                for &(r, val) in &ins.writes {
+                    if !is_exec_or_vcc(r, p.wave64) {
+                        let i = val.0 as usize;
+                        if origin[i].is_none() {
+                            origin[i] = Some(r);
+                            state[i] = Some(Kills::EMPTY);
+                            work.push(val);
+                        }
+                    }
                 }
             }
         }
     }
 
-    let mut out = HashSet::new();
-    for w in 0..9 {
-        let mut bits = live_in[region.x][w] & walk_defs[w];
-        while bits != 0 {
-            let tz = bits.trailing_zeros() as usize;
-            bits &= bits - 1;
-            let r = bit_to_reg((w << 6) | tz);
-            if !is_exec_or_vcc(r, p.wave64) {
-                out.insert(r);
+    // Precompute SSA edges `(next_val, Option<kill_exec>)` over `W` `phi`s and `reach`
+    // (`phi` + masked/partial VALU writes). Deliberately skip `body` scratch pass-throughs
+    // (matching `sites::walk_defs`) so body temporaries never mask as walk live-outs.
+    let mut edges: Vec<Vec<(Value, Option<(u32, u32)>)>> = vec![Vec::new(); nv];
+    let mut direct_reads: Vec<(Value, Option<(u32, u32)>)> = Vec::new();
+    let exec_pair_of = |ins: &Inst| -> Option<(u32, u32)> {
+        let lo = canon_lo[ins.read(exec_lo_reg)?.0 as usize];
+        let hi = if p.wave64 {
+            canon_hi[ins.read(exec_hi_reg)?.0 as usize]
+        } else {
+            0
+        };
+        Some((lo, hi))
+    };
+    for (_b, blk) in p.blocks.iter().enumerate().filter(|(b, _)| region.w[*b]) {
+        for ph in &blk.phis {
+            if is_exec_or_vcc(ph.reg, p.wave64) {
+                continue;
             }
+            for (pi, &arg) in ph.args.iter().enumerate() {
+                if let Some(&pred) = blk.preds.get(pi)
+                    && region.w[pred]
+                {
+                    edges[arg.0 as usize].push((ph.value, None));
+                }
+            }
+        }
+    }
+    // Backward SSA dead-ALU pruning inside `reach` (matching `sites.rs:4385`):
+    // a `Valu`/`Sop` instruction (non-`EXEC`-write) none of whose written `Value`s reaches any
+    // non-ALU/branch/`EXEC` effect is dead and does not make its operands live out of `W`.
+    let is_pure_alu = |ins: &Inst| -> bool {
+        matches!(ins.fields, Fields::Valu(_) | Fields::Sop { .. })
+            && !ins.writes.is_empty()
+            && !ins.writes.iter().any(|&(r, _)| is_exec(r, p.wave64))
+    };
+    let mut rev_deps: Vec<Vec<Value>> = vec![Vec::new(); nv];
+    let mut needed = vec![false; nv];
+    let mut nq: Vec<Value> = Vec::new();
+    for &b in &rqueue {
+        let blk = &p.blocks[b];
+        for ph in &blk.phis {
+            let pv = ph.value.0 as usize;
+            for (pi, &arg) in ph.args.iter().enumerate() {
+                if let Some(&pred) = blk.preds.get(pi)
+                    && reach[pred]
+                {
+                    rev_deps[pv].push(arg);
+                }
+            }
+        }
+        for ins in &blk.insts {
+            if is_pure_alu(ins) {
+                let op_reads = ir::operand_reads(p, ins);
+                let mut op_bits = [0u64; 9];
+                for r in op_reads {
+                    let i = reg_bit(r);
+                    op_bits[i >> 6] |= 1u64 << (i & 63);
+                }
+                let is_wl = ins.name() == "v_writelane_b32";
+                for &(_, wv) in &ins.writes {
+                    let wi = wv.0 as usize;
+                    for &(rr, rv) in &ins.reads {
+                        let i = reg_bit(rr);
+                        let in_ops = (op_bits[i >> 6] & (1u64 << (i & 63))) != 0;
+                        if in_ops || (is_wl && ins.write(rr).is_some()) {
+                            rev_deps[wi].push(rv);
+                        }
+                    }
+                }
+            } else {
+                for &(_, rv) in &ins.reads {
+                    let ri = rv.0 as usize;
+                    if !needed[ri] {
+                        needed[ri] = true;
+                        nq.push(rv);
+                    }
+                }
+            }
+        }
+    }
+    let mut ni_q = 0;
+    while ni_q < nq.len() {
+        let v = nq[ni_q];
+        ni_q += 1;
+        for &dep in &rev_deps[v.0 as usize] {
+            let di = dep.0 as usize;
+            if !needed[di] {
+                needed[di] = true;
+                nq.push(dep);
+            }
+        }
+    }
+
+    for &b in &rqueue {
+        let blk = &p.blocks[b];
+        for ph in &blk.phis {
+            if is_exec_or_vcc(ph.reg, p.wave64) {
+                continue;
+            }
+            for (pi, &arg) in ph.args.iter().enumerate() {
+                if let Some(&pred) = blk.preds.get(pi)
+                    && (region.w[pred] || reach[pred])
+                {
+                    edges[arg.0 as usize].push((ph.value, None));
+                }
+            }
+        }
+        for ins in &blk.insts {
+            let op_reads = ir::operand_reads(p, ins);
+            let mut op_bits = [0u64; 9];
+            for r in op_reads {
+                let i = reg_bit(r);
+                op_bits[i >> 6] |= 1u64 << (i & 63);
+            }
+            let is_wl = ins.name() == "v_writelane_b32";
+            let ex_pair = exec_pair_of(ins);
+            let partial_opcode = is_wl
+                || ir::keeps_dst_bits(ins.name())
+                || matches!(&ins.fields, Fields::Valu(v) if v.sdwa.is_some() || v.dpp.is_some());
+            let inst_needed = !is_pure_alu(ins)
+                || ins.writes.iter().any(|&(_, wv)| needed[wv.0 as usize]);
+            for &(r, rv) in &ins.reads {
+                if is_exec_or_vcc(r, p.wave64) {
+                    continue;
+                }
+                let i = reg_bit(r);
+                let in_ops = (op_bits[i >> 6] & (1u64 << (i & 63))) != 0;
+                if in_ops || (is_wl && ins.write(r).is_some()) {
+                    if inst_needed {
+                        direct_reads.push((rv, ex_pair));
+                    }
+                } else if matches!(r, Reg::V(_))
+                    && let Some(wv) = ins.write(r)
+                {
+                    let kill = if partial_opcode { None } else { ex_pair };
+                    edges[rv.0 as usize].push((wv, kill));
+                }
+            }
+        }
+    }
+
+    let mut wi = 0;
+    while wi < work.len() {
+        let v = work[wi];
+        wi += 1;
+        let orig = origin[v.0 as usize];
+        let cur = state[v.0 as usize].unwrap_or(Kills::EMPTY);
+        for &(next, kill) in &edges[v.0 as usize] {
+            let propagated = match kill {
+                Some(kw) => add_kill(cur, kw),
+                None => cur,
+            };
+            let ni = next.0 as usize;
+            let next_state = match state[ni] {
+                None => {
+                    origin[ni] = orig;
+                    Some(propagated)
+                }
+                Some(prev) => {
+                    let merged = intersect_kills(prev, propagated);
+                    if merged == prev {
+                        continue;
+                    }
+                    Some(merged)
+                }
+            };
+            state[ni] = next_state;
+            work.push(next);
+        }
+    }
+
+    let mut out = HashSet::new();
+    for (rv, reader_exec) in direct_reads {
+        let i = rv.0 as usize;
+        if let (Some(r), Some(kills)) = (origin[i], state[i])
+            && !read_killed(kills, reader_exec)
+        {
+            out.insert(r);
         }
     }
     out
@@ -4325,6 +5223,12 @@ fn is_iter_counter(p: &Program, defs: &DefMap, region: &Region, v: u8) -> bool {
                         if d > 6 || !vis.insert(sv) {
                             continue;
                         }
+                        if let Some(&(pb, pk)) = defs.phi.get(&sv) {
+                            for &arg in &p.blocks[pb].phis[pk].args {
+                                work.push((arg, d + 1));
+                            }
+                            continue;
+                        }
                         if let Some(&(db, di)) = defs.inst.get(&sv) {
                             let di_ins = &p.blocks[db].insts[di];
                             if matches!(
@@ -4332,8 +5236,8 @@ fn is_iter_counter(p: &Program, defs: &DefMap, region: &Region, v: u8) -> bool {
                                 "s_cmp_le_u32" | "s_cmp_lt_u32" | "s_cmp_ge_u32" | "s_cmp_gt_u32"
                                     | "v_cmp_gt_u32" | "v_cmp_le_u32" | "v_cmp_lt_u32" | "v_cmp_ge_u32"
                             ) {
-                                // Only match actual loop-cap compares (literal `0xFFFF` or an
-                                // incremented counter operand inside `W`).
+                                // Only match actual loop-cap compares (literal `0xFFFF`/`0xFFFE`
+                                // or an incremented counter operand inside `W`).
                                 let is_cap_cmp = di_ins.reads.iter().any(|&(_, rv)| {
                                     defs.inst.get(&rv).is_some_and(|&(ib, ii)| {
                                         let i_ins = &p.blocks[ib].insts[ii];
@@ -4349,8 +5253,8 @@ fn is_iter_counter(p: &Program, defs: &DefMap, region: &Region, v: u8) -> bool {
                                             }
                                     })
                                 }) || match &di_ins.fields {
-                                    Fields::Valu(v) => v.src.iter().any(|op| sites::constant(op) == Some(0xFFFF)),
-                                    Fields::Sop { src, .. } => src.iter().any(|op| sites::constant(op) == Some(0xFFFF)),
+                                    Fields::Valu(v) => v.src.iter().any(|op| matches!(sites::constant(op), Some(0xFFFF | 0xFFFE))),
+                                    Fields::Sop { src, .. } => src.iter().any(|op| matches!(sites::constant(op), Some(0xFFFF | 0xFFFE))),
                                     _ => false,
                                 };
                                 if is_cap_cmp {
@@ -4530,9 +5434,10 @@ fn classify_outputs_and_loads(
     ray: [u16; 7],
     tv: &TriValues,
     body: Option<&DiscoveredBody>,
+    other_walks: Option<&[bool]>,
 ) -> Option<(Vec<(u8, Meaning)>, Vec<(usize, Field)>, u8)> {
     let body_range = body.map(|b| &b.range);
-    let live = live_out_of_walk(p, region, body_range);
+    let live = live_out_of_walk(p, region, body_range, other_walks);
     let mut outputs: Vec<(u8, Meaning)> = Vec::new();
     let mut hit_reg: Option<u8> = body.map(|b| b.commit_dst);
 
@@ -4595,6 +5500,9 @@ fn classify_outputs_and_loads(
             continue;
         }
         if any_hdr {
+            if body.is_some_and(|bd| bd.candidates.iter().any(|&(cr, _)| cr == v) && v != bd.commit_dst) {
+                return None;
+            }
             ptr_cands.push(v);
             continue;
         }
@@ -4634,6 +5542,10 @@ fn classify_outputs_and_loads(
                     outputs.push((pv, Meaning::Instance));
                 }
             }
+        } else if ptr_cands.len() == 1 && outputs.iter().any(|o| o.1 == Meaning::Instance) {
+            let hv = ptr_cands[0];
+            hit_reg = Some(hv);
+            outputs.push((hv, Meaning::Hit));
         } else {
             return None;
         }
@@ -4643,23 +5555,26 @@ fn classify_outputs_and_loads(
         }
     }
 
-    // Fail closed if `W` writes a `v_writelane_b32` stack register whose first write in `X`
-    // is masked (preserving inactive lanes, e.g. `afeea48b:s0` `v8` at `0x15b8`) and not in
-    // `outputs` — requires lane-sensitive EXEC liveness (`sites::lane_live_in`).
-    for (_b, blk) in p.blocks.iter().enumerate().filter(|(b, _)| region.w[*b]) {
-        for ins in &blk.insts {
-            if ins.name() == "v_writelane_b32"
-                && let Some(&(Reg::V(sv), _)) = ins.writes.first()
-                && !outputs.iter().any(|&(r, _)| r == sv)
-            {
-                if used_as_stack_after_exit(p, region, sv) {
-                    outputs.push((sv, Meaning::Stack));
-                } else if p.blocks[region.x]
-                    .insts
-                    .first()
-                    .is_some_and(|xi| xi.write(Reg::V(sv)).is_some() && xi.read(Reg::V(sv)).is_some())
+    // Fail closed on body-less walks if `W` writes a `v_writelane_b32` stack register whose
+    // first write in `X` is masked (preserving inactive lanes, e.g. `afeea48b:s0` `v8` at
+    // `0x15b8`) and not in `outputs` — requires lane-sensitive EXEC liveness.
+    // (`sites::meanings_check` forbids `Meaning::Stack` on sites with a candidate body.)
+    if body.is_none() {
+        for (_b, blk) in p.blocks.iter().enumerate().filter(|(b, _)| region.w[*b]) {
+            for ins in &blk.insts {
+                if ins.name() == "v_writelane_b32"
+                    && let Some(&(Reg::V(sv), _)) = ins.writes.first()
+                    && !outputs.iter().any(|&(r, _)| r == sv)
                 {
-                    return None;
+                    if used_as_stack_after_exit(p, region, sv) {
+                        outputs.push((sv, Meaning::Stack));
+                    } else if p.blocks[region.x]
+                        .insts
+                        .first()
+                        .is_some_and(|xi| xi.write(Reg::V(sv)).is_some() && xi.read(Reg::V(sv)).is_some())
+                    {
+                        return None;
+                    }
                 }
             }
         }
@@ -4675,6 +5590,25 @@ fn classify_outputs_and_loads(
     }
     if outputs.iter().filter(|o| o.1 == Meaning::Hit).count() != 1 {
         return None;
+    }
+
+    // Match `sites::check_body`: fail closed if a candidate body writes any non-`Hit` output
+    // register (`a41f0b55:s0` `V(57)`).
+    if let Some(br) = body_range {
+        for &(r, m) in &outputs {
+            if m != Meaning::Hit
+                && p.blocks.iter().enumerate().any(|(b, blk)| {
+                    br.blocks[b]
+                        && blk
+                            .insts
+                            .iter()
+                            .enumerate()
+                            .any(|(i, ins)| br.contains(b, i) && ins.write(Reg::V(r)).is_some())
+                })
+            {
+                return None;
+            }
+        }
     }
 
     // Discover post-X committed field loads (allowed on candidate-body walks AND extended
@@ -4715,6 +5649,9 @@ struct CandidateLift {
     site: Site,
     ssa: DynamicSsa,
     walk: Vec<bool>,
+    entry_block: usize,
+    exit_block: usize,
+    body_range: Option<BodyRange>,
     multiblock_body: bool,
     loads_vec: Vec<(usize, Field)>,
 }
@@ -5080,6 +6017,7 @@ fn lift_one_test(
     cfg: &Cfg,
     defs: &DefMap,
     test_site: (usize, usize),
+    other_walks: Option<&[bool]>,
 ) -> Option<(CandidateLift, Vec<(usize, usize)>)> {
     let Some(region) = discover_region(p, cfg, test_site) else {
         STAT_REJECT_REGION.fetch_add(1, Ordering::Relaxed);
@@ -5104,7 +6042,7 @@ fn lift_one_test(
     };
     let tv = analyze_tri_values(p, cfg, defs, &region, dst);
     let body = discover_body(p, cfg, defs, &region, &tv);
-    let lane_flags = discover_lane_flags(p, cfg, &region, body.as_ref().map(|b| &b.range));
+    let lane_flags = discover_lane_flags(p, cfg, defs, &region, body.as_ref().map(|b| &b.range));
     let Some(tmin) = discover_tmin(
         p,
         cfg,
@@ -5124,7 +6062,7 @@ fn lift_one_test(
         return None;
     };
     let Some((outputs, loads, hit_reg)) =
-        classify_outputs_and_loads(p, cfg, defs, &region, ray, &tv, body.as_ref())
+        classify_outputs_and_loads(p, cfg, defs, &region, ray, &tv, body.as_ref(), other_walks)
     else {
         STAT_REJECT_OUTPUTS.fetch_add(1, Ordering::Relaxed);
         return None;
@@ -5144,6 +6082,7 @@ fn lift_one_test(
         return None;
     };
 
+    let body_range = body.as_ref().map(|b| b.range.clone());
     let multiblock_body = body.as_ref().is_some_and(|b| b.multiblock);
     let body_site = body.map(|b| Body {
         c: b.c_off,
@@ -5201,6 +6140,9 @@ fn lift_one_test(
             site,
             ssa,
             walk: region.w,
+            entry_block: region.e,
+            exit_block: region.x,
+            body_range,
             multiblock_body,
             loads_vec: loads,
         },
@@ -5440,6 +6382,7 @@ mod tests {
         w[last_idx] = 125 << 25 | 32;
         if with_t_out {
             w.extend(buffer_store_dword(8, 16));
+            w.extend(buffer_store_dword(28, 16));
         } else {
             w.extend(buffer_store_dword(28, 16));
         }
@@ -6870,6 +7813,198 @@ mod tests {
         );
     }
 
+    const fn s_cmp_lt_i32(src0: u32, src1: u32) -> u32 {
+        0xBF00_0000 | 0x04 << 16 | src1 << 8 | src0
+    }
+    const fn v_bfe_u32(vdst: u32, src0: u32, src1: u32, src2: u32) -> [u32; 2] {
+        [0xD548_0000 | vdst, src2 << 18 | src1 << 9 | src0]
+    }
+    const fn v_bfe_i32(vdst: u32, src0: u32, src1: u32, src2: u32) -> [u32; 2] {
+        [0xD549_0000 | vdst, src2 << 18 | src1 << 9 | src0]
+    }
+    const fn v_writelane_b32(vdst: u32, src0: u32, src1: u32) -> [u32; 2] {
+        [0xD761_0000 | vdst, src1 << 9 | src0]
+    }
+
+    #[test]
+    fn ns3_51_lane_flags_bfe_i32_and_uncond_0x204() {
+        // 1. `v_bfe_i32 v5, v2, 4, 2` + unconditional `v_or_b32 v2, 0x204, v1` (in pre-header
+        //    BB#0, keeping v2 walk-invariant in BB#1) disambiguates against an unrelated
+        //    candidate `v3` tested only with `v_bfe_u32 v6, v3, 4, 2`.
+        let mut w: Vec<u32> = Vec::new();
+        w.push(v_or_b32(2, 1, 255));
+        w.push(ACCEPT_FIRST_HIT_AND_END_SEARCH | SKIP_PROCEDURAL_PRIMITIVES);
+        w.push(v_mov_b32(3, 128));
+        let br_e = w.len();
+        w.push(0); // jump to BB#1 (walk block)
+        let e_idx = w.len();
+        w[br_e] = s_branch(((e_idx as i32) - (br_e as i32 + 1)) as i16);
+        w.extend(v_bfe_i32(5, 256 + 2, 128 + 4, 128 + 2));
+        w.extend(v_bfe_u32(6, 256 + 3, 128 + 4, 128 + 2));
+        w.push(S_ENDPGM);
+        let (_, p) = make_cs_native(w, false);
+        let cfg = Cfg::build(&p);
+        let defs = DefMap::build(&p);
+        let eb = sites::block_at(&p, e_idx * 4).expect("walk block");
+        let mut region_w = vec![false; p.blocks.len()];
+        region_w[eb] = true;
+        let region = Region {
+            e: eb,
+            x: p.blocks.len(),
+            test: (eb, 0),
+            bottom: None,
+            w: region_w,
+        };
+        let lf = discover_lane_flags(&p, &cfg, &defs, &region, None);
+        assert_eq!(lf, Some(2), "unique unconditional 0x204 candidate must win");
+        assert_eq!(
+            lane_flags_uncond_const_bits(&p, &defs, &region, 2),
+            ACCEPT_FIRST_HIT_AND_END_SEARCH | SKIP_PROCEDURAL_PRIMITIVES
+        );
+        assert_eq!(
+            lane_flags_uncond_const_bits(&p, &defs, &region, 3),
+            0,
+            "non-0x204 lane_flags must report 0 (clears 0x4 per W18D-5)"
+        );
+
+        // 2. Fail-closed negative: two equally qualified candidates with no 0x204 disambiguator.
+        let mut w_amb: Vec<u32> = Vec::new();
+        w_amb.extend(v_bfe_i32(5, 256 + 2, 128 + 4, 128 + 2));
+        w_amb.extend(v_bfe_i32(6, 256 + 3, 128 + 4, 128 + 2));
+        w_amb.push(S_ENDPGM);
+        let (_, p_amb) = make_cs_native(w_amb, false);
+        let cfg_amb = Cfg::build(&p_amb);
+        let defs_amb = DefMap::build(&p_amb);
+        let mut rw_amb = vec![false; p_amb.blocks.len()];
+        rw_amb[0] = true;
+        let reg_amb = Region {
+            e: 0,
+            x: p_amb.blocks.len(),
+            test: (0, 0),
+            bottom: None,
+            w: rw_amb,
+        };
+        assert_eq!(
+            discover_lane_flags(&p_amb, &cfg_amb, &defs_amb, &reg_amb, None),
+            None,
+            "ambiguous lane_flags candidates must fail closed"
+        );
+    }
+
+    #[test]
+    fn ns3_51_live_out_exec_subset_dead_alu_and_writelane() {
+        // Walk block 0 defines v10 (overwritten under E1 then read under E1 -> killed),
+        // v11 (overwritten under E1 then read after restoring E0 -> LIVE),
+        // v12 (read only by dead pure ALU -> pruned),
+        // v13 (partial v_writelane_b32 under E1 -> LIVE).
+        let mut w: Vec<u32> = Vec::new();
+        // BB#0 (walk): define v10, v11, v12, v13
+        w.push(v_mov_b32(10, 129));
+        w.push(v_mov_b32(11, 130));
+        w.push(v_mov_b32(12, 131));
+        w.push(v_mov_b32(13, 132));
+        let br_x = w.len();
+        w.push(0); // jump to BB#1 (X)
+        let x_idx = w.len();
+        w[br_x] = s_branch(((x_idx as i32) - (br_x as i32 + 1)) as i16);
+        // BB#1 (X): dead ALU read of v12; narrow E0 -> E1; kill v10 under E1; read v10 under E1;
+        // kill v11 under E1; partial writelane v13; restore E0; store v11.
+        w.push(v_add_co_u32_imm(20, 12, 129)); // dead pure ALU reading v12
+        w.push(s_and_saveexec_b32(13, VCC_LO));
+        w.push(v_mov_b32(10, 128));
+        w.push(v_mov_b32(11, 128));
+        w.extend(v_writelane_b32(13, 129, 128));
+        w.extend(s_load_dwordx4(16, 4));
+        let last = w.len() - 1;
+        w[last] = 125 << 25 | 32;
+        w.extend(buffer_store_dword(10, 16)); // read v10 under E1 (killed!)
+        w.push(s_mov_b32(EXEC_LO, 13)); // restore E0
+        w.extend(buffer_store_dword(11, 16)); // read v11 under E0 (LIVE!)
+        w.extend(buffer_store_dword(13, 16)); // read v13 under E0 (LIVE!)
+        w.push(S_ENDPGM);
+
+        let (_, p) = make_cs_native(w, false);
+        let xb = sites::block_at(&p, x_idx * 4).expect("X block");
+        let mut rw = vec![false; p.blocks.len()];
+        rw[0] = true;
+        let reg = Region {
+            e: 0,
+            x: xb,
+            test: (0, 0),
+            bottom: None,
+            w: rw,
+        };
+        let live = live_out_of_walk(&p, &reg, None, None);
+        assert!(
+            !live.contains(&Reg::V(10)),
+            "v10 overwritten under E1 and read under E1 must be killed: {live:?}"
+        );
+        assert!(
+            live.contains(&Reg::V(11)),
+            "v11 overwritten under E1 and read under restored E0 must stay live: {live:?}"
+        );
+        assert!(
+            !live.contains(&Reg::V(12)),
+            "v12 read only by dead pure ALU must be pruned: {live:?}"
+        );
+        assert!(
+            live.contains(&Reg::V(13)),
+            "v13 touched by v_writelane_b32 must stay live: {live:?}"
+        );
+
+        // With `other_walks` marking X itself excluded, nothing escapes.
+        let mut ow = vec![false; p.blocks.len()];
+        ow[xb] = true;
+        assert!(live_out_of_walk(&p, &reg, None, Some(&ow)).is_empty());
+    }
+
+    #[test]
+    fn ns3_51_signed_mask_0x80_and_side_offset_helpers() {
+        // Signed `s_cmp_lt_i32 s10, 0` on instance mask tests sign bit `0x80`.
+        // Also verify `side_field_offset` accepts aligned `4..=60 | 112` and rejects `0`/`3`/`116`.
+        let mut w: Vec<u32> = Vec::new();
+        w.push(s_cmp_lt_i32(10, 128));
+        w.push(s_add_u32(11, 10, 128 + 4)); // +4 (valid field offset)
+        w.push(s_add_u32(12, 10, 255)); // +112 (valid InstanceIndex offset)
+        w.push(112);
+        w.push(s_add_u32(13, 10, 128 + 3)); // +3 (unaligned -> None)
+        w.push(s_add_u32(14, 10, 255)); // +116 (out of range -> None)
+        w.push(116);
+        w.push(S_ENDPGM);
+        let (_, p) = make_cs_native(w, false);
+        let cfg = Cfg::build(&p);
+        let defs = DefMap::build(&p);
+        let mut rw = vec![false; p.blocks.len()];
+        rw[0] = true;
+        let reg = Region {
+            e: 0,
+            x: p.blocks.len(),
+            test: (0, 0),
+            bottom: None,
+            w: rw,
+        };
+        let seed_val = p.blocks[0].insts[0].read(Reg::S(10)).expect("s10 read");
+        let seeds: HashSet<Value> = [seed_val].into_iter().collect();
+        assert_eq!(
+            discover_mask_from_seeds(&p, &cfg, &defs, &reg, None, seeds),
+            Some((SsaU32::Const(0x80), false))
+        );
+        // Fail-closed negative: empty seed set yields None.
+        assert_eq!(
+            discover_mask_from_seeds(&p, &cfg, &defs, &reg, None, HashSet::new()),
+            None
+        );
+
+        let v4 = p.blocks[0].insts[1].write(Reg::S(11)).expect("s11 write");
+        let v112 = p.blocks[0].insts[2].write(Reg::S(12)).expect("s12 write");
+        let v3 = p.blocks[0].insts[3].write(Reg::S(13)).expect("s13 write");
+        let v116 = p.blocks[0].insts[4].write(Reg::S(14)).expect("s14 write");
+        assert_eq!(side_field_offset(&p, &defs, v4, 4), Some(4));
+        assert_eq!(side_field_offset(&p, &defs, v112, 4), Some(112));
+        assert_eq!(side_field_offset(&p, &defs, v3, 4), None);
+        assert_eq!(side_field_offset(&p, &defs, v116, 4), None);
+    }
+
     fn diagnose_one_site(
         p: &Program,
         res: &Resources,
@@ -6943,7 +8078,12 @@ mod tests {
         };
         let tv = analyze_tri_values(p, cfg, defs, &region, dst);
         let body = discover_body(p, cfg, defs, &region, &tv);
-        let lane_flags = discover_lane_flags(p, cfg, &region, body.as_ref().map(|b| &b.range));
+        let lane_flags = discover_lane_flags(p, cfg, defs, &region, body.as_ref().map(|b| &b.range));
+        let body_why = if body.is_none() {
+            diagnose_body_failure(p, cfg, defs, &region, &tv)
+        } else {
+            String::new()
+        };
         let Some(_tmin) = discover_tmin(
             p,
             cfg,
@@ -6953,18 +8093,18 @@ mod tests {
             &tv,
             body.as_ref().map(|b| &b.range),
         ) else {
-            return format!("rej_tmin(body={},tv_t={},rcp={})", body.is_some(), tv.t.len(), tv.rcp_denom.len());
+            return format!("rej_tmin(body={},tv_t={},rcp={},bw={body_why})", body.is_some(), tv.t.len(), tv.rcp_denom.len());
         };
         let Some(_mask) =
             discover_mask_ssa(p, cfg, defs, &region, body.as_ref().map(|b| &b.range))
         else {
-            return format!("rej_mask(body={})", body.is_some());
+            return format!("rej_mask(body={},bw={body_why})", body.is_some());
         };
         let Some((_outputs, _loads, hit_reg)) =
-            classify_outputs_and_loads(p, cfg, defs, &region, ray, &tv, body.as_ref())
+            classify_outputs_and_loads(p, cfg, defs, &region, ray, &tv, body.as_ref(), None)
         else {
             let body_range = body.as_ref().map(|b| &b.range);
-            let live = live_out_of_walk(p, &region, body_range);
+            let live = live_out_of_walk(p, &region, body_range, None);
             let mut live_s: Vec<Reg> = live.into_iter().collect();
             live_s.sort_unstable();
             let mut detail = Vec::new();
@@ -7061,10 +8201,72 @@ mod tests {
             if detail.is_empty() && hit_reg.is_none() {
                 detail.push("no_hit".to_string());
             } else if detail.is_empty() {
-                detail.push(format!("post_x_load_or_dup_hit(body={})", body.is_some()));
+                // Pinpoint which post-classification check failed inside `classify_outputs_and_loads`.
+                let mut reason = "other".to_string();
+                if let Some(hr) = hit_reg {
+                    for (_b, blk) in p.blocks.iter().enumerate().filter(|(b, _)| region.w[*b]) {
+                        for ins in &blk.insts {
+                            if ins.name() == "v_writelane_b32"
+                                && let Some(&(Reg::V(sv), _)) = ins.writes.first()
+                                && sv != hr
+                                && !live_s.contains(&Reg::V(sv))
+                                && !used_as_stack_after_exit(p, &region, sv)
+                                && p.blocks[region.x].insts.first().is_some_and(|xi| {
+                                    xi.write(Reg::V(sv)).is_some() && xi.read(Reg::V(sv)).is_some()
+                                })
+                            {
+                                reason = format!("masked_stack_v{sv}");
+                            }
+                        }
+                    }
+                    if reason == "other" {
+                        // Replay `classify_field_loads_in` to report offending `global_load_dword`.
+                        let br = body.as_ref().map(|b| &b.range);
+                        let mut dummy_out: Vec<(u8, Meaning)> = vec![(hr, Meaning::Hit)];
+                        let dr = BodyRange { c: (usize::MAX, 0), j: (usize::MAX, 0), blocks: vec![false; p.blocks.len()] };
+                        let cr = br.unwrap_or(&dr);
+                        for r in &live_s {
+                            if let Reg::V(v) = *r && v != hr {
+                                if is_reg_in_value_set(p, &region.w, cr, v, &tv.hit_kind) {
+                                    dummy_out.push((v, Meaning::HitKind));
+                                } else if is_reg_in_value_set(p, &region.w, cr, v, &tv.bary_i) {
+                                    dummy_out.push((v, Meaning::BaryI));
+                                } else if is_reg_in_value_set(p, &region.w, cr, v, &tv.bary_j) {
+                                    dummy_out.push((v, Meaning::BaryJ));
+                                } else if used_as_instance_ptr_after_exit(p, cfg, defs, &region, v) {
+                                    dummy_out.push((v, Meaning::Instance));
+                                }
+                            }
+                        }
+                        let mut tv_vals = collect_body_ptr_values_for(p, &region.w, br, &dummy_out, Meaning::Hit);
+                        let mut iv_vals = collect_body_ptr_values_for(p, &region.w, br, &dummy_out, Meaning::Instance);
+                        let mut bv_vals = HashSet::new();
+                        let out_insts: Vec<&Inst> = cfg.rpo.iter().filter(|&&b| !region.w[b]).flat_map(|&b| p.blocks[b].insts.iter()).collect();
+                        if classify_field_loads_in(p, defs, &out_insts, &mut tv_vals, &mut iv_vals, &mut bv_vals, true, true).is_none() {
+                            for &ins in &out_insts {
+                                if ins.name().starts_with("global_load_dword") {
+                                    let to = const_offset_from(p, defs, ins, &tv_vals);
+                                    let io = const_offset_from(p, defs, ins, &iv_vals);
+                                    let bo = const_offset_from(p, defs, ins, &bv_vals);
+                                    if to.is_some() || io.is_some() || bo.is_some() {
+                                        let o = to.or(io).or(bo).unwrap_or(-1);
+                                        if !matches!(o, 0..=60 | 112) {
+                                            reason = format!("load@{:#x}(t={to:?},i={io:?},b={bo:?})", ins.machine.offset);
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            if reason == "other" {
+                                reason = "post_x_load_none".to_string();
+                            }
+                        }
+                    }
+                }
+                detail.push(format!("post_x(body={},why={reason})", body.is_some()));
             }
             return format!(
-                "rej_out(body={},live={},bad={})",
+                "rej_out(body={},live={},bad={},bw={body_why})",
                 body.is_some(),
                 live_s.len(),
                 detail.join(",")
@@ -7082,11 +8284,156 @@ mod tests {
             lane_flags,
         ) else {
             return format!(
-                "rej_flags(body={},lane_flags={lane_flags:?})",
+                "rej_flags(body={},lane_flags={lane_flags:?},bw={body_why})",
                 body.is_some()
             );
         };
         "ok".to_string()
+    }
+
+    fn diagnose_body_failure(
+        p: &Program,
+        cfg: &Cfg,
+        defs: &DefMap,
+        region: &Region,
+        tv: &TriValues,
+    ) -> String {
+        let mut notes: Vec<String> = Vec::new();
+        for &jb in &cfg.rpo {
+            if !region.w[jb] || jb == region.e {
+                continue;
+            }
+            let insts = &p.blocks[jb].insts;
+            for (sel_i, sel) in insts.iter().enumerate() {
+                if sel.name() != "v_cndmask_b32" {
+                    continue;
+                }
+                let Fields::Valu(sv) = &sel.fields else {
+                    continue;
+                };
+                if !plain_valu(sv) || sv.src[0] == sv.src[1] {
+                    continue;
+                }
+                let mask_reg = match sv.src.get(2) {
+                    Some(&Operand::Scalar { code, .. }) => Reg::S(code),
+                    _ => Reg::S(VCC),
+                };
+                let Some(mask_val) = sel.read(mask_reg) else {
+                    continue;
+                };
+                let Some(&(cb, ci)) = defs.inst.get(&mask_val) else {
+                    continue;
+                };
+                if cb != jb || ci > sel_i {
+                    continue;
+                }
+                let cmp = &p.blocks[cb].insts[ci];
+                if !matches!(
+                    cmp.name(),
+                    "v_cmp_eq_u32" | "v_cmp_eq_i32" | "v_cmp_ne_u32" | "v_cmp_ne_i32"
+                ) {
+                    continue;
+                }
+                let Fields::Valu(cv) = &cmp.fields else {
+                    continue;
+                };
+                let val = match (&cv.src[0], &cv.src[1]) {
+                    (&Operand::Vector { .. }, c) | (c, &Operand::Vector { .. }) => sites::constant(c),
+                    _ => None,
+                };
+                let (Some(Reg::V(dst_reg)), Some(val)) = (sel.writes.first().map(|w| w.0), val) else {
+                    continue;
+                };
+                let (&Operand::Vector { reg: r0, dwords: 1 }, &Operand::Vector { reg: r1, dwords: 1 }) =
+                    (&sv.src[0], &sv.src[1])
+                else {
+                    continue;
+                };
+                let cand_reg = if r0 == dst_reg && r1 != dst_reg {
+                    r1
+                } else if r1 == dst_reg && r0 != dst_reg {
+                    r0
+                } else if val == u32::MAX || val == 0xFE {
+                    r1
+                } else {
+                    continue;
+                };
+                let is_attr = sel.read(Reg::V(cand_reg)).is_some_and(|v| {
+                    tv.t.contains(&v) || tv.hit_kind.contains(&v) || tv.bary_i.contains(&v) || tv.bary_j.contains(&v)
+                });
+                if is_attr {
+                    continue;
+                }
+                let mut bad_reads = Vec::new();
+                let mut dom = cfg.idom[jb];
+                let mut steps = 0;
+                while dom != usize::MAX && dom != jb && region.w[dom] && dom != region.e && steps < 6 {
+                    steps += 1;
+                    if let Some(blocks) = slice_multiblock_body(p, cfg, &region.w, dom, jb) {
+                        let range = BodyRange {
+                            c: (dom, 0),
+                            j: (jb, ci),
+                            blocks,
+                        };
+                        let wdefs = collect_defs_outside_body(p, &region.w, &range);
+                        let exposed: Vec<Reg> = upward_exposed_reads(p, cfg, &range)
+                            .into_iter()
+                            .filter(|r| wdefs.contains(r))
+                            .collect();
+                        let binsts: Vec<&Inst> = cfg
+                            .rpo
+                            .iter()
+                            .filter(|&&b| range.blocks[b])
+                            .flat_map(|&b| {
+                                let from = if b == dom { 0 } else { 0 };
+                                let to = if b == jb { ci } else { p.blocks[b].insts.len() };
+                                p.blocks[b].insts[from..to].iter()
+                            })
+                            .collect();
+                        let mut miss = Vec::new();
+                        for r in exposed {
+                            let ok = match r {
+                                Reg::V(v) => {
+                                    v == cand_reg
+                                        || is_reg_in_value_set(p, &region.w, &range, v, &tv.t)
+                                        || is_reg_in_value_set(p, &region.w, &range, v, &tv.hit_kind)
+                                        || is_reg_in_value_set(p, &region.w, &range, v, &tv.bary_i)
+                                        || is_reg_in_value_set(p, &region.w, &range, v, &tv.bary_j)
+                                        || (is_reg_in_value_set(p, &region.w, &range, v, &tv.rcp_denom)
+                                            && used_only_as_facing_in_body(p, &binsts, v))
+                                        || is_instance_ptr_in_body_range(p, cfg, defs, &region.w, &range, v)
+                                }
+                                Reg::S(s) if s < VCC => {
+                                    is_scalar_winding_in_body(&binsts, s, &tv.hit_kind)
+                                        || is_scalar_instance_in_body(&binsts, s)
+                                        || is_scalar_offset_in_body(p, defs, &binsts, s)
+                                }
+                                _ => false,
+                            };
+                            if !ok {
+                                miss.push(format!("{r:?}"));
+                            }
+                        }
+                        if miss.len() <= 4 {
+                            bad_reads.push(format!("d{:#x}:miss={}", p.blocks[dom].offset, miss.join("+")));
+                        }
+                    }
+                    let next = cfg.idom[dom];
+                    if next == dom {
+                        break;
+                    }
+                    dom = next;
+                }
+                if !bad_reads.is_empty() && notes.len() < 3 {
+                    notes.push(format!("sel@{:#x}(c=v{cand_reg},k={val:#x}):[{}]", sel.machine.offset, bad_reads.join("|")));
+                }
+            }
+        }
+        if notes.is_empty() {
+            "no_cand_sel".to_string()
+        } else {
+            notes.join(";")
+        }
     }
 
     fn site_field_diffs(t: &Site, l: &Site) -> Vec<String> {
@@ -7125,9 +8472,9 @@ mod tests {
                     && tb.j == lb.j
                     && tb.decision == lb.decision
                     && tb.commit == lb.commit
-                    && tb.candidates == lb.candidates
+                    && sorted_outputs(tb.candidates) == sorted_outputs(lb.candidates)
                     && tb.loads == lb.loads
-                    && tb.scalars == lb.scalars
+                    && sorted_outputs(tb.scalars) == sorted_outputs(lb.scalars)
             }
             _ => false,
         };
@@ -7188,6 +8535,42 @@ mod tests {
         for n in 0..sites::sites_listed() {
             if let (Some((h, _, _, _)), Some(s)) = (sites::counter_site(n), sites::site(n as u32)) {
                 table_by_hash.entry(h).or_default().push(s);
+            }
+        }
+
+        if let Ok(catalog_path) = std::env::var("LARP_VERIFY_BVH_CATALOG") {
+            let _ = std::fs::create_dir_all(&dir);
+            let mut need: HashSet<u64> = table_by_hash
+                .keys()
+                .copied()
+                .filter(|h| !std::path::Path::new(&dir).join(format!("{h:016x}.bin")).exists())
+                .collect();
+            if !need.is_empty() {
+                let bytes = std::fs::read(&catalog_path).expect("read LARP_VERIFY_BVH_CATALOG");
+                let mut rest = bytes.strip_prefix(b"VICPSHD1").expect("VICPSHD1 magic");
+                let mut extracted = 0usize;
+                while let Some((len, tail)) = rest.split_first_chunk::<4>() {
+                    let n = u32::from_le_bytes(*len) as usize;
+                    let Some((c_bytes, tail)) = tail.split_at_checked(n) else {
+                        break;
+                    };
+                    if let Ok(c) = crate::dxbc::Container::parse(c_bytes) {
+                        let h = super::super::by_hash::hash(&c);
+                        if need.remove(&h) {
+                            let out_path = std::path::Path::new(&dir).join(format!("{h:016x}.bin"));
+                            std::fs::write(out_path, c_bytes).expect("write extracted rt bin");
+                            extracted += 1;
+                            if need.is_empty() {
+                                break;
+                            }
+                        }
+                    }
+                    rest = tail;
+                }
+                eprintln!(
+                    "EXTRACTED {extracted} retail RT shader(s) from {catalog_path}; missing={}",
+                    need.len()
+                );
             }
         }
 
