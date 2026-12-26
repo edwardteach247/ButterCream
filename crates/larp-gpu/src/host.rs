@@ -1412,6 +1412,29 @@ static COPY_STREAM_CV: std::sync::Condvar = std::sync::Condvar::new();
 static COPY_SUBMITTED_LOCK: Mutex<()> = Mutex::new(());
 static COPY_SUBMITTED_CV: std::sync::Condvar = std::sync::Condvar::new();
 static COPY_WAITER_ACTIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static COPY_SIGNALS_COALESCED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+const MAX_COALESCE_BATCHES: usize = 8;
+
+#[inline]
+fn can_coalesce_batch_signal(next: &CopyJob) -> bool {
+    matches!(
+        next,
+        CopyJob::Batch {
+            use_stream: false,
+            wait_tiles_fence: 0,
+            wait_copy_fence: 0,
+            order_waits: None,
+            reader_waits: [0, 0],
+            ahead_waits: [0, 0],
+            ..
+        }
+    )
+}
+
+#[inline]
+fn should_defer_batch_signal(use_stream: bool, pending: usize, next_coalesceable: bool) -> bool {
+    !use_stream && pending < MAX_COALESCE_BATCHES && next_coalesceable
+}
 /// Per-texture `upload_required` telemetry: `[gpu_waits_emitted, async_uploads_bypassed]`.
 static UPLOAD_WAITS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
@@ -1561,6 +1584,13 @@ fn copy_submit_worker(is_stream_worker: bool) {
             THREAD_PRIORITY_ABOVE_NORMAL
         };
         let _ = SetThreadPriority(GetCurrentThread(), prio);
+    }
+    if !is_stream_worker {
+        tracing::info!(
+            prio = "above_normal",
+            max_coalesce = MAX_COALESCE_BATCHES,
+            "copy queue: larp-copy-frame batch-signal coalescing active"
+        );
     }
     let Some(host) = host() else {
         return;
@@ -1830,8 +1860,13 @@ fn copy_submit_worker(is_stream_worker: bool) {
         }
     };
 
+    let mut pending_retires: Vec<CopyRetire> = Vec::with_capacity(MAX_COALESCE_BATCHES);
+    let mut pre_popped: Option<CopyJob> = None;
+
     loop {
-        let job = if is_stream_worker {
+        let job = if let Some(j) = pre_popped.take() {
+            j
+        } else if is_stream_worker {
             let mut q = COPY_STREAM_JOBS.lock().unwrap_or_else(|e| e.into_inner());
             if q.is_empty() {
                 drop(q);
@@ -2219,7 +2254,53 @@ fn copy_submit_worker(is_stream_worker: bool) {
                     host.stream_copy_sent.store(signal_val, Ordering::Release);
                     COPY_COUNTS[COPY_SIGNAL_COUNT].fetch_add(1, Ordering::Relaxed);
                     host.stream_copy_submitted.store(signal_val, Ordering::SeqCst);
+                    notify_copy_submitted();
                 } else {
+                    // Build retirement entry first so wait-free consecutive `COPY_FRAME`
+                    // batches can share one trailing `copy_fence.Signal(last_val)` and one
+                    // `notify_copy_submitted()` wakeup without dropping lock ordering.
+                    let mut retired_bytes: usize = pieces
+                        .iter()
+                        .fold(0usize, |acc, c| acc.saturating_add(c.len as usize));
+                    for send in &up {
+                        if send.own_buffer() {
+                            retired_bytes = retired_bytes.saturating_add(send.len as usize);
+                        }
+                    }
+                    if let Some((ref queued, ..)) = heap {
+                        for q in queued {
+                            if q.own_buffer.is_some() {
+                                retired_bytes = retired_bytes.saturating_add(q.len as usize);
+                            }
+                        }
+                    }
+                    if let Some(ref staged) = staged_dir {
+                        retired_bytes = retired_bytes.saturating_add(staged.bytes);
+                    }
+                    let entry = CopyRetire {
+                        fence_val: signal_val,
+                        leases: job_leases,
+                        bytes: retired_bytes,
+                        payload: Box::new((up, heap, pieces, staged_dir)),
+                    };
+                    if pending_retires.len() < MAX_COALESCE_BATCHES {
+                        let mut q = COPY_FRAME_JOBS.lock().unwrap_or_else(|e| e.into_inner());
+                        let next_ok = q.0.front().is_some_and(can_coalesce_batch_signal);
+                        if should_defer_batch_signal(false, pending_retires.len(), next_ok) {
+                            pre_popped = q.0.pop_front();
+                            drop(q);
+                            pending_retires.push(entry);
+                            let n = COPY_SIGNALS_COALESCED.fetch_add(1, Ordering::Relaxed) + 1;
+                            if n == 1 || n % 1000 == 0 {
+                                tracing::info!(
+                                    coalesced = n,
+                                    pending = pending_retires.len(),
+                                    "copy queue: coalesced queued CopyJob::Batch fence signal"
+                                );
+                            }
+                            continue;
+                        }
+                    }
                     // SAFETY: our copy queue and its fence.
                     if let Err(e) = unsafe { queue_signal(&host.copy_queue, &host.copy_fence, signal_val) } {
                         fail(format_args!("the copy queue's fence could not be signalled ({e})"));
@@ -2227,8 +2308,16 @@ fn copy_submit_worker(is_stream_worker: bool) {
                     host.copy_sent.store(signal_val, Ordering::Release);
                     COPY_COUNTS[COPY_SIGNAL_COUNT].fetch_add(1, Ordering::Relaxed);
                     host.copy_submitted.store(signal_val, Ordering::SeqCst);
+                    notify_copy_submitted();
+                    let mut retire = COPY_RETIREMENTS.lock().unwrap_or_else(|e| e.into_inner());
+                    for mut r in pending_retires.drain(..) {
+                        r.fence_val = signal_val;
+                        retire.push_back(r);
+                    }
+                    retire.push_back(entry);
+                    COPY_RETIREMENTS_COUNT.store(retire.len(), Ordering::Release);
+                    continue;
                 }
-                notify_copy_submitted();
                 let mut retired_bytes: usize = pieces
                     .iter()
                     .fold(0usize, |acc, c| acc.saturating_add(c.len as usize));
@@ -2253,15 +2342,9 @@ fn copy_submit_worker(is_stream_worker: bool) {
                     bytes: retired_bytes,
                     payload: Box::new((up, heap, pieces, staged_dir)),
                 };
-                if use_stream {
-                    let mut retire = STREAM_COPY_RETIREMENTS.lock().unwrap_or_else(|e| e.into_inner());
-                    retire.push_back(entry);
-                    STREAM_COPY_RETIREMENTS_COUNT.store(retire.len(), Ordering::Release);
-                } else {
-                    let mut retire = COPY_RETIREMENTS.lock().unwrap_or_else(|e| e.into_inner());
-                    retire.push_back(entry);
-                    COPY_RETIREMENTS_COUNT.store(retire.len(), Ordering::Release);
-                }
+                let mut retire = STREAM_COPY_RETIREMENTS.lock().unwrap_or_else(|e| e.into_inner());
+                retire.push_back(entry);
+                STREAM_COPY_RETIREMENTS_COUNT.store(retire.len(), Ordering::Release);
             }
             CopyJob::FrameTextureCopyList {
                 list,
@@ -3141,6 +3224,8 @@ fn copy_runs_core(n: usize, get: impl Fn(usize) -> (usize, u64, u64)) -> Vec<Vec
 
 #[cfg(test)]
 mod copy_runs_tests;
+#[cfg(test)]
+mod copy_coalesce_tests;
 
 /// The report's line of the copy queue, per frame: copies and
 /// megabytes by [`CopyClass`], lists and fence signals, and the host
