@@ -22,8 +22,8 @@
 //! IEEE-754 finite check used for Wine/vkd3d-shader compatibility.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::{AcqRel, Relaxed}};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -343,10 +343,44 @@ struct Key {
     size: [u32; 2],
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SanitizeInitial {
+    Enhanced(D3D12_BARRIER_LAYOUT),
+    LegacyCommon(D3D12_RESOURCE_STATES),
+}
+
+/// Selects the initial creation layout/state for sanitize output textures so
+/// Enhanced Barriers (`record_state_transitions7`) never trigger legacy interop
+/// `id=1350`: `CreateCommittedResource3(LAYOUT_SHADER_RESOURCE)` when
+/// `ID3D12Device10` is available, or legacy `CreateCommittedResource(COMMON)`
+/// otherwise.
+#[inline]
+const fn sanitize_initial_state(has_device10: bool) -> SanitizeInitial {
+    if has_device10 {
+        SanitizeInitial::Enhanced(D3D12_BARRIER_LAYOUT_SHADER_RESOURCE)
+    } else {
+        SanitizeInitial::LegacyCommon(D3D12_RESOURCE_STATE_COMMON)
+    }
+}
+
+#[inline]
+const fn pre_dispatch_state(starts_common: bool) -> D3D12_RESOURCE_STATES {
+    if starts_common {
+        D3D12_RESOURCE_STATE_COMMON
+    } else {
+        REST
+    }
+}
+
+struct PooledTexture {
+    resource: ID3D12Resource,
+    starts_common: Arc<AtomicBool>,
+}
+
 struct Slot {
     key: Key,
     next: usize,
-    textures: Vec<ID3D12Resource>,
+    textures: Vec<PooledTexture>,
 }
 // SAFETY: D3D12 resources are free-threaded.
 unsafe impl Send for Slot {}
@@ -366,7 +400,7 @@ pub(super) fn clear() {
     }
 }
 
-fn make_texture(device: &ID3D12Device, size: [u32; 2], format: DXGI_FORMAT) -> Option<ID3D12Resource> {
+fn make_texture(device: &ID3D12Device, size: [u32; 2], format: DXGI_FORMAT) -> Option<PooledTexture> {
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
         Width: u64::from(size[0]),
@@ -380,23 +414,71 @@ fn make_texture(device: &ID3D12Device, size: [u32; 2], format: DXGI_FORMAT) -> O
     };
     let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
     let mut made: Option<ID3D12Resource> = None;
-    // SAFETY: plain committed resource creation in REST.
-    unsafe {
-        device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, REST, None, &mut made)
-    }
-    .ok()?;
+    let device10 = device.cast::<ID3D12Device10>().ok();
+    let starts_common = match sanitize_initial_state(device10.is_some()) {
+        SanitizeInitial::Enhanced(initial_layout) => {
+            let d10 = device10.as_ref()?;
+            let desc1 = D3D12_RESOURCE_DESC1 {
+                Dimension: desc.Dimension,
+                Alignment: desc.Alignment,
+                Width: desc.Width,
+                Height: desc.Height,
+                DepthOrArraySize: desc.DepthOrArraySize,
+                MipLevels: desc.MipLevels,
+                Format: desc.Format,
+                SampleDesc: desc.SampleDesc,
+                Layout: desc.Layout,
+                Flags: desc.Flags,
+                SamplerFeedbackMipRegion: D3D12_MIP_REGION::default(),
+            };
+            // SAFETY: plain Enhanced-Barrier committed resource creation in `LAYOUT_SHADER_RESOURCE`.
+            unsafe {
+                d10.CreateCommittedResource3(
+                    &heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc1,
+                    initial_layout,
+                    None,
+                    None::<&ID3D12ProtectedResourceSession>,
+                    None,
+                    &mut made,
+                )
+            }
+            .ok()?;
+            false
+        }
+        SanitizeInitial::LegacyCommon(initial_state) => {
+            // SAFETY: legacy fallback starts in `COMMON` so Enhanced Barrier interop is legal (`id=1350`).
+            unsafe {
+                device.CreateCommittedResource(
+                    &heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    initial_state,
+                    None,
+                    &mut made,
+                )
+            }
+            .ok()?;
+            true
+        }
+    };
     let made = made?;
     crate::hostmem::committed(crate::hostmem::Pool::Sharpen, &heap, &made);
     crate::residency::set_resource(device, &made, crate::residency::Priority::Critical);
-    Some(made)
+    Some(PooledTexture {
+        resource: made,
+        starts_common: Arc::new(AtomicBool::new(starts_common)),
+    })
 }
 
-fn acquire_output(device: &ID3D12Device, key: Key) -> Option<ID3D12Resource> {
+fn acquire_output(device: &ID3D12Device, key: Key) -> Option<(ID3D12Resource, Arc<AtomicBool>)> {
     let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(slot) = pool.iter_mut().find(|s| s.key == key) {
-        let tex = slot.textures[slot.next % slot.textures.len()].clone();
+        let entry = &slot.textures[slot.next % slot.textures.len()];
+        let out = (entry.resource.clone(), Arc::clone(&entry.starts_common));
         slot.next = slot.next.wrapping_add(1);
-        return Some(tex);
+        return Some(out);
     }
     // A new size or format for this kind: retire the old copies of the kind.
     let (old, kept): (Vec<Slot>, Vec<Slot>) =
@@ -408,7 +490,7 @@ fn acquire_output(device: &ID3D12Device, key: Key) -> Option<ID3D12Resource> {
     let textures = (0..RING)
         .map(|_| make_texture(device, key.size, key.format))
         .collect::<Option<Vec<_>>>()?;
-    let first = textures[0].clone();
+    let first = (textures[0].resource.clone(), Arc::clone(&textures[0].starts_common));
     pool.push(Slot { key, next: 1, textures });
     Some(first)
 }
@@ -439,6 +521,7 @@ fn area(render: [u32; 2], source: [u32; 2]) -> [u32; 2] {
 struct Prepared {
     source: ID3D12Resource,
     out: ID3D12Resource,
+    starts_common: Arc<AtomicBool>,
     format: DXGI_FORMAT,
     width: u32,
     height: u32,
@@ -474,10 +557,10 @@ fn prepare_item(
         return None;
     };
     let size = [desc.Width as u32, desc.Height];
-    let out = acquire_output(device, Key { kind, format, size })?;
+    let (out, starts_common) = acquire_output(device, Key { kind, format, size })?;
     let [width, height] = area(render, size);
     let words = [width, height, flags_for(kind, clamp)];
-    Some(Prepared { source, out, format, width, height, words })
+    Some(Prepared { source, out, starts_common, format, width, height, words })
 }
 
 unsafe fn write_pair_views(
@@ -560,7 +643,9 @@ pub(super) fn record_pair(
 
         let raw_list = &list.list;
         let ua = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-        crate::barriers::record_state_transitions7(&list.list7, &[(&c.out, REST, ua), (&v.out, REST, ua)]);
+        let c_before = pre_dispatch_state(c.starts_common.swap(false, AcqRel));
+        let v_before = pre_dispatch_state(v.starts_common.swap(false, AcqRel));
+        crate::barriers::record_state_transitions7(&list.list7, &[(&c.out, c_before, ua), (&v.out, v_before, ua)]);
         raw_list.SetDescriptorHeaps(&[Some(heap.clone())]);
         raw_list.SetComputeRootSignature(&pass.root);
         raw_list.SetPipelineState(&pass.pso);
@@ -612,7 +697,8 @@ fn record_prepared(
 
         let raw_list = &list.list;
         let ua = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-        crate::barriers::record_state_transitions7(&list.list7, &[(&item.out, REST, ua)]);
+        let before = pre_dispatch_state(item.starts_common.swap(false, AcqRel));
+        crate::barriers::record_state_transitions7(&list.list7, &[(&item.out, before, ua)]);
         raw_list.SetDescriptorHeaps(&[Some(heap.clone())]);
         raw_list.SetComputeRootSignature(&pass.root);
         raw_list.SetPipelineState(&pass.pso);
@@ -652,6 +738,20 @@ pub(super) fn record(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sanitize_initial_layout_selection_uses_device10_or_common_fallback() {
+        assert_eq!(
+            sanitize_initial_state(true),
+            SanitizeInitial::Enhanced(D3D12_BARRIER_LAYOUT_SHADER_RESOURCE)
+        );
+        assert_eq!(
+            sanitize_initial_state(false),
+            SanitizeInitial::LegacyCommon(D3D12_RESOURCE_STATE_COMMON)
+        );
+        assert_eq!(pre_dispatch_state(true), D3D12_RESOURCE_STATE_COMMON);
+        assert_eq!(pre_dispatch_state(false), REST);
+    }
 
     #[test]
     fn batch_switch_and_views_layout() {

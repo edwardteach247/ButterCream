@@ -669,6 +669,55 @@ fn ensure_submit_worker(lane: &'static SubmitLane) {
     });
 }
 
+/// Whether `submit_worker` may coalesce consecutive `SubmitJob::Run` jobs.
+/// Disabled while any waiting queue holds a `Held::Value` (`id=1334`), so a
+/// producer submission publishes its bottom-of-pipe `WriteValue` flight mark
+/// before any later same-queue submission can overtake the cross-queue waiter.
+#[inline]
+const fn should_coalesce_submit_runs(coalesce: bool, has_value_waiters: bool) -> bool {
+    coalesce && !has_value_waiters
+}
+
+/// Whether `drain_held` should drain the async `SubmitLane` before concluding
+/// that a `Held::Value` wait is unmet, so already-submitted flights publish
+/// their `WriteValue` marks into `LINE` and convert the wait into a GPU fence
+/// dependency (`after = [mark, 0]`) instead of letting another queue overtake.
+#[inline]
+const fn should_drain_submit_lane_for_value_wait(
+    force: bool,
+    late: bool,
+    drained_for_value: bool,
+    submit_lane_busy: bool,
+) -> bool {
+    !force && late && !drained_for_value && submit_lane_busy
+}
+
+/// Whether `drain_held` should yield out of the current queue's inner drain
+/// loop after dispatching a `Held::Run` so other queues waiting on `Held::Value`
+/// can resolve against that submission's flight mark before this queue submits
+/// a subsequent pass (`id=1334` cross-queue overtaking prevention).
+#[inline]
+const fn should_yield_held_queue_after_run(
+    force: bool,
+    has_value_waiters: bool,
+    waiting_queues_len: usize,
+) -> bool {
+    !force && has_value_waiters && waiting_queues_len > 1
+}
+
+/// Whether `release_held` must acquire `RELEASING` synchronously instead of
+/// bailing on `WouldBlock`. Always true for `Fence`, `Present`, `all`, and
+/// `Queue` calls while any `Held::Value` waiter is active so the submit thread
+/// never races ahead of an in-progress release pass and submits Pass 3 ahead
+/// of a waiting cross-queue Pass 2.
+#[inline]
+fn should_take_releasing_sync(opt: bool, all: bool, by: Releaser, has_value_waiters: bool) -> bool {
+    !opt
+        || all
+        || matches!(by, Releaser::Fence | Releaser::Present)
+        || (matches!(by, Releaser::Queue) && has_value_waiters)
+}
+
 fn submit_worker(lane: &'static SubmitLane) {
     crate::host::frame_thread();
     // Elevate `larp-submit` to MMCSS "Games" (fallback ABOVE_NORMAL) so
@@ -703,7 +752,7 @@ fn submit_worker(lane: &'static SubmitLane) {
                     s.busy = true;
                     let mut deferred_signals = Vec::new();
                     let mut merged = 0usize;
-                    if coalesce
+                    if should_coalesce_submit_runs(coalesce, has_value_waiters())
                         && let SubmitJob::Run {
                             ref mut lists,
                             ref mut order,
@@ -1320,6 +1369,14 @@ fn submit_cut(this: This, lists: &[This]) {
         None
     };
     if first > 0 && crate::host::late() {
+        // Before enqueueing a non-waiting submission (e.g. DIRECT Pass 3) while
+        // another queue stands on `Held::Value` (e.g. COMPUTE Pass 2 waiting on
+        // DIRECT Pass 1's `WriteValue` still in `SubmitLane`), flush ready value
+        // waits first so Pass 2 converts to a GPU `queue_wait` and queues ahead
+        // of Pass 3 (`id=1334`).
+        if has_value_waiters() {
+            release_held(false, Releaser::Queue);
+        }
         let host_queue = crate::queues::for_kind(queue(this).kind);
         if !crate::host::sendprep::execute(host, &lists[..first], host_queue, this as usize) {
             // Sent to the card and not waited for: their host sides are taken
@@ -1453,9 +1510,11 @@ fn drain_held(forcing: DrainForce) {
     // over the queues says (it moves nothing).
     let mut at_value;
     let mut passed_unmet = false;
+    let mut drained_for_value = false;
     loop {
         at_value = false;
         let queues = lock(&WAITING).clone();
+        let waiting_queues_len = queues.len();
         let mut moved = false;
         for q in queues {
             // SAFETY: a live queue: one is freed and taken off the list
@@ -1475,6 +1534,25 @@ fn drain_held(forcing: DrainForce) {
                         None
                     }
                     Some(Held::Value(wait, _)) => match value_met(wait) {
+                        None if should_drain_submit_lane_for_value_wait(
+                            force,
+                            crate::host::late(),
+                            drained_for_value,
+                            submit_lane_busy(),
+                        ) =>
+                        {
+                            // Earlier submissions (e.g. DIRECT Pass 1) are still
+                            // in `SubmitLane` and have not yet published their
+                            // `WriteValue` flight marks into `LINE`. Drain the
+                            // CPU submit lane without holding `queue_ref.held`,
+                            // then re-check so this wait resolves to a GPU
+                            // `queue_wait` instead of letting another queue overtake.
+                            drained_for_value = true;
+                            drop(held);
+                            drain_submit_lane();
+                            held = lock(&queue_ref.held);
+                            continue;
+                        }
                         None if !force => {
                             at_value = true;
                             break;
@@ -1485,6 +1563,7 @@ fn drain_held(forcing: DrainForce) {
                 };
                 let front = held.pop_front().unwrap();
                 queue_ref.taken.fetch_add(1, Ordering::Relaxed);
+                let mut yield_after_run = false;
                 match front {
                     Held::Wait(..) => {}
                     Held::Value(wait, _guard) => {
@@ -1573,6 +1652,12 @@ fn drain_held(forcing: DrainForce) {
                         }
                         held = lock(&queue_ref.held);
                         queue_ref.running.store(false, Ordering::Release);
+                        drained_for_value = false;
+                        yield_after_run = should_yield_held_queue_after_run(
+                            force,
+                            has_value_waiters(),
+                            waiting_queues_len,
+                        );
                     }
                     // Behind what was sent to the card and not waited
                     // for, if anything was.
@@ -1586,9 +1671,13 @@ fn drain_held(forcing: DrainForce) {
                             }
                             crate::fence::set(fence.as_this(), value);
                         }
+                        drained_for_value = false;
                     }
                 }
                 moved = true;
+                if yield_after_run {
+                    break;
+                }
             }
             if held.is_empty() {
                 let mut waiting = lock(&WAITING);
@@ -1618,10 +1707,12 @@ pub(crate) fn release_held(all: bool, by: Releaser) {
     }
     let opt = crate::perf_flags::opt_release_held();
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Release);
-    // Only speculative queue/helper/watcher passes may return on contention;
-    // fence signals stay synchronous so a rapid fence rewind cannot hide an
-    // intermediate signal value, and present drains synchronously.
-    let mut guard = if opt && !all && !matches!(by, Releaser::Fence | Releaser::Present) {
+    // Only speculative helper/watcher (and queue calls with no active value waits)
+    // may return on contention; fence signals stay synchronous so a rapid fence
+    // rewind cannot hide an intermediate signal value, present drains synchronously,
+    // and queue calls with active `Held::Value` waiters drain synchronously so a
+    // later DIRECT pass never overtakes a waiting COMPUTE pass (`id=1334`).
+    let mut guard = if !should_take_releasing_sync(opt, all, by, has_value_waiters()) {
         RECHECK.store(true, Ordering::SeqCst);
         match RELEASING.try_lock() {
             Ok(g) => g,
@@ -3191,5 +3282,99 @@ mod coalesce_tests {
         assert!(async_submit_enabled_for(true, true, 8, Some(" true ")));
         assert!(!async_submit_enabled_for(true, false, 16, Some("0")));
         assert!(!async_submit_enabled_for(true, false, 16, Some("OFF")));
+    }
+
+    #[test]
+    fn value_wait_drain_and_overtake_prevention_helpers() {
+        // Submit-lane drain triggers once per dispatch cycle when late, not forced, and lane is busy.
+        assert!(should_drain_submit_lane_for_value_wait(false, true, false, true));
+        assert!(!should_drain_submit_lane_for_value_wait(false, true, true, true));
+        assert!(!should_drain_submit_lane_for_value_wait(false, true, false, false));
+        assert!(!should_drain_submit_lane_for_value_wait(true, true, false, true));
+        assert!(!should_drain_submit_lane_for_value_wait(false, false, false, true));
+
+        // Held-queue inner loop yields after dispatching a Run when another queue holds a ValueWait.
+        assert!(should_yield_held_queue_after_run(false, true, 2));
+        assert!(!should_yield_held_queue_after_run(false, true, 1));
+        assert!(!should_yield_held_queue_after_run(false, false, 2));
+        assert!(!should_yield_held_queue_after_run(true, true, 2));
+
+        // Coalescing stops while any queue holds a ValueWait so Pass 1 + Pass 3 never merge over Pass 2.
+        assert!(should_coalesce_submit_runs(true, false));
+        assert!(!should_coalesce_submit_runs(true, true));
+        assert!(!should_coalesce_submit_runs(false, false));
+
+        // Releaser::Queue takes RELEASING synchronously when value waits are active,
+        // while Helper/Watcher stay speculative and Fence/Present stay synchronous.
+        assert!(should_take_releasing_sync(true, false, Releaser::Queue, true));
+        assert!(!should_take_releasing_sync(true, false, Releaser::Queue, false));
+        assert!(!should_take_releasing_sync(true, false, Releaser::Helper, true));
+        assert!(!should_take_releasing_sync(true, false, Releaser::Watcher, true));
+        assert!(should_take_releasing_sync(true, false, Releaser::Fence, false));
+        assert!(should_take_releasing_sync(true, false, Releaser::Present, false));
+        assert!(should_take_releasing_sync(false, false, Releaser::Helper, false));
+        assert!(should_take_releasing_sync(true, true, Releaser::Helper, false));
+
+        // Simulate DIRECT Pass 1 (WriteValue -> flight mark 42) -> COMPUTE Pass 2 (Held::Value)
+        // -> DIRECT Pass 3: draining the pending submit lane resolves Pass 2 to GPU after=[42, 0]
+        // and submits Pass 2 strictly ahead of Pass 3 (preventing id=1334 UA != UNDEFINED/SRV).
+        let mut lane: VecDeque<(&str, Option<(u64, u64)>)> = VecDeque::new();
+        let mut published_marks: Vec<(u64, u64)> = Vec::new();
+        let mut submitted_order: Vec<(&str, [u64; 2])> = Vec::new();
+        let mut compute_held: VecDeque<(Option<u64>, &str, [u64; 2])> = VecDeque::new();
+
+        // 1. DIRECT Pass 1 queued on SubmitLane (not yet published to LINE).
+        lane.push_back(("direct_pass1", Some((0xA000, 42))));
+        // 2. COMPUTE Pass 2 waits on 0xA000.
+        compute_held.push_back((Some(0xA000), "compute_pass2", [0; 2]));
+
+        // 3. Before DIRECT Pass 3 submits, drain_held checks COMPUTE Pass 2:
+        //    initially unmet because Pass 1 is still in `lane`.
+        let mut drained = false;
+        loop {
+            let Some(&(need_addr, name, mut after)) = compute_held.front() else {
+                break;
+            };
+            let met = need_addr.and_then(|addr| {
+                published_marks
+                    .iter()
+                    .find(|&&(a, _)| a == addr)
+                    .map(|&(_, mark)| [mark, 0])
+            });
+            if met.is_none()
+                && should_drain_submit_lane_for_value_wait(false, true, drained, !lane.is_empty())
+            {
+                drained = true;
+                while let Some((job, write_mark)) = lane.pop_front() {
+                    submitted_order.push((job, [0; 2]));
+                    if let Some(wm) = write_mark {
+                        published_marks.push(wm);
+                    }
+                }
+                continue;
+            }
+            if let Some(a) = met {
+                compute_held.pop_front();
+                after[0] = after[0].max(a[0]);
+                after[1] = after[1].max(a[1]);
+                lane.push_back((name, None));
+                submitted_order.push((name, after));
+                lane.pop_front();
+            } else {
+                break;
+            }
+        }
+        // 4. DIRECT Pass 3 submits after COMPUTE Pass 2.
+        submitted_order.push(("direct_pass3", [0; 2]));
+
+        assert!(compute_held.is_empty());
+        assert_eq!(
+            submitted_order,
+            vec![
+                ("direct_pass1", [0, 0]),
+                ("compute_pass2", [42, 0]),
+                ("direct_pass3", [0, 0]),
+            ]
+        );
     }
 }
