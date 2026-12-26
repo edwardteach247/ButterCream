@@ -1408,7 +1408,7 @@ mod tests {
 
         // 2. Waits across 25 ms polls and feeds watchdog until drained to 0.
         let mut remaining = vec![4usize, 2, 1, 0].into_iter();
-        let mut elapsed = Duration::ZERO;
+        let elapsed = std::cell::Cell::new(Duration::ZERO);
         let mut feeds = 0u32;
         let mut step_durations = Vec::new();
         let out_waited = wait_for_bg_pso_drain(
@@ -1418,9 +1418,9 @@ mod tests {
             || feeds += 1,
             |d| {
                 step_durations.push(d);
-                elapsed += d;
+                elapsed.set(elapsed.get() + d);
             },
-            || elapsed,
+            || elapsed.get(),
         );
         assert_eq!(
             out_waited,
@@ -1430,7 +1430,7 @@ mod tests {
         assert_eq!(step_durations, vec![BG_PSO_POLL_INTERVAL; 3]);
 
         // 3. Caps at 45 s timeout when background compiles remain non-zero.
-        let mut elapsed = Duration::ZERO;
+        let elapsed = std::cell::Cell::new(Duration::ZERO);
         let mut feeds = 0u32;
         let mut last_sleep = Duration::ZERO;
         let out_timeout = wait_for_bg_pso_drain(
@@ -1440,9 +1440,9 @@ mod tests {
             || feeds += 1,
             |d| {
                 last_sleep = d;
-                elapsed += d;
+                elapsed.set(elapsed.get() + d);
             },
-            || elapsed,
+            || elapsed.get(),
         );
         assert_eq!(out_timeout.pending_at_end, 7);
         assert_eq!(out_timeout.wait_ms, 45_000);

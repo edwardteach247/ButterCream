@@ -806,20 +806,43 @@ pub(super) fn run(
         list.keep(*texture);
     }
     list.keep(&table.heap);
-    let (to_uav, to_srv): (Vec<Texture>, Vec<Texture>) =
-        writes.iter().map(|t| srv_to_uav_around(t)).map(|[a, b]| (a, b)).unzip();
     list.mark_gpu_work();
-    record_textures7(&list.list7, &to_uav);
-    // SAFETY: open command list, leased shader-visible heap, live root signature & PSO.
-    unsafe {
-        list.list.SetDescriptorHeaps(&[Some(table.heap.clone())]);
-        list.list.SetComputeRootSignature(root);
-        list.list.SetPipelineState(pso);
-        list.list.SetComputeRoot32BitConstants(0, words.len() as u32, words.as_ptr().cast(), 0);
-        list.list.SetComputeRootDescriptorTable(1, table.gpu);
-        list.list.Dispatch(words[0].div_ceil(GROUP), words[1].div_ceil(GROUP), 1);
+    let record_dispatch = || {
+        // SAFETY: open command list, leased shader-visible heap, live root signature & PSO.
+        unsafe {
+            list.list.SetDescriptorHeaps(&[Some(table.heap.clone())]);
+            list.list.SetComputeRootSignature(root);
+            list.list.SetPipelineState(pso);
+            list.list.SetComputeRoot32BitConstants(0, words.len() as u32, words.as_ptr().cast(), 0);
+            list.list.SetComputeRootDescriptorTable(1, table.gpu);
+            list.list.Dispatch(words[0].div_ceil(GROUP), words[1].div_ceil(GROUP), 1);
+        }
+    };
+    // Stack-buffer Enhanced Barrier pairs for <=8 RR guide targets (zero per-frame heap allocs).
+    match writes.first() {
+        Some(&first) if writes.len() <= 8 => {
+            let [seed_uav, seed_srv] = srv_to_uav_around(first);
+            let mut to_uav = [seed_uav; 8];
+            let mut to_srv = [seed_srv; 8];
+            for (i, t) in writes.iter().enumerate().skip(1) {
+                let [u, s] = srv_to_uav_around(t);
+                to_uav[i] = u;
+                to_srv[i] = s;
+            }
+            let n = writes.len();
+            record_textures7(&list.list7, &to_uav[..n]);
+            record_dispatch();
+            record_textures7(&list.list7, &to_srv[..n]);
+        }
+        Some(_) => {
+            let (to_uav, to_srv): (Vec<Texture>, Vec<Texture>) =
+                writes.iter().map(|t| srv_to_uav_around(t)).map(|[a, b]| (a, b)).unzip();
+            record_textures7(&list.list7, &to_uav);
+            record_dispatch();
+            record_textures7(&list.list7, &to_srv);
+        }
+        None => record_dispatch(),
     }
-    record_textures7(&list.list7, &to_srv);
 }
 
 /// Copies the title's water surface and depth into turn-stamped guide textures.

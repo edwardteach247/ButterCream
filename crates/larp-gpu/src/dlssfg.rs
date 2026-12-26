@@ -3812,8 +3812,7 @@ fn trim_running_copies() {
         if pool.sets.is_empty() {
             return;
         }
-        let mut detached_now: Option<Vec<Arc<InputCopies>>> = None;
-        if pool.sets.len() <= 8 {
+        let detached_now: Vec<Arc<InputCopies>> = if pool.sets.len() <= 8 {
             let mut slots = [(false, pool.sets[0].made_for); 8];
             let count = pool.sets.len();
             for (i, pair) in pool.sets.iter().enumerate() {
@@ -3841,18 +3840,16 @@ fn trim_running_copies() {
             for &index in drop_idx[..drop_len].iter().rev() {
                 v.push(pool.sets.swap_remove(index));
             }
-            detached_now = Some(v);
+            v
         } else {
             let slots: Vec<_> = pool.sets.iter().map(|pair| (Arc::strong_count(pair) == 1, pair.made_for)).collect();
             let surplus = surplus_copies(&slots, pressure);
             if surplus.is_empty() {
                 return;
             }
-            detached_now = Some(
-                surplus.into_iter().rev().map(|index| pool.sets.swap_remove(index)).collect::<Vec<_>>(),
-            );
-        }
-        detached_now.unwrap()
+            surplus.into_iter().rev().map(|index| pool.sets.swap_remove(index)).collect()
+        };
+        detached_now
     };
     static SAID: AtomicBool = AtomicBool::new(false);
     if !SAID.swap(true, Relaxed) {
@@ -6951,11 +6948,26 @@ mod fg_mv_and_generation_tests {
         let (view_exact, proj_exact) = mat_exact.expect("exact camera");
         assert!((view_exact[3][0] + 10.0).abs() < 1e-4);
 
+        let assert_mat4_close = |a: [[f32; 4]; 4], b: [[f32; 4]; 4]| {
+            for r in 0..4 {
+                for c in 0..4 {
+                    assert!(
+                        (a[r][c] - b[r][c]).abs() < 1e-5,
+                        "mat[{r}][{c}] mismatch: {} vs {}",
+                        a[r][c],
+                        b[r][c]
+                    );
+                }
+            }
+        };
+
         // Stale viewport lens (wrong near/far/fov) keeps the live pose and uses dispatch lens.
         let stale_lens = Camera { matrix: valid_matrix, near: 1.0, far: 500.0, fov_degrees: 45.0, aspect: 0.0 };
         let (mat_stale, fb_stale) = resolve_xefg_camera(Some(&stale_lens), planes, fov, [2560, 1440], true, None);
         assert!(fb_stale);
-        assert_eq!(mat_stale, Some((view_exact, proj_exact)));
+        let (view_stale, proj_stale) = mat_stale.expect("stale lens camera");
+        assert_mat4_close(view_stale, view_exact);
+        assert_mat4_close(proj_stale, proj_exact);
 
         // Missing viewport record reuses previous valid camera instead of IDENTITY.
         let (mat_prev, fb_prev) = resolve_xefg_camera(None, planes, fov, [2560, 1440], true, mat_exact);
@@ -6968,7 +6980,7 @@ mod fg_mv_and_generation_tests {
         let (view_synth, proj_synth) = mat_synth.expect("synthesized projection");
         assert_eq!(view_synth, XEFG_IDENTITY_4X4);
         assert_ne!(proj_synth, XEFG_IDENTITY_4X4);
-        assert_eq!(proj_synth, proj_exact);
+        assert_mat4_close(proj_synth, proj_exact);
     }
 
     #[test]

@@ -7572,13 +7572,16 @@ mod null_view_tests {
                 _ => View::ConsoleSampler([generation.wrapping_add(7); 27]),
             }
         };
+        let ready = std::sync::Barrier::new(5);
         std::thread::scope(|scope| {
             let readers: Vec<_> = (0..4)
                 .map(|_| {
-                    scope.spawn(|| {
+                    let ready = &ready;
+                    scope.spawn(move || {
                         let mut local_hits = 0u64;
                         let mut local_retries = 0u64;
-                        while !done.load(Ordering::Acquire) {
+                        ready.wait();
+                        while !done.load(Ordering::Acquire) || local_hits == 0 {
                             let s1 = slot.seq.load(Ordering::Acquire);
                             if s1 & 1 != 0 {
                                 local_retries += 1;
@@ -7587,6 +7590,7 @@ mod null_view_tests {
                             }
                             let g = slot.generation.load(Ordering::Relaxed);
                             if g == 0 {
+                                std::hint::spin_loop();
                                 continue;
                             }
                             match slot.try_read(g) {
@@ -7609,10 +7613,11 @@ mod null_view_tests {
                     })
                 })
                 .collect();
+            ready.wait();
             for generation in 1..=5_000u32 {
                 let v = make_view(generation);
                 slot.store(generation, &v);
-                if generation % 17 == 0 {
+                if generation % 17 == 0 && generation < 5_000 {
                     slot.clear(generation + 1);
                 }
             }
