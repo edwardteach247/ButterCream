@@ -11588,10 +11588,16 @@ mod tests {
         // entered (`!in_fast_menu_boost()`), a startup-only worker (`park_non_burst=true`)
         // must immediately return `None` from `next_with_hydration` instead of staying
         // on `AVAILABLE` and stealing post-HOLD `bg_workers` slots from `0..in_play`.
+        let prev_offline = OFFLINE_PRECOMPILE.swap(false, Ordering::Relaxed);
+        let prev_hold = HOLD.swap(false, Ordering::Relaxed);
+        let prev_phases = AT_PHASES.swap(false, Ordering::Relaxed);
         let prev_entered = WORLD_ENTERED.swap(true, Ordering::Relaxed);
         let burst = full_compile_burst();
         let next = next_with_hydration(999, false, true, None);
         WORLD_ENTERED.store(prev_entered, Ordering::Relaxed);
+        AT_PHASES.store(prev_phases, Ordering::Relaxed);
+        HOLD.store(prev_hold, Ordering::Relaxed);
+        OFFLINE_PRECOMPILE.store(prev_offline, Ordering::Relaxed);
         assert!(!burst);
         assert!(next.is_none());
     }
