@@ -1936,6 +1936,12 @@ pub(crate) fn host_counts() -> [u64; 4] {
     [blobs::MADE.load(Relaxed), blobs::LOADED.load(Relaxed), make::making_now(), make::waiting()]
 }
 
+/// Total background PSO compiles still unstarted, handing off, queued, or
+/// in-flight (`BG_GFX` + `BG_COMPUTE` + `WAITING`).
+pub(crate) fn bg_gfx_pending_count() -> usize {
+    make::bg_gfx_pending_count()
+}
+
 /// Draws and dispatches dropped since the last [`take_drops`], by reason
 /// (diagnostics).
 #[cfg(feature = "diagnostics")]

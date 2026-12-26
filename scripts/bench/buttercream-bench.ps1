@@ -257,6 +257,9 @@ $envMap = @{
     # Prevent auto-armed 5-start DRED breadcrumbs/page-faults from a prior TDR/RenderDoc timeout
     # silently costing ~8% GPU during clean benchmarks (override via -ExtraEnv if diagnosing a TDR).
     "LARP_D3D12_DRED"       = "0"
+    # Wait for post-HOLD BG_GFX/BG_COMPUTE PSO compiles to drain before tour measurement starts
+    # (override via -ExtraEnv @{ LARP_BENCH_WAIT_BG_PSO = "0" } if testing cold mid-compile overlap).
+    "LARP_BENCH_WAIT_BG_PSO" = "1"
 }
 # Unify default LARP_CACHE_DIR to %LOCALAPPDATA%\larp\cache (matching larp.exe & buttercream-profile.ps1)
 # unless the caller already set LARP_CACHE_DIR (or overrides it via -ExtraEnv below).

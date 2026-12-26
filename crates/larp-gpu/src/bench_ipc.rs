@@ -10,6 +10,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 /// Fixed 64 KiB-aligned address for the host<->guest benchmark IPC page.
 pub const ADDRESS: usize = 0x5A52_4F59_0000;
@@ -339,6 +340,110 @@ struct Recorder {
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static RECORDER: OnceLock<Mutex<Recorder>> = OnceLock::new();
 static PROFILE_TRIGGER: OnceLock<fn()> = OnceLock::new();
+static BG_PSO_BARRIER_DONE: AtomicBool = AtomicBool::new(false);
+
+const BG_PSO_WAIT_TIMEOUT: Duration = Duration::from_secs(45);
+const BG_PSO_POLL_INTERVAL: Duration = Duration::from_millis(25);
+
+fn parse_wait_bg_pso(raw: Option<&str>) -> bool {
+    matches!(
+        raw.unwrap_or_default().trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "on" | "yes"
+    )
+}
+
+fn wait_bg_pso_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| parse_wait_bg_pso(std::env::var("LARP_BENCH_WAIT_BG_PSO").ok().as_deref()))
+}
+
+fn is_measurement_entry_phase(phase: BenchPhase) -> bool {
+    matches!(
+        phase,
+        BenchPhase::SetupEnv
+            | BenchPhase::Teleporting
+            | BenchPhase::StreamingBurst
+            | BenchPhase::Settle
+            | BenchPhase::SteadyHold
+            | BenchPhase::CameraPan
+    )
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BgPsoWaitOutcome {
+    pending_at_end: usize,
+    wait_ms: u64,
+    timed_out: bool,
+    polls: u32,
+}
+
+fn wait_for_bg_pso_drain(
+    timeout: Duration,
+    poll_interval: Duration,
+    mut pending_fn: impl FnMut() -> usize,
+    mut on_poll: impl FnMut(),
+    mut sleep_fn: impl FnMut(Duration),
+    mut elapsed_fn: impl FnMut() -> Duration,
+) -> BgPsoWaitOutcome {
+    let mut polls = 0u32;
+    loop {
+        let pending = pending_fn();
+        let elapsed = elapsed_fn();
+        if pending == 0 {
+            return BgPsoWaitOutcome {
+                pending_at_end: 0,
+                wait_ms: elapsed.as_millis() as u64,
+                timed_out: false,
+                polls,
+            };
+        }
+        if elapsed >= timeout {
+            return BgPsoWaitOutcome {
+                pending_at_end: pending,
+                wait_ms: elapsed.as_millis() as u64,
+                timed_out: true,
+                polls,
+            };
+        }
+        on_poll();
+        polls = polls.saturating_add(1);
+        let remaining = timeout.saturating_sub(elapsed);
+        sleep_fn(poll_interval.min(remaining));
+    }
+}
+
+fn run_bg_pso_barrier_once() {
+    if BG_PSO_BARRIER_DONE.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let outcome = if wait_bg_pso_enabled() {
+        let started = Instant::now();
+        wait_for_bg_pso_drain(
+            BG_PSO_WAIT_TIMEOUT,
+            BG_PSO_POLL_INTERVAL,
+            crate::pipeline::bg_gfx_pending_count,
+            || {
+                crate::host::feed_title_watchdog();
+                crate::watchdog::presented(crate::frame::current());
+            },
+            std::thread::sleep,
+            || started.elapsed(),
+        )
+    } else {
+        BgPsoWaitOutcome {
+            pending_at_end: crate::pipeline::bg_gfx_pending_count(),
+            wait_ms: 0,
+            timed_out: false,
+            polls: 0,
+        }
+    };
+    tracing::info!(
+        bg_gfx_pending_at_measure_start = outcome.pending_at_end,
+        wait_ms = outcome.wait_ms,
+        timed_out = outcome.timed_out,
+        "bench_ipc: BG_GFX warmup barrier complete"
+    );
+}
 
 /// Returns `true` when `LARP_BENCH` IPC (`BenchShare`) is mapped and active.
 pub fn is_active() -> bool {
@@ -524,6 +629,7 @@ fn on_frame_end_active(now_unix_ms: u64, world_frames: u64) {
     if share.host_ready.load(Ordering::Relaxed) == 0 && world_frames >= 30 {
         let [_, _, making, waiting] = crate::pipeline::host_counts();
         if making == 0 && waiting == 0 && !crate::pipeline::holding_input() {
+            run_bg_pso_barrier_once();
             share.host_ready.store(1, Ordering::Release);
             tracing::info!(
                 world_frames,
@@ -571,6 +677,11 @@ fn on_frame_end_active(now_unix_ms: u64, world_frames: u64) {
 
     let ev = snapshot_share(share, seq, now_unix_ms);
     let phase = ev.phase;
+    if !BG_PSO_BARRIER_DONE.load(Ordering::Acquire) && is_measurement_entry_phase(phase) {
+        drop(rec);
+        run_bg_pso_barrier_once();
+        rec = rec_lock.lock().unwrap_or_else(|e| e.into_inner());
+    }
     let scene_id = ev.scene_id.clone();
     let scene_idx = ev.scene_index;
     tracing::info!(
@@ -1260,5 +1371,84 @@ mod tests {
             pitched,
             "spot | 1.000,2.000,3.000 | 45.5 | 12:30 | 0x36A83D84 | 0.0 | 0 | 0.5 | 0.5 | 4 | 2 | 5 | 0 | 55.0 | 2.4 | static | pitch:-12.5"
         );
+    }
+
+    #[test]
+    fn parse_wait_bg_pso_accepts_truthy_values() {
+        assert!(!parse_wait_bg_pso(None));
+        assert!(!parse_wait_bg_pso(Some("")));
+        assert!(!parse_wait_bg_pso(Some("0")));
+        assert!(!parse_wait_bg_pso(Some("false")));
+        assert!(!parse_wait_bg_pso(Some("off")));
+        assert!(parse_wait_bg_pso(Some("1")));
+        assert!(parse_wait_bg_pso(Some("true")));
+        assert!(parse_wait_bg_pso(Some(" ON ")));
+        assert!(parse_wait_bg_pso(Some("Yes")));
+    }
+
+    #[test]
+    fn wait_for_bg_pso_drain_handles_immediate_wait_and_timeout() {
+        // 1. Immediate pass when count is already 0.
+        let mut feeds = 0u32;
+        let mut sleeps = 0u32;
+        let out_immediate = wait_for_bg_pso_drain(
+            BG_PSO_WAIT_TIMEOUT,
+            BG_PSO_POLL_INTERVAL,
+            || 0,
+            || feeds += 1,
+            |_| sleeps += 1,
+            || Duration::ZERO,
+        );
+        assert_eq!(
+            out_immediate,
+            BgPsoWaitOutcome { pending_at_end: 0, wait_ms: 0, timed_out: false, polls: 0 }
+        );
+        assert_eq!(feeds, 0);
+        assert_eq!(sleeps, 0);
+
+        // 2. Waits across 25 ms polls and feeds watchdog until drained to 0.
+        let mut remaining = vec![4usize, 2, 1, 0].into_iter();
+        let mut elapsed = Duration::ZERO;
+        let mut feeds = 0u32;
+        let mut step_durations = Vec::new();
+        let out_waited = wait_for_bg_pso_drain(
+            BG_PSO_WAIT_TIMEOUT,
+            BG_PSO_POLL_INTERVAL,
+            || remaining.next().unwrap_or(0),
+            || feeds += 1,
+            |d| {
+                step_durations.push(d);
+                elapsed += d;
+            },
+            || elapsed,
+        );
+        assert_eq!(
+            out_waited,
+            BgPsoWaitOutcome { pending_at_end: 0, wait_ms: 75, timed_out: false, polls: 3 }
+        );
+        assert_eq!(feeds, 3);
+        assert_eq!(step_durations, vec![BG_PSO_POLL_INTERVAL; 3]);
+
+        // 3. Caps at 45 s timeout when background compiles remain non-zero.
+        let mut elapsed = Duration::ZERO;
+        let mut feeds = 0u32;
+        let mut last_sleep = Duration::ZERO;
+        let out_timeout = wait_for_bg_pso_drain(
+            BG_PSO_WAIT_TIMEOUT,
+            BG_PSO_POLL_INTERVAL,
+            || 7,
+            || feeds += 1,
+            |d| {
+                last_sleep = d;
+                elapsed += d;
+            },
+            || elapsed,
+        );
+        assert_eq!(out_timeout.pending_at_end, 7);
+        assert_eq!(out_timeout.wait_ms, 45_000);
+        assert!(out_timeout.timed_out);
+        assert_eq!(out_timeout.polls, 1800);
+        assert_eq!(feeds, 1800);
+        assert_eq!(last_sleep, BG_PSO_POLL_INTERVAL);
     }
 }

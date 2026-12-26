@@ -4461,10 +4461,31 @@ impl BgComputeState {
     fn has_unstarted_or_queuing(&self) -> bool {
         (!self.started && !self.pending.is_empty()) || self.queuing
     }
+
+    fn pending_count(&self) -> usize {
+        let unstarted = if !self.started { self.pending.len() } else { 0 };
+        unstarted.saturating_add(usize::from(self.queuing))
+    }
 }
 
 static BG_COMPUTE: Mutex<BgComputeState> = Mutex::new(BgComputeState::new());
 static BG_GFX: Mutex<BgComputeState> = Mutex::new(BgComputeState::new());
+
+fn bg_pending_total(bg_gfx: usize, bg_compute: usize, waiting: u64) -> usize {
+    bg_gfx
+        .saturating_add(bg_compute)
+        .saturating_add(usize::try_from(waiting).unwrap_or(usize::MAX))
+}
+
+/// Total background PSO compiles still unstarted, handing off, queued, or
+/// in-flight (`BG_GFX` + `BG_COMPUTE` + `WAITING`). `0` means zero background
+/// PSO compiles remain across handoff and worker queues.
+pub(crate) fn bg_gfx_pending_count() -> usize {
+    let bg_compute = BG_COMPUTE.lock().unwrap_or_else(|e| e.into_inner()).pending_count();
+    let bg_gfx = BG_GFX.lock().unwrap_or_else(|e| e.into_inner()).pending_count();
+    let waiting = WAITING.load(Ordering::Acquire);
+    bg_pending_total(bg_gfx, bg_compute, waiting)
+}
 
 fn bg_compute_pending_handoff() -> bool {
     BG_COMPUTE
@@ -11500,5 +11521,37 @@ mod tests {
         let repeat = rev.collect_candidates(&[h1, h2], 10, 10, |_| false);
         assert_eq!(repeat, vec![k3]);
         assert!(rev.collect_candidates(&[h1, h2], 10, 10, |_| false).is_empty());
+    }
+
+    #[test]
+    fn bg_gfx_pending_count_tracks_unstarted_queuing_and_waiting() {
+        let mut bg_gfx = BgComputeState::new();
+        let mut bg_compute = BgComputeState::new();
+        assert_eq!(bg_pending_total(bg_gfx.pending_count(), bg_compute.pending_count(), 0), 0);
+
+        let p1 = Arc::new(Pending::new(vec![test_shader("pixel", "1234567890abcdef")], None));
+        let p2 = Arc::new(Pending::new(vec![test_shader("vertex", "fedcba0987654321")], None));
+        let p3 = Arc::new(Pending::new(vec![test_shader("compute", "0011223344556677")], None));
+
+        // Unstarted BG_GFX entries count individually before handoff.
+        assert!(bg_gfx.defer_if_not_started(&p1));
+        assert!(bg_gfx.defer_if_not_started(&p2));
+        assert_eq!(bg_pending_total(bg_gfx.pending_count(), bg_compute.pending_count(), 0), 2);
+
+        // Handoff keeps count non-zero (1) even after pending Vec is taken, before WAITING increments.
+        let taken = bg_gfx.begin_handoff();
+        assert_eq!(taken.len(), 2);
+        assert_eq!(bg_pending_total(bg_gfx.pending_count(), bg_compute.pending_count(), 0), 1);
+
+        // BG_COMPUTE unstarted + BG_GFX queuing + WAITING all sum cleanly.
+        assert!(bg_compute.defer_if_not_started(&p3));
+        assert_eq!(bg_pending_total(bg_gfx.pending_count(), bg_compute.pending_count(), 2), 4);
+
+        // Finishing handoff with non-zero WAITING stays non-zero until drained.
+        bg_gfx.finish_handoff();
+        let _ = bg_compute.begin_handoff();
+        bg_compute.finish_handoff();
+        assert_eq!(bg_pending_total(bg_gfx.pending_count(), bg_compute.pending_count(), 3), 3);
+        assert_eq!(bg_pending_total(bg_gfx.pending_count(), bg_compute.pending_count(), 0), 0);
     }
 }

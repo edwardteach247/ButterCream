@@ -589,6 +589,9 @@ $envMap = @{
     "LARP_HITCH_MS"         = "$HitchMs"
     "LARP_PERF_OVERLAY"     = "1"
     "LARP_SAFE_MODE"        = "0"
+    # Wait for post-HOLD BG_GFX/BG_COMPUTE PSO compiles to drain before tour measurement starts
+    # (override via -ExtraEnv @{ LARP_BENCH_WAIT_BG_PSO = "0" } if testing cold mid-compile overlap).
+    "LARP_BENCH_WAIT_BG_PSO" = "1"
 }
 if ($selectedTool -ne "tester") {
     $envMap["LARP_PAD_FILE"] = $padFile
@@ -786,6 +789,7 @@ public static class LarpWinShow {
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowTextW(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
     [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
     [DllImport("user32.dll")] public static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo);
     public static void SendShiftF11(int pid) {
@@ -823,12 +827,37 @@ public static class LarpWinShow {
         }, IntPtr.Zero);
         return found;
     }
+    public static bool FocusAndCheck(int pid, IntPtr mainHwnd) {
+        IntPtr hWnd = mainHwnd != IntPtr.Zero ? mainHwnd : EnsureVisible(pid);
+        if (hWnd == IntPtr.Zero) { return false; }
+        ShowWindow(hWnd, 9); // SW_RESTORE
+        SetForegroundWindow(hWnd);
+        System.Threading.Thread.Sleep(100);
+        IntPtr fg = GetForegroundWindow();
+        if (fg == IntPtr.Zero) { return false; }
+        if (fg == hWnd) { return true; }
+        uint fgPid;
+        GetWindowThreadProcessId(fg, out fgPid);
+        return (int)fgPid == pid;
+    }
 }
 "@
 
 function Ensure-LarpWindowVisible([int]$TargetPid) {
     if ($TargetPid -le 0) { return [IntPtr]::Zero }
     try { return [LarpWinShow]::EnsureVisible($TargetPid) } catch { return [IntPtr]::Zero }
+}
+
+function Focus-LarpForPresentMon($Proc) {
+    $fgMatch = $false
+    if ($Proc) {
+        try {
+            $Proc.Refresh()
+            $fgMatch = [LarpWinShow]::FocusAndCheck($Proc.Id, $Proc.MainWindowHandle)
+        } catch {}
+    }
+    Write-Host ("[profile] PresentMon focus check: fg_match={0}" -f $fgMatch)
+    return $fgMatch
 }
 
 function Wait-ForWorld {
@@ -1553,6 +1582,7 @@ public static class LarpWinShowBg {
                     Start-Sleep -Seconds 3
                     Append-Pad ("hold={0} rx=0.65" -f ($DurationSeconds + 2))
                 }
+                $null = Focus-LarpForPresentMon $proc
                 Write-Host "[buttercream-profile] Capturing PresentMon v2.6 WDDM/DWM display pacing for ${DurationSeconds}s -> $pmCsv" -ForegroundColor Cyan
                 $oldEap = $ErrorActionPreference
                 try {
