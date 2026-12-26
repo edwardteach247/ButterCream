@@ -13,11 +13,10 @@ memchr.workspace = true
 zlib-rs.workspace = true
 tracing.workspace = true
 larp-core.workspace = true
-larp-ir-cmd = { path = "../larp-ir-cmd" }
-larp-rendergraph = { path = "../larp-rendergraph" }
-larp-bindless = { path = "../larp-bindless" }
-larp-vram = { path = "../larp-vram" }
-larp-d3d12-exec = { path = "../larp-d3d12-exec" }
+larp-rendergraph.workspace = true
+larp-bindless.workspace = true
+larp-vram.workspace = true
+larp-d3d12-exec.workspace = true
 larp-tracy.workspace = true
 anyhow.workspace = true
 larp-formats.workspace = true

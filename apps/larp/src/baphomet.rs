@@ -68,7 +68,7 @@ fn dispatch_before(which: u32, set_loose: impl FnOnce(bool), mark_label: impl Fn
 extern "system" fn before(which: u32) {
     dispatch_before(
         which,
-        // SAFETY: exported `#[unsafe(no_mangle)]` pure-TLS/atomic entry in `larp-gpu::host::frame_compiler`.
+        // SAFETY: exported `#[unsafe(no_mangle)]` pure-TLS/atomic entry in `larp-gpu::host::direct_recorder`.
         |loose| unsafe { larp_baphomet_set_loose_split(loose) },
         || unsafe { larp_baphomet_mark_unawaited_label_word() },
     );

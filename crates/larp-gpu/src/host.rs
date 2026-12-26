@@ -33,14 +33,6 @@ mod cardwait;
 pub(crate) mod cmd_sink;
 pub(crate) mod direct_recorder;
 pub(crate) mod fills_after;
-// Temporary stub solely for sibling-owned `shadow.rs:4164`; deleted in coordinator stitch.
-pub(crate) mod frame_compiler {
-    #[allow(dead_code)]
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub(crate) enum PodFallbackReason {
-        CopyClear,
-    }
-}
 mod heap_copies;
 pub(crate) mod line_dir;
 mod mpo;
@@ -33883,26 +33875,6 @@ impl HostList {
             self.mark_cold(COLD_BARRIERS);
             self.gpu_work.store(GPU_BARRIERS, Ordering::Relaxed);
         }
-    }
-
-    /// Mirrors an already-sanitized Enhanced Barrier batch directly into this
-    /// list's POD stream at exact D3D12 emission time (including Loom flushes,
-    /// `buffer_copy_before/after`, and `barriers::wait`). Fails closed on any
-    /// null resource or invalid texture barrier.
-    pub(crate) fn record_pod_emitted_barriers(
-        &self,
-        _globals: &[crate::barriers::Global],
-        _buffers: &[crate::barriers::Buffer],
-        _textures: &[crate::barriers::Texture],
-    ) {}
-
-    // Temporary no-op stub solely for sibling-owned `shadow.rs:4164`; deleted in coordinator stitch.
-    #[inline(always)]
-    pub(crate) fn materialize_pod_prefix(
-        &self,
-        _reason: frame_compiler::PodFallbackReason,
-    ) -> bool {
-        false
     }
 
     /// Bumps the list's indirect-argument invalidation epoch when a GPU
