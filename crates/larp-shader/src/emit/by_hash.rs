@@ -1775,6 +1775,19 @@ fn rule_for_host(h: u64, nvidia: bool) -> Option<Rule> {
     if h == 0x922e_1d0e_e1e1_9a85 && nvidia {
         return Some(Rule::LanePairs);
     }
+    // NS3-51: When Intel Arc Wave=NONE Group64 lowering is active, route the 4 Intel
+    // `Rule::LanePairs` Group64 overrides through `widen()`/`Wave=NONE` instead of pairing.
+    if super::lower::host_intel_wave_none()
+        && matches!(
+            h,
+            0x2889_c213_28c6_9e58
+                | 0x55d2_bce9_1ec9_abcc
+                | 0xd3e5_b737_ea7c_c150
+                | 0xf8f7_1293_0c60_6707
+        )
+    {
+        return Some(Rule::WaveWide);
+    }
     WHOLE.iter().find(|e| e.0 == h).map(|e| e.1)
 }
 
@@ -2326,6 +2339,7 @@ fn scoped_gates_eval(
     ]
 }
 
+#[cfg(test)]
 fn scoped_gates(
     h: u64,
     program: Option<&crate::NativeProgram>,
@@ -3374,25 +3388,16 @@ mod wide_tiles_audit {
     #[test]
     fn every_wide_tile_replacement_site_uses_the_9bit_layout() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
-        let miss_dir =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace-rt-miss-only");
         let names: std::collections::HashSet<_> = SHADERS.into_iter().collect();
         assert_eq!(names.len(), 16);
         assert_eq!(SITES.len(), 46);
         let mut checked = 0usize;
         for name in SHADERS {
-            let p = dir.join(name);
-            let path = if p.is_file() {
-                p
-            } else {
-                let mp = miss_dir.join(name);
-                if mp.is_file() {
-                    mp
-                } else {
-                    // Retired to native `WIDE_TILES` translation (`FN2-SHD.2`).
-                    continue;
-                }
-            };
+            let path = dir.join(name);
+            if !path.is_file() {
+                // Retired to native `WIDE_TILES` + pure-Rust miss translation (`FN2-SHD.2` / `NS3-5.1`).
+                continue;
+            }
             checked += 1;
             let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{name}: {e}"));
             let lines: Vec<&str> = text.lines().map(str::trim).collect();
