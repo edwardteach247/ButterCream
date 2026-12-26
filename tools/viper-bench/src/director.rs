@@ -7,11 +7,11 @@ use core::sync::atomic::Ordering;
 
 use viper::commands::Args;
 use viper::query::Hits;
-use viper::{Camera, DamageType, Flow, Game, Model, Rotation, ScriptHandle, Vec3};
+use viper::{Camera, DamageType, Flow, Game, Model, Rotation, ScriptHandle, Seat, Vec3};
 
 use crate::character::PedSwap;
 use crate::ipc::{self, BenchPhase, BenchShare, CamGlideMode, CamGlideParams};
-use crate::tour::{self, CamMode, ChaosSpec, CoordKind, SceneSpec};
+use crate::tour::{self, CamMode, ChaosSpec, CoordKind, SceneSpec, SkyfallBurstAt, SkyfallSpec};
 
 /// SET_ENTITY_COORDS (Entity, Vector3, BOOL x4, float) for escaping interiors
 /// when direct teleport snaps back (from Z-ROX `natives.rs`, KLVS and Z-ROX).
@@ -141,6 +141,25 @@ struct ChaosRuntime {
 }
 
 #[derive(Default)]
+struct SkyfallRuntime {
+    active: bool,
+    requested_model: Option<Model>,
+    veh_handle: Option<ScriptHandle>,
+    seated: bool,
+    seat_ready_ticks: u32,
+    spawn_tries: u32,
+    dropped: bool,
+    drop_ms: u64,
+    impacted: bool,
+    impact_ms: u64,
+    impact_pos: Vec3,
+    prev_vz: f32,
+    exps_fired: u32,
+    last_exp_ms: u64,
+    fire_started: bool,
+}
+
+#[derive(Default)]
 struct HighwayRuntime {
     active: bool,
     start_us: u64,
@@ -187,6 +206,7 @@ pub struct Director {
     tp_scripted: bool,
     cam: Option<Camera>,
     chaos: ChaosRuntime,
+    skyfall: SkyfallRuntime,
     hwy: HighwayRuntime,
     ped_swap: PedSwap,
     hook_calls: u64,
@@ -213,6 +233,7 @@ impl Director {
             tp_scripted: false,
             cam: None,
             chaos: ChaosRuntime::default(),
+            skyfall: SkyfallRuntime::default(),
             hwy: HighwayRuntime::default(),
             ped_swap: PedSwap::default(),
             hook_calls: 0,
@@ -348,6 +369,9 @@ impl Director {
     }
 
     fn start_host_cam_glide(&self, share: &BenchShare, scene: &SceneSpec, start_us: u64) {
+        if scene.skyfall.is_some() {
+            return;
+        }
         let Some(cam) = self.cam else { return };
         let host_caps = share.cam_glide.host_active.load(Ordering::Acquire);
         let (mode, start, delta, orbit_radius) = match scene.cam_mode {
@@ -448,6 +472,285 @@ impl Director {
             }
             self.chaos = ChaosRuntime::default();
         }
+    }
+
+    fn cleanup_skyfall(&mut self, g: &Game<'_>, scene_id: Option<&str>) {
+        if !self.skyfall.active {
+            return;
+        }
+        if let Some(id) = scene_id {
+            viper::log!(
+                "viper_bench: skyfall summary [{}]: seated={} dropped={} impacted={} exps={} fire={}",
+                id,
+                self.skyfall.seated,
+                self.skyfall.dropped,
+                self.skyfall.impacted,
+                self.skyfall.exps_fired,
+                self.skyfall.fire_started
+            );
+        }
+        let _ = g.extinguish_all_fires();
+        if let Ok(me) = g.player() {
+            let _ = me.clear_tasks();
+            let _ = me.entity().set_velocity(Vec3::ZERO);
+        }
+        if let Some(h) = self.skyfall.veh_handle.take() {
+            if let Ok(ent) = g.entity_from_handle(h) {
+                let _ = ent.delete();
+            }
+        }
+        if let Some(m) = self.skyfall.requested_model.take() {
+            let _ = g.release_model(m);
+        }
+        self.skyfall = SkyfallRuntime::default();
+    }
+
+    fn prepare_skyfall(&mut self, g: &Game<'_>, sf: &SkyfallSpec) {
+        self.skyfall = SkyfallRuntime::default();
+        self.skyfall.active = true;
+        let mut chosen = g.find_vehicle_models(&sf.model_query).into_iter().next().map(|vm| vm.model);
+        if chosen.is_none() {
+            for q in CHAOS_CAR_QUERIES {
+                if let Some(vm) = g.find_vehicle_models(q).into_iter().next() {
+                    chosen = Some(vm.model);
+                    break;
+                }
+            }
+        }
+        if chosen.is_none() {
+            chosen = viper::vehicle::CHEAT_TABLE.first().copied();
+        }
+        if let Some(m) = chosen {
+            let _ = g.request_model(m);
+            self.skyfall.requested_model = Some(m);
+        }
+    }
+
+    fn step_skyfall_spawn_and_seat(&mut self, g: &Game<'_>, scene: &SceneSpec, sf: &SkyfallSpec) {
+        if !self.skyfall.active || self.skyfall.seated {
+            return;
+        }
+        let Some(model) = self.skyfall.requested_model else {
+            return;
+        };
+        if !g.is_model_loaded(model).unwrap_or(false) {
+            return;
+        }
+        if self.skyfall.veh_handle.is_none() {
+            self.skyfall.spawn_tries = self.skyfall.spawn_tries.saturating_add(1);
+            let spawn_pos = self.target_pos + Vec3::new(0.0, 0.0, 1.0);
+            let hdg = deg_to_rad_wrapped(scene.heading_deg);
+            match g.spawn_vehicle(model, spawn_pos, hdg) {
+                Ok(veh) => {
+                    let _ = veh.set_engine_on(true, true, false);
+                    if let Ok(h) = veh.handle() {
+                        self.skyfall.veh_handle = Some(h);
+                        viper::log!(
+                            "viper_bench: skyfall_spawned scene={} query={} try={} pos=({:.1},{:.1},{:.1})",
+                            scene.id,
+                            sf.model_query,
+                            self.skyfall.spawn_tries,
+                            spawn_pos.x,
+                            spawn_pos.y,
+                            spawn_pos.z
+                        );
+                    }
+                }
+                Err(_) => {}
+            }
+            return;
+        }
+        self.skyfall.seat_ready_ticks = self.skyfall.seat_ready_ticks.saturating_add(1);
+        let Some(h) = self.skyfall.veh_handle else { return };
+        let Ok(ent) = g.entity_from_handle(h) else {
+            self.skyfall.veh_handle = None;
+            return;
+        };
+        let addr = ent.address();
+        // SAFETY: `ent` is live from `entity_from_handle`.
+        let ready = unsafe { viper_rt::engine::vehicle_seat_ready(addr) };
+        if !ready && self.skyfall.seat_ready_ticks < 20 {
+            return;
+        }
+        if let (Ok(me), Ok(near)) = (g.player(), g.nearby_vehicles(40.0)) {
+            if let Some(veh) = near.into_iter().find(|v| v.address() == addr) {
+                let _ = veh.set_engine_on(true, true, false);
+                if me.put_in_vehicle(&veh, Seat::Driver).is_ok() {
+                    self.skyfall.seated = true;
+                    viper::log!(
+                        "viper_bench: skyfall_seated scene={} ticks={} ready={}",
+                        scene.id,
+                        self.skyfall.seat_ready_ticks,
+                        ready
+                    );
+                }
+            }
+        }
+        if !self.skyfall.seated && self.skyfall.seat_ready_ticks >= 30 {
+            viper::log!("viper_bench: skyfall_seat_timeout scene={}", scene.id);
+            self.skyfall.seated = true;
+        }
+    }
+
+    fn launch_skyfall(&mut self, g: &Game<'_>, scene: &SceneSpec, sf: &SkyfallSpec, now: u64) {
+        if !self.skyfall.active || self.skyfall.dropped {
+            return;
+        }
+        let fwd = horiz_forward(scene.heading_deg);
+        let drop_pos = Vec3::new(self.target_pos.x, self.target_pos.y, self.target_pos.z + sf.height_m);
+        let init_vel = Vec3::new(fwd.x * 18.0, fwd.y * 18.0, -sf.vz_mps);
+        if let Some(h) = self.skyfall.veh_handle {
+            if let Ok(ent) = g.entity_from_handle(h) {
+                let _ = ent.set_position(drop_pos);
+                let _ = ent.set_velocity(init_vel);
+            }
+        } else if let Ok(me) = g.player() {
+            let _ = me.entity().set_position(drop_pos);
+            let _ = me.entity().set_velocity(init_vel);
+        }
+        self.skyfall.dropped = true;
+        self.skyfall.drop_ms = now;
+        self.skyfall.prev_vz = -sf.vz_mps;
+        self.update_skyfall_cam(g, scene, now);
+        viper::log!(
+            "viper_bench: skyfall_drop scene={} query={} start_z={:.1} ground_z={:.1} vz={:.1} exps={}",
+            scene.id,
+            sf.model_query,
+            drop_pos.z,
+            self.target_pos.z,
+            sf.vz_mps,
+            sf.exp_count
+        );
+    }
+
+    fn skyfall_focus_pos(&self, g: &Game<'_>) -> Vec3 {
+        if let Some(h) = self.skyfall.veh_handle {
+            if let Ok(ent) = g.entity_from_handle(h) {
+                if let Ok(p) = ent.position() {
+                    return p;
+                }
+            }
+        }
+        g.player().and_then(|p| p.position()).unwrap_or(self.target_pos)
+    }
+
+    fn update_skyfall_cam(&self, g: &Game<'_>, scene: &SceneSpec, now: u64) {
+        let Some(cam) = self.cam else { return };
+        if !cam.exists() {
+            return;
+        }
+        let vpos = self.skyfall_focus_pos(g);
+        let fwd = horiz_forward(scene.heading_deg);
+        let r = match scene.cam_mode {
+            CamMode::Orbit(rad) => rad.clamp(8.0, 22.0),
+            _ => 12.5,
+        };
+        let cp = if self.skyfall.impacted && now.saturating_sub(self.skyfall.impact_ms) >= 1_200 {
+            let dt_s = (now.saturating_sub(self.skyfall.impact_ms) as f32 * 0.001).max(0.0);
+            let angle = deg_to_rad_wrapped(scene.heading_deg) + dt_s * 0.85;
+            Vec3::new(
+                vpos.x + libm::cosf(angle) * r,
+                vpos.y + libm::sinf(angle) * r,
+                vpos.z + scene.cam_dz.max(2.6),
+            )
+        } else {
+            Vec3::new(
+                vpos.x - fwd.x * r,
+                vpos.y - fwd.y * r,
+                vpos.z + scene.cam_dz.max(4.0),
+            )
+        };
+        let aim = vpos + Vec3::new(0.0, 0.0, 0.6);
+        let _ = cam.set_position(cp);
+        let _ = cam.set_rotation(viper::camera::look_at(cp, aim));
+    }
+
+    fn step_skyfall_physics_and_cam(&mut self, g: &Game<'_>, scene: &SceneSpec, sf: &SkyfallSpec, now: u64) {
+        if !self.skyfall.active || !self.skyfall.dropped {
+            return;
+        }
+        let mut vpos = self.target_pos;
+        let mut vz = 0.0f32;
+        let mut hp = -1.0f32;
+        if let Some(h) = self.skyfall.veh_handle {
+            if let Ok(ent) = g.entity_from_handle(h) {
+                if let Ok(p) = ent.position() {
+                    vpos = p;
+                }
+                if let Ok(vel) = ent.velocity() {
+                    vz = vel.z;
+                }
+                if let Ok((cur_hp, _)) = ent.health() {
+                    hp = cur_hp;
+                }
+            }
+        } else if let Ok(me) = g.player() {
+            if let Ok(p) = me.position() {
+                vpos = p;
+            }
+            if let Ok(vel) = me.entity().velocity() {
+                vz = vel.z;
+            }
+        }
+        let elapsed = now.saturating_sub(self.skyfall.drop_ms);
+        if !self.skyfall.impacted
+            && elapsed >= 350
+            && (vpos.z <= self.target_pos.z + 4.5
+                || (self.skyfall.prev_vz < -15.0 && vz > self.skyfall.prev_vz + 12.0))
+        {
+            self.skyfall.impacted = true;
+            self.skyfall.impact_ms = now;
+            self.skyfall.impact_pos = vpos;
+            viper::log!(
+                "viper_bench: skyfall_impact scene={} pos=({:.1},{:.1},{:.1}) vz_prev={:.1} vz_now={:.1} elapsed_ms={} hp={:.0}",
+                scene.id,
+                vpos.x,
+                vpos.y,
+                vpos.z,
+                self.skyfall.prev_vz,
+                vz,
+                elapsed,
+                hp
+            );
+            if !self.skyfall.fire_started && sf.exp_count > 0 {
+                let fire_pos = Vec3::new(vpos.x, vpos.y, self.target_pos.z.max(vpos.z - 0.5) + 0.25);
+                if g.start_fire(fire_pos).is_ok() {
+                    self.skyfall.fire_started = true;
+                }
+            }
+        }
+        self.skyfall.prev_vz = vz;
+
+        if self.skyfall.impacted && self.skyfall.exps_fired < sf.exp_count {
+            let due = self.skyfall.exps_fired == 0 || now.saturating_sub(self.skyfall.last_exp_ms) >= 450;
+            if due {
+                let k = CHAOS_EXPLOSION_KINDS[(self.skyfall.exps_fired as usize) % CHAOS_EXPLOSION_KINDS.len()];
+                let offset_a = (self.skyfall.exps_fired as f32) * 1.9;
+                let dist = if self.skyfall.exps_fired == 0 { 0.8 } else { 3.5 };
+                let bp = Vec3::new(
+                    vpos.x + libm::cosf(offset_a) * dist,
+                    vpos.y + libm::sinf(offset_a) * dist,
+                    vpos.z + 0.4,
+                );
+                if g.add_explosion(bp, k, 1.8, true, false, 0.35).is_ok() {
+                    self.skyfall.exps_fired += 1;
+                    self.skyfall.last_exp_ms = now;
+                    viper::log!(
+                        "viper_bench: skyfall_explosion scene={} idx={} kind={} pos=({:.1},{:.1},{:.1})",
+                        scene.id,
+                        self.skyfall.exps_fired - 1,
+                        k,
+                        bp.x,
+                        bp.y,
+                        bp.z
+                    );
+                } else {
+                    self.skyfall.last_exp_ms = now;
+                }
+            }
+        }
+        let _ = g.set_streaming_focus(Some(vpos), 2500);
+        self.update_skyfall_cam(g, scene, now);
     }
 
     fn prepare_chaos_models(&mut self, g: &Game<'_>, scene: &SceneSpec, now: u64) {
@@ -851,6 +1154,7 @@ impl Director {
 
     fn finish(&mut self, g: &Game<'_>, share: &BenchShare, phase: BenchPhase) {
         let cur_id = self.scenes.get(self.scene_idx).map(|s| s.id.clone());
+        self.cleanup_skyfall(g, cur_id.as_deref());
         self.cleanup_chaos(g, cur_id.as_deref());
         self.release_vel_focus();
         self.ped_swap.restore(g);
@@ -939,6 +1243,7 @@ impl Director {
                 } else {
                     None
                 };
+                self.cleanup_skyfall(g, prev_id.as_deref());
                 self.cleanup_chaos(g, prev_id.as_deref());
                 self.release_vel_focus();
                 self.hwy = HighwayRuntime::default();
@@ -982,6 +1287,9 @@ impl Director {
 
                 if scene.chaos.is_some() {
                     self.prepare_chaos_models(g, &scene, now);
+                }
+                if let Some(ref sf) = scene.skyfall {
+                    self.prepare_skyfall(g, sf);
                 }
 
                 let cur_pos = g.player().and_then(|p| p.position()).unwrap_or(self.spawn_origin.unwrap_or(Vec3::ZERO));
@@ -1232,6 +1540,9 @@ impl Director {
                     };
                     self.spawn_chaos_cars_step(g, &scene.id, initial_cap, self.chaos.center, now, 1);
                 }
+                if let Some(ref sf) = scene.skyfall {
+                    self.step_skyfall_spawn_and_seat(g, &scene, sf);
+                }
                 if now.saturating_sub(self.phase_start_ms) >= u64::from(scene.burst_s) * 1000 {
                     self.phase_start_ms = now;
                     let flags = 1 | 2 | (u32::from(self.cam.is_some()) << 2);
@@ -1260,7 +1571,30 @@ impl Director {
                     };
                     self.spawn_chaos_cars_step(g, &scene.id, initial_cap, self.chaos.center, now, 1);
                 }
-                if now.saturating_sub(self.phase_start_ms) >= u64::from(scene.settle_s) * 1000 {
+                let mut advance_steady = now.saturating_sub(self.phase_start_ms) >= u64::from(scene.settle_s) * 1000;
+                if let Some(ref sf) = scene.skyfall {
+                    self.step_skyfall_spawn_and_seat(g, &scene, sf);
+                    if self.skyfall.seated && !self.skyfall.dropped {
+                        self.launch_skyfall(g, &scene, sf, now);
+                    }
+                    if self.skyfall.dropped {
+                        self.step_skyfall_physics_and_cam(g, &scene, sf, now);
+                        let vpos = self.skyfall_focus_pos(g);
+                        let drop_elapsed = now.saturating_sub(self.skyfall.drop_ms);
+                        advance_steady = match sf.burst_at {
+                            SkyfallBurstAt::Drop => {
+                                vpos.z <= self.target_pos.z + (sf.height_m * 0.65).max(35.0)
+                                    || drop_elapsed >= 600
+                            }
+                            SkyfallBurstAt::Impact => {
+                                self.skyfall.impacted || drop_elapsed >= 12_000
+                            }
+                        };
+                    } else if now.saturating_sub(self.phase_start_ms) >= u64::from(scene.settle_s) * 1000 + 8_000 {
+                        advance_steady = true;
+                    }
+                }
+                if advance_steady {
                     self.snapshot_telemetry(g, share, self.target_pos, scene.weather_hash);
                     self.phase_start_ms = now;
                     let flags = 1 | 2 | (u32::from(self.cam.is_some()) << 2);
@@ -1289,6 +1623,12 @@ impl Director {
                     };
                     self.spawn_chaos_cars_step(g, &scene.id, cap, self.chaos.center, now, 1);
                     self.trigger_chaos_wave_if_due(g, &scene.id, cs, self.chaos.center, now);
+                }
+                if let Some(ref sf) = scene.skyfall {
+                    if !self.skyfall.dropped {
+                        self.launch_skyfall(g, &scene, sf, now);
+                    }
+                    self.step_skyfall_physics_and_cam(g, &scene, sf, now);
                 }
                 let elapsed_ms = now.saturating_sub(self.phase_start_ms);
                 let det_steady_done = self.chaos.det_mode
@@ -1617,6 +1957,9 @@ impl Director {
 
                 if let Some(cs) = scene.chaos {
                     self.trigger_chaos_wave_if_due(g, &scene.id, cs, active_chaos_center, now);
+                }
+                if let Some(ref sf) = scene.skyfall {
+                    self.step_skyfall_physics_and_cam(g, &scene, sf, now);
                 }
 
                 if done_pan {

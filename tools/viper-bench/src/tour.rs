@@ -58,6 +58,21 @@ pub struct LookSpec {
     pub look_z: f32,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SkyfallBurstAt {
+    Drop,
+    Impact,
+}
+
+#[derive(Clone)]
+pub struct SkyfallSpec {
+    pub height_m: f32,
+    pub vz_mps: f32,
+    pub model_query: String,
+    pub exp_count: u32,
+    pub burst_at: SkyfallBurstAt,
+}
+
 #[derive(Clone)]
 pub struct SceneSpec {
     pub id: String,
@@ -81,6 +96,7 @@ pub struct SceneSpec {
     pub cam_mode: CamMode,
     pub chaos: Option<ChaosSpec>,
     pub chaos_tick_interval: Option<u32>,
+    pub skyfall: Option<SkyfallSpec>,
     pub ped: Option<PedSpec>,
     pub look: Option<LookSpec>,
     pub exact_z: bool,
@@ -202,6 +218,40 @@ fn parse_chaos_tick(s: &str) -> Option<u32> {
     t[11..].trim().parse::<u32>().ok().map(|n| n.clamp(15, 600))
 }
 
+/// Optional vehicle sky-fall crash stress column:
+/// `skyfall:<height_m>,<vz_mps>[,<model_query>[,<exp_count>[,<drop|impact>]]]`
+fn parse_skyfall(s: &str) -> Option<SkyfallSpec> {
+    let t = s.trim();
+    if t.len() < 8 || !t.as_bytes()[..8].eq_ignore_ascii_case(b"skyfall:") {
+        return None;
+    }
+    let mut it = t[8..].split(',');
+    let height_m = it.next().and_then(parse_f32).unwrap_or(220.0).clamp(15.0, 500.0);
+    let vz_mps = it.next().and_then(parse_f32).unwrap_or(55.0).clamp(0.0, 150.0);
+    let model_query = it
+        .next()
+        .map(str::trim)
+        .filter(|q| !q.is_empty())
+        .map(String::from)
+        .unwrap_or_else(|| String::from("banshee"));
+    let exp_count = it
+        .next()
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .unwrap_or(3)
+        .clamp(0, 4);
+    let burst_at = match it.next().map(|v| v.trim()) {
+        Some(v) if v.eq_ignore_ascii_case("drop") => SkyfallBurstAt::Drop,
+        _ => SkyfallBurstAt::Impact,
+    };
+    Some(SkyfallSpec {
+        height_m,
+        vz_mps,
+        model_query,
+        exp_count,
+        burst_at,
+    })
+}
+
 fn parse_u64_hex_or_dec(s: &str) -> Option<u64> {
     let t = s.trim();
     if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
@@ -304,6 +354,7 @@ pub fn parse_tour(text: &str) -> Vec<SceneSpec> {
         let cam_mode = parse_cam_mode(cols[15]);
         let mut chaos = None;
         let mut chaos_tick_interval = None;
+        let mut skyfall = None;
         let mut cam_pitch_deg = 0.0;
         let mut ped = None;
         let mut look = None;
@@ -320,6 +371,12 @@ pub fn parse_tour(text: &str) -> Vec<SceneSpec> {
                 if chaos_tick_interval.is_none() {
                     if let Some(t) = parse_chaos_tick(col) {
                         chaos_tick_interval = Some(t);
+                        continue;
+                    }
+                }
+                if skyfall.is_none() {
+                    if let Some(sf) = parse_skyfall(col) {
+                        skyfall = Some(sf);
                         continue;
                     }
                 }
@@ -370,6 +427,7 @@ pub fn parse_tour(text: &str) -> Vec<SceneSpec> {
             cam_mode,
             chaos,
             chaos_tick_interval,
+            skyfall,
             ped,
             look,
             exact_z,
