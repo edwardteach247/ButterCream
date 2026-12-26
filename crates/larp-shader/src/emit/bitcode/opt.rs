@@ -314,6 +314,14 @@ static MESH_COUNTS_NON_UNIFORM_REJECTED: std::sync::atomic::AtomicU64 =
 static RECT_SKIP_BUILT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static FN2_4E_STAGE0_LOGGED: std::sync::Once = std::sync::Once::new();
 
+static W2_STAGE0_LOGGED: std::sync::Once = std::sync::Once::new();
+
+/// Always-on Stage 0 counter for NS3-5.1 Wave 2 Lane 2 (`W20D-3a` `guarded_facts`
+/// `xor(x, true)` + const-arm `i1` `select` fact simplifications beyond baseline).
+pub fn w2_guarded_facts_extra_hits() -> u64 {
+    guarded_facts::guarded_facts_extra_hits()
+}
+
 pub(crate) fn record_cbuffer_dword_direct_hit(n: u64) {
     CBUF_DWORD_DIRECT_HITS.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
 }
@@ -3385,6 +3393,14 @@ impl Module {
             FN2_4E_STAGE0_LOGGED.call_once(|| {
                 larp_core::out::stderr(format_args!(
                     "larp-shader: stage0 fn2_4e inverse_select={inv_sel} cbuf_dword_direct={cbuf_dw} half_independent_split={half_ind} own_part_lds_dropped={own_part} conservative_depth={cons_d} mesh_counts_non_uniform={mesh_nu} rect_skip_built={rect_skip}\n"
+                ));
+            });
+        }
+        let w2_gf_hits = w2_guarded_facts_extra_hits();
+        if w2_gf_hits != 0 {
+            W2_STAGE0_LOGGED.call_once(|| {
+                larp_core::out::stderr(format_args!(
+                    "larp-shader: stage0 w2_opt guarded_facts_extra={w2_gf_hits}\n"
                 ));
             });
         }

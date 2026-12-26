@@ -144,7 +144,42 @@ fn join(a: Option<Facts>, b: Facts) -> Facts {
 
 type Insts = [super::super::Inst];
 
-fn implied_true(insts: &Insts, v: V, s: &Set, depth: u8) -> bool {
+static GUARDED_FACTS_EXTRA_HITS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Number of `guarded_facts` condition simplifications enabled by `xor(x, true)`
+/// or constant-arm `i1` `select` propagation beyond the baseline `and`/`or` rules.
+pub(super) fn guarded_facts_extra_hits() -> u64 {
+    GUARDED_FACTS_EXTRA_HITS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn is_bool_const(m: &Module, v: V, want: bool) -> bool {
+    match v {
+        V::Const(c) => matches!(
+            m.consts.get(c as usize),
+            Some((t, super::super::Const::Int(k)))
+                if matches!(m.types[t.0 as usize], TypeDef::Int(1)) && ((*k & 1) != 0) == want
+        ),
+        _ => false,
+    }
+}
+
+fn i1_not_operand(m: &Module, inst: &super::super::Inst) -> Option<V> {
+    match inst.op {
+        Op::Bin(Bin::Xor, a, b) if matches!(m.types[inst.ty.0 as usize], TypeDef::Int(1)) => {
+            if is_bool_const(m, b, true) {
+                Some(a)
+            } else if is_bool_const(m, a, true) {
+                Some(b)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn implied_true_baseline(insts: &Insts, v: V, s: &Set, depth: u8) -> bool {
     let V::Inst(id) = v else { return false };
     if s.contains(id) {
         return true;
@@ -154,17 +189,78 @@ fn implied_true(insts: &Insts, v: V, s: &Set, depth: u8) -> bool {
     }
     match insts[id as usize].op {
         Op::Bin(Bin::And, a, b) => {
-            implied_true(insts, a, s, depth - 1) && implied_true(insts, b, s, depth - 1)
+            implied_true_baseline(insts, a, s, depth - 1)
+                && implied_true_baseline(insts, b, s, depth - 1)
         }
         Op::Bin(Bin::Or, a, b) => {
-            implied_true(insts, a, s, depth - 1) || implied_true(insts, b, s, depth - 1)
+            implied_true_baseline(insts, a, s, depth - 1)
+                || implied_true_baseline(insts, b, s, depth - 1)
         }
         _ => false,
     }
 }
 
+fn implied_false_baseline(m: &Module, v: V, d: &Facts, depth: u8) -> bool {
+    let V::Inst(id) = v else { return false };
+    if d.f.contains(id) {
+        return true;
+    }
+    if depth == 0 {
+        return false;
+    }
+    let inst = &m.insts[id as usize];
+    match inst.op {
+        Op::Bin(Bin::And, a, b) => {
+            implied_false_baseline(m, a, d, depth - 1)
+                || implied_false_baseline(m, b, d, depth - 1)
+        }
+        Op::Bin(Bin::Or, a, b) => {
+            implied_false_baseline(m, a, d, depth - 1)
+                && implied_false_baseline(m, b, d, depth - 1)
+        }
+        _ => i1_not_operand(m, inst)
+            .is_some_and(|x| implied_true_baseline(&m.insts, x, &d.t, depth - 1)),
+    }
+}
+
+/// `v` is true under `d` (extending baseline `and`/`or` with `xor(x, true)`
+/// and constant-arm `i1` `select`).
+fn implied_true(m: &Module, v: V, d: &Facts, depth: u8) -> bool {
+    let V::Inst(id) = v else { return false };
+    if d.t.contains(id) {
+        return true;
+    }
+    if depth == 0 {
+        return false;
+    }
+    let inst = &m.insts[id as usize];
+    match inst.op {
+        Op::Bin(Bin::And, a, b) => {
+            implied_true(m, a, d, depth - 1) && implied_true(m, b, d, depth - 1)
+        }
+        Op::Bin(Bin::Or, a, b) => {
+            implied_true(m, a, d, depth - 1) || implied_true(m, b, d, depth - 1)
+        }
+        Op::Select(c, t, f) if matches!(m.types[inst.ty.0 as usize], TypeDef::Int(1)) => {
+            if is_bool_const(m, f, false) {
+                implied_true(m, c, d, depth - 1) && implied_true(m, t, d, depth - 1)
+            } else if is_bool_const(m, t, false) {
+                implied_false(m, c, d, depth - 1) && implied_true(m, f, d, depth - 1)
+            } else if is_bool_const(m, t, true) {
+                implied_true(m, c, d, depth - 1) || implied_true(m, f, d, depth - 1)
+            } else if is_bool_const(m, f, true) {
+                implied_false(m, c, d, depth - 1) || implied_true(m, t, d, depth - 1)
+            } else {
+                false
+            }
+        }
+        _ => i1_not_operand(m, inst).is_some_and(|x| implied_false(m, x, d, depth - 1)),
+    }
+}
+
 /// `v` is false: one of its `and` leaves is a known-false value, all of its
-/// `or` leaves are, or it is `xor(x, true)` with `x` known true.
+/// `or` leaves are, it is `xor(x, true)` with `x` known true, or it is a
+/// constant-arm `i1` `select` forced false.
 fn implied_false(m: &Module, v: V, d: &Facts, depth: u8) -> bool {
     let V::Inst(id) = v else { return false };
     if d.f.contains(id) {
@@ -181,19 +277,20 @@ fn implied_false(m: &Module, v: V, d: &Facts, depth: u8) -> bool {
         Op::Bin(Bin::Or, a, b) => {
             implied_false(m, a, d, depth - 1) && implied_false(m, b, d, depth - 1)
         }
-        Op::Bin(Bin::Xor, a, b) if matches!(m.types[inst.ty.0 as usize], TypeDef::Int(1)) => {
-            let is_true = |x: V| match x {
-                V::Const(c) => matches!(
-                    m.consts.get(c as usize),
-                    Some((t, super::super::Const::Int(k)))
-                        if matches!(m.types[t.0 as usize], TypeDef::Int(1)) && (*k & 1) != 0
-                ),
-                _ => false,
-            };
-            (is_true(b) && implied_true(&m.insts, a, &d.t, depth - 1))
-                || (is_true(a) && implied_true(&m.insts, b, &d.t, depth - 1))
+        Op::Select(c, t, f) if matches!(m.types[inst.ty.0 as usize], TypeDef::Int(1)) => {
+            if is_bool_const(m, f, false) {
+                implied_false(m, c, d, depth - 1) || implied_false(m, t, d, depth - 1)
+            } else if is_bool_const(m, t, false) {
+                implied_true(m, c, d, depth - 1) || implied_false(m, f, d, depth - 1)
+            } else if is_bool_const(m, t, true) {
+                implied_false(m, c, d, depth - 1) && implied_false(m, f, d, depth - 1)
+            } else if is_bool_const(m, f, true) {
+                implied_true(m, c, d, depth - 1) && implied_false(m, t, d, depth - 1)
+            } else {
+                false
+            }
         }
-        _ => false,
+        _ => i1_not_operand(m, inst).is_some_and(|x| implied_true(m, x, d, depth - 1)),
     }
 }
 
@@ -201,13 +298,26 @@ fn implied_cond(m: &Module, c: V, d: &Facts) -> Option<bool> {
     if !d.known() {
         return None;
     }
-    if implied_true(&m.insts, c, &d.t, 8) {
+    let res = if implied_true(m, c, d, 8) {
         Some(true)
     } else if implied_false(m, c, d, 8) {
         Some(false)
     } else {
         None
+    };
+    if res.is_some() {
+        let base = if implied_true_baseline(&m.insts, c, &d.t, 8) {
+            Some(true)
+        } else if implied_false_baseline(m, c, d, 8) {
+            Some(false)
+        } else {
+            None
+        };
+        if res != base {
+            GUARDED_FACTS_EXTRA_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
     }
+    res
 }
 
 /// `c` itself first (a set that is full keeps it), then its leaves.
@@ -219,18 +329,82 @@ fn atoms(insts: &Insts, c: V, bin: Bin) -> Set {
     s.union(Set::leaves(insts, c, bin))
 }
 
-fn arm_true(insts: &Insts, d: Facts, c: V) -> Facts {
-    Facts {
-        t: d.t.union(atoms(insts, c, Bin::And)),
-        f: d.f,
+/// Recursively collects single-bit `(t, f)` facts implied by `c == holds`
+/// (bounded depth 8), keeping `c` itself first.
+fn collect_facts(m: &Module, c: V, holds: bool, out: &mut Facts) {
+    let mut stack = [(c, holds, 8u8); 16];
+    let mut sp = 1usize;
+    while sp > 0 {
+        sp -= 1;
+        let (cur, pol, depth) = stack[sp];
+        let V::Inst(id) = cur else { continue };
+        if pol {
+            out.t.insert(id);
+        } else {
+            out.f.insert(id);
+        }
+        if depth == 0 || sp + 2 > stack.len() {
+            continue;
+        }
+        let inst = &m.insts[id as usize];
+        match inst.op {
+            Op::Bin(Bin::And, a, b) if pol => {
+                stack[sp] = (b, true, depth - 1);
+                stack[sp + 1] = (a, true, depth - 1);
+                sp += 2;
+            }
+            Op::Bin(Bin::Or, a, b) if !pol => {
+                stack[sp] = (b, false, depth - 1);
+                stack[sp + 1] = (a, false, depth - 1);
+                sp += 2;
+            }
+            Op::Select(sc, st, sf) if matches!(m.types[inst.ty.0 as usize], TypeDef::Int(1)) => {
+                if pol {
+                    if is_bool_const(m, sf, false) {
+                        stack[sp] = (st, true, depth - 1);
+                        stack[sp + 1] = (sc, true, depth - 1);
+                        sp += 2;
+                    } else if is_bool_const(m, st, false) {
+                        stack[sp] = (sf, true, depth - 1);
+                        stack[sp + 1] = (sc, false, depth - 1);
+                        sp += 2;
+                    }
+                } else if is_bool_const(m, st, true) {
+                    stack[sp] = (sf, false, depth - 1);
+                    stack[sp + 1] = (sc, false, depth - 1);
+                    sp += 2;
+                } else if is_bool_const(m, sf, true) {
+                    stack[sp] = (st, false, depth - 1);
+                    stack[sp + 1] = (sc, true, depth - 1);
+                    sp += 2;
+                }
+            }
+            _ => {
+                if let Some(x) = i1_not_operand(m, inst) {
+                    stack[sp] = (x, !pol, depth - 1);
+                    sp += 1;
+                }
+            }
+        }
     }
 }
 
-fn arm_false(insts: &Insts, d: Facts, c: V) -> Facts {
-    Facts {
+fn arm_true(m: &Module, d: Facts, c: V) -> Facts {
+    let mut out = Facts {
+        t: d.t.union(atoms(&m.insts, c, Bin::And)),
+        f: d.f,
+    };
+    collect_facts(m, c, true, &mut out);
+    out
+}
+
+fn arm_false(m: &Module, d: Facts, c: V) -> Facts {
+    let mut out = Facts {
         t: d.t,
-        f: d.f.union(atoms(insts, c, Bin::Or)),
-    }
+        f: d.f.union(atoms(&m.insts, c, Bin::Or)),
+    };
+    collect_facts(m, c, false, &mut out);
+    out
 }
 
 fn is_i1_and(m: &Module, i: u32) -> Option<(V, V)> {
@@ -358,7 +532,7 @@ impl Module {
                 let (first, second) = if a <= b { (a, b) } else { (b, a) };
                 push(&mut demand, &mut in_work, &mut work, first, d);
                 let sd = if is_poison_free_cone(self, &effects, second, 8) {
-                    arm_true(&self.insts, d, first)
+                    arm_true(self, d, first)
                 } else {
                     d
                 };
@@ -372,8 +546,8 @@ impl Module {
                         push(&mut demand, &mut in_work, &mut work, if want { t } else { f }, d);
                     } else {
                         push(&mut demand, &mut in_work, &mut work, c, d);
-                        let td = arm_true(&self.insts, d, c);
-                        let fd = arm_false(&self.insts, d, c);
+                        let td = arm_true(self, d, c);
+                        let fd = arm_false(self, d, c);
                         push(&mut demand, &mut in_work, &mut work, t, td);
                         push(&mut demand, &mut in_work, &mut work, f, fd);
                     }
@@ -459,7 +633,7 @@ impl Module {
                     let (a_first, first, second) =
                         if a <= b2 { (true, a, b2) } else { (false, b2, a) };
                     let sd = if is_poison_free_cone(self, &effects, second, 8) {
-                        arm_true(&self.insts, d, first)
+                        arm_true(self, d, first)
                     } else {
                         d
                     };
@@ -482,8 +656,8 @@ impl Module {
                             // Every live consumer unwraps `i` directly.
                             continue;
                         }
-                        let td = arm_true(&self.insts, d, c);
-                        let fd = arm_false(&self.insts, d, c);
+                        let td = arm_true(self, d, c);
+                        let fd = arm_false(self, d, c);
                         let nc = subst(self, c, &d);
                         let nt = subst(self, t, &td);
                         let nf = subst(self, f, &fd);
@@ -512,5 +686,91 @@ impl Module {
             }
         }
         changed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::super::{Bin, Module, Op, Term, V};
+
+    fn eval_bool(m: &Module, inputs: &[(u32, bool)], v: V) -> bool {
+        let V::Inst(id) = v else {
+            return super::is_bool_const(m, v, true);
+        };
+        if let Some(&(_, b)) = inputs.iter().find(|&&(k, _)| k == id) {
+            return b;
+        }
+        match m.insts[id as usize].op {
+            Op::Bin(Bin::And, a, b) => eval_bool(m, inputs, a) && eval_bool(m, inputs, b),
+            Op::Bin(Bin::Or, a, b) => eval_bool(m, inputs, a) || eval_bool(m, inputs, b),
+            Op::Bin(Bin::Xor, a, b) => eval_bool(m, inputs, a) ^ eval_bool(m, inputs, b),
+            Op::Select(c, t, f) => {
+                if eval_bool(m, inputs, c) {
+                    eval_bool(m, inputs, t)
+                } else {
+                    eval_bool(m, inputs, f)
+                }
+            }
+            ref other => panic!("unexpected op in truth-table check: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn guarded_facts_propagates_xor_and_const_arm_i1_selects_soundly() {
+        // Test all four constant-arm i1 select shapes + xor(x, true) exhaustively.
+        for case in 0..5u8 {
+            let mut m = Module::default();
+            let b = m.new_block();
+            let i32t = m.int(32);
+            let ptr = m.global("g", i32t, 3);
+            let v_a = m.load(b, ptr);
+            let v_b = m.load(b, ptr);
+            let v_c = m.load(b, ptr);
+            let zero = m.i32(0);
+            let a = m.cmp(b, super::super::super::pred::NE, v_a, zero);
+            let b_bit = m.cmp(b, super::super::super::pred::NE, v_b, zero);
+            let c_bit = m.cmp(b, super::super::super::pred::NE, v_c, zero);
+            let t_k = m.bool(true);
+            let f_k = m.bool(false);
+            let not_a = m.bin(b, Bin::Xor, a, t_k);
+
+            let (outer_cond, inner_cond, use_false_arm) = match case {
+                0 => (m.select(b, a, b_bit, f_k), a, false),       // (a ? b : false) -> true arm knows a=1,b=1
+                1 => (m.select(b, a, f_k, b_bit), not_a, false),   // (a ? false : b) -> true arm knows a=0, so !a=1
+                2 => (m.select(b, a, t_k, b_bit), b_bit, true),    // (a ? true : b) -> false arm knows a=0,b=0
+                3 => (m.select(b, a, b_bit, t_k), a, true),        // (a ? b : true) -> false arm knows a=1,b=0
+                _ => (not_a, a, false),                            // (!a) -> true arm knows a=0
+            };
+            let arm_val = m.select(b, inner_cond, c_bit, f_k);
+            let out = if use_false_arm {
+                m.select(b, outer_cond, t_k, arm_val)
+            } else {
+                m.select(b, outer_cond, arm_val, f_k)
+            };
+            let V::Inst(a_id) = a else { unreachable!() };
+            let V::Inst(b_id) = b_bit else { unreachable!() };
+            let V::Inst(c_id) = c_bit else { unreachable!() };
+            let expected: Vec<bool> = (0..8u8)
+                .map(|bits| {
+                    let env = [
+                        (a_id, (bits & 1) != 0),
+                        (b_id, (bits & 2) != 0),
+                        (c_id, (bits & 4) != 0),
+                    ];
+                    eval_bool(&m, &env, out)
+                })
+                .collect();
+            m.terminate(b, Term::CondBr(out, b, b));
+            assert!(m.simplify_guarded_uses(), "case {case} should simplify");
+            let Term::CondBr(new_out, _, _) = m.blocks[b].term.unwrap() else { unreachable!() };
+            for bits in 0..8u8 {
+                let env = [
+                    (a_id, (bits & 1) != 0),
+                    (b_id, (bits & 2) != 0),
+                    (c_id, (bits & 4) != 0),
+                ];
+                assert_eq!(eval_bool(&m, &env, new_out), expected[bits as usize], "case {case} bits {bits}");
+            }
+        }
     }
 }
