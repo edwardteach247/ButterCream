@@ -1953,21 +1953,31 @@ fn flush_dispatch_slow_for(
                 rt_global_covered = true;
             }
         }
-        // `V3-4.4` / `V5-D3`: split graphics-only-consumer texture barriers into
-        // true D3D12 `SYNC_SPLIT` pairs across intervening compute dispatches,
-        // routing through RenderGraph `can_split_across` + `hoist_split_pair` with
-        // exact `(resource, subresource, poolheap_span)` dependency checking when
-        // `LARP_RENDER_GRAPH_SPLIT` is enabled (`=0` falls back to resource-only split).
-        if sync_split() && !is_compute_list && !for_raytracing {
-            let split_n = if graph_on && super::graph::render_graph_split_on() {
-                pb.hoist_splits_for_dispatch(&[], &[], &[], false)
-            } else {
-                split_gfx_only_textures(&mut pb.textures, &mut pb.split_texs, &mut pb.split_tex_bloom)
-            };
-            if split_n > 0 {
-                count(C_SYNC_SPLIT, u64::from(split_n));
-                s.has_deferred_gfx.store(true, Release);
+        // `V3-4.4` / `V5-D3` / `NS3-3.2`: split graphics-only-consumer texture barriers
+        // into true D3D12 `SYNC_SPLIT` pairs across intervening compute dispatches.
+        // Gate BOTH RenderGraph alias-safe hoisting AND the `!graph_on` legacy fallback
+        // behind `render_graph_split_on()` so Maxwell/Pascal/`one_queue` auto-OFF and
+        // explicit `LARP_RENDER_GRAPH_SPLIT=0` NEVER leak into `split_gfx_only_textures`.
+        let split_n = match dispatch_split_mode(
+            sync_split(),
+            super::graph::render_graph_split_on(),
+            graph_on,
+            is_compute_list,
+            for_raytracing,
+        ) {
+            DispatchSplitMode::None => 0,
+            DispatchSplitMode::RenderGraph => pb.hoist_splits_for_dispatch(&[], &[], &[], false),
+            DispatchSplitMode::LegacyResourceOnly => {
+                let n = split_gfx_only_textures(&mut pb.textures, &mut pb.split_texs, &mut pb.split_tex_bloom);
+                if n > 0 {
+                    super::graph::count(super::graph::C_RG_SYNC_SPLITS_EMITTED, u64::from(n));
+                }
+                n
             }
+        };
+        if split_n > 0 {
+            count(C_SYNC_SPLIT, u64::from(split_n));
+            s.has_deferred_gfx.store(true, Release);
         }
         did_opt = did_opt && narrowed == 0 && !for_raytracing;
     }
@@ -1996,10 +2006,35 @@ fn flush_dispatch_slow_for(
     rt_global_covered
 }
 
+/// Mode selected for `SYNC_SPLIT` hoisting right before a compute dispatch (`NS3-3.2`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DispatchSplitMode {
+    None,
+    RenderGraph,
+    LegacyResourceOnly,
+}
+
+#[inline]
+const fn dispatch_split_mode(
+    sync_split_on: bool,
+    rg_split_on: bool,
+    graph_on: bool,
+    is_compute_list: bool,
+    for_raytracing: bool,
+) -> DispatchSplitMode {
+    if !sync_split_on || !rg_split_on || is_compute_list || for_raytracing {
+        DispatchSplitMode::None
+    } else if graph_on {
+        DispatchSplitMode::RenderGraph
+    } else {
+        DispatchSplitMode::LegacyResourceOnly
+    }
+}
+
 /// True when an incoming barrier batch contains only non-discard compute/copy
-/// barriers (no graphics consumer stages), making it safe to hoist non-conflicting
-/// graphics-consumer texture barriers in `Pending` into `SYNC_SPLIT` pairs before
-/// flushing `Pending` on a merge conflict (`V5-D3`).
+/// barriers (no graphics consumer stages and no `SYNC_RAYTRACING`), making it safe
+/// to hoist non-conflicting graphics-consumer texture barriers in `Pending` into
+/// `SYNC_SPLIT` pairs before flushing `Pending` on a merge conflict (`V5-D3`).
 #[inline]
 fn incoming_is_non_gfx_non_discard(
     kept: &[Global],
@@ -2010,6 +2045,27 @@ fn incoming_is_non_gfx_non_discard(
     !textures.iter().any(|t| t.discards_contents() || t.flags != 0 || (t.sync[1] & !NON_GFX_AFTER) != 0)
         && !buffers.iter().any(|b| (b.sync[1] & !NON_GFX_AFTER) != 0)
         && !kept.iter().any(|g| (g.sync[1] & !NON_GFX_AFTER) != 0)
+}
+
+/// True when `title_with_spans` may hoist `Pending` graphics-only texture barriers
+/// across an incoming non-RT, non-gfx, non-discard barrier batch (`NS3-3.2`).
+/// Prior `DispatchRays` calls on `list` already retired open split starts via
+/// `prepare_raytracing_deferred`, and any future `DispatchRays` will retire newly
+/// opened splits before RT, so `has_rt` does NOT permanently disable hoisting; any
+/// incoming `SYNC_RAYTRACING` barrier is already rejected by `incoming_is_non_gfx_non_discard`.
+#[inline]
+fn can_hoist_title_splits(
+    rg_split_on: bool,
+    sync_split_on: bool,
+    is_compute_list: bool,
+    kept: &[Global],
+    buffers: &[Buffer],
+    textures: &[Texture],
+) -> bool {
+    rg_split_on
+        && sync_split_on
+        && !is_compute_list
+        && incoming_is_non_gfx_non_discard(kept, buffers, textures)
 }
 
 /// Processes a title `BarrierX` call's `(kept, buffers, textures)`.
@@ -2216,12 +2272,14 @@ pub(super) fn title_with_spans(
         let rg_split = graph_on && super::graph::render_graph_split_on();
         if graph_on && !p.is_empty() {
             if !p.try_merge_incoming(kept, buffers, textures) {
-                if rg_split
-                    && sync_split()
-                    && !has_rt
-                    && list.alloc_kind() != crate::allocators::COMPUTE
-                    && incoming_is_non_gfx_non_discard(kept, buffers, textures)
-                {
+                if can_hoist_title_splits(
+                    rg_split,
+                    sync_split(),
+                    list.alloc_kind() == crate::allocators::COMPUTE,
+                    kept,
+                    buffers,
+                    textures,
+                ) {
                     let split_n = p.hoist_splits_for_dispatch(buffers, textures, tex_res_spans, false);
                     if split_n > 0 {
                         count(C_SYNC_SPLIT, u64::from(split_n));
@@ -2662,6 +2720,9 @@ fn split_gfx_only_textures(
             || (s1 & !SPLIT_GFX_ONLY_AFTER) != 0
             || t.layout[0] == LAYOUT_UNDEFINED
             || t.layout[1] == LAYOUT_UNDEFINED
+            || t.layout[0] == t.layout[1]
+            || super::graph::is_compute_queue_layout(t.layout[0])
+            || super::graph::is_compute_queue_layout(t.layout[1])
             || t.flags != 0
         {
             continue;
@@ -2685,16 +2746,11 @@ fn split_gfx_only_textures(
         {
             continue;
         }
-        let t = &mut textures[i];
-        let end_half = Texture {
-            sync: [SYNC_SPLIT, s1],
-            access: t.access,
-            layout: t.layout,
-            resource: t.resource,
-            sub: t.sub,
-            flags: 0,
-        };
-        t.sync[1] = SYNC_SPLIT;
+        let (begin, end_half) = super::graph::hoist_split_pair(*t);
+        if !super::graph::split_pair_legal(begin, end_half) {
+            continue;
+        }
+        textures[i] = begin;
         *split_tex_bloom |= bits;
         split_texs.push(end_half);
         n += 1;
@@ -3675,5 +3731,124 @@ mod tests {
         assert_eq!(p.split_texs[0].resource as usize, 0x2000);
         assert_eq!(meta.split_tex_spans, vec![span_b]);
         assert!(std::mem::size_of::<Pending>() <= 200);
+    }
+
+    #[test]
+    fn ns3_32_sync_split_no_pascal_leak_no_same_layout_and_resumes_after_rt() {
+        use super::super::discard_zero::pooled_exact_span;
+
+        // 1. Turning `LARP_RENDER_GRAPH_SPLIT` off (auto-OFF on Maxwell/Pascal/`one_queue`
+        //    or explicit `=0`) MUST NEVER leak into `LegacyResourceOnly` (`split_gfx_only_textures`).
+        assert_eq!(dispatch_split_mode(true, false, true, false, false), DispatchSplitMode::None);
+        assert_eq!(dispatch_split_mode(true, false, false, false, false), DispatchSplitMode::None);
+        assert_eq!(dispatch_split_mode(false, true, true, false, false), DispatchSplitMode::None);
+        assert_eq!(dispatch_split_mode(true, true, true, true, false), DispatchSplitMode::None);
+        assert_eq!(dispatch_split_mode(true, true, true, false, true), DispatchSplitMode::None);
+        assert_eq!(dispatch_split_mode(true, true, true, false, false), DispatchSplitMode::RenderGraph);
+        assert_eq!(
+            dispatch_split_mode(true, true, false, false, false),
+            DispatchSplitMode::LegacyResourceOnly
+        );
+
+        // 2. `split_gfx_only_textures` skips same-layout barriers (`layout[0] == layout[1]`)
+        //    and `COMPUTE_QUEUE_*` layouts while still splitting valid cross-layout barriers.
+        let mut texs = [
+            tex(
+                [SYNC_RENDER_TARGET, SYNC_RENDER_TARGET],
+                [ACCESS_RENDER_TARGET, ACCESS_RENDER_TARGET],
+                [LAYOUT_RENDER_TARGET, LAYOUT_RENDER_TARGET],
+                0xA100,
+            ),
+            tex(
+                [SYNC_ALL_SHADING, SYNC_PIXEL_SHADING],
+                [ACCESS_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE],
+                [LAYOUT_COMMON, LAYOUT_COMMON],
+                0xA200,
+            ),
+            tex(
+                [SYNC_COMPUTE_SHADING, SYNC_PIXEL_SHADING],
+                [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+                [super::super::LAYOUT_COMPUTE_UNORDERED_ACCESS, LAYOUT_SHADER_RESOURCE],
+                0xA300,
+            ),
+            tex(
+                [SYNC_RENDER_TARGET, SYNC_PIXEL_SHADING],
+                [ACCESS_RENDER_TARGET, ACCESS_SHADER_RESOURCE],
+                [LAYOUT_RENDER_TARGET, LAYOUT_SHADER_RESOURCE],
+                0xA400,
+            ),
+        ];
+        let (mut sb, mut st) = (Vec::new(), Vec::new());
+        let (mut bb, mut tb) = (0u64, 0u64);
+        let n = split_gfx_only_for_dispatch(&mut [], &mut texs, &mut sb, &mut st, &mut bb, &mut tb);
+        assert_eq!(n, 1, "only the valid cross-layout non-compute-queue barrier may split");
+        assert_eq!(texs[0].sync, [SYNC_RENDER_TARGET, SYNC_RENDER_TARGET]);
+        assert_eq!(texs[1].sync, [SYNC_ALL_SHADING, SYNC_PIXEL_SHADING]);
+        assert_eq!(texs[2].sync, [SYNC_COMPUTE_SHADING, SYNC_PIXEL_SHADING]);
+        assert_eq!(texs[3].sync, [SYNC_RENDER_TARGET, SYNC_SPLIT]);
+        assert_eq!(st.len(), 1);
+        assert_eq!(st[0].resource as usize, 0xA400);
+
+        // 3. `DispatchRays` retires open split starts as a clean boundary, without permanently
+        //    disabling `SYNC_SPLIT` hoisting for subsequent independent dispatches after RT!
+        //    Also verifies `C_RG_SYNC_SPLITS_EMITTED` increments honestly on real hoist.
+        let span1 = pooled_exact_span(0xC000, 0, 4096);
+        let span2 = pooled_exact_span(0xC000, 8192, 12288);
+        let mut p = Pending::default();
+        p.push(
+            &[],
+            &[],
+            &[tex(
+                [SYNC_RENDER_TARGET, SYNC_PIXEL_SHADING],
+                [ACCESS_RENDER_TARGET, ACCESS_SHADER_RESOURCE],
+                [LAYOUT_RENDER_TARGET, LAYOUT_SHADER_RESOURCE],
+                0xB100,
+            )],
+        );
+        p.note_res_spans(&[(0xB100, span1)]);
+        let before_c = super::super::graph::schedule_stage0_counters();
+        assert_eq!(p.hoist_splits_for_dispatch(&[], &[], &[], false), 1);
+        let mid_c = super::super::graph::schedule_stage0_counters();
+        assert!(
+            mid_c.rg_sync_splits_emitted >= before_c.rg_sync_splits_emitted + 1,
+            "hoist_splits_for_dispatch must honestly increment rg_sync_splits_emitted"
+        );
+        // Simulate `DispatchRays`: retires open split start before RT!
+        p.clear_pending();
+        assert!(prepare_raytracing_deferred(&mut p, true, false));
+        assert_eq!(p.split_texs[0].sync, [SYNC_SPLIT, SYNC_PIXEL_SHADING | SYNC_RAYTRACING]);
+        p.clear_splits();
+
+        // After `DispatchRays`, incoming non-RT compute barrier allows hoisting again,
+        // while an incoming `SYNC_RAYTRACING` barrier rejects hoisting.
+        let incoming_cs = [buf(
+            [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
+            [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+            0xD100,
+        )];
+        let incoming_rt = [Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_RAYTRACING],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+        }];
+        assert!(can_hoist_title_splits(true, true, false, &[], &incoming_cs, &[]));
+        assert!(!can_hoist_title_splits(true, true, false, &incoming_rt, &[], &[]));
+
+        p.push(
+            &[],
+            &[],
+            &[tex(
+                [SYNC_RENDER_TARGET, SYNC_PIXEL_SHADING],
+                [ACCESS_RENDER_TARGET, ACCESS_SHADER_RESOURCE],
+                [LAYOUT_RENDER_TARGET, LAYOUT_SHADER_RESOURCE],
+                0xB200,
+            )],
+        );
+        p.note_res_spans(&[(0xB200, span2)]);
+        assert_eq!(p.hoist_splits_for_dispatch(&incoming_cs, &[], &[], false), 1);
+        let after_c = super::super::graph::schedule_stage0_counters();
+        assert!(after_c.rg_sync_splits_emitted >= mid_c.rg_sync_splits_emitted + 1);
+        assert_eq!(p.textures[0].sync, [SYNC_RENDER_TARGET, SYNC_SPLIT]);
+        assert_eq!(p.split_texs.len(), 1);
+        assert_eq!(p.split_texs[0].resource as usize, 0xB200);
     }
 }

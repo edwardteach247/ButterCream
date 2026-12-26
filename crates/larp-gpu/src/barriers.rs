@@ -4038,6 +4038,7 @@ pub(crate) fn guest_split_barrier_on(
     loom::work(list);
     record_for_list(list, &[], &[], &[begin]);
     graph::count(graph::C_RG_SPLITS_HOISTED, 1);
+    graph::count(graph::C_RG_SYNC_SPLITS_EMITTED, 1);
     graph::count(graph::C_SPLITS_KEPT, 1);
     true
 }
@@ -4204,6 +4205,12 @@ pub(super) const fn raytracing_barrier_for(producers_clean: bool) -> Global {
 #[cold]
 #[inline(never)]
 pub(crate) fn raytracing_uav_sync(list: &crate::host::HostList) {
+    // Ensure any open `SYNC_SPLIT` Begin halves or deferred-gfx/pending Loom barriers
+    // are retired before `DispatchRays` (including indirect SER `ExecuteIndirect` paths
+    // that enter `raytracing_uav_sync` directly without `loom_dispatch_raytracing`).
+    if list.loom.has_pending_or_owed_or_rt() && loom_dispatch_raytracing(list) {
+        return;
+    }
     let producers_clean = list.loom.rt_producers_clean();
     let g = raytracing_barrier_for(producers_clean);
     if (barrier_flags() & BF_DEDUP_GLOBAL) != 0
@@ -4740,9 +4747,9 @@ pub(crate) struct Read {
     copy_zero_picked: Vec<usize>,
     /// Reusable per-resource multiplicity table for O(N) `copied_batch_into` (`res -> (last_idx, state)`).
     copy_zero_seen: crate::host::FastMap<usize, (usize, u8)>,
-    /// Indices into `Read::copies` for placed `CREATE_NOT_ZEROED` RT/DS textures
-    /// receiving a one-time birth `DiscardResource` after the barrier (`id=1422`).
-    birth_discards: Vec<usize>,
+    /// `(copy_idx, sub)` entries into `Read::copies` for placed `CREATE_NOT_ZEROED`
+    /// RT/DS textures receiving a one-time birth `DiscardResource` after the barrier (`id=1422`).
+    birth_discards: Vec<(usize, [u32; 6])>,
     /// Prior in-list tracked layouts for `aliased_clears` (`W9A+-2` S3 Blackwell L2 flush).
     prior_in_list: Vec<(usize, PriorInList)>,
     /// `(tex_idx, widened_sync_after)` entries whose tail `SyncAfter` was widened by `post_zero_after`.
@@ -6069,8 +6076,8 @@ impl Read {
 
     #[cold]
     #[inline(never)]
-    fn push_birth_discard(&mut self, at: usize) -> bool {
-        self.birth_discards.push(at);
+    fn push_birth_discard(&mut self, at: usize, sub: [u32; 6]) -> bool {
+        self.birth_discards.push((at, sub));
         self.has_cold = true;
         true
     }
@@ -6225,7 +6232,7 @@ impl Read {
             && matches!(after.0, LAYOUT_RENDER_TARGET | LAYOUT_DEPTH_STENCIL_WRITE)
             && self.copies[at].take_birth_discard()
         {
-            self.push_birth_discard(at)
+            self.push_birth_discard(at, r.sub)
         } else {
             false
         };
@@ -8548,9 +8555,53 @@ fn apply_side_effects_after(
         }
     }
     if !read.birth_discards.is_empty() {
-        for &at in &read.birth_discards {
-            // SAFETY: open direct list; texture just transitioned to a discard-legal layout (`id=1422`).
-            unsafe { list.list.DiscardResource(&read.copies[at].texture, None) };
+        for &(at, sub) in &read.birth_discards {
+            let host_tex = &read.copies[at];
+            let tex_raw = host_tex.texture.as_raw();
+            if !birth_discard_still_legal(tex_raw, sub, &read.textures, &read.post_clear_barriers) {
+                continue;
+            }
+            let (_, _, raw_dim, _, total_mips, total_slices) = host_tex.desc_meta();
+            match birth_discard_target(sub, raw_dim, total_mips, total_slices) {
+                BirthDiscardTarget::Whole => {
+                    // SAFETY: open direct list; all subresources remain in `RT|DSW` (`id=1334`/`id=1422`).
+                    unsafe { list.list.DiscardResource(&host_tex.texture, None) };
+                }
+                BirthDiscardTarget::SingleRange { first_sub, num_subs } => {
+                    let region = windows::Win32::Graphics::Direct3D12::D3D12_DISCARD_REGION {
+                        NumRects: 0,
+                        pRects: core::ptr::null(),
+                        FirstSubresource: first_sub,
+                        NumSubresources: num_subs,
+                    };
+                    // SAFETY: open direct list; exact subresource range remains in `RT|DSW` (`id=1334`/`id=1422`).
+                    unsafe { list.list.DiscardResource(&host_tex.texture, Some(&region)) };
+                }
+                BirthDiscardTarget::PerSlice {
+                    first_mip,
+                    num_mips,
+                    first_slice,
+                    num_slices,
+                    first_plane,
+                    num_planes,
+                    mips,
+                    array_size,
+                } => {
+                    for plane in first_plane..first_plane + num_planes {
+                        let plane_base = plane * mips * array_size;
+                        for slice in first_slice..first_slice + num_slices {
+                            let region = windows::Win32::Graphics::Direct3D12::D3D12_DISCARD_REGION {
+                                NumRects: 0,
+                                pRects: core::ptr::null(),
+                                FirstSubresource: plane_base + slice * mips + first_mip,
+                                NumSubresources: num_mips,
+                            };
+                            // SAFETY: open direct list; exact subresource slice remains in `RT|DSW` (`id=1334`/`id=1422`).
+                            unsafe { list.list.DiscardResource(&host_tex.texture, Some(&region)) };
+                        }
+                    }
+                }
+            }
         }
     }
     if !read.copy_zero_there.is_empty()
@@ -10538,6 +10589,113 @@ fn clear_rt_format(dxgi: i32) -> Option<windows::Win32::Graphics::Dxgi::Common::
 /// Resolves an enhanced-barrier subresource range (`[index_or_first_mip, num_mips,
 /// first_slice, num_slices, first_plane, num_planes]`) into `(mip_range, first_slice,
 /// slice_count)` clamped to `(total_mips, total_slices)`.
+/// Verifies that `(tex_raw, sub)` still ends in a `DiscardResource`-legal layout
+/// (`LAYOUT_RENDER_TARGET | LAYOUT_DEPTH_STENCIL_WRITE`) after all entries in
+/// `textures` and `post_clear_barriers` execute (skipping if a later or coalesced
+/// entry transitioned any overlapping subresource to `SHADER_RESOURCE`,
+/// `DIRECT_QUEUE_GENERIC_READ`, etc., eliminating D3D12 Debug `id=1334`).
+#[inline]
+fn birth_discard_still_legal(
+    tex_raw: *mut core::ffi::c_void,
+    sub: [u32; 6],
+    textures: &[Texture],
+    post_clear_barriers: &[Texture],
+) -> bool {
+    let is_discard_layout = |l: u32| matches!(l, LAYOUT_RENDER_TARGET | LAYOUT_DEPTH_STENCIL_WRITE);
+    let mut saw_covering_rt_dsw = false;
+    let mut any_overlap_left_rt_dsw = false;
+    for t in textures.iter().chain(post_clear_barriers.iter()) {
+        if t.resource != tex_raw || !sub_ranges_overlap(t.sub, sub) {
+            continue;
+        }
+        if is_discard_layout(t.layout[1]) {
+            if range_covers(t.sub, sub) {
+                saw_covering_rt_dsw = true;
+                any_overlap_left_rt_dsw = false;
+            }
+        } else {
+            any_overlap_left_rt_dsw = true;
+        }
+    }
+    saw_covering_rt_dsw && !any_overlap_left_rt_dsw
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BirthDiscardTarget {
+    Whole,
+    SingleRange {
+        first_sub: u32,
+        num_subs: u32,
+    },
+    PerSlice {
+        first_mip: u32,
+        num_mips: u32,
+        first_slice: u32,
+        num_slices: u32,
+        first_plane: u32,
+        num_planes: u32,
+        mips: u32,
+        array_size: u32,
+    },
+}
+
+/// Maps a D3D12 Enhanced Barrier subresource spec `sub` onto exact
+/// `ID3D12GraphicsCommandList::DiscardResource` subresource region(s) so partial
+/// mip/slice/plane transitions never discard un-transitioned sibling subresources (`id=1334`).
+#[inline]
+fn birth_discard_target(
+    sub: [u32; 6],
+    raw_dim: i32,
+    total_mips: u32,
+    total_slices: u32,
+) -> BirthDiscardTarget {
+    let mips = total_mips.max(1);
+    let array_size = if D3D12_RESOURCE_DIMENSION(raw_dim) == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
+        1
+    } else {
+        total_slices.max(1)
+    };
+    if sub[1] == 0 {
+        if sub[0] == ALL_SUBRESOURCES {
+            return BirthDiscardTarget::Whole;
+        }
+        return BirthDiscardTarget::SingleRange { first_sub: sub[0], num_subs: 1 };
+    }
+    let first_mip = sub[0].min(mips - 1);
+    let num_mips = sub[1].min(mips - first_mip).max(1);
+    let first_slice = sub[2].min(array_size - 1);
+    let num_slices = sub[3].min(array_size - first_slice).max(1);
+    let first_plane = sub[4];
+    let num_planes = sub[5].max(1);
+    if num_planes == 1 && num_slices == 1 {
+        BirthDiscardTarget::SingleRange {
+            first_sub: first_plane * mips * array_size + first_slice * mips + first_mip,
+            num_subs: num_mips,
+        }
+    } else if num_planes == 1 && first_mip == 0 && num_mips == mips {
+        BirthDiscardTarget::SingleRange {
+            first_sub: first_plane * mips * array_size + first_slice * mips,
+            num_subs: num_slices * mips,
+        }
+    } else if first_mip == 0 && num_mips == mips && first_slice == 0 && num_slices == array_size {
+        BirthDiscardTarget::SingleRange {
+            first_sub: first_plane * mips * array_size,
+            num_subs: num_planes * mips * array_size,
+        }
+    } else {
+        BirthDiscardTarget::PerSlice {
+            first_mip,
+            num_mips,
+            first_slice,
+            num_slices,
+            first_plane,
+            num_planes,
+            mips,
+            array_size,
+        }
+    }
+}
+
 fn clear_subresource_bounds(sub: [u32; 6], total_mips: u32, total_slices: u32) -> (std::ops::Range<u32>, u32, u32) {
     let total_mips = total_mips.max(1);
     let total_slices = total_slices.max(1);
@@ -15435,5 +15593,89 @@ mod device_copy_source_tests {
             1,
         )
         .is_none());
+    }
+
+    #[test]
+    fn birth_discard_guards_later_layout_leave_and_partial_subresource_regions() {
+        use super::*;
+        let res = 0x7777 as *mut core::ffi::c_void;
+        let to_rt = Texture {
+            sync: [SYNC_NONE, SYNC_RENDER_TARGET],
+            access: [ACCESS_NO_ACCESS, ACCESS_RENDER_TARGET],
+            layout: [LAYOUT_COMMON, LAYOUT_RENDER_TARGET],
+            resource: res,
+            sub: WHOLE,
+            flags: 0,
+        };
+        let to_srv = Texture {
+            sync: [SYNC_RENDER_TARGET, SYNC_PIXEL_SHADING],
+            access: [ACCESS_RENDER_TARGET, ACCESS_SHADER_RESOURCE],
+            layout: [LAYOUT_RENDER_TARGET, LAYOUT_SHADER_RESOURCE],
+            resource: res,
+            sub: WHOLE,
+            flags: 0,
+        };
+        let partial_to_gen_read = Texture {
+            sync: [SYNC_RENDER_TARGET, SYNC_ALL_SHADING],
+            access: [ACCESS_RENDER_TARGET, ACCESS_SHADER_RESOURCE],
+            layout: [LAYOUT_RENDER_TARGET, LAYOUT_DIRECT_GENERIC_READ],
+            resource: res,
+            sub: [0, 1, 0, 1, 0, 1],
+            flags: 0,
+        };
+        // Whole RT transition alone -> legal to discard.
+        assert!(birth_discard_still_legal(res, WHOLE, &[to_rt], &[]));
+        // Later entry in same batch leaves RT -> SRV -> MUST skip (prevents id=1334!).
+        assert!(!birth_discard_still_legal(res, WHOLE, &[to_rt, to_srv], &[]));
+        // Later partial entry moves mip 0 out to DIRECT_QUEUE_GENERIC_READ -> MUST skip!
+        assert!(!birth_discard_still_legal(res, WHOLE, &[to_rt, partial_to_gen_read], &[]));
+        // Coalesced batch ending directly in SRV -> MUST skip!
+        assert!(!birth_discard_still_legal(res, WHOLE, &[to_srv], &[]));
+        // Partial DSW transition stays legal for that exact partial subresource.
+        let partial_dsw = Texture {
+            layout: [LAYOUT_COMMON, LAYOUT_DEPTH_STENCIL_WRITE],
+            sub: [0, 1, 0, 1, 0, 1],
+            ..to_rt
+        };
+        assert!(birth_discard_still_legal(res, [0, 1, 0, 1, 0, 1], &[partial_dsw], &[]));
+        assert!(!birth_discard_still_legal(res, WHOLE, &[partial_dsw], &[]));
+
+        // Region mapping: WHOLE -> Whole; flat index -> 1 sub; partial mip/slice/plane -> exact range!
+        let dim2d = D3D12_RESOURCE_DIMENSION_TEXTURE2D.0;
+        let dim3d = D3D12_RESOURCE_DIMENSION_TEXTURE3D.0;
+        assert_eq!(birth_discard_target(WHOLE, dim2d, 4, 6), BirthDiscardTarget::Whole);
+        assert_eq!(
+            birth_discard_target([5, 0, 0, 0, 0, 0], dim2d, 4, 6),
+            BirthDiscardTarget::SingleRange { first_sub: 5, num_subs: 1 }
+        );
+        // Depth plane 0 of a 2-plane D24S8 texture (1 mip, 1 slice) -> subresource 0 only (not Whole!).
+        assert_eq!(
+            birth_discard_target([0, 1, 0, 1, 0, 1], dim2d, 1, 1),
+            BirthDiscardTarget::SingleRange { first_sub: 0, num_subs: 1 }
+        );
+        // Single cubemap face (slice 2, all 4 mips) -> contiguous [8..12).
+        assert_eq!(
+            birth_discard_target([0, 4, 2, 1, 0, 1], dim2d, 4, 6),
+            BirthDiscardTarget::SingleRange { first_sub: 8, num_subs: 4 }
+        );
+        // Partial mip 1 across 2 slices of a 4-mip array -> PerSlice (non-contiguous indices 1 and 5).
+        assert_eq!(
+            birth_discard_target([1, 1, 0, 2, 0, 1], dim2d, 4, 6),
+            BirthDiscardTarget::PerSlice {
+                first_mip: 1,
+                num_mips: 1,
+                first_slice: 0,
+                num_slices: 2,
+                first_plane: 0,
+                num_planes: 1,
+                mips: 4,
+                array_size: 6,
+            }
+        );
+        // 3D texture uses array_size = 1 (depth slices are not separate subresources).
+        assert_eq!(
+            birth_discard_target([1, 2, 0, 8, 0, 1], dim3d, 4, 16),
+            BirthDiscardTarget::SingleRange { first_sub: 1, num_subs: 2 }
+        );
     }
 }

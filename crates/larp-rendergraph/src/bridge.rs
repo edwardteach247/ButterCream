@@ -298,11 +298,6 @@ impl BridgeSolver {
                 } else {
                     // Reconcile any narrower covered subresources whose live layout or hazard
                     // diverges from `layout_before` before emitting the whole-range barrier.
-                    let clean_sync_after = if touch.sync == sync::ALL {
-                        sync::ALL_SHADING
-                    } else {
-                        sync::normalize_all(touch.sync)
-                    };
                     let mut cur = self.head_by_res.get(touch.resource.0).copied().unwrap_or(NO_LINK);
                     while cur != NO_LINK {
                         let next = self.next_link[cur];
@@ -310,19 +305,19 @@ impl BridgeSolver {
                             let sub = self.states[cur];
                             if !touch.discard
                                 && touch.kind != ResourceKind::Buffer
+                                && layout_before != ResourceLayout::Undefined
                                 && sub.layout != layout_before
                             {
                                 let (sub_sb, sub_ab) = Self::hazard_before(&sub, true, true);
-                                let clean_sub_sb = if sub_sb == sync::ALL {
-                                    sync::ALL_SHADING
-                                } else {
-                                    sub_sb
-                                };
+                                let clean_sub_sb =
+                                    Self::scoped_sync_for_access_layout(sub_sb, sub_ab, sub.layout);
                                 bridge.textures.push(TextureBarrierOp {
                                     resource: touch.resource,
                                     range: sub.range,
                                     sync_before: clean_sub_sb,
-                                    sync_after: clean_sync_after,
+                                    // `ACCESS_NO_ACCESS` on a non-`Undefined` layout MUST pair
+                                    // with `sync::NONE` under D3D12 Enhanced Barriers (id=1331).
+                                    sync_after: sync::NONE,
                                     access_before: sub_ab,
                                     access_after: access::NO_ACCESS,
                                     layout_before: sub.layout,
@@ -394,6 +389,72 @@ impl BridgeSolver {
         }
     }
 
+    /// Derives a D3D12-legal narrow synchronization scope without ever emitting
+    /// `sync::ALL` or pairing `access::NO_ACCESS` on a non-`Undefined` layout with
+    /// non-`NONE` sync (`id=1331` / `NS3-3.2`).
+    #[inline]
+    fn scoped_sync_for_access_layout(raw_sync: u32, acc: u32, layout: ResourceLayout) -> u32 {
+        if acc == access::NO_ACCESS && layout != ResourceLayout::Undefined {
+            return sync::NONE;
+        }
+        let norm = sync::normalize_all(raw_sync);
+        if norm != sync::ALL {
+            return norm;
+        }
+        if acc == access::COMMON {
+            return match layout {
+                ResourceLayout::RenderTarget => sync::RENDER_TARGET,
+                ResourceLayout::DepthStencilWrite | ResourceLayout::DepthStencilRead => {
+                    sync::DEPTH_STENCIL
+                }
+                ResourceLayout::CopySource | ResourceLayout::CopyDest => sync::COPY,
+                ResourceLayout::ResolveSource | ResourceLayout::ResolveDest => sync::RESOLVE,
+                _ => sync::ALL_SHADING,
+            };
+        }
+        let mut out = 0u32;
+        if (acc & access::RENDER_TARGET) != 0 {
+            out |= sync::RENDER_TARGET;
+        }
+        if (acc & (access::DEPTH_STENCIL_WRITE | access::DEPTH_STENCIL_READ)) != 0 {
+            out |= sync::DEPTH_STENCIL;
+        }
+        if (acc & (access::COPY_DEST | access::COPY_SOURCE)) != 0 {
+            out |= sync::COPY;
+        }
+        if (acc & (access::RESOLVE_DEST | access::RESOLVE_SOURCE)) != 0 {
+            out |= sync::RESOLVE;
+        }
+        if (acc & access::VERTEX_BUFFER) != 0 {
+            out |= sync::VERTEX_SHADING;
+        }
+        if (acc & access::INDEX_BUFFER) != 0 {
+            out |= sync::INDEX_INPUT;
+        }
+        if (acc & access::INDIRECT_ARGUMENT) != 0 {
+            out |= sync::EXECUTE_INDIRECT;
+        }
+        if (acc & access::SHADING_RATE_SOURCE) != 0 {
+            out |= sync::PIXEL_SHADING;
+        }
+        if (acc & (access::UNORDERED_ACCESS | access::SHADER_RESOURCE | access::CONSTANT_BUFFER))
+            != 0
+        {
+            out |= sync::ALL_SHADING;
+        }
+        if (acc & access::RTAS_WRITE) != 0 {
+            out |= sync::BUILD_RTAS | sync::COPY_RTAS;
+        }
+        if (acc & access::RTAS_READ) != 0 {
+            out |= sync::ALL_SHADING | sync::BUILD_RTAS | sync::COPY_RTAS;
+        }
+        if out == 0 {
+            sync::ALL_SHADING
+        } else {
+            out
+        }
+    }
+
     fn emit_touch_against_state(
         &mut self,
         idx: usize,
@@ -420,17 +481,13 @@ impl BridgeSolver {
         if need_barrier {
             let (sync_before, access_before) =
                 Self::hazard_before(&st, touch.is_write || touch.discard, layout_mismatch);
-            // Never escalate a local cross-segment transition into a `sync::ALL` drain.
-            let clean_sync_before = if sync_before == sync::ALL {
-                sync::ALL_SHADING
-            } else {
-                sync_before
-            };
-            let clean_sync_after = if touch.sync == sync::ALL {
-                sync::ALL_SHADING
-            } else {
-                sync::normalize_all(touch.sync)
-            };
+            // Never escalate a local cross-segment transition into a `sync::ALL` drain,
+            // and match non-shading accesses (`RENDER_TARGET`/`DEPTH_STENCIL`/`COPY`/
+            // `RESOLVE`) to their exact D3D12 sync scopes instead of `sync::ALL_SHADING`.
+            let clean_sync_before =
+                Self::scoped_sync_for_access_layout(sync_before, access_before, layout_before);
+            let clean_sync_after =
+                Self::scoped_sync_for_access_layout(touch.sync, touch.access, touch.layout);
 
             if touch.kind == ResourceKind::Buffer {
                 bridge.buffers.push(BufferBarrierOp {
@@ -827,5 +884,106 @@ mod tests {
         assert_eq!(out[0].textures.len(), 1);
         assert_eq!(out[0].textures[0].layout_before, ResourceLayout::RenderTarget);
         assert_eq!(out[0].textures[0].layout_after, ResourceLayout::Common);
+    }
+
+    #[test]
+    fn bridge_reconciles_non_common_stale_layouts_and_narrows_sync_all_legally() {
+        let tex = ResourceId(7);
+        let initial = [(tex, ResourceKind::TextureRtDs, ResourceLayout::ShaderResource)];
+        // Seg 0 writes subresource (0, 0) as RenderTarget with broad `sync::ALL`,
+        // leaving the rest of the texture in ShaderResource.
+        let seg0 = SegmentBoundary {
+            segment_id: 0,
+            kind: PassKind::Graphics,
+            final_touches: vec![SegmentResourceTouch {
+                resource: tex,
+                kind: ResourceKind::TextureRtDs,
+                range: SubresourceRange::single(0, 0),
+                byte_range: ByteRange::ALL,
+                sync: sync::ALL,
+                access: access::RENDER_TARGET,
+                layout: ResourceLayout::RenderTarget,
+                is_write: true,
+                discard: false,
+            }],
+            ..Default::default()
+        };
+        // Seg 1 expects whole texture in non-Common `UnorderedAccess` with `sync::ALL`.
+        let seg1 = SegmentBoundary {
+            segment_id: 1,
+            kind: PassKind::Compute,
+            first_touches: vec![SegmentResourceTouch {
+                resource: tex,
+                kind: ResourceKind::TextureRtDs,
+                range: SubresourceRange::ALL,
+                byte_range: ByteRange::ALL,
+                sync: sync::ALL,
+                access: access::UNORDERED_ACCESS,
+                layout: ResourceLayout::UnorderedAccess,
+                is_write: true,
+                discard: false,
+            }],
+            final_touches: vec![SegmentResourceTouch {
+                resource: tex,
+                kind: ResourceKind::TextureRtDs,
+                range: SubresourceRange::ALL,
+                byte_range: ByteRange::ALL,
+                sync: sync::COMPUTE_SHADING,
+                access: access::UNORDERED_ACCESS,
+                layout: ResourceLayout::UnorderedAccess,
+                is_write: true,
+                discard: false,
+            }],
+            ..Default::default()
+        };
+        // Seg 2 assumes stale non-Common `RenderTarget` before transitioning.
+        let seg2 = SegmentBoundary {
+            segment_id: 2,
+            kind: PassKind::Graphics,
+            first_touches: vec![SegmentResourceTouch {
+                resource: tex,
+                kind: ResourceKind::TextureRtDs,
+                range: SubresourceRange::ALL,
+                byte_range: ByteRange::ALL,
+                sync: sync::ALL,
+                access: access::COPY_DEST,
+                layout: ResourceLayout::CopyDest,
+                is_write: true,
+                discard: false,
+            }],
+            ..Default::default()
+        };
+
+        let mut solver = BridgeSolver::new();
+        let mut out = Vec::new();
+        solver.solve_segments_into(&initial, &[seg0, seg1, seg2], &mut out);
+        assert_eq!(out.len(), 2);
+        assert!(out.iter().all(|b| !b.has_sync_all_drain()));
+
+        // Bridge 0->1: subresource (0,0) reconciles RenderTarget -> ShaderResource with
+        // legal `sync::RENDER_TARGET` before (NOT `ALL_SHADING`) and `sync::NONE/NO_ACCESS`
+        // after (curing D3D12 id=1331), followed by whole-range ShaderResource -> UnorderedAccess.
+        assert_eq!(out[0].textures.len(), 2);
+        let sub_op = out[0].textures[0];
+        assert_eq!(sub_op.range, SubresourceRange::single(0, 0));
+        assert_eq!(sub_op.layout_before, ResourceLayout::RenderTarget);
+        assert_eq!(sub_op.layout_after, ResourceLayout::ShaderResource);
+        assert_eq!(sub_op.sync_before, sync::RENDER_TARGET);
+        assert_eq!(sub_op.sync_after, sync::NONE);
+        assert_eq!(sub_op.access_after, access::NO_ACCESS);
+
+        let whole_op = out[0].textures[1];
+        assert_eq!(whole_op.range, SubresourceRange::ALL);
+        assert_eq!(whole_op.layout_before, ResourceLayout::ShaderResource);
+        assert_eq!(whole_op.layout_after, ResourceLayout::UnorderedAccess);
+        assert_eq!(whole_op.sync_after, sync::ALL_SHADING);
+
+        // Bridge 1->2: UnorderedAccess -> CopyDest narrows `sync::ALL` on `COPY_DEST` to `sync::COPY`.
+        assert_eq!(out[1].textures.len(), 1);
+        let copy_op = out[1].textures[0];
+        assert_eq!(copy_op.layout_before, ResourceLayout::UnorderedAccess);
+        assert_eq!(copy_op.layout_after, ResourceLayout::CopyDest);
+        assert_eq!(copy_op.sync_before, sync::COMPUTE_SHADING);
+        assert_eq!(copy_op.sync_after, sync::COPY);
     }
 }
