@@ -1078,7 +1078,7 @@ struct Check {
     kind: Kind,
     shifted: bool,
     first: u32,
-    new: (u32, u32),
+    mut new: (u32, u32),
     shape: Arc<Shape>,
     hosted: Arc<Hosted>,
     expected: Option<Arc<Hashes>>,
@@ -1110,18 +1110,21 @@ struct Mips {
     /// keyed by `Arc::as_ptr(&hosted) as usize`:
     /// `(weak_hosted, content, paint_ptr, optional_original_backup)`.
     overridden: crate::host::FastMap<usize, (std::sync::Weak<Hosted>, Content, usize, Option<Arc<Hosted>>)>,
-    /// Virtual streamed mip ops awaiting `sparse::send_texture_maps_now(host)`
+    /// Virtual streamed mip ops awaiting `sparse::flush_texture_tile_ops(host)`
     /// before being pushed into `OPS`: `(handle, hosted, required_first, op)`.
     pending_virtual_ops: Vec<(u64, Arc<Hosted>, u32, Op)>,
 }
 
 /// Lock-free shadow of `!Mips::pending_virtual_ops.is_empty()`.
 static VIRTUAL_OPS_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-/// Stage 0 counters for persistent virtual streamed mip textures (`FN2-MEM.1`).
+/// Stage 0 counters for persistent virtual streamed mip textures (`NS3-2.2`).
 static VIRTUAL_ACTIVE_HANDLES: AtomicU64 = AtomicU64::new(0);
 static VIRTUAL_MIP_UPDATES: AtomicU64 = AtomicU64::new(0);
 static VIRTUAL_STORE_HITS: AtomicU64 = AtomicU64::new(0);
 static VIRTUAL_STORE_MISSES: AtomicU64 = AtomicU64::new(0);
+static VIRTUAL_SHELL_LRU_HITS: AtomicU64 = AtomicU64::new(0);
+static VIRTUAL_LOD_AGNOSTIC_HITS: AtomicU64 = AtomicU64::new(0);
+static SHELLS_WITH_TILES: AtomicU64 = AtomicU64::new(0);
 static WHOLE_TEX_SWAPS: AtomicU64 = AtomicU64::new(0);
 static MIP_COPY_BYTES_ELIDED: AtomicU64 = AtomicU64::new(0);
 
@@ -2055,7 +2058,7 @@ fn open_change(
     pending_vops: &[(u64, Arc<Hosted>, u32, Op)],
     r: &mut Record,
     first: u32,
-    new: (u32, u32),
+    mut new: (u32, u32),
     precomputed_shape: Option<Option<Arc<Shape>>>,
 ) {
     let mut virtual_map_failed = false;
@@ -2093,12 +2096,52 @@ fn open_change(
             _ => StoreHit::Miss,
         };
         match hit {
-            StoreHit::Virtual(vhosted, hashes) => {
+            StoreHit::Virtual(vhosted, hashes, lod_agnostic) => {
                 let fs = full_shape.expect("allow_virtual_reuse requires full_shape");
+                if lod_agnostic {
+                    vhosted.virtual_mip_out(first, first);
+                    if let Some(vtex) = vhosted.virtual_tex() {
+                        vtex.arm_unmap_after(first, crate::host::started().saturating_add(1));
+                    }
+                    VIRTUAL_LOD_AGNOSTIC_HITS.fetch_add(1, Relaxed);
+                }
+                VIRTUAL_SHELL_LRU_HITS.fetch_add(1, Relaxed);
                 r.virtual_state = Some((fs.clone(), vhosted.clone()));
                 VIRTUAL_ACTIVE_HANDLES.fetch_add(1, Relaxed);
                 VIRTUAL_STORE_HITS.fetch_add(1, Relaxed);
                 (Some(fs), Some(vhosted), true, hashes)
+            }
+            StoreHit::VirtualShellDelta { hosted: vhosted, hashes, prev_lod, tiles_reclaimed } => {
+                let fs = full_shape.expect("allow_virtual_reuse requires full_shape");
+                let fs_mips = fs.layout().desc.mips;
+                let mut ok = true;
+                if let Some(vtex) = vhosted.virtual_tex() {
+                    ok = vtex.ensure_resident(first);
+                    if !ok {
+                        crate::sparse::note_virtual_fallback_ineligible();
+                    }
+                }
+                virtual_map_failed = !ok;
+                let coarse_intact = !tiles_reclaimed
+                    && prev_lod < fs_mips
+                    && first < prev_lod
+                    && vhosted.virtual_tex().is_some_and(|vt| vt.all_standard_held(prev_lod));
+                if coarse_intact {
+                    new = (first, prev_lod);
+                    if let Some(bn) = base_name {
+                        let prev_name = Name { first: prev_lod, ..bn };
+                        let entered = store.enter(prev_name, r.key, &vhosted, hashes.clone(), r.range.slot);
+                        r.shown_name = entered.then_some(prev_name);
+                    }
+                    r.shown = Some((prev_lod, fs.clone(), vhosted.clone()));
+                    r.shown_whole = true;
+                    r.shown_hashes = hashes.clone();
+                }
+                VIRTUAL_SHELL_LRU_HITS.fetch_add(1, Relaxed);
+                VIRTUAL_LOD_AGNOSTIC_HITS.fetch_add(1, Relaxed);
+                r.virtual_state = Some((fs.clone(), vhosted.clone()));
+                VIRTUAL_ACTIVE_HANDLES.fetch_add(1, Relaxed);
+                (Some(fs), Some(vhosted), false, hashes)
             }
             StoreHit::Placed(hosted, hashes) => (shape, Some(hosted), true, hashes),
             StoreHit::Miss => {
@@ -2792,7 +2835,7 @@ pub fn landed(into: Destination, ok: bool) {
         }
         let Ok(r) = record_in(&mut m.slots, handle) else { return };
         // Queued under the handles' lock, before a completion it allows.
-        // Virtual streamed mip textures stage uploads until `sparse::send_texture_maps_now`
+        // Virtual streamed mip textures stage uploads until `sparse::flush_texture_tile_ops`
         // submits `UpdateTileMappings(map)` on `GRAPHICS`.
         if let Some(upload) = d.upload {
             let is_virtual = r.virtual_state.is_some();
@@ -3457,7 +3500,7 @@ fn complete(
                 MIP_COPY_BYTES_ELIDED.fetch_add(elided, Relaxed);
             }
         }
-        let prev_first = r.shown.as_ref().map(|(f, ..)| *f);
+        let prev_first = r.shown.as_ref().map(|(f, ..)| *f).or_else(|| hosted.virtual_min_lod());
         let safe_first = match prev_first {
             Some(prev) if c.first < prev => {
                 // Mip-in: keep `min_lod` at `prev` until map + upload retire before readers.
@@ -3480,9 +3523,11 @@ fn complete(
             Some(prev) => prev,
             None => c.first,
         };
-        let whole = prev_first.map_or(missing == 0, |prev| {
-            if c.first < prev { missing == 0 && !c.virtual_map_failed && r.shown_whole } else { r.shown_whole }
-        });
+        let whole = match r.shown.as_ref().map(|(f, ..)| *f) {
+            None => missing == 0 && !c.virtual_map_failed,
+            Some(prev) if c.first < prev => missing == 0 && !c.virtual_map_failed && r.shown_whole,
+            Some(_) => r.shown_whole,
+        };
         let has_staged = pending_vops.iter().any(|(h, ..)| *h == handle);
         if has_staged {
             crate::texevents::handle_shows(handle, r.key, safe_first, shape.clone(), hosted.clone());
@@ -3804,16 +3849,49 @@ fn stored_hosted_bytes(hosted: &Hosted) -> Option<u64> {
     }
 }
 
+#[inline]
+fn virtual_shell_key(path: u32, index: u32, key: &[u32; 14]) -> larp_vram::VirtualShellKey {
+    let base_w = u64::from(key[4]) | (u64::from(key[5]) << 32);
+    let base_h = key[6];
+    let format = key[8];
+    larp_vram::VirtualShellKey::new(path, index, format, base_w, base_h)
+}
+
+#[inline]
+fn reclaim_virtual_shell_tiles(hosted: &Hosted) {
+    if let Some(vtex) = hosted.virtual_tex() {
+        let clamp_lod = vtex.num_standard_mips();
+        hosted.virtual_mip_out(clamp_lod, clamp_lod);
+        vtex.arm_unmap_after(clamp_lod, crate::host::started().saturating_add(1));
+    }
+}
+
+/// Zero-VRAM `VirtualTex` `ReservedResource` shell parked in [`Store::shells`] (`NS3-2.2`).
+struct StoredShell {
+    hosted: Arc<Hosted>,
+    key: [u32; 14],
+    since: u64,
+    last_first: u32,
+    tiles_reclaimed: bool,
+    hashes: Option<Arc<Hashes>>,
+    slot: Option<TitleSlot>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum VirtualReuseCheck {
     NotVirtual,
-    Reuse,
+    /// Exact `min_lod` match with intact resident standard mips (`found = true`).
+    ReuseExact,
+    /// Coarser LOD requested with intact resident mips (`found = true`, clamp raised in-place).
+    ReuseLodOut,
+    /// Finer LOD requested or tiles reclaimed under pressure (`found = false`, upload delta mips).
+    ReuseLodIn,
     Reject,
 }
 
-/// Pure admission gate for reusing a cached `VirtualTex` from `mips::Store`.
-/// Enforces exclusive ownership (`users == 0`), matching `min_lod`, fully mapped
-/// unscheduled standard mips, and zero in-flight staged uploads.
+/// Pure LOD-agnostic admission gate for reusing a cached `VirtualTex` shell (`NS3-2.2`).
+/// Enforces exclusive ownership (`users == 0`), valid `min_lod`, and zero in-flight staged ops.
+#[allow(clippy::too_many_arguments)]
 #[inline]
 fn virtual_store_reuse_gate(
     is_virtual: bool,
@@ -3822,27 +3900,43 @@ fn virtual_store_reuse_gate(
     min_lod: Option<u32>,
     wanted_first: u32,
     all_standard_held: bool,
+    tiles_reclaimed: bool,
     has_pending_vop: bool,
 ) -> VirtualReuseCheck {
     if !is_virtual {
         return VirtualReuseCheck::NotVirtual;
     }
-    if allow_virtual_reuse
-        && users == 0
-        && min_lod == Some(wanted_first)
-        && all_standard_held
-        && !has_pending_vop
-    {
-        VirtualReuseCheck::Reuse
+    if !allow_virtual_reuse || users != 0 || has_pending_vop {
+        return VirtualReuseCheck::Reject;
+    }
+    let Some(prev_lod) = min_lod else {
+        return VirtualReuseCheck::Reject;
+    };
+    if !tiles_reclaimed && all_standard_held {
+        if prev_lod == wanted_first {
+            VirtualReuseCheck::ReuseExact
+        } else if prev_lod < wanted_first {
+            VirtualReuseCheck::ReuseLodOut
+        } else {
+            VirtualReuseCheck::ReuseLodIn
+        }
     } else {
-        VirtualReuseCheck::Reject
+        VirtualReuseCheck::ReuseLodIn
     }
 }
 
 enum StoreHit {
     Miss,
     Placed(Arc<Hosted>, Option<Arc<Hashes>>),
-    Virtual(Arc<Hosted>, Option<Arc<Hashes>>),
+    /// Exact match or LOD-out reuse (`lod_agnostic = true` raises `min_lod` in-place).
+    Virtual(Arc<Hosted>, Option<Arc<Hashes>>, bool),
+    /// LOD-in or post-reclaim shell reuse (upload only missing delta mips).
+    VirtualShellDelta {
+        hosted: Arc<Hosted>,
+        hashes: Option<Arc<Hashes>>,
+        prev_lod: u32,
+        tiles_reclaimed: bool,
+    },
 }
 
 /// Keeps a `VirtualTex`'s `mips::Store` registration aligned with its live `safe_first`
@@ -3927,6 +4021,13 @@ struct Store {
     again: keptagain::Guard,
     /// Once-per-second over-budget thin-texture-heap occupancy drainer (`02-larpcity e20f8f16f`).
     thin_sweep: ThinHeapSweep,
+    /// Immortal zero-VRAM LRU of released `VirtualTex` `ReservedResource` shells,
+    /// keyed LOD-agnostically by `(path, index, format, base_w, base_h)` and excluded
+    /// from `kept_bytes` eviction under `over_budget` (`NS3-2.2`).
+    shells: crate::host::FastMap<larp_vram::VirtualShellKey, StoredShell>,
+    shell_order: BTreeMap<u64, larp_vram::VirtualShellKey>,
+    shell_tick: u64,
+    shells_with_tiles: usize,
 }
 
 impl Store {
@@ -3955,8 +4056,8 @@ impl Store {
     #[cfg(test)]
     fn find(&mut self, name: Name, key: &[u32; 14], texinfo: usize) -> Option<(Arc<Hosted>, Option<Arc<Hashes>>)> {
         match self.find_with(name, key, texinfo, |_users, _hosted| VirtualReuseCheck::NotVirtual) {
-            StoreHit::Placed(h, hashes) | StoreHit::Virtual(h, hashes) => Some((h, hashes)),
-            StoreHit::Miss => None,
+            StoreHit::Placed(h, hashes) | StoreHit::Virtual(h, hashes, _) => Some((h, hashes)),
+            StoreHit::VirtualShellDelta { .. } | StoreHit::Miss => None,
         }
     }
 
@@ -3968,33 +4069,143 @@ impl Store {
         allow_virtual_reuse: bool,
         pending_vops: &[(u64, Arc<Hosted>, u32, Op)],
     ) -> StoreHit {
-        self.find_with(name, key, texinfo, |users, hosted| {
-            if !hosted.is_virtual() {
-                return VirtualReuseCheck::NotVirtual;
-            }
-            let min_lod = hosted.virtual_min_lod();
-            let all_held = allow_virtual_reuse
-                && users == 0
-                && min_lod == Some(name.first)
-                && hosted
-                    .virtual_tex()
-                    .is_some_and(|vt| vt.all_standard_held(name.first));
-            let has_pending = all_held
-                && pending_vops
-                    .iter()
-                    .any(|(_, ph, _, _)| Arc::ptr_eq(ph, hosted));
-            virtual_store_reuse_gate(
-                true,
-                allow_virtual_reuse,
-                users,
-                min_lod,
-                name.first,
-                all_held,
-                has_pending,
-            )
-        })
+        self.find_for_open_with(
+            name,
+            key,
+            texinfo,
+            allow_virtual_reuse,
+            |h| h.is_virtual(),
+            |h| h.virtual_min_lod(),
+            |h, first| h.virtual_tex().is_some_and(|vt| vt.all_standard_held(first)),
+            |h| pending_vops.iter().any(|(_, ph, _, _)| Arc::ptr_eq(ph, h)),
+        )
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn find_for_open_with(
+        &mut self,
+        name: Name,
+        key: &[u32; 14],
+        texinfo: usize,
+        allow_virtual_reuse: bool,
+        is_virtual_fn: impl Fn(&Hosted) -> bool,
+        min_lod_of: impl Fn(&Hosted) -> Option<u32>,
+        all_held_at: impl Fn(&Hosted, u32) -> bool,
+        has_pending_vop: impl Fn(&Arc<Hosted>) -> bool,
+    ) -> StoreHit {
+        let kept_total = self.kept_len();
+        if let Some(s) = self.by_name.get_mut(&name) {
+            if s.key != *key {
+                let other = s.key;
+                premise(KEPT_OTHER_DESC, || {
+                    format!("{name:?} (texinfo {texinfo:#x}) asked for with description {key:x?}; the store's is of {other:x?}")
+                });
+                add(NOT_FOUND, 1);
+                return StoreHit::Miss;
+            }
+            if s.hosted.unmade() {
+                add(NOT_FOUND, 1);
+                return StoreHit::Miss;
+            }
+            if is_virtual_fn(&s.hosted) {
+                // Active virtual handle (`users > 0`) cannot be aliased.
+                if s.users > 0 || !allow_virtual_reuse {
+                    add(NOT_FOUND, 1);
+                    return StoreHit::Miss;
+                }
+            } else {
+                if s.users == 0 {
+                    let since = s.since;
+                    let prot = s.protected_seg;
+                    let bytes = s.bytes;
+                    s.protected_seg = false;
+                    s.users = 1;
+                    let out = (s.hosted.clone(), s.hashes.clone());
+                    self.remove_kept(since, prot);
+                    self.kept_bytes = self.kept_bytes.saturating_sub(bytes);
+                    KEPT_BYTES.store(self.kept_bytes, Relaxed);
+                    KEPT_COUNT.store(self.kept_len() as u64, Relaxed);
+                    if keptagain::on() {
+                        self.again.found((name.path, name.index, name.first), keptagain::now_ms());
+                    }
+                    add(FROM_KEPT, 1);
+                    return StoreHit::Placed(out.0, out.1);
+                }
+                add(FROM_SHOWN, 1);
+                s.users += 1;
+                return StoreHit::Placed(s.hosted.clone(), s.hashes.clone());
+            }
+        }
+        if allow_virtual_reuse {
+            let sk = virtual_shell_key(name.path, name.index, key);
+            if let Some(sh) = self.shells.get(&sk)
+                && sh.key == *key
+                && !sh.hosted.unmade()
+            {
+                let min_lod = min_lod_of(&sh.hosted).or(Some(sh.last_first));
+                let all_held = !sh.tiles_reclaimed && all_held_at(&sh.hosted, name.first);
+                let has_pending = has_pending_vop(&sh.hosted);
+                let gate = virtual_store_reuse_gate(
+                    true,
+                    true,
+                    0,
+                    min_lod,
+                    name.first,
+                    all_held,
+                    sh.tiles_reclaimed,
+                    has_pending,
+                );
+                if gate != VirtualReuseCheck::Reject {
+                    let Some(sh) = self.shells.remove(&sk) else {
+                        return StoreHit::Miss;
+                    };
+                    self.shell_order.remove(&sh.since);
+                    if !sh.tiles_reclaimed {
+                        self.shells_with_tiles = self.shells_with_tiles.saturating_sub(1);
+                        SHELLS_WITH_TILES.store(self.shells_with_tiles as u64, Relaxed);
+                    }
+                    let prev_lod = min_lod.unwrap_or(sh.last_first);
+                    return match gate {
+                        VirtualReuseCheck::ReuseExact | VirtualReuseCheck::ReuseLodOut => {
+                            let lod_agnostic = gate == VirtualReuseCheck::ReuseLodOut;
+                            self.by_name.insert(
+                                name,
+                                Stored {
+                                    hosted: sh.hosted.clone(),
+                                    key: sh.key,
+                                    users: 1,
+                                    since: 0,
+                                    bytes: 0,
+                                    protected_seg: false,
+                                    hashes: sh.hashes.clone(),
+                                    slot: sh.slot,
+                                },
+                            );
+                            if keptagain::on() {
+                                self.again.found((name.path, name.index, name.first), keptagain::now_ms());
+                            }
+                            add(FROM_KEPT, 1);
+                            StoreHit::Virtual(sh.hosted, sh.hashes, lod_agnostic)
+                        }
+                        VirtualReuseCheck::ReuseLodIn => StoreHit::VirtualShellDelta {
+                            hosted: sh.hosted,
+                            hashes: sh.hashes,
+                            prev_lod,
+                            tiles_reclaimed: sh.tiles_reclaimed,
+                        },
+                        VirtualReuseCheck::NotVirtual | VirtualReuseCheck::Reject => unreachable!(),
+                    };
+                }
+            }
+        }
+        if keptagain::on() {
+            self.again.asked((name.path, name.index, name.first), keptagain::now_ms(), keptagain::limit(kept_total));
+        }
+        add(NOT_FOUND, 1);
+        StoreHit::Miss
+    }
+
+    #[cfg(test)]
     fn find_with<F>(&mut self, name: Name, key: &[u32; 14], texinfo: usize, check_virtual: F) -> StoreHit
     where
         F: FnOnce(u32, &Arc<Hosted>) -> VirtualReuseCheck,
@@ -4024,7 +4235,7 @@ impl Store {
             add(NOT_FOUND, 1);
             return StoreHit::Miss;
         }
-        let is_virtual_hit = vcheck == VirtualReuseCheck::Reuse;
+        let is_virtual_hit = matches!(vcheck, VirtualReuseCheck::ReuseExact | VirtualReuseCheck::ReuseLodOut);
         if s.users == 0 {
             let since = s.since;
             let prot = s.protected_seg;
@@ -4041,7 +4252,7 @@ impl Store {
             }
             add(FROM_KEPT, 1);
             return if is_virtual_hit {
-                StoreHit::Virtual(out.0, out.1)
+                StoreHit::Virtual(out.0, out.1, vcheck == VirtualReuseCheck::ReuseLodOut)
             } else {
                 StoreHit::Placed(out.0, out.1)
             };
@@ -4125,9 +4336,108 @@ impl Store {
     }
 
     fn release_with_bytes(&mut self, name: Name, hosted: &Arc<Hosted>, bytes: Option<u64>) {
+        self.release_with_bytes_mode(
+            name,
+            hosted,
+            bytes,
+            hosted.is_virtual(),
+            reclaim_virtual_shell_tiles,
+        );
+    }
+
+    fn park_virtual_shell(&mut self, name: Name, old: Stored, reclaim: impl FnOnce(&Hosted)) {
+        let sk = virtual_shell_key(name.path, name.index, &old.key);
+        if let Some(prev) = self.shells.remove(&sk) {
+            self.shell_order.remove(&prev.since);
+            if !prev.tiles_reclaimed {
+                self.shells_with_tiles = self.shells_with_tiles.saturating_sub(1);
+            }
+            self.evicted.push(Stored {
+                hosted: prev.hosted,
+                key: prev.key,
+                users: 0,
+                since: prev.since,
+                bytes: 0,
+                protected_seg: false,
+                hashes: prev.hashes,
+                slot: prev.slot,
+            });
+        }
+        let pressure = self.limit == 0 || self.over_budget;
+        if pressure {
+            reclaim(&old.hosted);
+        }
+        self.shell_tick += 1;
+        let since = self.shell_tick;
+        self.shell_order.insert(since, sk);
+        self.shells.insert(
+            sk,
+            StoredShell {
+                hosted: old.hosted,
+                key: old.key,
+                since,
+                last_first: name.first,
+                tiles_reclaimed: pressure,
+                hashes: old.hashes,
+                slot: old.slot,
+            },
+        );
+        if !pressure {
+            self.shells_with_tiles += 1;
+        }
+        while self.shell_order.len() > larp_vram::VIRTUAL_SHELL_LRU_CAP {
+            let Some((_, oldest_sk)) = self.shell_order.pop_first() else { break };
+            if let Some(ev) = self.shells.remove(&oldest_sk) {
+                if !ev.tiles_reclaimed {
+                    self.shells_with_tiles = self.shells_with_tiles.saturating_sub(1);
+                }
+                self.evicted.push(Stored {
+                    hosted: ev.hosted,
+                    key: ev.key,
+                    users: 0,
+                    since: ev.since,
+                    bytes: 0,
+                    protected_seg: false,
+                    hashes: ev.hashes,
+                    slot: ev.slot,
+                });
+            }
+        }
+        SHELLS_WITH_TILES.store(self.shells_with_tiles as u64, Relaxed);
+    }
+
+    fn reclaim_all_shell_tiles_with(&mut self, mut reclaim: impl FnMut(&Hosted)) {
+        if self.shells_with_tiles == 0 {
+            return;
+        }
+        for sh in self.shells.values_mut() {
+            if !sh.tiles_reclaimed {
+                reclaim(&sh.hosted);
+                sh.tiles_reclaimed = true;
+                self.shells_with_tiles = self.shells_with_tiles.saturating_sub(1);
+            }
+        }
+        SHELLS_WITH_TILES.store(self.shells_with_tiles as u64, Relaxed);
+    }
+
+    fn release_with_bytes_mode(
+        &mut self,
+        name: Name,
+        hosted: &Arc<Hosted>,
+        bytes: Option<u64>,
+        is_virtual: bool,
+        reclaim: impl FnOnce(&Hosted),
+    ) {
         let Some(s) = self.by_name.get_mut(&name).filter(|s| Arc::ptr_eq(&s.hosted, hosted)) else { return };
         s.users = s.users.saturating_sub(1);
         if s.users > 0 {
+            return;
+        }
+        if is_virtual {
+            if let Some(old) = self.by_name.remove(&name) {
+                self.park_virtual_shell(name, old, reclaim);
+                self.trim();
+            }
             return;
         }
         let Some(bytes) = bytes else {
@@ -4174,7 +4484,7 @@ impl Store {
     /// is kept. The card is queried once a frame. The ceiling is enforced
     /// at every keep because a frame can release tens of textures.
     fn trim(&mut self) {
-        if self.kept_is_empty() {
+        if self.kept_is_empty() && self.shells_with_tiles == 0 {
             return;
         }
         let frame = crate::frame::current();
@@ -4316,6 +4626,11 @@ impl Store {
     }
 
     fn trim_to_limit(&mut self, frame: u64) {
+        if self.limit == 0 || self.over_budget {
+            // Immortal shell LRU (`NS3-2.2`): under `over_budget`, reclaim only
+            // physical `64 KiB` tiles and raise `ResourceMinLODClamp` — never destroy shells.
+            self.reclaim_all_shell_tiles_with(reclaim_virtual_shell_tiles);
+        }
         if self.limit == 0 {
             while self.drop_oldest(frame, crate::cardmem::KeptDrop::Ceiling).is_some() {}
         } else if self.kept_bytes > self.limit {
@@ -4568,7 +4883,7 @@ fn apply_commit_pressure_limit(limit: u64, pressure: crate::commit_pressure::Com
 /// Immediately enforces a raised Windows commit-pressure level from the progress thread
 /// (`02-larpcity #123`), taking `MIPS` lock briefly and retiring evicted textures outside it.
 pub(crate) fn trim_kept(level: crate::commit_pressure::CommitPressure) {
-    if KEPT_COUNT.load(Relaxed) == 0 {
+    if KEPT_COUNT.load(Relaxed) == 0 && SHELLS_WITH_TILES.load(Relaxed) == 0 {
         return;
     }
     let (evicted, evicted_resources) = {
@@ -4591,7 +4906,7 @@ pub(crate) fn trim_kept(level: crate::commit_pressure::CommitPressure) {
 /// `cardmem::trim` and synchronous `E_OUTOFMEMORY` emergency reclaim so callers
 /// that may already hold `MIPS` or contend on it never block or deadlock.
 pub(crate) fn trim_kept_try(level: crate::commit_pressure::CommitPressure) {
-    if KEPT_COUNT.load(Relaxed) == 0 {
+    if KEPT_COUNT.load(Relaxed) == 0 && SHELLS_WITH_TILES.load(Relaxed) == 0 {
         return;
     }
     let (evicted, evicted_resources) = {
@@ -4950,48 +5265,56 @@ mod kept_cap_tests {
         assert_eq!(store.kept_len(), 1);
         assert_eq!(store.kept_bytes, tile_bytes);
 
-        // Gate rejects non-exclusive, stale min_lod, unheld standard mips, pending vops, or disabled reuse.
+        // Gate rejects non-exclusive, unheld standard mips (falls back to LodIn delta), pending vops, or disabled reuse.
         assert_eq!(
-            virtual_store_reuse_gate(true, true, 0, Some(3), 3, true, false),
-            VirtualReuseCheck::Reuse
+            virtual_store_reuse_gate(true, true, 0, Some(3), 3, true, false, false),
+            VirtualReuseCheck::ReuseExact
         );
         assert_eq!(
-            virtual_store_reuse_gate(true, false, 0, Some(3), 3, true, false),
+            virtual_store_reuse_gate(true, true, 0, Some(2), 3, true, false, false),
+            VirtualReuseCheck::ReuseLodOut
+        );
+        assert_eq!(
+            virtual_store_reuse_gate(true, true, 0, Some(3), 1, true, false, false),
+            VirtualReuseCheck::ReuseLodIn
+        );
+        assert_eq!(
+            virtual_store_reuse_gate(true, true, 0, Some(3), 3, false, false, false),
+            VirtualReuseCheck::ReuseLodIn
+        );
+        assert_eq!(
+            virtual_store_reuse_gate(true, true, 0, Some(3), 3, false, true, false),
+            VirtualReuseCheck::ReuseLodIn
+        );
+        assert_eq!(
+            virtual_store_reuse_gate(true, false, 0, Some(3), 3, true, false, false),
             VirtualReuseCheck::Reject
         );
         assert_eq!(
-            virtual_store_reuse_gate(true, true, 1, Some(3), 3, true, false),
+            virtual_store_reuse_gate(true, true, 1, Some(3), 3, true, false, false),
             VirtualReuseCheck::Reject
         );
         assert_eq!(
-            virtual_store_reuse_gate(true, true, 0, Some(2), 3, true, false),
+            virtual_store_reuse_gate(true, true, 0, Some(3), 3, true, false, true),
             VirtualReuseCheck::Reject
         );
         assert_eq!(
-            virtual_store_reuse_gate(true, true, 0, Some(3), 3, false, false),
-            VirtualReuseCheck::Reject
-        );
-        assert_eq!(
-            virtual_store_reuse_gate(true, true, 0, Some(3), 3, true, true),
-            VirtualReuseCheck::Reject
-        );
-        assert_eq!(
-            virtual_store_reuse_gate(false, false, 1, None, 3, false, true),
+            virtual_store_reuse_gate(false, false, 1, None, 3, false, false, true),
             VirtualReuseCheck::NotVirtual
         );
 
         // Exclusive checkout hits Store (`StoreHit::Virtual`), removes kept bytes, sets users = 1.
         let hit = store.find_with(n3, &key, 0, |users, _| {
-            virtual_store_reuse_gate(true, true, users, Some(3), 3, true, false)
+            virtual_store_reuse_gate(true, true, users, Some(3), 3, true, false, false)
         });
-        assert!(matches!(hit, StoreHit::Virtual(ref got, None) if Arc::ptr_eq(got, &h)));
+        assert!(matches!(hit, StoreHit::Virtual(ref got, None, false) if Arc::ptr_eq(got, &h)));
         assert_eq!(store.kept_len(), 0);
         assert_eq!(store.kept_bytes, 0);
         assert_eq!(store.by_name[&n3].users, 1);
 
         // Second concurrent handle cannot alias the live virtual texture.
         let alias = store.find_with(n3, &key, 0, |users, _| {
-            virtual_store_reuse_gate(true, true, users, Some(3), 3, true, false)
+            virtual_store_reuse_gate(true, true, users, Some(3), 3, true, false, false)
         });
         assert!(matches!(alias, StoreHit::Miss));
 
@@ -5028,6 +5351,120 @@ mod kept_cap_tests {
         assert!(!store.by_name.contains_key(&n1));
         assert_eq!(store.evicted.len(), before_evicted + 1);
         assert!(Arc::ptr_eq(&store.evicted[before_evicted].hosted, &h));
+    }
+
+    #[test]
+    fn virtual_shell_immortal_lru_and_lod_agnostic_reuse() {
+        use super::{Name, Store, StoreHit, virtual_shell_key};
+        use crate::texevents::Hosted;
+        use std::sync::Arc;
+
+        let mut store = Store::default();
+        let mut key = [0u32; 14];
+        key[4] = 2048; // base_w
+        key[6] = 2048; // base_h
+        key[8] = 98; // DXGI_FORMAT_BC7_UNORM
+        let n3 = Name { path: 100, index: 7, first: 3 };
+        let n4 = Name { path: 100, index: 7, first: 4 };
+        let n1 = Name { path: 100, index: 7, first: 1 };
+        let sk = virtual_shell_key(100, 7, &key);
+        let h = Hosted::dummy_for_test();
+
+        // Park under `over_budget = true` and `limit = 0`: shell stays immortal and only tiles reclaim.
+        store.looked = Some(crate::frame::current());
+        store.card_look = crate::cardmem::look_count();
+        store.limit = 0;
+        store.over_budget = true;
+        let mut reclaimed = 0usize;
+        assert!(store.enter(n3, key, &h, None, None));
+        store.release_with_bytes_mode(n3, &h, Some(512 << 10), true, |_| reclaimed += 1);
+        assert_eq!(reclaimed, 1);
+        assert_eq!(store.kept_bytes, 0);
+        assert_eq!(store.kept_len(), 0);
+        assert!(store.evicted.is_empty());
+        assert_eq!(store.shells.len(), 1);
+        assert_eq!(store.shells_with_tiles, 0);
+        assert!(store.shells[&sk].tiles_reclaimed);
+
+        // LOD-agnostic checkout of reclaimed shell yields `VirtualShellDelta` with `tiles_reclaimed = true`.
+        let hit = store.find_for_open_with(
+            n1,
+            &key,
+            0,
+            true,
+            |_| true,
+            |_| Some(5),
+            |_, _| false,
+            |_| false,
+        );
+        assert!(matches!(
+            hit,
+            StoreHit::VirtualShellDelta { ref hosted, prev_lod: 5, tiles_reclaimed: true, .. }
+                if Arc::ptr_eq(hosted, &h)
+        ));
+        assert!(store.shells.is_empty());
+
+        // Park with healthy budget (`tiles_reclaimed = false`), then trigger `trim_to_limit(limit=0)`.
+        store.limit = 16 << 20;
+        store.over_budget = false;
+        assert!(store.enter(n3, key, &h, None, None));
+        store.release_with_bytes_mode(n3, &h, Some(512 << 10), true, |_| reclaimed += 1);
+        assert_eq!(reclaimed, 1);
+        assert_eq!(store.shells_with_tiles, 1);
+        assert!(!store.shells[&sk].tiles_reclaimed);
+        let mut trim_reclaimed = 0usize;
+        store.limit = 0;
+        store.over_budget = true;
+        store.reclaim_all_shell_tiles_with(|_| trim_reclaimed += 1);
+        assert_eq!(trim_reclaimed, 1);
+        assert_eq!(store.shells.len(), 1);
+        assert_eq!(store.shells_with_tiles, 0);
+        assert!(store.evicted.is_empty());
+
+        // Check out intact shell at coarser LOD (`3 -> 4`): `StoreHit::Virtual(_, _, true)` (ReuseLodOut).
+        let _ = store.shells.remove(&sk);
+        store.shell_order.clear();
+        store.limit = 16 << 20;
+        store.over_budget = false;
+        assert!(store.enter(n3, key, &h, None, None));
+        store.release_with_bytes_mode(n3, &h, Some(512 << 10), true, |_| {});
+        let out_hit = store.find_for_open_with(
+            n4,
+            &key,
+            0,
+            true,
+            |_| true,
+            |_| Some(3),
+            |_, _| true,
+            |_| false,
+        );
+        assert!(matches!(out_hit, StoreHit::Virtual(ref got, None, true) if Arc::ptr_eq(got, &h)));
+        assert_eq!(store.by_name[&n4].users, 1);
+
+        // Concurrent live handle at `n4` rejects aliasing.
+        let alias = store.find_for_open_with(
+            n4,
+            &key,
+            0,
+            true,
+            |_| true,
+            |_| Some(4),
+            |_, _| true,
+            |_| false,
+        );
+        assert!(matches!(alias, StoreHit::Miss));
+
+        // Release `n4` and verify cap eviction at `VIRTUAL_SHELL_LRU_CAP = 4,096`.
+        store.release_with_bytes_mode(n4, &h, Some(512 << 10), true, |_| {});
+        for i in 1..=larp_vram::VIRTUAL_SHELL_LRU_CAP {
+            let ni = Name { path: 100, index: i as u32 + 10, first: 3 };
+            let hi = Hosted::dummy_for_test();
+            assert!(store.enter(ni, key, &hi, None, None));
+            store.release_with_bytes_mode(ni, &hi, Some(64 << 10), true, |_| {});
+        }
+        assert_eq!(store.shells.len(), larp_vram::VIRTUAL_SHELL_LRU_CAP);
+        assert_eq!(store.evicted.len(), 1);
+        assert!(Arc::ptr_eq(&store.evicted[0].hosted, &h));
     }
 }
 /// The bytes of the kept textures (`crate::hostmem`'s line).
@@ -5067,8 +5504,7 @@ pub(crate) struct SubmissionTimings {
 fn flush_virtual_mips_on_submit() {
     let Some(host) = crate::host::host_if_initialized() else { return };
     if crate::sparse::virtual_ops_pending() {
-        crate::sparse::send_texture_maps_now(host);
-        crate::sparse::send_texture_unmaps(host);
+        crate::sparse::flush_texture_tile_ops(host);
     }
     if !VIRTUAL_OPS_PENDING.load(Ordering::Acquire) {
         return;
@@ -5111,19 +5547,32 @@ fn log_virtual_mips() {
     let virtual_mip_updates = VIRTUAL_MIP_UPDATES.load(Relaxed);
     let virtual_store_hits = VIRTUAL_STORE_HITS.load(Relaxed);
     let virtual_store_misses = VIRTUAL_STORE_MISSES.load(Relaxed);
+    let virtual_shell_lru_hits = VIRTUAL_SHELL_LRU_HITS.load(Relaxed);
+    let virtual_lod_agnostic_hits = VIRTUAL_LOD_AGNOSTIC_HITS.load(Relaxed);
     let whole_tex_swaps = WHOLE_TEX_SWAPS.load(Relaxed);
     let c = crate::sparse::virtual_tex_counters();
     let mip_copy_bytes_elided = MIP_COPY_BYTES_ELIDED.load(Relaxed);
     tracing::info!(
-        "virtual_mips: on={on} active_handles={active_handles} virtual_mip_updates={virtual_mip_updates} \
-         virtual_store_hits={virtual_store_hits} virtual_store_misses={virtual_store_misses} \
-         virtual_skipped_small={} whole_tex_swaps={whole_tex_swaps} tile_map_calls={} \
-         tiles_mapped={} tiles_unmapped={} mip_copy_bytes_elided={mip_copy_bytes_elided} \
-         fallback_ineligible={}",
+        "virtual_mips: on={on} virtual_mips_tier={} active_handles={active_handles} \
+         virtual_mip_updates={virtual_mip_updates} virtual_store_hits={virtual_store_hits} \
+         virtual_shell_lru_hits={virtual_shell_lru_hits} \
+         virtual_lod_agnostic_hits={virtual_lod_agnostic_hits} \
+         virtual_store_misses={virtual_store_misses} virtual_skipped_small={} \
+         whole_tex_swaps={whole_tex_swaps} tile_map_calls={} tile_map_batches={} \
+         tiles_mapped={} tiles_unmapped={} fine_tile_heaps_reclaimed={} \
+         base_tiles_live={} base_tiles_free={} fine_tiles_live={} fine_tiles_free={} \
+         mip_copy_bytes_elided={mip_copy_bytes_elided} fallback_ineligible={}",
+        c.virtual_mips_tier,
         c.skipped_small,
         c.tile_map_calls,
+        c.tile_map_batches,
         c.tiles_mapped,
         c.tiles_unmapped,
+        c.fine_tile_heaps_reclaimed,
+        c.base_tiles_live,
+        c.base_tiles_free,
+        c.fine_tiles_live,
+        c.fine_tiles_free,
         c.fallback_ineligible
     );
 }
@@ -5218,7 +5667,7 @@ static SPILL_TRIM_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::At
 /// retires evicted resources after releasing `MIPS`.
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn trim_if_needed() {
-    if KEPT_COUNT.load(Relaxed) == 0 {
+    if KEPT_COUNT.load(Relaxed) == 0 && SHELLS_WITH_TILES.load(Relaxed) == 0 {
         return;
     }
     let tight = crate::cardmem::figures().is_some_and(|f| f.used.saturating_add(f.reserve()) >= f.target());
@@ -5228,7 +5677,7 @@ pub(crate) fn trim_if_needed() {
     let (evicted, evicted_resources) = {
         let mut g = MIPS.lock().unwrap_or_else(|e| e.into_inner());
         let Some(m) = g.as_mut() else { return };
-        if !m.store.kept_is_empty() {
+        if !m.store.kept_is_empty() || m.store.shells_with_tiles > 0 {
             m.store.trim();
         }
         (std::mem::take(&mut m.store.evicted), std::mem::take(&mut m.store.evicted_resources))

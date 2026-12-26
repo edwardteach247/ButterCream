@@ -630,7 +630,7 @@ impl Sparse {
         let host = crate::host::host()?;
         let heap_kind = match self.class {
             Class::Geometry => crate::heaps::Kind::CardGeometry,
-            Class::StreamedMips => crate::heaps::Kind::CardTexTiles,
+            Class::StreamedMips => crate::heaps::Kind::CardTexTilesBase,
             Class::Positions | Class::Structures => crate::heaps::rt_tile_kind(),
         };
         let mut stash: Vec<(u32, crate::heaps::Tiles)> = Vec::new();
@@ -934,8 +934,7 @@ pub(crate) fn send(host: &crate::host::Host) {
             (rt_maps_len + legacy_geo_maps.len() + geo_maps_len + unmaps.len()) as u64,
         );
     }
-    send_texture_maps_now(host);
-    send_texture_unmaps(host);
+    flush_texture_tile_ops(host);
 }
 
 // ---------------------------------------------------------------------------
@@ -946,25 +945,67 @@ pub(crate) fn send(host: &crate::host::Host) {
 // or `UpdateTileMappings`.
 // ---------------------------------------------------------------------------
 
-/// Parses the `LARP_VIRTUAL_MIPS` opt-in gate (`FN2-MEM.1`, **default OFF** until
-/// Stage 0/1/2 + `visual-guard` sign-off on the `mips::Store` integration & 256 KiB /
-/// 4-tile eligibility floor; `1|on|true|yes` opts in).
-#[inline]
-pub(crate) fn parse_virtual_mips_enabled(raw: Option<&str>) -> bool {
-    raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+pub(crate) use larp_vram::{
+    DualTileArenaStats, TexTileArena, VirtualMipsMode, VirtualMipsPolicy,
+    classify_tex_tile_arena, parse_virtual_mips_mode, resolve_virtual_mips_policy,
+    virtual_mips_headroom_step,
+};
+
+fn virtual_mips_mode() -> VirtualMipsMode {
+    static MODE: std::sync::OnceLock<VirtualMipsMode> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| parse_virtual_mips_mode(std::env::var("LARP_VIRTUAL_MIPS").ok().as_deref()))
 }
 
-/// Whether persistent virtual streamed mip textures are enabled (opt-in `LARP_VIRTUAL_MIPS=1`).
-pub(crate) fn virtual_mips_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = parse_virtual_mips_enabled(std::env::var("LARP_VIRTUAL_MIPS").ok().as_deref());
+/// Hardware-tier policy for `LARP_VIRTUAL_MIPS` (`auto` default; `0`/`mid`/`1` overrides).
+/// Does not latch a pre-host fallback before `Host` finishes initializing.
+pub(crate) fn virtual_mips_policy() -> VirtualMipsPolicy {
+    static POLICY: std::sync::OnceLock<VirtualMipsPolicy> = std::sync::OnceLock::new();
+    if let Some(&p) = POLICY.get() {
+        return p;
+    }
+    let mode = virtual_mips_mode();
+    let Some(host) = crate::host::host_if_initialized() else {
+        return resolve_virtual_mips_policy(mode, 0, false);
+    };
+    let vram = host.adapter_memory();
+    let tiled_ok = virtual_mips_tier_ok(tier(&host.device));
+    *POLICY.get_or_init(|| {
+        let p = resolve_virtual_mips_policy(mode, vram, tiled_ok);
         tracing::info!(
-            enabled = on,
-            "sparse: virtual streamed mip pool (LARP_VIRTUAL_MIPS)"
+            mode = ?mode,
+            virtual_mips_tier = p.tier.as_str(),
+            enabled = p.enabled,
+            min_tiles = p.min_tiles,
+            min_bytes = p.min_bytes,
+            headroom_hysteresis = p.headroom_hysteresis,
+            vram_mb = vram >> 20,
+            tiled_tier_ok = tiled_ok,
+            "sparse: virtual streamed mip pool v2 (LARP_VIRTUAL_MIPS)"
         );
-        on
+        p
     })
+}
+
+/// Whether persistent virtual streamed mip textures are enabled for this GPU/override.
+pub(crate) fn virtual_mips_enabled() -> bool {
+    virtual_mips_policy().enabled
+}
+
+/// Active hardware tier label (`"low"` | `"mid"` | `"high"`) for Stage 0 telemetry.
+pub(crate) fn virtual_mips_tier_str() -> &'static str {
+    virtual_mips_policy().tier.as_str()
+}
+
+static MID_ADMIT_BLOCKED: AtomicBool = AtomicBool::new(false);
+
+fn mid_admit_allowed_now() -> bool {
+    let used_pct = crate::cardmem::cached_figures().and_then(|f| {
+        (f.budget > 0).then(|| (f.used.saturating_mul(100) / f.budget).min(1000) as u32)
+    });
+    let (next_blocked, allowed) =
+        virtual_mips_headroom_step(MID_ADMIT_BLOCKED.load(Ordering::Relaxed), used_pct);
+    MID_ADMIT_BLOCKED.store(next_blocked, Ordering::Relaxed);
+    allowed
 }
 
 /// True when the adapter's tiled resources tier meets `Class::StreamedMips` (`TIER_3+`).
@@ -1119,9 +1160,9 @@ pub(crate) enum VirtualCandidate {
 }
 
 /// Pure classifier distinguishing small/single-mip textures (`SkippedSmall`) from
-/// structural/tier/flag exclusions (`Ineligible`).
+/// structural/tier/flag exclusions (`Ineligible`) with a configurable byte floor.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn classify_virtual_mip_candidate(
+pub(crate) fn classify_virtual_mip_candidate_with_floor(
     desc: &D3D12_RESOURCE_DESC,
     is_in_place: bool,
     cpu_read: bool,
@@ -1129,6 +1170,7 @@ pub(crate) fn classify_virtual_mip_candidate(
     base_zero: bool,
     tier: i32,
     enabled: bool,
+    min_bytes: u64,
 ) -> VirtualCandidate {
     if !enabled
         || !virtual_mips_tier_ok(tier)
@@ -1147,11 +1189,35 @@ pub(crate) fn classify_virtual_mip_candidate(
         return VirtualCandidate::Ineligible;
     }
     if desc.MipLevels < 2
-        || virtual_mip_chain_bytes(desc).is_none_or(|bytes| bytes < VIRTUAL_MIPS_MIN_BYTES)
+        || virtual_mip_chain_bytes(desc).is_none_or(|bytes| bytes < min_bytes)
     {
         return VirtualCandidate::SkippedSmall;
     }
     VirtualCandidate::Eligible
+}
+
+/// Pure classifier using the High-tier `256 KiB` floor.
+#[allow(clippy::too_many_arguments)]
+#[cfg(test)]
+pub(crate) fn classify_virtual_mip_candidate(
+    desc: &D3D12_RESOURCE_DESC,
+    is_in_place: bool,
+    cpu_read: bool,
+    shifted: bool,
+    base_zero: bool,
+    tier: i32,
+    enabled: bool,
+) -> VirtualCandidate {
+    classify_virtual_mip_candidate_with_floor(
+        desc,
+        is_in_place,
+        cpu_read,
+        shifted,
+        base_zero,
+        tier,
+        enabled,
+        VIRTUAL_MIPS_MIN_BYTES,
+    )
 }
 
 /// Pure eligibility gate for persistent virtual streamed mip textures.
@@ -1265,6 +1331,7 @@ static TEX_FALLBACK_INELIGIBLE: AtomicU64 = AtomicU64::new(0);
 static TEX_SKIPPED_SMALL: AtomicU64 = AtomicU64::new(0);
 static TEX_CREATE_RESERVED_FAIL: AtomicU64 = AtomicU64::new(0);
 static TILE_MAP_CALLS: AtomicU64 = AtomicU64::new(0);
+static TILE_MAP_BATCHES: AtomicU64 = AtomicU64::new(0);
 static LIVE_UNMAP_BATCHES: AtomicU64 = AtomicU64::new(0);
 static LIVE_UNMAP_DEFERRED: AtomicU64 = AtomicU64::new(0);
 static LIVE_UNMAP_OVER_BUDGET: AtomicU64 = AtomicU64::new(0);
@@ -1315,16 +1382,15 @@ const LIVE_UNMAP_CRITICAL_FREE_BYTES: u64 = 256u64 << 20;
 const LIVE_UNMAP_CADENCE_HEALTHY: u64 = 30;
 const LIVE_UNMAP_CADENCE_TIGHT: u64 = 8;
 const LIVE_UNMAP_CADENCE_CRITICAL: u64 = 4;
+const LIVE_UNMAP_CADENCE_OVER_BUDGET: u64 = 4;
+const LIVE_UNMAP_MAX_OPS_OVER_BUDGET: usize = 512;
 
 /// Computes whether live `mip_out` tile unmaps should execute `host.tiles_send(true, ...)`
 /// this frame and how many subresources to coalesce.
 ///
-/// On `<= 8 GB` / `3 GB` GPUs (`GTX 1080`, `RTX 5060 Ti`, `GTX 970M`), headroom is almost
-/// always `< 1536 MiB`. Unconditional per-frame `tiles_send(true)` stalls `GRAPHICS` behind
-/// `COMPUTE`, `copy_queue`, `stream_copy_queue`, `rt_tiles`, and `rt::buildq` on every single
-/// frame a mip unmaps. Micro-batching at `8` frames (`< 1536 MiB`) / `4` frames (`< 256 MiB`)
-/// cuts those cross-queue stalls by `75-87.5%` while over-budget (`used >= budget`) still
-/// drains immediately and unboundedly to keep 3 GB cards safe from OOM.
+/// Keeps fence-retired unmaps batched even under `OverBudget` (`used >= budget`,
+/// `4`-frame cadence, `512`-op cap) so `Host::submit` never spams synchronous per-texture
+/// `UpdateTileMappings(NULL)` calls (`NS3-2.2`).
 fn live_unmap_policy(
     batch_on: bool,
     cur_frame: u64,
@@ -1358,8 +1424,8 @@ fn live_unmap_policy(
     if budget > 0 && used >= budget {
         return LiveUnmapPolicy {
             tier: UnmapTier::OverBudget,
-            allow: true,
-            max_ops: usize::MAX,
+            allow: elapsed >= LIVE_UNMAP_CADENCE_OVER_BUDGET,
+            max_ops: LIVE_UNMAP_MAX_OPS_OVER_BUDGET,
         };
     }
     let free = budget.saturating_sub(used);
@@ -1401,7 +1467,10 @@ fn maybe_log_sparse_unmap_stats() {
     }
     tracing::info!(
         batch_on = sparse_unmap_batch_enabled(),
+        virtual_mips_tier = virtual_mips_tier_str(),
         batches = LIVE_UNMAP_BATCHES.load(Ordering::Relaxed),
+        tile_map_batches = TILE_MAP_BATCHES.load(Ordering::Relaxed),
+        fine_tile_heaps_reclaimed = crate::heaps::fine_tile_heaps_reclaimed(),
         deferred = LIVE_UNMAP_DEFERRED.load(Ordering::Relaxed),
         over_budget = LIVE_UNMAP_OVER_BUDGET.load(Ordering::Relaxed),
         critical = LIVE_UNMAP_CRITICAL.load(Ordering::Relaxed),
@@ -1418,7 +1487,7 @@ fn tex_registry() -> std::sync::MutexGuard<'static, TexRegistry> {
     TEX_REGISTRY.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Fast lock-free check for whether `send_texture_maps_now` or `send_texture_unmaps` has work.
+/// Fast lock-free check for whether `flush_texture_tile_ops` has map or unmap work.
 #[inline]
 pub(crate) fn virtual_ops_pending() -> bool {
     TEX_PENDING.load(Ordering::Acquire) || TEX_UNMAP_PENDING.load(Ordering::Acquire)
@@ -1430,22 +1499,35 @@ pub(crate) fn note_virtual_fallback_ineligible() {
     TEX_FALLBACK_INELIGIBLE.fetch_add(1, Ordering::Relaxed);
 }
 
-/// Stage 0 counters for virtual streamed mip textures (`FN2-MEM.1`).
+/// Stage 0 counters for virtual streamed mip textures (`NS3-2.2`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct VirtualTexCounters {
     pub(crate) active_handles: u64,
     pub(crate) tiles_mapped: u64,
     pub(crate) tiles_unmapped: u64,
     pub(crate) fallback_ineligible: u64,
-    /// Single-mip or `< 256 KiB` / `< 4` tile textures kept on 4 KiB-packed `texheap`.
+    /// Single-mip or below-floor textures kept on 4 KiB-packed `texheap`.
     pub(crate) skipped_small: u64,
     /// Total `ID3D12CommandQueue::UpdateTileMappings` calls issued by `update_tex_ops`.
     pub(crate) tile_map_calls: u64,
+    /// Total coalesced queue submission batches dispatched by `flush_texture_tile_ops`.
+    pub(crate) tile_map_batches: u64,
+    /// Empty `CardTexTilesFine` heaps reclaimed back to DXGI.
+    pub(crate) fine_tile_heaps_reclaimed: u64,
+    pub(crate) base_tiles_live: u64,
+    pub(crate) base_tiles_free: u64,
+    pub(crate) fine_tiles_live: u64,
+    pub(crate) fine_tiles_free: u64,
+    pub(crate) virtual_mips_tier: &'static str,
 }
 
 /// Snapshot of Stage 0 counters for virtual streamed mip textures.
 pub(crate) fn virtual_tex_counters() -> VirtualTexCounters {
     let i = Class::StreamedMips as usize;
+    let arenas = DualTileArenaStats::from_snapshots(
+        crate::heaps::tile_arena_stats(crate::heaps::Kind::CardTexTilesBase),
+        crate::heaps::tile_arena_stats(crate::heaps::Kind::CardTexTilesFine),
+    );
     VirtualTexCounters {
         active_handles: BUFFERS[i].load(Ordering::Relaxed),
         tiles_mapped: MAPS[i].load(Ordering::Relaxed),
@@ -1453,22 +1535,43 @@ pub(crate) fn virtual_tex_counters() -> VirtualTexCounters {
         fallback_ineligible: TEX_FALLBACK_INELIGIBLE.load(Ordering::Relaxed),
         skipped_small: TEX_SKIPPED_SMALL.load(Ordering::Relaxed),
         tile_map_calls: TILE_MAP_CALLS.load(Ordering::Relaxed),
+        tile_map_batches: TILE_MAP_BATCHES.load(Ordering::Relaxed),
+        fine_tile_heaps_reclaimed: arenas.fine.empty_heaps_reclaimed,
+        base_tiles_live: arenas.base.live_tiles,
+        base_tiles_free: arenas.base.free_tiles,
+        fine_tiles_live: arenas.fine.live_tiles,
+        fine_tiles_free: arenas.fine.free_tiles,
+        virtual_mips_tier: virtual_mips_tier_str(),
     }
 }
 
 /// Outcome of attempting to allocate a `VirtualTex` for a `Kind::InPlace` handle.
 pub(crate) enum VirtualCreate {
     Created(Arc<VirtualTex>),
-    /// Rejected due to `< 256 KiB`, `< 4` standard 64 KiB tiles, or single-mip chain.
+    /// Rejected due to below-floor size, `< min_tiles` standard 64 KiB tiles, or single-mip chain.
     SkippedSmall,
-    /// Disabled, Tier < 3, unsupported format/flags, creation failure, or tile OOM.
+    /// Disabled, Tier < 3, hysteresis paused, unsupported format/flags, creation failure, or tile OOM.
     Fallback,
 }
 
-/// Allocates `total_tiles` worth of `heaps::Tiles` from `Kind::CardTexTiles`
-/// (outside `TEX_REGISTRY` lock), splitting across `max_chunk_tiles` if needed.
-fn alloc_tex_tile_runs(device: &ID3D12Device, total_tiles: u32) -> Option<Vec<TileRun>> {
-    let max_bytes = crate::heaps::max_tile_chunk_bytes(crate::heaps::Kind::CardTexTiles);
+#[inline]
+const fn tex_tile_heap_kind(arena: TexTileArena) -> crate::heaps::Kind {
+    match arena {
+        TexTileArena::Base => crate::heaps::Kind::CardTexTilesBase,
+        TexTileArena::Fine => crate::heaps::Kind::CardTexTilesFine,
+    }
+}
+
+/// Allocates `total_tiles` worth of `heaps::Tiles` from the lifetime-segregated
+/// `CardTexTilesBase` (packed tails / `mip >= 3`) or `CardTexTilesFine` (`mip 0..=2`)
+/// arena outside `TEX_REGISTRY`, splitting across `max_chunk_tiles` if needed (`NS3-2.2`).
+fn alloc_tex_tile_runs(
+    device: &ID3D12Device,
+    total_tiles: u32,
+    arena: TexTileArena,
+) -> Option<Vec<TileRun>> {
+    let heap_kind = tex_tile_heap_kind(arena);
+    let max_bytes = crate::heaps::max_tile_chunk_bytes(heap_kind);
     let max_chunk_tiles = (max_bytes / TILE) as u32;
     let chunks = split_tile_chunks(total_tiles, max_chunk_tiles);
     if chunks.is_empty() {
@@ -1480,7 +1583,7 @@ fn alloc_tex_tile_runs(device: &ID3D12Device, total_tiles: u32) -> Option<Vec<Ti
         let bytes = u64::from(tile_count) * TILE;
         let Some(tiles) = crate::heaps::tiles(
             device,
-            crate::heaps::Kind::CardTexTiles,
+            heap_kind,
             Class::StreamedMips.pool(),
             bytes,
         ) else {
@@ -1576,14 +1679,27 @@ impl VirtualTex {
     /// allocated and queued for mapping on `GRAPHICS`. Returns [`VirtualCreate::SkippedSmall`] for
     /// single-mip, `< 256 KiB`, or `< 4` standard-tile textures so they stay on 4 KiB-packed `texheap`.
     pub(crate) fn try_new(desc: &D3D12_RESOURCE_DESC, initial_first: u32) -> VirtualCreate {
-        if !virtual_mips_enabled() {
+        let policy = virtual_mips_policy();
+        if !policy.enabled {
+            return VirtualCreate::Fallback;
+        }
+        if policy.headroom_hysteresis && !mid_admit_allowed_now() {
             return VirtualCreate::Fallback;
         }
         let Some(host) = crate::host::host() else {
             return VirtualCreate::Fallback;
         };
         let t = tier(&host.device);
-        match classify_virtual_mip_candidate(desc, true, false, false, true, t, true) {
+        match classify_virtual_mip_candidate_with_floor(
+            desc,
+            true,
+            false,
+            false,
+            true,
+            t,
+            true,
+            policy.min_bytes,
+        ) {
             VirtualCandidate::Eligible => {}
             VirtualCandidate::SkippedSmall => {
                 TEX_SKIPPED_SMALL.fetch_add(1, Ordering::Relaxed);
@@ -1624,17 +1740,19 @@ impl VirtualTex {
         let Some(plan) = query_tex_tile_plan(&host.device, &resource, &vdesc) else {
             return VirtualCreate::Fallback;
         };
-        if !virtual_mip_plan_large_enough(&plan, VIRTUAL_MIPS_MIN_TILES) {
+        if !virtual_mip_plan_large_enough(&plan, policy.min_tiles) {
             TEX_SKIPPED_SMALL.fetch_add(1, Ordering::Relaxed);
             return VirtualCreate::SkippedSmall;
         }
-        // Allocate packed mip tails + initial standard mips outside `TEX_REGISTRY`.
+        // Allocate packed mip tails (`CardTexTilesBase`) + initial standard mips
+        // (`CardTexTilesFine` for `mip 0..2`, `CardTexTilesBase` for `mip >= 3`) outside `TEX_REGISTRY`.
         let mut packed_allocs = Vec::new();
         let mut held_bytes = 0u64;
         if plan.num_packed_mips > 0 {
+            let tail_arena = classify_tex_tile_arena(true, plan.num_standard_mips);
             packed_allocs.reserve(plan.array_size as usize);
             for slice in 0..plan.array_size {
-                let Some(runs) = alloc_tex_tile_runs(&host.device, plan.num_tiles_for_packed) else {
+                let Some(runs) = alloc_tex_tile_runs(&host.device, plan.num_tiles_for_packed, tail_arena) else {
                     return VirtualCreate::Fallback;
                 };
                 held_bytes += u64::from(plan.num_tiles_for_packed) * TILE;
@@ -1644,7 +1762,8 @@ impl VirtualTex {
         let mut standard_allocs = BTreeMap::new();
         for (mip, slice) in standard_mip_keys(initial_first, plan.num_standard_mips, plan.array_size) {
             let st = plan.standard[mip as usize];
-            let Some(runs) = alloc_tex_tile_runs(&host.device, st.tile_count) else {
+            let arena = classify_tex_tile_arena(false, mip);
+            let Some(runs) = alloc_tex_tile_runs(&host.device, st.tile_count, arena) else {
                 return VirtualCreate::Fallback;
             };
             held_bytes += u64::from(st.tile_count) * TILE;
@@ -1789,9 +1908,10 @@ impl VirtualTex {
                 }
                 need
             };
-            // Allocate missing tile runs strictly outside `TEX_REGISTRY`.
+            // Allocate missing tile runs strictly outside `TEX_REGISTRY`, routed by mip lifetime.
             for (mip, slice, width_in_tiles, tile_count) in missing {
-                let Some(runs) = alloc_tex_tile_runs(&host.device, tile_count) else {
+                let arena = classify_tex_tile_arena(false, mip);
+                let Some(runs) = alloc_tex_tile_runs(&host.device, tile_count, arena) else {
                     drop(stash);
                     return false;
                 };
@@ -1972,91 +2092,32 @@ impl Drop for VirtualTex {
     }
 }
 
-/// Immediately flushes queued virtual-texture tile maps onto `GRAPHICS`
-/// strictly before `mips::OPS` uploads for those textures are pushed.
-pub(crate) fn send_texture_maps_now(host: &crate::host::Host) {
-    if !TEX_PENDING.load(Ordering::Acquire) {
-        return;
-    }
-    let mut maps = Vec::new();
-    let mut mapped_tiles = 0u64;
-    {
-        let mut r = tex_registry();
-        let TexRegistry { entries, to_map, .. } = &mut *r;
-        for (id, mip, slice) in std::mem::take(to_map) {
-            let Some(e) = entries.get_mut(&id) else { continue };
-            if e.dead {
-                continue;
-            }
-            if mip == u32::MAX {
-                if e.packed_mapped {
-                    continue;
-                }
-                e.packed_mapped = true;
-                for &(s, ref runs) in &e.packed {
-                    let sub = e.plan.subresource(e.plan.num_standard_mips, s);
-                    for run in runs {
-                        maps.push(TexOp {
-                            resource: e.resource.clone(),
-                            subresource: sub,
-                            x: run.offset_tiles,
-                            y: 0,
-                            tiles: run.tile_count,
-                            heap: Some((run.tiles.heap().clone(), (run.tiles.at() / TILE) as u32)),
-                        });
-                        mapped_tiles += u64::from(run.tile_count);
-                    }
-                }
-            } else {
-                let Some(sub_state) = e.standard.get_mut(&(mip, slice)) else { continue };
-                if sub_state.mapped {
-                    continue;
-                }
-                sub_state.mapped = true;
-                let sub = e.plan.subresource(mip, slice);
-                let width = sub_state.width_in_tiles;
-                for run in &sub_state.runs {
-                    let coord = tile_start_coord(sub, width, run.offset_tiles);
-                    maps.push(TexOp {
-                        resource: e.resource.clone(),
-                        subresource: sub,
-                        x: coord.X,
-                        y: coord.Y,
-                        tiles: run.tile_count,
-                        heap: Some((run.tiles.heap().clone(), (run.tiles.at() / TILE) as u32)),
-                    });
-                    mapped_tiles += u64::from(run.tile_count);
-                }
-            }
-        }
-        TEX_PENDING.store(!to_map.is_empty(), Ordering::Release);
-    }
-    if !maps.is_empty() {
-        host.send_virtual_tex_maps(maps);
-        MAPS[Class::StreamedMips as usize].fetch_add(mapped_tiles, Ordering::Relaxed);
-    }
-}
-
-/// Reclaims retired dead virtual textures (zero `UpdateTileMappings(NULL)` once both
-/// `GRAPHICS`/`COMPUTE` and `upload_fence` complete — releasing the reserved `ID3D12Resource`
-/// frees its page table natively without stalling `GRAPHICS`!) and micro-batches live `mip_out`
-/// tile unmaps (`LARP_SPARSE_UNMAP_BATCH=0` disables): `30` frames healthy, `8` frames tight
-/// (`< 1.5 GiB` free), `4` frames critical (`< 256 MiB` free), immediate unbounded drain when
-/// over budget (`used >= budget`). Skips `cardmem::figures()` when only `dead` entries exist.
-pub(crate) fn send_texture_unmaps(host: &crate::host::Host) {
-    if !TEX_UNMAP_PENDING.load(Ordering::Acquire) {
+/// Coalesced single-lock flush for pending virtual-texture tile maps and fence-retired
+/// live `mip_out` unmaps (`NS3-2.2`):
+/// - Reclaims dead `VirtualTex` entries off-thread without `UpdateTileMappings(NULL)`.
+/// - Batches live unmaps even under `OverBudget` (`4`-frame cadence, `512`-op cap) so
+///   `Host::submit` never spams synchronous per-texture unmaps.
+/// - Dispatches unmaps first (signaling `tiles_fence`), then maps via `send_virtual_tex_maps`
+///   (waiting on `tiles_fence` on `stream_copy_queue`), counting each queue dispatch in
+///   `TILE_MAP_BATCHES`.
+pub(crate) fn flush_texture_tile_ops(host: &crate::host::Host) {
+    let want_maps = TEX_PENDING.load(Ordering::Acquire);
+    let want_unmaps = TEX_UNMAP_PENDING.load(Ordering::Acquire);
+    if !want_maps && !want_unmaps {
         return;
     }
     static LAST_TEX_UNMAP_FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let batch_on = sparse_unmap_batch_enabled();
     let cur_frame = crate::frame::current();
     let last_frame = LAST_TEX_UNMAP_FRAME.load(Ordering::Relaxed);
-    let has_live = HAS_LIVE_UNMAP.load(Ordering::Acquire);
+    let has_live = want_unmaps && HAS_LIVE_UNMAP.load(Ordering::Acquire);
     let policy = if has_live {
         let fig = crate::cardmem::figures().map(|f| (f.budget, f.used));
         live_unmap_policy(batch_on, cur_frame, last_frame, fig)
     } else {
-        LIVE_UNMAP_FIGURES_SKIPPED.fetch_add(1, Ordering::Relaxed);
+        if want_unmaps {
+            LIVE_UNMAP_FIGURES_SKIPPED.fetch_add(1, Ordering::Relaxed);
+        }
         LiveUnmapPolicy {
             tier: UnmapTier::Healthy,
             allow: false,
@@ -2069,6 +2130,8 @@ pub(crate) fn send_texture_unmaps(host: &crate::host::Host) {
     let allow_live_unmap = has_live && policy.allow;
     let max_live_unmaps = policy.max_ops;
     let finished = crate::host::finished();
+    let mut maps = Vec::new();
+    let mut mapped_tiles = 0u64;
     let mut unmaps = Vec::new();
     let mut live_back: Vec<crate::heaps::Tiles> = Vec::new();
     let mut dead_resources: Vec<ID3D12Resource> = Vec::new();
@@ -2079,101 +2142,148 @@ pub(crate) fn send_texture_unmaps(host: &crate::host::Host) {
     let mut ops_budget_used = 0usize;
     {
         let mut r = tex_registry();
-        let TexRegistry { entries, dead, .. } = &mut *r;
-        let mut still_live = false;
+        let TexRegistry { entries, to_map, dead, .. } = &mut *r;
 
-        // 1. Reclaim dead `VirtualTex` entries once BOTH `host::finished` and `upload_fence`
-        // have landed on the GPU. Zero `UpdateTileMappings`, zero `behind_upload_all`, zero `GPUWait`!
-        let mut keep_dead = Vec::new();
-        for (id, after_fin, after_up) in std::mem::take(dead) {
-            let ready = finished >= after_fin
-                && (after_up == 0 || crate::host::upload_fence_completed(after_up));
-            if !ready {
-                keep_dead.push((id, after_fin, after_up));
-                continue;
-            }
-            let Some(entry) = entries.remove(&id) else { continue };
-            let mut entry_freed = 0u64;
-            for (_, runs) in entry.packed {
-                for run in runs {
-                    dead_reclaimed_tiles += u64::from(run.tile_count);
-                    entry_freed += u64::from(run.tile_count) * TILE;
-                    dead_back.push(run.tiles);
+        // 1. Collect all queued tile maps under the same lock acquisition.
+        if want_maps {
+            for (id, mip, slice) in std::mem::take(to_map) {
+                let Some(e) = entries.get_mut(&id) else { continue };
+                if e.dead {
+                    continue;
                 }
-            }
-            for (_, sub_state) in entry.standard {
-                for run in sub_state.runs {
-                    dead_reclaimed_tiles += u64::from(run.tile_count);
-                    entry_freed += u64::from(run.tile_count) * TILE;
-                    dead_back.push(run.tiles);
-                }
-            }
-            if entry_freed > 0 {
-                entry.held_bytes.fetch_sub(entry_freed, Ordering::Relaxed);
-                freed_bytes += entry_freed;
-            }
-            BUFFERS[Class::StreamedMips as usize].fetch_sub(1, Ordering::Relaxed);
-            dead_resources.push(entry.resource);
-        }
-        *dead = keep_dead;
-
-        // 2. Drain live `mip_out` unmaps under the computed batch policy.
-        if allow_live_unmap {
-            for entry in entries.values_mut().filter(|e| !e.dead) {
-                let mut ready_keys = Vec::new();
-                for (&k, sub) in &entry.standard {
-                    if let Some(after) = sub.unmap_after_finished {
-                        if finished >= after {
-                            if ops_budget_used < max_live_unmaps {
-                                ready_keys.push(k);
-                                ops_budget_used += 1;
-                            } else {
-                                still_live = true;
-                            }
-                        } else {
-                            still_live = true;
+                if mip == u32::MAX {
+                    if e.packed_mapped {
+                        continue;
+                    }
+                    e.packed_mapped = true;
+                    for &(s, ref runs) in &e.packed {
+                        let sub = e.plan.subresource(e.plan.num_standard_mips, s);
+                        for run in runs {
+                            maps.push(TexOp {
+                                resource: e.resource.clone(),
+                                subresource: sub,
+                                x: run.offset_tiles,
+                                y: 0,
+                                tiles: run.tile_count,
+                                heap: Some((run.tiles.heap().clone(), (run.tiles.at() / TILE) as u32)),
+                            });
+                            mapped_tiles += u64::from(run.tile_count);
                         }
                     }
+                } else {
+                    let Some(sub_state) = e.standard.get_mut(&(mip, slice)) else { continue };
+                    if sub_state.mapped {
+                        continue;
+                    }
+                    sub_state.mapped = true;
+                    let sub = e.plan.subresource(mip, slice);
+                    let width = sub_state.width_in_tiles;
+                    for run in &sub_state.runs {
+                        let coord = tile_start_coord(sub, width, run.offset_tiles);
+                        maps.push(TexOp {
+                            resource: e.resource.clone(),
+                            subresource: sub,
+                            x: coord.X,
+                            y: coord.Y,
+                            tiles: run.tile_count,
+                            heap: Some((run.tiles.heap().clone(), (run.tiles.at() / TILE) as u32)),
+                        });
+                        mapped_tiles += u64::from(run.tile_count);
+                    }
                 }
+            }
+            TEX_PENDING.store(!to_map.is_empty(), Ordering::Release);
+        }
+
+        // 2. Reclaim retired dead entries & drain coalesced live `mip_out` unmaps.
+        if want_unmaps {
+            let mut still_live = false;
+            let mut keep_dead = Vec::new();
+            for (id, after_fin, after_up) in std::mem::take(dead) {
+                let ready = finished >= after_fin
+                    && (after_up == 0 || crate::host::upload_fence_completed(after_up));
+                if !ready {
+                    keep_dead.push((id, after_fin, after_up));
+                    continue;
+                }
+                let Some(entry) = entries.remove(&id) else { continue };
                 let mut entry_freed = 0u64;
-                for (mip, slice) in ready_keys {
-                    if let Some(sub_state) = entry.standard.remove(&(mip, slice)) {
-                        let sub = entry.plan.subresource(mip, slice);
-                        let width = sub_state.width_in_tiles;
-                        for run in sub_state.runs {
-                            let coord = tile_start_coord(sub, width, run.offset_tiles);
-                            unmaps.push(TexOp {
-                                resource: entry.resource.clone(),
-                                subresource: sub,
-                                x: coord.X,
-                                y: coord.Y,
-                                tiles: run.tile_count,
-                                heap: None,
-                            });
-                            unmapped_tiles += u64::from(run.tile_count);
-                            entry_freed += u64::from(run.tile_count) * TILE;
-                            live_back.push(run.tiles);
-                        }
+                for (_, runs) in entry.packed {
+                    for run in runs {
+                        dead_reclaimed_tiles += u64::from(run.tile_count);
+                        entry_freed += u64::from(run.tile_count) * TILE;
+                        dead_back.push(run.tiles);
+                    }
+                }
+                for (_, sub_state) in entry.standard {
+                    for run in sub_state.runs {
+                        dead_reclaimed_tiles += u64::from(run.tile_count);
+                        entry_freed += u64::from(run.tile_count) * TILE;
+                        dead_back.push(run.tiles);
                     }
                 }
                 if entry_freed > 0 {
                     entry.held_bytes.fetch_sub(entry_freed, Ordering::Relaxed);
                     freed_bytes += entry_freed;
                 }
+                BUFFERS[Class::StreamedMips as usize].fetch_sub(1, Ordering::Relaxed);
+                dead_resources.push(entry.resource);
             }
-        } else if has_live {
-            still_live = true;
+            *dead = keep_dead;
+
+            if allow_live_unmap {
+                for entry in entries.values_mut().filter(|e| !e.dead) {
+                    let mut ready_keys = Vec::new();
+                    for (&k, sub) in &entry.standard {
+                        if let Some(after) = sub.unmap_after_finished {
+                            if finished >= after {
+                                if ops_budget_used < max_live_unmaps {
+                                    ready_keys.push(k);
+                                    ops_budget_used += 1;
+                                } else {
+                                    still_live = true;
+                                }
+                            } else {
+                                still_live = true;
+                            }
+                        }
+                    }
+                    let mut entry_freed = 0u64;
+                    for (mip, slice) in ready_keys {
+                        if let Some(sub_state) = entry.standard.remove(&(mip, slice)) {
+                            let sub = entry.plan.subresource(mip, slice);
+                            let width = sub_state.width_in_tiles;
+                            for run in sub_state.runs {
+                                let coord = tile_start_coord(sub, width, run.offset_tiles);
+                                unmaps.push(TexOp {
+                                    resource: entry.resource.clone(),
+                                    subresource: sub,
+                                    x: coord.X,
+                                    y: coord.Y,
+                                    tiles: run.tile_count,
+                                    heap: None,
+                                });
+                                unmapped_tiles += u64::from(run.tile_count);
+                                entry_freed += u64::from(run.tile_count) * TILE;
+                                live_back.push(run.tiles);
+                            }
+                        }
+                    }
+                    if entry_freed > 0 {
+                        entry.held_bytes.fetch_sub(entry_freed, Ordering::Relaxed);
+                        freed_bytes += entry_freed;
+                    }
+                }
+            } else if has_live {
+                still_live = true;
+            }
+            HAS_LIVE_UNMAP.store(still_live, Ordering::Release);
+            TEX_UNMAP_PENDING.store(still_live || !dead.is_empty(), Ordering::Release);
         }
-        HAS_LIVE_UNMAP.store(still_live, Ordering::Release);
-        TEX_UNMAP_PENDING.store(still_live || !dead.is_empty(), Ordering::Release);
     }
     if freed_bytes > 0 {
         HELD[Class::StreamedMips as usize].fetch_sub(freed_bytes, Ordering::Relaxed);
     }
-    // Offload retired reserved `ID3D12Resource::Release()` + tile-pool return onto
-    // `larp-reaper` so synchronous D3D12 resource destruction never stalls `Host::submit`
-    // (`CPU Prep`). Rust drops struct fields in declaration order: `_resources` strictly
-    // drops BEFORE `_tiles` returns pages to the heap pool.
     if !dead_resources.is_empty() || !dead_back.is_empty() {
         struct DeadVirtualBatch {
             _resources: Vec<ID3D12Resource>,
@@ -2191,9 +2301,12 @@ pub(crate) fn send_texture_unmaps(host: &crate::host::Host) {
         LIVE_UNMAP_DEAD_RECLAIMED.fetch_add(dead_reclaimed_tiles, Ordering::Relaxed);
         UNMAPS[Class::StreamedMips as usize].fetch_add(dead_reclaimed_tiles, Ordering::Relaxed);
     }
+    // Dispatch batched unmaps BEFORE maps so `send_virtual_tex_maps` on `stream_copy_queue`
+    // waits on the fresh `tiles_fence` value from `geometry_tiles_sent()`.
     if !unmaps.is_empty() {
         LAST_TEX_UNMAP_FRAME.store(cur_frame, Ordering::Relaxed);
         LIVE_UNMAP_BATCHES.fetch_add(1, Ordering::Relaxed);
+        TILE_MAP_BATCHES.fetch_add(1, Ordering::Relaxed);
         LIVE_UNMAP_TILES_BATCHED.fetch_add(unmapped_tiles, Ordering::Relaxed);
         match policy.tier {
             UnmapTier::OverBudget => LIVE_UNMAP_OVER_BUDGET.fetch_add(1, Ordering::Relaxed),
@@ -2205,10 +2318,17 @@ pub(crate) fn send_texture_unmaps(host: &crate::host::Host) {
         host.geometry_tiles_sent();
         UNMAPS[Class::StreamedMips as usize].fetch_add(unmapped_tiles, Ordering::Relaxed);
     }
+    if !maps.is_empty() {
+        TILE_MAP_BATCHES.fetch_add(1, Ordering::Relaxed);
+        host.send_virtual_tex_maps(maps);
+        MAPS[Class::StreamedMips as usize].fetch_add(mapped_tiles, Ordering::Relaxed);
+    }
     if !live_back.is_empty() {
         crate::host::retire_release(0, live_back);
     }
-    maybe_log_sparse_unmap_stats();
+    if want_unmaps {
+        maybe_log_sparse_unmap_stats();
+    }
 }
 
 /// Issues coalesced `ID3D12CommandQueue::UpdateTileMappings` for virtual texture ops.
@@ -2727,15 +2847,21 @@ mod tests {
     #[test]
     fn virtual_mips_kill_switch_and_eligibility_filter() {
         use windows::Win32::Graphics::Dxgi::Common::*;
-        assert!(!parse_virtual_mips_enabled(None));
-        assert!(parse_virtual_mips_enabled(Some("1")));
-        assert!(parse_virtual_mips_enabled(Some("on")));
-        assert!(parse_virtual_mips_enabled(Some(" TRUE ")));
-        assert!(parse_virtual_mips_enabled(Some("yes")));
-        assert!(!parse_virtual_mips_enabled(Some("0")));
-        assert!(!parse_virtual_mips_enabled(Some(" OFF ")));
-        assert!(!parse_virtual_mips_enabled(Some("false")));
-        assert!(!parse_virtual_mips_enabled(Some("no")));
+        assert_eq!(parse_virtual_mips_mode(None), VirtualMipsMode::Auto);
+        assert_eq!(parse_virtual_mips_mode(Some("1")), VirtualMipsMode::On);
+        assert_eq!(parse_virtual_mips_mode(Some("mid")), VirtualMipsMode::Mid);
+        assert_eq!(parse_virtual_mips_mode(Some("on")), VirtualMipsMode::On);
+        assert_eq!(parse_virtual_mips_mode(Some(" TRUE ")), VirtualMipsMode::On);
+        assert_eq!(parse_virtual_mips_mode(Some("yes")), VirtualMipsMode::On);
+        assert_eq!(parse_virtual_mips_mode(Some("0")), VirtualMipsMode::Off);
+        assert_eq!(parse_virtual_mips_mode(Some(" OFF ")), VirtualMipsMode::Off);
+        assert_eq!(parse_virtual_mips_mode(Some("false")), VirtualMipsMode::Off);
+        assert_eq!(parse_virtual_mips_mode(Some("no")), VirtualMipsMode::Off);
+        assert_eq!(tex_tile_heap_kind(TexTileArena::Base), crate::heaps::Kind::CardTexTilesBase);
+        assert_eq!(tex_tile_heap_kind(TexTileArena::Fine), crate::heaps::Kind::CardTexTilesFine);
+        assert_eq!(classify_tex_tile_arena(true, 0), TexTileArena::Base);
+        assert_eq!(classify_tex_tile_arena(false, 2), TexTileArena::Fine);
+        assert_eq!(classify_tex_tile_arena(false, 3), TexTileArena::Base);
 
         assert!(!virtual_mips_tier_ok(D3D12_TILED_RESOURCES_TIER_1.0));
         assert!(!virtual_mips_tier_ok(D3D12_TILED_RESOURCES_TIER_2.0));
@@ -2935,14 +3061,31 @@ mod tests {
         let b8 = 7_291u64 << 20;
         let b3 = 2_600u64 << 20;
 
-        // Over budget (3 GB Laptop-970M or 8 GB GTX 1080 emergency): ALWAYS immediate & unbounded.
+        // Over budget (3 GB Laptop-970M or 8 GB GTX 1080): STILL batched (4-frame cadence, cap 512)
+        // so `Host::submit` never spams synchronous per-texture `UpdateTileMappings(NULL)` calls.
         assert_eq!(
             live_unmap_policy(true, 100, 100, Some((b3, b3))),
-            LiveUnmapPolicy { tier: UnmapTier::OverBudget, allow: true, max_ops: usize::MAX }
+            LiveUnmapPolicy {
+                tier: UnmapTier::OverBudget,
+                allow: false,
+                max_ops: LIVE_UNMAP_MAX_OPS_OVER_BUDGET,
+            }
         );
         assert_eq!(
-            live_unmap_policy(true, 101, 100, Some((b8, b8 + (64 << 20)))),
-            LiveUnmapPolicy { tier: UnmapTier::OverBudget, allow: true, max_ops: usize::MAX }
+            live_unmap_policy(true, 103, 100, Some((b8, b8 + (64 << 20)))),
+            LiveUnmapPolicy {
+                tier: UnmapTier::OverBudget,
+                allow: false,
+                max_ops: LIVE_UNMAP_MAX_OPS_OVER_BUDGET,
+            }
+        );
+        assert_eq!(
+            live_unmap_policy(true, 104, 100, Some((b8, b8 + (64 << 20)))),
+            LiveUnmapPolicy {
+                tier: UnmapTier::OverBudget,
+                allow: true,
+                max_ops: LIVE_UNMAP_MAX_OPS_OVER_BUDGET,
+            }
         );
 
         // Critical (<256 MiB free, e.g. GTX 1080 peak 101-200 MiB): 4-frame batch, cap 256.
