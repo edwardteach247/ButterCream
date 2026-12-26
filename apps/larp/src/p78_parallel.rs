@@ -55,10 +55,13 @@ const BUILD_1021: &str = "b99f876b74d4a77f";
 // of the `d918`/`647e`/`644c` budgets; `b1` is already 4-way sliced when `total >= MIN_SLICE_ITEMS`.
 const NUM_WORKERS: usize = 4;
 const EXPECTED_SLICE_WORKERS: u32 = (NUM_WORKERS - 1) as u32;
-// Keep workers in userspace across the ~80 us `b0 -> b1` gap and slice join
-// instead of paying kernel `WaitOnAddress` sleep/wake round-trips (`NS3-4.2`).
+// Keep workers in userspace across the ~80 us `b0 -> b1` gap (`FOLLOWUP`) and
+// slice join instead of paying kernel `WaitOnAddress` / `WakeByAddress*`
+// round-trips (`NS3-4.2`), while parking promptly after the final bucket (`IDLE`)
+// so idle worker threads free cores for the rest of the frame.
 const JOIN_SPIN_ITERS: u32 = 2048;
-const WORKER_WAIT_SPIN_ITERS: u32 = 2048;
+const WORKER_FOLLOWUP_SPIN_ITERS: u32 = 6144;
+const WORKER_IDLE_SPIN_ITERS: u32 = 256;
 const MIN_SLICE_ITEMS: u32 = 96;
 const CHUNK_SIZE: u32 = 24;
 // Sized so a 24-entity chunk never hits the per-worker `FN_D918_CAP` ceiling
@@ -250,6 +253,9 @@ static WORKER_ENTRIES: [AtomicUsize; NUM_WORKERS] = [const { AtomicUsize::new(0)
 static DISPATCH_EPOCH: AtomicU32 = AtomicU32::new(0);
 static B0_SLICES_DONE: AtomicU32 = AtomicU32::new(0);
 static B0_SLICED_ACTIVE: AtomicBool = AtomicBool::new(false);
+static WORKERS_PARKED: AtomicU32 = AtomicU32::new(0);
+static W0_JOIN_PARKED: AtomicBool = AtomicBool::new(false);
+static DISPATCH_EXPECT_FOLLOWUP: AtomicBool = AtomicBool::new(false);
 
 static DISPATCH_BUCKET_B0: AtomicUsize = AtomicUsize::new(0);
 static DISPATCH_TLS_1448: AtomicU64 = AtomicU64::new(0);
@@ -453,12 +459,18 @@ extern "win64" fn p78_atomic_647c(count: u16) -> u16 {
 
 /// Spins briefly (`spin_iters`) and then sleeps on Win32 `WaitOnAddress` until `*atom >= target`.
 ///
-/// Lost-wakeup-free when every writer increments `atom` with `Release`/`AcqRel` before calling
-/// `WakeByAddressSingle`/`WakeByAddressAll` upon reaching `target`, and only the sole waiter
-/// resets `atom` after this call returns (no ABA across epochs): `WaitOnAddress` atomically
-/// checks `*atom == cur` before parking, and re-loops on any spurious wakeup or intermediate bump.
+/// When `parked_flag` is supplied, uses a `SeqCst` Dekker handshake so writers can skip
+/// `WakeByAddressSingle` completely when the waiter is still spinning in userspace (zero
+/// lost wakeups: either `parked_flag.store(true, SeqCst)` precedes the writer's
+/// `parked_flag.load(SeqCst)`, or the writer's `atom.fetch_add(1, SeqCst)` precedes our
+/// `atom.load(SeqCst)` re-check).
 #[inline]
-fn wait_u32_at_least(atom: &AtomicU32, target: u32, spin_iters: u32) {
+fn wait_u32_at_least(
+    atom: &AtomicU32,
+    target: u32,
+    spin_iters: u32,
+    parked_flag: Option<&AtomicBool>,
+) {
     let mut cur = atom.load(Ordering::Acquire);
     if cur >= target {
         return;
@@ -469,6 +481,10 @@ fn wait_u32_at_least(atom: &AtomicU32, target: u32, spin_iters: u32) {
         if cur >= target {
             return;
         }
+    }
+    if let Some(parked) = parked_flag {
+        parked.store(true, Ordering::SeqCst);
+        cur = atom.load(Ordering::SeqCst);
     }
     while cur < target {
         // SAFETY: `atom` and `cur` are aligned 4-byte integers live for the call.
@@ -482,6 +498,17 @@ fn wait_u32_at_least(atom: &AtomicU32, target: u32, spin_iters: u32) {
         }
         cur = atom.load(Ordering::Acquire);
     }
+    if let Some(parked) = parked_flag {
+        parked.store(false, Ordering::Release);
+    }
+}
+
+/// Resolves `title+0x3261FD0` via `TitleDb::retail_1_0_2_1()` (`SymbolId::P78RtVis`).
+#[inline]
+fn resolve_p78_rt_vis(base: usize) -> usize {
+    TitleDb::retail_1_0_2_1()
+        .resolve(base, SymbolId::P78RtVis)
+        .unwrap_or(base + R_MAIN_START)
 }
 
 /// Returns `true` iff every RIP-relative `disp32` from `[from_base, from_base + from_len]`
@@ -505,7 +532,14 @@ extern "win64" fn p78_w0_join_b0_slices() {
     if !B0_SLICED_ACTIVE.load(Ordering::Acquire) {
         return;
     }
-    wait_u32_at_least(&B0_SLICES_DONE, EXPECTED_SLICE_WORKERS, JOIN_SPIN_ITERS);
+    #[cfg(feature = "tracy")]
+    let _zone = larp_tracy::zone!("p78: join_b0_slices");
+    wait_u32_at_least(
+        &B0_SLICES_DONE,
+        EXPECTED_SLICE_WORKERS,
+        JOIN_SPIN_ITERS,
+        Some(&W0_JOIN_PARKED),
+    );
 }
 
 /// Emits a zero-RFO-bounce TTAS spinlock + `movzx eax, word ptr [bss_647a]` stub (`NS3-4.2`)
@@ -540,12 +574,34 @@ fn emit_647a_ttas_lock_and_load(
     Ok(entry)
 }
 
-/// Pure gating helper (`NS3-4.2`) ensuring default-ON `LARP_P78_RETAINED_SOA` does NOT run
-/// dead `UPSTREAM_INBOX` frustum math, cursor reads, or exit hooks when `LARP_RT_UPSTREAM_SOA=0`,
-/// `LARP_P78_UPSTREAM_BYPASS=0`, and verify flags are off.
+/// Pure gating helper (`NS3-4.2`) ensuring default-ON `LARP_P78_RETAINED_SOA` and
+/// verify-only runs (`LARP_P78_DELTA_VERIFY=1` / `LARP_RT_SOA_VERIFY=1`) do NOT run
+/// dead `UPSTREAM_INBOX` frustum math, cursor reads, or exit hooks when both
+/// `LARP_RT_UPSTREAM_SOA=0` and `LARP_P78_UPSTREAM_BYPASS=0`.
 #[inline]
-const fn upstream_hook_needs(upstream_soa: bool, bypass: bool, verify: bool) -> (bool, bool) {
-    (upstream_soa || bypass, upstream_soa || bypass || verify)
+const fn upstream_hook_needs(upstream_soa: bool, bypass: bool, _verify: bool) -> (bool, bool) {
+    let active = upstream_soa || bypass;
+    (active, active)
+}
+
+/// Pure gating helper (`NS3-4.2`) for registering `p78_upstream_snapshot_tap`:
+/// active ONLY when upstream SoA, upstream bypass, or `LARP_RT_SOA_VERIFY=1` needs it,
+/// keeping `UPSTREAM_SNAPSHOT_TAP == 0` on default Release and `LARP_P78_DELTA_VERIFY=1`.
+#[inline]
+const fn snapshot_tap_needed(upstream_soa: bool, bypass: bool, soa_verify: bool) -> bool {
+    upstream_soa || bypass || soa_verify
+}
+
+/// Pure spin-budget selector for persistent `larp-p78-1..3` workers: spin long enough to
+/// ride out the ~80 us `b0 -> b1` gap in userspace (0 kernel wakes), then park promptly
+/// after the final bucket so idle workers free cores for the rest of the frame.
+#[inline]
+const fn worker_wait_spin_budget(expect_followup: bool) -> u32 {
+    if expect_followup {
+        WORKER_FOLLOWUP_SPIN_ITERS
+    } else {
+        WORKER_IDLE_SPIN_ITERS
+    }
 }
 
 /// Small x86-64 machine-code emitter into `CODE_SLAB`.
@@ -2210,7 +2266,10 @@ fn worker_loop(w: usize) {
     loop {
         let mut cur = DISPATCH_EPOCH.load(Ordering::Acquire);
         if cur == last_epoch {
-            for _ in 0..WORKER_WAIT_SPIN_ITERS {
+            let spin_iters = worker_wait_spin_budget(
+                DISPATCH_EXPECT_FOLLOWUP.load(Ordering::Relaxed),
+            );
+            for _ in 0..spin_iters {
                 std::hint::spin_loop();
                 cur = DISPATCH_EPOCH.load(Ordering::Acquire);
                 if cur != last_epoch {
@@ -2218,16 +2277,21 @@ fn worker_loop(w: usize) {
                 }
             }
         }
-        while cur == last_epoch {
-            unsafe {
-                let _ = larp_hle::wait_on_address(
-                    (&raw const DISPATCH_EPOCH).cast::<c_void>(),
-                    (&raw const last_epoch).cast::<c_void>(),
-                    4,
-                    50,
-                );
+        if cur == last_epoch {
+            WORKERS_PARKED.fetch_add(1, Ordering::SeqCst);
+            cur = DISPATCH_EPOCH.load(Ordering::SeqCst);
+            while cur == last_epoch {
+                unsafe {
+                    let _ = larp_hle::wait_on_address(
+                        (&raw const DISPATCH_EPOCH).cast::<c_void>(),
+                        (&raw const last_epoch).cast::<c_void>(),
+                        4,
+                        50,
+                    );
+                }
+                cur = DISPATCH_EPOCH.load(Ordering::Acquire);
             }
-            cur = DISPATCH_EPOCH.load(Ordering::Acquire);
+            WORKERS_PARKED.fetch_sub(1, Ordering::Release);
         }
         last_epoch = cur;
 
@@ -2240,6 +2304,8 @@ fn worker_loop(w: usize) {
         }
 
         if B0_SLICED_ACTIVE.load(Ordering::Acquire) {
+            #[cfg(feature = "tracy")]
+            let _zone = larp_tracy::zone!("p78: worker_slice");
             let prof = crate::subrender_lpt::p78_profile_enabled();
             let wt0 = if prof { crate::subrender_order::rdtsc_now() } else { 0 };
             let bucket = DISPATCH_BUCKET_B0.load(Ordering::Acquire);
@@ -2250,9 +2316,11 @@ fn worker_loop(w: usize) {
                     Ordering::Relaxed,
                 );
             }
-            // `AcqRel` (x86 `lock xadd`) publishes all worker writes and ensures the counter
-            // increment is globally visible before waking `W0` out of `WaitOnAddress`.
-            if B0_SLICES_DONE.fetch_add(1, Ordering::AcqRel) + 1 >= EXPECTED_SLICE_WORKERS {
+            // `SeqCst` pairs with `W0_JOIN_PARKED.store(true, SeqCst)` so `WakeByAddressSingle`
+            // is skipped completely when `W0` is still working or spinning in userspace.
+            if B0_SLICES_DONE.fetch_add(1, Ordering::SeqCst) + 1 >= EXPECTED_SLICE_WORKERS
+                && W0_JOIN_PARKED.load(Ordering::SeqCst)
+            {
                 unsafe {
                     WakeByAddressSingle((&raw const B0_SLICES_DONE).cast::<c_void>());
                 }
@@ -2273,11 +2341,24 @@ pub fn install(blake3_hex: &str, base: usize) -> bool {
     if let Some(vp) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.viewports) {
         let _ = UPSTREAM_VIEWPORTS.set(vp);
     }
+    let upstream_on = upstream_soa_enabled();
+    let bypass_on = upstream_bypass_enabled();
+    let soa_verify = soa_verify_enabled();
+    let delta_verify = p78_delta_verify_enabled();
+    if any_p78_verify_active(soa_verify, delta_verify) {
+        tracing::info!(
+            soa_verify,
+            delta_verify,
+            "p78_parallel: retained-SoA parity verification enabled"
+        );
+    }
     unsafe {
-        larp_rt_soa_set_snapshot_tap(Some(p78_upstream_snapshot_tap));
+        if snapshot_tap_needed(upstream_on, bypass_on, soa_verify) {
+            larp_rt_soa_set_snapshot_tap(Some(p78_upstream_snapshot_tap));
+        }
         // Only hook the default-ON `emit_tlas_instances_p78_retained_soa` delta tap when
         // `LARP_P78_UPSTREAM_BYPASS=1` so default Release pays a single zero check.
-        if upstream_bypass_enabled() {
+        if bypass_on {
             larp_rt_soa_set_delta_tap(Some(p78_upstream_delta_tap));
         }
     }
@@ -2426,6 +2507,8 @@ unsafe fn merge_worker_partitions(
 
 /// Hook entry installed at `SymbolId::P78CallSite` replacing `call title+0x03261FD0`.
 extern "system" fn p78_hook_3261fd0_entry(bucket: usize) -> u64 {
+    #[cfg(feature = "tracy")]
+    let _zone = larp_tracy::zone!("p78: 3261fd0");
     let base = IMAGE_BASE.load(Ordering::Relaxed);
     let arr_base = base + BSS_BUCKETS_ARRAY;
     let bidx = if bucket >= arr_base {
@@ -2553,7 +2636,7 @@ extern "system" fn p78_hook_3261fd0_entry(bucket: usize) -> u64 {
 
     if total < MIN_SLICE_ITEMS {
         let orig: extern "system" fn(usize) -> u64 =
-            unsafe { std::mem::transmute(base + R_MAIN_START) };
+            unsafe { std::mem::transmute(resolve_p78_rt_vis(base)) };
         let r = orig(bucket);
         if want_cursors {
             finish_upstream_bucket_exit(
@@ -2619,7 +2702,7 @@ extern "system" fn p78_hook_3261fd0_entry(bucket: usize) -> u64 {
         (unsafe { setup_worker_partitions(base, cap_d918, cap_647e, cap_644c) })
     else {
         let orig: extern "system" fn(usize) -> u64 =
-            unsafe { std::mem::transmute(base + R_MAIN_START) };
+            unsafe { std::mem::transmute(resolve_p78_rt_vis(base)) };
         let r = orig(bucket);
         if want_cursors {
             finish_upstream_bucket_exit(
@@ -2669,11 +2752,17 @@ extern "system" fn p78_hook_3261fd0_entry(bucket: usize) -> u64 {
     }
     B0_SLICES_DONE.store(0, Ordering::Relaxed);
     B0_SLICED_ACTIVE.store(true, Ordering::Release);
+    DISPATCH_EXPECT_FOLLOWUP.store(bidx == 0, Ordering::Relaxed);
     DISPATCH_BUCKET_B0.store(bucket, Ordering::Release);
 
-    DISPATCH_EPOCH.store(next_epoch, Ordering::Release);
-    unsafe {
-        WakeByAddressAll((&raw const DISPATCH_EPOCH).cast::<c_void>());
+    // `SeqCst` pairs with `WORKERS_PARKED.fetch_add(1, SeqCst)` in `worker_loop` so
+    // `WakeByAddressAll` is skipped completely whenever all 3 workers are already spinning
+    // in userspace (e.g. across the ~80 us `b0 -> b1` gap).
+    DISPATCH_EPOCH.store(next_epoch, Ordering::SeqCst);
+    if WORKERS_PARKED.load(Ordering::SeqCst) != 0 {
+        unsafe {
+            WakeByAddressAll((&raw const DISPATCH_EPOCH).cast::<c_void>());
+        }
     }
 
     let wt0 = if prof { crate::subrender_order::rdtsc_now() } else { 0 };
@@ -2879,24 +2968,39 @@ mod tests {
 
         let epoch = Arc::new(AtomicU32::new(0));
         let done = Arc::new(AtomicU32::new(0));
+        let parked_workers = Arc::new(AtomicU32::new(0));
+        let join_parked = Arc::new(AtomicBool::new(false));
         let stop = Arc::new(AtomicBool::new(false));
         let start = Arc::new(Barrier::new(NUM_WORKERS));
         let mut handles = Vec::new();
         for _ in 1..NUM_WORKERS {
             let epoch = Arc::clone(&epoch);
             let done = Arc::clone(&done);
+            let parked_workers = Arc::clone(&parked_workers);
+            let join_parked = Arc::clone(&join_parked);
             let stop = Arc::clone(&stop);
             let start = Arc::clone(&start);
             handles.push(std::thread::spawn(move || {
                 start.wait();
                 let mut seen = 0u32;
                 loop {
-                    wait_u32_at_least(&epoch, seen + 1, 0);
+                    let mut cur = epoch.load(Ordering::Acquire);
+                    if cur == seen {
+                        parked_workers.fetch_add(1, Ordering::SeqCst);
+                        cur = epoch.load(Ordering::SeqCst);
+                        while cur == seen {
+                            wait_u32_at_least(&epoch, seen + 1, 0, None);
+                            cur = epoch.load(Ordering::Acquire);
+                        }
+                        parked_workers.fetch_sub(1, Ordering::Release);
+                    }
                     if stop.load(Ordering::Acquire) {
                         break;
                     }
-                    seen = epoch.load(Ordering::Acquire);
-                    if done.fetch_add(1, Ordering::AcqRel) + 1 >= EXPECTED_SLICE_WORKERS {
+                    seen = cur;
+                    if done.fetch_add(1, Ordering::SeqCst) + 1 >= EXPECTED_SLICE_WORKERS
+                        && join_parked.load(Ordering::SeqCst)
+                    {
                         unsafe {
                             WakeByAddressSingle(Arc::as_ptr(&done).cast::<c_void>());
                         }
@@ -2905,20 +3009,29 @@ mod tests {
             }));
         }
         start.wait();
-        for round in 1..=128u32 {
+        for round in 1..=256u32 {
             done.store(0, Ordering::Relaxed);
-            epoch.store(round, Ordering::Release);
-            unsafe {
-                WakeByAddressAll(Arc::as_ptr(&epoch).cast::<c_void>());
+            epoch.store(round, Ordering::SeqCst);
+            if parked_workers.load(Ordering::SeqCst) != 0 {
+                unsafe {
+                    WakeByAddressAll(Arc::as_ptr(&epoch).cast::<c_void>());
+                }
             }
-            // Alternate `0` (immediate `WaitOnAddress`) and `JOIN_SPIN_ITERS`.
-            wait_u32_at_least(&done, EXPECTED_SLICE_WORKERS, if round & 1 == 0 { 0 } else { JOIN_SPIN_ITERS });
+            // Alternate `0` (immediate `WaitOnAddress` w/ `join_parked`) and `JOIN_SPIN_ITERS`.
+            wait_u32_at_least(
+                &done,
+                EXPECTED_SLICE_WORKERS,
+                if round & 1 == 0 { 0 } else { JOIN_SPIN_ITERS },
+                Some(&join_parked),
+            );
             assert_eq!(done.load(Ordering::Acquire), EXPECTED_SLICE_WORKERS);
         }
         stop.store(true, Ordering::Release);
-        epoch.store(129, Ordering::Release);
-        unsafe {
-            WakeByAddressAll(Arc::as_ptr(&epoch).cast::<c_void>());
+        epoch.store(257, Ordering::SeqCst);
+        if parked_workers.load(Ordering::SeqCst) != 0 {
+            unsafe {
+                WakeByAddressAll(Arc::as_ptr(&epoch).cast::<c_void>());
+            }
         }
         for h in handles {
             h.join().unwrap();
@@ -3557,7 +3670,7 @@ fn install_build_b_recomp_and_prof(blake3_hex: &str, base: usize) {
     let recomp_active = unsafe { larp_recomp::rt_build::install(blake3_hex, base) };
     if recomp_active {
         // Wire 4-slot ping-pong `D3D12_HEAP_TYPE_DEFAULT` VRAM ExecuteIndirect batching for
-        // Loop 1 & Loop 5 (`NS3-4.2`, `rt::build_b`; kill-switch `LARP_RT_BUILD_B_DEFAULT_INDIRECT=0`).
+        // Loop 1 & Loop 5 (`NS3-4.2`, `rt::build_b`; kill-switch `LARP_RT_BUILD_INDIRECT=0`).
         extern "C" fn batch_cb(
             cmd_list: *mut u8,
             title_pso: usize,
@@ -3584,9 +3697,9 @@ fn install_build_b_recomp_and_prof(blake3_hex: &str, base: usize) {
     // written byte range into the RT instance-ring unlock struct at `+0x758DB`.
     let _ = unsafe { larp_recomp::rt_ring::install(blake3_hex, base) };
     let want_prof = cfg!(feature = "tracy") || crate::subrender_lpt::p78_profile_enabled();
-    // Gate interior `build_b` profiling trampolines strictly on profiling/verify so
-    // default-ON `LARP_P78_RETAINED_SOA` never installs 9 profiling hooks in Release.
-    if !want_prof && !any_p78_verify_active(soa_verify_enabled(), p78_delta_verify_enabled()) {
+    // Gate interior `build_b` profiling trampolines strictly on profiling/Tracy so
+    // default Release AND verify-only runs (`LARP_P78_DELTA_VERIFY=1`) pay zero hook tax.
+    if !want_prof {
         return;
     }
     if recomp_active {
@@ -4641,14 +4754,7 @@ fn finish_upstream_bucket_exit(
     } else if miss_counted {
         maybe_log_upstream_bypass();
     }
-    if verify_on && bidx == 0 {
-        let epoch = UPSTREAM_FRAME_EPOCH.load(Ordering::Relaxed);
-        let mut h = 0x9E37_79B9_7F4A_7C15u64 ^ u64::from(total);
-        h = (h ^ u64::from(deltas.d918)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        h = (h ^ u64::from(deltas.c647e)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        h ^= u64::from(deltas.c644c);
-        unsafe { larp_rt_soa_verify_serial(epoch, total, h) };
-    }
+    let _ = verify_on;
 }
 
 /// Snapshot entry tracked by [`UpstreamMutationBatcher`] to emit delta-only
@@ -5274,12 +5380,32 @@ mod upstream_soa_tests {
 
     #[test]
     fn ns3_4_2_ttas_647a_stub_decodes_and_default_release_skips_upstream_tap() {
-        // Default Release (`upstream_soa=false, bypass=false, verify=false`) skips dead
-        // frustum planes, inbox lock, and cursor reads completely.
+        // Default Release and verify-only runs (`upstream_soa=false, bypass=false`) skip
+        // dead frustum planes, inbox locks, and staging cursor reads completely.
         assert_eq!(upstream_hook_needs(false, false, false), (false, false));
-        assert_eq!(upstream_hook_needs(false, false, true), (false, true));
+        assert_eq!(upstream_hook_needs(false, false, true), (false, false));
         assert_eq!(upstream_hook_needs(true, false, false), (true, true));
         assert_eq!(upstream_hook_needs(false, true, false), (true, true));
+
+        // Snapshot tap stays unregistered (0) on default Release and `LARP_P78_DELTA_VERIFY=1`
+        // (which verifies bit-exact parity inside `scene_graph.rs`), activating only for
+        // explicit `LARP_RT_SOA_VERIFY=1` / upstream bypass.
+        assert!(!snapshot_tap_needed(false, false, false));
+        assert!(snapshot_tap_needed(false, false, true));
+        assert!(snapshot_tap_needed(false, true, false));
+        assert!(snapshot_tap_needed(true, false, false));
+
+        // Bucket-aware worker spin keeps workers hot across `b0 -> b1` and parks fast after `b1/b2`.
+        assert_eq!(worker_wait_spin_budget(true), WORKER_FOLLOWUP_SPIN_ITERS);
+        assert_eq!(worker_wait_spin_budget(false), WORKER_IDLE_SPIN_ITERS);
+        assert!(WORKER_FOLLOWUP_SPIN_ITERS > WORKER_IDLE_SPIN_ITERS);
+
+        // `P78RtVis` resolves via `TitleDb::retail_1_0_2_1()` to `R_MAIN_START` (0 raw RVAs).
+        assert_eq!(
+            TitleDb::retail_1_0_2_1().get(SymbolId::P78RtVis).unwrap().rva as usize,
+            R_MAIN_START
+        );
+        assert_eq!(resolve_p78_rt_vis(0x1_4000_0000), 0x1_4000_0000 + R_MAIN_START);
 
         // Verify `stub_647a_lock_and_load` uses TTAS (`cmp [lock], 0` read-spin before `xchg`)
         // and decodes cleanly with zero invalid instructions.

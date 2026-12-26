@@ -11,8 +11,9 @@
 //! 3. `const_plan` fallback misses on translated shaders whose `title_ridx` constants split
 //!    across 2–3 non-contiguous slices inside `user_data`.
 //!
-//! Kill-switch: `LARP_RT_BUILD_B_DEFAULT_INDIRECT=0` or `LARP_RT_BUILD_INDIRECT=0` cleanly
-//! restores per-item direct dispatches for Stage 1 `CardTimes` + Stage 2 `A-B-A-B` checks.
+//! Kill-switch: `LARP_RT_BUILD_INDIRECT=0` (registered BurnIn flag; legacy alias
+//! `LARP_RT_BUILD_B_DEFAULT_INDIRECT=0` also accepted) cleanly restores per-item direct
+//! dispatches for Stage 1 `CardTimes` + Stage 2 `A-B-A-B` checks.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -79,7 +80,7 @@ pub(crate) fn enabled() -> bool {
             on,
             slots = DEFAULT_RING_SLOTS,
             slot_kb = DEFAULT_RING_SLOT_BYTES >> 10,
-            "rt::build_b: DEFAULT-VRAM ping-pong ExecuteIndirect (LARP_RT_BUILD_B_DEFAULT_INDIRECT=0 disables)"
+            "rt::build_b: DEFAULT-VRAM ping-pong ExecuteIndirect (LARP_RT_BUILD_INDIRECT=0 disables)"
         );
         on
     })
@@ -173,12 +174,26 @@ struct DefaultRingSlot {
     buf: ID3D12Resource,
     cap: u64,
     ring: DefaultQuadRing,
-    last_list_id: AtomicU64,
 }
 // SAFETY: D3D12 resources are free-threaded; `DefaultQuadRing` hands out disjoint
 // 256-byte-aligned sub-ranges guarded by per-quadrant landed-frame fences.
 unsafe impl Send for DefaultRingSlot {}
 unsafe impl Sync for DefaultRingSlot {}
+
+impl DefaultRingSlot {
+    /// Returns a unique odd per-slot marker key for `HostList::first(...)` so
+    /// per-list Enhanced Barrier reuse tracking never collides with 8-byte-aligned
+    /// COM pointers in `HostList::kept_ids` and never races across concurrent lists.
+    #[inline]
+    fn list_marker_id(&self) -> usize {
+        slot_marker_id_from_ptr(&self.ring as *const DefaultQuadRing as usize)
+    }
+}
+
+#[inline]
+pub(crate) const fn slot_marker_id_from_ptr(addr: usize) -> usize {
+    addr | 1
+}
 
 struct DefaultRingBank {
     slots: [DefaultRingSlot; DEFAULT_RING_SLOTS],
@@ -247,7 +262,6 @@ fn ring_bank() -> Option<&'static DefaultRingBank> {
                 buf,
                 cap: DEFAULT_RING_SLOT_BYTES,
                 ring: DefaultQuadRing::new(),
-                last_list_id: AtomicU64::new(0),
             });
         }
         let slots: [DefaultRingSlot; DEFAULT_RING_SLOTS] = built.try_into().ok()?;
@@ -265,16 +279,14 @@ fn ring_bank() -> Option<&'static DefaultRingBank> {
 }
 
 /// Allocates a 256-byte-aligned sub-range from the next ping-pong `DEFAULT`-VRAM slot,
-/// returning `(resource, byte_offset, same_list_reused)`.
-fn alloc_default_slot(list_id: u64, size: u64) -> Option<(&'static ID3D12Resource, u64, bool)> {
+/// returning `(resource, byte_offset, per_list_marker_id)`.
+fn alloc_default_slot(size: u64) -> Option<(&'static ID3D12Resource, u64, usize)> {
     let bank = ring_bank()?;
     let start_slot = (bank.next_slot.fetch_add(1, Ordering::Relaxed) as usize) % DEFAULT_RING_SLOTS;
     for probe in 0..DEFAULT_RING_SLOTS {
         let slot = &bank.slots[(start_slot + probe) % DEFAULT_RING_SLOTS];
         if let Some(off) = slot.ring.alloc(slot.cap, size, RING_ALIGN) {
-            let prev_list = slot.last_list_id.swap(list_id, Ordering::AcqRel);
-            let same_list_reused = prev_list != 0 && prev_list == list_id;
-            return Some((&slot.buf, off, same_list_reused));
+            return Some((&slot.buf, off, slot.list_marker_id()));
         }
     }
     None
@@ -420,6 +432,46 @@ pub(crate) fn plan_const_layout(
         count: slice_count as u8,
         slices,
     })
+}
+
+/// Resolves `(ConstPlan, host_param_u8)` for a compute stage, permitting shaders with
+/// `stage.user_data == None` to emit `ConstPlan::PureDispatch` whenever `title_ridx`
+/// has zero referenced `RootType::Constants` entries.
+pub(crate) fn plan_stage_const_layout(
+    stage_user_data: Option<(u32, u32)>,
+    translated_user_data: &[larp_shader::emit::UserData],
+    title_ridx: u8,
+    num_consts: u32,
+) -> Result<(ConstPlan, u8), usize> {
+    if num_consts == 0 || num_consts > 4 {
+        return Err(7);
+    }
+    match stage_user_data {
+        Some((host_param, host_dwords)) => {
+            let Ok(host_param_u8) = u8::try_from(host_param) else {
+                return Err(6);
+            };
+            let Some(plan) = plan_const_layout(
+                translated_user_data,
+                title_ridx,
+                num_consts,
+                host_dwords,
+            ) else {
+                return Err(7);
+            };
+            Ok((plan, host_param_u8))
+        }
+        None => {
+            let uses_slot = translated_user_data
+                .iter()
+                .any(|u| u.root == larp_shader::RootType::Constants && u.slot == title_ridx);
+            if uses_slot {
+                Err(6)
+            } else {
+                Ok((ConstPlan::PureDispatch, 0))
+            }
+        }
+    }
 }
 
 /// Packs `items` into contiguous D3D12 indirect command records matching `plan`,
@@ -581,8 +633,10 @@ pub extern "C" fn larp_rt_build_b_dispatch_batch(
         }
         0
     };
-    if !enabled()
-        || cmd_list.is_null()
+    if !enabled() {
+        return 0;
+    }
+    if cmd_list.is_null()
         || title_pso == 0
         || title_ridx > u8::MAX as u32
         || !(1..=4).contains(&num_consts)
@@ -649,38 +703,17 @@ pub extern "C" fn larp_rt_build_b_dispatch_batch(
             reason = 5;
             return;
         }
-        let Some((host_param, host_dwords)) = stage.user_data else {
-            reason = 6;
-            return;
-        };
-        let Ok(host_param_u8) = u8::try_from(host_param) else {
-            reason = 6;
-            return;
-        };
-        let Some(plan) = plan_const_layout(
+        let (plan, host_param_u8) = match plan_stage_const_layout(
+            stage.user_data,
             &stage.translated().host.user_data,
             ridx_u8,
             num_consts,
-            host_dwords,
-        ) else {
-            reason = 7;
-            return;
-        };
-        let list_id = list.id();
-        thread_local! {
-            static SCRATCH: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
-        }
-        let packed = SCRATCH.with(|cell| {
-            let mut buf = cell.borrow_mut();
-            let stride_dw = pack_indirect_words(&plan, slice, tiny_sim, &mut buf).ok()?;
-            let bytes = arg_bytes(stride_dw, count)?;
-            let (upload_buf, upload_off) = mdei_alloc_upload_offset(&buf, 4)?;
-            let (default_buf, default_off, same_list_reused) = alloc_default_slot(list_id, bytes)?;
-            Some((upload_buf, upload_off, default_buf, default_off, bytes, same_list_reused))
-        });
-        let Some((upload_buf, upload_off, default_buf, default_off, bytes, same_list_reused)) = packed else {
-            reason = 8;
-            return;
+        ) {
+            Ok(v) => v,
+            Err(why) => {
+                reason = why;
+                return;
+            }
         };
         let sig_raw = match plan {
             ConstPlan::PureDispatch => {
@@ -707,10 +740,36 @@ pub extern "C" fn larp_rt_build_b_dispatch_batch(
             reason = 9;
             return;
         };
+        // Flush any deferred Loom barriers BEFORE binding so if Loom emits a writable
+        // barrier we force `state.bind` to rebind `DATA_STATIC_WHILE_SET_AT_EXECUTE`
+        // root CBVs (`id=1003` safety) with zero extra binds on the common no-op path.
+        let cbv_ep_before = crate::barriers::cbv_write_barrier_epoch();
+        crate::barriers::loom_dispatch(list);
+        if crate::barriers::cbv_write_barrier_epoch() != cbv_ep_before {
+            state.host_compute_lost();
+        }
         if !state.bind(list, p, true) {
             reason = 10;
             return;
         }
+        thread_local! {
+            static SCRATCH: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        let packed = SCRATCH.with(|cell| {
+            let mut buf = cell.borrow_mut();
+            let stride_dw = pack_indirect_words(&plan, slice, tiny_sim, &mut buf).ok()?;
+            let bytes = arg_bytes(stride_dw, count)?;
+            let (upload_buf, upload_off) = mdei_alloc_upload_offset(&buf, 4)?;
+            let (default_buf, default_off, slot_marker) = alloc_default_slot(bytes)?;
+            Some((upload_buf, upload_off, default_buf, default_off, bytes, slot_marker))
+        });
+        let Some((upload_buf, upload_off, default_buf, default_off, bytes, slot_marker)) = packed else {
+            reason = 8;
+            return;
+        };
+        // Infallible commit path: track per-list slot reuse strictly via `HostList::first`
+        // (reset automatically with the command list and immune to cross-list interleaving).
+        let same_list_reused = !list.first(slot_marker);
         list.keep(upload_buf);
         list.keep(default_buf);
         let pre = pre_copy_barrier(same_list_reused);
@@ -763,7 +822,6 @@ pub extern "C" fn larp_rt_build_b_dispatch_batch(
             };
             list.list7.Barrier(&[post_g]);
         }
-        crate::barriers::loom_dispatch(list);
         // SAFETY: open command list; `sig`, `default_buf` (`DEFAULT` VRAM in
         // `ACCESS_INDIRECT_ARGUMENT`), and `default_off` are fence-guarded and sized.
         unsafe {
@@ -908,5 +966,28 @@ mod tests {
         assert_eq!(ring.alloc_with(cap, 256, RING_ALIGN, 11, 10), None);
         // Once frame 11 has landed on the GPU, quadrant 0 reopens cleanly at offset 0.
         assert_eq!(ring.alloc_with(cap, 256, RING_ALIGN, 12, 11), Some(0));
+    }
+
+    #[test]
+    fn ns3_4_2_build_b_stage_layout_handles_no_user_data_and_odd_slot_markers() {
+        // Shader with `stage.user_data == None` and no `title_ridx` constants uses PureDispatch.
+        let other = [ud(0, 1, 0)];
+        assert_eq!(
+            plan_stage_const_layout(None, &other, 2, 4),
+            Ok((ConstPlan::PureDispatch, 0))
+        );
+        // Shader with `stage.user_data == None` that DOES reference `title_ridx` fails closed (`6`).
+        let refs_ridx = [ud(0, 2, 0)];
+        assert_eq!(plan_stage_const_layout(None, &refs_ridx, 2, 4), Err(6));
+        // Out-of-u8 host param fails closed (`6`), bad num_consts fails closed (`7`).
+        assert_eq!(plan_stage_const_layout(Some((256, 16)), &other, 2, 4), Err(6));
+        assert_eq!(plan_stage_const_layout(Some((0, 16)), &other, 2, 0), Err(7));
+
+        // Slot marker IDs always set bit 0 so they cannot collide with 8-byte aligned COM pointers.
+        let m0 = slot_marker_id_from_ptr(0x1000_0000);
+        let m1 = slot_marker_id_from_ptr(0x1000_0040);
+        assert_eq!(m0 & 1, 1);
+        assert_eq!(m1 & 1, 1);
+        assert_ne!(m0, m1);
     }
 }
