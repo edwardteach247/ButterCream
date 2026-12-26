@@ -5,7 +5,7 @@
 
 #![forbid(unsafe_code)]
 
-pub use crate::types::crc32;
+use crate::types::crc32;
 
 use crate::FrameGraph;
 use crate::types::{
@@ -321,21 +321,16 @@ fn read_usage(cur: &mut Cursor<'_>) -> Result<ResourceUsage, TraceError> {
 // Canonical `.bcpod` POD command IR codec (folded into `larp-rendergraph::trace`)
 // ---------------------------------------------------------------------------
 
-use std::collections::VecDeque;
 use std::fmt;
 use std::io::{Read, Write};
 use std::path::Path;
 
-pub const BCPOD_MAGIC: [u8; 8] = *b"BCPOD\0\0\x01";
-pub const BCPOD_VERSION: u32 = 1;
-pub const POD_HANDLE_NONE: u64 = u64::MAX;
-pub const MAX_RENDER_TARGETS: usize = 8;
-pub const MAX_VERTEX_SLOTS: usize = 16;
-pub const RING_SLOTS: usize = 3;
+const BCPOD_MAGIC: [u8; 8] = *b"BCPOD\0\0\x01";
+const BCPOD_VERSION: u32 = 1;
 
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum IrOpcode {
+enum IrOpcode {
     Nop = 0,
     PassBoundary = 1,
     SetPso = 2,
@@ -385,7 +380,7 @@ pub enum IrOpcode {
 }
 
 impl IrOpcode {
-    pub const fn from_u8(v: u8) -> Option<Self> {
+    const fn from_u8(v: u8) -> Option<Self> {
         Some(match v {
             0 => Self::Nop,
             1 => Self::PassBoundary,
@@ -500,15 +495,6 @@ impl SyncKind {
             _ => return None,
         })
     }
-}
-
-#[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct IrHeader {
-    pub opcode: u8,
-    pub flags: u8,
-    pub subkind: u16,
-    pub payload_len: u32,
 }
 
 #[repr(C)]
@@ -1895,315 +1881,6 @@ impl BcpodTrace {
     }
 }
 
-/// Zero-lock 3-ring fence-gated byte arena for pure-Rust IR recording.
-pub struct CmdRingArena {
-    slots: [Vec<u8>; RING_SLOTS],
-    sealed: [Option<u64>; RING_SLOTS],
-    active: usize,
-    slot_cap: usize,
-    spill: VecDeque<(u64, Vec<u8>)>,
-    pub wraps: u64,
-    pub recycles: u64,
-}
-
-impl CmdRingArena {
-    pub fn new(slot_cap: usize) -> Self {
-        let cap = slot_cap.max(64);
-        Self {
-            slots: [Vec::with_capacity(cap), Vec::with_capacity(cap), Vec::with_capacity(cap)],
-            sealed: [None; RING_SLOTS],
-            active: 0,
-            slot_cap: cap,
-            spill: VecDeque::new(),
-            wraps: 0,
-            recycles: 0,
-        }
-    }
-
-    pub fn active_slot(&self) -> usize {
-        self.active
-    }
-
-    pub fn sealed_count(&self) -> usize {
-        self.sealed.iter().filter(|s| s.is_some()).count()
-    }
-
-    pub fn spill_count(&self) -> usize {
-        self.spill.len()
-    }
-
-    pub fn recycle_completed(&mut self, completed_fence: u64) -> usize {
-        let mut n = 0usize;
-        for i in 0..RING_SLOTS {
-            if let Some(fence) = self.sealed[i]
-                && fence <= completed_fence
-            {
-                self.slots[i].clear();
-                self.sealed[i] = None;
-                n += 1;
-            }
-        }
-        let mut i = 0usize;
-        while i < self.spill.len() {
-            if self.spill[i].0 <= completed_fence {
-                self.spill.swap_remove_back(i);
-                n += 1;
-            } else {
-                i += 1;
-            }
-        }
-        self.recycles += n as u64;
-        n
-    }
-
-    pub fn write_and_seal(&mut self, bytes: &[u8], fence: u64) -> usize {
-        if self.sealed[self.active].is_some() {
-            for step in 1..RING_SLOTS {
-                let cand = (self.active + step) % RING_SLOTS;
-                if self.sealed[cand].is_none() {
-                    if cand < self.active {
-                        self.wraps += 1;
-                    }
-                    self.active = cand;
-                    break;
-                }
-            }
-        }
-        if self.sealed[self.active].is_none() && bytes.len() <= self.slot_cap {
-            let slot = self.active;
-            self.slots[slot].clear();
-            self.slots[slot].extend_from_slice(bytes);
-            self.sealed[slot] = Some(fence);
-            for step in 1..=RING_SLOTS {
-                let next = (slot + step) % RING_SLOTS;
-                if self.sealed[next].is_none() {
-                    if next <= slot {
-                        self.wraps += 1;
-                    }
-                    self.active = next;
-                    break;
-                }
-            }
-            return slot;
-        }
-        self.wraps += 1;
-        self.spill.push_back((fence, bytes.to_vec()));
-        usize::MAX
-    }
-}
-
-/// Pure-Rust cross-list pipeline state elision tracker mirroring `PhysicalPipelineState`.
-#[derive(Debug, Clone)]
-pub struct StateElisionTracker {
-    last_pso: u64,
-    last_gfx_root: u64,
-    last_cmp_root: u64,
-    last_view_heap: u64,
-    last_samp_heap: u64,
-    last_topology: u32,
-    last_rts: [u64; MAX_RENDER_TARGETS],
-    last_rt_count: u8,
-    last_dsv: u64,
-    rts_valid: bool,
-    last_ib: Option<IndexBufferViewIr>,
-    last_vbs: [Option<VertexBufferViewIr>; MAX_VERTEX_SLOTS],
-    last_blend: Option<Option<[u32; 4]>>,
-    last_stencil: Option<u32>,
-    last_depth_bounds: Option<[u32; 2]>,
-    last_depth_bias: Option<[u32; 3]>,
-    last_shading_rate: Option<(i32, Option<[i32; 2]>)>,
-    pub elided: u64,
-    pub emitted: u64,
-}
-
-impl Default for StateElisionTracker {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl StateElisionTracker {
-    pub const fn new() -> Self {
-        Self {
-            last_pso: POD_HANDLE_NONE,
-            last_gfx_root: POD_HANDLE_NONE,
-            last_cmp_root: POD_HANDLE_NONE,
-            last_view_heap: POD_HANDLE_NONE,
-            last_samp_heap: POD_HANDLE_NONE,
-            last_topology: u32::MAX,
-            last_rts: [0; MAX_RENDER_TARGETS],
-            last_rt_count: 0,
-            last_dsv: 0,
-            rts_valid: false,
-            last_ib: None,
-            last_vbs: [None; MAX_VERTEX_SLOTS],
-            last_blend: None,
-            last_stencil: None,
-            last_depth_bounds: None,
-            last_depth_bias: None,
-            last_shading_rate: None,
-            elided: 0,
-            emitted: 0,
-        }
-    }
-
-    pub fn reset(&mut self) {
-        let elided = self.elided;
-        let emitted = self.emitted;
-        *self = Self::new();
-        self.elided = elided;
-        self.emitted = emitted;
-    }
-
-    pub fn should_bind_pso(&mut self, pso: u64) -> bool {
-        if pso != POD_HANDLE_NONE && self.last_pso == pso {
-            self.elided += 1;
-            return false;
-        }
-        self.last_pso = pso;
-        self.emitted += 1;
-        true
-    }
-
-    pub fn should_bind_root(&mut self, compute: bool, root: u64) -> bool {
-        let slot = if compute { &mut self.last_cmp_root } else { &mut self.last_gfx_root };
-        if root != POD_HANDLE_NONE && *slot == root {
-            self.elided += 1;
-            return false;
-        }
-        *slot = root;
-        self.emitted += 1;
-        true
-    }
-
-    pub fn should_bind_heaps(&mut self, view: u64, samp: u64) -> bool {
-        if (view != POD_HANDLE_NONE || samp != POD_HANDLE_NONE)
-            && self.last_view_heap == view
-            && self.last_samp_heap == samp
-        {
-            self.elided += 1;
-            return false;
-        }
-        self.last_view_heap = view;
-        self.last_samp_heap = samp;
-        self.emitted += 1;
-        true
-    }
-
-    pub fn should_bind_topology(&mut self, topo: u32) -> bool {
-        if self.last_topology == topo {
-            self.elided += 1;
-            return false;
-        }
-        self.last_topology = topo;
-        self.emitted += 1;
-        true
-    }
-
-    pub fn should_bind_rts_dsv(&mut self, rts: &[u64], dsv: u64) -> bool {
-        let count = rts.len().min(MAX_RENDER_TARGETS);
-        if self.rts_valid
-            && self.last_rt_count as usize == count
-            && self.last_dsv == dsv
-            && self.last_rts[..count] == rts[..count]
-        {
-            self.elided += 1;
-            return false;
-        }
-        self.last_rts = [0; MAX_RENDER_TARGETS];
-        self.last_rts[..count].copy_from_slice(&rts[..count]);
-        self.last_rt_count = count as u8;
-        self.last_dsv = dsv;
-        self.rts_valid = true;
-        self.emitted += 1;
-        true
-    }
-
-    pub fn should_bind_ib(&mut self, ib: IndexBufferViewIr) -> bool {
-        if self.last_ib == Some(ib) {
-            self.elided += 1;
-            return false;
-        }
-        self.last_ib = Some(ib);
-        self.emitted += 1;
-        true
-    }
-
-    pub fn should_bind_vbs(&mut self, start_slot: usize, views: &[VertexBufferViewIr]) -> bool {
-        if views.is_empty() || start_slot + views.len() > MAX_VERTEX_SLOTS {
-            self.emitted += 1;
-            return true;
-        }
-        if views
-            .iter()
-            .enumerate()
-            .all(|(i, v)| self.last_vbs[start_slot + i] == Some(*v))
-        {
-            self.elided += 1;
-            return false;
-        }
-        for (i, &v) in views.iter().enumerate() {
-            self.last_vbs[start_slot + i] = Some(v);
-        }
-        self.emitted += 1;
-        true
-    }
-
-    pub fn should_bind_blend(&mut self, factor: Option<[f32; 4]>) -> bool {
-        let bits = factor.map(|f| f.map(f32::to_bits));
-        if self.last_blend == Some(bits) {
-            self.elided += 1;
-            return false;
-        }
-        self.last_blend = Some(bits);
-        self.emitted += 1;
-        true
-    }
-
-    pub fn should_bind_stencil(&mut self, s: u32) -> bool {
-        if self.last_stencil == Some(s) {
-            self.elided += 1;
-            return false;
-        }
-        self.last_stencil = Some(s);
-        self.emitted += 1;
-        true
-    }
-
-    pub fn should_bind_depth_bounds(&mut self, min: f32, max: f32) -> bool {
-        let bits = [min.to_bits(), max.to_bits()];
-        if self.last_depth_bounds == Some(bits) {
-            self.elided += 1;
-            return false;
-        }
-        self.last_depth_bounds = Some(bits);
-        self.emitted += 1;
-        true
-    }
-
-    pub fn should_bind_depth_bias(&mut self, bias: [f32; 3]) -> bool {
-        let bits = bias.map(f32::to_bits);
-        if self.last_depth_bias == Some(bits) {
-            self.elided += 1;
-            return false;
-        }
-        self.last_depth_bias = Some(bits);
-        self.emitted += 1;
-        true
-    }
-
-    pub fn should_bind_shading_rate(&mut self, base: i32, combiners: Option<[i32; 2]>) -> bool {
-        let key = (base, combiners);
-        if self.last_shading_rate == Some(key) {
-            self.elided += 1;
-            return false;
-        }
-        self.last_shading_rate = Some(key);
-        self.emitted += 1;
-        true
-    }
-}
-
 /// Extracts read-only [`PodPassSummary`] nodes from a decoded [`IrStream`],
 /// letting `larp-rendergraph` analyze real `.bcpod` captures offline.
 pub fn summarize_ir_stream(batch_index: u32, stream: &IrStream) -> Result<PodPassSummary, BcpodError> {
@@ -2601,56 +2278,7 @@ mod tests {
     }
 
     #[test]
-    fn arena_ring_wraparound_and_spill_safety() {
-        let mut arena = CmdRingArena::new(128);
-        assert_eq!(arena.write_and_seal(&[1; 64], 10), 0);
-        assert_eq!(arena.write_and_seal(&[2; 64], 20), 1);
-        assert_eq!(arena.write_and_seal(&[3; 64], 30), 2);
-        assert_eq!(arena.sealed_count(), 3);
-        // All 3 ring slots sealed -> spill safely.
-        assert_eq!(arena.write_and_seal(&[4; 64], 40), usize::MAX);
-        assert_eq!(arena.spill_count(), 1);
-        assert!(arena.wraps >= 1);
-
-        assert_eq!(arena.recycle_completed(9), 0);
-        assert_eq!(arena.recycle_completed(10), 1);
-        assert_eq!(arena.sealed_count(), 2);
-        assert_eq!(arena.write_and_seal(&[5; 64], 50), 0);
-        assert_eq!(arena.recycle_completed(50), 4);
-        assert_eq!(arena.sealed_count(), 0);
-        assert_eq!(arena.spill_count(), 0);
-    }
-
-    #[test]
-    fn state_elision_and_pass_summary_invariants() {
-        let mut st = StateElisionTracker::new();
-        assert!(st.should_bind_pso(0));
-        assert!(!st.should_bind_pso(0));
-        assert!(st.should_bind_root(false, 1));
-        assert!(!st.should_bind_root(false, 1));
-        assert!(st.should_bind_root(true, 1));
-        assert!(st.should_bind_heaps(2, 3));
-        assert!(!st.should_bind_heaps(2, 3));
-        assert!(st.should_bind_rts_dsv(&[10, 11], 12));
-        assert!(!st.should_bind_rts_dsv(&[10, 11], 12));
-        assert!(st.should_bind_topology(4));
-        assert!(!st.should_bind_topology(4));
-        assert!(st.should_bind_stencil(9));
-        assert!(!st.should_bind_stencil(9));
-        assert!(st.should_bind_blend(Some([1.0, 0.0, 0.0, 1.0])));
-        assert!(!st.should_bind_blend(Some([1.0, 0.0, 0.0, 1.0])));
-        assert!(st.should_bind_depth_bounds(0.0, 1.0));
-        assert!(!st.should_bind_depth_bounds(0.0, 1.0));
-        assert!(st.should_bind_depth_bias([0.5, 1.0, 2.0]));
-        assert!(!st.should_bind_depth_bias([0.5, 1.0, 2.0]));
-        assert!(st.should_bind_shading_rate(0, None));
-        assert!(!st.should_bind_shading_rate(0, None));
-        assert_eq!(st.emitted, 11);
-        assert_eq!(st.elided, 10);
-        st.reset();
-        assert!(st.should_bind_pso(0));
-        assert_eq!(st.emitted, 12);
-
+    fn pass_summary_and_write_buffer_immediate_invariants() {
         let mut cmp = IrStream::new(0, 1, 1);
         cmp.push(&IrCmd::SetRootSig { compute: true, handle: 0 });
         cmp.push(&IrCmd::Dispatch(DispatchArgsIr {

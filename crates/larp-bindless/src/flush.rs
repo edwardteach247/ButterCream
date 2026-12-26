@@ -19,7 +19,7 @@ pub const PIPELINE_KEY_BYTES: usize = 32;
 /// Maximum number of dirty context write windows snapshotted during dry-run verification.
 pub const MAX_SHADOW_WINDOWS: usize = 16;
 /// Maximum total context bytes copied into a [`ContextShadow`] snapshot.
-pub const MAX_SHADOW_BYTES: usize = 256;
+const MAX_SHADOW_BYTES: usize = 256;
 /// Maximum destination position index supported by `table_fill` (`1 << 10`).
 const MAX_TABLE_POSITIONS: usize = 1 << 10;
 
@@ -252,7 +252,7 @@ pub struct FillGroupLayout {
 
 /// Computes the null descriptor slot index for a packed table entry word.
 #[inline(always)]
-pub const fn null_descriptor_shape_index(
+const fn null_descriptor_shape_index(
     word: u32,
     shape_flag: u32,
     shape_shift: u32,
@@ -273,7 +273,7 @@ pub const fn null_descriptor_shape_index(
 /// Maps a zero-address placed SRV (`views.rs:1091-1095`) onto one of the 5
 /// dedicated null RT structure fallback indices and clamps `raw_dim_word` to `2..=10`.
 #[inline(always)]
-pub const fn null_srv_for_zero_addr(slot: u32, raw_dim_word: u32) -> (usize, u32) {
+const fn null_srv_for_zero_addr(slot: u32, raw_dim_word: u32) -> (usize, u32) {
     (
         (slot as usize) % NULL_RT_STRUCTURE_SLOTS,
         clamp_null_srv_dimension(raw_dim_word),
@@ -323,18 +323,6 @@ unsafe impl Send for TableFillLayout {}
 unsafe impl Sync for TableFillLayout {}
 
 impl TableFillLayout {
-    /// Attaches 5 dedicated empty-AS / null RT structure fallback slot indices
-    /// and descriptor pointers for `addr == 0` / unbuilt RT views.
-    pub const fn with_null_rt_fallbacks(
-        mut self,
-        rt_fallback_slots: [u32; NULL_RT_STRUCTURE_SLOTS],
-        rt_null_ptrs: [*const u8; NULL_RT_STRUCTURE_SLOTS],
-    ) -> Self {
-        self.rt_fallback_slots = rt_fallback_slots;
-        self.rt_null_ptrs = rt_null_ptrs;
-        self
-    }
-
     /// Verified retail `1.0.2.1` graphics `table_fill` offsets (zero raw RVAs;
     /// caller attaches `null_ptrs` / `resolve_fn` from the mapped module).
     pub const fn retail_1_0_2_1_gfx(
@@ -411,7 +399,7 @@ impl TableFillLayout {
 /// `block` must point to `grcContext + fill.list_block_off`, `table` to a valid
 /// table description, `dst` to writable space covering all entry positions, and
 /// non-null group `null_ptrs` must hold `nulls_len` valid descriptor pointers.
-pub unsafe fn compose_table_fill(
+unsafe fn compose_table_fill(
     fill: &TableFillLayout,
     block: *mut u8,
     table: *const u8,
@@ -845,14 +833,6 @@ impl FlushLayout {
     /// offsets (zero raw RVAs; uncaptured `*_applied` fields and individual
     /// sub-bits within `DRAW_MASK` remain `0` until captured from `0x32520`).
     pub const fn retail_1_0_2_1() -> Self {
-        Self::retail_1_0_2_1_bindings_and_compute()
-    }
-
-    /// Verified retail `1.0.2.1` offsets sourced from
-    /// `crates/larp-recomp/src/render.rs` and `CoinTosser` `render/engine.rs`
-    /// (zero raw RVAs). Uncaptured `*_applied` / sub-bit dirty mask fields stay
-    /// zeroed so dry-run checks never fabricate offsets.
-    pub const fn retail_1_0_2_1_bindings_and_compute() -> Self {
         let mut layout = Self {
             masks: FlushMasks {
                 table_change: 0x1011,
@@ -1097,11 +1077,6 @@ impl ContextShadow {
     }
 
     #[inline]
-    pub fn is_dry(&self) -> bool {
-        self.dry
-    }
-
-    #[inline]
     pub fn live_ptr(&self) -> *mut u8 {
         self.live
     }
@@ -1201,7 +1176,7 @@ impl ContextShadow {
         self.write_bytes(offset, &val.to_le_bytes());
     }
 
-    pub fn copy_range(&mut self, to: usize, from: usize, len: usize) {
+    fn copy_range(&mut self, to: usize, from: usize, len: usize) {
         let mut tmp = [0u8; 64];
         let mut done = 0usize;
         while done < len {
@@ -1254,7 +1229,7 @@ pub fn draw_bindings_windows(layout: &FlushLayout) -> [ContextWindow; 1] {
     }]
 }
 
-pub fn draw_state_windows(layout: &FlushLayout) -> [ContextWindow; 13] {
+fn draw_state_windows(layout: &FlushLayout) -> [ContextWindow; 13] {
     let d = &layout.draw;
     [
         ContextWindow { offset: d.topology_applied, size: 1 },
@@ -1364,27 +1339,17 @@ impl CmdSink for FlushVerifySink {
 /// Direct POD IR sink translating decoded [`FlushCommand`] records straight
 /// into `larp_rendergraph::trace::IrStream`, resolving table handles via an optional caller-
 /// supplied persistent 1:1 SM 6.6 bindless lookup closure.
-pub struct IrStreamSink<'a, F = fn(u64) -> Option<u32>> {
-    pub stream: &'a mut IrStream,
-    pub resolve_bindless: Option<F>,
-    pub emitted_cmds: u64,
-}
-
-impl<'a> IrStreamSink<'a, fn(u64) -> Option<u32>> {
-    pub fn new(stream: &'a mut IrStream) -> Self {
-        Self {
-            stream,
-            resolve_bindless: None,
-            emitted_cmds: 0,
-        }
-    }
+struct IrStreamSink<'a, F = fn(u64) -> Option<u32>> {
+    stream: &'a mut IrStream,
+    resolve_bindless: Option<F>,
+    emitted_cmds: u64,
 }
 
 impl<'a, F> IrStreamSink<'a, F>
 where
     F: FnMut(u64) -> Option<u32>,
 {
-    pub fn with_resolver(stream: &'a mut IrStream, resolver: F) -> Self {
+    fn with_resolver(stream: &'a mut IrStream, resolver: F) -> Self {
         Self {
             stream,
             resolve_bindless: Some(resolver),
@@ -1491,7 +1456,7 @@ where
 
 /// Compares engine-recorded and shadow-decoded flush sequences 1:1.
 /// Returns `None` on exact match or a human-readable first mismatch string.
-pub fn compare_sequences(engine: &[FlushCommand], ours: &[FlushCommand]) -> Option<String> {
+fn compare_sequences(engine: &[FlushCommand], ours: &[FlushCommand]) -> Option<String> {
     let min_len = engine.len().min(ours.len());
     for i in 0..min_len {
         if engine[i] != ours[i] {
@@ -1542,58 +1507,6 @@ pub trait FlushEngine {
     fn depth_bounds_for_state(&self, state: u16, ctx_pair: u64) -> u64 {
         let _ = state;
         ctx_pair
-    }
-}
-
-/// Dry-run [`FlushEngine`] that never mutates live title state and records
-/// hook annotations matching `lowtide-vi`'s `DryEngine`.
-pub struct DryFlushEngine<'a, S: CmdSink> {
-    pub sink: &'a mut S,
-    pub descriptor_delta: u64,
-    pub late_records: u64,
-}
-
-impl<S: CmdSink> FlushEngine for DryFlushEngine<'_, S> {
-    fn table_handle(
-        &mut self,
-        ctx: *mut u8,
-        description: *const u8,
-        cached_field_off: usize,
-        narrow: bool,
-    ) -> u64 {
-        let handle: u64 = read_unaligned_copy(ctx, cached_field_off);
-        if !narrow {
-            self.sink.emit(FlushCommand::NoteTableFill {
-                description: description as u64,
-                destination: handle.wrapping_sub(self.descriptor_delta),
-            });
-        }
-        handle
-    }
-
-    fn barriers(&mut self, _ctx: *mut u8, _narrow: bool) {}
-
-    fn pipeline_lookup(
-        &mut self,
-        ctx: *mut u8,
-        key: &[u8; PIPELINE_KEY_BYTES],
-        wait: bool,
-    ) -> *const u8 {
-        self.sink
-            .emit(FlushCommand::NotePipelineLookup { wait, key: *key });
-        read_unaligned_copy(ctx, 0)
-    }
-
-    fn pipeline_record(&mut self, ctx: *mut u8, computed: u64, field_off: usize) -> u64 {
-        let seen: u64 = read_unaligned_copy(ctx, field_off);
-        if seen != computed {
-            self.late_records += 1;
-        }
-        seen
-    }
-
-    fn draw_bindings(&mut self, _ctx: *mut u8, mask: u64) {
-        self.sink.emit(FlushCommand::NoteDrawBindings { mask });
     }
 }
 
@@ -1659,7 +1572,7 @@ fn emit_root_arguments(
 }
 
 /// Builds the 32-byte draw pipeline lookup key from `ctx`.
-pub fn build_pipeline_key(layout: &FlushLayout, ctx: &ContextShadow) -> [u8; PIPELINE_KEY_BYTES] {
+fn build_pipeline_key(layout: &FlushLayout, ctx: &ContextShadow) -> [u8; PIPELINE_KEY_BYTES] {
     let d = &layout.draw;
     let o = &layout.objects;
     let k = &layout.key;
@@ -1686,15 +1599,6 @@ pub fn build_pipeline_key(layout: &FlushLayout, ctx: &ContextShadow) -> [u8; PIP
     ctx.read_bytes(d.key_formats, &mut key[k.formats..k.formats + 8]);
     ctx.read_bytes(d.key_formats_tail, &mut key[k.formats_tail..k.formats_tail + 1]);
     key
-}
-
-/// Returns `true` when resource-state tracking is active for pending targets and
-/// `draw_state` must delegate to the engine.
-#[inline]
-pub fn draw_state_needs_engine(layout: &FlushLayout, ctx: &ContextShadow, mask: u64) -> bool {
-    layout.draw.track_active != 0
-        && (mask & layout.masks.targets) != 0
-        && ctx.get_u8(layout.draw.track_active) == 1
 }
 
 /// Decoder 1/4: `grcContext::Flush` graphics bindings (`SymbolId::GrcFlushDrawBindings`).
@@ -2253,29 +2157,6 @@ impl RootDirtyMask {
     pub const fn is_empty(self) -> bool {
         self.0 == 0
     }
-
-    #[inline(always)]
-    pub const fn count_dirty(self) -> u32 {
-        self.0.count_ones()
-    }
-
-    #[inline(always)]
-    pub fn retain_mask(&mut self, mask: u64) {
-        self.0 &= mask;
-    }
-
-    /// Invokes `f(root)` for every dirty root parameter in ascending order and
-    /// clears the mask.
-    #[inline]
-    pub fn drain_dirty_roots(&mut self, mut f: impl FnMut(u8)) {
-        let mut bits = self.0;
-        self.0 = 0;
-        while bits != 0 {
-            let idx = bits.trailing_zeros() as u8;
-            f(idx);
-            bits &= bits - 1;
-        }
-    }
 }
 
 /// Zero-allocation sink for native `grcContext::Flush` hot paths (`0` `Vec` /
@@ -2336,22 +2217,6 @@ impl ZeroAllocFlushScratch {
             self.const_words[i] = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
         }
         Some(&self.const_words[..count])
-    }
-
-    /// Updates the cached `SmallDescKey` for table slot `table_idx` and returns
-    /// `true` if the descriptor words changed (or were previously empty).
-    #[inline]
-    pub fn update_table_key(&mut self, table_idx: usize, words: &[u32]) -> bool {
-        if table_idx >= self.last_table_keys.len() {
-            return true;
-        }
-        if let Some(existing) = self.last_table_keys[table_idx].as_ref()
-            && existing.as_slice() == words
-        {
-            return false;
-        }
-        self.last_table_keys[table_idx] = Some(SmallDescKey::from_slice(words));
-        true
     }
 }
 
@@ -2500,8 +2365,107 @@ pub fn verify_flush_equivalence_typed(
 mod tests {
     use super::*;
 
+    struct DryFlushEngine<'a, S: CmdSink> {
+        sink: &'a mut S,
+        descriptor_delta: u64,
+        late_records: u64,
+    }
+
+    impl<S: CmdSink> FlushEngine for DryFlushEngine<'_, S> {
+        fn table_handle(
+            &mut self,
+            ctx: *mut u8,
+            description: *const u8,
+            cached_field_off: usize,
+            narrow: bool,
+        ) -> u64 {
+            let handle: u64 = read_unaligned_copy(ctx, cached_field_off);
+            if !narrow {
+                self.sink.emit(FlushCommand::NoteTableFill {
+                    description: description as u64,
+                    destination: handle.wrapping_sub(self.descriptor_delta),
+                });
+            }
+            handle
+        }
+
+        fn barriers(&mut self, _ctx: *mut u8, _narrow: bool) {}
+
+        fn pipeline_lookup(
+            &mut self,
+            ctx: *mut u8,
+            key: &[u8; PIPELINE_KEY_BYTES],
+            wait: bool,
+        ) -> *const u8 {
+            self.sink
+                .emit(FlushCommand::NotePipelineLookup { wait, key: *key });
+            read_unaligned_copy(ctx, 0)
+        }
+
+        fn pipeline_record(&mut self, ctx: *mut u8, computed: u64, field_off: usize) -> u64 {
+            let seen: u64 = read_unaligned_copy(ctx, field_off);
+            if seen != computed {
+                self.late_records += 1;
+            }
+            seen
+        }
+
+        fn draw_bindings(&mut self, _ctx: *mut u8, mask: u64) {
+            self.sink.emit(FlushCommand::NoteDrawBindings { mask });
+        }
+    }
+
+    fn draw_state_needs_engine(layout: &FlushLayout, ctx: &ContextShadow, mask: u64) -> bool {
+        layout.draw.track_active != 0
+            && (mask & layout.masks.targets) != 0
+            && ctx.get_u8(layout.draw.track_active) == 1
+    }
+
+    impl TableFillLayout {
+        const fn with_null_rt_fallbacks(
+            mut self,
+            rt_fallback_slots: [u32; NULL_RT_STRUCTURE_SLOTS],
+            rt_null_ptrs: [*const u8; NULL_RT_STRUCTURE_SLOTS],
+        ) -> Self {
+            self.rt_fallback_slots = rt_fallback_slots;
+            self.rt_null_ptrs = rt_null_ptrs;
+            self
+        }
+    }
+
+    impl RootDirtyMask {
+        const fn count_dirty(self) -> u32 {
+            self.0.count_ones()
+        }
+
+        fn drain_dirty_roots(&mut self, mut f: impl FnMut(u8)) {
+            let mut bits = self.0;
+            self.0 = 0;
+            while bits != 0 {
+                let idx = bits.trailing_zeros() as u8;
+                f(idx);
+                bits &= bits - 1;
+            }
+        }
+    }
+
+    impl ZeroAllocFlushScratch {
+        fn update_table_key(&mut self, table_idx: usize, words: &[u32]) -> bool {
+            if table_idx >= self.last_table_keys.len() {
+                return true;
+            }
+            if let Some(existing) = self.last_table_keys[table_idx].as_ref()
+                && existing.as_slice() == words
+            {
+                return false;
+            }
+            self.last_table_keys[table_idx] = Some(SmallDescKey::from_slice(words));
+            true
+        }
+    }
+
     fn test_layout() -> FlushLayout {
-        let mut l = FlushLayout::retail_1_0_2_1_bindings_and_compute();
+        let mut l = FlushLayout::retail_1_0_2_1();
         // Compact synthetic offsets so tests stay inside a small stack/vec buffer.
         l.masks.table_change = 1;
         l.masks.draw_reemit = 1 << 4;

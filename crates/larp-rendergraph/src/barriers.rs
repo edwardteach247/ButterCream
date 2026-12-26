@@ -39,7 +39,7 @@ struct SplitCandidate {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct BarrierSolveStats {
+pub(crate) struct BarrierSolveStats {
     pub raw_barriers: usize,
     pub emitted_barriers: usize,
     pub rar_elided: usize,
@@ -48,7 +48,7 @@ pub struct BarrierSolveStats {
 
 /// Solves minimal Enhanced Barriers across `scheduled` (in final execution order)
 /// and hoists eligible `SYNC_SPLIT` pairs across non-conflicting intermediate passes.
-pub fn solve_barriers(
+pub(crate) fn solve_barriers(
     resources: &ResourceArena,
     passes: &[PassNode],
     scheduled: &mut [ScheduledPass],

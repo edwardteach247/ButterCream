@@ -6,16 +6,14 @@ pub const OVERFLOW_SLOT: usize = usize::MAX;
 
 /// A single fence-tagged slot inside a [`ReadbackRing`].
 #[derive(Clone)]
-pub struct RingSlot<R> {
-    pub resource: R,
+struct RingSlot<R> {
+    resource: R,
     /// Submission/fence tag that last scheduled a GPU write into this slot.
-    pub fence: u64,
-    /// Byte offset inside the slot's backing allocation (`0` for dedicated buffers).
-    pub offset: u64,
+    fence: u64,
     /// Capacity in bytes.
-    pub capacity: u64,
+    capacity: u64,
     /// True while a GPU copy targeting this slot has not yet retired.
-    pub in_flight: bool,
+    in_flight: bool,
 }
 
 /// Summary snapshot of a single [`ReadbackRing`].
@@ -117,7 +115,6 @@ impl<R: Clone> ReadbackRing<R> {
             self.slots.push(RingSlot {
                 resource: resource.clone(),
                 fence: tag,
-                offset: 0,
                 capacity,
                 in_flight: true,
             });

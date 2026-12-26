@@ -3,17 +3,17 @@
 use std::time::{Duration, Instant};
 
 /// Stall threshold above which the two-stage limiter resets its reserve and phase.
-pub const STALL_RESET_GAP: Duration = Duration::from_millis(250);
-pub const RESERVE_MIN: Duration = Duration::from_millis(1);
-pub const RESERVE_MAX: Duration = Duration::from_millis(6);
-pub const RESERVE_MARGIN: Duration = Duration::from_micros(300);
+const STALL_RESET_GAP: Duration = Duration::from_millis(250);
+const RESERVE_MIN: Duration = Duration::from_millis(1);
+const RESERVE_MAX: Duration = Duration::from_millis(6);
+const RESERVE_MARGIN: Duration = Duration::from_micros(300);
 pub const RESERVE_INITIAL: Duration = Duration::from_millis(4);
 /// Overrun reporting threshold (sub-100 us pre-`Present()` precision target).
-pub const REPORT_OVERRUN: Duration = Duration::from_micros(100);
+const REPORT_OVERRUN: Duration = Duration::from_micros(100);
 /// Final QPC spin tail budget (`<= 200 us`).
 pub const SPIN_TAIL: Duration = Duration::from_micros(200);
-pub const MIN_CAPPED_FPS: u32 = 30;
-pub const MAX_CAPPED_FPS: u32 = 240;
+const MIN_CAPPED_FPS: u32 = 30;
+const MAX_CAPPED_FPS: u32 = 240;
 
 /// Single mutually-exclusive pacing owner for the current frame.
 #[repr(u8)]
