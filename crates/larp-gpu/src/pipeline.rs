@@ -227,25 +227,6 @@ pub(crate) fn mem_shaders() -> Option<Vec<Arc<Shader>>> {
     Some(out)
 }
 
-/// Opt-in `LARP_MEMORY_EXPERIMENT`: forgets shaders and pipelines owned only by the cache.
-pub(crate) fn trim_unused() {
-    make::trim_unused();
-    let mut released = Vec::new();
-    for shard in &SHADERS {
-        if let Some(shaders) = shard.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-            let unused: Vec<_> = shaders
-                .iter()
-                .filter(|(_, shader)| Arc::strong_count(shader) == 1)
-                .map(|(key, _)| *key)
-                .collect();
-            released.extend(unused.into_iter().filter_map(|key| shaders.remove(&key)));
-        }
-    }
-    if !released.is_empty() {
-        tracing::debug!(shaders = released.len(), "memory trim: cache-only shaders released");
-    }
-}
-
 /// For the memory lines: containers kept and their bytes, translations
 /// kept and the bytes of their host code. None of them is ever let go.
 static KEPT: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
@@ -593,10 +574,6 @@ impl Shader {
                 let has_replacement = crate::shader_replace::has_file(&self.hash, self.stage);
                 let with_lists = larp_shader::emit::direct_views() && has_replacement;
                 let console_layout = larp_shader::emit::moves_user_data() && has_replacement;
-                let spec_report = spec::mode() != spec::Mode::Off;
-                if spec_report {
-                    let _ = larp_shader::emit::flag_gates_lowered();
-                }
                 let parsed = parse_native_programs(&container);
                 let mut done = match &parsed {
                     Ok(programs) => translate_with_programs(
@@ -614,12 +591,6 @@ impl Shader {
                     }),
                     Err(e) => Err(e.clone()),
                 };
-                if spec_report {
-                    let gates = larp_shader::emit::flag_gates_lowered();
-                    if let Ok(t) = &done {
-                        spec::report(&self.hash, self.stage, &t.host.user_data, &gates);
-                    }
-                }
                 drop(zone);
                 // A program that does not translate, with a replacement whose interface is made
                 // from the console layout (`shader_replace::without_translation`), reusing the
@@ -1722,13 +1693,7 @@ pub(crate) fn bind_and_peek(this: This) -> Option<&'static host::HostPipeline> {
     {
         return Some(made);
     }
-    let ready = make::peek_for_bind(&p.host);
-    if let Some(hp) = ready
-        && wants_quad_prewarm(false, hp.mesh)
-    {
-        prewarm_quad(this);
-    }
-    ready
+    make::peek_for_bind(&p.host)
 }
 
 #[cold]
@@ -1838,11 +1803,6 @@ pub(crate) fn resolve_ready<'a>(this: This) -> Option<&'a host::HostPipeline> {
         return Some(made);
     }
     let ready = make::ready(&p.host);
-    if let Some(hp) = ready
-        && wants_quad_prewarm(false, hp.mesh)
-    {
-        prewarm_quad(this);
-    }
     #[cfg(feature = "diagnostics")]
     if ready.is_none() {
         note_drop(this);
@@ -1861,59 +1821,6 @@ pub(crate) fn quad_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
     }
     let p = pipeline(this);
     make::ready(p.quad.get_or_init(|| make::shared(make::Pending::quad_of(&p.host))))
-}
-
-/// `LARP_QUAD_PREWARM` (`20-tequila 856a875`, `W9C-7`, opt-in off): queues quad-mask
-/// variants ahead of the first screen-door LOD fade.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum QuadPrewarm {
-    Off,
-    Masked,
-    Mesh,
-}
-
-fn parse_quad_prewarm(value: Option<&str>) -> QuadPrewarm {
-    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
-        Some("1" | "on" | "true" | "yes" | "masked") => QuadPrewarm::Masked,
-        Some("mesh" | "all") => QuadPrewarm::Mesh,
-        _ => QuadPrewarm::Off,
-    }
-}
-
-pub(crate) fn quad_prewarm_mode() -> QuadPrewarm {
-    static MODE: OnceLock<QuadPrewarm> = OnceLock::new();
-    *MODE.get_or_init(|| {
-        let mode = parse_quad_prewarm(std::env::var("LARP_QUAD_PREWARM").ok().as_deref());
-        if mode != QuadPrewarm::Off {
-            tracing::info!(
-                ?mode,
-                "pipelines: quad mask variants prewarmed ahead of first fade (LARP_QUAD_PREWARM)"
-            );
-        }
-        mode
-    })
-}
-
-#[allow(dead_code)]
-pub(crate) fn wants_quad_prewarm(masked: bool, mesh: bool) -> bool {
-    match quad_prewarm_mode() {
-        QuadPrewarm::Off => false,
-        QuadPrewarm::Masked => masked,
-        QuadPrewarm::Mesh => masked || mesh,
-    }
-}
-
-/// Queues the quad mask variant of `this` in the background without waiting.
-pub(crate) fn prewarm_quad(this: This) {
-    if this.is_null() {
-        return;
-    }
-    let p = pipeline(this);
-    if p.quad.get().is_some() || p.builder {
-        return;
-    }
-    let q = p.quad.get_or_init(|| make::shared(make::Pending::quad_of(&p.host)));
-    let _ = make::prewarm(q);
 }
 
 /// Host pipelines queued and not made yet.
@@ -2532,7 +2439,6 @@ pub use make::{
 };
 pub(crate) use make::set_driver_version;
 pub(crate) mod samplers;
-pub(crate) mod spec;
 
 /// Compiles recorded shaders and pipelines into the cache offline
 /// (`larp precompile [--used-only]`).
@@ -2824,18 +2730,6 @@ mod stream_tests {
         let dec2 = super::decode_store_flags(&truncated);
         assert_eq!(dec2.len(), 1);
         assert_eq!(dec2.get(&k1), Some(&0b101));
-    }
-
-    #[test]
-    fn quad_prewarm_parses_modes() {
-        use super::{QuadPrewarm, parse_quad_prewarm};
-        assert_eq!(parse_quad_prewarm(None), QuadPrewarm::Off);
-        assert_eq!(parse_quad_prewarm(Some("0")), QuadPrewarm::Off);
-        assert_eq!(parse_quad_prewarm(Some("off")), QuadPrewarm::Off);
-        assert_eq!(parse_quad_prewarm(Some("1")), QuadPrewarm::Masked);
-        assert_eq!(parse_quad_prewarm(Some(" Masked ")), QuadPrewarm::Masked);
-        assert_eq!(parse_quad_prewarm(Some("mesh")), QuadPrewarm::Mesh);
-        assert_eq!(parse_quad_prewarm(Some("all")), QuadPrewarm::Mesh);
     }
 
     #[test]

@@ -588,14 +588,6 @@ impl State {
             ));
             return IndirectOutcome::Dropped;
         }
-        let (p, pure_rt_water_guard) = if kind == DISPATCH
-            && p.pure_rt_water != crate::pipeline::host::PureRtWaterRole::None
-            && crate::pipeline::make::pure_rt_water_enabled()
-        {
-            self.apply_pure_rt_water_cold(list, p, true)
-        } else {
-            (p, false)
-        };
         let is_window_vis = kind == DISPATCH && p.window_visibility_barrier;
         if self
             .mdei_run
@@ -876,9 +868,6 @@ impl State {
                 && matches!(quad_class, Quad::Pixels(pixels, _) if pixels != 0)
                 && crate::indirect::mdei_quad_pixels_enabled()
             {
-                if self.pipeline != 0 && crate::pipeline::wants_quad_prewarm(true, p.mesh) {
-                    prewarm_quad_cold(self.pipeline as This);
-                }
                 let p_eff = self.quad_pipeline(p);
                 if let crate::legacy::MeshExec::CornerVs { vertices_per_group: vpg_eff } =
                     p_eff.mesh_exec
@@ -1097,7 +1086,6 @@ impl State {
             && fsr_mesh_ok
             && (!is_compute
                 || (crate::indirect::mdei_compute_enabled()
-                    && !pure_rt_water_guard
                     && !crate::native::is_candidate_enabled(p)
                     && !p.post_temporal_barrier
                     && !p.rt_gather_primary_far
@@ -1106,13 +1094,7 @@ impl State {
                     && !(crate::barriers::exposure_wait_active()
                         && p.stages.iter().any(|s| s.shader.hash.eq_ignore_ascii_case("214cae4f6e1ef745")))
                     && rr_guard.0.is_none()));
-        let allow_inline = if corner_mdei {
-            true
-        } else if mdei_base_eligible {
-            crate::indirect::mdei_inline_allowed(is_compute)
-        } else {
-            false
-        };
+        let allow_inline = corner_mdei;
         let pass_hoist_mode = mdei_pass_hoist_mode();
         let cur_ind_epoch = list.indirect_epoch();
         let pass_epoch_mismatch = !is_compute
@@ -1968,74 +1950,6 @@ impl State {
             crate::pipeline::host::SrShift::Filter => (self.sr_filter_shift(p), 0),
             crate::pipeline::host::SrShift::WaterResolve => (0, self.sr_water_resolve_back(p)),
             crate::pipeline::host::SrShift::None => (0, 0),
-        }
-    }
-
-    pub(super) fn pure_rt_water_ud6(&self, p: &HostPipeline) -> Option<u32> {
-        let u = p
-            .stages
-            .first()?
-            .translated()
-            .host
-            .user_data
-            .iter()
-            .find(|u| u.index == 6 && u.root == RootType::Constants)?;
-        match self.compute.get(usize::from(u.slot)) {
-            Some(Root::Constants) => self.root_constants[1]
-                .get(usize::from(u.slot))
-                .and_then(|c| c.get(u.dword as usize)),
-            _ => None,
-        }
-    }
-
-    #[cold]
-    #[inline(never)]
-    pub(super) fn apply_pure_rt_water_cold(
-        &mut self,
-        list: &HostList,
-        p: &'static HostPipeline,
-        flush_mdei: bool,
-    ) -> (&'static HostPipeline, bool) {
-        use crate::pipeline::host::PureRtWaterRole;
-        use crate::pipeline::make::{PureRtWaterAction, pure_rt_water_action, pure_rt_water_target};
-        match p.pure_rt_water {
-            PureRtWaterRole::WaterSsr => {
-                let target = pure_rt_water_target();
-                let compatible =
-                    target.is_some_and(|t| pure_rt_water_roots_compatible(&self.compute, t));
-                if pure_rt_water_action(true, PureRtWaterRole::WaterSsr, None, compatible)
-                    == PureRtWaterAction::SwapToWaterRt
-                    && let Some(t) = target
-                {
-                    once!(
-                        from = %p.name,
-                        to = %t.name,
-                        "pure RT water: ephemerally swapped 11276d0c* -> 049459e0* (LARP_PURE_RT_WATER=1)"
-                    );
-                    if flush_mdei {
-                        self.flush_mdei(list);
-                    }
-                    return (t, false);
-                }
-                (p, false)
-            }
-            PureRtWaterRole::RayBudgetCull => {
-                let ud6 = self.pure_rt_water_ud6(p);
-                if pure_rt_water_action(true, PureRtWaterRole::RayBudgetCull, ud6, false)
-                    == PureRtWaterAction::GuardWaterRayCull
-                {
-                    once!(
-                        pipeline = %p.name,
-                        "pure RT water: guarding 03e3e267* ray-budget cull for water layer ud[6]==2"
-                    );
-                    if flush_mdei {
-                        self.flush_mdei(list);
-                    }
-                    return (p, true);
-                }
-                (p, false)
-            }
-            PureRtWaterRole::None => (p, false),
         }
     }
 

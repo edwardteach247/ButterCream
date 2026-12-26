@@ -70,24 +70,13 @@ use windows::Win32::Graphics::Direct3D12::{
     ID3D12Resource,
 };
 
-/// Wave B.5 (Wall V2-20): Default `D3D12_HEAP_FLAG_CREATE_NOT_ZEROED` ON for
-/// alias-pool heaps (`LARP_POOLHEAP_NOT_ZEROED=0` opts out), eliminating the
-/// recurring 44–123 ms single-frame `create_heap` zeroing stall on every run.
+/// Baked-in `D3D12_HEAP_FLAG_CREATE_NOT_ZEROED` for alias-pool heaps (`NS3-4.4`),
+/// eliminating the recurring 44–123 ms single-frame `create_heap` zeroing stall.
 /// Every placed resource in the alias pool is initialized by title writes,
 /// clears, or copies before read.
-fn poolheap_not_zeroed_flag() -> D3D12_HEAP_FLAGS {
-    static FLAG: std::sync::OnceLock<D3D12_HEAP_FLAGS> = std::sync::OnceLock::new();
-    *FLAG.get_or_init(|| {
-        let opt_out = matches!(
-            std::env::var("LARP_POOLHEAP_NOT_ZEROED").ok().as_deref().map(str::trim),
-            Some("0" | "off" | "OFF" | "false" | "FALSE" | "no" | "NO")
-        );
-        if opt_out {
-            D3D12_HEAP_FLAG_NONE
-        } else {
-            D3D12_HEAP_FLAG_CREATE_NOT_ZEROED
-        }
-    })
+#[inline(always)]
+const fn poolheap_not_zeroed_flag() -> D3D12_HEAP_FLAGS {
+    D3D12_HEAP_FLAG_CREATE_NOT_ZEROED
 }
 
 /// Universal RenderGraph transient alias toggle (`LARP_RG_TRANSIENT_ALIAS`, default ON;

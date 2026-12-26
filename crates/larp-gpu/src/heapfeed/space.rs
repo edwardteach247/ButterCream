@@ -7,8 +7,8 @@
 //! lasting world data copied to `DEFAULT` VRAM 64 KiB tiles ONLY at `clwb`,
 //! unbatched `92 B` draw records, and `turns::counts` / `FRAME_DONE`).
 //!
-//! Opt-in behind `LARP_CONTIGUOUS_GFX_HEAP=1` pending coordinator Stage 0 +
-//! `visual-guard` + `uProf safecopy` + `A-B-A-B` promotion. The mandatory
+//! Default ON on full-ReBAR (`GPUUploadHeapSupported`) GPUs (`NS3-4.4`,
+//! `LARP_CONTIGUOUS_GFX_HEAP=0` 1-release burn-in kill-switch). The mandatory
 //! 6-frame granule double-leave UAF guard (`left.get(&g) != Some(&since)`) and
 //! unmap-to-NULL-before-free invariant stay unconditionally active whenever
 //! [`GranuleTracker`] runs.
@@ -801,36 +801,25 @@ pub(crate) fn maybe_log_contig_stage0(win: &ContiguousWindow, turns_snapshots: u
     );
 }
 
-/// `LARP_CONTIGUOUS_GFX_HEAP` (`FN2-MEM.3`, **opt-in** `=1`/`on`/`true`/`yes`)
-/// paired with `LARP_CONTIGUOUS_HEAPFEED=0` burn-in kill-switch:
+/// `LARP_CONTIGUOUS_GFX_HEAP` (`FN2-MEM.3`, **default ON** on full-ReBAR GPUs;
+/// `=0`/`off`/`false`/`no` 1-release burn-in kill-switch):
 /// enables the contiguous 4 GiB `CreateReservedResource` `120 MiB ReBAR / 100 MiB
-/// cached-RAM clwb/turns` graphics heap split.
+/// cached-RAM clwb/turns` graphics heap split (non-ReBAR GPUs automatically fall
+/// back inside [`ContiguousWindow::create`] when `!host.gpu_upload_supported()`).
 pub fn contiguous_gfx_heap_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = parse_contiguous_heap_env(
-            std::env::var("LARP_CONTIGUOUS_HEAPFEED").ok().as_deref(),
-            std::env::var("LARP_CONTIGUOUS_GFX_HEAP").ok().as_deref(),
-        );
+        let on = parse_contiguous_heap_env(std::env::var("LARP_CONTIGUOUS_GFX_HEAP").ok().as_deref());
         tracing::info!(
             on,
-            "heapfeed: contiguous 4 GiB CreateReservedResource 120/100 MiB split (LARP_CONTIGUOUS_HEAPFEED / LARP_CONTIGUOUS_GFX_HEAP)"
+            "heapfeed: contiguous 4 GiB CreateReservedResource 120/100 MiB split (LARP_CONTIGUOUS_GFX_HEAP; default ON on full-ReBAR, =0 kill-switch)"
         );
         on
     })
 }
 
-fn parse_contiguous_heap_env(heapfeed_val: Option<&str>, legacy_val: Option<&str>) -> bool {
-    if let Some(v) = heapfeed_val {
-        let s = v.trim().to_ascii_lowercase();
-        if matches!(s.as_str(), "0" | "off" | "false" | "no") {
-            return false;
-        }
-        if matches!(s.as_str(), "1" | "on" | "true" | "yes") {
-            return true;
-        }
-    }
-    parse_opt_in(legacy_val)
+fn parse_contiguous_heap_env(val: Option<&str>) -> bool {
+    !val.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
 }
 
 /// Hard safety boundary check guaranteeing `[from, to)` stays strictly inside
@@ -3371,12 +3360,14 @@ mod tests {
         assert!(!validate_rebar_bounds(start, rebar, start as usize, start as usize));
         assert!(!validate_rebar_bounds(start, rebar, start as usize - 64, start as usize + 64));
 
-        // `LARP_CONTIGUOUS_HEAPFEED=0` burn-in kill-switch overrides legacy opt-in.
-        assert!(!parse_contiguous_heap_env(Some("0"), Some("1")));
-        assert!(!parse_contiguous_heap_env(Some("off"), Some("true")));
-        assert!(parse_contiguous_heap_env(Some("1"), None));
-        assert!(parse_contiguous_heap_env(None, Some("1")));
-        assert!(!parse_contiguous_heap_env(None, None));
+        // `LARP_CONTIGUOUS_GFX_HEAP` defaults ON on full-ReBAR GPUs; `=0`/`off`/`false`/`no` disables.
+        assert!(parse_contiguous_heap_env(None));
+        assert!(parse_contiguous_heap_env(Some("")));
+        assert!(parse_contiguous_heap_env(Some("1")));
+        assert!(!parse_contiguous_heap_env(Some("0")));
+        assert!(!parse_contiguous_heap_env(Some("off")));
+        assert!(!parse_contiguous_heap_env(Some("false")));
+        assert!(!parse_contiguous_heap_env(Some("no")));
     }
 
     #[test]

@@ -890,29 +890,11 @@ fn reuse_enabled() -> bool {
     reuse_enabled_for(ZERO_FLUSH_WIRED.load(Acquire), reuse_env_enabled())
 }
 
-fn budget_gate_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = matches!(
-            std::env::var("LARP_COPY_SLAB_BUDGET_GATE")
-                .ok()
-                .as_deref()
-                .map(str::trim)
-                .map(str::to_ascii_lowercase)
-                .as_deref(),
-            Some("1" | "true" | "on" | "yes")
-        );
-        tracing::info!(on, "perf: gate copy-slab heap growth on cardmem::may_grow (LARP_COPY_SLAB_BUDGET_GATE)");
-        on
-    })
-}
-
 /// Logs the active copy-slab mode flags once at `Host` startup.
 #[allow(dead_code)]
 pub(crate) fn log_mode() {
     enabled();
     reuse_env_enabled();
-    budget_gate_enabled();
 }
 
 /// Detaches the current slab once drained (`02-larpcity #633`): a drained slab
@@ -973,7 +955,7 @@ fn reuse_buffer(size: u64, pool: PoolKind) -> Option<(ID3D12Resource, Placed)> {
         size,
         reuse_capacity(tight),
         !matches!(ZERO_SOURCE.get(), Some(None)),
-        |cap| growth_allowed(budget_gate_enabled(), cap, crate::cardmem::may_grow),
+        |cap| growth_allowed(false, cap, crate::cardmem::may_grow),
         |cap| make_sized_with(cap, label, true),
     )?;
     let needs_zero = slot.needs_zero;

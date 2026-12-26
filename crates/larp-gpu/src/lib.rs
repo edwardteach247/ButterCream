@@ -28,7 +28,6 @@ macro_rules! eprintln {
 }
 
 mod submitzones;
-mod sendjoin;
 mod fgcar;
 mod frameword;
 pub mod bench_ipc;
@@ -90,7 +89,6 @@ pub mod rampkeep;
 pub mod viewkeep;
 mod bufobj;
 pub(crate) mod bufahead;
-mod dirtyspans;
 pub(crate) mod memman;
 /// The title's freed view slots, held back from its pool while lists in flight can name them.
 pub mod slotfree;

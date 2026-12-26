@@ -288,9 +288,6 @@ fn record_copy_barriers(
     let mut inline_len = 0usize;
     let mut overflow: Vec<RawBufferBarrier> = Vec::new();
     for ptr in sources {
-        if crate::heapfeed::is_l0_buffer_raw(ptr as usize) {
-            continue;
-        }
         let b = pre_read_buffer_barrier(ptr);
         if overflow.is_empty() && inline_len < INLINE_BUF_BARRIERS {
             inline[inline_len] = b;
@@ -482,9 +479,6 @@ fn record_post_read_barriers(
     let mut inline_len = 0usize;
     let mut overflow: Vec<RawBufferBarrier> = Vec::new();
     for ptr in sources {
-        if crate::heapfeed::is_l0_buffer_raw(ptr as usize) {
-            continue;
-        }
         let b = post_read_buffer_barrier(ptr, rt);
         if overflow.is_empty() && inline_len < INLINE_BUF_BARRIERS {
             inline[inline_len] = b;

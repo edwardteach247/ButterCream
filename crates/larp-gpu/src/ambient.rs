@@ -437,26 +437,6 @@ pub(crate) fn specular_on() -> bool {
     specular().is_some()
 }
 
-/// `LARP_AMBIENT_ONCE=1`: the estimate is one bounce of the light the
-/// title's own lighting put there, not of the stand-in's too.
-///
-/// The light the visible surfaces send out (the estimate's source) is that of
-/// the frame before, which the stand-in had raised: its own light comes back
-/// to it, reflected. With a share `level` of what surfaces send out, and
-/// surfaces sending out a share `a` of the light they get (`e` their own),
-/// the light settles at `level * e / (1 - level * a)` instead of
-/// `level * (a * l + e)`: at 0.8 and walls that send out 0.6, 1.9 times
-/// one bounce, more near pale surfaces and lamps (the overexposed rooms).
-/// With this switch the raise notes, at the 25 places of each cell that the
-/// next keep reads, which share of the light there is the title's own; the
-/// keep counts each place's light by that share. Light that is the
-/// surface's own (lamps) is counted down as well where the stand-in raised
-/// it: shortcut, no albedo to tell the two apart.
-fn once() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LARP_AMBIENT_ONCE").is_some_and(|v| v == "1"))
-}
-
 /// `LARP_AMBIENT_FLOOR=<level>` (with `LARP_AMBIENT` a number): the estimate
 /// of the diffuse light is at least that constant, shaded in creases as the
 /// constant stand-in is. The estimate follows the light the visible surfaces
@@ -1566,7 +1546,7 @@ void bound_light(uint3 at : SV_DispatchThreadID) {
 }
 #endif
 
-#if defined(RAISE) || defined(RAISE_OUTLIERS)
+#ifdef RAISE
 RWTexture2D<uint> light : register(u0);
 float3 unpack(uint v) {
     return float3(v & 511, (v >> 9) & 511, (v >> 18) & 511) * exp2(float(v >> 27) - 24.0);
@@ -1701,14 +1681,6 @@ void raise(uint3 at : SV_DispatchThreadID) {
     float bound = fresh > 0.0 ? lerp(1.0, most, saturate(cells[CELLS].a / fresh)) : most;
     float top = max(energy(found) * bound, 1e-6);
     float has = energy(was);
-#ifdef RAISE_OUTLIERS
-    float predicted = max(energy(found), 1e-6);
-    float dim = 1.0 - smoothstep(0.06, 0.18, predicted);
-    float reject = dim * smoothstep(2.0, 5.0, has / predicted);
-    float capScale = min(1.0, top / max(has, 1e-6));
-    float3 retained = (was * capScale) * (1.0 - reject);
-    was = lerp(was, min(was, found / capScale), reject);
-#endif
     // A luminance limit followed by a per-channel floor would still keep old probe chroma
     // when estimate-only (`most == 1.0`, RT off): zero old contribution (`09-darner f678316d`).
     was *= estimate_only != 0u ? 0.0 : min(1.0, top / max(has, 1e-6));
@@ -1722,9 +1694,6 @@ void raise(uint3 at : SV_DispatchThreadID) {
         uint2 k = min(uint2((gc - float2(cell)) * 5.0), uint2(4, 4));
         uint2 q = uint2((float2(cell) + (float2(k) + 0.5) / 5.0) * size / float2(CX, CY));
         if (q.x == uint(p.x) && q.y == uint(p.y)) {
-#ifdef RAISE_OUTLIERS
-            was = retained;
-#endif
             float share = energy(was) / max(energy(now), 1e-6);
             cells[SHARES + (cell.y * CX + cell.x) * 25 + k.y * 5 + k.x] = float4(share, 1.0, 0.0, 0.0);
         }
@@ -1747,7 +1716,6 @@ struct Pass {
     /// Optional stencil-aware `(root, place_stencil, gather_stencil)` passes.
     stencil: Option<(ID3D12RootSignature, ID3D12PipelineState, ID3D12PipelineState)>,
     raise: ID3D12PipelineState,
-    raise_untraced_outliers: Option<ID3D12PipelineState>,
     air: ID3D12PipelineState,
     alpha: ID3D12PipelineState,
     reflect: ID3D12PipelineState,
@@ -1784,13 +1752,6 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
     let place = pipeline("PLACE", s!("place"))?;
     let gather = pipeline("GATHER", s!("gather"))?;
     let raise = pipeline("RAISE", s!("raise"))?;
-    let raise_untraced_outliers = if std::env::var_os("LARP_AMBIENT_PROBE_OUTLIERS").is_some_and(|v| v == "1") {
-        pipeline("RAISE_OUTLIERS", s!("raise"))
-            .inspect_err(|e| tracing::warn!(%e, "could not build the diffuse probe outlier filter"))
-            .ok()
-    } else {
-        None
-    };
     let air = pipeline("AIR", s!("clear_air"))?;
     let alpha = pipeline("ALPHA", s!("bound_alpha"))?;
     let reflect = pipeline("REFLECT", s!("reflect_light"))?;
@@ -1851,7 +1812,6 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
         gather,
         stencil,
         raise,
-        raise_untraced_outliers,
         air,
         alpha,
         reflect,
@@ -2599,7 +2559,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[8] = follow(role).to_bits();
     words[9] = effective_most.to_bits();
     words[10] = if role == Role::Alpha { alpha() } else { air() }.to_bits();
-    words[11] = if once() { 1.0f32 } else { 0.0 }.to_bits();
+    words[11] = 0.0f32.to_bits();
     words[12] = settle().map_or(0.0, |s| s.jump).to_bits();
     words[13] = settle().map_or(0.0, |s| s.fresh).to_bits();
     words[14] = (frame_ms(role) / 1000.0).to_bits();
@@ -2734,8 +2694,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 GATHERED.store(true, Ordering::Relaxed);
                 GATHERED_FRAME.store(crate::queue::presented(), Ordering::Relaxed);
             }
-            let raise = pass.raise_untraced_outliers.as_ref().unwrap_or(&pass.raise);
-            rec.set_pipeline_state(raise);
+            rec.set_pipeline_state(&pass.raise);
             rec.dispatch(views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
             crate::barriers::compute_uav_sync(list);
         }
@@ -3507,7 +3466,6 @@ mod tests {
             ("#define GATHER\n", s!("gather")),
             ("#define GATHER_STENCIL\n", s!("gather_stencil")),
             ("#define RAISE\n", s!("raise")),
-            ("#define RAISE_OUTLIERS\n", s!("raise")),
             ("#define AIR\n", s!("clear_air")),
             ("#define ALPHA\n", s!("bound_alpha")),
             ("#define REFLECT\n", s!("reflect_light")),

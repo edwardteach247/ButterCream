@@ -27,9 +27,7 @@ use std::cell::RefCell;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use windows::Win32::Graphics::Direct3D12::{
-    D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATES, ID3D12Resource,
-};
+use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
 use super::{NONE, host, rt_hash_mix};
 
@@ -2639,21 +2637,11 @@ pub(crate) fn retained_soa_enabled() -> bool {
     }
 }
 
-/// SM 5.1+ compute shader matching [`RetainedSoaScene`] SoA VRAM layout and
-/// [`CullerConstants`] (`b0`), emitting compacted 64-byte
-/// `D3D12_RAYTRACING_INSTANCE_DESC` records and `[emitted, missed, culled, overflow]`.
-#[allow(dead_code)]
-pub(crate) const CULLER_HLSL: &str = include_str!("culler.hlsl");
-
-/// Root-signature shape for [`CULLER_HLSL`] (60 DWORDs total <= 64 DWORD D3D12 cap).
+/// Root-signature constant count for [`CullerConstants`] layout assertions.
 #[allow(dead_code)]
 pub(crate) const CULLER_ROOT_CONSTANTS: u32 = 48;
-#[allow(dead_code)]
-pub(crate) const CULLER_ROOT_SRVS: u32 = 3;
-#[allow(dead_code)]
-pub(crate) const CULLER_ROOT_UAVS: u32 = 3;
 
-/// Bit flags shared verbatim with `culler.hlsl`'s `cbuffer C::cull_flags`.
+/// Bit flags for [`CullParams`] / [`CullerConstants`].
 #[allow(dead_code)]
 pub(crate) const CULL_FLAG_FRUSTUM: u32 = 1 << 0;
 #[allow(dead_code)]
@@ -2670,16 +2658,11 @@ pub(crate) const CULL_FLAG_SKIP_ZERO_MASK: u32 = 1 << 5;
 pub(crate) const CULL_FLAG_PRESERVE_ORDER: u32 = 1 << 6;
 
 // ---------------------------------------------------------------------------
-// V6-E4 Phase 2: Opt-in Upstream SoA Tap (`LARP_RT_UPSTREAM_SOA=0|1`),
-// Real VRAM Dirty-Range GPU Compute Culler (`LARP_RT_GPU_CULL=0|1`), and
+// V6-E4 / V7-E4: Default-ON Retained SoA (`LARP_P78_RETAINED_SOA`) and
 // Sampled Serial-vs-SoA Parity Verification (`LARP_RT_SOA_VERIFY=0|1`).
-//
-// All three default OFF (`0`) for clean Tier 1 A/B + `visual-guard` checks;
-// hot paths pay a single relaxed atomic load when disabled.
+// (`LARP_RT_UPSTREAM_SOA` and `LARP_RT_GPU_CULL` retired in `NS3-4.4`.)
 
 static P78_RETAINED_SOA_MODE: AtomicU8 = AtomicU8::new(0);
-static UPSTREAM_SOA_MODE: AtomicU8 = AtomicU8::new(0);
-static GPU_CULL_MODE: AtomicU8 = AtomicU8::new(0);
 static SOA_VERIFY_MODE: AtomicU8 = AtomicU8::new(0);
 static P78_DELTA_VERIFY_MODE: AtomicU8 = AtomicU8::new(0);
 static UPSTREAM_SNAPSHOT_TAP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -2725,62 +2708,6 @@ pub(crate) fn p78_retained_soa_enabled() -> bool {
         1 => false,
         2 => true,
         _ => init_p78_retained_soa_enabled(),
-    }
-}
-
-/// Parses `LARP_RT_GPU_CULL` (defaults OFF; auto-enables when `LARP_RT_UPSTREAM_SOA=1`
-/// unless `LARP_RT_GPU_CULL=0|off|false|no` explicitly disables it).
-#[inline]
-pub(crate) fn parse_gpu_cull_enabled(gpu_raw: Option<&str>, upstream_raw: Option<&str>) -> bool {
-    if let Some(raw) = gpu_raw {
-        let trimmed = raw.trim().to_ascii_lowercase();
-        if matches!(trimmed.as_str(), "0" | "off" | "false" | "no") {
-            return false;
-        }
-        if matches!(trimmed.as_str(), "1" | "on" | "true" | "yes") {
-            return true;
-        }
-    }
-    parse_opt_in_flag(upstream_raw)
-}
-
-#[cold]
-fn init_upstream_soa_enabled() -> bool {
-    // Keep legacy `LARP_RT_UPSTREAM_SOA` decoupled from default-ON `LARP_P78_RETAINED_SOA`
-    // so default Release `p78_parallel` never pays dead frustum/inbox/cursor overhead.
-    let on = parse_opt_in_flag(std::env::var("LARP_RT_UPSTREAM_SOA").ok().as_deref());
-    UPSTREAM_SOA_MODE.store(if on { 2 } else { 1 }, Ordering::Relaxed);
-    on
-}
-
-/// Whether the opt-in upstream `LARP_RT_UPSTREAM_SOA=1` inbox/GPU-cull tap is enabled.
-#[inline]
-pub(crate) fn upstream_soa_enabled() -> bool {
-    match UPSTREAM_SOA_MODE.load(Ordering::Relaxed) {
-        1 => false,
-        2 => true,
-        _ => init_upstream_soa_enabled(),
-    }
-}
-
-#[cold]
-fn init_gpu_cull_enabled() -> bool {
-    let on = parse_gpu_cull_enabled(
-        std::env::var("LARP_RT_GPU_CULL").ok().as_deref(),
-        std::env::var("LARP_RT_UPSTREAM_SOA").ok().as_deref(),
-    );
-    GPU_CULL_MODE.store(if on { 2 } else { 1 }, Ordering::Relaxed);
-    on
-}
-
-/// Whether dirty-range VRAM SoA upload + `culler.hlsl` GPU dispatch is enabled
-/// (`LARP_RT_GPU_CULL=1` or `LARP_RT_UPSTREAM_SOA=1`).
-#[inline]
-pub(crate) fn gpu_cull_enabled() -> bool {
-    match GPU_CULL_MODE.load(Ordering::Relaxed) {
-        1 => false,
-        2 => true,
-        _ => init_gpu_cull_enabled(),
     }
 }
 
@@ -3178,11 +3105,10 @@ pub(crate) fn verify_soa_bit_exact(
     mismatches
 }
 
-/// C ABI bridge consumed by `apps/larp/src/p78_parallel.rs` (matches `texheap.rs`
-/// convention so `larp-gpu/src/lib.rs` and `crates/larp-hle` stay untouched).
+/// C ABI bridge consumed by `apps/larp/src/p78_parallel.rs` (`LARP_RT_UPSTREAM_SOA` retired in `NS3-4.4`).
 #[unsafe(no_mangle)]
 pub extern "C" fn larp_rt_soa_upstream_enabled() -> u32 {
-    u32::from(upstream_soa_enabled())
+    0
 }
 
 #[unsafe(no_mangle)]
@@ -3306,45 +3232,16 @@ pub extern "C" fn larp_rt_p78_delta_stats(
 
 #[unsafe(no_mangle)]
 pub extern "C" fn larp_rt_soa_submit_mutations(
-    ptr: *const UpstreamEntityMutation,
-    len: usize,
-    frame_epoch: u64,
+    _ptr: *const UpstreamEntityMutation,
+    _len: usize,
+    _frame_epoch: u64,
 ) {
-    if ptr.is_null() || len == 0 || !upstream_soa_enabled() {
-        return;
-    }
-    let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
-    let mut inbox = UPSTREAM_INBOX.lock().unwrap_or_else(|e| e.into_inner());
-    let room = UPSTREAM_INBOX_MAX_MUTATIONS.saturating_sub(inbox.pending.len());
-    let take = len.min(room);
-    if take != 0 {
-        inbox.pending.extend_from_slice(&slice[..take]);
-        inbox.mutations_submitted = inbox.mutations_submitted.saturating_add(take as u64);
-    }
-    if take < len {
-        inbox.mutations_dropped = inbox.mutations_dropped.saturating_add((len - take) as u64);
-    }
-    inbox.batches_submitted = inbox.batches_submitted.saturating_add(1);
-    if frame_epoch >= inbox.last_epoch {
-        inbox.last_epoch = frame_epoch;
-    }
+    // `LARP_RT_UPSTREAM_SOA` retired in `NS3-4.4`; keep C ABI symbol for `apps/larp`.
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn larp_rt_soa_set_frustum(frustum: *const UpstreamFrustumState) {
-    if frustum.is_null() || !upstream_soa_enabled() {
-        return;
-    }
-    let state = unsafe { *frustum };
-    let mut inbox = UPSTREAM_INBOX.lock().unwrap_or_else(|e| e.into_inner());
-    if state.is_valid_finite() {
-        inbox.frustum = state;
-        if state.frame_epoch >= inbox.last_epoch {
-            inbox.last_epoch = state.frame_epoch;
-        }
-    } else if state.valid == 0 {
-        inbox.frustum.valid = 0;
-    }
+pub extern "C" fn larp_rt_soa_set_frustum(_frustum: *const UpstreamFrustumState) {
+    // `LARP_RT_UPSTREAM_SOA` retired in `NS3-4.4`; keep C ABI symbol for `apps/larp`.
 }
 
 #[unsafe(no_mangle)]
@@ -5135,96 +5032,6 @@ pub(crate) unsafe fn pack_dirty_columns(
     cur
 }
 
-/// Persistent VRAM `DEFAULT`-heap SoA arena + 4-uint counters buffer backing
-/// `culler.hlsl` dispatches for one TLAS (`LARP_RT_GPU_CULL=1`).
-pub(super) struct GpuSoaArena {
-    pub(super) arena: ID3D12Resource,
-    pub(super) arena_gpu: u64,
-    pub(super) counters: ID3D12Resource,
-    pub(super) counters_gpu: u64,
-    pub(super) layout: SoaGpuLayout,
-    pub(super) initialized: bool,
-    pub(super) arena_legacy_state: D3D12_RESOURCE_STATES,
-    pub(super) counters_legacy_state: D3D12_RESOURCE_STATES,
-    pub(super) total_uploaded_bytes: u64,
-    pub(super) last_upload_bytes: u64,
-    pub(super) capacity_grow_count: u64,
-}
-
-// SAFETY: D3D12 buffers are free-threaded; mutations happen exclusively on the owner worker thread.
-unsafe impl Send for GpuSoaArena {}
-
-impl Drop for GpuSoaArena {
-    fn drop(&mut self) {
-        // Defer release via host retirement queue so in-flight GPU dispatches finish cleanly.
-        let dummy = self.arena.clone();
-        crate::host::retire(dummy);
-        let dummy_c = self.counters.clone();
-        crate::host::retire(dummy_c);
-    }
-}
-
-impl GpuSoaArena {
-    fn allocate(need_slots: usize, prev_grows: u64) -> Option<Self> {
-        let h = host()?;
-        let cap = need_slots
-            .max(256)
-            .next_power_of_two()
-            .min(MAX_INSTANCES as usize);
-        let layout = SoaGpuLayout::for_capacity(cap)?;
-        let arena = h.uav_buffer(crate::hostmem::Pool::RayTracing, layout.total_bytes.max(256))?;
-        let counters = h.uav_buffer(crate::hostmem::Pool::RayTracing, 256)?;
-        crate::host::name(&arena, || format!("rt::scene_graph SoA VRAM arena ({cap} slots)"));
-        crate::host::name(&counters, || "rt::scene_graph culler counters".into());
-        // SAFETY: live buffers owned by `Self`.
-        let arena_gpu = unsafe { arena.GetGPUVirtualAddress() };
-        let counters_gpu = unsafe { counters.GetGPUVirtualAddress() };
-        Some(Self {
-            arena,
-            arena_gpu,
-            counters,
-            counters_gpu,
-            layout,
-            initialized: false,
-            arena_legacy_state: D3D12_RESOURCE_STATE_COMMON,
-            counters_legacy_state: D3D12_RESOURCE_STATE_COMMON,
-            total_uploaded_bytes: 0,
-            last_upload_bytes: 0,
-            capacity_grow_count: prev_grows,
-        })
-    }
-
-    fn ensure_capacity(&mut self, need_slots: usize) -> bool {
-        if need_slots <= self.layout.capacity as usize {
-            return true;
-        }
-        let next_grows = self.capacity_grow_count.saturating_add(1);
-        let Some(new_arena) = Self::allocate(need_slots, next_grows) else {
-            return false;
-        };
-        // Old `self.arena`/`self.counters` drop into `host::retire` safely.
-        *self = new_arena;
-        true
-    }
-}
-
-/// Returned to `rt::record_jobs` when `LARP_RT_GPU_CULL=1` prepares a dirty-range
-/// VRAM upload and `culler.hlsl` dispatch.
-pub(super) struct GpuCullPrep {
-    pub(super) arena: ID3D12Resource,
-    pub(super) arena_gpu: u64,
-    pub(super) arena_legacy_state: D3D12_RESOURCE_STATES,
-    pub(super) counters: ID3D12Resource,
-    pub(super) counters_gpu: u64,
-    pub(super) counters_legacy_state: D3D12_RESOURCE_STATES,
-    pub(super) constants: CullerConstants,
-    pub(super) dispatch_groups: u32,
-    pub(super) copy_cmds: Vec<ArenaCopyCmd>,
-    pub(super) arena_uploaded: bool,
-    #[cfg(feature = "diagnostics")]
-    pub(super) misses: u32,
-}
-
 /// Per-TLAS adapter bridging `rt.rs` guest instance snapshots onto [`RetainedSoaScene`]
 /// while preserving exact `0..count` slot ordering until guest `phase 78` hooks supply
 /// real world-space AABBs and camera frustum planes.
@@ -5250,7 +5057,6 @@ struct RetainedSoaTlas {
     copy_offsets: Vec<u32>,
     dirty_spans: Vec<DirtySpan>,
     copy_cmds: Vec<ArenaCopyCmd>,
-    gpu_arena: Option<GpuSoaArena>,
     last_dirty_spans: usize,
     last_dirty_slots: usize,
 }
@@ -8122,7 +7928,7 @@ pub(super) fn p78_retained_soa_sync_and_verify(tlas_dest: u64, guest: &[AlignedD
 
 /// Formats live `LARP_P78_RETAINED_SOA` telemetry for `rt::second()`.
 pub(super) fn p78_soa_telemetry() -> Option<String> {
-    if !p78_retained_soa_enabled() && !upstream_soa_enabled() {
+    if !p78_retained_soa_enabled() {
         return None;
     }
     let st = P78_SOA_STATIC_COUNT.load(Ordering::Relaxed).max(0) as u64;
@@ -8203,221 +8009,12 @@ thread_local! {
 }
 
 /// Builds [`CullParams`] for a live DXR ray-tracing TLAS dispatch.
-///
-/// Primary-camera frustum and distance culling (`CULL_FLAG_FRUSTUM`,
-/// `CULL_FLAG_DISTANCE`) are **always** stripped: sun shadow rays, GI bounce
-/// rays, and mirror/water reflection rays intersect off-frustum and behind-camera
-/// geometry, and raw `D3D12_RAYTRACING_INSTANCE_DESC` snapshots lack mesh AABBs.
-/// `culler.hlsl` still performs bit-exact dirty-range VRAM SoA upload and GPU
-/// descriptor packing using preserve-order / copy-offset / BLAS-resolve flags.
+#[cfg(test)]
 #[inline]
 fn tlas_safe_cull_params(max_out: u32, extra_flags: u32) -> CullParams {
     let mut params = CullParams::cull_none(max_out);
     params.flags = extra_flags & !(CULL_FLAG_FRUSTUM | CULL_FLAG_DISTANCE);
     params
-}
-
-/// Updates `mgr`'s persistent VRAM SoA arena (uploading ONLY dirty spans!) and
-/// prepares the exact `CullerConstants` + `CopyBufferRegion` upload commands for
-/// `rt::record_jobs` to dispatch `culler.hlsl`.
-///
-/// The caller provides `write_scratch: FnOnce(u64) -> Option<*mut u8>` so this
-/// function packs dirty SoA columns directly into `HostList::scratch_view` upload
-/// memory with zero extra heap copies.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn prepare_gpu_cull(
-    tlas_dest: u64,
-    guest: &[AlignedDesc],
-    live_gen: u64,
-    table: &[u64],
-    offsets: &[u32],
-    write_array: bool,
-    table_mask: u32,
-    resolve_blas_in_shader: bool,
-    write_scratch: impl FnOnce(u64) -> Option<*mut u8>,
-) -> Option<GpuCullPrep> {
-    let count = guest.len();
-    if count == 0 {
-        return None;
-    }
-    WORKER_RETAINED_SOA.with_borrow_mut(|mgr| {
-        mgr.frame = mgr.frame.wrapping_add(1).max(1);
-        let frame = mgr.frame;
-
-        // Drain any upstream mutations & latest camera frustum submitted by `p78_parallel`.
-        if upstream_soa_enabled() {
-            let frustum = drain_upstream_inbox(&mut mgr.upstream_pending);
-            if frustum.valid != 0 || mgr.upstream_frustum.valid != 0 {
-                mgr.upstream_frustum = frustum;
-            }
-            if !mgr.upstream_pending.is_empty() {
-                let mut pending = std::mem::take(&mut mgr.upstream_pending);
-                mgr.partitioned_for_mut(tlas_dest, frame).apply_batch(&pending);
-                pending.clear();
-                mgr.upstream_pending = pending;
-            }
-        }
-
-        mgr.blas.sync(live_gen, table, offsets);
-        let blas = &mgr.blas as *const BlasIndex;
-        let tlas = mgr.get_or_create_tlas(tlas_dest, frame);
-        // SAFETY: `mgr.blas` and `mgr.tlases` are disjoint fields of `RetainedSoaSceneManager`.
-        let _ = tlas.sync_deltas(
-            guest,
-            unsafe { &*blas },
-            live_gen,
-            table.as_ptr() as usize,
-            table.len(),
-            offsets.len(),
-            write_array,
-            frame,
-        );
-
-        let slot_len = tlas.soa.slot_len();
-        if let Some(arena) = tlas.gpu_arena.as_mut() {
-            if !arena.ensure_capacity(slot_len) {
-                return None;
-            }
-        } else {
-            tlas.gpu_arena = GpuSoaArena::allocate(slot_len, 0);
-        }
-        let arena = tlas.gpu_arena.as_mut()?;
-
-        let need_full = !arena.initialized;
-        if need_full {
-            // Clear any queued dirty bits and upload full `0..slot_len` once.
-            tlas.soa.drain_dirty_spans(4, &mut tlas.dirty_spans);
-            tlas.dirty_spans.clear();
-            tlas.dirty_spans.push(DirtySpan {
-                start: 0,
-                end: slot_len as u32,
-            });
-        } else {
-            tlas.soa.drain_dirty_spans(4, &mut tlas.dirty_spans);
-        }
-
-        tlas.last_dirty_spans = tlas.dirty_spans.len();
-        tlas.last_dirty_slots = tlas
-            .dirty_spans
-            .iter()
-            .map(|s| (s.end - s.start) as usize)
-            .sum();
-
-        let pack_bytes = compute_dirty_pack_bytes(slot_len, &tlas.dirty_spans);
-        let scratch_ptr = write_scratch(pack_bytes)?;
-        // SAFETY: `write_scratch(pack_bytes)` returned a writable pointer covering `pack_bytes`.
-        let used_bytes = unsafe {
-            pack_dirty_columns(
-                &tlas.soa,
-                &arena.layout,
-                &tlas.dirty_spans,
-                scratch_ptr,
-                &mut tlas.copy_cmds,
-            )
-        };
-        let arena_uploaded = !tlas.copy_cmds.is_empty();
-        if arena_uploaded {
-            arena.initialized = true;
-            arena.last_upload_bytes = used_bytes;
-            arena.total_uploaded_bytes = arena.total_uploaded_bytes.saturating_add(used_bytes);
-        }
-
-        // Fixed-`NumDescs = job.count` TLAS builds always preserve slot order so
-        // culled/inactive/non-finite entries emit zero-mask inactive descriptors in place.
-        let mut flags = CULL_FLAG_PRESERVE_ORDER;
-        if write_array {
-            flags |= CULL_FLAG_WRITE_COPY_OFFSETS;
-        }
-        if resolve_blas_in_shader {
-            flags |= CULL_FLAG_RESOLVE_BLAS;
-        }
-        // `mgr.upstream_frustum` is retained for telemetry and future rasterizer
-        // visibility culling, never applied to the live DXR TLAS.
-        let params = tlas_safe_cull_params(count as u32, flags);
-
-        // Optional sampled parity check comparing real resolved descriptor set hashes.
-        if soa_verify_enabled() && (frame == 1 || frame % 30 == 0) {
-            let mut soa_descs = Vec::with_capacity(slot_len);
-            for i in 0..slot_len {
-                let blas_va = tlas.soa.blas_gpu_va[i];
-                let id_mask = tlas.soa.instance_id_mask[i];
-                if (id_mask >> 24) == 0 || blas_va == 0 {
-                    continue;
-                }
-                soa_descs.push(
-                    RtInstanceDesc::from_rows(
-                        tlas.soa.row0[i],
-                        tlas.soa.row1[i],
-                        tlas.soa.row2[i],
-                        id_mask,
-                        tlas.soa.flags_sbt[i],
-                        blas_va,
-                    )
-                    .to_aligned_desc(),
-                );
-            }
-            let (soa_active, soa_hash) = instance_set_hash(&soa_descs);
-            let mut serial_resolved = Vec::with_capacity(guest.len());
-            // SAFETY: `blas` points to `mgr.blas`, disjoint from `mgr.tlases`.
-            let blas_ref = unsafe { &*blas };
-            for g in guest {
-                let mut d = *g;
-                d.0[13] &= 0x0FFF_FFFF;
-                if !transform_is_finite_aligned_fast(&d, has_avx2()) {
-                    continue;
-                }
-                let guest_blas = u64_from_pair(d.0[14], d.0[15]);
-                let (host_va, _, missed) = resolve_guest_blas(blas_ref, guest_blas);
-                if missed != 0 || host_va == 0 || (d.0[12] >> 24) == 0 {
-                    continue;
-                }
-                d.0[14] = host_va as u32;
-                d.0[15] = (host_va >> 32) as u32;
-                serial_resolved.push(d);
-            }
-            let (serial_active, serial_hash) = instance_set_hash(&serial_resolved);
-            let _ = verify_soa_vs_serial(
-                frame,
-                soa_active,
-                soa_hash,
-                serial_active,
-                serial_hash,
-            );
-        }
-
-        let constants = CullerConstants::new(slot_len as u32, table_mask, &arena.layout, &params);
-        let _ = (pack_bytes, resolve_blas_in_shader);
-        Some(GpuCullPrep {
-            arena: arena.arena.clone(),
-            arena_gpu: arena.arena_gpu,
-            arena_legacy_state: arena.arena_legacy_state,
-            counters: arena.counters.clone(),
-            counters_gpu: arena.counters_gpu,
-            counters_legacy_state: arena.counters_legacy_state,
-            constants,
-            dispatch_groups: (slot_len as u32).div_ceil(64).max(1),
-            copy_cmds: tlas.copy_cmds.clone(),
-            arena_uploaded,
-            #[cfg(feature = "diagnostics")]
-            misses: tlas.cached_misses,
-        })
-    })
-}
-
-/// Persists updated legacy D3D12 resource states after recording `culler.hlsl` on `tlas_dest`.
-pub(super) fn note_gpu_cull_states(
-    tlas_dest: u64,
-    arena_state: D3D12_RESOURCE_STATES,
-    counters_state: D3D12_RESOURCE_STATES,
-) {
-    WORKER_RETAINED_SOA.with_borrow_mut(|mgr| {
-        if let Some((_, tlas)) = mgr.tlases.iter_mut().find(|(d, _)| *d == tlas_dest)
-            && let Some(arena) = tlas.gpu_arena.as_mut()
-        {
-            arena.arena_legacy_state = arena_state;
-            arena.counters_legacy_state = counters_state;
-        }
-    });
 }
 
 /// Opt-in `V6-E4` path (`LARP_RT_RETAINED_SOA=1`) called by `rt::record_jobs`:
@@ -9290,8 +8887,6 @@ mod tests {
         assert_eq!(read_u32(layout.off_flags_sbt, 0), 0x0500_0003);
         assert_eq!(read_u32(layout.off_copy_off, 1), 123);
         assert_eq!(read_u32(layout.off_alive, 0), 0b11);
-        assert!(CULLER_HLSL.contains("cbuffer C : register(b0)"));
-        assert!(CULLER_HLSL.contains("[numthreads(64, 1, 1)]"));
     }
 
     #[test]
@@ -9770,26 +9365,12 @@ mod tests {
     }
 
     #[test]
-    fn culler_hlsl_compiles_cs_5_1() {
-        let compiled = crate::host::compile(
-            CULLER_HLSL,
-            windows::core::s!("main"),
-            windows::core::s!("cs_5_1"),
-        );
-        assert!(compiled.is_ok(), "culler.hlsl failed cs_5_1 compile: {compiled:?}");
-    }
-
-    #[test]
-    fn v6e4_phase2_flags_default_off_and_gpu_cull_follows_upstream() {
+    fn v6e4_phase2_opt_in_flag_parsing() {
         assert!(!parse_opt_in_flag(None));
         assert!(!parse_opt_in_flag(Some("0")));
         assert!(!parse_opt_in_flag(Some("off")));
         assert!(parse_opt_in_flag(Some("1")));
         assert!(parse_opt_in_flag(Some("true")));
-        assert!(!parse_gpu_cull_enabled(None, None));
-        assert!(parse_gpu_cull_enabled(Some("1"), None));
-        assert!(parse_gpu_cull_enabled(None, Some("1")));
-        assert!(!parse_gpu_cull_enabled(Some("0"), Some("1")));
     }
 
     #[test]
@@ -9967,10 +9548,6 @@ mod tests {
         assert!(verify_soa_vs_serial(1, 5, 0x1234, 5, 0x1234));
         assert!(!verify_soa_vs_serial(2, 5, 0x1234, 4, 0x1234));
         assert!(!verify_soa_vs_serial(3, 5, 0x1234, 5, 0x9999));
-
-        // Ensure culler.hlsl contains preserve-order flag handling for fixed-NumDescs TLAS.
-        assert!(CULLER_HLSL.contains("preserve_order"));
-        assert!(CULLER_HLSL.contains("cull_flags & 64u"));
     }
 
     #[test]

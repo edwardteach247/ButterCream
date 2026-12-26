@@ -45,30 +45,12 @@ static CLOCK: Mutex<Option<Clock>> = Mutex::new(None);
 static FRAME: AtomicU64 = AtomicU64::new(0);
 static TITLE_US: AtomicU32 = AtomicU32::new(16_667);
 static CAP_FPS: AtomicU32 = AtomicU32::new(0);
-static LAST_BEGIN: Mutex<Option<Instant>> = Mutex::new(None);
-
-/// Opt-in (`LARP_EVEN_PACING=1`): don't shorten a frame-start interval to
-/// catch up after a late frame.
-fn even_pacing() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LARP_EVEN_PACING").is_some_and(|v| v == "1"))
-}
-
-/// Opt-out (`LARP_FRAME_WAIT_SLEEP=1`): force `frame::wait()` to keep its legacy
-/// `precise_sleep()` even when Reflex Sleep or `framecap` is pacing frame starts.
-fn frame_wait_sleep_forced() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LARP_FRAME_WAIT_SLEEP").is_some_and(|v| v == "1"))
-}
 
 /// True when an upstream start-of-frame pacer (Reflex `NvAPI_D3D_Sleep` or
 /// `framecap::pace()`) already owns frame timing so `frame::wait()` should not
 /// introduce dual-clock phase beating on the submit thread (V3-3.7).
 #[inline]
 fn external_pacer_active() -> bool {
-    if frame_wait_sleep_forced() || even_pacing() {
-        return false;
-    }
     let auth = cadence_engine::refresh_authority();
     if matches!(
         auth,
@@ -273,9 +255,6 @@ pub fn set_cap_fps(fps: u32) {
         was_external: false,
         mip_sample: None,
     });
-    if even_pacing() {
-        *LAST_BEGIN.lock().unwrap_or_else(|e| e.into_inner()) = None;
-    }
 }
 
 fn clock() -> std::sync::MutexGuard<'static, Option<Clock>> {
@@ -313,9 +292,6 @@ pub(crate) extern "system" fn set_interval(
         was_external: false,
         mip_sample: None,
     });
-    if even_pacing() {
-        *LAST_BEGIN.lock().unwrap_or_else(|e| e.into_inner()) = None;
-    }
     S_OK
 }
 
@@ -382,7 +358,7 @@ fn take_clock_snapshot(
 }
 
 fn snapshot_clock(kind: u32, external_pacer: bool) -> (Instant, Duration, Duration, u64, u64) {
-    let (rebased, start, elapsed, interval, first, previous) = {
+    let (_rebased, start, elapsed, interval, first, previous) = {
         let mut clock = clock();
         let now = Instant::now();
         let c = clock.get_or_insert(Clock {
@@ -400,9 +376,6 @@ fn snapshot_clock(kind: u32, external_pacer: bool) -> (Instant, Duration, Durati
             external_pacer,
         )
     };
-    if rebased && even_pacing() {
-        *LAST_BEGIN.lock().unwrap_or_else(|e| e.into_inner()) = None;
-    }
     (start, elapsed, interval, first, previous)
 }
 
@@ -485,14 +458,9 @@ pub(crate) extern "system" fn wait(
     // Re-check `external_pacer` before snapshotting so a transition from an
     // external pacer back to `frame::wait()` rebases `CLOCK` atomically.
     let auth = cadence_engine::refresh_authority();
-    let two_stage_flip = kind == FLIP
-        && !even_pacing()
-        && !frame_wait_sleep_forced()
-        && cadence_engine::allows_two_stage_gate(auth);
-    let probe_external = !even_pacing() && !two_stage_flip && external_pacer_active();
-    let (start, elapsed, interval, first, previous) = snapshot_clock(kind, probe_external);
-    let even = origin && limit >= interval && even_pacing();
-    let external_pacer = !even && !two_stage_flip && probe_external;
+    let two_stage_flip = kind == FLIP && cadence_engine::allows_two_stage_gate(auth);
+    let external_pacer = !two_stage_flip && external_pacer_active();
+    let (start, elapsed, interval, first, previous) = snapshot_clock(kind, external_pacer);
     let Plan {
         tick,
         poll,
@@ -514,43 +482,8 @@ pub(crate) extern "system" fn wait(
     } else {
         crate::framewaits::Call::EventWait
     });
-    let even_target = if even {
-        let tgt = LAST_BEGIN
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .map_or_else(Instant::now, |begun| begun + interval);
-        Some(tgt)
-    } else {
-        None
-    };
     let sleep_t0 = crate::hitch::enabled().then(Instant::now);
-    let (blocked, _late) = if let Some(tgt) = even_target {
-        let now = Instant::now();
-        let rem = tgt.saturating_duration_since(now);
-        if rem > limit {
-            hr = TIMEOUT;
-            if let Some(deadline) = now.checked_add(limit) {
-                precise_sleep_until(deadline)
-            } else {
-                (Duration::ZERO, Duration::ZERO)
-            }
-        } else {
-            hr = S_OK;
-            let res = if rem.is_zero() {
-                (Duration::ZERO, Duration::ZERO)
-            } else {
-                precise_sleep_until(tgt)
-            };
-            let after = Instant::now();
-            let chosen = if after.saturating_duration_since(tgt) < Duration::from_millis(2) {
-                tgt
-            } else {
-                after
-            };
-            *LAST_BEGIN.lock().unwrap_or_else(|e| e.into_inner()) = Some(chosen);
-            res
-        }
-    } else if two_stage_flip && !poll && hr == S_OK && !planned.is_zero() {
+    let (blocked, _late) = if two_stage_flip && !poll && hr == S_OK && !planned.is_zero() {
         if let Some(release_at) =
             cadence_engine::split_flip_deadline(Instant::now(), interval, start, target, planned)
         {

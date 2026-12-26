@@ -2,10 +2,10 @@
 //!
 //! Controlled by `LARP_GPU_DETILE`:
 //! - `0` / `off` / `false` / `no`: CPU 4x WC-burst detile (1-release burn-in kill-switch).
-//! - unset / `auto`: auto-ON GPU compute detile for `>= 16 KiB` mips on modern
-//!   `!legacy_compat && dedicated_vram >= 6 GiB` DX12 Tier-2+ GPUs (falling back to
-//!   CPU detile on legacy/`!mesh` or `<= 4.5 GiB` Maxwell GPUs), overridable in bytes
-//!   via `LARP_AUTO_DETILE_BYTES` (e.g. `65536`–`262144`, `0` = all sizes).
+//! - unset / `auto` (default): auto-ON GPU compute detile for `>= 64 KiB` mips on modern
+//!   DX12 GPUs (`mesh_shaders && !legacy_compat && dedicated_vram > 4.5 GiB`, falling back
+//!   to CPU detile on `!mesh`/legacy or `ultra_low_vram <= 4.5 GiB` GPUs and whenever
+//!   DXGI headroom drops below `768 MiB`), overridable in bytes via `LARP_AUTO_DETILE_BYTES`.
 //! - `1` / `on` / `true`: GPU compute detile for eligible textures `>= 64 KiB`.
 //! - `<N>` (positive integer in KiB, e.g. `256`): GPU compute detile for `>= N KiB`.
 
@@ -90,22 +90,18 @@ pub(crate) struct Batch {
 // SAFETY: D3D12 resources are free-threaded.
 unsafe impl Send for Batch {}
 
-/// Minimum dedicated VRAM (6 GiB) to auto-enable GPU compute detile on modern
-/// `!legacy_compat` DX12 Tier-2+ GPUs (keeps `<= 4.5 GiB` Maxwell GPUs on CPU).
-/// Minimum dedicated VRAM (`11 GiB`) for auto-ON GPU detile (`NS3-2.5`).
-/// Fleet 2x2 A-B-A-B on 8 GB Blackwell (`5060-lead`, 99.98% IndFlip) proved
-/// Bucket 3: wins `>=100ms -60%` & `Worst 208.7->115.5 ms`, but costs `+144 MiB`
-/// peak VRAM (`+128 MB` geom) and `+35.5 >=50ms` on 8 GB cards. Uses `11 GiB`
-/// (`11,264 MiB`) rather than `12 << 30` so 12 GB GPUs whose Windows DXGI
-/// `DedicatedVideoMemory` reports `~11.8 GiB` (e.g. RTX 3080 Ti, RX 6700 XT)
-/// qualify while 8–10 GB cards stay OFF unless opted in via `LARP_GPU_DETILE=1`.
-const AUTO_VRAM_THRESHOLD: u64 = 11 << 30;
+/// Maximum dedicated VRAM considered `ultra_low_vram` (`4.5 GiB` = `4,608 MiB`):
+/// modern DX12 GPUs (`mesh_shaders && !legacy_compat && adapter_vram > 4.5 GiB`)
+/// run GPU compute detiling by default (`NS3-4.4`, 4/4 fleet-sealed on `pc-5060ti`,
+/// protected by the `768 MiB` `MIN_VRAM_HEADROOM_BYTES` runtime gate); `!mesh`/legacy
+/// and `<= 4.5 GiB` `ultra_low_vram` GPUs auto-stay on CPU detiling.
+const AUTO_VRAM_THRESHOLD: u64 = crate::texheap::ULTRA_LOW_VRAM_MAX;
 /// High-VRAM threshold (20 GiB) enabling the larger `128 MiB` scratch pool budget
 /// and `8 MiB` scratch floor slab without squeezing 6–19 GiB GPUs.
 const HIGH_VRAM_POOL_THRESHOLD: u64 = 20 << 30;
-/// Default auto-offload floor (`64 KiB`) when `LARP_GPU_DETILE=auto` is explicitly
-/// requested on `>= 11 GiB` `!legacy_compat` GPUs (keeps `< 64 KiB` mips on CPU +
-/// `COPY_STREAM` DMA so tiny textures don't starve hardware copy queues).
+/// Default auto-offload floor (`64 KiB`) when `LARP_GPU_DETILE` is unset/`auto`
+/// on modern DX12 GPUs (keeps `< 64 KiB` mips on CPU + `COPY_STREAM` DMA so tiny
+/// textures don't starve hardware copy queues).
 const AUTO_DETILE_BYTES: u64 = 64 * 1024;
 /// Upper clamp for `LARP_AUTO_DETILE_BYTES` (above `MAX_OP_BYTES` disables GPU detile cleanly).
 const AUTO_DETILE_MAX_BYTES: u64 = MAX_OP_BYTES + 1;
@@ -127,12 +123,16 @@ fn parse_auto_detile_bytes(val: Option<&str>) -> u64 {
     }
 }
 
-/// Auto-mode policy for explicit `LARP_GPU_DETILE=auto`: enables VRAM-gated GPU
-/// compute detiling on `!legacy_compat && adapter_vram >= 11 GiB` GPUs. Unset
-/// `LARP_GPU_DETILE` stays default-OFF (`None`) until cross-GPU verification
-/// confirms zero water corruption and zero TDR before flipping default-ON.
-fn auto_threshold_for(adapter_vram: u64, legacy_compat: bool, auto_override: Option<&str>) -> Option<u64> {
-    if legacy_compat || adapter_vram < AUTO_VRAM_THRESHOLD {
+/// Auto-mode policy for default unset / `LARP_GPU_DETILE=auto`: enables
+/// VRAM-headroom-gated GPU compute detiling on modern DX12 GPUs
+/// (`mesh_shaders && !legacy_compat && adapter_vram > 4.5 GiB`).
+fn auto_threshold_for(
+    adapter_vram: u64,
+    legacy_compat: bool,
+    mesh_shaders: bool,
+    auto_override: Option<&str>,
+) -> Option<u64> {
+    if legacy_compat || !mesh_shaders || adapter_vram <= AUTO_VRAM_THRESHOLD {
         return None;
     }
     let bytes = parse_auto_detile_bytes(auto_override);
@@ -144,10 +144,11 @@ fn parse_threshold_for(
     auto_override: Option<&str>,
     adapter_vram: u64,
     legacy_compat: bool,
+    mesh_shaders: bool,
 ) -> Option<u64> {
     match val.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
-        None | Some("" | "0" | "off" | "false" | "no") => None,
-        Some("auto") => auto_threshold_for(adapter_vram, legacy_compat, auto_override),
+        None | Some("" | "auto") => auto_threshold_for(adapter_vram, legacy_compat, mesh_shaders, auto_override),
+        Some("0" | "off" | "false" | "no") => None,
         Some("1" | "on" | "true" | "yes") => Some(64 * 1024),
         Some(s) => match s.parse::<u64>() {
             Ok(0) => None,
@@ -172,25 +173,28 @@ pub(crate) fn threshold_bytes() -> Option<u64> {
     // Do not latch (or create the device via `host()`) before the Host
     // exists: the `auto` tier would pin to the 0-VRAM fallback.
     let Some(host) = crate::host::host_if_initialized() else {
-        return parse_threshold_for(env.as_deref(), auto_env.as_deref(), 0, crate::legacy::is_active());
+        return parse_threshold_for(env.as_deref(), auto_env.as_deref(), 0, crate::legacy::is_active(), false);
     };
     let vram = host.adapter_memory();
     let legacy = crate::legacy::is_active();
+    let mesh = host.mesh_shaders();
     *THRESHOLD.get_or_init(|| {
-        let t = parse_threshold_for(env.as_deref(), auto_env.as_deref(), vram, legacy);
+        let t = parse_threshold_for(env.as_deref(), auto_env.as_deref(), vram, legacy, mesh);
         match t {
             Some(bytes) => tracing::info!(
                 threshold_bytes = bytes,
                 threshold_kib = bytes / 1024,
                 vram_gib = vram >> 30,
                 legacy_compat = legacy,
+                mesh_shaders = mesh,
                 "gpu_detile: LARP_GPU_DETILE active (compute detiling for >= {} KiB streamed mips; LARP_GPU_DETILE=0 kill-switch)",
                 bytes / 1024
             ),
             None => tracing::info!(
                 vram_gib = vram >> 30,
                 legacy_compat = legacy,
-                "gpu_detile: CPU detiling fallback (disabled, legacy, or <6 GiB VRAM)"
+                mesh_shaders = mesh,
+                "gpu_detile: CPU detiling fallback (disabled, !mesh/legacy, or <= 4.5 GiB ultra_low_vram)"
             ),
         }
         t
@@ -1881,33 +1885,36 @@ mod tests {
 
     #[test]
     fn threshold_parsing_handles_all_modes() {
-        const GIB_4_5: u64 = (9 << 30) / 2;
-        // Unset / empty stays default-OFF across all VRAM tiers until coordinator flips default-ON.
-        assert_eq!(parse_threshold_for(None, None, 4 << 30, false), None);
-        assert_eq!(parse_threshold_for(None, None, 12 << 30, false), None);
-        assert_eq!(parse_threshold_for(None, None, 24 << 30, false), None);
-        assert_eq!(parse_threshold_for(Some(""), None, 24 << 30, false), None);
-        // Explicit `auto` activates VRAM-gated auto tier (>= 11 GiB && !legacy_compat).
-        assert_eq!(parse_threshold_for(Some("auto"), None, GIB_4_5, false), None);
-        assert_eq!(parse_threshold_for(Some("auto"), None, 8 << 30, false), None);
-        assert_eq!(parse_threshold_for(Some("auto"), None, (11 << 30) - 1, false), None);
-        assert_eq!(parse_threshold_for(Some("auto"), None, 12 << 30, true), None);
-        assert_eq!(parse_threshold_for(Some("auto"), Some("65536"), 24 << 30, true), None);
-        assert_eq!(parse_threshold_for(Some("auto"), None, 11 << 30, false), Some(64 * 1024));
-        assert_eq!(parse_threshold_for(Some("auto"), None, 12 << 30, false), Some(64 * 1024));
-        assert_eq!(parse_threshold_for(Some("auto"), Some("16384"), 12 << 30, false), Some(16 * 1024));
-        assert_eq!(parse_threshold_for(Some("auto"), Some("999999999999"), 24 << 30, false), None);
+        const GIB_4_5: u64 = crate::texheap::ULTRA_LOW_VRAM_MAX;
+        // Default unset / empty / `auto` enables on modern DX12 GPUs (`mesh && !legacy && > 4.5 GiB`).
+        assert_eq!(parse_threshold_for(None, None, 4 << 30, false, true), None);
+        assert_eq!(parse_threshold_for(None, None, GIB_4_5, false, true), None);
+        assert_eq!(parse_threshold_for(None, None, 8 << 30, false, false), None);
+        assert_eq!(parse_threshold_for(None, None, 12 << 30, true, true), None);
+        assert_eq!(parse_threshold_for(None, None, 6 << 30, false, true), Some(64 * 1024));
+        assert_eq!(parse_threshold_for(None, None, 8 << 30, false, true), Some(64 * 1024));
+        assert_eq!(parse_threshold_for(None, None, 12 << 30, false, true), Some(64 * 1024));
+        assert_eq!(parse_threshold_for(None, None, 24 << 30, false, true), Some(64 * 1024));
+        assert_eq!(parse_threshold_for(Some(""), None, 24 << 30, false, true), Some(64 * 1024));
+        // Explicit `auto` obeys the same `!mesh`/legacy and `<= 4.5 GiB` guards + `LARP_AUTO_DETILE_BYTES`.
+        assert_eq!(parse_threshold_for(Some("auto"), None, GIB_4_5, false, true), None);
+        assert_eq!(parse_threshold_for(Some("auto"), None, 8 << 30, false, false), None);
+        assert_eq!(parse_threshold_for(Some("auto"), Some("65536"), 24 << 30, true, true), None);
+        assert_eq!(parse_threshold_for(Some("auto"), None, 8 << 30, false, true), Some(64 * 1024));
+        assert_eq!(parse_threshold_for(Some("auto"), None, 12 << 30, false, true), Some(64 * 1024));
+        assert_eq!(parse_threshold_for(Some("auto"), Some("16384"), 12 << 30, false, true), Some(16 * 1024));
+        assert_eq!(parse_threshold_for(Some("auto"), Some("999999999999"), 24 << 30, false, true), None);
         assert_eq!(parse_auto_detile_bytes(Some("65536")), 64 * 1024);
         assert_eq!(parse_auto_detile_bytes(Some(" 262144 ")), 256 * 1024);
         assert_eq!(parse_auto_detile_bytes(Some("0")), 0);
         assert_eq!(parse_auto_detile_bytes(Some("bogus")), AUTO_DETILE_BYTES);
         assert_eq!(parse_auto_detile_bytes(Some("999999999999")), AUTO_DETILE_MAX_BYTES);
-        // Kill-switch (`=0` / `off`) disables cleanly.
-        assert_eq!(parse_threshold_for(Some("0"), Some("65536"), 32 << 30, false), None);
-        assert_eq!(parse_threshold_for(Some("off"), Some("65536"), 32 << 30, false), None);
-        // Explicit `=1` or KiB override opts in cleanly for testing/verification.
-        assert_eq!(parse_threshold_for(Some("1"), None, 4 << 30, true), Some(64 * 1024));
-        assert_eq!(parse_threshold_for(Some("512"), None, 4 << 30, false), Some(512 * 1024));
+        // 1-release burn-in kill-switch (`=0` / `off`) disables cleanly.
+        assert_eq!(parse_threshold_for(Some("0"), Some("65536"), 32 << 30, false, true), None);
+        assert_eq!(parse_threshold_for(Some("off"), Some("65536"), 32 << 30, false, true), None);
+        // Explicit `=1` or KiB override forces GPU detiling for testing/verification.
+        assert_eq!(parse_threshold_for(Some("1"), None, 4 << 30, true, false), Some(64 * 1024));
+        assert_eq!(parse_threshold_for(Some("512"), None, 4 << 30, false, false), Some(512 * 1024));
     }
 
     #[test]
