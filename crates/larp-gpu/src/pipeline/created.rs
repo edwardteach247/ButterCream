@@ -1182,6 +1182,10 @@ pub(crate) fn shaders_file_path() -> Option<std::sync::Arc<Path>> {
     super::blobs::dir().map(|dir| std::sync::Arc::from(dir.join(SHADERS_FILE).into_boxed_path()))
 }
 
+pub(crate) fn pipelines_file_path() -> Option<std::sync::Arc<Path>> {
+    super::blobs::dir().map(|dir| std::sync::Arc::from(dir.join(FILE).into_boxed_path()))
+}
+
 /// First 8 bytes of a BLAKE3 digest as big-endian `u64`, matching the 16
 /// lowercase hex digits of `Shader::hash` without heap allocation.
 #[inline]
@@ -1879,7 +1883,7 @@ fn valid_listed(body: &[u8]) -> bool {
 }
 
 /// Zero-alloc decoder for one record body (borrows subobject stream bytes).
-fn prepare_listed_body(body: &[u8]) -> Option<PreparedListed<'_>> {
+pub(crate) fn prepare_listed_body(body: &[u8]) -> Option<PreparedListed<'_>> {
     let mut at = Reader(body);
     let count = usize::from(at.u8()?);
     if count > 8 {

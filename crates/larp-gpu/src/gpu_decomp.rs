@@ -3102,11 +3102,12 @@ impl SharedComputeQueue {
     }
 }
 
+static SHARED_COMPUTE: OnceLock<Option<Arc<SharedComputeQueue>>> = OnceLock::new();
+
 /// Lazily initializes and returns the process-wide dedicated `COMPUTE` queue + fence.
 /// Does NOT allocate `GpuDecompRuntime` staging buffers or load `bcpack` DXIL when
 /// `LARP_GPU_DECOMP=0`.
 pub(crate) fn shared_compute_queue(device: &ID3D12Device) -> Option<Arc<SharedComputeQueue>> {
-    static SHARED_COMPUTE: OnceLock<Option<Arc<SharedComputeQueue>>> = OnceLock::new();
     SHARED_COMPUTE
         .get_or_init(|| match SharedComputeQueue::new(device) {
             Ok(q) => {
@@ -3119,6 +3120,16 @@ pub(crate) fn shared_compute_queue(device: &ID3D12Device) -> Option<Arc<SharedCo
             }
         })
         .clone()
+}
+
+/// Returns the latest completed fence value on [`SharedComputeQueue`], or `0` if
+/// the shared compute queue has not been initialized yet (zero side effects).
+pub(crate) fn shared_compute_completed_value() -> u64 {
+    let Some(Some(shared)) = SHARED_COMPUTE.get() else {
+        return 0;
+    };
+    // SAFETY: `shared.fence` is a live `ID3D12Fence`.
+    unsafe { shared.fence.GetCompletedValue() }
 }
 
 /// Executes a closed `D3D12_COMMAND_LIST_TYPE_COMPUTE` command list on the shared
