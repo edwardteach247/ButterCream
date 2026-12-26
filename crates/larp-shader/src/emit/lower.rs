@@ -2088,24 +2088,12 @@ pub fn root_views() -> bool {
     *ON.get_or_init(|| parse_switch_default_on("LARP_ROOT_VIEWS"))
 }
 
-/// `LARP_DIRECT_ALONE=1` (off by default): let `LARP_DIRECT_CBV` / `LARP_DIRECT_BUFFERS`
-/// act independently without `LARP_ROOT_VIEWS=1` (`Mangrove` `ROOT-VIEWS-FIX-1`).
-pub fn direct_alone() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| parse_switch_on("LARP_DIRECT_ALONE"))
-}
-
-/// `LARP_DIRECT_BUFFERS_SRV=1` (off by default): keep direct buffer views as root SRVs
-/// (`t<SLOT_DIRECT_BASE + k>`) even when `LARP_DIRECT_CBV=1` promotes constant views to CBVs.
-pub fn direct_buffers_srv() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| parse_switch_on("LARP_DIRECT_BUFFERS_SRV"))
-}
-
-/// `LARP_DIRECT_BUFFERS=1` (off by default): also promote fixed-offset static table buffer views.
-pub fn direct_buffers() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| parse_switch_on("LARP_DIRECT_BUFFERS"))
+// Tombstone (NS3-4.4 Bucket 4): retired dead default-OFF `LARP_DIRECT_ALONE`,
+// `LARP_DIRECT_BUFFERS`, and `LARP_DIRECT_BUFFERS_SRV`. `direct_buffers_srv()` remains a
+// const-false stub until `larp-gpu/src/pipeline/host.rs` drops its call site.
+#[inline]
+pub const fn direct_buffers_srv() -> bool {
+    false
 }
 
 /// `LARP_DIRECT_CBV` (default ON on NVIDIA in Wave C, `=0` disables): read direct constant
@@ -2119,9 +2107,7 @@ pub fn direct_cbv() -> bool {
 
 /// Whether direct root-view promotion is active for any table view kind.
 pub fn direct_views() -> bool {
-    root_views()
-        || (direct_alone() && (direct_cbv() || direct_buffers()))
-        || super::direct_sm66_bindless()
+    root_views() || super::direct_sm66_bindless()
 }
 
 thread_local! {
@@ -2289,15 +2275,14 @@ fn direct_candidates_of(
                 })
                 .max_by_key(|u| u.table_offset_dwords)
                 .is_some_and(|u| u.kind == ResourceType::Srv);
-            let buffers = every_kind
-                || (direct_buffers() && !super::by_hash::current_lowering().bounded_scalar_reads);
             let constants = every_kind
                 || root_views()
                 || direct_cbv()
                 || super::direct_sm66_bindless();
             let read = (d.role == Role::Resource
                 && matches!(d.source, Source::Loaded { .. })
-                && if srv { buffers } else { constants })
+                && !srv
+                && constants)
             .then(|| fixed_end(d.site))
             .flatten();
             let e = places.entry((rp.slot, dword / 8)).or_insert(Some((0, 0)));
@@ -2353,7 +2338,7 @@ fn direct_candidates_unified(
     let fixed_end =
         |site: Site| cbv_read_allows_promotion(&parts.p.blocks[site.0].insts[site.1], bounds_on);
     let mut whole = HashSet::new();
-    let mut places: BTreeMap<(u8, u32), Option<(u32, u64, bool)>> = BTreeMap::new();
+    let mut places: BTreeMap<(u8, u32), Option<(u32, u64)>> = BTreeMap::new();
     for d in &parts.res.descriptors {
         let w = abi::use_weight(depths.get(d.site.0).copied().unwrap_or(0));
         for leaf in d.source.leaves() {
@@ -2388,15 +2373,15 @@ fn direct_candidates_unified(
                 })
                 .max_by_key(|u| u.table_offset_dwords)
                 .is_some_and(|u| u.kind == ResourceType::Srv);
-            let buffers = direct_buffers() && !super::by_hash::current_lowering().bounded_scalar_reads;
             let constants = root_views() || direct_cbv() || super::direct_sm66_bindless();
             let read = (d.role == Role::Resource
                 && matches!(d.source, Source::Loaded { .. })
-                && if srv { buffers } else { constants })
+                && !srv
+                && constants)
             .then(|| fixed_end(d.site))
             .flatten();
-            let e = places.entry((rp.slot, dword / 8)).or_insert(Some((0, 0, srv)));
-            *e = e.zip(read).map(|((end, acc, is_srv), r)| (end.max(r), acc.saturating_add(w), is_srv || srv));
+            let e = places.entry((rp.slot, dword / 8)).or_insert(Some((0, 0)));
+            *e = e.zip(read).map(|((end, acc), r)| (end.max(r), acc.saturating_add(w)));
         }
     }
     let mut meta: HashMap<(u8, u32), (u32, u64)> = HashMap::new();
@@ -2405,15 +2390,13 @@ fn direct_candidates_unified(
         if whole.contains(&place.0) {
             continue;
         }
-        let Some((end, uses_w, is_srv)) = info else {
+        let Some((end, uses_w)) = info else {
             continue;
         };
-        let (kind, base_w) = if is_srv {
-            (Kind::ConstRaw { max_bytes: end }, uses_w.saturating_mul(3))
-        } else {
-            (Kind::Cbv, uses_w.saturating_mul(4))
-        };
-        let weight = base_w.saturating_mul(abi::stage_weight(stage, kind));
+        let kind = Kind::Cbv;
+        let weight = uses_w
+            .saturating_mul(4)
+            .saturating_mul(abi::stage_weight(stage, kind));
         meta.insert(place, (end, weight));
         abi_cands.push(Candidate {
             place,
@@ -2462,7 +2445,7 @@ fn lower_with_ieee<'a>(
     let mut bad = HashMap::new();
     let (mut ask, mut together, mut wavewise) = (HashSet::new(), HashSet::new(), HashSet::new());
     // V3-5.5: cap direct root constants/views to the unified global root-signature
-    // capacity per stage so `LARP_DIRECT_CBV=1` / `LARP_DIRECT_ALONE=1` never kicks
+    // capacity per stage so `LARP_DIRECT_CBV=1` never kicks
     // shaders off `GlobalCompute` (6 slots) or `GlobalGfx` (PS: 3 slots, or 7 with
     // `LARP_USER_DATA_DENSE=1`; VS/MS/GS: 0).
     let stage_cap = if global_root_sig_enabled() {
@@ -3236,11 +3219,6 @@ pub(super) struct Lower<'a> {
     /// (`09-darner` `1ceb03e0` `#1088`, `W15D-2`).
     probe_history: bool,
     probe_taps: Option<reflection_color::ProbeTaps>,
-    /// `by_hash::SUBMERGED_VOLUME_COLUMNS` (`LARP_SUBMERGED_VOLUME_COLUMNS=1`): partition 3D
-    /// volume stores across dispatch-group-owned XY columns.
-    submerged_volume_columns: bool,
-    /// Entry-block `pixelUV` IR values `(x, y)` captured for `submerged_volume_columns`.
-    submerged_pixel_uv: Option<(Value, Value)>,
     /// IR blocks in which the lowering put a group barrier.
     meets: Vec<usize>,
     /// The branches a stripped form left out ([`crate::ir::left`]): where the console's
@@ -8690,39 +8668,18 @@ fn pingpong_exchange_override_parses_0_1_auto() {
     assert!(pingpong_exchange_from(None));
 }
 
-#[cfg(test)]
-thread_local! {
-    static TEST_EXCHANGE_PAIR: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
-}
-
-/// `LARP_EXCHANGE_PAIR=1|on|true|yes` (default OFF; `Mangrove` `origin/vir` `ced2818`,
-/// GPL-3.0-or-later): reserves at least 2 exchange lanes per console wave (within the
-/// 32 KiB LDS cap) for [`Lower::exchange_halves2`] whenever a split-wave64 compute shader
-/// emits `v_readfirstlane_b32` or `Shape::ActiveF64`, including when `LARP_WAVE32_NATIVE=0`
-/// or `ActiveF64` appears without `v_readfirstlane_b32`.
-pub fn exchange_pair_enabled() -> bool {
-    #[cfg(test)]
-    if let Some(on) = TEST_EXCHANGE_PAIR.get() {
-        return on;
-    }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| parse_switch_on("LARP_EXCHANGE_PAIR"))
+// Tombstone (NS3-4.4 Bucket 4): retired dead default-OFF `LARP_EXCHANGE_PAIR` (const-false stub
+// kept until `replay.rs` and `larp-gpu/{shader_cache,pipeline/manifest}.rs` drop call sites).
+#[inline]
+pub const fn exchange_pair_enabled() -> bool {
+    false
 }
 
 #[inline]
-fn exchange_want_lanes(
-    native: bool,
-    pair_opt: bool,
-    has_readfirstlane: bool,
-    has_active_f64: bool,
-    max_active_secs: u32,
-) -> u32 {
+fn exchange_want_lanes(native: bool, has_readfirstlane: bool, max_active_secs: u32) -> u32 {
     let mut want_lanes: u32 = if native && has_readfirstlane { 2 } else { 1 };
     if native && max_active_secs >= 2 {
         want_lanes = want_lanes.max(max_active_secs.clamp(2, 8).next_power_of_two());
-    }
-    if pair_opt && (has_readfirstlane || has_active_f64) {
-        want_lanes = want_lanes.max(2);
     }
     want_lanes
 }
@@ -8738,16 +8695,7 @@ pub fn lds_meet_all_enabled() -> bool {
     })
 }
 
-/// Phase 20D: native SM 6.2 `dx.op.rawBufferStore.i16` for `buffer_store_short` on statically
-/// proven even byte offsets (`LARP_RAW_STORE_I16`, default ON).
-pub fn raw_store_i16_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        !std::env::var("LARP_RAW_STORE_I16")
-            .ok()
-            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false"))
-    })
-}
+// Tombstone (NS3-4.4): `LARP_RAW_STORE_I16` baked unconditionally (guarded by `host_native_16bit()`).
 
 /// Phase 11A: native Wave32 compute retargeting (`LARP_WAVE32_NATIVE`, default ON;
 /// `0`/`off`/`false` disables). Eliminates `wave_base()` LDS barriers on 1D/flattened groups,
@@ -10404,53 +10352,39 @@ impl<'a> Lower<'a> {
                                 } else if !own_barriers && !LOCAL_WAVES.get() && group > 32 {
                                     let waves = group.div_ceil(64);
                                     let native = wave32_native();
-                                    let pair_opt = exchange_pair_enabled();
-                                    let has_readfirstlane = (native || pair_opt)
+                                    let has_readfirstlane = native
                                         && insts().any(|i| i.name() == "v_readfirstlane_b32");
                                     let mut max_secs: u32 = 0;
-                                    let mut has_active_f64 = false;
-                                    if native || (pair_opt && !has_readfirstlane) {
+                                    if native {
                                         // Size exchange slots (up to 8 pairs = 16 dwords/wave) for
-                                        // consecutive `Shape::Active` reduction batching in all-lane blocks,
-                                        // and detect `Shape::ActiveF64` when `LARP_EXCHANGE_PAIR` is enabled.
+                                        // consecutive `Shape::Active` reduction batching in all-lane blocks.
                                         for b_idx in 0..p.blocks.len() {
                                             let secs = super::wave::sections(p, b_idx);
                                             if !secs.is_empty() {
-                                                if native {
-                                                    let active_cnt: u32 = secs
-                                                        .values()
-                                                        .map(|sec| {
-                                                            sec.shapes
-                                                                .values()
-                                                                .filter(|sh| {
-                                                                    matches!(
-                                                                        sh,
-                                                                        super::wave::Shape::Active(
-                                                                            op,
-                                                                            ..
-                                                                        ) if *op != super::wave::Op::AddH
-                                                                    )
-                                                                })
-                                                                .count() as u32
-                                                        })
-                                                        .sum();
-                                                    max_secs = max_secs.max(active_cnt);
-                                                }
-                                                if pair_opt && !has_active_f64 {
-                                                    has_active_f64 = secs.values().any(|sec| {
-                                                        sec.shapes.values().any(|sh| {
-                                                            matches!(sh, super::wave::Shape::ActiveF64(..))
-                                                        })
-                                                    });
-                                                }
+                                                let active_cnt: u32 = secs
+                                                    .values()
+                                                    .map(|sec| {
+                                                        sec.shapes
+                                                            .values()
+                                                            .filter(|sh| {
+                                                                matches!(
+                                                                    sh,
+                                                                    super::wave::Shape::Active(
+                                                                        op,
+                                                                        ..
+                                                                    ) if *op != super::wave::Op::AddH
+                                                                )
+                                                            })
+                                                            .count() as u32
+                                                    })
+                                                    .sum();
+                                                max_secs = max_secs.max(active_cnt);
                                             }
                                         }
                                     }
                                     let mut want_lanes = exchange_want_lanes(
                                         native,
-                                        pair_opt,
                                         has_readfirstlane,
-                                        has_active_f64,
                                         max_secs,
                                     );
                                     while want_lanes > 1
@@ -10657,9 +10591,7 @@ impl<'a> Lower<'a> {
                 s.lds_dwords = ms.lds_bytes.div_ceil(4);
             }
             let (mut max_vertices, mut max_primitives) = (ms.max_vertices, ms.max_primitives);
-            if super::mesh_decl_bounds()
-                && let Ok(bound) = super::mesh_bounds::prove(p, max_vertices, max_primitives)
-            {
+            if let Ok(bound) = super::mesh_bounds::prove(p, max_vertices, max_primitives) {
                 max_vertices = bound.vertices;
                 max_primitives = bound.primitives;
             }
@@ -10921,8 +10853,6 @@ impl<'a> Lower<'a> {
                 super::by_hash::current_hash(),
             ),
             probe_taps: None,
-            submerged_volume_columns: super::by_hash::current_lowering().submerged_volume_columns,
-            submerged_pixel_uv: None,
             meets: Vec::new(),
             every: if shared.left.is_empty() { None } else { shared.whole_blocks(x.st) },
             quad_live: HashMap::new(),
@@ -12441,7 +12371,6 @@ impl<'a> Lower<'a> {
         self.span = None;
         self.ray_queries.clear();
         self.capture = None;
-        self.submerged_pixel_uv = None;
         self.guard_depth = 0;
         self.trailing_barriers.clear();
         self.meets.clear();
@@ -13473,24 +13402,7 @@ impl<'a> Lower<'a> {
                     .max()
                     .unwrap_or(0)
                     .saturating_sub(first);
-                static PACK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-                if self.x.native.stage == HwStage::Vs
-                    && first == 0
-                    && index >= 20
-                    && *PACK.get_or_init(|| {
-                        super::bitcode::opt::env_switch_opt_in("LARP_VS_ROOT_PACK")
-                    })
-                    && let Some(hole) = (0..index).find(|slot| {
-                        !self.user_reads.contains_key(slot)
-                            && !layout.iter().any(|param| {
-                                let start = u32::from(param.user_data);
-                                matches!(param.root, RootType::Constants | RootType::Table)
-                                    && (start..start + param.sgprs).contains(slot)
-                            })
-                    })
-                {
-                    index = hole;
-                }
+                // Tombstone (NS3-4.4 Bucket 4): retired dead default-OFF `LARP_VS_ROOT_PACK`.
                 while self.user_reads.contains_key(&index) {
                     index += 1;
                 }
@@ -19794,112 +19706,9 @@ impl<'a> Lower<'a> {
         }
     }
 
-    fn submerged_dim_operand(&self, coord: Value) -> Option<Value> {
-        let def_of = |val: Value| -> Option<&Inst> {
-            let &b = self.def_block.get(&val)?;
-            self.x
-                .p
-                .blocks
-                .get(b)?
-                .insts
-                .iter()
-                .find(|inst| inst.writes.iter().any(|w| w.1 == val))
-        };
-        let cvt = def_of(coord)?;
-        if cvt.name() != "v_cvt_u32_f32" {
-            return None;
-        }
-        let Fields::Valu(cv) = &cvt.fields else {
-            return None;
-        };
-        let &Operand::Vector { reg: cv_reg, .. } = cv.src.first()? else {
-            return None;
-        };
-        let prod = cvt.read(Reg::V(cv_reg))?;
-        let mul = def_of(prod)?;
-        if !matches!(mul.name(), "v_mul_legacy_f32" | "v_mul_f32") {
-            return None;
-        }
-        let Fields::Valu(mv) = &mul.fields else {
-            return None;
-        };
-        for op in &mv.src {
-            if let &Operand::Scalar { code, .. } = op
-                && code != NULL
-                && let Some(sv) = mul.read(Reg::S(code))
-            {
-                return Some(sv);
-            }
-        }
-        None
-    }
-
-    /// Computes shared half-open column bounds `(cellBegin.x, cellBegin.y, cellEnd.x, cellEnd.y)`
-    /// for a dispatch group (`58-lmb-biscuit` `309fb14`):
-    /// `uint2(floor(saturate(float2(gid.xy + delta) * (pixelUV * 8.0)) * cols + 0.5))`.
-    fn emit_submerged_column_bounds(
-        &mut self,
-        uv_x: Value,
-        uv_y: Value,
-        cols_x: Value,
-        cols_y: Value,
-    ) -> Result<(V, V, V, V), Why> {
-        let Val::I32(gid_x) = self.compute_id("groupId.i32", 94, 0) else {
-            return Err("submerged volume group id x");
-        };
-        let Val::I32(gid_y) = self.compute_id("groupId.i32", 94, 1) else {
-            return Err("submerged volume group id y");
-        };
-        let px_x = self.float_of(uv_x)?;
-        let px_y = self.float_of(uv_y)?;
-        let c_x = self.float_of(cols_x)?;
-        let c_y = self.float_of(cols_y)?;
-        let c = self.cur;
-        let f32t = self.s.t.f32;
-        let i32t = self.s.t.i32;
-        let k8 = self.s.m.f32(8.0f32.to_bits());
-        let half = self.s.m.f32(0.5f32.to_bits());
-        let one = self.s.m.i32(1);
-        let guv_x = self.s.m.bin(c, Bin::Mul, px_x, k8);
-        let guv_y = self.s.m.bin(c, Bin::Mul, px_y, k8);
-        let bound = |l: &mut Self, gid: V, guv: V, cols: V| -> V {
-            let fg = l.s.m.cast(c, Cast::UiToFp, gid, f32t);
-            let uv = l.s.m.bin(c, Bin::Mul, fg, guv);
-            let sat = l.unary(7, uv);
-            let scaled = l.s.m.bin(c, Bin::Mul, sat, cols);
-            let biased = l.s.m.bin(c, Bin::Add, scaled, half);
-            let floored = l.unary(27, biased);
-            l.s.m.cast(c, Cast::FpToUi, floored, i32t)
-        };
-        let bx = bound(self, gid_x, guv_x, c_x);
-        let by = bound(self, gid_y, guv_y, c_y);
-        let gx1 = self.s.m.bin(c, Bin::Add, gid_x, one);
-        let gy1 = self.s.m.bin(c, Bin::Add, gid_y, one);
-        let ex = bound(self, gx1, guv_x, c_x);
-        let ey = bound(self, gy1, guv_y, c_y);
-        Ok((bx, by, ex, ey))
-    }
-
+    // Tombstone (NS3-4.4 Bucket 4): deleted dead default-OFF `LARP_SUBMERGED_VOLUME_COLUMNS`
+    // (`submerged_dim_operand`, `emit_submerged_column_bounds`, `smem()` hook, and 3D column loop).
     fn smem(&mut self, inst: &Inst, site: Site) -> Result<(), Why> {
-        self.smem_lowered(inst, site)?;
-        if self.submerged_volume_columns
-            && site.0 == 0
-            && self.submerged_pixel_uv.is_none()
-            && inst.name() == "s_buffer_load_dwordx2"
-            && let Fields::Smem {
-                data: Some(Operand::Scalar { code, .. }),
-                offset: 0x28,
-                soffset: Operand::Scalar { code: NULL, .. },
-                ..
-            } = &inst.fields
-            && let (Some(vx), Some(vy)) = (inst.write(Reg::S(*code)), inst.write(Reg::S(*code + 1)))
-        {
-            self.submerged_pixel_uv = Some((vx, vy));
-        }
-        Ok(())
-    }
-
-    fn smem_lowered(&mut self, inst: &Inst, site: Site) -> Result<(), Why> {
         let Fields::Smem {
             data,
             offset,
@@ -19986,7 +19795,7 @@ impl<'a> Lower<'a> {
             // The bytes the host's raw view begins early by (`view_shift`).
             let shift = self.view_shift(src)?;
             let mut raw = Vec::new();
-            if super::smem_vec() && count > 1 {
+            if count > 1 {
                 let mut vals = Vec::with_capacity(count as usize);
                 self.raw_load_dwords(self.cur, h, addr, shift, count, &mut vals);
                 raw.extend(vals.into_iter().map(|x| (x, zero)));
@@ -20029,57 +19838,8 @@ impl<'a> Lower<'a> {
             return Ok(());
         }
         if matches!(kind, Some(u) if u.kind == ResourceType::Srv) {
-            // `LARP_DIRECT_BUFFERS`: table buffer view promoted to a root SRV/CBV.
-            if let Source::Loaded { load, first } = src
-                && let Some((place, d)) = self.direct_at(*load, *first)
-            {
-                let fixed = match addr {
-                    V::Const(_)
-                        if matches!(soffset, Operand::Scalar { code: NULL, .. }) && extra.is_none() =>
-                    {
-                        Some(*offset as u32)
-                    }
-                    _ => None,
-                };
-                let Some(base) = fixed.filter(|&base| base.saturating_add(4 * count) <= d.end)
-                else {
-                    return Err(self.clash(place));
-                };
-                let as_cbv =
-                    (direct_cbv() || super::direct_sm66_bindless()) && !direct_buffers_srv();
-                let h = if as_cbv && super::direct_sm66_bindless() {
-                    use super::target_ir::{
-                        PromotedRootCbv, TargetEmitter, dxil_adapter::DxilDirectEmitter,
-                    };
-                    let mut emitter = DxilDirectEmitter::new(&mut self.s, self.cur, &[]);
-                    emitter.emit_promoted_cbv_load(&PromotedRootCbv {
-                        slot: d.root_slot,
-                        row: 0,
-                        dynamic_offset: false,
-                    })?
-                } else if as_cbv {
-                    self.s.root_cbv_handle(d.root_slot)
-                } else {
-                    self.s.root_srv_handle(d.root_slot)
-                };
-                let zero = self.s.m.i32(0);
-                let mut rows: HashMap<u32, (V, bool)> = HashMap::new();
-                for k in 0..count {
-                    let byte = base + 4 * k;
-                    let (row, is_cbv) = match rows.get(&(byte >> 4)) {
-                        Some(&r) => r,
-                        None => {
-                            let r = self.constants_row(h, zero, byte >> 4);
-                            rows.insert(byte >> 4, r);
-                            r
-                        }
-                    };
-                    let x = self.s.m.extract(self.cur, row, (byte >> 2) & 3);
-                    let x = if is_cbv { x } else { self.as_int(x) };
-                    self.write(inst, Reg::S(code + k as u8), x, None);
-                }
-                return Ok(());
-            }
+            // Tombstone (NS3-4.4 Bucket 4): deleted dead default-OFF `LARP_DIRECT_BUFFERS` /
+            // `LARP_DIRECT_BUFFERS_SRV` root-promotion path.
             // `by_hash::BOUNDED_SCALAR_READS` (`larpcity/larp` #3261 by iPixzl): a computed-offset
             // scalar read takes its table entry as a bounded slot view so out-of-range reads return 0.
             if super::by_hash::current_lowering().bounded_scalar_reads
@@ -20091,10 +19851,9 @@ impl<'a> Lower<'a> {
             // The bytes the host's raw view begins early by (`view_shift`).
             let shift = self.view_shift(src)?;
             let c = self.cur;
-            // Opt-in `LARP_SMEM_RANGE=1` (`03-gimzzy 99e4ec61`): fold `addr + bias` once
-            // when the direct table offset is provably aligned and `< 1 GiB` (eliminating
-            // per-chunk `self.shifted` wrap guards even with `LARP_SMEM_VEC=1`).
-            let (range_active, addr, shift) = if smem_range_enabled()
+            // `LARP_SMEM_RANGE` (`03-gimzzy 99e4ec61`): fold `addr + bias` once when the direct
+            // table offset is provably aligned and `< 1 GiB`.
+            let (addr, shift) = if smem_range_enabled()
                 && let Some(bias) = shift
                 && matches!(self.x.native.stage, HwStage::Ms | HwStage::Cs | HwStage::Ps)
                 && let Source::Loaded { load, .. } = src
@@ -20104,11 +19863,11 @@ impl<'a> Lower<'a> {
                 && super::by_hash::opt_passes_of(super::by_hash::current_hash()).is_none()
                 && self.s.m.small_smem_offset(addr)
             {
-                (true, self.s.m.bin(c, Bin::Add, addr, bias), None)
+                (self.s.m.bin(c, Bin::Add, addr, bias), None)
             } else {
-                (false, addr, shift)
+                (addr, shift)
             };
-            if (super::smem_vec() || range_active) && count > 1 {
+            if count > 1 {
                 let mut vals = Vec::with_capacity(count as usize);
                 self.raw_load_dwords(c, h, addr, shift, count, &mut vals);
                 for (k, x) in vals.into_iter().enumerate() {
@@ -20152,7 +19911,7 @@ impl<'a> Lower<'a> {
         let end = constant.map(|base| base.saturating_add(4 * count));
         if let Some((h, at)) = self.table_constants(src, end)? {
             self.note_constants(src, end);
-            if super::smem_vec() && constant.is_none() && count > 1 {
+            if constant.is_none() && count > 1 {
                 let whole = self.s.m.i32(!3);
                 let aligned = self.s.m.bin(c, Bin::And, addr, whole);
                 let base = self.s.m.bin(c, Bin::Add, at, aligned);
@@ -26687,55 +26446,13 @@ impl<'a> Lower<'a> {
                 "textureStore.f32"
             };
             let h = self.handle(site, src, false, store_props)?;
-            let submerged_dims = if self.submerged_volume_columns && *dim == 2 && !*a16 && !*d16 {
-                self.submerged_pixel_uv.and_then(|(uv_x, uv_y)| {
-                    let vx = regs.first().and_then(|&r| inst.read(Reg::V(r)))?;
-                    let vy = regs.get(1).and_then(|&r| inst.read(Reg::V(r)))?;
-                    let cx = self.submerged_dim_operand(vx)?;
-                    let cy = self.submerged_dim_operand(vy)?;
-                    Some((uv_x, uv_y, cx, cy))
-                })
-            } else {
-                None
-            };
             let at = self.begin_guarded(guard);
             let void = self.s.t.void;
-            if let Some((uv_x, uv_y, cx, cy)) = submerged_dims {
-                let (bx, by, ex, ey) = self.emit_submerged_column_bounds(uv_x, uv_y, cx, cy)?;
-                let pre = self.cur;
-                let has_x = self.s.m.cmp(pre, pred::IULT, bx, ex);
-                let has_y = self.s.m.cmp(pre, pred::IULT, by, ey);
-                let non_empty = self.s.m.bin(pre, Bin::And, has_x, has_y);
-                let y_hdr = self.s.m.new_block();
-                let x_hdr = self.s.m.new_block();
-                let y_latch = self.s.m.new_block();
-                let done = self.s.m.new_block();
-                self.s.m.terminate(pre, Term::CondBr(non_empty, y_hdr, done));
-                let i32t = self.s.t.i32;
-                let one = self.s.m.i32(1);
-                let y_phi = self.s.m.phi(y_hdr, i32t);
-                self.s.m.terminate(y_hdr, Term::Br(x_hdr));
-                let x_phi = self.s.m.phi(x_hdr, i32t);
-                let mut args = vec![h, x_phi, y_phi, cs[2]];
-                args.extend(vals);
-                args.push(self.s.m.i8(0xF));
-                self.s.op(x_hdr, store_op, Attr::NoUnwind, void, 67, &args);
-                let x_next = self.s.m.bin(x_hdr, Bin::Add, x_phi, one);
-                let x_more = self.s.m.cmp(x_hdr, pred::IULT, x_next, ex);
-                self.s.m.terminate(x_hdr, Term::CondBr(x_more, x_hdr, y_latch));
-                self.s.m.set_phi(x_phi, vec![(bx, y_hdr), (x_next, x_hdr)]);
-                let y_next = self.s.m.bin(y_latch, Bin::Add, y_phi, one);
-                let y_more = self.s.m.cmp(y_latch, pred::IULT, y_next, ey);
-                self.s.m.terminate(y_latch, Term::CondBr(y_more, y_hdr, done));
-                self.s.m.set_phi(y_phi, vec![(by, pre), (y_next, y_latch)]);
-                self.cur = done;
-            } else {
-                let mut args = vec![h];
-                args.extend(cs);
-                args.extend(vals);
-                args.push(self.s.m.i8(0xF));
-                self.s.op(self.cur, store_op, Attr::NoUnwind, void, 67, &args);
-            }
+            let mut args = vec![h];
+            args.extend(cs);
+            args.extend(vals);
+            args.push(self.s.m.i8(0xF));
+            self.s.op(self.cur, store_op, Attr::NoUnwind, void, 67, &args);
             self.end_guarded(at, &[]);
             return Ok(());
         }
@@ -28565,7 +28282,6 @@ impl<'a> Lower<'a> {
             // statically proven even (`byte & 1 == 0`) — eliminates 4 `atomicBinOp.i32` RMWs
             // and the straddle branch on aligned `buffer_store_short`.
             if bits == 16
-                && super::raw_store_i16_enabled()
                 && host_native_16bit()
                 && self.s.m.is_known_even(byte, 8)
             {
@@ -33545,18 +33261,11 @@ mod w9d_phase2_tests {
     #[test]
     fn exchange_pair_default_off_and_lane_reservation() {
         assert!(!exchange_pair_enabled());
-        let prev = TEST_EXCHANGE_PAIR.replace(Some(true));
-        assert!(exchange_pair_enabled());
-        TEST_EXCHANGE_PAIR.set(Some(false));
-        assert!(!exchange_pair_enabled());
-        TEST_EXCHANGE_PAIR.set(prev);
-
-        assert_eq!(exchange_want_lanes(true, false, false, true, 0), 1);
-        assert_eq!(exchange_want_lanes(true, true, false, true, 0), 2);
-        assert_eq!(exchange_want_lanes(false, false, true, false, 0), 1);
-        assert_eq!(exchange_want_lanes(false, true, true, false, 0), 2);
-        assert_eq!(exchange_want_lanes(false, true, false, false, 4), 1);
-        assert_eq!(exchange_want_lanes(true, true, false, true, 3), 4);
+        assert_eq!(exchange_want_lanes(true, false, 0), 1);
+        assert_eq!(exchange_want_lanes(true, true, 0), 2);
+        assert_eq!(exchange_want_lanes(false, true, 0), 1);
+        assert_eq!(exchange_want_lanes(false, false, 4), 1);
+        assert_eq!(exchange_want_lanes(true, true, 3), 4);
     }
 
     #[test]

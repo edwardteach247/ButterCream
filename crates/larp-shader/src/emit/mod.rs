@@ -270,7 +270,7 @@ pub fn comparison_filter(filter: u32) -> u32 {
     (filter & !0x180) | 0x80
 }
 pub use lower::{
-    USER_TABLE_WORD, direct_alone, direct_buffers, direct_buffers_srv, direct_cbv, direct_views,
+    USER_TABLE_WORD, direct_buffers_srv, direct_cbv, direct_views,
     exchange_pair_enabled, f16_carry_free,
     flag_gates_lowered, global_gfx_rs_enabled, global_root_sig_enabled, hdr_clamp_on,
     heap_nonuniform_programs, host_amd, host_amd_windows, host_float_bits, host_max_wave,
@@ -278,7 +278,7 @@ pub use lower::{
     host_native_amd, host_nvidia, host_rdna2, host_rt_tier, host_shader_model, host_supports_dxr12,
     host_supports_sm610, host_supports_work_graphs, host_ultra_gi_reflections, host_uses_wave32,
     host_work_graphs_tier, moves_user_data, nan_guard_on, packed_t252_enabled,
-    pingpong_exchange_enabled, ps_keep_waterfall_enabled, raw_store_i16_enabled, root_views,
+    pingpong_exchange_enabled, ps_keep_waterfall_enabled, root_views,
     rv_free_begin, rv_free_end, rv_note_lowered, set_host_amd, set_host_max_wave,
     set_host_native_16bit, set_host_native16, set_host_nvidia, set_host_rdna2, set_host_rdna4, set_host_rt_tier,
     set_host_shader_model, set_host_ultra_gi_reflections, set_host_work_graphs_tier,
@@ -593,16 +593,8 @@ pub fn join_edges() -> bool {
     })
 }
 
-/// `LARP_SMEM_VEC`: emit up to 4-dword `rawBufferLoad` directly when lowering
-/// `s_buffer_load_dwordx2..x16` (`05-larp-dilih` `#354`, default ON; `0` disables).
-pub(crate) fn smem_vec() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        !std::env::var("LARP_SMEM_VEC").is_ok_and(|v| {
-            matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false")
-        })
-    })
-}
+// Tombstone (NS3-4.4): `LARP_SMEM_VEC` baked unconditionally (`s_buffer_load_dwordx2..x16`
+// always emits up to 4-dword `rawBufferLoad` directly).
 
 /// `LARP_EXCHANGE_OPT`: dedicated per-site LDS slots for loop split-wave64 exchanges +
 /// CFG trailing-barrier pruning (`05-larp-dilih` `#355`, default ON; `0` disables).
@@ -909,74 +901,27 @@ pub(crate) fn with_loop_guard_break<R>(on: bool, f: impl FnOnce() -> R) -> R {
     out
 }
 
-/// `LARP_MESH_DECL_BOUNDS` (`Mangrove` DC-ARCH-1): statically lower declared
-/// mesh `PSV0` maxima (`max_vertices`, `max_primitives`) to proven `GS_ALLOC_REQ`
-/// `M0` upper bounds. Default ON; `0`/`off`/`false`/`no` disables.
-pub(crate) fn mesh_decl_bounds() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        !matches!(
-            std::env::var("LARP_MESH_DECL_BOUNDS")
-                .ok()
-                .as_deref()
-                .map(str::trim),
-            Some("0" | "false" | "off" | "no")
-        )
-    })
+// Tombstone (NS3-4.4): baked long-proven V2 passes unconditionally (`LARP_MESH_DECL_BOUNDS`,
+// `LARP_MAXMIN_PROVE`, `LARP_CLAMP_PROVE`) and retired dead default-OFF Bucket-4 `LARP_REMAT`
+// & `LARP_SINK`. `const fn` stubs remain until `opt.rs` cleans up call sites in W5-1.
+#[inline]
+pub(crate) const fn maxmin_prove_enabled() -> bool {
+    true
 }
 
-/// `LARP_MAXMIN_PROVE` (`Mangrove` `spec.rs`): eliminate proven-identity `v_max_f32` /
-/// `v_min_f32` two-zero ordering fixups post-lowering. Default ON; `0`/`off`/`false` disables.
-pub(crate) fn maxmin_prove_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        !matches!(
-            std::env::var("LARP_MAXMIN_PROVE")
-                .ok()
-                .as_deref()
-                .map(str::trim),
-            Some("0" | "false" | "off" | "no")
-        )
-    })
+#[inline]
+pub(crate) const fn clamp_prove_enabled() -> bool {
+    true
 }
 
-/// `LARP_CLAMP_PROVE` (`Mangrove` `spec.rs`): eliminate `UMin(x, K)` buffer/heap
-/// clamps when `umax(x) <= K` is statically proven. Default ON; `0`/`off`/`false` disables.
-pub(crate) fn clamp_prove_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        !matches!(
-            std::env::var("LARP_CLAMP_PROVE")
-                .ok()
-                .as_deref()
-                .map(str::trim),
-            Some("0" | "false" | "off" | "no")
-        )
-    })
+#[inline]
+pub(crate) const fn remat_forms() -> u32 {
+    0
 }
 
-/// Opt-in `Mangrove` `LARP_REMAT` bitmask (`0`=off [default], `1`=i1, `2`=cheap+i1).
-pub(crate) fn remat_forms() -> u32 {
-    static FORMS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *FORMS.get_or_init(|| {
-        match std::env::var("LARP_REMAT").ok().as_deref().map(str::trim) {
-            Some("1") => 1,
-            Some("2") | Some("all") => 3,
-            _ => 0,
-        }
-    })
-}
-
-/// Opt-in `Mangrove` `LARP_SINK` bitmask (`0`=off [default], `1`=pure, `2`=reads+pure).
-pub(crate) fn sink_forms() -> u32 {
-    static FORMS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *FORMS.get_or_init(|| {
-        match std::env::var("LARP_SINK").ok().as_deref().map(str::trim) {
-            Some("1") => 1,
-            Some("2") | Some("all") => 3,
-            _ => 0,
-        }
-    })
+#[inline]
+pub(crate) const fn sink_forms() -> u32 {
+    0
 }
 
 /// `Mangrove` `LARP_LOAD_SPEC` (`1`=speculate read-only heap loads [default], `0`=off).
@@ -1541,7 +1486,6 @@ thread_local! {
     static W14_MESH_FOLD_V2_OVR: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static E3_MESH_FOLD_DYN_OVR: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static E3_NATIVE_F16_EXT_OVR: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
-    static F16_SSA_OVR: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static W6_F16_INTRINSIC_OVR: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     #[cfg(test)]
     static FLM3_OVR: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
@@ -1653,18 +1597,11 @@ pub(crate) fn native_f16_ext_on() -> bool {
     }
 }
 
-/// Packed `f16x2` SSA register join splitting (`LARP_F16_SSA`, opt-in default OFF; W9D+-2).
-pub fn f16_ssa_enabled() -> bool {
-    if let Some(v) = F16_SSA_OVR.get() {
-        return v;
-    }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| parse_bool_env_default("LARP_F16_SSA", false))
-}
-
-#[cfg_attr(not(test), allow(dead_code))]
-pub fn with_f16_ssa<R>(on: bool, f: impl FnOnce() -> R) -> R {
-    with_opt_override(&F16_SSA_OVR, on, f)
+// Tombstone (NS3-4.4 Bucket 4): retired dead default-OFF `LARP_F16_SSA` (const-false stub kept
+// until `opt.rs` cleans up its call site in W5-1).
+#[inline]
+pub const fn f16_ssa_enabled() -> bool {
+    false
 }
 
 /// W6 native `fptrunc` + 6-op exact RTZ narrowing (`LARP_W6_F16_INTRINSIC`, default ON; W9D+-2).
@@ -1676,31 +1613,18 @@ pub fn w6_f16_intrinsic_enabled() -> bool {
     *ON.get_or_init(|| parse_bool_env_default("LARP_W6_F16_INTRINSIC", true))
 }
 
-/// Opt-in W4 mesh-shader switches (`LARP_W4_BYTE_LOOP`, `LARP_W4_EARLY_COUNTS`, `LARP_MESH_GUARD_MERGE`).
-pub(crate) fn w4_byte_loop() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    host_nvidia()
-        && host_uses_wave32()
-        && *ON.get_or_init(|| parse_bool_env_default("LARP_W4_BYTE_LOOP", false))
-}
-
+// Tombstone (NS3-4.4 Bucket 4): retired dead default-OFF `LARP_W4_BYTE_LOOP`,
+// `LARP_W4_EARLY_COUNTS`, and `LARP_MESH_GUARD_MERGE` (per-hash `tune_table` lookup retained).
 pub(crate) fn w4_byte_loop_for_current() -> bool {
     by_hash::tune_table::current_tune()
         .and_then(|tv| tv.byte_loop)
-        .unwrap_or_else(w4_byte_loop)
-}
-
-pub(crate) fn w4_early_counts() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    host_nvidia()
-        && host_uses_wave32()
-        && *ON.get_or_init(|| parse_bool_env_default("LARP_W4_EARLY_COUNTS", false))
+        .unwrap_or(false)
 }
 
 pub(crate) fn w4_early_counts_for_current() -> bool {
     by_hash::tune_table::current_tune()
         .and_then(|tv| tv.early_counts)
-        .unwrap_or_else(w4_early_counts)
+        .unwrap_or(false)
 }
 
 /// Whether adjacent 1-dword `rawBufferLoad` coalescing + host offset masks (`bitcode::groups`,
@@ -1710,11 +1634,9 @@ pub(crate) fn load_groups_enabled() -> bool {
     *ON.get_or_init(|| parse_bool_env_default("LARP_LOAD_GROUPS", true))
 }
 
-pub(crate) fn mesh_guard_merge() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    host_nvidia()
-        && host_uses_wave32()
-        && *ON.get_or_init(|| parse_bool_env_default("LARP_MESH_GUARD_MERGE", false))
+#[inline]
+pub(crate) const fn mesh_guard_merge() -> bool {
+    false
 }
 
 static HOST_BLACKWELL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -1740,18 +1662,11 @@ pub(crate) fn host_blackwell() -> bool {
     HOST_BLACKWELL.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-pub(crate) fn w4_cliff_requested() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    host_nvidia()
-        && host_uses_wave32()
-        && *ON.get_or_init(|| parse_bool_env_default("LARP_W4_CLIFF", false))
-}
-
-pub(crate) fn w4_cliff() -> bool {
-    w4_cliff_requested()
-        && HOST_BLACKWELL.load(std::sync::atomic::Ordering::Relaxed)
-        && !w32_cbv_remat_enabled()
-        && !demand_sink_explicitly_off()
+// Tombstone (NS3-4.4 Bucket 4): retired dead default-OFF `LARP_W4_CLIFF` and
+// `LARP_W32_CBV_REMAT` (const-false stubs kept until `opt.rs`/`tune_table.rs` clean up in W5-1).
+#[inline]
+pub(crate) const fn w4_cliff() -> bool {
+    false
 }
 
 pub(crate) fn w32_pressure_hoist_enabled() -> bool {
@@ -1768,9 +1683,9 @@ pub(crate) fn w32_pressure_v2_enabled() -> bool {
         .unwrap_or_else(|| !amd::is_rdna2_or_3())
 }
 
-pub(crate) fn w32_cbv_remat_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| parse_bool_env_default("LARP_W32_CBV_REMAT", false))
+#[inline]
+pub(crate) const fn w32_cbv_remat_enabled() -> bool {
+    false
 }
 
 pub(crate) fn e3_demand_sink_enabled() -> bool {
@@ -1820,9 +1735,11 @@ pub(crate) fn sink_lca_enabled() -> bool {
     )
 }
 
-pub(crate) fn e3_uniform_viewid_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| parse_bool_env_default("LARP_E3_UNIFORM_VIEWID", false))
+// Tombstone (NS3-4.4 Bucket 4): retired dead default-OFF `LARP_E3_UNIFORM_VIEWID` (const-false
+// stub kept until `opt.rs`/`uniformity.rs` clean up in W5-1).
+#[inline]
+pub(crate) const fn e3_uniform_viewid_enabled() -> bool {
+    false
 }
 
 /// AMD-only native float forms (`LARP_AMD_NATIVE_FLOAT`, default ON on AMD; `44-lumegx-rdna1 6548792`, W9D+-4).
@@ -2796,19 +2713,6 @@ fn emit_forms_inner(
         }
         *early_paired = Some(paired);
     }
-    // `LARP_DECAL_WHOLE=1` (`05-larp-dilih` `9db9033`): try `Rule::ConsoleBranches` first for
-    // `CS_ProjDecalResolve_Vectorized` before forms `emit_program` takes as exact so tiles are
-    // not split across Wave32 halves.
-    if by_hash::console_branches_first(c)
-        && native.stage == HwStage::Cs
-        && native.wave64
-        && host_uses_wave32()
-    {
-        let whole = lower::with_console_branches(|| widen(c, native, p, true, known));
-        if matches!(&whole, Ok((_, wave)) if *wave != Some(64)) {
-            return whole.map(|(shader, _)| shader);
-        }
-    }
     let original = emit_program(c, native, p, st, io, res);
     let original_needs = lower::take_needs();
     let mut seed_offsets: std::collections::HashSet<usize> = std::collections::HashSet::new();
@@ -2902,19 +2806,15 @@ fn emit_forms_inner(
         Err(_) => false,
     };
     // (a mask with lanes elsewhere is only helped by the exact forms: not by each half-wave
-    // on its own; `LARP_WAVE_WHOLE=listed` `Exchange` hashes likewise refuse local half-wave)
-    let wave_whole = by_hash::wave_whole_for(by_hash::hash(c));
-    let exact_only = matches!(&original, Err(ShaderError::Unsupported { what, .. }) if *what == lower::MASK_ELSEWHERE)
-        || wave_whole == Some(by_hash::WaveWhole::Exchange);
+    // on its own)
+    let exact_only =
+        matches!(&original, Err(ShaderError::Unsupported { what, .. }) if *what == lower::MASK_ELSEWHERE);
     if stuck && native.stage == HwStage::Cs && native.wave64 && host_uses_wave32() {
         let done = |r: &Result<(HostShader, Option<u32>), ShaderError>| matches!(r, Ok((_, wave)) if *wave != Some(64));
-        // A program named in [`by_hash`], `LARP_WAVE_WHOLE=listed`, or eligible under
-        // `V3-5.6` `LARP_AUTO_LANE_PAIRS`: two console lanes to a host thread ([`lane_pairs`]).
+        // A program named in [`by_hash`] or eligible under `V3-5.6` `LARP_AUTO_LANE_PAIRS`:
+        // two console lanes to a host thread ([`lane_pairs`]).
         if by_hash::rule(c) == Some(by_hash::Rule::LanePairs)
-            || wave_whole == Some(by_hash::WaveWhole::LanePairs)
-            || (by_hash::rule(c).is_none()
-                && wave_whole.is_none()
-                && should_auto_lane_pairs(native, p))
+            || (by_hash::rule(c).is_none() && should_auto_lane_pairs(native, p))
         {
             let paired = lane_pairs(c, native, p);
             if done(&paired) {
@@ -3672,18 +3572,11 @@ fn widen_loop_with_known(
     }
 }
 
-/// The bits of a corner's vertex index in a mesh primitive export. The hardware's export
-/// gives each corner ten bits: a 9-bit index and above it the corner's edge flag (bits 9,
-/// 19 and 29), which is no part of the index. `LARP_MESH_EDGE_FLAGS=1` reads it so;
-/// without it all ten bits are taken as the index, and a primitive with an edge flag set
-/// names a vertex past the declared count and is culled.
-fn corner_index_mask() -> u32 {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *ON.get_or_init(|| std::env::var_os("LARP_MESH_EDGE_FLAGS").is_some_and(|v| v == "1")) {
-        0x1FF
-    } else {
-        0x3FF
-    }
+/// The bits of a corner's vertex index in a mesh primitive export (`0x3FF`; tombstone
+/// NS3-4.4 Bucket 4: retired dead default-OFF `LARP_MESH_EDGE_FLAGS`).
+#[inline]
+const fn corner_index_mask() -> u32 {
+    0x3FF
 }
 
 /// A console wave64 compute program for a host of 32-lane waves, exact and without a group

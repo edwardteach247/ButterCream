@@ -283,21 +283,14 @@ pub(crate) fn lds_bytes(code: &[u8]) -> Option<u32> {
 /// of the program in [`CODE`]: see the comment of the first.
 const DEFRAG_SCAN: &[u32] = include!("by_hash/defrag_scan.rs");
 
-/// `LARP_FOG_TILE_BOUNDS` (on unless `=0`, `larpcity/larp` #2998 / Whiskey).
+/// Fog-tile bounds fix (`larpcity/larp` #2998 / Whiskey; baked unconditionally in NS3-4.4,
+/// tombstone for `LARP_FOG_TILE_BOUNDS`).
 const FOG_TILE_BOUNDS: &[Code] = include!("by_hash/fog_tile_bounds.rs");
 const FOG_TILE_GUARD: &[u32] = include!("by_hash/fog_tile_guard.rs");
 
-fn fog_tile_bounds() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        !std::env::var("LARP_FOG_TILE_BOUNDS").is_ok_and(|v| {
-            matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false")
-        })
-    })
-}
-
-/// `LARP_SUN_TILE_PACK` (on unless `=0`, Whiskey): narrows upper sun-shadow tile
-/// field `s20` to 4 bits before packing into `R8_UINT` (`2f03a2df10503cef`).
+/// Sun-shadow tile pack fix (Whiskey; baked unconditionally in NS3-4.4, tombstone for
+/// `LARP_SUN_TILE_PACK`): narrows upper sun-shadow tile field `s20` to 4 bits before
+/// packing into `R8_UINT` (`2f03a2df10503cef`).
 const SUN_TILE_PACK: &[Code] = &[
     Code {
         len: 7424,
@@ -316,15 +309,6 @@ const SUN_TILE_PACK: &[Code] = &[
         words: &[0x98AE_0809], // s_lshl4_add_u32 s46, s9, s8
     },
 ];
-
-fn sun_tile_pack() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        !std::env::var("LARP_SUN_TILE_PACK").is_ok_and(|v| {
-            matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false")
-        })
-    })
-}
 
 /// AMD-only per-hash pass masks (`05-larp-dilih` / AMD `#324`): on AMD,
 /// `0xc1eee35dbc50a9ef` (`CS_UpdateSkinnedAttachMeshTreeParticles`) drops
@@ -627,8 +611,6 @@ pub(super) fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
 fn code_rules_for(len: usize, fnv: u64) -> impl Iterator<Item = &'static Code> {
     let amd: &[Code] = if super::host_amd() { CODE_AMD } else { &[] };
     let opt_in: &[Code] = if no_vignette() { NO_VIGNETTE } else { &[] };
-    let fog: &[Code] = if fog_tile_bounds() { FOG_TILE_BOUNDS } else { &[] };
-    let sun: &[Code] = if sun_tile_pack() { SUN_TILE_PACK } else { &[] };
     let probes: &[Code] = if gi_ultra_probes_enabled() {
         GI_ULTRA_PROBES
     } else {
@@ -639,8 +621,8 @@ fn code_rules_for(len: usize, fnv: u64) -> impl Iterator<Item = &'static Code> {
     let ultra_gi = super::host_ultra_gi_reflections();
     CODE.iter()
         .chain(SHADOW_ATLAS_LINEAR)
-        .chain(fog)
-        .chain(sun)
+        .chain(FOG_TILE_BOUNDS)
+        .chain(SUN_TILE_PACK)
         .chain(probes)
         .chain(probe_32f)
         .chain(haze)
@@ -1317,8 +1299,6 @@ pub(super) struct Lowering {
     /// split `fmul` + `fadd` under default `LARP_FMA_SPLIT=scoped` (`0xab5455fc6abb804f`
     /// and its 17 `CASCADE_SHADERS` siblings; independent of `LARP_CASCADE_TILES_U32`).
     pub fma_split: bool,
-    /// [`SUBMERGED_VOLUME_COLUMNS`]: partition 3D volume XY columns by dispatch group.
-    pub submerged_volume_columns: bool,
     /// Byte offset of the cube-array `image_sample_lz` in the 6 distant lamp shaders (`W14D-6`).
     pub lamp_profile: Option<usize>,
     /// Byte offset of the 8bpp visibility `1/255` multiply in the 240 PS sites (`W14D-6`).
@@ -1417,8 +1397,6 @@ fn lowering_for(h: u64, raw: &[u8]) -> Lowering {
         },
         cascade_tiles: cascade_tiles_enabled().then_some(raw_cascade).flatten(),
         fma_split: raw_cascade == Some(super::cascade_tiles::Kind::Cascade),
-        submerged_volume_columns: h == SUBMERGED_VOLUME_COLUMNS
-            && submerged_volume_columns_enabled(),
         lamp_profile: lamp_profiles_enabled()
             .then(|| super::lamp_profiles::LAMP_PROFILES.iter().find(|e| e.0 == h).map(|e| e.1))
             .flatten(),
@@ -1464,7 +1442,6 @@ thread_local! {
             reflections: None,
             cascade_tiles: None,
             fma_split: false,
-            submerged_volume_columns: false,
             lamp_profile: None,
             local_visibility: None,
             splice: None,
@@ -1593,8 +1570,8 @@ const BOUNDED_LOOPS: &[(u64, usize, u32)] = &[
 const FIRE_LIST_TAG: u64 = 50;
 const LOOP_LIMIT_TAG: u64 = 51;
 const LATCHES_KEPT_TAG: u64 = 52;
-const DECAL_WHOLE_TAG: u64 = 53;
-const SUBMERGED_VOLUME_COLUMNS_TAG: u64 = 54;
+// Tombstone (NS3-4.4 Bucket 4): retired dead default-OFF `LARP_DECAL_WHOLE` (tag 53) and
+// `LARP_SUBMERGED_VOLUME_COLUMNS` (tag 54, `0x926c_46ba_b3b8_6bd6`).
 const LAMP_PROFILES_TAG: u64 = 56;
 const LOCAL_VISIBILITY_TAG: u64 = 57;
 const DIFFUSE_GUARD_TAG: u64 = 58;
@@ -1602,20 +1579,8 @@ const FAST_MATH_DENY_TAG: u64 = 59;
 const BOUNDED_LOOP_TAG: u64 = 60;
 const USE_RECOMPUTE_TAG: u64 = 0x5553_4552_4543_4f4d;
 
-/// CS_ProjDecalResolve_Vectorized and CS_ProjDecalResolve_Scalarized (64 x 1 x 1, one console
-/// wave an 8 x 8 pixel tile): with `LARP_DECAL_WHOLE=1` (`05-larp-dilih` `9db9033`), try
-/// [`Rule::ConsoleBranches`] before the forms `emit` takes as exact so half-wave boundaries do
-/// not split decals into 8 x 4 blocks. Only applies where [`WHOLE`] still names
-/// [`Rule::ConsoleBranches`] (preserving `0xe4a9_f58e_3acf_cf7b`'s `Rule::LanePairs` guard).
-const DECAL_RESOLVE: [u64; 2] = [0xc418_3d3c_bee2_8e8e, 0xe4a9_f58e_3acf_cf7b];
-
 #[cfg(test)]
 thread_local! {
-    /// For tests on this thread: [`decal_whole`] whatever the environment says.
-    static TEST_DECAL_WHOLE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
-    /// For tests on this thread: [`submerged_volume_columns_enabled`] whatever the environment says.
-    static TEST_SUBMERGED_VOLUME_COLUMNS: std::cell::Cell<Option<bool>> =
-        const { std::cell::Cell::new(None) };
     /// For tests on this thread: [`ct_b5_loop_cap_enabled`] whatever the environment says.
     static TEST_CT_B5_LOOP_CAP: std::cell::Cell<Option<bool>> =
         const { std::cell::Cell::new(None) };
@@ -1644,42 +1609,6 @@ fn ct_b5_loop_cap_enabled() -> bool {
 /// Particle-on-model loop round cap for program `h` (`CT-B5`, `LARP_CT_B5_LOOP_CAP`).
 pub(crate) fn ct_b5_loop_cap_of(h: u64) -> Option<u32> {
     (ct_b5_loop_cap_enabled() && CT_B5_PARTICLE_LISTS.contains(&h)).then_some(CT_B5_LOOP_ROUNDS)
-}
-
-/// `LARP_DECAL_WHOLE` (read once; off unless `1`/`on`/`true`/`yes`): see [`DECAL_RESOLVE`].
-fn decal_whole() -> bool {
-    #[cfg(test)]
-    if let Some(on) = TEST_DECAL_WHOLE.get() {
-        return on;
-    }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| super::lower::parse_switch_on("LARP_DECAL_WHOLE"))
-}
-
-/// Whether the program with hash `h` takes its [`Rule::ConsoleBranches`] form before the forms
-/// `emit` takes as exact ([`DECAL_RESOLVE`], `LARP_DECAL_WHOLE`).
-fn console_branches_first_of(h: u64) -> bool {
-    DECAL_RESOLVE.contains(&h) && decal_whole() && rule_of(h) == Some(Rule::ConsoleBranches)
-}
-
-/// [`console_branches_first_of`] for the program in `c`.
-pub(super) fn console_branches_first(c: &Container) -> bool {
-    console_branches_first_of(hash(c))
-}
-
-/// Submerged volume transmission compute pass (`58-lmb-biscuit` `309fb14`) that partitions 3D
-/// volume XY columns by dispatch group using shared half-open cell boundaries for non-native
-/// render/volume aspect ratios. Opt-in via `LARP_SUBMERGED_VOLUME_COLUMNS=1` (default OFF).
-const SUBMERGED_VOLUME_COLUMNS: u64 = 0x926c_46ba_b3b8_6bd6;
-
-/// `LARP_SUBMERGED_VOLUME_COLUMNS` (read once; off unless `1`/`on`/`true`/`yes`).
-fn submerged_volume_columns_enabled() -> bool {
-    #[cfg(test)]
-    if let Some(on) = TEST_SUBMERGED_VOLUME_COLUMNS.get() {
-        return on;
-    }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| super::lower::parse_switch_on("LARP_SUBMERGED_VOLUME_COLUMNS"))
 }
 
 /// Fire linked-list loop round cap for program `h`, if it is in [`FIRE_LISTS`].
@@ -1924,7 +1853,6 @@ fn rules_for_with_phone(
             reflections,
             cascade_tiles,
             fma_split,
-            submerged_volume_columns,
             lamp_profile,
             local_visibility,
             splice,
@@ -1974,9 +1902,6 @@ fn rules_for_with_phone(
             if let Some(i) = reflected(h) {
                 f.0.update(format!("{:x?}", REFLECTED[i].words).as_bytes());
             }
-        }
-        if submerged_volume_columns {
-            f.u64(SUBMERGED_VOLUME_COLUMNS_TAG);
         }
         if let Some(byte) = lamp_profile {
             f.u64(LAMP_PROFILES_TAG);
@@ -2054,24 +1979,6 @@ fn rules_for_with_phone(
             .is_some_and(|p| is_ultra_gi_temporal_resolve(p.code.len(), code_key(&p.code)))
     {
         f.u64(12);
-        any = true;
-    }
-    // (tag 13) `LARP_RECOMPILE=best`: Mangrove 19-hash per-program exact pass table
-    let best = recompile_best_for(h);
-    if best != 0 {
-        f.u64(13);
-        f.u8(best);
-        any = true;
-    }
-    // (tag 14) `LARP_WAVE_WHOLE=listed`: Mangrove 12-hash whole-wave compute table
-    if super::host_uses_wave32()
-        && let Some(whole) = wave_whole_for(h)
-    {
-        f.u64(14);
-        f.u8(match whole {
-            WaveWhole::LanePairs => 1,
-            WaveWhole::Exchange => 2,
-        });
         any = true;
     }
     // (tag 15) `LARP_VIEW_BASES`: record base + optional LDG.128 neighbor coalescing
@@ -2155,11 +2062,6 @@ fn rules_for_with_phone(
     // (tag 52) `LATCHES_KEPT`: AMD-only unfolded loop latches for the 6 RT reflection V-buffer shaders
     if latches_kept_of(h) {
         f.u64(LATCHES_KEPT_TAG);
-        any = true;
-    }
-    // (tag 53) `LARP_DECAL_WHOLE`: try `Rule::ConsoleBranches` first for `DECAL_RESOLVE`
-    if console_branches_first_of(h) {
-        f.u64(DECAL_WHOLE_TAG);
         any = true;
     }
     // (tag 54) Pascal-only `without_live_quads` override (`nvgpucomp64.dll` 0x8007000E AV fix)
@@ -2281,7 +2183,6 @@ fn scoped_gates_eval(
     let needs_pairs = all
         || (wave32_cs64
             && (rule_of(h) == Some(Rule::LanePairs)
-                || wave_whole_for(h) == Some(WaveWhole::LanePairs)
                 || (program.is_some_and(super::one_console_wave)
                     && (features.backward_branch || features.multi_returning_lds_atomics))));
     let bvh_lift_on = super::bvh_lift::auto_lift_mode() != super::bvh_lift::LiftMode::Off;
@@ -2385,102 +2286,16 @@ pub(crate) fn scoped_gates_for_test(
     scoped_gates(h, program, sited, alike)
 }
 
-/// Bitmask flags for `LARP_RECOMPILE=best` (`Mangrove VIr 5765dd7`, 19-hash exact set).
+// Tombstone (NS3-4.4 Bucket 4): retired dead default-OFF `LARP_RECOMPILE` (19-hash Mangrove
+// `RECOMPILE_BEST` table) and `LARP_WAVE_WHOLE` (12-hash `WAVE_WHOLE_LISTED` table).
+// Stubs kept const-0 until `opt.rs` drops its call sites in W5-1.
 pub(crate) const BEST_LOAD_SPEC: u8 = 1;
 pub(crate) const BEST_LOOP_READ: u8 = 2;
 pub(crate) const BEST_MEETINGS: u8 = 4;
 
-const RECOMPILE_BEST: &[(u64, u8)] = &[
-    // Fog / volumetric gathers (0 ULP, both fills >= 1.01x, plant caught)
-    (0x87df_9971_1607_dd60, BEST_LOAD_SPEC),
-    (0x915e_d81e_a580_a276, BEST_LOAD_SPEC),
-    (0x8bbc_bda6_008e_aa37, BEST_LOAD_SPEC),
-    (0xc7fe_ccae_4e01_e454, BEST_LOAD_SPEC),
-    (0xbc6c_a78d_5425_c179, BEST_LOAD_SPEC),
-    (0x776d_835d_a5ff_a646, BEST_LOAD_SPEC),
-    (0x84ea_fa50_504b_c9ef, BEST_LOAD_SPEC),
-    (0x8a7b_6807_6089_f7a8, BEST_LOAD_SPEC),
-    (0x90f6_6a7c_e8cd_6085, BEST_LOAD_SPEC),
-    (0xdf3a_ef23_e6df_0b24, BEST_LOAD_SPEC),
-    // Title compute (`bitcode/group.rs`: LuminanceBilateralGrid 1.59x, DepthProcessingHBO 1.44x)
-    (0xfd46_5200_3220_8bed, BEST_LOOP_READ | BEST_MEETINGS),
-    (0x2f03_a2df_1050_3cef, BEST_LOOP_READ | BEST_MEETINGS),
-    (0x11ee_b27c_2d15_980d, BEST_LOOP_READ),
-    // ScreenProbes / TemporalResolve / Disocclusion / PreRenderSprite
-    (0x8cb2_7ccf_2d50_c606, BEST_LOAD_SPEC),
-    (0x6bb4_93a3_9685_ddcc, BEST_LOOP_READ | BEST_LOAD_SPEC),
-    (0xc89f_7bd3_8af4_f529, BEST_LOOP_READ),
-    (0x488b_12f5_81b3_7bfc, BEST_LOOP_READ | BEST_LOAD_SPEC),
-    (0xc9da_71da_40af_2e28, BEST_LOAD_SPEC),
-    (0xf1be_bc47_3f49_23fc, BEST_LOAD_SPEC),
-];
-
-fn recompile_best_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var("LARP_RECOMPILE")
-            .ok()
-            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "best" | "on" | "true"))
-    })
-}
-
-pub(crate) fn recompile_best_for(h: u64) -> u8 {
-    if h == 0 || !recompile_best_enabled() {
-        return 0;
-    }
-    RECOMPILE_BEST
-        .iter()
-        .find_map(|&(k, mask)| (k == h).then_some(mask))
-        .unwrap_or(0)
-}
-
-pub(crate) fn recompile_best_current() -> u8 {
-    recompile_best_for(current_hash())
-}
-
-/// Mode for `LARP_WAVE_WHOLE=listed` (`Mangrove VIr 5765dd7`, 12-hash wave64-on-wave32 set).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum WaveWhole {
-    LanePairs,
-    Exchange,
-}
-
-const WAVE_WHOLE_LISTED: &[(u64, WaveWhole)] = &[
-    // Shadow cascades (6)
-    (0xbe6c_e5d8_49d5_1127, WaveWhole::LanePairs),
-    (0x922e_1d0e_e1e1_9a85, WaveWhole::LanePairs),
-    (0x20b7_8ee1_2ecd_b57d, WaveWhole::LanePairs),
-    (0xf133_e35e_fed2_a48a, WaveWhole::LanePairs),
-    (0xce79_e9eb_a7ae_0348, WaveWhole::LanePairs),
-    (0xfa0b_d10a_35bf_ef3c, WaveWhole::LanePairs),
-    // Fire tile classifier (1)
-    (0x41aa_4d3d_5109_4531, WaveWhole::LanePairs),
-    // Projected decal tile classifier (1)
-    (0x0e90_505e_ff27_4aa4, WaveWhole::LanePairs),
-    // Shadow tile normal cone classifier (1)
-    (0x2620_6188_6907_2a85, WaveWhole::LanePairs),
-    // Exchange-only (group memory: short shadows, shadow ray balance, particles) (3)
-    (0xeb9a_057a_81d1_8c42, WaveWhole::Exchange),
-    (0x7b2c_3c1d_b229_8f44, WaveWhole::Exchange),
-    (0xcaf9_6a32_2914_5fa6, WaveWhole::Exchange),
-];
-
-fn wave_whole_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var("LARP_WAVE_WHOLE")
-            .ok()
-            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "listed" | "on" | "true"))
-    })
-}
-
-pub(crate) fn wave_whole_for(h: u64) -> Option<WaveWhole> {
-    if h == 0 || !wave_whole_enabled() {
-        return None;
-    }
-    WAVE_WHOLE_LISTED
-        .iter()
-        .find_map(|&(k, mode)| (k == h).then_some(mode))
+#[inline]
+pub(crate) const fn recompile_best_current() -> u8 {
+    0
 }
 
 /// `LARP_VIEW_BASES`: `1`/`joins` (default since Wave C: bases + LDG.128 coalescing on NVIDIA), `bases`, `0`/`off`.
@@ -3105,46 +2920,9 @@ mod w12d3_by_hash_tests {
         assert!(!checkerboard_needs_depth_border());
     }
 
-    #[test]
-    fn decal_whole_puts_only_console_branches_decal_resolve_first() {
-        let before = TEST_DECAL_WHOLE.replace(Some(false));
-        assert!(!console_branches_first_of(DECAL_RESOLVE[0]));
-        assert!(!console_branches_first_of(DECAL_RESOLVE[1]));
-        TEST_DECAL_WHOLE.set(Some(true));
-        // `0xc4183d3cbee28e8e` is `Rule::ConsoleBranches` and opts in;
-        // `0xe4a9f58e3acfcf7b` stays `Rule::LanePairs` (runaway-loop safety).
-        assert_eq!(rule_of(DECAL_RESOLVE[0]), Some(Rule::ConsoleBranches));
-        assert!(console_branches_first_of(DECAL_RESOLVE[0]));
-        assert_eq!(rule_of(DECAL_RESOLVE[1]), Some(Rule::LanePairs));
-        assert!(!console_branches_first_of(DECAL_RESOLVE[1]));
-        assert!(!console_branches_first_of(0x8dd8_d739_047f_e557));
-        assert_ne!(
-            rules_for_with_phone(DECAL_RESOLVE[0], &[], Rules::default(), None, None, 0),
-            NO_RULES
-        );
-        TEST_DECAL_WHOLE.set(before);
-    }
-
-    #[test]
-    fn submerged_volume_columns_gates_only_926c46ba() {
-        let before = TEST_SUBMERGED_VOLUME_COLUMNS.replace(Some(false));
-        assert!(!lowering_for(SUBMERGED_VOLUME_COLUMNS, &[]).submerged_volume_columns);
-        TEST_SUBMERGED_VOLUME_COLUMNS.set(Some(true));
-        assert!(lowering_for(SUBMERGED_VOLUME_COLUMNS, &[]).submerged_volume_columns);
-        assert!(!lowering_for(0x6871_d6e4_b3ac_9a10, &[]).submerged_volume_columns);
-        assert_ne!(
-            rules_for_with_phone(
-                SUBMERGED_VOLUME_COLUMNS,
-                &[],
-                Rules::default(),
-                None,
-                None,
-                0
-            ),
-            NO_RULES
-        );
-        TEST_SUBMERGED_VOLUME_COLUMNS.set(before);
-    }
+    // Tombstone (NS3-4.4 Bucket 4): deleted `decal_whole_puts_only_console_branches_decal_resolve_first`
+    // and `submerged_volume_columns_gates_only_926c46ba` along with dead `LARP_DECAL_WHOLE` and
+    // `LARP_SUBMERGED_VOLUME_COLUMNS`.
 
     #[test]
     fn lamp_profiles_are_scoped_by_program_and_sample() {
