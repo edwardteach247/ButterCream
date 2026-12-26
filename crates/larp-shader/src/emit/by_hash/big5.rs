@@ -1,39 +1,37 @@
 //! Targeted Big-5 wave-mode overrides (`FN2-4E-BIG5`).
 //!
-//! Offline DXIL forensics on the real retail containers in `created-shaders.bin`
-//! (all validated with `dxil.dll`, 0 warnings) proved that three of the five
-//! remaining large `shaders/replace/*.compute.hlsl` files were slowed down by
-//! suboptimal `by_hash/whole.rs` wave rules rather than missing native codegen:
+//! Offline DXIL forensics + live RTX 3080 Ti `CardTimes` (`Tour-Explosion`, `1440p`)
+//! on the real retail containers in `created-shaders.bin` (all `dxil.dll val=OK`):
 //!
-//! - `2561af9577c47289` (`ptfx_CS_lightAtlas_Sprite`, 10,018 LOC, `vgprs=129`):
-//!   `Rule::LanePairs` doubled every varying register across 129 VGPRs (Intel Arc
-//!   `+540 MiB` GRF spill scratch) and doubled all 75 texture samples to 150
-//!   (`222,932 B / 28,286 insts / 319 wave / 5,233 sel`, `+0.0538 ms/f`).
-//!   Switching back to `Rule::WaveWideMade` yields `114,160 B (-48.8%) / 13,654
-//!   insts (-51.7%) / 76 samp (-49.3%) / 47 wave (-85.3%) / 1,925 sel (-63.2%)`
-//!   (16.4% smaller DXIL than `.hlsl`'s `136,472 B / 16,304 insts`), with all 3
-//!   loops verified bounded (no runaway loop at `0x3978`).
-//! - `f0c91b4d2578f5bf` (`CS_GenerateMaterialMasks`, 1,027 LOC, `vgprs=71`):
-//!   `Rule::LanePairs` doubled 14 `textureLoad`s -> 28, 1 `sample` -> 2, and
-//!   inflated `wave` ops `6 -> 180` (`122,060 B / 15,684 insts`, `+0.039 ms/f`).
+//! - `f0c91b4d2578f5bf` (`CS_GenerateMaterialMasks`, retired `-1,027` LOC `.hlsl`,
+//!   `vgprs=71`): `Rule::LanePairs` doubled 14 `textureLoad`s -> 28, 1 `sample` -> 2,
+//!   and inflated `wave` ops `6 -> 180` (`122,060 B / 15,684 insts`, `+0.039 ms/f`).
 //!   Switching to `Rule::WaveWideMade` yields `49,720 B (-59.3%) / 5,533 insts
-//!   (-64.7%) / 14 tload (-50%) / 1 samp (-50%) / 4 wave (-97.8%)` with only
-//!   `8 B LDS` and `1` cross-half barrier (plus 4 native Wave32 `quadOp`s).
+//!   (-64.7%) / 14 tload (-50%) / 1 samp (-50%) / 4 wave (-97.8%)` (`45,584 B` with
+//!   live native F16), with only `8 B LDS` and `1` cross-half barrier (plus 4 native
+//!   Wave32 `quadOp`s). Live RTX 3080 Ti `CardTimes` beat `.hlsl` (`0.098` vs
+//!   `0.1165 ms/f`, `-16%`, dropping below top-40 in `21/28` windows), with `CT-A5`
+//!   already in `by_hash/code.rs`, enabling clean retirement of `f0c91b4d2578f5bf.compute.hlsl`.
 //! - `2620618869072a85` (`CS_RTConstantCostShadowsTileClassificationNormalCones`,
-//!   2,633 LOC, `vgprs=117`): switching `Rule::WaveWide` -> `Rule::WaveWideMade`
+//!   `2,633` LOC, `vgprs=117`): switching `Rule::WaveWide` -> `Rule::WaveWideMade`
 //!   drops `72,408 B -> 70,828 B`, `8,858 -> 8,610 insts`, `632 B -> 592 B LDS`,
-//!   and `47 -> 41` barriers (`-6`). (Note: `.hlsl` also lifts 16 -> 64 lights/tile
-//!   via 8 KiB LDS; keep `.hlsl` until owner decides on that cap lift.)
+//!   and `47 -> 41` barriers (`-6`). (`.hlsl` kept for its 16->64 lights/tile lift.)
+//! - Note on `2561af9577c47289` (`ptfx_CS_lightAtlas_Sprite`, `10,018` LOC) and
+//!   `c06aa62112ffba4c` (`ptfx_CS_lightAtlas_Trail`, `7,473` LOC): live RTX 3080 Ti
+//!   `CardTimes` proved `Rule::WaveWideMade`'s 14 barriers inside the 64-thread
+//!   particle loop regressed `2561af95` `0.158 -> 1.121 ms/f` (`5.3x` slower) and
+//!   `c06aa621` `0.079 -> 0.593 ms/f` (`6.4x` slower). Both `.hlsl` files stay kept
+//!   and `2561af95` stays on `Rule::LanePairs` until `wavec_barriers` Pass 6C fuses
+//!   the cross-half exchanges.
 //!
 //! Runtime kill-switch: `LARP_BIG5_RULE_FIX=0` restores the prior `by_hash/whole.rs`
-//! rules (and distinct cache digests) for alternating-frame `shader_ab ~b` bisection.
+//! rules (and distinct cache digests) for bisection.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Once, OnceLock};
 
 use super::Rule;
 
-pub(crate) const LIGHT_ATLAS_SPRITE: u64 = 0x2561_af95_77c4_7289;
 pub(crate) const GENERATE_MATERIAL_MASKS: u64 = 0xf0c9_1b4d_2578_f5bf;
 pub(crate) const SHADOW_TILE_NORMAL_CONES: u64 = 0x2620_6188_6907_2a85;
 
@@ -88,7 +86,6 @@ pub(super) fn rule_override(h: u64) -> Option<Rule> {
         return None;
     }
     let rule = match h {
-        LIGHT_ATLAS_SPRITE => Rule::WaveWideMade,
         GENERATE_MATERIAL_MASKS => Rule::WaveWideMade,
         SHADOW_TILE_NORMAL_CONES => Rule::WaveWideMade,
         _ => return None,
@@ -110,7 +107,6 @@ mod tests {
     #[test]
     fn big5_overrides_apply_and_revert_cleanly_with_kill_switch() {
         let targets = [
-            (LIGHT_ATLAS_SPRITE, Rule::LanePairs),
             (GENERATE_MATERIAL_MASKS, Rule::LanePairs),
             (SHADOW_TILE_NORMAL_CONES, Rule::WaveWide),
         ];
@@ -135,8 +131,9 @@ mod tests {
             assert_eq!(off_rule, Some(prior), "{h:016x}");
             assert_ne!(on_digest, off_digest, "kill-switch must yield distinct cache key for {h:016x}");
         }
-        // Unrelated hashes stay untouched (including c06aa621 already WaveWideMade and 191ecaed None).
+        // Unrelated hashes stay untouched (2561af95 stays LanePairs; c06aa621 already WaveWideMade; 191ecaed None).
         with_big5_rule_fix(true, || {
+            assert_eq!(rule_for_host(0x2561_af95_77c4_7289, true), Some(Rule::LanePairs));
             assert_eq!(rule_for_host(0xc06a_a621_12ff_ba4c, true), Some(Rule::WaveWideMade));
             assert_eq!(rule_for_host(0x191e_caed_66ee_a3b1, true), None);
         });
@@ -153,10 +150,13 @@ mod forensic {
         ("2620618869072a85", 0x2620_6188_6907_2a85),
         ("191ecaed66eea3b1", 0x191e_caed_66ee_a3b1),
         ("f0c91b4d2578f5bf", 0xf0c9_1b4d_2578_f5bf),
+        ("fd46520032208bed", 0xfd46_5200_3220_8bed),
     ];
 
     fn scratch_dir() -> PathBuf {
-        PathBuf::from(r"C:\Users\Edward\.gemini\antigravity-cli\brain\63b5b75b-cbaf-4e1c-b96b-0c19f1325034\scratch")
+        std::env::var_os("LARP_BIG5_OUT_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| std::env::temp_dir().join("larp-big5-forensic"))
     }
 
     fn load_containers() -> Vec<(String, Vec<u8>)> {
@@ -267,6 +267,49 @@ mod forensic {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    #[ignore = "offline live-NVIDIA-W32 DXIL dump for shader-ab/ alternating-frame profiling"]
+    fn dump_live_nv_shader_ab() {
+        use crate::emit::validator::Validator;
+        let out_dir = scratch_dir();
+        let _ = std::fs::create_dir_all(&out_dir);
+        crate::emit::set_host_nvidia(true);
+        crate::emit::set_host_amd(false);
+        crate::emit::set_host_max_wave(32);
+        crate::emit::set_host_native_16bit(true);
+        crate::emit::set_host_native16(true);
+        crate::emit::set_host_rt_tier(12);
+        crate::emit::set_view_heap_limit(999_999);
+        crate::emit::set_view_title_limit(770_622);
+        let mut validator = Validator::load(Validator::default_path().as_deref());
+        let containers = load_containers();
+        for (name, raw) in &containers {
+            if !matches!(
+                name.as_str(),
+                "c06aa62112ffba4c" | "2561af9577c47289" | "f0c91b4d2578f5bf" | "fd46520032208bed"
+            ) {
+                continue;
+            }
+            let mut hs = crate::emit::translate(raw).expect("translate");
+            let val = match validator.as_mut() {
+                Ok(v) => match v.validate(&mut hs.dxil) {
+                    Ok(()) => "OK".to_owned(),
+                    Err(e) => format!("FAIL({e})"),
+                },
+                Err(e) => format!("NO_DXIL_DLL({e})"),
+            };
+            let out = out_dir.join(format!("{name}.compute.dxil"));
+            std::fs::write(&out, &hs.dxil).expect("write shader-ab dxil");
+            println!(
+                "LIVE_NV_AB {name}: dxil={}B root_srvs={:?} samplers={} val={val}",
+                hs.dxil.len(),
+                hs.root_srvs,
+                hs.samplers.len(),
+            );
+            assert_eq!(val, "OK", "{name} failed dxil.dll validation");
         }
     }
 }

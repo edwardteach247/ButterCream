@@ -1023,8 +1023,11 @@ fn ensure_shutdown_log() {}
 /// Logs the Stage 0 Phase 4 finalizer & mesh-pruning summary line to stderr.
 pub fn log_finalize_summary() {
     let s = finalize_summary();
+    let (inv_sel, cbuf_dw, half_ind, own_part, cons_d, mesh_nu, rect_skip) =
+        super::bitcode::opt::fn2_4e_ir_stage0_stats();
+    let big5 = super::by_hash::big5::rule_overrides_applied();
     larp_core::out::stderr(format_args!(
-        "larp-shader: finalize_summary rust_finalize_ok={} dxc_fallback_count={} mesh_lds_psv0_zeroed={} mesh_rows_pruned={} step_bias={} wave_scans={} amd_nu_vgpr={} sm66_ops={}\n",
+        "larp-shader: finalize_summary rust_finalize_ok={} dxc_fallback_count={} mesh_lds_psv0_zeroed={} mesh_rows_pruned={} step_bias={} wave_scans={} amd_nu_vgpr={} sm66_ops={} fn2_4e(inv_sel={} cbuf_dw={} half_ind={} own_part={} cons_d={} mesh_nu={} rect_skip={} big5={})\n",
         s.rust_finalize_ok,
         s.dxc_fallback_count,
         s.mesh_lds_psv0_zeroed,
@@ -1033,6 +1036,14 @@ pub fn log_finalize_summary() {
         super::lower::wave_scans_lowered(),
         super::lower::amd_nonuniform_vgpr_marked(),
         super::lower::sm66_direct_heap_ops(),
+        inv_sel,
+        cbuf_dw,
+        half_ind,
+        own_part,
+        cons_d,
+        mesh_nu,
+        rect_skip,
+        big5,
     ));
 }
 
