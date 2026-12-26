@@ -199,19 +199,48 @@ fn single_ccd_enabled() -> bool {
     })
 }
 
-fn largest_cache_mask(caches: &[(u64, u64)], fast: u64) -> u64 {
-    largest_cache_mask_with(caches, fast, single_ccd_enabled())
+/// Stage 0 classification for `W20C-1` L3 / dual-CCD / hybrid placement policy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DualCcdMode {
+    SingleDomainUnpinned,
+    AsymmetricX3dPinned,
+    SymmetricDualCcdUnpinned,
+    SymmetricDualCcdPinned,
+    SymmetricDualCcdTooSmall,
+    HybridPcoreUnpinnedLowLp,
+    PinnedFastClass,
 }
 
-fn largest_cache_mask_with(caches: &[(u64, u64)], fast: u64, pin_symmetric: bool) -> u64 {
+impl DualCcdMode {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::SingleDomainUnpinned => "single_domain_unpinned",
+            Self::AsymmetricX3dPinned => "asymmetric_x3d_pinned",
+            Self::SymmetricDualCcdUnpinned => "symmetric_dual_ccd_unpinned",
+            Self::SymmetricDualCcdPinned => "symmetric_dual_ccd_pinned",
+            Self::SymmetricDualCcdTooSmall => "symmetric_dual_ccd_too_small",
+            Self::HybridPcoreUnpinnedLowLp => "hybrid_pcore_unpinned_low_lp",
+            Self::PinnedFastClass => "pinned_fast_class",
+        }
+    }
+}
+
+fn select_l3_mask_and_mode(
+    caches: &[(u64, u64)],
+    fast: u64,
+    pin_symmetric: bool,
+) -> (u64, DualCcdMode) {
     let largest = caches
         .iter()
         .filter(|(_, mask)| *mask & fast != 0)
         .map(|(size, _)| *size)
         .max();
     let Some(largest) = largest else {
-        return 0;
+        return (0, DualCcdMode::SingleDomainUnpinned);
     };
+    let has_smaller_fast_l3 = caches
+        .iter()
+        .any(|(size, mask)| *size != 0 && *size < largest && *mask & fast != 0);
     let mut masks: Vec<u64> = caches
         .iter()
         .filter(|(size, mask)| *size == largest && *mask & fast != 0)
@@ -220,16 +249,55 @@ fn largest_cache_mask_with(caches: &[(u64, u64)], fast: u64, pin_symmetric: bool
     masks.sort_unstable();
     masks.dedup();
     masks.sort_unstable_by_key(|mask| mask.trailing_zeros());
-    if pin_symmetric
-        && masks.len() > 1
-        && let Some(mask) = masks
+    if masks.len() > 1 {
+        if !pin_symmetric {
+            let union = masks.into_iter().fold(0, |all, mask| all | mask);
+            return (union, DualCcdMode::SymmetricDualCcdUnpinned);
+        }
+        if let Some(mask) = masks
             .iter()
             .copied()
             .find(|mask| mask.count_ones() >= CONSOLE_PROCESSORS as u32)
-    {
-        return mask;
+        {
+            return (mask, DualCcdMode::SymmetricDualCcdPinned);
+        }
+        let union = masks.into_iter().fold(0, |all, mask| all | mask);
+        return (union, DualCcdMode::SymmetricDualCcdTooSmall);
     }
-    masks.into_iter().fold(0, |all, mask| all | mask)
+    let mask = masks.into_iter().fold(0, |all, m| all | m);
+    let mode = if has_smaller_fast_l3 {
+        DualCcdMode::AsymmetricX3dPinned
+    } else {
+        DualCcdMode::SingleDomainUnpinned
+    };
+    (mask, mode)
+}
+
+fn largest_cache_mask(caches: &[(u64, u64)], fast: u64) -> u64 {
+    largest_cache_mask_with(caches, fast, single_ccd_enabled())
+}
+
+fn largest_cache_mask_with(caches: &[(u64, u64)], fast: u64, pin_symmetric: bool) -> u64 {
+    select_l3_mask_and_mode(caches, fast, pin_symmetric).0
+}
+
+fn resolve_placement_mode(
+    l3_mode: DualCcdMode,
+    wanted: u64,
+    allowed: u64,
+    min_bound: u32,
+) -> DualCcdMode {
+    if wanted == 0 || wanted == allowed {
+        return l3_mode;
+    }
+    if wanted.count_ones() < min_bound {
+        return DualCcdMode::HybridPcoreUnpinnedLowLp;
+    }
+    if l3_mode == DualCcdMode::SingleDomainUnpinned {
+        DualCcdMode::PinnedFastClass
+    } else {
+        l3_mode
+    }
 }
 
 /// Pure dual-CCD topology detector (Wave C.2 Wall V2-2): given `(size, mask)` L3
@@ -380,7 +448,7 @@ pub(super) fn dual_ccd_masks() -> Option<(u64, u64)> {
 /// sizes differ, or one sufficiently large domain when equal-sized L3 caches
 /// span multiple CCDs; otherwise all of that class. `None` where the host
 /// does not describe its cores or has several processor groups.
-fn better() -> Option<u64> {
+fn better_with_mode() -> Option<(u64, DualCcdMode)> {
     /// A cache's entry: its level at 8, its size at 12, its processors'
     /// mask at 40 and their group at 48.
     const ENTRY: usize = 56;
@@ -403,6 +471,7 @@ fn better() -> Option<u64> {
         .collect();
     if fast != all_mask && !fast_l3_coverage_ok(&raw_caches, fast) {
         tracing::info!(
+            placement_dual_ccd_mode = DualCcdMode::SingleDomainUnpinned.as_str(),
             "thread placement: uneven or unknown L3 cache coverage over fastest core class; leaving threads unbound"
         );
         return None;
@@ -411,8 +480,8 @@ fn better() -> Option<u64> {
         .into_iter()
         .filter(|&(size, _)| size != 0)
         .collect();
-    let under = largest_cache_mask(&caches, fast);
-    Some(if under & fast != 0 { under & fast } else { fast })
+    let (under, l3_mode) = select_l3_mask_and_mode(&caches, fast, single_ccd_enabled());
+    Some((if under & fast != 0 { under & fast } else { fast }, l3_mode))
 }
 
 /// What `LARP_CORES` asks for (the module's text).
@@ -1079,16 +1148,23 @@ fn chosen() -> Option<usize> {
         tracing::warn!("thread placement: the host would not say the process's processors; nothing is bound");
         return None;
     }
-    let Some(better) = better() else {
-        tracing::info!("thread placement: the host does not describe its cores in one group; nothing is bound");
+    let Some((better, l3_mode)) = better_with_mode() else {
+        tracing::info!(
+            placement_dual_ccd_mode = DualCcdMode::SingleDomainUnpinned.as_str(),
+            "thread placement: the host does not describe its cores in one group; nothing is bound"
+        );
         return None;
     };
+    let min_bound = min_bound_threads(single_ccd_enabled());
     // (Inside what the process was started with, plus optional disjoint `LARP_CORES_E_SHARE` overflow.)
     let overflow_e = overflow_lesser_cores_mask(allowed as u64);
     let wanted = (better | overflow_e) & allowed as u64;
+    let placement_dual_ccd_mode =
+        resolve_placement_mode(l3_mode, wanted, allowed as u64, min_bound).as_str();
     if wanted == 0 || wanted == allowed as u64 {
         tracing::info!(
             processors = listed(allowed as u64),
+            placement_dual_ccd_mode,
             "thread placement: the host's cores are all alike to the process; nothing is bound"
         );
         return None;
@@ -1102,12 +1178,12 @@ fn chosen() -> Option<usize> {
     // W20C-1: avoid squeezing 14+ title threads onto <12T hybrid P-core clusters
     // (keeps 6C/12T+ X3D V-Cache CCDs pinned while leaving 4P/8T and 8P/8T unbound
     // unless `LARP_PIN_SYMMETRIC=1` opts back in to the old 8T floor).
-    let min_bound = min_bound_threads(single_ccd_enabled());
     if wanted.count_ones() < min_bound {
         tracing::info!(
             bound = listed(wanted),
             count = wanted.count_ones(),
             min = min_bound,
+            placement_dual_ccd_mode,
             "thread placement: too few better logical processors to hold the title alone; nothing is bound"
         );
         return None;
@@ -1115,6 +1191,7 @@ fn chosen() -> Option<usize> {
     tracing::info!(
         bound = listed(wanted),
         free = listed(allowed as u64),
+        placement_dual_ccd_mode,
         "thread placement: the title's threads and the layer's frame threads are bound to the host's better cores \
          as each starts; every other thread (pipeline compiles, the layer's writers, storage and XMA, the host \
          libraries' threads) runs on all of the process's processors"
@@ -2041,9 +2118,51 @@ fn min_bound_threads(pin_symmetric: bool) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::{
-        CONSOLE_PROCESSORS, largest_cache_mask, largest_cache_mask_with, min_bound_threads,
-        parse_pin_symmetric,
+        CONSOLE_PROCESSORS, DualCcdMode, largest_cache_mask, largest_cache_mask_with,
+        min_bound_threads, parse_pin_symmetric, resolve_placement_mode, select_l3_mask_and_mode,
     };
+
+    #[test]
+    fn dual_ccd_mode_classification_and_hybrid_floor() {
+        let first = 0xFFFFu64;
+        let second = 0xFFFF_0000u64;
+        assert_eq!(
+            select_l3_mask_and_mode(&[(32, second), (32, first)], first | second, false),
+            (first | second, DualCcdMode::SymmetricDualCcdUnpinned)
+        );
+        assert_eq!(
+            select_l3_mask_and_mode(&[(32, second), (32, first)], first | second, true),
+            (first, DualCcdMode::SymmetricDualCcdPinned)
+        );
+        let twelve_a = 0x0FFFu64;
+        let twelve_b = 0x0FFF_0000u64;
+        assert_eq!(
+            select_l3_mask_and_mode(&[(32, twelve_a), (32, twelve_b)], twelve_a | twelve_b, true),
+            (twelve_a | twelve_b, DualCcdMode::SymmetricDualCcdTooSmall)
+        );
+        assert_eq!(
+            select_l3_mask_and_mode(&[(96, second), (32, first)], first | second, false),
+            (second, DualCcdMode::AsymmetricX3dPinned)
+        );
+        assert_eq!(
+            resolve_placement_mode(DualCcdMode::SymmetricDualCcdUnpinned, first | second, first | second, 12),
+            DualCcdMode::SymmetricDualCcdUnpinned
+        );
+        assert_eq!(
+            resolve_placement_mode(DualCcdMode::SingleDomainUnpinned, 0xFF, 0xFFFF, 12),
+            DualCcdMode::HybridPcoreUnpinnedLowLp
+        );
+        assert_eq!(
+            resolve_placement_mode(DualCcdMode::SingleDomainUnpinned, 0x0FFF, 0xFFFF, 12),
+            DualCcdMode::PinnedFastClass
+        );
+        assert_eq!(
+            resolve_placement_mode(DualCcdMode::AsymmetricX3dPinned, 0x0FFF, 0x0FFF_FFFF, 12),
+            DualCcdMode::AsymmetricX3dPinned
+        );
+        assert_eq!(DualCcdMode::SymmetricDualCcdUnpinned.as_str(), "symmetric_dual_ccd_unpinned");
+        assert_eq!(DualCcdMode::HybridPcoreUnpinnedLowLp.as_str(), "hybrid_pcore_unpinned_low_lp");
+    }
 
     #[test]
     fn symmetric_l3_domains_stay_unioned_by_default_and_pin_only_when_opted_in() {
