@@ -43,7 +43,6 @@ use larp_gpu::mips::Destination;
 mod destinations;
 mod ioring;
 mod notice;
-mod prefetch;
 mod retry;
 mod reuse;
 mod scratch;
@@ -2019,9 +2018,6 @@ fn hint_low_io_priority(reader: &std::fs::File) {
 struct File {
     path: String,
     file: std::fs::File,
-    /// Best-effort read-ahead mapping (`20-tequila`, `LARP_DSTORAGE_PREFETCH`).
-    #[cfg(windows)]
-    mapping: prefetch::Mapping,
     /// `FILE_FLAG_OVERLAPPED` reopened handle for Win11 `IoRing` reads so all 8
     /// worker threads execute concurrently without serializing on the Windows
     /// kernel synchronous `FILE_OBJECT->Lock` (`file` stays synchronous for `seek_read`).
@@ -2100,8 +2096,6 @@ impl File {
         Self {
             path,
             file,
-            #[cfg(windows)]
-            mapping: prefetch::Mapping::default(),
             overlapped,
             overlapped_low: OnceLock::new(),
             unbuffered,
@@ -3893,19 +3887,6 @@ fn burst_boost_enabled(pending: usize) -> bool {
     )
 }
 
-/// Best-effort `PrefetchVirtualMemory` read-ahead of the next queued file read.
-/// Stage 3.5: default OFF (`LARP_DSTORAGE_PREFETCH=1` opts in) because
-/// `MapViewOfFile` + `UnmapViewOfFile` per read locks the process VAD tree and
-/// forces cross-core TLB shootdowns while Win11 IoRing already pipelines NVMe I/O.
-fn prefetch_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var("LARP_DSTORAGE_PREFETCH")
-            .ok()
-            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
-    })
-}
-
 const BURST_BOOST_PENDING: usize = 4;
 const BURST_BOOST_PENDING_LOAD: usize = 8;
 const WORLD_LOAD_SETTLE: std::time::Duration = std::time::Duration::from_secs(5);
@@ -4608,7 +4589,6 @@ fn execute_batch_slot(
     job: &Job,
     slot: Option<BatchSlot>,
     batch_op_results: &[Result<usize, HRESULT>],
-    next: Option<&Request>,
     mip_normal: bool,
     cache_io_skipped: bool,
     non_ioring: bool,
@@ -4656,7 +4636,7 @@ fn execute_batch_slot(
                 }
                 Ok(Served::Stored)
             } else {
-                execute_with_preread(&job.request, job.into.as_ref(), next, None)
+                execute_with_preread(&job.request, job.into.as_ref(), None)
             }
         }
         Some(BatchSlot::StoreRecord { loc, buf, len, op }) => {
@@ -4706,7 +4686,7 @@ fn execute_batch_slot(
                 }
                 res
             } else {
-                execute_with_preread(&job.request, job.into.as_ref(), next, None)
+                execute_with_preread(&job.request, job.into.as_ref(), None)
             };
             give_back = SlotGiveBack::Retained(buf, len);
             out
@@ -4764,7 +4744,7 @@ fn execute_batch_slot(
                 }
                 res
             } else {
-                execute_with_preread(&job.request, job.into.as_ref(), next, None)
+                execute_with_preread(&job.request, job.into.as_ref(), None)
             };
             give_back = SlotGiveBack::Aligned(buf, range.len);
             out
@@ -4774,7 +4754,6 @@ fn execute_batch_slot(
                 Ok(_) => execute_with_preread_inner(
                     &job.request,
                     job.into.as_ref(),
-                    next,
                     Some(&buf[..len]),
                     cache_io_skipped,
                     non_ioring,
@@ -4792,7 +4771,6 @@ fn execute_batch_slot(
                     execute_with_preread_inner(
                         &job.request,
                         job.into.as_ref(),
-                        next,
                         Some(view),
                         cache_io_skipped,
                         non_ioring,
@@ -4806,7 +4784,6 @@ fn execute_batch_slot(
         None => execute_with_preread_inner(
             &job.request,
             job.into.as_ref(),
-            next,
             None,
             cache_io_skipped,
             non_ioring,
@@ -4836,7 +4813,6 @@ fn work(
     let shield_on = shield_enabled() && !shield_burst && shield_reader < 2;
     let mut is_below_normal = false;
     let mut backlog_unpinned = false;
-    let do_prefetch = prefetch_enabled();
     let ntreadfile_hooked = ioring::ntreadfile_hooked();
     let use_ioring = !ntreadfile_hooked && ioring_v3_enabled();
     let mip_normal = mip_normal_priority_enabled();
@@ -4862,7 +4838,7 @@ fn work(
         // syscalls while holding the mutex.
         let mut pending_starved = false;
         let mut pending_finished = false;
-        let next = {
+        let pending = {
             let mut lanes = scheduler.lock();
             if detile_staging > 0 {
                 lanes.staged -= std::mem::take(&mut detile_staging);
@@ -4971,24 +4947,14 @@ fn work(
                     &mut batch,
                 );
             }
-            let next = if do_prefetch && batch.len() == 1 {
-                lanes
-                    .lanes
-                    .get(&batch[0].lane)
-                    .and_then(|l| l.reads.front())
-                    .map(|r| r.1.request)
-            } else {
-                None
-            };
             let pending: usize = lanes.lanes.values().map(|l| l.reads.len()).sum();
             LAST_PENDING_READS.store(pending, Ordering::Relaxed);
             if drop_in_play {
                 backlog_unpinned = next_backlog_unpinned(backlog_unpinned, pending, unpin_pending);
             }
             idle_since = None;
-            (next, pending)
+            pending
         };
-        let (next, pending) = next;
         wake_status_addrs(&mut wakes);
         if pending_starved {
             scheduler.work.notify_all();
@@ -5739,7 +5705,6 @@ fn work(
                                 &job,
                                 slot,
                                 &ops,
-                                None,
                                 mip_normal,
                                 skipped,
                                 !use_ioring,
@@ -5756,7 +5721,6 @@ fn work(
                             &job,
                             slot,
                             &ops,
-                            None,
                             mip_normal,
                             skipped,
                             !use_ioring,
@@ -5777,7 +5741,6 @@ fn work(
                     &job,
                     slot,
                     &batch_op_results,
-                    next.as_ref(),
                     mip_normal,
                     skipped,
                     !use_ioring,
@@ -5822,7 +5785,6 @@ fn work(
                     &job,
                     slot,
                     &batch_op_results,
-                    next.as_ref(),
                     mip_normal,
                     cache_skipped,
                     !use_ioring,
@@ -6685,37 +6647,6 @@ impl Request {
         (self.options & !(ZLIB | BCPACK) == 0 && !self.source.is_null())
             .then(|| self.source.cast_mut().cast())
     }
-
-    /// Best-effort OS page-cache prefetch for `next` if it reads the same
-    /// file we already hold pinned (`20-tequila`).
-    fn prefetch_next(&self, next: &Request) {
-        #[cfg(windows)]
-        {
-            let Some(file) = self.file_source() else {
-                return;
-            };
-            // The next request may already have completed. Only our own file is pinned.
-            if next.file_source() != Some(file)
-                || next.destination.is_null()
-                || (next.options == 0 && next.source_size > next.destination_size)
-            {
-                return;
-            }
-            // SAFETY: this queued request holds the file reference until `release_file`.
-            let entry = &unsafe { &*file }.state;
-            let Some(id) = entry.id.as_ref() else {
-                return;
-            };
-            if store_wanted(next, Some(id)).is_some_and(|wanted| wanted.may_be_cached()) {
-                return;
-            }
-            entry
-                .mapping
-                .hint(&entry.file, id.size, next.offset, next.source_size);
-        }
-        #[cfg(not(windows))]
-        let _ = next;
-    }
 }
 
 /// A queued read request, holding a reference on its file source (if any) so
@@ -7099,16 +7030,14 @@ fn fail(request: &Request, hr: HRESULT, why: &str) -> HRESULT {
 fn execute_with_preread(
     request: &Request,
     into: Option<&Destination>,
-    next: Option<&Request>,
     preread: Option<&[u8]>,
 ) -> Result<Served, HRESULT> {
-    execute_with_preread_inner(request, into, next, preread, false, false)
+    execute_with_preread_inner(request, into, preread, false, false)
 }
 
 fn execute_with_preread_inner(
     request: &Request,
     into: Option<&Destination>,
-    next: Option<&Request>,
     preread: Option<&[u8]>,
     cache_io_skipped: bool,
     non_ioring: bool,
@@ -7309,7 +7238,6 @@ fn execute_with_preread_inner(
     }
     let mut kept = None;
     let mut cache_bytes: Option<Arc<[u8]>> = None;
-    let mut prefetched = false;
     let mut preread_once = preread;
     let mut decode = |raw_override: Option<&[u8]>, allow_adler_retry: bool| -> Result<(), HRESULT> {
         kept = None;
@@ -7325,12 +7253,6 @@ fn execute_with_preread_inner(
         } else {
             unpacked_source(request, bc, &mut source_slot, &mut bounce_slot)?
         };
-        if !prefetched {
-            prefetched = true;
-            if let Some(next) = next {
-                request.prefetch_next(next);
-            }
-        }
         let records = bcpack::records_len(bc, size).and_then(|len| records.get(len));
         stats::timed(Phase::Write, || {
             into_destination(request, into, size, |out| {
@@ -9434,37 +9356,6 @@ mod queue_tests {
         assert!(read_uncached_at(&file, 0, UNCACHED_RETRY_MAX + 1).is_err());
         drop(file);
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn prefetch_uses_only_the_running_reads_file_reference() {
-        let file = std::fs::File::open(std::env::current_exe().unwrap()).unwrap();
-        let id = store::FileId::of("test.exe", &file).unwrap();
-        let source = Instance::create(
-            Object::new("dstorage file", &FILE_VTABLE),
-            File::new("test.exe".to_owned(), file, None, Some(id)),
-        );
-        let mut destination = [0xa5u8; 16];
-        let req = Request {
-            options: 0,
-            destination: destination.as_mut_ptr().cast(),
-            _page_offset: 0,
-            destination_size: destination.len() as u32,
-            source,
-            offset: 0,
-            source_size: 2,
-            intermediate_size: 0,
-            tag: 0,
-            name: std::ptr::null(),
-        };
-        let running = QueuedRequest::new(req);
-        let queued = QueuedRequest::new(req);
-        let snapshot = queued.request;
-        assert_eq!(release(source.cast::<Instance<File>>()), 2);
-        drop(queued);
-        running.prefetch_next(&snapshot);
-        assert_eq!(destination, [0xa5; 16]);
-        drop(running);
     }
 
     // Standard RFC 1950 zlib encoding of b"hello world":
@@ -11667,7 +11558,6 @@ mod queue_tests {
                 &req,
                 Some(&Destination::Title),
                 None,
-                None,
                 false,
                 true,
             );
@@ -11681,7 +11571,6 @@ mod queue_tests {
             let res2 = execute_with_preread_inner(
                 &req,
                 Some(&Destination::Title),
-                None,
                 None,
                 true,
                 true,
