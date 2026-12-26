@@ -344,6 +344,8 @@ struct Piece {
 }
 
 pub(crate) use larp_vram::{DedupMiss, GeometrySlabIndex, SlabProbe, is_gpu_only_decommit_bind, is_gpu_writable_bind};
+// Bucket 4 tombstone: old bind=9 decommit canary deleted (`970m-lead` proved 0 callers in VRAM
+// interval-dedup; routed CPU-read `bind=9` `VB|SRV` pages to `MEM_DECOMMIT`, causing 256+ READ faults in 2-3 ms).
 
 /// Read-only aliased buffer object sharing a live master piece's VRAM with
 /// 0 upload bytes and 0 extra allocation (`FN2-MEM.2`).
@@ -358,12 +360,32 @@ struct AliasView {
     used: usize,
 }
 
-/// `LARP_PIECES_INTERVAL_DEDUP` (default ON; `0`/`off`/`false`/`no` disables):
-/// aliases overlapping immutable read-only `Kind::Placed` buffer objects in the
-/// same `pager` block generation onto one master piece (`FN2-MEM.2`).
-#[inline(always)]
-const fn interval_dedup_enabled() -> bool {
-    true
+#[cfg(test)]
+thread_local! {
+    static VRAM_DEDUP_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `LARP_PIECES_VRAM_DEDUP=0` (1-release kill-switch, default ON):
+/// aliases overlapping immutable read-only `Kind::Placed` / `Kind::Other`
+/// buffer objects in the same `pager` block generation onto one VRAM master
+/// piece (`0` CPU `MEM_DECOMMIT` involvement, `0` extra upload bytes).
+#[inline]
+pub(crate) fn vram_dedup_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(v) = VRAM_DEDUP_HERE.get() {
+        return v;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !std::env::var("LARP_PIECES_VRAM_DEDUP").is_ok_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+        });
+        tracing::info!(
+            on,
+            "pieces: immutable MasterPiece VRAM interval deduplication (LARP_PIECES_VRAM_DEDUP)"
+        );
+        on
+    })
 }
 
 /// Only non-empty read-only `Kind::Placed` / `Kind::Other` buffers (never
@@ -378,43 +400,8 @@ const fn is_interval_dedup_eligible(kind: Kind, bind: u16, len: usize) -> bool {
     larp_vram::is_interval_dedup_eligible_flags(matches!(kind, Kind::Placed | Kind::Other), bind, len)
 }
 
-#[cfg(test)]
-thread_local! {
-    static BIND9_DEDUP_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
-}
-
-/// `LARP_PIECES_DEDUP_BIND9=1` (opt-in diagnostic canary, default OFF):
-/// admits `bind=9` (`VERTEX_BUFFER | SHADER_RESOURCE`) placed pieces into the
-/// pure-GPU dedup/decommit canary path for 16 GB RAM verification (`FN2-MEM.2`).
-#[inline]
-pub(crate) fn bind9_dedup_enabled() -> bool {
-    #[cfg(test)]
-    if let Some(v) = BIND9_DEDUP_HERE.get() {
-        return v;
-    }
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = std::env::var("LARP_PIECES_DEDUP_BIND9").is_ok_and(|v| {
-            matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
-        });
-        if on {
-            tracing::warn!(
-                "pieces: LARP_PIECES_DEDUP_BIND9=1 diagnostic canary enabled for bind=9 placed buffers"
-            );
-        }
-        on
-    })
-}
-
-#[inline]
-fn is_gpu_only_decommit_or_canary(bind: u16) -> bool {
-    is_gpu_only_decommit_bind(bind) || (bind == 9 && bind9_dedup_enabled())
-}
-
 const BIND_HIST_SLOTS: usize = 16;
 static PIECES_MADE_TOTAL: AtomicU64 = AtomicU64::new(0);
-static PIECES_BIND9_ELIGIBLE_BYTES: AtomicU64 = AtomicU64::new(0);
-static PIECES_BIND9_DEDUP_BYTES: AtomicU64 = AtomicU64::new(0);
 static KIND_COUNTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 static BIND_HIST_KEYS: [AtomicU32; BIND_HIST_SLOTS] = [const { AtomicU32::new(u32::MAX) }; BIND_HIST_SLOTS];
 static BIND_HIST_VALS: [AtomicU64; BIND_HIST_SLOTS] = [const { AtomicU64::new(0) }; BIND_HIST_SLOTS];
@@ -427,6 +414,7 @@ static DEDUP_MISS_BIND: AtomicU64 = AtomicU64::new(0);
 static DEDUP_MISS_PARTIAL: AtomicU64 = AtomicU64::new(0);
 static DEDUP_MISS_REVERSE: AtomicU64 = AtomicU64::new(0);
 static DEDUP_MISS_NOT_UPLOADED: AtomicU64 = AtomicU64::new(0);
+static DEDUP_MISS_GEN_MISMATCH: AtomicU64 = AtomicU64::new(0);
 static DEDUP_MISS_NO_MASTER: AtomicU64 = AtomicU64::new(0);
 static GPU_ONLY_CALLS: AtomicU64 = AtomicU64::new(0);
 static GPU_ONLY_SKIP_GAP: AtomicU64 = AtomicU64::new(0);
@@ -528,14 +516,6 @@ pub(crate) fn dedup_stage0_stats() -> (u64, u64) {
     (DEDUP_HITS.load(Relaxed), DEDUP_BYTES.load(Relaxed))
 }
 
-/// Stage 0 `(pieces_bind9_eligible_bytes, pieces_bind9_dedup_bytes)` canary totals (`FN2-MEM.2`).
-pub(crate) fn bind9_stage0_stats() -> (u64, u64) {
-    (
-        PIECES_BIND9_ELIGIBLE_BYTES.load(Relaxed),
-        PIECES_BIND9_DEDUP_BYTES.load(Relaxed),
-    )
-}
-
 /// Stage 0 `(no_gen, kind, bind, partial, reverse, not_uploaded)` dedup miss totals (`FN2-MEM.2`).
 pub(crate) fn dedup_miss_stage0_stats() -> (u64, u64, u64, u64, u64, u64) {
     (
@@ -569,6 +549,7 @@ fn emit_mem_singletruth() {
     let hits = DEDUP_HITS.load(Relaxed);
     let dedup_bytes = DEDUP_BYTES.load(Relaxed);
     let (m_no_gen, m_kind, m_bind, m_partial, m_reverse, m_not_uploaded) = dedup_miss_stage0_stats();
+    let m_gen_mismatch = DEDUP_MISS_GEN_MISMATCH.load(Relaxed);
     let m_no_master = DEDUP_MISS_NO_MASTER.load(Relaxed);
     let total = PIECES_MADE_TOTAL.load(Relaxed);
     let k0 = KIND_COUNTS[0].load(Relaxed);
@@ -576,22 +557,23 @@ fn emit_mem_singletruth() {
     let k2 = KIND_COUNTS[2].load(Relaxed);
     let binds = format_bind_hist();
     let (decommit_pages, decommit_mib) = crate::pager::decommit_stage0_stats();
+    let pager_decommitted_mb = crate::pager::decommitted_mb_total();
     let (gpu_only_pages, gpu_only_mib) = crate::pager::gpu_only_decommit_stage0_stats();
     let (skip_not_gpu, skip_cpu_lock, skip_inflight) = crate::pager::gpu_only_skip_stats();
     let gpu_calls = GPU_ONLY_CALLS.load(Relaxed);
     let gpu_skip_gap = GPU_ONLY_SKIP_GAP.load(Relaxed);
     let gpu_skip_bind = GPU_ONLY_SKIP_BIND.load(Relaxed);
-    let (b9_elig, b9_dedup) = bind9_stage0_stats();
     let (fresh_discarded, fresh_calls, fresh_refused) = crate::pager::fresh_stage0_stats();
     let copy_waits = crate::mips::copy_stream_flying_waits();
+    let kept_slots_swept = crate::descriptor::host::kept_slots_swept();
     tracing::info!(
         "mem_singletruth: pieces_dedup_hits={hits} pieces_dedup_bytes={dedup_bytes} \
-         pieces_bind9_eligible_bytes={b9_elig} pieces_bind9_dedup_bytes={b9_dedup} \
-         copy_stream_flying_waits={copy_waits} \
+         copy_stream_flying_waits={copy_waits} kept_slots_swept={kept_slots_swept} \
          dedup_miss_no_gen={m_no_gen} dedup_miss_kind={m_kind} dedup_miss_bind={m_bind} \
          dedup_miss_partial={m_partial} dedup_miss_reverse={m_reverse} dedup_miss_not_uploaded={m_not_uploaded} \
-         dedup_miss_no_master={m_no_master} \
+         dedup_miss_gen_mismatch={m_gen_mismatch} dedup_miss_no_master={m_no_master} \
          pager_decommit_pages={decommit_pages} pager_decommit_mib={decommit_mib} \
+         pager_decommitted_mb={pager_decommitted_mb} \
          gpu_only_pages={gpu_only_pages} gpu_only_mib={gpu_only_mib} \
          pieces_total={total} kinds=[{k0},{k1},{k2}] binds=[{binds}] \
          gpu_only_calls={gpu_calls} gpu_only_skip_not_gpu={skip_not_gpu} \
@@ -1269,6 +1251,38 @@ impl State {
         self.masters_by_gen.invalidate_overlapping(a, b);
     }
 
+    /// Zero-allocation check for whether a live eligible master overlaps
+    /// `[system, system + len)` under a different `pager_block_gen` (diagnostic
+    /// counter only; never bypasses epoch matching).
+    fn has_live_gen_mismatch(&self, pager_block_gen: u64, system: usize, len: usize) -> bool {
+        if pager_block_gen == 0 || len == 0 {
+            return false;
+        }
+        let Some(end) = system.checked_add(len) else {
+            return false;
+        };
+        let first = system / REACH;
+        let last = (end - 1) / REACH;
+        for part in first..=last {
+            let Some(there) = self.by_system.get(&part) else { continue };
+            for &entry in there {
+                if !entry.meets(system, end) {
+                    continue;
+                }
+                if let Some(p) = self.pieces.get(&entry.address)
+                    && p.pager_block_gen != 0
+                    && p.pager_block_gen != pager_block_gen
+                    && p.owner_alive
+                    && !p.written
+                    && is_interval_dedup_eligible(p.kind, p.bind, p.used)
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     /// Probes `masters_by_gen` via `larp_vram::GeometrySlabIndex` for a live
     /// immutable master piece covering `[system, system + len)`.
     fn try_alias_attempt(
@@ -1838,10 +1852,7 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
     let began = std::time::Instant::now();
     let kind = kind_of(vtable);
     record_piece_made_stage0(kind, bind);
-    if kind == Kind::Placed && bind == 9 && len > 0 {
-        PIECES_BIND9_ELIGIBLE_BYTES.fetch_add(len as u64, Relaxed);
-    }
-    let dedup_on = interval_dedup_enabled();
+    let dedup_on = vram_dedup_enabled();
     // Query pager generation strictly BEFORE acquiring `STATE.write()` (zero lock inversion).
     let pager_block_gen = if !dedup_on {
         0
@@ -1903,9 +1914,6 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
                     }
                     DEDUP_HITS.fetch_add(1, Relaxed);
                     DEDUP_BYTES.fetch_add(len as u64, Relaxed);
-                    if bind == 9 {
-                        PIECES_BIND9_DEDUP_BYTES.fetch_add(len as u64, Relaxed);
-                    }
                     LAST_MADE_OBJECT.with(|c| c.set((alias_addr, object)));
                     maybe_log_mem_singletruth();
                     #[cfg(feature = "diagnostics")]
@@ -1919,7 +1927,11 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
                     record_dedup_miss(&DEDUP_MISS_PARTIAL);
                 }
                 AliasAttempt::Miss(None) => {
-                    DEDUP_MISS_NO_MASTER.fetch_add(1, Relaxed);
+                    if s.has_live_gen_mismatch(pager_block_gen, system, len) {
+                        DEDUP_MISS_GEN_MISMATCH.fetch_add(1, Relaxed);
+                    } else {
+                        DEDUP_MISS_NO_MASTER.fetch_add(1, Relaxed);
+                    }
                 }
                 AliasAttempt::Pending { .. } => {}
             }
@@ -2310,12 +2322,9 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
     if uploaded
         && kind == Kind::Placed
         && len > 0
-        && is_gpu_only_decommit_or_canary(bind)
+        && is_gpu_only_decommit_bind(bind)
         && crate::pager::decommit_gpu_only_enabled()
     {
-        if bind == 9 {
-            PIECES_BIND9_DEDUP_BYTES.fetch_add(len as u64, Relaxed);
-        }
         GPU_ONLY_CALLS.fetch_add(1, Relaxed);
         let p_start = system & !(crate::pager::PAGE - 1);
         if let Some(raw_end) = system.checked_add(len) {
@@ -2400,7 +2409,7 @@ fn page_may_complete_gpu_only(page_addr: usize, page_len: usize, has_soft_decomm
             return false;
         };
         if p.kind != Kind::Placed
-            || !is_gpu_only_decommit_or_canary(p.bind)
+            || !is_gpu_only_decommit_bind(p.bind)
             || p.written
             || !p.ready.load(Ordering::Acquire)
         {
@@ -2454,7 +2463,7 @@ fn plan_gpu_only_page_in(
     for &addr in &meeting {
         let p = s.pieces.get(&addr)?;
         if p.kind != Kind::Placed
-            || !is_gpu_only_decommit_or_canary(p.bind)
+            || !is_gpu_only_decommit_bind(p.bind)
             || p.written
             || !p.ready.load(Ordering::Acquire)
         {
@@ -2975,10 +2984,8 @@ pub(crate) fn filled(system: usize, len: usize) {
         meeting
             .into_iter()
             .filter_map(|address| {
-                #[cfg(feature = "diagnostics")]
                 let p = s.pieces.get_mut(&address)?;
-                #[cfg(not(feature = "diagnostics"))]
-                let p = s.pieces.get(&address)?;
+                p.pager_block_gen = 0;
                 #[cfg(feature = "diagnostics")]
                 if p.bound {
                     add(FILLED_BOUND, 1);
@@ -4403,21 +4410,28 @@ mod tests {
     }
 
     #[test]
-    fn bind9_canary_gates_decommit_only_when_enabled() {
-        let page = 0x40_1000_0000usize;
-        let len = 0x10000usize;
+    fn vram_dedup_kill_switch_and_writable_or_gen_mismatch_rejection() {
+        let base = 0x50_0000usize;
         let mut s = State::default();
-        insert_placed_master(&mut s, 0x70000, 90, 0xF400, page, len, 9, Kind::Placed, 34);
-        let table = RwLock::new(Some(s));
-
-        BIND9_DEDUP_HERE.set(Some(false));
+        insert_placed_master(&mut s, 0x88000, 100, 0xC100, base, 0x8000, 0x1 | 0x8, Kind::Placed, 42);
+        // Overlapping non-writable sub-range hits cleanly with exact offset (0 CPU MEM_DECOMMIT).
+        assert_eq!(s.try_alias_from_master(0xC101, 0x9, 42, base + 0x400, 0x2000), Some(0x88400));
+        assert_eq!(s.pieces.get(&0x88000).unwrap().alias_refs, 1);
+        // Mismatched gen is detected by diagnostic probe and rejected by alias lookup.
+        assert!(s.has_live_gen_mismatch(43, base + 0x400, 0x2000));
+        assert_eq!(s.try_alias_from_master(0xC102, 0x9, 43, base + 0x400, 0x2000), None);
+        // Marking piece written rejects further aliasing and drops mismatch signal.
+        s.pieces.get_mut(&0x88000).unwrap().written = true;
+        s.unregister_master(42, 0x88000, 100);
+        assert!(!s.has_live_gen_mismatch(43, base + 0x400, 0x2000));
+        assert_eq!(s.try_alias_from_master(0xC103, 0x9, 42, base + 0x400, 0x2000), None);
+        // Kill-switch thread-local override.
+        VRAM_DEDUP_HERE.set(Some(false));
+        assert!(!vram_dedup_enabled());
+        VRAM_DEDUP_HERE.set(Some(true));
+        assert!(vram_dedup_enabled());
+        VRAM_DEDUP_HERE.set(None);
+        // `bind=9` is NEVER eligible for CPU pager MEM_DECOMMIT.
         assert!(!is_gpu_only_decommit_bind(9));
-        assert_eq!(apply_gpu_only_decommit_with(&table, page, len, 0, |_, n| n as u64), 0);
-        assert!(!table.read().unwrap().as_ref().unwrap().pieces.get(&0x70000).unwrap().decommitted);
-
-        BIND9_DEDUP_HERE.set(Some(true));
-        assert_eq!(apply_gpu_only_decommit_with(&table, page, len, 0, |_, n| n as u64), len as u64);
-        assert!(table.read().unwrap().as_ref().unwrap().pieces.get(&0x70000).unwrap().decommitted);
-        BIND9_DEDUP_HERE.set(None);
     }
 }

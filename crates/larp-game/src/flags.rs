@@ -756,6 +756,7 @@ define_larp_flags! {
     "LARP_PANEL_ADVANCED_INFO" => FlagCategory::UserSetting,
     "LARP_HEAPFEED_L0_DIRECT" => FlagCategory::BurnIn { expires: "8.0" },
     "LARP_PAGER_DECOMMIT_GPU_ONLY" => FlagCategory::HwTier,
+    "LARP_PIECES_VRAM_DEDUP" => FlagCategory::BurnIn { expires: "8.0" },
     "LARP_DECOMMIT_GEOMETRY" => FlagCategory::HwTier,
     "LARP_VIRTUAL_MIPS" => FlagCategory::BurnIn { expires: "8.0" },
     "LARP_RG_TRANSIENT_ALIAS" => FlagCategory::BurnIn { expires: "8.0" },
