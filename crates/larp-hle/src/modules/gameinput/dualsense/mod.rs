@@ -605,13 +605,14 @@ fn report(block: &[u8; EFFECTS], bluetooth: bool) -> Vec<u8> {
     r[0] = 0x31;
     r[2] = 0x10;
     r[3..3 + EFFECTS].copy_from_slice(block);
+    speaker::apply_bt_zero_enum_led(&mut r[3..3 + EFFECTS]);
     let crc = crc32(&[&[0xa2], &r[..74]]);
     r[74..].copy_from_slice(&crc.to_le_bytes());
     r
 }
 
 /// CRC-32 (IEEE) over `parts` in order.
-fn crc32(parts: &[&[u8]]) -> u32 {
+pub(super) fn crc32(parts: &[&[u8]]) -> u32 {
     let mut crc = !0u32;
     for &byte in parts.iter().flat_map(|p| p.iter()) {
         crc ^= u32::from(byte);
@@ -729,6 +730,8 @@ mod tests {
         let bt = report(&block, true);
         assert_eq!(bt.len(), 78);
         assert_eq!(bt[..4], [0x31, 0x00, 0x10, 0x0d]);
+        // 0-enum LED enable bit set when Bluetooth lightbar update is active.
+        assert_eq!(bt[3 + speaker::BT_LED_ENABLE_OFFSET], speaker::BT_LED_ENABLE_IMMEDIATE);
         assert_eq!(u32::from_le_bytes(bt[74..].try_into().unwrap()), crc32(&[&[0xa2], &bt[..74]]));
         // The IEEE check value.
         assert_eq!(crc32(&[b"123456789"]), 0xcbf4_3926);

@@ -37,6 +37,7 @@ pub extern "system" fn LarpTitleTlsIndex() -> u32 {
 #[cfg(not(feature = "diagnostics"))]
 mod bigalloc;
 mod census;
+mod check_files;
 mod copyback;
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod cpu_guard;
@@ -73,6 +74,7 @@ mod record_room;
 mod reverb_free;
 mod run;
 mod safe_mode;
+mod script_play;
 mod shader;
 mod startup_report;
 mod stream_speed;
@@ -610,6 +612,14 @@ enum Command {
     /// Show the paths the environment gives (`LARP_GAME_DIR`,
     /// `LARP_CACHE_DIR`, `LARP_DATA_DIR`) and check them.
     Config,
+    /// Read-only `.rpf` (`9FPR` / RPF9) archive integrity verifier (`NS3-6.1`).
+    CheckFiles {
+        /// Optional game directory containing `.rpf` archives (defaults to `LARP_GAME_DIR`).
+        folder: Option<PathBuf>,
+        /// Scan every byte of every archive for zero holes or read errors.
+        #[arg(long)]
+        full: bool,
+    },
     /// List connected gamepads (SDL3, XInput, PlayStation HID, Switch HID) and optionally test rumble/LED.
     Pads {
         /// Run a short rumble & DualSense lightbar test on each detected pad.
@@ -1020,6 +1030,13 @@ fn main() -> Result<()> {
             result
         }
         Command::Config => show_config(),
+        Command::CheckFiles { folder, full } => {
+            let code = check_files::run(folder, full);
+            if code != 0 {
+                std::process::exit(code);
+            }
+            Ok(())
+        }
         Command::Pads { test } => {
             larp_hle::modules::gameinput::list_pads(test, &mut |line| println!("{line}"));
             Ok(())
@@ -1257,5 +1274,13 @@ mod precompile_cli_tests {
         let json = larp_game::settings::dump_settings_schema_json();
         assert!(json.starts_with("{\n  \"schema_version\": 1,"));
         assert!(json.contains("\"key\": \"raw_reflections\""));
+    }
+
+    #[test]
+    fn check_files_cli_parses() {
+        let quick = Cli::try_parse_from(["larp", "check-files"]).unwrap();
+        assert!(matches!(quick.command, Command::CheckFiles { folder: None, full: false }));
+        let full = Cli::try_parse_from(["larp", "check-files", "D:\\Games", "--full"]).unwrap();
+        assert!(matches!(full.command, Command::CheckFiles { folder: Some(_), full: true }));
     }
 }

@@ -96,6 +96,55 @@ const PATH_SPEAKER: u8 = 0x30;
 const SPEAKER_PREAMP: u8 = 0x02;
 const AUDIO_CONTROL2: usize = 37;
 
+/// Bluetooth DualSense Opus speaker framing (`0x35`, 142-byte report with IEEE CRC-32;
+/// `W20E-1`, clean-room protocol layout matching report `0x32` header/CRC structure).
+pub(super) const BT_SPEAKER_REPORT_ID: u8 = 0x35;
+pub(super) const BT_SPEAKER_REPORT_LEN: usize = 142;
+pub(super) const BT_SPEAKER_MAX_OPUS: usize = 120;
+const BT_SPEAKER_CRC_AT: usize = BT_SPEAKER_REPORT_LEN - 4;
+/// Offset in the 47-byte `DS5EffectsState_t` block for immediate lightbar LED enable (`0x02`,
+/// 0-enum mode so Bluetooth lightbar updates apply without overwriting player LEDs).
+pub(super) const BT_LED_ENABLE_OFFSET: usize = 41;
+pub(super) const BT_LED_ENABLE_IMMEDIATE: u8 = 0x02;
+
+/// Frames an encoded Opus speaker packet into a 142-byte Bluetooth DualSense `0x35`
+/// output report (`seq` 4-bit sequence, `counter` packet counter, IEEE CRC-32 seeded
+/// with `0xA2`). Returns `None` if `opus_payload` is empty or exceeds [`BT_SPEAKER_MAX_OPUS`].
+#[allow(dead_code)]
+pub(super) fn bt_speaker_opus_0x35_frame(
+    seq: u8,
+    counter: u8,
+    opus_payload: &[u8],
+) -> Option<[u8; BT_SPEAKER_REPORT_LEN]> {
+    if opus_payload.is_empty() || opus_payload.len() > BT_SPEAKER_MAX_OPUS {
+        return None;
+    }
+    let mut r = [0u8; BT_SPEAKER_REPORT_LEN];
+    r[0] = BT_SPEAKER_REPORT_ID;
+    r[1] = (seq & 0x0f) << 4;
+    // Packet 0x11 (sized, 7 bytes): audio path enabled, speaker preamp active.
+    r[2] = 0x80 | 0x11;
+    r[3] = 7;
+    r[4] = 0xfe;
+    r[9] = SPEAKER_PREAMP;
+    r[10] = counter;
+    // Packet 0x15 (sized Opus speaker payload).
+    r[11] = 0x80 | 0x15;
+    r[12] = opus_payload.len() as u8;
+    r[13..13 + opus_payload.len()].copy_from_slice(opus_payload);
+    let crc = super::crc32(&[&[0xa2], &r[..BT_SPEAKER_CRC_AT]]);
+    r[BT_SPEAKER_CRC_AT..].copy_from_slice(&crc.to_le_bytes());
+    Some(r)
+}
+
+/// Applies 0-enum LED enable flag on Bluetooth `0x31` effect blocks whenever the
+/// lightbar update flag (`block[1] & 0x04`) is set, leaving player LED bits untouched.
+pub(super) fn apply_bt_zero_enum_led(block: &mut [u8]) {
+    if block.len() >= super::EFFECTS && (block[1] & 0x04) != 0 {
+        block[BT_LED_ENABLE_OFFSET] = BT_LED_ENABLE_IMMEDIATE;
+    }
+}
+
 /// Police-radio emitter route-6 hooks (`LARP_DS_POLICE_RADIO`, default ON;
 /// adapted from `57-larp-more-better` `af6892c`).
 const RADIO_GROUP_STORE: usize = 0xb9_a3bd;
@@ -960,5 +1009,27 @@ mod tests {
         // MainOnly always disables controller speaker.
         owner.headphones_plugged = Some(false);
         assert_eq!(owner.effective_routing(SpeakerRoute::MainOnly), (false, true));
+    }
+
+    #[test]
+    fn bt_opus_0x35_framing_and_zero_enum_led_preserve_crc_and_bounds() {
+        assert!(bt_speaker_opus_0x35_frame(0, 0, &[]).is_none());
+        assert!(bt_speaker_opus_0x35_frame(0, 0, &[0u8; BT_SPEAKER_MAX_OPUS + 1]).is_none());
+        let payload = [0xAAu8, 0xBB, 0xCC, 0xDD];
+        let frame = bt_speaker_opus_0x35_frame(5, 9, &payload).expect("valid 0x35 frame");
+        assert_eq!(frame[0], BT_SPEAKER_REPORT_ID);
+        assert_eq!(frame[1], 0x50);
+        assert_eq!((frame[2], frame[3], frame[4], frame[9], frame[10]), (0x91, 7, 0xfe, SPEAKER_PREAMP, 9));
+        assert_eq!((frame[11], frame[12]), (0x95, 4));
+        assert_eq!(&frame[13..17], &payload);
+        let expected_crc = super::crc32(&[&[0xa2], &frame[..BT_SPEAKER_CRC_AT]]);
+        assert_eq!(u32::from_le_bytes(frame[BT_SPEAKER_CRC_AT..].try_into().unwrap()), expected_crc);
+
+        let mut block = [0u8; super::EFFECTS];
+        apply_bt_zero_enum_led(&mut block);
+        assert_eq!(block[BT_LED_ENABLE_OFFSET], 0);
+        block[1] = 0x04;
+        apply_bt_zero_enum_led(&mut block);
+        assert_eq!(block[BT_LED_ENABLE_OFFSET], BT_LED_ENABLE_IMMEDIATE);
     }
 }

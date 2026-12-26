@@ -14,6 +14,8 @@
 //! shown, the present reads one flag and nothing else is done; nothing runs
 //! on the recording threads.
 
+#[path = "corebusy.rs"]
+pub mod corebusy;
 mod font;
 mod logo;
 mod painted;
@@ -806,6 +808,100 @@ pub fn other_rgb() -> [u8; 3] {
 
 pub fn unnamed_rgb() -> [u8; 3] {
     palette().surface_hover
+}
+
+/// Performance impact tier displayed on F10 setting rows (`NS3-6.1`, clean-room).
+/// Strictly uses Whipped ButterCream & Berry Espresso tokens (`BRAND_AND_UI_STYLE_GUIDE.md`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SettingImpact {
+    Minimal = 1,
+    Low = 2,
+    Medium = 3,
+    High = 4,
+    Heavy = 5,
+}
+
+impl SettingImpact {
+    pub const ALL: [Self; 5] = [
+        Self::Minimal,
+        Self::Low,
+        Self::Medium,
+        Self::High,
+        Self::Heavy,
+    ];
+
+    pub const fn bars(self) -> u8 {
+        self as u8
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Minimal => "Minimal",
+            Self::Low => "Low",
+            Self::Medium => "Medium",
+            Self::High => "High",
+            Self::Heavy => "Heavy",
+        }
+    }
+
+    /// Semantic bar & badge colors derived strictly from [`OverlayPalette`].
+    /// Highlighted chips always pair dark espresso ink (`accent_fg`) with gold fill (`accent`).
+    pub const fn colors(self, p: &OverlayPalette) -> panels::BadgeColors {
+        match self {
+            Self::Minimal | Self::Low => panels::BadgeColors {
+                bg: p.surface,
+                fg: p.ok,
+                border: p.ok,
+            },
+            Self::Medium => panels::BadgeColors {
+                bg: p.accent,
+                fg: p.accent_fg,
+                border: p.accent,
+            },
+            Self::High => panels::BadgeColors {
+                bg: p.surface,
+                fg: p.accent_2,
+                border: p.accent_2,
+            },
+            Self::Heavy => panels::BadgeColors {
+                bg: p.surface_hover,
+                fg: p.danger,
+                border: p.danger,
+            },
+        }
+    }
+
+    /// Builds a compact `Band::Meter` F10 impact row using active ButterCream tokens.
+    pub fn meter_row(self, p: &OverlayPalette) -> Row {
+        let filled = ((u32::from(self.bars()) * 65_535) / 5) as u16;
+        let col = self.colors(p).border;
+        Row {
+            band: Band::Meter {
+                parts: vec![(filled, col)],
+                mark: None,
+                thick: 4,
+            },
+            spans: Vec::new(),
+        }
+    }
+}
+
+/// Computes the WCAG 2.1 relative-luminance contrast ratio between two sRGB RGB triplets.
+pub fn contrast_ratio(a: [u8; 3], b: [u8; 3]) -> f32 {
+    let lin = |c: u8| {
+        let v = f32::from(c) / 255.0;
+        if v <= 0.04045 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    let lum = |rgb: [u8; 3]| 0.2126 * lin(rgb[0]) + 0.7152 * lin(rgb[1]) + 0.0722 * lin(rgb[2]);
+    let (l1, l2) = {
+        let (x, y) = (lum(a), lum(b));
+        if x >= y { (x, y) } else { (y, x) }
+    };
+    (l1 + 0.05) / (l2 + 0.05)
 }
 
 fn tone_with(p: &OverlayPalette, t: Tone) -> [u8; 3] {
@@ -3355,5 +3451,28 @@ mod palette_and_slider_tests {
         assert!(!copy::can_record_ui_draws([copy_hdr], ui_fmt));
         assert!(!copy::can_record_ui_draws([blended, copy_hdr], ui_fmt));
         assert!(!copy::can_record_ui_draws(std::iter::empty(), ui_fmt));
+    }
+
+    #[test]
+    fn buttercream_impact_bars_pass_wcag_contrast_and_brand_tokens() {
+        let p = OverlayPalette::BUTTERCREAM;
+        // Core contrast guardrails: dark espresso on gold (>= 11.4:1), vanilla on espresso (> 16:1).
+        assert!(contrast_ratio(p.accent_fg, p.accent) >= 11.0);
+        assert!(contrast_ratio(p.fg, p.bg) >= 16.0);
+        for impact in SettingImpact::ALL {
+            let c = impact.colors(&p);
+            assert!(
+                contrast_ratio(c.fg, c.bg) >= 4.5,
+                "{:?} contrast below WCAG AA: {:.2}",
+                impact,
+                contrast_ratio(c.fg, c.bg)
+            );
+            // Never emit white text on ButterCream Gold.
+            if c.bg == p.accent {
+                assert_eq!(c.fg, p.accent_fg);
+            }
+            let row = impact.meter_row(&p);
+            assert!(matches!(row.band, Band::Meter { .. }));
+        }
     }
 }
