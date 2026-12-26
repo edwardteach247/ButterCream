@@ -1218,7 +1218,7 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     // Streamline's frame generation (`crate::slfg` or `crate::skodar`) or Intel XeFG tags the same copies.
     let sl_active = crate::slfg::live() && (dlss_chosen() || crate::slfg::generating() != 0);
     let streamline = sl_active || (skodar_asked() && crate::skodar::ready());
-    if !armed() && !(streamline && asked() != 0) && !crate::xefg::on() && !crate::dlssnr::enabled() {
+    if !armed() && !(streamline && asked() != 0) && !crate::xefg::on() && !crate::dlssnr::wants_guides() {
         return;
     }
     let _zone = larp_tracy::zone!("frame generation: copy the frame's inputs");

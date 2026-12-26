@@ -40685,7 +40685,7 @@ impl Host {
         } else {
             None
         };
-        let nr_enabled = crate::dlssnr::enabled();
+        let nr_enabled = crate::dlssnr::active_eligible();
         let read_now = crate::capture::wanted(frame)
             || crate::capture::listed(frame)
             || bundle_req != 0

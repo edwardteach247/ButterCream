@@ -1283,7 +1283,7 @@ fn probe_adapter_info() -> Option<AdapterInfo> {
     if let Some(&cached) = INFO.get() {
         return Some(cached);
     }
-    let host = crate::host::host()?;
+    let host = crate::host::host_if_initialized()?;
     let desc = unsafe { host.adapter()?.GetDesc1().ok()? };
     let name = String::from_utf16_lossy(&desc.Description);
     let on_wine = crate::host::on_wine();
@@ -1306,7 +1306,7 @@ struct EligibilityProbe {
 
 fn probe_eligibility() -> EligibilityProbe {
     let adapter = probe_adapter_info();
-    let driver = crate::dlss::driver_version();
+    let driver = crate::host::host_if_initialized().and_then(|h| h.nvidia_driver_version());
     let hw_candidate = adapter.is_some_and(|a| {
         a.vendor_id == 0x10DE && !a.on_wine && a.card.is_some()
     });
@@ -1433,14 +1433,63 @@ fn classify_status(inputs: StatusInputs) -> Status {
     make(StatusKind::OffReady, Some(route), "Armed (waiting for World Plane 0)")
 }
 
-/// Checks Blackwell / NGX Feature 18 + driver `>= 610.88` + verified signed
-/// `nvngx_dlssnr.dll` + valid route (cached, zero VRAM allocation, zero D3D12 work).
+/// Checks whether DLSS 5 Neural Rendering has a verified signed `nvngx_dlssnr.dll`
+/// and a valid dispatch route (`SignedNgx` or Blackwell `>= 610.88` `SignedDirect`).
+/// Cached via `OnceLock`s — zero VRAM allocation, zero D3D12 work.
 pub fn is_eligible() -> bool {
-    let p = probe_eligibility();
-    p.adapter.is_some_and(|a| a.card == Some(NrCard::Blackwell))
-        && p.driver.is_some_and(|v| v >= MIN_DIRECT_DRIVER)
-        && p.dll_ok
-        && p.route.is_some()
+    probe_eligibility().route.is_some()
+}
+
+/// Logs once per session (reset on live re-enable) when `LARP_DLSS_NR=1` fails closed
+/// so runtime logs explicitly prove `0 B` VRAM and zero guide-copy overhead.
+fn log_fail_closed_once(probe: EligibilityProbe) {
+    if !FAIL_CLOSED_LOGGED.swap(true, Ordering::Relaxed) {
+        let st = classify_status(StatusInputs {
+            enabled: true,
+            oom: OOM_TRIPPED.load(Ordering::Relaxed),
+            fg_conflict: false,
+            backoff: false,
+            active_running: false,
+            adapter: probe.adapter,
+            driver: probe.driver,
+            dll_ok: probe.dll_ok,
+            caps: probe.caps,
+            route: probe.route,
+            scale_quarters: nr_scale_quarters(),
+        });
+        tracing::info!(
+            state = ?st.state,
+            detail = %st.detail,
+            "dlssnr: fail-closed (0 B VRAM, guides bypassed)"
+        );
+    }
+}
+
+/// True only when DLSS 5 is both enabled AND hardware/driver/signed-DLL eligible.
+/// Fast-path single relaxed atomic load when default OFF; logs fail-closed once when
+/// opted in on an ineligible host so `copy_first` and `0 B` VRAM stay intact.
+#[inline]
+pub(crate) fn active_eligible() -> bool {
+    if !enabled() {
+        return false;
+    }
+    let probe = probe_eligibility();
+    if probe.route.is_some() {
+        return true;
+    }
+    if probe.adapter.is_some() {
+        log_fail_closed_once(probe);
+    }
+    false
+}
+
+/// True only when `dlssfg::dispatched()` should capture depth & motion-vector
+/// copies for DLSS 5 (`active_eligible() && !BACKOFF_ACTIVE`). Guarantees `0 B`
+/// guide-copy VRAM and zero `CopyResource` overhead when OFF, fail-closed, or
+/// in relapse backoff.
+#[inline]
+pub(crate) fn wants_guides() -> bool {
+    !BACKOFF_ACTIVE.load(Ordering::Relaxed) && active_eligible()
 }
 
 /// Live DLSS 5 Neural Rendering status snapshot (zero VRAM allocation).
@@ -1587,6 +1636,7 @@ static OOM_TRIPPED: AtomicBool = AtomicBool::new(false);
 static NEED_RESET: AtomicBool = AtomicBool::new(false);
 static BACKOFF_ACTIVE: AtomicBool = AtomicBool::new(false);
 static ACTIVE_RUNNING: AtomicBool = AtomicBool::new(false);
+static FAIL_CLOSED_LOGGED: AtomicBool = AtomicBool::new(false);
 static PROBED: OnceLock<Option<PathBuf>> = OnceLock::new();
 static RUNTIME: Mutex<Option<RuntimeState>> = Mutex::new(None);
 static FRAME_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -1644,6 +1694,7 @@ pub fn set_live_enabled(on: bool) {
         ENABLED.store(true, Ordering::Release);
         NEED_RESET.store(true, Ordering::Release);
         BACKOFF_ACTIVE.store(false, Ordering::Release);
+        FAIL_CLOSED_LOGGED.store(false, Ordering::Relaxed);
         if let Some(state) = RUNTIME.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             state.relapse_until_seq = 0;
         }
@@ -2535,6 +2586,10 @@ mod tests {
         assert!(!BACKOFF_ACTIVE.load(Ordering::Relaxed));
         if !OOM_TRIPPED.load(Ordering::Relaxed) {
             assert!(enabled());
+            // Without an initialized host/adapter + verified signed DLL, fail-closed
+            // gates must keep guide capture and present overhead at zero.
+            assert!(!active_eligible());
+            assert!(!wants_guides());
             assert!(!toggle_live());
             assert!(!enabled());
             assert!(toggle_live());
