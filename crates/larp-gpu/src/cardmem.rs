@@ -536,6 +536,84 @@ fn read_room(word: &AtomicU64) -> (u64, Option<u64>) {
     (w >> 32, (units != NO_FIGURES).then(|| u64::from(units) * ROOM_UNIT))
 }
 
+/// Computes `ROOM_LOOK` headroom subtracting resident idle `empty_spare_bytes`
+/// net of pre-driver pending admitted card allocations so budget checks never
+/// double-count idle spare texture heaps.
+#[inline]
+fn room_look_bytes(local: Figures, empty_spare: u64, pending_card: u64) -> Option<u64> {
+    if local.budget == 0 {
+        return None;
+    }
+    let spare_credit = empty_spare.saturating_sub(pending_card);
+    Some(local.target().saturating_sub(local.used.saturating_sub(spare_credit)))
+}
+
+/// Split local vs discrete-shared `>75%` pressure detector with calm hysteresis
+/// (`<70%` for 12 consecutive samples before clearing the latched pressure flag).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct LocalSharedPressure {
+    local_over_75: bool,
+    shared_over_75: bool,
+    calm_streak: u32,
+}
+
+const PRESSURE_75_CALM_STREAK: u32 = 12;
+
+impl LocalSharedPressure {
+    fn observe(&mut self, snap: Snapshot) -> (bool, bool) {
+        let local_hi = snap.local.budget != 0
+            && u128::from(snap.local.used) * 100 > u128::from(snap.local.budget) * 75;
+        let local_calm = snap.local.budget == 0
+            || u128::from(snap.local.used) * 100 < u128::from(snap.local.budget) * 70;
+        let shared_hi = snap.discrete
+            && snap.non_local_budget != 0
+            && u128::from(snap.non_local_used) * 100 > u128::from(snap.non_local_budget) * 75;
+        let shared_calm = !snap.discrete
+            || snap.non_local_budget == 0
+            || u128::from(snap.non_local_used) * 100 < u128::from(snap.non_local_budget) * 70;
+        if local_hi || shared_hi {
+            self.local_over_75 |= local_hi;
+            self.shared_over_75 |= shared_hi;
+            self.calm_streak = 0;
+        } else if local_calm && shared_calm && (self.local_over_75 || self.shared_over_75) {
+            self.calm_streak = self.calm_streak.saturating_add(1);
+            if self.calm_streak >= PRESSURE_75_CALM_STREAK {
+                self.local_over_75 = false;
+                self.shared_over_75 = false;
+                self.calm_streak = 0;
+            }
+        } else if !(local_calm && shared_calm) {
+            self.calm_streak = 0;
+        }
+        (self.local_over_75, self.shared_over_75)
+    }
+}
+
+fn process_focused_cached(now_ms: u64) -> bool {
+    static AT_MS: AtomicU64 = AtomicU64::new(0);
+    static FOCUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+    let prev = AT_MS.load(Relaxed);
+    if now_ms.saturating_sub(prev) >= 1_000
+        && AT_MS.compare_exchange(prev, now_ms, Relaxed, Relaxed).is_ok()
+    {
+        // SAFETY: plain read-only query of desktop foreground window and PID.
+        let mine = unsafe {
+            let w = windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow();
+            let mut pid = 0u32;
+            windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(w, Some(&mut pid));
+            pid == std::process::id()
+        };
+        FOCUSED.store(mine, Relaxed);
+    }
+    FOCUSED.load(Relaxed)
+}
+
+static LOCAL_SHARED_PRESSURE: Mutex<LocalSharedPressure> = Mutex::new(LocalSharedPressure {
+    local_over_75: false,
+    shared_over_75: false,
+    calm_streak: 0,
+});
+
 /// Lock-free last-look `(look_count, room_under_target)` for callers holding
 /// title locks (`crate::pager` streaming-pause loan, `02-larpcity #2203`).
 pub(crate) fn room() -> (u64, Option<u64>) {
@@ -762,7 +840,14 @@ fn refresh_look_locked(l: &mut Look) -> Option<LookRefresh> {
         LAST_VALID.store(true, std::sync::atomic::Ordering::Release);
     }
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
-    publish_room(&ROOM_LOOK, l.figures.filter(|s| s.local.budget != 0).map(|s| s.local.target().saturating_sub(s.local.used)));
+    let room_under = l.figures.and_then(|s| {
+        room_look_bytes(
+            s.local,
+            crate::texheap::empty_spare_bytes(),
+            admission::pending_bytes(crate::hostmem::Place::Card),
+        )
+    });
+    publish_room(&ROOM_LOOK, room_under);
     l.placed = 0;
     l.sample_gen = sample_gen;
     PLACED_SINCE.store(0, Relaxed);
@@ -862,6 +947,12 @@ fn finish_look_refresh(refresh: LookRefresh) {
                     crate::texheap::notify_headroom();
                 }
             }
+            let (local_75, shared_75) = LOCAL_SHARED_PRESSURE
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .observe(s);
+            let focused = process_focused_cached(refresh.now_ms);
+            crate::texheap::note_focus_and_pressure_tick(refresh.now_ms, focused, local_75 || shared_75);
             trim::tick(s);
         }
     }
@@ -1780,6 +1871,8 @@ static PLACED_SINCE_RESET: AtomicU64 = AtomicU64::new(0);
 
 #[allow(dead_code)]
 pub(crate) fn frame_reset() {
+    // `[CLEAN-ROOM]` `<=12 GB` VRAM stale `KeptSlots` sweep (two-phase order-serial guarded).
+    let _ = crate::descriptor::host::sweep_kept_on_frame_reset();
     static OFF: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
         std::env::var("LARP_PLACE_AT_RESET").is_ok_and(|v| v.trim() == "0")
     });
@@ -3394,5 +3487,61 @@ mod tests {
         // Non-FSR generators retain their existing reserve while running, and XeFG is untouched.
         assert_eq!(fg_generated_each_for(1, Some(Generator::Mvfg), 1, false, false, 0), 1);
         assert_eq!(fg_generated_each_for(1, Some(Generator::Fsr), 1, false, false, 2), 2);
+    }
+
+    #[test]
+    fn room_look_subtracts_empty_spare_net_of_pending_and_splits_75pct_pressure() {
+        use super::{Figures, LocalSharedPressure, PRESSURE_75_CALM_STREAK, Snapshot, room_look_bytes};
+
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+        let f = Figures { budget: 10 * GIB, system: 10 * GIB, used: 7 * GIB };
+        let target = f.target();
+        assert_eq!(room_look_bytes(f, 0, 0), Some(target - 7 * GIB));
+        // 512 MiB idle spare minus 128 MiB pending admitted gives 384 MiB credit.
+        assert_eq!(
+            room_look_bytes(f, 512 * MIB, 128 * MIB),
+            Some(target - (7 * GIB - 384 * MIB))
+        );
+        // Pending > empty_spare clamps credit at 0 (never underflows or adds negative credit).
+        assert_eq!(room_look_bytes(f, 128 * MIB, 512 * MIB), Some(target - 7 * GIB));
+        assert_eq!(room_look_bytes(Figures { budget: 0, system: 0, used: 100 }, 512 * MIB, 0), None);
+
+        let mut p = LocalSharedPressure::default();
+        // Local 76%, shared 40% -> only local_over_75.
+        let s_loc = Snapshot::from_parts(
+            Figures { budget: 10 * GIB, system: 10 * GIB, used: 76 * GIB / 10 },
+            16 * GIB,
+            4 * GIB,
+            Some(false),
+        );
+        assert_eq!(p.observe(s_loc), (true, false));
+        // Discrete shared 76%, local 50% -> latches shared_over_75 too.
+        let s_sh = Snapshot::from_parts(
+            Figures { budget: 10 * GIB, system: 10 * GIB, used: 5 * GIB },
+            16 * GIB,
+            76 * 16 * GIB / 100,
+            Some(false),
+        );
+        assert_eq!(p.observe(s_sh), (true, true));
+        // Deadband 72% stays latched and resets calm streak.
+        let s_dead = Snapshot::from_parts(
+            Figures { budget: 10 * GIB, system: 10 * GIB, used: 72 * GIB / 10 },
+            16 * GIB,
+            72 * 16 * GIB / 100,
+            Some(false),
+        );
+        assert_eq!(p.observe(s_dead), (true, true));
+        // Calm <70% clears only after PRESSURE_75_CALM_STREAK consecutive looks.
+        let s_calm = Snapshot::from_parts(
+            Figures { budget: 10 * GIB, system: 10 * GIB, used: 6 * GIB },
+            16 * GIB,
+            6 * 16 * GIB / 10,
+            Some(false),
+        );
+        for _ in 0..(PRESSURE_75_CALM_STREAK - 1) {
+            assert_eq!(p.observe(s_calm), (true, true));
+        }
+        assert_eq!(p.observe(s_calm), (false, false));
     }
 }

@@ -844,6 +844,9 @@ struct SoftMeta {
 static SOFT_META: OnceLock<SoftMeta> = OnceLock::new();
 static PAGE_LOCKS: [RwLock<()>; 64] = [const { RwLock::new(()) }; 64];
 static SOFT_DECOMMIT_BYTES: AtomicU64 = AtomicU64::new(0);
+/// Cumulative physical bytes handed to `VirtualFree(MEM_DECOMMIT)` across the
+/// session (never decremented on free; distinct from live gauge `SOFT_DECOMMIT_BYTES`).
+static PAGER_DECOMMITTED_CUM_BYTES: AtomicU64 = AtomicU64::new(0);
 static SOFT_WRITE_FAULTS: AtomicU64 = AtomicU64::new(0);
 static SOFT_READ_FAULTS: AtomicU64 = AtomicU64::new(0);
 static GEOMETRY_DECOMMIT_TRIPPED: AtomicBool = AtomicBool::new(false);
@@ -1198,11 +1201,30 @@ pub(crate) fn try_decommit_gpu_only_pages(at: usize, len: usize) -> u64 {
     queued
 }
 
-/// Stage 0 `(decommitted_64k_pages, decommitted_mib)` across all soft-decommitted
-/// and pure-GPU `pager` pages actually reclaimed via `VirtualFree(MEM_DECOMMIT)`.
+/// Stage 0 `(decommitted_64k_pages, decommitted_mib)` live gauge of currently
+/// resident soft-decommitted `pager` pages reclaimed via `VirtualFree(MEM_DECOMMIT)`.
 pub(crate) fn decommit_stage0_stats() -> (u64, u64) {
     let bytes = SOFT_DECOMMIT_BYTES.load(Relaxed);
     (bytes / PAGE as u64, bytes >> 20)
+}
+
+/// Stage 0 cumulative MiB physically reclaimed via `VirtualFree(MEM_DECOMMIT)`
+/// across the session (never decremented on free).
+pub(crate) fn decommitted_mb_total() -> u64 {
+    PAGER_DECOMMITTED_CUM_BYTES.load(Relaxed) >> 20
+}
+
+/// Returns the maximal strictly interior `64 KiB`-aligned sub-range inside
+/// `[at, at + len)`, excluding any partial head or tail border pages that may
+/// share CPU metadata, script headers, or CPU-read `bind=9` allocations.
+#[inline]
+pub(crate) fn gpu_only_interior_64k_range(at: usize, len: usize) -> Option<(usize, usize)> {
+    if len < PAGE {
+        return None;
+    }
+    let start = at.next_multiple_of(PAGE);
+    let end = at.checked_add(len)? & !(PAGE - 1);
+    (end > start).then_some((start, end))
 }
 
 /// Stage 0 `(gpu_only_64k_pages, gpu_only_mib)` queued by `try_decommit_gpu_only_pages`.
@@ -1569,8 +1591,12 @@ fn enqueue_soft_decommit_inner(at: usize, len: usize, bypass_calm_cap: bool) -> 
     if start >= end || start < sm.base || end > sm.base + sm.pages * PAGE {
         return 0;
     }
-    let mut jobs: Vec<(u32, u16, u64, usize)> = Vec::new();
+    let mut immediate_jobs: Vec<(u32, u16, u64)> = Vec::new();
+    let mut deferred_jobs: Vec<(u32, u16, u64, usize)> = Vec::new();
     let mut queued_bytes = 0u64;
+    let base_cooldown_ms = cached_soft_cooldown_ms();
+    let interior_64k = gpu_only_interior_64k_range(start, end - start);
+    let gpu_only_on = decommit_gpu_only_enabled();
     let mut cur = start;
     while cur < end {
         let p64 = (cur - sm.base) >> 16;
@@ -1592,29 +1618,40 @@ fn enqueue_soft_decommit_inner(at: usize, len: usize, bypass_calm_cap: bool) -> 
         };
         if let Some(g) = snap_gen {
             let bytes = count_sub * 4096;
-            jobs.push((p64 as u32, sub_mask, g, bytes));
+            let is_full_64k_interior = sub_mask == SOFT_SUB_MASK as u16
+                && interior_64k.is_some_and(|(is, ie)| cur >= is && page_end <= ie);
+            let bypass_here = bypass_calm_cap
+                || (is_full_64k_interior
+                    && gpu_only_on
+                    && !is_page_cpu_locked(p64)
+                    && !State::written_range(cur, PAGE));
+            if effective_soft_cooldown_ms(base_cooldown_ms, bypass_here) == 0 {
+                immediate_jobs.push((p64 as u32, sub_mask, g));
+            } else {
+                deferred_jobs.push((p64 as u32, sub_mask, g, bytes));
+            }
             queued_bytes += bytes as u64;
         }
         cur = page_end;
     }
-    if !jobs.is_empty() {
-        let cooldown_ms = effective_soft_cooldown_ms(cached_soft_cooldown_ms(), bypass_calm_cap);
+    if !immediate_jobs.is_empty() || !deferred_jobs.is_empty() {
         let r = vm_reaper();
         let mut q = r.queues.lock().unwrap_or_else(|e| e.into_inner());
-        let should_wake = if cooldown_ms == 0 {
-            let was_idle = q.queue.is_empty();
-            for (p64, sub_mask, snap_gen, _) in jobs {
+        let mut should_wake = false;
+        if !immediate_jobs.is_empty() {
+            should_wake |= q.queue.is_empty();
+            for (p64, sub_mask, snap_gen) in immediate_jobs {
                 q.queue.push(ReapJob::Soft { p64, sub_mask, snap_gen });
             }
-            was_idle
-        } else {
+        }
+        if !deferred_jobs.is_empty() {
             let was_empty = q.deferred.is_empty() && q.queue.is_empty();
-            let ready_at_ms = crate::host::now_ms().saturating_add(cooldown_ms);
-            for (p64, sub_mask, snap_gen, bytes) in jobs {
+            let ready_at_ms = crate::host::now_ms().saturating_add(base_cooldown_ms);
+            for (p64, sub_mask, snap_gen, bytes) in deferred_jobs {
                 q.deferred.push(DeferredSoft { p64, sub_mask, snap_gen, bytes, ready_at_ms });
             }
-            was_empty || q.deferred.bytes > SOFT_CALM_DEFER_CAP
-        };
+            should_wake |= was_empty || q.deferred.bytes > SOFT_CALM_DEFER_CAP;
+        }
         drop(q);
         if should_wake {
             r.wake.notify_one();
@@ -1898,6 +1935,7 @@ fn execute_soft_decommit(p64: u32, sub_mask: u16, snap_gen: u64) {
 fn record_soft_decommit_bytes(bytes: u64) {
     COMMITTED.fetch_sub(bytes, Relaxed);
     let total = SOFT_DECOMMIT_BYTES.fetch_add(bytes, Relaxed) + bytes;
+    let cum = PAGER_DECOMMITTED_CUM_BYTES.fetch_add(bytes, Relaxed) + bytes;
     add(DECOMMITS, 1);
     static PEAK_MILESTONE: AtomicU64 = AtomicU64::new(0);
     let step = total >> 28; // 256 MiB chunks
@@ -1906,6 +1944,7 @@ fn record_soft_decommit_bytes(bytes: u64) {
         if step > prev {
             tracing::info!(
                 soft_decommitted_mb = total >> 20,
+                pager_decommitted_mb = cum >> 20,
                 arena_committed_mb = COMMITTED.load(Relaxed) >> 20,
                 write_faults = SOFT_WRITE_FAULTS.load(Relaxed),
                 read_faults = SOFT_READ_FAULTS.load(Relaxed),
@@ -4193,8 +4232,12 @@ impl State {
             s.had_piece = true;
         }
         crate::rt::released(address, (n as usize) << 12);
-        // Any slot release invalidates cached `pieces` interval-dedup masters on this page.
-        stamp_block_gen(page, 1, if s.used & !mask == 0 { 0 } else { next_block_gen() }, false);
+        // Clear generation only when the entire 64 KiB small page is freed;
+        // `pieces::released` already synchronously detached pieces on the freed
+        // slot(s), so surviving sibling slots keep their valid `pager_block_gen`.
+        if s.used & !mask == 0 {
+            stamp_block_gen(page, 1, 0, false);
+        }
         s.used &= !mask;
         if s.used != 0 {
             let written = if published { self.written_slots_with(page, mask, probe) } else { 0 };
@@ -5020,21 +5063,22 @@ pub(crate) fn line(frames: f64) {
         crate::texevents::placed_in(ARENA[0].load(Relaxed) as u64, ARENA[1].load(Relaxed) as u64);
     let (soft_bytes, soft_w, soft_r) = soft_decommit_stats();
     let (dedup_hits, dedup_bytes) = crate::pieces::dedup_stage0_stats();
-    let (b9_elig, b9_dedup) = crate::pieces::bind9_stage0_stats();
     let copy_waits = crate::mips::copy_stream_flying_waits();
     let (m_no_gen, m_kind, m_bind, m_partial, m_reverse, m_not_uploaded) =
         crate::pieces::dedup_miss_stage0_stats();
     let (decommit_pages, decommit_mib) = decommit_stage0_stats();
+    let pager_decommitted_mb = decommitted_mb_total();
     let (gpu_only_pages, gpu_only_mib) = gpu_only_decommit_stage0_stats();
     let (skip_not_gpu, skip_cpu_lock, skip_inflight) = gpu_only_skip_stats();
     let (fresh_discarded, fresh_calls, fresh_refused) = fresh_stage0_stats();
+    let kept_slots_swept = crate::descriptor::host::kept_slots_swept();
     tracing::debug!(
         "mem_singletruth: pieces_dedup_hits={dedup_hits} pieces_dedup_bytes={dedup_bytes} \
-         pieces_bind9_eligible_bytes={b9_elig} pieces_bind9_dedup_bytes={b9_dedup} \
-         copy_stream_flying_waits={copy_waits} \
+         copy_stream_flying_waits={copy_waits} kept_slots_swept={kept_slots_swept} \
          dedup_miss_no_gen={m_no_gen} dedup_miss_kind={m_kind} dedup_miss_bind={m_bind} \
          dedup_miss_partial={m_partial} dedup_miss_reverse={m_reverse} dedup_miss_not_uploaded={m_not_uploaded} \
          pager_decommit_pages={decommit_pages} pager_decommit_mib={decommit_mib} \
+         pager_decommitted_mb={pager_decommitted_mb} \
          gpu_only_pages={gpu_only_pages} gpu_only_mib={gpu_only_mib} \
          gpu_only_skip_not_gpu={skip_not_gpu} gpu_only_skip_cpu_lock={skip_cpu_lock} \
          gpu_only_skip_inflight={skip_inflight} \
@@ -6173,5 +6217,15 @@ mod partial_unmap_tests {
         assert_eq!(fresh_whole(FRESH_PAGE + 1, 3 * FRESH_PAGE), (2 * FRESH_PAGE, 4 * FRESH_PAGE));
         let (first, end) = fresh_whole(FRESH_PAGE + 1, FRESH_PAGE);
         assert!(first >= end);
+    }
+
+    #[test]
+    fn gpu_only_interior_64k_range_excludes_partial_border_pages() {
+        assert_eq!(gpu_only_interior_64k_range(0x10_0000, 0x2_0000), Some((0x10_0000, 0x12_0000)));
+        // Head (+4 KiB) and tail (4 KiB) border pages are strictly excluded.
+        assert_eq!(gpu_only_interior_64k_range(0x10_1000, 0x2_0000), Some((0x11_0000, 0x12_0000)));
+        assert_eq!(gpu_only_interior_64k_range(0x10_1000, 0x1_0000), None);
+        assert_eq!(gpu_only_interior_64k_range(0x10_0000, 0x8000), None);
+        assert_eq!(gpu_only_interior_64k_range(usize::MAX - 0x1000, 0x2_0000), None);
     }
 }

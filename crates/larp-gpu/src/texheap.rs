@@ -903,6 +903,76 @@ struct SpareBucket {
     heaps: Vec<ID3D12Heap>,
     in_flight: usize,
     demand_refill: bool,
+    last_used_ms: u64,
+}
+
+const SPARE_IDLE_REAP_MS: u64 = 15_000;
+const SPARE_COLD_IDLE_MS: u64 = 60_000;
+static SPARE_FOCUS_LOST_AT_MS: AtomicU64 = AtomicU64::new(0);
+static SPARE_PRESSURE_75: AtomicBool = AtomicBool::new(false);
+static SPARE_UNFOCUSED_TRIM_DONE: AtomicBool = AtomicBool::new(false);
+static SPARE_IDLE_TICK_MS: AtomicU64 = AtomicU64::new(0);
+
+/// Pure policy returning how many idle heaps to reap from a spare bucket:
+/// - Under local or discrete shared `>75%` pressure: reap excess above `small_floor`
+///   once unused for `>= 15 s` (`SPARE_IDLE_REAP_MS`).
+/// - When unfocused OR unused for `>= 60 s` (`SPARE_COLD_IDLE_MS`): reap cold
+///   container heaps (retaining `small_floor` only while focused and non-critical).
+#[inline]
+const fn spare_bucket_idle_reap_count(
+    len: usize,
+    last_used_ms: u64,
+    now_ms: u64,
+    focused: bool,
+    pressure_75: bool,
+    small_floor: usize,
+    is_small: bool,
+    commit_critical: bool,
+) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    let idle_ms = now_ms.saturating_sub(last_used_ms);
+    let cold_or_unfocused = !focused || idle_ms >= SPARE_COLD_IDLE_MS;
+    let pressured_idle = pressure_75 && idle_ms >= SPARE_IDLE_REAP_MS;
+    if !cold_or_unfocused && !pressured_idle {
+        return 0;
+    }
+    let keep = if is_small && focused && !commit_critical {
+        small_floor
+    } else {
+        0
+    };
+    len.saturating_sub(keep)
+}
+
+/// Receives periodic focus and split `>75%` local/shared pressure updates from
+/// `cardmem::finish_look_refresh`, waking `larp-texheap-warm` to reap idle spare
+/// heaps (`15 s` under `>75%`, `>60 s` cold, or focus-loss container trim).
+pub(crate) fn note_focus_and_pressure_tick(now_ms: u64, focused: bool, pressure_75: bool) {
+    SPARE_PRESSURE_75.store(pressure_75, Ordering::Relaxed);
+    if focused {
+        SPARE_FOCUS_LOST_AT_MS.store(0, Ordering::Relaxed);
+        SPARE_UNFOCUSED_TRIM_DONE.store(false, Ordering::Relaxed);
+    } else {
+        let _ = SPARE_FOCUS_LOST_AT_MS.compare_exchange(
+            0,
+            now_ms.max(1),
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        );
+    }
+    let prev = SPARE_IDLE_TICK_MS.load(Ordering::Relaxed);
+    let focus_just_lost = !focused && !SPARE_UNFOCUSED_TRIM_DONE.load(Ordering::Relaxed);
+    if (focus_just_lost || now_ms.saturating_sub(prev) >= 5_000)
+        && SPARE_IDLE_TICK_MS
+            .compare_exchange(prev, now_ms, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    {
+        if let Some(pool) = SPARE_POOL.get() {
+            pool.wake.notify_all();
+        }
+    }
 }
 
 struct SpareState {
@@ -1717,6 +1787,32 @@ fn spare_pool() -> &'static Arc<SparePool> {
                                         }
                                     }
                                 }
+                                if should_trim_empty_heaps(crate::host::on_wine()) {
+                                    let now_reap = crate::host::now_ms();
+                                    let focused = SPARE_FOCUS_LOST_AT_MS.load(Ordering::Relaxed) == 0;
+                                    let pressure_75 = SPARE_PRESSURE_75.load(Ordering::Relaxed);
+                                    let small_floor = small_spare_floor_now();
+                                    let commit_critical =
+                                        crate::commit_pressure::current() >= crate::commit_pressure::CommitPressure::Critical;
+                                    for b in &mut st.buckets {
+                                        let reap_n = spare_bucket_idle_reap_count(
+                                            b.heaps.len(),
+                                            b.last_used_ms,
+                                            now_reap,
+                                            focused,
+                                            pressure_75,
+                                            small_floor,
+                                            is_small_bucket(b.spec, regular_block),
+                                            commit_critical,
+                                        );
+                                        for _ in 0..reap_n {
+                                            if let Some(h) = b.heaps.pop() {
+                                                dropped_bytes += b.spec.size;
+                                                to_drop.push(h);
+                                            }
+                                        }
+                                    }
+                                }
                                 if dropped_bytes > 0 {
                                     let _ = SPARE_BYTES.try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
                                         Some(cur.saturating_sub(dropped_bytes))
@@ -1727,6 +1823,16 @@ fn spare_pool() -> &'static Arc<SparePool> {
                                     arm_trim_cooldown(crate::host::now_ms());
                                     drop(st);
                                     drop(to_drop);
+                                    effective = effective_spare_target();
+                                    st = pool.state.lock().unwrap_or_else(|e| e.into_inner());
+                                    continue;
+                                }
+                                if should_trim_empty_heaps(crate::host::on_wine())
+                                    && SPARE_FOCUS_LOST_AT_MS.load(Ordering::Relaxed) != 0
+                                    && !SPARE_UNFOCUSED_TRIM_DONE.swap(true, Ordering::Relaxed)
+                                {
+                                    drop(st);
+                                    let _ = drain_empty_blocks_now(0);
                                     effective = effective_spare_target();
                                     st = pool.state.lock().unwrap_or_else(|e| e.into_inner());
                                     continue;
@@ -1860,7 +1966,11 @@ fn spare_pool() -> &'static Arc<SparePool> {
                                 } else if any_needed && cooling_down {
                                     SPARE_COOLDOWN_SKIPS.fetch_add(1, Ordering::Relaxed);
                                 }
-                                st = pool.wake.wait(st).unwrap_or_else(|e| e.into_inner());
+                                let (guard, _) = pool
+                                    .wake
+                                    .wait_timeout(st, std::time::Duration::from_secs(5))
+                                    .unwrap_or_else(|e| e.into_inner());
+                                st = guard;
                                 drop(st);
                                 effective = effective_spare_target();
                                 st = pool.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -1960,6 +2070,7 @@ fn spare_pool() -> &'static Arc<SparePool> {
                                     )
                                 {
                                     b.heaps.push(h);
+                                    b.last_used_ms = crate::host::now_ms();
                                     SPARE_BYTES.fetch_add(spec.size, Ordering::Relaxed);
                                     SPARE_WARMED_BY_KIND[spare_kind(spec, regular_block) as usize]
                                         .fetch_add(1, Ordering::Relaxed);
@@ -2029,7 +2140,13 @@ pub extern "C" fn larp_texheap_return_heap(heap: *mut c_void, size: u64, alignme
         let cap = bucket_target(spec, effective, has_rtds);
         let bucket_idx = st.buckets.iter().position(|b| b.spec == spec).or_else(|| {
             if is_small && small_floor > 0 && st.buckets.len() < 8 {
-                st.buckets.push(SpareBucket { spec, heaps: Vec::new(), in_flight: 0, demand_refill: false });
+                st.buckets.push(SpareBucket {
+                    spec,
+                    heaps: Vec::new(),
+                    in_flight: 0,
+                    demand_refill: false,
+                    last_used_ms: crate::host::now_ms(),
+                });
                 Some(st.buckets.len() - 1)
             } else {
                 None
@@ -2051,6 +2168,7 @@ pub extern "C" fn larp_texheap_return_heap(heap: *mut c_void, size: u64, alignme
             )
         {
             st.buckets[i].heaps.push(heap);
+            st.buckets[i].last_used_ms = crate::host::now_ms();
             SPARE_BYTES.fetch_add(spec.size, Ordering::Relaxed);
             SPARE_RECYCLED.fetch_add(1, Ordering::Relaxed);
             if !under_target && keep_for_small_floor {
@@ -2093,12 +2211,19 @@ pub extern "C" fn larp_texheap_take_spare(size: u64, alignment: u64, flags: u32)
                 if st.buckets.len() >= 8 {
                     return std::ptr::null_mut();
                 }
-                st.buckets.push(SpareBucket { spec, heaps: Vec::new(), in_flight: 0, demand_refill: false });
+                st.buckets.push(SpareBucket {
+                    spec,
+                    heaps: Vec::new(),
+                    in_flight: 0,
+                    demand_refill: false,
+                    last_used_ms: crate::host::now_ms(),
+                });
                 st.buckets.len() - 1
             }
         };
         let popped = st.buckets[idx].heaps.pop();
         if popped.is_some() {
+            st.buckets[idx].last_used_ms = crate::host::now_ms();
             st.buckets[idx].demand_refill = false;
             reset_trim_cooldown_on_hit();
             let _ = SPARE_BYTES.try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
@@ -2987,7 +3112,13 @@ fn preseed_boot_spares(block: u64) {
         let mut st = pool.state.lock().unwrap_or_else(|e| e.into_inner());
         for spec in specs {
             if !st.buckets.iter().any(|b| b.spec == spec) && st.buckets.len() < 8 {
-                st.buckets.push(SpareBucket { spec, heaps: Vec::new(), in_flight: 0, demand_refill: false });
+                st.buckets.push(SpareBucket {
+                    spec,
+                    heaps: Vec::new(),
+                    in_flight: 0,
+                    demand_refill: false,
+                    last_used_ms: crate::host::now_ms(),
+                });
             }
         }
         SPARE_NEEDED.store(true, Ordering::Relaxed);
@@ -5107,5 +5238,42 @@ mod tests {
         assert!(!should_log_spare_floor_kept_info(2880));
         let info_count = (1..=2880).filter(|&k| should_log_spare_floor_kept_info(k)).count();
         assert_eq!(info_count, 3);
+    }
+
+    #[test]
+    fn spare_bucket_idle_reap_respects_15s_pressure_60s_cold_focus_and_floor() {
+        use super::{SPARE_COLD_IDLE_MS, SPARE_IDLE_REAP_MS, spare_bucket_idle_reap_count};
+
+        // Focused, calm, 20 s idle -> keep all.
+        assert_eq!(spare_bucket_idle_reap_count(3, 1_000, 21_000, true, false, 1, false, false), 0);
+        // Focused, >75% pressure, 14.9 s idle -> keep all; 15 s idle -> reap all regular spares.
+        assert_eq!(
+            spare_bucket_idle_reap_count(3, 1_000, 1_000 + SPARE_IDLE_REAP_MS - 1, true, true, 1, false, false),
+            0
+        );
+        assert_eq!(
+            spare_bucket_idle_reap_count(3, 1_000, 1_000 + SPARE_IDLE_REAP_MS, true, true, 1, false, false),
+            3
+        );
+        // Small bucket under pressure protects `small_floor = 1` while focused, drops on critical.
+        assert_eq!(
+            spare_bucket_idle_reap_count(2, 1_000, 1_000 + SPARE_IDLE_REAP_MS, true, true, 1, true, false),
+            1
+        );
+        assert_eq!(
+            spare_bucket_idle_reap_count(2, 1_000, 1_000 + SPARE_IDLE_REAP_MS, true, true, 1, true, true),
+            2
+        );
+        // Calm idle >= 60 s reaps cold containers (retaining focused small_floor).
+        assert_eq!(
+            spare_bucket_idle_reap_count(2, 1_000, 1_000 + SPARE_COLD_IDLE_MS, true, false, 1, false, false),
+            2
+        );
+        assert_eq!(
+            spare_bucket_idle_reap_count(2, 1_000, 1_000 + SPARE_COLD_IDLE_MS, true, false, 1, true, false),
+            1
+        );
+        // Unfocused trims immediately (even small_floor).
+        assert_eq!(spare_bucket_idle_reap_count(2, 10_000, 10_500, false, false, 1, true, false), 2);
     }
 }

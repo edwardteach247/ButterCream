@@ -2037,6 +2037,97 @@ pub(crate) static DEVICE_WRITES: [std::sync::atomic::AtomicU64; 2] =
 /// computed sampler index to.
 const SAMPLERS: u32 = 2048;
 
+/// Dedicated VRAM threshold (`<= 12 GiB`) for default-ON `[CLEAN-ROOM]`
+/// stale `KeptSlots` sweep on `frame_reset`.
+pub(crate) const KEPT_SWEEP_LOW_VRAM_MAX_BYTES: u64 = 12u64 << 30;
+static KEPT_SLOTS_SWEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Pure eligibility predicate for automatic `<= 12 GiB` `KeptSlots` sweeps.
+#[inline]
+pub(crate) const fn kept_slots_low_vram_eligible(dedicated_vram_bytes: u64) -> bool {
+    dedicated_vram_bytes > 0 && dedicated_vram_bytes <= KEPT_SWEEP_LOW_VRAM_MAX_BYTES
+}
+
+/// Stage 0 cumulative stale `KeptSlots` entries cleared across `keptsweep` and
+/// `<= 12 GiB` `frame_reset` sweeps.
+#[inline]
+pub(crate) fn kept_slots_swept() -> u64 {
+    KEPT_SLOTS_SWEPT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[inline]
+fn low_vram_kept_sweep_enabled() -> bool {
+    if std::env::var("LARP_KEPT_SWEEP").is_ok_and(|v| {
+        matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+    }) {
+        return false;
+    }
+    crate::host::host_if_initialized()
+        .is_some_and(|h| kept_slots_low_vram_eligible(h.adapter_memory()))
+}
+
+/// `[CLEAN-ROOM]` `<= 12 GB` VRAM stale `KeptSlots` sweep invoked from
+/// `cardmem::frame_reset()`. Uses the same two-phase `order_serial()` /
+/// `order_passed()` guard as `super::keptsweep::sweep()` so no in-flight
+/// command list reference is ever cleared.
+pub(crate) fn sweep_kept_on_frame_reset() -> usize {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !super::keptsweep::on() && !low_vram_kept_sweep_enabled() {
+        return 0;
+    }
+    static LAST_ENDED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static PENDING: Mutex<Option<(u64, Vec<u32>)>> = Mutex::new(None);
+    let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+    if pending.is_none() {
+        let ended = super::ended_count();
+        if ended == LAST_ENDED.swap(ended, Relaxed) {
+            return 0;
+        }
+        let generations: Vec<u32> = super::VIEWS
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .list
+            .iter()
+            .map(|&(_, g)| g)
+            .collect();
+        *pending = Some((super::stage::order_serial(), generations));
+    }
+    if !pending
+        .as_ref()
+        .is_some_and(|&(stamp, _)| super::stage::order_passed(stamp))
+    {
+        return 0;
+    }
+    let Some((_, generations)) = pending.take() else {
+        return 0;
+    };
+    drop(pending);
+    let heaps = super::SHADER_HEAPS
+        .read()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut swept = 0usize;
+    for &(start, _, at, _) in heaps.iter() {
+        // SAFETY: heaps listed in `SHADER_HEAPS` stay alive while the read lock is held.
+        let heap = unsafe { &*(at as *const super::Heap) };
+        if let (false, Some(Some(host)), Some(step)) = (
+            heap.samplers(),
+            heap.host.get(),
+            super::increment(heap.desc.kind),
+        ) {
+            swept += host.sweep_stale_kept(start, u64::from(step), &generations);
+        }
+    }
+    drop(heaps);
+    if swept > 0 {
+        tracing::info!(
+            swept,
+            kept_slots_swept = kept_slots_swept(),
+            "descriptor: <=12 GB frame_reset KeptSlots sweep cleared stale buffer slots"
+        );
+    }
+    swept
+}
+
 /// Iterates every live shader-visible view `HostHeap` while holding
 /// `SHADER_HEAPS.read()` so callers can drain `dirty_ring()` safely without
 /// racing `Heap::drop`.
@@ -2320,7 +2411,11 @@ impl HostHeap {
             null_kind: (0..phys_cap as usize)
                 .map(|_| std::sync::atomic::AtomicU8::new(if sampler { NULL_KIND_OTHER } else { NULL_KIND_DEFAULT_SRV }))
                 .collect(),
-            sweep_kind: (0..if super::keptsweep::on() && !sampler { count as usize } else { 0 })
+            sweep_kind: (0..if (super::keptsweep::on() || low_vram_kept_sweep_enabled()) && !sampler {
+                count as usize
+            } else {
+                0
+            })
                 .map(|_| std::sync::atomic::AtomicU8::new(NULL_KIND_OTHER))
                 .collect(),
             kept,
@@ -3958,6 +4053,9 @@ impl HostHeap {
             self.note_buffer(index, None, true);
             crate::texevents::not_shown(handle_start + u64::from(index) * step);
             swept += 1;
+        }
+        if swept > 0 {
+            KEPT_SLOTS_SWEPT.fetch_add(swept as u64, Relaxed);
         }
         swept
     }
@@ -11028,5 +11126,16 @@ mod tests {
         assert_eq!(single, 64);
         assert_eq!(pair, 128);
         assert!(single < pair);
+    }
+
+    #[test]
+    fn kept_slots_sweep_gates_to_12gb_or_less() {
+        use super::{KEPT_SWEEP_LOW_VRAM_MAX_BYTES, kept_slots_low_vram_eligible};
+        assert!(!kept_slots_low_vram_eligible(0));
+        assert!(kept_slots_low_vram_eligible(3 << 30));
+        assert!(kept_slots_low_vram_eligible(8 << 30));
+        assert!(kept_slots_low_vram_eligible(KEPT_SWEEP_LOW_VRAM_MAX_BYTES));
+        assert!(!kept_slots_low_vram_eligible(KEPT_SWEEP_LOW_VRAM_MAX_BYTES + 1));
+        assert!(!kept_slots_low_vram_eligible(24 << 30));
     }
 }
