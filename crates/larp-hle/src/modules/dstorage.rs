@@ -51,7 +51,7 @@ mod shield;
 mod stats;
 mod store;
 
-/// Streaming-score and queue-age API.
+/// Opt-in streaming-score and queue-age API (`LARP_STREAM_SCORE=1`).
 pub mod score {
     pub use super::notice::{dropped, enable, enabled, frame, held, observe_queue, oldest_us};
 }
@@ -489,6 +489,7 @@ const fn uninit_scratch_enabled() -> bool {
 #[inline]
 fn current_pressure_low() -> bool {
     LOW_RAM_ACTIVE.load(Ordering::Relaxed)
+        || (zlib_reclaim_enabled() && ZLIB_UNDER_PRESSURE.load(Ordering::Relaxed))
 }
 
 /// `LARP_DSTORAGE_PAR_LARGE` (default ON; `=0|off|false|no` burn-in kill-switch):
@@ -1877,6 +1878,10 @@ fn default_on_flag(raw: Option<&str>) -> bool {
         .is_none_or(|v| v != "0" && !v.eq_ignore_ascii_case("off") && !v.eq_ignore_ascii_case("false") && !v.eq_ignore_ascii_case("no"))
 }
 
+fn opt_in_flag(raw: Option<&str>) -> bool {
+    raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+}
+
 /// `LARP_DSTORAGE_LOW_IO_PRIO` (default ON outside Wine; `0|off` disables):
 /// routes background bulk archive reads through separate handles hinted
 /// `IoPriorityHintLow` (after `larp-more-better` v0.6.1 B8 / `recompdev/tequila` `ae01ee1`).
@@ -1930,16 +1935,17 @@ const fn mip_normal_priority_enabled() -> bool {
     true
 }
 
-/// Always `false` after `LARP_DSTORAGE_STORE_ZLIB` sunset (`NS3-4.4`); retained
-/// for `store::wanted` so only BCPack requests persist to the disk store.
-#[inline(always)]
-pub(super) const fn store_zlib_enabled() -> bool {
-    false
+/// `LARP_DSTORAGE_STORE_ZLIB` (strictly opt-in, default OFF; `1|on` enables):
+/// gates plain-ZLIB decoded-result store persistence alongside BCPack
+/// (`skuza-oss/vodka` `2475487`).
+pub(super) fn store_zlib_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| opt_in_flag(std::env::var("LARP_DSTORAGE_STORE_ZLIB").ok().as_deref()))
 }
 
 #[inline]
 fn store_wanted<'a>(request: &Request, file: Option<&'a store::FileId>) -> Option<store::Wanted<'a>> {
-    if request.options & BCPACK == 0 {
+    if request.options & BCPACK == 0 && !(request.options & ZLIB != 0 && store_zlib_enabled()) {
         return None;
     }
     store::wanted(request, file)
@@ -2787,6 +2793,14 @@ fn cost(request: &Request) -> u64 {
 /// before the ordinary winner gets a turn (`01-vodka #3791`).
 const MAX_BARRIER_OVERRIDES: u8 = 3;
 
+fn storage_opt_in(value: Option<&str>) -> bool {
+    value.is_some_and(|v| {
+        ["1", "on", "true", "yes"]
+            .iter()
+            .any(|s| v.trim().eq_ignore_ascii_case(s))
+    })
+}
+
 fn storage_default_on(value: Option<&str>) -> bool {
     !value.is_some_and(|v| {
         matches!(
@@ -2826,6 +2840,13 @@ fn shield_enabled() -> bool {
         let on = shield_from_env(|key| std::env::var(key).ok());
         tracing::info!(on, "dstorage: primary reader priority shield (LARP_DSTORAGE_SHIELD)");
         on
+    })
+}
+
+fn zlib_reclaim_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        storage_opt_in(std::env::var("LARP_DSTORAGE_ZLIB_RECLAIM").ok().as_deref())
     })
 }
 
@@ -4231,7 +4252,7 @@ fn batch_needs_archive_read(request: &Request, into: Option<&Destination>) -> bo
         return check_file_range(request).is_ok();
     }
     let bc = ((options & BCPACK) >> 1) as u8;
-    if bc != 0 {
+    if bc != 0 || ((options & ZLIB != 0) && store_zlib_enabled()) {
         if let Some(wanted) = store_wanted(request, file_id(request)) {
             if wanted.may_be_cached() {
                 return false;
@@ -4594,6 +4615,24 @@ fn execute_batch_slot(
                 });
             give_back = SlotGiveBack::Retained(head, head_len);
             if ok {
+                if (job.request.options & BCPACK == 0) && (job.request.options & ZLIB != 0) {
+                    // SAFETY: owned `Destination::Buffer` holds `>= loc.decoded_len()` writable bytes.
+                    let body = unsafe {
+                        std::slice::from_raw_parts_mut(
+                            job.request.destination.cast::<u8>(),
+                            loc.decoded_len(),
+                        )
+                    };
+                    crate::exitgame::patch_inflated(body);
+                    if zlib_ram_cache().accepts(body.len())
+                        && let Some(fid) = file_id(&job.request)
+                    {
+                        let key = ZlibKey::File(store::Key::of(fid, &job.request));
+                        if matches!(zlib_ram_cache().lookup_or_admit(&key, body.len()), ZlibLookup::Admit) {
+                            zlib_ram_cache().insert(key, Arc::from(&*body));
+                        }
+                    }
+                }
                 Ok(Served::Stored)
             } else {
                 execute_with_preread(&job.request, job.into.as_ref(), next, None)
@@ -4614,15 +4653,37 @@ fn execute_batch_slot(
                 let size = job.request.destination_size as usize;
                 let n = loc.decoded_len().min(size);
                 let body = &buf[head_len..head_len + n];
-                hitch_phase(larp_gpu::hitch::DstoragePhase::Write, || {
+                let plain_zlib = (job.request.options & BCPACK == 0) && (job.request.options & ZLIB != 0);
+                let zlib_key = if plain_zlib && zlib_ram_cache().accepts(n) {
+                    file_id(&job.request).map(|fid| ZlibKey::File(store::Key::of(fid, &job.request)))
+                } else {
+                    None
+                };
+                let admit = zlib_key
+                    .as_ref()
+                    .is_some_and(|k| matches!(zlib_ram_cache().lookup_or_admit(k, n), ZlibLookup::Admit));
+                let mut promoted: Option<Arc<[u8]>> = None;
+                let res = hitch_phase(larp_gpu::hitch::DstoragePhase::Write, || {
                     stats::timed(Phase::Write, || {
                         into_destination(&job.request, job.into.as_ref(), size, |dst| {
                             dst[..n].copy_from_slice(body);
+                            if plain_zlib {
+                                crate::exitgame::patch_inflated(&mut dst[..n]);
+                                if admit {
+                                    promoted = Some(Arc::from(&dst[..n]));
+                                }
+                            }
                             Ok(n)
                         })
                     })
                 })
-                .map(|()| Served::Stored)
+                .map(|()| Served::Stored);
+                if res.is_ok()
+                    && let (Some(key), Some(bytes)) = (zlib_key, promoted)
+                {
+                    zlib_ram_cache().insert(key, bytes);
+                }
+                res
             } else {
                 execute_with_preread(&job.request, job.into.as_ref(), next, None)
             };
@@ -4650,15 +4711,37 @@ fn execute_batch_slot(
                 let size = job.request.destination_size as usize;
                 let n = loc.decoded_len().min(size);
                 let body = &rec[head_len..head_len + n];
-                hitch_phase(larp_gpu::hitch::DstoragePhase::Write, || {
+                let plain_zlib = (job.request.options & BCPACK == 0) && (job.request.options & ZLIB != 0);
+                let zlib_key = if plain_zlib && zlib_ram_cache().accepts(n) {
+                    file_id(&job.request).map(|fid| ZlibKey::File(store::Key::of(fid, &job.request)))
+                } else {
+                    None
+                };
+                let admit = zlib_key
+                    .as_ref()
+                    .is_some_and(|k| matches!(zlib_ram_cache().lookup_or_admit(k, n), ZlibLookup::Admit));
+                let mut promoted: Option<Arc<[u8]>> = None;
+                let res = hitch_phase(larp_gpu::hitch::DstoragePhase::Write, || {
                     stats::timed(Phase::Write, || {
                         into_destination(&job.request, job.into.as_ref(), size, |dst| {
                             dst[..n].copy_from_slice(body);
+                            if plain_zlib {
+                                crate::exitgame::patch_inflated(&mut dst[..n]);
+                                if admit {
+                                    promoted = Some(Arc::from(&dst[..n]));
+                                }
+                            }
                             Ok(n)
                         })
                     })
                 })
-                .map(|()| Served::Stored)
+                .map(|()| Served::Stored);
+                if res.is_ok()
+                    && let (Some(key), Some(bytes)) = (zlib_key, promoted)
+                {
+                    zlib_ram_cache().insert(key, bytes);
+                }
+                res
             } else {
                 execute_with_preread(&job.request, job.into.as_ref(), next, None)
             };
@@ -5008,12 +5091,13 @@ fn work(
                     continue;
                 }
                 // Check in-RAM zlib chunk cache before planning a disk-store IoRing read
-                // so hot repeated chunks serve from RAM with zero disk I/O.
+                // so hot repeated chunks serve from RAM with zero disk I/O even when
+                // `LARP_DSTORAGE_STORE_ZLIB=1`.
                 if should_skip_zlib_cache_io(zlib_ram_cache(), req, file_id(req)) {
                     batch_cache_skipped[idx] = true;
                     continue;
                 }
-                if bc != 0 {
+                if bc != 0 || ((opts & ZLIB != 0) && store_zlib_enabled()) {
                     if let (Some(_), Some(wanted)) = (store_handles, store_wanted(req, file_id(req)))
                         && let Some(loc) = stats::timed(Phase::Store, || wanted.find())
                     {
@@ -7095,8 +7179,9 @@ fn execute_with_preread_inner(
     }
     let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
     let plain_zlib = bc == 0 && (options & ZLIB != 0);
-    // Hot zlib-only chunk RAM cache (checked BEFORE disk I/O so hot
-    // repeated chunks serve from RAM with zero disk syscalls).
+    // Hot zlib-only chunk RAM cache (checked BEFORE the disk store so hot
+    // repeated chunks serve from RAM with zero disk syscalls even when
+    // `LARP_DSTORAGE_STORE_ZLIB=1` is enabled).
     let zlib_only_key = if plain_zlib && zlib_ram_cache().accepts(size) {
         if options & MEMORY_SOURCE != 0 {
             if request.source_size > 0 && size >= 4096 {
@@ -7140,7 +7225,7 @@ fn execute_with_preread_inner(
             ZlibLookup::Skip => {}
         }
     }
-    // The store: a BCPack request from a file it holds
+    // The store: a BCPack (or opt-in plain-ZLIB) request from a file it holds
     // is written from there, through the same destination path as a decode.
     let wanted = store_wanted(request, file_id(request));
     let found = wanted.as_ref().and_then(|w| stats::timed(Phase::Store, || w.find()));
@@ -7150,10 +7235,23 @@ fn execute_with_preread_inner(
         // address keeps the copy: the kernel's read does not fault into the
         // guards (see the plain reads in `execute`).
         if store::direct() && !store::check() && loc.decoded_len() <= size && matches!(into, Some(Destination::Buffer(_))) {
+            let mut promoted: Option<Arc<[u8]>> = None;
             let read = stats::timed(Phase::Store, || {
-                into_destination(request, into, size, |out| found_in.fetch_into(loc, out).ok_or(INVALID_DATA))
+                into_destination(request, into, size, |out| {
+                    let n = found_in.fetch_into(loc, out).ok_or(INVALID_DATA)?;
+                    if plain_zlib {
+                        crate::exitgame::patch_inflated(&mut out[..n]);
+                        if zlib_admit && zlib_ram_cache().accepts(n) {
+                            promoted = Some(Arc::from(&out[..n]));
+                        }
+                    }
+                    Ok(n)
+                })
             });
             if read.is_ok() {
+                if let (Some(key), Some(bytes)) = (zlib_only_key, promoted) {
+                    zlib_ram_cache().insert(key, bytes);
+                }
                 return Ok(Served::Stored);
             }
         } else if let Some(stored) = stats::timed(Phase::Store, || found_in.fetch(loc)) {
@@ -7167,14 +7265,24 @@ fn execute_with_preread_inner(
                 found_in.checked(request, bytes, n.map(|n| &decoded[..n]));
             }
             let n = bytes.len().min(size);
+            let mut promoted: Option<Arc<[u8]>> = None;
             hitch_phase(larp_gpu::hitch::DstoragePhase::Write, || {
                 stats::timed(Phase::Write, || {
                     into_destination(request, into, size, |out| {
                         out[..n].copy_from_slice(&bytes[..n]);
+                        if plain_zlib {
+                            crate::exitgame::patch_inflated(&mut out[..n]);
+                            if zlib_admit && zlib_ram_cache().accepts(n) {
+                                promoted = Some(Arc::from(&out[..n]));
+                            }
+                        }
                         Ok(n)
                     })
                 })
             })?;
+            if let (Some(key), Some(bytes)) = (zlib_only_key, promoted) {
+                zlib_ram_cache().insert(key, bytes);
+            }
             return Ok(Served::Stored);
         }
     }
@@ -7225,7 +7333,9 @@ fn execute_with_preread_inner(
                     }
                     Err(hr) => return Err(hr),
                 };
-                // Persist canonical unpatched BCPack bytes to the disk store.
+                // Persist canonical unpatched bytes to the disk store BEFORE applying
+                // `exitgame::patch_inflated` so toggling `LARP_EXIT_GAME` across runs
+                // stays consistent when `LARP_DSTORAGE_STORE_ZLIB=1`.
                 if let Some(wanted) = &wanted {
                     kept = stats::timed(Phase::Store, || wanted.keep(&out[..n]));
                 }
@@ -7738,12 +7848,14 @@ fn low_ram() -> bool {
                     request_zlib_cache_release();
                 }
             }
+            let pressure_low =
+                is_low || (zlib_reclaim_enabled() && ZLIB_UNDER_PRESSURE.load(Ordering::Relaxed));
             reuse::update_budget_for_host(total_ram_gib(), Some(headroom_gib), scale_on);
             update_large_unbuf_cap_with_pressure(
                 total_ram_gib(),
                 Some(headroom_gib),
                 scale_on,
-                is_low,
+                pressure_low,
             );
         }
     }
@@ -7777,9 +7889,28 @@ fn maybe_release_pending_flag(flag: &AtomicBool) -> bool {
     // every worker batch iteration when no release has been requested.
     flag.load(Ordering::Relaxed) && flag.swap(false, Ordering::AcqRel)
 }
+static ZLIB_UNDER_PRESSURE: AtomicBool = AtomicBool::new(false);
+
+/// Opt-in RAM-pressure hook gated by `LARP_DSTORAGE_ZLIB_RECLAIM=1`.
+/// Keeps `LARP_DSTORAGE_STORE_ZLIB` default OFF and never blocks callers.
+pub fn ram_pressure(low: bool) {
+    if !zlib_reclaim_enabled() {
+        return;
+    }
+    ZLIB_UNDER_PRESSURE.store(low, Ordering::Release);
+    if low {
+        zlib_ram_cache().release_pending.store(true, Ordering::Release);
+    }
+    update_large_unbuf_cap(
+        total_ram_gib(),
+        larp_gpu::commit_pressure::last_headroom_bytes().map(|b| b >> 30),
+        commit_scale_enabled(),
+    );
+}
+
 #[inline]
 fn zlib_under_pressure() -> bool {
-    low_ram()
+    low_ram() || (zlib_reclaim_enabled() && ZLIB_UNDER_PRESSURE.load(Ordering::Relaxed))
 }
 
 /// Signals DStorage workers to drop `ZlibRamCache` off the present thread (`W14A-17`).
@@ -8046,6 +8177,7 @@ impl ZlibRamCache {
                 tracing::info!(
                     freed_mb = freed >> 20,
                     low_ram = low_ram(),
+                    reclaim_pressure = ZLIB_UNDER_PRESSURE.load(Ordering::Relaxed),
                     "dstorage: released zlib RAM cache off present thread"
                 );
             }
@@ -9794,6 +9926,10 @@ mod queue_tests {
         assert!(default_on_flag(Some("1")));
         assert!(!default_on_flag(Some("0")));
         assert!(!default_on_flag(Some("off")));
+        assert!(!opt_in_flag(None));
+        assert!(!opt_in_flag(Some("0")));
+        assert!(opt_in_flag(Some("1")));
+        assert!(opt_in_flag(Some("on")));
     }
 
     #[test]
@@ -11163,9 +11299,13 @@ mod queue_tests {
     fn first_poll_and_barrier_override_kill_switch_and_env_guards() {
         for off in ["0", "off", "FALSE", "no"] {
             assert!(!barrier_prio_from_env(Some(off)));
+            assert!(!storage_opt_in(Some(off)));
         }
         assert!(barrier_prio_from_env(None));
         assert!(barrier_prio_from_env(Some("1")));
+        assert!(!storage_opt_in(None));
+        assert!(storage_opt_in(Some("1")));
+        assert!(storage_opt_in(Some("ON")));
 
         assert!(shield_from_env(|_| None));
         assert!(!shield_from_env(|k| (k == "LARP_DSTORAGE_SHIELD").then(|| "0".into())));
