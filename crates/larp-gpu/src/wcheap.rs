@@ -1001,17 +1001,22 @@ pub(crate) fn shadow_bytes_saved() -> u64 {
 
 /// Pure predicate deciding whether a `taken` GPU-owned buffer routes directly
 /// to a single-backing `GPU_UPLOAD` / card slab with zero duplicate staging copy.
+///
+/// Restricted to continuously CPU-written `taken_ring` buffers: routing write-once
+/// `initial_data` buffers onto `GPU_UPLOAD` (ReBAR) slabs regressed `+224 MiB`
+/// `Kind::CardUpload`, `+201 MiB` `Pool::Copies`, and `-1.8 FPS` on 8 GB Blackwell
+/// (`Laptop-5060` C25 vs C22) because GPU shader reads hit ReBAR slabs instead of
+/// `DEFAULT` VRAM. `LARP_WCHEAP_CONTRACT_ALL` still contracts `GetWriteWatch` ranges.
 #[inline]
 pub(crate) fn should_route_single_backing(
-    contract_all: bool,
+    _contract_all: bool,
     taken: bool,
     taken_ring: bool,
-    initial_data: bool,
-    len: u64,
+    _initial_data: bool,
+    _len: u64,
 ) -> bool {
-    taken
-        && (taken_ring
-            || (contract_all && initial_data && len > 0 && len <= DIRECT_WRITE_ONCE_MAX_LEN))
+    let _ = DIRECT_WRITE_ONCE_MAX_LEN;
+    taken && taken_ring
 }
 
 /// Default-ON `LARP_WCHEAP_CONTRACT_ALL` (`FN2-MEM.4`, pass `=0` to disable as
@@ -1920,9 +1925,11 @@ mod tests {
     fn single_backing_dedup_predicate_and_bytes_saved_counter() {
         // Taken ring buffers always route single-backing.
         assert!(should_route_single_backing(false, true, true, false, 64 << 10));
-        // Write-once (`initial_data`) taken buffers join under `LARP_WCHEAP_CONTRACT_ALL` up to 4 MiB.
-        assert!(should_route_single_backing(true, true, false, true, 128 << 10));
-        assert!(should_route_single_backing(true, true, false, true, DIRECT_WRITE_ONCE_MAX_LEN));
+        assert!(should_route_single_backing(true, true, true, true, 64 << 10));
+        // Write-once (`initial_data`) non-ring buffers stay on `DEFAULT` VRAM slabs
+        // (avoiding `+224 MiB` `Kind::CardUpload` ReBAR bloat & `-1.8 FPS` on 8 GB GPUs).
+        assert!(!should_route_single_backing(true, true, false, true, 128 << 10));
+        assert!(!should_route_single_backing(true, true, false, true, DIRECT_WRITE_ONCE_MAX_LEN));
         assert!(!should_route_single_backing(false, true, false, true, 128 << 10));
         assert!(!should_route_single_backing(true, true, false, false, 128 << 10));
         assert!(!should_route_single_backing(true, true, false, true, DIRECT_WRITE_ONCE_MAX_LEN + 1));

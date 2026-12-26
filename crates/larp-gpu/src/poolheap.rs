@@ -1393,6 +1393,13 @@ fn create_twin_heap(
 /// heaps' bytes, twin own bytes, twin heap bytes.
 static LAST: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 static LAST_LAYOUT_ID: AtomicU64 = AtomicU64::new(0);
+
+/// True once the alias pool has completed at least one layout pass (so background
+/// `makeahead` never races ahead of `poolheap: layout complete` during boot).
+#[inline]
+pub(crate) fn has_laid_out() -> bool {
+    LAST_LAYOUT_ID.load(Relaxed) > 0
+}
 static TWIN_DEFERRED_COUNT: AtomicU64 = AtomicU64::new(0);
 static TWIN_DEFERRED_BYTES: AtomicU64 = AtomicU64::new(0);
 static TWIN_CREATED_COUNT: AtomicU64 = AtomicU64::new(0);

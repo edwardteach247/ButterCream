@@ -83,10 +83,12 @@ pub(crate) fn stage0_stats() -> (u64, u64) {
 }
 
 /// Whether a texture with resource flags `flags` should be pre-created ahead of
-/// first use: RT (`1`), DSV (`2`), or UAV (`4`), and NOT inside the alias pool.
+/// first use: RT (`1`) or UAV (`4`) outside the alias pool. Excludes DSV (`2`) so
+/// background pre-creation never prematurely materializes lazy `shared_depth` twin
+/// heaps (`+73 MiB` on 8 GB GPUs before `poolheap: layout complete`).
 #[inline]
 fn wanted(flags: u32, in_pool: bool) -> bool {
-    (flags & 7) != 0 && !in_pool
+    (flags & 5) != 0 && (flags & 2) == 0 && !in_pool
 }
 
 /// Whether card memory headroom permits pre-creating another texture.
@@ -101,6 +103,7 @@ fn room(figures: Option<(u64, u64)>) -> bool {
 pub(crate) fn created(this: This, flags: u32, address: usize) {
     if this.is_null()
         || !enabled()
+        || !crate::poolheap::has_laid_out()
         || !wanted(flags, crate::regions::pool_range_of(address).is_some())
         || !worker()
     {
@@ -182,9 +185,11 @@ mod tests {
 
     #[test]
     fn makeahead_filters_rt_dsv_uav_pool_room_and_env() {
-        // RT (1), DSV (2), UAV (4), combined RT+UAV (5) pre-create when outside alias pool.
-        assert!([1, 2, 4, 5].iter().all(|&flags| wanted(flags, false)));
-        assert!(![1, 2, 4, 5].iter().any(|&flags| wanted(flags, true)));
+        // RT (1), UAV (4), combined RT+UAV (5) pre-create when outside alias pool.
+        assert!([1, 4, 5].iter().all(|&flags| wanted(flags, false)));
+        assert!(![1, 4, 5].iter().any(|&flags| wanted(flags, true)));
+        // DSV (2) and RT+DSV (3) skip pre-create so lazy `shared_depth` twin heaps stay deferred.
+        assert!(!wanted(2, false) && !wanted(3, false) && !wanted(6, false));
         // Title-filled / non-renderable textures wait for first use.
         assert!(!wanted(0, false) && !wanted(8, false));
 

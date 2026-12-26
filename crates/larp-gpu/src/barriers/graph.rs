@@ -4842,7 +4842,9 @@ fn plan_submission_async_overlap_inner(
 
 /// Live entry point hoisted into `Host::submit` (strictly before queue ordering
 /// and `send_groups`, gated behind `LARP_RG_ASYNC_OVERLAP`, default ON; `=0` or
-/// `LARP_ASYNC_COMPUTE=0` disables).
+/// `LARP_ASYNC_COMPUTE=0` disables). Compiles the submission's `larp_rendergraph::FrameGraph`
+/// whenever `dag.passes.len() >= 2` so `CompiledSchedule` verifies async-compute windows
+/// and updates live `rendergraph:` Stage 0 counters on default `DirectSegmentedRecorder`.
 pub(crate) fn plan_submission_async_overlap(
     ctx: AsyncSubmitContext,
     dag: &RenderGraphDag,
@@ -4852,14 +4854,42 @@ pub(crate) fn plan_submission_async_overlap(
     if !rg_async_overlap_on() {
         return AsyncSubmitDecision::default();
     }
-    let decision = plan_submission_async_overlap_inner(
+    let mut verified_schedule: Option<rg::CompiledSchedule> = None;
+    let mut decision = plan_submission_async_overlap_inner(
         ctx,
         dag,
         run_meta,
         min_independent_passes,
         true,
-        evaluate_async_compute_window,
+        |d, min_run| {
+            let (plan, _clustered, _rg_ver, _alias_saved, sched) =
+                evaluate_async_compute_window_with_specs(d, None, min_run)?;
+            if let Some(s) = sched {
+                count(C_RG_PASS_GRAPH_PASSES, d.passes.len() as u64);
+                count(C_RG_SCHEDULES_EXECUTED, 1);
+                if !s.boundary_bridges.is_empty() {
+                    count(C_RG_BRIDGE_LISTS_EMITTED, s.boundary_bridges.len() as u64);
+                }
+                if s.metrics.sync_splits_hoisted > 0 {
+                    count(C_RG_SYNC_SPLITS_EMITTED, s.metrics.sync_splits_hoisted as u64);
+                }
+                if s.metrics.async_windows > 0 {
+                    count(C_RG_ASYNC_WINDOWS_EXECUTED, s.metrics.async_windows as u64);
+                }
+                verified_schedule = Some(s);
+            }
+            Some(plan)
+        },
     );
+    if decision.route_submission_to_compute
+        && let Some(sched) = verified_schedule.as_ref()
+        && sched.metrics.async_windows == 0
+    {
+        // Fail closed if `FrameGraph::compile` did not independently verify an async window.
+        decision.route_submission_to_compute = false;
+        decision.routed_async = 0;
+        decision.fallback_reasons.push(AsyncFallbackReason::Conflict);
+    }
     log_async_first_decision(ctx, &decision);
     decision
 }
@@ -5803,7 +5833,7 @@ fn evaluate_async_compute_window_with_specs(
     let mut rg_verified_windows = 0usize;
     let mut rg_alias_vram_saved_bytes = 0u64;
     let mut compiled_schedule: Option<rg::CompiledSchedule> = None;
-    if dag.passes.len() >= 2 && (!plan.windows.is_empty() || pod_specs.is_some()) {
+    if dag.passes.len() >= 2 {
         let fg = lower_dag_to_frame_graph_with_specs(dag, pod_specs);
         let make_rg_cfg = |enable_clustering: bool| rg::ScheduleConfig {
             enable_sync_split: render_graph_split_on(),
