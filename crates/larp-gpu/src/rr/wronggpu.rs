@@ -284,7 +284,10 @@ fn load_runtime() -> Result<Loaded, String> {
     }
     let st = unsafe { (table.status)(table.ctx) };
     if st & WG_RR_RT_READY == 0 {
-        return Err("GPU not supported by WrongGPU (requires AMD RX 9000 / RDNA 4)".to_owned());
+        let navi48 = crate::vendor::is_rdna4_navi48(crate::vendor::vendor(), crate::vendor::device());
+        return Err(format!(
+            "GPU not supported by WrongGPU (requires AMD RX 9000 / RDNA 4; navi48={navi48})"
+        ));
     }
     if st & WG_RR_RT_MODEL_LOADED == 0 {
         return Err(format!(
@@ -383,6 +386,10 @@ fn ensure_instance<'a>(
             unsafe { (rt.table.destroy_instance)(rt.table.ctx, old.handle) };
         }
         let host = crate::host::host().ok_or("no host D3D12 device")?;
+        let preset = match super::preset() {
+            0 => super::RR_PRESET_F,
+            p => p,
+        };
         let create = WgRrCreate {
             size: std::mem::size_of::<WgRrCreate>() as u32,
             api_minor: 7,
@@ -393,7 +400,7 @@ fn ensure_instance<'a>(
             render_height: p.render[1],
             mode: 2, // Quality
             packing,
-            presets: [6; 6], // Preset F
+            presets: [preset; 6],
             colour_hdr: u32::from(p.ctx_flags & FFX_HDR != 0),
             depth_inverted: u32::from(depth_inverted),
             mv_jittered: u32::from(mv_jittered),

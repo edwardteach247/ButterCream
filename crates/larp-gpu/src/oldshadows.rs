@@ -14,15 +14,15 @@
 //! `stage_lists`): a shadow gathered over no frames, which the title's program itself passes over for
 //! what its rays find now. Nothing of the title's is written.
 //!
-//! Coordinator wire pending (outside `ns3-1-3` owned paths):
+//! Wired live in:
 //! - `pipeline/host.rs`: `old_shadows: crate::oldshadows::is_tracer(&shader.hash)`
 //! - `draw.rs`: set `self.no_old_shadows = stage.old_shadows && crate::oldshadows::passed_over()`,
 //!   and substitute null SRVs for `crate::oldshadows::HISTORY` in `crate::oldshadows::TABLE`.
 
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// The tracers that read the shadows before, by hash, in sorted order.
-#[allow(dead_code)]
 const TRACERS: [&str; 5] = [
     "002e93a6cc2aa355", // CS_TraceShadowRays_Half
     "07c93bfb77fecebb", // CS_TraceShadowRays_Full
@@ -33,18 +33,21 @@ const TRACERS: [&str; 5] = [
 
 /// The table they read them through (a root parameter), and its entries: +0x140, the shadow of a
 /// tile or its place in the atlas; +0x160, the frames a tile's was gathered over.
-#[allow(dead_code)]
 pub(crate) const TABLE: u8 = 1;
-#[allow(dead_code)]
 pub(crate) const HISTORY: [u32; 2] = [0x140 / 32, 0x160 / 32];
 
 /// Frames without the passes from which on the shadows before are of another picture. (The count
 /// goes on while a frame is recorded, so two in a row may be two apart.)
-#[allow(dead_code)]
 const GAP: u64 = 4;
 
+/// Stage 0 counter: total post-load/camera-cut local-light RT shadow history resets.
+static OLDSHADOWS_RESETS: AtomicU64 = AtomicU64::new(0);
+
+fn note_reset(counter: &AtomicU64) -> u64 {
+    counter.fetch_add(1, Ordering::Relaxed) + 1
+}
+
 /// Whether the program `hash` is one of the tracers.
-#[allow(dead_code)]
 pub(crate) fn is_tracer(hash: &str) -> bool {
     TRACERS.binary_search(&hash).is_ok()
 }
@@ -90,25 +93,27 @@ impl Seen {
 }
 
 /// At a tracer's bind: whether it is shown no shadows of the frame before.
-#[allow(dead_code)]
 pub(crate) fn passed_over() -> bool {
     static SEEN: Mutex<Option<(Seen, crate::dlssfg::CameraCutTracker)>> = Mutex::new(None);
-    static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     let frame = crate::frame::current();
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
     let (seen, cuts) = seen.get_or_insert_with(Default::default);
     let (over, why) = seen.at(frame, || cuts.check(crate::dlssfg::current_camera()));
-    if let Some(why) = why
-        && SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 32
-    {
-        match why {
-            Why::Gap(frames) => tracing::info!(
-                frame,
-                frames,
-                "lamp shadows: none for some frames, those before are passed over"
-            ),
-            Why::Jump => {
-                tracing::info!(frame, "lamp shadows: the camera jumped, those before are passed over")
+    if let Some(why) = why {
+        let resets = note_reset(&OLDSHADOWS_RESETS);
+        if resets <= 32 || resets.is_multiple_of(64) {
+            match why {
+                Why::Gap(frames) => tracing::info!(
+                    frame,
+                    frames,
+                    oldshadows_resets = resets,
+                    "lamp shadows: none for some frames, those before are passed over"
+                ),
+                Why::Jump => tracing::info!(
+                    frame,
+                    oldshadows_resets = resets,
+                    "lamp shadows: the camera jumped, those before are passed over"
+                ),
             }
         }
     }
@@ -156,5 +161,30 @@ mod tests {
     fn history_slots_match_documented_descriptor_offsets() {
         assert_eq!(TABLE, 1);
         assert_eq!(HISTORY, [10, 11]);
+    }
+
+    #[test]
+    fn oldshadows_resets_counter_increments_once_per_gap_or_jump_trigger() {
+        let resets = AtomicU64::new(0);
+        let mut s = Seen::default();
+        let mut step = |frame: u64, jumped: bool| -> bool {
+            let (over, why) = s.at(frame, || jumped);
+            if why.is_some() {
+                let _ = note_reset(&resets);
+            }
+            over
+        };
+        assert!(!step(10, false));
+        assert!(!step(11, false));
+        assert_eq!(resets.load(Ordering::Relaxed), 0);
+        // Gap >= 4 increments once even across multiple tracers on the same/next frame.
+        assert!(step(20, false));
+        assert!(step(20, false));
+        assert!(step(21, false));
+        assert_eq!(resets.load(Ordering::Relaxed), 1);
+        // Camera jump increments once.
+        assert!(step(22, true));
+        assert!(step(22, true));
+        assert_eq!(resets.load(Ordering::Relaxed), 2);
     }
 }

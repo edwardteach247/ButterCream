@@ -246,7 +246,6 @@ pub fn intel_gen_of(vendor: u32, device: u32) -> IntelGen {
 
 /// AMD Navi 48 discrete GPUs: RX 9070 / 9070 XT (`0x7550`) and Radeon AI PRO
 /// R9700 (`0x7551`) (`L9-flint-vi` parity).
-#[allow(dead_code)]
 pub(crate) fn is_rdna4_navi48(vendor: u32, device: u32) -> bool {
     vendor == AMD && matches!(device, 0x7550 | 0x7551)
 }
@@ -567,9 +566,10 @@ pub(crate) fn at_device(device: &ID3D12Device) {
     } else {
         String::new()
     };
+    let navi48_note = if is_rdna4_navi48(real_vendor, real_device) { ", RDNA 4 Navi 48" } else { "" };
     let sm = caps.shader_model;
     let line = format!(
-        "{} {card} (vendor {:#06x}, device {:#06x}{spoof_note}), driver {}; SM {}.{}, waves {}-{} lanes{}, mesh shaders {}, ray \
+        "{} {card} (vendor {:#06x}, device {:#06x}{navi48_note}{spoof_note}), driver {}; SM {}.{}, waves {}-{} lanes{}, mesh shaders {}, ray \
          tracing tier {}.{}, render passes tier {}, work graphs tier {}.{}, int64 ops {}, GPU upload heaps (ReBAR) {}, {} MiB own memory; {}",
         name(real_vendor),
         real_vendor,

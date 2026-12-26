@@ -28,11 +28,11 @@
 //! `LARP_CARD_AWAKE=0` (or legacy `KARMA_CARD_AWAKE=0`) turns all of it off,
 //! `boost` only the counting, `load` only the Reflex boost request.
 //!
-//! Coordinator wire pending (outside `ns3-1-3` owned paths):
-//! - `host.rs:40289`: `crate::karma_awake::frame(draws_delta);`
-//! - `reflex.rs:650`: lend boost when `wanted == Mode::On as u8 && crate::karma_awake::boost_requested()`.
+//! Wired live in:
+//! - `host.rs`: `crate::karma_awake::frame(draws_delta);`
+//! - `reflex.rs`: lend boost when `wanted == Mode::On as u8 && crate::karma_awake::boost_requested()`.
 
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -67,9 +67,16 @@ const MOST_DARK: Duration = Duration::from_secs(60);
 
 /// Mirrors whether [`frame`] currently asks `crate::reflex` to lend boost.
 static BOOST_REQUESTED: AtomicBool = AtomicBool::new(false);
+/// Stage 0 counters: Reflex boost-hold activations and dark-screen compute keep-alives.
+static BOOST_HOLDS: AtomicU64 = AtomicU64::new(0);
+static DARK_LOADS: AtomicU64 = AtomicU64::new(0);
+
+fn update_boost_hold(flag: &AtomicBool, holds: &AtomicU64, want: bool) -> Option<u64> {
+    let prev = flag.swap(want, Relaxed);
+    (want && !prev).then(|| holds.fetch_add(1, Relaxed) + 1)
+}
 
 /// True while light menu/loading frames want Reflex boost held active.
-#[allow(dead_code)]
 #[inline]
 pub(crate) fn boost_requested() -> bool {
     BOOST_REQUESTED.load(Relaxed)
@@ -230,9 +237,21 @@ fn count() {
             .inspect_err(|e| tracing::warn!(error = %e, "the card is given nothing to do on black screens"))
             .ok()
     });
-    if let Some(Err(e)) = kept.as_mut().map(Load::send) {
-        tracing::warn!(error = %e, "the card is given nothing more to do on black screens");
-        *kept = None;
+    match kept.as_mut().map(Load::send) {
+        Some(Ok(true)) => {
+            let loads = DARK_LOADS.fetch_add(1, Relaxed) + 1;
+            if loads <= 8 || loads.is_multiple_of(256) {
+                tracing::info!(
+                    cardawake_dark_loads = loads,
+                    "cardawake: dispatched dark-screen keep-alive compute work"
+                );
+            }
+        }
+        Some(Ok(false)) | None => {}
+        Some(Err(e)) => {
+            tracing::warn!(error = %e, "the card is given nothing more to do on black screens");
+            *kept = None;
+        }
     }
 }
 
@@ -260,7 +279,6 @@ fn parse(value: &str) -> (bool, bool) {
 }
 
 /// At every present: how many draws its frame had.
-#[allow(dead_code)]
 pub(crate) fn frame(draws: u64) {
     static WATCH: Mutex<Watch> = Mutex::new(Watch::new());
     let (boost, load) = parts();
@@ -273,7 +291,15 @@ pub(crate) fn frame(draws: u64) {
         let mut watch = WATCH.lock().unwrap_or_else(PoisonError::into_inner);
         (watch.frame(draws, now), watch.dark(draws, now))
     };
-    BOOST_REQUESTED.store(boost && awake, Relaxed);
+    if let Some(holds) = update_boost_hold(&BOOST_REQUESTED, &BOOST_HOLDS, boost && awake)
+        && (holds <= 16 || holds.is_multiple_of(64))
+    {
+        tracing::info!(
+            draws,
+            cardawake_boost_holds = holds,
+            "cardawake: holding Reflex boost across light menu/loading frames"
+        );
+    }
     if load && dark {
         count();
     }
@@ -350,6 +376,18 @@ mod tests {
         ] {
             assert_eq!(parse(value), parts, "{value}");
         }
+    }
+
+    #[test]
+    fn boost_hold_counter_counts_rising_edges_only() {
+        let flag = AtomicBool::new(false);
+        let holds = AtomicU64::new(0);
+        assert_eq!(update_boost_hold(&flag, &holds, false), None);
+        assert_eq!(update_boost_hold(&flag, &holds, true), Some(1));
+        assert_eq!(update_boost_hold(&flag, &holds, true), None);
+        assert_eq!(update_boost_hold(&flag, &holds, false), None);
+        assert_eq!(update_boost_hold(&flag, &holds, true), Some(2));
+        assert_eq!(holds.load(Relaxed), 2);
     }
 
     #[test]

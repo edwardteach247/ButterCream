@@ -346,35 +346,66 @@ pub fn status() -> String {
     }
 }
 
+pub(crate) const RR_PRESET_E: u32 = 5;
+pub(crate) const RR_PRESET_F: u32 = 6;
+const RR_PRESET_F_MIN_DRIVER: u32 = 58_000;
+
+fn parse_rr_preset(name: &str) -> Option<u32> {
+    Some(match name.trim().to_ascii_lowercase().as_str() {
+        "" | "default" | "0" => 0,
+        "a" | "1" => 1,
+        "b" | "2" => 2,
+        "c" | "3" => 3,
+        "d" | "4" => 4,
+        "e" | "5" => RR_PRESET_E,
+        "f" | "6" => RR_PRESET_F,
+        "g" | "7" => 7,
+        "j" | "10" => 10,
+        "k" | "11" => 11,
+        "l" | "12" => 12,
+        "m" | "13" => 13,
+        _ => return None,
+    })
+}
+
+/// Unified DLSS-RR / WrongGPU model preset resolver with the native NVIDIA
+/// `< 580.00` Preset F -> E driver guard (`01-vodka 07f9db8`, `W16A-5`).
+/// Unknown or Wine-emulated driver versions leave selection untouched.
+pub(crate) fn resolve_rr_preset_for(
+    raw: &str,
+    wine: bool,
+    driver: impl FnOnce() -> Option<u32>,
+) -> (u32, Option<u32>, bool) {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    let Some(requested) = parse_rr_preset(&trimmed) else {
+        return (0, None, false);
+    };
+    if requested != 0 && requested != RR_PRESET_F {
+        return (requested, None, true);
+    }
+    match (!wine).then(driver).flatten() {
+        Some(v) if v != 0 && v < RR_PRESET_F_MIN_DRIVER => (RR_PRESET_E, Some(v), true),
+        _ => (requested, None, true),
+    }
+}
+
 fn resolve_preset(raw: &str, driver: Option<u32>) -> u32 {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "default" => 0,
-        "a" => 1,
-        "b" => 2,
-        "c" => 3,
-        "d" => 4,
-        "e" => 5,
-        "f" => 6,
-        "g" => 7,
-        "j" => 10,
-        "k" => 11,
-        "l" => 12,
-        "m" => 13,
-        _ => {
-            // `01-vodka 07f9db8` (`W16A-5`): DLSS RR Preset F requires NVIDIA >= 580.00;
-            // fall back cleanly to Preset E on older drivers.
-            if driver.is_some_and(|v| v != 0 && v < 58_000) {
-                5
-            } else {
-                6
-            }
-        }
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed == "default" || trimmed == "0" {
+        return 0;
+    }
+    let (preset, _, valid) = resolve_rr_preset_for(&trimmed, false, || driver);
+    if valid && preset != 0 {
+        preset
+    } else if driver.is_some_and(|v| v != 0 && v < RR_PRESET_F_MIN_DRIVER) {
+        RR_PRESET_E
+    } else {
+        RR_PRESET_F
     }
 }
 
 /// Unified DLSS-RR model preset selector (`LARP_DLSS_RR_PRESET`, falling back to
 /// legacy `LARP_RR_PRESET`, matching `crate::dlss` driver guard).
-#[allow(dead_code)]
 pub(crate) fn preset() -> u32 {
     static PRESET: OnceLock<u32> = OnceLock::new();
     *PRESET.get_or_init(|| {
@@ -748,7 +779,6 @@ pub(crate) fn hit_target(render: [u32; 2]) -> Option<ID3D12Resource> {
 }
 
 /// Releases the picture buffer raw reflections clean ahead of Ray Reconstruction.
-#[allow(dead_code)]
 pub(crate) fn release_raw_picture() {
     convert::release_targets();
 }
@@ -799,10 +829,19 @@ pub(crate) fn under_pressure(headroom: Option<u64>) -> bool {
 /// references intact (`02-larpcity aeee6dc0`).
 pub(crate) fn shed_guides_if_pressured(headroom: Option<u64>) -> bool {
     static GRACE: Mutex<PressureGrace> = Mutex::new(PressureGrace { streak: 0 });
+    static PRESSURE_SHEDS: AtomicU64 = AtomicU64::new(0);
     if GRACE.lock().unwrap_or_else(|e| e.into_inner()).should_shed(headroom) {
         convert::release_targets();
         fsr_rr::release_targets();
         hit::release();
+        let sheds = PRESSURE_SHEDS.fetch_add(1, Relaxed) + 1;
+        if sheds <= 8 || sheds.is_multiple_of(64) {
+            tracing::info!(
+                rr_guide_pressure_sheds = sheds,
+                headroom_mb = headroom.map(|b| b >> 20),
+                "Ray Reconstruction: shed cached guides after 120f sustained VRAM pressure"
+            );
+        }
         true
     } else {
         false
@@ -877,6 +916,15 @@ fn stand_in_guides(now: u64, render: [u32; 2], limit: u64, view: Option<View>, w
     let Some(outputs) = convert::last_outputs(render) else {
         return fallback(why);
     };
+    let (reused, refused) = gbuffer::stand_in_counts();
+    if reused <= 16 || reused.is_multiple_of(128) {
+        tracing::info!(
+            rr_stand_in_reused = reused,
+            rr_stand_in_refused = refused,
+            reason = why,
+            "Ray Reconstruction: reused nearby frame converted guides"
+        );
+    }
     said_once(format!("{why}; reusing nearby frame's converted guides"));
     Some(Guides {
         albedo: outputs.albedo,
@@ -901,16 +949,17 @@ fn prepared_texture(
     held: &mut Vec<crate::resource::Held>,
     least: [u32; 2],
 ) -> Result<ID3D12Resource, String> {
+    let alias_note = || if gbuffer::is_in_title_alias_pool(resource) { " (alias pool)" } else { "" };
     let Some(pinned) = crate::resource::held_texture(resource) else {
-        return Err(format!("{name}: texture released"));
+        return Err(format!("{name}: texture released{}", alias_note()));
     };
     let this = pinned.get();
     if is_layout_undefined(crate::resource::host_copy_made(this).and_then(|ht| ht.layout_of(0))) {
-        return Err(format!("{name}: layout is undefined"));
+        return Err(format!("{name}: layout is undefined{}", alias_note()));
     }
     held.push(pinned);
     let Some(tex) = crate::dlss::input_resource(list, this) else {
-        return Err(format!("{name}: no host copy"));
+        return Err(format!("{name}: no host copy{}", alias_note()));
     };
     // SAFETY: live D3D12 resource.
     let desc = unsafe { tex.GetDesc() };
@@ -1272,6 +1321,7 @@ mod tests {
         assert_eq!(resolve_preset("", None), 6);
         assert_eq!(resolve_preset("default", Some(57_000)), 0);
         assert_eq!(resolve_preset("f", Some(59_000)), 6);
+        assert_eq!(resolve_preset("f", Some(57_200)), 5);
         assert_eq!(resolve_preset("e", Some(59_000)), 5);
     }
 }

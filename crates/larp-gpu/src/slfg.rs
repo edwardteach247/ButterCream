@@ -1170,6 +1170,21 @@ impl FocusGate {
     }
 }
 
+/// Decides whether `DLSSG_RETAIN_RESOURCES_WHEN_OFF` stays set when switching
+/// Streamline DLSS-G. Drops retention immediately when the user turns FG off
+/// (`requested == 0`) so DLSS-G releases its VRAM instead of pinning it on
+/// `>=10 GiB` GPUs (`slfg.rs` `NS3-1.3`), while keeping menu/focus behavior
+/// intact when FG remains requested.
+fn retain_resources_when_off(base_retain: bool, enabling: bool, requested: u32, focus: &FocusGate) -> bool {
+    if requested == 0 {
+        return false;
+    }
+    base_retain && focus.retain(enabling)
+}
+
+/// Stage 0 counter: times Streamline DLSS-G dropped `DLSSG_RETAIN_RESOURCES_WHEN_OFF`.
+static RETAIN_DROPPED: AtomicU64 = AtomicU64::new(0);
+
 fn focus_gate_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
@@ -1648,7 +1663,7 @@ pub(crate) fn before_present(
         if requested != 0 && !held {
             once!(warn, "Streamline: a present without a Reflex frame number (Reflex refused?): frame generation needs Reflex");
         }
-        switch(functions, state, false, wanted, size, format);
+        switch(functions, state, false, wanted, requested, size, format);
         drop(guard);
         note_why(if requested == 0 {
             PresentWhy::NotAsked
@@ -1662,7 +1677,7 @@ pub(crate) fn before_present(
     if tagged { &TAGGED } else { &UNTAGGED }.fetch_add(1, Relaxed);
     let cycling = state.restart || state.rearm_pending;
     let enable = settled_on(&mut state.settle, tagged, state.on);
-    switch(functions, state, enable, wanted, size, format);
+    switch(functions, state, enable, wanted, requested, size, format);
     if !state.generated_once
         && never_on(state, wanted, cycling)
         && give_up_allowed()
@@ -1718,6 +1733,7 @@ fn switch(
     state: &mut State,
     on: bool,
     wanted: u32,
+    requested: u32,
     size: [u32; 2],
     format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
 ) {
@@ -1791,7 +1807,7 @@ fn switch(
         return;
     }
     let base_retain = retain_when_off_flags() != 0;
-    let retain = base_retain && state.focus.retain(on);
+    let retain = retain_resources_when_off(base_retain, on, requested, &state.focus);
     let release_now = !on && !retain && state.retained;
     if !changed && !release_now {
         return;
@@ -1817,7 +1833,12 @@ fn switch(
     if !on && !retain && code == abi::RESULT_OK {
         state.focus.pressure = false;
         state.retained = false;
-        tracing::info!("Streamline: background FG off dropped DLSSG_RETAIN_RESOURCES_WHEN_OFF after VRAM warning");
+        let dropped = RETAIN_DROPPED.fetch_add(1, Relaxed) + 1;
+        tracing::info!(
+            slfg_retain_dropped = dropped,
+            user_off = (requested == 0),
+            "Streamline: FG off dropped DLSSG_RETAIN_RESOURCES_WHEN_OFF"
+        );
     }
     state.focus.pressure |= code == abi::RESULT_WARN_OUT_OF_VRAM;
     tracing::info!(
@@ -2486,6 +2507,21 @@ mod slfg_stability_tests {
         // 2nd consecutive foreground present resumes FG.
         assert!(!gate.update(true));
         assert!(gate.retain(false));
+    }
+
+    #[test]
+    fn user_fg_off_drops_retain_resources_even_on_roomy_foreground_gpu() {
+        let mut gate = FocusGate::default();
+        // User turns FG off (`requested == 0`) while foreground on a >=10 GiB card -> drop retain.
+        assert!(!retain_resources_when_off(true, false, 0, &gate));
+        // Menu/load pause while user still requests FG -> retain on roomy GPU, drop on <10 GiB.
+        assert!(retain_resources_when_off(true, false, 1, &gate));
+        assert!(!retain_resources_when_off(false, false, 1, &gate));
+        // Alt-Tab focus hold without VRAM warning retains on roomy GPU; warning drops it.
+        assert!(gate.update(false));
+        assert!(retain_resources_when_off(true, false, 1, &gate));
+        gate.pressure = true;
+        assert!(!retain_resources_when_off(true, false, 1, &gate));
     }
 
     #[test]

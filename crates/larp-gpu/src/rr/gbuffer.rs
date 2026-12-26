@@ -129,7 +129,6 @@ static STAND_IN: Mutex<StandInTracker> = Mutex::new(StandInTracker {
 });
 
 /// True when `address` lies inside the title's alias pool (`02-larpcity cc8324890`).
-#[allow(dead_code)]
 pub(crate) fn is_in_title_alias_pool(address: usize) -> bool {
     crate::regions::pool_range_of(address).is_some()
 }
@@ -145,7 +144,6 @@ pub(super) fn allow_stand_in(now: u64, title_reset: bool, render: [u32; 2], limi
         .can_stand_in(now, title_reset, render, limit)
 }
 
-#[allow(dead_code)]
 pub(super) fn stand_in_counts() -> (u64, u64) {
     let g = STAND_IN.lock().unwrap_or_else(|e| e.into_inner());
     (g.stand_ins, g.refused)
