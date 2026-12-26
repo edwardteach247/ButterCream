@@ -327,9 +327,11 @@ fn runtime_ready_or_start(device: &ID3D12Device) -> Option<&'static GpuDecompRun
     None
 }
 
-/// Minimum dedicated VRAM (6 GiB) to auto-enable Async Compute decompression on
-/// modern `!legacy_compat` DX12 Tier-2+ GPUs (keeps `<= 4.5 GiB` Maxwell GPUs on CPU).
-pub const AUTO_VRAM_THRESHOLD: u64 = 6 << 30;
+/// Minimum dedicated VRAM (10 GiB) to auto-enable Async Compute Xbox BCPack
+/// decompression on modern `!legacy_compat` DX12 Tier-2+ GPUs. Fleet Stage 0
+/// on 8 GB RTX 5060 Laptop proved `gpu_decomp_batches=1` vs `16,741` zlib/raw
+/// fallbacks on `<10 GiB` presets, so keep `<10 GiB` on zero-VRAM SIMD CPU.
+pub const AUTO_VRAM_THRESHOLD: u64 = 10 << 30;
 
 fn should_enable_for(raw: Option<&str>, legacy_compat: bool, dedicated_vram: u64) -> bool {
     match raw.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
@@ -395,7 +397,7 @@ pub fn enabled() -> bool {
             tracing::info!(
                 vram_gib = vram >> 30,
                 legacy_compat = legacy,
-                "gpu_decomp: auto-fallback to SIMD CPU bcpack (legacy or <6 GiB VRAM)"
+                "gpu_decomp: auto-fallback to SIMD CPU bcpack (legacy or <10 GiB VRAM)"
             );
         }
         on
@@ -3799,7 +3801,8 @@ mod tests {
     fn auto_tiering_and_kill_switch_policy() {
         const GIB_4_5: u64 = (9 << 30) / 2;
         assert!(should_enable_for(None, false, 12 << 30));
-        assert!(should_enable_for(Some("auto"), false, 6 << 30));
+        assert!(should_enable_for(Some("auto"), false, 10 << 30));
+        assert!(!should_enable_for(Some("auto"), false, 8 << 30));
         assert!(!should_enable_for(None, false, 4 << 30));
         assert!(!should_enable_for(None, false, GIB_4_5));
         assert!(!should_enable_for(None, true, 12 << 30));
