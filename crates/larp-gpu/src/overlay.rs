@@ -1805,7 +1805,7 @@ fn squeeze_of(width: u32, height: u32) -> (u32, u32) {
     }
 }
 
-pub(crate) use copy::{CompositePanel, CompositePrep, Held, prepare_composite, record, record_after};
+pub(crate) use copy::{CompositePanel, CompositePrep, Held, prepare_composite, record, record_after, ui_recomp_compatible};
 
 /// A painted picture blended over the back buffer by each pixel's alpha:
 /// one triangle whose pixel shader reads the picture from an upload
@@ -2492,6 +2492,79 @@ mod copy {
             footprint: *footprint,
             at,
         })
+    }
+
+    /// UI recomposition draw classification (`02-larpcity #753`):
+    /// blended `CardSlot` panels (F10 menu / F9 telemetry pill) always compose
+    /// cleanly over `plane 0`, and opaque `UploadSlot` panels (F9 perfmon) compose
+    /// cleanly when their format matches `ui_format`.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum UiDraw {
+        Blend,
+        Copy { format: DXGI_FORMAT },
+    }
+
+    pub(crate) fn can_record_ui_draws(
+        draws: impl IntoIterator<Item = UiDraw>,
+        ui_format: DXGI_FORMAT,
+    ) -> bool {
+        let mut any = false;
+        for draw in draws {
+            any = true;
+            match draw {
+                UiDraw::Blend => {}
+                UiDraw::Copy { format } if format == ui_format => {}
+                UiDraw::Copy { .. } => return false,
+            }
+        }
+        any
+    }
+
+    #[cfg(test)]
+    pub(crate) fn can_record_into_ui(
+        overlay_blocked: bool,
+        draws: Option<&[UiDraw]>,
+        ui_format: DXGI_FORMAT,
+    ) -> bool {
+        if overlay_blocked {
+            return false;
+        }
+        match draws {
+            None | Some([]) => true,
+            Some(items) => can_record_ui_draws(items.iter().copied(), ui_format),
+        }
+    }
+
+    /// Checks whether all currently visible overlay panels (`Place::Middle`,
+    /// `Place::Corner`, `Place::Top`) can be recomposited un-interpolated on top
+    /// of Streamline/FG `plane 0` with `ui_format` (`02-larpcity #753`).
+    pub(crate) fn ui_recomp_compatible(ui_format: DXGI_FORMAT) -> bool {
+        if !super::shown() {
+            return true;
+        }
+        let mut draws = Vec::with_capacity(PLACES.len());
+        for &place in &PLACES {
+            if !SLOTS[place as usize].shown.load(std::sync::atomic::Ordering::Acquire) {
+                continue;
+            }
+            let Some(slot_mutex) = DRAWN.get(place as usize) else {
+                // `Place::Low` has no `DRAWN` slot in this table; treat as compatible blend.
+                draws.push(UiDraw::Blend);
+                continue;
+            };
+            let guard = slot_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(d) = guard.as_ref() {
+                if d.blend {
+                    draws.push(UiDraw::Blend);
+                } else {
+                    draws.push(UiDraw::Copy { format: DXGI_FORMAT(d.output.2) });
+                }
+            } else {
+                // Not yet rasterized: conservatively compatible until first upload picks format.
+                draws.push(UiDraw::Blend);
+            }
+        }
+        draws.is_empty() || can_record_ui_draws(draws, ui_format)
     }
 
     /// Prepares the first drawable overlay panel for single-pass compositing in
@@ -3260,5 +3333,27 @@ mod palette_and_slider_tests {
         let ps = crate::host::compile(blend::SOURCE, windows::core::s!("shade"), windows::core::s!("ps_5_1"));
         assert!(vs.is_ok(), "overlay blend VS failed: {:?}", vs.err());
         assert!(ps.is_ok(), "overlay blend PS failed: {:?}", ps.err());
+    }
+
+    #[test]
+    fn ui_recomp_accepts_blended_and_matching_format_opaque_f9_panels() {
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM,
+        };
+        let ui_fmt = DXGI_FORMAT_R8G8B8A8_UNORM;
+        let blended = copy::UiDraw::Blend;
+        let copy_ok = copy::UiDraw::Copy { format: ui_fmt };
+        let copy_hdr = copy::UiDraw::Copy { format: DXGI_FORMAT_R10G10B10A2_UNORM };
+
+        assert!(copy::can_record_into_ui(false, None, ui_fmt));
+        assert!(copy::can_record_into_ui(false, Some(&[]), ui_fmt));
+        assert!(!copy::can_record_into_ui(true, None, ui_fmt));
+        assert!(copy::can_record_ui_draws([blended], ui_fmt));
+        assert!(copy::can_record_ui_draws([copy_ok], ui_fmt));
+        assert!(copy::can_record_ui_draws([blended, copy_ok], ui_fmt));
+        assert!(copy::can_record_ui_draws([copy_ok, blended], ui_fmt));
+        assert!(!copy::can_record_ui_draws([copy_hdr], ui_fmt));
+        assert!(!copy::can_record_ui_draws([blended, copy_hdr], ui_fmt));
+        assert!(!copy::can_record_ui_draws(std::iter::empty(), ui_fmt));
     }
 }

@@ -1020,6 +1020,7 @@ pub(crate) fn before_resize() {
     let (Some(r), Some(api)) = (running.as_mut(), api()) else { return };
     r.cycle.reset_for_resize();
     NEXT_ID.store(r.cycle.next_unused_id(), Relaxed);
+    crate::dlssfg::clear_xefg_camera_cache();
     set_enabled(api, r, false);
 }
 
@@ -1390,6 +1391,9 @@ pub(crate) fn tag(
         incoming_state: state.0,
     };
     let rest = crate::dlssfg::XEFG_INPUT_STATE;
+    if input.camera_fallback {
+        COUNTS[CAMERA_FALLBACKS].fetch_add(1, Relaxed);
+    }
     let (view, projection) = input
         .camera
         .map_or((IDENTITY, IDENTITY), |(v, p)| (flat(v), flat(p)));
@@ -1466,7 +1470,8 @@ const NO_INPUTS: usize = 1;
 const PRESENTS: usize = 2;
 const WITH_GENERATED: usize = 3;
 const SHORT_PRESENTS: usize = 4;
-static COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+const CAMERA_FALLBACKS: usize = 5;
+static COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 static LAST_RESULT: AtomicI32 = AtomicI32::new(0);
 static LAST_ENABLED: AtomicU32 = AtomicU32::new(0);
 
@@ -1482,7 +1487,7 @@ fn report() {
         }
         _ => *last = Some(now),
     }
-    let [tagged, no_inputs, presents, with_generated, short_presents] =
+    let [tagged, no_inputs, presents, with_generated, short_presents, camera_fallbacks] =
         COUNTS.each_ref().map(|c| c.swap(0, Relaxed));
     tracing::info!(
         presents,
@@ -1490,6 +1495,7 @@ fn report() {
         no_upscaler_inputs = no_inputs,
         with_generated,
         short_presents,
+        camera_fallbacks,
         last_result = LAST_RESULT.load(Relaxed),
         reported_enabled = LAST_ENABLED.load(Relaxed),
         "XeSS frame generation: status over the last 5 s"
@@ -1815,6 +1821,8 @@ mod tests {
         assert!(!wrap.finish_sleep(stale, SUCCESS));
         complete_sleep(&mut wrap);
         assert_eq!(wrap.simulation_start(t0), Some(0));
+        // Camera fallback counter index stays within COUNTS bounds.
+        assert!(CAMERA_FALLBACKS < COUNTS.len());
     }
 
     #[test]

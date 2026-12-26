@@ -40848,8 +40848,9 @@ impl Host {
                 );
             }
         }
+        let dlssfg_live = crate::dlssfg::generated_each() != 0 || crate::dlssfg::asked_count() != 0;
         let mut pre_hudless_fetched = false;
-        let sl_hudless = if streamline || xefg_live || crate::screenshot::hudless_checkpoint() {
+        let sl_hudless = if streamline || xefg_live || dlssfg_live || crate::screenshot::hudless_checkpoint() {
             hudless_guard.disarm();
             pre_hudless_fetched = true;
             crate::hudless::presented_plane0(&shown.texture, !over.is_empty())

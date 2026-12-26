@@ -75,6 +75,25 @@ pub(crate) fn wanted() -> bool {
 
 static TWO_PLANE_ACTIVE: AtomicBool = AtomicBool::new(false);
 static TWO_PLANE_FG_FRAMES: AtomicU64 = AtomicU64::new(0);
+static FALLBACK_COPIES: AtomicU64 = AtomicU64::new(0);
+
+/// Returns true when native 2-plane mode is enabled and `plane 1` has been observed.
+#[inline]
+pub(crate) fn two_plane_active() -> bool {
+    crate::planes::native_2plane_enabled() && TWO_PLANE_ACTIVE.load(Ordering::Acquire)
+}
+
+/// Stage 0 counter: `2` when true 2-plane (`plane 0` 3D + `plane 1` UI) is active, else `1`.
+#[inline]
+pub(crate) fn planes_active() -> u8 {
+    if two_plane_active() { 2 } else { 1 }
+}
+
+/// Total legacy 1-plane `INTERFACE_COMPOSITE` fallback copies recorded.
+#[inline]
+pub(crate) fn fallback_copy_count() -> u64 {
+    FALLBACK_COPIES.load(Ordering::Relaxed)
+}
 
 /// Records one 2-plane frame where clean pre-UI `plane 0` feeds FG / Reflex 2
 /// Frame Warp and un-interpolated `plane 1` composites post-FG (`FN2-DSP.2`).
@@ -86,10 +105,32 @@ pub(crate) fn note_two_plane_fg_frame() {
 }
 
 /// Total 2-plane FG/Frame-Warp frames served with clean pre-UI `plane 0`.
-#[allow(dead_code)]
 #[inline]
 pub(crate) fn two_plane_fg_frames() -> u64 {
     TWO_PLANE_FG_FRAMES.load(Ordering::Relaxed)
+}
+
+/// Emits a throttled INFO-level Stage 0 status line proving whether true 2-plane
+/// (`planes_active=2`, `hudless_fallback_copy=0`) or legacy 1-plane fallback ran.
+fn report_stage0_status() {
+    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    let now = std::time::Instant::now();
+    {
+        let mut last = lock(&LAST);
+        if last.is_some_and(|prev| now.duration_since(prev) < std::time::Duration::from_secs(10)) {
+            return;
+        }
+        *last = Some(now);
+    }
+    tracing::info!(
+        planes_active = planes_active(),
+        hudless_two_plane_frames = two_plane_fg_frames(),
+        hudless_fallback_copy = fallback_copy_count(),
+        "hudless: Stage 0 status (planes_active={} hudless_two_plane_frames={} hudless_fallback_copy={})",
+        planes_active(),
+        two_plane_fg_frames(),
+        fallback_copy_count()
+    );
 }
 
 /// Pure helper deciding whether 2-plane `plane 0` can directly serve as the
@@ -101,7 +142,6 @@ const fn can_expose_plane0(native_2plane: bool, has_ui_plane: bool) -> bool {
 
 /// Automatically exposes clean pre-UI `plane 0` to FG / Reflex 2 Frame Warp
 /// whenever 2-plane mode is active (`LARP_NATIVE_2PLANE=0` kill-switch).
-#[allow(dead_code)]
 pub(crate) fn presented_plane0(plane0: &ID3D12Resource, has_ui_plane: bool) -> Option<ID3D12Resource> {
     if !can_expose_plane0(crate::planes::native_2plane_enabled(), has_ui_plane) {
         return presented(plane0);
@@ -111,10 +151,17 @@ pub(crate) fn presented_plane0(plane0: &ID3D12Resource, has_ui_plane: bool) -> O
         SHOWN[SHOWN_NEXT.fetch_add(1, Ordering::Relaxed) as usize % SHOWN.len()]
             .store(addr, Ordering::Relaxed);
     }
-    TWO_PLANE_ACTIVE.store(true, Ordering::Release);
-    if two_plane_fg_or_warp_active() {
-        note_two_plane_fg_frame();
+    let was_active = TWO_PLANE_ACTIVE.swap(true, Ordering::AcqRel);
+    note_two_plane_fg_frame();
+    if !was_active {
+        tracing::info!(
+            planes_active = 2u8,
+            hudless_two_plane_frames = two_plane_fg_frames(),
+            hudless_fallback_copy = fallback_copy_count(),
+            "hudless: native 2-plane active; serving crisp pre-UI plane 0 directly (planes_active=2, hudless_fallback_copy=0)"
+        );
     }
+    report_stage0_status();
     Some(plane0.clone())
 }
 
@@ -270,6 +317,7 @@ pub(crate) fn before_target_draw(list: &HostList, target: This, pipeline: &HostP
     drop(pending);
     list.mark_hudless(id);
     HUD_COUNTS[HUD_COPIES].fetch_add(1, Ordering::Relaxed);
+    FALLBACK_COPIES.fetch_add(1, Ordering::Relaxed);
     static ONCE: AtomicBool = AtomicBool::new(false);
     if !ONCE.swap(true, Ordering::Relaxed) {
         // SAFETY: a live texture.
@@ -460,6 +508,7 @@ pub(crate) fn presented(shown: &ID3D12Resource) -> Option<ID3D12Resource> {
     } else {
         HUD_COUNTS[HUD_MISSING].fetch_add(1, Ordering::Relaxed);
     }
+    report_stage0_status();
     // Every ten seconds (only when DEBUG logging is enabled): where the copies stand.
     if tracing::enabled!(tracing::Level::DEBUG) {
         static REPORT: Mutex<Option<std::time::Instant>> = Mutex::new(None);
@@ -523,8 +572,11 @@ mod tests {
         assert!(!can_expose_plane0(true, false));
         assert!(can_expose_plane0(true, true));
         let before = two_plane_fg_frames();
+        let fb_before = fallback_copy_count();
         note_two_plane_fg_frame();
         assert_eq!(two_plane_fg_frames(), before + 1);
+        assert_eq!(planes_active(), 2);
+        assert_eq!(fallback_copy_count(), fb_before);
     }
 
     #[test]
