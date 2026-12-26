@@ -612,6 +612,40 @@ pub(crate) fn camera_now() -> Option<Camera> {
     Some(cam)
 }
 
+/// Alias used by `crate::oldshadows` (and future consumers).
+#[allow(dead_code)]
+pub(crate) fn current_camera() -> Option<Camera> {
+    camera_now()
+}
+
+/// Tracks frame-to-frame camera discontinuities (position jump > 5 m or sharp
+/// orientation cut) so temporal shadow history resets on teleport/cut.
+#[allow(dead_code)]
+#[derive(Default)]
+pub(crate) struct CameraCutTracker {
+    prev: Option<Camera>,
+}
+
+impl CameraCutTracker {
+    #[allow(dead_code)]
+    pub(crate) fn check(&mut self, current: Option<Camera>) -> bool {
+        let Some(cam) = current else {
+            return self.prev.take().is_some();
+        };
+        let Some(prev) = self.prev.replace(cam) else {
+            return false;
+        };
+        let dx = cam.matrix[3][0] - prev.matrix[3][0];
+        let dy = cam.matrix[3][1] - prev.matrix[3][1];
+        let dz = cam.matrix[3][2] - prev.matrix[3][2];
+        let dist2 = dx * dx + dy * dy + dz * dz;
+        let dot = cam.matrix[2][0] * prev.matrix[2][0]
+            + cam.matrix[2][1] * prev.matrix[2][1]
+            + cam.matrix[2][2] * prev.matrix[2][2];
+        !dist2.is_finite() || !dot.is_finite() || dist2 > 25.0 || dot < 0.7
+    }
+}
+
 /// Asks each generator whether it is there, and keeps the answers for
 /// [`offered`]: NGX, once [`crate::dlss::prepare`] made it ready, and AMD's
 /// runtime, once [`crate::ffx::prepare`] loaded it. The lines to print:

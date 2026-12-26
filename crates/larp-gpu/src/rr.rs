@@ -346,34 +346,42 @@ pub fn status() -> String {
     }
 }
 
+fn resolve_preset(raw: &str, driver: Option<u32>) -> u32 {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "default" => 0,
+        "a" => 1,
+        "b" => 2,
+        "c" => 3,
+        "d" => 4,
+        "e" => 5,
+        "f" => 6,
+        "g" => 7,
+        "j" => 10,
+        "k" => 11,
+        "l" => 12,
+        "m" => 13,
+        _ => {
+            // `01-vodka 07f9db8` (`W16A-5`): DLSS RR Preset F requires NVIDIA >= 580.00;
+            // fall back cleanly to Preset E on older drivers.
+            if driver.is_some_and(|v| v != 0 && v < 58_000) {
+                5
+            } else {
+                6
+            }
+        }
+    }
+}
+
+/// Unified DLSS-RR model preset selector (`LARP_DLSS_RR_PRESET`, falling back to
+/// legacy `LARP_RR_PRESET`, matching `crate::dlss` driver guard).
 #[allow(dead_code)]
 pub(crate) fn preset() -> u32 {
     static PRESET: OnceLock<u32> = OnceLock::new();
     *PRESET.get_or_init(|| {
-        let raw = std::env::var("LARP_RR_PRESET").unwrap_or_default();
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "default" => 0,
-            "a" => 1,
-            "b" => 2,
-            "c" => 3,
-            "d" => 4,
-            "e" => 5,
-            "f" => 6,
-            "g" => 7,
-            "j" => 10,
-            "k" => 11,
-            "l" => 12,
-            "m" => 13,
-            _ => {
-                // `01-vodka 07f9db8` (`W16A-5`): DLSS RR Preset F requires NVIDIA >= 580.00;
-                // fall back cleanly to Preset E on older drivers.
-                if crate::dlss::driver_version().is_some_and(|v| v < 58_000) {
-                    5
-                } else {
-                    6
-                }
-            }
-        }
+        let raw = std::env::var("LARP_DLSS_RR_PRESET")
+            .or_else(|_| std::env::var("LARP_RR_PRESET"))
+            .unwrap_or_default();
+        resolve_preset(&raw, crate::dlss::driver_version())
     })
 }
 
@@ -755,6 +763,26 @@ pub(crate) fn creation_failed() {
 /// Minimum local VRAM headroom required to keep cached RR guide targets alive
 /// across skipped/menu frames (`02-larpcity aeee6dc0`).
 const ROOM_TO_KEEP: u64 = 256 << 20;
+/// Consecutive low-headroom checks required before shedding cached RR guides so
+/// transient single-frame VRAM spikes never thrash guide textures.
+const PRESSURE_GRACE_FRAMES: u64 = 120;
+
+#[derive(Default)]
+struct PressureGrace {
+    streak: u64,
+}
+
+impl PressureGrace {
+    fn should_shed(&mut self, headroom: Option<u64>) -> bool {
+        if under_pressure(headroom) {
+            self.streak = self.streak.saturating_add(1);
+            self.streak >= PRESSURE_GRACE_FRAMES
+        } else {
+            self.streak = 0;
+            false
+        }
+    }
+}
 
 /// Current local VRAM headroom in bytes when known.
 pub(crate) fn vram_headroom() -> Option<u64> {
@@ -766,10 +794,12 @@ pub(crate) fn under_pressure(headroom: Option<u64>) -> bool {
     headroom.is_some_and(|room| room < ROOM_TO_KEEP)
 }
 
-/// Drops cached convert / FSR-RR guide targets under VRAM pressure while leaving
-/// any in-flight command-list references intact (`02-larpcity aeee6dc0`).
+/// Drops cached convert / FSR-RR guide targets after sustained VRAM pressure
+/// ([`PRESSURE_GRACE_FRAMES`]) while leaving any in-flight command-list
+/// references intact (`02-larpcity aeee6dc0`).
 pub(crate) fn shed_guides_if_pressured(headroom: Option<u64>) -> bool {
-    if under_pressure(headroom) {
+    static GRACE: Mutex<PressureGrace> = Mutex::new(PressureGrace { streak: 0 });
+    if GRACE.lock().unwrap_or_else(|e| e.into_inner()).should_shed(headroom) {
         convert::release_targets();
         fsr_rr::release_targets();
         hit::release();
@@ -828,6 +858,42 @@ fn fallback(why: &str) -> Option<Guides> {
     None
 }
 
+/// True when the host copy's tracked layout is `LAYOUT_UNDEFINED` (must never
+/// be sampled as an RR guide).
+fn is_layout_undefined(layout: Option<u32>) -> bool {
+    layout == Some(crate::barriers::LAYOUT_UNDEFINED)
+}
+
+/// Formats accepted for specular motion vectors (`DXGI_FORMAT_R32G32_FLOAT` = 16,
+/// `DXGI_FORMAT_R16G16_FLOAT` = 34).
+fn specular_mv_allowed(format: i32) -> bool {
+    matches!(format, 16 | 34)
+}
+
+fn stand_in_guides(now: u64, render: [u32; 2], limit: u64, view: Option<View>, why: &str) -> Option<Guides> {
+    if !gbuffer::allow_stand_in(now, false, render, limit) {
+        return fallback(why);
+    }
+    let Some(outputs) = convert::last_outputs(render) else {
+        return fallback(why);
+    };
+    said_once(format!("{why}; reusing nearby frame's converted guides"));
+    Some(Guides {
+        albedo: outputs.albedo,
+        specular: outputs.specular,
+        normals: outputs.normals,
+        roughness: None,
+        hit: None,
+        reactive: None,
+        specular_mv: None,
+        water: None,
+        packed: true,
+        converted: true,
+        view,
+        _held: Vec::new(),
+    })
+}
+
 fn prepared_texture(
     list: &HostList,
     resource: usize,
@@ -839,6 +905,9 @@ fn prepared_texture(
         return Err(format!("{name}: texture released"));
     };
     let this = pinned.get();
+    if is_layout_undefined(crate::resource::host_copy_made(this).and_then(|ht| ht.layout_of(0))) {
+        return Err(format!("{name}: layout is undefined"));
+    }
     held.push(pinned);
     let Some(tex) = crate::dlss::input_resource(list, this) else {
         return Err(format!("{name}: no host copy"));
@@ -900,7 +969,8 @@ pub(crate) fn gather_with_depth(
     let limit = fresh_frames();
     let fresh = now.saturating_sub(limit)..=now;
     if !fresh.contains(&bound.frame) {
-        return fallback(&format!("G-buffer {} not bound in the last {limit} frames", gbuffer::pass_key(&map.pass)));
+        let why = format!("G-buffer {} not bound in the last {limit} frames", gbuffer::pass_key(&map.pass));
+        return stand_in_guides(now, render, limit, view(&fresh), &why);
     }
     if pressured {
         return fallback("VRAM headroom below 256 MiB keep threshold");
@@ -937,19 +1007,19 @@ pub(crate) fn gather_with_depth(
         };
         let albedo_in = match get_slot(map.albedo, "albedo") {
             Ok(t) => t,
-            Err(why) => return fallback(&why),
+            Err(why) => return stand_in_guides(now, render, limit, view, &why),
         };
         let normals_in = match get_slot(map.normals, "normals") {
             Ok(t) => t,
-            Err(why) => return fallback(&why),
+            Err(why) => return stand_in_guides(now, render, limit, view, &why),
         };
         let rough_in = match get_slot(map.roughness_slot(), "roughness") {
             Ok(t) => t,
-            Err(why) => return fallback(&why),
+            Err(why) => return stand_in_guides(now, render, limit, view, &why),
         };
         let specular_in = match get_slot(map.specular, "specular") {
             Ok(t) => t,
-            Err(why) => return fallback(&why),
+            Err(why) => return stand_in_guides(now, render, limit, view, &why),
         };
         let inputs = [
             convert::Input { texture: &albedo_in, view_format: map.pass[map.albedo] },
@@ -963,7 +1033,7 @@ pub(crate) fn gather_with_depth(
         let specular_mv = map
             .specular_motion
             .and_then(|slot| slot_tex(slot, "specular motion vectors").ok())
-            .filter(|t| matches!(unsafe { t.GetDesc() }.Format.0, 16 | 34));
+            .filter(|t| specular_mv_allowed(unsafe { t.GetDesc() }.Format.0));
         let water_ctx = taken_water.as_ref().zip(scene_depth).map(|(w, (d, fmt))| convert::Water {
             surface: w.surface.clone(),
             depth: w.depth.clone(),
@@ -983,6 +1053,7 @@ pub(crate) fn gather_with_depth(
             Ok(m) => m,
             Err(why) => return fallback(&why),
         };
+        gbuffer::note_converted(now, render);
         let convert::Outputs { albedo, specular, normals, hit, reactive } = made;
         return Some(Guides {
             albedo,
@@ -1018,7 +1089,10 @@ pub(crate) fn gather_with_depth(
             Err(why) => return fallback(&why),
         },
     };
-    let specular_mv = map.specular_motion.and_then(|s| slot_tex(s, "specular motion vectors").ok());
+    let specular_mv = map
+        .specular_motion
+        .and_then(|s| slot_tex(s, "specular motion vectors").ok())
+        .filter(|t| specular_mv_allowed(unsafe { t.GetDesc() }.Format.0));
     let hit = hit_tex.filter(|t| {
         let desc = unsafe { t.GetDesc() };
         desc.Width >= u64::from(render[0]) && desc.Height >= render[1]
@@ -1165,6 +1239,40 @@ mod tests {
         RrMode::Auto.apply();
         assert_eq!(crate::dlss::asked_rr_scale(), None);
         crate::dlss::ask_rr_scale(prev);
+    }
+
+    #[test]
+    fn layout_undefined_and_specular_mv_format_guards() {
+        assert!(is_layout_undefined(Some(crate::barriers::LAYOUT_UNDEFINED)));
+        assert!(!is_layout_undefined(Some(0)));
+        assert!(!is_layout_undefined(None));
+        assert!(specular_mv_allowed(16));
+        assert!(specular_mv_allowed(34));
+        assert!(!specular_mv_allowed(28));
+    }
+
+    #[test]
+    fn pressure_grace_waits_120_frames_and_resets_on_recovery() {
+        let mut g = PressureGrace::default();
+        for _ in 0..(PRESSURE_GRACE_FRAMES - 1) {
+            assert!(!g.should_shed(Some(ROOM_TO_KEEP - 1)));
+        }
+        assert!(g.should_shed(Some(ROOM_TO_KEEP - 1)));
+        assert!(!g.should_shed(Some(ROOM_TO_KEEP)));
+        for _ in 0..(PRESSURE_GRACE_FRAMES - 1) {
+            assert!(!g.should_shed(Some(0)));
+        }
+        assert!(g.should_shed(Some(0)));
+    }
+
+    #[test]
+    fn resolve_preset_matches_driver_guard_and_aliases() {
+        assert_eq!(resolve_preset("", Some(57_999)), 5);
+        assert_eq!(resolve_preset("", Some(58_000)), 6);
+        assert_eq!(resolve_preset("", None), 6);
+        assert_eq!(resolve_preset("default", Some(57_000)), 0);
+        assert_eq!(resolve_preset("f", Some(59_000)), 6);
+        assert_eq!(resolve_preset("e", Some(59_000)), 5);
     }
 }
 

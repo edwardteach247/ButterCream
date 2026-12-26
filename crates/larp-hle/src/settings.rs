@@ -845,7 +845,11 @@ fn ours(target: Target, value: Option<f64>) {
         Target::UpscalerScale => larp_gpu::dlss::ask_scale(value.unwrap_or(0.5)),
         Target::Sharpening => larp_gpu::sharpen::ask(value.unwrap_or(0.0)),
         Target::Exposure => larp_gpu::planes::ask_exposure(value.unwrap_or(0.0)),
-        Target::Hdr => larp_gpu::hdr::ask_hdr(value.is_some_and(|v| v >= 0.5)),
+        Target::Hdr => {
+            let on = value.is_some_and(|v| v >= 0.5);
+            larp_gpu::hdr::ask_hdr(on);
+            HDR_REFRESH.store(hdr_refresh_state_for(on), Ordering::Release);
+        }
         Target::HdrPaperWhite => larp_gpu::hdr::ask_paper_white(value.map(|v| v as f32)),
         Target::HdrMinNits => larp_gpu::hdr::ask_min_nits(value.filter(|&v| v >= 0.0).map(|v| v as f32)),
         Target::HdrMaxNits => larp_gpu::hdr::ask_max_nits(value.unwrap_or(0.0) as f32),
@@ -1175,6 +1179,13 @@ pub fn requested_resolution() -> Option<(u32, u32)> {
         }
     }
     None
+}
+
+/// Whether hardware ray tracing is expected to stay active based on the live
+/// user preset and detected adapter capability (`false` on no-RT GPUs or
+/// `LARP_RAY_TRACING=0`).
+pub fn rt_expected_active() -> bool {
+    effective_rt_mode(RT_MODE.load(Ordering::Relaxed), larp_gpu::hw_rt_expected_off()) != 0
 }
 
 /// Whether a Low graphics preset (`LARP_GRAPHICS=low`, `LARP_ULTRA_HIGH_FPS_TEST=1`,
@@ -2076,6 +2087,69 @@ const HDR_REFRESH_SETTLE: std::time::Duration = std::time::Duration::from_secs(1
 static HDR_REFRESH: std::sync::atomic::AtomicU8 =
     std::sync::atomic::AtomicU8::new(HDR_REFRESH_DONE);
 
+fn hdr_refresh_state_for(enabled: bool) -> u8 {
+    if enabled {
+        HDR_REFRESH_ARMED
+    } else {
+        HDR_REFRESH_DONE
+    }
+}
+
+/// Ensures the title's saved `settings/settings.xml` starts with
+/// `<asyncComputeEnabled value="true" />` so a prior session cannot persist
+/// `false` and cause sun-shadow flicker across reloads (`46-ravana` parity).
+/// `LARP_SETTINGS_ASYNC_START=0` opts out.
+pub fn mend_async_compute_xml(storage: &Path, game: &Path) {
+    let opt_out = std::env::var("LARP_SETTINGS_ASYNC_START")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
+    if opt_out {
+        return;
+    }
+    let path = storage.join("settings").join("settings.xml");
+    let Some(text) = std::fs::read_to_string(&path).ok().and_then(|t| mended_async_compute_xml(&t))
+    else {
+        return;
+    };
+    if !game.as_os_str().is_empty() && path.starts_with(game) {
+        tracing::warn!(file = %path.display(), "settings.xml guard: refusing to write inside game directory");
+        return;
+    }
+    let temp = path.with_extension("xml.mending");
+    let res = std::fs::write(&temp, text).and_then(|()| std::fs::rename(&temp, &path));
+    match res {
+        Ok(()) => tracing::info!(
+            file = %path.display(),
+            "settings.xml: restored asyncComputeEnabled=\"true\" (LARP_SETTINGS_ASYNC_START=0 disables)"
+        ),
+        Err(err) => {
+            let _ = std::fs::remove_file(&temp);
+            tracing::warn!(file = %path.display(), %err, "settings.xml: failed restoring asyncComputeEnabled=\"true\"");
+        }
+    }
+}
+
+fn mended_async_compute_xml(text: &str) -> Option<String> {
+    const OFF_SPACED: &str = r#"<asyncComputeEnabled value="false" />"#;
+    const OFF_COMPACT: &str = r#"<asyncComputeEnabled value="false"/>"#;
+    const ON_SPACED: &str = r#"<asyncComputeEnabled value="true" />"#;
+    const ON_COMPACT: &str = r#"<asyncComputeEnabled value="true"/>"#;
+    let has_spaced = text.contains(OFF_SPACED);
+    let has_compact = text.contains(OFF_COMPACT);
+    if !has_spaced && !has_compact {
+        return None;
+    }
+    let mut out = if has_spaced {
+        text.replace(OFF_SPACED, ON_SPACED)
+    } else {
+        text.to_owned()
+    };
+    if has_compact {
+        out = out.replace(OFF_COMPACT, ON_COMPACT);
+    }
+    Some(out)
+}
+
 fn hdr_refresh_due(state: u8, active: bool, world_for: Option<std::time::Duration>) -> bool {
     match state {
         HDR_REFRESH_RESTORE => true,
@@ -2844,6 +2918,24 @@ mod floor_tests {
         assert!(hdr_refresh_due(HDR_REFRESH_RESTORE, false, None));
         assert_eq!(hdr_refresh_nudge(1000.0), 999.0);
         assert_eq!(hdr_refresh_nudge(400.0), 401.0);
+        assert_eq!(hdr_refresh_state_for(true), HDR_REFRESH_ARMED);
+        assert_eq!(hdr_refresh_state_for(false), HDR_REFRESH_DONE);
+    }
+
+    #[test]
+    fn settings_xml_mends_async_compute_false_variants_only() {
+        let spaced = "<advancedGraphics>\n  <asyncComputeEnabled value=\"false\" />\n</advancedGraphics>";
+        assert_eq!(
+            mended_async_compute_xml(spaced).as_deref(),
+            Some("<advancedGraphics>\n  <asyncComputeEnabled value=\"true\" />\n</advancedGraphics>")
+        );
+        let compact = "<advancedGraphics><asyncComputeEnabled value=\"false\"/></advancedGraphics>";
+        assert_eq!(
+            mended_async_compute_xml(compact).as_deref(),
+            Some("<advancedGraphics><asyncComputeEnabled value=\"true\"/></advancedGraphics>")
+        );
+        assert_eq!(mended_async_compute_xml("<a><asyncComputeEnabled value=\"true\" /></a>"), None);
+        assert_eq!(mended_async_compute_xml("<a><vrsEnabled value=\"false\" /></a>"), None);
     }
 
     #[test]

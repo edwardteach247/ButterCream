@@ -5,6 +5,8 @@ use anyhow::{Context, Result};
 use crate::{Console, Unimplemented};
 
 mod cull_area;
+#[path = "low_probes.rs"]
+mod low_probes;
 
 static OWN_EXE: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
 
@@ -244,6 +246,7 @@ pub fn run(
         );
     }
     let storage = cfg.data_subdir(&format!("{:08X}/storage", title.id))?;
+    larp_hle::settings::mend_async_compute_xml(&storage, title_dir);
     println!(
         "title          {:08X}, storage {} ({} MB)",
         title.id,
@@ -634,6 +637,15 @@ pub fn run(
             .map_err(anyhow::Error::msg)?;
     } else {
         larp_hle::rrraw::decline();
+    }
+    // SAFETY: mapped retail image; no title thread runs yet; verifies prologue and bounds.
+    unsafe {
+        low_probes::install(
+            &hash,
+            image.base(),
+            image.info().size_of_image as usize,
+            larp_hle::settings::rt_expected_active(),
+        );
     }
     // SAFETY: mapped retail image; no title thread runs yet; bytes verified inside `install`.
     unsafe { crate::rr_reflections::install(&hash, image.base(), image.info().size_of_image as usize, settings_hooked) };

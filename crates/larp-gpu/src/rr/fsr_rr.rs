@@ -14,7 +14,7 @@
 //! 2. **AMD FSR Ray Regeneration (`ffxDispatch`)**: denoises `IndirectSpecular` and
 //!    `IndirectDiffuse` lobes using AMD's ML denoiser.
 //! 3. **Compose pass (`fsr_rr_compose`)**: re-modulates denoised specular & diffuse radiance with
-//!    surface albedos, adds back sky/emissive residual, clamps isolated fireflies, and returns the
+//!    surface albedos, adds back sky/emissive residual, keeps mirrors intact, and returns the
 //!    clean denoised HDR render-resolution texture for FSR upscaling.
 
 use std::ffi::c_void;
@@ -220,8 +220,9 @@ void main(uint3 id : SV_DispatchThreadID) {
     if (!valid_surface) {
         out_motion[px] = float4(mv, 0.0, 0.0);
         out_normals[px] = float4(0.5, 0.5, 1.0, 0.0);
-        out_spec_sig[px] = float4(0.0, 0.0, 0.0, 0.0);
-        out_diff_sig[px] = float4(0.0, 0.0, 0.0, 0.0);
+        // Carry sky/emissive color so the denoiser does not bleed black halos onto silhouettes.
+        out_spec_sig[px] = float4(raw_color, 0.0);
+        out_diff_sig[px] = float4(raw_color, 0.0);
         out_residual[px] = float4(raw_color, 1.0);
         return;
     }
@@ -265,17 +266,20 @@ void main(uint3 id : SV_DispatchThreadID) {
 
     out_spec_sig[px] = float4(demod_spec, hit_dist);
     out_diff_sig[px] = float4(demod_diff, 0.0);
-    out_residual[px] = float4(residual, 0.0);
+    // Preserve crisp mirror reflections by how much light is specular (`72-kittygasm 000e2bd`).
+    float spec_luma = dot(spec_col, float3(0.2126, 0.7152, 0.0722));
+    float diff_luma = dot(diff_col, float3(0.2126, 0.7152, 0.0722));
+    float mirror = (1.0 - smoothstep(0.05, 0.15, roughness))
+        * saturate(spec_luma / max(spec_luma + diff_luma, 1e-3));
+    out_residual[px] = float4(residual, mirror);
 }
 "#;
 
 const COMPOSE_HLSL: &str = r#"
-#define RS "RootConstants(num32BitConstants=4, b0), DescriptorTable(SRV(t0, numDescriptors=6), UAV(u0, numDescriptors=1))"
+#define RS "RootConstants(num32BitConstants=2, b0), DescriptorTable(SRV(t0, numDescriptors=6), UAV(u0, numDescriptors=1))"
 cbuffer CompCB : register(b0) {
     uint width;
     uint height;
-    float blend_raw;
-    uint flags;
 };
 Texture2D<float4> in_spec_dn  : register(t0);
 Texture2D<float4> in_diff_dn  : register(t1);
@@ -302,7 +306,7 @@ void main(uint3 id : SV_DispatchThreadID) {
 
     float4 res_tex = in_residual[px];
     float3 raw = safe_fp16(in_raw[px].rgb);
-    if (res_tex.a > 0.5) {
+    if (res_tex.a >= 1.0) {
         out_color[px] = float4(raw, 1.0);
         return;
     }
@@ -313,8 +317,7 @@ void main(uint3 id : SV_DispatchThreadID) {
     float3 diff_dn = safe_fp16(in_diff_dn[px].rgb);
 
     float3 composed = spec_dn * s_alb + diff_dn * d_alb + safe_fp16(res_tex.rgb);
-    // Mild blend with raw preserves high-frequency micro-contrast while keeping RT noise suppressed.
-    float3 final_rgb = lerp(composed, raw, saturate(blend_raw));
+    float3 final_rgb = lerp(composed, raw, saturate(res_tex.a));
     out_color[px] = float4(safe_fp16(final_rgb), 1.0);
 }
 "#;
@@ -1037,7 +1040,6 @@ pub(crate) fn denoise(list: &HostList, p: &DispatchParams<'_>, guides: &Guides) 
 
     // 3. Compose compute pass -> denoised HDR color texture in ALL_SHADER_RESOURCE.
     let comp_outs = [&st.targets.composed];
-    let comp_consts: [u32; 4] = [p.render[0], p.render[1], 0.12f32.to_bits(), 0];
     record_legacy_transitions(
         &list.list,
         &comp_outs,
@@ -1049,7 +1051,7 @@ pub(crate) fn denoise(list: &HostList, p: &DispatchParams<'_>, guides: &Guides) 
         list.list.SetDescriptorHeaps(&[Some(heap)]);
         list.list.SetComputeRootSignature(&pipe.comp_root);
         list.list.SetPipelineState(&pipe.comp_pso);
-        list.list.SetComputeRoot32BitConstants(0, 4, comp_consts.as_ptr().cast(), 0);
+        list.list.SetComputeRoot32BitConstants(0, 2, p.render.as_ptr().cast(), 0);
         list.list.SetComputeRootDescriptorTable(1, comp_table);
         list.list.Dispatch(gx, gy, 1);
     }
