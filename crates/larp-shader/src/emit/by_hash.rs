@@ -58,6 +58,8 @@ pub(crate) mod w3_light_atlas_ptfx; // NS3-5.1 Wave 3 Big-2 light-atlas ptfx
 pub(crate) mod w3_raster_class_bars; // NS3-5.1 Wave 3 408/422-bar raster classifier cure
 #[path = "by_hash/w3_shadow_cascades_191e.rs"]
 pub(crate) mod w3_shadow_cascades_191e; // NS3-5.1 Wave 3 Big-4 #4 shadow cascades
+#[path = "by_hash/w3_rt_shadow_tiles_2620.rs"]
+pub(crate) mod w3_rt_shadow_tiles_2620; // NS3-5.1 Wave 3 (2620618869072a85)
 
 /// A stretch of one program's code replaced by other code.
 pub(crate) struct Code {
@@ -283,6 +285,9 @@ pub(crate) fn lds_bytes(code: &[u8]) -> Option<u32> {
         return Some(bytes);
     }
     let (len, fnv) = (code.len(), code_key(code));
+    if let Some(bytes) = w3_rt_shadow_tiles_2620::lds_bytes(len, fnv) {
+        return Some(bytes);
+    }
     if is_ultra_gi_temporal_resolve(len, fnv) && !super::host_ultra_gi_reflections() {
         return None;
     }
@@ -631,6 +636,8 @@ fn code_rules_for(len: usize, fnv: u64) -> impl Iterator<Item = &'static Code> {
     let ultra_gi = super::host_ultra_gi_reflections();
     CODE.iter()
         .chain(SHADOW_ATLAS_LINEAR)
+        .chain(w3_rt_shadow_tiles_2620::code_rules())
+        .chain(w3_rt_shadow_tiles_2620::intel_queue_rules())
         .chain(FOG_TILE_BOUNDS)
         .chain(SUN_TILE_PACK)
         .chain(probes)
@@ -1396,7 +1403,8 @@ fn lowering_for(h: u64, raw: &[u8]) -> Lowering {
         batch: BATCHED_LANE_READS.contains(&h),
         counted: COUNTED_VIEWS.contains(&h),
         chosen_samplers: CHOSEN_SAMPLERS.contains(&h),
-        own_barriers: OWN_BARRIERS.iter().find(|e| e.0 == h).map(|e| e.1),
+        own_barriers: w3_rt_shadow_tiles_2620::own_barriers(h)
+            .or_else(|| OWN_BARRIERS.iter().find(|e| e.0 == h).map(|e| e.1)),
         ordered_views: ORDERED_VIEWS.contains(&h),
         exchanged_adds: EXCHANGED_ADDS.contains(&h),
         rounded_point_samples: ROUNDED_POINT_SAMPLES.contains(&h),
@@ -1719,6 +1727,11 @@ pub(super) fn rule(c: &Container) -> Option<Rule> {
 }
 
 fn rule_of(h: u64) -> Option<Rule> {
+    if tune_table::tune_for(h).and_then(|tv| tv.wave_mode).is_none()
+        && let Some(r) = w3_rt_shadow_tiles_2620::rule_override(h)
+    {
+        return Some(r);
+    }
     rule_for_host(h, super::host_nvidia())
 }
 
