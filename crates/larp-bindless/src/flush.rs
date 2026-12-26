@@ -387,6 +387,19 @@ impl TableFillLayout {
             rt_null_ptrs: [std::ptr::null(); NULL_RT_STRUCTURE_SLOTS],
         }
     }
+
+    /// Verified retail `1.0.2.1` narrow async-compute `table_fill` offsets
+    /// (`cctx_descriptor_table_fill_impl`, `list_block_off = 0x12300`, sharing
+    /// the pre-`0x12300` SRV/UAV/CBV slot & pending arrays with wide contexts).
+    pub const fn retail_1_0_2_1_cmp(
+        null_srvs: *const *const u8,
+        null_uavs: *const *const u8,
+        null_cbv: *const *const u8,
+    ) -> Self {
+        let mut layout = Self::retail_1_0_2_1_gfx(null_srvs, null_uavs, null_cbv);
+        layout.list_block_off = 0x12300;
+        layout
+    }
 }
 
 /// Composes a RAGE descriptor table into `dst`.
@@ -3090,6 +3103,60 @@ mod tests {
         assert_eq!(cmp.same, 1);
         assert_eq!(cmp.different, 0);
         assert_eq!(cmp.still_pending, 1);
+    }
+
+    #[test]
+    fn table_fill_cmp_layout_verifies_narrow_compute_context_descriptors() {
+        let d_srv = [0x51u8; DESCRIPTOR_BYTES];
+        let d_uav = [0x62u8; DESCRIPTOR_BYTES];
+        let d_cbv = [0x73u8; DESCRIPTOR_BYTES];
+        let mut view_srv = [0u8; 0x40];
+        let mut view_uav = [0u8; 0x40];
+        let mut view_cbv = [0u8; 0x40];
+        write_u64(&mut view_srv, 0x18, d_srv.as_ptr() as u64);
+        write_u64(&mut view_uav, 0x18, d_uav.as_ptr() as u64);
+        write_u64(&mut view_cbv, 0x38, d_cbv.as_ptr() as u64);
+
+        let fill = TableFillLayout::retail_1_0_2_1_cmp(
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null(),
+        );
+        assert_eq!(fill.list_block_off, 0x12300);
+
+        let mut ctx = vec![0u8; 0x12400];
+        write_u64(&mut ctx, 0x0040 + 2 * 8, view_srv.as_ptr() as u64);
+        write_u64(&mut ctx, 0x39C0 + 1 * 8, view_uav.as_ptr() as u64);
+        write_u64(&mut ctx, 0x5540 + 3 * 8, view_cbv.as_ptr() as u64);
+        write_u16(&mut ctx, 0x6200 + 5 * 2, 1); // pending SRV slot 5
+
+        let mut table = vec![0u8; 0x18 + 4 * 4];
+        table[0x0B] = 2; // 2 SRVs
+        table[0x0D] = 1; // 1 UAV
+        table[0x0F] = 1; // 1 CBV
+        write_u32(&mut table, 0x18, (0 << 16) | 2);
+        write_u32(&mut table, 0x18 + 4, (1 << 16) | 5); // pending
+        write_u32(&mut table, 0x18 + 8, (2 << 16) | 1);
+        write_u32(&mut table, 0x18 + 12, (3 << 16) | 3);
+
+        let block = unsafe { ctx.as_mut_ptr().add(0x12300) };
+        let mut engine_dst = vec![0xAAu8; 4 * DESCRIPTOR_BYTES];
+        engine_dst[0..32].copy_from_slice(&d_srv);
+        engine_dst[64..96].copy_from_slice(&d_uav);
+        engine_dst[96..128].copy_from_slice(&d_cbv);
+
+        let stats = GrcFlushCounters::new();
+        let ok = unsafe { compare_fill(&fill, block, table.as_ptr(), engine_dst.as_ptr(), &stats) };
+        assert_eq!(ok.entries, 4);
+        assert_eq!(ok.same, 3);
+        assert_eq!(ok.different, 0);
+        assert_eq!(ok.still_pending, 1);
+
+        // Corrupt CBV descriptor byte and verify compute `table_fill<1>` catches it.
+        engine_dst[100] ^= 0x01;
+        let bad = unsafe { compare_fill(&fill, block, table.as_ptr(), engine_dst.as_ptr(), &stats) };
+        assert_eq!(bad.different, 1);
+        assert_eq!(bad.first_diff, Some((2, 3)));
     }
 
 }

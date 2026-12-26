@@ -2072,6 +2072,9 @@ fn low_vram_kept_sweep_enabled() -> bool {
 /// command list reference is ever cleared.
 pub(crate) fn sweep_kept_on_frame_reset() -> usize {
     use std::sync::atomic::Ordering::Relaxed;
+    // Always advance persistent SM 6.6 bindless quarantine (6-frame hold) and
+    // 120-frame scratch-slot borrow cooldown on `frame_reset` across all VRAM tiers.
+    let _ = crate::grc_flush::bindless_maybe_advance_frame(crate::host::last_landed_frame());
     if !super::keptsweep::on() && !low_vram_kept_sweep_enabled() {
         return 0;
     }
@@ -2142,6 +2145,36 @@ pub(crate) fn for_each_view_heap(mut f: impl FnMut(&HostHeap)) {
             f(host_heap);
         }
     }
+}
+
+/// Safely resolves a title shader-visible descriptor `handle` into its live
+/// persistent SM 6.6 bindless heap slot index via `ShardedPersistentBindlessTable`,
+/// validating `[start, end)` bounds against `SHADER_HEAPS` before touching memory.
+#[inline]
+pub(crate) fn lookup_bindless_slot_for_handle(handle: u64) -> Option<u32> {
+    if handle == 0 || super::SHADER_HEAPS_BOUNDS.len.load(Relaxed) == 0 {
+        return None;
+    }
+    let heaps = super::SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    for &(start, end, at, _) in heaps.iter() {
+        if handle < start || handle >= end {
+            continue;
+        }
+        // SAFETY: a heap listed in `SHADER_HEAPS` stays alive while the read lock is held
+        // and `handle` lies strictly within `[start, end)`.
+        let heap = unsafe { &*(at as *const super::Heap) };
+        let step = u64::from(super::increment(heap.desc.kind)?);
+        if step == 0 {
+            return None;
+        }
+        let slot_index = ((handle - start) / step) as u32;
+        let host_heap = heap.host.get()?.as_ref()?;
+        let (rec_i, rec_gen) = super::view_head(handle)?;
+        let made_key = (u64::from(rec_gen) << 32) | u64::from(rec_i);
+        let view_key = host_heap.bindless_view_key(slot_index, made_key);
+        return crate::grc_flush::bindless_lookup_slot_lock_free(view_key);
+    }
+    None
 }
 
 impl HostHeap {
@@ -4113,6 +4146,11 @@ impl HostHeap {
             #[cfg(feature = "diagnostics")]
             self.set_null_why(phys, 0);
             self.store_made(index, 0);
+            crate::grc_flush::bindless_note_lender_written(phys, 0);
+            let _ = crate::grc_flush::bindless_quarantine_release(
+                self.bindless_view_key(index, made),
+                crate::frame::current(),
+            );
             self.null_kind[phys as usize].store(kind, Release);
             kind_cell.store(NULL_KIND_OTHER, Relaxed);
             self.keep(phys, None);
@@ -5460,26 +5498,35 @@ fn view_object_addr(view: &View) -> u64 {
                 }
                 if self.indirection.is_some() {
                     self.retire_phys_slot_with_key(index, prev_made);
-                } else if crate::perf_flags::opt_view_mirror()
-                    && prev_made == 0
-                    && self.null_kind[index as usize].load(std::sync::atomic::Ordering::Acquire) == wanted
-                {
-                    self.set_shift(index, 0);
-                    if publish_after {
-                        self.write_stride_lockfree_phys(index, stride_and_kind.unwrap_or(0));
-                    }
-                    #[cfg(feature = "diagnostics")]
-                    self.set_null_why(index, 0);
                 } else {
-                    null_for(&view, self.cpu(index));
-                    self.set_shift(index, 0);
-                    if publish_after {
-                        self.write_stride_lockfree_phys(index, stride_and_kind.unwrap_or(0));
+                    crate::grc_flush::bindless_note_lender_written(index, 0);
+                    if prev_made != 0 && prev_made != BATCH_PENDING && prev_made != REMADE_AWAY {
+                        let _ = crate::grc_flush::bindless_quarantine_release(
+                            self.bindless_view_key(index, prev_made),
+                            crate::frame::current(),
+                        );
                     }
-                    self.keep(index, None);
-                    self.null_kind[index as usize].store(wanted, std::sync::atomic::Ordering::Release);
-                    #[cfg(feature = "diagnostics")]
-                    self.set_null_why(index, 0);
+                    if crate::perf_flags::opt_view_mirror()
+                        && prev_made == 0
+                        && self.null_kind[index as usize].load(std::sync::atomic::Ordering::Acquire) == wanted
+                    {
+                        self.set_shift(index, 0);
+                        if publish_after {
+                            self.write_stride_lockfree_phys(index, stride_and_kind.unwrap_or(0));
+                        }
+                        #[cfg(feature = "diagnostics")]
+                        self.set_null_why(index, 0);
+                    } else {
+                        null_for(&view, self.cpu(index));
+                        self.set_shift(index, 0);
+                        if publish_after {
+                            self.write_stride_lockfree_phys(index, stride_and_kind.unwrap_or(0));
+                        }
+                        self.keep(index, None);
+                        self.null_kind[index as usize].store(wanted, std::sync::atomic::Ordering::Release);
+                        #[cfg(feature = "diagnostics")]
+                        self.set_null_why(index, 0);
+                    }
                 }
                 drop(guard);
                 if let Some((addr, len)) = ahead {
@@ -5883,6 +5930,13 @@ fn view_object_addr(view: &View) -> u64 {
             if self.indirection.is_some() {
                 self.retire_phys_slot_with_key(index, prev_made);
             } else {
+                crate::grc_flush::bindless_note_lender_written(index, 0);
+                if prev_made != 0 && prev_made != BATCH_PENDING && prev_made != REMADE_AWAY {
+                    let _ = crate::grc_flush::bindless_quarantine_release(
+                        self.bindless_view_key(index, prev_made),
+                        crate::frame::current(),
+                    );
+                }
                 self.null_kind[index as usize].store(
                     if self.sampler { NULL_KIND_OTHER } else { NULL_KIND_DEFAULT_SRV },
                     std::sync::atomic::Ordering::Relaxed,

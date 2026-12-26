@@ -18,10 +18,12 @@ use larp_rendergraph::trace::IrStream;
 pub mod direct_manifest;
 
 pub use direct_manifest::{
-    DIRECT_MANIFEST_SHARDS, DirectManifestCache, DirectManifestRecord,
-    capture_last_direct_manifest, capture_last_direct_manifest_hex,
-    direct_sm66_bindless_enabled, lookup_direct_manifest, lookup_direct_manifest_record,
-    manifest_to_plan, parse_shader_hash_hex, register_direct_manifest, registered_manifest_count,
+    DIRECT_MANIFEST_SHARDS, DirectManifestCache, DirectManifestRecord, ProgramHashCache,
+    ProgramShaderHashes, capture_last_direct_manifest, capture_last_direct_manifest_hex,
+    direct_sm66_bindless_enabled, lookup_direct_manifest, lookup_direct_manifest_for_hashes,
+    lookup_direct_manifest_record, lookup_program_shader_hashes, lookup_pso_shader_hashes,
+    manifest_to_plan, parse_shader_hash_hex, register_direct_manifest,
+    register_program_shader_hashes, register_pso_program_shader_hashes, registered_manifest_count,
     resolve_manifest_to_bindless_slots, user_data_dense_enabled,
 };
 
@@ -52,12 +54,15 @@ pub fn direct_sm66_native_enabled() -> bool {
         && direct_manifest::user_data_dense_enabled()
 }
 
-/// Returns `true` only when `LARP_NATIVE_GRC_FLUSH=1` AND at least one native
-/// flush draw has bypassed legacy descriptor tables (keeps `patcher_v2` active
-/// for all legacy/unhooked paths until live bypass begins).
+/// Returns `true` only when direct SM 6.6 native flush is active, legacy
+/// `IndirectionTable` is sunset/disabled (`LARP_INDIRECTION_TABLE=0`), AND at
+/// least one native flush draw has bypassed legacy descriptor tables.
+/// Keeps `patcher_v2` active whenever `IndirectionTable` is still enabled so
+/// legacy/replaced shaders and `SLOT_META` never read stale entries.
 #[inline(always)]
 pub fn native_bypass_active() -> bool {
-    native_grc_flush_enabled()
+    direct_sm66_native_enabled()
+        && !crate::descriptor::indirection::indirection_table_enabled()
         && GLOBAL_COUNTERS
             .grc_flush_native_draws
             .load(Ordering::Relaxed)
@@ -286,15 +291,55 @@ pub fn bindless_release_immediate(view_key: u64) -> Option<PersistentBindlessSlo
     Some(removed)
 }
 
-/// Notifies the 120-frame [`BorrowTracker`] that `slot` changed descriptor words
-/// (`0` = cleared/retired) and detaches any invalidated borrowers back to own slots.
+/// Lock-free direct-mapped lender hint table (`(tag32 << 32) | lender_slot`)
+/// connecting `descriptor::host` slot writes to `BorrowTracker::try_borrow`
+/// (`CoinTosser` `places.rs` 120-frame scratch-slot cooldown, zero mutexes).
+const BORROW_LENDER_HINT_SLOTS: usize = 1024;
+static BORROW_LENDER_HINTS: [AtomicU64; BORROW_LENDER_HINT_SLOTS] =
+    [const { AtomicU64::new(0) }; BORROW_LENDER_HINT_SLOTS];
+
+/// Attempts zero-copy scratch-slot borrowing via the 120-frame [`BorrowTracker`]
+/// when another unchanged lender slot already holds `words_hash`; otherwise
+/// registers `slot` as the new lender and detaches any invalidated borrowers.
+/// Returns `Some(lender_slot)` on a live borrow hit.
 #[inline]
-pub fn bindless_note_lender_written(slot: u32, words_hash: u64) {
+pub fn bindless_try_borrow_or_register_lender(slot: u32, words_hash: u64) -> Option<u32> {
     let bt = persistent_borrow_tracker();
+    if words_hash == 0 {
+        bt.own(slot);
+        let evicted = bt.on_lender_written(slot, 0);
+        for borrower in evicted {
+            bt.own(borrower);
+        }
+        return None;
+    }
+    let hint_idx = (words_hash as usize) & (BORROW_LENDER_HINT_SLOTS - 1);
+    let tag = ((words_hash >> 32) as u32) | 1;
+    let hint = BORROW_LENDER_HINTS[hint_idx].load(Ordering::Relaxed);
+    if (hint >> 32) as u32 == tag {
+        let lender = hint as u32;
+        if lender != slot && bt.try_borrow(slot, lender, words_hash).is_some() {
+            return Some(lender);
+        }
+    }
+    bt.own(slot);
     let evicted = bt.on_lender_written(slot, words_hash);
     for borrower in evicted {
         bt.own(borrower);
     }
+    BORROW_LENDER_HINTS[hint_idx].store(
+        (u64::from(tag) << 32) | u64::from(slot),
+        Ordering::Relaxed,
+    );
+    None
+}
+
+/// Notifies the 120-frame [`BorrowTracker`] that `slot` changed descriptor words
+/// (`0` = cleared/retired), attempting zero-copy borrow reuse against unchanged
+/// lenders and detaching any invalidated borrowers back to own slots.
+#[inline]
+pub fn bindless_note_lender_written(slot: u32, words_hash: u64) {
+    let _ = bindless_try_borrow_or_register_lender(slot, words_hash);
 }
 
 /// Reclaims single-view slots whose `>= 6`-frame quarantine elapsed and advances
@@ -915,8 +960,8 @@ impl FlushShadowGuard {
                 {
                     continue;
                 }
-                // Cross-check persistent SM 6.6 slot visibility when table handle is populated.
-                let _ = persistent_bindless_table().lookup_slot(post_handle);
+                // Cross-check persistent SM 6.6 slot visibility safely against live `SHADER_HEAPS`.
+                let _ = crate::descriptor::host::lookup_bindless_slot_for_handle(post_handle);
                 out.push(FlushCommand::Table {
                     compute: false,
                     root: root as u16,
@@ -1003,7 +1048,7 @@ impl FlushShadowGuard {
                         }
                         continue;
                     }
-                    let _ = persistent_bindless_table().lookup_slot(post_handle);
+                    let _ = crate::descriptor::host::lookup_bindless_slot_for_handle(post_handle);
                     out.push(FlushCommand::Table {
                         compute: true,
                         root: root as u16,
@@ -1017,10 +1062,10 @@ impl FlushShadowGuard {
     }
 }
 
-/// Verifies `table_fill` for BOTH graphics (`compute == false`, full
-/// `larp_bindless::flush::compare_fill` byte comparison) AND compute
-/// (`compute == true`, layout/bounds/destination sanity without unverified
-/// compute `block.sub(...)` assumptions).
+/// Verifies `table_fill` byte-for-byte via `larp_bindless::flush::compare_fill`
+/// for BOTH graphics (`compute == false`, `TableFillLayout::retail_1_0_2_1_gfx`,
+/// `list_block_off = 0x12780`) AND narrow async-compute (`compute == true`,
+/// `TableFillLayout::retail_1_0_2_1_cmp`, `list_block_off = 0x12300`).
 ///
 /// # Safety
 /// `block`, `layout`, and `table` must be readable live pointers when non-zero.
@@ -1028,125 +1073,367 @@ pub unsafe fn verify_table_fill_shadow(compute: bool, block: u64, layout: u64, t
     if block == 0 || layout == 0 || table == 0 {
         return true;
     }
-    if !compute {
-        let fill = TableFillLayout::retail_1_0_2_1_gfx(
+    let fill = if compute {
+        TableFillLayout::retail_1_0_2_1_cmp(
             std::ptr::null(),
             std::ptr::null(),
             std::ptr::null(),
-        );
-        // SAFETY: `table_fill_gfx` just populated `table` from `block` + `layout`.
-        let cmp = unsafe {
-            compare_fill(
-                &fill,
-                block as *mut u8,
-                layout as *const u8,
-                table as *const u8,
-                &GLOBAL_COUNTERS,
-            )
-        };
-        if cmp.different == 0 {
-            GLOBAL_COUNTERS
-                .flush_verify_gfx_checked
-                .fetch_add(1, Ordering::Relaxed);
-            true
-        } else {
-            GLOBAL_COUNTERS
-                .flush_verify_mismatches
-                .fetch_add(cmp.different, Ordering::Relaxed);
-            false
-        }
+        )
     } else {
-        // SAFETY: `cctx_descriptor_table_fill_impl` shares the `rage_desc_table_layout` header
-        // (`+0x0B` SRV, `+0x0D` UAV, `+0x0F` CBV, `+0x18` packed entries).
-        unsafe {
-            let l = layout as *const u8;
-            let n_srv = usize::from(*l.add(0x0B));
-            let n_uav = usize::from(*l.add(0x0D));
-            let n_cbv = usize::from(*l.add(0x0F));
-            let total = n_srv + n_uav + n_cbv;
-            if total > 1024 {
-                GLOBAL_COUNTERS
-                    .table_fill_mismatches
-                    .fetch_add(1, Ordering::Relaxed);
-                GLOBAL_COUNTERS
-                    .flush_verify_mismatches
-                    .fetch_add(1, Ordering::Relaxed);
-                return false;
-            }
-            let entries = l.add(0x18).cast::<u32>();
-            let dst = table as *const u8;
-            for i in 0..total {
-                let word = entries.add(i).read_unaligned();
-                let pos = ((word >> 16) & 0x3FF) as usize;
-                // Touch the destination descriptor bytes written by RAGE (`table + pos * 32`).
-                let _ = dst.add(pos * DESCRIPTOR_BYTES).read_unaligned();
-            }
-            GLOBAL_COUNTERS
-                .table_fill_verified
-                .fetch_add(total as u64, Ordering::Relaxed);
+        TableFillLayout::retail_1_0_2_1_gfx(
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null(),
+        )
+    };
+    // SAFETY: `table_fill_gfx` (`N == 0`) or `cctx_descriptor_table_fill_impl` (`N == 1`)
+    // just populated `table` from `block` + `layout`.
+    let cmp = unsafe {
+        compare_fill(
+            &fill,
+            block as *mut u8,
+            layout as *const u8,
+            table as *const u8,
+            &GLOBAL_COUNTERS,
+        )
+    };
+    if cmp.different == 0 {
+        if compute {
             GLOBAL_COUNTERS
                 .flush_verify_cmp_checked
                 .fetch_add(1, Ordering::Relaxed);
-            true
+        } else {
+            GLOBAL_COUNTERS
+                .flush_verify_gfx_checked
+                .fetch_add(1, Ordering::Relaxed);
         }
+        true
+    } else {
+        GLOBAL_COUNTERS
+            .flush_verify_mismatches
+            .fetch_add(cmp.different, Ordering::Relaxed);
+        false
     }
 }
 
 // ============================================================================
-// Zero-Alloc Native Flush Sinks (`NATIVE_FLUSH_SINKS[0..4]`)
+// Safe `grcProgram` / `ID3D12PipelineState` -> `shader_hash` Resolution &
+// Zero-Alloc Native Flush Emission into `DirectSegmentedRecorder` (`larp-gpu::list`)
 // ============================================================================
 
-/// Zero-allocation stack sink collecting decoded root bindings without any `Vec` allocs.
-#[derive(Default)]
-struct DirectFlushFastSink {
-    tables: [(u16, u64); 4],
-    table_len: usize,
-    reads: [(u16, u64); 8],
-    read_len: usize,
-    writes: [(u16, u64); 8],
-    write_len: usize,
-    const_root: u16,
-    const_len: usize,
+const PIPELINE_IID_PRIMARY: crate::object::Iid = crate::object::guid(
+    0x765a30f3,
+    0xf624,
+    0x4c6f,
+    [0xa8, 0x28, 0xac, 0xe9, 0x48, 0x62, 0x24, 0x45],
+);
+
+#[inline(always)]
+fn is_valid_user_ptr(ptr: u64) -> bool {
+    ptr >= 0x1_0000 && ptr < 0x0000_7FFF_FFFF_0000 && (ptr & 7) == 0
 }
 
-impl FastCmdSink for DirectFlushFastSink {
+/// Probes `larp_gpu::pipeline`'s immutable COM vtable pointer once by creating
+/// and immediately releasing an empty zero-shader `Pipeline` (`0` shader/make/
+/// cache side effects) so raw `grcContext` pipeline pointers can be validated
+/// before calling `crate::pipeline::peek_host_pipeline`.
+#[inline]
+fn pipeline_vtable() -> usize {
+    static VT: OnceLock<usize> = OnceLock::new();
+    *VT.get_or_init(|| {
+        let head = std::mem::MaybeUninit::<crate::pipeline::ComputeHead>::zeroed();
+        let mut out: crate::object::This = std::ptr::null();
+        // SAFETY: zeroed `ComputeHead` has `code = null, size = 0` so `create_compute`
+        // skips shader compilation/caching and returns a fresh boxed `Pipeline`.
+        let hr = crate::pipeline::create_compute(
+            std::ptr::null(),
+            head.as_ptr(),
+            &PIPELINE_IID_PRIMARY,
+            &mut out,
+        );
+        if hr != 0 || out.is_null() {
+            return 0;
+        }
+        // SAFETY: `out` is a freshly allocated `Pipeline` whose first word is `&FUNCTIONS.0`.
+        let vt = unsafe { (*out).table() as usize };
+        // Release our temporary reference via `IUnknown::Release` (slot 2) to free the Box.
+        unsafe {
+            let release_fn: extern "system" fn(crate::object::This) -> u32 =
+                std::mem::transmute(*(vt as *const *const ()).add(2));
+            let _ = release_fn(out);
+        }
+        vt
+    })
+}
+
+#[inline]
+fn is_larp_pipeline(ptr: u64) -> bool {
+    if !is_valid_user_ptr(ptr) {
+        return false;
+    }
+    let expected = pipeline_vtable();
+    if expected == 0 {
+        return false;
+    }
+    // SAFETY: live mapped COM object pointer validated canonical & 8-byte aligned.
+    unsafe { *(ptr as *const usize) == expected }
+}
+
+#[inline]
+fn direct_list_hooks_cached() -> crate::list::DirectListHooks {
+    static HOOKS: OnceLock<crate::list::DirectListHooks> = OnceLock::new();
+    *HOOKS.get_or_init(crate::list::direct_list_hooks)
+}
+
+#[inline]
+fn is_direct_larp_list(ptr: u64) -> Option<crate::list::DirectListHooks> {
+    if !is_valid_user_ptr(ptr) {
+        return None;
+    }
+    let hooks = direct_list_hooks_cached();
+    if hooks.vtable_std == 0 && hooks.vtable_newer == 0 {
+        return None;
+    }
+    // SAFETY: live mapped command list object validated canonical & 8-byte aligned.
+    let vt = unsafe { *(ptr as *const usize) };
+    (vt == hooks.vtable_std || vt == hooks.vtable_newer).then_some(hooks)
+}
+
+/// Resolves RAGE's guest `program` (`draw_program` or `compute_program`) and
+/// active `ID3D12PipelineState*` into canonical 64-bit `shader_hash`es keyed to
+/// `DirectManifestCache` (never passing raw guest `program` pointers as hashes).
+fn resolve_program_shader_hashes(
+    ctx: u64,
+    program: u64,
+    compute: bool,
+    narrow: bool,
+) -> Option<ProgramShaderHashes> {
+    let layout = FlushLayout::retail_1_0_2_1();
+    let pso_ptr = unsafe {
+        if compute {
+            let from_prog = (program as *const u8)
+                .add(layout.objects.compute_pipeline)
+                .cast::<u64>()
+                .read_unaligned();
+            if from_prog != 0 {
+                from_prog
+            } else {
+                let cache_off = if narrow {
+                    layout.narrow.pipeline
+                } else {
+                    layout.draw.pipeline
+                };
+                (ctx as *const u8)
+                    .add(cache_off)
+                    .cast::<u64>()
+                    .read_unaligned()
+            }
+        } else {
+            (ctx as *const u8)
+                .add(layout.draw.pipeline)
+                .cast::<u64>()
+                .read_unaligned()
+        }
+    };
+
+    if pso_ptr != 0 {
+        let epoch = crate::pipeline::invalidation_epoch();
+        if let Some(cached) = direct_manifest::lookup_pso_shader_hashes(pso_ptr, epoch) {
+            if direct_manifest::lookup_program_shader_hashes(program).is_none() {
+                direct_manifest::register_program_shader_hashes(program, cached);
+            }
+            return Some(cached);
+        }
+        if is_larp_pipeline(pso_ptr)
+            && let Some(hp) = crate::pipeline::peek_host_pipeline(pso_ptr as crate::object::This)
+            && !hp.stages.is_empty()
+        {
+            let mut hashes = ProgramShaderHashes::new();
+            // Iterate in reverse so PS precedes VS/MS for graphics (CS alone for compute),
+            // matching `GlobalGfx` promoted PS direct slots (`8..15`).
+            for stage in hp.stages.iter().rev() {
+                if let Some(h) = direct_manifest::parse_shader_hash_hex(&stage.shader.hash) {
+                    hashes.push(h);
+                }
+            }
+            if !hashes.is_empty() {
+                direct_manifest::register_pso_program_shader_hashes(program, pso_ptr, epoch, hashes);
+                return Some(hashes);
+            }
+        }
+    }
+
+    direct_manifest::lookup_program_shader_hashes(program)
+}
+
+/// Learns `program -> shader_hashes` right after `GrcFlushDrawState` updates
+/// `ctx + 0x32148` (`draw.pipeline`) so the very next `draw_bindings` hits
+/// `DirectManifestCache` immediately with zero misses.
+#[inline]
+pub fn observe_post_draw_state(ctx: u64) {
+    if ctx == 0 {
+        return;
+    }
+    let layout = FlushLayout::retail_1_0_2_1();
+    // SAFETY: `ctx` is a live `grcContext` just returned from `GrcFlushDrawState`.
+    let program = unsafe {
+        (ctx as *const u8)
+            .add(layout.draw.draw_program)
+            .cast::<u64>()
+            .read_unaligned()
+    };
+    if program != 0 {
+        let _ = resolve_program_shader_hashes(ctx, program, false, false);
+    }
+}
+
+type SetPsoFn = unsafe extern "system" fn(crate::object::This, crate::object::This);
+type SetTablesBatchFn =
+    unsafe extern "C" fn(crate::object::This, *const crate::list::DirectTableEntry, usize);
+type SetRootViewFn = unsafe extern "system" fn(crate::object::This, u32, u64);
+type SetRootConstsFn =
+    unsafe extern "system" fn(crate::object::This, u32, u32, *const u32, u32);
+/// Optional RAGE `pre_bind(ring_ctx)` barrier flusher registered for compute flushes.
+pub type ComputePreBindFn = unsafe extern "win64" fn(*mut u8);
+
+static COMPUTE_PRE_BIND_FNS: [std::sync::atomic::AtomicUsize; 2] = [
+    std::sync::atomic::AtomicUsize::new(0),
+    std::sync::atomic::AtomicUsize::new(0),
+];
+
+/// Registers optional `[wide_pre_bind, narrow_pre_bind]` callbacks so
+/// `try_native_compute_wide` / `try_native_compute_narrow` can flush RAGE
+/// barriers and bypass `orig` natively without ever dropping a barrier.
+pub fn register_compute_pre_bind_callbacks(wide: usize, narrow: usize) {
+    COMPUTE_PRE_BIND_FNS[0].store(wide, Ordering::Release);
+    COMPUTE_PRE_BIND_FNS[1].store(narrow, Ordering::Release);
+}
+
+/// Zero-allocation [`FastCmdSink`] emitting decoded bindings directly into
+/// `larp_gpu::list::List` (`DirectSegmentedRecorder`) via [`DirectListHooks`].
+struct DirectListFastSink {
+    cmd_list: crate::object::This,
+    hooks: crate::list::DirectListHooks,
+    batch: [crate::list::DirectTableEntry; 4],
+    batch_len: usize,
+    bound_tables: [Option<(u8, u64)>; 4],
+    bound_len: usize,
+}
+
+impl DirectListFastSink {
+    #[inline(always)]
+    fn new(cmd_list: crate::object::This, hooks: crate::list::DirectListHooks) -> Self {
+        Self {
+            cmd_list,
+            hooks,
+            batch: [crate::list::DirectTableEntry::default(); 4],
+            batch_len: 0,
+            bound_tables: [None; 4],
+            bound_len: 0,
+        }
+    }
+
+    #[inline(always)]
+    fn flush_tables(&mut self, compute: bool) {
+        if self.batch_len == 0 {
+            return;
+        }
+        let f_addr = if compute {
+            self.hooks.set_cmp_tables_batch
+        } else {
+            self.hooks.set_gfx_tables_batch
+        };
+        if f_addr != 0 {
+            // SAFETY: `cmd_list` is a validated `larp_gpu::list::List` and `f_addr` is
+            // `list::state::{graphics,compute}_tables_batch` (`extern "C"`).
+            unsafe {
+                let f: SetTablesBatchFn = std::mem::transmute(f_addr);
+                f(self.cmd_list, self.batch.as_ptr(), self.batch_len);
+            }
+        }
+        self.batch_len = 0;
+    }
+}
+
+impl FastCmdSink for DirectListFastSink {
     #[inline(always)]
     fn set_table(&mut self, _compute: bool, root: u16, handle: u64) {
-        if self.table_len < self.tables.len() {
-            let slot = persistent_bindless_table()
-                .lookup_slot(handle)
-                .map_or(handle, u64::from);
-            self.tables[self.table_len] = (root, slot);
-            self.table_len += 1;
+        if self.batch_len < self.batch.len() {
+            self.batch[self.batch_len] = crate::list::DirectTableEntry {
+                slot: u32::from(root),
+                _pad: 0,
+                handle,
+                layout: 0,
+            };
+            self.batch_len += 1;
+        }
+        if self.bound_len < self.bound_tables.len() {
+            self.bound_tables[self.bound_len] = Some((root as u8, handle));
+            self.bound_len += 1;
         }
     }
 
     #[inline(always)]
-    fn set_root_read_view(&mut self, _compute: bool, root: u16, address: u64) {
-        if self.read_len < self.reads.len() {
-            self.reads[self.read_len] = (root, address);
-            self.read_len += 1;
+    fn set_root_read_view(&mut self, compute: bool, root: u16, address: u64) {
+        let f_addr = if compute {
+            self.hooks.set_cmp_srv
+        } else {
+            self.hooks.set_gfx_srv
+        };
+        if f_addr != 0 {
+            // SAFETY: validated `larp_gpu::list::List` and `list::state::{graphics,compute}_srv`.
+            unsafe {
+                let f: SetRootViewFn = std::mem::transmute(f_addr);
+                f(self.cmd_list, u32::from(root), address);
+            }
         }
     }
 
     #[inline(always)]
-    fn set_root_write_view(&mut self, _compute: bool, root: u16, address: u64) {
-        if self.write_len < self.writes.len() {
-            self.writes[self.write_len] = (root, address);
-            self.write_len += 1;
+    fn set_root_write_view(&mut self, compute: bool, root: u16, address: u64) {
+        let f_addr = if compute {
+            self.hooks.set_cmp_uav
+        } else {
+            self.hooks.set_gfx_uav
+        };
+        if f_addr != 0 {
+            // SAFETY: validated `larp_gpu::list::List` and `list::state::{graphics,compute}_uav`.
+            unsafe {
+                let f: SetRootViewFn = std::mem::transmute(f_addr);
+                f(self.cmd_list, u32::from(root), address);
+            }
         }
     }
 
     #[inline(always)]
-    fn set_root_constants(&mut self, _compute: bool, root: u16, words: &[u32]) {
-        self.const_root = root;
-        self.const_len = words.len();
+    fn set_root_constants(&mut self, compute: bool, root: u16, words: &[u32]) {
+        if words.is_empty() {
+            return;
+        }
+        let f_addr = if compute {
+            self.hooks.set_cmp_constants
+        } else {
+            self.hooks.set_gfx_constants
+        };
+        if f_addr != 0 {
+            // SAFETY: validated `larp_gpu::list::List` and `list::state::{graphics,compute}_constants`.
+            unsafe {
+                let f: SetRootConstsFn = std::mem::transmute(f_addr);
+                f(
+                    self.cmd_list,
+                    u32::from(root),
+                    words.len() as u32,
+                    words.as_ptr(),
+                    0,
+                );
+            }
+        }
     }
 }
 
-struct NoopFlushEngine;
+struct CachedTableFlushEngine;
 
-impl FlushEngine for NoopFlushEngine {
+impl FlushEngine for CachedTableFlushEngine {
     #[inline(always)]
     fn table_handle(
         &mut self,
@@ -1155,7 +1442,7 @@ impl FlushEngine for NoopFlushEngine {
         cached_field_off: usize,
         _narrow: bool,
     ) -> u64 {
-        // SAFETY: read cached table handle without mutating title memory.
+        // SAFETY: pre-flight guarantees only cached/persistent tables reach native bypass.
         unsafe { ctx.add(cached_field_off).cast::<u64>().read_unaligned() }
     }
 
@@ -1183,97 +1470,510 @@ thread_local! {
         const { RefCell::new(ZeroAllocFlushScratch::new()) };
 }
 
-/// Fail-closed native `grcContext::Flush` draw-state sink hook.
-/// Returns `false` so `hooks.rs` delegates to `orig` until `NS3-3.1`
-/// `DirectSegmentedRecorder` attaches its physical `ID3D12GraphicsCommandList7` sink.
+/// Zero-allocation accounting & persistent SM 6.6 bindless slot cross-check for
+/// one natively bypassed draw/dispatch carrying `plan`.
+#[inline]
+fn account_direct_manifest_native(
+    plan: &DirectManifestPlan,
+    bound_tables: &[Option<(u8, u64)>; 4],
+    counters: &GrcFlushCounters,
+) {
+    let tbl = persistent_bindless_table();
+    let mut cbvs = 0u64;
+    let mut srvs = 0u64;
+    let mut uavs = 0u64;
+    let mut samplers = 0u64;
+
+    for &((_, _), slot) in &plan.cbvs {
+        if direct_root_param(plan.stage, slot).is_some() {
+            cbvs += 1;
+        }
+    }
+    for &((_, _), slot, _) in &plan.root_srvs {
+        if direct_root_param(plan.stage, slot).is_some() {
+            srvs += 1;
+        }
+    }
+    for &((table_param, entry), _reg, shape, _props1) in &plan.views {
+        srvs += 1;
+        let table_handle = bound_tables
+            .iter()
+            .flatten()
+            .find(|&&(slot, _)| slot == table_param)
+            .map_or(0, |&(_, h)| h);
+        if table_handle != 0
+            && let Some(slot_va) = table_handle.checked_add(u64::from(entry) * DESCRIPTOR_BYTES as u64)
+            && crate::descriptor::host::lookup_bindless_slot_for_handle(slot_va).is_some()
+        {
+            // Live persistent SM 6.6 bindless slot resolved lock-free via L1 seqlock.
+        } else if (shape & SHIFT_FLAG_RT_STRUCTURE) != 0 {
+            let _ = tbl.null_rt_slots().slot_for_shape(entry as usize % NULL_RT_STRUCTURE_SLOTS);
+        }
+    }
+    uavs += plan.unordered.len() as u64;
+    for &(_base_reg, _first, count) in &plan.sampler_runs {
+        samplers += u64::from(count);
+    }
+
+    if cbvs > 0 {
+        counters.direct_cbvs_bound.fetch_add(cbvs, Ordering::Relaxed);
+    }
+    if srvs > 0 {
+        counters.direct_srvs_bound.fetch_add(srvs, Ordering::Relaxed);
+    }
+    if uavs > 0 {
+        counters.direct_uavs_bound.fetch_add(uavs, Ordering::Relaxed);
+    }
+    if samplers > 0 {
+        counters
+            .direct_samplers_bound
+            .fetch_add(samplers, Ordering::Relaxed);
+    }
+    counters
+        .grc_flush_native_draws
+        .fetch_add(1, Ordering::Relaxed);
+    counters
+        .direct_sm66_draws_dispatched
+        .fetch_add(1, Ordering::Relaxed);
+}
+
+/// Native `grcContext::Flush` draw-state sink hook (`0x0003_2520`).
+/// Resolves `draw_program -> shader_hash -> DirectManifestRecord` (warming
+/// `ProgramHashCache` with zero pointer-key misses). Delegates fixed-function
+/// state/targets/barriers safely to `orig` (which then invokes `draw_bindings`
+/// -> [`try_native_draw_bindings`]).
 pub fn try_native_draw_state(ctx: u64, _dirty: u64) -> bool {
     if ctx == 0 || !direct_sm66_native_enabled() {
         return false;
     }
+    let layout = FlushLayout::retail_1_0_2_1();
     // SAFETY: `ctx` is a live `grcContext` pointer; `draw_program` sits at `+0x12328`.
-    let program = unsafe { (ctx as *const u8).add(0x12328).cast::<u64>().read_unaligned() };
+    let program = unsafe {
+        (ctx as *const u8)
+            .add(layout.draw.draw_program)
+            .cast::<u64>()
+            .read_unaligned()
+    };
     if program == 0 {
         return false;
     }
-    let _ = direct_manifest::lookup_direct_manifest_record(program);
+    if let Some(hashes) = resolve_program_shader_hashes(ctx, program, false, false) {
+        let _ = direct_manifest::lookup_direct_manifest_for_hashes(hashes.as_slice());
+    }
     false
 }
 
-/// Fail-closed native `grcContext::Flush` draw-bindings bridge called from
-/// `apps/larp/src/hooks.rs` when `LARP_NATIVE_GRC_FLUSH=1`,
-/// `LARP_DIRECT_SM66_BINDLESS=1`, AND `LARP_USER_DATA_DENSE=1`.
-/// Decodes via zero-alloc TLS [`ZeroAllocFlushScratch`] into stack arrays and
-/// resolves live [`ShardedPersistentBindlessTable`] slots (0 fallback to legacy
-/// `IndirectionTable` when a manifest is registered); returns `false` to keep
-/// rendering through `orig` until `NS3-3.1` `DirectSegmentedRecorder` attaches
-/// its command-list emitter.
-pub fn try_native_draw_bindings(ctx: u64, dirty: u64) -> bool {
-    if ctx == 0 || !direct_sm66_native_enabled() {
-        return false;
-    }
-    // Verified retail 1.0.2.1 offset (`FlushLayout::retail_1_0_2_1`): `draw_program = +0x12328`.
+/// Core testable implementation of [`try_native_draw_bindings`] accepting
+/// explicit [`DirectListHooks`] and [`GrcFlushCounters`].
+///
+/// Pre-flights all 4 graphics tables before mutating `ctx` or `cmd_list`:
+/// - When every active table is clean/cached, empty (`count == 0`), or
+///   persistent (`given != 0`), decodes via [`decode_draw_bindings_fast`] into
+///   `DirectListFastSink` (`larp-gpu::list` -> `DirectSegmentedRecorder`),
+///   accounts the matched [`DirectManifestPlan`] against
+///   [`ShardedPersistentBindlessTable`], and returns `true` (bypassing `orig`).
+/// - When any dirty non-empty transient table requires RAGE ring allocation +
+///   `table_fill_gfx`, fails closed (`false`) cleanly without partial mutations.
+fn try_native_draw_bindings_with(
+    ctx: u64,
+    dirty: u64,
+    hooks: crate::list::DirectListHooks,
+    counters: &GrcFlushCounters,
+) -> bool {
+    let layout = FlushLayout::retail_1_0_2_1();
+    let d = &layout.draw;
+    let o = &layout.objects;
+    let m = &layout.masks;
+    let live = ctx as *mut u8;
+
     // SAFETY: `ctx` is a live `grcContext` pointer passed by the detoured draw-bindings hook.
-    let program = unsafe { (ctx as *const u8).add(0x12328).cast::<u64>().read_unaligned() };
-    if program == 0 {
+    let (program, cmd_list) = unsafe {
+        (
+            live.add(d.draw_program).cast::<u64>().read_unaligned(),
+            live.add(d.list).cast::<u64>().read_unaligned(),
+        )
+    };
+    if program == 0 || cmd_list == 0 {
         return false;
     }
-    let Some(_record) = direct_manifest::lookup_direct_manifest_record(program) else {
+    let Some(hashes) = resolve_program_shader_hashes(ctx, program, false, false) else {
         return false;
     };
-    let layout = FlushLayout::retail_1_0_2_1();
-    let mut shadow = ContextShadow::live(ctx as *mut u8);
-    let _ = shadow.shadow(&draw_bindings_windows(&layout));
-    let mut fast_sink = DirectFlushFastSink::default();
-    let mut engine = NoopFlushEngine;
+    let Some(record) = direct_manifest::lookup_direct_manifest_for_hashes(hashes.as_slice()) else {
+        return false;
+    };
+
+    // Pre-flight read-only scan of all 4 table slots BEFORE mutating `ctx` or `cmd_list`.
+    let prog_ptr = program as *const u8;
+    let mut active_tables: [Option<(u8, u64)>; 4] = [None; 4];
+    for i in 0..4usize {
+        // SAFETY: `prog_ptr` is a live `grcProgram`; `ctx` covers `given_tables` & `draw_tables`.
+        unsafe {
+            let root = *prog_ptr.add(o.draw_program.roots + i);
+            if root == o.no_root {
+                continue;
+            }
+            let table_dirty = ((dirty >> i) & m.table_change) != 0;
+            let cached = live.add(d.draw_tables + i * 8).cast::<u64>().read_unaligned();
+            if table_dirty || cached == 0 {
+                let persistent = live
+                    .add(d.given_tables + i * 8)
+                    .cast::<u64>()
+                    .read_unaligned();
+                if persistent != 0 {
+                    active_tables[i] = Some((root, persistent));
+                } else {
+                    let desc = prog_ptr
+                        .add(o.draw_program.descriptions + i * 8)
+                        .cast::<*const u8>()
+                        .read_unaligned();
+                    if !desc.is_null()
+                        && desc.add(o.table_count).cast::<u16>().read_unaligned() != 0
+                    {
+                        // Dirty non-empty transient table needs RAGE descriptor ring alloc + fill.
+                        return false;
+                    }
+                }
+            } else {
+                active_tables[i] = Some((root, cached));
+            }
+        }
+    }
+
+    // All 4 tables are clean/cached, empty, or persistent -> emit natively into `DirectSegmentedRecorder`!
+    let mut live_ctx = ContextShadow::live(live);
+    let mut fast_sink = DirectListFastSink::new(cmd_list as crate::object::This, hooks);
+    let mut engine = CachedTableFlushEngine;
     TLS_FLUSH_SCRATCH.with(|cell| {
         let mut scratch = cell.borrow_mut();
+        if (dirty & m.draw_reemit) != 0 {
+            scratch.reset_on_signature_change();
+        }
         decode_draw_bindings_fast(
             &layout,
-            &mut shadow,
+            &mut live_ctx,
             &mut fast_sink,
             &mut engine,
             &mut scratch,
             dirty,
         );
     });
-    let _ = (
-        fast_sink.table_len,
-        fast_sink.read_len,
-        fast_sink.write_len,
-        fast_sink.const_root,
-        fast_sink.const_len,
-        &fast_sink.tables,
-        &fast_sink.reads,
-        &fast_sink.writes,
-    );
-    false
+    fast_sink.flush_tables(false);
+    account_direct_manifest_native(&record.plan, &active_tables, counters);
+    true
 }
 
-/// Fail-closed native compute-wide flush sink hook.
+/// Native `grcContext::Flush` draw-bindings bridge (`0x0003_2130`) called from
+/// `apps/larp/src/hooks.rs` when `LARP_NATIVE_GRC_FLUSH=1`,
+/// `LARP_DIRECT_SM66_BINDLESS=1`, AND `LARP_USER_DATA_DENSE=1`.
+/// Resolves `program -> shader_hash -> DirectBindingManifest` and emits root
+/// tables, root CBV/SRV/UAV VAs, and root constants directly into
+/// `larp_gpu::list::List` (`DirectSegmentedRecorder`) via zero-alloc
+/// [`decode_draw_bindings_fast`], bypassing RAGE `orig` (`return true`) on all
+/// persistent/cached/empty-table draws and failing closed (`false`) only when a
+/// dirty transient table requires RAGE ring allocation.
+pub fn try_native_draw_bindings(ctx: u64, dirty: u64) -> bool {
+    if ctx == 0 || !direct_sm66_native_enabled() {
+        return false;
+    }
+    let layout = FlushLayout::retail_1_0_2_1();
+    // SAFETY: `ctx` is a live `grcContext` pointer; `draw.list` sits at `+0x127C8`.
+    let cmd_list = unsafe {
+        (ctx as *const u8)
+            .add(layout.draw.list)
+            .cast::<u64>()
+            .read_unaligned()
+    };
+    let Some(hooks) = is_direct_larp_list(cmd_list) else {
+        return false;
+    };
+    try_native_draw_bindings_with(ctx, dirty, hooks, &GLOBAL_COUNTERS)
+}
+
+/// Core testable native compute flush emitter (`compute_wide` `narrow == false`
+/// and `compute_narrow` `narrow == true`). Executes 100% natively into
+/// `larp_gpu::list::List` (`DirectSegmentedRecorder`) when `pre_bind` is
+/// supplied, `program -> shader_hash` hits `DirectManifestCache`, and all
+/// active compute tables are clean/cached/empty/persistent.
+fn try_native_compute_with(
+    ctx: u64,
+    narrow: bool,
+    hooks: crate::list::DirectListHooks,
+    pre_bind: Option<ComputePreBindFn>,
+    counters: &GrcFlushCounters,
+) -> bool {
+    let layout = FlushLayout::retail_1_0_2_1();
+    let d = &layout.draw;
+    let n = &layout.narrow;
+    let o = &layout.objects;
+    let p = &o.compute_program;
+    let m = &layout.masks;
+    let live = ctx as *mut u8;
+
+    let (list_off, ring_off, pipe_off, sig_off, mask_off, given_off, tables_off, consts_off) =
+        if narrow {
+            (
+                n.list,
+                n.list_block,
+                n.pipeline,
+                n.signature,
+                n.mask,
+                n.given_tables,
+                n.tables,
+                n.constants,
+            )
+        } else {
+            (
+                d.list,
+                d.list_block,
+                d.pipeline,
+                d.compute_signature,
+                d.compute_mask,
+                d.given_tables,
+                d.compute_tables,
+                d.compute_constants,
+            )
+        };
+
+    // SAFETY: `ctx` is a live compute `grcContext`.
+    let (program, cmd_list) = unsafe {
+        (
+            live.add(d.compute_program).cast::<u64>().read_unaligned(),
+            live.add(list_off).cast::<u64>().read_unaligned(),
+        )
+    };
+    if program == 0 || cmd_list == 0 {
+        return false;
+    }
+    let Some(hashes) = resolve_program_shader_hashes(ctx, program, true, narrow) else {
+        return false;
+    };
+    let Some(record) = direct_manifest::lookup_direct_manifest_for_hashes(hashes.as_slice()) else {
+        return false;
+    };
+    // Never bypass compute `orig` without a verified `pre_bind` barrier flusher.
+    let Some(pre_bind_fn) = pre_bind else {
+        return false;
+    };
+
+    let prog_ptr = program as *const u8;
+    // SAFETY: `prog_ptr` is a live `grcComputeProgram`; pre-flight scan before any mutation.
+    let (pso, skip_reset, sig, effective_mask, all_empty, active_tables, table_updates) = unsafe {
+        let pso = prog_ptr
+            .add(o.compute_pipeline)
+            .cast::<u64>()
+            .read_unaligned();
+        let skip_reset = !narrow
+            && (prog_ptr.add(o.compute_flags).cast::<u64>().read_unaligned()
+                & o.compute_skip_mask)
+                == o.compute_skip_value;
+        let sig = prog_ptr.add(p.signature).cast::<u64>().read_unaligned();
+        let pre_sig = live.add(sig_off).cast::<u64>().read_unaligned();
+        let mut mask = live.add(mask_off).cast::<u64>().read_unaligned();
+        if pre_sig != sig {
+            mask |= m.compute_after_signature;
+        }
+        let all_empty_word = u32::from(o.no_root).wrapping_mul(0x0101_0101);
+        let skip_tables =
+            !narrow && prog_ptr.add(p.roots).cast::<u32>().read_unaligned() == all_empty_word;
+        let mut active: [Option<(u8, u64)>; 4] = [None; 4];
+        let mut updates: [(usize, u8, u64, bool); 4] = [(0, 0, 0, false); 4];
+        let mut update_len = 0usize;
+        if !skip_tables {
+            for i in 0..4usize {
+                let root = *prog_ptr.add(p.roots + i);
+                if root == o.no_root {
+                    continue;
+                }
+                let table_dirty = ((mask >> i) & m.table_change) != 0;
+                let cached = live.add(tables_off + i * 8).cast::<u64>().read_unaligned();
+                if table_dirty || cached == 0 {
+                    let persistent = live.add(given_off + i * 8).cast::<u64>().read_unaligned();
+                    if persistent != 0 {
+                        active[i] = Some((root, persistent));
+                        updates[update_len] = (i, root, persistent, true);
+                        update_len += 1;
+                    } else {
+                        let desc = prog_ptr
+                            .add(p.descriptions + i * 8)
+                            .cast::<*const u8>()
+                            .read_unaligned();
+                        if !desc.is_null()
+                            && desc.add(o.table_count).cast::<u16>().read_unaligned() != 0
+                        {
+                            // Dirty non-empty transient compute table needs RAGE ring alloc + fill.
+                            return false;
+                        }
+                    }
+                } else {
+                    active[i] = Some((root, cached));
+                    if (mask & m.compute_reemit) != 0 {
+                        updates[update_len] = (i, root, cached, false);
+                        update_len += 1;
+                    }
+                }
+            }
+        }
+        (
+            pso,
+            skip_reset,
+            sig,
+            mask,
+            skip_tables,
+            active,
+            (updates, update_len),
+        )
+    };
+
+    // Execute natively: PSO -> root signature -> `pre_bind` barriers -> tables -> root args -> mask=0.
+    unsafe {
+        if live.add(pipe_off).cast::<u64>().read_unaligned() != pso && !skip_reset {
+            live.add(pipe_off).cast::<u64>().write_unaligned(pso);
+            if is_larp_pipeline(pso) && is_direct_larp_list(cmd_list).is_some() {
+                std::ptr::copy_nonoverlapping(
+                    (pso as *const u8).add(0x10),
+                    (cmd_list as *mut u8).add(0x544),
+                    32,
+                );
+            }
+            if hooks.set_pipeline != 0 {
+                let set_pso: SetPsoFn = std::mem::transmute(hooks.set_pipeline);
+                set_pso(cmd_list as crate::object::This, pso as crate::object::This);
+            }
+            if !narrow {
+                live.add(d.applied_pipeline).cast::<u64>().write_unaligned(0);
+                live.add(d.draw_mask)
+                    .cast::<u64>()
+                    .write_unaligned(m.compute_reset);
+            }
+        }
+        if live.add(sig_off).cast::<u64>().read_unaligned() != sig {
+            live.add(sig_off).cast::<u64>().write_unaligned(sig);
+        }
+        pre_bind_fn(live.add(ring_off));
+
+        let mut fast_sink = DirectListFastSink::new(cmd_list as crate::object::This, hooks);
+        if !all_empty {
+            let (updates, update_len) = table_updates;
+            for &(i, root, handle, write_cache) in &updates[..update_len] {
+                if write_cache {
+                    live.add(tables_off + i * 8)
+                        .cast::<u64>()
+                        .write_unaligned(handle);
+                }
+                fast_sink.set_table(true, u16::from(root), handle);
+            }
+            fast_sink.flush_tables(true);
+        }
+
+        if (effective_mask & m.root_read) != 0 {
+            let count = usize::from(*prog_ptr.add(p.read_count)).min(8);
+            let base_root = u16::from(*prog_ptr.add(p.read_root));
+            for k in 0..count {
+                let addr = live
+                    .add(d.compute_read + k * 8)
+                    .cast::<u64>()
+                    .read_unaligned();
+                fast_sink.set_root_read_view(true, base_root + k as u16, addr);
+            }
+        }
+        if (effective_mask & m.root_write) != 0 {
+            let count = usize::from(*prog_ptr.add(p.write_count)).min(8);
+            let base_root = u16::from(*prog_ptr.add(p.write_root));
+            for k in 0..count {
+                let addr = live
+                    .add(d.compute_write + k * 8)
+                    .cast::<u64>()
+                    .read_unaligned();
+                fast_sink.set_root_write_view(true, base_root + k as u16, addr);
+            }
+        }
+        if (effective_mask & m.root_constants) != 0 {
+            let count = usize::from(*prog_ptr.add(p.constants_count)).min(64);
+            if count != 0 {
+                let root = u16::from(*prog_ptr.add(p.constants_root));
+                let live_shadow = ContextShadow::live(live);
+                TLS_FLUSH_SCRATCH.with(|cell| {
+                    let mut scratch = cell.borrow_mut();
+                    if let Some(words) =
+                        scratch.read_root_constants_inline(&live_shadow, consts_off, count)
+                    {
+                        fast_sink.set_root_constants(true, root, words);
+                    }
+                });
+            }
+        }
+        live.add(mask_off).cast::<u64>().write_unaligned(0);
+    }
+
+    account_direct_manifest_native(&record.plan, &active_tables, counters);
+    true
+}
+
+/// Native compute-wide flush sink hook (`0x0248_C2A0`).
 pub fn try_native_compute_wide(ctx: u64) -> bool {
     if ctx == 0 || !direct_sm66_native_enabled() {
         return false;
     }
-    // SAFETY: `compute_program` sits at `+0x10` in retail 1.0.2.1 `grcContext`.
-    let program = unsafe { (ctx as *const u8).add(0x10).cast::<u64>().read_unaligned() };
-    if program == 0 {
-        return false;
+    let layout = FlushLayout::retail_1_0_2_1();
+    // SAFETY: `ctx` is a live compute-wide `grcContext`.
+    let cmd_list = unsafe {
+        (ctx as *const u8)
+            .add(layout.draw.list)
+            .cast::<u64>()
+            .read_unaligned()
+    };
+    let pre_bind_addr = COMPUTE_PRE_BIND_FNS[0].load(Ordering::Acquire);
+    let pre_bind = (pre_bind_addr != 0)
+        .then(|| unsafe { std::mem::transmute::<usize, ComputePreBindFn>(pre_bind_addr) });
+    if let Some(hooks) = is_direct_larp_list(cmd_list) {
+        return try_native_compute_with(ctx, false, hooks, pre_bind, &GLOBAL_COUNTERS);
     }
-    let _ = direct_manifest::lookup_direct_manifest_record(program);
+    // Still resolve `program -> shader_hash` for Stage 0 manifest visibility.
+    let program = unsafe {
+        (ctx as *const u8)
+            .add(layout.draw.compute_program)
+            .cast::<u64>()
+            .read_unaligned()
+    };
+    if program != 0
+        && let Some(hashes) = resolve_program_shader_hashes(ctx, program, true, false)
+    {
+        let _ = direct_manifest::lookup_direct_manifest_for_hashes(hashes.as_slice());
+    }
     false
 }
 
-/// Fail-closed native compute-narrow flush sink hook.
+/// Native compute-narrow flush sink hook (`0x0248_C6B0`).
 pub fn try_native_compute_narrow(ctx: u64) -> bool {
     if ctx == 0 || !direct_sm66_native_enabled() {
         return false;
     }
-    // SAFETY: `compute_program` sits at `+0x10` in retail 1.0.2.1 `grcContext`.
-    let program = unsafe { (ctx as *const u8).add(0x10).cast::<u64>().read_unaligned() };
-    if program == 0 {
-        return false;
+    let layout = FlushLayout::retail_1_0_2_1();
+    // SAFETY: `ctx` is a live compute-narrow `grcContext`.
+    let cmd_list = unsafe {
+        (ctx as *const u8)
+            .add(layout.narrow.list)
+            .cast::<u64>()
+            .read_unaligned()
+    };
+    let pre_bind_addr = COMPUTE_PRE_BIND_FNS[1].load(Ordering::Acquire);
+    let pre_bind = (pre_bind_addr != 0)
+        .then(|| unsafe { std::mem::transmute::<usize, ComputePreBindFn>(pre_bind_addr) });
+    if let Some(hooks) = is_direct_larp_list(cmd_list) {
+        return try_native_compute_with(ctx, true, hooks, pre_bind, &GLOBAL_COUNTERS);
     }
-    let _ = direct_manifest::lookup_direct_manifest_record(program);
+    let program = unsafe {
+        (ctx as *const u8)
+            .add(layout.draw.compute_program)
+            .cast::<u64>()
+            .read_unaligned()
+    };
+    if program != 0
+        && let Some(hashes) = resolve_program_shader_hashes(ctx, program, true, true)
+    {
+        let _ = direct_manifest::lookup_direct_manifest_for_hashes(hashes.as_slice());
+    }
     false
 }
 
@@ -1561,5 +2261,351 @@ mod tests {
         assert!(used_fb);
         assert_eq!(fb_slot, 0x000E_FFF2);
         assert!(native_flush_sink_addrs().iter().all(|&a| a != 0));
+    }
+
+    #[test]
+    fn native_draw_bindings_and_compute_resolve_program_hash_and_emit_directly() {
+        use std::sync::Mutex;
+
+        // Verify pipeline vtable probe detects bogus vs real Pipeline COM objects.
+        assert_ne!(pipeline_vtable(), 0);
+        assert!(!is_larp_pipeline(0));
+        assert!(!is_larp_pipeline(0x100)); // below 0x1_0000
+        let dummy_word = 0usize;
+        assert!(!is_larp_pipeline(&dummy_word as *const usize as u64));
+
+        #[derive(Default)]
+        struct RecordedCalls {
+            psos: Vec<usize>,
+            gfx_tables: Vec<(u32, u64)>,
+            cmp_tables: Vec<(u32, u64)>,
+            gfx_srvs: Vec<(u32, u64)>,
+            gfx_uavs: Vec<(u32, u64)>,
+            gfx_consts: Vec<(u32, Vec<u32>)>,
+            cmp_srvs: Vec<(u32, u64)>,
+            cmp_uavs: Vec<(u32, u64)>,
+            cmp_consts: Vec<(u32, Vec<u32>)>,
+            pre_binds: usize,
+        }
+        static RECORDED: OnceLock<Mutex<RecordedCalls>> = OnceLock::new();
+        let rec = || RECORDED.get_or_init(|| Mutex::new(RecordedCalls::default()));
+
+        extern "system" fn mock_set_pso(_list: crate::object::This, pso: crate::object::This) {
+            RECORDED.get().unwrap().lock().unwrap().psos.push(pso as usize);
+        }
+        extern "C" fn mock_gfx_batch(
+            _list: crate::object::This,
+            entries: *const crate::list::DirectTableEntry,
+            count: usize,
+        ) {
+            let slice = unsafe { std::slice::from_raw_parts(entries, count) };
+            let mut g = RECORDED.get().unwrap().lock().unwrap();
+            for e in slice {
+                g.gfx_tables.push((e.slot, e.handle));
+            }
+        }
+        extern "C" fn mock_cmp_batch(
+            _list: crate::object::This,
+            entries: *const crate::list::DirectTableEntry,
+            count: usize,
+        ) {
+            let slice = unsafe { std::slice::from_raw_parts(entries, count) };
+            let mut g = RECORDED.get().unwrap().lock().unwrap();
+            for e in slice {
+                g.cmp_tables.push((e.slot, e.handle));
+            }
+        }
+        extern "system" fn mock_gfx_srv(_list: crate::object::This, slot: u32, addr: u64) {
+            RECORDED.get().unwrap().lock().unwrap().gfx_srvs.push((slot, addr));
+        }
+        extern "system" fn mock_gfx_uav(_list: crate::object::This, slot: u32, addr: u64) {
+            RECORDED.get().unwrap().lock().unwrap().gfx_uavs.push((slot, addr));
+        }
+        extern "system" fn mock_gfx_consts(
+            _list: crate::object::This,
+            slot: u32,
+            count: u32,
+            vals: *const u32,
+            _off: u32,
+        ) {
+            let slice = unsafe { std::slice::from_raw_parts(vals, count as usize) };
+            RECORDED
+                .get()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .gfx_consts
+                .push((slot, slice.to_vec()));
+        }
+        extern "system" fn mock_cmp_srv(_list: crate::object::This, slot: u32, addr: u64) {
+            RECORDED.get().unwrap().lock().unwrap().cmp_srvs.push((slot, addr));
+        }
+        extern "system" fn mock_cmp_uav(_list: crate::object::This, slot: u32, addr: u64) {
+            RECORDED.get().unwrap().lock().unwrap().cmp_uavs.push((slot, addr));
+        }
+        extern "system" fn mock_cmp_consts(
+            _list: crate::object::This,
+            slot: u32,
+            count: u32,
+            vals: *const u32,
+            _off: u32,
+        ) {
+            let slice = unsafe { std::slice::from_raw_parts(vals, count as usize) };
+            RECORDED
+                .get()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .cmp_consts
+                .push((slot, slice.to_vec()));
+        }
+        unsafe extern "win64" fn mock_pre_bind(_ring_ctx: *mut u8) {
+            RECORDED.get().unwrap().lock().unwrap().pre_binds += 1;
+        }
+
+        let mock_hooks = crate::list::DirectListHooks {
+            vtable_std: 0,
+            vtable_newer: 0,
+            set_pipeline: mock_set_pso as *const () as usize,
+            set_cmp_table: 0,
+            set_gfx_table: 0,
+            set_cmp_tables_batch: mock_cmp_batch as *const () as usize,
+            set_gfx_tables_batch: mock_gfx_batch as *const () as usize,
+            set_cmp_constants: mock_cmp_consts as *const () as usize,
+            set_gfx_constants: mock_gfx_consts as *const () as usize,
+            set_cmp_srv: mock_cmp_srv as *const () as usize,
+            set_gfx_srv: mock_gfx_srv as *const () as usize,
+            set_cmp_uav: mock_cmp_uav as *const () as usize,
+            set_gfx_uav: mock_gfx_uav as *const () as usize,
+            execute_indirect: 0,
+            execute_indirect_gfx_va: 0,
+            execute_indirect_gfx_buf: 0,
+        };
+
+        let l = FlushLayout::retail_1_0_2_1();
+        let mut ctx = vec![0u8; 0x48000];
+        let mut draw_prog = vec![0u8; 0x140];
+        let mut cmp_prog = vec![0u8; 0x140];
+        let mut non_empty_desc = [0u8; 16];
+        non_empty_desc[8] = 4; // count != 0
+        let fake_list = 0x0000_0100_0000_1000_u64;
+
+        let put64 = |buf: &mut [u8], off: usize, v: u64| {
+            buf[off..off + 8].copy_from_slice(&v.to_le_bytes());
+        };
+        let put32 = |buf: &mut [u8], off: usize, v: u32| {
+            buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+        };
+
+        // Setup graphics program: table 0 -> root 2 (persistent), 1 read @ root 5, 1 write @ root 6, 2 consts @ root 7.
+        draw_prog[l.objects.draw_program.roots..l.objects.draw_program.roots + 4]
+            .copy_from_slice(&[2, 0xFF, 0xFF, 0xFF]);
+        draw_prog[l.objects.draw_program.read_root] = 5;
+        draw_prog[l.objects.draw_program.read_count] = 1;
+        draw_prog[l.objects.draw_program.write_root] = 6;
+        draw_prog[l.objects.draw_program.write_count] = 1;
+        draw_prog[l.objects.draw_program.constants_root] = 7;
+        draw_prog[l.objects.draw_program.constants_count] = 2;
+
+        let draw_prog_ptr = draw_prog.as_ptr() as u64;
+        put64(&mut ctx, l.draw.draw_program, draw_prog_ptr);
+        put64(&mut ctx, l.draw.list, fake_list);
+        put64(&mut ctx, l.draw.given_tables, 0x7777_1000);
+        put64(&mut ctx, l.draw.draw_read, 0x8000_0100);
+        put64(&mut ctx, l.draw.draw_write, 0x8000_0200);
+        put32(&mut ctx, l.draw.draw_constants, 11);
+        put32(&mut ctx, l.draw.draw_constants + 4, 22);
+
+        let local_counters = GrcFlushCounters::new();
+        let dirty = l.masks.table_change | l.masks.root_read | l.masks.root_write | l.masks.root_constants;
+
+        // 1. Unresolved program fails closed WITHOUT incrementing global `direct_manifest_misses`.
+        let misses_before = GLOBAL_COUNTERS.direct_manifest_misses.load(Ordering::Relaxed);
+        assert!(!try_native_draw_bindings_with(
+            ctx.as_mut_ptr() as u64,
+            dirty,
+            mock_hooks,
+            &local_counters,
+        ));
+        assert_eq!(
+            GLOBAL_COUNTERS.direct_manifest_misses.load(Ordering::Relaxed),
+            misses_before
+        );
+
+        // 2. Register real PS manifest + `program -> shader_hash` mapping -> native bypass succeeds!
+        let ps_hash = 0x5151_5151_0000_0001_u64;
+        let _ = register_direct_manifest(
+            ps_hash,
+            larp_shader::emit::DirectBindingManifest {
+                stage: larp_shader::native::HwStage::Ps,
+                cbvs: vec![((2, 0), 128)],
+                root_srvs: vec![((2, 1), 129, 256)],
+                views: vec![((2, 2), 4, 2, 0)],
+                shared_from: Some(0),
+                bundle_raw: true,
+                unordered: vec![((2, 3), 3, 0x100b, 0)],
+                unordered_shift_base: 0,
+                sampler_runs: vec![(0, 1, 2)],
+                raw_shifts: Vec::new(),
+                dwords: 14,
+            },
+        );
+        let mut prog_hashes = ProgramShaderHashes::new();
+        prog_hashes.push(ps_hash);
+        register_program_shader_hashes(draw_prog_ptr, prog_hashes);
+
+        let hits_before = GLOBAL_COUNTERS.direct_manifest_hits.load(Ordering::Relaxed);
+        *rec().lock().unwrap() = RecordedCalls::default();
+        assert!(try_native_draw_bindings_with(
+            ctx.as_mut_ptr() as u64,
+            dirty,
+            mock_hooks,
+            &local_counters,
+        ));
+        assert!(GLOBAL_COUNTERS.direct_manifest_hits.load(Ordering::Relaxed) > hits_before);
+        assert_eq!(
+            GLOBAL_COUNTERS.direct_manifest_misses.load(Ordering::Relaxed),
+            misses_before
+        );
+        // `ctx.draw_tables[0]` updated to persistent handle and direct hooks invoked.
+        assert_eq!(
+            u64::from_le_bytes(ctx[l.draw.draw_tables..l.draw.draw_tables + 8].try_into().unwrap()),
+            0x7777_1000
+        );
+        {
+            let g = rec().lock().unwrap();
+            assert_eq!(g.gfx_tables, vec![(2, 0x7777_1000)]);
+            assert_eq!(g.gfx_srvs, vec![(5, 0x8000_0100)]);
+            assert_eq!(g.gfx_uavs, vec![(6, 0x8000_0200)]);
+            assert_eq!(g.gfx_consts, vec![(7, vec![11, 22])]);
+        }
+        let snap = local_counters.snapshot(0);
+        assert_eq!(snap.grc_flush_native_draws, 1);
+        assert_eq!(snap.direct_sm66_draws_dispatched, 1);
+        assert_eq!(snap.direct_cbvs_bound, 1);
+        assert_eq!(snap.direct_srvs_bound, 2);
+        assert_eq!(snap.direct_uavs_bound, 1);
+        assert_eq!(snap.direct_samplers_bound, 2);
+
+        // 3. Dirty non-empty transient table (`persistent == 0 && count > 0`) fails closed BEFORE mutating anything.
+        put64(&mut ctx, l.draw.given_tables, 0);
+        put64(&mut draw_prog, l.objects.draw_program.descriptions, non_empty_desc.as_ptr() as u64);
+        *rec().lock().unwrap() = RecordedCalls::default();
+        assert!(!try_native_draw_bindings_with(
+            ctx.as_mut_ptr() as u64,
+            dirty,
+            mock_hooks,
+            &local_counters,
+        ));
+        assert!(rec().lock().unwrap().gfx_tables.is_empty());
+        assert!(rec().lock().unwrap().gfx_srvs.is_empty());
+
+        // 4. Compute narrow native bypass with `pre_bind` barrier callback.
+        let cs_hash = 0x6262_6262_0000_0002_u64;
+        let _ = register_direct_manifest(
+            cs_hash,
+            larp_shader::emit::DirectBindingManifest {
+                stage: larp_shader::native::HwStage::Cs,
+                cbvs: vec![((0, 0), 128)],
+                root_srvs: Vec::new(),
+                views: vec![((0, 1), 2, 2, 0)],
+                shared_from: None,
+                bundle_raw: false,
+                unordered: Vec::new(),
+                unordered_shift_base: 0,
+                sampler_runs: Vec::new(),
+                raw_shifts: Vec::new(),
+                dwords: 10,
+            },
+        );
+        cmp_prog[l.objects.compute_program.roots..l.objects.compute_program.roots + 4]
+            .copy_from_slice(&[1, 0xFF, 0xFF, 0xFF]);
+        cmp_prog[l.objects.compute_program.constants_root] = 4;
+        cmp_prog[l.objects.compute_program.constants_count] = 2;
+        put64(&mut cmp_prog, l.objects.compute_pipeline, 0x9999_0001);
+        put64(&mut cmp_prog, l.objects.compute_program.signature, 0xCCCC_0002);
+        let cmp_prog_ptr = cmp_prog.as_ptr() as u64;
+        let mut cmp_hashes = ProgramShaderHashes::new();
+        cmp_hashes.push(cs_hash);
+        register_program_shader_hashes(cmp_prog_ptr, cmp_hashes);
+
+        put64(&mut ctx, l.draw.compute_program, cmp_prog_ptr);
+        put64(&mut ctx, l.narrow.list, fake_list);
+        put64(&mut ctx, l.narrow.given_tables, 0x8888_2000);
+        put64(&mut ctx, l.narrow.mask, l.masks.table_change | l.masks.root_constants);
+        put32(&mut ctx, l.narrow.constants, 77);
+        put32(&mut ctx, l.narrow.constants + 4, 88);
+
+        // Without `pre_bind` callback -> fails closed so barriers are never dropped.
+        assert!(!try_native_compute_with(
+            ctx.as_mut_ptr() as u64,
+            true,
+            mock_hooks,
+            None,
+            &local_counters,
+        ));
+        // With `pre_bind` callback -> bypasses natively and clears narrow mask to 0.
+        *rec().lock().unwrap() = RecordedCalls::default();
+        assert!(try_native_compute_with(
+            ctx.as_mut_ptr() as u64,
+            true,
+            mock_hooks,
+            Some(mock_pre_bind),
+            &local_counters,
+        ));
+        assert_eq!(
+            u64::from_le_bytes(ctx[l.narrow.mask..l.narrow.mask + 8].try_into().unwrap()),
+            0
+        );
+        {
+            let g = rec().lock().unwrap();
+            assert_eq!(g.pre_binds, 1);
+            assert_eq!(g.psos, vec![0x9999_0001]);
+            assert_eq!(g.cmp_tables, vec![(1, 0x8888_2000)]);
+            assert_eq!(g.cmp_consts, vec![(4, vec![77, 88])]);
+        }
+
+        // 5. Real byte-level `verify_table_fill_shadow(compute == true, ...)` check.
+        let d_srv = [0x9Au8; DESCRIPTOR_BYTES];
+        let mut view_srv = [0u8; 0x40];
+        put64(&mut view_srv, 0x18, d_srv.as_ptr() as u64);
+        let mut cmp_ctx = vec![0u8; 0x12400];
+        put64(&mut cmp_ctx, 0x0040 + 8, view_srv.as_ptr() as u64);
+        let mut tbl_layout = vec![0u8; 0x18 + 4];
+        tbl_layout[0x0B] = 1;
+        put32(&mut tbl_layout, 0x18, (0 << 16) | 1);
+        let mut engine_dst = vec![0x9Au8; DESCRIPTOR_BYTES];
+        let cmp_block = unsafe { cmp_ctx.as_mut_ptr().add(0x12300) } as u64;
+        assert!(unsafe {
+            verify_table_fill_shadow(
+                true,
+                cmp_block,
+                tbl_layout.as_ptr() as u64,
+                engine_dst.as_ptr() as u64,
+            )
+        });
+        engine_dst[7] ^= 0xFF;
+        assert!(!unsafe {
+            verify_table_fill_shadow(
+                true,
+                cmp_block,
+                tbl_layout.as_ptr() as u64,
+                engine_dst.as_ptr() as u64,
+            )
+        });
+
+        // 6. Live BorrowTracker lender hint exercises `try_borrow` (CoinTosser Invariant C).
+        let h_a = hash_descriptor_words(&[0x1234, 0x5678, 0x9ABC, 0xDEF0]);
+        let h_b = hash_descriptor_words(&[0x2234, 0x5678, 0x9ABC, 0xDEF0]);
+        assert_eq!(bindless_try_borrow_or_register_lender(700_010, h_a), None);
+        assert_eq!(
+            bindless_try_borrow_or_register_lender(700_011, h_a),
+            Some(700_010)
+        );
+        // Overwriting lender evicts borrower & starts 120-frame cooldown.
+        assert_eq!(bindless_try_borrow_or_register_lender(700_010, h_b), None);
+        assert_eq!(bindless_try_borrow_or_register_lender(700_011, h_b), None);
+        assert!(persistent_borrow_tracker().stats().borrow_hits >= 1);
+        assert!(persistent_borrow_tracker().stats().borrow_cooldown_rejects >= 1);
     }
 }
