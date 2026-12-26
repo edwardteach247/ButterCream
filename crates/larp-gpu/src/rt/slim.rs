@@ -740,19 +740,34 @@ struct Swap {
     compute_fence: Option<Arc<AtomicU64>>,
 }
 
+#[inline]
+fn can_land_with(
+    has_new: bool,
+    armed: bool,
+    compute_fence: Option<&Arc<AtomicU64>>,
+    is_done: impl FnOnce(&Arc<AtomicU64>) -> bool,
+) -> bool {
+    if !has_new {
+        return false;
+    }
+    match compute_fence {
+        Some(fence) => is_done(fence),
+        None => armed,
+    }
+}
+
 impl Swap {
     /// Returns whether this compaction copy has genuinely completed on the GPU
     /// (async-compute fence reached, or inline list armed & retired) and still
     /// owns both `old` and `new` leases.
     #[inline]
     fn can_land(&self) -> bool {
-        if self.new.is_none() {
-            return false;
-        }
-        match &self.compute_fence {
-            Some(fence) => buildq::is_fence_done(fence),
-            None => self.armed,
-        }
+        can_land_with(
+            self.new.is_some(),
+            self.armed,
+            self.compute_fence.as_ref(),
+            |f| buildq::is_fence_done(f),
+        )
     }
 }
 
@@ -793,7 +808,7 @@ impl Drop for Swap {
         // Later flights may have read the old table while the copy ran; retire the
         // replaced generation's lease behind outstanding submissions outside MAP (#4149/#4322).
         if let Some(old_lease) = old {
-            crate::host::retire(old_lease);
+            crate::host::retire_as(crate::host::Retiring::RtStructure, old_lease.len, old_lease);
         }
     }
 }
@@ -1065,28 +1080,23 @@ mod tests {
         let pending_fence = Arc::new(AtomicU64::new(0));
         let lost_fence = Arc::new(AtomicU64::new(u64::MAX));
         // Without a live D3D12 compute queue, `buildq::is_fence_done` fails closed (`false`).
-        assert!(!buildq::is_fence_done(&pending_fence));
-        assert!(!buildq::is_fence_done(&lost_fence));
-        assert!(!buildq::is_fence_done(&done_fence));
+        assert!(!can_land_with(true, true, Some(&pending_fence), |f| buildq::is_fence_done(f)));
+        assert!(!can_land_with(true, true, Some(&lost_fence), |f| buildq::is_fence_done(f)));
+        assert!(!can_land_with(true, true, Some(&done_fence), |f| buildq::is_fence_done(f)));
 
-        // Pure fence-value predicate matching `buildq::is_fence_done` when GPU completed >= 42.
-        let fence_done = |f: &AtomicU64, completed: u64| {
-            let v = f.load(Ordering::Acquire);
-            v != 0 && v != u64::MAX && completed >= v
+        // Production predicate `can_land_with` under simulated fence completion.
+        let fence_done = |completed: u64| {
+            move |f: &Arc<AtomicU64>| {
+                let v = f.load(Ordering::Acquire);
+                v != 0 && v != u64::MAX && completed >= v
+            }
         };
-        let check = |has_new: bool, armed: bool, fence: Option<&Arc<AtomicU64>>, completed: u64| {
-            has_new
-                && match fence {
-                    Some(f) => fence_done(f, completed),
-                    None => armed,
-                }
-        };
-        assert!(!check(false, true, Some(&done_fence), 42));
-        assert!(!check(true, false, None, 42));
-        assert!(check(true, true, None, 42));
-        assert!(!check(true, true, Some(&pending_fence), 42));
-        assert!(!check(true, true, Some(&lost_fence), 42));
-        assert!(!check(true, false, Some(&done_fence), 41));
-        assert!(check(true, false, Some(&done_fence), 42));
+        assert!(!can_land_with(false, true, Some(&done_fence), fence_done(42)));
+        assert!(!can_land_with(true, false, None, fence_done(42)));
+        assert!(can_land_with(true, true, None, fence_done(42)));
+        assert!(!can_land_with(true, true, Some(&pending_fence), fence_done(42)));
+        assert!(!can_land_with(true, true, Some(&lost_fence), fence_done(42)));
+        assert!(!can_land_with(true, false, Some(&done_fence), fence_done(41)));
+        assert!(can_land_with(true, false, Some(&done_fence), fence_done(42)));
     }
 }
