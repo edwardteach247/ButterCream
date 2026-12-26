@@ -3,7 +3,8 @@
 </p>
 <h1 align="center">ButterCream</h1>
 <p align="center">
-  <strong>High-FPS, low-hitch Xbox Series → Windows D3D12 compatibility fork of <code>larp</code></strong>
+  <strong>The flagship high-FPS, stutter-free Xbox Series → Windows D3D12 compatibility engine.</strong><br />
+  <em>Higher visual fidelity than any other fork · Full-res reflections beyond Xbox Series X &amp; PS5 Pro · Runs on 12-year-old laptops up to RTX 50-series.</em>
 </p>
 <p align="center">
   <a href="https://github.com/edwardteach247/ButterCream-Launcher/releases/latest"><img src="https://img.shields.io/badge/Get%20Started-ButterCream%20Launcher-F4C97A?labelColor=1B1512&style=for-the-badge" alt="Download ButterCream Launcher" /></a>
@@ -12,60 +13,123 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0--or--later-6EE7A8?labelColor=1B1512&style=for-the-badge" alt="GPL-3.0" /></a>
   <a href="https://fluxer.gg/umf5T7Qd"><img src="https://img.shields.io/badge/Community-Fluxer-F4C97A?labelColor=1B1512&style=for-the-badge" alt="Join ButterCream on Fluxer" /></a>
 </p>
+<p align="center">
+  <a href="#quick-start">Quick Start</a> &nbsp;·&nbsp;
+  <a href="#whats-added-in-buttercream">What's Added</a> &nbsp;·&nbsp;
+  <a href="#real-world-in-the-city-performance">In-the-City FPS</a> &nbsp;·&nbsp;
+  <a href="#troubleshooting--reporting-bugs">Troubleshooting</a> &nbsp;·&nbsp;
+  <a href="#building-from-source">Build from Source</a> &nbsp;·&nbsp;
+  <a href="#credits--license">Credits</a>
+</p>
 
-**ButterCream** is a performance-focused fork of [larp](https://github.com/gamingwithhomie/larp) (itself a modified version of [VIctory](https://github.com/Marvisak/VIctory)), a compatibility layer that runs an Xbox Series title natively on Windows from files you supply.
+**ButterCream** is a performance-obsessed fork of [larp](https://github.com/gamingwithhomie/larp) (itself derived from [VIctory](https://github.com/Marvisak/VIctory)), running an Xbox Series title natively on Windows D3D12 from your own game files — engineered for **silky frame pacing, maxed-out visual headroom, and rock-solid stability across 12+ years of PC hardware.**
 
-> **Heads up:** This is a **performance repo, not a visual repo** — expect occasional graphical glitches while we prioritize higher FPS, smoother frame pacing, and lower RAM/VRAM usage.
+> [!NOTE]
+> **Performance-First Philosophy:** ButterCream pushes higher visual presets and full-resolution reflections while aggressively optimizing FPS, frame pacing, and RAM/VRAM — occasional visual quirks can still happen as we chase speed, with fixes shipping continuously.
 >
-> **This repository contains no game files, code, or assets.** You need your own copy of the game. It is not affiliated with or endorsed by the game's developer or publisher.
+> **No Game Files Included:** This repository contains no game files, code, or assets. You must supply your own copy of the game. It is not affiliated with or endorsed by the game's developer or publisher.
 
 ---
 
 ## Quick Start
 
-1. Download **`ButterCreme-Launcher.zip`** from **[ButterCream Launcher Releases](https://github.com/edwardteach247/ButterCream-Launcher/releases/latest)**.
-2. Extract it anywhere and double-click **`ButterCream-Launcher.bat`**.
-3. Follow the guided Setup tab inside the launcher — it handles downloading the latest ButterCream build, pointing to your game files, fetching required runtime DLLs, checking your system & GPU settings, importing saves from other forks, and picking a graphics preset for your VRAM.
+Get up and running in minutes — zero manual config files or profile-inspector headaches:
 
-**In-Game Shortcuts:** **`F9`** = Performance Overlay &nbsp;|&nbsp; **`F10`** = Settings Menu &nbsp;|&nbsp; **`F7`** = First Person *(wait for the top shader compilation bar to reach 100% on first boot before pressing inputs).*
+1. Download **`ButterCreme-Launcher.zip`** from **[ButterCream Launcher Releases](https://github.com/edwardteach247/ButterCream-Launcher/releases/latest)** *(Backup mirror: [git.gtahub.st](https://git.gtahub.st/edwearteach247/ButterCream_Launcher/releases))*.
+2. Extract anywhere and double-click **`ButterCream-Launcher.bat`**.
+3. Follow the guided **Easy Mode** wizard — it automatically installs the latest ButterCream build, links your game files, fetches official runtime DLLs, checks your system & GPU settings, imports saves from other forks, and dials in the ideal preset for your VRAM.
 
----
+| Shortcut | Action | Shortcut | Action |
+| :---: | --- | :---: | --- |
+| <kbd>F10</kbd> | **In-Game Settings Menu** *(live tuning, zero crashes)* | <kbd>F2</kbd> | **Native PC Keybind Overlay** *(mouse/KB remapping)* |
+| <kbd>F9</kbd> | **Performance Overlay** *(Sleek Pill / Full / Off)* | <kbd>F7</kbd> | **First-Person Camera Toggle** |
+| <kbd>Alt</kbd> + <kbd>Enter</kbd> | **Borderless Fullscreen Toggle** | <kbd>F11</kbd> | **10-Second Release-Safe Performance Profiler** |
 
-## Troubleshooting & Reporting Bugs
-
-- **Hit a crash or issue?** The launcher automatically catches unexpected game exits and opens a **Crash Helper** showing the likely cause and 1-click fixes. You can also click **`Fix / Logs`** in the launcher anytime for the built-in **Fast Self-Diagnosis** wizard and live log viewer.
-- **Need to report a bug?** Click **`Report Bug (Zip Logs + GitHub Issues)`** inside the launcher's **`Fix / Logs`** (or Crash Helper) window. It automatically zips your recent logs and system info with your Windows username stripped and opens **[GitHub Issues](https://github.com/edwardteach247/ButterCream/issues)** ready to attach.
-- **Chat with us on Fluxer:** Join **[https://fluxer.gg/umf5T7Qd](https://fluxer.gg/umf5T7Qd)** with bug reports or to discuss new features.
-- **Advanced Reference Docs:** [Controls & DualSense](docs/controls-and-input.md) · [Troubleshooting Details](docs/troubleshooting-and-crashes.md) · [Environment Variables](docs/environment-variables.md) · [Benchmarking & VIper](docs/benchmarking.md)
+> [!TIP]
+> On your **first boot** (or after a driver update), wait for the top shader compilation bar — complete with live ETA — to hit **100%** before pressing inputs.
 
 ---
 
 ## What's Added in ButterCream
 
-- **Dedicated Portable Launcher:** 1-click game and launcher auto-updates, automatic runtime DLL downloads, live VRAM budget bar, preset picker (`Max FPS`, `Balanced`, `Series S`, `Series X`, `Max Settings`, or unlocked `In-Game Menu`), pre-boot F10 settings editor, automatic save backups and cross-repo save importer, 1-click system & GPU boost toggles (NVIDIA Shader Heap, High-Performance GPU, Developer Mode, HAGS, Pagefile, TDR), automatic crash diagnosis, and 1-click bug-report log zipper.
-- **Redesigned In-Game Settings Menu (`F10`) & Themes:** Modern Painted and Classic F10 menus with draggable sliders, live Ray Tracing (`full` / `reduced` / `off`), live Draw Distance / Crowd / Traffic density sliders, Global FOV, `16:10` and ultrawide resolutions, expanded FPS caps (`92` / `120` / `144` / `165` / `240`), and 5 built-in visual themes (`ButterCream`, `Red Velvet`, `Vice Night`, `Obsidian`, `Light Frosting`) switchable live with no shader recompilation.
-- **Clean Performance Overlay (`F9`):** Sleek and Full overlay modes showing FPS, frametimes, output/upscaler scale, and a shader compilation progress bar with time remaining.
-- **Upscaling, Frame Generation & HDR:** Support for DLSS, FSR, XeSS, Frame Generation, HDR10 output with tonemapping options, and clean Alt+Tab handling.
-- **Better Controls & Audio:** Native DualSense USB/Bluetooth support (with haptics and PlayStation / Xbox / Nintendo / keyboard button prompts), responsive Raw Input mouse & scroll-wheel keybinds, and fixed phone-call voice audio.
-- **Higher FPS & Smoother Gameplay:** Built for faster boot times, fewer stutters, higher framerates, and reduced RAM/VRAM usage — including automatic memory optimizations for 8–12 GB GPUs.
+### ⚡ High-End Engine & Stutter-Free Performance
+- **Pure-Rust Native D3D12 Engine:** Custom **Zero-DXC** Mid-IR → DXIL shader compiler (`0` runtime `dxcompiler.dll` fallbacks), lock-free GPU command recording, Multi-Draw ExecuteIndirect batching, 4-class DirectStorage streaming, and **2-Stage LLVM PGO** builds.
+- **Truly Stutter-Free Frame Pacing:** Content-hashed shader cache with sequential `D3DSCache` read-ahead, background lazy PSO warming, zero guest memory-watch syscalls, SLRU/2Q VRAM thrash guards, and Reflex / Anti-Lag 2 / XeLL single-authority cadence pacing (`0` ≥50 ms CPU hitches in `7.0.0`).
+- **Jaw-Dropping Hardware Range (3 GB → 32 GB VRAM):** Adaptive VRAM budgeting, auto half-res UI targets on ≤4.5 GB GPUs, and legacy no-RT/no-mesh-shader support keep ButterCream running **crash-free from a 12-year-old 3 GB GTX 970M laptop all the way to RTX 50-series flagships.**
+
+### ✨ Higher Visuals, Full Reflections & DLSS 5
+- **Higher Settings Than Any Other Repo:** Unlock **Series X**, **4K**, and curated **PS5 Pro** profiles alongside **Ultra RT 2.0** (`GI High+`, `1.5×` crisp trace distance), **16× Anisotropic Filtering**, **RenoDX + HDR10 PQ** tonemapping, and live up-to-**150%** Draw Distance, Crowd, and Traffic density sliders.
+- **Full-Res Reflections — Higher Detail Than Xbox Series X & PS5 Pro:** Native full-resolution RT reflections (`reflection_resolution=full`, Ultra RT 2.0 Q3 curing the 8×8 dot grid) and full-size car-paint reflections surpass both stock Xbox Series X and PS5 Pro.
+- **Official DLSS 5 Neural Rendering (RTX 50 Series & Ada) + Every Modern Upscaler:** Opt-in, Authenticode-verified NVIDIA **DLSS 5 Neural Rendering** with 6 live Style/Tone/Structure knobs and up to 3× stacking — plus **DLSS 4 Transformer SR & Ray Reconstruction**, **Multi Frame Generation (2×–4×/6× on RTX 50)**, **FSR 3.1 / FSR 4**, **Intel XeSS / XeFG**, and GPU-agnostic **MVFG** with automatic VRAM-smart caps.
+- **Day-One Visual & Audio Polish:** Universal rain fix, sun-lit strand hair shadows, road normal-map & foliage pop-in fixes, linear-light yellow-cast slider, live zero-recompile post-FX toggles (vignette, grain, lens flare, chromatic aberration), Opus phone-call voice audio, click-free 8-block audio ring, and SteelSeries Sonar / Voicemeeter stereo fallback.
+
+### 🎛️ Crash-Free In-Game Tuning, Widescreen & Immersion
+- **Tune Anything in `F10` With Zero Crashes or Broken State:** Redesigned painted settings menu applies visual sliders in real time, stages heavy D3D12 changes into one clean transition on close, hides irrelevant GPU-vendor knobs automatically, auto-recovers via Safe Mode if anything goes wrong, and syncs two-way with the Launcher's unlocked *In-Game Menu* mode.
+- **True Widescreen, `16:10` & Super-Ultrawide (`32:9`):** 21+ resolutions up to **`7680×1440`** with fixed side frustum culling, `16:10` Hor+ scaling, automatic cutscene letterbox removal, HUD safezone anchoring, and **4 independent live FOV sliders** (on-foot/vehicle × 1st/3rd person).
+- **Native PC Controls + Complete PS5 DualSense & Edge Stack:** Built-in GTA V-style mouse steering, weapon hotkeys `1–8`, native minigame mouse/KB support, `F2` live key-rebind overlay, up-to-8000 Hz Raw Input mouse, and scroll-wheel scope zoom — **plus** USB & Bluetooth **3000 Hz PCM DualSense haptics**, adaptive triggers with vehicle R2 notch & speed limiter, and **phone calls & police radio straight through your DualSense speaker!**
+- **5 Live Themes & Zero-Overhead `F9` Telemetry:** Switch live between `ButterCream`, `Red Velvet`, `Vice Night`, `Obsidian`, and `Light Frosting` with zero shader recompiles, paired with a sleek painted `F9` pill, 120-frame graph, VRAM breakdown, and live compile ETA.
+
+### 🧁 All-in-One Portable ButterCream Launcher
+- **Effortless Easy Mode + 8-Tab Power Workbench:** Guided setup wizard for brand-new players, or flip into Advanced Mode for custom auto-forking presets, shareable `BC2` preset codes, pre-boot `F10` editing, HDR screenshot conversion, and up to 24 user profiles.
+- **Live VRAM Budget Bar & 1-Click System Optimizer:** Real-time VRAM pool breakdown with 1-click **Trim-to-Fit**, plus 1-click GPU/OS boosts (NVIDIA Shader Heap, High-Performance GPU, HAGS, Pagefile, TDR) backed by full **Snapshot & Restore**.
+- **Seamless Updates, Saves, Mods & Crash Recovery:** Zero-rate-limit GitHub + Forgejo auto-updater, automatic cross-repo save importer & backups, portable **VIper / VISE Mod Manager** (never modifies your game directory), and an automatic **Crash Helper** with privacy-scrubbed 1-click bug-report zipping.
+
+---
+
+## Real-World "In the City" Performance
+
+> [!TIP]
+> **Yes — even a 12-year-old laptop plays it.** On an October 2014 **GTX 970M (3 GB VRAM)** with no Ray Tracing and no Mesh Shaders, ButterCream runs Vice City **crash-free** with full world geometry at **`21 raw FPS`** in the city (peaking at **`23 raw FPS`** on tuned low-spec `540p`, or **`12 raw FPS`** at default `720p` Low-VRAM)!
+
+### Verified Tested GPUs *(Real In-Game City Benchmarks — Raw FPS, Frame Gen OFF unless noted)*
+
+| GPU | Class & VRAM | Settings Tested | Raw FPS *(In the City)* | Frame Gen / Highlights |
+| --- | --- | --- | :---: | --- |
+| **NVIDIA RTX 3080 Ti** | Desktop · 12 GB | `1440p` Series X · DLSS Bal · Full RT ON | **`53 raw FPS`** *(peaks `57` · `71 raw` Max FPS)* | `FSR-FG / MVFG 2×` · `0` ≥50 ms CPU hitches |
+| **NVIDIA RTX 5060 Ti** | Desktop · 8 GB | `1440p` Series X · DLSS Bal · Full RT ON | **`51 raw FPS`** *(peaks `56`)* | **DLSS 5** + **MFG `2×–4×/6×`** |
+| **AMD RX 6700 XT** | Desktop · 12 GB | `1440p` Series X · FSR 3.1 Bal · RT OFF | **`46 raw FPS`** *(peaks `48`)* | `FSR-FG / MVFG 2×` |
+| **NVIDIA RTX 5060 Laptop** | Laptop · 8 GB | `1080p` Series X · DLSS Qual · Full RT ON | **`43 raw FPS`** *(peaks `49` · `37 raw` at `1440p`)* | **`60 FPS` verified w/ 2× FG** *(`44–51` at `1440p`)* |
+| **NVIDIA GTX 1080** *(2016)* | 10-yr Desktop · 8 GB | `1080p` Series X · FSR 3.1 Qual · No RT | **`34 raw FPS`** *(peaks `36` · `38 raw` tuned)* | `MVFG 2×` · Legacy No-Mesh / No-RT |
+| **NVIDIA GTX 970M** *(2014)* | **12-yr Laptop · 3 GB** | `540p` Tuned Low-Spec · FSR 3.1 · No RT | **`21 raw FPS`** *(peaks **`23`** · `12 raw` at `720p`)* | **Crash-free on 3 GB VRAM** *(12-yr laptop!)* |
+
+### Estimated "In the City" Performance *(Popular GPUs)*
+
+| GPU *(Estimated)* | Class & VRAM | Target Settings | Est. Raw FPS *(In the City, FG OFF)* | Est. With Frame Gen |
+| --- | --- | --- | :---: | :---: |
+| **NVIDIA RTX 5080 / RTX 4090** | Enthusiast · 16–24 GB | `1440p–4K` Series X · DLSS Qual · Ultra RT 2.0 | **`~65–80+ raw FPS`** | **`~120–144+ FPS`** *(2×–4× DLSS FG / MFG)* |
+| **NVIDIA RTX 4070 Super** | Upper-Mid · 12 GB | `1440p` Series X · DLSS Bal · Full RT ON | **`~55–62 raw FPS`** | **`~100–115+ FPS`** *(2× DLSS FG)* |
+| **NVIDIA RTX 4060** | Mainstream · 8 GB | `1080p` Series X · DLSS Bal · Full RT ON | **`~42–48 raw FPS`** | **`~75–88 FPS`** *(2× DLSS FG)* |
+| **NVIDIA RTX 3060 (12 GB)** | Mainstream · 12 GB | `1080p` Series X · DLSS Bal · RT ON *(or Ser S)* | **`~40–47 raw FPS`** *(`~52–60 raw` Ser S)* | **`~75–90+ FPS`** *(2× FSR-FG / MVFG)* |
+
+<sub>*Methodology: Verified **raw FPS** figures are real gameplay-only (`draws ≥ 100`, Frame Gen **OFF**) upper-typical city rates (midpoint between city average and peak) across Vice City highway corridors, Brickell skyline, and North Beach panoramas. Estimates scale on the same raw city basis from verified ButterCream `7.0.0` baselines; actual FPS varies by CPU, resolution, RT mode, and Frame Generation.*</sub>
+
+---
+
+## Troubleshooting & Reporting Bugs
+
+- **Hit a crash or issue?** The launcher automatically catches unexpected exits and opens the **Crash Helper** with likely causes and 1-click fixes — or open **`Fix / Logs`** anytime for the built-in **Fast Self-Diagnosis** wizard and live log viewer.
+- **Need to report a bug?** Click **`Report Bug (Zip Logs + GitHub Issues)`** in **`Fix / Logs`** (or Crash Helper). It automatically zips recent logs and hardware info with your Windows username stripped and opens **[GitHub Issues](https://github.com/edwardteach247/ButterCream/issues)** ready to attach.
+- **Chat with us on Fluxer:** Join **[https://fluxer.gg/umf5T7Qd](https://fluxer.gg/umf5T7Qd)** for support, benchmarks, or feature discussion.
+- **Advanced Reference Docs:** [Controls & DualSense](docs/controls-and-input.md) · [Troubleshooting Details](docs/troubleshooting-and-crashes.md) · [Environment Variables](docs/environment-variables.md) · [Benchmarking & VIper](docs/benchmarking.md)
 
 ---
 
 ## Building from Source
 
-Requirements: Windows 10/11 x64, Rust (`1.98+` or latest `stable`), Visual Studio 2022 C++ Build Tools, and Windows 10/11 SDK (`dxc.exe`).
+Requirements: Windows 10/11 x64, Rust (`stable`), Visual Studio 2022 C++ Build Tools, and Windows 10/11 SDK.
 
 ```powershell
 $env:RUSTUP_TOOLCHAIN = 'stable'
 cargo build --release -p larp
-# Then copy target\release\larp.exe into your Larp\bin\ folder!
+# Copy target\release\larp.exe into your Larp\bin\ folder
 ```
 
 ---
 
-## Community & Feedback
+## Community & Mirrors
 
-Join us on **[Fluxer](https://fluxer.gg/umf5T7Qd)** with bug reports or to discuss new features!
+- **Community Chat:** Join us on **[Fluxer](https://fluxer.gg/umf5T7Qd)** for support, release announcements, and feature feedback.
+- **Releases & Backup Mirrors:** [GitHub Releases](https://github.com/edwardteach247/ButterCream/releases/latest) · [Forgejo Mirror (`git.gtahub.st`)](https://git.gtahub.st/edwearteach247/ButterCream/releases) · [Launcher Releases](https://github.com/edwardteach247/ButterCream-Launcher/releases/latest)
 
 ---
 
