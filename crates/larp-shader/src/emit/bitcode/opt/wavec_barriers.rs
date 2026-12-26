@@ -186,6 +186,8 @@ impl Module {
         if !ctx.is_compute || ctx.host_wave != 32 || self.lane_pairs || self.blocks.is_empty() {
             return false;
         }
+        #[cfg(test)]
+        ns3_51_forensic::maybe_dump(self, "before_wavec");
         let bars_before = self.wc_count_barriers();
         let lds_before = self.wc_lds_dwords();
         let mut changed = false;
@@ -208,6 +210,8 @@ impl Module {
                 record_wavec_lds_trimmed(lds_before - lds_after);
             }
         }
+        #[cfg(test)]
+        ns3_51_forensic::maybe_dump(self, "after_wavec");
         changed
     }
 
@@ -2574,6 +2578,7 @@ impl Module {
             self.eliminate_redundant_tgsm_barriers(ctx);
         }
         changed |= self.fuse_same_block_independent_exchanges(ctx);
+        changed |= self.fuse_consecutive_lds_barriers(ctx);
         changed
     }
 
@@ -3620,20 +3625,8 @@ impl Module {
                         idx = j;
                         continue;
                     };
-                    let waves = group_size / 64;
-                    let extra_dwords = 2 * waves * (group.len() as u32);
-                    let alloc_base = lds_dwords;
-                    let new_total = alloc_base + extra_dwords;
-                    let V::Global(gidx) = lds_global else { break };
-                    if !self.wc_resize_lds_global(gidx, new_total) {
-                        idx = j;
-                        continue;
-                    }
-                    lds_dwords = new_total;
-
                     let first_bar_pos = self.blocks[b].body.iter().position(|&id| id == group[0].bar_inst).unwrap();
                     let last_bar_pos = self.blocks[b].body.iter().position(|&id| id == group.last().unwrap().bar_inst).unwrap();
-
                     let mut to_hoist_set: HashSet<u32> = HashSet::default();
                     let mut st_vals: Vec<V> = Vec::with_capacity(group.len());
                     for (k, ex) in group.iter().enumerate() {
@@ -3646,7 +3639,7 @@ impl Module {
                             self.wc_collect_block_deps(sv, b, first_bar_pos, &mut to_hoist_set);
                         }
                     }
-                    // Verify none of `to_hoist_set` has memory/barrier side effects!
+                    // Verify none of `to_hoist_set` has memory/barrier side effects BEFORE resizing LDS!
                     let hoist_safe = to_hoist_set.iter().all(|&hid| {
                         let eff = self.wc_mem_effect(hid, &effects);
                         !(eff.lds_read || eff.lds_write || eff.lds_atomic || eff.uav_write || eff.uav_atomic || eff.rov || self.barrier_mode(hid).is_some())
@@ -3655,6 +3648,16 @@ impl Module {
                         idx = j;
                         continue;
                     }
+                    let waves = group_size / 64;
+                    let extra_dwords = 2 * waves * (group.len() as u32);
+                    let alloc_base = lds_dwords;
+                    let new_total = alloc_base + extra_dwords;
+                    let V::Global(gidx) = lds_global else { break };
+                    if !self.wc_resize_lds_global(gidx, new_total) {
+                        idx = j;
+                        continue;
+                    }
+                    lds_dwords = new_total;
                     let mut to_hoist: Vec<u32> = self.blocks[b].body[first_bar_pos + 1..last_bar_pos]
                         .iter()
                         .copied()
@@ -3744,6 +3747,477 @@ impl Module {
             }
         }
         changed
+    }
+
+    /// Pass 6C (generalized, zero-extra-LDS): fuses consecutive same-block TGSM
+    /// `barrier(9)` exchange phases (including 2-store `exchange_halves2`, 1-load
+    /// `only_lo` `waveReadLaneFirst`, `waveActiveBit.i32`, and multi-wave `WaveAnyTrue`
+    /// reductions) when their LDS slot intervals are provably pairwise disjoint on a
+    /// shared base expression, no memory write/atomic/barrier sits between them, the
+    /// hoisted store dependencies are pure/wave-intrinsic and independent of earlier
+    /// segments' LDS loads, no unfused later store before the next barrier overlaps
+    /// the fused slots, and `b` has no barrier-free cycle back to itself.
+    fn fuse_consecutive_lds_barriers(&mut self, ctx: &OptContext) -> bool {
+        let LdsState::Valid { global: lds_global, dwords: lds_dwords } = self.resolve_lds_state() else {
+            return false;
+        };
+        let group_size = ctx.threads.map_or(0, |t| t[0] * t[1] * t[2]);
+        if group_size < 64 || !group_size.is_multiple_of(64) || lds_dwords == 0 {
+            return false;
+        }
+        let effects = self.effects();
+        let mut changed = false;
+
+        for b in 0..self.blocks.len() {
+            loop {
+                let bar_positions: Vec<usize> = self.blocks[b]
+                    .body
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(pos, &id)| {
+                        (self.barrier_mode(id) == Some(BARRIER_SYNC | BARRIER_TGSM)).then_some(pos)
+                    })
+                    .collect();
+                if bar_positions.len() < 2 {
+                    break;
+                }
+                if self.wc_has_barrier_free_cycle_through(b) {
+                    break;
+                }
+                let body = &self.blocks[b].body;
+                let pos_map: HashMap<u32, usize> = body
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &id)| (id, i))
+                    .collect();
+
+                struct Seg {
+                    bar_pos: usize,
+                    bar_id: u32,
+                    stores: Vec<u32>,
+                    loads: Vec<u32>,
+                    base: Option<V>,
+                    lo: u32,
+                    hi: u32,
+                }
+
+                let mut segs: Vec<Seg> = Vec::with_capacity(bar_positions.len());
+                for (si, &bp) in bar_positions.iter().enumerate() {
+                    let prev_end = if si == 0 { 0 } else { bar_positions[si - 1] + 1 };
+                    let next_start = if si + 1 < bar_positions.len() {
+                        bar_positions[si + 1]
+                    } else {
+                        body.len()
+                    };
+                    // Stores in `(prev_end..bp)` must follow any LDS loads from the previous segment.
+                    let mut stores = Vec::new();
+                    let mut last_prev_load = prev_end;
+                    let mut first_store = usize::MAX;
+                    let mut bad = false;
+                    for p in prev_end..bp {
+                        let id = body[p];
+                        let eff = self.wc_mem_effect(id, &effects);
+                        if eff.uav_write || eff.uav_atomic || eff.rov || eff.lds_atomic {
+                            bad = true;
+                            break;
+                        }
+                        if eff.lds_read {
+                            if si == 0 || first_store != usize::MAX {
+                                bad = true;
+                                break;
+                            }
+                            last_prev_load = p + 1;
+                        } else if eff.lds_write {
+                            let Op::Store(ptr, _) = self.insts[id as usize].op else {
+                                bad = true;
+                                break;
+                            };
+                            if self.wc_lds_gep(ptr, lds_global).is_none() {
+                                bad = true;
+                                break;
+                            }
+                            if first_store == usize::MAX {
+                                first_store = p;
+                            }
+                            stores.push(id);
+                        } else if self.barrier_mode(id).is_some() {
+                            bad = true;
+                            break;
+                        }
+                    }
+                    if bad || stores.is_empty() || first_store < last_prev_load {
+                        segs.push(Seg {
+                            bar_pos: bp,
+                            bar_id: body[bp],
+                            stores: Vec::new(),
+                            loads: Vec::new(),
+                            base: None,
+                            lo: 0,
+                            hi: 0,
+                        });
+                        continue;
+                    }
+                    let mut loads = Vec::new();
+                    for p in (bp + 1)..next_start {
+                        let id = body[p];
+                        let eff = self.wc_mem_effect(id, &effects);
+                        if eff.lds_write {
+                            break;
+                        }
+                        if eff.lds_read {
+                            let Op::Load(ptr) = self.insts[id as usize].op else {
+                                loads.clear();
+                                break;
+                            };
+                            if self.wc_lds_gep(ptr, lds_global).is_none() {
+                                loads.clear();
+                                break;
+                            }
+                            loads.push(id);
+                        }
+                    }
+                    // Determine shared base & closed offset range covering all stores and loads.
+                    let mut access_idxs = Vec::with_capacity(stores.len() + loads.len());
+                    for &sid in &stores {
+                        let Op::Store(ptr, _) = self.insts[sid as usize].op else { unreachable!() };
+                        if let Some(ix) = self.wc_lds_gep(ptr, lds_global) {
+                            access_idxs.push(ix);
+                        }
+                    }
+                    for &lid in &loads {
+                        let Op::Load(ptr) = self.insts[lid as usize].op else { unreachable!() };
+                        if let Some(ix) = self.wc_lds_gep(ptr, lds_global) {
+                            access_idxs.push(ix);
+                        }
+                    }
+                    let span = self.wc_lds_common_span(&access_idxs, group_size, lds_dwords);
+                    if let Some((base, lo, hi)) = span {
+                        segs.push(Seg {
+                            bar_pos: bp,
+                            bar_id: body[bp],
+                            stores,
+                            loads,
+                            base,
+                            lo,
+                            hi,
+                        });
+                    } else {
+                        segs.push(Seg {
+                            bar_pos: bp,
+                            bar_id: body[bp],
+                            stores: Vec::new(),
+                            loads: Vec::new(),
+                            base: None,
+                            lo: 0,
+                            hi: 0,
+                        });
+                    }
+                }
+
+                let mut fused_any = false;
+                let mut i = 0;
+                while i + 1 < segs.len() {
+                    if segs[i].stores.is_empty() {
+                        i += 1;
+                        continue;
+                    }
+                    let base = segs[i].base;
+                    // Common SSA base must dominate `segs[i].bar_pos`.
+                    if let Some(V::Inst(bi)) = base
+                        && pos_map.get(&bi).is_some_and(|&p| p >= segs[i].bar_pos)
+                    {
+                        i += 1;
+                        continue;
+                    }
+                    let mut ranges = vec![(segs[i].lo, segs[i].hi)];
+                    let mut load_ids: HashSet<u32> = segs[i].loads.iter().copied().collect();
+                    let mut end = i + 1;
+                    let mut hoist_all: HashSet<u32> = HashSet::default();
+
+                    while end < segs.len() {
+                        if segs[end].stores.is_empty() || segs[end].base != base {
+                            break;
+                        }
+                        // Check no non-segment memory op or barrier sits between `segs[end-1].bar_pos` and `segs[end].bar_pos`.
+                        let prev_bp = segs[end - 1].bar_pos;
+                        let next_bp = segs[end].bar_pos;
+                        let seg_prev_loads: HashSet<u32> = segs[end - 1].loads.iter().copied().collect();
+                        let seg_next_stores: HashSet<u32> = segs[end].stores.iter().copied().collect();
+                        let clean_mid = body[prev_bp + 1..next_bp].iter().all(|&mid| {
+                            if seg_prev_loads.contains(&mid) || seg_next_stores.contains(&mid) {
+                                return true;
+                            }
+                            if self.barrier_mode(mid).is_some() {
+                                return false;
+                            }
+                            let eff = self.wc_mem_effect(mid, &effects);
+                            !(eff.lds_read || eff.lds_write || eff.lds_atomic || eff.uav_write || eff.uav_atomic || eff.rov)
+                        });
+                        if !clean_mid {
+                            break;
+                        }
+                        // Require pairwise disjoint offset range against every segment already in group.
+                        let (nlo, nhi) = (segs[end].lo, segs[end].hi);
+                        if ranges.iter().any(|&(lo, hi)| nlo <= hi && lo <= nhi) {
+                            break;
+                        }
+                        // Collect backward in-block deps of every store in `segs[end]` back to `segs[i].bar_pos`.
+                        let mut cand_deps: HashSet<u32> = HashSet::default();
+                        for &sid in &segs[end].stores {
+                            cand_deps.insert(sid);
+                            let Op::Store(ptr, val) = self.insts[sid as usize].op else {
+                                unreachable!()
+                            };
+                            self.wc_collect_block_deps(ptr, b, segs[i].bar_pos, &mut cand_deps);
+                            self.wc_collect_block_deps(val, b, segs[i].bar_pos, &mut cand_deps);
+                        }
+                        // Reject if any dep depends on an earlier fused load or is unsafe to hoist.
+                        let deps_ok = cand_deps.iter().all(|&hid| {
+                            if load_ids.contains(&hid) {
+                                return false;
+                            }
+                            if seg_next_stores.contains(&hid) {
+                                return true;
+                            }
+                            self.wc_is_hoistable_pure_or_wave(hid, &effects)
+                        });
+                        if !deps_ok {
+                            break;
+                        }
+                        ranges.push((nlo, nhi));
+                        load_ids.extend(segs[end].loads.iter().copied());
+                        hoist_all.extend(cand_deps);
+                        end += 1;
+                    }
+
+                    if end - i >= 2 {
+                        // Safety check: if there is an unfused barrier region right after `segs[end - 1]`,
+                        // make sure none of its stores overlap our fused ranges (since `segs[end - 1].bar_id`
+                        // is removed).
+                        let tail_start = segs[end - 1].bar_pos + 1;
+                        let tail_end = if end < segs.len() {
+                            segs[end].bar_pos
+                        } else {
+                            body.len()
+                        };
+                        let tail_safe = body[tail_start..tail_end].iter().all(|&tid| {
+                            if load_ids.contains(&tid) {
+                                return true;
+                            }
+                            let Op::Store(ptr, _) = self.insts[tid as usize].op else {
+                                return true;
+                            };
+                            if !self.wc_is_lds_ptr(ptr) {
+                                return true;
+                            }
+                            let Some(ix) = self.wc_lds_gep(ptr, lds_global) else {
+                                return false;
+                            };
+                            let Some((tb, tlo, thi)) = self.wc_lds_common_span(&[ix], group_size, lds_dwords) else {
+                                return false;
+                            };
+                            if tb != base {
+                                return false;
+                            }
+                            ranges.iter().all(|&(lo, hi)| tlo > hi || lo > thi)
+                        });
+                        if !tail_safe {
+                            i = end;
+                            continue;
+                        }
+
+                        let first_bp = segs[i].bar_pos;
+                        let last_bp = segs[end - 1].bar_pos;
+                        let bar0_id = segs[i].bar_id;
+                        let remove_bars: HashSet<u32> = segs[i + 1..end].iter().map(|s| s.bar_id).collect();
+                        let hoisted_ordered: Vec<u32> = self.blocks[b].body[first_bp + 1..last_bp]
+                            .iter()
+                            .copied()
+                            .filter(|id| hoist_all.contains(id))
+                            .collect();
+                        self.remove_body_insts(b, |id| hoist_all.contains(&id) || remove_bars.contains(&id));
+                        let new_b0 = self.blocks[b]
+                            .body
+                            .iter()
+                            .position(|&id| id == bar0_id)
+                            .expect("bar0 kept");
+                        let after = self.blocks[b].body.split_off(new_b0);
+                        self.blocks[b].body.extend(hoisted_ordered);
+                        self.blocks[b].body.extend(after);
+                        changed = true;
+                        fused_any = true;
+                        break;
+                    }
+                    i = end;
+                }
+                if !fused_any {
+                    break;
+                }
+            }
+        }
+        changed
+    }
+
+    fn wc_is_hoistable_pure_or_wave(&self, id: u32, effects: &[Effect]) -> bool {
+        if self.barrier_mode(id).is_some() {
+            return false;
+        }
+        let eff = self.wc_mem_effect(id, effects);
+        if eff.lds_read || eff.lds_write || eff.lds_atomic || eff.uav_write || eff.uav_atomic || eff.rov {
+            return false;
+        }
+        match &self.insts[id as usize].op {
+            Op::Load(_) | Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => false,
+            Op::Call(f, _) => {
+                let n = self.wc_dx_name(*f);
+                matches!(
+                    n,
+                    "waveAnyTrue"
+                        | "waveAllTrue"
+                        | "waveActiveBallot"
+                        | "waveReadLaneAt"
+                        | "waveReadLaneFirst.i32"
+                        | "waveReadLaneFirst.f32"
+                        | "waveGetLaneIndex"
+                        | "waveActiveBit.i32"
+                        | "flattenedThreadIdInGroup.i32"
+                        | "groupId.i32"
+                        | "threadIdInGroup.i32"
+                        | "cbufferLoadLegacy.i32"
+                        | "cbufferLoadLegacy.f32"
+                ) || n.starts_with("waveActiveOp.")
+                    || n.starts_with("waveReadLaneFirst.")
+                    || n.starts_with("waveReadLaneAt.")
+                    || n.starts_with("unaryBits.")
+                    || n.starts_with("binary.")
+                    || n.starts_with("unary.")
+                    || n.starts_with("tertiary.")
+                    || n.starts_with("isSpecialFloat.")
+            }
+            _ => self.class(effects, id) == Effect::Pure,
+        }
+    }
+
+    fn wc_has_barrier_free_cycle_through(&self, target: usize) -> bool {
+        let mut work = Vec::new();
+        let mut seen = HashSet::default();
+        let push_succs = |m: &Self, blk: usize, out: &mut Vec<usize>| match m.blocks[blk].term {
+            Some(Term::Br(t)) => out.push(t),
+            Some(Term::CondBr(_, t, f)) => {
+                out.push(t);
+                out.push(f);
+            }
+            Some(Term::Ret) | None => {}
+        };
+        push_succs(self, target, &mut work);
+        while let Some(u) = work.pop() {
+            if u == target {
+                return true;
+            }
+            if u >= self.blocks.len() || !seen.insert(u) {
+                continue;
+            }
+            if self.blocks[u]
+                .body
+                .iter()
+                .any(|&id| self.barrier_mode(id) == Some(BARRIER_SYNC | BARRIER_TGSM))
+            {
+                continue;
+            }
+            push_succs(self, u, &mut work);
+        }
+        false
+    }
+
+    fn wc_lds_common_span(&self, idxs: &[V], group_size: u32, lds_dwords: u32) -> Option<(Option<V>, u32, u32)> {
+        if idxs.is_empty() {
+            return None;
+        }
+        // First try pure absolute constant/bounded intervals (no shared symbolic base).
+        let mut abs_lo = u32::MAX;
+        let mut abs_hi = 0u32;
+        let mut all_abs = true;
+        for &ix in idxs {
+            if let Some((lo, hi)) = self.wc_u32_interval(ix, group_size, 10)
+                && hi < lds_dwords
+            {
+                abs_lo = abs_lo.min(lo);
+                abs_hi = abs_hi.max(hi);
+            } else {
+                all_abs = false;
+                break;
+            }
+        }
+        if all_abs {
+            return Some((None, abs_lo, abs_hi));
+        }
+        // Otherwise extract candidate symbolic bases from the first index and check all match.
+        let mut cands = Vec::new();
+        self.wc_collect_add_bases(idxs[0], 4, &mut cands);
+        for base in cands {
+            let Some((_, base_hi)) = self.wc_u32_interval(base, group_size, 10).or(Some((0, 0))) else {
+                continue;
+            };
+            let has_bounded_base = self.wc_u32_interval(base, group_size, 10).is_some();
+            let mut r_lo = u32::MAX;
+            let mut r_hi = 0u32;
+            let mut ok = true;
+            for &ix in idxs {
+                let Some((lo, hi)) = self.wc_offset_from_base(ix, base, group_size, 6) else {
+                    ok = false;
+                    break;
+                };
+                if hi >= lds_dwords || (has_bounded_base && base_hi.checked_add(hi).is_none_or(|m| m >= lds_dwords)) {
+                    ok = false;
+                    break;
+                }
+                r_lo = r_lo.min(lo);
+                r_hi = r_hi.max(hi);
+            }
+            if ok && has_bounded_base {
+                return Some((Some(base), r_lo, r_hi));
+            }
+        }
+        None
+    }
+
+    fn wc_collect_add_bases(&self, v: V, depth: u8, out: &mut Vec<V>) {
+        if depth == 0 {
+            return;
+        }
+        let V::Inst(i) = v else { return };
+        if let Op::Bin(Bin::Add, a, b) = self.insts[i as usize].op {
+            for side in [a, b] {
+                if !out.contains(&side) && self.int_k(side).is_none() {
+                    out.push(side);
+                }
+                self.wc_collect_add_bases(side, depth - 1, out);
+            }
+        }
+    }
+
+    fn wc_offset_from_base(&self, v: V, base: V, group_size: u32, depth: u8) -> Option<(u32, u32)> {
+        if v == base {
+            return Some((0, 0));
+        }
+        if depth == 0 {
+            return None;
+        }
+        let V::Inst(i) = v else { return None };
+        let Op::Bin(Bin::Add, a, b) = self.insts[i as usize].op else {
+            return None;
+        };
+        if let Some((a0, a1)) = self.wc_offset_from_base(a, base, group_size, depth - 1)
+            && let Some((b0, b1)) = self.wc_u32_interval(b, group_size, 8)
+        {
+            return Some((a0.checked_add(b0)?, a1.checked_add(b1)?));
+        }
+        if let Some((b0, b1)) = self.wc_offset_from_base(b, base, group_size, depth - 1)
+            && let Some((a0, a1)) = self.wc_u32_interval(a, group_size, 8)
+        {
+            return Some((a0.checked_add(b0)?, a1.checked_add(b1)?));
+        }
+        None
     }
 
     fn wc_depends_on_in_block(
@@ -6242,5 +6716,389 @@ mod tests {
         crate::emit::with_wavec_barriers(true, || {
             assert!(crate::emit::wavec_barriers_enabled());
         });
+    }
+
+    #[test]
+    fn fuse_consecutive_lds_barriers_fuses_disjoint_and_rejects_hazards() {
+        // 1) Positive: 2-store exchange_halves2 + 1-store on disjoint offsets off `base`.
+        let (mut m, b) = base_module();
+        let i32t = m.int(32);
+        let lds = add_lds(&mut m, 64);
+        let k0 = m.i32(0);
+        let k1 = m.i32(1);
+        let k5 = m.i32(5);
+        let k6 = m.i32(6);
+        let k32 = m.i32(32);
+        let k24 = m.i32(24);
+        let k25 = m.i32(25);
+        let k26 = m.i32(26);
+        let k27 = m.i32(27);
+        let k28 = m.i32(28);
+        let k29 = m.i32(29);
+        let k118 = m.i32(118);
+        let tid = mk_tid(&mut m, b);
+        let wave = m.bin(b, Bin::LShr, tid, k6);
+        let base = m.bin(b, Bin::Mul, wave, k32);
+        let half = m.bin(b, Bin::LShr, tid, k5);
+        // Seg 0: 2 stores at base+24+half, base+26+half; 4 loads at base+24..27.
+        let s0a = m.bin(b, Bin::Add, base, k24);
+        let s0ai = m.bin(b, Bin::Add, s0a, half);
+        let p0a = m.element(b, lds, s0ai);
+        m.store(b, p0a, tid);
+        let s0b = m.bin(b, Bin::Add, base, k26);
+        let s0bi = m.bin(b, Bin::Add, s0b, half);
+        let p0b = m.element(b, lds, s0bi);
+        m.store(b, p0b, k1);
+        let _bar0 = mk_bar(&mut m, b, 9);
+        let b25 = m.bin(b, Bin::Add, base, k25);
+        let b27 = m.bin(b, Bin::Add, base, k27);
+        let p_r0a = m.element(b, lds, s0a);
+        let p_r0b = m.element(b, lds, b25);
+        let p_r0c = m.element(b, lds, s0b);
+        let p_r0d = m.element(b, lds, b27);
+        let r0a = m.load(b, p_r0a);
+        let r0b = m.load(b, p_r0b);
+        let r0c = m.load(b, p_r0c);
+        let r0d = m.load(b, p_r0d);
+        // Seg 1: 1 independent store at base+28+half; 2 loads at base+28..29.
+        let f_wfl = m.wc_dx_func("waveReadLaneFirst.i32", Attr::NoUnwind, i32t, &[i32t]);
+        let indep = m.call(b, V::Func(f_wfl), vec![k118, tid]);
+        let s1 = m.bin(b, Bin::Add, base, k28);
+        let s1i = m.bin(b, Bin::Add, s1, half);
+        let p_s1 = m.element(b, lds, s1i);
+        m.store(b, p_s1, indep);
+        let _bar1 = mk_bar(&mut m, b, 9);
+        let b29 = m.bin(b, Bin::Add, base, k29);
+        let p_r1a = m.element(b, lds, s1);
+        let p_r1b = m.element(b, lds, b29);
+        let r1a = m.load(b, p_r1a);
+        let r1b = m.load(b, p_r1b);
+        let sum0 = m.bin(b, Bin::Add, r0a, r0b);
+        let sum1 = m.bin(b, Bin::Add, r0c, r0d);
+        let sum2 = m.bin(b, Bin::Add, r1a, r1b);
+        let _t0 = m.bin(b, Bin::Add, sum0, sum1);
+        let _t1 = m.bin(b, Bin::Add, _t0, sum2);
+        let _ = k0;
+        m.terminate(b, Term::Ret);
+        let ctx = mk_compute_ctx(64, 0);
+        assert!(m.fuse_consecutive_lds_barriers(&ctx));
+        assert_eq!(count_barriers(&m), 1, "disjoint 2-store + 1-store must fuse 2 -> 1");
+
+        // 2) Negative: dependent store (reads seg0 load) MUST NOT fuse.
+        let (mut m_dep, b) = base_module();
+        let lds = add_lds(&mut m_dep, 64);
+        let k0 = m_dep.i32(0);
+        let k4 = m_dep.i32(4);
+        let k5 = m_dep.i32(5);
+        let tid = mk_tid(&mut m_dep, b);
+        let half = m_dep.bin(b, Bin::LShr, tid, k5);
+        let p_st0 = m_dep.element(b, lds, half);
+        m_dep.store(b, p_st0, tid);
+        let _b0 = mk_bar(&mut m_dep, b, 9);
+        let p_l0 = m_dep.element(b, lds, k0);
+        let l0 = m_dep.load(b, p_l0);
+        let dep_idx = m_dep.bin(b, Bin::Add, k4, half);
+        let p_st1 = m_dep.element(b, lds, dep_idx);
+        m_dep.store(b, p_st1, l0);
+        let _b1 = mk_bar(&mut m_dep, b, 9);
+        let p_l1 = m_dep.element(b, lds, k4);
+        let _l1 = m_dep.load(b, p_l1);
+        m_dep.terminate(b, Term::Ret);
+        assert!(!m_dep.fuse_consecutive_lds_barriers(&ctx));
+        assert_eq!(count_barriers(&m_dep), 2, "RAW dependency must prevent fusion");
+
+        // 3) Negative: overlapping slots MUST NOT fuse.
+        let (mut m_ov, b) = base_module();
+        let lds = add_lds(&mut m_ov, 64);
+        let k0 = m_ov.i32(0);
+        let k5 = m_ov.i32(5);
+        let k7 = m_ov.i32(7);
+        let tid = mk_tid(&mut m_ov, b);
+        let half = m_ov.bin(b, Bin::LShr, tid, k5);
+        let p_st0 = m_ov.element(b, lds, half);
+        m_ov.store(b, p_st0, tid);
+        let _b0 = mk_bar(&mut m_ov, b, 9);
+        let p_l0 = m_ov.element(b, lds, k0);
+        let _l0 = m_ov.load(b, p_l0);
+        let p_st1 = m_ov.element(b, lds, half);
+        m_ov.store(b, p_st1, k7);
+        let _b1 = mk_bar(&mut m_ov, b, 9);
+        let p_l1 = m_ov.element(b, lds, k0);
+        let _l1 = m_ov.load(b, p_l1);
+        m_ov.terminate(b, Term::Ret);
+        assert!(!m_ov.fuse_consecutive_lds_barriers(&ctx));
+        assert_eq!(count_barriers(&m_ov), 2, "overlapping LDS slots must prevent fusion");
+
+        // 4) Negative: barrier-free cycle through block MUST NOT fuse.
+        let (mut m_cyc, b) = base_module();
+        let lds = add_lds(&mut m_cyc, 64);
+        let k0 = m_cyc.i32(0);
+        let k4 = m_cyc.i32(4);
+        let k5 = m_cyc.i32(5);
+        let tid = mk_tid(&mut m_cyc, b);
+        let half = m_cyc.bin(b, Bin::LShr, tid, k5);
+        let p_st0 = m_cyc.element(b, lds, half);
+        m_cyc.store(b, p_st0, tid);
+        let _b0 = mk_bar(&mut m_cyc, b, 9);
+        let p_l0 = m_cyc.element(b, lds, k0);
+        let _l0 = m_cyc.load(b, p_l0);
+        let s1 = m_cyc.bin(b, Bin::Add, k4, half);
+        let p_st1 = m_cyc.element(b, lds, s1);
+        m_cyc.store(b, p_st1, tid);
+        let _b1 = mk_bar(&mut m_cyc, b, 9);
+        let p_l1 = m_cyc.element(b, lds, k4);
+        let _l1 = m_cyc.load(b, p_l1);
+        let btrue = m_cyc.bool(true);
+        m_cyc.terminate(b, Term::CondBr(btrue, b, b));
+        assert!(!m_cyc.fuse_consecutive_lds_barriers(&ctx));
+        assert_eq!(count_barriers(&m_cyc), 2, "barrier-free cycle must prevent fusion");
+    }
+
+    #[test]
+    fn intel_wave_none_gate_and_kill_switch() {
+        crate::emit::lower::with_intel_wave_none(true, || {
+            assert!(crate::emit::lower::host_intel_wave_none());
+        });
+        crate::emit::lower::with_intel_wave_none(false, || {
+            assert!(!crate::emit::lower::host_intel_wave_none());
+        });
+    }
+}
+
+#[cfg(test)]
+mod ns3_51_forensic {
+    use super::*;
+    use std::cell::RefCell;
+    use std::path::PathBuf;
+
+    thread_local! {
+        static DUMP_TAG: RefCell<Option<String>> = const { RefCell::new(None) };
+        static DUMP_STATS: RefCell<Vec<(String, u64, u64, usize)>> = const { RefCell::new(Vec::new()) };
+    }
+
+    pub(super) fn maybe_dump(m: &Module, phase: &str) {
+        DUMP_TAG.with(|tag| {
+            let Some(t) = tag.borrow().clone() else { return };
+            let bars = m.wc_count_barriers();
+            let lds = m.wc_lds_dwords();
+            let insts: usize = m.blocks.iter().map(|b| b.body.len()).sum();
+            DUMP_STATS.with(|s| s.borrow_mut().push((format!("{t}:{phase}"), bars, lds, insts)));
+            let out_dir = PathBuf::from(std::env::temp_dir()).join("ns3-51-ir");
+            let _ = std::fs::create_dir_all(&out_dir);
+            let ir = m.print_ir();
+            let _ = std::fs::write(out_dir.join(format!("{t}.{phase}.ll")), ir);
+        });
+    }
+
+    const PASS6C_TARGETS: &[&str] = &[
+        "c06aa62112ffba4c",
+        "2561af9577c47289",
+        "191ecaed66eea3b1",
+        "2620618869072a85",
+    ];
+
+    const INTEL_TARGETS: &[&str] = &[
+        "0a5ecfee6b79e13b",
+        "2889c21328c69e58",
+        "294e7cdd91ebd1f1",
+        "55d2bce91ec9abcc",
+        "888af37a584acf98",
+        "a893b565f10994b2",
+        "ae0deeafe219c15c",
+        "bc76c37f9fa3672b",
+        "c1eee35dbc50a9ef",
+        "d3e5b737ea7cc150",
+        "f8f712930c606707",
+    ];
+
+    fn load_needed(names: &[&str]) -> std::collections::HashMap<String, Vec<u8>> {
+        let cache = PathBuf::from(std::env::temp_dir()).join("ns3-51-bins");
+        let _ = std::fs::create_dir_all(&cache);
+        let mut found = std::collections::HashMap::new();
+        let mut missing = std::collections::HashSet::new();
+        for &n in names {
+            let p = cache.join(format!("{n}.retail.bin"));
+            if p.exists() {
+                found.insert(n.to_owned(), std::fs::read(&p).expect("read cached"));
+            } else {
+                missing.insert(n);
+            }
+        }
+        if !missing.is_empty() {
+            let local = std::env::var("LOCALAPPDATA").expect("LOCALAPPDATA");
+            let catalog = PathBuf::from(local).join(r"larp\cache\pipelines\created-shaders.bin");
+            let bytes = std::fs::read(&catalog).expect("read created-shaders.bin");
+            let mut rest = bytes.strip_prefix(b"VICPSHD1").expect("VICPSHD1 magic");
+            while let Some((len, tail)) = rest.split_first_chunk::<4>() {
+                let n = u32::from_le_bytes(*len) as usize;
+                let Some((c, tail)) = tail.split_at_checked(n) else { break };
+                let h = blake3::hash(c).to_hex();
+                let short = &h[..16];
+                if missing.remove(short) {
+                    let _ = std::fs::write(cache.join(format!("{short}.retail.bin")), c);
+                    found.insert(short.to_owned(), c.to_vec());
+                    if missing.is_empty() {
+                        break;
+                    }
+                }
+                rest = tail;
+            }
+            if !missing.is_empty() {
+                println!("MISSING from created-shaders.bin: {missing:?}");
+            }
+        }
+        found
+    }
+
+    fn psv_wave_minmax(dxil: &[u8]) -> (u32, u32) {
+        let Ok(c) = crate::dxbc::Container::parse(dxil) else { return (0, 0) };
+        let Some(psv) = c.part(crate::dxbc::FourCC::PSV0) else { return (0, 0) };
+        let d = psv.data;
+        if d.len() < 4 { return (0, 0); }
+        let info_sz = u32::from_le_bytes(d[0..4].try_into().unwrap()) as usize;
+        if info_sz >= 24 && 4 + 24 <= d.len() {
+            let mn = u32::from_le_bytes(d[4 + 16..4 + 20].try_into().unwrap());
+            let mx = u32::from_le_bytes(d[4 + 20..4 + 24].try_into().unwrap());
+            (mn, mx)
+        } else {
+            (0, 0)
+        }
+    }
+
+    fn dxil_stats(dxil: &[u8]) -> (usize, usize, usize, bool, usize, usize, usize) {
+        let Some(ir) = crate::emit::dxc_opt::disassemble_dxil(dxil) else {
+            return (0, 0, 0, false, 0, 0, 0);
+        };
+        let bars = ir.matches("@dx.op.barrier").count().saturating_sub(1);
+        let allocas = ir.matches(" = alloca ").count();
+        let has_isfinite = ir.contains("isfinite");
+        let atomics = ir.matches("atomicrmw ").count();
+        let w_first = ir.matches("@dx.op.waveIsFirstLane").count().saturating_sub(1);
+        let w_ops = ir.matches("@dx.op.wave").count();
+        let lds_bytes = ir
+            .lines()
+            .find(|l| l.contains("addrspace(3) global"))
+            .and_then(|l| {
+                let start = l.find('[')? + 1;
+                let end = l[start..].find(" x ")? + start;
+                l[start..end].trim().parse::<usize>().ok().map(|n| n * 4)
+            })
+            .unwrap_or(0);
+        (bars, lds_bytes, allocas, has_isfinite, atomics, w_first, w_ops)
+    }
+
+    #[test]
+    #[ignore = "offline Pass 6C + Intel Wave=NONE forensic probe"]
+    fn probe_pass6c_and_intel() {
+        use crate::dxbc::Container;
+        use crate::emit::lower::TEST_HOST_WAVE32;
+        use crate::emit::validator::Validator;
+
+        crate::emit::set_host_nvidia(true);
+        crate::emit::set_host_amd(false);
+        crate::emit::set_host_max_wave(32);
+        crate::emit::set_host_native_16bit(true);
+        crate::emit::set_host_native16(true);
+        crate::emit::set_host_rt_tier(12);
+        crate::emit::set_view_heap_limit(999_999);
+        crate::emit::set_view_title_limit(770_622);
+
+        let mut all_names = Vec::new();
+        all_names.extend_from_slice(PASS6C_TARGETS);
+        all_names.extend_from_slice(INTEL_TARGETS);
+        let bins = load_needed(&all_names);
+        let mut validator = Validator::load(Validator::default_path().as_deref());
+
+        println!("=== PASS 6C TARGETS ({}/4 found) ===", PASS6C_TARGETS.iter().filter(|n| bins.contains_key(**n)).count());
+        let prev_w32 = TEST_HOST_WAVE32.replace(Some(true));
+        let prev_iwn = crate::emit::lower::TEST_INTEL_WAVE_NONE.replace(Some(false));
+        for &name in PASS6C_TARGETS {
+            let Some(raw) = bins.get(name) else {
+                println!("  {name}: MISSING");
+                continue;
+            };
+            DUMP_STATS.with(|s| s.borrow_mut().clear());
+            DUMP_TAG.with(|t| *t.borrow_mut() = Some(name.to_owned()));
+            let res = if name == "2561af9577c47289" {
+                let parsed = Container::parse(raw).expect("parse");
+                let native = crate::emit::translated_program(&parsed).expect("native");
+                let p = crate::spill::build(&native).expect("prog");
+                crate::emit::lower::with_made(|| crate::emit::widen(&parsed, &native, &p, false, None))
+                    .map(|(hs, _)| hs)
+            } else {
+                crate::emit::translate(raw)
+            };
+            DUMP_TAG.with(|t| *t.borrow_mut() = None);
+            let stats = DUMP_STATS.with(|s| s.borrow().clone());
+            match res {
+                Ok(mut hs) => {
+                    let val = match validator.as_mut() {
+                        Ok(v) => v.validate(&mut hs.dxil).map(|_| "OK".to_owned()).unwrap_or_else(|e| format!("FAIL({e})")),
+                        Err(e) => format!("NO_DLL({e})"),
+                    };
+                    let (bars, lds_b, allocas, isf, _, _, _) = dxil_stats(&hs.dxil);
+                    println!("  {name}: dxil={}B val={val} dxil_bars={bars} dxil_lds={lds_b}B allocas={allocas} isfinite={isf} stats={stats:?}", hs.dxil.len());
+                }
+                Err(e) => println!("  {name}: ERR({e}) stats={stats:?}"),
+            }
+        }
+        crate::emit::lower::TEST_INTEL_WAVE_NONE.set(prev_iwn);
+        TEST_HOST_WAVE32.set(prev_w32);
+
+        println!("\n=== INTEL TARGETS Wave=NONE ({}/11 found) ===", INTEL_TARGETS.iter().filter(|n| bins.contains_key(**n)).count());
+        let prev_intel = crate::emit::TEST_INTEL_WINDOWS.replace(Some(true));
+        let prev_w32 = TEST_HOST_WAVE32.replace(Some(true));
+        let prev_iwn = crate::emit::lower::TEST_INTEL_WAVE_NONE.replace(Some(true));
+        let before_iwn = crate::emit::lower::intel_wave_none_applied();
+        for &name in INTEL_TARGETS {
+            let Some(raw) = bins.get(name) else {
+                println!("  {name}: MISSING");
+                continue;
+            };
+            let parsed = Container::parse(raw).expect("parse");
+            let rule = crate::emit::by_hash::rule(&parsed);
+            let prog = crate::emit::translated_program(&parsed).ok();
+            let cs_meta = prog.as_ref().map(|p| match &p.io {
+                crate::native::StageIo::Cs(cs) => format!("threads={:?} lds={}B w64={} vgpr={}", cs.threads, cs.lds_bytes(), p.wave64, p.vgprs),
+                o => format!("{o:?}"),
+            }).unwrap_or_default();
+            let widen_res = {
+                let native = prog.as_ref().expect("native");
+                let p = crate::spill::build(native).expect("prog");
+                crate::emit::lower::with_made(|| crate::emit::widen(&parsed, native, &p, false, None))
+                    .map(|(hs, _)| hs)
+            };
+            let widen_note = match &widen_res {
+                Ok(hs) => {
+                    let (wb, wl, ..) = dxil_stats(&hs.dxil);
+                    format!("widen=OK(b={wb},lds={wl}B)")
+                }
+                Err(e) => format!("widen=ERR({e})"),
+            };
+            let res = if rule == Some(crate::emit::by_hash::Rule::LanePairs) {
+                widen_res.or_else(|_| crate::emit::translate(raw))
+            } else {
+                crate::emit::translate(raw)
+            };
+            match res {
+                Ok(mut hs) => {
+                    let val = match validator.as_mut() {
+                        Ok(v) => v.validate(&mut hs.dxil).map(|_| "OK".to_owned()).unwrap_or_else(|e| format!("FAIL({e})")),
+                        Err(e) => format!("NO_DLL({e})"),
+                    };
+                    let (wmin, wmax) = psv_wave_minmax(&hs.dxil);
+                    let (bars, lds_b, allocas, isf, atomics, w_first, w_ops) = dxil_stats(&hs.dxil);
+                    let has_md_ws = crate::emit::dxc_opt::disassemble_dxil(&hs.dxil)
+                        .map(|ir| ir.contains("!{i32 11,") || ir.contains("!{i32 23,"))
+                        .unwrap_or(false);
+                    println!("  {name}: [{cs_meta}] rule={rule:?} {widen_note} dxil={}B wave_psv=({wmin},{wmax}) md_ws={has_md_ws} bars={bars} lds={lds_b}B atomics={atomics} wfirst={w_first} wops={w_ops} allocas={allocas} isfinite={isf} val={val}", hs.dxil.len());
+                }
+                Err(e) => println!("  {name}: [{cs_meta}] rule={rule:?} {widen_note} ERR({e})"),
+            }
+        }
+        println!("  intel_wave_none_applied delta={}", crate::emit::lower::intel_wave_none_applied() - before_iwn);
+        crate::emit::lower::TEST_INTEL_WAVE_NONE.set(prev_iwn);
+        TEST_HOST_WAVE32.set(prev_w32);
+        crate::emit::TEST_INTEL_WINDOWS.set(prev_intel);
     }
 }
