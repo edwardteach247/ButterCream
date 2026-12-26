@@ -8662,7 +8662,10 @@ impl State {
         } else {
             crate::rrraw::state::Token::STOCK
         };
-        let active_pso = variant.map_or_else(|| p.bound_pso(raw_token), |v| &v.pso);
+        let (active_pso, active_first_bind) = match variant {
+            Some(v) => (&v.pso, &v.first_bind),
+            None => p.bound_pso_and_guard(raw_token),
+        };
         let pso_raw = active_pso.as_raw() as usize;
         let root = p.root.as_raw() as usize;
         let bind_idx = usize::from(compute);
@@ -8675,7 +8678,17 @@ impl State {
                 || self.host_pipeline != pso_raw
                 || (p.depth_bias.is_some() && self.host_depth_bias != p.depth_bias)
             {
-                if !self.bind_heaps_root_pso_cold(list, p, active_pso, variant, pso_raw, root, compute, bind_idx) {
+                if !self.bind_heaps_root_pso_cold(
+                    list,
+                    p,
+                    active_pso,
+                    active_first_bind,
+                    variant,
+                    pso_raw,
+                    root,
+                    compute,
+                    bind_idx,
+                ) {
                     return false;
                 }
             }
@@ -9065,6 +9078,7 @@ impl State {
         list: &HostList,
         p: &HostPipeline,
         active_pso: &ID3D12PipelineState,
+        active_first_bind: &crate::pipeline::host::FirstBind,
         variant: Option<&crate::pipeline::spec::Variant>,
         pso_raw: usize,
         root: usize,
@@ -9106,9 +9120,10 @@ impl State {
                 blend_factor(list, Some(&factor));
             }
             crate::host::frame_compiler::pod_record_pso(list.id(), pod_queue_id(list), active_pso);
-            // SAFETY: an open list and a live pipeline (`W16A-10 #1` serializes first bind per PSO).
+            // SAFETY: an open list and a live pipeline (`W16A-10 #1` serializes first bind per PSO;
+            // auto-escalates to striped locking on non-DevMode NVIDIA driver 621.47).
             if !pod_skip_worker_com(list.id()) {
-                p.first_bind.run(pso_raw, || unsafe { l.SetPipelineState(active_pso) });
+                active_first_bind.run(pso_raw, || unsafe { l.SetPipelineState(active_pso) });
             }
             if let Some(v) = variant {
                 list.keep(&v.pso);
@@ -10914,7 +10929,9 @@ impl State {
             }
         }
         let mode = native::mode(i);
-        let Some(pso) = native::pso(i, native::variant(i), p) else { return refuse(Refusal::Pipeline) };
+        let Some((pso, pso_guard)) = native::pso(i, native::variant(i), p) else {
+            return refuse(Refusal::Pipeline);
+        };
         let konst = match self.native_konst(i, p) {
             Ok(k) => k,
             Err(why) => return refuse(why),
@@ -10944,10 +10961,8 @@ impl State {
                 },
             );
             if !pod_skip_worker_com(list.id()) {
-                unsafe {
-                    list.list.SetPipelineState(&pso);
-                    list.list.Dispatch(x, y, 1);
-                }
+                pso_guard.run(pso.as_raw() as usize, || unsafe { list.list.SetPipelineState(&pso) });
+                unsafe { list.list.Dispatch(x, y, 1) };
             }
             self.host_pipeline = pso.as_raw() as usize;
             list.keep(&pso);
@@ -10959,7 +10974,9 @@ impl State {
                 if konst.is_some() {
                     return refuse(Refusal::Konst);
                 }
-                let Some(compare) = native::compare_variant(i).and_then(|v| native::pso(i, v, p)) else {
+                let Some((compare, compare_guard)) =
+                    native::compare_variant(i).and_then(|v| native::pso(i, v, p))
+                else {
                     return refuse(Refusal::Pipeline);
                 };
                 if !native::fits(x, y) {
@@ -10991,27 +11008,23 @@ impl State {
                         list.list.SetComputeRoot32BitConstant(param, slot, 5);
                         list.list.SetComputeRoot32BitConstant(param, x | y << 16, 6);
                         list.list.SetComputeRoot32BitConstant(param, number, 7);
-                        list.list.SetPipelineState(&pso);
-                        list.list.Dispatch(x, y, 1);
                     }
+                    pso_guard.run(pso.as_raw() as usize, || unsafe { list.list.SetPipelineState(&pso) });
+                    unsafe { list.list.Dispatch(x, y, 1) };
                 }
                 record_compute_uav_barrier7(list);
                 crate::host::frame_compiler::pod_record_pso(list.id(), q, &p.pso);
                 crate::host::frame_compiler::pod_record_dispatch(list.id(), q, disp);
                 if !skip_com {
-                    unsafe {
-                        list.list.SetPipelineState(&p.pso);
-                        list.list.Dispatch(x, y, 1);
-                    }
+                    p.first_bind.run(p.pso.as_raw() as usize, || unsafe { list.list.SetPipelineState(&p.pso) });
+                    unsafe { list.list.Dispatch(x, y, 1) };
                 }
                 record_compute_uav_barrier7(list);
                 crate::host::frame_compiler::pod_record_pso(list.id(), q, &compare);
                 crate::host::frame_compiler::pod_record_dispatch(list.id(), q, disp);
                 if !skip_com {
-                    unsafe {
-                        list.list.SetPipelineState(&compare);
-                        list.list.Dispatch(x, y, 1);
-                    }
+                    compare_guard.run(compare.as_raw() as usize, || unsafe { list.list.SetPipelineState(&compare) });
+                    unsafe { list.list.Dispatch(x, y, 1) };
                 }
                 self.host_pipeline = compare.as_raw() as usize;
                 self.sent.forget(true, param);
@@ -11046,20 +11059,16 @@ impl State {
                 crate::host::frame_compiler::pod_record_pso(list.id(), q, &p.pso);
                 crate::host::frame_compiler::pod_record_dispatch(list.id(), q, disp);
                 if !skip_com {
-                    unsafe {
-                        list.list.SetComputeRoot32BitConstant(param, word, dword);
-                        list.list.SetPipelineState(&p.pso);
-                        list.list.Dispatch(x, y, 1);
-                    }
+                    unsafe { list.list.SetComputeRoot32BitConstant(param, word, dword) };
+                    p.first_bind.run(p.pso.as_raw() as usize, || unsafe { list.list.SetPipelineState(&p.pso) });
+                    unsafe { list.list.Dispatch(x, y, 1) };
                 }
                 record_compute_uav_barrier7(list);
                 crate::host::frame_compiler::pod_record_pso(list.id(), q, &pso);
                 crate::host::frame_compiler::pod_record_dispatch(list.id(), q, disp);
                 if !skip_com {
-                    unsafe {
-                        list.list.SetPipelineState(&pso);
-                        list.list.Dispatch(x, y, 1);
-                    }
+                    pso_guard.run(pso.as_raw() as usize, || unsafe { list.list.SetPipelineState(&pso) });
+                    unsafe { list.list.Dispatch(x, y, 1) };
                 }
                 self.host_pipeline = pso.as_raw() as usize;
                 self.sent.forget(true, param);
@@ -11096,7 +11105,9 @@ impl State {
             }
         }
         let mode = native::mode(i);
-        let Some(pso) = native::pso(i, native::variant(i), p) else { return refuse(Refusal::Pipeline) };
+        let Some((pso, first_bind)) = native::pso(i, native::variant(i), p) else {
+            return refuse(Refusal::Pipeline);
+        };
         let konst = match self.native_konst(i, p) {
             Ok(k) => k,
             Err(why) => return refuse(why),
@@ -11111,7 +11122,7 @@ impl State {
             if let Some(k) = &konst {
                 self.native_konst_record(list, p, param, k);
             }
-            return Indirect::Run { i, pso };
+            return Indirect::Run { i, pso, first_bind };
         }
         let native::CheckKind::Texel { dword, .. } = native::NATIVES[i].contract.check else {
             return refuse(Refusal::TooLarge);
@@ -11128,6 +11139,7 @@ impl State {
         Indirect::Check {
             i,
             pso,
+            first_bind,
             param,
             dword,
             word: slot | number << 21,
@@ -11142,7 +11154,9 @@ impl State {
         if !native::mode(i).konst() {
             return Ok(None);
         }
-        let Some(prepass) = native::pso(i, "prepass", p) else { return Err(Refusal::Pipeline) };
+        let Some((prepass, prepass_first_bind)) = native::pso(i, "prepass", p) else {
+            return Err(Refusal::Pipeline);
+        };
         let heap = match self.heaps[0] {
             0 => return Err(Refusal::Table),
             h => crate::descriptor::heap(h as This),
@@ -11156,6 +11170,7 @@ impl State {
         host.constant_view_at(cbv, &buffer, offset, native::KONST_BYTES as u32);
         Ok(Some(native::Konst {
             prepass,
+            prepass_first_bind,
             buffer,
             uav,
             cbv,
@@ -11207,11 +11222,11 @@ impl State {
             },
         );
         if !skip_com {
-            unsafe {
-                list.list.SetComputeRoot32BitConstant(param, k.uav, k.dword);
-                list.list.SetPipelineState(&k.prepass);
-                list.list.Dispatch(1, 1, 1);
-            }
+            unsafe { list.list.SetComputeRoot32BitConstant(param, k.uav, k.dword) };
+            k.prepass_first_bind.run(k.prepass.as_raw() as usize, || unsafe {
+                list.list.SetPipelineState(&k.prepass)
+            });
+            unsafe { list.list.Dispatch(1, 1, 1) };
         }
         const ACCESS_CONSTANT_BUFFER: u32 = 0x2;
         crate::host::frame_compiler::pod_record_enhanced_barriers(
@@ -11234,10 +11249,8 @@ impl State {
         crate::host::frame_compiler::pod_record_root_constants(list.id(), q, true, param as u16, k.dword as u16, &[k.cbv]);
         crate::host::frame_compiler::pod_record_pso(list.id(), q, &p.pso);
         if !skip_com {
-            unsafe {
-                list.list.SetComputeRoot32BitConstant(param, k.cbv, k.dword);
-                list.list.SetPipelineState(&p.pso);
-            }
+            unsafe { list.list.SetComputeRoot32BitConstant(param, k.cbv, k.dword) };
+            p.first_bind.run(p.pso.as_raw() as usize, || unsafe { list.list.SetPipelineState(&p.pso) });
         }
         self.host_pipeline = p.pso.as_raw() as usize;
         self.sent.forget(true, param);

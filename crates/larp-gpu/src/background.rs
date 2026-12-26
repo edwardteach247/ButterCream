@@ -34,10 +34,30 @@ impl Outcome {
     }
 }
 
+/// Whether `SetBackgroundProcessingMode` was checked at device creation and
+/// whether background shader compilation stayed active unasked (e.g. Windows
+/// Developer Mode off).
+static BG_CHECKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static BG_STILL_RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Returns `Some(true)` once [`at_device`] ran and the runtime left background
+/// shader work active unasked (`Refused` / `NoDevice6`), `Some(false)` when
+/// switched off or explicitly kept via `LARP_D3D12_BACKGROUND=1`, and `None`
+/// before device initialization.
+pub(crate) fn still_running_unasked() -> Option<bool> {
+    if !BG_CHECKED.load(std::sync::atomic::Ordering::Acquire) {
+        return None;
+    }
+    Some(BG_STILL_RUNNING.load(std::sync::atomic::Ordering::Relaxed))
+}
+
 /// Called once the host device is made.
 pub(crate) fn at_device(device: &ID3D12Device) {
     let outcome = switch_off(device);
-    crate::bgidle::start(outcome.still_running_unasked());
+    let unasked = outcome.still_running_unasked();
+    BG_STILL_RUNNING.store(unasked, std::sync::atomic::Ordering::Relaxed);
+    BG_CHECKED.store(true, std::sync::atomic::Ordering::Release);
+    crate::bgidle::start(unasked);
 }
 
 fn switch_off(device: &ID3D12Device) -> Outcome {
@@ -101,9 +121,11 @@ fn refused_text(dev: Option<bool>) -> &'static str {
         _ => {
             "the runtime's background shader work could NOT be switched off: SetBackgroundProcessingMode needs Windows \
              Developer Mode, which is off on this PC. The graphics driver keeps compiling shaders again on its \"D3D \
-             Background\" threads for minutes after pipelines load, beside the game. Run `larp windows-dev-mode` as \
-             Administrator (or Windows Settings > System > For developers, where it can be turned off again); \
-             meanwhile LARP_D3D_BG_IDLE lowers those threads to idle priority"
+             Background\" threads for minutes after pipelines load, beside the game (known to trigger \
+             nvwgf2umx.dll+0xfd8ab9 0xC0000409 aborts in SetPipelineState on NVIDIA driver 621.47). Run \
+             `larp windows-dev-mode` as Administrator (or Windows Settings > System > For developers, where it can be \
+             turned off again); meanwhile LARP_D3D_BG_IDLE lowers those threads to idle priority and NVIDIA builds \
+             enable striped SetPipelineState locking automatically (LARP_PSO_FIRST_BIND_LOCK=always|first|0 overrides)"
         }
     }
 }

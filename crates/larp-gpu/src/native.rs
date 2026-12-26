@@ -343,6 +343,7 @@ struct Made {
     root_of: usize,
     variant: &'static str,
     pso: ID3D12PipelineState,
+    first_bind: std::sync::Arc<crate::pipeline::host::FirstBind>,
     _root: ID3D12RootSignature,
 }
 
@@ -375,12 +376,16 @@ pub(crate) fn ahead_on() -> bool {
 /// Program `i`'s `variant` as a PSO with host pipeline `p`'s root signature, cached for the run.
 /// Releases `MADE` across `CreateComputePipelineState` so background `ahead()` builds never
 /// block recording threads looking up already-built native PSOs.
-pub(crate) fn pso(i: usize, variant: &'static str, p: &crate::pipeline::host::HostPipeline) -> Option<ID3D12PipelineState> {
+pub(crate) fn pso(
+    i: usize,
+    variant: &'static str,
+    p: &crate::pipeline::host::HostPipeline,
+) -> Option<(ID3D12PipelineState, std::sync::Arc<crate::pipeline::host::FirstBind>)> {
     let (pso_of, root_of) = (p.pso.as_raw() as usize, p.root.as_raw() as usize);
     {
         let made = MADE.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(m) = made.iter().find(|m| m.pso_of == pso_of && m.root_of == root_of && m.variant == variant) {
-            return Some(m.pso.clone());
+            return Some((m.pso.clone(), std::sync::Arc::clone(&m.first_bind)));
         }
     }
     let code = dxil(i, variant)?;
@@ -399,7 +404,7 @@ pub(crate) fn pso(i: usize, variant: &'static str, p: &crate::pipeline::host::Ho
         Ok(pso) => {
             let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(m) = made.iter().find(|m| m.pso_of == pso_of && m.root_of == root_of && m.variant == variant) {
-                return Some(m.pso.clone());
+                return Some((m.pso.clone(), std::sync::Arc::clone(&m.first_bind)));
             }
             tracing::info!(
                 program = NATIVES[i].hash,
@@ -408,14 +413,16 @@ pub(crate) fn pso(i: usize, variant: &'static str, p: &crate::pipeline::host::Ho
                 pipeline = %p.name,
                 "native compute: pipeline made"
             );
+            let first_bind = std::sync::Arc::new(crate::pipeline::host::FirstBind::default());
             made.push(Made {
                 pso_of,
                 root_of,
                 variant,
                 pso: pso.clone(),
+                first_bind: std::sync::Arc::clone(&first_bind),
                 _root: p.root.clone(),
             });
-            Some(pso)
+            Some((pso, first_bind))
         }
         Err(e) => {
             tracing::warn!(
@@ -459,10 +466,15 @@ pub(crate) fn compare_variant(i: usize) -> Option<&'static str> {
 
 pub(crate) enum Indirect {
     No,
-    Run { i: usize, pso: ID3D12PipelineState },
+    Run {
+        i: usize,
+        pso: ID3D12PipelineState,
+        first_bind: std::sync::Arc<crate::pipeline::host::FirstBind>,
+    },
     Check {
         i: usize,
         pso: ID3D12PipelineState,
+        first_bind: std::sync::Arc<crate::pipeline::host::FirstBind>,
         param: u32,
         dword: u32,
         word: u32,
@@ -522,6 +534,7 @@ pub(crate) fn konst_region() -> Option<(ID3D12Resource, u64)> {
 
 pub(crate) struct Konst {
     pub(crate) prepass: ID3D12PipelineState,
+    pub(crate) prepass_first_bind: std::sync::Arc<crate::pipeline::host::FirstBind>,
     pub(crate) buffer: ID3D12Resource,
     pub(crate) uav: u32,
     pub(crate) cbv: u32,
