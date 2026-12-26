@@ -119,21 +119,13 @@
     // bits; the walk at 0xd70 adds each light of the OR to the sums (v14, v18) of every lane
     // in EXEC.
     (0xce2378e5e8711aad, Rule::LanePairs),
-    // ptfx_CS_lightAtlas_Sprite (64 x 1 x 1). Wave-wide values: the minimum and maximum of the
-    // lanes' z-bin bounds (0x36a0, 0x36f8: `WaveActiveMin` / `Max` expanded, into s62 and s10)
-    // give the words of the light mask to walk (0x3754-0x3764) and, per word, the bits inside
-    // the bounds (0x3938-0x3964); the OR of the lanes' mask words (0x38dc) ANDed with those
-    // bits is walked bit by bit (0x3978-0x6124), each lane working at its own bits
-    // (0x3990-0x3998). The minimum, maximum and OR are used as data, so each must be the
-    // console wave's: both host waves give theirs where every thread stands (the skips at
-    // 0x1cc, 0x24c, 0x33c, 0x13b4, 0x352c, 0x377c and the branches at 0x3970 and 0x612c taken
-    // by the console wave). The skip at 0x377c is kept: the word loop 0x3898-0x612c is left
-    // only by `v_cmp_eq_u32 vcc, s65, v66; s_cbranch_vccz 0x3898` (0x6128), which needs a lane
-    // in EXEC. The other first-lane reads are of values made of scalars (light records read
-    // with `s_buffer_load`, squared, normalised and converted in VGPRs: 0x35b8, 0x3824-0x3854,
-    // 0x38a0, 0x3960, 0x3980, 0x3ab0-0x3b00, 0x401c, 0x414c, 0x4168).
-    // Lane pairs avoid runaway Wave32 loop at 0x3978 (`56-mothercore a53273c9` + `12-funk-larp 48cf4e3c`).
-    (0x2561_af95_77c4_7289, Rule::LanePairs),
+    // ptfx_CS_lightAtlas_Sprite (`2561af9577c47289`, 64 x 1 x 1): moved out of `WHOLE`
+    // (was `Rule::LanePairs`, which doubled instructions & samples to 24.5k / 150) to
+    // barrier-free wave-local lowering in `by_hash/w3_light_atlas_ptfx.rs`: Z-bin min/max
+    // (`0x36a0`/`0x36f8`) and cluster mask OR (`0x38dc`) are conservative per-wave bounds
+    // with per-lane bit tests (`0x3990-0x3998`), all 23 `v_readfirstlane_b32` sites are
+    // uniform, and keeping unstripped per-wave skips (`0x1cc..0x377c`) eliminates both
+    // the Wave32 `0x3978`/`0x612c` runaway loops and all LDS barriers.
     // CS_DeferredFallbacksAlpha_SkyProbe (8 x 8 x 1). Wave-wide values: the OR over the wave of
     // the lanes' probe-mask words (0x1ff0 and 0x2d38: `WaveActiveBitOr` expanded, over the word
     // loop s59 = 0, 1), whose set bits the wave walks (0x2068-0x2324, 0x2db0-0x3054) with every
@@ -299,7 +291,7 @@
     // sr_tracing:CS_ResolveVolumetrics (8x8x1, 0 LDS, 0 barriers): sibling of
     // CS_DeferredFallback_Fallback needing exact 64-lane probe-cell WaveActiveBitOr.
     (0x89ed_0b98_1f99_573c, Rule::LanePairs),
-    // ptx_prerender:ptfx_CS_lightAtlas_Trail: sibling of ptfx_CS_lightAtlas_Sprite with
-    // wave min/max/OR cluster bounds behind forward skips and scalar-made first-lane reads.
-    (0xc06a_a621_12ff_ba4c, Rule::WaveWideMade),
+    // ptx_prerender:ptfx_CS_lightAtlas_Trail (`c06aa62112ffba4c`): moved out of `WHOLE`
+    // (was `Rule::WaveWideMade` with 11 LDS barriers / 272 B LDS on Wave32 & 48 barriers
+    // on Intel Wave=NONE) to barrier-free wave-local lowering in `by_hash/w3_light_atlas_ptfx.rs`.
 ]

@@ -51,6 +51,8 @@ pub(crate) mod probe_temporal_32f;
 pub(crate) mod shadow_mip_fuse;
 #[path = "by_hash/shadow_smoothing.rs"]
 pub(crate) mod shadow_smoothing;
+#[path = "by_hash/w3_light_atlas_ptfx.rs"]
+pub(crate) mod w3_light_atlas_ptfx; // NS3-5.1 Wave 3 Big-2 light-atlas ptfx
 
 /// A stretch of one program's code replaced by other code.
 pub(crate) struct Code {
@@ -1711,6 +1713,11 @@ fn rule_for_host(h: u64, nvidia: bool) -> Option<Rule> {
     if let Some(wm) = tune_table::tune_for(h).and_then(|tv| tv.wave_mode) {
         return wm.to_rule();
     }
+    // NS3-5.1 Wave 3: Big-2 particle light-atlas shaders (`2561af95`, `c06aa621`) lower
+    // barrier-free via unstripped wave-local waves (`0` barriers, `0 B` LDS).
+    if let Some(r) = w3_light_atlas_ptfx::rule_override(h) {
+        return r;
+    }
     // FN2-4E-BIG5: Big-5 wave-mode overrides (`LARP_BIG5_RULE_FIX=0` reverts cleanly).
     if let Some(r) = big5::rule_override(h) {
         return Some(r);
@@ -2100,6 +2107,7 @@ fn rules_for_with_phone(
         f.u32(super::shader::heap_view_slot());
         any = true;
     }
+    any |= w3_light_atlas_ptfx::feed_digest(h, &mut f);
     any |= raw_sites::feed_rr_raw(h, &mut f);
     if any { *f.0.finalize().as_bytes() } else { NO_RULES }
 }
@@ -2508,10 +2516,10 @@ mod w9d_phase3a_by_hash_tests {
         for h in [0xe4a9_f58e_3acf_cf7b, 0x1f1f_bd86_759b_3da2] {
             assert_eq!(rule_of(h), Some(Rule::LanePairs), "{h:016x}");
         }
-        // FN2-4E-BIG5: `2561af9577c47289` stays on `LanePairs` (live RTX 3080 Ti CardTimes proved
-        // `WaveWideMade` regressed 0.158 -> 1.121 ms/f due to 14 unfused barriers inside the 64-thread loop).
-        assert_eq!(big5::with_big5_rule_fix(true, || rule_of(0x2561_af95_77c4_7289)), Some(Rule::LanePairs));
-        assert_eq!(big5::with_big5_rule_fix(false, || rule_of(0x2561_af95_77c4_7289)), Some(Rule::LanePairs));
+        // NS3-5.1 Wave 3: `2561af9577c47289` lowered barrier-free via `w3_light_atlas_ptfx`
+        // (unstripped wave-local waves, eliminating `LanePairs` 2x explosion & `0x3978` runaway loop).
+        assert_eq!(big5::with_big5_rule_fix(true, || rule_of(0x2561_af95_77c4_7289)), None);
+        assert_eq!(big5::with_big5_rule_fix(false, || rule_of(0x2561_af95_77c4_7289)), None);
         assert!(stripped_gone_of(0x1f1f_bd86_759b_3da2));
     }
 
@@ -2760,7 +2768,7 @@ mod w12d3_by_hash_tests {
         assert_eq!(rule_of(0x4e81_6e1e_f600_ddcf), Some(Rule::LanePairs));
         assert!(idle_lds_reads_of(0x4e81_6e1e_f600_ddcf));
         assert_eq!(rule_of(0x89ed_0b98_1f99_573c), Some(Rule::LanePairs));
-        assert_eq!(rule_of(0xc06a_a621_12ff_ba4c), Some(Rule::WaveWideMade));
+        assert_eq!(rule_of(0xc06a_a621_12ff_ba4c), None);
     }
 
     #[test]
@@ -3038,7 +3046,6 @@ pub(super) fn keep_lds_size() -> bool {
             | 0x6b63_8f32_efd6_f858
             | 0x7c9a_6a83_826c_dfac
             | 0xda96_a811_7d87_567a
-            | 0x2561_af95_77c4_7289
             | 0x22f4_9712_93b8_fdcc
             | 0x3d82_8e61_f0b6_bddd
             | 0x3e55_d5ea_47db_cfb1
