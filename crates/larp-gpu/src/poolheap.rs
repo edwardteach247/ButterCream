@@ -3151,13 +3151,14 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
     LAST[3].store(twin_own, Relaxed);
     LAST[4].store(twin_held, Relaxed);
     LAST_LAYOUT_ID.store(id, Relaxed);
+    let rr_gbuffer_excluded = rr_active && !crate::cardmem::share_pool();
     tracing::info!(
         members = ones.len(),
         own_mb = own >> 20,
         held_mb = held >> 20,
         poolheap_alias_saved_mib = saved_bytes >> 20,
         rg_transient_alias = rg_transient_alias_on(),
-        rr_gbuffer_excluded = rr_active,
+        rr_gbuffer_excluded,
         heaps = heaps.len(),
         "alias pool: layout complete (poolheap_alias_saved_mib={})",
         saved_bytes >> 20,

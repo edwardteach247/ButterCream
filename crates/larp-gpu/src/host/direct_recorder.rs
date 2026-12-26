@@ -210,8 +210,8 @@ pub(crate) fn finish_submission() -> usize {
             let closes = std::mem::take(&mut plan.physical_closes);
             let absorbed = std::mem::take(&mut plan.logical_absorbed);
             let rebinds = std::mem::take(&mut plan.desc_rebinds_after_split);
-            plan.baphomet_rotations_absorbed = 0;
-            plan.baphomet_labels_absorbed = 0;
+            let baphomet_suppressed = std::mem::take(&mut plan.baphomet_rotations_absorbed)
+                .saturating_add(std::mem::take(&mut plan.baphomet_labels_absorbed));
             debug_assert_eq!(plan.sync_all_barriers_emitted, 0);
             if closes > 0 {
                 STATS_PHYSICAL_CLOSES.fetch_add(closes, Ordering::Relaxed);
@@ -221,6 +221,9 @@ pub(crate) fn finish_submission() -> usize {
             }
             if summary_count > 0 {
                 STATS_PASS_SUMMARIES.fetch_add(summary_count as u64, Ordering::Relaxed);
+            }
+            if baphomet_suppressed > 0 {
+                STATS_BAPHOMET_SUPPRESSED.fetch_add(baphomet_suppressed, Ordering::Relaxed);
             }
             if rebinds > 0 {
                 STATS_DESC_REBINDS.fetch_add(rebinds, Ordering::Relaxed);

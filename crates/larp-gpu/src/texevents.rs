@@ -608,7 +608,7 @@ const MIP_HANDLE: usize = 3;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct VirtualLodPolicy {
     min_lod: u32,
-    pending_lower: Option<(u32, u64)>,
+    pending_lower: Option<(u32, u64, u64)>,
     pending_unmap_keep: Option<u32>,
 }
 
@@ -619,7 +619,7 @@ impl VirtualLodPolicy {
 
     fn prepare_mip_in(&mut self, target_first: u32) {
         if target_first < self.min_lod {
-            self.pending_lower = Some((target_first, 0));
+            self.pending_lower = Some((target_first, 0, 0));
         }
     }
 
@@ -627,7 +627,7 @@ impl VirtualLodPolicy {
         if new_first > self.min_lod {
             self.min_lod = new_first;
         }
-        if self.pending_lower.is_some_and(|(t, _)| t < self.min_lod) {
+        if self.pending_lower.is_some_and(|(t, _, _)| t < self.min_lod) {
             self.pending_lower = None;
         }
         self.pending_unmap_keep = Some(match self.pending_unmap_keep {
@@ -636,14 +636,15 @@ impl VirtualLodPolicy {
         });
     }
 
-    /// Called when an `Op::Shows` batch for this handle has been submitted on `GRAPHICS`.
+    /// Called when an `Op::Shows` batch for this handle has been submitted on `GRAPHICS`
+    /// (with optional async `COPY_STREAM` `upload_fence` carrying tile maps + DMA copies).
     /// Returns `(arm_unmap_keep, register_pending_lower)`.
-    fn on_shows_sent(&mut self, upload_sub: u64) -> (Option<u32>, bool) {
+    fn on_shows_sent(&mut self, upload_sub: u64, upload_fence: u64) -> (Option<u32>, bool) {
         let arm_unmap = self.pending_unmap_keep.take();
         let mut need_poll = false;
-        if let Some((target, 0)) = self.pending_lower {
+        if let Some((target, 0, _)) = self.pending_lower {
             if target < self.min_lod {
-                self.pending_lower = Some((target, upload_sub.max(1)));
+                self.pending_lower = Some((target, upload_sub.max(1), upload_fence));
                 need_poll = true;
             } else {
                 self.pending_lower = None;
@@ -652,11 +653,15 @@ impl VirtualLodPolicy {
         (arm_unmap, need_poll)
     }
 
-    /// Returns `Some(new_min_lod)` once the mapped+uploaded submission is ordered
-    /// before every still-running or future reader (`finished + 1 >= upload_sub`).
-    fn poll_lower(&mut self, finished: u64) -> Option<u32> {
-        let (target, sub) = self.pending_lower?;
+    /// Returns `Some(new_min_lod)` once BOTH the `GRAPHICS` submission (`finished + 1 >= upload_sub`)
+    /// AND any async `COPY_STREAM` `upload_fence` carrying the mip-in tile maps & DMA upload have
+    /// completed, preventing readers from sampling unmapped/unwritten `VirtualTex` mips.
+    fn poll_lower(&mut self, finished: u64, upload_done: impl FnOnce(u64) -> bool) -> Option<u32> {
+        let (target, sub, upload_fence) = self.pending_lower?;
         if sub == 0 || finished.saturating_add(1) < sub {
+            return None;
+        }
+        if upload_fence != 0 && !upload_done(upload_fence) {
             return None;
         }
         self.pending_lower = None;
@@ -1002,11 +1007,12 @@ impl Hosted {
 
     fn on_virtual_shows_sent(self: &Arc<Self>, handle: u64, upload_sub: u64) {
         let Some(vs) = &self.virtual_state else { return };
+        let upload_fence = self.stream_fence();
         let (arm_unmap, need_poll) = vs
             .policy
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .on_shows_sent(upload_sub);
+            .on_shows_sent(upload_sub, upload_fence);
         if let Some(keep_from) = arm_unmap {
             vs.virtual_tex
                 .arm_unmap_after(keep_from, upload_sub.saturating_add(1));
@@ -1026,7 +1032,7 @@ impl Hosted {
             .policy
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .poll_lower(finished)?;
+            .poll_lower(finished, crate::host::upload_fence_completed)?;
         vs.min_lod.store(new_min, std::sync::atomic::Ordering::Release);
         Some(new_min)
     }
@@ -9311,22 +9317,23 @@ mod arena_tests {
         let mut p = VirtualLodPolicy::new(3);
         assert_eq!(p.min_lod, 3);
 
-        // Mip-in (3 -> 1): min_lod MUST stay 3 until mapped+uploaded submission retires.
+        // Mip-in (3 -> 1): min_lod MUST stay 3 until BOTH GRAPHICS submission AND async upload_fence retire.
         p.prepare_mip_in(1);
         assert_eq!(p.min_lod, 3);
-        assert_eq!(p.poll_lower(100), None);
-        let (arm_unmap, need_poll) = p.on_shows_sent(10);
+        assert_eq!(p.poll_lower(100, |_| true), None);
+        let (arm_unmap, need_poll) = p.on_shows_sent(10, 42);
         assert_eq!(arm_unmap, None);
         assert!(need_poll);
-        assert_eq!(p.poll_lower(8), None);
+        assert_eq!(p.poll_lower(8, |_| true), None);
+        assert_eq!(p.poll_lower(9, |f| f < 42), None);
         assert_eq!(p.min_lod, 3);
-        assert_eq!(p.poll_lower(9), Some(1));
+        assert_eq!(p.poll_lower(9, |f| f <= 42), Some(1));
         assert_eq!(p.min_lod, 1);
 
         // Mip-out (1 -> 4): min_lod MUST jump to 4 immediately BEFORE unmap is armed.
         p.mip_out(4, 4);
         assert_eq!(p.min_lod, 4);
-        let (arm_unmap, need_poll) = p.on_shows_sent(12);
+        let (arm_unmap, need_poll) = p.on_shows_sent(12, 0);
         assert_eq!(arm_unmap, Some(4));
         assert!(!need_poll);
 
@@ -9335,9 +9342,9 @@ mod arena_tests {
         assert_eq!(p.min_lod, 4);
         p.mip_out(5, 5);
         assert_eq!(p.min_lod, 5);
-        let (_, need_poll) = p.on_shows_sent(14);
+        let (_, need_poll) = p.on_shows_sent(14, 0);
         assert!(!need_poll);
-        assert_eq!(p.poll_lower(99), None);
+        assert_eq!(p.poll_lower(99, |_| true), None);
         assert_eq!(p.min_lod, 5);
 
         // Rapid mip-out (5 -> 6) then mip-in (6 -> 2): waits for new upload before lowering to 2.
@@ -9345,11 +9352,11 @@ mod arena_tests {
         assert_eq!(p.min_lod, 6);
         p.prepare_mip_in(2);
         assert_eq!(p.min_lod, 6);
-        let (arm_unmap, need_poll) = p.on_shows_sent(20);
+        let (arm_unmap, need_poll) = p.on_shows_sent(20, 0);
         assert_eq!(arm_unmap, Some(6));
         assert!(need_poll);
-        assert_eq!(p.poll_lower(18), None);
-        assert_eq!(p.poll_lower(19), Some(2));
+        assert_eq!(p.poll_lower(18, |_| true), None);
+        assert_eq!(p.poll_lower(19, |_| true), Some(2));
         assert_eq!(p.min_lod, 2);
 
         // Verify effective ResourceMinLODClamp / MostDetailedMip floor with `from_level`.

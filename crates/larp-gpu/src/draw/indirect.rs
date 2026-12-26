@@ -1594,6 +1594,10 @@ impl State {
                         return IndirectOutcome::Dropped;
                     }
                 }
+                // Re-sync CBV/root-buffer views after any late `rt_order.before`,
+                // `raw_gate`, or `raytracing_uav_sync` barriers so ExecuteIndirect never
+                // reads an unbarriered writable CBV (`D3D12_DEBUG id=1003`).
+                self.sent.sync_cbvs(list, kind == DISPATCH);
                 // SAFETY: open list with held/immortal `bounded_raw`, `signature_raw`, `counter_raw`.
                 let ok = unsafe {
                     match (

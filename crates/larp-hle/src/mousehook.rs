@@ -1,5 +1,5 @@
 //! Direct 1:1 mouse camera (`LARP_MOUSE_CAMERA=direct`), for build 1.0.2.1
-//! (RVAs from the preferred base `0x140000000`). Off by default: the mouse
+//! (RVAs from the preferred image base). Off by default: the mouse
 //! then keeps turning the right stick (`gameinput::mouse`).
 //!
 //! Ported from Darner (`crates/darner-hle/src/mousehook.rs`, GPL-3.0,

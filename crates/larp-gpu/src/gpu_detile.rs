@@ -105,10 +105,15 @@ fn parse_auto_detile_bytes(val: Option<&str>) -> u64 {
     }
 }
 
-/// VRAM-tier and legacy-compat auto-offload floor (`!legacy_compat && >= 6 GiB`
-/// GPUs; legacy or `< 6 GiB` stay CPU unless `LARP_GPU_DETILE` explicitly opts in).
-fn auto_threshold_for(adapter_vram: u64, legacy_compat: bool, auto_override: Option<&str>) -> Option<u64> {
-    (!legacy_compat && adapter_vram >= AUTO_VRAM_THRESHOLD).then(|| parse_auto_detile_bytes(auto_override))
+/// Auto-mode policy for `LARP_GPU_DETILE`: kept OFF by default across all VRAM
+/// tiers (`None`) after 8-arm bisection on `112d24ef` (RTX 3080 Ti 12 GB) proved
+/// `Op::GpuDetile` caused rainbow/neon-green blocky water (`vg_northbeach_coastal_low`),
+/// 4–5x `sx2k` FPS collapse, and `infgpu` `DEVICE_HUNG (0x887A0006)` even with
+/// `LARP_GPU_DETILE_ASYNC_COMPUTE=0` and `LARP_GPU_FUSED_DETILE=0` (Bucket 1 safety
+/// gate until root-caused; explicit `LARP_GPU_DETILE=1` or KiB threshold opts in).
+fn auto_threshold_for(_adapter_vram: u64, _legacy_compat: bool, _auto_override: Option<&str>) -> Option<u64> {
+    let _ = (AUTO_VRAM_THRESHOLD, parse_auto_detile_bytes);
+    None
 }
 
 fn parse_threshold_for(
@@ -1257,6 +1262,8 @@ pub(crate) unsafe fn submit_async_compute(
         }
         (offsets, dispatch_count)
     };
+    // Flush write-combined upload buffers before submitting on the async COMPUTE queue.
+    crate::heapfeed::flush_wc();
     let Some((fence, val)) = crate::gpu_decomp::submit_shared_compute_list(device, &slot.list) else {
         note_async_fallback();
         return None;
@@ -1382,7 +1389,7 @@ mod tests {
     #[test]
     fn threshold_parsing_handles_all_modes() {
         const GIB_4_5: u64 = (9 << 30) / 2;
-        // `< 11 GiB` (incl. 4.5 GiB Maxwell, 8 GiB Blackwell/Pascal & 10 GB GPUs) and legacy GPUs stay CPU in auto mode.
+        // Auto mode stays OFF across all VRAM tiers until GPU detile Bucket 1 defect is resolved.
         assert_eq!(parse_threshold_for(None, None, 4 << 30, false), None);
         assert_eq!(parse_threshold_for(Some("auto"), None, GIB_4_5, false), None);
         assert_eq!(parse_threshold_for(None, Some("262144"), (11 << 30) - 1, false), None);
@@ -1390,21 +1397,20 @@ mod tests {
         assert_eq!(parse_threshold_for(None, None, 10 << 30, false), None);
         assert_eq!(parse_threshold_for(None, None, 12 << 30, true), None);
         assert_eq!(parse_threshold_for(Some("auto"), Some("65536"), 24 << 30, true), None);
-        // Modern `!legacy_compat && >= 11 GiB` (incl. 12 GB cards reporting ~11.8 GiB DXGI VRAM) auto-enables 16 KiB floor.
-        assert_eq!(parse_threshold_for(None, None, 11 << 30, false), Some(16 * 1024));
-        assert_eq!(parse_threshold_for(None, None, 12_100 << 20, false), Some(16 * 1024));
-        assert_eq!(parse_threshold_for(None, None, 12 << 30, false), Some(16 * 1024));
-        assert_eq!(parse_threshold_for(None, None, 20 << 30, false), Some(16 * 1024));
-        assert_eq!(parse_threshold_for(Some("auto"), None, 32 << 30, false), Some(16 * 1024));
-        assert_eq!(parse_threshold_for(None, Some("65536"), 12 << 30, false), Some(64 * 1024));
-        assert_eq!(parse_threshold_for(Some("auto"), Some(" 262144 "), 32 << 30, false), Some(256 * 1024));
-        assert_eq!(parse_threshold_for(None, Some("0"), 24 << 30, false), Some(0));
-        assert_eq!(parse_threshold_for(None, Some("bogus"), 24 << 30, false), Some(16 * 1024));
-        assert_eq!(parse_threshold_for(None, Some("999999999999"), 32 << 30, false), Some(AUTO_DETILE_MAX_BYTES));
-        // Kill-switch (`=0` / `off`) disables even on 32 GiB modern GPUs.
+        assert_eq!(parse_threshold_for(None, None, 11 << 30, false), None);
+        assert_eq!(parse_threshold_for(None, None, 12_100 << 20, false), None);
+        assert_eq!(parse_threshold_for(None, None, 12 << 30, false), None);
+        assert_eq!(parse_threshold_for(None, None, 20 << 30, false), None);
+        assert_eq!(parse_threshold_for(Some("auto"), None, 32 << 30, false), None);
+        assert_eq!(parse_auto_detile_bytes(Some("65536")), 64 * 1024);
+        assert_eq!(parse_auto_detile_bytes(Some(" 262144 ")), 256 * 1024);
+        assert_eq!(parse_auto_detile_bytes(Some("0")), 0);
+        assert_eq!(parse_auto_detile_bytes(Some("bogus")), 16 * 1024);
+        assert_eq!(parse_auto_detile_bytes(Some("999999999999")), AUTO_DETILE_MAX_BYTES);
+        // Kill-switch (`=0` / `off`) disables cleanly.
         assert_eq!(parse_threshold_for(Some("0"), Some("65536"), 32 << 30, false), None);
         assert_eq!(parse_threshold_for(Some("off"), Some("65536"), 32 << 30, false), None);
-        // Explicit `=1` or KiB override still forces ON.
+        // Explicit `=1` or KiB override still opts in for testing/repro.
         assert_eq!(parse_threshold_for(Some("1"), None, 4 << 30, true), Some(64 * 1024));
         assert_eq!(parse_threshold_for(Some("512"), None, 4 << 30, false), Some(512 * 1024));
     }

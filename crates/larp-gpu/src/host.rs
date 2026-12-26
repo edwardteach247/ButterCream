@@ -4228,15 +4228,14 @@ const fn retire_hold_heaps_default(_is_amd: bool) -> bool {
     false
 }
 
-/// Parses `LARP_HOLD_FREED` (default-ON unless `0|off|false|no`).
+/// Parses `LARP_HOLD_FREED` (default-OFF until parked title/idle `HostList`
+/// live-list pins are audited; set `=1` to opt in).
 #[inline]
 fn hold_freed_asked(value: Option<&std::ffi::OsStr>, default: bool) -> bool {
     retire_hold_asked(value, default)
 }
 
-/// Returns whether `LARP_HOLD_FREED` is active (default-ON across all GPUs so
-/// replaced `poolheap` heaps and freed RT/shadow/texture resources wait for
-/// recorded-but-unsubmitted command lists before release/eviction).
+/// Returns whether `LARP_HOLD_FREED` / `LARP_RETIRE_HOLD*` is active.
 #[inline]
 pub(crate) fn hold_freed() -> bool {
     retire_hold_mode() != RETIRE_MODE_OFF
@@ -4249,7 +4248,7 @@ fn retire_hold_mode_slow() -> u8 {
     let all = *ALL_ENV.get_or_init(|| {
         retire_hold_asked(std::env::var_os("LARP_RETIRE_HOLD").as_deref(), false)
     });
-    let hold_freed_on = hold_freed_asked(std::env::var_os("LARP_HOLD_FREED").as_deref(), true);
+    let hold_freed_on = hold_freed_asked(std::env::var_os("LARP_HOLD_FREED").as_deref(), false);
     if host_if_initialized().is_none() {
         let heaps = retire_hold_asked(std::env::var_os("LARP_RETIRE_HOLD_HEAPS").as_deref(), hold_freed_on);
         return if all {
@@ -4298,19 +4297,21 @@ fn retire_hold_any() -> bool {
 /// `retire_hold_any()` is active (opt-in only; default OFF on all vendors).
 struct LiveListSet {
     serial: u64,
-    live: std::collections::BTreeSet<u64>,
+    live: std::collections::BTreeMap<u64, &'static std::panic::Location<'static>>,
 }
 
 static LIVE_LISTS: Mutex<LiveListSet> = Mutex::new(LiveListSet {
     serial: 0,
-    live: std::collections::BTreeSet::new(),
+    live: std::collections::BTreeMap::new(),
 });
 
+#[track_caller]
 fn live_list_begin() -> u64 {
+    let caller = std::panic::Location::caller();
     let mut set = LIVE_LISTS.lock().unwrap_or_else(|e| e.into_inner());
     set.serial = set.serial.wrapping_add(1).max(1);
     let serial = set.serial;
-    set.live.insert(serial);
+    set.live.insert(serial, caller);
     serial
 }
 
@@ -4339,7 +4340,12 @@ fn live_list_end_batch(serials: &[u64]) {
 
 fn live_list_watermark() -> (u64, u64) {
     let set = LIVE_LISTS.lock().unwrap_or_else(|e| e.into_inner());
-    (set.serial, set.live.first().copied().unwrap_or(u64::MAX))
+    (set.serial, set.live.keys().next().copied().unwrap_or(u64::MAX))
+}
+
+fn live_list_oldest_origin() -> Option<(u64, &'static std::panic::Location<'static>)> {
+    let set = LIVE_LISTS.lock().unwrap_or_else(|e| e.into_inner());
+    set.live.iter().next().map(|(&k, &v)| (k, v))
 }
 
 #[inline]
@@ -4420,9 +4426,13 @@ fn push_retired_for_lists(stamp: u64, bytes: u64, obj: RetiredListObj) {
         let now = HELD_FOR_LISTS[HELD_BYTES].fetch_add(bytes, Ordering::Relaxed) + bytes;
         let before = HELD_FOR_LISTS[HELD_PEAK].fetch_max(now, Ordering::Relaxed);
         if now > HELD_WARN_BYTES && before <= HELD_WARN_BYTES {
+            let pin = live_list_oldest_origin();
             tracing::warn!(
                 held_mb = now >> 20,
                 objects = HELD_FOR_LISTS[HELD_N].load(Ordering::Relaxed),
+                oldest_serial = pin.map_or(0, |(s, _)| s),
+                pin_site = pin.map_or("none", |(_, loc)| loc.file()),
+                pin_line = pin.map_or(0, |(_, loc)| loc.line()),
                 "retire: objects let go wait for a list live long ago: card memory held longer \
                  (LARP_RETIRE_HOLD_HEAPS=0 frees them sooner)"
             );
@@ -22392,10 +22402,23 @@ impl Host {
     }
 
     /// Orders host queue `queue` behind ALL queued `COPY_STREAM` texture uploads
-    /// (used in synchronous debug mode `!late` and before dead virtual-texture unmaps).
+    /// (used in synchronous debug mode `!late` and under `LARP_D3D12_DEBUG=1`).
     pub(crate) fn behind_upload_all(&self, queue: usize) {
         let target = if async_copy_submit_on() {
             self.upload_queued.load(Ordering::Acquire)
+        } else {
+            self.upload_sent.load(Ordering::Acquire)
+        };
+        let _ = self.behind_upload_target(queue, target);
+    }
+
+    /// Non-blocking variant of [`Host::behind_upload_all`]: orders `queue` behind
+    /// every `COPY_STREAM` upload whose `Signal(upload_fence)` has ALREADY been
+    /// submitted on `larp-copy-submit` without ever stalling `larp-submit` on the CPU
+    /// behind `LARP_COPY_STREAM_MAX_FLYING`.
+    pub(crate) fn behind_upload_submitted(&self, queue: usize) {
+        let target = if async_copy_submit_on() {
+            self.upload_submitted.load(Ordering::Acquire)
         } else {
             self.upload_sent.load(Ordering::Acquire)
         };
@@ -23589,16 +23612,16 @@ impl Host {
         let t_exec = hitch_on.then(std::time::Instant::now);
         let deferred_upload_val = deferred_copy_cmd.as_ref().map(|_| self.alloc_upload_fence());
         if let Some(upload_val) = deferred_upload_val {
-            // Only first-fill textures actually uploaded by this `COPY` command list
-            // (`sent_submission() == 0`) wait on `upload_val`; already-sent kept or
-            // Phase 2 compacted `Op::Shows` entries must NOT inherit an unrelated fence.
+            // Only first-fill textures (`sent_submission() == 0`) or persistent
+            // virtual mip textures (which re-upload finer mips after initial show)
+            // wait on `upload_val`.
             for h in &batch.seen_hosted {
-                if h.sent_submission() == 0 {
+                if h.sent_submission() == 0 || h.is_virtual() {
                     h.set_stream_fence(upload_val);
                 }
             }
             for (_, hosted) in &batch.shows {
-                if hosted.sent_submission() == 0 {
+                if hosted.sent_submission() == 0 || hosted.is_virtual() {
                     hosted.set_stream_fence(upload_val);
                 }
             }
@@ -24002,12 +24025,12 @@ impl Host {
                 let inline_upload_val = copy_cmd.as_ref().map(|_| self.alloc_upload_fence());
                 if let Some(upload_val) = inline_upload_val {
                     for s in &seen {
-                        if s.hosted.sent_submission() == 0 {
+                        if s.hosted.sent_submission() == 0 || s.hosted.is_virtual() {
                             s.hosted.set_stream_fence(upload_val);
                         }
                     }
                     for (_, hosted) in &shows {
-                        if hosted.sent_submission() == 0 {
+                        if hosted.sent_submission() == 0 || hosted.is_virtual() {
                             hosted.set_stream_fence(upload_val);
                         }
                     }
@@ -27560,12 +27583,16 @@ impl Host {
     pub(crate) fn tiles_send(&self, unmaps: bool, send: impl FnOnce(&ID3D12CommandQueue)) {
         if unmaps {
             self.graphics_send_scoped(crate::queues::SEND_TILES, false);
-            // Order unmaps behind any in-flight `copy_queue` / `stream_copy_queue` uploads
-            // (e.g. `early_copy_kick` `pieces` copies and `COPY_STREAM` virtual-mip maps/uploads)
-            // so `UpdateTileMappings(NULL)` never overlaps with active DMA into the same reserved
-            // buffer or texture (`id=1047`).
+            // Order unmaps behind in-flight `copy_queue` uploads and already-submitted
+            // `stream_copy_queue` uploads (`upload_submitted`) without synchronously
+            // blocking `larp-submit` behind `LARP_COPY_STREAM_MAX_FLYING` backlog;
+            // under `LARP_D3D12_DEBUG=1` drain all queued uploads for strict `id=1047`.
             self.behind_copies(crate::queues::GRAPHICS);
-            self.behind_upload_all(crate::queues::GRAPHICS);
+            if d3d12_debug() {
+                self.behind_upload_all(crate::queues::GRAPHICS);
+            } else {
+                self.behind_upload_submitted(crate::queues::GRAPHICS);
+            }
         } else {
             if tiles_after_copies_enabled(self.is_amd()) {
                 self.behind_copies(crate::queues::GRAPHICS);
@@ -46491,9 +46518,9 @@ mod hold_freed_ns3_1_2_tests {
     use super::hold_freed_asked;
 
     #[test]
-    fn hold_freed_defaults_on_and_honors_disable_switch() {
-        assert!(hold_freed_asked(None, true));
-        assert!(hold_freed_asked(Some(OsStr::new("")), true));
+    fn hold_freed_defaults_off_and_honors_explicit_overrides() {
+        assert!(!hold_freed_asked(None, false));
+        assert!(!hold_freed_asked(Some(OsStr::new("")), false));
         for on in ["1", "on", "TRUE", "yes"] {
             assert!(hold_freed_asked(Some(OsStr::new(on)), false), "{on}");
         }
