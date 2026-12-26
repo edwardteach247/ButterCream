@@ -1161,18 +1161,20 @@ impl LoaderLock {
 /// connected, PlayStation symbols for a DualSense/DS4, else Xbox prompts.
 /// Switches live mid-game via `gameinput` as controllers connect or disconnect.
 fn auto_prompt_style() -> larp_game::prompts::Style {
-    use larp_hle::modules::gameinput::{self, mouse::ControlsMode};
+    use larp_hle::modules::gameinput::{self, ConnectedPad, mouse::ControlsMode};
     let mode = gameinput::mouse::controls_mode();
+    let sdl_pad = gameinput::prompt_pad();
+    let ps_present = || sdl_pad == ConnectedPad::PlayStation || gameinput::playstation_pad_present();
     let style = if mode != ControlsMode::Mnk
-        && !gameinput::playstation_pad_present()
-        && gameinput::switch_pad_present()
+        && !ps_present()
+        && (sdl_pad == ConnectedPad::Nintendo || gameinput::switch_pad_present())
     {
         larp_game::prompts::Style::Nintendo
     } else {
         pick_prompt_style(
             mode,
-            gameinput::playstation_pad_present,
-            gameinput::xinput_pad_present,
+            ps_present,
+            || sdl_pad == ConnectedPad::Xbox || gameinput::xinput_pad_present(),
         )
     };
     tracing::info!(

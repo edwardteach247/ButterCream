@@ -332,6 +332,11 @@ pub fn switch_pad_present() -> bool {
     }
 }
 
+/// Returns the prompt-button family of the currently preferred SDL/HID controller (`W19A-4 #2`).
+pub fn prompt_pad() -> ConnectedPad {
+    sdl::prompt_pad()
+}
+
 /// Whether PlayStation capacitive touchpad world-map navigation should keep `mapmouse` hooked.
 pub(crate) fn playstation_touchpad_map_enabled() -> bool {
     playstation::touchpad_map_enabled()

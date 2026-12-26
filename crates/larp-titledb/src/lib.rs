@@ -161,6 +161,10 @@ pub enum SymbolId {
     RageSpinLockSlow,
     RageSpinLockAcquired,
     RagePauseLeaf,
+    // NS3-6.1 (W18E-1): verified retail 1.0.2.1 live Shadow Sharpness & Sun Reach constants.
+    ShadowSharpness0,
+    ShadowSharpness1,
+    SunReachConst,
 }
 
 impl SymbolId {
@@ -714,6 +718,34 @@ pub const RETAIL_1_0_2_1_SYMBOLS: &[SymbolEntry] = &[
         rva: 0x04F4_B620,
         prologue_mask: exact_bytes![0xF3, 0x90, 0xC3],
         subsystem: Subsystem::Scheduler,
+    },
+    // NS3-6.1 (W18E-1): live Shadow Sharpness & Sun Reach retail 1.0.2.1 sites.
+    SymbolEntry {
+        id: SymbolId::ShadowSharpness0,
+        name: "shadow_sharpness_0",
+        rva: 0x0097_FEB0,
+        prologue_mask: exact_bytes![
+            0xC5, 0xFA, 0x59, 0x05, 0x68, 0xBF, 0x7D, 0x05,
+            0xE9, 0x83, 0x09, 0x5C, 0x05, 0xCC, 0xCC, 0xCC
+        ],
+        subsystem: Subsystem::Graphics,
+    },
+    SymbolEntry {
+        id: SymbolId::ShadowSharpness1,
+        name: "shadow_sharpness_1",
+        rva: 0x0097_EB10,
+        prologue_mask: exact_bytes![
+            0xC5, 0xFA, 0x59, 0x05, 0x08, 0xD3, 0x7D, 0x05,
+            0xC5, 0xF8, 0x28, 0xB6, 0x60, 0x2E, 0x00, 0x00
+        ],
+        subsystem: Subsystem::Graphics,
+    },
+    SymbolEntry {
+        id: SymbolId::SunReachConst,
+        name: "sun_reach_const",
+        rva: 0x0615_BE20,
+        prologue_mask: exact_bytes![0x35, 0xFA, 0x0E, 0x3C, 0x60, 0x0B, 0x63, 0x3B],
+        subsystem: Subsystem::Graphics,
     },
 ];
 
@@ -1755,10 +1787,10 @@ mod tests {
 
     #[test]
     fn all_retail_1_0_2_1_symbols_have_non_empty_prologues() {
-        assert_eq!(RETAIL_1_0_2_1_SYMBOLS.len(), 60);
+        assert_eq!(RETAIL_1_0_2_1_SYMBOLS.len(), 63);
         assert!(
             RETAIL_1_0_2_1_SYMBOLS.iter().all(|s| !s.prologue_mask.is_empty()),
-            "all 60 retail 1.0.2.1 TitleDB entries must carry a non-empty prologue_mask"
+            "all 63 retail 1.0.2.1 TitleDB entries must carry a non-empty prologue_mask"
         );
 
         let db = TitleDb::retail_1_0_2_1();

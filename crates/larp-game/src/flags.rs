@@ -815,6 +815,11 @@ define_larp_flags! {
     "LARP_MDEI_DIRECT_NO_SOLO" => FlagCategory::BurnIn { expires: "8.0" },
     "LARP_MDEI_PASS_HOIST" => FlagCategory::BurnIn { expires: "8.0" },
     "LARP_MDEI_SCOPED_HAZARD" => FlagCategory::BurnIn { expires: "8.0" },
+    // Wave NS3-4 + NS3-6.1 runtime flags.
+    "LARP_JOB_WAIT_MODE" => FlagCategory::BurnIn { expires: "8.0" },
+    "LARP_P78_DELTA_VERIFY" => FlagCategory::DiagOnly,
+    "LARP_IMPULSE_WHEELS" => FlagCategory::BurnIn { expires: "8.0" },
+    "LARP_SCRIPT_ROUTE_TRAFFIC" => FlagCategory::DiagOnly,
 }
 
 /// Shared runtime-only environment-variable prefixes excluded from both
