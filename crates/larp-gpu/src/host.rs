@@ -1327,6 +1327,7 @@ enum CopyJob {
     FrameTiles {
         ops: Vec<crate::sparse::Op>,
         wait_tiles_fence: u64,
+        wait_gfx_fence: u64,
         signal_copy_val: u64,
     },
     #[allow(dead_code)]
@@ -1378,6 +1379,63 @@ enum CopyJob {
 // SAFETY: D3D12 resources, heaps, `OwnedSend`, `heapfeed::Queued`, `CopyUp`,
 // `StagedDirectory`, `Upload`, and `sparse::Op` are free-threaded / exclusively owned.
 unsafe impl Send for CopyJob {}
+
+/// Whether sparse tile `UpdateTileMappings` may run asynchronously on a copy
+/// queue: matches `send_virtual_tex_maps` by disabling cross-queue tile maps
+/// under `LARP_D3D12_DEBUG=1` so `d3d12sdklayers` never flags `id=1047`.
+#[inline]
+const fn should_route_tiles_async(feature_on: bool, async_copy_submit: bool, d3d12_debug: bool) -> bool {
+    feature_on && async_copy_submit && !d3d12_debug
+}
+
+/// Clamps the per-submission `copy_fence` wait limit so trailing copy-skipping
+/// (`C10-3`) never bypasses slab-zero flushes or queued geometry
+/// `UpdateTileMappings` (`geo_tiles_copy_fence`, `id=1047`).
+#[inline]
+const fn clamp_copy_wait_limit(
+    copy_wait_limit: u64,
+    slab_zeros_fence: u64,
+    geo_tiles_copy_fence: u64,
+) -> u64 {
+    let a = if copy_wait_limit > slab_zeros_fence {
+        copy_wait_limit
+    } else {
+        slab_zeros_fence
+    };
+    if a > geo_tiles_copy_fence {
+        a
+    } else {
+        geo_tiles_copy_fence
+    }
+}
+
+#[cfg(test)]
+mod tiles_sync_tests {
+    use super::{clamp_copy_wait_limit, should_route_tiles_async};
+
+    #[test]
+    fn copy_wait_limit_clamps_to_slab_zeros_and_geo_tiles_copy_fence() {
+        // Bounded C10-3 prefix is raised to geo_tiles_copy_fence when higher.
+        assert_eq!(clamp_copy_wait_limit(10, 5, 17), 17);
+        // Slab zeros higher than both wins.
+        assert_eq!(clamp_copy_wait_limit(10, 22, 17), 22);
+        // Higher copy_wait_limit (including u64::MAX) is preserved.
+        assert_eq!(clamp_copy_wait_limit(30, 22, 17), 30);
+        assert_eq!(clamp_copy_wait_limit(u64::MAX, 22, 17), u64::MAX);
+        // Zero geo/slab fences leave copy_wait_limit untouched.
+        assert_eq!(clamp_copy_wait_limit(0, 0, 0), 0);
+        assert_eq!(clamp_copy_wait_limit(8, 0, 0), 8);
+    }
+
+    #[test]
+    fn async_tile_routing_gates_on_feature_async_copy_and_d3d12_debug() {
+        assert!(should_route_tiles_async(true, true, false));
+        assert!(!should_route_tiles_async(true, true, true));
+        assert!(!should_route_tiles_async(true, false, false));
+        assert!(!should_route_tiles_async(false, true, false));
+        assert!(!should_route_tiles_async(false, false, true));
+    }
+}
 
 /// Copy-queue allocator leases and owned upload/buffer payloads retired strictly
 /// when `copy_fence` (or `stream_copy_fence`) reaches `fence_val` — NEVER gated
@@ -1915,6 +1973,7 @@ fn copy_submit_worker(is_stream_worker: bool) {
             CopyJob::FrameTiles {
                 mut ops,
                 wait_tiles_fence,
+                wait_gfx_fence,
                 signal_copy_val,
             } => {
                 if wait_tiles_fence > host.tiles_waited.load(Ordering::Relaxed) {
@@ -1924,6 +1983,22 @@ fn copy_submit_worker(is_stream_worker: bool) {
                         fail(format_args!("the copy queue could not wait for tile unmaps ({e})"));
                     }
                     host.copy_waited_on_tiles.store(true, Ordering::Relaxed);
+                }
+                if wait_gfx_fence > 0
+                    && should_emit_queue_wait(
+                        d3d12_debug(),
+                        fence_completed_value(&host.fences[crate::queues::GRAPHICS]),
+                        wait_gfx_fence,
+                    )
+                {
+                    // SAFETY: explicit Wait on host.fences[GRAPHICS] snapshotted at FrameTiles
+                    // enqueue (strictly before `signal_copy_val` was published) so geometry
+                    // `UpdateTileMappings` never races in-flight GRAPHICS draws (`id=1047`).
+                    if let Err(e) = unsafe {
+                        queue_wait(&host.copy_queue, &host.fences[crate::queues::GRAPHICS], wait_gfx_fence)
+                    } {
+                        fail(format_args!("the copy queue could not wait for graphics geometry readers ({e})"));
+                    }
                 }
                 crate::sparse::update_ops(&host.copy_queue, &mut ops);
                 // SAFETY: our frame copy queue and its fence.
@@ -27560,7 +27635,7 @@ impl Host {
         if ops.is_empty() {
             return;
         }
-        if rt_tiles_copy_queue_on() && async_copy_submit_on() {
+        if should_route_tiles_async(rt_tiles_copy_queue_on(), async_copy_submit_on(), d3d12_debug()) {
             let wait_buildq = crate::rt::buildq::current_fence_for_wait();
             let wait_tiles_fence = self.tiles_sent.load(Ordering::Acquire);
             let wait_host_rt = [
@@ -27579,6 +27654,9 @@ impl Host {
         }
         self.tiles_send(false, |q| crate::sparse::update_ops(q, &mut ops));
         self.note_rt_graphics_tiles();
+        if d3d12_debug() {
+            self.geometry_tiles_sent();
+        }
     }
 
     /// Orders host queue `queue` behind any pending RT new-tile mappings on `copy_queue`
@@ -27592,16 +27670,15 @@ impl Host {
         if target == 0 {
             return None;
         }
-        // Wave B.3 (Wall V2-11): apply `COPY_WAIT_BEFORE_SIGNAL` to `rt_tiles_fence`
-        // and elide completed GPU fence waits in Release (`!d3d12_debug()`).
-        if !copy_wait_before_signal_on() {
-            self.wait_copy_submitted(0, 0, target, 0);
-        }
+        // Always drain `rt_tiles_submitted >= target` (1 Acquire load fast-path when
+        // already submitted) so `queue` and `rt::buildq` never issue Wait-before-Signal
+        // ahead of `larp-copy-submit`'s `UpdateTileMappings` + `Signal` (`id=1047`).
+        self.wait_copy_submitted(0, 0, target, 0);
         if target > self.rt_tiles_waited[queue].load(Ordering::Relaxed) {
             if d3d12_debug() || fence_completed_value(&self.rt_tiles_fence) < target {
                 self.queue_op(queue);
                 let _qlock = if queue == crate::queues::GRAPHICS { lock_graphics_queue() } else { None };
-                // SAFETY: our host queue and RT tiles fence already queued/signalled on `larp-copy-submit`.
+                // SAFETY: our host queue and RT tiles fence already signalled on `larp-copy-submit`.
                 if let Err(e) = unsafe { queue_wait(&self.queues[queue], &self.rt_tiles_fence, target) } {
                     fail(format_args!("a host queue could not wait for RT tile mappings ({e})"));
                 }
@@ -27618,15 +27695,22 @@ impl Host {
         if ops.is_empty() {
             return;
         }
-        if async_copy_submit_on() {
+        if should_route_tiles_async(true, async_copy_submit_on(), d3d12_debug()) {
             let wait_tiles_fence = self.tiles_sent.load(Ordering::Acquire);
+            let wait_gfx_fence = self.signalled[crate::queues::GRAPHICS].load(Ordering::Acquire);
             let signal_copy_val = self.copy_queued.fetch_add(1, Ordering::AcqRel) + 1;
             self.geo_tiles_copy_fence.fetch_max(signal_copy_val, Ordering::Release);
             enqueue_copy_job(CopyJob::FrameTiles {
                 ops,
                 wait_tiles_fence,
+                wait_gfx_fence,
                 signal_copy_val,
             });
+            return;
+        }
+        if d3d12_debug() {
+            self.tiles_send(false, |q| crate::sparse::update_ops(q, &mut ops));
+            self.geometry_tiles_sent();
             return;
         }
         let value = self.tiles_sent.load(Ordering::Acquire);
@@ -27637,6 +27721,19 @@ impl Host {
             {
                 fail(format_args!("the copy queue could not wait for tile unmaps ({e})"));
             }
+        }
+        let gfx_value = self.signalled[crate::queues::GRAPHICS].load(Ordering::Acquire);
+        if gfx_value > 0
+            && should_emit_queue_wait(
+                d3d12_debug(),
+                fence_completed_value(&self.fences[crate::queues::GRAPHICS]),
+                gfx_value,
+            )
+            && let Err(e) = unsafe {
+                queue_wait(&self.copy_queue, &self.fences[crate::queues::GRAPHICS], gfx_value)
+            }
+        {
+            fail(format_args!("the copy queue could not wait for graphics geometry readers ({e})"));
         }
         crate::submitzones::host(|| crate::sparse::update_ops(&self.copy_queue, &mut ops));
         COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
@@ -30133,7 +30230,11 @@ impl Host {
                 {
                     slab_zeros_fence = slab_zeros_fence.max(fence);
                 }
-                let copy_wait_limit = copy_wait_limit.max(slab_zeros_fence);
+                let copy_wait_limit = clamp_copy_wait_limit(
+                    copy_wait_limit,
+                    slab_zeros_fence,
+                    self.geo_tiles_copy_fence.load(Ordering::Acquire),
+                );
                 let _ = self.behind_copies_up_to(queue, copy_wait_limit);
                 let _ = self.behind_upload(queue);
                 let rt_tiles_wait = if has_rt_work {

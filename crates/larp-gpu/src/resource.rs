@@ -2623,7 +2623,15 @@ fn hosted_make<'a>(this: This, r: &'a Resource) -> Option<&'a Made> {
         Backing::Address(at) if !r.host.placed.load(Relaxed) => at as usize,
         _ => 0,
     };
-    let Some((texture, casts, aliased, pool_token)) = host_texture(&r.desc, layout, clear, Some(&r.host.casts), at) else {
+    let Some(HostTextureMade {
+        texture,
+        casts,
+        aliased,
+        pooled,
+        already_placedrt_cleared,
+        pool_token,
+    }) = host_texture(&r.desc, layout, clear, Some(&r.host.casts), at)
+    else {
         r.host.refused.store(true, Relaxed);
         return None;
     };
@@ -2679,11 +2687,15 @@ fn hosted_make<'a>(this: This, r: &'a Resource) -> Option<&'a Made> {
         }
     }
     host.promoted_rt = host.in_alias_pool && (r.desc.flags & 1) == 0 && (host.flags & 1) != 0;
-    if host.pool_token.is_some()
-        && crate::poolheap::not_zeroed_enabled()
-        && (host.flags & 3) != 0
-    {
-        host.needs_birth_discard.store(true, std::sync::atomic::Ordering::Release);
+    if placed_rtds_needs_birth_init(aliased, pooled, host.flags, already_placedrt_cleared) {
+        // Enqueue a one-time birth `DiscardResource` on `PreBatch` so placed/aliased/pooled
+        // RT/DS textures (including `poolheap::shared_depth` and `texheap` where
+        // `pool_token` is `None`) are initialized BEFORE any `CopyTextureRegion` /
+        // `CopyResource` (`id=1422`), falling back to barrier-time `needs_birth_discard`
+        // only if the initial layout is not DIRECT-compatible.
+        if !crate::placedrt::enqueue_birth_discard(&host.texture, host.flags, layout) {
+            host.needs_birth_discard.store(true, std::sync::atomic::Ordering::Release);
+        }
     }
     if !casts.is_empty() {
         use crate::formatviews::{N, add};
@@ -3768,6 +3780,31 @@ fn pool_clear_value(title: Option<[u32; 5]>, d: &ResourceDesc) -> Option<[u32; 5
     })
 }
 
+struct HostTextureMade {
+    texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    casts: Box<[u32]>,
+    aliased: bool,
+    pooled: bool,
+    already_placedrt_cleared: bool,
+    pool_token: Option<crate::poolheap::PlacementToken>,
+}
+
+/// Whether a newly created placed/aliased/pooled RT or DS texture needs a
+/// one-time birth `DiscardResource` on `PreBatch` (`id=1422`): true for ALL
+/// placed/aliased/pooled textures (`poolheap`, `poolheap::shared_depth`,
+/// `texheap`) with `ALLOW_RENDER_TARGET` (1) or `ALLOW_DEPTH_STENCIL` (2)
+/// unless `placedrt::make` already enqueued a discard+clear.
+#[inline]
+const fn placed_rtds_needs_birth_init(
+    aliased: bool,
+    pooled: bool,
+    flags: u32,
+    already_placedrt_cleared: bool,
+) -> bool {
+    const RT_DS_MASK: u32 = 1 | 2;
+    !already_placedrt_cleared && (aliased || pooled) && (flags & RT_DS_MASK) != 0
+}
+
 /// A host texture like the title's: same description, in GPU memory,
 /// without the console's layout and flags. With the formats outside its
 /// family it is castable to (`crate::formatviews::casts_for`; `title`: the
@@ -3786,12 +3823,7 @@ fn host_texture(
     clear: *const c_void,
     title: Option<&[u32]>,
     at: usize,
-) -> Option<(
-    windows::Win32::Graphics::Direct3D12::ID3D12Resource,
-    Box<[u32]>,
-    bool,
-    Option<crate::poolheap::PlacementToken>,
-)> {
+) -> Option<HostTextureMade> {
     // (The description it is made with: [`host_desc`].)
     use windows::Win32::Graphics::Direct3D12::*;
     if desc.dimension == BUFFER {
@@ -3857,9 +3889,21 @@ fn host_texture(
         let _zone = larp_tracy::zone!("host texture: placed in a heap");
         let state = D3D12_RESOURCE_STATES(crate::host::legal_for(d.flags, crate::host::texture_state(state)) as i32);
         let (texture, _bytes) = crate::texheap::texture(host, (&raw const d).cast(), state)?;
+        let birth_done = if placed_rtds_needs_birth_init(false, true, d.flags, false) {
+            crate::placedrt::enqueue_birth_discard_legacy(&texture, d.flags, state)
+        } else {
+            false
+        };
         name(&texture, false);
         crate::host::note_texture(what, &texture);
-        return Some((texture, Box::default(), false, None));
+        return Some(HostTextureMade {
+            texture,
+            casts: Box::default(),
+            aliased: false,
+            pooled: true,
+            already_placedrt_cleared: birth_done,
+            pool_token: None,
+        });
     };
     let device = host.device10()?;
     let mut casts = crate::formatviews::casts_for(d.format, d.flags, d.sample_count, title);
@@ -3885,6 +3929,7 @@ fn host_texture(
     };
     let pooled = std::cell::Cell::new(false);
     let aliased_pool = std::cell::Cell::new(false);
+    let placedrt_cleared = std::cell::Cell::new(false);
     let in_alias_pool = at != 0 && crate::regions::pool_range_of(at).is_some();
     // `#6604` / `V3-4.3` / `W9A+-2` S3: promote clearable single-sample UAV alias-pool
     // members (pooled or committed when `s3_fast_clear_enabled()`) with `ALLOW_RENDER_TARGET`
@@ -4003,6 +4048,7 @@ fn host_texture(
             }
             crate::hostmem::heap(crate::hostmem::Pool::Textures, &p.heap);
             pooled.set(true);
+            placedrt_cleared.set(true);
             return Ok(Some(p.texture));
         }
         let _zone = larp_tracy::zone!("host texture: CreateCommittedResource3");
@@ -4128,7 +4174,14 @@ fn host_texture(
                 crate::ui_half::halved(&t);
             }
             let token = pool_token.filter(|_| aliased_pool.get());
-            Some((t, casts.into_boxed_slice(), aliased_pool.get(), token))
+            Some(HostTextureMade {
+                texture: t,
+                casts: casts.into_boxed_slice(),
+                aliased: aliased_pool.get(),
+                pooled: pooled.get(),
+                already_placedrt_cleared: placedrt_cleared.get(),
+                pool_token: token,
+            })
         }
         made => {
             tracing::warn!(error = ?made.err(), desc = ?d, layout = state, "no host texture");
@@ -5013,6 +5066,9 @@ pub(crate) fn placed_host_texture(desc: &[u32; 14]) -> Option<(windows::Win32::G
         )
     };
     let (texture, bytes) = crate::texheap::texture_placed(host, (&raw const d).cast(), state)?;
+    if placed_rtds_needs_birth_init(false, true, d.flags, false) {
+        crate::placedrt::enqueue_birth_discard_legacy(&texture, d.flags, state);
+    }
     crate::host::name(&texture, || format!("texture {}x{} f{} flags {:#x}", d.width, d.height, d.format, d.flags));
     crate::host::note_texture("placed texture", &texture);
     Some((texture, bytes))
@@ -6505,5 +6561,31 @@ mod layout_cache_tests {
             PLACED_TEXTURES.lock().unwrap().remove(&(addr, key));
             assert_eq!(resource_release(view), 0);
         }
+    }
+
+    #[test]
+    fn birth_init_eligibility_covers_texheap_and_shared_depth_rtds() {
+        const RT: u32 = 1;
+        const DS: u32 = 2;
+        const UAV: u32 = 4;
+
+        // poolheap::shared_depth (aliased=true, pooled=true, pool_token=None) depth texture -> eligible.
+        assert!(placed_rtds_needs_birth_init(true, true, DS, false));
+        // poolheap RT / S3-promoted RT (aliased=true, pooled=true) -> eligible.
+        assert!(placed_rtds_needs_birth_init(true, true, RT, false));
+        assert!(placed_rtds_needs_birth_init(true, true, RT | UAV, false));
+        // texheap placed RT/DS (aliased=false, pooled=true, pool_token=None) -> eligible.
+        assert!(placed_rtds_needs_birth_init(false, true, RT, false));
+        assert!(placed_rtds_needs_birth_init(false, true, DS, false));
+        // Non-RT/DS pooled/aliased textures (pure SRV or pure UAV) -> NOT eligible.
+        assert!(!placed_rtds_needs_birth_init(true, true, 0, false));
+        assert!(!placed_rtds_needs_birth_init(true, true, UAV, false));
+        assert!(!placed_rtds_needs_birth_init(false, true, 0, false));
+        assert!(!placed_rtds_needs_birth_init(false, true, UAV, false));
+        // Committed OS-zeroed RT/DS (aliased=false, pooled=false) -> NOT eligible.
+        assert!(!placed_rtds_needs_birth_init(false, false, RT, false));
+        assert!(!placed_rtds_needs_birth_init(false, false, DS, false));
+        // placedrt::make already enqueued discard+clear -> do not double-enqueue.
+        assert!(!placed_rtds_needs_birth_init(false, true, RT, true));
     }
 }
