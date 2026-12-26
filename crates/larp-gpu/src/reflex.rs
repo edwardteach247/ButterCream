@@ -72,6 +72,7 @@ use std::time::Instant;
 
 use windows::core::Interface;
 
+pub(crate) mod gpu_timer;
 pub(crate) mod pace;
 pub(crate) mod pclstats;
 pub(crate) mod present_pacer;
@@ -277,6 +278,17 @@ pub(crate) fn is_sleep_pacing() -> bool {
 #[inline]
 pub(crate) fn has_limit() -> bool {
     LIMIT_GIVEN.load(Relaxed) > 0
+}
+
+/// True when NVAPI Reflex latency polling is actively supplying hardware GPU
+/// timestamps to `present_pacer::note_hw_gpu_us()`. False on AMD, Intel, Wine
+/// without Reflex, `LARP_REFLEX=off`, or `LARP_REFLEX_POLL=0`.
+#[inline]
+pub(crate) fn supplies_hw_gpu_timestamps() -> bool {
+    latency_poll_enabled()
+        && ACTIVE_ATOMIC.load(Relaxed)
+        && GIVEN.load(Relaxed) != Mode::Off as u8
+        && API.get().is_some_and(Result::is_ok)
 }
 
 /// Asks for `mode`, from any thread at any time.

@@ -709,6 +709,8 @@ pub(crate) struct Host {
     /// (`host/neutral.rs`, prevents green YCoCg/normal loading flashes).
     neutral: OnceLock<ID3D12Resource>,
     neutral_init: Mutex<()>,
+    /// `NS3-0.8`: 4-slot 64-byte hardware GPU timestamp ring for non-Reflex Mode B pacing.
+    pacer_gpu_timer: crate::reflex::gpu_timer::PacerGpuTimer,
 }
 
 // SAFETY: D3D12 devices, queues, fences and descriptor heaps are
@@ -7351,6 +7353,7 @@ fn create() -> windows::core::Result<Host> {
             uma,
             neutral,
             neutral_init: Mutex::new(()),
+            pacer_gpu_timer: crate::reflex::gpu_timer::PacerGpuTimer::new(),
         };
         crate::pipeline::make::init_warm_pipeline_release(host.nvidia_driver_version());
         if let Some(ref adapter) = host.adapter
@@ -29778,6 +29781,40 @@ impl Host {
                 pre_vec.extend(card_pre_exec);
                 sends_mask |= ScopedSendTracker::effective_mask(crate::queues::SEND_COPIES, scoped_sends);
             }
+            if is_graphics
+                && !crate::draw::is_null_exec()
+                && (!lists.is_empty() || !pre_vec.is_empty())
+                && let Some(slot) = self.pacer_gpu_timer.try_begin_slot(
+                    &self.device,
+                    &self.queues[crate::queues::GRAPHICS],
+                    &self.fences[crate::queues::GRAPHICS],
+                    cur_frame,
+                )
+            {
+                if let Some(small) = self.small_list() {
+                    if self.pacer_gpu_timer.record_begin_on_list(&small.1.list, slot) {
+                        // SAFETY: caller owns the open `DIRECT` list and closes it before submit.
+                        match unsafe { small.1.list.Close() } {
+                            Ok(()) => {
+                                let begin_list: ID3D12CommandList = small.1.list.clone().into();
+                                keep_small(this_submission, small, Vec::new());
+                                pre_vec.insert(0, Some(begin_list));
+                            }
+                            Err(e) => {
+                                tracing::debug!(error = %e, "gpu_timer: begin list close failed");
+                                self.pacer_gpu_timer.cancel_begin_slot(slot);
+                            }
+                        }
+                    } else {
+                        // SAFETY: close unused empty list before returning it to `SMALL_LISTS`.
+                        let _ = unsafe { small.1.list.Close() };
+                        keep_small(this_submission, small, Vec::new());
+                        self.pacer_gpu_timer.cancel_begin_slot(slot);
+                    }
+                } else {
+                    self.pacer_gpu_timer.cancel_begin_slot(slot);
+                }
+            }
             if !pre_vec.is_empty() {
                 pre_count = pre_vec.len();
                 pre_sends_mask = sends_mask;
@@ -41592,6 +41629,11 @@ impl Host {
             {
                 copy.hold(Box::new(panel.clone()));
             }
+            let pacer_timer_slot = if !pq_live && !crate::draw::is_null_exec() {
+                self.pacer_gpu_timer.record_end_on_list(list)
+            } else {
+                None
+            };
             copy.close();
             std::mem::forget(abort_list_guard);
             let copy_t0 = crate::hitch::enabled().then(std::time::Instant::now);
@@ -41653,7 +41695,12 @@ impl Host {
                 },
             );
             if !pq_live && !crate::draw::is_null_exec() {
-                record_present_gfx_fence(self.signalled[crate::queues::GRAPHICS].load(Ordering::Acquire));
+                let gfx_fence = self.signalled[crate::queues::GRAPHICS].load(Ordering::Acquire);
+                record_present_gfx_fence(gfx_fence);
+                if let Some(slot) = pacer_timer_slot {
+                    self.pacer_gpu_timer.commit_end_slot(slot, gfx_fence);
+                }
+                self.pacer_gpu_timer.harvest(&self.fences[crate::queues::GRAPHICS]);
                 crate::reflex::present_pacer::note_submit(0);
                 if vblanks::jit_pacer_enabled() {
                     let now_ns = vblanks::jit_pacer_monotonic_ns();

@@ -194,6 +194,12 @@ pub(crate) fn is_actively_pacing() -> bool {
     )
 }
 
+/// Returns the current hardware GPU tail EMA (µs) tracked by [`PresentPacer`].
+#[inline]
+pub(crate) fn gpu_tail_ema_us() -> u64 {
+    PACER.gpu_tail_ema_us.load(Acquire)
+}
+
 fn waitable_tearing_env() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
@@ -885,6 +891,9 @@ pub(crate) fn line() {
     let avg_sleep_us = snap.jit_sleep_us / snap.gate_waits.max(1);
     let waits_per_frame = snap.gate_waits as f64 / snap.submitted_frames.max(1) as f64;
     let inflight = snap.inflight_frames_x100 as f64 / 100.0;
+    let hw_ts_samples = super::gpu_timer::samples_collected();
+    let gpu_ema_us = gpu_tail_ema_us();
+    let active = is_actively_pacing();
     tracing::info!(
         pacer_gate_waits = snap.gate_waits,
         pacer_gate_waits_per_f = format_args!("{waits_per_frame:.2}"),
@@ -896,7 +905,10 @@ pub(crate) fn line() {
         pacer_bubbles_detected = snap.bubbles_detected,
         fence_completions = snap.fence_completions,
         cpu_bound_skips = snap.cpu_bound_skips,
-        "present_pacer (5s): pacer_gate_waits/f={waits_per_frame:.2}, pacer_jit_sleep_us={avg_sleep_us}, pacer_inflight_frames={inflight:.2}, pacer_margin_us={}, mad_cushion_us={}, pacer_bubbles_avoided={}, fence_completions={}, cpu_bound_skips={}",
+        pacer_hw_timestamp_samples = hw_ts_samples,
+        gpu_tail_ema_us = gpu_ema_us,
+        actively_pacing = active,
+        "present_pacer (5s): pacer_gate_waits/f={waits_per_frame:.2}, pacer_jit_sleep_us={avg_sleep_us}, pacer_inflight_frames={inflight:.2}, pacer_margin_us={}, mad_cushion_us={}, pacer_bubbles_avoided={}, fence_completions={}, cpu_bound_skips={}, pacer_hw_timestamp_samples={hw_ts_samples} gpu_tail_ema_us={gpu_ema_us} actively_pacing={active}",
         snap.margin_us,
         snap.mad_cushion_us,
         snap.bubbles_avoided,
