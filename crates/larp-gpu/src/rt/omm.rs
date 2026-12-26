@@ -5714,7 +5714,7 @@ mod tests {
     }
 
     #[test]
-    fn ns3_4_2_four_state_omm_default_and_ada_blackwell_rdna4_matrix() {
+    fn ns3_4_2_four_state_omm_bake_hlsl_zero_isfinite_and_tier_matrix() {
         // Default OMM format is 4-state (`OC1_4_STATE`, 2 bits/micro-tri) with zero `isfinite()` in bake HLSL.
         assert_eq!(bake::parse_omm_format(None), Format::FourState);
         assert_eq!(omm_format_name(), "4-state");

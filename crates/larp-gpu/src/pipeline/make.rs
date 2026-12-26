@@ -12004,7 +12004,8 @@ mod tests {
         // Write a minimal valid DXBC container into `created-shaders.bin`.
         let mut dxbc = vec![0u8; 64];
         dxbc[..4].copy_from_slice(b"DXBC");
-        dxbc[24..28].copy_from_slice(&(dxbc.len() as u32).to_le_bytes());
+        let dxbc_len = dxbc.len() as u32;
+        dxbc[24..28].copy_from_slice(&dxbc_len.to_le_bytes());
         dxbc[32..].fill(0x42);
         let full = blake3::hash(&dxbc);
         let short = u64::from_be_bytes(full.as_bytes()[..8].try_into().unwrap());

@@ -9255,6 +9255,7 @@ mod tests {
                     min_dispatches: 2,
                     min_window_gpu_us: 0,
                     fence_overhead_us: 0,
+                    allow_cross_submit_overlap: false,
                 },
             })
             .expect("lowered frame graph must compile cleanly");

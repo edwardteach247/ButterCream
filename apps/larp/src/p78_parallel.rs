@@ -5283,13 +5283,13 @@ mod upstream_soa_tests {
 
         // Verify `stub_647a_lock_and_load` uses TTAS (`cmp [lock], 0` read-spin before `xchg`)
         // and decodes cleanly with zero invalid instructions.
-        let base = 0x1_4000_0000usize;
-        let mut cw = CodeWriter::new(base, 0x200);
-        let lock_addr = base + 0x1000;
-        let bss_addr = base + 0x2000;
+        let stub_va = 0x1_4000_0000usize;
+        let mut cw = CodeWriter::new(stub_va, 0x200);
+        let lock_addr = stub_va + 0x1000;
+        let bss_addr = stub_va + 0x2000;
         let entry = emit_647a_ttas_lock_and_load(&mut cw, lock_addr, bss_addr).unwrap();
-        assert_eq!(entry, base);
-        let mut dec = Decoder::with_ip(64, &cw.buf, base as u64, DecoderOptions::NONE);
+        assert_eq!(entry, stub_va);
+        let mut dec = Decoder::with_ip(64, &cw.buf, stub_va as u64, DecoderOptions::NONE);
         let mut saw_xchg = false;
         let mut saw_cmp = false;
         let mut saw_pause = false;
