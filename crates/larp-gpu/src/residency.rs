@@ -81,6 +81,7 @@ fn stepped_priority(priority: Priority, bytes: u64) -> D3D12_RESIDENCY_PRIORITY 
 }
 
 /// Never demotes an already-assigned priority (`W20A-7`).
+#[cfg(test)]
 #[inline]
 fn never_demote(current: D3D12_RESIDENCY_PRIORITY, requested: D3D12_RESIDENCY_PRIORITY) -> D3D12_RESIDENCY_PRIORITY {
     if (requested.0 as u32) < (current.0 as u32) {
@@ -92,8 +93,6 @@ fn never_demote(current: D3D12_RESIDENCY_PRIORITY, requested: D3D12_RESIDENCY_PR
 
 /// Stage 0 counter: `>= HIGH` priority calls issued with `W20A-7` stepping.
 static HIGH_STEPPED: AtomicU64 = AtomicU64::new(0);
-/// Stage 0 counter: attempted demotions blocked by [`never_demote`].
-static DEMOTIONS_BLOCKED: AtomicU64 = AtomicU64::new(0);
 
 /// Cleared once the runtime says it lacks `ID3D12Device1` or `SetResidencyPriority`.
 static SUPPORTED: AtomicBool = AtomicBool::new(true);
@@ -1012,8 +1011,15 @@ pub(crate) fn set_resource(device: &ID3D12Device, resource: &ID3D12Resource, pri
         0
     };
     let effective = stepped_priority(priority, bytes);
-    if (effective.0 as u32) >= (D3D12_RESIDENCY_PRIORITY_HIGH.0 as u32) {
-        HIGH_STEPPED.fetch_add(1, Ordering::Relaxed);
+    if (effective.0 as u32) >= (D3D12_RESIDENCY_PRIORITY_HIGH.0 as u32)
+        && HIGH_STEPPED.fetch_add(1, Ordering::Relaxed) == 0
+    {
+        tracing::info!(
+            priority = ?priority,
+            bytes,
+            raw_priority = format_args!("{:#x}", effective.0 as u32),
+            "residency: UAV/RT/DSV >= HIGH stepped priority active (W20A-7)"
+        );
     }
     if let Ok(pageable) = resource.cast::<ID3D12Pageable>() {
         set_pageable_raw(device, &pageable, effective, priority);
@@ -1032,29 +1038,19 @@ pub(crate) fn set_heap(device: &ID3D12Device, heap: &ID3D12Heap, priority: Prior
         0
     };
     let effective = stepped_priority(priority, bytes);
-    if (effective.0 as u32) >= (D3D12_RESIDENCY_PRIORITY_HIGH.0 as u32) {
-        HIGH_STEPPED.fetch_add(1, Ordering::Relaxed);
+    if (effective.0 as u32) >= (D3D12_RESIDENCY_PRIORITY_HIGH.0 as u32)
+        && HIGH_STEPPED.fetch_add(1, Ordering::Relaxed) == 0
+    {
+        tracing::info!(
+            priority = ?priority,
+            bytes,
+            raw_priority = format_args!("{:#x}", effective.0 as u32),
+            "residency: UAV/RT/DSV >= HIGH stepped priority active (W20A-7)"
+        );
     }
     if let Ok(pageable) = heap.cast::<ID3D12Pageable>() {
         set_pageable_raw(device, &pageable, effective, priority);
     }
-}
-
-/// Keeps a previously assigned `>= HIGH` priority if a caller tries to lower it.
-#[allow(dead_code)]
-pub(crate) fn raise_resource_monotonic(
-    device: &ID3D12Device,
-    resource: &ID3D12Resource,
-    previous: Priority,
-    requested: Priority,
-) -> Priority {
-    let kept = never_demote(previous.raw(), requested.raw());
-    if kept.0 != requested.raw().0 {
-        DEMOTIONS_BLOCKED.fetch_add(1, Ordering::Relaxed);
-        return previous;
-    }
-    set_resource(device, resource, requested);
-    requested
 }
 
 fn set_pageable_raw(

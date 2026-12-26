@@ -954,8 +954,8 @@ pub(crate) fn bound_split(list: &HostList, src: (&ID3D12Resource, u64)) -> Optio
     let bytes = u64::from(SPLIT) * PART_BYTES;
     let (dst, at) = list.indirect_slot(bytes)?;
     let ok = clamp_into_at(list, c, (&dst, at), budget, src, None, spec, IN_PARTS);
-    if ok {
-        RAY_LIST_SPLITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if ok && RAY_LIST_SPLITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
+        tracing::info!("indirect: >65,535-group ray-list dispatch split active (W20A-2)");
     }
     ok.then_some((dst, at))
 }
@@ -1577,6 +1577,7 @@ pub(crate) fn report_corner_indirect_stats() {
         corner_midpass_chunks,
         corner_midpass_draws,
         corner_midpass_overflows,
+        ray_list_splits = RAY_LIST_SPLITS.load(std::sync::atomic::Ordering::Relaxed),
         corner_prepass_rej_drawn = rej[CornerPrepassReject::Drawn as usize],
         corner_prepass_rej_epoch = rej[CornerPrepassReject::Epoch as usize],
         corner_prepass_rej_kill = rej[CornerPrepassReject::KillOrUav as usize],

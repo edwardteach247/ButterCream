@@ -1758,8 +1758,13 @@ impl Plan {
             .collect();
         let ended = if hit_record_ends() {
             let entries = ended_entries(&table_used);
-            if !entries.is_empty() {
-                HIT_RECORD_ENDS_APPLIED.fetch_add(entries.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            if !entries.is_empty()
+                && HIT_RECORD_ENDS_APPLIED.fetch_add(entries.len() as u64, std::sync::atomic::Ordering::Relaxed) == 0
+            {
+                tracing::info!(
+                    entries = entries.len(),
+                    "descriptors: first bounded 64 B ray-hit paint view plan applied (LARP_HIT_RECORD_ENDS=0 disables)"
+                );
             }
             entries
         } else {

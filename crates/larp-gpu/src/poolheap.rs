@@ -3166,6 +3166,7 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         poolheap_alias_saved_mib = saved_bytes >> 20,
         rg_transient_alias = rg_transient_alias_on(),
         rr_gbuffer_excluded,
+        uint_small_isolated = UINT_SMALL_ISOLATED.load(Relaxed),
         heaps = heaps.len(),
         "alias pool: layout complete (poolheap_alias_saved_mib={})",
         saved_bytes >> 20,
@@ -3687,12 +3688,22 @@ pub(crate) mod shared_depth {
         refused: std::collections::HashSet<usize>,
     }
 
-    pub(super) fn release_twin_batch<H>(batches: &mut HashMap<u64, TwinBatch<H>>, batch_id: u64) {
-        if let Some(batch) = batches.get_mut(&batch_id) {
+    pub(super) fn release_twin_batch<H>(
+        batches: &mut HashMap<u64, TwinBatch<H>>,
+        batch_id: u64,
+    ) -> Option<TwinBatch<H>> {
+        let remove = if let Some(batch) = batches.get_mut(&batch_id) {
             batch.slots_live = batch.slots_live.saturating_sub(1);
-            if batch.slots_live == 0 {
-                batches.remove(&batch_id);
-            }
+            batch.slots_live == 0
+        } else {
+            false
+        };
+        remove.then(|| batches.remove(&batch_id)).flatten()
+    }
+
+    fn retire_placed_heaps(heaps: Vec<(u64, ID3D12Heap)>) {
+        for (bytes, heap) in heaps {
+            crate::host::retire_as(crate::host::Retiring::PlacedHeap, bytes, heap);
         }
     }
     // SAFETY: D3D12 heaps are free-threaded.
@@ -3780,18 +3791,27 @@ pub(crate) mod shared_depth {
         if address == 0 {
             return;
         }
-        let mut g = SHARED.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(st) = g.as_mut() else { return };
-        if let Some(list) = st.by_addr.get_mut(&address) {
-            list.retain(|s| s.object != object);
-            if list.is_empty() {
-                st.by_addr.remove(&address);
-                if let Some(slot) = st.slots.remove(&address) {
-                    release_twin_batch(&mut st.twin_heaps, slot.twin_batch);
+        let mut retired_heaps: Vec<(u64, ID3D12Heap)> = Vec::new();
+        {
+            let mut g = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(st) = g.as_mut() else { return };
+            if let Some(list) = st.by_addr.get_mut(&address) {
+                list.retain(|s| s.object != object);
+                if list.is_empty() {
+                    st.by_addr.remove(&address);
+                    if let Some(slot) = st.slots.remove(&address) {
+                        retired_heaps.push((slot.depth_bytes, slot.depth_heap));
+                        if let Some(batch) = release_twin_batch(&mut st.twin_heaps, slot.twin_batch)
+                            && let Some(heap) = batch.state.take_ready()
+                        {
+                            retired_heaps.push((batch.twin_total_bytes, heap));
+                        }
+                    }
+                    st.refused.remove(&address);
                 }
-                st.refused.remove(&address);
             }
         }
+        retire_placed_heaps(retired_heaps);
     }
 
     /// Packs a set of `(addr, size, align)` groups disjointly into aligned offsets
@@ -4015,6 +4035,7 @@ pub(crate) mod shared_depth {
             0
         };
         st.twin_heaps.insert(batch_id, batch);
+        let mut retired_heaps: Vec<(u64, ID3D12Heap)> = Vec::new();
         for (addr, d_off, d_size) in depth_placed {
             let (t_off, t_size) = twin_map.get(&addr).copied().unwrap_or((0, 0));
             if let Some(old) = st.slots.insert(
@@ -4028,9 +4049,15 @@ pub(crate) mod shared_depth {
                     twin_bytes: t_size,
                 },
             ) {
-                release_twin_batch(&mut st.twin_heaps, old.twin_batch);
+                retired_heaps.push((old.depth_bytes, old.depth_heap));
+                if let Some(batch) = release_twin_batch(&mut st.twin_heaps, old.twin_batch)
+                    && let Some(heap) = batch.state.take_ready()
+                {
+                    retired_heaps.push((batch.twin_total_bytes, heap));
+                }
             }
         }
+        retire_placed_heaps(retired_heaps);
         STATS[0].fetch_add(1, Relaxed);
         STATS[1].fetch_add(groups_n as u64, Relaxed);
         STATS[4].fetch_add(depth_own_sum, Relaxed);
@@ -4477,11 +4504,12 @@ mod tests {
             },
         );
         for _ in 0..103 {
-            shared_depth::release_twin_batch(&mut batches, 1);
+            assert!(shared_depth::release_twin_batch(&mut batches, 1).is_none());
         }
         assert!(batches.contains_key(&1));
         assert_eq!(batches[&1].slots_live, 1);
-        shared_depth::release_twin_batch(&mut batches, 1);
+        let removed = shared_depth::release_twin_batch(&mut batches, 1);
+        assert!(removed.is_some());
         assert!(!batches.contains_key(&1));
     }
 

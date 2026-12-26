@@ -62,6 +62,15 @@ pub(crate) fn fence_reached(fence: &ID3D12Fence, target: u64) -> bool {
     fence_completed_value(fence) >= target
 }
 
+/// Whether a cross-queue `ID3D12CommandQueue::Wait` must be emitted for `target`.
+/// Under `LARP_D3D12_DEBUG=1`, `d3d12sdklayers`'s software cross-queue hazard
+/// tracker can lag hardware fence completion (`id=1047`), so CPU completed-value
+/// elision is bypassed while Release keeps zero-overhead elision.
+#[inline]
+pub(crate) const fn should_emit_queue_wait(debug: bool, completed: u64, target: u64) -> bool {
+    debug || completed < target
+}
+
 /// Whether `LARP_UMA` explicitly opted out of AMD APU UMA optimizations.
 pub(crate) fn parse_uma_off(val: Option<&str>) -> bool {
     matches!(
@@ -2055,11 +2064,12 @@ fn copy_submit_worker(is_stream_worker: bool) {
                         }
                     }
                 }
+                let debug_waits = d3d12_debug();
                 if !use_stream {
                     for (fence, value) in host.fences.iter().zip(reader_waits) {
                         // SAFETY: live queue and fences; each value was signalled by an earlier submission.
                         if value != 0
-                            && fence_completed_value(fence) < value
+                            && should_emit_queue_wait(debug_waits, fence_completed_value(fence), value)
                             && let Err(e) = unsafe { queue_wait(&host.copy_queue, fence, value) }
                         {
                             fail(format_args!(
@@ -2071,7 +2081,7 @@ fn copy_submit_worker(is_stream_worker: bool) {
                 for (q, target) in ahead_waits.into_iter().enumerate() {
                     // SAFETY: our copy queue and host queue's fence at an already-signalled Frame N-1 value.
                     if target != 0
-                        && fence_completed_value(&host.fences[q]) < target
+                        && should_emit_queue_wait(debug_waits, fence_completed_value(&host.fences[q]), target)
                         && let Err(e) = unsafe { queue_wait(target_queue, &host.fences[q], target) }
                     {
                         fail(format_args!("copy queue could not wait for host queue ({e})"));
@@ -2176,7 +2186,7 @@ fn copy_submit_worker(is_stream_worker: bool) {
                     {
                         host.wait_copy_submitted(wait_copy_fence, 0, 0, 0);
                         host.stream_geo_tiles_waited.store(wait_copy_fence, Ordering::Relaxed);
-                        if fence_completed_value(&host.copy_fence) < wait_copy_fence {
+                        if should_emit_queue_wait(debug_waits, fence_completed_value(&host.copy_fence), wait_copy_fence) {
                             // SAFETY: explicit Wait on `copy_fence` already submitted on `larp-copy-frame`.
                             if let Err(e) = unsafe {
                                 queue_wait(target_queue, &host.copy_fence, wait_copy_fence)
@@ -4225,8 +4235,9 @@ const fn retire_hold_heaps_default(_is_amd: bool) -> bool {
     false
 }
 
-/// Parses `LARP_HOLD_FREED` (default-OFF until parked title/idle `HostList`
-/// live-list pins are audited; set `=1` to opt in).
+/// Parses `LARP_HOLD_FREED` (default-ON after `NS3-1.2` lazy recording-time
+/// stamping + post-submit release + stale-pin safety net; set `=0` as a
+/// 1-release kill-switch).
 #[inline]
 fn hold_freed_asked(value: Option<&std::ffi::OsStr>, default: bool) -> bool {
     retire_hold_asked(value, default)
@@ -4245,7 +4256,7 @@ fn retire_hold_mode_slow() -> u8 {
     let all = *ALL_ENV.get_or_init(|| {
         retire_hold_asked(std::env::var_os("LARP_RETIRE_HOLD").as_deref(), false)
     });
-    let hold_freed_on = hold_freed_asked(std::env::var_os("LARP_HOLD_FREED").as_deref(), false);
+    let hold_freed_on = hold_freed_asked(std::env::var_os("LARP_HOLD_FREED").as_deref(), true);
     if host_if_initialized().is_none() {
         let heaps = retire_hold_asked(std::env::var_os("LARP_RETIRE_HOLD_HEAPS").as_deref(), hold_freed_on);
         return if all {
@@ -4290,11 +4301,78 @@ fn retire_hold_any() -> bool {
     retire_hold_mode() != RETIRE_MODE_OFF
 }
 
-/// Tracks open/recorded-but-not-yet-released `HostList` serials strictly when
-/// `retire_hold_any()` is active (opt-in only; default OFF on all vendors).
+/// Stage 0 observability counters for `LARP_HOLD_FREED` (`NS3-1.2`):
+/// `[begun, ended_submit, ended_empty_close, promoted, stale_evicted]`.
+static HOLD_FREED_STAGE0: [std::sync::atomic::AtomicU64; 5] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+const HF_BEGUN: usize = 0;
+const HF_ENDED_SUBMIT: usize = 1;
+const HF_ENDED_EMPTY_CLOSE: usize = 2;
+const HF_PROMOTED: usize = 3;
+const HF_STALE_EVICTED: usize = 4;
+
+const STALE_LIVE_LIST_MIN_FRAMES: u64 = 240;
+const STALE_LIVE_LIST_MIN_SECS: u64 = 6;
+const STALE_LIVE_LIST_MIN_HELD_BYTES: u64 = 128 << 20;
+const STALE_LIVE_LIST_MIN_OBJECTS: u64 = 1 << 14;
+
+/// Whether a live-list pin that has stayed unsubmitted across many presented
+/// frames AND wall-clock seconds while blocking significant freed VRAM/objects
+/// should be treated as an abandoned title list and evicted to bound VRAM.
+#[inline]
+const fn is_live_list_stale(
+    opened_frame: u64,
+    cur_frame: u64,
+    age_secs: u64,
+    held_bytes: u64,
+    held_objects: u64,
+) -> bool {
+    (held_bytes > STALE_LIVE_LIST_MIN_HELD_BYTES || held_objects > STALE_LIVE_LIST_MIN_OBJECTS)
+        && cur_frame.saturating_sub(opened_frame) >= STALE_LIVE_LIST_MIN_FRAMES
+        && age_secs >= STALE_LIVE_LIST_MIN_SECS
+}
+
+struct LiveListEntry {
+    loc: &'static std::panic::Location<'static>,
+    list_id: u64,
+    opened_frame: u64,
+    opened_at: std::time::Instant,
+}
+
+/// Tracks actively recording, not-yet-submitted `HostList` serials while
+/// `retire_hold_any()` is active (`NS3-1.2`: stamped lazily on first recorded
+/// GPU work/resource touch and released immediately on submit/empty-close/clear/drop).
 struct LiveListSet {
     serial: u64,
-    live: std::collections::BTreeMap<u64, &'static std::panic::Location<'static>>,
+    live: std::collections::BTreeMap<u64, LiveListEntry>,
+}
+
+impl LiveListSet {
+    fn evict_stale(
+        &mut self,
+        cur_frame: u64,
+        now: std::time::Instant,
+        held_bytes: u64,
+        held_objects: u64,
+    ) -> Vec<(u64, LiveListEntry)> {
+        if held_bytes <= STALE_LIVE_LIST_MIN_HELD_BYTES
+            && held_objects <= STALE_LIVE_LIST_MIN_OBJECTS
+        {
+            return Vec::new();
+        }
+        let mut evicted = Vec::new();
+        while let Some((&serial, entry)) = self.live.iter().next() {
+            let age_secs = now.saturating_duration_since(entry.opened_at).as_secs();
+            if is_live_list_stale(entry.opened_frame, cur_frame, age_secs, held_bytes, held_objects) {
+                if let Some((k, v)) = self.live.pop_first() {
+                    evicted.push((k, v));
+                }
+            } else {
+                break;
+            }
+        }
+        evicted
+    }
 }
 
 static LIVE_LISTS: Mutex<LiveListSet> = Mutex::new(LiveListSet {
@@ -4303,13 +4381,26 @@ static LIVE_LISTS: Mutex<LiveListSet> = Mutex::new(LiveListSet {
 });
 
 #[track_caller]
-fn live_list_begin() -> u64 {
+fn live_list_begin_for(list_id: u64) -> u64 {
     let caller = std::panic::Location::caller();
+    let entry = LiveListEntry {
+        loc: caller,
+        list_id,
+        opened_frame: crate::frame::current(),
+        opened_at: std::time::Instant::now(),
+    };
     let mut set = LIVE_LISTS.lock().unwrap_or_else(|e| e.into_inner());
     set.serial = set.serial.wrapping_add(1).max(1);
     let serial = set.serial;
-    set.live.insert(serial, caller);
+    set.live.insert(serial, entry);
+    drop(set);
+    HOLD_FREED_STAGE0[HF_BEGUN].fetch_add(1, Ordering::Relaxed);
     serial
+}
+
+#[track_caller]
+fn live_list_begin() -> u64 {
+    live_list_begin_for(0)
 }
 
 fn live_list_end(serial: u64) {
@@ -4342,7 +4433,40 @@ fn live_list_watermark() -> (u64, u64) {
 
 fn live_list_oldest_origin() -> Option<(u64, &'static std::panic::Location<'static>)> {
     let set = LIVE_LISTS.lock().unwrap_or_else(|e| e.into_inner());
-    set.live.iter().next().map(|(&k, &v)| (k, v))
+    set.live.iter().next().map(|(&k, v)| (k, v.loc))
+}
+
+fn evict_stale_live_lists(held_bytes: u64, held_objects: u64) {
+    if held_bytes <= STALE_LIVE_LIST_MIN_HELD_BYTES
+        && held_objects <= STALE_LIVE_LIST_MIN_OBJECTS
+    {
+        return;
+    }
+    let cur_frame = crate::frame::current();
+    let now = std::time::Instant::now();
+    let evicted = {
+        let mut set = LIVE_LISTS.lock().unwrap_or_else(|e| e.into_inner());
+        set.evict_stale(cur_frame, now, held_bytes, held_objects)
+    };
+    if evicted.is_empty() {
+        return;
+    }
+    let count = evicted.len() as u64;
+    let total = HOLD_FREED_STAGE0[HF_STALE_EVICTED].fetch_add(count, Ordering::Relaxed) + count;
+    for (serial, entry) in evicted {
+        tracing::warn!(
+            serial,
+            list_id = entry.list_id,
+            pin_site = entry.loc.file(),
+            pin_line = entry.loc.line(),
+            age_frames = cur_frame.saturating_sub(entry.opened_frame),
+            age_secs = now.saturating_duration_since(entry.opened_at).as_secs(),
+            held_mb = held_bytes >> 20,
+            held_objects,
+            stale_evicted_total = total,
+            "retire: evicted abandoned live-list pin blocking freed VRAM (LARP_HOLD_FREED=0 disables)"
+        );
+    }
 }
 
 #[inline]
@@ -4360,8 +4484,8 @@ enum RetiredListObj {
     Release(usize, Box<dyn std::any::Any + Send>),
 }
 
-/// Objects held behind recorded-but-unsubmitted command lists when opted in
-/// (`W12A-5a`, `LARP_RETIRE_HOLD_HEAPS=1` / `LARP_RETIRE_HOLD=1`). Promoted into
+/// Objects held behind recorded-but-unsubmitted command lists when
+/// `LARP_HOLD_FREED` / `LARP_RETIRE_HOLD*` is active. Promoted into
 /// [`RETIRED`] / [`RETIRED_RELEASE`] by [`bury`] once every list live at retirement has ended.
 static RETIRED_LISTS: Mutex<std::collections::VecDeque<(u64, u64, RetiredListObj)>> =
     Mutex::new(std::collections::VecDeque::new());
@@ -4380,7 +4504,6 @@ const HELD_TOTAL_BYTES: usize = 4;
 const HELD_WARN_BYTES: u64 = 512 << 20;
 
 /// Snapshot of [`HELD_FOR_LISTS`]: `[count, bytes, peak_bytes, total_count, total_bytes]`.
-#[allow(dead_code)]
 pub(crate) fn held_for_lists() -> [u64; 5] {
     std::array::from_fn(|i| HELD_FOR_LISTS[i].load(Ordering::Relaxed))
 }
@@ -5010,8 +5133,13 @@ fn bury_inner(finished: u64, from_land: bool, allow_overflow: bool) {
     line_dir::try_reclaim();
     let bucketed = retirebuckets::on();
     if RETIRED_LISTS_COUNT.load(Ordering::Acquire) > 0 {
+        evict_stale_live_lists(
+            HELD_FOR_LISTS[HELD_BYTES].load(Ordering::Relaxed),
+            HELD_FOR_LISTS[HELD_N].load(Ordering::Relaxed),
+        );
         let mut promoted_plain: Vec<(u64, Retired)> = Vec::new();
         let mut promoted_release: Vec<ReleaseEntry> = Vec::new();
+        let promoted_n: u64;
         {
             let mut lists = RETIRED_LISTS.lock().unwrap_or_else(|e| e.into_inner());
             let (_, oldest) = live_list_watermark();
@@ -5027,6 +5155,7 @@ fn bury_inner(finished: u64, from_land: bool, allow_overflow: bool) {
                     }
                 }
             }
+            promoted_n = n;
             RETIRED_LISTS_COUNT.store(lists.len(), Ordering::Release);
             if n != 0 {
                 HELD_FOR_LISTS[HELD_N].fetch_sub(n, Ordering::Relaxed);
@@ -5035,12 +5164,34 @@ fn bury_inner(finished: u64, from_land: bool, allow_overflow: bool) {
             if lists.len() > 1 << 14 {
                 static ONCE: std::sync::Once = std::sync::Once::new();
                 ONCE.call_once(|| {
+                    let pin = live_list_oldest_origin();
                     tracing::warn!(
                         waiting = lists.len(),
+                        oldest_serial = pin.map_or(0, |(s, _)| s),
+                        pin_site = pin.map_or("none", |(_, loc)| loc.file()),
+                        pin_line = pin.map_or(0, |(_, loc)| loc.line()),
                         "retired objects wait for a list made live long ago \
-                         (LARP_RETIRE_HOLD_HEAPS=0 frees them sooner)"
+                         (LARP_HOLD_FREED=0 frees them sooner)"
                     );
                 });
+            }
+        }
+        if promoted_n != 0 {
+            let prev = HOLD_FREED_STAGE0[HF_PROMOTED].fetch_add(promoted_n, Ordering::Relaxed);
+            let total = prev + promoted_n;
+            if prev == 0 || (prev < 256 && total >= 256) || ((prev >> 12) != (total >> 12)) {
+                let [held_now, held_bytes, peak_bytes, ..] = held_for_lists();
+                tracing::info!(
+                    begun = HOLD_FREED_STAGE0[HF_BEGUN].load(Ordering::Relaxed),
+                    ended_submit = HOLD_FREED_STAGE0[HF_ENDED_SUBMIT].load(Ordering::Relaxed),
+                    ended_empty_close = HOLD_FREED_STAGE0[HF_ENDED_EMPTY_CLOSE].load(Ordering::Relaxed),
+                    promoted = total,
+                    stale_evicted = HOLD_FREED_STAGE0[HF_STALE_EVICTED].load(Ordering::Relaxed),
+                    held_now,
+                    held_mb = held_bytes >> 20,
+                    peak_mb = peak_bytes >> 20,
+                    "retire: hold_freed stage0"
+                );
             }
         }
         // Promote outside `RETIRED_LISTS` lock so lock ordering never nests.
@@ -9819,6 +9970,12 @@ unsafe fn record_buffer_transitions7(
     if barriers.is_empty() {
         return;
     }
+    if barriers
+        .iter()
+        .any(|b| crate::barriers::is_writable_barrier_access(b.AccessAfter.0 as u32))
+    {
+        crate::barriers::note_cbv_write_barrier();
+    }
     let group = D3D12_BARRIER_GROUP {
         Type: D3D12_BARRIER_TYPE_BUFFER,
         NumBarriers: barriers.len() as u32,
@@ -9859,6 +10016,7 @@ unsafe fn record_buffer_uavs7(
     if barriers.is_empty() {
         return;
     }
+    crate::barriers::note_cbv_write_barrier();
     let group = D3D12_BARRIER_GROUP {
         Type: D3D12_BARRIER_TYPE_BUFFER,
         NumBarriers: barriers.len() as u32,
@@ -19274,7 +19432,6 @@ impl Host {
         };
         {
             let prelude = OnceLock::new();
-            let lease_is_some = lease.is_some();
             #[cfg(feature = "diagnostics")]
             crate::passes::watch(&list);
             let list7 = list.cast::<ID3D12GraphicsCommandList7>()?;
@@ -19386,9 +19543,7 @@ impl Host {
                 hudless: std::sync::atomic::AtomicU64::new(0),
                 card_fills: Mutex::default(),
                 id: std::sync::atomic::AtomicU64::new(fresh_id()),
-                live_stamp: std::sync::atomic::AtomicU64::new(
-                    if lease_is_some && retire_hold_any() { live_list_begin() } else { 0 },
-                ),
+                live_stamp: std::sync::atomic::AtomicU64::new(0),
                 refresh_epoch: std::sync::atomic::AtomicU64::new(0),
                 indirect_epoch: std::sync::atomic::AtomicU64::new(0),
                 has_mdei_pre: std::sync::atomic::AtomicBool::new(false),
@@ -20993,10 +21148,11 @@ impl Host {
                 });
                 continue;
             }
+            let debug_waits = d3d12_debug();
             for (fence, value) in self.fences.iter().zip(upload.readers) {
                 // SAFETY: live queue and fences; each value was signalled by an earlier submission.
                 if value != 0
-                    && fence_completed_value(fence) < value
+                    && should_emit_queue_wait(debug_waits, fence_completed_value(fence), value)
                     && let Err(e) = unsafe { queue_wait(&self.copy_queue, fence, value) }
                 {
                     fail(format_args!(
@@ -21153,7 +21309,7 @@ impl Host {
         let tiles_block = wait_tiles_fence != 0
             && tiles_pending
             && wait_tiles_fence > self.tiles_waited.load(Ordering::Relaxed)
-            && fence_completed_value(&self.tiles_fence) < wait_tiles_fence;
+            && should_emit_queue_wait(d3d12_debug(), fence_completed_value(&self.tiles_fence), wait_tiles_fence);
         // When `pieces_fresh` is blocked on a freshly signalled `tiles_fence`
         // (after Frame N-1 on `GRAPHICS`), attach it to the final batch after
         // non-piece work so it cannot head-of-line block `disjoint`/`reader`/`ahead` DMA.
@@ -21973,6 +22129,7 @@ impl Host {
         }
         let mut waited_copy = false;
         let mut waited_stream = false;
+        let debug_waits = d3d12_debug();
         if async_copy_submit_on() {
             let value = self.copy_queued.load(Ordering::Acquire).min(max_copy_val);
             let s_val = if stream_copy_queue_on() {
@@ -21994,7 +22151,7 @@ impl Host {
                 if need_copy {
                     self.copy_waited[queue].store(value, Ordering::Relaxed);
                     COPY_WAITS[0].fetch_add(1, Ordering::Relaxed);
-                    if fence_completed_value(&self.copy_fence) < value {
+                    if should_emit_queue_wait(debug_waits, fence_completed_value(&self.copy_fence), value) {
                         self.queue_op(queue);
                         // SAFETY: our queue and the copy queue's fence.
                         if let Err(e) = unsafe { queue_wait(&self.queues[queue], &self.copy_fence, value) } {
@@ -22007,7 +22164,7 @@ impl Host {
                 if need_stream {
                     self.stream_copy_waited[queue].store(s_val, Ordering::Relaxed);
                     COPY_WAITS[0].fetch_add(1, Ordering::Relaxed);
-                    if fence_completed_value(&self.stream_copy_fence) < s_val {
+                    if should_emit_queue_wait(debug_waits, fence_completed_value(&self.stream_copy_fence), s_val) {
                         self.queue_op(queue);
                         // SAFETY: our queue and the stream copy queue's fence.
                         if let Err(e) = unsafe { queue_wait(&self.queues[queue], &self.stream_copy_fence, s_val) } {
@@ -22032,7 +22189,7 @@ impl Host {
             if value > self.copy_waited[queue].load(Ordering::Relaxed) {
                 self.copy_waited[queue].store(value, Ordering::Relaxed);
                 COPY_WAITS[0].fetch_add(1, Ordering::Relaxed);
-                if fence_completed_value(&self.copy_fence) < value {
+                if should_emit_queue_wait(debug_waits, fence_completed_value(&self.copy_fence), value) {
                     self.queue_op(queue);
                     // SAFETY: our queue and the copy queue's fence, at a value whose
                     // signal is on the copy queue.
@@ -22049,7 +22206,7 @@ impl Host {
                 if s_val > self.stream_copy_waited[queue].load(Ordering::Relaxed) {
                     self.stream_copy_waited[queue].store(s_val, Ordering::Relaxed);
                     COPY_WAITS[0].fetch_add(1, Ordering::Relaxed);
-                    if fence_completed_value(&self.stream_copy_fence) < s_val {
+                    if should_emit_queue_wait(debug_waits, fence_completed_value(&self.stream_copy_fence), s_val) {
                         self.queue_op(queue);
                         if let Err(e) = unsafe { queue_wait(&self.queues[queue], &self.stream_copy_fence, s_val) } {
                             fail(format_args!("a host queue could not be told to wait for the stream copy queue ({e})"));
@@ -22193,7 +22350,7 @@ impl Host {
             self.wait_copy_submitted(0, 0, 0, target);
         }
         self.upload_waited[queue].store(target, Ordering::Relaxed);
-        if fence_reached(&self.upload_fence, target) {
+        if !should_emit_queue_wait(d3d12_debug(), fence_completed_value(&self.upload_fence), target) {
             UPLOAD_WAITS[1].fetch_add(1, Ordering::Relaxed);
             return false;
         }
@@ -27087,7 +27244,10 @@ impl Host {
             return;
         }
         let waited = self.waited_val(crate::queues::GRAPHICS);
-        if obj_fence <= waited || fence_reached(&self.fences[crate::queues::COMPUTE], obj_fence) {
+        let debug_waits = d3d12_debug();
+        if obj_fence <= waited
+            || !should_emit_queue_wait(debug_waits, fence_completed_value(&self.fences[crate::queues::COMPUTE]), obj_fence)
+        {
             return;
         }
         let bindless = self.scoped_sends.bindless_compute_fence();
@@ -27114,7 +27274,7 @@ impl Host {
                 Some(Some(hit)) => hit,
                 Some(None) => (base, base > 0 && base <= unknown),
                 None => {
-                    if fence_reached(&self.fences[crate::queues::COMPUTE], obj_fence) {
+                    if !should_emit_queue_wait(debug_waits, fence_completed_value(&self.fences[crate::queues::COMPUTE]), obj_fence) {
                         (base, base > 0 && base <= unknown)
                     } else {
                         (obj_fence, obj_fence <= unknown)
@@ -27316,7 +27476,11 @@ impl Host {
         if ops.is_empty() {
             return;
         }
-        if async_copy_submit_on() {
+        // Under `LARP_D3D12_DEBUG=1`, route virtual-texture `UpdateTileMappings`
+        // onto `GRAPHICS` (and signal `tiles_fence`) so `d3d12sdklayers` never flags
+        // `id=1047` between `stream_copy_queue` tile maps and in-flight `GRAPHICS`
+        // draws sampling another mip of the same reserved texture.
+        if async_copy_submit_on() && !d3d12_debug() {
             let signal_upload_val = self.alloc_upload_fence();
             let wait_tiles_fence = self.tiles_sent.load(Ordering::Acquire);
             enqueue_copy_job(CopyJob::VirtualTexMaps {
@@ -27327,6 +27491,9 @@ impl Host {
             return;
         }
         self.tiles_send(false, |q| crate::sparse::update_tex_ops(q, &mut ops));
+        if d3d12_debug() {
+            self.geometry_tiles_sent();
+        }
     }
 
     /// Tile mappings of reserved buffers (`crate::sparse`) go to the
@@ -27351,8 +27518,11 @@ impl Host {
                 self.behind_upload_submitted(crate::queues::GRAPHICS);
             }
         } else {
-            if tiles_after_copies_enabled(self.is_amd()) {
+            if tiles_after_copies_enabled(self.is_amd()) || d3d12_debug() {
                 self.behind_copies(crate::queues::GRAPHICS);
+            }
+            if d3d12_debug() {
+                self.behind_upload_all(crate::queues::GRAPHICS);
             }
             self.mark_send_pending(crate::queues::SEND_TILES);
         }
@@ -27462,7 +27632,7 @@ impl Host {
         let value = self.tiles_sent.load(Ordering::Acquire);
         if value > self.tiles_waited.load(Ordering::Relaxed) {
             self.tiles_waited.store(value, Ordering::Relaxed);
-            if fence_completed_value(&self.tiles_fence) < value
+            if should_emit_queue_wait(d3d12_debug(), fence_completed_value(&self.tiles_fence), value)
                 && let Err(e) = unsafe { queue_wait(&self.copy_queue, &self.tiles_fence, value) }
             {
                 fail(format_args!("the copy queue could not wait for tile unmaps ({e})"));
@@ -27530,7 +27700,7 @@ impl Host {
         if value <= self.tiles_waited.load(Ordering::Relaxed) {
             return false;
         }
-        fence_completed_value(&self.tiles_fence) < value
+        should_emit_queue_wait(d3d12_debug(), fence_completed_value(&self.tiles_fence), value)
     }
 
     fn copies_behind_tiles(&self) {
@@ -27539,7 +27709,7 @@ impl Host {
             return;
         }
         self.tiles_waited.store(value, Ordering::Relaxed);
-        if fence_reached(&self.tiles_fence, value) {
+        if !should_emit_queue_wait(d3d12_debug(), fence_completed_value(&self.tiles_fence), value) {
             return;
         }
         // SAFETY: our queue and a fence of ours, at a value whose signal is
@@ -27823,6 +27993,17 @@ impl Host {
             line.sync_late_met_active();
         }
         let lists_count = order.len().max(1);
+        let mut submitted_live_stamps: Vec<u64> = Vec::new();
+        if retire_hold_any() {
+            for det in &lists {
+                if let Some(h) = det.as_host() {
+                    let stamp = h.take_live_stamp();
+                    if stamp != 0 {
+                        submitted_live_stamps.push(stamp);
+                    }
+                }
+            }
+        }
         let publish_guard = sent._publish;
         QUEUE_RINGS[flight_q].push(Box::new(Flight {
             number: flight_num,
@@ -27845,6 +28026,11 @@ impl Host {
             lists_count,
         }));
         PUSHED_MAX.fetch_max(flight_num, Ordering::Release);
+        if !submitted_live_stamps.is_empty() {
+            let n = submitted_live_stamps.len() as u64;
+            live_list_end_batch(&submitted_live_stamps);
+            HOLD_FREED_STAGE0[HF_ENDED_SUBMIT].fetch_add(n, Ordering::Relaxed);
+        }
         drop(publish_guard);
         // The flight is published on `QUEUE_RINGS[flight_q]` and `LINE`; drop
         // `self.submitted` before `enqueue_submit_record`, `wake_relay_for_queue`
@@ -28022,7 +28208,7 @@ impl Host {
         }
         let g = crate::queues::GRAPHICS;
         let value = self.signalled[g].load(Ordering::Acquire);
-        if value > 0 && fence_completed_value(&self.fences[g]) < value {
+        if value > 0 && should_emit_queue_wait(d3d12_debug(), fence_completed_value(&self.fences[g]), value) {
             // SAFETY: copy queue and graphics fence remain live for the Host lifetime.
             if let Err(e) = unsafe { queue_wait(&self.copy_queue, &self.fences[g], value) } {
                 fail(format_args!("copy queue could not wait for inlined pieces ({e})"));
@@ -28299,6 +28485,7 @@ impl Host {
             lists_count: 1,
         }));
         PUSHED_MAX.fetch_max(number, Ordering::Release);
+        list.end_live_stamp_submitted();
         drop(publish_guard);
         drop(submitted);
         crate::relaywatch::note_submit();
@@ -28413,6 +28600,7 @@ impl Host {
             lists_count: 1,
         }));
         PUSHED_MAX.fetch_max(this_submission, Ordering::Release);
+        list.end_live_stamp_submitted();
         drop(submitted);
         crate::relaywatch::note_submit();
         LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
@@ -30482,6 +30670,20 @@ impl Host {
         // need wait for them), and still before the caller hears that the
         // submission is done.
         drop(submitted);
+        if retire_hold_any() {
+            let mut stamps: Vec<u64> = Vec::new();
+            for list in runs {
+                let stamp = list.take_live_stamp();
+                if stamp != 0 {
+                    stamps.push(stamp);
+                }
+            }
+            if !stamps.is_empty() {
+                let n = stamps.len() as u64;
+                live_list_end_batch(&stamps);
+                HOLD_FREED_STAGE0[HF_ENDED_SUBMIT].fetch_add(n, Ordering::Relaxed);
+            }
+        }
         bury(this_submission);
         working(was_working);
     }
@@ -31172,6 +31374,7 @@ impl HostList {
         }
         // SAFETY: our list.
         if let Err(e) = unsafe { self.list.Close() } {
+            self.end_live_stamp();
             note_out_of_memory(&e, "a host command list close");
             let notes_tail = self
                 .cold_try_lock()
@@ -31205,6 +31408,13 @@ impl HostList {
         self.closed_side(LEASE_LIST);
         self.finish_record_cache();
         direct_recorder::seal_baphomet_flags(self.id());
+        if self.live_stamp.load(Ordering::Relaxed) != 0 && self.is_empty_for_retire() {
+            let stamp = self.live_stamp.swap(0, Ordering::AcqRel);
+            if stamp != 0 {
+                live_list_end(stamp);
+                HOLD_FREED_STAGE0[HF_ENDED_EMPTY_CLOSE].fetch_add(1, Ordering::Relaxed);
+            }
+        }
     }
 
     /// Flushes recorded pipeline name IDs into `Deferred::pipe_ids` (preserving
@@ -31268,12 +31478,11 @@ impl HostList {
     /// with nothing recorded since: it is opened, and holds nothing of what
     /// it held before.
     pub(crate) fn open(&self) {
-        if retire_hold_any() {
-            let old = self.live_stamp.swap(live_list_begin(), Ordering::AcqRel);
-            if old != 0 {
-                live_list_end(old);
-            }
-        }
+        // Do not eagerly pin `LIVE_LISTS` on open (`NS3-1.2`): parked/idle or
+        // empty/state-only lists acquire a live stamp lazily on their first GPU
+        // command or resource hold (`ensure_live_stamp`). Still clear any stale
+        // stamp left from a prior recording if `open()` was called without `clear()`.
+        end_live_stamp_slot(&self.live_stamp);
         self.mesh_bound.store(false, Ordering::Relaxed);
         if crate::legacy::is_active() {
             self.reset_mesh_epoch();
@@ -31679,6 +31888,7 @@ impl HostList {
     }
 
     pub(crate) fn rt_launch_before(&self, p: std::sync::Arc<crate::rt::buildq::Pending>) {
+        self.ensure_live_stamp();
         self.cold_lock().rt_boundary.launches.push(p);
         self.has_rt_boundary.store(true, Ordering::Release);
         self.mark_cold(COLD_RT_BOUNDARY);
@@ -31697,6 +31907,7 @@ impl HostList {
     }
 
     pub(crate) fn rt_wait_before(&self, own: Vec<std::sync::Arc<crate::rt::buildq::Pending>>) {
+        self.ensure_live_stamp();
         let mut c = self.cold_lock();
         c.rt_boundary.wait = true;
         c.rt_boundary.own = own;
@@ -31762,6 +31973,64 @@ impl HostList {
     /// (never submitted, or its last GPU submission has finished).
     pub(crate) fn end_live_stamp(&self) {
         end_live_stamp_slot(&self.live_stamp);
+    }
+
+    /// Lazily pins `LIVE_LISTS` on the first GPU command or resource hold recorded
+    /// into this list (`NS3-1.2`). Steady-state cost after first command: one
+    /// relaxed L1-hot atomic load + predicted-not-taken branch.
+    #[inline(always)]
+    #[track_caller]
+    fn ensure_live_stamp(&self) {
+        if self.live_stamp.load(Ordering::Relaxed) == 0 && retire_hold_any() {
+            self.ensure_live_stamp_cold();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[track_caller]
+    fn ensure_live_stamp_cold(&self) {
+        let stamp = live_list_begin_for(self.id());
+        if self
+            .live_stamp
+            .compare_exchange(0, stamp, Ordering::AcqRel, Ordering::Relaxed)
+            .is_err()
+        {
+            live_list_end(stamp);
+        }
+    }
+
+    #[inline]
+    fn take_live_stamp(&self) -> u64 {
+        if self.live_stamp.load(Ordering::Relaxed) != 0 {
+            self.live_stamp.swap(0, Ordering::AcqRel)
+        } else {
+            0
+        }
+    }
+
+    #[inline]
+    fn end_live_stamp_submitted(&self) {
+        let stamp = self.take_live_stamp();
+        if stamp != 0 {
+            live_list_end(stamp);
+            HOLD_FREED_STAGE0[HF_ENDED_SUBMIT].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    fn is_empty_for_retire(&self) -> bool {
+        !self.has_gpu_work()
+            && !self.has_named.load(Ordering::Relaxed)
+            && !self.has_entries.load(Ordering::Relaxed)
+            && !self.has_deferred_any.load(Ordering::Relaxed)
+            && !self.has_twins.load(Ordering::Relaxed)
+            && !self.has_rt_boundary.load(Ordering::Relaxed)
+            && self.fed_held_ptr.load(Ordering::Relaxed) == 0
+            && !self.has_card_constants.load(Ordering::Relaxed)
+            && !self.has_card_fills.load(Ordering::Relaxed)
+            && !self.has_mdei_pre.load(Ordering::Relaxed)
+            && !self.has_writes.load(Ordering::Relaxed)
     }
 
     fn clear_into(&self, reap: &mut DeferredReap) {
@@ -31972,6 +32241,7 @@ impl HostList {
     /// Notes that this list recorded a ray-tracing traversal read so cross-queue
     /// submissions carrying RT structure/positions writes are ordered against it.
     pub(crate) fn note_rt_read(&self) {
+        self.ensure_live_stamp();
         self.rt_read.store(true, Ordering::Relaxed);
         self.dirty.store(true, Ordering::Relaxed);
     }
@@ -31979,6 +32249,7 @@ impl HostList {
     /// Notes that this list recorded a ray-tracing structure/positions write so
     /// cross-queue submissions carrying RT reads or writes are ordered against it.
     pub(crate) fn note_rt_write(&self) {
+        self.ensure_live_stamp();
         self.taint_non_rt_pending_discards_if_active();
         self.rt_write.store(true, Ordering::Relaxed);
         self.dirty.store(true, Ordering::Relaxed);
@@ -32277,6 +32548,7 @@ impl HostList {
         if textures.is_empty() {
             return;
         }
+        self.ensure_live_stamp();
         if let Some(ref mut out) = pushed_indices {
             out.clear();
             out.reserve(textures.len());
@@ -32414,6 +32686,7 @@ impl HostList {
         if textures.is_empty() {
             return;
         }
+        self.ensure_live_stamp();
         let mut named_guard = None;
         let cache = self.record_cache.peek();
         let epoch = cache.map_or(0, RecordCache::epoch);
@@ -32609,6 +32882,7 @@ impl HostList {
         layout: u32,
         written: bool,
     ) {
+        self.ensure_live_stamp();
         let key = std::sync::Arc::as_ptr(copy) as usize;
         {
             let mut named = self.named.lock();
@@ -32797,6 +33071,7 @@ impl HostList {
     /// The list's commands name the twin of a depth texture (a view of it,
     /// a copy): held until the list is reset, whatever the title releases.
     pub(crate) fn holds_twin(&self, twin: &std::sync::Arc<crate::resource::Twin>) {
+        self.ensure_live_stamp();
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).entry(std::sync::Arc::as_ptr(twin) as usize).or_insert_with(|| twin.clone());
         self.has_twins.store(true, Ordering::Relaxed);
         self.mark_cold(COLD_TWINS);
@@ -33712,6 +33987,7 @@ impl HostList {
     /// once instead of 3x per dispatch.
     #[inline(always)]
     pub(crate) fn note_compute_work(&self) {
+        self.ensure_live_stamp();
         self.taint_non_rt_pending_discards_if_active();
         self.clear_last_global_barrier();
         if self.gpu_work.load(Ordering::Relaxed) != GPU_COMMANDS {
@@ -33730,6 +34006,7 @@ impl HostList {
     /// once instead of 3x per draw / indirect draw.
     #[inline(always)]
     pub(crate) fn note_draw_work(&self, writes_uav: bool) {
+        self.ensure_live_stamp();
         self.taint_non_rt_pending_discards_if_active();
         self.clear_last_global_barrier();
         if self.gpu_work.load(Ordering::Relaxed) != GPU_COMMANDS {
@@ -33823,6 +34100,7 @@ impl HostList {
     /// Only known read-only work can retain a synchronized depth region.
     #[inline(always)]
     pub(crate) fn note_gpu_commands(&self, preserves_twin: impl FnOnce() -> bool) {
+        self.ensure_live_stamp();
         self.clear_last_global_barrier();
         let work = self.gpu_work.load(Ordering::Relaxed);
         let next = work_after_command(work, preserves_twin);
@@ -33865,6 +34143,7 @@ impl HostList {
         buffers: &[crate::barriers::Buffer],
         textures: &[crate::barriers::Texture],
     ) {
+        self.ensure_live_stamp();
         self.bump_indirect_epoch();
         if self.gpu_work.load(Ordering::Relaxed) < GPU_COMMANDS {
             self.barrier_batches
@@ -34233,6 +34512,7 @@ impl HostList {
         if name_id == 0 || self.last_pipe.load(Ordering::Relaxed) == name_id {
             return;
         }
+        self.ensure_live_stamp();
         self.last_pipe.store(name_id, Ordering::Relaxed);
         if let Some(cache) = self.record_cache.get() {
             let idx = cache.pipe_count.fetch_add(1, Ordering::Relaxed) as usize;
@@ -34313,6 +34593,7 @@ impl HostList {
     /// far: a call into the kernel for some 480 bytes, 14,042 times a frame
     /// in one run (6.8 MB; "moves 19 ms" with the refreshes' own reads).
     pub(crate) fn defer_copy(&self, dst: *mut u8, src: *const u8, len: usize, from: StepFrom) {
+        self.ensure_live_stamp();
         let mut deferred = self.deferred();
         deferred
             .copies
@@ -34645,6 +34926,7 @@ impl HostList {
     /// constant view whose source is in the transient pool:
     /// `crate::fillclose`.)
     pub(crate) fn defer_fill(&self, dst: *mut u8, src: *const u8, len: usize, from: StepFrom) {
+        self.ensure_live_stamp();
         // A piece's address is not memory: its system copy is read
         // (`crate::pieces`).
         let src = crate::pieces::readable(src as u64, len as u64, crate::pieces::Reader::Fill) as *const u8;
@@ -34670,6 +34952,7 @@ impl HostList {
     /// (bypassing serial `Step::Fill` and `fills_after` on `Host::submit`).
     #[inline]
     pub(crate) fn defer_heap_fill(&self, dst: *mut u8, src: *const u8, len: usize) {
+        self.ensure_live_stamp();
         self.deferred().at_close.hold_heap(dst as usize, src as usize, len);
         self.has_at_close.store(true, Ordering::Relaxed);
     }
@@ -34699,6 +34982,7 @@ impl HostList {
         len: usize,
         ask: Ask,
     ) {
+        self.ensure_live_stamp();
         let mut deferred = self.deferred();
         let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
         if deferred.refreshed.insert(key) {
@@ -34736,6 +35020,7 @@ impl HostList {
     ) {
         use crate::askwhy::{Ask, Who};
         if !spans.all.is_empty() || !spans.refresh.is_empty() {
+            self.ensure_live_stamp();
             if !spans.all.is_empty() {
                 mark_heap_spans_once(spans);
             }
@@ -34797,6 +35082,7 @@ impl HostList {
         len: usize,
         ask: Ask,
     ) {
+        self.ensure_live_stamp();
         let mut deferred = self.deferred();
         // Apart from a plain refresh of the same range.
         let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len | 1 << 63);
@@ -34814,6 +35100,7 @@ impl HostList {
         address: usize,
         len: usize,
     ) {
+        self.ensure_live_stamp();
         let mut deferred = self.deferred();
         deferred
             .copies
@@ -34838,6 +35125,7 @@ impl HostList {
         if len == 0 {
             return;
         }
+        self.ensure_live_stamp();
         self.deferred()
             .fills_own
             .wrote(shadow, address, address.saturating_add(len));
@@ -34862,6 +35150,7 @@ impl HostList {
     /// to title memory at `dst`, pitched `pitch`. The buffer lives until
     /// the list is reset.
     pub(crate) fn defer_read_back(&self, buffer: ID3D12Resource, dst: *mut u8, layout: crate::resource::ReadBackLayout) {
+        self.ensure_live_stamp();
         self.deferred().backs.push((buffer, dst as usize, layout));
         self.has_raw_backs.store(true, Ordering::Relaxed);
     }
@@ -34924,6 +35213,7 @@ impl HostList {
     /// (`read_backs`).
     pub(crate) fn defer_texture_backs(&self, backs: Vec<crate::copyback::Back>) {
         if !backs.is_empty() {
+            self.ensure_live_stamp();
             self.deferred().texture_backs.extend(backs);
             self.has_texture_backs.store(true, Ordering::Relaxed);
         }
@@ -34961,6 +35251,7 @@ impl HostList {
     /// this submission of the list, landed once it has run (`read_backs`).
     pub(crate) fn defer_readback_backs(&self, backs: Vec<crate::copyback::readbacks::Back>) {
         if !backs.is_empty() {
+            self.ensure_live_stamp();
             if backs.iter().any(|b| b.is_promoted()) {
                 self.has_raw_backs.store(true, Ordering::Relaxed);
             }
@@ -35539,6 +35830,7 @@ impl HostList {
     /// write lock on it is open: noted once per object, and counted.
     /// Whether this was the list's first such use of it.
     pub(crate) fn note_open_use(&self, object: &std::sync::Arc<crate::bufobj::Object>) -> bool {
+        self.ensure_live_stamp();
         let mut d = self.deferred();
         if d.open_uses.iter().any(|o| std::sync::Arc::ptr_eq(o, object)) {
             return false;
@@ -35611,6 +35903,7 @@ impl HostList {
         if shadow.fed() {
             let first = self.fed_held_ptr.load(Ordering::Relaxed) == 0;
             if first {
+                self.ensure_live_stamp();
                 self.fed_held_ptr.store(copy, Ordering::Relaxed);
                 #[cfg(feature = "diagnostics")]
                 crate::descriptor::host::drawstat::add(crate::descriptor::host::drawstat::COPIES_HELD, 1);
@@ -35731,6 +36024,9 @@ impl HostList {
     /// lock-free `held_lately` hits first and acquires `self.deferred` at most
     /// once across all misses in the batch.
     pub(crate) fn hold_copies(&self, shadows: &[std::sync::Arc<crate::shadow::Shadow>]) {
+        if !shadows.is_empty() {
+            self.ensure_live_stamp();
+        }
         let mut deferred_guard = None;
         let cache = self.record_cache.get();
         let epoch = cache.map_or(0, RecordCache::epoch);
@@ -35802,6 +36098,7 @@ impl HostList {
         slot: usize,
         cache_tag: Option<(&RecordCache, usize)>,
     ) -> bool {
+        self.ensure_live_stamp();
         #[cfg(target_arch = "x86_64")]
         {
             // SAFETY: `Shadow` is `#[repr(C, align(64))]` inside a live `Arc<Shadow>`,
@@ -35875,6 +36172,7 @@ impl HostList {
     /// Record the indexed heap swap generation even on lists that skip the
     /// once-per-frame pass (`W9A-6` / `02-larpcity #6873`).
     pub(crate) fn hold_buffers(&self, read: crate::descriptor::host::BufferRead) {
+        self.ensure_live_stamp();
         self.deferred().buffer_reads.push(read);
         self.has_buffer_reads.store(true, Ordering::Relaxed);
     }
@@ -35946,6 +36244,7 @@ impl HostList {
     }
 
     fn keep_raw_miss(&self, raw: *mut std::ffi::c_void, id: usize, slot: usize, cache_tag: Option<(&RecordCache, usize)>) {
+        self.ensure_live_stamp();
         let mut deferred = self.deferred();
         // Once per list: a pipeline and its root signature are named at
         // every change of pipeline, and one hold keeps them. Every COM
@@ -35989,6 +36288,7 @@ impl HostList {
     /// Keeps `thing` until the list is reset (after it has run, or without
     /// running).
     pub(crate) fn hold(&self, thing: Box<dyn std::any::Any + Send>) {
+        self.ensure_live_stamp();
         self.deferred().held.push(thing);
     }
 
@@ -36006,6 +36306,7 @@ impl HostList {
         }
         let mut deferred = self.deferred();
         if deferred.kept_ids.insert(id) {
+            self.ensure_live_stamp();
             deferred.held.push(make());
         }
         if let (Some(cache), Some(t)) = (cache, tagged) {
@@ -36014,6 +36315,7 @@ impl HostList {
     }
 
     pub(crate) fn use_staged_directory(&self, directory: &std::sync::Arc<crate::memory::StagedDirectory>) {
+        self.ensure_live_stamp();
         let mut deferred = self.deferred();
         if !deferred.staged_directories.iter().any(|other| std::sync::Arc::ptr_eq(other, directory)) {
             deferred.staged_directories.push(directory.clone());
@@ -36031,6 +36333,7 @@ impl HostList {
     /// reset/dropped without submission.
     pub(crate) fn note_rt_builds(&self, flags: Vec<std::sync::Arc<std::sync::atomic::AtomicBool>>) {
         if !flags.is_empty() {
+            self.ensure_live_stamp();
             self.deferred().rt_built.extend(flags);
             self.has_rt_built.store(true, Ordering::Relaxed);
         }
@@ -40295,6 +40598,20 @@ impl Host {
         // `PRESENT_FLIP_INFLIGHT` before post-present bookkeeping, so the
         // steady-state cost here is a single `Acquire` atomic load.
         drain_present_flip();
+        // Release live-list retirement stamps on finished `ahead` slots unconditionally
+        // (including during `read_now` / screenshot / `GetBuffer` skip frames) so
+        // parked present-copy lists (especially under `pq_live`) never pin `LIVE_LISTS`.
+        let pq_live = presentq::present_live();
+        let finished_present = if pq_live {
+            presentq::completed_copy(self)
+        } else {
+            FINISHED.load(Ordering::Acquire)
+        };
+        for (list, flown) in &p.ahead {
+            if *flown <= finished_present {
+                list.end_live_stamp();
+            }
+        }
         let screen_guard = acquire_screen_present();
         unsafe {
             let index = p.swap_chain.GetCurrentBackBufferIndex();
@@ -40310,21 +40627,9 @@ impl Host {
             // Sent ahead ([`late`]) unless the frame is to be
             // read back at once (a saved or listed frame): then a list of
             // its own, one whose last flight has finished or a new one.
-            let pq_live = presentq::present_live();
             let mut air = 0;
             let slot = if late() && !read_now {
-                let finished = if pq_live {
-                    presentq::completed_copy(self)
-                } else {
-                    FINISHED.load(Ordering::Acquire)
-                };
-                // Release live-list retirement stamps on idle finished `ahead` slots
-                // so slots not chosen during quieter frames never pin `LIVE_LISTS`.
-                for (list, flown) in &p.ahead {
-                    if *flown <= finished {
-                        list.end_live_stamp();
-                    }
-                }
+                let finished = finished_present;
                 air = p.ahead.iter().filter(|(_, flown)| *flown > finished).count() as u64;
                 p.ahead.iter().position(|(_, flown)| *flown <= finished).or_else(|| {
                     let list = self.new_closed_list_of(crate::allocators::DIRECT).ok()?;
@@ -45468,18 +45773,111 @@ mod ahead_landing_tests;
 
 #[cfg(test)]
 mod hold_freed_ns3_1_2_tests {
+    use std::collections::BTreeMap;
     use std::ffi::OsStr;
-    use super::hold_freed_asked;
+    use std::time::{Duration, Instant};
+    use super::{
+        LiveListEntry, LiveListSet, STALE_LIVE_LIST_MIN_FRAMES, STALE_LIVE_LIST_MIN_HELD_BYTES,
+        STALE_LIVE_LIST_MIN_OBJECTS, STALE_LIVE_LIST_MIN_SECS, hold_freed_asked,
+        is_live_list_stale, should_emit_queue_wait,
+    };
 
     #[test]
-    fn hold_freed_defaults_off_and_honors_explicit_overrides() {
-        assert!(!hold_freed_asked(None, false));
-        assert!(!hold_freed_asked(Some(OsStr::new("")), false));
+    fn hold_freed_defaults_on_and_honors_explicit_overrides() {
+        assert!(hold_freed_asked(None, true));
+        assert!(hold_freed_asked(Some(OsStr::new("")), true));
         for on in ["1", "on", "TRUE", "yes"] {
             assert!(hold_freed_asked(Some(OsStr::new(on)), false), "{on}");
         }
         for off in ["0", "off", "false", "NO"] {
             assert!(!hold_freed_asked(Some(OsStr::new(off)), true), "{off}");
         }
+    }
+
+    #[test]
+    fn should_emit_queue_wait_bypasses_elision_under_debug_only() {
+        assert!(should_emit_queue_wait(false, 4, 5));
+        assert!(!should_emit_queue_wait(false, 5, 5));
+        assert!(!should_emit_queue_wait(false, 9, 5));
+        assert!(should_emit_queue_wait(true, 4, 5));
+        assert!(should_emit_queue_wait(true, 5, 5));
+        assert!(should_emit_queue_wait(true, 9, 5));
+    }
+
+    #[test]
+    fn stale_live_list_eviction_unblocks_parked_pin_only_past_thresholds() {
+        // Below byte/object threshold: never stale.
+        assert!(!is_live_list_stale(
+            0,
+            STALE_LIVE_LIST_MIN_FRAMES + 100,
+            STALE_LIVE_LIST_MIN_SECS + 10,
+            STALE_LIVE_LIST_MIN_HELD_BYTES,
+            STALE_LIVE_LIST_MIN_OBJECTS,
+        ));
+        // Loading screen (frames stalled): never stale even if wall-clock seconds elapsed.
+        assert!(!is_live_list_stale(
+            100,
+            100 + STALE_LIVE_LIST_MIN_FRAMES - 1,
+            STALE_LIVE_LIST_MIN_SECS + 60,
+            STALE_LIVE_LIST_MIN_HELD_BYTES + 1,
+            0,
+        ));
+        // High-FPS burst (< min secs): never stale.
+        assert!(!is_live_list_stale(
+            100,
+            100 + STALE_LIVE_LIST_MIN_FRAMES,
+            STALE_LIVE_LIST_MIN_SECS - 1,
+            STALE_LIVE_LIST_MIN_HELD_BYTES + 1,
+            0,
+        ));
+        // Past all thresholds (by bytes OR by objects): stale.
+        assert!(is_live_list_stale(
+            100,
+            100 + STALE_LIVE_LIST_MIN_FRAMES,
+            STALE_LIVE_LIST_MIN_SECS,
+            STALE_LIVE_LIST_MIN_HELD_BYTES + 1,
+            0,
+        ));
+        assert!(is_live_list_stale(
+            100,
+            100 + STALE_LIVE_LIST_MIN_FRAMES,
+            STALE_LIVE_LIST_MIN_SECS,
+            0,
+            STALE_LIVE_LIST_MIN_OBJECTS + 1,
+        ));
+
+        let now = Instant::now();
+        let old = now - Duration::from_secs(STALE_LIVE_LIST_MIN_SECS + 2);
+        let fresh = now - Duration::from_secs(1);
+        let mut set = LiveListSet { serial: 2, live: BTreeMap::new() };
+        set.live.insert(
+            1,
+            LiveListEntry {
+                loc: std::panic::Location::caller(),
+                list_id: 101,
+                opened_frame: 10,
+                opened_at: old,
+            },
+        );
+        set.live.insert(
+            2,
+            LiveListEntry {
+                loc: std::panic::Location::caller(),
+                list_id: 202,
+                opened_frame: 10 + STALE_LIVE_LIST_MIN_FRAMES,
+                opened_at: fresh,
+            },
+        );
+        // Evicts ONLY the abandoned serial 1; preserves fresh recording list 2.
+        let evicted = set.evict_stale(
+            10 + STALE_LIVE_LIST_MIN_FRAMES,
+            now,
+            STALE_LIVE_LIST_MIN_HELD_BYTES + 4096,
+            12,
+        );
+        assert_eq!(evicted.len(), 1);
+        assert_eq!(evicted[0].0, 1);
+        assert_eq!(evicted[0].1.list_id, 101);
+        assert_eq!(set.live.keys().next().copied(), Some(2));
     }
 }
