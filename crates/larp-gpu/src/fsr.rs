@@ -1378,7 +1378,10 @@ mod sanitize {
     use windows::Win32::Graphics::Dxgi::Common::*;
     use windows::core::s;
 
-    const SANITIZE_HDR_CAP: f32 = 64.0;
+    /// Hue-preserving cap on sanitized HDR colour inputs (keeps noon fireballs
+    /// from flattening while staying below FP16 max `65504` after dividing by
+    /// `TITLE_EXPOSURE_PRE_SCALE`, since `65504 * 9.6 / 1024.0 ≈ 614.1`).
+    const SANITIZE_HDR_CAP: f32 = 512.0;
     const GROUP: u32 = 8;
     const RING: usize = 3;
     const SANITIZE_VIEWS: u32 = 128;
@@ -1937,6 +1940,10 @@ void larp_fsr_sanitize(uint3 id : SV_DispatchThreadID) {
             let (mv_c, mv_groups) = sanitize_constants([3000, 2000], [1921, 1081], Kind::Vectors).unwrap();
             assert_eq!(mv_c, [1921, 1081, 1921, 1081, SANITIZE_HDR_CAP.to_bits(), 1]);
             assert_eq!(mv_groups, [241, 136]);
+            assert!(
+                SANITIZE_HDR_CAP / super::super::TITLE_EXPOSURE_PRE_SCALE < 65_504.0,
+                "SANITIZE_HDR_CAP must stay FP16-safe after FSR pre-exposure scaling"
+            );
         }
 
         #[test]
