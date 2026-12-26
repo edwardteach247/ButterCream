@@ -1962,12 +1962,7 @@ fn maybe_prewarm_draw_shaders(p: &Pending) {
 /// deduplicating against `manifest.rs` and already-made/queued PSOs, then
 /// queues survivors off-thread to compile workers at `QUEUED` priority.
 pub fn prewarm_for_hashes(hashes: &[u64]) -> usize {
-    if !stream_prewarm_enabled() || hashes.is_empty() {
-        return 0;
-    }
-    STREAM_PREWARM_CHUNKS.fetch_add(1, Ordering::Relaxed);
-    STREAM_PREWARM_HASHES.fetch_add(hashes.len() as u64, Ordering::Relaxed);
-    if HOLD.load(Ordering::Acquire) {
+    if !stream_prewarm_enabled() || hashes.is_empty() || HOLD.load(Ordering::Acquire) {
         return 0;
     }
     let Some(rev) = STREAM_REVERSE_INDEX.get() else {
@@ -2009,9 +2004,82 @@ pub fn prewarm_for_hashes(hashes: &[u64]) -> usize {
     if to_queue.is_empty() {
         return 0;
     }
+    STREAM_PREWARM_CHUNKS.fetch_add(1, Ordering::Relaxed);
+    STREAM_PREWARM_HASHES.fetch_add(hashes.len() as u64, Ordering::Relaxed);
     let (added, _, _) = start_priority_batch_counted(&to_queue, QUEUED);
     if added > 0 {
         STREAM_PREWARM_QUEUED.fetch_add(added, Ordering::Relaxed);
+    }
+    added as usize
+}
+
+/// Predictive stream-ahead PSO pre-warm queue entry (`FN2-GFX.4` Part 2).
+/// Triggered when streamed shader/drawable groups register (`created::note`,
+/// `recent::note_used`, or streamed `dstorage` chunks) so un-warmed PSOs compile
+/// off-thread at `QUEUED` priority before frustum entry.
+pub fn queue_stream_prewarm(hashes: &[u64]) -> usize {
+    prewarm_for_hashes(hashes)
+}
+
+/// Resolves graphics shader hashes from newly drawn pipeline keys (`recent::note_used`)
+/// and feeds them into [`queue_stream_prewarm`] without holding `SHARED`.
+pub(crate) fn queue_stream_prewarm_for_keys(keys: &[String]) -> usize {
+    if !stream_prewarm_enabled() || keys.is_empty() || HOLD.load(Ordering::Acquire) {
+        return 0;
+    }
+    let mut hashes = Vec::new();
+    {
+        let shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(map) = shared.as_ref() else {
+            return 0;
+        };
+        for key in keys {
+            let Some(raw) = super::manifest::parse_key16(key) else {
+                continue;
+            };
+            let Some(p) = map.get(&raw) else {
+                continue;
+            };
+            if p.computes() {
+                continue;
+            }
+            for s in &p.shaders {
+                if matches!(s.stage, "mesh" | "vertex" | "pixel")
+                    && let Ok(h) = u64::from_str_radix(&s.hash, 16)
+                {
+                    hashes.push(h);
+                }
+            }
+        }
+    }
+    if hashes.is_empty() {
+        return 0;
+    }
+    hashes.sort_unstable();
+    hashes.dedup();
+    queue_stream_prewarm(&hashes)
+}
+
+#[cfg(test)]
+fn collect_and_queue_stream_prewarm(
+    hashes: &[u64],
+    rev: &mut ShaderReverseIndex,
+    skip: impl FnMut(&[u8; 16]) -> bool,
+    mut enqueue: impl FnMut(&[[u8; 16]]) -> u64,
+    counter: &AtomicU64,
+) -> usize {
+    let candidates = rev.collect_candidates(
+        hashes,
+        MAX_STREAM_PREWARM_PER_HASH,
+        MAX_STREAM_PREWARM_PER_CALL,
+        skip,
+    );
+    if candidates.is_empty() {
+        return 0;
+    }
+    let added = enqueue(&candidates);
+    if added > 0 {
+        counter.fetch_add(added, Ordering::Relaxed);
     }
     added as usize
 }
@@ -11546,6 +11614,20 @@ mod tests {
         let repeat = rev.collect_candidates(&[h1, h2], 10, 10, |_| false);
         assert_eq!(repeat, vec![k3]);
         assert!(rev.collect_candidates(&[h1, h2], 10, 10, |_| false).is_empty());
+
+        // Verify `stream_prewarm_queued` counter increments strictly for newly queued PSOs.
+        let mut rev2 = ShaderReverseIndex::from_map(crate::host::FastMap::default());
+        let s3 = test_shader("mesh", "aabbccddeeff0011");
+        let h3 = u64::from_str_radix(&s3.hash, 16).unwrap();
+        rev2.insert_pipeline(k1, &[s3.clone()]);
+        rev2.insert_pipeline(k2, &[s3]);
+        let queued = AtomicU64::new(0);
+        let n1 = collect_and_queue_stream_prewarm(&[h3], &mut rev2, |k| *k == k1, |ks| ks.len() as u64, &queued);
+        assert_eq!(n1, 1);
+        assert_eq!(queued.load(Ordering::Relaxed), 1);
+        let n2 = collect_and_queue_stream_prewarm(&[h3], &mut rev2, |_| false, |ks| ks.len() as u64, &queued);
+        assert_eq!(n2, 0);
+        assert_eq!(queued.load(Ordering::Relaxed), 1);
     }
 
     #[test]

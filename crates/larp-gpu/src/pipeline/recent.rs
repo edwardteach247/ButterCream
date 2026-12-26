@@ -208,6 +208,9 @@ pub(crate) fn note_used(dir: &Path, keys: &[String]) {
         let res = recent.used(dir, keys, runs);
         (res, recent.now.len(), recent.last.saturating_add(1))
     });
+    // Trigger stream-ahead PSO prewarm for sibling permutations of newly drawn keys
+    // without holding `RECENT` or `SHARED` locks (`FN2-GFX.4` Part 2).
+    let _ = super::make::queue_stream_prewarm_for_keys(keys);
     match res {
         (Ok(true), drawn, run) => {
             LAST_RUN.store(run, Ordering::Relaxed);
