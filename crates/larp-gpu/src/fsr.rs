@@ -160,6 +160,30 @@ pub fn ready(library: ffx::Library) -> bool {
 
 /// The version the last context made runs, as the runtime names it.
 static RUNNING: [Mutex<Option<String>>; 2] = [const { Mutex::new(None) }; 2];
+/// Cached major version of the last AMD FSR upscaler context (`0` if none/unknown).
+static RUNNING_AMD_MAJOR: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Parses the leading ASCII major version digit(s) from a FidelityFX provider
+/// version string (e.g. `"4.1.2"` -> `4`, `"3.1.6"` -> `3`, `"4.1.2-exact-cyboman"` -> `4`).
+pub(crate) fn parse_major_version(name: &str) -> u8 {
+    let mut n = 0u8;
+    let mut seen = false;
+    for b in name.trim().bytes() {
+        if b.is_ascii_digit() {
+            n = n.saturating_mul(10).saturating_add(b - b'0');
+            seen = true;
+        } else {
+            break;
+        }
+    }
+    if seen { n } else { 0 }
+}
+
+/// Major version of the currently running AMD FSR upscaler context (`0` if none/unknown).
+#[inline(always)]
+pub(crate) fn running_amd_major() -> u8 {
+    RUNNING_AMD_MAJOR.load(Relaxed)
+}
 
 /// Which FSR upscaler implementation and major version the menu asks for
 /// (adapted from `extraSousacy/extraSousacy` `ea73170d`, `jojo`).
@@ -701,6 +725,9 @@ pub(crate) fn create(library: ffx::Library, desc: *const u8) -> (Context, u32) {
         Ok(context) => context,
         Err(why) => {
             *RUNNING[library as usize].lock().unwrap_or_else(|e| e.into_inner()) = None;
+            if library == ffx::Library::Amd {
+                RUNNING_AMD_MAJOR.store(0, Relaxed);
+            }
             return refused(&format!("the runtime refused it ({why})"), last_result);
         }
     };
@@ -714,6 +741,9 @@ pub(crate) fn create(library: ffx::Library, desc: *const u8) -> (Context, u32) {
         runs = running.as_deref().unwrap_or("?"),
         "{name}: the title's upscaler context made"
     );
+    if library == ffx::Library::Amd {
+        RUNNING_AMD_MAJOR.store(running.as_deref().map_or(0, parse_major_version), Relaxed);
+    }
     *RUNNING[library as usize].lock().unwrap_or_else(|e| e.into_inner()) = running;
     (
         Context {
@@ -1978,6 +2008,18 @@ mod fsr_bridge_and_version_tests {
         assert_eq!(requested_cyboman(VersionChoice::Auto, Some("cyboman")), Some(CybomanVariant::Exact));
         assert_eq!(requested_cyboman(VersionChoice::Auto, Some("cyboman_lite_exact")), Some(CybomanVariant::LiteExact));
         assert_eq!(requested_cyboman(VersionChoice::Fsr3, Some("cyboman")), None);
+    }
+
+    #[test]
+    fn parse_major_version_extracts_leading_digits() {
+        use super::parse_major_version;
+        assert_eq!(parse_major_version("4.1.2"), 4);
+        assert_eq!(parse_major_version("3.1.6"), 3);
+        assert_eq!(parse_major_version("2.3.4"), 2);
+        assert_eq!(parse_major_version("4"), 4);
+        assert_eq!(parse_major_version(" 4.1.2-exact-cyboman"), 4);
+        assert_eq!(parse_major_version(""), 0);
+        assert_eq!(parse_major_version("unknown"), 0);
     }
 
     #[test]

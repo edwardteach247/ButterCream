@@ -563,23 +563,6 @@ fn cull_wait_chain_fast() -> bool {
 }
 
 #[inline(always)]
-fn fsr_reactive_enabled_fast() -> bool {
-    static STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
-    let s = STATE.load(Ordering::Relaxed);
-    if s != 0 {
-        return s == 2;
-    }
-    #[cold]
-    #[inline(never)]
-    fn init() -> bool {
-        let on = crate::fsr_reactive::enabled();
-        STATE.store(if on { 2 } else { 1 }, Ordering::Relaxed);
-        on
-    }
-    init()
-}
-
-#[inline(always)]
 fn dlss_wanted_fast() -> bool {
     static STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
     let s = STATE.load(Ordering::Relaxed);
@@ -610,7 +593,7 @@ const fn fsr_reactive_upscaler_needs_capture(upscaler: u32, has_ngx: bool, fsr_r
 /// DLSS-RR, XeSS, DittoSR, or `LARP_INFINITE_GPU_SIM`.
 #[inline(always)]
 fn fsr_reactive_active() -> bool {
-    if !fsr_reactive_enabled_fast() || !dlss_wanted_fast() {
+    if !crate::fsr_reactive::version_allowed() || !dlss_wanted_fast() {
         return false;
     }
     let u = crate::dlss::upscaler();

@@ -21,12 +21,18 @@
 //!   not `ONE + ONE` additive, depth write off) into the upscaler's colour
 //!   target.
 //!
-//! Opt-out: `LARP_FSR_REACTIVE=0`. Tuning: `LARP_FSR_REACTIVE_SCALE` (default
-//! `0.4`), `LARP_FSR_REACTIVE_CUTOFF` (default `0.2`),
-//! `LARP_FSR_REACTIVE_BINARY` (default `0.9`), `LARP_FSR_REACTIVE_THRESHOLD`
-//! (default `0`, continuous `0..1` mask for FSR 4 ML; set `1` for binary
-//! threshold), `LARP_FSR_REACTIVE_PROBE=1` (logs passes touching the
-//! upscaler colour target).
+//! Default: auto — on for AMD FSR 4.x (`major >= 4`), off for non-FSR4
+//! upscalers (e.g. FSR 3.1.6 / 2.3.4). Automatic `alpha-draw` capture fires
+//! before deferred composites with `flags=0x9` (continuous `0..1` mask tuned
+//! for FSR 4 ML), which measurably helps FSR 4.1.2 (`12P/0W/0F` on RDNA2)
+//! while boiling interiors/foliage/glass on FSR 3.1.6 (up to `9.9x` worse
+//! high-pass p99 on Native AA `1.0x`) and blocking `MDEI` indirect batching.
+//! Set `LARP_FSR_REACTIVE=0` to force off everywhere or `=1` to force on.
+//! Tuning: `LARP_FSR_REACTIVE_SCALE` (default `0.4`), `LARP_FSR_REACTIVE_CUTOFF`
+//! (default `0.2`), `LARP_FSR_REACTIVE_BINARY` (default `0.9`),
+//! `LARP_FSR_REACTIVE_THRESHOLD` (default `0`, continuous `0..1` mask for FSR 4
+//! ML; set `1` for binary threshold), `LARP_FSR_REACTIVE_PROBE=1` (logs passes
+//! touching the upscaler colour target).
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -76,9 +82,51 @@ const _: () = {
     assert!(std::mem::size_of::<GenerateReactiveMask>() == 0xC0);
 };
 
+/// Policy for automatic reactive mask generation (`LARP_FSR_REACTIVE`,
+/// `Cache: NONE`):
+/// - `0|off|false|no`: force off everywhere.
+/// - `1|on|true|yes`: force on everywhere (including FSR 3.x).
+/// - unset / `auto`: enable automatically only on FSR 4.x (`major >= 4`),
+///   staying off on non-FSR4 upscalers (e.g. FSR 3.1.6 / 2.3.4) where
+///   continuous `flags=0x9` `alpha-draw` masks boil interiors/foliage/glass and
+///   block `MDEI` indirect batching.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mode {
+    Off,
+    AutoFsr4Only,
+    ForceOn,
+}
+
+impl Mode {
+    const fn to_tag(self) -> u8 {
+        match self {
+            Mode::Off => 1,
+            Mode::AutoFsr4Only => 2,
+            Mode::ForceOn => 3,
+        }
+    }
+}
+
+fn parse_mode(value: Option<&str>) -> Mode {
+    match value.map(|v| v.trim().to_ascii_lowercase()) {
+        Some(ref s) if matches!(s.as_str(), "0" | "off" | "false" | "no") => Mode::Off,
+        Some(ref s) if matches!(s.as_str(), "1" | "on" | "true" | "yes") => Mode::ForceOn,
+        _ => Mode::AutoFsr4Only,
+    }
+}
+
+#[inline(always)]
+const fn mode_allows_version(mode: Mode, amd_major: u8) -> bool {
+    match mode {
+        Mode::Off => false,
+        Mode::AutoFsr4Only => amd_major >= 4,
+        Mode::ForceOn => true,
+    }
+}
+
 #[derive(Clone, Debug)]
 struct Config {
-    enabled: bool,
+    mode: Mode,
     scale: f32,
     cutoff: f32,
     binary: f32,
@@ -107,7 +155,7 @@ fn parse_f32(name: &str, default: f32, min: f32, max: f32) -> f32 {
 fn config() -> &'static Config {
     static CONFIG: OnceLock<Config> = OnceLock::new();
     CONFIG.get_or_init(|| {
-        let enabled = parse_bool(std::env::var("LARP_FSR_REACTIVE").ok().as_deref(), true);
+        let mode = parse_mode(std::env::var("LARP_FSR_REACTIVE").ok().as_deref());
         let scale = parse_f32("LARP_FSR_REACTIVE_SCALE", 0.4, 0.0, 4.0);
         let cutoff = parse_f32("LARP_FSR_REACTIVE_CUTOFF", 0.2, 0.0, 1.0);
         let binary = parse_f32("LARP_FSR_REACTIVE_BINARY", 0.9, 0.0, 1.0);
@@ -117,11 +165,11 @@ fn config() -> &'static Config {
             .map(|s| s.trim().trim_start_matches("0x").to_ascii_lowercase())
             .filter(|s| !s.is_empty());
         let probe = parse_bool(std::env::var("LARP_FSR_REACTIVE_PROBE").ok().as_deref(), false);
-        if !enabled {
+        if mode == Mode::Off {
             tracing::info!("FSR reactive mask: off (LARP_FSR_REACTIVE=0)");
         }
         Config {
-            enabled,
+            mode,
             scale,
             cutoff,
             binary,
@@ -132,26 +180,40 @@ fn config() -> &'static Config {
     })
 }
 
-static ENABLED: AtomicU8 = AtomicU8::new(0); // 0 = uninit, 1 = off, 2 = on
+static ENABLED: AtomicU8 = AtomicU8::new(0); // 0 = uninit, 1 = Off, 2 = AutoFsr4Only, 3 = ForceOn
 static DLSS_WANTED: AtomicU8 = AtomicU8::new(0); // 0 = uninit, 1 = off, 2 = on
 
-/// Whether automatic reactive mask capture/generation is enabled (`AtomicU8` fast-cache).
 #[inline(always)]
-#[allow(dead_code)]
-pub(crate) fn enabled() -> bool {
+fn mode_fast() -> Mode {
     match ENABLED.load(Ordering::Relaxed) {
-        1 => false,
-        2 => true,
-        _ => enabled_slow(),
+        1 => Mode::Off,
+        2 => Mode::AutoFsr4Only,
+        3 => Mode::ForceOn,
+        _ => mode_slow(),
     }
 }
 
 #[cold]
 #[inline(never)]
-fn enabled_slow() -> bool {
-    let on = config().enabled;
-    ENABLED.store(if on { 2 } else { 1 }, Ordering::Relaxed);
-    on
+fn mode_slow() -> Mode {
+    let m = config().mode;
+    ENABLED.store(m.to_tag(), Ordering::Relaxed);
+    m
+}
+
+/// True when `LARP_FSR_REACTIVE` allows the currently running AMD FSR major
+/// version (`ForceOn` always; `AutoFsr4Only` only for FSR 4.x+; `Off` never).
+/// Lock-free and live-updates across F10 FSR 3 <-> FSR 4 toggles.
+#[inline(always)]
+pub(crate) fn version_allowed() -> bool {
+    mode_allows_version(mode_fast(), crate::fsr::running_amd_major())
+}
+
+/// Whether automatic reactive mask capture/generation is not forced off (`AtomicU8` fast-cache).
+#[inline(always)]
+#[allow(dead_code)]
+pub(crate) fn enabled() -> bool {
+    mode_fast() != Mode::Off
 }
 
 #[inline(always)]
@@ -196,11 +258,11 @@ pub(crate) fn amd_fsr_active() -> bool {
     )
 }
 
-/// True only when `LARP_FSR_REACTIVE` is enabled AND AMD FSR is currently active.
+/// True only when `LARP_FSR_REACTIVE` allows the running AMD FSR version AND AMD FSR is active.
 #[inline(always)]
 #[allow(dead_code)]
 pub(crate) fn active() -> bool {
-    enabled() && amd_fsr_active()
+    version_allowed() && amd_fsr_active()
 }
 
 /// Host `ID3D12Resource*` addresses recently seen as `color` (slot 0) in an AMD
@@ -775,7 +837,17 @@ pub(crate) fn generate(
     render: [u32; 2],
 ) -> Option<PreparedMask> {
     let cfg = config();
-    if !cfg.enabled {
+    if !version_allowed() {
+        if cfg.mode == Mode::AutoFsr4Only {
+            static SAID_AUTO_OFF: AtomicBool = AtomicBool::new(false);
+            if !SAID_AUTO_OFF.swap(true, Ordering::Relaxed) {
+                let runs = crate::fsr::version(ffx::Library::Amd);
+                tracing::info!(
+                    runs = runs.as_deref().unwrap_or("?"),
+                    "FSR reactive mask: auto-off for non-FSR4 upscaler (default on for FSR 4.x, LARP_FSR_REACTIVE=1 forces on)"
+                );
+            }
+        }
         return None;
     }
     let target_addr = host_color.as_raw() as usize;
@@ -919,6 +991,27 @@ mod tests {
         assert!(parse_bool(Some("1"), false));
         assert!(parse_bool(Some("auto"), false));
         assert!(parse_bool(Some("yes"), false));
+    }
+
+    #[test]
+    fn parse_mode_and_version_gate_enable_auto_only_for_fsr4() {
+        assert_eq!(parse_mode(None), Mode::AutoFsr4Only);
+        assert_eq!(parse_mode(Some("")), Mode::AutoFsr4Only);
+        assert_eq!(parse_mode(Some("auto")), Mode::AutoFsr4Only);
+        assert_eq!(parse_mode(Some("0")), Mode::Off);
+        assert_eq!(parse_mode(Some(" off ")), Mode::Off);
+        assert_eq!(parse_mode(Some("FALSE")), Mode::Off);
+        assert_eq!(parse_mode(Some("1")), Mode::ForceOn);
+        assert_eq!(parse_mode(Some("yes")), Mode::ForceOn);
+        assert!(!mode_allows_version(Mode::Off, 4));
+        assert!(!mode_allows_version(Mode::Off, 3));
+        assert!(!mode_allows_version(Mode::AutoFsr4Only, 0));
+        assert!(!mode_allows_version(Mode::AutoFsr4Only, 2));
+        assert!(!mode_allows_version(Mode::AutoFsr4Only, 3));
+        assert!(mode_allows_version(Mode::AutoFsr4Only, 4));
+        assert!(mode_allows_version(Mode::AutoFsr4Only, 5));
+        assert!(mode_allows_version(Mode::ForceOn, 3));
+        assert!(mode_allows_version(Mode::ForceOn, 4));
     }
 
     static TEST_LOCK: Mutex<()> = Mutex::new(());
