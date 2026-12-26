@@ -7576,8 +7576,7 @@ mod null_view_tests {
         std::thread::scope(|scope| {
             let readers: Vec<_> = (0..4)
                 .map(|_| {
-                    let ready = &ready;
-                    scope.spawn(move || {
+                    scope.spawn(|| {
                         let mut local_hits = 0u64;
                         let mut local_retries = 0u64;
                         ready.wait();
