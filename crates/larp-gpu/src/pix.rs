@@ -24,7 +24,17 @@ pub(crate) fn capturing() -> bool {
     CAPTURING.load(Ordering::Relaxed)
 }
 
-use windows_sys::Win32::System::LibraryLoader::LoadLibraryW;
+use windows_sys::Win32::System::LibraryLoader::{
+    LOAD_LIBRARY_SEARCH_DEFAULT_DIRS, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LoadLibraryExW,
+};
+
+/// Search flags ensuring `WinPixTimingCapturer.dll` resolves sibling DLLs
+/// (`PixProxyStub.dll`, `WinPixSysMonController.dll`, `PixStorage.dll`,
+/// `PixLiveMerge.dll`) from its own PIX installation folder.
+#[inline]
+const fn load_library_flags() -> u32 {
+    LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS
+}
 
 /// The newest version folder of PIX's installation.
 fn installed() -> Option<PathBuf> {
@@ -46,11 +56,12 @@ pub(crate) fn load() {
         tracing::warn!("PIX (LARP_PIX): no WinPixGpuCapturer.dll under %ProgramFiles%\\Microsoft PIX; not loaded");
         return;
     };
+    let flags = load_library_flags();
     for name in ["WinPixGpuCapturer.dll", "WinPixTimingCapturer.dll"] {
         let path = folder.join(name);
         let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-        // SAFETY: a null-terminated path.
-        let module = unsafe { LoadLibraryW(wide.as_ptr()) };
+        // SAFETY: null-terminated path with `LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS`.
+        let module = unsafe { LoadLibraryExW(wide.as_ptr(), std::ptr::null_mut(), flags) };
         if module.is_null() {
             let error = std::io::Error::last_os_error();
             tracing::warn!(path = %path.display(), %error, "PIX (LARP_PIX): a capture library did not load");
@@ -60,5 +71,17 @@ pub(crate) fn load() {
             }
             tracing::debug!(path = %path.display(), "PIX (LARP_PIX): capture library loaded; PIX can attach to the process");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pix_load_flags_search_dll_directory_for_timing_deps() {
+        let flags = load_library_flags();
+        assert_ne!(flags & LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, 0);
+        assert_ne!(flags & LOAD_LIBRARY_SEARCH_DEFAULT_DIRS, 0);
     }
 }

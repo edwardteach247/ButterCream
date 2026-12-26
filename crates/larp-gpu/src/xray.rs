@@ -494,6 +494,23 @@ impl FrameRecorder {
     }
 }
 
+/// Export names for `HRESULT (WINAPI*)(PCWSTR, UINT32)` in `WinPixGpuCapturer.dll`:
+/// `PIX 2612.02` exports `CaptureNextFrame` (wrapped by `pix3_win.h`'s inline
+/// `PIXGpuCaptureNextFrames`); keep `PIXGpuCaptureNextFrames` as a fallback for shims.
+const PIX_CAPTURE_EXPORTS: [(&str, &std::ffi::CStr); 2] = [
+    ("CaptureNextFrame", c"CaptureNextFrame"),
+    ("PIXGpuCaptureNextFrames", c"PIXGpuCaptureNextFrames"),
+];
+
+fn resolve_capture_export<T>(mut lookup: impl FnMut(&std::ffi::CStr) -> Option<T>) -> Option<(&'static str, T)> {
+    for (name, c_name) in PIX_CAPTURE_EXPORTS {
+        if let Some(sym) = lookup(c_name) {
+            return Some((name, sym));
+        }
+    }
+    None
+}
+
 fn trigger_pix_wpix(wpix_path: &Path) -> (bool, String) {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
@@ -509,20 +526,25 @@ fn trigger_pix_wpix(wpix_path: &Path) -> (bool, String) {
     if module.is_null() {
         return (false, "WinPixGpuCapturer.dll handle not found".to_owned());
     }
-    // SAFETY: loaded module and NUL-terminated ASCII export name.
-    let Some(proc_addr) = (unsafe { GetProcAddress(module, c"PIXGpuCaptureNextFrames".as_ptr().cast()) }) else {
-        return (false, "PIXGpuCaptureNextFrames export not found".to_owned());
+    // SAFETY: loaded module and NUL-terminated ASCII export names (`pix3_win.h`).
+    let Some((export_name, proc_addr)) = resolve_capture_export(|name| unsafe {
+        GetProcAddress(module, name.as_ptr().cast())
+    }) else {
+        return (
+            false,
+            "CaptureNextFrame / PIXGpuCaptureNextFrames export not found".to_owned(),
+        );
     };
     let path_w: Vec<u16> = wpix_path.as_os_str().encode_wide().chain([0]).collect();
-    // SAFETY: documented WinPixGpuCapturer export signature.
+    // SAFETY: documented `CaptureNextFrame` / `PIXGpuCaptureNextFrames` signature: `(PCWSTR, UINT32) -> HRESULT`.
     let hr = unsafe {
         let f: PfnPixGpuCaptureNextFrames = std::mem::transmute(proc_addr);
         f(path_w.as_ptr(), 1)
     };
     if hr >= 0 {
-        (true, format!("triggered {}", wpix_path.display()))
+        (true, format!("triggered {} via {export_name}", wpix_path.display()))
     } else {
-        (false, format!("PIXGpuCaptureNextFrames returned {:#x}", hr as u32))
+        (false, format!("{export_name} returned {:#x}", hr as u32))
     }
 }
 
@@ -597,6 +619,25 @@ mod tests {
         assert!(json.contains("\"wpix_note\": \"not \\\"loaded\\\"\\nline2\""));
         assert!(json.contains("\"filename\": \"00-world_plane_0.png\""));
         assert!(json.contains("\"error\": null"));
+    }
+
+    #[test]
+    fn resolve_capture_export_prefers_capture_next_frame_with_fallback() {
+        let both = resolve_capture_export(|name| match name.to_bytes() {
+            b"CaptureNextFrame" => Some(1u8),
+            b"PIXGpuCaptureNextFrames" => Some(2u8),
+            _ => None,
+        });
+        assert_eq!(both, Some(("CaptureNextFrame", 1u8)));
+
+        let legacy_only = resolve_capture_export(|name| match name.to_bytes() {
+            b"PIXGpuCaptureNextFrames" => Some(2u8),
+            _ => None,
+        });
+        assert_eq!(legacy_only, Some(("PIXGpuCaptureNextFrames", 2u8)));
+
+        let none: Option<(&'static str, u8)> = resolve_capture_export(|_| None);
+        assert_eq!(none, None);
     }
 
     #[test]
