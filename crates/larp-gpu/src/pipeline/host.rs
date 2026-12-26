@@ -134,19 +134,32 @@ static CORNER_REJ_PSV: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU
 static CORNER_REJ_SIG_MISMATCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static CORNER_REJ_ALL_KEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Kill-switch for depth-only / PS-unread `OSG1` pruning on `CornerVs`
-/// (`LARP_CORNER_PS_PRUNE=0` disables; ON by default).
+/// Legacy `CornerVs` depth-only / PS-unread `OSG1` output pruning (`LARP_CORNER_PS_PRUNE`).
+///
+/// Disabled by default (`Cache: NONE`):
+/// - `emit/bitcode.rs` clears FMF on `strict_fp` `Op::Bin` ops but does not yet emit
+///   `!dx.precise` metadata, allowing `nvgpucomp64` to contract `FFMA` differently between
+///   `PositionOnly` Z-prepass and color-pass `CornerVs` (1-ULP Z-test rejects one triangle
+///   of a 2-tri quad -> diagonal splits / black window panes on `spb_hwy_express_2x_start`).
+/// - `SkipExports` (`mesh_corner.rs`) leaves unread `OSG1` outputs unwritten on live
+///   vertices (only `emit_culled_outputs` writes zeros).
+/// - Disabling also cut Maxwell `PipelineMake` stalls (`140.9/69.4 -> 26.2 ms`), load time
+///   (`78.6/71.7 -> 68.0 s`), and frame time (`7.91/7.89 -> 8.50 FPS`, `1% 2.61/2.65 -> 2.83`).
+/// Re-evaluate once `!dx.precise` + `SkipExports` ship in a batched shader-cache bump;
+/// `LARP_CORNER_PS_PRUNE=1` opts back in for testing.
+#[inline]
+fn parse_corner_ps_prune(raw: Option<&str>) -> bool {
+    matches!(
+        raw.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("1" | "on" | "true" | "yes")
+    )
+}
+
 #[inline]
 fn corner_ps_prune_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        !matches!(
-            std::env::var("LARP_CORNER_PS_PRUNE")
-                .ok()
-                .map(|v| v.trim().to_ascii_lowercase())
-                .as_deref(),
-            Some("0" | "off" | "false" | "no")
-        )
+        parse_corner_ps_prune(std::env::var("LARP_CORNER_PS_PRUNE").ok().as_deref())
     })
 }
 
@@ -3180,7 +3193,7 @@ impl HostPipeline {
         }
         // On legacy GPUs lacking mesh shaders (`V7-L1`), lower Tier-A `MeshCorner` ONCE
         // up front (optionally pruned to `PositionOnly` or PS `ISG1` outputs when
-        // `LARP_CORNER_PS_PRUNE!=0`) so root signatures, `Stage` binding plans, and
+        // `LARP_CORNER_PS_PRUNE=1`) so root signatures, `Stage` binding plans, and
         // graphics PSOs share the lowered VS's exact `user_data` and root descriptors.
         let legacy_corner = if legacy_mesh {
             let corner_t0 = super::make::holding_input().then(std::time::Instant::now);
@@ -8974,5 +8987,19 @@ mod graphics_state_tests {
         assert!(dump_bad_pso_to(&dir, &mut seen, &capped_dump).unwrap().is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corner_ps_prune_defaults_off_until_precise_and_skip_exports_fixed() {
+        assert!(!parse_corner_ps_prune(None));
+        assert!(!parse_corner_ps_prune(Some("")));
+        assert!(!parse_corner_ps_prune(Some("0")));
+        assert!(!parse_corner_ps_prune(Some("false")));
+        assert!(!parse_corner_ps_prune(Some("off")));
+        assert!(!parse_corner_ps_prune(Some("no")));
+        assert!(parse_corner_ps_prune(Some("1")));
+        assert!(parse_corner_ps_prune(Some(" TRUE ")));
+        assert!(parse_corner_ps_prune(Some("on")));
+        assert!(parse_corner_ps_prune(Some("yes")));
     }
 }
