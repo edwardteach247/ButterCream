@@ -53,6 +53,8 @@ pub(crate) mod shadow_mip_fuse;
 pub(crate) mod shadow_smoothing;
 #[path = "by_hash/w3_light_atlas_ptfx.rs"]
 pub(crate) mod w3_light_atlas_ptfx; // NS3-5.1 Wave 3 Big-2 light-atlas ptfx
+#[path = "by_hash/w3_raster_class_bars.rs"]
+pub(crate) mod w3_raster_class_bars; // NS3-5.1 Wave 3 408/422-bar raster classifier cure
 
 /// A stretch of one program's code replaced by other code.
 pub(crate) struct Code {
@@ -630,6 +632,7 @@ fn code_rules_for(len: usize, fnv: u64) -> impl Iterator<Item = &'static Code> {
         .chain(haze)
         .chain(amd)
         .chain(opt_in)
+        .chain(w3_raster_class_bars::RULES)
         .chain(wide_tile_rules(len, fnv))
         .filter(|r| r.every_host || super::host_uses_wave32())
         .filter(move |r| ultra_gi || !is_ultra_gi_cache_widening(r))
