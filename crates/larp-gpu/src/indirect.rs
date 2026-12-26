@@ -6296,23 +6296,174 @@ static RT_BUILD_INDIRECT_ITEMS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 static RT_BUILD_INDIRECT_FALLBACKS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
+static RT_BUILD_DEFAULT_INDIRECT_CALLS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
 
-/// Opt-in (`LARP_RT_BUILD_INDIRECT=1|on|true|yes` enables; Bucket 3 regime gate:
-/// cuts Loop 5 CPU recording `-76%` (`0.38->0.09 ms/f`) on CPU-bound/low-res runs,
-/// while constant-mutating `ExecuteIndirect` from sysmem upload heap + `note_prior_indirect_hazard`
-/// adds `+0.39 ms` `GPUBusy` (`49.0->47.9 FPS`) on GPU-bound `1440p` RTX 3080 Ti).
+/// Default capacity of the dedicated `D3D12_HEAP_TYPE_DEFAULT` VRAM ring backing
+/// `rt_build` Loop 1/5 `ExecuteIndirect` arguments (`ACCESS_INDIRECT_ARGUMENT`).
+const RT_BUILD_DEFAULT_RING_BYTES: u64 = 4 << 20;
+
+struct RtBuildDefaultRing {
+    buf: ID3D12Resource,
+    cap: u64,
+    ring: GuardedRing,
+}
+// SAFETY: D3D12 resources are free-threaded; `GuardedRing` hands out disjoint
+// 256-byte-aligned sub-ranges guarded by per-quadrant GPU landed-frame fences.
+unsafe impl Send for RtBuildDefaultRing {}
+unsafe impl Sync for RtBuildDefaultRing {}
+
+fn rt_build_default_ring() -> Option<&'static RtBuildDefaultRing> {
+    static RING: std::sync::OnceLock<Option<RtBuildDefaultRing>> = std::sync::OnceLock::new();
+    RING.get_or_init(|| {
+        let h = host()?;
+        let cap = RT_BUILD_DEFAULT_RING_BYTES;
+        let buf = crate::heaps::buffer(
+            &h.device,
+            crate::heaps::Kind::Card,
+            crate::hostmem::Pool::Bind,
+            cap,
+            D3D12_RESOURCE_STATE_COMMON,
+            D3D12_RESOURCE_FLAG_NONE,
+        )
+        .or_else(|| {
+            let heap = D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_DEFAULT,
+                ..Default::default()
+            };
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: cap,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                Flags: D3D12_RESOURCE_FLAG_NONE,
+                ..Default::default()
+            };
+            let mut made: Option<ID3D12Resource> = None;
+            // SAFETY: plain committed `D3D12_HEAP_TYPE_DEFAULT` VRAM buffer creation.
+            let res = unsafe {
+                h.device.CreateCommittedResource(
+                    &heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    None,
+                    &mut made,
+                )
+            };
+            match res {
+                Ok(()) => made.inspect(|b| {
+                    crate::hostmem::committed(crate::hostmem::Pool::Bind, &heap, b);
+                }),
+                Err(e) => {
+                    tracing::warn!(error = %e, cap, "indirect: rt_build DEFAULT VRAM ring allocation failed");
+                    None
+                }
+            }
+        })?;
+        crate::host::name(&buf, || format!("rt_build default indirect ring {cap:#x}"));
+        tracing::info!(
+            ring_mb = cap >> 20,
+            "indirect: allocated DEFAULT VRAM ring for rt_build Loop 1/5 ExecuteIndirect (LARP_RT_BUILD_INDIRECT=0 disables)"
+        );
+        Some(RtBuildDefaultRing {
+            buf,
+            cap,
+            ring: GuardedRing::new(),
+        })
+    })
+    .as_ref()
+}
+
+fn rt_build_alloc_default(size: u64, align: u64) -> Option<(&'static ID3D12Resource, u64)> {
+    let ring = rt_build_default_ring()?;
+    let eff_align = align.max(MDEI_RING_ALIGN);
+    let off = ring.ring.alloc(ring.cap, size, eff_align)?;
+    Some((&ring.buf, off))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RtBuildDefaultBarrierSpec {
+    pub(crate) sync_before: D3D12_BARRIER_SYNC,
+    pub(crate) sync_after: D3D12_BARRIER_SYNC,
+    pub(crate) access_before: D3D12_BARRIER_ACCESS,
+    pub(crate) access_after: D3D12_BARRIER_ACCESS,
+    pub(crate) offset: u64,
+    pub(crate) size: u64,
+}
+
+/// Pre-copy Enhanced Barrier into the `D3D12_HEAP_TYPE_DEFAULT` `rt_build` indirect ring.
+#[inline]
+pub(crate) const fn rt_build_default_pre_copy_barrier(
+    same_list_reused: bool,
+) -> RtBuildDefaultBarrierSpec {
+    if same_list_reused {
+        RtBuildDefaultBarrierSpec {
+            sync_before: D3D12_BARRIER_SYNC_EXECUTE_INDIRECT,
+            sync_after: D3D12_BARRIER_SYNC_COPY,
+            access_before: D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT,
+            access_after: D3D12_BARRIER_ACCESS_COPY_DEST,
+            offset: 0,
+            size: u64::MAX,
+        }
+    } else {
+        RtBuildDefaultBarrierSpec {
+            sync_before: D3D12_BARRIER_SYNC_NONE,
+            sync_after: D3D12_BARRIER_SYNC_COPY,
+            access_before: D3D12_BARRIER_ACCESS_NO_ACCESS,
+            access_after: D3D12_BARRIER_ACCESS_COPY_DEST,
+            offset: 0,
+            size: u64::MAX,
+        }
+    }
+}
+
+/// Post-copy Enhanced Barrier publishing `DEFAULT`-VRAM indirect arguments to `ExecuteIndirect`.
+#[inline]
+pub(crate) const fn rt_build_default_post_copy_barrier() -> RtBuildDefaultBarrierSpec {
+    RtBuildDefaultBarrierSpec {
+        sync_before: D3D12_BARRIER_SYNC_COPY,
+        sync_after: D3D12_BARRIER_SYNC_EXECUTE_INDIRECT,
+        access_before: D3D12_BARRIER_ACCESS_COPY_DEST,
+        access_after: D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT,
+        offset: 0,
+        size: u64::MAX,
+    }
+}
+
+#[inline]
+pub(crate) fn rt_build_default_arg_bytes(stride_dw: u32, count: usize) -> Option<u64> {
+    u64::from(stride_dw).checked_mul(4)?.checked_mul(count as u64)
+}
+
+#[inline]
+pub(crate) fn parse_rt_build_indirect_enabled(raw: Option<&str>) -> bool {
+    !raw.is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "off" | "false" | "no"
+        )
+    })
+}
+
+/// Default ON (`NS3-4.2`; `LARP_RT_BUILD_INDIRECT=0|off|false|no` burn-in kill-switch):
+/// stages `rt_build` Loop 1/5 indirect argument records into `D3D12_HEAP_TYPE_DEFAULT` VRAM
+/// via `CopyBufferRegion` + Enhanced Barrier (`ACCESS_INDIRECT_ARGUMENT`, zero PCIe stalls!).
 pub(crate) fn rt_build_indirect_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("LARP_RT_BUILD_INDIRECT").ok().is_some_and(|v| {
-            matches!(
-                v.trim().to_ascii_lowercase().as_str(),
-                "1" | "on" | "true" | "yes"
-            )
-        });
+        let on = parse_rt_build_indirect_enabled(
+            std::env::var("LARP_RT_BUILD_INDIRECT").ok().as_deref(),
+        );
         tracing::info!(
             on,
-            "indirect: rt_build Loop 1/5 ExecuteIndirect batching (LARP_RT_BUILD_INDIRECT)"
+            "indirect: rt_build Loop 1/5 DEFAULT-VRAM ExecuteIndirect batching (LARP_RT_BUILD_INDIRECT=0 disables)"
         );
         on
     })
@@ -6461,6 +6612,12 @@ pub extern "C" fn larp_rt_build_indirect_stats(
     }
 }
 
+/// C-ABI bridge returning cumulative `DEFAULT`-VRAM `build_b` `ExecuteIndirect` calls.
+#[unsafe(no_mangle)]
+pub extern "C" fn larp_rt_build_default_indirect_calls() -> u64 {
+    RT_BUILD_DEFAULT_INDIRECT_CALLS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// C-ABI bridge invoked by `larp-recomp::rt_build` Loop 1 & Loop 5 to emit
 /// `items[0..count]` as one `ExecuteIndirect` call after the anchor dispatch.
 /// Returns `1` on success, `0` when the caller must fall back per-item.
@@ -6596,10 +6753,13 @@ pub extern "C" fn larp_rt_build_dispatch_batch(
         }
         let packed = SCRATCH.with(|cell| {
             let mut buf = cell.borrow_mut();
-            pack_rt_build_indirect_words(&plan, slice, tiny_sim, &mut buf).ok()?;
-            mdei_alloc_upload_offset(&buf, 4)
+            let stride_dw = pack_rt_build_indirect_words(&plan, slice, tiny_sim, &mut buf).ok()?;
+            let arg_bytes = rt_build_default_arg_bytes(stride_dw, count)?;
+            let (upload_buf, upload_off) = mdei_alloc_upload_offset(&buf, 4)?;
+            let (default_buf, default_off) = rt_build_alloc_default(arg_bytes, 4)?;
+            Some((upload_buf, upload_off, default_buf, default_off, arg_bytes))
         });
-        let Some((upload_buf, upload_off)) = packed else {
+        let Some((upload_buf, upload_off, default_buf, default_off, arg_bytes)) = packed else {
             reason = 8;
             return;
         };
@@ -6629,22 +6789,119 @@ pub extern "C" fn larp_rt_build_dispatch_batch(
             reason = 10;
             return;
         }
-        crate::barriers::loom_dispatch(list);
-        crate::host::frame_compiler::pod_record_execute_indirect(
-            list.id(),
-            pod_queue_id(list),
-            sig,
-            count as u32,
-            upload_buf,
-            upload_off,
-            None,
-        );
-        if !pod_skip_worker_com(list.id()) {
-            // SAFETY: open command list; `sig` and `upload_buf` (GENERIC_READ) stay live
-            // until the fence retires; `upload_off` is 256-byte aligned and sized for `count`.
+        list.keep(upload_buf);
+        list.keep(default_buf);
+        let pre = rt_build_default_pre_copy_barrier(true);
+        let post = rt_build_default_post_copy_barrier();
+        let id = list.id();
+        let q = pod_queue_id(list);
+        let mut use_pod = pod_skip_worker_com(id);
+        if use_pod && list.has_unrecorded_barriers() {
+            list.materialize_pod_prefix(crate::host::frame_compiler::PodFallbackReason::Indirect);
+            use_pod = false;
+        }
+        if use_pod {
+            crate::host::frame_compiler::pod_record_enhanced_barriers(
+                id,
+                q,
+                &[],
+                &[(
+                    default_buf.clone(),
+                    pre.sync_before.0 as u32,
+                    pre.sync_after.0 as u32,
+                    pre.access_before.0 as u32,
+                    pre.access_after.0 as u32,
+                    pre.offset,
+                    pre.size,
+                )],
+            );
+            crate::host::frame_compiler::pod_record_copy_buffer_region(
+                id,
+                q,
+                default_buf,
+                default_off,
+                upload_buf,
+                upload_off,
+                arg_bytes,
+            );
+            crate::host::frame_compiler::pod_record_enhanced_barriers(
+                id,
+                q,
+                &[],
+                &[(
+                    default_buf.clone(),
+                    post.sync_before.0 as u32,
+                    post.sync_after.0 as u32,
+                    post.access_before.0 as u32,
+                    post.access_after.0 as u32,
+                    post.offset,
+                    post.size,
+                )],
+            );
+            crate::barriers::loom_dispatch(list);
+            crate::host::frame_compiler::pod_record_execute_indirect(
+                id,
+                q,
+                sig,
+                count as u32,
+                default_buf,
+                default_off,
+                None,
+            );
+        } else {
+            // SAFETY: open command list; `default_buf` is immortal in `DEFAULT` VRAM and
+            // `ManuallyDrop` borrows without COM AddRef/Release.
+            unsafe {
+                let pre_borrowed = ID3D12Resource::from_raw(default_buf.as_raw());
+                let pre_b = D3D12_BUFFER_BARRIER {
+                    SyncBefore: pre.sync_before,
+                    SyncAfter: pre.sync_after,
+                    AccessBefore: pre.access_before,
+                    AccessAfter: pre.access_after,
+                    pResource: std::mem::ManuallyDrop::new(Some(pre_borrowed)),
+                    Offset: pre.offset,
+                    Size: pre.size,
+                };
+                let pre_g = D3D12_BARRIER_GROUP {
+                    Type: D3D12_BARRIER_TYPE_BUFFER,
+                    NumBarriers: 1,
+                    Anonymous: D3D12_BARRIER_GROUP_0 {
+                        pBufferBarriers: &pre_b,
+                    },
+                };
+                list.list7.Barrier(&[pre_g]);
+                list.list.CopyBufferRegion(
+                    default_buf,
+                    default_off,
+                    upload_buf,
+                    upload_off,
+                    arg_bytes,
+                );
+                let post_borrowed = ID3D12Resource::from_raw(default_buf.as_raw());
+                let post_b = D3D12_BUFFER_BARRIER {
+                    SyncBefore: post.sync_before,
+                    SyncAfter: post.sync_after,
+                    AccessBefore: post.access_before,
+                    AccessAfter: post.access_after,
+                    pResource: std::mem::ManuallyDrop::new(Some(post_borrowed)),
+                    Offset: post.offset,
+                    Size: post.size,
+                };
+                let post_g = D3D12_BARRIER_GROUP {
+                    Type: D3D12_BARRIER_TYPE_BUFFER,
+                    NumBarriers: 1,
+                    Anonymous: D3D12_BARRIER_GROUP_0 {
+                        pBufferBarriers: &post_b,
+                    },
+                };
+                list.list7.Barrier(&[post_g]);
+            }
+            crate::barriers::loom_dispatch(list);
+            // SAFETY: open command list; `sig`, `default_buf` (`DEFAULT` VRAM, now in
+            // `ACCESS_INDIRECT_ARGUMENT`), and `default_off` are fence-guarded and sized.
             unsafe {
                 list.list
-                    .ExecuteIndirect(sig, count as u32, upload_buf, upload_off, None, 0);
+                    .ExecuteIndirect(sig, count as u32, default_buf, default_off, None, 0);
             }
         }
         list.note_compute_work();
@@ -6659,11 +6916,13 @@ pub extern "C" fn larp_rt_build_dispatch_batch(
     if emitted {
         let batches = RT_BUILD_INDIRECT_BATCHES.fetch_add(1, Relaxed) + 1;
         let total_items = RT_BUILD_INDIRECT_ITEMS.fetch_add(count as u64, Relaxed) + count as u64;
+        let default_calls = RT_BUILD_DEFAULT_INDIRECT_CALLS.fetch_add(1, Relaxed) + 1;
         if batches == 1 {
             tracing::info!(
                 batches,
                 total_items,
-                "indirect: rt_build ExecuteIndirect batching active (first batch emitted)"
+                rt_build_b_default_indirect_calls = default_calls,
+                "indirect: rt_build DEFAULT-VRAM ExecuteIndirect batching active (first batch emitted)"
             );
         }
         1
@@ -7772,6 +8031,48 @@ mod tests {
         // Out-of-range dword rejected.
         let oob = [UserData { index: 0, slot: 0, root: RootType::Constants, dword: 4 }];
         assert_eq!(plan_rt_build_const_layout(&oob, 0, 4, 8), None);
+    }
+
+    #[test]
+    fn ns3_4_2_rt_build_default_indirect_barrier_layout_and_kill_switch() {
+        use super::{
+            MDEI_RING_ALIGN, RT_BUILD_DEFAULT_RING_BYTES, parse_rt_build_indirect_enabled,
+            rt_build_default_arg_bytes, rt_build_default_post_copy_barrier,
+            rt_build_default_pre_copy_barrier,
+        };
+
+        assert!(parse_rt_build_indirect_enabled(None));
+        assert!(parse_rt_build_indirect_enabled(Some("1")));
+        assert!(parse_rt_build_indirect_enabled(Some("ON")));
+        assert!(parse_rt_build_indirect_enabled(Some("true")));
+        for off in ["0", "off", " FALSE ", "no"] {
+            assert!(!parse_rt_build_indirect_enabled(Some(off)));
+        }
+        assert_eq!(RT_BUILD_DEFAULT_RING_BYTES, 4 << 20);
+        assert_eq!(RT_BUILD_DEFAULT_RING_BYTES % MDEI_RING_ALIGN, 0);
+        assert_eq!(rt_build_default_arg_bytes(7, 10), Some(280));
+        assert_eq!(rt_build_default_arg_bytes(4, 3), Some(48));
+
+        let pre_first = rt_build_default_pre_copy_barrier(false);
+        assert_eq!(pre_first.sync_before, D3D12_BARRIER_SYNC_NONE);
+        assert_eq!(pre_first.sync_after, D3D12_BARRIER_SYNC_COPY);
+        assert_eq!(pre_first.access_before, D3D12_BARRIER_ACCESS_NO_ACCESS);
+        assert_eq!(pre_first.access_after, D3D12_BARRIER_ACCESS_COPY_DEST);
+        assert_eq!((pre_first.offset, pre_first.size), (0, u64::MAX));
+
+        let pre_reuse = rt_build_default_pre_copy_barrier(true);
+        assert_eq!(pre_reuse.sync_before, D3D12_BARRIER_SYNC_EXECUTE_INDIRECT);
+        assert_eq!(pre_reuse.sync_after, D3D12_BARRIER_SYNC_COPY);
+        assert_eq!(pre_reuse.access_before, D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT);
+        assert_eq!(pre_reuse.access_after, D3D12_BARRIER_ACCESS_COPY_DEST);
+        assert_eq!((pre_reuse.offset, pre_reuse.size), (0, u64::MAX));
+
+        let post = rt_build_default_post_copy_barrier();
+        assert_eq!(post.sync_before, D3D12_BARRIER_SYNC_COPY);
+        assert_eq!(post.sync_after, D3D12_BARRIER_SYNC_EXECUTE_INDIRECT);
+        assert_eq!(post.access_before, D3D12_BARRIER_ACCESS_COPY_DEST);
+        assert_eq!(post.access_after, D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT);
+        assert_eq!((post.offset, post.size), (0, u64::MAX));
     }
 
     #[test]

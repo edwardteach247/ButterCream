@@ -2471,6 +2471,7 @@ static P78_RETAINED_SOA_MODE: AtomicU8 = AtomicU8::new(0);
 static UPSTREAM_SOA_MODE: AtomicU8 = AtomicU8::new(0);
 static GPU_CULL_MODE: AtomicU8 = AtomicU8::new(0);
 static SOA_VERIFY_MODE: AtomicU8 = AtomicU8::new(0);
+static P78_DELTA_VERIFY_MODE: AtomicU8 = AtomicU8::new(0);
 static UPSTREAM_SNAPSHOT_TAP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static UPSTREAM_DELTA_TAP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
@@ -2587,6 +2588,36 @@ pub(crate) fn soa_verify_enabled() -> bool {
         1 => false,
         2 => true,
         _ => init_soa_verify_enabled(),
+    }
+}
+
+/// Parses `LARP_P78_DELTA_VERIFY` (default OFF; `1|on|true|yes` enables per-frame
+/// 1:1 parity checking of incremental dirty-entity deltas against full uncached scan).
+#[inline]
+pub(crate) fn parse_p78_delta_verify_enabled(raw: Option<&str>) -> bool {
+    parse_opt_in_flag(raw)
+}
+
+#[cold]
+fn init_p78_delta_verify_enabled() -> bool {
+    let on =
+        parse_p78_delta_verify_enabled(std::env::var("LARP_P78_DELTA_VERIFY").ok().as_deref());
+    P78_DELTA_VERIFY_MODE.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+    if on {
+        tracing::info!(
+            "rt::scene_graph: LARP_P78_DELTA_VERIFY=1 active (per-frame 1:1 full-scan parity check)"
+        );
+    }
+    on
+}
+
+/// Whether per-frame dirty-entity delta parity checking is enabled (`LARP_P78_DELTA_VERIFY=1`).
+#[inline]
+pub(crate) fn p78_delta_verify_enabled() -> bool {
+    match P78_DELTA_VERIFY_MODE.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => init_p78_delta_verify_enabled(),
     }
 }
 
@@ -2831,6 +2862,7 @@ pub(crate) fn verify_soa_vs_serial(
     };
     if !matched {
         P78_SOA_VERIFY_MISMATCHES.fetch_add(1, Ordering::Relaxed);
+        P78_VERIFY_MISMATCHES.fetch_add(1, Ordering::Relaxed);
         tracing::warn!(
             frame_epoch,
             soa_count,
@@ -2908,6 +2940,7 @@ pub(crate) fn verify_soa_bit_exact(
     };
     if mismatches != 0 {
         P78_SOA_VERIFY_MISMATCHES.fetch_add(mismatches, Ordering::Relaxed);
+        P78_VERIFY_MISMATCHES.fetch_add(mismatches, Ordering::Relaxed);
         tracing::warn!(
             tlas_dest = format_args!("{tlas_dest:#x}"),
             frame_epoch,
@@ -3034,6 +3067,31 @@ pub(super) fn invoke_upstream_snapshot_tap(descs: &[AlignedDesc], frame_epoch: u
 #[unsafe(no_mangle)]
 pub extern "C" fn larp_rt_soa_verify_enabled() -> u32 {
     u32::from(soa_verify_enabled())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn larp_rt_p78_delta_verify_enabled() -> u32 {
+    u32::from(p78_delta_verify_enabled())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn larp_rt_p78_delta_stats(
+    out_patched: *mut u64,
+    out_skipped: *mut u64,
+    out_verify_mismatches: *mut u64,
+) {
+    // SAFETY: nullable output pointers checked before write.
+    unsafe {
+        if !out_patched.is_null() {
+            *out_patched = P78_DELTA_PATCHED.load(Ordering::Relaxed);
+        }
+        if !out_skipped.is_null() {
+            *out_skipped = P78_DELTA_SKIPPED.load(Ordering::Relaxed);
+        }
+        if !out_verify_mismatches.is_null() {
+            *out_verify_mismatches = P78_VERIFY_MISMATCHES.load(Ordering::Relaxed);
+        }
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -5417,8 +5475,11 @@ static P78_SOA_FALLBACK: AtomicU64 = AtomicU64::new(0);
 static P78_RETAINED_HITS: AtomicU64 = AtomicU64::new(0);
 static P78_RETAINED_TLAS_TARGETS: AtomicU64 = AtomicU64::new(0);
 static P78_DIRTY_DELTAS: AtomicU64 = AtomicU64::new(0);
+static P78_DELTA_PATCHED: AtomicU64 = AtomicU64::new(0);
+static P78_DELTA_SKIPPED: AtomicU64 = AtomicU64::new(0);
 static P78_STATIC_REUSED: AtomicU64 = AtomicU64::new(0);
 static P78_SOA_VERIFY_MISMATCHES: AtomicU64 = AtomicU64::new(0);
+static P78_VERIFY_MISMATCHES: AtomicU64 = AtomicU64::new(0);
 static SEEN_P78_TLAS_DESTS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 
 /// Cold path called only when a new `tlas_dest` target is first inserted into
@@ -5437,8 +5498,11 @@ pub(super) struct P78Stage0Counters {
     pub p78_retained_hits: u64,
     pub p78_retained_tlas_targets: u64,
     pub p78_dirty_deltas: u64,
+    pub p78_delta_patched: u64,
+    pub p78_delta_skipped: u64,
     pub p78_static_reused: u64,
     pub p78_soa_verify_mismatches: u64,
+    pub p78_verify_mismatches: u64,
 }
 
 #[inline]
@@ -5447,8 +5511,11 @@ pub(super) fn p78_stage0_counters() -> P78Stage0Counters {
         p78_retained_hits: P78_RETAINED_HITS.load(Ordering::Relaxed),
         p78_retained_tlas_targets: P78_RETAINED_TLAS_TARGETS.load(Ordering::Relaxed),
         p78_dirty_deltas: P78_DIRTY_DELTAS.load(Ordering::Relaxed),
+        p78_delta_patched: P78_DELTA_PATCHED.load(Ordering::Relaxed),
+        p78_delta_skipped: P78_DELTA_SKIPPED.load(Ordering::Relaxed),
         p78_static_reused: P78_STATIC_REUSED.load(Ordering::Relaxed),
         p78_soa_verify_mismatches: P78_SOA_VERIFY_MISMATCHES.load(Ordering::Relaxed),
+        p78_verify_mismatches: P78_VERIFY_MISMATCHES.load(Ordering::Relaxed),
     }
 }
 
@@ -5521,6 +5588,7 @@ struct P78TlasEmitState {
     packed_descs: Vec<AlignedDesc>,
     copy_offsets: Vec<u32>,
     /// Reusable scratch maps for spawn/despawn shift matching (0 steady-state allocs).
+    dirty_slots: Vec<usize>,
     unresolved_slots: Vec<usize>,
     unclaimed_ents: Vec<u32>,
     exact_unclaimed: crate::host::FastMap<u64, Vec<u32>>,
@@ -6333,6 +6401,9 @@ impl PartitionedRtSceneRegistry {
             self.emit_static = emit.static_count;
             self.emit_dynamic = emit.dynamic_count;
             emit.last_static_reused = static_reused;
+            if count != 0 {
+                P78_DELTA_SKIPPED.fetch_add(count as u64, Ordering::Relaxed);
+            }
             return (
                 SyncStats {
                     total: count,
@@ -6387,6 +6458,11 @@ impl PartitionedRtSceneRegistry {
             emit.last_static_reused = static_before.saturating_sub(static_blas_updates) as u64;
             if blas_updates != 0 {
                 self.deltas_applied += blas_updates as u64;
+                P78_DELTA_PATCHED.fetch_add(blas_updates as u64, Ordering::Relaxed);
+            }
+            let skipped = count.saturating_sub(blas_updates);
+            if skipped != 0 {
+                P78_DELTA_SKIPPED.fetch_add(skipped as u64, Ordering::Relaxed);
             }
             emit.last_live_gen = live_gen;
             emit.last_blas_gen = blas.global_gen;
@@ -6402,13 +6478,153 @@ impl PartitionedRtSceneRegistry {
                     total: count,
                     unchanged_frame,
                     slot_hits: count,
-                    blas_unchanged_hits: count.saturating_sub(blas_updates),
-                    retained_hits: count.saturating_sub(blas_updates),
+                    blas_unchanged_hits: skipped,
+                    retained_hits: skipped,
                     full_updates: blas_updates,
                     misses: emit.cached_misses,
                 },
                 blas_updates as u64,
             );
+        }
+
+        // Fast path 3 (`NS3-4.2`): in-place dirty-entity delta patch for same-size frames
+        // where `< 4..12.5%` of instances mutated without changing `guest_blas_va` (zero full
+        // `new_slot_entity` / `new_packed` / `new_copies` / `raw_guest` copies!).
+        if !size_changed && first_diff < count {
+            let max_inplace = (count / 8).clamp(16, 1024);
+            let mut dirty_slots = std::mem::take(&mut emit.dirty_slots);
+            dirty_slots.clear();
+            let mut in_place_ok = true;
+            for i in first_diff..count {
+                if desc_eq_aligned_fast(&emit.raw_guest[i], &guest[i], use_avx2) {
+                    continue;
+                }
+                let ent_idx = emit.slot_entity[i];
+                if (ent_idx as usize) >= emit.entities.len() {
+                    in_place_ok = false;
+                    break;
+                }
+                let ent = &emit.entities[ent_idx as usize];
+                let new_blas_va = u64_from_pair(guest[i].0[14], guest[i].0[15]);
+                if ent.alive == 0 || ent.guest_blas_va != new_blas_va {
+                    in_place_ok = false;
+                    break;
+                }
+                if dirty_slots.len() >= max_inplace {
+                    in_place_ok = false;
+                    break;
+                }
+                dirty_slots.push(i);
+            }
+            if in_place_ok {
+                let static_before = emit.static_count;
+                let mut patched = 0usize;
+                let mut static_demoted = 0usize;
+                for &i in &dirty_slots {
+                    let g = &guest[i];
+                    if raw_desc_sem_eq(&emit.raw_guest[i], g, use_avx2) {
+                        emit.raw_guest[i] = *g;
+                        continue;
+                    }
+                    let ent_idx = emit.slot_entity[i];
+                    let guest_blas_va = u64_from_pair(g.0[14], g.0[15]);
+                    let (hva, coff, ms) = resolve_guest_blas(blas, guest_blas_va);
+                    let (packed, packed_coff, non_fin) =
+                        pack_guest_desc_flat(g, hva, coff, ms, use_avx2);
+                    if emit.demote_entity(ent_idx, epoch) {
+                        self.demotions += 1;
+                        static_demoted += 1;
+                    }
+                    let ent = &mut emit.entities[ent_idx as usize];
+                    let prev_missed = ent.missed;
+                    ent.raw_desc = *g;
+                    ent.packed = packed;
+                    ent.copy_offset = packed_coff;
+                    ent.host_va = hva;
+                    ent.missed = ms;
+                    ent.sanitized_non_finite = non_fin;
+                    ent.last_seen_epoch = epoch;
+                    emit.cached_misses = emit
+                        .cached_misses
+                        .saturating_sub(u32::from(prev_missed))
+                        + u32::from(ms);
+                    emit.raw_guest[i] = *g;
+                    emit.packed_descs[i] = packed;
+                    emit.copy_offsets[i] = packed_coff;
+                    patched += 1;
+                }
+                dirty_slots.clear();
+                emit.dirty_slots = dirty_slots;
+
+                let mut blas_updates = 0usize;
+                let mut static_blas_updates = 0usize;
+                if blas_changed {
+                    if emit.last_blas_gen.wrapping_add(1) == blas.global_gen && !blas.changed_overflow
+                    {
+                        for &changed_va in &blas.changed_keys {
+                            if let Some(ent_indices) = emit.by_guest_blas.get(&changed_va) {
+                                let snap = ent_indices.clone();
+                                for ent_idx in snap {
+                                    if emit.apply_blas_update_to_entity(ent_idx, blas) {
+                                        blas_updates += 1;
+                                        if emit.entities[ent_idx as usize].is_static != 0 {
+                                            static_blas_updates += 1;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        for slot in 0..count {
+                            let ent_idx = emit.slot_entity[slot];
+                            if emit.apply_blas_update_to_entity(ent_idx, blas) {
+                                blas_updates += 1;
+                                if emit.entities[ent_idx as usize].is_static != 0 {
+                                    static_blas_updates += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+                let total_patched = patched + blas_updates;
+                let skipped = count.saturating_sub(total_patched);
+                if total_patched != 0 {
+                    self.deltas_applied += total_patched as u64;
+                    P78_DELTA_PATCHED.fetch_add(total_patched as u64, Ordering::Relaxed);
+                }
+                if skipped != 0 {
+                    P78_DELTA_SKIPPED.fetch_add(skipped as u64, Ordering::Relaxed);
+                }
+                let promoted = emit.promote_quiet_entities(epoch);
+                self.promotions += promoted;
+                self.emit_static = emit.static_count;
+                self.emit_dynamic = emit.dynamic_count;
+                emit.last_static_reused = static_before
+                    .saturating_sub(static_demoted)
+                    .saturating_sub(static_blas_updates) as u64;
+                emit.last_live_gen = live_gen;
+                emit.last_blas_gen = blas.global_gen;
+                emit.last_table_ptr = table_ptr;
+                emit.last_table_len = table_len;
+                emit.last_offsets_len = offsets_len;
+                emit.last_write_array = emit.last_write_array || write_array;
+                let unchanged_frame =
+                    total_patched == 0 && !need_copy_refresh && emit.last_gpu_slice.is_some();
+                return (
+                    SyncStats {
+                        total: count,
+                        unchanged_frame,
+                        slot_hits: count.saturating_sub(patched),
+                        blas_unchanged_hits: count.saturating_sub(blas_updates),
+                        retained_hits: skipped,
+                        full_updates: total_patched,
+                        misses: emit.cached_misses,
+                    },
+                    total_patched as u64,
+                );
+            }
+            dirty_slots.clear();
+            emit.dirty_slots = dirty_slots;
         }
 
         // Delta path: spawn/despawn/shift/mutation!
@@ -6951,7 +7167,9 @@ pub(super) fn emit_tlas_instances_p78_retained_soa(
             })
         };
 
-        if soa_verify_enabled() && (mgr_frame == 1 || mgr_frame % 30 == 0) {
+        if p78_delta_verify_enabled()
+            || (soa_verify_enabled() && (mgr_frame == 1 || mgr_frame % 30 == 0))
+        {
             let mut legacy_descs = Vec::with_capacity(guest.len());
             let mut legacy_copies = if write_array {
                 Vec::with_capacity(guest.len())
@@ -7094,12 +7312,15 @@ pub(super) fn p78_soa_telemetry() -> Option<String> {
     let fallback = P78_SOA_FALLBACK.load(Ordering::Relaxed);
     let c = p78_stage0_counters();
     Some(format!(
-        "p78_retained_hits={} p78_retained_tlas_targets={} p78_dirty_deltas={} p78_static_reused={} p78_soa_verify_mismatches={} static={st} dynamic={dy} promoted={prom} demoted={dem} deltas={deltas} kept={kept} radius_culled={culled} reused_by_caller={reused} fallback={fallback}",
+        "p78_retained_hits={} p78_retained_tlas_targets={} p78_dirty_deltas={} p78_delta_patched={} p78_delta_skipped={} p78_static_reused={} p78_soa_verify_mismatches={} p78_verify_mismatches={} static={st} dynamic={dy} promoted={prom} demoted={dem} deltas={deltas} kept={kept} radius_culled={culled} reused_by_caller={reused} fallback={fallback}",
         c.p78_retained_hits,
         c.p78_retained_tlas_targets,
         c.p78_dirty_deltas,
+        c.p78_delta_patched,
+        c.p78_delta_skipped,
         c.p78_static_reused,
         c.p78_soa_verify_mismatches,
+        c.p78_verify_mismatches,
     ))
 }
 
@@ -9638,5 +9859,143 @@ mod tests {
         // Length mismatch adds abs_diff.
         assert_eq!(verify_soa_bit_exact(0xF000, 3, &[a], &[a, b], None, None), 1);
         assert!(P78_SOA_VERIFY_MISMATCHES.load(Ordering::Relaxed) >= m0 + 3);
+    }
+
+    #[test]
+    fn ns3_4_2_p78_inplace_dirty_delta_parity_12k_style() {
+        assert!(!parse_p78_delta_verify_enabled(None));
+        assert!(!parse_p78_delta_verify_enabled(Some("0")));
+        assert!(!parse_p78_delta_verify_enabled(Some("off")));
+        assert!(parse_p78_delta_verify_enabled(Some("1")));
+        assert!(parse_p78_delta_verify_enabled(Some("true")));
+
+        let n = 512usize;
+        let mut table = Vec::with_capacity(n * 2);
+        let mut offsets = Vec::with_capacity(n);
+        for i in 0..n {
+            let guest_va = 0x2_0000_0000 + i as u64 * 0x1000;
+            table.push(guest_va);
+            table.push(0x9_0000_0000 + i as u64 * 0x1000);
+            offsets.push((i as u32) * 4);
+        }
+        let mut blas = BlasIndex::default();
+        blas.sync(1, &table, &offsets);
+        let guest: Vec<AlignedDesc> = (0..n)
+            .map(|i| {
+                AlignedDesc(make_instance(
+                    [1.0, 0.0, 0.0, i as f32, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+                    i as u32,
+                    0xFF,
+                    0,
+                    0,
+                    0x2_0000_0000 + i as u64 * 0x1000,
+                ))
+            })
+            .collect();
+
+        let assert_full_scan_parity =
+            |emit: &P78TlasEmitState, snap: &[AlignedDesc], bi: &BlasIndex, epoch: u64| {
+                let mut ref_descs = Vec::with_capacity(snap.len());
+                let mut ref_copies = Vec::with_capacity(snap.len());
+                let avx = has_avx2();
+                for g in snap {
+                    let gva = u64_from_pair(g.0[14], g.0[15]);
+                    let (hva, coff, ms) = resolve_guest_blas(bi, gva);
+                    let (pd, pc, _) = pack_guest_desc_flat(g, hva, coff, ms, avx);
+                    ref_descs.push(pd);
+                    ref_copies.push(pc);
+                }
+                assert_eq!(
+                    verify_soa_bit_exact(
+                        0xD000,
+                        epoch,
+                        &emit.packed_descs,
+                        &ref_descs,
+                        Some(&emit.copy_offsets),
+                        Some(&ref_copies),
+                    ),
+                    0,
+                    "epoch {epoch} diverged from full uncached scan"
+                );
+            };
+
+        let mut reg = PartitionedRtSceneRegistry::default();
+        let mut emit = P78TlasEmitState::default();
+        // Promote all 512 entities to static.
+        for _ in 0..=STATIC_PROMOTE_FRAMES {
+            let _ = reg.sync_guest_and_pack(
+                &mut emit,
+                &guest,
+                &blas,
+                1,
+                table.as_ptr() as usize,
+                table.len(),
+                offsets.len(),
+                true,
+            );
+        }
+        assert_eq!(reg.static_count(), n);
+        assert_full_scan_parity(&emit, &guest, &blas, 100);
+
+        // Mutate 12 instances (~2.3%, < 4%) + 1 top-nibble-only noise change.
+        let p0 = P78_DELTA_PATCHED.load(Ordering::Relaxed);
+        let s0 = P78_DELTA_SKIPPED.load(Ordering::Relaxed);
+        let mut moved = guest.clone();
+        for idx in (10..n).step_by(42).take(12) {
+            moved[idx].0[3] = (999.0 + idx as f32).to_bits();
+        }
+        moved[5].0[13] |= 0xA000_0000;
+        let (st, deltas) = reg.sync_guest_and_pack(
+            &mut emit,
+            &moved,
+            &blas,
+            1,
+            table.as_ptr() as usize,
+            table.len(),
+            offsets.len(),
+            true,
+        );
+        assert_eq!(deltas, 12);
+        assert_eq!(st.full_updates, 12);
+        assert_eq!(st.retained_hits, n - 12);
+        assert_eq!(emit.last_static_reused, (n - 12) as u64);
+        assert_eq!(reg.static_count(), n - 12);
+        assert_eq!(reg.dynamic_count(), 12);
+        assert!(P78_DELTA_PATCHED.load(Ordering::Relaxed) >= p0 + 12);
+        assert!(P78_DELTA_SKIPPED.load(Ordering::Relaxed) >= s0 + (n - 12) as u64);
+        assert_full_scan_parity(&emit, &moved, &blas, 101);
+
+        // Mutate 1 BLAS address in-table + 1 instance transform simultaneously.
+        table[2 * 20 + 1] = 0xB_0000_0000;
+        offsets[20] = 777;
+        blas.sync(2, &table, &offsets);
+        moved[3].0[7] = 42.5f32.to_bits();
+        let (_st2, deltas2) = reg.sync_guest_and_pack(
+            &mut emit,
+            &moved,
+            &blas,
+            2,
+            table.as_ptr() as usize,
+            table.len(),
+            offsets.len(),
+            true,
+        );
+        assert_eq!(deltas2, 2);
+        assert_full_scan_parity(&emit, &moved, &blas, 102);
+
+        // Structural shift (swap two distinct BLAS VAs) falls through cleanly to Phase 1-4.
+        let mut shifted = moved.clone();
+        shifted.swap(0, 1);
+        let _ = reg.sync_guest_and_pack(
+            &mut emit,
+            &shifted,
+            &blas,
+            2,
+            table.as_ptr() as usize,
+            table.len(),
+            offsets.len(),
+            true,
+        );
+        assert_full_scan_parity(&emit, &shifted, &blas, 103);
     }
 }
