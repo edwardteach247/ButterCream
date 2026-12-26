@@ -52,6 +52,49 @@ fn should_quiet_flip_tracker(name: &str, fg_active: bool) -> bool {
     !fg_active && is_flip_tracker_name(name)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FlipTrackerAction {
+    Ignore,
+    KeepClamped,
+    Quiet,
+    Restore,
+}
+
+#[inline]
+const fn flip_tracker_action(
+    is_flip_tracker: bool,
+    fg_active: bool,
+    currently_quieted: bool,
+) -> FlipTrackerAction {
+    if !is_flip_tracker {
+        return FlipTrackerAction::Ignore;
+    }
+    if fg_active {
+        if currently_quieted {
+            FlipTrackerAction::Restore
+        } else {
+            FlipTrackerAction::Ignore
+        }
+    } else if currently_quieted {
+        FlipTrackerAction::KeepClamped
+    } else {
+        FlipTrackerAction::Quiet
+    }
+}
+
+#[inline]
+const fn eco_qos_state(enabled: bool) -> THREAD_POWER_THROTTLING_STATE {
+    THREAD_POWER_THROTTLING_STATE {
+        Version: THREAD_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: THREAD_POWER_THROTTLING_EXECUTION_SPEED,
+        StateMask: if enabled {
+            THREAD_POWER_THROTTLING_EXECUTION_SPEED
+        } else {
+            0
+        },
+    }
+}
+
 #[inline]
 fn streamline_fg_active() -> bool {
     crate::slfg::generating() > 0 || crate::slfg::asked_per_frame() > 0
@@ -246,6 +289,7 @@ struct Tracked {
     name: String,
     module: String,
     flip_tracker: bool,
+    quieted: bool,
 }
 
 fn open_thread(tid: u32) -> Option<ThreadHandle> {
@@ -269,12 +313,8 @@ fn is_thread_alive(handle: HANDLE) -> bool {
     unsafe { GetExitCodeThread(handle, &mut code) != 0 && code == STILL_ACTIVE as u32 }
 }
 
-fn enable_eco_qos(handle: HANDLE) -> bool {
-    let state = THREAD_POWER_THROTTLING_STATE {
-        Version: THREAD_POWER_THROTTLING_CURRENT_VERSION,
-        ControlMask: THREAD_POWER_THROTTLING_EXECUTION_SPEED,
-        StateMask: THREAD_POWER_THROTTLING_EXECUTION_SPEED,
-    };
+fn set_eco_qos(handle: HANDLE, enabled: bool) -> bool {
+    let state = eco_qos_state(enabled);
     // SAFETY: open thread handle; `state` is initialized and valid for the duration of the call.
     unsafe {
         SetThreadInformation(
@@ -286,22 +326,35 @@ fn enable_eco_qos(handle: HANDLE) -> bool {
     }
 }
 
+fn enable_eco_qos(handle: HANDLE) -> bool {
+    set_eco_qos(handle, true)
+}
+
+fn disable_eco_qos(handle: HANDLE) -> bool {
+    set_eco_qos(handle, false)
+}
+
 fn apply_affinity(handle: HANDLE, mask: usize) -> bool {
     // SAFETY: open thread handle and subset mask derived from `GetProcessAffinityMask`.
     unsafe { SetThreadAffinityMask(handle, mask) != 0 }
 }
 
-fn resolve_affinity_mask(value: Option<&OsStr>) -> Option<usize> {
-    let parsed = parse_bg_cores(value);
-    if parsed == Some(0) {
-        return None;
-    }
+fn current_process_affinity_mask() -> Option<usize> {
     let mut process_mask = 0usize;
     let mut system_mask = 0usize;
     // SAFETY: current-process pseudo-handle and writable out pointers.
     if unsafe { GetProcessAffinityMask(GetCurrentProcess(), &mut process_mask, &mut system_mask) } == 0 {
         return None;
     }
+    (process_mask != 0).then_some(process_mask)
+}
+
+fn resolve_affinity_mask(value: Option<&OsStr>, process_mask: Option<usize>) -> Option<usize> {
+    let parsed = parse_bg_cores(value);
+    if parsed == Some(0) {
+        return None;
+    }
+    let process_mask = process_mask?;
     let wanted_cores = parsed.unwrap_or_else(|| default_bg_cores(process_mask.count_ones() as usize));
     pick_bg_affinity_mask(process_mask, wanted_cores)
 }
@@ -315,7 +368,8 @@ fn run(wanted: Wanted) {
         let _ = SetThreadPriorityBoost(me, 1);
     }
 
-    let affinity_mask = resolve_affinity_mask(std::env::var_os("LARP_D3D_BG_CORES").as_deref());
+    let process_mask = current_process_affinity_mask();
+    let affinity_mask = resolve_affinity_mask(std::env::var_os("LARP_D3D_BG_CORES").as_deref(), process_mask);
     let affinity_label = affinity_mask.map_or_else(|| "none".to_owned(), |m| format!("{m:#x}"));
 
     let began = Instant::now();
@@ -375,12 +429,28 @@ fn run(wanted: Wanted) {
 
         let fg_active = streamline_fg_active();
         let mut pass = Pass::default();
-        for t in &tracked {
-            if t.flip_tracker && fg_active {
-                restore_thread(t.handle.0);
-                continue;
+        for t in &mut tracked {
+            match flip_tracker_action(t.flip_tracker, fg_active, t.quieted) {
+                FlipTrackerAction::Restore => {
+                    restore_thread(t.handle.0, process_mask);
+                    t.quieted = false;
+                }
+                FlipTrackerAction::Quiet => {
+                    let failed_before = pass.failed;
+                    clamp_thread(t.handle.0, true, affinity_mask, &mut pass);
+                    if pass.failed == failed_before {
+                        FLIP_TRACKER_QUIETED.fetch_add(1, Ordering::Relaxed);
+                        t.quieted = true;
+                    }
+                }
+                FlipTrackerAction::KeepClamped => {
+                    clamp_thread(t.handle.0, false, affinity_mask, &mut pass);
+                }
+                FlipTrackerAction::Ignore if t.flip_tracker => {}
+                FlipTrackerAction::Ignore => {
+                    clamp_thread(t.handle.0, false, affinity_mask, &mut pass);
+                }
             }
-            clamp_thread(t.handle.0, false, affinity_mask, &mut pass);
         }
 
         let mut is_pass_zero = false;
@@ -411,6 +481,7 @@ fn run(wanted: Wanted) {
                 affinity_mask = %affinity_label,
                 bgidle_deferred_for_wait = DEFERRED_FOR_WAIT.load(Ordering::Relaxed),
                 flip_tracker_quieted = FLIP_TRACKER_QUIETED.load(Ordering::Relaxed),
+                bgidle_sl_flip_quieted = FLIP_TRACKER_QUIETED.load(Ordering::Relaxed),
                 unnamed_compiler_threads_left = pass.compiler_left,
                 threads = %summary_of(&tracked),
                 "LARP_D3D_BG_IDLE: the driver's background compile threads at idle priority"
@@ -427,6 +498,8 @@ fn run(wanted: Wanted) {
                 already_idle = pass.already,
                 affinity_mask = %affinity_label,
                 bgidle_deferred_for_wait = DEFERRED_FOR_WAIT.load(Ordering::Relaxed),
+                flip_tracker_quieted = FLIP_TRACKER_QUIETED.load(Ordering::Relaxed),
+                bgidle_sl_flip_quieted = FLIP_TRACKER_QUIETED.load(Ordering::Relaxed),
                 threads = %summary_of(&tracked),
                 "LARP_D3D_BG_IDLE: re-lowered background compile threads back to idle priority"
             );
@@ -524,9 +597,8 @@ fn scan(wanted: Wanted, tracked: &mut Vec<Tracked>, affinity_mask: Option<usize>
         let (hit, flip_tracker) = if is_background_name(&name) {
             let module = start_module(handle.0).map_or_else(|| "?".to_owned(), |m| file_name(&m).to_owned());
             (Some((name, module)), false)
-        } else if should_quiet_flip_tracker(&name, fg_active) {
+        } else if is_flip_tracker_name(&name) {
             let module = start_module(handle.0).map_or_else(|| "?".to_owned(), |m| file_name(&m).to_owned());
-            FLIP_TRACKER_QUIETED.fetch_add(1, Ordering::Relaxed);
             (Some((name, module)), true)
         } else if name.is_empty() {
             let module = start_module(handle.0);
@@ -544,21 +616,42 @@ fn scan(wanted: Wanted, tracked: &mut Vec<Tracked>, affinity_mask: Option<usize>
             (None, false)
         };
         if let Some((name, module)) = hit {
-            clamp_thread(handle.0, true, affinity_mask, pass);
+            let quieted = if flip_tracker {
+                if should_quiet_flip_tracker(&name, fg_active) {
+                    let failed_before = pass.failed;
+                    clamp_thread(handle.0, true, affinity_mask, pass);
+                    if pass.failed == failed_before {
+                        FLIP_TRACKER_QUIETED.fetch_add(1, Ordering::Relaxed);
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            } else {
+                clamp_thread(handle.0, true, affinity_mask, pass);
+                true
+            };
             pass.new += 1;
-            tracked.push(Tracked { tid: id, handle, name, module, flip_tracker });
+            tracked.push(Tracked { tid: id, handle, name, module, flip_tracker, quieted });
         }
     }
 }
 
-/// Restores a previously quieted flip-tracker thread once Streamline FG turns back on.
-fn restore_thread(handle: HANDLE) {
+/// Restores a previously quieted flip-tracker thread (priority, dynamic boost,
+/// EcoQoS, and full process affinity) once Streamline FG turns back on.
+fn restore_thread(handle: HANDLE, process_mask: Option<usize>) {
     // SAFETY: open thread handle with set rights.
     unsafe {
         if GetThreadPriority(handle) == THREAD_PRIORITY_IDLE {
             let _ = SetThreadPriority(handle, THREAD_PRIORITY_NORMAL);
             let _ = SetThreadPriorityBoost(handle, 0);
         }
+    }
+    let _ = disable_eco_qos(handle);
+    if let Some(mask) = process_mask {
+        let _ = apply_affinity(handle, mask);
     }
 }
 
@@ -788,5 +881,13 @@ mod tests {
         assert!(should_quiet_flip_tracker("nv.sl.dlss_g.thread.flip-tracker", false));
         assert!(!should_quiet_flip_tracker("nv.sl.dlss_g.thread.flip-tracker", true));
         assert!(!should_quiet_flip_tracker("D3D Background Thread", false));
+        assert_eq!(flip_tracker_action(false, false, false), FlipTrackerAction::Ignore);
+        assert_eq!(flip_tracker_action(true, false, false), FlipTrackerAction::Quiet);
+        assert_eq!(flip_tracker_action(true, false, true), FlipTrackerAction::KeepClamped);
+        assert_eq!(flip_tracker_action(true, true, true), FlipTrackerAction::Restore);
+        assert_eq!(flip_tracker_action(true, true, false), FlipTrackerAction::Ignore);
+        assert_eq!(eco_qos_state(true).StateMask, THREAD_POWER_THROTTLING_EXECUTION_SPEED);
+        assert_eq!(eco_qos_state(false).StateMask, 0);
+        assert_eq!(eco_qos_state(false).ControlMask, THREAD_POWER_THROTTLING_EXECUTION_SPEED);
     }
 }

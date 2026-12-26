@@ -1078,6 +1078,10 @@ pub mod chase_lev {
                             larp_hle::modules::xasync::shared_timer_scheduled();
                         let recorder_lift = crate::poolfix::lifted_recorder_cap()
                             .unwrap_or_else(larp_hle::cpus::max_recording_threads);
+                        let jobpool_wait_mode = super::look::active_wait_mode().as_str();
+                        let jobpool_waitonaddress_wakes = super::look::waitonaddress_wakes();
+                        let jobpool_spinlook_refused_low_lp =
+                            super::look::spinlook_refused_low_lp();
                         let live_os_threads = live_process_thread_count();
                         tracing::info!(
                             live_os_threads,
@@ -1106,6 +1110,9 @@ pub mod chase_lev {
                             xasync_shared_timers,
                             recorder_lift,
                             timer_tasks_active,
+                            jobpool_wait_mode,
+                            jobpool_waitonaddress_wakes,
+                            jobpool_spinlook_refused_low_lp,
                             "jobpool: unified work pool telemetry"
                         );
                         true
@@ -1119,6 +1126,9 @@ pub mod chase_lev {
                 larp_hle::modules::xasync::pool_stats();
             let recorder_lift = crate::poolfix::lifted_recorder_cap()
                 .unwrap_or_else(larp_hle::cpus::max_recording_threads);
+            let jobpool_wait_mode = super::look::active_wait_mode().as_str();
+            let jobpool_waitonaddress_wakes = super::look::waitonaddress_wakes();
+            let jobpool_spinlook_refused_low_lp = super::look::spinlook_refused_low_lp();
             let live_os_threads = live_process_thread_count();
             tracing::info!(
                 live_os_threads,
@@ -1128,7 +1138,10 @@ pub mod chase_lev {
                 xasync_max,
                 xasync_bg_dispatched,
                 recorder_lift,
-                "cpu_policy: live_os_threads={live_os_threads} frame_workers={fg_workers} bg_workers={bg_workers} xasync_pool={xasync_active}/{xasync_max} recorder_lift={recorder_lift}"
+                jobpool_wait_mode,
+                jobpool_waitonaddress_wakes,
+                jobpool_spinlook_refused_low_lp,
+                "cpu_policy: live_os_threads={live_os_threads} frame_workers={fg_workers} bg_workers={bg_workers} xasync_pool={xasync_active}/{xasync_max} recorder_lift={recorder_lift} jobpool_wait_mode={jobpool_wait_mode} jobpool_waitonaddress_wakes={jobpool_waitonaddress_wakes} jobpool_spinlook_refused_low_lp={jobpool_spinlook_refused_low_lp}"
             );
         });
     }

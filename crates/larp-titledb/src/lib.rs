@@ -150,6 +150,17 @@ pub enum SymbolId {
     // NS3-1.1 / NS3-1.3: small-texture 2 MiB commit helper and !rt Low-GI probe preset table.
     XmemSmallTexHelper,
     LowProbes,
+    // NS3-4.3: RAGE queue-put `[rsi+14h]` (`47-clancy 032c9cd1`) and recursive spinlock
+    // (`68-hyperport` `+0x4b8a`) sites verified against retail `1.0.2.1`.
+    RageQueuePutEntry,
+    RageQueuePutFullTest,
+    RageQueuePutWait,
+    RageQueuePutEpilogue,
+    RageSpinLockEntry,
+    RageSpinLockLoop,
+    RageSpinLockSlow,
+    RageSpinLockAcquired,
+    RagePauseLeaf,
 }
 
 impl SymbolId {
@@ -607,7 +618,115 @@ pub const RETAIL_1_0_2_1_SYMBOLS: &[SymbolEntry] = &[
         ],
         subsystem: Subsystem::RayTracing,
     },
+    // NS3-4.3: RAGE queue-put `[rsi+14h]` (`47-clancy 032c9cd1`), verified byte-for-byte
+    // against retail `1.0.2.1` `game_scarlett_master.exe` (`.pdata` `[0x2425d0..0x2426d8]`).
+    SymbolEntry {
+        id: SymbolId::RageQueuePutEntry,
+        name: "rage_queue_put_entry",
+        rva: 0x0024_25D0,
+        prologue_mask: exact_bytes![0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x20],
+        subsystem: Subsystem::Scheduler,
+    },
+    SymbolEntry {
+        id: SymbolId::RageQueuePutFullTest,
+        name: "rage_queue_put_full_test",
+        rva: 0x0024_26B9,
+        prologue_mask: exact_bytes![0x0F, 0xB7, 0x46, 0x10, 0x66, 0x39, 0xD0, 0x75, 0x01, 0xCC],
+        subsystem: Subsystem::Scheduler,
+    },
+    SymbolEntry {
+        id: SymbolId::RageQueuePutWait,
+        name: "rage_queue_put_wait",
+        rva: 0x0024_26C3,
+        prologue_mask: exact_bytes![0x89, 0xF8, 0x66, 0xF0, 0x0F, 0xB1, 0x56, 0x14, 0x75, 0xF6],
+        subsystem: Subsystem::Scheduler,
+    },
+    SymbolEntry {
+        id: SymbolId::RageQueuePutEpilogue,
+        name: "rage_queue_put_epilogue",
+        rva: 0x0024_26CD,
+        prologue_mask: exact_bytes![
+            0x48, 0x83, 0xC4, 0x20, 0x5B, 0x5D, 0x5F, 0x5E, 0x41, 0x5E, 0xC3
+        ],
+        subsystem: Subsystem::Scheduler,
+    },
+    // NS3-4.3: RAGE recursive spinlock (`68-hyperport` `+0x4b8a`), verified byte-for-byte
+    // against retail `1.0.2.1` `game_scarlett_master.exe` (`.pdata` `[0x4b40..0x4c09]`).
+    // Offset +18 is the 9-byte `mov rax, gs:[0x58]` TLS load slot (`PrologueByte::TlsMovGs`).
+    SymbolEntry {
+        id: SymbolId::RageSpinLockEntry,
+        name: "rage_spin_lock_entry",
+        rva: 0x0000_4B40,
+        prologue_mask: &[
+            PrologueByte::Exact(0x41),
+            PrologueByte::Exact(0x57),
+            PrologueByte::Exact(0x41),
+            PrologueByte::Exact(0x56),
+            PrologueByte::Exact(0x56),
+            PrologueByte::Exact(0x57),
+            PrologueByte::Exact(0x55),
+            PrologueByte::Exact(0x53),
+            PrologueByte::Exact(0x48),
+            PrologueByte::Exact(0x83),
+            PrologueByte::Exact(0xEC),
+            PrologueByte::Exact(0x28),
+            PrologueByte::Exact(0x8B),
+            PrologueByte::Exact(0x69),
+            PrologueByte::Exact(0x1C),
+            PrologueByte::Exact(0x48),
+            PrologueByte::Exact(0x8B),
+            PrologueByte::Exact(0x19),
+            PrologueByte::TlsMovGs,
+        ],
+        subsystem: Subsystem::Scheduler,
+    },
+    SymbolEntry {
+        id: SymbolId::RageSpinLockLoop,
+        name: "rage_spin_lock_loop",
+        rva: 0x0000_4B8A,
+        prologue_mask: exact_bytes![
+            0x85, 0xED, 0x74, 0x1D, 0x49, 0xBE, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF,
+            0x4C, 0x89, 0xF0, 0xF0, 0x4C, 0x0F, 0xB1, 0x3E, 0x74, 0x3D, 0xE8, 0x79, 0x6A, 0xF4,
+            0x04, 0xFF, 0xCD, 0x75, 0xED
+        ],
+        subsystem: Subsystem::Scheduler,
+    },
+    SymbolEntry {
+        id: SymbolId::RageSpinLockSlow,
+        name: "rage_spin_lock_slow",
+        rva: 0x0000_4BAB,
+        prologue_mask: exact_bytes![
+            0x49, 0xBE, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0x4C, 0x39, 0xF3
+        ],
+        subsystem: Subsystem::Scheduler,
+    },
+    SymbolEntry {
+        id: SymbolId::RageSpinLockAcquired,
+        name: "rage_spin_lock_acquired",
+        rva: 0x0000_4BDF,
+        prologue_mask: exact_bytes![0xC7, 0x46, 0x10, 0x01, 0x00, 0x00, 0x00],
+        subsystem: Subsystem::Scheduler,
+    },
+    // Leaf `pause; ret` helper called from `RageSpinLockLoop` (no `.pdata` entry).
+    SymbolEntry {
+        id: SymbolId::RagePauseLeaf,
+        name: "rage_pause_leaf",
+        rva: 0x04F4_B620,
+        prologue_mask: exact_bytes![0xF3, 0x90, 0xC3],
+        subsystem: Subsystem::Scheduler,
+    },
 ];
+
+/// Verified retail `1.0.2.1` `.pdata` bounds and spin constants for `NS3-4.3`
+/// (`47-clancy 032c9cd1` queue-put `[rsi+14h]` + `68-hyperport` `+0x4b8a` spinlock).
+pub mod ns3_43 {
+    pub const QUEUE_PUT_END_RVA: usize = 0x0024_26D8;
+    pub const QUEUE_PUT_UNWIND_RVA: usize = 0x067A_0CD4;
+    pub const SPIN_LOCK_END_RVA: usize = 0x0000_4C09;
+    pub const SPIN_LOCK_UNWIND_RVA: usize = 0x067A_0D64;
+    pub const SPIN_LOCK_FREE_VALUE: u64 = 0xFFFF_FFFF_0000_0000;
+    pub const SPIN_LOCK_MAX_SPINS: u32 = 1024;
+}
 
 /// Data RVAs, call targets, and verified structure sizes for `FN2-CPU.1`
 /// (`121-cointosser` `jobs.rs` retail `1.0.2.1` worker pool spin-look).
@@ -1540,11 +1659,106 @@ mod tests {
     }
 
     #[test]
+    fn ns3_43_queue_put_and_spinlock_symbols_verified() {
+        let db = TitleDb::retail_1_0_2_1();
+        let qp_entry = db.get(SymbolId::RageQueuePutEntry).unwrap();
+        let qp_full = db.get(SymbolId::RageQueuePutFullTest).unwrap();
+        let qp_wait = db.get(SymbolId::RageQueuePutWait).unwrap();
+        let qp_epil = db.get(SymbolId::RageQueuePutEpilogue).unwrap();
+        let sl_entry = db.get(SymbolId::RageSpinLockEntry).unwrap();
+        let sl_loop = db.get(SymbolId::RageSpinLockLoop).unwrap();
+        let sl_slow = db.get(SymbolId::RageSpinLockSlow).unwrap();
+        let sl_acq = db.get(SymbolId::RageSpinLockAcquired).unwrap();
+        let pause = db.get(SymbolId::RagePauseLeaf).unwrap();
+
+        for entry in [
+            qp_entry, qp_full, qp_wait, qp_epil, sl_entry, sl_loop, sl_slow, sl_acq, pause,
+        ] {
+            assert_eq!(entry.subsystem, Subsystem::Scheduler);
+            assert!(entry.has_verified_prologue());
+            assert_eq!(db.find_by_rva(entry.rva).unwrap().id, entry.id);
+        }
+
+        // Contiguous queue-put tail layout inside `.pdata` `[0x2425d0..0x2426d8]`.
+        assert_eq!(qp_entry.rva, 0x0024_25D0);
+        assert_eq!(qp_full.rva + qp_full.mask_byte_len() as u32, qp_wait.rva);
+        assert_eq!(qp_wait.rva + qp_wait.mask_byte_len() as u32, qp_epil.rva);
+        assert_eq!(
+            qp_epil.rva + qp_epil.mask_byte_len() as u32,
+            ns3_43::QUEUE_PUT_END_RVA as u32
+        );
+        let qp_wait_bytes = [0x89u8, 0xF8, 0x66, 0xF0, 0x0F, 0xB1, 0x56, 0x14, 0x75, 0xF6];
+        assert_eq!(
+            db.verify_prologue_slice(&qp_wait_bytes, qp_wait, None)
+                .unwrap()
+                .bytes_checked,
+            10
+        );
+        // `jne rel8` at +8 loops back to `qp_wait.rva`.
+        assert_eq!(
+            (qp_wait.rva as isize + 10) + (qp_wait_bytes[9] as i8 as isize),
+            qp_wait.rva as isize
+        );
+        let mut qp_wait_bad = qp_wait_bytes;
+        qp_wait_bad[7] = 0x18;
+        assert!(matches!(
+            db.verify_prologue_slice(&qp_wait_bad, qp_wait, None),
+            Err(TitleDbError::PrologueMismatch {
+                name: "rage_queue_put_wait",
+                offset: 7,
+                ..
+            })
+        ));
+
+        // Spinlock entry tolerates both original `gs:[0x58]` and `LARP_TLS_DIRECT` inline loads.
+        let mut sl_entry_orig = [
+            0x41u8, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x28, 0x8B, 0x69,
+            0x1C, 0x48, 0x8B, 0x19, 0x65, 0x48, 0x8B, 0x04, 0x25, 0x58, 0x00, 0x00, 0x00,
+        ];
+        let m_orig = db
+            .verify_prologue_slice(&sl_entry_orig, sl_entry, None)
+            .unwrap();
+        assert_eq!((m_orig.bytes_checked, m_orig.tls_original_matched), (27, 1));
+        sl_entry_orig[23..27].copy_from_slice(&0x1490u32.to_le_bytes());
+        let m_direct = db
+            .verify_prologue_slice(&sl_entry_orig, sl_entry, Some(0x1490))
+            .unwrap();
+        assert_eq!((m_direct.bytes_checked, m_direct.tls_direct_matched), (27, 1));
+
+        // Spinlock loop branches match `RageSpinLockSlow`, `RageSpinLockAcquired`, and `RagePauseLeaf`.
+        let sl_loop_bytes = [
+            0x85u8, 0xED, 0x74, 0x1D, 0x49, 0xBE, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF,
+            0x4C, 0x89, 0xF0, 0xF0, 0x4C, 0x0F, 0xB1, 0x3E, 0x74, 0x3D, 0xE8, 0x79, 0x6A, 0xF4,
+            0x04, 0xFF, 0xCD, 0x75, 0xED,
+        ];
+        assert_eq!(
+            db.verify_prologue_slice(&sl_loop_bytes, sl_loop, None)
+                .unwrap()
+                .bytes_checked,
+            33
+        );
+        assert_eq!(
+            sl_loop.rva as usize + 4 + sl_loop_bytes[3] as usize,
+            sl_slow.rva as usize
+        );
+        assert_eq!(
+            sl_loop.rva as usize + 24 + sl_loop_bytes[23] as usize,
+            sl_acq.rva as usize
+        );
+        let pause_disp = i32::from_le_bytes(sl_loop_bytes[25..29].try_into().unwrap());
+        assert_eq!(
+            (sl_loop.rva as usize + 29).wrapping_add_signed(pause_disp as isize),
+            pause.rva as usize
+        );
+        assert!(sl_acq.rva < ns3_43::SPIN_LOCK_END_RVA as u32);
+    }
+
+    #[test]
     fn all_retail_1_0_2_1_symbols_have_non_empty_prologues() {
-        assert_eq!(RETAIL_1_0_2_1_SYMBOLS.len(), 51);
+        assert_eq!(RETAIL_1_0_2_1_SYMBOLS.len(), 60);
         assert!(
             RETAIL_1_0_2_1_SYMBOLS.iter().all(|s| !s.prologue_mask.is_empty()),
-            "all 51 retail 1.0.2.1 TitleDB entries must carry a non-empty prologue_mask"
+            "all 60 retail 1.0.2.1 TitleDB entries must carry a non-empty prologue_mask"
         );
 
         let db = TitleDb::retail_1_0_2_1();
