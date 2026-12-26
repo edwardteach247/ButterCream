@@ -1217,9 +1217,7 @@ impl State {
         }
         #[cfg(not(feature = "diagnostics"))]
         {
-            if crate::cardzones::active()
-                || (compute && crate::pipeline::spec::mode() != crate::pipeline::spec::Mode::Off)
-            {
+            if crate::cardzones::active() {
                 return;
             }
             let bind_idx = usize::from(compute);
@@ -2015,12 +2013,6 @@ impl State {
             }
         } else if direct {
             crate::indirect::mdei_direct_min_run()
-        } else if inline_gather {
-            if compute {
-                crate::indirect::mdei_inline_compute_min_run()
-            } else {
-                crate::indirect::mdei_inline_min_run()
-            }
         } else {
             crate::indirect::mdei_min_run()
         };

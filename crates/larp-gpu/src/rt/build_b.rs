@@ -630,7 +630,6 @@ pub extern "C" fn larp_rt_build_b_dispatch_batch(
             || crate::native::is_candidate_enabled(p)
             || crate::gametaa::follows(p)
             || crate::barriers::exposure_wait_active()
-            || crate::pipeline::spec::mode() != crate::pipeline::spec::Mode::Off
         {
             reason = 4;
             return;

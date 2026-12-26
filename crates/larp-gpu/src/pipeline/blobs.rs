@@ -3922,25 +3922,10 @@ struct NameKey {
 
 const NAME_PREFIX_CAP: usize = 4096;
 static NAME_PREFIXES: OnceLock<RwLock<crate::host::FastMap<NameKey, (blake3::Hasher, u8)>>> = OnceLock::new();
-static NAME_PREFIX_DISABLED: AtomicBool = AtomicBool::new(false);
 
+#[inline(always)]
 fn name_prefix_enabled() -> bool {
-    static ENV_OK: OnceLock<bool> = OnceLock::new();
-    let env_ok = *ENV_OK.get_or_init(|| {
-        std::env::var("LARP_MEMORY_EXPERIMENT")
-            .ok()
-            .is_none_or(|v| v.trim() == "0")
-    });
-    env_ok && !NAME_PREFIX_DISABLED.load(Acquire)
-}
-
-/// Permanently disables and clears the pointer-keyed BLAKE3 name prefix cache
-/// (called when `make::trim_unused` may drop `Arc<Shader>` entries, preventing ABA).
-pub(super) fn disable_name_prefix_cache() {
-    NAME_PREFIX_DISABLED.store(true, Release);
-    if let Some(cache) = NAME_PREFIXES.get() {
-        cache.write().unwrap_or_else(|e| e.into_inner()).clear();
-    }
+    true
 }
 
 fn name_cached_inner(

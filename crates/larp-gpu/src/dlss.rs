@@ -55,8 +55,6 @@ use windows::core::Interface;
 
 use crate::object::This;
 
-#[path = "dlss/mask_combine.rs"]
-mod mask_combine;
 #[path = "dlss/sanitize.rs"]
 mod sanitize;
 
@@ -2747,7 +2745,6 @@ pub extern "system" fn destroy_context(context: *mut *mut c_void, _alloc: *const
     }
     drop(owned_ctx);
     reset_guard_forget();
-    mask_combine::clear();
     sanitize::clear();
     if crate::rrfixes::on(crate::rrfixes::Fix::Reset) {
         crate::gbuffer::watch(false);
@@ -3360,7 +3357,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     let title_list = read::<usize>(desc, 0x10) as This;
     // `FfxApiResource`: the resource first, 0x30 bytes each.
     let resource = |offset: usize| read::<usize>(desc, offset) as This;
-    let (color, depth, vectors, exposure, reactive, transparency, out) = (
+    let (color, depth, vectors, exposure, reactive, _transparency, out) = (
         resource(0x18),
         resource(0x48),
         resource(0x78),
@@ -3370,7 +3367,6 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         resource(0x138),
     );
     let reactive_state: u32 = read(desc, 0x100);
-    let transparency_state: u32 = read(desc, 0x130);
     let raw_jitter: [f32; 2] = [read(desc, 0x168), read(desc, 0x16C)];
     let jitter = signed_jitter(
         raw_jitter,
@@ -3823,9 +3819,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         } else {
             None
         };
-        // Opt-in DLSS §3.15 reactive/transparency mask combiner (`LARP_DLSS_MASK_COMBINE=1`,
-        // default OFF) or legacy single-input reactive mask (`LARP_DLSS_REACTIVE_MASK`).
-        let use_mask_combine = mask_combine::enabled();
+        // Legacy single-input reactive mask (`LARP_DLSS_REACTIVE_MASK`).
         let prepare_mask_input = |list: &crate::host::HostList, res_this: This, res_state: u32, label: &'static str| -> Option<(ID3D12Resource, Option<u32>)> {
             if res_this.is_null() || res_this == title_out {
                 return None;
@@ -3854,16 +3848,12 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             host_res.and_then(|res| {
                 // SAFETY: live D3D12 resource.
                 let d = unsafe { res.GetDesc() };
-                let ok_fmt = if use_mask_combine {
-                    mask_combine::srv_format_and_alpha(d.Format).is_some()
-                } else {
-                    matches!(
-                        d.Format,
-                        windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8_UNORM
-                            | windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R16_UNORM
-                            | windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R16_FLOAT
-                    )
-                };
+                let ok_fmt = matches!(
+                    d.Format,
+                    windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8_UNORM
+                        | windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R16_UNORM
+                        | windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R16_FLOAT
+                );
                 let ok_size = d.Width >= u64::from(render[0]) && d.Height >= render[1];
                 if ok_fmt && ok_size {
                     let is_alias = placed == Placed::Current || crate::resource::alias_of(res_this).is_some();
@@ -3877,34 +3867,14 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 }
             })
         };
-        let reactive_bound = if use_mask_combine || reactive_mask_enabled(ngx, rr) {
+        let reactive_bound = if reactive_mask_enabled(ngx, rr) {
             prepare_mask_input(list, reactive, reactive_state, "reactive")
-        } else {
-            None
-        };
-        let transparency_bound = if use_mask_combine {
-            prepare_mask_input(list, transparency, transparency_state, "transparency")
         } else {
             None
         };
         if let Some((_, Some(before))) = &reactive_bound {
             crate::barriers::title_transition(list, reactive as usize, u32::MAX, *before, 0x40);
         }
-        if let Some((_, Some(before))) = &transparency_bound {
-            crate::barriers::title_transition(list, transparency as usize, u32::MAX, *before, 0x40);
-        }
-        let combined_mask_ptr = if use_mask_combine {
-            mask_combine::record(
-                list,
-                state,
-                reactive_bound.as_ref().map(|(r, _)| r),
-                transparency_bound.as_ref().map(|(t, _)| t),
-                render,
-                wanted_render,
-            )
-        } else {
-            None
-        };
         // Clean non-finite colour and motion vectors (and negative colour) before NGX evaluates
         // so NaN/Inf texels cannot spread into black squares in temporal history (`LARP_DLSS_SANITIZE=0` opts out).
         let vector_area = if ctx.flags & FFX_DISPLAY_RESOLUTION_MV != 0 { upscale } else { render };
@@ -3977,8 +3947,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 map.set_pointer(c"WorldToViewMatrix", to_view.as_ptr().cast());
                 map.set_pointer(c"ViewToClipMatrix", to_clip.as_ptr().cast());
             }
-            let bias_mask_ptr = combined_mask_ptr
-                .or_else(|| (!use_mask_combine).then(|| reactive_bound.as_ref().map(|(r, _)| r.as_raw())).flatten());
+            let bias_mask_ptr = reactive_bound.as_ref().map(|(r, _)| r.as_raw());
             if let Some(mask_ptr) = bias_mask_ptr {
                 map.set_resource(c"DLSS.Input.Bias.Current.Color.Mask", mask_ptr);
                 map.set_u32(c"DLSS.Input.Bias.Current.Color.SubrectBase.X", 0);
@@ -4014,9 +3983,6 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         };
         if let Some((_, Some(before))) = &reactive_bound {
             crate::barriers::title_transition(list, reactive as usize, u32::MAX, 0x40, *before);
-        }
-        if let Some((_, Some(before))) = &transparency_bound {
-            crate::barriers::title_transition(list, transparency as usize, u32::MAX, 0x40, *before);
         }
         // NGX left the list in a state of its own.
         state.after_foreign(list);

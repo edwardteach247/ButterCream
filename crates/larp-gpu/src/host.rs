@@ -38,7 +38,6 @@ pub(crate) mod line_dir;
 mod mpo;
 mod neutral;
 pub(crate) mod presentq;
-pub(crate) mod recomp_mem;
 mod retirebuckets;
 pub(crate) mod sendprep;
 pub(crate) mod shader_ab;
@@ -243,28 +242,6 @@ struct TargetViews {
 
 thread_local! {
     static TARGET_VIEWS: std::cell::OnceCell<TargetViews> = const { std::cell::OnceCell::new() };
-}
-
-/// `LARP_JOIN_SENDS` (`W8C-2`): marks the current thread as inside `Host::submit`
-/// until dropped, flushing any remaining held lists on both host queues on exit.
-struct Joining<'a>(&'a Host, bool);
-
-impl<'a> Joining<'a> {
-    #[inline]
-    fn enter(host: &'a Host) -> Self {
-        Self(host, crate::sendjoin::submitting(true))
-    }
-}
-
-impl Drop for Joining<'_> {
-    #[inline]
-    fn drop(&mut self) {
-        crate::sendjoin::submitting(self.1);
-        if crate::sendjoin::on() {
-            self.0.queue_op(crate::queues::GRAPHICS);
-            self.0.queue_op(crate::queues::COMPUTE);
-        }
-    }
 }
 
 /// Number of per-kind `GRAPHICS` send lanes tracked by [`ScopedSendTracker`]:
@@ -580,9 +557,6 @@ pub(crate) struct Host {
     pub(crate) device: ID3D12Device,
     /// The host queues, by `crate::queues::GRAPHICS` and `COMPUTE`.
     queues: [ID3D12CommandQueue; 2],
-    /// `W8C-2` (`LARP_JOIN_SENDS`): lists held per queue until the queue's next
-    /// non-list operation. Always empty when `LARP_JOIN_SENDS` is off.
-    joined: [Mutex<crate::sendjoin::Joiner<Option<ID3D12CommandList>>>; 2],
     /// Serializes host `ExecuteCommandLists`, `Signal`, `Wait`, and swap-chain
     /// `Present` on `queues[GRAPHICS]` across submission and frame-generation
     /// pacer threads without holding a mutex across driver calls (`#6189`).
@@ -3740,18 +3714,6 @@ fn sweep() {
         return;
     }
     crate::pipeline::save_lists_soon();
-    if crate::perf_flags::memory_experiment() {
-        static TRIMMED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let last_trim = TRIMMED.load(Ordering::Relaxed);
-        if now >= 120_000
-            && now.saturating_sub(last_trim) >= 30_000
-            && TRIMMED
-                .compare_exchange(last_trim, now, Ordering::Relaxed, Ordering::Relaxed)
-                .is_ok()
-        {
-            crate::pipeline::trim_unused();
-        }
-    }
     crate::shadow::let_go_idle();
     crate::rt::trim_live_tables();
     crate::poolheap::trim_layouts();
@@ -6438,10 +6400,6 @@ fn presents_landed(last: u64) {
         p.land = (p.land.0 + 1, p.land.1 + us, p.land.2.max(us));
         ADAPTIVE_LANDED.fetch_add(1, Ordering::Relaxed);
         ADAPTIVE_LAND_US.fetch_add(us, Ordering::Relaxed);
-        if vblanks::jit_pacer_enabled() {
-            vblanks::jit_pacer_observe_gpu_frame(us.saturating_mul(1_000));
-            JIT_PACER_FLIGHT_OBSERVED.store(true, Ordering::Release);
-        }
     }
     PRESENTS_FRONT_SUB.store(p.flying.front().map_or(u64::MAX, |e| e.0), Ordering::Release);
     PRESENTS_FLYING.store(p.flying.len(), Ordering::Release);
@@ -7432,9 +7390,9 @@ fn create() -> windows::core::Result<Host> {
         // Skodar (`LARP_FRAME_GENERATOR=skodar`): Streamline loaded before the
         // device only when opted in; not chosen, nothing of it is loaded or run.
         crate::skodar::init();
-        // Streamline, only on explicit opt-in (`LARP_FG_BACKEND=streamline` or `LARP_SL_PRELOAD=1`):
+        // Streamline, only on explicit opt-in (`LARP_FG_BACKEND=streamline`):
         // loaded before the device. Unset (or `LARP_FG_BACKEND=ngx`), nothing is loaded or run.
-        if crate::slfg::backend_streamline() || crate::slfg::preload_asked() {
+        if crate::slfg::backend_streamline() {
             crate::slfg::init();
         }
         let native = !on_wine();
@@ -7644,7 +7602,6 @@ fn create() -> windows::core::Result<Host> {
             dynamic_depth_bias,
             device,
             queues: [queue, compute],
-            joined: [Mutex::default(), Mutex::default()],
             graphics_turn: GraphicsTurn::default(),
             fences: [fence, compute_fence],
             submitted: Mutex::new([0; 2]),
@@ -9882,9 +9839,6 @@ fn object_send_has_resource_aliasing(resources: &[(usize, Option<(usize, u64, u6
 
 #[inline]
 unsafe fn record_buffer_copy_waw7(list7: &ID3D12GraphicsCommandList7, resource: &ID3D12Resource) {
-    if crate::heapfeed::is_l0_buffer_raw(resource.as_raw() as usize) {
-        return;
-    }
     let barrier = D3D12_BUFFER_BARRIER {
         SyncBefore: D3D12_BARRIER_SYNC_COPY,
         SyncAfter: D3D12_BARRIER_SYNC_COPY,
@@ -9978,9 +9932,6 @@ unsafe fn record_buffer_transition7(
     after: D3D12_RESOURCE_STATES,
     is_compute: bool,
 ) {
-    if crate::heapfeed::is_l0_buffer_raw(resource.as_raw() as usize) {
-        return;
-    }
     let (sync_before, access_before) = legacy_buffer_state_to_enhanced(before, is_compute);
     let (sync_after, access_after) = if after == D3D12_RESOURCE_STATE_COMMON {
         // Returning to COMMON flushes `sync_before` writes for any subsequent
@@ -10022,7 +9973,6 @@ unsafe fn record_buffer_transitions7(
     }
     let barriers: Vec<D3D12_BUFFER_BARRIER> = items
         .iter()
-        .filter(|&&(resource, _, _)| !crate::heapfeed::is_l0_buffer_raw(resource.as_raw() as usize))
         .map(|&(resource, before, after)| {
             let (sync_before, access_before) = legacy_buffer_state_to_enhanced(before, is_compute);
             let (sync_after, access_after) = if after == D3D12_RESOURCE_STATE_COMMON {
@@ -10076,7 +10026,6 @@ unsafe fn record_buffer_uavs7(
     };
     let barriers: Vec<D3D12_BUFFER_BARRIER> = resources
         .iter()
-        .filter(|&&resource| !crate::heapfeed::is_l0_buffer_raw(resource.as_raw() as usize))
         .map(|&resource| D3D12_BUFFER_BARRIER {
             SyncBefore: sync,
             SyncAfter: sync,
@@ -15494,9 +15443,9 @@ struct QueueFlightRing {
     in_flight_lists: AlignedUsize,
     in_flight_flights: AlignedUsize,
     diag_lock: Mutex<()>,
-    /// FIFO overflow fallback used only when `LARP_LOCKFREE_QUEUE_RINGS=1` and
-    /// all 512 lock-free slots remain occupied; guarded by `QUEUE_RING_OVERFLOW_BIT`
-    /// in `tail` so producers and `larp-relay` preserve strict FIFO order.
+    /// FIFO overflow fallback used when all 512 lock-free slots remain occupied;
+    /// guarded by `QUEUE_RING_OVERFLOW_BIT` in `tail` so producers and
+    /// `larp-relay` preserve strict FIFO order.
     overflow: Mutex<std::collections::VecDeque<Box<Flight>>>,
     overflow_pushes: std::sync::atomic::AtomicU64,
 }
@@ -20387,7 +20336,6 @@ impl Host {
                                     self.exec_leaving(
                                         crate::queues::GRAPHICS,
                                         &[Some(cmd.list.clone().into())],
-                                        crate::sendjoin::Leaves::States,
                                     );
                                     PIECES_INLINED.store(true, Ordering::Release);
                                     PIECE_BATCHES[0].fetch_add(1, Ordering::Relaxed);
@@ -20968,7 +20916,6 @@ impl Host {
                     self.exec_leaving(
                         crate::queues::GRAPHICS,
                         &[Some(cmd.list.clone().into())],
-                        crate::sendjoin::Leaves::States,
                     );
                     Ok(())
                 })
@@ -21110,7 +21057,6 @@ impl Host {
                     self.exec_leaving(
                         crate::queues::GRAPHICS,
                         &[Some(cmd.list.clone().into())],
-                        crate::sendjoin::Leaves::States,
                     );
                     Ok(())
                 })?;
@@ -22940,7 +22886,6 @@ impl Host {
                             self.exec_leaving(
                                 crate::queues::GRAPHICS,
                                 &[Some(cmd.list.clone().into())],
-                                crate::sendjoin::Leaves::Nothing,
                             );
                             Ok(())
                         })
@@ -23589,7 +23534,6 @@ impl Host {
                             self.exec_leaving(
                                 crate::queues::GRAPHICS,
                                 &[Some(cmd_list)],
-                                crate::sendjoin::Leaves::Nothing,
                             );
                         });
                         keep_small(number, direct_cmd, Vec::new());
@@ -24413,7 +24357,6 @@ impl Host {
                         self.exec_leaving(
                             crate::queues::GRAPHICS,
                             &[Some(list.clone().into())],
-                            crate::sendjoin::Leaves::Nothing,
                         );
                         Ok(())
                     })?;
@@ -24884,7 +24827,6 @@ impl Host {
                     self.exec_leaving(
                         crate::queues::GRAPHICS,
                         &[Some(cmd.list.clone().into())],
-                        crate::sendjoin::Leaves::Nothing,
                     );
                     Ok(())
                 })
@@ -24943,12 +24885,6 @@ impl Host {
         let Some(_clock) = self.card_clock() else {
             return;
         };
-        if crate::sendjoin::clock_on() && !crate::draw::is_null_exec() {
-            let mut joined = self.joined[queue].lock().unwrap_or_else(|e| e.into_inner());
-            joined.sent(|| self.clock_signal(queue));
-            return;
-        }
-        self.queue_op(queue);
         self.clock_signal(queue);
     }
 
@@ -25460,7 +25396,7 @@ impl Host {
                 }
                 // SAFETY: closed command lists recorded above, executed in order in one WDDM batch.
                 crate::submitzones::host(|| {
-                    self.exec_leaving(crate::queues::GRAPHICS, &to_exec, crate::sendjoin::Leaves::States);
+                    self.exec_leaving(crate::queues::GRAPHICS, &to_exec);
                 });
                 self.card_sent(crate::queues::GRAPHICS);
             }
@@ -26546,7 +26482,6 @@ impl Host {
                     self.exec_leaving(
                         crate::queues::GRAPHICS,
                         &[Some(list.cast()?)],
-                        crate::sendjoin::Leaves::States,
                     );
                     self.card_sent(crate::queues::GRAPHICS);
                     let value = self.signal(submitted, crate::queues::GRAPHICS)?;
@@ -26643,89 +26578,35 @@ impl Host {
         }
     }
 
-    /// `W8C-2` (`LARP_JOIN_SENDS`): submits `lists` to `queue` immediately or
-    /// holds them behind previously held lists on the same queue until the next
-    /// non-list queue op (`queue_op`). Safe under `NullExec v2` and lock-ordered
-    /// strictly ahead of `lock_graphics_queue()` and `card_clock`.
+    /// Submits `lists` to `queue` immediately. Safe under `NullExec v2` and
+    /// lock-ordered strictly ahead of `lock_graphics_queue()`.
     fn exec_leaving(
         &self,
         queue: usize,
         lists: &[Option<ID3D12CommandList>],
-        leaves: crate::sendjoin::Leaves,
     ) {
         if crate::draw::is_null_exec() {
             NULL_EXEC_LISTS.fetch_add(lists.len() as u64, Ordering::Relaxed);
             NULL_EXEC_CALLS.fetch_add(1, Ordering::Relaxed);
             return;
         }
-        crate::sendjoin::asked(lists.len());
-        if !crate::sendjoin::on() {
-            if let Some(filtered) = typed_for_queue(queue, lists) {
-                if filtered.is_empty() {
-                    return;
-                }
-                crate::sendjoin::called(filtered.len());
-                let _qlock = if queue == crate::queues::GRAPHICS { lock_graphics_queue() } else { None };
-                // SAFETY: closed lists matching `queue`'s D3D12 command list type.
-                unsafe { queue_execute(&self.queues[queue], &filtered) };
+        if let Some(filtered) = typed_for_queue(queue, lists) {
+            if filtered.is_empty() {
                 return;
             }
-            crate::sendjoin::called(lists.len());
             let _qlock = if queue == crate::queues::GRAPHICS { lock_graphics_queue() } else { None };
-            // SAFETY: closed lists and our queue.
-            unsafe { queue_execute(&self.queues[queue], lists) };
+            // SAFETY: closed lists matching `queue`'s D3D12 command list type.
+            unsafe { queue_execute(&self.queues[queue], &filtered) };
             return;
         }
-        let now = !crate::sendjoin::in_submission()
-            || fence_reached(&self.fences[queue], self.signalled[queue].load(Ordering::Acquire));
-        let mut joined = self.joined[queue].lock().unwrap_or_else(|e| e.into_inner());
-        let shut = leaves == crate::sendjoin::Leaves::Cut
-            || (crate::sendjoin::clock_on() && leaves == crate::sendjoin::Leaves::States);
-        let call = |all: &[Option<ID3D12CommandList>]| {
-            if let Some(filtered) = typed_for_queue(queue, all) {
-                if filtered.is_empty() {
-                    return;
-                }
-                crate::sendjoin::called(filtered.len());
-                let _qlock = if queue == crate::queues::GRAPHICS { lock_graphics_queue() } else { None };
-                // SAFETY: closed lists matching `queue`'s D3D12 command list type.
-                unsafe { queue_execute(&self.queues[queue], &filtered) };
-                return;
-            }
-            crate::sendjoin::called(all.len());
-            let _qlock = if queue == crate::queues::GRAPHICS { lock_graphics_queue() } else { None };
-            // SAFETY: closed lists and our queue, in the order they were sent.
-            unsafe { queue_execute(&self.queues[queue], all) };
-        };
-        joined.send(lists, shut, now, call, || self.clock_signal(queue));
+        let _qlock = if queue == crate::queues::GRAPHICS { lock_graphics_queue() } else { None };
+        // SAFETY: closed lists and our queue.
+        unsafe { queue_execute(&self.queues[queue], lists) };
     }
 
-    /// Flushes any lists held for `queue` by `LARP_JOIN_SENDS` strictly ahead of
-    /// a non-list queue operation (`Signal`, `Wait`, `UpdateTileMappings`,
-    /// `rt::buildq::boundary`, `QueueJob`, `Present`).
-    pub(crate) fn queue_op(&self, queue: usize) {
-        if !crate::sendjoin::on() || crate::draw::is_null_exec() {
-            return;
-        }
-        let mut joined = self.joined[queue].lock().unwrap_or_else(|e| e.into_inner());
-        let call = |all: &[Option<ID3D12CommandList>]| {
-            if let Some(filtered) = typed_for_queue(queue, all) {
-                if filtered.is_empty() {
-                    return;
-                }
-                crate::sendjoin::called(filtered.len());
-                let _qlock = if queue == crate::queues::GRAPHICS { lock_graphics_queue() } else { None };
-                // SAFETY: closed lists matching `queue`'s D3D12 command list type.
-                unsafe { queue_execute(&self.queues[queue], &filtered) };
-                return;
-            }
-            crate::sendjoin::called(all.len());
-            let _qlock = if queue == crate::queues::GRAPHICS { lock_graphics_queue() } else { None };
-            // SAFETY: closed lists and our queue, in the order they were sent.
-            unsafe { queue_execute(&self.queues[queue], all) };
-        };
-        joined.flush(call, || self.clock_signal(queue));
-    }
+    /// Retired `LARP_JOIN_SENDS` flush hook (no-op; `LARP_JOIN_SENDS` retired in `NS3-4.4`).
+    #[inline(always)]
+    pub(crate) fn queue_op(&self, _queue: usize) {}
 
     /// Signals host queue `queue`'s fence behind what was sent to it: the
     /// value (`submitted` is the submission lock's).
@@ -26824,7 +26705,7 @@ impl Host {
         }
         use crate::queues::{COMPUTE, GRAPHICS};
         if queue != COMPUTE || !crate::queues::compute_queue() {
-            self.exec_leaving(queue, lists, crate::sendjoin::Leaves::States);
+            self.exec_leaving(queue, lists);
             return Ok(());
         }
         // SAFETY: plain GetType query on closed command lists.
@@ -26833,7 +26714,7 @@ impl Host {
         };
         // Fast path (~99% of COMPUTE calls): homogeneous `COMPUTE` slice with no `None`s.
         if lists.iter().all(is_compute) {
-            self.exec_leaving(COMPUTE, lists, crate::sendjoin::Leaves::States);
+            self.exec_leaving(COMPUTE, lists);
             return Ok(());
         }
         let behind = |submitted: &mut [u64; 2], to: usize, from: usize, fresh: bool| -> windows::core::Result<()> {
@@ -26875,11 +26756,11 @@ impl Host {
             }
             let slice = &lists[start..end];
             if slice.iter().all(Option::is_some) {
-                self.exec_leaving(to, slice, crate::sendjoin::Leaves::States);
+                self.exec_leaving(to, slice);
             } else {
                 let run: Vec<Option<ID3D12CommandList>> = slice.iter().filter(|l| l.is_some()).cloned().collect();
                 if !run.is_empty() {
-                    self.exec_leaving(to, &run, crate::sendjoin::Leaves::States);
+                    self.exec_leaving(to, &run);
                 }
             }
             last = Some(to);
@@ -28238,7 +28119,6 @@ impl Host {
             self.exec_leaving(
                 crate::queues::GRAPHICS,
                 &[Some(cmd.list.clone().into())],
-                crate::sendjoin::Leaves::States,
             );
             Ok(())
         });
@@ -28248,47 +28128,6 @@ impl Host {
         self.mark_send_pending(SEND_PLACED_RT);
         self.card_sent(crate::queues::GRAPHICS);
         keep_small_with_resources(number, (lease, cmd), Vec::new(), retained);
-    }
-
-    /// Flushes dirty GPU descriptor-patcher entries on a standalone `small_list`
-    /// when `LARP_DESC_PATCHER_SKIP_CPU_MIRROR=1` and a non-`PreBatch` submission
-    /// (`COMPUTE` or `!late`) runs (`V6-E3`), ensuring compute/early submits never
-    /// observe stale GPU indirection or `SLOT_META` slots.
-    fn flush_pending_desc_patcher(&self, number: u64) {
-        let mut small = None;
-        let dispatches = crate::descriptor::mirror::patcher::flush_active_heaps(
-            self,
-            |record| {
-                if let Some((lease, cmd)) = self.small_list() {
-                    record(&cmd.list7);
-                    small = Some((lease, cmd));
-                }
-            },
-        );
-        let Some((lease, cmd)) = small else {
-            return;
-        };
-        if dispatches == 0 {
-            let _ = unsafe { cmd.list.Close() };
-            keep_small(number, (lease, cmd), Vec::new());
-            return;
-        }
-        let sent = crate::submitzones::host(|| -> windows::core::Result<()> {
-            // SAFETY: open `small_list` owned exclusively by this call.
-            unsafe { cmd.list.Close()? };
-            self.exec_leaving(
-                crate::queues::GRAPHICS,
-                &[Some(cmd.list.clone().into())],
-                crate::sendjoin::Leaves::States,
-            );
-            Ok(())
-        });
-        if let Err(e) = sent {
-            fail(format_args!("desc_patcher pre-flush list did not close ({e})"));
-        }
-        self.mark_send_pending(SEND_PLACED_RT);
-        self.card_sent(crate::queues::GRAPHICS);
-        keep_small(number, (lease, cmd), Vec::new());
     }
 
     #[inline]
@@ -28379,9 +28218,6 @@ impl Host {
         if !ahead {
             // SAFETY: private auto-reset event, closed after the wait.
             let event = unsafe { CreateEventW(None, false, false, None) }?;
-            self.queue_op(graphics);
-            crate::sendjoin::asked(1);
-            crate::sendjoin::called(1);
             // SAFETY: closed list and live caller fence on this graphics queue.
             let signal = self.with_queue(graphics, |queue| unsafe {
                 queue_execute(queue, &[Some(cmd)]);
@@ -28417,9 +28253,6 @@ impl Host {
         if sendprep::spsc_submit_enabled() {
             self.submitted_fences.publish_max(graphics, mark);
         }
-        self.queue_op(graphics);
-        crate::sendjoin::asked(1);
-        crate::sendjoin::called(1);
         let turn = self.graphics_turn.reserve();
         self.track_graphics(number, mark, Vec::new());
         self.signalled_for_copy[graphics].store(mark, Ordering::Release);
@@ -28806,7 +28639,6 @@ impl Host {
         let _fed = crate::heapfeed::Submitting::to(queue);
         // The profiler's zones of the stages from here to the return.
         let _zones = crate::submitzones::submission();
-        let _joining = Joining::enter(self);
         #[cfg(feature = "diagnostics")]
         let called = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
@@ -29107,34 +28939,6 @@ impl Host {
                 }
             } else {
                 self.flush_pending_placedrt(this_submission);
-            }
-        }
-        // V6-E3 (`LARP_GPU_DESC_PATCHER=0|1`): 1 relaxed atomic load when off;
-        // lazily initializes and dispatches only when dirty. When CPU write_volatile
-        // mirroring is skipped (`LARP_DESC_PATCHER_SKIP_CPU_MIRROR=1`), also flush
-        // on non-PreBatch (compute/early) submits so descriptors are never stale.
-        if crate::descriptor::mirror::gpu_desc_patcher_enabled() {
-            if crate::descriptor::mirror::gpu_desc_patcher_v2_enabled() {
-                if let Some((fence, val)) =
-                    crate::descriptor::mirror::patcher::dispatch_async_compute_pending_if_needed(
-                        self,
-                        &self.device,
-                        None,
-                        false,
-                    )
-                {
-                    let _ = self.wait_graphics_fence(&fence, val);
-                }
-            } else if let Some(pre) = pre_lists.as_mut() {
-                let dispatches = crate::descriptor::mirror::patcher::flush_active_heaps(
-                    self,
-                    |record| record(pre.list7_for(SEND_PLACED_RT)),
-                );
-                if dispatches > 0 {
-                    pre.trace.last_step = "desc_patcher";
-                }
-            } else if !own && crate::descriptor::mirror::desc_patcher_skip_cpu_mirror_enabled() {
-                self.flush_pending_desc_patcher(this_submission);
             }
         }
         // Uploads into title texture objects at the title's events (`crate::texevents`,
@@ -30318,7 +30122,6 @@ impl Host {
             if let Some(FlightTouch::Ready(t)) = touch.as_mut() {
                 t.resolve_marks(&marks, fence);
             }
-            sendprep::sent(queue, fence, runs);
             // Record exact reader fence (or fail-closed `unfenced_sub` only when
             // async `rt::buildq` launches remain unwaited behind `fence`) for every
             // tracked shadow held directly or uploaded under an open write lock (`V4-B4b`).
@@ -36652,43 +36455,7 @@ impl HostList {
                     #[cfg(feature = "diagnostics")]
                     let snapshot = std::time::Instant::now();
                     let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::Declare);
-                    if recomp_mem::is_active() {
-                        // `W11C-10c` (`58-lmb-biscuit 633649a + 3991518`): route GPU-only
-                        // (`cpu_access == 0`) Heap 0/2 ranges to `shadow.closing` + `card_closed`
-                        // to elide CPU snapshots & readback relay while preserving full GPU
-                        // hazard / refresh-blocking tracking.
-                        let mut kept: Vec<(usize, usize)> = Vec::new();
-                        let mut elided: Vec<(usize, usize)> = Vec::new();
-                        for &(addr, len) in ranges {
-                            if kept.contains(&(addr, len)) || elided.contains(&(addr, len)) {
-                                continue;
-                            }
-                            if recomp_mem::skip_readback(addr as u64, len as u64) {
-                                elided.push((addr, len));
-                            } else {
-                                kept.push((addr, len));
-                            }
-                        }
-                        if !kept.is_empty() {
-                            shadow.writing_many(&kept);
-                        }
-                        if !elided.is_empty() {
-                            let key = std::sync::Arc::as_ptr(shadow) as usize;
-                            let mut cold = self.cold_lock();
-                            for (addr, len) in elided {
-                                shadow.closing(addr, len);
-                                cold.card_closed.push((shadow.clone(), addr, len, shadow.clone()));
-                                cold.elided_gpu_writes.push((key, addr, addr + len));
-                            }
-                            drop(cold);
-                            self.has_card_closed.store(true, Ordering::Relaxed);
-                            self.mark_cold(COLD_CARD_CLOSED);
-                            self.has_elided_gpu_writes.store(true, Ordering::Relaxed);
-                            self.mark_cold(COLD_ELIDED_GPU_WRITES);
-                        }
-                    } else {
-                        shadow.writing_many(ranges);
-                    }
+                    shadow.writing_many(ranges);
                     #[cfg(feature = "diagnostics")]
                     {
                         add(C::GpuWrites, ranges.len() as u64);
@@ -39137,38 +38904,6 @@ fn wait_graphics_fence_bounded(target: u64) {
     });
 }
 
-/// Opt-in `V6-E5` (`LARP_JIT_PACER=1`, default OFF) frame-start and flight-observation
-/// state; untouched when `vblanks::jit_pacer_enabled()` is false.
-static JIT_PACER_FRAME_START_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static JIT_PACER_FLIGHT_OBSERVED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-#[inline]
-fn jit_pacer_frame_start_hold() {
-    if !vblanks::jit_pacer_enabled() {
-        return;
-    }
-    let now_ns = vblanks::jit_pacer_monotonic_ns();
-    let target = LAST_PRESENT_GFX_FENCE.load(Ordering::Acquire);
-    let prev_gpu_completed = if target == 0 {
-        true
-    } else {
-        host_if_initialized().is_none_or(|host| {
-            // SAFETY: free-threaded fence query; treat device loss (`u64::MAX`) as
-            // completed so the pacer never sleeps on a removed device.
-            let cur = unsafe { host.fences[crate::queues::GRAPHICS].GetCompletedValue() };
-            cur == u64::MAX || cur >= target
-        })
-    };
-    let hold_ns = vblanks::jit_pacer_hold_ns(now_ns, prev_gpu_completed, None);
-    if hold_ns > 0 {
-        let _zone = larp_tracy::zone!("frame start: jit tail pacer hold");
-        std::thread::sleep(std::time::Duration::from_nanos(hold_ns));
-        JIT_PACER_FRAME_START_NS.store(vblanks::jit_pacer_monotonic_ns(), Ordering::Release);
-    } else {
-        JIT_PACER_FRAME_START_NS.store(now_ns, Ordering::Release);
-    }
-}
-
 /// Waits on the swapchain's frame-latency waitable object at Frame Start (before
 /// simulation reads input), never on `larp-submit` at frame end (Wave B.2 / Wall V2-12).
 /// Under uncapped tearing (`WAITABLE_HANDLE == 0`) when GPU-bound (`frame_ahead == 0`)
@@ -39193,7 +38928,6 @@ pub(crate) fn wait_waitable_frame_start() {
         unsafe {
             WaitForSingleObject(windows::Win32::Foundation::HANDLE(raw as *mut _), 1000);
         }
-        jit_pacer_frame_start_hold();
         return;
     }
     // On non-Reflex GPUs (`gpu_tail_ema_us == 0`), Mode B sleeps 0 us forever; retain
@@ -39204,7 +38938,6 @@ pub(crate) fn wait_waitable_frame_start() {
     if uncapped_tearing_fence_gate_active() {
         wait_graphics_fence_bounded(LAST_PRESENT_GFX_FENCE.load(Ordering::Acquire));
     }
-    jit_pacer_frame_start_hold();
 }
 
 /// V5-A6: Submit-thread backpressure guard for `frame::wait()` under uncapped tearing.
@@ -39698,9 +39431,6 @@ fn run_second_debug(frames: f64) {
 fn run_report_5s(mut r: Report5s) -> (Vec<u32>, Vec<(u64, u32, u64)>) {
     let frames_5s = r.frames_5s;
     log_intervals(&mut r.intervals, &r.samples);
-    if let Some(line) = crate::sendjoin::line(frames_5s) {
-        tracing::info!("{line}");
-    }
     if crate::draw::is_null_exec() {
         let n_lists = NULL_EXEC_LISTS.swap(0, Ordering::Relaxed) as f64 / frames_5s;
         let n_calls = NULL_EXEC_CALLS.swap(0, Ordering::Relaxed) as f64 / frames_5s;
@@ -40058,17 +39788,6 @@ impl Meter {
         let now = std::time::Instant::now();
         if let Some(before) = self.presented.replace(now) {
             let dt_us = (now - before).as_micros().min(u128::from(u32::MAX)) as u32;
-            if vblanks::jit_pacer_enabled() {
-                if dt_us > 200_000 {
-                    // Pause / loading / alt-tab gap (> 200 ms): match `JIT_MAX_SAMPLE_NS`.
-                    JIT_PACER_FRAME_START_NS.store(0, Ordering::Release);
-                    JIT_PACER_FLIGHT_OBSERVED.store(false, Ordering::Release);
-                    vblanks::jit_pacer_reset_for_pause();
-                } else if !JIT_PACER_FLIGHT_OBSERVED.swap(false, Ordering::AcqRel) {
-                    // Sync / non-`present_ahead` fallback when `presents_landed` did not observe a flight.
-                    vblanks::jit_pacer_observe_gpu_frame(u64::from(dt_us).saturating_mul(1_000));
-                }
-            }
             self.intervals.push(dt_us);
             let (t_ms, draws_delta) = crate::hitch::frame_end(dt_us);
             crate::queue::ahead::note_frame_draws(draws_delta);
@@ -41491,25 +41210,8 @@ impl Host {
                 }
                 self.pacer_gpu_timer.harvest(&self.fences[crate::queues::GRAPHICS]);
                 crate::reflex::present_pacer::note_submit(0);
-                if vblanks::jit_pacer_enabled() {
-                    let now_ns = vblanks::jit_pacer_monotonic_ns();
-                    let start_ns = JIT_PACER_FRAME_START_NS.swap(0, Ordering::AcqRel);
-                    if start_ns != 0 && now_ns > start_ns {
-                        vblanks::jit_pacer_observe_cpu_build(now_ns - start_ns);
-                    }
-                    vblanks::jit_pacer_note_submit(now_ns);
-                }
             }
             crate::barriers::graph::reset_cross_list_state();
-            if crate::descriptor::mirror::gpu_desc_patcher_enabled()
-                && crate::descriptor::mirror::gpu_desc_patcher_v2_enabled()
-            {
-                let _ = crate::descriptor::mirror::patcher::dispatch_async_compute_frame_boundary(
-                    self,
-                    &self.device,
-                    None,
-                );
-            }
             if let Some(t0) = copy_t0 {
                 crate::hitch::record_extra(crate::hitch::Extra::PresentCopy, t0.elapsed().as_micros() as u64, frame);
             }
@@ -43981,7 +43683,6 @@ pub(crate) unsafe fn scoped_uav_barriers<'a>(
         let sync = D3D12_BARRIER_SYNC(crate::barriers::queue_safe_sync(sync_raw, list_type) as i32);
         let barriers: Vec<D3D12_BUFFER_BARRIER> = deduped
             .into_iter()
-            .filter(|res| !crate::heapfeed::is_l0_buffer_raw(res.as_raw() as usize))
             .map(|res| D3D12_BUFFER_BARRIER {
                 SyncBefore: sync,
                 SyncAfter: sync,

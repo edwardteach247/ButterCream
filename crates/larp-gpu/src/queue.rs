@@ -1378,13 +1378,11 @@ fn submit_cut(this: This, lists: &[This]) {
             release_held(false, Releaser::Queue);
         }
         let host_queue = crate::queues::for_kind(queue(this).kind);
-        if !crate::host::sendprep::execute(host, &lists[..first], host_queue, this as usize) {
-            // Sent to the card and not waited for: their host sides are taken
-            // from the title's lists (which it may reset before they have run)
-            // and come back, with their tables' slots, when they are settled.
-            let (taken, order) = crate::list::detach(&lists[..first]);
-            enqueue_execute_late(host, taken, order, host_queue, [0; 2]);
-        }
+        // Sent to the card and not waited for: their host sides are taken
+        // from the title's lists (which it may reset before they have run)
+        // and come back, with their tables' slots, when they are settled.
+        let (taken, order) = crate::list::detach(&lists[..first]);
+        enqueue_execute_late(host, taken, order, host_queue, [0; 2]);
     } else if first > 0 {
         let now: Vec<_> = lists[..first]
             .iter()
@@ -2180,7 +2178,6 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Signal);
     let _timed = crate::framewaits::call(crate::framewaits::Call::Signal);
     crate::framewaits::signalled(fence as usize, value);
-    crate::host::sendprep::title_signal(this as usize);
     // A queue that waits signals after what it holds.
     if hold(this, || Held::Signal(crate::fence::FenceRef::retain(fence), value)) {
         return S_OK;

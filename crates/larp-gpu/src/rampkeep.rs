@@ -1,32 +1,9 @@
 // Contains work from Larp-Lite (oplite/Larp-Lite), GPL-3.0-or-later.
-//! `LARP_RAMP_KEEP=first|verify` (off by default; read once): the title's
-//! colour ramp sampler (`tex_colour_ramp_sample_cpu_q`, title+0x779DA0)
-//! reads a texture on the processor: the texture named by a hash in the
-//! light's data (+0x274), format byte 0x1C (four bytes a texel), level 0,
-//! x the element and y the time. For a loaded texture the layer gives it a
-//! plain image (`apps/larp` `mips.rs` `ramp_address`), made at the first ask
-//! by a read-back from the card that a light job waits for: 13 to 21 ms with
-//! the scene graph's join behind it.
-//!
-//! - `first`: level 0 of every loaded texture that the sampler could read is
-//!   detiled into plain memory at its place, from the bytes the title placed,
-//!   and given at the first ask: no thread waits for the card.
-//! - `verify`: the same is kept, every first ask still reads back, and both
-//!   are compared whole; a difference is an error line. The read-back is used.
-//!
-//! Which texture a light names is data, not known at the place, so the class
-//! is all the sampler accepts: format 0x1C, 2D, one slice, one sample. It is
-//! bounded by [`ONE`] a texture and [`MOST`] in all; one over a bound is
-//! counted and read back as today. A texture of another format is refused by
-//! the sampler after it has its address (RVA 0x0077_A770 / `rvadb::gpu::TEX_COLOUR_RAMP_FORMAT_CHECK_RVA`, to the same place as an
-//! address of 0, RVA 0x0077_A76A / `rvadb::gpu::TEX_COLOUR_RAMP_NULL_CHECK_RVA`): `first` answers 0 with no read.
-//!
-//! Validity: the host texture was filled from this very placement and only a
-//! list that names a resource object can write it, so the image is dropped for
-//! good when an object is made at the handle, and goes with the handle.
+//! Colour ramp CPU-sampler cache surface (runtime switch retired in `NS3-4.4`;
+//! [`mode`] is permanently [`OFF`] while retaining the public API used by
+//! `apps/larp::mips` and its unit tests).
 
 use crate::mips::CpuImage;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 pub const OFF: u8 = 0;
@@ -128,48 +105,10 @@ pub fn same(a: &CpuImage, b: &CpuImage) -> bool {
         && a.bytes == b.bytes
 }
 
-static MODE: OnceLock<u8> = OnceLock::new();
-
-fn parse_mode(raw: Option<&str>) -> u8 {
-    match raw.map(str::trim) {
-        None | Some("") | Some("0") | Some("off") => OFF,
-        Some("first") => FIRST,
-        Some("verify") => VERIFY,
-        Some(other) => {
-            tracing::warn!("ramp keep (LARP_RAMP_KEEP={other}): not first or verify; off");
-            OFF
-        }
-    }
-}
-
-/// The switch, read on first use.
-pub fn mode() -> u8 {
-    *MODE.get_or_init(|| {
-        let mode = parse_mode(std::env::var("LARP_RAMP_KEEP").ok().as_deref());
-        if mode != OFF {
-            tracing::info!(
-                "ramp keep (LARP_RAMP_KEEP={}): level 0 of each loaded texture the colour ramp could read kept plain \
-                 (format 0x1C, 2D, at most {} KB each, {} MB in all), {}",
-                name(mode),
-                ONE >> 10,
-                MOST >> 20,
-                if mode == FIRST {
-                    "given at the first ask: no wait for the card"
-                } else {
-                    "compared whole with every read-back (which is used)"
-                }
-            );
-        }
-        mode
-    })
-}
-
-fn name(mode: u8) -> &'static str {
-    match mode {
-        FIRST => "first",
-        VERIFY => "verify",
-        _ => "off",
-    }
+/// Permanently disabled (`NS3-4.4`).
+#[inline(always)]
+pub const fn mode() -> u8 {
+    OFF
 }
 
 #[derive(Clone, Copy)]
@@ -215,43 +154,8 @@ pub(crate) fn class(bytes: usize) -> Ev {
     }
 }
 
-/// Formats the summary line of kept colour ramps (for exit or diagnostic reports).
-pub fn report_line(when: &str) -> String {
-    let m = *MODE.get().unwrap_or(&OFF);
-    let g = |e: Ev| C[e as usize].load(Relaxed);
-    format!(
-        "ramp keep (LARP_RAMP_KEEP={}) {when}: images kept {} (up to 64 KB {}, 256 KB {}, 1 MB {}; {} KB, detiled in \
-         {:.1} ms), at most {} KB at one time; of the format and not kept: too large {}, over {} MB in all {}, other \
-         shape {}; dropped at a resource object {}; first asks {}: given the kept image {}, another format (no read) \
-         {}, nothing kept {}; compared equal {}, differing {} (must be zero)",
-        name(m),
-        g(Ev::Kept64) + g(Ev::Kept256) + g(Ev::KeptOne),
-        g(Ev::Kept64),
-        g(Ev::Kept256),
-        g(Ev::KeptOne),
-        g(Ev::KeptBytes) / 1024,
-        g(Ev::DetileUs) as f64 / 1e3,
-        PEAK.load(Relaxed) / 1024,
-        g(Ev::Large),
-        MOST >> 20,
-        g(Ev::OverMost),
-        g(Ev::Shape),
-        g(Ev::DroppedObject),
-        g(Ev::Asked),
-        g(Ev::Served),
-        g(Ev::OtherFormat),
-        g(Ev::Nothing),
-        g(Ev::Same),
-        g(Ev::Different),
-    )
-}
-
-/// Logs the summary line when `LARP_RAMP_KEEP` is enabled.
-pub fn log_summary(when: &str) {
-    if *MODE.get().unwrap_or(&OFF) != OFF {
-        tracing::info!("{}", report_line(when));
-    }
-}
+/// No-op summary hook (`LARP_RAMP_KEEP` retired in `NS3-4.4`).
+pub fn log_summary(_when: &str) {}
 
 #[cfg(test)]
 mod tests {
@@ -314,16 +218,5 @@ mod tests {
         assert_eq!(level0(&array, &vec![0; array.size as usize]).unwrap_err(), Not::Shape);
         let wide = Layout::new(&Desc { element_bytes: 8, ..desc(64, 64, 9) }).unwrap();
         assert_eq!(level0(&wide, &vec![0; wide.size as usize]).unwrap_err(), Not::Shape);
-    }
-
-    #[test]
-    fn parse_mode_handles_off_first_verify_and_unknown() {
-        assert_eq!(parse_mode(None), OFF);
-        assert_eq!(parse_mode(Some("")), OFF);
-        assert_eq!(parse_mode(Some("0")), OFF);
-        assert_eq!(parse_mode(Some("off")), OFF);
-        assert_eq!(parse_mode(Some("first")), FIRST);
-        assert_eq!(parse_mode(Some("verify")), VERIFY);
-        assert_eq!(parse_mode(Some("invalid")), OFF);
     }
 }

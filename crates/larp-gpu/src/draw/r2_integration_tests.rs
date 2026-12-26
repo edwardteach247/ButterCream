@@ -1644,18 +1644,6 @@ fn peg8_direct_memo_end_key_normalization_and_bounds_safety() {
 }
 
 #[test]
-fn peg24_pure_rt_water_root_slot_matching() {
-    assert!(root_slot_matches_type(Some(&Root::Table(0x100)), RootType::Table));
-    assert!(!root_slot_matches_type(Some(&Root::Constants), RootType::Table));
-    assert!(!root_slot_matches_type(None, RootType::Table));
-    assert!(root_slot_matches_type(Some(&Root::Constants), RootType::Constants));
-    assert!(!root_slot_matches_type(Some(&Root::View(0x100, 16)), RootType::Constants));
-    assert!(root_slot_matches_type(Some(&Root::View(0x100, 16)), RootType::Descriptor));
-    assert!(!root_slot_matches_type(Some(&Root::Table(0x100)), RootType::Descriptor));
-    assert!(root_slot_matches_type(None, RootType::Other(0)));
-}
-
-#[test]
 fn root_uav_store_evicts_uploaded_copy_and_rebuilds_cached_read_only_slot() {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum CopyKind {

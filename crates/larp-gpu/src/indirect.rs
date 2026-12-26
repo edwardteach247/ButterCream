@@ -767,25 +767,6 @@ pub(crate) fn big_render() -> bool {
     big_render_for(w, h, crate::dlss::effective_scale())
 }
 
-/// `LARP_SPLIT_UNREAD=1` (opt-in, default OFF; `W9A-2` / `09-darner bf9947db`):
-/// splits `Bound::Unread` indirect dispatches into multiple parts even though
-/// no bound was read for them. Off by default so particle/batch-builder
-/// dispatches run directly without ~5 ms/frame of clamp+barrier overhead at 4K,
-/// while [`OVER`] and [`OVER_Q3`] (when `q3_split() || big_render()`) stay split.
-pub(crate) fn split_unread() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = std::env::var("LARP_SPLIT_UNREAD").ok().is_some_and(|v| {
-            matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")
-        });
-        tracing::info!(
-            on,
-            "indirect: split Bound::Unread dispatches into parts (LARP_SPLIT_UNREAD=1)"
-        );
-        on
-    })
-}
-
 /// Validates a supported single-argument indirect command signature and returns
 /// the total byte range `stride * max` (`W9C-6` / `50-larp-nerr 32382ef`).
 pub(crate) fn record_bytes(args: &[[u32; 4]], stride: u32, max: u32) -> Option<u64> {
@@ -2177,19 +2158,11 @@ impl BoundClass {
                     (None, split_parts())
                 } else if let Some(b) = fallback {
                     (Some(b), 1)
-                } else if split_unread() {
-                    (None, split_parts())
                 } else {
                     (Some(Bound::Unread), 1)
                 }
             }
-            Self::Unread => {
-                if hw_covers_all || !split_unread() {
-                    (Some(Bound::Unread), 1)
-                } else {
-                    (None, split_parts())
-                }
-            }
+            Self::Unread => (Some(Bound::Unread), 1),
         }
     }
 
@@ -2640,93 +2613,6 @@ fn amd_mesh_mdei_gated_log_once() {
         amd_mesh_mdei_gated = 1u64,
         "indirect: amd_mesh_mdei_gated skipped native mesh MDEI batch on AMD (set LARP_AMD_MESH_MDEI=1 to opt in)"
     );
-}
-
-/// `V3-4.2` / `NS3-3.2`: In-line mid-list `gather_cs` mode (`LARP_MDEI_INLINE`):
-/// - `0` / `off` (DEFAULT): Pure prelude-hoisted MDEI + range-exact `written_ranges`
-///   + `IBV`/`VBV`/`CBV`/`UAV`/`SRV`/`CONSTANT` signatures. Profile-first 4-Bucket
-///   triage on RTX 3080 Ti `1440p` proved mid-list `gather_cs` + 2 buffer barriers
-///   causes `-3.6 FPS` (`all`: 73 Gfx<->Compute WFI drains/f) and `-1.0 FPS` (`compute`:
-///   drains concurrent compute wave overlap), whereas pure prelude-hoisted holds
-///   `36.9 FPS` with `Pan 0.1% +3.1 FPS` and `-161 MiB` VRAM.
-///   Cross-GPU confirmation (`gtx1080-lead`, Pascal): `LARP_MDEI_INLINE=compute` is
-///   Bucket 4 (`96.0%` / `6.40M` wasted `n == 1` `icmp` solo runs, `1.4%` `inline_draws`,
-///   `CT sum_mean +1.55 ms` worse, `table_roll_breaks 0->20`) — DO NOT promote!
-/// - `compute`: Opt-in Compute-only (`DISPATCH`) in-line gather (Bucket 4).
-/// - `all` / `1` / `on`: Opt-in Graphics + Compute in-line gather.
-#[inline(always)]
-pub(crate) fn mdei_inline_mode() -> u8 {
-    use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
-    static STATE: AtomicU8 = AtomicU8::new(0);
-    let s = STATE.load(Relaxed);
-    if s != 0 {
-        return s - 1;
-    }
-    #[cold]
-    #[inline(never)]
-    fn init() -> u8 {
-        static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-        let mode = *MODE.get_or_init(|| {
-            let mode = match std::env::var("LARP_MDEI_INLINE")
-                .ok()
-                .as_deref()
-                .map(|s| s.trim().to_ascii_lowercase())
-                .as_deref()
-            {
-                Some("compute" | "cs") => 1u8,
-                Some("1" | "all" | "on" | "true" | "yes") => 2u8,
-                _ => 0u8, // default: off (pure prelude-hoisted; zero mid-list WFI drains!)
-            };
-            tracing::info!(
-                mode = match mode { 0 => "off", 1 => "compute", _ => "all" },
-                gfx_min = mdei_inline_min_run(),
-                compute_min = mdei_inline_compute_min_run(),
-                "indirect: in-line mid-list Mega-MDEI gather + IBV/VBV/CBV/UAV signatures (LARP_MDEI_INLINE)"
-            );
-            mode
-        });
-        STATE.store(mode + 1, Relaxed);
-        mode
-    }
-    init()
-}
-
-/// Returns whether in-line mid-list `gather_cs` is allowed for `is_compute`.
-#[inline(always)]
-pub(crate) fn mdei_inline_allowed(is_compute: bool) -> bool {
-    match mdei_inline_mode() {
-        0 => false,
-        1 => is_compute,
-        _ => true,
-    }
-}
-
-/// Minimum run length for Graphics in-line mid-list MDEI (`LARP_MDEI_INLINE_MIN_RUN`,
-/// default `16`, amortizing Gfx<->Compute switch + scoped barriers when opted in via `=all`).
-#[inline]
-pub(crate) fn mdei_inline_min_run() -> usize {
-    static MIN: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *MIN.get_or_init(|| {
-        std::env::var("LARP_MDEI_INLINE_MIN_RUN")
-            .ok()
-            .and_then(|v| v.trim().parse::<usize>().ok())
-            .unwrap_or(16)
-            .clamp(2, 64)
-    })
-}
-
-/// Minimum run length for Compute in-line mid-list MDEI (`LARP_MDEI_INLINE_COMPUTE_MIN_RUN`,
-/// default `8`, zero Gfx<->Compute switch, amortizing 2 compute buffer barriers).
-#[inline]
-pub(crate) fn mdei_inline_compute_min_run() -> usize {
-    static MIN: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *MIN.get_or_init(|| {
-        std::env::var("LARP_MDEI_INLINE_COMPUTE_MIN_RUN")
-            .ok()
-            .and_then(|v| v.trim().parse::<usize>().ok())
-            .unwrap_or(8)
-            .clamp(2, 64)
-    })
 }
 
 /// Global shared fence-guarded 32 MiB (4 × 8 MiB quadrant) MDEI destination
@@ -3831,36 +3717,20 @@ unsafe fn emit_borrowed_buffer_barriers(
     };
     if raws.len() <= MDEI_INLINE_BARRIER_CAP {
         let mut buf = [const { std::mem::MaybeUninit::<D3D12_BUFFER_BARRIER>::uninit() }; MDEI_INLINE_BARRIER_CAP];
-        let mut n = 0usize;
-        for &raw in raws {
-            if crate::heapfeed::is_l0_buffer_raw(raw) {
-                continue;
-            }
-            buf[n].write(make(raw));
-            n += 1;
-        }
-        if n == 0 {
-            return;
+        for (i, &raw) in raws.iter().enumerate() {
+            buf[i].write(make(raw));
         }
         let group = D3D12_BARRIER_GROUP {
             Type: D3D12_BARRIER_TYPE_BUFFER,
-            NumBarriers: n as u32,
+            NumBarriers: raws.len() as u32,
             Anonymous: D3D12_BARRIER_GROUP_0 {
                 pBufferBarriers: buf.as_ptr().cast::<D3D12_BUFFER_BARRIER>(),
             },
         };
-        // SAFETY: `buf[..n]` is initialized with live borrowed resources.
+        // SAFETY: `buf[..raws.len()]` is initialized with live borrowed resources.
         unsafe { list7.Barrier(&[group]) };
     } else {
-        let buf: Vec<D3D12_BUFFER_BARRIER> = raws
-            .iter()
-            .copied()
-            .filter(|&raw| !crate::heapfeed::is_l0_buffer_raw(raw))
-            .map(make)
-            .collect();
-        if buf.is_empty() {
-            return;
-        }
+        let buf: Vec<D3D12_BUFFER_BARRIER> = raws.iter().copied().map(make).collect();
         let group = D3D12_BARRIER_GROUP {
             Type: D3D12_BARRIER_TYPE_BUFFER,
             NumBarriers: buf.len() as u32,
@@ -3983,9 +3853,6 @@ unsafe fn emit_mdei_gather_pre_barriers(
             MDEI_INLINE_BARRIER_CAP * 2];
         let mut i = 0usize;
         for &raw in src_raws {
-            if crate::heapfeed::is_l0_buffer_raw(raw) {
-                continue;
-            }
             buf[i].write(make(
                 raw,
                 src_sync_before,
@@ -3996,9 +3863,6 @@ unsafe fn emit_mdei_gather_pre_barriers(
             i += 1;
         }
         for &raw in war_dst_raws {
-            if crate::heapfeed::is_l0_buffer_raw(raw) {
-                continue;
-            }
             buf[i].write(make(
                 raw,
                 dst_sync_before,
@@ -4007,9 +3871,6 @@ unsafe fn emit_mdei_gather_pre_barriers(
                 dst_access_after,
             ));
             i += 1;
-        }
-        if i == 0 {
-            return;
         }
         let group = D3D12_BARRIER_GROUP {
             Type: D3D12_BARRIER_TYPE_BUFFER,
@@ -4023,9 +3884,6 @@ unsafe fn emit_mdei_gather_pre_barriers(
     } else {
         let mut buf = Vec::with_capacity(total);
         for &raw in src_raws {
-            if crate::heapfeed::is_l0_buffer_raw(raw) {
-                continue;
-            }
             buf.push(make(
                 raw,
                 src_sync_before,
@@ -4035,9 +3893,6 @@ unsafe fn emit_mdei_gather_pre_barriers(
             ));
         }
         for &raw in war_dst_raws {
-            if crate::heapfeed::is_l0_buffer_raw(raw) {
-                continue;
-            }
             buf.push(make(
                 raw,
                 dst_sync_before,
@@ -4045,9 +3900,6 @@ unsafe fn emit_mdei_gather_pre_barriers(
                 dst_access_before,
                 dst_access_after,
             ));
-        }
-        if buf.is_empty() {
-            return;
         }
         let group = D3D12_BARRIER_GROUP {
             Type: D3D12_BARRIER_TYPE_BUFFER,
@@ -4596,9 +4448,6 @@ fn record_mdei_gather_inline_inner(
         let src_gpu = unsafe { src_res.GetGPUVirtualAddress() };
         src_gpus[src_n] = (src_gpu, jobs_off_dw, job_count);
         src_n += 1;
-        if crate::heapfeed::is_l0_buffer_raw(src_raws[src_idx]) {
-            continue;
-        }
         let borrowed_res = unsafe { ID3D12Resource::from_raw(raw) };
         pre_barriers[pre_n].write(D3D12_BUFFER_BARRIER {
             SyncBefore: sync_before,
@@ -5592,35 +5441,20 @@ unsafe fn emit_pass_gather_barriers(
     if specs.len() <= MDEI_INLINE_BARRIER_CAP {
         let mut buf =
             [const { std::mem::MaybeUninit::<D3D12_BUFFER_BARRIER>::uninit() }; MDEI_INLINE_BARRIER_CAP];
-        let mut n = 0usize;
-        for s in specs {
-            if crate::heapfeed::is_l0_buffer_raw(s.buf_raw) {
-                continue;
-            }
-            buf[n].write(make(s));
-            n += 1;
-        }
-        if n == 0 {
-            return;
+        for (i, s) in specs.iter().enumerate() {
+            buf[i].write(make(s));
         }
         let group = D3D12_BARRIER_GROUP {
             Type: D3D12_BARRIER_TYPE_BUFFER,
-            NumBarriers: n as u32,
+            NumBarriers: specs.len() as u32,
             Anonymous: D3D12_BARRIER_GROUP_0 {
                 pBufferBarriers: buf.as_ptr().cast::<D3D12_BUFFER_BARRIER>(),
             },
         };
-        // SAFETY: `buf[..n]` is initialized with live borrowed resources.
+        // SAFETY: `buf[..specs.len()]` is initialized with live borrowed resources.
         unsafe { list7.Barrier(&[group]) };
     } else {
-        let buf: Vec<D3D12_BUFFER_BARRIER> = specs
-            .iter()
-            .filter(|s| !crate::heapfeed::is_l0_buffer_raw(s.buf_raw))
-            .map(make)
-            .collect();
-        if buf.is_empty() {
-            return;
-        }
+        let buf: Vec<D3D12_BUFFER_BARRIER> = specs.iter().map(make).collect();
         let group = D3D12_BARRIER_GROUP {
             Type: D3D12_BARRIER_TYPE_BUFFER,
             NumBarriers: buf.len() as u32,
@@ -6237,7 +6071,6 @@ pub extern "C" fn larp_rt_build_dispatch_batch(
             || crate::native::is_candidate_enabled(p)
             || crate::gametaa::follows(p)
             || crate::barriers::exposure_wait_active()
-            || crate::pipeline::spec::mode() != crate::pipeline::spec::Mode::Off
         {
             reason = 4;
             return;
@@ -7084,13 +6917,6 @@ mod tests {
 
     #[test]
     fn pass_gather_batch_coalesces_pass_runs_into_one_dispatch_with_exact_barrier_ordering() {
-        // Guardrail: LARP_MDEI_INLINE must remain default OFF (zero mid-pass switches).
-        if std::env::var_os("LARP_MDEI_INLINE").is_none() {
-            assert_eq!(mdei_inline_mode(), 0);
-            assert!(!mdei_inline_allowed(false));
-            assert!(!mdei_inline_allowed(true));
-        }
-
         let mut batch = PassGatherBatch::new();
         // Render pass starts at boundary epoch 12 (after a compute culling pass wrote src at epoch 10).
         batch.begin_pass(12);
@@ -7274,7 +7100,6 @@ mod tests {
         let (hoist1, solo1) = mdei_stage0_stats();
         assert!(hoist1 >= hoist0 + 4);
         assert!(solo1 >= solo0 + 2);
-        assert_eq!(mdei_inline_mode(), 0, "LARP_MDEI_INLINE must stay default OFF (Bucket 4)");
         assert!(pass_gather_prepass_hoist_allowed(true, true, 5, 5, true, true));
         assert!(!pass_gather_prepass_hoist_allowed(true, true, 5, 6, true, true));
         assert!(!pass_gather_prepass_hoist_allowed(true, false, 5, 5, true, true));
