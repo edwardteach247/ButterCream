@@ -39,8 +39,10 @@ param(
     [int]$DelaySeconds = 55,
     [int]$DurationSeconds = 20,
     [int]$HitchMs = 40,
-    [ValidateSet("timing", "gpu")]
+    [ValidateSet("timing", "gpu", "xray", "pixtool-gpu")]
     [string]$PixCapture = "timing",
+    [int]$XrayFrame = 0,
+    [switch]$PixUseTool,
     [ValidateSet("assess", "assess_ext", "tbp", "hotspots", "pipeline_util", "inst_access", "data_access", "cpi", "branch")]
     [string]$UProfConfig = "assess",
     [int]$UProfCutoff = 100,
@@ -55,6 +57,7 @@ param(
     [switch]$NoResolveSymbols,
     [switch]$SkipZip,
     [switch]$Build,
+    [switch]$DryRun,
     [string]$GameDir = "",
     [string]$OutRoot = "",
     [hashtable]$ExtraEnv = @{}
@@ -63,7 +66,17 @@ param(
 $ErrorActionPreference = "Stop"
 
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
-$workspaceRoot = if ($env:BUTTERCREAM_ROOT) { $env:BUTTERCREAM_ROOT } else { Split-Path -Parent $repoRoot }
+$workspaceRoot = if ($env:BUTTERCREAM_ROOT) {
+    $env:BUTTERCREAM_ROOT
+} else {
+    $p1 = Split-Path -Parent $repoRoot
+    if ($p1 -and (Split-Path -Leaf $p1) -ieq "worktrees") {
+        $p2 = Split-Path -Parent $p1
+        if ($p2 -and (Split-Path -Leaf $p2) -ieq "runs") { Split-Path -Parent $p2 } else { $p1 }
+    } else {
+        $p1
+    }
+}
 $analyzerPy = Join-Path $PSScriptRoot "analyze_profile.py"
 $pythonExe = Get-Command "python" -ErrorAction SilentlyContinue
 if (-not $pythonExe) { $pythonExe = Get-Command "py" -ErrorAction SilentlyContinue }
@@ -102,7 +115,7 @@ function Find-Exe {
 }
 
 function Resolve-GameExe {
-    param([string]$RequestedDir, [string]$RootDir)
+    param([string]$RequestedDir, [string]$RootDir, [switch]$AllowMissing)
     $candidates = New-Object System.Collections.Generic.List[string]
     if (-not [string]::IsNullOrWhiteSpace($RequestedDir)) {
         $candidates.Add($RequestedDir.Trim().Trim('"').TrimEnd('\', '/'))
@@ -126,6 +139,10 @@ function Resolve-GameExe {
         if (Test-Path -LiteralPath $exe -PathType Leaf) {
             return $exe
         }
+    }
+
+    if ($AllowMissing) {
+        return "<game_scarlett_master.exe>"
     }
 
     # Interactive prompt for tester PCs where game-dir.txt isn't configured yet
@@ -307,7 +324,9 @@ function Get-ToolInventory {
             "C:\Program Files\Intel\PresentMon*\PresentMon*.exe",
             "C:\Tools\PresentMon*\PresentMon*.exe"
         ) -PreferPathsFirst
-        pixtool    = Find-Exe "pixtool.exe" $pixGlobs
+        pixtool        = Find-Exe "pixtool.exe" $pixGlobs
+        pix_gpu_dll    = Find-Exe "WinPixGpuCapturer.dll" @("$env:ProgramFiles\Microsoft PIX\*\WinPixGpuCapturer.dll") -PreferPathsFirst
+        pix_timing_dll = Find-Exe "WinPixTimingCapturer.dll" @("$env:ProgramFiles\Microsoft PIX\*\WinPixTimingCapturer.dll") -PreferPathsFirst
         tracy_cap  = Find-Exe "tracy-capture.exe" ($tracyRoots | ForEach-Object { Join-Path $_ "tracy-capture.exe" })
         tracy_gui  = Find-Exe "tracy-profiler.exe" ($tracyRoots | ForEach-Object { Join-Path $_ "tracy-profiler.exe" })
         tracy_csv  = Find-Exe "tracy-csvexport.exe" ($tracyRoots | ForEach-Object { Join-Path $_ "tracy-csvexport.exe" })
@@ -440,7 +459,7 @@ if (-not $binDir -and $selectedTool -eq "cardtimes") {
     # Packaged zips ship release bin\larp.exe which STILL supports LARP_CARD_TIMES=1!
     $binDir = Resolve-BinaryDir -RootDir $repoRoot -RequestedProfile "release"
 }
-if (-not $binDir) {
+if (-not $binDir -and -not $DryRun) {
     $hint = switch ($effectiveProfile) {
         "diag"      { "cargo build --profile diag -p larp --features diagnostics" }
         "diag-fast" { "cargo build --profile diag-fast -p larp --features diagnostics" }
@@ -451,7 +470,10 @@ if (-not $binDir) {
     }
     throw "Missing larp.exe in target\$effectiveProfile\ or bin\. Build first: $hint"
 }
-if ($effectiveProfile -in @("fast-rel", "diag-fast", "tracy-fast")) {
+if (-not $binDir -and $DryRun) {
+    $binDir = Join-Path $repoRoot "target\$effectiveProfile"
+}
+if (-not $DryRun -and $effectiveProfile -in @("fast-rel", "diag-fast", "tracy-fast")) {
     $seedSrc = Join-Path $repoRoot "target\release"
     if (Test-Path -LiteralPath $seedSrc -PathType Container) {
         foreach ($sub in @("D3D12", "fsr", "viper")) {
@@ -490,7 +512,7 @@ if ($effectiveProfile -in @("fast-rel", "diag-fast", "tracy-fast")) {
 $exePath = Join-Path $binDir "larp.exe"
 # V2-Bug #012: Check whether target\<profile>\larp.exe is older than Rust source files
 # (so -Tool tracy / cardtimes never silently profiles a stale binary).
-if ((Test-Path -LiteralPath (Join-Path $repoRoot "Cargo.toml")) -and ($binDir -like "*\target\*")) {
+if (-not $DryRun -and (Test-Path -LiteralPath (Join-Path $repoRoot "Cargo.toml")) -and ($binDir -like "*\target\*")) {
     $binTime = (Get-Item -LiteralPath $exePath).LastWriteTimeUtc
     $newestSrc = Get-ChildItem -Path @(
         (Join-Path $repoRoot "crates"),
@@ -521,13 +543,15 @@ if ((Test-Path -LiteralPath (Join-Path $repoRoot "Cargo.toml")) -and ($binDir -l
         }
     }
 }
-$gameExe = Resolve-GameExe -RequestedDir $GameDir -RootDir $repoRoot
+$gameExe = Resolve-GameExe -RequestedDir $GameDir -RootDir $repoRoot -AllowMissing:$DryRun
 $resolvedOutRoot = Resolve-OutRoot -RequestedOut $OutRoot -RootDir $repoRoot
 
 $ts = Get-Date -Format "yyyyMMdd-HHmmss"
 $safeLabel = ($Label -replace '[^a-zA-Z0-9._-]', '_')
 $runDir = Join-Path $resolvedOutRoot ("{0}-{1}-{2}-{3}" -f $ts, $selectedTool, $Mode, $safeLabel)
-New-Item -ItemType Directory -Path $runDir -Force | Out-Null
+if (-not $DryRun) {
+    New-Item -ItemType Directory -Path $runDir -Force | Out-Null
+}
 
 $stdoutLog = Join-Path $runDir "stdout.log"
 $stderrLog = Join-Path $runDir "stderr.log"
@@ -537,10 +561,12 @@ $gpuCsv = Join-Path $runDir "gpu_samples.csv"
 $sysInfoTxt = Join-Path $runDir "system_info.txt"
 $summaryMd = Join-Path $runDir "profile_summary.md"
 
-Write-SystemInfo -DestPath $sysInfoTxt -Inv $inv -RootDir $repoRoot -ModeName $Mode -ToolName $selectedTool -BinPath $exePath
+if (-not $DryRun) {
+    Write-SystemInfo -DestPath $sysInfoTxt -Inv $inv -RootDir $repoRoot -ModeName $Mode -ToolName $selectedTool -BinPath $exePath
 
-if ($selectedTool -ne "tester") {
-    "" | Set-Content -LiteralPath $padFile -Encoding ASCII
+    if ($selectedTool -ne "tester") {
+        "" | Set-Content -LiteralPath $padFile -Encoding ASCII
+    }
 }
 
 function Append-Pad([string]$Line) {
@@ -684,11 +710,31 @@ if ($tourMode) {
 if ($selectedTool -eq "f11" -and $tourMode) {
     $envMap["LARP_BENCH_PROFILE_SCENE"] = "*"
 }
+$useXrayWpix = ($selectedTool -eq "pix") -and (($PixCapture -eq "xray") -or (($PixCapture -eq "gpu") -and -not $PixUseTool))
+$usePixToolGpu = ($selectedTool -eq "pix") -and (($PixCapture -eq "pixtool-gpu") -or (($PixCapture -eq "gpu") -and $PixUseTool))
+$effectiveXrayFrame = ""
 if ($selectedTool -in @("pix", "ngfx", "renderdoc")) {
     $envMap["LARP_PIX_MARKERS"] = "1"
 }
 if ($selectedTool -eq "pix") {
     $envMap["LARP_PIX"] = "1"
+    if ($useXrayWpix) {
+        $envMap["LARP_XRAY_DIR"] = $runDir
+        if ($XrayFrame -gt 0) {
+            $effectiveXrayFrame = "$XrayFrame"
+        } elseif ($ExtraEnv.ContainsKey("LARP_XRAY_FRAME") -and -not [string]::IsNullOrWhiteSpace([string]$ExtraEnv["LARP_XRAY_FRAME"])) {
+            $effectiveXrayFrame = ([string]$ExtraEnv["LARP_XRAY_FRAME"]).Trim()
+        } elseif (-not [string]::IsNullOrWhiteSpace($env:LARP_XRAY_FRAME)) {
+            $effectiveXrayFrame = $env:LARP_XRAY_FRAME.Trim()
+        } elseif ($PSBoundParameters.ContainsKey("CaptureAfterFrames") -and $CaptureAfterFrames -gt 0) {
+            $effectiveXrayFrame = "$CaptureAfterFrames"
+        }
+        if ($effectiveXrayFrame) {
+            $envMap["LARP_XRAY_FRAME"] = $effectiveXrayFrame
+        }
+    } elseif ($usePixToolGpu) {
+        $envMap["LARP_PIX_CAPTURE_FRAME"] = "$CaptureAfterFrames"
+    }
 }
 if ($selectedTool -eq "renderdoc") {
     # Isolate RenderDoc into its own cache root (unless caller explicitly set
@@ -719,6 +765,27 @@ if ($selectedTool -eq "renderdoc") {
 }
 foreach ($k in $ExtraEnv.Keys) {
     $envMap[$k] = [string]$ExtraEnv[$k]
+}
+
+if ($DryRun) {
+    Write-Host "[buttercream-profile] [DRY-RUN] Tool=$selectedTool Profile=$effectiveProfile Mode=$Mode Out=$runDir"
+    Write-Host "  Binary     : $exePath (exists=$(Test-Path -LiteralPath $exePath -PathType Leaf))"
+    Write-Host "  GameExe    : $gameExe"
+    if ($tourMode) { Write-Host "  Tour       : $tourPath" }
+    if ($selectedTool -eq "pix") {
+        $pixMethod = if ($useXrayWpix) {
+            if ($effectiveXrayFrame) { "Release xray CaptureNextFrame (LARP_PIX=1 + LARP_XRAY_FRAME=$effectiveXrayFrame)" } else { "Release xray CaptureNextFrame (LARP_PIX=1 + in-world Ctrl+Alt+F12)" }
+        } elseif ($usePixToolGpu) {
+            "pixtool.exe launch programmatic-capture (LARP_PIX_CAPTURE_FRAME=$CaptureAfterFrames)"
+        } else {
+            "pixtool.exe attach take-new-timing-capture (${DurationSeconds}s)"
+        }
+        Write-Host "  PIX Mode   : $PixCapture -> $pixMethod"
+        Write-Host "  PIX DLLs   : gpu=$(if ($inv.Tools.pix_gpu_dll) { $inv.Tools.pix_gpu_dll } else { 'missing' }) | timing=$(if ($inv.Tools.pix_timing_dll) { $inv.Tools.pix_timing_dll } else { 'missing' }) | pixtool=$(if ($inv.Tools.pixtool) { $inv.Tools.pixtool } else { 'missing' })"
+    }
+    Write-Host "  BG_GFX Wait: LARP_BENCH_WAIT_BG_PSO=$($envMap['LARP_BENCH_WAIT_BG_PSO'])"
+    Write-Host "[buttercream-profile] [DRY-RUN] OK (0 processes launched, 0 files written)."
+    exit 0
 }
 
 $savedEnv = @{}
@@ -805,6 +872,25 @@ public static class LarpWinShow {
         keybd_event(VK_F11, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
         System.Threading.Thread.Sleep(40);
         keybd_event(VK_SHIFT, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
+    }
+    public static void SendCtrlAltF12(int pid) {
+        EnsureVisible(pid);
+        System.Threading.Thread.Sleep(150);
+        const byte VK_CONTROL = 0x11;
+        const byte VK_MENU = 0x12;
+        const byte VK_F12 = 0x7B;
+        const uint KEYEVENTF_KEYUP = 0x0002;
+        keybd_event(VK_CONTROL, 0, 0, UIntPtr.Zero);
+        System.Threading.Thread.Sleep(40);
+        keybd_event(VK_MENU, 0, 0, UIntPtr.Zero);
+        System.Threading.Thread.Sleep(40);
+        keybd_event(VK_F12, 0, 0, UIntPtr.Zero);
+        System.Threading.Thread.Sleep(120);
+        keybd_event(VK_F12, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
+        System.Threading.Thread.Sleep(40);
+        keybd_event(VK_MENU, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
+        System.Threading.Thread.Sleep(40);
+        keybd_event(VK_CONTROL, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
     }
     public static IntPtr EnsureVisible(int pid) {
         IntPtr found = IntPtr.Zero;
@@ -1512,26 +1598,144 @@ public static class LarpWinShowBg {
         }
     }
     elseif ($selectedTool -eq "pix") {
-        if (-not $inv.Tools.pixtool) {
-            throw "Microsoft PIX (pixtool.exe) is not installed. Run $workspaceRoot\tools\Install-Profiling-Tools-Admin.cmd (as Admin) or download from https://devblogs.microsoft.com/pix/download/"
-        }
         $wpix = Join-Path $runDir "capture.wpix"
         $durMs = [Math]::Max(100, $DurationSeconds * 1000)
-        if ($PixCapture -eq "gpu") {
+        if ($useXrayWpix) {
+            if (-not $inv.Tools.pix_gpu_dll) {
+                throw "WinPixGpuCapturer.dll not found under %ProgramFiles%\Microsoft PIX\*. Install Microsoft PIX 2612.02+ (or pass -PixCapture pixtool-gpu with pixtool.exe)."
+            }
+            $pixXrayTimeoutSec = [Math]::Max(60, $DurationSeconds + 45)
+            $proc = Start-Process -FilePath $exePath -ArgumentList ($larpArgList -join " ") -WorkingDirectory $binDir -WindowStyle Normal -RedirectStandardOutput $stdoutLog -RedirectStandardError $stderrLog -PassThru
+            if ($effectiveXrayFrame) {
+                Write-Host "[buttercream-profile] Launched unattended Release PIX .wpix capture via LARP_PIX=1 + LARP_XRAY_FRAME=$effectiveXrayFrame (CaptureNextFrame -> $runDir)..." -ForegroundColor Cyan
+            } else {
+                Write-Host "[buttercream-profile] Waiting for world entry before arming Release PIX .wpix capture via LARP_PIX=1 + xray Ctrl+Alt+F12 (CaptureNextFrame -> $runDir)..." -ForegroundColor Cyan
+            }
+            $worldReady = Wait-ForWorld -Proc $proc -LogPath $stderrLog -TimeoutSeconds 360
+            $earlyPasses = Get-ChildItem -LiteralPath $runDir -Recurse -Filter "passes.json" -File -ErrorAction SilentlyContinue | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1
+            if (-not $worldReady -and -not $earlyPasses) {
+                Write-DiagnosticTail -Label "pix-xray" -Paths @($stderrLog, $stdoutLog)
+                throw "larp.exe did not enter world before Release PIX .wpix capture."
+            }
+            if (-not $effectiveXrayFrame) {
+                if ($tourMode) {
+                    Write-Host "[buttercream-profile] Tour active ($Tour): waiting 8s for initial city teleport..."
+                    Start-Sleep -Seconds 8
+                } else {
+                    Start-Sleep -Seconds 3
+                    Append-Pad ("hold={0} rx=0.65" -f 15)
+                }
+                $null = Focus-LarpForPresentMon $proc
+                Write-Host "[buttercream-profile] Sending Ctrl+Alt+F12 to PID $($proc.Id) to arm Release xray + WinPixGpuCapturer CaptureNextFrame..." -ForegroundColor Cyan
+                try { [LarpWinShow]::SendCtrlAltF12($proc.Id) } catch { Write-Warning "SendCtrlAltF12 failed: $_" }
+            }
+            $swPix = [System.Diagnostics.Stopwatch]::StartNew()
+            $passesJsonFile = $null
+            $wpixFile = $null
+            $lastWpixBytes = -1L
+            $stableTicks = 0
+            $hotkeyRetries = 0
+            $nextRetryS = 4.0
+            while ($swPix.Elapsed.TotalSeconds -lt $pixXrayTimeoutSec) {
+                if (-not $passesJsonFile) {
+                    $passesJsonFile = Get-ChildItem -LiteralPath $runDir -Recurse -Filter "passes.json" -File -ErrorAction SilentlyContinue |
+                        Where-Object { $_.Length -gt 0 } |
+                        Sort-Object LastWriteTimeUtc -Descending |
+                        Select-Object -First 1
+                }
+                if (-not $passesJsonFile -and -not $effectiveXrayFrame -and -not $proc.HasExited -and $hotkeyRetries -lt 3 -and $swPix.Elapsed.TotalSeconds -ge $nextRetryS) {
+                    $hotkeyRetries++
+                    Write-Host "[buttercream-profile] Retrying Ctrl+Alt+F12 xray trigger ($hotkeyRetries/3)..." -ForegroundColor Yellow
+                    $null = Focus-LarpForPresentMon $proc
+                    try { [LarpWinShow]::SendCtrlAltF12($proc.Id) } catch {}
+                    $nextRetryS = $swPix.Elapsed.TotalSeconds + 4.0
+                }
+                $wpixCand = Get-ChildItem -LiteralPath $runDir -Recurse -Filter "*.wpix" -File -ErrorAction SilentlyContinue |
+                    Sort-Object LastWriteTimeUtc -Descending |
+                    Select-Object -First 1
+                if ($wpixCand -and $wpixCand.Length -gt 0) {
+                    if ($wpixCand.Length -eq $lastWpixBytes) {
+                        $stableTicks++
+                    } else {
+                        $lastWpixBytes = $wpixCand.Length
+                        $stableTicks = 0
+                    }
+                    if ($passesJsonFile -and $stableTicks -ge 2) {
+                        $wpixFile = $wpixCand
+                        break
+                    }
+                }
+                if ($proc.HasExited) {
+                    if ($wpixCand -and $wpixCand.Length -gt 0) { $wpixFile = $wpixCand }
+                    break
+                }
+                Start-Sleep -Seconds 1
+            }
+            try { if (-not $proc.HasExited) { $proc.CloseMainWindow() | Out-Null; $null = $proc.WaitForExit(8000) } } catch {}
+            try { if (-not $proc.HasExited) { $proc.Kill(); $null = $proc.WaitForExit(3000) } } catch {}
+            $proc = $null
+
+            if (-not $passesJsonFile) {
+                $passesJsonFile = Get-ChildItem -LiteralPath $runDir -Recurse -Filter "passes.json" -File -ErrorAction SilentlyContinue |
+                    Where-Object { $_.Length -gt 0 } |
+                    Sort-Object LastWriteTimeUtc -Descending |
+                    Select-Object -First 1
+            }
+            if (-not $wpixFile) {
+                $wpixFile = Get-ChildItem -LiteralPath $runDir -Recurse -Filter "*.wpix" -File -ErrorAction SilentlyContinue |
+                    Where-Object { $_.Length -gt 0 } |
+                    Sort-Object LastWriteTimeUtc -Descending |
+                    Select-Object -First 1
+            }
+            $manifest = $null
+            if ($passesJsonFile) {
+                try { $manifest = Get-Content -LiteralPath $passesJsonFile.FullName -Raw -Encoding UTF8 | ConvertFrom-Json } catch {}
+            }
+            if (-not $passesJsonFile -or -not $manifest -or -not [bool]$manifest.wpix_triggered -or -not $wpixFile -or $wpixFile.Length -le 0) {
+                $note = if ($manifest -and $manifest.wpix_note) { $manifest.wpix_note } else { "no passes.json / .wpix emitted" }
+                Write-DiagnosticTail -Label "pix-xray" -Paths @($stderrLog, $stdoutLog)
+                throw "Release PIX xray .wpix capture failed (passes_json=$([bool]$passesJsonFile), wpix_triggered=$(if ($manifest) { $manifest.wpix_triggered } else { 'n/a' }), wpix=$(if ($wpixFile) { $wpixFile.FullName } else { 'missing' }), note=$note)."
+            }
+            $wpixMb = [Math]::Round($wpixFile.Length / 1MB, 2)
+            $pixSummary = @(
+                "# Microsoft PIX Release GPU Capture ($Mode / $Label)",
+                "",
+                "- **Method:** Native Release ``LARP_PIX=1`` + ``xray.rs`` ``CaptureNextFrame`` (PIX 2612.02)",
+                "- **Capture File:** ``$($wpixFile.FullName)`` (**$wpixMb MB**)",
+                "- **Manifest:** ``$($passesJsonFile.FullName)``",
+                "- **Frame:** ``$($manifest.frame)`` | **PIX Loaded:** ``$($manifest.pix_capturer_loaded)`` | **Triggered:** ``$($manifest.wpix_triggered)``",
+                "- **Note:** ``$($manifest.wpix_note)``",
+                "- **Passes / Snapshots:** ``$(@($manifest.passes).Count)`` passes, ``$(@($manifest.snapshots).Count)`` PNG snapshots"
+            )
+            [System.IO.File]::WriteAllText($summaryMd, ($pixSummary -join "`r`n") + "`r`n", (New-Object System.Text.UTF8Encoding($false)))
+            Write-Host "[buttercream-profile] Release PIX .wpix capture saved: $($wpixFile.FullName) ($wpixMb MB; $($manifest.wpix_note))" -ForegroundColor Green
+        } elseif ($usePixToolGpu) {
+            if (-not $inv.Tools.pixtool) {
+                throw "Microsoft PIX (pixtool.exe) is not installed. Run $workspaceRoot\tools\Install-Profiling-Tools-Admin.cmd (as Admin) or use default -PixCapture gpu (LARP_PIX=1 + xray.rs)."
+            }
             $shortGame = (New-Object -ComObject Scripting.FileSystemObject).GetFile($gameExe).ShortPath
             $pixLarpArgs = (@("run", $shortGame, "--execute") + $consoleArgs) -join " "
-            $env:LARP_PIX_CAPTURE_FRAME = "$CaptureAfterFrames"
             $padJob = Start-PadFeederJob -PadPath $padFile -TotalSeconds ([Math]::Max(120, $DelaySeconds + $DurationSeconds)) -MenuOnly:$tourMode
             $pixLog = Join-Path $runDir "pixtool.log"
             $pixArgStr = "launch `"$exePath`" --command-line=`"$pixLarpArgs`" --working-directory=`"$binDir`" programmatic-capture save-capture `"$wpix`""
-            Write-Host "[buttercream-profile] Launching under PIX GPU programmatic-capture (in-world frame $CaptureAfterFrames -> $wpix)..." -ForegroundColor Cyan
+            Write-Host "[buttercream-profile] Launching under pixtool.exe GPU programmatic-capture (in-world frame $CaptureAfterFrames -> $wpix)..." -ForegroundColor Cyan
             $pixProc = Start-Process -FilePath $inv.Tools.pixtool -ArgumentList $pixArgStr -NoNewWindow -RedirectStandardOutput $pixLog -RedirectStandardError $stderrLog -PassThru
             $pixProc.WaitForExit()
             if (Test-Path -LiteralPath $pixLog) { Get-Content -LiteralPath $pixLog }
+            if (-not (Test-NonEmptyOutputFile $wpix)) {
+                Write-DiagnosticTail -Label "pixtool-gpu" -Paths @($pixLog, $stderrLog, $stdoutLog)
+                throw "pixtool.exe programmatic-capture failed to produce non-empty $wpix (exit $($pixProc.ExitCode))."
+            }
+            Write-Host "[buttercream-profile] PIX GPU capture saved to $wpix ($([Math]::Round((Get-Item -LiteralPath $wpix).Length / 1MB, 2)) MB)" -ForegroundColor Green
         } else {
+            if (-not $inv.Tools.pixtool) {
+                throw "Microsoft PIX (pixtool.exe) is not installed. Run $workspaceRoot\tools\Install-Profiling-Tools-Admin.cmd (as Admin) or download from https://devblogs.microsoft.com/pix/download/"
+            }
+            $pixLog = Join-Path $runDir "pixtool.log"
             $proc = Start-Process -FilePath $exePath -ArgumentList ($larpArgList -join " ") -WorkingDirectory $binDir -WindowStyle Normal -RedirectStandardOutput $stdoutLog -RedirectStandardError $stderrLog -PassThru
             Write-Host "[buttercream-profile] Waiting for world entry before attaching PIX Timing Capture (${durMs} ms)..." -ForegroundColor Cyan
             if (-not (Wait-ForWorld -Proc $proc -LogPath $stderrLog -TimeoutSeconds 360)) {
+                Write-DiagnosticTail -Label "pix-timing" -Paths @($stderrLog, $stdoutLog)
                 throw "larp.exe did not enter world before PIX timing capture."
             }
             if ($tourMode) {
@@ -1544,12 +1748,27 @@ public static class LarpWinShowBg {
             Write-Host "[buttercream-profile] Attaching pixtool to PID $($proc.Id) for ${durMs} ms timing capture -> $wpix" -ForegroundColor Cyan
             $oldEap = $ErrorActionPreference
             $ErrorActionPreference = "Continue"
-            & $inv.Tools.pixtool attach "$($proc.Id)" take-new-timing-capture $wpix "--duration=$durMs" 2>&1 | Tee-Object -FilePath (Join-Path $runDir "pixtool.log")
+            & $inv.Tools.pixtool attach "$($proc.Id)" take-new-timing-capture $wpix "--duration=$durMs" 2>&1 | Tee-Object -FilePath $pixLog
+            $pixTimingExit = $LASTEXITCODE
             $ErrorActionPreference = $oldEap
             try { if (-not $proc.HasExited) { $proc.CloseMainWindow() | Out-Null; Start-Sleep -Seconds 2 } } catch {}
             try { if (-not $proc.HasExited) { $proc.Kill() } } catch {}
+            $proc = $null
+            if (-not (Test-NonEmptyOutputFile $wpix)) {
+                Write-DiagnosticTail -Label "pix-timing" -Paths @($pixLog, $stderrLog, $stdoutLog)
+                throw "PIX timing capture failed to produce non-empty $wpix (pixtool exit $pixTimingExit)."
+            }
+            $wpixMb = [Math]::Round((Get-Item -LiteralPath $wpix).Length / 1MB, 2)
+            $pixTimingSummary = @(
+                "# Microsoft PIX Timing Capture ($Mode / $Label)",
+                "",
+                "- **Method:** ``pixtool.exe attach`` + ``LARP_PIX=1`` (``WinPixTimingCapturer.dll``)",
+                "- **Capture File:** ``$wpix`` (**$wpixMb MB**)",
+                "- **Duration:** ``${durMs} ms``"
+            )
+            [System.IO.File]::WriteAllText($summaryMd, ($pixTimingSummary -join "`r`n") + "`r`n", (New-Object System.Text.UTF8Encoding($false)))
+            Write-Host "[buttercream-profile] PIX timing capture saved to $wpix ($wpixMb MB)" -ForegroundColor Green
         }
-        Write-Host "[buttercream-profile] PIX capture saved to $wpix"
     }
     elseif ($selectedTool -eq "presentmon") {
         if (-not $inv.Tools.presentmon) {

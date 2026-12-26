@@ -26,7 +26,7 @@
 .EXAMPLE
     .\scripts\build-pgo.ps1 -SkipTrain -UseMsvcLink -Stage2Lto thin -Stage2Cgu 1 -HotCallsiteThreshold 750
 #>
-[CmdletBinding()]
+[CmdletBinding(SupportsShouldProcess = $true)]
 param(
     [string]$PgoDir = '',
     [string]$TrainOutRoot = '',
@@ -44,18 +44,22 @@ param(
     [switch]$ContextSensitive,
     [switch]$SkipTrain,
     [switch]$NoPgoWarmReset,
+    [switch]$AllowBgGfxPending,
     [ValidateRange(0.0, 100.0)]
     [double]$MaxPgoMismatchPct = 5.0,
     [switch]$AllowPgoMismatch,
     [string]$GuestExe = $(if ($env:LARP_GAME_DIR) { Join-Path $env:LARP_GAME_DIR 'game_scarlett_master.exe' } else { '' }),
     [string]$BoltOutExe = '',
     [switch]$BoltHostExe,
+    [switch]$SkipGuestBolt,
     [string]$HostBoltOutExe = '',
     [string]$BoltUProfSessionDir = '',
     [string]$BoltEtlPath = '',
     [string[]]$BoltProfilePath = @(),
     [ValidateRange(1, 16)]
     [int]$BoltHotBudgetMb = 3,
+    [ValidateRange(0, 16)]
+    [int]$HostBoltHotBudgetMb = 0,
     [ValidateSet('auto', 'flat', 'etw-stackwalk', 'uprof-css')]
     [string]$BoltSource = 'auto',
     [switch]$SkipBolt,
@@ -65,8 +69,19 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+$isWhatIf = [bool]$WhatIfPreference
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
-$workspaceRoot = if ($env:BUTTERCREAM_ROOT) { $env:BUTTERCREAM_ROOT } else { Split-Path $repoRoot -Parent }
+$workspaceRoot = if ($env:BUTTERCREAM_ROOT) {
+    $env:BUTTERCREAM_ROOT
+} else {
+    $p1 = Split-Path $repoRoot -Parent
+    if ($p1 -and (Split-Path -Leaf $p1) -ieq 'worktrees') {
+        $p2 = Split-Path $p1 -Parent
+        if ($p2 -and (Split-Path -Leaf $p2) -ieq 'runs') { Split-Path $p2 -Parent } else { $p1 }
+    } else {
+        $p1
+    }
+}
 if (-not $PgoDir) { $PgoDir = Join-Path $workspaceRoot 'runs\ButterCream\pgo-data' }
 if (-not $TrainOutRoot) { $TrainOutRoot = Join-Path $workspaceRoot 'runs\ButterCream\pgo-train-runs' }
 $sep = [char]0x1f
@@ -252,6 +267,9 @@ function Assert-PgoSymbolMatch {
     Write-Host "[pgo-verify] total=$totalFuncs matched=$matchedFuncs mismatched=$mismatchedFuncs discarded=$discardedFuncs mismatch_pct=${mismatchPct}% max=${MaxPgoMismatchPct}% | hot(ok/bad): $breakdown"
 
     $failures = New-Object System.Collections.Generic.List[string]
+    if ($totalFuncs -eq 0) {
+        $failures.Add("PGO profile reported 0 total functions (empty/corrupt profdata or missing profile-use feedback).")
+    }
     if ($explicitZeroMatch) {
         $failures.Add("PGO symbol match reported 0 matched functions (mismatched=$mismatchedFuncs, discarded=$discardedFuncs).")
     }
@@ -323,35 +341,106 @@ function Assert-PgoSteadyHoldReset {
     param(
         [Parameter(Mandatory = $true)][string]$TrainOutRoot,
         [Parameter(Mandatory = $true)][string]$StageTag,
-        [bool]$WarmResetEnabled = $true
+        [bool]$WarmResetEnabled = $true,
+        [datetime]$SinceUtc = [datetime]::MinValue,
+        [int]$ExpectedRuns = 3,
+        [bool]$RequireBgGfxZero = $true,
+        [switch]$AllowRelaxed
     )
 
-    if (-not $WarmResetEnabled) {
-        Write-Host "[pgo-verify] SteadyHold __llvm_profile_reset_counters() disabled (-NoPgoWarmReset)."
-        return [pscustomobject]@{ Checked = $false; ResetHits = 0; SteadyHoldHits = 0 }
-    }
     $resetHits = 0
     $steadyHits = 0
+    $bgBarrierRuns = 0
+    $bgNonZeroRuns = New-Object System.Collections.Generic.List[string]
+    $bgTimedOutRuns = New-Object System.Collections.Generic.List[string]
+    $checkedDirs = New-Object System.Collections.Generic.List[string]
+
     if (Test-Path -LiteralPath $TrainOutRoot -PathType Container) {
         $runDirs = @(Get-ChildItem -LiteralPath $TrainOutRoot -Directory -ErrorAction SilentlyContinue |
-            Where-Object { $_.Name -like "*$StageTag*" } |
+            Where-Object {
+                ($_.Name -like "*$StageTag*") -and
+                ($SinceUtc -eq [datetime]::MinValue -or $_.LastWriteTimeUtc -ge $SinceUtc.AddSeconds(-2))
+            } |
             Sort-Object LastWriteTime -Descending |
-            Select-Object -First 6)
+            Select-Object -First ([Math]::Max($ExpectedRuns, 6)))
         foreach ($d in $runDirs) {
-            $logs = @(Get-ChildItem -LiteralPath $d.FullName -File -Include 'stderr.log','larp.log','stdout.log' -Recurse -ErrorAction SilentlyContinue)
+            $checkedDirs.Add($d.Name)
+            $logs = @(Get-ChildItem -LiteralPath $d.FullName -File -Include 'stderr.log','buttercreme.log','larp.log','stdout.log' -ErrorAction SilentlyContinue)
+            $dirSawReset = $false
+            $dirSawSteady = $false
+            $dirBgVal = $null
+            $dirBgTimedOut = $false
             foreach ($lf in $logs) {
                 $matchesReset = @(Select-String -LiteralPath $lf.FullName -Pattern 'pgo: reset LLVM profile counters' -ErrorAction SilentlyContinue)
-                $resetHits += $matchesReset.Count
+                if ($matchesReset.Count -gt 0) { $dirSawReset = $true }
                 $matchesSteady = @(Select-String -LiteralPath $lf.FullName -Pattern 'steady_hold.*pgo: reset LLVM profile counters|pgo: reset LLVM profile counters.*steady_hold|reason="steady_hold"' -ErrorAction SilentlyContinue)
-                $steadyHits += $matchesSteady.Count
+                if ($matchesSteady.Count -gt 0) { $dirSawSteady = $true }
+                $bgLines = @(Select-String -LiteralPath $lf.FullName -Pattern 'bg_gfx_pending_at_measure_start=(\d+)' -ErrorAction SilentlyContinue)
+                foreach ($bgl in $bgLines) {
+                    if ($bgl.Line -match 'bg_gfx_pending_at_measure_start=(\d+)') {
+                        $dirBgVal = [int]$Matches[1]
+                    }
+                    if ($bgl.Line -match 'timed_out=true') {
+                        $dirBgTimedOut = $true
+                    }
+                }
+            }
+            if ($dirSawReset) { $resetHits++ }
+            if ($dirSawSteady) { $steadyHits++ }
+            if ($null -ne $dirBgVal) {
+                $bgBarrierRuns++
+                if ($dirBgVal -gt 0) {
+                    $bgNonZeroRuns.Add("$($d.Name)(bg_gfx=$dirBgVal)")
+                }
+            }
+            if ($dirBgTimedOut) {
+                $bgTimedOutRuns.Add($d.Name)
             }
         }
     }
-    Write-Host "[pgo-verify] ${StageTag} SteadyHold __llvm_profile_reset_counters(): reset_hits=$resetHits steady_hold_hits=$steadyHits"
-    if ($resetHits -eq 0) {
-        Write-Warning "[pgo-verify] No 'pgo: reset LLVM profile counters' marker found in '$TrainOutRoot' for '$StageTag' (verify --cfg larp_pgo_gen + SteadyHold reached)."
+
+    Write-Host ("[pgo-verify] {0} SteadyHold+BG_GFX gate: runs={1}/{2} | reset_runs={3} (steady_hold={4}, enabled={5}) | bg_gfx_barrier_runs={6} non_zero={7} timed_out={8}" -f `
+        $StageTag, $checkedDirs.Count, $ExpectedRuns, $resetHits, $steadyHits, $WarmResetEnabled, $bgBarrierRuns, $bgNonZeroRuns.Count, $bgTimedOutRuns.Count)
+
+    $failures = New-Object System.Collections.Generic.List[string]
+    if ($WarmResetEnabled -and $resetHits -lt $ExpectedRuns) {
+        $failures.Add("${StageTag}: expected >=$ExpectedRuns training run(s) with 'pgo: reset LLVM profile counters' (got $resetHits across $($checkedDirs.Count) run(s); verify --cfg larp_pgo_gen + SteadyHold reached).")
     }
-    return [pscustomobject]@{ Checked = $true; ResetHits = $resetHits; SteadyHoldHits = $steadyHits }
+    if ($RequireBgGfxZero) {
+        if ($bgNonZeroRuns.Count -gt 0) {
+            $failures.Add("${StageTag}: BG_GFX != 0 at measure start in $($bgNonZeroRuns -join ', ') (LARP_BENCH_WAIT_BG_PSO=1 violated).")
+        }
+        if ($bgTimedOutRuns.Count -gt 0) {
+            $failures.Add("${StageTag}: BG_GFX warmup barrier timed out in $($bgTimedOutRuns -join ', ').")
+        }
+        if ($checkedDirs.Count -gt 0 -and $bgBarrierRuns -eq 0) {
+            $failures.Add("${StageTag}: no 'bg_gfx_pending_at_measure_start=0' barrier log found across $($checkedDirs.Count) training run(s).")
+        }
+    }
+
+    $passed = ($failures.Count -eq 0)
+    $result = [pscustomobject]@{
+        Checked           = $true
+        Passed            = $passed
+        CheckedRuns       = $checkedDirs.Count
+        ExpectedRuns      = $ExpectedRuns
+        ResetHits         = $resetHits
+        SteadyHoldHits    = $steadyHits
+        BgGfxBarrierRuns  = $bgBarrierRuns
+        BgGfxNonZeroRuns  = @($bgNonZeroRuns)
+        BgGfxTimedOutRuns = @($bgTimedOutRuns)
+        Failures          = @($failures)
+    }
+
+    if (-not $passed) {
+        $msg = "Assert-PgoSteadyHoldReset failed: $($failures -join ' | ')"
+        if ($AllowRelaxed) {
+            Write-Warning "$msg (continuing because relaxation switch was specified)"
+        } else {
+            throw $msg
+        }
+    }
+    return $result
 }
 
 function Invoke-PgoTrainTours {
@@ -363,10 +452,13 @@ function Invoke-PgoTrainTours {
         [Parameter(Mandatory = $true)][string]$CacheDir,
         [Parameter(Mandatory = $true)][string]$WarmMode,
         [Parameter(Mandatory = $true)][string]$TrainOutRoot,
-        [bool]$WarmResetEnabled = $true
+        [bool]$WarmResetEnabled = $true,
+        [bool]$RequireBgGfxZero = $true,
+        [switch]$AllowRelaxed
     )
 
     $resetVal = if ($WarmResetEnabled) { '1' } else { '0' }
+    $stageStartedUtc = (Get-Date).ToUniversalTime()
     Write-Host "[build-pgo] ${StageTag} Training 1/3: tour-explosion_highway maxfps (144 Hz, SteadyHold reset=$resetVal, BG_GFX wait=1)..."
     & $BenchScript -Tour $CombinedTour -Profile release -Mode maxfps -Cycle 0 -Label "$StageTag-explosion-hwy-maxfps144" -OutRoot $TrainOutRoot -ExtraEnv @{
         LARP_CACHE_DIR            = $CacheDir
@@ -398,7 +490,7 @@ function Invoke-PgoTrainTours {
     }
     if ($LASTEXITCODE -ne 0) { throw "$StageTag training tour 3 failed (exit $LASTEXITCODE)." }
 
-    $null = Assert-PgoSteadyHoldReset -TrainOutRoot $TrainOutRoot -StageTag $StageTag -WarmResetEnabled $WarmResetEnabled
+    return (Assert-PgoSteadyHoldReset -TrainOutRoot $TrainOutRoot -StageTag $StageTag -WarmResetEnabled $WarmResetEnabled -SinceUtc $stageStartedUtc -ExpectedRuns 3 -RequireBgGfxZero $RequireBgGfxZero -AllowRelaxed:$AllowRelaxed)
 }
 
 Push-Location -LiteralPath $repoRoot
@@ -429,13 +521,103 @@ try {
         throw '-ContextSensitive (-CsPgo) requires rustup lld-link.exe (remove -UseMsvcLink / -UseLld:$false).'
     }
 
-    New-Item -ItemType Directory -Path $PgoDir -Force | Out-Null
+    if (-not $isWhatIf) {
+        New-Item -ItemType Directory -Path $PgoDir -Force | Out-Null
+    }
     $merged = Join-Path $PgoDir 'merged.profdata'
     $csMerged = Join-Path $PgoDir 'cs-merged.profdata'
     $symbolOrderPath = Join-Path $PgoDir 'symbol-order.txt'
     $benchScript = Join-Path $repoRoot 'scripts\bench\buttercream-bench.ps1'
     $combinedTourHelper = Join-Path $repoRoot 'scripts\bench\new-combined-tour.ps1'
     $larpExe = Join-Path $repoRoot 'target\release\larp.exe'
+    $boltScript = Join-Path $repoRoot 'scripts\bolt\run-larp-bolt.ps1'
+    $effHostBoltBudgetMb = if ($HostBoltHotBudgetMb -gt 0) { $HostBoltHotBudgetMb } else { $BoltHotBudgetMb }
+
+    # Resolve BOLT profile inputs once up front so both -WhatIf and Stage 3 share identical discovery.
+    $resolvedBoltProfiles = @($BoltProfilePath | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+    $effUProfDir = $BoltUProfSessionDir
+    $effEtlPath = $BoltEtlPath
+    if ($resolvedBoltProfiles.Count -eq 0 -and -not $effUProfDir -and -not $effEtlPath) {
+        if (Test-Path -LiteralPath $PgoDir -PathType Container) {
+            $candUProf = Get-ChildItem -LiteralPath $PgoDir -Directory -Filter 'AMDuProf-*' -ErrorAction SilentlyContinue |
+                Sort-Object LastWriteTime -Descending | Select-Object -First 1
+            if (-not $candUProf) {
+                $uprofNested = Join-Path $PgoDir 'uprof'
+                if (Test-Path -LiteralPath $uprofNested -PathType Container) {
+                    $candUProf = Get-ChildItem -LiteralPath $uprofNested -Directory -Filter 'AMDuProf-*' -ErrorAction SilentlyContinue |
+                        Sort-Object LastWriteTime -Descending | Select-Object -First 1
+                }
+            }
+            if ($candUProf) {
+                $effUProfDir = $candUProf.FullName
+            }
+            $candEtl = Get-ChildItem -LiteralPath $PgoDir -File -Filter '*.etl' -ErrorAction SilentlyContinue |
+                Sort-Object LastWriteTime -Descending | Select-Object -First 1
+            if ($candEtl) {
+                $effEtlPath = $candEtl.FullName
+            }
+            if (-not $effUProfDir -and -not $effEtlPath) {
+                $candCsv = Get-ChildItem -LiteralPath $PgoDir -File -Filter 'report*.csv' -ErrorAction SilentlyContinue |
+                    Sort-Object LastWriteTime -Descending | Select-Object -First 1
+                if ($candCsv) {
+                    $resolvedBoltProfiles = @($candCsv.FullName)
+                }
+            }
+        }
+    }
+    $haveBoltProfile = ($resolvedBoltProfiles.Count -gt 0) -or [bool]$effUProfDir -or [bool]$effEtlPath
+
+    if ($isWhatIf) {
+        $stage2ProfPreview = if ($ContextSensitive) { $csMerged } else { $merged }
+        $linkerLabel = if ($effectiveUseLld) { "lld-link ($lldLink)" } else { 'MSVC link.exe' }
+        Write-Host '[build-pgo] [WhatIf] ButterCream 8.0 PGO + 2 MiB BOLT Dry-Run Plan:'
+        Write-Host "  PgoDir          : $PgoDir"
+        Write-Host "  TrainOutRoot    : $TrainOutRoot"
+        Write-Host "  CacheDir        : $CacheDir (LARP_WARM=$WarmMode)"
+        Write-Host "  llvm-profdata   : $profdata"
+        Write-Host "  Stage 2 Config  : lto=$Stage2Lto cgu=$Stage2Cgu hot-callsite=$HotCallsiteThreshold linker=$linkerLabel cs_pgo=$ContextSensitive"
+        Write-Host "  Gates           : Assert-PgoSteadyHoldReset(warm_reset=$(-not [bool]$NoPgoWarmReset), bg_gfx_zero=$(-not [bool]$AllowBgGfxPending)) + Assert-PgoSymbolMatch(max=${MaxPgoMismatchPct}%)"
+        Write-Host "  OS Security     : Read-only (NEVER mutates SeLockMemoryPrivilege or kernel settings)"
+        if (-not $SkipTrain) {
+            Write-Host "  Stage 1         : cargo build --release -p larp -F larp-hle/pgo-generate (--cfg larp_pgo_gen, lto=thin, cgu=16)"
+            Write-Host "  Stage 1 Prewarm : larp.exe precompile --used-only --if-needed --progress (discarded profraw)"
+            Write-Host "  Stage 1 Train   : 3x tour-explosion_highway (maxfps144, 1440p, infgpu) with LARP_BENCH_WAIT_BG_PSO=1 + LARP_PGO_RESET_AFTER_WARM=$(if ($NoPgoWarmReset) { '0' } else { '1' })"
+            Write-Host "  Stage 1 Merge   : llvm-profdata merge -> $merged"
+            if ($ContextSensitive) {
+                Write-Host "  Stage 1b CS-PGO : lld-link /lto-cs-profile-generate -> 3x tour-explosion_highway -> $csMerged"
+            }
+        } else {
+            Write-Host "  Stage 1         : SKIPPED (-SkipTrain, reusing $stage2ProfPreview)"
+        }
+        Write-Host "  Stage 2         : cargo build --release -p larp (-C profile-use=$stage2ProfPreview) -> $larpExe + Assert-PgoSymbolMatch"
+        if ($SkipBolt) {
+            Write-Host "  Stage 3 BOLT    : SKIPPED (-SkipBolt)"
+        } elseif ($haveBoltProfile) {
+            if (-not $SkipGuestBolt) {
+                $effBoltOutPreview = if ($BoltOutExe) { $BoltOutExe } else { Join-Path $PgoDir 'game_scarlett_master.bolt.exe' }
+                Write-Host "  Stage 3a Guest  : run-larp-bolt.ps1 -TargetMode guest -Source $BoltSource -HotBudgetMb $BoltHotBudgetMb -> $effBoltOutPreview (cache copy -> $CacheDir\images)"
+            } else {
+                Write-Host "  Stage 3a Guest  : SKIPPED (-SkipGuestBolt)"
+            }
+            if ($BoltHostExe -or $HostBoltOutExe) {
+                $effHostOutPreview = if ($HostBoltOutExe) { $HostBoltOutExe } else { Join-Path $repoRoot 'target\release\larp.bolt.exe' }
+                Write-Host "  Stage 3b Host   : run-larp-bolt.ps1 -TargetMode host -TargetModule larp.exe -Source $BoltSource -HotBudgetMb $effHostBoltBudgetMb -> $effHostOutPreview"
+            } else {
+                Write-Host "  Stage 3b Host   : skipped (pass -BoltHostExe to emit larp.bolt.exe)"
+            }
+        } elseif ($RequireBolt) {
+            throw "BOLT .texthot emission required (-RequireBolt), but no -BoltUProfSessionDir, -BoltEtlPath, -BoltProfilePath, or auto-discovered profile under '$PgoDir' was found."
+        } else {
+            Write-Host "  Stage 3 BOLT    : skipped (no uProf/ETW/CSV profile supplied or found under '$PgoDir')"
+        }
+        Write-Host '[build-pgo] [WhatIf] Dry-run OK (0 processes launched, 0 files written).'
+        return
+    }
+
+    $stage1Verify = $null
+    $stage1bVerify = $null
+    $requireBgGfxZero = -not [bool]$AllowBgGfxPending
+    $allowTrainRelaxed = [bool]$AllowPgoMismatch -or [bool]$AllowBgGfxPending
 
     if (-not $SkipTrain) {
         $busy = Get-Process -Name larp,nsys,wpr,tracy-capture,cargo,rustc,link,lld-link -ErrorAction SilentlyContinue
@@ -483,7 +665,7 @@ try {
         if ($precompileExit -ne 0) { throw "PGO precompile --if-needed failed (exit $precompileExit)." }
 
         $warmResetEnabled = -not [bool]$NoPgoWarmReset
-        Invoke-PgoTrainTours -StageTag 'pgo-train' -BenchScript $benchScript -CombinedTour $combinedTour -ProfPat $profPat -CacheDir $CacheDir -WarmMode $WarmMode -TrainOutRoot $TrainOutRoot -WarmResetEnabled $warmResetEnabled
+        $stage1Verify = Invoke-PgoTrainTours -StageTag 'pgo-train' -BenchScript $benchScript -CombinedTour $combinedTour -ProfPat $profPat -CacheDir $CacheDir -WarmMode $WarmMode -TrainOutRoot $TrainOutRoot -WarmResetEnabled $warmResetEnabled -RequireBgGfxZero $requireBgGfxZero -AllowRelaxed:$allowTrainRelaxed
 
         $raws = @(Get-ChildItem -LiteralPath $PgoDir -Filter 'larp-train-*.profraw' | Where-Object { $_.Length -gt 1000000 })
         if ($raws.Count -eq 0) {
@@ -524,7 +706,7 @@ try {
             Remove-Item -Path (Join-Path $PgoDir '*.profraw') -ErrorAction SilentlyContinue
 
             $csProfPat = Join-Path $PgoDir 'larp-cs-train-%p-%m.profraw'
-            Invoke-PgoTrainTours -StageTag 'pgo-cs-train' -BenchScript $benchScript -CombinedTour $combinedTour -ProfPat $csProfPat -CacheDir $CacheDir -WarmMode $WarmMode -TrainOutRoot $TrainOutRoot -WarmResetEnabled $warmResetEnabled
+            $stage1bVerify = Invoke-PgoTrainTours -StageTag 'pgo-cs-train' -BenchScript $benchScript -CombinedTour $combinedTour -ProfPat $csProfPat -CacheDir $CacheDir -WarmMode $WarmMode -TrainOutRoot $TrainOutRoot -WarmResetEnabled $warmResetEnabled -RequireBgGfxZero $requireBgGfxZero -AllowRelaxed:$allowTrainRelaxed
 
             $csRaws = @(Get-ChildItem -LiteralPath $PgoDir -Filter 'larp-cs-train-*.profraw' | Where-Object { $_.Length -gt 1000000 })
             if ($csRaws.Count -eq 0) {
@@ -597,90 +779,100 @@ try {
     }
     if ($stage2Exit -ne 0) { throw "Stage 2 PGO release build failed (exit $stage2Exit)." }
     Ensure-ReleaseAgilitySdk -RepoRoot $repoRoot
-    $null = Assert-PgoSymbolMatch -LogLines @($stage2BuildLines) -ProfDataPath $stage2ProfData -ProfDataTool $profdata -MaxPgoMismatchPct $MaxPgoMismatchPct -AllowPgoMismatch:$AllowPgoMismatch
+    $pgoSymbolVerify = Assert-PgoSymbolMatch -LogLines @($stage2BuildLines) -ProfDataPath $stage2ProfData -ProfDataTool $profdata -MaxPgoMismatchPct $MaxPgoMismatchPct -AllowPgoMismatch:$AllowPgoMismatch
     [Environment]::SetEnvironmentVariable('CARGO_PROFILE_RELEASE_LTO', $null, 'Process')
     [Environment]::SetEnvironmentVariable('CARGO_PROFILE_RELEASE_CODEGEN_UNITS', $null, 'Process')
 
+    $guestBoltMeta = ''
+    $hostBoltMeta = ''
     if ($SkipBolt) {
-        Write-Host '[build-pgo] Skipping guest .texthot BOLT emission (-SkipBolt).'
+        Write-Host '[build-pgo] Skipping .texthot BOLT emission (-SkipBolt).'
     } else {
-        $boltScript = Join-Path $repoRoot 'scripts\bolt\run-larp-bolt.ps1'
-        $resolvedBoltProfiles = @($BoltProfilePath | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
-        $effUProfDir = $BoltUProfSessionDir
-        $effEtlPath = $BoltEtlPath
-
-        if ($resolvedBoltProfiles.Count -eq 0 -and -not $effUProfDir -and -not $effEtlPath) {
-            if (Test-Path -LiteralPath $PgoDir -PathType Container) {
-                $candUProf = Get-ChildItem -LiteralPath $PgoDir -Directory -Filter 'AMDuProf-*' -ErrorAction SilentlyContinue |
-                    Sort-Object LastWriteTime -Descending | Select-Object -First 1
-                if ($candUProf) {
-                    $effUProfDir = $candUProf.FullName
-                } else {
-                    $candEtl = Get-ChildItem -LiteralPath $PgoDir -File -Filter '*.etl' -ErrorAction SilentlyContinue |
-                        Sort-Object LastWriteTime -Descending | Select-Object -First 1
-                    if ($candEtl) {
-                        $effEtlPath = $candEtl.FullName
-                    } else {
-                        $candCsv = Get-ChildItem -LiteralPath $PgoDir -File -Filter 'report*.csv' -ErrorAction SilentlyContinue |
-                            Sort-Object LastWriteTime -Descending | Select-Object -First 1
-                        if ($candCsv) {
-                            $resolvedBoltProfiles = @($candCsv.FullName)
-                        }
-                    }
-                }
-            }
-        }
-
-        $haveBoltProfile = ($resolvedBoltProfiles.Count -gt 0) -or [bool]$effUProfDir -or [bool]$effEtlPath
         if ($haveBoltProfile) {
-            if (-not $GuestExe -or -not (Test-Path -LiteralPath $GuestExe -PathType Leaf)) {
-                throw "Guest executable not found for BOLT .texthot emission: '$GuestExe' (set -GuestExe or LARP_GAME_DIR, or pass -SkipBolt)."
-            }
             if (-not (Test-Path -LiteralPath $boltScript -PathType Leaf)) {
                 throw "BOLT helper script not found: '$boltScript'."
             }
-            $effBoltOut = if ($BoltOutExe) { $BoltOutExe } else { Join-Path $PgoDir 'game_scarlett_master.bolt.exe' }
-            $boltArgs = @{
-                TargetMode     = 'guest'
-                InputExe       = $GuestExe
-                OutputExe      = $effBoltOut
-                Source         = $BoltSource
-                HotBudgetMb    = $BoltHotBudgetMb
-                BuildProfile   = 'release'
-                CopyToCacheDir = $CacheDir
+            if (-not $SkipGuestBolt) {
+                if (-not $GuestExe -or -not (Test-Path -LiteralPath $GuestExe -PathType Leaf)) {
+                    throw "Guest executable not found for BOLT .texthot emission: '$GuestExe' (set -GuestExe or LARP_GAME_DIR, pass -SkipGuestBolt for host-only BOLT, or pass -SkipBolt)."
+                }
+                $effBoltOut = if ($BoltOutExe) { $BoltOutExe } else { Join-Path $PgoDir 'game_scarlett_master.bolt.exe' }
+                $guestBoltMeta = Join-Path $PgoDir 'bolt-guest-meta.json'
+                $boltArgs = @{
+                    TargetMode       = 'guest'
+                    InputExe         = $GuestExe
+                    OutputExe        = $effBoltOut
+                    Source           = $BoltSource
+                    HotBudgetMb      = $BoltHotBudgetMb
+                    BuildProfile     = 'release'
+                    WorkDir          = (Join-Path $PgoDir 'bolt-work\guest')
+                    CopyToCacheDir   = $CacheDir
+                    MetadataJsonPath = $guestBoltMeta
+                }
+                if ($RequireBolt) { $boltArgs['RequireMoved'] = $true }
+                if ($effUProfDir) { $boltArgs['UProfSessionDir'] = $effUProfDir }
+                if ($effEtlPath) { $boltArgs['EtlPath'] = $effEtlPath }
+                if ($resolvedBoltProfiles.Count -gt 0) { $boltArgs['ProfilePath'] = $resolvedBoltProfiles }
+                Write-Host "[build-pgo] Stage 3a (NS3-4.1): emitting guest 2 MiB .texthot PE via larp-bolt (source=$BoltSource, budget=${BoltHotBudgetMb}MiB) -> $effBoltOut..."
+                & $boltScript @boltArgs
+                if ($LASTEXITCODE -ne 0) { throw "Guest .texthot BOLT emission failed (exit $LASTEXITCODE)." }
+            } else {
+                Write-Host '[build-pgo] Stage 3a guest .texthot BOLT skipped (-SkipGuestBolt).'
             }
-            if ($effUProfDir) { $boltArgs['UProfSessionDir'] = $effUProfDir }
-            if ($effEtlPath) { $boltArgs['EtlPath'] = $effEtlPath }
-            if ($resolvedBoltProfiles.Count -gt 0) { $boltArgs['ProfilePath'] = $resolvedBoltProfiles }
-            Write-Host "[build-pgo] Stage 3a (NS3-4.1): emitting guest .texthot PE via larp-bolt (source=$BoltSource, budget=${BoltHotBudgetMb}MiB) -> $effBoltOut..."
-            & $boltScript @boltArgs
-            if ($LASTEXITCODE -ne 0) { throw "Guest .texthot BOLT emission failed (exit $LASTEXITCODE)." }
 
             if ($BoltHostExe -or $HostBoltOutExe) {
                 $effHostBoltOut = if ($HostBoltOutExe) { $HostBoltOutExe } else { Join-Path $repoRoot 'target\release\larp.bolt.exe' }
+                $hostBoltMeta = Join-Path $PgoDir 'bolt-host-meta.json'
                 $hostBoltArgs = @{
-                    TargetMode   = 'host'
-                    TargetModule = 'larp.exe'
-                    InputExe     = $larpExe
-                    OutputExe    = $effHostBoltOut
-                    Source       = $BoltSource
-                    HotBudgetMb  = $BoltHotBudgetMb
-                    BuildProfile = 'release'
-                    SkipScanSrc  = $true
+                    TargetMode       = 'host'
+                    TargetModule     = 'larp.exe'
+                    InputExe         = $larpExe
+                    OutputExe        = $effHostBoltOut
+                    Source           = $BoltSource
+                    HotBudgetMb      = $effHostBoltBudgetMb
+                    BuildProfile     = 'release'
+                    WorkDir          = (Join-Path $PgoDir 'bolt-work\host')
+                    SkipScanSrc      = $true
+                    MetadataJsonPath = $hostBoltMeta
                 }
+                if ($RequireBolt) { $hostBoltArgs['RequireMoved'] = $true }
                 if ($effUProfDir) { $hostBoltArgs['UProfSessionDir'] = $effUProfDir }
                 if ($effEtlPath) { $hostBoltArgs['EtlPath'] = $effEtlPath }
                 if ($resolvedBoltProfiles.Count -gt 0) { $hostBoltArgs['ProfilePath'] = $resolvedBoltProfiles }
-                Write-Host "[build-pgo] Stage 3b (NS3-4.1): emitting host larp.exe .texthot PE via larp-bolt (source=$BoltSource, budget=${BoltHotBudgetMb}MiB) -> $effHostBoltOut..."
+                Write-Host "[build-pgo] Stage 3b (NS3-4.1): emitting host larp.exe 2 MiB .texthot PE via larp-bolt (source=$BoltSource, budget=${effHostBoltBudgetMb}MiB) -> $effHostBoltOut..."
                 & $boltScript @hostBoltArgs
                 if ($LASTEXITCODE -ne 0) { throw "Host larp.exe .texthot BOLT emission failed (exit $LASTEXITCODE)." }
             }
         } elseif ($RequireBolt) {
             throw "BOLT .texthot emission required (-RequireBolt), but no -BoltUProfSessionDir, -BoltEtlPath, -BoltProfilePath, or auto-discovered profile under '$PgoDir' was found."
         } else {
-            Write-Host "[build-pgo] Guest .texthot BOLT skipped (no -BoltUProfSessionDir/-BoltEtlPath/-BoltProfilePath supplied or found under '$PgoDir')."
+            Write-Host "[build-pgo] Guest/Host .texthot BOLT skipped (no -BoltUProfSessionDir/-BoltEtlPath/-BoltProfilePath supplied or found under '$PgoDir')."
         }
     }
+
+    $pgoVerifyPath = Join-Path $PgoDir 'pgo-verify.json'
+    $releaseSha = if (Test-Path -LiteralPath $larpExe -PathType Leaf) {
+        (Get-FileHash -LiteralPath $larpExe -Algorithm SHA256).Hash.ToLowerInvariant()
+    } else {
+        ''
+    }
+    $verifySummary = [ordered]@{
+        generated_utc    = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+        release_exe      = $larpExe
+        release_sha256   = $releaseSha
+        stage2_lto       = $Stage2Lto
+        stage2_cgu       = $Stage2Cgu
+        hot_callsite     = $HotCallsiteThreshold
+        linker           = if ($effectiveUseLld) { 'lld-link' } else { 'msvc-link' }
+        context_sensitive = [bool]$ContextSensitive
+        stage1_train     = $stage1Verify
+        stage1b_cs_train = $stage1bVerify
+        symbol_match     = $pgoSymbolVerify
+        bolt_guest_meta  = $guestBoltMeta
+        bolt_host_meta   = $hostBoltMeta
+    }
+    $verifySummary | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $pgoVerifyPath -Encoding UTF8
+    Write-Host "[build-pgo] Verification summary written -> $pgoVerifyPath"
 
     if ($AlsoBuildDiag -or $AlsoBuildDiagAndTracy) {
         $env:CARGO_ENCODED_RUSTFLAGS = ((@('-C', 'target-cpu=x86-64-v3', '-C', 'target-feature=+crt-static') + $remapFlags) -join $sep)

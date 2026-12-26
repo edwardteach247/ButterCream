@@ -3,22 +3,22 @@
     Automated End-of-Handoff / Port Closeout Gate for ButterCream.
     Runs once after all phases in a larger handoff .md / port are completed via Tier 1:
       1. Full workspace unit tests + clippy lints
-      2. Tier 2 (Fat-LTO release) OR Tier 3 (2-stage LLVM PGO + ThinLTO-750 release; NO diag build for releases)
-      3. Live Tour-Explosion benchmark + visual PNG capture + live ngfx (1440p) & Tracy (infgpu) profiler captures + Baseline -> After delta table
+      2. Tier 2 (Fat-LTO release) OR Tier 3 (2-stage LLVM PGO ThinLTO cgu=16 hot-callsite=0 + optional 2 MiB BOLT release; NO diag/PDBs in public releases)
+      3. Live Tour-Explosion (+ 3x HighwayGlide for Tier 3) benchmarks (BG_GFX == 0) + fresh Tier 2 (ngfx + Tracy) or Tier 3 (11/11 single-binary suite incl. PIX timing + Release xray .wpix, 100% IndFlip, VG_PENDING == 0) + Baseline -> After delta table
       4. Clean git commit (if needed) + annotated semver git tag
       5. Slim release packaging via $env:BUTTERCREAM_ROOT\Package-ButterCream-Release.bat
-         (Buttercream-Win11.zip + ButterCreme-Launcher.zip + manifest.json + HANDOFF-DELTAS.md + RELEASE-NOTES.md)
-      6. Push branch + tag to origin and publish GitHub Release via GitHub CLI (gh)
+         (Buttercream-Win11.zip + ButterCreme-Launcher.zip + manifest.json + HANDOFF-DELTAS.md + RELEASE-NOTES.md; 0 diag/PDB zip leaks)
+      6. Push branch + tag to origin + mirror and publish GitHub + Forgejo Releases
 
 .EXAMPLE
-    # Standard full Tier 3 closeout (PGO + ThinLTO-750 + dual-regime Tour-Explosion + commit + tag + package + push + GitHub Release):
-    .\scripts\finish-handoff.ps1 -HandoffName "GIMZZY_V404_WINS_HANDOFF" -Themes "Higher 1% lows in dense city chaos; Lower CPU prep overhead" -Highlights "Fixed explosion audio stutter" -Credits "repoA/authorA; repoB/authorB"
+    # Standard full Tier 3 closeout (PGO + 2 MiB BOLT + tri-regime explosion_highway + 11/11 single-binary suite + slim release):
+    .\scripts\finish-handoff.ps1 -Tag 8.0.0 -HandoffName "NORTHSTAR_V3_8_0" -BoltHostExe -BoltUProfSessionDir "<uprof_dir>" -BoltEtlPath "<trace.etl>" -RequireBolt -Themes "NorthStar V3 single-path engine; 2 MiB BOLT + PGO" -Highlights "Native Release PIX .wpix; 11/11 fresh ship gate" -Credits "repoA/authorA"
 
-    # Faster Tier 2 closeout (Fat-LTO without PGO + Tour-Explosion/smoke + commit + patch tag + package + push + GitHub Release):
+    # Faster Tier 2 closeout (Fat-LTO without PGO + Tour-Explosion/smoke + live ngfx/Tracy + commit + patch tag + package + push):
     .\scripts\finish-handoff.ps1 -Tier 2 -Bump patch -HandoffName "Shader-Opt-Pass" -Themes "Faster frame submission in Vice City"
 
-    # Dry-run preview (shows exact tag, commands, gh path, and RELEASE-NOTES.md preview without modifying anything):
-    .\scripts\finish-handoff.ps1 -HandoffName "Preview" -Themes "Smoother 1% lows in city chaos" -Credits "example/repo" -DryRun
+    # Dry-run preview (shows exact tag, commands, 11/11 gate plan, gh path, and RELEASE-NOTES.md preview without modifying anything):
+    .\scripts\finish-handoff.ps1 -Tag 8.0.0 -HandoffName "Preview" -BoltHostExe -Themes "Smoother 1% lows in city chaos" -Credits "example/repo" -DryRun
 #>
 [CmdletBinding()]
 param(
@@ -50,12 +50,29 @@ param(
     [int]$Cycle = 0,
     [string]$BaselineMaxFpsDir = "",
     [string]$Baseline1440pDir = "",
-    [string]$BenchOutRoot = $(if ($env:BUTTERCREAM_ROOT) { Join-Path $env:BUTTERCREAM_ROOT "runs\buttercreme-bench" } else { Join-Path (Split-Path (Split-Path $PSScriptRoot -Parent) -Parent) "runs\buttercreme-bench" }),
+    [string]$BaselineInfGpuDir = "",
+    [string]$BenchOutRoot = "",
+    [switch]$BoltHostExe,
+    [string]$BoltUProfSessionDir = "",
+    [string]$BoltEtlPath = "",
+    [string[]]$BoltProfilePath = @(),
+    [ValidateRange(1, 16)]
+    [int]$BoltHotBudgetMb = 3,
+    [ValidateRange(0, 16)]
+    [int]$HostBoltHotBudgetMb = 0,
+    [ValidateSet("auto", "flat", "etw-stackwalk", "uprof-css")]
+    [string]$BoltSource = "auto",
+    [switch]$RequireBolt,
+    [switch]$SkipBolt,
+    [int]$PixXrayFrame = 0,
     [switch]$SkipTests,
     [switch]$SkipClippy,
     [switch]$SkipBuild,
     [switch]$SkipBench,
     [switch]$SkipProfilers,
+    [switch]$SkipVisualGuard,
+    [switch]$AllowComposedFlip,
+    [switch]$AllowPartialSuite,
     [switch]$SkipCommit,
     [switch]$SkipTag,
     [switch]$SkipPackage,
@@ -69,13 +86,28 @@ param(
 $ErrorActionPreference = "Stop"
 $swTotal = [System.Diagnostics.Stopwatch]::StartNew()
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
-$workspaceRoot = Split-Path -Parent $repoRoot
+$workspaceRoot = if ($env:BUTTERCREAM_ROOT) {
+    $env:BUTTERCREAM_ROOT
+} else {
+    $p1 = Split-Path -Parent $repoRoot
+    if ($p1 -and (Split-Path -Leaf $p1) -ieq "worktrees") {
+        $p2 = Split-Path -Parent $p1
+        if ($p2 -and (Split-Path -Leaf $p2) -ieq "runs") { Split-Path -Parent $p2 } else { $p1 }
+    } else {
+        $p1
+    }
+}
 $packagerBat = Join-Path $workspaceRoot "Package-ButterCream-Release.bat"
 $mirrorPublishPs1 = Join-Path $workspaceRoot "ButterCream-Launcher\Publish-ForgejoRelease.ps1"
+$visualGuardScript = Join-Path $workspaceRoot "visual-guard\run-visual-guard.ps1"
+$visualGuardLedger = Join-Path $workspaceRoot "runs\visual-guard\ledger.md"
 $pgoScript = Join-Path $repoRoot "scripts\build-pgo.ps1"
 $benchScript = Join-Path $repoRoot "scripts\bench\buttercream-bench.ps1"
 $profileScript = Join-Path $repoRoot "scripts\profile\buttercream-profile.ps1"
 $combinedTourHelper = Join-Path $repoRoot "scripts\bench\new-combined-tour.ps1"
+if ([string]::IsNullOrWhiteSpace($BenchOutRoot)) {
+    $BenchOutRoot = Join-Path $workspaceRoot "runs\buttercreme-bench"
+}
 $deltaLedgerPath = Join-Path $BenchOutRoot "handoff_deltas.md"
 
 function Get-PrimaryGpuVendor {
@@ -89,6 +121,215 @@ function Get-PrimaryGpuVendor {
         }
     } catch {}
     return $vendor
+}
+
+function Get-PrimaryCpuVendor {
+    try {
+        $cpu = Get-CimInstance Win32_Processor -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($cpu) {
+            $id = "$($cpu.Manufacturer) $($cpu.Name)"
+            if ($id -match "AMD|Ryzen|EPYC|Threadripper") { return "AMD" }
+            if ($id -match "Intel|Core|Xeon") { return "Intel" }
+        }
+    } catch {}
+    return "Unknown"
+}
+
+function Assert-NoStaleProfilerPlaceholders {
+    param(
+        [Parameter(Mandatory = $true)][AllowEmptyString()][string]$Content,
+        [Parameter(Mandatory = $true)][string]$SourceLabel
+    )
+    if ([string]::IsNullOrWhiteSpace($Content)) { return }
+    $badPatterns = @(
+        @{ Name = "stale retained-version placeholder"; Regex = '(?i)retained\s+from\s+\d+\.\d+(?:\.\d+)?' },
+        @{ Name = "stale carried-forward placeholder";  Regex = '(?i)carried\s+forward\s+from\s+\d+\.\d+(?:\.\d+)?' },
+        @{ Name = "stale version placeholder";          Regex = '(?i)placeholder\s+from\s+\d+\.\d+(?:\.\d+)?' }
+    )
+    $hits = New-Object System.Collections.Generic.List[string]
+    foreach ($p in $badPatterns) {
+        $m = [regex]::Match($Content, $p.Regex)
+        if ($m.Success) {
+            $hits.Add("$($p.Name) ('$($m.Value)')")
+        }
+    }
+    if ($hits.Count -gt 0) {
+        throw "Ship-gate hygiene FAILED on ${SourceLabel}: $($hits -join '; '). Fresh single-binary captures only!"
+    }
+}
+
+function Assert-BgGfxZero {
+    param(
+        [Parameter(Mandatory = $true)][string]$RunDir,
+        [Parameter(Mandatory = $true)][string]$RunLabel,
+        [switch]$RequireLogPresent
+    )
+    $logFound = $false
+    $bgVal = $null
+    $timedOut = $false
+    $logs = @(
+        (Join-Path $RunDir "stderr.log"),
+        (Join-Path $RunDir "buttercreme.log")
+    ) | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf }
+    foreach ($lf in $logs) {
+        $matches = @(Select-String -LiteralPath $lf -Pattern 'bg_gfx_pending_at_measure_start=(\d+)' -ErrorAction SilentlyContinue)
+        foreach ($m in $matches) {
+            $logFound = $true
+            if ($m.Line -match 'bg_gfx_pending_at_measure_start=(\d+)') {
+                $bgVal = [int]$Matches[1]
+            }
+            if ($m.Line -match 'timed_out=true') {
+                $timedOut = $true
+            }
+        }
+        if ($logFound) { break }
+    }
+    if ($RequireLogPresent -and -not $logFound) {
+        throw "BG_GFX gate FAILED for '$RunLabel' ($RunDir): missing 'bg_gfx_pending_at_measure_start=0' barrier log."
+    }
+    if ($logFound -and ($bgVal -gt 0 -or $timedOut)) {
+        throw "BG_GFX gate FAILED for '$RunLabel' ($RunDir): bg_gfx_pending_at_measure_start=$bgVal timed_out=$timedOut (expected 0 with LARP_BENCH_WAIT_BG_PSO=1)."
+    }
+    return [PSCustomObject]@{
+        Passed   = $true
+        LogFound = $logFound
+        Value    = if ($null -ne $bgVal) { $bgVal } else { 0 }
+        TimedOut = $timedOut
+    }
+}
+
+function Assert-PresentMonIndFlip {
+    param(
+        [Parameter(Mandatory = $true)][string]$CsvPath,
+        [switch]$AllowComposed
+    )
+    if (-not (Test-Path -LiteralPath $CsvPath -PathType Leaf)) {
+        throw "PresentMon IndFlip gate FAILED: missing CSV '$CsvPath'."
+    }
+    $rows = @(Import-Csv -LiteralPath $CsvPath -ErrorAction Stop)
+    if ($rows.Count -eq 0) {
+        throw "PresentMon IndFlip gate FAILED: 0 data rows in '$CsvPath'."
+    }
+    $modeCounts = @{}
+    $total = 0
+    $indFlip = 0
+    $composed = 0
+    foreach ($row in $rows) {
+        $pm = [string]$row.PresentMode
+        if ([string]::IsNullOrWhiteSpace($pm)) { continue }
+        $pm = $pm.Trim()
+        $total++
+        if (-not $modeCounts.ContainsKey($pm)) { $modeCounts[$pm] = 0 }
+        $modeCounts[$pm]++
+        if ($pm -eq "Hardware: Independent Flip") {
+            $indFlip++
+        }
+        if ($pm -match "(?i)composed") {
+            $composed++
+        }
+    }
+    if ($total -eq 0) {
+        throw "PresentMon IndFlip gate FAILED: PresentMode column empty in '$CsvPath'."
+    }
+    $indFlipPct = [Math]::Round((100.0 * $indFlip) / $total, 2)
+    $summary = (($modeCounts.Keys | Sort-Object | ForEach-Object { "$_=$($modeCounts[$_])" }) -join ", ")
+    if (-not $AllowComposed -and ($composed -gt 0 -or $indFlipPct -lt 100.0)) {
+        throw "PresentMon IndFlip gate FAILED ($CsvPath): IndFlip=${indFlipPct}% ($indFlip/$total), Composed=$composed [$summary]. Re-run with unoccluded foreground focus (or pass -AllowComposedFlip on legacy Maxwell only)."
+    }
+    return [PSCustomObject]@{
+        Passed       = $true
+        TotalRows    = $total
+        IndFlipRows  = $indFlip
+        ComposedRows = $composed
+        IndFlipPct   = $indFlipPct
+        ModesSummary = $summary
+    }
+}
+
+function Assert-VisualGuardLedgerClean {
+    param([Parameter(Mandatory = $true)][string]$LedgerPath)
+    if (-not (Test-Path -LiteralPath $LedgerPath -PathType Leaf)) {
+        return [PSCustomObject]@{
+            Passed       = $true
+            LedgerExists = $false
+            PendingCount = 0
+            PendingIds   = @()
+        }
+    }
+    $lines = [System.IO.File]::ReadAllLines($LedgerPath)
+    $headerPending = 0
+    $pendingIds = New-Object System.Collections.Generic.List[string]
+    foreach ($ln in $lines) {
+        if ($ln -match 'Pending triage:\*\*\s*(\d+)') {
+            $headerPending = [int]$Matches[1]
+        }
+        if ($ln -match '^\|\s*`([^`]+)`\s*\|.*\|\s*`pending`\s*\|') {
+            $pendingIds.Add($Matches[1])
+        }
+    }
+    $effectivePending = [Math]::Max($headerPending, $pendingIds.Count)
+    if ($effectivePending -gt 0) {
+        $idHint = if ($pendingIds.Count -gt 0) { " ($($pendingIds -join ', '))" } else { "" }
+        throw "Visual-Guard gate FAILED: VG_PENDING=$effectivePending in '$LedgerPath'$idHint. Inspect crops and tag every pending run via visual-guard\run-visual-guard.ps1 -Action verdict before shipping."
+    }
+    return [PSCustomObject]@{
+        Passed       = $true
+        LedgerExists = $true
+        PendingCount = 0
+        PendingIds   = @()
+    }
+}
+
+function Assert-ReleasePackageHygiene {
+    param(
+        [Parameter(Mandatory = $true)][string]$ReleaseDir,
+        [Parameter(Mandatory = $true)][AllowEmptyCollection()][string[]]$AssetPaths,
+        [switch]$ForPublish
+    )
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $violations = New-Object System.Collections.Generic.List[string]
+    $checkedZips = 0
+    $checkedEntries = 0
+
+    foreach ($fp in $AssetPaths) {
+        $leaf = Split-Path -Leaf $fp
+        if ($ForPublish -and ($leaf -match '(?i)diag|symbols|\.pdb$')) {
+            $violations.Add("Forbidden public release asset: '$leaf' (NO diag or PDB zips in public releases)")
+        }
+        if ($leaf -like "*.zip" -and (Test-Path -LiteralPath $fp -PathType Leaf)) {
+            $checkedZips++
+            $isSlimPublicZip = ($leaf -ieq "Buttercream-Win11.zip") -or ($leaf -ieq "ButterCreme-Launcher.zip")
+            $zip = [System.IO.Compression.ZipFile]::OpenRead($fp)
+            try {
+                foreach ($entry in $zip.Entries) {
+                    $checkedEntries++
+                    $en = $entry.FullName
+                    if ($en -match '(?i)\.pdb$') {
+                        $violations.Add("PDB leaked inside ${leaf}: '$en'")
+                    }
+                    if ($isSlimPublicZip -and ($en -match '(?i)(?:^|[\\/])(?:larp-diag|ButterCream-diag)\.exe$|(?:^|[\\/])diag-version\.txt$')) {
+                        $violations.Add("Diag artifact leaked inside ${leaf}: '$en'")
+                    }
+                }
+            } finally {
+                $zip.Dispose()
+            }
+        }
+    }
+
+    if ($violations.Count -gt 0) {
+        throw ("Release package hygiene audit FAILED for '$ReleaseDir':`n  - " + ($violations -join "`n  - "))
+    }
+    return [PSCustomObject]@{
+        Passed         = $true
+        CheckedZips    = $checkedZips
+        CheckedEntries = $checkedEntries
+    }
+}
+
+function Get-FileSha256Short([string]$Path) {
+    if (-not $Path -or -not (Test-Path -LiteralPath $Path -PathType Leaf)) { return "" }
+    return (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()
 }
 
 function Find-TracyCaptureExe {
@@ -118,15 +359,32 @@ function Find-NewestProfileRunAfter([string]$OutRoot, [string]$LabelSubstr, [dat
         Select-Object -First 1)
 }
 
-function Build-ProfilerArtifactsMarkdown([int]$TierNum, [array]$Artifacts) {
+function Build-ProfilerArtifactsMarkdown([int]$TierNum, [array]$Artifacts, [string]$SingleBinarySha = "", [string]$GateSummary = "") {
     if (-not $Artifacts -or $Artifacts.Count -eq 0) { return "" }
     $sb = New-Object System.Text.StringBuilder
-    [void]$sb.AppendLine("### Live Tier $TierNum Profiler Captures (NO stale ``Retained from 6.0.0`` reuse)")
+    $hdr = if ($TierNum -eq 3) {
+        "### Fresh Tier 3 Single-Binary 11-Tool Ship Gate Captures"
+    } else {
+        "### Live Tier $TierNum Profiler Captures"
+    }
+    [void]$sb.AppendLine($hdr)
     [void]$sb.AppendLine("")
-    [void]$sb.AppendLine("| Tool | Mode | Status | Artifact |")
-    [void]$sb.AppendLine("| --- | --- | --- | --- |")
+    if ($SingleBinarySha) {
+        [void]$sb.AppendLine("- **Release Single-Binary SHA256:** ``$SingleBinarySha``")
+    }
+    if ($GateSummary) {
+        [void]$sb.AppendLine("- **Gate Checks:** $GateSummary")
+    }
+    if ($SingleBinarySha -or $GateSummary) {
+        [void]$sb.AppendLine("")
+    }
+    [void]$sb.AppendLine("| # | Tool | Mode | Binary | Status | Artifact |")
+    [void]$sb.AppendLine("| ---: | --- | --- | --- | --- | --- |")
+    $idx = 0
     foreach ($a in $Artifacts) {
-        [void]$sb.AppendLine("| ``$($a.Tool)`` | ``$($a.Mode)`` | $($a.Status) | ``$($a.Path)`` |")
+        $idx++
+        $binCol = if ($null -ne $a.PSObject.Properties['Binary'] -and $a.Binary) { [string]$a.Binary } else { "release" }
+        [void]$sb.AppendLine("| $idx | ``$($a.Tool)`` | ``$($a.Mode)`` | ``$binCol`` | $($a.Status) | ``$($a.Path)`` |")
     }
     [void]$sb.AppendLine("")
     return $sb.ToString()
@@ -370,6 +628,7 @@ function Format-ModeDisplayName([string]$ModeName) {
     switch ($ModeName.ToLowerInvariant()) {
         "maxfps" { return "Max FPS" }
         "1440p"  { return "1440p" }
+        "infgpu" { return "InfGPU (CPU)" }
         default  { return $ModeName }
     }
 }
@@ -545,9 +804,14 @@ try {
     $dirtyLines = @(& git -c safe.directory=* -C $repoRoot status --porcelain 2>$null)
     $ErrorActionPreference = $prevEap
 
+    if (-not $SkipPublish -and ($IncludeDiag -or $IncludeSymbols)) {
+        throw "Refusing to publish public release with -IncludeDiag or -IncludeSymbols (NO diag/PDB zips in public releases; pass -SkipPublish for local-only diagnostics packaging)."
+    }
+
     $preferredBenchPreset = if ($Tier -eq 3) { "tour-explosion_highway" } else { "tour-explosion" }
     $resolvedBaseMaxFps = $BaselineMaxFpsDir
     $resolvedBase1440p = $Baseline1440pDir
+    $resolvedBaseInfGpu = $BaselineInfGpuDir
     if (-not $SkipBench) {
         if ([string]::IsNullOrWhiteSpace($resolvedBaseMaxFps)) {
             $autoMax = Find-LatestBaselineRun $BenchOutRoot "maxfps" $preferredBenchPreset
@@ -556,6 +820,10 @@ try {
         if ([string]::IsNullOrWhiteSpace($resolvedBase1440p)) {
             $auto1440 = Find-LatestBaselineRun $BenchOutRoot "1440p" $preferredBenchPreset
             if ($auto1440) { $resolvedBase1440p = $auto1440.Path }
+        }
+        if ($Tier -eq 3 -and [string]::IsNullOrWhiteSpace($resolvedBaseInfGpu)) {
+            $autoInf = Find-LatestBaselineRun $BenchOutRoot "infgpu" $preferredBenchPreset
+            if ($autoInf) { $resolvedBaseInfGpu = $autoInf.Path }
         }
     }
 
@@ -573,6 +841,9 @@ try {
     Write-Host "  Credits    : $(if ($creditList.Count -gt 0) { $creditList -join ', ' } else { '(none — pass -Credits if porting from other repos in this tag)' })" -ForegroundColor Gray
     Write-Host "  Base MaxFPS: $(if ($resolvedBaseMaxFps) { $resolvedBaseMaxFps } else { '(none found — will establish new baseline)' })" -ForegroundColor Gray
     Write-Host "  Base 1440p : $(if ($resolvedBase1440p) { $resolvedBase1440p } else { '(none found — will establish new baseline)' })" -ForegroundColor Gray
+    if ($Tier -eq 3) {
+        Write-Host "  Base InfGPU: $(if ($resolvedBaseInfGpu) { $resolvedBaseInfGpu } else { '(none found — will establish new baseline)' })" -ForegroundColor Gray
+    }
     Write-Host "  Delta Log  : $deltaLedgerPath" -ForegroundColor Gray
     Write-Host "  Packager   : $packagerBat" -ForegroundColor Gray
     Write-Host "  GitHub Repo: $GameRepo  (publish: $(if ($SkipPublish) { 'SKIPPED' } else { 'YES (--latest)' }))" -ForegroundColor White
@@ -580,12 +851,16 @@ try {
     Write-Host ""
 
     if ($DryRun) {
+        $gpuPreview = Get-PrimaryGpuVendor
+        $cpuPreview = Get-PrimaryCpuVendor
+        $vgPreview = Assert-VisualGuardLedgerClean -LedgerPath $visualGuardLedger
         Write-Host "[DRY-RUN] Planned Steps:" -ForegroundColor Yellow
         if (-not $SkipTests) { Write-Host "  1.  cargo test --workspace --lib" }
         if (-not $SkipClippy) { Write-Host "  1b. cargo clippy --workspace --all-targets" }
         if (-not $SkipBuild) {
             if ($Tier -eq 3) {
-                $pgoLine = if ($IncludeDiag) { ".\scripts\build-pgo.ps1 -AlsoBuildDiag  (2-stage LLVM PGO + ThinLTO-750 release + opt-in diag)" } else { ".\scripts\build-pgo.ps1  (2-stage LLVM PGO + ThinLTO-750 release only; no diag build)" }
+                $boltNote = if ($SkipBolt) { "SkipBolt" } else { "2 MiB BOLT (guest$(if ($BoltHostExe) { ' + host larp.bolt.exe' } else { '' }), source=$BoltSource, budget=${BoltHotBudgetMb}MiB)" }
+                $pgoLine = ".\scripts\build-pgo.ps1  (2-stage MSVC LLVM PGO ThinLTO cgu=16 hot-callsite=0 + $boltNote; SteadyHold reset + BG_GFX==0 + SymbolMatch; NO diag/PDBs in public releases)"
                 Write-Host "  2.  $pgoLine"
             } else {
                 $t2Line = if ($IncludeDiag) { "cargo build --release -p larp; cargo build --profile diag -p larp --features diagnostics" } else { "cargo build --release -p larp  (Fat-LTO release only; no diag build)" }
@@ -594,18 +869,35 @@ try {
         }
         if (-not $SkipBench) {
             if ($Tier -eq 3) {
-                Write-Host "  3.  buttercream-bench.ps1 -Tour explosion_highway.txt (8 scenes: keys_clear_noon -> 3x cold HighwayGlide -> 4x Vice City explosion) -Profile release -Mode maxfps (-BaselineDir) AND -Mode 1440p (-BaselineDir) AND -Tour smoke -Mode 1440p -CaptureWorld"
+                Write-Host "  3.  buttercream-bench.ps1 -Tour explosion_highway.txt (8 scenes: keys_clear_noon -> 3x cold HighwayGlide -> 4x Vice City explosion) -Profile release across maxfps, 1440p, AND infgpu (enforcing BG_GFX == 0 on every run)"
             } else {
                 $secMode = if ($PrimaryMode -eq "1440p") { "maxfps" } else { "1440p" }
                 Write-Host "  3.  buttercream-bench.ps1 -Tour explosion -Profile release -Mode $PrimaryMode -CaptureWorld (-BaselineDir) AND -Tour smoke -Mode $secMode"
             }
-            if (-not $SkipProfilers) {
-                $profTourPreview = if ($Tier -eq 3) { "explosion_highway.txt" } else { "explosion" }
-                $gpuPreview = Get-PrimaryGpuVendor
+        }
+        if (-not $SkipProfilers) {
+            $profTourPreview = if ($Tier -eq 3) { "explosion_highway.txt" } else { "explosion" }
+            if ($Tier -eq 3 -and -not $AllowPartialSuite) {
+                $pixXrayNote = if ($PixXrayFrame -gt 0) { "-XrayFrame $PixXrayFrame" } else { "in-world Ctrl+Alt+F12" }
+                Write-Host "  3p. Fresh 11/11 Single-Binary Tier 3 Ship Gate (0 stale retained placeholders; single release SHA256 verified before & after):"
+                Write-Host "      [1/11] etw        : release infgpu ($profTourPreview, 20s) + BG_GFX == 0"
+                Write-Host "      [2/11] presentmon : release 1440p ($profTourPreview, 20s) + 100% Hardware: Independent Flip + BG_GFX == 0"
+                Write-Host "      [3/11] uprof      : $(if ($cpuPreview -eq 'AMD') { "release infgpu assess + inst_access + data_access ($profTourPreview, 20s) + BG_GFX == 0" } else { "SKIP (non-AMD CPU: $cpuPreview)" })"
+                Write-Host "      [4/11] tracy      : tracy infgpu ($profTourPreview, 30s, -Build) + BG_GFX == 0"
+                Write-Host "      [5/11] f11        : release maxfps ($profTourPreview) + BG_GFX == 0"
+                Write-Host "      [6/11] cardtimes  : diag-fast 1440p ($profTourPreview, 30s, -Build; local-only, never shipped)"
+                Write-Host "      [7/11] nsys       : $(if ($gpuPreview -eq 'NVIDIA') { 'release maxfps (12s, injection-free --trace=wddm --gpu-metrics-devices=all)' } else { "SKIP (non-NVIDIA GPU: $gpuPreview)" })"
+                Write-Host "      [8/11] ngfx       : $(if ($gpuPreview -eq 'NVIDIA') { "release 1440p ($profTourPreview, 55s delay, 1-frame GPU Trace)" } else { "SKIP (non-NVIDIA GPU: $gpuPreview)" })"
+                Write-Host "      [9/11] pix        : release 1440p timing (5s pixtool.exe) AND unattended Release .wpix GPU capture (LARP_PIX=1 + xray.rs CaptureNextFrame, $pixXrayNote)"
+                Write-Host "      [10/11] renderdoc : release 1440p single-frame .rdc (-CaptureAfterFrames 90)"
+                Write-Host "      [11/11] vis-guard : $(if ($SkipVisualGuard) { 'SKIP (-SkipVisualGuard)' } else { "default + sx2k golden check + burst + ledger gate (currently VG_PENDING=$($vgPreview.PendingCount))" })"
+            } else {
                 $ngfxPreview = if ($gpuPreview -eq "NVIDIA") { "buttercream-profile.ps1 -Tool ngfx -Profile release -Mode 1440p -Tour $profTourPreview" } else { "SKIP (non-NVIDIA GPU: $gpuPreview)" }
-                Write-Host "  3p. Live profiler captures (zero 'Retained from 6.0.0' reuse): $ngfxPreview  AND  buttercream-profile.ps1 -Tool tracy -Profile tracy -Mode infgpu -Tour $profTourPreview -DurationSeconds 30 -Build"
+                Write-Host "  3p. Live profiler captures (0 stale retained placeholders): $ngfxPreview  AND  buttercream-profile.ps1 -Tool tracy -Profile tracy -Mode infgpu -Tour $profTourPreview -DurationSeconds 30 -Build"
             }
-            Write-Host "  3b. Print Baseline -> After delta table and append to $deltaLedgerPath"
+        }
+        if (-not $SkipBench) {
+            Write-Host "  3b. Print Baseline -> After delta table, verify 0 stale placeholders & VG_PENDING == 0, and append to $deltaLedgerPath"
         }
         if (-not $SkipCommit) { Write-Host "  4a. git add -A; git commit (if working tree dirty)" }
         if (-not $SkipTag) { Write-Host "  4b. git tag -a $Tag -m `"$HandoffName : $summaryNotes`"" }
@@ -613,23 +905,28 @@ try {
             $pkgFlags = ""
             if ($IncludeDiag) { $pkgFlags += " -IncludeDiag" }
             if ($IncludeSymbols) { $pkgFlags += " -IncludeSymbols" }
-            Write-Host "  5.  `"$packagerBat`" -Tag $Tag -Notes `"$summaryNotes`"$pkgFlags -NoPause  (Buttercream-Win11.zip + launcher + manifest.json + HANDOFF-DELTAS.md + RELEASE-NOTES.md)"
+            Write-Host "  5.  `"$packagerBat`" -Tag $Tag -Notes `"$summaryNotes`"$pkgFlags -NoPause  (slim assets + Assert-ReleasePackageHygiene: 0 diag/PDB leaks)"
         }
         if (-not $SkipPublish -and -not $SkipTag -and -not $SkipPackage) {
             $pushPreview = if ($branchName -eq "HEAD" -or $branchName -eq "unknown") { "git push origin refs/tags/$Tag" } else { "git push origin $branchName --follow-tags" }
-            Write-Host "  6a. $pushPreview"
+            Write-Host "  6a. $pushPreview (+ mirror '$MirrorRemote')"
             Write-Host "  6b. gh release create $Tag Buttercream-Win11.zip ButterCreme-Launcher.zip manifest.json HANDOFF-DELTAS.md --repo $GameRepo --title `"ButterCream $Tag`" --notes-file RELEASE-NOTES.md --latest"
+            if (-not $SkipMirror) {
+                Write-Host "  6c. Publish-ForgejoRelease.ps1 -> $MirrorGameRepoUrl (-VerifyLatestDownload)"
+            }
         } elseif ($SkipPublish) {
-            Write-Host "  6.  (GitHub push & release publish skipped via -SkipPublish)"
+            Write-Host "  6.  (GitHub + mirror push & release publish skipped via -SkipPublish)"
         }
         Write-Host ""
         Write-Host "[DRY-RUN] Preview of RELEASE-NOTES.md (performance table populates after Step 3 benchmarks):" -ForegroundColor Yellow
         Write-Host "----------------------------------------------------------------------" -ForegroundColor DarkGray
-        if (-not [string]::IsNullOrWhiteSpace($ReleaseBodyFile)) {
-            Write-Host (Get-Content -LiteralPath $ReleaseBodyFile -Raw -Encoding UTF8)
+        $previewNotes = if (-not [string]::IsNullOrWhiteSpace($ReleaseBodyFile)) {
+            Get-Content -LiteralPath $ReleaseBodyFile -Raw -Encoding UTF8
         } else {
-            Write-Host (Build-ReleaseNotesMarkdown -ReleaseTag $Tag -SummaryNotes $summaryNotes -ThemeList $themeList -HighlightList $highlightList -CreditList $creditList -LauncherRepoSlug $LauncherRepo -Runs @())
+            Build-ReleaseNotesMarkdown -ReleaseTag $Tag -SummaryNotes $summaryNotes -ThemeList $themeList -HighlightList $highlightList -CreditList $creditList -LauncherRepoSlug $LauncherRepo -Runs @()
         }
+        Assert-NoStaleProfilerPlaceholders -Content $previewNotes -SourceLabel "RELEASE-NOTES.md preview"
+        Write-Host $previewNotes
         Write-Host "----------------------------------------------------------------------" -ForegroundColor DarkGray
         Write-Host "DRY-RUN OK." -ForegroundColor Green
         exit 0
@@ -647,7 +944,7 @@ try {
         if ($LASTEXITCODE -ne 0) { throw "cargo clippy failed (exit $LASTEXITCODE)." }
     }
 
-    # [2/6] Release Build Gate (Tier 3 = PGO + ThinLTO-750 release; Tier 2 = Fat-LTO release; diag is local-only unless -IncludeDiag)
+    # [2/6] Release Build Gate (Tier 3 = 2-stage MSVC LLVM PGO ThinLTO cgu=16 hot-callsite=0 + optional 2 MiB BOLT; Tier 2 = Fat-LTO release; NO diag/PDBs in public releases)
     if (-not $SkipBuild) {
         $prevBcVersion = [Environment]::GetEnvironmentVariable("BC_VERSION", "Process")
         if (-not [string]::IsNullOrWhiteSpace($Tag)) {
@@ -655,13 +952,20 @@ try {
         }
         try {
         if ($Tier -eq 3) {
-            if ($IncludeDiag) {
-                Write-Host "[2/6] Running Tier 3 build: 2-stage LLVM PGO + ThinLTO-750 release + opt-in Fat-LTO diag..." -ForegroundColor Cyan
-                & $pgoScript -AlsoBuildDiag
-            } else {
-                Write-Host "[2/6] Running Tier 3 build: 2-stage LLVM PGO + ThinLTO-750 release (no diag build for GitHub release)..." -ForegroundColor Cyan
-                & $pgoScript
+            $pgoArgs = @{
+                BoltHotBudgetMb = $BoltHotBudgetMb
+                BoltSource      = $BoltSource
             }
+            if ($HostBoltHotBudgetMb -gt 0) { $pgoArgs['HostBoltHotBudgetMb'] = $HostBoltHotBudgetMb }
+            if ($BoltHostExe) { $pgoArgs['BoltHostExe'] = $true }
+            if ($BoltUProfSessionDir) { $pgoArgs['BoltUProfSessionDir'] = $BoltUProfSessionDir }
+            if ($BoltEtlPath) { $pgoArgs['BoltEtlPath'] = $BoltEtlPath }
+            if ($BoltProfilePath -and $BoltProfilePath.Count -gt 0) { $pgoArgs['BoltProfilePath'] = $BoltProfilePath }
+            if ($RequireBolt) { $pgoArgs['RequireBolt'] = $true }
+            if ($SkipBolt) { $pgoArgs['SkipBolt'] = $true }
+            if ($IncludeDiag) { $pgoArgs['AlsoBuildDiag'] = $true }
+            Write-Host "[2/6] Running Tier 3 build: 2-stage MSVC LLVM PGO (ThinLTO cgu=16 hot-callsite=0) + 2 MiB BOLT..." -ForegroundColor Cyan
+            & $pgoScript @pgoArgs
             if ($LASTEXITCODE -ne 0) { throw "build-pgo.ps1 failed (exit $LASTEXITCODE)." }
         } else {
             Write-Host "[2/6] Running Tier 2 build: Fat-LTO release (no PGO; no diag build for GitHub release)..." -ForegroundColor Cyan
@@ -697,18 +1001,21 @@ try {
         }
     }
 
-    # [3/6] Benchmarks + Visual PNG Capture (Tour-Explosion stress test) + Baseline -> After Deltas
+    # [3/6] Benchmarks + Fresh Single-Binary Profiler Gate (Tier 3 = 11/11 Suite) + Baseline -> After Deltas
     $safeSlug = ($HandoffName -replace '[^a-zA-Z0-9._-]', '_')
     $recordedRuns = @()
     $profilerArtifacts = @()
     $deltaMarkdown = ""
+    $releaseExePath = Join-Path $repoRoot "target\release\larp.exe"
+    $singleBinarySha = Get-FileSha256Short $releaseExePath
+    $gateCheckBadges = New-Object System.Collections.Generic.List[string]
+    $profilerTour = if ($Tier -eq 3) { & $combinedTourHelper -OutPath (Join-Path $BenchOutRoot "explosion_highway.txt") } else { "explosion" }
+
     if (-not $SkipBench) {
-        $profilerTour = "explosion"
-        Write-Host "[3/6] Running Tier $Tier Tour-Explosion verification benchmarks..." -ForegroundColor Cyan
+        Write-Host "[3/6] Running Tier $Tier verification benchmarks..." -ForegroundColor Cyan
         if ($Tier -eq 3) {
-            $combinedTour = & $combinedTourHelper -OutPath (Join-Path $BenchOutRoot "explosion_highway.txt")
-            $profilerTour = $combinedTour
-            Write-Host "[3/6] Running Tier 3 Tour-Explosion + 3x HighwayGlide (8 scenes, single boot)..." -ForegroundColor Cyan
+            $combinedTour = $profilerTour
+            Write-Host "[3/6] Running Tier 3 tri-regime Tour-Explosion + 3x HighwayGlide (8 scenes, single boot; BG_GFX == 0 enforced)..." -ForegroundColor Cyan
 
             $lblMax = "$safeSlug-$Tag-maxfps"
             $t0 = (Get-Date).ToUniversalTime()
@@ -717,7 +1024,10 @@ try {
             & $benchScript @benchArgs
             if ($LASTEXITCODE -ne 0) { throw "Tier 3 maxfps Tour-Explosion + 3x HighwayGlide failed (exit $LASTEXITCODE)." }
             $afterMax = Find-NewestRunAfter $BenchOutRoot $lblMax $t0
-            if ($afterMax) { $recordedRuns += [PSCustomObject]@{ Mode = "maxfps"; AfterDir = $afterMax; BaseDir = $resolvedBaseMaxFps } }
+            if ($afterMax) {
+                $null = Assert-BgGfxZero -RunDir $afterMax -RunLabel $lblMax -RequireLogPresent
+                $recordedRuns += [PSCustomObject]@{ Mode = "maxfps"; AfterDir = $afterMax; BaseDir = $resolvedBaseMaxFps }
+            }
 
             $lbl1440 = "$safeSlug-$Tag-1440p"
             $t1 = (Get-Date).ToUniversalTime()
@@ -726,7 +1036,23 @@ try {
             & $benchScript @benchArgs2
             if ($LASTEXITCODE -ne 0) { throw "Tier 3 1440p Tour-Explosion + 3x HighwayGlide failed (exit $LASTEXITCODE)." }
             $after1440 = Find-NewestRunAfter $BenchOutRoot $lbl1440 $t1
-            if ($after1440) { $recordedRuns += [PSCustomObject]@{ Mode = "1440p"; AfterDir = $after1440; BaseDir = $resolvedBase1440p } }
+            if ($after1440) {
+                $null = Assert-BgGfxZero -RunDir $after1440 -RunLabel $lbl1440 -RequireLogPresent
+                $recordedRuns += [PSCustomObject]@{ Mode = "1440p"; AfterDir = $after1440; BaseDir = $resolvedBase1440p }
+            }
+
+            $lblInf = "$safeSlug-$Tag-infgpu"
+            $t2 = (Get-Date).ToUniversalTime()
+            $benchArgs3 = @{ Tour = $combinedTour; Profile = "release"; Mode = "infgpu"; Cycle = $Cycle; Label = $lblInf; OutRoot = $BenchOutRoot }
+            if ($resolvedBaseInfGpu) { $benchArgs3.BaselineDir = $resolvedBaseInfGpu }
+            & $benchScript @benchArgs3
+            if ($LASTEXITCODE -ne 0) { throw "Tier 3 infgpu Tour-Explosion + 3x HighwayGlide failed (exit $LASTEXITCODE)." }
+            $afterInf = Find-NewestRunAfter $BenchOutRoot $lblInf $t2
+            if ($afterInf) {
+                $null = Assert-BgGfxZero -RunDir $afterInf -RunLabel $lblInf -RequireLogPresent
+                $recordedRuns += [PSCustomObject]@{ Mode = "infgpu"; AfterDir = $afterInf; BaseDir = $resolvedBaseInfGpu }
+            }
+            $gateCheckBadges.Add("Tri-Regime Bench BG_GFX=0")
 
             $lblVis = "$safeSlug-$Tag-1440p-visual"
             & $benchScript -Tour smoke -Profile release -Mode 1440p -Cycle $Cycle -Label $lblVis -OutRoot $BenchOutRoot -CaptureWorld
@@ -741,32 +1067,275 @@ try {
             & $benchScript @benchArgs
             if ($LASTEXITCODE -ne 0) { throw "Tier 2 primary Tour-Explosion failed (exit $LASTEXITCODE)." }
             $afterPri = Find-NewestRunAfter $BenchOutRoot $lblPri $t0
-            if ($afterPri) { $recordedRuns += [PSCustomObject]@{ Mode = $PrimaryMode; AfterDir = $afterPri; BaseDir = $primaryBase } }
+            if ($afterPri) {
+                $null = Assert-BgGfxZero -RunDir $afterPri -RunLabel $lblPri
+                $recordedRuns += [PSCustomObject]@{ Mode = $PrimaryMode; AfterDir = $afterPri; BaseDir = $primaryBase }
+            }
 
             $lblSec = "$safeSlug-$Tag-$secMode-smoke"
             & $benchScript -Tour smoke -Profile release -Mode $secMode -Cycle $Cycle -Label $lblSec -OutRoot $BenchOutRoot
             if ($LASTEXITCODE -ne 0) { throw "Tier 2 secondary smoke failed (exit $LASTEXITCODE)." }
         }
+    }
 
-        if (-not $SkipProfilers) {
-            if (-not (Test-Path -LiteralPath $profileScript -PathType Leaf)) {
-                throw "Missing profiler harness: $profileScript (refusing to reuse stale 6.0.0 captures)."
+    if (-not $SkipProfilers) {
+        if (-not (Test-Path -LiteralPath $profileScript -PathType Leaf)) {
+            throw "Missing profiler harness: $profileScript (refusing stale profiler reuse)."
+        }
+        if (-not $singleBinarySha) {
+            throw "Missing release binary '$releaseExePath' for single-binary profiler gate."
+        }
+        $profileOutRoot = Join-Path $workspaceRoot "runs\buttercreme-profiles\release-gates\$Tag-tier$Tier"
+        New-Item -ItemType Directory -Path $profileOutRoot -Force | Out-Null
+        $gpuVendor = Get-PrimaryGpuVendor
+        $cpuVendor = Get-PrimaryCpuVendor
+
+        if ($Tier -eq 3 -and -not $AllowPartialSuite) {
+            Write-Host ""
+            Write-Host "=========== FRESH TIER 3 SINGLE-BINARY 11/11 SHIP GATE ===========" -ForegroundColor Cyan
+            Write-Host "  Output Root : $profileOutRoot" -ForegroundColor Gray
+            Write-Host "  Release SHA : $singleBinarySha" -ForegroundColor Gray
+            Write-Host "  CPU / GPU   : $cpuVendor / $gpuVendor" -ForegroundColor Gray
+            Write-Host "  Policy      : 11/11 fresh captures, 100% IndFlip, BG_GFX == 0, VG_PENDING == 0, 0 stale placeholders." -ForegroundColor Yellow
+
+            # [1/11] Windows ETW (wpr CPU+GPU + xperf symbolication + offline PresentMon)
+            $lblEtw = "$safeSlug-$Tag-etw-infgpu"
+            $tStep = (Get-Date).ToUniversalTime()
+            Write-Host "[3p 1/11] Capturing Windows ETW (-Tool etw -Profile release -Mode infgpu, 20s)..." -ForegroundColor Cyan
+            & $profileScript -Tool etw -Profile release -Mode infgpu -Tour $profilerTour -DurationSeconds 20 -Label $lblEtw -OutRoot $profileOutRoot
+            if ($LASTEXITCODE -ne 0) { throw "Tier 3 [1/11] ETW capture failed (exit $LASTEXITCODE)." }
+            $etwDir = Find-NewestProfileRunAfter $profileOutRoot $lblEtw $tStep
+            $etwEtl = if ($etwDir) { Join-Path $etwDir.FullName "trace.etl" } else { "" }
+            if (-not $etwDir -or -not (Test-Path -LiteralPath $etwEtl -PathType Leaf) -or ((Get-Item -LiteralPath $etwEtl).Length -le 0)) {
+                throw "Tier 3 [1/11] ETW produced no non-empty trace.etl under '$profileOutRoot'."
             }
-            $profileOutRoot = Join-Path $workspaceRoot "runs\buttercreme-profiles\release-gates\$Tag-tier$Tier"
-            New-Item -ItemType Directory -Path $profileOutRoot -Force | Out-Null
-            $gpuVendor = Get-PrimaryGpuVendor
+            $null = Assert-BgGfxZero -RunDir $etwDir.FullName -RunLabel $lblEtw
+            $profilerArtifacts += [PSCustomObject]@{ Tool = "etw"; Mode = "infgpu"; Binary = "release"; Status = "CAPTURED (BG_GFX=0)"; Path = $etwEtl }
 
+            # [2/11] Live borderless Intel PresentMon v2.6 (100% Hardware: Independent Flip enforced)
+            $lblPm = "$safeSlug-$Tag-presentmon-1440p"
+            $tStep = (Get-Date).ToUniversalTime()
+            Write-Host "[3p 2/11] Capturing live PresentMon v2.6 (-Tool presentmon -Profile release -Mode 1440p, 20s)..." -ForegroundColor Cyan
+            & $profileScript -Tool presentmon -Profile release -Mode 1440p -Tour $profilerTour -DurationSeconds 20 -Label $lblPm -OutRoot $profileOutRoot
+            if ($LASTEXITCODE -ne 0) { throw "Tier 3 [2/11] PresentMon capture failed (exit $LASTEXITCODE)." }
+            $pmDir = Find-NewestProfileRunAfter $profileOutRoot $lblPm $tStep
+            $pmCsv = if ($pmDir) { Join-Path $pmDir.FullName "presentmon.csv" } else { "" }
+            $pmCheck = Assert-PresentMonIndFlip -CsvPath $pmCsv -AllowComposed:$AllowComposedFlip
+            $null = Assert-BgGfxZero -RunDir $pmDir.FullName -RunLabel $lblPm
+            $gateCheckBadges.Add("PresentMon IndFlip=$($pmCheck.IndFlipPct)% ($($pmCheck.IndFlipRows)/$($pmCheck.TotalRows))")
+            $profilerArtifacts += [PSCustomObject]@{ Tool = "presentmon"; Mode = "1440p"; Binary = "release"; Status = "CAPTURED (IndFlip=$($pmCheck.IndFlipPct)%, BG_GFX=0)"; Path = $pmCsv }
+
+            # [3/11] AMD uProf 6.0 (assess + inst_access + data_access on AMD CPU)
+            if ($cpuVendor -ne "AMD") {
+                Write-Warning "[3p 3/11] CPU vendor is '$cpuVendor' (non-AMD): gracefully skipping AMD uProf PMCs."
+                $profilerArtifacts += [PSCustomObject]@{ Tool = "uprof"; Mode = "infgpu"; Binary = "release"; Status = "SKIPPED (non-AMD CPU: $cpuVendor)"; Path = "n/a" }
+            } else {
+                $uprofPaths = New-Object System.Collections.Generic.List[string]
+                foreach ($uCfg in @("assess", "inst_access", "data_access")) {
+                    $lblUp = "$safeSlug-$Tag-uprof-$uCfg-infgpu"
+                    $tStep = (Get-Date).ToUniversalTime()
+                    Write-Host "[3p 3/11] Capturing AMD uProf ($uCfg, -Profile release -Mode infgpu, 20s)..." -ForegroundColor Cyan
+                    & $profileScript -Tool uprof -UProfConfig $uCfg -Profile release -Mode infgpu -Tour $profilerTour -DurationSeconds 20 -Label $lblUp -OutRoot $profileOutRoot
+                    if ($LASTEXITCODE -ne 0) { throw "Tier 3 [3/11] AMD uProf ($uCfg) capture failed (exit $LASTEXITCODE)." }
+                    $upDir = Find-NewestProfileRunAfter $profileOutRoot $lblUp $tStep
+                    $upCsv = if ($upDir) { Join-Path $upDir.FullName "uprof\report.csv" } else { "" }
+                    if (-not $upDir -or -not (Test-Path -LiteralPath $upCsv -PathType Leaf) -or ((Get-Item -LiteralPath $upCsv).Length -le 0)) {
+                        throw "Tier 3 [3/11] AMD uProf ($uCfg) produced no non-empty uprof\report.csv under '$profileOutRoot'."
+                    }
+                    $null = Assert-BgGfxZero -RunDir $upDir.FullName -RunLabel $lblUp
+                    $uprofPaths.Add($upCsv)
+                }
+                $profilerArtifacts += [PSCustomObject]@{ Tool = "uprof (assess+inst+data)"; Mode = "infgpu"; Binary = "release"; Status = "CAPTURED (3/3 configs, BG_GFX=0)"; Path = ($uprofPaths -join "; ") }
+            }
+
+            # [4/11] Tracy 0.14.1 (infgpu 30s)
+            $tracyCapExe = Find-TracyCaptureExe
+            if (-not $tracyCapExe) {
+                throw "Tier 3 [4/11] Tracy gate failed: tracy-capture.exe not found."
+            }
+            $tracyBin = Join-Path $repoRoot "target\tracy\larp.exe"
+            if (-not (Test-Path -LiteralPath $tracyBin -PathType Leaf)) {
+                Write-Host "[3p 4/11] Building target\tracy\larp.exe (--profile tracy --features tracy)..." -ForegroundColor Cyan
+                & cargo build --profile tracy -p larp --features tracy
+                if ($LASTEXITCODE -ne 0) { throw "Tier 3 [4/11] Tracy binary build failed (exit $LASTEXITCODE)." }
+            }
+            $lblTracy = "$safeSlug-$Tag-tracy-infgpu"
+            $tStep = (Get-Date).ToUniversalTime()
+            Write-Host "[3p 4/11] Capturing Tracy timeline (-Tool tracy -Profile tracy -Mode infgpu, 30s)..." -ForegroundColor Cyan
+            & $profileScript -Tool tracy -Profile tracy -Mode infgpu -Tour $profilerTour -DurationSeconds 30 -Build -Label $lblTracy -OutRoot $profileOutRoot
+            if ($LASTEXITCODE -ne 0) { throw "Tier 3 [4/11] Tracy capture failed (exit $LASTEXITCODE)." }
+            $tracyDir = Find-NewestProfileRunAfter $profileOutRoot $lblTracy $tStep
+            $tracyTrace = if ($tracyDir) { Join-Path $tracyDir.FullName "trace.tracy" } else { "" }
+            if (-not $tracyDir -or -not (Test-Path -LiteralPath $tracyTrace -PathType Leaf) -or ((Get-Item -LiteralPath $tracyTrace).Length -le 0)) {
+                throw "Tier 3 [4/11] Tracy produced no non-empty trace.tracy under '$profileOutRoot'."
+            }
+            $null = Assert-BgGfxZero -RunDir $tracyDir.FullName -RunLabel $lblTracy
+            $profilerArtifacts += [PSCustomObject]@{ Tool = "tracy"; Mode = "infgpu"; Binary = "tracy"; Status = "CAPTURED (BG_GFX=0)"; Path = $tracyTrace }
+
+            # [5/11] Built-in Auto F11 (Release)
+            $lblF11 = "$safeSlug-$Tag-f11-maxfps"
+            $tStep = (Get-Date).ToUniversalTime()
+            Write-Host "[3p 5/11] Capturing built-in Shift+F11 (-Tool f11 -Profile release -Mode maxfps)..." -ForegroundColor Cyan
+            & $profileScript -Tool f11 -Profile release -Mode maxfps -Tour $profilerTour -Label $lblF11 -OutRoot $profileOutRoot
+            if ($LASTEXITCODE -ne 0) { throw "Tier 3 [5/11] F11 capture failed (exit $LASTEXITCODE)." }
+            $f11Dir = Find-NewestProfileRunAfter $profileOutRoot $lblF11 $tStep
+            $f11Md = if ($f11Dir) { Get-ChildItem -LiteralPath $f11Dir.FullName -Filter "profile-*.md" -File -ErrorAction SilentlyContinue | Where-Object { $_.Length -gt 0 } | Select-Object -First 1 } else { $null }
+            if (-not $f11Dir -or -not $f11Md) {
+                throw "Tier 3 [5/11] F11 produced no non-empty profile-*.md under '$profileOutRoot'."
+            }
+            $null = Assert-BgGfxZero -RunDir $f11Dir.FullName -RunLabel $lblF11
+            $profilerArtifacts += [PSCustomObject]@{ Tool = "f11"; Mode = "maxfps"; Binary = "release"; Status = "CAPTURED (BG_GFX=0)"; Path = $f11Md.FullName }
+
+            # [6/11] Built-in CardTimes (diag-fast 1440p; strictly local profiling, NEVER packaged!)
+            $diagFastBin = Join-Path $repoRoot "target\diag-fast\larp.exe"
+            if (-not (Test-Path -LiteralPath $diagFastBin -PathType Leaf)) {
+                Write-Host "[3p 6/11] Building local-only target\diag-fast\larp.exe (--profile diag-fast --features diagnostics)..." -ForegroundColor Cyan
+                & cargo build --profile diag-fast -p larp --features diagnostics
+                if ($LASTEXITCODE -ne 0) { throw "Tier 3 [6/11] diag-fast build failed (exit $LASTEXITCODE)." }
+            }
+            $lblCt = "$safeSlug-$Tag-cardtimes-1440p"
+            $tStep = (Get-Date).ToUniversalTime()
+            Write-Host "[3p 6/11] Capturing local CardTimes (-Tool cardtimes -Profile diag-fast -Mode 1440p, 30s)..." -ForegroundColor Cyan
+            & $profileScript -Tool cardtimes -Profile diag-fast -Mode 1440p -Tour $profilerTour -DurationSeconds 30 -Build -Label $lblCt -OutRoot $profileOutRoot
+            if ($LASTEXITCODE -ne 0) { throw "Tier 3 [6/11] CardTimes capture failed (exit $LASTEXITCODE)." }
+            $ctDir = Find-NewestProfileRunAfter $profileOutRoot $lblCt $tStep
+            $ctMd = if ($ctDir) { Join-Path $ctDir.FullName "profile_summary.md" } else { "" }
+            if (-not $ctDir -or -not (Test-Path -LiteralPath $ctMd -PathType Leaf) -or ((Get-Item -LiteralPath $ctMd).Length -le 0)) {
+                throw "Tier 3 [6/11] CardTimes produced no non-empty profile_summary.md under '$profileOutRoot'."
+            }
+            $profilerArtifacts += [PSCustomObject]@{ Tool = "cardtimes"; Mode = "1440p"; Binary = "diag-fast (local)"; Status = "CAPTURED"; Path = $ctMd }
+
+            # [7/11] NVIDIA Nsight Systems (injection-free --trace=wddm, 12s)
+            if ($gpuVendor -ne "NVIDIA") {
+                Write-Warning "[3p 7/11] GPU vendor is '$gpuVendor' (non-NVIDIA): gracefully skipping nsys."
+                $profilerArtifacts += [PSCustomObject]@{ Tool = "nsys"; Mode = "maxfps"; Binary = "release"; Status = "SKIPPED (non-NVIDIA: $gpuVendor)"; Path = "n/a" }
+            } else {
+                $lblNsys = "$safeSlug-$Tag-nsys-maxfps"
+                $tStep = (Get-Date).ToUniversalTime()
+                Write-Host "[3p 7/11] Capturing injection-free nsys (--trace=wddm, -Profile release -Mode maxfps, 12s)..." -ForegroundColor Cyan
+                & $profileScript -Tool nsys -Profile release -Mode maxfps -DelaySeconds 55 -DurationSeconds 12 -Label $lblNsys -OutRoot $profileOutRoot
+                if ($LASTEXITCODE -ne 0) { throw "Tier 3 [7/11] nsys capture failed (exit $LASTEXITCODE)." }
+                $nsysDir = Find-NewestProfileRunAfter $profileOutRoot $lblNsys $tStep
+                $nsysRep = if ($nsysDir) { Join-Path $nsysDir.FullName "trace.nsys-rep" } else { "" }
+                if (-not $nsysDir -or -not (Test-Path -LiteralPath $nsysRep -PathType Leaf) -or ((Get-Item -LiteralPath $nsysRep).Length -le 0)) {
+                    throw "Tier 3 [7/11] nsys produced no non-empty trace.nsys-rep under '$profileOutRoot'."
+                }
+                $profilerArtifacts += [PSCustomObject]@{ Tool = "nsys"; Mode = "maxfps"; Binary = "release"; Status = "CAPTURED"; Path = $nsysRep }
+            }
+
+            # [8/11] NVIDIA Nsight Graphics 2026.4 GPU Trace (1440p)
+            if ($gpuVendor -ne "NVIDIA") {
+                Write-Warning "[3p 8/11] GPU vendor is '$gpuVendor' (non-NVIDIA): gracefully skipping ngfx."
+                $profilerArtifacts += [PSCustomObject]@{ Tool = "ngfx"; Mode = "1440p"; Binary = "release"; Status = "SKIPPED (non-NVIDIA: $gpuVendor)"; Path = "n/a" }
+            } else {
+                $lblNgfx = "$safeSlug-$Tag-ngfx-1440p"
+                $tStep = (Get-Date).ToUniversalTime()
+                Write-Host "[3p 8/11] Capturing Nsight Graphics GPU Trace (-Tool ngfx -Profile release -Mode 1440p)..." -ForegroundColor Cyan
+                & $profileScript -Tool ngfx -Profile release -Mode 1440p -Tour $profilerTour -DelaySeconds 55 -Label $lblNgfx -OutRoot $profileOutRoot
+                if ($LASTEXITCODE -ne 0) { throw "Tier 3 [8/11] ngfx capture failed (exit $LASTEXITCODE)." }
+                $ngfxDir = Find-NewestProfileRunAfter $profileOutRoot $lblNgfx $tStep
+                $ngfxHits = @()
+                if ($ngfxDir) {
+                    $ngfxHits = @(Get-ChildItem -LiteralPath $ngfxDir.FullName -File -ErrorAction SilentlyContinue |
+                        Where-Object { $_.Length -gt 0 -and ($_.Name -match '\.(ngfx.*|gpudump|csv|json)$') })
+                }
+                if (-not $ngfxDir -or $ngfxHits.Count -eq 0) {
+                    throw "Tier 3 [8/11] ngfx produced no non-empty trace/export artifact under '$profileOutRoot'."
+                }
+                $profilerArtifacts += [PSCustomObject]@{ Tool = "ngfx"; Mode = "1440p"; Binary = "release"; Status = "CAPTURED ($($ngfxHits.Count) file(s))"; Path = $ngfxDir.FullName }
+            }
+
+            # [9/11] Microsoft PIX 2612.02 (BOTH 5s Timing Capture + unattended Release .wpix via LARP_PIX=1 + xray.rs CaptureNextFrame)
+            $lblPixT = "$safeSlug-$Tag-pix-timing-1440p"
+            $tStep = (Get-Date).ToUniversalTime()
+            Write-Host "[3p 9a/11] Capturing PIX 5s Timing Capture (-Tool pix -PixCapture timing -Profile release -Mode 1440p)..." -ForegroundColor Cyan
+            & $profileScript -Tool pix -PixCapture timing -Profile release -Mode 1440p -Tour $profilerTour -DurationSeconds 5 -Label $lblPixT -OutRoot $profileOutRoot
+            if ($LASTEXITCODE -ne 0) { throw "Tier 3 [9a/11] PIX timing capture failed (exit $LASTEXITCODE)." }
+            $pixTDir = Find-NewestProfileRunAfter $profileOutRoot $lblPixT $tStep
+            $pixTWpix = if ($pixTDir) { Join-Path $pixTDir.FullName "capture.wpix" } else { "" }
+            if (-not $pixTDir -or -not (Test-Path -LiteralPath $pixTWpix -PathType Leaf) -or ((Get-Item -LiteralPath $pixTWpix).Length -le 0)) {
+                throw "Tier 3 [9a/11] PIX timing produced no non-empty capture.wpix under '$profileOutRoot'."
+            }
+
+            $lblPixG = "$safeSlug-$Tag-pix-gpu-1440p"
+            $tStep = (Get-Date).ToUniversalTime()
+            Write-Host "[3p 9b/11] Capturing unattended Release PIX .wpix GPU Capture (LARP_PIX=1 + xray.rs CaptureNextFrame)..." -ForegroundColor Cyan
+            $pixGpuArgs = @{
+                Tool       = "pix"
+                PixCapture = "gpu"
+                Profile    = "release"
+                Mode       = "1440p"
+                Tour       = $profilerTour
+                Label      = $lblPixG
+                OutRoot    = $profileOutRoot
+            }
+            if ($PixXrayFrame -gt 0) { $pixGpuArgs['XrayFrame'] = $PixXrayFrame }
+            & $profileScript @pixGpuArgs
+            if ($LASTEXITCODE -ne 0) { throw "Tier 3 [9b/11] Release PIX .wpix GPU capture failed (exit $LASTEXITCODE)." }
+            $pixGDir = Find-NewestProfileRunAfter $profileOutRoot $lblPixG $tStep
+            $pixGWpix = if ($pixGDir) {
+                Get-ChildItem -LiteralPath $pixGDir.FullName -Recurse -Filter "*.wpix" -File -ErrorAction SilentlyContinue |
+                    Where-Object { $_.Length -gt 0 } | Sort-Object Length -Descending | Select-Object -First 1
+            } else { $null }
+            if (-not $pixGDir -or -not $pixGWpix) {
+                throw "Tier 3 [9b/11] Release PIX .wpix GPU capture produced no non-empty *.wpix under '$profileOutRoot'."
+            }
+            $profilerArtifacts += [PSCustomObject]@{ Tool = "pix (timing+gpu .wpix)"; Mode = "1440p"; Binary = "release"; Status = "CAPTURED (2/2 .wpix)"; Path = "$pixTWpix; $($pixGWpix.FullName)" }
+
+            # [10/11] RenderDoc 1.47 single-frame .rdc (1440p)
+            $lblRdoc = "$safeSlug-$Tag-renderdoc-1440p"
+            $tStep = (Get-Date).ToUniversalTime()
+            Write-Host "[3p 10/11] Capturing RenderDoc single-frame .rdc (-Tool renderdoc -Profile release -Mode 1440p)..." -ForegroundColor Cyan
+            & $profileScript -Tool renderdoc -Profile release -Mode 1440p -CaptureAfterFrames 90 -Label $lblRdoc -OutRoot $profileOutRoot
+            if ($LASTEXITCODE -ne 0) { throw "Tier 3 [10/11] RenderDoc capture failed (exit $LASTEXITCODE)." }
+            $rdocDir = Find-NewestProfileRunAfter $profileOutRoot $lblRdoc $tStep
+            $rdocFile = if ($rdocDir) {
+                Get-ChildItem -LiteralPath $rdocDir.FullName -Filter "*.rdc" -File -ErrorAction SilentlyContinue |
+                    Where-Object { $_.Length -gt 0 } | Sort-Object Length -Descending | Select-Object -First 1
+            } else { $null }
+            if (-not $rdocDir -or -not $rdocFile) {
+                throw "Tier 3 [10/11] RenderDoc produced no non-empty *.rdc under '$profileOutRoot'."
+            }
+            $profilerArtifacts += [PSCustomObject]@{ Tool = "renderdoc"; Mode = "1440p"; Binary = "release"; Status = "CAPTURED"; Path = $rdocFile.FullName }
+
+            # [11/11] visual-guard v2 (default + sx2k golden check & burst; VG_PENDING == 0 enforced below)
+            if ($SkipVisualGuard) {
+                Write-Warning "[3p 11/11] visual-guard skipped via -SkipVisualGuard."
+                $profilerArtifacts += [PSCustomObject]@{ Tool = "visual-guard"; Mode = "default+sx2k"; Binary = "release"; Status = "SKIPPED (-SkipVisualGuard)"; Path = $visualGuardLedger }
+            } else {
+                if (-not (Test-Path -LiteralPath $visualGuardScript -PathType Leaf)) {
+                    throw "Tier 3 [11/11] visual-guard wrapper not found: '$visualGuardScript'."
+                }
+                Write-Host "[3p 11/11] Running visual-guard v2 default (12/12) + sx2k (10/10, 4-frame burst) on shipped release binary..." -ForegroundColor Cyan
+                & $visualGuardScript -Action capture -Profile release -Label "$Tag-default" -Hudless -Check
+                if ($LASTEXITCODE -ne 0) { throw "Tier 3 [11/11] visual-guard default capture/check failed (exit $LASTEXITCODE)." }
+                & $visualGuardScript -Action capture -Preset sx2k -Profile release -Label "$Tag-sx2k" -Hudless -BurstFrames 4 -Check
+                if ($LASTEXITCODE -ne 0) { throw "Tier 3 [11/11] visual-guard sx2k capture/check failed (exit $LASTEXITCODE)." }
+                $vgClean = Assert-VisualGuardLedgerClean -LedgerPath $visualGuardLedger
+                $gateCheckBadges.Add("VG_PENDING=$($vgClean.PendingCount)")
+                $profilerArtifacts += [PSCustomObject]@{ Tool = "visual-guard"; Mode = "default+sx2k"; Binary = "release"; Status = "VERIFIED (VG_PENDING=0)"; Path = $visualGuardLedger }
+            }
+
+            # Verify single-binary SHA256 remained unchanged throughout all 11/11 captures
+            $afterBinarySha = Get-FileSha256Short $releaseExePath
+            if ($afterBinarySha -ne $singleBinarySha) {
+                throw "Single-binary integrity FAILED: target\release\larp.exe SHA256 drifted during 11-tool capture ($singleBinarySha -> $afterBinarySha)!"
+            }
+            $gateCheckBadges.Add("11/11 Single-Binary Verified")
+            Write-Host "======================================================================" -ForegroundColor Cyan
+        } else {
             Write-Host ""
             Write-Host "================ LIVE TIER $Tier PROFILER GATE (ngfx + Tracy) ================" -ForegroundColor Cyan
             Write-Host "  Output Root : $profileOutRoot" -ForegroundColor Gray
             Write-Host "  GPU Vendor  : $gpuVendor" -ForegroundColor Gray
-            Write-Host "  Policy      : Fresh captures only — stale 'Retained from 6.0.0' numbers are FORBIDDEN." -ForegroundColor Yellow
+            Write-Host "  Policy      : Fresh captures only — stale retained numbers are FORBIDDEN." -ForegroundColor Yellow
 
             if ($gpuVendor -ne "NVIDIA") {
                 Write-Warning "[3p/6] GPU vendor is '$gpuVendor' (non-NVIDIA): gracefully skipping -Tool ngfx (NVIDIA Nsight Graphics)."
                 $profilerArtifacts += [PSCustomObject]@{
                     Tool   = "ngfx"
                     Mode   = "1440p"
+                    Binary = "release"
                     Status = "SKIPPED (non-NVIDIA: $gpuVendor)"
                     Path   = "n/a"
                 }
@@ -776,7 +1345,7 @@ try {
                 Write-Host "[3p/6] Capturing live Nsight Graphics GPU Trace (-Tool ngfx -Mode 1440p)..." -ForegroundColor Cyan
                 & $profileScript -Tool ngfx -Profile release -Mode 1440p -Tour $profilerTour -DelaySeconds 55 -Label $lblNgfx -OutRoot $profileOutRoot
                 if ($LASTEXITCODE -ne 0) {
-                    throw "LIVE Tier $Tier ngfx capture failed (exit $LASTEXITCODE). Refusing to fall back to stale 'Retained from 6.0.0' data."
+                    throw "LIVE Tier $Tier ngfx capture failed (exit $LASTEXITCODE). Refusing stale profiler reuse."
                 }
                 $ngfxDir = Find-NewestProfileRunAfter $profileOutRoot $lblNgfx $tNgfx
                 $ngfxHits = @()
@@ -785,11 +1354,12 @@ try {
                         Where-Object { $_.Length -gt 0 -and ($_.Name -match '\.(ngfx.*|gpudump|csv|json)$') })
                 }
                 if (-not $ngfxDir -or $ngfxHits.Count -eq 0) {
-                    throw "LIVE Tier $Tier ngfx capture produced no non-empty trace/export artifact under '$profileOutRoot'. Refusing to reuse stale 'Retained from 6.0.0' data."
+                    throw "LIVE Tier $Tier ngfx capture produced no non-empty trace/export artifact under '$profileOutRoot'. Refusing stale profiler reuse."
                 }
                 $profilerArtifacts += [PSCustomObject]@{
                     Tool   = "ngfx"
                     Mode   = "1440p"
+                    Binary = "release"
                     Status = "CAPTURED ($($ngfxHits.Count) file(s))"
                     Path   = $ngfxDir.FullName
                 }
@@ -797,7 +1367,7 @@ try {
 
             $tracyCapExe = Find-TracyCaptureExe
             if (-not $tracyCapExe) {
-                throw "LIVE Tier $Tier Tracy gate failed: tracy-capture.exe not found (refusing GUI hang or stale 'Retained from 6.0.0' data)."
+                throw "LIVE Tier $Tier Tracy gate failed: tracy-capture.exe not found (refusing GUI hang or stale profiler reuse)."
             }
             $tracyBin = Join-Path $repoRoot "target\tracy\larp.exe"
             if (-not (Test-Path -LiteralPath $tracyBin -PathType Leaf)) {
@@ -812,20 +1382,29 @@ try {
             Write-Host "[3p/6] Capturing live Tracy timeline (-Tool tracy -Mode infgpu, 30s)..." -ForegroundColor Cyan
             & $profileScript -Tool tracy -Profile tracy -Mode infgpu -Tour $profilerTour -DurationSeconds 30 -Build -Label $lblTracy -OutRoot $profileOutRoot
             if ($LASTEXITCODE -ne 0) {
-                throw "LIVE Tier $Tier Tracy capture failed (exit $LASTEXITCODE). Refusing to fall back to stale 'Retained from 6.0.0' data."
+                throw "LIVE Tier $Tier Tracy capture failed (exit $LASTEXITCODE). Refusing stale profiler reuse."
             }
             $tracyDir = Find-NewestProfileRunAfter $profileOutRoot $lblTracy $tTracy
             $tracyTrace = if ($tracyDir) { Join-Path $tracyDir.FullName "trace.tracy" } else { "" }
             if (-not $tracyDir -or -not (Test-Path -LiteralPath $tracyTrace -PathType Leaf) -or ((Get-Item -LiteralPath $tracyTrace).Length -le 0)) {
-                throw "LIVE Tier $Tier Tracy capture produced no non-empty trace.tracy under '$profileOutRoot'. Refusing to reuse stale 'Retained from 6.0.0' data."
+                throw "LIVE Tier $Tier Tracy capture produced no non-empty trace.tracy under '$profileOutRoot'. Refusing stale profiler reuse."
             }
             $profilerArtifacts += [PSCustomObject]@{
                 Tool   = "tracy"
                 Mode   = "infgpu"
+                Binary = "tracy"
                 Status = "CAPTURED"
                 Path   = $tracyTrace
             }
             Write-Host "======================================================================" -ForegroundColor Cyan
+        }
+    }
+
+    # Always enforce VG_PENDING == 0 before tagging/packaging/publishing (unless explicitly skipped)
+    if (-not $SkipVisualGuard) {
+        $vgFinal = Assert-VisualGuardLedgerClean -LedgerPath $visualGuardLedger
+        if ($vgFinal.LedgerExists -and -not ($gateCheckBadges -contains "VG_PENDING=0")) {
+            $gateCheckBadges.Add("VG_PENDING=0")
         }
     }
 
@@ -859,10 +1438,12 @@ try {
         if ($recordedRuns.Count -gt 0) {
             $deltaMarkdown = Build-HandoffDeltaMarkdown -HandoffTitle $HandoffName -ReleaseTag $Tag -CommitSha $headSha -Branch $branchName -TierNum $Tier -SummaryNotes $summaryNotes -Runs $recordedRuns
         }
-        $profilerMarkdown = Build-ProfilerArtifactsMarkdown -TierNum $Tier -Artifacts $profilerArtifacts
+        $gateSummaryStr = if ($gateCheckBadges.Count -gt 0) { ($gateCheckBadges -join " | ") } else { "" }
+        $profilerMarkdown = Build-ProfilerArtifactsMarkdown -TierNum $Tier -Artifacts $profilerArtifacts -SingleBinarySha $singleBinarySha -GateSummary $gateSummaryStr
         if ($profilerMarkdown) {
             $deltaMarkdown += $profilerMarkdown
         }
+        Assert-NoStaleProfilerPlaceholders -Content $deltaMarkdown -SourceLabel "HANDOFF-DELTAS.md"
         if (-not (Test-Path -LiteralPath $BenchOutRoot -PathType Container)) {
             New-Item -ItemType Directory -Path $BenchOutRoot -Force | Out-Null
         }
@@ -933,8 +1514,13 @@ try {
                     -LauncherRepoSlug $LauncherRepo `
                     -Runs $recordedRuns
             }
+            Assert-NoStaleProfilerPlaceholders -Content $bodyContent -SourceLabel "RELEASE-NOTES.md"
             [System.IO.File]::WriteAllText($releaseNotesPath, $bodyContent, [System.Text.UTF8Encoding]::new($false))
             Write-Host "  Saved GitHub release notes: $releaseNotesPath" -ForegroundColor Cyan
+
+            $packagedZips = @(Get-ChildItem -LiteralPath $releaseDir -Filter "*.zip" -File -ErrorAction SilentlyContinue | Select-Object -ExpandProperty FullName)
+            $pkgAudit = Assert-ReleasePackageHygiene -ReleaseDir $releaseDir -AssetPaths $packagedZips -ForPublish:(-not $SkipPublish)
+            Write-Host ("  Release zip hygiene PASS: {0} zip(s), {1} entries audited (0 diag/PDB leaks)" -f $pkgAudit.CheckedZips, $pkgAudit.CheckedEntries) -ForegroundColor Green
         }
     }
 
@@ -1011,6 +1597,12 @@ try {
                 }
                 if ($assetPaths.Count -eq 0) {
                     throw "No release assets found in '$releaseDir' to upload."
+                }
+                $null = Assert-ReleasePackageHygiene -ReleaseDir $releaseDir -AssetPaths $assetPaths -ForPublish
+                Assert-NoStaleProfilerPlaceholders -Content (Get-Content -LiteralPath $releaseNotesPath -Raw -Encoding UTF8) -SourceLabel $releaseNotesPath
+                $pkgDeltaCheck = Join-Path $releaseDir "HANDOFF-DELTAS.md"
+                if (Test-Path -LiteralPath $pkgDeltaCheck -PathType Leaf) {
+                    Assert-NoStaleProfilerPlaceholders -Content (Get-Content -LiteralPath $pkgDeltaCheck -Raw -Encoding UTF8) -SourceLabel $pkgDeltaCheck
                 }
 
                 Write-Host "[6b/6] Publishing GitHub Release '$Tag' on $GameRepo ($($assetPaths.Count) assets)..." -ForegroundColor Cyan
