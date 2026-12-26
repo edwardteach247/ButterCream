@@ -14,68 +14,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// Current baseline for raw `0x14[0-9a-fA-F_]{7,}` literals (65 files, 568 hits).
+/// Current baseline for raw `0x14[0-9a-fA-F_]{7,}` literals (5 `larp-shader` files, 10 hits;
+/// 0 across all non-shader crates after NS3-4.4 W4-1..4; final 10 zeroed by W5-1 in Wave NS3-5).
 const RAW_IMAGE_VA_ALLOWLIST: &[(&str, usize)] = &[
-    ("apps/larp/src/hooks.rs", 7),
-    ("apps/larp/src/mips.rs", 178),
-    ("apps/larp/src/subrender_lpt.rs", 5),
-    ("crates/larp-bolt/src/profile.rs", 25),
-    ("crates/larp-game/src/hooks.rs", 2),
-    ("crates/larp-game/src/mips.rs", 1),
-    ("crates/larp-game/src/settings.rs", 1),
-    ("crates/larp-gpu/src/barriers.rs", 2),
-    ("crates/larp-gpu/src/bufobj/rings.rs", 4),
-    ("crates/larp-gpu/src/bufobj.rs", 2),
-    ("crates/larp-gpu/src/copyback/readbacks.rs", 1),
-    ("crates/larp-gpu/src/copyback.rs", 2),
-    ("crates/larp-gpu/src/cpus.rs", 3),
-    ("crates/larp-gpu/src/mips.rs", 4),
-    ("crates/larp-gpu/src/rampkeep.rs", 3),
-    ("crates/larp-gpu/src/regions.rs", 2),
-    ("crates/larp-gpu/src/resource.rs", 1),
-    ("crates/larp-gpu/src/shadow.rs", 3),
-    ("crates/larp-gpu/src/streamed.rs", 6),
-    ("crates/larp-gpu/src/texevents.rs", 4),
-    ("crates/larp-gpu/src/wcheap.rs", 7),
-    ("crates/larp-hle/src/crashguard.rs", 1),
-    ("crates/larp-hle/src/firstperson.rs", 2),
-    ("crates/larp-hle/src/fov.rs", 2),
-    ("crates/larp-hle/src/joinpending.rs", 4),
-    ("crates/larp-hle/src/joinwake.rs", 19),
-    ("crates/larp-hle/src/mapmouse.rs", 9),
-    ("crates/larp-hle/src/modules/dstorage.rs", 4),
-    ("crates/larp-hle/src/modules/gameinput/dualsense/haptics.rs", 3),
-    ("crates/larp-hle/src/modules/gameinput/dualsense/limiter.rs", 5),
-    ("crates/larp-hle/src/modules/gameinput/dualsense/mod.rs", 1),
-    ("crates/larp-hle/src/modules/gameinput/dualsense/notch.rs", 3),
-    ("crates/larp-hle/src/modules/gameinput/dualsense/rumble.rs", 9),
-    ("crates/larp-hle/src/modules/gameinput/dualsense/speaker.rs", 11),
-    ("crates/larp-hle/src/modules/gameinput/dualsense/vehicle.rs", 3),
-    ("crates/larp-hle/src/modules/gameinput/dualsense/watch.rs", 7),
-    ("crates/larp-hle/src/modules/gameinput/haptics.rs", 2),
-    ("crates/larp-hle/src/modules/gameinput/minigame.rs", 2),
-    ("crates/larp-hle/src/mousehook/linearlook.rs", 9),
-    ("crates/larp-hle/src/mousehook.rs", 2),
-    ("crates/larp-hle/src/mouselook/phone.rs", 7),
-    ("crates/larp-hle/src/recguard.rs", 8),
-    ("crates/larp-hle/src/screenfx.rs", 10),
-    ("crates/larp-hle/src/settings/pause.rs", 1),
-    ("crates/larp-hle/src/timecycle.rs", 1),
-    ("crates/larp-hle/src/ultrawide.rs", 8),
-    ("crates/larp-hle/src/vehicle.rs", 15),
-    ("crates/larp-loader/src/console_insn.rs", 8),
-    ("crates/larp-loader/src/fwpool.rs", 19),
-    ("crates/larp-loader/src/ps5_rumble.rs", 3),
-    ("crates/larp-loader/src/vehicle_notch.rs", 3),
-    ("crates/larp-native/src/native_input.rs", 1),
-    ("crates/larp-native/src/wardrobe.rs", 1),
-    ("crates/larp-recomp/src/alloc.rs", 4),
-    ("crates/larp-recomp/src/lookup.rs", 16),
-    ("crates/larp-recomp/src/render.rs", 9),
-    ("crates/larp-recomp/src/rt_build.rs", 48),
-    ("crates/larp-recomp/src/rt_ring.rs", 25),
-    ("crates/larp-recomp/src/spatial.rs", 8),
-    ("crates/larp-recomp/src/sync.rs", 2),
     ("crates/larp-shader/src/emit/by_hash/code.rs", 4),
     ("crates/larp-shader/src/emit/by_hash/code_amd.rs", 3),
     ("crates/larp-shader/src/emit/by_hash/stripped_gone.rs", 1),
@@ -83,40 +24,11 @@ const RAW_IMAGE_VA_ALLOWLIST: &[(&str, usize)] = &[
     ("crates/larp-shader/src/emit/fp16_probe.rs", 1),
 ];
 
-/// Current baseline for `(?:image_base|base)\s*\+\s*0x[0-9a-fA-F_]{4,}` (19 files, 197 hits).
-const BASE_PLUS_RVA_ALLOWLIST: &[(&str, usize)] = &[
-    ("apps/larp/src/hooks.rs", 8),
-    ("apps/larp/src/subrender_lpt.rs", 103),
-    ("crates/larp-bolt/src/rewrite.rs", 6),
-    ("crates/larp-gpu/src/heapfeed.rs", 1),
-    ("crates/larp-gpu/src/pieces.rs", 3),
-    ("crates/larp-gpu/src/regions.rs", 15),
-    ("crates/larp-gpu/src/rt.rs", 1),
-    ("crates/larp-gpu/src/safecopy.rs", 1),
-    ("crates/larp-gpu/src/shadow/radix.rs", 2),
-    ("crates/larp-gpu/src/shadow.rs", 26),
-    ("crates/larp-gpu/src/texevents.rs", 4),
-    ("crates/larp-gpu/src/watch.rs", 1),
-    ("crates/larp-hle/src/mapmouse.rs", 2),
-    ("crates/larp-loader/src/fwpool.rs", 13),
-    ("crates/larp-loader/src/hooks.rs", 2),
-    ("crates/larp-recomp/src/render.rs", 2),
-    ("crates/larp-recomp/src/rt_build.rs", 3),
-    ("crates/larp-recomp/src/rt_ring.rs", 1),
-    ("crates/larp-recomp/src/sync.rs", 3),
-];
+/// Current baseline for `(?:image_base|base)\s*\+\s*0x[0-9a-fA-F_]{4,}` (0 files, 0 hits).
+const BASE_PLUS_RVA_ALLOWLIST: &[(&str, usize)] = &[];
 
-/// Current baseline for `#[unsafe(naked)]` / `#[naked]` (8 files, 9 hits).
-const NAKED_ATTR_ALLOWLIST: &[(&str, usize)] = &[
-    ("apps/larp/src/baphomet.rs", 1),
-    ("apps/larp/src/hooks.rs", 2),
-    ("crates/larp-gpu/src/xepacing.rs", 1),
-    ("crates/larp-hle/src/joinwake.rs", 1),
-    ("crates/larp-hle/src/modules/gameinput/dualsense/limiter.rs", 1),
-    ("crates/larp-hle/src/modules/gameinput/dualsense/speaker.rs", 1),
-    ("crates/larp-hle/src/modules/gameinput/dualsense/watch.rs", 1),
-    ("crates/larp-hle/src/modules/waits.rs", 1),
-];
+/// Current baseline for `#[unsafe(naked)]` / `#[naked]` (0 files, 0 hits).
+const NAKED_ATTR_ALLOWLIST: &[(&str, usize)] = &[];
 
 #[inline]
 fn is_hex_or_underscore(b: u8) -> bool {

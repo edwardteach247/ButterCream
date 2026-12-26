@@ -39403,9 +39403,11 @@ fn sample_ram_pressure(
     let Some(m) = mem else {
         return (was_low, None);
     };
-    let min_free = m.commit_free.min(m.free);
+    let effective_commit =
+        crate::commit_pressure::usable_headroom_bytes(Some(m.commit_free)).unwrap_or(m.commit_free);
+    let min_free = effective_commit.min(m.free);
     let low = if was_low { min_free < 3 * GIB } else { min_free < 2 * GIB };
-    (low, Some((m.commit_free, m.free)))
+    (low, Some((effective_commit, m.free)))
 }
 
 fn ensure_housekeeping_worker() {

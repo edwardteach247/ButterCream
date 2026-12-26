@@ -832,7 +832,7 @@ impl BlasIndex {
             && prev_live_gen != 0
             && self.live_gen == prev_live_gen
             && !pages.is_empty()
-            && pages.len() <= 16
+            && pages.len() <= 64
             && total_n > 0
             && cur_cap >= desired_cap
             && (cur_cap == 64 || total_n.saturating_mul(8) >= cur_cap)
