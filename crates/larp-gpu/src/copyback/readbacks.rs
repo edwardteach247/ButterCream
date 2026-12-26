@@ -47,18 +47,12 @@ macro_rules! once {
 }
 
 /// Fast `AtomicU8`-cached gate for `LARP_AHEAD_UNBLOCK_READBACKS`
-/// (`0=uninit, 1=off, 2=on`; default ON, `0`/`false`/`off`/`no` disables).
+/// (`0=uninit, 1=off, 2=on`; baked-in default ON).
 /// When enabled (`17E-2`), `host::flight_effects()` excludes host-only
 /// `texture_backs` and on-demand-settled `readback_backs`, while [`locked`]
 /// waits on `crate::host::wait_for_readback_landed(sub)` whenever a read lock
 /// observes an in-flight copy in `rb.in_air`.
 static AHEAD_UNBLOCK_CACHE: AtomicU8 = AtomicU8::new(0);
-
-fn parse_ahead_unblock(val: Option<&str>) -> bool {
-    !val.is_some_and(|v| {
-        matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no")
-    })
-}
 
 #[cold]
 #[inline(never)]
@@ -1818,7 +1812,7 @@ pub(super) fn report(frames: f64) {
 
 #[cfg(test)]
 mod fast_hash_tests {
-    use super::{PopInAir, fast_hash256, parse_ahead_unblock};
+    use super::{PopInAir, fast_hash256};
     use std::collections::VecDeque;
     use std::sync::Mutex;
 
@@ -1834,20 +1828,6 @@ mod fast_hash_tests {
         assert_ne!(fast_hash256(&a), fast_hash256(&b));
         a.push(0);
         assert_ne!(fast_hash256(&a), fast_hash256(&a[..131]));
-    }
-
-    #[test]
-    fn parse_ahead_unblock_handles_default_and_falsy_values() {
-        assert!(parse_ahead_unblock(None));
-        assert!(parse_ahead_unblock(Some("1")));
-        assert!(parse_ahead_unblock(Some("true")));
-        assert!(parse_ahead_unblock(Some("yes")));
-        assert!(parse_ahead_unblock(Some("")));
-        assert!(!parse_ahead_unblock(Some("0")));
-        assert!(!parse_ahead_unblock(Some("false")));
-        assert!(!parse_ahead_unblock(Some("FALSE")));
-        assert!(!parse_ahead_unblock(Some(" off ")));
-        assert!(!parse_ahead_unblock(Some("No")));
     }
 
     #[test]

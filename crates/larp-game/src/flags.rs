@@ -716,7 +716,6 @@ define_larp_flags! {
     "LARP_RT_DROP_NEUTRAL_BUF" => FlagCategory::SafetySwitch,
     "LARP_DLSS_FG_PRECREATE" => FlagCategory::BurnIn { expires: "8.0" },
     "LARP_WARM_RAM_GATE" => FlagCategory::HwTier,
-    "LARP_POD_FRAME_COMPILER" => FlagCategory::BurnIn { expires: "8.0" },
     "LARP_POD_SKIP_WORKER_COM" => FlagCategory::BurnIn { expires: "8.0" },
     "LARP_LOCKFREE_QUEUE_RINGS" => FlagCategory::BurnIn { expires: "8.0" },
     "LARP_RG_CROSS_LIST" => FlagCategory::BurnIn { expires: "8.0" },
@@ -815,7 +814,8 @@ define_larp_flags! {
     "LARP_MDEI_DIRECT_NO_SOLO" => FlagCategory::BurnIn { expires: "8.0" },
     "LARP_MDEI_PASS_HOIST" => FlagCategory::BurnIn { expires: "8.0" },
     "LARP_MDEI_SCOPED_HAZARD" => FlagCategory::BurnIn { expires: "8.0" },
-    // Wave NS3-4 + NS3-6.1 runtime flags.
+    // Wave NS3-4 + NS3-6.1 runtime flags (`LARP_JOB_WAIT_MODE` defaults to
+    // `waitonaddress` after NS3-4.3 B2 ETW; `=futex` is the 1-release kill-switch).
     "LARP_JOB_WAIT_MODE" => FlagCategory::BurnIn { expires: "8.0" },
     "LARP_P78_DELTA_VERIFY" => FlagCategory::DiagOnly,
     "LARP_IMPULSE_WHEELS" => FlagCategory::BurnIn { expires: "8.0" },
