@@ -7831,13 +7831,16 @@ struct ZlibShard {
     map: std::collections::HashMap<ZlibKey, (Arc<[u8]>, bool)>,
     order: std::collections::VecDeque<ZlibKey>,
     bytes: usize,
-    /// 128-set × 4-way set-associative admission ring (512 slots/shard = 8192 total).
-    seen: [[u64; ZLIB_ADMIT_WAYS]; ZLIB_ADMIT_SETS],
-    seen_pos: [u8; ZLIB_ADMIT_SETS],
+    /// `ZLIB_ADMIT_SETS * (16 / active_shards)`-set × 4-way set-associative admission ring
+    /// (preserves `8192` total slots when `active_shards` narrows to `4` for large chunks).
+    seen: Vec<[u64; ZLIB_ADMIT_WAYS]>,
+    seen_pos: Vec<u8>,
 }
 
 struct ZlibRamCache {
     active_shards: usize,
+    max_entries_per_shard: usize,
+    admit_sets: usize,
     shard_budget: usize,
     ram_gib: Option<u64>,
     large_entry_enabled: bool,
@@ -7854,21 +7857,28 @@ impl ZlibRamCache {
 
     fn new_for_host(total_bytes: usize, ram_gib: Option<u64>, large_entry_enabled: bool) -> Self {
         let active_shards = zlib_cache_active_shards_for(total_bytes, ram_gib, large_entry_enabled);
+        let shard_scale = (ZLIB_CACHE_SHARDS / active_shards).max(1);
+        let max_entries_per_shard = ZLIB_CACHE_MAX_ENTRIES_PER_SHARD * shard_scale;
+        let admit_sets = ZLIB_ADMIT_SETS * shard_scale;
+        debug_assert!(admit_sets.is_power_of_two());
         let shard_budget = total_bytes / active_shards;
         Self {
             active_shards,
+            max_entries_per_shard,
+            admit_sets,
             shard_budget,
             ram_gib,
             large_entry_enabled,
             cached_bytes: AtomicUsize::new(0),
             release_pending: AtomicBool::new(false),
-            shards: std::array::from_fn(|_| {
+            shards: std::array::from_fn(|i| {
+                let sets = if i < active_shards { admit_sets } else { 0 };
                 Mutex::new(ZlibShard {
                     map: std::collections::HashMap::new(),
                     order: std::collections::VecDeque::new(),
                     bytes: 0,
-                    seen: [[0; ZLIB_ADMIT_WAYS]; ZLIB_ADMIT_SETS],
-                    seen_pos: [0; ZLIB_ADMIT_SETS],
+                    seen: vec![[0; ZLIB_ADMIT_WAYS]; sets],
+                    seen_pos: vec![0; sets],
                 })
             }),
         }
@@ -7928,7 +7938,7 @@ impl ZlibRamCache {
             return ZlibLookup::Hit(hit.clone());
         }
         let tag = Self::key_tag(key);
-        let set = ((tag >> 8) as usize) & (ZLIB_ADMIT_SETS - 1);
+        let set = ((tag >> 8) as usize) & (self.admit_sets - 1);
         let pos = (shard.seen_pos[set] as usize) & (ZLIB_ADMIT_WAYS - 1);
         let ways = &mut shard.seen[set];
         if ways[0] == tag || ways[1] == tag || ways[2] == tag || ways[3] == tag {
@@ -7960,7 +7970,7 @@ impl ZlibRamCache {
                 return;
             }
             while shard.bytes + len > self.shard_budget
-                || shard.order.len() >= ZLIB_CACHE_MAX_ENTRIES_PER_SHARD
+                || shard.order.len() >= self.max_entries_per_shard
             {
                 let Some(old_key) = shard.order.pop_front() else {
                     break;
@@ -8110,13 +8120,20 @@ fn zlib_ram_cache() -> &'static ZlibRamCache {
             .and_then(|v| v.trim().parse::<usize>().ok())
             .unwrap_or_else(|| default_zlib_cache_mb_scaled(ram, headroom, scale_on))
             .min(2048);
+        let active_shards = zlib_cache_active_shards_for(mb << 20, ram, large_on);
+        let shard_scale = (ZLIB_CACHE_SHARDS / active_shards).max(1);
+        let max_entries_per_shard = ZLIB_CACHE_MAX_ENTRIES_PER_SHARD * shard_scale;
+        let admit_slots_total = active_shards * ZLIB_ADMIT_SETS * shard_scale * ZLIB_ADMIT_WAYS;
         tracing::info!(
             mb,
             ram_gib = ?ram,
             headroom_gib = ?headroom,
             commit_scale = scale_on,
             large_entry = large_on,
-            active_shards = zlib_cache_active_shards_for(mb << 20, ram, large_on),
+            active_shards,
+            max_entries_per_shard,
+            max_entries_total = active_shards * max_entries_per_shard,
+            admit_slots_total,
             max_entry_mib = zlib_cache_max_entry_for_host(ram, current_pressure_low(), large_on) >> 20,
             "dstorage: in-memory second-chance CLOCK zlib chunk cache (LARP_INFLATE_CACHE_MB=0 disables)"
         );
@@ -9151,6 +9168,45 @@ mod queue_tests {
         assert!(matches!(cache.lookup_or_admit_at(&k, CHUNK, true), ZlibLookup::Skip));
         assert_eq!(cache.clear(), CHUNK as u64);
         assert_eq!(cache.cached_bytes.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn zlib_cache_preserves_entry_and_admit_capacity_with_fewer_shards() {
+        let wide = ZlibRamCache::new_for_host(512 << 20, Some(32), false);
+        assert_eq!(wide.active_shards, ZLIB_CACHE_SHARDS);
+        assert_eq!(wide.max_entries_per_shard, ZLIB_CACHE_MAX_ENTRIES_PER_SHARD);
+        assert_eq!(wide.admit_sets, ZLIB_ADMIT_SETS);
+
+        let narrow = ZlibRamCache::new_for_host(512 << 20, Some(32), true);
+        assert_eq!(narrow.active_shards, ZLIB_CACHE_MID_SHARDS);
+        assert_eq!(
+            narrow.active_shards * narrow.max_entries_per_shard,
+            wide.active_shards * wide.max_entries_per_shard
+        );
+        assert_eq!(
+            narrow.active_shards * narrow.admit_sets,
+            wide.active_shards * wide.admit_sets
+        );
+        assert_eq!(narrow.shards[0].lock().unwrap().seen.len(), 512);
+        assert!(narrow.shards[ZLIB_CACHE_MID_SHARDS].lock().unwrap().seen.is_empty());
+
+        // Regression guard: >4096 distinct small entries in a single shard of a 4-shard cache
+        // must all stay resident instead of prematurely evicting at the legacy 4096 cap.
+        let payload: Arc<[u8]> = Arc::from([7u8; 16]);
+        let mut inserted = 0usize;
+        let mut seed = 1u64;
+        while inserted < ZLIB_CACHE_MAX_ENTRIES_PER_SHARD + 200 {
+            let mut hash = [0u8; 32];
+            hash[..8].copy_from_slice(&seed.to_le_bytes());
+            let k = ZlibKey::Memory(hash, seed as u32);
+            seed += 1;
+            if narrow.shard_of(&k) == 0 {
+                narrow.insert_at(k, payload.clone(), false);
+                inserted += 1;
+            }
+        }
+        assert_eq!(narrow.shards[0].lock().unwrap().order.len(), inserted);
+        assert_eq!(narrow.cached_bytes.load(Ordering::Relaxed), inserted * 16);
     }
 
     #[test]
