@@ -665,7 +665,7 @@ pub fn record_draw92_copy(at: usize, bytes: usize) {
     if at == 0 || bytes == 0 {
         return;
     }
-    space::CONTIGUOUS_DRAW92_COPIES.fetch_add(1, Ordering::Relaxed);
+    space::record_draw92_copy_tls();
     if !CONTIGUOUS_ACTIVE.load(Ordering::Acquire) {
         return;
     }
@@ -791,6 +791,7 @@ pub fn turns_on_flip_end() {
     if !CONTIGUOUS_ACTIVE.load(Ordering::Acquire) {
         return;
     }
+    flush_wc();
     if let (Some(t), Some(win)) = (CONTIGUOUS_TURNS.get(), CONTIGUOUS_WINDOW.get()) {
         let sink = ContiguousCardSink(win);
         // SAFETY: `turns_init` received verified retail `1.0.2.1` RVAs.
@@ -800,6 +801,7 @@ pub fn turns_on_flip_end() {
 
 /// Snapshot of all six `FN2-MEM.3` Stage-0 counters.
 pub fn contiguous_stage0_stats() -> (u64, u64, u64, u64, u64, u64) {
+    space::flush_contig_tls_stats();
     let turns_snaps = CONTIGUOUS_TURNS
         .get()
         .map_or(0, |t| t.snapshots.load(Ordering::Relaxed));
@@ -6281,6 +6283,33 @@ mod tests {
         assert_eq!(subtract_covered_spans(120, 180, &covered, &mut out), 0);
         let n = subtract_covered_spans(50, 850, &covered, &mut out);
         assert_eq!(&out[..n], &[(50, 100), (200, 300), (400, 500), (600, 700), (800, 850)]);
+
+        // 8. Every upper-split write event outside FRAME_DONE marks `CachedSplit::lasting_dirty`.
+        let g = space::GRANULE as usize;
+        let own = vec![0x22u8; 4 * g];
+        let own_base = own.as_ptr() as usize;
+        let split = space::CachedSplit::new(own_base, 4 * g);
+        let _seed = split.whole_lasting_incremental_direct_with(own_base, 4 * g, |_, _| {});
+        for (idx, ev) in [
+            Event::Material,
+            Event::RecordPool,
+            Event::Layer,
+            Event::WriteBack,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let target = own_base + idx * g + 64;
+            route_contiguous_upper(target, target + 92, ev, None, |a, len| {
+                split.written_back_with(a, len, |_, _| {})
+            });
+        }
+        let mut dirty_runs = Vec::new();
+        let stats = split.whole_lasting_incremental_direct_with(own_base, 4 * g, |off, len| {
+            dirty_runs.push((off, len));
+        });
+        assert_eq!(dirty_runs, vec![(0, g), (g, g), (2 * g, g), (3 * g, g)]);
+        assert_eq!(stats.incremental_bytes, (4 * g) as u64);
     }
 
     #[test]

@@ -437,7 +437,17 @@ impl Disk {
 }
 
 fn open_at(path: &Path, whole: u64) -> io::Result<File> {
-    let mut file = OpenOptions::new().create(true).truncate(false).write(true).open(path)?;
+    let mut opts = OpenOptions::new();
+    opts.create(true).truncate(false).write(true);
+    // Single-writer guard (`113-build-z3r0` `6e2f3a6`): allow concurrent readers
+    // (including mmaps) while refusing a second process writing the same file.
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 1;
+        opts.share_mode(FILE_SHARE_READ);
+    }
+    let mut file = opts.open(path)?;
     // Truncate a torn tail, but not a file that already ends at `whole`: a
     // clean catalog may be mapped while its append runs, and Windows
     // refuses to truncate a mapped file. A clean file is only extended.
@@ -446,6 +456,35 @@ fn open_at(path: &Path, whole: u64) -> io::Result<File> {
     }
     file.seek(SeekFrom::Start(whole))?;
     Ok(file)
+}
+
+/// Appends `text` to `path` with single-writer protection (`FILE_SHARE_READ` on
+/// Windows) and truncates back to `end` if `write_all`/`sync_data` fails partway,
+/// preventing half-written entries from corrupting subsequent reads (`113-build-z3r0`
+/// `6e2f3a6`/`1a29dd7`).
+fn append_lines_checked(path: &Path, text: &str, sync: bool) -> io::Result<()> {
+    let mut opts = OpenOptions::new();
+    // Do not use `.append(true)`: Windows refuses `set_len` rollback on append handles.
+    opts.create(true).write(true).truncate(false);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 1;
+        opts.share_mode(FILE_SHARE_READ);
+    }
+    let mut file = opts.open(path)?;
+    let end = file.seek(SeekFrom::End(0))?;
+    let res = file.write_all(text.as_bytes()).and_then(|()| {
+        if sync {
+            file.sync_data()
+        } else {
+            Ok(())
+        }
+    });
+    if res.is_err() {
+        let _ = file.set_len(end);
+    }
+    res
 }
 
 fn buffered_writer<W: Write>(file: W) -> BufWriter<W> {
@@ -567,6 +606,7 @@ fn save_to(
         .collect();
     let new: Vec<_> = fresh.into_iter().filter(|(key, _)| !disk.keys.contains(key)).collect();
     let new_quads: Vec<_> = fresh_quads.into_iter().filter(|key| !disk.quads.contains(key)).collect();
+    let recent_used: Vec<String> = fresh_used.iter().map(ToString::to_string).collect();
     let new_used: Vec<_> = fresh_used.into_iter().filter(|key| !disk.used.contains(key)).collect();
     if !new_shaders.is_empty() {
         match append_shaders(&dir.join(SHADERS_FILE), disk.shaders_whole, &new_shaders) {
@@ -592,11 +632,8 @@ fn save_to(
     let count = new.len();
     disk.keys.extend(new.into_iter().map(|(key, _)| key));
     if !new_quads.is_empty() {
-        let written = OpenOptions::new().create(true).append(true).open(dir.join(QUADS_FILE)).and_then(|mut file| {
-            file.write_all(new_quads.iter().map(|key| format!("{key}\n")).collect::<String>().as_bytes())?;
-            file.sync_data()
-        });
-        match written {
+        let text = new_quads.iter().map(|key| format!("{key}\n")).collect::<String>();
+        match append_lines_checked(&dir.join(QUADS_FILE), &text, true) {
             Ok(()) => disk.quads.extend(new_quads),
             Err(e) => {
                 put_back(Vec::new(), Vec::new(), new_quads, new_used, fresh_dispatched);
@@ -605,10 +642,8 @@ fn save_to(
         }
     }
     if !new_used.is_empty() {
-        let written = OpenOptions::new().create(true).append(true).open(dir.join(USED_FILE)).and_then(|mut file| {
-            file.write_all(new_used.iter().map(|key| format!("{key}\n")).collect::<String>().as_bytes())
-        });
-        match written {
+        let text = new_used.iter().map(|key| format!("{key}\n")).collect::<String>();
+        match append_lines_checked(&dir.join(USED_FILE), &text, false) {
             Ok(()) => {
                 let added = new_used.len();
                 disk.used.extend(new_used);
@@ -619,6 +654,11 @@ fn save_to(
                 return Some(Err(e));
             }
         }
+    }
+    // Refresh ALL drawn keys from this flush (even ones already in `used-pipelines.txt`)
+    // so hot pipelines stay inside the rolling `LARP_RECENT_RUNS` preload window.
+    if !recent_used.is_empty() {
+        super::recent::note_used(dir, &recent_used);
     }
     if !fresh_dispatched.is_empty()
         && (!disk.dispatched_loaded || fresh_dispatched.iter().any(|key| !disk.dispatched.contains(key)))
@@ -1501,9 +1541,19 @@ pub(crate) fn quads() -> HashSet<String> {
     super::blobs::dir().map_or_else(HashSet::new, |dir| read_lines(dir, QUADS_FILE))
 }
 
-/// The keys of graphics pipelines actually drawn in earlier runs, kept
-/// resident at boot so first-draw PSO creation never stalls gameplay.
+/// The keys of graphics pipelines actually drawn in earlier runs, filtered by
+/// the rolling `LARP_RECENT_RUNS` window (`122-pandik` `b4a573f`, default `8`,
+/// `=0` disables) so startup preload RAM stays bounded across months of play.
 pub(crate) fn used() -> HashSet<String> {
+    super::blobs::dir().map_or_else(HashSet::new, |dir| {
+        super::recent::keep(dir, read_lines(dir, USED_FILE))
+    })
+}
+
+/// Unfiltered union of all graphics pipeline keys ever recorded in
+/// `used-pipelines.txt` (used by cache GC/pinning and `WarmDriverBlobsMode::All`
+/// so rolling preload caps never prune valid cached blobs).
+pub(crate) fn used_all() -> HashSet<String> {
     super::blobs::dir().map_or_else(HashSet::new, |dir| read_lines(dir, USED_FILE))
 }
 
@@ -2357,5 +2407,31 @@ mod tests {
         larp_shader::emit::set_host_ultra_gi_reflections(prev);
         assert_ne!(stamp_off, stamp_on, "created-rules.idx must refresh on ultra_gi_reflections toggle");
         assert_eq!(prof_off, prof_on, "global host_profile_hash must not bust all 87k shaders for 2 reflection shaders");
+    }
+
+    #[test]
+    fn append_lines_checked_blocks_concurrent_writer_and_preserves_clean_prefix() {
+        let scratch = registration_tests::TestDir::new();
+        let path = scratch.0.join("used-pipelines.txt");
+        append_lines_checked(&path, "aaaa\n", true).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "aaaa\n");
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let _holder = OpenOptions::new()
+                .write(true)
+                .share_mode(1)
+                .open(&path)
+                .unwrap();
+            assert!(
+                append_lines_checked(&path, "bbbb\n", false).is_err(),
+                "second writer must be refused while first holds FILE_SHARE_READ"
+            );
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "aaaa\n");
+        }
+
+        append_lines_checked(&path, "cccc\n", false).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "aaaa\ncccc\n");
     }
 }

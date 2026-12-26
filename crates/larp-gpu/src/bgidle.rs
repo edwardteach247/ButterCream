@@ -22,8 +22,8 @@ use windows_sys::Win32::System::Threading::{
     GetProcessAffinityMask, GetThreadDescription, GetThreadPriority, OpenThread, SetThreadAffinityMask,
     SetThreadInformation, SetThreadPriority, SetThreadPriorityBoost, THREAD_POWER_THROTTLING_CURRENT_VERSION,
     THREAD_POWER_THROTTLING_EXECUTION_SPEED, THREAD_POWER_THROTTLING_STATE, THREAD_PRIORITY_IDLE,
-    THREAD_QUERY_INFORMATION, THREAD_QUERY_LIMITED_INFORMATION, THREAD_SET_INFORMATION,
-    THREAD_SET_LIMITED_INFORMATION, ThreadPowerThrottling,
+    THREAD_PRIORITY_NORMAL, THREAD_QUERY_INFORMATION, THREAD_QUERY_LIMITED_INFORMATION,
+    THREAD_SET_INFORMATION, THREAD_SET_LIMITED_INFORMATION, ThreadPowerThrottling,
 };
 
 /// Seconds after the device was made at which new threads are looked for via
@@ -35,6 +35,27 @@ const TAIL_SCAN_INTERVAL_S: u64 = 60;
 
 /// Stage 0 counter: periodic sweeps deferred because a pipeline wait/boost was active.
 static DEFERRED_FOR_WAIT: AtomicU64 = AtomicU64::new(0);
+/// Stage 0 counter: Streamline `nv.sl.dlss_g.thread.flip-tracker` quieted while FG is off (`W20C-5`).
+static FLIP_TRACKER_QUIETED: AtomicU64 = AtomicU64::new(0);
+
+/// Streamline frame-generation flip-tracker spin thread name (`W20C-5`).
+const FLIP_TRACKER_THREAD: &str = "nv.sl.dlss_g.thread.flip-tracker";
+
+/// Whether `name` is Streamline's DLSS-G flip-tracker thread.
+pub(crate) fn is_flip_tracker_name(name: &str) -> bool {
+    name.trim().eq_ignore_ascii_case(FLIP_TRACKER_THREAD)
+}
+
+/// Whether a thread should be quieted as an idle FG flip-tracker spin thread.
+#[inline]
+fn should_quiet_flip_tracker(name: &str, fg_active: bool) -> bool {
+    !fg_active && is_flip_tracker_name(name)
+}
+
+#[inline]
+fn streamline_fg_active() -> bool {
+    crate::slfg::generating() > 0 || crate::slfg::asked_per_frame() > 0
+}
 
 #[inline]
 fn should_defer_clamp(fix_enabled: bool, wait_active: bool) -> bool {
@@ -224,6 +245,7 @@ struct Tracked {
     handle: ThreadHandle,
     name: String,
     module: String,
+    flip_tracker: bool,
 }
 
 fn open_thread(tid: u32) -> Option<ThreadHandle> {
@@ -351,8 +373,13 @@ fn run(wanted: Wanted) {
 
         tracked.retain(|t| is_thread_alive(t.handle.0));
 
+        let fg_active = streamline_fg_active();
         let mut pass = Pass::default();
         for t in &tracked {
+            if t.flip_tracker && fg_active {
+                restore_thread(t.handle.0);
+                continue;
+            }
             clamp_thread(t.handle.0, false, affinity_mask, &mut pass);
         }
 
@@ -383,6 +410,7 @@ fn run(wanted: Wanted) {
                 pinned = pass.pinned,
                 affinity_mask = %affinity_label,
                 bgidle_deferred_for_wait = DEFERRED_FOR_WAIT.load(Ordering::Relaxed),
+                flip_tracker_quieted = FLIP_TRACKER_QUIETED.load(Ordering::Relaxed),
                 unnamed_compiler_threads_left = pass.compiler_left,
                 threads = %summary_of(&tracked),
                 "LARP_D3D_BG_IDLE: the driver's background compile threads at idle priority"
@@ -484,6 +512,7 @@ fn thread_name(handle: HANDLE) -> String {
 fn scan(wanted: Wanted, tracked: &mut Vec<Tracked>, affinity_mask: Option<usize>, pass: &mut Pass) {
     // SAFETY: plain query.
     let me = unsafe { GetCurrentThreadId() };
+    let fg_active = streamline_fg_active();
     for id in thread_ids() {
         if id == me || tracked.iter().any(|t| t.tid == id) {
             continue;
@@ -492,28 +521,43 @@ fn scan(wanted: Wanted, tracked: &mut Vec<Tracked>, affinity_mask: Option<usize>
             continue;
         };
         let name = thread_name(handle.0);
-        let hit = if is_background_name(&name) {
+        let (hit, flip_tracker) = if is_background_name(&name) {
             let module = start_module(handle.0).map_or_else(|| "?".to_owned(), |m| file_name(&m).to_owned());
-            Some((name, module))
+            (Some((name, module)), false)
+        } else if should_quiet_flip_tracker(&name, fg_active) {
+            let module = start_module(handle.0).map_or_else(|| "?".to_owned(), |m| file_name(&m).to_owned());
+            FLIP_TRACKER_QUIETED.fetch_add(1, Ordering::Relaxed);
+            (Some((name, module)), true)
         } else if name.is_empty() {
             let module = start_module(handle.0);
             if let Some(m) = module.filter(|m| is_compiler_module(m)) {
                 if wanted == Wanted::NamedAndCompiler {
-                    Some(("unnamed".to_owned(), file_name(&m).to_owned()))
+                    (Some(("unnamed".to_owned(), file_name(&m).to_owned())), false)
                 } else {
                     pass.compiler_left += 1;
-                    None
+                    (None, false)
                 }
             } else {
-                None
+                (None, false)
             }
         } else {
-            None
+            (None, false)
         };
         if let Some((name, module)) = hit {
             clamp_thread(handle.0, true, affinity_mask, pass);
             pass.new += 1;
-            tracked.push(Tracked { tid: id, handle, name, module });
+            tracked.push(Tracked { tid: id, handle, name, module, flip_tracker });
+        }
+    }
+}
+
+/// Restores a previously quieted flip-tracker thread once Streamline FG turns back on.
+fn restore_thread(handle: HANDLE) {
+    // SAFETY: open thread handle with set rights.
+    unsafe {
+        if GetThreadPriority(handle) == THREAD_PRIORITY_IDLE {
+            let _ = SetThreadPriority(handle, THREAD_PRIORITY_NORMAL);
+            let _ = SetThreadPriorityBoost(handle, 0);
         }
     }
 }
@@ -734,5 +778,15 @@ mod tests {
         assert_eq!(maybe_defer_for_wait(true, true, &counter), Some(1));
         assert_eq!(maybe_defer_for_wait(true, true, &counter), Some(2));
         assert_eq!(counter.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn flip_tracker_quieted_only_when_fg_off() {
+        assert!(is_flip_tracker_name("nv.sl.dlss_g.thread.flip-tracker"));
+        assert!(is_flip_tracker_name(" NV.SL.DLSS_G.THREAD.FLIP-TRACKER "));
+        assert!(!is_flip_tracker_name("nv.sl.other"));
+        assert!(should_quiet_flip_tracker("nv.sl.dlss_g.thread.flip-tracker", false));
+        assert!(!should_quiet_flip_tracker("nv.sl.dlss_g.thread.flip-tracker", true));
+        assert!(!should_quiet_flip_tracker("D3D Background Thread", false));
     }
 }

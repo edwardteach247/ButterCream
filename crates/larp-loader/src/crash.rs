@@ -1135,6 +1135,31 @@ fn packs_rpf_hint(title_log: &str) -> Option<&'static str> {
     }
 }
 
+/// Checks whether an unexpected access-violation target `address` is a single
+/// flipped bit away (`bit >= 12`) from a live mapped region (`WL2-E1`, RAM/XMP/OC
+/// instability diagnostic). Skips null-page struct offsets (`< 64 KiB`) and `MAX`.
+fn one_bit_off(address: usize, is_mapped: impl Fn(usize) -> bool) -> Option<(usize, u32)> {
+    if address < 0x1_0000 || address == usize::MAX || is_mapped(address) {
+        return None;
+    }
+    for bit in 12..usize::BITS {
+        let candidate = address ^ (1usize << bit);
+        if candidate >= 0x1_0000 && candidate < 0x0000_8000_0000_0000 && is_mapped(candidate) {
+            return Some((candidate, bit));
+        }
+    }
+    None
+}
+
+fn one_bit_off_hint(address: usize) -> Option<String> {
+    let (candidate, bit) = one_bit_off(address, |addr| query(addr).is_some_and(|info| {
+        info.State == windows_sys::Win32::System::Memory::MEM_COMMIT
+    }))?;
+    Some(format!(
+        "hint: faulting address {address:#x} is 1 bit off (bit {bit}) from committed address {candidate:#x} — possible unstable RAM/XMP/EXPO or OC bit flip"
+    ))
+}
+
 /// # Safety
 /// See [`report_unhandled`].
 unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
@@ -1205,6 +1230,14 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
     }
     if let Some(why) = known {
         line(format!("  known stop: {why}"));
+    }
+    if code == EXCEPTION_ACCESS_VIOLATION
+        && record.NumberParameters >= 2
+        && watchdog.is_none()
+        && known.is_none()
+        && let Some(hint) = one_bit_off_hint(p[1])
+    {
+        line(format!("  {hint}"));
     }
     // A crash a refused commit may explain: the refusal and the system's
     // commit, with what the player can do, before the frames too (`W9A-9`).
@@ -2372,5 +2405,22 @@ mod w11_crash_tests {
         assert_eq!(parse_crash_exit_s(Some("0")), 0);
         assert_eq!(parse_crash_exit_s(Some(" 25 ")), 25);
         assert_eq!(parse_crash_exit_s(Some("bad")), DEFAULT_CRASH_EXIT_S);
+    }
+
+    #[test]
+    fn one_bit_off_detects_single_bit_flips_and_skips_null_or_multi_bit() {
+        let valid: usize = 0x0000_0002_3456_7000;
+        let is_mapped = |a: usize| a == valid;
+        // High non-canonical bit flip (e.g. bit 52) -> mapped canonical pointer.
+        let high_flip = valid ^ (1usize << 52);
+        assert_eq!(one_bit_off(high_flip, is_mapped), Some((valid, 52)));
+        // Lower page/address bit flip (bit 20).
+        let mid_flip = valid ^ (1usize << 20);
+        assert_eq!(one_bit_off(mid_flip, is_mapped), Some((valid, 20)));
+        // Null-page offset, usize::MAX, already-mapped, and 2-bit flip are ignored.
+        assert_eq!(one_bit_off(0x100, is_mapped), None);
+        assert_eq!(one_bit_off(usize::MAX, is_mapped), None);
+        assert_eq!(one_bit_off(valid, is_mapped), None);
+        assert_eq!(one_bit_off(valid ^ (1usize << 20) ^ (1usize << 24), is_mapped), None);
     }
 }

@@ -13,6 +13,16 @@ use std::sync::atomic::{AtomicU8, Ordering};
 pub use larp_bindless::*;
 use larp_ir_cmd::IrStream;
 
+#[path = "descriptor/direct_manifest.rs"]
+pub mod direct_manifest;
+
+pub use direct_manifest::{
+    DIRECT_MANIFEST_SHARDS, DirectManifestCache, DirectManifestRecord,
+    capture_last_direct_manifest, capture_last_direct_manifest_hex,
+    direct_sm66_bindless_enabled, lookup_direct_manifest, lookup_direct_manifest_record,
+    manifest_to_plan, parse_shader_hash_hex, register_direct_manifest, registered_manifest_count,
+};
+
 use crate::descriptor::indirection::{
     persistent_bindless_slot_count, persistent_bindless_table, persistent_borrow_tracker,
 };
@@ -28,6 +38,13 @@ pub fn verify_flush_enabled() -> bool {
 #[inline(always)]
 pub fn native_grc_flush_enabled() -> bool {
     matches!(active_flush_mode(), FlushMode::Native)
+}
+
+/// Returns `true` only when BOTH `LARP_NATIVE_GRC_FLUSH=1` and
+/// `LARP_DIRECT_SM66_BINDLESS=1` are enabled (opt-in until verified).
+#[inline(always)]
+pub fn direct_sm66_native_enabled() -> bool {
+    native_grc_flush_enabled() && direct_manifest::direct_sm66_bindless_enabled()
 }
 
 /// Returns `true` only when `LARP_NATIVE_GRC_FLUSH=1` AND at least one native
@@ -122,6 +139,13 @@ pub fn log_snapshot(context: &'static str) -> GrcFlushStatsSnapshot {
         borrow_cooldown_rejects = borrow.borrow_cooldown_rejects,
         borrow_word_mismatch_rejects = borrow.borrow_word_mismatch_rejects,
         null_rt_fallbacks = lifetime.null_rt_fallbacks,
+        direct_manifest_registered = s.direct_manifest_registered,
+        direct_manifest_hits = s.direct_manifest_hits,
+        direct_manifest_misses = s.direct_manifest_misses,
+        direct_cbvs_bound = s.direct_cbvs_bound,
+        direct_srvs_bound = s.direct_srvs_bound,
+        direct_uavs_bound = s.direct_uavs_bound,
+        direct_samplers_bound = s.direct_samplers_bound,
         "grc_flush stage0 summary"
     );
     s
@@ -268,6 +292,90 @@ pub fn emit_flush_to_pod_stream(
     count
 }
 
+/// Resolves RAGE table entries through `shader_hash`'s cached
+/// [`DirectBindingManifest`](larp_shader::emit::DirectBindingManifest) directly
+/// into SM 6.6 `ResourceDescriptorHeap` / `SamplerDescriptorHeap` indices and
+/// root CBV/SRV GPU VAs (honoring all 4 CoinTosser invariants), then emits into
+/// `stream` and bumps Stage 0 counters.
+///
+/// Fails closed (without incrementing `grc_flush_native_draws`) whenever either
+/// `LARP_NATIVE_GRC_FLUSH=1` or `LARP_DIRECT_SM66_BINDLESS=1` is off, when
+/// `shader_hash` lacks a cached manifest, or when resolution fails validation.
+pub fn resolve_and_emit_direct_flush(
+    shader_hash: u64,
+    entries: &[TableEntrySource],
+    compute: bool,
+    stream: &mut IrStream,
+) -> Result<(DirectResolvedBinding, u64), DirectFallbackReason> {
+    if !direct_sm66_native_enabled() {
+        return Err(DirectFallbackReason::Disabled);
+    }
+    resolve_and_emit_direct_flush_inner(
+        shader_hash,
+        entries,
+        compute,
+        stream,
+        persistent_bindless_table(),
+        persistent_borrow_tracker(),
+        &GLOBAL_COUNTERS,
+    )
+}
+
+fn resolve_and_emit_direct_flush_inner(
+    shader_hash: u64,
+    entries: &[TableEntrySource],
+    compute: bool,
+    stream: &mut IrStream,
+    table: &ShardedPersistentBindlessTable,
+    borrows: &BorrowTracker,
+    counters: &GrcFlushCounters,
+) -> Result<(DirectResolvedBinding, u64), DirectFallbackReason> {
+    let record = direct_manifest::lookup_direct_manifest_record(shader_hash)
+        .ok_or(DirectFallbackReason::ManifestMissing)?;
+    let (resolved, delta) =
+        resolve_direct_manifest_bindings(&record.plan, entries, table, Some(borrows))?;
+    let emitted = emit_direct_bindings_to_pod_stream(&resolved, compute, stream);
+    counters
+        .direct_cbvs_bound
+        .fetch_add(delta.cbvs_bound, Ordering::Relaxed);
+    counters
+        .direct_srvs_bound
+        .fetch_add(delta.srvs_bound, Ordering::Relaxed);
+    counters
+        .direct_uavs_bound
+        .fetch_add(delta.uavs_bound, Ordering::Relaxed);
+    counters
+        .direct_samplers_bound
+        .fetch_add(delta.samplers_bound, Ordering::Relaxed);
+    if emitted > 0 {
+        counters
+            .grc_flush_native_draws
+            .fetch_add(1, Ordering::Relaxed);
+    }
+    Ok((resolved, emitted))
+}
+
+/// Fail-closed native `grcContext::Flush` draw-bindings bridge called from
+/// `apps/larp/src/hooks.rs` when `LARP_NATIVE_GRC_FLUSH=1` AND
+/// `LARP_DIRECT_SM66_BINDLESS=1`. Returns `false` when no direct manifest is
+/// registered for the active draw program so the caller cleanly executes `orig`.
+pub fn try_native_draw_bindings(ctx: u64, _dirty: u64) -> bool {
+    if ctx == 0 || !direct_sm66_native_enabled() {
+        return false;
+    }
+    // Verified retail 1.0.2.1 offset (`FlushLayout::retail_1_0_2_1`): `draw_program = +0x12328`.
+    // SAFETY: `ctx` is a live `grcContext` pointer passed by the detoured draw-bindings hook.
+    let program = unsafe { (ctx as *const u8).add(0x12328).cast::<u64>().read_unaligned() };
+    if program == 0 {
+        return false;
+    }
+    // Probe the sharded manifest cache for Stage 0 hit/miss visibility; actual
+    // native bypass activates once a translated shader manifest is keyed to the
+    // draw program and full root/table entries are supplied via `NATIVE_FLUSH_SINKS`.
+    let _ = direct_manifest::lookup_direct_manifest_record(program);
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -335,5 +443,105 @@ mod tests {
         assert_eq!(resolve_flush_mode(None, None), FlushMode::Off);
         assert_eq!(resolve_flush_mode(Some("1"), Some("1")), FlushMode::Verify);
         assert_eq!(resolve_flush_mode(Some("0"), Some("1")), FlushMode::Native);
+    }
+
+    #[test]
+    fn direct_flush_bridge_fails_closed_without_manifest_and_updates_stage0_counters() {
+        let mut stream = IrStream::new(0, 0, 1);
+        let tbl = ShardedPersistentBindlessTable::new();
+        let bt = BorrowTracker::new(64);
+        let counters = GrcFlushCounters::new();
+
+        // Missing manifest fails closed without touching `grc_flush_native_draws`.
+        assert_eq!(
+            resolve_and_emit_direct_flush_inner(
+                0xBAD0_0000_0000_0001,
+                &[],
+                false,
+                &mut stream,
+                &tbl,
+                &bt,
+                &counters,
+            ),
+            Err(DirectFallbackReason::ManifestMissing)
+        );
+        assert_eq!(counters.grc_flush_native_draws.load(Ordering::Relaxed), 0);
+
+        // Register a real `DirectBindingManifest` and resolve it end-to-end.
+        let hash = 0xFACE_0000_0000_0042_u64;
+        let _ = register_direct_manifest(
+            hash,
+            larp_shader::emit::DirectBindingManifest {
+                stage: larp_shader::native::HwStage::Ps,
+                cbvs: vec![((0, 0), 128)],
+                root_srvs: vec![((0, 1), 129, 256)],
+                views: vec![((1, 0), 4, 2, 0)],
+                shared_from: Some(0),
+                bundle_raw: true,
+                unordered: vec![((2, 0), 3, 0x100b, 0)],
+                unordered_shift_base: 0,
+                sampler_runs: vec![(0, 5, 3)],
+                raw_shifts: vec![((0, 1), 0)],
+                dwords: 14,
+            },
+        );
+        let s_uav = tbl
+            .get_or_assign_for_object(0x7001, BindlessHeapKind::Resource, 30, 0x5000_0000, 1, 1)
+            .unwrap();
+        let _ = tbl
+            .get_or_assign_for_object(0x7002, BindlessHeapKind::Resource, 31, 0x6000_0000, 1, 1)
+            .unwrap();
+        let entries = [
+            TableEntrySource {
+                table_param: 0,
+                entry: 0,
+                gpu_va: 0x1000_0000,
+                ..Default::default()
+            },
+            TableEntrySource {
+                table_param: 0,
+                entry: 1,
+                gpu_va: 0x2000_0000,
+                ..Default::default()
+            },
+            TableEntrySource {
+                table_param: 1,
+                entry: 0,
+                view_key: 0x7002,
+                object_addr: 0x6000_0000,
+                ..Default::default()
+            },
+            TableEntrySource {
+                table_param: 2,
+                entry: 0,
+                view_key: 0x7001,
+                object_addr: 0x5000_0000,
+                expected_gen: s_uav.generation,
+                is_uav: true,
+                ..Default::default()
+            },
+        ];
+        let (resolved, emitted) = resolve_and_emit_direct_flush_inner(
+            hash,
+            &entries,
+            false,
+            &mut stream,
+            &tbl,
+            &bt,
+            &counters,
+        )
+        .expect("direct flush resolves registered manifest");
+        assert_eq!(emitted, 5);
+        assert_eq!(resolved.root_cbvs, vec![(8, 0x1000_0000)]);
+        assert_eq!(resolved.root_srvs, vec![(9, 0x2000_0000)]);
+        assert_eq!(resolved.uav_heap_slots, vec![(3, 30)]);
+        let snap = counters.snapshot(tbl.slot_count_u64());
+        assert_eq!(snap.grc_flush_native_draws, 1);
+        assert_eq!(snap.direct_cbvs_bound, 1);
+        assert_eq!(snap.direct_srvs_bound, 2);
+        assert_eq!(snap.direct_uavs_bound, 1);
+        assert_eq!(snap.direct_samplers_bound, 3);
+        // `try_native_draw_bindings` stays fail-closed on null ctx or default env flags.
+        assert!(!try_native_draw_bindings(0, 0));
     }
 }

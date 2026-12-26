@@ -88,6 +88,73 @@ const SDL_INIT_GAMEPAD: u32 = 0x2000;
 /// `SDL_HintPriority::SDL_HINT_OVERRIDE`: overrides environment variables
 /// (`W18A-8`, `02-larpcity b2d062162` GPL-3.0-or-later).
 const SDL_HINT_OVERRIDE: c_int = 2;
+/// Sony VID/PID pairs owned by `super::playstation`'s direct HID reader (`W18A-8`).
+const PS_IGNORE_DEVICES: &str = "0x054C/0x05C4,0x054C/0x09CC,0x054C/0x0BA0,0x054C/0x0CE6,0x054C/0x0DF2";
+/// Stage 0 counter: failed rumble-stop writes queued for immediate retry (`W19Q-3C`).
+static RUMBLE_STOP_RETRIES: AtomicU64 = AtomicU64::new(0);
+
+/// Merges Sony HID VID/PID pairs in front of any existing
+/// `SDL_GAMECONTROLLER_IGNORE_DEVICES` value, including `@file` references
+/// (`W18A-8`). Never logs the user's list or `@file` contents.
+fn build_ignore_devices_hint(
+    existing: Option<&str>,
+    read_file: impl FnOnce(&str) -> Option<String>,
+) -> CString {
+    let raw = existing.map(str::trim).unwrap_or("");
+    let resolved = if let Some(path) = raw.strip_prefix('@') {
+        read_file(path.trim()).unwrap_or_default()
+    } else {
+        raw.to_owned()
+    };
+    let tail = resolved.trim();
+    if tail.is_empty() {
+        return CString::new(PS_IGNORE_DEVICES).expect("static ASCII ignore list");
+    }
+    // Check whether the user's list consists purely of plain `0xVVVV/0xPPPP` pairs
+    // so we can drop redundant Sony entries cleanly while preserving unknown text verbatim.
+    let ours: Vec<&str> = PS_IGNORE_DEVICES.split(',').collect();
+    let is_plain_pair = |tok: &str| {
+        let Some((v, p)) = tok.split_once('/') else { return false };
+        let hex = |s: &str| {
+            s.strip_prefix("0x")
+                .or_else(|| s.strip_prefix("0X"))
+                .is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_hexdigit()))
+        };
+        hex(v) && hex(p)
+    };
+    let tokens: Vec<&str> = tail.split(',').map(str::trim).filter(|t| !t.is_empty()).collect();
+    let mut parts: Vec<String> = Vec::new();
+    if tokens.iter().all(|t| is_plain_pair(t)) {
+        for &pair in &ours {
+            if !tokens.iter().any(|t| t.eq_ignore_ascii_case(pair)) {
+                parts.push(pair.to_owned());
+            }
+        }
+        parts.extend(tokens.into_iter().map(str::to_owned));
+    } else {
+        // Put our pairs FIRST so an unfinished trailing `0x` in user text cannot swallow `/`.
+        parts.extend(ours.into_iter().map(str::to_owned));
+        parts.push(tail.to_owned());
+    }
+    let joined = parts.join(",").replace('\0', "");
+    CString::new(joined).unwrap_or_else(|_| CString::new(PS_IGNORE_DEVICES).expect("static ASCII ignore list"))
+}
+
+/// Returns whether a rumble write should remain queued for retry on the next tick:
+/// failed stop writes must retry (`W19Q-3C`) so motors cannot stay spinning.
+#[inline]
+fn next_rumble_state(stop: bool, sent: bool, speeds: (u16, u16), now: Instant) -> (Option<((u16, u16), Instant)>, bool) {
+    if stop {
+        if sent {
+            (None, false)
+        } else {
+            // Keep pending stop marked so next tick retries `(0, 0, 0)` immediately.
+            (Some(((0, 0), now - RUMBLE_RESEND)), true)
+        }
+    } else {
+        (Some((speeds, now)), false)
+    }
+}
 const SDL_JOYSTICK_CONNECTION_WIRELESS: c_int = 2;
 /// `SDL_GAMEPAD_BUTTON_BACK`: Xbox View, a DualSense's Create.
 const BACK: c_int = 4;
@@ -208,6 +275,7 @@ api! {
         get_real_gamepad_type: c"SDL_GetRealGamepadType" => unsafe extern "C" fn(Gamepad) -> c_int,
         get_gamepad_path: c"SDL_GetGamepadPath" => unsafe extern "C" fn(Gamepad) -> *const c_char,
         hid_open_path: c"SDL_hid_open_path" => unsafe extern "C" fn(*const c_char) -> *mut c_void,
+        hid_get_feature_report: c"SDL_hid_get_feature_report" => unsafe extern "C" fn(*mut c_void, *mut u8, usize) -> c_int,
         hid_write: c"SDL_hid_write" => unsafe extern "C" fn(*mut c_void, *const u8, usize) -> c_int,
         hid_close: c"SDL_hid_close" => unsafe extern "C" fn(*mut c_void) -> c_int,
     }
@@ -646,6 +714,13 @@ fn sdl() -> Result<(Api, String), String> {
         if super::playstation::mode() != super::playstation::Mode::Off {
             apply_hint(c"SDL_JOYSTICK_HIDAPI_PS4", c"0");
             apply_hint(c"SDL_JOYSTICK_HIDAPI_PS5", c"0");
+            let existing = std::env::var("SDL_GAMECONTROLLER_IGNORE_DEVICES").ok();
+            let merged = build_ignore_devices_hint(existing.as_deref(), |p| std::fs::read_to_string(p).ok());
+            apply_hint(c"SDL_GAMECONTROLLER_IGNORE_DEVICES", &merged);
+            tracing::info!(
+                had_existing = existing.is_some(),
+                "host pads: merged PlayStation VID/PID pairs into SDL_GAMECONTROLLER_IGNORE_DEVICES"
+            );
         }
         if super::switch::enabled() {
             apply_hint(c"SDL_JOYSTICK_HIDAPI_SWITCH", c"0");
@@ -1117,15 +1192,29 @@ impl Thread<'_> {
             // SAFETY: open gamepad.
             unsafe { f(gamepad) == SDL_JOYSTICK_CONNECTION_WIRELESS }
         });
+        let fw_version = path.as_ref().zip(self.api.hid_get_feature_report).and_then(|(p, get_feat)| {
+            let mut buf = [0u8; 64];
+            buf[0] = 0x20;
+            // SAFETY: valid NUL-terminated path and 64-byte feature-report buffer.
+            unsafe {
+                let dev = hid_open(p.as_ptr());
+                if dev.is_null() {
+                    return None;
+                }
+                let got = get_feat(dev, buf.as_mut_ptr(), buf.len());
+                hid_close(dev);
+                (got >= 46 && buf[0] == 0x20).then(|| u16::from_le_bytes([buf[44], buf[45]]))
+            }
+        });
         let hid = dualsense::Hid {
             open: hid_open,
             write: hid_write,
             close: hid_close,
         };
-        dualsense::opened(hid, path.clone(), bluetooth);
+        let enhanced = dualsense::opened(hid, path.clone(), bluetooth, fw_version);
         Some(DualSenseParity {
             motors: (0, 0),
-            output: dualsense::Output::default(),
+            output: dualsense::Output::new(bluetooth, enhanced),
             path,
         })
     }
@@ -1215,7 +1304,11 @@ impl Thread<'_> {
                         self.api.error()
                     );
                 }
-                pad.rumble = (!stop).then(|| (speeds, Instant::now()));
+                let (next_state, retry_stop) = next_rumble_state(stop, sent, speeds, Instant::now());
+                if retry_stop {
+                    RUMBLE_STOP_RETRIES.fetch_add(1, Ordering::Relaxed);
+                }
+                pad.rumble = next_state;
             }
 
             // 2. DualSense adaptive triggers + lightbar via SDL3 HIDAPI (never call trigger rumble).
@@ -1602,5 +1695,47 @@ mod throttle_tests {
         let mut clean = StuckButtons::default();
         assert_eq!(clean.filter(0), (0, false));
         assert_eq!(clean.filter(X), (X, false));
+    }
+
+    #[test]
+    fn ignore_devices_hint_merges_at_file_dedups_and_keeps_unfinished_tail() {
+        let none = build_ignore_devices_hint(None, |_| panic!("must not read"));
+        assert_eq!(none.to_str().unwrap(), PS_IGNORE_DEVICES);
+
+        // Plain pairs deduplicate case-insensitively without duplicating Sony pairs.
+        let dedup = build_ignore_devices_hint(
+            Some("0x054c/0x0ce6, 0x1234/0x5678"),
+            |_| panic!("must not read"),
+        );
+        let s = dedup.to_str().unwrap();
+        assert_eq!(s.matches("0x0ce6").count() + s.matches("0x0CE6").count(), 1);
+        assert!(s.ends_with("0x1234/0x5678"));
+
+        // `@file` reads the referenced file and merges Sony pairs ahead of arbitrary tail.
+        let mut seen_path = String::new();
+        let at_file = build_ignore_devices_hint(Some("@C:\\cfg\\ignore.txt"), |p| {
+            seen_path = p.to_owned();
+            Some("0xDEAD/".to_owned())
+        });
+        assert_eq!(seen_path, r"C:\cfg\ignore.txt");
+        let s = at_file.to_str().unwrap();
+        assert!(s.starts_with(PS_IGNORE_DEVICES));
+        assert!(s.ends_with("0xDEAD/"));
+
+        // Unreadable `@file` keeps Sony pairs intact.
+        let missing = build_ignore_devices_hint(Some("@missing.txt"), |_| None);
+        assert_eq!(missing.to_str().unwrap(), PS_IGNORE_DEVICES);
+    }
+
+    #[test]
+    fn failed_rumble_stop_stays_queued_for_immediate_retry() {
+        let now = Instant::now();
+        assert_eq!(next_rumble_state(true, true, (0, 0), now), (None, false));
+        let (state, retried) = next_rumble_state(true, false, (0, 0), now);
+        assert!(retried);
+        let ((low, high), sent_at) = state.expect("pending stop kept");
+        assert_eq!((low, high), (0, 0));
+        assert!(sent_at.elapsed() >= RUMBLE_RESEND);
+        assert_eq!(next_rumble_state(false, true, (100, 200), now), (Some(((100, 200), now)), false));
     }
 }

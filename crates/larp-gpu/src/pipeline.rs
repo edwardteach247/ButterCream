@@ -718,6 +718,7 @@ impl Shader {
                     }
                     let backing = if t.replaced || without { None } else { dxil_cache_path.take() };
                     t.seal_dxil(backing);
+                    let _ = crate::grc_flush::capture_last_direct_manifest_hex(&self.hash);
                     KEPT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     KEPT[3].fetch_add(t.dxil_len() as u64, std::sync::atomic::Ordering::Relaxed);
                 }
@@ -2517,6 +2518,7 @@ pub(crate) mod make;
 mod manifest;
 pub(crate) mod opening;
 pub mod precompile;
+pub(crate) mod recent;
 pub(crate) mod roots;
 pub use make::{
     making_on_this_thread, on_preload_exit, preload_done, prewarm_for_hashes,

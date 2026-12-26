@@ -27,29 +27,73 @@ use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows::core::Interface;
 
 /// Halfway between `D3D12_RESIDENCY_PRIORITY_NORMAL` (`0x7800_0000`) and
-/// `D3D12_RESIDENCY_PRIORITY_HIGH` (`0xA001_0000`).
-const PRIORITY_ELEVATED: D3D12_RESIDENCY_PRIORITY =
-    D3D12_RESIDENCY_PRIORITY(0x9000_0000_u32 as i32);
+/// `D3D12_RESIDENCY_PRIORITY_HIGH` (`0xA001_0000`). Keeping UAV at `HIGH` and
+/// RT/DSV strictly above `HIGH` (`W20A-7`) prevents WDDM from paging out hot
+/// writeable surfaces before streamed read-only textures.
+const PRIORITY_CRITICAL: D3D12_RESIDENCY_PRIORITY =
+    D3D12_RESIDENCY_PRIORITY(0xA101_0000_u32 as i32);
+/// Upper ceiling for `+10 MB` residency step bumps (strictly below `MAXIMUM` = `0xC800_0000`).
+const PRIORITY_STEP_CAP: u32 = 0xC000_0000;
+/// Size quantum (10 MiB) for stepping `>= HIGH` residency priority upward.
+const PRIORITY_STEP_BYTES: u64 = 10 * 1024 * 1024;
+/// Priority increment per [`PRIORITY_STEP_BYTES`] chunk (64 KiB steps fit 1000+ chunks under cap).
+const PRIORITY_STEP_DELTA: u32 = 0x0001_0000;
 
 /// A residency tier for a committed resource or heap.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Priority {
+    /// Hot render targets and depth-stencil surfaces (always strictly above `HIGH`).
     Critical,
+    /// Hot UAV surfaces (always `>= HIGH`).
     Elevated,
+    /// Cold upload/readback buffers.
     Low,
+    /// Minimum guaranteed residency priority.
     Minimum,
+    /// Non-critical eviction candidate (evicted before `Low`/`Normal` under pressure).
+    #[allow(dead_code)]
+    Last,
 }
 
 impl Priority {
     const fn raw(self) -> D3D12_RESIDENCY_PRIORITY {
         match self {
-            Self::Critical => D3D12_RESIDENCY_PRIORITY_HIGH,
-            Self::Elevated => PRIORITY_ELEVATED,
+            Self::Critical => PRIORITY_CRITICAL,
+            Self::Elevated => D3D12_RESIDENCY_PRIORITY_HIGH,
             Self::Low => D3D12_RESIDENCY_PRIORITY_LOW,
-            Self::Minimum => D3D12_RESIDENCY_PRIORITY_MINIMUM,
+            Self::Minimum | Self::Last => D3D12_RESIDENCY_PRIORITY_MINIMUM,
         }
     }
 }
+
+/// Steps `>= HIGH` priorities upward in 10 MiB increments (capped below
+/// `MAXIMUM`) so larger RT/DSV/UAV surfaces keep priority under WDDM pressure
+/// without exceeding the valid D3D12 range (`W20A-7`).
+fn stepped_priority(priority: Priority, bytes: u64) -> D3D12_RESIDENCY_PRIORITY {
+    let base = priority.raw().0 as u32;
+    let high = D3D12_RESIDENCY_PRIORITY_HIGH.0 as u32;
+    if base < high {
+        return priority.raw();
+    }
+    let steps = (bytes / PRIORITY_STEP_BYTES).min(64) as u32;
+    let bumped = base.saturating_add(steps.saturating_mul(PRIORITY_STEP_DELTA));
+    D3D12_RESIDENCY_PRIORITY(bumped.min(PRIORITY_STEP_CAP) as i32)
+}
+
+/// Never demotes an already-assigned priority (`W20A-7`).
+#[inline]
+fn never_demote(current: D3D12_RESIDENCY_PRIORITY, requested: D3D12_RESIDENCY_PRIORITY) -> D3D12_RESIDENCY_PRIORITY {
+    if (requested.0 as u32) < (current.0 as u32) {
+        current
+    } else {
+        requested
+    }
+}
+
+/// Stage 0 counter: `>= HIGH` priority calls issued with `W20A-7` stepping.
+static HIGH_STEPPED: AtomicU64 = AtomicU64::new(0);
+/// Stage 0 counter: attempted demotions blocked by [`never_demote`].
+static DEMOTIONS_BLOCKED: AtomicU64 = AtomicU64::new(0);
 
 /// Cleared once the runtime says it lacks `ID3D12Device1` or `SetResidencyPriority`.
 static SUPPORTED: AtomicBool = AtomicBool::new(true);
@@ -960,8 +1004,19 @@ pub(crate) fn set_resource(device: &ID3D12Device, resource: &ID3D12Resource, pri
     if !enabled() || !SUPPORTED.load(Ordering::Relaxed) {
         return;
     }
+    let bytes = if (priority.raw().0 as u32) >= (D3D12_RESIDENCY_PRIORITY_HIGH.0 as u32) {
+        // SAFETY: plain descriptor read on live committed resource.
+        let desc = unsafe { resource.GetDesc() };
+        desc.Width.saturating_mul(u64::from(desc.Height.max(1)))
+    } else {
+        0
+    };
+    let effective = stepped_priority(priority, bytes);
+    if (effective.0 as u32) >= (D3D12_RESIDENCY_PRIORITY_HIGH.0 as u32) {
+        HIGH_STEPPED.fetch_add(1, Ordering::Relaxed);
+    }
     if let Ok(pageable) = resource.cast::<ID3D12Pageable>() {
-        set_pageable(device, &pageable, priority);
+        set_pageable_raw(device, &pageable, effective, priority);
     }
 }
 
@@ -970,12 +1025,44 @@ pub(crate) fn set_heap(device: &ID3D12Device, heap: &ID3D12Heap, priority: Prior
     if !enabled() || !SUPPORTED.load(Ordering::Relaxed) {
         return;
     }
+    let bytes = if (priority.raw().0 as u32) >= (D3D12_RESIDENCY_PRIORITY_HIGH.0 as u32) {
+        // SAFETY: plain descriptor read on live heap.
+        unsafe { heap.GetDesc() }.SizeInBytes
+    } else {
+        0
+    };
+    let effective = stepped_priority(priority, bytes);
+    if (effective.0 as u32) >= (D3D12_RESIDENCY_PRIORITY_HIGH.0 as u32) {
+        HIGH_STEPPED.fetch_add(1, Ordering::Relaxed);
+    }
     if let Ok(pageable) = heap.cast::<ID3D12Pageable>() {
-        set_pageable(device, &pageable, priority);
+        set_pageable_raw(device, &pageable, effective, priority);
     }
 }
 
-fn set_pageable(device: &ID3D12Device, pageable: &ID3D12Pageable, priority: Priority) {
+/// Keeps a previously assigned `>= HIGH` priority if a caller tries to lower it.
+#[allow(dead_code)]
+pub(crate) fn raise_resource_monotonic(
+    device: &ID3D12Device,
+    resource: &ID3D12Resource,
+    previous: Priority,
+    requested: Priority,
+) -> Priority {
+    let kept = never_demote(previous.raw(), requested.raw());
+    if kept.0 != requested.raw().0 {
+        DEMOTIONS_BLOCKED.fetch_add(1, Ordering::Relaxed);
+        return previous;
+    }
+    set_resource(device, resource, requested);
+    requested
+}
+
+fn set_pageable_raw(
+    device: &ID3D12Device,
+    pageable: &ID3D12Pageable,
+    raw_priority: D3D12_RESIDENCY_PRIORITY,
+    priority: Priority,
+) {
     let Ok(device1) = device.cast::<ID3D12Device1>() else {
         if SUPPORTED.swap(false, Ordering::Relaxed) {
             tracing::info!("residency: no ID3D12Device1; default priorities stay");
@@ -983,7 +1070,7 @@ fn set_pageable(device: &ID3D12Device, pageable: &ID3D12Pageable, priority: Prio
         return;
     };
     let objects = [Some(pageable.clone())];
-    let priorities = [priority.raw()];
+    let priorities = [raw_priority];
     // SAFETY: one live object and one priority matching count 1.
     match unsafe { device1.SetResidencyPriority(1, objects.as_ptr(), priorities.as_ptr()) } {
         Ok(()) => {}
@@ -1001,6 +1088,7 @@ fn set_pageable(device: &ID3D12Device, pageable: &ID3D12Pageable, priority: Prio
                 tracing::debug!(
                     error = %e,
                     ?priority,
+                    raw = format_args!("{:#x}", raw_priority.0 as u32),
                     "residency: SetResidencyPriority failed (said once)"
                 );
             }
@@ -1034,16 +1122,30 @@ mod tests {
 
     #[test]
     fn tiers_in_order_within_guaranteed_range() {
-        let [min, low, normal, elevated, critical, max] = [
+        use windows::Win32::Graphics::Direct3D12::D3D12_RESIDENCY_PRIORITY_HIGH;
+        let [min, last, low, normal, high, elevated, critical, max] = [
             D3D12_RESIDENCY_PRIORITY_MINIMUM,
+            Priority::Last.raw(),
             Priority::Low.raw(),
             D3D12_RESIDENCY_PRIORITY_NORMAL,
+            D3D12_RESIDENCY_PRIORITY_HIGH,
             Priority::Elevated.raw(),
             Priority::Critical.raw(),
             D3D12_RESIDENCY_PRIORITY_MAXIMUM,
         ]
         .map(|p| p.0 as u32);
-        assert!(min < low && low < normal && normal < elevated && elevated < critical && critical < max);
+        assert!(min == last && last < low && low < normal && normal < high);
+        assert!(elevated >= high && critical > elevated && critical < max);
+        // W20A-7: +10 MiB steps keep >= HIGH surfaces monotonic and bounded under MAXIMUM.
+        let base_uav = super::stepped_priority(Priority::Elevated, 0).0 as u32;
+        let big_uav = super::stepped_priority(Priority::Elevated, 100 << 20).0 as u32;
+        let huge_rt = super::stepped_priority(Priority::Critical, 16 << 30).0 as u32;
+        assert_eq!(base_uav, high);
+        assert!(big_uav > base_uav && big_uav < max);
+        assert!(huge_rt > critical && huge_rt <= super::PRIORITY_STEP_CAP && huge_rt < max);
+        assert_eq!(super::stepped_priority(Priority::Low, 500 << 20).0 as u32, low);
+        assert_eq!(super::never_demote(Priority::Critical.raw(), Priority::Low.raw()).0 as u32, critical);
+        assert_eq!(super::never_demote(Priority::Elevated.raw(), Priority::Critical.raw()).0 as u32, critical);
     }
 
     #[test]

@@ -41,6 +41,13 @@ pub(crate) const CACHED_SPLIT_BYTES: u64 = 100 << 20;
 pub(crate) const FRAMES_BEFORE_FREE: u64 = 6;
 /// Cache-line width for non-temporal streaming writes into WC/ReBAR memory.
 const CACHE_LINE: usize = 64;
+/// Minimum span size for AVX non-temporal streaming stores + `_mm_sfence()`.
+/// Smaller WC writes (including `~183 B` `clwb_copy` and `92 B` `drawpacket`
+/// announcements) use plain write-combining `copy_nonoverlapping` so the CPU
+/// coalesces WC buffers naturally instead of stalling on `_mm_sfence()`.
+const WC_NT_MIN_BYTES: usize = 4096;
+/// Batch size before flushing thread-local high-frequency `clwb`/`draw92` counters.
+const CONTIG_TLS_FLUSH_CALLS: u64 = 256;
 /// Maximum retry loops in [`CachedSplit::whole_with`] if a writer never stops.
 const WHOLE_MAX_RETRIES: usize = 1000;
 
@@ -61,19 +68,119 @@ pub(crate) static CONTIG_WHOLE_LASTING_BYTES: AtomicU64 = AtomicU64::new(0);
 pub(crate) static CONTIG_LASTING_INCREMENTAL_BYTES: AtomicU64 = AtomicU64::new(0);
 pub(crate) static CONTIG_LASTING_SKIPPED_CLEAN_BYTES: AtomicU64 = AtomicU64::new(0);
 pub(crate) static CONTIG_LASTING_INITIAL_SEED_BYTES: AtomicU64 = AtomicU64::new(0);
+pub(crate) static CONTIG_LASTING_CLEAN_FAST_SKIPS: AtomicU64 = AtomicU64::new(0);
+pub(crate) static CONTIG_IPI_AVOIDED: AtomicU64 = AtomicU64::new(0);
 pub(crate) static CONTIG_DRAW92_DEDUPED: AtomicU64 = AtomicU64::new(0);
 static LAST_CONTIG_LOG_MS: AtomicU64 = AtomicU64::new(0);
 static CONTIG_LOG_EPOCH: OnceLock<Instant> = OnceLock::new();
 const CONTIG_STAGE0_LOG_INTERVAL_MS: u64 = 10_000;
 
+#[derive(Default)]
+struct ContigTlsStats {
+    clwb_bytes: u64,
+    clwb_wb_bytes: u64,
+    clwb_other_bytes: u64,
+    clwb_calls: u64,
+    draw92_copies: u64,
+    draw92_deduped: u64,
+    pending_events: u64,
+}
+
+impl ContigTlsStats {
+    #[inline]
+    fn flush(&mut self) {
+        if self.pending_events == 0 {
+            return;
+        }
+        if self.clwb_bytes != 0 {
+            CONTIGUOUS_CLWB_BYTES.fetch_add(self.clwb_bytes, Relaxed);
+            self.clwb_bytes = 0;
+        }
+        if self.clwb_wb_bytes != 0 {
+            CONTIG_CLWB_WRITEBACK_BYTES.fetch_add(self.clwb_wb_bytes, Relaxed);
+            self.clwb_wb_bytes = 0;
+        }
+        if self.clwb_other_bytes != 0 {
+            CONTIG_CLWB_OTHER_EVENT_BYTES.fetch_add(self.clwb_other_bytes, Relaxed);
+            self.clwb_other_bytes = 0;
+        }
+        if self.clwb_calls != 0 {
+            CONTIG_CLWB_CALLS.fetch_add(self.clwb_calls, Relaxed);
+            self.clwb_calls = 0;
+        }
+        if self.draw92_copies != 0 {
+            CONTIGUOUS_DRAW92_COPIES.fetch_add(self.draw92_copies, Relaxed);
+            self.draw92_copies = 0;
+        }
+        if self.draw92_deduped != 0 {
+            CONTIG_DRAW92_DEDUPED.fetch_add(self.draw92_deduped, Relaxed);
+            self.draw92_deduped = 0;
+        }
+        self.pending_events = 0;
+    }
+
+    #[inline]
+    fn maybe_flush(&mut self) {
+        self.pending_events += 1;
+        if self.pending_events >= CONTIG_TLS_FLUSH_CALLS {
+            self.flush();
+        }
+    }
+}
+
+impl Drop for ContigTlsStats {
+    fn drop(&mut self) {
+        self.flush();
+    }
+}
+
+thread_local! {
+    static CONTIG_TLS_STATS: RefCell<ContigTlsStats> = RefCell::new(ContigTlsStats::default());
+}
+
+/// Flushes this thread's batched `FN2-MEM.3` counters into the global atomics.
+#[inline]
+pub(crate) fn flush_contig_tls_stats() {
+    let _ = CONTIG_TLS_STATS.try_with(|c| {
+        if let Ok(mut st) = c.try_borrow_mut() {
+            st.flush();
+        }
+    });
+}
+
+#[inline]
+fn record_clwb_bytes_tls(bytes: u64) {
+    let _ = CONTIG_TLS_STATS.try_with(|c| {
+        if let Ok(mut st) = c.try_borrow_mut() {
+            st.clwb_bytes += bytes;
+            st.maybe_flush();
+        }
+    });
+}
+
+#[inline]
+pub(crate) fn record_draw92_copy_tls() {
+    let _ = CONTIG_TLS_STATS.try_with(|c| {
+        if let Ok(mut st) = c.try_borrow_mut() {
+            st.draw92_copies += 1;
+            st.maybe_flush();
+        }
+    });
+}
+
 #[inline]
 pub(crate) fn record_clwb_event(is_writeback: bool, bytes: u64) {
-    CONTIG_CLWB_CALLS.fetch_add(1, Relaxed);
-    if is_writeback {
-        CONTIG_CLWB_WRITEBACK_BYTES.fetch_add(bytes, Relaxed);
-    } else {
-        CONTIG_CLWB_OTHER_EVENT_BYTES.fetch_add(bytes, Relaxed);
-    }
+    let _ = CONTIG_TLS_STATS.try_with(|c| {
+        if let Ok(mut st) = c.try_borrow_mut() {
+            st.clwb_calls += 1;
+            if is_writeback {
+                st.clwb_wb_bytes += bytes;
+            } else {
+                st.clwb_other_bytes += bytes;
+            }
+            st.maybe_flush();
+        }
+    });
 }
 
 #[inline]
@@ -117,12 +224,18 @@ pub(crate) fn record_lasting_stats(stats: LastingCopyStats) {
 
 #[inline]
 pub(crate) fn record_draw92_deduped() {
-    CONTIG_DRAW92_DEDUPED.fetch_add(1, Relaxed);
+    let _ = CONTIG_TLS_STATS.try_with(|c| {
+        if let Ok(mut st) = c.try_borrow_mut() {
+            st.draw92_deduped += 1;
+            st.maybe_flush();
+        }
+    });
 }
 
 /// Logs a single 10s periodic `fn2_mem3_contig_stats` INFO breakdown with
 /// per-interval deltas so Stage 0 / `ETW infgpu` can verify zero double-copying.
 pub(crate) fn maybe_log_contig_stage0(win: &ContiguousWindow, turns_snapshots: u64) {
+    flush_contig_tls_stats();
     let now_ms = CONTIG_LOG_EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64;
     let prev = LAST_CONTIG_LOG_MS.load(Relaxed);
     if now_ms.saturating_sub(prev) < CONTIG_STAGE0_LOG_INTERVAL_MS {
@@ -144,6 +257,8 @@ pub(crate) fn maybe_log_contig_stage0(win: &ContiguousWindow, turns_snapshots: u
     let lasting_incremental_bytes = CONTIG_LASTING_INCREMENTAL_BYTES.swap(0, Relaxed);
     let lasting_skipped_clean_bytes = CONTIG_LASTING_SKIPPED_CLEAN_BYTES.swap(0, Relaxed);
     let lasting_initial_seed_bytes = CONTIG_LASTING_INITIAL_SEED_BYTES.swap(0, Relaxed);
+    let lasting_clean_fast_skips = CONTIG_LASTING_CLEAN_FAST_SKIPS.swap(0, Relaxed);
+    let ipi_avoided = CONTIG_IPI_AVOIDED.swap(0, Relaxed);
     let draw92_deduped = CONTIG_DRAW92_DEDUPED.swap(0, Relaxed);
     tracing::info!(
         interval_ms = now_ms.saturating_sub(prev),
@@ -157,6 +272,8 @@ pub(crate) fn maybe_log_contig_stage0(win: &ContiguousWindow, turns_snapshots: u
         lasting_incremental_bytes,
         lasting_skipped_clean_bytes,
         lasting_initial_seed_bytes,
+        lasting_clean_fast_skips,
+        ipi_avoided,
         draw92_deduped,
         whole_retries = win.cached.as_ref().map_or(0, CachedSplit::retries),
         cached_direct_wc = !win.cached_cpu_ptr.is_null(),
@@ -347,36 +464,29 @@ impl GranuleTracker {
     }
 }
 
-/// Cache-line-isolated count of in-flight `whole_*` bulk copies so
-/// [`CachedSplit::written_back_with`] skips `SeqCst` RMWs on `pieces[]` when
-/// no bulk copy is active, paired with `FlushProcessWriteBuffers()` on entry.
+/// Cache-line-isolated per-64-KiB-granule generation counter (`121-cointosser`
+/// `cached.rs` ordering): eliminates false sharing between adjacent granules
+/// without issuing OS-wide `FlushProcessWriteBuffers()` IPIs on bulk copies.
 #[repr(align(64))]
-struct WholeActiveSlot(AtomicU32);
+struct PieceSlot(AtomicU32);
 
-struct WholeActiveGuard<'a>(&'a AtomicU32);
+/// RAII flag indicating an incremental `LASTING` drain is currently clearing
+/// dirty flags or copying granules, so concurrent unlocked clean fast-path
+/// callers serialize through `lasting_sync_lock` instead of returning early.
+struct InProgressGuard<'a>(&'a AtomicU32);
 
-impl<'a> WholeActiveGuard<'a> {
+impl<'a> InProgressGuard<'a> {
     #[inline]
     fn enter(flag: &'a AtomicU32) -> Self {
-        flag.fetch_add(1, SeqCst);
-        #[cfg(windows)]
-        // SAFETY: asymmetric Dekker barrier — drains all active cores' store
-        // buffers so any prior title-RAM write whose `written_back_with` saw
-        // `whole_active == 0` is globally visible before `whole_*` reads
-        // `pieces[]` or title RAM.
-        unsafe {
-            windows_sys::Win32::System::Threading::FlushProcessWriteBuffers();
-        }
-        #[cfg(not(windows))]
-        std::sync::atomic::fence(SeqCst);
+        flag.store(1, Release);
         Self(flag)
     }
 }
 
-impl Drop for WholeActiveGuard<'_> {
+impl Drop for InProgressGuard<'_> {
     #[inline]
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Release);
+        self.0.store(0, Release);
     }
 }
 
@@ -410,7 +520,7 @@ fn with_whole_scratch<R>(f: impl FnOnce(&mut WholeScratch) -> R) -> R {
 pub(crate) struct CachedSplit {
     own_start: usize,
     len: usize,
-    pieces: Box<[AtomicU32]>,
+    pieces: Box<[PieceSlot]>,
     /// Per-64-KiB-granule dirty flag marked by `written_back_with` (zero RMW
     /// when already dirty) and cleared before incremental `LASTING` sync copies.
     lasting_dirty: Box<[AtomicU8]>,
@@ -418,18 +528,20 @@ pub(crate) struct CachedSplit {
     /// unseeded (or reset) so the next `whole_lasting_incremental_*` seeds whole.
     lasting_seed_start: AtomicUsize,
     lasting_seed_len: AtomicUsize,
+    /// Non-zero while an incremental `LASTING` drain is clearing dirty flags or
+    /// copying granules under `lasting_sync_lock`.
+    lasting_in_progress: AtomicU32,
     /// Serializes incremental `LASTING` drain consumers so a concurrent
     /// `turns_on_flip_end()` cannot observe cleared dirty bits and return before
     /// an in-progress dirty-granule copy finishes.
     lasting_sync_lock: Mutex<()>,
-    whole_active: WholeActiveSlot,
     again: AtomicU64,
 }
 
 impl CachedSplit {
     pub(crate) fn new(own_start: usize, len: usize) -> Self {
         let blocks = len.div_ceil(GRANULE as usize).max(1);
-        let pieces = (0..blocks).map(|_| AtomicU32::new(0)).collect();
+        let pieces = (0..blocks).map(|_| PieceSlot(AtomicU32::new(0))).collect();
         let lasting_dirty = (0..blocks).map(|_| AtomicU8::new(1)).collect();
         Self {
             own_start,
@@ -438,8 +550,8 @@ impl CachedSplit {
             lasting_dirty,
             lasting_seed_start: AtomicUsize::new(0),
             lasting_seed_len: AtomicUsize::new(0),
+            lasting_in_progress: AtomicU32::new(0),
             lasting_sync_lock: Mutex::new(()),
-            whole_active: WholeActiveSlot(AtomicU32::new(0)),
             again: AtomicU64::new(0),
         }
     }
@@ -461,9 +573,9 @@ impl CachedSplit {
 
     /// Records a targeted `clwb` / `draw92` write inside `[own_start, own_start + len)`,
     /// marks touched 64 KiB granules dirty for incremental `LASTING` sync (zero RMW
-    /// when already dirty), bumps touched block counters with `SeqCst` when a bulk
-    /// `whole_*` copy is active (avoiding cross-core `LOCK XADD` ping-pong on the
-    /// 99% idle path), and invokes `copy(off, n)`.
+    /// when already dirty), bumps touched cache-line-isolated `pieces[]` generation
+    /// counters with `SeqCst` (`121-cointosser` `cached.rs` ordering — zero OS-wide
+    /// `FlushProcessWriteBuffers()` IPIs!), and invokes `copy(off, n)`.
     pub(crate) fn written_back_with(&self, at: usize, bytes: usize, copy: impl FnOnce(usize, usize)) -> bool {
         let Some((off, n)) = self.inside(at, bytes) else {
             return false;
@@ -472,28 +584,24 @@ impl CachedSplit {
         let last = (off + n - 1) / GRANULE as usize;
         for d in &self.lasting_dirty[first..=last] {
             if d.load(Relaxed) == 0 {
-                d.store(1, Relaxed);
+                d.store(1, Release);
             }
         }
-        #[cfg(windows)]
-        // Ordered against `WholeActiveGuard::enter()`'s `FlushProcessWriteBuffers()`.
-        std::sync::atomic::compiler_fence(SeqCst);
-        #[cfg(not(windows))]
-        std::sync::atomic::fence(SeqCst);
-        if self.whole_active.0.load(Acquire) != 0 {
-            for p in &self.pieces[first..=last] {
-                p.fetch_add(1, SeqCst);
-            }
+        // Strictly ordered before `copy(off, n)`: any concurrent `whole_*` copy
+        // either observes our prior title-RAM write via `Acquire` or detects the
+        // generation bump after `_mm_mfence()` and retries the granule.
+        for p in &self.pieces[first..=last] {
+            p.0.fetch_add(1, SeqCst);
         }
         copy(off, n);
-        CONTIGUOUS_CLWB_BYTES.fetch_add(n as u64, Relaxed);
+        record_clwb_bytes_tls(n as u64);
         true
     }
 
     /// Zero-allocation direct-WC bulk copy path (`121-cointosser` `cached.rs`):
-    /// iterates `64 KiB` granules strictly in place (no `Vec` allocations and no
-    /// coalesced slice building), executing `_mm_mfence` after each granule and
-    /// retrying only granules whose counter bumped during the copy.
+    /// iterates `64 KiB` granules strictly in place (no `Vec` allocations, no
+    /// OS-wide `FlushProcessWriteBuffers()` IPIs), executing `_mm_mfence` after
+    /// each granule and retrying only granules whose counter bumped during copy.
     pub(crate) fn whole_direct_with(
         &self,
         at: usize,
@@ -503,7 +611,7 @@ impl CachedSplit {
         let Some((off, n)) = self.inside(at, bytes) else {
             return 0;
         };
-        let _active = WholeActiveGuard::enter(&self.whole_active.0);
+        CONTIG_IPI_AVOIDED.fetch_add(1, Relaxed);
         let end = off + n;
         let mut from = off;
         let mut copied_total = 0usize;
@@ -511,7 +619,7 @@ impl CachedSplit {
             let block_idx = from / GRANULE as usize;
             let to = ((block_idx + 1) * GRANULE as usize).min(end);
             let len = to - from;
-            let block = &self.pieces[block_idx];
+            let block = &self.pieces[block_idx].0;
             for _ in 0..WHOLE_MAX_RETRIES {
                 let before = block.load(Acquire);
                 copy(from, len);
@@ -535,9 +643,9 @@ impl CachedSplit {
 
     /// Copies a bulk region (FH1–FH3 or lasting world data) in `64 KiB` granules,
     /// coalescing contiguous dirty spans into one batch per submission using
-    /// thread-local scratch buffers (zero steady-state heap allocations),
-    /// executing `_mm_mfence` after each batch, and retrying ONLY granules whose
-    /// counter bumped concurrently during `clwb`.
+    /// thread-local scratch buffers (zero steady-state heap allocations, zero
+    /// `FlushProcessWriteBuffers()` IPIs), executing `_mm_mfence` after each
+    /// batch, and retrying ONLY granules whose counter bumped concurrently.
     pub(crate) fn whole_batched_with(
         &self,
         at: usize,
@@ -547,7 +655,7 @@ impl CachedSplit {
         let Some((off, n)) = self.inside(at, bytes) else {
             return 0;
         };
-        let _active = WholeActiveGuard::enter(&self.whole_active.0);
+        CONTIG_IPI_AVOIDED.fetch_add(1, Relaxed);
         let end = off + n;
         let copied_total = with_whole_scratch(|s| {
             s.pending.clear();
@@ -566,7 +674,7 @@ impl CachedSplit {
                 s.befores.clear();
                 s.coalesced.clear();
                 for &(block_idx, g_off, g_len) in &s.pending {
-                    s.befores.push(self.pieces[block_idx].load(Acquire));
+                    s.befores.push(self.pieces[block_idx].0.load(Acquire));
                     copied_total = copied_total.saturating_add(g_len);
                     if let Some(last) = s.coalesced.last_mut()
                         && last.0 + last.1 == g_off
@@ -584,7 +692,7 @@ impl CachedSplit {
                 }
                 s.next_pending.clear();
                 for (&item, &before) in s.pending.iter().zip(&s.befores) {
-                    if self.pieces[item.0].load(Acquire) != before {
+                    if self.pieces[item.0].0.load(Acquire) != before {
                         self.again.fetch_add(1, Relaxed);
                         s.next_pending.push(item);
                     }
@@ -618,8 +726,14 @@ impl CachedSplit {
 
     /// Incrementally syncs `LASTING` (`gpupool`) in `64 KiB` granules on the
     /// direct-WC path: seeds the entire span on first sight or span change/reset,
-    /// and thereafter copies ONLY granules marked dirty by `written_back_with`
-    /// while skipping clean granules with zero atomic writes or `_mm_mfence`.
+    /// fast-skips clean turns with zero locks/fences/IPIs before touching
+    /// `lasting_sync_lock`, and copies ONLY granules marked dirty by
+    /// `written_back_with`.
+    ///
+    /// Note: `route_contiguous_upper` subtracts `FRAME_DONE_COPIED[3]` from
+    /// `FRAME_DONE`'s `orig()` `Event::WriteBack(LASTING)`, so `visual-guard`
+    /// must verify `LARP_CONTIGUOUS_LASTING_INCREMENTAL=1` vs `=0` before
+    /// promoting `LARP_CONTIGUOUS_GFX_HEAP=1`.
     pub(crate) fn whole_lasting_incremental_direct_with(
         &self,
         at: usize,
@@ -629,10 +743,36 @@ impl CachedSplit {
         let Some((off, n)) = self.inside(at, bytes) else {
             return LastingCopyStats::default();
         };
+        let first = off / GRANULE as usize;
+        let last = (off + n - 1) / GRANULE as usize;
+        // Zero-lock, zero-fence, zero-IPI clean fast path. Check `lasting_in_progress`
+        // strictly AFTER reading seed bounds and dirty flags so a concurrent drain
+        // that just cleared a dirty bit forces serialization via `lasting_sync_lock`.
+        if self.lasting_seed_len.load(Acquire) == n
+            && self.lasting_seed_start.load(Acquire) == off
+            && self.lasting_dirty[first..=last].iter().all(|d| d.load(Acquire) == 0)
+            && self.lasting_in_progress.load(Acquire) == 0
+        {
+            CONTIG_LASTING_CLEAN_FAST_SKIPS.fetch_add(1, Relaxed);
+            CONTIG_IPI_AVOIDED.fetch_add(1, Relaxed);
+            return LastingCopyStats {
+                skipped_clean_bytes: n as u64,
+                ..Default::default()
+            };
+        }
         let _sync = self.lasting_sync_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let _active = WholeActiveGuard::enter(&self.whole_active.0);
         let is_seed =
             self.lasting_seed_len.load(Acquire) != n || self.lasting_seed_start.load(Acquire) != off;
+        if !is_seed && self.lasting_dirty[first..=last].iter().all(|d| d.load(Acquire) == 0) {
+            CONTIG_LASTING_CLEAN_FAST_SKIPS.fetch_add(1, Relaxed);
+            CONTIG_IPI_AVOIDED.fetch_add(1, Relaxed);
+            return LastingCopyStats {
+                skipped_clean_bytes: n as u64,
+                ..Default::default()
+            };
+        }
+        let _in_prog = InProgressGuard::enter(&self.lasting_in_progress);
+        CONTIG_IPI_AVOIDED.fetch_add(1, Relaxed);
         let end = off + n;
         let mut from = off;
         let mut copied_total = 0usize;
@@ -647,7 +787,7 @@ impl CachedSplit {
                 continue;
             }
             let _ = self.lasting_dirty[block_idx].swap(0, AcqRel);
-            let block = &self.pieces[block_idx];
+            let block = &self.pieces[block_idx].0;
             for _ in 0..WHOLE_MAX_RETRIES {
                 let before = block.load(Acquire);
                 copy(from, len);
@@ -696,10 +836,33 @@ impl CachedSplit {
         let Some((off, n)) = self.inside(at, bytes) else {
             return LastingCopyStats::default();
         };
+        let first = off / GRANULE as usize;
+        let last = (off + n - 1) / GRANULE as usize;
+        if self.lasting_seed_len.load(Acquire) == n
+            && self.lasting_seed_start.load(Acquire) == off
+            && self.lasting_dirty[first..=last].iter().all(|d| d.load(Acquire) == 0)
+            && self.lasting_in_progress.load(Acquire) == 0
+        {
+            CONTIG_LASTING_CLEAN_FAST_SKIPS.fetch_add(1, Relaxed);
+            CONTIG_IPI_AVOIDED.fetch_add(1, Relaxed);
+            return LastingCopyStats {
+                skipped_clean_bytes: n as u64,
+                ..Default::default()
+            };
+        }
         let _sync = self.lasting_sync_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let _active = WholeActiveGuard::enter(&self.whole_active.0);
         let is_seed =
             self.lasting_seed_len.load(Acquire) != n || self.lasting_seed_start.load(Acquire) != off;
+        if !is_seed && self.lasting_dirty[first..=last].iter().all(|d| d.load(Acquire) == 0) {
+            CONTIG_LASTING_CLEAN_FAST_SKIPS.fetch_add(1, Relaxed);
+            CONTIG_IPI_AVOIDED.fetch_add(1, Relaxed);
+            return LastingCopyStats {
+                skipped_clean_bytes: n as u64,
+                ..Default::default()
+            };
+        }
+        let _in_prog = InProgressGuard::enter(&self.lasting_in_progress);
+        CONTIG_IPI_AVOIDED.fetch_add(1, Relaxed);
         let end = off + n;
         let (copied_total, skipped_clean) = with_whole_scratch(|s| {
             s.pending.clear();
@@ -725,7 +888,7 @@ impl CachedSplit {
                 s.befores.clear();
                 s.coalesced.clear();
                 for &(block_idx, g_off, g_len) in &s.pending {
-                    s.befores.push(self.pieces[block_idx].load(Acquire));
+                    s.befores.push(self.pieces[block_idx].0.load(Acquire));
                     copied_total = copied_total.saturating_add(g_len);
                     if let Some(last) = s.coalesced.last_mut()
                         && last.0 + last.1 == g_off
@@ -743,7 +906,7 @@ impl CachedSplit {
                 }
                 s.next_pending.clear();
                 for (&item, &before) in s.pending.iter().zip(&s.befores) {
-                    if self.pieces[item.0].load(Acquire) != before {
+                    if self.pieces[item.0].0.load(Acquire) != before {
                         self.again.fetch_add(1, Relaxed);
                         s.next_pending.push(item);
                     }
@@ -789,6 +952,16 @@ impl CachedSplit {
 /// `from` and `to` are valid non-overlapping spans of `bytes` bytes.
 pub(crate) unsafe fn stream_copy_wc_unfenced(from: *const u8, to: *mut u8, bytes: usize) -> bool {
     if bytes == 0 {
+        return false;
+    }
+    if bytes < WC_NT_MIN_BYTES {
+        // Plain WC stores coalesce naturally across back-to-back tiny
+        // `clwb_copy` / `draw92` writes without partial-WCB NT stalls or
+        // per-call `_mm_sfence()` drains.
+        // SAFETY: caller guarantees valid non-overlapping buffers.
+        unsafe {
+            std::ptr::copy_nonoverlapping(from, to, bytes);
+        }
         return false;
     }
     let head = (from as usize).wrapping_neg() % CACHE_LINE;
@@ -1365,7 +1538,7 @@ impl ContiguousWindow {
                 let dst_off = self.rebar_bytes + (base_off + at) as u64;
                 // SAFETY: `src` is inside cached host RAM split; `cursor + step <= staging_cap`.
                 unsafe {
-                    if step >= CACHE_LINE * 2 {
+                    if step >= WC_NT_MIN_BYTES {
                         stream_copy_wc(src, st.staging_ptr.add(cursor), step);
                     } else {
                         std::ptr::copy_nonoverlapping(src, st.staging_ptr.add(cursor), step);
@@ -1647,7 +1820,9 @@ mod tests {
         assert_eq!(s1.skipped_clean_bytes, 0);
         assert!(card[G..LEN].iter().all(|&b| b == 0x11));
 
-        // 2. Subsequent clean turn skips all 3 granules with zero copies.
+        // 2. Subsequent clean turn skips all 3 granules via zero-lock fast path.
+        let fast_before = CONTIG_LASTING_CLEAN_FAST_SKIPS.load(Relaxed);
+        let ipi_before = CONTIG_IPI_AVOIDED.load(Relaxed);
         let mut copied_spans = Vec::new();
         let s2 = split.whole_lasting_incremental_direct_with(lasting_addr, lasting_len, |off, n| {
             copied_spans.push((off, n));
@@ -1656,10 +1831,12 @@ mod tests {
         assert_eq!(s2.initial_seed_bytes, 0);
         assert_eq!(s2.incremental_bytes, 0);
         assert_eq!(s2.skipped_clean_bytes, lasting_len as u64);
+        assert!(CONTIG_LASTING_CLEAN_FAST_SKIPS.load(Relaxed) > fast_before);
+        assert!(CONTIG_IPI_AVOIDED.load(Relaxed) > ipi_before);
 
-        // 3. A clwb touching only granule 2 marks ONLY granule 2 dirty (idle path skips pieces[]).
+        // 3. A clwb touching only granule 2 marks ONLY granule 2 dirty and bumps pieces[2].
         assert!(split.written_back_with(base + 2 * G + 64, 92, |_, _| {}));
-        assert_eq!(split.pieces[2].load(Relaxed), 0);
+        assert_eq!(split.pieces[2].0.load(Relaxed), 1);
         let s3 = split.whole_lasting_incremental_direct_with(lasting_addr, lasting_len, |off, n| {
             copied_spans.push((off, n));
         });
@@ -1725,17 +1902,19 @@ mod tests {
     }
 
     #[test]
-    fn whole_direct_retries_dirty_granule_and_skips_piece_bump_when_idle() {
+    fn whole_direct_retries_dirty_granule_and_bumps_piece_generation_without_ipi() {
         const LEN: usize = 3 * GRANULE as usize;
         let own = vec![0x33u8; LEN];
         let mut card = vec![0u8; LEN];
         let base = own.as_ptr() as usize;
         let split = CachedSplit::new(base, LEN);
 
-        // Idle path (`whole_active == 0`): `written_back_with` skips bumping `pieces[]`.
+        // `121-cointosser` ordering: `written_back_with` always bumps `pieces[]`
+        // so `whole_direct_with` never issues OS-wide `FlushProcessWriteBuffers()`.
         assert!(split.written_back_with(base + 16, 92, |_, _| {}));
-        assert_eq!(split.pieces[0].load(Relaxed), 0);
+        assert_eq!(split.pieces[0].0.load(Relaxed), 1);
 
+        let ipi_before = CONTIG_IPI_AVOIDED.load(Relaxed);
         let calls = std::cell::Cell::new(0usize);
         let copied = split.whole_direct_with(base, LEN, |off, n| {
             let step = calls.get();
@@ -1744,17 +1923,85 @@ mod tests {
             let src = unsafe { std::slice::from_raw_parts((base + off) as *const u8, n) };
             dst.copy_from_slice(src);
             if step == 1 {
-                // Inside `whole_direct_with`, `whole_active >= 1` so `written_back_with`
-                // MUST bump granule 1 and trigger exactly one retry of granule 1.
+                // Concurrent `written_back_with` MUST bump granule 1 and trigger one retry.
                 dst[8] = 0xEE;
                 assert!(split.written_back_with(base + GRANULE as usize + 8, 64, |_, _| {}));
             }
         });
-        assert_eq!(split.whole_active.0.load(Relaxed), 0);
-        assert_eq!(split.pieces[1].load(Relaxed), 1);
+        assert!(CONTIG_IPI_AVOIDED.load(Relaxed) > ipi_before);
+        assert_eq!(split.pieces[1].0.load(Relaxed), 1);
         assert_eq!(split.retries(), 1);
         assert_eq!(copied, LEN + GRANULE as usize);
         assert_eq!(card[GRANULE as usize + 8], 0x33, "retry overwrote stale granule 1 bytes");
+    }
+
+    #[test]
+    fn cached_split_dekker_concurrent_written_back_and_whole_direct_converge() {
+        use std::sync::Arc;
+        const LEN: usize = 2 * GRANULE as usize;
+        let own: Arc<Box<[AtomicU64]>> = Arc::new((0..LEN / 8).map(|_| AtomicU64::new(0)).collect());
+        let card: Arc<Box<[AtomicU64]>> = Arc::new((0..LEN / 8).map(|_| AtomicU64::new(0)).collect());
+        let own_base = own.as_ptr() as usize;
+        let card_base = card.as_ptr() as usize;
+        let split = Arc::new(CachedSplit::new(own_base, LEN));
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ipi_before = CONTIG_IPI_AVOIDED.load(Relaxed);
+
+        std::thread::scope(|s| {
+            let own_w = own.clone();
+            let card_w = card.clone();
+            let split_w = split.clone();
+            let done_w = done.clone();
+            let writer = s.spawn(move || {
+                for step in 1u64..=2000 {
+                    let word = (step as usize * 7) % (LEN / 8);
+                    let addr = own_base + word * 8;
+                    own_w[word].store(step, Relaxed);
+                    split_w.written_back_with(addr, 8, |off, _| {
+                        let idx = off / 8;
+                        card_w[idx].store(own_w[idx].load(Relaxed), Relaxed);
+                    });
+                }
+                done_w.store(true, Release);
+            });
+
+            let own_r = own.clone();
+            let card_r = card.clone();
+            let split_r = split.clone();
+            let done_r = done.clone();
+            let bulk = s.spawn(move || {
+                while !done_r.load(Acquire) {
+                    split_r.whole_direct_with(own_base, LEN, |off, n| {
+                        let start = off / 8;
+                        let count = n / 8;
+                        for i in start..start + count {
+                            card_r[i].store(own_r[i].load(Relaxed), Relaxed);
+                        }
+                    });
+                }
+                // Final pass once writer finishes must leave card identical to own.
+                split_r.whole_direct_with(own_base, LEN, |off, n| {
+                    let start = off / 8;
+                    let count = n / 8;
+                    for i in start..start + count {
+                        card_r[i].store(own_r[i].load(Relaxed), Relaxed);
+                    }
+                });
+            });
+
+            writer.join().unwrap();
+            bulk.join().unwrap();
+        });
+
+        assert!(CONTIG_IPI_AVOIDED.load(Relaxed) > ipi_before);
+        for i in 0..LEN / 8 {
+            assert_eq!(
+                card[i].load(Relaxed),
+                own[i].load(Relaxed),
+                "word {i} diverged after concurrent written_back_with + whole_direct_with"
+            );
+        }
+        let _ = card_base;
     }
 
     #[test]
@@ -1767,7 +2014,7 @@ mod tests {
         for (i, b) in src.0.iter_mut().enumerate() {
             *b = ((i * 31 + 17) & 0xFF) as u8;
         }
-        let sizes = [1usize, 7, 63, 64, 92, 128, 4096, 65536];
+        let sizes = [1usize, 7, 63, 64, 92, 128, 512, 4096, 65536];
         let modes = [
             (0usize, 0usize, true),
             (13usize, 13usize, true),
@@ -1776,11 +2023,7 @@ mod tests {
         for (src_off, dst_off, same_mod) in modes {
             for size in sizes {
                 dst.0.fill(0xA5);
-                let expect_nt = same_mod && {
-                    let head = src_off.wrapping_neg() % CACHE_LINE;
-                    let head = head.min(size);
-                    (size - head) >= CACHE_LINE
-                };
+                let expect_nt = same_mod && size >= WC_NT_MIN_BYTES;
                 // SAFETY: non-overlapping heap buffers within bounds.
                 let did_nt = unsafe {
                     stream_copy_wc_unfenced(

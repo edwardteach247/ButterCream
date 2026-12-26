@@ -908,6 +908,21 @@ pub(crate) struct Part {
     pub(crate) rows: u32,
 }
 
+/// Bounds the writable slice length passed to `Layout::detile` so an odd-height
+/// or unpadded last row never creates a mutable slice past the end of D3D12's
+/// upload buffer (`WL2-L1 #3(d)`).
+fn detile_slice_len(pitch: usize, rows: u32, depth: u32, row_bytes: usize) -> Option<usize> {
+    if rows == 0 || depth == 0 {
+        return Some(0);
+    }
+    let last_row = row_bytes.min(pitch);
+    let last_slice = (rows as usize - 1).checked_mul(pitch)?.checked_add(last_row)?;
+    let full_slice = (rows as usize).checked_mul(pitch)?;
+    (depth as usize - 1)
+        .checked_mul(full_slice)?
+        .checked_add(last_slice)
+}
+
 /// Detiles the subresources `parts` of a texture laid out as `layout` from
 /// `tiled` (its memory from the start, at least as far as the levels named
 /// reach) into upload memory at `data`. False if one could not be detiled
@@ -917,8 +932,18 @@ pub(crate) fn detile_into(layout: &larp_formats::texture::Layout, tiled: &[u8], 
     for p in parts {
         let f = p.footprint.Footprint;
         let pitch = f.RowPitch as usize;
-        let len = pitch * p.rows as usize * f.Depth as usize;
-        // SAFETY: the caller's upload memory holds every part's footprint.
+        let row_bytes = layout
+            .mips
+            .get(p.mip as usize)
+            .map_or(pitch, |m| m.width as usize * layout.desc.element_bytes as usize);
+        let Some(len) = detile_slice_len(pitch, p.rows, f.Depth, row_bytes) else {
+            once!(mip = p.mip, slice = p.slice, rows = p.rows, depth = f.Depth, pitch, "texture detile slice overflow");
+            return false;
+        };
+        if len == 0 {
+            continue;
+        }
+        // SAFETY: the caller's upload memory holds every part's footprint up to its last row's width.
         let linear = unsafe { std::slice::from_raw_parts_mut(data.add(p.footprint.Offset as usize), len) };
         if let Err(e) = layout.detile(tiled, p.mip, p.slice, linear, pitch, pitch * p.rows as usize) {
             once!(?e, mip = p.mip, slice = p.slice, desc = ?layout.desc, "texture of a title event not detiled");
@@ -1244,5 +1269,22 @@ mod alias_tests {
         ] {
             assert!(key != FootprintKey::of(&changed));
         }
+    }
+
+    #[test]
+    fn detile_slice_len_caps_odd_last_row_and_handles_empty() {
+        // 3 rows at pitch 256, 20 bytes/row: 2 * 256 + 20 = 532 (not 768).
+        assert_eq!(super::detile_slice_len(256, 3, 1, 20), Some(532));
+        // 1-row odd-width mip: only 12 bytes, never full pitch.
+        assert_eq!(super::detile_slice_len(256, 1, 1, 12), Some(12));
+        // 3D depth 2: full first slice (3 * 256) + capped second slice (532).
+        assert_eq!(super::detile_slice_len(256, 3, 2, 20), Some(768 + 532));
+        // Row width larger than pitch caps at pitch.
+        assert_eq!(super::detile_slice_len(64, 2, 1, 128), Some(128));
+        // Empty dimensions safely return 0.
+        assert_eq!(super::detile_slice_len(256, 0, 1, 20), Some(0));
+        assert_eq!(super::detile_slice_len(256, 3, 0, 20), Some(0));
+        // Overflow returns None instead of wrapping.
+        assert_eq!(super::detile_slice_len(usize::MAX, 2, 1, 1), None);
     }
 }

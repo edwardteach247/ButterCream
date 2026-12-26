@@ -33,6 +33,7 @@ pub(crate) fn line(frames: f64) {
     let [mesh, rests, draws] = [0, 1, 2].map(|i| COUNTS[i].swap(0, Ordering::Relaxed) as f64 / frames);
     if mode() != Mode::Off && mesh + rests > 0.0 {
         tracing::info!(
+            kept = kept_slots(),
             "mesh pipelines per frame (LARP_MESH_REST={:?}): {mesh:.1} bound, {rests:.1} rest pipelines bound ({draws:.1} with a draw)",
             mode()
         );
@@ -43,33 +44,69 @@ pub(crate) fn line(frames: f64) {
 pub(crate) enum Mode {
     Off,
     Bind,
+    /// Restores the rest root signature + PSO without emitting a clipped draw (Battlemage `0xE2xx`).
+    Sig,
     Draw,
 }
 
-fn mode_for(env: Option<&str>, is_intel_native: bool) -> Mode {
-    match env.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
-        Some("off" | "0" | "false") => Mode::Off,
-        Some("bind" | "1" | "on" | "true") => Mode::Bind,
-        Some("draw" | "2") => Mode::Draw,
-        _ if is_intel_native => Mode::Bind,
-        _ => Mode::Off,
-    }
+/// Clean-room Intel Arc split (`W18A-7 #9`): Alchemist (`0x56xx`) defaults to
+/// `Mode::Off` with `kept = 12`, Battlemage (`0xE2xx`) defaults to `Mode::Sig`
+/// with `kept = 4`, and unknown native Intel defaults to `Mode::Bind` (`kept = 4`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Policy {
+    mode: Mode,
+    kept: usize,
 }
 
-/// Active rest-pipeline mode: `Mode::Bind` on native Windows Intel Arc, `Mode::Off`
-/// on NVIDIA, AMD, and Wine (unless explicitly overridden by `LARP_MESH_REST`).
-pub(crate) fn mode() -> Mode {
-    static MODE: OnceLock<Mode> = OnceLock::new();
-    *MODE.get_or_init(|| {
-        let mode = mode_for(
-            std::env::var("LARP_MESH_REST").ok().as_deref(),
-            crate::vendor::is_intel_native(),
-        );
-        if mode != Mode::Off {
-            tracing::info!(?mode, "mesh pipelines are unbound before other work (LARP_MESH_REST)");
+fn policy_for(env: Option<&str>, is_intel_native: bool, intel_gen: crate::vendor::IntelGen) -> Policy {
+    use crate::vendor::IntelGen;
+    let default_kept = match (is_intel_native, intel_gen) {
+        (true, IntelGen::Alchemist) => 12,
+        (true, IntelGen::Battlemage | IntelGen::Other) => 4,
+        (false, _) => 0,
+    };
+    let mode = match env.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("off" | "0" | "false") => Mode::Off,
+        Some("bind" | "1" | "on" | "true") => Mode::Bind,
+        Some("sig" | "3") => Mode::Sig,
+        Some("draw" | "2") => Mode::Draw,
+        _ if is_intel_native => match intel_gen {
+            IntelGen::Alchemist => Mode::Off,
+            IntelGen::Battlemage => Mode::Sig,
+            IntelGen::Other => Mode::Bind,
+        },
+        _ => Mode::Off,
+    };
+    Policy { mode, kept: default_kept }
+}
+
+fn policy() -> Policy {
+    static POLICY: OnceLock<Policy> = OnceLock::new();
+    *POLICY.get_or_init(|| {
+        let intel_gen = crate::vendor::intel_gen();
+        let is_intel = crate::vendor::is_intel_native();
+        let p = policy_for(std::env::var("LARP_MESH_REST").ok().as_deref(), is_intel, intel_gen);
+        if is_intel || p.mode != Mode::Off {
+            tracing::info!(
+                mode = ?p.mode,
+                kept = p.kept,
+                ?intel_gen,
+                "mesh pipelines rest policy (LARP_MESH_REST)"
+            );
         }
-        mode
+        p
     })
+}
+
+/// Active rest-pipeline mode (`Mode::Off` on NVIDIA, AMD, Wine, and Intel Arc
+/// Alchemist `0x56xx`; `Mode::Sig` on Battlemage `0xE2xx`; `LARP_MESH_REST` overrides).
+pub(crate) fn mode() -> Mode {
+    policy().mode
+}
+
+/// Kept pipeline slots reported for the active Intel Arc generation (`Alchemist=12`, `Battlemage=4`).
+pub(crate) fn kept_slots() -> usize {
+    policy().kept
 }
 
 const SOURCE: &str = r#"
@@ -156,7 +193,7 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList) -> bool {
     let Some(rest) = rest() else { return false };
     // SAFETY: open list and live COM objects.
     unsafe {
-        if mode == Mode::Draw {
+        if matches!(mode, Mode::Sig | Mode::Draw) {
             list.SetGraphicsRootSignature(&rest.root);
         }
         list.SetPipelineState(&rest.pso);
@@ -209,13 +246,30 @@ mod tests {
     use super::*;
 
     #[test]
-    fn mesh_rest_defaults_bind_only_on_native_intel_and_off_on_nvidia_amd() {
-        assert_eq!(mode_for(None, false), Mode::Off);
-        assert_eq!(mode_for(None, true), Mode::Bind);
-        assert_eq!(mode_for(Some("0"), true), Mode::Off);
-        assert_eq!(mode_for(Some("off"), true), Mode::Off);
-        assert_eq!(mode_for(Some("bind"), false), Mode::Bind);
-        assert_eq!(mode_for(Some("draw"), false), Mode::Draw);
-        assert_eq!(mode_for(Some("2"), false), Mode::Draw);
+    fn mesh_rest_splits_intel_alchemist_and_battlemage_and_stays_off_elsewhere() {
+        use crate::vendor::IntelGen;
+        assert_eq!(
+            policy_for(None, false, IntelGen::Other),
+            Policy { mode: Mode::Off, kept: 0 }
+        );
+        assert_eq!(
+            policy_for(None, true, IntelGen::Alchemist),
+            Policy { mode: Mode::Off, kept: 12 }
+        );
+        assert_eq!(
+            policy_for(None, true, IntelGen::Battlemage),
+            Policy { mode: Mode::Sig, kept: 4 }
+        );
+        assert_eq!(
+            policy_for(None, true, IntelGen::Other),
+            Policy { mode: Mode::Bind, kept: 4 }
+        );
+        assert_eq!(policy_for(Some("0"), true, IntelGen::Battlemage).mode, Mode::Off);
+        assert_eq!(policy_for(Some("off"), true, IntelGen::Battlemage).mode, Mode::Off);
+        assert_eq!(policy_for(Some("bind"), false, IntelGen::Other).mode, Mode::Bind);
+        assert_eq!(policy_for(Some("sig"), false, IntelGen::Other).mode, Mode::Sig);
+        assert_eq!(policy_for(Some("3"), true, IntelGen::Alchemist).mode, Mode::Sig);
+        assert_eq!(policy_for(Some("draw"), false, IntelGen::Other).mode, Mode::Draw);
+        assert_eq!(policy_for(Some("2"), false, IntelGen::Other).mode, Mode::Draw);
     }
 }

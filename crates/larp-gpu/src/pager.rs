@@ -1660,26 +1660,151 @@ fn clear_pages_soft_on_free(page: u32, count: u32) -> (bool, u64) {
     (had_soft, already_decommitted)
 }
 
+/// `FN2-MEM.2` (`122-pandik` `b4a573f` `fresh.rs`, GPL-3.0-or-later, default ON;
+/// `LARP_FRESH_DISCARD=0|off|false|no` disables): before streaming overwrites
+/// reused whole 4 KiB / 64 KiB pages, queries `K32QueryWorkingSetEx` and calls
+/// `DiscardVirtualMemory` ONLY on paged-out whole pages so HDD/pagefile hosts
+/// never stall reading old content back before replacing it. NEVER calls
+/// `K32EmptyWorkingSet`.
+const FRESH_PAGE: usize = 4096;
+const FRESH_LOOK: usize = 128;
+static FRESH_CALLS: AtomicU64 = AtomicU64::new(0);
+static FRESH_PAGES_DISCARDED: AtomicU64 = AtomicU64::new(0);
+static FRESH_PAGES_REFUSED: AtomicU64 = AtomicU64::new(0);
+
+fn fresh_enabled_for(raw: Option<&str>) -> bool {
+    !raw.is_some_and(|v| {
+        matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+    })
+}
+
+pub fn fresh_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = fresh_enabled_for(std::env::var("LARP_FRESH_DISCARD").ok().as_deref());
+        tracing::info!(
+            on,
+            "streamed: discard paged-out whole pages before overwrite (LARP_FRESH_DISCARD)"
+        );
+        on
+    })
+}
+
+/// Stage 0 `(fresh_pages_discarded, fresh_calls, fresh_pages_refused)` totals.
+pub fn fresh_stage0_stats() -> (u64, u64, u64) {
+    (
+        FRESH_PAGES_DISCARDED.load(Relaxed),
+        FRESH_CALLS.load(Relaxed),
+        FRESH_PAGES_REFUSED.load(Relaxed),
+    )
+}
+
+#[inline]
+fn fresh_whole(at: usize, len: usize) -> (usize, usize) {
+    let end = at.saturating_add(len) & !(FRESH_PAGE - 1);
+    (at.next_multiple_of(FRESH_PAGE).min(end), end)
+}
+
+/// Discards paged-out whole 4 KiB pages within `[at, at + len)`.
+///
+/// # Safety
+/// Nothing needs the range's previous content: the caller will overwrite it
+/// before reading it.
+unsafe fn fresh_give_up(at: usize, len: usize) -> usize {
+    use windows_sys::Win32::System::Memory::DiscardVirtualMemory;
+    use windows_sys::Win32::System::ProcessStatus::{K32QueryWorkingSetEx, PSAPI_WORKING_SET_EX_INFORMATION};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    let (mut at, end) = fresh_whole(at, len);
+    let mut given = 0usize;
+    // SAFETY: plain integers; all-zero is valid.
+    let mut info: [PSAPI_WORKING_SET_EX_INFORMATION; FRESH_LOOK] = unsafe { std::mem::zeroed() };
+    while at < end {
+        let pages = ((end - at) / FRESH_PAGE).min(FRESH_LOOK);
+        for (i, one) in info[..pages].iter_mut().enumerate() {
+            one.VirtualAddress = (at + i * FRESH_PAGE) as *mut _;
+            one.VirtualAttributes.Flags = 0;
+        }
+        let bytes = (pages * size_of::<PSAPI_WORKING_SET_EX_INFORMATION>()) as u32;
+        // SAFETY: current process handle and buffer matching `bytes`.
+        if unsafe { K32QueryWorkingSetEx(GetCurrentProcess(), info.as_mut_ptr().cast(), bytes) } == 0 {
+            return given;
+        }
+        // SAFETY: `K32QueryWorkingSetEx` filled `Flags`; bit 0 is `Valid`.
+        let gone = |i: usize| unsafe { info[i].VirtualAttributes.Flags } & 1 == 0;
+        let mut i = 0usize;
+        while i < pages {
+            let first = i;
+            while i < pages && gone(i) {
+                i += 1;
+            }
+            if i > first {
+                // SAFETY: caller promised whole pages will be overwritten; OS
+                // safely refuses non-committed/unwritable ranges.
+                if unsafe { DiscardVirtualMemory((at + first * FRESH_PAGE) as *mut _, (i - first) * FRESH_PAGE) } == 0
+                {
+                    given += i - first;
+                } else {
+                    FRESH_PAGES_REFUSED.fetch_add((i - first) as u64, Relaxed);
+                }
+            }
+            i = i.max(first + 1);
+        }
+        at += pages * FRESH_PAGE;
+    }
+    given
+}
+
+/// Advises Windows not to fault old content back from the pagefile for whole
+/// 4 KiB pages of `[at, at + len)` that are currently paged out.
+///
+/// # Safety
+/// Nothing needs `[at, at + len)`'s prior bytes before the caller overwrites it.
+pub unsafe fn fresh_overwritten(at: *mut u8, len: usize) {
+    if len < FRESH_PAGE || !fresh_enabled() {
+        return;
+    }
+    let calls = FRESH_CALLS.fetch_add(1, Relaxed) + 1;
+    // SAFETY: caller contract.
+    let given = unsafe { fresh_give_up(at as usize, len) } as u64;
+    let before = if given != 0 {
+        FRESH_PAGES_DISCARDED.fetch_add(given, Relaxed)
+    } else {
+        FRESH_PAGES_DISCARDED.load(Relaxed)
+    };
+    let after = before + given;
+    if matches!(calls, 1 | 64 | 1024) || (given != 0 && (after >> 14) != (before >> 14)) {
+        tracing::info!(
+            fresh_pages_discarded = after,
+            fresh_calls = calls,
+            fresh_pages_refused = FRESH_PAGES_REFUSED.load(Relaxed),
+            "fn2_mem2_fresh"
+        );
+    }
+}
+
 /// Ensures 4 KiB slots `[slot..slot+n)` of small page `page` are `MEM_COMMIT`
 /// before handing them out to a new allocation (so DirectStorage / IoRing kernel
-/// reads never target an uncommitted soft-decommitted slot!).
-fn ensure_small_slots_committed(page: u32, slot: u32, n: u32) {
+/// reads never target an uncommitted soft-decommitted slot!). Returns the bitmask
+/// of slots that were just freshly committed as zero pages.
+fn ensure_small_slots_committed(page: u32, slot: u32, n: u32) -> u16 {
     use windows_sys::Win32::System::Memory::{MEM_COMMIT, PAGE_READWRITE, VirtualAlloc};
     let Some(sm) = SOFT_META.get() else {
-        return;
+        return 0;
     };
     let p64 = page as usize;
     if p64 >= sm.pages {
-        return;
+        return 0;
     }
     let mask = (((1u32 << n) - 1) << slot) as u64;
     let cur = sm.meta[p64].load(Ordering::Acquire);
     if (cur & (SOFT_QUEUED_BIT | mask)) == 0 {
-        return;
+        return 0;
     }
     let _w = PAGE_LOCKS[p64 & 63].write().unwrap_or_else(|e| e.into_inner());
     let prev = sm.meta[p64].load(Ordering::Acquire);
     let need = (prev & mask) as u16;
+    let mut committed_mask = 0u16;
     if need != 0 {
         let mut rem = need;
         while rem != 0 {
@@ -1710,11 +1835,13 @@ fn ensure_small_slots_committed(page: u32, slot: u32, n: u32) {
             }
             COMMITTED.fetch_add(bytes as u64, Relaxed);
             SOFT_DECOMMIT_BYTES.fetch_sub(bytes as u64, Relaxed);
+            committed_mask |= run_mask;
         }
     }
     let remaining_soft = (prev & SOFT_SUB_MASK) & !mask;
     let next_gen = (prev.wrapping_add(SOFT_GEN_STEP)) & SOFT_GEN_MASK;
     sm.meta[p64].store(next_gen | remaining_soft, Ordering::Release);
+    committed_mask
 }
 
 /// Executes a single `ReapJob::Soft` on `larp-vm-reaper` under `PAGE_LOCKS[p64 & 63].read()`.
@@ -3669,6 +3796,16 @@ impl State {
             } else {
                 committed
             };
+            let reused_pages = committed.min(prev_committed);
+            if reused_pages > 0 {
+                // SAFETY: freed `WarmPool` pages (not in flight) about to be overwritten.
+                unsafe {
+                    fresh_overwritten(
+                        self.address(page) as *mut u8,
+                        (reused_pages as usize) * PAGE,
+                    );
+                }
+            }
             add(WARM_HITS, 1);
             return Ok((page, actual_committed));
         }
@@ -3925,8 +4062,22 @@ impl State {
             if let Some(page) = found {
                 let mut s = self.small[&page];
                 let slot = first_fit(s.occupied(), n).expect("a page indexed by its longest free run has it");
-                ensure_small_slots_committed(page, slot, n);
-                s.used |= (((1u32 << n) - 1) as u16) << slot;
+                let recommitted_mask = ensure_small_slots_committed(page, slot, n);
+                let req_mask = (((1u32 << n) - 1) << slot) as u16;
+                let mut rem = req_mask & !recommitted_mask;
+                while rem != 0 {
+                    let s0 = rem.trailing_zeros();
+                    let shifted = rem >> s0;
+                    let run = (!shifted).trailing_zeros().min(16 - s0);
+                    let run_mask = (((1u32 << run) - 1) << s0) as u16;
+                    rem &= !run_mask;
+                    let addr = self.address(page) + (s0 as usize) * SLOT;
+                    // SAFETY: free, non-resting, already-committed slots about to be overwritten.
+                    unsafe {
+                        fresh_overwritten(addr as *mut u8, (run as usize) * SLOT);
+                    }
+                }
+                s.used |= req_mask;
                 self.set_small(page, s);
                 return Ok(self.address(page) + slot as usize * SLOT);
             }
@@ -4896,6 +5047,7 @@ pub(crate) fn line(frames: f64) {
     let (decommit_pages, decommit_mib) = decommit_stage0_stats();
     let (gpu_only_pages, gpu_only_mib) = gpu_only_decommit_stage0_stats();
     let (skip_not_gpu, skip_cpu_lock, skip_inflight) = gpu_only_skip_stats();
+    let (fresh_discarded, fresh_calls, fresh_refused) = fresh_stage0_stats();
     tracing::debug!(
         "mem_singletruth: pieces_dedup_hits={dedup_hits} pieces_dedup_bytes={dedup_bytes} \
          pieces_bind9_eligible_bytes={b9_elig} pieces_bind9_dedup_bytes={b9_dedup} \
@@ -4905,7 +5057,9 @@ pub(crate) fn line(frames: f64) {
          pager_decommit_pages={decommit_pages} pager_decommit_mib={decommit_mib} \
          gpu_only_pages={gpu_only_pages} gpu_only_mib={gpu_only_mib} \
          gpu_only_skip_not_gpu={skip_not_gpu} gpu_only_skip_cpu_lock={skip_cpu_lock} \
-         gpu_only_skip_inflight={skip_inflight}",
+         gpu_only_skip_inflight={skip_inflight} \
+         fresh_pages_discarded={fresh_discarded} fresh_calls={fresh_calls} \
+         fresh_pages_refused={fresh_refused}",
     );
     tracing::debug!(
         "streamed memory per frame (the layer's allocator): handed out {:.1} CPU blocks, {:.1} GPU blocks, {:.1} CPU \
@@ -6024,5 +6178,20 @@ mod partial_unmap_tests {
         st.drain_recycled();
         // SAFETY: matches reservation above.
         unsafe { VirtualFree(base_ptr, 0, MEM_RELEASE) };
+    }
+
+    #[test]
+    fn fresh_kill_switch_and_whole_page_alignment() {
+        assert!(fresh_enabled_for(None));
+        assert!(fresh_enabled_for(Some("1")));
+        assert!(fresh_enabled_for(Some("true")));
+        assert!(!fresh_enabled_for(Some("0")));
+        assert!(!fresh_enabled_for(Some("off")));
+        assert!(!fresh_enabled_for(Some("FALSE")));
+        assert!(!fresh_enabled_for(Some(" no ")));
+        assert_eq!(fresh_whole(FRESH_PAGE, FRESH_PAGE), (FRESH_PAGE, 2 * FRESH_PAGE));
+        assert_eq!(fresh_whole(FRESH_PAGE + 1, 3 * FRESH_PAGE), (2 * FRESH_PAGE, 4 * FRESH_PAGE));
+        let (first, end) = fresh_whole(FRESH_PAGE + 1, FRESH_PAGE);
+        assert!(first >= end);
     }
 }

@@ -28,8 +28,9 @@
 
 use std::collections::HashMap;
 use std::ffi::{OsStr, c_void};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 use larp_loader::{ImportResolver, Provenance, Resolution};
 use larp_pe::ImportSymbol;
@@ -140,12 +141,54 @@ const WRAPPERS: [Export; 9] = [
     goto,
 ];
 
+/// Stage 0 counter: skipped looping Bink polls paced so tight title loops
+/// cannot spin at ~10 kHz (`W20A-9`).
+static SKIPPED_LOOP_PACED_TICKS: AtomicU64 = AtomicU64::new(0);
+
+/// Clamps a skipped looping movie's pacing interval into `[1 ms, 100 ms]`,
+/// defaulting to 30 fps when header rate fields are zero or invalid.
+fn loop_frame_interval(frame_rate: u32, frame_rate_div: u32) -> Duration {
+    if frame_rate == 0 || frame_rate_div == 0 {
+        return Duration::from_millis(33);
+    }
+    let nanos = (u128::from(frame_rate_div) * 1_000_000_000u128) / u128::from(frame_rate);
+    Duration::from_nanos(nanos.clamp(1_000_000, 100_000_000) as u64)
+}
+
+#[derive(Clone, Copy, Debug)]
+struct MovieEntry {
+    state: SkipState,
+    looping: bool,
+    interval: Duration,
+    next_tick: Option<Instant>,
+}
+
+/// Computes how long (if at all) to sleep when pacing a skipped looping movie,
+/// advancing `next_tick` without oversleeping or starving on the first poll.
+fn pace_step(next_tick: &mut Option<Instant>, interval: Duration, now: Instant) -> Option<Duration> {
+    match *next_tick {
+        None => {
+            *next_tick = Some(now + interval);
+            None
+        }
+        Some(target) if now < target => {
+            let sleep = target - now;
+            *next_tick = Some(target + interval);
+            Some(sleep.min(Duration::from_millis(100)))
+        }
+        Some(_) => {
+            *next_tick = Some(now + interval);
+            None
+        }
+    }
+}
+
 /// The DLL's own address of each wrapped export (0 until bound).
 static ORIGINALS: [AtomicUsize; 9] = [const { AtomicUsize::new(0) }; 9];
 /// The [`Mode`] the wrappers were bound with.
 static MODE: AtomicU8 = AtomicU8::new(Mode::Off as u8);
-/// Open movies seen so far, and their skip/prime state.
-static MOVIES: std::sync::RwLock<Option<HashMap<usize, SkipState>>> = std::sync::RwLock::new(None);
+/// Open movies seen so far, and their skip/prime/pacing state.
+static MOVIES: std::sync::RwLock<Option<HashMap<usize, MovieEntry>>> = std::sync::RwLock::new(None);
 
 /// Original `BinkStartAsyncThread` address (0 until bound) for Tier-2 placement.
 static START_ASYNC_THREAD_ORIG: AtomicUsize = AtomicUsize::new(0);
@@ -231,11 +274,11 @@ fn forward(i: usize, movie: *mut Movie, a: usize, b: usize, c: usize) -> usize {
     original(movie, a, b, c)
 }
 
-fn movies() -> std::sync::RwLockWriteGuard<'static, Option<HashMap<usize, SkipState>>> {
+fn movies() -> std::sync::RwLockWriteGuard<'static, Option<HashMap<usize, MovieEntry>>> {
     MOVIES.write().unwrap_or_else(|e| e.into_inner())
 }
 
-fn movies_read() -> std::sync::RwLockReadGuard<'static, Option<HashMap<usize, SkipState>>> {
+fn movies_read() -> std::sync::RwLockReadGuard<'static, Option<HashMap<usize, MovieEntry>>> {
     MOVIES.read().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -259,34 +302,70 @@ fn classify(movie: *mut Movie) -> SkipState {
         return SkipState::Play;
     }
     // Fast read-locked cache hit (`02-larpcity`, `W15C-3`).
-    if let Some(&state) = movies_read().as_ref().and_then(|m| m.get(&(movie as usize))) {
-        return state;
+    if let Some(entry) = movies_read().as_ref().and_then(|m| m.get(&(movie as usize))) {
+        return entry.state;
     }
     let mut movies = movies();
     let movies = movies.get_or_insert_with(HashMap::new);
-    *movies.entry(movie as usize).or_insert_with(|| {
-        // SAFETY: the title passes the handle the DLL opened; it points at
-        // the movie structure, which starts with `Movie`.
-        let m = unsafe { &*movie };
-        let looping = m.open_flags & WILL_LOOP != 0;
-        let mode = MODE.load(Ordering::Relaxed);
-        let wanted = if mode == Mode::Intro as u8 {
-            let first = !FIRST_SEEN.swap(true, Ordering::Relaxed);
-            first && (m.width, m.height, m.frames) == INTRO
-        } else {
-            !looping || mode == Mode::All as u8
+    movies
+        .entry(movie as usize)
+        .or_insert_with(|| {
+            // SAFETY: the title passes the handle the DLL opened; it points at
+            // the movie structure, which starts with `Movie`.
+            let m = unsafe { &*movie };
+            let looping = m.open_flags & WILL_LOOP != 0;
+            let mode = MODE.load(Ordering::Relaxed);
+            let wanted = if mode == Mode::Intro as u8 {
+                let first = !FIRST_SEEN.swap(true, Ordering::Relaxed);
+                first && (m.width, m.height, m.frames) == INTRO
+            } else {
+                !looping || mode == Mode::All as u8
+            };
+            let skip = m.frames > 0 && wanted;
+            tracing::info!(
+                width = m.width,
+                height = m.height,
+                frames = m.frames,
+                looping,
+                skip,
+                "Bink movie"
+            );
+            MovieEntry {
+                state: if skip { SkipState::PendingPrime } else { SkipState::Play },
+                looping,
+                interval: loop_frame_interval(m.frame_rate, m.frame_rate_div),
+                next_tick: None,
+            }
+        })
+        .state
+}
+
+fn set_movie_state(movie: *mut Movie, next: SkipState) {
+    if let Some(entry) = movies().as_mut().and_then(|m| m.get_mut(&(movie as usize))) {
+        entry.state = next;
+    }
+}
+
+/// Sleeps outside `MOVIES` lock when a skipped looping movie is polled faster
+/// than its nominal frame interval (`W20A-9`: prevents 10 kHz CPU spinning).
+fn pace_skipped_loop(movie: *mut Movie) {
+    if movie.is_null() {
+        return;
+    }
+    let sleep = {
+        let mut guard = movies();
+        let Some(entry) = guard.as_mut().and_then(|m| m.get_mut(&(movie as usize))) else {
+            return;
         };
-        let skip = m.frames > 0 && wanted;
-        tracing::info!(
-            width = m.width,
-            height = m.height,
-            frames = m.frames,
-            looping,
-            skip,
-            "Bink movie"
-        );
-        if skip { SkipState::PendingPrime } else { SkipState::Play }
-    })
+        if !entry.looping || entry.state == SkipState::Play {
+            return;
+        }
+        pace_step(&mut entry.next_tick, entry.interval, Instant::now())
+    };
+    if let Some(dur) = sleep {
+        SKIPPED_LOOP_PACED_TICKS.fetch_add(1, Ordering::Relaxed);
+        std::thread::sleep(dur);
+    }
 }
 
 /// Whether `movie` is skipped for a non-decode export (`wait`, `should_skip`,
@@ -300,9 +379,7 @@ fn skipped(movie: *mut Movie, advance_to_end: bool) -> bool {
         SkipState::Play => false,
         SkipState::PendingPrime | SkipState::PrimingAsync => {
             if advance_to_end {
-                if let Some(movies) = movies().as_mut() {
-                    movies.insert(movie as usize, SkipState::Primed);
-                }
+                set_movie_state(movie, SkipState::Primed);
                 finish_movie(movie);
             }
             true
@@ -323,6 +400,7 @@ extern "system" fn close(movie: *mut Movie, a: usize, b: usize, c: usize) -> usi
 
 extern "system" fn wait(movie: *mut Movie, a: usize, b: usize, c: usize) -> usize {
     if skipped(movie, false) {
+        pace_skipped_loop(movie);
         return 0;
     }
     forward(1, movie, a, b, c)
@@ -339,9 +417,7 @@ extern "system" fn do_frame(movie: *mut Movie, a: usize, b: usize, c: usize) -> 
     match classify(movie) {
         SkipState::Play => forward(DO_FRAME, movie, a, b, c),
         SkipState::PendingPrime => {
-            if let Some(movies) = movies().as_mut() {
-                movies.insert(movie as usize, SkipState::Primed);
-            }
+            set_movie_state(movie, SkipState::Primed);
             let r = forward(DO_FRAME, movie, a, b, c);
             finish_movie(movie);
             r
@@ -357,9 +433,7 @@ fn do_frame_async_impl(i: usize, movie: *mut Movie, a: usize, b: usize, c: usize
     match classify(movie) {
         SkipState::Play => forward(i, movie, a, b, c),
         SkipState::PendingPrime => {
-            if let Some(movies) = movies().as_mut() {
-                movies.insert(movie as usize, SkipState::PrimingAsync);
-            }
+            set_movie_state(movie, SkipState::PrimingAsync);
             forward(i, movie, a, b, c)
         }
         SkipState::PrimingAsync | SkipState::Primed => {
@@ -383,9 +457,7 @@ extern "system" fn do_frame_async_wait(movie: *mut Movie, a: usize, b: usize, c:
         SkipState::PrimingAsync => {
             let r = forward(DO_FRAME_ASYNC_WAIT, movie, a, b, c);
             if r != 0 {
-                if let Some(movies) = movies().as_mut() {
-                    movies.insert(movie as usize, SkipState::Primed);
-                }
+                set_movie_state(movie, SkipState::Primed);
                 finish_movie(movie);
             }
             r
@@ -687,5 +759,24 @@ mod tests {
             Resolution::Found { address, provenance: Provenance::Title }
                 if address == start_async_thread as *const () as usize
         ));
+    }
+
+    #[test]
+    fn skipped_loop_pacer_throttles_fast_polls_and_clamps_rate() {
+        assert_eq!(loop_frame_interval(0, 1), Duration::from_millis(33));
+        assert_eq!(loop_frame_interval(30, 0), Duration::from_millis(33));
+        assert_eq!(loop_frame_interval(1_000_000, 1), Duration::from_millis(1));
+        assert_eq!(loop_frame_interval(1, 1), Duration::from_millis(100));
+        let iv = loop_frame_interval(60, 1);
+        assert!((16..=17).contains(&iv.as_millis()));
+
+        let t0 = Instant::now();
+        let mut next = None;
+        // First poll returns immediately; rapid follow-up polls sleep remainder of frame interval.
+        assert_eq!(pace_step(&mut next, iv, t0), None);
+        assert_eq!(pace_step(&mut next, iv, t0 + Duration::from_micros(100)), Some(iv - Duration::from_micros(100)));
+        // Late poll resets without accumulating negative debt.
+        assert_eq!(pace_step(&mut next, iv, t0 + Duration::from_secs(2)), None);
+        assert_eq!(next, Some(t0 + Duration::from_secs(2) + iv));
     }
 }

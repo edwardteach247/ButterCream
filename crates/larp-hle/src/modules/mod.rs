@@ -16,6 +16,7 @@ pub mod display;
 pub mod dsp;
 pub mod dstorage;
 pub mod files;
+pub mod fresh;
 pub mod gameinput;
 pub(crate) mod heapkeep;
 pub mod kernel;

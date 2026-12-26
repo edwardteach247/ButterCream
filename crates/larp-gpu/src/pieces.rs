@@ -592,6 +592,7 @@ fn emit_mem_singletruth() {
     let gpu_skip_gap = GPU_ONLY_SKIP_GAP.load(Relaxed);
     let gpu_skip_bind = GPU_ONLY_SKIP_BIND.load(Relaxed);
     let (b9_elig, b9_dedup) = bind9_stage0_stats();
+    let (fresh_discarded, fresh_calls, fresh_refused) = crate::pager::fresh_stage0_stats();
     let copy_waits = crate::mips::copy_stream_flying_waits();
     tracing::info!(
         "mem_singletruth: pieces_dedup_hits={hits} pieces_dedup_bytes={dedup_bytes} \
@@ -605,7 +606,9 @@ fn emit_mem_singletruth() {
          pieces_total={total} kinds=[{k0},{k1},{k2}] binds=[{binds}] \
          gpu_only_calls={gpu_calls} gpu_only_skip_not_gpu={skip_not_gpu} \
          gpu_only_skip_cpu_lock={skip_cpu_lock} gpu_only_skip_inflight={skip_inflight} \
-         gpu_only_skip_gap={gpu_skip_gap} gpu_only_skip_bind={gpu_skip_bind}"
+         gpu_only_skip_gap={gpu_skip_gap} gpu_only_skip_bind={gpu_skip_bind} \
+         fresh_pages_discarded={fresh_discarded} fresh_calls={fresh_calls} \
+         fresh_pages_refused={fresh_refused}"
     );
 }
 

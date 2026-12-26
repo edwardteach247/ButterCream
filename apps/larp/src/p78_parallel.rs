@@ -3476,8 +3476,8 @@ fn install_build_b_recomp_and_prof(blake3_hex: &str, base: usize) {
     // SAFETY: pre-launch single-threaded init before `spawn_main`.
     let recomp_active = unsafe { larp_recomp::rt_build::install(blake3_hex, base) };
     if recomp_active {
-        // Wire default-ON ExecuteIndirect batching for Loop 1 & Loop 5 (`GPU-2d`;
-        // `LARP_RT_BUILD_INDIRECT=0` disables without rebuilding).
+        // Wire ExecuteIndirect batching for Loop 1 & Loop 5 (`GPU-2d`; Bucket 3
+        // opt-in via `LARP_RT_BUILD_INDIRECT=1`, see `larp_recomp::rt_build`).
         extern "C" fn batch_cb(
             cmd_list: *mut u8,
             title_pso: usize,

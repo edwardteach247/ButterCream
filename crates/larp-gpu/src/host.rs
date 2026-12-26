@@ -647,6 +647,11 @@ pub(crate) struct Host {
     tiles_fence: ID3D12Fence,
     tiles_sent: std::sync::atomic::AtomicU64,
     tiles_waited: std::sync::atomic::AtomicU64,
+    /// Set when `copy_queue` / `stream_copy_queue` executes a `queue_wait` on
+    /// `tiles_fence`; consumed by `cardzones::WAIT_TILES` when a host queue
+    /// subsequently waits on that copy queue.
+    copy_waited_on_tiles: std::sync::atomic::AtomicBool,
+    stream_waited_on_tiles: std::sync::atomic::AtomicBool,
     /// Dedicated fence for RT sparse new `UpdateTileMappings` routed onto `copy_queue`
     /// (`LARP_RT_TILES_COPY_QUEUE=1`, default ON), waited on only by RT submissions and `rt::buildq`.
     rt_tiles_fence: ID3D12Fence,
@@ -1873,6 +1878,7 @@ fn copy_submit_worker(is_stream_worker: bool) {
                     if let Err(e) = unsafe { queue_wait(&host.copy_queue, &host.tiles_fence, wait_tiles_fence) } {
                         fail(format_args!("the copy queue could not wait for tile unmaps ({e})"));
                     }
+                    host.copy_waited_on_tiles.store(true, Ordering::Relaxed);
                 }
                 crate::sparse::update_ops(&host.copy_queue, &mut ops);
                 // SAFETY: our frame copy queue and its fence.
@@ -1905,6 +1911,7 @@ fn copy_submit_worker(is_stream_worker: bool) {
                     if let Err(e) = unsafe { queue_wait(&host.stream_copy_queue, &host.tiles_fence, wait_tiles_fence) } {
                         fail(format_args!("the stream copy queue could not wait for tile unmaps ({e})"));
                     }
+                    host.stream_waited_on_tiles.store(true, Ordering::Relaxed);
                 }
                 crate::sparse::update_ops(&host.stream_copy_queue, &mut ops);
                 // SAFETY: our streaming copy queue and its fence.
@@ -2047,6 +2054,11 @@ fn copy_submit_worker(is_stream_worker: bool) {
                             fail(format_args!(
                                 "the copy queue could not be told to wait for the tile mappings ({e})"
                             ));
+                        }
+                        if use_stream {
+                            host.stream_waited_on_tiles.store(true, Ordering::Relaxed);
+                        } else {
+                            host.copy_waited_on_tiles.store(true, Ordering::Relaxed);
                         }
                         crate::pieces::copies_waited();
                     }
@@ -2297,6 +2309,7 @@ fn copy_submit_worker(is_stream_worker: bool) {
                     if let Err(e) = unsafe { queue_wait(&host.stream_copy_queue, &host.tiles_fence, wait_tiles_fence) } {
                         fail(format_args!("the stream copy queue could not wait for virtual mip unmaps ({e})"));
                     }
+                    host.stream_waited_on_tiles.store(true, Ordering::Relaxed);
                 }
                 crate::sparse::update_tex_ops(&host.stream_copy_queue, &mut ops);
                 // SAFETY: our streaming copy queue and upload fence.
@@ -7311,6 +7324,8 @@ fn create() -> windows::core::Result<Host> {
             tiles_fence,
             tiles_sent: std::sync::atomic::AtomicU64::new(0),
             tiles_waited: std::sync::atomic::AtomicU64::new(0),
+            copy_waited_on_tiles: std::sync::atomic::AtomicBool::new(false),
+            stream_waited_on_tiles: std::sync::atomic::AtomicBool::new(false),
             rt_tiles_fence,
             rt_tiles_queued: std::sync::atomic::AtomicU64::new(0),
             rt_tiles_submitted: std::sync::atomic::AtomicU64::new(0),
@@ -22089,9 +22104,15 @@ impl Host {
         }
         if waited_copy {
             crate::cardzones::behind(queue, crate::cardzones::WAIT_COPY);
+            if self.copy_waited_on_tiles.swap(false, Ordering::Relaxed) {
+                crate::cardzones::behind(queue, crate::cardzones::WAIT_TILES);
+            }
         }
         if waited_stream {
             crate::cardzones::behind(queue, crate::cardzones::WAIT_STREAM_COPY);
+            if self.stream_waited_on_tiles.swap(false, Ordering::Relaxed) {
+                crate::cardzones::behind(queue, crate::cardzones::WAIT_TILES);
+            }
         }
         ahead_waited || waited_copy || waited_stream
     }
@@ -22202,6 +22223,9 @@ impl Host {
         }
         UPLOAD_WAITS[0].fetch_add(1, Ordering::Relaxed);
         crate::cardzones::behind(queue, crate::cardzones::WAIT_UPLOAD);
+        if self.stream_waited_on_tiles.swap(false, Ordering::Relaxed) {
+            crate::cardzones::behind(queue, crate::cardzones::WAIT_TILES);
+        }
         true
     }
 
@@ -27368,6 +27392,7 @@ impl Host {
         self.queue_op(crate::queues::GRAPHICS);
         crate::rt::buildq::wait_queue(crate::queues::GRAPHICS, &self.queues[crate::queues::GRAPHICS]);
         crate::submitzones::host(|| send(&self.queues[crate::queues::GRAPHICS]));
+        crate::cardzones::behind(crate::queues::GRAPHICS, crate::cardzones::WAIT_MAPPED);
     }
 
     /// Sends new RT sparse `UpdateTileMappings` (`Class::Positions` / `Class::Structures`)
@@ -27535,6 +27560,7 @@ impl Host {
         if let Err(e) = unsafe { queue_wait(&self.copy_queue, &self.tiles_fence, value) } {
             fail(format_args!("the copy queue could not be told to wait for the tile mappings ({e})"));
         }
+        self.copy_waited_on_tiles.store(true, Ordering::Relaxed);
         crate::pieces::copies_waited();
     }
 
@@ -38071,6 +38097,32 @@ fn run_parallel_handles(handles: &[u64], func: fn(u64)) {
     run_parallel_handles_cfg(handles, 64, 32, func);
 }
 
+/// Opt-in `LARP_CARD_STALL_REMOVE=0|1` (default `0`): triggers
+/// `ID3D12Device5::RemoveDevice()` once after a 10 s card stall for DRED/Aftermath forensics.
+#[cfg(feature = "diagnostics")]
+pub(super) fn card_stall_remove_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = matches!(
+            std::env::var("LARP_CARD_STALL_REMOVE")
+                .ok()
+                .as_deref()
+                .map(str::trim),
+            Some(v)
+                if v == "1"
+                    || v.eq_ignore_ascii_case("true")
+                    || v.eq_ignore_ascii_case("on")
+                    || v.eq_ignore_ascii_case("yes")
+        );
+        if on {
+            tracing::warn!(
+                "card stall: LARP_CARD_STALL_REMOVE=1 enabled (10 s stall calls RemoveDevice for DRED)"
+            );
+        }
+        on
+    })
+}
+
 /// Waits for `event`, which the card sets at a fence value. With the
 /// debugging aids, a wait of more than 10 s is said (once per wait, and
 /// again when it ends): a title that stops making frames with no other
@@ -38089,6 +38141,9 @@ fn wait_card(event: HANDLE, what: &'static str) {
         }
         let queues = host_if_initialized().map_or_else(String::new, |h| format!("; {}", h.hang_summary()));
         tracing::warn!(what, "card wait: not ended after 10 s{queues}");
+        if let Some(h) = host_if_initialized() && card_stall_remove_enabled() {
+            h.trigger_stall_remove_device(what);
+        }
         let _ = crate::cardmem::trim_spill_now();
         unfinished_flights();
         wait_long(event, what);
@@ -38351,7 +38406,7 @@ impl Host {
         }
         let _ = write!(
             out,
-            " copy({}/{}, q={}) stream({}/{}) tiles({}/{}); {}",
+            " copy({}/{}, q={}) stream({}/{}) tiles({}/{}) rt_tiles({}/{}) upload({}/{}); {}",
             fmt_fence(&self.copy_fence),
             self.copy_sent.load(Ordering::Acquire),
             self.copy_queued.load(Ordering::Acquire),
@@ -38359,9 +38414,33 @@ impl Host {
             self.stream_copy_sent.load(Ordering::Acquire),
             fmt_fence(&self.tiles_fence),
             self.tiles_sent.load(Ordering::Acquire),
+            fmt_fence(&self.rt_tiles_fence),
+            self.rt_tiles_queued.load(Ordering::Acquire),
+            fmt_fence(&self.upload_fence),
+            self.upload_queued.load(Ordering::Acquire),
             submitting_now(),
         );
         out
+    }
+
+    /// Forces `ID3D12Device5::RemoveDevice()` when opt-in `LARP_CARD_STALL_REMOVE=1`
+    /// fires on a 10 s card stall so fleet DRED/Aftermath captures active queue state.
+    #[cfg(feature = "diagnostics")]
+    pub(super) fn trigger_stall_remove_device(&self, what: &str) {
+        static FIRED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if FIRED.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        tracing::error!(
+            what,
+            "card stall (>10 s): LARP_CARD_STALL_REMOVE=1 calling ID3D12Device5::RemoveDevice() for DRED forensics"
+        );
+        if let Ok(dev5) = self.device.cast::<ID3D12Device5>() {
+            // SAFETY: opt-in forensic kill-switch on a live `ID3D12Device5`.
+            unsafe { dev5.RemoveDevice() };
+        } else {
+            tracing::warn!(what, "card stall: ID3D12Device5 unavailable; RemoveDevice skipped");
+        }
     }
 
     pub(crate) fn read_back_buffer(&self, pool: Pool, size: u64) -> Option<ID3D12Resource> {
@@ -40711,10 +40790,12 @@ impl Host {
             None
         };
         let nr_enabled = crate::dlssnr::active_eligible();
+        let mut shot_req = crate::screenshot::take_request();
         let read_now = crate::capture::wanted(frame)
             || crate::capture::listed(frame)
             || bundle_req != 0
-            || xray_req.is_some();
+            || xray_req.is_some()
+            || shot_req.is_some();
         // Streamline's or Intel XeFG's frame generation: the proxy swap chain
         // generates at our present; larp's own frame pacer stays out. Keep
         // Streamline active only while DLSS is chosen (or draining in-flight
@@ -40801,6 +40882,9 @@ impl Host {
             let index = p.swap_chain.GetCurrentBackBufferIndex();
             let Ok(back) = p.swap_chain.GetBuffer::<ID3D12Resource>(index) else {
                 drop(screen_guard);
+                if let Some(req) = shot_req.take() {
+                    crate::screenshot::cancel(req.mode);
+                }
                 crate::dlssfg::discard_skipped_present();
                 return None;
             };
@@ -40869,7 +40953,6 @@ impl Host {
             let sharpen_present = crate::dlss::upscaler() == crate::dlss::OWN && crate::sharpen::strength() > 0.0;
             let want_copy_first = whole && !hdr_composite && !nr_enabled;
             let capture_wanted = crate::capture::wanted(frame);
-            let shot_req = crate::screenshot::take_request();
             let hudless_shot = shot_req
                 .as_ref()
                 .is_some_and(|r| r.mode == crate::screenshot::MODE_CHECKPOINT)

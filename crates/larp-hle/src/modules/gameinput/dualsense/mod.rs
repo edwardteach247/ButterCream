@@ -334,22 +334,97 @@ struct Sent {
     title: Title,
 }
 
+/// Minimum backoff after a refused/incomplete DualSense report, doubling up to [`RESEND_MOST`].
+const RESEND_AFTER: Duration = Duration::from_millis(50);
+const RESEND_MOST: Duration = Duration::from_secs(5);
+
+/// Whether the DualSense takes enhanced motor report flags (`COMPATIBLE_VIBRATION2`
+/// / `HAPTICS_SELECT`) given its transport and optional feature-report `0x20` firmware
+/// version (`02-larpcity 857bfdfb7`). Enabled for `0x0224..0xFFFF`; with no firmware
+/// report, enabled over Bluetooth only (USB keeps default flags to avoid breaking
+/// older firmware or wired PadHaptics).
+pub(super) fn supports_enhanced_rumble(bluetooth: bool, fw_version: Option<u16>) -> bool {
+    match fw_version {
+        Some(v) => (0x0224..u16::MAX).contains(&v),
+        None => bluetooth,
+    }
+}
+
+/// Applies DualSense firmware `>= 2.24` enhanced rumble flags to the 47-byte shared
+/// control block (`block[0]`: enable bits 1, `block[2..4]`: light/heavy, `block[38]`:
+/// enable bits 2). When motors are active, clears `COMPATIBLE_VIBRATION` (`0x01`),
+/// sets `HAPTICS_SELECT` (`0x02`), and sets `COMPATIBLE_VIBRATION2` (`0x04` at +38).
+/// Over Bluetooth when idle, clears both motor-selection bits (`0x03`); over USB when
+/// idle, leaves default flags untouched so wired PadHaptics audio streaming continues.
+fn apply_enhanced_rumble_block(block: &mut [u8], bluetooth: bool) {
+    if block.len() < EFFECTS {
+        return;
+    }
+    let active = block[2] != 0 || block[3] != 0;
+    if active {
+        block[0] = (block[0] & !0x01) | 0x02;
+        block[38] |= 0x04;
+    } else if bluetooth {
+        block[0] &= !0x03;
+    }
+}
+
+/// Applies [`apply_enhanced_rumble_block`] at the transport's shared-control offset
+/// (USB `0x02` byte 1, Bluetooth `0x31` byte 3) and recalculates Bluetooth IEEE CRC-32.
+/// Returns `false` (leaving `report` untouched) if it is not a DualSense report for
+/// `bluetooth`.
+pub(super) fn apply_enhanced_rumble(report: &mut [u8], bluetooth: bool) -> bool {
+    let common = match (report.first().copied(), bluetooth) {
+        (Some(0x02), false) if report.len() >= 48 => 1,
+        (Some(0x31), true) if report.len() >= 78 => 3,
+        _ => return false,
+    };
+    apply_enhanced_rumble_block(&mut report[common..common + EFFECTS], bluetooth);
+    if bluetooth {
+        let crc = crc32(&[&[0xa2], &report[..74]]);
+        report[74..78].copy_from_slice(&crc.to_le_bytes());
+    }
+    true
+}
+
 /// The reports for one open DualSense.
 #[derive(Default)]
 pub(super) struct Output {
+    bluetooth: bool,
+    enhanced: bool,
     sent: Option<Sent>,
     /// What is waiting for [`Output::delivered`] or [`Output::refused`].
     pending: Option<Sent>,
-    /// After a refusal, when to try again.
+    /// Last refused state (only repeating the *same* failed state waits for backoff;
+    /// state changes and rumble stops go out immediately).
+    last_refused: Option<Sent>,
+    /// True if a non-zero motor report failed/timed out and may have reached the pad,
+    /// so a following `(0, 0)` stop is still sent even if `sent` was already `(0, 0)`.
+    maybe_active_after_refusal: bool,
+    /// After a refusal, when to retry the same state.
     retry: Option<Instant>,
+    /// Next exponential backoff delay after repeated refusals.
+    retry_delay: Option<Duration>,
 }
 
 impl Output {
+    pub(super) fn new(bluetooth: bool, enhanced: bool) -> Self {
+        Self {
+            bluetooth,
+            enhanced,
+            ..Self::default()
+        }
+    }
+
     /// The report for the title's motor levels (heavy, light; 0..65535) and
     /// its trigger and light bar effects, when it differs from the last one
     /// sent.
-    pub(super) fn next(&mut self, (heavy, light): (u16, u16)) -> Option<[u8; EFFECTS]> {
-        if RELEASING.load(Ordering::Acquire) || self.retry.is_some_and(|at| Instant::now() < at) {
+    pub(super) fn next(&mut self, motors: (u16, u16)) -> Option<[u8; EFFECTS]> {
+        self.next_at(motors, Instant::now())
+    }
+
+    fn next_at(&mut self, (heavy, light): (u16, u16), now_time: Instant) -> Option<[u8; EFFECTS]> {
+        if RELEASING.load(Ordering::Acquire) {
             return None;
         }
         let now = Sent {
@@ -358,7 +433,12 @@ impl Output {
             audio: speaker::audio(self.sent.map_or(speaker::Audio::Untouched, |s| s.audio), false),
             title: *lock(&TITLE),
         };
-        if self.sent == Some(now) {
+        let is_stop = now.heavy == 0 && now.light == 0;
+        if self.sent == Some(now) && !(is_stop && self.maybe_active_after_refusal) {
+            return None;
+        }
+        let same_as_refused = self.last_refused == Some(now);
+        if same_as_refused && self.retry.is_some_and(|at| now_time < at) {
             return None;
         }
         let before = self.sent.map(|s| s.title).unwrap_or_default();
@@ -366,26 +446,51 @@ impl Output {
         if logging() {
             stats::sent(now.heavy, now.light);
         }
-        Some(effects(
+        let mut block = effects(
             now.heavy,
             now.light,
             resolve(before.left, now.title.left),
             resolve(before.right, now.title.right),
             now.title.lightbar.unwrap_or(LIGHTBAR_OFF),
             now.audio,
-        ))
+        );
+        if self.enhanced {
+            apply_enhanced_rumble_block(&mut block, self.bluetooth);
+        }
+        Some(block)
     }
 
     pub(super) fn delivered(&mut self) {
-        self.sent = self.pending.take().or(self.sent);
+        let done = self.pending.take();
+        if let Some(d) = done {
+            if d.heavy == 0 && d.light == 0 {
+                self.maybe_active_after_refusal = false;
+            }
+            self.sent = Some(d);
+        }
+        self.last_refused = None;
         self.retry = None;
+        self.retry_delay = None;
     }
 
-    /// SDL refused the report: tried again in a second (SDL waits in a
-    /// refused send, and the thread that sends also reads the pads).
+    /// SDL refused or wrote an incomplete report: retry the same state with
+    /// exponential backoff starting from the completion time (`RESEND_AFTER`
+    /// doubling up to `RESEND_MOST`). State changes and stops bypass backoff.
     pub(super) fn refused(&mut self) {
-        self.pending = None;
-        self.retry = Some(Instant::now() + Duration::from_secs(1));
+        self.refused_at(Instant::now());
+    }
+
+    fn refused_at(&mut self, ended_at: Instant) {
+        let failed = self.pending.take();
+        if failed.is_some_and(|f| f.heavy != 0 || f.light != 0) {
+            self.maybe_active_after_refusal = true;
+        }
+        let delay = self
+            .retry_delay
+            .map_or(RESEND_AFTER, |d| d.saturating_mul(2).min(RESEND_MOST));
+        self.last_refused = failed;
+        self.retry_delay = Some(delay);
+        self.retry = Some(ended_at + delay);
     }
 }
 
@@ -399,25 +504,34 @@ pub(super) struct Hid {
 
 static HID: OnceLock<Hid> = OnceLock::new();
 
-/// An open DualSense: its HID path and transport.
+/// An open DualSense: its HID path, transport, and enhanced-rumble capability.
 struct Pad {
     path: CString,
     bluetooth: bool,
+    enhanced: bool,
 }
 
 static PADS: Mutex<Vec<Pad>> = Mutex::new(Vec::new());
 
 /// SDL opened a DualSense (`path` its HID path; `None` when SDL has none).
 /// From now on the hooks act; the haptics player starts with the first.
-pub(super) fn opened(hid: Hid, path: Option<CString>, bluetooth: bool) {
+pub(super) fn opened(hid: Hid, path: Option<CString>, bluetooth: bool, fw_version: Option<u16>) -> bool {
+    let enhanced = supports_enhanced_rumble(bluetooth, fw_version);
     let _ = HID.set(hid);
     if let Some(path) = path {
-        lock(&PADS).push(Pad { path, bluetooth });
+        lock(&PADS).push(Pad { path, bluetooth, enhanced });
     }
+    tracing::info!(
+        bluetooth,
+        ?fw_version,
+        enhanced_rumble = enhanced,
+        "DualSense: rumble mode selected (fw >= 0x0224 or BT fallback)"
+    );
     if enabled() && OPEN.fetch_add(1, Ordering::AcqRel) == 0 {
         tracing::info!(bluetooth, "DualSense: connected; the PS5 build's triggers, light bar, rumble and haptics");
         haptics::start();
     }
+    enhanced
 }
 
 /// SDL closed a DualSense.
@@ -448,10 +562,8 @@ pub fn release() {
     };
     // A report SDL is writing now goes before ours.
     std::thread::sleep(Duration::from_millis(20));
-    // The speaker's output path back to the pad's own, if it played.
-    let block = effects(0, 0, trigger::OFF, trigger::OFF, LIGHTBAR_SYSTEM, speaker::audio(speaker::Audio::Untouched, true));
     for pad in lock(&PADS).iter() {
-        let report = report(&block, pad.bluetooth);
+        let report = exit_report(pad.bluetooth, pad.enhanced);
         // SAFETY: SDL's HID calls, with a terminated path and our buffer.
         unsafe {
             let device = (hid.open)(pad.path.as_ptr());
@@ -461,6 +573,24 @@ pub fn release() {
             }
         }
     }
+}
+
+/// Builds the exit/release report for `bluetooth`, applying enhanced rumble
+/// flags (`COMPATIBLE_VIBRATION2` / BT idle clear + CRC) when `enhanced` is true.
+fn exit_report(bluetooth: bool, enhanced: bool) -> Vec<u8> {
+    let block = effects(
+        0,
+        0,
+        trigger::OFF,
+        trigger::OFF,
+        LIGHTBAR_SYSTEM,
+        speaker::audio(speaker::Audio::Untouched, true),
+    );
+    let mut out = report(&block, bluetooth);
+    if enhanced {
+        apply_enhanced_rumble(&mut out, bluetooth);
+    }
+    out
 }
 
 /// The output report around `block`: USB 0x02 (48 bytes), or Bluetooth
@@ -693,5 +823,71 @@ mod tests {
         }
         // What the 2.5 log shows the title asking in vehicles (bytes 50, 50).
         assert_eq!(ps5(0.199), 50);
+    }
+
+    #[test]
+    fn enhanced_rumble_gates_firmware_sets_transport_offsets_and_crc() {
+        assert!(!supports_enhanced_rumble(false, None));
+        assert!(supports_enhanced_rumble(true, None));
+        assert!(!supports_enhanced_rumble(false, Some(0)));
+        assert!(!supports_enhanced_rumble(true, Some(0x0223)));
+        assert!(supports_enhanced_rumble(false, Some(0x0224)));
+        assert!(supports_enhanced_rumble(true, Some(0x0400)));
+        assert!(!supports_enhanced_rumble(true, Some(u16::MAX)));
+
+        // USB active: offset 1 flips 0x01 -> 0x02 and sets offset 39 (1+38) bit 0x04.
+        let active_block = effects(120, 40, [0; 11], [0; 11], LIGHTBAR_OFF, speaker::Audio::Untouched);
+        let mut usb_active = report(&active_block, false);
+        assert!(apply_enhanced_rumble(&mut usb_active, false));
+        assert_eq!(usb_active[1] & 0x03, 0x02);
+        assert_eq!(usb_active[39] & 0x04, 0x04);
+        // USB idle: keeps default flags untouched for wired PadHaptics audio stream.
+        let idle_usb_orig = exit_report(false, false);
+        let idle_usb_enh = exit_report(false, true);
+        assert_eq!(idle_usb_enh, idle_usb_orig);
+
+        // BT active: offset 3 flips 0x01 -> 0x02, offset 41 (3+38) gets 0x04, CRC updated.
+        let mut bt_active = report(&active_block, true);
+        assert!(apply_enhanced_rumble(&mut bt_active, true));
+        assert_eq!(bt_active[3] & 0x03, 0x02);
+        assert_eq!(bt_active[41] & 0x04, 0x04);
+        assert_eq!(u32::from_le_bytes(bt_active[74..].try_into().unwrap()), crc32(&[&[0xa2], &bt_active[..74]]));
+        // BT idle/exit: clears 0x03 motor-selection bits and updates CRC.
+        let bt_exit = exit_report(true, true);
+        assert_eq!(bt_exit[3] & 0x03, 0x00);
+        assert_eq!(u32::from_le_bytes(bt_exit[74..].try_into().unwrap()), crc32(&[&[0xa2], &bt_exit[..74]]));
+
+        // Wrong report ID / short buffer rejected cleanly without mutation.
+        let mut wrong = vec![0x05; 48];
+        assert!(!apply_enhanced_rumble(&mut wrong, false));
+        assert_eq!(wrong[0], 0x05);
+        let mut short_bt = vec![0x31; 50];
+        assert!(!apply_enhanced_rumble(&mut short_bt, true));
+    }
+
+    #[test]
+    fn output_backoff_doubles_and_stop_bypasses_refused_start() {
+        let t0 = Instant::now();
+        let mut out = Output::new(true, true);
+        assert!(out.next_at((0, 0), t0).is_some());
+        out.delivered();
+
+        // Start refused: same start backs off 50 ms -> 100 ms.
+        let start = out.next_at((0x8000, 0), t0).expect("start report");
+        assert_eq!(start[0] & 0x03, 0x02);
+        assert_eq!(start[38] & 0x04, 0x04);
+        out.refused_at(t0);
+        assert!(out.next_at((0x8000, 0), t0 + Duration::from_millis(49)).is_none());
+        assert!(out.next_at((0x8000, 0), t0 + RESEND_AFTER).is_some());
+        out.refused_at(t0 + RESEND_AFTER);
+        assert!(out.next_at((0x8000, 0), t0 + RESEND_AFTER * 2).is_none());
+
+        // Rumble stop (0, 0) arrives immediately and bypasses the start's backoff.
+        let stop = out.next_at((0, 0), t0 + RESEND_AFTER + Duration::from_millis(1)).expect("stop must bypass backoff");
+        assert_eq!((stop[2], stop[3]), (0, 0));
+        assert_eq!(stop[0] & 0x03, 0x00);
+        out.refused_at(t0 + RESEND_AFTER + Duration::from_millis(1));
+        out.next_at((0, 0), t0 + RESEND_MOST + Duration::from_secs(1)).expect("stop retries after backoff");
+        out.delivered();
     }
 }

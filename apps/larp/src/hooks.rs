@@ -2655,6 +2655,11 @@ extern "system" fn native_draw_bindings_thunk(ctx: u64, dirty: u64) -> u64 {
         let f: extern "system" fn(u64, u64) -> u64 = unsafe { std::mem::transmute(sink) };
         return f(ctx, dirty);
     }
+    if larp_gpu::grc_flush::direct_sm66_native_enabled()
+        && larp_gpu::grc_flush::try_native_draw_bindings(ctx, dirty)
+    {
+        return 0;
+    }
     let orig: extern "system" fn(u64, u64) -> u64 =
         unsafe { std::mem::transmute(ORIG_FLUSH_DRAW_BINDINGS.load(Ordering::Acquire)) };
     orig(ctx, dirty)
@@ -3020,6 +3025,10 @@ mod grc_flush_step_b_tests {
         let mut ctx = vec![0u8; 0x12400];
         let ptr = ctx.as_mut_ptr() as u64;
         assert_eq!(verify_draw_state_thunk(ptr, 5), 12);
+
+        ORIG_FLUSH_DRAW_BINDINGS.store(mock_orig as *const () as usize, Ordering::Release);
+        NATIVE_FLUSH_SINKS[1].store(0, Ordering::Release);
+        assert_eq!(native_draw_bindings_thunk(ptr, 9), 16);
     }
 }
 

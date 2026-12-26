@@ -134,6 +134,11 @@ pub extern "system" fn create(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
+    if !out.is_null() {
+        // W20A-9: clear COM out pointer up front so error returns never leave stale garbage.
+        // SAFETY: checked non-null; the title passes a writable out pointer.
+        unsafe { *out = std::ptr::null() };
+    }
     if parameters.is_null() || iid.is_null() {
         return E_INVALIDARG;
     }
@@ -475,6 +480,27 @@ mod w9_device_tests {
         assert!(
             size_of::<windows::Win32::Graphics::Direct3D12::D3D12_FEATURE_DATA_D3D12_OPTIONS6>()
                 >= 16
+        );
+    }
+
+    #[test]
+    fn create_nulls_out_pointer_before_returning_error() {
+        let sentinel = 0xDEAD_BEEFusize as This;
+        let mut out = sentinel;
+        let hr = create(std::ptr::null(), std::ptr::null(), std::ptr::null(), &mut out);
+        assert_eq!(hr, E_INVALIDARG);
+        assert!(out.is_null());
+
+        let version = CHECKED_VERSION;
+        let bogus_iid = guid(0, 0, 0, [0; 8]);
+        out = sentinel;
+        let hr = create(std::ptr::null(), &version, &bogus_iid, &mut out);
+        assert_eq!(hr, E_NOINTERFACE);
+        assert!(out.is_null());
+
+        assert_eq!(
+            create(std::ptr::null(), std::ptr::null(), std::ptr::null(), std::ptr::null_mut()),
+            E_INVALIDARG
         );
     }
 }

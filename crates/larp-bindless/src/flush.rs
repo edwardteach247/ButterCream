@@ -67,6 +67,13 @@ pub struct GrcFlushCounters {
     pub table_fill_pending_skipped: AtomicU64,
     pub table_fill_first_diff: AtomicU64,
     pub bindless_persistent_slots: AtomicU64,
+    pub direct_manifest_registered: AtomicU64,
+    pub direct_manifest_hits: AtomicU64,
+    pub direct_manifest_misses: AtomicU64,
+    pub direct_cbvs_bound: AtomicU64,
+    pub direct_srvs_bound: AtomicU64,
+    pub direct_uavs_bound: AtomicU64,
+    pub direct_samplers_bound: AtomicU64,
     last_log_ms: AtomicU64,
     last_logged_sum: AtomicU64,
 }
@@ -88,6 +95,13 @@ impl GrcFlushCounters {
             table_fill_pending_skipped: AtomicU64::new(0),
             table_fill_first_diff: AtomicU64::new(u64::MAX),
             bindless_persistent_slots: AtomicU64::new(0),
+            direct_manifest_registered: AtomicU64::new(0),
+            direct_manifest_hits: AtomicU64::new(0),
+            direct_manifest_misses: AtomicU64::new(0),
+            direct_cbvs_bound: AtomicU64::new(0),
+            direct_srvs_bound: AtomicU64::new(0),
+            direct_uavs_bound: AtomicU64::new(0),
+            direct_samplers_bound: AtomicU64::new(0),
             last_log_ms: AtomicU64::new(0),
             last_logged_sum: AtomicU64::new(0),
         }
@@ -105,6 +119,13 @@ impl GrcFlushCounters {
             table_fill_pending_skipped: self.table_fill_pending_skipped.load(Ordering::Relaxed),
             table_fill_first_diff: self.table_fill_first_diff.load(Ordering::Relaxed),
             bindless_persistent_slots: persistent_bindless_slots,
+            direct_manifest_registered: self.direct_manifest_registered.load(Ordering::Relaxed),
+            direct_manifest_hits: self.direct_manifest_hits.load(Ordering::Relaxed),
+            direct_manifest_misses: self.direct_manifest_misses.load(Ordering::Relaxed),
+            direct_cbvs_bound: self.direct_cbvs_bound.load(Ordering::Relaxed),
+            direct_srvs_bound: self.direct_srvs_bound.load(Ordering::Relaxed),
+            direct_uavs_bound: self.direct_uavs_bound.load(Ordering::Relaxed),
+            direct_samplers_bound: self.direct_samplers_bound.load(Ordering::Relaxed),
         }
     }
 
@@ -115,6 +136,13 @@ impl GrcFlushCounters {
             .saturating_add(s.table_fill_verified)
             .saturating_add(s.table_fill_mismatches)
             .saturating_add(s.bindless_persistent_slots)
+            .saturating_add(s.direct_manifest_registered)
+            .saturating_add(s.direct_manifest_hits)
+            .saturating_add(s.direct_manifest_misses)
+            .saturating_add(s.direct_cbvs_bound)
+            .saturating_add(s.direct_srvs_bound)
+            .saturating_add(s.direct_uavs_bound)
+            .saturating_add(s.direct_samplers_bound)
     }
 
     pub fn last_log_ms_slot(&self) -> &AtomicU64 {
@@ -137,6 +165,13 @@ pub struct GrcFlushStatsSnapshot {
     pub table_fill_pending_skipped: u64,
     pub table_fill_first_diff: u64,
     pub bindless_persistent_slots: u64,
+    pub direct_manifest_registered: u64,
+    pub direct_manifest_hits: u64,
+    pub direct_manifest_misses: u64,
+    pub direct_cbvs_bound: u64,
+    pub direct_srvs_bound: u64,
+    pub direct_uavs_bound: u64,
+    pub direct_samplers_bound: u64,
 }
 
 // ============================================================================

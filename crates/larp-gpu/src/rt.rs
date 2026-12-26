@@ -3828,8 +3828,63 @@ fn gone(m: &mut StructureMap, at: u64) -> Option<Structure> {
     old
 }
 
-/// 4 MiB address buckets for incremental [`Live`] BLAS table assembly (`LARP_RT_LIVE_CHUNKED`).
+/// 4 MiB address buckets for incremental [`Live`] BLAS table assembly
+/// (`LARP_RT_LIVE_CHUNKED` + `LARP_RT_DIRTY_LIVE_TABLE=0` kill-switch).
 const LIVE_CHUNK_SHIFT: u32 = 22;
+
+#[inline]
+fn parse_rt_dirty_live_table(raw: Option<&str>) -> bool {
+    !raw.is_some_and(|v| {
+        ["0", "off", "false", "no"]
+            .iter()
+            .any(|w| v.trim().eq_ignore_ascii_case(w))
+    })
+}
+
+/// Default ON (`LARP_RT_DIRTY_LIVE_TABLE=0`/`off`/`false`/`no` disables):
+/// 4 MiB dirty-paged incremental [`Live`] table updates (`02-larpcity` `#799`, `FN2-GFX.5`).
+#[inline]
+fn rt_dirty_live_table_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_rt_dirty_live_table(std::env::var("LARP_RT_DIRTY_LIVE_TABLE").ok().as_deref()))
+}
+
+static LIVE_PAGES_UPDATED: AtomicU64 = AtomicU64::new(0);
+static LIVE_PAGES_SKIPPED_CLEAN: AtomicU64 = AtomicU64::new(0);
+
+/// Stage 0 counters for 4 MiB dirty-paged RT live-table updates: `(updated, skipped_clean)`.
+pub(crate) fn live_page_stats() -> (u64, u64) {
+    (
+        LIVE_PAGES_UPDATED.load(Ordering::Relaxed),
+        LIVE_PAGES_SKIPPED_CLEAN.load(Ordering::Relaxed),
+    )
+}
+
+/// Applies incremental 4 MiB dirty-page rebuilds to `chunks`, returning `(updated, skipped_clean)`.
+fn update_dirty_live_pages<P>(
+    chunks: &mut BTreeMap<u64, P>,
+    dirty: impl IntoIterator<Item = u64>,
+    mut make: impl FnMut(u64) -> Option<P>,
+) -> (u64, u64) {
+    let existing = chunks.len() as u64;
+    let mut updated = 0u64;
+    let mut dirty_existing = 0u64;
+    for b in dirty {
+        updated += 1;
+        if chunks.contains_key(&b) {
+            dirty_existing += 1;
+        }
+        match make(b) {
+            Some(c) => {
+                chunks.insert(b, c);
+            }
+            None => {
+                chunks.remove(&b);
+            }
+        }
+    }
+    (updated, existing.saturating_sub(dirty_existing))
+}
 
 struct DirtyBuckets {
     full_rebuild: bool,
@@ -3843,7 +3898,7 @@ static DIRTY_BUCKETS: Mutex<DirtyBuckets> = Mutex::new(DirtyBuckets {
 
 #[inline]
 pub(super) fn mark_bottom_dirty(at: u64) {
-    if !crate::perf_flags::rt_live_chunked() {
+    if !crate::perf_flags::rt_live_chunked() || !rt_dirty_live_table_enabled() {
         return;
     }
     let mut d = DIRTY_BUCKETS.lock().unwrap_or_else(|e| e.into_inner());
@@ -4588,7 +4643,7 @@ fn live() -> Arc<Live> {
     {
         return live.clone();
     }
-    if crate::perf_flags::rt_live_chunked() {
+    if crate::perf_flags::rt_live_chunked() && rt_dirty_live_table_enabled() {
         live_chunked()
     } else {
         live_slow()
@@ -4687,8 +4742,9 @@ fn live_chunked() -> Arc<Live> {
             (full, dirty)
         };
         let mut chunks = LIVE_CHUNKS.lock().unwrap_or_else(|e| e.into_inner());
-        if full {
+        let (pages_updated, pages_skipped) = if full {
             chunks.clear();
+            let mut updated = 0u64;
             if let Some(m) = m.as_ref() {
                 let mut cur_bucket: Option<u64> = None;
                 let mut batch: Vec<(u64, &Structure)> = Vec::new();
@@ -4702,6 +4758,7 @@ fn live_chunked() -> Arc<Live> {
                             && let Some(c) = build_live_chunk(batch.drain(..))
                         {
                             chunks.insert(prev_b, c);
+                            updated += 1;
                         }
                         cur_bucket = Some(b);
                     }
@@ -4711,28 +4768,31 @@ fn live_chunked() -> Arc<Live> {
                     && let Some(c) = build_live_chunk(batch.drain(..))
                 {
                     chunks.insert(prev_b, c);
+                    updated += 1;
                 }
             }
+            (updated, 0)
         } else if let Some(dirty) = dirty {
             if let Some(m) = m.as_ref() {
-                for b in dirty {
+                update_dirty_live_pages(&mut chunks, dirty, |b| {
                     let lo = b << LIVE_CHUNK_SHIFT;
-                    let rebuilt = match b.checked_add(1).and_then(|nb| nb.checked_shl(LIVE_CHUNK_SHIFT)) {
+                    match b.checked_add(1).and_then(|nb| nb.checked_shl(LIVE_CHUNK_SHIFT)) {
                         Some(hi) => build_live_chunk(m.iter_range(lo..hi)),
                         None => build_live_chunk(m.iter_range(lo..)),
-                    };
-                    match rebuilt {
-                        Some(c) => {
-                            chunks.insert(b, c);
-                        }
-                        None => {
-                            chunks.remove(&b);
-                        }
                     }
-                }
+                })
             } else {
                 chunks.clear();
+                (0, 0)
             }
+        } else {
+            (0, chunks.len() as u64)
+        };
+        if pages_updated > 0 {
+            LIVE_PAGES_UPDATED.fetch_add(pages_updated, Ordering::Relaxed);
+        }
+        if pages_skipped > 0 {
+            LIVE_PAGES_SKIPPED_CLEAN.fetch_add(pages_skipped, Ordering::Relaxed);
         }
         let total_entries: usize = chunks.values().map(|c| c.offsets.len()).sum();
         let mut table = Vec::with_capacity(total_entries * 2);
@@ -19284,8 +19344,9 @@ pub(crate) fn report(frames: f64) {
             per(C_TRANSFORMS) * 48.0 / 1024.0,
         );
     }
+    let (rt_live_pages_updated, rt_live_pages_skipped_clean) = live_page_stats();
     tracing::debug!(
-        "  host ray tracing, OMM/Tier-0 & hygiene (since start): {}; {}; skipped_bottoms={} tlas_guard_barriers={} late_rows={} unresolved_rows={} build_batch_barriers={}",
+        "  host ray tracing, OMM/Tier-0 & hygiene (since start): {}; {}; skipped_bottoms={} tlas_guard_barriers={} late_rows={} unresolved_rows={} build_batch_barriers={} rt_live_pages_updated={} rt_live_pages_skipped_clean={}",
         omm::summary(),
         megakernel::summary(),
         SKIPPED_BOTTOMS.load(Ordering::Relaxed),
@@ -19293,6 +19354,8 @@ pub(crate) fn report(frames: f64) {
         C_LATE_ROWS.load(Ordering::Relaxed),
         C_UNRESOLVED_ROWS.load(Ordering::Relaxed),
         C_BUILD_BATCH_BARRIERS.load(Ordering::Relaxed),
+        rt_live_pages_updated,
+        rt_live_pages_skipped_clean,
     );
     let [host_slots, empty_slots, retired, run, unready, dispatches, none_shown] = heap_counts();
     tracing::debug!(
@@ -21402,6 +21465,81 @@ mod live_parts_tests {
         let (clean, evicted) = prune_dirty_chunks(&chunks, &dirty);
         assert!(clean.contains_key(&1) && !clean.contains_key(&2));
         assert_eq!(evicted.len(), 1);
+    }
+
+    #[test]
+    fn dirty_live_pages_skip_clean_pages_and_match_full_table() {
+        use std::collections::{BTreeMap, BTreeSet};
+        use super::{LIVE_CHUNK_SHIFT, parse_rt_dirty_live_table, update_dirty_live_pages};
+
+        assert!(parse_rt_dirty_live_table(None));
+        assert!(parse_rt_dirty_live_table(Some("1")));
+        for off in ["0", " OFF ", "false", "no"] {
+            assert!(!parse_rt_dirty_live_table(Some(off)));
+        }
+
+        let page_size = 1u64 << LIVE_CHUNK_SHIFT;
+        let mut m: BTreeMap<u64, bool> = BTreeMap::new();
+        let mut chunks: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+        let mut dirty: BTreeSet<u64> = BTreeSet::new();
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut total_updated = 0u64;
+        let mut total_skipped = 0u64;
+
+        for step in 0..2000 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            let page = seed % 16;
+            let at = page * page_size + [0, page_size - 256, (seed >> 8) % page_size & !0xFF][(seed >> 40) as usize % 3];
+            let changed = if (seed >> 32) & 1 == 0 {
+                m.remove(&at) == Some(false)
+            } else {
+                let top = (seed >> 33) & 3 == 0;
+                m.insert(at, top) == Some(false) || !top
+            };
+            if changed {
+                dirty.insert(at >> LIVE_CHUNK_SHIFT);
+            }
+            if step % 7 == 0 && !dirty.is_empty() {
+                let (u, s) = update_dirty_live_pages(&mut chunks, std::mem::take(&mut dirty), |b| {
+                    let lo = b << LIVE_CHUNK_SHIFT;
+                    let hi = (b + 1) << LIVE_CHUNK_SHIFT;
+                    let vals: Vec<u64> = m
+                        .range(lo..hi)
+                        .filter(|(_, top)| !**top)
+                        .map(|(&addr, _)| addr)
+                        .collect();
+                    (!vals.is_empty()).then_some(vals)
+                });
+                total_updated += u;
+                total_skipped += s;
+                let expected: Vec<u64> = m.iter().filter(|(_, top)| !**top).map(|(&addr, _)| addr).collect();
+                let actual: Vec<u64> = chunks.values().flatten().copied().collect();
+                assert_eq!(actual, expected, "step {step}");
+                assert!(chunks.values().all(|v| !v.is_empty()));
+            }
+        }
+        assert!(total_updated > 0);
+        assert!(total_skipped > 0);
+
+        // Clean pages are never re-read when another page updates.
+        let mut fixed_chunks: BTreeMap<u64, Vec<u64>> = BTreeMap::from([
+            (0, vec![10]),
+            (1, vec![page_size + 20]),
+            (3, vec![3 * page_size + 30]),
+        ]);
+        let mut touched = Vec::new();
+        let (updated, skipped) = update_dirty_live_pages(&mut fixed_chunks, [1u64, 2u64], |b| {
+            touched.push(b);
+            (b == 1).then_some(vec![page_size + 99])
+        });
+        assert_eq!(touched, vec![1, 2]);
+        assert_eq!((updated, skipped), (2, 2));
+        assert_eq!(fixed_chunks.get(&0), Some(&vec![10]));
+        assert_eq!(fixed_chunks.get(&1), Some(&vec![page_size + 99]));
+        assert!(!fixed_chunks.contains_key(&2));
+        assert_eq!(fixed_chunks.get(&3), Some(&vec![3 * page_size + 30]));
     }
 
     #[test]

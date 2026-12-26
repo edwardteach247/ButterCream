@@ -288,11 +288,41 @@ pub(crate) fn run(opts: Options) -> Result<()> {
     }
 
     let compiled = hold.compiled(&plan).map_err(anyhow::Error::msg)?;
+    let poison_state = poison::enabled().then(|| poison::PoisonState::open_in(&scope));
+    let mut poison_skipped = 0usize;
     let todo_indices: Vec<usize> = compiled
         .iter()
         .enumerate()
-        .filter_map(|(i, &done)| (!done).then_some(i))
+        .filter_map(|(i, &done)| {
+            if done {
+                return None;
+            }
+            if poison_state
+                .as_ref()
+                .is_some_and(|p| p.is_poisoned(&plan.records[i].key))
+            {
+                poison_skipped += 1;
+                return None;
+            }
+            Some(i)
+        })
         .collect();
+    if let Some(p) = poison_state.as_ref() {
+        tracing::info!(
+            poison_loaded = p.loaded_count(),
+            poison_promoted = p.promoted_count(),
+            poison_skipped,
+            "precompile: crash-poison guard status (LARP_PRECOMPILE_POISON_GUARD)"
+        );
+        if poison_skipped > 0 {
+            println!(
+                "precompile     poison_guard: skipped {poison_skipped} quarantined pipeline(s) (loaded={}, promoted={})",
+                p.loaded_count(),
+                p.promoted_count()
+            );
+            let _ = std::io::stdout().flush();
+        }
+    }
     let total = plan.records.len();
     let already = total.saturating_sub(todo_indices.len());
     if !todo_indices.is_empty() && reasons.is_empty() {
@@ -447,12 +477,14 @@ pub(crate) fn run(opts: Options) -> Result<()> {
     };
     emit_progress(already, true);
 
+    let poison_ref = poison_state.as_ref();
     std::thread::scope(|s| {
         for (bin, ordinals) in packed.iter().enumerate() {
             let plan = &plan;
             let by_ordinal = &by_ordinal;
             let scope = &scope;
             let pipelines_dir = &pipelines_dir;
+            let poison_ref = poison_ref;
             let done_count = &done_count;
             let made_count = &made_count;
             let driver_loaded_count = &driver_loaded_count;
@@ -512,6 +544,8 @@ pub(crate) fn run(opts: Options) -> Result<()> {
                         cmd.arg("--no-keep-disk-cache");
                     }
 
+                    let mut inflight_log =
+                        poison_ref.and_then(|p| p.open_inflight(&tag));
                     let mut saw_end = false;
                     let mut hung = false;
                     // `W15E-1` (`102-radeonturbo` `399845c`): tighten stalled-tail timeout after
@@ -538,8 +572,16 @@ pub(crate) fn run(opts: Options) -> Result<()> {
                                 match rx.recv_timeout(PROGRESS_POLL_INTERVAL) {
                                     Ok(line) => {
                                         match parse_line(&line) {
-                                            Some(Line::Start(ordinal)) => shard_run.started(ordinal),
+                                            Some(Line::Start(ordinal)) => {
+                                                shard_run.started(ordinal);
+                                                if let (Some(log), Some(&idx)) = (inflight_log.as_mut(), by_ordinal.get(&ordinal)) {
+                                                    log.record("+", &plan.records[idx].key);
+                                                }
+                                            }
                                             Some(Line::Done(ordinal, made, driver_loaded)) => {
+                                                if let (Some(log), Some(&idx)) = (inflight_log.as_mut(), by_ordinal.get(&ordinal)) {
+                                                    log.record("-", &plan.records[idx].key);
+                                                }
                                                 shard_run.finished(ordinal, made, driver_loaded);
                                                 shard_done = shard_done.saturating_add(1);
                                                 if driver_loaded {
@@ -629,6 +671,9 @@ pub(crate) fn run(opts: Options) -> Result<()> {
                         made_count.fetch_sub(req_made, Ordering::Relaxed);
                         driver_loaded_count.fetch_sub(req_drv, Ordering::Relaxed);
                     }
+                    if let Some(log) = inflight_log.take() {
+                        log.finish_and_remove();
+                    }
                     if !exited.faulty.is_empty() {
                         let faulty_records: Vec<&larp_hle::precompile::Planned> = exited
                             .faulty
@@ -636,6 +681,10 @@ pub(crate) fn run(opts: Options) -> Result<()> {
                             .filter_map(|o| by_ordinal.get(o).and_then(|&idx| plan.records.get(idx)))
                             .collect();
                         if !faulty_records.is_empty() {
+                            if let Some(p) = poison_ref {
+                                let keys: Vec<String> = faulty_records.iter().map(|r| r.key.clone()).collect();
+                                p.promote_keys(&keys);
+                            }
                             let faulty_tag = format!("faulty-{tag}");
                             if let Err(e) =
                                 larp_hle::precompile::mark_faulty(scope, &faulty_tag, &faulty_records)
@@ -750,7 +799,7 @@ pub(crate) fn run(opts: Options) -> Result<()> {
         let _ = std::io::stdout().flush();
     }
     println!(
-        "precompile: {made} newly compiled, {driver_loaded} driver-loaded, {already} cached, {faulty} faulty-skipped ({} markers merged) in {:.1}s",
+        "precompile: {made} newly compiled, {driver_loaded} driver-loaded, {already} cached, {faulty} faulty-skipped, {poison_skipped} poison-skipped ({} markers merged) in {:.1}s",
         merged.entries,
         started.elapsed().as_secs_f64()
     );
@@ -934,6 +983,13 @@ const STAMP_RUNTIME_ONLY: &[&str] = &[
     "LARP_FRAME_TIMES_FILE",
     "LARP_SCRIPT_GUARD",
     "LARP_HEAT_HAZE",
+    "LARP_SERIES_S_MIP_BIAS_UPSCALER",
+    "LARP_PIN_SYMMETRIC",
+    "LARP_CARD_STALL_REMOVE",
+    "LARP_FRESH_DISCARD",
+    "LARP_RECENT_RUNS",
+    "LARP_PRECOMPILE_POISON_GUARD",
+    "LARP_RT_DIRTY_LIVE_TABLE",
 ];
 
 pub(crate) fn stamp_env_affects_blobs(upper_key: &str) -> bool {
@@ -1509,6 +1565,271 @@ pub(crate) fn parse_line(line: &str) -> Option<Line> {
         "ioerr" => value.parse().ok().map(Line::IoErr),
         "end" => (value == "ok").then_some(Line::End),
         _ => None,
+    }
+}
+
+/// Crash-poison guard (`120-redline` `7b482db`, `FN2-GFX.4` Part 2).
+///
+/// Writes `+ <key>` before risky worker driver compiles into per-shard
+/// `precompile-inflight-<tag>.log` and `- <key>` after completion. On clean exit
+/// or parent-handled timeout/isolation the log is removed. If the process or PC
+/// dies mid-compile, the next run replays leftover inflight logs, promotes any
+/// unfinished keys to `precompile-poisoned.txt`, and skips them instead of
+/// boot-looping. Confirmed isolated single-ordinal crashes are promoted too.
+/// `LARP_PRECOMPILE_POISON_GUARD=0` disables.
+mod poison {
+    use std::collections::{BTreeSet, HashMap};
+    use std::fs::{self, File};
+    use std::io::Write;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Mutex, OnceLock};
+
+    pub(super) const POISONED_FILE: &str = "precompile-poisoned.txt";
+    pub(super) const INFLIGHT_PREFIX: &str = "precompile-inflight-";
+    pub(super) const INFLIGHT_SUFFIX: &str = ".log";
+
+    pub(super) fn parse_enabled(raw: Option<&str>) -> bool {
+        !raw.is_some_and(|v| {
+            ["0", "off", "false", "no"]
+                .iter()
+                .any(|w| v.trim().eq_ignore_ascii_case(w))
+        })
+    }
+
+    pub(super) fn enabled() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| {
+            parse_enabled(
+                std::env::var("LARP_PRECOMPILE_POISON_GUARD")
+                    .ok()
+                    .as_deref(),
+            )
+        })
+    }
+
+    fn write_poison_list(path: &Path, keys: &BTreeSet<String>) -> std::io::Result<()> {
+        let mut text = String::from("# Pipelines quarantined after a driver crash during precompile\n");
+        for k in keys {
+            text.push_str(k);
+            text.push('\n');
+        }
+        let tmp = path.with_extension(format!("txt.{}.tmp", std::process::id()));
+        let res = File::create(&tmp)
+            .and_then(|mut f| {
+                f.write_all(text.as_bytes())?;
+                f.sync_data()
+            })
+            .and_then(|()| fs::rename(&tmp, path));
+        if res.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        res
+    }
+
+    pub(super) struct InflightLog {
+        path: PathBuf,
+        file: Option<File>,
+    }
+
+    impl InflightLog {
+        pub(super) fn record(&mut self, prefix: &str, key: &str) {
+            if let Some(f) = self.file.as_mut() {
+                let _ = writeln!(f, "{prefix} {key}");
+                let _ = f.flush();
+            }
+        }
+
+        pub(super) fn finish_and_remove(mut self) {
+            self.file.take();
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+
+    pub(super) struct PoisonState {
+        dir: PathBuf,
+        poisoned: Mutex<BTreeSet<String>>,
+        loaded: usize,
+        promoted: usize,
+    }
+
+    impl PoisonState {
+        pub(super) fn open_in(dir: &Path) -> Self {
+            let poisoned_path = dir.join(POISONED_FILE);
+            let mut poisoned = BTreeSet::new();
+            if let Ok(text) = fs::read_to_string(&poisoned_path) {
+                for line in text.lines() {
+                    let key = line.trim();
+                    if !key.is_empty() && !key.starts_with('#') {
+                        poisoned.insert(key.to_owned());
+                    }
+                }
+            }
+            let loaded = poisoned.len();
+            let mut promoted = 0usize;
+            let mut stale_logs = Vec::new();
+            let mut open_counts: HashMap<String, i64> = HashMap::new();
+            if let Ok(rd) = fs::read_dir(dir) {
+                for entry in rd.flatten() {
+                    let Ok(name) = entry.file_name().into_string() else {
+                        continue;
+                    };
+                    if name.starts_with(INFLIGHT_PREFIX) && name.ends_with(INFLIGHT_SUFFIX) {
+                        let path = entry.path();
+                        if let Ok(text) = fs::read_to_string(&path) {
+                            for line in text.lines() {
+                                let Some((op, key)) = line.trim().split_once(' ') else {
+                                    continue;
+                                };
+                                let key = key.trim();
+                                if key.is_empty() {
+                                    continue;
+                                }
+                                let entry = open_counts.entry(key.to_owned()).or_insert(0);
+                                match op {
+                                    "+" => *entry += 1,
+                                    "-" => *entry -= 1,
+                                    _ => {}
+                                }
+                            }
+                        }
+                        stale_logs.push(path);
+                    }
+                }
+            }
+            for (key, balance) in open_counts {
+                if balance > 0 && poisoned.insert(key) {
+                    promoted += 1;
+                }
+            }
+            if promoted > 0 {
+                let _ = fs::create_dir_all(dir);
+                if let Err(e) = write_poison_list(&poisoned_path, &poisoned) {
+                    tracing::warn!(error = %e, "precompile: could not persist precompile-poisoned.txt");
+                }
+            }
+            for path in stale_logs {
+                let _ = fs::remove_file(path);
+            }
+            Self {
+                dir: dir.to_path_buf(),
+                poisoned: Mutex::new(poisoned),
+                loaded,
+                promoted,
+            }
+        }
+
+        pub(super) fn is_poisoned(&self, key: &str) -> bool {
+            self.poisoned
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(key)
+        }
+
+        pub(super) fn loaded_count(&self) -> usize {
+            self.loaded
+        }
+
+        pub(super) fn promoted_count(&self) -> usize {
+            self.promoted
+        }
+
+        pub(super) fn open_inflight(&self, tag: &str) -> Option<InflightLog> {
+            let _ = fs::create_dir_all(&self.dir);
+            let path = self
+                .dir
+                .join(format!("{INFLIGHT_PREFIX}{tag}{INFLIGHT_SUFFIX}"));
+            let file = File::create(&path).ok()?;
+            Some(InflightLog {
+                path,
+                file: Some(file),
+            })
+        }
+
+        pub(super) fn promote_keys(&self, keys: &[String]) {
+            if keys.is_empty() {
+                return;
+            }
+            let mut guard = self.poisoned.lock().unwrap_or_else(|e| e.into_inner());
+            let mut changed = false;
+            for k in keys {
+                if !k.is_empty() && guard.insert(k.clone()) {
+                    changed = true;
+                }
+            }
+            if changed {
+                let _ = fs::create_dir_all(&self.dir);
+                if let Err(e) = write_poison_list(&self.dir.join(POISONED_FILE), &guard) {
+                    tracing::warn!(error = %e, "precompile: could not update precompile-poisoned.txt");
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod poison_tests {
+    use super::poison;
+
+    #[test]
+    fn poison_guard_promotes_unclosed_inflight_logs_and_clears_clean_shards() {
+        assert!(poison::parse_enabled(None));
+        assert!(poison::parse_enabled(Some("1")));
+        for off in ["0", " OFF ", "false", "no"] {
+            assert!(!poison::parse_enabled(Some(off)));
+        }
+
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("bc-poison-test-{}-{stamp}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join(poison::POISONED_FILE),
+            "# prior entry\n\npreexisting_key\n",
+        )
+        .unwrap();
+
+        {
+            let s1 = poison::PoisonState::open_in(&dir);
+            assert!(s1.is_poisoned("preexisting_key"));
+            assert!(!s1.is_poisoned("clean_key"));
+            assert!(!s1.is_poisoned("crash_key"));
+
+            // Clean shard removes its inflight log.
+            let mut clean = s1.open_inflight("w0-clean").unwrap();
+            clean.record("+", "clean_key");
+            clean.record("-", "clean_key");
+            clean.finish_and_remove();
+
+            // Simulated hard crash leaves `+ crash_key` unclosed on disk.
+            let mut crashed = s1.open_inflight("w1-crash").unwrap();
+            crashed.record("+", "ok_before_crash");
+            crashed.record("-", "ok_before_crash");
+            crashed.record("+", "crash_key");
+            drop(crashed);
+        }
+
+        let s2 = poison::PoisonState::open_in(&dir);
+        assert_eq!(s2.loaded_count(), 1);
+        assert_eq!(s2.promoted_count(), 1);
+        assert!(s2.is_poisoned("preexisting_key"));
+        assert!(s2.is_poisoned("crash_key"));
+        assert!(!s2.is_poisoned("clean_key"));
+        assert!(!s2.is_poisoned("ok_before_crash"));
+
+        // Explicit promotion deduplicates cleanly.
+        s2.promote_keys(&["crash_key".to_owned(), "isolated_key".to_owned()]);
+        let persisted = std::fs::read_to_string(dir.join(poison::POISONED_FILE)).unwrap();
+        assert_eq!(persisted.lines().filter(|l| l.trim() == "crash_key").count(), 1);
+        assert_eq!(persisted.lines().filter(|l| l.trim() == "isolated_key").count(), 1);
+
+        // Next session sees all 3 persisted and 0 stale inflight logs.
+        let s3 = poison::PoisonState::open_in(&dir);
+        assert_eq!(s3.loaded_count(), 3);
+        assert_eq!(s3.promoted_count(), 0);
+        assert!(s3.is_poisoned("isolated_key"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

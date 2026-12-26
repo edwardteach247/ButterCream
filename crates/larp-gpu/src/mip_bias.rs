@@ -26,7 +26,7 @@
 //! or 256 samplers, a second logs the histogram of incoming title biases and
 //! changed/kept counts, after which the enabled path is lock-free.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -34,6 +34,47 @@ use windows::Win32::Graphics::Direct3D12::*;
 
 /// The environment variable name.
 pub(crate) const SWITCH: &str = "LARP_MIP_BIAS";
+/// Opt-out env var restoring Series S negative (`<= -1.0`) mip bias while an
+/// upscaler (DLSS/FSR/XeSS) is active (`W20A-14`). Default off (suppressed).
+pub(crate) const SERIES_S_UPSCALER_SWITCH: &str = "LARP_SERIES_S_MIP_BIAS_UPSCALER";
+
+/// Stage 0 counter: Series S negative mip biases suppressed while an upscaler was active.
+static SERIES_S_SUPPRESSED: AtomicU64 = AtomicU64::new(0);
+
+fn allow_series_s_mip_bias_with_upscaler() -> bool {
+    static ALLOW: OnceLock<bool> = OnceLock::new();
+    *ALLOW.get_or_init(|| {
+        std::env::var(SERIES_S_UPSCALER_SWITCH).ok().is_some_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
+        })
+    })
+}
+
+/// Suppresses Series S's aggressive negative mip bias (`<= -1.0`, typically `-1.5`)
+/// while an upscaler is active (`W20A-14`), unless `LARP_SERIES_S_MIP_BIAS_UPSCALER=1`.
+fn suppress_series_s_upscaler_bias(
+    mut desc: D3D12_SAMPLER_DESC,
+    ratio: Option<f32>,
+    allow_series_s_bias: bool,
+) -> (D3D12_SAMPLER_DESC, bool) {
+    if allow_series_s_bias || ratio.is_none() || !desc.MipLODBias.is_finite() || desc.MipLODBias > -1.0 {
+        return (desc, false);
+    }
+    let filter = desc.Filter.0;
+    let reduction = (filter >> 7) & 3;
+    if reduction != 0
+        || desc.ComparisonFunc != D3D12_COMPARISON_FUNC_NEVER
+        || desc.MinLOD >= desc.MaxLOD
+        || desc.MaxLOD <= 1.0
+        || desc.AddressU != D3D12_TEXTURE_ADDRESS_MODE_WRAP
+        || desc.AddressV != D3D12_TEXTURE_ADDRESS_MODE_WRAP
+        || (filter & 0x40 == 0 && filter & 0x14 == 0)
+    {
+        return (desc, false);
+    }
+    desc.MipLODBias = 0.0;
+    (desc, true)
+}
 
 /// Samplers seen after which the summary is logged (or [`SUMMARY_AFTER`]).
 const SUMMARY_SAMPLERS: u64 = 256;
@@ -260,6 +301,23 @@ fn adjust_beside(desc: D3D12_SAMPLER_DESC, biased: impl FnOnce() -> bool) -> D3D
     let desc = crate::sampler::filtered(desc);
     let mode = mode();
     if mode == Mode::Off {
+        if crate::sampler::texture_sharpness_name().is_none() {
+            let (out, suppressed) = suppress_series_s_upscaler_bias(
+                desc,
+                render_ratio(),
+                allow_series_s_mip_bias_with_upscaler(),
+            );
+            if suppressed {
+                let n = SERIES_S_SUPPRESSED.fetch_add(1, Relaxed) + 1;
+                if n == 1 {
+                    tracing::info!(
+                        bias = desc.MipLODBias,
+                        "LARP_MIP_BIAS: suppressed Series S negative mip bias while upscaler is active ({SERIES_S_UPSCALER_SWITCH}=1 keeps it)"
+                    );
+                }
+            }
+            return out;
+        }
         return desc;
     }
     let ratio = render_ratio();
@@ -450,5 +508,22 @@ mod tests {
         assert_eq!(render_ratio(), Some(0.5));
         set_scale(None);
         assert_eq!(render_ratio(), None);
+    }
+
+    #[test]
+    fn suppresses_series_s_negative_bias_only_when_upscaler_active() {
+        let s = desc(|w| w[11] = (-1.5f32).to_bits());
+        // Upscaler active, opt-out off: suppressed to 0.0.
+        assert_eq!(suppress_series_s_upscaler_bias(s, Some(0.67), false), (D3D12_SAMPLER_DESC { MipLODBias: 0.0, ..s }, true));
+        // Opt-out on: preserved.
+        assert_eq!(suppress_series_s_upscaler_bias(s, Some(0.67), true), (s, false));
+        // Upscaler off: preserved.
+        assert_eq!(suppress_series_s_upscaler_bias(s, None, false), (s, false));
+        // Gentle material bias (-0.5 > -1.0): preserved.
+        let gentle = desc(|w| w[11] = (-0.5f32).to_bits());
+        assert_eq!(suppress_series_s_upscaler_bias(gentle, Some(0.67), false), (gentle, false));
+        // Comparison/non-wrap samplers: preserved.
+        let cmp = desc(|w| (w[11], w[16]) = ((-1.5f32).to_bits(), 4));
+        assert_eq!(suppress_series_s_upscaler_bias(cmp, Some(0.67), false), (cmp, false));
     }
 }

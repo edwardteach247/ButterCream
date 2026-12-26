@@ -1293,7 +1293,7 @@ impl LibShardVault {
         if hits < LIB_GC_MIN_SESSION_HITS {
             return;
         }
-        let mut active_pipe_keys = super::created::used();
+        let mut active_pipe_keys = super::created::used_all();
         active_pipe_keys.extend(super::created::dispatched());
         active_pipe_keys.extend(super::created::quads());
         let manifest_blob_keys = super::manifest::blob_keys_for(&active_pipe_keys);
@@ -3488,7 +3488,7 @@ fn spawn_legacy_loose_gc(pipelines_root: PathBuf, store_ref: &'static Store, is_
                 + vault.as_ref().map_or(0, |v| v.indexed_key_count());
             let vault_populated = vault_keys >= LEGACY_LOOSE_VAULT_MIN_KEYS;
 
-            let mut active_pipe_keys = super::created::used();
+            let mut active_pipe_keys = super::created::used_all();
             active_pipe_keys.extend(super::created::dispatched());
             active_pipe_keys.extend(super::created::quads());
             let manifest_keys: crate::host::FastSet<[u8; 16]> = super::manifest::blob_keys_for(&active_pipe_keys)
@@ -3664,7 +3664,11 @@ fn vkd3d_host() -> Option<&'static str> {
 
 /// Appends the title's creations the list on disk lacks
 /// (`super::created::save`), flushes the warm manifest, and says so.
+/// Serialized through a single save mutex (`113-build-z3r0` `6e2f3a6`) so
+/// periodic background saves and shutdown flushes never race on the same files.
 pub(crate) fn save_created() {
+    static SAVING: Mutex<()> = Mutex::new(());
+    let _saving = SAVING.lock().unwrap_or_else(|e| e.into_inner());
     super::opening::save_slow();
     match super::created::save() {
         Some(Ok((new, listed))) if new > 0 => {
@@ -5796,6 +5800,8 @@ fn say(at: &str) {
         });
     let (stream_prewarm_chunks, stream_prewarm_hashes, stream_prewarm_queued) =
         super::make::stream_prewarm_stats();
+    let (recent_runs_in, recent_runs_kept, recent_runs_dropped, recent_run_id) =
+        super::recent::stats();
     let (lib_hits, lib_misses, lib_stored, lib_sealed) = store()
         .and_then(|s| s.lib_vault.get())
         .and_then(|v| v.as_ref())
@@ -5833,6 +5839,10 @@ fn say(at: &str) {
         stream_prewarm_chunks,
         stream_prewarm_hashes,
         stream_prewarm_queued,
+        recent_runs_in,
+        recent_runs_kept,
+        recent_runs_dropped,
+        recent_run_id,
         no_entry = COUNTS.absent.load(Relaxed),
         damaged = COUNTS.damaged.load(Relaxed),
         locked = COUNTS.locked.load(Relaxed),
@@ -6388,7 +6398,7 @@ fn warm_driver_blobs_inner(exe: Option<&Path>, budget: Duration, background: boo
             (shards, blobs)
         }
         WarmDriverBlobsMode::All => {
-            let mut active = super::created::used();
+            let mut active = super::created::used_all();
             active.extend(super::created::dispatched());
             active.extend(super::created::quads());
             let manifest_keys = super::manifest::blob_keys_for(&active);

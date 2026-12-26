@@ -4,9 +4,11 @@
 //! Zero `windows` / D3D12 COM dependencies. Runtime global locks, telemetry
 //! logging, and `descriptor::stage` epoch wiring live in `larp-gpu`.
 
+pub mod direct;
 pub mod flush;
 pub mod slots;
 
+pub use direct::*;
 pub use flush::*;
 pub use slots::{
     AtomicSingleViewQuarantine, BINDLESS_TABLE_SHARDS, BORROW_COOLDOWN_FRAMES,

@@ -177,19 +177,33 @@ fn classed_cores() -> Result<Vec<(u8, u64)>, NoCores> {
 
 /// The processors under the largest L3 cache(s), restricted to the fastest core class.
 ///
-/// On symmetric multi-CCD CPUs, equally sized L3 domains would otherwise be
-/// unioned and disable `fast` placement. Pick the lowest-numbered domain only
-/// when it can provide all console processors; otherwise preserve the union.
+/// `W20C-1`: equal-L3 symmetric dual-CCD pinning regresses frame pacing (+58% hitches),
+/// so equal-size L3 domains stay unioned (unbound) by default. Asymmetric X3D V-Cache
+/// domains still pick the single largest L3 CCD unconditionally. Opt in to symmetric
+/// single-CCD pinning via `LARP_PIN_SYMMETRIC=1` (or legacy `LARP_CCD_SINGLE=1`).
+fn parse_pin_symmetric(pin_symmetric: Option<&str>, legacy_single: Option<&str>) -> bool {
+    let is_on = |v: &str| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes");
+    match pin_symmetric.map(str::trim).filter(|v| !v.is_empty()) {
+        Some(v) => is_on(v),
+        None => legacy_single.map(str::trim).filter(|v| !v.is_empty()).is_some_and(is_on),
+    }
+}
+
 fn single_ccd_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        !std::env::var("LARP_CCD_SINGLE")
-            .ok()
-            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+        parse_pin_symmetric(
+            std::env::var("LARP_PIN_SYMMETRIC").ok().as_deref(),
+            std::env::var("LARP_CCD_SINGLE").ok().as_deref(),
+        )
     })
 }
 
 fn largest_cache_mask(caches: &[(u64, u64)], fast: u64) -> u64 {
+    largest_cache_mask_with(caches, fast, single_ccd_enabled())
+}
+
+fn largest_cache_mask_with(caches: &[(u64, u64)], fast: u64, pin_symmetric: bool) -> u64 {
     let largest = caches
         .iter()
         .filter(|(_, mask)| *mask & fast != 0)
@@ -206,7 +220,7 @@ fn largest_cache_mask(caches: &[(u64, u64)], fast: u64) -> u64 {
     masks.sort_unstable();
     masks.dedup();
     masks.sort_unstable_by_key(|mask| mask.trailing_zeros());
-    if single_ccd_enabled()
+    if pin_symmetric
         && masks.len() > 1
         && let Some(mask) = masks
             .iter()
@@ -1085,15 +1099,15 @@ fn chosen() -> Option<usize> {
     {
         larp_gpu::set_preload_cores(system, preload_large as usize, preload_small as usize);
     }
-    // Do not squeeze 14+ title threads onto fewer than 8 logical P-cores (e.g.
-    // 4P/8T laptops stay unbound), while allowing 8P/8T non-SMT Intel Core Ultra
-    // desktops (Core Ultra 7/9 265K/285K) to bind cleanly to their 8 P-cores.
-    const MIN_BOUND: u32 = 8;
-    if wanted.count_ones() < MIN_BOUND {
+    // W20C-1: avoid squeezing 14+ title threads onto <12T hybrid P-core clusters
+    // (keeps 6C/12T+ X3D V-Cache CCDs pinned while leaving 4P/8T and 8P/8T unbound
+    // unless `LARP_PIN_SYMMETRIC=1` opts back in to the old 8T floor).
+    let min_bound = min_bound_threads(single_ccd_enabled());
+    if wanted.count_ones() < min_bound {
         tracing::info!(
             bound = listed(wanted),
             count = wanted.count_ones(),
-            min = MIN_BOUND,
+            min = min_bound,
             "thread placement: too few better logical processors to hold the title alone; nothing is bound"
         );
         return None;
@@ -2025,16 +2039,33 @@ pub(crate) fn module() -> HleModule {
     }
 }
 
+fn min_bound_threads(pin_symmetric: bool) -> u32 {
+    if pin_symmetric { 8 } else { 12 }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{CONSOLE_PROCESSORS, largest_cache_mask};
+    use super::{
+        CONSOLE_PROCESSORS, largest_cache_mask, largest_cache_mask_with, min_bound_threads,
+        parse_pin_symmetric,
+    };
 
     #[test]
-    fn symmetric_l3_domains_choose_one_console_sized_domain() {
+    fn symmetric_l3_domains_stay_unioned_by_default_and_pin_only_when_opted_in() {
         let first = 0xffff;
         let second = 0xffff_0000;
+        assert!(!parse_pin_symmetric(None, None));
+        assert!(!parse_pin_symmetric(Some("0"), Some("1")));
+        assert!(parse_pin_symmetric(Some("1"), None));
+        assert!(parse_pin_symmetric(None, Some("1")));
+        assert_eq!(min_bound_threads(false), 12);
+        assert_eq!(min_bound_threads(true), 8);
         assert_eq!(
-            largest_cache_mask(&[(32, second), (32, first)], first | second),
+            largest_cache_mask_with(&[(32, second), (32, first)], first | second, false),
+            first | second
+        );
+        assert_eq!(
+            largest_cache_mask_with(&[(32, second), (32, first)], first | second, true),
             first
         );
     }
@@ -2044,7 +2075,7 @@ mod tests {
         let first = 0x0fff;
         let second = 0x0fff_0000;
         assert_eq!(
-            largest_cache_mask(&[(32, first), (32, second)], first | second),
+            largest_cache_mask_with(&[(32, first), (32, second)], first | second, true),
             first | second
         );
     }
@@ -2054,9 +2085,18 @@ mod tests {
         let fourteen = (1u64 << CONSOLE_PROCESSORS) - 1;
         let second_fourteen = fourteen << 16;
         assert_eq!(
-            largest_cache_mask(
+            largest_cache_mask_with(
                 &[(32, second_fourteen), (32, fourteen)],
-                fourteen | second_fourteen
+                fourteen | second_fourteen,
+                false
+            ),
+            fourteen | second_fourteen
+        );
+        assert_eq!(
+            largest_cache_mask_with(
+                &[(32, second_fourteen), (32, fourteen)],
+                fourteen | second_fourteen,
+                true
             ),
             fourteen
         );
@@ -2064,9 +2104,10 @@ mod tests {
         let thirteen = (1u64 << (CONSOLE_PROCESSORS - 1)) - 1;
         let second_thirteen = thirteen << 16;
         assert_eq!(
-            largest_cache_mask(
+            largest_cache_mask_with(
                 &[(32, second_thirteen), (32, thirteen)],
-                thirteen | second_thirteen
+                thirteen | second_thirteen,
+                true
             ),
             thirteen | second_thirteen
         );
