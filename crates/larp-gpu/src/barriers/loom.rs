@@ -2460,6 +2460,26 @@ fn push_owed_texture(
         *owed_tex_bloom |= ptr_bloom_bits(t.resource);
         owed_textures.push(t);
     } else {
+        if conflicts_layout {
+            // Evict any conflicting old-layout entries for `(t.resource, t.sub)`
+            // into `owed_global` so a stale layout transition can never be emitted
+            // after a newer layout change on the same subresource (`id=1334`).
+            let g = owed_global.get_or_insert_with(Owed::default);
+            let mut keep = 0usize;
+            let mut new_bloom = 0u64;
+            for i in 0..owed_textures.len() {
+                let e = owed_textures[i];
+                if e.resource == t.resource && super::sub_ranges_overlap(e.sub, t.sub) {
+                    g.add(e.sync[0], ACCESS_UNORDERED_ACCESS, e.access[1]);
+                } else {
+                    new_bloom |= ptr_bloom_bits(e.resource);
+                    owed_textures[keep] = e;
+                    keep += 1;
+                }
+            }
+            owed_textures.truncate(keep);
+            *owed_tex_bloom = new_bloom;
+        }
         owed_global
             .get_or_insert_with(Owed::default)
             .add(t.sync[0], ACCESS_UNORDERED_ACCESS, t.access[1]);
@@ -2559,32 +2579,37 @@ fn narrow_sync_after_for_dispatch_scoped(
         }
     }
     let deep = super::deep::on();
-    for t in textures.iter_mut() {
-        let before_compute_uav = t.sync[0] == SYNC_COMPUTE_SHADING
-            && t.access[0] == ACCESS_UNORDERED_ACCESS
-            && t.layout[0] == LAYOUT_UNORDERED_ACCESS;
+    for i in 0..textures.len() {
+        let before_compute_uav = textures[i].sync[0] == SYNC_COMPUTE_SHADING
+            && textures[i].access[0] == ACCESS_UNORDERED_ACCESS
+            && textures[i].layout[0] == LAYOUT_UNORDERED_ACCESS;
         if !before_compute_uav {
             continue;
         }
-        let owed_access = if narrows(t.sync[1], t.access[1]) && compute_layout(t.layout[1]) {
-            t.sync[1] = target_sync;
-            Some(t.access[1])
-        } else if deep
-            && let Some(owed_access) = super::deep::narrow_generic_read(
-                t,
-                SYNC_SHADING,
-                SYNC_HAS_COMPUTE,
-                ACCESS_COMPUTE,
-            )
-        {
-            t.sync[1] |= target_sync;
-            Some(owed_access)
-        } else {
-            None
+        let owed_access = {
+            let t = &mut textures[i];
+            if narrows(t.sync[1], t.access[1]) && compute_layout(t.layout[1]) {
+                t.sync[1] = target_sync;
+                Some(t.access[1])
+            } else if deep
+                && let Some(owed_access) = super::deep::narrow_generic_read(
+                    t,
+                    SYNC_SHADING,
+                    SYNC_HAS_COMPUTE,
+                    ACCESS_COMPUTE,
+                )
+            {
+                t.sync[1] |= target_sync;
+                Some(owed_access)
+            } else {
+                None
+            }
         };
         if let Some(raw_after) = owed_access {
             if collect_owed {
-                let l1 = t.layout[1];
+                let t_res = textures[i].resource;
+                let t_sub = textures[i].sub;
+                let l1 = textures[i].layout[1];
                 let (before_acc, after_acc) = match l1 {
                     LAYOUT_UNORDERED_ACCESS => (
                         ACCESS_UNORDERED_ACCESS,
@@ -2617,20 +2642,49 @@ fn narrow_sync_after_for_dispatch_scoped(
                         },
                     ),
                 };
+                // If another entry in this same batch transitions an overlapping
+                // subresource of `t_res` to a different layout, promote the owed
+                // sync to `os.global` (evicting any conflicting `os.textures`) so
+                // a deferred `[l1 -> l1]` barrier can never fire in the wrong layout.
+                let batch_layout_conflict = textures.iter().enumerate().any(|(j, other)| {
+                    j != i
+                        && other.resource == t_res
+                        && super::sub_ranges_overlap(other.sub, t_sub)
+                        && (other.layout[0] != l1 || other.layout[1] != l1)
+                });
                 let os = owed_state.get_or_insert_with(|| Box::new(OwedState::default()));
-                push_owed_texture(
-                    &mut os.textures,
-                    &mut os.tex_bloom,
-                    &mut os.global,
-                    Texture {
-                        sync: [SYNC_COMPUTE_SHADING, OWED_GFX_AFTER],
-                        access: [before_acc, after_acc],
-                        layout: [l1, l1],
-                        resource: t.resource,
-                        sub: t.sub,
-                        flags: 0,
-                    },
-                );
+                if batch_layout_conflict {
+                    let g = os.global.get_or_insert_with(Owed::default);
+                    let mut keep = 0usize;
+                    let mut new_bloom = 0u64;
+                    for k in 0..os.textures.len() {
+                        let e = os.textures[k];
+                        if e.resource == t_res && super::sub_ranges_overlap(e.sub, t_sub) {
+                            g.add(e.sync[0], ACCESS_UNORDERED_ACCESS, e.access[1]);
+                        } else {
+                            new_bloom |= ptr_bloom_bits(e.resource);
+                            os.textures[keep] = e;
+                            keep += 1;
+                        }
+                    }
+                    os.textures.truncate(keep);
+                    os.tex_bloom = new_bloom;
+                    g.add(SYNC_COMPUTE_SHADING, ACCESS_UNORDERED_ACCESS, after_acc);
+                } else {
+                    push_owed_texture(
+                        &mut os.textures,
+                        &mut os.tex_bloom,
+                        &mut os.global,
+                        Texture {
+                            sync: [SYNC_COMPUTE_SHADING, OWED_GFX_AFTER],
+                            access: [before_acc, after_acc],
+                            layout: [l1, l1],
+                            resource: t_res,
+                            sub: t_sub,
+                            flags: 0,
+                        },
+                    );
+                }
             }
             n += 1;
         }
@@ -3850,5 +3904,40 @@ mod tests {
         assert_eq!(p.textures[0].sync, [SYNC_RENDER_TARGET, SYNC_SPLIT]);
         assert_eq!(p.split_texs.len(), 1);
         assert_eq!(p.split_texs[0].resource as usize, 0xB200);
+    }
+
+    #[test]
+    fn push_owed_texture_evicts_conflicting_layout_to_global() {
+        let mut owed_textures = Vec::new();
+        let mut bloom = 0u64;
+        let mut owed_global = None;
+        let res = 0x52B6_8730usize;
+        push_owed_texture(
+            &mut owed_textures,
+            &mut bloom,
+            &mut owed_global,
+            tex(
+                [SYNC_COMPUTE_SHADING, OWED_GFX_AFTER],
+                [ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS],
+                [LAYOUT_UNORDERED_ACCESS, LAYOUT_UNORDERED_ACCESS],
+                res,
+            ),
+        );
+        assert_eq!(owed_textures.len(), 1);
+        assert!(owed_global.is_none());
+
+        // Overlapping subresource with a different layout must evict the stale
+        // UA->UA entry out of `owed_textures` into `owed_global` (`id=1334`).
+        let mut srv = tex(
+            [SYNC_COMPUTE_SHADING, OWED_GFX_AFTER],
+            [ACCESS_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE],
+            [LAYOUT_SHADER_RESOURCE, LAYOUT_SHADER_RESOURCE],
+            res,
+        );
+        srv.sub = [0, 0, 0, 0, 0, 0];
+        push_owed_texture(&mut owed_textures, &mut bloom, &mut owed_global, srv);
+        assert!(owed_textures.is_empty());
+        assert_eq!(bloom, 0);
+        assert!(owed_global.is_some());
     }
 }

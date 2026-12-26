@@ -616,6 +616,9 @@ pub(crate) struct Host {
     stream_copy_submitted: std::sync::atomic::AtomicU64,
     stream_copy_waited: [std::sync::atomic::AtomicU64; 2],
     stream_tiles_waited: std::sync::atomic::AtomicU64,
+    stream_gfx_waited: std::sync::atomic::AtomicU64,
+    copy_gfx_waited: std::sync::atomic::AtomicU64,
+    compute_tiles_waited: std::sync::atomic::AtomicU64,
     /// Highest `copy_fence` value carrying geometry `UpdateTileMappings`
     /// (`CopyJob::FrameTiles`) on `COPY_FRAME`, waited on by `COPY_STREAM`
     /// before executing `pieces_fresh` DMA into newly mapped sparse chunks.
@@ -1333,6 +1336,7 @@ enum CopyJob {
         list: ID3D12GraphicsCommandList,
         lease: crate::allocators::Lease,
         wait_tiles_fence: u64,
+        wait_gfx_fence: u64,
         signal_upload_val: u64,
         bytes: usize,
         payload: Box<dyn std::any::Any + Send>,
@@ -1344,6 +1348,7 @@ enum CopyJob {
     FrameTextureCopyList {
         list: ID3D12GraphicsCommandList,
         lease: crate::allocators::Lease,
+        wait_gfx_fence: u64,
         signal_copy_val: u64,
         bytes: usize,
         payload: Box<dyn std::any::Any + Send>,
@@ -2407,11 +2412,21 @@ fn copy_submit_worker(is_stream_worker: bool) {
             CopyJob::FrameTextureCopyList {
                 list,
                 lease,
+                wait_gfx_fence,
                 signal_copy_val,
                 bytes,
                 payload,
             } => {
                 let target_queue = &host.copy_queue;
+                if wait_gfx_fence > host.copy_gfx_waited.load(Ordering::Relaxed) {
+                    host.copy_gfx_waited.store(wait_gfx_fence, Ordering::Relaxed);
+                    // SAFETY: `wait_gfx_fence` was already signalled on GRAPHICS before enqueue.
+                    if let Err(e) = unsafe {
+                        queue_wait(target_queue, &host.fences[crate::queues::GRAPHICS], wait_gfx_fence)
+                    } {
+                        fail(format_args!("the copy queue could not wait for graphics before texture upload ({e})"));
+                    }
+                }
                 let cmd_list: ID3D12CommandList = list.clone().into();
                 // SAFETY: closed COPY command list; buffers/textures stay alive in
                 // `COPY_RETIREMENTS` until `copy_fence` reaches `signal_copy_val`.
@@ -2476,6 +2491,7 @@ fn copy_submit_worker(is_stream_worker: bool) {
                 list,
                 lease,
                 wait_tiles_fence,
+                wait_gfx_fence,
                 signal_upload_val,
                 bytes,
                 payload,
@@ -2490,6 +2506,19 @@ fn copy_submit_worker(is_stream_worker: bool) {
                         fail(format_args!("the stream copy queue could not wait for tile mappings ({e})"));
                     }
                     host.stream_waited_on_tiles.store(true, Ordering::Relaxed);
+                }
+                if wait_gfx_fence > host.stream_gfx_waited.load(Ordering::Relaxed) {
+                    host.stream_gfx_waited.store(wait_gfx_fence, Ordering::Relaxed);
+                    // SAFETY: `wait_gfx_fence` was already signalled on GRAPHICS before enqueue (`id=1047`).
+                    if let Err(e) = unsafe {
+                        queue_wait(
+                            &host.stream_copy_queue,
+                            &host.fences[crate::queues::GRAPHICS],
+                            wait_gfx_fence,
+                        )
+                    } {
+                        fail(format_args!("the stream copy queue could not wait for graphics ({e})"));
+                    }
                 }
                 // FN2-MEM.2 (`LARP_COPY_STREAM_MAX_FLYING`, default 3): bound concurrent
                 // in-flight background texture DMA uploads on `larp-copy-stream` and reap
@@ -4280,6 +4309,15 @@ fn hold_freed_asked(value: Option<&std::ffi::OsStr>, default: bool) -> bool {
     retire_hold_asked(value, default)
 }
 
+/// Default policy for `LARP_HOLD_FREED`: enabled on `> 8.5 GiB` GPUs and
+/// under `LARP_D3D12_DEBUG=1`; disabled by default on `<= 8.5 GiB` (`low_vram`)
+/// cards where retaining `142–212 MiB` of freed heaps across live-recording
+/// lists pushes into the 8 GB WDDM eviction cliff (Bucket 3 HW-tier gate).
+#[inline]
+const fn hold_freed_default_for(low_vram: bool, debug: bool) -> bool {
+    !low_vram || debug
+}
+
 #[cold]
 #[inline(never)]
 fn retire_hold_mode_slow() -> u8 {
@@ -4287,8 +4325,8 @@ fn retire_hold_mode_slow() -> u8 {
     let all = *ALL_ENV.get_or_init(|| {
         retire_hold_asked(std::env::var_os("LARP_RETIRE_HOLD").as_deref(), false)
     });
-    let hold_freed_on = hold_freed_asked(std::env::var_os("LARP_HOLD_FREED").as_deref(), true);
     if host_if_initialized().is_none() {
+        let hold_freed_on = hold_freed_asked(std::env::var_os("LARP_HOLD_FREED").as_deref(), d3d12_debug());
         let heaps = retire_hold_asked(std::env::var_os("LARP_RETIRE_HOLD_HEAPS").as_deref(), hold_freed_on);
         return if all {
             RETIRE_MODE_ALL
@@ -4298,6 +4336,9 @@ fn retire_hold_mode_slow() -> u8 {
             RETIRE_MODE_OFF
         };
     }
+    let low_vram = crate::cardmem::low_vram();
+    let hold_freed_default = hold_freed_default_for(low_vram, d3d12_debug());
+    let hold_freed_on = hold_freed_asked(std::env::var_os("LARP_HOLD_FREED").as_deref(), hold_freed_default);
     let amd = crate::vendor::vendor() == crate::vendor::AMD;
     let heaps = retire_hold_asked(
         std::env::var_os("LARP_RETIRE_HOLD_HEAPS").as_deref(),
@@ -4319,6 +4360,7 @@ fn retire_hold_mode_slow() -> u8 {
                 all,
                 heaps,
                 hold_freed = hold_freed_on,
+                low_vram,
                 amd,
                 "retire: live-list retirement hold active (LARP_HOLD_FREED=0 disables; LARP_RETIRE_HOLD / LARP_RETIRE_HOLD_HEAPS)"
             );
@@ -7621,6 +7663,9 @@ fn create() -> windows::core::Result<Host> {
             stream_copy_submitted: std::sync::atomic::AtomicU64::new(0),
             stream_copy_waited: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
             stream_tiles_waited: std::sync::atomic::AtomicU64::new(0),
+            stream_gfx_waited: std::sync::atomic::AtomicU64::new(0),
+            copy_gfx_waited: std::sync::atomic::AtomicU64::new(0),
+            compute_tiles_waited: std::sync::atomic::AtomicU64::new(0),
             geo_tiles_copy_fence: std::sync::atomic::AtomicU64::new(0),
             stream_geo_tiles_waited: std::sync::atomic::AtomicU64::new(0),
             tiles_fence,
@@ -12596,22 +12641,118 @@ pub(crate) fn root_param_descriptor(
 
 /// Serializes and creates a root signature from `params` without relying on
 /// HLSL `[RootSignature(...)]`, which Wine's `vkd3d-shader` drops.
+///
+/// Uses `D3D_ROOT_SIGNATURE_VERSION_1_1` with `DATA_VOLATILE` on root
+/// descriptors and non-sampler descriptor-table ranges (with v1.0 fallback) so
+/// internal compute/RT passes that alias a shared pool buffer as both Root SRV
+/// and Root UAV across barriers never violate `D3D12_DEBUG` `id=1003`
+/// (`DATA_STATIC_WHILE_SET_AT_EXECUTE`).
 pub(crate) fn root_signature_from_params(
     device: &ID3D12Device,
     params: &[D3D12_ROOT_PARAMETER],
 ) -> windows::core::Result<ID3D12RootSignature> {
-    let desc = D3D12_ROOT_SIGNATURE_DESC {
-        NumParameters: params.len() as u32,
-        pParameters: params.as_ptr(),
-        NumStaticSamplers: 0,
-        pStaticSamplers: std::ptr::null(),
-        Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
+    let mut table_ranges: Vec<Vec<D3D12_DESCRIPTOR_RANGE1>> = Vec::new();
+    let mut params1: Vec<D3D12_ROOT_PARAMETER1> = Vec::with_capacity(params.len());
+    for p in params {
+        // SAFETY: `p.ParameterType` discriminates `p.Anonymous`.
+        let p1 = unsafe {
+            match p.ParameterType {
+                D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS => D3D12_ROOT_PARAMETER1 {
+                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                        Constants: p.Anonymous.Constants,
+                    },
+                    ShaderVisibility: p.ShaderVisibility,
+                },
+                D3D12_ROOT_PARAMETER_TYPE_CBV
+                | D3D12_ROOT_PARAMETER_TYPE_SRV
+                | D3D12_ROOT_PARAMETER_TYPE_UAV => {
+                    let d = p.Anonymous.Descriptor;
+                    D3D12_ROOT_PARAMETER1 {
+                        ParameterType: p.ParameterType,
+                        Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                            Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                                ShaderRegister: d.ShaderRegister,
+                                RegisterSpace: d.RegisterSpace,
+                                Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+                            },
+                        },
+                        ShaderVisibility: p.ShaderVisibility,
+                    }
+                }
+                D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE => {
+                    let t = p.Anonymous.DescriptorTable;
+                    let src = if t.NumDescriptorRanges > 0 && !t.pDescriptorRanges.is_null() {
+                        std::slice::from_raw_parts(t.pDescriptorRanges, t.NumDescriptorRanges as usize)
+                    } else {
+                        &[]
+                    };
+                    let converted: Vec<D3D12_DESCRIPTOR_RANGE1> = src
+                        .iter()
+                        .map(|r| D3D12_DESCRIPTOR_RANGE1 {
+                            RangeType: r.RangeType,
+                            NumDescriptors: r.NumDescriptors,
+                            BaseShaderRegister: r.BaseShaderRegister,
+                            RegisterSpace: r.RegisterSpace,
+                            Flags: if r.RangeType == D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER {
+                                D3D12_DESCRIPTOR_RANGE_FLAG_NONE
+                            } else {
+                                D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE
+                            },
+                            OffsetInDescriptorsFromTableStart: r.OffsetInDescriptorsFromTableStart,
+                        })
+                        .collect();
+                    table_ranges.push(converted);
+                    let ranges = table_ranges.last().expect("pushed range vec");
+                    D3D12_ROOT_PARAMETER1 {
+                        ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                        Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                            DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
+                                NumDescriptorRanges: ranges.len() as u32,
+                                pDescriptorRanges: ranges.as_ptr(),
+                            },
+                        },
+                        ShaderVisibility: p.ShaderVisibility,
+                    }
+                }
+                _ => D3D12_ROOT_PARAMETER1 {
+                    ParameterType: p.ParameterType,
+                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                        Constants: p.Anonymous.Constants,
+                    },
+                    ShaderVisibility: p.ShaderVisibility,
+                },
+            }
+        };
+        params1.push(p1);
+    }
+    let desc_v11 = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
+        Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
+        Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
+            Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 {
+                NumParameters: params1.len() as u32,
+                pParameters: params1.as_ptr(),
+                NumStaticSamplers: 0,
+                pStaticSamplers: std::ptr::null(),
+                Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
+            },
+        },
     };
-    // SAFETY: `desc` points at the live `params` slice and the serialized
-    // blob bytes are consumed completely before `blob` is dropped.
+    // SAFETY: `params1` and `table_ranges` stay live through serialization and
+    // the resulting blob bytes are consumed completely before `blob` drops.
     unsafe {
         let mut blob: Option<windows::Win32::Graphics::Direct3D::ID3DBlob> = None;
-        D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None)?;
+        if D3D12SerializeVersionedRootSignature(&desc_v11, &mut blob, None).is_err() {
+            blob = None;
+            let desc = D3D12_ROOT_SIGNATURE_DESC {
+                NumParameters: params.len() as u32,
+                pParameters: params.as_ptr(),
+                NumStaticSamplers: 0,
+                pStaticSamplers: std::ptr::null(),
+                Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
+            };
+            D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None)?;
+        }
         let blob = blob.ok_or_else(windows::core::Error::empty)?;
         let bytes =
             std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
@@ -22103,9 +22244,15 @@ impl Host {
         }
         if async_copy_submit_on() {
             let copy_val = self.copy_queued.fetch_add(1, Ordering::AcqRel) + 1;
+            let wait_gfx_fence = if d3d12_debug() {
+                self.signalled[crate::queues::GRAPHICS].load(Ordering::Acquire)
+            } else {
+                0
+            };
             enqueue_copy_job(CopyJob::FrameTextureCopyList {
                 list,
                 lease,
+                wait_gfx_fence,
                 signal_copy_val: copy_val,
                 bytes: 0,
                 payload: Box::new(zeros),
@@ -22288,11 +22435,17 @@ impl Host {
     ) {
         lease.closed();
         let wait_tiles_fence = self.tiles_sent.load(Ordering::Acquire);
+        let wait_gfx_fence = if d3d12_debug() {
+            self.signalled[crate::queues::GRAPHICS].load(Ordering::Acquire)
+        } else {
+            0
+        };
         if async_copy_submit_on() {
             enqueue_copy_job(CopyJob::TextureCopyList {
                 list,
                 lease,
                 wait_tiles_fence,
+                wait_gfx_fence,
                 signal_upload_val: next_val,
                 bytes,
                 payload,
@@ -22307,6 +22460,15 @@ impl Host {
                 fail(format_args!("sync COPY DMA texture upload could not wait for tile mappings ({e})"));
             }
             self.stream_waited_on_tiles.store(true, Ordering::Relaxed);
+        }
+        if wait_gfx_fence > self.stream_gfx_waited.load(Ordering::Relaxed) {
+            self.stream_gfx_waited.store(wait_gfx_fence, Ordering::Relaxed);
+            // SAFETY: `wait_gfx_fence` was already signalled on GRAPHICS (`id=1047`).
+            if let Err(e) = unsafe {
+                queue_wait(target_queue, &self.fences[crate::queues::GRAPHICS], wait_gfx_fence)
+            } {
+                fail(format_args!("sync COPY DMA texture upload could not wait for graphics ({e})"));
+            }
         }
         let cmd_list: ID3D12CommandList = list.clone().into();
         // SAFETY: closed COPY command list; source buffers and textures stay alive via
@@ -24579,16 +24741,31 @@ impl Host {
                     fail(format_args!("copy-queue first_feed object upload failed to record ({e})"));
                 }
                 let copy_uploads: Vec<_> = copy_uploads.into_iter().map(|(u, _)| u).collect();
+                let wait_gfx_fence = if d3d12_debug() {
+                    self.signalled[crate::queues::GRAPHICS].load(Ordering::Acquire)
+                } else {
+                    0
+                };
                 if async_copy_submit_on() {
                     let signal_copy_val = self.copy_queued.fetch_add(1, Ordering::AcqRel) + 1;
                     enqueue_copy_job(CopyJob::FrameTextureCopyList {
                         list: copy_cmd,
                         lease,
+                        wait_gfx_fence,
                         signal_copy_val,
                         bytes: total_bytes,
                         payload: Box::new(copy_uploads),
                     });
                 } else {
+                    if wait_gfx_fence > self.copy_gfx_waited.load(Ordering::Relaxed) {
+                        self.copy_gfx_waited.store(wait_gfx_fence, Ordering::Relaxed);
+                        // SAFETY: `wait_gfx_fence` was already signalled on GRAPHICS (`id=1047`).
+                        if let Err(e) = unsafe {
+                            queue_wait(&self.copy_queue, &self.fences[crate::queues::GRAPHICS], wait_gfx_fence)
+                        } {
+                            fail(format_args!("sync copy-queue first_feed could not wait for graphics ({e})"));
+                        }
+                    }
                     let cmd_list: ID3D12CommandList = copy_cmd.clone().into();
                     // SAFETY: closed COPY list on our copy queue.
                     unsafe {
@@ -27042,7 +27219,11 @@ impl Host {
         if latest <= eff_floor {
             return false;
         }
-        let done = fence_completed_value(&self.fences[of]);
+        let done = if d3d12_debug() {
+            0
+        } else {
+            fence_completed_value(&self.fences[of])
+        };
         latest > eff_floor.max(done)
     }
 
@@ -27061,6 +27242,17 @@ impl Host {
         raise(sends_fence, crate::queues::WHY_SEND);
         let (value, why) = need;
         self.order(COMPUTE, value, why);
+        if d3d12_debug() {
+            let tiles = self.tiles_sent.load(Ordering::Acquire);
+            if tiles > self.compute_tiles_waited.load(Ordering::Relaxed) {
+                self.compute_tiles_waited.store(tiles, Ordering::Relaxed);
+                self.queue_op(COMPUTE);
+                // SAFETY: `tiles` was already signalled on GRAPHICS via `geometry_tiles_sent`.
+                if let Err(e) = unsafe { queue_wait(&self.queues[COMPUTE], &self.tiles_fence, tiles) } {
+                    fail(format_args!("the compute queue could not wait for tile mappings ({e})"));
+                }
+            }
+        }
     }
 
     /// Lock-free counterpart of [`Host::flights`] over `QUEUE_RINGS[of]` (`V3-3.5`):
@@ -27073,7 +27265,11 @@ impl Host {
         if latest <= eff_floor {
             return None;
         }
-        let done = fence_completed_value(&self.fences[of]);
+        let done = if d3d12_debug() {
+            0
+        } else {
+            fence_completed_value(&self.fences[of])
+        };
         let eff_floor = eff_floor.max(done);
         if latest <= eff_floor {
             return None;
@@ -27239,7 +27435,11 @@ impl Host {
             return None;
         }
         let waited = self.waited.lock().unwrap_or_else(|e| e.into_inner())[crate::queues::other(of)];
-        let done = fence_completed_value(&self.fences[of]);
+        let done = if d3d12_debug() {
+            0
+        } else {
+            fence_completed_value(&self.fences[of])
+        };
         let floor = floor.max(done);
         if latest <= floor {
             return None;
@@ -27391,7 +27591,8 @@ impl Host {
         if pending == 0 && !rt_tiles {
             return 0;
         }
-        if defer_to_graphics_submit
+        if !d3d12_debug()
+            && defer_to_graphics_submit
             && !rt_tiles
             && !pre_needs_compute_split(pending, active_compute_mask)
         {
@@ -27460,6 +27661,9 @@ impl Host {
                 self.behind_upload_submitted(crate::queues::GRAPHICS);
             }
         } else {
+            if d3d12_debug() {
+                self.graphics_send_scoped(crate::queues::SEND_TILES, false);
+            }
             if tiles_after_copies_enabled(self.is_amd()) || d3d12_debug() {
                 self.behind_copies(crate::queues::GRAPHICS);
             }
@@ -27767,6 +27971,17 @@ impl Host {
         }
         let (value, why) = need;
         let waited = self.order(COMPUTE, value, why) && why == crate::queues::WHY_UNTOLD;
+        if d3d12_debug() {
+            let tiles = self.tiles_sent.load(Ordering::Acquire);
+            if tiles > self.compute_tiles_waited.load(Ordering::Relaxed) {
+                self.compute_tiles_waited.store(tiles, Ordering::Relaxed);
+                self.queue_op(COMPUTE);
+                // SAFETY: `tiles` was already signalled on GRAPHICS via `geometry_tiles_sent`.
+                if let Err(e) = unsafe { queue_wait(&self.queues[COMPUTE], &self.tiles_fence, tiles) } {
+                    fail(format_args!("the compute queue could not wait for tile mappings ({e})"));
+                }
+            }
+        }
         if found != [0; 2] {
             crate::queues::untold_textures(COMPUTE, found, waited);
         }
@@ -27791,7 +28006,7 @@ impl Host {
             }
         };
         let Some((fence, value)) = mark else { return };
-        if fence_reached(&fence, value) {
+        if !d3d12_debug() && fence_reached(&fence, value) {
             return;
         }
         self.queue_op(crate::queues::COMPUTE);
@@ -29768,7 +29983,7 @@ impl Host {
             && !compute_active
             && {
                 let sig = self.signalled[crate::queues::COMPUTE].load(Ordering::Acquire);
-                sig > 0 && fence_completed_value(&self.fences[crate::queues::COMPUTE]) < sig
+                sig > 0 && (d3d12_debug() || fence_completed_value(&self.fences[crate::queues::COMPUTE]) < sig)
             };
         ASYNC_COMPUTE_ACTIVE.store(
             late && crate::queues::compute_queue() && (queue == crate::queues::COMPUTE || compute_active || compute_in_flight),
@@ -45577,12 +45792,17 @@ mod hold_freed_ns3_1_2_tests {
     use super::{
         LiveListEntry, LiveListSet, STALE_LIVE_LIST_MIN_FRAMES, STALE_LIVE_LIST_MIN_HELD_BYTES,
         STALE_LIVE_LIST_MIN_OBJECTS, STALE_LIVE_LIST_MIN_SECS, hold_freed_asked,
-        is_live_list_stale, should_emit_queue_wait,
+        hold_freed_default_for, is_live_list_stale, should_emit_queue_wait,
     };
 
     #[test]
     fn hold_freed_defaults_on_and_honors_explicit_overrides() {
+        assert!(hold_freed_default_for(false, false));
+        assert!(hold_freed_default_for(false, true));
+        assert!(!hold_freed_default_for(true, false));
+        assert!(hold_freed_default_for(true, true));
         assert!(hold_freed_asked(None, true));
+        assert!(!hold_freed_asked(None, false));
         assert!(hold_freed_asked(Some(OsStr::new("")), true));
         for on in ["1", "on", "TRUE", "yes"] {
             assert!(hold_freed_asked(Some(OsStr::new(on)), false), "{on}");

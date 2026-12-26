@@ -684,8 +684,13 @@ impl Default for ListBarrierTracker {
 }
 
 #[inline]
+const fn is_all_subresources(sub: [u32; 6]) -> bool {
+    sub[1] == 0 && sub[0] == WHOLE[0]
+}
+
+#[inline]
 fn sub_ranges_overlap(a: [u32; 6], b: [u32; 6]) -> bool {
-    if a == b || a == WHOLE || b == WHOLE {
+    if a == b || is_all_subresources(a) || is_all_subresources(b) {
         return true;
     }
     if a[1] == 0 && b[1] == 0 {
@@ -696,8 +701,8 @@ fn sub_ranges_overlap(a: [u32; 6], b: [u32; 6]) -> bool {
             s0 < s1.saturating_add(c1) && s1 < s0.saturating_add(c0)
         };
         return overlap(a[0], a[1], b[0], b[1])
-            && overlap(a[2], a[3], b[2], b[3])
-            && overlap(a[4], a[5], b[4], b[5]);
+            && overlap(a[2], a[3].max(1), b[2], b[3].max(1))
+            && overlap(a[4], a[5].max(1), b[4], b[5].max(1));
     }
     // Single subresource index vs ranged box without texture shape: conservative.
     true
@@ -6238,12 +6243,16 @@ impl Read {
         } else {
             false
         };
+        // Canonicalize single-subresource / `ALL_SUBRESOURCES` (`sub[1] == 0`)
+        // so title structs leaving stale `[0,1,0,1]` in `sub[2..6]` never defeat
+        // `== WHOLE` or `sub_ranges_overlap` matching (`id=1334`).
+        let sub = if r.sub[1] == 0 { [r.sub[0], 0, 0, 0, 0, 0] } else { r.sub };
         let tex = Texture {
             sync: [before.2, after.2],
             access: [before.1, after.1],
             layout: [before.0, after.0],
             resource: tex_raw,
-            sub: r.sub,
+            sub,
             flags: r.flags,
         };
         let discards = tex.discards_contents();
@@ -15644,5 +15653,16 @@ mod device_copy_source_tests {
             birth_discard_target([1, 2, 0, 8, 0, 1], dim3d, 4, 16),
             BirthDiscardTarget::SingleRange { first_sub: 1, num_subs: 2 }
         );
+    }
+
+    #[test]
+    fn sub_ranges_overlap_handles_non_canonical_all_subresources_and_zero_counts() {
+        use super::sub_ranges_overlap;
+        let non_canonical_all = [u32::MAX, 0, 0, 1, 0, 1];
+        assert!(sub_ranges_overlap([0, 0, 0, 0, 0, 0], non_canonical_all));
+        assert!(sub_ranges_overlap(non_canonical_all, [0, 0, 0, 0, 0, 0]));
+        assert!(sub_ranges_overlap([0, 1, 0, 1, 0, 1], non_canonical_all));
+        assert!(sub_ranges_overlap([0, 1, 0, 0, 0, 0], [0, 1, 0, 1, 0, 1]));
+        assert!(!sub_ranges_overlap([0, 0, 0, 0, 0, 0], [1, 0, 0, 0, 0, 0]));
     }
 }
