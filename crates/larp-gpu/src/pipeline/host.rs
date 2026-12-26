@@ -1477,7 +1477,8 @@ fn parse_dxbc_sig(part: &[u8]) -> Option<Vec<DxbcSigElem<'_>>> {
 /// Whether a `RECTANGLES` (`TOPO(19)`) pipeline can bypass `rect_list_gs` and
 /// run in `RectMode::ExpandTriangles`.
 fn zero_gs_rect_eligible(vs_hash: &str, vs_replaced: bool, vs_dxil: &[u8], ps_dxil: Option<&[u8]>) -> bool {
-    if !vs_replaced || ZERO_GS_RECT_VS.binary_search(&vs_hash).is_err() {
+    let native_zero_gs = larp_shader::emit::rect_vs::is_zero_gs_rect_vs_hex(vs_hash);
+    if (!vs_replaced && !native_zero_gs) || ZERO_GS_RECT_VS.binary_search(&vs_hash).is_err() {
         return false;
     }
     let Ok(vs) = larp_shader::Container::parse(vs_dxil) else {
@@ -7515,8 +7516,14 @@ mod graphics_state_tests {
         ]);
         let ps_uv = dxbc(&[(*b"ISG1", sig(&[(b"SV_Position", 0, 1, 0xf, 0xf), (b"TEXCOORD", 0, 0, 0x3, 0x3)]))]);
         let ps_prim = dxbc(&[(*b"ISG1", sig(&[(b"SV_Position", 0, 1, 0xf, 0xf), (b"SV_PrimitiveID", 0, 7, 1, 1)]))]);
+        let vs_console = dxbc(&[
+            (*b"ISG1", sig(&[(b"POSITION", 0, 0, 0xf, 0xf)])),
+            (*b"OSG1", sig(&[(b"SV_Position", 0, 1, 0xf, 0xf)])),
+        ]);
         assert!(zero_gs_rect_eligible("e732a8b4bea4c0dd", true, &vs_tile, Some(&ps_uv)));
-        assert!(!zero_gs_rect_eligible("e732a8b4bea4c0dd", false, &vs_tile, Some(&ps_uv)));
+        assert!(zero_gs_rect_eligible("e732a8b4bea4c0dd", false, &vs_tile, Some(&ps_uv)));
+        assert!(!zero_gs_rect_eligible("e732a8b4bea4c0dd", false, &vs_console, Some(&ps_uv)));
+        assert!(!zero_gs_rect_eligible("0000000000000000", false, &vs_tile, Some(&ps_uv)));
         assert!(!zero_gs_rect_eligible("e732a8b4bea4c0dd", true, &vs_tile, Some(&ps_prim)));
     }
 
