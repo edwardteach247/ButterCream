@@ -1413,16 +1413,118 @@ pub(crate) struct XefgInputs {
     pub(crate) vectors_jittered: bool,
     pub(crate) vectors_at_output: bool,
     pub(crate) camera: Option<([[f32; 4]; 4], [[f32; 4]; 4])>,
+    pub(crate) camera_fallback: bool,
+}
+
+static XEFG_LAST_CAMERA: Mutex<Option<([[f32; 4]; 4], [[f32; 4]; 4])>> = Mutex::new(None);
+
+/// Clears cached XeFG camera matrices on resize/swapchain reset so stale poses never carry over.
+pub(crate) fn clear_xefg_camera_cache() {
+    *held(&XEFG_LAST_CAMERA) = None;
+}
+
+const XEFG_IDENTITY_4X4: [[f32; 4]; 4] = [
+    [1.0, 0.0, 0.0, 0.0],
+    [0.0, 1.0, 0.0, 0.0],
+    [0.0, 0.0, 1.0, 0.0],
+    [0.0, 0.0, 0.0, 1.0],
+];
+
+fn build_projection_from_dispatch(
+    planes: [f32; 2],
+    fov: f32,
+    aspect: f32,
+    depth_inverted: bool,
+) -> Option<[[f32; 4]; 4]> {
+    let near = f64::from(planes[0].min(planes[1]));
+    let far = f64::from(planes[0].max(planes[1]));
+    let fov_rad = f64::from(fov);
+    let aspect = f64::from(aspect);
+    if !(near > 0.0 && far > near && far.is_finite() && fov_rad > 0.01 && fov_rad < 3.1 && aspect > 0.1 && aspect < 10.0) {
+        return None;
+    }
+    let (sx, sy) = (1.0 / ((fov_rad / 2.0).tan() * aspect), 1.0 / (fov_rad / 2.0).tan());
+    let (a, b) = if depth_inverted {
+        (near / (far - near), near * far / (far - near))
+    } else {
+        (far / (near - far), near * far / (near - far))
+    };
+    Some(single(&[
+        [sx, 0.0, 0.0, 0.0],
+        [0.0, sy, 0.0, 0.0],
+        [0.0, 0.0, a, -1.0],
+        [0.0, 0.0, b, 0.0],
+    ]))
+}
+
+/// Resolves XeFG camera/projection matrices cleanly across stale viewport records
+/// (`NS3-0.9` / `FN2-DSP.2`):
+/// 1. Exact `View::of_parts` match (live pose + matching lens).
+/// 2. Stale viewport lens (`near/far/fov/aspect`) with valid orthonormal pose:
+///    pairs the live camera matrix with the dispatch's valid lens parameters.
+/// 3. Missing/non-orthonormal viewport record: reuses `prev` valid matrices (or
+///    builds a valid perspective projection from the dispatch instead of sending `IDENTITY`).
+fn resolve_xefg_camera(
+    camera: Option<&Camera>,
+    planes: [f32; 2],
+    fov: f32,
+    render: [u32; 2],
+    depth_inverted: bool,
+    prev: Option<([[f32; 4]; 4], [[f32; 4]; 4])>,
+) -> (Option<([[f32; 4]; 4], [[f32; 4]; 4])>, bool) {
+    if let Some(c) = camera
+        && let Some(v) = View::of_parts(c, planes, fov, depth_inverted)
+    {
+        return (Some((single(&v.from_world), single(&v.to_clip))), false);
+    }
+    let fallback_aspect = if render[0] > 0 && render[1] > 0 {
+        render[0] as f32 / render[1] as f32
+    } else {
+        16.0 / 9.0
+    };
+    if let Some(c) = camera {
+        let sane_aspect = if c.aspect.is_finite() && (0.1..10.0).contains(&c.aspect) {
+            c.aspect
+        } else {
+            fallback_aspect
+        };
+        let patched = Camera {
+            matrix: c.matrix,
+            near: planes[0],
+            far: planes[1],
+            fov_degrees: fov.to_degrees(),
+            aspect: sane_aspect,
+        };
+        if let Some(v) = View::of_parts(&patched, planes, fov, depth_inverted) {
+            return (Some((single(&v.from_world), single(&v.to_clip))), true);
+        }
+    }
+    if let Some(p) = prev {
+        return (Some(p), true);
+    }
+    let proj = build_projection_from_dispatch(planes, fov, fallback_aspect, depth_inverted);
+    (proj.map(|p| (XEFG_IDENTITY_4X4, p)), true)
 }
 
 /// Takes the submitted inputs for Intel XeFG (`INPUT_REST` state between lists).
 pub(crate) fn take_for_xefg() -> Option<XefgInputs> {
     let i = held(&SUBMITTED).take()?;
-    let camera = i
-        .camera
-        .as_ref()
-        .and_then(|c| View::of(c, &i))
-        .map(|v| (single(&v.from_world), single(&v.to_clip)));
+    let mut last = held(&XEFG_LAST_CAMERA);
+    if i.reset {
+        *last = None;
+    }
+    let (camera, camera_fallback) = resolve_xefg_camera(
+        i.camera.as_ref(),
+        i.planes,
+        i.fov,
+        i.render,
+        i.depth_inverted,
+        *last,
+    );
+    if let Some(c) = camera {
+        *last = Some(c);
+    }
+    drop(last);
     let lease = CopyLease { _copies: i.copies.clone() };
     Some(XefgInputs {
         depth: i.copies.depth.clone(),
@@ -1437,6 +1539,7 @@ pub(crate) fn take_for_xefg() -> Option<XefgInputs> {
         vectors_jittered: i.vectors_jittered,
         vectors_at_output: i.vectors_at_output,
         camera,
+        camera_fallback,
     })
 }
 
@@ -4043,7 +4146,7 @@ pub(crate) fn present_with_descs(
 ) -> bool {
     let hudless = match pre_hudless {
         Some(h) => h.cloned(),
-        None => crate::hudless::presented(&shown.texture),
+        None => crate::hudless::presented_plane0(&shown.texture, !over.is_empty()),
     };
     if crate::xefg::presents() {
         return false;
@@ -5685,8 +5788,19 @@ pub(crate) fn report(frames: f64) {
 /// three), for Streamline's frame generation (`crate::slfg`), which says
 /// itself what the card gives.
 #[inline(always)]
-pub(crate) fn asked_count() -> u32 {
+pub fn asked_count() -> u32 {
     asked()
+}
+
+/// True when any frame generation path (`DLSS-FG`, `Streamline`, `XeSS-FG`,
+/// `FSR-FG`, `MVFG`, `Ditto`, `Skodar`) is active or requested.
+#[inline]
+pub(crate) fn any_fg_active() -> bool {
+    running().is_some()
+        || generated_each() != 0
+        || asked_count() != 0
+        || crate::slfg::live()
+        || crate::xefg::presents()
 }
 
 /// A frame's inputs for Streamline's frame generation: the copies of its
@@ -6784,6 +6898,43 @@ mod fg_mv_and_generation_tests {
         assert!(skodar_camera_step(Some(Some(a)), Some(b), true, false).1);
         assert!(skodar_camera_step(Some(Some(a)), Some(b), false, true).1);
         assert!(!skodar_camera_step(Some(Some(a)), Some(b), false, false).1);
+    }
+
+    #[test]
+    fn xefg_stale_viewport_camera_keeps_valid_pose_lens_or_previous_camera() {
+        use super::{Camera, XEFG_IDENTITY_4X4, resolve_xefg_camera};
+        let valid_matrix = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [10.0, 20.0, 30.0, 1.0],
+        ];
+        let planes = [0.1f32, 1000.0];
+        let fov = 60.0f32.to_radians();
+        let exact = Camera { matrix: valid_matrix, near: 0.1, far: 1000.0, fov_degrees: 60.0, aspect: 16.0 / 9.0 };
+        let (mat_exact, fb_exact) = resolve_xefg_camera(Some(&exact), planes, fov, [2560, 1440], true, None);
+        assert!(!fb_exact);
+        let (view_exact, proj_exact) = mat_exact.expect("exact camera");
+        assert!((view_exact[3][0] + 10.0).abs() < 1e-4);
+
+        // Stale viewport lens (wrong near/far/fov) keeps the live pose and uses dispatch lens.
+        let stale_lens = Camera { matrix: valid_matrix, near: 1.0, far: 500.0, fov_degrees: 45.0, aspect: 0.0 };
+        let (mat_stale, fb_stale) = resolve_xefg_camera(Some(&stale_lens), planes, fov, [2560, 1440], true, None);
+        assert!(fb_stale);
+        assert_eq!(mat_stale, Some((view_exact, proj_exact)));
+
+        // Missing viewport record reuses previous valid camera instead of IDENTITY.
+        let (mat_prev, fb_prev) = resolve_xefg_camera(None, planes, fov, [2560, 1440], true, mat_exact);
+        assert!(fb_prev);
+        assert_eq!(mat_prev, mat_exact);
+
+        // Missing viewport record with no history builds a valid dispatch projection instead of IDENTITY.
+        let (mat_synth, fb_synth) = resolve_xefg_camera(None, planes, fov, [2560, 1440], true, None);
+        assert!(fb_synth);
+        let (view_synth, proj_synth) = mat_synth.expect("synthesized projection");
+        assert_eq!(view_synth, XEFG_IDENTITY_4X4);
+        assert_ne!(proj_synth, XEFG_IDENTITY_4X4);
+        assert_eq!(proj_synth, proj_exact);
     }
 
     #[test]

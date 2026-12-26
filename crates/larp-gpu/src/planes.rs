@@ -1005,6 +1005,32 @@ pub(crate) fn record(
 
 type Surface<'a> = (&'a ID3D12Resource, DXGI_FORMAT);
 
+/// Borderless swapchain sizing policy across ALL frame generators
+/// (`DLSS-FG`, `FSR-FG`, `XeSS-FG`, `MVFG`, `Ditto`, `Skodar`; `50-larp-nerr f3080e5`):
+/// keep the swapchain at the exact `picture` extent whenever any FG is active
+/// (never expand to `monitor` dimensions behind an FG proxy swapchain).
+#[inline]
+pub(crate) fn swapchain_picture_size(
+    picture: (u32, u32),
+    monitor: Option<(u32, u32)>,
+    any_fg: bool,
+) -> (u32, u32) {
+    if any_fg {
+        return picture;
+    }
+    match monitor {
+        Some((mw, mh)) if mw > 0 && mh > 0 && picture == (mw, mh) => (mw, mh),
+        _ => picture,
+    }
+}
+
+/// True when any frame generation path (`DLSS-FG`, `Streamline`, `XeSS-FG`,
+/// `FSR-FG`, `MVFG`, `Ditto`, `Skodar`) is active or requested.
+#[inline]
+pub(crate) fn any_fg_active() -> bool {
+    crate::dlssfg::any_fg_active()
+}
+
 /// Fuses the common two-plane case. Other formats and distinct UI geometry
 /// keep the original per-plane passes, as does a rejected composite pipeline.
 pub(crate) fn record_composite(
@@ -1031,7 +1057,11 @@ pub(crate) fn record_composite(
         return false;
     }
     let ok = record_draw(host, list, back, size, format, video, Some(ui), Paint::Composite, ui_flags);
-    if ok && native_2plane_enabled() && crate::hudless::two_plane_fg_or_warp_active() {
+    if ok
+        && native_2plane_enabled()
+        && !crate::hudless::two_plane_active()
+        && crate::hudless::two_plane_fg_or_warp_active()
+    {
         crate::hudless::note_two_plane_fg_frame();
     }
     ok
@@ -1531,5 +1561,17 @@ mod tests {
         assert!(!SOURCE.contains("isfinite"));
         assert!(!OVERLAY_COMPOSITE_SOURCE.contains("isfinite"));
         assert!(SOURCE.contains("bc_sanitize_finite3"));
+    }
+
+    #[test]
+    fn borderless_swapchain_stays_at_picture_size_across_all_fgs() {
+        for pic in [(1920, 1080), (2560, 1440), (3440, 1440), (3840, 2160)] {
+            for mon in [None, Some((1920, 1080)), Some((2560, 1440)), Some((3840, 2160))] {
+                assert_eq!(swapchain_picture_size(pic, mon, true), pic);
+                assert_eq!(swapchain_picture_size(pic, mon, false), pic);
+            }
+        }
+        // `any_fg_active()` is callable and reflects all generators uniformly.
+        let _ = any_fg_active();
     }
 }

@@ -558,6 +558,108 @@ const SETTINGS_COPY_LEN: usize = 11;
 /// the mapped code.
 const SETTINGS_CAVE: u32 = 0x055f_f285;
 const SETTINGS_CAVE_LEN: usize = 59;
+/// Tracks whether `SETTINGS_COPY` (`+0x1d70b98`) has already been redirected
+/// into `SETTINGS_CAVE` (`+0x55ff285`) so `ultrawide_output`, `ui_pool_for_resolution`,
+/// and `ensure_two_plane_ui_for_default_4k` never double-patch the site.
+static SETTINGS_COPY_INSTALLED: AtomicBool = AtomicBool::new(false);
+
+/// Cave stub that enables RAGE's 2-plane UI switch (`[rsi+0x638] = 1`) and
+/// UI plane size (`[rsi+0x63C/+0x640] = legacy`) on every settings store while
+/// preserving the output size `[rsi+0x654/+0x658]` untouched (`40` bytes `<= 59`).
+fn two_plane_ui_cave_bytes(legacy: (u32, u32)) -> anyhow::Result<Vec<u8>> {
+    let pair = |w: u32, h: u32| (u64::from(h) << 32 | u64::from(w)).to_le_bytes();
+    let mut cave = Vec::with_capacity(SETTINGS_CAVE_LEN);
+    cave.extend_from_slice(&[0xc5, 0xfe, 0x7f, 0x86, 0x38, 0x06, 0, 0]); // vmovdqu [rsi+0x638], ymm0
+    cave.extend_from_slice(&[0xc6, 0x86, 0x38, 0x06, 0, 0, 0x01]); // mov byte [rsi+0x638], 1
+    cave.extend_from_slice(&[0x48, 0xb8]); // mov rax, legacy size
+    cave.extend_from_slice(&pair(legacy.0, legacy.1));
+    cave.extend_from_slice(&[0x48, 0x89, 0x86, 0x3c, 0x06, 0, 0]); // mov [rsi+0x63c], rax
+    cave.extend_from_slice(&[0xc5, 0xf8, 0x77]); // vzeroupper
+    let back = i64::from(SETTINGS_COPY) + SETTINGS_COPY_LEN as i64 - (i64::from(SETTINGS_CAVE) + cave.len() as i64 + 5);
+    cave.push(0xe9); // jmp back
+    cave.extend_from_slice(&i32::try_from(back)?.to_le_bytes());
+    anyhow::ensure!(cave.len() <= SETTINGS_CAVE_LEN, "two-plane UI cave code too long");
+    Ok(cave)
+}
+
+/// Installs the `SETTINGS_COPY -> SETTINGS_CAVE` trampoline forcing `[rsi+0x638] = 1`
+/// so RAGE emits a separate crisp UI plane (`plane 1`, `over` non-empty in `frame_end`)
+/// on 16:9 Series X runs (`NS3-0.9` / `FN2-DSP.2`).
+///
+/// Reuses the verified existing retail `1.0.2.1` sites in `hooks.rs` (`SETTINGS_COPY`
+/// `0x01d7_0b98`, `SETTINGS_CAVE` `0x055f_f285`; zero new unregistered RVAs).
+fn install_two_plane_ui_cave(
+    blake3_hex: &str,
+    base: usize,
+    legacy: (u32, u32),
+    image_size: Option<usize>,
+) -> bool {
+    if blake3_hex != RETAIL_BUILD {
+        return false;
+    }
+    if SETTINGS_COPY_INSTALLED.load(Ordering::Acquire) {
+        return true;
+    }
+    let copy_end = (SETTINGS_COPY as usize).checked_add(SETTINGS_COPY_LEN);
+    let cave_end = (SETTINGS_CAVE as usize).checked_add(SETTINGS_CAVE_LEN);
+    if let Some(sz) = image_size
+        && (copy_end.is_none_or(|e| e > sz) || cave_end.is_none_or(|e| e > sz))
+    {
+        tracing::warn!("hook: 2-plane UI cave bounds exceed mapped image size {sz:#x}");
+        return false;
+    }
+    let copy = base + SETTINGS_COPY as usize;
+    let cave = base + SETTINGS_CAVE as usize;
+    // SAFETY: verified retail build hash and bounds above; called before title threads start.
+    unsafe {
+        let stock_copy = (copy as *const [u8; SETTINGS_COPY_LEN]).read_unaligned();
+        if blake3::hash(&stock_copy).to_hex().as_str() != STOCK_SETTINGS_COPY {
+            tracing::warn!(
+                rva = format_args!("{SETTINGS_COPY:#x}"),
+                "hook: unexpected SETTINGS_COPY bytes; leaving 2-plane UI switch untouched"
+            );
+            return false;
+        }
+        if (cave as *const [u8; SETTINGS_CAVE_LEN]).read_unaligned() != [0xcc; SETTINGS_CAVE_LEN] {
+            tracing::warn!(
+                rva = format_args!("{SETTINGS_CAVE:#x}"),
+                "hook: unexpected SETTINGS_CAVE padding; leaving 2-plane UI switch untouched"
+            );
+            return false;
+        }
+        let code = match two_plane_ui_cave_bytes(legacy) {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::warn!("hook: failed to encode 2-plane UI cave: {e}");
+                return false;
+            }
+        };
+        let jump = match settings_copy_bytes() {
+            Ok(j) => j,
+            Err(e) => {
+                tracing::warn!("hook: failed to encode SETTINGS_COPY jump: {e}");
+                return false;
+            }
+        };
+        if let Err(e) = larp_loader::patch(cave, &[0xcc; SETTINGS_CAVE_LEN][..code.len()], &code) {
+            tracing::warn!("hook: failed to write 2-plane UI cave at title+{SETTINGS_CAVE:#x}: {e}");
+            return false;
+        }
+        if let Err(e) = larp_loader::patch(copy, &stock_copy, &jump) {
+            tracing::warn!("hook: failed to patch SETTINGS_COPY at title+{SETTINGS_COPY:#x}: {e}");
+            return false;
+        }
+    }
+    SETTINGS_COPY_INSTALLED.store(true, Ordering::Release);
+    tracing::info!(
+        copy_rva = format_args!("{SETTINGS_COPY:#x}"),
+        cave_rva = format_args!("{SETTINGS_CAVE:#x}"),
+        ui_plane = format_args!("{}x{}", legacy.0, legacy.1),
+        planes_active = 2u8,
+        "hook: RAGE 2-plane UI switch activated (+0x638=1, planes_active=2; LARP_NATIVE_2PLANE=0 disables)"
+    );
+    true
+}
 
 /// Our code for the cave: the copy's store (as `vmovdqu`, the same store),
 /// then the three settings as Series S has them, with `output` as the output,
@@ -641,6 +743,7 @@ pub unsafe fn ultrawide_output(hash: &str, base: usize, series_s: bool, output: 
         new_pool[1..].copy_from_slice(&ui_pool_bytes_for_layout(legacy, output).to_le_bytes());
         larp_loader::patch(cave, &[0xcc; SETTINGS_CAVE_LEN][..code.len()], &code)?;
         larp_loader::patch(copy, &stock_copy, &jump)?;
+        SETTINGS_COPY_INSTALLED.store(true, Ordering::Release);
         larp_loader::patch(mode, &stock_mode, &new_mode)?;
         larp_loader::patch(scale, &stock_scale, &1.0f32.to_le_bytes())?;
         if let Some(address) = crate::hud_virtual::pool_address() {
@@ -687,11 +790,11 @@ pub(crate) fn effective_ui_pool_bytes(series_s: bool, low_preset: bool, (w, h): 
 pub(crate) fn effective_ui_pool_bytes_for_mode(
     series_s: bool,
     low_preset: bool,
-    two_plane_4k: bool,
+    two_plane_active: bool,
     (w, h): (u32, u32),
 ) -> u32 {
     let base = ui_pool_bytes_for(w, h);
-    if !series_s && two_plane_4k && (w, h) == (3840, 2160) {
+    if !series_s && two_plane_active {
         base.max(ui_pool_bytes_with_interface_plane(w, h))
     } else if (series_s || low_preset) && (w, h) == (3840, 2160) {
         base.max(UI_POOL_FLOOR_SERIES_S_LOW)
@@ -700,42 +803,111 @@ pub(crate) fn effective_ui_pool_bytes_for_mode(
     }
 }
 
+/// Pure trigger predicate for forcing RAGE's 2-plane UI switch (`[rsi+0x638]=1`)
+/// on 16:9 Series X runs (`LARP_NATIVE_2PLANE=0` kill-switch overrides all).
+pub(crate) fn two_plane_ui_requested(
+    native_2plane: bool,
+    hdr: bool,
+    sm86_hud: bool,
+    fg: bool,
+    frame_warp: bool,
+    uw_plane: bool,
+) -> bool {
+    native_2plane && (hdr || sm86_hud || fg || frame_warp || uw_plane)
+}
+
+fn env_truthy(name: &str) -> bool {
+    std::env::var(name).ok().is_some_and(|v| {
+        matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
+    })
+}
+
 fn two_plane_ui_pool_needed((w, h): (u32, u32)) -> bool {
-    if !env_on_unless_zero("LARP_NATIVE_2PLANE") {
-        return false;
-    }
-    let hdr = std::env::var("LARP_HDR")
-        .or_else(|_| std::env::var("DARNER_HDR"))
+    let native_2plane = env_on_unless_zero("LARP_NATIVE_2PLANE");
+    let hdr = larp_hle::hdr::hdr_enabled()
+        || std::env::var("LARP_HDR")
+            .or_else(|_| std::env::var("DARNER_HDR"))
+            .ok()
+            .is_some_and(|v| {
+                matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "on" | "yes" | "hdr10" | "pq" | "scrgb"
+                )
+            });
+    let sm86_hud = env_truthy("LARP_SM86_HUD");
+    let fg_gen_env = std::env::var("LARP_FRAME_GENERATION").ok().is_some_and(|v| {
+        let t = v.trim().to_ascii_lowercase();
+        !t.is_empty() && !matches!(t.as_str(), "0" | "1" | "off" | "none" | "false")
+    });
+    let xefg_env = std::env::var("LARP_XESS_FG")
+        .or_else(|_| std::env::var("JAXE_XESS_FG"))
         .ok()
         .is_some_and(|v| {
-            matches!(
-                v.trim().to_ascii_lowercase().as_str(),
-                "1" | "true" | "on" | "yes" | "hdr10" | "pq" | "scrgb"
-            )
+            v.trim()
+                .trim_end_matches(['x', 'X'])
+                .parse::<u32>()
+                .is_ok_and(|n| (2..=4).contains(&n))
         });
-    let sm86_hud = std::env::var("LARP_SM86_HUD")
-        .ok()
-        .is_some_and(|v| matches!(v.trim(), "1" | "on" | "true" | "yes"));
-    let fg = std::env::var("LARP_FRAME_GENERATOR").ok().is_some_and(|v| {
-        let t = v.trim().to_ascii_lowercase();
-        !t.is_empty() && !matches!(t.as_str(), "0" | "off" | "none" | "false")
-    }) || std::env::var("LARP_SLFG")
-        .ok()
-        .is_some_and(|v| matches!(v.trim(), "1" | "on" | "true" | "yes"));
+    let fg = larp_hle::dlssfg::asked_count() != 0
+        || larp_hle::dlssfg::generated_each() != 0
+        || fg_gen_env
+        || xefg_env
+        || std::env::var("LARP_FRAME_GENERATOR").ok().is_some_and(|v| {
+            let t = v.trim().to_ascii_lowercase();
+            !t.is_empty() && !matches!(t.as_str(), "0" | "off" | "none" | "false")
+        })
+        || env_truthy("LARP_SLFG");
+    let frame_warp = larp_hle::framewarp::wants_inputs() || env_truthy("LARP_FRAME_WARP");
     let uw_plane = crate::letterbox::parse_uw_map_mode(std::env::var("LARP_UW_MAP").ok().as_deref())
         == crate::letterbox::UwMapMode::Plane
         && crate::letterbox::uw_map_plane_size((w, h), true, true, false, crate::letterbox::UwMapMode::Plane)
             .is_some();
-    hdr || sm86_hud || fg || uw_plane
+    two_plane_ui_requested(native_2plane, hdr, sm86_hud, fg, frame_warp, uw_plane)
+}
+
+/// Ensures default Series X `3840x2160` runs (when `requested_resolution()` is `None`
+/// and `run.rs` skipped `ui_pool_for_resolution`) still enlarge the UI pool to
+/// `128 MiB` and activate RAGE's 2-plane UI switch (`[rsi+0x638] = 1`) whenever FG,
+/// HDR10, Frame Warp, or `LARP_SM86_HUD` is enabled (`NS3-0.9` / `FN2-DSP.2`).
+pub(crate) fn ensure_two_plane_ui_for_default_4k(blake3_hex: &str, base: usize, image_size: usize) -> bool {
+    if blake3_hex != RETAIL_BUILD
+        || SETTINGS_COPY_INSTALLED.load(Ordering::Acquire)
+        || larp_hle::console::current() != larp_hle::console::Console::SeriesX
+        || !two_plane_ui_pool_needed((3840, 2160))
+    {
+        return false;
+    }
+    const UI_POOL_X_END: usize = 0x0247_AD4A + 5;
+    const UI_POOL_CHECK_END: usize = 0x0247_AF2B + 2;
+    if UI_POOL_X_END > image_size
+        || UI_POOL_CHECK_END > image_size
+        || (SETTINGS_CAVE as usize).saturating_add(SETTINGS_CAVE_LEN) > image_size
+    {
+        return false;
+    }
+    ui_pool_for_resolution_with_size(blake3_hex, base, false, (3840, 2160), Some(image_size));
+    SETTINGS_COPY_INSTALLED.load(Ordering::Acquire)
 }
 
 /// Patches the Series X (`+0x247AD4A`) and Series S (`+0x247AD45`) UI memory
 /// pool sizes in the retail build when a custom output resolution is requested,
 /// preventing the `+0x247AF2D` (`exit -2147483645`) assert at `System Init`.
 /// Also enforces `>= 0x0520_0000` (`82 MiB`) for Series S / Low presets at 4K,
-/// and `128 MiB` at Series X `(3840, 2160)` when 2-plane UI is active
-/// (`W18A-7 #4`, `50-larp-nerr 0d72247`).
+/// and activates RAGE's 2-plane UI switch (`SETTINGS_COPY -> SETTINGS_CAVE`,
+/// `[rsi+0x638] = 1`, `128 MiB` at 4K / `94 MiB` at 1440p / `82 MiB` at 1080p)
+/// whenever FG, HDR10, Frame Warp, `LARP_SM86_HUD`, or `LARP_UW_MAP=plane` is active
+/// (`NS3-0.9` / `FN2-DSP.2`).
 pub fn ui_pool_for_resolution(blake3_hex: &str, base: usize, series_s: bool, (w, h): (u32, u32)) {
+    ui_pool_for_resolution_with_size(blake3_hex, base, series_s, (w, h), None);
+}
+
+fn ui_pool_for_resolution_with_size(
+    blake3_hex: &str,
+    base: usize,
+    series_s: bool,
+    (w, h): (u32, u32),
+    image_size: Option<usize>,
+) {
     const UI_POOL_X: usize = 0x0247_AD4A; // mov ecx, 0x04000000 (64 MiB)
     const UI_POOL_S: usize = 0x0247_AD45; // mov eax, 0x05200000 (82 MiB)
     const UI_POOL_CHECK: usize = 0x0247_AF2B; // jbe +1 over int3 (slack <= 2 MiB)
@@ -743,13 +915,13 @@ pub fn ui_pool_for_resolution(blake3_hex: &str, base: usize, series_s: bool, (w,
         return;
     }
     let low_preset = larp_hle::settings::low_preset();
-    let two_plane_4k = !series_s && two_plane_ui_pool_needed((w, h));
+    let two_plane_active = !series_s && two_plane_ui_pool_needed((w, h));
     let uw_budget = crate::letterbox::approved_uw_map_budget().map_or(0, |(_, b)| b);
     let base_pool = ui_pool_bytes_for(w, h);
-    let pool = effective_ui_pool_bytes_for_mode(series_s, low_preset, two_plane_4k, (w, h)).max(uw_budget);
+    let pool = effective_ui_pool_bytes_for_mode(series_s, low_preset, two_plane_active, (w, h)).max(uw_budget);
     let floored = pool > base_pool;
     // Stock Series X @ 3840x2160 (legacy flag 0, non-Low, 2-plane inactive) and Stock Series S @ 1920x1080 need no patch.
-    if (!series_s && !floored && !two_plane_4k && (w, h) == (3840, 2160))
+    if (!series_s && !floored && !two_plane_active && (w, h) == (3840, 2160))
         || (series_s && (w, h) == (1920, 1080))
     {
         larp_hle::dlss::render_pools_ready(w, h);
@@ -757,9 +929,9 @@ pub fn ui_pool_for_resolution(blake3_hex: &str, base: usize, series_s: bool, (w,
     }
     let relax_slack_check = || {
         // When the pool is kept above `base_pool` (e.g. 82 MiB floor at 4K with
-        // legacy UI plane off), relax the <=2 MiB slack assert so the extra room
-        // does not trip `+0x247AF2D`.
-        if floored {
+        // legacy UI plane off, or 128 MiB 2-plane pool), relax the <=2 MiB slack
+        // assert so the extra room does not trip `+0x247AF2D`.
+        if floored || two_plane_active {
             // SAFETY: verified retail build hash and exact 2-byte opcode (`jbe +1` -> `jmp +1`).
             if let Err(e) = unsafe { larp_loader::patch(base + UI_POOL_CHECK, &[0x76, 0x01], &[0xeb, 0x01]) } {
                 tracing::warn!("hook: UI pool slack check at title+{UI_POOL_CHECK:#x} not patched: {e}");
@@ -796,6 +968,10 @@ pub fn ui_pool_for_resolution(blake3_hex: &str, base: usize, series_s: bool, (w,
     match unsafe { larp_loader::patch(base + rva, &expected, &replacement) } {
         Ok(()) => {
             relax_slack_check();
+            if two_plane_active {
+                // Fail-closed: only force `+0x638 = 1` after the 2-plane UI pool patch succeeds.
+                let _ = install_two_plane_ui_cave(blake3_hex, base, (3840, 2160), image_size);
+            }
             larp_hle::dlss::render_pools_ready(w, h);
             tracing::info!(
                 width = w,
@@ -845,10 +1021,42 @@ mod ui_pool_tests {
         assert_eq!(super::effective_ui_pool_bytes(true, true, (3840, 2160)), 0x0520_0000);
         assert_eq!(super::effective_ui_pool_bytes(true, false, (2560, 1440)), 0x05E0_0000);
         assert_eq!(super::effective_ui_pool_bytes(true, false, (1280, 720)), 0x0480_0000);
-        // W18A-7 #4: 2-plane UI at Series X 4K allocates 128 MiB pool.
+        // W18A-7 #4 / NS3-0.9: 2-plane UI at Series X 1080p/1440p/4K keeps exact 2-plane pools.
         assert_eq!(super::effective_ui_pool_bytes_for_mode(false, false, true, (3840, 2160)), 128 << 20);
+        assert_eq!(super::effective_ui_pool_bytes_for_mode(false, false, true, (2560, 1440)), 94 << 20);
+        assert_eq!(super::effective_ui_pool_bytes_for_mode(false, false, true, (1920, 1080)), 82 << 20);
         assert_eq!(super::effective_ui_pool_bytes_for_mode(false, false, false, (3840, 2160)), 64 << 20);
         assert_eq!(super::effective_ui_pool_bytes_for_mode(true, false, true, (3840, 2160)), 0x0520_0000);
+    }
+
+    #[test]
+    fn two_plane_ui_cave_forces_flag_without_clobbering_output_and_honors_kill_switch() {
+        let cave = super::two_plane_ui_cave_bytes((3840, 2160)).unwrap();
+        assert_eq!(cave.len(), 40);
+        assert!(cave.len() <= super::SETTINGS_CAVE_LEN);
+        // Preserves original ymm0 store, forces byte [rsi+0x638] = 1, writes 3840x2160 to [rsi+0x63c].
+        assert_eq!(&cave[0..8], &[0xc5, 0xfe, 0x7f, 0x86, 0x38, 0x06, 0, 0]);
+        assert_eq!(&cave[8..15], &[0xc6, 0x86, 0x38, 0x06, 0, 0, 0x01]);
+        assert_eq!(&cave[15..17], &[0x48, 0xb8]);
+        let pair = (u64::from(2160u32) << 32 | u64::from(3840u32)).to_le_bytes();
+        assert_eq!(&cave[17..25], &pair);
+        assert_eq!(&cave[25..32], &[0x48, 0x89, 0x86, 0x3c, 0x06, 0, 0]);
+        // Output size slot [rsi+0x654] is never overwritten.
+        assert!(!cave.windows(4).any(|w| w == [0x54, 0x06, 0, 0]));
+        assert_eq!(&cave[32..35], &[0xc5, 0xf8, 0x77]);
+        assert_eq!(cave[35], 0xe9);
+        let rel = i32::from_le_bytes(cave[36..40].try_into().unwrap());
+        let next = i64::from(SETTINGS_CAVE) + cave.len() as i64;
+        assert_eq!(next + i64::from(rel), i64::from(super::SETTINGS_COPY) + super::SETTINGS_COPY_LEN as i64);
+
+        // Trigger predicate activates for HDR, SM86 HUD, FG, Frame Warp, or UW plane; kill-switch disables all.
+        assert!(!super::two_plane_ui_requested(true, false, false, false, false, false));
+        assert!(super::two_plane_ui_requested(true, true, false, false, false, false));
+        assert!(super::two_plane_ui_requested(true, false, true, false, false, false));
+        assert!(super::two_plane_ui_requested(true, false, false, true, false, false));
+        assert!(super::two_plane_ui_requested(true, false, false, false, true, false));
+        assert!(super::two_plane_ui_requested(true, false, false, false, false, true));
+        assert!(!super::two_plane_ui_requested(false, true, true, true, true, true));
     }
 
     #[test]

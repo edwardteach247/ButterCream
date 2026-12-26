@@ -442,6 +442,10 @@ pub fn install(blake3_hex: &str, base: usize, image_size: usize) {
         );
     }
     check_uw_map_plane_preflight(blake3_hex, base, image_size, res);
+    // NS3-0.9: When no explicit resolution was set (default Series X 4K) and FG/HDR/Warp
+    // is active, `run.rs` skips `ui_pool_for_resolution`; activate the 128 MiB pool +
+    // 2-plane UI switch (`+0x638 = 1`) here before title threads start.
+    let _ = crate::hooks::ensure_two_plane_ui_for_default_4k(blake3_hex, base, image_size);
     if !should_apply(mode, res) {
         if mode == Mode::Off {
             tracing::info!("letterbox: removal disabled by env");

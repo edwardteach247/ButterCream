@@ -1441,6 +1441,51 @@ pub(crate) struct HudlessTag<'a> {
     pub extent: [u32; 2],
 }
 
+/// Streamline DLSS-G UI recomposition surface format (`02-larpcity #753`):
+/// alpha needs >2 bits (unlike R10G10B10A2) and DLSS-G refuses FP16.
+pub(crate) const UI_FORMAT: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT =
+    windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
+
+/// Minimum base (pre-FG) FPS preserved under Auto VRR / bounded sub-refresh caps
+/// so Streamline FG never throttles itself into a `HISTORY_GAP` / recovery deadlock
+/// (`118-beer 369235953` pure Rust policy).
+const VRR_MIN_BASE_FPS: f64 = 25.0;
+
+/// Clamps Streamline generated frames (`wanted`, where `shown = g + 1`) so an active
+/// VRR/bounded cap `cap_fps` keeps base FPS `>= min_base_fps` (never clamps when uncapped).
+pub(crate) fn vrr_safe_generated(wanted: u32, cap_fps: f64, min_base_fps: f64) -> u32 {
+    if wanted == 0
+        || !cap_fps.is_finite()
+        || cap_fps <= 0.0
+        || cap_fps >= crate::framecap::UNCAPPED_FPS
+        || !min_base_fps.is_finite()
+        || min_base_fps <= 0.0
+    {
+        return wanted;
+    }
+    (1..=wanted)
+        .rev()
+        .find(|&g| cap_fps / f64::from(g.saturating_add(1)) >= min_base_fps)
+        .unwrap_or(0)
+}
+
+/// Pure helper returning Streamline's effective `asked_per_frame` multiplier for
+/// `framecap`: returns `1` during stall/restart recovery so Auto VRR cannot pin
+/// base frames at 30 FPS and deadlock recovery, and applies `vrr_safe_generated`.
+fn asked_per_frame_for(
+    live: bool,
+    on: bool,
+    restart: bool,
+    stalled: u32,
+    generated: u32,
+    cap_fps: f64,
+) -> u32 {
+    if !live || !on || restart || stalled > 0 {
+        return 1;
+    }
+    vrr_safe_generated(generated, cap_fps, VRR_MIN_BASE_FPS).saturating_add(1)
+}
+
 /// Records Streamline's constants and resource tags (`depth`, `motion_vectors`,
 /// and optional `hudless`) onto `list` with `ONLY_VALID_NOW` before `list` is
 /// closed and submitted ahead of `Present`. Returns `(tagged, keep)` where
@@ -1509,6 +1554,15 @@ pub(crate) fn tag_on_list(
                 abi::ResourceTag::new(std::ptr::null_mut(), abi::BUFFER_HUDLESS_COLOR, abi::ONLY_VALID_NOW, picture),
             ];
             let count = if let (Some(h), Some(res)) = (&hudless, hudless_res.as_mut()) {
+                // `02-larpcity #753`: verify blended overlays and matching-format opaque F9
+                // panels remain compatible with UI recomposition over clean `plane 0`.
+                if !crate::overlay::ui_recomp_compatible(UI_FORMAT) {
+                    once!(
+                        warn,
+                        ui_format = UI_FORMAT.0,
+                        "Streamline: an opaque overlay format does not match UI_FORMAT; verify F9/F10 UI recomposition"
+                    );
+                }
                 // On letterboxed screens (16:10 / 21:9), match the back buffer's `picture`
                 // extent so DLSS-G does not read black bars as picture (`26-mandy 5308cefc5`).
                 let hud_extent = if bars.is_some() { picture } else { abi::Extent::sized(h.extent) };
@@ -1715,7 +1769,19 @@ fn switch(
         state.most.max(1)
     };
     let max_gen = crate::dlssfg::cap_generated(crate::dlssfg::Generator::Dlss, max_gen);
-    let generated = if on { crate::mfg_unlock::allowed(wanted.min(max_gen)) } else { 0 };
+    let raw_generated = if on { crate::mfg_unlock::allowed(wanted.min(max_gen)) } else { 0 };
+    let cap_fps = crate::framecap::effective_cap_fps();
+    let generated = vrr_safe_generated(raw_generated, cap_fps, VRR_MIN_BASE_FPS);
+    if generated < raw_generated {
+        once!(
+            warn,
+            requested = raw_generated + 1,
+            clamped = generated + 1,
+            cap_fps,
+            min_base_fps = VRR_MIN_BASE_FPS,
+            "Streamline: clamped FG multiplier under active VRR/frame cap to prevent base-FPS deadlock"
+        );
+    }
     let changed = on != state.on
         || generated != state.generated
         || format_u32 != state.last_format
@@ -2184,17 +2250,18 @@ pub fn shown_per_frame() -> u32 {
 }
 
 /// Configured total frames per title frame (`generated + 1`, or `1` when off);
-/// floors `shown_per_frame()` on drivers that report `1` while DLSS-G is live.
+/// floors `shown_per_frame()` on healthy drivers that report `1` while DLSS-G is live,
+/// while returning `1` during stall/restart recovery and respecting Auto VRR base-FPS floor.
 pub fn asked_per_frame() -> u32 {
     if !live() {
         return 1;
     }
+    let cap_fps = crate::framecap::effective_cap_fps();
     STATE
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .as_ref()
-        .filter(|s| s.on)
-        .map_or(1, |s| s.generated + 1)
+        .map_or(1, |s| asked_per_frame_for(true, s.on, s.restart, s.stalled, s.generated, cap_fps))
 }
 
 /// Frames Streamline DLSS-G is currently configured to generate per title frame.
@@ -2429,5 +2496,33 @@ mod slfg_stability_tests {
         assert!(should_query_retain_vram(false, false, true));
         assert!(should_query_retain_vram(true, true, true));
         assert!(should_query_retain_vram(true, false, false));
+    }
+
+    #[test]
+    fn vrr_sub_refresh_cap_deadlock_guard_clamps_multiplier_and_releases_on_stall() {
+        // 60 Hz Auto VRR (59.0): 2x keeps 29.5 FPS base; 3x/4x clamp to 2x.
+        assert_eq!(vrr_safe_generated(1, 59.0, VRR_MIN_BASE_FPS), 1);
+        assert_eq!(vrr_safe_generated(2, 59.0, VRR_MIN_BASE_FPS), 1);
+        assert_eq!(vrr_safe_generated(3, 59.0, VRR_MIN_BASE_FPS), 1);
+        // 120 Hz Auto VRR (116.0): 4x keeps 29.0 FPS base.
+        assert_eq!(vrr_safe_generated(3, 116.0, VRR_MIN_BASE_FPS), 3);
+        // 144 Hz Auto VRR (138.24): 5x keeps 27.65 FPS base; 6x clamps to 5x.
+        assert_eq!(vrr_safe_generated(4, 138.24, VRR_MIN_BASE_FPS), 4);
+        assert_eq!(vrr_safe_generated(5, 138.24, VRR_MIN_BASE_FPS), 4);
+        // 240 Hz Auto VRR (224.0): 6x keeps 37.33 FPS base.
+        assert_eq!(vrr_safe_generated(5, 224.0, VRR_MIN_BASE_FPS), 5);
+        // Uncapped / disabled / invalid caps never clamp.
+        for uncapped in [0.0, -1.0, 500.0, 1000.0, f64::NAN] {
+            assert_eq!(vrr_safe_generated(5, uncapped, VRR_MIN_BASE_FPS), 5);
+        }
+        // asked_per_frame drops to 1 during stall or restart so Auto VRR cannot deadlock recovery.
+        assert_eq!(asked_per_frame_for(true, true, false, 0, 3, 116.0), 4);
+        assert_eq!(asked_per_frame_for(true, true, false, 1, 3, 116.0), 1);
+        assert_eq!(asked_per_frame_for(true, true, true, 0, 3, 116.0), 1);
+        assert_eq!(asked_per_frame_for(false, true, false, 0, 3, 116.0), 1);
+        assert_eq!(asked_per_frame_for(true, false, false, 0, 3, 116.0), 1);
+        assert_eq!(asked_per_frame_for(true, true, false, 0, 3, 59.0), 2);
+        // UI recomposition format matches R8G8B8A8_UNORM (`02-larpcity #753`).
+        assert_eq!(UI_FORMAT, windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM);
     }
 }
