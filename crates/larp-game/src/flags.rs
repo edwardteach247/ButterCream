@@ -490,7 +490,6 @@ define_larp_flags! {
     "LARP_PHASE_AWARE_SPIN" => FlagCategory::BurnIn { expires: "8.0" },
     "LARP_SYSDEP_EXACT_WAKE" => FlagCategory::BurnIn { expires: "8.0" },
     "LARP_SYSDEP_LINKED_RECHECK" => FlagCategory::BurnIn { expires: "8.0" },
-    "LARP_SYSDEP_RENDER_PARK" => FlagCategory::BurnIn { expires: "8.0" },
     "LARP_JOB_FUTEX" => FlagCategory::BurnIn { expires: "8.0" },
     "LARP_RECOMP_CS_SPIN_CAP" => FlagCategory::BurnIn { expires: "8.0" },
     "LARP_RECOMP_DIRECT_LIST" => FlagCategory::BurnIn { expires: "8.0" },

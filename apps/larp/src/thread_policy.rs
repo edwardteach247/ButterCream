@@ -1,6 +1,6 @@
 //! SysDependency worker futex policy: Dekker exact wake, linked-pool recheck,
 //! and render-half phase-aware spin budget (`LARP_PHASE_AWARE_SPIN`,
-//! `LARP_SYSDEP_EXACT_WAKE`, `LARP_SYSDEP_LINKED_RECHECK`, `LARP_SYSDEP_RENDER_PARK`).
+//! `LARP_SYSDEP_EXACT_WAKE`, `LARP_SYSDEP_LINKED_RECHECK`).
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering, fence};
@@ -17,27 +17,13 @@ const QUEUE_DEQUEUE: usize = 0x04;
 const QUEUE_SEQS: usize = 0x08;
 const QUEUE_MASK: u32 = 0x7FF;
 
-fn parse_render_park(raw: Option<&str>) -> bool {
-    raw.is_some_and(|value| {
-        let value = value.trim();
-        value == "1" || value.eq_ignore_ascii_case("on")
-    })
-}
-
 fn parse_default_on(raw: Option<&str>) -> bool {
     !raw.is_some_and(|value| matches!(value.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
 }
 
-/// Plain flags populated once in [`start`] (before any title thread spawns) so
+/// Plain flag populated once in [`start`] (before any title thread spawns) so
 /// [`sysdep_spin_iters`] avoids repeated `OnceLock` state checks on the hot path.
 static PHASE_AWARE: AtomicBool = AtomicBool::new(true);
-static RENDER_PARK: AtomicBool = AtomicBool::new(false);
-
-fn render_park_enabled() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED
-        .get_or_init(|| parse_render_park(std::env::var("LARP_SYSDEP_RENDER_PARK").ok().as_deref()))
-}
 
 fn phase_aware_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
@@ -424,15 +410,13 @@ pub(crate) fn note_linked_recheck_hit() -> u64 {
 
 fn spin_iters(
     phase_aware: bool,
-    render_park: bool,
     in_run_phases: bool,
     budget: SpinBudget,
 ) -> u32 {
     match (phase_aware, in_run_phases) {
         (true, true) => 0,
         (true, false) => budget.update,
-        (false, true) if render_park => 0,
-        _ => budget.fallback,
+        (false, _) => budget.fallback,
     }
 }
 
@@ -538,11 +522,10 @@ fn current_spin_budget() -> SpinBudget {
 #[inline]
 pub(crate) fn sysdep_spin_iters() -> u32 {
     let phase_aware = PHASE_AWARE.load(Ordering::Relaxed);
-    let render_park = RENDER_PARK.load(Ordering::Relaxed);
-    if (phase_aware || render_park) && larp_core::phase::in_run_phases() {
+    if phase_aware && larp_core::phase::in_run_phases() {
         return 0;
     }
-    spin_iters(phase_aware, render_park, false, current_spin_budget())
+    spin_iters(phase_aware, false, current_spin_budget())
 }
 
 pub(crate) fn wake_exact<'a>(
@@ -583,14 +566,10 @@ pub(crate) fn wake_exact<'a>(
 
 pub(crate) fn start() {
     let phase_aware = phase_aware_enabled();
-    let render_park = render_park_enabled();
     PHASE_AWARE.store(phase_aware, Ordering::Release);
-    RENDER_PARK.store(render_park, Ordering::Release);
     let policy = cached_spin_policy();
-    if phase_aware || render_park {
-        larp_core::phase::enable_run_phases_tracking();
-    }
     if phase_aware {
+        larp_core::phase::enable_run_phases_tracking();
         tracing::info!(
             update = policy.fast.update,
             update_e = policy.slow.update,
@@ -600,14 +579,6 @@ pub(crate) fn start() {
             hybrid = policy.hybrid,
             e_core_mask = format_args!("{:#x}", policy.e_core_mask),
             "LARP_PHASE_AWARE_SPIN=1: topology-aware SysDependency spin before futex wait depends on run_phases"
-        );
-    } else if render_park {
-        tracing::info!(
-            fallback = policy.fast.fallback,
-            fallback_e = policy.slow.fallback,
-            fast_logical = policy.fast_logical,
-            hybrid = policy.hybrid,
-            "LARP_SYSDEP_RENDER_PARK requested for SysDependency futex waits"
         );
     }
     tracing::info!(
@@ -833,13 +804,10 @@ mod tests {
     #[test]
     fn phase_aware_spin_is_long_in_update_and_zero_in_render() {
         let budget = SpinBudget { update: UPDATE_SPIN_ITERS, fallback: SYSDEP_SPIN_ITERS };
-        for render_park in [false, true] {
-            assert_eq!(spin_iters(true, render_park, false, budget), UPDATE_SPIN_ITERS);
-            assert_eq!(spin_iters(true, render_park, true, budget), 0);
-        }
-        assert_eq!(spin_iters(false, false, true, budget), SYSDEP_SPIN_ITERS);
-        assert_eq!(spin_iters(false, true, true, budget), 0);
-        assert_eq!(spin_iters(false, true, false, budget), SYSDEP_SPIN_ITERS);
+        assert_eq!(spin_iters(true, false, budget), UPDATE_SPIN_ITERS);
+        assert_eq!(spin_iters(true, true, budget), 0);
+        assert_eq!(spin_iters(false, true, budget), SYSDEP_SPIN_ITERS);
+        assert_eq!(spin_iters(false, false, budget), SYSDEP_SPIN_ITERS);
     }
 
     #[test]

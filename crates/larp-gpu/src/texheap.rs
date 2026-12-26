@@ -1149,14 +1149,13 @@ pub(crate) fn small_block_size() -> u64 {
 }
 
 #[inline]
-const fn large_block_size_for_tier(block: u64, tight_large_blocks: bool, ultra_large_mb_val: u64) -> u64 {
+const fn large_block_size_for_tier(block: u64, ultra_low_blocks: bool, ultra_large_mb_val: u64) -> u64 {
     let doubled = block.saturating_mul(2);
-    // On `ultra_low_vram` (<= 4.5 GiB) and `< 9 GiB @ >= 1440p` (`NS3-2.3`
-    // tight large-block tier), default the large-pool floor to 16 MiB
-    // (`LARP_TEXHEAP_ULTRA_LARGE_MB=16..=64`) so 21..39 MiB render targets and
-    // 9..16 MiB textures don't trap 25..55 MiB slack inside uncompactable 64 MiB
-    // `LARGE_RT_DS_POOL`/`LARGE_NON_RT_POOL` blocks. Must mirror `shim.cpp`.
-    let floor = if tight_large_blocks {
+    // On `ultra_low_vram` (<= 4.5 GiB), default the large-pool floor to 16 MiB
+    // even at 8 MiB regular blocks (`LARP_TEXHEAP_ULTRA_LARGE_MB=16..=64`); keep
+    // 64 MiB otherwise (including 8 GB DXR GPUs, where 16 MiB + MinBlockCount=0
+    // caused 2.3x `d3d12ma_tex` / 4.7x `create_tex` regression on Blackwell). Must mirror `shim.cpp`.
+    let floor = if ultra_low_blocks {
         let mb = if ultra_large_mb_val < 16 {
             16
         } else if ultra_large_mb_val > 64 {
@@ -1180,7 +1179,7 @@ const fn large_block_size_for(block: u64) -> u64 {
 #[inline]
 pub(crate) fn large_block_size() -> u64 {
     let cfg = block_config();
-    large_block_size_for_tier(cfg.block, cfg.tight_large_blocks, cfg.ultra_large_mb)
+    large_block_size_for_tier(cfg.block, cfg.ultra_low_blocks, cfg.ultra_large_mb)
 }
 
 #[inline]
@@ -2844,12 +2843,7 @@ fn parse_block_mb_env(primary: Option<&str>, lnx_alias: Option<&str>) -> Option<
 #[derive(Clone, Copy)]
 struct BlockConfig {
     block: u64,
-    /// True on `ultra_low_vram` (`<= 4,608 MiB`) OR `< 9 GiB @ >= 1440p`
-    /// (`NS3-2.3`): tells `shim.cpp` to lower the large-pool floor to
-    /// `ultra_large_mb` (`16 MiB` default, `16..=64` via `LARP_TEXHEAP_ULTRA_LARGE_MB`)
-    /// and drop `MinBlockCount` to `0` so 8 GB 1440p/4K never traps `25..55 MiB`
-    /// slack in `64 MiB` `LARGE_RT_DS_POOL`/`LARGE_NON_RT_POOL` blocks.
-    tight_large_blocks: bool,
+    ultra_low_blocks: bool,
     ultra_large_mb: u64,
 }
 
@@ -2892,10 +2886,6 @@ fn block_sizes_for_budget_full(
     ultra_large_mb_val: u64,
 ) -> (u64, u64, u64, bool) {
     let ultra_low_blocks = kill_switch_on && budget.is_some_and(is_ultra_low_vram_budget);
-    let tight_high_res = kill_switch_on
-        && budget.is_some_and(|b| b > 0 && b < BLOCK_TIGHT_UNDER)
-        && pixels > BLOCK_4K_PIXELS;
-    let tight_large_blocks = ultra_low_blocks || tight_high_res;
     let reg = choose_block_size_for_tier_ex(
         budget,
         low_vram,
@@ -2905,8 +2895,8 @@ fn block_sizes_for_budget_full(
         ultra_low_blocks && ultra_low_4mb_on,
     );
     let small = small_block_size_for(reg);
-    let large = large_block_size_for_tier(reg, tight_large_blocks, ultra_large_mb_val);
-    (reg, small, large, tight_large_blocks)
+    let large = large_block_size_for_tier(reg, ultra_low_blocks, ultra_large_mb_val);
+    (reg, small, large, ultra_low_blocks)
 }
 
 #[cfg(test)]
@@ -2968,7 +2958,7 @@ fn block_config() -> BlockConfig {
         if env_mb.is_none() && crate::host::uma_opt() {
             return BlockConfig {
                 block: 16 << 20,
-                tight_large_blocks: false,
+                ultra_low_blocks: false,
                 ultra_large_mb: ULTRA_LARGE_MB_DEFAULT,
             };
         }
@@ -2976,7 +2966,7 @@ fn block_config() -> BlockConfig {
         let (w, h) = crate::output_mode::selected().unwrap_or((0, 0));
         let pixels = u64::from(w).saturating_mul(u64::from(h));
         let large_mb = ultra_large_mb();
-        let (block, _, _, tight_large_blocks) = block_sizes_for_budget_full(
+        let (block, _, _, ultra_low_blocks) = block_sizes_for_budget_full(
             budget,
             crate::cardmem::low_vram(),
             pixels,
@@ -2987,7 +2977,7 @@ fn block_config() -> BlockConfig {
         );
         BlockConfig {
             block,
-            tight_large_blocks,
+            ultra_low_blocks,
             ultra_large_mb: large_mb,
         }
     })
@@ -2998,8 +2988,8 @@ pub(crate) fn block_size() -> u64 {
 }
 
 #[inline]
-fn tight_large_blocks_active() -> bool {
-    block_config().tight_large_blocks
+fn ultra_low_blocks_active() -> bool {
+    block_config().ultra_low_blocks
 }
 
 /// The allocator and its pools (the shim's `Heaps`), kept for the run.
@@ -3135,9 +3125,9 @@ fn preseed_boot_spares(block: u64) {
     LAST_ULTRA_LOW_VRAM.store(ultra_low_vram, Ordering::Relaxed);
     let prewarm_rtds = prewarm_rtds_enabled();
     let effective = effective_spare_target();
-    let tight_large_blocks = tight_large_blocks_active();
+    let ultra_low_blocks = ultra_low_blocks_active();
     let small = small_block_size_for(block);
-    let large = large_block_size_for_tier(block, tight_large_blocks, ultra_large_mb());
+    let large = large_block_size_for_tier(block, ultra_low_blocks, ultra_large_mb());
     let small_floor = small_spare_floor_now();
     let small_cap = small_bucket_target_with_floor(
         effective,
@@ -3201,7 +3191,7 @@ fn preseed_boot_spares(block: u64) {
             small_floor,
             low_vram,
             ultra_low_vram,
-            tight_large_blocks,
+            ultra_low_blocks,
             block_mb = block >> 20,
             small_mb = small >> 20,
             large_mb = large >> 20,
@@ -3263,7 +3253,7 @@ fn make_allocator(host: &crate::host::Host) -> Option<Allocator> {
                 .EnumAdapterByLuid(host.device.GetAdapterLuid())?;
             let mut allocator = std::ptr::null_mut();
             larp_d3d12ma_set_low_vram(i32::from(crate::cardmem::low_vram()));
-            larp_d3d12ma_set_ultra_low_vram(i32::from(cfg.tight_large_blocks));
+            larp_d3d12ma_set_ultra_low_vram(i32::from(cfg.ultra_low_blocks));
             larp_d3d12ma_set_ultra_large_mb(cfg.ultra_large_mb);
             larp_d3d12ma_keep_empty_heaps(i32::from(keep_empty_on()));
             larp_d3d12ma_create(
@@ -3283,11 +3273,11 @@ fn make_allocator(host: &crate::host::Host) -> Option<Allocator> {
             // SAFETY: live allocator pointer just returned by `larp_d3d12ma_create`.
             let tight = unsafe { larp_d3d12ma_tight_alignment(allocator.0) } != 0;
             let small_mb = small_block_size_for(block) >> 20;
-            let large_mb = large_block_size_for_tier(block, cfg.tight_large_blocks, cfg.ultra_large_mb) >> 20;
-            let min_blocks = u32::from(!cfg.tight_large_blocks);
+            let large_mb = large_block_size_for_tier(block, cfg.ultra_low_blocks, cfg.ultra_large_mb) >> 20;
+            let min_blocks = u32::from(!cfg.ultra_low_blocks);
             tracing::info!(
                 tight_alignment = tight,
-                tight_large_blocks = cfg.tight_large_blocks,
+                ultra_low_blocks = cfg.ultra_low_blocks,
                 reg_mb = block >> 20,
                 small_mb,
                 large_mb,
@@ -5077,11 +5067,10 @@ mod tests {
             super::block_sizes_for_budget_ex(Some(2_494 * MIB), true, PX_720P, None, true, true),
             (4 * MIB, 4 * MIB, 16 * MIB, true)
         );
-        // 8 GB at 4K keeps 8 MiB reg / 4 MiB small (never 4 MiB reg) while lowering
-        // large-pool floor to 16 MiB + MinBlockCount = 0 (`NS3-2.3`).
+        // 8 GB at 4K stays (8, 4, 64, false) even when ultra_low_4mb_on=true.
         assert_eq!(
             super::block_sizes_for_budget_ex(Some(7_162 * MIB), true, PX_4K, None, true, true),
-            (8 * MIB, 4 * MIB, 16 * MIB, true)
+            (8 * MIB, 4 * MIB, 64 * MIB, false)
         );
         // Explicit LARP_TEXHEAP_BLOCK_MB=4 allowed on ultra_low_vram.
         assert_eq!(
@@ -5121,24 +5110,13 @@ mod tests {
             block_sizes_for_budget(Some(7_162 * MIB), true, PX_1080P, None, true),
             (32 * MIB, 8 * MIB, 64 * MIB, false)
         );
-        // 8 GB at 1440p and 4K uses 8 MiB regular / 4 MiB small / 16 MiB large / MinBlockCount = 0
-        // (`NS3-2.3`, eliminating 25..43 MiB trapped `LARGE_RT_DS_POOL` slack);
-        // `LARP_TEXHEAP_ULTRA_LARGE_MB=32` overrides large floor to 32 MiB, and
-        // `LARP_TEXHEAP_ULTRA_LOW_BLOCKS=0` restores legacy 64 MiB + MinBlockCount = 1.
+        // 8 GB at 1440p and 4K uses 8 MiB regular / 4 MiB small / 64 MiB large / MinBlockCount = 1.
         assert_eq!(
             block_sizes_for_budget(Some(7_162 * MIB), true, PX_1440P, None, true),
-            (8 * MIB, 4 * MIB, 16 * MIB, true)
+            (8 * MIB, 4 * MIB, 64 * MIB, false)
         );
         assert_eq!(
             block_sizes_for_budget(Some(7_162 * MIB), true, PX_4K, None, true),
-            (8 * MIB, 4 * MIB, 16 * MIB, true)
-        );
-        assert_eq!(
-            super::block_sizes_for_budget_full(Some(7_162 * MIB), true, PX_1440P, None, true, true, 32),
-            (8 * MIB, 4 * MIB, 32 * MIB, true)
-        );
-        assert_eq!(
-            block_sizes_for_budget(Some(7_162 * MIB), true, PX_1440P, None, false),
             (8 * MIB, 4 * MIB, 64 * MIB, false)
         );
         // 16 GB+ stays (64 MiB, 16 MiB, 128 MiB, false).

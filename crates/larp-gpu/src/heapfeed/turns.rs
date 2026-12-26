@@ -288,6 +288,7 @@ impl Turns {
     ///
     /// # Safety
     /// `self.layout` describes the mapped title image.
+    #[cfg(test)]
     pub(crate) unsafe fn read_active_fh_bases(&self) -> [usize; HEAP_COUNT] {
         // SAFETY: caller contract.
         let now = unsafe { self.read_now() };
