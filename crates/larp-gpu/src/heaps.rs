@@ -107,7 +107,7 @@ fn parse_env_tile_heap_mb(val: Option<&str>) -> Option<u64> {
     }
 }
 
-/// Pure resolver for `CardGeometry` (`4`) / `CardTexTiles` (`9`) pool heap size.
+/// Pure resolver for `CardGeometry` (`4`) / `CardTexTilesBase` (`9`) / `CardTexTilesFine` (`10`) pool heap size.
 /// Defaults to `4 MiB` (`FIXED_TILE_HEAP`) on `ultra_low_vram` (`<= 4,608 MiB`)
 /// when `LARP_HEAP_SMALL_16MB` is unset, shrinking trapped empty tile holes
 /// (e.g. `280/784 MB` geom + `119/392 MB` textiles on 3 GiB GTX 970M).
@@ -285,7 +285,7 @@ const fn heap_size_for_tier_ex(
         8 => FIXED_TILE_HEAP,
         4 => geom_heap_bytes,
         0 | 5 | 6 | 7 => card_heap_bytes,
-        9 if textiles_follow_card => textiles_heap_bytes,
+        9 | 10 if textiles_follow_card => textiles_heap_bytes,
         _ => HEAP_SMALL,
     }
 }
@@ -300,8 +300,8 @@ const fn heap_size_for_card_bytes(kind: usize, card_heap_bytes: u64) -> u64 {
     heap_size_for_card_bytes_ex(kind, card_heap_bytes, true)
 }
 
-/// Independent burn-in kill-switch (`LARP_TEXTILES_8MB=0` keeps `CardTexTiles`
-/// at `32 MiB` for isolated A/B; default ON lets `CardTexTiles` follow
+/// Independent burn-in kill-switch (`LARP_TEXTILES_8MB=0` keeps `CardTexTilesBase` /
+/// `CardTexTilesFine` at `32 MiB` for isolated A/B; default ON lets both arenas follow
 /// `card_heap_bytes` so `ultra_low_vram` uses `8 MiB` heaps instead of `32 MiB`,
 /// curing `142..332 MiB` trapped empty VRAM on 3 GiB GPUs).
 fn textiles_follow_card_enabled() -> bool {
@@ -309,7 +309,7 @@ fn textiles_follow_card_enabled() -> bool {
     *ON.get_or_init(|| {
         let on = parse_env_tristate(std::env::var("LARP_TEXTILES_8MB").ok().as_deref()).unwrap_or(true);
         if !on {
-            tracing::info!("heaps: CardTexTiles kept at 32 MiB (LARP_TEXTILES_8MB=0)");
+            tracing::info!("heaps: CardTexTilesBase/Fine kept at 32 MiB (LARP_TEXTILES_8MB=0)");
         }
         on
     })
@@ -436,7 +436,7 @@ fn note_upload_offer_deferred(empty_count: usize, cap: usize) -> u64 {
     n
 }
 
-const KINDS: usize = 10;
+const KINDS: usize = 11;
 
 #[inline]
 pub(crate) fn heap_size(kind: Kind) -> u64 {
@@ -463,7 +463,7 @@ pub(crate) fn max_tile_chunk_bytes(kind: Kind) -> u64 {
 
 #[inline]
 const fn is_card_idx(kind: usize) -> bool {
-    matches!(kind, 0 | 4 | 5 | 6 | 7 | 8 | 9)
+    matches!(kind, 0 | 4 | 5 | 6 | 7 | 8 | 9 | 10)
 }
 
 #[inline]
@@ -508,8 +508,13 @@ pub(crate) enum Kind {
     /// opt-in `LARP_RT_TILES_4MB=1`).
     CardTilesFixed = 8,
     /// Device-local 64 KiB `ALLOW_ONLY_NON_RT_DS_TEXTURES` tile heaps for
-    /// persistent `CreateReservedResource` virtual streamed mip textures (`FN2-MEM.1`).
-    CardTexTiles = 9,
+    /// persistent packed tails and coarse/mid mips (`mip >= 3`) of
+    /// `CreateReservedResource` virtual streamed mip textures (`NS3-2.2`).
+    CardTexTilesBase = 9,
+    /// Device-local 64 KiB `ALLOW_ONLY_NON_RT_DS_TEXTURES` tile heaps for
+    /// transient streamed fine mips (`mip 0..2`) so fast churn empties whole
+    /// heaps cleanly back to DXGI without being pinned by persistent tails (`NS3-2.2`).
+    CardTexTilesFine = 10,
 }
 
 impl Kind {
@@ -645,12 +650,14 @@ static POOLS: [Mutex<Pool>; KINDS] = [
     Mutex::new(Pool { heaps: Vec::new(), total_free: 0, empty_count: 0, creation: HeapCreation::ready() }),
     Mutex::new(Pool { heaps: Vec::new(), total_free: 0, empty_count: 0, creation: HeapCreation::ready() }),
     Mutex::new(Pool { heaps: Vec::new(), total_free: 0, empty_count: 0, creation: HeapCreation::ready() }),
+    Mutex::new(Pool { heaps: Vec::new(), total_free: 0, empty_count: 0, creation: HeapCreation::ready() }),
 ];
 
 /// Per-kind single-flight guard around `CreateHeap` so a thundering herd of
 /// recording threads hitting an empty pool never creates 16 concurrent heaps
 /// at once.
 static CREATING: [Mutex<()>; KINDS] = [
+    Mutex::new(()),
     Mutex::new(()),
     Mutex::new(()),
     Mutex::new(()),
@@ -693,7 +700,7 @@ fn pool(kind: usize) -> std::sync::MutexGuard<'static, Pool> {
 /// releases it before. Two takes short of room at once make a heap each; one
 /// that empties goes by the rule for empty heaps, as any other.
 fn heap_desc(kind: Kind) -> D3D12_HEAP_DESC {
-    let allow_flag = if kind == Kind::CardTexTiles {
+    let allow_flag = if matches!(kind, Kind::CardTexTilesBase | Kind::CardTexTilesFine) {
         D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES
     } else {
         D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS
@@ -706,7 +713,8 @@ fn heap_desc(kind: Kind) -> D3D12_HEAP_DESC {
             | Kind::CardTransient
             | Kind::CardPinned
             | Kind::CardTilesFixed
-            | Kind::CardTexTiles => {
+            | Kind::CardTexTilesBase
+            | Kind::CardTexTilesFine => {
                 D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }
             }
             Kind::CardUpload => crate::host::gpu_upload_heap_props(),
@@ -833,7 +841,8 @@ fn kind_from_index(i: usize) -> Option<Kind> {
         6 => Some(Kind::CardPinned),
         7 => Some(Kind::CardUpload),
         8 => Some(Kind::CardTilesFixed),
-        9 => Some(Kind::CardTexTiles),
+        9 => Some(Kind::CardTexTilesBase),
+        10 => Some(Kind::CardTexTilesFine),
         _ => None,
     }
 }
@@ -1002,9 +1011,10 @@ const fn spare_cap_for(kind: usize, card_pressure: bool, tight_vram: bool) -> us
         4 => if card_pressure { 0 } else if tight_vram { 1 } else { 2 },
         0 | 5 => if card_pressure { 0 } else { 1 },
         // `CardPinned` (lazy <8 MiB spare, retired after IDLE_MS), ReBAR
-        // `CardUpload`, and virtual mip texture tile pool `CardTexTiles` keep
-        // 1 spare when VRAM headroom is ample (<88%), 0 when tight or under pressure.
-        6 | 7 | 9 => if card_pressure || tight_vram { 0 } else { 1 },
+        // `CardUpload`, and virtual mip texture tile pools (`CardTexTilesBase` /
+        // `CardTexTilesFine`) keep 1 spare when VRAM headroom is ample (<88%),
+        // 0 when tight or under pressure so empty fine-mip heaps return cleanly to DXGI.
+        6 | 7 | 9 | 10 => if card_pressure || tight_vram { 0 } else { 1 },
         // Upload (64 MiB PC RAM) keeps 2 empty spares during active bursts
         // (128 MiB = 4 x 32 MiB upload rings, 0 MiB VRAM) so world-entry and
         // teleport bursts never hit a 51 ms synchronous `CreateHeap(64 MiB)`.
@@ -1954,7 +1964,8 @@ fn residency_priority(kind: Kind) -> crate::residency::Priority {
         | Kind::CardTransient
         | Kind::CardPinned
         | Kind::CardTilesFixed
-        | Kind::CardTexTiles => {
+        | Kind::CardTexTilesBase
+        | Kind::CardTexTilesFine => {
             crate::residency::Priority::Critical
         }
         Kind::CardUpload => crate::residency::Priority::Elevated,
@@ -1974,7 +1985,8 @@ pub(crate) fn repromote_card_heaps(device: &ID3D12Device) {
         Kind::CardPinned,
         Kind::CardUpload,
         Kind::CardTilesFixed,
-        Kind::CardTexTiles,
+        Kind::CardTexTilesBase,
+        Kind::CardTexTilesFine,
     ];
     for kind in kinds {
         let prio = residency_priority(kind);
@@ -2187,7 +2199,8 @@ pub(crate) fn placed_buffer_initial_state(
         | Kind::CardTransient
         | Kind::CardPinned
         | Kind::CardTilesFixed
-        | Kind::CardTexTiles
+        | Kind::CardTexTilesBase
+        | Kind::CardTexTilesFine
         | Kind::CardUpload
         | Kind::Shared => D3D12_RESOURCE_STATE_COMMON,
     }
@@ -2466,16 +2479,44 @@ pub(crate) fn card_census() -> [[u64; 3]; 3] {
     })
 }
 
+/// Count of `Kind::CardTexTilesFine` heaps reclaimed back to DXGI since startup (`NS3-2.2`).
+pub(crate) fn fine_tile_heaps_reclaimed() -> u64 {
+    GONE_BY_KIND[Kind::CardTexTilesFine as usize].load(Ordering::Relaxed)
+}
+
+/// Non-blocking snapshot of `(live_tiles, free_tiles, empty_heaps_reclaimed)` for a
+/// 64 KiB texture tile arena (`CardTexTilesBase` or `CardTexTilesFine`).
+pub(crate) fn tile_arena_stats(kind: Kind) -> larp_vram::TileArenaCounters {
+    let empty_heaps_reclaimed = GONE_BY_KIND[kind as usize].load(Ordering::Relaxed);
+    let hs = heap_size(kind);
+    let Ok(p) = POOLS[kind as usize].try_lock() else {
+        return larp_vram::TileArenaCounters {
+            live_tiles: 0,
+            free_tiles: 0,
+            empty_heaps_reclaimed,
+        };
+    };
+    let count = p.heaps.iter().filter(|h| h.is_some()).count() as u64;
+    let total = count * hs;
+    let free = p.total_free.min(total);
+    larp_vram::TileArenaCounters {
+        live_tiles: (total - free) / STEP,
+        free_tiles: free / STEP,
+        empty_heaps_reclaimed,
+    }
+}
+
 /// Non-blocking per-kind card-heap free-space breakdown for `LARP_VRAM_BREAKDOWN=1`.
 pub(crate) fn card_free_summary() -> String {
-    const CARDS: [(Kind, &str); 7] = [
+    const CARDS: [(Kind, &str); 8] = [
         (Kind::Card, "rt_tiles"),
         (Kind::CardGeometry, "geom"),
         (Kind::CardTransient, "transient"),
         (Kind::CardPinned, "pinned"),
         (Kind::CardUpload, "upload"),
         (Kind::CardTilesFixed, "rt4m"),
-        (Kind::CardTexTiles, "textiles"),
+        (Kind::CardTexTilesBase, "textiles_base"),
+        (Kind::CardTexTilesFine, "textiles_fine"),
     ];
     let mut parts = Vec::new();
     for (kind, name) in CARDS {
@@ -2649,21 +2690,30 @@ mod tests {
         assert_eq!(MOST.min(heap_size_for(Kind::Card as usize, true)), 16 << 20);
         assert!(kind_from_index(KINDS).is_none());
         // All card pools are 32 MiB (exact multiples of 4 MiB geometry chunks).
-        for k in [Kind::Card, Kind::CardGeometry, Kind::CardTransient, Kind::CardPinned, Kind::CardUpload, Kind::CardTexTiles] {
+        for k in [
+            Kind::Card,
+            Kind::CardGeometry,
+            Kind::CardTransient,
+            Kind::CardPinned,
+            Kind::CardUpload,
+            Kind::CardTexTilesBase,
+            Kind::CardTexTilesFine,
+        ] {
             assert!(k.is_card());
             assert_eq!(heap_size(k), 32 << 20);
             assert_eq!(heap_size(k) % (4 << 20), 0);
         }
-        assert_eq!(
-            heap_desc(Kind::CardTexTiles).Flags,
-            D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES | D3D12_HEAP_FLAG_CREATE_NOT_ZEROED
-        );
-        assert_eq!(heap_desc(Kind::Card).Flags, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS | D3D12_HEAP_FLAG_CREATE_NOT_ZEROED);
-        assert_eq!(max_tile_chunk_bytes(Kind::CardTexTiles), MOST);
-        assert_eq!(heap_size_for_card_bytes(9, 8 << 20), 8 << 20);
-        assert_eq!(heap_size_for_card_bytes(9, 16 << 20), 16 << 20);
-        assert_eq!(heap_size_for_card_bytes_ex(9, 8 << 20, false), 32 << 20);
-        // Ultra-low-VRAM tile pools (`CardGeometry`, `CardTexTiles`) default to 4 MiB,
+        for k in [Kind::CardTexTilesBase, Kind::CardTexTilesFine] {
+            assert_eq!(
+                heap_desc(k).Flags,
+                D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES | D3D12_HEAP_FLAG_CREATE_NOT_ZEROED
+            );
+            assert_eq!(max_tile_chunk_bytes(k), MOST);
+            assert_eq!(heap_size_for_card_bytes(k as usize, 8 << 20), 8 << 20);
+            assert_eq!(heap_size_for_card_bytes(k as usize, 16 << 20), 16 << 20);
+            assert_eq!(heap_size_for_card_bytes_ex(k as usize, 8 << 20, false), 32 << 20);
+        }
+        // Ultra-low-VRAM tile pools (`CardGeometry`, `CardTexTilesBase`, `CardTexTilesFine`) default to 4 MiB,
         // honor =0 (keep card_heap_bytes), =2/=8/=16/=32 overrides, and stay untouched
         // above 4,608 MiB or when `LARP_TEXTILES_8MB=0`.
         assert_eq!(parse_env_tile_heap_mb(Some("0")), Some(0));
@@ -2679,14 +2729,16 @@ mod tests {
             heap_size_for_tier_ex(4, ulv.card_heap_bytes, true, ulv.geom_heap_bytes, ulv.textiles_heap_bytes),
             4 << 20
         );
-        assert_eq!(
-            heap_size_for_tier_ex(9, ulv.card_heap_bytes, true, ulv.geom_heap_bytes, ulv.textiles_heap_bytes),
-            4 << 20
-        );
-        assert_eq!(
-            heap_size_for_tier_ex(9, ulv.card_heap_bytes, false, ulv.geom_heap_bytes, ulv.textiles_heap_bytes),
-            32 << 20
-        );
+        for tex_idx in [9, 10] {
+            assert_eq!(
+                heap_size_for_tier_ex(tex_idx, ulv.card_heap_bytes, true, ulv.geom_heap_bytes, ulv.textiles_heap_bytes),
+                4 << 20
+            );
+            assert_eq!(
+                heap_size_for_tier_ex(tex_idx, ulv.card_heap_bytes, false, ulv.geom_heap_bytes, ulv.textiles_heap_bytes),
+                32 << 20
+            );
+        }
         assert_eq!(
             heap_size_for_tier_ex(0, ulv.card_heap_bytes, true, ulv.geom_heap_bytes, ulv.textiles_heap_bytes),
             8 << 20
@@ -3037,5 +3089,55 @@ mod tests {
         }));
         assert_eq!(taken, Some(20));
         assert_eq!(heaps, vec![Some(10), None]);
+    }
+
+    #[test]
+    fn textiles_base_and_fine_arenas_are_distinct_and_reclaim_independently() {
+        assert_ne!(Kind::CardTexTilesBase, Kind::CardTexTilesFine);
+        assert_eq!(Kind::CardTexTilesBase as usize, 9);
+        assert_eq!(Kind::CardTexTilesFine as usize, 10);
+        assert_eq!(kind_from_index(9), Some(Kind::CardTexTilesBase));
+        assert_eq!(kind_from_index(10), Some(Kind::CardTexTilesFine));
+        assert!(Kind::CardTexTilesBase.is_card());
+        assert!(Kind::CardTexTilesFine.is_card());
+        assert_eq!(
+            residency_priority(Kind::CardTexTilesBase),
+            crate::residency::Priority::Critical
+        );
+        assert_eq!(
+            residency_priority(Kind::CardTexTilesFine),
+            crate::residency::Priority::Critical
+        );
+        assert_eq!(
+            spare_cap_for(Kind::CardTexTilesBase as usize, false, false),
+            1
+        );
+        assert_eq!(
+            spare_cap_for(Kind::CardTexTilesFine as usize, false, false),
+            1
+        );
+        assert_eq!(
+            spare_cap_for(Kind::CardTexTilesFine as usize, true, false),
+            0
+        );
+        assert_eq!(
+            spare_cap_for(Kind::CardTexTilesFine as usize, false, true),
+            0
+        );
+        assert_eq!(
+            heap_desc(Kind::CardTexTilesBase).Flags,
+            heap_desc(Kind::CardTexTilesFine).Flags
+        );
+        assert_eq!(
+            heap_desc(Kind::Card).Flags,
+            D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS | D3D12_HEAP_FLAG_CREATE_NOT_ZEROED
+        );
+        let base_stats = tile_arena_stats(Kind::CardTexTilesBase);
+        let fine_stats = tile_arena_stats(Kind::CardTexTilesFine);
+        assert_eq!(fine_stats.empty_heaps_reclaimed, fine_tile_heaps_reclaimed());
+        assert_eq!(
+            base_stats.empty_heaps_reclaimed,
+            GONE_BY_KIND[Kind::CardTexTilesBase as usize].load(Ordering::Relaxed)
+        );
     }
 }
