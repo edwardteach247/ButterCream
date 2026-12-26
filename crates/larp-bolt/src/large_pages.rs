@@ -1,19 +1,18 @@
-//! Runtime `2 MiB` `.texthot` `MEM_LARGE_PAGES` detection & backing helper (`FN2-CPU.2`).
+//! Runtime `2 MiB` `.texthot` large-page detection & in-place residency helper (`FN2-CPU.2` / `NS3-0.10`).
 //!
 //! Detects a `2 MiB`-aligned `.texthot` section emitted by `larp-bolt` inside a PE32+
-//! image, checks (read-only via `TOKEN_QUERY`) whether the current process already holds
-//! enabled `SeLockMemoryPrivilege`, attempts a `MEM_LARGE_PAGES` executable backing copy
-//! ONLY when already privileged, and gracefully falls back to `VirtualLock` on the
-//! existing `.texthot` range. **Never** mutates OS security policy or token privileges.
+//! image and checks (read-only via `TOKEN_QUERY`) whether the current process already
+//! holds enabled `SeLockMemoryPrivilege`. When the image was already mapped with `2 MiB`
+//! large pages (`larp-loader`'s `image.is_large_page()`), reports `texthot_large_pages = true`.
+//! Otherwise (e.g., `LoadLibraryExW` `MEM_IMAGE` view), performs honest in-place
+//! `PrefetchVirtualMemory` + `VirtualLock` on `source_va` and NEVER allocates or copies
+//! into a disjoint unused `MEM_LARGE_PAGES` buffer (true in-place placeholder remapping
+//! lands in `NS3-4.1`). **Never** mutates OS security policy or token privileges.
 //!
-//! Thin call-site note for `apps/larp/src/run.rs` (`prefetch_and_lock_guest_text`):
-//! Windows does not allow `VirtualAlloc(..., MEM_LARGE_PAGES)` to replace a slice of an
-//! already-mapped `LoadLibraryExW` `MEM_IMAGE` view in place. Callers using
-//! `larp-loader`'s manual `MEM_LARGE_PAGES` map should pass `already_large_pages = true`
-//! to [`map_or_lock_texthot_with_state`]; callers on the `LoadLibraryExW` path can call
-//! [`map_or_lock_texthot`] (or `detect_texthot_in_mapped_image` + `VirtualLock` fallback),
-//! log `mapping.stage0_status()`, and call `mapping.leak()` only if retaining the
-//! lock/backing for the lifetime of the guest image.
+//! Thin call-site note for `apps/larp/src/run.rs`:
+//! Call [`map_or_lock_texthot_with_state`], log `mapping.stage0_status()`, and call
+//! `mapping.leak()` whenever `mapping.virtual_locked || mapping.backing_ptr().is_some()`
+//! to retain locked/mapped `.texthot` pages for the lifetime of the guest image.
 
 use larp_pe::ImageInfo;
 
@@ -106,19 +105,11 @@ pub trait LargePageOps {
     /// Returns the OS minimum large-page size in bytes (`GetLargePageMinimum()`).
     fn large_page_minimum(&self) -> usize;
 
-    /// Allocates a `2 MiB`-backed region of `aligned_len` bytes and copies `len` bytes from
-    /// `src_va`, filling `[len..aligned_len]` with `0xCC`. Returns `Err(win32_error)` on failure.
-    fn allocate_large_page_backing(
-        &mut self,
-        src_va: usize,
-        len: usize,
-        aligned_len: usize,
-    ) -> Result<usize, u32>;
+    /// Hints the OS to sequentially fault `len` bytes starting at `va` in place
+    /// (`PrefetchVirtualMemory`). Returns `true` when the OS accepted the hint.
+    fn prefetch_virtual_memory(&mut self, va: usize, len: usize) -> bool;
 
-    /// Releases a region previously returned by [`Self::allocate_large_page_backing`].
-    fn free_large_page_backing(&mut self, addr: usize);
-
-    /// Fallback: locks `len` bytes starting at `va` via `VirtualLock`.
+    /// Locks `len` bytes starting at `va` in place via `VirtualLock`.
     fn virtual_lock(&mut self, va: usize, len: usize) -> Result<(), u32>;
 
     /// Releases a prior `VirtualLock` on `Drop`.
@@ -159,11 +150,13 @@ impl TextHotMapping {
     /// Formats the canonical Stage 0 telemetry string.
     pub fn stage0_status(&self) -> String {
         format!(
-            "texthot_large_pages={} texthot_bytes={} texthot_rva={:#x} virtual_locked={} fallback_reason={}",
+            "texthot_large_pages={} texthot_bytes={} texthot_rva={:#x} virtual_locked={} locked_bytes={} backing_base={:#x} fallback_reason={}",
             self.texthot_large_pages,
             self.texthot_bytes,
             self.texthot_rva,
             self.virtual_locked,
+            self.locked_bytes,
+            self.backing_base,
             self.fallback_reason.as_deref().unwrap_or("none"),
         )
     }
@@ -196,16 +189,6 @@ impl Drop for TextHotMapping {
         }
         #[cfg(windows)]
         {
-            if self.backing_base != 0 {
-                // SAFETY: `backing_base` was returned by `VirtualAlloc(..., MEM_RESERVE | MEM_COMMIT | MEM_LARGE_PAGES, ...)`.
-                unsafe {
-                    let _ = win32::VirtualFree(
-                        self.backing_base as *mut core::ffi::c_void,
-                        0,
-                        win32::MEM_RELEASE,
-                    );
-                }
-            }
             if self.virtual_locked && self.source_va != 0 && self.locked_bytes > 0 {
                 // SAFETY: matches a successful `VirtualLock` on the mapped `.texthot` range.
                 unsafe {
@@ -306,9 +289,10 @@ pub unsafe fn detect_texthot_in_mapped_image(image_base: usize) -> Option<TextHo
     None
 }
 
-/// Core policy engine: tries `MEM_LARGE_PAGES` only when `.texthot` is `2 MiB`-aligned,
-/// `SeLockMemoryPrivilege` is already enabled, and `GetLargePageMinimum() == 2 MiB`;
-/// otherwise gracefully falls back to `VirtualLock`.
+/// Core policy engine: reports `texthot_large_pages = true` ONLY when the `.texthot`
+/// span is already mapped on `2 MiB` large pages at `source_va`. Never allocates or
+/// copies into a disjoint unused `MEM_LARGE_PAGES` buffer (true in-place placeholder
+/// remapping lands in `NS3-4.1`); otherwise prefetches and locks `source_va` in place.
 pub fn map_or_lock_texthot_with_ops(
     section: Option<TextHotSection>,
     ops: &mut dyn LargePageOps,
@@ -339,51 +323,35 @@ pub fn map_or_lock_texthot_with_ops(
         };
     }
 
-    let mut fallback_reason = if !sec.two_mib_aligned {
-        Some("texthot_not_2mib_aligned".to_owned())
+    let lock_len = sec.virtual_size.min(MAX_TEXTHOT_LOCK_BYTES);
+    let (base_reason, locked_suffix_reason) = if !sec.two_mib_aligned {
+        ("texthot_not_2mib_aligned", "texthot_not_2mib_aligned")
     } else {
         let priv_status = ops.query_privilege();
         if priv_status != PrivilegeStatus::Enabled {
-            Some(priv_status.fallback_reason().to_owned())
+            let r = priv_status.fallback_reason();
+            (r, r)
         } else if ops.large_page_minimum() != LARGE_PAGE_BYTES {
-            Some("large_page_minimum_not_2mib".to_owned())
-        } else if let Some(aligned_len) = sec.aligned_backing_bytes() {
-            match ops.allocate_large_page_backing(source_va, sec.virtual_size, aligned_len) {
-                Ok(backing_base) => {
-                    return TextHotMapping {
-                        texthot_large_pages: true,
-                        texthot_bytes: sec.virtual_size,
-                        texthot_rva: sec.rva,
-                        virtual_locked: false,
-                        locked_bytes: 0,
-                        fallback_reason: None,
-                        source_va,
-                        backing_base,
-                        backing_len: aligned_len,
-                        leaked: false,
-                    };
-                }
-                Err(err) => Some(format!("virtual_alloc_large_pages_failed_{err}")),
-            }
+            ("large_page_minimum_not_2mib", "large_page_minimum_not_2mib")
         } else {
-            Some("texthot_size_overflow".to_owned())
+            // `LoadLibraryExW` views cannot execute from a disjoint `MEM_LARGE_PAGES` copy;
+            // keep `backing_base == 0` and lock `source_va` in place until `NS3-4.1` remapping.
+            ("loader_not_large_page", "loader_not_large_page_in_place_locked")
         }
     };
 
-    // Graceful fallback: lock the compact `.texthot` span via `VirtualLock`.
-    let lock_len = sec.virtual_size.min(MAX_TEXTHOT_LOCK_BYTES);
-    let (virtual_locked, locked_bytes) = if source_va != 0 && lock_len > 0 {
+    let (virtual_locked, locked_bytes, fallback_reason) = if source_va != 0 && lock_len > 0 {
+        let _ = ops.prefetch_virtual_memory(source_va, lock_len);
         match ops.virtual_lock(source_va, lock_len) {
-            Ok(()) => (true, lock_len),
-            Err(err) => {
-                if let Some(reason) = fallback_reason.as_mut() {
-                    reason.push_str(&format!(";virtual_lock_failed_{err}"));
-                }
-                (false, 0)
-            }
+            Ok(()) => (true, lock_len, Some(locked_suffix_reason.to_owned())),
+            Err(err) => (
+                false,
+                0,
+                Some(format!("{base_reason};virtual_lock_failed_{err}")),
+            ),
         }
     } else {
-        (false, 0)
+        (false, 0, Some(base_reason.to_owned()))
     };
 
     TextHotMapping {
@@ -448,10 +416,9 @@ pub fn map_or_lock_texthot_with_state(
             fn large_page_minimum(&self) -> usize {
                 0
             }
-            fn allocate_large_page_backing(&mut self, _: usize, _: usize, _: usize) -> Result<usize, u32> {
-                Err(0)
+            fn prefetch_virtual_memory(&mut self, _: usize, _: usize) -> bool {
+                false
             }
-            fn free_large_page_backing(&mut self, _: usize) {}
             fn virtual_lock(&mut self, _: usize, _: usize) -> Result<(), u32> {
                 Err(0)
             }
@@ -468,17 +435,18 @@ pub fn map_or_lock_texthot_with_state(
 mod win32 {
     use core::ffi::c_void;
 
-    use super::{LARGE_PAGE_BYTES, LargePageOps, PrivilegeStatus, TextHotSection};
+    use super::{LargePageOps, PrivilegeStatus, TextHotSection};
 
-    pub(super) const MEM_COMMIT: u32 = 0x0000_1000;
-    pub(super) const MEM_RESERVE: u32 = 0x0000_2000;
-    pub(super) const MEM_RELEASE: u32 = 0x0000_8000;
-    pub(super) const MEM_LARGE_PAGES: u32 = 0x2000_0000;
-    const PAGE_EXECUTE_READWRITE: u32 = 0x40;
     const TOKEN_QUERY: u32 = 0x0008;
     const TOKEN_PRIVILEGES_CLASS: u32 = 3;
     const SE_PRIVILEGE_ENABLED: u32 = 0x0000_0002;
     const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+
+    #[repr(C)]
+    struct MemoryRangeEntry {
+        virtual_address: *mut c_void,
+        number_of_bytes: usize,
+    }
 
     #[repr(C)]
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -503,16 +471,11 @@ mod win32 {
         fn CloseHandle(handle: *mut c_void) -> i32;
         fn GetLargePageMinimum() -> usize;
         fn GetLastError() -> u32;
-        fn VirtualAlloc(
-            lp_address: *const c_void,
-            dw_size: usize,
-            fl_allocation_type: u32,
-            fl_protect: u32,
-        ) -> *mut c_void;
-        pub(super) fn VirtualFree(
-            lp_address: *mut c_void,
-            dw_size: usize,
-            dw_free_type: u32,
+        fn PrefetchVirtualMemory(
+            h_process: *mut c_void,
+            number_of_entries: usize,
+            virtual_addresses: *const MemoryRangeEntry,
+            flags: u32,
         ) -> i32;
         fn VirtualLock(lp_address: *const c_void, dw_size: usize) -> i32;
         pub(super) fn VirtualUnlock(lp_address: *const c_void, dw_size: usize) -> i32;
@@ -634,47 +597,16 @@ mod win32 {
             unsafe { GetLargePageMinimum() }
         }
 
-        fn allocate_large_page_backing(
-            &mut self,
-            src_va: usize,
-            len: usize,
-            aligned_len: usize,
-        ) -> Result<usize, u32> {
-            if src_va == 0 || len == 0 || aligned_len < len || (aligned_len & (LARGE_PAGE_BYTES - 1)) != 0 {
-                return Err(87); // ERROR_INVALID_PARAMETER
+        fn prefetch_virtual_memory(&mut self, va: usize, len: usize) -> bool {
+            if va == 0 || len == 0 {
+                return false;
             }
-            // Windows forbids `VirtualProtect` on `MEM_LARGE_PAGES` allocations, so executable
-            // `.texthot` backing must request `PAGE_EXECUTE_READWRITE` directly at commit time.
-            // SAFETY: fresh private large-page allocation; caller already verified enabled privilege.
-            let ptr = unsafe {
-                VirtualAlloc(
-                    core::ptr::null(),
-                    aligned_len,
-                    MEM_RESERVE | MEM_COMMIT | MEM_LARGE_PAGES,
-                    PAGE_EXECUTE_READWRITE,
-                )
+            let entry = MemoryRangeEntry {
+                virtual_address: va as *mut c_void,
+                number_of_bytes: len,
             };
-            if ptr.is_null() {
-                return Err(unsafe { GetLastError() });
-            }
-            let dst = ptr as *mut u8;
-            // SAFETY: `src_va..src_va+len` is the readable `.texthot` section and `dst..dst+aligned_len` is freshly committed.
-            unsafe {
-                core::ptr::copy_nonoverlapping(src_va as *const u8, dst, len);
-                if aligned_len > len {
-                    core::ptr::write_bytes(dst.add(len), 0xCC, aligned_len - len);
-                }
-            }
-            Ok(ptr as usize)
-        }
-
-        fn free_large_page_backing(&mut self, addr: usize) {
-            if addr != 0 {
-                // SAFETY: matches allocation from `VirtualAlloc`.
-                unsafe {
-                    let _ = VirtualFree(addr as *mut c_void, 0, MEM_RELEASE);
-                }
-            }
+            // SAFETY: OS prefetch hint on caller's readable mapped `.texthot` range.
+            unsafe { PrefetchVirtualMemory(GetCurrentProcess(), 1, &entry, 0) != 0 }
         }
 
         fn virtual_lock(&mut self, va: usize, len: usize) -> Result<(), u32> {
@@ -704,9 +636,8 @@ mod tests {
         already_large: bool,
         privilege: Option<PrivilegeStatus>,
         min_large_page: usize,
-        alloc_result: Option<Result<usize, u32>>,
         lock_result: Option<Result<(), u32>>,
-        alloc_calls: usize,
+        prefetch_calls: usize,
         lock_calls: usize,
     }
 
@@ -720,18 +651,12 @@ mod tests {
         fn large_page_minimum(&self) -> usize {
             self.min_large_page
         }
-        fn allocate_large_page_backing(
-            &mut self,
-            _src_va: usize,
-            len: usize,
-            aligned_len: usize,
-        ) -> Result<usize, u32> {
-            assert!(aligned_len >= len);
-            assert_eq!(aligned_len % LARGE_PAGE_BYTES, 0);
-            self.alloc_calls += 1;
-            self.alloc_result.unwrap_or(Err(1314))
+        fn prefetch_virtual_memory(&mut self, va: usize, len: usize) -> bool {
+            assert_ne!(va, 0);
+            assert!(len > 0);
+            self.prefetch_calls += 1;
+            true
         }
-        fn free_large_page_backing(&mut self, _addr: usize) {}
         fn virtual_lock(&mut self, _va: usize, _len: usize) -> Result<(), u32> {
             self.lock_calls += 1;
             self.lock_result.unwrap_or(Ok(()))
@@ -756,30 +681,38 @@ mod tests {
         let mut ops = MockOps {
             privilege: Some(PrivilegeStatus::Enabled),
             min_large_page: LARGE_PAGE_BYTES,
-            alloc_result: Some(Ok(0x2000_0000)),
             ..Default::default()
         };
 
         let missing = map_or_lock_texthot_with_ops(None, &mut ops);
         assert!(!missing.texthot_large_pages);
+        assert_eq!(missing.backing_ptr(), None);
+        assert_eq!(missing.backing_len(), 0);
+        assert_eq!(missing.locked_bytes, 0);
         assert_eq!(missing.fallback_reason.as_deref(), Some("no_texthot_section"));
         assert!(missing.stage0_status().contains("texthot_large_pages=false"));
         assert!(missing.stage0_status().contains("texthot_bytes=0"));
+        assert!(missing.stage0_status().contains("locked_bytes=0"));
+        assert!(missing.stage0_status().contains("backing_base=0x0"));
         assert!(missing.stage0_status().contains("fallback_reason=no_texthot_section"));
-        assert_eq!(ops.alloc_calls, 0);
+        assert_eq!(ops.prefetch_calls, 0);
+        assert_eq!(ops.lock_calls, 0);
 
         let unaligned = make_section(0x1_4000_0000, 0x0021_0000, 2 << 20, 0x6000_0020);
         let mapped = map_or_lock_texthot_with_ops(Some(unaligned), &mut ops);
         assert!(!mapped.texthot_large_pages);
         assert!(mapped.virtual_locked);
+        assert_eq!(mapped.locked_bytes, 2 << 20);
+        assert_eq!(mapped.backing_ptr(), None);
         assert_eq!(mapped.fallback_reason.as_deref(), Some("texthot_not_2mib_aligned"));
-        assert_eq!(ops.alloc_calls, 0, "must never attempt MEM_LARGE_PAGES when unaligned");
+        assert_eq!(ops.prefetch_calls, 1);
         assert_eq!(ops.lock_calls, 1);
+        assert!(mapped.virtual_locked || mapped.backing_ptr().is_some());
         mapped.leak();
     }
 
     #[test]
-    fn privilege_absent_or_unenabled_never_attempts_large_pages() {
+    fn privilege_absent_or_unenabled_locks_in_place_without_disjoint_alloc() {
         let sec = make_section(0x1_4000_0000, 0x0020_0000, 3 << 20, 0x6000_0020);
         for (status, expected) in [
             (PrivilegeStatus::Absent, "se_lock_memory_privilege_absent"),
@@ -791,80 +724,108 @@ mod tests {
             let mut ops = MockOps {
                 privilege: Some(status),
                 min_large_page: LARGE_PAGE_BYTES,
-                alloc_result: Some(Ok(0x3000_0000)),
                 ..Default::default()
             };
             let m = map_or_lock_texthot_with_ops(Some(sec), &mut ops);
             assert!(!m.texthot_large_pages);
             assert!(m.virtual_locked);
-            assert_eq!(m.texthot_bytes, 3 << 20);
+            assert_eq!(m.locked_bytes, 3 << 20);
+            assert_eq!(m.backing_ptr(), None);
+            assert_eq!(m.backing_len(), 0);
             assert_eq!(m.fallback_reason.as_deref(), Some(expected));
-            assert_eq!(ops.alloc_calls, 0);
+            assert_eq!(ops.prefetch_calls, 1);
             assert_eq!(ops.lock_calls, 1);
+            assert!(m.stage0_status().contains("backing_base=0x0"));
+            assert!(m.stage0_status().contains(&format!("locked_bytes={}", 3 << 20)));
             assert!(m.stage0_status().contains(&format!("fallback_reason={expected}")));
             m.leak();
         }
     }
 
     #[test]
-    fn enabled_privilege_backs_2mib_large_pages_and_handles_alloc_failure() {
+    fn enabled_privilege_without_large_page_loader_locks_in_place_with_zero_disjoint_alloc() {
         let sec = make_section(0x1_4000_0000, 0x0020_0000, (2 << 20) + 512, 0x6000_0020);
 
-        // Success path.
-        let mut ok_ops = MockOps {
+        // Loader did not map 2 MiB large pages (`!is_already_large_page`):
+        // must NOT allocate a disjoint unmapped MEM_LARGE_PAGES copy; must prefetch + VirtualLock in place.
+        let mut ops = MockOps {
+            already_large: false,
             privilege: Some(PrivilegeStatus::Enabled),
             min_large_page: LARGE_PAGE_BYTES,
-            alloc_result: Some(Ok(0x4000_0000)),
             ..Default::default()
         };
-        let mut ok_map = map_or_lock_texthot_with_ops(Some(sec), &mut ok_ops);
-        assert!(ok_map.texthot_large_pages);
-        assert_eq!(ok_map.backing_len(), 4 << 20);
-        assert_eq!(ok_map.backing_ptr(), Some(0x4000_0000 as *const u8));
-        assert_eq!(ok_map.fallback_reason, None);
-        assert_eq!(ok_ops.alloc_calls, 1);
-        assert_eq!(ok_ops.lock_calls, 0);
-        assert!(ok_map.stage0_status().contains("texthot_large_pages=true"));
-        assert!(ok_map.stage0_status().contains("fallback_reason=none"));
-        ok_map.backing_base = 0; // avoid calling VirtualFree on synthetic mock pointer in Drop
+        let m = map_or_lock_texthot_with_ops(Some(sec), &mut ops);
+        assert!(!m.texthot_large_pages);
+        assert!(m.virtual_locked);
+        assert_eq!(m.locked_bytes, (2 << 20) + 512);
+        assert_eq!(m.backing_ptr(), None, "must never allocate a disjoint MEM_LARGE_PAGES buffer");
+        assert_eq!(m.backing_len(), 0);
+        assert_eq!(
+            m.fallback_reason.as_deref(),
+            Some("loader_not_large_page_in_place_locked")
+        );
+        assert_eq!(ops.prefetch_calls, 1);
+        assert_eq!(ops.lock_calls, 1);
+        let status = m.stage0_status();
+        assert!(status.contains("texthot_large_pages=false"));
+        assert!(status.contains("virtual_locked=true"));
+        assert!(status.contains(&format!("locked_bytes={}", (2 << 20) + 512)));
+        assert!(status.contains("backing_base=0x0"));
+        assert!(status.contains("fallback_reason=loader_not_large_page_in_place_locked"));
+        // Mirrors `apps/larp/src/run.rs` retention gate.
+        assert!(m.virtual_locked || m.backing_ptr().is_some());
+        m.leak();
 
-        // Already large-page backed path (`larp-loader` V3-2.4).
+        // Already large-page backed path (`larp-loader` V3-2.4 / NS3-4.1).
         let mut already_ops = MockOps {
             already_large: true,
             ..Default::default()
         };
         let already = map_or_lock_texthot_with_ops(Some(sec), &mut already_ops);
         assert!(already.texthot_large_pages);
+        assert!(already.virtual_locked);
+        assert_eq!(already.locked_bytes, (2 << 20) + 512);
+        assert_eq!(already.backing_ptr(), None);
+        assert_eq!(already.backing_len(), 0);
         assert_eq!(already.fallback_reason, None);
-        assert_eq!(already_ops.alloc_calls, 0);
+        assert_eq!(already_ops.prefetch_calls, 0);
+        assert_eq!(already_ops.lock_calls, 0);
+        assert!(already.stage0_status().contains("texthot_large_pages=true"));
+        assert!(already.stage0_status().contains("fallback_reason=none"));
         already.leak();
 
-        // Large-page minimum mismatch.
+        // Large-page minimum mismatch still prefetches and locks in place.
         let mut min_ops = MockOps {
             privilege: Some(PrivilegeStatus::Enabled),
             min_large_page: 4 << 20,
-            alloc_result: Some(Ok(0x4000_0000)),
             ..Default::default()
         };
         let min_m = map_or_lock_texthot_with_ops(Some(sec), &mut min_ops);
         assert!(!min_m.texthot_large_pages);
+        assert!(min_m.virtual_locked);
+        assert_eq!(min_m.backing_ptr(), None);
         assert_eq!(min_m.fallback_reason.as_deref(), Some("large_page_minimum_not_2mib"));
+        assert_eq!(min_ops.prefetch_calls, 1);
+        assert_eq!(min_ops.lock_calls, 1);
         min_m.leak();
 
-        // Alloc failure (e.g. fragmented physical memory, error 1450) -> graceful VirtualLock fallback.
+        // VirtualLock failure (e.g., error 1453) reports honestly with zero disjoint allocation.
         let mut fail_ops = MockOps {
             privilege: Some(PrivilegeStatus::Enabled),
             min_large_page: LARGE_PAGE_BYTES,
-            alloc_result: Some(Err(1450)),
             lock_result: Some(Err(1453)),
             ..Default::default()
         };
         let fail_m = map_or_lock_texthot_with_ops(Some(sec), &mut fail_ops);
         assert!(!fail_m.texthot_large_pages);
         assert!(!fail_m.virtual_locked);
+        assert_eq!(fail_m.locked_bytes, 0);
+        assert_eq!(fail_m.backing_ptr(), None);
+        assert_eq!(fail_ops.prefetch_calls, 1);
+        assert_eq!(fail_ops.lock_calls, 1);
         assert_eq!(
             fail_m.fallback_reason.as_deref(),
-            Some("virtual_alloc_large_pages_failed_1450;virtual_lock_failed_1453")
+            Some("loader_not_large_page;virtual_lock_failed_1453")
         );
     }
 
@@ -881,6 +842,18 @@ mod tests {
         let _status = query_lock_memory_privilege();
         let m = map_or_lock_texthot_with_state(0, false);
         assert!(!m.texthot_large_pages);
+        assert_eq!(m.backing_ptr(), None);
         assert_eq!(m.fallback_reason.as_deref(), Some("no_texthot_section"));
+
+        #[cfg(windows)]
+        {
+            let page = vec![0u8; 4096];
+            let mut ops = win32::Win32LargePageOps {
+                already_large_pages: false,
+            };
+            let _ = ops.prefetch_virtual_memory(page.as_ptr() as usize, page.len());
+            assert!(!ops.prefetch_virtual_memory(0, 4096));
+            assert!(!ops.prefetch_virtual_memory(page.as_ptr() as usize, 0));
+        }
     }
 }

@@ -8539,6 +8539,7 @@ fn promote_opaque_from_leaves(job: &mut Job, source: u64, cpu: u64, i: u64, geom
                 promoted = total,
                 tier0_checked,
                 tier0_promoted,
+                tier0_geom_promoted = tier0_promoted,
                 tier0_hit_records_synced,
                 tier0_non_opaque_kept,
                 tier0_guard_blocked,
@@ -8549,48 +8550,81 @@ fn promote_opaque_from_leaves(job: &mut Job, source: u64, cpu: u64, i: u64, geom
 }
 
 /// Syncs real build-time `grcRtHitRecord` / geometry opacity metadata into
-/// `omm::sync_hit_record_flags` and accounts Tier-0 `FLAG_OPAQUE` status for non-top
-/// BLAS builds (`FN2-GFX.5`). Runs whenever `omm::tier0_enabled() || omm_enabled` so
-/// DXR 1.1+ hosts (Ampere RTX 3080 Ti, Ada, Blackwell, RDNA 2-4) sync live flags with
-/// zero `draw.rs` overhead (`capture_omm_source_cold` stays `is_capture_active()`-only).
+/// `omm::sync_hit_record_flags`, feeds per-geometry opacity provenance into
+/// `omm::tier0::stats_from_special_indices`, and writes promoted
+/// `D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE` directly back onto `geometries[g].Flags`
+/// for non-top BLAS builds (`NS3-0.11` / `FN2-GFX.5`). Runs whenever
+/// `omm::tier0_enabled() || omm_enabled` so DXR 1.1+ hosts (Ampere RTX 3080 Ti,
+/// Ada, Blackwell, RDNA 2-4) sync live flags with zero `draw.rs` overhead.
+///
+/// Safety: NEVER promotes a geometry when `geom_special_indices` is missing/empty,
+/// contains any non-`FULLY_OPAQUE` entry, has `NO_DUPLICATE_ANYHIT_INVOCATION`,
+/// belongs to a dynamic/updatable BLAS (`0x1 | 0x20`), or carries a Class-3 /
+/// projected shadow-card parity guard.
+///
+/// Returns `(hit_records_synced, geoms_promoted)`.
 fn sync_job_hit_records_and_tier0(
     dest: u64,
     job_flags: u32,
-    geometries: &[D3D12_RAYTRACING_GEOMETRY_DESC],
+    geometries: &mut [D3D12_RAYTRACING_GEOMETRY_DESC],
+    omm_geoms: &[(usize, u64, bool, u32)],
+    geom_special_indices: Option<&[&[i32]]>,
     already_tier0_synced: bool,
     tier0_enabled: bool,
-) -> u64 {
+) -> (u64, u64) {
     let is_dynamic = (job_flags & (0x1 | 0x20)) != 0;
     let mut synced = 0u64;
-    for (g, desc) in geometries.iter().enumerate() {
+    let mut promoted = 0u64;
+    let mut omm_cursor = 0usize;
+    for (g, desc) in geometries.iter_mut().enumerate() {
+        while omm_cursor < omm_geoms.len() && omm_geoms[omm_cursor].0 < g {
+            omm_cursor += 1;
+        }
+        let title_vb = omm_geoms
+            .get(omm_cursor)
+            .filter(|e| e.0 == g)
+            .map_or(0u64, |e| e.1);
         let is_opaque = (desc.Flags.0 & D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE.0) != 0;
         let no_dup = (desc.Flags.0
             & windows::Win32::Graphics::Direct3D12::D3D12_RAYTRACING_GEOMETRY_FLAG_NO_DUPLICATE_ANYHIT_INVOCATION.0)
             != 0;
+        let indices: &[i32] = geom_special_indices
+            .and_then(|s| s.get(g).copied())
+            .unwrap_or(&[]);
+        let leaves_all_opaque = if indices.is_empty() {
+            None
+        } else if indices.iter().all(|&idx| idx == omm::special::FULLY_OPAQUE) {
+            Some(true)
+        } else {
+            Some(false)
+        };
         let meta = omm::GeomOpacityMeta {
             guest_geom_flags: desc.Flags.0 as u32,
             is_opaque,
             no_duplicate_anyhit: no_dup,
             is_dynamic_or_updatable: is_dynamic,
-            leaves_all_opaque: None,
+            leaves_all_opaque,
         };
-        let existing = omm::hit_record_flags_for(dest, g as u32, 0);
+        let existing = omm::hit_record_flags_for(dest, g as u32, title_vb);
         let derived = omm::derive_hit_record_flags_for_geom(existing, meta);
         let hit_flags = if derived != existing {
-            omm::sync_hit_record_flags(dest, g as u32, 0, derived)
+            omm::sync_hit_record_flags(dest, g as u32, title_vb, derived)
         } else {
             omm::note_hit_record_synced();
             existing
         };
         synced += 1;
         if tier0_enabled && !already_tier0_synced && !is_opaque {
-            let mut copy_desc = *desc;
             let tier0_flags = omm::derive_tier0_flags_for_geom(hit_flags, meta);
-            let stats = omm::tier0::stats_from_special_indices(&[], tier0_flags);
-            let _ = omm::tier0::apply_promotion(&mut copy_desc, stats, tier0_flags, true);
+            let stats = omm::tier0::stats_from_special_indices(indices, tier0_flags);
+            if omm::tier0::apply_promotion(desc, stats, tier0_flags, true).0
+                == omm::tier0::Tier0Outcome::PromoteFlagOpaque
+            {
+                promoted += 1;
+            }
         }
     }
-    synced
+    (synced, promoted)
 }
 
 #[derive(Clone, Copy)]
@@ -15001,13 +15035,18 @@ fn record_jobs(
                 }
             }
             if !job.top && (omm_enabled || tier0_enabled) && !ran_ada_omm_sync && !job.tier0_synced {
-                let _ = sync_job_hit_records_and_tier0(
+                let (_, t0_promoted) = sync_job_hit_records_and_tier0(
                     job.dest,
                     job.flags,
-                    &job.geometries,
+                    &mut job.geometries,
+                    &job.omm_geoms,
+                    None,
                     job.tier0_synced,
                     tier0_enabled,
                 );
+                if t0_promoted > 0 && chosen_omm.is_none() {
+                    size_job(ready, job);
+                }
                 job.tier0_synced = true;
             }
             if let Some((_, omm_info, omm_sig, _)) = &chosen_omm {
@@ -19138,6 +19177,7 @@ pub(crate) fn second() {
                 LOGGED_T0_CHECKED.call_once(|| {
                     tracing::info!(
                         tier0_promoted = t0_prom,
+                        tier0_geom_promoted = t0_prom,
                         tier0_hit_records_synced = t0_synced,
                         tier0_non_opaque_kept = t0_kept,
                         "rt::omm (Stage 0): {line}"
@@ -19189,6 +19229,7 @@ pub(crate) fn report(frames: f64) {
     if tier0_promoted > 0 || tier0_hit_records_synced > 0 || tier0_non_opaque_kept > 0 {
         tracing::info!(
             tier0_promoted,
+            tier0_geom_promoted = tier0_promoted,
             tier0_hit_records_synced,
             tier0_non_opaque_kept,
             "rt::omm (shutdown): {}",
@@ -20221,7 +20262,7 @@ mod live_parts_tests {
         // Hardware OMM stays off (simulating DXR 1.1 Ampere RTX 3080 Ti) while Tier-0 is enabled.
         let omm_enabled = false;
         let tier0_enabled = true;
-        let geoms = [
+        let mut geoms = [
             tri(D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE),
             tri(D3D12_RAYTRACING_GEOMETRY_FLAG_NONE),
             tri(D3D12_RAYTRACING_GEOMETRY_FLAG_NO_DUPLICATE_ANYHIT_INVOCATION),
@@ -20229,21 +20270,95 @@ mod live_parts_tests {
         let (p0, s0, k0) = omm::tier0_stage0_counts();
         let (_, _, _, g0) = omm::tier0_counts();
         assert!(!omm_enabled && tier0_enabled);
-        let synced = sync_job_hit_records_and_tier0(0xCAFE_0000, 0x0, &geoms, false, tier0_enabled);
+        let (synced, promoted) =
+            sync_job_hit_records_and_tier0(0xCAFE_0000, 0x0, &mut geoms, &[], None, false, tier0_enabled);
         assert_eq!(synced, 3);
+        assert_eq!(promoted, 0);
         let (p1, s1, k1) = omm::tier0_stage0_counts();
         let (_, _, _, g1) = omm::tier0_counts();
         assert_eq!(p1, p0, "unproven fresh BLAS geometries must not fabricate FLAG_OPAQUE");
         assert!(s1 >= s0 + 3, "all 3 geometry hit records synced");
         assert!(k1 >= k0 + 1, "non-opaque geometry counted as tier0_non_opaque_kept");
         assert!(g1 >= g0 + 1, "NO_DUPLICATE_ANYHIT_INVOCATION kept non-opaque via guard");
+        assert_eq!(geoms[1].Flags.0 & D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE.0, 0);
+        assert_eq!(geoms[2].Flags.0 & D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE.0, 0);
+
         // Verify dynamic BLAS (`ALLOW_UPDATE` 0x1) marks hit-record guard without clobbering already-opaque.
-        let synced_dyn = sync_job_hit_records_and_tier0(0xCAFE_1000, 0x1, &geoms[1..2], false, tier0_enabled);
+        let (synced_dyn, promoted_dyn) =
+            sync_job_hit_records_and_tier0(0xCAFE_1000, 0x1, &mut geoms[1..2], &[], None, false, tier0_enabled);
         assert_eq!(synced_dyn, 1);
+        assert_eq!(promoted_dyn, 0);
         let (_, _, _, g2) = omm::tier0_counts();
         assert!(g2 >= g1 + 1, "dynamic BLAS blocked from Tier-0 promotion");
         let dyn_flags = omm::hit_record_flags_for(0xCAFE_1000, 0, 0);
         assert_eq!(omm::classify_hit_record(dyn_flags), omm::OmmHitRecordPolicy::ForceUnknownTransparent);
+
+        // NS3-0.11 writeback: proven 100%-opaque sub-geometry mutates `desc.Flags` directly in place,
+        // while mixed cutout, transparent, unknown, `NO_DUPLICATE_ANYHIT`, dynamic, and vertex-guarded
+        // (shadow-card / foliage) sub-geometries stay strictly non-opaque.
+        let guarded_vb = 0xCAFE_2000_0001u64;
+        omm::register_hit_record_flags_for_vertex(guarded_vb, omm::HitRecordFlags::new(0x00200, 0x20));
+        let mut sub_geoms = [
+            tri(D3D12_RAYTRACING_GEOMETRY_FLAG_NONE),                           // 0: 100% opaque -> PROMOTE
+            tri(D3D12_RAYTRACING_GEOMETRY_FLAG_NONE),                           // 1: mixed cutout -> KEEP
+            tri(D3D12_RAYTRACING_GEOMETRY_FLAG_NONE),                           // 2: unknown/empty -> KEEP
+            tri(D3D12_RAYTRACING_GEOMETRY_FLAG_NO_DUPLICATE_ANYHIT_INVOCATION), // 3: no-dup anyhit -> KEEP
+            tri(D3D12_RAYTRACING_GEOMETRY_FLAG_NONE),                           // 4: vertex shadow card -> KEEP
+            tri(D3D12_RAYTRACING_GEOMETRY_FLAG_NONE),                           // 5: fully transparent -> KEEP
+        ];
+        let omm_geoms = [(4usize, guarded_vb, false, 32u32)];
+        let opaque_only: &[i32] = &[omm::special::FULLY_OPAQUE, omm::special::FULLY_OPAQUE];
+        let mixed_cutout: &[i32] = &[omm::special::FULLY_OPAQUE, omm::special::FULLY_UNKNOWN_TRANSPARENT];
+        let transparent_only: &[i32] = &[omm::special::FULLY_TRANSPARENT];
+        let per_geom: [&[i32]; 6] = [
+            opaque_only,
+            mixed_cutout,
+            &[],
+            opaque_only,
+            opaque_only,
+            transparent_only,
+        ];
+        let (p2, _, _) = omm::tier0_stage0_counts();
+        let (s_sub, prom_sub) = sync_job_hit_records_and_tier0(
+            0xCAFE_2000,
+            0x0,
+            &mut sub_geoms,
+            &omm_geoms,
+            Some(&per_geom),
+            false,
+            tier0_enabled,
+        );
+        assert_eq!(s_sub, 6);
+        assert_eq!(prom_sub, 1);
+        assert_ne!(
+            sub_geoms[0].Flags.0 & D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE.0,
+            0,
+            "100%-opaque sub-geometry must receive FLAG_OPAQUE writeback"
+        );
+        for (idx, desc) in sub_geoms.iter().enumerate().skip(1) {
+            assert_eq!(
+                desc.Flags.0 & D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE.0,
+                0,
+                "non-opaque/mixed/unknown/guarded sub-geometry {idx} must stay strictly non-opaque"
+            );
+        }
+        let (p3, _, _) = omm::tier0_stage0_counts();
+        assert!(p3 >= p2 + 1, "tier0_geom_promoted counter must increment");
+        assert!(omm::summary().contains(&format!("tier0_geom_promoted={p3}")));
+
+        // Dynamic BLAS (`ALLOW_UPDATE` 0x1) must NOT promote even with 100%-opaque indices.
+        let mut dyn_opaque = [tri(D3D12_RAYTRACING_GEOMETRY_FLAG_NONE)];
+        let (_, prom_dyn_op) = sync_job_hit_records_and_tier0(
+            0xCAFE_3000,
+            0x1,
+            &mut dyn_opaque,
+            &[],
+            Some(&[opaque_only]),
+            false,
+            tier0_enabled,
+        );
+        assert_eq!(prom_dyn_op, 0);
+        assert_eq!(dyn_opaque[0].Flags.0 & D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE.0, 0);
     }
 
     #[test]

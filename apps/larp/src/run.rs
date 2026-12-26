@@ -189,7 +189,7 @@ pub fn run(
             image.is_large_page(),
         );
         tracing::info!("{}", texthot.stage0_status());
-        if texthot.backing_ptr().is_none() && texthot.virtual_locked {
+        if texthot.virtual_locked || texthot.backing_ptr().is_some() {
             texthot.leak();
         }
     }
