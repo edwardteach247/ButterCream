@@ -1667,7 +1667,9 @@ pub(crate) fn report_corner_indirect_stats() {
         corner_quad_p3 = CORNER_QUAD_PIX_MASK[3].load(std::sync::atomic::Ordering::Relaxed),
         corner_quad_p4 = CORNER_QUAD_PIX_MASK[4].load(std::sync::atomic::Ordering::Relaxed),
         corner_quad_partial = CORNER_QUAD_PIX_PARTIAL.load(std::sync::atomic::Ordering::Relaxed),
-        "corner mesh indirect opt counters (LARP_CORNER_INDIRECT_OPT / LARP_CORNER_MDEI / LARP_CORNER_PREPASS)"
+        mdei_prepass_hoisted = MDEI_PREPASS_HOISTED.load(std::sync::atomic::Ordering::Relaxed),
+        mdei_solo_snapshots_avoided = MDEI_SOLO_SNAPSHOTS_AVOIDED.load(std::sync::atomic::Ordering::Relaxed),
+        "corner mesh indirect opt counters (LARP_CORNER_INDIRECT_OPT / LARP_CORNER_MDEI / LARP_CORNER_PREPASS / LARP_MDEI_PASS_HOIST)"
     );
 }
 
@@ -2812,14 +2814,17 @@ fn amd_mesh_mdei_gated_log_once() {
     );
 }
 
-/// `V3-4.2`: In-line mid-list `gather_cs` mode (`LARP_MDEI_INLINE`):
+/// `V3-4.2` / `NS3-3.2`: In-line mid-list `gather_cs` mode (`LARP_MDEI_INLINE`):
 /// - `0` / `off` (DEFAULT): Pure prelude-hoisted MDEI + range-exact `written_ranges`
 ///   + `IBV`/`VBV`/`CBV`/`UAV`/`SRV`/`CONSTANT` signatures. Profile-first 4-Bucket
 ///   triage on RTX 3080 Ti `1440p` proved mid-list `gather_cs` + 2 buffer barriers
 ///   causes `-3.6 FPS` (`all`: 73 Gfx<->Compute WFI drains/f) and `-1.0 FPS` (`compute`:
 ///   drains concurrent compute wave overlap), whereas pure prelude-hoisted holds
 ///   `36.9 FPS` with `Pan 0.1% +3.1 FPS` and `-161 MiB` VRAM.
-/// - `compute`: Opt-in Compute-only (`DISPATCH`) in-line gather.
+///   Cross-GPU confirmation (`gtx1080-lead`, Pascal): `LARP_MDEI_INLINE=compute` is
+///   Bucket 4 (`96.0%` / `6.40M` wasted `n == 1` `icmp` solo runs, `1.4%` `inline_draws`,
+///   `CT sum_mean +1.55 ms` worse, `table_roll_breaks 0->20`) — DO NOT promote!
+/// - `compute`: Opt-in Compute-only (`DISPATCH`) in-line gather (Bucket 4).
 /// - `all` / `1` / `on`: Opt-in Graphics + Compute in-line gather.
 #[inline(always)]
 pub(crate) fn mdei_inline_mode() -> u8 {
@@ -5084,11 +5089,192 @@ const PASS_GATHER_MAX_UPLOAD_WORDS: usize =
 /// checking past disjoint mid-pass UAV writes (`LARP_MDEI_SCOPED_HAZARD=1`).
 static MDEI_RESOURCE_SCOPED_SAVED: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
+/// Stage 0 counter: total indirect draw jobs hoisted into `PrePass` `PassGatherBatch`
+/// dispatches (`NS3-3.2`, `LARP_MDEI_PASS_HOIST=prepass`).
+static MDEI_PREPASS_HOISTED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+/// Stage 0 counter: wasted `n == 1` solo direct-MDEI `[dir]` snapshots avoided
+/// (`gtx1080-lead`: `+63.3..+189.7/f` wasted solo `[dir]` snapshots for `0.0..0.5/f`
+/// `vbv_ibv_batches`!).
+static MDEI_SOLO_SNAPSHOTS_AVOIDED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
 
 /// Returns cumulative indirect runs rescued past disjoint mid-pass draws.
 #[inline]
 pub(crate) fn mdei_resource_scoped_saved() -> u64 {
     MDEI_RESOURCE_SCOPED_SAVED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Records `jobs` indirect draw jobs hoisted by `hoist_pass_gathers`.
+#[inline]
+pub(crate) fn note_mdei_prepass_hoisted(jobs: u64) {
+    if jobs != 0 {
+        MDEI_PREPASS_HOISTED.fetch_add(jobs, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Records one avoided `n == 1` solo direct-MDEI `[dir]` snapshot.
+#[inline]
+pub(crate) fn note_mdei_solo_snapshot_avoided() {
+    MDEI_SOLO_SNAPSHOTS_AVOIDED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Stage 0 snapshot: `(mdei_prepass_hoisted, mdei_solo_snapshots_avoided)`.
+#[inline]
+#[allow(dead_code)]
+pub(crate) fn mdei_stage0_stats() -> (u64, u64) {
+    (
+        MDEI_PREPASS_HOISTED.load(std::sync::atomic::Ordering::Relaxed),
+        MDEI_SOLO_SNAPSHOTS_AVOIDED.load(std::sync::atomic::Ordering::Relaxed),
+    )
+}
+
+/// Burn-in kill-switch (`LARP_MDEI_DIRECT_NO_SOLO`, default ON; `=0` restores
+/// eager snapshot-on-Draw-#0 `[dir]` behavior for A/B).
+#[inline(always)]
+#[allow(dead_code)]
+pub(crate) fn mdei_direct_no_solo_enabled() -> bool {
+    use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+    static STATE: AtomicU8 = AtomicU8::new(0);
+    let s = STATE.load(Relaxed);
+    if s != 0 {
+        return s == 2;
+    }
+    #[cold]
+    #[inline(never)]
+    fn init() -> bool {
+        let on = !std::env::var("LARP_MDEI_DIRECT_NO_SOLO").is_ok_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+        });
+        STATE.store(if on { 2 } else { 1 }, Relaxed);
+        on
+    }
+    init()
+}
+
+/// Lightweight 2-draw hysteresis gate preventing wasted `n == 1` solo direct-MDEI
+/// `[dir]` snapshots: Draw #0 records only its compact key + args (`0` heap/snapshot
+/// work). If Draw #1 breaks `(pso_raw, root_raw, kind)`, Draw #0 emits verbatim and
+/// increments `mdei_solo_snapshots_avoided`. Only consecutive `n >= 2` runs promote
+/// into full MDEI coalescing (`NS3-3.2`).
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub(crate) enum DirectMdeiRunGate {
+    #[default]
+    Idle,
+    Armed {
+        pso_raw: usize,
+        root_raw: usize,
+        kind: u32,
+        args: [u32; 5],
+    },
+    Coalescing {
+        pso_raw: usize,
+        root_raw: usize,
+        kind: u32,
+    },
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DirectGateAction {
+    /// Draw #0 stashed cleanly with zero `[dir]` snapshot taken.
+    DeferSolo,
+    /// Previous solo Draw #0 broke run; emit verbatim (`mdei_solo_snapshots_avoided += 1`).
+    FlushSoloThenDefer([u32; 5], u32),
+    /// Second consecutive matching draw arrived; promote pair into MDEI (`n >= 2`).
+    PromotePair {
+        first_args: [u32; 5],
+        second_args: [u32; 5],
+        kind: u32,
+    },
+    /// Already inside an active `>= 2` coalescing run.
+    Append,
+}
+
+#[allow(dead_code)]
+impl DirectMdeiRunGate {
+    #[inline]
+    pub(crate) fn observe(
+        &mut self,
+        pso_raw: usize,
+        root_raw: usize,
+        kind: u32,
+        args: [u32; 5],
+        min_run: usize,
+    ) -> DirectGateAction {
+        let min_r = min_run.max(2);
+        match *self {
+            Self::Idle => {
+                *self = Self::Armed { pso_raw, root_raw, kind, args };
+                DirectGateAction::DeferSolo
+            }
+            Self::Armed {
+                pso_raw: p0,
+                root_raw: r0,
+                kind: k0,
+                args: a0,
+            } => {
+                if p0 == pso_raw && r0 == root_raw && k0 == kind && min_r <= 2 {
+                    *self = Self::Coalescing { pso_raw, root_raw, kind };
+                    DirectGateAction::PromotePair {
+                        first_args: a0,
+                        second_args: args,
+                        kind,
+                    }
+                } else {
+                    note_mdei_solo_snapshot_avoided();
+                    *self = Self::Armed { pso_raw, root_raw, kind, args };
+                    DirectGateAction::FlushSoloThenDefer(a0, k0)
+                }
+            }
+            Self::Coalescing {
+                pso_raw: p0,
+                root_raw: r0,
+                kind: k0,
+            } => {
+                if p0 == pso_raw && r0 == root_raw && k0 == kind {
+                    DirectGateAction::Append
+                } else {
+                    *self = Self::Armed { pso_raw, root_raw, kind, args };
+                    DirectGateAction::DeferSolo
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn flush_pending(&mut self) -> Option<([u32; 5], u32)> {
+        match std::mem::take(self) {
+            Self::Armed { args, kind, .. } => {
+                note_mdei_solo_snapshot_avoided();
+                Some((args, kind))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Pure helper determining whether an indirect draw may hoist into `PassGatherBatch`
+/// ahead of Draw #0 of the current RenderGraph pass without risking a mid-pass
+/// `gather_cs` WFI switch (`NS3-3.2`).
+#[inline]
+pub(crate) const fn pass_gather_prepass_hoist_allowed(
+    pass_hoist_on: bool,
+    scoped_hazard_on: bool,
+    pass_boundary_epoch: u64,
+    cur_ind_epoch: u64,
+    pass_has_drawn: bool,
+    prepass_pending: bool,
+) -> bool {
+    if !pass_hoist_on {
+        return false;
+    }
+    let epoch_ok = pass_boundary_epoch == u64::MAX || cur_ind_epoch == pass_boundary_epoch;
+    if !epoch_ok {
+        return false;
+    }
+    !pass_has_drawn || (scoped_hazard_on && prepass_pending)
 }
 
 fn parse_mdei_scoped_hazard(raw: Option<&str>) -> bool {
@@ -5137,17 +5323,30 @@ pub(crate) struct ScopedBufferWrite {
 }
 
 /// Kill switch for render-pass-boundary hoisted MDEI gathers (`LARP_MDEI_PASS_HOIST`:
-/// `legacy` (default) / `prepass` (multi-PSO coalesced strictly before Draw #0) /
-/// `multirun` (deprecated A/B bisection; emits mid-pass gathers) / `0` (off)).
-/// `LARP_MDEI_INLINE` remains strictly default OFF so zero mid-pass Gfx<->Compute
-/// context switches ever occur in `legacy` or `prepass` modes.
-#[allow(dead_code)]
+/// `prepass` (default: multi-PSO coalesced strictly before Draw #0) / `legacy` /
+/// `multirun` (deprecated A/B bisection) / `0` (off)).
+/// `LARP_MDEI_INLINE` remains strictly default OFF (Bucket 4 on RTX 3080 Ti & Pascal).
 #[inline(always)]
 pub(crate) fn mdei_pass_hoist_enabled() -> bool {
+    use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
     if !mdei_enabled() {
         return false;
     }
-    true
+    static STATE: AtomicU8 = AtomicU8::new(0);
+    let s = STATE.load(Relaxed);
+    if s != 0 {
+        return s == 2;
+    }
+    #[cold]
+    #[inline(never)]
+    fn init() -> bool {
+        let on = !std::env::var("LARP_MDEI_PASS_HOIST").is_ok_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+        });
+        STATE.store(if on { 2 } else { 1 }, Relaxed);
+        on
+    }
+    init()
 }
 
 /// Reason [`PassGatherBatch::push_run`] rejected a deferred gather request.
@@ -6065,6 +6264,9 @@ pub(crate) fn hoist_pass_gathers(
         return false;
     };
     let ok = record_pass_gather_plan(list, list7, &plan, pod_host);
+    if ok {
+        note_mdei_prepass_hoisted(u64::from(plan.total_jobs));
+    }
     batch.clear();
     ok
 }
@@ -7311,6 +7513,44 @@ mod tests {
             batch.hoist_prepass_over_dag(desc, Some(0x4000), &overlap_count, true),
             Err(PassGatherReject::MidPassWrite)
         );
+    }
+
+    #[test]
+    fn direct_mdei_run_gate_skips_n1_solo_snapshots_and_coalesces_pairs() {
+        let mut gate = DirectMdeiRunGate::default();
+        let (hoist0, solo0) = mdei_stage0_stats();
+        let a0 = [3, 1, 0, 0, 0];
+        let a1 = [6, 1, 3, 0, 0];
+        // Solo Draw #0 followed by different PSO breaks without snapshotting!
+        assert_eq!(gate.observe(0x100, 0x200, 0, a0, 2), DirectGateAction::DeferSolo);
+        assert_eq!(
+            gate.observe(0x111, 0x200, 0, a1, 2),
+            DirectGateAction::FlushSoloThenDefer(a0, 0)
+        );
+        // Matching pair promotes into MDEI (`n >= 2`).
+        assert_eq!(
+            gate.observe(0x111, 0x200, 0, a0, 2),
+            DirectGateAction::PromotePair {
+                first_args: a1,
+                second_args: a0,
+                kind: 0,
+            }
+        );
+        assert_eq!(gate.observe(0x111, 0x200, 0, a1, 2), DirectGateAction::Append);
+        assert_eq!(gate.flush_pending(), None);
+        // Pending solo draw flushes cleanly at end of pass.
+        assert_eq!(gate.observe(0x222, 0x300, 1, a0, 2), DirectGateAction::DeferSolo);
+        assert_eq!(gate.flush_pending(), Some((a0, 1)));
+
+        note_mdei_prepass_hoisted(4);
+        let (hoist1, solo1) = mdei_stage0_stats();
+        assert!(hoist1 >= hoist0 + 4);
+        assert!(solo1 >= solo0 + 2);
+        assert_eq!(mdei_inline_mode(), 0, "LARP_MDEI_INLINE must stay default OFF (Bucket 4)");
+        assert!(pass_gather_prepass_hoist_allowed(true, true, 5, 5, true, true));
+        assert!(!pass_gather_prepass_hoist_allowed(true, true, 5, 6, true, true));
+        assert!(!pass_gather_prepass_hoist_allowed(true, false, 5, 5, true, true));
+        assert!(!pass_gather_prepass_hoist_allowed(false, true, 5, 5, false, false));
     }
 
     #[test]

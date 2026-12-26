@@ -1,4 +1,5 @@
-//! Global Enhanced Barrier & `SYNC_SPLIT` solver with strict RAR elision.
+//! Global Enhanced Barrier & `SYNC_SPLIT` solver with strict RAR elision
+//! backed by flat `Vec` + [`FlatIdMap`] arenas (`0` `BTreeMap` allocations).
 //!
 //! Guarantees:
 //! - Preserves ALL RAW, WAR, and WAW hazards.
@@ -8,11 +9,10 @@
 //! - Hoists valid `SYNC_SPLIT` Begin/End pairs across independent intermediate
 //!   passes whenever zero intervening passes touch an overlapping resource range.
 
-use std::collections::BTreeMap;
-
+use crate::arena::{FlatIdMap, ResourceArena};
 use crate::types::{
-    BarrierOp, BufferBarrierOp, ByteRange, PassNode, ResourceDesc, ResourceId, ResourceKind,
-    ResourceLayout, ResourceRange, ScheduledPass, SubresourceRange, TextureBarrierOp, access, sync,
+    BarrierOp, BufferBarrierOp, ByteRange, PassNode, ResourceId, ResourceKind, ResourceLayout,
+    ResourceRange, ScheduledPass, SubresourceRange, TextureBarrierOp, access, sync,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,17 +49,19 @@ pub struct BarrierSolveStats {
 /// Solves minimal Enhanced Barriers across `scheduled` (in final execution order)
 /// and hoists eligible `SYNC_SPLIT` pairs across non-conflicting intermediate passes.
 pub fn solve_barriers(
-    resources: &BTreeMap<ResourceId, ResourceDesc>,
+    resources: &ResourceArena,
     passes: &[PassNode],
     scheduled: &mut [ScheduledPass],
     enable_sync_split: bool,
 ) -> BarrierSolveStats {
-    let pass_by_id: BTreeMap<PassIdKey, &PassNode> =
-        passes.iter().map(|p| (PassIdKey(p.id.0), p)).collect();
-    let mut state: BTreeMap<ResourceId, ResourceState> = BTreeMap::new();
-    for (&id, desc) in resources {
+    let mut pass_by_id: FlatIdMap<usize> = FlatIdMap::with_capacity(passes.len());
+    for (idx, p) in passes.iter().enumerate() {
+        pass_by_id.insert(p.id.0, idx);
+    }
+    let mut state: FlatIdMap<ResourceState> = FlatIdMap::with_capacity(resources.len());
+    for (id, desc) in resources.iter() {
         state.insert(
-            id,
+            id.0,
             ResourceState {
                 initialized: desc.initially_initialized,
                 layout: desc.initial_layout,
@@ -78,12 +80,15 @@ pub fn solve_barriers(
 
     for slot in 0..scheduled.len() {
         let pass_id = scheduled[slot].pass_id;
-        let pass = pass_by_id[&PassIdKey(pass_id.0)];
+        let Some(&pass_idx) = pass_by_id.get(pass_id.0) else {
+            continue;
+        };
+        let pass = &passes[pass_idx];
 
         // Process reads first, then writes (if a pass both reads and writes the same
         // resource, write barrier semantics must dominate the resulting state).
         for usage in &pass.reads {
-            let Some(st) = state.get_mut(&usage.resource) else {
+            let Some(st) = state.get_mut(usage.resource.0) else {
                 continue;
             };
             let Some(desc) = resources.get(&usage.resource) else {
@@ -195,7 +200,7 @@ pub fn solve_barriers(
         }
 
         for usage in &pass.writes {
-            let Some(st) = state.get_mut(&usage.resource) else {
+            let Some(st) = state.get_mut(usage.resource.0) else {
                 continue;
             };
             let Some(desc) = resources.get(&usage.resource) else {
@@ -336,7 +341,10 @@ pub fn solve_barriers(
             continue;
         }
         let intervening_conflict = (cand.producer_slot + 1..cand.consumer_slot).any(|mid| {
-            let p = pass_by_id[&PassIdKey(scheduled[mid].pass_id.0)];
+            let Some(&p_idx) = pass_by_id.get(scheduled[mid].pass_id.0) else {
+                return true;
+            };
+            let p = &passes[p_idx];
             p.has_global_barrier || p.touches_resource(cand.resource)
         });
         if intervening_conflict {
@@ -359,9 +367,6 @@ pub fn solve_barriers(
 
     stats
 }
-
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-struct PassIdKey(u32);
 
 #[inline]
 fn is_split_eligible(op: TextureBarrierOp) -> bool {

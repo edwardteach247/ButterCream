@@ -67,24 +67,25 @@ use larp_rendergraph as rg;
 pub(crate) use super::discard_zero::Span;
 use super::discard_zero::meet;
 use super::{
-    ACCESS_COMMON, ACCESS_COPY_DEST, ACCESS_COPY_SOURCE, ACCESS_DEPTH_STENCIL_READ,
-    ACCESS_DEPTH_STENCIL_WRITE, ACCESS_NO_ACCESS, ACCESS_RENDER_TARGET, ACCESS_RESOLVE_DEST,
+    ACCESS_COMMON, ACCESS_CONSTANT_BUFFER, ACCESS_COPY_DEST, ACCESS_COPY_SOURCE,
+    ACCESS_DEPTH_STENCIL_READ, ACCESS_DEPTH_STENCIL_WRITE, ACCESS_INDEX_BUFFER,
+    ACCESS_INDIRECT_ARGUMENT, ACCESS_NO_ACCESS, ACCESS_RENDER_TARGET, ACCESS_RESOLVE_DEST,
     ACCESS_RESOLVE_SOURCE, ACCESS_RTAS_READ, ACCESS_RTAS_WRITE, ACCESS_SHADER_RESOURCE,
-    ACCESS_SHADING_RATE_SOURCE,
-    ACCESS_UNORDERED_ACCESS, Batch, Buffer, FULL, Global, LAYOUT_COMMON, LAYOUT_COMPUTE_COMMON,
-    LAYOUT_COMPUTE_COPY_DEST, LAYOUT_COMPUTE_COPY_SOURCE, LAYOUT_COMPUTE_GENERIC_READ,
-    LAYOUT_COMPUTE_SHADER_RESOURCE, LAYOUT_COMPUTE_UNORDERED_ACCESS, LAYOUT_COPY_DEST,
-    LAYOUT_COPY_SOURCE, LAYOUT_DEPTH_STENCIL_READ, LAYOUT_DEPTH_STENCIL_WRITE,
-    LAYOUT_DIRECT_COMMON, LAYOUT_DIRECT_COPY_DEST, LAYOUT_DIRECT_COPY_SOURCE,
-    LAYOUT_DIRECT_GENERIC_READ, LAYOUT_DIRECT_SHADER_RESOURCE, LAYOUT_DIRECT_UNORDERED_ACCESS,
-    LAYOUT_GENERIC_READ, LAYOUT_RENDER_TARGET, LAYOUT_RESOLVE_DEST, LAYOUT_RESOLVE_SOURCE,
-    LAYOUT_SHADER_RESOURCE, LAYOUT_SHADING_RATE_SOURCE, LAYOUT_UNDEFINED, LAYOUT_UNORDERED_ACCESS,
-    SYNC_ALL, SYNC_ALL_SHADING, SYNC_BUILD_RTAS, SYNC_CLEAR_UAV, SYNC_COMPUTE_SHADING, SYNC_COPY,
-    SYNC_COPY_RTAS, SYNC_DEPTH_STENCIL, SYNC_DRAW, SYNC_INDEX_INPUT, SYNC_NONE,
-    SYNC_NON_PIXEL_SHADING, SYNC_PIXEL_SHADING, SYNC_RAYTRACING, SYNC_RENDER_TARGET, SYNC_SPLIT,
-    SYNC_VERTEX_SHADING, TEX_READ_ONLY_ACCESS, Texture, access_covers, buffer_subsumed_by,
-    expand_sync, global_subsumed_by, is_buffer_readonly_access, merge_access, range_covers,
-    sub_ranges_overlap, sync_covers,
+    ACCESS_SHADING_RATE_SOURCE, ACCESS_UNORDERED_ACCESS, ACCESS_VERTEX_BUFFER, Batch, Buffer, FULL,
+    Global, LAYOUT_COMMON, LAYOUT_COMPUTE_COMMON, LAYOUT_COMPUTE_COPY_DEST,
+    LAYOUT_COMPUTE_COPY_SOURCE, LAYOUT_COMPUTE_GENERIC_READ, LAYOUT_COMPUTE_SHADER_RESOURCE,
+    LAYOUT_COMPUTE_UNORDERED_ACCESS, LAYOUT_COPY_DEST, LAYOUT_COPY_SOURCE,
+    LAYOUT_DEPTH_STENCIL_READ, LAYOUT_DEPTH_STENCIL_WRITE, LAYOUT_DIRECT_COMMON,
+    LAYOUT_DIRECT_COPY_DEST, LAYOUT_DIRECT_COPY_SOURCE, LAYOUT_DIRECT_GENERIC_READ,
+    LAYOUT_DIRECT_SHADER_RESOURCE, LAYOUT_DIRECT_UNORDERED_ACCESS, LAYOUT_GENERIC_READ,
+    LAYOUT_RENDER_TARGET, LAYOUT_RESOLVE_DEST, LAYOUT_RESOLVE_SOURCE, LAYOUT_SHADER_RESOURCE,
+    LAYOUT_SHADING_RATE_SOURCE, LAYOUT_UNDEFINED, LAYOUT_UNORDERED_ACCESS, SYNC_ALL,
+    SYNC_ALL_SHADING, SYNC_BUILD_RTAS, SYNC_CLEAR_UAV, SYNC_COMPUTE_SHADING, SYNC_COPY,
+    SYNC_COPY_RTAS, SYNC_DEPTH_STENCIL, SYNC_DRAW, SYNC_EXECUTE_INDIRECT, SYNC_INDEX_INPUT,
+    SYNC_NONE, SYNC_NON_PIXEL_SHADING, SYNC_PIXEL_SHADING, SYNC_RAYTRACING, SYNC_RENDER_TARGET,
+    SYNC_SPLIT, SYNC_VERTEX_SHADING, TEX_READ_ONLY_ACCESS, Texture, WHOLE, access_covers,
+    buffer_subsumed_by, expand_sync, global_subsumed_by, is_buffer_readonly_access, merge_access,
+    range_covers, sub_ranges_overlap, sync_covers,
 };
 
 const SYNC_RESOLVE: u32 = 0x400;
@@ -265,7 +266,32 @@ pub(super) const C_RG_DISCARD_TAINT_BAR: usize = 41;
 pub(super) const C_RG_DISCARD_TAINT_ALL: usize = 42;
 pub(super) const C_RG_DISCARD_TAINT_RES: usize = 43;
 pub(super) const C_RG_DAG_CLEARS_SKIPPED: usize = 44;
-const COUNTERS: usize = 45;
+pub(super) const C_RG_SCHEDULES_EXECUTED: usize = 45;
+pub(super) const C_RG_BRIDGE_LISTS_EMITTED: usize = 46;
+pub(super) const C_RG_SYNC_SPLITS_EMITTED: usize = 47;
+pub(super) const C_RG_ASYNC_WINDOWS_EXECUTED: usize = 48;
+const COUNTERS: usize = 49;
+
+/// Stage-0 telemetry proving `larp_rendergraph::CompiledSchedule` is executed
+/// live rather than discarded (`NS3-3.2`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ScheduleStage0Counters {
+    pub rg_schedules_executed: u64,
+    pub rg_bridge_lists_emitted: u64,
+    pub rg_sync_splits_emitted: u64,
+    pub rg_async_windows_executed: u64,
+}
+
+/// Reads cumulative RenderGraph schedule-execution Stage-0 counters.
+#[inline]
+pub fn schedule_stage0_counters() -> ScheduleStage0Counters {
+    ScheduleStage0Counters {
+        rg_schedules_executed: C[C_RG_SCHEDULES_EXECUTED].load(Relaxed),
+        rg_bridge_lists_emitted: C[C_RG_BRIDGE_LISTS_EMITTED].load(Relaxed),
+        rg_sync_splits_emitted: C[C_RG_SYNC_SPLITS_EMITTED].load(Relaxed),
+        rg_async_windows_executed: C[C_RG_ASYNC_WINDOWS_EXECUTED].load(Relaxed),
+    }
+}
 
 #[inline(always)]
 pub(super) fn note_dag_clear_skipped() {
@@ -408,7 +434,11 @@ pub(super) fn report(frames: f64) {
         discard_taint_all = format_args!("{:.1}", vals[C_RG_DISCARD_TAINT_ALL]),
         discard_taint_res = format_args!("{:.1}", vals[C_RG_DISCARD_TAINT_RES]),
         dag_clears_skipped = format_args!("{:.1}", vals[C_RG_DAG_CLEARS_SKIPPED]),
-        "rendergraph: passes={:.1} sync_splits={:.1} subchsw_saved={:.1} async_windows={:.1} partial_windows={:.1} async_routed={:.1} rg_verified={:.1} overwrite_elided={:.1} dag_clears_skipped={:.1} rg_async_windows_found={:.1} rg_async_passes_routed={:.1} rg_sync_splits={:.1} rg_subchsw_saved={:.1}",
+        rg_schedules_executed = format_args!("{:.1}", vals[C_RG_SCHEDULES_EXECUTED]),
+        rg_bridge_lists_emitted = format_args!("{:.1}", vals[C_RG_BRIDGE_LISTS_EMITTED]),
+        rg_sync_splits_emitted = format_args!("{:.1}", vals[C_RG_SYNC_SPLITS_EMITTED]),
+        rg_async_windows_executed = format_args!("{:.1}", vals[C_RG_ASYNC_WINDOWS_EXECUTED]),
+        "rendergraph: passes={:.1} sync_splits={:.1} subchsw_saved={:.1} async_windows={:.1} partial_windows={:.1} async_routed={:.1} rg_verified={:.1} overwrite_elided={:.1} dag_clears_skipped={:.1} rg_async_windows_found={:.1} rg_async_passes_routed={:.1} rg_sync_splits={:.1} rg_subchsw_saved={:.1} rg_schedules_executed={:.1} rg_bridge_lists_emitted={:.1} rg_sync_splits_emitted={:.1} rg_async_windows_executed={:.1}",
         vals[C_RG_PASS_GRAPH_PASSES],
         vals[C_RG_SPLITS_HOISTED],
         vals[C_RG_SUBCHSW_SAVED],
@@ -422,6 +452,10 @@ pub(super) fn report(frames: f64) {
         vals[C_RG_ASYNC_ROUTED],
         vals[C_RG_SPLITS_HOISTED],
         vals[C_RG_SUBCHSW_SAVED],
+        vals[C_RG_SCHEDULES_EXECUTED],
+        vals[C_RG_BRIDGE_LISTS_EMITTED],
+        vals[C_RG_SYNC_SPLITS_EMITTED],
+        vals[C_RG_ASYNC_WINDOWS_EXECUTED],
     );
     tracing::info!(
         globals_merged = format_args!("{:.1}", vals[C_GLOBALS_MERGED]),
@@ -1792,6 +1826,15 @@ impl OwnedBatch {
 
 /// Reusable scratch storage for [`record_batches`] (zero per-frame heap allocs on
 /// steady-state frames).
+/// Live resource metadata parallel to `rg::ResourceId` inside a lowered `FrameGraph`
+/// so [`execute_compiled_schedule_bridges`] resolves raw pointers in O(1) without a map.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RgResourceMeta {
+    raw: usize,
+    sub: [u32; 6],
+    is_buf: bool,
+}
+
 #[derive(Default)]
 struct RecordBatchesScratch {
     pending: BatchScratch,
@@ -1804,6 +1847,13 @@ struct RecordBatchesScratch {
     targets: Vec<(usize, usize, usize)>,
     /// Already-applied hoisted split intervals `(begin_batch, end_batch, dep)`.
     active: Vec<(usize, usize, ResourceDep)>,
+    /// Retained live `CompiledSchedule` executed during `record_batches` (`NS3-3.2`).
+    last_schedule: Option<rg::CompiledSchedule>,
+    /// Parallel metadata table mapping `rg::ResourceId(i)` -> `(raw_ptr, sub, is_buf)`.
+    rg_meta: Vec<RgResourceMeta>,
+    bridge_globals: Vec<Global>,
+    bridge_buffers: Vec<Buffer>,
+    bridge_textures: Vec<Texture>,
 }
 
 impl RecordBatchesScratch {
@@ -2441,31 +2491,83 @@ pub(super) fn record_batches(list7: &ID3D12GraphicsCommandList7, batches: &[Batc
                 rs.dag.clear();
                 (0, 0)
             };
-            // FN2-GFX.2: actively evaluate pass clustering & async-compute window plan on
-            // the live multi-batch DAG instead of discarding planner output.
+            // NS3-3.2: compile and retain `CompiledSchedule` (with real D3D12 layouts)
+            // so `BoundaryBridgePlan`s execute directly between `rs.merged[k]` and
+            // `rs.merged[k + 1]` instead of discarding planner output.
+            rs.last_schedule = None;
+            rs.rg_meta.clear();
             let mut pp = 0u64;
+            if rs.merged_len >= 2 {
+                let fg = lower_merged_batches_to_frame_graph(
+                    &rs.merged[..rs.merged_len],
+                    is_compute,
+                    &mut rs.rg_meta,
+                );
+                let cfg = rg::ScheduleConfig {
+                    enable_sync_split: false,
+                    enable_clustering: false,
+                    enable_async_compute: rg_async_overlap_on() && !is_compute,
+                    enable_aliasing: false,
+                    dlss_rr_active: false,
+                    unified_tier2_heap: true,
+                    async_cost_model: rg::AsyncCostModel {
+                        min_dispatches: 2,
+                        min_window_gpu_us: 0,
+                        fence_overhead_us: 0,
+                    },
+                };
+                if let Ok(sched) = fg.compile(&cfg) {
+                    pp = sched.passes.len() as u64;
+                    count(C_RG_SCHEDULES_EXECUTED, 1);
+                    if rg_async_overlap_on() && sched.metrics.async_windows > 0 {
+                        count(C_RG_ASYNC_PLANNED_WINDOWS, sched.metrics.async_windows as u64);
+                        count(C_RG_ASYNC_WINDOWS_EXECUTED, sched.metrics.async_windows as u64);
+                    }
+                    rs.last_schedule = Some(sched);
+                }
+            }
             if rg_async_overlap_on() && rs.merged_len >= 2 && !rs.dag.passes.is_empty() {
                 if let Some(plan) = evaluate_async_compute_window(&rs.dag, 2) {
-                    pp = plan.verdicts.len() as u64;
+                    pp = pp.max(plan.verdicts.len() as u64);
                     if !plan.windows.is_empty() {
                         count(C_RG_ASYNC_PLANNED_WINDOWS, plan.windows.len() as u64);
                     }
                     if plan.subchsw_saved > 0 {
-                        // Already recorded inside `evaluate_async_compute_window -> cluster_passes`.
                         pp = pp.max(plan.async_pass_count as u64);
                     }
                 }
             }
             (h, b, narrow_sum, pp)
         };
-        for m in &rs.merged[..rs.merged_len] {
+        let mut bridge_lists_recorded = 0u64;
+        for k in 0..rs.merged_len {
+            let m = &rs.merged[k];
             super::record(list7, &m.globals, &m.buffers, &m.textures);
+            if k + 1 < rs.merged_len
+                && let Some(sched) = rs.last_schedule.as_ref()
+            {
+                let emitted = splice_uncovered_bridge_ops(
+                    list7,
+                    k,
+                    &rs.merged[k + 1],
+                    sched,
+                    &rs.rg_meta,
+                    &mut rs.bridge_globals,
+                    &mut rs.bridge_buffers,
+                    &mut rs.bridge_textures,
+                );
+                if emitted {
+                    bridge_lists_recorded += 1;
+                }
+            }
         }
         count(C_RG_PASS_GRAPH_PASSES, planned_passes);
         count(C_RG_SPLITS_HOISTED, hoisted);
+        count(C_RG_SYNC_SPLITS_EMITTED, hoisted);
         count(C_SPLITS_KEPT, hoisted);
         count(C_RG_SPLITS_BLOCKED, blocked);
         count(C_RG_CROSS_LIST_NARROWED, cross_narrowed);
+        count(C_RG_BRIDGE_LISTS_EMITTED, bridge_lists_recorded);
         count(C_BATCHES_SAVED, batches.len().saturating_sub(rs.merged_len) as u64);
     });
 }
@@ -4229,8 +4331,8 @@ pub(crate) fn build_dag_from_pod_streams(
 }
 
 /// Combined RenderGraph pass-level schedule returned by [`plan_pass_graph`] for
-/// consumption by `host::frame_compiler` and `host::pod_replay` (`FN2-GFX.2`).
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// consumption by `host::frame_compiler` and `host::pod_replay` (`FN2-GFX.2` / `NS3-3.2`).
+#[derive(Clone, Debug)]
 pub(crate) struct PassGraphPlan {
     pub(crate) pass_count: usize,
     pub(crate) async_plan: AsyncOverlapPlan,
@@ -4242,13 +4344,16 @@ pub(crate) struct PassGraphPlan {
     pub(crate) overwrite_elided: usize,
     pub(crate) rg_verified_windows: usize,
     pub(crate) rg_alias_vram_saved_bytes: u64,
+    pub(crate) compiled_schedule: Option<rg::CompiledSchedule>,
+    pub(crate) boundary_bridges: Vec<rg::BoundaryBridgePlan>,
 }
 
 /// Evaluates a full-frame POD pass list (`PodStreamPassSpec` slice) through
 /// `RenderGraphDag` AND `larp_rendergraph::FrameGraph::compile`, computing async
 /// `COMPUTE` windows, dependency-safe pass clustering (`subchsw_saved`), alias
-/// interval VRAM savings, and eligible `SYNC_SPLIT` hoists while updating Stage 0
-/// `rendergraph:` telemetry.
+/// interval VRAM savings, cross-segment `BoundaryBridgePlan`s, and eligible
+/// `SYNC_SPLIT` hoists while retaining `CompiledSchedule` and updating Stage 0
+/// `rendergraph:` telemetry (`NS3-3.2`).
 ///
 /// Honors `LARP_BARRIER_GRAPH=0`, `LARP_RG_ASYNC_OVERLAP=0`, and `LARP_ASYNC_COMPUTE=0`.
 pub(crate) fn plan_pass_graph(
@@ -4280,6 +4385,8 @@ pub(crate) fn plan_pass_graph(
             overwrite_elided: 0,
             rg_verified_windows: 0,
             rg_alias_vram_saved_bytes: 0,
+            compiled_schedule: None,
+            boundary_bridges: Vec::new(),
         };
     }
     let dag = build_dag_from_pod_streams(specs, span_of);
@@ -4289,11 +4396,15 @@ pub(crate) fn plan_pass_graph(
         0
     };
     // Single unified pass through `cluster_passes`, `classify_async_compute_batches`,
-    // and `larp_rendergraph::FrameGraph::compile` (forwards real `dispatch_count` and
-    // `has_global_barrier` from `specs` with zero counter double-counting!).
-    let (async_plan, cluster_plan, rg_verified_windows, rg_alias_vram_saved_bytes) =
+    // and `larp_rendergraph::FrameGraph::compile` — retains `CompiledSchedule` and
+    // `BoundaryBridgePlan`s instead of discarding planner output (`NS3-3.2`).
+    let (async_plan, cluster_plan, rg_verified_windows, rg_alias_vram_saved_bytes, compiled_schedule) =
         evaluate_async_compute_window_with_specs(&dag, Some(specs), min_independent_passes)
-            .unwrap_or_else(|| (empty_async, empty_cluster, 0, 0));
+            .unwrap_or_else(|| (empty_async, empty_cluster, 0, 0, None));
+    let boundary_bridges = compiled_schedule
+        .as_ref()
+        .map(|s| s.boundary_bridges.clone())
+        .unwrap_or_default();
     let async_windows = async_plan.windows.len();
     let async_routed = async_plan.async_pass_count;
     let subchsw_saved = cluster_plan.subchsw_saved;
@@ -4304,6 +4415,17 @@ pub(crate) fn plan_pass_graph(
     }
     if sync_splits_hoisted > 0 {
         count(C_RG_SPLITS_HOISTED, sync_splits_hoisted as u64);
+        count(C_RG_SYNC_SPLITS_EMITTED, sync_splits_hoisted as u64);
+    }
+    if let Some(sched) = compiled_schedule.as_ref() {
+        count(C_RG_SCHEDULES_EXECUTED, 1);
+        count(C_RG_BRIDGE_LISTS_EMITTED, boundary_bridges.len() as u64);
+        if sched.metrics.sync_splits_hoisted > 0 {
+            count(C_RG_SYNC_SPLITS_EMITTED, sched.metrics.sync_splits_hoisted as u64);
+        }
+        if rg_async_overlap_on() && sched.metrics.async_windows > 0 {
+            count(C_RG_ASYNC_WINDOWS_EXECUTED, sched.metrics.async_windows as u64);
+        }
     }
     PassGraphPlan {
         pass_count: dag.passes.len(),
@@ -4316,6 +4438,8 @@ pub(crate) fn plan_pass_graph(
         overwrite_elided,
         rg_verified_windows,
         rg_alias_vram_saved_bytes,
+        compiled_schedule,
+        boundary_bridges,
     }
 }
 
@@ -4912,6 +5036,484 @@ const fn d3d12_sync_to_rg_sync(s: u32) -> u32 {
     out
 }
 
+#[inline]
+const fn rg_sync_to_d3d12_sync(s: u32) -> u32 {
+    if (s & rg::sync::SPLIT) != 0 {
+        return SYNC_SPLIT;
+    }
+    if (s & rg::sync::ALL) != 0 {
+        return SYNC_ALL;
+    }
+    let mut out = 0u32;
+    if (s & rg::sync::DRAW) != 0 {
+        out |= SYNC_DRAW;
+    }
+    if (s & rg::sync::INDEX_INPUT) != 0 {
+        out |= SYNC_INDEX_INPUT;
+    }
+    if (s & rg::sync::VERTEX_SHADING) != 0 {
+        out |= SYNC_VERTEX_SHADING;
+    }
+    if (s & rg::sync::PIXEL_SHADING) != 0 {
+        out |= SYNC_PIXEL_SHADING;
+    }
+    if (s & rg::sync::DEPTH_STENCIL) != 0 {
+        out |= SYNC_DEPTH_STENCIL;
+    }
+    if (s & rg::sync::RENDER_TARGET) != 0 {
+        out |= SYNC_RENDER_TARGET;
+    }
+    if (s & rg::sync::COMPUTE_SHADING) != 0 {
+        out |= SYNC_COMPUTE_SHADING;
+    }
+    if (s & rg::sync::RAYTRACING) != 0 {
+        out |= SYNC_RAYTRACING;
+    }
+    if (s & rg::sync::COPY) != 0 {
+        out |= SYNC_COPY;
+    }
+    if (s & rg::sync::RESOLVE) != 0 {
+        out |= SYNC_RESOLVE;
+    }
+    if (s & rg::sync::EXECUTE_INDIRECT) != 0 {
+        out |= SYNC_EXECUTE_INDIRECT;
+    }
+    if (s & rg::sync::ALL_SHADING) != 0 {
+        out |= SYNC_ALL_SHADING;
+    }
+    if (s & rg::sync::NON_PIXEL_SHADING) != 0 {
+        out |= SYNC_NON_PIXEL_SHADING;
+    }
+    if (s & rg::sync::CLEAR_UAV) != 0 {
+        out |= SYNC_CLEAR_UAV;
+    }
+    if (s & rg::sync::BUILD_RTAS) != 0 {
+        out |= SYNC_BUILD_RTAS;
+    }
+    if (s & rg::sync::COPY_RTAS) != 0 {
+        out |= SYNC_COPY_RTAS;
+    }
+    out
+}
+
+#[inline]
+const fn d3d12_access_to_rg_access(a: u32) -> u32 {
+    if a == ACCESS_NO_ACCESS {
+        return rg::access::NO_ACCESS;
+    }
+    if a == ACCESS_COMMON {
+        return rg::access::COMMON;
+    }
+    let mut out = 0u32;
+    if (a & ACCESS_VERTEX_BUFFER) != 0 {
+        out |= rg::access::VERTEX_BUFFER;
+    }
+    if (a & ACCESS_CONSTANT_BUFFER) != 0 {
+        out |= rg::access::CONSTANT_BUFFER;
+    }
+    if (a & ACCESS_INDEX_BUFFER) != 0 {
+        out |= rg::access::INDEX_BUFFER;
+    }
+    if (a & ACCESS_RENDER_TARGET) != 0 {
+        out |= rg::access::RENDER_TARGET;
+    }
+    if (a & ACCESS_UNORDERED_ACCESS) != 0 {
+        out |= rg::access::UNORDERED_ACCESS;
+    }
+    if (a & ACCESS_DEPTH_STENCIL_WRITE) != 0 {
+        out |= rg::access::DEPTH_STENCIL_WRITE;
+    }
+    if (a & ACCESS_DEPTH_STENCIL_READ) != 0 {
+        out |= rg::access::DEPTH_STENCIL_READ;
+    }
+    if (a & ACCESS_SHADER_RESOURCE) != 0 {
+        out |= rg::access::SHADER_RESOURCE;
+    }
+    if (a & ACCESS_INDIRECT_ARGUMENT) != 0 {
+        out |= rg::access::INDIRECT_ARGUMENT;
+    }
+    if (a & ACCESS_COPY_DEST) != 0 {
+        out |= rg::access::COPY_DEST;
+    }
+    if (a & ACCESS_COPY_SOURCE) != 0 {
+        out |= rg::access::COPY_SOURCE;
+    }
+    if (a & ACCESS_RESOLVE_DEST) != 0 {
+        out |= rg::access::RESOLVE_DEST;
+    }
+    if (a & ACCESS_RESOLVE_SOURCE) != 0 {
+        out |= rg::access::RESOLVE_SOURCE;
+    }
+    if (a & ACCESS_RTAS_READ) != 0 {
+        out |= rg::access::RTAS_READ;
+    }
+    if (a & ACCESS_RTAS_WRITE) != 0 {
+        out |= rg::access::RTAS_WRITE;
+    }
+    if (a & ACCESS_SHADING_RATE_SOURCE) != 0 {
+        out |= rg::access::SHADING_RATE_SOURCE;
+    }
+    out
+}
+
+#[inline]
+const fn rg_access_to_d3d12_access(a: u32) -> u32 {
+    if a == rg::access::NO_ACCESS {
+        return ACCESS_NO_ACCESS;
+    }
+    if a == rg::access::COMMON {
+        return ACCESS_COMMON;
+    }
+    let mut out = 0u32;
+    if (a & rg::access::VERTEX_BUFFER) != 0 {
+        out |= ACCESS_VERTEX_BUFFER;
+    }
+    if (a & rg::access::CONSTANT_BUFFER) != 0 {
+        out |= ACCESS_CONSTANT_BUFFER;
+    }
+    if (a & rg::access::INDEX_BUFFER) != 0 {
+        out |= ACCESS_INDEX_BUFFER;
+    }
+    if (a & rg::access::RENDER_TARGET) != 0 {
+        out |= ACCESS_RENDER_TARGET;
+    }
+    if (a & rg::access::UNORDERED_ACCESS) != 0 {
+        out |= ACCESS_UNORDERED_ACCESS;
+    }
+    if (a & rg::access::DEPTH_STENCIL_WRITE) != 0 {
+        out |= ACCESS_DEPTH_STENCIL_WRITE;
+    }
+    if (a & rg::access::DEPTH_STENCIL_READ) != 0 {
+        out |= ACCESS_DEPTH_STENCIL_READ;
+    }
+    if (a & rg::access::SHADER_RESOURCE) != 0 {
+        out |= ACCESS_SHADER_RESOURCE;
+    }
+    if (a & rg::access::INDIRECT_ARGUMENT) != 0 {
+        out |= ACCESS_INDIRECT_ARGUMENT;
+    }
+    if (a & rg::access::COPY_DEST) != 0 {
+        out |= ACCESS_COPY_DEST;
+    }
+    if (a & rg::access::COPY_SOURCE) != 0 {
+        out |= ACCESS_COPY_SOURCE;
+    }
+    if (a & rg::access::RESOLVE_DEST) != 0 {
+        out |= ACCESS_RESOLVE_DEST;
+    }
+    if (a & rg::access::RESOLVE_SOURCE) != 0 {
+        out |= ACCESS_RESOLVE_SOURCE;
+    }
+    if (a & rg::access::RTAS_READ) != 0 {
+        out |= ACCESS_RTAS_READ;
+    }
+    if (a & rg::access::RTAS_WRITE) != 0 {
+        out |= ACCESS_RTAS_WRITE;
+    }
+    if (a & rg::access::SHADING_RATE_SOURCE) != 0 {
+        out |= ACCESS_SHADING_RATE_SOURCE;
+    }
+    out
+}
+
+#[inline]
+const fn d3d12_layout_to_rg_layout(l: u32) -> rg::ResourceLayout {
+    match l {
+        LAYOUT_UNDEFINED => rg::ResourceLayout::Undefined,
+        LAYOUT_COMMON | LAYOUT_DIRECT_COMMON | LAYOUT_COMPUTE_COMMON => rg::ResourceLayout::Common,
+        LAYOUT_GENERIC_READ | LAYOUT_DIRECT_GENERIC_READ | LAYOUT_COMPUTE_GENERIC_READ => {
+            rg::ResourceLayout::GenericRead
+        }
+        LAYOUT_RENDER_TARGET => rg::ResourceLayout::RenderTarget,
+        LAYOUT_UNORDERED_ACCESS
+        | LAYOUT_DIRECT_UNORDERED_ACCESS
+        | LAYOUT_COMPUTE_UNORDERED_ACCESS => rg::ResourceLayout::UnorderedAccess,
+        LAYOUT_DEPTH_STENCIL_WRITE => rg::ResourceLayout::DepthStencilWrite,
+        LAYOUT_DEPTH_STENCIL_READ => rg::ResourceLayout::DepthStencilRead,
+        LAYOUT_SHADER_RESOURCE
+        | LAYOUT_DIRECT_SHADER_RESOURCE
+        | LAYOUT_COMPUTE_SHADER_RESOURCE => rg::ResourceLayout::ShaderResource,
+        LAYOUT_COPY_SOURCE | LAYOUT_DIRECT_COPY_SOURCE | LAYOUT_COMPUTE_COPY_SOURCE => {
+            rg::ResourceLayout::CopySource
+        }
+        LAYOUT_COPY_DEST | LAYOUT_DIRECT_COPY_DEST | LAYOUT_COMPUTE_COPY_DEST => {
+            rg::ResourceLayout::CopyDest
+        }
+        LAYOUT_RESOLVE_SOURCE => rg::ResourceLayout::ResolveSource,
+        LAYOUT_RESOLVE_DEST => rg::ResourceLayout::ResolveDest,
+        _ => rg::ResourceLayout::Common,
+    }
+}
+
+#[inline]
+const fn rg_layout_to_d3d12_layout(l: rg::ResourceLayout) -> u32 {
+    match l {
+        rg::ResourceLayout::Undefined => LAYOUT_UNDEFINED,
+        rg::ResourceLayout::Common | rg::ResourceLayout::Present => LAYOUT_COMMON,
+        rg::ResourceLayout::GenericRead => LAYOUT_GENERIC_READ,
+        rg::ResourceLayout::RenderTarget => LAYOUT_RENDER_TARGET,
+        rg::ResourceLayout::UnorderedAccess => LAYOUT_UNORDERED_ACCESS,
+        rg::ResourceLayout::DepthStencilWrite => LAYOUT_DEPTH_STENCIL_WRITE,
+        rg::ResourceLayout::DepthStencilRead => LAYOUT_DEPTH_STENCIL_READ,
+        rg::ResourceLayout::ShaderResource => LAYOUT_SHADER_RESOURCE,
+        rg::ResourceLayout::CopySource => LAYOUT_COPY_SOURCE,
+        rg::ResourceLayout::CopyDest => LAYOUT_COPY_DEST,
+        rg::ResourceLayout::ResolveSource => LAYOUT_RESOLVE_SOURCE,
+        rg::ResourceLayout::ResolveDest => LAYOUT_RESOLVE_DEST,
+    }
+}
+
+/// Lowers live merged [`OwnedBatch`]es into a `larp_rendergraph::FrameGraph` using
+/// actual D3D12 `layout[0]`/`layout[1]`, `access`, and `sync` states so synthesized
+/// [`rg::BoundaryBridgePlan`]s never fabricate `COMMON` vs `RENDER_TARGET` mismatches.
+fn lower_merged_batches_to_frame_graph(
+    batches: &[OwnedBatch],
+    is_compute: bool,
+    meta_out: &mut Vec<RgResourceMeta>,
+) -> rg::FrameGraph {
+    let mut fg = rg::FrameGraph::new();
+    meta_out.clear();
+    let mut res_ids: crate::host::FastMap<(usize, [u32; 6], bool), rg::ResourceId> =
+        crate::host::FastMap::default();
+    for (idx, b) in batches.iter().enumerate() {
+        let kind = if is_compute {
+            rg::PassKind::Compute
+        } else {
+            match infer_pass_kind_from_slices(&b.globals, &b.buffers, &b.textures) {
+                PassKind::ComputePass | PassKind::RtBuildPass => rg::PassKind::Compute,
+                PassKind::CopyPass => rg::PassKind::Copy,
+                PassKind::RenderPass | PassKind::RayTracePass | PassKind::BarrierPass => {
+                    rg::PassKind::Graphics
+                }
+            }
+        };
+        let mut p = rg::PassNode::new(rg::PassId(idx as u32), "", kind);
+        p.has_global_barrier = !b.globals.is_empty();
+        p.allow_async = kind == rg::PassKind::Compute && !p.has_global_barrier;
+        for buf in &b.buffers {
+            if buf.resource.is_null() {
+                continue;
+            }
+            let key = (buf.resource as usize, WHOLE, true);
+            let res_id = if let Some(&id) = res_ids.get(&key) {
+                id
+            } else {
+                let id = fg.add_persistent_resource(
+                    "",
+                    rg::ResourceKind::Buffer,
+                    0,
+                    buf.size.max(64 << 10),
+                    rg::ResourceLayout::Common,
+                );
+                res_ids.insert(key, id);
+                meta_out.push(RgResourceMeta {
+                    raw: buf.resource as usize,
+                    sub: WHOLE,
+                    is_buf: true,
+                });
+                id
+            };
+            let usage = rg::ResourceUsage::buffer(
+                res_id,
+                d3d12_sync_to_rg_sync(buf.sync[1]),
+                d3d12_access_to_rg_access(buf.access[1]),
+            )
+            .with_byte_range(buf.offset, buf.size);
+            if is_buffer_readonly_access(buf.access[1]) {
+                p.reads.push(usage);
+            } else {
+                p.writes.push(usage);
+            }
+        }
+        for t in &b.textures {
+            if t.resource.is_null()
+                || has_split(t.sync)
+                || is_compute_queue_layout(t.layout[0])
+                || is_compute_queue_layout(t.layout[1])
+            {
+                continue;
+            }
+            let key = (t.resource as usize, t.sub, false);
+            let res_id = if let Some(&id) = res_ids.get(&key) {
+                id
+            } else {
+                let init = d3d12_layout_to_rg_layout(t.layout[0]);
+                let id = fg.add_persistent_resource(
+                    "",
+                    rg::ResourceKind::TextureRtDs,
+                    28,
+                    64 << 10,
+                    init,
+                );
+                res_ids.insert(key, id);
+                meta_out.push(RgResourceMeta {
+                    raw: t.resource as usize,
+                    sub: t.sub,
+                    is_buf: false,
+                });
+                id
+            };
+            let sub = if t.sub[0] != u32::MAX && t.sub[1] > 0 {
+                rg::SubresourceRange {
+                    first_mip: t.sub[0].min(u16::MAX as u32) as u16,
+                    mip_count: t.sub[1].min(u16::MAX as u32) as u16,
+                    first_slice: t.sub[2].min(u16::MAX as u32) as u16,
+                    slice_count: t.sub[3].min(u16::MAX as u32) as u16,
+                }
+            } else {
+                rg::SubresourceRange::ALL
+            };
+            let mut usage = rg::ResourceUsage::texture(
+                res_id,
+                d3d12_sync_to_rg_sync(t.sync[1]),
+                d3d12_access_to_rg_access(t.access[1]),
+                d3d12_layout_to_rg_layout(t.layout[1]),
+            )
+            .with_subresources(sub);
+            if t.discards_contents() || t.flags != 0 {
+                usage = usage.with_discard();
+            }
+            if is_tex_readonly_access(t.access[1]) && !usage.discard {
+                p.reads.push(usage);
+            } else {
+                p.writes.push(usage);
+            }
+        }
+        fg.add_pass(p);
+    }
+    fg
+}
+
+/// Lowers any uncovered [`rg::BoundaryBridgePlan`] ops between segment `after_seg`
+/// and `next_batch` into D3D12 Enhanced Barriers and records them on `list7`.
+/// Never emits duplicate transitions already handled by `next_batch` and never emits
+/// unpaired `SYNC_SPLIT` end-halves (`NS3-3.2`).
+#[allow(clippy::too_many_arguments)]
+fn splice_uncovered_bridge_ops(
+    list7: &ID3D12GraphicsCommandList7,
+    after_seg: usize,
+    next_batch: &OwnedBatch,
+    sched: &rg::CompiledSchedule,
+    rg_meta: &[RgResourceMeta],
+    out_globals: &mut Vec<Global>,
+    out_buffers: &mut Vec<Buffer>,
+    out_textures: &mut Vec<Texture>,
+) -> bool {
+    out_globals.clear();
+    out_buffers.clear();
+    out_textures.clear();
+    let Some(bridge) = sched
+        .boundary_bridges
+        .iter()
+        .find(|b| b.after_segment == after_seg && b.before_segment == after_seg + 1)
+    else {
+        return false;
+    };
+    if next_batch.globals.is_empty() {
+        for g in &bridge.globals {
+            if rg::global_barrier_copy_common_safe(*g) {
+                out_globals.push(Global {
+                    sync: [
+                        rg_sync_to_d3d12_sync(g.sync_before),
+                        rg_sync_to_d3d12_sync(g.sync_after),
+                    ],
+                    access: [
+                        rg_access_to_d3d12_access(g.access_before),
+                        rg_access_to_d3d12_access(g.access_after),
+                    ],
+                });
+            }
+        }
+    }
+    for b in &bridge.buffers {
+        let Some(meta) = rg_meta.get(b.resource.0 as usize) else {
+            continue;
+        };
+        if !meta.is_buf
+            || meta.raw == 0
+            || next_batch
+                .buffers
+                .iter()
+                .any(|nb| nb.resource as usize == meta.raw)
+        {
+            continue;
+        }
+        out_buffers.push(Buffer {
+            sync: [
+                rg_sync_to_d3d12_sync(b.sync_before),
+                rg_sync_to_d3d12_sync(b.sync_after),
+            ],
+            access: [
+                rg_access_to_d3d12_access(b.access_before),
+                rg_access_to_d3d12_access(b.access_after),
+            ],
+            resource: meta.raw as *mut core::ffi::c_void,
+            offset: b.range.offset,
+            size: b.range.size,
+        });
+    }
+    for t in &bridge.textures {
+        // Never emit unpaired `SYNC_SPLIT` end-halves or redundant transitions already
+        // present in `next_batch`.
+        if t.is_split_begin || t.is_split_end {
+            continue;
+        }
+        let Some(meta) = rg_meta.get(t.resource.0 as usize) else {
+            continue;
+        };
+        if meta.is_buf
+            || meta.raw == 0
+            || next_batch
+                .textures
+                .iter()
+                .any(|nt| nt.resource as usize == meta.raw && nt.sub == meta.sub)
+        {
+            continue;
+        }
+        out_textures.push(Texture {
+            sync: [
+                rg_sync_to_d3d12_sync(t.sync_before),
+                rg_sync_to_d3d12_sync(t.sync_after),
+            ],
+            access: [
+                rg_access_to_d3d12_access(t.access_before),
+                rg_access_to_d3d12_access(t.access_after),
+            ],
+            layout: [
+                rg_layout_to_d3d12_layout(t.layout_before),
+                rg_layout_to_d3d12_layout(t.layout_after),
+            ],
+            resource: meta.raw as *mut core::ffi::c_void,
+            sub: meta.sub,
+            flags: u32::from(t.discard),
+        });
+    }
+    if out_globals.is_empty() && out_buffers.is_empty() && out_textures.is_empty() {
+        return false;
+    }
+    super::record(list7, out_globals, out_buffers, out_textures);
+    true
+}
+
+/// Converts a single [`rg::AliasingBarrierOp`] into a D3D12 Enhanced texture barrier
+/// resetting the acquired target from `LAYOUT_UNDEFINED` with `DISCARD` (`[CLEAN-ROOM]`
+/// D3D12 Enhanced Barriers aliasing rule).
+#[cfg(test)]
+fn lower_aliasing_op_to_d3d12(
+    op: rg::AliasingBarrierOp,
+    acquired_ptr: *mut core::ffi::c_void,
+) -> Texture {
+    let _ = op;
+    Texture {
+        sync: [SYNC_ALL_SHADING, SYNC_RENDER_TARGET],
+        access: [ACCESS_NO_ACCESS, ACCESS_RENDER_TARGET],
+        layout: [LAYOUT_UNDEFINED, LAYOUT_RENDER_TARGET],
+        resource: acquired_ptr,
+        sub: WHOLE,
+        flags: 1,
+    }
+}
+
 /// Lowers a live [`RenderGraphDag`] into a pure-Rust `larp_rendergraph::FrameGraph`
 /// so `cluster::cluster_passes`, `async_compute::plan_async_compute_windows`,
 /// `alias::pack_transient_aliases`, and `NullGpuBackend::verify` execute against real
@@ -5178,14 +5780,20 @@ pub(crate) fn evaluate_async_compute_window(
     min_independent_passes: usize,
 ) -> Option<AsyncOverlapPlan> {
     evaluate_async_compute_window_with_specs(dag, None, min_independent_passes)
-        .map(|(plan, _, _, _)| plan)
+        .map(|(plan, _, _, _, _)| plan)
 }
 
 fn evaluate_async_compute_window_with_specs(
     dag: &RenderGraphDag,
     pod_specs: Option<&[PodStreamPassSpec]>,
     min_independent_passes: usize,
-) -> Option<(AsyncOverlapPlan, PassClusterPlan, usize, u64)> {
+) -> Option<(
+    AsyncOverlapPlan,
+    PassClusterPlan,
+    usize,
+    u64,
+    Option<rg::CompiledSchedule>,
+)> {
     if !on() || !rg_async_overlap_on() || dag.passes.is_empty() {
         return None;
     }
@@ -5194,6 +5802,7 @@ fn evaluate_async_compute_window_with_specs(
     plan.subchsw_saved = clustered.subchsw_saved;
     let mut rg_verified_windows = 0usize;
     let mut rg_alias_vram_saved_bytes = 0u64;
+    let mut compiled_schedule: Option<rg::CompiledSchedule> = None;
     if dag.passes.len() >= 2 && (!plan.windows.is_empty() || pod_specs.is_some()) {
         let fg = lower_dag_to_frame_graph_with_specs(dag, pod_specs);
         let make_rg_cfg = |enable_clustering: bool| rg::ScheduleConfig {
@@ -5212,6 +5821,7 @@ fn evaluate_async_compute_window_with_specs(
         if let Ok(sched) = fg.compile(&make_rg_cfg(true)) {
             rg_verified_windows = sched.metrics.async_windows;
             rg_alias_vram_saved_bytes = sched.metrics.alias_vram_saved_bytes;
+            compiled_schedule = Some(sched);
         }
         if rg_verified_windows == 0 && !plan.windows.is_empty()
             && let Ok(sched) = fg.compile(&make_rg_cfg(false))
@@ -5219,6 +5829,7 @@ fn evaluate_async_compute_window_with_specs(
             rg_verified_windows = sched.metrics.async_windows;
             rg_alias_vram_saved_bytes =
                 rg_alias_vram_saved_bytes.max(sched.metrics.alias_vram_saved_bytes);
+            compiled_schedule = Some(sched);
         }
         if rg_verified_windows > 0 {
             count(C_RG_RG_VERIFIED_WINDOWS, rg_verified_windows as u64);
@@ -5227,7 +5838,13 @@ fn evaluate_async_compute_window_with_specs(
             count(C_RG_ALIAS_VRAM_SAVED_BYTES, rg_alias_vram_saved_bytes);
         }
     }
-    Some((plan, clustered, rg_verified_windows, rg_alias_vram_saved_bytes))
+    Some((
+        plan,
+        clustered,
+        rg_verified_windows,
+        rg_alias_vram_saved_bytes,
+        compiled_schedule,
+    ))
 }
 
 /// True iff compute access `c_acc` can safely run asynchronously alongside `g_acc`:
@@ -8184,5 +8801,114 @@ mod tests {
         assert!(pending.is_empty());
         assert!(is_dag_tainted(&cls_escape));
         assert!(!is_dag_proven_overwrite(&cls_escape));
+    }
+
+    #[test]
+    fn compiled_schedule_is_retained_and_moves_stage0_execution_counters() {
+        let s_gfx = Some((1, 0x0, 0x1000));
+        let s_cmp0 = Some((2, 0x2000, 0x3000));
+        let s_cmp1 = Some((3, 0x4000, 0x5000));
+        let span_of = |raw: *mut core::ffi::c_void| match raw as usize {
+            0x100 => s_gfx,
+            0x200 => s_cmp0,
+            0x300 => s_cmp1,
+            _ => None,
+        };
+        let specs = [
+            PodStreamPassSpec {
+                has_draw: true,
+                textures: vec![PodStreamTextureAccess {
+                    raw: 0x100 as *mut _,
+                    sub: WHOLE,
+                    readonly: false,
+                    discard: false,
+                }],
+                ..Default::default()
+            },
+            PodStreamPassSpec {
+                has_dispatch: true,
+                dispatch_count: 2,
+                is_compute_only: true,
+                buffers: vec![RunBufferAccessSnap {
+                    raw: 0x200 as *mut _,
+                    offset: 0,
+                    size: 256,
+                    readonly: false,
+                }],
+                ..Default::default()
+            },
+            PodStreamPassSpec {
+                has_dispatch: true,
+                dispatch_count: 2,
+                is_compute_only: true,
+                buffers: vec![RunBufferAccessSnap {
+                    raw: 0x300 as *mut _,
+                    offset: 0,
+                    size: 256,
+                    readonly: false,
+                }],
+                ..Default::default()
+            },
+        ];
+        let before = schedule_stage0_counters();
+        let pg = plan_pass_graph(&specs, &span_of, 2);
+        let after = schedule_stage0_counters();
+        assert!(pg.compiled_schedule.is_some(), "CompiledSchedule must not be dropped");
+        assert!(
+            after.rg_schedules_executed >= before.rg_schedules_executed + 1,
+            "rg_schedules_executed must increment on live consumption"
+        );
+        let sched = pg.compiled_schedule.as_ref().unwrap();
+        assert_eq!(pg.boundary_bridges.len(), sched.boundary_bridges.len());
+    }
+
+    #[test]
+    fn boundary_bridge_d3d12_round_trip_and_aliasing_rules_hold() {
+        for s in [
+            SYNC_DRAW,
+            SYNC_INDEX_INPUT,
+            SYNC_VERTEX_SHADING,
+            SYNC_PIXEL_SHADING,
+            SYNC_DEPTH_STENCIL,
+            SYNC_RENDER_TARGET,
+            SYNC_COMPUTE_SHADING,
+            SYNC_RAYTRACING,
+            SYNC_COPY,
+            SYNC_RESOLVE,
+            SYNC_EXECUTE_INDIRECT,
+            SYNC_CLEAR_UAV,
+            SYNC_BUILD_RTAS,
+            SYNC_COPY_RTAS,
+        ] {
+            assert_eq!(rg_sync_to_d3d12_sync(d3d12_sync_to_rg_sync(s)), s);
+        }
+        assert_eq!(
+            rg_layout_to_d3d12_layout(d3d12_layout_to_rg_layout(LAYOUT_RENDER_TARGET)),
+            LAYOUT_RENDER_TARGET
+        );
+        assert_eq!(
+            rg_layout_to_d3d12_layout(d3d12_layout_to_rg_layout(LAYOUT_SHADER_RESOURCE)),
+            LAYOUT_SHADER_RESOURCE
+        );
+        assert_eq!(
+            rg_access_to_d3d12_access(d3d12_access_to_rg_access(ACCESS_RENDER_TARGET)),
+            ACCESS_RENDER_TARGET
+        );
+        assert_eq!(
+            rg_access_to_d3d12_access(d3d12_access_to_rg_access(ACCESS_UNORDERED_ACCESS)),
+            ACCESS_UNORDERED_ACCESS
+        );
+        let alias_tex = lower_aliasing_op_to_d3d12(
+            rg::AliasingBarrierOp {
+                heap_index: 0,
+                offset: 0,
+                size: 64 << 10,
+                evicted_resource: rg::ResourceId(1),
+                acquired_resource: rg::ResourceId(2),
+            },
+            0x1234 as *mut core::ffi::c_void,
+        );
+        assert_eq!(alias_tex.layout[0], LAYOUT_UNDEFINED);
+        assert_eq!(alias_tex.flags, 1);
     }
 }

@@ -1,11 +1,11 @@
 //! Universal transient resource alias interval colorer (`FN2-MEM.5`) and
-//! fail-closed full-overwrite clear elision.
+//! fail-closed full-overwrite clear elision, backed by flat `Vec` + [`FlatIdMap`]
+//! arenas (`0` `BTreeMap` allocations).
 
-use std::collections::BTreeMap;
-
+use crate::arena::{FlatIdMap, ResourceArena};
 use crate::types::{
     AliasPlacement, AliasingBarrierOp, AsyncComputeWindow, BarrierOp, ExclusionReason, PassNode,
-    ResourceDesc, ResourceId, ResourceKind, ScheduledPass, SubresourceRange,
+    ResourceId, ResourceKind, ScheduledPass, SubresourceRange,
 };
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -39,12 +39,14 @@ fn heap_bucket(kind: ResourceKind, unified_tier2: bool) -> u32 {
     }
 }
 
+type BucketItem = (ResourceId, u64, u64, usize, usize, usize, usize, bool, ExclusionReason);
+
 /// Computes `[first_slot, last_slot]` lifetimes for every transient resource, widens
 /// lifetimes across concurrent async-compute windows so concurrently executing passes
 /// NEVER alias memory, packs intervals largest-first via greedy interval coloring,
 /// emits exact aliasing barriers, and computes fail-closed full-overwrite clear elision.
 pub fn pack_transient_aliases(
-    resources: &BTreeMap<ResourceId, ResourceDesc>,
+    resources: &ResourceArena,
     passes: &[PassNode],
     order: &[usize],
     async_windows: &[AsyncComputeWindow],
@@ -53,8 +55,8 @@ pub fn pack_transient_aliases(
     unified_tier2_heap: bool,
 ) -> AliasPlanStats {
     let mut stats = AliasPlanStats::default();
-    let mut lifetimes: BTreeMap<ResourceId, (usize, usize)> = BTreeMap::new();
-    let mut first_write_slot: BTreeMap<ResourceId, usize> = BTreeMap::new();
+    let mut lifetimes: FlatIdMap<(usize, usize)> = FlatIdMap::with_capacity(resources.len());
+    let mut first_write_slot: FlatIdMap<usize> = FlatIdMap::with_capacity(resources.len());
 
     for (slot, &pass_idx) in order.iter().enumerate() {
         let p = &passes[pass_idx];
@@ -62,37 +64,39 @@ pub fn pack_transient_aliases(
             if let Some(desc) = resources.get(&r.resource)
                 && desc.is_transient
             {
-                lifetimes
-                    .entry(r.resource)
-                    .and_modify(|(f, l)| {
-                        *f = (*f).min(slot);
-                        *l = (*l).max(slot);
-                    })
-                    .or_insert((slot, slot));
+                if let Some((f, l)) = lifetimes.get_mut(r.resource.0) {
+                    *f = (*f).min(slot);
+                    *l = (*l).max(slot);
+                } else {
+                    lifetimes.insert(r.resource.0, (slot, slot));
+                }
             }
         }
         for w in &p.writes {
             if let Some(desc) = resources.get(&w.resource)
                 && desc.is_transient
             {
-                lifetimes
-                    .entry(w.resource)
-                    .and_modify(|(f, l)| {
-                        *f = (*f).min(slot);
-                        *l = (*l).max(slot);
-                    })
-                    .or_insert((slot, slot));
-                first_write_slot.entry(w.resource).or_insert(slot);
+                if let Some((f, l)) = lifetimes.get_mut(w.resource.0) {
+                    *f = (*f).min(slot);
+                    *l = (*l).max(slot);
+                } else {
+                    lifetimes.insert(w.resource.0, (slot, slot));
+                }
+                if !first_write_slot.contains(w.resource.0) {
+                    first_write_slot.insert(w.resource.0, slot);
+                }
             }
         }
     }
 
     // Widen lifetimes across any active async-compute concurrent window so a resource
     // live on `COMPUTE` and a resource live on overlapped `GRAPHICS` never share offsets.
-    let mut items: Vec<(ResourceId, u32, u64, u64, usize, usize, usize, usize, bool, ExclusionReason)> =
-        Vec::new();
-    for (&res_id, &(first_slot, last_slot)) in &lifetimes {
-        let desc = &resources[&res_id];
+    let mut by_bucket: [Vec<BucketItem>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+    for (raw_id, &(first_slot, last_slot)) in lifetimes.iter() {
+        let res_id = ResourceId(raw_id);
+        let Some(desc) = resources.get(&res_id) else {
+            continue;
+        };
         let (mut eff_first, mut eff_last) = (first_slot, last_slot);
         for w in async_windows {
             let span_start = w.overlap_start.min(w.first_slot);
@@ -117,10 +121,9 @@ pub fn pack_transient_aliases(
         };
         let aligned_size = align_up(desc.byte_size, larp_vram::TRANSIENT_PAGE_BYTES);
         stats.unaliased_bytes = stats.unaliased_bytes.saturating_add(aligned_size);
-        let bucket = heap_bucket(desc.kind, unified_tier2_heap);
-        items.push((
+        let bucket = heap_bucket(desc.kind, unified_tier2_heap) as usize;
+        by_bucket[bucket].push((
             res_id,
-            bucket,
             aligned_size,
             desc.alignment.max(larp_vram::TRANSIENT_PAGE_BYTES),
             first_slot,
@@ -132,36 +135,21 @@ pub fn pack_transient_aliases(
         ));
     }
 
-    // Largest-first greedy interval coloring per heap bucket via `larp_vram::TransientAliasPacker`.
-    let mut by_bucket: BTreeMap<
-        u32,
-        Vec<(ResourceId, u64, u64, usize, usize, usize, usize, bool, ExclusionReason)>,
-    > = BTreeMap::new();
-    for (res_id, bucket, size, align, first, last, eff_first, eff_last, eligible, excluded_reason) in
-        items
-    {
-        by_bucket.entry(bucket).or_default().push((
-            res_id,
-            size,
-            align,
-            first,
-            last,
-            eff_first,
-            eff_last,
-            eligible,
-            excluded_reason,
-        ));
-    }
-
     let packer = larp_vram::TransientAliasPacker::new(larp_vram::TRANSIENT_PAGE_BYTES);
-    let mut heap_tops: BTreeMap<u32, u64> = BTreeMap::new();
+    let mut heap_tops = [0u64; 3];
+    let mut bucket_used = [false; 3];
 
-    for (bucket, bucket_items) in by_bucket {
+    for bucket in 0..3usize {
+        if by_bucket[bucket].is_empty() {
+            continue;
+        }
+        bucket_used[bucket] = true;
+        let bucket_items = std::mem::take(&mut by_bucket[bucket]);
         let intervals: Vec<larp_vram::TransientInterval> = bucket_items
             .iter()
-            .map(|&(res_id, size, align, _first, _last, eff_first, eff_last, eligible, _)| {
-                let desc = &resources[&res_id];
-                larp_vram::TransientInterval {
+            .filter_map(|&(res_id, size, align, _first, _last, eff_first, eff_last, eligible, _)| {
+                let desc = resources.get(&res_id)?;
+                Some(larp_vram::TransientInterval {
                     id: u64::from(res_id.0),
                     size,
                     alignment: align,
@@ -170,17 +158,17 @@ pub fn pack_transient_aliases(
                     can_alias: eligible,
                     is_buffer: desc.kind == ResourceKind::Buffer,
                     dxgi_format: desc.dxgi_format,
-                }
+                })
             })
             .collect();
         let plan = packer.pack(&intervals, dlss_rr_active);
-        heap_tops.insert(bucket, plan.packed_bytes);
+        heap_tops[bucket] = plan.packed_bytes;
         for (idx, (res_id, size, align, first, last, eff_first, eff_last, _eligible, excluded_reason)) in
             bucket_items.into_iter().enumerate()
         {
             stats.placements.push(AliasPlacement {
                 resource: res_id,
-                heap_index: bucket,
+                heap_index: bucket as u32,
                 offset: plan.offsets[idx],
                 size,
                 alignment: align,
@@ -194,11 +182,13 @@ pub fn pack_transient_aliases(
     }
 
     // Compute packed heap totals.
-    if let Some(mb) = heap_tops.keys().copied().max() {
-        stats.heap_sizes = vec![0; (mb + 1) as usize];
-        for (bucket, top) in heap_tops {
-            stats.heap_sizes[bucket as usize] = top;
-            stats.packed_bytes = stats.packed_bytes.saturating_add(top);
+    if let Some(max_bucket) = (0..3usize).rev().find(|&b| bucket_used[b]) {
+        stats.heap_sizes = vec![0; max_bucket + 1];
+        for b in 0..=max_bucket {
+            if bucket_used[b] {
+                stats.heap_sizes[b] = heap_tops[b];
+                stats.packed_bytes = stats.packed_bytes.saturating_add(heap_tops[b]);
+            }
         }
     }
     stats.vram_saved_bytes = stats.unaliased_bytes.saturating_sub(stats.packed_bytes);
@@ -236,17 +226,18 @@ pub fn pack_transient_aliases(
             stats.aliasing_barriers_emitted += 1;
 
             // Check fail-closed full-overwrite clear elision at first write slot!
-            if let Some(&write_slot) = first_write_slot.get(&pl.resource) {
+            if let Some(&write_slot) = first_write_slot.get(pl.resource.0) {
                 stats.clears_total += 1;
-                let desc = &resources[&pl.resource];
-                let pass = &passes[order[write_slot]];
-                let full_overwrite = desc.samples == 1
-                    && pass.is_full_overwrite(pl.resource, SubresourceRange::ALL);
-                if full_overwrite {
-                    scheduled[write_slot].clears_elided.push(pl.resource);
-                    stats.clears_elided += 1;
-                } else {
-                    scheduled[write_slot].clears_required.push(pl.resource);
+                if let Some(desc) = resources.get(&pl.resource) {
+                    let pass = &passes[order[write_slot]];
+                    let full_overwrite = desc.samples == 1
+                        && pass.is_full_overwrite(pl.resource, SubresourceRange::ALL);
+                    if full_overwrite {
+                        scheduled[write_slot].clears_elided.push(pl.resource);
+                        stats.clears_elided += 1;
+                    } else {
+                        scheduled[write_slot].clears_required.push(pl.resource);
+                    }
                 }
             }
         }
