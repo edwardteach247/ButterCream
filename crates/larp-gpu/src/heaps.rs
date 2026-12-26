@@ -347,7 +347,7 @@ fn textiles_follow_card_enabled() -> bool {
 const fn heap_size_for(kind: usize, low_vram_16mb: bool) -> u64 {
     heap_size_for_card_bytes(
         kind,
-        card_heap_bytes_for(false, if low_vram_16mb { Some(true) } else { None }),
+        card_heap_bytes_for(false, false, if low_vram_16mb { Some(true) } else { None }),
     )
 }
 /// What a buffer is placed on (`D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT`).
@@ -2629,12 +2629,14 @@ mod tests {
         }
 
         // Pure card_heap_bytes_for / rt_tile_heap_4mb_for matrix.
-        assert_eq!(card_heap_bytes_for(true, None), 8 << 20);
-        assert_eq!(card_heap_bytes_for(true, Some(false)), 32 << 20);
-        assert_eq!(card_heap_bytes_for(true, Some(true)), 16 << 20);
-        assert_eq!(card_heap_bytes_for(false, None), 32 << 20);
-        assert_eq!(card_heap_bytes_for(false, Some(false)), 32 << 20);
-        assert_eq!(card_heap_bytes_for(false, Some(true)), 16 << 20);
+        assert_eq!(card_heap_bytes_for(true, false, None), 8 << 20);
+        assert_eq!(card_heap_bytes_for(true, false, Some(false)), 32 << 20);
+        assert_eq!(card_heap_bytes_for(true, false, Some(true)), 16 << 20);
+        assert_eq!(card_heap_bytes_for(false, false, None), 32 << 20);
+        assert_eq!(card_heap_bytes_for(false, false, Some(false)), 32 << 20);
+        assert_eq!(card_heap_bytes_for(false, false, Some(true)), 16 << 20);
+        assert_eq!(card_heap_bytes_for(false, true, None), 16 << 20);
+        assert_eq!(card_heap_bytes_for(false, true, Some(false)), 32 << 20);
 
         assert!(rt_tile_heap_4mb_for(true, None));
         assert!(!rt_tile_heap_4mb_for(true, Some(false)));
