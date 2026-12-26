@@ -2912,7 +2912,10 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             continue;
         };
         taking(list, first_host);
-        if crate::host::frame_compiler::enabled() {
+        let should_seal_stream = crate::host::frame_compiler::enabled()
+            || (crate::host::direct_recorder::enabled()
+                && crate::host::frame_compiler::baphomet_enabled());
+        if should_seal_stream {
             for part in &list.earlier {
                 if let Some(h) = part.ready_host() {
                     crate::host::frame_compiler::seal_list_stream(h.id());
@@ -3180,7 +3183,10 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             continue;
         };
         taking(list, first_host);
-        if crate::host::frame_compiler::enabled() {
+        let should_seal_stream = crate::host::frame_compiler::enabled()
+            || (crate::host::direct_recorder::enabled()
+                && crate::host::frame_compiler::baphomet_enabled());
+        if should_seal_stream {
             for part in &list.earlier {
                 if let Some(h) = part.ready_host() {
                     crate::host::frame_compiler::seal_list_stream(h.id());

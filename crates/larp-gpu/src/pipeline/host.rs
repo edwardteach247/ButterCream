@@ -5582,7 +5582,7 @@ impl HostPipeline {
                     ?shaders,
                     "host pipeline: refused with a shader replacement, retrying with the translation"
                 );
-                host.log_messages();
+                host.log_messages_try();
                 return Self::build(shaders, Some(g), quad, dynamic, true, LeanStages::None, allow_fixed);
             }
             Err(e) => {
@@ -5598,7 +5598,7 @@ impl HostPipeline {
                 );
                 super::make::note_graphics_error(&e);
                 tracing::warn!(error = %e, ?shaders, "host pipeline: refused");
-                host.log_messages();
+                host.log_messages_try();
                 return None;
             }
         };

@@ -824,16 +824,45 @@ fn twin_texture(
         };
         if let Some((twin_heap, offset, tok)) = placed_twin {
             let mut placed: Option<ID3D12Resource> = None;
+            let desc1 = D3D12_RESOURCE_DESC1 {
+                Dimension: plain.Dimension,
+                Alignment: plain.Alignment,
+                Width: plain.Width,
+                Height: plain.Height,
+                DepthOrArraySize: plain.DepthOrArraySize,
+                MipLevels: plain.MipLevels,
+                Format: plain.Format,
+                SampleDesc: plain.SampleDesc,
+                Layout: plain.Layout,
+                Flags: plain.Flags,
+                SamplerFeedbackMipRegion: D3D12_MIP_REGION::default(),
+            };
+            // Prefer Enhanced-Barrier `CreatePlacedResource2` (`BARRIER_LAYOUT_UNORDERED_ACCESS`)
+            // so `LARP_SCOPED_TWIN_BARRIER` Enhanced barriers never trigger legacy interop `id=1350`.
             // SAFETY: live heap and validated offset from `poolheap::lay_out`.
-            let made = unsafe {
-                host.device.CreatePlacedResource(
-                    &twin_heap,
-                    offset,
-                    &plain,
-                    D3D12_RESOURCE_STATES(UNORDERED_ACCESS as i32),
-                    None,
-                    &mut placed,
-                )
+            let made = if let Some(device10) = host.device10() {
+                unsafe {
+                    device10.CreatePlacedResource2(
+                        &twin_heap,
+                        offset,
+                        &desc1,
+                        D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
+                        None,
+                        None,
+                        &mut placed,
+                    )
+                }
+            } else {
+                unsafe {
+                    host.device.CreatePlacedResource(
+                        &twin_heap,
+                        offset,
+                        &plain,
+                        D3D12_RESOURCE_STATES(UNORDERED_ACCESS as i32),
+                        None,
+                        &mut placed,
+                    )
+                }
             };
             match (made, placed.take()) {
                 (Ok(()), Some(t)) if crate::poolheap::hold(&t, &twin_heap) => {
@@ -866,22 +895,51 @@ fn twin_texture(
         let plain_d = unsafe { std::ptr::from_ref(&d).cast::<D3D12_RESOURCE_DESC>().read() };
         let est_bytes = crate::texheap::cached_alloc_bytes(host, &plain_d).unwrap_or(0);
         let admission_res = crate::cardmem::admission::begin_unconditional(crate::hostmem::Place::Card, est_bytes);
+        let desc1 = D3D12_RESOURCE_DESC1 {
+            Dimension: plain_d.Dimension,
+            Alignment: plain_d.Alignment,
+            Width: plain_d.Width,
+            Height: plain_d.Height,
+            DepthOrArraySize: plain_d.DepthOrArraySize,
+            MipLevels: plain_d.MipLevels,
+            Format: plain_d.Format,
+            SampleDesc: plain_d.SampleDesc,
+            Layout: plain_d.Layout,
+            Flags: plain_d.Flags,
+            SamplerFeedbackMipRegion: D3D12_MIP_REGION::default(),
+        };
         // SAFETY: the description has the host layout, as in `host_texture`;
-        // the out pointer is ours.
+        // prefer Enhanced-Barrier `CreateCommittedResource3` (`BARRIER_LAYOUT_UNORDERED_ACCESS`)
+        // so Enhanced twin barriers never trigger legacy interop `id=1350`.
         let made = crate::cardmem::commit::retry_d3d12_oom(
             "resource::CreateCommittedResource(twin)",
             est_bytes,
             || {
                 let mut out: Option<ID3D12Resource> = None;
-                unsafe {
-                    host.device.CreateCommittedResource(
-                        &heap,
-                        TWIN_COMMIT_HEAP_FLAGS,
-                        (&raw const d).cast(),
-                        D3D12_RESOURCE_STATES(UNORDERED_ACCESS as i32),
-                        None,
-                        &mut out,
-                    )
+                if let Some(device10) = host.device10() {
+                    unsafe {
+                        device10.CreateCommittedResource3(
+                            &heap,
+                            TWIN_COMMIT_HEAP_FLAGS,
+                            &desc1,
+                            D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
+                            None,
+                            None::<&ID3D12ProtectedResourceSession>,
+                            None,
+                            &mut out,
+                        )
+                    }
+                } else {
+                    unsafe {
+                        host.device.CreateCommittedResource(
+                            &heap,
+                            TWIN_COMMIT_HEAP_FLAGS,
+                            (&raw const d).cast(),
+                            D3D12_RESOURCE_STATES(UNORDERED_ACCESS as i32),
+                            None,
+                            &mut out,
+                        )
+                    }
                 }
                 .map(|()| out)
             },
@@ -986,20 +1044,48 @@ fn alloc_depth_plane_twin(host: &crate::host::Host, d: ResourceDesc) -> Option<s
     let plain_d = unsafe { std::ptr::from_ref(&d).cast::<D3D12_RESOURCE_DESC>().read() };
     let est_bytes = crate::texheap::cached_alloc_bytes(host, &plain_d).unwrap_or(0);
     let admission_res = crate::cardmem::admission::begin_unconditional(crate::hostmem::Place::Card, est_bytes);
+    let desc1 = D3D12_RESOURCE_DESC1 {
+        Dimension: plain_d.Dimension,
+        Alignment: plain_d.Alignment,
+        Width: plain_d.Width,
+        Height: plain_d.Height,
+        DepthOrArraySize: plain_d.DepthOrArraySize,
+        MipLevels: plain_d.MipLevels,
+        Format: plain_d.Format,
+        SampleDesc: plain_d.SampleDesc,
+        Layout: plain_d.Layout,
+        Flags: plain_d.Flags,
+        SamplerFeedbackMipRegion: D3D12_MIP_REGION::default(),
+    };
     let made = crate::cardmem::commit::retry_d3d12_oom(
         "resource::CreateCommittedResource(depth_plane_twin)",
         est_bytes,
         || {
             let mut out: Option<ID3D12Resource> = None;
-            unsafe {
-                host.device.CreateCommittedResource(
-                    &heap,
-                    TWIN_COMMIT_HEAP_FLAGS,
-                    (&raw const d).cast(),
-                    D3D12_RESOURCE_STATES(UNORDERED_ACCESS as i32),
-                    None,
-                    &mut out,
-                )
+            if let Some(device10) = host.device10() {
+                unsafe {
+                    device10.CreateCommittedResource3(
+                        &heap,
+                        TWIN_COMMIT_HEAP_FLAGS,
+                        &desc1,
+                        D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
+                        None,
+                        None::<&ID3D12ProtectedResourceSession>,
+                        None,
+                        &mut out,
+                    )
+                }
+            } else {
+                unsafe {
+                    host.device.CreateCommittedResource(
+                        &heap,
+                        TWIN_COMMIT_HEAP_FLAGS,
+                        (&raw const d).cast(),
+                        D3D12_RESOURCE_STATES(UNORDERED_ACCESS as i32),
+                        None,
+                        &mut out,
+                    )
+                }
             }
             .map(|()| out)
         },

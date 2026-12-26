@@ -1713,16 +1713,30 @@ impl VirtualTex {
             VirtualCandidate::Ineligible => return VirtualCreate::Fallback,
         }
         let vdesc = virtual_tex_desc(desc);
-        let initial_state = if crate::resource::copy_queue_eligible(&vdesc) {
+        let copy_eligible = crate::resource::copy_queue_eligible(&vdesc);
+        let initial_state = if copy_eligible {
             D3D12_RESOURCE_STATE_COMMON
         } else {
             D3D12_RESOURCE_STATE_COPY_DEST
         };
+        let initial_layout = if copy_eligible {
+            windows::Win32::Graphics::Direct3D12::D3D12_BARRIER_LAYOUT_COMMON
+        } else {
+            windows::Win32::Graphics::Direct3D12::D3D12_BARRIER_LAYOUT_COPY_DEST
+        };
         let mut made: Option<ID3D12Resource> = None;
+        // Prefer Enhanced-Barrier-native `CreateReservedResource2` so `VirtualTex` never
+        // triggers legacy/enhanced interop `id=1350`; fall back to legacy `CreateReservedResource`.
         // SAFETY: valid reserved 2D/Array texture desc in `COMMON` (when copy-queue eligible) or `COPY_DEST`.
-        let hr = unsafe {
-            host.device
-                .CreateReservedResource(&vdesc, initial_state, None, &mut made)
+        let hr = if let Some(device10) = host.device10() {
+            unsafe {
+                device10.CreateReservedResource2(&vdesc, initial_layout, None, None, None, &mut made)
+            }
+        } else {
+            unsafe {
+                host.device
+                    .CreateReservedResource(&vdesc, initial_state, None, &mut made)
+            }
         };
         let Some(resource) = hr.as_ref().ok().and(made) else {
             TEX_CREATE_RESERVED_FAIL.fetch_add(1, Ordering::Relaxed);

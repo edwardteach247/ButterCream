@@ -1351,6 +1351,7 @@ enum CopyJob {
     TextureCopyList {
         list: ID3D12GraphicsCommandList,
         lease: crate::allocators::Lease,
+        wait_tiles_fence: u64,
         signal_upload_val: u64,
         bytes: usize,
         payload: Box<dyn std::any::Any + Send>,
@@ -2418,10 +2419,22 @@ fn copy_submit_worker(is_stream_worker: bool) {
             CopyJob::TextureCopyList {
                 list,
                 lease,
+                wait_tiles_fence,
                 signal_upload_val,
                 bytes,
                 payload,
             } => {
+                // Order async COPY_STREAM uploads behind any prior GRAPHICS `UpdateTileMappings`
+                // (`tiles_fence`) so streaming copies into virtual textures never race with
+                // tile unmaps/remaps (`id=1047`).
+                if wait_tiles_fence > host.stream_tiles_waited.load(Ordering::Relaxed) {
+                    host.stream_tiles_waited.store(wait_tiles_fence, Ordering::Relaxed);
+                    // SAFETY: explicit Wait on our tiles_fence signalled on GRAPHICS behind unmaps.
+                    if let Err(e) = unsafe { queue_wait(&host.stream_copy_queue, &host.tiles_fence, wait_tiles_fence) } {
+                        fail(format_args!("the stream copy queue could not wait for tile mappings ({e})"));
+                    }
+                    host.stream_waited_on_tiles.store(true, Ordering::Relaxed);
+                }
                 // FN2-MEM.2 (`LARP_COPY_STREAM_MAX_FLYING`, default 3): bound concurrent
                 // in-flight background texture DMA uploads on `larp-copy-stream` and reap
                 // finished staging buffers before queuing the next upload.
@@ -22332,10 +22345,12 @@ impl Host {
         payload: Box<dyn std::any::Any + Send>,
     ) {
         lease.closed();
+        let wait_tiles_fence = self.tiles_sent.load(Ordering::Acquire);
         if async_copy_submit_on() {
             enqueue_copy_job(CopyJob::TextureCopyList {
                 list,
                 lease,
+                wait_tiles_fence,
                 signal_upload_val: next_val,
                 bytes,
                 payload,
@@ -22343,6 +22358,14 @@ impl Host {
             return;
         }
         let target_queue = &self.stream_copy_queue;
+        if wait_tiles_fence > self.stream_tiles_waited.load(Ordering::Relaxed) {
+            self.stream_tiles_waited.store(wait_tiles_fence, Ordering::Relaxed);
+            // SAFETY: explicit Wait on our tiles_fence signalled on GRAPHICS.
+            if let Err(e) = unsafe { queue_wait(target_queue, &self.tiles_fence, wait_tiles_fence) } {
+                fail(format_args!("sync COPY DMA texture upload could not wait for tile mappings ({e})"));
+            }
+            self.stream_waited_on_tiles.store(true, Ordering::Relaxed);
+        }
         let cmd_list: ID3D12CommandList = list.clone().into();
         // SAFETY: closed COPY command list; source buffers and textures stay alive via
         // `retire_release` until graphics submission `number`.
@@ -26340,7 +26363,7 @@ impl Host {
                 presents_landed(safe_finished);
             }
         }
-        self.log_messages();
+        self.log_messages_try();
         let wake_helper = crate::queue::waiting_any();
         let need_line_mutation =
             !landed_write_nums.is_empty() || !landed_effect_nums.is_empty() || had_ready_writes || wake_helper;
@@ -27538,9 +27561,11 @@ impl Host {
         if unmaps {
             self.graphics_send_scoped(crate::queues::SEND_TILES, false);
             // Order unmaps behind any in-flight `copy_queue` / `stream_copy_queue` uploads
-            // (e.g. `early_copy_kick` `pieces` copies) so `UpdateTileMappings(NULL)` never
-            // overlaps with active DMA into the same reserved buffer.
+            // (e.g. `early_copy_kick` `pieces` copies and `COPY_STREAM` virtual-mip maps/uploads)
+            // so `UpdateTileMappings(NULL)` never overlaps with active DMA into the same reserved
+            // buffer or texture (`id=1047`).
             self.behind_copies(crate::queues::GRAPHICS);
+            self.behind_upload_all(crate::queues::GRAPHICS);
         } else {
             if tiles_after_copies_enabled(self.is_amd()) {
                 self.behind_copies(crate::queues::GRAPHICS);
@@ -31199,16 +31224,42 @@ impl Host {
     }
 
     /// Moves the debug layer's messages into our log; returns the first
-    /// error among them.
+    /// error among them. Serialized via a process-wide mutex and capped per
+    /// drain so `larp-relay` and `larp-pipelines-*` never concurrently race
+    /// `DXGIDebug.dll` (`GetNumStoredMessages`/`GetMessage`/`ClearStoredMessages`).
     pub(crate) fn log_messages(&self) -> Option<String> {
+        let _guard = Self::infoqueue_drain_lock().lock().unwrap_or_else(|e| e.into_inner());
+        self.log_messages_locked()
+    }
+
+    /// Non-blocking variant of [`Self::log_messages`] for `larp-relay` and
+    /// pipeline worker threads: skips immediately if another thread is already
+    /// draining `ID3D12InfoQueue`, preventing `DXGIDebug.dll` lock stalls.
+    pub(crate) fn log_messages_try(&self) -> Option<String> {
+        let Ok(_guard) = Self::infoqueue_drain_lock().try_lock() else {
+            return None;
+        };
+        self.log_messages_locked()
+    }
+
+    #[inline]
+    fn infoqueue_drain_lock() -> &'static std::sync::Mutex<()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        &LOCK
+    }
+
+    fn log_messages_locked(&self) -> Option<String> {
+        const MAX_MESSAGES_PER_DRAIN: u64 = 128;
         let Some(queue) = &self.messages else {
             return None;
         };
         let mut first_error = None;
-        // SAFETY: each message is read into a buffer of the size the queue
-        // reports, then the queue is emptied.
+        // SAFETY: serialized by `INFOQUEUE_DRAIN_LOCK`; each message is read into a
+        // buffer of the size the queue reports, capped per drain, then emptied.
         unsafe {
-            for i in 0..queue.GetNumStoredMessages() {
+            let total = queue.GetNumStoredMessages();
+            let limit = total.min(MAX_MESSAGES_PER_DRAIN);
+            for i in 0..limit {
                 let mut size = 0;
                 if queue.GetMessage(i, None, &mut size).is_err() || size == 0 {
                     continue;
@@ -31226,17 +31277,28 @@ impl Host {
                     }
                 }
             }
-            queue.ClearStoredMessages();
+            if total > limit {
+                tracing::warn!(
+                    total,
+                    logged = limit,
+                    dropped = total - limit,
+                    "D3D12 debug layer: InfoQueue drain capped to avoid DXGIDebug stall"
+                );
+            }
+            if total > 0 {
+                queue.ClearStoredMessages();
+            }
         }
         first_error
     }
 
-    /// Suppresses benign `D3D12_MESSAGE_SEVERITY_INFO`/`MESSAGE` object-lifecycle spam
-    /// (which floods `DXGIDebug.dll` during 6,000+ PSO warmup while keeping 100% of
-    /// `CORRUPTION`/`ERROR`/`WARNING` diagnostics) and benign `id=926`
+    /// Suppresses benign `D3D12_MESSAGE_SEVERITY_INFO`/`MESSAGE` object-lifecycle spam,
+    /// benign warning `id=989` (`CheckFeatureSupport` deprecation spam), benign warning
+    /// `id=1356` (intentional barrier-only prelude command lists), and benign `id=926`
     /// (`D3D12_MESSAGE_ID_HEAP_ADDRESS_RANGE_INTERSECTS_MULTIPLE_BUFFERS`) when
     /// `cardmem::share_buffers()` intentionally aliases placed resources on shared
-    /// 128 MiB `poolheap` slabs (unless `LARP_D3D12_DEBUG_KEEP_926=1`).
+    /// 128 MiB `poolheap` slabs (unless `LARP_D3D12_DEBUG_KEEP_926=1`). Keeps 100% of
+    /// `CORRUPTION`/`ERROR` and all real `WARNING` diagnostics.
     fn configure_infoqueue_filters(&self) {
         let Some(queue) = &self.messages else {
             return;
@@ -31248,14 +31310,20 @@ impl Host {
         let share = crate::cardmem::share_buffers();
         let keep_env = std::env::var("LARP_D3D12_DEBUG_KEEP_926").ok();
         let filter_926 = should_filter_infoqueue_id_926(share, keep_env.as_deref());
-        let mut deny_ids = [D3D12_MESSAGE_ID_HEAP_ADDRESS_RANGE_INTERSECTS_MULTIPLE_BUFFERS];
+        let mut deny_ids = vec![
+            windows::Win32::Graphics::Direct3D12::D3D12_MESSAGE_ID(989),
+            windows::Win32::Graphics::Direct3D12::D3D12_MESSAGE_ID(1356),
+        ];
+        if filter_926 {
+            deny_ids.push(D3D12_MESSAGE_ID_HEAP_ADDRESS_RANGE_INTERSECTS_MULTIPLE_BUFFERS);
+        }
         let filter = D3D12_INFO_QUEUE_FILTER {
             AllowList: D3D12_INFO_QUEUE_FILTER_DESC::default(),
             DenyList: D3D12_INFO_QUEUE_FILTER_DESC {
                 NumSeverities: deny_severities.len() as u32,
                 pSeverityList: deny_severities.as_mut_ptr(),
-                NumIDs: if filter_926 { deny_ids.len() as u32 } else { 0 },
-                pIDList: if filter_926 { deny_ids.as_mut_ptr() } else { std::ptr::null_mut() },
+                NumIDs: deny_ids.len() as u32,
+                pIDList: deny_ids.as_mut_ptr(),
                 ..D3D12_INFO_QUEUE_FILTER_DESC::default()
             },
         };
@@ -31264,7 +31332,7 @@ impl Host {
             Ok(()) => tracing::info!(
                 filter_926,
                 id = D3D12_MESSAGE_ID_HEAP_ADDRESS_RANGE_INTERSECTS_MULTIPLE_BUFFERS.0,
-                "D3D12 InfoQueue: filtering INFO/MESSAGE object-lifecycle spam (keeping CORRUPTION/ERROR/WARNING){}",
+                "D3D12 InfoQueue: filtering INFO/MESSAGE + benign warnings id=989/1356 (keeping CORRUPTION/ERROR/real WARNINGs){}",
                 if filter_926 {
                     " + benign id=926 (share_buffers() active; set LARP_D3D12_DEBUG_KEEP_926=1 to keep)"
                 } else {
