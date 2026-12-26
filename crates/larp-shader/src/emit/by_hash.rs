@@ -2176,7 +2176,7 @@ fn scoped_gates_with_lowering(
     program: Option<&crate::NativeProgram>,
     sited: bool,
     l: &Lowering,
-) -> [(&'static str, bool); 33] {
+) -> [(&'static str, bool); 34] {
     scoped_gates_eval(
         h,
         program,
@@ -2194,7 +2194,7 @@ fn scoped_gates_eval(
     l: &Lowering,
     scene_opt_on: bool,
     tile_balance_on: bool,
-) -> [(&'static str, bool); 33] {
+) -> [(&'static str, bool); 34] {
     let all = program.is_none() || sited;
     let ms = program.as_ref().is_none_or(|p| {
         p.stage == crate::HwStage::Ms || matches!(p.io, crate::native::StageIo::Ms(_))
@@ -2270,6 +2270,7 @@ fn scoped_gates_eval(
         // (rules_for does not receive per-session `postfx::Strips`).
         ("emit/postfx.rs", false),
         ("emit/rayquery.rs", all),
+        ("emit/rect_vs.rs", super::rect_vs::is_zero_gs_rect_vs(h)),
         ("emit/sites.rs", all),
         ("emit/tile_balance.rs", tile_balance_on && h == TILE_BALANCE_HASH),
         // `V7-A7a`: `bvh_lift.rs` and `legacy/*` isolated to their active regimes/stages so
@@ -2298,7 +2299,7 @@ fn scoped_gates(
     program: Option<&crate::NativeProgram>,
     sited: bool,
     alike: bool,
-) -> [(&'static str, bool); 33] {
+) -> [(&'static str, bool); 34] {
     let mut l = lowering_for(h, &[]);
     l.alike = alike;
     scoped_gates_with_lowering(h, program, sited, &l)
@@ -2318,7 +2319,7 @@ pub(crate) fn scoped_gates_for_test(
     program: Option<&crate::NativeProgram>,
     sited: bool,
     alike: bool,
-) -> [(&'static str, bool); 33] {
+) -> [(&'static str, bool); 34] {
     scoped_gates(h, program, sited, alike)
 }
 

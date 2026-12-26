@@ -7,17 +7,18 @@ use std::collections::BTreeMap;
 /// Switches the translator reads that are keyed per program by
 /// `larp_shader::emit::by_hash::rules_for` instead of `larp_shader::SWITCHES`.
 const KEYED_PER_PROGRAM: &[&str] = &[
-    "LARP_DECAL_WHOLE",
-    "LARP_FOG_TILE_BOUNDS",
+    "LARP_BIG5_RULE_FIX",
     "LARP_GONE_ALL",
+    "LARP_HAZE_BLUR_INVARIANT",
+    "LARP_MIP_BIAS",
     "LARP_NO_VIGNETTE",
     "LARP_PHONE_SCREEN",
-    "LARP_RECOMPILE",
-    "LARP_SUBMERGED_VOLUME_COLUMNS",
-    "LARP_SUN_TILE_PACK",
+    "LARP_PROBE_TEMPORAL_32F",
+    "LARP_SAMPLER_SECONDARY_BIAS",
     "LARP_ULTRA_GI_REFLECTIONS",
     "LARP_VIEW_BASES",
-    "LARP_WAVE_WHOLE",
+    "LARP_W3_FOLIAGE_HIST",
+    "LARP_WHOLE_PLACES",
 ];
 
 /// Switches the crate reads that do not change standard translation output:
@@ -28,9 +29,14 @@ const NOT_TRANSLATION: &[&str] = &[
     "LARP_AUDIT_DIR",
     "LARP_AUDIT_MAX_WAVE",
     "LARP_AUDIT_OUT",
+    "LARP_BIG5_OUT_DIR",
+    "LARP_CACHE_DIR",
     "LARP_CORPUS",
     "LARP_D3D12_ADAPTER",
     "LARP_D3D12_DEBUG",
+    "LARP_DUMP_BVH_SITE",
+    "LARP_DUMP_SUN_DXIL",
+    "LARP_DUMP_UNK",
     "LARP_DXC_DIR",
     "LARP_DXC_DLL",
     "LARP_DXC_TEST_DXIL",
@@ -38,9 +44,12 @@ const NOT_TRANSLATION: &[&str] = &[
     "LARP_HDR_TEST_CORPUS",
     "LARP_HDR_TEST_MODE",
     "LARP_HDR_TEST_OUTPUT",
+    "LARP_INSPECT_SHADERS",
+    "LARP_MAX_PAIRS",
     "LARP_PASS_STATS",
     "LARP_PRINT_AFTER",
     "LARP_PROBE_ALL",
+    "LARP_PROFILE_SUN_HASH",
     "LARP_REPLAY_DIR",
     "LARP_SHADER_RULES_TABLES_DIGEST",
     "LARP_SHADER_SOURCES",
@@ -52,6 +61,11 @@ const NOT_TRANSLATION: &[&str] = &[
     "LARP_TEST_TOP_CS_OUT",
     "LARP_TEST_W14D8_EXPECT",
     "LARP_VERIFY",
+    "LARP_VERIFY_BVH_CATALOG",
+    "LARP_VERIFY_BVH_CORPUS_DIR",
+    "LARP_VERIFY_BVH_ONLY",
+    "LARP_VERIFY_BVH_VERBOSE",
+    "LARP_VERIFY_SUN_DXBC_DIR",
     "LARP_WARP",
 ];
 
@@ -60,9 +74,7 @@ const NOT_TRANSLATION: &[&str] = &[
 /// from `NOT_TRANSLATION` so they stay visible; remove each entry when
 /// `src/lib.rs` (or `rules_for`) covers it.
 const KNOWN_UNKEYED: &[&str] = &[
-    "LARP_EXCHANGE_PAIR",
     "LARP_OPT_BISECT",
-    "LARP_SCENE_OPT",
     "LARP_SHADER_SPECIALIZE",
 ];
 

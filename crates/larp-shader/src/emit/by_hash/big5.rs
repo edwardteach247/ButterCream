@@ -131,10 +131,10 @@ mod tests {
             assert_eq!(off_rule, Some(prior), "{h:016x}");
             assert_ne!(on_digest, off_digest, "kill-switch must yield distinct cache key for {h:016x}");
         }
-        // Unrelated hashes stay untouched (2561af95 stays LanePairs; c06aa621 already WaveWideMade; 191ecaed None).
+        // Unrelated hashes stay untouched (2561af95/c06aa621 now lowered barrier-free by w3_light_atlas_ptfx; 191ecaed None).
         with_big5_rule_fix(true, || {
-            assert_eq!(rule_for_host(0x2561_af95_77c4_7289, true), Some(Rule::LanePairs));
-            assert_eq!(rule_for_host(0xc06a_a621_12ff_ba4c, true), Some(Rule::WaveWideMade));
+            assert_eq!(rule_for_host(0x2561_af95_77c4_7289, true), None);
+            assert_eq!(rule_for_host(0xc06a_a621_12ff_ba4c, true), None);
             assert_eq!(rule_for_host(0x191e_caed_66ee_a3b1, true), None);
         });
     }

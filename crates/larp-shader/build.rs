@@ -48,6 +48,7 @@ const SCOPED_SOURCES: &[&str] = &[
     "emit/own_bits.rs",
     "emit/postfx.rs",
     "emit/rayquery.rs",
+    "emit/rect_vs.rs",
     "emit/sites.rs",
     "emit/tile_balance.rs",
 ];
