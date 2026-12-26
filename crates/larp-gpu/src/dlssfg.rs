@@ -3778,8 +3778,7 @@ fn trim_running_copies() {
         if pool.sets.is_empty() {
             return;
         }
-        let mut detached_now: Option<Vec<Arc<InputCopies>>> = None;
-        if pool.sets.len() <= 8 {
+        let detached_now: Vec<Arc<InputCopies>> = if pool.sets.len() <= 8 {
             let mut slots = [(false, pool.sets[0].made_for); 8];
             let count = pool.sets.len();
             for (i, pair) in pool.sets.iter().enumerate() {
@@ -3807,18 +3806,16 @@ fn trim_running_copies() {
             for &index in drop_idx[..drop_len].iter().rev() {
                 v.push(pool.sets.swap_remove(index));
             }
-            detached_now = Some(v);
+            v
         } else {
             let slots: Vec<_> = pool.sets.iter().map(|pair| (Arc::strong_count(pair) == 1, pair.made_for)).collect();
             let surplus = surplus_copies(&slots, pressure);
             if surplus.is_empty() {
                 return;
             }
-            detached_now = Some(
-                surplus.into_iter().rev().map(|index| pool.sets.swap_remove(index)).collect::<Vec<_>>(),
-            );
-        }
-        detached_now.unwrap()
+            surplus.into_iter().rev().map(|index| pool.sets.swap_remove(index)).collect()
+        };
+        detached_now
     };
     static SAID: AtomicBool = AtomicBool::new(false);
     if !SAID.swap(true, Relaxed) {
