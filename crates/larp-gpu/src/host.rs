@@ -44838,7 +44838,7 @@ impl Host {
             AsyncSubmitContext, AsyncSubmitRunMeta, RunBufferAccessSnap, RunSnapshot,
             build_dag_from_batches_with_runs, build_dag_from_run_snapshots,
             is_readonly_texture_layout, plan_submission_async_overlap,
-            with_cross_list_span_lookup,
+            try_early_out_async_overlap, with_cross_list_span_lookup,
         };
         let has_virtual_barriers = vb_batches.is_some_and(|b| b.iter().any(|g| !g.is_empty()));
         let ctx = AsyncSubmitContext {
@@ -44849,6 +44849,14 @@ impl Host {
             compute_queue_enabled: crate::queues::compute_queue(),
             has_virtual_barriers,
         };
+        // Short-circuit BEFORE allocating `run_meta`/`snaps`, taking `HostList` or
+        // `CROSS_LIST_STATE` locks, or building `RenderGraphDag` whenever `ctx` or an
+        // empty submission guarantees an early reject in `plan_submission_async_overlap`
+        // (zero wasted CPU on Maxwell/Pascal `one_queue`, disabled compute queue, or
+        // non-late/`own` submits, while preserving `already_on_compute_q` verification).
+        if let Some(early) = try_early_out_async_overlap(ctx, has_virtual_barriers || !runs.is_empty()) {
+            return early;
+        }
         let run_meta: Vec<AsyncSubmitRunMeta> = runs
             .iter()
             .map(|r| AsyncSubmitRunMeta {
