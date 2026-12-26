@@ -2052,7 +2052,7 @@ mod tests {
                 samples: 1,
                 swizzle: Swizzle::SW_64KB_S,
             },
-            // Thick 3D volume RGBA16F (8B elements, 64KB_D)
+            // Thick 3D volume RGBA16F (8B elements, 4KB_S)
             Desc {
                 dimension: Dimension::Tex3d,
                 width: 19,
@@ -2062,7 +2062,7 @@ mod tests {
                 element_bytes: 8,
                 block: 1,
                 samples: 1,
-                swizzle: Swizzle::SW_64KB_D,
+                swizzle: Swizzle::SW_4KB_S,
             },
         ];
 
