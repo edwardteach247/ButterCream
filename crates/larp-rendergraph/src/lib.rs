@@ -18,7 +18,7 @@ pub mod types;
 
 pub use alias::AliasPlanStats;
 pub use arena::{BitSet, FlatIdMap, PassArena, ResourceArena};
-pub use async_compute::{AsyncCostModel, AsyncPlanStats};
+pub use async_compute::{AsyncCostModel, AsyncPlanStats, is_proven_heavy_async_pass};
 pub use barriers::{BarrierSolveStats, solve_barriers, split_pair_legal};
 pub use bridge::{
     BridgeSolver, global_barrier_copy_common_safe, null_uav_to_global_barrier,

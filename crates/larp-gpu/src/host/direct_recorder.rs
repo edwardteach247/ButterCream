@@ -58,6 +58,9 @@ static STATS_BAPHOMET_LOOSE_SPLITS: AtomicU64 = AtomicU64::new(0);
 static STATS_BAPHOMET_INLINE_LABELS: AtomicU64 = AtomicU64::new(0);
 static STATS_DESC_REBINDS: AtomicU64 = AtomicU64::new(0);
 static STATS_PRELUDE_SEGMENTS: AtomicU64 = AtomicU64::new(0);
+static STATS_PASS_SUMMARIES_FED_RG: AtomicU64 = AtomicU64::new(0);
+static STATS_FRAMES_OBSERVED: AtomicU64 = AtomicU64::new(0);
+static STATS_LAST_FRAME: AtomicU64 = AtomicU64::new(0);
 static STATS_LAST_LOG_MS: AtomicU64 = AtomicU64::new(0);
 
 static BAPHOMET_LIST_SHARDS: [Mutex<Option<FastMap<u64, u8>>>; BAPHOMET_SHARD_COUNT] =
@@ -90,6 +93,8 @@ pub(crate) struct DirectRecorderStats {
     pub(crate) baphomet_inline_labels: u64,
     pub(crate) desc_rebinds: u64,
     pub(crate) prelude_segments: u64,
+    pub(crate) pass_summaries_fed_rg: u64,
+    pub(crate) frames_observed: u64,
 }
 
 /// Default-ON burn-in kill-switch `LARP_DIRECT_SEG_RECORDER=0|1` (default `1`).
@@ -374,14 +379,31 @@ pub(crate) fn note_logical_list(input: &SegmentBoundaryInput) {
 }
 
 /// Flushes the calling submit thread's [`PassSummary`] sidecar at the end of a
-/// `Host::submit` call and accumulates Stage 0 counters in one atomic pass.
+/// `Host::submit` call, forwards emitted 64-byte [`PassSummary`] headers to
+/// `barriers::graph` for RenderGraph cross-segment tracking (`NS3-3.1`/`NS3-3.2`),
+/// and accumulates Stage 0 counters in one atomic pass.
 #[inline]
 pub(crate) fn finish_submission() -> usize {
+    let cur_frame = crate::frame::current();
+    if cur_frame != 0 {
+        let prev = STATS_LAST_FRAME.load(Ordering::Relaxed);
+        if cur_frame > prev
+            && STATS_LAST_FRAME
+                .compare_exchange(prev, cur_frame, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+        {
+            STATS_FRAMES_OBSERVED.fetch_add(1, Ordering::Relaxed);
+        }
+    }
     SUBMIT_PLANNER
         .try_with(|cell| {
             let mut plan = cell.borrow_mut();
             let _ = plan.flush();
             let summary_count = plan.summaries.len();
+            if summary_count > 0 {
+                crate::barriers::graph::note_direct_recorder_summaries(&plan.summaries);
+                STATS_PASS_SUMMARIES_FED_RG.fetch_add(summary_count as u64, Ordering::Relaxed);
+            }
             let closes = std::mem::take(&mut plan.physical_closes);
             let absorbed = std::mem::take(&mut plan.logical_absorbed);
             let rebinds = std::mem::take(&mut plan.desc_rebinds_after_split);
@@ -429,6 +451,8 @@ pub(crate) fn stats() -> DirectRecorderStats {
         baphomet_inline_labels: STATS_BAPHOMET_INLINE_LABELS.load(Ordering::Relaxed),
         desc_rebinds: STATS_DESC_REBINDS.load(Ordering::Relaxed),
         prelude_segments: STATS_PRELUDE_SEGMENTS.load(Ordering::Relaxed),
+        pass_summaries_fed_rg: STATS_PASS_SUMMARIES_FED_RG.load(Ordering::Relaxed),
+        frames_observed: STATS_FRAMES_OBSERVED.load(Ordering::Relaxed),
     }
 }
 
@@ -449,11 +473,18 @@ pub(crate) fn maybe_log_stats() {
     }
     let s = stats();
     let pool = SEGMENT_POOL.lock().unwrap_or_else(|e| e.into_inner()).stats();
+    let closes_per_frame = if s.frames_observed > 0 {
+        s.physical_closes as f64 / s.frames_observed as f64
+    } else {
+        0.0
+    };
     tracing::info!(
         target: "larp_gpu::direct_recorder",
         direct_seg_physical_closes = s.physical_closes,
+        direct_seg_closes_per_frame = format_args!("{closes_per_frame:.2}"),
         direct_seg_logical_absorbed = s.logical_absorbed,
         direct_seg_pass_summaries = s.pass_summaries,
+        direct_seg_pass_summaries_fed_rg = s.pass_summaries_fed_rg,
         direct_seg_qi_elided = s.qi_elided,
         direct_seg_baphomet_suppressed = s.baphomet_suppressed,
         direct_seg_baphomet_loose = s.baphomet_loose_splits,
@@ -464,10 +495,12 @@ pub(crate) fn maybe_log_stats() {
         pool_reused = pool.reused,
         pool_in_flight = pool.in_flight,
         pool_idle = pool.idle_total,
-        "direct_recorder: physical_closes={} logical_absorbed={} pass_summaries={} qi_elided={} baphomet_suppressed={} baphomet_loose={} baphomet_labels={} desc_rebinds={} prelude_segs={}",
+        "direct_recorder: physical_closes={} ({:.2}/f) logical_absorbed={} pass_summaries={} fed_rg={} qi_elided={} baphomet_suppressed={} baphomet_loose={} baphomet_labels={} desc_rebinds={} prelude_segs={}",
         s.physical_closes,
+        closes_per_frame,
         s.logical_absorbed,
         s.pass_summaries,
+        s.pass_summaries_fed_rg,
         s.qi_elided,
         s.baphomet_suppressed,
         s.baphomet_loose_splits,
@@ -519,6 +552,7 @@ mod tests {
         assert!(after.physical_closes >= before.physical_closes + 1);
         assert!(after.logical_absorbed >= before.logical_absorbed + 10);
         assert!(after.pass_summaries >= before.pass_summaries + 1);
+        assert!(after.pass_summaries_fed_rg >= before.pass_summaries_fed_rg + 1);
     }
 
     #[test]

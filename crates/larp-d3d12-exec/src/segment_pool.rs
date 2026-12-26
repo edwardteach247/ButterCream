@@ -916,10 +916,21 @@ impl GpuSink for RecordingSummarySink {
 }
 
 /// Live D3D12 production [`GpuSink`] backed by [`SegmentPool`].
+///
+/// Enforces the exact same invariants as [`SegmentPlanState`]:
+/// - `1` open physical `CommandList7` segment per worker absorbing Baphomet
+///   rotations and unawaited progress-word writes inline (`0` `SYNC_ALL` barriers),
+/// - soft logical-list budget (`DEFAULT_MAX_LOGICAL_PER_SEGMENT`) targeting `8-20`
+///   physical closes per frame,
+/// - explicit descriptor-heap rebind across every hard queue-wait split
+///   (`113-build-z3r0 ac37376`), and
+/// - cached `CommandList2/4/6/7/10` vtable accessors (`W20C-4`, `0` per-draw `QI`).
 pub struct DirectD3d12Sink<'a> {
     device: &'a ID3D12Device,
     pool: &'a mut SegmentPool,
     open: Option<PooledSegment>,
+    max_logical_per_segment: u32,
+    pending_fence: u64,
     summaries: Vec<PassSummary>,
     closed_lists: Vec<ID3D12CommandList>,
     pending_desc_rebind: bool,
@@ -931,10 +942,23 @@ impl<'a> DirectD3d12Sink<'a> {
             device,
             pool,
             open: None,
+            max_logical_per_segment: DEFAULT_MAX_LOGICAL_PER_SEGMENT,
+            pending_fence: 0,
             summaries: Vec::new(),
             closed_lists: Vec::new(),
             pending_desc_rebind: false,
         }
+    }
+
+    #[inline]
+    pub fn with_max_logical_per_segment(mut self, max_logical: u32) -> Self {
+        self.max_logical_per_segment = max_logical.max(1);
+        self
+    }
+
+    #[inline]
+    pub fn set_retirement_fence(&mut self, fence: u64) {
+        self.pending_fence = fence;
     }
 
     #[inline]
@@ -943,8 +967,61 @@ impl<'a> DirectD3d12Sink<'a> {
     }
 
     #[inline]
+    pub fn open_segment(&self) -> Option<&PooledSegment> {
+        self.open.as_ref()
+    }
+
+    #[inline]
+    pub fn cached_list2(&self) -> Option<&ID3D12GraphicsCommandList2> {
+        self.open.as_ref().and_then(PooledSegment::cached_list2)
+    }
+
+    #[inline]
+    pub fn cached_list4(&self) -> Option<&ID3D12GraphicsCommandList4> {
+        self.open.as_ref().and_then(PooledSegment::cached_list4)
+    }
+
+    #[inline]
+    pub fn cached_list6(&self) -> Option<&ID3D12GraphicsCommandList6> {
+        self.open.as_ref().and_then(PooledSegment::cached_list6)
+    }
+
+    #[inline]
+    pub fn cached_list7(&self) -> Option<&ID3D12GraphicsCommandList7> {
+        self.open.as_ref().map(|s| &s.list7)
+    }
+
+    #[inline]
+    pub fn cached_list10(&self) -> Option<&ID3D12GraphicsCommandList10> {
+        self.open.as_ref().and_then(PooledSegment::cached_list10)
+    }
+
+    #[inline]
+    pub fn pending_desc_rebind(&self) -> bool {
+        self.pending_desc_rebind
+    }
+
+    #[inline]
     pub fn take_closed_lists(&mut self) -> Vec<ID3D12CommandList> {
         core::mem::take(&mut self.closed_lists)
+    }
+
+    /// Emits an inline Baphomet `0x04ED_4670` unawaited progress-word write onto
+    /// the open physical segment without closing it (`0` `SYNC_ALL` barriers).
+    pub fn write_buffer_immediate_inline(
+        &mut self,
+        dst_gpu_va: u64,
+        value: u32,
+        mode: i32,
+    ) -> bool {
+        let Some(seg) = self.open.as_mut() else {
+            return false;
+        };
+        let wrote = seg.write_buffer_immediate_inline(dst_gpu_va, value, mode);
+        if wrote {
+            self.pool.record_baphomet_label();
+        }
+        wrote
     }
 
     /// Rebinds live descriptor heaps onto the open segment when changed or after
@@ -978,15 +1055,49 @@ impl GpuSink for DirectD3d12Sink<'_> {
     }
 
     fn absorb_logical(&mut self, input: &SegmentBoundaryInput) -> Result<(), Self::Error> {
+        if input.is_released
+            || (input.is_empty_untouched
+                && !input.raw_ends_at_write
+                && !input.has_queue_job
+                && !input.has_rt_boundary
+                && !input.baphomet_unawaited_label)
+        {
+            return Ok(());
+        }
+
+        let baphomet_rot =
+            input.baphomet_loose_rotation && !input.has_queue_job && !input.has_rt_boundary;
+        let baphomet_lbl = input.baphomet_unawaited_label
+            && !input.has_queue_job
+            && !input.has_rt_boundary
+            && !input.requires_queue_wait_split;
+
+        let split_before = self.open.as_ref().and_then(|seg| {
+            if seg.queue_kind != input.queue_kind {
+                Some((BatchSplitReason::QueueChange, true))
+            } else if input.requires_queue_wait_split {
+                Some((BatchSplitReason::FenceWait, true))
+            } else if !baphomet_rot
+                && !baphomet_lbl
+                && seg.summary.logical_lists >= self.max_logical_per_segment
+            {
+                Some((BatchSplitReason::Budget, false))
+            } else {
+                None
+            }
+        });
+        if let Some((reason, needs_rebind)) = split_before {
+            let _ = self.close_segment(reason, needs_rebind, self.pending_fence)?;
+        }
+
         if self.open.is_none() {
             let _ = self.open_segment(input.queue_kind)?;
         }
-        let baphomet_inline =
-            u16::from(input.baphomet_loose_rotation) + u16::from(input.baphomet_unawaited_label);
-        if input.baphomet_loose_rotation {
+        let baphomet_inline = u16::from(baphomet_rot) + u16::from(baphomet_lbl);
+        if baphomet_rot {
             self.pool.record_baphomet_rotation();
         }
-        if input.baphomet_unawaited_label {
+        if baphomet_lbl {
             self.pool.record_baphomet_label();
         }
         if let Some(seg) = self.open.as_mut() {
@@ -1001,6 +1112,17 @@ impl GpuSink for DirectD3d12Sink<'_> {
                 input.write_mask,
                 baphomet_inline,
             );
+        }
+
+        let effective_ends_at_write = input.raw_ends_at_write && !baphomet_lbl;
+        if input.has_queue_job || input.has_rt_boundary || effective_ends_at_write {
+            let reason = if input.has_queue_job || input.has_rt_boundary {
+                BatchSplitReason::ExecSplit
+            } else {
+                BatchSplitReason::FenceSignal
+            };
+            let needs_rebind = input.has_queue_job || input.has_rt_boundary;
+            let _ = self.close_segment(reason, needs_rebind, self.pending_fence)?;
         }
         Ok(())
     }
@@ -1057,6 +1179,52 @@ impl GpuSink for DirectD3d12Sink<'_> {
 
     fn pass_summaries(&self) -> &[PassSummary] {
         &self.summaries
+    }
+}
+
+/// Multi-worker segment planner maintaining `1` open physical segment per active
+/// RAGE recording worker (`NS3-3.1`), targeting `8-20` physical closes/frame when
+/// absorbing Baphomet rotations & immediate progress writes inline.
+#[derive(Clone, Debug)]
+pub struct MultiWorkerSegmentPlanner {
+    workers: Vec<SegmentPlanState>,
+}
+
+impl MultiWorkerSegmentPlanner {
+    pub fn new(worker_count: usize, max_logical_per_segment: u32) -> Self {
+        let count = worker_count.clamp(1, 16);
+        let mut workers = Vec::with_capacity(count);
+        for _ in 0..count {
+            workers.push(SegmentPlanState::new(max_logical_per_segment));
+        }
+        Self { workers }
+    }
+
+    #[inline]
+    pub fn worker_count(&self) -> usize {
+        self.workers.len()
+    }
+
+    #[inline]
+    pub fn step_worker(&mut self, worker_idx: usize, input: &SegmentBoundaryInput) -> SegmentAction {
+        let idx = worker_idx % self.workers.len();
+        self.workers[idx].step(input)
+    }
+
+    /// Flushes all open worker segments in worker order and returns all emitted
+    /// 64-byte [`PassSummary`] headers + total physical closes.
+    pub fn flush_frame(&mut self, out_summaries: &mut Vec<PassSummary>) -> u64 {
+        out_summaries.clear();
+        let mut total_closes = 0u64;
+        for w in &mut self.workers {
+            let _ = w.flush();
+            out_summaries.extend_from_slice(&w.summaries);
+            total_closes = total_closes.saturating_add(w.physical_closes);
+            debug_assert_eq!(w.sync_all_barriers_emitted, 0);
+            w.physical_closes = 0;
+            w.clear();
+        }
+        total_closes
     }
 }
 
@@ -1214,5 +1382,37 @@ mod tests {
         assert_eq!(out, vec!["four", "seven"]);
         assert_eq!(tr.drain_completed(10, |x| out.push(x)), 2);
         assert_eq!(out, vec!["four", "seven", "ten", "ten-b"]);
+    }
+
+    #[test]
+    fn eight_worker_frame_absorbs_256_logical_lists_into_8_to_20_physical_closes() {
+        let mut frame = MultiWorkerSegmentPlanner::new(8, DEFAULT_MAX_LOGICAL_PER_SEGMENT);
+        for i in 0..256u32 {
+            let worker = (i as usize) % 8;
+            let _ = frame.step_worker(
+                worker,
+                &SegmentBoundaryInput {
+                    queue_kind: SegmentQueueKind::Direct,
+                    draws: 10,
+                    barriers: 1,
+                    first_layout_hash: 0x3000 + u64::from(i),
+                    final_layout_hash: 0x4000 + u64::from(i),
+                    baphomet_loose_rotation: i % 4 == 0,
+                    baphomet_unawaited_label: i % 6 == 0,
+                    raw_ends_at_write: i % 6 == 0,
+                    view_heap_ptr: 0x1000_0000,
+                    ..Default::default()
+                },
+            );
+        }
+        let mut summaries = Vec::new();
+        let closes = frame.flush_frame(&mut summaries);
+        assert!(
+            (8..=20).contains(&closes),
+            "expected 8..=20 physical closes across 8 workers, got {closes}"
+        );
+        assert_eq!(summaries.len() as u64, closes);
+        let total_logical: u32 = summaries.iter().map(|s| s.logical_lists).sum();
+        assert_eq!(total_logical, 256);
     }
 }

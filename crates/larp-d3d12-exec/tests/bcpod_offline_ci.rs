@@ -391,3 +391,79 @@ fn bcpod_end_to_end_null_gpu_ci_pipeline_runs_under_1s() {
     assert!(metrics.clears_elided > 0, "expected discard full-overwrite clear elision");
     assert!(metrics.sync_splits_hoisted >= 1 || metrics.async_windows >= 1, "expected SYNC_SPLIT or async compute offload");
 }
+
+#[test]
+fn bcpod_direct_segmented_recorder_and_bridges_run_under_50ms() {
+    use larp_d3d12_exec::{
+        DEFAULT_MAX_LOGICAL_PER_SEGMENT, MultiWorkerSegmentPlanner, SegmentBoundaryInput,
+        SegmentQueueKind,
+    };
+    use larp_rendergraph::{
+        BridgeSolver, ByteRange, ResourceId, SegmentBoundary, SegmentResourceTouch,
+        SubresourceRange,
+    };
+
+    let t0 = Instant::now();
+    let mut workers = MultiWorkerSegmentPlanner::new(8, DEFAULT_MAX_LOGICAL_PER_SEGMENT);
+    for i in 0..256u32 {
+        let _ = workers.step_worker(
+            (i as usize) % 8,
+            &SegmentBoundaryInput {
+                queue_kind: SegmentQueueKind::Direct,
+                draws: 8,
+                barriers: 1,
+                baphomet_loose_rotation: i % 3 == 0,
+                baphomet_unawaited_label: i % 5 == 0,
+                raw_ends_at_write: i % 5 == 0,
+                view_heap_ptr: 0xFEED_0000,
+                ..Default::default()
+            },
+        );
+    }
+    let mut summaries = Vec::new();
+    let closes = workers.flush_frame(&mut summaries);
+    assert!((8..=20).contains(&closes), "got {closes} physical closes");
+
+    // Solve cross-segment BoundaryBridgeLists across all emitted segments with 0 SYNC_ALL.
+    let rt = ResourceId(0);
+    let initial = [(rt, ResourceKind::TextureRtDs, ResourceLayout::Common)];
+    let segs: Vec<SegmentBoundary> = summaries
+        .iter()
+        .enumerate()
+        .map(|(idx, s)| {
+            let is_rt = idx % 2 == 0;
+            let touch = SegmentResourceTouch {
+                resource: rt,
+                kind: ResourceKind::TextureRtDs,
+                range: SubresourceRange::ALL,
+                byte_range: ByteRange::ALL,
+                sync: if is_rt { sync::RENDER_TARGET } else { sync::PIXEL_SHADING },
+                access: if is_rt { access::RENDER_TARGET } else { access::SHADER_RESOURCE },
+                layout: if is_rt {
+                    ResourceLayout::RenderTarget
+                } else {
+                    ResourceLayout::ShaderResource
+                },
+                is_write: is_rt,
+                discard: false,
+            };
+            SegmentBoundary {
+                segment_id: s.segment_id as u32,
+                kind: PassKind::Graphics,
+                first_touches: vec![touch],
+                final_touches: vec![touch],
+                ..Default::default()
+            }
+        })
+        .collect();
+    let mut solver = BridgeSolver::new();
+    let mut bridges = Vec::new();
+    solver.solve_segments_into(&initial, &segs, &mut bridges);
+    assert!(!bridges.is_empty());
+    assert!(bridges.iter().all(|b| !b.has_sync_all_drain()));
+    let elapsed = t0.elapsed();
+    assert!(
+        elapsed.as_millis() < 50,
+        "NS3-3.1/3.2 .bcpod Null-GPU CI must stay <50 ms, took {elapsed:?}"
+    );
+}

@@ -175,9 +175,9 @@ pub(crate) fn is_active() -> bool {
 }
 
 /// Parses `LARP_GUEST_ASYNC_BESIDE`:
-/// - unset / `""` / `"0"` / `"off"` / `"false"` / `"no"` -> `None` (default opt-in)
-/// - `"1"` / `"true"` / `"yes"` -> `Some(vec![good_kinds])` (`0x5C43`)
-/// - `"on"` -> `Some(vec![all_kinds])` (`0xDE4F`)
+/// - `""` / `"0"` / `"off"` / `"false"` / `"no"` -> `None` (explicitly disabled)
+/// - `"1"` / `"true"` / `"yes"` / `"good"` -> `Some(vec![good_kinds])` (`0x5C43` ONLY)
+/// - `"on"` / `"all"` -> `Some(vec![all_kinds])` (`0xDE4F`)
 /// - hex mask or `+`-separated stretch schedule (e.g. `"on+00+5c43"`) -> parsed masks `& all_kinds`
 pub(crate) fn asked(said: &str, all: u32, good: u32) -> Option<Vec<u32>> {
     let parse_one = |one: &str| match one.trim() {
@@ -193,28 +193,78 @@ pub(crate) fn asked(said: &str, all: u32, good: u32) -> Option<Vec<u32>> {
     }
 }
 
-/// Pure env parser honoring both `LARP_GUEST_ASYNC_BESIDE` and the global
-/// permanent `LARP_ASYNC_COMPUTE=0` safety kill-switch.
+#[inline]
+fn is_env_disabled(val: Option<&str>) -> bool {
+    val.is_some_and(|v| {
+        matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+    })
+}
+
+#[inline]
+fn is_env_enabled(val: Option<&str>) -> bool {
+    val.is_some_and(|v| {
+        matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
+    })
+}
+
+/// Pure env parser for `NS3-3.2`:
+/// - Default-ON with `good_kinds` (`0x5C43` compute kinds ONLY — keeping lighting
+///   `0x4 | 0x8 | 0x8000` strictly on `GRAPHICS`, NEVER `engine/halves.rs`!).
+/// - Disabled cleanly by the permanent safety kill-switch `LARP_ASYNC_COMPUTE=0`,
+///   the burn-in kill-switch `LARP_GUEST_ASYNC_BESIDE=0`, `LARP_ONE_QUEUE=1`, or
+///   `LARP_COMPUTE_QUEUE=direct|0|off`.
+pub(crate) fn requested_kinds_with_queues(
+    beside_val: Option<&str>,
+    async_compute_val: Option<&str>,
+    one_queue_val: Option<&str>,
+    compute_queue_val: Option<&str>,
+    all: u32,
+    good: u32,
+) -> Option<Vec<u32>> {
+    if is_env_disabled(async_compute_val) || is_env_enabled(one_queue_val) {
+        return None;
+    }
+    if compute_queue_val.is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "direct" | "0" | "off" | "false" | "no"
+        )
+    }) {
+        return None;
+    }
+    match beside_val {
+        None => Some(vec![good & all]),
+        Some(raw) => asked(raw, all, good),
+    }
+}
+
+/// Pure env parser honoring both `LARP_GUEST_ASYNC_BESIDE` (default ON -> `0x5C43`)
+/// and the global permanent `LARP_ASYNC_COMPUTE=0` safety kill-switch.
 pub(crate) fn requested_kinds_from(
     beside_val: Option<&str>,
     async_compute_val: Option<&str>,
     all: u32,
     good: u32,
 ) -> Option<Vec<u32>> {
-    if async_compute_val.is_some_and(|v| {
-        matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
-    }) {
-        return None;
-    }
-    asked(beside_val?, all, good)
+    requested_kinds_with_queues(beside_val, async_compute_val, None, None, all, good)
 }
 
-/// Reads `LARP_GUEST_ASYNC_BESIDE` from the process environment (default opt-in OFF),
-/// honoring `LARP_ASYNC_COMPUTE=0` as a global safety kill-switch.
+/// Reads `LARP_GUEST_ASYNC_BESIDE` from the process environment (default ON with
+/// `0x5C43` compute kinds ONLY), honoring `LARP_ASYNC_COMPUTE=0`, `LARP_ONE_QUEUE=1`,
+/// and `LARP_COMPUTE_QUEUE=direct` safety kill-switches.
 pub(crate) fn requested_kinds(all: u32, good: u32) -> Option<Vec<u32>> {
     let beside = std::env::var("LARP_GUEST_ASYNC_BESIDE").ok();
     let global_async = std::env::var("LARP_ASYNC_COMPUTE").ok();
-    requested_kinds_from(beside.as_deref(), global_async.as_deref(), all, good)
+    let one_queue = std::env::var("LARP_ONE_QUEUE").ok();
+    let compute_queue = std::env::var("LARP_COMPUTE_QUEUE").ok();
+    requested_kinds_with_queues(
+        beside.as_deref(),
+        global_async.as_deref(),
+        one_queue.as_deref(),
+        compute_queue.as_deref(),
+        all,
+        good,
+    )
 }
 
 /// Number of spare secondary contexts available for lending given `total_contexts`
@@ -944,9 +994,23 @@ mod tests {
         assert_eq!(asked("0x40", ALL, GOOD), Some(vec![0x40]));
         assert_eq!(asked("on+00+5c43", ALL, GOOD), Some(vec![ALL, 0, GOOD]));
         assert_eq!(asked("4+xyz", ALL, GOOD), None);
-        // Global `LARP_ASYNC_COMPUTE=0` safety kill-switch disables lending cleanly.
+        // Default zero-ExtraEnv run activates `0x5C43` compute kinds ONLY (never lighting!).
+        assert_eq!(requested_kinds_from(None, None, ALL, GOOD), Some(vec![GOOD]));
+        assert_eq!(
+            requested_kinds_from(None, None, ALL, GOOD).unwrap()[0] & (0x4 | 0x8 | 0x8000),
+            0,
+            "default 0x5C43 mask must exclude lighting kinds 0x4|0x8|0x8000"
+        );
+        // Global `LARP_ASYNC_COMPUTE=0`, `LARP_GUEST_ASYNC_BESIDE=0`, `LARP_ONE_QUEUE=1`,
+        // and `LARP_COMPUTE_QUEUE=direct` safety kill-switches all disable lending cleanly.
+        assert_eq!(requested_kinds_from(None, Some("0"), ALL, GOOD), None);
+        assert_eq!(requested_kinds_from(Some("0"), None, ALL, GOOD), None);
+        assert_eq!(requested_kinds_from(Some("off"), None, ALL, GOOD), None);
         assert_eq!(requested_kinds_from(Some("1"), Some("0"), ALL, GOOD), None);
         assert_eq!(requested_kinds_from(Some("1"), Some("off"), ALL, GOOD), None);
+        assert_eq!(requested_kinds_with_queues(None, None, Some("1"), None, ALL, GOOD), None);
+        assert_eq!(requested_kinds_with_queues(None, None, None, Some("direct"), ALL, GOOD), None);
+        assert_eq!(requested_kinds_with_queues(None, None, Some("0"), Some("compute"), ALL, GOOD), Some(vec![GOOD]));
         assert_eq!(requested_kinds_from(Some("1"), Some("1"), ALL, GOOD), Some(vec![GOOD]));
         assert_eq!(requested_kinds_from(Some("good"), None, ALL, GOOD), Some(vec![GOOD]));
         assert_eq!(

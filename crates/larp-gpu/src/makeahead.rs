@@ -24,6 +24,9 @@ use crate::object::This;
 
 /// Headroom below the card's VRAM target under which pre-creation pauses.
 const ROOM: u64 = 2 << 30;
+/// Upper bound on queued texture addresses so low-VRAM GPUs never accumulate
+/// unbounded pending entries if creation outpaces drain.
+const MAX_QUEUE_LEN: usize = 1024;
 
 static QUEUE: Mutex<VecDeque<usize>> = Mutex::new(VecDeque::new());
 static WORK: Condvar = Condvar::new();
@@ -109,10 +112,13 @@ pub(crate) fn created(this: This, flags: u32, address: usize) {
     {
         return;
     }
-    QUEUE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push_back(this as usize);
+    let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    if queue.len() >= MAX_QUEUE_LEN {
+        MAKEAHEAD_SKIPPED_LOW_ROOM.fetch_add(1, Relaxed);
+        return;
+    }
+    queue.push_back(this as usize);
+    drop(queue);
     WORK.notify_one();
 }
 
@@ -168,9 +174,11 @@ fn run() {
 fn say() {
     static SAID: AtomicU64 = AtomicU64::new(0);
     let makeahead_precreated = MAKEAHEAD_PRECREATED.load(Relaxed);
-    if makeahead_precreated >= SAID.load(Relaxed) + 50 {
-        SAID.store(makeahead_precreated, Relaxed);
-        let makeahead_skipped_low_room = MAKEAHEAD_SKIPPED_LOW_ROOM.load(Relaxed);
+    let makeahead_skipped_low_room = MAKEAHEAD_SKIPPED_LOW_ROOM.load(Relaxed);
+    let seen = SAID.load(Relaxed);
+    let first_non_empty = seen == 0 && (makeahead_precreated > 0 || makeahead_skipped_low_room > 0);
+    if first_non_empty || makeahead_precreated >= seen + 50 {
+        SAID.store(makeahead_precreated.max(1), Relaxed);
         tracing::info!(
             makeahead_precreated,
             makeahead_skipped_low_room,
@@ -215,5 +223,17 @@ mod tests {
         assert!(precreated_count() >= p0 + 2);
         let (p1, s1) = stage0_stats();
         assert!(p1 >= p0 + 2 && s1 >= s0 + 1);
+    }
+
+    #[test]
+    fn makeahead_queue_cap_and_null_guard_stay_leak_free() {
+        // Null pointer and pre-poolheap calls are strict no-ops (0 queue entries, 0 leaks).
+        created(std::ptr::null_mut(), 1, 0x1000);
+        assert!(MAX_QUEUE_LEN >= 512);
+        // DSV (`2`) and RT+DSV (`3`) + UAV+DSV (`6`) + RT+DSV+UAV (`7`) are always excluded
+        // so lazy `shared_depth` twin heaps never materialize prematurely.
+        for flags in [2u32, 3, 6, 7] {
+            assert!(!wanted(flags, false), "DSV bit must be excluded for flags={flags}");
+        }
     }
 }

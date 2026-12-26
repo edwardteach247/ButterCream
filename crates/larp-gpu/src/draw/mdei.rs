@@ -652,26 +652,32 @@ impl State {
         }
         self.mdei_run.direct = false;
         if corner_vpg != 0 {
-            if allow_pass_hoist && !p.window_visibility_barrier && !(p.any_uav_writes || p.any_stores) {
-                self.mdei_run.pass_hoist = true;
-                self.mdei_run.inline_gather = false;
-                if self.pass_boundary_epoch == u64::MAX {
-                    self.pass_boundary_epoch = list.indirect_epoch();
-                }
-            } else {
-                self.mdei_run.inline_gather = true;
-                self.mdei_run.pass_hoist = false;
+            let (use_pass_hoist, use_inline) = select_mdei_gather_mode(
+                corner_vpg,
+                hazard_after_prep,
+                allow_pass_hoist,
+                allow_inline,
+                p.any_uav_writes || p.any_stores,
+                p.window_visibility_barrier,
+            );
+            self.mdei_run.pass_hoist = use_pass_hoist;
+            self.mdei_run.inline_gather = use_inline;
+            if use_pass_hoist && self.pass_boundary_epoch == u64::MAX {
+                self.pass_boundary_epoch = list.indirect_epoch();
             }
         } else if hazard_after_prep {
-            if allow_pass_hoist && !allow_inline {
-                self.mdei_run.pass_hoist = true;
-                self.mdei_run.inline_gather = false;
-                if self.pass_boundary_epoch == u64::MAX {
-                    self.pass_boundary_epoch = list.indirect_epoch();
-                }
-            } else {
-                self.mdei_run.inline_gather = true;
-                self.mdei_run.pass_hoist = false;
+            let (use_pass_hoist, use_inline) = select_mdei_gather_mode(
+                0,
+                true,
+                allow_pass_hoist,
+                allow_inline,
+                p.any_uav_writes || p.any_stores,
+                p.window_visibility_barrier,
+            );
+            self.mdei_run.pass_hoist = use_pass_hoist;
+            self.mdei_run.inline_gather = use_inline;
+            if use_pass_hoist && self.pass_boundary_epoch == u64::MAX {
+                self.pass_boundary_epoch = list.indirect_epoch();
             }
         } else {
             self.mdei_run.inline_gather = false;
@@ -920,12 +926,20 @@ impl State {
                             && let Some(src_buf_idx) = self.mdei_run.intern_buf_raw(bounded_raw as usize)
                         {
                             if hazard_now && !self.mdei_run.inline_gather {
-                                if allow_pass_hoist && (corner_vpg != 0 || !allow_inline) {
+                                let (use_pass_hoist, use_inline) = select_mdei_gather_mode(
+                                    corner_vpg,
+                                    true,
+                                    allow_pass_hoist,
+                                    allow_inline,
+                                    p.any_uav_writes || p.any_stores,
+                                    p.window_visibility_barrier,
+                                );
+                                if use_pass_hoist {
                                     self.mdei_run.pass_hoist = true;
                                     if self.pass_boundary_epoch == u64::MAX {
                                         self.pass_boundary_epoch = list.indirect_epoch();
                                     }
-                                } else {
+                                } else if use_inline {
                                     self.mdei_run.inline_gather = true;
                                     self.mdei_run.pass_hoist = false;
                                 }
@@ -4582,12 +4596,45 @@ pub(super) fn mdei_pass_hoist_mode() -> PassHoistMode {
     #[cold]
     #[inline(never)]
     fn init() -> PassHoistMode {
-        let mode = parse_pass_hoist_mode(true, None);
+        let raw = std::env::var("LARP_MDEI_PASS_HOIST").ok();
+        let mode = parse_pass_hoist_mode(true, raw.as_deref());
         MODE.store(mode as u8, Ordering::Relaxed);
-        tracing::info!(?mode, "draw: MDEI pass hoist mode (LARP_MDEI_PASS_HOIST, V6-E2)");
+        tracing::info!(?mode, "draw: MDEI pass hoist mode (LARP_MDEI_PASS_HOIST, NS3-3.2)");
         mode
     }
     init()
+}
+
+/// Selects `(use_pass_hoist, use_inline_gather)` for an MDEI run so whole-pass
+/// `LARP_MDEI_PASS_HOIST=prepass` hoisting cleanly takes priority for non-UAV
+/// draws before Draw #0, while `6b8a69e6` `LARP_CORNER_MDEI_UAV_INLINE` keeps
+/// UAV/store `CornerVs` draws strictly on non-reordered `inline_gather` (`NS3-3.2`).
+#[inline(always)]
+pub(super) const fn select_mdei_gather_mode(
+    corner_vpg: u32,
+    hazard_after_prep: bool,
+    allow_pass_hoist: bool,
+    allow_inline: bool,
+    writes_uav: bool,
+    window_visibility_barrier: bool,
+) -> (bool, bool) {
+    if corner_vpg != 0 {
+        if allow_pass_hoist && !writes_uav && !window_visibility_barrier {
+            (true, false)
+        } else {
+            (false, true)
+        }
+    } else if hazard_after_prep {
+        if allow_pass_hoist && !writes_uav && !window_visibility_barrier {
+            (true, false)
+        } else if allow_inline {
+            (false, true)
+        } else {
+            (false, true)
+        }
+    } else {
+        (false, false)
+    }
 }
 
 #[inline(always)]
@@ -5136,5 +5183,22 @@ mod corner_midpass_tests {
         assert!(!corner_mdei_eligible_with_uav_inline(
             true, true, true, 1, false, 12, 0, 12, 384, true, false, false, true, false, false, true
         ));
+    }
+
+    #[test]
+    fn mdei_pass_hoist_prepass_pairs_cleanly_with_corner_uav_inline() {
+        assert_eq!(parse_pass_hoist_mode(true, None), PassHoistMode::PrePass);
+        assert_eq!(parse_pass_hoist_mode(true, Some("prepass")), PassHoistMode::PrePass);
+        assert_eq!(parse_pass_hoist_mode(true, Some("legacy")), PassHoistMode::Legacy);
+        assert_eq!(parse_pass_hoist_mode(true, Some("multirun")), PassHoistMode::MultiRun);
+        assert_eq!(parse_pass_hoist_mode(true, Some("0")), PassHoistMode::Off);
+        assert_eq!(parse_pass_hoist_mode(false, Some("prepass")), PassHoistMode::Off);
+
+        // Non-UAV draw before Draw #0 prefers whole-pass PrePass hoist over inline gather.
+        assert_eq!(select_mdei_gather_mode(0, true, true, true, false, false), (true, false));
+        assert_eq!(select_mdei_gather_mode(384, true, true, true, false, false), (true, false));
+        // UAV/store CornerVs draw (`6b8a69e6` `LARP_CORNER_MDEI_UAV_INLINE`) stays strictly on inline_gather.
+        assert_eq!(select_mdei_gather_mode(384, true, false, true, true, false), (false, true));
+        assert_eq!(select_mdei_gather_mode(384, true, true, true, true, false), (false, true));
     }
 }
