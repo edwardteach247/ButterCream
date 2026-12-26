@@ -32,7 +32,7 @@ type GcResult<T> = Result<T, &'static str>;
 
 /// Fast non-cryptographic hasher for fixed 16-byte BLAKE3-derived cache keys.
 #[derive(Default)]
-struct KeyHasher(u64);
+pub(crate) struct KeyHasher(u64);
 
 impl Hasher for KeyHasher {
     #[inline]

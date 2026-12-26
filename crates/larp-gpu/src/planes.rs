@@ -897,6 +897,7 @@ pub fn native_2plane_enabled() -> bool {
 }
 
 /// Metadata describing one plane handed to `present` (`frame_end`).
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct PlaneMeta {
     pub(crate) is_ui: bool,
@@ -906,6 +907,7 @@ pub(crate) struct PlaneMeta {
 /// Orders planes so the 3D world/video plane always renders first and UI planes
 /// composite over it, even when HDR `frame_end` delivers the interface plane first
 /// (`planes.rs:21`, `FN2-DSP.2`). Preserves relative order among multiple UI planes.
+#[cfg(test)]
 pub(crate) fn order_plane_indices(planes: &[PlaneMeta], hdr_active: bool) -> Vec<usize> {
     let mut indices: Vec<usize> = (0..planes.len()).collect();
     if planes.len() >= 2 && (hdr_active || planes[0].is_ui) {
@@ -1009,6 +1011,7 @@ type Surface<'a> = (&'a ID3D12Resource, DXGI_FORMAT);
 /// (`DLSS-FG`, `FSR-FG`, `XeSS-FG`, `MVFG`, `Ditto`, `Skodar`; `50-larp-nerr f3080e5`):
 /// keep the swapchain at the exact `picture` extent whenever any FG is active
 /// (never expand to `monitor` dimensions behind an FG proxy swapchain).
+#[cfg(test)]
 #[inline]
 pub(crate) fn swapchain_picture_size(
     picture: (u32, u32),
@@ -1026,6 +1029,7 @@ pub(crate) fn swapchain_picture_size(
 
 /// True when any frame generation path (`DLSS-FG`, `Streamline`, `XeSS-FG`,
 /// `FSR-FG`, `MVFG`, `Ditto`, `Skodar`) is active or requested.
+#[cfg(test)]
 #[inline]
 pub(crate) fn any_fg_active() -> bool {
     crate::dlssfg::any_fg_active()

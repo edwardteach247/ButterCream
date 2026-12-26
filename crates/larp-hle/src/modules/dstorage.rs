@@ -7525,10 +7525,16 @@ fn zlib_cache_active_shards_for(
     ram_gib: Option<u64>,
     large_entry_enabled: bool,
 ) -> usize {
-    if large_entry_enabled
-        && matches!(ram_gib, Some(14..=23))
-        && total_bytes > 0
-        && total_bytes / ZLIB_CACHE_SHARDS < ZLIB_CACHE_MAX_ENTRY_MID
+    if !large_entry_enabled || total_bytes == 0 {
+        return ZLIB_CACHE_SHARDS;
+    }
+    // Ensure each active shard can hold at least 2x `max_entry` so large chunks
+    // (12..32 MiB) don't single-entry thrash on 16 GiB (`192/4 = 48 MiB/shard`)
+    // OR 32 GiB (`512/16 = 32 MiB/shard` -> `512/4 = 128 MiB/shard`; fixes the
+    // 32 GiB shard-budget inversion spotted by `5060ti-lead` in `NS3-2.5`).
+    let max_entry = zlib_cache_max_entry_for_host(ram_gib, false, true);
+    if max_entry > ZLIB_CACHE_MAX_ENTRY
+        && total_bytes / ZLIB_CACHE_SHARDS < max_entry.saturating_mul(2)
     {
         ZLIB_CACHE_MID_SHARDS
     } else {

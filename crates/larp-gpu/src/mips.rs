@@ -1971,6 +1971,69 @@ pub(crate) fn prepare_burst(ops: &[Op]) {
     }
 }
 
+/// Pure reverse transitive-closure selector for urgent mip ops (`NS3-2.2` / `5060ti-lead` fix):
+/// given `ops` remaining past the paced front prefix, selects ONLY urgent `Op::Shows`
+/// entries plus their transitive `(from -> into)` and same-handle dependency ops so a
+/// single urgent texture at the tail of a 3,800-op streaming burst never bypasses
+/// `sub_budget=256 / frame_budget=512` and triggers a 100 ms single-frame drain stall.
+#[derive(Clone, Copy, Debug)]
+enum OpShape {
+    Shows { handle: u64, hosted: usize, urgent: bool },
+    Copy { from: usize, into: usize },
+    Write { into: usize },
+}
+
+fn select_urgent_closure_mask(shapes: &[OpShape]) -> (Vec<bool>, usize) {
+    let mut selected = vec![false; shapes.len()];
+    let mut count = 0usize;
+    let mut needed_ptrs = crate::host::FastSet::default();
+    let mut needed_handles = crate::host::FastSet::default();
+    for (idx, shape) in shapes.iter().enumerate().rev() {
+        match *shape {
+            OpShape::Shows { handle, hosted, urgent } => {
+                if urgent || needed_ptrs.contains(&hosted) || needed_handles.contains(&handle) {
+                    selected[idx] = true;
+                    count += 1;
+                    needed_ptrs.insert(hosted);
+                    needed_handles.insert(handle);
+                }
+            }
+            OpShape::Copy { from, into } => {
+                if needed_ptrs.contains(&into) {
+                    selected[idx] = true;
+                    count += 1;
+                    needed_ptrs.insert(from);
+                }
+            }
+            OpShape::Write { into } => {
+                if needed_ptrs.contains(&into) {
+                    selected[idx] = true;
+                    count += 1;
+                }
+            }
+        }
+    }
+    (selected, count)
+}
+
+#[inline]
+fn op_shape(op: &Op) -> OpShape {
+    match op {
+        Op::Shows { handle, hosted } => OpShape::Shows {
+            handle: *handle,
+            hosted: Arc::as_ptr(hosted) as usize,
+            urgent: hosted.is_urgent(),
+        },
+        Op::Copy { from, into, .. } => OpShape::Copy {
+            from: Arc::as_ptr(from) as usize,
+            into: Arc::as_ptr(into) as usize,
+        },
+        Op::Upload { into, .. } | Op::GpuDetile { into, .. } => OpShape::Write {
+            into: Arc::as_ptr(into) as usize,
+        },
+    }
+}
+
 /// Paced FIFO drain of queued mip ops for [`Host::mips_send`]: unbounded during
 /// boot/world-load (`world_frames_drawn() < 10`) and for loaded handles; smooths
 /// huge mid-gameplay streaming bursts across multiple frames to prevent
@@ -1991,41 +2054,48 @@ pub(crate) fn take_paced() -> Vec<Op> {
         OPS_PENDING.store(false, Ordering::Release);
         return Vec::new();
     }
-    // Normal loaded handles already defer visibility safely through
-    // `texevents::hold` and serve `level_image` from `Loading::unsent`, so only
-    // loaded handles explicitly wrapped in a title resource object (`object_at`
-    // -> `Hosted::mark_urgent`) bypass pacing. Skip the O(N) reverse scan when
-    // no urgent op has been marked since the last urgent drain.
-    let last_urgent_end = if HAS_URGENT_OPS.swap(false, Ordering::AcqRel) {
-        queued
-            .iter()
-            .rposition(|op| matches!(op, Op::Shows { hosted, .. } if hosted.is_urgent()))
-            .map_or(0, |i| i + 1)
-    } else {
-        0
-    };
+    let had_urgent = HAS_URGENT_OPS.swap(false, Ordering::AcqRel);
     let cut = choose_paced_cut(
         queued.len(),
         |i| matches!(queued[i], Op::Shows { .. } | Op::Copy { compact: true, .. }),
-        last_urgent_end,
+        0,
         sent,
         sub_budget,
         frame_budget,
     );
-    if last_urgent_end > cut {
-        HAS_URGENT_OPS.store(true, Ordering::Release);
-    }
-    if cut == 0 {
-        return Vec::new();
-    }
-    PACED_FRAME_OPS.fetch_add(cut, Relaxed);
-    let out = if cut >= queued.len() {
+    let mut out = if cut >= queued.len() {
         std::mem::take(&mut *queued)
-    } else {
+    } else if cut > 0 {
         queued.drain(..cut).collect()
+    } else {
+        Vec::new()
     };
+    // If urgent ops sit past the paced prefix, extract ONLY the urgent `Op::Shows`
+    // and their transitive `(from -> into)` / same-handle closure in strict FIFO
+    // order while keeping all unrelated non-urgent streaming ops paced (`NS3-2.2`).
+    if had_urgent && !queued.is_empty() {
+        let shapes: Vec<OpShape> = queued.iter().map(op_shape).collect();
+        let (mask, urgent_count) = select_urgent_closure_mask(&shapes);
+        if urgent_count > 0 {
+            out.reserve(urgent_count);
+            let old = std::mem::take(&mut *queued);
+            let mut rest = Vec::with_capacity(old.len().saturating_sub(urgent_count));
+            for (op, take_it) in old.into_iter().zip(mask) {
+                if take_it {
+                    out.push(op);
+                } else {
+                    rest.push(op);
+                }
+            }
+            *queued = rest;
+        }
+    }
     OPS_PENDING.store(!queued.is_empty(), Ordering::Release);
     drop(queued);
+    if out.is_empty() {
+        return out;
+    }
+    PACED_FRAME_OPS.fetch_add(out.len(), Relaxed);
     prepare_burst(&out);
     out
 }
@@ -8466,8 +8536,41 @@ pub mod level_pace {
 
 #[cfg(test)]
 mod paced_tests {
-    use super::{MIPS_BACKLOG_CEILING, choose_paced_cut, leave_slice_budget, level_pace};
+    use super::{
+        MIPS_BACKLOG_CEILING, OpShape, choose_paced_cut, leave_slice_budget, level_pace,
+        select_urgent_closure_mask,
+    };
     use std::time::Duration;
+
+    #[test]
+    fn urgent_closure_extracts_only_urgent_dependencies_not_entire_backlog() {
+        // 500 unrelated non-urgent Upload+Shows pairs followed by 1 urgent chain:
+        // Upload(old=1000) -> Shows(handle=7, old=1000) -> Copy(1000 -> new=2000) -> Upload(2000) -> Shows(handle=7, new=2000, urgent=true)
+        let mut shapes = Vec::new();
+        for i in 1usize..=500 {
+            shapes.push(OpShape::Write { into: i });
+            shapes.push(OpShape::Shows { handle: 100 + i as u64, hosted: i, urgent: false });
+        }
+        let u0 = shapes.len();
+        shapes.push(OpShape::Write { into: 1000 });
+        // Insert an unrelated op in the middle of the urgent chain to verify selectivity.
+        shapes.push(OpShape::Write { into: 9999 });
+        let u1 = shapes.len();
+        shapes.push(OpShape::Shows { handle: 7, hosted: 1000, urgent: false });
+        let u2 = shapes.len();
+        shapes.push(OpShape::Copy { from: 1000, into: 2000 });
+        let u3 = shapes.len();
+        shapes.push(OpShape::Write { into: 2000 });
+        let u4 = shapes.len();
+        shapes.push(OpShape::Shows { handle: 7, hosted: 2000, urgent: true });
+
+        let (mask, count) = select_urgent_closure_mask(&shapes);
+        assert_eq!(count, 5, "only the 5 ops in the urgent transitive closure should be extracted");
+        for (i, &taken) in mask.iter().enumerate() {
+            let expected = i == u0 || i == u1 || i == u2 || i == u3 || i == u4;
+            assert_eq!(taken, expected, "unexpected selection at index {i}");
+        }
+    }
 
     #[test]
     fn choose_paced_cut_aligns_shows_respects_frame_budget_and_bypasses_loaded() {

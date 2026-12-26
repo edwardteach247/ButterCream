@@ -1626,6 +1626,7 @@ fn buffer_in(
             if r.is_ok()
                 && let Some(b) = made
             {
+                crate::residency::set_resource(&host.device, &b, crate::residency::Priority::Critical);
                 crate::made::at(what, size);
                 crate::hostmem::committed(crate::hostmem::Pool::RayTracing, &heap, &b);
                 crate::host::note_buffer(what, &b, size);
@@ -1668,6 +1669,7 @@ fn buffer_in(
     };
     match r {
         Ok(()) => made.inspect(|b| {
+            crate::residency::set_resource(&host.device, b, crate::residency::Priority::Critical);
             crate::hostmem::committed(crate::hostmem::Pool::RayTracing, &heap, b);
             crate::host::note_buffer(what, b, size);
         }),
@@ -1749,6 +1751,7 @@ fn committed_buffer(
     };
     match r {
         Ok(()) => made.inspect(|b| {
+            crate::residency::set_resource(&host.device, b, crate::residency::Priority::Critical);
             crate::hostmem::committed(crate::hostmem::Pool::RayTracing, &heap, b);
             crate::host::note_buffer(what, b, size);
         }),

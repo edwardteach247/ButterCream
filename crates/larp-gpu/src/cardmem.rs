@@ -896,6 +896,18 @@ fn empty_block_ceiling(
         return block;
     }
     let least = block.saturating_mul(2);
+    // 8 GB-class GPUs (`< 9 GiB` DXGI budget, `NS3-2.3` / `5060ti-lead` finding):
+    // cap idle empty texture heaps at `64 MiB` and drop to `0` once VRAM passes
+    // `85%` of `target()` so `texheap` never eats back headroom freed by `h4`/`t8`.
+    if f.budget != 0 && f.budget < (9u64 << 30) {
+        let target = f.target();
+        if target == 0 || (u128::from(f.used) * 100) >= (u128::from(target) * 85) {
+            return 0;
+        }
+        let cap = (64u64 << 20).max(least);
+        let room = target.saturating_sub(f.used.saturating_sub(kept_empty));
+        return (room / 2).clamp(least, cap);
+    }
     let cap = if f.budget != 0 && f.budget <= (12u64 << 30) {
         (256u64 << 20).max(least)
     } else {
@@ -3233,13 +3245,18 @@ mod tests {
         const MB: u64 = 1 << 20;
         const BLK: u64 = 32 * MB;
 
-        let f8 = Figures { budget: 8 * GB, system: 8 * GB, used: 6 * GB };
-        let expected = ((f8.target() - 6 * GB) / 2).min(256 * MB);
+        // 8 GB tier (< 9 GiB): caps retained empty blocks at 64 MiB under 85% of target
+        // and drops immediately to 0 once used >= 85% of target (`NS3-2.3` eat-back fix).
+        let f8 = Figures { budget: 8 * GB, system: 8 * GB, used: 5 * GB };
+        let expected = ((f8.target() - 5 * GB) / 2).clamp(2 * BLK, 64 * MB);
         assert_eq!(empty_block_ceiling(Some(f8), 0, BLK, CommitPressure::Normal), expected);
-        // Kept empty blocks do not shrink their own ceiling while under target.
-        let f8_with = Figures { budget: 8 * GB, system: 8 * GB, used: 6 * GB + expected };
+        // Kept empty blocks do not shrink their own ceiling while under 85% of target.
+        let f8_with = Figures { budget: 8 * GB, system: 8 * GB, used: 5 * GB + expected };
         assert_eq!(empty_block_ceiling(Some(f8_with), expected, BLK, CommitPressure::Normal), expected);
-        // <= 12 GiB cards cap retained empty heaps at 256 MiB; >= 16 GiB caps at 1 GiB.
+        // At >= 85% of target on 8 GB GPUs, empty-block retention drops to 0.
+        let f8_85 = Figures { budget: 8 * GB, system: 8 * GB, used: (f8.target() * 85) / 100 + MB };
+        assert_eq!(empty_block_ceiling(Some(f8_85), 0, BLK, CommitPressure::Normal), 0);
+        // 9..=12 GiB cards cap retained empty heaps at 256 MiB; >= 16 GiB caps at 1 GiB.
         let f12 = Figures { budget: 12 * GB, system: 12 * GB, used: 4 * GB };
         assert_eq!(empty_block_ceiling(Some(f12), 0, BLK, CommitPressure::Normal), 256 * MB);
         let f16 = Figures { budget: 16 * GB, system: 16 * GB, used: 4 * GB };
@@ -3271,13 +3288,13 @@ mod tests {
         assert_eq!(empty_block_ceiling(Some(at_75), 0, BLK, CommitPressure::Normal), 0);
         assert_eq!(empty_block_ceiling(Some(low), 0, BLK, CommitPressure::Tight), 0);
 
-        // Exact 4,608 MiB boundary uses ultra-low tier; 4,609 MiB uses standard <=12 GiB tier.
+        // Exact 4,608 MiB boundary uses ultra-low tier; 4,609 MiB uses tight <9 GiB tier (64 MiB cap).
         let b_edge = 4_608 * MB;
         let f_edge = Figures { budget: b_edge, system: b_edge, used: 512 * MB };
         assert_eq!(empty_block_ceiling(Some(f_edge), 0, BLK, CommitPressure::Normal), BLK);
         let b_above = 4_609 * MB;
         let f_above = Figures { budget: b_above, system: b_above, used: 512 * MB };
-        assert_eq!(empty_block_ceiling(Some(f_above), 0, BLK, CommitPressure::Normal), 256 * MB);
+        assert_eq!(empty_block_ceiling(Some(f_above), 0, BLK, CommitPressure::Normal), 64 * MB);
     }
 
     #[test]

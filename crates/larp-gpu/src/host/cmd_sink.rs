@@ -24,7 +24,7 @@ use super::HostList;
 use super::frame_arena::{DispatchOp, DrawOp, PodStream};
 use super::frame_compiler::{
     self, BIND_CMP_CBV, BIND_CMP_SRV, BIND_CMP_TABLE, BIND_CMP_UAV, BIND_GFX_SRV,
-    IdentityRemapper, MaterializeTake, ReplaySink,
+    IdentityRemapper, MaterializeTake,
 };
 use super::pod_replay::{self, D3d12ReplaySink, PodReplayResources};
 

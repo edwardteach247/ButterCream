@@ -1850,7 +1850,7 @@ pub(crate) fn log_v2_bypass_shutdown() {
 // (Pure table implementation extracted into `crates/larp-bindless`.)
 // ============================================================================
 
-pub use larp_bindless::{BindlessHeapKind, BorrowTracker, ShardedPersistentBindlessTable};
+pub use larp_bindless::{BorrowTracker, ShardedPersistentBindlessTable};
 
 /// Global lock-free-read, 64-shard persistent 1:1 SM 6.6 bindless index bridge
 /// shared by `grc_flush` and `descriptor` (zero per-draw global mutex contention).
