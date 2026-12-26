@@ -576,41 +576,55 @@ unsafe extern "system" fn ts_detour(
     result
 }
 
-/// Naked wrapper: capture the return address before the compiler's prologue
-/// changes `[rsp]`, then forward all present arguments plus that caller to
-/// `present_detour_impl`. The thunk is a plain `call`, so `[rsp]` at entry is
-/// the call site (`0x2202ED`, `0x220467`, or one of the two other callers).
-#[unsafe(naked)]
-unsafe extern "system" fn present_detour(
-    _ctx: *mut c_void,
-    _a2: u32,
-    _a3: u32,
-    _a4: u64,
-    _arg5: *mut c_void,
-    _arg6: *mut c_void,
-    _arg7: u64,
-) -> i64 {
-    core::arch::naked_asm!(
-        "sub rsp, 0x48",
-        "mov r10, r9",
-        "mov r11, r8",
-        "mov rax, rdx",
-        "mov rdx, rcx",
-        "mov rcx, [rsp+0x48]",
-        "mov r8, rax",
-        "mov r9, r11",
-        "mov [rsp+0x20], r10",
-        "mov rax, [rsp+0x70]",
-        "mov [rsp+0x28], rax",
-        "mov rax, [rsp+0x78]",
-        "mov [rsp+0x30], rax",
-        "mov rax, [rsp+0x80]",
-        "mov [rsp+0x38], rax",
-        "call {helper}",
-        "add rsp, 0x48",
-        "ret",
-        helper = sym present_detour_impl,
-    );
+// `.pdata`-registered x64 entry thunk (replacing the unwind-less naked
+// wrapper): captures the caller return address at `[rsp]` before any prologue
+// mutates it, allocates a 0x48-byte Win64 call frame with exact SEH unwind
+// metadata (`.seh_stackalloc 0x48`, keeping `rsp % 16 == 0` across the call
+// so Windows SEH, ETW stackwalks, and crash dumps unwind cleanly), and
+// forwards `caller` plus all 7 present arguments to `present_detour_impl`.
+// The thunk is a plain `call`, so `[rsp]` at entry is the call site
+// (`0x2202ED`, `0x220467`, or one of the two other callers).
+core::arch::global_asm!(
+    ".section .text,\"xr\"",
+    ".p2align 4",
+    ".globl larp_xepacing_present_detour",
+    ".def larp_xepacing_present_detour; .scl 2; .type 32; .endef",
+    ".seh_proc larp_xepacing_present_detour",
+    "larp_xepacing_present_detour:",
+    "sub rsp, 0x48",
+    ".seh_stackalloc 0x48",
+    ".seh_endprologue",
+    "mov r10, r9",
+    "mov r11, r8",
+    "mov rax, rdx",
+    "mov rdx, rcx",
+    "mov rcx, [rsp+0x48]",
+    "mov r8, rax",
+    "mov r9, r11",
+    "mov [rsp+0x20], r10",
+    "mov rax, [rsp+0x70]",
+    "mov [rsp+0x28], rax",
+    "mov rax, [rsp+0x78]",
+    "mov [rsp+0x30], rax",
+    "mov rax, [rsp+0x80]",
+    "mov [rsp+0x38], rax",
+    "call {helper}",
+    "add rsp, 0x48",
+    "ret",
+    ".seh_endproc",
+    helper = sym present_detour_impl,
+);
+
+unsafe extern "system" {
+    fn larp_xepacing_present_detour(
+        ctx: *mut c_void,
+        a2: u32,
+        a3: u32,
+        a4: u64,
+        arg5: *mut c_void,
+        arg6: *mut c_void,
+        arg7: u64,
+    ) -> i64;
 }
 
 unsafe extern "system" fn present_detour_impl(
@@ -753,7 +767,7 @@ pub(crate) fn install(module: *mut c_void) -> bool {
             PRESENT_THUNK_RVA,
             NATIVE_PRESENT_RVA,
             &PRESENT_THUNK_EXPECTED,
-            present_detour as *const () as *const c_void,
+            larp_xepacing_present_detour as *const () as *const c_void,
         ) {
             s.native_present = None;
             return false;
@@ -761,7 +775,7 @@ pub(crate) fn install(module: *mut c_void) -> bool {
         tracing::info!(
             "XeFG pacing: generated frames are paced above 2X (thunk {:#x} -> {:#x})",
             PRESENT_THUNK_RVA,
-            present_detour as *const () as usize,
+            larp_xepacing_present_detour as *const () as usize,
         );
 
         // The scheduler is reached directly at 0x21EE30; verify its thunk is
@@ -828,6 +842,7 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU64, AtomicUsize};
 
+    static SAW_CTX: AtomicUsize = AtomicUsize::new(0);
     static SAW_A2: AtomicU64 = AtomicU64::new(0);
     static SAW_A3: AtomicU64 = AtomicU64::new(0);
     static SAW_A4: AtomicU64 = AtomicU64::new(0);
@@ -836,7 +851,7 @@ mod tests {
     static SAW_ARG7: AtomicU64 = AtomicU64::new(0);
 
     unsafe extern "system" fn mock_present(
-        _ctx: *mut c_void,
+        ctx: *mut c_void,
         a2: u32,
         a3: u32,
         a4: u64,
@@ -844,6 +859,7 @@ mod tests {
         arg6: *mut c_void,
         arg7: u64,
     ) -> i64 {
+        SAW_CTX.store(ctx as usize, Relaxed);
         SAW_A2.store(a2 as u64, Relaxed);
         SAW_A3.store(a3 as u64, Relaxed);
         SAW_A4.store(a4, Relaxed);
@@ -854,12 +870,24 @@ mod tests {
     }
 
     #[test]
-    fn naked_present_detour_forwards_every_argument() {
-        // SAFETY: the test drives the global state alone and restores it.
+    fn pdata_present_detour_forwards_every_argument_and_unwinds() {
+        use windows_sys::Win32::System::Diagnostics::Debug::RtlLookupFunctionEntry;
+
+        // SAFETY: the test drives the global state alone and restores it, and
+        // queries the PE image's own `.pdata` table for the thunk symbol.
         unsafe {
+            let fn_addr = larp_xepacing_present_detour as *const () as u64;
+            let mut image_base = 0u64;
+            let entry = RtlLookupFunctionEntry(fn_addr, &mut image_base, null_mut());
+            assert!(!entry.is_null(), "larp_xepacing_present_detour must have a registered .pdata entry");
+            let rf = *entry;
+            let begin = image_base.wrapping_add(u64::from(rf.BeginAddress));
+            let end = image_base.wrapping_add(u64::from(rf.EndAddress));
+            assert!(fn_addr >= begin && fn_addr < end, "unexpected .pdata range [{begin:#x}, {end:#x}) for {fn_addr:#x}");
+
             *state_ptr() = State::new();
             (*state_ptr()).native_present = Some(mock_present);
-            let ret = present_detour(
+            let ret = larp_xepacing_present_detour(
                 0x10 as *mut c_void,
                 0x1111,
                 0x2222,
@@ -870,6 +898,7 @@ mod tests {
             );
             *state_ptr() = State::new();
             assert_eq!(ret, 0x1234);
+            assert_eq!(SAW_CTX.load(Relaxed), 0x10);
             assert_eq!(SAW_A2.load(Relaxed), 0x1111);
             assert_eq!(SAW_A3.load(Relaxed), 0x2222);
             assert_eq!(SAW_A4.load(Relaxed), 0x3333_4444_5555_6666);

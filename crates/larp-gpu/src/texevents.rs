@@ -368,7 +368,7 @@ fn footprints(d: &D3D12_RESOURCE_DESC, first: u32, base: u32) -> Option<Footprin
 /// levels from `first` on, (offset, length), smallest level first in each
 /// slice: one run from 0 for one slice (`Layout::bytes_from`), one run per
 /// slice for several (slice s at s times the slice's size, its levels from
-/// `first` a prefix of it: `tex_mip_commit_levels_q` 0x1443C4850 reads and
+/// `first` a prefix of it: `tex_mip_commit_levels_q` (RVA 0x043C_4850 / `rvadb::gpu::TEX_MIP_COMMIT_LEVELS_RVA`) reads and
 /// maps them so per slice). `None` where the layout's slices are not the
 /// title's (3D, thick blocks, several samples) and `first` is not 0.
 fn runs(layout: &larp_formats::texture::Layout, first: u32) -> Option<Vec<(u64, u64)>> {
@@ -3657,7 +3657,7 @@ pub(crate) fn placed(view: &View) {
     let began = std::time::Instant::now();
     let address = address(desc);
     // A mip slot's texture object before its first levels: no memory
-    // (`tex_mip_slot_texture_create_unplaced` 0x14501F1A0 views GPU
+    // (`tex_mip_slot_texture_create_unplaced` RVA 0x0501_F1A0 / `rvadb::gpu::TEX_MIP_SLOT_TEXTURE_CREATE_UNPLACED_RVA` views GPU
     // address 0, with 15 levels and 4095 slices, unclamped). The title
     // reads it only after the swap-in gave it a handle and wrote the view
     // again; until then its slot is null.
@@ -5667,16 +5667,16 @@ mod partial_unmap_tests {
 
     #[test]
     fn overlap_left_entries_are_evicted_when_partial_unmap_enabled() {
-        let base = 0x0000_0040_5EED_0000u64;
-        assert!(!crate::mips::is_handle(base));
-        let addr_a = base;
-        let addr_b = base + 0x2000;
-        let addr_c = base + 0x6000;
-        let free_start = base + 0x4000;
+        let origin = 0x0000_0040_5EED_0000u64;
+        assert!(!crate::mips::is_handle(origin));
+        let addr_a = origin;
+        let addr_b = origin + 0x2000;
+        let addr_c = origin + 0x6000;
+        let free_start = origin + 0x4000;
         let free_len = 0x1000;
         let slot_a = 0x0000_0040_9999_0001u64;
 
-        let shape_a = test_shape(0x5000); // spans [base, base + 0x5000), overlaps [free_start, free_start + 0x1000)
+        let shape_a = test_shape(0x5000); // spans [origin, origin + 0x5000), overlaps [free_start, free_start + 0x1000)
         let shape_b = test_shape(0x1000); // sits between A and free_start without overlapping
         let shape_c = test_shape(0x1000); // lies past free_start + free_len
 
@@ -6001,7 +6001,7 @@ thread_local! {
     static UNLOCKING: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
 }
 
-/// The calling thread enters `tex_unlock` 0x144E8ABE0 with a lock of
+/// The calling thread enters `tex_unlock` (RVA 0x04E8_ABE0 / `rvadb::gpu::TEX_UNLOCK_RVA`) with a lock of
 /// `mode` (`rage_tex_lock` +60: 1 read, 2 write, 3 read-write, 4 discard,
 /// 5 no-overwrite), or (`None`) has left it. The Unmap it makes takes the
 /// mode ([`object_unmapped`]).
@@ -6700,7 +6700,7 @@ fn stated(address: u64, fill: Fill, from: u32) {
 }
 
 /// The video player wrote back the set `set` of `player`
-/// (`tex_bink_writeback_frame_planes` 0x14532F140, at the end of
+/// (`tex_bink_writeback_frame_planes` RVA 0x0532_F140 / `rvadb::gpu::TEX_BINK_WRITEBACK_FRAME_PLANES_RVA`, at the end of
 /// `tex_bink_decode_frame` after the decode was waited for): `planes` are
 /// its present planes, (index in the set, pointer in window A). Each plane
 /// is read whole at its window-B address, where the title created its

@@ -1,7 +1,7 @@
 //! Readback objects: the buffers the title creates with the readback mark
 //! (bit 2 of the GPU's kind, `(mem_flags >> 3) & 2`) and a GPU-write bind,
 //! in either heap: the members of the readback rings `gbuf_readback_create`
-//! 0x141D40F90 makes. The GPU
+//! (RVA 0x01D4_0F90 / `rvadb::gpu::GBUF_READBACK_CREATE_RVA`) makes. The GPU
 //! writes them
 //! (shaders through UAV views, copies into the ring's write slot), the
 //! title marks the write at its recording (`gbuf_readback_mark_written`,

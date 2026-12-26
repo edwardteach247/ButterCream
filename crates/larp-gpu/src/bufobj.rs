@@ -1,8 +1,8 @@
 //! Buffer objects of the write-combined and coherent heaps that the CPU
 //! writes and the GPU only reads ("uploaded").
 //!
-//! **The class**, decided at `gbuf_create_resource` 0x14006DC20
-//! (`crate::wcheap`): the creation allocated the object's memory, all of it
+//! **The class**, decided at `gbuf_create_resource` (RVA 0x0006_DC20 /
+//! `rvadb::gpu::GBUF_CREATE_RESOURCE_RVA`, `crate::wcheap`): the creation allocated the object's memory, all of it
 //! lies in the write-combined heap or in a reservation labelled GPU
 //! coherent (`crate::regions`), it has no GPU-write bind (0x80, 0x104,
 //! 0x108; a member of a ring made inside `crate::wcheap::object_rings_making`'s
@@ -13,7 +13,7 @@
 //! the two heaps is a candidate by the same rule and two more: the API made
 //! no resource for it inside the creation, and no registered buffer or
 //! object holds a byte of it (an alias over a live owner); registered at
-//! the return, its release is seen at `gbuf_release` 0x144FAFDB0, which
+//! the return, its release is seen at `gbuf_release` (RVA 0x04FA_FDB0 / `rvadb::gpu::GBUF_RELEASE_RVA`), which
 //! names it (`gbuf_release_parts` is passed only memory a buffer owned).
 //!
 //! **What is done with it.** The object is registered once

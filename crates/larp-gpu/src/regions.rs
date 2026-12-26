@@ -125,7 +125,7 @@ static OUTSIDE: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 ///
 /// How the title reserves its alias pool: `XMemVirtualAlloc(0, size,
 /// MEM_RESERVE | 64 KiB pages, 0x23, 0x2404)` (`xmem_aliaspool_reserve_va`
-/// 0x145EB1FA0, its only call). Of the title's 23 calls of
+/// RVA 0x05EB_1FA0 / `rvadb::gpu::XMEM_ALIASPOOL_RESERVE_VA_RVA`, its only call). Of the title's 23 calls of
 /// `XMemVirtualAlloc` no other passes these three: the pager's pool view
 /// reserves with 0x23 and 0x2004 (GPU read-write, not write-combined), the
 /// write-combined heap and the graphics heap's region 3 commit, and the
@@ -609,7 +609,7 @@ fn meeting(map: &BTreeMap<usize, (usize, Owner)>, at: usize, end: usize) -> impl
 
 /// How the title reserves its write-combined heap: `XMemVirtualAlloc(0,
 /// size, MEM_COMMIT | MEM_RESERVE | 2 MiB pages, 0x283, 0x2404)` (memtype
-/// 2, 0x141E1D4D6, its only call; `xmem_alloc_from_wc_heap` allocates from
+/// 2, RVA 0x01E1_D4D6 / `rvadb::gpu::XMEM_WC_HEAP_ALLOC_SITE_RVA`, its only call; `xmem_alloc_from_wc_heap` allocates from
 /// it). Of the title's 23 calls of `XMemVirtualAlloc` no other passes these
 /// three: the coherent heaps pass 0x183 and 0x22004, the nocache arena 64
 /// KiB pages and 0x42404, the depth targets' private allocations 0x2004,
@@ -3194,14 +3194,14 @@ mod tests {
 
     #[test]
     fn untake_clears_any_taken_when_last_buffer_released() {
-        let base = 0x5555_0000_0000usize;
-        assert!(take(base, 0x1000));
+        let start = 0x5555_0000_0000usize;
+        assert!(take(start, 0x1000));
         assert!(ANY_TAKEN.load(Acquire));
-        assert!(in_taken(base, 0x1000));
-        assert!(touches_taken(base + 0x800, 0x1000));
-        assert_eq!(untake(base), Some(base + 0x1000));
-        assert!(!in_taken(base, 0x1000));
-        assert!(!touches_taken(base, 0x1000));
+        assert!(in_taken(start, 0x1000));
+        assert!(touches_taken(start + 0x800, 0x1000));
+        assert_eq!(untake(start), Some(start + 0x1000));
+        assert!(!in_taken(start, 0x1000));
+        assert!(!touches_taken(start, 0x1000));
         if TAKEN_NOW[0].load(Relaxed) == 0 {
             assert!(!ANY_TAKEN.load(Acquire));
         }
@@ -3357,25 +3357,28 @@ mod tests {
         assert!(!owned(pool_base + 0x100, 0x200));
 
         // Verify `pool_at` and `pool_snapshot` reflect cuts atomically without bumping placement.
-        let p_base = 0x7000_2000_0000usize;
-        own(p_base, 0x4_0000, POOL.0, POOL.1, POOL.2, false);
-        let (pl, r) = pool_at(p_base + 0x100).unwrap();
-        assert_eq!(r, (p_base, p_base + 0x4_0000));
+        let pool_start = 0x7000_2000_0000usize;
+        own(pool_start, 0x4_0000, POOL.0, POOL.1, POOL.2, false);
+        let (pl, r) = pool_at(pool_start + 0x100).unwrap();
+        assert_eq!(r, (pool_start, pool_start + 0x4_0000));
         let gen_before = pool_generation();
-        own(p_base + 0x1_0000, 0x1_0000, 0, 0, 0, false);
+        own(pool_start + 0x1_0000, 0x1_0000, 0, 0, 0, false);
         assert!(pool_generation() > gen_before);
-        assert_eq!(pool_at(p_base + 0x100), Some((pl, (p_base, p_base + 0x1_0000))));
-        assert_eq!(pool_at(p_base + 0x1_0000), None);
-        assert_eq!(pool_snapshot(), (pl, vec![(p_base, p_base + 0x1_0000), (p_base + 0x2_0000, p_base + 0x4_0000)]));
-        own(p_base, 0x4_0000, 0, 0, 0, false);
+        assert_eq!(pool_at(pool_start + 0x100), Some((pl, (pool_start, pool_start + 0x1_0000))));
+        assert_eq!(pool_at(pool_start + 0x1_0000), None);
+        assert_eq!(
+            pool_snapshot(),
+            (pl, vec![(pool_start, pool_start + 0x1_0000), (pool_start + 0x2_0000, pool_start + 0x4_0000)])
+        );
+        own(pool_start, 0x4_0000, 0, 0, 0, false);
     }
 
     #[test]
     fn taken_four_chunk_bitmap_and_tls_match_btree() {
         // Reuse chunk 0x7100 (disjoint offset above 0x7100_8000_0000) plus chunk
         // 0x7101 so parallel tests across this module stay within TAKEN_CHUNKS (4).
-        let wc_base = 0x7100_8000_0000usize;
-        let coh_base = 0x7101_1863_0000usize;
+        let wc_start = 0x7100_8000_0000usize;
+        let coh_start = 0x7101_1863_0000usize;
         let coloc_wc_a = 0x7100_9000_1000usize;
         let coloc_wc_b = 0x7100_9000_8000usize;
         let coloc_coh_a = 0x7101_4000_0800usize;
@@ -3388,7 +3391,7 @@ mod tests {
         // WC-heap taken objects (stride 0x4_0000 maps all of them into the same
         // 64-set x 2-way TLS set to exercise 2-way hits + LRU replacement).
         for i in 0..8usize {
-            let s = wc_base + i * 0x4_0000;
+            let s = wc_start + i * 0x4_0000;
             assert!(take(s, 0x1_0000));
             taken_starts.push(s);
         }
@@ -3400,7 +3403,7 @@ mod tests {
         // readback objects that previously overflowed TAKEN_OVERFLOW_INLINE = 32).
         const COH_COUNT: usize = 96;
         for i in 0..COH_COUNT {
-            let s = coh_base + i * 0x2_0000;
+            let s = coh_start + i * 0x2_0000;
             assert!(take(s, 0x4000));
             taken_starts.push(s);
         }
@@ -3455,8 +3458,8 @@ mod tests {
         };
 
         // Empty 64 KiB gaps inside both chunks and untracked chunks must be fast-empty.
-        assert!(taken_pages_empty(wc_base + 0x2_0000, wc_base + 0x3_0000));
-        assert!(taken_pages_empty(coh_base + 0x1_0000, coh_base + 0x2_0000));
+        assert!(taken_pages_empty(wc_start + 0x2_0000, wc_start + 0x3_0000));
+        assert!(taken_pages_empty(coh_start + 0x1_0000, coh_start + 0x2_0000));
         assert!(taken_pages_empty(0x7200_0000_0000, 0x7200_0004_0000));
         assert!(taken_pages_empty(0x7101_FFFF_0000, 0x7102_0001_0000));
         assert!(!taken_pages_empty(cross_start, cross_start + 0x1000));
@@ -3464,7 +3467,7 @@ mod tests {
 
         // Parity across WC objects (also hammers same-set 2-way TLS eviction).
         for i in 0..8usize {
-            let s = wc_base + i * 0x4_0000;
+            let s = wc_start + i * 0x4_0000;
             assert_parity(s, 0x1_0000);
             assert_parity(s + 0x400, 0x800);
             assert_parity(s - 0x400, 0x800);
@@ -3473,7 +3476,7 @@ mod tests {
         }
         // Parity across all 96 coherent objects and their interleaved empty pages.
         for i in 0..COH_COUNT {
-            let s = coh_base + i * 0x2_0000;
+            let s = coh_start + i * 0x2_0000;
             assert_parity(s, 0x4000);
             assert_parity(s + 0x4000, 0x1000);
             assert_parity(s + 0x1_0000, 0x4000);
@@ -3530,10 +3533,10 @@ mod tests {
             assert!(untake(s).is_some());
         }
         assert_eq!(TAKEN_OVERFLOW_COUNT.load(Acquire), 0);
-        assert!(taken_pages_empty(wc_base, wc_base + 8 * 0x4_0000));
-        assert!(taken_pages_empty(coh_base, coh_base + COH_COUNT * 0x2_0000));
-        assert_parity(wc_base, 0x1_0000);
-        assert_parity(coh_base, 0x4000);
+        assert!(taken_pages_empty(wc_start, wc_start + 8 * 0x4_0000));
+        assert!(taken_pages_empty(coh_start, coh_start + COH_COUNT * 0x2_0000));
+        assert_parity(wc_start, 0x1_0000);
+        assert_parity(coh_start, 0x4000);
     }
 
     #[test]
@@ -3583,10 +3586,10 @@ mod tests {
             };
             let p = VirtualAlloc(std::ptr::null(), 0x20000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
             assert!(!p.is_null());
-            let base = p as usize;
-            assert!(query_open_existing_heap_ready(base, 0x20000));
-            assert!(!query_open_existing_heap_ready(base + 0x1000, 0x10000));
-            assert_eq!(committed_rw_runs_64k(base, base + 0x20000), vec![(base, base + 0x20000)]);
+            let buf_addr = p as usize;
+            assert!(query_open_existing_heap_ready(buf_addr, 0x20000));
+            assert!(!query_open_existing_heap_ready(buf_addr + 0x1000, 0x10000));
+            assert_eq!(committed_rw_runs_64k(buf_addr, buf_addr + 0x20000), vec![(buf_addr, buf_addr + 0x20000)]);
             VirtualFree(p, 0, MEM_RELEASE);
         }
     }

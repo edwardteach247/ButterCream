@@ -21197,7 +21197,7 @@ mod live_parts_tests {
             .is_some()
         );
         let mismatched_tri = crate::host::workgraphs::RtTrianglesDispatch {
-            uav_base: single_dec.dst_base + 0x1000,
+            uav_base: single_dec.dst_base.wrapping_add(0x1000),
             ..matching_tri
         };
         assert!(

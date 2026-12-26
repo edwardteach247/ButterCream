@@ -3550,10 +3550,10 @@ mod tests {
             fns.push(("avx2_wide_aligned", larp_read_in_place_avx2_wide_aligned, 512));
         }
         unsafe {
-            let base = VirtualAlloc(std::ptr::null(), 0x2000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) as usize;
-            assert_ne!(base, 0);
-            (base as *mut u8).write_bytes(0x7A, 0x2000);
-            let guard = base + 0x1000;
+            let alloc_addr = VirtualAlloc(std::ptr::null(), 0x2000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) as usize;
+            assert_ne!(alloc_addr, 0);
+            (alloc_addr as *mut u8).write_bytes(0x7A, 0x2000);
+            let guard = alloc_addr + 0x1000;
             let mut old = 0u32;
             assert_ne!(VirtualProtect(guard as *const _, 0x1000, PAGE_READWRITE | PAGE_GUARD, &mut old), 0);
             let mut dst = vec![0u8; 1024];
@@ -3567,7 +3567,7 @@ mod tests {
             assert_ne!(prot_of(guard) & PAGE_GUARD, 0);
             assert!(!copy_known(guard as *const u8, dst.as_mut_ptr(), 4));
             assert_ne!(prot_of(guard) & PAGE_GUARD, 0);
-            VirtualFree(base as *mut _, 0, MEM_RELEASE);
+            VirtualFree(alloc_addr as *mut _, 0, MEM_RELEASE);
 
             let noacc = VirtualAlloc(std::ptr::null(), 0x2000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) as usize;
             assert_ne!(noacc, 0);

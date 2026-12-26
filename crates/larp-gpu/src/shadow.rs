@@ -12083,8 +12083,8 @@ fn holding_span<'a, S: 'static>(
 ///
 /// The title describes the placed views of its vertex and index buffers
 /// with the buffer's count x stride rounded up to 16 B
-/// (`desc_create_buffer_srv_r16_q` 0x1415E6C70, `desc_create_buffer_srv_raw_q`
-/// 0x144EC5A70; `gbuf_create_resource` 0x14006DC20 sizes their API resource
+/// (`desc_create_buffer_srv_r16_q` RVA 0x015E_6C70 / `rvadb::gpu::DESC_CREATE_BUFFER_SRV_R16_RVA`, `desc_create_buffer_srv_raw_q`
+/// RVA 0x04EC_5A70 / `rvadb::gpu::DESC_CREATE_BUFFER_SRV_RAW_RVA`; `gbuf_create_resource` RVA 0x0006_DC20 / `rvadb::gpu::GBUF_CREATE_RESOURCE_RVA` sizes their API resource
 /// so too), while their memory is count x stride, allocated on 16 B, and
 /// such a buffer with no API resource is registered with count x stride
 /// (`crate::bufobj`). The view's elements end inside count x stride; the 4
@@ -13605,13 +13605,13 @@ mod tests {
     /// entry: it grows only with the memory the title's asks reach.
     #[test]
     fn asks_in_one_window_share_its_key() {
-        let base = 0x4000_0000u64;
-        let first = window_of(base + 0x1000, base + 0x1001, WINDOW);
-        assert_eq!(first, (base, WINDOW));
-        assert_eq!(window_of(base + WINDOW - 0x100, base + WINDOW, WINDOW), first);
+        let origin = 0x4000_0000u64;
+        let first = window_of(origin + 0x1000, origin + 0x1001, WINDOW);
+        assert_eq!(first, (origin, WINDOW));
+        assert_eq!(window_of(origin + WINDOW - 0x100, origin + WINDOW, WINDOW), first);
         // An ask that crosses the window's end takes the next one too,
         // under a key of its own.
-        assert_eq!(window_of(base + WINDOW - 0x100, base + WINDOW + 1, WINDOW), (base, 2 * WINDOW));
+        assert_eq!(window_of(origin + WINDOW - 0x100, origin + WINDOW + 1, WINDOW), (origin, 2 * WINDOW));
     }
 
     #[test]
@@ -15385,73 +15385,73 @@ mod shadow_dir_tests {
         assert!(offset_of!(super::BarrierCacheSet<Arc<super::Shadow>>, copy0) < 64);
         assert_eq!(offset_of!(super::BarrierCacheSet<Arc<super::Shadow>>, copy1), 64);
 
-        let base = 0x7200_0000_0000u64;
+        let region_addr = 0x7200_0000_0000u64;
         let a = Arc::new(11u32);
         let b = Arc::new(22u32);
         let mut cache: super::BarrierCopyCache<Arc<u32>> = super::BarrierCopyCache::new();
         let (o, rem, lg) = super::cache_epochs();
-        cache.insert(o, rem, lg, base + 0x1000, 0x1000, super::CachedCopies::Single(Arc::clone(&a)));
-        cache.insert(o, rem, lg, base + 0x4000, 0x1000, super::CachedCopies::Single(Arc::clone(&b)));
+        cache.insert(o, rem, lg, region_addr + 0x1000, 0x1000, super::CachedCopies::Single(Arc::clone(&a)));
+        cache.insert(o, rem, lg, region_addr + 0x4000, 0x1000, super::CachedCopies::Single(Arc::clone(&b)));
         cache.insert(
             o,
             rem,
             lg,
-            base + 0x8000,
+            region_addr + 0x8000,
             0x1000,
             super::CachedCopies::Multi(Box::new(vec![Arc::clone(&a), Arc::clone(&b)])),
         );
-        cache.insert(o, rem, lg, base + 0xC000, 0x1000, super::CachedCopies::NoneBacked);
-        cache.insert(o, rem, lg, base + 0xD000, 0x1000, super::CachedCopies::Fallback);
+        cache.insert(o, rem, lg, region_addr + 0xC000, 0x1000, super::CachedCopies::NoneBacked);
+        cache.insert(o, rem, lg, region_addr + 0xD000, 0x1000, super::CachedCopies::Fallback);
 
         let probe = |c: &mut super::BarrierCopyCache<Arc<u32>>, addr: u64, o: u64, rem: u64, lg: u64| {
             let mut vals = Vec::new();
             let res = c.lookup_with(o, rem, lg, addr, 0x1000, &mut |v| vals.push(**v));
             (res, vals)
         };
-        assert_eq!(probe(&mut cache, base + 0x1000, o, rem, lg), (Some(super::ExistingCopies::Scoped(1)), vec![11]));
+        assert_eq!(probe(&mut cache, region_addr + 0x1000, o, rem, lg), (Some(super::ExistingCopies::Scoped(1)), vec![11]));
         assert_eq!(
-            probe(&mut cache, base + 0x8000, o, rem, lg),
+            probe(&mut cache, region_addr + 0x8000, o, rem, lg),
             (Some(super::ExistingCopies::Scoped(2)), vec![11, 22])
         );
-        assert_eq!(probe(&mut cache, base + 0xC000, o, rem, lg), (Some(super::ExistingCopies::NoneBacked), vec![]));
-        assert_eq!(probe(&mut cache, base + 0xD000, o, rem, lg), (Some(super::ExistingCopies::Fallback), vec![]));
+        assert_eq!(probe(&mut cache, region_addr + 0xC000, o, rem, lg), (Some(super::ExistingCopies::NoneBacked), vec![]));
+        assert_eq!(probe(&mut cache, region_addr + 0xD000, o, rem, lg), (Some(super::ExistingCopies::Fallback), vec![]));
 
         // Disjoint add keeps all cached slots warm via `OPENED_RING`.
-        super::insert(0xC160_0001, base + 0x2_0000, 0x1000, super::Registered::Mirrored);
+        super::insert(0xC160_0001, region_addr + 0x2_0000, 0x1000, super::Registered::Mirrored);
         let (o1, rem1, lg1) = super::cache_epochs();
-        assert_eq!(probe(&mut cache, base + 0x1000, o1, rem1, lg1), (Some(super::ExistingCopies::Scoped(1)), vec![11]));
-        assert_eq!(probe(&mut cache, base + 0x4000, o1, rem1, lg1), (Some(super::ExistingCopies::Scoped(1)), vec![22]));
+        assert_eq!(probe(&mut cache, region_addr + 0x1000, o1, rem1, lg1), (Some(super::ExistingCopies::Scoped(1)), vec![11]));
+        assert_eq!(probe(&mut cache, region_addr + 0x4000, o1, rem1, lg1), (Some(super::ExistingCopies::Scoped(1)), vec![22]));
 
         // Overlapping add invalidates only the overlapping slot and drops its `Arc`.
-        super::insert(0xC160_0002, base + 0x1800, 0x1000, super::Registered::Mirrored);
+        super::insert(0xC160_0002, region_addr + 0x1800, 0x1000, super::Registered::Mirrored);
         let (o2, rem2, lg2) = super::cache_epochs();
-        assert_eq!(probe(&mut cache, base + 0x1000, o2, rem2, lg2), (None, vec![]));
+        assert_eq!(probe(&mut cache, region_addr + 0x1000, o2, rem2, lg2), (None, vec![]));
         assert_eq!(Arc::strong_count(&a), 2); // local `a` + `Multi` entry at `0x8000`
-        assert_eq!(probe(&mut cache, base + 0x4000, o2, rem2, lg2), (Some(super::ExistingCopies::Scoped(1)), vec![22]));
+        assert_eq!(probe(&mut cache, region_addr + 0x4000, o2, rem2, lg2), (Some(super::ExistingCopies::Scoped(1)), vec![22]));
 
         // Removal bumps `opened_removed`, flushing every cached slot and dropping all pinned `Arc`s.
-        super::unregister(0xC160_0002, base + 0x1800);
+        super::unregister(0xC160_0002, region_addr + 0x1800);
         let (o3, rem3, lg3) = super::cache_epochs();
         assert!(rem3 > rem2);
-        assert_eq!(probe(&mut cache, base + 0x4000, o3, rem3, lg3), (None, vec![]));
-        assert_eq!(probe(&mut cache, base + 0x8000, o3, rem3, lg3), (None, vec![]));
+        assert_eq!(probe(&mut cache, region_addr + 0x4000, o3, rem3, lg3), (None, vec![]));
+        assert_eq!(probe(&mut cache, region_addr + 0x8000, o3, rem3, lg3), (None, vec![]));
         assert_eq!(Arc::strong_count(&a), 1);
         assert_eq!(Arc::strong_count(&b), 1);
 
         // `loose_gen` bump also flushes and releases pinned `Arc`s.
-        cache.insert(o3, rem3, lg3, base + 0x4000, 0x1000, super::CachedCopies::Single(Arc::clone(&b)));
+        cache.insert(o3, rem3, lg3, region_addr + 0x4000, 0x1000, super::CachedCopies::Single(Arc::clone(&b)));
         assert_eq!(Arc::strong_count(&b), 2);
-        assert_eq!(probe(&mut cache, base + 0x4000, o3, rem3, lg3 + 1), (None, vec![]));
+        assert_eq!(probe(&mut cache, region_addr + 0x4000, o3, rem3, lg3 + 1), (None, vec![]));
         assert_eq!(Arc::strong_count(&b), 1);
 
         // Crossing a 32-bit `opened` high-word boundary also flushes so `verified_lo: u32` never aliases.
         let wrap_before = 0x0000_0000_FFFF_FFFFu64;
         let wrap_after = 0x0000_0001_0000_0000u64;
-        cache.insert(wrap_before, rem3, lg3 + 1, base + 0x4000, 0x1000, super::CachedCopies::Single(Arc::clone(&b)));
+        cache.insert(wrap_before, rem3, lg3 + 1, region_addr + 0x4000, 0x1000, super::CachedCopies::Single(Arc::clone(&b)));
         assert_eq!(Arc::strong_count(&b), 2);
-        assert_eq!(probe(&mut cache, base + 0x4000, wrap_after, rem3, lg3 + 1), (None, vec![]));
+        assert_eq!(probe(&mut cache, region_addr + 0x4000, wrap_after, rem3, lg3 + 1), (None, vec![]));
         assert_eq!(Arc::strong_count(&b), 1);
-        super::unregister(0xC160_0001, base + 0x2_0000);
+        super::unregister(0xC160_0001, region_addr + 0x2_0000);
 
         // End-to-end TLS pointer cache stability, add/remove invalidation, and teardown poison.
         std::thread::spawn(move || {
@@ -15462,7 +15462,7 @@ mod shadow_dir_tests {
             let k2 = super::kept_answers_ptr().expect("kept TLS ptr");
             assert_eq!(k1, k2);
 
-            let addr = base + 0x5_0000;
+            let addr = region_addr + 0x5_0000;
             let mut scratch = Vec::new();
             assert_eq!(super::existing_copies_with(addr, 0x1000, &mut scratch, |_| {}), super::ExistingCopies::Fallback);
             // Adding an enclosing in-class entry invalidates the cached `Fallback` -> `NoneBacked`.
