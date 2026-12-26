@@ -55,7 +55,10 @@ const BUILD_1021: &str = "b99f876b74d4a77f";
 // of the `d918`/`647e`/`644c` budgets; `b1` is already 4-way sliced when `total >= MIN_SLICE_ITEMS`.
 const NUM_WORKERS: usize = 4;
 const EXPECTED_SLICE_WORKERS: u32 = (NUM_WORKERS - 1) as u32;
-const JOIN_SPIN_ITERS: u32 = 128;
+// Keep workers in userspace across the ~80 us `b0 -> b1` gap and slice join
+// instead of paying kernel `WaitOnAddress` sleep/wake round-trips (`NS3-4.2`).
+const JOIN_SPIN_ITERS: u32 = 2048;
+const WORKER_WAIT_SPIN_ITERS: u32 = 2048;
 const MIN_SLICE_ITEMS: u32 = 96;
 const CHUNK_SIZE: u32 = 24;
 // Sized so a 24-entity chunk never hits the per-worker `FN_D918_CAP` ceiling
@@ -503,6 +506,46 @@ extern "win64" fn p78_w0_join_b0_slices() {
         return;
     }
     wait_u32_at_least(&B0_SLICES_DONE, EXPECTED_SLICE_WORKERS, JOIN_SPIN_ITERS);
+}
+
+/// Emits a zero-RFO-bounce TTAS spinlock + `movzx eax, word ptr [bss_647a]` stub (`NS3-4.2`)
+/// replacing the contended `xchg` TAS loop on `OFF_LOCK_647A`.
+fn emit_647a_ttas_lock_and_load(
+    cw: &mut CodeWriter,
+    lock_647a: usize,
+    bss_647a: usize,
+) -> anyhow::Result<usize> {
+    cw.align(16);
+    let entry = cw.pc();
+    let try_pc = cw.pc();
+    cw.emit(&[0xB0, 0x01]); // mov al, 1
+    cw.emit_rel32_at(&[0x86, 0x05], lock_647a)?; // xchg [lock_647a], al
+    cw.emit(&[0x84, 0xC0]); // test al, al
+    let jz_got = cw.buf.len();
+    cw.emit(&[0x74, 0x00]); // jz .got
+    let spin_read = cw.pc();
+    cw.emit(&[0xF3, 0x90]); // pause
+    let d_cmp = cw.rel32_to(lock_647a, 7)?;
+    cw.emit(&[0x80, 0x3D]);
+    cw.emit(&d_cmp.to_le_bytes());
+    cw.emit(&[0x00]); // cmp byte ptr [lock_647a], 0
+    let jne_spin = spin_read as isize - (cw.pc() as isize + 2);
+    cw.emit(&[0x75, jne_spin as i8 as u8]); // jne .spin_read
+    let jmp_try = try_pc as isize - (cw.pc() as isize + 2);
+    cw.emit(&[0xEB, jmp_try as i8 as u8]); // jmp .try
+    let got_off = cw.buf.len();
+    cw.buf[jz_got + 1] = (got_off - (jz_got + 2)) as u8;
+    cw.emit_rel32_at(&[0x0F, 0xB7, 0x05], bss_647a)?; // movzx eax, word ptr [bss_647a]
+    cw.emit(&[0xC3]);
+    Ok(entry)
+}
+
+/// Pure gating helper (`NS3-4.2`) ensuring default-ON `LARP_P78_RETAINED_SOA` does NOT run
+/// dead `UPSTREAM_INBOX` frustum math, cursor reads, or exit hooks when `LARP_RT_UPSTREAM_SOA=0`,
+/// `LARP_P78_UPSTREAM_BYPASS=0`, and verify flags are off.
+#[inline]
+const fn upstream_hook_needs(upstream_soa: bool, bypass: bool, verify: bool) -> (bool, bool) {
+    (upstream_soa || bypass, upstream_soa || bypass || verify)
 }
 
 /// Small x86-64 machine-code emitter into `CODE_SLAB`.
@@ -1096,18 +1139,8 @@ fn build_cloned_code(base: usize) -> anyhow::Result<[usize; NUM_WORKERS]> {
     }
 
     let lock_647a = shared_data_addr(OFF_LOCK_647A);
-    cw.align(16);
-    let stub_647a_lock_and_load = cw.pc();
-    {
-        let spin = cw.pc();
-        cw.emit(&[0xB0, 0x01]);
-        cw.emit_rel32_at(&[0x86, 0x05], lock_647a)?;
-        cw.emit(&[0x84, 0xC0, 0x74, 0x04, 0xF3, 0x90]);
-        let back = spin as isize - (cw.pc() as isize + 2);
-        cw.emit(&[0xEB, back as i8 as u8]);
-        cw.emit_rel32_at(&[0x0F, 0xB7, 0x05], base + BSS_647A)?;
-        cw.emit(&[0xC3]);
-    }
+    let stub_647a_lock_and_load =
+        emit_647a_ttas_lock_and_load(&mut cw, lock_647a, base + BSS_647A)?;
 
     cw.align(16);
     let stub_647a_write_and_unlock = cw.pc();
@@ -2177,7 +2210,7 @@ fn worker_loop(w: usize) {
     loop {
         let mut cur = DISPATCH_EPOCH.load(Ordering::Acquire);
         if cur == last_epoch {
-            for _ in 0..256 {
+            for _ in 0..WORKER_WAIT_SPIN_ITERS {
                 std::hint::spin_loop();
                 cur = DISPATCH_EPOCH.load(Ordering::Acquire);
                 if cur != last_epoch {
@@ -2207,10 +2240,16 @@ fn worker_loop(w: usize) {
         }
 
         if B0_SLICED_ACTIVE.load(Ordering::Acquire) {
-            let wt0 = crate::subrender_order::rdtsc_now();
+            let prof = crate::subrender_lpt::p78_profile_enabled();
+            let wt0 = if prof { crate::subrender_order::rdtsc_now() } else { 0 };
             let bucket = DISPATCH_BUCKET_B0.load(Ordering::Acquire);
             entry(bucket);
-            PROF_WORKER_TSC[w].fetch_add(crate::subrender_order::rdtsc_now().wrapping_sub(wt0), Ordering::Relaxed);
+            if prof {
+                PROF_WORKER_TSC[w].fetch_add(
+                    crate::subrender_order::rdtsc_now().wrapping_sub(wt0),
+                    Ordering::Relaxed,
+                );
+            }
             // `AcqRel` (x86 `lock xadd`) publishes all worker writes and ensures the counter
             // increment is globally visible before waking `W0` out of `WaitOnAddress`.
             if B0_SLICES_DONE.fetch_add(1, Ordering::AcqRel) + 1 >= EXPECTED_SLICE_WORKERS {
@@ -2395,12 +2434,11 @@ extern "system" fn p78_hook_3261fd0_entry(bucket: usize) -> u64 {
         3
     };
 
-    let upstream_on = upstream_soa_enabled() || p78_retained_soa_enabled();
+    let upstream_on = upstream_soa_enabled();
     let bypass_on = upstream_bypass_enabled();
     let verify_on = any_p78_verify_active(soa_verify_enabled(), p78_delta_verify_enabled());
     let prof = crate::subrender_lpt::p78_profile_enabled();
-    let want_frustum = upstream_on || bypass_on;
-    let want_cursors = upstream_on || bypass_on || verify_on;
+    let (want_frustum, want_cursors) = upstream_hook_needs(upstream_on, bypass_on, verify_on);
 
     let frustum_state = if want_frustum && bidx == 0 {
         let epoch = UPSTREAM_FRAME_EPOCH.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
@@ -2638,11 +2676,16 @@ extern "system" fn p78_hook_3261fd0_entry(bucket: usize) -> u64 {
         WakeByAddressAll((&raw const DISPATCH_EPOCH).cast::<c_void>());
     }
 
-    let wt0 = crate::subrender_order::rdtsc_now();
+    let wt0 = if prof { crate::subrender_order::rdtsc_now() } else { 0 };
     let w0_entry: extern "win64" fn(usize) =
         unsafe { std::mem::transmute(WORKER_ENTRIES[0].load(Ordering::Acquire)) };
     w0_entry(bucket);
-    PROF_WORKER_TSC[0].fetch_add(crate::subrender_order::rdtsc_now().wrapping_sub(wt0), Ordering::Relaxed);
+    if prof {
+        PROF_WORKER_TSC[0].fetch_add(
+            crate::subrender_order::rdtsc_now().wrapping_sub(wt0),
+            Ordering::Relaxed,
+        );
+    }
 
     p78_w0_join_b0_slices();
     B0_SLICED_ACTIVE.store(false, Ordering::Release);
@@ -3397,17 +3440,26 @@ pub(crate) fn build_b_prof_summary(frames: f64) -> Option<String> {
     let mut ind_batches = 0u64;
     let mut ind_items = 0u64;
     let mut ind_fallbacks = 0u64;
+    let mut default_ind_calls = 0u64;
+    let mut multislice_batches = 0u64;
+    let mut zero_stall_copies = 0u64;
     let mut delta_patched = 0u64;
     let mut delta_skipped = 0u64;
     let mut verify_mismatches = 0u64;
     // SAFETY: valid local stack pointers for cumulative atomic counters.
-    let default_ind_calls = unsafe {
-        larp_rt_build_indirect_stats(&mut ind_batches, &mut ind_items, &mut ind_fallbacks);
+    unsafe {
+        larp_rt_build_b_indirect_stats(
+            &mut ind_batches,
+            &mut ind_items,
+            &mut ind_fallbacks,
+            &mut default_ind_calls,
+            &mut multislice_batches,
+            &mut zero_stall_copies,
+        );
         larp_rt_p78_delta_stats(&mut delta_patched, &mut delta_skipped, &mut verify_mismatches);
-        larp_rt_build_default_indirect_calls()
     };
     Some(format!(
-        "pre={:.2} l1={:.2} l2={:.2} 2e8={:.2} l3={:.2} 2e0b={:.2} 2f0={:.2} 2e0t={:.2} l4={:.2} l5={:.2} rt_build_indirect_batches={ind_batches} rt_build_indirect_items={ind_items} rt_build_indirect_fallbacks={ind_fallbacks} rt_build_b_default_indirect_calls={default_ind_calls} p78_delta_patched={delta_patched} p78_delta_skipped={delta_skipped} p78_verify_mismatches={verify_mismatches}",
+        "pre={:.2} l1={:.2} l2={:.2} 2e8={:.2} l3={:.2} 2e0b={:.2} 2f0={:.2} 2e0t={:.2} l4={:.2} l5={:.2} rt_build_indirect_batches={ind_batches} rt_build_indirect_items={ind_items} rt_build_indirect_fallbacks={ind_fallbacks} rt_build_b_default_indirect_calls={default_ind_calls} rt_build_b_multislice_batches={multislice_batches} rt_build_b_zero_stall_copies={zero_stall_copies} p78_delta_patched={delta_patched} p78_delta_skipped={delta_skipped} p78_verify_mismatches={verify_mismatches}",
         ms(BB_PRE as usize),
         ms(BB_L1 as usize),
         ms(BB_L2 as usize),
@@ -3504,8 +3556,8 @@ fn install_build_b_recomp_and_prof(blake3_hex: &str, base: usize) {
     // SAFETY: pre-launch single-threaded init before `spawn_main`.
     let recomp_active = unsafe { larp_recomp::rt_build::install(blake3_hex, base) };
     if recomp_active {
-        // Wire ExecuteIndirect batching for Loop 1 & Loop 5 (`GPU-2d`; Bucket 3
-        // opt-in via `LARP_RT_BUILD_INDIRECT=1`, see `larp_recomp::rt_build`).
+        // Wire 4-slot ping-pong `D3D12_HEAP_TYPE_DEFAULT` VRAM ExecuteIndirect batching for
+        // Loop 1 & Loop 5 (`NS3-4.2`, `rt::build_b`; kill-switch `LARP_RT_BUILD_B_DEFAULT_INDIRECT=0`).
         extern "C" fn batch_cb(
             cmd_list: *mut u8,
             title_pso: usize,
@@ -3515,7 +3567,16 @@ fn install_build_b_recomp_and_prof(blake3_hex: &str, base: usize) {
             count: usize,
         ) -> u32 {
             // SAFETY: `larp_recomp::rt_build` passes verified live pointers and `count` items.
-            unsafe { larp_rt_build_dispatch_batch(cmd_list, title_pso, title_ridx, num_consts, items, count) }
+            unsafe {
+                larp_rt_build_b_dispatch_batch(
+                    cmd_list,
+                    title_pso,
+                    title_ridx,
+                    num_consts,
+                    items,
+                    count,
+                )
+            }
         }
         larp_recomp::rt_build::set_batch_dispatch_cb(Some(batch_cb));
     }
@@ -3604,7 +3665,6 @@ struct RawGuestInstDesc([u32; 16]);
 
 unsafe extern "C" {
     fn larp_rt_soa_upstream_enabled() -> u32;
-    fn larp_rt_p78_retained_soa_enabled() -> u32;
     fn larp_rt_soa_verify_enabled() -> u32;
     fn larp_rt_p78_delta_verify_enabled() -> u32;
     fn larp_rt_p78_delta_stats(
@@ -3631,7 +3691,7 @@ unsafe extern "C" {
         out_count: *mut u32,
         out_hash: *mut u64,
     );
-    fn larp_rt_build_dispatch_batch(
+    fn larp_rt_build_b_dispatch_batch(
         cmd_list: *mut u8,
         title_pso: usize,
         title_ridx: u32,
@@ -3639,12 +3699,14 @@ unsafe extern "C" {
         items: *const larp_recomp::rt_build::RtBuildDispatchItem,
         count: usize,
     ) -> u32;
-    fn larp_rt_build_indirect_stats(
+    fn larp_rt_build_b_indirect_stats(
         out_batches: *mut u64,
         out_items: *mut u64,
         out_fallbacks: *mut u64,
+        out_default_calls: *mut u64,
+        out_multislice_batches: *mut u64,
+        out_zero_stall_copies: *mut u64,
     );
-    fn larp_rt_build_default_indirect_calls() -> u64;
 }
 
 const UPSTREAM_MUT_SPAWN: u32 = 0;
@@ -3704,7 +3766,6 @@ const _: () = assert!(std::mem::offset_of!(UpstreamFrustumState, cam_pos) == 112
 const _: () = assert!(std::mem::offset_of!(UpstreamFrustumState, max_dist) == 124);
 
 static UPSTREAM_SOA_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
-static P78_RETAINED_SOA_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 static UPSTREAM_BYPASS_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 static SOA_VERIFY_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 static P78_DELTA_VERIFY_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
@@ -4316,19 +4377,6 @@ fn upstream_soa_enabled() -> bool {
 }
 
 #[inline]
-fn p78_retained_soa_enabled() -> bool {
-    match P78_RETAINED_SOA_MODE.load(Ordering::Relaxed) {
-        1 => false,
-        2 => true,
-        _ => {
-            let on = unsafe { larp_rt_p78_retained_soa_enabled() != 0 };
-            P78_RETAINED_SOA_MODE.store(if on { 2 } else { 1 }, Ordering::Relaxed);
-            on
-        }
-    }
-}
-
-#[inline]
 fn soa_verify_enabled() -> bool {
     match SOA_VERIFY_MODE.load(Ordering::Relaxed) {
         1 => false,
@@ -4915,7 +4963,7 @@ extern "C" fn p78_upstream_snapshot_tap(
         return;
     }
     let bypass_on = upstream_bypass_enabled();
-    let soa_on = upstream_soa_enabled() || p78_retained_soa_enabled();
+    let soa_on = upstream_soa_enabled();
     let verify_on = any_p78_verify_active(soa_verify_enabled(), p78_delta_verify_enabled());
     if !(soa_on || bypass_on || verify_on) {
         return;
@@ -5222,5 +5270,44 @@ mod upstream_soa_tests {
         assert!(any_p78_verify_active(true, false));
         assert!(any_p78_verify_active(false, true));
         assert!(any_p78_verify_active(true, true));
+    }
+
+    #[test]
+    fn ns3_4_2_ttas_647a_stub_decodes_and_default_release_skips_upstream_tap() {
+        // Default Release (`upstream_soa=false, bypass=false, verify=false`) skips dead
+        // frustum planes, inbox lock, and cursor reads completely.
+        assert_eq!(upstream_hook_needs(false, false, false), (false, false));
+        assert_eq!(upstream_hook_needs(false, false, true), (false, true));
+        assert_eq!(upstream_hook_needs(true, false, false), (true, true));
+        assert_eq!(upstream_hook_needs(false, true, false), (true, true));
+
+        // Verify `stub_647a_lock_and_load` uses TTAS (`cmp [lock], 0` read-spin before `xchg`)
+        // and decodes cleanly with zero invalid instructions.
+        let base = 0x1_4000_0000usize;
+        let mut cw = CodeWriter::new(base, 0x200);
+        let lock_addr = base + 0x1000;
+        let bss_addr = base + 0x2000;
+        let entry = emit_647a_ttas_lock_and_load(&mut cw, lock_addr, bss_addr).unwrap();
+        assert_eq!(entry, base);
+        let mut dec = Decoder::with_ip(64, &cw.buf, base as u64, DecoderOptions::NONE);
+        let mut saw_xchg = false;
+        let mut saw_cmp = false;
+        let mut saw_pause = false;
+        let mut saw_movzx = false;
+        while dec.can_decode() {
+            let ins = dec.decode();
+            assert!(!ins.is_invalid(), "invalid insn in 647a TTAS stub at {:#x}", ins.ip());
+            match ins.mnemonic() {
+                iced_x86::Mnemonic::Xchg => saw_xchg = true,
+                iced_x86::Mnemonic::Cmp => saw_cmp = true,
+                iced_x86::Mnemonic::Pause => saw_pause = true,
+                iced_x86::Mnemonic::Movzx => {
+                    assert_eq!(ins.ip_rel_memory_address() as usize, bss_addr);
+                    saw_movzx = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_xchg && saw_cmp && saw_pause && saw_movzx);
     }
 }
