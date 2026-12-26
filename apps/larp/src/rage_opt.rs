@@ -1,21 +1,21 @@
 //! Direct RAGE 9 (`game_scarlett_master.exe`) CPU micro-architectural optimizations.
 //!
-//! Each optimization is independently toggleable via environment variables (all default ON
-//! on the byte-verified retail build):
+//! All five optimizations are baked in unconditionally on the byte-verified retail build
+//! (`NS3-4.4` burn-in sunset):
 //!
-//! - `LARP_PSO_CACHE=1|0`: Per-thread 4-way 1,024-entry L1/L2 cache over `0xb5a5d0`
+//! - Per-thread 4-way 1,024-entry L1/L2 PSO cache over `0xb5a5d0`
 //!   (`gfxPsoCache::Lookup`) paired with teardown generation tracking on `0x2482c70`,
 //!   keyed on exact 64-bit state content hashes (with proven Scarlett bounds `blend < 512`,
 //!   `ds < 270`, `rs < 78`) AND ButterCream's `vtx_hash` (`k3`) IA vertex-layout coverage.
 //!   Always bypasses `sync_compile != 0` and uses `RefCell::try_borrow_mut` for re-entrancy safety.
-//! - `LARP_CAS_TO_LOCK_ADD=1|0`: Exact byte-verified 44-site `[grcContext + 0x12198]`
+//! - Exact byte-verified 44-site `[grcContext + 0x12198]`
 //!   CAS-loop replacement (`12` `DirectAdd` + `31` `XaddFull` + `1` `XaddNoCmp` at
 //!   `0x325b229`), with full `.pdata`/unwind-chain/interior-branch verification and
 //!   transactional rollback.
-//! - `LARP_DIV4_PATCH=1|0`: Replaces `0x4d9f200`'s `call 0x4d9f3c0` + 64-bit `div rcx`
+//! - Replaces `0x4d9f200`'s `call 0x4d9f3c0` + 64-bit `div rcx`
 //!   (constant divisor `4` for format `0x27`) with a 1-cycle `shr eax, 2`.
-//! - `LARP_FAST_TANF=1|0`: `< 0.5 ULP` Padé [7/6] replacement for `tanf` IAT slot.
-//! - `LARP_FAST_SCAN_4DA9EC0=1|0`: AVX2 `vptest` sparse qword scan fallback for `0x4da9ec0`.
+//! - `< 0.5 ULP` Padé [7/6] replacement for `tanf` IAT slot.
+//! - AVX2 `vptest` sparse qword scan fallback for `0x4da9ec0` when `LARP_RECOMP=0`.
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -556,10 +556,6 @@ unsafe extern "C" fn hook_pso_teardown() {
 }
 
 fn install_pso_cache(base: usize) {
-    if !env_on("LARP_PSO_CACHE") {
-        tracing::info!("rage_opt: PSO cache disabled (LARP_PSO_CACHE=0)");
-        return;
-    }
     let verify_on = env_opt_in("LARP_PSO_CACHE_VERIFY");
     PSO_CACHE_VERIFY.store(verify_on, Ordering::Release);
     TITLE_BASE.store(base, Ordering::Release);
@@ -584,7 +580,7 @@ fn install_pso_cache(base: usize) {
         tracing::warn!(
             lookup_ok,
             teardown_ok,
-            "rage_opt: PSO prologue mismatch; leaving LARP_PSO_CACHE off"
+            "rage_opt: PSO prologue mismatch; leaving PSO cache off"
         );
         return;
     }
@@ -598,7 +594,7 @@ fn install_pso_cache(base: usize) {
             &ORIG_PSO_TEARDOWN,
         )
     } {
-        tracing::warn!("rage_opt: PSO teardown hook skipped ({e}); leaving LARP_PSO_CACHE off");
+        tracing::warn!("rage_opt: PSO teardown hook skipped ({e}); leaving PSO cache off");
         return;
     }
 
@@ -622,7 +618,7 @@ fn install_pso_cache(base: usize) {
             blend_cap = BLEND_TBL_CAP,
             ds_cap = DS_TBL_CAP,
             rs_cap = RS_TBL_CAP,
-            "rage_opt: content-keyed 4-way 1024-entry L1/L2 PSO cache installed (LARP_PSO_CACHE=1)"
+            "rage_opt: content-keyed 4-way 1024-entry L1/L2 PSO cache installed"
         ),
         Err(e) => tracing::warn!("rage_opt: PSO lookup hook skipped: {e}"),
     }
@@ -1171,14 +1167,6 @@ fn verify_image_cas_targets(base: usize, info: &ImageInfo) -> Result<(), String>
 }
 
 fn install_cas_to_lock_add(base: usize, info: &ImageInfo) {
-    let cas_on = parse_env_bool("LARP_CAS_TO_LOCK_ADD")
-        .or_else(|| parse_env_bool("LARP_RAGE_REFCOUNT_PATCH"))
-        .unwrap_or(true);
-    if !cas_on {
-        tracing::info!("rage_opt: CAS->lock_add disabled (LARP_CAS_TO_LOCK_ADD=0)");
-        return;
-    }
-
     // Phase 0: Verify across `.pdata` + unwind chains + executable sections that zero
     // direct branches or unwind entries land inside any of the 44 patched spans.
     if let Err(reason) = verify_image_cas_targets(base, info) {
@@ -1195,7 +1183,7 @@ fn install_cas_to_lock_add(base: usize, info: &ImageInfo) {
         if site.expected.len() != site.patch.len() {
             tracing::warn!(
                 lea_rva = format_args!("{:#x}", site.lea_rva),
-                "rage_opt: CAS site length mismatch; leaving LARP_CAS_TO_LOCK_ADD off"
+                "rage_opt: CAS site length mismatch; leaving CAS->LOCK ADD off"
             );
             return;
         }
@@ -1246,7 +1234,7 @@ fn install_cas_to_lock_add(base: usize, info: &ImageInfo) {
         direct_add,
         xadd_full,
         xadd_nocmp,
-        "rage_opt: 44-site [grcContext+0x12198] CAS -> LOCK ADD/XADD active (LARP_CAS_TO_LOCK_ADD=1)"
+        "rage_opt: 44-site [grcContext+0x12198] CAS -> LOCK ADD/XADD active"
     );
 }
 
@@ -1255,10 +1243,6 @@ fn install_cas_to_lock_add(base: usize, info: &ImageInfo) {
 // ---------------------------------------------------------------------------
 
 fn install_div4_patch(base: usize) {
-    if !env_on("LARP_DIV4_PATCH") {
-        tracing::info!("rage_opt: div4 patch disabled (LARP_DIV4_PATCH=0)");
-        return;
-    }
     const HELPER_4D9F3C0: [u8; 23] = [
         0x84, 0xC9, 0x7E, 0x10, 0xFE, 0xC9, 0x48, 0x8D, 0x15, 0xEB, 0xE1, 0x44, 0x01,
         0x0F, 0xB6, 0xC1, 0x8B, 0x04, 0x82, 0xC3, 0x31, 0xC0, 0xC3,
@@ -1315,7 +1299,7 @@ fn install_div4_patch(base: usize) {
             return;
         }
     }
-    tracing::info!("rage_opt: 0x4d9f200 div-by-4 patched to 1-cycle shr eax, 2 (LARP_DIV4_PATCH=1)");
+    tracing::info!("rage_opt: 0x4d9f200 div-by-4 patched to 1-cycle shr eax, 2");
 }
 
 // ---------------------------------------------------------------------------
@@ -1354,10 +1338,6 @@ extern "C" fn hook_fast_tanf(x: f32) -> f32 {
 }
 
 fn install_fast_tanf(base: usize) {
-    if !env_on("LARP_FAST_TANF") {
-        tracing::info!("rage_opt: fast tanf disabled (LARP_FAST_TANF=0)");
-        return;
-    }
     let db = TitleDb::retail_1_0_2_1();
     let Some(thunk_addr) = db.resolve(base, SymbolId::RageTanfThunk) else {
         tracing::warn!("rage_opt: fast tanf skipped (TitleDb symbol missing)");
@@ -1380,7 +1360,7 @@ fn install_fast_tanf(base: usize) {
     match unsafe { larp_loader::patch(iat_addr, &old_bytes, &new_bytes) } {
         Ok(()) => tracing::info!(
             iat = format_args!("{TANF_IAT_RVA:#x}"),
-            "rage_opt: <0.5 ULP Padé [7/6] fast tanf installed (LARP_FAST_TANF=1)"
+            "rage_opt: <0.5 ULP Padé [7/6] fast tanf installed"
         ),
         Err(e) => tracing::warn!("rage_opt: fast tanf IAT patch failed: {e}"),
     }
@@ -1450,19 +1430,9 @@ unsafe extern "system" fn hook_scan_4da9ec0(gctx: *mut u8) {
 }
 
 fn install_fast_scan_4da9ec0(base: usize) {
-    let explicit = std::env::var("LARP_FAST_SCAN_4DA9EC0").ok();
-    let recomp_active = env_on("LARP_RECOMP");
-    match explicit.as_deref().map(str::trim) {
-        Some("0" | "false" | "off" | "no") => {
-            tracing::info!("rage_opt: 0x4da9ec0 AVX2 scan disabled (LARP_FAST_SCAN_4DA9EC0=0)");
-            return;
-        }
-        Some("1" | "true" | "on" | "yes") => {}
-        _ if recomp_active => {
-            tracing::debug!("rage_opt: deferring 0x4da9ec0 to larp-recomp AVX-512/inlined vic_ClearBoundDescriptorSlots");
-            return;
-        }
-        _ => {}
+    if env_on("LARP_RECOMP") {
+        tracing::debug!("rage_opt: deferring 0x4da9ec0 to larp-recomp AVX-512/inlined vic_ClearBoundDescriptorSlots");
+        return;
     }
     #[cfg(target_arch = "x86_64")]
     if !std::arch::is_x86_feature_detected!("avx2") {
@@ -1486,7 +1456,7 @@ fn install_fast_scan_4da9ec0(base: usize) {
     } {
         Ok(()) => tracing::info!(
             target = format_args!("{SCAN_4DA9EC0_RVA:#x}"),
-            "rage_opt: AVX2 128B vptest sparse scan installed (LARP_FAST_SCAN_4DA9EC0=1)"
+            "rage_opt: AVX2 128B vptest sparse scan installed"
         ),
         Err(e) => tracing::warn!("rage_opt: 0x4da9ec0 AVX2 scan skipped: {e}"),
     }
