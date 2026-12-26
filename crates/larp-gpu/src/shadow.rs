@@ -2456,13 +2456,6 @@ pub(super) fn wide_threads() -> usize {
     crate::cpus::threads(crate::cpus::Pool::Wide)
 }
 
-/// Runs `jobs` on the kept threads and on this one, and returns when all
-/// of them are done. The jobs copy and compare memory; they do not panic.
-fn wide(jobs: Vec<Job>) {
-    let n = jobs.len();
-    wide_with(wide_small::on(), wide_small::Work::refreshes(n, n.saturating_mul(4 << 10)), jobs);
-}
-
 fn wide_priced(work: wide_small::Work, jobs: Vec<Job>) {
     wide_with(wide_small::on(), work, jobs);
 }
@@ -2540,18 +2533,6 @@ pub(super) fn wide_with(small: bool, work: wide_small::Work, jobs: Vec<Job>) {
     WIDE_POOL[at].fetch_add(1, Ordering::Relaxed);
     WIDE_POOL[at + 1].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
     WIDE_POOL[at + 2].fetch_add(started.elapsed().saturating_sub(ran).as_micros() as u64, Ordering::Relaxed);
-}
-
-/// [`wide`], for the host's own work on host copies (a submission's
-/// refreshes, the merge of what shaders wrote to card copies).
-#[allow(dead_code)]
-pub(crate) fn wide_run(jobs: Vec<Box<dyn FnOnce() + Send>>) {
-    wide(jobs);
-}
-
-#[allow(dead_code)]
-pub(crate) fn wide_run_priced(work: wide_small::Work, jobs: Vec<Box<dyn FnOnce() + Send>>) {
-    wide_priced(work, jobs);
 }
 
 /// About this many bytes to a piece of work for [`wide`].
@@ -3807,18 +3788,7 @@ impl Shadow {
         }
     }
 
-    /// Notes that a `HostList` recorded a reference to this `direct` shadow
-    /// (`Deferred::copies_held`), blocking in-place direct CPU overwrites until
-    /// that list retires and clears.
-    #[allow(dead_code)]
-    #[inline(always)]
-    pub(crate) fn note_held(&self) {
-        if !self.direct.is_null() {
-            self.held_lists.fetch_add(1, Ordering::SeqCst);
-        }
-    }
-
-    /// Fast variant of [`Self::note_held`] when the caller already checked
+    /// Fast variant of `note_held` requiring the caller to have already checked
     /// [`Self::has_direct`]. Preserves `SeqCst` for Dekker ordering against
     /// `can_direct_bufobj_write`.
     #[inline(always)]
@@ -3951,15 +3921,6 @@ impl Shadow {
                 AheadReason::Other
             }
         }
-    }
-
-    /// True if an in-flight frame-ahead submission (`> finished`) could still be
-    /// reading this shadow buffer on the GPU, requiring a copy-queue GPU wait
-    /// before a copy-queue write into it (Wave D.1 / `V4-B4b`).
-    #[inline]
-    #[allow(dead_code)]
-    pub(crate) fn may_be_read_by_inflight(&self, finished: u64) -> bool {
-        !matches!(self.inflight_read(finished, [0; 2]), InflightRead::None)
     }
 
     /// Records the copy-queue fence value signaled behind a standalone copy-queue
@@ -4161,7 +4122,6 @@ impl Shadow {
     /// on this very list may have written a source. CPU bytes go through
     /// list-private scratch, never through a mapping of the destination.
     fn gather_into(self: &Arc<Self>, list: &HostList) {
-        list.materialize_pod_prefix(crate::host::frame_compiler::PodFallbackReason::CopyClear);
         list.hold_copy(self);
         for source in &self.gather {
             list.hold_copy(source);
@@ -4206,7 +4166,6 @@ impl Shadow {
     /// (waiting for any in-flight page-diff read to finish and queue ahead of the
     /// shader store). Coordinator follow-up: invoke from `memory.rs:444` right when
     /// assigning a copy number in the directory.
-    #[allow(dead_code)]
     pub(crate) fn reached_by_address(&self) {
         *self.sent.lock().unwrap_or_else(|e| e.into_inner()) = SentPages::Whole;
     }
@@ -6575,14 +6534,8 @@ fn unaligned_bloom_may_contain(base: u64) -> bool {
 }
 
 /// Fast `AtomicU8`-cached gate for `LARP_SHADOW_RADIX` (`0=uninit, 1=off, 2=on`).
-/// Default ON (`0`/`false`/`off`/`no` disables and falls back to `BUFFERS.read()`).
+/// Baked-in default ON.
 static SHADOW_RADIX_CACHE: AtomicU8 = AtomicU8::new(0);
-
-fn parse_shadow_radix(val: Option<&str>) -> bool {
-    !val.is_some_and(|v| {
-        matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no")
-    })
-}
 
 #[cold]
 #[inline(never)]
@@ -6814,8 +6767,6 @@ struct DirEntry<S = Arc<Shadow>> {
     shadow: Option<S>,
     object: Option<Arc<crate::bufobj::Object>>,
     taken: bool,
-    #[allow(dead_code)]
-    taken_ring: bool,
 }
 
 fn dir_entry_from<S: Clone>(key: (u64, usize), entry: &Entry<S>) -> DirEntry<S> {
@@ -6826,7 +6777,6 @@ fn dir_entry_from<S: Clone>(key: (u64, usize), entry: &Entry<S>) -> DirEntry<S> 
         shadow: entry.shadow.clone(),
         object: entry.object.clone(),
         taken: entry.taken,
-        taken_ring: entry.taken_ring,
     }
 }
 
@@ -8938,22 +8888,6 @@ pub(crate) fn object_written(object: &Arc<crate::bufobj::Object>) -> crate::bufo
         }
         None => crate::bufobj::Closed::BeforeUse,
     }
-}
-
-/// Submission-time upload of a buffer object used under an open write lock
-/// (`Host::submit` `open_uses`): marks `note_unfenced_submitted(this_submission)`
-/// immediately. Prefer [`object_written_at_submit_deferred`] when the caller
-/// finalizes the exact queue fence right after `send_groups`.
-#[allow(dead_code)]
-pub(crate) fn object_written_at_submit(
-    object: &Arc<crate::bufobj::Object>,
-    this_submission: u64,
-) -> crate::bufobj::Closed {
-    let (closed, shadow) = object_written_at_submit_deferred(object, this_submission);
-    if let Some(shadow) = shadow {
-        shadow.note_unfenced_submitted(this_submission);
-    }
-    closed
 }
 
 /// Submission-time upload of a buffer object used under an open write lock
@@ -11642,16 +11576,6 @@ pub(crate) fn existing_copies_with(
         None
     };
     existing_copies_miss(address, len, end, cache_key, scratch, &mut on_copy)
-}
-
-/// Resolves all existing backing host [`Shadow`]s overlapping `[address, address + len)`
-/// WITHOUT creating new shadows or mutating tables, for scoped `D3D12_BUFFER_BARRIER`
-/// emission (`crate::barriers`, `crate::list`).
-#[allow(dead_code)]
-pub(crate) fn existing_copies(address: u64, len: u64, out: &mut Vec<Arc<Shadow>>) -> ExistingCopies {
-    out.clear();
-    let mut scratch = Vec::new();
-    existing_copies_with(address, len, &mut scratch, |s| out.push(Arc::clone(s)))
 }
 
 /// Resolves the single existing backing host [`Shadow`] covering the entire
@@ -14957,7 +14881,7 @@ mod shadow_dir_tests {
     use super::{
         BuffersTable, DIR_PAGE_MASK, DIR_PAGE_SHIFT, DIR_PAGE_SIZE, DIR_WIDE_LIMIT, Entry,
         MAX_SCOPED_BARRIER_COPIES, collect_overlapping_dir_pinned, collect_overlapping_table,
-        dir_holding_span, dir_pin, holding_span, parse_shadow_radix,
+        dir_holding_span, dir_pin, holding_span,
     };
 
     static EBR_TEST_LOCK: Mutex<()> = Mutex::new(());
@@ -15062,20 +14986,6 @@ mod shadow_dir_tests {
                 assert_eq!(out_d, out_t, "overlap shadows mismatch at {address:#x}+{len:#x}");
             }
         }
-    }
-
-    #[test]
-    fn parse_shadow_radix_handles_default_and_falsy_values() {
-        assert!(parse_shadow_radix(None));
-        assert!(parse_shadow_radix(Some("1")));
-        assert!(parse_shadow_radix(Some("true")));
-        assert!(parse_shadow_radix(Some("yes")));
-        assert!(parse_shadow_radix(Some("")));
-        assert!(!parse_shadow_radix(Some("0")));
-        assert!(!parse_shadow_radix(Some("false")));
-        assert!(!parse_shadow_radix(Some("FALSE")));
-        assert!(!parse_shadow_radix(Some(" off ")));
-        assert!(!parse_shadow_radix(Some("No")));
     }
 
     #[test]
@@ -16006,19 +15916,6 @@ impl ExistingL0Heap {
         };
         self.ensure_resident(&h.device)
     }
-
-    /// Evicts the underlying cross-adapter heap when idle so pages return to Windows.
-    #[allow(dead_code)]
-    pub(crate) fn evict(&self, device: &windows::Win32::Graphics::Direct3D12::ID3D12Device) {
-        if !self.resident.swap(false, Ordering::AcqRel) {
-            return;
-        }
-        use windows::core::Interface;
-        if let Ok(pageable) = self.heap.cast::<windows::Win32::Graphics::Direct3D12::ID3D12Pageable>() {
-            // SAFETY: caller ensures no active GPU work reads `self.buffer`.
-            let _ = unsafe { device.Evict(&[Some(pageable)]) };
-        }
-    }
 }
 
 /// Brand-new zero-writer guard for `OpenExistingHeapFromAddress*` (`121-cointosser`
@@ -16033,6 +15930,7 @@ struct BrandNewHeapGuard {
 }
 
 impl BrandNewHeapGuard {
+    #[cfg(test)]
     fn register(&mut self, base: usize, size: usize) -> bool {
         if !validate_open_existing_heap_args(base, size) || self.opened.contains(&(base, size)) {
             return false;
@@ -16047,6 +15945,7 @@ impl BrandNewHeapGuard {
         self.opened.insert((base, size))
     }
 
+    #[cfg(test)]
     fn mark_dirty_or_released(&mut self, base: usize, size: usize) {
         self.registered.remove(&(base, size));
     }
@@ -16056,26 +15955,6 @@ static BRAND_NEW_L0_GUARD: std::sync::OnceLock<Mutex<BrandNewHeapGuard>> = std::
 
 fn brand_new_l0_guard() -> &'static Mutex<BrandNewHeapGuard> {
     BRAND_NEW_L0_GUARD.get_or_init(|| Mutex::new(BrandNewHeapGuard::default()))
-}
-
-/// Registers a freshly allocated zero-writer region eligible for a single
-/// `OpenExistingHeapFromAddress*` open followed immediately by `Evict()`.
-#[allow(dead_code)]
-pub(crate) fn register_brand_new_l0_region(base: usize, size: usize) -> bool {
-    brand_new_l0_guard()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .register(base, size)
-}
-
-/// Marks a region dirty/non-brand-new so future `OpenExistingHeapFromAddress*`
-/// calls refuse it cleanly (`0` concurrent page corruption).
-#[allow(dead_code)]
-pub(crate) fn taint_l0_region(base: usize, size: usize) {
-    brand_new_l0_guard()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .mark_dirty_or_released(base, size);
 }
 
 /// Verifies `OpenExistingHeapFromAddress*` 64 KiB alignment and overflow invariants.
