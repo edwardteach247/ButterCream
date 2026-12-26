@@ -56,6 +56,8 @@ pub(crate) mod shadow_smoothing;
 pub(crate) mod w3_light_atlas_ptfx; // NS3-5.1 Wave 3 Big-2 light-atlas ptfx
 #[path = "by_hash/w3_raster_class_bars.rs"]
 pub(crate) mod w3_raster_class_bars; // NS3-5.1 Wave 3 408/422-bar raster classifier cure
+#[path = "by_hash/w3_shadow_cascades_191e.rs"]
+pub(crate) mod w3_shadow_cascades_191e; // NS3-5.1 Wave 3 Big-4 #4 shadow cascades
 
 /// A stretch of one program's code replaced by other code.
 pub(crate) struct Code {
@@ -277,6 +279,9 @@ fn is_ultra_gi_cache_widening(r: &Code) -> bool {
 
 /// Extra LDS bytes [`LDS_BYTES`] gives the program whose stored GFX10 code is `code`.
 pub(crate) fn lds_bytes(code: &[u8]) -> Option<u32> {
+    if let Some(bytes) = w3_shadow_cascades_191e::lds_bytes(code) {
+        return Some(bytes);
+    }
     let (len, fnv) = (code.len(), code_key(code));
     if is_ultra_gi_temporal_resolve(len, fnv) && !super::host_ultra_gi_reflections() {
         return None;
@@ -755,6 +760,9 @@ pub(crate) fn replace_code(code: &mut Vec<u8>) {
                 code[at + 4 * i..at + 4 * i + 4].copy_from_slice(&word.to_le_bytes());
             }
         }
+        return;
+    }
+    if w3_shadow_cascades_191e::rewrite(code) {
         return;
     }
     let rules: Vec<&Code> = code_rules(code).collect();
@@ -2115,6 +2123,7 @@ fn rules_for_with_phone(
     }
     any |= w3_light_atlas_ptfx::feed_digest(h, &mut f);
     any |= raw_sites::feed_rr_raw(h, &mut f);
+    any |= w3_shadow_cascades_191e::feed_digest(&mut f, program);
     if any { *f.0.finalize().as_bytes() } else { NO_RULES }
 }
 
