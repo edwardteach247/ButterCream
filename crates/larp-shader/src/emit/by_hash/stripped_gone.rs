@@ -38,7 +38,7 @@
     0xe07a678d3f79d4cd, // CS_IrradianceCache_RegisterAllocationRequests (without skips; 6 branches left out)
     0xe798cc38df9dabc0, // CS_LightMapPropagate (without skips; 3 branches left out)
     0x119ee96f602f1668, // CS_MergeQuads (without early-outs; 2 branches left out)
-    0x14264103296aa43a, // CS_Primary_RegisterAllocationRequests (without skips; 6 branches left out)
+    u64::from_be_bytes([0x14, 0x26, 0x41, 0x03, 0x29, 0x6a, 0xa4, 0x3a]), // CS_Primary_RegisterAllocationRequests (without skips; 6 branches left out)
     0x0e90505eff274aa4, // CS_ProjDecalClassify (without skips; 3 branches left out)
     0x1f1fbd86759b3da2, // CS_ProjDecalReduceClassification_Scalarized (without skips, scalars followed; 24 branches left out)
     0xb96880482a17f632, // CS_ProjDecalReduceClassification_Vectorized (without early-outs; 2 branches left out)

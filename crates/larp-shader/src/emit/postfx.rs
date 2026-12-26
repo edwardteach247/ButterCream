@@ -130,12 +130,11 @@ fn vignette_branch(native: &NativeProgram) -> Option<(usize, u32)> {
 /// instructions' byte offsets and their replacements, the same multiplies
 /// by 1.0 (`a = 1.0 * c`, `a' = 1.0 * a`), so the colour goes on unchanged.
 /// Anything else (not three of each, a product taken twice) is left alone.
-/// Opt-in gate for stripping the local-exposure bilateral grid's copy of the
-/// screen gradient (`LARP_POSTFX_GRID=1`, default OFF: stripping the grid
-/// unconditionally causes 1440p sky blocks per `09-darner` `1a15691a`/`c47cafb8`).
+/// Retired opt-in gate for stripping the local-exposure bilateral grid's copy of the
+/// screen gradient (`LARP_POSTFX_GRID`, Bucket-4 sunset: stripping the grid
+/// causes 1440p sky blocks per `09-darner` `1a15691a`/`c47cafb8`).
 pub fn postfx_grid_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LARP_POSTFX_GRID").is_some_and(|v| v == "1"))
+    false
 }
 
 fn find_postfx_gradient_muls(native: &NativeProgram) -> Option<[(usize, u32); 6]> {

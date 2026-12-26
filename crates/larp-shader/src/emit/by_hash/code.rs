@@ -136,16 +136,16 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
     // CalcChunkOffsets (the tessellation's compute pass): the mesh dispatch record it writes.
     //
     // A mesh dispatch of the console has one dimension. Its indirect signature is a single
-    // mesh argument of 12 bytes (the title's descriptor at 0x1424794E8), its direct call is
-    // always (x, 1, 1) (`gctx_dispatch_mesh` 0x14555E640), and the console's mesh programs
+    // mesh argument of 12 bytes (the title's descriptor at RVA 0x024794E8), its direct call is
+    // always (x, 1, 1) (`gctx_dispatch_mesh` RVA 0x0555E640), and the console's mesh programs
     // read the group's x alone: a record means x groups whatever its second and third
     // dwords hold. On the host the same 12 bytes are the three counts of `DispatchMesh`, and
     // the dispatch runs x * y * z groups. The host reads the record itself, so the rule
     // "x groups" can be kept only where a record is written. Every writer of mesh records
     // stores (x, 1, 1) (the batch cull's InitArgs; the frame heap's defaults, the title's
-    // constant at 0x14615D5E0) but this program: at 0x24c it stores v[4:7] = (the groups of
+    // constant at RVA 0x0615D5E0) but this program: at 0x24c it stores v[4:7] = (the groups of
     // the three chunk sizes summed at 0x224, 0, 0, 0), the record
-    // `pass_meshlet_tess_draw_groups_q` 0x14325B330 executes, which on the host is a dispatch
+    // `pass_meshlet_tess_draw_groups_q` RVA 0x0325B330 executes, which on the host is a dispatch
     // of x * 0 * 0 groups: every tessellated draw empty.
     //
     // The replacement stores (x, 1, 1, 0): the two moves of 0 into v5 and v6 at 0x1c4 and
