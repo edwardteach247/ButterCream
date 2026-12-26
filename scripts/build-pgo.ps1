@@ -46,6 +46,17 @@ param(
     [ValidateRange(0.0, 100.0)]
     [double]$MaxPgoMismatchPct = 5.0,
     [switch]$AllowPgoMismatch,
+    [string]$GuestExe = $(if ($env:LARP_GAME_DIR) { Join-Path $env:LARP_GAME_DIR 'game_scarlett_master.exe' } else { '' }),
+    [string]$BoltOutExe = '',
+    [string]$BoltUProfSessionDir = '',
+    [string]$BoltEtlPath = '',
+    [string[]]$BoltProfilePath = @(),
+    [ValidateRange(1, 16)]
+    [int]$BoltHotBudgetMb = 3,
+    [ValidateSet('auto', 'flat', 'etw-stackwalk', 'uprof-css')]
+    [string]$BoltSource = 'auto',
+    [switch]$SkipBolt,
+    [switch]$RequireBolt,
     [switch]$AlsoBuildDiag,
     [switch]$AlsoBuildDiagAndTracy
 )
@@ -539,6 +550,66 @@ try {
     $null = Assert-PgoSymbolMatch -LogLines @($stage2BuildLines) -ProfDataPath $stage2ProfData -ProfDataTool $profdata -MaxPgoMismatchPct $MaxPgoMismatchPct -AllowPgoMismatch:$AllowPgoMismatch
     [Environment]::SetEnvironmentVariable('CARGO_PROFILE_RELEASE_LTO', $null, 'Process')
     [Environment]::SetEnvironmentVariable('CARGO_PROFILE_RELEASE_CODEGEN_UNITS', $null, 'Process')
+
+    if ($SkipBolt) {
+        Write-Host '[build-pgo] Skipping guest .texthot BOLT emission (-SkipBolt).'
+    } else {
+        $boltScript = Join-Path $repoRoot 'scripts\bolt\run-larp-bolt.ps1'
+        $resolvedBoltProfiles = @($BoltProfilePath | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+        $effUProfDir = $BoltUProfSessionDir
+        $effEtlPath = $BoltEtlPath
+
+        if ($resolvedBoltProfiles.Count -eq 0 -and -not $effUProfDir -and -not $effEtlPath) {
+            if (Test-Path -LiteralPath $PgoDir -PathType Container) {
+                $candUProf = Get-ChildItem -LiteralPath $PgoDir -Directory -Filter 'AMDuProf-*' -ErrorAction SilentlyContinue |
+                    Sort-Object LastWriteTime -Descending | Select-Object -First 1
+                if ($candUProf) {
+                    $effUProfDir = $candUProf.FullName
+                } else {
+                    $candEtl = Get-ChildItem -LiteralPath $PgoDir -File -Filter '*.etl' -ErrorAction SilentlyContinue |
+                        Sort-Object LastWriteTime -Descending | Select-Object -First 1
+                    if ($candEtl) {
+                        $effEtlPath = $candEtl.FullName
+                    } else {
+                        $candCsv = Get-ChildItem -LiteralPath $PgoDir -File -Filter 'report*.csv' -ErrorAction SilentlyContinue |
+                            Sort-Object LastWriteTime -Descending | Select-Object -First 1
+                        if ($candCsv) {
+                            $resolvedBoltProfiles = @($candCsv.FullName)
+                        }
+                    }
+                }
+            }
+        }
+
+        $haveBoltProfile = ($resolvedBoltProfiles.Count -gt 0) -or [bool]$effUProfDir -or [bool]$effEtlPath
+        if ($haveBoltProfile) {
+            if (-not $GuestExe -or -not (Test-Path -LiteralPath $GuestExe -PathType Leaf)) {
+                throw "Guest executable not found for BOLT .texthot emission: '$GuestExe' (set -GuestExe or LARP_GAME_DIR, or pass -SkipBolt)."
+            }
+            if (-not (Test-Path -LiteralPath $boltScript -PathType Leaf)) {
+                throw "BOLT helper script not found: '$boltScript'."
+            }
+            $effBoltOut = if ($BoltOutExe) { $BoltOutExe } else { Join-Path $PgoDir 'game_scarlett_master.bolt.exe' }
+            $boltArgs = @{
+                InputExe       = $GuestExe
+                OutputExe      = $effBoltOut
+                Source         = $BoltSource
+                HotBudgetMb    = $BoltHotBudgetMb
+                BuildProfile   = 'release'
+                CopyToCacheDir = $CacheDir
+            }
+            if ($effUProfDir) { $boltArgs['UProfSessionDir'] = $effUProfDir }
+            if ($effEtlPath) { $boltArgs['EtlPath'] = $effEtlPath }
+            if ($resolvedBoltProfiles.Count -gt 0) { $boltArgs['ProfilePath'] = $resolvedBoltProfiles }
+            Write-Host "[build-pgo] Stage 3 (NS3-4.1): emitting guest .texthot PE via larp-bolt (source=$BoltSource, budget=${BoltHotBudgetMb}MiB) -> $effBoltOut..."
+            & $boltScript @boltArgs
+            if ($LASTEXITCODE -ne 0) { throw "Guest .texthot BOLT emission failed (exit $LASTEXITCODE)." }
+        } elseif ($RequireBolt) {
+            throw "BOLT .texthot emission required (-RequireBolt), but no -BoltUProfSessionDir, -BoltEtlPath, -BoltProfilePath, or auto-discovered profile under '$PgoDir' was found."
+        } else {
+            Write-Host "[build-pgo] Guest .texthot BOLT skipped (no -BoltUProfSessionDir/-BoltEtlPath/-BoltProfilePath supplied or found under '$PgoDir')."
+        }
+    }
 
     if ($AlsoBuildDiag -or $AlsoBuildDiagAndTracy) {
         $env:CARGO_ENCODED_RUSTFLAGS = ((@('-C', 'target-cpu=x86-64-v3', '-C', 'target-feature=+crt-static') + $remapFlags) -join $sep)

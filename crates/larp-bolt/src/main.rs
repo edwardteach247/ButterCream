@@ -188,8 +188,11 @@ fn main() -> Result<()> {
         report.pinned_funcs, report.indirect_skipped
     );
     println!(
-        "profile seeds  {} -> {} call-graph candidates ({} LBR edges used)",
-        report.seeded_funcs, report.expanded_candidates, report.profile_edges_used
+        "profile seeds  {} -> {} call-graph candidates ({} LBR edges used, ExtTSP {:.1})",
+        report.seeded_funcs,
+        report.expanded_candidates,
+        report.profile_edges_used,
+        report.ext_tsp_gain
     );
     println!(
         "moved funcs    {} (skipped {} unsafe, {} direct hot-to-hot edges, {} .text callers retargeted)",

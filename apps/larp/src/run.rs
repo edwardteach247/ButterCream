@@ -66,6 +66,9 @@ pub fn run(
     let images = cfg.cache_subdir("images")?;
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
     let source_hash = blake3::hash(&original);
+    #[cfg(windows)]
+    let retail_size_of_image = larp_pe::layout::optional_header_offset(&original)
+        .and_then(|opt| larp_pe::layout::read_u32(&original, opt + 56));
     let auto_bolt_path = images.join(format!("larp-bolt-{}.exe", &source_hash.to_hex()[..16]));
     let bolt_disabled = matches!(
         std::env::var("LARP_BOLT").ok().as_deref().map(str::trim),
@@ -99,6 +102,8 @@ pub fn run(
     // Prepare the startup executable in place (`02-larpcity #6868`), avoiding a
     // 115 MiB duplicate buffer copy on normal launches; `hud_virtual` and `viper_load`
     // re-read & verify the original exe on demand only when enabled.
+    #[cfg(windows)]
+    let mut bolt_image_loaded = false;
     let mut prepared = if let Some(bolt_path) = bolt_candidate {
         match std::fs::read(&bolt_path) {
             Ok(bolt_bytes) => match larp_bolt::read_provenance(&bolt_bytes) {
@@ -107,6 +112,10 @@ pub fn run(
                     let mut p = larp_loader::prepare::prepare_owned(bolt_bytes)
                         .with_context(|| format!("preparing BOLT image {}", bolt_path.display()))?;
                     p.original_hash = source_hash;
+                    #[cfg(windows)]
+                    {
+                        bolt_image_loaded = true;
+                    }
                     tracing::info!(
                         moved_funcs = prov.moved_count,
                         hot_kib = prov.hot_bytes >> 10,
@@ -183,17 +192,37 @@ pub fn run(
     let image = larp_loader::load(&prepared, &images)?;
     #[cfg(windows)]
     {
-        if !image.is_large_page() {
+        if !image.is_full_large_page() {
             prefetch_and_lock_guest_text(image.base());
         }
-        let texthot = larp_bolt::large_pages::map_or_lock_texthot_with_state(
+        let texthot = larp_bolt::large_pages::map_or_lock_texthot_with_loader(
             image.base(),
             image.is_large_page(),
+            image.placeholder_mapped_bytes(),
         );
         tracing::info!("{}", texthot.stage0_status());
+        let size_of_image_restored = if bolt_image_loaded
+            && let Some(retail_soi) = retail_size_of_image
+        {
+            image.restore_size_of_image_header(retail_soi)
+        } else {
+            false
+        };
+        let bolt_large_pages_active = texthot.bolt_large_pages_active || image.is_large_page();
+        let bolt_placeholder_mapped_bytes = image
+            .placeholder_mapped_bytes()
+            .max(texthot.bolt_placeholder_mapped_bytes);
+        let bolt_unprivileged_vlock_fallback = texthot.bolt_unprivileged_vlock_fallback;
         if texthot.virtual_locked || texthot.backing_ptr().is_some() {
             texthot.leak();
         }
+        tracing::info!(
+            bolt_large_pages_active,
+            bolt_placeholder_mapped_bytes,
+            bolt_unprivileged_vlock_fallback,
+            size_of_image_restored,
+            "NS3-4.1 bolt_stage0"
+        );
     }
     let want_bench = crate::viper_load::requested();
     let bench_res = if want_bench {

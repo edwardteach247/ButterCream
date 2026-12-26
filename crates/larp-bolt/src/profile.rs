@@ -1000,7 +1000,8 @@ fn parse_butterfly_head_line(line: &str, expected_hash: Option<&str>) -> Option<
         return None;
     }
     let second = parts.next()?.trim_end_matches(',');
-    let frame_tok = if second.ends_with('%') {
+    let second_clean = second.trim_matches(['(', ')', ',']);
+    let frame_tok = if second_clean.ends_with('%') {
         parts.next()?
     } else {
         second

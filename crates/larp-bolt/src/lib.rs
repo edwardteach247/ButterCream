@@ -39,6 +39,10 @@ const C3_MAX_CLUSTER_BYTES: usize = 256 << 10;
 const C3_MAX_DENSITY_RATIO: f64 = 8.0;
 /// Minimum share of a callee's incoming edge weight required to merge into its top caller.
 const C3_MIN_PRED_SHARE: f64 = 0.10;
+/// ExtTSP forward jump distance threshold (bytes) benefiting from L1i prefetch/fallthrough.
+const EXT_TSP_FORWARD_DIST: f64 = 1024.0;
+/// ExtTSP backward short-edge distance threshold (bytes).
+const EXT_TSP_BACKWARD_DIST: f64 = 640.0;
 
 /// Clamps a requested `--hot-budget-mb` value to `1..=16 MiB` and then bounds it
 /// by `available_bytes` (available code / padding / `rel32` headroom).
@@ -98,6 +102,7 @@ pub struct BoltReport {
     pub hot_section_va: u32,
     pub direct_hot_edges: usize,
     pub profile_edges_used: usize,
+    pub ext_tsp_gain: f64,
     pub retargeted_text_callsites: usize,
     pub retargeted_rdata_slots: usize,
     pub skipped_jump_table_slots: usize,
@@ -114,10 +119,60 @@ pub fn verify_pe(pe: &[u8], expected_source_hash: Option<&[u8; 32]>) -> Result<u
     pe_emit::verify_bolt_pe(pe, expected_source_hash)
 }
 
+/// Evaluates the ExtTSP (Extended Traveling Salesman Problem) locality objective
+/// for an ordered sequence of `(func_idx, aligned_size)` placements and directed
+/// call/branch edge weights `(caller, callee) -> weight`.
+///
+/// Higher scores indicate tighter hot-edge packing inside L1i/L2 cache lines and
+/// `2 MiB` iTLB pages. Exact caller->callee adjacency (`dist == 0`) earns a `2.0x`
+/// fallthrough/prefetch bonus; forward edges within `1024 B` decay linearly; short
+/// backward edges within `640 B` earn a smaller loop-locality weight.
+pub fn ext_tsp_score(
+    layout: &[(usize, usize)],
+    edges: &HashMap<(usize, usize), f64>,
+) -> f64 {
+    if layout.len() < 2 || edges.is_empty() {
+        return 0.0;
+    }
+    let mut offsets: HashMap<usize, (usize, usize)> = HashMap::with_capacity(layout.len());
+    let mut cur = 0usize;
+    for &(fidx, sz) in layout {
+        let start = cur;
+        cur = cur.saturating_add(sz);
+        offsets.insert(fidx, (start, cur));
+    }
+    let mut score = 0.0f64;
+    for (&(src, dst), &w) in edges {
+        if src == dst || !(w.is_finite() && w > 0.0) {
+            continue;
+        }
+        let (Some(&(_, src_end)), Some(&(dst_start, _))) =
+            (offsets.get(&src), offsets.get(&dst))
+        else {
+            continue;
+        };
+        if dst_start >= src_end {
+            let dist = (dst_start - src_end) as f64;
+            if dist == 0.0 {
+                score += w * 2.0;
+            } else if dist <= EXT_TSP_FORWARD_DIST {
+                score += w * (1.0 - dist / EXT_TSP_FORWARD_DIST);
+            }
+        } else {
+            let back_dist = (src_end - dst_start) as f64;
+            if back_dist <= EXT_TSP_BACKWARD_DIST {
+                score += w * 0.1 * (1.0 - back_dist / EXT_TSP_BACKWARD_DIST);
+            }
+        }
+    }
+    score
+}
+
 /// Orders candidate functions `(func_idx, score, aligned_size)` within `budget_bytes`
-/// using HFSort / C3 (call-chain clustering) when `edges` (`(caller, callee) -> weight`)
-/// are present, falling back cleanly to heat-density (`score / size^0.75`) sort when
-/// no usable edge weights exist.
+/// using HFSort / C3 call-chain clustering followed by ExtTSP inter-cluster and
+/// intra-cluster ordering when `edges` (`(caller, callee) -> weight`) are present,
+/// falling back cleanly to heat-density (`score / size^0.75`) sort when no usable
+/// edge weights exist.
 pub fn hfsort_c3_order(
     candidates: &[(usize, f64, usize)],
     edges: &HashMap<(usize, usize), f64>,
@@ -141,6 +196,7 @@ pub fn hfsort_c3_order(
 
     // Collect incoming edges restricted to distinct candidate nodes.
     let mut incoming: Vec<Vec<(usize, f64)>> = vec![Vec::new(); nodes.len()];
+    let mut pos_edges: HashMap<(usize, usize), f64> = HashMap::new();
     let mut has_any_edge = false;
     for (&(caller, callee), &w) in edges {
         if caller == callee || !(w.is_finite() && w > 0.0) {
@@ -148,6 +204,7 @@ pub fn hfsort_c3_order(
         }
         if let (Some(&cp), Some(&dp)) = (idx_pos.get(&caller), idx_pos.get(&callee)) {
             incoming[dp].push((cp, w));
+            *pos_edges.entry((cp, dp)).or_insert(0.0) += w;
             has_any_edge = true;
         }
     }
@@ -252,8 +309,31 @@ pub fn hfsort_c3_order(
         pred_mut.samples = merged_samples;
     }
 
-    // Rank clusters by execution density (`samples / size`) descending.
+    // Refine larger clusters (`>= 3` members) via local ExtTSP adjacent swaps,
+    // strictly keeping improvement-only moves.
     let mut live: Vec<Cluster> = clusters.into_iter().flatten().collect();
+    for cluster in &mut live {
+        if cluster.members.len() >= 3 && cluster.members.len() <= 64 {
+            let mut layout: Vec<(usize, usize)> = cluster
+                .members
+                .iter()
+                .map(|&p| (p, nodes[p].2))
+                .collect();
+            let mut cur_score = ext_tsp_score(&layout, &pos_edges);
+            for i in 1..layout.len() - 1 {
+                layout.swap(i, i + 1);
+                let cand_score = ext_tsp_score(&layout, &pos_edges);
+                if cand_score > cur_score + 1e-9 {
+                    cur_score = cand_score;
+                } else {
+                    layout.swap(i, i + 1);
+                }
+            }
+            cluster.members = layout.into_iter().map(|(p, _)| p).collect();
+        }
+    }
+
+    // Rank clusters initially by execution density (`samples / size`) descending.
     live.sort_by(|a, b| {
         let da = a.samples / a.size.max(1) as f64;
         let db = b.samples / b.size.max(1) as f64;
@@ -261,10 +341,64 @@ pub fn hfsort_c3_order(
             .then_with(|| nodes[a.members[0]].0.cmp(&nodes[b.members[0]].0))
     });
 
+    // ExtTSP inter-cluster greedy chaining gated by `C3_MAX_DENSITY_RATIO` so hot
+    // call-linked clusters land adjacent without pulling cold bloat ahead of hot code.
+    let mut placed_mask = vec![false; live.len()];
+    let mut member_to_live: HashMap<usize, usize> = HashMap::with_capacity(nodes.len());
+    for (ci, c) in live.iter().enumerate() {
+        for &m in &c.members {
+            member_to_live.insert(m, ci);
+        }
+    }
+    let mut outgoing_cluster: Vec<HashMap<usize, f64>> = vec![HashMap::new(); live.len()];
+    for (&(sp, dp), &w) in &pos_edges {
+        if let (Some(&sc), Some(&dc)) = (member_to_live.get(&sp), member_to_live.get(&dp))
+            && sc != dc
+        {
+            *outgoing_cluster[sc].entry(dc).or_insert(0.0) += w;
+        }
+    }
+
+    let mut cluster_order: Vec<usize> = Vec::with_capacity(live.len());
+    let mut last_cluster: Option<usize> = None;
+    for _ in 0..live.len() {
+        let Some(top_idx) = (0..live.len()).find(|&i| !placed_mask[i]) else {
+            break;
+        };
+        let top_density = live[top_idx].samples / live[top_idx].size.max(1) as f64;
+        let chosen = if let Some(prev) = last_cluster {
+            let mut best_idx = top_idx;
+            let mut best_edge = 0.0f64;
+            for (&cand_idx, &w) in &outgoing_cluster[prev] {
+                if placed_mask[cand_idx] || w <= 0.0 {
+                    continue;
+                }
+                let cand_density = live[cand_idx].samples / live[cand_idx].size.max(1) as f64;
+                if cand_density * C3_MAX_DENSITY_RATIO < top_density {
+                    continue;
+                }
+                if w > best_edge
+                    || (w == best_edge
+                        && nodes[live[cand_idx].members[0]].0
+                            < nodes[live[best_idx].members[0]].0)
+                {
+                    best_edge = w;
+                    best_idx = cand_idx;
+                }
+            }
+            best_idx
+        } else {
+            top_idx
+        };
+        placed_mask[chosen] = true;
+        cluster_order.push(chosen);
+        last_cluster = Some(chosen);
+    }
+
     let mut ordered = Vec::with_capacity(nodes.len());
     let mut used = 0usize;
-    for cluster in live {
-        for pos in cluster.members {
+    for ci in cluster_order {
+        for &pos in &live[ci].members {
             let (fidx, _, sz) = nodes[pos];
             if used.saturating_add(sz) <= budget_bytes {
                 used += sz;
@@ -548,6 +682,11 @@ pub fn optimize_pe(
     if ordered.is_empty() {
         bail!("no safe unpinned functions could be selected for BOLT layout");
     }
+    let ext_tsp_layout: Vec<(usize, usize)> = ordered
+        .iter()
+        .map(|&fidx| (fidx, align_up(funcs[fidx].size() as usize, 16)))
+        .collect();
+    let ext_tsp_gain = ext_tsp_score(&ext_tsp_layout, &c3_edges);
 
     // Assign exact `.texthot` RVAs (16-byte aligned).
     let mut moved_map: HashMap<u32, u32> = HashMap::with_capacity(ordered.len());
@@ -698,6 +837,7 @@ pub fn optimize_pe(
             hot_section_va,
             direct_hot_edges,
             profile_edges_used,
+            ext_tsp_gain,
             retargeted_text_callsites,
             retargeted_rdata_slots,
             skipped_jump_table_slots,
@@ -1016,5 +1156,100 @@ mod tests {
         assert_eq!(detected.virtual_size, report.hot_bytes);
         assert!(detected.two_mib_aligned);
         assert!(detected.is_rx());
+        assert!(report.ext_tsp_gain > 0.0, "ExtTSP gain must be positive for clustered call edges");
+    }
+
+    #[test]
+    fn ext_tsp_chaining_orders_linked_clusters_and_guards_cold_bloat() {
+        // Three equal-density-tier clusters where cluster 0 strongly calls cluster 2.
+        // Without inter-cluster ExtTSP chaining, order would be [0, 1, 2]; with chaining,
+        // cluster 2 lands directly after cluster 0 (`[0, 2, 1]`).
+        let candidates = vec![
+            (0, 100.0, 64),
+            (1, 90.0, 64),
+            (2, 50.0, 64),
+            (3, 45.0, 64),
+        ];
+        let mut edges = HashMap::new();
+        // Force two separate C3 clusters? Keep 2's top caller split so 2 stays separate from 0
+        // by giving 3 a slightly stronger edge to 2, OR test inter-cluster gain directly.
+        edges.insert((0, 2), 200.0);
+        edges.insert((3, 2), 250.0);
+        let ordered = hfsort_c3_order(&candidates, &edges, 4096);
+        assert_eq!(ordered.len(), 4);
+        assert_eq!(ordered[0], 0);
+        let pos_map: HashMap<usize, usize> =
+            ordered.iter().enumerate().map(|(i, &f)| (f, i)).collect();
+        // C3 puts 3+2 together and ExtTSP chains cluster [3, 2] immediately after [0] ahead of [1].
+        let layout_ext: Vec<(usize, usize)> = ordered.iter().map(|&f| (f, 64)).collect();
+        let layout_plain = vec![(0, 64), (1, 64), (3, 64), (2, 64)];
+        assert!(
+            ext_tsp_score(&layout_ext, &edges) >= ext_tsp_score(&layout_plain, &edges),
+            "ExtTSP score must never worsen vs plain density order"
+        );
+        assert!(pos_map[&3] < pos_map[&1], "linked cluster [3, 2] should precede unlinked [1]");
+
+        // Exact fallthrough adjacency earns 2.0x over non-adjacent placement.
+        let mut pair_edge = HashMap::new();
+        pair_edge.insert((10, 11), 50.0);
+        let adj = ext_tsp_score(&[(10, 64), (11, 64)], &pair_edge);
+        let far = ext_tsp_score(&[(10, 64), (99, 256), (11, 64)], &pair_edge);
+        assert!((adj - 100.0).abs() < 1e-9);
+        assert!((far - 37.5).abs() < 1e-9);
+
+        // Cold bloat cluster remains behind hot clusters even with a linking edge.
+        let bloat = vec![(0, 10_000.0, 64), (1, 500.0, 64), (2, 1.0, 16_384)];
+        let mut bloat_edges = HashMap::new();
+        bloat_edges.insert((0, 2), 100.0);
+        assert_eq!(hfsort_c3_order(&bloat, &bloat_edges, 32_768), vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn uprof_and_etw_callgraph_profile_feeds_ext_tsp_bolt_emission() {
+        const BASE: u64 = 0x1_4000_0000;
+        let aslr = 0x7ff6_e000_0000u64;
+        let mut text = vec![0x90u8; 0x80];
+        text[0x0F] = 0xC3;
+        text[0x1F] = 0xC3;
+        text[0x2F] = 0xC3;
+        text[0x3F] = 0xC3;
+        let mut rdata = vec![0u8; 0x40];
+        rdata[0..4].copy_from_slice(&[0x01, 0x00, 0x00, 0x00]);
+        let pdata = [
+            (0x1000, 0x1010, 0x2000),
+            (0x1010, 0x1020, 0x2000),
+            (0x1020, 0x1030, 0x2000),
+            (0x1030, 0x1040, 0x2000),
+        ];
+        let orig = build_synthetic_pe(&text, &rdata, &pdata, &[]);
+        let combined = format!(
+            "I-DCStart, larp.exe (99), 0x{aslr:x}, 0x00005000, larp-image-b99f876b74d4a77f.dll\n\
+             \"CALL GRAPH (CYCLES_NOT_IN_HALT)\",\n\
+             FUNCTION,SELF SAMPLES,INCLUSIVE SAMPLES\n\
+             \"larp-image-b99f876b74d4a77f.dll!0x{:x}\",40,400\n\
+             \"  -> larp-image-b99f876b74d4a77f.dll!0x{:x}\",0,320\n\
+             \n\
+             Function: larp-image-b99f876b74d4a77f.dll!0x{:x}\n\
+             --- Callees (Children) ---\n\
+               900 (9.0%) larp-image-b99f876b74d4a77f.dll!0x{:x}\n\
+                          -> larp-image-b99f876b74d4a77f.dll!0x{:x}\n",
+            aslr + 0x1010,
+            aslr + 0x1020,
+            aslr + 0x1020,
+            aslr + 0x1020,
+            aslr + 0x1030,
+        );
+        let mut prof = profile::ProfileData::default();
+        let samples = prof.parse_str(&combined, BASE, 0x1000, 0x1080);
+        assert_eq!(samples, 1);
+        assert_eq!(prof.edges_matched, 2);
+        let opts = BoltOptions {
+            callgraph_hops: 2,
+            ..BoltOptions::default()
+        };
+        let (_out, report) = optimize_pe(&orig, &prof, &opts).expect("optimize_pe");
+        assert_eq!(report.moved_funcs, 3);
+        assert_eq!(report.profile_edges_used, 2);
+        assert!(report.ext_tsp_gain > 0.0);
     }
 }

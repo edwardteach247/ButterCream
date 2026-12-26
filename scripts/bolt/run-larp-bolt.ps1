@@ -328,7 +328,7 @@ if (-not $NoVerify) {
 }
 
 Write-Host '[larp-bolt] Note: llvm-bolt does not support Windows PE/COFF (not installed locally).'
-Write-Host '[larp-bolt] Host larp.exe layout is handled by LLVM PGO + ThinLTO + lld-link /call-graph-profile-sort (scripts\build-pgo.ps1).'
+Write-Host '[larp-bolt] Host larp.exe layout is handled by LLVM PGO + ThinLTO (MSVC link.exe default; opt-in lld-link in scripts\build-pgo.ps1).'
 Write-Host "[larp-bolt] Source   : $Source"
 Write-Host "[larp-bolt] Binary   : $BoltExe"
 Write-Host "[larp-bolt] Input    : $inFull (read-only)"
@@ -360,7 +360,7 @@ foreach ($line in $outputLines) {
 }
 
 Write-Host "[larp-bolt] Summary  : budget=${HotBudgetMb}MiB | moved=($movedSummary) | texthot=($hotSummary)"
-Write-Host "[larp-bolt] Note     : .texthot is 2 MiB-aligned (0x200000) for MEM_LARGE_PAGES backing when SeLockMemoryPrivilege is enabled."
+Write-Host "[larp-bolt] Note     : .texthot uses HFSort/C3 + ExtTSP layout and is 2 MiB-aligned (0x200000) for in-place VirtualAlloc2/SEC_LARGE_PAGES/MapViewOfFile3 backing when SeLockMemoryPrivilege is enabled (automatic unprivileged VirtualLock fallback)."
 Write-Host "[larp-bolt] To use   : set LARP_BOLT_IMAGE=$outFull"
 
 if ($CopyToCacheDir -and $sourceHash.Length -ge 16) {
