@@ -309,8 +309,8 @@ pub fn hfsort_c3_order(
         pred_mut.samples = merged_samples;
     }
 
-    // Refine larger clusters (`>= 3` members) via local ExtTSP adjacent swaps,
-    // strictly keeping improvement-only moves.
+    // Refine larger clusters (`>= 3` members) via bounded local ExtTSP adjacent
+    // swaps, strictly keeping improvement-only moves until convergence.
     let mut live: Vec<Cluster> = clusters.into_iter().flatten().collect();
     for cluster in &mut live {
         if cluster.members.len() >= 3 && cluster.members.len() <= 64 {
@@ -320,13 +320,20 @@ pub fn hfsort_c3_order(
                 .map(|&p| (p, nodes[p].2))
                 .collect();
             let mut cur_score = ext_tsp_score(&layout, &pos_edges);
-            for i in 1..layout.len() - 1 {
-                layout.swap(i, i + 1);
-                let cand_score = ext_tsp_score(&layout, &pos_edges);
-                if cand_score > cur_score + 1e-9 {
-                    cur_score = cand_score;
-                } else {
+            for _pass in 0..4 {
+                let mut improved = false;
+                for i in 0..layout.len() - 1 {
                     layout.swap(i, i + 1);
+                    let cand_score = ext_tsp_score(&layout, &pos_edges);
+                    if cand_score > cur_score + 1e-9 {
+                        cur_score = cand_score;
+                        improved = true;
+                    } else {
+                        layout.swap(i, i + 1);
+                    }
+                }
+                if !improved {
+                    break;
                 }
             }
             cluster.members = layout.into_iter().map(|(p, _)| p).collect();
@@ -531,6 +538,8 @@ pub fn optimize_pe(
     let mut lbr_edges: HashMap<(usize, usize), f64> = HashMap::new();
     let mut lbr_out_total: HashMap<usize, f64> = HashMap::new();
     let mut lbr_out_list: HashMap<usize, Vec<(usize, f64)>> = HashMap::new();
+    let mut lbr_in_total: HashMap<usize, f64> = HashMap::new();
+    let mut lbr_in_list: HashMap<usize, Vec<(usize, f64)>> = HashMap::new();
     let mut profile_edges_used = 0usize;
     for (&(src_rva, dst_rva), &weight) in &profile_data.edges {
         if !(weight.is_finite() && weight > 0.0) {
@@ -543,17 +552,52 @@ pub fn optimize_pe(
         {
             *lbr_edges.entry((sf, df)).or_insert(0.0) += weight;
             *lbr_out_total.entry(sf).or_insert(0.0) += weight;
+            *lbr_in_total.entry(df).or_insert(0.0) += weight;
             profile_edges_used += 1;
         }
     }
     for (&(sf, df), &w) in &lbr_edges {
         lbr_out_list.entry(sf).or_default().push((df, w));
+        lbr_in_list.entry(df).or_default().push((sf, w));
     }
     let samples_empty = scores.is_empty();
     if samples_empty {
         for (&(sf, df), &w) in &lbr_edges {
             *scores.entry(sf).or_insert(0.0) += w * 0.5;
             *scores.entry(df).or_insert(0.0) += w * 0.5;
+        }
+    } else if !lbr_in_list.is_empty() && opts.callgraph_hops > 0 {
+        // Reverse-propagate dynamic call-graph heat from sampled leaf callees to
+        // unseeded thin-wrapper callers so stackwalk/CSS edges (`caller -> leaf`)
+        // are never dropped when only leaf functions captured flat timer ticks.
+        let mut rev_frontier: Vec<usize> = scores.keys().copied().collect();
+        for _ in 0..opts.callgraph_hops {
+            let mut next_rev: Vec<usize> = Vec::new();
+            for &df in &rev_frontier {
+                let callee_score = scores.get(&df).copied().unwrap_or(0.0);
+                if callee_score <= 0.0 {
+                    continue;
+                }
+                let Some(callers) = lbr_in_list.get(&df) else {
+                    continue;
+                };
+                let total_in = lbr_in_total.get(&df).copied().unwrap_or(1.0).max(1e-12);
+                for &(sf, raw_w) in callers {
+                    if scores.contains_key(&sf) {
+                        continue;
+                    }
+                    let size_bonus = (256.0 / (f64::from(funcs[sf].size()).max(64.0))).min(2.0);
+                    let prop = callee_score * (raw_w / total_in) * 0.25 * size_bonus;
+                    if prop > 0.0 {
+                        scores.insert(sf, prop);
+                        next_rev.push(sf);
+                    }
+                }
+            }
+            rev_frontier = next_rev;
+            if rev_frontier.is_empty() {
+                break;
+            }
         }
     }
     let seeded_funcs = scores.len();
@@ -1251,5 +1295,52 @@ mod tests {
         assert_eq!(report.moved_funcs, 3);
         assert_eq!(report.profile_edges_used, 2);
         assert!(report.ext_tsp_gain > 0.0);
+    }
+
+    #[test]
+    fn optimize_pe_seeds_zero_sample_callers_from_dynamic_callgraph_and_supports_host_exe() {
+        const BASE: u64 = 0x1_4000_0000;
+        let host_aslr = 0x7ff7_1000_0000u64;
+        let mut text = vec![0x90u8; 0x80];
+        text[0x0F] = 0xC3;
+        text[0x1F] = 0xC3;
+        text[0x2F] = 0xC3;
+        text[0x3F] = 0xC3;
+        let mut rdata = vec![0u8; 0x40];
+        rdata[0..4].copy_from_slice(&[0x01, 0x00, 0x00, 0x00]);
+        let pdata = [
+            (0x1000, 0x1010, 0x2000),
+            (0x1010, 0x1020, 0x2000),
+            (0x1020, 0x1030, 0x2000),
+            (0x1030, 0x1040, 0x2000),
+        ];
+        let orig = build_synthetic_pe(&text, &rdata, &pdata, &[]);
+
+        // Only the leaf `0x1030` has a flat sample; callers `0x1010 -> 0x1020 -> 0x1030`
+        // appear strictly in the ETW/uProf call graph for host `larp.exe`.
+        let host_profile = format!(
+            "ImageLoad, larp.exe (99), 0x{host_aslr:x}, 0x00005000, C:\\ButterCream\\target\\release\\larp.exe\n\
+             \"larp.exe!0x{:x}\",50.0%,10.0%\n\
+             Stack, 1000, 42, larp.exe!0x{:x}, larp.exe!0x{:x}, larp.exe!0x{:x}\n",
+            host_aslr + 0x1030,
+            host_aslr + 0x1030,
+            host_aslr + 0x1020,
+            host_aslr + 0x1010,
+        );
+        let mut prof = profile::ProfileData::default();
+        prof.set_target_module(Some("larp.exe"));
+        let samples = prof.parse_str(&host_profile, BASE, 0x1000, 0x1080);
+        assert_eq!(samples, 1);
+        assert_eq!(prof.edges_matched, 2);
+
+        let opts = BoltOptions {
+            callgraph_hops: 2,
+            ..BoltOptions::default()
+        };
+        let (out, report) = optimize_pe(&orig, &prof, &opts).expect("host optimize_pe");
+        assert_eq!(report.moved_funcs, 3, "zero-sample callers 0x1010 and 0x1020 must be pulled in");
+        assert_eq!(report.profile_edges_used, 2);
+        assert!(report.ext_tsp_gain > 0.0);
+        assert_eq!(verify_pe(&out, Some(report.source_hash.as_bytes())).unwrap(), 4);
     }
 }

@@ -1,18 +1,15 @@
 <#
 .SYNOPSIS
-    Offline profile-guided PE32+ hot-code layout helper for ButterCream (larp-bolt v2).
+    Offline profile-guided PE32+ hot-code layout helper for ButterCream (larp-bolt v2 / NS3-4.1).
 .DESCRIPTION
     Builds (or reuses) `larp-bolt.exe`, optionally converts an AMD uProf session directory or
-    Windows ETW `.etl` trace into a hot-address profile, and emits a relocated guest PE32+
-    binary (`game_scarlett_master.bolt.exe`) without ever modifying or overwriting the original
-    `game_scarlett_master.exe`.
+    Windows ETW `.etl` trace into a hot-address + dynamic call-graph profile, and emits a
+    relocated PE32+ binary (`game_scarlett_master.bolt.exe` for `-TargetMode guest` or
+    `larp.bolt.exe` for `-TargetMode host`) with a 2 MiB-aligned pure-RX `.texthot` section
+    and `.pdata2` unwind table, without ever modifying or overwriting the input PE in place.
 
-    NOTE ON `llvm-bolt` vs `larp.exe`:
-    `llvm-bolt` does not support Windows PE/COFF binaries (and is not installed locally).
-    Host `larp.exe` code layout is handled by 2-stage (or optional CS-PGO) LLVM PGO +
-    ThinLTO + `lld-link` `/call-graph-profile-sort` via `scripts\build-pgo.ps1`. This script
-    targets only the guest PE32+ executable (`game_scarlett_master.exe`) via ButterCream's native
-    `larp-bolt` crate.
+    Supports BOTH Guest RAGE (`game_scarlett_master.exe`) and Host `larp.exe` (`-TargetMode host`,
+    complementing 2-stage MSVC `link.exe` PGO in `scripts\build-pgo.ps1`).
 .EXAMPLE
     .\scripts\bolt\run-larp-bolt.ps1 -ProfilePath "C:\path\to\report.csv"
 .EXAMPLE
@@ -21,10 +18,15 @@
     .\scripts\bolt\run-larp-bolt.ps1 -UProfSessionDir "C:\path\to\AMDuProf-Attached-..." -Source uprof-css -HotBudgetMb 3
 .EXAMPLE
     .\scripts\bolt\run-larp-bolt.ps1 -EtlPath "C:\path\to\trace.etl" -Source etw-stackwalk -HotBudgetMb 3
+.EXAMPLE
+    .\scripts\bolt\run-larp-bolt.ps1 -TargetMode host -EtlPath "C:\path\to\trace.etl" -Source etw-stackwalk -HotBudgetMb 4
 #>
 [CmdletBinding()]
 param(
-    [string]$InputExe = $(if ($env:LARP_GAME_DIR) { Join-Path $env:LARP_GAME_DIR 'game_scarlett_master.exe' } else { '' }),
+    [ValidateSet('guest', 'host')]
+    [string]$TargetMode = 'guest',
+    [string]$TargetModule = '',
+    [string]$InputExe = '',
     [string]$OutputExe = '',
     [string[]]$ProfilePath = @(),
     [string]$UProfSessionDir = '',
@@ -52,12 +54,26 @@ param(
 $ErrorActionPreference = 'Stop'
 
 $repoRoot = (Resolve-Path -LiteralPath (Join-Path (Join-Path $PSScriptRoot '..') '..')).Path
-if (-not $ScanSrc) {
+$isHostMode = ($TargetMode -eq 'host')
+if (-not $InputExe) {
+    if ($isHostMode) {
+        $InputExe = Join-Path $repoRoot 'target\release\larp.exe'
+    } elseif ($env:LARP_GAME_DIR) {
+        $InputExe = Join-Path $env:LARP_GAME_DIR 'game_scarlett_master.exe'
+    }
+}
+if ($isHostMode -and -not $TargetModule) {
+    $TargetModule = Split-Path -Leaf $InputExe
+    if (-not $TargetModule) { $TargetModule = 'larp.exe' }
+}
+$explicitScanSrc = $PSBoundParameters.ContainsKey('ScanSrc') -and -not [string]::IsNullOrWhiteSpace($ScanSrc)
+if (-not $ScanSrc -and -not $isHostMode) {
     $ScanSrc = $repoRoot
 }
 if (-not $OutputExe) {
     $inDir = Split-Path -Parent $InputExe
-    $OutputExe = Join-Path $inDir 'game_scarlett_master.bolt.exe'
+    $defaultOutLeaf = if ($isHostMode) { 'larp.bolt.exe' } else { 'game_scarlett_master.bolt.exe' }
+    $OutputExe = Join-Path $inDir $defaultOutLeaf
 }
 
 if (-not (Test-Path -LiteralPath $InputExe -PathType Leaf)) {
@@ -70,13 +86,16 @@ if ([string]::Equals($inFull, $outFull, [System.StringComparison]::OrdinalIgnore
     throw "Refusing to overwrite the original executable '$inFull'. Pass a distinct -OutputExe path."
 }
 $outLeaf = Split-Path -Leaf $outFull
-if ([string]::Equals($outLeaf, 'game_scarlett_master.exe', [System.StringComparison]::OrdinalIgnoreCase)) {
+if ([string]::Equals($outLeaf, 'game_scarlett_master.exe', [System.StringComparison]::OrdinalIgnoreCase) -or
+    [string]::Equals($outLeaf, 'larp.exe', [System.StringComparison]::OrdinalIgnoreCase)) {
     $inDirFull = Split-Path -Parent $inFull
     $outDirFull = Split-Path -Parent $outFull
     if ([string]::Equals($inDirFull, $outDirFull, [System.StringComparison]::OrdinalIgnoreCase)) {
         throw "Refusing to overwrite '$inFull' in place."
     }
 }
+
+$etwModuleFilter = if ($TargetModule) { [regex]::Escape($TargetModule) } else { 'larp-image|game_scarlett|larp-bolt-' }
 
 $resolvedProfiles = New-Object System.Collections.Generic.List[string]
 foreach ($p in $ProfilePath) {
@@ -182,11 +201,15 @@ if ($EtlPath) {
         & $xperf.Source -i $EtlPath -o $imgTxt -a dumper -range 0 100000000 2>$null
         if (Test-Path -LiteralPath $imgTxt -PathType Leaf) {
             $match = Select-String -Path $imgTxt -Pattern 'I-DCStart|ImageLoad' -ErrorAction SilentlyContinue |
-                Where-Object { $_.Line -match 'larp-image|game_scarlett' -and $_.Line -match '(0x[0-9a-fA-F]{8,16})' } |
+                Where-Object {
+                    $parts = $_.Line -split ','
+                    $modCol = if ($parts.Count -gt 0) { $parts[$parts.Count - 1].Trim().Trim('"') } else { '' }
+                    ($modCol -match $etwModuleFilter) -and ($_.Line -match '(0x[0-9a-fA-F]{8,16})')
+                } |
                 Select-Object -First 1
             if ($match -and ($match.Line -match '(0x[0-9a-fA-F]{8,16})')) {
                 $detectedEtlBase = $Matches[1]
-                Write-Host "[larp-bolt] Detected guest module base from ETW: $detectedEtlBase"
+                Write-Host "[larp-bolt] Detected $TargetMode module base from ETW: $detectedEtlBase"
             }
         }
     }
@@ -212,11 +235,11 @@ if ($EtlPath) {
                 Write-Warning "ETW trace did not yield butterfly edges (exit=$stackExit, bytes=$stackBytes); attempting xperf -a dumper Stack, extraction."
             }
         } else {
-            $hasTitleButterfly = [bool](Select-String -LiteralPath $etwStacks -Pattern 'larp-image|game_scarlett|larp-bolt-' -Quiet -ErrorAction SilentlyContinue)
+            $hasTitleButterfly = [bool](Select-String -LiteralPath $etwStacks -Pattern $etwModuleFilter -Quiet -ErrorAction SilentlyContinue)
             if ($hasTitleButterfly) {
                 $resolvedProfiles.Add($etwStacks)
             } else {
-                Write-Warning "xperf -a stack -butterfly produced no title-module frames; attempting xperf -a dumper Stack, extraction."
+                Write-Warning "xperf -a stack -butterfly produced no matching $TargetMode frames; attempting xperf -a dumper Stack, extraction."
             }
         }
 
@@ -232,7 +255,7 @@ if ($EtlPath) {
                     $keptLines.Add("# aslr_base=$detectedEtlBase")
                 }
                 foreach ($line in [System.IO.File]::ReadLines($etwDumperRaw)) {
-                    if ($line -match '^(?:\s*)(?:I-DCStart|ImageLoad|Stack),' -and $line -match 'larp-image|game_scarlett|larp-bolt-') {
+                    if ($line -match '^(?:\s*)(?:I-DCStart|ImageLoad|Stack),' -and $line -match $etwModuleFilter) {
                         $keptLines.Add($line)
                     }
                 }
@@ -241,7 +264,7 @@ if ($EtlPath) {
                     [System.IO.File]::WriteAllLines($etwDumperStacks, $keptLines, [System.Text.Encoding]::UTF8)
                     $resolvedProfiles.Add($etwDumperStacks)
                 } elseif ($Source -eq 'etw-stackwalk') {
-                    throw "xperf -a dumper yielded 0 title-module Stack, call-graph rows for '$EtlPath'."
+                    throw "xperf -a dumper yielded 0 matching $TargetMode Stack, call-graph rows for '$EtlPath'."
                 }
             } elseif ($Source -eq 'etw-stackwalk') {
                 throw "xperf call-stack export failed (butterfly exit=$stackExit, dumper exit=$dumperExit) for '$EtlPath'."
@@ -302,9 +325,13 @@ $argsList.Add('--hot-budget-mb')
 $argsList.Add($HotBudgetMb.ToString())
 $argsList.Add('--hops')
 $argsList.Add($Hops.ToString())
-if (-not $SkipScanSrc) {
+if (-not $SkipScanSrc -and ((-not $isHostMode) -or $explicitScanSrc) -and $ScanSrc) {
     $argsList.Add('--scan-src')
     $argsList.Add($ScanSrc)
+}
+if ($TargetModule) {
+    $argsList.Add('--target-module')
+    $argsList.Add($TargetModule)
 }
 $effectiveAslr = $AslrBase
 if (-not $effectiveAslr -and $detectedEtlBase) {
@@ -327,8 +354,7 @@ if (-not $NoVerify) {
     $argsList.Add('--verify')
 }
 
-Write-Host '[larp-bolt] Note: llvm-bolt does not support Windows PE/COFF (not installed locally).'
-Write-Host '[larp-bolt] Host larp.exe layout is handled by LLVM PGO + ThinLTO (MSVC link.exe default; opt-in lld-link in scripts\build-pgo.ps1).'
+Write-Host "[larp-bolt] Mode     : $TargetMode$(if ($TargetModule) { " (target_module=$TargetModule)" } else { ' (guest larp-image)' })"
 Write-Host "[larp-bolt] Source   : $Source"
 Write-Host "[larp-bolt] Binary   : $BoltExe"
 Write-Host "[larp-bolt] Input    : $inFull (read-only)"
@@ -359,11 +385,15 @@ foreach ($line in $outputLines) {
     }
 }
 
-Write-Host "[larp-bolt] Summary  : budget=${HotBudgetMb}MiB | moved=($movedSummary) | texthot=($hotSummary)"
+Write-Host "[larp-bolt] Summary  : mode=$TargetMode | budget=${HotBudgetMb}MiB | moved=($movedSummary) | texthot=($hotSummary)"
 Write-Host "[larp-bolt] Note     : .texthot uses HFSort/C3 + ExtTSP layout and is 2 MiB-aligned (0x200000) for in-place VirtualAlloc2/SEC_LARGE_PAGES/MapViewOfFile3 backing when SeLockMemoryPrivilege is enabled (automatic unprivileged VirtualLock fallback)."
-Write-Host "[larp-bolt] To use   : set LARP_BOLT_IMAGE=$outFull"
+if ($isHostMode) {
+    Write-Host "[larp-bolt] To use   : launch '$outFull' directly (original larp.exe left untouched)"
+} else {
+    Write-Host "[larp-bolt] To use   : set LARP_BOLT_IMAGE=$outFull"
+}
 
-if ($CopyToCacheDir -and $sourceHash.Length -ge 16) {
+if (-not $isHostMode -and $CopyToCacheDir -and $sourceHash.Length -ge 16) {
     $imagesDir = Join-Path $CopyToCacheDir 'images'
     New-Item -ItemType Directory -Path $imagesDir -Force | Out-Null
     $cacheDst = Join-Path $imagesDir ("larp-bolt-{0}.exe" -f $sourceHash.Substring(0, 16))
