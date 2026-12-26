@@ -1,23 +1,29 @@
 //! Pure-Rust pass-level RenderGraph DAG compiler & `NullGpuBackend` offline CI suite.
 //!
-//! Zero `windows` COM dependencies — compiles and verifies full 50-pass frame DAGs
-//! (Enhanced Barriers, `SYNC_SPLIT` hoisting, pass clustering, async `COMPUTE`
-//! windows, transient resource interval aliasing, and full-overwrite clear elision)
-//! in `<50 ms`.
+//! Zero `windows` COM dependencies and zero `BTreeMap`/`BTreeSet` heap allocations —
+//! compiles and verifies full 50–60 pass frame DAGs (Enhanced Barriers, `SYNC_SPLIT`
+//! hoisting, cross-segment `BoundaryBridgePlan` synthesis, pass clustering, async
+//! `COMPUTE` windows, transient resource interval aliasing, and full-overwrite clear
+//! elision) in `<80 µs` steady-state (`<50 ms` cold offline CI).
 
 pub mod alias;
+pub mod arena;
 pub mod async_compute;
 pub mod barriers;
+pub mod bridge;
 pub mod cluster;
 pub mod null_gpu;
 pub mod trace;
 pub mod types;
 
-use std::collections::BTreeMap;
-
 pub use alias::AliasPlanStats;
+pub use arena::{BitSet, FlatIdMap, PassArena, ResourceArena};
 pub use async_compute::{AsyncCostModel, AsyncPlanStats};
 pub use barriers::{BarrierSolveStats, solve_barriers, split_pair_legal};
+pub use bridge::{
+    BridgeSolver, global_barrier_copy_common_safe, null_uav_to_global_barrier,
+    solve_segment_bridges,
+};
 pub use cluster::{ClusterResult, cluster_passes, count_subchsw, passes_have_dependency};
 pub use null_gpu::{HazardError, NullGpuBackend, ScheduleMetrics};
 pub use trace::{TraceError, decode_trace, encode_trace};
@@ -54,10 +60,10 @@ pub enum CompileError {
     DuplicatePassId(PassId),
 }
 
-/// Pure-Rust RenderGraph builder storing logical resources and passes.
+/// Pure-Rust RenderGraph builder storing logical resources and passes in flat arenas.
 #[derive(Clone, Debug, Default)]
 pub struct FrameGraph {
-    pub resources: BTreeMap<ResourceId, ResourceDesc>,
+    pub resources: ResourceArena,
     pub passes: Vec<PassNode>,
     next_res: u32,
     next_pass: u32,
@@ -138,12 +144,14 @@ impl FrameGraph {
         self.passes.push(pass);
     }
 
-    /// Compiles the logical DAG into an executable [`CompiledSchedule`].
+    /// Compiles the logical DAG into an executable [`CompiledSchedule`] with
+    /// cross-segment [`BoundaryBridgePlan`]s (`NS3-3.2`).
     pub fn compile(&self, cfg: &ScheduleConfig) -> Result<CompiledSchedule, CompileError> {
-        // Validate resource references and uniqueness up front.
-        let mut seen_passes = std::collections::BTreeSet::new();
+        // Validate resource references and uniqueness up front via a flat dense map
+        // (avoids oversized bitsets if sparse high `PassId`s appear in decoded traces).
+        let mut seen_passes: FlatIdMap<()> = FlatIdMap::with_capacity(self.passes.len());
         for p in &self.passes {
-            if !seen_passes.insert(p.id) {
+            if seen_passes.insert(p.id.0, ()).is_some() {
                 return Err(CompileError::DuplicatePassId(p.id));
             }
             for u in p.reads.iter().chain(p.writes.iter()) {
@@ -236,6 +244,14 @@ impl FrameGraph {
             cfg.enable_sync_split,
         );
 
+        // 5. Synthesize executable cross-segment `BoundaryBridgePlan`s strictly where
+        //    transitions, aliasing activations, global barriers, or `SYNC_SPLIT` ends apply.
+        let boundary_bridges =
+            bridge::build_boundary_bridges_from_schedule(&self.resources, &scheduled);
+        let bridge_lists_emitted = boundary_bridges.len();
+        let bridge_barriers_emitted: usize =
+            boundary_bridges.iter().map(BoundaryBridgePlan::barrier_count).sum();
+
         let mut graphics_passes = 0usize;
         let mut compute_passes = 0usize;
         let mut copy_passes = 0usize;
@@ -256,6 +272,8 @@ impl FrameGraph {
             optimized_barriers: barrier_stats.emitted_barriers,
             rar_elided: barrier_stats.rar_elided,
             sync_splits_hoisted: barrier_stats.sync_splits_hoisted,
+            bridge_lists_emitted,
+            bridge_barriers_emitted,
             subchsw_before: cluster_res.subchsw_before,
             subchsw_after: cluster_res.subchsw_after,
             subchsw_saved: cluster_res.subchsw_saved,
@@ -273,12 +291,16 @@ impl FrameGraph {
             clears_elided: alias_stats.clears_elided,
         };
 
-        let source_passes = self.passes.iter().map(|p| (p.id, p.clone())).collect();
+        let mut source_passes = PassArena::with_capacity(self.passes.len());
+        for p in &self.passes {
+            source_passes.insert(p.id, p.clone());
+        }
 
         Ok(CompiledSchedule {
             resources: self.resources.clone(),
             source_passes,
             passes: scheduled,
+            boundary_bridges,
             async_windows: async_stats.windows,
             alias_placements: alias_stats.placements,
             heap_sizes: alias_stats.heap_sizes,
@@ -287,12 +309,14 @@ impl FrameGraph {
     }
 }
 
-/// Executable RenderGraph schedule verified offline via [`NullGpuBackend`].
+/// Executable RenderGraph schedule verified offline via [`NullGpuBackend`] and
+/// consumed live by `larp-gpu::barriers::graph`.
 #[derive(Clone, Debug)]
 pub struct CompiledSchedule {
-    pub resources: BTreeMap<ResourceId, ResourceDesc>,
-    pub source_passes: BTreeMap<PassId, PassNode>,
+    pub resources: ResourceArena,
+    pub source_passes: PassArena,
     pub passes: Vec<ScheduledPass>,
+    pub boundary_bridges: Vec<BoundaryBridgePlan>,
     pub async_windows: Vec<AsyncComputeWindow>,
     pub alias_placements: Vec<AliasPlacement>,
     pub heap_sizes: Vec<u64>,

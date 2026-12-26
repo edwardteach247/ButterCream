@@ -689,12 +689,97 @@ pub struct AliasingBarrierOp {
     pub acquired_resource: ResourceId,
 }
 
+/// Enhanced global barrier emitted for null-resource UAV or explicit global sync groups.
+/// Clean-room D3D12 Enhanced Barriers rule: never merge across `SYNC_COPY` + `ACCESS_COMMON`
+/// (NVIDIA driver quirk) and never fabricate `sync::ALL` drains for ordinary layout transitions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GlobalBarrierOp {
+    pub sync_before: u32,
+    pub sync_after: u32,
+    pub access_before: u32,
+    pub access_after: u32,
+}
+
 /// Union of emitted barrier operations executed before or after a pass.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BarrierOp {
+    Global(GlobalBarrierOp),
     Buffer(BufferBarrierOp),
     Texture(TextureBarrierOp),
     Aliasing(AliasingBarrierOp),
+}
+
+/// Per-segment first/final touch summary feeding [`crate::bridge::solve_segment_bridges`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SegmentResourceTouch {
+    pub resource: ResourceId,
+    pub kind: ResourceKind,
+    pub range: SubresourceRange,
+    pub byte_range: ByteRange,
+    pub sync: u32,
+    pub access: u32,
+    pub layout: ResourceLayout,
+    pub is_write: bool,
+    pub discard: bool,
+}
+
+/// Segment boundary header (`~64 B` conceptually) summarizing first and final
+/// subresource touches of a recorded worker command-list segment.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SegmentBoundary {
+    pub segment_id: u32,
+    pub kind: PassKind,
+    pub has_global_barrier: bool,
+    pub global_barrier: Option<GlobalBarrierOp>,
+    pub has_aliasing_barrier: bool,
+    pub first_touches: Vec<SegmentResourceTouch>,
+    pub final_touches: Vec<SegmentResourceTouch>,
+}
+
+/// Minimal 1..4 barrier bridge command list descriptor spliced between
+/// `[Seg_K, Bridge_K, Seg_{K+1}]` strictly where cross-segment layout mismatches,
+/// pending hazards, `SYNC_SPLIT` end-halves, aliasing invalidations, or global
+/// barrier boundaries require synchronization (`NS3-3.2`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BoundaryBridgePlan {
+    pub after_segment: usize,
+    pub before_segment: usize,
+    pub globals: Vec<GlobalBarrierOp>,
+    pub aliasing: Vec<AliasingBarrierOp>,
+    pub buffers: Vec<BufferBarrierOp>,
+    pub textures: Vec<TextureBarrierOp>,
+    pub split_end_count: usize,
+}
+
+impl BoundaryBridgePlan {
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.globals.is_empty()
+            && self.aliasing.is_empty()
+            && self.buffers.is_empty()
+            && self.textures.is_empty()
+    }
+
+    #[inline]
+    pub fn barrier_count(&self) -> usize {
+        self.globals.len() + self.aliasing.len() + self.buffers.len() + self.textures.len()
+    }
+
+    /// True iff any barrier in this bridge carries a broad `sync::ALL` drain.
+    #[inline]
+    pub fn has_sync_all_drain(&self) -> bool {
+        self.globals
+            .iter()
+            .any(|g| (g.sync_before & sync::ALL) != 0 || (g.sync_after & sync::ALL) != 0)
+            || self
+                .buffers
+                .iter()
+                .any(|b| (b.sync_before & sync::ALL) != 0 || (b.sync_after & sync::ALL) != 0)
+            || self
+                .textures
+                .iter()
+                .any(|t| (t.sync_before & sync::ALL) != 0 || (t.sync_after & sync::ALL) != 0)
+    }
 }
 
 /// Cross-queue fence edge connecting `DIRECT` and `COMPUTE` queues.

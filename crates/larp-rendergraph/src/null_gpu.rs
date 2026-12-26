@@ -1,21 +1,11 @@
-//! Pure-Rust `NullGpuBackend` schedule verifier & offline CI metric reporter.
-//!
-//! Simulates pass-by-pass execution of any [`CompiledSchedule`] with zero GPU or
-//! COM dependencies, failing immediately on:
-//! - uninitialized resource reads,
-//! - overlapping live transient alias intervals on any heap,
-//! - missing RAW / WAR / WAW Enhanced Barriers,
-//! - texture layout mismatches,
-//! - illegal WAR `ACCESS_NO_ACCESS`,
-//! - unbalanced / mismatched `SYNC_SPLIT` Begin/End halves,
-//! - missing `SignalFence` / `WaitFence` edges on async-compute windows.
-
-use std::collections::{BTreeMap, BTreeSet};
+//! Pure-Rust `NullGpuBackend` schedule verifier & offline CI metric reporter,
+//! backed by flat `Vec` + [`FlatIdMap`] + [`BitSet`] arenas (`0` `BTreeMap`s).
 
 use crate::CompiledSchedule;
+use crate::arena::{BitSet, FlatIdMap, ResourceArena};
 use crate::types::{
-    BarrierOp, ResourceDesc, ResourceId, ResourceKind, ResourceLayout, ResourceRange,
-    SubresourceRange, access, sync,
+    BarrierOp, ResourceId, ResourceKind, ResourceLayout, ResourceRange, SubresourceRange, access,
+    sync,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -40,6 +30,8 @@ pub struct ScheduleMetrics {
     pub optimized_barriers: usize,
     pub rar_elided: usize,
     pub sync_splits_hoisted: usize,
+    pub bridge_lists_emitted: usize,
+    pub bridge_barriers_emitted: usize,
     pub subchsw_before: usize,
     pub subchsw_after: usize,
     pub subchsw_saved: usize,
@@ -82,10 +74,11 @@ pub struct NullGpuBackend;
 impl NullGpuBackend {
     pub fn verify(schedule: &CompiledSchedule) -> Result<ScheduleMetrics, Vec<HazardError>> {
         let mut errors = Vec::new();
-        let mut res_state: BTreeMap<ResourceId, SimResourceState> = BTreeMap::new();
-        for (&id, desc) in &schedule.resources {
+        let mut res_state: FlatIdMap<SimResourceState> =
+            FlatIdMap::with_capacity(schedule.resources.len());
+        for (id, desc) in schedule.resources.iter() {
             res_state.insert(
-                id,
+                id.0,
                 SimResourceState {
                     initialized: desc.initially_initialized,
                     layout: desc.initial_layout,
@@ -96,40 +89,40 @@ impl NullGpuBackend {
             );
         }
 
-        let placement_map: BTreeMap<ResourceId, (u32, u64, u64, usize, usize)> = schedule
-            .alias_placements
-            .iter()
-            .map(|p| {
+        let mut placement_map: FlatIdMap<(u32, u64, u64, usize, usize)> =
+            FlatIdMap::with_capacity(schedule.alias_placements.len());
+        for p in &schedule.alias_placements {
+            placement_map.insert(
+                p.resource.0,
                 (
-                    p.resource,
-                    (
-                        p.heap_index,
-                        p.offset,
-                        p.size,
-                        p.effective_first_slot,
-                        p.effective_last_slot,
-                    ),
-                )
-            })
-            .collect();
+                    p.heap_index,
+                    p.offset,
+                    p.size,
+                    p.effective_first_slot,
+                    p.effective_last_slot,
+                ),
+            );
+        }
 
-        let mut open_splits: BTreeMap<(u32, SubresourceRange), ResourceLayout> = BTreeMap::new();
-        let mut signaled_fences: BTreeSet<u32> = BTreeSet::new();
-        let mut waited_fences: BTreeSet<u32> = BTreeSet::new();
+        let mut open_splits: Vec<((u32, SubresourceRange), ResourceLayout)> = Vec::new();
+        let mut signaled_fences = BitSet::new();
+        let mut waited_fences = BitSet::new();
         let mut live_aliases: Vec<LiveInterval> = Vec::new();
-        let mut heap_last_owner: BTreeMap<(u32, u64, u64), ResourceId> = BTreeMap::new();
-        let mut alias_cleared_or_init: BTreeSet<ResourceId> = BTreeSet::new();
+        let mut heap_last_owner: Vec<((u32, u64, u64), ResourceId)> = Vec::new();
+        let mut alias_cleared_or_init = BitSet::new();
 
         for sp in &schedule.passes {
-            let pass = &schedule.source_passes[&sp.pass_id];
+            let Some(pass) = schedule.source_passes.get(&sp.pass_id) else {
+                continue;
+            };
 
             // Pre-fences: every waited fence must have been signaled earlier.
             for f in &sp.pre_fences {
                 if !f.is_signal {
-                    if !signaled_fences.contains(&f.fence_id) {
+                    if !signaled_fences.contains(f.fence_id as usize) {
                         errors.push(HazardError::UnresolvedFence { fence_id: f.fence_id });
                     }
-                    waited_fences.insert(f.fence_id);
+                    waited_fences.insert(f.fence_id as usize);
                 }
             }
 
@@ -137,7 +130,8 @@ impl NullGpuBackend {
             live_aliases.retain(|iv| iv.last_slot >= sp.slot);
 
             // Activate transient alias intervals starting at this slot.
-            for (&res_id, &(heap, offset, size, eff_first, eff_last)) in &placement_map {
+            for (raw_id, &(heap, offset, size, eff_first, eff_last)) in placement_map.iter() {
+                let res_id = ResourceId(raw_id);
                 if eff_first == sp.slot {
                     for iv in &live_aliases {
                         if iv.heap == heap && iv.offset < offset + size && offset < iv.offset + iv.size
@@ -176,24 +170,25 @@ impl NullGpuBackend {
 
             // Explicit discard clears initialize the resource cleanly.
             for &cleared in &sp.clears_required {
-                if let Some(st) = res_state.get_mut(&cleared) {
+                if let Some(st) = res_state.get_mut(cleared.0) {
                     st.initialized = true;
                 }
-                alias_cleared_or_init.insert(cleared);
+                alias_cleared_or_init.insert(cleared.0 as usize);
             }
             for &elided in &sp.clears_elided {
-                alias_cleared_or_init.insert(elided);
+                alias_cleared_or_init.insert(elided.0 as usize);
             }
 
             // Verify aliasing barrier was emitted if this resource overwrote a prior occupant.
-            for (&res_id, &(heap, offset, size, _, _)) in &placement_map {
+            for (raw_id, &(heap, offset, size, _, _)) in placement_map.iter() {
+                let res_id = ResourceId(raw_id);
                 if pass.touches_resource(res_id) {
-                    let conflict_prev = heap_last_owner.iter().find_map(|(&(h, o, s), &prev)| {
+                    let conflict_prev = heap_last_owner.iter().find_map(|&((h, o, s), prev)| {
                         (h == heap && prev != res_id && o < offset + size && offset < o + s)
                             .then_some(prev)
                     });
                     if let Some(prev) = conflict_prev
-                        && !alias_cleared_or_init.contains(&res_id)
+                        && !alias_cleared_or_init.contains(res_id.0 as usize)
                     {
                         errors.push(HazardError::MissingAliasBarrier {
                             slot: sp.slot,
@@ -209,7 +204,7 @@ impl NullGpuBackend {
                 let Some(desc) = schedule.resources.get(&r.resource) else {
                     continue;
                 };
-                let Some(st) = res_state.get_mut(&r.resource) else {
+                let Some(st) = res_state.get_mut(r.resource.0) else {
                     continue;
                 };
                 if !st.initialized {
@@ -235,8 +230,8 @@ impl NullGpuBackend {
                 }
                 st.pending_read_sync |= sync::normalize_all(r.sync);
                 st.pending_read_access |= r.access;
-                if let Some(&(heap, offset, size, _, _)) = placement_map.get(&r.resource) {
-                    heap_last_owner.insert((heap, offset, size), r.resource);
+                if let Some(&(heap, offset, size, _, _)) = placement_map.get(r.resource.0) {
+                    set_heap_owner(&mut heap_last_owner, (heap, offset, size), r.resource);
                 }
             }
 
@@ -245,7 +240,7 @@ impl NullGpuBackend {
                 let Some(desc) = schedule.resources.get(&w.resource) else {
                     continue;
                 };
-                let Some(st) = res_state.get_mut(&w.resource) else {
+                let Some(st) = res_state.get_mut(w.resource.0) else {
                     continue;
                 };
                 if desc.kind != ResourceKind::Buffer && st.layout != w.layout {
@@ -274,8 +269,8 @@ impl NullGpuBackend {
                 st.dirty_write_sync = sync::normalize_all(w.sync);
                 st.pending_read_sync = sync::NONE;
                 st.pending_read_access = access::COMMON;
-                if let Some(&(heap, offset, size, _, _)) = placement_map.get(&w.resource) {
-                    heap_last_owner.insert((heap, offset, size), w.resource);
+                if let Some(&(heap, offset, size, _, _)) = placement_map.get(w.resource.0) {
+                    set_heap_owner(&mut heap_last_owner, (heap, offset, size), w.resource);
                 }
             }
 
@@ -296,7 +291,7 @@ impl NullGpuBackend {
             // Post-fences.
             for f in &sp.post_fences {
                 if f.is_signal {
-                    signaled_fences.insert(f.fence_id);
+                    signaled_fences.insert(f.fence_id as usize);
                 }
             }
         }
@@ -307,9 +302,9 @@ impl NullGpuBackend {
                 reason: "split Begin left unclosed at end of schedule",
             });
         }
-        for fid in signaled_fences {
-            if !waited_fences.contains(&fid) {
-                errors.push(HazardError::UnresolvedFence { fence_id: fid });
+        for fid in signaled_fences.iter_ones() {
+            if !waited_fences.contains(fid) {
+                errors.push(HazardError::UnresolvedFence { fence_id: fid as u32 });
             }
         }
 
@@ -321,20 +316,51 @@ impl NullGpuBackend {
     }
 }
 
+#[inline]
+fn set_heap_owner(
+    owners: &mut Vec<((u32, u64, u64), ResourceId)>,
+    key: (u32, u64, u64),
+    res: ResourceId,
+) {
+    if let Some((_, owner)) = owners.iter_mut().find(|(k, _)| *k == key) {
+        *owner = res;
+    } else {
+        owners.push((key, res));
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn apply_barrier(
     slot: usize,
     op: BarrierOp,
-    resources: &BTreeMap<ResourceId, ResourceDesc>,
-    res_state: &mut BTreeMap<ResourceId, SimResourceState>,
-    open_splits: &mut BTreeMap<(u32, SubresourceRange), ResourceLayout>,
-    heap_last_owner: &mut BTreeMap<(u32, u64, u64), ResourceId>,
-    alias_cleared_or_init: &mut BTreeSet<ResourceId>,
+    resources: &ResourceArena,
+    res_state: &mut FlatIdMap<SimResourceState>,
+    open_splits: &mut Vec<((u32, SubresourceRange), ResourceLayout)>,
+    heap_last_owner: &mut Vec<((u32, u64, u64), ResourceId)>,
+    alias_cleared_or_init: &mut BitSet,
     errors: &mut Vec<HazardError>,
 ) {
     match op {
+        BarrierOp::Global(g) => {
+            if (g.sync_after & sync::COPY) != 0 && g.access_before == access::COMMON {
+                return;
+            }
+            for (raw_id, _) in resources.iter() {
+                if let Some(st) = res_state.get_mut(raw_id.0) {
+                    if sync::covers(g.sync_before, st.dirty_write_sync) {
+                        st.dirty_write_sync = sync::NONE;
+                    }
+                    if sync::covers(g.sync_before, st.pending_read_sync)
+                        && access::covers(g.access_before, st.pending_read_access)
+                    {
+                        st.pending_read_sync = sync::NONE;
+                        st.pending_read_access = access::COMMON;
+                    }
+                }
+            }
+        }
         BarrierOp::Buffer(b) => {
-            if let Some(st) = res_state.get_mut(&b.resource) {
+            if let Some(st) = res_state.get_mut(b.resource.0) {
                 if st.pending_read_sync != sync::NONE
                     && access::is_write(b.access_after)
                     && b.access_before == access::NO_ACCESS
@@ -358,13 +384,16 @@ fn apply_barrier(
         BarrierOp::Texture(t) => {
             let key = (t.resource.0, t.range);
             if t.is_split_begin {
-                if open_splits.insert(key, t.layout_after).is_some() {
+                if let Some((_, existing)) = open_splits.iter_mut().find(|(k, _)| *k == key) {
+                    *existing = t.layout_after;
                     errors.push(HazardError::UnbalancedSplit {
                         resource: t.resource,
                         reason: "overlapping split Begin on same resource",
                     });
+                } else {
+                    open_splits.push((key, t.layout_after));
                 }
-                if let Some(st) = res_state.get_mut(&t.resource) {
+                if let Some(st) = res_state.get_mut(t.resource.0) {
                     if st.pending_read_sync != sync::NONE && t.access_before == access::NO_ACCESS {
                         errors.push(HazardError::IllegalWarNoAccess {
                             slot,
@@ -382,9 +411,13 @@ fn apply_barrier(
                 return;
             }
             if t.is_split_end {
-                match open_splits.remove(&key) {
+                let removed = open_splits
+                    .iter()
+                    .position(|(k, _)| *k == key)
+                    .map(|idx| open_splits.swap_remove(idx).1);
+                match removed {
                     Some(expected_after) if expected_after == t.layout_after => {
-                        if let Some(st) = res_state.get_mut(&t.resource) {
+                        if let Some(st) = res_state.get_mut(t.resource.0) {
                             st.layout = t.layout_after;
                         }
                     }
@@ -395,7 +428,7 @@ fn apply_barrier(
                 }
                 return;
             }
-            if let Some(st) = res_state.get_mut(&t.resource) {
+            if let Some(st) = res_state.get_mut(t.resource.0) {
                 if st.pending_read_sync != sync::NONE
                     && access::is_write(t.access_after)
                     && t.access_before == access::NO_ACCESS
@@ -420,19 +453,23 @@ fn apply_barrier(
             }
         }
         BarrierOp::Aliasing(a) => {
-            heap_last_owner.retain(|&(h, o, s), _| {
+            heap_last_owner.retain(|&((h, o, s), _)| {
                 !(h == a.heap_index && o < a.offset + a.size && a.offset < o + s)
             });
-            heap_last_owner.insert((a.heap_index, a.offset, a.size), a.acquired_resource);
-            alias_cleared_or_init.insert(a.acquired_resource);
-            if let Some(st) = res_state.get_mut(&a.acquired_resource) {
+            set_heap_owner(
+                heap_last_owner,
+                (a.heap_index, a.offset, a.size),
+                a.acquired_resource,
+            );
+            alias_cleared_or_init.insert(a.acquired_resource.0 as usize);
+            if let Some(st) = res_state.get_mut(a.acquired_resource.0) {
                 st.initialized = false;
                 st.layout = ResourceLayout::Undefined;
                 st.dirty_write_sync = sync::NONE;
                 st.pending_read_sync = sync::NONE;
                 st.pending_read_access = access::COMMON;
             }
-            if let Some(st) = res_state.get_mut(&a.evicted_resource) {
+            if let Some(st) = res_state.get_mut(a.evicted_resource.0) {
                 st.initialized = false;
                 st.layout = ResourceLayout::Undefined;
             }

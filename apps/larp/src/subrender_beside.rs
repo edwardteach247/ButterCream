@@ -193,10 +193,28 @@ pub(crate) fn asked(said: &str, all: u32, good: u32) -> Option<Vec<u32>> {
     }
 }
 
-/// Reads `LARP_GUEST_ASYNC_BESIDE` from the process environment (default opt-in OFF).
+/// Pure env parser honoring both `LARP_GUEST_ASYNC_BESIDE` and the global
+/// permanent `LARP_ASYNC_COMPUTE=0` safety kill-switch.
+pub(crate) fn requested_kinds_from(
+    beside_val: Option<&str>,
+    async_compute_val: Option<&str>,
+    all: u32,
+    good: u32,
+) -> Option<Vec<u32>> {
+    if async_compute_val.is_some_and(|v| {
+        matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+    }) {
+        return None;
+    }
+    asked(beside_val?, all, good)
+}
+
+/// Reads `LARP_GUEST_ASYNC_BESIDE` from the process environment (default opt-in OFF),
+/// honoring `LARP_ASYNC_COMPUTE=0` as a global safety kill-switch.
 pub(crate) fn requested_kinds(all: u32, good: u32) -> Option<Vec<u32>> {
-    let val = std::env::var("LARP_GUEST_ASYNC_BESIDE").ok()?;
-    asked(&val, all, good)
+    let beside = std::env::var("LARP_GUEST_ASYNC_BESIDE").ok();
+    let global_async = std::env::var("LARP_ASYNC_COMPUTE").ok();
+    requested_kinds_from(beside.as_deref(), global_async.as_deref(), all, good)
 }
 
 /// Number of spare secondary contexts available for lending given `total_contexts`
@@ -926,6 +944,18 @@ mod tests {
         assert_eq!(asked("0x40", ALL, GOOD), Some(vec![0x40]));
         assert_eq!(asked("on+00+5c43", ALL, GOOD), Some(vec![ALL, 0, GOOD]));
         assert_eq!(asked("4+xyz", ALL, GOOD), None);
+        // Global `LARP_ASYNC_COMPUTE=0` safety kill-switch disables lending cleanly.
+        assert_eq!(requested_kinds_from(Some("1"), Some("0"), ALL, GOOD), None);
+        assert_eq!(requested_kinds_from(Some("1"), Some("off"), ALL, GOOD), None);
+        assert_eq!(requested_kinds_from(Some("1"), Some("1"), ALL, GOOD), Some(vec![GOOD]));
+        assert_eq!(requested_kinds_from(Some("good"), None, ALL, GOOD), Some(vec![GOOD]));
+        assert_eq!(
+            requested_kinds_from(Some("good"), None, ALL, GOOD)
+                .unwrap()[0]
+                & (0x4 | 0x8 | 0x8000),
+            0,
+            "lighting kinds 0x4|0x8|0x8000 must stay strictly on GRAPHICS"
+        );
     }
 
     #[test]

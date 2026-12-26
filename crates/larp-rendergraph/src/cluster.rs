@@ -1,8 +1,8 @@
-//! Dependency-preserving topological pass clustering to minimize `subchsw` & `go_idle`.
+//! Dependency-preserving topological pass clustering to minimize `subchsw` & `go_idle`,
+//! backed by flat `Vec` + [`FlatIdMap`] storage (`0` `BTreeMap` allocations).
 
-use std::collections::BTreeMap;
-
-use crate::types::{PassKind, PassNode, ResourceId, ResourceUsage};
+use crate::arena::FlatIdMap;
+use crate::types::{PassKind, PassNode, ResourceUsage};
 
 /// Result of clustering consecutive compatible passes.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -114,13 +114,14 @@ pub fn cluster_passes(passes: &[PassNode]) -> ClusterResult {
     let mut indeg: Vec<usize> = vec![0; n];
     // Track per-resource and per-non-zero-`alias_space` touches so Kahn sorting
     // never reorders passes across aliased physical memory ranges.
-    let mut last_write: BTreeMap<ResourceId, Vec<usize>> = BTreeMap::new();
-    let mut last_readers: BTreeMap<ResourceId, Vec<usize>> = BTreeMap::new();
-    let mut last_alias_touch: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
+    let mut last_write: FlatIdMap<Vec<usize>> = FlatIdMap::new();
+    let mut last_readers: FlatIdMap<Vec<usize>> = FlatIdMap::new();
+    let mut last_alias_touch: Vec<(u64, Vec<usize>)> = Vec::new();
     let mut last_global: Option<usize> = None;
+    let mut deps: Vec<usize> = Vec::new();
 
     for j in 0..n {
-        let mut deps: Vec<usize> = Vec::new();
+        deps.clear();
         if let Some(g) = last_global {
             deps.push(g);
         }
@@ -130,18 +131,14 @@ pub fn cluster_passes(passes: &[PassNode]) -> ClusterResult {
             last_global = Some(j);
         } else {
             for &r in &passes[j].reads {
-                if let Some(ws) = last_write.get(&r.resource) {
+                if let Some(ws) = last_write.get(r.resource.0) {
                     for &w in ws {
-                        if passes[w]
-                            .writes
-                            .iter()
-                            .any(|wu| usages_conflict(*wu, r))
-                        {
+                        if passes[w].writes.iter().any(|wu| usages_conflict(*wu, r)) {
                             deps.push(w);
                         }
                     }
                 }
-                if let Some(rs) = last_readers.get(&r.resource) {
+                if let Some(rs) = last_readers.get(r.resource.0) {
                     for &ri in rs {
                         if passes[ri]
                             .reads
@@ -153,36 +150,28 @@ pub fn cluster_passes(passes: &[PassNode]) -> ClusterResult {
                     }
                 }
                 if r.alias_space != 0
-                    && let Some(ts) = last_alias_touch.get(&r.alias_space)
+                    && let Some((_, ts)) = last_alias_touch.iter().find(|(k, _)| *k == r.alias_space)
                 {
                     deps.extend(ts.iter().copied());
                 }
             }
             for &w in &passes[j].writes {
-                if let Some(ws) = last_write.get(&w.resource) {
+                if let Some(ws) = last_write.get(w.resource.0) {
                     for &wi in ws {
-                        if passes[wi]
-                            .writes
-                            .iter()
-                            .any(|wu| usages_conflict(*wu, w))
-                        {
+                        if passes[wi].writes.iter().any(|wu| usages_conflict(*wu, w)) {
                             deps.push(wi);
                         }
                     }
                 }
-                if let Some(rs) = last_readers.get(&w.resource) {
+                if let Some(rs) = last_readers.get(w.resource.0) {
                     for &ri in rs {
-                        if passes[ri]
-                            .reads
-                            .iter()
-                            .any(|ru| usages_conflict(*ru, w))
-                        {
+                        if passes[ri].reads.iter().any(|ru| usages_conflict(*ru, w)) {
                             deps.push(ri);
                         }
                     }
                 }
                 if w.alias_space != 0
-                    && let Some(ts) = last_alias_touch.get(&w.alias_space)
+                    && let Some((_, ts)) = last_alias_touch.iter().find(|(k, _)| *k == w.alias_space)
                 {
                     deps.extend(ts.iter().copied());
                 }
@@ -190,20 +179,36 @@ pub fn cluster_passes(passes: &[PassNode]) -> ClusterResult {
         }
         deps.sort_unstable();
         deps.dedup();
-        for i in deps {
+        for &i in &deps {
             adj[i].push(j);
             indeg[j] += 1;
         }
         for &r in &passes[j].reads {
-            last_readers.entry(r.resource).or_default().push(j);
+            if let Some(v) = last_readers.get_mut(r.resource.0) {
+                v.push(j);
+            } else {
+                last_readers.insert(r.resource.0, vec![j]);
+            }
             if r.alias_space != 0 {
-                last_alias_touch.entry(r.alias_space).or_default().push(j);
+                if let Some((_, v)) = last_alias_touch.iter_mut().find(|(k, _)| *k == r.alias_space) {
+                    v.push(j);
+                } else {
+                    last_alias_touch.push((r.alias_space, vec![j]));
+                }
             }
         }
         for &w in &passes[j].writes {
-            last_write.entry(w.resource).or_default().push(j);
+            if let Some(v) = last_write.get_mut(w.resource.0) {
+                v.push(j);
+            } else {
+                last_write.insert(w.resource.0, vec![j]);
+            }
             if w.alias_space != 0 {
-                last_alias_touch.entry(w.alias_space).or_default().push(j);
+                if let Some((_, v)) = last_alias_touch.iter_mut().find(|(k, _)| *k == w.alias_space) {
+                    v.push(j);
+                } else {
+                    last_alias_touch.push((w.alias_space, vec![j]));
+                }
             }
         }
     }

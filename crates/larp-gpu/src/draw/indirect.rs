@@ -1020,12 +1020,14 @@ impl State {
             && if corner_mdei {
                 allow_corner_prepass
             } else {
-                pass_hoist_mode != PassHoistMode::Off
-                    && pass_hoist_epoch_allows(
-                        self.pass_boundary_epoch,
-                        cur_ind_epoch,
-                        self.pass_has_drawn,
-                    )
+                crate::indirect::pass_gather_prepass_hoist_allowed(
+                    pass_hoist_mode != PassHoistMode::Off,
+                    crate::indirect::mdei_scoped_hazard_enabled(),
+                    self.pass_boundary_epoch,
+                    cur_ind_epoch,
+                    self.pass_has_drawn,
+                    self.mdei_run.prepass_pending,
+                )
             };
         let prior_indirect_hazard =
             if mdei_base_eligible && (!(allow_inline || allow_pass_hoist) || cfg!(feature = "diagnostics")) {
