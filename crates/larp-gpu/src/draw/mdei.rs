@@ -288,6 +288,10 @@ pub(super) struct MdeiRun {
     /// Draw #0's baseline VBVs (slots 0..8) / IBV snapshotted at run start.
     pub(super) base_vbvs: [D3D12_VERTEX_BUFFER_VIEW; MDEI_VBV_SLOTS_TRACKED],
     pub(super) base_ibv: D3D12_INDEX_BUFFER_VIEW,
+    /// Draw #0's fixed-function graphics state captured at `start_indirect_mdei_run`
+    /// so later `with_state_only` mutations (e.g. Draw #(K+1)'s `set_scissors` /
+    /// `set_stencil_ref`) cannot leak into Draw #0..#K's `PrepassDrawEntry`.
+    pub(super) ff_snap: Option<Box<PrepassFfSnapshot>>,
     /// Raw `ID3D12Resource` pointers for indirect argument buffers (kept alive by
     /// `list.hold_copy` / `rect_indirect_cache` until flush; avoids per-run COM AddRef/Release).
     pub(super) buf_raws: Vec<usize>,
@@ -363,6 +367,7 @@ impl Default for MdeiRun {
             last_bound_ibv: D3D12_INDEX_BUFFER_VIEW::default(),
             base_vbvs: [D3D12_VERTEX_BUFFER_VIEW::default(); MDEI_VBV_SLOTS_TRACKED],
             base_ibv: D3D12_INDEX_BUFFER_VIEW::default(),
+            ff_snap: None,
             buf_raws: Vec::new(),
             draws: Vec::new(),
             const_words: Vec::new(),
@@ -406,6 +411,10 @@ impl MdeiRun {
         self.const_words.clear();
         self.vbv_entries.clear();
         self.ibv_entries.clear();
+        if let Some(snap) = self.ff_snap.as_deref_mut() {
+            snap.valid = false;
+            snap.vrs_bound = None;
+        }
     }
 
     pub(super) fn arm_window_visibility(&mut self, list_id: u64, bufs: Option<&[usize]>) {
@@ -691,6 +700,9 @@ impl State {
             }
             if exec_kind == INDEXED {
                 self.mdei_run.base_ibv = self.mdei_run.last_bound_ibv;
+            }
+            if self.mdei_run.pass_hoist {
+                self.capture_mdei_ff_snap();
             }
         }
         self.snapshot_mdei_fast_append(list, p, is_compute);
@@ -3266,7 +3278,7 @@ impl State {
                 return MdeiEmitOutcome::Failed;
             }
             let prepass_entry = if will_defer_prepass {
-                let Some(mut entry) = self.snapshot_prepass_entry(
+                let Some(mut entry) = self.snapshot_prepass_entry_inner(
                     mdei_sig_raw as usize,
                     dst_buf.as_raw() as usize,
                     dst_off,
@@ -3275,6 +3287,7 @@ impl State {
                     vbv_count > 0,
                     has_ibv,
                     corner_vpg,
+                    true,
                 ) else {
                     return MdeiEmitOutcome::Failed;
                 };
@@ -3666,7 +3679,7 @@ impl State {
         if !dst_off.is_multiple_of(4) || dst_off.saturating_add(16) > u64::from(u32::MAX) {
             return false;
         }
-        let Some(entry) = self.snapshot_prepass_entry(
+        let Some(entry) = self.snapshot_prepass_entry_inner(
             plain_sig_raw,
             dst_buf.as_raw() as usize,
             dst_off,
@@ -3675,6 +3688,7 @@ impl State {
             false,
             false,
             corner_vpg,
+            true,
         ) else {
             return false;
         };
@@ -3757,6 +3771,38 @@ impl State {
         true
     }
 
+    pub(super) fn capture_mdei_ff_snap(&mut self) {
+        if self.viewports.len() > PREPASS_MAX_VIEWPORTS
+            || self.scissors.len() > PREPASS_MAX_SCISSORS
+        {
+            if let Some(snap) = self.mdei_run.ff_snap.as_deref_mut() {
+                snap.valid = false;
+                snap.vrs_bound = None;
+            }
+            return;
+        }
+        let snap = self
+            .mdei_run
+            .ff_snap
+            .get_or_insert_with(|| Box::new(PrepassFfSnapshot::default()));
+        let (vp_len, sc_len) = copy_host_viewports_scissors(
+            self.ui_halved,
+            &self.viewports,
+            &self.scissors,
+            &mut snap.viewports,
+            &mut snap.scissors,
+        );
+        snap.viewport_len = vp_len;
+        snap.scissor_len = sc_len;
+        snap.blend = self.blend;
+        snap.stencil = self.stencil;
+        snap.depth_bounds = self.depth_bounds;
+        snap.shading_rate = self.shading_rate;
+        snap.vrs_bound = self.vrs_bound.clone();
+        snap.host_topology = self.host_topology;
+        snap.valid = true;
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn snapshot_prepass_entry(
         &self,
@@ -3769,12 +3815,47 @@ impl State {
         modifies_ib: bool,
         corner_vpg: u32,
     ) -> Option<PrepassDrawEntry> {
+        self.snapshot_prepass_entry_inner(
+            mdei_sig_raw,
+            dst_buf_raw,
+            dst_off,
+            n,
+            kind,
+            modifies_vb,
+            modifies_ib,
+            corner_vpg,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn snapshot_prepass_entry_inner(
+        &self,
+        mdei_sig_raw: usize,
+        dst_buf_raw: usize,
+        dst_off: u64,
+        n: u32,
+        kind: u32,
+        modifies_vb: bool,
+        modifies_ib: bool,
+        corner_vpg: u32,
+        use_mdei_ff_snap: bool,
+    ) -> Option<PrepassDrawEntry> {
         if self.mdei_run.pso_raw == 0
             || self.mdei_run.root_raw == 0
             || !self.prepass_snapshot_state_ok()
         {
             return None;
         }
+        let ff_snap = if use_mdei_ff_snap {
+            let s = self.mdei_run.ff_snap.as_deref()?;
+            if !s.valid {
+                return None;
+            }
+            Some(s)
+        } else {
+            None
+        };
         let mut root_args = Vec::new();
         for p in 0..SENT_INLINE {
             let k = self.sent.kinds[0][p];
@@ -3809,14 +3890,53 @@ impl State {
             }
             root_args.push(arg);
         }
-        let mut viewports = [D3D12_VIEWPORT::default(); PREPASS_MAX_VIEWPORTS];
-        for (dst, src) in viewports.iter_mut().zip(&self.viewports) {
-            *dst = *src;
-        }
-        let mut scissors = [RECT::default(); PREPASS_MAX_SCISSORS];
-        for (dst, src) in scissors.iter_mut().zip(&self.scissors) {
-            *dst = *src;
-        }
+        let (
+            viewports,
+            viewport_len,
+            scissors,
+            scissor_len,
+            blend,
+            stencil,
+            depth_bounds,
+            shading_rate,
+            vrs_bound,
+            raw_topology,
+        ) = if let Some(s) = ff_snap {
+            (
+                s.viewports,
+                s.viewport_len,
+                s.scissors,
+                s.scissor_len,
+                s.blend,
+                s.stencil,
+                s.depth_bounds,
+                s.shading_rate,
+                s.vrs_bound.clone(),
+                s.host_topology,
+            )
+        } else {
+            let mut viewports = [D3D12_VIEWPORT::default(); PREPASS_MAX_VIEWPORTS];
+            let mut scissors = [RECT::default(); PREPASS_MAX_SCISSORS];
+            let (viewport_len, scissor_len) = copy_host_viewports_scissors(
+                self.ui_halved,
+                &self.viewports,
+                &self.scissors,
+                &mut viewports,
+                &mut scissors,
+            );
+            (
+                viewports,
+                viewport_len,
+                scissors,
+                scissor_len,
+                self.blend,
+                self.stencil,
+                self.depth_bounds,
+                self.shading_rate,
+                self.vrs_bound.clone(),
+                self.host_topology,
+            )
+        };
         let uses_ia = matches!(kind, 0 | 1);
         let vbv_mask = if uses_ia { MDEI_VBV_TRACKED_MASK } else { 0 };
         let vbvs = self.mdei_run.last_bound_vbvs;
@@ -3824,7 +3944,7 @@ impl State {
         let host_topology = if corner_vpg != 0 {
             windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST.0 as u32
         } else {
-            self.host_topology
+            raw_topology
         };
         Some(PrepassDrawEntry {
             pso_raw: self.mdei_run.pso_raw,
@@ -3836,15 +3956,15 @@ impl State {
             kind,
             corner_vpg,
             host_topology,
-            blend: self.blend,
-            stencil: self.stencil,
-            depth_bounds: self.depth_bounds,
-            shading_rate: self.shading_rate,
-            vrs_bound: self.vrs_bound.clone(),
+            blend,
+            stencil,
+            depth_bounds,
+            shading_rate,
+            vrs_bound,
             viewports,
-            viewport_len: self.viewports.len() as u8,
+            viewport_len,
             scissors,
-            scissor_len: self.scissors.len() as u8,
+            scissor_len,
             vbvs,
             vbv_mask,
             ibv,
@@ -4386,6 +4506,67 @@ pub(super) const fn classify_append_fallback_flush_with_midpass(
 pub(super) const PREPASS_MAX_RUNS: usize = 64;
 pub(super) const PREPASS_MAX_VIEWPORTS: usize = 16;
 pub(super) const PREPASS_MAX_SCISSORS: usize = 16;
+
+/// Draw #0's fixed-function graphics state snapshotted when a `PassHoist` `MdeiRun` opens.
+#[derive(Clone)]
+pub(super) struct PrepassFfSnapshot {
+    pub(super) valid: bool,
+    pub(super) viewports: [D3D12_VIEWPORT; PREPASS_MAX_VIEWPORTS],
+    pub(super) viewport_len: u8,
+    pub(super) scissors: [RECT; PREPASS_MAX_SCISSORS],
+    pub(super) scissor_len: u8,
+    pub(super) blend: Option<[f32; 4]>,
+    pub(super) stencil: Option<u32>,
+    pub(super) depth_bounds: Option<[f32; 2]>,
+    pub(super) shading_rate: Option<(u32, Option<[u32; 2]>)>,
+    pub(super) vrs_bound: Option<ID3D12Resource>,
+    pub(super) host_topology: u32,
+}
+
+impl Default for PrepassFfSnapshot {
+    fn default() -> Self {
+        Self {
+            valid: false,
+            viewports: [D3D12_VIEWPORT::default(); PREPASS_MAX_VIEWPORTS],
+            viewport_len: 0,
+            scissors: [RECT::default(); PREPASS_MAX_SCISSORS],
+            scissor_len: 0,
+            blend: None,
+            stencil: None,
+            depth_bounds: None,
+            shading_rate: None,
+            vrs_bound: None,
+            host_topology: 0,
+        }
+    }
+}
+
+#[inline]
+pub(super) fn copy_host_viewports_scissors(
+    ui_halved: bool,
+    src_vps: &[D3D12_VIEWPORT],
+    src_scs: &[RECT],
+    dst_vps: &mut [D3D12_VIEWPORT; PREPASS_MAX_VIEWPORTS],
+    dst_scs: &mut [RECT; PREPASS_MAX_SCISSORS],
+) -> (u8, u8) {
+    let vp_len = src_vps.len().min(PREPASS_MAX_VIEWPORTS);
+    for (dst, src) in dst_vps[..vp_len].iter_mut().zip(&src_vps[..vp_len]) {
+        *dst = if ui_halved {
+            crate::ui_half::viewport(src)
+        } else {
+            *src
+        };
+    }
+    let sc_len = src_scs.len().min(PREPASS_MAX_SCISSORS);
+    for (dst, src) in dst_scs[..sc_len].iter_mut().zip(&src_scs[..sc_len]) {
+        *dst = if ui_halved {
+            crate::ui_half::scissor(src)
+        } else {
+            *src
+        };
+    }
+    (vp_len as u8, sc_len as u8)
+}
 
 pub(super) struct PrepassGfxRootArg {
     pub(super) param: u8,
