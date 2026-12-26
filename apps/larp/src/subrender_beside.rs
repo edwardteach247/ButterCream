@@ -208,11 +208,14 @@ fn is_env_enabled(val: Option<&str>) -> bool {
 }
 
 /// Pure env parser for `NS3-3.2`:
-/// - Default-ON with `good_kinds` (`0x5C43` compute kinds ONLY — keeping lighting
-///   `0x4 | 0x8 | 0x8000` strictly on `GRAPHICS`, NEVER `engine/halves.rs`!).
+/// - Default-OFF (`None`) until cross-queue `0x5C43` compute->graphics fence/barrier
+///   synchronization is verified zero-error under `D3D12_DEBUG=1` and spotless on
+///   Maxwell/Pascal (`one_queue=true` resolved after title patching at device init).
+/// - Opt-in (`LARP_GUEST_ASYNC_BESIDE=1|good`) enables `good_kinds` (`0x5C43` compute
+///   kinds ONLY — keeping lighting `0x4 | 0x8 | 0x8000` strictly on `GRAPHICS`, NEVER
+///   `engine/halves.rs`!).
 /// - Disabled cleanly by the permanent safety kill-switch `LARP_ASYNC_COMPUTE=0`,
-///   the burn-in kill-switch `LARP_GUEST_ASYNC_BESIDE=0`, `LARP_ONE_QUEUE=1`, or
-///   `LARP_COMPUTE_QUEUE=direct|0|off`.
+///   `LARP_GUEST_ASYNC_BESIDE=0`, `LARP_ONE_QUEUE=1`, or `LARP_COMPUTE_QUEUE=direct|0|off`.
 pub(crate) fn requested_kinds_with_queues(
     beside_val: Option<&str>,
     async_compute_val: Option<&str>,
@@ -233,13 +236,13 @@ pub(crate) fn requested_kinds_with_queues(
         return None;
     }
     match beside_val {
-        None => Some(vec![good & all]),
+        None => None,
         Some(raw) => asked(raw, all, good),
     }
 }
 
-/// Pure env parser honoring both `LARP_GUEST_ASYNC_BESIDE` (default ON -> `0x5C43`)
-/// and the global permanent `LARP_ASYNC_COMPUTE=0` safety kill-switch.
+/// Pure env parser honoring both `LARP_GUEST_ASYNC_BESIDE` (default OFF; opt-in `1|good`
+/// -> `0x5C43`) and the global permanent `LARP_ASYNC_COMPUTE=0` safety kill-switch.
 pub(crate) fn requested_kinds_from(
     beside_val: Option<&str>,
     async_compute_val: Option<&str>,
@@ -249,9 +252,9 @@ pub(crate) fn requested_kinds_from(
     requested_kinds_with_queues(beside_val, async_compute_val, None, None, all, good)
 }
 
-/// Reads `LARP_GUEST_ASYNC_BESIDE` from the process environment (default ON with
-/// `0x5C43` compute kinds ONLY), honoring `LARP_ASYNC_COMPUTE=0`, `LARP_ONE_QUEUE=1`,
-/// and `LARP_COMPUTE_QUEUE=direct` safety kill-switches.
+/// Reads `LARP_GUEST_ASYNC_BESIDE` from the process environment (default OFF; opt-in
+/// `1|good` -> `0x5C43` compute kinds ONLY), honoring `LARP_ASYNC_COMPUTE=0`,
+/// `LARP_ONE_QUEUE=1`, and `LARP_COMPUTE_QUEUE=direct` safety kill-switches.
 pub(crate) fn requested_kinds(all: u32, good: u32) -> Option<Vec<u32>> {
     let beside = std::env::var("LARP_GUEST_ASYNC_BESIDE").ok();
     let global_async = std::env::var("LARP_ASYNC_COMPUTE").ok();
@@ -994,12 +997,15 @@ mod tests {
         assert_eq!(asked("0x40", ALL, GOOD), Some(vec![0x40]));
         assert_eq!(asked("on+00+5c43", ALL, GOOD), Some(vec![ALL, 0, GOOD]));
         assert_eq!(asked("4+xyz", ALL, GOOD), None);
-        // Default zero-ExtraEnv run activates `0x5C43` compute kinds ONLY (never lighting!).
-        assert_eq!(requested_kinds_from(None, None, ALL, GOOD), Some(vec![GOOD]));
+        // Default zero-ExtraEnv run keeps guest async lending OFF (safe on Pascal `one_queue=true`
+        // where device init resolves after title patching, and pending cross-queue `0x5C43` audit).
+        assert_eq!(requested_kinds_from(None, None, ALL, GOOD), None);
+        // Opt-in `1`/`good` activates `0x5C43` compute kinds ONLY (never lighting!).
+        assert_eq!(requested_kinds_from(Some("1"), None, ALL, GOOD), Some(vec![GOOD]));
         assert_eq!(
-            requested_kinds_from(None, None, ALL, GOOD).unwrap()[0] & (0x4 | 0x8 | 0x8000),
+            requested_kinds_from(Some("1"), None, ALL, GOOD).unwrap()[0] & (0x4 | 0x8 | 0x8000),
             0,
-            "default 0x5C43 mask must exclude lighting kinds 0x4|0x8|0x8000"
+            "0x5C43 mask must exclude lighting kinds 0x4|0x8|0x8000"
         );
         // Global `LARP_ASYNC_COMPUTE=0`, `LARP_GUEST_ASYNC_BESIDE=0`, `LARP_ONE_QUEUE=1`,
         // and `LARP_COMPUTE_QUEUE=direct` safety kill-switches all disable lending cleanly.
@@ -1008,9 +1014,9 @@ mod tests {
         assert_eq!(requested_kinds_from(Some("off"), None, ALL, GOOD), None);
         assert_eq!(requested_kinds_from(Some("1"), Some("0"), ALL, GOOD), None);
         assert_eq!(requested_kinds_from(Some("1"), Some("off"), ALL, GOOD), None);
-        assert_eq!(requested_kinds_with_queues(None, None, Some("1"), None, ALL, GOOD), None);
-        assert_eq!(requested_kinds_with_queues(None, None, None, Some("direct"), ALL, GOOD), None);
-        assert_eq!(requested_kinds_with_queues(None, None, Some("0"), Some("compute"), ALL, GOOD), Some(vec![GOOD]));
+        assert_eq!(requested_kinds_with_queues(Some("1"), None, Some("1"), None, ALL, GOOD), None);
+        assert_eq!(requested_kinds_with_queues(Some("1"), None, None, Some("direct"), ALL, GOOD), None);
+        assert_eq!(requested_kinds_with_queues(Some("1"), None, Some("0"), Some("compute"), ALL, GOOD), Some(vec![GOOD]));
         assert_eq!(requested_kinds_from(Some("1"), Some("1"), ALL, GOOD), Some(vec![GOOD]));
         assert_eq!(requested_kinds_from(Some("good"), None, ALL, GOOD), Some(vec![GOOD]));
         assert_eq!(
