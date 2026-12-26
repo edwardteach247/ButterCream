@@ -182,7 +182,6 @@ pub fn relocate_function(
         let ins_rel = (ins.ip() - old_start_va) as usize;
         let next_rel = (ins.next_ip() - old_start_va) as usize;
         let new_next_va = image_base + u64::from(new_rva) + next_rel as u64;
-        let new_next_rva = new_rva + next_rel as u32;
 
         if ins.is_ip_rel_memory_operand() {
             let co = decoder.get_constant_offsets(&ins);
@@ -210,13 +209,15 @@ pub fn relocate_function(
                     if !co.has_immediate() || co.immediate_size() != 4 {
                         bail!("non-rel32 external branch at rva {:#x}", old_rva + ins_rel as u32);
                     }
-                    let old_target_rva = target_va.wrapping_sub(image_base) as u32;
-                    let final_target_rva = moved_targets
-                        .get(&old_target_rva)
-                        .copied()
-                        .unwrap_or(old_target_rva);
-                    let rel_i64 = i64::from(final_target_rva) - i64::from(new_next_rva);
-                    let rel = i32::try_from(rel_i64).map_err(|_| {
+                    let final_target_va = target_va
+                        .checked_sub(image_base)
+                        .and_then(|v| u32::try_from(v).ok())
+                        .and_then(|old_target_rva| moved_targets.get(&old_target_rva).copied())
+                        .map_or(target_va, |new_target_rva| {
+                            image_base.wrapping_add(u64::from(new_target_rva))
+                        });
+                    let rel_i128 = i128::from(final_target_va) - i128::from(new_next_va);
+                    let rel = i32::try_from(rel_i128).map_err(|_| {
                         anyhow::anyhow!(
                             "branch rel32 overflow moving {old_rva:#x} -> {new_rva:#x}"
                         )

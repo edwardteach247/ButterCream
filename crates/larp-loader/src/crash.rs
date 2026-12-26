@@ -1727,7 +1727,9 @@ fn memory_at(address: usize) -> String {
         },
     };
     match module_of(address) {
-        Some(module) if info.Type == MEM_IMAGE => format!("{protect}, in {module}"),
+        Some(module) if info.Type == MEM_IMAGE || crate::windows::in_mapped_image(address as u64) => {
+            format!("{protect}, in {module}")
+        }
         _ => protect,
     }
 }

@@ -407,21 +407,35 @@ fn extract_explicit_base(
         }
     }
 
-    // ETW/xperf `ImageLoad` / `I-DCStart` / module summary line mentioning the target module.
-    // For comma-delimited records (`ImageLoad, larp.exe (1234), 0xbase, 0xsize, <module_path>`),
-    // match ONLY the module field (last column) so `ntdll.dll` loaded inside process `larp.exe`
-    // is never mistaken for `larp.exe`'s own module base.
-    let module_probe = if line.contains(',') {
-        split_csv_fields(line).last().copied().unwrap_or(line)
+    // ETW/xperf `ImageLoad` / `I-DCStart` / `I-DCEnd` / module summary line mentioning
+    // the target module. For comma-delimited records (`ImageLoad, larp.exe (1234), 0xbase,
+    // 0xsize, <module_path>[, extra Win11 signature cols]`), skip the event name and
+    // `proc (PID)` columns so `ntdll.dll` loaded inside process `larp.exe` is never
+    // mistaken for `larp.exe`'s own module base, while tolerating trailing metadata columns.
+    let target_matched = if line.contains(',') {
+        let cols = split_csv_fields(line);
+        let mut found = false;
+        for col in cols.iter().skip(2) {
+            let trimmed = col.trim();
+            if trimmed.ends_with(')') {
+                continue;
+            }
+            if is_target_module(trimmed, expected_hash, target_module) {
+                found = true;
+                break;
+            }
+        }
+        found
     } else {
-        line
+        is_target_module(line, expected_hash, target_module)
     };
-    if is_target_module(module_probe, expected_hash, target_module)
+    if target_matched
         && !lower.contains("!0x")
         && !lower.contains("+0x")
         && (lower.contains("imageload")
             || lower.contains("image_load")
             || lower.contains("i-dcstart")
+            || lower.contains("i-dcend")
             || lower.contains("module")
             || lower.starts_with('#'))
     {
@@ -511,31 +525,32 @@ fn parse_addr_token(
     target_module: Option<&str>,
 ) -> Option<RawAddr> {
     let trimmed = tok.trim().trim_matches('"').trim_matches('\'');
-    // Strip trailing symbol annotations such as `larp-image-...dll!0x7ff612341000 (fn+0x4)`.
-    let clean = trimmed
-        .split_once(' ')
-        .map_or(trimmed, |(head, _)| head.trim_end_matches([',', ';']));
-    let lower = clean.to_ascii_lowercase();
+    let lower = trimmed.to_ascii_lowercase();
+    // Search `!0x` / `+0x` before splitting on whitespace so Windows paths containing
+    // spaces (e.g. `C:\projects\GTAVI CL\...\larp.exe!0x7ff7... (fn+0x4)`) stay intact.
     if let Some(bang) = lower.find("!0x") {
-        let module = &clean[..bang];
+        let module = &trimmed[..bang];
         if !is_target_module(module, expected_hash, target_module) {
             return None;
         }
-        let val = parse_hex_u64(&clean[bang + 1..])?;
+        let val = parse_leading_hex(&trimmed[bang + 1..])?;
         return Some(RawAddr::VaOrRva(val));
     }
     if let Some(plus) = lower.find("+0x") {
-        let module = &clean[..plus];
+        let module = &trimmed[..plus];
         if !is_target_module(module, expected_hash, target_module) {
             return None;
         }
-        let val = parse_hex_u64(&clean[plus + 1..])?;
+        let val = parse_leading_hex(&trimmed[plus + 1..])?;
         let rva = u32::try_from(val).ok()?;
         return Some(RawAddr::Rva(rva));
     }
     if require_target_module {
         return None;
     }
+    let clean = trimmed
+        .split_once(' ')
+        .map_or(trimmed, |(head, _)| head.trim_end_matches([',', ';']));
     if clean.starts_with("0x") || clean.starts_with("0X") {
         let val = parse_hex_u64(clean)?;
         return Some(RawAddr::VaOrRva(val));
@@ -1284,7 +1299,11 @@ fn parse_xperf_line(
     let weight_s = parts.next()?.trim();
     let _pct_s = parts.next()?;
     let sym = parts.next()?.trim().trim_matches('"');
-    if !proc.to_ascii_lowercase().starts_with("larp.exe") {
+    let proc_lc = proc.to_ascii_lowercase();
+    let proc_ok = proc_lc.starts_with("larp.exe")
+        || proc_lc.starts_with("larp.bolt.exe")
+        || target_module.is_some_and(|tm| proc_lc.starts_with(tm));
+    if !proc_ok {
         return None;
     }
     let addr = parse_addr_token(sym, true, expected_hash, target_module)?;
@@ -1730,5 +1749,29 @@ mod tests {
         assert!((p.edges[&(0x1010, 0x1020)] - 350.0).abs() < 1e-9);
         assert!((p.edges[&(0x1020, 0x1030)] - 221.0).abs() < 1e-9);
         assert!(!p.edges.contains_key(&(0x1020, 0x2000)));
+    }
+
+    #[test]
+    fn parses_paths_with_spaces_i_dcend_trailing_cols_and_bolt_host_xperf() {
+        let host_aslr = 0x7ff7_3000_0000u64;
+        let ntdll_aslr = 0x7ff8_a000_0000u64;
+        let text = format!(
+            "I-DCEnd, larp.bolt.exe (77), 0x{ntdll_aslr:x}, 0x00200000, C:\\Windows\\System32\\ntdll.dll, 0, Unchecked\n\
+             I-DCEnd, larp.bolt.exe (77), 0x{host_aslr:x}, 0x01800000, C:\\projects\\GTAVI CL\\ButterCream\\target\\release\\larp.bolt.exe, 0, Unchecked\n\
+             larp.bolt.exe (77), 88, 1.2, \"C:\\projects\\GTAVI CL\\ButterCream\\target\\release\\larp.bolt.exe!0x{:x} (fn+0x4)\"\n\
+             \"C:\\projects\\GTAVI CL\\ButterCream\\target\\release\\larp.bolt.exe!0x{:x}\" -> \"C:\\projects\\GTAVI CL\\ButterCream\\target\\release\\larp.bolt.exe!0x{:x}\", 45\n",
+            host_aslr + 0x1010,
+            host_aslr + 0x1010,
+            host_aslr + 0x1020,
+        );
+        let mut p = ProfileData::default();
+        p.set_target_module(Some("larp.bolt.exe"));
+        let samples = p.parse_str(&text, RETAIL_1_0_2_1_IMAGE_BASE_U64, 0x1000, 0x20000);
+        assert_eq!(p.detected_base, Some(host_aslr));
+        assert!(!p.base_inferred);
+        assert_eq!(samples, 1);
+        assert!((p.samples[&0x1010] - 88.0).abs() < 1e-9);
+        assert_eq!(p.edges_matched, 1);
+        assert!((p.edges[&(0x1010, 0x1020)] - 45.0).abs() < 1e-9);
     }
 }
