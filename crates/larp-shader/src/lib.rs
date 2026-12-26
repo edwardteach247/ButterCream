@@ -43,16 +43,21 @@ pub enum ShaderError {
 }
 
 mod meta;
-pub use meta::{RULES_TABLES_DIGEST, SCOPED_DIGESTS, SOURCES, SOURCE_FILES, SWITCHES};
+pub use meta::{
+    CORE_SOURCE_FILES, PATCH_SCOPED_FILES, RULES_TABLES_DIGEST, SCOPED_DIGESTS, SOURCES,
+    SOURCE_FILES, SWITCHES, scoped_digest,
+};
 
-/// The translator's own sources, by which translations kept on disk tell
+/// The translator's core sources, by which translations kept on disk tell
 /// whether this translator made them (`larp-gpu` `shader_cache`): a
 /// rebuild that changed no file here keeps them (the fork larp-amd,
-/// 4436f8f1). Every source file of the crate but the data files of the
-/// rules by hash (`emit/by_hash/*.rs` and `emit/sites/table.rs`, the
-/// tables read by the code of `emit::by_hash` and `emit::sites`): each
-/// translation is kept by what of them applies to its program instead
-/// ([`emit::rules_for`]).
+/// 4436f8f1). Excluded from this global digest:
+/// - the per-hash rule tables (`emit/by_hash/*.rs`, `emit/sites/**`), covered
+///   by [`RULES_TABLES_DIGEST`] and [`emit::rules_for`];
+/// - the patch-scoped and feature-scoped modules in [`PATCH_SCOPED_FILES`] /
+///   [`SCOPED_DIGESTS`], each fed solely for the shaders it governs (via
+///   [`emit::rules_for`] or `larp-gpu`'s `shader_cache::mix_program_tags` for
+///   `emit/postfx.rs`).
 pub fn sources() -> &'static [&'static str] {
     &[
         include_str!("bvh.rs"),
@@ -60,7 +65,6 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("dxbc.rs"),
         include_str!("dxil.rs"),
         include_str!("emit/abi.rs"),
-        include_str!("emit/atlas.rs"),
         include_str!("emit/bitcode.rs"),
         include_str!("emit/bitcode/bases.rs"),
         include_str!("emit/bitcode/d2.rs"),
@@ -83,7 +87,6 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/bitcode/opt/float_fast.rs"),
         include_str!("emit/bitcode/opt/flm3.rs"),
         include_str!("emit/bitcode/opt/flm_bounds.rs"),
-        include_str!("emit/bitcode/opt/foliage_mesh.rs"),
         include_str!("emit/bitcode/opt/fpclass.rs"),
         include_str!("emit/bitcode/opt/fuse_cbuffer_rows.rs"),
         include_str!("emit/bitcode/opt/gfx_flow.rs"),
@@ -94,7 +97,6 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/bitcode/opt/loop_guard_break.rs"),
         include_str!("emit/bitcode/opt/pressure.rs"),
         include_str!("emit/bitcode/opt/revert.rs"),
-        include_str!("emit/bitcode/opt/scene.rs"),
         include_str!("emit/bitcode/opt/signs.rs"),
         include_str!("emit/bitcode/opt/table_addr.rs"),
         include_str!("emit/bitcode/opt/trial.rs"),
@@ -105,10 +107,8 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/bitcode/pass.rs"),
         include_str!("emit/bitcode/verify.rs"),
         include_str!("emit/by_hash.rs"),
-        include_str!("emit/cascade_tiles.rs"),
         include_str!("emit/container.rs"),
         include_str!("emit/counted.rs"),
-        include_str!("emit/diffuse_guard.rs"),
         include_str!("emit/dxc_opt.rs"),
         include_str!("emit/f16native.rs"),
         include_str!("emit/fp16_probe.rs"),
@@ -116,14 +116,10 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/host.rs"),
         include_str!("emit/hpairs.rs"),
         include_str!("emit/interphigh.rs"),
-        include_str!("emit/lamp_profiles.rs"),
         include_str!("emit/lds.rs"),
         include_str!("emit/levers.rs"),
-        include_str!("emit/local_visibility.rs"),
         include_str!("emit/lower.rs"),
         include_str!("emit/lower/keep_old.rs"),
-        include_str!("emit/lower/reflection_color.rs"),
-        include_str!("emit/lower/reflections.rs"),
         include_str!("emit/lower/tables.rs"),
         include_str!("emit/made.rs"),
         include_str!("emit/mesh_bounds.rs"),
@@ -132,7 +128,6 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/meshexact.rs"),
         include_str!("emit/mod.rs"),
         include_str!("emit/origins.rs"),
-        include_str!("emit/postfx.rs"),
         include_str!("emit/rect.rs"),
         include_str!("emit/replay.rs"),
         include_str!("emit/sampler.rs"),
@@ -140,7 +135,6 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/store_provenance.rs"),
         include_str!("emit/target_ir.rs"),
         include_str!("emit/threading.rs"),
-        include_str!("emit/tile_balance.rs"),
         include_str!("emit/unseen_old.rs"),
         include_str!("emit/validator.rs"),
         include_str!("emit/waterfall.rs"),
@@ -204,9 +198,55 @@ mod src_hash_tests {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
         let files = keyed(root);
         assert!(files.iter().any(|f| f.ends_with("emit/lower.rs")));
-        assert!(files.iter().any(|f| f.ends_with("emit/postfx.rs")));
+        assert!(files.iter().any(|f| f.ends_with("emit/by_hash.rs")));
         assert!(!files.iter().any(|f| f.to_string_lossy().replace('\\', "/").contains("emit/by_hash/")));
+        assert!(!files.iter().any(|f| f.to_string_lossy().replace('\\', "/").contains("emit/sites/")));
         assert_eq!(digest(root, &files).unwrap(), super::SOURCES);
+
+        const MOVED_PATCH_FILES: &[&str] = &[
+            "emit/atlas.rs",
+            "emit/bitcode/opt/foliage_mesh.rs",
+            "emit/bitcode/opt/scene.rs",
+            "emit/cascade_tiles.rs",
+            "emit/diffuse_guard.rs",
+            "emit/lamp_profiles.rs",
+            "emit/local_visibility.rs",
+            "emit/lower/reflection_color.rs",
+            "emit/lower/reflections.rs",
+            "emit/postfx.rs",
+            "emit/tile_balance.rs",
+        ];
+        for &patch in MOVED_PATCH_FILES {
+            assert!(
+                !files.iter().any(|f| f.to_string_lossy().replace('\\', "/") == format!("src/{patch}")),
+                "{patch} must be excluded from core sources()"
+            );
+            assert!(
+                super::PATCH_SCOPED_FILES.contains(&patch),
+                "{patch} must be listed in PATCH_SCOPED_FILES"
+            );
+            assert!(
+                super::scoped_digest(patch).is_some(),
+                "{patch} must publish a digest in SCOPED_DIGESTS"
+            );
+        }
+        assert_eq!(super::CORE_SOURCE_FILES, files.len());
+        assert_eq!(super::PATCH_SCOPED_FILES.len(), super::SCOPED_DIGESTS.len());
+        assert!(super::scoped_digest("emit/nonexistent.rs").is_none());
+    }
+
+    #[test]
+    fn editing_a_moved_patch_file_leaves_core_sources_digest_untouched() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let files = keyed(root);
+        let core_before = digest(root, &files).unwrap();
+        let patch_path = std::path::Path::new("src/emit/lamp_profiles.rs");
+        let original = std::fs::read_to_string(root.join(patch_path)).unwrap();
+        let edited = format!("{original}\nconst _EDIT_MARKER: u32 = 1;\n");
+        assert_ne!(canonical(&original).unwrap(), canonical(&edited).unwrap());
+        // Core sources exclude `emit/lamp_profiles.rs`, so its digest stays frozen.
+        assert_eq!(digest(root, &files).unwrap(), core_before);
+        assert_eq!(core_before, super::SOURCES);
     }
 
     const CODE: &str = "pub fn f(a: u32) -> u32 {\n    a + 1\n}\n";
@@ -266,5 +306,6 @@ mod src_hash_tests {
         assert!(files.len() > 20, "{} files", files.len());
         assert_eq!(super::SOURCES.len(), 64);
         assert_eq!(super::SOURCE_FILES.parse::<usize>().unwrap(), files.len());
+        assert_eq!(super::CORE_SOURCE_FILES, files.len());
     }
 }

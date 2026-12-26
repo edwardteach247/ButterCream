@@ -482,7 +482,7 @@ mod tests {
     #[test]
     fn rr_raw_scoped_digest_isolated_to_five_siblings() {
         let mut names = crate::emit::by_hash::scoped_gate_names();
-        assert_eq!(names.len(), 22);
+        assert_eq!(names.len(), crate::SCOPED_DIGESTS.len());
         names.sort_unstable();
         assert!(names.binary_search(&"emit/lower/rr_raw.rs").is_ok());
 

@@ -14,30 +14,42 @@ use std::path::{Path, PathBuf};
 
 /// Scoped source files whose token-normalized digests are published in
 /// [`SCOPED_DIGESTS`] and fed only for the shaders they govern (so edits to
-/// HDR join do not invalidate SDR shader cache entries; `57-larp-more-better` `W9D+-6`).
+/// HDR join or single-shader patches do not invalidate unrelated shader cache
+/// entries; `57-larp-more-better` `W9D+-6`, `NS3-5.1` Redesign 4A).
 const SCOPED_SOURCES: &[&str] = &[
-    "emit/hdr_join.rs",
-    "emit/join.rs",
     "emit/alike.rs",
+    "emit/atlas.rs",
     "emit/bitcode/mesh_fold.rs",
+    "emit/bitcode/opt/foliage_mesh.rs",
     "emit/bitcode/opt/mesh_fold_v2.rs",
+    "emit/bitcode/opt/scene.rs",
     "emit/bitcode/opt/sm120_picks.rs",
     "emit/bitcode/opt/use_recompute.rs",
     "emit/bitcode/opt/use_recompute/measured.rs",
     "emit/bitcode/pairs.rs",
     "emit/bvh_lift.rs",
     "emit/by_hash/sample_grad_bias.rs",
+    "emit/cascade_tiles.rs",
+    "emit/diffuse_guard.rs",
     "emit/exchanges.rs",
+    "emit/hdr_join.rs",
     "emit/intersect.rs",
+    "emit/join.rs",
+    "emit/lamp_profiles.rs",
     "emit/legacy/bary.rs",
     "emit/legacy/mesh_corner.rs",
     "emit/legacy/mesh_expand.rs",
     "emit/legacy/mod.rs",
+    "emit/local_visibility.rs",
     "emit/lower/perm.rs",
+    "emit/lower/reflection_color.rs",
+    "emit/lower/reflections.rs",
     "emit/lower/rr_raw.rs",
     "emit/own_bits.rs",
+    "emit/postfx.rs",
     "emit/rayquery.rs",
     "emit/sites.rs",
+    "emit/tile_balance.rs",
 ];
 
 /// The files `larp_shader::sources()` includes (its `include_str!`s, in
@@ -99,7 +111,12 @@ fn main() {
     let rules_digest = src_hash::digest(&root, &table_files).expect("larp-shader rules tables read");
     println!("cargo:rustc-env=LARP_SHADER_RULES_TABLES_DIGEST={rules_digest}");
 
-    let mut out = String::from("pub const SCOPED_DIGESTS: &[(&str, [u8; 32])] = &[\n");
+    let mut out = format!("pub const CORE_SOURCE_FILES: usize = {};\n\n", files.len());
+    out.push_str("pub const PATCH_SCOPED_FILES: &[&str] = &[\n");
+    for &name in SCOPED_SOURCES {
+        writeln!(out, "    {name:?},").unwrap();
+    }
+    out.push_str("];\n\npub const SCOPED_DIGESTS: &[(&str, [u8; 32])] = &[\n");
     for &name in SCOPED_SOURCES {
         let hex = src_hash::digest(&root, &[Path::new("src").join(name)])
             .unwrap_or_else(|e| panic!("scoped source {name} read: {e}"));

@@ -30,100 +30,6 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::SystemTime;
 
-/// GH #47: Ray-query compute replacements whose dropped UAV buffers are left
-/// un-cleared under `LARP_EMPTY_TLAS_FALLBACK=0` (default on native Windows AMD),
-/// producing crushed dark shadows/water, white palm/car sparkles, and blown-out
-/// night haze. Compiled into pure-compute `cs_6_6` `.compute.miss.dxil` variants
-/// with zero DXR 1.1 / `RaytracingAccelerationStructure` bindings.
-/// (`6d7fe7745ab9c6d8` and `caf96a3229145fa6` moved to `shaders/replace-rt-miss-only/`.)
-const RT_MISS_STUB_HASHES: &[&str] = &[];
-
-const RT_MISS_QUERY_STUB: &str = r#"// Auto-generated pure-compute clean-miss stub (GH #47, zero DXR 1.1 / RTAS bindings).
-template<uint _LarpMissFlags>
-struct _LarpMissRayQuery {
-    void TraceRayInline(uint _s, uint _f, uint _m, RayDesc _r) {}
-    bool Proceed() { return false; }
-    void Abort() {}
-    uint CommittedStatus() { return 0u; }
-    float CommittedRayT() { return 0.0f; }
-    uint CommittedGeometryIndex() { return 0u; }
-    uint CommittedInstanceContributionToHitGroupIndex() { return 0u; }
-    uint CommittedInstanceID() { return 0u; }
-    uint CommittedInstanceIndex() { return 0u; }
-    uint CommittedPrimitiveIndex() { return 0u; }
-    float2 CommittedTriangleBarycentrics() { return float2(0.0f, 0.0f); }
-    bool CommittedTriangleFrontFace() { return false; }
-    float3x4 CommittedObjectToWorld3x4() { return (float3x4)0; }
-    uint CandidateType() { return 0u; }
-    float CandidateTriangleRayT() { return 0.0f; }
-    float2 CandidateTriangleBarycentrics() { return float2(0.0f, 0.0f); }
-    bool CandidateTriangleFrontFace() { return false; }
-    uint CandidateGeometryIndex() { return 0u; }
-    uint CandidateInstanceContributionToHitGroupIndex() { return 0u; }
-    uint CandidateInstanceID() { return 0u; }
-    uint CandidatePrimitiveIndex() { return 0u; }
-    void CommitNonOpaqueTriangleHit() {}
-};
-"#;
-
-fn replace_ray_query_token(code: &str) -> String {
-    const NEEDLE: &str = "RayQuery<";
-    let mut out = String::with_capacity(code.len());
-    let mut rest = code;
-    while let Some(pos) = rest.find(NEEDLE) {
-        let prev = rest[..pos].chars().next_back();
-        let word_boundary = !prev.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
-        if word_boundary {
-            out.push_str(&rest[..pos]);
-            out.push_str("_LarpMissRayQuery<");
-        } else {
-            out.push_str(&rest[..pos + NEEDLE.len()]);
-        }
-        rest = &rest[pos + NEEDLE.len()..];
-    }
-    out.push_str(rest);
-    out
-}
-
-fn make_rt_miss_hlsl(source: &str) -> String {
-    let mut out = String::with_capacity(source.len() + RT_MISS_QUERY_STUB.len() + 64);
-    out.push_str(RT_MISS_QUERY_STUB);
-    out.push('\n');
-    for line in source.lines() {
-        let (code, comment) = match line.find("//") {
-            Some(i) => (&line[..i], Some(&line[i..])),
-            None => (line, None),
-        };
-        let trimmed = code.trim();
-        let rtas_rest = trimmed
-            .strip_prefix("uniform RaytracingAccelerationStructure ")
-            .or_else(|| trimmed.strip_prefix("RaytracingAccelerationStructure "));
-        if let Some(rest) = rtas_rest
-            && let Some((name, _)) = rest.split_once(':')
-            && trimmed.ends_with(';')
-        {
-            let ident = name.trim();
-            if !ident.is_empty() && ident.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
-                out.push_str("static const uint ");
-                out.push_str(ident);
-                out.push_str(" = 0u;");
-                if let Some(c) = comment {
-                    out.push(' ');
-                    out.push_str(c);
-                }
-                out.push('\n');
-                continue;
-            }
-        }
-        out.push_str(&replace_ray_query_token(code));
-        if let Some(c) = comment {
-            out.push_str(c);
-        }
-        out.push('\n');
-    }
-    out
-}
-
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=CARGO_MANIFEST_DIR");
@@ -833,7 +739,6 @@ fn replacements() {
     let sources = shaders.join("replace");
     let sources_6_9 = sources.join("6_9");
     let sources_intel = sources.join("intel");
-    let sources_bmg = sources.join("battlemage");
     let sources_hdr = shaders.join("replace-hdr");
     let out = repo.join("target").join("shader-replace");
     println!("cargo:rerun-if-changed={}", shaders.display());
@@ -877,10 +782,6 @@ fn replacements() {
         "intel/heap-2097152",
         "intel/indirection",
         "intel/indirection/heap-2097152",
-        "battlemage",
-        "battlemage/heap-2097152",
-        "battlemage/indirection",
-        "battlemage/indirection/heap-2097152",
         "shadow-history",
         "shadow-history/heap-2097152",
         "shadow-history/indirection",
@@ -1063,41 +964,6 @@ fn replacements() {
                     CompilerTier::Default,
                     RT_MISS_INDIRECTION_DEFINES,
                 );
-            }
-        } else if profile == "cs_6_6"
-            && let Some(hash) = name.strip_suffix(".compute")
-            && RT_MISS_STUB_HASHES.contains(&hash)
-        {
-            let miss_dir = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR")).join("rt_miss");
-            std::fs::create_dir_all(&miss_dir).unwrap_or_else(|e| panic!("{}: {e}", miss_dir.display()));
-            let miss_hlsl = miss_dir.join(format!("{name}.miss.hlsl"));
-            let miss_src = make_rt_miss_hlsl(&source);
-            let same = std::fs::read_to_string(&miss_hlsl).is_ok_and(|t| t == miss_src);
-            if !same && let Err(e) = std::fs::write(&miss_hlsl, &miss_src) {
-                failed.push(format!("{}: {e}", miss_hlsl.display()));
-            } else {
-                let miss_mtime = modified(&miss_hlsl).max(from);
-                let miss_file_name = format!("{name}.miss.dxil");
-                queue_file(
-                    &miss_hlsl,
-                    miss_mtime,
-                    out.clone(),
-                    &miss_file_name,
-                    profile,
-                    CompilerTier::Default,
-                    RT_MISS_DEFINES,
-                );
-                if uses_indirection {
-                    queue_file(
-                        &miss_hlsl,
-                        miss_mtime,
-                        out.join("indirection"),
-                        &miss_file_name,
-                        profile,
-                        CompilerTier::Default,
-                        RT_MISS_INDIRECTION_DEFINES,
-                    );
-                }
             }
         }
         // W8B-6 (02-larpcity #6591) & W11B-3 (51-larp-battlemage b28bbe2, bf77580):
@@ -1394,78 +1260,6 @@ fn replacements() {
         }
     }
 
-    // W9B-7 (52-larp-on-arc): Intel Arc Battlemage 32-lane guarded RT shaders (`shaders/replace/battlemage/`).
-    if let Ok(bmg_entries) = std::fs::read_dir(&sources_bmg) {
-        let mut bmg_files: Vec<PathBuf> = bmg_entries.flatten().map(|e| e.path()).filter(|p| p.is_file()).collect();
-        bmg_files.sort();
-        for path in &bmg_files {
-            let (Some(name), Some(kind)) =
-                (path.file_stem().and_then(|s| s.to_str()), path.extension().and_then(|e| e.to_str()))
-            else {
-                continue;
-            };
-            if kind == "views" || kind == "interface" {
-                let Some(_) = profile(name) else {
-                    failed.push(format!("{}: not named <16 hex digits>.<compute|pixel|vertex|mesh>.{kind}", path.display()));
-                    continue;
-                };
-                let file_name = format!("{name}.{kind}");
-                let dir_bmg = out.join("battlemage");
-                expected_by_dir.entry(dir_bmg.clone()).or_default().insert(file_name.clone());
-                std::fs::create_dir_all(&dir_bmg).unwrap_or_else(|e| panic!("{}: {e}", dir_bmg.display()));
-                let to = dir_bmg.join(&file_name);
-                if modified(&to) < modified(path)
-                    && let Err(e) = std::fs::copy(path, &to)
-                {
-                    failed.push(format!("{}: {e}", to.display()));
-                }
-                continue;
-            }
-            if kind != "hlsl" {
-                continue;
-            }
-            let Some(profile) = profile(name) else {
-                failed.push(format!("{}: not named <16 hex digits>.<compute|pixel|vertex|mesh>.hlsl", path.display()));
-                continue;
-            };
-            let from = modified(path);
-            let source = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-            let uses_min16 = source.contains("min16");
-            let ieee_strict = !uses_min16 && needs_ieee_strict(profile, path, &source, &sources);
-            let enable_16bit = !uses_min16;
-            let uses_layout = uses_view_heap_layout(path, &sources, &mut std::collections::HashSet::new());
-            let uses_indirection = uses_resolve_virt_slot(path, &sources, &mut std::collections::HashSet::new());
-            let out_name = format!("{name}.dxil");
-            let mut queue_bmg = |base_dir: PathBuf, defs: &'static [&'static str]| {
-                for (dir, wide) in [(base_dir.clone(), false), (base_dir.join("heap-2097152"), true)] {
-                    if wide && !uses_layout {
-                        continue;
-                    }
-                    expected_by_dir.entry(dir.clone()).or_default().insert(out_name.clone());
-                    std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
-                    let to = dir.join(&out_name);
-                    if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
-                        continue;
-                    }
-                    jobs.push((
-                        path.clone(),
-                        to,
-                        profile,
-                        uses_layout.then_some(if wide { 2_097_152 } else { 1_000_000 }),
-                        CompilerTier::Default,
-                        ieee_strict,
-                        enable_16bit,
-                        defs,
-                    ));
-                }
-            };
-            queue_bmg(out.join("battlemage"), INTEL_DEFINES);
-            if uses_indirection {
-                queue_bmg(out.join("battlemage").join("indirection"), INTEL_INDIRECTION_DEFINES);
-            }
-        }
-    }
-
     // V2: optional RenoDX HDR tone-map replacements under shaders/replace-hdr/<16 hex>.<stage>.hdr.hlsl.
     if let Ok(hdr_entries) = std::fs::read_dir(&sources_hdr) {
         let mut hdr_files: Vec<PathBuf> = hdr_entries.flatten().map(|e| e.path()).collect();
@@ -1511,78 +1305,8 @@ fn replacements() {
             }
         }
     }
-    // GH #47: standalone miss-only RT shaders (e.g. `b58eb3ca6ee46427`, whose base RT shader
-    // was removed in `ba1903e` for coastal condo balcony flicker on RT-ON). Emits ONLY
-    // `<hash>.compute.miss.dxil` (+ `heap-2097152/` and `indirection/`) so RT-ON never loads it.
-    let sources_miss_only = shaders.join("replace-rt-miss-only");
-    if let Ok(miss_entries) = std::fs::read_dir(&sources_miss_only) {
-        let mut miss_files: Vec<PathBuf> = miss_entries.flatten().map(|e| e.path()).filter(|p| p.is_file()).collect();
-        miss_files.sort();
-        let miss_dir = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR")).join("rt_miss");
-        std::fs::create_dir_all(&miss_dir).unwrap_or_else(|e| panic!("{}: {e}", miss_dir.display()));
-        for path in &miss_files {
-            let (Some(name), Some(kind)) =
-                (path.file_stem().and_then(|s| s.to_str()), path.extension().and_then(|e| e.to_str()))
-            else {
-                continue;
-            };
-            if kind != "hlsl" || profile(name) != Some("cs_6_6") {
-                continue;
-            }
-            let from = modified(path);
-            let source = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-            let uses_min16 = source.contains("min16");
-            let ieee_strict = !uses_min16 && needs_ieee_strict("cs_6_6", path, &source, &sources);
-            let enable_16bit = !uses_min16;
-            let uses_layout = uses_view_heap_layout(path, &sources, &mut std::collections::HashSet::new());
-            let uses_indirection = uses_resolve_virt_slot(path, &sources, &mut std::collections::HashSet::new());
-            let (miss_hlsl, miss_mtime) =
-                if source.contains("#include \"trace_shadow_rays.hlsli\"") {
-                    // `trace_shadow_rays.hlsli` handles `#ifdef LARP_RT_MISS` directly while
-                    // keeping `RaytracingAccelerationStructure` parameter types intact.
-                    (path.clone(), from)
-                } else {
-                    let miss_hlsl = miss_dir.join(format!("{name}.miss.hlsl"));
-                    let miss_src = make_rt_miss_hlsl(&source);
-                    let same = std::fs::read_to_string(&miss_hlsl).is_ok_and(|t| t == miss_src);
-                    if !same && let Err(e) = std::fs::write(&miss_hlsl, &miss_src) {
-                        failed.push(format!("{}: {e}", miss_hlsl.display()));
-                        continue;
-                    }
-                    (miss_hlsl.clone(), modified(&miss_hlsl).max(from))
-                };
-            let miss_file_name = format!("{name}.miss.dxil");
-            for (base_dir, defs) in [
-                (out.clone(), RT_MISS_DEFINES),
-                (out.join("indirection"), RT_MISS_INDIRECTION_DEFINES),
-            ] {
-                if defs == RT_MISS_INDIRECTION_DEFINES && !uses_indirection {
-                    continue;
-                }
-                for (dir, wide) in [(base_dir.clone(), false), (base_dir.join("heap-2097152"), true)] {
-                    if wide && !uses_layout {
-                        continue;
-                    }
-                    expected_by_dir.entry(dir.clone()).or_default().insert(miss_file_name.clone());
-                    std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
-                    let to = dir.join(&miss_file_name);
-                    if modified(&to).is_some_and(|made| Some(made) >= miss_mtime && Some(made) >= include) {
-                        continue;
-                    }
-                    jobs.push((
-                        miss_hlsl.clone(),
-                        to,
-                        "cs_6_6",
-                        uses_layout.then_some(if wide { 2_097_152 } else { 1_000_000 }),
-                        CompilerTier::Default,
-                        ieee_strict,
-                        enable_16bit,
-                        defs,
-                    ));
-                }
-            }
-        }
-    }
+    // NS3-5.1: `replace-rt-miss-only/` (18 files, -82,559 LOC) and `replace/battlemage/`
+    // (16 HLSL + README, -48,107 LOC) retired to pure-Rust lowering in `emit/rayquery.rs` + `emit/sites.rs`.
     for (dir, expected) in &expected_by_dir {
         if let Ok(existing) = std::fs::read_dir(dir) {
             for entry in existing.flatten() {

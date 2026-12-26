@@ -244,6 +244,8 @@ pub struct ShaderAbi {
     pub schema: u32,
     pub build_id: String,
     pub translator_sources: String,
+    pub core_sources: usize,
+    pub scoped_patches: usize,
     pub rules_tables_digest: String,
     pub pipeline_sources: String,
     pub pipeline_lock_digest: String,
@@ -278,6 +280,8 @@ pub fn compute_abi(
     compute_abi_full(
         build_id,
         translator_sources,
+        larp_shader::CORE_SOURCE_FILES,
+        larp_shader::PATCH_SCOPED_FILES.len(),
         larp_shader::RULES_TABLES_DIGEST,
         larp_hle::pipeline_sources_digest(),
         larp_hle::pipeline_lock_digest(),
@@ -295,6 +299,8 @@ pub fn compute_abi(
 fn compute_abi_full(
     build_id: &str,
     translator_sources: &str,
+    core_sources: usize,
+    scoped_patches: usize,
     rules_tables_digest: &str,
     pipeline_sources: &str,
     pipeline_lock_digest: &str,
@@ -361,6 +367,8 @@ fn compute_abi_full(
         schema: SHADER_ABI_SCHEMA,
         build_id: build_id.to_owned(),
         translator_sources: translator_sources.to_owned(),
+        core_sources,
+        scoped_patches,
         rules_tables_digest: rules_tables_digest.to_owned(),
         pipeline_sources: pipeline_sources.to_owned(),
         pipeline_lock_digest: pipeline_lock_digest.to_owned(),
@@ -460,11 +468,13 @@ fn json_escape(s: &str) -> String {
 impl ShaderAbi {
     pub fn format_kv(&self) -> String {
         format!(
-            "schema={}\nformat_version={}\nbuild_id={}\ntranslator_sources={}\nrules_tables_digest={}\npipeline_sources={}\npipeline_lock_digest={}\nscoped_digest={}\nswitches_digest={}\nswitch_count={}\nswitch_overrides={}\nshader_opt={:#010x}\nreplace_mode={}\nreplace_digest={}\nabi_digest={}",
+            "schema={}\nformat_version={}\nbuild_id={}\ntranslator_sources={}\ncore_sources={}\nscoped_patches={}\nrules_tables_digest={}\npipeline_sources={}\npipeline_lock_digest={}\nscoped_digest={}\nswitches_digest={}\nswitch_count={}\nswitch_overrides={}\nshader_opt={:#010x}\nreplace_mode={}\nreplace_digest={}\nabi_digest={}",
             self.schema,
             self.format_version,
             self.build_id,
             self.translator_sources,
+            self.core_sources,
+            self.scoped_patches,
             self.rules_tables_digest,
             self.pipeline_sources,
             self.pipeline_lock_digest,
@@ -481,11 +491,13 @@ impl ShaderAbi {
 
     pub fn format_json(&self) -> String {
         format!(
-            "{{\"schema\":{},\"format_version\":{},\"build_id\":\"{}\",\"translator_sources\":\"{}\",\"rules_tables_digest\":\"{}\",\"pipeline_sources\":\"{}\",\"pipeline_lock_digest\":\"{}\",\"scoped_digest\":\"{}\",\"switches_digest\":\"{}\",\"switch_count\":{},\"switch_overrides\":{},\"shader_opt\":\"{:#010x}\",\"replace_mode\":\"{}\",\"replace_digest\":\"{}\",\"abi_digest\":\"{}\"}}",
+            "{{\"schema\":{},\"format_version\":{},\"build_id\":\"{}\",\"translator_sources\":\"{}\",\"core_sources\":{},\"scoped_patches\":{},\"rules_tables_digest\":\"{}\",\"pipeline_sources\":\"{}\",\"pipeline_lock_digest\":\"{}\",\"scoped_digest\":\"{}\",\"switches_digest\":\"{}\",\"switch_count\":{},\"switch_overrides\":{},\"shader_opt\":\"{:#010x}\",\"replace_mode\":\"{}\",\"replace_digest\":\"{}\",\"abi_digest\":\"{}\"}}",
             self.schema,
             self.format_version,
             json_escape(&self.build_id),
             json_escape(&self.translator_sources),
+            self.core_sources,
+            self.scoped_patches,
             json_escape(&self.rules_tables_digest),
             json_escape(&self.pipeline_sources),
             json_escape(&self.pipeline_lock_digest),
@@ -587,8 +599,12 @@ mod abi_tests {
 
         let kv = a.format_kv();
         assert!(kv.contains(&format!("abi_digest={}", a.abi_digest)));
+        assert!(kv.contains(&format!("core_sources={}", larp_shader::CORE_SOURCE_FILES)));
+        assert!(kv.contains(&format!("scoped_patches={}", larp_shader::PATCH_SCOPED_FILES.len())));
         let js = a.format_json();
         assert!(js.starts_with('{') && js.ends_with('}'));
         assert!(js.contains(&format!("\"abi_digest\":\"{}\"", a.abi_digest)));
+        assert!(js.contains(&format!("\"core_sources\":{}", larp_shader::CORE_SOURCE_FILES)));
+        assert!(js.contains(&format!("\"scoped_patches\":{}", larp_shader::PATCH_SCOPED_FILES.len())));
     }
 }

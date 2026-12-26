@@ -25,6 +25,14 @@ pub const RULES_TABLES_DIGEST: &str = env!("LARP_SHADER_RULES_TABLES_DIGEST");
 
 include!(concat!(env!("OUT_DIR"), "/scoped_digests.rs"));
 
+/// Looks up the token-normalized BLAKE3 digest of a file listed in [`SCOPED_DIGESTS`].
+pub fn scoped_digest(name: &str) -> Option<[u8; 32]> {
+    SCOPED_DIGESTS
+        .iter()
+        .find(|(n, _)| *n == name)
+        .map(|(_, d)| *d)
+}
+
 /// The switches the translation of a shader reads (`LARP_...`): part of
 /// what a kept translation was made with. The screen effect options
 /// (`LARP_DEPTH_OF_FIELD`, `LARP_VIGNETTE`, `LARP_DARK_EDGES` and their `F10`

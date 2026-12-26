@@ -110,6 +110,7 @@ pub fn set_host_no_rt(on: bool) {
 }
 
 /// Returns `true` when substituted RT sites must emit synthetic misses.
+/// Reflects explicit [`set_host_no_rt`], `legacy::no_rt_miss()`, and `host_rt_tier() == 0`.
 #[inline]
 pub fn host_no_rt() -> bool {
     #[cfg(test)]
@@ -117,6 +118,8 @@ pub fn host_no_rt() -> bool {
         return on;
     }
     HOST_NO_RT.load(std::sync::atomic::Ordering::Relaxed)
+        || super::legacy::no_rt_miss()
+        || super::host_rt_tier() == 0
 }
 
 /// Committed triangle source for a device-qualified translation profile.
@@ -154,13 +157,16 @@ pub fn host_rt_initialized() -> bool {
     HOST_RT.load(std::sync::atomic::Ordering::Acquire) & HOST_INITIALIZED != 0
 }
 
+fn software_rt() -> bool {
+    static SOFTWARE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SOFTWARE.get_or_init(|| std::env::var("LARP_SOFTWARE_RT").is_ok_and(|v| matches!(v.trim(), "1" | "on")))
+}
+
 /// Whether listed walks become host ray queries. Offline translation assumes tier 1.1
 /// and emits SM 6.6 unless an explicit device profile has been installed.
 pub fn host_ray_queries() -> bool {
-    static SOFTWARE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let software = *SOFTWARE.get_or_init(|| std::env::var("LARP_SOFTWARE_RT").is_ok_and(|v| matches!(v.trim(), "1" | "on")));
     let host = HOST_RT.load(std::sync::atomic::Ordering::Acquire);
-    !software && (host & HOST_INITIALIZED == 0 || host & HOST_RAY_QUERIES != 0)
+    !software_rt() && (host & HOST_INITIALIZED == 0 || host & HOST_RAY_QUERIES != 0)
 }
 
 /// Whether extended RT translations fetch triangle positions from the acceleration structure.
@@ -6287,7 +6293,7 @@ fn picked(inst: &Inst, scc: bool, wave64: bool, vgprs: u16) -> Result<Inst, &'st
 /// passes; the outcome is logged by program.
 pub fn substituted(c: &crate::Container, native: &crate::NativeProgram, p: &Program) -> Option<Program> {
     let _zone = larp_tracy::zone!("shader: ray-query sites");
-    if !host_ray_queries() {
+    if software_rt() || (!host_ray_queries() && !host_no_rt()) {
         return None;
     }
     let hash = super::by_hash::hash(c);
