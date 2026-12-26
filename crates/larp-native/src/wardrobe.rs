@@ -54,8 +54,8 @@ const HAT: u32 = 0x851e_bbd3;
 const HEADPHONES: u32 = 0x84c9_a47f;
 /// Not a category: the helmet is no item of the player's, it comes with the bike.
 const HELMET: u32 = 1;
-/// The helmet the wheel offers, unless the vehicle has a note of another one.
-const BIKE_HELMET: u32 = 0x14cf_c80d;
+/// The helmet the wheel offers (32-bit item hash, not an image VA), unless the vehicle has a note of another one.
+const BIKE_HELMET: u32 = 0x14cfc80d;
 const HELMET_NOTE: u32 = 0x0d0e_13aa;
 /// What the script takes out together with a helmet.
 const WITH_HELMET: u32 = 0x2558_4db6;
