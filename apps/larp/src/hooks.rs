@@ -2761,9 +2761,14 @@ fn maybe_log_grc_flush_verify(total: u64) {
 fn record_native_flush_call() {
     let calls = GRC_FLUSH_NATIVE_CALLS.fetch_add(1, Ordering::Relaxed) + 1;
     if (calls & 0xFFFF) == 0 {
+        let snap = larp_hle::modules::d3d12x::grc_flush::log_snapshot("native_progress");
         tracing::info!(
             target: "larp::grc_flush",
             grc_flush_native_calls = calls,
+            grc_flush_native_draws = snap.grc_flush_native_draws,
+            direct_sm66_draws_dispatched = snap.direct_sm66_draws_dispatched,
+            direct_manifest_hits = snap.direct_manifest_hits,
+            direct_manifest_misses = snap.direct_manifest_misses,
             "grc_flush native relay progress"
         );
     }
@@ -2822,7 +2827,11 @@ extern "system" fn native_draw_state_thunk(ctx: u64, dirty: u64) -> u64 {
     }
     let orig: extern "system" fn(u64, u64) -> u64 =
         unsafe { std::mem::transmute(ORIG_FLUSH_DRAW_STATE.load(Ordering::Acquire)) };
-    orig(ctx, dirty)
+    let ret = orig(ctx, dirty);
+    if ctx != 0 && larp_hle::modules::d3d12x::grc_flush::direct_sm66_native_enabled() {
+        larp_hle::modules::d3d12x::grc_flush::observe_post_draw_state(ctx);
+    }
+    ret
 }
 
 extern "system" fn native_draw_bindings_thunk(ctx: u64, dirty: u64) -> u64 {

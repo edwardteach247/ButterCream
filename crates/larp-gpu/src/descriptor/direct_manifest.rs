@@ -31,6 +31,142 @@ pub struct DirectManifestRecord {
     pub plan: DirectManifestPlan,
 }
 
+/// Compact stack-allocated set of up to 4 stage shader hashes bound to a
+/// RAGE `grcProgram` / `ID3D12PipelineState` (ordered primary-stage first:
+/// PS before VS/MS for graphics, CS for compute).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ProgramShaderHashes {
+    pub hashes: [u64; 4],
+    pub len: u8,
+}
+
+impl ProgramShaderHashes {
+    #[inline(always)]
+    pub const fn new() -> Self {
+        Self {
+            hashes: [0; 4],
+            len: 0,
+        }
+    }
+
+    #[inline(always)]
+    pub fn push(&mut self, hash: u64) {
+        if hash == 0 || usize::from(self.len) >= self.hashes.len() {
+            return;
+        }
+        let cur = &self.hashes[..usize::from(self.len)];
+        if cur.contains(&hash) {
+            return;
+        }
+        self.hashes[usize::from(self.len)] = hash;
+        self.len += 1;
+    }
+
+    #[inline(always)]
+    pub fn as_slice(&self) -> &[u64] {
+        &self.hashes[..usize::from(self.len)]
+    }
+
+    #[inline(always)]
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+
+/// Sharded `program_ptr -> ProgramShaderHashes` & `(pso_ptr, epoch) -> ProgramShaderHashes`
+/// resolver cache eliminating per-draw `grcProgram` pointer vs `shader_hash` mismatches.
+pub struct ProgramHashCache {
+    by_program: Box<[RwLock<HashMap<u64, ProgramShaderHashes>>]>,
+    by_pso: Box<[RwLock<HashMap<u64, (u64, ProgramShaderHashes)>>]>,
+    program_entries: AtomicU64,
+    pso_entries: AtomicU64,
+}
+
+impl Default for ProgramHashCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ProgramHashCache {
+    pub fn new() -> Self {
+        Self {
+            by_program: (0..DIRECT_MANIFEST_SHARDS)
+                .map(|_| RwLock::new(HashMap::new()))
+                .collect(),
+            by_pso: (0..DIRECT_MANIFEST_SHARDS)
+                .map(|_| RwLock::new(HashMap::new()))
+                .collect(),
+            program_entries: AtomicU64::new(0),
+            pso_entries: AtomicU64::new(0),
+        }
+    }
+
+    #[inline]
+    pub fn register_program(&self, program_ptr: u64, hashes: ProgramShaderHashes) {
+        if program_ptr == 0 || hashes.is_empty() {
+            return;
+        }
+        let idx = shard_index(program_ptr);
+        let mut shard = self.by_program[idx]
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        if shard.insert(program_ptr, hashes).is_none() {
+            self.program_entries.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    pub fn register_pso_and_program(
+        &self,
+        program_ptr: u64,
+        pso_ptr: u64,
+        epoch: u64,
+        hashes: ProgramShaderHashes,
+    ) {
+        if hashes.is_empty() {
+            return;
+        }
+        if pso_ptr != 0 {
+            let idx = shard_index(pso_ptr);
+            let mut shard = self.by_pso[idx].write().unwrap_or_else(|e| e.into_inner());
+            if shard.insert(pso_ptr, (epoch, hashes)).is_none() {
+                self.pso_entries.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        if program_ptr != 0 {
+            self.register_program(program_ptr, hashes);
+        }
+    }
+
+    #[inline]
+    pub fn lookup_pso(&self, pso_ptr: u64, epoch: u64) -> Option<ProgramShaderHashes> {
+        if pso_ptr == 0 || self.pso_entries.load(Ordering::Relaxed) == 0 {
+            return None;
+        }
+        let idx = shard_index(pso_ptr);
+        let entry = self.by_pso[idx]
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&pso_ptr)
+            .copied()?;
+        (entry.0 == epoch).then_some(entry.1)
+    }
+
+    #[inline]
+    pub fn lookup_program(&self, program_ptr: u64) -> Option<ProgramShaderHashes> {
+        if program_ptr == 0 || self.program_entries.load(Ordering::Relaxed) == 0 {
+            return None;
+        }
+        let idx = shard_index(program_ptr);
+        self.by_program[idx]
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&program_ptr)
+            .copied()
+    }
+}
+
 #[inline(always)]
 fn stage_to_direct(stage: HwStage) -> DirectStage {
     match stage {
@@ -207,12 +343,95 @@ impl DirectManifestCache {
         self.lookup_record(shader_hash, counters)
             .map(|r| Arc::clone(&r.manifest))
     }
+
+    /// Searches an ordered slice of stage shader hashes (e.g. `[PS, VS]` or `[CS]`),
+    /// recording a single hit when any stage has a registered manifest and a single
+    /// miss only when none of the pipeline's stages is registered. Empty slices
+    /// fail closed without polluting `direct_manifest_misses`.
+    #[inline]
+    pub fn lookup_first_record(
+        &self,
+        hashes: &[u64],
+        counters: &GrcFlushCounters,
+    ) -> Option<Arc<DirectManifestRecord>> {
+        if hashes.is_empty() {
+            return None;
+        }
+        if self.registered_count.load(Ordering::Relaxed) == 0 {
+            counters
+                .direct_manifest_misses
+                .fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+        for &shader_hash in hashes {
+            if shader_hash == 0 {
+                continue;
+            }
+            let idx = shard_index(shader_hash);
+            if let Some(found) = self.shards[idx]
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&shader_hash)
+                .cloned()
+            {
+                counters.direct_manifest_hits.fetch_add(1, Ordering::Relaxed);
+                return Some(found);
+            }
+        }
+        counters
+            .direct_manifest_misses
+            .fetch_add(1, Ordering::Relaxed);
+        None
+    }
 }
 
 #[inline]
 fn global_cache() -> &'static DirectManifestCache {
     static CACHE: OnceLock<DirectManifestCache> = OnceLock::new();
     CACHE.get_or_init(DirectManifestCache::new)
+}
+
+#[inline]
+fn global_program_cache() -> &'static ProgramHashCache {
+    static CACHE: OnceLock<ProgramHashCache> = OnceLock::new();
+    CACHE.get_or_init(ProgramHashCache::new)
+}
+
+/// Registers a guest `grcProgram` / `grcComputeProgram` pointer -> stage shader
+/// hashes mapping in the global sharded cache.
+#[inline]
+pub fn register_program_shader_hashes(program_ptr: u64, hashes: ProgramShaderHashes) {
+    global_program_cache().register_program(program_ptr, hashes);
+}
+
+/// Registers both `(pso_ptr, epoch)` and `program_ptr` -> stage shader hashes.
+#[inline]
+pub fn register_pso_program_shader_hashes(
+    program_ptr: u64,
+    pso_ptr: u64,
+    epoch: u64,
+    hashes: ProgramShaderHashes,
+) {
+    global_program_cache().register_pso_and_program(program_ptr, pso_ptr, epoch, hashes);
+}
+
+/// Looks up cached stage shader hashes for a live `ID3D12PipelineState*` at `epoch`.
+#[inline]
+pub fn lookup_pso_shader_hashes(pso_ptr: u64, epoch: u64) -> Option<ProgramShaderHashes> {
+    global_program_cache().lookup_pso(pso_ptr, epoch)
+}
+
+/// Looks up cached stage shader hashes for a guest `grcProgram` / `grcComputeProgram`.
+#[inline]
+pub fn lookup_program_shader_hashes(program_ptr: u64) -> Option<ProgramShaderHashes> {
+    global_program_cache().lookup_program(program_ptr)
+}
+
+/// Looks up the first registered [`DirectManifestRecord`] across `hashes` (ordered
+/// primary-stage first) without emitting false misses for unregistered sibling stages.
+#[inline]
+pub fn lookup_direct_manifest_for_hashes(hashes: &[u64]) -> Option<Arc<DirectManifestRecord>> {
+    global_cache().lookup_first_record(hashes, super::counters())
 }
 
 /// Registers a [`DirectBindingManifest`] in the global sharded cache keyed by `shader_hash`.
@@ -413,5 +632,43 @@ mod tests {
         assert_eq!(resolved.srv_heap_slots, vec![(4, 900_001, false)]);
         assert_eq!(counts.cbvs_bound, 1);
         let _ = tbl.release(view_key);
+    }
+
+    #[test]
+    fn program_hash_cache_resolves_multi_stage_manifests_with_zero_misses() {
+        let manifests = DirectManifestCache::new();
+        let prog_cache = ProgramHashCache::new();
+        let counters = GrcFlushCounters::new();
+
+        let ps_hash = parse_shader_hash_hex("2372f66e8b65736f").unwrap();
+        let vs_hash = parse_shader_hash_hex("1122334455667788").unwrap();
+        let _ = manifests.register(ps_hash, test_manifest(), &counters);
+
+        let mut hashes = ProgramShaderHashes::new();
+        hashes.push(ps_hash);
+        hashes.push(vs_hash);
+        hashes.push(ps_hash); // deduped
+        assert_eq!(hashes.as_slice(), &[ps_hash, vs_hash]);
+
+        let prog_ptr = 0x0000_023A_4F18_C040_u64;
+        let pso_ptr = 0x0000_023A_5000_1000_u64;
+        prog_cache.register_pso_and_program(prog_ptr, pso_ptr, 7, hashes);
+
+        // Epoch match succeeds; stale epoch invalidates `pso_ptr` cleanly while `prog_ptr` remains valid.
+        assert_eq!(prog_cache.lookup_pso(pso_ptr, 7), Some(hashes));
+        assert_eq!(prog_cache.lookup_pso(pso_ptr, 8), None);
+        assert_eq!(prog_cache.lookup_program(prog_ptr), Some(hashes));
+
+        // Multi-stage lookup finds registered PS manifest with 0 misses (even though VS isn't registered).
+        let rec = manifests
+            .lookup_first_record(hashes.as_slice(), &counters)
+            .expect("PS manifest hit");
+        assert_eq!(rec.shader_hash, ps_hash);
+        assert_eq!(counters.direct_manifest_hits.load(Ordering::Relaxed), 1);
+        assert_eq!(counters.direct_manifest_misses.load(Ordering::Relaxed), 0);
+
+        // Empty slice fails closed without recording a spurious miss.
+        assert!(manifests.lookup_first_record(&[], &counters).is_none());
+        assert_eq!(counters.direct_manifest_misses.load(Ordering::Relaxed), 0);
     }
 }
