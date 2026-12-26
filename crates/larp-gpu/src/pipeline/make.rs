@@ -11584,12 +11584,16 @@ mod tests {
 
     #[test]
     fn next_with_hydration_parks_non_burst_worker_immediately_outside_burst() {
-        // When `HOLD`/`AT_PHASES`/`OFFLINE_PRECOMPILE` are all false, a startup-only
-        // worker (`park_non_burst=true`) must immediately return `None` from
-        // `next_with_hydration` instead of staying on `AVAILABLE` and stealing
-        // post-HOLD `bg_workers` slots from `0..in_play`.
-        assert!(!full_compile_burst());
-        assert!(next_with_hydration(999, false, true, None).is_none());
+        // When `HOLD`/`AT_PHASES`/`OFFLINE_PRECOMPILE` are all false and the world has
+        // entered (`!in_fast_menu_boost()`), a startup-only worker (`park_non_burst=true`)
+        // must immediately return `None` from `next_with_hydration` instead of staying
+        // on `AVAILABLE` and stealing post-HOLD `bg_workers` slots from `0..in_play`.
+        let prev_entered = WORLD_ENTERED.swap(true, Ordering::Relaxed);
+        let burst = full_compile_burst();
+        let next = next_with_hydration(999, false, true, None);
+        WORLD_ENTERED.store(prev_entered, Ordering::Relaxed);
+        assert!(!burst);
+        assert!(next.is_none());
     }
 
     #[test]

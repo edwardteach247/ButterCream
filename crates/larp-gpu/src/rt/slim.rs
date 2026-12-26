@@ -1064,18 +1064,29 @@ mod tests {
         let done_fence = Arc::new(AtomicU64::new(42));
         let pending_fence = Arc::new(AtomicU64::new(0));
         let lost_fence = Arc::new(AtomicU64::new(u64::MAX));
-        let check = |has_new: bool, armed: bool, fence: Option<&Arc<AtomicU64>>| {
+        // Without a live D3D12 compute queue, `buildq::is_fence_done` fails closed (`false`).
+        assert!(!buildq::is_fence_done(&pending_fence));
+        assert!(!buildq::is_fence_done(&lost_fence));
+        assert!(!buildq::is_fence_done(&done_fence));
+
+        // Pure fence-value predicate matching `buildq::is_fence_done` when GPU completed >= 42.
+        let fence_done = |f: &AtomicU64, completed: u64| {
+            let v = f.load(Ordering::Acquire);
+            v != 0 && v != u64::MAX && completed >= v
+        };
+        let check = |has_new: bool, armed: bool, fence: Option<&Arc<AtomicU64>>, completed: u64| {
             has_new
                 && match fence {
-                    Some(f) => buildq::is_fence_done(f),
+                    Some(f) => fence_done(f, completed),
                     None => armed,
                 }
         };
-        assert!(!check(false, true, Some(&done_fence)));
-        assert!(!check(true, false, None));
-        assert!(check(true, true, None));
-        assert!(!check(true, true, Some(&pending_fence)));
-        assert!(!check(true, true, Some(&lost_fence)));
-        assert!(check(true, false, Some(&done_fence)));
+        assert!(!check(false, true, Some(&done_fence), 42));
+        assert!(!check(true, false, None, 42));
+        assert!(check(true, true, None, 42));
+        assert!(!check(true, true, Some(&pending_fence), 42));
+        assert!(!check(true, true, Some(&lost_fence), 42));
+        assert!(!check(true, false, Some(&done_fence), 41));
+        assert!(check(true, false, Some(&done_fence), 42));
     }
 }

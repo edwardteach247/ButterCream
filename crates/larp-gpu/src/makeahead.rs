@@ -92,7 +92,7 @@ fn wanted(flags: u32, in_pool: bool) -> bool {
 /// Whether card memory headroom permits pre-creating another texture.
 #[inline]
 fn room(figures: Option<(u64, u64)>) -> bool {
-    figures.is_none_or(|(used, target)| used.saturating_add(ROOM) <= target)
+    figures.is_none_or(|(used, target)| target.saturating_sub(used) >= ROOM)
 }
 
 /// Enqueues newly created title texture `this` (flags `flags`, backing VA `address`)

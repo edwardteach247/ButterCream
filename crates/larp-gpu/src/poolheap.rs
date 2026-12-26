@@ -5125,7 +5125,7 @@ mod tests {
     #[test]
     fn rg_transient_alias_packs_disjoint_and_excludes_dlss_rr_rgba8() {
         use super::{
-            ALIAS_SAVED_BYTES, RgTransientInterval, is_dlss_rr_gbuffer_excluded,
+            ALIAS_SAVED_BYTES, RgTransientInterval, is_dlss_rr_gbuffer_excluded_for,
             pack_rg_transient_intervals, parse_rg_transient_alias, poolheap_alias_saved_mib,
         };
         use windows::Win32::Graphics::Direct3D12::{
@@ -5142,17 +5142,23 @@ mod tests {
 
         let rgba8 = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 1920,
+            Height: 1080,
             Format: DXGI_FORMAT_R8G8B8A8_UNORM,
             ..Default::default()
         };
         let r11 = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 1920,
+            Height: 1080,
             Format: DXGI_FORMAT_R11G11B10_FLOAT,
             ..Default::default()
         };
-        assert!(is_dlss_rr_gbuffer_excluded(&rgba8, true));
-        assert!(!is_dlss_rr_gbuffer_excluded(&rgba8, false));
-        assert!(!is_dlss_rr_gbuffer_excluded(&r11, true));
+        assert!(is_dlss_rr_gbuffer_excluded_for(&rgba8, true, Some([1920, 1080]), false));
+        assert!(is_dlss_rr_gbuffer_excluded_for(&rgba8, true, None, false));
+        assert!(!is_dlss_rr_gbuffer_excluded_for(&rgba8, true, Some([1920, 1080]), true));
+        assert!(!is_dlss_rr_gbuffer_excluded_for(&rgba8, false, Some([1920, 1080]), false));
+        assert!(!is_dlss_rr_gbuffer_excluded_for(&r11, true, Some([1920, 1080]), false));
 
         let mib = |n: u64| n << 20;
         let items = [

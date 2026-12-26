@@ -1955,6 +1955,8 @@ mod tests {
         assert!(persistent_bindless_slot_count() >= 1);
 
         // Quarantined release holds slot for 6 frames before reuse.
+        // Flush any stale quarantined slots left by earlier unit tests before frame 1_000.
+        let _ = tbl.reclaim_quarantined(999);
         let _ = tbl
             .release_quarantined(view_a, 1_000)
             .expect("release quarantined");

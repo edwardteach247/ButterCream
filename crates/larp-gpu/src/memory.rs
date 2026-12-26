@@ -1699,8 +1699,8 @@ mod tests {
         assert!(retry3.is_empty());
         assert_eq!(hits3, 0);
 
-        // Public register/unregister roundtrip.
-        let d = 0x99_0000_0000u64;
+        // Public register/unregister roundtrip (within 128 GiB MEMORY_PAGES * PAGE window).
+        let d = 0x10_0000_0000u64;
         register_slab(d, 0x4000); // below PAGE -> ignored
         assert!(!PREREG_SLABS.lock().unwrap().iter().any(|s| s.start == d));
         register_slab(d, PAGE);
@@ -1727,7 +1727,7 @@ mod tests {
 
     #[test]
     fn pre_register_slab_eliminates_reactive_faults_on_registered_range() {
-        let slab = 0x88_0000_0000u64;
+        let slab = 0x12_0000_0000u64;
         // Out-of-bounds, zero, and sub-page inputs are rejected cleanly.
         pre_register_slab(0, PAGE);
         pre_register_slab(slab, PAGE - 1);
