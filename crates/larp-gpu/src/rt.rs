@@ -3881,7 +3881,24 @@ static LIVE_TABLE_FULL_REBUILDS: AtomicU64 = AtomicU64::new(0);
 /// Page size for dirty-tracked RT live table pages (4 MiB, matching `LIVE_CHUNK_SHIFT`).
 const LIVE_TABLE_PAGE_BYTES: u64 = 1u64 << LIVE_CHUNK_SHIFT;
 /// Maximum dirty 4 MiB keyspace pages patched incrementally before falling back to full rebuild.
-const LIVE_TABLE_INCREMENTAL_MAX_PAGES: usize = 16;
+const LIVE_TABLE_INCREMENTAL_MAX_PAGES: usize = 64;
+
+/// Pure decision helper checking whether a dirty-page batch stays within the
+/// incremental page cap (`<= LIVE_TABLE_INCREMENTAL_MAX_PAGES`) and 50% hash-table
+/// load-factor ceiling given the upper bound on net peak entry growth.
+#[inline]
+const fn live_table_incremental_allows(
+    dirty_pages_len: usize,
+    live_entries: usize,
+    peak_growth_upper: usize,
+    cur_cap: usize,
+) -> bool {
+    dirty_pages_len <= LIVE_TABLE_INCREMENTAL_MAX_PAGES
+        && live_entries
+            .saturating_add(peak_growth_upper)
+            .saturating_mul(2)
+            <= cur_cap
+}
 
 /// Stage 0 counters for 4 MiB dirty-paged RT live-table updates: `(updated, skipped_clean)`.
 pub(crate) fn live_page_stats() -> (u64, u64) {
@@ -4860,7 +4877,8 @@ fn upload_live_tables(table: &[u64], offsets: &[u32]) -> Option<LiveGpu> {
 }
 
 /// Incrementally patches only dirty 4 MiB BLAS pages in [`LIVE_HASH_CACHE`] when table
-/// capacity remains within `[12.5%, 50%]` load factor and `dirty_updates.len() <= 16`.
+/// capacity remains within `[12.5%, 50%]` load factor and
+/// `dirty_updates.len() <= LIVE_TABLE_INCREMENTAL_MAX_PAGES`.
 /// Keeps the CPU page mirror warm even across transient `!pending_empty` frames (returning
 /// `None` so per-list `resolve_pending_rows` runs safely without poisoning subsequent frames!).
 /// Lock order: acquired strictly AFTER `MAP`/`DIRTY_BUCKETS`/`LIVE_CHUNKS`.
@@ -4902,16 +4920,22 @@ fn upload_live_tables_paged(
                 return Some(gpu);
             }
             Some(updates) if updates.len() <= LIVE_TABLE_INCREMENTAL_MAX_PAGES => {
-                let added_upper: usize = updates
+                // Each dirty page removes its `old_n` entries before inserting `new_n`, so
+                // peak occupancy across the batch is bounded by `live_entries + sum(max(0, new_n - old_n))`.
+                let peak_growth_upper: usize = updates
                     .iter()
-                    .map(|(_, nc)| nc.as_ref().map_or(0, |c| c.offsets.len()))
+                    .map(|(bucket, nc)| {
+                        let old_n = cache.pages.get(bucket).map_or(0, |c| c.offsets.len());
+                        let new_n = nc.as_ref().map_or(0, |c| c.offsets.len());
+                        new_n.saturating_sub(old_n)
+                    })
                     .sum();
-                if cache
-                    .live_entries
-                    .saturating_add(added_upper)
-                    .saturating_mul(2)
-                    <= cur_cap
-                {
+                if live_table_incremental_allows(
+                    updates.len(),
+                    cache.live_entries,
+                    peak_growth_upper,
+                    cur_cap,
+                ) {
                     cache.dirty_slot_pages.clear();
                     let mut patched_pages = 0u64;
                     let mut ok = true;
@@ -4997,7 +5021,7 @@ fn upload_live_tables_paged(
         }
     }
 
-    // Full rebuild path: initial build, resize/shrink, >16 dirty pages, or unexpected overflow.
+    // Full rebuild path: initial build, resize/shrink, >LIVE_TABLE_INCREMENTAL_MAX_PAGES dirty pages, or overflow.
     cache.dirty_slot_pages.clear();
     let LiveHashPageCache {
         htable,
@@ -22519,7 +22543,164 @@ mod live_parts_tests {
         assert_eq!(dirty.dirty_count(), 1);
         assert_eq!(dirty.take_dirty_pages(), vec![0]);
         assert_eq!(dirty.dirty_count(), 0);
+    }
 
+    #[test]
+    fn ns3_4_2_live_table_incremental_up_to_64_dirty_pages_and_full_fallback_above_64() {
+        use std::collections::BTreeMap;
+        use super::{
+            DirtyPageBitset, LIVE_CHUNK_SHIFT, LIVE_TABLE_INCREMENTAL_MAX_PAGES,
+            fill_live_hash_table, live_table_incremental_allows,
+            patch_live_hash_table_page_entries, rt_hash_mix,
+        };
+
+        assert_eq!(LIVE_TABLE_INCREMENTAL_MAX_PAGES, 64);
+
+        // 1. Streaming bursts touching 17..=64 dirty pages stay incremental; >64 falls back cleanly.
+        assert!(live_table_incremental_allows(16, 1024, 16, 4096));
+        assert!(live_table_incremental_allows(17, 1024, 17, 4096));
+        assert!(live_table_incremental_allows(48, 1024, 48, 4096));
+        assert!(live_table_incremental_allows(64, 1024, 64, 4096));
+        assert!(
+            !live_table_incremental_allows(65, 1024, 65, 4096),
+            "dirty_pages > 64 must fall back to full rebuild"
+        );
+        // Load-factor ceiling (>50%) still falls back cleanly even when dirty_pages <= 64.
+        assert!(!live_table_incremental_allows(32, 2000, 100, 4096));
+
+        // 2. End-to-end 64-dirty-page burst incremental patch parity vs fresh full rebuild
+        //    (with 80 total 4 MiB pages x 8 entries = 640 entries, cap = 2048).
+        let make_chunk = |map: &BTreeMap<u64, (u64, u32)>, page: u64| -> (Vec<u64>, Vec<u32>) {
+            let lo = page << LIVE_CHUNK_SHIFT;
+            let hi = (page + 1) << LIVE_CHUNK_SHIFT;
+            let mut t = Vec::new();
+            let mut o = Vec::new();
+            for (&k, &(gpu, off)) in map.range(lo..hi) {
+                t.push(k);
+                t.push(gpu);
+                o.push(off);
+            }
+            (t, o)
+        };
+        let lookup = |ht: &[u64], ho: &[u32], mask: u32, key: u64| -> Option<(u64, u32)> {
+            let mut slot = (rt_hash_mix(key as u32, (key >> 32) as u32) & mask) as usize;
+            for _ in 0..=(mask as usize) {
+                let k = ht[2 * slot];
+                if k == key {
+                    return Some((ht[2 * slot + 1], ho[slot]));
+                }
+                if k == 0 {
+                    return None;
+                }
+                slot = (slot + 1) & (mask as usize);
+            }
+            None
+        };
+
+        let mut model: BTreeMap<u64, (u64, u32)> = BTreeMap::new();
+        for p in 0..80u64 {
+            for i in 0..8u64 {
+                let k = (p << LIVE_CHUNK_SHIFT) + (i + 1) * 0x1000;
+                model.insert(k, (0x8000_0000 + k, (p * 16 + i) as u32));
+            }
+        }
+        let mut init_t = Vec::with_capacity(model.len() * 2);
+        let mut init_o = Vec::with_capacity(model.len());
+        for (&k, &(g, off)) in &model {
+            init_t.push(k);
+            init_t.push(g);
+            init_o.push(off);
+        }
+        let mut inc_ht = Vec::new();
+        let mut inc_ho = Vec::new();
+        let mask = fill_live_hash_table(&init_t, &init_o, &mut inc_ht, &mut inc_ho);
+        let cur_cap = inc_ho.len();
+        assert_eq!(cur_cap, 2048); // 640 * 2 = 1280 -> 2048
+
+        let mut page_cache: BTreeMap<u64, (Vec<u64>, Vec<u32>)> =
+            (0..80u64).map(|p| (p, make_chunk(&model, p))).collect();
+        let mut live_entries = model.len();
+
+        // Mutate exactly 64 pages in one burst: remove 1, update 1, add 2 per page (net +1/page = +64).
+        let dirty_pages: Vec<u64> = (0..64u64).collect();
+        for &p in &dirty_pages {
+            let k_del = (p << LIVE_CHUNK_SHIFT) + 0x1000;
+            let k_upd = (p << LIVE_CHUNK_SHIFT) + 0x2000;
+            let k_add1 = (p << LIVE_CHUNK_SHIFT) + 0x9000;
+            let k_add2 = (p << LIVE_CHUNK_SHIFT) + 0xA000;
+            model.remove(&k_del);
+            model.insert(k_upd, (0xC000_0000 + k_upd, 999));
+            model.insert(k_add1, (0xD000_0000 + k_add1, 1001));
+            model.insert(k_add2, (0xD000_0000 + k_add2, 1002));
+        }
+
+        let new_chunks: Vec<(u64, Vec<u64>, Vec<u32>)> = dirty_pages
+            .iter()
+            .map(|&p| {
+                let (nt, no) = make_chunk(&model, p);
+                (p, nt, no)
+            })
+            .collect();
+        let peak_growth_upper: usize = new_chunks
+            .iter()
+            .map(|(p, _, no)| no.len().saturating_sub(page_cache[p].1.len()))
+            .sum();
+        assert_eq!(peak_growth_upper, 64);
+        assert!(
+            live_table_incremental_allows(new_chunks.len(), live_entries, peak_growth_upper, cur_cap),
+            "64 dirty pages with +64 net growth must stay incremental"
+        );
+
+        let mut slot_dirty = DirtyPageBitset::default();
+        let mut patched = 0usize;
+        for (p, nt, no) in new_chunks {
+            let (ot, oo) = &page_cache[&p];
+            let (changed, delta) = patch_live_hash_table_page_entries(
+                &mut inc_ht,
+                &mut inc_ho,
+                mask,
+                ot,
+                oo,
+                &nt,
+                &no,
+                &mut slot_dirty,
+            )
+            .expect("64-page incremental patch must succeed");
+            assert!(changed);
+            assert_eq!(delta, 1);
+            live_entries = live_entries.checked_add_signed(delta).unwrap();
+            patched += 1;
+            page_cache.insert(p, (nt, no));
+        }
+        assert_eq!(patched, 64);
+        assert_eq!(live_entries, model.len());
+        assert!(slot_dirty.dirty_count() >= 1);
+
+        // Full reference table parity check across all 80 pages (64 dirty + 16 untouched).
+        let mut ref_t = Vec::with_capacity(model.len() * 2);
+        let mut ref_o = Vec::with_capacity(model.len());
+        for (&k, &(g, off)) in &model {
+            ref_t.push(k);
+            ref_t.push(g);
+            ref_o.push(off);
+        }
+        let mut ref_ht = Vec::new();
+        let mut ref_ho = Vec::new();
+        let ref_mask = fill_live_hash_table(&ref_t, &ref_o, &mut ref_ht, &mut ref_ho);
+        for p in 0..80u64 {
+            for s in 1..=10u64 {
+                let k = (p << LIVE_CHUNK_SHIFT) + s * 0x1000;
+                assert_eq!(
+                    lookup(&inc_ht, &inc_ho, mask, k),
+                    lookup(&ref_ht, &ref_ho, ref_mask, k),
+                    "64-page burst parity mismatch at page={p} key={k:#x}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ns3_4_2_w20c8_idle_slab_borrow_helper() {
         // 3. W20C-8 idle slab borrow helper + kill-switch parser.
         assert!(super::parse_rt_idle_slab_borrow(None));
         assert!(super::parse_rt_idle_slab_borrow(Some("1")));
