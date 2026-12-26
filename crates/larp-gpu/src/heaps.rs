@@ -948,9 +948,15 @@ const fn pc_spare_limit_for(
 }
 
 #[inline]
+fn pc_commit_headroom() -> Option<u64> {
+    let raw = crate::host::system_commit().map(|(used, limit)| limit.saturating_sub(used));
+    crate::commit_pressure::usable_headroom_bytes(raw)
+}
+
+#[inline]
 fn pc_spare_limit() -> usize {
     let commit = crate::commit_pressure::current();
-    let headroom = crate::host::system_commit().map(|(used, limit)| limit.saturating_sub(used));
+    let headroom = pc_commit_headroom();
     let avail_ram = crate::host::available_physical_ram();
     pc_spare_limit_for(commit, headroom, avail_ram)
 }
@@ -1753,7 +1759,7 @@ pub(crate) fn trim_idle(now: u64) {
     let card_over_target = crate::cardmem::over_target();
     let urgent_trim = crate::cardmem::take_urgent_trim();
     let commit = crate::commit_pressure::current();
-    let commit_headroom = crate::host::system_commit().map(|(used, limit)| limit.saturating_sub(used));
+    let commit_headroom = pc_commit_headroom();
     let avail_ram = crate::host::available_physical_ram();
     let pc_limit = pc_spare_limit_for(commit, commit_headroom, avail_ram);
     let upload_calm = calm_upload_for(
@@ -1898,7 +1904,7 @@ pub(crate) fn offer_idle_pc_spares() {
     let now = crate::host::now_ms();
     let kinds = [Kind::Upload as usize, Kind::ReadBack as usize, Kind::Shared as usize];
     let commit = crate::commit_pressure::current();
-    let commit_headroom = crate::host::system_commit().map(|(used, limit)| limit.saturating_sub(used));
+    let commit_headroom = pc_commit_headroom();
     let avail_ram = crate::host::available_physical_ram();
     let pc_limit = pc_spare_limit_for(commit, commit_headroom, avail_ram);
     let upload_calm = calm_upload_for(
