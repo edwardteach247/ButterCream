@@ -964,7 +964,14 @@ fn finish_look_refresh(refresh: LookRefresh) {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .observe(s);
             let focused = process_focused_cached(refresh.now_ms);
-            crate::texheap::note_focus_and_pressure_tick(refresh.now_ms, focused, local_75 || shared_75);
+            let tick_ms = crate::host::now_ms();
+            let pressure_75 = local_75 || shared_75;
+            crate::texheap::note_focus_and_pressure_tick(tick_ms, focused, pressure_75);
+            crate::heaps::note_focus_and_pressure_tick(tick_ms, focused, pressure_75);
+            static WAS_FOCUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+            if WAS_FOCUSED.swap(focused, Relaxed) && !focused {
+                crate::pager::on_focus_lost();
+            }
             trim::tick(s);
         }
     }

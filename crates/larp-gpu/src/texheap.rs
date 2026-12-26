@@ -47,8 +47,9 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_BARRIER_LAYOUT, D3D12_CLEAR_VALUE, D3D12_HEAP_DESC, D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES,
     D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES, D3D12_HEAP_FLAG_CREATE_NOT_ZEROED,
     D3D12_HEAP_FLAG_DENY_NON_RT_DS_TEXTURES, D3D12_HEAP_FLAG_DENY_RT_DS_TEXTURES, D3D12_HEAP_FLAGS,
-    D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DESC1,
-    D3D12_RESOURCE_STATES, ID3D12Device10, ID3D12Heap, ID3D12Resource,
+    D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESIDENCY_PRIORITY_NORMAL, D3D12_RESOURCE_DESC,
+    D3D12_RESOURCE_DESC1, D3D12_RESOURCE_STATES, ID3D12Device1, ID3D12Device10, ID3D12Heap, ID3D12Pageable,
+    ID3D12Resource,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter, IDXGIFactory4};
@@ -899,9 +900,16 @@ struct SpareSpec {
     flags: u32,
 }
 
+struct SpareHeap {
+    heap: ID3D12Heap,
+    /// True once `larp-texheap-warm` demoted this cold non-RT/DS spare heap to
+    /// `D3D12_RESIDENCY_PRIORITY_LOW` so WDDM evicts idle spares before live pools.
+    cold_demoted: bool,
+}
+
 struct SpareBucket {
     spec: SpareSpec,
-    heaps: Vec<ID3D12Heap>,
+    heaps: Vec<SpareHeap>,
     in_flight: usize,
     demand_refill: bool,
     last_used_ms: u64,
@@ -913,6 +921,46 @@ static SPARE_FOCUS_LOST_AT_MS: AtomicU64 = AtomicU64::new(0);
 static SPARE_PRESSURE_75: AtomicBool = AtomicBool::new(false);
 static SPARE_UNFOCUSED_TRIM_DONE: AtomicBool = AtomicBool::new(false);
 static SPARE_IDLE_TICK_MS: AtomicU64 = AtomicU64::new(0);
+static SPARE_COLD_DEMOTED_LOW: AtomicU64 = AtomicU64::new(0);
+
+/// Pure policy returning true when a retained non-RT/DS spare texture heap has
+/// sat idle for `>= 15 s` (`SPARE_IDLE_REAP_MS`) or the process lost focus and
+/// should be demoted to `D3D12_RESIDENCY_PRIORITY_LOW`. RT/DS spare heaps stay
+/// `Critical` so frame-start render targets never stall on WDDM page-in.
+#[inline]
+const fn should_demote_spare_cold(
+    last_used_ms: u64,
+    now_ms: u64,
+    focused: bool,
+    is_rtds_bucket: bool,
+) -> bool {
+    if is_rtds_bucket {
+        return false;
+    }
+    !focused || now_ms.saturating_sub(last_used_ms) >= SPARE_IDLE_REAP_MS
+}
+
+/// Restores a previously `LOW`-demoted non-RT/DS texture spare heap back to
+/// `D3D12_RESIDENCY_PRIORITY_NORMAL` when popped for active allocation.
+/// Must be called strictly outside `pool.state` (never on descriptor heaps).
+fn restore_spare_heap_normal_residency(heap: &ID3D12Heap) {
+    if !crate::residency::enabled() {
+        return;
+    }
+    let Some(host) = crate::host::host_if_initialized() else {
+        return;
+    };
+    let Ok(device1) = host.device.cast::<ID3D12Device1>() else {
+        return;
+    };
+    let Ok(pageable) = heap.cast::<ID3D12Pageable>() else {
+        return;
+    };
+    let objects = [Some(pageable)];
+    let priorities = [D3D12_RESIDENCY_PRIORITY_NORMAL];
+    // SAFETY: one live texture `ID3D12Heap` pageable and one matching priority.
+    let _ = unsafe { device1.SetResidencyPriority(1, objects.as_ptr(), priorities.as_ptr()) };
+}
 
 /// Pure policy returning how many idle heaps to reap from a spare bucket:
 /// - Under local or discrete shared `>75%` pressure: reap excess above `small_floor`
@@ -1101,12 +1149,14 @@ pub(crate) fn small_block_size() -> u64 {
 }
 
 #[inline]
-const fn large_block_size_for_tier(block: u64, ultra_low_blocks: bool, ultra_large_mb_val: u64) -> u64 {
+const fn large_block_size_for_tier(block: u64, tight_large_blocks: bool, ultra_large_mb_val: u64) -> u64 {
     let doubled = block.saturating_mul(2);
-    // On `ultra_low_vram` (<= 4.5 GiB), default the large-pool floor to 16 MiB
-    // even at 8 MiB regular blocks (`LARP_TEXHEAP_ULTRA_LARGE_MB=16..=64`); keep
-    // 64 MiB otherwise. Must mirror `shim.cpp`.
-    let floor = if ultra_low_blocks {
+    // On `ultra_low_vram` (<= 4.5 GiB) and `< 9 GiB @ >= 1440p` (`NS3-2.3`
+    // tight large-block tier), default the large-pool floor to 16 MiB
+    // (`LARP_TEXHEAP_ULTRA_LARGE_MB=16..=64`) so 21..39 MiB render targets and
+    // 9..16 MiB textures don't trap 25..55 MiB slack inside uncompactable 64 MiB
+    // `LARGE_RT_DS_POOL`/`LARGE_NON_RT_POOL` blocks. Must mirror `shim.cpp`.
+    let floor = if tight_large_blocks {
         let mb = if ultra_large_mb_val < 16 {
             16
         } else if ultra_large_mb_val > 64 {
@@ -1130,7 +1180,7 @@ const fn large_block_size_for(block: u64) -> u64 {
 #[inline]
 pub(crate) fn large_block_size() -> u64 {
     let cfg = block_config();
-    large_block_size_for_tier(cfg.block, cfg.ultra_low_blocks, cfg.ultra_large_mb)
+    large_block_size_for_tier(cfg.block, cfg.tight_large_blocks, cfg.ultra_large_mb)
 }
 
 #[inline]
@@ -1549,6 +1599,7 @@ fn log_spare_stats(reason: &'static str) {
         may_grow_denied = SPARE_MAY_GROW_DENIED.load(Ordering::Relaxed),
         create_fail = SPARE_CREATE_FAIL.load(Ordering::Relaxed),
         trim_drops = SPARE_TRIM_DROPS.load(Ordering::Relaxed),
+        cold_demoted_low = SPARE_COLD_DEMOTED_LOW.load(Ordering::Relaxed),
         cooldown_skips = SPARE_COOLDOWN_SKIPS.load(Ordering::Relaxed),
         ultra_demand_refills = SPARE_ULTRA_DEMAND_REFILLS.load(Ordering::Relaxed),
         trim_streak = trim_streak(),
@@ -1703,7 +1754,7 @@ fn spare_pool() -> &'static Arc<SparePool> {
                                             && let Some(h) = b.heaps.pop()
                                         {
                                             dropped_bytes += b.spec.size;
-                                            to_drop.push(h);
+                                            to_drop.push(h.heap);
                                         } else {
                                             if small_floor > 0 && total_heaps > to_drop.len() {
                                                 floor_saved = true;
@@ -1747,7 +1798,7 @@ fn spare_pool() -> &'static Arc<SparePool> {
                                         while b.heaps.len() > cap {
                                             if let Some(h) = b.heaps.pop() {
                                                 dropped_bytes += b.spec.size;
-                                                to_drop.push(h);
+                                                to_drop.push(h.heap);
                                             } else {
                                                 break;
                                             }
@@ -1782,15 +1833,15 @@ fn spare_pool() -> &'static Arc<SparePool> {
                                             && let Some(h) = b.heaps.pop()
                                         {
                                             dropped_bytes += b.spec.size;
-                                            to_drop.push(h);
+                                            to_drop.push(h.heap);
                                         } else {
                                             break;
                                         }
                                     }
                                 }
+                                let now_reap = crate::host::now_ms();
+                                let focused = SPARE_FOCUS_LOST_AT_MS.load(Ordering::Relaxed) == 0;
                                 if should_trim_empty_heaps(crate::host::on_wine()) {
-                                    let now_reap = crate::host::now_ms();
-                                    let focused = SPARE_FOCUS_LOST_AT_MS.load(Ordering::Relaxed) == 0;
                                     let pressure_75 = SPARE_PRESSURE_75.load(Ordering::Relaxed);
                                     let small_floor = small_spare_floor_now();
                                     let commit_critical =
@@ -1809,9 +1860,18 @@ fn spare_pool() -> &'static Arc<SparePool> {
                                         for _ in 0..reap_n {
                                             if let Some(h) = b.heaps.pop() {
                                                 dropped_bytes += b.spec.size;
-                                                to_drop.push(h);
+                                                to_drop.push(h.heap);
                                             }
                                         }
+                                        if (!focused || now_reap.saturating_sub(b.last_used_ms) >= SPARE_COLD_IDLE_MS)
+                                            && b.heaps.is_empty()
+                                            && b.heaps.capacity() > 0
+                                        {
+                                            b.heaps.shrink_to_fit();
+                                        }
+                                    }
+                                    if !focused && st.garbage.is_empty() && st.garbage.capacity() > 0 {
+                                        st.garbage.shrink_to_fit();
                                     }
                                 }
                                 if dropped_bytes > 0 {
@@ -1824,6 +1884,38 @@ fn spare_pool() -> &'static Arc<SparePool> {
                                     arm_trim_cooldown(crate::host::now_ms());
                                     drop(st);
                                     drop(to_drop);
+                                    effective = effective_spare_target();
+                                    st = pool.state.lock().unwrap_or_else(|e| e.into_inner());
+                                    continue;
+                                }
+                                // Demote retained cold non-RT/DS spare heaps (`>= 15 s` idle or
+                                // unfocused) to `D3D12_RESIDENCY_PRIORITY_LOW` strictly outside
+                                // `pool.state` so WDDM evicts idle spares before active heaps.
+                                let mut to_demote: Vec<ID3D12Heap> = Vec::new();
+                                for b in &mut st.buckets {
+                                    if should_demote_spare_cold(b.last_used_ms, now_reap, focused, is_rtds(b.spec)) {
+                                        for entry in &mut b.heaps {
+                                            if !entry.cold_demoted {
+                                                entry.cold_demoted = true;
+                                                to_demote.push(entry.heap.clone());
+                                            }
+                                        }
+                                    }
+                                }
+                                if !to_demote.is_empty() {
+                                    drop(st);
+                                    if let Some(host) = crate::host::host_if_initialized() {
+                                        for heap in &to_demote {
+                                            crate::residency::set_heap(
+                                                &host.device,
+                                                heap,
+                                                crate::residency::Priority::Low,
+                                            );
+                                        }
+                                        SPARE_COLD_DEMOTED_LOW
+                                            .fetch_add(to_demote.len() as u64, Ordering::Relaxed);
+                                    }
+                                    drop(to_demote);
                                     effective = effective_spare_target();
                                     st = pool.state.lock().unwrap_or_else(|e| e.into_inner());
                                     continue;
@@ -2070,7 +2162,7 @@ fn spare_pool() -> &'static Arc<SparePool> {
                                         prewarm_rtds,
                                     )
                                 {
-                                    b.heaps.push(h);
+                                    b.heaps.push(SpareHeap { heap: h, cold_demoted: false });
                                     b.last_used_ms = crate::host::now_ms();
                                     SPARE_BYTES.fetch_add(spec.size, Ordering::Relaxed);
                                     SPARE_WARMED_BY_KIND[spare_kind(spec, regular_block) as usize]
@@ -2168,7 +2260,7 @@ pub extern "C" fn larp_texheap_return_heap(heap: *mut c_void, size: u64, alignme
                 prewarm_rtds,
             )
         {
-            st.buckets[i].heaps.push(heap);
+            st.buckets[i].heaps.push(SpareHeap { heap, cold_demoted: false });
             st.buckets[i].last_used_ms = crate::host::now_ms();
             SPARE_BYTES.fetch_add(spec.size, Ordering::Relaxed);
             SPARE_RECYCLED.fetch_add(1, Ordering::Relaxed);
@@ -2277,7 +2369,10 @@ pub extern "C" fn larp_texheap_take_spare(size: u64, alignment: u64, flags: u32)
         (popped, effective, cap, in_flight)
     };
     match popped {
-        Some(heap) => {
+        Some(entry) => {
+            if entry.cold_demoted {
+                restore_spare_heap_normal_residency(&entry.heap);
+            }
             let hits = SPARE_HITS.fetch_add(1, Ordering::Relaxed) + 1;
             SPARE_HITS_BY_KIND[kind as usize].fetch_add(1, Ordering::Relaxed);
             if hits == 1 {
@@ -2292,7 +2387,7 @@ pub extern "C" fn larp_texheap_take_spare(size: u64, alignment: u64, flags: u32)
             } else if hits.is_multiple_of(32) {
                 log_spare_stats("periodic");
             }
-            heap.into_raw()
+            entry.heap.into_raw()
         }
         None => {
             let misses = SPARE_MISSES.fetch_add(1, Ordering::Relaxed) + 1;
@@ -2749,7 +2844,12 @@ fn parse_block_mb_env(primary: Option<&str>, lnx_alias: Option<&str>) -> Option<
 #[derive(Clone, Copy)]
 struct BlockConfig {
     block: u64,
-    ultra_low_blocks: bool,
+    /// True on `ultra_low_vram` (`<= 4,608 MiB`) OR `< 9 GiB @ >= 1440p`
+    /// (`NS3-2.3`): tells `shim.cpp` to lower the large-pool floor to
+    /// `ultra_large_mb` (`16 MiB` default, `16..=64` via `LARP_TEXHEAP_ULTRA_LARGE_MB`)
+    /// and drop `MinBlockCount` to `0` so 8 GB 1440p/4K never traps `25..55 MiB`
+    /// slack in `64 MiB` `LARGE_RT_DS_POOL`/`LARGE_NON_RT_POOL` blocks.
+    tight_large_blocks: bool,
     ultra_large_mb: u64,
 }
 
@@ -2792,6 +2892,10 @@ fn block_sizes_for_budget_full(
     ultra_large_mb_val: u64,
 ) -> (u64, u64, u64, bool) {
     let ultra_low_blocks = kill_switch_on && budget.is_some_and(is_ultra_low_vram_budget);
+    let tight_high_res = kill_switch_on
+        && budget.is_some_and(|b| b > 0 && b < BLOCK_TIGHT_UNDER)
+        && pixels > BLOCK_4K_PIXELS;
+    let tight_large_blocks = ultra_low_blocks || tight_high_res;
     let reg = choose_block_size_for_tier_ex(
         budget,
         low_vram,
@@ -2801,8 +2905,8 @@ fn block_sizes_for_budget_full(
         ultra_low_blocks && ultra_low_4mb_on,
     );
     let small = small_block_size_for(reg);
-    let large = large_block_size_for_tier(reg, ultra_low_blocks, ultra_large_mb_val);
-    (reg, small, large, ultra_low_blocks)
+    let large = large_block_size_for_tier(reg, tight_large_blocks, ultra_large_mb_val);
+    (reg, small, large, tight_large_blocks)
 }
 
 #[cfg(test)]
@@ -2864,7 +2968,7 @@ fn block_config() -> BlockConfig {
         if env_mb.is_none() && crate::host::uma_opt() {
             return BlockConfig {
                 block: 16 << 20,
-                ultra_low_blocks: false,
+                tight_large_blocks: false,
                 ultra_large_mb: ULTRA_LARGE_MB_DEFAULT,
             };
         }
@@ -2872,7 +2976,7 @@ fn block_config() -> BlockConfig {
         let (w, h) = crate::output_mode::selected().unwrap_or((0, 0));
         let pixels = u64::from(w).saturating_mul(u64::from(h));
         let large_mb = ultra_large_mb();
-        let (block, _, _, ultra_low_blocks) = block_sizes_for_budget_full(
+        let (block, _, _, tight_large_blocks) = block_sizes_for_budget_full(
             budget,
             crate::cardmem::low_vram(),
             pixels,
@@ -2883,7 +2987,7 @@ fn block_config() -> BlockConfig {
         );
         BlockConfig {
             block,
-            ultra_low_blocks,
+            tight_large_blocks,
             ultra_large_mb: large_mb,
         }
     })
@@ -2894,8 +2998,8 @@ pub(crate) fn block_size() -> u64 {
 }
 
 #[inline]
-fn ultra_low_blocks_active() -> bool {
-    block_config().ultra_low_blocks
+fn tight_large_blocks_active() -> bool {
+    block_config().tight_large_blocks
 }
 
 /// The allocator and its pools (the shim's `Heaps`), kept for the run.
@@ -3031,9 +3135,9 @@ fn preseed_boot_spares(block: u64) {
     LAST_ULTRA_LOW_VRAM.store(ultra_low_vram, Ordering::Relaxed);
     let prewarm_rtds = prewarm_rtds_enabled();
     let effective = effective_spare_target();
-    let ultra_low_blocks = ultra_low_blocks_active();
+    let tight_large_blocks = tight_large_blocks_active();
     let small = small_block_size_for(block);
-    let large = large_block_size_for_tier(block, ultra_low_blocks, ultra_large_mb());
+    let large = large_block_size_for_tier(block, tight_large_blocks, ultra_large_mb());
     let small_floor = small_spare_floor_now();
     let small_cap = small_bucket_target_with_floor(
         effective,
@@ -3097,7 +3201,7 @@ fn preseed_boot_spares(block: u64) {
             small_floor,
             low_vram,
             ultra_low_vram,
-            ultra_low_blocks,
+            tight_large_blocks,
             block_mb = block >> 20,
             small_mb = small >> 20,
             large_mb = large >> 20,
@@ -3159,7 +3263,7 @@ fn make_allocator(host: &crate::host::Host) -> Option<Allocator> {
                 .EnumAdapterByLuid(host.device.GetAdapterLuid())?;
             let mut allocator = std::ptr::null_mut();
             larp_d3d12ma_set_low_vram(i32::from(crate::cardmem::low_vram()));
-            larp_d3d12ma_set_ultra_low_vram(i32::from(cfg.ultra_low_blocks));
+            larp_d3d12ma_set_ultra_low_vram(i32::from(cfg.tight_large_blocks));
             larp_d3d12ma_set_ultra_large_mb(cfg.ultra_large_mb);
             larp_d3d12ma_keep_empty_heaps(i32::from(keep_empty_on()));
             larp_d3d12ma_create(
@@ -3179,11 +3283,11 @@ fn make_allocator(host: &crate::host::Host) -> Option<Allocator> {
             // SAFETY: live allocator pointer just returned by `larp_d3d12ma_create`.
             let tight = unsafe { larp_d3d12ma_tight_alignment(allocator.0) } != 0;
             let small_mb = small_block_size_for(block) >> 20;
-            let large_mb = large_block_size_for_tier(block, cfg.ultra_low_blocks, cfg.ultra_large_mb) >> 20;
-            let min_blocks = u32::from(!cfg.ultra_low_blocks);
+            let large_mb = large_block_size_for_tier(block, cfg.tight_large_blocks, cfg.ultra_large_mb) >> 20;
+            let min_blocks = u32::from(!cfg.tight_large_blocks);
             tracing::info!(
                 tight_alignment = tight,
-                ultra_low_blocks = cfg.ultra_low_blocks,
+                tight_large_blocks = cfg.tight_large_blocks,
                 reg_mb = block >> 20,
                 small_mb,
                 large_mb,
@@ -3607,7 +3711,7 @@ pub(crate) fn drain_spares_now(keep: usize) -> u64 {
                 && let Some(h) = b.heaps.pop()
             {
                 dropped_bytes = dropped_bytes.saturating_add(b.spec.size);
-                to_drop.push(h);
+                to_drop.push(h.heap);
                 total -= 1;
             } else {
                 if small_floor > 0 && total > keep {
@@ -4973,10 +5077,11 @@ mod tests {
             super::block_sizes_for_budget_ex(Some(2_494 * MIB), true, PX_720P, None, true, true),
             (4 * MIB, 4 * MIB, 16 * MIB, true)
         );
-        // 8 GB at 4K stays (8, 4, 64, false) even when ultra_low_4mb_on=true.
+        // 8 GB at 4K keeps 8 MiB reg / 4 MiB small (never 4 MiB reg) while lowering
+        // large-pool floor to 16 MiB + MinBlockCount = 0 (`NS3-2.3`).
         assert_eq!(
             super::block_sizes_for_budget_ex(Some(7_162 * MIB), true, PX_4K, None, true, true),
-            (8 * MIB, 4 * MIB, 64 * MIB, false)
+            (8 * MIB, 4 * MIB, 16 * MIB, true)
         );
         // Explicit LARP_TEXHEAP_BLOCK_MB=4 allowed on ultra_low_vram.
         assert_eq!(
@@ -5016,13 +5121,24 @@ mod tests {
             block_sizes_for_budget(Some(7_162 * MIB), true, PX_1080P, None, true),
             (32 * MIB, 8 * MIB, 64 * MIB, false)
         );
-        // 8 GB at 1440p and 4K uses 8 MiB regular / 4 MiB small / 64 MiB large / MinBlockCount = 1.
+        // 8 GB at 1440p and 4K uses 8 MiB regular / 4 MiB small / 16 MiB large / MinBlockCount = 0
+        // (`NS3-2.3`, eliminating 25..43 MiB trapped `LARGE_RT_DS_POOL` slack);
+        // `LARP_TEXHEAP_ULTRA_LARGE_MB=32` overrides large floor to 32 MiB, and
+        // `LARP_TEXHEAP_ULTRA_LOW_BLOCKS=0` restores legacy 64 MiB + MinBlockCount = 1.
         assert_eq!(
             block_sizes_for_budget(Some(7_162 * MIB), true, PX_1440P, None, true),
-            (8 * MIB, 4 * MIB, 64 * MIB, false)
+            (8 * MIB, 4 * MIB, 16 * MIB, true)
         );
         assert_eq!(
             block_sizes_for_budget(Some(7_162 * MIB), true, PX_4K, None, true),
+            (8 * MIB, 4 * MIB, 16 * MIB, true)
+        );
+        assert_eq!(
+            super::block_sizes_for_budget_full(Some(7_162 * MIB), true, PX_1440P, None, true, true, 32),
+            (8 * MIB, 4 * MIB, 32 * MIB, true)
+        );
+        assert_eq!(
+            block_sizes_for_budget(Some(7_162 * MIB), true, PX_1440P, None, false),
             (8 * MIB, 4 * MIB, 64 * MIB, false)
         );
         // 16 GB+ stays (64 MiB, 16 MiB, 128 MiB, false).
@@ -5285,5 +5401,19 @@ mod tests {
         );
         // Unfocused trims immediately (even small_floor).
         assert_eq!(spare_bucket_idle_reap_count(2, 10_000, 10_500, false, false, 1, true, false), 2);
+    }
+
+    #[test]
+    fn cold_spare_residency_demotion_skips_rtds_and_demotes_cold_or_unfocused_non_rtds() {
+        use super::{SPARE_IDLE_REAP_MS, should_demote_spare_cold};
+
+        // RT/DS spares stay Critical even when unfocused or long-idle.
+        assert!(!should_demote_spare_cold(0, 120_000, true, true));
+        assert!(!should_demote_spare_cold(0, 120_000, false, true));
+        // Focused warm non-RT/DS spare (< 15 s) stays Normal.
+        assert!(!should_demote_spare_cold(10_000, 10_000 + SPARE_IDLE_REAP_MS - 1, true, false));
+        // Cold non-RT/DS spare (>= 15 s) or unfocused demotes to LOW.
+        assert!(should_demote_spare_cold(10_000, 10_000 + SPARE_IDLE_REAP_MS, true, false));
+        assert!(should_demote_spare_cold(10_000, 10_500, false, false));
     }
 }
