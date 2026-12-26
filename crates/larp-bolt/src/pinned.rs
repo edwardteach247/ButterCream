@@ -91,6 +91,19 @@ pub fn collect_pinned_functions(
         }
     }
 
+    // 4b. Built-in `larp-titledb` retail `1.0.2.1` symbols (always pinned when optimizing
+    // retail `1.0.2.1`, even if `--scan-src` is omitted; skipped for host `larp.exe` and
+    // synthetic PEs whose BLAKE3 digest does not match retail `1.0.2.1`).
+    let pe_hash = blake3::hash(pe).to_hex();
+    let titledb = larp_titledb::TitleDb::retail_1_0_2_1();
+    if titledb.build().matches_hex(&pe_hash) {
+        for entry in titledb.entries() {
+            if entry.rva >= text_rva && entry.rva < text_end {
+                pinned_rvas.insert(entry.rva);
+            }
+        }
+    }
+
     // 5. Automatic source-tree hex-literal scan across ButterCream hook/game/recomp crates.
     if let Some(root) = src_root {
         scan_source_pinned_rvas(root, info.image_base, text_rva, text_end, &mut pinned_rvas)?;
@@ -303,6 +316,8 @@ fn scan_source_pinned_rvas(
         "crates/larp-recomp/src",
         "crates/larp-loader/src",
         "crates/larp-hle/src",
+        "crates/larp-titledb/src",
+        "crates/larp-native/src",
     ];
     for rel in subdirs {
         let dir = root.join(rel);
@@ -386,5 +401,46 @@ fn extract_hex_rvas(
         } else {
             i += 1;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use larp_titledb::rvadb::RETAIL_1_0_2_1_IMAGE_BASE_U64;
+
+    #[test]
+    fn scan_source_pinned_rvas_covers_titledb_and_native_crates() {
+        let root = std::env::temp_dir().join(format!("larp-bolt-pinned-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let tdb_dir = root.join("crates").join("larp-titledb").join("src").join("rvadb");
+        let nat_dir = root.join("crates").join("larp-native").join("src");
+        std::fs::create_dir_all(&tdb_dir).unwrap();
+        std::fs::create_dir_all(&nat_dir).unwrap();
+        std::fs::write(
+            tdb_dir.join("apps.rs"),
+            "pub const HOOK_A: usize = 0x04DA_4240;\npub const HOOK_B: u32 = 0x0326_1FD0;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            nat_dir.join("native_input.rs"),
+            "const NATIVE_HOOK_RVA: usize = 0x0125_8AD0;\n",
+        )
+        .unwrap();
+
+        let mut out = HashSet::new();
+        scan_source_pinned_rvas(
+            &root,
+            RETAIL_1_0_2_1_IMAGE_BASE_U64,
+            0x1000,
+            0x05F4_0966,
+            &mut out,
+        )
+        .expect("scan_source_pinned_rvas");
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert!(out.contains(&0x04DA_4240), "must pin RVAs migrated into crates/larp-titledb/src");
+        assert!(out.contains(&0x0326_1FD0), "must pin p78 RVA in crates/larp-titledb/src");
+        assert!(out.contains(&0x0125_8AD0), "must pin RVAs inside crates/larp-native/src");
     }
 }

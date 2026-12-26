@@ -371,18 +371,25 @@ pub fn map_or_lock_texthot_with_ops_and_bytes(
     }
 
     let lock_len = sec.virtual_size.min(MAX_TEXTHOT_LOCK_BYTES);
+    let rva_aligned = (sec.rva as usize & (LARGE_PAGE_BYTES - 1)) == 0;
     let mut unprivileged = false;
-    let (base_reason, locked_suffix_reason) = if !sec.two_mib_aligned {
+    let (base_reason, locked_suffix_reason) = if !rva_aligned {
         ("texthot_not_2mib_aligned", "texthot_not_2mib_aligned")
     } else {
         let priv_status = ops.query_privilege();
         if priv_status != PrivilegeStatus::Enabled {
+            // Check privilege before VA alignment: unprivileged `LoadLibraryExW`
+            // fallback maps DLLs at 64 KiB ASLR alignment (not 2 MiB) 31/32 times,
+            // so a 2 MiB-aligned `.texthot` RVA without `SeLockMemoryPrivilege`
+            // must still report `bolt_unprivileged_vlock_fallback = true`.
             unprivileged = matches!(
                 priv_status,
                 PrivilegeStatus::Absent | PrivilegeStatus::AssignedNotEnabled
             );
             let r = priv_status.fallback_reason();
             (r, r)
+        } else if !sec.two_mib_aligned {
+            ("texthot_not_2mib_aligned", "texthot_not_2mib_aligned")
         } else if ops.large_page_minimum() != LARGE_PAGE_BYTES {
             ("large_page_minimum_not_2mib", "large_page_minimum_not_2mib")
         } else {
@@ -584,6 +591,7 @@ mod win32 {
     const TOKEN_PRIVILEGES_CLASS: u32 = 3;
     const SE_PRIVILEGE_ENABLED: u32 = 0x0000_0002;
     const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+    const ERROR_WORKING_SET_QUOTA: u32 = 1453;
 
     #[repr(C)]
     struct MemoryRangeEntry {
@@ -619,6 +627,16 @@ mod win32 {
             number_of_entries: usize,
             virtual_addresses: *const MemoryRangeEntry,
             flags: u32,
+        ) -> i32;
+        fn GetProcessWorkingSetSize(
+            h_process: *mut c_void,
+            lp_minimum_working_set_size: *mut usize,
+            lp_maximum_working_set_size: *mut usize,
+        ) -> i32;
+        fn SetProcessWorkingSetSize(
+            h_process: *mut c_void,
+            dw_minimum_working_set_size: usize,
+            dw_maximum_working_set_size: usize,
         ) -> i32;
         fn VirtualLock(lp_address: *const c_void, dw_size: usize) -> i32;
         pub(super) fn VirtualUnlock(lp_address: *const c_void, dw_size: usize) -> i32;
@@ -755,10 +773,27 @@ mod win32 {
         fn virtual_lock(&mut self, va: usize, len: usize) -> Result<(), u32> {
             // SAFETY: locking mapped `.texthot` range in current process.
             if unsafe { VirtualLock(va as *const c_void, len) } != 0 {
-                Ok(())
-            } else {
-                Err(unsafe { GetLastError() })
+                return Ok(());
             }
+            let err = unsafe { GetLastError() };
+            if err == ERROR_WORKING_SET_QUOTA {
+                // Raise only this process's soft working-set minimum so a 3..16 MiB
+                // `.texthot` unprivileged `VirtualLock` succeeds without touching OS
+                // security policy.
+                let proc = unsafe { GetCurrentProcess() };
+                let (mut min_ws, mut max_ws) = (0usize, 0usize);
+                if unsafe { GetProcessWorkingSetSize(proc, &mut min_ws, &mut max_ws) } != 0 {
+                    let need_min = min_ws.saturating_add(len).saturating_add(4 << 20);
+                    let need_max = max_ws.max(need_min.saturating_add(32 << 20));
+                    if unsafe { SetProcessWorkingSetSize(proc, need_min, need_max) } != 0
+                        && unsafe { VirtualLock(va as *const c_void, len) } != 0
+                    {
+                        return Ok(());
+                    }
+                    return Err(unsafe { GetLastError() });
+                }
+            }
+            Err(err)
         }
 
         fn virtual_unlock(&mut self, va: usize, len: usize) {
@@ -1051,5 +1086,33 @@ mod tests {
         // Raw file metadata (`base == 0`) is never a mapped large-page span.
         let file_sec = make_section(0, 0x0B20_0000, 3 << 20, 0x6000_0020);
         assert!(!span_covers_texthot(file_sec, Some((0x0B20_0000, 4 << 20))));
+    }
+
+    #[test]
+    fn unprivileged_64kib_aslr_loadlibrary_reports_privilege_fallback_honestly() {
+        // `LoadLibraryExW` maps DLLs on 64 KiB boundaries (not 2 MiB) 31/32 times.
+        // `.texthot`'s RVA (`0x0B20_0000`) IS 2 MiB-aligned, so an unprivileged launch
+        // must still report `bolt_unprivileged_vlock_fallback = true` and the real
+        // privilege reason instead of `texthot_not_2mib_aligned`.
+        let aslr_64k_base = 0x7FF6_A121_0000usize;
+        let sec = make_section(aslr_64k_base, 0x0B20_0000, 3 << 20, 0x6000_0020);
+        assert!(!sec.two_mib_aligned);
+        let mut ops = MockOps {
+            privilege: Some(PrivilegeStatus::Absent),
+            min_large_page: LARGE_PAGE_BYTES,
+            ..Default::default()
+        };
+        let m = map_or_lock_texthot_with_ops(Some(sec), &mut ops);
+        assert!(!m.texthot_large_pages);
+        assert!(!m.bolt_large_pages_active);
+        assert!(m.bolt_unprivileged_vlock_fallback);
+        assert!(m.virtual_locked);
+        assert_eq!(m.locked_bytes, 3 << 20);
+        assert_eq!(m.backing_ptr(), None);
+        assert_eq!(
+            m.fallback_reason.as_deref(),
+            Some("se_lock_memory_privilege_absent")
+        );
+        m.leak();
     }
 }

@@ -43,6 +43,7 @@ static MANUAL_BASE: AtomicUsize = AtomicUsize::new(0);
 static MANUAL_END: AtomicUsize = AtomicUsize::new(0);
 static MANUAL_GRANULARITY: AtomicUsize = AtomicUsize::new(4096);
 static MANUAL_LARGE_PAGES: AtomicBool = AtomicBool::new(false);
+static MANUAL_PLACEHOLDER_MAPPED: AtomicBool = AtomicBool::new(false);
 static LP_RANGE_START: AtomicUsize = AtomicUsize::new(0);
 static LP_RANGE_END: AtomicUsize = AtomicUsize::new(0);
 static LP_GRANULARITY: AtomicUsize = AtomicUsize::new(2 << 20);
@@ -62,7 +63,7 @@ static MAPPED_IMAGE_BASES: [AtomicUsize; MAX_MAPPED_IMAGES] =
 static MAPPED_IMAGE_ENDS: [AtomicUsize; MAX_MAPPED_IMAGES] =
     [const { AtomicUsize::new(0) }; MAX_MAPPED_IMAGES];
 
-fn register_mapped_image(base: usize, size: usize) {
+pub(crate) fn register_mapped_image(base: usize, size: usize) {
     if base <= SLOT_BUSY || size == 0 {
         return;
     }
@@ -86,7 +87,7 @@ fn register_mapped_image(base: usize, size: usize) {
     );
 }
 
-fn unregister_mapped_image(base: usize) {
+pub(crate) fn unregister_mapped_image(base: usize) {
     if base <= SLOT_BUSY {
         return;
     }
@@ -124,6 +125,36 @@ pub(crate) fn in_mapped_image(at: u64) -> bool {
         }
     }
     false
+}
+
+/// Returns the true mapped byte extent recorded for `base` by `larp-loader`
+/// (before any clean-room in-memory `OptionalHeader.SizeOfImage` restoration
+/// for retail `.asi`/`VISE` compatibility), or `None` if `base` is untracked.
+/// Lock-free and safe to query during relocation/header scans.
+#[inline]
+pub(crate) fn mapped_image_size(base: usize) -> Option<usize> {
+    if base <= SLOT_BUSY {
+        return None;
+    }
+    for i in 0..MAX_MAPPED_IMAGES {
+        if MAPPED_IMAGE_BASES[i].load(Ordering::Acquire) == base {
+            let end = MAPPED_IMAGE_ENDS[i].load(Ordering::Acquire);
+            return end.checked_sub(base).filter(|&len| len > 0);
+        }
+    }
+    None
+}
+
+/// Returns `true` iff `at` lies inside our active `VirtualAlloc2` +
+/// `CreateFileMappingW(SEC_LARGE_PAGES)` + `MapViewOfFile3(MEM_REPLACE_PLACEHOLDER)`
+/// large-page view (which Windows reports with `VirtualQuery().Type == MEM_MAPPED`).
+/// Lock-free and VEH-safe.
+#[inline]
+pub(crate) fn in_placeholder_large_page(at: u64) -> bool {
+    let Ok(addr) = usize::try_from(at) else {
+        return false;
+    };
+    MANUAL_PLACEHOLDER_MAPPED.load(Ordering::Acquire) && is_large_page_image(addr)
 }
 
 /// Pure predicate for `protect_for_patch` on `MEM_LARGE_PAGES` spans where
@@ -1074,6 +1105,7 @@ fn try_load_placeholder_large_pages(prepared: &PreparedImage, path: PathBuf) -> 
     LP_RANGE_END.store(hot_va + splits.lp_len, Ordering::Relaxed);
     LP_GRANULARITY.store(lp_grain, Ordering::Relaxed);
     MANUAL_LARGE_PAGES.store(true, Ordering::Relaxed);
+    MANUAL_PLACEHOLDER_MAPPED.store(true, Ordering::Release);
     MANUAL_FINALIZED.store(false, Ordering::Release);
     let stub_slab_base = base + image_alloc_size;
     STUB_SLAB_CUR.store(stub_slab_base, Ordering::Relaxed);
@@ -1085,6 +1117,7 @@ fn try_load_placeholder_large_pages(prepared: &PreparedImage, path: PathBuf) -> 
         LP_RANGE_START.store(0, Ordering::Release);
         LP_RANGE_END.store(0, Ordering::Release);
         MANUAL_LARGE_PAGES.store(false, Ordering::Release);
+        MANUAL_PLACEHOLDER_MAPPED.store(false, Ordering::Release);
         STUB_SLAB_CUR.store(0, Ordering::Release);
         STUB_SLAB_END.store(0, Ordering::Release);
         return Err(e);
@@ -1216,6 +1249,7 @@ fn try_load_manual(prepared: &PreparedImage, path: PathBuf, want_large_pages: bo
         LP_RANGE_END.store(0, Ordering::Relaxed);
     }
     MANUAL_LARGE_PAGES.store(want_large_pages, Ordering::Relaxed);
+    MANUAL_PLACEHOLDER_MAPPED.store(false, Ordering::Release);
     MANUAL_FINALIZED.store(false, Ordering::Release);
     let stub_slab_base = base + image_alloc_size;
     STUB_SLAB_CUR.store(stub_slab_base, Ordering::Relaxed);
@@ -2080,6 +2114,7 @@ impl LoadedImage {
                 LP_RANGE_START.store(0, Ordering::Release);
                 LP_RANGE_END.store(0, Ordering::Release);
                 MANUAL_LARGE_PAGES.store(false, Ordering::Release);
+                MANUAL_PLACEHOLDER_MAPPED.store(false, Ordering::Release);
                 MANUAL_FINALIZED.store(false, Ordering::Release);
                 STUB_SLAB_CUR.store(0, Ordering::Release);
                 STUB_SLAB_END.store(0, Ordering::Release);
@@ -2231,6 +2266,11 @@ mod tests {
         register_mapped_image(base_a, size_a);
         register_mapped_image(base_b, size_b);
 
+        assert_eq!(mapped_image_size(base_a), Some(size_a));
+        assert_eq!(mapped_image_size(base_b), Some(size_b));
+        assert_eq!(mapped_image_size(0), None);
+        assert_eq!(mapped_image_size(1), None);
+
         assert!(!in_mapped_image((base_a - 1) as u64));
         assert!(in_mapped_image(base_a as u64));
         assert!(in_mapped_image((base_a + 0x55B_1811) as u64));
@@ -2243,10 +2283,12 @@ mod tests {
         assert!(!in_mapped_image(u64::MAX));
 
         unregister_mapped_image(base_a);
+        assert_eq!(mapped_image_size(base_a), None);
         assert!(!in_mapped_image((base_a + 0x1000) as u64));
         assert!(in_mapped_image((base_b + 0x1000) as u64));
 
         unregister_mapped_image(base_b);
+        assert_eq!(mapped_image_size(base_b), None);
         assert!(!in_mapped_image((base_b + 0x1000) as u64));
     }
 
