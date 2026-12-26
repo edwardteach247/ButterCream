@@ -2403,6 +2403,8 @@ struct Context {
     /// Lock-free shadow of `feature[0].is_some()` so RR frames skip `feature`/`sr_idle`
     /// locks and DXGI memory queries once standby SR is released on `<10 GiB` GPUs.
     sr_slot_live: AtomicBool,
+    /// Set whenever `sr_idle` has tracked RR dispatches, so SR-only frames skip `sr_idle.lock()`.
+    sr_idle_dirty: AtomicBool,
     /// Idle-SR VRAM reclamation state on `<10 GiB` GPUs (`01-vodka 90aeb8f`).
     sr_idle: Mutex<SrIdle>,
     /// What the last feature that could not be made was asked for (render
@@ -2576,6 +2578,7 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
         max_upscale: [read(desc, 0x1C), read(desc, 0x20)],
         feature: Mutex::new([None, None]),
         sr_slot_live: AtomicBool::new(false),
+        sr_idle_dirty: AtomicBool::new(false),
         sr_idle: Mutex::new(SrIdle::default()),
         refused: Mutex::new(None),
         remake: Mutex::new(Remake::default()),
@@ -3436,144 +3439,145 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             let mut slots = ctx.feature.lock().unwrap_or_else(|e| e.into_inner());
             let slot_idx = usize::from(rr);
             let slot = &mut slots[slot_idx];
-            if !rr {
+            if !rr && ctx.sr_idle_dirty.swap(false, Relaxed) {
                 *ctx.sr_idle.lock().unwrap_or_else(|e| e.into_inner()) = SrIdle::default();
             }
             let fits = slot
                 .as_ref()
                 .is_some_and(|f| spare_fits(f, ctx.flags, render, upscale, auto_exposure, rr));
             let asked = (wanted_render, upscale, auto_exposure, rr);
-            let mut refused = ctx.refused.lock().unwrap_or_else(|e| e.into_inner());
-            let kept = if fits {
-                None
-            } else {
-                let mut kept = ctx.kept.lock().unwrap_or_else(|e| e.into_inner());
-                let at = kept
-                    .iter()
-                    .position(|f| taken_fits(f, ctx.flags, wanted_render, upscale, auto_exposure, rr));
-                at.map(|i| kept.remove(i))
-            };
-            let spare = if fits || kept.is_some() || !reuse_features() {
-                None
-            } else {
-                let mut spares = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-                let at = spares
-                    .iter()
-                    .position(|f| taken_fits(f, ctx.flags, wanted_render, upscale, auto_exposure, rr));
-                at.map(|i| spares.remove(i))
-            };
             let outcome = if fits {
                 (slot.clone(), None, true, false)
-            } else if let Some(feature) = kept {
-                reused = true;
-                let mut remake = ctx.remake.lock().unwrap_or_else(|e| e.into_inner());
-                remake.old = None;
-                remake.asked = None;
-                remake.gave_up = None;
-                tracing::info!(
-                    render = format_args!("{}x{}", feature.render[0], feature.render[1]),
-                    output = format_args!("{}x{}", feature.output[0], feature.output[1]),
-                    ray_reconstruction = rr,
-                    "DLSS: reused context-kept feature (LARP_DLSS_KEEP)"
-                );
-                let old = slot.replace(feature.clone());
-                (Some(feature), old, true, false)
-            } else if let Some(feature) = spare {
-                reused = true;
-                let mut remake = ctx.remake.lock().unwrap_or_else(|e| e.into_inner());
-                remake.old = None;
-                remake.asked = None;
-                remake.gave_up = None;
-                tracing::info!(
-                    render = format_args!("{}x{}", feature.render[0], feature.render[1]),
-                    output = format_args!("{}x{}", feature.output[0], feature.output[1]),
-                    ray_reconstruction = rr,
-                    reused = REUSED.fetch_add(1, Relaxed) + 1,
-                    "DLSS: reused feature from previous context (LARP_DLSS_REUSE)"
-                );
-                let old = slot.replace(feature.clone());
-                (Some(feature), old, true, false)
-            } else if *refused == Some(asked) {
-                (None, slot.take(), false, false)
             } else {
-                let now = Instant::now();
-                let mut remake = ctx.remake.lock().unwrap_or_else(|e| e.into_inner());
-                // Drop stale cached spares/kept pools before measuring live refcounts.
-                let spares = std::mem::take(&mut *SPARE.lock().unwrap_or_else(|e| e.into_inner()));
-                drop(spares);
-                let kept_old = std::mem::take(&mut *ctx.kept.lock().unwrap_or_else(|e| e.into_inner()));
-                drop(kept_old);
-                // Free the current slot's feature BEFORE making a replacement (`09-darner 323933de`).
-                let dropped_old = slot.take();
-                if let Some(ref f) = dropped_old {
-                    remake.old = Some(Arc::downgrade(f));
-                    remake.gave_up = Some(now);
-                }
-                let replacing = remake.old.is_some();
-                let step = if replacing {
-                    let since = match remake.asked {
-                        Some((prev, t)) if prev == asked => t,
-                        _ => {
-                            remake.asked = Some((asked, now));
-                            now
-                        }
-                    };
-                    // `dropped_old` still holds 1 strong ref inside this scope; >1 means lists hold it too.
-                    let alive = match &dropped_old {
-                        Some(f) => Arc::strong_count(f) > 1,
-                        None => remake.old.as_ref().is_some_and(|w| w.strong_count() > 0),
-                    };
-                    let waited = remake.gave_up.map_or(Duration::ZERO, |t| now - t);
-                    let survivor_alive = remake.survivor.as_ref().is_some_and(|w| w.strong_count() > 0);
-                    if !survivor_alive {
-                        remake.survivor = None;
-                    }
-                    let step = remake_step(now - since, remake_settle(), alive, survivor_alive, waited);
-                    if step == RemakeStep::Make && alive {
-                        remake.survivor = remake.old.clone();
-                        tracing::info!(
-                            waited_ms = waited.as_millis() as u64,
-                            "DLSS: old feature outlived settle wait; creating replacement and watching survivor (max 2 live)"
-                        );
-                    }
-                    step
-                } else {
-                    RemakeStep::Make
+                // Lock ordering matches failure path: `ctx.feature` -> `ctx.refused` -> `ctx.kept`.
+                let mut refused = ctx.refused.lock().unwrap_or_else(|e| e.into_inner());
+                let kept = {
+                    let mut kept = ctx.kept.lock().unwrap_or_else(|e| e.into_inner());
+                    let at = kept
+                        .iter()
+                        .position(|f| taken_fits(f, ctx.flags, wanted_render, upscale, auto_exposure, rr));
+                    at.map(|i| kept.remove(i))
                 };
-                if step != RemakeStep::Make {
-                    settling = true;
-                    if remake.said.is_none_or(|t| now - t >= Duration::from_secs(5)) {
-                        remake.said = Some(now);
-                        tracing::info!(
-                            held_back = (step == RemakeStep::Releasing && remake.survivor.is_some()),
-                            render = format_args!("{}x{}", wanted_render[0], wanted_render[1]),
-                            upscale = format_args!("{}x{}", upscale[0], upscale[1]),
-                            waiting_for = if step == RemakeStep::Settling {
-                                "mode change to settle"
-                            } else {
-                                "old feature release"
-                            },
-                            "DLSS: deferring feature replacement (LARP_DLSS_REMAKE_SETTLE_MS)"
-                        );
-                    }
-                    (None, dropped_old, false, false)
+                let spare = if kept.is_some() || !reuse_features() {
+                    None
                 } else {
-                    drop(dropped_old);
+                    let mut spares = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+                    let at = spares
+                        .iter()
+                        .position(|f| taken_fits(f, ctx.flags, wanted_render, upscale, auto_exposure, rr));
+                    at.map(|i| spares.remove(i))
+                };
+                if let Some(feature) = kept {
+                    reused = true;
+                    let mut remake = ctx.remake.lock().unwrap_or_else(|e| e.into_inner());
                     remake.old = None;
                     remake.asked = None;
                     remake.gave_up = None;
-                    drop(remake);
-                    made_here = true;
-                    let made = {
-                        let _held = lock();
-                        make_feature(ngx, ctx, raw, wanted_render, upscale, auto_exposure, rr)
+                    tracing::info!(
+                        render = format_args!("{}x{}", feature.render[0], feature.render[1]),
+                        output = format_args!("{}x{}", feature.output[0], feature.output[1]),
+                        ray_reconstruction = rr,
+                        "DLSS: reused context-kept feature (LARP_DLSS_KEEP)"
+                    );
+                    let old = slot.replace(feature.clone());
+                    (Some(feature), old, true, false)
+                } else if let Some(feature) = spare {
+                    reused = true;
+                    let mut remake = ctx.remake.lock().unwrap_or_else(|e| e.into_inner());
+                    remake.old = None;
+                    remake.asked = None;
+                    remake.gave_up = None;
+                    tracing::info!(
+                        render = format_args!("{}x{}", feature.render[0], feature.render[1]),
+                        output = format_args!("{}x{}", feature.output[0], feature.output[1]),
+                        ray_reconstruction = rr,
+                        reused = REUSED.fetch_add(1, Relaxed) + 1,
+                        "DLSS: reused feature from previous context (LARP_DLSS_REUSE)"
+                    );
+                    let old = slot.replace(feature.clone());
+                    (Some(feature), old, true, false)
+                } else if *refused == Some(asked) {
+                    (None, slot.take(), false, false)
+                } else {
+                    let now = Instant::now();
+                    let mut remake = ctx.remake.lock().unwrap_or_else(|e| e.into_inner());
+                    // Drop stale cached spares/kept pools before measuring live refcounts.
+                    let spares = std::mem::take(&mut *SPARE.lock().unwrap_or_else(|e| e.into_inner()));
+                    drop(spares);
+                    let kept_old = std::mem::take(&mut *ctx.kept.lock().unwrap_or_else(|e| e.into_inner()));
+                    drop(kept_old);
+                    // Free the current slot's feature BEFORE making a replacement (`09-darner 323933de`).
+                    let dropped_old = slot.take();
+                    if let Some(ref f) = dropped_old {
+                        remake.old = Some(Arc::downgrade(f));
+                        remake.gave_up = Some(now);
+                    }
+                    let replacing = remake.old.is_some();
+                    let step = if replacing {
+                        let since = match remake.asked {
+                            Some((prev, t)) if prev == asked => t,
+                            _ => {
+                                remake.asked = Some((asked, now));
+                                now
+                            }
+                        };
+                        // `dropped_old` still holds 1 strong ref inside this scope; >1 means lists hold it too.
+                        let alive = match &dropped_old {
+                            Some(f) => Arc::strong_count(f) > 1,
+                            None => remake.old.as_ref().is_some_and(|w| w.strong_count() > 0),
+                        };
+                        let waited = remake.gave_up.map_or(Duration::ZERO, |t| now - t);
+                        let survivor_alive = remake.survivor.as_ref().is_some_and(|w| w.strong_count() > 0);
+                        if !survivor_alive {
+                            remake.survivor = None;
+                        }
+                        let step = remake_step(now - since, remake_settle(), alive, survivor_alive, waited);
+                        if step == RemakeStep::Make && alive {
+                            remake.survivor = remake.old.clone();
+                            tracing::info!(
+                                waited_ms = waited.as_millis() as u64,
+                                "DLSS: old feature outlived settle wait; creating replacement and watching survivor (max 2 live)"
+                            );
+                        }
+                        step
+                    } else {
+                        RemakeStep::Make
                     };
-                    let create_oom = matches!(made, Err(MakeError::OutOfMemory));
-                    let made = made.ok();
-                    *refused = made.is_none().then_some(asked);
-                    let feature = made.map(Arc::new);
-                    *slot = feature.clone();
-                    (feature, None, false, create_oom)
+                    if step != RemakeStep::Make {
+                        settling = true;
+                        if remake.said.is_none_or(|t| now - t >= Duration::from_secs(5)) {
+                            remake.said = Some(now);
+                            tracing::info!(
+                                held_back = (step == RemakeStep::Releasing && remake.survivor.is_some()),
+                                render = format_args!("{}x{}", wanted_render[0], wanted_render[1]),
+                                upscale = format_args!("{}x{}", upscale[0], upscale[1]),
+                                waiting_for = if step == RemakeStep::Settling {
+                                    "mode change to settle"
+                                } else {
+                                    "old feature release"
+                                },
+                                "DLSS: deferring feature replacement (LARP_DLSS_REMAKE_SETTLE_MS)"
+                            );
+                        }
+                        (None, dropped_old, false, false)
+                    } else {
+                        drop(dropped_old);
+                        remake.old = None;
+                        remake.asked = None;
+                        remake.gave_up = None;
+                        drop(remake);
+                        made_here = true;
+                        let made = {
+                            let _held = lock();
+                            make_feature(ngx, ctx, raw, wanted_render, upscale, auto_exposure, rr)
+                        };
+                        let create_oom = matches!(made, Err(MakeError::OutOfMemory));
+                        let made = made.ok();
+                        *refused = made.is_none().then_some(asked);
+                        let feature = made.map(Arc::new);
+                        *slot = feature.clone();
+                        (feature, None, false, create_oom)
+                    }
                 }
             };
             ctx.sr_slot_live.store(slots[0].is_some(), std::sync::atomic::Ordering::Release);
@@ -3945,13 +3949,16 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                         let released = {
                             let mut slots = ctx.feature.lock().unwrap_or_else(|e| e.into_inner());
                             if slots[0].is_some()
-                                && ctx.sr_idle.lock().unwrap_or_else(|e| e.into_inner()).after_rr(
-                                    dispatch,
-                                    keep,
-                                    Instant::now(),
-                                    &SR_BACKOFF,
-                                    || crate::cardmem::figures().is_some_and(|m| keep_sr_room(m.budget, m.used)),
-                                )
+                                && {
+                                    ctx.sr_idle_dirty.store(true, Relaxed);
+                                    ctx.sr_idle.lock().unwrap_or_else(|e| e.into_inner()).after_rr(
+                                        dispatch,
+                                        keep,
+                                        Instant::now(),
+                                        &SR_BACKOFF,
+                                        || crate::cardmem::figures().is_some_and(|m| keep_sr_room(m.budget, m.used)),
+                                    )
+                                }
                             {
                                 let out = slots[0].take();
                                 ctx.sr_slot_live.store(false, std::sync::atomic::Ordering::Release);
