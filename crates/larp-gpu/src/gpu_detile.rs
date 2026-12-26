@@ -72,7 +72,12 @@ unsafe impl Send for Batch {}
 
 /// Minimum dedicated VRAM (6 GiB) to auto-enable GPU compute detile on modern
 /// `!legacy_compat` DX12 Tier-2+ GPUs (keeps `<= 4.5 GiB` Maxwell GPUs on CPU).
-const AUTO_VRAM_THRESHOLD: u64 = 6 << 30;
+/// Minimum dedicated VRAM (12 GiB) for auto-ON GPU detile (`NS3-2.5`).
+/// Fleet 2x2 A-B-A-B on 8 GB Blackwell (`5060-lead`, 99.98% IndFlip) proved
+/// Bucket 3: wins `>=100ms -60%` & `Worst 208.7->115.5 ms`, but costs `+144 MiB`
+/// peak VRAM (`+128 MB` geom) and `+35.5 >=50ms` on 8 GB cards. Keep `< 12 GiB`
+/// OFF unless opted in via `LARP_GPU_DETILE=1`.
+const AUTO_VRAM_THRESHOLD: u64 = 12 << 30;
 /// High-VRAM threshold (20 GiB) enabling the larger `128 MiB` scratch pool budget
 /// and `8 MiB` scratch floor slab without squeezing 6–19 GiB GPUs.
 const HIGH_VRAM_POOL_THRESHOLD: u64 = 20 << 30;
@@ -1375,14 +1380,14 @@ mod tests {
     #[test]
     fn threshold_parsing_handles_all_modes() {
         const GIB_4_5: u64 = (9 << 30) / 2;
-        // `< 6 GiB` (incl. 4.5 GiB Maxwell) and legacy GPUs stay CPU in auto mode.
+        // `< 12 GiB` (incl. 4.5 GiB Maxwell & 8 GiB Blackwell/Pascal) and legacy GPUs stay CPU in auto mode.
         assert_eq!(parse_threshold_for(None, None, 4 << 30, false), None);
         assert_eq!(parse_threshold_for(Some("auto"), None, GIB_4_5, false), None);
-        assert_eq!(parse_threshold_for(None, Some("262144"), (6 << 30) - 1, false), None);
+        assert_eq!(parse_threshold_for(None, Some("262144"), (12 << 30) - 1, false), None);
+        assert_eq!(parse_threshold_for(None, None, 8 << 30, false), None);
         assert_eq!(parse_threshold_for(None, None, 12 << 30, true), None);
         assert_eq!(parse_threshold_for(Some("auto"), Some("65536"), 24 << 30, true), None);
-        // Modern `!legacy_compat && >= 6 GiB` auto-enables 16 KiB floor and honors overrides.
-        assert_eq!(parse_threshold_for(None, None, 6 << 30, false), Some(16 * 1024));
+        // Modern `!legacy_compat && >= 12 GiB` auto-enables 16 KiB floor and honors overrides.
         assert_eq!(parse_threshold_for(None, None, 12 << 30, false), Some(16 * 1024));
         assert_eq!(parse_threshold_for(None, None, 20 << 30, false), Some(16 * 1024));
         assert_eq!(parse_threshold_for(Some("auto"), None, 32 << 30, false), Some(16 * 1024));
