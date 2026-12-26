@@ -76,6 +76,11 @@ pub(crate) trait CardSink {
     fn copy_whole_fh(&self, at: usize, bytes: usize) {
         self.copy_whole(at, bytes);
     }
+    /// Per-FH-slot dirty-span copy (`slot` in `0..HEAP_COUNT` for FH1–FH3).
+    /// Defaults to [`Self::copy_whole_fh`] for callers without per-slot prefix tracking.
+    fn copy_whole_fh_slot(&self, _slot: usize, at: usize, bytes: usize) {
+        self.copy_whole_fh(at, bytes);
+    }
     fn copy_whole_lasting(&self, at: usize, bytes: usize) {
         self.copy_whole(at, bytes);
     }
@@ -87,6 +92,10 @@ pub(crate) trait CardSink {
 pub(crate) struct Turns {
     layout: TurnsLayout,
     frames: Mutex<VecDeque<FrameSnapshot>>,
+    /// Spans already drained inline by [`Turns::turned`] so the matching
+    /// delayed `+0x267_8250` (`FRAME_DONE`) call still receives them for
+    /// `FRAME_DONE_COPIED` dedup instead of letting `orig()` re-copy 15 MiB.
+    inline_drained: Mutex<VecDeque<CopiedSpans>>,
     ended: Condvar,
     pub(crate) snapshots: AtomicU64,
     went: AtomicU64,
@@ -105,6 +114,7 @@ impl Turns {
         Self {
             layout,
             frames: Mutex::new(VecDeque::new()),
+            inline_drained: Mutex::new(VecDeque::new()),
             ended: Condvar::new(),
             snapshots: AtomicU64::new(0),
             went: AtomicU64::new(0),
@@ -274,16 +284,34 @@ impl Turns {
         false
     }
 
+    /// Reads current active base addresses of FH1–FH3 (`frameheap_flip` reset).
+    ///
+    /// # Safety
+    /// `self.layout` describes the mapped title image.
+    pub(crate) unsafe fn read_active_fh_bases(&self) -> [usize; HEAP_COUNT] {
+        // SAFETY: caller contract.
+        let now = unsafe { self.read_now() };
+        [now[0].0, now[1].0, now[2].0]
+    }
+
     /// Called in `+0x267_8250` (`frame_done`): drains the oldest un-taken frame
     /// snapshot plus the lasting world data pool (`+0x77A_E390`), returning the
     /// exact `(start, end)` spans copied so the caller can skip redundant
-    /// `Event::WriteBack` calls made by `orig()` on the same thread.
+    /// `Event::WriteBack` calls made by `orig()` on the same thread. If
+    /// [`Turns::turned`] already drained this frame inline, returns those saved
+    /// spans so `orig()` still suppresses duplicate `WriteBack` copies.
     ///
     /// # Safety
     /// `self.layout` describes the mapped title image.
     pub(crate) unsafe fn job_with_spans(&self, sink: &impl CardSink) -> Option<CopiedSpans> {
         // SAFETY: caller contract.
-        unsafe { self.drain_specific(sink, None) }
+        if let Some(spans) = unsafe { self.drain_specific(sink, None) } {
+            return Some(spans);
+        }
+        self.inline_drained
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop_front()
     }
 
     /// Called in `+0x267_8250` (`frame_done`): drains the oldest un-taken frame
@@ -321,7 +349,7 @@ impl Turns {
         let mut copied = [(0usize, 0usize); HEAP_COUNT + 1];
         for (idx, (at, bytes)) in heaps.into_iter().enumerate() {
             if at != 0 && bytes != 0 {
-                sink.copy_whole_fh(at, bytes);
+                sink.copy_whole_fh_slot(idx, at, bytes);
                 copied[idx] = (at, at.saturating_add(bytes));
             }
         }
@@ -395,7 +423,13 @@ impl Turns {
             if let Some(target) = frames.iter().find(|f| collides(f) && !f.taken).map(|f| f.count) {
                 drop(frames);
                 // SAFETY: caller contract.
-                unsafe { self.drain_specific(sink, Some(target)) };
+                if let Some(spans) = unsafe { self.drain_specific(sink, Some(target)) } {
+                    let mut saved = self.inline_drained.lock().unwrap_or_else(|e| e.into_inner());
+                    while saved.len() >= MAX_PENDING_FRAMES {
+                        saved.pop_front();
+                    }
+                    saved.push_back(spans);
+                }
                 continue;
             }
             let elapsed = started.elapsed();
@@ -694,6 +728,45 @@ mod tests {
             // Once taken/drained, a post-FRAME_DONE Flip tail must NOT be skipped.
             e.fill(256);
             assert!(!e.turns.claim_flip_range(fh2 + 128, fh2 + 256));
+        }
+    }
+
+    #[test]
+    fn inline_turned_drain_preserves_spans_for_delayed_frame_done_dedup() {
+        let mut e = FakeEngine::new();
+        let seen = Seen::default();
+        // SAFETY: `FakeEngine::mem` stays alive for the test.
+        unsafe {
+            // Frame 1 on turn 0, flip right back to turn 0 so `turned()` drains inline.
+            e.fill(64);
+            assert_eq!(e.turns.counts(), 1);
+            e.turns.turning();
+            e.turns.turned(&seen);
+            assert_eq!(seen.take_copied(), expected(0, 64));
+
+            // Delayed `FRAME_DONE` (`job_with_spans`) MUST still receive those exact
+            // spans so `orig()` suppresses duplicate `WriteBack` copies, without
+            // copying a second time.
+            let spans = e
+                .turns
+                .job_with_spans(&seen)
+                .expect("inline-drained spans must be returned to delayed job_with_spans");
+            assert!(seen.take_copied().is_empty(), "must not copy a second time");
+            let fh1 = FakeEngine::heap_addr(0, 0);
+            assert_eq!(spans[0], (fh1, fh1 + 64));
+            assert_eq!(spans[3], (LASTING.0, LASTING.0 + LASTING.1));
+            assert!(e.turns.job_with_spans(&seen).is_none());
+
+            // Verify active FH base readout matches turn rotation.
+            e.turn(1);
+            assert_eq!(
+                e.turns.read_active_fh_bases(),
+                [
+                    FakeEngine::heap_addr(0, 1),
+                    FakeEngine::heap_addr(1, 1),
+                    FakeEngine::heap_addr(2, 1),
+                ]
+            );
         }
     }
 }

@@ -66,7 +66,10 @@ pub(crate) mod space;
 pub(crate) mod turns;
 #[allow(unused_imports)]
 pub(crate) use keep::keep as keep_upload;
-pub use space::contiguous_gfx_heap_enabled;
+pub use space::{
+    contiguous_gfx_heap_enabled, invalidate_brand_new_rebar_placeholder,
+    register_brand_new_rebar_placeholder,
+};
 
 /// What the title's announcement was (for the counts only).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -637,14 +640,14 @@ fn route_contiguous_upper(
         }
         for &(a, b) in &remain[..count] {
             if copy_span(a, b - a) {
-                space::record_clwb_event(true, (b - a) as u64);
+                space::record_clwb_event_tls(true, (b - a) as u64);
             }
         }
         LAST_CONTIG_CLWB_SPAN.set((from, to));
         return;
     }
     if copy_span(from, to - from) {
-        space::record_clwb_event(event == Event::WriteBack, (to - from) as u64);
+        space::record_clwb_event_tls(event == Event::WriteBack, (to - from) as u64);
         LAST_CONTIG_CLWB_SPAN.set((from, to));
     }
 }
@@ -657,23 +660,25 @@ pub fn record_draw92_copy(at: usize, bytes: usize) {
     if at == 0 || bytes == 0 {
         return;
     }
-    space::record_draw92_copy_tls();
     if !CONTIGUOUS_ACTIVE.load(Ordering::Acquire) {
+        space::record_draw92_op_tls(false, 0);
         return;
     }
     let rebar_end = CONTIGUOUS_REBAR_END.load(Ordering::Relaxed);
     let end = at.saturating_add(bytes);
     if end <= rebar_end {
         LAST_CONTIG_CLWB_SPAN.set((0, 0));
+        space::record_draw92_op_tls(false, 0);
         return;
     }
     if take_draw92_deduped(at, end, rebar_end) {
-        space::record_draw92_deduped();
+        space::record_draw92_op_tls(true, 0);
         return;
     }
-    if let Some(win) = CONTIGUOUS_WINDOW.get() {
-        let _ = win.clwb_copy(at, bytes);
-    }
+    let copied = CONTIGUOUS_WINDOW
+        .get()
+        .is_some_and(|win| win.clwb_copy(at, bytes));
+    space::record_draw92_op_tls(false, if copied { bytes as u64 } else { 0 });
 }
 
 /// Advances the 6-frame granule tracker (`121-cointosser` `space.rs:1044` double-leave guard)
@@ -719,6 +724,13 @@ impl turns::CardSink for ContiguousCardSink<'_> {
 
     fn copy_whole_fh(&self, at: usize, bytes: usize) {
         let copied = self.0.whole_copy(at, bytes);
+        if copied != 0 {
+            space::record_whole_fh_bytes(copied as u64);
+        }
+    }
+
+    fn copy_whole_fh_slot(&self, slot: usize, at: usize, bytes: usize) {
+        let copied = self.0.whole_fh_copy(slot, at, bytes);
         if copied != 0 {
             space::record_whole_fh_bytes(copied as u64);
         }
@@ -780,7 +792,8 @@ pub fn turns_on_flip_begin() {
 }
 
 /// Called right after `+0x267_84B0` (`frameheap_flip`) rotates bases to ensure no
-/// reused heap base overwrites an uncopied snapshot.
+/// reused heap base overwrites an uncopied snapshot and to reset per-FH dirty
+/// high-water marks for the newly-active buffers.
 pub fn turns_on_flip_end() {
     if !CONTIGUOUS_ACTIVE.load(Ordering::Acquire) {
         return;
@@ -789,7 +802,11 @@ pub fn turns_on_flip_end() {
     if let (Some(t), Some(win)) = (CONTIGUOUS_TURNS.get(), CONTIGUOUS_WINDOW.get()) {
         let sink = ContiguousCardSink(win);
         // SAFETY: `turns_init` received verified retail `1.0.2.1` RVAs.
-        unsafe { t.turned(&sink) };
+        unsafe {
+            t.turned(&sink);
+            let bases = t.read_active_fh_bases();
+            win.reset_fh_synced_for_bases(&bases);
+        }
     }
 }
 
@@ -807,6 +824,38 @@ pub fn contiguous_stage0_stats() -> (u64, u64, u64, u64, u64, u64) {
         space::GRANULE_DOUBLE_LEAVE_SAVED.load(Ordering::Relaxed),
         ON256_SITES_PATCHED.load(Ordering::Relaxed),
     )
+}
+
+/// Crisp Stage-0 snapshot for `NS3-2.1` verification.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ContiguousStage0Snapshot {
+    pub rebar_aliased: bool,
+    pub whole_fh_bytes: u64,
+    pub whole_retries: u64,
+    pub dirty_range_bytes: u64,
+    pub clwb_sfences: u64,
+    pub lastings_skipped: u64,
+}
+
+/// Returns the live `NS3-2.1` Stage-0 counter snapshot (`rebar_aliased`,
+/// `whole_fh_bytes`, `whole_retries`, `dirty_range_bytes`, `clwb_sfences`,
+/// `lastings_skipped`).
+pub fn contiguous_stage0_snapshot() -> ContiguousStage0Snapshot {
+    space::flush_contig_tls_stats();
+    let (rebar_aliased, whole_retries) = CONTIGUOUS_WINDOW.get().map_or((false, 0), |win| {
+        (
+            win.rebar_aliased(),
+            win.cached.as_ref().map_or(0, space::CachedSplit::retries),
+        )
+    });
+    ContiguousStage0Snapshot {
+        rebar_aliased,
+        whole_fh_bytes: space::CONTIG_WHOLE_FH_BYTES.load(Ordering::Relaxed),
+        whole_retries,
+        dirty_range_bytes: space::CONTIG_DIRTY_RANGE_BYTES.load(Ordering::Relaxed),
+        clwb_sfences: space::CONTIG_WC_SFENCES_EMITTED.load(Ordering::Relaxed),
+        lastings_skipped: space::CONTIG_LASTING_CLEAN_FAST_SKIPS.load(Ordering::Relaxed),
+    }
 }
 
 /// Snapshot of `NS3-2.1` Stage-0 counters:
@@ -4294,7 +4343,16 @@ fn stream_rebar_span(
     to: usize,
     event: Event,
 ) -> usize {
-    if needs_stripe_lock_with(event, to - from, true) {
+    let use_locks = if event == Event::WriteBack {
+        if to - from <= LOCKLESS_WRITEBACK_MAX {
+            false
+        } else {
+            writeback_needs_stripe_lock_slow(from, to, false)
+        }
+    } else {
+        needs_stripe_lock_with(event, to - from, true)
+    };
+    if use_locks {
         let shift = direct_stripe_shift();
         let mut cur = from;
         let mut copied = 0usize;
@@ -4313,9 +4371,11 @@ fn stream_rebar_span(
 /// Single-Truth `[0, 120 MiB)` handler when `ContiguousWindow` is active:
 /// - If `rebar_aliased` (brand-new placeholder VA via `OpenExistingHeapFromAddress`),
 ///   skips all copying (`0` `safecopy`, `0` WC stores).
-/// - Otherwise streams directly via `vmovntdq` / coalesced plain WC (`rebar_stream_copy`)
-///   bypassing `larp_read_in_place` `safecopy` and deferring `_mm_sfence()` to one
-///   single trailing turn-close `flush_wc()`.
+/// - Otherwise streams directly via 256B-unrolled `vmovntdq` / inline non-overlapping
+///   WC stores (`rebar_stream_copy`) bypassing `larp_read_in_place` `safecopy` and
+///   deferring `_mm_sfence()` to one single trailing turn-close `flush_wc()`.
+///   Note: `Turns` owns ONLY the upper cached split (`[120, 220 MiB)`), so
+///   `Event::Flip` in `[0, 120 MiB)` must stream directly here and never skip.
 #[inline(never)]
 fn contiguous_write_rebar(from: usize, to: usize, event: Event) {
     let Some(win) = CONTIGUOUS_WINDOW.get() else {
@@ -4330,15 +4390,6 @@ fn contiguous_write_rebar(from: usize, to: usize, event: Event) {
         count(2 * event as usize + 1, bytes);
         space::record_rebar_direct_bytes_tls(bytes);
         return;
-    }
-    if event == Event::Flip
-        && let Some(t) = CONTIGUOUS_TURNS.get()
-    {
-        // SAFETY: `CONTIGUOUS_TURNS` holds verified live title globals.
-        if unsafe { t.claim_flip_range(from, to) } {
-            space::record_flip_skipped_for_turns((to - from) as u64);
-            return;
-        }
     }
     let write_spans = |a: usize, b: usize| -> usize {
         if outside_cards_own_envelope(a, b) {
@@ -7469,5 +7520,21 @@ mod tests {
         assert!(META.layer_in_fed_heap.load(Ordering::Acquire));
         assert_eq!(WRITEBACK_REGIONS.layer_env[0].load(Ordering::Acquire), HEAP + 0x100);
         assert_eq!(WRITEBACK_REGIONS.layer_env[1].load(Ordering::Acquire), HEAP + 0x140);
+    }
+
+    #[test]
+    fn contiguous_stage0_snapshot_tracks_dirty_range_whole_fh_and_sfences() {
+        let _ = space::flush_wc_if_dirty();
+        let before = contiguous_stage0_snapshot();
+        space::record_clwb_event_tls(true, 184);
+        space::record_draw92_op_tls(false, 92);
+        space::record_rebar_direct_op_tls(4096, true);
+        space::record_whole_fh_bytes(65536);
+        assert!(space::flush_wc_if_dirty());
+        let after = contiguous_stage0_snapshot();
+        assert!(!after.rebar_aliased);
+        assert!(after.whole_fh_bytes >= before.whole_fh_bytes + 65536);
+        assert!(after.dirty_range_bytes >= before.dirty_range_bytes + 184 + 92 + 4096 + 65536);
+        assert!(after.clwb_sfences >= before.clwb_sfences + 1);
     }
 }
