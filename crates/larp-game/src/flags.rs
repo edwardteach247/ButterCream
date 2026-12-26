@@ -64,12 +64,12 @@ define_larp_flags! {
     "LARP_STREAM_HARD_CAP" => FlagCategory::HwTier,
     "LARP_INFLATE_CACHE_MB" => FlagCategory::HwTier,
     "LARP_DSTORAGE_BOOST" => FlagCategory::BurnIn { expires: "8.0" },
-    "LARP_DSTORAGE_PREFETCH" => FlagCategory::BurnIn { expires: "8.0" },
-    "LARP_DSTORAGE_CHARGE_PLAIN" => FlagCategory::BurnIn { expires: "8.0" },
+    "LARP_DSTORAGE_CHARGE_PLAIN" => FlagCategory::SafetySwitch,
     "LARP_DLSS_KEEP_SR" => FlagCategory::HwTier,
     "LARP_RR_PREWARM_SR" => FlagCategory::HwTier,
     "LARP_RR_FRESH_FRAMES" => FlagCategory::HwTier,
     "LARP_APU_MMCSS" => FlagCategory::HwTier,
+    "LARP_AUDIO_MMCSS" => FlagCategory::UserSetting,
     "LARP_TEXHEAP_BLOCK_MB" => FlagCategory::HwTier,
     "LARP_DLSS_VRAM_RESERVE_MB" => FlagCategory::HwTier,
     "LARP_RT_POSITIONS_MB" => FlagCategory::HwTier,
@@ -157,7 +157,7 @@ define_larp_flags! {
     "LARP_SAFE_MODE" => FlagCategory::SafetySwitch,
     "LARP_GANTT_FRAME" => FlagCategory::DiagOnly,
     "LARP_F10_STAGED" => FlagCategory::UserSetting,
-    "LARP_NATIVE_MINIGAME_POINTING" => FlagCategory::BurnIn { expires: "8.0" },
+    "LARP_NATIVE_MINIGAME_POINTING" => FlagCategory::UserSetting,
     "LARP_KEY_QUARANTINE" => FlagCategory::SafetySwitch,
     "LARP_UI_MOUSE" => FlagCategory::BurnIn { expires: "8.0" },
     "LARP_PIPELINE_WORKERS" => FlagCategory::HwTier,
@@ -268,7 +268,7 @@ define_larp_flags! {
     "LARP_WRONGGPU_SR" => FlagCategory::UserSetting,
     "LARP_DLSSG" => FlagCategory::UserSetting,
     "LARP_XESS_UNLOCK" => FlagCategory::HwTier,
-    "LARP_QUEUE_LOCK" => FlagCategory::BurnIn { expires: "8.0" },
+    "LARP_QUEUE_LOCK" => FlagCategory::SafetySwitch,
     "LARP_RT_HOLD_FRAMES" => FlagCategory::SafetySwitch,
     "LARP_RT_MINIMIZE_MEMORY" => FlagCategory::HwTier,
     "LARP_FG_LOOK" => FlagCategory::UserSetting,
@@ -293,7 +293,7 @@ define_larp_flags! {
     "LARP_ASYNC_PRESENT" => FlagCategory::BurnIn { expires: "8.0" },
     "LARP_DLSS_PRESET" => FlagCategory::BurnIn { expires: "8.0" },
     "LARP_CLZERO_PTR_LOOP" => FlagCategory::HwTier,
-    "LARP_THIN_FAR" => FlagCategory::BurnIn { expires: "8.0" },
+    "LARP_THIN_FAR" => FlagCategory::HwTier,
     "LARP_LOOSE_WINDOW_KB" => FlagCategory::BurnIn { expires: "8.0" },
     "LARP_PROACTIVE_WAKE" => FlagCategory::BurnIn { expires: "8.0" },
     "LARP_GPU_DETILE" => FlagCategory::BurnIn { expires: "8.0" },
@@ -381,8 +381,6 @@ define_larp_flags! {
     "LARP_VEH_FREELIST_GUARD" => FlagCategory::SafetySwitch,
     "LARP_VEH_REALLOC_FREE" => FlagCategory::SafetySwitch,
     "LARP_WATER_DISTURBER_ORDER" => FlagCategory::SafetySwitch,
-    "LARP_RECORD_READY" => FlagCategory::BurnIn { expires: "8.0" },
-    "LARP_JOIN_WAKE_PENDING" => FlagCategory::BurnIn { expires: "8.0" },
     "LARP_MAIN_PRIO" => FlagCategory::HwTier,
     "LARP_DS_PARITY" => FlagCategory::UserSetting,
     "LARP_XMA_RING_BOUNDS" => FlagCategory::SafetySwitch,
@@ -568,7 +566,7 @@ define_larp_flags! {
     "LARP_JOIN_WATCH" => FlagCategory::DiagOnly,
     "LARP_LIGHTING_A1_SYNC" => FlagCategory::SafetySwitch,
     "LARP_DLSS_HISTORY_KEPT" => FlagCategory::BurnIn { expires: "8.0" },
-    "JAXE_XESS_FG_UNCAPPED" => FlagCategory::BurnIn { expires: "8.0" },
+    "JAXE_XESS_FG_UNCAPPED" => FlagCategory::UserSetting,
     "LARP_AMD_WHOLE_ALLOTMENTS" => FlagCategory::HwTier,
     "LARP_TEXHEAP_KEEP_EMPTY" => FlagCategory::HwTier,
     "LARP_ALIAS_EVICT" => FlagCategory::HwTier,
@@ -600,7 +598,7 @@ define_larp_flags! {
     "LARP_SL_REFLEX_SLEEP" => FlagCategory::BurnIn { expires: "8.0" },
     "LARP_REFLEX_MARKERS_ONLY" => FlagCategory::UserSetting,
     "LARP_XESS_FG_PACING" => FlagCategory::UserSetting,
-    "LARP_SOFT_BLOOM" => FlagCategory::BurnIn { expires: "8.0" },
+    "LARP_SOFT_BLOOM" => FlagCategory::UserSetting,
     "LARP_RT_MEGA_BINDLESS" => FlagCategory::BurnIn { expires: "8.0" },
     "LARP_RT_BUILD_INDIRECT" => FlagCategory::BurnIn { expires: "8.0" },
     "LARP_LINE_EBR" => FlagCategory::BurnIn { expires: "8.0" },
@@ -694,7 +692,7 @@ define_larp_flags! {
     "LARP_FRAME_BATCH_POOL" => FlagCategory::BurnIn { expires: "8.0" },
     "LARP_DSTORAGE_BARRIER_PRIO" => FlagCategory::BurnIn { expires: "8.0" },
     "LARP_DSTORAGE_SHIELD" => FlagCategory::BurnIn { expires: "8.0" },
-    "LARP_DSTORAGE_ZLIB_RECLAIM" => FlagCategory::BurnIn { expires: "8.0" },
+    "LARP_DSTORAGE_ZLIB_RECLAIM" => FlagCategory::HwTier,
     "LARP_COMPACT_TEXTURES" => FlagCategory::HwTier,
     "LARP_CACHE_GC" => FlagCategory::SafetySwitch,
     "LARP_CACHE_GC_GRACE_DAYS" => FlagCategory::SafetySwitch,
@@ -743,7 +741,10 @@ define_larp_flags! {
     "LARP_RAM_BUDGET_MB" => FlagCategory::HwTier,
     "LARP_LOW_VRAM" => FlagCategory::HwTier,
     "LARP_UMA_MODE" => FlagCategory::HwTier,
-    "LARP_FAST_PLAY_BASE" => FlagCategory::BurnIn { expires: "8.0" },
+    // ButterCream-Launcher v2.64.0 Workbench `fast_play` compat: keep runtime-only so
+    // Launcher-exported vars never invalidate warm-manifest or `--if-needed` stamps.
+    "LARP_FAST_PLAY" => FlagCategory::UserSetting,
+    "LARP_FAST_PLAY_BASE" => FlagCategory::UserSetting,
     "LARP_TLS_DIRECT" => FlagCategory::BurnIn { expires: "8.0" },
     "LARP_MAP_MOUSE" => FlagCategory::UserSetting,
     "LARP_TRAINER" => FlagCategory::UserSetting,
@@ -865,6 +866,10 @@ mod tests {
         for &prefix in RUNTIME_ONLY_PREFIXES {
             assert!(seen_prefixes.insert(prefix), "duplicate prefix: {prefix}");
         }
+        assert!(is_runtime_only("LARP_FAST_PLAY"));
+        assert!(is_runtime_only("LARP_FAST_PLAY_BASE"));
+        assert!(is_runtime_only("LARP_APU_MMCSS"));
+        assert!(is_runtime_only("LARP_AUDIO_MMCSS"));
         assert!(!is_runtime_only("LARP_GLOBAL_ROOT_SIG"));
         assert!(!is_runtime_only("LARP_DISTANT_RT_SHADOWS"));
         assert!(!is_runtime_only("LARP_SHADER_REPLACE"));

@@ -429,10 +429,28 @@ struct ApuPool {
     ready: ApuReadyQueue<(Arc<ConnectionInner>, usize)>,
 }
 
+fn parse_mmcss_on(v: &str) -> bool {
+    matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
+}
+
+/// Parses MMCSS `"Pro Audio"` opt-in from `LARP_APU_MMCSS` or its Launcher
+/// `v2.64.0` Workbench alias `LARP_AUDIO_MMCSS` (default OFF; explicit
+/// non-empty `LARP_APU_MMCSS` takes precedence over `LARP_AUDIO_MMCSS`).
+fn parse_apu_mmcss(apu: Option<&str>, audio: Option<&str>) -> bool {
+    if let Some(v) = apu.map(str::trim).filter(|s| !s.is_empty()) {
+        return parse_mmcss_on(v);
+    }
+    audio
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_some_and(parse_mmcss_on)
+}
+
 /// Sets priority and affinity for the calling APU coprocessor thread:
 /// pinned via `LARP_AUDIO_CORES=fast|primary|all` (`W19Q-2F`) at
 /// `THREAD_PRIORITY_ABOVE_NORMAL` so Opus/SRC completes well inside the
-/// `5.3 ms` block deadline. Opt in to MMCSS `"Pro Audio"` with `LARP_APU_MMCSS=1`.
+/// `5.3 ms` block deadline. Opt in to MMCSS `"Pro Audio"` with `LARP_APU_MMCSS=1`
+/// (or Launcher Workbench alias `LARP_AUDIO_MMCSS=1`).
 fn register_pro_audio_mmcss() {
     #[cfg(windows)]
     {
@@ -446,8 +464,10 @@ fn register_pro_audio_mmcss() {
         }
         static ON: OnceLock<bool> = OnceLock::new();
         let on = *ON.get_or_init(|| {
-            std::env::var("LARP_APU_MMCSS")
-                .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+            parse_apu_mmcss(
+                std::env::var("LARP_APU_MMCSS").ok().as_deref(),
+                std::env::var("LARP_AUDIO_MMCSS").ok().as_deref(),
+            )
         });
         if !on {
             return;
@@ -470,7 +490,7 @@ fn register_pro_audio_mmcss() {
             if !handle.is_null() {
                 static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
                 if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                    tracing::info!("audio decoder: APU worker pool registered with Windows MMCSS \"Pro Audio\" (LARP_APU_MMCSS=0 disables)");
+                    tracing::info!("audio decoder: APU worker pool registered with Windows MMCSS \"Pro Audio\" (LARP_APU_MMCSS=0 / LARP_AUDIO_MMCSS=0 disables)");
                 }
             }
         }
@@ -2593,6 +2613,24 @@ mod tests {
         assert_eq!(e1, S_OK);
         assert!(apu_async_blocks() >= before + 2);
         assert_eq!(XApuDisconnect(handle), S_OK);
+    }
+
+    #[test]
+    fn apu_mmcss_honors_both_apu_and_audio_aliases() {
+        assert!(!parse_apu_mmcss(None, None));
+        assert!(!parse_apu_mmcss(Some(""), Some("  ")));
+        for on in ["1", "on", "ON", "true", "yes", " 1 "] {
+            assert!(parse_apu_mmcss(Some(on), None), "LARP_APU_MMCSS={on:?}");
+            assert!(parse_apu_mmcss(None, Some(on)), "LARP_AUDIO_MMCSS={on:?}");
+            assert!(parse_apu_mmcss(Some(""), Some(on)), "empty primary + LARP_AUDIO_MMCSS={on:?}");
+        }
+        for off in ["0", "off", "false", "no", "bogus"] {
+            assert!(!parse_apu_mmcss(Some(off), None), "LARP_APU_MMCSS={off:?}");
+            assert!(!parse_apu_mmcss(None, Some(off)), "LARP_AUDIO_MMCSS={off:?}");
+        }
+        // Explicit primary LARP_APU_MMCSS takes precedence over Launcher alias LARP_AUDIO_MMCSS.
+        assert!(!parse_apu_mmcss(Some("0"), Some("1")));
+        assert!(parse_apu_mmcss(Some("1"), Some("0")));
     }
 }
 
