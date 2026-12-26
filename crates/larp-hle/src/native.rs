@@ -631,6 +631,21 @@ pub fn menu_pointer() -> bool {
     MENU_POINTER.load(Relaxed)
 }
 
+/// Whether the weapon/equipment/radio wheel (`hud_quick_select`) is open while
+/// the player is in a vehicle, so camera look must stay frozen as it does on foot.
+pub const fn should_lock_vehicle_wheel_look(in_vehicle: bool, wheel_open: bool) -> bool {
+    in_vehicle && wheel_open
+}
+
+/// Live check for locking the vehicle camera while `hud_quick_select` is visibly
+/// open (excludes pause/shop menus and `HudMenuState::Unknown`, unlike [`wheel_shown`]).
+pub fn vehicle_wheel_look_locked() -> bool {
+    should_lock_vehicle_wheel_look(
+        crate::vehicle::seat() != crate::vehicle::Seat::None,
+        crate::mousehook::is_radial_wheel_active(),
+    )
+}
+
 /// Whether the title shows its weapon / equipment / radio wheel now.
 pub fn wheel_shown() -> bool {
     crate::mouselook::radial_wheel_active()
@@ -859,5 +874,14 @@ mod tests {
         assert!(!parse_native_flag(Some("off")));
         assert!(!parse_native_flag(Some("FALSE")));
         assert!(!parse_native_flag(Some("No")));
+    }
+
+    #[test]
+    fn vehicle_wheel_look_lock_requires_both_vehicle_and_wheel() {
+        use super::should_lock_vehicle_wheel_look;
+        assert!(!should_lock_vehicle_wheel_look(false, false));
+        assert!(!should_lock_vehicle_wheel_look(false, true));
+        assert!(!should_lock_vehicle_wheel_look(true, false));
+        assert!(should_lock_vehicle_wheel_look(true, true));
     }
 }
