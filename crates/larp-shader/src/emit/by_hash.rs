@@ -41,6 +41,8 @@ use crate::ir::Reg;
 pub(crate) mod tune_table;
 #[path = "by_hash/big5.rs"]
 pub(crate) mod big5; // FN2-4E-BIG5
+#[path = "by_hash/w3_raster_class_bars.rs"]
+mod w3_raster_class_bars;
 
 /// A stretch of one program's code replaced by other code.
 pub(crate) struct Code {
@@ -632,6 +634,7 @@ fn code_rules_for(len: usize, fnv: u64) -> impl Iterator<Item = &'static Code> {
         .chain(probes)
         .chain(amd)
         .chain(opt_in)
+        .chain(w3_raster_class_bars::RULES)
         .chain(wide_tile_rules(len, fnv))
         .filter(|r| r.every_host || super::host_uses_wave32())
         .filter(move |r| ultra_gi || !is_ultra_gi_cache_widening(r))
