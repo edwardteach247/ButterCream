@@ -862,16 +862,21 @@ void main(uint3 dtid : SV_DispatchThreadID) {{
         })
     }
 
+    /// Pure parser for `LARP_RT_OMM_FORMAT` (`"2"`/`"2state"`/`"two"` => `Format::TwoState`,
+    /// default `Format::FourState` preserving exact shader alpha tests on uncertain texels).
+    pub(crate) fn parse_omm_format(raw: Option<&str>) -> Format {
+        match raw.map(str::trim) {
+            Some("2" | "2state" | "two") => Format::TwoState,
+            _ => Format::FourState,
+        }
+    }
+
     /// Reads the optional `LARP_RT_OMM_FORMAT` (`CLANCY_RT_OMM_FORMAT`) override once and caches it
     /// (`"2"` / `"2state"` => `Format::TwoState`, default `Format::FourState`).
     pub(crate) fn configured_format() -> Format {
         static FORMAT: OnceLock<Format> = OnceLock::new();
         *FORMAT.get_or_init(|| {
-            let val = env_var("LARP_RT_OMM_FORMAT", "CLANCY_RT_OMM_FORMAT");
-            match val.as_deref() {
-                Some("2" | "2state" | "two") => Format::TwoState,
-                _ => Format::FourState,
-            }
+            parse_omm_format(env_var("LARP_RT_OMM_FORMAT", "CLANCY_RT_OMM_FORMAT").as_deref())
         })
     }
 }
@@ -4590,6 +4595,24 @@ mod tests {
         assert_eq!(omm_bytes(MAX_LEVEL, Format::FourState), 1 << 22);
         assert_eq!((state::UNKNOWN_OPAQUE, special::FULLY_UNKNOWN_OPAQUE), (3, -4));
         assert_eq!((ARRAY_ALIGNMENT, DESCS_ALIGNMENT), (128, 4));
+    }
+
+    #[test]
+    fn ns3_4_2_four_state_omm_default_and_ada_blackwell_rdna4_matrix() {
+        assert_eq!(bake::parse_omm_format(None), Format::FourState);
+        assert_eq!(bake::parse_omm_format(Some("4")), Format::FourState);
+        assert_eq!(bake::parse_omm_format(Some("2state")), Format::TwoState);
+        assert_eq!(parse_omm_mode(None), OmmMode::Bake);
+        // Ada (RTX 4090), Blackwell (RTX 5090), and RDNA4 (RX 9070 XT) default ON at DXR Tier 1.2.
+        assert!(on_by_default(0x10de, 0x2684));
+        assert!(on_by_default(0x10de, 0x2B85));
+        assert!(on_by_default(0x1002, 0x7550));
+        assert!(device_ok_for(Some(d3d12::RAYTRACING_TIER_1_2), Some((0x10de, 0x2684)), OmmMode::Bake, false));
+        assert!(device_ok_for(Some(d3d12::RAYTRACING_TIER_1_2), Some((0x10de, 0x2B85)), OmmMode::Bake, false));
+        assert!(device_ok_for(Some(d3d12::RAYTRACING_TIER_1_2), Some((0x1002, 0x7550)), OmmMode::Bake, false));
+        // Pre-Ada Ampere (RTX 3080 Ti) stays off by default without explicit opt-in.
+        assert!(!on_by_default(0x10de, 0x2208));
+        assert!(!device_ok_for(Some(d3d12::RAYTRACING_TIER_1_2), Some((0x10de, 0x2208)), OmmMode::Bake, false));
     }
 
     #[test]

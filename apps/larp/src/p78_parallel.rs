@@ -2376,7 +2376,7 @@ extern "system" fn p78_hook_3261fd0_entry(bucket: usize) -> u64 {
 
     let upstream_on = upstream_soa_enabled() || p78_retained_soa_enabled();
     let bypass_on = upstream_bypass_enabled();
-    let verify_on = soa_verify_enabled();
+    let verify_on = any_p78_verify_active(soa_verify_enabled(), p78_delta_verify_enabled());
     let prof = crate::subrender_lpt::p78_profile_enabled();
     let want_frustum = upstream_on || bypass_on;
     let want_cursors = upstream_on || bypass_on || verify_on;
@@ -3374,12 +3374,17 @@ pub(crate) fn build_b_prof_summary(frames: f64) -> Option<String> {
     let mut ind_batches = 0u64;
     let mut ind_items = 0u64;
     let mut ind_fallbacks = 0u64;
+    let mut delta_patched = 0u64;
+    let mut delta_skipped = 0u64;
+    let mut verify_mismatches = 0u64;
     // SAFETY: valid local stack pointers for cumulative atomic counters.
-    unsafe {
+    let default_ind_calls = unsafe {
         larp_rt_build_indirect_stats(&mut ind_batches, &mut ind_items, &mut ind_fallbacks);
-    }
+        larp_rt_p78_delta_stats(&mut delta_patched, &mut delta_skipped, &mut verify_mismatches);
+        larp_rt_build_default_indirect_calls()
+    };
     Some(format!(
-        "pre={:.2} l1={:.2} l2={:.2} 2e8={:.2} l3={:.2} 2e0b={:.2} 2f0={:.2} 2e0t={:.2} l4={:.2} l5={:.2} rt_build_indirect_batches={ind_batches} rt_build_indirect_items={ind_items} rt_build_indirect_fallbacks={ind_fallbacks}",
+        "pre={:.2} l1={:.2} l2={:.2} 2e8={:.2} l3={:.2} 2e0b={:.2} 2f0={:.2} 2e0t={:.2} l4={:.2} l5={:.2} rt_build_indirect_batches={ind_batches} rt_build_indirect_items={ind_items} rt_build_indirect_fallbacks={ind_fallbacks} rt_build_b_default_indirect_calls={default_ind_calls} p78_delta_patched={delta_patched} p78_delta_skipped={delta_skipped} p78_verify_mismatches={verify_mismatches}",
         ms(BB_PRE as usize),
         ms(BB_L1 as usize),
         ms(BB_L2 as usize),
@@ -3497,7 +3502,7 @@ fn install_build_b_recomp_and_prof(blake3_hex: &str, base: usize) {
     let want_prof = cfg!(feature = "tracy") || crate::subrender_lpt::p78_profile_enabled();
     // Gate interior `build_b` profiling trampolines strictly on profiling/verify so
     // default-ON `LARP_P78_RETAINED_SOA` never installs 9 profiling hooks in Release.
-    if !want_prof && !soa_verify_enabled() {
+    if !want_prof && !any_p78_verify_active(soa_verify_enabled(), p78_delta_verify_enabled()) {
         return;
     }
     if recomp_active {
@@ -3578,6 +3583,12 @@ unsafe extern "C" {
     fn larp_rt_soa_upstream_enabled() -> u32;
     fn larp_rt_p78_retained_soa_enabled() -> u32;
     fn larp_rt_soa_verify_enabled() -> u32;
+    fn larp_rt_p78_delta_verify_enabled() -> u32;
+    fn larp_rt_p78_delta_stats(
+        out_patched: *mut u64,
+        out_skipped: *mut u64,
+        out_verify_mismatches: *mut u64,
+    );
     fn larp_rt_soa_submit_mutations(
         ptr: *const UpstreamEntityMutation,
         len: usize,
@@ -3610,6 +3621,7 @@ unsafe extern "C" {
         out_items: *mut u64,
         out_fallbacks: *mut u64,
     );
+    fn larp_rt_build_default_indirect_calls() -> u64;
 }
 
 const UPSTREAM_MUT_SPAWN: u32 = 0;
@@ -3672,6 +3684,7 @@ static UPSTREAM_SOA_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::Atomi
 static P78_RETAINED_SOA_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 static UPSTREAM_BYPASS_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 static SOA_VERIFY_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+static P78_DELTA_VERIFY_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 static UPSTREAM_VIEWPORTS: OnceLock<larp_game::hooks::Viewports> = OnceLock::new();
 static UPSTREAM_FRAME_EPOCH: AtomicU64 = AtomicU64::new(0);
 
@@ -4302,6 +4315,24 @@ fn soa_verify_enabled() -> bool {
 }
 
 #[inline]
+fn p78_delta_verify_enabled() -> bool {
+    match P78_DELTA_VERIFY_MODE.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            let on = unsafe { larp_rt_p78_delta_verify_enabled() != 0 };
+            P78_DELTA_VERIFY_MODE.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+            on
+        }
+    }
+}
+
+#[inline]
+const fn any_p78_verify_active(soa_verify: bool, delta_verify: bool) -> bool {
+    soa_verify || delta_verify
+}
+
+#[inline]
 fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
@@ -4858,7 +4889,8 @@ extern "C" fn p78_upstream_snapshot_tap(
     }
     let bypass_on = upstream_bypass_enabled();
     let soa_on = upstream_soa_enabled() || p78_retained_soa_enabled();
-    if !(soa_on || bypass_on || soa_verify_enabled()) {
+    let verify_on = any_p78_verify_active(soa_verify_enabled(), p78_delta_verify_enabled());
+    if !(soa_on || bypass_on || verify_on) {
         return;
     }
     // SAFETY: `larp-gpu` guarantees `ptr` references `len` initialized `RawGuestInstDesc` items.
@@ -4888,7 +4920,7 @@ extern "C" fn p78_upstream_snapshot_tap(
             }
         });
     }
-    if soa_verify_enabled() {
+    if verify_on {
         let mut serial_count = 0u32;
         let mut serial_hash = 0u64;
         unsafe {
@@ -5155,5 +5187,13 @@ mod upstream_soa_tests {
         assert_eq!(frustum_fingerprint(&f1), frustum_fingerprint(&f2));
         f1.cam_pos[0] = 0.25;
         assert_ne!(frustum_fingerprint(&f1), frustum_fingerprint(&f2));
+    }
+
+    #[test]
+    fn ns3_4_2_p78_delta_verify_combines_with_soa_verify() {
+        assert!(!any_p78_verify_active(false, false));
+        assert!(any_p78_verify_active(true, false));
+        assert!(any_p78_verify_active(false, true));
+        assert!(any_p78_verify_active(true, true));
     }
 }

@@ -113,6 +113,10 @@ pub(crate) mod scene_graph;
 mod scratch;
 mod slim;
 
+/// Architectural guardrail (`NS3-4.2` / `V5-B2`): keep DXR 1.2 SER hint-only
+/// (`dx::MaybeReorderThread`, never SM 6.9 `HitObject` -> Blackwell `0x887A0006` TDR).
+const _: () = assert!(indirect_rays::SER_HINT_ONLY);
+
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::*;
@@ -3854,6 +3858,13 @@ fn rt_dirty_live_table_enabled() -> bool {
 
 static LIVE_PAGES_UPDATED: AtomicU64 = AtomicU64::new(0);
 static LIVE_PAGES_SKIPPED_CLEAN: AtomicU64 = AtomicU64::new(0);
+static LIVE_TABLE_DIRTY_PAGES: AtomicU64 = AtomicU64::new(0);
+static LIVE_TABLE_FULL_REBUILDS: AtomicU64 = AtomicU64::new(0);
+
+/// Page size for dirty-tracked RT live table pages (4 MiB, matching `LIVE_CHUNK_SHIFT`).
+const LIVE_TABLE_PAGE_BYTES: u64 = 1u64 << LIVE_CHUNK_SHIFT;
+/// Maximum dirty 4 MiB keyspace pages patched incrementally before falling back to full rebuild.
+const LIVE_TABLE_INCREMENTAL_MAX_PAGES: usize = 16;
 
 /// Stage 0 counters for 4 MiB dirty-paged RT live-table updates: `(updated, skipped_clean)`.
 pub(crate) fn live_page_stats() -> (u64, u64) {
@@ -3861,6 +3872,80 @@ pub(crate) fn live_page_stats() -> (u64, u64) {
         LIVE_PAGES_UPDATED.load(Ordering::Relaxed),
         LIVE_PAGES_SKIPPED_CLEAN.load(Ordering::Relaxed),
     )
+}
+
+/// Stage 0 counters for incremental 4 MiB dirty-paged hash-table updates:
+/// `(rt_live_table_dirty_pages, rt_live_table_full_rebuilds)`.
+pub(crate) fn live_table_page_stats() -> (u64, u64) {
+    (
+        LIVE_TABLE_DIRTY_PAGES.load(Ordering::Relaxed),
+        LIVE_TABLE_FULL_REBUILDS.load(Ordering::Relaxed),
+    )
+}
+
+/// Compact multi-word bitset tracking dirty 4 MiB table-relative byte pages (`02-larpcity #799`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct DirtyPageBitset {
+    words: Vec<u64>,
+}
+
+impl DirtyPageBitset {
+    #[inline]
+    fn mark(&mut self, page_idx: usize) {
+        let word = page_idx >> 6;
+        if word >= self.words.len() {
+            self.words.resize(word + 1, 0);
+        }
+        self.words[word] |= 1u64 << (page_idx & 63);
+    }
+
+    #[inline]
+    fn mark_byte_range(&mut self, start_byte: u64, len_bytes: u64) {
+        if len_bytes == 0 {
+            return;
+        }
+        let end_byte = start_byte.saturating_add(len_bytes - 1);
+        let first = (start_byte / LIVE_TABLE_PAGE_BYTES) as usize;
+        let last = (end_byte / LIVE_TABLE_PAGE_BYTES) as usize;
+        for page in first..=last {
+            self.mark(page);
+        }
+    }
+
+    #[inline]
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn is_dirty(&self, page_idx: usize) -> bool {
+        let word = page_idx >> 6;
+        self.words
+            .get(word)
+            .is_some_and(|&bits| (bits & (1u64 << (page_idx & 63))) != 0)
+    }
+
+    #[inline]
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn dirty_count(&self) -> usize {
+        self.words.iter().map(|w| w.count_ones() as usize).sum()
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        self.words.fill(0);
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn take_dirty_pages(&mut self) -> Vec<usize> {
+        let mut out = Vec::new();
+        for (wi, word) in self.words.iter_mut().enumerate() {
+            let mut bits = *word;
+            *word = 0;
+            while bits != 0 {
+                let b = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                out.push((wi << 6) + b);
+            }
+        }
+        out
+    }
 }
 
 /// Applies incremental 4 MiB dirty-page rebuilds to `chunks`, returning `(updated, skipped_clean)`.
@@ -4186,6 +4271,91 @@ fn fill_live_hash_table(table: &[u64], offsets: &[u32], htable: &mut Vec<u64>, h
     mask
 }
 
+/// Inserts or updates a single `(title, host_gpu, copy_off)` entry in an open-addressed
+/// linear-probing `(htable, hoffsets)` pair. Returns `Ok(true)` if a new slot was occupied,
+/// `Ok(false)` if an existing entry was updated (or `title == 0`), and `Err(())` if the
+/// table is unexpectedly full (caller falls back to full rebuild).
+fn insert_into_hash_table(
+    htable: &mut [u64],
+    hoffsets: &mut [u32],
+    mask: u32,
+    title: u64,
+    host_gpu: u64,
+    copy_off: u32,
+) -> Result<bool, ()> {
+    if title == 0 {
+        return Ok(false);
+    }
+    let mask_usize = mask as usize;
+    if hoffsets.len() <= mask_usize || htable.len() < (mask_usize + 1) * 2 {
+        return Err(());
+    }
+    let mut slot = (rt_hash_mix(title as u32, (title >> 32) as u32) & mask) as usize;
+    for _ in 0..=mask_usize {
+        let cur = htable[2 * slot];
+        if cur == 0 {
+            htable[2 * slot] = title;
+            htable[2 * slot + 1] = host_gpu;
+            hoffsets[slot] = copy_off;
+            return Ok(true);
+        }
+        if cur == title {
+            htable[2 * slot + 1] = host_gpu;
+            hoffsets[slot] = copy_off;
+            return Ok(false);
+        }
+        slot = (slot + 1) & mask_usize;
+    }
+    Err(())
+}
+
+/// Applies incremental dirty-page entry updates for a single 4 MiB BLAS chunk (`old -> new`)
+/// directly to `(htable, hoffsets)` using backward-shift deletion + linear-probing insert,
+/// skipping untouched chunks entirely (`02-larpcity 98618ad8a #799`).
+/// Returns `Ok((changed, entry_delta))` where `entry_delta = inserted - removed`.
+#[allow(clippy::too_many_arguments)]
+fn patch_live_hash_table_page_entries(
+    htable: &mut [u64],
+    hoffsets: &mut [u32],
+    mask: u32,
+    old_table: &[u64],
+    old_offsets: &[u32],
+    new_table: &[u64],
+    new_offsets: &[u32],
+    dirty_slot_pages: &mut DirtyPageBitset,
+) -> Result<(bool, isize), ()> {
+    if old_table == new_table && old_offsets == new_offsets {
+        return Ok((false, 0));
+    }
+    let old_n = old_offsets.len().min(old_table.len() / 2);
+    let new_n = new_offsets.len().min(new_table.len() / 2);
+    let mut removed = 0isize;
+    for i in 0..old_n {
+        let title = old_table[2 * i];
+        if title == 0 {
+            continue;
+        }
+        let home = (rt_hash_mix(title as u32, (title >> 32) as u32) & mask) as u64;
+        if remove_from_hash_table(htable, hoffsets, mask, title) {
+            dirty_slot_pages.mark_byte_range(home * 16, 16);
+            removed += 1;
+        }
+    }
+    let mut inserted = 0isize;
+    for i in 0..new_n {
+        let title = new_table[2 * i];
+        if title == 0 {
+            continue;
+        }
+        let home = (rt_hash_mix(title as u32, (title >> 32) as u32) & mask) as u64;
+        if insert_into_hash_table(htable, hoffsets, mask, title, new_table[2 * i + 1], new_offsets[i])? {
+            inserted += 1;
+        }
+        dirty_slot_pages.mark_byte_range(home * 16, 16);
+    }
+    Ok((true, inserted - removed))
+}
+
 /// Removes `title` from an open-addressed linear-probing `(htable, hoffsets)` pair via
 /// backward-shift deletion so subsequent probe chains remain exact (`W15A-7`, zero HLSL changes).
 fn remove_from_hash_table(htable: &mut [u64], hoffsets: &mut [u32], mask: u32, title: u64) -> bool {
@@ -4319,6 +4489,7 @@ struct LiveSlabCursor {
 static LIVE_SLAB: Mutex<Option<LiveSlabCursor>> = Mutex::new(None);
 
 /// GPU-side slice of a [`Live`] snapshot's open-addressed hash table and offsets inside a [`LiveSlab`].
+#[derive(Clone)]
 struct LiveGpu {
     slab: Arc<LiveSlab>,
     table_gpu: u64,
@@ -4531,6 +4702,102 @@ impl Live {
     }
 }
 
+/// Persistent 4 MiB dirty-paged CPU shadow of the open-addressed BLAS live hash table
+/// (`02-larpcity 98618ad8a #799`), avoiding full CPU table rebuilds on single-BLAS
+/// streaming additions/evictions while uploading immutable slices to [`LiveSlab`].
+struct LiveHashPageCache {
+    valid: bool,
+    htable: Vec<u64>,
+    hoffsets: Vec<u32>,
+    mask: u32,
+    live_entries: usize,
+    pages: BTreeMap<u64, Arc<LiveChunk>>,
+    last_gpu: Option<LiveGpu>,
+    dirty_slot_pages: DirtyPageBitset,
+}
+
+impl LiveHashPageCache {
+    const fn new() -> Self {
+        Self {
+            valid: false,
+            htable: Vec::new(),
+            hoffsets: Vec::new(),
+            mask: 0,
+            live_entries: 0,
+            pages: BTreeMap::new(),
+            last_gpu: None,
+            dirty_slot_pages: DirtyPageBitset { words: Vec::new() },
+        }
+    }
+}
+
+static LIVE_HASH_CACHE: Mutex<LiveHashPageCache> = Mutex::new(LiveHashPageCache::new());
+
+/// Copies a finalized `(htable, hoffsets, mask)` open-addressed table into a fresh
+/// immutable slice inside [`LIVE_SLAB`] so in-flight command lists never race.
+fn copy_hash_arrays_to_live_slab(htable: &[u64], hoffsets: &[u32], mask: u32) -> Option<LiveGpu> {
+    let (offsets_at, total) = live_table_layout(htable.len(), hoffsets.len());
+    let existing = {
+        let mut cur = LIVE_SLAB.lock().unwrap_or_else(|e| e.into_inner());
+        cur.as_mut().and_then(|c| {
+            let end = c.used.checked_add(total)?;
+            if end <= c.slab.cap {
+                let at = c.used;
+                c.used = end;
+                Some((c.slab.clone(), at))
+            } else {
+                None
+            }
+        })
+    };
+    let (slab, slice_at) = match existing {
+        Some(pair) => pair,
+        None => {
+            let recycled = {
+                let mut free = LIVE_SLAB_FREE.lock().unwrap_or_else(|e| e.into_inner());
+                free.iter()
+                    .position(|s| s.cap >= total)
+                    .map(|idx| free.swap_remove(idx))
+            };
+            let slab = if let Some(r) = recycled {
+                Arc::new(LiveSlab {
+                    resource: Some(r.resource),
+                    data: r.data,
+                    gpu: r.gpu,
+                    cap: r.cap,
+                })
+            } else {
+                let host = host()?;
+                let cap = total.max(live_slab_min(host.adapter_memory()));
+                let (resource, data) = host
+                    .card_mapped_buffer(crate::hostmem::Pool::RayTracing, cap)
+                    .or_else(|| host.upload_buffer(crate::hostmem::Pool::RayTracing, cap))?;
+                crate::host::name(&resource, || "host ray tracing: live bottom-level table slab".into());
+                // SAFETY: a live buffer.
+                let gpu = unsafe { resource.GetGPUVirtualAddress() };
+                Arc::new(LiveSlab { resource: Some(resource), data, gpu, cap })
+            };
+            let old = {
+                let mut cur = LIVE_SLAB.lock().unwrap_or_else(|e| e.into_inner());
+                cur.replace(LiveSlabCursor { slab: slab.clone(), used: total })
+            };
+            if let Some(old) = old {
+                crate::host::reap_now(0, old);
+            }
+            (slab, 0)
+        }
+    };
+    // SAFETY: `[slice_at, slice_at + total)` is exclusively carved inside `slab.data`.
+    unsafe {
+        let base_ptr = slab.data.add(slice_at as usize);
+        std::ptr::copy_nonoverlapping(htable.as_ptr().cast::<u8>(), base_ptr, htable.len() * 8);
+        let offsets_ptr = base_ptr.add(offsets_at as usize);
+        std::ptr::copy_nonoverlapping(hoffsets.as_ptr().cast::<u8>(), offsets_ptr, hoffsets.len() * 4);
+    }
+    let base_gpu = slab.gpu + slice_at;
+    Some(LiveGpu { slab, table_gpu: base_gpu, offsets_gpu: base_gpu + offsets_at, mask })
+}
+
 /// Sub-allocates the O(1) open-addressed hash table for `table`/`offsets` inside a
 /// persistent CPU-visible VRAM [`LiveSlab`] (`card_mapped_buffer` with `upload_buffer`
 /// fallback) so every TLAS build sharing this [`Live`] snapshot binds it directly via `l.keep`.
@@ -4539,69 +4806,162 @@ fn upload_live_tables(table: &[u64], offsets: &[u32]) -> Option<LiveGpu> {
         static HASH_SCRATCH: std::cell::RefCell<(Vec<u64>, Vec<u32>)> =
             const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
     }
+    LIVE_TABLE_FULL_REBUILDS.fetch_add(1, Ordering::Relaxed);
     HASH_SCRATCH.with_borrow_mut(|(htable, hoffsets)| {
         let mask = fill_live_hash_table(table, offsets, htable, hoffsets);
-        let (offsets_at, total) = live_table_layout(htable.len(), hoffsets.len());
-        let existing = {
-            let mut cur = LIVE_SLAB.lock().unwrap_or_else(|e| e.into_inner());
-            cur.as_mut().and_then(|c| {
-                let end = c.used.checked_add(total)?;
-                if end <= c.slab.cap {
-                    let at = c.used;
-                    c.used = end;
-                    Some((c.slab.clone(), at))
-                } else {
-                    None
-                }
-            })
-        };
-        let (slab, slice_at) = match existing {
-            Some(pair) => pair,
-            None => {
-                let recycled = {
-                    let mut free = LIVE_SLAB_FREE.lock().unwrap_or_else(|e| e.into_inner());
-                    free.iter()
-                        .position(|s| s.cap >= total)
-                        .map(|idx| free.swap_remove(idx))
-                };
-                let slab = if let Some(r) = recycled {
-                    Arc::new(LiveSlab {
-                        resource: Some(r.resource),
-                        data: r.data,
-                        gpu: r.gpu,
-                        cap: r.cap,
-                    })
-                } else {
-                    let host = host()?;
-                    let cap = total.max(live_slab_min(host.adapter_memory()));
-                    let (resource, data) = host
-                        .card_mapped_buffer(crate::hostmem::Pool::RayTracing, cap)
-                        .or_else(|| host.upload_buffer(crate::hostmem::Pool::RayTracing, cap))?;
-                    crate::host::name(&resource, || "host ray tracing: live bottom-level table slab".into());
-                    // SAFETY: a live buffer.
-                    let gpu = unsafe { resource.GetGPUVirtualAddress() };
-                    Arc::new(LiveSlab { resource: Some(resource), data, gpu, cap })
-                };
-                let old = {
-                    let mut cur = LIVE_SLAB.lock().unwrap_or_else(|e| e.into_inner());
-                    cur.replace(LiveSlabCursor { slab: slab.clone(), used: total })
-                };
-                if let Some(old) = old {
-                    crate::host::reap_now(0, old);
-                }
-                (slab, 0)
-            }
-        };
-        // SAFETY: `[slice_at, slice_at + total)` is exclusively carved inside `slab.data`.
-        unsafe {
-            let base_ptr = slab.data.add(slice_at as usize);
-            std::ptr::copy_nonoverlapping(htable.as_ptr().cast::<u8>(), base_ptr, htable.len() * 8);
-            let offsets_ptr = base_ptr.add(offsets_at as usize);
-            std::ptr::copy_nonoverlapping(hoffsets.as_ptr().cast::<u8>(), offsets_ptr, hoffsets.len() * 4);
-        }
-        let base_gpu = slab.gpu + slice_at;
-        Some(LiveGpu { slab, table_gpu: base_gpu, offsets_gpu: base_gpu + offsets_at, mask })
+        copy_hash_arrays_to_live_slab(htable, hoffsets, mask)
     })
+}
+
+/// Incrementally patches only dirty 4 MiB BLAS pages in [`LIVE_HASH_CACHE`] when table
+/// capacity remains within `[12.5%, 50%]` load factor and `dirty_updates.len() <= 16`.
+/// Falls back cleanly to a full rebuild on initial build, pending foreign rows, resize,
+/// or `full_rebuild`. Lock order: acquired strictly AFTER `MAP`/`DIRTY_BUCKETS`/`LIVE_CHUNKS`.
+fn upload_live_tables_paged(
+    table: &[u64],
+    offsets: &[u32],
+    chunk_list: &[(usize, Arc<LiveChunk>)],
+    dirty_updates: Option<Vec<(u64, Option<Arc<LiveChunk>>)>>,
+    full_rebuild: bool,
+    pending_empty: bool,
+) -> Option<LiveGpu> {
+    let mut cache = LIVE_HASH_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if !pending_empty {
+        cache.valid = false;
+        cache.last_gpu = None;
+        return None;
+    }
+    let total_entries = offsets.len();
+    let cur_cap = cache.hoffsets.len();
+    let desired_cap = if total_entries == 0 {
+        1
+    } else {
+        total_entries.saturating_mul(2).next_power_of_two().max(64)
+    };
+    let can_incremental = cache.valid
+        && !full_rebuild
+        && total_entries > 0
+        && cache.mask != 0
+        && cur_cap >= desired_cap
+        && (cur_cap == 64 || total_entries.saturating_mul(8) >= cur_cap);
+
+    if can_incremental {
+        match dirty_updates {
+            None => {
+                if let Some(prev) = cache.last_gpu.clone() {
+                    return Some(prev);
+                }
+                let gpu = copy_hash_arrays_to_live_slab(&cache.htable, &cache.hoffsets, cache.mask)?;
+                cache.last_gpu = Some(gpu.clone());
+                return Some(gpu);
+            }
+            Some(updates) if updates.len() <= LIVE_TABLE_INCREMENTAL_MAX_PAGES => {
+                let added_upper: usize = updates
+                    .iter()
+                    .map(|(_, nc)| nc.as_ref().map_or(0, |c| c.offsets.len()))
+                    .sum();
+                if cache
+                    .live_entries
+                    .saturating_add(added_upper)
+                    .saturating_mul(2)
+                    <= cur_cap
+                {
+                    cache.dirty_slot_pages.clear();
+                    let mut patched_pages = 0u64;
+                    let mut ok = true;
+                    let LiveHashPageCache {
+                        htable,
+                        hoffsets,
+                        mask,
+                        live_entries,
+                        pages,
+                        dirty_slot_pages,
+                        ..
+                    } = &mut *cache;
+                    for (bucket, new_chunk) in updates {
+                        let old_chunk = pages.get(&bucket).cloned();
+                        let (old_t, old_o) = match old_chunk.as_deref() {
+                            Some(c) => (c.table.as_slice(), c.offsets.as_slice()),
+                            None => (&[][..], &[][..]),
+                        };
+                        let (new_t, new_o) = match new_chunk.as_deref() {
+                            Some(c) => (c.table.as_slice(), c.offsets.as_slice()),
+                            None => (&[][..], &[][..]),
+                        };
+                        match patch_live_hash_table_page_entries(
+                            htable,
+                            hoffsets,
+                            *mask,
+                            old_t,
+                            old_o,
+                            new_t,
+                            new_o,
+                            dirty_slot_pages,
+                        ) {
+                            Ok((changed, delta)) => {
+                                if changed {
+                                    patched_pages += 1;
+                                    *live_entries = if delta >= 0 {
+                                        live_entries.saturating_add(delta as usize)
+                                    } else {
+                                        live_entries.saturating_sub((-delta) as usize)
+                                    };
+                                }
+                                match new_chunk {
+                                    Some(c) => {
+                                        pages.insert(bucket, c);
+                                    }
+                                    None => {
+                                        pages.remove(&bucket);
+                                    }
+                                }
+                            }
+                            Err(()) => {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if ok {
+                        if patched_pages > 0 {
+                            LIVE_TABLE_DIRTY_PAGES.fetch_add(patched_pages, Ordering::Relaxed);
+                        } else if let Some(prev) = cache.last_gpu.clone() {
+                            return Some(prev);
+                        }
+                        let gpu =
+                            copy_hash_arrays_to_live_slab(&cache.htable, &cache.hoffsets, cache.mask)?;
+                        cache.last_gpu = Some(gpu.clone());
+                        return Some(gpu);
+                    }
+                }
+            }
+            Some(_) => {}
+        }
+    }
+
+    // Full rebuild path: initial build, resize/shrink, >16 dirty pages, or unexpected overflow.
+    cache.dirty_slot_pages.clear();
+    let LiveHashPageCache {
+        htable,
+        hoffsets,
+        mask,
+        live_entries,
+        pages,
+        ..
+    } = &mut *cache;
+    *mask = fill_live_hash_table(table, offsets, htable, hoffsets);
+    *live_entries = total_entries;
+    pages.clear();
+    for (_, c) in chunk_list {
+        if let Some(&first_addr) = c.table.first() {
+            pages.insert(first_addr >> LIVE_CHUNK_SHIFT, c.clone());
+        }
+    }
+    cache.valid = true;
+    LIVE_TABLE_FULL_REBUILDS.fetch_add(1, Ordering::Relaxed);
+    let gpu = copy_hash_arrays_to_live_slab(&cache.htable, &cache.hoffsets, cache.mask);
+    cache.last_gpu = gpu.clone();
+    gpu
 }
 
 /// [`Live`]s made, for the report.
@@ -4632,6 +4992,9 @@ pub(crate) fn trim_live_tables() {
     static PREVIOUS: AtomicU64 = AtomicU64::new(0);
     if let Some((_, old)) = take_stale_live(&LIVE, BOTTOMS.load(Ordering::Acquire), &PREVIOUS) {
         crate::host::retire(old);
+    }
+    if let Ok(mut cache) = LIVE_HASH_CACHE.try_lock() {
+        cache.last_gpu = None;
     }
 }
 
@@ -4729,7 +5092,7 @@ fn live_slow() -> Arc<Live> {
 #[inline(never)]
 fn live_chunked() -> Arc<Live> {
     let mut kept = LIVE.write().unwrap_or_else(|e| e.into_inner());
-    let (at, table, offsets, chunk_list, pending_rows) = {
+    let (at, table, offsets, chunk_list, pending_rows, dirty_updates, force_full) = {
         let m = map_read();
         let at = BOTTOMS.load(Ordering::Acquire);
         if let Some((made_at, live)) = kept.as_ref()
@@ -4745,6 +5108,8 @@ fn live_chunked() -> Arc<Live> {
             (full, dirty)
         };
         let mut chunks = LIVE_CHUNKS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut force_full = full;
+        let mut dirty_updates: Option<Vec<(u64, Option<Arc<LiveChunk>>)>> = None;
         let (pages_updated, pages_skipped) = if full {
             chunks.clear();
             let mut updated = 0u64;
@@ -4777,15 +5142,24 @@ fn live_chunked() -> Arc<Live> {
             (updated, 0)
         } else if let Some(dirty) = dirty {
             if let Some(m) = m.as_ref() {
-                update_dirty_live_pages(&mut chunks, dirty, |b| {
+                let dirty_keys: Vec<u64> = dirty.into_iter().collect();
+                let res = update_dirty_live_pages(&mut chunks, dirty_keys.iter().copied(), |b| {
                     let lo = b << LIVE_CHUNK_SHIFT;
                     match b.checked_add(1).and_then(|nb| nb.checked_shl(LIVE_CHUNK_SHIFT)) {
                         Some(hi) => build_live_chunk(m.iter_range(lo..hi)),
                         None => build_live_chunk(m.iter_range(lo..)),
                     }
-                })
+                });
+                dirty_updates = Some(
+                    dirty_keys
+                        .into_iter()
+                        .map(|b| (b, chunks.get(&b).cloned()))
+                        .collect(),
+                );
+                res
             } else {
                 chunks.clear();
+                force_full = true;
                 (0, 0)
             }
         } else {
@@ -4812,9 +5186,16 @@ fn live_chunked() -> Arc<Live> {
             chunk_list.push((prefix, c.clone()));
             prefix += c.offsets.len();
         }
-        (at, table, offsets, chunk_list, pending_rows)
+        (at, table, offsets, chunk_list, pending_rows, dirty_updates, force_full)
     };
-    let gpu = pending_rows.is_empty().then(|| upload_live_tables(&table, &offsets)).flatten();
+    let gpu = upload_live_tables_paged(
+        &table,
+        &offsets,
+        &chunk_list,
+        dirty_updates,
+        force_full,
+        pending_rows.is_empty(),
+    );
     let live = Arc::new(Live {
         live_gen: at,
         table,
@@ -19394,8 +19775,9 @@ pub(crate) fn report(frames: f64) {
         );
     }
     let (rt_live_pages_updated, rt_live_pages_skipped_clean) = live_page_stats();
+    let (rt_live_table_dirty_pages, rt_live_table_full_rebuilds) = live_table_page_stats();
     tracing::debug!(
-        "  host ray tracing, OMM/Tier-0 & hygiene (since start): {}; {}; skipped_bottoms={} tlas_guard_barriers={} late_rows={} unresolved_rows={} build_batch_barriers={} rt_live_pages_updated={} rt_live_pages_skipped_clean={}",
+        "  host ray tracing, OMM/Tier-0 & hygiene (since start): {}; {}; skipped_bottoms={} tlas_guard_barriers={} late_rows={} unresolved_rows={} build_batch_barriers={} rt_live_pages_updated={} rt_live_pages_skipped_clean={} rt_live_table_dirty_pages={} rt_live_table_full_rebuilds={}",
         omm::summary(),
         megakernel::summary(),
         SKIPPED_BOTTOMS.load(Ordering::Relaxed),
@@ -19405,6 +19787,8 @@ pub(crate) fn report(frames: f64) {
         C_BUILD_BATCH_BARRIERS.load(Ordering::Relaxed),
         rt_live_pages_updated,
         rt_live_pages_skipped_clean,
+        rt_live_table_dirty_pages,
+        rt_live_table_full_rebuilds,
     );
     let [host_slots, empty_slots, retired, run, unready, dispatches, none_shown] = heap_counts();
     tracing::debug!(
@@ -21663,6 +22047,167 @@ mod live_parts_tests {
         assert_eq!(fixed_chunks.get(&1), Some(&vec![page_size + 99]));
         assert!(!fixed_chunks.contains_key(&2));
         assert_eq!(fixed_chunks.get(&3), Some(&vec![3 * page_size + 30]));
+    }
+
+    #[test]
+    fn ns3_4_2_dirty_page_bitset_math_and_incremental_hash_table_parity() {
+        use std::collections::BTreeMap;
+        use super::{
+            DirtyPageBitset, LIVE_TABLE_PAGE_BYTES, fill_live_hash_table,
+            patch_live_hash_table_page_entries, rt_hash_mix,
+        };
+
+        // 1. Multi-word bitset math across 64-bit word boundaries.
+        let mut bs = DirtyPageBitset::default();
+        assert_eq!(bs.dirty_count(), 0);
+        bs.mark(0);
+        bs.mark(63);
+        bs.mark(64);
+        bs.mark(127);
+        bs.mark(128);
+        bs.mark(64); // idempotent
+        assert_eq!(bs.dirty_count(), 5);
+        assert!(bs.is_dirty(0) && bs.is_dirty(63) && bs.is_dirty(64) && bs.is_dirty(127) && bs.is_dirty(128));
+        assert!(!bs.is_dirty(1) && !bs.is_dirty(65) && !bs.is_dirty(200));
+        assert_eq!(bs.take_dirty_pages(), vec![0, 63, 64, 127, 128]);
+        assert_eq!(bs.dirty_count(), 0);
+
+        // Byte-range spanning across 4 MiB page boundaries.
+        bs.mark_byte_range(LIVE_TABLE_PAGE_BYTES - 8, 16);
+        assert_eq!(bs.take_dirty_pages(), vec![0, 1]);
+        bs.mark_byte_range(LIVE_TABLE_PAGE_BYTES * 3, 0);
+        assert_eq!(bs.dirty_count(), 0);
+        bs.mark_byte_range(LIVE_TABLE_PAGE_BYTES * 65, LIVE_TABLE_PAGE_BYTES * 2);
+        assert_eq!(bs.take_dirty_pages(), vec![65, 66]);
+        bs.mark(4);
+        bs.clear();
+        assert_eq!(bs.dirty_count(), 0);
+
+        // 2. Incremental 4 MiB page patch vs fresh full rebuild across 500 add/update/evict steps.
+        let make_chunk = |map: &BTreeMap<u64, (u64, u32)>, page: u64| -> (Vec<u64>, Vec<u32>) {
+            let lo = page << super::LIVE_CHUNK_SHIFT;
+            let hi = (page + 1) << super::LIVE_CHUNK_SHIFT;
+            let mut t = Vec::new();
+            let mut o = Vec::new();
+            for (&k, &(gpu, off)) in map.range(lo..hi) {
+                t.push(k);
+                t.push(gpu);
+                o.push(off);
+            }
+            (t, o)
+        };
+        let lookup = |ht: &[u64], ho: &[u32], mask: u32, key: u64| -> Option<(u64, u32)> {
+            let mut slot = (rt_hash_mix(key as u32, (key >> 32) as u32) & mask) as usize;
+            for _ in 0..=(mask as usize) {
+                let k = ht[2 * slot];
+                if k == key {
+                    return Some((ht[2 * slot + 1], ho[slot]));
+                }
+                if k == 0 {
+                    return None;
+                }
+                slot = (slot + 1) & (mask as usize);
+            }
+            None
+        };
+
+        let mut model: BTreeMap<u64, (u64, u32)> = BTreeMap::new();
+        for p in 0..8u64 {
+            for i in 0..9u64 {
+                let k = (p << super::LIVE_CHUNK_SHIFT) + (i + 1) * 0x1000;
+                model.insert(k, (0x9000_0000 + k, (p * 100 + i) as u32));
+            }
+        }
+        let full_table_from = |m: &BTreeMap<u64, (u64, u32)>| -> (Vec<u64>, Vec<u32>) {
+            let mut t = Vec::with_capacity(m.len() * 2);
+            let mut o = Vec::with_capacity(m.len());
+            for (&k, &(g, off)) in m {
+                t.push(k);
+                t.push(g);
+                o.push(off);
+            }
+            (t, o)
+        };
+        let (init_t, init_o) = full_table_from(&model);
+        let mut inc_ht = Vec::new();
+        let mut inc_ho = Vec::new();
+        let mask = fill_live_hash_table(&init_t, &init_o, &mut inc_ht, &mut inc_ho);
+        assert_eq!(inc_ho.len(), 256); // 72 * 2 = 144 -> next_power_of_two = 256 (<= 50% load for <= 128 keys)
+        let mut live_count = init_o.len() as isize;
+        let mut page_cache: BTreeMap<u64, (Vec<u64>, Vec<u32>)> =
+            (0..8u64).map(|p| (p, make_chunk(&model, p))).collect();
+        let mut slot_dirty = DirtyPageBitset::default();
+
+        // Unchanged page must report changed == false and delta == 0.
+        let (same_t, same_o) = make_chunk(&model, 3);
+        let (changed, delta) = patch_live_hash_table_page_entries(
+            &mut inc_ht,
+            &mut inc_ho,
+            mask,
+            &page_cache[&3].0,
+            &page_cache[&3].1,
+            &same_t,
+            &same_o,
+            &mut slot_dirty,
+        )
+        .unwrap();
+        assert!(!changed && delta == 0 && slot_dirty.dirty_count() == 0);
+
+        let mut seed = 0xD1B5_4A32_D192_ED03u64;
+        for step in 0..500u64 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let page = seed % 8;
+            let slot_id = ((seed >> 8) % 16) + 1;
+            let key = (page << super::LIVE_CHUNK_SHIFT) + slot_id * 0x1000;
+            // Keep total live entries well below 50% of fixed capacity (`cap = 128` -> max 64,
+            // wait init is 64 so cap = 256 -> max 128!).
+            if (seed >> 16) & 1 == 0 {
+                model.remove(&key);
+            } else {
+                model.insert(key, (0xA000_0000 + step * 0x100, (step & 0xFFFF) as u32));
+            }
+            let (new_t, new_o) = make_chunk(&model, page);
+            let (old_t, old_o) = page_cache.get(&page).cloned().unwrap_or_default();
+            let (_ch, d) = patch_live_hash_table_page_entries(
+                &mut inc_ht,
+                &mut inc_ho,
+                mask,
+                &old_t,
+                &old_o,
+                &new_t,
+                &new_o,
+                &mut slot_dirty,
+            )
+            .unwrap();
+            live_count += d;
+            page_cache.insert(page, (new_t, new_o));
+            assert_eq!(live_count as usize, model.len(), "step {step}");
+
+            if step % 25 == 0 {
+                let (ft, fo) = full_table_from(&model);
+                let mut ref_ht = Vec::new();
+                let mut ref_ho = Vec::new();
+                let ref_mask = fill_live_hash_table(&ft, &fo, &mut ref_ht, &mut ref_ho);
+                for p in 0..8u64 {
+                    for s in 1..=16u64 {
+                        let k = (p << super::LIVE_CHUNK_SHIFT) + s * 0x1000;
+                        assert_eq!(
+                            lookup(&inc_ht, &inc_ho, mask, k),
+                            lookup(&ref_ht, &ref_ho, ref_mask, k),
+                            "step {step} key {k:#x}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ns3_4_2_ser_hint_only_and_ptlas_fail_closed() {
+        assert!(super::indirect_rays::SER_HINT_ONLY);
+        assert!(!super::ptlas::can_activate(true, 12, false));
+        assert!(!super::ptlas::can_activate(false, 12, true));
+        assert!(super::ptlas::can_activate(true, 12, true));
     }
 
     #[test]
