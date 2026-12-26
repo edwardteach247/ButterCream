@@ -1211,7 +1211,7 @@ impl Sent {
         }
         let c = usize::from(compute);
         let ep = crate::barriers::cbv_write_barrier_epoch();
-        if ep == self.cbv_epoch[c] {
+        if ep == self.cbv_epoch[c] && !crate::host::d3d12_debug() {
             return;
         }
         self.rebind_cbvs_cold(list, compute, c, ep);

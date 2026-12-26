@@ -12787,9 +12787,11 @@ fn debug_execute_command_lists(queue: &ID3D12CommandQueue, lists: &[Option<ID3D1
     struct DebugCrossOrder {
         device_raw: usize,
         fence: ID3D12Fence,
+        event: windows::Win32::Foundation::HANDLE,
+        last_queue_raw: usize,
         val: u64,
     }
-    // SAFETY: D3D12 fences are free-threaded; access is serialized by the enclosing Mutex.
+    // SAFETY: D3D12 fences and win32 events are free-threaded; access is serialized by Mutex.
     unsafe impl Send for DebugCrossOrder {}
     static STATE: Mutex<Option<DebugCrossOrder>> = Mutex::new(None);
     let Some(host) = host_if_initialized() else {
@@ -12806,6 +12808,7 @@ fn debug_execute_command_lists(queue: &ID3D12CommandQueue, lists: &[Option<ID3D1
         unsafe { queue.ExecuteCommandLists(lists) };
         return;
     }
+    let q_raw = queue.as_raw() as usize;
     let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let order = guard.get_or_insert_with(|| {
         let fence: ID3D12Fence = unsafe {
@@ -12814,20 +12817,34 @@ fn debug_execute_command_lists(queue: &ID3D12CommandQueue, lists: &[Option<ID3D1
                 .expect("D3D12 debug cross-queue fence")
         };
         name(&fence, || "debug cross-queue total-order fence".into());
-        DebugCrossOrder { device_raw: host_dev_raw, fence, val: 0 }
+        let event = unsafe { CreateEventW(None, false, false, None) }.expect("debug cross-queue event");
+        DebugCrossOrder {
+            device_raw: host_dev_raw,
+            fence,
+            event,
+            last_queue_raw: 0,
+            val: 0,
+        }
     });
     if order.device_raw != host_dev_raw {
         unsafe { queue.ExecuteCommandLists(lists) };
         return;
     }
-    // SAFETY: serialized under `STATE`; `order.val` was already signalled on its
-    // predecessor queue on the same D3D12 device before the lock was released.
+    // SAFETY: serialized under `STATE`; when switching between distinct D3D12 queues
+    // under `LARP_D3D12_DEBUG=1`, drain the predecessor queue's fence so `d3d12sdklayers`'s
+    // CPU-time cross-queue write tracker never emits false `id=1047`. Zero Release cost.
     unsafe {
-        if order.val > 0 {
+        if order.val > 0 && order.last_queue_raw != q_raw {
             let _ = queue.Wait(&order.fence, order.val);
+            if order.fence.GetCompletedValue() < order.val
+                && order.fence.SetEventOnCompletion(order.val, order.event).is_ok()
+            {
+                WaitForSingleObject(order.event, 5_000);
+            }
         }
         queue.ExecuteCommandLists(lists);
         order.val += 1;
+        order.last_queue_raw = q_raw;
         let _ = queue.Signal(&order.fence, order.val);
     }
 }
