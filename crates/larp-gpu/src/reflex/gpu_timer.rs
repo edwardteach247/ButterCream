@@ -527,8 +527,8 @@ mod tests {
     fn ticks_to_valid_us_converts_and_guards_wrap_zero_and_clamp() {
         assert_eq!(READBACK_BYTES, 64);
         assert_eq!(TOTAL_QUERIES, 8);
-        // 1 GHz tick clock: 16_667 ticks == 16_667 us.
-        assert_eq!(ticks_to_valid_us(1_000, 17_667, 1_000_000_000), Some(16_667));
+        // 1 GHz tick clock: 16_667_000 ticks == 16_667 us.
+        assert_eq!(ticks_to_valid_us(1_000, 16_668_000, 1_000_000_000), Some(16_667));
         // 100 MHz tick clock: 1_234 ticks == 12 us.
         assert_eq!(ticks_to_valid_us(500, 1_734, 100_000_000), Some(12));
         // Boundary valid limits: 1 us and 500_000 us.

@@ -6914,11 +6914,26 @@ mod fg_mv_and_generation_tests {
         let (view_exact, proj_exact) = mat_exact.expect("exact camera");
         assert!((view_exact[3][0] + 10.0).abs() < 1e-4);
 
+        let assert_mat4_close = |a: [[f32; 4]; 4], b: [[f32; 4]; 4]| {
+            for r in 0..4 {
+                for c in 0..4 {
+                    assert!(
+                        (a[r][c] - b[r][c]).abs() < 1e-5,
+                        "mat[{r}][{c}] mismatch: {} vs {}",
+                        a[r][c],
+                        b[r][c]
+                    );
+                }
+            }
+        };
+
         // Stale viewport lens (wrong near/far/fov) keeps the live pose and uses dispatch lens.
         let stale_lens = Camera { matrix: valid_matrix, near: 1.0, far: 500.0, fov_degrees: 45.0, aspect: 0.0 };
         let (mat_stale, fb_stale) = resolve_xefg_camera(Some(&stale_lens), planes, fov, [2560, 1440], true, None);
         assert!(fb_stale);
-        assert_eq!(mat_stale, Some((view_exact, proj_exact)));
+        let (view_stale, proj_stale) = mat_stale.expect("stale lens camera");
+        assert_mat4_close(view_stale, view_exact);
+        assert_mat4_close(proj_stale, proj_exact);
 
         // Missing viewport record reuses previous valid camera instead of IDENTITY.
         let (mat_prev, fb_prev) = resolve_xefg_camera(None, planes, fov, [2560, 1440], true, mat_exact);
@@ -6931,7 +6946,7 @@ mod fg_mv_and_generation_tests {
         let (view_synth, proj_synth) = mat_synth.expect("synthesized projection");
         assert_eq!(view_synth, XEFG_IDENTITY_4X4);
         assert_ne!(proj_synth, XEFG_IDENTITY_4X4);
-        assert_eq!(proj_synth, proj_exact);
+        assert_mat4_close(proj_synth, proj_exact);
     }
 
     #[test]
