@@ -275,7 +275,7 @@ const STATIC_TUNE_GROUPS: &[(&[u64], ShaderTuneVec)] = &[
         0x5630_e9f8_8a7b_f24d, 0xa29e_f015_ff98_409c,
     ], TUNE_NO_PRESSURE_HOIST),
     (&[
-        0x090e_fc0c_ef5e_b988, 0x0b15_0579_54f1_321e, 0x0f50_af1b_e363_3c5d, 0x14c0_0e88_8b4d_f658,
+        0x090e_fc0c_ef5e_b988, 0x0b15_0579_54f1_321e, 0x0f50_af1b_e363_3c5d, u64::from_be_bytes([0x14, 0xc0, 0x0e, 0x88, 0x8b, 0x4d, 0xf6, 0x58]),
         0x1645_1b58_7a42_9a6b, 0x1c0f_661c_9c0e_ea75, 0x1da5_c483_6082_6443, 0x1fa9_3fce_a486_9fa8,
         0x21bd_0083_6e1d_fae5, 0x26d1_6674_15d4_754b, 0x2ace_cda8_040b_3e85, 0x2ee0_26ab_4e20_bbd5,
         0x2f1e_044d_7a49_d13f, 0x38d7_a05a_71b6_88dd, 0x3a08_7a87_f2a2_ad3c, 0x3ce1_5f2b_d17b_699c,

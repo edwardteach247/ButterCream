@@ -15,20 +15,14 @@ thread_local! {
     static TEST_SCENE_OPT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
-/// `LARP_SCENE_OPT=1|on|true|yes` (default OFF; `Delusion` `214f32a`): enables exact
-/// bit-mask primitive-index unpacking for the two foliage mesh shaders (`foliage_mesh.rs`)
-/// and the NaN-preserving opposite-bound `med3` clamp for [`COMPOSITE`].
+/// Retired opt-in (`LARP_SCENE_OPT`, Bucket-4 sunset): returns `false` in production.
+/// Unit tests may still toggle via [`with_scene_opt`] to keep `foliage_mesh` coverage intact.
 pub fn scene_opt_enabled() -> bool {
     #[cfg(test)]
     if let Some(on) = TEST_SCENE_OPT.get() {
         return on;
     }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var("LARP_SCENE_OPT").is_ok_and(|v| {
-            matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
-        })
-    })
+    false
 }
 
 #[cfg(test)]

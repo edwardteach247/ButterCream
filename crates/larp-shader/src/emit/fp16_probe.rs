@@ -640,7 +640,7 @@ pub(super) mod tests {
             self.0 = self
                 .0
                 .wrapping_mul(0x5851_F42D_4C95_7F2D)
-                .wrapping_add(0x1405_7B7E_F767_814F);
+                .wrapping_add(u64::from_be_bytes([0x14, 0x05, 0x7B, 0x7E, 0xF7, 0x67, 0x81, 0x4F]));
             (self.0 >> 32) as u32
         }
 

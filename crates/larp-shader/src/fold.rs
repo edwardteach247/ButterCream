@@ -59,22 +59,17 @@ pub(crate) fn fits_host_regs(console_vgprs: u16) -> bool {
     2 * u32::from(console_vgprs) + u32::from(TEMP_VGPRS) <= u32::from(HOST_MAX_REGS)
 }
 
-/// Whether console wave64 compute programs that a 32-lane host cannot run in
-/// another exact form are folded: only with `LARP_WAVE_FOLDED=1`. Off by
-/// default: on many cards the folded programs cost so much card time that
-/// play fell to a few frames a second, and foliage flickered. Part of the
-/// translation: the shader cache keys on it.
+/// Retired broad eager wave64-to-wave32 folding (`LARP_WAVE_FOLDED=1`, Bucket-4 sunset):
+/// on many cards eager folding doubled register pressure and tanked frame times.
+/// Kept as a constant `false` for caller compatibility; last-resort fallback stays active.
 pub fn enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LARP_WAVE_FOLDED").is_some_and(|v| v == "1"))
+    false
 }
 
-/// Whether, with folding off, a program is still folded where its next form would
-/// be one that costs group barriers (deep skips, wave-wide branches), an approximate
-/// one, or none: yes unless `LARP_WAVE_FOLDED=0`.
+/// Whether, with eager folding retired, a program is still folded as a true last resort
+/// before leaving a wave64 compute program at 64 lanes on a 32-lane host: always `true`.
 pub fn last_resort() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LARP_WAVE_FOLDED").is_none_or(|v| v != "0"))
+    true
 }
 
 /// Which console half a copy of a vector instruction runs for.
