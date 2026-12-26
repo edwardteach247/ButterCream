@@ -57,7 +57,7 @@ const MAX_TRACK_SLOTS: usize = 24;
 const EXTRA_TRACK_SLOTS: usize = MAX_TRACK_SLOTS - BUILT; // 19 slots (5..=23)
 
 /// 32-bit lock-free replacement for RAGE's 8-bit `context_slots` mask (`title+0x75DDB7C`),
-/// unlocking >8 recording threads and simultaneous Guest Async Compute (`LARP_GUEST_ASYNC_COMPUTE=1`).
+/// unlocking >8 recording threads and selective Guest Async Compute (`LARP_GUEST_ASYNC_BESIDE`).
 static CONTEXT_SLOT_MASK: AtomicU32 = AtomicU32::new(0x1F);
 
 /// Allocates the lowest available context slot index (`0..31`) or `u32::MAX` (`-1`) if exhausted.
@@ -99,22 +99,6 @@ pub fn wait_semaphores_info() -> Option<(usize, &'static [u8])> {
     let live = LIVE.get()?;
     let table_addr = live.homes[live.table.wait_semaphores];
     Some((table_addr, live.table.added))
-}
-
-/// Opt-in toggle (`LARP_GUEST_ASYNC_COMPUTE=1`) allowing RAGE's guest async compute
-/// queue to remain active alongside `w > 5` recording threads (default OFF while
-/// Wave D.1 lockstep elimination is pending; ready for Wave D.1 A/B testing).
-fn guest_async_compute_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        matches!(
-            std::env::var("LARP_GUEST_ASYNC_COMPUTE")
-                .ok()
-                .map(|v| v.trim().to_ascii_lowercase())
-                .as_deref(),
-            Some("1" | "on" | "true" | "yes")
-        )
-    })
 }
 
 /// The build's recording threads, and the elements it has by slot.
@@ -1060,83 +1044,20 @@ fn asked(most: usize) -> Option<usize> {
 }
 
 /// Default hard safety cap on recording workers (`GH #3` + `V5-D5`):
-/// retail `1.0.2.1` has an unpatched 16-bit context-slot mask at
-/// `title+0x75E7EB8 = 0x0FFF` (`title+0x75E_7EB8`, 12 slots `0..=11`, referenced at
-/// `title+0x247116e` across 473 sites and backed by `title+0xa943ac0`). Keeping
-/// `<= 10` workers (`10 + 1 render = 11 <= 12`) leaves 1 spare slot and keeps
-/// 8C/16T hosts safe from oversubscription.
+/// retail `1.0.2.1` has a 16-bit context-slot mask at `title+0x75E7EB8 = 0x0FFF`
+/// (12 slots `0..=11`, backed by `title+0xa943ac0`). Keeping `<= 10` workers
+/// (`10 + 1 render = 11 <= 12`) leaves 1 spare slot unless `poolfix` lifted the
+/// recorder cap (`RECORDER_CAP_LIFT`).
 const SAFE_MAX_RECORDING_WORKERS: usize = 10;
-const CTX_MASK16_DATA_RVA: usize = 0x75E_7EB8;
-const CTX_MASK16_INIT_RVA: usize = 0x247_116E;
-const STOCK_CTX_MASK16: u16 = 0x0FFF;
-
-/// Opt-in flag (`LARP_SUBRENDER_WIDE_SLOTS=1`, default OFF) permitting `> 10`
-/// recording workers ONLY on `>= 24` fast-logical-thread CPUs (12C/24T / 16C/32T)
-/// AND only after live byte verification confirms `title+0x75E7EB8` has been widened
-/// beyond stock `0x0FFF` (strictly fail-closed to `10` on stock retail `1.0.2.1`).
-fn parse_wide_slots_opt_in(raw: Option<&str>) -> bool {
-    raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
-}
-
-fn wide_slots_opt_in() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| parse_wide_slots_opt_in(std::env::var("LARP_SUBRENDER_WIDE_SLOTS").ok().as_deref()))
-}
-
-/// Probes retail `1.0.2.1`'s secondary 16-bit context-slot mask (`title+0x75E7EB8`)
-/// and reference site (`title+0x247116e`) in the mapped image at `base`.
-/// Returns `Some(mask16)` if both addresses are readable committed image memory.
-fn probe_secondary_context_mask(base: usize, run_phases_rva: usize) -> Option<u16> {
-    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_NOACCESS, VirtualQuery};
-    if base == 0 || run_phases_rva != 0x43C_38A0 {
-        return None;
-    }
-    let readable = |addr: usize, len: usize| -> bool {
-        let mut mbi = MEMORY_BASIC_INFORMATION::default();
-        // SAFETY: read-only address-space metadata query.
-        let ok = unsafe {
-            VirtualQuery(
-                addr as *const std::ffi::c_void,
-                &mut mbi,
-                std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
-            )
-        };
-        if ok == 0 || mbi.State != MEM_COMMIT || (mbi.Protect & PAGE_NOACCESS) != 0 {
-            return false;
-        }
-        let end = (mbi.BaseAddress as usize).saturating_add(mbi.RegionSize);
-        addr.checked_add(len).is_some_and(|need| need <= end)
-    };
-    let mask_addr = base.checked_add(CTX_MASK16_DATA_RVA)?;
-    let init_addr = base.checked_add(CTX_MASK16_INIT_RVA)?;
-    if !readable(mask_addr, 2) || !readable(init_addr, 4) {
-        return None;
-    }
-    // SAFETY: `VirtualQuery` verified `[mask_addr, mask_addr + 2)` is committed and readable.
-    Some(unsafe { (mask_addr as *const u16).read_unaligned() })
-}
 
 /// Computes the fail-closed recording worker upper bound:
-/// - Always `<= SAFE_MAX_RECORDING_WORKERS` (`10`) by default or on `< 24` P-core threads (including 8C/16T).
-/// - Even with `LARP_SUBRENDER_WIDE_SLOTS=1` on 12C/24T or 16C/32T (`fast_logical >= 24`),
-///   stays fail-closed at `10` whenever `title+0x75E7EB8` holds stock `0x0FFF` (12 slots) or is unverified,
-///   because `title+0xa943ac0` backing capacity and its 473 references only hold 12 slots on stock retail `1.0.2.1`.
-fn effective_recording_worker_cap(
-    table_cap: usize,
-    fast_logical: usize,
-    wide_slots_requested: bool,
-    probed_mask16: Option<u16>,
-) -> usize {
+/// - `<= SAFE_MAX_RECORDING_WORKERS` (`10`) unless `poolfix::lifted_recorder_cap()`
+///   widened the retail 12-slot backing table (`RECORDER_CAP_LIFT`).
+fn effective_recording_worker_cap(table_cap: usize, lifted_cap: Option<usize>) -> usize {
     let base_cap = table_cap.min(MAX_TRACK_SLOTS - 1);
-    if !wide_slots_requested || fast_logical < 24 {
-        return base_cap.min(SAFE_MAX_RECORDING_WORKERS);
-    }
-    match probed_mask16 {
-        Some(mask) if mask != STOCK_CTX_MASK16 && mask.count_ones() > 12 => {
-            let mask_workers = (mask.count_ones() as usize).saturating_sub(1);
-            base_cap.min(mask_workers)
-        }
-        _ => base_cap.min(SAFE_MAX_RECORDING_WORKERS),
+    match lifted_cap {
+        Some(cap) => base_cap.min(cap),
+        None => base_cap.min(SAFE_MAX_RECORDING_WORKERS),
     }
 }
 
@@ -1152,28 +1073,7 @@ pub fn recording_threads(blake3_hex: &str, base: usize) -> Result<usize, String>
     };
     let table_cap = BUILT + s.added.len().min(larp_loader::MAX_ADDED);
     let lifted_cap = crate::poolfix::lifted_recorder_cap();
-    let wide_req = wide_slots_opt_in() || lifted_cap.is_some();
-    let fast_logical = larp_hle::cpus::fast_logical();
-    let probed_mask16 = if lifted_cap.is_some() {
-        Some(0xFFFF)
-    } else if wide_req {
-        probe_secondary_context_mask(base, s.run_phases)
-    } else {
-        None
-    };
-    let max_workers = if let Some(cap) = lifted_cap {
-        table_cap.min(MAX_TRACK_SLOTS - 1).min(cap)
-    } else {
-        effective_recording_worker_cap(table_cap, fast_logical, wide_req, probed_mask16)
-    };
-    if wide_req && max_workers <= SAFE_MAX_RECORDING_WORKERS {
-        tracing::warn!(
-            fast_logical,
-            mask16 = probed_mask16.map(|m| format!("{m:#06x}")),
-            "recording threads: LARP_SUBRENDER_WIDE_SLOTS=1 kept fail-closed at {SAFE_MAX_RECORDING_WORKERS} \
-             (requires >=24 fast logical CPUs and title+0x75E7EB8/title+0xa943ac0 widened beyond stock 0x0FFF)"
-        );
-    }
+    let max_workers = effective_recording_worker_cap(table_cap, lifted_cap);
     let Some(threads) = asked(max_workers) else {
         return Ok(BUILT);
     };
@@ -1215,9 +1115,7 @@ pub fn recording_threads(blake3_hex: &str, base: usize) -> Result<usize, String>
     let replayed = s.replay.len();
     tracing::info!(
         inline_track_slots = inline_track_slots_enabled(),
-        guest_async_compute = guest_async_compute_enabled(),
-        "recording threads: {threads} (index bytes {added:?} for the added ones), {replayed} setters reach each; async compute {}",
-        if guest_async_compute_enabled() { "ON (LARP_GUEST_ASYNC_COMPUTE=1)" } else { "off" }
+        "recording threads: {threads} (index bytes {added:?} for the added ones), {replayed} setters reach each"
     );
     Ok(threads)
 }
@@ -1406,9 +1304,8 @@ fn place(live: &Live, tls: u32) -> Result<(), String> {
         0xF0, 0x08, 0x05, 0xB6, 0xA0, 0x15, 0x05,
         0xC3,
     ];
-    let keep_async_legacy = guest_async_compute_enabled();
     let beside_may = beside::requested_kinds(s.beside.all_kinds, s.beside.good_kinds);
-    let keep_async = keep_async_legacy || beside_may.is_some();
+    let keep_async = beside_may.is_some();
     let slot_count = if keep_async {
         (1 + threads * 2).min(MAX_TRACK_SLOTS)
     } else {
@@ -1480,7 +1377,7 @@ fn place(live: &Live, tls: u32) -> Result<(), String> {
             );
         }
     }
-    if !(keep_async_legacy || beside_ok) || !wide_ctx_ok {
+    if !beside_ok || !wide_ctx_ok {
         patch("async compute's switch", s.async_compute.rva, s.async_compute.old, &with_last(&s.async_compute, &[0]))?;
     }
     patch("the count", s.count.rva, s.count.old, &with_last(&s.count, &(threads as u32).to_le_bytes()))?;
@@ -1607,22 +1504,13 @@ mod tests {
     }
 
     #[test]
-    fn wide_slots_gate_stays_fail_closed_on_8c16t_and_stock_0fff_mask() {
-        assert!(!parse_wide_slots_opt_in(None));
-        assert!(!parse_wide_slots_opt_in(Some("0")));
-        assert!(parse_wide_slots_opt_in(Some("1")));
-        assert!(parse_wide_slots_opt_in(Some("on")));
-
-        // Default OFF always caps at 10 regardless of core count or mask.
-        assert_eq!(effective_recording_worker_cap(15, 16, false, Some(0xFFFF)), 10);
-        assert_eq!(effective_recording_worker_cap(15, 32, false, Some(0xFFFF)), 10);
-        // 8C/16T (<24 fast logical) stays capped at 10 even when requested.
-        assert_eq!(effective_recording_worker_cap(15, 16, true, Some(0xFFFF)), 10);
-        // 16C/32T with stock unpatched `0x0FFF` (12 slots) or unverified stays fail-closed at 10.
-        assert_eq!(effective_recording_worker_cap(15, 32, true, None), 10);
-        assert_eq!(effective_recording_worker_cap(15, 32, true, Some(STOCK_CTX_MASK16)), 10);
-        // 16C/32T with byte-verified widened 16-slot mask (`0xFFFF`) unlocks up to `min(table_cap, 15)`.
-        assert_eq!(effective_recording_worker_cap(15, 32, true, Some(0xFFFF)), 15);
-        assert_eq!(effective_recording_worker_cap(14, 24, true, Some(0xFFFF)), 14);
+    fn recording_worker_cap_respects_safe_default_and_lifted_cap() {
+        // Default without `RECORDER_CAP_LIFT` caps at `SAFE_MAX_RECORDING_WORKERS` (10).
+        assert_eq!(effective_recording_worker_cap(15, None), 10);
+        assert_eq!(effective_recording_worker_cap(8, None), 8);
+        // Lifted recorder cap unlocks up to `min(table_cap, MAX_TRACK_SLOTS - 1, lifted)`.
+        assert_eq!(effective_recording_worker_cap(15, Some(15)), 15);
+        assert_eq!(effective_recording_worker_cap(14, Some(16)), 14);
+        assert_eq!(effective_recording_worker_cap(30, Some(30)), MAX_TRACK_SLOTS - 1);
     }
 }
