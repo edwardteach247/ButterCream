@@ -45,7 +45,7 @@ macro_rules! define_larp_flags {
 
         /// Single authoritative slice of runtime-only env vars excluded from
         /// both pipeline warm-manifest identities and `--if-needed` precompile stamps.
-        pub const RUNTIME_ONLY_ENV_VARS: &[&str] = &[
+        pub static RUNTIME_ONLY_ENV_VARS: &[&str] = &[
             $( $name, )*
         ];
     };
