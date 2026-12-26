@@ -41,6 +41,16 @@ use crate::ir::Reg;
 pub(crate) mod tune_table;
 #[path = "by_hash/big5.rs"]
 pub(crate) mod big5; // FN2-4E-BIG5
+#[path = "by_hash/hair_rdna.rs"]
+pub(crate) mod hair_rdna;
+#[path = "by_hash/haze_blur.rs"]
+pub(crate) mod haze_blur;
+#[path = "by_hash/probe_temporal_32f.rs"]
+pub(crate) mod probe_temporal_32f;
+#[path = "by_hash/shadow_mip_fuse.rs"]
+pub(crate) mod shadow_mip_fuse;
+#[path = "by_hash/shadow_smoothing.rs"]
+pub(crate) mod shadow_smoothing;
 
 /// A stretch of one program's code replaced by other code.
 pub(crate) struct Code {
@@ -624,12 +634,16 @@ fn code_rules_for(len: usize, fnv: u64) -> impl Iterator<Item = &'static Code> {
     } else {
         &[]
     };
+    let probe_32f: &[Code] = probe_temporal_32f::active_rules();
+    let haze: &[Code] = haze_blur::active_rules();
     let ultra_gi = super::host_ultra_gi_reflections();
     CODE.iter()
         .chain(SHADOW_ATLAS_LINEAR)
         .chain(fog)
         .chain(sun)
         .chain(probes)
+        .chain(probe_32f)
+        .chain(haze)
         .chain(amd)
         .chain(opt_in)
         .chain(wide_tile_rules(len, fnv))
@@ -761,6 +775,8 @@ pub(crate) fn replace_code(code: &mut Vec<u8>) {
         }
     }
     for rule in rules {
+        probe_temporal_32f::note_hit(rule.fnv);
+        haze_blur::note_hit(rule.fnv);
         if rule.to > code.len() {
             code.resize(rule.to, 0);
         }

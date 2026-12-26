@@ -12,6 +12,9 @@ use super::{Container, FourCC, HostShader, HwStage, ShaderError, shader::Shader}
 use crate::dxbc::{u16_at, u32_at};
 use std::cell::RefCell;
 
+#[path = "by_hash/mesh_stage_compact.rs"]
+pub mod mesh_stage_compact;
+
 /// Occupancy target for non-full mesh shaders: pruning unused generic rows
 /// whenever output storage exceeds `8 KiB` lets depth/shadow/trimmed shaders
 /// drop down to `>1` threadgroup per SM instead of staying bloated up to 32 KiB.
@@ -152,11 +155,12 @@ fn inspect_pixel_consumer(dxil: &[u8]) -> Result<(Vec<SigElement>, bool), Shader
     }
     let in_count = usize::from(*p.get(32).ok_or(ShaderError::Malformed("truncated pixel PSV"))?);
     let out_count = usize::from(*p.get(33).ok_or(ShaderError::Malformed("truncated pixel PSV"))?);
-    let inputs = match c.part(FourCC::ISG1) {
-        Some(_) => fields(&c, FourCC::ISG1)?,
+    let mut inputs = match c.part(FourCC::ISG1) {
+        Some(part) => mesh_stage_compact::parse_sig_with_usage(part.data, true)?,
         None if in_count == 0 => Vec::new(),
         None => return Err(ShaderError::Malformed("missing pixel ISG1")),
     };
+    inputs.retain(|e| is_unknown_dynamic(e) || mesh_stage_compact::is_live_pixel_input(e));
     let outputs = match c.part(FourCC::OSG1) {
         Some(_) => fields(&c, FourCC::OSG1)?,
         None if out_count == 0 => Vec::new(),
@@ -359,16 +363,39 @@ pub(super) fn apply(s: &mut Shader) -> Result<(), &'static str> {
                     return Err(err);
                 }
             };
+            let raw_bytes =
+                mesh_output_bytes(&s.outputs, &s.prims, mesh.max_vertices, mesh.max_primitives);
+            let compact_stats = mesh_stage_compact::plan_pair_compaction(
+                &s.outputs,
+                &s.prims,
+                &req.inputs,
+                mesh.max_vertices,
+                mesh.max_primitives,
+            )
+            .ok();
             let out_ids = retain_signature(&mut s.outputs, &plan.keep_out);
-            if s.outputs.len() != out_ids.len() {
+            let out_changed = s.outputs.len() != out_ids.len();
+            if out_changed {
                 s.m.remap_interface(&out_ids, false)?;
             }
+            let mut prim_changed = false;
             if !s.prims.is_empty() {
                 let prim_ids = retain_signature(&mut s.prims, &plan.keep_prim);
-                if s.prims.len() != prim_ids.len() {
+                prim_changed = s.prims.len() != prim_ids.len();
+                if prim_changed {
                     s.m.remap_primitive_interface(&prim_ids)?;
                 }
             }
+            let pruned_bytes =
+                mesh_output_bytes(&s.outputs, &s.prims, mesh.max_vertices, mesh.max_primitives);
+            mesh_stage_compact::note_link_stats(
+                raw_bytes,
+                pruned_bytes,
+                out_changed
+                    || prim_changed
+                    || compact_stats.as_ref().is_some_and(|p| p.rows_compacted > 0),
+                compact_stats.as_ref().is_some_and(|p| p.channels_trimmed > 0),
+            );
             super::dxc_opt::note_mesh_rows_pruned(plan.rows_pruned);
             Ok(())
         }
