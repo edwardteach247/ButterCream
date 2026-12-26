@@ -2,13 +2,13 @@
 
 //! `LARP_JOIN_WAKE_PENDING=1` (off by default; read at start; unset, `0`,
 //! `off` or empty: nothing placed): while the title's main thread is in a
-//! task-graph join, every `Job_PoolSignalPending` (`0x144da4200`) of pools 0
-//! and 1 asks the title's own wake loop for `min(busy + queued, workers)`
+//! task-graph join, every `Job_PoolSignalPending` (`rvadb::hle::joinwake::SIGNAL_PENDING`)
+//! of pools 0 and 1 asks the title's own wake loop for `min(busy + queued, workers)`
 //! where the title's rule would ask for fewer.
 //!
 //! **The title's rule (build 1.0.2.1):** `pool+0x1c` is the weight of the
 //! pool's unfinished jobs. `Job_PoolSignalPending` asks for `ceil(weight / 16)`
-//! workers and `Job_PoolWakeWorkers` (`0x144da4240`) wakes
+//! workers and `Job_PoolWakeWorkers` (`rvadb::hle::joinwake::WAKE_WORKERS`) wakes
 //! `min(that, workers) - busy`. When pool-0 workers are busy running pool-1
 //! jobs (linked via `+0x28`/`+0x30`) or jobs are light (<16), `ceil(w/16)` can
 //! under-wake. This entry hook raises `edx` (`weight`) to `16 * want` while a
@@ -223,14 +223,24 @@ pub(crate) unsafe fn setup(base: usize) -> bool {
     // code jumps into the first six bytes (the function's only entry).
     // Uses `hook_entry_int` because `Job_PoolSignalPending` takes only integer
     // arguments (`rcx = pool`, `edx = weight`).
-    if let Err(e) = unsafe { callhook::hook_entry_int(base + SIGNAL_PENDING, &SIGNAL_PROLOGUE, signalled) } {
-        return refused(&format!("Job_PoolSignalPending's entry 0x144da4200 not hooked ({e})"));
+    if let Err(e) = unsafe {
+        callhook::hook_entry_int(
+            larp_titledb::rvadb::resolve_rva(base, SIGNAL_PENDING),
+            &SIGNAL_PROLOGUE,
+            signalled,
+        )
+    } {
+        return refused(&format!(
+            "Job_PoolSignalPending's entry {:#x} not hooked ({e})",
+            larp_titledb::rvadb::retail_va(SIGNAL_PENDING)
+        ));
     }
     ON.store(true, Relaxed);
     tracing::info!(
-        "join wake pending (LARP_JOIN_WAKE_PENDING=1): placed: Job_PoolSignalPending 0x144da4200; while a main-thread join is open a signal of \
+        "join wake pending (LARP_JOIN_WAKE_PENDING=1): placed: Job_PoolSignalPending {:#x}; while a main-thread join is open a signal of \
          pools 0 and 1 asks the title's wake loop for min(busy + queued, workers) where the title's ceil(weight / 16) is less, pool 0's excess \
-         for its linked pool (+0x28); no job, order or dependency changes"
+         for its linked pool (+0x28); no job, order or dependency changes",
+        larp_titledb::rvadb::retail_va(SIGNAL_PENDING),
     );
     true
 }

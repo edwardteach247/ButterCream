@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 use crate::vehicle::{self, Seat};
 use larp_game::hooks::{FirstPerson as FirstPersonHooks, ViewStateLayout};
 use larp_loader::callhook::{self, Regs};
+use larp_titledb::rvadb::hle::firstperson::{FP_FINALIZE_RVA, FP_VIEW_STATE_1_0_2_1_CALL};
 
 const THIRD_PERSON: u32 = 0;
 const FIRST_PERSON: u32 = 2;
@@ -36,8 +37,6 @@ const SYNC_ON: u8 = 2;
 
 // Retail build 1.0.2.1 first-person camera finalize routine (`larpcity/larp #1871`,
 // `05-larp-dilih`): `push rsi; push rbx; sub rsp, 0x98`, writing vertical FOV at `+0x70`.
-const FP_VIEW_STATE_1_0_2_1_CALL: usize = 0x422_42BA;
-const FP_FINALIZE_RVA: usize = 0x420_C260;
 const FP_FINALIZE_PROLOGUE: [u8; 9] = [0x56, 0x53, 0x48, 0x81, 0xEC, 0x98, 0x00, 0x00, 0x00];
 const FP_VFOV_AT: usize = 0x70;
 const FP_FOV_MULT_AT: usize = 0x4464;
@@ -527,7 +526,7 @@ unsafe fn step_view_state(vs: *mut u8, layout: &ViewStateLayout, ops: &ViewState
 }
 
 /// Direct Win64 call-site wrapper for `view_state_pre_toggle_call`
-/// (`0x1442242BA -> 0x1420B9640`): verified 2-GPR ABI `(rcx = view_state *, rdx = ped *)`
+/// (`RVA 0x0422_42ba -> RVA 0x020b_9640`): verified 2-GPR ABI `(rcx = view_state *, rdx = ped *)`
 /// with no `r8`/`r9`/`xmm0..xmm5`/stack args; keeps balanced `CALL`/`RET` (zero RSB poisoning).
 unsafe extern "win64" fn view_state_pre_toggle_wrapper(vs: u64, arg2: u64) -> u64 {
     let Some(rt) = VS_RT.get() else {

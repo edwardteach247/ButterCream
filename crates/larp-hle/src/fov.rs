@@ -21,16 +21,16 @@ use std::time::Instant;
 
 use larp_game::settings::FovView;
 use larp_loader::callhook::{self, Regs};
+use larp_titledb::rvadb::hle::fov::{VIEWPORT_CALL_SITE, VIEWPORT_FROM_FRAME};
 
 use crate::vehicle::{self, Seat};
 
 /// The first 16 hex digits of the supported build's BLAKE3 hash.
 const SUPPORTED_BUILD: &str = "b99f876b74d4a77f";
 
-/// `0x144a24896: call 0x140874e80`, the viewport made from a camera frame
-/// (`rcx` the viewport, `rdx` the frame).
-const VIEWPORT_CALL_SITE: usize = 0x04a2_4896;
-const VIEWPORT_FROM_FRAME: usize = 0x0087_4e80;
+/// `VIEWPORT_CALL_SITE` (`RVA 0x04a2_4896`) calling `VIEWPORT_FROM_FRAME`
+/// (`RVA 0x0087_4e80`), the viewport made from a camera frame (`rcx` the
+/// viewport, `rdx` the frame).
 /// The vertical field of view in a camera frame, degrees (`f32`).
 const FRAME_FOV: usize = 0x50;
 

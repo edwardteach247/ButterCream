@@ -11,7 +11,7 @@
 //!   (+20 dB) on the PS5 and `Haptics_XBOX_Gain` (0 dB) on the Xbox; the
 //!   read of the Xbox name is pointed at the PS5's.
 //! - The samples: a hook in front of the mixer's per-group output step
-//!   (`0x144e59960`, on the title's mixer thread) copies the group's two
+//!   (`rvadb::hle::dualsense::haptics::OUTPUT_STEP`, on the title's mixer thread) copies the group's two
 //!   channels each frame; a thread of ours plays them on channels 3 and 4
 //!   (the actuators) of the pad's 4-channel USB audio endpoint through
 //!   WASAPI. The same step gives the PS5's `Pad` group to the speaker
@@ -29,19 +29,17 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{LazyLock, Mutex};
 
+use larp_titledb::rvadb::hle::dualsense::haptics::{GAIN_NAME, OUTPUT_STEP, PAD_HAPTICS};
+pub(super) use larp_titledb::rvadb::hle::dualsense::haptics::MANAGER;
+
 use super::super::lock;
 
-/// The mixer's per-group output step, and its first instructions (`push
-/// rsi; push rdi; push rbx; sub rsp, 0xa0; mov rsi, [rcx+0x7b0]`).
-const OUTPUT_STEP: usize = 0x4e5_9960;
+/// First instructions of `OUTPUT_STEP` (`push rsi; push rdi; push rbx; sub rsp, 0xa0; mov rsi, [rcx+0x7b0]`).
 const OUTPUT_ENTRY: [u8; 17] = [
     0x56, 0x57, 0x53, 0x48, 0x81, 0xec, 0xa0, 0x00, 0x00, 0x00, 0x48, 0x8b, 0xb1, 0xb0, 0x07, 0x00, 0x00,
 ];
-/// The mix group manager (a pointer) and the `PadHaptics` group's index (a
-/// u16 of the audio engine object at 0x14aa31d00).
-pub(super) const MANAGER: usize = 0xa92_4088;
-const PAD_HAPTICS: usize = 0xaa3_6944;
-/// In the manager: the group count (u32) and the groups (a pointer).
+/// In `MANAGER`: the group count (u32) and the groups (a pointer); `PAD_HAPTICS`
+/// is the `PadHaptics` group's index (`u16` in the audio engine object at `RVA 0x0aa3_1d00`).
 pub(super) const GROUP_COUNT: usize = 0x14;
 pub(super) const GROUPS: usize = 0x18;
 pub(super) const GROUP_SIZE: usize = 0x820;
@@ -52,9 +50,8 @@ pub(super) const GROUP_CHANNELS: usize = 0x7d0;
 pub(super) const FRAME: usize = 256;
 
 /// `mov edx, joaat("Haptics_XBOX_Gain")` in the audio settings'
-/// registration (`0x145ad0dd4`), and the same with the PS5 build's
+/// registration (`GAIN_NAME`), and the same with the PS5 build's
 /// `Haptics_PS5_Gain`.
-const GAIN_NAME: usize = 0x5ad_0dd4;
 const XBOX_GAIN: [u8; 5] = [0xba, 0x1b, 0x18, 0x13, 0xf6];
 const PS5_GAIN: [u8; 5] = [0xba, 0x79, 0xf1, 0x2a, 0xe4];
 

@@ -10,15 +10,17 @@
 //! `0xc0000005 (read 0x28)`.
 //!
 //! This skips such a child instead: nothing is called on it and nothing is
-//! written to it. Off with `LARP_CHILD_GUARD=0`. RVAs are from the preferred
-//! base `0x140000000`; the image's BLAKE3 hash is checked, and the bytes of
-//! each site before anything is written.
+//! written to it. Off with `LARP_CHILD_GUARD=0`. RVAs are relative to the
+//! retail `1.0.2.1` image base (`larp_titledb::rvadb::hle::crashguard`); the
+//! image's BLAKE3 hash is checked, and the bytes of each site before anything
+//! is written.
+
+use larp_titledb::rvadb::{self, hle::crashguard::{ASK, PASS_ON}};
 
 /// The first 16 hex digits of the supported build's BLAKE3 hash.
 const KNOWN_BUILD: &str = "b99f876b74d4a77f";
 
 /// `mov rax, [r15]` / `call [rax+0x28]`, in the loop that passes state on.
-const PASS_ON: usize = 0x00da_b0ee;
 const PASS_ON_OLD: [u8; 6] = [0x49, 0x8b, 0x07, 0xff, 0x50, 0x28];
 /// Stand-in: a null vtable skips the child (the return goes on to the loop's
 /// test, `+0xdab11f`, past the copy of the state into the child); any other
@@ -37,7 +39,6 @@ const PASS_ON_STUB: [u8; 17] = [
 
 /// `mov edx, 0x1d458290`, the first of the three type questions asked of each
 /// child (`+0xdab162` and on).
-const ASK: usize = 0x00da_b157;
 const ASK_OLD: [u8; 5] = [0xba, 0x90, 0x82, 0x45, 0x1d];
 /// Stand-in: a null vtable skips the child (the return goes on to
 /// `+0xdab196`, the next child).
@@ -67,9 +68,9 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
     }
     // SAFETY: the caller's promise; `call_stub` checks the bytes of each site
     // against the disassembly before it writes anything.
-    let first = unsafe { larp_loader::call_stub(base + PASS_ON, &PASS_ON_OLD, &PASS_ON_STUB) };
+    let first = unsafe { larp_loader::call_stub(rvadb::resolve_rva(base, PASS_ON), &PASS_ON_OLD, &PASS_ON_STUB) };
     // SAFETY: as above.
-    let second = unsafe { larp_loader::call_stub(base + ASK, &ASK_OLD, &ASK_STUB) };
+    let second = unsafe { larp_loader::call_stub(rvadb::resolve_rva(base, ASK), &ASK_OLD, &ASK_STUB) };
     match (first, second) {
         (Ok(()), Ok(())) => tracing::info!(
             "child guard: a child entity with no vtable is skipped (LARP_CHILD_GUARD=0 turns it off)"

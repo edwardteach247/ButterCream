@@ -1,10 +1,10 @@
 //! The car's engine haptics settings, picked as the PS5 build picks them.
 //!
 //! Both builds set the level of the engine's haptic sounds from one
-//! function (Xbox `0x14083c580`, PS5 `0x15b37e0`; same code, same
+//! function (Xbox `RVA 0x0083_c580`, PS5 `0x15b37e0`; same code, same
 //! constants). Its curve comes from a settings object of the audio data,
 //! looked up by the vehicle's class (1, 2, 3 or 5) through a key table:
-//! Xbox `0x14083ca10` with its table at `0x1465fc344`, PS5 `0x494df50`
+//! Xbox `LOOKUP` with its table at `RVA 0x065f_c344`, PS5 `0x494df50`
 //! with its table at `0x9d75368` (also inlined there at `0x15b3858` and
 //! `0x15c4708`). The two tables hold different keys, so the Xbox build
 //! loads its own settings: with them the haptic level falls with the car's
@@ -17,11 +17,10 @@
 
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 
-/// The Xbox lookup: `dec ecx; cmp ecx, 4; ja`.
-const LOOKUP: usize = 0x83_ca10;
+use larp_titledb::rvadb::hle::dualsense::vehicle::{FIND, LOOKUP};
+
+/// The Xbox lookup (`LOOKUP`): `dec ecx; cmp ecx, 4; ja`.
 const LOOKUP_ENTRY: [u8; 7] = [0xff, 0xc9, 0x83, 0xf9, 0x04, 0x77, 0x1b];
-/// What it then calls with the key in ecx (the settings store's find).
-const FIND: usize = 0x83_ca40;
 
 /// Per class 1 to 5 (bit `class - 1` of `CLASSES`): the keys.
 const CLASSES: u32 = 0x17;

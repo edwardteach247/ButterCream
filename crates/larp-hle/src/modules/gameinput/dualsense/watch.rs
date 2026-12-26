@@ -3,14 +3,14 @@
 //! at full throttle when the PS5 build does not. Read only; without
 //! `LARP_DS_LOG` none of it is placed.
 //!
-//! The title's per-sound update (`0x14147e780`) makes the level a sound
+//! The title's per-sound update (`RVA 0x0147_e780`) makes the level a sound
 //! sends the pad as `10^((h + combine(a, b, c)) / 20)` (its `[rbp+0x908]`,
-//! which reaches the voice's +0x538 and from there the haptic send
-//! `0x144de7140`): `combine` is `0x144dd2000`, called at `0x1414813ca` with
-//! `a`, `b`, `c` in xmm0-2, while xmm12 holds `h` (the sound's category's
-//! haptic offset; 0 for a sound of route type 7). That call is redirected
-//! through [`hook`], which also hands over the sound (r12) and the update's
-//! frame (rbp). The mixer's routing (`0x144de6a20`) and the haptic send say
+//! which reaches the voice's +0x538 and from there the haptic send `SEND`):
+//! `combine` is `COMBINE`, called at `COMBINE_CALL` with `a`, `b`, `c` in
+//! xmm0-2, while xmm12 holds `h` (the sound's category's haptic offset; 0 for
+//! a sound of route type 7). That call is redirected through a `.pdata`-registered
+//! stub ([`emit_combine_stub`]), which also hands over the sound (r12) and the
+//! update's frame (rbp). The mixer's routing (`ROUTE`) and the haptic send say
 //! which levels reach the pad. Four times a second the log lists the levels
 //! sent and, for each, the updates that made it with their four terms and
 //! the haptic level its request slot asks for; once a second a copy of the
@@ -19,7 +19,7 @@
 //! The 3.0 run showed `c` carries the drop (-13.9 dB at rest, -25.9 dB at
 //! full throttle). `c` adds up, over the sound's parents, each sound's own
 //! haptic level and, where its request's apply bit is set, the level the
-//! game asks there through the setter `0x1451e3e40`. Its twelve calls are
+//! game asks there through the setter `SETTER`. Its twelve calls are
 //! watched too: per line, which call asked which slot for what.
 
 use std::cell::Cell;
@@ -27,35 +27,26 @@ use std::fmt::Write as _;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
-/// The call to `combine` in the per-sound update, and `combine`.
-const COMBINE_CALL: usize = 0x148_13ca;
+use larp_titledb::rvadb::{
+    self,
+    hle::dualsense::watch::{
+        COMBINE, COMBINE_CALL, CURRENT, POOLS, ROUTE, SEND, SETTER, SETTER_CALLS, SLOT_SIZE,
+    },
+};
+
+/// The call bytes to `COMBINE` at `COMBINE_CALL`.
 const COMBINE_CALL_BYTES: [u8; 5] = [0xe8, 0x31, 0x0c, 0x95, 0x03];
-const COMBINE: usize = 0x4dd_2000;
 static COMBINE_FN: AtomicUsize = AtomicUsize::new(0);
 
-/// The mixer's routing (the sound fifth of its ten arguments) and the
-/// haptic send (the level second).
-const ROUTE: usize = 0x4de_6a20;
+/// First instructions of `ROUTE` and `SEND`.
 const ROUTE_ENTRY: [u8; 8] = [0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54];
 static ROUTE_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
-const SEND: usize = 0x4de_7140;
 const SEND_ENTRY: [u8; 6] = [0x56, 0x57, 0x48, 0x83, 0xec, 0x58];
 static SEND_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
 
-/// The title's haptic volume setter (`0x1451e3e40`: the request slot, the
-/// level in dB, and whether to apply it regardless) and its twelve calls.
-const SETTER: usize = 0x51e_3e40;
-const SETTER_CALLS: [usize; 12] = [
-    0x19_092b, 0x4a_7cd6, 0x83_a61c, 0x83_b985, 0x83_bce4, 0xc0_2bbe, 0xe8_a2a4, 0xf9_0e86, 0x171_4823, 0x178_cf04,
-    0x51e_37ab, 0x51e_3830,
-];
+/// Runtime address of the title's haptic volume setter (`SETTER`: request slot,
+/// level in dB, and apply flag).
 static SETTER_FN: AtomicUsize = AtomicUsize::new(0);
-/// The sounds' request slots: `[[POOLS] + pool * 0x8ad0 + 0x8ac0] + index *
-/// [SLOT_SIZE]`, the request in use `[CURRENT] * 0xa0 + 0x340` into the
-/// slot; in it the haptic level (f16) at +0x78 and its "apply" bit at +0x98.
-const POOLS: usize = 0xab7_3aa0;
-const SLOT_SIZE: usize = 0xab7_3a8c;
-const CURRENT: usize = 0x9e2_fecc;
 
 /// The update's frame from rbp+0x900 (its terms and their parts, to
 /// +0xac0) and the sound's object (its category at +0x226).
@@ -149,9 +140,22 @@ pub(super) unsafe fn install(base: usize) {
             tracing::warn!("DualSense: watch: the setter call at title+{rva:#x} is not watched: {e}");
         }
     }
-    // SAFETY: the caller's; the call's bytes are compared first.
-    if let Err(e) = unsafe { larp_loader::call_site(base + COMBINE_CALL, &COMBINE_CALL_BYTES, hook as *const () as usize) } {
-        tracing::warn!("DualSense: watch: the level terms are not watched: {e}");
+    match emit_combine_stub(terms as *const () as usize) {
+        Ok(hook_addr) => {
+            // SAFETY: the caller's; the call's bytes are compared first.
+            if let Err(e) = unsafe {
+                larp_loader::call_site(
+                    rvadb::resolve_rva(base, COMBINE_CALL),
+                    &COMBINE_CALL_BYTES,
+                    hook_addr,
+                )
+            } {
+                tracing::warn!("DualSense: watch: the level terms are not watched: {e}");
+            }
+        }
+        Err(e) => {
+            tracing::warn!("DualSense: watch: failed to emit .pdata combine stub: {e}");
+        }
     }
     let watchers: [(&str, usize, &[u8], usize, &AtomicUsize); 2] = [
         ("routing", ROUTE, &ROUTE_ENTRY, route as *const () as usize, &ROUTE_ORIGINAL),
@@ -166,21 +170,37 @@ pub(super) unsafe fn install(base: usize) {
     }
 }
 
-/// At the call to `combine`: `a`, `b`, `c` stay in xmm0-2; `h` (xmm12)
-/// goes to xmm3, the sound (r12) and the frame (rbp) to the stack, for
-/// [`terms`], whose result is `combine`'s.
-#[unsafe(naked)]
-extern "system" fn hook() {
-    core::arch::naked_asm!(
-        "sub rsp, 0x38",
-        "movaps xmm3, xmm12",
-        "mov [rsp + 0x20], r12",
-        "mov [rsp + 0x28], rbp",
-        "call {terms}",
-        "add rsp, 0x38",
-        "ret",
-        terms = sym terms,
-    )
+/// Emits a `.pdata`-registered x64 call-site stub for `COMBINE_CALL`:
+/// keeps `a`, `b`, `c` in `xmm0..xmm2`, moves `h` (`xmm12`) into `xmm3`,
+/// spills sound (`r12`) and frame (`rbp`) to `[rsp+0x20]` / `[rsp+0x28]` on a
+/// 16-byte-aligned stack (`sub rsp, 0x38`), calls `terms_fn`, and returns via
+/// canonical `add rsp, 0x38; ret`.
+fn emit_combine_stub(terms_fn: usize) -> Result<usize, &'static str> {
+    use crate::modules::waits::pdata_stub;
+
+    let unwind = pdata_stub::alloc_small_unwind(4, 0x38);
+    let (code_addr, _) = pdata_stub::emit_shared(
+        8,
+        |code_addr, data_addr| {
+            // SAFETY: freshly carved 8-byte-aligned slot in writable data page.
+            unsafe { (data_addr as *mut u64).write(terms_fn as u64) };
+            let mut c = Vec::with_capacity(29);
+            c.extend_from_slice(&[0x48, 0x83, 0xEC, 0x38]); // sub rsp, 0x38
+            c.extend_from_slice(&[0x41, 0x0F, 0x28, 0xDC]); // movaps xmm3, xmm12
+            c.extend_from_slice(&[0x4C, 0x89, 0x64, 0x24, 0x20]); // mov [rsp+0x20], r12
+            c.extend_from_slice(&[0x48, 0x89, 0x6C, 0x24, 0x28]); // mov [rsp+0x28], rbp
+            let disp = i32::try_from(data_addr as i64 - (code_addr + c.len() + 6) as i64)
+                .expect("slab disp32");
+            c.extend_from_slice(&[0xFF, 0x15]); // call qword ptr [rip + slot_terms]
+            c.extend_from_slice(&disp.to_le_bytes());
+            c.extend_from_slice(&[0x48, 0x83, 0xC4, 0x38, 0xC3]); // add rsp, 0x38; ret
+            debug_assert_eq!(c.len(), 29);
+            debug_assert!(larp_loader::whole_instructions(&c));
+            c
+        },
+        &[(0, 29, &unwind)],
+    )?;
+    Ok(code_addr)
 }
 
 /// In place of the setter at call `I`: noted, then the setter.
@@ -369,5 +389,81 @@ pub(super) fn trace() {
             object = %hex(&t.object),
             "DualSense level parts"
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pdata_combine_stub_registers_unwind_and_forwards_all_six_args() {
+        use windows_sys::Win32::System::Diagnostics::Debug::RtlLookupFunctionEntry;
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+
+        static SEEN_SOUND: AtomicUsize = AtomicUsize::new(0);
+        static SEEN_FRAME: AtomicUsize = AtomicUsize::new(0);
+
+        extern "system" fn mock_terms(
+            a: f32,
+            b: f32,
+            c: f32,
+            h: f32,
+            sound: usize,
+            frame: usize,
+        ) -> f32 {
+            SEEN_SOUND.store(sound, Ordering::Relaxed);
+            SEEN_FRAME.store(frame, Ordering::Relaxed);
+            a + b * 2.0 + c * 4.0 + h * 8.0
+        }
+
+        let stub = emit_combine_stub(mock_terms as *const () as usize).expect("emit combine stub");
+        let mut img = 0u64;
+        let rt = unsafe { RtlLookupFunctionEntry(stub as u64, &mut img, std::ptr::null_mut()) };
+        assert!(!rt.is_null(), "combine stub must register .pdata RUNTIME_FUNCTION");
+
+        // Harness: extern "system" fn(stub: usize) -> f32
+        // Sets xmm0=1.0, xmm1=2.0, xmm2=3.0, xmm12=4.0, r12=0xABCD, rbp=0x1234, calls stub.
+        let page = unsafe {
+            VirtualAlloc(std::ptr::null(), 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE)
+        } as usize;
+        assert_ne!(page, 0);
+        let mut drv = Vec::new();
+        drv.extend_from_slice(&[0x55, 0x41, 0x54]); // push rbp; push r12 (2 pushes + ret = 24 => rsp%16==8)
+        drv.extend_from_slice(&[0x48, 0x83, 0xEC, 0x38]); // sub rsp, 0x38 => rsp%16==0
+        drv.extend_from_slice(&[0x44, 0x0F, 0x29, 0x64, 0x24, 0x20]); // movaps [rsp+0x20], xmm12
+        drv.extend_from_slice(&[0x48, 0x89, 0xC8]); // mov rax, rcx (stub)
+        drv.extend_from_slice(&[0x41, 0xBC, 0xCD, 0xAB, 0x00, 0x00]); // mov r12d, 0xABCD
+        drv.extend_from_slice(&[0xBD, 0x34, 0x12, 0x00, 0x00]); // mov ebp, 0x1234
+        for (val, modrm, rex) in [
+            (1.0f32, 0xC2u8, None),      // movd xmm0, edx
+            (2.0f32, 0xCAu8, None),      // movd xmm1, edx
+            (3.0f32, 0xD2u8, None),      // movd xmm2, edx
+            (4.0f32, 0xE2u8, Some(0x44)), // movd xmm12, edx
+        ] {
+            drv.push(0xBA);
+            drv.extend_from_slice(&val.to_bits().to_le_bytes());
+            drv.push(0x66);
+            if let Some(r) = rex {
+                drv.push(r);
+            }
+            drv.extend_from_slice(&[0x0F, 0x6E, modrm]);
+        }
+        drv.extend_from_slice(&[0xFF, 0xD0]); // call rax
+        drv.extend_from_slice(&[0x44, 0x0F, 0x28, 0x64, 0x24, 0x20]); // movaps xmm12, [rsp+0x20]
+        drv.extend_from_slice(&[0x48, 0x83, 0xC4, 0x38]); // add rsp, 0x38
+        drv.extend_from_slice(&[0x41, 0x5C, 0x5D, 0xC3]); // pop r12; pop rbp; ret
+
+        unsafe {
+            std::ptr::copy_nonoverlapping(drv.as_ptr(), page as *mut u8, drv.len());
+            let run: extern "system" fn(usize) -> f32 = std::mem::transmute(page);
+            let out = run(stub);
+            assert_eq!(out, 1.0 + 4.0 + 12.0 + 32.0);
+            assert_eq!(SEEN_SOUND.load(Ordering::Relaxed), 0xABCD);
+            assert_eq!(SEEN_FRAME.load(Ordering::Relaxed), 0x1234);
+            let _ = VirtualFree(page as _, 0, MEM_RELEASE);
+        }
     }
 }

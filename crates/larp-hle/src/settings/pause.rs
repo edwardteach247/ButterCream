@@ -11,6 +11,7 @@ use larp_loader::{
     callhook::{self, Regs},
     detour,
 };
+use larp_titledb::rvadb::hle::pause as pause_rva;
 
 const OPEN_LARP_SETTINGS: u32 = 0xb7feaa4a;
 const LABEL_KEY: u32 = 0x53860577;
@@ -32,7 +33,7 @@ static ACTIVE: AtomicBool = AtomicBool::new(false);
 /// thread may use the resources or the script event slot until this returns.
 pub unsafe fn install(image: &LoadedImage) -> Result<(), &'static str> {
     let read = image
-        .code_address(0x051d_2260)
+        .code_address(pause_rva::READ_STREAM)
         .map_err(|_| "invalid RBF stream reader")?;
     // SAFETY: verified stream read function on build 1.0.2.1.
     let read = unsafe { std::mem::transmute::<usize, ReadStream>(read) };
@@ -40,7 +41,7 @@ pub unsafe fn install(image: &LoadedImage) -> Result<(), &'static str> {
         .set(read)
         .map_err(|_| "pause resource reader already configured")?;
     let destructor = image
-        .code_address(0x0164_2120)
+        .code_address(pause_rva::DESTROY_RBF_READER)
         .map_err(|_| "invalid RBF reader destructor")?;
     // SAFETY: title is stopped and entry instructions are checked.
     unsafe {
@@ -54,7 +55,7 @@ pub unsafe fn install(image: &LoadedImage) -> Result<(), &'static str> {
     }
     .map_err(|_| "failed to hook RBF reader destructor")?;
     let text = image
-        .code_address(0x0375_d280)
+        .code_address(pause_rva::LOOKUP_TEXT)
         .map_err(|_| "invalid UI text resolver")?;
     // SAFETY: title is stopped and entry instructions/ABI are checked.
     unsafe {
@@ -68,12 +69,12 @@ pub unsafe fn install(image: &LoadedImage) -> Result<(), &'static str> {
     }
     .map_err(|_| "failed to install pause label resolver")?;
     // SAFETY: both verified calls construct the RBF reader before reading its stream.
-    for rva in [0x0406_5888, 0x016b_31e8] {
+    for rva in pause_rva::RBF_CTOR_CALLS {
         let site = image
             .code_address(rva)
             .map_err(|_| "invalid RBF constructor call")?;
         let constructor = image
-            .code_address(0x016b_3200)
+            .code_address(pause_rva::RBF_CTOR)
             .map_err(|_| "invalid RBF constructor")?;
         unsafe { callhook::redirect_call(site, constructor, observe_rbf_stream) }
             .map_err(|_| "failed to trace RBF input stream")?;
@@ -125,7 +126,7 @@ unsafe extern "C" fn observe_rbf_stream(regs: *mut Regs) {
         };
         let mut staging = vec![0u8; capacity];
         staging[..size].copy_from_slice(first);
-        // `READ_STREAM` (`0x1451d2260`) calls `fiDevice::Read([vtable+0x50])`
+        // `READ_STREAM` (`rvadb::hle::pause::READ_STREAM`) calls `fiDevice::Read([vtable+0x50])`
         // with NO explicit offset argument, so reading through a shallow copy
         // of `fiStream` still advances the shared `fiHandle` cursor. Once
         // `read` has been invoked, NEVER return without installing a shadow

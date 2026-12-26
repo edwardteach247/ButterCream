@@ -165,10 +165,9 @@ pub fn install(blake3_hex: &str, base: usize) {
     }
 }
 
-/// The title's pad class apply (`0x140c16250`) and the slot of its table
-/// that holds it.
-const APPLY: usize = 0xc1_6250;
-const APPLY_SLOT: usize = 0x65f_1cf0;
+use larp_titledb::rvadb::hle::dualsense::{APPLY, APPLY_SLOT};
+
+/// The title's pad class apply (`APPLY`) and its vtable slot (`APPLY_SLOT`).
 static APPLY_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
 
 /// Points the pad class's apply slot at [`apply`].

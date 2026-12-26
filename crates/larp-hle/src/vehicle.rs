@@ -1,5 +1,5 @@
 //! Two opt-in vehicle controls for mouse and keyboard, build 1.0.2.1 only
-//! (RVAs from the preferred base `0x140000000`; the image's BLAKE3 hash is
+//! (RVAs live in `larp_titledb::rvadb::hle::vehicle`; the image's BLAKE3 hash is
 //! checked, and the bytes of the one call hooked). Both are off by default:
 //! the title then behaves as before.
 //!
@@ -22,33 +22,31 @@ use std::sync::LazyLock;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 
+use larp_titledb::rvadb::{
+    self,
+    hle::vehicle::{
+        AUTO_CENTER_CALL_SITE, AUTO_CENTER_UPDATE, CAM_CINEMATIC_ALT_DIRECTOR,
+        CAM_CINEMATIC_DIRECTOR, CAM_DOMINANT_DIRECTOR, CAM_GAMEPLAY_DIRECTOR, ENTITY_POOL_PED,
+        GAME_CLOCK, GLOBAL_COMP_REGISTRY, LOCAL_PLAYER, MENU_PAUSE, PED_COMP_MAP, PED_COMP_POOLS,
+        PED_COMP_STRIDE, PED_POOL, SYS_PAUSE, UI_FRONTEND_ACTIVE, USER_PAUSE,
+    },
+};
+
 use crate::modules::gameinput::mouse::{self, AutoCenterMode, ControlsMode};
 use crate::modules::gameinput::{self, LastInput};
 
 /// The first 16 hex digits of build 1.0.2.1's BLAKE3 hash.
 const BUILD_1_0_2_1: &str = "b99f876b74d4a77f";
 
-const UI_FRONTEND_ACTIVE: usize = 0x0984_8c01;
-const USER_PAUSE: usize = 0x0abb_e2e0;
-const MENU_PAUSE: usize = 0x0abb_e2e1;
-const SYS_PAUSE: usize = 0x0744_6278;
-const LOCAL_PLAYER: usize = 0x0ab5_6e38;
-
 /// The follow camera's call to its auto-center update
-/// (`0x1407c5ee1: call 0x140b69900`).
-const AUTO_CENTER_CALL_SITE: usize = 0x007c_5ee1;
+/// (`AUTO_CENTER_CALL_SITE -> AUTO_CENTER_UPDATE`).
 const AUTO_CENTER_CALL_OLD: [u8; 5] = [0xE8, 0x1A, 0x3A, 0x3A, 0x00];
-const AUTO_CENTER_UPDATE: usize = 0x00b6_9900;
-/// `camInterface` camera director globals (`0x145715680`, `0x144e747b0`, `0x1450ea1c0`):
+/// `camInterface` camera director globals (`RVA 0x0571_5680`, `RVA 0x04e7_47b0`, `RVA 0x050e_a1c0`):
 /// - `CAM_GAMEPLAY_DIRECTOR` (`0x099f_ece8`): `camGameplayDirector` (`0x3e9ed27f`)
 /// - `CAM_CINEMATIC_DIRECTOR` (`0x098c_1470`): `camCinematicDirector` (`0xd9b9a56e`)
 /// - `CAM_CINEMATIC_ALT_DIRECTOR` (`0x098c_1478`): secondary cinematic director (`0xfe7349f3`)
 /// - `CAM_DOMINANT_DIRECTOR` (`0x098c_14e8`): `camInterface::ms_DominantRenderedDirector`
-const CAM_GAMEPLAY_DIRECTOR: usize = 0x099f_ece8;
-const CAM_CINEMATIC_DIRECTOR: usize = 0x098c_1470;
-const CAM_CINEMATIC_ALT_DIRECTOR: usize = 0x098c_1478;
-const CAM_DOMINANT_DIRECTOR: usize = 0x098c_14e8;
-/// `camBaseDirector::m_RenderState` (`0=rendering, 1=in, 2=out, 3=not rendering`; `0x1401a1f1c`, `0x1420096c3`).
+/// `camBaseDirector::m_RenderState` (`0=rendering, 1=in, 2=out, 3=not rendering`; `RVA 0x001a_1f1c`, `RVA 0x0200_96c3`).
 const CAM_DIR_RENDER_STATE_OFF: u64 = 0x258;
 const CAM_DIR_PAUSED_OFF: u64 = 0x25e;
 /// In `auto` mode, hold the vehicle camera free for 1.5 s after mouse motion,
@@ -67,29 +65,18 @@ const VEH_MODEL_TYPE_OFF: u64 = 0x1dc;
 const VEH_TYPE_AIRCRAFT_MASK: u32 = 0x62;
 const VEH_TYPE_BIKE_MASK: u32 = (1 << 2) | (1 << 7) | (1 << 8);
 const VEH_TYPE_BOAT_MASK: u32 = 0x0e00;
-/// The peds' component table: stride (u32), map (*u16), pools.
-const PED_COMP_STRIDE: usize = 0x0abb_eecc;
-const PED_COMP_MAP: usize = 0x0abb_eed8;
-const PED_COMP_POOLS: usize = 0x0abb_eee8;
 const PED_COMP_VEH_ALT: usize = 0x46;
 const PED_COMP_VEHICLE: usize = 0x47;
 const PED_COMP_WEAPON: usize = 0x4b;
 const PED_WEAPON_HASH_OFF: u64 = 0x1714;
 const WEAPON_UNARMED_HASH: u32 = 0xa271_9263;
 const PED_IN_VEHICLE_BIT: u32 = 0x20;
-/// The ped pool, and the entity pools' ped entry.
-const PED_POOL: usize = 0x0abb_6918;
-const ENTITY_POOL_PED: usize = 0x0abb_e7d8;
-/// The per-entity-type component registry; `+0x77` the seat component's slot.
-const GLOBAL_COMP_REGISTRY: usize = 0x0abb_f3b0;
 const GLOBAL_COMP_REG_STRIDE: usize = 0x238;
 const VEH_SEAT_COMP_SLOT_OFF: usize = 0x77;
 /// `CEntity` forward vector (`float4` at `+0x50`) and packed position (`+0x70`).
 const ENTITY_FORWARD_OFF: usize = 0x50;
 const ENTITY_POSITION_OFF: usize = 0x70;
 const ENTITY_POSITION_CELL: f32 = 32.0;
-/// `GAME_CLOCK` (`0x0AB5_CDC0`): `u32` hour at `+0x10`, `u32` minute at `+0x14`.
-const GAME_CLOCK: usize = 0x0ab5_cdc0;
 const CLOCK_HOUR_OFF: usize = 0x10;
 const CLOCK_MINUTE_OFF: usize = 0x14;
 
@@ -373,17 +360,17 @@ unsafe fn install_auto_center(base: usize, mode: AutoCenterMode) {
 }
 
 /// Direct Win64 call-site wrapper for the auto-center update
-/// (`0x1407C5EE1 -> 0x140B69900`): verified 2-GPR ABI `(rcx = auto_center, dl = flag)`
-/// with no `r8`/`r9`/`xmm0..xmm5`/stack args; returns `u64` to preserve `rax` and
-/// keeps balanced `CALL`/`RET` (zero Zen 4 RSB poisoning).
+/// (`AUTO_CENTER_CALL_SITE -> AUTO_CENTER_UPDATE`): verified 2-GPR ABI
+/// `(rcx = auto_center, dl = flag)` with no `r8`/`r9`/`xmm0..xmm5`/stack args;
+/// returns `u64` to preserve `rax` and keeps balanced `CALL`/`RET` (zero Zen 4 RSB poisoning).
 unsafe extern "win64" fn ac_wrapper(ac: u64, flag: u64) -> u64 {
     let saved = std::panic::catch_unwind(|| auto_center_state(ac, flag))
         .ok()
         .flatten();
     let base = BASE.load(Ordering::Acquire);
-    // SAFETY: verified target `0x140B69900` with matching 2-GPR Win64 ABI.
+    // SAFETY: verified target `AUTO_CENTER_UPDATE` with matching 2-GPR Win64 ABI.
     let orig: unsafe extern "win64" fn(u64, u64) -> u64 =
-        unsafe { std::mem::transmute(base + AUTO_CENTER_UPDATE) };
+        unsafe { std::mem::transmute(rvadb::resolve_rva(base, AUTO_CENTER_UPDATE)) };
     let ret = unsafe { orig(ac, flag) };
     if let Some((h, p)) = saved {
         let _ = std::panic::catch_unwind(|| {
@@ -591,7 +578,7 @@ unsafe fn director_rendering(dir: u64, dominant: u64) -> bool {
         return true;
     }
     // SAFETY: `dir` is a pointer-checked `camBaseDirector*` from `.data`; `+0x258` is
-    // `m_RenderState` (`< 3` = rendering / blending) and `+0x25e` is `m_Paused` (`0x1420096c3`).
+    // `m_RenderState` (`< 3` = rendering / blending) and `+0x25e` is `m_Paused` (`RVA 0x0200_96c3`).
     unsafe {
         let render_state = ((dir + CAM_DIR_RENDER_STATE_OFF) as *const u32).read_unaligned();
         let paused = ((dir + CAM_DIR_PAUSED_OFF) as *const u8).read();
@@ -620,7 +607,7 @@ unsafe fn cinematic_camera_active_in(base: usize) -> (bool, &'static str) {
 }
 
 /// Returns `true` when the v1.0.2.1 game's Cinematic Camera (or another non-gameplay camera
-/// director) is rendering (`0x144e747b0`, `0x1420096c3`, `0x14123ede3`).
+/// director) is rendering (`RVA 0x04e7_47b0`, `RVA 0x0200_96c3`, `RVA 0x0123_ede3`).
 pub fn is_cinematic_camera_active() -> bool {
     static LAST: AtomicBool = AtomicBool::new(false);
     let base = BASE.load(Ordering::Acquire);
