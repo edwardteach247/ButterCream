@@ -826,7 +826,7 @@ unsafe fn lpt_eval_phase(phase: usize, base: usize) -> (bool, u32) {
             && !LIGHT_SYNC.has_bits(LIGHT_BIT_A1_READY))
             || (phase == (&raw const PART_B_PHASE) as usize
                 && SPLIT_ACTIVE_THIS_FRAME.load(Ordering::Acquire)
-                && !LIGHT_SYNC.has_bits(LIGHT_BIT_PAST_46))
+                && !part_b_ready_bits(&LIGHT_SYNC))
             || (phase == (&raw const PART_C_PHASE) as usize
                 && SPLIT_3WAY_ACTIVE_THIS_FRAME.load(Ordering::Acquire)
                 && {
@@ -938,7 +938,7 @@ pub(crate) unsafe fn is_task_ready(task: u64) -> bool {
             && !LIGHT_SYNC.has_bits(LIGHT_BIT_A1_READY))
             || (phase == (&raw const PART_B_PHASE) as usize
                 && SPLIT_ACTIVE_THIS_FRAME.load(Ordering::Acquire)
-                && !LIGHT_SYNC.has_bits(LIGHT_BIT_PAST_46))
+                && !part_b_ready_bits(&LIGHT_SYNC))
             || (phase == (&raw const PART_C_PHASE) as usize
                 && SPLIT_3WAY_ACTIVE_THIS_FRAME.load(Ordering::Acquire)
                 && {
@@ -1050,13 +1050,21 @@ fn light_signal_part_b_done() {
     LIGHT_SYNC.signal(LIGHT_BIT_PART_B);
 }
 
-fn light_wait_past_46() {
-    if LIGHT_SYNC.has_bits(LIGHT_BIT_PAST_46) {
+fn part_b_ready_bits(sync: &LightSync) -> bool {
+    // Part B's entry (`on_light_at_3f` binds and `0x015B_5C3C..0x015B_6207`, before `49b`)
+    // races with `Part A` (`0x015B_4AA0..0x015B_5C66`), causing 1-frame specular sky-reflection
+    // drops when Part B begins at `Past46` or `Past47` (verified on RDNA2: waiting for
+    // `LIGHT_BIT_PART_A` at entry eliminates the drop while keeping A1/A2/C overlapped).
+    sync.has_bits(LIGHT_BIT_PART_A)
+}
+
+fn light_wait_part_a() {
+    if part_b_ready_bits(&LIGHT_SYNC) {
         return;
     }
     let start = light_prof_now_us();
     let my_epoch = TLS_LIGHT_EPOCH.with(|c| c.get());
-    LIGHT_SYNC.wait(my_epoch, LIGHT_BIT_PAST_46);
+    LIGHT_SYNC.wait(my_epoch, LIGHT_BIT_PART_A);
     let elapsed = light_prof_now_us().saturating_sub(start);
     TLS_B_BLOCKED_US.with(|wait| wait.set(wait.get().saturating_add(elapsed)));
     if lighting_prof_enabled() {
@@ -2194,6 +2202,11 @@ extern "C" fn on_light_at_3f(this_ptr: usize, out_rdi: *mut usize) -> usize {
     if role == 4 && lighting_a1_sync_enabled() {
         light_wait_a1();
     }
+    if role == 2 {
+        // Belt-and-suspenders guard for `LF_RING=0` / `RING_LOCK` / `RECORD_ORDER=0`;
+        // instant `has_bits` fast-path on `LF_RING=1` since `is_task_ready` already gates Part B.
+        light_wait_part_a();
+    }
     let base = LPT_BASE.load(Ordering::Relaxed);
     unsafe {
         let tls = read_tls_base();
@@ -2415,7 +2428,7 @@ unsafe fn rebind_deferred_mirror_cbvs(base: usize, gctx: usize) {
 extern "system" fn light_at_49b(a: usize, b: usize, c: usize, d: usize) -> u64 {
     let part_b = TLS_LIGHT_ROLE.with(|cell| cell.get()) == 2;
     if part_b {
-        light_wait_past_46();
+        light_wait_part_a();
     }
     let base = LPT_BASE.load(Ordering::Relaxed);
     let f: extern "system" fn(usize, usize, usize, usize) -> u64 =
@@ -3509,6 +3522,26 @@ mod tests {
         waiter.join().unwrap();
         assert!(!sync.has_bits(LIGHT_BIT_PAST_46));
         assert!(!sync.has_bits(LIGHT_BIT_PART_A));
+    }
+
+    #[test]
+    fn part_b_requires_part_a_completion_not_past46_or_past47() {
+        let sync = std::sync::Arc::new(LightSync::new_ready());
+        let epoch = sync.reset(false);
+        assert!(!part_b_ready_bits(&sync));
+        sync.signal(LIGHT_BIT_PAST_46);
+        assert!(!part_b_ready_bits(&sync), "Part B must not start at Past46");
+        sync.signal(LIGHT_BIT_PAST_47);
+        assert!(!part_b_ready_bits(&sync), "Part B must not start at Past47");
+        let waiter_sync = sync.clone();
+        let waiter = std::thread::spawn(move || {
+            waiter_sync.wait(epoch, LIGHT_BIT_PART_A);
+            assert!(part_b_ready_bits(&waiter_sync));
+        });
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        sync.signal(LIGHT_BIT_PART_A);
+        waiter.join().unwrap();
+        assert!(part_b_ready_bits(&sync));
     }
 
     #[test]
