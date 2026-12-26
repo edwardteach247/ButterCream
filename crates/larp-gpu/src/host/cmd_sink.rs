@@ -650,7 +650,7 @@ mod tests {
         BindTableOp, CompiledBatch, CopyOp, DispatchOp, DrawOp, MarkerOp,
     };
     use crate::host::frame_compiler::{
-        IndexBufferViewPod, ScissorPod, StateBindOp, VertexBufferViewPod, ViewportPod,
+        IndexBufferViewPod, ReplaySink, ScissorPod, StateBindOp, VertexBufferViewPod, ViewportPod,
     };
 
     #[derive(Default)]

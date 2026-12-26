@@ -1942,6 +1942,7 @@ mod tests {
 
     #[test]
     fn persistent_bindless_bridge_is_sharded_lock_free_with_all_four_invariants() {
+        use larp_bindless::BindlessHeapKind;
         let tbl = persistent_bindless_table();
         let addr = 0xDEAD_0001_0000_u64;
         let view_a = 0xBEEF_0000_0001_u64;
