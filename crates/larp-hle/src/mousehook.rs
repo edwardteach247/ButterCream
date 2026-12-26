@@ -430,7 +430,31 @@ unsafe extern "system" fn look_detour(block: u64, arg2: u64, arg3: u64, arg4: u6
     ret
 }
 
+/// Zeroes the heading/pitch deltas and "looked lately" fields of a live
+/// `LookInputBlock` returned by `LOOK_PULL` (`0x140e4e3d0`), leaving zoom
+/// scales (`+0x30`/`+0x34`) and timestamp (`+0x90`) untouched.
+///
+/// # Safety
+/// `block` must point to a valid writable `LookInputBlock` (`>= 0x95` bytes).
+unsafe fn clear_look_block(block: u64) {
+    // SAFETY: caller guarantees `block` points to a live `LookInputBlock`.
+    unsafe {
+        let p = block as *mut u8;
+        p.cast::<f32>().write_unaligned(0.0);
+        p.add(0x04).cast::<f32>().write_unaligned(0.0);
+        p.add(0x8c).cast::<f32>().write_unaligned(0.0);
+        p.add(0x94).write(0);
+    }
+}
+
 fn look_returned(block: u64) {
+    if crate::native::vehicle_wheel_look_locked() {
+        clear_motion();
+        notify_turn(false);
+        // SAFETY: `block` is the live `LookInputBlock` just filled by `LOOK_PULL`.
+        unsafe { clear_look_block(block) };
+        return;
+    }
 
     if !mouse::mouse_captured() {
         clear_motion();
@@ -954,5 +978,31 @@ mod turn_callback_tests {
             bad
         });
         assert_eq!(split, None, "hand-out split a packet from its stamp");
+    }
+
+    #[test]
+    fn clear_look_block_zeroes_deltas_and_flag_only() {
+        #[repr(align(16))]
+        struct Block([u8; 0xa0]);
+        let mut block = Block([0u8; 0xa0]);
+        // SAFETY: local aligned stack buffer of 0xa0 bytes.
+        unsafe {
+            let p = block.0.as_mut_ptr();
+            p.cast::<f32>().write_unaligned(0.25);
+            p.add(0x04).cast::<f32>().write_unaligned(-0.15);
+            p.add(0x30).cast::<f32>().write_unaligned(0.5);
+            p.add(0x34).cast::<f32>().write_unaligned(0.75);
+            p.add(0x8c).cast::<f32>().write_unaligned(1.0);
+            p.add(0x90).cast::<u32>().write_unaligned(12345);
+            p.add(0x94).write(1);
+            super::clear_look_block(p as u64);
+            assert_eq!(p.cast::<f32>().read_unaligned(), 0.0);
+            assert_eq!(p.add(0x04).cast::<f32>().read_unaligned(), 0.0);
+            assert_eq!(p.add(0x30).cast::<f32>().read_unaligned(), 0.5);
+            assert_eq!(p.add(0x34).cast::<f32>().read_unaligned(), 0.75);
+            assert_eq!(p.add(0x8c).cast::<f32>().read_unaligned(), 0.0);
+            assert_eq!(p.add(0x90).cast::<u32>().read_unaligned(), 12345);
+            assert_eq!(p.add(0x94).read(), 0);
+        }
     }
 }

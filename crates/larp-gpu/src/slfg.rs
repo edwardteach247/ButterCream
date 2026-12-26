@@ -1519,23 +1519,23 @@ pub(crate) fn tag_on_list(
     } else {
         crate::dlssfg::for_streamline(wanted != 0)
     };
-    let (previous_sizes, now) = {
+    let (previous_sizes, was_on) = {
         let now = Instant::now();
         let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
         let st = guard.get_or_insert_with(State::default);
         st.had_inputs = inputs.is_some();
-        (st.take_previous(now), now)
+        let prev = st.take_previous(now);
+        if let Some(ref f) = inputs {
+            st.previous_sizes = Some([f.render, f.vectors_size, size]);
+        }
+        (prev, st.on)
     };
-    let _ = now;
     match inputs {
         Some(f) => {
             let mut constants = f.constants();
             let current_sizes = [f.render, f.vectors_size, size];
             if previous_sizes != Some(current_sizes) {
                 constants.reset = abi::TRUE;
-            }
-            if let Some(st) = STATE.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-                st.previous_sizes = Some(current_sizes);
             }
             // SAFETY: constants for this frame and viewport.
             let code = unsafe { (sl.set_constants)(&constants, token, &viewport) };
@@ -1595,7 +1595,6 @@ pub(crate) fn tag_on_list(
             (code == 0, Some(f.keep))
         }
         None => {
-            let was_on = STATE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|s| s.on);
             if was_on {
                 // No upscaling this frame (a menu, a load): clear previous tags.
                 let tags = [
@@ -1759,6 +1758,7 @@ fn switch(
         tracing::info!(
             most = state.most,
             vsync_supported = s.is_vsync_support_available != 0,
+            estimated_vram_mb = s.estimated_vram_usage_in_bytes >> 20,
             code,
             "Streamline: DLSS Frame Generation: most frames generated to each on this card"
         );

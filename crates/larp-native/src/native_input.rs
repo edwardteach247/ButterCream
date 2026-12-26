@@ -524,6 +524,51 @@ const RIGHT_Y: u32 = 0x3013;
 const WHEEL_X: u32 = 0x2004;
 const WHEEL_Y: u32 = 0x2005;
 static WHEEL_STATE: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
+/// Dedicated KBM sources for camera/turret look right-stick actions, split from
+/// `WHEEL_X`/`WHEEL_Y` so opening `hud_quick_select` in a vehicle freezes the
+/// camera without blocking weapon-wheel selection.
+const LOOK_X: u32 = 0x2006;
+const LOOK_Y: u32 = 0x2007;
+static LOOK_STATE: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
+
+fn is_vehicle_wheel_look_action(hash: u32) -> bool {
+    static HASHES: OnceLock<[u32; 12]> = OnceLock::new();
+    HASHES
+        .get_or_init(|| {
+            [
+                "INPUT_LOOK_LR",
+                "INPUT_LOOK_UD",
+                "INPUT_LOOK_UP_ONLY",
+                "INPUT_LOOK_DOWN_ONLY",
+                "INPUT_LOOK_LEFT_ONLY",
+                "INPUT_LOOK_RIGHT_ONLY",
+                "INPUT_VEH_GUN_LR",
+                "INPUT_VEH_GUN_UD",
+                "INPUT_CINEMATIC_CAM_LR",
+                "INPUT_CINEMATIC_CAM_UD",
+                "INPUT_CINEMATIC_CAM_UP_ONLY",
+                "INPUT_CINEMATIC_CAM_DOWN_ONLY",
+            ]
+            .map(action_hash)
+        })
+        .contains(&hash)
+}
+
+fn stick_source_for_action(hash: u32, default_src: u32) -> u32 {
+    if is_vehicle_wheel_look_action(hash) {
+        match default_src {
+            WHEEL_X => LOOK_X,
+            WHEEL_Y => LOOK_Y,
+            other => other,
+        }
+    } else {
+        default_src
+    }
+}
+
+const fn look_stick_values(values: [f32; 2], lock_vehicle_look: bool) -> [f32; 2] {
+    if lock_vehicle_look { [0.0, 0.0] } else { values }
+}
 /// The movement keys' stick, as two analog sources of the KBM device (its
 /// mouse-axis ids, which this build's device update only ever feeds 0, and
 /// only on a change of its own state, so these values stay ours).
@@ -729,8 +774,8 @@ pub(crate) fn pictured_stick(source: u32) -> u32 {
         MOVE_X | MOVE_Y | WHEEL_X | WHEEL_Y if pointing_active(false) == Some(PointMode::Pool) => source,
         MOVE_X => LEFT_X,
         MOVE_Y => LEFT_Y,
-        WHEEL_X => RIGHT_X,
-        WHEEL_Y => RIGHT_Y,
+        WHEEL_X | LOOK_X => RIGHT_X,
+        WHEEL_Y | LOOK_Y => RIGHT_Y,
         _ => source,
     }
 }
@@ -1516,6 +1561,10 @@ fn bind_keyboard() {
             }
         }
     }
+    for key in [LOOK_X, LOOK_Y] {
+        let mut out = [0u8; 0x40];
+        find_insert(base + SOURCES_CAP, out.as_mut_ptr(), &key);
+    }
     let (mut sets, mut added, mut listed, mut bits) = (0u64, 0u64, 0u64, 0u32);
     // The actions on this frame, by name hash (the gym's set is told by its own actions being on).
     let mut active: std::collections::HashSet<u32> = Default::default();
@@ -2152,7 +2201,7 @@ fn patch_seconds(m: u64, entries: &[(u32, u32, u32)], table: &[Native], alloc: e
             // stick no longer drives these mappings (0xee9030 reads a single source's half by
             // its sign).
             changed = true;
-            (first, NO_SOURCE, mode)
+            (stick_source_for_action(hash, first), NO_SOURCE, mode)
         })
         .collect();
     if !changed {
@@ -3185,21 +3234,26 @@ fn feed_wheel() {
     };
     let was_mode = std::mem::replace(&mut *LAST_MODE.lock().unwrap_or_else(std::sync::PoisonError::into_inner), now_mode);
     let zero = owes_zero(was_mode, now_mode);
-    for (n, (&source, value)) in [WHEEL_X, WHEEL_Y].iter().zip(values).enumerate() {
-        let mut state = f32::from_bits(WHEEL_STATE[n].load(Ordering::Relaxed));
-        if zero && state != 0.0 {
+    let look_values = look_stick_values(values, larp_hle::native::vehicle_wheel_look_locked());
+    let feed_pair = |sources: [u32; 2], states: &[AtomicU32; 2], pair: [f32; 2]| {
+        for (n, (&source, value)) in sources.iter().zip(pair).enumerate() {
+            let mut state = f32::from_bits(states[n].load(Ordering::Relaxed));
+            if zero && state != 0.0 {
+                let flags: u32 = 3;
+                set(base + KBM_DEVICE, &mut state, source, &flags, 0.0);
+                state = 0.0;
+            }
+            if state == value {
+                states[n].store(value.to_bits(), Ordering::Relaxed);
+                continue;
+            }
             let flags: u32 = 3;
-            set(base + KBM_DEVICE, &mut state, source, &flags, 0.0);
-            state = 0.0;
+            set(base + KBM_DEVICE, &mut state, source, &flags, value);
+            states[n].store(value.to_bits(), Ordering::Relaxed);
         }
-        if state == value {
-            WHEEL_STATE[n].store(value.to_bits(), Ordering::Relaxed);
-            continue;
-        }
-        let flags: u32 = 3;
-        set(base + KBM_DEVICE, &mut state, source, &flags, value);
-        WHEEL_STATE[n].store(value.to_bits(), Ordering::Relaxed);
-    }
+    };
+    feed_pair([WHEEL_X, WHEEL_Y], &WHEEL_STATE, values);
+    feed_pair([LOOK_X, LOOK_Y], &LOOK_STATE, look_values);
 }
 
 // ---------------------------------------------------------------------------
@@ -4373,6 +4427,51 @@ mod pointing_tests {
     fn malformed_rows_are_skipped() {
         let t = parse_pointing_table("# c\n\nINPUT_A\tX\tdelta\nINPUT_B\tZ\tdelta\nINPUT_C\tX\tsideways\nINPUT_D\tY\nINPUT_E\tY\tposition # c\n");
         assert_eq!(t, [(action_hash("INPUT_A"), PointMode::Delta), (action_hash("INPUT_E"), PointMode::Position)]);
+    }
+
+    #[test]
+    fn vehicle_wheel_look_sources_split_camera_from_wheel() {
+        use super::{LOOK_X, LOOK_Y, RIGHT_X, RIGHT_Y, WHEEL_X, WHEEL_Y, look_stick_values, pictured_stick, stick_source_for_action};
+        for name in [
+            "INPUT_LOOK_LR",
+            "INPUT_LOOK_LEFT_ONLY",
+            "INPUT_LOOK_RIGHT_ONLY",
+            "INPUT_VEH_GUN_LR",
+            "INPUT_CINEMATIC_CAM_LR",
+        ] {
+            assert_eq!(stick_source_for_action(action_hash(name), WHEEL_X), LOOK_X, "{name}");
+        }
+        for name in [
+            "INPUT_LOOK_UD",
+            "INPUT_LOOK_UP_ONLY",
+            "INPUT_LOOK_DOWN_ONLY",
+            "INPUT_VEH_GUN_UD",
+            "INPUT_CINEMATIC_CAM_UD",
+            "INPUT_CINEMATIC_CAM_UP_ONLY",
+            "INPUT_CINEMATIC_CAM_DOWN_ONLY",
+        ] {
+            assert_eq!(stick_source_for_action(action_hash(name), WHEEL_Y), LOOK_Y, "{name}");
+        }
+        for name in [
+            "INPUT_HUD_QUICK_SELECT_RIGHT_AXIS_X",
+            "INPUT_HUD_QUICK_SELECT_STICK_LEFT",
+            "INPUT_HUD_QUICK_SELECT_STICK_RIGHT",
+            "INPUT_RADIAL_MENU_NAV_LR",
+        ] {
+            assert_eq!(stick_source_for_action(action_hash(name), WHEEL_X), WHEEL_X, "{name}");
+        }
+        for name in [
+            "INPUT_HUD_QUICK_SELECT_RIGHT_AXIS_Y",
+            "INPUT_HUD_QUICK_SELECT_STICK_UP",
+            "INPUT_HUD_QUICK_SELECT_STICK_DOWN",
+            "INPUT_RADIAL_MENU_NAV_UD",
+        ] {
+            assert_eq!(stick_source_for_action(action_hash(name), WHEEL_Y), WHEEL_Y, "{name}");
+        }
+        assert_eq!(pictured_stick(LOOK_X), RIGHT_X);
+        assert_eq!(pictured_stick(LOOK_Y), RIGHT_Y);
+        assert_eq!(look_stick_values([0.4, -0.7], false), [0.4, -0.7]);
+        assert_eq!(look_stick_values([0.4, -0.7], true), [0.0, 0.0]);
     }
 }
 
