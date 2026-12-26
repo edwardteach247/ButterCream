@@ -142,6 +142,7 @@ mod own_bits;
 mod postfx;
 pub use postfx::{Strips, postfx_grid_enabled, postfx_strips_for, with_postfx_strips};
 mod rect;
+pub mod rect_vs;
 pub mod replay;
 mod sampler;
 mod shader;
@@ -1264,6 +1265,9 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     let _zone = larp_tracy::zone!("shader: translate");
     let c = Container::parse(container)?;
     let mut native = translated_program(&c)?;
+    if let Some(shader) = rect_vs::try_emit(&c, &native) {
+        return Ok(shader);
+    }
     // The PostFX effects [`with_postfx_strips`] leaves out, in the console code before anything
     // reads it: every form and retry below starts from this program (as Darner's
     // `translate_plain`).
