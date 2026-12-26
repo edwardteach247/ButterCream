@@ -1022,10 +1022,10 @@ mod tests {
         assert_eq!((frame[2], frame[3], frame[4], frame[9], frame[10]), (0x91, 7, 0xfe, SPEAKER_PREAMP, 9));
         assert_eq!((frame[11], frame[12]), (0x95, 4));
         assert_eq!(&frame[13..17], &payload);
-        let expected_crc = super::crc32(&[&[0xa2], &frame[..BT_SPEAKER_CRC_AT]]);
+        let expected_crc = super::super::crc32(&[&[0xa2], &frame[..BT_SPEAKER_CRC_AT]]);
         assert_eq!(u32::from_le_bytes(frame[BT_SPEAKER_CRC_AT..].try_into().unwrap()), expected_crc);
 
-        let mut block = [0u8; super::EFFECTS];
+        let mut block = [0u8; super::super::EFFECTS];
         apply_bt_zero_enum_led(&mut block);
         assert_eq!(block[BT_LED_ENABLE_OFFSET], 0);
         block[1] = 0x04;

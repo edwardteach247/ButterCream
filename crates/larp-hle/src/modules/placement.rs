@@ -705,7 +705,7 @@ pub fn slow_cores() -> Option<usize> {
             }
             return None;
         }
-        let best = better()? & allowed as u64;
+        let best = better_with_mode()?.0 & allowed as u64;
         let other = (allowed as u64) & !best;
         (other != 0 && best != 0).then_some(other as usize)
     })

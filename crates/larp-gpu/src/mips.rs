@@ -5501,12 +5501,30 @@ pub(crate) struct SubmissionTimings {
 /// submit thread never stalls behind background `dstorage` workers.
 /// Flushes pending virtual-texture tile maps (strictly before uploads enter `OPS`),
 /// unmaps retired fine-mip tiles, and drains ready staged ops per handle in FIFO order.
+/// Cumulative and max microseconds spent inside `flush_virtual_mips_on_submit`
+/// (`NS3-2.2` / `6700xt-lead` instrumentation for `larp-submit` stalls).
+static VIRTUAL_SUBMIT_FLUSH_US: AtomicU64 = AtomicU64::new(0);
+static VIRTUAL_SUBMIT_FLUSH_MAX_US: AtomicU64 = AtomicU64::new(0);
+
 fn flush_virtual_mips_on_submit() {
     let Some(host) = crate::host::host_if_initialized() else { return };
+    if !crate::sparse::virtual_ops_pending() && !VIRTUAL_OPS_PENDING.load(Ordering::Acquire) {
+        return;
+    }
+    let t0 = std::time::Instant::now();
     if crate::sparse::virtual_ops_pending() {
         crate::sparse::flush_texture_tile_ops(host);
     }
     if !VIRTUAL_OPS_PENDING.load(Ordering::Acquire) {
+        let us = t0.elapsed().as_micros() as u64;
+        VIRTUAL_SUBMIT_FLUSH_US.fetch_add(us, Relaxed);
+        VIRTUAL_SUBMIT_FLUSH_MAX_US.fetch_max(us, Relaxed);
+        if us >= 10_000 {
+            tracing::warn!(
+                virtual_mips_submit_flush_ms = us as f64 / 1000.0,
+                "virtual_mips: slow flush_texture_tile_ops on larp-submit (>=10 ms)"
+            );
+        }
         return;
     }
     let Ok(mut g) = MIPS.try_lock() else { return };
@@ -5539,6 +5557,15 @@ fn flush_virtual_mips_on_submit() {
     if !ready.is_empty() {
         queue(ready);
     }
+    let us = t0.elapsed().as_micros() as u64;
+    VIRTUAL_SUBMIT_FLUSH_US.fetch_add(us, Relaxed);
+    VIRTUAL_SUBMIT_FLUSH_MAX_US.fetch_max(us, Relaxed);
+    if us >= 10_000 {
+        tracing::warn!(
+            virtual_mips_submit_flush_ms = us as f64 / 1000.0,
+            "virtual_mips: slow flush_virtual_mips_on_submit on larp-submit (>=10 ms)"
+        );
+    }
 }
 
 fn log_virtual_mips() {
@@ -5561,6 +5588,7 @@ fn log_virtual_mips() {
          whole_tex_swaps={whole_tex_swaps} tile_map_calls={} tile_map_batches={} \
          tiles_mapped={} tiles_unmapped={} fine_tile_heaps_reclaimed={} \
          base_tiles_live={} base_tiles_free={} fine_tiles_live={} fine_tiles_free={} \
+         submit_flush_ms={:.1} submit_flush_max_ms={:.1} \
          mip_copy_bytes_elided={mip_copy_bytes_elided} fallback_ineligible={}",
         c.virtual_mips_tier,
         c.skipped_small,
@@ -5573,6 +5601,8 @@ fn log_virtual_mips() {
         c.base_tiles_free,
         c.fine_tiles_live,
         c.fine_tiles_free,
+        VIRTUAL_SUBMIT_FLUSH_US.load(Relaxed) as f64 / 1000.0,
+        VIRTUAL_SUBMIT_FLUSH_MAX_US.load(Relaxed) as f64 / 1000.0,
         c.fallback_ineligible
     );
 }

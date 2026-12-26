@@ -969,8 +969,12 @@ pub(crate) fn virtual_mips_policy() -> VirtualMipsPolicy {
     };
     let vram = host.adapter_memory();
     let tiled_ok = virtual_mips_tier_ok(tier(&host.device));
+    // Fleet `6700xt-lead` (12 GB AMD RDNA2) caught 241k tile thrash + 361 ms submit stalls
+    // under virtual mips before immortal-shell verification on RDNA2. Keep AMD auto-OFF
+    // until verified on pc-6700xt (`LARP_VIRTUAL_MIPS=1` / `=mid` explicitly opts in).
+    let auto_vendor_gated = mode == VirtualMipsMode::Auto && host.is_amd();
     *POLICY.get_or_init(|| {
-        let p = resolve_virtual_mips_policy(mode, vram, tiled_ok);
+        let p = resolve_virtual_mips_policy(mode, vram, tiled_ok && !auto_vendor_gated);
         tracing::info!(
             mode = ?mode,
             virtual_mips_tier = p.tier.as_str(),
@@ -980,6 +984,7 @@ pub(crate) fn virtual_mips_policy() -> VirtualMipsPolicy {
             headroom_hysteresis = p.headroom_hysteresis,
             vram_mb = vram >> 20,
             tiled_tier_ok = tiled_ok,
+            auto_vendor_gated,
             "sparse: virtual streamed mip pool v2 (LARP_VIRTUAL_MIPS)"
         );
         p

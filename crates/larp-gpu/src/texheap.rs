@@ -2722,9 +2722,10 @@ extern "C" fn late_may_grow(block: u64) -> i32 {
 
 /// The size of a heap of the pools':
 /// - `64 MiB` on `>= 13 GiB` VRAM GPUs;
-/// - `32 MiB` on `9..13 GiB` (and `< 9 GiB` <= 1440p) GPUs;
-/// - `8 MiB` on `< 9 GiB` GPUs at `> 4 MP` (`4K`, `14-minixs`) to slash stranded
-///   D3D12MA slack (`~306 MiB -> ~150 MiB`);
+/// - `32 MiB` on `9..13 GiB` (and `< 9 GiB` <= 1080p) GPUs;
+/// - `8 MiB` on `< 9 GiB` GPUs at `>= 1440p` (`> 3.5 MP`, `gtx1080-lead` +
+///   `5060ti-lead` `NS3-2.3` finding: reclaims `~220+ MiB` trapped D3D12MA slack
+///   and clears the 8 GB Blackwell `7,345 MiB` `WithFar` PCIe eviction cliff);
 /// Override via `LARP_TEXHEAP_BLOCK_MB` or `LNX_TEX_BLOCK_MB` (`8..=256`;
 /// `87-lnx-xsp` `c006062`).
 pub(crate) const BLOCK: u64 = 64 << 20;
@@ -2732,7 +2733,7 @@ const BLOCK_LOW_VRAM: u64 = 32 << 20;
 const BLOCK_LOW_VRAM_4K: u64 = 8 << 20;
 const BLOCK_ULTRA_LOW_VRAM: u64 = 4 << 20;
 const BLOCK_TIGHT_UNDER: u64 = 9 << 30;
-const BLOCK_4K_PIXELS: u64 = 4_000_000;
+const BLOCK_4K_PIXELS: u64 = 3_500_000;
 
 #[inline]
 fn parse_block_mb_env(primary: Option<&str>, lnx_alias: Option<&str>) -> Option<u64> {
@@ -4940,6 +4941,7 @@ mod tests {
         const PX_540P: u64 = 960 * 540;
         const PX_720P: u64 = 1280 * 720;
         const PX_1080P: u64 = 1920 * 1080;
+        const PX_1440P: u64 = 2560 * 1440;
         const PX_4K: u64 = 3840 * 2160;
 
         // Burn-in kill-switch (`LARP_TEXHEAP_ULTRA_LOW_BLOCKS`, default ON).
@@ -5014,7 +5016,11 @@ mod tests {
             block_sizes_for_budget(Some(7_162 * MIB), true, PX_1080P, None, true),
             (32 * MIB, 8 * MIB, 64 * MIB, false)
         );
-        // 8 GB at 4K keeps existing 8 MiB regular / 4 MiB small / 64 MiB large / MinBlockCount = 1.
+        // 8 GB at 1440p and 4K uses 8 MiB regular / 4 MiB small / 64 MiB large / MinBlockCount = 1.
+        assert_eq!(
+            block_sizes_for_budget(Some(7_162 * MIB), true, PX_1440P, None, true),
+            (8 * MIB, 4 * MIB, 64 * MIB, false)
+        );
         assert_eq!(
             block_sizes_for_budget(Some(7_162 * MIB), true, PX_4K, None, true),
             (8 * MIB, 4 * MIB, 64 * MIB, false)
