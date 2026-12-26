@@ -531,7 +531,8 @@ pub fn render_frame_begins() {
     let can_ask = phases_ready && request != 0 && taken != NOT_TAKEN;
     let upscaler_on = wanted() && NOT_USED.get().is_none();
     let end_raw = crate::rrraw::state::frame_begins(can_ask);
-    let scale_waits = upscaler_on && own_scale_waits(upscaler_of(taken), OWN_SCALE.load(Relaxed), OWN_TAKEN.load(Relaxed));
+    let own_placed = upscaler_on && own_sizes_grid_enabled();
+    let scale_waits = own_scale_waits(own_placed, upscaler_of(taken), OWN_SCALE.load(Relaxed), OWN_TAKEN.load(Relaxed));
     if (upscaler_on && should_raise_reset_request(request, taken, asked_for(), phases_ready))
         || (can_ask && (end_raw || scale_waits))
     {
@@ -722,13 +723,51 @@ fn scaled_size_for(width: i32, height: i32, scale: f64, _backend: u32) -> (i32, 
 static OWN_SCALE: AtomicU64 = AtomicU64::new(0);
 static OWN_TAKEN: AtomicU64 = AtomicU64::new(0);
 
-fn own_scale_waits(upscaler: u32, scale: u64, taken: u64) -> bool {
-    upscaler == OWN && scale != taken && (scale != 0 || taken != 0)
+/// Mirrors `apps/larp/src/run.rs` `should_round_own_sizes_on_grid`: when
+/// `LARP_UPSCALER=off` (without `LARP_OWN_SIZE_GRID=1`) or `LARP_OWN_SIZE_GRID=0`,
+/// the title's own-size detours are not placed so `own_scale_waits` must never
+/// raise a frame reset request (`02-larpcity #766` / `W18A-1`).
+fn own_sizes_grid_enabled_for(
+    dlss_wanted: bool,
+    upscaler_env: Option<&str>,
+    own_grid_env: Option<&str>,
+) -> bool {
+    if !dlss_wanted {
+        return false;
+    }
+    let explicit_grid = own_grid_env.map(|v| v.trim().to_ascii_lowercase());
+    if matches!(explicit_grid.as_deref(), Some("0" | "off" | "false" | "no")) {
+        return false;
+    }
+    let upscaler_off = upscaler_env.is_some_and(|v| {
+        matches!(v.trim().to_ascii_lowercase().as_str(), "off" | "0" | "none" | "false")
+    });
+    if upscaler_off {
+        return matches!(explicit_grid.as_deref(), Some("1" | "on" | "true" | "yes"));
+    }
+    true
+}
+
+fn own_sizes_grid_enabled() -> bool {
+    static PLACED: OnceLock<bool> = OnceLock::new();
+    *PLACED.get_or_init(|| {
+        own_sizes_grid_enabled_for(
+            wanted(),
+            std::env::var("LARP_UPSCALER").ok().as_deref(),
+            std::env::var("LARP_OWN_SIZE_GRID").ok().as_deref(),
+        )
+    })
+}
+
+fn own_scale_waits(placed: bool, upscaler: u32, scale: u64, taken: u64) -> bool {
+    placed && upscaler == OWN && scale != taken && (scale != 0 || taken != 0)
 }
 
 /// Exponential NGX feature-creation refusal backoff (`600..=38400` frames).
 const NGX_RETRY_MIN_FRAMES: u64 = 600;
 const NGX_RETRY_MAX_FRAMES: u64 = 38_400;
+/// Stage 0 counter: exponential NGX refusal backoff activations.
+static NGX_REFUSAL_BACKOFFS: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct RefusalBackoff {
@@ -757,6 +796,27 @@ impl RefusalBackoff {
             wait_frames,
         }
     }
+}
+
+fn record_refusal_backoff(
+    prev: Option<RefusalBackoff>,
+    asked: ([u32; 2], [u32; 2], bool, bool),
+    now_frame: u64,
+) -> RefusalBackoff {
+    let next = RefusalBackoff::record(prev, asked, now_frame);
+    let backoffs = NGX_REFUSAL_BACKOFFS.fetch_add(1, Relaxed) + 1;
+    if backoffs <= 16 || backoffs.is_multiple_of(64) {
+        tracing::warn!(
+            dlss_ngx_refusal_backoffs = backoffs,
+            wait_frames = next.wait_frames,
+            retry_at_frame = next.retry_at_frame,
+            render = format_args!("{}x{}", asked.0[0], asked.0[1]),
+            output = format_args!("{}x{}", asked.1[0], asked.1[1]),
+            ray_reconstruction = asked.3,
+            "DLSS: backing off NGX feature creation exponentially"
+        );
+    }
+    next
 }
 
 /// Asks for a render size of `numerator / denominator` of the output on the
@@ -794,6 +854,22 @@ mod own_scale_and_series_s_tests {
         assert_eq!(own_sizes_at(2 << 32 | 3, 2560, 1440), Some(((1706, 960), (2560, 1440))));
         assert_eq!(own_sizes_at(1 << 32 | 2, 2560, 1440), Some(((1280, 720), (2560, 1440))));
         assert_eq!(own_sizes_at(1 << 32 | 1, 0, 1440), None);
+    }
+
+    #[test]
+    fn own_scale_waits_requires_placed_own_grid_and_blocks_upscaler_off() {
+        assert!(!own_sizes_grid_enabled_for(false, None, None));
+        assert!(!own_sizes_grid_enabled_for(true, Some("off"), None));
+        assert!(!own_sizes_grid_enabled_for(true, Some("dlss"), Some("0")));
+        assert!(own_sizes_grid_enabled_for(true, Some("off"), Some("1")));
+        assert!(own_sizes_grid_enabled_for(true, Some("dlss"), None));
+
+        let scale = (1u64 << 32) | 1;
+        assert!(!own_scale_waits(false, OWN, scale, 0));
+        assert!(!own_scale_waits(false, OWN, 0, scale));
+        assert!(own_scale_waits(true, OWN, scale, 0));
+        assert!(!own_scale_waits(true, OWN, scale, scale));
+        assert!(!own_scale_waits(true, DLSS, scale, 0));
     }
 
     #[test]
@@ -1092,7 +1168,6 @@ static NGX: OnceLock<Ngx> = OnceLock::new();
 static FG_NGX: OnceLock<Result<(Ngx, String), String>> = OnceLock::new();
 
 /// NGX, once [`prepare`] made it ready.
-#[allow(dead_code)]
 pub(crate) fn ngx() -> Option<&'static Ngx> {
     NGX.get()
 }
@@ -1448,35 +1523,12 @@ fn preset() -> (u32, [u32; 6], &'static str) {
     }
 }
 
-/// `LARP_DLSS_RR_PRESET`: ray reconstruction's model (`default`, `d`, `e`, `f`).
-fn rr_preset(name: &str) -> Option<u32> {
-    Some(match name.trim().to_ascii_lowercase().as_str() {
-        "" | "default" | "0" => 0,
-        "d" | "4" => 4,
-        "e" | "5" => 5,
-        "f" | "6" => 6,
-        _ => return None,
-    })
-}
+use crate::rr::{RR_PRESET_E, RR_PRESET_F};
 
-const RR_PRESET_E: u32 = 5;
-const RR_PRESET_F: u32 = 6;
-const RR_PRESET_F_MIN_DRIVER: u32 = 58000;
-
-/// Guards DLSS RR preset F on native NVIDIA drivers below `580.00` (`01-vodka 07f9db8`, `W16A-5`).
-/// Unknown or Wine-emulated driver versions leave selection untouched.
+/// Guards DLSS RR preset F on native NVIDIA drivers below `580.00` (`01-vodka 07f9db8`, `W16A-5`),
+/// delegating to the unified resolver in [`crate::rr::resolve_rr_preset_for`].
 fn rr_preset_for(raw: &str, wine: bool, driver: impl FnOnce() -> Option<u32>) -> (u32, Option<u32>, bool) {
-    let trimmed = raw.trim().to_ascii_lowercase();
-    let Some(requested) = rr_preset(&trimmed) else {
-        return (0, None, false);
-    };
-    if requested != 0 && requested != RR_PRESET_F {
-        return (requested, None, true);
-    }
-    match (!wine).then(driver).flatten() {
-        Some(v) if v != 0 && v < RR_PRESET_F_MIN_DRIVER => (RR_PRESET_E, Some(v), true),
-        _ => (requested, None, true),
-    }
+    crate::rr::resolve_rr_preset_for(raw, wine, driver)
 }
 
 fn preset_name(preset: u32) -> String {
@@ -1697,7 +1749,9 @@ pub fn prepare() -> Result<String, String> {
         missing(DLSS_RR, why);
     }
     let rr_preset = {
-        let raw = std::env::var("LARP_DLSS_RR_PRESET").unwrap_or_default();
+        let raw = std::env::var("LARP_DLSS_RR_PRESET")
+            .or_else(|_| std::env::var("LARP_RR_PRESET"))
+            .unwrap_or_default();
         let (preset, fallback, valid) = rr_preset_for(&raw, crate::host::on_wine(), driver_version);
         if !valid && !raw.is_empty() {
             tracing::warn!("LARP_DLSS_RR_PRESET={raw}: not one of default, d, e, f; the default taken");
@@ -3428,7 +3482,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         ran = true;
         let found = (input(list, color), input(list, depth), input(list, vectors), output(list, out));
         let (Some(color), Some(depth), Some(vectors), Some(out)) = found else {
-            if ctx.rr && crate::rr::under_pressure(crate::rr::vram_headroom()) {
+            if ctx.rr && crate::rr::shed_guides_if_pressured(crate::rr::vram_headroom()) {
                 crate::rrdecode::reset();
             }
             SKIPPED.fetch_add(1, Relaxed);
@@ -3472,8 +3526,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         let rr_inputs = rr_inputs.and_then(Result::ok);
         let rr = rr_inputs.is_some() || held.is_some();
         let auto_exposure = effective_auto_exposure(sr_auto_exposure, rr);
-        if ctx.rr && !rr && crate::rr::under_pressure(crate::rr::vram_headroom()) {
-            // Release cached decoded DLSS-RR guide buffers on skipped menu/loading frames under VRAM pressure;
+        if ctx.rr && !rr && crate::rr::shed_guides_if_pressured(crate::rr::vram_headroom()) {
+            // Release cached decoded DLSS-RR guide buffers after 120f sustained VRAM pressure;
             // in-flight command lists retain their own `Arc` / COM references (`02-larpcity aeee6dc0`).
             crate::rrdecode::reset();
         }
@@ -3623,7 +3677,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                         let made = made.ok();
                         let now_frame = crate::frame::current();
                         *refused = if made.is_none() {
-                            Some(RefusalBackoff::record(*refused, asked, now_frame))
+                            Some(record_refusal_backoff(*refused, asked, now_frame))
                         } else {
                             None
                         };
@@ -4082,7 +4136,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     if !rr {
                         let mut refused = ctx.refused.lock().unwrap_or_else(|e| e.into_inner());
                         let asked = (wanted_render, upscale, auto_exposure, false);
-                        *refused = Some(RefusalBackoff::record(*refused, asked, crate::frame::current()));
+                        *refused = Some(record_refusal_backoff(*refused, asked, crate::frame::current()));
                     }
                     let kept_old = std::mem::take(&mut *ctx.kept.lock().unwrap_or_else(|e| e.into_inner()));
                     (released, kept_old)

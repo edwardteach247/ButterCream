@@ -613,21 +613,18 @@ pub(crate) fn camera_now() -> Option<Camera> {
 }
 
 /// Alias used by `crate::oldshadows` (and future consumers).
-#[allow(dead_code)]
 pub(crate) fn current_camera() -> Option<Camera> {
     camera_now()
 }
 
 /// Tracks frame-to-frame camera discontinuities (position jump > 5 m or sharp
 /// orientation cut) so temporal shadow history resets on teleport/cut.
-#[allow(dead_code)]
 #[derive(Default)]
 pub(crate) struct CameraCutTracker {
     prev: Option<Camera>,
 }
 
 impl CameraCutTracker {
-    #[allow(dead_code)]
     pub(crate) fn check(&mut self, current: Option<Camera>) -> bool {
         let Some(cam) = current else {
             return self.prev.take().is_some();
@@ -1577,6 +1574,34 @@ pub(crate) fn take_for_xefg() -> Option<XefgInputs> {
 }
 
 pub(crate) const XEFG_INPUT_STATE: D3D12_RESOURCE_STATES = INPUT_REST;
+
+#[cfg(test)]
+#[test]
+fn camera_cut_tracker_detects_teleports_rotations_and_missing_frames() {
+    let make_cam = |pos: [f32; 3], back: [f32; 3]| Camera {
+        matrix: [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [back[0], back[1], back[2], 0.0],
+            [pos[0], pos[1], pos[2], 1.0],
+        ],
+        near: 0.1,
+        far: 1000.0,
+        fov_degrees: 60.0,
+        aspect: 16.0 / 9.0,
+    };
+    let mut tracker = CameraCutTracker::default();
+    assert!(!tracker.check(Some(make_cam([0.0, 0.0, 0.0], [0.0, 0.0, 1.0]))));
+    // Small 1m step is continuous.
+    assert!(!tracker.check(Some(make_cam([1.0, 0.0, 0.0], [0.0, 0.0, 1.0]))));
+    // >5m jump triggers reset.
+    assert!(tracker.check(Some(make_cam([10.0, 0.0, 0.0], [0.0, 0.0, 1.0]))));
+    // 90-degree orientation cut (dot = 0.0 < 0.7) triggers reset.
+    assert!(tracker.check(Some(make_cam([10.0, 0.0, 0.0], [1.0, 0.0, 0.0]))));
+    // Missing camera after active camera triggers reset.
+    assert!(tracker.check(None));
+    assert!(!tracker.check(None));
+}
 
 #[cfg(test)]
 #[test]
