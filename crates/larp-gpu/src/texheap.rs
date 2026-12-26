@@ -379,8 +379,19 @@ const TRIM_COOLDOWN_BASE_MS: u64 = 5_000;
 const TRIM_COOLDOWN_MAX_MS: u64 = 30_000;
 const TRIM_STREAK_DEBOUNCE_MS: u64 = 250;
 const TRIM_RESET_HEADROOM_BYTES: u64 = 256 << 20;
+const TRIM_RESET_CAP_MARGIN_BYTES: u64 = 64 << 20;
 const ULTRA_REFILL_MIN_DELAY_MS: u64 = 500;
 const TRIM_TS_MASK: u64 = (1u64 << 48) - 1;
+
+#[inline]
+const fn trim_reset_headroom_bytes(cap_bytes: u64) -> u64 {
+    let needed = cap_bytes.saturating_add(TRIM_RESET_CAP_MARGIN_BYTES);
+    if needed > TRIM_RESET_HEADROOM_BYTES {
+        needed
+    } else {
+        TRIM_RESET_HEADROOM_BYTES
+    }
+}
 
 #[inline]
 const fn trim_cooldown_ms_for_streak(streak: u32) -> u64 {
@@ -431,7 +442,12 @@ impl TrimCooldownState {
         self.streak = 0;
     }
 
-    fn try_reset_with_headroom(&mut self, now_ms: u64, figures: Option<crate::cardmem::Figures>) -> bool {
+    fn try_reset_with_headroom(
+        &mut self,
+        now_ms: u64,
+        figures: Option<crate::cardmem::Figures>,
+        required_headroom: u64,
+    ) -> bool {
         if self.last_trim_ms == 0 && self.streak == 0 {
             return false;
         }
@@ -439,7 +455,7 @@ impl TrimCooldownState {
             return false;
         }
         let clean = figures.is_some_and(|f| {
-            f.budget != 0 && f.used <= f.target().saturating_sub(TRIM_RESET_HEADROOM_BYTES)
+            f.budget != 0 && f.used <= f.target().saturating_sub(required_headroom)
         });
         if clean {
             self.reset_on_hit();
@@ -495,6 +511,7 @@ fn ultra_demand_refill_delay_elapsed(cooldown: TrimCooldownState, now_ms: u64) -
 fn ultra_demand_refill_ready(
     enabled: bool,
     ultra_low_vram: bool,
+    low_vram: bool,
     demand_refill: bool,
     planned: usize,
     cap: usize,
@@ -505,8 +522,9 @@ fn ultra_demand_refill_ready(
     now_ms: u64,
     small_floor_bucket: bool,
 ) -> bool {
+    let tier_ok = ultra_low_vram || (low_vram && small_floor_bucket);
     enabled
-        && ultra_low_vram
+        && tier_ok
         && demand_refill
         && planned == 0
         && cap > 0
@@ -527,23 +545,28 @@ fn arm_trim_cooldown(now_ms: u64) {
     });
 }
 
-#[inline]
-fn reset_trim_cooldown_on_hit() {
-    TRIM_COOLDOWN.store(0, Ordering::Release);
-}
-
 fn try_reset_trim_cooldown(now_ms: u64, figures: Option<crate::cardmem::Figures>) {
     let raw = TRIM_COOLDOWN.load(Ordering::Acquire);
     if raw == 0 {
         return;
     }
+    let cap_bytes = adaptive_cap_bytes_with_floor(
+        cached_spare_target(),
+        block_size(),
+        cached_low_vram(),
+        cached_ultra_low_vram(),
+        prewarm_rtds_enabled(),
+        small_spare_floor_now(),
+    );
+    let required_headroom = trim_reset_headroom_bytes(cap_bytes);
     let mut check = unpack_trim_cooldown(raw);
-    if !check.try_reset_with_headroom(now_ms, figures) {
+    if !check.try_reset_with_headroom(now_ms, figures, required_headroom) {
         return;
     }
     let _ = TRIM_COOLDOWN.try_update(Ordering::AcqRel, Ordering::Relaxed, |cur| {
         let mut st = unpack_trim_cooldown(cur);
-        st.try_reset_with_headroom(now_ms, figures).then_some(pack_trim_cooldown(st))
+        st.try_reset_with_headroom(now_ms, figures, required_headroom)
+            .then_some(pack_trim_cooldown(st))
     });
 }
 
@@ -965,8 +988,11 @@ fn restore_spare_heap_normal_residency(heap: &ID3D12Heap) {
 /// Pure policy returning how many idle heaps to reap from a spare bucket:
 /// - Under local or discrete shared `>75%` pressure: reap excess above `small_floor`
 ///   once unused for `>= 15 s` (`SPARE_IDLE_REAP_MS`).
-/// - When unfocused OR unused for `>= 60 s` (`SPARE_COLD_IDLE_MS`): reap cold
-///   container heaps (retaining `small_floor` only while focused and non-critical).
+/// - When unfocused AND unused for `>= 15 s` (`SPARE_IDLE_REAP_MS`), OR unused for
+///   `>= 60 s` (`SPARE_COLD_IDLE_MS`): reap cold container heaps (retaining
+///   `small_floor` only while focused and non-critical). Requiring the `15 s` idle
+///   grace when unfocused prevents immediate thrash loops when Windows denies
+///   initial borderless foreground focus while actively rendering.
 #[inline]
 const fn spare_bucket_idle_reap_count(
     len: usize,
@@ -982,7 +1008,8 @@ const fn spare_bucket_idle_reap_count(
         return 0;
     }
     let idle_ms = now_ms.saturating_sub(last_used_ms);
-    let cold_or_unfocused = !focused || idle_ms >= SPARE_COLD_IDLE_MS;
+    let cold_or_unfocused =
+        (!focused && idle_ms >= SPARE_IDLE_REAP_MS) || idle_ms >= SPARE_COLD_IDLE_MS;
     let pressured_idle = pressure_75 && idle_ms >= SPARE_IDLE_REAP_MS;
     if !cold_or_unfocused && !pressured_idle {
         return 0;
@@ -993,6 +1020,11 @@ const fn spare_bucket_idle_reap_count(
         0
     };
     len.saturating_sub(keep)
+}
+
+#[inline]
+const fn should_drain_unfocused_spares(lost_at_ms: u64, now_ms: u64) -> bool {
+    lost_at_ms != 0 && now_ms.saturating_sub(lost_at_ms) >= SPARE_IDLE_REAP_MS
 }
 
 /// Receives periodic focus and split `>75%` local/shared pressure updates from
@@ -1667,7 +1699,7 @@ pub(crate) fn notify_headroom() {
     let cooldown = if cooldown_on { trim_cooldown_state() } else { TrimCooldownState::default() };
     if cooldown_on && cooldown.is_cooling_down(now_ms) {
         let allow_ultra_refill = ultra_refill_enabled()
-            && cached_ultra_low_vram()
+            && (cached_ultra_low_vram() || (cached_low_vram() && small_spare_floor_now() > 0))
             && ULTRA_REFILL_PENDING.load(Ordering::Acquire)
             && TRIM_EXCESS.load(Ordering::Acquire) == 0
             && crate::commit_pressure::current() < crate::commit_pressure::CommitPressure::Critical
@@ -1920,7 +1952,10 @@ fn spare_pool() -> &'static Arc<SparePool> {
                                     continue;
                                 }
                                 if should_trim_empty_heaps(crate::host::on_wine())
-                                    && SPARE_FOCUS_LOST_AT_MS.load(Ordering::Relaxed) != 0
+                                    && should_drain_unfocused_spares(
+                                        SPARE_FOCUS_LOST_AT_MS.load(Ordering::Relaxed),
+                                        crate::host::now_ms(),
+                                    )
                                     && !SPARE_UNFOCUSED_TRIM_DONE.swap(true, Ordering::Relaxed)
                                 {
                                     drop(st);
@@ -1977,6 +2012,7 @@ fn spare_pool() -> &'static Arc<SparePool> {
                                         let demand_ok = ultra_demand_refill_ready(
                                             ultra_on,
                                             ultra_low,
+                                            cached_low_vram(),
                                             b.demand_refill,
                                             planned,
                                             t,
@@ -2317,7 +2353,6 @@ pub extern "C" fn larp_texheap_take_spare(size: u64, alignment: u64, flags: u32)
         if popped.is_some() {
             st.buckets[idx].last_used_ms = crate::host::now_ms();
             st.buckets[idx].demand_refill = false;
-            reset_trim_cooldown_on_hit();
             let _ = SPARE_BYTES.try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
                 Some(cur.saturating_sub(spec.size))
             });
@@ -2348,7 +2383,10 @@ pub extern "C" fn larp_texheap_take_spare(size: u64, alignment: u64, flags: u32)
         if popped.is_none()
             && need_more
             && ultra_refill_enabled()
-            && cached_ultra_low_vram()
+            && (cached_ultra_low_vram()
+                || (cached_low_vram()
+                    && is_small_bucket(spec, regular_block)
+                    && small_spare_floor_now() > 0))
             && cap > 0
             && (effective > 0 || (is_small_bucket(spec, regular_block) && small_spare_floor_now() > 0))
             && planned_here == 0
@@ -4871,11 +4909,23 @@ mod tests {
             system: budget,
             used: target - TRIM_RESET_HEADROOM_BYTES + 1,
         });
-        assert!(!st.try_reset_with_headroom(96_499, clean));
+        assert!(!st.try_reset_with_headroom(96_499, clean, TRIM_RESET_HEADROOM_BYTES));
         assert_eq!(st.streak, 5);
-        assert!(!st.try_reset_with_headroom(96_500, tight));
+        assert!(!st.try_reset_with_headroom(96_500, tight, TRIM_RESET_HEADROOM_BYTES));
         assert_eq!(st.streak, 5);
-        assert!(st.try_reset_with_headroom(96_500, clean));
+        // When spare pool cap is 400 MiB (> 256 MiB), reset headroom must cover cap + 64 MiB
+        // so refilling the pool cannot immediately exceed `target()` and re-trigger `request_trim()`.
+        let cap400_headroom = super::trim_reset_headroom_bytes(400u64 << 20);
+        assert_eq!(cap400_headroom, 464u64 << 20);
+        assert_eq!(super::trim_reset_headroom_bytes(72u64 << 20), TRIM_RESET_HEADROOM_BYTES);
+        assert!(!st.try_reset_with_headroom(96_500, clean, cap400_headroom));
+        assert_eq!(st.streak, 5);
+        let clean400 = Some(Figures {
+            budget,
+            system: budget,
+            used: target - cap400_headroom,
+        });
+        assert!(st.try_reset_with_headroom(96_500, clean400, cap400_headroom));
         assert_eq!(st, TrimCooldownState::default());
 
         // Real `take_spare` hit resets streak and timestamp immediately.
@@ -4920,26 +4970,29 @@ mod tests {
         let mut cd = TrimCooldownState::default();
         cd.arm(1_000);
         // Too soon after trim (< 500 ms): must stay blocked to avoid trim/warm thrash.
-        assert!(!ultra_demand_refill_ready(true, true, true, 0, 1, 2, 0, false, cd, 1_000 + ULTRA_REFILL_MIN_DELAY_MS - 1, false));
+        assert!(!ultra_demand_refill_ready(true, true, false, true, 0, 1, 2, 0, false, cd, 1_000 + ULTRA_REFILL_MIN_DELAY_MS - 1, false));
         // At >= 500 ms during active cooldown with live miss demand and clean pressure: allow ONE refill.
-        assert!(ultra_demand_refill_ready(true, true, true, 0, 1, 2, 0, false, cd, 1_000 + ULTRA_REFILL_MIN_DELAY_MS, false));
-        // Kill-switch, non-ultra GPU, no demand miss, already planned, cap=0, effective=0 (non-small-floor),
+        assert!(ultra_demand_refill_ready(true, true, false, true, 0, 1, 2, 0, false, cd, 1_000 + ULTRA_REFILL_MIN_DELAY_MS, false));
+        // Kill-switch, non-ultra/non-low GPU, no demand miss, already planned, cap=0, effective=0 (non-small-floor),
         // pending trim excess, critical commit pressure, or expired cooldown all return false.
-        assert!(!ultra_demand_refill_ready(false, true, true, 0, 1, 2, 0, false, cd, 1_500, false));
-        assert!(!ultra_demand_refill_ready(true, false, true, 0, 1, 2, 0, false, cd, 1_500, false));
-        assert!(!ultra_demand_refill_ready(true, true, false, 0, 1, 2, 0, false, cd, 1_500, false));
-        assert!(!ultra_demand_refill_ready(true, true, true, 1, 1, 2, 0, false, cd, 1_500, false));
-        assert!(!ultra_demand_refill_ready(true, true, true, 0, 0, 2, 0, false, cd, 1_500, false));
-        assert!(!ultra_demand_refill_ready(true, true, true, 0, 1, 0, 0, false, cd, 1_500, false));
-        assert!(!ultra_demand_refill_ready(true, true, true, 0, 1, 2, 1, false, cd, 1_500, false));
-        assert!(!ultra_demand_refill_ready(true, true, true, 0, 1, 2, 0, true, cd, 1_500, false));
-        assert!(!ultra_demand_refill_ready(true, true, true, 0, 1, 2, 0, false, cd, 6_000, false));
+        assert!(!ultra_demand_refill_ready(false, true, false, true, 0, 1, 2, 0, false, cd, 1_500, false));
+        assert!(!ultra_demand_refill_ready(true, false, false, true, 0, 1, 2, 0, false, cd, 1_500, false));
+        assert!(!ultra_demand_refill_ready(true, false, false, true, 0, 1, 2, 0, false, cd, 1_500, true));
+        assert!(!ultra_demand_refill_ready(true, false, true, true, 0, 1, 2, 0, false, cd, 1_500, false));
+        assert!(ultra_demand_refill_ready(true, false, true, true, 0, 1, 2, 0, false, cd, 1_500, true));
+        assert!(!ultra_demand_refill_ready(true, true, false, false, 0, 1, 2, 0, false, cd, 1_500, false));
+        assert!(!ultra_demand_refill_ready(true, true, false, true, 1, 1, 2, 0, false, cd, 1_500, false));
+        assert!(!ultra_demand_refill_ready(true, true, false, true, 0, 0, 2, 0, false, cd, 1_500, false));
+        assert!(!ultra_demand_refill_ready(true, true, false, true, 0, 1, 0, 0, false, cd, 1_500, false));
+        assert!(!ultra_demand_refill_ready(true, true, false, true, 0, 1, 2, 1, false, cd, 1_500, false));
+        assert!(!ultra_demand_refill_ready(true, true, false, true, 0, 1, 2, 0, true, cd, 1_500, false));
+        assert!(!ultra_demand_refill_ready(true, true, false, true, 0, 1, 2, 0, false, cd, 6_000, false));
         // Small-floor bucket (`small_floor=1`, `cap=1`) must remain refill-eligible at `effective=0` (`>=80%` VRAM)
         // when pressure/trim/commit guards are clean, while still honoring trim_excess/commit_critical/cap=0.
-        assert!(ultra_demand_refill_ready(true, true, true, 0, 1, 0, 0, false, cd, 1_500, true));
-        assert!(!ultra_demand_refill_ready(true, true, true, 0, 0, 0, 0, false, cd, 1_500, true));
-        assert!(!ultra_demand_refill_ready(true, true, true, 0, 1, 0, 1, false, cd, 1_500, true));
-        assert!(!ultra_demand_refill_ready(true, true, true, 0, 1, 0, 0, true, cd, 1_500, true));
+        assert!(ultra_demand_refill_ready(true, true, false, true, 0, 1, 0, 0, false, cd, 1_500, true));
+        assert!(!ultra_demand_refill_ready(true, true, false, true, 0, 0, 0, 0, false, cd, 1_500, true));
+        assert!(!ultra_demand_refill_ready(true, true, false, true, 0, 1, 0, 1, false, cd, 1_500, true));
+        assert!(!ultra_demand_refill_ready(true, true, false, true, 0, 1, 0, 0, true, cd, 1_500, true));
     }
 
     #[test]
@@ -5377,8 +5430,20 @@ mod tests {
             spare_bucket_idle_reap_count(2, 1_000, 1_000 + SPARE_COLD_IDLE_MS, true, false, 1, true, false),
             1
         );
-        // Unfocused trims immediately (even small_floor).
-        assert_eq!(spare_bucket_idle_reap_count(2, 10_000, 10_500, false, false, 1, true, false), 2);
+        // Unfocused respects the 15 s idle grace (avoiding instant thrash when borderless
+        // startup lacks foreground focus), then reaps everything including small_floor.
+        assert_eq!(spare_bucket_idle_reap_count(2, 10_000, 10_500, false, false, 1, true, false), 0);
+        assert_eq!(
+            spare_bucket_idle_reap_count(2, 10_000, 10_000 + SPARE_IDLE_REAP_MS - 1, false, false, 1, true, false),
+            0
+        );
+        assert_eq!(
+            spare_bucket_idle_reap_count(2, 10_000, 10_000 + SPARE_IDLE_REAP_MS, false, false, 1, true, false),
+            2
+        );
+        assert!(!super::should_drain_unfocused_spares(0, 100_000));
+        assert!(!super::should_drain_unfocused_spares(10_000, 10_000 + SPARE_IDLE_REAP_MS - 1));
+        assert!(super::should_drain_unfocused_spares(10_000, 10_000 + SPARE_IDLE_REAP_MS));
     }
 
     #[test]
