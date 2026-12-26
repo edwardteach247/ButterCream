@@ -119,7 +119,7 @@ struct State {
 }
 
 static CONTROLS: OnceLock<Controls> = OnceLock::new();
-/// Trampoline to the original `RESET` (`0x141EEA9E0`) placed via `larp_loader::detour`
+/// Trampoline to the original `RESET` (`title+0x1EEA9E0`) placed via `larp_loader::detour`
 /// (balanced `CALL`/`RET`, zero Zen 4 RSB poisoning).
 static RESET_ORIG: AtomicUsize = AtomicUsize::new(0);
 
@@ -335,7 +335,7 @@ pub unsafe fn install(hash: &str, base: usize, size: usize, settings_hooked: boo
     );
 }
 
-/// Chained `RESET` (`0x141EEA9E0`) wrapper invoked from `hooks::reflection_setup` when
+/// Chained `RESET` (`title+0x1EEA9E0`) wrapper invoked from `hooks::reflection_setup` when
 /// `hooks::reflection_tiles` already owns the `RESET` detour and `OWN_TILES` separation.
 pub(crate) fn run_reset_chained(rcx: u64, call_orig: impl FnOnce()) {
     let Some(controls) = CONTROLS.get() else {
@@ -360,9 +360,9 @@ pub(crate) fn run_reset_chained(rcx: u64, call_orig: impl FnOnce()) {
     }
 }
 
-/// Direct Win64 wrapper detour for `RESET` (`0x141EEA9E0..0x141EED8E1`):
+/// Direct Win64 wrapper detour for `RESET` (`title+0x1EEA9E0..title+0x1EED8E1`):
 /// verified to take `(rcx = settings_block)` with no `xmm0..xmm5` or incoming
-/// stack arguments and a single `void` `ret` at `0x141EEAA37`. Forwards `rcx..r9`
+/// stack arguments and a single `void` `ret` at `title+0x1EEAA37`. Forwards `rcx..r9`
 /// and preserves `rax` with balanced `CALL`/`RET` (safe for nested re-entry).
 unsafe extern "win64" fn reset_detour(rcx: u64, rdx: u64, r8: u64, r9: u64) -> u64 {
     // SAFETY: `RESET_ORIG` is published with `Release` by `larp_loader::detour` before entry is patched.

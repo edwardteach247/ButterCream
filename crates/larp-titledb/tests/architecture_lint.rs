@@ -14,22 +14,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// Current baseline for raw `0x14[0-9a-fA-F_]{7,}` literals (76 files, 761 hits).
+/// Current baseline for raw `0x14[0-9a-fA-F_]{7,}` literals (65 files, 568 hits).
 const RAW_IMAGE_VA_ALLOWLIST: &[(&str, usize)] = &[
-    ("apps/larp/src/copyback.rs", 8),
-    ("apps/larp/src/heap_events.rs", 7),
     ("apps/larp/src/hooks.rs", 7),
     ("apps/larp/src/mips.rs", 178),
-    ("apps/larp/src/p78_parallel.rs", 109),
-    ("apps/larp/src/poolfix.rs", 25),
-    ("apps/larp/src/recguard.rs", 1),
-    ("apps/larp/src/rr_reflections.rs", 5),
-    ("apps/larp/src/subrender.rs", 11),
     ("apps/larp/src/subrender_lpt.rs", 5),
-    ("apps/larp/src/subrender_order/ready.rs", 6),
-    ("apps/larp/src/subrender_order.rs", 10),
-    ("apps/larp/src/titlefixes.rs", 5),
-    ("apps/larp/src/vehfree.rs", 6),
     ("crates/larp-bolt/src/profile.rs", 25),
     ("crates/larp-game/src/hooks.rs", 2),
     ("crates/larp-game/src/mips.rs", 1),
@@ -94,15 +83,10 @@ const RAW_IMAGE_VA_ALLOWLIST: &[(&str, usize)] = &[
     ("crates/larp-shader/src/emit/fp16_probe.rs", 1),
 ];
 
-/// Current baseline for `(?:image_base|base)\s*\+\s*0x[0-9a-fA-F_]{4,}` (24 files, 225 hits).
+/// Current baseline for `(?:image_base|base)\s*\+\s*0x[0-9a-fA-F_]{4,}` (19 files, 197 hits).
 const BASE_PLUS_RVA_ALLOWLIST: &[(&str, usize)] = &[
     ("apps/larp/src/hooks.rs", 8),
-    ("apps/larp/src/hud_virtual.rs", 3),
-    ("apps/larp/src/p78_parallel.rs", 17),
-    ("apps/larp/src/rage_opt.rs", 6),
-    ("apps/larp/src/reverb_free.rs", 1),
     ("apps/larp/src/subrender_lpt.rs", 103),
-    ("apps/larp/src/zeroing.rs", 1),
     ("crates/larp-bolt/src/rewrite.rs", 6),
     ("crates/larp-gpu/src/heapfeed.rs", 1),
     ("crates/larp-gpu/src/pieces.rs", 3),
@@ -122,11 +106,10 @@ const BASE_PLUS_RVA_ALLOWLIST: &[(&str, usize)] = &[
     ("crates/larp-recomp/src/sync.rs", 3),
 ];
 
-/// Current baseline for `#[unsafe(naked)]` / `#[naked]` (9 files, 10 hits).
+/// Current baseline for `#[unsafe(naked)]` / `#[naked]` (8 files, 9 hits).
 const NAKED_ATTR_ALLOWLIST: &[(&str, usize)] = &[
     ("apps/larp/src/baphomet.rs", 1),
     ("apps/larp/src/hooks.rs", 2),
-    ("apps/larp/src/watchdog_table.rs", 1),
     ("crates/larp-gpu/src/xepacing.rs", 1),
     ("crates/larp-hle/src/joinwake.rs", 1),
     ("crates/larp-hle/src/modules/gameinput/dualsense/limiter.rs", 1),

@@ -17,12 +17,14 @@
 
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
+use larp_loader::larp_titledb::{SymbolId, TitleDb, fn2_aud4};
+
 /// Retail `1.0.2.1` call site that releases a reverb room's block buffers.
 pub const BLOCKS_CALL_RVA: usize = 0x116_5F8F;
 /// Exact `E8 rel32` instruction bytes at [`BLOCKS_CALL_RVA`] (`call 0x116_6050`).
 pub const BLOCKS_CALL_BYTES: [u8; 5] = [0xE8, 0xBC, 0x00, 0x00, 0x00];
 /// Target function (`blocks_back`) reached by [`BLOCKS_CALL_BYTES`].
-pub const BLOCKS_CALLEE_RVA: usize = 0x116_6050;
+pub const BLOCKS_CALLEE_RVA: usize = fn2_aud4::BLOCKS_CALLEE_RVA;
 
 /// Offsets inside RAGE's reverb room object relative to `room = blocks - ROOM_BLOCKS_OFFSET`.
 pub const ROOM_NUMBER_OFFSET: usize = 0x60;
@@ -108,18 +110,26 @@ pub unsafe extern "system" fn give_blocks_back(blocks: usize) {
     }
 }
 
-/// Verifies retail `1.0.2.1` prologue bytes at `base + 0x116_5F8F` and redirects
+/// Verifies retail `1.0.2.1` prologue bytes for `SymbolId::ReverbBlocksFree` and redirects
 /// the call site to [`give_blocks_back`].
 ///
 /// # Safety
 /// `base` must be the mapped title image base, and no title thread may be executing
-/// bytes at `base + BLOCKS_CALL_RVA` during installation.
+/// bytes at the `SymbolId::ReverbBlocksFree` call site during installation.
 pub unsafe fn install(blake3_hex: &str, base: usize) -> Result<(), String> {
     if larp_game::hooks::hooks(blake3_hex).is_none() {
         return Err("reverb_free: unsupported title build; 0x116_5F8F hook skipped".to_owned());
     }
-    let site = base + BLOCKS_CALL_RVA;
+    let db = TitleDb::retail_1_0_2_1();
+    let entry = db
+        .get(SymbolId::ReverbBlocksFree)
+        .ok_or_else(|| "reverb_free: ReverbBlocksFree missing from TitleDb".to_owned())?;
+    let site = db
+        .resolve(base, SymbolId::ReverbBlocksFree)
+        .ok_or_else(|| "reverb_free: null base or address overflow for ReverbBlocksFree".to_owned())?;
     // SAFETY: mapped title code, by contract.
+    unsafe { db.verify_prologue(base, entry) }
+        .map_err(|e| format!("reverb_free: prologue check failed at +{BLOCKS_CALL_RVA:#x}: {e}"))?;
     let bytes = unsafe { std::slice::from_raw_parts(site as *const u8, BLOCKS_CALL_BYTES.len()) };
     if !verify_call_bytes(bytes) {
         return Err(format!(

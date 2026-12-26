@@ -14,10 +14,9 @@ use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
 use larp_loader::callhook::{self, Regs};
+use larp_loader::larp_titledb::{SymbolId, TitleDb};
 
-const RETAIL_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
-
-/// Type-`0x1a` pusher (`0x144e4e010` in retail 1.0.2.1).
+/// Type-`0x1a` pusher (`SymbolId::RecguardPusher` in retail 1.0.2.1).
 const PUSHER: usize = 0x04e4_e010;
 const PUSHER_PROLOGUE: [u8; 9] = [0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x28];
 const KILL: usize = 0x04e4_e790;
@@ -183,10 +182,14 @@ unsafe extern "C" fn on_push(regs: *mut Regs) {
     let n = EVENTS.fetch_add(1, Relaxed) + 1;
     if ACT.load(Relaxed) {
         let base = BASE.load(Relaxed) as usize;
-        if base != 0 {
-            // SAFETY: verified retail 1.0.2.1 `KILL` and `COMPACT` entry points.
-            let kill_fn: TitleFn = unsafe { std::mem::transmute(base + KILL) };
-            let compact_fn: TitleFn = unsafe { std::mem::transmute(base + COMPACT) };
+        let db = TitleDb::retail_1_0_2_1();
+        if let (Some(kill_addr), Some(compact_addr)) = (
+            db.resolve(base, SymbolId::RecguardKill),
+            db.resolve(base, SymbolId::RecguardCompact),
+        ) {
+            // SAFETY: verified retail 1.0.2.1 `RecguardKill` and `RecguardCompact` entry points.
+            let kill_fn: TitleFn = unsafe { std::mem::transmute(kill_addr) };
+            let compact_fn: TitleFn = unsafe { std::mem::transmute(compact_addr) };
             for rec in &kill {
                 unsafe { kill_fn(*rec) };
             }
@@ -237,10 +240,15 @@ pub unsafe fn install(blake3_hex: &str, base: usize, image_size: usize) -> bool 
     let Some(mode) = env_mode() else {
         return false;
     };
-    if blake3_hex != RETAIL_BUILD {
+    let db = TitleDb::retail_1_0_2_1();
+    if !db.build().matches_hex(blake3_hex) {
         tracing::warn!("recguard: unsupported build; LARP_RECGUARD skipped");
         return false;
     }
+    let Some(pusher_addr) = db.resolve(base, SymbolId::RecguardPusher) else {
+        tracing::warn!("recguard: RecguardPusher missing from TitleDb; LARP_RECGUARD skipped");
+        return false;
+    };
     // SAFETY: mapped title image, single-threaded before title entry.
     let image = unsafe { std::slice::from_raw_parts(base as *const u8, image_size) };
     if let Err(why) = verify_bytes(image) {
@@ -250,7 +258,7 @@ pub unsafe fn install(blake3_hex: &str, base: usize, image_size: usize) -> bool 
     ACT.store(mode == Mode::Act, Relaxed);
     BASE.store(base as u64, Relaxed);
     // SAFETY: prologue bytes verified above before title threads start.
-    match unsafe { callhook::hook_entry(base + PUSHER, &PUSHER_PROLOGUE, on_push) } {
+    match unsafe { callhook::hook_entry(pusher_addr, &PUSHER_PROLOGUE, on_push) } {
         Ok(()) => {
             tracing::info!(
                 mode = if mode == Mode::Act { "1" } else { "report" },

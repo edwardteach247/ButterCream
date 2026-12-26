@@ -48,7 +48,7 @@
 //!
 //! - Before a thread closes its task's list it hands the list of its second
 //!   context on by the task's number in the row (`sub_144FB3AB0`, called at
-//!   `0x1443C45F7`, to `sub_14010E170` with the number at `task + 44`): into
+//!   `title+0x43C45F7`, to `sub_14010E170` with the number at `task + 44`): into
 //!   one of 64 places (`qword_1475E7088`, set anew for every row by
 //!   `sub_1455ACD00`), the place of the number modulo 64. A place takes a
 //!   number only once the number 64 below it has been handed on and
@@ -1179,11 +1179,11 @@ unsafe extern "C" fn awaited(regs: *mut Regs) {
     unsafe { order() };
 }
 
-/// Direct Win64 call-site wrapper for `RUN_CALL` (`0x1443C430F -> 0x1443C4370`):
+/// Direct Win64 call-site wrapper for `RUN_CALL` (`title+0x43C430F -> title+0x43C4370`):
 /// keeps balanced `CALL`/`RET` (zero Zen 4 RSB poisoning) and holds per-call
 /// timing/priority state on the stack instead of rewriting `regs.ret`.
 ///
-/// Verified ABI (`0x1443C4370..0x1443C4683`): `(rcx = task, rdx = gctx, r8 = async_ctx)`
+/// Verified ABI (`title+0x43C4370..title+0x43C4683`): `(rcx = task, rdx = gctx, r8 = async_ctx)`
 /// with no `r9`/`xmm0..xmm5`/stack args; returns `u64` to preserve `rax`.
 unsafe extern "win64" fn run_wrapper(task: u64, gctx: u64, async_ctx: u64) -> u64 {
     let base = BASE.load(Relaxed);
@@ -1216,11 +1216,11 @@ unsafe extern "win64" fn run_wrapper(task: u64, gctx: u64, async_ctx: u64) -> u6
     ret
 }
 
-/// Direct Win64 call-site wrapper for `ROW_CALL` (`0x1443C3A45 -> 0x1407D1550`):
+/// Direct Win64 call-site wrapper for `ROW_CALL` (`title+0x43C3A45 -> title+0x07D1550`):
 /// keeps balanced `CALL`/`RET` (zero Zen 4 RSB poisoning) instead of rewriting
 /// `regs.ret`.
 ///
-/// Verified ABI (`0x1407D1550..0x1407D1723`): `(ecx, edx)` with no `r8`/`r9`/
+/// Verified ABI (`title+0x07D1550..title+0x07D1723`): `(ecx, edx)` with no `r8`/`r9`/
 /// `xmm0..xmm5`/stack args; returns `u64` to preserve `rax`.
 unsafe extern "win64" fn row_wrapper(a1: u64, a2: u64) -> u64 {
     ready::row();
@@ -1258,7 +1258,7 @@ pub fn check(base: usize) {
         tracing::warn!(
             code_ok,
             calls_ok,
-            "the title's row of recording tasks (0x1443c38a0) differs from build 1.0.2.1: its threads take the tasks as queued"
+            "the title's row of recording tasks (title+0x43c38a0) differs from build 1.0.2.1: its threads take the tasks as queued"
         );
         return;
     }

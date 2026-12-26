@@ -668,32 +668,32 @@ fn install_worker_pools(blake3_hex: &str, base: usize) {
 // ---------------------------------------------------------------------------
 // V7-E6 Pillar 2: Retail 1.0.2.1 10->15 recorder cap lift via coordinated
 // pre-`subrender` `move_data` relocation of ALL 8 static 12-slot `.data` BSS
-// arrays (345 verified RIP-relative xrefs) + `0x14247116E` `0x0FFF -> 0xFFFF`
+// arrays (345 verified RIP-relative xrefs) + `title+0x247116E` `0x0FFF -> 0xFFFF`
 // patch (`LARP_RECORDER_CAP_LIFT=0|1|force`, default `0`, strictly fail-closed).
 //
-// Exhaustive static scan of `game_scarlett_master.exe` (ImageBase `0x140000000`,
+// Exhaustive static scan of `game_scarlett_master.exe` (default PE image base,
 // `.text` `0x1000..0x5f40966`, `.data` `0x67e2000..0xabce398`) proved:
 //
-// 1. `0x1475E7EB8` (RVA `0x75E_7EB8`, `.data` BSS, `u16` slot-allocator bitmask,
+// 1. `title+0x75E7EB8` (RVA `0x75E_7EB8`, `.data` BSS, `u16` slot-allocator bitmask,
 //    stock `0x0FFF` = 12 slots `0..=11`) has **EXACTLY 4** RIP-relative xrefs:
-//      - `0x14247116E` (init): `66 c7 05 41 6d 17 05 ff 0f` (`mov word [rip+0x5176d41], 0x0FFF`)
-//      - `0x1424751CE` (free): `66 f0 09 05 e0 2c 17 05`    (`lock or word [rip+0x5172ce0], ax`)
-//      - `0x145EB21B0` (read): `66 8b 15 01 5d 73 01`       (`mov dx, word [rip+0x1735d01]`)
-//      - `0x145EB21C7` (CAS):  `66 f0 44 0f b1 0d ea 5c 73 01` (`lock cmpxchg word [rip+0x1735cea], r9w`)
+//      - `title+0x247116E` (init): `66 c7 05 41 6d 17 05 ff 0f` (`mov word [rip+0x5176d41], 0x0FFF`)
+//      - `title+0x24751CE` (free): `66 f0 09 05 e0 2c 17 05`    (`lock or word [rip+0x5172ce0], ax`)
+//      - `title+0x5EB21B0` (read): `66 8b 15 01 5d 73 01`       (`mov dx, word [rip+0x1735d01]`)
+//      - `title+0x5EB21C7` (CAS):  `66 f0 44 0f b1 0d ea 5c 73 01` (`lock cmpxchg word [rip+0x1735cea], r9w`)
 //
 // 2. `[obj + 0x12190]` is loaded at **473** `.text` sites and indexes **8 packed
-//    static `.data` BSS arrays** (NOT `0x14A943AC0`!):
-//      - `0x1475E7EC0` (`12 x 8 = 0x60` B -> `16 x 8 = 0x80` B, 2 refs)
-//      - `0x1475E7F20` (`12 x 8 = 0x60` B -> `16 x 8 = 0x80` B, 2 refs)
-//      - `0x149AB3B80` (`12 x 4 = 0x30` B -> `16 x 4 = 0x40` B, 92 refs)
-//      - `0x149AB3BB0` (`12 x 4 = 0x30` B -> `16 x 4 = 0x40` B, 81 refs)
-//      - `0x149AB3BE0` (`12 x 4 = 0x30` B -> `16 x 4 = 0x40` B, 80 refs)
-//      - `0x149AB3C10` (`12 x 4 = 0x30` B -> `16 x 4 = 0x40` B, 78 refs)
-//      - `0x1475E8F34` (`12 x 4 = 0x30` B -> `16 x 4 = 0x40` B, 5 refs)
-//      - `0x1475E8F80` (`12 x 4 = 0x30` B -> `16 x 4 = 0x40` B, 5 refs)
+//    static `.data` BSS arrays** (NOT `title+0xA943AC0`!):
+//      - `title+0x75E7EC0` (`12 x 8 = 0x60` B -> `16 x 8 = 0x80` B, 2 refs)
+//      - `title+0x75E7F20` (`12 x 8 = 0x60` B -> `16 x 8 = 0x80` B, 2 refs)
+//      - `title+0x9AB3B80` (`12 x 4 = 0x30` B -> `16 x 4 = 0x40` B, 92 refs)
+//      - `title+0x9AB3BB0` (`12 x 4 = 0x30` B -> `16 x 4 = 0x40` B, 81 refs)
+//      - `title+0x9AB3BE0` (`12 x 4 = 0x30` B -> `16 x 4 = 0x40` B, 80 refs)
+//      - `title+0x9AB3C10` (`12 x 4 = 0x30` B -> `16 x 4 = 0x40` B, 78 refs)
+//      - `title+0x75E8F34` (`12 x 4 = 0x30` B -> `16 x 4 = 0x40` B, 5 refs)
+//      - `title+0x75E8F80` (`12 x 4 = 0x30` B -> `16 x 4 = 0x40` B, 5 refs)
 //
 // 3. Before calling `larp_loader::move_data(base, &CTX_MASK16_BSS_ARRAYS)` and
-//    patching `0x14247116E` `0x0FFF -> 0xFFFF`, we verify all 8 core signatures,
+//    patching `title+0x247116E` `0x0FFF -> 0xFFFF`, we verify all 8 core signatures,
 //    exact RIP-relative xref counts (`345`), and **zero interior base+offset
 //    folds** (any RIP-relative operand hitting `rva < target < rva + len` or
 //    cross-array folded displacement fails closed cleanly to `10` recorders!).
@@ -710,7 +710,7 @@ const CTX_MASK16_INIT_OLD: [u8; 9] = [0x66, 0xC7, 0x05, 0x41, 0x6D, 0x17, 0x05, 
 const CTX_MASK16_INIT_NEW: [u8; 9] = [0x66, 0xC7, 0x05, 0x41, 0x6D, 0x17, 0x05, 0xFF, 0xFF];
 
 /// All 8 packed 12-slot `.data` BSS arrays relocated to 16 slots each via
-/// `larp_loader::move_data` before `0x14247116E` is widened from `0x0FFF` to `0xFFFF`.
+/// `larp_loader::move_data` before `title+0x247116E` is widened from `0x0FFF` to `0xFFFF`.
 const CTX_MASK16_BSS_ARRAYS: [larp_loader::Moved; CTX_MASK16_STATIC_ARRAYS] = [
     larp_loader::Moved { rva: 0x75E_7EC0, len: 12 * 8, room: 16 * 8, sites: 2, extra: &[], fields: &[] },
     larp_loader::Moved { rva: 0x75E_7F20, len: 12 * 8, room: 16 * 8, sites: 2, extra: &[], fields: &[] },
@@ -732,7 +732,7 @@ struct SigSite {
     bytes: &'static [u8],
 }
 
-/// All 4 exact RIP-relative instructions touching `0x1475E7EB8` (`ctx_mask16`).
+/// All 4 exact RIP-relative instructions touching `title+0x75E7EB8` (`ctx_mask16`).
 const CTX_MASK16_SITES: [SigSite; 4] = [
     SigSite {
         name: "ctx_mask16_init_0fff",
@@ -756,7 +756,7 @@ const CTX_MASK16_SITES: [SigSite; 4] = [
     },
 ];
 
-/// All 4 exact RIP-relative `lea` instructions touching `0x1475E7EC0` and `0x1475E7F20`.
+/// All 4 exact RIP-relative `lea` instructions touching `title+0x75E7EC0` and `title+0x75E7F20`.
 const CTX_PTR_TABLE_SITES: [SigSite; 4] = [
     SigSite {
         name: "ctx_ptr_a_dtor",
@@ -1008,7 +1008,7 @@ fn evaluate_recorder_cap_lift_with(
 }
 
 /// Returns the lifted recorder cap (`Some(14..=15)`) after successful
-/// `move_data` relocation + `0x14247116E` `0x0FFF -> 0xFFFF` patch.
+/// `move_data` relocation + `title+0x247116E` `0x0FFF -> 0xFFFF` patch.
 #[allow(dead_code)]
 pub fn lifted_recorder_cap() -> Option<usize> {
     let cap = LIFTED_RECORDER_CAP.load(Ordering::Acquire);
@@ -1016,7 +1016,7 @@ pub fn lifted_recorder_cap() -> Option<usize> {
 }
 
 /// Pre-`subrender` entry point: call right before `subrender::recording_threads`
-/// so `subrender.rs:1083` observes `0xFFFF` at `0x14247116E`. Also invoked
+/// so `subrender.rs:1083` observes `0xFFFF` at `title+0x247116E`. Also invoked
 /// idempotently from `poolfix::install` if not called earlier.
 pub fn pre_subrender_recorder_lift(blake3_hex: &str, base: usize) -> Option<usize> {
     if !blake3_hex.eq_ignore_ascii_case(RETAIL_BUILD) {
@@ -1101,7 +1101,7 @@ pub fn pre_subrender_recorder_lift(blake3_hex: &str, base: usize) -> Option<usiz
         }
         LiftDecision::PatchFailed => {
             tracing::error!(
-                "poolfix: {RECORDER_CAP_LIFT_ENV} moved 8 arrays but 0x14247116E 0x0FFF->0xFFFF patch failed"
+                "poolfix: {RECORDER_CAP_LIFT_ENV} moved 8 arrays but title+0x247116E 0x0FFF->0xFFFF patch failed"
             );
             None
         }
@@ -1114,7 +1114,7 @@ pub fn pre_subrender_recorder_lift(blake3_hex: &str, base: usize) -> Option<usiz
                 forced,
                 array_count,
                 total_xrefs,
-                "poolfix: {RECORDER_CAP_LIFT_ENV} relocated all 8 static 12-slot BSS arrays (16 slots each, 0 interior folds) and patched 0x14247116E 0x0FFF->0xFFFF"
+                "poolfix: {RECORDER_CAP_LIFT_ENV} relocated all 8 static 12-slot BSS arrays (16 slots each, 0 interior folds) and patched title+0x247116E 0x0FFF->0xFFFF"
             );
             Some(target_cap)
         }

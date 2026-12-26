@@ -3,6 +3,7 @@
 //! target allocation and pause-map behavior are being validated.
 use anyhow::{Context, Result, bail, ensure};
 use iced_x86::{Decoder, DecoderOptions};
+use larp_loader::larp_titledb::{SymbolId, TitleDb};
 use larp_pe::ImageInfo;
 use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 
@@ -74,7 +75,9 @@ pub fn resetting() {
     unsafe {
         let current = &*(address as *const AtomicU64);
         if current.load(Ordering::Acquire) == desired { return; }
-        let settings: extern "system" fn() -> *mut u8 = std::mem::transmute(base + 0x0504_c1b0);
+        let db = TitleDb::retail_1_0_2_1();
+        let Some(settings_addr) = db.resolve(base, SymbolId::HudSettingsGet) else { return };
+        let settings: extern "system" fn() -> *mut u8 = std::mem::transmute(settings_addr);
         let settings = settings();
         if settings.is_null() { return; }
         (settings.add(0x1ec) as *mut u32).write_unaligned(stage.0);
@@ -196,9 +199,15 @@ pub fn install(base: usize, hash: &str, original: &[u8], output: (u32, u32)) -> 
     // The title normally rebuilds these resources only when its legacy UI
     // flag changes. This checked stub can request the same path for a size
     // change, while retaining the original comparison on all other resets.
-    let compare = base + 0x0248_d829;
+    let db = TitleDb::retail_1_0_2_1();
+    let compare = db
+        .resolve(base, SymbolId::HudRecreateUiCompare)
+        .context("HUD compare site missing from TitleDb")?;
+    let legacy_flag = db
+        .resolve(base, SymbolId::HudLegacyUiFlag)
+        .context("HUD legacy UI flag missing from TitleDb")?;
     let expected = [0x38, 0x05, 0xc5, 0x60, 0x4b, 0x08];
-    let stub = recreate_ui_compare_stub(&RECREATE_UI as *const AtomicU8 as usize, base + 0x0a94_38f4);
+    let stub = recreate_ui_compare_stub(&RECREATE_UI as *const AtomicU8 as usize, legacy_flag);
     // SAFETY: the title image is hash-verified and no title thread runs yet.
     unsafe { larp_loader::call_stub(compare, &expected, &stub) }?;
     // SAFETY: memory remains allocated until process termination.

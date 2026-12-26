@@ -165,6 +165,24 @@ pub enum SymbolId {
     ShadowSharpness0,
     ShadowSharpness1,
     SunReachConst,
+    // NS3-4.4: retail 1.0.2.1 symbols migrated out of `apps/larp/src/`.
+    HudSettingsGet,
+    HudRecreateUiCompare,
+    HudLegacyUiFlag,
+    RageDiv4FormatCheck,
+    RageDiv4PreWindow,
+    RageDiv4PostWindow,
+    RageDiv4Helper,
+    RageDiv4FmtStrideEntry,
+    RageTanfThunk,
+    ZeroCtxClzero,
+    P78SwissCurIdx,
+    P78Items634c,
+    P78Items635c,
+    P78ScratchExt17244,
+    RecguardPusher,
+    RecguardKill,
+    RecguardCompact,
 }
 
 impl SymbolId {
@@ -747,7 +765,162 @@ pub const RETAIL_1_0_2_1_SYMBOLS: &[SymbolEntry] = &[
         prologue_mask: exact_bytes![0x35, 0xFA, 0x0E, 0x3C, 0x60, 0x0B, 0xB6, 0x3B],
         subsystem: Subsystem::Graphics,
     },
+    // NS3-4.4: retail 1.0.2.1 sites migrated from `apps/larp/src/{hud_virtual,rage_opt,zeroing,p78_parallel,recguard}.rs`.
+    // Full BLAKE3-verified in `hud_virtual.rs`; prologue bytes pending capture.
+    SymbolEntry {
+        id: SymbolId::HudSettingsGet,
+        name: "hud_settings_get",
+        rva: 0x0504_C1B0,
+        prologue_mask: &[PrologueByte::Wildcard; 4],
+        subsystem: Subsystem::Settings,
+    },
+    SymbolEntry {
+        id: SymbolId::HudRecreateUiCompare,
+        name: "hud_recreate_ui_compare",
+        rva: 0x0248_D829,
+        prologue_mask: exact_bytes![0x38, 0x05, 0xC5, 0x60, 0x4B, 0x08],
+        subsystem: Subsystem::Display,
+    },
+    // `.data` global byte flag read by `hud_recreate_ui_compare`.
+    SymbolEntry {
+        id: SymbolId::HudLegacyUiFlag,
+        name: "hud_legacy_ui_flag",
+        rva: 0x0A94_38F4,
+        prologue_mask: &[PrologueByte::Wildcard; 1],
+        subsystem: Subsystem::Display,
+    },
+    SymbolEntry {
+        id: SymbolId::RageDiv4FormatCheck,
+        name: "rage_div4_format_check",
+        rva: 0x04D9_F28E,
+        prologue_mask: exact_bytes![0xB1, 0x27],
+        subsystem: Subsystem::Graphics,
+    },
+    SymbolEntry {
+        id: SymbolId::RageDiv4PreWindow,
+        name: "rage_div4_pre_window",
+        rva: 0x04D9_F2DA,
+        prologue_mask: exact_bytes![
+            0x4C, 0x89, 0xF0, 0x31, 0xD2, 0xC1, 0xE9, 0x03,
+            0x4C, 0x89, 0x44, 0x24, 0x20,
+            0xC7, 0x44, 0x24, 0x28, 0x88, 0x16, 0x00, 0x00,
+            0x48, 0xC7, 0x44, 0x24, 0x30, 0x00, 0x00, 0x00, 0x00
+        ],
+        subsystem: Subsystem::Graphics,
+    },
+    SymbolEntry {
+        id: SymbolId::RageDiv4PostWindow,
+        name: "rage_div4_post_window",
+        rva: 0x04D9_F2FB,
+        prologue_mask: exact_bytes![
+            0x48, 0xB9, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
+            0x89, 0x44, 0x24, 0x38,
+            0x48, 0x8B, 0x05, 0xB0, 0xE7, 0x07, 0x05,
+            0x48, 0x89, 0x4C, 0x24, 0x3C
+        ],
+        subsystem: Subsystem::Graphics,
+    },
+    SymbolEntry {
+        id: SymbolId::RageDiv4Helper,
+        name: "rage_div4_helper",
+        rva: 0x04D9_F3C0,
+        prologue_mask: exact_bytes![
+            0x84, 0xC9, 0x7E, 0x10, 0xFE, 0xC9, 0x48, 0x8D, 0x15, 0xEB, 0xE1, 0x44, 0x01,
+            0x0F, 0xB6, 0xC1, 0x8B, 0x04, 0x82, 0xC3, 0x31, 0xC0, 0xC3
+        ],
+        subsystem: Subsystem::Graphics,
+    },
+    // `0x061E_D5B8 + 0x26 * 4` format-table stride entry (`32u32`).
+    SymbolEntry {
+        id: SymbolId::RageDiv4FmtStrideEntry,
+        name: "rage_div4_fmt_stride_entry",
+        rva: 0x061E_D650,
+        prologue_mask: exact_bytes![0x20, 0x00, 0x00, 0x00],
+        subsystem: Subsystem::Graphics,
+    },
+    SymbolEntry {
+        id: SymbolId::RageTanfThunk,
+        name: "rage_tanf_thunk",
+        rva: 0x05F4_0840,
+        prologue_mask: exact_bytes![0xFF, 0x25, 0xCA, 0x3E, 0x85, 0x00],
+        subsystem: Subsystem::Other,
+    },
+    // `zeroing.rs` scans the 128-byte body for `0F 01 FC` (`clzero`); prologue mask pending capture.
+    SymbolEntry {
+        id: SymbolId::ZeroCtxClzero,
+        name: "zero_ctx_clzero",
+        rva: 0x04E8_AA10,
+        prologue_mask: &[PrologueByte::Wildcard; 4],
+        subsystem: Subsystem::Graphics,
+    },
+    // `.data` BSS globals accessed by `p78_parallel.rs`.
+    SymbolEntry {
+        id: SymbolId::P78SwissCurIdx,
+        name: "p78_swiss_cur_idx",
+        rva: 0x0840_D8A8,
+        prologue_mask: &[PrologueByte::Wildcard; 4],
+        subsystem: Subsystem::RayTracing,
+    },
+    SymbolEntry {
+        id: SymbolId::P78Items634c,
+        name: "p78_items_634c",
+        rva: 0x0840_634C,
+        prologue_mask: &[PrologueByte::Wildcard; 4],
+        subsystem: Subsystem::RayTracing,
+    },
+    SymbolEntry {
+        id: SymbolId::P78Items635c,
+        name: "p78_items_635c",
+        rva: 0x0840_635C,
+        prologue_mask: &[PrologueByte::Wildcard; 4],
+        subsystem: Subsystem::RayTracing,
+    },
+    SymbolEntry {
+        id: SymbolId::P78ScratchExt17244,
+        name: "p78_scratch_ext_17244",
+        rva: 0x0841_7244,
+        prologue_mask: &[PrologueByte::Wildcard; 4],
+        subsystem: Subsystem::RayTracing,
+    },
+    // Retail `1.0.2.1` `recguard.rs` type-`0x1a` pusher, kill, and compact helpers.
+    SymbolEntry {
+        id: SymbolId::RecguardPusher,
+        name: "recguard_pusher",
+        rva: 0x04E4_E010,
+        prologue_mask: exact_bytes![
+            0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x28, 0x4D, 0x89, 0xCE, 0x4C, 0x89,
+            0xC3, 0x41, 0xB0, 0x1A, 0x41, 0xB1, 0x20, 0x48, 0x89, 0xCE, 0xE8, 0x63, 0x4D, 0xF5,
+            0xFF
+        ],
+        subsystem: Subsystem::Memory,
+    },
+    SymbolEntry {
+        id: SymbolId::RecguardKill,
+        name: "recguard_kill",
+        rva: 0x04E4_E790,
+        prologue_mask: exact_bytes![
+            0x56, 0x48, 0x83, 0xEC, 0x20, 0x0F, 0xB7, 0x41, 0x0C, 0xA9, 0x00, 0x10, 0x00, 0x00,
+            0x75, 0x1A, 0x25, 0xFF, 0xEF, 0x00, 0x00, 0xC7, 0x41, 0x08, 0x00, 0x00, 0x00, 0x00,
+            0xC6, 0x41, 0x0F, 0x00, 0x66, 0x89, 0x41, 0x0C
+        ],
+        subsystem: Subsystem::Memory,
+    },
+    SymbolEntry {
+        id: SymbolId::RecguardCompact,
+        name: "recguard_compact",
+        rva: 0x0529_6600,
+        prologue_mask: exact_bytes![
+            0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x53, 0x48, 0x83,
+            0xEC, 0x18
+        ],
+        subsystem: Subsystem::Memory,
+    },
 ];
+
+/// Callee RVA for `FN2-AUD.4` (`ReverbBlocksFree` `call rel32` target).
+pub mod fn2_aud4 {
+    pub const BLOCKS_CALLEE_RVA: usize = 0x0116_6050;
+}
 
 /// Verified retail `1.0.2.1` `.pdata` bounds and spin constants for `NS3-4.3`
 /// (`47-clancy 032c9cd1` queue-put `[rsi+14h]` + `68-hyperport` `+0x4b8a` spinlock).
@@ -938,6 +1111,22 @@ impl TitleDb {
     #[inline]
     pub fn get(&self, id: SymbolId) -> Option<&'static SymbolEntry> {
         self.entries.iter().find(|e| e.id == id)
+    }
+
+    /// Returns the registered RVA for `id`, or `None` if absent from this registry.
+    #[inline]
+    pub fn rva(&self, id: SymbolId) -> Option<u32> {
+        self.get(id).map(|e| e.rva)
+    }
+
+    /// Resolves `base + rva(id)` with checked arithmetic, returning `None` if
+    /// `base == 0`, `id` is absent, or the sum overflows `usize`.
+    #[inline]
+    pub fn resolve(&self, base: usize, id: SymbolId) -> Option<usize> {
+        if base == 0 {
+            return None;
+        }
+        base.checked_add(self.rva(id)? as usize)
     }
 
     /// Looks up a symbol entry by exact RVA.
@@ -1786,11 +1975,51 @@ mod tests {
     }
 
     #[test]
+    fn ns3_44_symbols_and_resolve_helpers_verified() {
+        let db = TitleDb::retail_1_0_2_1();
+        assert_eq!(db.resolve(0, SymbolId::P78CallSite), None);
+        assert_eq!(db.resolve(usize::MAX, SymbolId::P78CallSite), None);
+        assert_eq!(
+            db.resolve(0x1000_0000, SymbolId::P78CallSite),
+            Some(0x1000_0000 + 0x016E_FAB6)
+        );
+        assert_eq!(db.rva(SymbolId::ReverbBlocksFree), Some(0x0116_5F8F));
+        assert_eq!(fn2_aud4::BLOCKS_CALLEE_RVA, 0x0116_6050);
+
+        let expected: &[(SymbolId, u32)] = &[
+            (SymbolId::HudSettingsGet, 0x0504_C1B0),
+            (SymbolId::HudRecreateUiCompare, 0x0248_D829),
+            (SymbolId::HudLegacyUiFlag, 0x0A94_38F4),
+            (SymbolId::RageDiv4FormatCheck, 0x04D9_F28E),
+            (SymbolId::RageDiv4PreWindow, 0x04D9_F2DA),
+            (SymbolId::RageDiv4PostWindow, 0x04D9_F2FB),
+            (SymbolId::RageDiv4Helper, 0x04D9_F3C0),
+            (SymbolId::RageDiv4FmtStrideEntry, 0x061E_D650),
+            (SymbolId::RageTanfThunk, 0x05F4_0840),
+            (SymbolId::ZeroCtxClzero, 0x04E8_AA10),
+            (SymbolId::P78SwissCurIdx, 0x0840_D8A8),
+            (SymbolId::P78Items634c, 0x0840_634C),
+            (SymbolId::P78Items635c, 0x0840_635C),
+            (SymbolId::P78ScratchExt17244, 0x0841_7244),
+            (SymbolId::RecguardPusher, 0x04E4_E010),
+            (SymbolId::RecguardKill, 0x04E4_E790),
+            (SymbolId::RecguardCompact, 0x0529_6600),
+        ];
+        for &(id, rva) in expected {
+            let entry = db.get(id).expect("NS3-4.4 symbol registered");
+            assert_eq!(db.rva(id), Some(rva));
+            assert_eq!(db.resolve(0x2000_0000, id), Some(0x2000_0000 + rva as usize));
+            assert_eq!(db.find_by_rva(rva).unwrap().id, id);
+            assert!(entry.has_verified_prologue());
+        }
+    }
+
+    #[test]
     fn all_retail_1_0_2_1_symbols_have_non_empty_prologues() {
-        assert_eq!(RETAIL_1_0_2_1_SYMBOLS.len(), 63);
+        assert_eq!(RETAIL_1_0_2_1_SYMBOLS.len(), 80);
         assert!(
             RETAIL_1_0_2_1_SYMBOLS.iter().all(|s| !s.prologue_mask.is_empty()),
-            "all 63 retail 1.0.2.1 TitleDB entries must carry a non-empty prologue_mask"
+            "all 80 retail 1.0.2.1 TitleDB entries must carry a non-empty prologue_mask"
         );
 
         let db = TitleDb::retail_1_0_2_1();

@@ -56,7 +56,7 @@ pub(crate) mod beside;
 const MAX_TRACK_SLOTS: usize = 24;
 const EXTRA_TRACK_SLOTS: usize = MAX_TRACK_SLOTS - BUILT; // 19 slots (5..=23)
 
-/// 32-bit lock-free replacement for RAGE's 8-bit `context_slots` mask (`0x1475DDB7C`),
+/// 32-bit lock-free replacement for RAGE's 8-bit `context_slots` mask (`title+0x75DDB7C`),
 /// unlocking >8 recording threads and simultaneous Guest Async Compute (`LARP_GUEST_ASYNC_COMPUTE=1`).
 static CONTEXT_SLOT_MASK: AtomicU32 = AtomicU32::new(0x1F);
 
@@ -81,7 +81,7 @@ extern "system" fn alloc_context_slot() -> u32 {
     }
 }
 
-/// Returns a context slot index (`0..31`) back to `CONTEXT_SLOT_MASK` (replaces `0x142483AB0`).
+/// Returns a context slot index (`0..31`) back to `CONTEXT_SLOT_MASK` (replaces `title+0x2483AB0`).
 extern "system" fn free_context_slot(slot: i32) {
     if (0..32).contains(&slot) {
         CONTEXT_SLOT_MASK.fetch_or(1u32 << (slot as u32), Ordering::AcqRel);
@@ -1061,8 +1061,8 @@ fn asked(most: usize) -> Option<usize> {
 
 /// Default hard safety cap on recording workers (`GH #3` + `V5-D5`):
 /// retail `1.0.2.1` has an unpatched 16-bit context-slot mask at
-/// `0x1475E7EB8 = 0x0FFF` (`title+0x75E_7EB8`, 12 slots `0..=11`, referenced at
-/// `title+0x247116e` across 473 sites and backed by `0x14a943ac0`). Keeping
+/// `title+0x75E7EB8 = 0x0FFF` (`title+0x75E_7EB8`, 12 slots `0..=11`, referenced at
+/// `title+0x247116e` across 473 sites and backed by `title+0xa943ac0`). Keeping
 /// `<= 10` workers (`10 + 1 render = 11 <= 12`) leaves 1 spare slot and keeps
 /// 8C/16T hosts safe from oversubscription.
 const SAFE_MAX_RECORDING_WORKERS: usize = 10;
@@ -1072,7 +1072,7 @@ const STOCK_CTX_MASK16: u16 = 0x0FFF;
 
 /// Opt-in flag (`LARP_SUBRENDER_WIDE_SLOTS=1`, default OFF) permitting `> 10`
 /// recording workers ONLY on `>= 24` fast-logical-thread CPUs (12C/24T / 16C/32T)
-/// AND only after live byte verification confirms `0x1475E7EB8` has been widened
+/// AND only after live byte verification confirms `title+0x75E7EB8` has been widened
 /// beyond stock `0x0FFF` (strictly fail-closed to `10` on stock retail `1.0.2.1`).
 fn parse_wide_slots_opt_in(raw: Option<&str>) -> bool {
     raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
@@ -1083,7 +1083,7 @@ fn wide_slots_opt_in() -> bool {
     *ON.get_or_init(|| parse_wide_slots_opt_in(std::env::var("LARP_SUBRENDER_WIDE_SLOTS").ok().as_deref()))
 }
 
-/// Probes retail `1.0.2.1`'s secondary 16-bit context-slot mask (`0x1475E7EB8`)
+/// Probes retail `1.0.2.1`'s secondary 16-bit context-slot mask (`title+0x75E7EB8`)
 /// and reference site (`title+0x247116e`) in the mapped image at `base`.
 /// Returns `Some(mask16)` if both addresses are readable committed image memory.
 fn probe_secondary_context_mask(base: usize, run_phases_rva: usize) -> Option<u16> {
@@ -1119,8 +1119,8 @@ fn probe_secondary_context_mask(base: usize, run_phases_rva: usize) -> Option<u1
 /// Computes the fail-closed recording worker upper bound:
 /// - Always `<= SAFE_MAX_RECORDING_WORKERS` (`10`) by default or on `< 24` P-core threads (including 8C/16T).
 /// - Even with `LARP_SUBRENDER_WIDE_SLOTS=1` on 12C/24T or 16C/32T (`fast_logical >= 24`),
-///   stays fail-closed at `10` whenever `0x1475E7EB8` holds stock `0x0FFF` (12 slots) or is unverified,
-///   because `0x14a943ac0` backing capacity and its 473 references only hold 12 slots on stock retail `1.0.2.1`.
+///   stays fail-closed at `10` whenever `title+0x75E7EB8` holds stock `0x0FFF` (12 slots) or is unverified,
+///   because `title+0xa943ac0` backing capacity and its 473 references only hold 12 slots on stock retail `1.0.2.1`.
 fn effective_recording_worker_cap(
     table_cap: usize,
     fast_logical: usize,
@@ -1171,7 +1171,7 @@ pub fn recording_threads(blake3_hex: &str, base: usize) -> Result<usize, String>
             fast_logical,
             mask16 = probed_mask16.map(|m| format!("{m:#06x}")),
             "recording threads: LARP_SUBRENDER_WIDE_SLOTS=1 kept fail-closed at {SAFE_MAX_RECORDING_WORKERS} \
-             (requires >=24 fast logical CPUs and 0x1475E7EB8/0x14a943ac0 widened beyond stock 0x0FFF)"
+             (requires >=24 fast logical CPUs and title+0x75E7EB8/title+0xa943ac0 widened beyond stock 0x0FFF)"
         );
     }
     let Some(threads) = asked(max_workers) else {
@@ -1376,7 +1376,7 @@ fn place(live: &Live, tls: u32) -> Result<(), String> {
         unsafe { larp_loader::call_after(base + s.track_made.rva, &s.track_made.bytes, track_made, 0) }
             .map_err(|e| format!("the state record's clearing at title+{:#x} not replaced: {e}", s.track_made.rva))?;
     }
-    // Wave C.2 (Wall V2-2): Replace the 8-bit `context_slots` mask (`0x1475DDB7C`)
+    // Wave C.2 (Wall V2-2): Replace the 8-bit `context_slots` mask (`title+0x75DDB7C`)
     // alloc (`0x583_645C..0x583_648D`) & free (`0x248_3AB0..0x248_3AC7`) with our
     // 32-bit `CONTEXT_SLOT_MASK` so >8 workers & Guest Async Compute never run out of slots.
     const CTX_ALLOC_RVA: usize = 0x583_645C;

@@ -154,7 +154,7 @@ fn buffer_of(resource: usize, case: Case) -> u64 {
     }
 }
 
-/// In place of `tex_rtgt_cpu_view_init_q(view, rtgt, _)` 0x141FE2E30: the
+/// In place of `tex_rtgt_cpu_view_init_q(view, rtgt, _)` title+0x1FE2E30: the
 /// view of an ocean region map (rtgt +8 the texture, +0x12 its level << 1)
 /// is +0 the rtgt, +8 the texture's readback buffer, +0x10 bytes per texel,
 /// +0x14 and +0x18 the level's width and height. Only caller
@@ -181,7 +181,7 @@ extern "system" fn view_init(view: u64, rtgt: u64, _c: u64) -> u64 {
 }
 
 /// In place of `tex_water_query_cpu_views_setup_q(query, slots, a, b, c)`
-/// 0x144F41850: the three sampler views filled, then for each of the
+/// title+0x4F41850: the three sampler views filled, then for each of the
 /// query's three views the current (slots +0x50) and previous (+0x68)
 /// region map views' addresses, sizes and layout, while every view has an
 /// address. A view with no address takes its texture's readback buffer,
@@ -253,7 +253,7 @@ extern "system" fn views_setup(query: u64, slots: u64, a: f32, b: f32, c: f32) -
 }
 
 /// In place of `tex_water_uav_target_create_cpu_view_q(object, format,
-/// width, height, cpu)` 0x142913410: the target made
+/// width, height, cpu)` title+0x2913410: the target made
 /// (`tex_water_uav_target_create_q(object, format, width, height, 0, cpu,
 /// 0)`), then, unless it has one, its CPU pointer (+0x10) is the texture's
 /// readback buffer. Callers `tex_water_targets_a_create_q` (set A) and
@@ -301,7 +301,7 @@ static MADE_TARGETS: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::n
 
 // Set A clear after larp-dan via DelusionFix@1aa6a9f8e65bcebf7a19d6f239d749af8185c49a and
 // RicerBoy/DropItLikeItsHot@3cce94856fcf598fb5650cbaab9a08458ea77ba6 (`37-legend f097f56`, GPL-3.0-or-later).
-/// In place of `tex_water_targets_a_clear_cpu_q()` 0x145EBEA10.
+/// In place of `tex_water_targets_a_clear_cpu_q()` title+0x5EBEA10.
 /// On retail 1.0.2.1 reads the exact ten stock water target CPU pointers from the two
 /// alternating banks and queues one shared GPU zero-upload via `buffers::clear_water_set`
 /// (`texevents::zero_water_set`). Falls back to clearing the last ten `MADE_TARGETS` on
@@ -349,7 +349,7 @@ extern "system" fn targets_a_clear() -> u64 {
     0
 }
 
-/// In place of `tex_water_query_item_create(item, layout)` 0x1429260E0:
+/// In place of `tex_water_query_item_create(item, layout)` title+0x29260E0:
 /// the item's two fields and two plain buffers (+0, +0x18), its target
 /// (`tex_water_uav_target_create_square_q(item + 0x278, 0x32, 64, 0, 0)`)
 /// and the target's texture at +0x288, as the title makes them; and the
@@ -379,7 +379,7 @@ extern "system" fn query_item_create(item: u64, layout: u64) -> u64 {
 }
 
 /// In place of the call of `tex_cpu_address_of_q(memory, resource)` at
-/// 0x141491356 in `tex_water_query_readback_step_q` (state 3): the query
+/// title+0x1491356 in `tex_water_query_readback_step_q` (state 3): the query
 /// target's readback buffer, which the step reads right after.
 extern "system" fn query_target(_memory: u64, resource: u64) -> u64 {
     let address = buffer_of(resource as usize, Case::QueryTarget);
@@ -388,7 +388,7 @@ extern "system" fn query_target(_memory: u64, resource: u64) -> u64 {
     address
 }
 
-/// In place of `gctx_copy_from_texture_memory_q(context, item)` 0x140979650:
+/// In place of `gctx_copy_from_texture_memory_q(context, item)` title+0x0979650:
 /// nothing when the item has no copy destination (+0x50); else the
 /// context's list (begun if it has none), and in it the copy into the
 /// destination. A block of the layer's (an item over a texture the card
@@ -425,7 +425,7 @@ extern "system" fn copy_from_texture(context: u64, item: u64) -> u64 {
     0
 }
 
-/// In place of `tex_readback_item_free_copy_dest_q(item)` 0x141F79130: the
+/// In place of `tex_readback_item_free_copy_dest_q(item)` title+0x1F79130: the
 /// item's copy destination (+0x50), if any, freed and cleared; a block of
 /// the layer's goes back to it (`buffers::item_free`), any other to the
 /// title's allocator (`j_j_xmem_free_any_allocator_0`).
