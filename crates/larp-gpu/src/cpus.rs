@@ -11,13 +11,13 @@
 use std::sync::OnceLock;
 
 /// Maximum `Pool::Recording` worker count (`GH #3`): retail `1.0.2.1` has a
-/// 12-bit context-slot mask `0x1475E7EB8 = 0x0FFF` (`0..=11`, `title+0x247116e`),
+/// 12-bit context-slot mask (`rvadb::gpu::SUBRENDER_CTX_SLOT_MASK_RVA`, RVA `0x075E_7EB8 = 0x0FFF`, `0..=11`, `title+0x247116e`),
 /// so `10` recording workers + `1` render thread = `11 <= 12` (1 spare slot).
 pub const MAX_RECORDING_THREADS: usize = 10;
 static LIFTED_MAX_RECORDING_THREADS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// Raises the effective `Pool::Recording` ceiling after `poolfix::pre_subrender_recorder_lift`
-/// has relocated the 8 static 12-slot BSS arrays and patched `0x14247116E` (`V7-E6b`).
+/// has relocated the 8 static 12-slot BSS arrays and patched `rvadb::gpu::SUBRENDER_CTX_SLOT_INIT_RVA` (RVA `0x0247_116E`, `V7-E6b`).
 pub fn set_max_recording_threads(cap: usize) {
     let clamped = cap.clamp(MAX_RECORDING_THREADS, 15);
     LIFTED_MAX_RECORDING_THREADS.store(clamped, std::sync::atomic::Ordering::Release);
@@ -512,7 +512,7 @@ fn recording_threads_for(fast_logical: usize) -> usize {
     // P-core-bound recording threads, while 8C/16T keeps 8 and dual-CCD
     // 12C/24T / 16C/32T keep 10. Cap strictly at `MAX_RECORDING_THREADS = 10`:
     // retail `1.0.2.1` initializes a second 16-bit context-slot mask
-    // `0x1475E7EB8 = 0x0FFF` (12 slots `0..=11`, `title+0x247116e`), so
+    // `rvadb::gpu::SUBRENDER_CTX_SLOT_MASK_RVA` (RVA `0x075E_7EB8 = 0x0FFF`, 12 slots `0..=11`, `title+0x247116e`), so
     // `10` workers + `1` render thread = `11 <= 12` (1 spare slot).
     let max_rec = max_recording_threads();
     match fast_logical {

@@ -18,8 +18,8 @@
 //! is all the sampler accepts: format 0x1C, 2D, one slice, one sample. It is
 //! bounded by [`ONE`] a texture and [`MOST`] in all; one over a bound is
 //! counted and read back as today. A texture of another format is refused by
-//! the sampler after it has its address (0x14077A770, to the same place as an
-//! address of 0, 0x14077A76A): `first` answers 0 with no read.
+//! the sampler after it has its address (RVA 0x0077_A770 / `rvadb::gpu::TEX_COLOUR_RAMP_FORMAT_CHECK_RVA`, to the same place as an
+//! address of 0, RVA 0x0077_A76A / `rvadb::gpu::TEX_COLOUR_RAMP_NULL_CHECK_RVA`): `first` answers 0 with no read.
 //!
 //! Validity: the host texture was filled from this very placement and only a
 //! list that names a resource object can write it, so the image is dropped for
@@ -33,7 +33,7 @@ pub const OFF: u8 = 0;
 pub const FIRST: u8 = 1;
 pub const VERIFY: u8 = 2;
 
-/// The format byte the sampler reads (0x14077A770).
+/// The format byte the sampler reads (RVA 0x0077_A770 / `rvadb::gpu::TEX_COLOUR_RAMP_FORMAT_CHECK_RVA`).
 pub const FORMAT: u8 = 0x1C;
 /// Bytes of one texture's level 0 (512 x 512 texels), and of all kept at one
 /// time.

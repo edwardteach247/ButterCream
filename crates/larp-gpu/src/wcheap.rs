@@ -5,15 +5,15 @@
 //!
 //! **What the title says.** A buffer
 //! lies in the heap when its creator's cpu_kind (mem_flags & 3) is 0 or 1
-//! and `gbuf_create_resource` (0x14006DC20) allocated its memory
-//! (`xmem_alloc_gpu_memory` 0x142474690 -> `xmem_alloc_from_wc_heap`;
+//! and `gbuf_create_resource` (RVA 0x0006_DC20 / `rvadb::gpu::GBUF_CREATE_RESOURCE_RVA`) allocated its memory
+//! (`xmem_alloc_gpu_memory` RVA 0x0247_4690 / `rvadb::gpu::XMEM_ALLOC_GPU_MEMORY_RVA` -> `xmem_alloc_from_wc_heap`;
 //! mem_flags bit 2 says so). Every CPU write to such a buffer the analysis
-//! found is inside a window that ends at `tex_unlock` (0x144E8ABE0): a
-//! `gbuf_ring_lock_write` (0x145121550) or a `tex_lock` (0x145121690)
+//! found is inside a window that ends at `tex_unlock` (RVA 0x04E8_ABE0 / `rvadb::gpu::TEX_UNLOCK_RVA`): a
+//! `gbuf_ring_lock_write` (RVA 0x0512_1550 / `rvadb::gpu::GBUF_RING_LOCK_WRITE_RVA`) or a `tex_lock` (RVA 0x0512_1690 / `rvadb::gpu::TEX_LOCK_RVA`)
 //! window, or the initial-data copy inside `gbuf_create_resource`. The
 //! unlock carries the whole locked range (the lock's pointer and size, the
 //! whole buffer); its written range is never set. A buffer's memory goes
-//! back to the heap through `gbuf_release_parts` (0x144FAFE10), which names
+//! back to the heap through `gbuf_release_parts` (RVA 0x04FA_FE10 / `rvadb::gpu::GBUF_RELEASE_PARTS_RVA`), which names
 //! it.
 //!
 //! **What is done with it.** The front end detours those functions
@@ -35,7 +35,7 @@
 //! `gbuf_create_resource` allocates in the heap with the unordered-access
 //! bind (0x80) or a copy-destination bind (0x104, 0x108), that is not a
 //! readback ring (bit 2 of the GPU's kind, `(mem_flags >> 3) & 2`) and not
-//! a ring member (made inside `gbuf_ring_fill` 0x1424959D0, through which
+//! a ring member (made inside `gbuf_ring_fill` RVA 0x0249_59D0 / `rvadb::gpu::GBUF_RING_FILL_RVA`, through which
 //! every buffer ring makes its members, whatever their bind), is the GPU's
 //! from its creation to its release, as the alias pool is
 //! (`crate::regions::take`): its host copy is a buffer in the card's memory

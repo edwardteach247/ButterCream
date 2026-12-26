@@ -7320,8 +7320,8 @@ mod tests {
         assert_ne!(std::ptr::addr_of!(L0_META) as usize >> 6, std::ptr::addr_of!(META) as usize >> 6);
 
         let src = vec![0xABu8; 0x3_0000];
-        let base = src.as_ptr() as usize;
-        let l0_start = (base + 0x1_0000) & !0xFFFF;
+        let src_addr = src.as_ptr() as usize;
+        let l0_start = (src_addr + 0x1_0000) & !0xFFFF;
         let l0_end = l0_start + 0x1_0000;
         let mut direct = vec![0x55u8; 0x3_0000];
         let direct_ptr = direct.as_mut_ptr() as usize;
@@ -7358,12 +7358,12 @@ mod tests {
 
         // Partial overlap copies ONLY bytes outside `[l0_start, l0_end)` and leaves L0 bytes untouched.
         let before_zc = LOCAL_L0_ZERO_COPY_BYTES.with(|c| c.get());
-        dispatch_direct_write_with_l0(base, direct_ptr, base, base + src.len(), Event::WriteBack, false);
+        dispatch_direct_write_with_l0(src_addr, direct_ptr, src_addr, src_addr + src.len(), Event::WriteBack, false);
         let after_zc = LOCAL_L0_ZERO_COPY_BYTES.with(|c| c.get());
         assert_eq!(after_zc - before_zc, (l0_end - l0_start) as u64);
-        assert!(direct[..(l0_start - base)].iter().all(|&b| b == 0xAB));
-        assert!(direct[(l0_start - base)..(l0_end - base)].iter().all(|&b| b == 0x55));
-        assert!(direct[(l0_end - base)..].iter().all(|&b| b == 0xAB));
+        assert!(direct[..(l0_start - src_addr)].iter().all(|&b| b == 0xAB));
+        assert!(direct[(l0_start - src_addr)..(l0_end - src_addr)].iter().all(|&b| b == 0x55));
+        assert!(direct[(l0_end - src_addr)..].iter().all(|&b| b == 0xAB));
 
         // Clean up global test state.
         set_draw_l0_routed(false);

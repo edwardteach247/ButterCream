@@ -318,7 +318,7 @@ pub struct Range {
     /// to start at `first` (width and height halved `first` times, `first`
     /// levels fewer), not a prefix of the full description's image: the
     /// title's cube view of a whole range (`desc_rewrite_texture_srv_mip_range`
-    /// 0x144ECC6C6), whose faces lie one such image apart.
+    /// RVA 0x04EC_C6C6 / `rvadb::gpu::DESC_REWRITE_TEXTURE_SRV_MIP_SHIFT_RVA`), whose faces lie one such image apart.
     pub shifted: bool,
     /// What names its content but the first level ([`Name`]); none where
     /// the front end found no file record for the texinfo.
@@ -2973,7 +2973,7 @@ unsafe fn piece_hash(data: *const u8, f: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT, ro
 
 /// The console layout of the description `key` shifted to start at level
 /// `first`, as the title shifts it (`desc_rewrite_texture_srv_mip_range`
-/// 0x144ECC6C6: the width and the height shifted right by `first`, `first`
+/// RVA 0x04EC_C6C6 / `rvadb::gpu::DESC_REWRITE_TEXTURE_SRV_MIP_SHIFT_RVA`: the width and the height shifted right by `first`, `first`
 /// levels fewer).
 fn shifted_layout(key: &[u32; 14], first: u32) -> Option<larp_formats::texture::Layout> {
     let mut k = *key;
@@ -7570,9 +7570,9 @@ pub(crate) fn object_asked(handle: u64, words: &[u32; 14], layout: u32) -> AtHan
         // The description's layout word (11) names how the memory at the
         // address is tiled. The title leaves it 0 where the place named
         // one, in the place's own tracked path (`tex_create_d3d_resource`,
-        // its description made with no swizzle allowed, 0x14193E066) and in
+        // its description made with no swizzle allowed, RVA 0x0193_E066 / `rvadb::gpu::TEX_CREATE_D3D_RESOURCE_NOSWIZZLE_RVA`) and in
         // the promotion of a placed texture
-        // (`tex_ensure_d3d_resource_at_address` 0x1456F7FC0): the object is
+        // (`tex_ensure_d3d_resource_at_address` RVA 0x056F_7FC0 / `rvadb::gpu::TEX_ENSURE_D3D_RESOURCE_AT_ADDRESS_RVA`): the object is
         // of the same texels, which the handle's texture holds detiled, so
         // a 0 there is the handle's own.
         let mut asked = crate::resource::placed_desc_key(words);

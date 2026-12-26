@@ -4833,20 +4833,20 @@ mod tests {
     #[test]
     fn interval_dedup_exact_subrange_multiple_views_and_epoch_invalidation() {
         let mut s = State::default();
-        let base = 0x10_0000usize;
-        insert_placed_master(&mut s, 0x1000, 1, 0xA001, base, 0x4000, 0x1 | 0x8, Kind::Placed, 7);
+        let origin = 0x10_0000usize;
+        insert_placed_master(&mut s, 0x1000, 1, 0xA001, origin, 0x4000, 0x1 | 0x8, Kind::Placed, 7);
 
         // Exact match aliases directly with 0 offset.
-        assert_eq!(s.try_alias_from_master(0xA002, 0x1 | 0x8, 7, base, 0x4000), Some(0x1000));
+        assert_eq!(s.try_alias_from_master(0xA002, 0x1 | 0x8, 7, origin, 0x4000), Some(0x1000));
         // Strict sub-range aliases with exact relative offset.
-        assert_eq!(s.try_alias_from_master(0xA003, 0x1 | 0x8, 7, base + 0x500, 0x1000), Some(0x1500));
+        assert_eq!(s.try_alias_from_master(0xA003, 0x1 | 0x8, 7, origin + 0x500, 0x1000), Some(0x1500));
         // Multiple overlapping views share the same master piece.
-        assert_eq!(s.try_alias_from_master(0xA004, 0x1 | 0x8, 7, base + 0x1000, 0x2000), Some(0x2000));
+        assert_eq!(s.try_alias_from_master(0xA004, 0x1 | 0x8, 7, origin + 0x1000, 0x2000), Some(0x2000));
         assert_eq!(s.pieces.get(&0x1000).unwrap().alias_refs, 3);
         // Range extending past master does not alias.
-        assert_eq!(s.try_alias_from_master(0xA005, 0x1 | 0x8, 7, base + 0x3000, 0x2000), None);
+        assert_eq!(s.try_alias_from_master(0xA005, 0x1 | 0x8, 7, origin + 0x3000, 0x2000), None);
         // Epoch bump invalidates stale spans cleanly.
-        assert_eq!(s.try_alias_from_master(0xA006, 0x1 | 0x8, 8, base, 0x1000), None);
+        assert_eq!(s.try_alias_from_master(0xA006, 0x1 | 0x8, 8, origin, 0x1000), None);
         assert_eq!(s.pieces.get(&0x1000).unwrap().alias_refs, 3);
     }
 
@@ -4917,18 +4917,18 @@ mod tests {
     #[test]
     fn interval_dedup_other_subrange_pending_master_and_miss_classification() {
         let mut s = State::default();
-        let base = 0x40_0000usize;
-        insert_placed_master(&mut s, 0x4000, 30, 0xD001, base, 0x4000, 0x1 | 0x8, Kind::Other, 12);
+        let origin = 0x40_0000usize;
+        insert_placed_master(&mut s, 0x4000, 30, 0xD001, origin, 0x4000, 0x1 | 0x8, Kind::Other, 12);
         // Subrange match against immutable `Kind::Other` master succeeds.
-        assert_eq!(s.try_alias_attempt(0xD002, 0x1 | 0x8, 12, base + 0x200, 0x1000), AliasAttempt::Hit(0x4200));
+        assert_eq!(s.try_alias_attempt(0xD002, 0x1 | 0x8, 12, origin + 0x200, 0x1000), AliasAttempt::Hit(0x4200));
         // Reverse-order superrange (new buffer contains master) classifies as `Reverse`.
         assert_eq!(
-            s.try_alias_attempt(0xD003, 0x1 | 0x8, 12, base - 0x200, 0x5000),
+            s.try_alias_attempt(0xD003, 0x1 | 0x8, 12, origin - 0x200, 0x5000),
             AliasAttempt::Miss(Some(DedupMiss::Reverse))
         );
         // Partial overlap classifies as `Partial`.
         assert_eq!(
-            s.try_alias_attempt(0xD004, 0x1 | 0x8, 12, base + 0x3000, 0x2000),
+            s.try_alias_attempt(0xD004, 0x1 | 0x8, 12, origin + 0x3000, 0x2000),
             AliasAttempt::Miss(Some(DedupMiss::Partial))
         );
         // Pre-registered pending-upload master (`ready == false`) matches as `Pending`

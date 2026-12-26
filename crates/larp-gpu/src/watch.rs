@@ -5616,10 +5616,10 @@ mod watch_tests {
 
     #[test]
     fn lockfree_read_slots_block_overlapping_remap_and_allow_disjoint() {
-        let base = 0x5000_0000usize;
-        let r = title_memory_reading(base, 0x1000);
+        let region_start = 0x5000_0000usize;
+        let r = title_memory_reading(region_start, 0x1000);
         assert!(matches!(r.0, ReadingInner::Slot(_)), "expected lock-free slot fast path");
-        assert!(title_memory_reading_now(base + 0x2000, 0x1000).is_some());
+        assert!(title_memory_reading_now(region_start + 0x2000, 0x1000).is_some());
 
         // Spawn a writer remapping an overlapping range: it must block until `r` drops.
         let entered = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -5627,7 +5627,7 @@ mod watch_tests {
         let (entered_w, done_w) = (entered.clone(), done.clone());
         let h = std::thread::spawn(move || {
             entered_w.store(true, std::sync::atomic::Ordering::Release);
-            let _remap = title_memory_remapping(base + 0x800, 0x1000);
+            let _remap = title_memory_remapping(region_start + 0x800, 0x1000);
             done_w.store(true, std::sync::atomic::Ordering::Release);
         });
         while !entered.load(std::sync::atomic::Ordering::Acquire) {

@@ -6,15 +6,15 @@
 //! **What the title says.** Every streamed resource is placed by its
 //! store's place function on the streaming thread, and every place
 //! function ends with `xmem_pager_writeback_ranges_if_unaliased_q(map)`
-//! (0x1450F75C0, its 31 callers): the walk of the map's physical chunks
+//! (RVA 0x050F_75C0 / `rvadb::gpu::XMEM_PAGER_WRITEBACK_RANGES_RVA`, its 31 callers): the walk of the map's physical chunks
 //! that writes their cache lines back on the console when the pager's two
 //! windows are one. No place function writes a physical chunk, and no code
 //! of the title's was found that writes one afterwards. A chunk goes back
 //! to the pager through `xmem_stream_free_single_chunk_q(address, size,
-//! is_physical)` (0x144F8EB60), or, below 0x801 bytes (a chunk of the tiny
+//! is_physical)` (RVA 0x04F8_EB60 / `rvadb::gpu::XMEM_STREAM_FREE_SINGLE_CHUNK_RVA`), or, below 0x801 bytes (a chunk of the tiny
 //! slab, whose 4 KiB block goes back through that function only when it
 //! empties) and for a map with a page count, through
-//! `xmem_resource_map_release_q` (0x144F8EA40), which walks the map's
+//! `xmem_resource_map_release_q` (RVA 0x04F8_EA40 / `rvadb::gpu::XMEM_RESOURCE_MAP_RELEASE_RVA`), which walks the map's
 //! chunks. A freed range can be handed out again at once, also to owners
 //! that write it and are never placed (external allocations of the request
 //! pool, whose tiny chunks come from the same slab).
@@ -37,8 +37,8 @@
 //! chunk by its address in the pager's CPU window (window A); the title's
 //! remaining conversions move an address `x` with `A <= x < A + size` to
 //! `x - A + B` in the GPU window (window B), reading
-//! `xmem_pager_cpu_window_A` (0x149E1DAC0), `xmem_pager_window_size`
-//! (0x149E1DAC8) and `xmem_pager_gpu_window_B` (0x149E1DAD0); the arena is
+//! `xmem_pager_cpu_window_A` (RVA 0x09E1_DAC0 / `rvadb::gpu::XMEM_PAGER_CPU_WINDOW_A_RVA`), `xmem_pager_window_size`
+//! (RVA 0x09E1_DAC8 / `rvadb::gpu::XMEM_PAGER_WINDOW_SIZE_RVA`) and `xmem_pager_gpu_window_B` (RVA 0x09E1_DAD0 / `rvadb::gpu::XMEM_PAGER_GPU_WINDOW_B_RVA`); the arena is
 //! published as both windows (`crate::pager`). The registry holds ranges at
 //! the addresses the GPU is given ([`Windows::bound`]), for an arena
 //! address that reaches the card with no piece; host copies are keyed by

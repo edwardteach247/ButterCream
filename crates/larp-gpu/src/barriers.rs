@@ -1796,12 +1796,12 @@ const _: () = {
 };
 
 /// The sync bits the title's sync mapping gives (`gctx_state_code_to_barrier_sync`
-/// 0x144E3A780; the title's global barrier ORs pending ones): ALL,
+/// RVA 0x04E3_A780 / `rvadb::gpu::GCTX_STATE_CODE_TO_BARRIER_SYNC_RVA`; the title's global barrier ORs pending ones): ALL,
 /// INDEX_INPUT, VERTEX_SHADING, PIXEL_SHADING, DEPTH_STENCIL, RENDER_TARGET,
 /// COMPUTE_SHADING, COPY, RESOLVE, EXECUTE_INDIRECT, ALL_SHADING.
 const SYNC_IMAGE: u32 = 0x1 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x80 | 0x200 | 0x400 | 0x800 | 0x1000;
 /// The access bits its access mapping gives (`gctx_state_code_to_barrier_access`
-/// 0x144E3A820); NO_ACCESS only alone.
+/// RVA 0x04E3_A820 / `rvadb::gpu::GCTX_STATE_CODE_TO_BARRIER_ACCESS_RVA`); NO_ACCESS only alone.
 const ACCESS_IMAGE: u32 =
     0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x80 | 0x200 | 0x400 | 0x800 | 0x1000 | 0x2000 | 0x10000;
 
