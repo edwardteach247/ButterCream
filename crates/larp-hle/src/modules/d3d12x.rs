@@ -120,6 +120,7 @@ pub fn set_dred_mark_folder(dir: std::path::PathBuf) {
     larp_gpu::dred_mark_folder(dir);
 }
 
+pub use larp_gpu::grc_flush;
 pub use larp_gpu::notices_from;
 pub use larp_gpu::pipeline::{
     on_preload_exit, precompile, preload_done, render_phases_hooked, save_pipeline_cache,

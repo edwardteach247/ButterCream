@@ -2863,8 +2863,8 @@ extern "system" fn native_draw_bindings_thunk(ctx: u64, dirty: u64) -> u64 {
         let f: extern "system" fn(u64, u64) -> u64 = unsafe { std::mem::transmute(sink) };
         return f(ctx, dirty);
     }
-    if larp_gpu::grc_flush::direct_sm66_native_enabled()
-        && larp_gpu::grc_flush::try_native_draw_bindings(ctx, dirty)
+    if larp_hle::modules::d3d12x::grc_flush::direct_sm66_native_enabled()
+        && larp_hle::modules::d3d12x::grc_flush::try_native_draw_bindings(ctx, dirty)
     {
         return 0;
     }
