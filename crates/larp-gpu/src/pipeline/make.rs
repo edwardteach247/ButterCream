@@ -1785,6 +1785,234 @@ const MAX_STREAM_PREWARM_PER_CALL: usize = 64;
 static STREAM_PREWARM_CHUNKS: AtomicU64 = AtomicU64::new(0);
 static STREAM_PREWARM_HASHES: AtomicU64 = AtomicU64::new(0);
 static STREAM_PREWARM_QUEUED: AtomicU64 = AtomicU64::new(0);
+static STREAM_PREWARM_MATERIALIZED: AtomicU64 = AtomicU64::new(0);
+static STREAM_PREWARM_LAST_LOG: AtomicU64 = AtomicU64::new(0);
+
+/// Lightweight byte-offset catalog installed once during `listed()` so predictive
+/// stream-prewarm can materialize un-warmed PSOs missing from `SHARED` (especially
+/// under `LARP_WARM=used_only`) via bounded `seek_read` without keeping any Windows
+/// file mapping open across `created::save()`.
+struct StreamPrewarmCatalog {
+    pipes_path: Arc<std::path::Path>,
+    shaders_path: Arc<std::path::Path>,
+    pipe_offsets: crate::host::FastMap<[u8; 16], (u64, u32)>,
+    shader_offsets: crate::host::FastMap<u64, ([u8; 32], u64, u32, bool)>,
+}
+
+static STREAM_PREWARM_CATALOG: OnceLock<StreamPrewarmCatalog> = OnceLock::new();
+
+fn install_stream_prewarm_catalog(
+    pipes_path: Option<Arc<std::path::Path>>,
+    shaders_path: Option<Arc<std::path::Path>>,
+    pipe_idx: &super::created::PipelineIndex,
+    shd_idx: &super::created::ShaderIndex,
+) {
+    let (Some(pipes_path), Some(shaders_path)) = (pipes_path, shaders_path) else {
+        return;
+    };
+    if pipe_idx.entries.is_empty() || shd_idx.entries.is_empty() {
+        return;
+    }
+    let mut pipe_offsets =
+        crate::host::FastMap::with_capacity_and_hasher(pipe_idx.entries.len(), Default::default());
+    for e in &pipe_idx.entries {
+        pipe_offsets.entry(e.pipeline_key).or_insert((e.offset, e.len));
+    }
+    let mut shader_offsets =
+        crate::host::FastMap::with_capacity_and_hasher(shd_idx.entries.len(), Default::default());
+    for e in &shd_idx.entries {
+        shader_offsets
+            .entry(e.short_hash)
+            .or_insert((e.full_blake3, e.offset, e.len, e.is_cull_pixel()));
+    }
+    let pipes_n = pipe_offsets.len();
+    let shaders_n = shader_offsets.len();
+    if STREAM_PREWARM_CATALOG
+        .set(StreamPrewarmCatalog { pipes_path, shaders_path, pipe_offsets, shader_offsets })
+        .is_ok()
+    {
+        tracing::debug!(
+            pipes = pipes_n,
+            shaders = shaders_n,
+            "pipelines: stream_prewarm byte-offset catalog installed (zero open mappings)"
+        );
+    }
+}
+
+fn seek_read_exact(file: &std::fs::File, offset: u64, buf: &mut [u8]) -> bool {
+    use std::os::windows::fs::FileExt;
+    let mut done = 0usize;
+    while done < buf.len() {
+        match file.seek_read(&mut buf[done..], offset + done as u64) {
+            Ok(0) | Err(_) => return false,
+            Ok(n) => done += n,
+        }
+    }
+    true
+}
+
+/// Materializes un-warmed catalog PSOs for `keys` via targeted `seek_read`s against
+/// `created-pipelines.bin` + `created-shaders.bin` (never holds open file mappings).
+fn materialize_catalog_keys(catalog: &StreamPrewarmCatalog, keys: &[[u8; 16]]) -> Vec<Pending> {
+    if keys.is_empty() {
+        return Vec::new();
+    }
+    let Ok(pipe_file) = std::fs::File::open(&catalog.pipes_path) else {
+        return Vec::new();
+    };
+    let Ok(shd_file) = std::fs::File::open(&catalog.shaders_path) else {
+        return Vec::new();
+    };
+    let mut pipe_buf = Vec::new();
+    let mut shd_buf = Vec::new();
+    let mut shader_cache: crate::host::FastMap<(&'static str, u64), Arc<Shader>> =
+        crate::host::FastMap::default();
+    let mut out = Vec::with_capacity(keys.len());
+    for &key in keys {
+        let Some(&(offset, len)) = catalog.pipe_offsets.get(&key) else {
+            continue;
+        };
+        let len = len as usize;
+        if len == 0 || len > 16 << 20 {
+            continue;
+        }
+        pipe_buf.resize(len, 0);
+        if !seek_read_exact(&pipe_file, offset, &mut pipe_buf) {
+            continue;
+        }
+        let Some(listed) = super::created::prepare_listed_body(&pipe_buf) else {
+            continue;
+        };
+        let mut shaders = Vec::with_capacity(listed.shaders_slice().len());
+        let mut ok = true;
+        for &(stage, short_hash) in listed.shaders_slice() {
+            if let Some(cached) = shader_cache.get(&(stage, short_hash)) {
+                shaders.push(Arc::clone(cached));
+                continue;
+            }
+            let Some(&(full_blake3, s_off, s_len, is_cull)) = catalog.shader_offsets.get(&short_hash)
+            else {
+                ok = false;
+                break;
+            };
+            let s_len = s_len as usize;
+            if s_len == 0 || s_len > 32 << 20 {
+                ok = false;
+                break;
+            }
+            shd_buf.resize(s_len, 0);
+            if !seek_read_exact(&shd_file, s_off, &mut shd_buf) {
+                ok = false;
+                break;
+            }
+            let backing = Some((Arc::clone(&catalog.shaders_path), s_off));
+            let known_cull = (stage == "pixel").then_some(is_cull);
+            let shader = super::shader_hashed_backed_with_cull(
+                stage,
+                &shd_buf,
+                blake3::Hash::from_bytes(full_blake3),
+                backing,
+                known_cull,
+            );
+            shader_cache.insert((stage, short_hash), Arc::clone(&shader));
+            shaders.push(shader);
+        }
+        if !ok || shaders.is_empty() {
+            continue;
+        }
+        out.push(Pending::new_with_key(shaders, listed.graphics(), key));
+    }
+    out
+}
+
+fn note_stream_prewarm_queued(added: u64, materialized: u64) {
+    if materialized > 0 {
+        STREAM_PREWARM_MATERIALIZED.fetch_add(materialized, Ordering::Relaxed);
+    }
+    if added == 0 {
+        return;
+    }
+    let total = STREAM_PREWARM_QUEUED.fetch_add(added, Ordering::Relaxed) + added;
+    let last = STREAM_PREWARM_LAST_LOG.load(Ordering::Relaxed);
+    if (total == added || total.saturating_sub(last) >= 64)
+        && STREAM_PREWARM_LAST_LOG
+            .compare_exchange(last, total, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    {
+        tracing::info!(
+            stream_prewarm_chunks = STREAM_PREWARM_CHUNKS.load(Ordering::Relaxed),
+            stream_prewarm_hashes = STREAM_PREWARM_HASHES.load(Ordering::Relaxed),
+            stream_prewarm_queued = total,
+            stream_prewarm_materialized = STREAM_PREWARM_MATERIALIZED.load(Ordering::Relaxed),
+            "pipelines: stream_prewarm progress"
+        );
+    }
+}
+
+fn run_stream_prewarm_materialization(keys: Vec<[u8; 16]>, require_blob: bool) {
+    if HOLD.load(Ordering::Acquire) || keys.is_empty() {
+        return;
+    }
+    let Some(catalog) = STREAM_PREWARM_CATALOG.get() else {
+        return;
+    };
+    let built = materialize_catalog_keys(catalog, &keys);
+    let mat_count = built.len() as u64;
+    if built.is_empty() {
+        return;
+    }
+    let mut to_queue = Vec::with_capacity(built.len());
+    for pending in built {
+        let p = shared(pending);
+        if p.made.get().is_some()
+            || p.warmed.load(Ordering::Relaxed)
+            || p.queue_state.load(Ordering::Relaxed) != NOT_QUEUED
+            || p.shaders.is_empty()
+            || super::skipped_shader(&p.shaders).is_some()
+        {
+            continue;
+        }
+        if require_blob && !has_blob(&p) {
+            continue;
+        }
+        to_queue.push(p);
+    }
+    if to_queue.is_empty() {
+        if mat_count > 0 {
+            STREAM_PREWARM_MATERIALIZED.fetch_add(mat_count, Ordering::Relaxed);
+        }
+        return;
+    }
+    let (added, _, _) = start_priority_batch_counted(&to_queue, QUEUED);
+    note_stream_prewarm_queued(added, mat_count);
+}
+
+fn dispatch_stream_prewarm_missing(keys: Vec<[u8; 16]>, require_blob: bool) {
+    if keys.is_empty() || STREAM_PREWARM_CATALOG.get().is_none() {
+        return;
+    }
+    if crate::gpu_decomp::global_pool::is_installed() {
+        let _ = crate::gpu_decomp::global_pool::submit_bg(move || {
+            run_stream_prewarm_materialization(keys, require_blob);
+        });
+        return;
+    }
+    static WORKER_TX: OnceLock<Option<std::sync::mpsc::SyncSender<(Vec<[u8; 16]>, bool)>>> = OnceLock::new();
+    let tx = WORKER_TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<(Vec<[u8; 16]>, bool)>(32);
+        let spawned = std::thread::Builder::new()
+            .name("larp-stream-prewarm".into())
+            .spawn(move || {
+                while let Ok((batch, req_blob)) = rx.recv() {
+                    run_stream_prewarm_materialization(batch, req_blob);
+                }
+            });
+        spawned.ok().map(|_| tx)
+    });
+    if let Some(tx) = tx.as_ref() {
+        let _ = tx.try_send((keys, require_blob));
+    }
+}
 
 fn stream_prewarm_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -1880,6 +2108,9 @@ fn record_stream_reverse_index(p: &Pending) {
 /// shader hashes (`B2`, `FN2-GFX.4` Part 2) on background workers at `QUEUED`
 /// priority so newly streamed highway/district shader families warm before the
 /// camera pans onto their other permutations (zero cold compiles).
+///
+/// Under `LARP_WARM=used_only`, un-warmed sibling PSOs are not yet in `SHARED`;
+/// missing keys are materialized off-thread via [`StreamPrewarmCatalog`].
 fn prewarm_cached_siblings_for_hashes(hashes: &[u64]) -> usize {
     if !stream_prewarm_enabled() || hashes.is_empty() || HOLD.load(Ordering::Acquire) {
         return 0;
@@ -1899,38 +2130,42 @@ fn prewarm_cached_siblings_for_hashes(hashes: &[u64]) -> usize {
     if candidate_keys.is_empty() {
         return 0;
     }
-    let candidates: Vec<Arc<Pending>> = {
-        let shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(map) = shared.as_ref() else {
-            return 0;
-        };
-        candidate_keys
-            .into_iter()
-            .filter_map(|key| {
-                let p = map.get(&key)?;
-                if p.made.get().is_some()
-                    || p.warmed.load(Ordering::Relaxed)
-                    || p.queue_state.load(Ordering::Relaxed) != NOT_QUEUED
-                    || p.shaders.is_empty()
-                    || super::skipped_shader(&p.shaders).is_some()
+    let mut in_shared: Vec<Arc<Pending>> = Vec::new();
+    let mut missing: Vec<[u8; 16]> = Vec::new();
+    {
+        let shared_guard = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+        let map = shared_guard.as_ref();
+        for key in candidate_keys {
+            if let Some(p) = map.and_then(|m| m.get(&key)) {
+                if p.made.get().is_none()
+                    && !p.warmed.load(Ordering::Relaxed)
+                    && p.queue_state.load(Ordering::Relaxed) == NOT_QUEUED
+                    && !p.shaders.is_empty()
+                    && super::skipped_shader(&p.shaders).is_none()
                 {
-                    return None;
+                    in_shared.push(Arc::clone(p));
                 }
-                Some(Arc::clone(p))
-            })
-            .collect()
-    };
-    let to_queue: Vec<Arc<Pending>> = candidates.into_iter().filter(|p| has_blob(p)).collect();
-    if to_queue.is_empty() {
+            } else {
+                missing.push(key);
+            }
+        }
+    }
+    let to_queue: Vec<Arc<Pending>> = in_shared.into_iter().filter(|p| has_blob(p)).collect();
+    if to_queue.is_empty() && missing.is_empty() {
         return 0;
     }
     STREAM_PREWARM_CHUNKS.fetch_add(1, Ordering::Relaxed);
     STREAM_PREWARM_HASHES.fetch_add(hashes.len() as u64, Ordering::Relaxed);
-    let (added, _, _) = start_priority_batch_counted(&to_queue, QUEUED);
-    if added > 0 {
-        STREAM_PREWARM_QUEUED.fetch_add(added, Ordering::Relaxed);
+    let mut added_now = 0u64;
+    if !to_queue.is_empty() {
+        let (added, _, _) = start_priority_batch_counted(&to_queue, QUEUED);
+        added_now = added;
+        note_stream_prewarm_queued(added, 0);
     }
-    added as usize
+    if !missing.is_empty() {
+        dispatch_stream_prewarm_missing(missing, true);
+    }
+    added_now as usize
 }
 
 fn maybe_prewarm_draw_shaders(p: &Pending) {
@@ -1959,8 +2194,9 @@ fn maybe_prewarm_draw_shaders(p: &Pending) {
 /// Predictive stream-ahead PSO prewarm (`FN2-GFX.4`, default ON;
 /// `LARP_STREAM_PREWARM=0` disables): looks up un-warmed PSOs referencing
 /// `hashes` in the `created.rs` + live `SHARED` shader-to-PSO reverse index,
-/// deduplicating against `manifest.rs` and already-made/queued PSOs, then
-/// queues survivors off-thread to compile workers at `QUEUED` priority.
+/// materializing catalog PSOs absent from `SHARED` (under `LARP_WARM=used_only`)
+/// off-thread via [`StreamPrewarmCatalog`], and queues survivors at `QUEUED`
+/// priority without skipping cached-blob manifest entries.
 pub fn prewarm_for_hashes(hashes: &[u64]) -> usize {
     if !stream_prewarm_enabled() || hashes.is_empty() || HOLD.load(Ordering::Acquire) {
         return 0;
@@ -1974,43 +2210,47 @@ pub fn prewarm_for_hashes(hashes: &[u64]) -> usize {
             hashes,
             MAX_STREAM_PREWARM_PER_HASH,
             MAX_STREAM_PREWARM_PER_CALL,
-            super::manifest::has_entry,
+            |_| false,
         )
     };
     if candidate_keys.is_empty() {
         return 0;
     }
-    let to_queue: Vec<Arc<Pending>> = {
-        let shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(map) = shared.as_ref() else {
-            return 0;
-        };
-        candidate_keys
-            .into_iter()
-            .filter_map(|key| {
-                let p = map.get(&key)?;
-                if p.made.get().is_some()
-                    || p.warmed.load(Ordering::Relaxed)
-                    || p.queue_state.load(Ordering::Relaxed) != NOT_QUEUED
-                    || p.shaders.is_empty()
-                    || super::skipped_shader(&p.shaders).is_some()
+    let mut to_queue: Vec<Arc<Pending>> = Vec::new();
+    let mut missing: Vec<[u8; 16]> = Vec::new();
+    {
+        let shared_guard = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+        let map = shared_guard.as_ref();
+        for key in candidate_keys {
+            if let Some(p) = map.and_then(|m| m.get(&key)) {
+                if p.made.get().is_none()
+                    && !p.warmed.load(Ordering::Relaxed)
+                    && p.queue_state.load(Ordering::Relaxed) == NOT_QUEUED
+                    && !p.shaders.is_empty()
+                    && super::skipped_shader(&p.shaders).is_none()
                 {
-                    return None;
+                    to_queue.push(Arc::clone(p));
                 }
-                Some(Arc::clone(p))
-            })
-            .collect()
-    };
-    if to_queue.is_empty() {
+            } else {
+                missing.push(key);
+            }
+        }
+    }
+    if to_queue.is_empty() && missing.is_empty() {
         return 0;
     }
     STREAM_PREWARM_CHUNKS.fetch_add(1, Ordering::Relaxed);
     STREAM_PREWARM_HASHES.fetch_add(hashes.len() as u64, Ordering::Relaxed);
-    let (added, _, _) = start_priority_batch_counted(&to_queue, QUEUED);
-    if added > 0 {
-        STREAM_PREWARM_QUEUED.fetch_add(added, Ordering::Relaxed);
+    let mut added_now = 0u64;
+    if !to_queue.is_empty() {
+        let (added, _, _) = start_priority_batch_counted(&to_queue, QUEUED);
+        added_now = added;
+        note_stream_prewarm_queued(added, 0);
     }
-    added as usize
+    if !missing.is_empty() {
+        dispatch_stream_prewarm_missing(missing, false);
+    }
+    added_now as usize
 }
 
 /// Predictive stream-ahead PSO pre-warm queue entry (`FN2-GFX.4` Part 2).
@@ -5109,6 +5349,12 @@ fn listed() {
                 pipe_cat.bytes(),
                 &pipe_idx,
             ));
+            install_stream_prewarm_catalog(
+                super::created::pipelines_file_path(),
+                super::created::shaders_file_path(),
+                &pipe_idx,
+                &shd_idx,
+            );
         }
         let idx_ms = idx_t0.elapsed().as_millis() as u64;
         let with_variant = super::created::quads();
@@ -11745,6 +11991,78 @@ mod tests {
         bg_compute.finish_handoff();
         assert_eq!(bg_pending_total(bg_gfx.pending_count(), bg_compute.pending_count(), 3), 3);
         assert_eq!(bg_pending_total(bg_gfx.pending_count(), bg_compute.pending_count(), 0), 0);
+    }
+
+    #[test]
+    fn stream_prewarm_catalog_materializes_unwarmed_psos_without_shared() {
+        let dir = std::env::temp_dir().join(format!("bc_stream_prewarm_cat_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let shd_path = dir.join("created-shaders.bin");
+        let pipe_path = dir.join("created-pipelines.bin");
+
+        // Write a minimal valid DXBC container into `created-shaders.bin`.
+        let mut dxbc = vec![0u8; 64];
+        dxbc[..4].copy_from_slice(b"DXBC");
+        dxbc[24..28].copy_from_slice(&(dxbc.len() as u32).to_le_bytes());
+        dxbc[32..].fill(0x42);
+        let full = blake3::hash(&dxbc);
+        let short = u64::from_be_bytes(full.as_bytes()[..8].try_into().unwrap());
+        let shd_offset = 12u64; // header(8) + len(4)
+        let mut shd_file_bytes = Vec::new();
+        shd_file_bytes.extend_from_slice(b"VICSHD01");
+        shd_file_bytes.extend_from_slice(&(dxbc.len() as u32).to_le_bytes());
+        shd_file_bytes.extend_from_slice(&dxbc);
+        std::fs::write(&shd_path, &shd_file_bytes).unwrap();
+
+        // Write a minimal graphics-less compute recipe body: count=1, stage=0 ("compute"), hash=short, state=0.
+        let mut body = Vec::new();
+        body.push(1u8);
+        body.push(0u8); // STAGES[0] == "compute"
+        body.extend_from_slice(&short.to_le_bytes());
+        body.push(0u8); // no graphics state
+        let pipe_offset = 12u64;
+        let mut pipe_file_bytes = Vec::new();
+        pipe_file_bytes.extend_from_slice(b"VICPIP01");
+        pipe_file_bytes.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        pipe_file_bytes.extend_from_slice(&body);
+        std::fs::write(&pipe_path, &pipe_file_bytes).unwrap();
+
+        let key = [0x7Au8; 16];
+        let mut pipe_offsets = crate::host::FastMap::default();
+        pipe_offsets.insert(key, (pipe_offset, body.len() as u32));
+        let mut shader_offsets = crate::host::FastMap::default();
+        shader_offsets.insert(short, (*full.as_bytes(), shd_offset, dxbc.len() as u32, false));
+        let cat = StreamPrewarmCatalog {
+            pipes_path: Arc::from(pipe_path.as_path()),
+            shaders_path: Arc::from(shd_path.as_path()),
+            pipe_offsets,
+            shader_offsets,
+        };
+
+        // Simulate `LARP_WARM=used_only`: key is in reverse index + catalog, NOT in `SHARED`.
+        let mut rev = ShaderReverseIndex::from_map(crate::host::FastMap::default());
+        rev.map.insert(short, vec![key]);
+        let queued_counter = AtomicU64::new(0);
+        let n = collect_and_queue_stream_prewarm(
+            &[short],
+            &mut rev,
+            |_| false,
+            |missing| {
+                let built = materialize_catalog_keys(&cat, missing);
+                assert_eq!(built.len(), 1);
+                assert_eq!(built[0].key_raw(), key);
+                assert_eq!(built[0].shaders.len(), 1);
+                assert_eq!(built[0].shaders[0].hash, format!("{short:016x}"));
+                built.len() as u64
+            },
+            &queued_counter,
+        );
+        assert_eq!(n, 1);
+        assert_eq!(queued_counter.load(Ordering::Relaxed), 1);
+
+        // Verify `StreamPrewarmCatalog` keeps zero open handles (dir deletion succeeds on Windows).
+        std::fs::remove_dir_all(&dir).expect("zero open catalog handles allow clean removal");
     }
 
     #[test]

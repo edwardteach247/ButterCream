@@ -39,6 +39,10 @@ const S_FALSE: i32 = 1;
 /// `BuildIoRingRegisterBuffers`) supporting unbuffered sub-sector head/tail slicing
 /// without per-SQE MDL lock/unlock or OS page-cache copies.
 const PIPELINE_CHUNK: usize = 512 * 1024;
+/// Direct zero-copy (`IORING_REF_RAW`) SQE transfer size (`4 MiB`): avoids
+/// artificially chopping contiguous multi-MiB archive/store reads into `512 KiB`
+/// IRPs while keeping `PIPELINE_CHUNK` (`512 KiB`) for `reg_bounce` registered slabs.
+const DIRECT_IO_CHUNK: usize = 4 * 1024 * 1024;
 const MAX_BATCH_SQES: usize = 64;
 const RING_ENTRIES: u32 = 128;
 const UNBUF_SLAB_ALIGN: usize = 4096;
@@ -48,6 +52,7 @@ const CLOSED_RING_LEN: usize = 64;
 
 const _: () = assert!(REG_BOUNCE_BYTES == 4 * 1024 * 1024);
 const _: () = assert!(PIPELINE_CHUNK.is_multiple_of(UNBUF_SLAB_ALIGN));
+const _: () = assert!(DIRECT_IO_CHUNK.is_multiple_of(UNBUF_SLAB_ALIGN));
 
 type HIoRing = *mut c_void;
 
@@ -1037,13 +1042,16 @@ fn read_on_ring(
     let use_reg_buf = ring.reg_bounce.is_some() && out.len() <= REG_BOUNCE_SMALL_MAX;
 
     // Submit up to MAX_BATCH_SQES pipelined chunks per SubmitIoRing syscall.
+    // Direct `IORING_REF_RAW` reads issue contiguous 4 MiB SQEs (8x fewer NVMe IRPs
+    // than 512 KiB splits); registered-bounce reads remain capped to `PIPELINE_CHUNK`.
+    let max_chunk = if use_reg_buf { PIPELINE_CHUNK } else { DIRECT_IO_CHUNK };
     let mut done = 0usize;
     while done < out.len() {
         let mut batch_chunks: [(usize, usize); MAX_BATCH_SQES] = [(0, 0); MAX_BATCH_SQES];
         let mut count = 0usize;
         let mut cursor = done;
         while cursor < out.len() && count < MAX_BATCH_SQES {
-            let chunk_len = (out.len() - cursor).min(PIPELINE_CHUNK);
+            let chunk_len = (out.len() - cursor).min(max_chunk);
             let buf_ref = if use_reg_buf {
                 // `IORING_REGISTERED_BUFFER { BufferIndex: 0, Offset: cursor as u32 }`
                 // packed in little-endian x64 union slot (low u32 = BufferIndex, high u32 = Offset).
@@ -1311,7 +1319,8 @@ fn read_batch_on_ring(ring: &mut ThreadRing, ops: &mut [BatchReadOp<'_>], use_re
                 if sqe_count >= MAX_BATCH_SQES {
                     break 'pack;
                 }
-                let mut chunk_len = (op.out.len() - cursor).min(PIPELINE_CHUNK);
+                let remaining = op.out.len() - cursor;
+                let mut chunk_len = remaining.min(DIRECT_IO_CHUNK);
                 let mut file_off = op.offset + cursor as u64;
                 let mut head_skip = 0usize;
                 let mut copy_len = chunk_len;
@@ -1325,7 +1334,7 @@ fn read_batch_on_ring(ring: &mut ThreadRing, ops: &mut [BatchReadOp<'_>], use_re
                         && has_reg_bounce
                         && slab_avail >= sector
                         && let Some(sl) =
-                            plan_unbuf_sector_slice(file_off, op.out.len() - cursor, sector, slab_avail)
+                            plan_unbuf_sector_slice(file_off, remaining, sector, slab_avail)
                     {
                         bounce_off = Some(slab_aligned);
                         reg_cursor = slab_aligned + sl.aligned_len.next_multiple_of(UNBUF_SLAB_ALIGN);
@@ -1341,11 +1350,13 @@ fn read_batch_on_ring(ring: &mut ThreadRing, ops: &mut [BatchReadOp<'_>], use_re
                     const REG_BOUNCE_SMALL_MAX: usize = 64 * 1024;
                     if !op.zero_copy
                         && has_reg_bounce
-                        && chunk_len <= REG_BOUNCE_SMALL_MAX
-                        && reg_cursor + chunk_len <= REG_BOUNCE_BYTES
+                        && remaining <= REG_BOUNCE_SMALL_MAX
+                        && reg_cursor + remaining <= REG_BOUNCE_BYTES
                     {
+                        chunk_len = remaining;
+                        copy_len = remaining;
                         bounce_off = Some(reg_cursor);
-                        reg_cursor += chunk_len;
+                        reg_cursor += remaining;
                         used_reg_buf_round = true;
                     }
                 }

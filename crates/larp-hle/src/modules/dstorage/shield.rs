@@ -251,7 +251,7 @@ fn try_protected<'a, T>(mutex: &'a Mutex<T>, guard: &mut Option<Guard>) -> Optio
     }
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 pub(super) fn lock<'a, T>(mutex: &'a Mutex<T>, guard: &mut Option<Guard>) -> MutexGuard<'a, T> {
     try_protected(mutex, guard).unwrap_or_else(|| mutex.lock().unwrap_or_else(|e| e.into_inner()))
 }

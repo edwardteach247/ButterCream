@@ -603,13 +603,6 @@ impl Store {
     }
 }
 
-/// Public check whether the opened store drive has `MIN_FREE + need_bytes` available
-/// (`L12 b117392`: call before buffering/copying decoded bytes for persistence).
-#[allow(dead_code)]
-pub(crate) fn has_room(need_bytes: u64) -> bool {
-    STORE.get().is_some_and(|s| s.has_room(need_bytes))
-}
-
 /// Where an entry's data record is.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Loc {
@@ -1028,10 +1021,58 @@ fn should_reset_stale_store(
     (sampled > 0 && matched * 2 < sampled).then_some((sampled, matched))
 }
 
+/// Probes an existing store file's byte length BEFORE opening for write so
+/// transient OS/sharing/permission errors never fall through to `set_len(0)`
+/// (`WL2-L1 #3d`). Returns `Ok(None)` strictly on `ErrorKind::NotFound`.
+fn probe_existing_len(path: &Path) -> std::io::Result<Option<u64>> {
+    match std::fs::metadata(path) {
+        Ok(meta) => Ok(Some(meta.len())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HeaderCheck {
+    Valid,
+    ResetEmpty,
+    ResetMismatch,
+}
+
+/// Distinguishes a genuinely new/empty or identity-mismatched store file (safe to
+/// reset via `set_len(0)`) from a transient `IoError` or short read on a non-empty
+/// existing file (`file_len >= expected.len()`), which must abort `load()` without
+/// wiping `data.bin` / `index.bin` (`WL2-L1 #3d`).
+fn classify_header_read(
+    file_len: u64,
+    expected: &[u8],
+    read_res: std::io::Result<&[u8]>,
+) -> std::io::Result<HeaderCheck> {
+    match read_res {
+        Ok(found) => {
+            if found == expected {
+                Ok(HeaderCheck::Valid)
+            } else {
+                Ok(HeaderCheck::ResetMismatch)
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof && file_len < expected.len() as u64 => {
+            Ok(HeaderCheck::ResetEmpty)
+        }
+        Err(e) => Err(e),
+    }
+}
+
 /// Opens the two files (emptied if another identity made them) and reads
 /// the index.
 fn load(store: &Store, dir: &Path) -> std::io::Result<Files> {
-    let (data, index) = (open_file(&dir.join("data.bin"))?, open_file(&dir.join("index.bin"))?);
+    let data_path = dir.join("data.bin");
+    let index_path = dir.join("index.bin");
+    // Probe existing files BEFORE opening with `create(true)` so transient I/O
+    // errors abort cleanly instead of wiping a populated store (`WL2-L1 #3d`).
+    let existing_data_len = probe_existing_len(&data_path)?;
+    let existing_index_len = probe_existing_len(&index_path)?;
+    let (data, index) = (open_file(&data_path)?, open_file(&index_path)?);
     let nobuf_sector = if store.is_ssd {
         super::query_sector_size(&data)
             .filter(|&s| store_nobuf_enabled(Some(false), s))
@@ -1051,13 +1092,17 @@ fn load(store: &Store, dir: &Path) -> std::io::Result<Files> {
         let _ = store.batch_handles.set(handles);
     }
     let header = header();
-    let header_state = |file: &std::fs::File| -> std::io::Result<bool> {
-        let mut found = [0u8; HEADER as usize];
-        match read_all_at(file, &mut found, 0) {
-            Ok(()) => Ok(found == header),
-            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Ok(false),
-            Err(e) => Err(e),
+    let check_header = |file: &std::fs::File, existing_len: Option<u64>| -> std::io::Result<HeaderCheck> {
+        let actual_len = match existing_len {
+            Some(l) => l,
+            None => file.metadata()?.len(),
+        };
+        if actual_len == 0 {
+            return Ok(HeaderCheck::ResetEmpty);
         }
+        let mut found = [0u8; HEADER as usize];
+        let res = read_all_at(file, &mut found, 0).map(|()| found.as_slice());
+        classify_header_read(actual_len, &header, res)
     };
     let mut files = Files {
         dir: dir.to_path_buf(),
@@ -1069,9 +1114,9 @@ fn load(store: &Store, dir: &Path) -> std::io::Result<Files> {
         by_off: BTreeMap::new(),
         room: None,
     };
-    let data_ok = header_state(&files.data)?;
-    let index_ok = header_state(&index)?;
-    if !(data_ok && index_ok) {
+    let data_check = check_header(&files.data, existing_data_len)?;
+    let index_check = check_header(&index, existing_index_len)?;
+    if data_check != HeaderCheck::Valid || index_check != HeaderCheck::Valid {
         let had = files.data.metadata()?.len();
         files.data.set_len(0)?;
         index.set_len(0)?;
@@ -1082,6 +1127,8 @@ fn load(store: &Store, dir: &Path) -> std::io::Result<Files> {
         tracing::info!(
             dir = %dir.display(),
             emptied_mb = had >> 20,
+            ?data_check,
+            ?index_check,
             "dstorage store: new (another decoder, format or none before)"
         );
         return Ok(files);
@@ -2677,5 +2724,60 @@ mod tests {
         assert!(!files.has_room(u64::MAX));
         drop(files);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn header_validation_distinguishes_notfound_mismatch_and_transient_io_errors() {
+        let expected = header();
+        // Matching header -> Valid.
+        assert_eq!(
+            classify_header_read(HEADER, &expected, Ok(&expected)).unwrap(),
+            HeaderCheck::Valid
+        );
+        // Different identity -> ResetMismatch (safe to reset).
+        let mut other = expected;
+        other[16] ^= 0xFF;
+        assert_eq!(
+            classify_header_read(HEADER, &expected, Ok(&other)).unwrap(),
+            HeaderCheck::ResetMismatch
+        );
+        // Empty / truncated brand-new file (`len < HEADER`) with UnexpectedEof -> ResetEmpty.
+        assert_eq!(
+            classify_header_read(
+                0,
+                &expected,
+                Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "empty")),
+            )
+            .unwrap(),
+            HeaderCheck::ResetEmpty
+        );
+        assert_eq!(
+            classify_header_read(
+                HEADER - 1,
+                &expected,
+                Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "short")),
+            )
+            .unwrap(),
+            HeaderCheck::ResetEmpty
+        );
+        // Transient UnexpectedEof on a populated file (`len >= HEADER`) MUST error (never wipe!).
+        let short_nonempty = classify_header_read(
+            HEADER * 10,
+            &expected,
+            Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "transient short read")),
+        );
+        assert!(short_nonempty.is_err(), "short read on non-empty store must not truncate");
+        // Transient PermissionDenied / Interrupted / Other IO error MUST error (never wipe!).
+        let transient = classify_header_read(
+            HEADER * 10,
+            &expected,
+            Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "av scan lock")),
+        );
+        assert!(transient.is_err(), "transient IO error must abort load without set_len(0)");
+
+        // Missing file probes cleanly as `Ok(None)`.
+        let missing = std::env::temp_dir().join(format!("bc_store_missing_{}.bin", std::process::id()));
+        let _ = std::fs::remove_file(&missing);
+        assert_eq!(probe_existing_len(&missing).unwrap(), None);
     }
 }

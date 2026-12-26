@@ -1687,6 +1687,7 @@ fn with_tls_read_buf<R>(len: usize, align: usize, f: impl FnOnce(&mut AlignedBuf
         return Some(f(&mut empty));
     }
     if len <= TLS_READ_BUF_CAP && align <= UNBUFFERED_MIN_SECTOR {
+        let mut spilled_small: Option<AlignedBuf> = None;
         let cached = TLS_UNBUF_BUF
             .try_with(|cell| {
                 let mut slot = cell.try_borrow_mut().ok()?;
@@ -1694,11 +1695,15 @@ fn with_tls_read_buf<R>(len: usize, align: usize, f: impl FnOnce(&mut AlignedBuf
                 if buf.fits(len, UNBUFFERED_MIN_SECTOR) {
                     Some(buf)
                 } else {
+                    spilled_small = Some(buf);
                     None
                 }
             })
             .ok()
             .flatten();
+        if let Some(old) = spilled_small {
+            shared_aligned_pool().give(old);
+        }
         if let Some(buf) = cached {
             TLS_READ_BUF_HITS.fetch_add(1, Ordering::Relaxed);
             let mut guard = TlsAlignedGuard(Some(buf));
@@ -3183,7 +3188,7 @@ static PREWARM_CALLBACK: OnceLock<fn(&[u64]) -> usize> = OnceLock::new();
 const MIN_PREWARM_SCAN_BYTES: usize = 64;
 const MAX_PREWARM_SCAN_BYTES: usize = 16 * 1024 * 1024;
 const MAX_PREWARM_COPY_BYTES: usize = 2 * 1024 * 1024;
-const PREWARM_HINT_BYTES: usize = 1024;
+const PREWARM_HINT_BYTES: usize = 16 * 1024;
 const MAX_PREWARM_HASHES_PER_CHUNK: usize = 64;
 const PREWARM_QUEUE_CAP: usize = 16;
 
@@ -4287,6 +4292,15 @@ enum BatchSlot {
         len: usize,
         op: usize,
     },
+    /// SSD `FILE_FLAG_NO_BUFFERING` sector-aligned `data.bin` batch read (`>= 64 KiB`)
+    /// bypassing the OS file cache directly into a 4 KiB-aligned `AlignedBuf` (`IORING_REF_RAW`).
+    StoreRecordAligned {
+        loc: store::Loc,
+        buf: AlignedBuf,
+        range: AlignedRange,
+        len: usize,
+        op: usize,
+    },
 }
 
 enum SlotGiveBack {
@@ -4676,6 +4690,64 @@ fn execute_batch_slot(
             give_back = SlotGiveBack::Retained(buf, len);
             out
         }
+        Some(BatchSlot::StoreRecordAligned { loc, buf, range, len, op }) => {
+            let head_len = loc.head_len();
+            let req_end = range.head_skip + len;
+            let rec_opt = (batch_op_results[op].is_ok()
+                && len >= head_len + loc.decoded_len()
+                && req_end <= buf.init_len())
+            .then(|| &buf.as_slice(req_end)[range.head_skip..req_end]);
+            let ok = rec_opt.is_some_and(|rec| {
+                store::wanted(&job.request, file_id(&job.request)).is_some_and(|w| {
+                    w.verify_and_count_batch(
+                        loc,
+                        &rec[..head_len],
+                        &rec[head_len..head_len + loc.decoded_len()],
+                    )
+                })
+            });
+            let out = if ok {
+                let rec = rec_opt.unwrap();
+                let size = job.request.destination_size as usize;
+                let n = loc.decoded_len().min(size);
+                let body = &rec[head_len..head_len + n];
+                let plain_zlib = (job.request.options & BCPACK == 0) && (job.request.options & ZLIB != 0);
+                let zlib_key = if plain_zlib && zlib_ram_cache().accepts(n) {
+                    file_id(&job.request).map(|fid| ZlibKey::File(store::Key::of(fid, &job.request)))
+                } else {
+                    None
+                };
+                let admit = zlib_key
+                    .as_ref()
+                    .is_some_and(|k| matches!(zlib_ram_cache().lookup_or_admit(k, n), ZlibLookup::Admit));
+                let mut promoted: Option<Arc<[u8]>> = None;
+                let res = hitch_phase(larp_gpu::hitch::DstoragePhase::Write, || {
+                    stats::timed(Phase::Write, || {
+                        into_destination(&job.request, job.into.as_ref(), size, |dst| {
+                            dst[..n].copy_from_slice(body);
+                            if plain_zlib {
+                                crate::exitgame::patch_inflated(&mut dst[..n]);
+                                if admit {
+                                    promoted = Some(Arc::from(&dst[..n]));
+                                }
+                            }
+                            Ok(n)
+                        })
+                    })
+                })
+                .map(|()| Served::Stored);
+                if res.is_ok()
+                    && let (Some(key), Some(bytes)) = (zlib_key, promoted)
+                {
+                    zlib_ram_cache().insert(key, bytes);
+                }
+                res
+            } else {
+                execute_with_preread(&job.request, job.into.as_ref(), next, None)
+            };
+            give_back = SlotGiveBack::Aligned(buf, range.len);
+            out
+        }
         Some(BatchSlot::Archive { buf, len, op: op_i }) => {
             let res = match batch_op_results[op_i] {
                 Ok(_) => execute_with_preread_inner(
@@ -5047,13 +5119,27 @@ fn work(
                             planned_ops += 2;
                         } else if !store::check() {
                             let len = loc.record_len_usize();
-                            let buf = scratch.take_retained(len);
-                            batch_slots[idx] = Some(BatchSlot::StoreRecord {
-                                loc,
-                                buf,
-                                len,
-                                op: planned_ops,
-                            });
+                            if len >= UNBUFFERED_MIN_BYTES
+                                && let Some((_, sector)) = store::batch_nobuf_handle()
+                                && let Some(range) = align_unbuffered_range(loc.offset(), len, sector)
+                                && let Some(buf) = scratch.take_aligned(range.len, sector)
+                            {
+                                batch_slots[idx] = Some(BatchSlot::StoreRecordAligned {
+                                    loc,
+                                    buf,
+                                    range,
+                                    len,
+                                    op: planned_ops,
+                                });
+                            } else {
+                                let buf = scratch.take_retained(len);
+                                batch_slots[idx] = Some(BatchSlot::StoreRecord {
+                                    loc,
+                                    buf,
+                                    len,
+                                    op: planned_ops,
+                                });
+                            }
                             planned_ops += 1;
                         }
                         continue;
@@ -5121,14 +5207,12 @@ fn work(
                                     ioring_file,
                                     fallback_file: sync_file,
                                     offset: range.offset,
-                                    // `FN2-IO.2`: route unbuffered handles through the 4 KiB-aligned registered slab ring
-                                    // (avoiding per-SQE MDL lock/unlock and OS page-cache copies) when enabled.
+                                    // `ArchiveAligned` already owns a 4 KiB-aligned `AlignedBuf`
+                                    // (`is_unbuffered_aligned` verified above): DMA directly via
+                                    // `IORING_REF_RAW` with `unbuf_sector: None` to skip redundant
+                                    // 4 MiB `reg_bounce` copies and 512 KiB slab splits.
                                     zero_copy: use_ub || out.len() > IORING_REG_BOUNCE_MAX,
-                                    unbuf_sector: if use_ub && ioring::unbuf_slab_on() {
-                                        entry.state.active_unbuffered(*req_len).map(|(_, s)| s)
-                                    } else {
-                                        None
-                                    },
+                                    unbuf_sector: None,
                                     out,
                                     done: 0,
                                     err: None,
@@ -5160,12 +5244,10 @@ fn work(
                                     ioring_file,
                                     fallback_file: sync_file,
                                     offset: req.offset,
+                                    // `PlainDirect` with `use_ub` already verified 4 KiB alignment:
+                                    // DMA directly into destination buffer with zero `reg_bounce` copy.
                                     zero_copy: true,
-                                    unbuf_sector: if use_ub && ioring::unbuf_slab_on() {
-                                        entry.state.active_unbuffered(out.len()).map(|(_, s)| s)
-                                    } else {
-                                        None
-                                    },
+                                    unbuf_sector: None,
                                     out,
                                     done: 0,
                                     err: None,
@@ -5243,6 +5325,34 @@ fn work(
                                     err: None,
                                 });
                             }
+                            Some(BatchSlot::StoreRecordAligned { buf, range, len, .. }) => {
+                                let (ov, sync) = store_handles.unwrap();
+                                let buf_align = buf.align();
+                                let rec_nobuf = store_nobuf.filter(|&(_, s)| {
+                                    buf_align.is_multiple_of(s)
+                                        && is_unbuffered_aligned(
+                                            buf.as_ptr() as usize,
+                                            range.offset,
+                                            range.len,
+                                            s,
+                                        )
+                                });
+                                // SAFETY: `ioring::read_batch` only writes into `out`; we mark
+                                // `[0..done]` initialized immediately after `read_batch` returns.
+                                let out = unsafe { buf.as_mut_io_buf(0, range.len) };
+                                op_min_bytes.push(range.head_skip + *len);
+                                op_is_store_nobuf.push(rec_nobuf.is_some());
+                                ops.push(ioring::BatchReadOp {
+                                    ioring_file: rec_nobuf.map_or(ov, |(f, _)| f),
+                                    fallback_file: sync,
+                                    offset: range.offset,
+                                    zero_copy: true,
+                                    unbuf_sector: None,
+                                    out,
+                                    done: 0,
+                                    err: None,
+                                });
+                            }
                             None => {}
                         }
                     }
@@ -5262,14 +5372,23 @@ fn work(
                     }
                     drop(ops);
                     for (idx, slot) in batch_slots.iter_mut().enumerate() {
-                        if let Some(BatchSlot::ArchiveAligned { buf, range, op, .. }) = slot
-                            && let Some(Ok(done)) = batch_op_results.get(*op).copied()
-                        {
-                            // SAFETY: `ioring::read_batch` wrote contiguous bytes `[0..done]`.
-                            unsafe { buf.assume_init(done.min(range.len)) };
-                            if is_large_solo_zlib(&batch[idx].request) {
-                                LARGE_ZLIB_BATCH_DIRECT_HITS.fetch_add(1, Ordering::Relaxed);
+                        match slot {
+                            Some(BatchSlot::ArchiveAligned { buf, range, op, .. }) => {
+                                if let Some(Ok(done)) = batch_op_results.get(*op).copied() {
+                                    // SAFETY: `ioring::read_batch` wrote contiguous bytes `[0..done]`.
+                                    unsafe { buf.assume_init(done.min(range.len)) };
+                                    if is_large_solo_zlib(&batch[idx].request) {
+                                        LARGE_ZLIB_BATCH_DIRECT_HITS.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                }
                             }
+                            Some(BatchSlot::StoreRecordAligned { buf, range, op, .. }) => {
+                                if let Some(Ok(done)) = batch_op_results.get(*op).copied() {
+                                    // SAFETY: `ioring::read_batch` wrote contiguous bytes `[0..done]`.
+                                    unsafe { buf.assume_init(done.min(range.len)) };
+                                }
+                            }
+                            _ => {}
                         }
                     }
                 }));
@@ -5294,6 +5413,9 @@ fn work(
                             } else {
                                 scratch.give_aligned(buf, range.len);
                             }
+                        }
+                        Some(BatchSlot::StoreRecordAligned { buf, range, .. }) => {
+                            scratch.give_aligned(buf, range.len);
                         }
                         Some(BatchSlot::Archive { buf, len, .. })
                         | Some(BatchSlot::StoreRecord { buf, len, .. }) => {
@@ -8320,11 +8442,27 @@ fn inflate_owned(source: &[u8], size: usize) -> Result<Vec<u8>, HRESULT> {
         {
             // SAFETY: `deflate_raw_uninit`/`zlib_uninit` returned `Ok(written)` and initialized `..written`.
             unsafe { bytes.set_len(written) };
+            if note_short_inflate(written, size) {
+                tracing::warn!(
+                    src_len = source.len(),
+                    written,
+                    expected = size,
+                    "dstorage: short zlib inflate_owned output (first 8 warned)"
+                );
+            }
             return Ok(bytes);
         }
     }
     bytes.resize(size, 0);
     let written = inflate_into(source, &mut bytes)?;
+    if note_short_inflate(written, size) {
+        tracing::warn!(
+            src_len = source.len(),
+            written,
+            expected = size,
+            "dstorage: short zlib inflate_owned output (first 8 warned)"
+        );
+    }
     bytes.truncate(written);
     Ok(bytes)
 }
@@ -11879,6 +12017,12 @@ mod queue_tests {
         // Non-matching chunk yields zero hashes and zero dispatches.
         assert!(!has_shader_signature_hint(&vec![0x55u8; 128]));
         assert_eq!(dispatch_prewarm_scan(&vec![0x55u8; 128], |_| panic!("must not call")), 0);
+
+        // Widened `PREWARM_HINT_BYTES` (16 KiB) detects DXBC containers after a 4 KiB header.
+        assert_eq!(PREWARM_HINT_BYTES, 16 * 1024);
+        let mut padded = vec![0u8; 4096];
+        padded.extend_from_slice(&d1);
+        assert!(has_shader_signature_hint(&padded[..padded.len().min(PREWARM_HINT_BYTES)]));
     }
 
     #[test]
@@ -11901,11 +12045,11 @@ mod queue_tests {
     fn tls_unbuf_read_buf_reuses_uninit_4mib_without_zeroing() {
         let _ = release_unbuf_scratch();
         let hits_before = TLS_READ_BUF_HITS.load(Ordering::Relaxed);
-        let first_ptr = with_tls_read_buf(64 << 10, UNBUFFERED_MIN_SECTOR, |b| {
+        let (first_ptr, first_cap) = with_tls_read_buf(64 << 10, UNBUFFERED_MIN_SECTOR, |b| {
             assert_eq!(b.init_len(), 0, "new TLS aligned buffer must skip zero-faulting");
             assert!(b.cap() >= (64 << 10));
             assert!(b.cap() <= TLS_READ_BUF_CAP);
-            b.as_ptr() as usize
+            (b.as_ptr() as usize, b.cap())
         })
         .unwrap();
         let second_ptr = with_tls_read_buf(64 << 10, UNBUFFERED_MIN_SECTOR, |b| {
@@ -11920,7 +12064,18 @@ mod queue_tests {
         .unwrap();
         assert_eq!(first_ptr, second_ptr, "TLS read buffer must reuse same allocation");
         assert!(TLS_READ_BUF_HITS.load(Ordering::Relaxed) >= hits_before + 1);
+
+        // Size upgrade returns the smaller TLS buffer to `shared_aligned_pool()` instead of dropping it.
+        let _ = shared_aligned_pool().drain();
+        let upgrade_len = first_cap + UNBUFFERED_MIN_SECTOR;
+        assert!(upgrade_len <= TLS_READ_BUF_CAP);
+        let _ = with_tls_read_buf(upgrade_len, UNBUFFERED_MIN_SECTOR, |b| {
+            assert!(b.cap() >= upgrade_len);
+        })
+        .unwrap();
+        assert!(shared_aligned_pool().is_non_empty(), "undersized TLS buffer must return to shared pool");
+
         let released = release_unbuf_scratch();
-        assert!(released >= (64 << 10));
+        assert!(released >= upgrade_len);
     }
 }

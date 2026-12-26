@@ -13,11 +13,11 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
-use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
+use windows::Win32::Graphics::Direct3D::Fxc::{D3DCOMPILE_OPTIMIZATION_LEVEL3, D3DCompile};
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::System::Threading::CreateEventW;
-use windows::core::s;
+use windows::core::{Interface, s};
 
 use larp_formats::texture::{Dimension, Layout, Swizzle};
 
@@ -27,6 +27,26 @@ const MAX_OP_BYTES: u64 = 64 * 1024 * 1024;
 /// `128 MiB` on `>= 20 GiB` GPUs (RTX 4090/5090), `32 MiB` below (Wave 4D-1 / V3-4.5).
 const POOL_BUDGET_LOW_BYTES: u64 = 32 * 1024 * 1024;
 const POOL_BUDGET_HIGH_BYTES: u64 = 128 * 1024 * 1024;
+/// Maximum number of retained staging buffers in `SCRATCH_POOL` so tiny slices
+/// never poison the pool and force repeated synchronous `CreateCommittedResource` calls.
+const MAX_POOL_ENTRIES: usize = 8;
+/// Minimum remaining VRAM headroom (`768 MiB`) below DXGI budget (and strictly below
+/// `cardmem::Figures::target()`) before GPU compute detile allocates/uses VRAM staging
+/// buffers instead of falling back to zero-VRAM CPU detile + `COPY_STREAM` DMA.
+const MIN_VRAM_HEADROOM_BYTES: u64 = 768 << 20;
+
+/// Flushes CPU write-combined (WC) store buffers on the calling core so upload
+/// heap writes (`write_upload_pack` / `write_batch_jobs`) are visible to the GPU
+/// across PCIe before any `COMPUTE` or `DIRECT` dispatch reads them.
+#[inline]
+fn flush_wc_fence() {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: `_mm_sfence` is a baseline SSE instruction available on every x86_64 CPU.
+    unsafe {
+        std::arch::x86_64::_mm_sfence();
+    }
+    std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+}
 
 #[inline]
 fn pool_budget_bytes() -> u64 {
@@ -83,8 +103,10 @@ const AUTO_VRAM_THRESHOLD: u64 = 11 << 30;
 /// High-VRAM threshold (20 GiB) enabling the larger `128 MiB` scratch pool budget
 /// and `8 MiB` scratch floor slab without squeezing 6–19 GiB GPUs.
 const HIGH_VRAM_POOL_THRESHOLD: u64 = 20 << 30;
-/// Default auto-offload floor (`16 KiB`) on eligible GPUs until ABBA-profiled.
-const AUTO_DETILE_BYTES: u64 = 16 * 1024;
+/// Default auto-offload floor (`64 KiB`) when `LARP_GPU_DETILE=auto` is explicitly
+/// requested on `>= 11 GiB` `!legacy_compat` GPUs (keeps `< 64 KiB` mips on CPU +
+/// `COPY_STREAM` DMA so tiny textures don't starve hardware copy queues).
+const AUTO_DETILE_BYTES: u64 = 64 * 1024;
 /// Upper clamp for `LARP_AUTO_DETILE_BYTES` (above `MAX_OP_BYTES` disables GPU detile cleanly).
 const AUTO_DETILE_MAX_BYTES: u64 = MAX_OP_BYTES + 1;
 
@@ -105,15 +127,16 @@ fn parse_auto_detile_bytes(val: Option<&str>) -> u64 {
     }
 }
 
-/// Auto-mode policy for `LARP_GPU_DETILE`: kept OFF by default across all VRAM
-/// tiers (`None`) after 8-arm bisection on `112d24ef` (RTX 3080 Ti 12 GB) proved
-/// `Op::GpuDetile` caused rainbow/neon-green blocky water (`vg_northbeach_coastal_low`),
-/// 4–5x `sx2k` FPS collapse, and `infgpu` `DEVICE_HUNG (0x887A0006)` even with
-/// `LARP_GPU_DETILE_ASYNC_COMPUTE=0` and `LARP_GPU_FUSED_DETILE=0` (Bucket 1 safety
-/// gate until root-caused; explicit `LARP_GPU_DETILE=1` or KiB threshold opts in).
-fn auto_threshold_for(_adapter_vram: u64, _legacy_compat: bool, _auto_override: Option<&str>) -> Option<u64> {
-    let _ = (AUTO_VRAM_THRESHOLD, parse_auto_detile_bytes);
-    None
+/// Auto-mode policy for explicit `LARP_GPU_DETILE=auto`: enables VRAM-gated GPU
+/// compute detiling on `!legacy_compat && adapter_vram >= 11 GiB` GPUs. Unset
+/// `LARP_GPU_DETILE` stays default-OFF (`None`) until cross-GPU verification
+/// confirms zero water corruption and zero TDR before flipping default-ON.
+fn auto_threshold_for(adapter_vram: u64, legacy_compat: bool, auto_override: Option<&str>) -> Option<u64> {
+    if legacy_compat || adapter_vram < AUTO_VRAM_THRESHOLD {
+        return None;
+    }
+    let bytes = parse_auto_detile_bytes(auto_override);
+    (bytes <= MAX_OP_BYTES).then_some(bytes)
 }
 
 fn parse_threshold_for(
@@ -123,8 +146,8 @@ fn parse_threshold_for(
     legacy_compat: bool,
 ) -> Option<u64> {
     match val.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
-        None | Some("" | "auto") => auto_threshold_for(adapter_vram, legacy_compat, auto_override),
-        Some("0" | "off" | "false" | "no") => None,
+        None | Some("" | "0" | "off" | "false" | "no") => None,
+        Some("auto") => auto_threshold_for(adapter_vram, legacy_compat, auto_override),
         Some("1" | "on" | "true" | "yes") => Some(64 * 1024),
         Some(s) => match s.parse::<u64>() {
             Ok(0) => None,
@@ -237,6 +260,11 @@ static ASYNC_BATCHES: AtomicU64 = AtomicU64::new(0);
 static ASYNC_DISPATCHES: AtomicU64 = AtomicU64::new(0);
 static ASYNC_FALLBACKS: AtomicU64 = AtomicU64::new(0);
 static ASYNC_LAST_LOG: AtomicU64 = AtomicU64::new(0);
+static BOUNDS_REJECTED: AtomicU64 = AtomicU64::new(0);
+static VRAM_PRESSURE_FALLBACKS: AtomicU64 = AtomicU64::new(0);
+static SCRATCH_POOL_HITS: AtomicU64 = AtomicU64::new(0);
+static SCRATCH_POOL_MISSES: AtomicU64 = AtomicU64::new(0);
+static SCRATCH_POOL_EVICTS: AtomicU64 = AtomicU64::new(0);
 
 const ASYNC_RING_SLOTS: usize = 4;
 
@@ -259,13 +287,19 @@ pub fn async_compute_enabled() -> bool {
     })
 }
 
-/// Stage 0 counters for GPU detile submissions (incl. async `COMPUTE` ring).
+/// Stage 0 counters for GPU detile submissions (incl. async `COMPUTE` ring,
+/// bounds safety guard, VRAM headroom fallback, and scratch pool efficiency).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AsyncDetileStats {
     pub gpu_detile_batches: u64,
     pub gpu_detile_async_batches: u64,
     pub gpu_detile_async_dispatches: u64,
     pub gpu_detile_async_fallbacks: u64,
+    pub bounds_rejected: u64,
+    pub vram_pressure_fallbacks: u64,
+    pub scratch_pool_hits: u64,
+    pub scratch_pool_misses: u64,
+    pub scratch_pool_evicts: u64,
 }
 
 #[inline]
@@ -280,6 +314,11 @@ pub fn async_stats() -> AsyncDetileStats {
         gpu_detile_async_batches: ASYNC_BATCHES.load(Relaxed),
         gpu_detile_async_dispatches: ASYNC_DISPATCHES.load(Relaxed),
         gpu_detile_async_fallbacks: ASYNC_FALLBACKS.load(Relaxed),
+        bounds_rejected: BOUNDS_REJECTED.load(Relaxed),
+        vram_pressure_fallbacks: VRAM_PRESSURE_FALLBACKS.load(Relaxed),
+        scratch_pool_hits: SCRATCH_POOL_HITS.load(Relaxed),
+        scratch_pool_misses: SCRATCH_POOL_MISSES.load(Relaxed),
+        scratch_pool_evicts: SCRATCH_POOL_EVICTS.load(Relaxed),
     }
 }
 
@@ -297,8 +336,16 @@ fn log_async_stats(batches: u64, dispatches: u64, fallbacks: u64, force_fallback
                 .is_ok()
         {
             tracing::info!(
-                "gpu_detile: gpu_detile_batches={} gpu_detile_async_batches={} gpu_detile_async_dispatches={} gpu_detile_async_fallbacks={}",
-                total, batches, dispatches, fallbacks
+                "gpu_detile: gpu_detile_batches={} gpu_detile_async_batches={} gpu_detile_async_dispatches={} gpu_detile_async_fallbacks={} bounds_rejected={} vram_pressure_fallbacks={} scratch_hits={} scratch_misses={} scratch_evicts={}",
+                total,
+                batches,
+                dispatches,
+                fallbacks,
+                BOUNDS_REJECTED.load(Relaxed),
+                VRAM_PRESSURE_FALLBACKS.load(Relaxed),
+                SCRATCH_POOL_HITS.load(Relaxed),
+                SCRATCH_POOL_MISSES.load(Relaxed),
+                SCRATCH_POOL_EVICTS.load(Relaxed),
             );
         }
     }
@@ -581,11 +628,14 @@ cbuffer Params : register(b0) {
     uint dst_base;
     uint pat_y_off;
     uint pat_z_off;
+    uint src_limit;
+    uint dst_limit;
 };
 
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
     if (id.x >= width || id.y >= height || id.z >= depth) return;
+    if (tiled_base > src_limit) return;
 
     uint z_idx = first_slice + id.z;
     uint slice = thick != 0u ? (z_idx >> bd_log2) : z_idx;
@@ -594,9 +644,14 @@ void main(uint3 id : SV_DispatchThreadID) {
     uint x_t = id.x + tail_x;
     uint y_t = id.y + tail_y;
 
-    uint pat_x = Src.Load((x_t & ((1u << bw_log2) - 1u)) << 2);
-    uint pat_y = Src.Load(pat_y_off + ((y_t & ((1u << bh_log2) - 1u)) << 2));
-    uint pat_z = Src.Load(pat_z_off + (inner << 2));
+    uint pat_x_off = (x_t & ((1u << bw_log2) - 1u)) << 2;
+    uint pat_y_idx = pat_y_off + ((y_t & ((1u << bh_log2) - 1u)) << 2);
+    uint pat_z_idx = pat_z_off + (inner << 2);
+    if (pat_x_off + 4u > tiled_base || pat_y_idx + 4u > tiled_base || pat_z_idx + 4u > tiled_base) return;
+
+    uint pat_x = Src.Load(pat_x_off);
+    uint pat_y = Src.Load(pat_y_idx);
+    uint pat_z = Src.Load(pat_z_idx);
 
     uint row_blocks = (y_t >> bh_log2) * pitch_blocks;
     uint row_off = (row_blocks << log2_align) + (pat_y | pat_z);
@@ -605,11 +660,15 @@ void main(uint3 id : SV_DispatchThreadID) {
     uint src_off = tiled_base + slice * slice_size + mip_offset + row_off + col_off;
     uint dst_off = dst_base + id.z * depth_pitch + id.y * row_pitch + id.x * elem_bytes;
 
+    // Root SRV/UAV have zero hardware bounds checks: guard strictly before any load/store.
+    if (src_off > src_limit || elem_bytes > src_limit - src_off) return;
+    if (dst_off > dst_limit || elem_bytes > dst_limit - dst_off) return;
+
     if (elem_bytes == 16u) {
         Dst.Store4(dst_off, Src.Load4(src_off));
     } else if (elem_bytes == 8u) {
         Dst.Store2(dst_off, Src.Load2(src_off));
-    } else {
+    } else if (elem_bytes == 4u) {
         Dst.Store(dst_off, Src.Load(src_off));
     }
 }
@@ -622,10 +681,14 @@ RWByteAddressBuffer Dst : register(u0);
 cbuffer BatchParams : register(b0) {
     uint jobs_base;
     uint job_count;
+    uint src_limit;
+    uint dst_limit;
 };
 
 [numthreads(8, 8, 1)]
 void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
+    if (job_count == 0u || jobs_base > src_limit || job_count > (src_limit - jobs_base) / 96u) return;
+
     uint g = gid.x;
     uint lo = 0u;
     uint hi = job_count;
@@ -639,11 +702,15 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
         }
     }
     uint jb = jobs_base + lo * 96u;
+    if (jb > src_limit || 96u > src_limit - jb) return;
+
     uint gx = Src.Load(jb + 84u);
     uint gy = Src.Load(jb + 88u);
     uint start_g = Src.Load(jb + 92u);
-    uint local_g = g - start_g;
+    if (g < start_g) return;
     uint gxy = gx * gy;
+    if (gxy == 0u) return;
+    uint local_g = g - start_g;
     uint gz_idx = local_g / gxy;
     uint rem = local_g - gz_idx * gxy;
     uint gy_idx = rem / gx;
@@ -680,6 +747,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
     uint tiled_base = p4.y;
     uint dst_base = p4.z;
     uint pat_y_off = p4.w;
+    if (tiled_base > src_limit) return;
 
     uint z_idx = first_slice + id.z;
     uint slice = thick != 0u ? (z_idx >> bd_log2) : z_idx;
@@ -688,9 +756,14 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
     uint x_t = id.x + tail_x;
     uint y_t = id.y + tail_y;
 
-    uint pat_x = Src.Load((x_t & ((1u << bw_log2) - 1u)) << 2);
-    uint pat_y = Src.Load(pat_y_off + ((y_t & ((1u << bh_log2) - 1u)) << 2));
-    uint pat_z = Src.Load(pat_z_off + (inner << 2));
+    uint pat_x_off = (x_t & ((1u << bw_log2) - 1u)) << 2;
+    uint pat_y_idx = pat_y_off + ((y_t & ((1u << bh_log2) - 1u)) << 2);
+    uint pat_z_idx = pat_z_off + (inner << 2);
+    if (pat_x_off + 4u > tiled_base || pat_y_idx + 4u > tiled_base || pat_z_idx + 4u > tiled_base) return;
+
+    uint pat_x = Src.Load(pat_x_off);
+    uint pat_y = Src.Load(pat_y_idx);
+    uint pat_z = Src.Load(pat_z_idx);
 
     uint row_blocks = (y_t >> bh_log2) * pitch_blocks;
     uint row_off = (row_blocks << log2_align) + (pat_y | pat_z);
@@ -699,11 +772,15 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
     uint src_off = tiled_base + slice * slice_size + mip_offset + row_off + col_off;
     uint dst_off = dst_base + id.z * depth_pitch + id.y * row_pitch + id.x * elem_bytes;
 
+    // Root SRV/UAV have zero hardware bounds checks: guard strictly before any load/store.
+    if (src_off > src_limit || elem_bytes > src_limit - src_off) return;
+    if (dst_off > dst_limit || elem_bytes > dst_limit - dst_off) return;
+
     if (elem_bytes == 16u) {
         Dst.Store4(dst_off, Src.Load4(src_off));
     } else if (elem_bytes == 8u) {
         Dst.Store2(dst_off, Src.Load2(src_off));
-    } else {
+    } else if (elem_bytes == 4u) {
         Dst.Store(dst_off, Src.Load(src_off));
     }
 }
@@ -722,7 +799,7 @@ fn compile_hlsl(source: &str, name: windows::core::PCSTR) -> windows::core::Resu
             None,
             s!("main"),
             s!("cs_5_1"),
-            0,
+            D3DCOMPILE_OPTIMIZATION_LEVEL3,
             0,
             &mut code,
             Some(&mut errors),
@@ -758,7 +835,7 @@ fn make_pipeline(device: &ID3D12Device) -> windows::core::Result<Pipeline> {
     let root = crate::host::root_signature_from_params(
         device,
         &[
-            crate::host::root_param_constants(0, 21),
+            crate::host::root_param_constants(0, 23),
             crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, 0),
             crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 0),
         ],
@@ -766,7 +843,7 @@ fn make_pipeline(device: &ID3D12Device) -> windows::core::Result<Pipeline> {
     let batch_root = crate::host::root_signature_from_params(
         device,
         &[
-            crate::host::root_param_constants(0, 2),
+            crate::host::root_param_constants(0, 4),
             crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, 0),
             crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 0),
         ],
@@ -813,6 +890,17 @@ fn pipeline(device: &ID3D12Device) -> Option<&'static Pipeline> {
     .as_ref()
 }
 
+/// Pure VRAM headroom gate: rejects GPU detile staging when local VRAM usage
+/// is at/above `target` or has less than [`MIN_VRAM_HEADROOM_BYTES`] remaining
+/// under `budget`, falling back cleanly to zero-VRAM CPU detile + `COPY_STREAM` DMA.
+#[inline]
+fn vram_headroom_allows(used: u64, budget: u64, target: u64) -> bool {
+    if budget == 0 {
+        return true;
+    }
+    used < target && budget.saturating_sub(used) >= MIN_VRAM_HEADROOM_BYTES
+}
+
 /// Whether `layout` and the batch sizes are eligible for GPU compute detiling.
 pub(crate) fn eligible(
     layout: &Layout,
@@ -844,6 +932,12 @@ pub(crate) fn eligible(
     if pats[0].len() != bw as usize || pats[1].len() != bh as usize || pats[2].len() != bd as usize {
         return false;
     }
+    if let Some(fig) = crate::cardmem::figures()
+        && !vram_headroom_allows(fig.used, fig.budget, fig.target())
+    {
+        VRAM_PRESSURE_FALLBACKS.fetch_add(1, Relaxed);
+        return false;
+    }
     let Some(host) = crate::host::host() else {
         return false;
     };
@@ -873,7 +967,8 @@ pub(crate) fn pattern_header(layout: &Layout) -> (u32, u32, u32) {
     (pat_y_off, pat_z_off, tiled_base)
 }
 
-/// Writes `[pat_x, pat_y, pat_z, zero-pad, tiled_bytes]` into upload memory at `dst`.
+/// Writes `[pat_x, pat_y, pat_z, zero-pad, tiled_bytes]` into upload memory at `dst`
+/// and flushes the writing core's WC store buffers so PCIe reads observe every byte.
 ///
 /// # Safety
 /// `dst` must point to at least `tiled_base as usize + tiled_bytes.len().next_multiple_of(4)`
@@ -895,6 +990,7 @@ pub(crate) unsafe fn write_upload_pack(layout: &Layout, tiled_bytes: &[u8], dst:
             std::ptr::write_bytes(dst.add(tiled_base as usize + tiled_bytes.len()), 0, 4 - rem);
         }
     }
+    flush_wc_fence();
     (pat_y_off, pat_z_off, tiled_base)
 }
 
@@ -920,7 +1016,8 @@ pub(crate) fn pack_layout_for_jobs(tiled_base: u32, tiled_len: usize, jobs: &[Jo
     (jobs_off + table_bytes, Some((jobs_off as u32, total_groups as u32)))
 }
 
-/// Writes the packed `BATCH_JOB_WORDS` table for `jobs` at `dst.add(jobs_base)`.
+/// Writes the packed `BATCH_JOB_WORDS` table for `jobs` at `dst.add(jobs_base)`
+/// and flushes the writing core's WC store buffers.
 ///
 /// # Safety
 /// `dst.add(jobs_base)` must have at least `jobs.len() * BATCH_JOB_BYTES` writable bytes.
@@ -940,10 +1037,18 @@ pub(crate) unsafe fn write_batch_jobs(jobs: &[Job], dst: *mut u8, jobs_base: u32
         cursor += BATCH_JOB_BYTES;
         group_start += j.groups[0] * j.groups[1] * j.groups[2];
     }
+    flush_wc_fence();
+}
+
+#[inline]
+fn reject_bounds() -> Option<Job> {
+    BOUNDS_REJECTED.fetch_add(1, Relaxed);
+    None
 }
 
 /// Builds a compute dispatch [`Job`] for one subresource `(mip, slice)` of `layout`.
-/// Returns `None` if bounds/overflow checks fail (caller falls back to CPU detile).
+/// Strictly validates every layout, footprint, alignment, and worst-case source/destination
+/// byte bound before emitting a job (returns `None` so caller falls back cleanly to CPU detile).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_job(
     layout: &Layout,
@@ -956,45 +1061,166 @@ pub(crate) fn build_job(
     pat_z_off: u32,
     tiled_base: u32,
 ) -> Option<Job> {
+    if !layout.addressable() || layout.desc.swizzle == Swizzle::LINEAR {
+        return reject_bounds();
+    }
+    let elem = layout.desc.element_bytes;
+    if !matches!(elem, 4 | 8 | 16) {
+        return reject_bounds();
+    }
     let m = layout.mips.get(mip as usize)?;
     if m.width == 0 || m.height == 0 || m.depth == 0 {
-        return None;
+        return reject_bounds();
     }
     let first_slice = if layout.desc.dimension == Dimension::Tex3d {
         if slice != 0 {
-            return None;
+            return reject_bounds();
         }
         0
     } else {
         if slice >= layout.slices {
-            return None;
+            return reject_bounds();
         }
         slice
     };
-    if (src_len as u64) < layout.bytes_from(mip) {
-        return None;
+    let [bw, bh, bd] = layout.block;
+    if !bw.is_power_of_two()
+        || !bh.is_power_of_two()
+        || !bd.is_power_of_two()
+        || !layout.alignment.is_power_of_two()
+    {
+        return reject_bounds();
     }
+    let pats = layout.patterns();
+    if pats[0].len() != bw as usize || pats[1].len() != bh as usize || pats[2].len() != bd as usize {
+        return reject_bounds();
+    }
+    if (src_len as u64) < layout.bytes_from(mip) {
+        return reject_bounds();
+    }
+    let row_bytes = m.width.checked_mul(elem)?;
     let row_pitch = footprint.Footprint.RowPitch;
+    if row_pitch < row_bytes
+        || rows < m.height
+        || footprint.Footprint.Depth < m.depth
+        || row_pitch % elem != 0
+        || tiled_base % 16 != 0
+    {
+        return reject_bounds();
+    }
     let depth_pitch = row_pitch.checked_mul(rows)?;
     let dst_base = u32::try_from(footprint.Offset).ok()?;
+    if dst_base % elem != 0 {
+        return reject_bounds();
+    }
     let slice_size = u32::try_from(layout.slice_size).ok()?;
     let mip_offset = u32::try_from(m.offset).ok()?;
-    if row_pitch % 4 != 0 || dst_base % 4 != 0 {
-        return None;
+    if slice_size % 4 != 0 || mip_offset % 4 != 0 {
+        return reject_bounds();
     }
-    let [bw, bh, bd] = layout.block;
-    let (tail_x, tail_y) = m.tail.map_or((0, 0), |t| (t.x, t.y));
+    let (tail_x, tail_y) = match m.tail {
+        Some(t) => {
+            if t.x.checked_add(m.width).is_none_or(|e| e > bw)
+                || t.y.checked_add(m.height).is_none_or(|e| e > bh)
+            {
+                return reject_bounds();
+            }
+            (t.x, t.y)
+        }
+        None => {
+            if m.pitch % bw != 0 || m.width > m.pitch {
+                return reject_bounds();
+            }
+            (0, 0)
+        }
+    };
     let pitch_blocks = m.pitch / bw;
+    let bw_log2 = bw.trailing_zeros();
+    let bh_log2 = bh.trailing_zeros();
+    let bd_log2 = bd.trailing_zeros();
+    let log2_align = layout.alignment.trailing_zeros();
+
+    // Verify pattern table header offsets fit inside `tiled_base`.
+    let px_end = (pats[0].len() as u32).checked_mul(4)?;
+    let py_end = pat_y_off.checked_add((pats[1].len() as u32).checked_mul(4)?)?;
+    let pz_end = pat_z_off.checked_add((pats[2].len() as u32).checked_mul(4)?)?;
+    if px_end > tiled_base || py_end > tiled_base || pz_end > tiled_base {
+        return reject_bounds();
+    }
+
+    // Exact worst-case source byte end across all `(x, y, z)` in this job.
+    let max_z_idx = first_slice.checked_add(m.depth - 1)?;
+    let max_slice = if layout.thick { max_z_idx >> bd_log2 } else { max_z_idx };
+    if max_slice >= layout.slices {
+        return reject_bounds();
+    }
+    let max_x_t = (m.width - 1).checked_add(tail_x)?;
+    let max_y_t = (m.height - 1).checked_add(tail_y)?;
+    let max_row_blocks = u64::from(max_y_t >> bh_log2).checked_mul(u64::from(pitch_blocks))?;
+    let max_col_blocks = u64::from(max_x_t >> bw_log2);
+    let max_block_off = max_row_blocks
+        .checked_add(max_col_blocks)?
+        .checked_shl(log2_align)?;
+    let max_pat_x = if m.width >= bw {
+        pats[0].iter().copied().max().unwrap_or(0)
+    } else {
+        (0..m.width)
+            .map(|x| pats[0][((x + tail_x) & (bw - 1)) as usize])
+            .max()
+            .unwrap_or(0)
+    };
+    let max_pat_y = if m.height >= bh {
+        pats[1].iter().copied().max().unwrap_or(0)
+    } else {
+        (0..m.height)
+            .map(|y| pats[1][((y + tail_y) & (bh - 1)) as usize])
+            .max()
+            .unwrap_or(0)
+    };
+    let max_pat_z = if layout.thick {
+        if m.depth >= bd {
+            pats[2].iter().copied().max().unwrap_or(0)
+        } else {
+            (0..m.depth)
+                .map(|z| pats[2][((first_slice + z) & (bd - 1)) as usize])
+                .max()
+                .unwrap_or(0)
+        }
+    } else {
+        pats[2][0]
+    };
+    // `pat_y` and `pat_z` occupy disjoint bitfields, so `(max_pat_y | max_pat_z)` upper-bounds `pat_y | pat_z`.
+    let max_intra = u64::from(max_pat_x).checked_add(u64::from(max_pat_y | max_pat_z))?;
+    let max_src_rel = u64::from(max_slice)
+        .checked_mul(u64::from(slice_size))?
+        .checked_add(u64::from(mip_offset))?
+        .checked_add(max_block_off)?
+        .checked_add(max_intra)?;
+    let max_src_rel_end = max_src_rel.checked_add(u64::from(elem))?;
+    let max_src_abs_end = u64::from(tiled_base).checked_add(max_src_rel_end)?;
+    if max_src_rel_end > src_len as u64 || max_src_abs_end > u64::from(u32::MAX) {
+        return reject_bounds();
+    }
+
+    // Exact worst-case destination byte end inside `scratch` slice (`<= u32::MAX`).
+    let max_dst_end = u64::from(dst_base)
+        .checked_add(u64::from(m.depth - 1).checked_mul(u64::from(depth_pitch))?)?
+        .checked_add(u64::from(m.height - 1).checked_mul(u64::from(row_pitch))?)?
+        .checked_add(u64::from(row_bytes))?;
+    if max_dst_end > u64::from(u32::MAX) {
+        return reject_bounds();
+    }
+
     let params = [
         m.width,
         m.height,
         m.depth,
         first_slice,
-        layout.desc.element_bytes,
-        bw.trailing_zeros(),
-        bh.trailing_zeros(),
-        bd.trailing_zeros(),
-        layout.alignment.trailing_zeros(),
+        elem,
+        bw_log2,
+        bh_log2,
+        bd_log2,
+        log2_align,
         u32::from(layout.thick),
         slice_size,
         mip_offset,
@@ -1010,31 +1236,138 @@ pub(crate) fn build_job(
     ];
     let groups = [m.width.div_ceil(8), m.height.div_ceil(8), m.depth];
     if groups[0] > 65535 || groups[1] > 65535 || groups[2] > 65535 {
-        return None;
+        return reject_bounds();
     }
     Some(Job { params, groups })
 }
 
-struct ScratchEntry {
+struct ScratchEntry<T = ID3D12Resource> {
     ready_after: u64,
+    compute_ready_after: u64,
     size: u64,
-    state: D3D12_RESOURCE_STATES,
-    buffer: ID3D12Resource,
+    buffer: T,
+}
+
+/// Size-classed, eviction-aware staging pool core (pure & unit-testable without a GPU).
+struct ScratchPoolCore<T> {
+    entries: Vec<ScratchEntry<T>>,
+}
+
+impl<T> ScratchPoolCore<T> {
+    const fn new() -> Self {
+        Self { entries: Vec::new() }
+    }
+
+    fn take(&mut self, want: u64, completed_submission: u64, completed_compute: u64) -> Option<(T, u64)> {
+        let mut best: Option<usize> = None;
+        for (i, e) in self.entries.iter().enumerate() {
+            if e.ready_after <= completed_submission
+                && e.compute_ready_after <= completed_compute
+                && e.size >= want
+                && best.is_none_or(|b| e.size < self.entries[b].size)
+            {
+                best = Some(i);
+            }
+        }
+        best.map(|i| {
+            let e = self.entries.swap_remove(i);
+            (e.buffer, e.size)
+        })
+    }
+
+    /// Inserts `(buffer, size)` into the pool up to `(budget, max_entries)`, evicting
+    /// smallest entries first so small buffers never poison the pool against larger ones.
+    /// Returns evicted `(buffer, size)` items to reap outside the pool lock.
+    fn put(
+        &mut self,
+        buffer: T,
+        size: u64,
+        ready_after: u64,
+        compute_ready_after: u64,
+        budget: u64,
+        max_entries: usize,
+    ) -> Vec<(T, u64)> {
+        let mut evicted = Vec::new();
+        if size > budget || max_entries == 0 {
+            evicted.push((buffer, size));
+            return evicted;
+        }
+        let mut total: u64 = self.entries.iter().map(|e| e.size).sum();
+        while !self.entries.is_empty()
+            && (self.entries.len() >= max_entries || total.saturating_add(size) > budget)
+        {
+            // Evict the smallest pooled buffer first (ties: oldest `ready_after`).
+            let victim = (0..self.entries.len())
+                .min_by_key(|&i| (self.entries[i].size, self.entries[i].ready_after))
+                .unwrap();
+            let e = self.entries.swap_remove(victim);
+            total = total.saturating_sub(e.size);
+            evicted.push((e.buffer, e.size));
+        }
+        if total.saturating_add(size) <= budget && self.entries.len() < max_entries {
+            self.entries.push(ScratchEntry {
+                ready_after,
+                compute_ready_after,
+                size,
+                buffer,
+            });
+        } else {
+            evicted.push((buffer, size));
+        }
+        evicted
+    }
 }
 
 // SAFETY: D3D12 resources are free-threaded; entries are guarded by `SCRATCH_POOL`.
-unsafe impl Send for ScratchEntry {}
+unsafe impl Send for ScratchEntry<ID3D12Resource> {}
 
-static SCRATCH_POOL: Mutex<Vec<ScratchEntry>> = Mutex::new(Vec::new());
+static SCRATCH_POOL: Mutex<ScratchPoolCore<ID3D12Resource>> = Mutex::new(ScratchPoolCore::new());
+/// Per-resource async `COMPUTE` fence values tracked between `submit_async_compute`
+/// and `return_scratch` so a failed `queue_wait` never recycles an in-flight buffer.
+static SCRATCH_COMPUTE_FENCES: Mutex<Vec<(usize, u64)>> = Mutex::new(Vec::new());
+
+fn record_scratch_compute_fence(scratch: &ID3D12Resource, fence_val: u64) {
+    let key = scratch.as_raw() as usize;
+    let mut map = SCRATCH_COMPUTE_FENCES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(entry) = map.iter_mut().find(|(k, _)| *k == key) {
+        entry.1 = entry.1.max(fence_val);
+    } else {
+        map.push((key, fence_val));
+    }
+}
+
+fn take_scratch_compute_fence(scratch: &ID3D12Resource) -> u64 {
+    let key = scratch.as_raw() as usize;
+    let mut map = SCRATCH_COMPUTE_FENCES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(pos) = map.iter().position(|(k, _)| *k == key) {
+        map.swap_remove(pos).1
+    } else {
+        0
+    }
+}
+
+/// Power-of-two size class rounding (`256 KiB ..= 64 MiB`) so consecutive batches
+/// coalesce onto a small set of reusable staging slabs instead of thrashing allocations.
+#[inline]
+fn scratch_size_class(min_bytes: u64) -> u64 {
+    if min_bytes <= 256 * 1024 {
+        256 * 1024
+    } else if min_bytes <= MAX_OP_BYTES {
+        min_bytes.next_power_of_two()
+    } else {
+        min_bytes.next_multiple_of(4 * 1024 * 1024)
+    }
+}
 
 /// Right-sizes scratch allocations by VRAM tier: avoids forcing an `8 MiB` floor
 /// per in-flight batch on `< 20 GiB` GPUs while keeping the `8 MiB` pool slab on `>= 20 GiB`.
 #[inline]
 fn scratch_alloc_bytes(want: u64, adapter_vram: u64) -> u64 {
+    let classed = scratch_size_class(want);
     if adapter_vram >= HIGH_VRAM_POOL_THRESHOLD {
-        want.max(8 * 1024 * 1024)
+        classed.max(8 * 1024 * 1024)
     } else {
-        want
+        classed
     }
 }
 
@@ -1084,38 +1417,35 @@ pub(crate) fn take_scratch(
     completed_submission: u64,
 ) -> Option<(ID3D12Resource, u64, D3D12_RESOURCE_STATES)> {
     let want = min_bytes.next_multiple_of(64 * 1024).max(256 * 1024);
+    let completed_compute = crate::gpu_decomp::shared_compute_completed_value();
     {
         let mut pool = SCRATCH_POOL.lock().unwrap_or_else(|e| e.into_inner());
-        let mut best: Option<usize> = None;
-        for (i, e) in pool.iter().enumerate() {
-            if e.ready_after <= completed_submission && e.size >= want {
-                if best.is_none_or(|b| e.size < pool[b].size) {
-                    best = Some(i);
-                }
-            }
-        }
-        if let Some(i) = best {
-            let e = pool.swap_remove(i);
+        if let Some((buf, size)) = pool.take(want, completed_submission, completed_compute) {
+            SCRATCH_POOL_HITS.fetch_add(1, Relaxed);
             // D3D12 buffers automatically decay back to `COMMON` when their prior
-            // submission finishes (`e.ready_after <= completed_submission`).
-            return Some((e.buffer, e.size, D3D12_RESOURCE_STATE_COMMON));
+            // submission finishes (`ready_after <= completed_submission` and
+            // `compute_ready_after <= completed_compute`).
+            return Some((buf, size, D3D12_RESOURCE_STATE_COMMON));
         }
     }
+    SCRATCH_POOL_MISSES.fetch_add(1, Relaxed);
     let vram = crate::host::host().map_or(0, |h| h.adapter_memory());
     alloc_scratch(device, scratch_alloc_bytes(want, vram))
 }
 
 /// Returns a staging buffer to the pool after submission `submission` finishes.
-pub(crate) fn return_scratch(buffer: ID3D12Resource, size: u64, state: D3D12_RESOURCE_STATES, submission: u64) {
+pub(crate) fn return_scratch(buffer: ID3D12Resource, size: u64, _state: D3D12_RESOURCE_STATES, submission: u64) {
     let budget = pool_budget_bytes();
-    let mut pool = SCRATCH_POOL.lock().unwrap_or_else(|e| e.into_inner());
-    let current_bytes: u64 = pool.iter().map(|e| e.size).sum();
-    if current_bytes.saturating_add(size) <= budget {
-        pool.push(ScratchEntry { ready_after: submission, size, state, buffer });
-    } else {
-        // Drop off-thread via reaper with real byte charge (caller retains ref until submission completes).
-        drop(pool);
-        crate::host::reap_now(usize::try_from(size).unwrap_or(usize::MAX), buffer);
+    let compute_ready_after = take_scratch_compute_fence(&buffer);
+    let evicted = {
+        let mut pool = SCRATCH_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        pool.put(buffer, size, submission, compute_ready_after, budget, MAX_POOL_ENTRIES)
+    };
+    if !evicted.is_empty() {
+        SCRATCH_POOL_EVICTS.fetch_add(evicted.len() as u64, Relaxed);
+        for (buf, sz) in evicted {
+            crate::host::reap_now(usize::try_from(sz).unwrap_or(usize::MAX), buf);
+        }
     }
 }
 
@@ -1140,6 +1470,7 @@ unsafe fn record_batch_dispatches(
     let mut dispatch_count = 0u64;
     unsafe {
         let scratch_gpu = scratch.GetGPUVirtualAddress();
+        let scratch_cap = scratch.GetDesc().Width;
         // Track which compute PSO is bound (`0` = none, `1` = single-job, `2` = batched)
         // so consecutive batches share PSO + root signature state without redundant binds.
         let use_fused = fused_detile_enabled();
@@ -1149,6 +1480,13 @@ unsafe fn record_batch_dispatches(
         let mut fallback_jobs = 0u64;
         let mut bound_mode = 0u8;
         for (batch, &slice_base) in batches.iter().zip(&offsets) {
+            let src_avail = batch.src_buffer.capacity_bytes().saturating_sub(batch.src_offset);
+            let dst_avail = batch.dst_total.min(scratch_cap.saturating_sub(slice_base));
+            if src_avail == 0 || dst_avail == 0 {
+                continue;
+            }
+            let src_limit = u32::try_from(src_avail).unwrap_or(u32::MAX);
+            let dst_limit = u32::try_from(dst_avail).unwrap_or(u32::MAX);
             let src_gpu = batch.src_buffer.resource().GetGPUVirtualAddress() + batch.src_offset;
             if use_fused && let Some((jobs_base, total_groups)) = batch.batch_table {
                 if bound_mode != 2 {
@@ -1156,8 +1494,8 @@ unsafe fn record_batch_dispatches(
                     list.SetPipelineState(&pipe.batch_pso);
                     bound_mode = 2;
                 }
-                let constants = [jobs_base, batch.jobs.len() as u32];
-                list.SetComputeRoot32BitConstants(0, 2, constants.as_ptr().cast(), 0);
+                let constants = [jobs_base, batch.jobs.len() as u32, src_limit, dst_limit];
+                list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
                 list.SetComputeRootShaderResourceView(1, src_gpu);
                 list.SetComputeRootUnorderedAccessView(2, scratch_gpu + slice_base);
                 list.Dispatch(total_groups, 1, 1);
@@ -1174,8 +1512,12 @@ unsafe fn record_batch_dispatches(
                 }
                 list.SetComputeRootShaderResourceView(1, src_gpu);
                 list.SetComputeRootUnorderedAccessView(2, scratch_gpu + slice_base);
+                let mut constants = [0u32; 23];
+                constants[21] = src_limit;
+                constants[22] = dst_limit;
                 for job in &batch.jobs {
-                    list.SetComputeRoot32BitConstants(0, 21, job.params.as_ptr().cast(), 0);
+                    constants[..21].copy_from_slice(&job.params);
+                    list.SetComputeRoot32BitConstants(0, 23, constants.as_ptr().cast(), 0);
                     list.Dispatch(job.groups[0], job.groups[1], job.groups[2]);
                     fallback_jobs += 1;
                     dispatch_count += 1;
@@ -1263,11 +1605,13 @@ pub(crate) unsafe fn submit_async_compute(
         (offsets, dispatch_count)
     };
     // Flush write-combined upload buffers before submitting on the async COMPUTE queue.
+    flush_wc_fence();
     crate::heapfeed::flush_wc();
     let Some((fence, val)) = crate::gpu_decomp::submit_shared_compute_list(device, &slot.list) else {
         note_async_fallback();
         return None;
     };
+    record_scratch_compute_fence(scratch, val);
     slot.fence = Some(fence.clone());
     slot.fence_value = val;
     DETILE_BATCHES.fetch_add(1, Relaxed);
@@ -1295,8 +1639,18 @@ pub(crate) unsafe fn record_dispatches(
     batches: &[&Batch],
 ) -> Option<Vec<u64>> {
     let pipe = pipeline(device)?;
+    flush_wc_fence();
     let offsets = unsafe {
-        if scratch_state != D3D12_RESOURCE_STATE_COMMON && scratch_state != D3D12_RESOURCE_STATE_UNORDERED_ACCESS {
+        if scratch_state == D3D12_RESOURCE_STATE_COMMON {
+            crate::barriers::transition_buffer_enhanced(
+                list,
+                scratch,
+                crate::barriers::SYNC_NONE,
+                crate::barriers::SYNC_COMPUTE_SHADING,
+                D3D12_BARRIER_ACCESS_NO_ACCESS.0 as u32,
+                crate::barriers::ACCESS_UNORDERED_ACCESS,
+            );
+        } else if scratch_state != D3D12_RESOURCE_STATE_UNORDERED_ACCESS {
             let (before_sync, before_access, _) = crate::barriers::state_to_barrier_sync_access_layout(scratch_state);
             crate::barriers::transition_buffer_enhanced(
                 list,
@@ -1324,6 +1678,11 @@ pub(crate) unsafe fn record_dispatches(
             tracing::info!(
                 gpu_detile_batches = total,
                 gpu_detile_async_batches = ASYNC_BATCHES.load(Relaxed),
+                bounds_rejected = BOUNDS_REJECTED.load(Relaxed),
+                vram_pressure_fallbacks = VRAM_PRESSURE_FALLBACKS.load(Relaxed),
+                scratch_hits = SCRATCH_POOL_HITS.load(Relaxed),
+                scratch_misses = SCRATCH_POOL_MISSES.load(Relaxed),
+                scratch_evicts = SCRATCH_POOL_EVICTS.load(Relaxed),
                 "gpu_detile: inline DIRECT batch dispatched"
             );
         }
@@ -1336,9 +1695,9 @@ mod tests {
     use super::*;
     use larp_formats::texture::{Desc, Dimension, Layout, Swizzle};
 
-    /// Software mirror of `SOURCE` HLSL shader so we can verify bit-for-bit equality
-    /// against `Layout::detile` without requiring a GPU device in unit tests.
-    fn emulate_shader(src: &[u8], dst: &mut [u8], job: &Job) {
+    /// Software mirror of bounded `SOURCE` HLSL shader so we verify bit-for-bit
+    /// equality against `Layout::detile` and shader bounds guards without a GPU.
+    fn emulate_shader_bounded(src: &[u8], dst: &mut [u8], job: &Job, src_limit: u32, dst_limit: u32) {
         let p = &job.params;
         let (width, height, depth, first_slice, elem_bytes) = (p[0], p[1], p[2], p[3], p[4]);
         let (bw_log2, bh_log2, bd_log2, log2_align, thick) = (p[5], p[6], p[7], p[8], p[9]);
@@ -1354,21 +1713,153 @@ mod tests {
         for z in 0..depth {
             for y in 0..height {
                 for x in 0..width {
+                    if tiled_base > src_limit {
+                        continue;
+                    }
+                    let z_idx = first_slice.wrapping_add(z);
+                    let slice = if thick != 0 { z_idx >> bd_log2 } else { z_idx };
+                    let inner = if thick != 0 { z_idx & ((1u32 << bd_log2) - 1) } else { 0 };
+                    let x_t = x.wrapping_add(tail_x);
+                    let y_t = y.wrapping_add(tail_y);
+                    let pat_x_off = (x_t & ((1u32 << bw_log2) - 1)) << 2;
+                    let pat_y_idx = pat_y_off.wrapping_add((y_t & ((1u32 << bh_log2) - 1)) << 2);
+                    let pat_z_idx = pat_z_off.wrapping_add(inner << 2);
+                    if pat_x_off + 4 > tiled_base || pat_y_idx + 4 > tiled_base || pat_z_idx + 4 > tiled_base {
+                        continue;
+                    }
+                    let pat_x = load_u32(pat_x_off);
+                    let pat_y = load_u32(pat_y_idx);
+                    let pat_z = load_u32(pat_z_idx);
+                    let row_blocks = (y_t >> bh_log2).wrapping_mul(pitch_blocks);
+                    let row_off = (row_blocks << log2_align).wrapping_add(pat_y | pat_z);
+                    let col_off = ((x_t >> bw_log2) << log2_align).wrapping_add(pat_x);
+                    let src_off = tiled_base
+                        .wrapping_add(slice.wrapping_mul(slice_size))
+                        .wrapping_add(mip_offset)
+                        .wrapping_add(row_off)
+                        .wrapping_add(col_off);
+                    let dst_off = dst_base
+                        .wrapping_add(z.wrapping_mul(depth_pitch))
+                        .wrapping_add(y.wrapping_mul(row_pitch))
+                        .wrapping_add(x.wrapping_mul(elem_bytes));
+                    if src_off > src_limit || elem_bytes > src_limit - src_off {
+                        continue;
+                    }
+                    if dst_off > dst_limit || elem_bytes > dst_limit - dst_off {
+                        continue;
+                    }
+                    let s = src_off as usize;
+                    let d = dst_off as usize;
+                    dst[d..d + elem_bytes as usize].copy_from_slice(&src[s..s + elem_bytes as usize]);
+                }
+            }
+        }
+    }
+
+    fn emulate_shader(src: &[u8], dst: &mut [u8], job: &Job) {
+        emulate_shader_bounded(src, dst, job, src.len() as u32, dst.len() as u32);
+    }
+
+    /// Software mirror of `BATCH_SOURCE` HLSL shader (`Dispatch(total_groups, 1, 1)`).
+    fn emulate_batch_shader(
+        src: &[u8],
+        dst: &mut [u8],
+        jobs_base: u32,
+        job_count: u32,
+        total_groups: u32,
+        src_limit: u32,
+        dst_limit: u32,
+    ) {
+        if job_count == 0 || jobs_base > src_limit || job_count > (src_limit - jobs_base) / 96 {
+            return;
+        }
+        let load_u32 = |off: u32| -> u32 {
+            let i = off as usize;
+            u32::from_le_bytes(src[i..i + 4].try_into().unwrap())
+        };
+        for g in 0..total_groups {
+            let mut lo = 0u32;
+            let mut hi = job_count;
+            while lo + 1 < hi {
+                let mid = (lo + hi) >> 1;
+                let start_g = load_u32(jobs_base + mid * 96 + 92);
+                if g >= start_g {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            let jb = jobs_base + lo * 96;
+            if jb > src_limit || 96 > src_limit - jb {
+                continue;
+            }
+            let gx = load_u32(jb + 84);
+            let gy = load_u32(jb + 88);
+            let start_g = load_u32(jb + 92);
+            if g < start_g {
+                continue;
+            }
+            let gxy = gx * gy;
+            if gxy == 0 {
+                continue;
+            }
+            let local_g = g - start_g;
+            let gz_idx = local_g / gxy;
+            let rem = local_g - gz_idx * gxy;
+            let gy_idx = rem / gx;
+            let gx_idx = rem - gy_idx * gx;
+
+            let mut params = [0u32; 21];
+            for (k, slot) in params.iter_mut().enumerate() {
+                *slot = load_u32(jb + (k as u32) * 4);
+            }
+            let (width, height, depth, first_slice, elem_bytes) =
+                (params[0], params[1], params[2], params[3], params[4]);
+            let (bw_log2, bh_log2, bd_log2, log2_align, thick) =
+                (params[5], params[6], params[7], params[8], params[9]);
+            let (slice_size, mip_offset, pitch_blocks, tail_x, tail_y) =
+                (params[10], params[11], params[12], params[13], params[14]);
+            let (row_pitch, depth_pitch, tiled_base, dst_base, pat_y_off, pat_z_off) =
+                (params[15], params[16], params[17], params[18], params[19], params[20]);
+            if tiled_base > src_limit {
+                continue;
+            }
+            for gtid_y in 0..8u32 {
+                for gtid_x in 0..8u32 {
+                    let x = gx_idx * 8 + gtid_x;
+                    let y = gy_idx * 8 + gtid_y;
+                    let z = gz_idx;
+                    if x >= width || y >= height || z >= depth {
+                        continue;
+                    }
                     let z_idx = first_slice + z;
                     let slice = if thick != 0 { z_idx >> bd_log2 } else { z_idx };
                     let inner = if thick != 0 { z_idx & ((1u32 << bd_log2) - 1) } else { 0 };
                     let x_t = x + tail_x;
                     let y_t = y + tail_y;
-                    let pat_x = load_u32((x_t & ((1u32 << bw_log2) - 1)) << 2);
-                    let pat_y = load_u32(pat_y_off + ((y_t & ((1u32 << bh_log2) - 1)) << 2));
-                    let pat_z = load_u32(pat_z_off + (inner << 2));
+                    let pat_x_off = (x_t & ((1u32 << bw_log2) - 1)) << 2;
+                    let pat_y_idx = pat_y_off + ((y_t & ((1u32 << bh_log2) - 1)) << 2);
+                    let pat_z_idx = pat_z_off + (inner << 2);
+                    if pat_x_off + 4 > tiled_base || pat_y_idx + 4 > tiled_base || pat_z_idx + 4 > tiled_base {
+                        continue;
+                    }
+                    let pat_x = load_u32(pat_x_off);
+                    let pat_y = load_u32(pat_y_idx);
+                    let pat_z = load_u32(pat_z_idx);
                     let row_blocks = (y_t >> bh_log2) * pitch_blocks;
                     let row_off = (row_blocks << log2_align) + (pat_y | pat_z);
                     let col_off = ((x_t >> bw_log2) << log2_align) + pat_x;
-                    let src_off = (tiled_base + slice * slice_size + mip_offset + row_off + col_off) as usize;
-                    let dst_off = (dst_base + z * depth_pitch + y * row_pitch + x * elem_bytes) as usize;
-                    dst[dst_off..dst_off + elem_bytes as usize]
-                        .copy_from_slice(&src[src_off..src_off + elem_bytes as usize]);
+                    let src_off = tiled_base + slice * slice_size + mip_offset + row_off + col_off;
+                    let dst_off = dst_base + z * depth_pitch + y * row_pitch + x * elem_bytes;
+                    if src_off > src_limit || elem_bytes > src_limit - src_off {
+                        continue;
+                    }
+                    if dst_off > dst_limit || elem_bytes > dst_limit - dst_off {
+                        continue;
+                    }
+                    let s = src_off as usize;
+                    let d = dst_off as usize;
+                    dst[d..d + elem_bytes as usize].copy_from_slice(&src[s..s + elem_bytes as usize]);
                 }
             }
         }
@@ -1376,6 +1867,8 @@ mod tests {
 
     #[test]
     fn shader_compiles_cleanly() {
+        assert!(!SOURCE.contains("isfinite("), "SOURCE must not contain SM6 isfinite()");
+        assert!(!BATCH_SOURCE.contains("isfinite("), "BATCH_SOURCE must not contain SM6 isfinite()");
         let blob = compile_shader().expect("gpu_detile cs_5_1 shader must compile via D3DCompile");
         // SAFETY: valid blob.
         let len = unsafe { blob.GetBufferSize() };
@@ -1389,28 +1882,30 @@ mod tests {
     #[test]
     fn threshold_parsing_handles_all_modes() {
         const GIB_4_5: u64 = (9 << 30) / 2;
-        // Auto mode stays OFF across all VRAM tiers until GPU detile Bucket 1 defect is resolved.
+        // Unset / empty stays default-OFF across all VRAM tiers until coordinator flips default-ON.
         assert_eq!(parse_threshold_for(None, None, 4 << 30, false), None);
-        assert_eq!(parse_threshold_for(Some("auto"), None, GIB_4_5, false), None);
-        assert_eq!(parse_threshold_for(None, Some("262144"), (11 << 30) - 1, false), None);
-        assert_eq!(parse_threshold_for(None, None, 8 << 30, false), None);
-        assert_eq!(parse_threshold_for(None, None, 10 << 30, false), None);
-        assert_eq!(parse_threshold_for(None, None, 12 << 30, true), None);
-        assert_eq!(parse_threshold_for(Some("auto"), Some("65536"), 24 << 30, true), None);
-        assert_eq!(parse_threshold_for(None, None, 11 << 30, false), None);
-        assert_eq!(parse_threshold_for(None, None, 12_100 << 20, false), None);
         assert_eq!(parse_threshold_for(None, None, 12 << 30, false), None);
-        assert_eq!(parse_threshold_for(None, None, 20 << 30, false), None);
-        assert_eq!(parse_threshold_for(Some("auto"), None, 32 << 30, false), None);
+        assert_eq!(parse_threshold_for(None, None, 24 << 30, false), None);
+        assert_eq!(parse_threshold_for(Some(""), None, 24 << 30, false), None);
+        // Explicit `auto` activates VRAM-gated auto tier (>= 11 GiB && !legacy_compat).
+        assert_eq!(parse_threshold_for(Some("auto"), None, GIB_4_5, false), None);
+        assert_eq!(parse_threshold_for(Some("auto"), None, 8 << 30, false), None);
+        assert_eq!(parse_threshold_for(Some("auto"), None, (11 << 30) - 1, false), None);
+        assert_eq!(parse_threshold_for(Some("auto"), None, 12 << 30, true), None);
+        assert_eq!(parse_threshold_for(Some("auto"), Some("65536"), 24 << 30, true), None);
+        assert_eq!(parse_threshold_for(Some("auto"), None, 11 << 30, false), Some(64 * 1024));
+        assert_eq!(parse_threshold_for(Some("auto"), None, 12 << 30, false), Some(64 * 1024));
+        assert_eq!(parse_threshold_for(Some("auto"), Some("16384"), 12 << 30, false), Some(16 * 1024));
+        assert_eq!(parse_threshold_for(Some("auto"), Some("999999999999"), 24 << 30, false), None);
         assert_eq!(parse_auto_detile_bytes(Some("65536")), 64 * 1024);
         assert_eq!(parse_auto_detile_bytes(Some(" 262144 ")), 256 * 1024);
         assert_eq!(parse_auto_detile_bytes(Some("0")), 0);
-        assert_eq!(parse_auto_detile_bytes(Some("bogus")), 16 * 1024);
+        assert_eq!(parse_auto_detile_bytes(Some("bogus")), AUTO_DETILE_BYTES);
         assert_eq!(parse_auto_detile_bytes(Some("999999999999")), AUTO_DETILE_MAX_BYTES);
         // Kill-switch (`=0` / `off`) disables cleanly.
         assert_eq!(parse_threshold_for(Some("0"), Some("65536"), 32 << 30, false), None);
         assert_eq!(parse_threshold_for(Some("off"), Some("65536"), 32 << 30, false), None);
-        // Explicit `=1` or KiB override still opts in for testing/repro.
+        // Explicit `=1` or KiB override opts in cleanly for testing/verification.
         assert_eq!(parse_threshold_for(Some("1"), None, 4 << 30, true), Some(64 * 1024));
         assert_eq!(parse_threshold_for(Some("512"), None, 4 << 30, false), Some(512 * 1024));
     }
@@ -1418,19 +1913,7 @@ mod tests {
     #[test]
     fn shader_addressing_matches_cpu_detile_bit_for_bit() {
         let cases = [
-            // BC7 2D with mip chain + tail (16-byte blocks, 64KB_S)
-            Desc {
-                dimension: Dimension::Tex2d,
-                width: 256,
-                height: 128,
-                depth: 1,
-                mips: 7,
-                element_bytes: 16,
-                block: 4,
-                samples: 1,
-                swizzle: Swizzle::SW_64KB_S,
-            },
-            // BC1 2D array (8-byte blocks, 4KB_D)
+            // BC1 (8B blocks, 4KB_D, 2D array)
             Desc {
                 dimension: Dimension::Tex2d,
                 width: 128,
@@ -1442,7 +1925,103 @@ mod tests {
                 samples: 1,
                 swizzle: Swizzle::SW_4KB_D,
             },
-            // RGBA8 2D (4-byte elements, 256B_S)
+            // BC2/BC3 (16B blocks, 64KB_D, non-power-of-two + mip tail)
+            Desc {
+                dimension: Dimension::Tex2d,
+                width: 300,
+                height: 180,
+                depth: 1,
+                mips: 8,
+                element_bytes: 16,
+                block: 4,
+                samples: 1,
+                swizzle: Swizzle::SW_64KB_D,
+            },
+            // BC4 (8B blocks, 64KB_S, sub-tile & small mips)
+            Desc {
+                dimension: Dimension::Tex2d,
+                width: 12,
+                height: 20,
+                depth: 2,
+                mips: 4,
+                element_bytes: 8,
+                block: 4,
+                samples: 1,
+                swizzle: Swizzle::SW_64KB_S,
+            },
+            // BC5 water normal map (16B blocks, 64KB_S, 2D array)
+            Desc {
+                dimension: Dimension::Tex2d,
+                width: 256,
+                height: 256,
+                depth: 4,
+                mips: 9,
+                element_bytes: 16,
+                block: 4,
+                samples: 1,
+                swizzle: Swizzle::SW_64KB_S,
+            },
+            // BC6H cubemap/env (16B blocks, 4KB_S, 6 slices)
+            Desc {
+                dimension: Dimension::Tex2d,
+                width: 64,
+                height: 64,
+                depth: 6,
+                mips: 6,
+                element_bytes: 16,
+                block: 4,
+                samples: 1,
+                swizzle: Swizzle::SW_4KB_S,
+            },
+            // BC7 2D with full mip chain + tail (16B blocks, 64KB_S)
+            Desc {
+                dimension: Dimension::Tex2d,
+                width: 256,
+                height: 128,
+                depth: 1,
+                mips: 8,
+                element_bytes: 16,
+                block: 4,
+                samples: 1,
+                swizzle: Swizzle::SW_64KB_S,
+            },
+            // Water flow/height R16G16F / R32F / RGBA8 (4B elements, 64KB_S, non-pow2)
+            Desc {
+                dimension: Dimension::Tex2d,
+                width: 100,
+                height: 77,
+                depth: 1,
+                mips: 7,
+                element_bytes: 4,
+                block: 1,
+                samples: 1,
+                swizzle: Swizzle::SW_64KB_S,
+            },
+            // Water foam/wave RGBA16F / RG32F (8B elements, 64KB_D, non-pow2)
+            Desc {
+                dimension: Dimension::Tex2d,
+                width: 93,
+                height: 51,
+                depth: 2,
+                mips: 6,
+                element_bytes: 8,
+                block: 1,
+                samples: 1,
+                swizzle: Swizzle::SW_64KB_D,
+            },
+            // Water displacement RGBA32F (16B elements, 256B_D)
+            Desc {
+                dimension: Dimension::Tex2d,
+                width: 37,
+                height: 53,
+                depth: 1,
+                mips: 5,
+                element_bytes: 16,
+                block: 1,
+                samples: 1,
+                swizzle: Swizzle::SW_256B_D,
+            },
+            // RGBA8 2D (4B elements, 256B_S)
             Desc {
                 dimension: Dimension::Tex2d,
                 width: 64,
@@ -1454,17 +2033,29 @@ mod tests {
                 samples: 1,
                 swizzle: Swizzle::SW_256B_S,
             },
-            // RGBA8 thick 3D volume (4-byte elements, 64KB_S)
+            // Thick 3D volume (4B elements, 64KB_S)
             Desc {
                 dimension: Dimension::Tex3d,
                 width: 32,
                 height: 24,
                 depth: 12,
-                mips: 3,
+                mips: 4,
                 element_bytes: 4,
                 block: 1,
                 samples: 1,
                 swizzle: Swizzle::SW_64KB_S,
+            },
+            // Thick 3D volume RGBA16F (8B elements, 64KB_D)
+            Desc {
+                dimension: Dimension::Tex3d,
+                width: 19,
+                height: 15,
+                depth: 9,
+                mips: 3,
+                element_bytes: 8,
+                block: 1,
+                samples: 1,
+                swizzle: Swizzle::SW_64KB_D,
             },
         ];
 
@@ -1472,37 +2063,25 @@ mod tests {
             let layout = Layout::new(&desc).expect("valid layout");
             let mut tiled = vec![0u8; layout.size as usize];
             for (i, b) in tiled.iter_mut().enumerate() {
-                *b = ((i.wrapping_mul(131) ^ (i >> 7)) & 0xff) as u8;
+                *b = ((i.wrapping_mul(131) ^ (i >> 7) ^ 0x5A) & 0xff) as u8;
             }
-            let (_, _, tiled_base) = pattern_header(&layout);
-            let mut packed = vec![0u8; tiled_base as usize + tiled.len().next_multiple_of(4)];
-            // SAFETY: `packed` holds header + tiled bytes.
-            let (pat_y_off, pat_z_off, tb) =
-                unsafe { write_upload_pack(&layout, &tiled, packed.as_mut_ptr()) };
-            assert_eq!(tb, tiled_base);
+            let (pat_y_off, pat_z_off, tiled_base) = pattern_header(&layout);
 
+            // Build all subresources at realistic 512B-aligned non-zero `dst_base` offsets
+            // to verify BOTH single-job `SOURCE` AND fused multi-job `BATCH_SOURCE`.
             let slices = if desc.dimension == Dimension::Tex3d { 1 } else { desc.depth };
+            let mut jobs = Vec::new();
+            let mut dst_total = 0u64;
+            let mut placements = Vec::new();
             for slice in 0..slices {
                 for mip in 0..desc.mips {
                     let m = &layout.mips[mip as usize];
                     let row_pitch = (m.width * desc.element_bytes).next_multiple_of(256);
                     let rows = m.height;
-                    let total = row_pitch as usize * rows as usize * m.depth as usize;
-                    let mut cpu_out = vec![0xAAu8; total];
-                    layout
-                        .detile(
-                            &tiled,
-                            mip,
-                            slice,
-                            &mut cpu_out,
-                            row_pitch as usize,
-                            row_pitch as usize * rows as usize,
-                        )
-                        .expect("cpu detile");
-
-                    let mut gpu_out = vec![0xAAu8; total];
+                    let sub_bytes = u64::from(row_pitch) * u64::from(rows) * u64::from(m.depth);
+                    dst_total = dst_total.next_multiple_of(SCRATCH_ALIGN);
                     let fp = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
-                        Offset: 0,
+                        Offset: dst_total,
                         Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
                             Format: Default::default(),
                             Width: m.width * desc.block,
@@ -1515,64 +2094,187 @@ mod tests {
                         &layout, mip, slice, tiled.len(), &fp, rows, pat_y_off, pat_z_off, tiled_base,
                     )
                     .expect("build_job");
-                    emulate_shader(&packed, &mut gpu_out, &job);
-                    assert_eq!(
-                        cpu_out, gpu_out,
-                        "mismatch for {:?} mip={mip} slice={slice}",
-                        desc
-                    );
+                    jobs.push(job);
+                    placements.push((mip, slice, dst_total as usize, row_pitch as usize, rows as usize, sub_bytes as usize));
+                    dst_total += sub_bytes;
                 }
+            }
+
+            let (pack_len, batch_table) = pack_layout_for_jobs(tiled_base, tiled.len(), &jobs);
+            let mut packed = vec![0u8; pack_len as usize];
+            // SAFETY: `packed` sized by `pack_layout_for_jobs`.
+            let (py, pz, tb) = unsafe { write_upload_pack(&layout, &tiled, packed.as_mut_ptr()) };
+            assert_eq!((py, pz, tb), (pat_y_off, pat_z_off, tiled_base));
+            if let Some((jobs_base, _)) = batch_table {
+                // SAFETY: `packed` holds the batch job table.
+                unsafe { write_batch_jobs(&jobs, packed.as_mut_ptr(), jobs_base) };
+            }
+
+            let mut cpu_all = vec![0xAAu8; dst_total as usize];
+            for &(mip, slice, off, row_pitch, rows, sub_bytes) in &placements {
+                layout
+                    .detile(
+                        &tiled,
+                        mip,
+                        slice,
+                        &mut cpu_all[off..off + sub_bytes],
+                        row_pitch,
+                        row_pitch * rows,
+                    )
+                    .expect("cpu detile");
+            }
+
+            let mut single_all = vec![0xAAu8; dst_total as usize];
+            for job in &jobs {
+                emulate_shader(&packed, &mut single_all, job);
+            }
+            assert_eq!(cpu_all, single_all, "SOURCE mismatch for {:?}", desc);
+
+            if let Some((jobs_base, total_groups)) = batch_table {
+                let mut batch_all = vec![0xAAu8; dst_total as usize];
+                let batch_dst_len = batch_all.len() as u32;
+                emulate_batch_shader(
+                    &packed,
+                    &mut batch_all,
+                    jobs_base,
+                    jobs.len() as u32,
+                    total_groups,
+                    packed.len() as u32,
+                    batch_dst_len,
+                );
+                assert_eq!(cpu_all, batch_all, "BATCH_SOURCE mismatch for {:?}", desc);
             }
         }
     }
 
     #[test]
-    fn async_compute_barrier_plan_is_compute_legal_only() {
-        let plan = compute_scratch_barrier_plan();
-        assert_eq!(plan.len(), 1);
-        assert_eq!(plan[0].before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-        assert_eq!(plan[0].after, D3D12_RESOURCE_STATE_COMMON);
-        for step in plan {
-            assert!(is_compute_legal_state(step.before), "illegal before state: {:?}", step.before);
-            assert!(is_compute_legal_state(step.after), "illegal after state: {:?}", step.after);
-            assert_eq!(step.before.0 & D3D12_RESOURCE_STATE_COPY_SOURCE.0, 0);
-            assert_eq!(step.after.0 & D3D12_RESOURCE_STATE_COPY_SOURCE.0, 0);
-            assert_eq!(step.before.0 & D3D12_RESOURCE_STATE_COPY_DEST.0, 0);
-            assert_eq!(step.after.0 & D3D12_RESOURCE_STATE_COPY_DEST.0, 0);
-            assert_eq!(step.before.0 & D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0, 0);
-            assert_eq!(step.after.0 & D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0, 0);
-        }
-        assert!(is_compute_legal_state(D3D12_RESOURCE_STATE_COMMON));
-        assert!(is_compute_legal_state(D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
-        assert!(is_compute_legal_state(D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE));
-        assert!(!is_compute_legal_state(D3D12_RESOURCE_STATE_COPY_SOURCE));
-        assert!(!is_compute_legal_state(D3D12_RESOURCE_STATE_COPY_DEST));
-        assert!(!is_compute_legal_state(D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE));
-        assert!(!is_compute_legal_state(D3D12_RESOURCE_STATE_RENDER_TARGET));
-        assert!(!is_compute_legal_state(D3D12_RESOURCE_STATE_DEPTH_WRITE));
-        assert!(!is_compute_legal_state(D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER));
+    fn build_job_rejects_out_of_bounds_and_shader_clamps_limits() {
+        let desc = Desc {
+            dimension: Dimension::Tex2d,
+            width: 128,
+            height: 128,
+            depth: 1,
+            mips: 6,
+            element_bytes: 16,
+            block: 4,
+            samples: 1,
+            swizzle: Swizzle::SW_64KB_S,
+        };
+        let layout = Layout::new(&desc).unwrap();
+        let (pat_y_off, pat_z_off, tiled_base) = pattern_header(&layout);
+        let m0 = &layout.mips[0];
+        let good_pitch = (m0.width * desc.element_bytes).next_multiple_of(256);
+        let good_fp = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+            Offset: 0,
+            Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                Format: Default::default(),
+                Width: m0.width * desc.block,
+                Height: m0.height * desc.block,
+                Depth: m0.depth,
+                RowPitch: good_pitch,
+            },
+        };
+        // Valid job passes.
+        let valid_job = build_job(
+            &layout,
+            0,
+            0,
+            layout.size as usize,
+            &good_fp,
+            m0.height,
+            pat_y_off,
+            pat_z_off,
+            tiled_base,
+        )
+        .expect("valid mip0 must pass");
+
+        // Short RowPitch rejected.
+        let mut bad_pitch_fp = good_fp;
+        bad_pitch_fp.Footprint.RowPitch = m0.width * desc.element_bytes - 16;
+        assert!(build_job(&layout, 0, 0, layout.size as usize, &bad_pitch_fp, m0.height, pat_y_off, pat_z_off, tiled_base).is_none());
+
+        // Short rows rejected.
+        assert!(build_job(&layout, 0, 0, layout.size as usize, &good_fp, m0.height - 1, pat_y_off, pat_z_off, tiled_base).is_none());
+
+        // Unaligned dst_base rejected.
+        let mut bad_off_fp = good_fp;
+        bad_off_fp.Offset = 4;
+        assert!(build_job(&layout, 0, 0, layout.size as usize, &bad_off_fp, m0.height, pat_y_off, pat_z_off, tiled_base).is_none());
+
+        // Relocated layout whose mip offset pushes tail past `src_len` must be rejected
+        // even though `bytes_from()` clamps to `layout.size`.
+        let mut relocated_bad = layout.clone();
+        relocated_bad.slices = 1;
+        relocated_bad.size = 4096;
+        relocated_bad.slice_size = 4096;
+        let tail_mip = desc.mips - 1;
+        relocated_bad.mips[tail_mip as usize].offset = 4096;
+        let mt = &relocated_bad.mips[tail_mip as usize];
+        let tail_fp = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+            Offset: 0,
+            Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                Format: Default::default(),
+                Width: mt.width * desc.block,
+                Height: mt.height * desc.block,
+                Depth: 1,
+                RowPitch: (mt.width * desc.element_bytes).next_multiple_of(256),
+            },
+        };
+        assert!(
+            build_job(&relocated_bad, tail_mip, 0, 4096, &tail_fp, mt.height, pat_y_off, pat_z_off, tiled_base).is_none(),
+            "relocated mip tail past src_len must be rejected"
+        );
+
+        // Shader-side `dst_limit` clamp must never write past `dst_limit` into sentinel guard bytes.
+        let tiled = vec![0x33u8; layout.size as usize];
+        let mut packed = vec![0u8; tiled_base as usize + tiled.len().next_multiple_of(4)];
+        unsafe { write_upload_pack(&layout, &tiled, packed.as_mut_ptr()) };
+        let dst_len = good_pitch as usize * m0.height as usize;
+        let mut dst = vec![0xEEu8; dst_len];
+        let half = (dst_len / 2) as u32;
+        emulate_shader_bounded(&packed, &mut dst, &valid_job, packed.len() as u32, half);
+        assert!(
+            dst[half as usize..].iter().all(|&b| b == 0xEE),
+            "bytes past dst_limit must remain untouched"
+        );
     }
 
     #[test]
-    fn async_compute_flag_defaults_on_and_honors_kill_switch() {
-        assert!(parse_async_compute_flag(None));
-        assert!(parse_async_compute_flag(Some("")));
-        assert!(parse_async_compute_flag(Some("1")));
-        assert!(parse_async_compute_flag(Some("on")));
-        assert!(parse_async_compute_flag(Some("TRUE")));
-        assert!(!parse_async_compute_flag(Some("0")));
-        assert!(!parse_async_compute_flag(Some("off")));
-        assert!(!parse_async_compute_flag(Some("false")));
-        assert!(!parse_async_compute_flag(Some("NO")));
+    fn scratch_pool_evicts_small_buffers_and_respects_compute_fence() {
+        let mut pool: ScratchPoolCore<u32> = ScratchPoolCore::new();
+        let budget = 32 << 20;
+        // Fill pool with eight 4 MiB buffers (= 32 MiB).
+        for id in 1..=8u32 {
+            let evicted = pool.put(id, 4 << 20, id as u64, 0, budget, MAX_POOL_ENTRIES);
+            assert!(evicted.is_empty());
+        }
+        // Returning a 16 MiB buffer must evict smaller entries to fit within budget instead of rejecting.
+        let evicted = pool.put(99, 16 << 20, 10, 50, budget, MAX_POOL_ENTRIES);
+        assert_eq!(evicted.len(), 4, "must evict 4x4MiB to make room for 16MiB within 32MiB");
+        // Must NOT hand out buffer 99 while its async COMPUTE fence (50) is incomplete,
+        // even if GRAPHICS submission (10) already completed!
+        assert!(pool.take(16 << 20, 10, 49).is_none());
+        assert_eq!(pool.take(16 << 20, 10, 50), Some((99, 16 << 20)));
+    }
+
+    #[test]
+    fn vram_headroom_gate_protects_budget_cliff() {
+        let budget = 10_500 << 20;
+        let target = 9_450 << 20;
+        assert!(vram_headroom_allows(8_000 << 20, budget, target));
+        assert!(!vram_headroom_allows(9_450 << 20, budget, target));
+        assert!(!vram_headroom_allows(9_800 << 20, budget, 10_000 << 20));
+        assert!(vram_headroom_allows(0, 0, 0));
     }
 
     #[test]
     fn scratch_alloc_bytes_right_sizes_low_vram() {
         assert_eq!(scratch_alloc_bytes(256 * 1024, 8 << 30), 256 * 1024);
+        assert_eq!(scratch_alloc_bytes(1_500_000, 8 << 30), 2 * 1024 * 1024);
         assert_eq!(scratch_alloc_bytes(2 * 1024 * 1024, 8 << 30), 2 * 1024 * 1024);
-        assert_eq!(scratch_alloc_bytes(12 * 1024 * 1024, 8 << 30), 12 * 1024 * 1024);
+        assert_eq!(scratch_alloc_bytes(12 * 1024 * 1024, 8 << 30), 16 * 1024 * 1024);
         assert_eq!(scratch_alloc_bytes(256 * 1024, 24 << 30), 8 * 1024 * 1024);
-        assert_eq!(scratch_alloc_bytes(12 * 1024 * 1024, 24 << 30), 12 * 1024 * 1024);
+        assert_eq!(scratch_alloc_bytes(12 * 1024 * 1024, 24 << 30), 16 * 1024 * 1024);
     }
 
     #[test]

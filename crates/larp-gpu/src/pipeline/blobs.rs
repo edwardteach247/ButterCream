@@ -2732,7 +2732,9 @@ impl Store {
 
     fn warm_disk_index(&self) {
         if let Some(dir) = self.entries.as_ref() {
-            let _ = self.disk_index.get_or_init(|| RwLock::new(Self::scan_disk(dir)));
+            let idx = self.disk_index.get_or_init(|| RwLock::new(Self::scan_disk(dir)));
+            let guard = idx.read().unwrap_or_else(|e| e.into_inner());
+            crate::cache_gc::note_indexed_batch(guard.iter());
         }
     }
 
@@ -3524,6 +3526,9 @@ fn spawn_legacy_loose_gc(pipelines_root: PathBuf, store_ref: &'static Store, is_
                         for k in removed_keys {
                             guard.remove(k);
                         }
+                    }
+                    for k in removed_keys {
+                        crate::cache_gc::notify_removed(k);
                     }
                 },
                 || {
@@ -5298,6 +5303,7 @@ fn write_packed(pack: &PackVault, dir: &Path, key: [u8; 16], name: &str, blob: &
             {
                 index.write().unwrap_or_else(|e| e.into_inner()).insert(key);
             }
+            crate::cache_gc::note_indexed(key, blob.len() as u64, true);
         }
         Ok(false) => {}
         Err(e) => {
@@ -5422,20 +5428,24 @@ fn write(dir: &Path, name: &str, blob: &[u8], replace: bool) {
             COUNTS.written_bytes.fetch_add((HEADER + blob.len()) as u64, Relaxed);
             // Insert into `disk_index` ONLY after the disk rename succeeds so
             // failed writes never poison `on_disk()`.
-            if let Some(s) = store()
-                && let Some(index) = s.disk_index.get()
-                && let Some(key) = parse_blob_key(name)
-            {
-                index.write().unwrap_or_else(|e| e.into_inner()).insert(key);
+            if let Some(key) = parse_blob_key(name) {
+                if let Some(s) = store()
+                    && let Some(index) = s.disk_index.get()
+                {
+                    index.write().unwrap_or_else(|e| e.into_inner()).insert(key);
+                }
+                crate::cache_gc::note_indexed(key, blob.len() as u64, true);
             }
         }
         Ok(Placed::There) => {
             COUNTS.there.fetch_add(1, Relaxed);
-            if let Some(s) = store()
-                && let Some(index) = s.disk_index.get()
-                && let Some(key) = parse_blob_key(name)
-            {
-                index.write().unwrap_or_else(|e| e.into_inner()).insert(key);
+            if let Some(key) = parse_blob_key(name) {
+                if let Some(s) = store()
+                    && let Some(index) = s.disk_index.get()
+                {
+                    index.write().unwrap_or_else(|e| e.into_inner()).insert(key);
+                }
+                crate::cache_gc::note_indexed(key, blob.len() as u64, true);
             }
         }
         Err(e) => {
@@ -5800,6 +5810,7 @@ fn say(at: &str) {
         });
     let (stream_prewarm_chunks, stream_prewarm_hashes, stream_prewarm_queued) =
         super::make::stream_prewarm_stats();
+    let cache_gc_indexed = crate::cache_gc::indexed_binary_count();
     let (recent_runs_in, recent_runs_kept, recent_runs_dropped, recent_run_id) =
         super::recent::stats();
     let (lib_hits, lib_misses, lib_stored, lib_sealed) = store()
@@ -5839,6 +5850,7 @@ fn say(at: &str) {
         stream_prewarm_chunks,
         stream_prewarm_hashes,
         stream_prewarm_queued,
+        cache_gc_indexed,
         recent_runs_in,
         recent_runs_kept,
         recent_runs_dropped,

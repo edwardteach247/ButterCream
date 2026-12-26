@@ -6556,20 +6556,21 @@ fn feed_made(
     // Zero-copy detile fast path for synchronous Bink `video_written` planes:
     // Bink just wrote every byte of `[read_at, read_at + size)` (window-A) on
     // this exact thread and holds the player's plane buffers alive across
-    // `video_written`. Check window-A against `pager::is_committed` (whose arena
-    // is window-A) as well as committed heaps, detiling directly into upload
-    // memory without copying ~3.3 MB/frame into thread-local `READ`.
+    // `video_written`. Supports both single-run and multi-run committed planes
+    // strictly inside `[0, size)`, checking window-A against `pager::is_committed`
+    // as well as committed heaps, detiling directly into upload memory without
+    // copying ~6.5 MB/frame into thread-local `READ`.
     let zero_copy_ptr: Option<usize> = if matches!(fill, Fill::Video { .. })
         && !check_on()
-        && size > 0
-        && runs.len() == 1
-        && runs[0] == (0, size as u64)
+        && video_direct_detile_eligible(&runs, size)
     {
         if read_at != 0
             && (crate::regions::in_committed_heap(read_at, size) || crate::pager::is_committed(read_at, size))
         {
             Some(read_at)
-        } else if crate::regions::in_committed_heap(address as usize, size) {
+        } else if crate::regions::in_committed_heap(address as usize, size)
+            || crate::pager::is_committed(address as usize, size)
+        {
             Some(address as usize)
         } else {
             None
@@ -6578,6 +6579,7 @@ fn feed_made(
         None
     };
     let _missing = if let Some(ptr) = zero_copy_ptr {
+        note_video_direct_detile(size);
         // SAFETY: Bink synchronously wrote `[ptr, ptr + size)` on this thread
         // and keeps the plane buffers alive for the duration of `video_written`;
         // every page was verified committed immediately above.
@@ -6622,6 +6624,45 @@ fn feed_made(
         p.checked = 0;
     });
     uploaded
+}
+
+static VIDEO_DIRECT_DETILE_HITS: AtomicU64 = AtomicU64::new(0);
+static VIDEO_DIRECT_DETILE_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// Stage 0 counters for zero-copy synchronous video-plane detiling directly into
+/// upload buffers (eliminates `~6.5 MB/f` thread-local `READ` plane copies).
+#[cfg(test)]
+pub(crate) fn video_direct_detile_stats() -> (u64, u64) {
+    (
+        VIDEO_DIRECT_DETILE_HITS.load(Relaxed),
+        VIDEO_DIRECT_DETILE_BYTES.load(Relaxed),
+    )
+}
+
+/// Returns `true` when all written video-plane `runs` are non-empty and strictly
+/// inside `[0, size)`, allowing direct detile from the committed Bink plane
+/// buffer straight into the D3D12 upload buffer without copying into `READ`.
+#[inline]
+fn video_direct_detile_eligible(runs: &[(u64, u64)], size: usize) -> bool {
+    if size == 0 || runs.is_empty() {
+        return false;
+    }
+    let size_u64 = size as u64;
+    runs.iter()
+        .all(|&(off, len)| len > 0 && off.checked_add(len).is_some_and(|end| end <= size_u64))
+}
+
+fn note_video_direct_detile(bytes: usize) {
+    let hits = VIDEO_DIRECT_DETILE_HITS.fetch_add(1, Relaxed) + 1;
+    let total_bytes = VIDEO_DIRECT_DETILE_BYTES.fetch_add(bytes as u64, Relaxed) + bytes as u64;
+    if hits == 1 || hits % 256 == 0 {
+        tracing::info!(
+            video_direct_detile_hits = hits,
+            video_direct_detile_bytes = total_bytes,
+            video_direct_detile_mb = format_args!("{:.1}", total_bytes as f64 / (1024.0 * 1024.0)),
+            "texevents: video-plane direct-to-upload detile active"
+        );
+    }
 }
 
 /// Whether an event of the title's has said the memory of texture object
@@ -9377,5 +9418,29 @@ mod arena_tests {
         assert!(eff_coarse > eff_fine);
         assert_eq!(coarse[5], 6);
         assert_eq!(fine[5], 9);
+    }
+
+    #[test]
+    fn video_direct_detile_supports_single_and_multi_run_committed_planes() {
+        use crate::texevents::{note_video_direct_detile, video_direct_detile_eligible, video_direct_detile_stats};
+
+        // Single full-plane run and multi-run stripe planes inside `0..size` qualify.
+        assert!(video_direct_detile_eligible(&[(0, 2_097_152)], 2_097_152));
+        assert!(video_direct_detile_eligible(
+            &[(0, 1_048_576), (1_048_576, 524_288), (1_572_864, 524_288)],
+            2_097_152
+        ));
+        // Empty, zero-size, zero-length run, out-of-bounds, or overflow reject cleanly.
+        assert!(!video_direct_detile_eligible(&[], 4096));
+        assert!(!video_direct_detile_eligible(&[(0, 4096)], 0));
+        assert!(!video_direct_detile_eligible(&[(0, 0)], 4096));
+        assert!(!video_direct_detile_eligible(&[(0, 4097)], 4096));
+        assert!(!video_direct_detile_eligible(&[(u64::MAX - 4, 8)], 4096));
+
+        let (hits_before, bytes_before) = video_direct_detile_stats();
+        note_video_direct_detile(3_300_000);
+        let (hits_after, bytes_after) = video_direct_detile_stats();
+        assert_eq!(hits_after, hits_before + 1);
+        assert_eq!(bytes_after, bytes_before + 3_300_000);
     }
 }
