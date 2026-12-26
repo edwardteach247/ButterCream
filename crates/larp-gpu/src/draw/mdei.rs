@@ -3332,9 +3332,14 @@ impl State {
                     false,
                     corner_vpg,
                 );
-                if !staged_ok
-                    && let Some(ref entry) = prepass_entry
-                {
+                if staged_ok {
+                    // `flush_prepass_queue_inner(..., true)` preserved `self.sent` solely for
+                    // the `!staged_ok` fallback below. `prepass_entry` is already snapshotted,
+                    // while the live GPU now holds Run `K`'s state (`last_pso`/`last_root`),
+                    // so invalidate graphics root tracking before the next draw (`Run K+2`).
+                    self.host_roots[0] = 0;
+                    self.sent.begin(false);
+                } else if let Some(ref entry) = prepass_entry {
                     // Restore live GPU baseline to match preserved `self.sent` before fallback.
                     // SAFETY: open list; `entry` captures this run's live Draw #0 state.
                     unsafe { self.rebind_prepass_baseline(list, entry) };
@@ -3725,7 +3730,12 @@ impl State {
                 false,
                 corner_vpg,
             );
-            if !staged_ok {
+            if staged_ok {
+                // `entry` is already snapshotted; invalidate graphics root tracking because
+                // the live GPU now holds Run `K`'s state after draining `prepass_queue`.
+                self.host_roots[0] = 0;
+                self.sent.begin(false);
+            } else {
                 // SAFETY: open list; `entry` captures this solo draw's live GPU state.
                 unsafe { self.rebind_prepass_baseline(list, &entry) };
                 self.host_pipeline = entry.pso_raw;

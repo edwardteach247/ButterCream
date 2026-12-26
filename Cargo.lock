@@ -484,6 +484,7 @@ name = "larp-d3d12-exec"
 version = "0.1.0"
 dependencies = [
  "larp-ir-cmd",
+ "windows",
 ]
 
 [[package]]
