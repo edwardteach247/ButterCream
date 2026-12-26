@@ -7887,7 +7887,15 @@ pub(crate) fn note_cbv_write_barrier() {
 
 #[inline(always)]
 pub(crate) fn is_writable_barrier_access(a: u32) -> bool {
-    a == ACCESS_COMMON || (a & (ACCESS_UNORDERED_ACCESS | ACCESS_COPY_DEST | ACCESS_RTAS_WRITE)) != 0
+    a == ACCESS_COMMON
+        || (a
+            & (ACCESS_UNORDERED_ACCESS
+                | ACCESS_COPY_DEST
+                | ACCESS_RTAS_WRITE
+                | ACCESS_RENDER_TARGET
+                | ACCESS_DEPTH_STENCIL_WRITE
+                | ACCESS_RESOLVE_DEST))
+            != 0
 }
 
 fn record_plain_checked(
@@ -7896,8 +7904,15 @@ fn record_plain_checked(
     buffers: &[Buffer],
     textures: &[Texture],
 ) {
-    if globals.iter().any(|g| is_writable_barrier_access(g.access[1]))
-        || buffers.iter().any(|b| is_writable_barrier_access(b.access[1]))
+    if globals
+        .iter()
+        .any(|g| is_writable_barrier_access(g.access[0]) || is_writable_barrier_access(g.access[1]))
+        || buffers
+            .iter()
+            .any(|b| is_writable_barrier_access(b.access[0]) || is_writable_barrier_access(b.access[1]))
+        || textures
+            .iter()
+            .any(|t| is_writable_barrier_access(t.access[0]) || is_writable_barrier_access(t.access[1]))
     {
         note_cbv_write_barrier();
     }

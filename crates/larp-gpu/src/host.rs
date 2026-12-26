@@ -10122,6 +10122,7 @@ unsafe fn record_texture_subresource_copy_waw7(
         NumBarriers: 1,
         Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: &barrier },
     };
+    crate::barriers::note_cbv_write_barrier();
     unsafe { list7.Barrier(&[group]) };
 }
 
@@ -33361,6 +33362,7 @@ impl HostList {
             NumBarriers: barriers.len() as u32,
             Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: barriers.as_ptr() },
         };
+        crate::barriers::note_cbv_write_barrier();
         // SAFETY: open command list and live placed resources held by `self.twins`.
         unsafe { self.list7.Barrier(&[group]) };
     }
@@ -33418,6 +33420,7 @@ impl HostList {
                 NumBarriers: barriers.len() as u32,
                 Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: barriers.as_ptr() },
             };
+            crate::barriers::note_cbv_write_barrier();
             // SAFETY: open command list and live resources in `UNORDERED_ACCESS` held by `self.twins`.
             unsafe { self.list7.Barrier(&[group]) };
         }

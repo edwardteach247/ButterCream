@@ -10709,12 +10709,15 @@ impl State {
                     list.list.SetComputeRoot32BitConstant(param, number, 7);
                 }
                 pso_guard.run(pso.as_raw() as usize, || unsafe { list.list.SetPipelineState(&pso) });
+                self.sent.sync_cbvs(list, true);
                 unsafe { list.list.Dispatch(x, y, 1) };
                 record_compute_uav_barrier7(list);
                 p.first_bind.run(p.pso.as_raw() as usize, || unsafe { list.list.SetPipelineState(&p.pso) });
+                self.sent.sync_cbvs(list, true);
                 unsafe { list.list.Dispatch(x, y, 1) };
                 record_compute_uav_barrier7(list);
                 compare_guard.run(compare.as_raw() as usize, || unsafe { list.list.SetPipelineState(&compare) });
+                self.sent.sync_cbvs(list, true);
                 unsafe { list.list.Dispatch(x, y, 1) };
                 self.host_pipeline = compare.as_raw() as usize;
                 self.sent.forget(true, param);
@@ -10737,9 +10740,11 @@ impl State {
                 let word = slot | number << 21;
                 unsafe { list.list.SetComputeRoot32BitConstant(param, word, dword) };
                 p.first_bind.run(p.pso.as_raw() as usize, || unsafe { list.list.SetPipelineState(&p.pso) });
+                self.sent.sync_cbvs(list, true);
                 unsafe { list.list.Dispatch(x, y, 1) };
                 record_compute_uav_barrier7(list);
                 pso_guard.run(pso.as_raw() as usize, || unsafe { list.list.SetPipelineState(&pso) });
+                self.sent.sync_cbvs(list, true);
                 unsafe { list.list.Dispatch(x, y, 1) };
                 self.host_pipeline = pso.as_raw() as usize;
                 self.sent.forget(true, param);

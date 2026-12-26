@@ -3093,7 +3093,7 @@ impl HostPipeline {
             for (stage_idx, &(shader, visibility, quad, unpacked)) in stages.iter().enumerate() {
                 let stage_lean = lean.of(stage_idx);
                 let translated = translation(shader, quad, fallback, stage_lean, unpacked)?;
-                let _stage_stores = translated.stores;
+                let stage_stores = translated.stores;
                 let t = &translated.host;
                 combined_global_samplers |= t.global_samplers_mask;
                 let mut user_data = hoisted_user_data[stage_idx];
@@ -3123,7 +3123,11 @@ impl HostPipeline {
                                     || slot == larp_shader::emit::SLOT_TABLES_PS)
                         };
                         if tabled {
-                            let range_flags = D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE;
+                            let range_flags = if uav {
+                                D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE
+                            } else {
+                                D3D12_DESCRIPTOR_RANGE_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE
+                            };
                             let range_type = if uav {
                                 D3D12_DESCRIPTOR_RANGE_TYPE_UAV
                             } else {
@@ -3190,10 +3194,15 @@ impl HostPipeline {
                         }
                         let desc_flags = if kind == D3D12_ROOT_PARAMETER_TYPE_CBV {
                             D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE
+                        } else if kind == D3D12_ROOT_PARAMETER_TYPE_SRV {
+                            if is_shared_sys_srv(slot) || larp_shader::emit::sites::is_rtas_slot(slot) {
+                                D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE
+                            } else if !stage_stores {
+                                D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE
+                            } else {
+                                D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE
+                            }
                         } else {
-                            // Root SRVs/UAVs may transition to writable states between coalesced
-                            // dispatches on a segmented command list (`id=1003`); root CBVs stay
-                            // `DATA_STATIC_WHILE_SET_AT_EXECUTE` so NVIDIA never hits `go_idle`.
                             D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE
                         };
                         out.push((slot, params.len() as u32));
@@ -3838,7 +3847,7 @@ impl HostPipeline {
                                              uavs: &[u8],
                                              static_samplers: &[larp_shader::emit::StaticSampler],
                                              global_samplers_mask: u32,
-                                             _stage_stores: bool,
+                                             stage_stores: bool,
                                              visibility: D3D12_SHADER_VISIBILITY|
                          -> Result<
                             (
@@ -3882,7 +3891,11 @@ impl HostPipeline {
                                                 || slot == larp_shader::emit::SLOT_TABLES_PS)
                                     };
                                     if tabled {
-                                        let range_flags = D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE;
+                                        let range_flags = if is_uav {
+                                            D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE
+                                        } else {
+                                            D3D12_DESCRIPTOR_RANGE_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE
+                                        };
                                         let range_type = if is_uav {
                                             D3D12_DESCRIPTOR_RANGE_TYPE_UAV
                                         } else {
@@ -3922,6 +3935,18 @@ impl HostPipeline {
                                     }
                                     let desc_flags = if kind == D3D12_ROOT_PARAMETER_TYPE_CBV {
                                         D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE
+                                    } else if kind == D3D12_ROOT_PARAMETER_TYPE_SRV {
+                                        if slot == larp_shader::emit::SLOT_SHIFTS
+                                            || slot == larp_shader::emit::SLOT_STRIDES
+                                            || slot == larp_shader::emit::SLOT_MEMORY
+                                            || larp_shader::emit::sites::is_rtas_slot(slot)
+                                        {
+                                            D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE
+                                        } else if !stage_stores {
+                                            D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE
+                                        } else {
+                                            D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE
+                                        }
                                     } else {
                                         D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE
                                     };
@@ -6199,7 +6224,7 @@ fn try_global_root_signature<'a>(
                 NumDescriptors: 1,
                 BaseShaderRegister: u32::from(reg),
                 RegisterSpace: ROOT_CBV_SPACE,
-                Flags: D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE,
+                Flags: D3D12_DESCRIPTOR_RANGE_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE,
                 OffsetInDescriptorsFromTableStart: 0,
             }));
             let rptr: *const D3D12_DESCRIPTOR_RANGE1 = &**ranges.last().unwrap();
@@ -6208,7 +6233,7 @@ fn try_global_root_signature<'a>(
                 num_descriptors: 1,
                 base_register: u32::from(reg),
                 register_space: ROOT_CBV_SPACE,
-                flags: D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE.0,
+                flags: D3D12_DESCRIPTOR_RANGE_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE.0,
                 offset: 0,
                 visibility: vis.0,
             });
