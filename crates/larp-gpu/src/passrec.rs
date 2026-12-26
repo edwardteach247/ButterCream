@@ -1017,7 +1017,6 @@ fn card_constants(list: &HostList, exec: &Exec, k: usize, address: u64, len: u32
         crate::barriers::wait(list, crate::barriers::Wait::Dump);
         *waited = true;
     }
-    list.materialize_pod_prefix(crate::host::frame_compiler::PodFallbackReason::Other);
     // SAFETY: an open list; both buffers are live and the ranges inside
     // them (checked above; the destination is the copy's own).
     unsafe { list.list.CopyBufferRegion(&into, at, &shadow.buffer, offset, u64::from(len)) };

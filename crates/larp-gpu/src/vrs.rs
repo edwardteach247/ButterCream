@@ -333,16 +333,8 @@ pub(crate) fn set_shading_rate(list: &HostList, base_rate: u32, combiners: Optio
 
 #[inline(always)]
 fn set_image_pod_or_com(list: &HostList, image: Option<&ID3D12Resource>) {
-    let q = if list.alloc_kind() == crate::allocators::COMPUTE {
-        crate::queues::COMPUTE as u32
-    } else {
-        crate::queues::GRAPHICS as u32
-    };
-    crate::host::frame_compiler::pod_record_shading_rate_image(list.id(), q, image);
-    if !crate::host::cmd_sink::pod_only_active(list.id()) {
-        // SAFETY: open Tier-2 VRS list; caller keeps `image` alive until list finishes.
-        unsafe { list.list7.RSSetShadingRateImage(image) };
-    }
+    // SAFETY: open Tier-2 VRS list; caller keeps `image` alive until list finishes.
+    unsafe { list.list7.RSSetShadingRateImage(image) };
 }
 
 /// Re-binds an already validated (and downsampled, if needed) host shading-rate
@@ -966,7 +958,6 @@ fn downsample_rate_image(
         build_downsample_barriers(src.texture.as_raw(), src_layout, dst.as_raw());
 
     list.mark_gpu_work();
-    list.materialize_pod_prefix(crate::host::frame_compiler::PodFallbackReason::Other);
     // Reuse the list's already-bound title descriptor heap (`alloc_bound_heap_slots(2)`)
     // whenever available to eliminate mid-frame `SetDescriptorHeaps` GPU pipeline flushes!
     let bound_slots = list.alloc_bound_heap_slots(2);

@@ -1303,7 +1303,6 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
         ),
     ];
     list.mark_gpu_work();
-    list.materialize_pod_prefix(crate::host::frame_compiler::PodFallbackReason::CopyClear);
     // Fuse title + private FG copy transitions into 2 Enhanced Barrier calls (was 4), stack-buffered.
     let pre_total = there.len() + v_there.len() + copies_in.len();
     if pre_total <= 8 {

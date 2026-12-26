@@ -41,66 +41,6 @@ use windows::core::{PCSTR, s};
 
 use crate::host::{HostList, host};
 
-#[inline(always)]
-fn pod_skip_worker_com(list_id: u64) -> bool {
-    crate::host::cmd_sink::pod_only_active(list_id)
-}
-
-#[inline(always)]
-fn pod_queue_id(list: &HostList) -> u32 {
-    if list.alloc_kind() == crate::allocators::COMPUTE {
-        crate::queues::COMPUTE as u32
-    } else {
-        crate::queues::GRAPHICS as u32
-    }
-}
-
-#[inline]
-fn pod_push_borrowed_buffer_barrier(
-    out: &mut Vec<(ID3D12Resource, u32, u32, u32, u32, u64, u64)>,
-    raw: usize,
-    sync_before: D3D12_BARRIER_SYNC,
-    sync_after: D3D12_BARRIER_SYNC,
-    access_before: D3D12_BARRIER_ACCESS,
-    access_after: D3D12_BARRIER_ACCESS,
-) -> bool {
-    use windows::core::Interface;
-    if crate::heapfeed::is_l0_buffer_raw(raw) {
-        return true;
-    }
-    let ptr = raw as *mut std::ffi::c_void;
-    // SAFETY: caller guarantees `raw` is a live `ID3D12Resource` held by the list.
-    let Some(res) = (unsafe { ID3D12Resource::from_raw_borrowed(&ptr) }) else {
-        return false;
-    };
-    out.push((
-        res.clone(),
-        sync_before.0 as u32,
-        sync_after.0 as u32,
-        access_before.0 as u32,
-        access_after.0 as u32,
-        0,
-        u64::MAX,
-    ));
-    true
-}
-
-#[inline]
-fn pod_record_dispatch_op(list_id: u64, queue_id: u32, groups_x: u32, groups_y: u32, groups_z: u32) {
-    crate::host::frame_compiler::pod_record_dispatch(
-        list_id,
-        queue_id,
-        crate::host::frame_arena::DispatchOp {
-            pso_id: 0,
-            groups_x,
-            groups_y,
-            groups_z,
-            pass_id: 0,
-            flags: 0,
-        },
-    );
-}
-
 // Written for both compilers `D3DCompile` may be: Microsoft's and, under
 // Wine, vkd3d-shader's, which lacks `ByteAddressBuffer`/`RWByteAddressBuffer`
 // methods, `[allow_uav_condition]`, and embedded `[RootSignature(...)]`.
@@ -1752,60 +1692,37 @@ pub(crate) fn expand_tier_b_mesh_args_with_barrier(
     }
     list.note_compute_stage();
     list.mark_gpu_clamp_work();
-    let pod_only = pod_skip_worker_com(list.id());
-    if pod_only && !list.has_unrecorded_barriers() {
-        crate::host::frame_compiler::pod_record_enhanced_barriers(
-            list.id(),
-            pod_queue_id(list),
-            &[reuse_barrier],
-            &[(
-                dst.clone(),
-                D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 as u32,
-                D3D12_BARRIER_SYNC_EXECUTE_INDIRECT.0 as u32,
-                D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 as u32,
-                D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT.0 as u32,
-                0,
-                u64::MAX,
-            )],
-        );
-    } else {
-        if pod_only {
-            list.materialize_pod_prefix(
-                crate::host::frame_compiler::PodFallbackReason::Indirect,
-            );
-        }
-        // SAFETY: `dst` stays alive for the duration of `Barrier` (held in `indirect_slot`),
-        // and both stack barrier structs remain valid through the call. Merging the dst
-        // buffer transition and ring-reuse global barrier avoids two back-to-back driver
-        // `Barrier()` calls with zero intervening GPU work.
-        unsafe {
-            let buf_barrier = D3D12_BUFFER_BARRIER {
-                SyncBefore: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
-                SyncAfter: D3D12_BARRIER_SYNC_EXECUTE_INDIRECT,
-                AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
-                AccessAfter: D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT,
-                pResource: std::mem::transmute_copy(&dst),
-                Offset: 0,
-                Size: u64::MAX,
-            };
-            let groups = [
-                D3D12_BARRIER_GROUP {
-                    Type: D3D12_BARRIER_TYPE_BUFFER,
-                    NumBarriers: 1,
-                    Anonymous: D3D12_BARRIER_GROUP_0 {
-                        pBufferBarriers: &buf_barrier,
-                    },
+    // SAFETY: `dst` stays alive for the duration of `Barrier` (held in `indirect_slot`),
+    // and both stack barrier structs remain valid through the call. Merging the dst
+    // buffer transition and ring-reuse global barrier avoids two back-to-back driver
+    // `Barrier()` calls with zero intervening GPU work.
+    unsafe {
+        let buf_barrier = D3D12_BUFFER_BARRIER {
+            SyncBefore: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+            SyncAfter: D3D12_BARRIER_SYNC_EXECUTE_INDIRECT,
+            AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+            AccessAfter: D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT,
+            pResource: std::mem::transmute_copy(&dst),
+            Offset: 0,
+            Size: u64::MAX,
+        };
+        let groups = [
+            D3D12_BARRIER_GROUP {
+                Type: D3D12_BARRIER_TYPE_BUFFER,
+                NumBarriers: 1,
+                Anonymous: D3D12_BARRIER_GROUP_0 {
+                    pBufferBarriers: &buf_barrier,
                 },
-                D3D12_BARRIER_GROUP {
-                    Type: D3D12_BARRIER_TYPE_GLOBAL,
-                    NumBarriers: 1,
-                    Anonymous: D3D12_BARRIER_GROUP_0 {
-                        pGlobalBarriers: &reuse_barrier,
-                    },
+            },
+            D3D12_BARRIER_GROUP {
+                Type: D3D12_BARRIER_TYPE_GLOBAL,
+                NumBarriers: 1,
+                Anonymous: D3D12_BARRIER_GROUP_0 {
+                    pGlobalBarriers: &reuse_barrier,
                 },
-            ];
-            list.list7.Barrier(&groups);
-        }
+            },
+        ];
+        list.list7.Barrier(&groups);
     }
     Some((dst, at))
 }
@@ -2328,59 +2245,20 @@ pub(crate) fn record_check(list: &HostList, (src, src_offset): (&ID3D12Resource,
     crate::barriers::clamp_before(list, src, None);
     let constants = [2u32, 12, 1, args_offset, CHECK, tag, 0];
     let pso = select_pipeline(1, &c.pso, c.single.as_ref());
-    let pod_only = pod_skip_worker_com(list.id());
-    if crate::host::frame_compiler::enabled() {
-        let id = list.id();
-        let q = pod_queue_id(list);
-        crate::host::frame_compiler::pod_record_root_sig(id, q, true, &c.root);
-        crate::host::frame_compiler::pod_record_pso(id, q, pso);
-        crate::host::frame_compiler::pod_record_bind_table(
-            id,
-            q,
-            crate::host::frame_compiler::BIND_CMP_UAV,
-            4,
-            budget,
-        );
-        crate::host::frame_compiler::pod_record_root_constants(id, q, true, 0, 0, &constants);
-        crate::host::frame_compiler::pod_record_bind_table(
-            id,
-            q,
-            crate::host::frame_compiler::BIND_CMP_SRV,
-            1,
-            src_gpu,
-        );
-        crate::host::frame_compiler::pod_record_bind_table(
-            id,
-            q,
-            crate::host::frame_compiler::BIND_CMP_SRV,
-            2,
-            src_gpu,
-        );
-        crate::host::frame_compiler::pod_record_bind_table(
-            id,
-            q,
-            crate::host::frame_compiler::BIND_CMP_UAV,
-            3,
-            budget,
-        );
-        pod_record_dispatch_op(id, q, 1, 1, 1);
-    }
-    if !pod_only {
-        // SAFETY: an open list; our root signature and pipeline; the record's
-        // buffer and the list's budget words, live. Nothing is written but the
-        // budget's words 7 and 8, by atomics.
-        unsafe {
-            let l = &list.list;
-            l.SetComputeRootSignature(&c.root);
-            l.SetPipelineState(pso);
-            l.SetComputeRootUnorderedAccessView(4, budget);
-            l.SetComputeRoot32BitConstants(0, 7, constants.as_ptr().cast(), 0);
-            l.SetComputeRootShaderResourceView(1, src_gpu);
-            l.SetComputeRootShaderResourceView(2, src_gpu);
-            // Not written in the check mode.
-            l.SetComputeRootUnorderedAccessView(3, budget);
-            l.Dispatch(1, 1, 1);
-        }
+    // SAFETY: an open list; our root signature and pipeline; the record's
+    // buffer and the list's budget words, live. Nothing is written but the
+    // budget's words 7 and 8, by atomics.
+    unsafe {
+        let l = &list.list;
+        l.SetComputeRootSignature(&c.root);
+        l.SetPipelineState(pso);
+        l.SetComputeRootUnorderedAccessView(4, budget);
+        l.SetComputeRoot32BitConstants(0, 7, constants.as_ptr().cast(), 0);
+        l.SetComputeRootShaderResourceView(1, src_gpu);
+        l.SetComputeRootShaderResourceView(2, src_gpu);
+        // Not written in the check mode.
+        l.SetComputeRootUnorderedAccessView(3, budget);
+        l.Dispatch(1, 1, 1);
     }
     true
 }
@@ -2546,9 +2424,7 @@ fn record_clamp_at_with_verts(
         }
         None => (src_gpu, 0u32, 0u32),
     };
-    let pod_only_clamp = host_list.is_some_and(|hl| pod_skip_worker_com(hl.id()));
     if records > 0
-        && !pod_only_clamp
         && workgraph_clamp_eligible(how)
         && crate::host::workgraphs::ready()
         && let Some(hl) = host_list
@@ -2593,56 +2469,7 @@ fn record_passes(
     // Diagnostics: counted.
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::IndirectBounded, 1);
-    let pod_only = pod_host.is_some_and(|hl| pod_skip_worker_com(hl.id()));
-    if let Some(hl) = pod_host
-        && pod_only
-    {
-        let id = hl.id();
-        let q = pod_queue_id(hl);
-        let mut bound = false;
-        for &(src_gpu, count_gpu, dst_gpu, constants, records) in passes {
-            if records == 0 {
-                continue;
-            }
-            if !bound {
-                crate::host::frame_compiler::pod_record_root_sig(id, q, true, &c.root);
-                crate::host::frame_compiler::pod_record_bind_table(
-                    id,
-                    q,
-                    crate::host::frame_compiler::BIND_CMP_UAV,
-                    4,
-                    budget,
-                );
-                bound = true;
-            }
-            let pso = select_pipeline(records, &c.pso, c.single.as_ref());
-            crate::host::frame_compiler::pod_record_pso(id, q, pso);
-            crate::host::frame_compiler::pod_record_root_constants(id, q, true, 0, 0, &constants);
-            crate::host::frame_compiler::pod_record_bind_table(
-                id,
-                q,
-                crate::host::frame_compiler::BIND_CMP_SRV,
-                1,
-                src_gpu,
-            );
-            crate::host::frame_compiler::pod_record_bind_table(
-                id,
-                q,
-                crate::host::frame_compiler::BIND_CMP_SRV,
-                2,
-                count_gpu,
-            );
-            crate::host::frame_compiler::pod_record_bind_table(
-                id,
-                q,
-                crate::host::frame_compiler::BIND_CMP_UAV,
-                3,
-                dst_gpu,
-            );
-            pod_record_dispatch_op(id, q, records.div_ceil(64), 1, 1);
-        }
-        return;
-    }
+    let _ = pod_host;
     // SAFETY: an open list; our root signature and pipeline; live source,
     // count, scratch destination, and budget buffers. `src` and `count` stay
     // in `COMMON` / `GENERIC_READ` via implicit buffer promotion, and the
@@ -4312,34 +4139,7 @@ unsafe fn emit_borrowed_buffer_barriers_pod(
     if raws.is_empty() {
         return;
     }
-    if let Some(hl) = pod_host
-        && pod_skip_worker_com(hl.id())
-    {
-        if !hl.has_unrecorded_barriers() {
-            let mut pod_bufs = Vec::with_capacity(raws.len());
-            if raws.iter().all(|&raw| {
-                pod_push_borrowed_buffer_barrier(
-                    &mut pod_bufs,
-                    raw,
-                    sync_before,
-                    sync_after,
-                    access_before,
-                    access_after,
-                )
-            }) {
-                if !pod_bufs.is_empty() {
-                    crate::host::frame_compiler::pod_record_enhanced_barriers(
-                        hl.id(),
-                        pod_queue_id(hl),
-                        &[],
-                        &pod_bufs,
-                    );
-                }
-                return;
-            }
-        }
-        hl.materialize_pod_prefix(crate::host::frame_compiler::PodFallbackReason::Indirect);
-    }
+    let _ = pod_host;
     unsafe {
         emit_borrowed_buffer_barriers(
             list7,
@@ -4360,56 +4160,7 @@ unsafe fn emit_mdei_gather_pre_barriers_pod(
     src_sync_before: D3D12_BARRIER_SYNC,
     src_access_before: D3D12_BARRIER_ACCESS,
 ) {
-    if let Some(hl) = pod_host
-        && pod_skip_worker_com(hl.id())
-    {
-        if !hl.has_unrecorded_barriers() {
-            let mut war_stack = [0usize; MDEI_INLINE_BARRIER_CAP];
-            let mut war_overflow = Vec::new();
-            let war_n =
-                filter_disjoint_war_dst_raws(src_raws, dst_raws, &mut war_stack, &mut war_overflow);
-            let war_dst_raws = if war_overflow.is_empty() {
-                &war_stack[..war_n]
-            } else {
-                &war_overflow
-            };
-            let (dst_sync_before, dst_sync_after, dst_access_before, dst_access_after) =
-                mdei_dst_war_barrier_state();
-            let mut pod_bufs = Vec::with_capacity(src_raws.len() + war_dst_raws.len());
-            let srcs_ok = src_raws.iter().all(|&raw| {
-                pod_push_borrowed_buffer_barrier(
-                    &mut pod_bufs,
-                    raw,
-                    src_sync_before,
-                    D3D12_BARRIER_SYNC_COMPUTE_SHADING,
-                    src_access_before,
-                    D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
-                )
-            });
-            let dsts_ok = war_dst_raws.iter().all(|&raw| {
-                pod_push_borrowed_buffer_barrier(
-                    &mut pod_bufs,
-                    raw,
-                    dst_sync_before,
-                    dst_sync_after,
-                    dst_access_before,
-                    dst_access_after,
-                )
-            });
-            if srcs_ok && dsts_ok {
-                if !pod_bufs.is_empty() {
-                    crate::host::frame_compiler::pod_record_enhanced_barriers(
-                        hl.id(),
-                        pod_queue_id(hl),
-                        &[],
-                        &pod_bufs,
-                    );
-                }
-                return;
-            }
-        }
-        hl.materialize_pod_prefix(crate::host::frame_compiler::PodFallbackReason::Indirect);
-    }
+    let _ = pod_host;
     unsafe {
         emit_mdei_gather_pre_barriers(
             list7,
@@ -4444,8 +4195,7 @@ fn record_mdei_gather_batches_inner(
     if !batches.iter().any(|b| b.job_count > 0) {
         return;
     }
-    let pod_only = pod_host.is_some_and(|hl| pod_skip_worker_com(hl.id()));
-    let wg_ready = !pod_only && crate::host::workgraphs::ready() && list10.is_some();
+    let wg_ready = crate::host::workgraphs::ready() && list10.is_some();
     let cs_fallback = if wg_ready { None } else { mdei_gather() };
     if !wg_ready && cs_fallback.is_none() {
         return;
@@ -4498,13 +4248,10 @@ fn record_mdei_gather_batches_inner(
     if !used_wg
         && let Some(g) = cs_fallback.or_else(mdei_gather)
     {
-        if let Some(hl) = pod_host
-            && pod_skip_worker_com(hl.id())
-        {
-            let id = hl.id();
-            let q = pod_queue_id(hl);
-            crate::host::frame_compiler::pod_record_root_sig(id, q, true, &g.root);
-            crate::host::frame_compiler::pod_record_pso(id, q, &g.pso);
+        // SAFETY: open command list; `g.root` and `g.pso` are immortal; all batch buffers are live.
+        unsafe {
+            list.SetComputeRootSignature(&g.root);
+            list.SetPipelineState(&g.pso);
             let mut last_src_gpu = u64::MAX;
             let mut last_upload_gpu = u64::MAX;
             let mut last_dst_gpu = u64::MAX;
@@ -4512,72 +4259,23 @@ fn record_mdei_gather_batches_inner(
                 if b.job_count == 0 {
                     continue;
                 }
-                let src_gpu = unsafe { b.src_buf.GetGPUVirtualAddress() };
-                let dst_gpu = unsafe { b.dst_buf.GetGPUVirtualAddress() };
+                let src_gpu = b.src_buf.GetGPUVirtualAddress();
+                let dst_gpu = b.dst_buf.GetGPUVirtualAddress();
                 let header = [b.job_count, b.jobs_offset_dw, 0u32, 0u32];
-                crate::host::frame_compiler::pod_record_root_constants(id, q, true, 0, 0, &header);
+                list.SetComputeRoot32BitConstants(0, 4, header.as_ptr().cast(), 0);
                 if src_gpu != last_src_gpu {
-                    crate::host::frame_compiler::pod_record_bind_table(
-                        id,
-                        q,
-                        crate::host::frame_compiler::BIND_CMP_SRV,
-                        1,
-                        src_gpu,
-                    );
+                    list.SetComputeRootShaderResourceView(1, src_gpu);
                     last_src_gpu = src_gpu;
                 }
                 if b.upload_gpu != last_upload_gpu {
-                    crate::host::frame_compiler::pod_record_bind_table(
-                        id,
-                        q,
-                        crate::host::frame_compiler::BIND_CMP_SRV,
-                        2,
-                        b.upload_gpu,
-                    );
+                    list.SetComputeRootShaderResourceView(2, b.upload_gpu);
                     last_upload_gpu = b.upload_gpu;
                 }
                 if dst_gpu != last_dst_gpu {
-                    crate::host::frame_compiler::pod_record_bind_table(
-                        id,
-                        q,
-                        crate::host::frame_compiler::BIND_CMP_UAV,
-                        3,
-                        dst_gpu,
-                    );
+                    list.SetComputeRootUnorderedAccessView(3, dst_gpu);
                     last_dst_gpu = dst_gpu;
                 }
-                pod_record_dispatch_op(id, q, b.job_count.div_ceil(64), 1, 1);
-            }
-        } else {
-            // SAFETY: open command list; `g.root` and `g.pso` are immortal; all batch buffers are live.
-            unsafe {
-                list.SetComputeRootSignature(&g.root);
-                list.SetPipelineState(&g.pso);
-                let mut last_src_gpu = u64::MAX;
-                let mut last_upload_gpu = u64::MAX;
-                let mut last_dst_gpu = u64::MAX;
-                for b in batches {
-                    if b.job_count == 0 {
-                        continue;
-                    }
-                    let src_gpu = b.src_buf.GetGPUVirtualAddress();
-                    let dst_gpu = b.dst_buf.GetGPUVirtualAddress();
-                    let header = [b.job_count, b.jobs_offset_dw, 0u32, 0u32];
-                    list.SetComputeRoot32BitConstants(0, 4, header.as_ptr().cast(), 0);
-                    if src_gpu != last_src_gpu {
-                        list.SetComputeRootShaderResourceView(1, src_gpu);
-                        last_src_gpu = src_gpu;
-                    }
-                    if b.upload_gpu != last_upload_gpu {
-                        list.SetComputeRootShaderResourceView(2, b.upload_gpu);
-                        last_upload_gpu = b.upload_gpu;
-                    }
-                    if dst_gpu != last_dst_gpu {
-                        list.SetComputeRootUnorderedAccessView(3, dst_gpu);
-                        last_dst_gpu = dst_gpu;
-                    }
-                    list.Dispatch(b.job_count.div_ceil(64), 1, 1);
-                }
+                list.Dispatch(b.job_count.div_ceil(64), 1, 1);
             }
         }
     }
@@ -4640,8 +4338,8 @@ pub(crate) fn record_mdei_gather_with_chained_clamp(
     if batch.job_count == 0 {
         return false;
     }
-    let pod_only = pod_host.is_some_and(|hl| pod_skip_worker_com(hl.id()));
-    let wg_ready = !pod_only && crate::host::workgraphs::ready() && list10.is_some();
+    let _ = pod_host;
+    let wg_ready = crate::host::workgraphs::ready() && list10.is_some();
     if wg_ready
         && crate::host::workgraphs::build_mdei_gather_record(batch.job_count, batch.jobs_offset_dw, Some(chained))
             .is_some()
@@ -4935,94 +4633,7 @@ fn record_mdei_gather_inline_inner(
         },
     };
     let dst_gpu = unsafe { dst_buf.GetGPUVirtualAddress() };
-    let pod_only = pod_host.is_some_and(|hl| pod_skip_worker_com(hl.id()));
-    if let Some(hl) = pod_host
-        && pod_only
-    {
-        if !hl.has_unrecorded_barriers() {
-            let id = hl.id();
-            let q = pod_queue_id(hl);
-            let mut pod_pre = Vec::with_capacity(src_n + 1);
-            let mut ok = true;
-            for &(src_idx, _, job_count) in jobs_per_src {
-                if job_count == 0 {
-                    continue;
-                }
-                if !pod_push_borrowed_buffer_barrier(
-                    &mut pod_pre,
-                    src_raws[src_idx],
-                    sync_before,
-                    D3D12_BARRIER_SYNC_COMPUTE_SHADING,
-                    access_before,
-                    D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
-                ) {
-                    ok = false;
-                    break;
-                }
-            }
-            if ok {
-                pod_pre.push((
-                    dst_buf.clone(),
-                    D3D12_BARRIER_SYNC_EXECUTE_INDIRECT.0 as u32,
-                    D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 as u32,
-                    D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT.0 as u32,
-                    D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 as u32,
-                    0,
-                    u64::MAX,
-                ));
-                crate::host::frame_compiler::pod_record_enhanced_barriers(id, q, &[], &pod_pre);
-                crate::host::frame_compiler::pod_record_root_sig(id, q, true, &g.root);
-                crate::host::frame_compiler::pod_record_pso(id, q, &g.pso);
-                crate::host::frame_compiler::pod_record_bind_table(
-                    id,
-                    q,
-                    crate::host::frame_compiler::BIND_CMP_SRV,
-                    2,
-                    upload_gpu,
-                );
-                crate::host::frame_compiler::pod_record_bind_table(
-                    id,
-                    q,
-                    crate::host::frame_compiler::BIND_CMP_UAV,
-                    3,
-                    dst_gpu,
-                );
-                for &(src_gpu, jobs_off_dw, job_count) in &src_gpus[..src_n] {
-                    let header = match corner_verts_per_group {
-                        Some(vpg) => corner_mdei_header(job_count, jobs_off_dw, vpg),
-                        None => [job_count, jobs_off_dw, 0u32, 0u32],
-                    };
-                    crate::host::frame_compiler::pod_record_root_constants(
-                        id, q, true, 0, 0, &header,
-                    );
-                    crate::host::frame_compiler::pod_record_bind_table(
-                        id,
-                        q,
-                        crate::host::frame_compiler::BIND_CMP_SRV,
-                        1,
-                        src_gpu,
-                    );
-                    pod_record_dispatch_op(id, q, job_count.div_ceil(64), 1, 1);
-                }
-                crate::host::frame_compiler::pod_record_enhanced_barriers(
-                    id,
-                    q,
-                    &[],
-                    &[(
-                        dst_buf.clone(),
-                        D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 as u32,
-                        D3D12_BARRIER_SYNC_EXECUTE_INDIRECT.0 as u32,
-                        D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 as u32,
-                        D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT.0 as u32,
-                        0,
-                        u64::MAX,
-                    )],
-                );
-                return true;
-            }
-        }
-        hl.materialize_pod_prefix(crate::host::frame_compiler::PodFallbackReason::Indirect);
-    }
+    let _ = pod_host;
 
     // SAFETY: open list; `pre_barriers[..pre_n]` initialized with live borrowed COM pointers.
     unsafe { list7.Barrier(&[pre_group]) };
@@ -6039,34 +5650,7 @@ unsafe fn emit_pass_gather_barriers_pod(
     if specs.is_empty() {
         return;
     }
-    if let Some(hl) = pod_host
-        && pod_skip_worker_com(hl.id())
-    {
-        if !hl.has_unrecorded_barriers() {
-            let mut pod_bufs = Vec::with_capacity(specs.len());
-            if specs.iter().all(|s| {
-                pod_push_borrowed_buffer_barrier(
-                    &mut pod_bufs,
-                    s.buf_raw,
-                    s.sync_before,
-                    s.sync_after,
-                    s.access_before,
-                    s.access_after,
-                )
-            }) {
-                if !pod_bufs.is_empty() {
-                    crate::host::frame_compiler::pod_record_enhanced_barriers(
-                        hl.id(),
-                        pod_queue_id(hl),
-                        &[],
-                        &pod_bufs,
-                    );
-                }
-                return;
-            }
-        }
-        hl.materialize_pod_prefix(crate::host::frame_compiler::PodFallbackReason::Indirect);
-    }
+    let _ = pod_host;
     unsafe { emit_pass_gather_barriers(list7, specs) };
 }
 
@@ -6137,11 +5721,8 @@ pub(crate) fn record_pass_gather_plan(
     unsafe { emit_pass_gather_barriers_pod(pod_host, list7, &plan.pre_barriers) };
 
     // 2. Bind each gather PSO at most once (resetting root SRV/UAV caches on root sig switch).
-    if let Some(hl) = pod_host
-        && pod_skip_worker_com(hl.id())
-    {
-        let id = hl.id();
-        let q = pod_queue_id(hl);
+    // SAFETY: open command list; `regular_g`/`corner_g` are immortal; `upload_gpu` is fence-guarded.
+    unsafe {
         let mut bound_corner: Option<bool> = None;
         let mut last_src_gpu = u64::MAX;
         let mut last_dst_gpu = u64::MAX;
@@ -6153,15 +5734,10 @@ pub(crate) fn record_pass_gather_plan(
                 } else {
                     regular_g.expect("validated regular_g")
                 };
-                crate::host::frame_compiler::pod_record_root_sig(id, q, true, &g.root);
-                crate::host::frame_compiler::pod_record_pso(id, q, &g.pso);
-                crate::host::frame_compiler::pod_record_bind_table(
-                    id,
-                    q,
-                    crate::host::frame_compiler::BIND_CMP_SRV,
-                    2,
-                    upload_gpu,
-                );
+                list.SetComputeRootSignature(&g.root);
+                list.SetPipelineState(&g.pso);
+                list.SetComputeRootShaderResourceView(2, upload_gpu);
+                // Switching root signatures invalidates all compute root args.
                 last_src_gpu = u64::MAX;
                 last_dst_gpu = u64::MAX;
                 bound_corner = Some(is_corner);
@@ -6171,67 +5747,16 @@ pub(crate) fn record_pass_gather_plan(
             } else {
                 [job_count, jobs_off_dw, 0u32, 0u32]
             };
-            crate::host::frame_compiler::pod_record_root_constants(id, q, true, 0, 0, &header);
+            list.SetComputeRoot32BitConstants(0, 4, header.as_ptr().cast(), 0);
             if src_gpu != last_src_gpu {
-                crate::host::frame_compiler::pod_record_bind_table(
-                    id,
-                    q,
-                    crate::host::frame_compiler::BIND_CMP_SRV,
-                    1,
-                    src_gpu,
-                );
+                list.SetComputeRootShaderResourceView(1, src_gpu);
                 last_src_gpu = src_gpu;
             }
             if dst_gpu != last_dst_gpu {
-                crate::host::frame_compiler::pod_record_bind_table(
-                    id,
-                    q,
-                    crate::host::frame_compiler::BIND_CMP_UAV,
-                    3,
-                    dst_gpu,
-                );
+                list.SetComputeRootUnorderedAccessView(3, dst_gpu);
                 last_dst_gpu = dst_gpu;
             }
-            pod_record_dispatch_op(id, q, groups_x, 1, 1);
-        }
-    } else {
-        // SAFETY: open command list; `regular_g`/`corner_g` are immortal; `upload_gpu` is fence-guarded.
-        unsafe {
-            let mut bound_corner: Option<bool> = None;
-            let mut last_src_gpu = u64::MAX;
-            let mut last_dst_gpu = u64::MAX;
-            for &(src_gpu, dst_gpu, jobs_off_dw, job_count, groups_x, corner_vpg) in &resolved {
-                let is_corner = corner_vpg != 0;
-                if bound_corner != Some(is_corner) {
-                    let g = if is_corner {
-                        corner_g.expect("validated corner_g")
-                    } else {
-                        regular_g.expect("validated regular_g")
-                    };
-                    list.SetComputeRootSignature(&g.root);
-                    list.SetPipelineState(&g.pso);
-                    list.SetComputeRootShaderResourceView(2, upload_gpu);
-                    // Switching root signatures invalidates all compute root args.
-                    last_src_gpu = u64::MAX;
-                    last_dst_gpu = u64::MAX;
-                    bound_corner = Some(is_corner);
-                }
-                let header = if is_corner {
-                    corner_mdei_header(job_count, jobs_off_dw, corner_vpg)
-                } else {
-                    [job_count, jobs_off_dw, 0u32, 0u32]
-                };
-                list.SetComputeRoot32BitConstants(0, 4, header.as_ptr().cast(), 0);
-                if src_gpu != last_src_gpu {
-                    list.SetComputeRootShaderResourceView(1, src_gpu);
-                    last_src_gpu = src_gpu;
-                }
-                if dst_gpu != last_dst_gpu {
-                    list.SetComputeRootUnorderedAccessView(3, dst_gpu);
-                    last_dst_gpu = dst_gpu;
-                }
-                list.Dispatch(groups_x, 1, 1);
-            }
+            list.Dispatch(groups_x, 1, 1);
         }
     }
 
@@ -6793,116 +6318,59 @@ pub extern "C" fn larp_rt_build_dispatch_batch(
         list.keep(default_buf);
         let pre = rt_build_default_pre_copy_barrier(true);
         let post = rt_build_default_post_copy_barrier();
-        let id = list.id();
-        let q = pod_queue_id(list);
-        let mut use_pod = pod_skip_worker_com(id);
-        if use_pod && list.has_unrecorded_barriers() {
-            list.materialize_pod_prefix(crate::host::frame_compiler::PodFallbackReason::Indirect);
-            use_pod = false;
-        }
-        if use_pod {
-            crate::host::frame_compiler::pod_record_enhanced_barriers(
-                id,
-                q,
-                &[],
-                &[(
-                    default_buf.clone(),
-                    pre.sync_before.0 as u32,
-                    pre.sync_after.0 as u32,
-                    pre.access_before.0 as u32,
-                    pre.access_after.0 as u32,
-                    pre.offset,
-                    pre.size,
-                )],
-            );
-            crate::host::frame_compiler::pod_record_copy_buffer_region(
-                id,
-                q,
+        // SAFETY: open command list; `default_buf` is immortal in `DEFAULT` VRAM and
+        // `ManuallyDrop` borrows without COM AddRef/Release.
+        unsafe {
+            let pre_borrowed = ID3D12Resource::from_raw(default_buf.as_raw());
+            let pre_b = D3D12_BUFFER_BARRIER {
+                SyncBefore: pre.sync_before,
+                SyncAfter: pre.sync_after,
+                AccessBefore: pre.access_before,
+                AccessAfter: pre.access_after,
+                pResource: std::mem::ManuallyDrop::new(Some(pre_borrowed)),
+                Offset: pre.offset,
+                Size: pre.size,
+            };
+            let pre_g = D3D12_BARRIER_GROUP {
+                Type: D3D12_BARRIER_TYPE_BUFFER,
+                NumBarriers: 1,
+                Anonymous: D3D12_BARRIER_GROUP_0 {
+                    pBufferBarriers: &pre_b,
+                },
+            };
+            list.list7.Barrier(&[pre_g]);
+            list.list.CopyBufferRegion(
                 default_buf,
                 default_off,
                 upload_buf,
                 upload_off,
                 arg_bytes,
             );
-            crate::host::frame_compiler::pod_record_enhanced_barriers(
-                id,
-                q,
-                &[],
-                &[(
-                    default_buf.clone(),
-                    post.sync_before.0 as u32,
-                    post.sync_after.0 as u32,
-                    post.access_before.0 as u32,
-                    post.access_after.0 as u32,
-                    post.offset,
-                    post.size,
-                )],
-            );
-            crate::barriers::loom_dispatch(list);
-            crate::host::frame_compiler::pod_record_execute_indirect(
-                id,
-                q,
-                sig,
-                count as u32,
-                default_buf,
-                default_off,
-                None,
-            );
-        } else {
-            // SAFETY: open command list; `default_buf` is immortal in `DEFAULT` VRAM and
-            // `ManuallyDrop` borrows without COM AddRef/Release.
-            unsafe {
-                let pre_borrowed = ID3D12Resource::from_raw(default_buf.as_raw());
-                let pre_b = D3D12_BUFFER_BARRIER {
-                    SyncBefore: pre.sync_before,
-                    SyncAfter: pre.sync_after,
-                    AccessBefore: pre.access_before,
-                    AccessAfter: pre.access_after,
-                    pResource: std::mem::ManuallyDrop::new(Some(pre_borrowed)),
-                    Offset: pre.offset,
-                    Size: pre.size,
-                };
-                let pre_g = D3D12_BARRIER_GROUP {
-                    Type: D3D12_BARRIER_TYPE_BUFFER,
-                    NumBarriers: 1,
-                    Anonymous: D3D12_BARRIER_GROUP_0 {
-                        pBufferBarriers: &pre_b,
-                    },
-                };
-                list.list7.Barrier(&[pre_g]);
-                list.list.CopyBufferRegion(
-                    default_buf,
-                    default_off,
-                    upload_buf,
-                    upload_off,
-                    arg_bytes,
-                );
-                let post_borrowed = ID3D12Resource::from_raw(default_buf.as_raw());
-                let post_b = D3D12_BUFFER_BARRIER {
-                    SyncBefore: post.sync_before,
-                    SyncAfter: post.sync_after,
-                    AccessBefore: post.access_before,
-                    AccessAfter: post.access_after,
-                    pResource: std::mem::ManuallyDrop::new(Some(post_borrowed)),
-                    Offset: post.offset,
-                    Size: post.size,
-                };
-                let post_g = D3D12_BARRIER_GROUP {
-                    Type: D3D12_BARRIER_TYPE_BUFFER,
-                    NumBarriers: 1,
-                    Anonymous: D3D12_BARRIER_GROUP_0 {
-                        pBufferBarriers: &post_b,
-                    },
-                };
-                list.list7.Barrier(&[post_g]);
-            }
-            crate::barriers::loom_dispatch(list);
-            // SAFETY: open command list; `sig`, `default_buf` (`DEFAULT` VRAM, now in
-            // `ACCESS_INDIRECT_ARGUMENT`), and `default_off` are fence-guarded and sized.
-            unsafe {
-                list.list
-                    .ExecuteIndirect(sig, count as u32, default_buf, default_off, None, 0);
-            }
+            let post_borrowed = ID3D12Resource::from_raw(default_buf.as_raw());
+            let post_b = D3D12_BUFFER_BARRIER {
+                SyncBefore: post.sync_before,
+                SyncAfter: post.sync_after,
+                AccessBefore: post.access_before,
+                AccessAfter: post.access_after,
+                pResource: std::mem::ManuallyDrop::new(Some(post_borrowed)),
+                Offset: post.offset,
+                Size: post.size,
+            };
+            let post_g = D3D12_BARRIER_GROUP {
+                Type: D3D12_BARRIER_TYPE_BUFFER,
+                NumBarriers: 1,
+                Anonymous: D3D12_BARRIER_GROUP_0 {
+                    pBufferBarriers: &post_b,
+                },
+            };
+            list.list7.Barrier(&[post_g]);
+        }
+        crate::barriers::loom_dispatch(list);
+        // SAFETY: open command list; `sig`, `default_buf` (`DEFAULT` VRAM, now in
+        // `ACCESS_INDIRECT_ARGUMENT`), and `default_off` are fence-guarded and sized.
+        unsafe {
+            list.list
+                .ExecuteIndirect(sig, count as u32, default_buf, default_off, None, 0);
         }
         list.note_compute_work();
         list.note_prior_indirect_hazard();
@@ -8429,14 +7897,5 @@ mod tests {
         assert_eq!(n2, MDEI_INLINE_BARRIER_CAP + 3);
         assert_eq!(overflow2.len(), n2);
         assert!(!overflow2.contains(&0x5002));
-    }
-
-    #[test]
-    fn pod_skip_worker_com_delegates_to_cmd_sink() {
-        let id = 0x1BD1_0051u64;
-        assert_eq!(
-            super::pod_skip_worker_com(id),
-            crate::host::cmd_sink::pod_only_active(id)
-        );
     }
 }

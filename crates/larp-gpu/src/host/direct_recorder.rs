@@ -11,12 +11,20 @@
 //!   progress-word writes inline with **0** `SYNC_ALL / ACCESS_COMMON` barriers.
 //! - Retires closed physical segments via `SegmentPool::reclaim_all(finished)`
 //!   inside `Host::bury`.
-//! - When active alongside `LARP_POD_FRAME_COMPILER=1`, bypasses the legacy
-//!   submit-thread `pod_replay.rs` triple-walk path.
+//! - When active, replaces the sunsetted `LARP_POD_FRAME_COMPILER` submit-thread
+//!   `pod_replay.rs` / `frame_arena.rs` / `frame_compiler.rs` triple-walk path.
+//! - Tombstone: `LARP_POD_FRAME_COMPILER` (`pod_replay.rs`, `frame_arena.rs`,
+//!   `frame_compiler.rs`, `-14,696` LOC) sunsetted under `NS3-4.4` after
+//!   `DirectSegmentedRecorder` promotion (`highfps @ 67741ba2`: `physical_closes=186,884`,
+//!   `logical_absorbed=1,092,785`, `baphomet_suppressed=446,197`, `pool_reused=74,753`).
+//! - Houses the minimal Baphomet TLS/sharded-flag bridge and `#[unsafe(no_mangle)]`
+//!   C-ABI hooks consumed by `apps/larp/src/baphomet.rs` (`SymbolId::BAPHOMET_ROTATE`
+//!   and `SymbolId::BAPHOMET_PROGRESS`).
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 
 use larp_d3d12_exec::cadence::parse_default_on;
@@ -29,10 +37,16 @@ use windows::Win32::Graphics::Direct3D12::{
     ID3D12GraphicsCommandList10,
 };
 
+type FastMap<K, V> = HashMap<K, V, super::gen_maps::FastHash>;
+
 const LOG_INTERVAL_MS: u64 = 5_000;
+const BAPHOMET_SHARD_COUNT: usize = 64;
+const BAPH_BIT_UNAWAITED_LABEL: u8 = 1 << 0;
+const BAPH_BIT_LOOSE_SPLIT: u8 = 1 << 1;
 
 /// Kill-switch cache: `0` = uninitialized, `1` = disabled (`=0`), `2` = enabled (default).
 static DIRECT_SEG_CACHE: AtomicU8 = AtomicU8::new(0);
+static BAPHOMET_COALESCE_CACHE: AtomicU8 = AtomicU8::new(0);
 
 // Stage 0 lock-free telemetry counters.
 static STATS_PHYSICAL_CLOSES: AtomicU64 = AtomicU64::new(0);
@@ -40,10 +54,16 @@ static STATS_LOGICAL_ABSORBED: AtomicU64 = AtomicU64::new(0);
 static STATS_PASS_SUMMARIES: AtomicU64 = AtomicU64::new(0);
 static STATS_QI_ELIDED: AtomicU64 = AtomicU64::new(0);
 static STATS_BAPHOMET_SUPPRESSED: AtomicU64 = AtomicU64::new(0);
+static STATS_BAPHOMET_LOOSE_SPLITS: AtomicU64 = AtomicU64::new(0);
+static STATS_BAPHOMET_INLINE_LABELS: AtomicU64 = AtomicU64::new(0);
 static STATS_DESC_REBINDS: AtomicU64 = AtomicU64::new(0);
-static STATS_POD_REPLAY_SKIPPED: AtomicU64 = AtomicU64::new(0);
 static STATS_PRELUDE_SEGMENTS: AtomicU64 = AtomicU64::new(0);
 static STATS_LAST_LOG_MS: AtomicU64 = AtomicU64::new(0);
+
+static BAPHOMET_LIST_SHARDS: [Mutex<Option<FastMap<u64, u8>>>; BAPHOMET_SHARD_COUNT] =
+    [const { Mutex::new(None) }; BAPHOMET_SHARD_COUNT];
+static BAPHOMET_SHARD_COUNTS: [AtomicUsize; BAPHOMET_SHARD_COUNT] =
+    [const { AtomicUsize::new(0) }; BAPHOMET_SHARD_COUNT];
 
 static START_TIME: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
 static SEGMENT_POOL: Mutex<SegmentPool> =
@@ -54,6 +74,8 @@ thread_local! {
     /// (`~60` headers = `3,840 B`, `< 16 KiB` per frame, zero per-list heap allocs).
     static SUBMIT_PLANNER: RefCell<SegmentPlanState> =
         RefCell::new(SegmentPlanState::new(DEFAULT_MAX_LOGICAL_PER_SEGMENT));
+    /// `(loose_split, unawaited_label)` flags set by Baphomet pre-call thunks.
+    static BAPHOMET_TLS: Cell<(bool, bool)> = const { Cell::new((false, false)) };
 }
 
 /// Snapshot of lock-free Stage 0 [`direct_recorder`] counters.
@@ -64,8 +86,9 @@ pub(crate) struct DirectRecorderStats {
     pub(crate) pass_summaries: u64,
     pub(crate) qi_elided: u64,
     pub(crate) baphomet_suppressed: u64,
+    pub(crate) baphomet_loose_splits: u64,
+    pub(crate) baphomet_inline_labels: u64,
     pub(crate) desc_rebinds: u64,
-    pub(crate) pod_replay_skipped: u64,
     pub(crate) prelude_segments: u64,
 }
 
@@ -116,8 +139,160 @@ pub(crate) fn record_baphomet_suppressed() {
 }
 
 #[inline(always)]
-pub(crate) fn record_pod_replay_skipped() {
-    STATS_POD_REPLAY_SKIPPED.fetch_add(1, Ordering::Relaxed);
+fn baphomet_shard_idx(list_id: u64) -> usize {
+    (((list_id.wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 58) as usize) & (BAPHOMET_SHARD_COUNT - 1)
+}
+
+/// Kill-switch `LARP_BAPHOMET_COALESCE=0|1` (default `1`).
+#[inline(always)]
+pub(crate) fn baphomet_enabled() -> bool {
+    match BAPHOMET_COALESCE_CACHE.load(Ordering::Relaxed) {
+        2 => true,
+        1 => false,
+        _ => init_baphomet_enabled(),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn init_baphomet_enabled() -> bool {
+    let on = parse_default_on(std::env::var("LARP_BAPHOMET_COALESCE").ok().as_deref());
+    BAPHOMET_COALESCE_CACHE.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+    tracing::info!(
+        on,
+        "direct_recorder: Baphomet loose-split & inline label coalescing (LARP_BAPHOMET_COALESCE)"
+    );
+    on
+}
+
+#[inline]
+fn baphomet_flags_insert(list_id: u64, bits: u8) {
+    if bits == 0 {
+        return;
+    }
+    let idx = baphomet_shard_idx(list_id);
+    let mut guard = BAPHOMET_LIST_SHARDS[idx].lock().unwrap_or_else(|e| e.into_inner());
+    let map = guard.get_or_insert_with(FastMap::default);
+    let entry = map.entry(list_id).or_insert(0);
+    *entry |= bits;
+    BAPHOMET_SHARD_COUNTS[idx].store(map.len(), Ordering::Release);
+}
+
+#[inline]
+fn baphomet_flags_get(list_id: u64) -> u8 {
+    let idx = baphomet_shard_idx(list_id);
+    if BAPHOMET_SHARD_COUNTS[idx].load(Ordering::Acquire) == 0 {
+        return 0;
+    }
+    let guard = BAPHOMET_LIST_SHARDS[idx].lock().unwrap_or_else(|e| e.into_inner());
+    guard.as_ref().and_then(|m| m.get(&list_id).copied()).unwrap_or(0)
+}
+
+#[inline]
+pub(crate) fn baphomet_flags_remove(list_id: u64) {
+    let idx = baphomet_shard_idx(list_id);
+    if BAPHOMET_SHARD_COUNTS[idx].load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let mut guard = BAPHOMET_LIST_SHARDS[idx].lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(map) = guard.as_mut()
+        && map.remove(&list_id).is_some()
+    {
+        BAPHOMET_SHARD_COUNTS[idx].store(map.len(), Ordering::Release);
+    }
+}
+
+#[inline(always)]
+pub(crate) fn is_list_baphomet_unawaited(list_id: u64) -> bool {
+    (baphomet_flags_get(list_id) & BAPH_BIT_UNAWAITED_LABEL) != 0
+}
+
+#[inline(always)]
+pub(crate) fn is_list_baphomet_loose(list_id: u64) -> bool {
+    (baphomet_flags_get(list_id) & BAPH_BIT_LOOSE_SPLIT) != 0
+}
+
+/// Baphomet Patch (`SymbolId::BAPHOMET_ROTATE`): marks the recording thread
+/// `loose = true` so `DirectSegmentedRecorder` absorbs intra-segment token rotations.
+#[inline(always)]
+pub fn set_baphomet_loose_split(loose: bool) {
+    if loose && !baphomet_enabled() {
+        return;
+    }
+    if loose {
+        STATS_BAPHOMET_LOOSE_SPLITS.fetch_add(1, Ordering::Relaxed);
+    }
+    let _ = BAPHOMET_TLS.try_with(|c| {
+        let (_, label) = c.get();
+        c.set((loose, label));
+    });
+}
+
+#[inline(always)]
+fn consume_baphomet_loose_split() -> bool {
+    BAPHOMET_TLS
+        .try_with(|c| {
+            let (loose, label) = c.get();
+            if loose {
+                c.set((false, label));
+            }
+            loose && baphomet_enabled()
+        })
+        .unwrap_or(false)
+}
+
+/// Baphomet Patch (`SymbolId::BAPHOMET_PROGRESS`): marks the next guest progress
+/// label write unawaited so `Host::submit` absorbs it without splitting segments.
+#[inline(always)]
+pub fn mark_unawaited_label_word() {
+    if !baphomet_enabled() {
+        return;
+    }
+    STATS_BAPHOMET_INLINE_LABELS.fetch_add(1, Ordering::Relaxed);
+    let _ = BAPHOMET_TLS.try_with(|c| {
+        let (loose, _) = c.get();
+        c.set((loose, true));
+    });
+}
+
+#[inline(always)]
+fn consume_unawaited_label_word() -> bool {
+    BAPHOMET_TLS
+        .try_with(|c| {
+            let (loose, label) = c.get();
+            if label {
+                c.set((loose, false));
+            }
+            label && baphomet_enabled()
+        })
+        .unwrap_or(false)
+}
+
+/// Persists the calling thread's Baphomet TLS bits onto `list_id` when closing/detaching.
+#[inline(always)]
+pub(crate) fn seal_baphomet_flags(list_id: u64) {
+    if !enabled() || !baphomet_enabled() {
+        return;
+    }
+    let baph_loose = consume_baphomet_loose_split();
+    let baph_unawaited = consume_unawaited_label_word();
+    let baph_bits = (u8::from(baph_unawaited) * BAPH_BIT_UNAWAITED_LABEL)
+        | (u8::from(baph_loose) * BAPH_BIT_LOOSE_SPLIT);
+    if baph_bits != 0 {
+        baphomet_flags_insert(list_id, baph_bits);
+    }
+}
+
+/// C-ABI bridge called by `apps/larp/src/baphomet.rs` (`SymbolId::BAPHOMET_ROTATE`).
+#[unsafe(no_mangle)]
+pub extern "C" fn larp_baphomet_set_loose_split(loose: bool) {
+    set_baphomet_loose_split(loose);
+}
+
+/// C-ABI bridge called by `apps/larp/src/baphomet.rs` (`SymbolId::BAPHOMET_PROGRESS`).
+#[unsafe(no_mangle)]
+pub extern "C" fn larp_baphomet_mark_unawaited_label_word() {
+    mark_unawaited_label_word();
 }
 
 /// Reclaims all retired pooled D3D12 segments completed by `finished`
@@ -250,8 +425,9 @@ pub(crate) fn stats() -> DirectRecorderStats {
         pass_summaries: STATS_PASS_SUMMARIES.load(Ordering::Relaxed),
         qi_elided: STATS_QI_ELIDED.load(Ordering::Relaxed),
         baphomet_suppressed: STATS_BAPHOMET_SUPPRESSED.load(Ordering::Relaxed),
+        baphomet_loose_splits: STATS_BAPHOMET_LOOSE_SPLITS.load(Ordering::Relaxed),
+        baphomet_inline_labels: STATS_BAPHOMET_INLINE_LABELS.load(Ordering::Relaxed),
         desc_rebinds: STATS_DESC_REBINDS.load(Ordering::Relaxed),
-        pod_replay_skipped: STATS_POD_REPLAY_SKIPPED.load(Ordering::Relaxed),
         prelude_segments: STATS_PRELUDE_SEGMENTS.load(Ordering::Relaxed),
     }
 }
@@ -280,21 +456,23 @@ pub(crate) fn maybe_log_stats() {
         direct_seg_pass_summaries = s.pass_summaries,
         direct_seg_qi_elided = s.qi_elided,
         direct_seg_baphomet_suppressed = s.baphomet_suppressed,
+        direct_seg_baphomet_loose = s.baphomet_loose_splits,
+        direct_seg_baphomet_labels = s.baphomet_inline_labels,
         direct_seg_desc_rebinds = s.desc_rebinds,
-        direct_seg_pod_replay_skipped = s.pod_replay_skipped,
         direct_seg_prelude_segments = s.prelude_segments,
         pool_created = pool.created,
         pool_reused = pool.reused,
         pool_in_flight = pool.in_flight,
         pool_idle = pool.idle_total,
-        "direct_recorder: physical_closes={} logical_absorbed={} pass_summaries={} qi_elided={} baphomet_suppressed={} desc_rebinds={} pod_replay_skipped={} prelude_segs={}",
+        "direct_recorder: physical_closes={} logical_absorbed={} pass_summaries={} qi_elided={} baphomet_suppressed={} baphomet_loose={} baphomet_labels={} desc_rebinds={} prelude_segs={}",
         s.physical_closes,
         s.logical_absorbed,
         s.pass_summaries,
         s.qi_elided,
         s.baphomet_suppressed,
+        s.baphomet_loose_splits,
+        s.baphomet_inline_labels,
         s.desc_rebinds,
-        s.pod_replay_skipped,
         s.prelude_segments,
     );
 }
@@ -341,5 +519,23 @@ mod tests {
         assert!(after.physical_closes >= before.physical_closes + 1);
         assert!(after.logical_absorbed >= before.logical_absorbed + 10);
         assert!(after.pass_summaries >= before.pass_summaries + 1);
+    }
+
+    #[test]
+    fn baphomet_c_abi_persists_and_clears_per_list_flags() {
+        let list_id = 0xB4F0_0001u64;
+        baphomet_flags_remove(list_id);
+        let before = stats();
+        larp_baphomet_set_loose_split(true);
+        larp_baphomet_mark_unawaited_label_word();
+        seal_baphomet_flags(list_id);
+        assert!(is_list_baphomet_loose(list_id));
+        assert!(is_list_baphomet_unawaited(list_id));
+        baphomet_flags_remove(list_id);
+        assert!(!is_list_baphomet_loose(list_id));
+        assert!(!is_list_baphomet_unawaited(list_id));
+        let after = stats();
+        assert!(after.baphomet_loose_splits >= before.baphomet_loose_splits + 1);
+        assert!(after.baphomet_inline_labels >= before.baphomet_inline_labels + 1);
     }
 }

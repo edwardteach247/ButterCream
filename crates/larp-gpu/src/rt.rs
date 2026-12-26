@@ -9537,7 +9537,6 @@ fn record_copy(
     span: Option<Arc<Span>>,
     compute_pending: Option<&Arc<buildq::Pending>>,
 ) -> bool {
-    l.materialize_pod_prefix(crate::host::frame_compiler::PodFallbackReason::Other);
     let compute = compute_pending.is_some();
     // Declared before `map_guard` so any `Lease::drop` runs strictly outside `MAP.write()`.
     let mut staging: Option<Lease> = None;
@@ -13818,7 +13817,6 @@ fn redecode_job_indices(ready: &Ready, l: &HostList, job: &mut Job, _enhanced_io
             base
         } else {
             if !dispatched {
-                l.materialize_pod_prefix(crate::host::frame_compiler::PodFallbackReason::Other);
                 ready.decode.bind(l);
                 dispatched = true;
             }
@@ -13905,7 +13903,6 @@ fn record_jobs(
     if jobs.is_empty() {
         return false;
     }
-    l.materialize_pod_prefix(crate::host::frame_compiler::PodFallbackReason::Other);
     let compute = compute_pending.is_some();
     let _zone = larp_tracy::zone!("ray tracing: host structure builds recorded");
     // `ID3D12GraphicsCommandList7` inherits `BuildRaytracingAccelerationStructure`

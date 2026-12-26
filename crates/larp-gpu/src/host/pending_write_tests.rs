@@ -1403,25 +1403,22 @@ fn lately_put_replace_any_and_small_layout_dedup_and_deferred_clear_gating() {
         assert_eq!(&got[..got_len], expected.as_slice(), "mismatch for n={n}");
     }
 
-    // `Deferred::clear` MDEI + PodArena gating: `has_mdei = true` clears & offloads
-    // `mdei_batches` and resets `PodArena` in O(1); `has_mdei = false` skips empty MDEI.
+    // `Deferred::clear` MDEI gating: `has_mdei = true` clears & offloads
+    // `mdei_batches` and clears reusable `Vec` storage in O(1); `has_mdei = false` skips empty MDEI.
     let mut def = Deferred::default();
     let mut reap = DeferredReap::default();
-    def.mdei_words.extend_from_slice(&mut def.pod_arena, &[1, 2, 3]);
-    def.mdei_raw_jobs.push(
-        &mut def.pod_arena,
-        crate::indirect::MdeiRawJob {
-            src_buf_idx: 0,
-            dst_buf_idx: 0,
-            dst_dw: 0,
-            src_dw: 0,
-            prefix_dw: 0,
-            prefix_len: 0,
-            args_len: 4,
-        },
-    );
-    def.card_reads.push(&mut def.pod_arena, (0x1234, 0x100, 0x200));
-    def.pipe_ids.push(&mut def.pod_arena, 77);
+    def.mdei_words.extend_from_slice(&[1, 2, 3]);
+    def.mdei_raw_jobs.push(crate::indirect::MdeiRawJob {
+        src_buf_idx: 0,
+        dst_buf_idx: 0,
+        dst_dw: 0,
+        src_dw: 0,
+        prefix_dw: 0,
+        prefix_len: 0,
+        args_len: 4,
+    });
+    def.card_reads.push((0x1234, 0x100, 0x200));
+    def.pipe_ids.push(77);
     def.mdei_batches = Some(std::sync::Arc::new(Vec::new()));
     def.clear(
         &mut reap,
@@ -1516,7 +1513,6 @@ fn coalesce_adjacent_preludes_merges_contiguous_and_preserves_all_cuts() {
         &mut rt_at,
         &mut jobs,
         Some(&mut firsts),
-        None,
     );
     assert_eq!(merged, 2, "slots 1 and 5 must merge into slots 0 and 4");
     assert_eq!(recycled, 2);
@@ -1599,7 +1595,7 @@ fn coalesce_adjacent_preludes_dedups_back_to_back_sync_and_trailing_ends() {
     let mut rt_at: Vec<(usize, ())> = Vec::new();
     let mut jobs: Vec<(usize, ())> = Vec::new();
     assert_eq!(
-        coalesce_adjacent_preludes(&mut pending, |_| {}, &mut lists, &mut ends, &mut rt_at, &mut jobs, None, None),
+        coalesce_adjacent_preludes(&mut pending, |_| {}, &mut lists, &mut ends, &mut rt_at, &mut jobs, None),
         1
     );
     assert_eq!(lists.len(), 1);

@@ -912,7 +912,6 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         // External-SDK boundary: `ffxDispatch` (AMD FidelityFX runtime) and
         // `rr::*`/`sanitize::record`/`fsr_reactive::generate` require a live
         // native `ID3D12GraphicsCommandList` (`d.command_list = list.list.as_raw()`).
-        list.materialize_pod_prefix(crate::host::frame_compiler::PodFallbackReason::Other);
         let named = title.resources.map(|r| r.resource as This);
         // Resolve aliased inputs BEFORE transitions (deduplicated by pointer) so aliased
         // textures receive their alias copy once before any state moves (`47-clancy-larp 6e4f09c`,

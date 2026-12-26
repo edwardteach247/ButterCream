@@ -39,8 +39,6 @@ impl State {
             rt_drop_cleared_log(hash, 0, 0, 0, RtDropUnmade::default());
             return;
         }
-        let pod_on = crate::host::frame_compiler::enabled();
-        let pod_q = pod_queue_id(list);
         // `bind_heaps_root_pso_cold` already bound `self.heaps[0]`; defensively require it.
         if self.heaps[0] == 0 || self.host_heaps[0] != self.heaps[0] {
             rt_drop_cleared_log(hash, 0, 0, 0, RtDropUnmade::view_only(outputs.len() as u32));
@@ -172,59 +170,18 @@ impl State {
                             };
                             // SAFETY: open list; `host_heap` is bound, `index` and `cpu` hold
                             // matching UAV descriptors, and `shadow.buffer` is kept alive.
-                            if pod_on {
-                                crate::host::frame_compiler::pod_record_enhanced_barriers(
-                                    list.id(),
-                                    pod_q,
-                                    &[],
-                                    &[(
-                                        shadow.buffer.clone(),
-                                        sync_common.0 as u32,
-                                        D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW.0 as u32,
-                                        access_common.0 as u32,
-                                        D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 as u32,
-                                        0,
-                                        u64::MAX,
-                                    )],
-                                );
-                                crate::host::frame_compiler::pod_record_clear_uav_uint(
-                                    list.id(),
-                                    pod_q,
-                                    host_heap.gpu_handle(index).ptr,
+                            unsafe {
+                                list.list7.Barrier(&[to_group]);
+                                crate::barriers::note_cbv_write_barrier();
+                                list.list.ClearUnorderedAccessViewUint(
+                                    host_heap.gpu_handle(index),
+                                    cpu,
                                     &shadow.buffer,
-                                    Some(buf_uav_desc),
-                                    [bits; 4],
-                                    None,
-                                );
-                                crate::host::frame_compiler::pod_record_enhanced_barriers(
-                                    list.id(),
-                                    pod_q,
+                                    &[bits; 4],
                                     &[],
-                                    &[(
-                                        shadow.buffer.clone(),
-                                        D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW.0 as u32,
-                                        sync_common.0 as u32,
-                                        D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 as u32,
-                                        access_common.0 as u32,
-                                        0,
-                                        u64::MAX,
-                                    )],
                                 );
-                            }
-                            if !pod_skip_worker_com(list.id()) {
-                                unsafe {
-                                    list.list7.Barrier(&[to_group]);
-                                    crate::barriers::note_cbv_write_barrier();
-                                    list.list.ClearUnorderedAccessViewUint(
-                                        host_heap.gpu_handle(index),
-                                        cpu,
-                                        &shadow.buffer,
-                                        &[bits; 4],
-                                        &[],
-                                    );
-                                    list.list7.Barrier(&[from_group]);
-                                    crate::barriers::note_cbv_write_barrier();
-                                }
+                                list.list7.Barrier(&[from_group]);
+                                crate::barriers::note_cbv_write_barrier();
                             }
                             cleared_buffers += 1;
                             continue;
@@ -360,94 +317,29 @@ impl State {
                 // SAFETY: open list; `host_heap` is currently bound on `list`, `index` is reserved
                 // for this list's lifetime, `cpu` holds the identical non-shader-visible view, and
                 // `texture` is kept alive by `list`.
-                let mut pod_uav_ok = !pod_on;
-                if pod_on {
-                    let sub_arr = [u32::MAX, 0, 0, 0, 0, 0];
-                    let to_ok = crate::host::frame_compiler::pod_record_texture_barriers(
-                        list.id(),
-                        pod_q,
-                        &[crate::host::frame_compiler::PodTextureBarrierInput {
-                            resource: texture.clone(),
-                            sync_before: trans.layout_sync.0 as u32,
-                            sync_after: D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW.0 as u32,
-                            acc_before: trans.layout_access.0 as u32,
-                            acc_after: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 as u32,
-                            layout_before: trans.original_layout.0 as u32,
-                            layout_after: trans.uav_layout.0 as u32,
-                            sub: sub_arr,
-                            flags: 0,
-                        }],
+                unsafe {
+                    list.list7.Barrier(&[to_group]);
+                    list.list.ClearUnorderedAccessViewUint(
+                        host_heap.gpu_handle(index),
+                        cpu,
+                        &texture,
+                        &[bits; 4],
+                        &[],
                     );
-                    if to_ok {
-                        crate::host::frame_compiler::pod_record_clear_uav_uint(
-                            list.id(),
-                            pod_q,
-                            host_heap.gpu_handle(index).ptr,
-                            &texture,
-                            desc,
-                            [bits; 4],
-                            None,
-                        );
-                        pod_uav_ok = crate::host::frame_compiler::pod_record_texture_barriers(
-                            list.id(),
-                            pod_q,
-                            &[crate::host::frame_compiler::PodTextureBarrierInput {
-                                resource: texture.clone(),
-                                sync_before: D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW.0 as u32,
-                                sync_after: from_sync_after.0 as u32,
-                                acc_before: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 as u32,
-                                acc_after: from_acc_after.0 as u32,
-                                layout_before: trans.uav_layout.0 as u32,
-                                layout_after: trans.original_layout.0 as u32,
-                                sub: sub_arr,
-                                flags: 0,
-                            }],
-                        );
-                    }
-                    if !pod_uav_ok {
-                        list.materialize_pod_prefix(
-                            crate::host::frame_compiler::PodFallbackReason::TexBarrier,
-                        );
-                    }
-                }
-                if !pod_uav_ok || !pod_skip_worker_com(list.id()) {
-                    unsafe {
-                        list.list7.Barrier(&[to_group]);
-                        list.list.ClearUnorderedAccessViewUint(
-                            host_heap.gpu_handle(index),
-                            cpu,
-                            &texture,
-                            &[bits; 4],
-                            &[],
-                        );
-                        list.list7.Barrier(&[from_group]);
-                    }
+                    list.list7.Barrier(&[from_group]);
                 }
             } else {
                 // SAFETY: open list; `host_heap` is currently bound on `list`, `index` is reserved
                 // for this list's lifetime, `cpu` holds the identical non-shader-visible view, and
                 // `texture` is kept alive by `list`.
-                if pod_on {
-                    crate::host::frame_compiler::pod_record_clear_uav_uint(
-                        list.id(),
-                        pod_q,
-                        host_heap.gpu_handle(index).ptr,
+                unsafe {
+                    list.list.ClearUnorderedAccessViewUint(
+                        host_heap.gpu_handle(index),
+                        cpu,
                         &texture,
-                        desc,
-                        [bits; 4],
-                        None,
+                        &[bits; 4],
+                        &[],
                     );
-                }
-                if !pod_skip_worker_com(list.id()) {
-                    unsafe {
-                        list.list.ClearUnorderedAccessViewUint(
-                            host_heap.gpu_handle(index),
-                            cpu,
-                            &texture,
-                            &[bits; 4],
-                            &[],
-                        );
-                    }
                 }
             }
             views += 1;

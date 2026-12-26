@@ -961,11 +961,10 @@ pub(crate) fn spsc_drain_submits(out: &mut Vec<SubmitEntry>, max_per_ring: usize
     total
 }
 
-/// Periodic 5-second telemetry for `LARP_SPSC_SUBMIT` and `LARP_LOCKFREE_QUEUE_RINGS`.
+/// Periodic 5-second telemetry for `LARP_SPSC_SUBMIT`.
 pub(crate) fn maybe_log_spsc_stats() {
     let spsc_on = spsc_submit_enabled();
-    let lf_on = super::frame_arena::lockfree_queue_rings_enabled();
-    if !spsc_on && !lf_on {
+    if !spsc_on {
         return;
     }
     let now_ms = SPSC_LOG_EPOCH
@@ -980,22 +979,14 @@ pub(crate) fn maybe_log_spsc_stats() {
         .compare_exchange(prev, now_ms, Relaxed, Relaxed)
         .is_ok()
     {
-        let qstats = super::frame_arena::queue_rings_stats();
         tracing::info!(
             target: "larp_gpu::sendprep",
             spsc_on,
-            lf_rings_on = lf_on,
             spsc_enqueued = SPSC_ENQUEUED.load(Relaxed),
             spsc_drained = SPSC_DRAINED.load(Relaxed),
             spsc_fallback = SPSC_FALLBACK.load(Relaxed),
             ring_hits = RING_HITS.load(Relaxed),
             mutex_bypassed = MUTEX_BYPASSED.load(Relaxed),
-            gfx_mpsc_pushes = qstats[0].0,
-            gfx_mpsc_overflow = qstats[0].1,
-            gfx_mpsc_drained = qstats[0].2,
-            cmp_mpsc_pushes = qstats[1].0,
-            cmp_mpsc_overflow = qstats[1].1,
-            cmp_mpsc_drained = qstats[1].2,
             "sendprep ring stats"
         );
     }

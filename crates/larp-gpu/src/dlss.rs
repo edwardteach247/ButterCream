@@ -3445,7 +3445,6 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             }
             return;
         };
-        list.materialize_pod_prefix(crate::host::frame_compiler::PodFallbackReason::Other);
         let exposure = input(list, exposure);
         if exposure.is_none() {
             NO_EXPOSURE.fetch_add(1, Relaxed);
