@@ -1184,7 +1184,8 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint3 dtid : SV
 #endif
 
     bool filled = is_culled_rt(own_word, is_sparse);
-    bool valid_roughness = tile_yr[(gtid.y + 8u) * 32u + gtid.x + 8u].y >= 0.0;
+    float own_r = tile_yr[(gtid.y + 8u) * 32u + gtid.x + 8u].y;
+    bool valid_roughness = BC_FINITE(own_r) && own_r >= 0.0 && own_r <= 1.0;
     uint tag = (own_word >> 24u) & 3u;
     float rt_scale = (flags & 4u) != 0u
         ? exp2(float(4u - tag))
@@ -1280,11 +1281,12 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint3 dtid : SV
     for (int dy = -wr; dy <= wr; ++dy) {
         for (int dx = -wr; dx <= wr; ++dx) {
             float w2n = w2_tile[(uint(int(wy) + dy)) * 24u + (uint(int(wx) + dx))];
-            if (w2n <= 0.0)
+            if (!BC_FINITE(w2n) || w2n <= 0.0)
                 continue;
             uint nx = uint(int(lx) + dx);
             uint ny = uint(int(ly) + dy);
-            if (abs(tile_yr[ny * 32u + nx].y - r0) > max_rough_diff)
+            float rn = tile_yr[ny * 32u + nx].y;
+            if (!BC_FINITE(rn) || rn < 0.0 || abs(rn - r0) > max_rough_diff)
                 continue;
             if (dot(unpack_n10(tile_n[ny * 32u + nx]), n0) < NORMAL_DOT_MIN)
                 continue;
@@ -1295,8 +1297,11 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint3 dtid : SV
     float w1_0 = 1.0 / (1.0 + s1 * y0);
     float w1_m = w1m_tile[gtid.y * 16u + gtid.x];
     float w2_0 = w2_tile[wy * 24u + wx];
-    float w2_m = cnt_w2 > 0.0 ? (sum_w2 / cnt_w2) : w2_0;
-    float factor = (w1_0 / w1_m) * (w2_0 / w2_m) * out_mul * rate_scale;
+    float w2_m = (cnt_w2 > 0.0 && BC_FINITE(sum_w2)) ? (sum_w2 / cnt_w2) : w2_0;
+    float raw_factor = (BC_FINITE(w1_m) && w1_m > 0.0 && BC_FINITE(w2_m) && w2_m > 0.0)
+        ? ((w1_0 / w1_m) * (w2_0 / w2_m) * out_mul * rate_scale)
+        : 1.0;
+    float factor = BC_FINITE(raw_factor) ? raw_factor : 1.0;
 #ifdef RR_BLEND_UNIT
     factor = blend_factor(factor);
 #endif

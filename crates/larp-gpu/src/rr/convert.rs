@@ -33,8 +33,18 @@ const FLAG_HIT_FAR: u32 = 1 << 2;
 const FLAG_ROUGH_SHARED: u32 = 1 << 3;
 const FLAG_WATER: u32 = 1 << 4;
 const FLAG_WATER_TURN_SHIFT: u32 = 6;
-#[allow(dead_code)]
 const FLAG_SPARK: u32 = 1 << 8;
+
+/// Enables neighborhood spark-contrast weighting on the reactive guide
+/// (`LARP_RR_SPARK`, default ON unless `0|off|false|no`).
+pub(super) fn spark_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_RR_SPARK")
+            .ok()
+            .is_none_or(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Kinds {
@@ -622,6 +632,15 @@ pub(super) fn hit_target(size: [u32; 2]) -> Option<ID3D12Resource> {
     Some(tex)
 }
 
+/// Returns the last converted `albedo`/`specular`/`normals` guides matching `render`
+/// so nearby-frame stand-in never allocates extra VRAM or reads pre-cut targets.
+pub(super) fn last_outputs(render: [u32; 2]) -> Option<Outputs> {
+    let held = TARGETS.lock().unwrap_or_else(|e| e.into_inner());
+    let t = held.0.as_ref().filter(|t| t.size == render)?;
+    let [albedo, specular, normals] = t.guides.clone();
+    Some(Outputs { albedo, specular, normals, hit: None, reactive: None })
+}
+
 pub(super) fn release_targets() {
     let targets = TARGETS.lock().unwrap_or_else(|e| e.into_inner()).0.take();
     drop(targets);
@@ -743,6 +762,7 @@ fn constants(
     hit_far: bool,
     rough_shared: bool,
     water_turn: Option<u32>,
+    spark: bool,
 ) -> [u32; 16] {
     let camera = view.filter(|v| v.scale[0] > 0.0 && v.scale[1] > 0.0);
     let mut flags = 0u32;
@@ -751,6 +771,9 @@ fn constants(
     }
     if reactive {
         flags |= FLAG_REACTIVE;
+        if spark {
+            flags |= FLAG_SPARK;
+        }
     }
     if hit_far {
         flags |= FLAG_HIT_FAR;
@@ -817,7 +840,7 @@ pub(super) fn record_keep(
     }
     table.uav(6, Some(depth), super::water::DEPTH);
     table.uav(7, Some(surface), super::water::SURFACE);
-    let words = constants(size, None, false, false, false, false, Some(turn));
+    let words = constants(size, None, false, false, false, false, Some(turn), false);
     run(list, (&made.root, pso), &table, &words, &[depth, surface]);
     Ok(())
 }
@@ -881,6 +904,7 @@ pub(super) fn record(
         super::sources::far(),
         rough_shared,
         water.map(|w| w.turn),
+        spark_enabled(),
     );
     let writes: Vec<&ID3D12Resource> = present.into_iter().flatten().collect();
     run(list, (&made.root, &made.pso), &table, &words, &writes);
@@ -937,8 +961,10 @@ mod tests {
         assert!(before.contains("(bits >> 6) == ((flags >> 6) & 3u)"));
         assert!(!before.contains("_out["));
         assert_eq!(after.matches("_out[pixel] =").count(), 4);
-        assert_eq!(constants([1280, 720], None, true, true, true, true, Some(2))[15], 1 | 2 | 4 | 8 | 16 | (2 << 6));
-        assert_eq!(constants([1280, 720], None, false, false, false, false, Some(5))[15], 16 | (1 << 6));
+        assert_eq!(constants([1280, 720], None, true, true, true, true, Some(2), true)[15], 1 | 2 | 4 | 8 | 16 | (2 << 6) | FLAG_SPARK);
+        assert_eq!(constants([1280, 720], None, false, false, false, false, Some(5), true)[15], 16 | (1 << 6));
+        assert_eq!(constants([1280, 720], None, false, true, false, false, None, false)[15], FLAG_REACTIVE);
+        assert_eq!(constants([1280, 720], None, false, true, false, false, None, true)[15], FLAG_REACTIVE | FLAG_SPARK);
     }
 
     #[test]

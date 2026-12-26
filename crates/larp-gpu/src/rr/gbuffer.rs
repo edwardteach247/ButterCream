@@ -63,8 +63,97 @@ impl SizeCache {
 
 static LATEST: Mutex<SizeCache> = Mutex::new(SizeCache { entries: Vec::new() });
 
+/// Nearby-frame converted guide stand-in tracker (`02-larpcity` `d6abca222` /
+/// `cc8324890`): prevents RR <-> SR flicker when a frame's G-buffer target is
+/// temporarily unreadable/stale (e.g. `LARP_ALIAS_SHARE=0`), while strictly
+/// blocking pre-cut or pre-reset guides from standing in across camera cuts.
+#[derive(Default)]
+struct StandInTracker {
+    last_frame: Option<u64>,
+    last_size: Option<[u32; 2]>,
+    cut_floor: Option<u64>,
+    stand_ins: u64,
+    refused: u64,
+}
+
+impl StandInTracker {
+    fn note_converted(&mut self, frame: u64, size: [u32; 2]) {
+        if self.cut_floor.is_some_and(|floor| frame < floor) {
+            return;
+        }
+        self.last_frame = Some(frame);
+        self.last_size = Some(size);
+    }
+
+    fn cut(&mut self, keep_frame: Option<u64>) {
+        // Never move the cut floor backwards (`02-larpcity d6abca222` B.4).
+        let floor = match keep_frame {
+            Some(f) => f,
+            None => self.last_frame.map_or(u64::MAX, |last| last.saturating_add(1)),
+        };
+        self.cut_floor = Some(self.cut_floor.map_or(floor, |cur| cur.max(floor)));
+        if self.last_frame.is_some_and(|last| last < floor) || keep_frame.is_none() {
+            self.last_frame = None;
+            self.last_size = None;
+        }
+    }
+
+    fn can_stand_in(&mut self, now: u64, title_reset: bool, render: [u32; 2], limit: u64) -> bool {
+        if title_reset {
+            self.refused += 1;
+            return false;
+        }
+        let Some(last) = self.last_frame else {
+            self.refused += 1;
+            return false;
+        };
+        if self.last_size != Some(render) || self.cut_floor.is_some_and(|floor| last < floor) {
+            self.refused += 1;
+            return false;
+        }
+        if now.saturating_sub(last) > limit {
+            self.refused += 1;
+            return false;
+        }
+        self.stand_ins += 1;
+        true
+    }
+}
+
+static STAND_IN: Mutex<StandInTracker> = Mutex::new(StandInTracker {
+    last_frame: None,
+    last_size: None,
+    cut_floor: None,
+    stand_ins: 0,
+    refused: 0,
+});
+
+/// True when `address` lies inside the title's alias pool (`02-larpcity cc8324890`).
+#[allow(dead_code)]
+pub(crate) fn is_in_title_alias_pool(address: usize) -> bool {
+    crate::regions::pool_range_of(address).is_some()
+}
+
+pub(super) fn note_converted(frame: u64, render: [u32; 2]) {
+    STAND_IN.lock().unwrap_or_else(|e| e.into_inner()).note_converted(frame, render);
+}
+
+pub(super) fn allow_stand_in(now: u64, title_reset: bool, render: [u32; 2], limit: u64) -> bool {
+    STAND_IN
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .can_stand_in(now, title_reset, render, limit)
+}
+
+#[allow(dead_code)]
+pub(super) fn stand_in_counts() -> (u64, u64) {
+    let g = STAND_IN.lock().unwrap_or_else(|e| e.into_inner());
+    (g.stand_ins, g.refused)
+}
+
 pub(super) fn reset(keep_frame: Option<u64>) {
     LATEST.lock().unwrap_or_else(|e| e.into_inner()).reset(keep_frame);
+    STAND_IN.lock().unwrap_or_else(|e| e.into_inner()).cut(keep_frame);
 }
 
 pub(crate) fn latest() -> Option<Bound> {
@@ -456,5 +545,29 @@ mod tests {
         assert!(should_format_pass_key(false, true));
         assert!(should_format_pass_key(true, true), "a probe records every key");
         assert!(!should_format_pass_key(true, false), "logged and no probe: no key to format");
+    }
+
+    #[test]
+    fn stand_in_blocks_pre_cut_and_reset_guides_and_accepts_nearby_same_size() {
+        let mut t = StandInTracker::default();
+        let sz = [1920, 1080];
+        assert!(!t.can_stand_in(10, false, sz, 4));
+        t.note_converted(10, sz);
+        assert!(t.can_stand_in(12, false, sz, 4));
+        assert!(!t.can_stand_in(12, true, sz, 4), "title reset never uses stand-in");
+        assert!(!t.can_stand_in(12, false, [1280, 720], 4), "render size must match");
+        assert!(!t.can_stand_in(15, false, sz, 4), "stale frame beyond limit refused");
+        // Cut to frame 20 blocks prior frame 10 and any late frame 19 conversion.
+        t.cut(Some(20));
+        assert!(!t.can_stand_in(20, false, sz, 4));
+        t.note_converted(19, sz);
+        assert!(!t.can_stand_in(20, false, sz, 4));
+        t.note_converted(20, sz);
+        assert!(t.can_stand_in(21, false, sz, 4));
+        // Full reset clears converted snapshot and never moves cut floor back.
+        t.cut(None);
+        assert!(!t.can_stand_in(21, false, sz, 4));
+        assert_eq!(t.stand_ins, 2);
+        assert!(t.refused >= 6);
     }
 }

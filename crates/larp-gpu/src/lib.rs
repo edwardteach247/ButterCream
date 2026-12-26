@@ -111,6 +111,8 @@ mod gbuffer;
 mod gametaa;
 mod gpu_detile;
 pub mod gpu_decomp;
+mod karma_awake;
+mod oldshadows;
 mod rrdecode;
 mod rrfixes;
 mod rrhold;

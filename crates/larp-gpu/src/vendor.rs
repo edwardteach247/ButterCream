@@ -244,6 +244,13 @@ pub fn intel_gen_of(vendor: u32, device: u32) -> IntelGen {
     }
 }
 
+/// AMD Navi 48 discrete GPUs: RX 9070 / 9070 XT (`0x7550`) and Radeon AI PRO
+/// R9700 (`0x7551`) (`L9-flint-vi` parity).
+#[allow(dead_code)]
+pub(crate) fn is_rdna4_navi48(vendor: u32, device: u32) -> bool {
+    vendor == AMD && matches!(device, 0x7550 | 0x7551)
+}
+
 /// Active Intel Arc generation for the host device.
 pub(crate) fn intel_gen() -> IntelGen {
     intel_gen_of(vendor(), device())
@@ -680,6 +687,12 @@ mod tests {
         assert_eq!(intel_gen_of(INTEL, 0x56A0), IntelGen::Alchemist);
         assert_eq!(intel_gen_of(INTEL, 0xE20B), IntelGen::Battlemage);
         assert_eq!(intel_gen_of(NVIDIA, 0xE20B), IntelGen::Other);
+
+        // AMD Navi 48 covers both RX 9070 XT (0x7550) and Radeon AI PRO R9700 (0x7551).
+        assert!(is_rdna4_navi48(AMD, 0x7550));
+        assert!(is_rdna4_navi48(AMD, 0x7551));
+        assert!(!is_rdna4_navi48(AMD, 0x7590));
+        assert!(!is_rdna4_navi48(NVIDIA, 0x7551));
     }
 
     #[test]

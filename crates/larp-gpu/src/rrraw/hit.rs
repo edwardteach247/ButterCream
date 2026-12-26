@@ -709,7 +709,12 @@ pub(super) fn note_on(
 }
 
 pub(crate) fn jitter_matches(a: [f32; 2], b: [f32; 2]) -> bool {
-    (a[0] - b[0]).abs() < 0.015 && (a[1] - b[1]).abs() < 0.015
+    a[0].is_finite()
+        && a[1].is_finite()
+        && b[0].is_finite()
+        && b[1].is_finite()
+        && (a[0] - b[0]).abs() <= 1e-4
+        && (a[1] - b[1]).abs() <= 1e-4
 }
 
 /// Jitter is the independent upscaling jitter in pixels before NGX sign inversion.
@@ -1055,6 +1060,16 @@ pub(super) mod tests {
         assert_eq!(timeline.routes.lock().unwrap().len(), 1);
         prune(&mut timeline.routes.lock().unwrap(), 81);
         assert!(timeline.routes.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn jitter_matches_guards_drift_above_1e4_and_non_finite() {
+        assert!(jitter_matches([0.25, -0.125], [0.25, -0.125]));
+        assert!(jitter_matches([0.25, -0.125], [0.25 + 5e-5, -0.125 - 5e-5]));
+        assert!(!jitter_matches([0.25, -0.125], [0.25 + 2e-4, -0.125]));
+        assert!(!jitter_matches([0.25, -0.125], [0.25, -0.125 + 0.01]));
+        assert!(!jitter_matches([f32::NAN, 0.0], [0.0, 0.0]));
+        assert!(!jitter_matches([0.0, 0.0], [0.0, f32::INFINITY]));
     }
 
     #[test]
