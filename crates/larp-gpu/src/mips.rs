@@ -5959,9 +5959,6 @@ pub(crate) fn leave_longest() -> std::time::Duration {
     std::time::Duration::from_micros(LEAVE_LONGEST_US.load(Relaxed))
 }
 
-/// Cooldown in frames before retrying a texture whose relocation was refused (`26-mandy 0c7d2adbb`).
-const REFUSED_WAIT_FRAMES: u64 = 16;
-
 /// Maximum frames a single refused texture can be cooled down under exponential backoff.
 const REFUSAL_MAX_FRAMES: u64 = 512;
 /// How long an expired texture's refusal streak is remembered before pruning.
@@ -5999,10 +5996,6 @@ impl Refusals {
     fn record_oom(&mut self, key: usize, now: std::time::Instant) {
         self.oom.drain_due(now);
         self.oom.schedule(key, now);
-    }
-
-    fn record(&mut self, key: usize, frame: u64) {
-        self.record_kind(key, frame, maintenance::RefusalKind::NoFit);
     }
 
     fn record_kind(&mut self, key: usize, frame: u64, kind: maintenance::RefusalKind) {
@@ -6138,12 +6131,14 @@ pub(crate) fn note_copy_stream_flying_wait() {
 }
 
 /// Bounded flight tracker pacing concurrent `COPY_STREAM` submissions (`FN2-MEM.2`).
+#[cfg(test)]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct CopyStreamFlightCap {
     max_flying: usize,
     in_flight: usize,
 }
 
+#[cfg(test)]
 impl CopyStreamFlightCap {
     #[inline]
     pub(crate) const fn new(max_flying: usize) -> Self {

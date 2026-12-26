@@ -45,11 +45,6 @@ const _: () = {
 static ORIG_BLOCKS_BACK: AtomicUsize = AtomicUsize::new(0);
 static HOOK_CALLS: AtomicU64 = AtomicU64::new(0);
 
-/// Stage 0 counter: total invocations of the `0x116_5F8F` pre-free hook.
-pub fn hook_calls() -> u64 {
-    HOOK_CALLS.load(Ordering::Relaxed)
-}
-
 /// Stage 0 counter: total room-block evictions executed before free (`dsp_prefree_evictions`).
 pub fn prefree_evictions() -> u64 {
     larp_hle::modules::dsp::prefree_evictions()

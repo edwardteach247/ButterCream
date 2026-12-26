@@ -46,6 +46,7 @@ mod sent;
 use self::heap_mirror::*;
 use self::indirect::*;
 use self::mdei::*;
+#[cfg(test)]
 use self::omm::*;
 use self::readable::*;
 use self::rt_drop::*;
@@ -56,7 +57,7 @@ pub(crate) use self::heap_mirror::{
     kick_async_heap_pass_at_frame_begin, prewarm_heap_pass_tick, wait_async_heap_pass_for_submit,
 };
 #[cfg(feature = "diagnostics")]
-pub(crate) use self::heap_mirror::{HEAP_SWEEP_FOUND, HEAP_WINDOW_INDEX_STATS};
+pub(crate) use self::heap_mirror::HEAP_SWEEP_FOUND;
 pub use self::heap_mirror::set_defer_heap_pass;
 pub(crate) use self::indirect::IndirectOutcome;
 pub(crate) use self::logical_state::LogicalState;
@@ -8661,6 +8662,7 @@ impl State {
                             };
                             self.no_old_shadows = pass_over_old_shadows;
                             let view = self.table_lists(&call, &mut bctx);
+                            #[cfg(not(feature = "diagnostics"))]
                             let passed_old_shadows = self.no_old_shadows;
                             self.no_old_shadows = false;
                             if let Some(_v) = view {
@@ -13136,6 +13138,7 @@ impl State {
         let mut made_dirty = false;
         #[cfg_attr(feature = "diagnostics", allow(unused_mut))]
         let mut tp_idx = 0usize;
+        #[cfg_attr(feature = "diagnostics", allow(unused_mut))]
         let mut fast_hits = 0u64;
         // Hoist `roots`, `table_slots`, `persistent`, `strip_packed`, `dirty_ring`,
         // and `mirror_epoch` across the common all-standing fast loop (100% safe Rust
@@ -19682,6 +19685,7 @@ fn sized_for(count: u32, words: usize, at: usize) -> bool {
 
 /// Validates carried descriptor table backing lengths before reusing a prior
 /// fill (`01-vodka 6a66951` / #4761).
+#[cfg(any(not(feature = "diagnostics"), test))]
 #[inline]
 fn before_sized_for(count: u32, entries: usize, records: usize, words: usize, at: usize) -> bool {
     records == entries && sized_for(count, words, at)
@@ -19811,6 +19815,7 @@ const fn should_try_workgraph_cull_mesh_draw(
 
 /// True when a local-light shadow tracer must bypass `stage_bind_cache` to
 /// substitute null SRVs for `crate::oldshadows::HISTORY` (`NS3-1.3`/`NS3-3.2`).
+#[cfg(any(not(feature = "diagnostics"), test))]
 #[inline(always)]
 const fn old_shadows_bypass_bind_cache(stage_old_shadows: bool, passed_over: bool) -> bool {
     stage_old_shadows && passed_over

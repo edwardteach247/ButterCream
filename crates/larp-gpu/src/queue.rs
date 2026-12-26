@@ -1488,13 +1488,6 @@ static UNMET_WAITS_AT_PRESENT: AtomicU64 = AtomicU64::new(0);
 static PRESENTS_PAST_FENCE: AtomicU64 = AtomicU64::new(0);
 static PRESENT_WAITS_TIMED_OUT: AtomicU64 = AtomicU64::new(0);
 
-#[inline]
-fn parse_present_dep_wait(val: Option<&str>) -> bool {
-    val.map(str::trim).is_none_or(|v| {
-        !matches!(v.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
-    })
-}
-
 /// Default ON (`LARP_PRESENT_DEP_WAIT=0` disables scoped `QueueUpTo` and
 /// `Held::Wait` grace waiting at Present for A/B testing).
 #[inline(always)]
@@ -3250,10 +3243,6 @@ mod coalesce_tests {
         assert!(!DrainForce::QueueUpTo(q, 3).forces(0x2000, 0));
         assert!(DrainForce::All.forces(0x2000, 99));
         assert!(!DrainForce::None.forces(q, 0));
-        assert!(parse_present_dep_wait(None));
-        assert!(parse_present_dep_wait(Some("1")));
-        assert!(!parse_present_dep_wait(Some("0")));
-        assert!(!parse_present_dep_wait(Some("false")));
     }
 
     #[test]

@@ -1108,13 +1108,9 @@ fn asked_shader_strips() -> larp_shader::emit::Strips {
 }
 
 /// Content-addressed translation inputs digest for a single shader container
-/// (used by offline `pipeline::precompile` to detect rule/postfx/HDR-join changes).
-pub(crate) fn program_inputs(container: &[u8]) -> [u8; 32] {
-    program_inputs_with_hash(container, *blake3::hash(container).as_bytes())
-}
-
-/// Same as [`program_inputs`], reusing an already-computed BLAKE3 digest of `container`
-/// so callers with indexed shader catalogs do not re-hash container bytes.
+/// (used by offline `pipeline::precompile` to detect rule/postfx/HDR-join changes),
+/// reusing an already-computed BLAKE3 digest of `container` so callers with
+/// indexed shader catalogs do not re-hash container bytes.
 pub(crate) fn program_inputs_with_hash(container: &[u8], container_hash: [u8; 32]) -> [u8; 32] {
     let _ = crate::hdr::hdr_enabled();
     let asked = asked_shader_strips();
@@ -1418,20 +1414,6 @@ pub(crate) fn linked_mesh(container: &[u8], pixel: Option<&[u8]>) -> Result<Host
         translate,
     )
     .map(|(s, _)| s)
-}
-
-/// Uncached translation of a console shader container with assumed root-constant
-/// user-data dwords (`Whiskey` `LARP_SHADER_SPECIALIZE`), returning the host
-/// shader, number of assumed reads folded, and branch-gating flag reports.
-pub(crate) fn host_shader_assuming(
-    container: &[u8],
-    assumed: &[(u32, u32)],
-) -> Result<(HostShader, u32, Vec<larp_shader::emit::FlagGate>), String> {
-    let _ = larp_shader::emit::flag_gates_lowered();
-    let (host, replaced) =
-        larp_shader::emit::translate_assuming(container, assumed).map_err(|e| e.to_string())?;
-    let gates = larp_shader::emit::flag_gates_lowered();
-    Ok((host, replaced, gates))
 }
 
 fn translation(
@@ -1780,22 +1762,6 @@ pub(crate) fn legacy_corner_filtered_cached(
         filter_tag,
         translate,
     )
-}
-
-/// Read-only disk lookup for an output-pruned `MeshCorner` variant (used during
-/// `cached_only` hydration so warm replay never triggers translation).
-pub(crate) fn legacy_corner_filtered_read_only(
-    container: &[u8],
-    bary_mode: crate::legacy::LegacyBaryMode,
-    filter_tag: &[u8],
-) -> Option<(HostShader, u32, Option<PathBuf>)> {
-    let cache = CACHE.get()?;
-    let nan_scrub = crate::legacy::compat().nan_scrub;
-    let key = legacy_corner_filtered_key(build(), bary_mode, nan_scrub, filter_tag, container);
-    let path = cache.path_for(&key);
-    let (vertex, vertices_per_group) = cache.read_verified(&path).and_then(|b| decode_legacy_corner(&b))?;
-    note_legacy_corner_hit();
-    Some((vertex, vertices_per_group, verified_disk_path(path)))
 }
 
 /// Fixed-size key shared by the in-RAM `ExpandedMeshArtifact` cache and its

@@ -6044,8 +6044,6 @@ pub fn holding_input() -> bool {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ProgressStage {
     Startup,
-    #[cfg_attr(not(test), allow(dead_code))]
-    FastBase,
     RenderPhases,
     Background,
 }
@@ -6054,8 +6052,6 @@ fn progress_title_key(stage: ProgressStage, loading_cache: bool) -> &'static str
     match (stage, loading_cache) {
         (ProgressStage::Startup, false) => "overlay.compiling_startup_pipelines",
         (ProgressStage::Startup, true) => "overlay.loading_startup_pipelines",
-        (ProgressStage::FastBase, false) => "overlay.compiling_base_pipelines",
-        (ProgressStage::FastBase, true) => "overlay.loading_base_pipelines",
         (ProgressStage::RenderPhases, false) => "overlay.compiling_world_pipelines",
         (ProgressStage::RenderPhases, true) => "overlay.loading_world_pipelines",
         (ProgressStage::Background, false) => "overlay.compiling_background_pipelines",
@@ -9953,15 +9949,13 @@ mod tests {
         let keys = [
             progress_title_key(ProgressStage::Startup, false),
             progress_title_key(ProgressStage::Startup, true),
-            progress_title_key(ProgressStage::FastBase, false),
-            progress_title_key(ProgressStage::FastBase, true),
             progress_title_key(ProgressStage::RenderPhases, false),
             progress_title_key(ProgressStage::RenderPhases, true),
             progress_title_key(ProgressStage::Background, false),
             progress_title_key(ProgressStage::Background, true),
         ];
         let unique: HashSet<&str> = keys.into_iter().collect();
-        assert_eq!(unique.len(), 8);
+        assert_eq!(unique.len(), 6);
         let panel = progress_panel(
             ProgressStage::RenderPhases,
             12345,
@@ -10045,7 +10039,6 @@ mod tests {
         // Every bundled locale fits inside panel.columns without clipping.
         let stages = [
             ProgressStage::Startup,
-            ProgressStage::FastBase,
             ProgressStage::RenderPhases,
             ProgressStage::Background,
         ];

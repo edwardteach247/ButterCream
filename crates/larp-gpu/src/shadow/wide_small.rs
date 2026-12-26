@@ -12,6 +12,7 @@ pub(crate) const THRESHOLD_NS: u64 = 60_000;
 pub(crate) const SHARE_NS: u64 = 60_000;
 
 const SPAN_NS: u64 = 10_000;
+#[cfg(test)]
 const SPAN_PS: u64 = 100;
 const PIECE_NS: u64 = SPAN_NS;
 const COPY_PS: u64 = 100;
@@ -28,6 +29,7 @@ fn weigh(count: usize, ns: u64, bytes: usize, ps: u64) -> u64 {
 
 impl Work {
     /// `count` shadow refreshes totaling `bytes`.
+    #[cfg(test)]
     pub(crate) fn refreshes(count: usize, bytes: usize) -> Work {
         Work(weigh(count, SPAN_NS, bytes, SPAN_PS))
     }

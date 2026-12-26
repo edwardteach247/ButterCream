@@ -320,6 +320,7 @@ const COUNTERS: usize = 51;
 
 /// Stage-0 telemetry proving `larp_rendergraph::CompiledSchedule` is executed
 /// live rather than discarded (`NS3-3.2`).
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ScheduleStage0Counters {
     pub rg_schedules_executed: u64,
@@ -329,6 +330,7 @@ pub struct ScheduleStage0Counters {
 }
 
 /// Reads cumulative RenderGraph schedule-execution Stage-0 counters.
+#[cfg(test)]
 #[inline]
 pub fn schedule_stage0_counters() -> ScheduleStage0Counters {
     ScheduleStage0Counters {
@@ -360,6 +362,7 @@ pub(super) fn note_dag_clear_skipped() {
 }
 
 /// Snapshot of RenderGraph async-compute & barrier Stage-0 counters (`FN2-GFX.2`).
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AsyncStage0Counters {
     pub rg_async_windows_found: u64,
@@ -369,6 +372,7 @@ pub struct AsyncStage0Counters {
 }
 
 /// Reads current cumulative Stage-0 counters without clearing them.
+#[cfg(test)]
 #[inline]
 pub fn async_stage0_counters() -> AsyncStage0Counters {
     AsyncStage0Counters {
@@ -607,45 +611,6 @@ pub(super) fn merge_sync(a: u32, b: u32) -> u32 {
     }
 }
 
-/// Publishes POD-level cross-batch `SYNC_SPLIT` hoist counts into RenderGraph telemetry.
-#[inline]
-pub(crate) fn record_pod_split_hoist_stats(hoisted: u64, blocked: u64) {
-    count(C_RG_SPLITS_HOISTED, hoisted);
-    count(C_RG_SPLITS_BLOCKED, blocked);
-}
-
-#[inline(always)]
-pub(crate) fn loom_has_pending_or_owed_or_rt(loom: &super::loom::ListState) -> bool {
-    loom.has_pending_or_owed_or_rt()
-}
-
-#[inline(always)]
-pub(crate) fn tex_resource(t: &Texture) -> *mut core::ffi::c_void {
-    t.resource
-}
-
-#[inline(always)]
-pub(crate) fn tex_flags(t: &Texture) -> u32 {
-    t.flags
-}
-
-#[inline(always)]
-pub(crate) fn tex_discards_contents(t: &Texture) -> bool {
-    t.discards_contents()
-}
-
-#[inline(always)]
-pub(crate) fn make_tex_barrier(
-    sync: [u32; 2],
-    access: [u32; 2],
-    layout: [u32; 2],
-    resource: *mut core::ffi::c_void,
-    sub: [u32; 6],
-    flags: u32,
-) -> Texture {
-    Texture { sync, access, layout, resource, sub, flags }
-}
-
 #[inline(always)]
 pub(crate) fn has_split(sync: [u32; 2]) -> bool {
     ((sync[0] | sync[1]) & SYNC_SPLIT) != 0
@@ -661,16 +626,6 @@ const MULTI_ACCESS_LAYOUT_MASK: u32 = (1 << LAYOUT_COMMON)
 #[inline(always)]
 fn is_multi_access_layout(layout: u32) -> bool {
     (layout == LAYOUT_UNDEFINED) | ((layout < 32) && ((MULTI_ACCESS_LAYOUT_MASK >> layout) & 1) != 0)
-}
-
-#[inline(always)]
-pub(crate) fn is_readonly_tex_barrier_access(a: u32) -> bool {
-    is_tex_readonly_access(a)
-}
-
-#[inline(always)]
-pub(crate) fn is_readonly_buf_barrier_access(a: u32) -> bool {
-    is_buffer_readonly_access(a)
 }
 
 #[inline(always)]
@@ -3460,6 +3415,7 @@ fn apply_proof_in(
     proven_n
 }
 
+#[cfg(test)]
 fn observe_barriers_in(
     pending: &mut Vec<PendingDiscard>,
     textures: &[Texture],
@@ -4183,6 +4139,7 @@ impl RenderGraphDag {
 
     /// Variant of [`Self::plan_split_hoists`] parameterized by minimum pass delta
     /// (`2` = at least one intermediate pass; `1` = adjacent merged barrier batches).
+    #[cfg(test)]
     pub(crate) fn plan_split_hoists_min_gap(&self, min_gap: usize) -> Vec<SplitHoistPlacement> {
         self.plan_split_hoists_with_opts(min_gap, true)
     }
@@ -4373,6 +4330,7 @@ pub(crate) struct RunSnapshot {
 
 /// Per-texture access snapshot extracted from a POD stream for
 /// [`build_dag_from_pod_streams`] (`V7-E2`).
+#[cfg(test)]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct PodStreamTextureAccess {
     pub(crate) raw: *mut core::ffi::c_void,
@@ -4384,6 +4342,7 @@ pub(crate) struct PodStreamTextureAccess {
 /// Per-stream POD metadata fed into [`build_dag_from_pod_streams`] so conflict-free
 /// compute `Dispatch` segments inside POD streams can be split onto a `COMPUTE`-typed
 /// physical command-list batch (`LARP_RG_ASYNC_OVERLAP`, default ON; `=0` disables).
+#[cfg(test)]
 #[derive(Clone, Debug, Default)]
 pub(crate) struct PodStreamPassSpec {
     pub(crate) has_draw: bool,
@@ -4398,6 +4357,7 @@ pub(crate) struct PodStreamPassSpec {
 }
 
 /// Total compute dispatches contained within `w` across `specs`.
+#[cfg(test)]
 #[inline]
 pub(crate) fn pod_async_window_dispatches(specs: &[PodStreamPassSpec], w: AsyncWindow) -> u32 {
     specs
@@ -4409,6 +4369,7 @@ pub(crate) fn pod_async_window_dispatches(specs: &[PodStreamPassSpec], w: AsyncW
 /// marking conflict-free compute-only dispatch segments as [`PassKind::ComputePass`]
 /// while conservatively treating global-barrier, discard, or mixed draw/copy segments
 /// as non-async (`RenderPass` / `CopyPass` / `BarrierPass`).
+#[cfg(test)]
 pub(crate) fn build_dag_from_pod_streams(
     specs: &[PodStreamPassSpec],
     span_of: &dyn Fn(*mut core::ffi::c_void) -> Span,
@@ -4454,6 +4415,7 @@ pub(crate) fn build_dag_from_pod_streams(
 }
 
 /// Combined RenderGraph pass-level schedule returned by [`plan_pass_graph`] (`FN2-GFX.2` / `NS3-3.2`).
+#[cfg(test)]
 #[derive(Clone, Debug)]
 pub(crate) struct PassGraphPlan {
     pub(crate) pass_count: usize,
@@ -4478,6 +4440,7 @@ pub(crate) struct PassGraphPlan {
 /// `rendergraph:` telemetry (`NS3-3.2`).
 ///
 /// Honors `LARP_BARRIER_GRAPH=0`, `LARP_RG_ASYNC_OVERLAP=0`, and `LARP_ASYNC_COMPUTE=0`.
+#[cfg(test)]
 pub(crate) fn plan_pass_graph(
     specs: &[PodStreamPassSpec],
     span_of: &dyn Fn(*mut core::ffi::c_void) -> Span,
@@ -4561,6 +4524,7 @@ pub(crate) fn plan_pass_graph(
 }
 
 /// Evaluates POD stream segments for legal async-compute window extraction (`V7-E2`).
+#[cfg(test)]
 pub(crate) fn plan_pod_async_compute_split(
     specs: &[PodStreamPassSpec],
     span_of: &dyn Fn(*mut core::ffi::c_void) -> Span,
@@ -4758,6 +4722,7 @@ pub(crate) fn record_async_saved_wait() {
 
 /// Records compute-typed physical command lists genuinely dispatched onto
 /// `queues::COMPUTE` by async-compute splitting (`FN2-GFX.2`).
+#[cfg(test)]
 #[inline]
 pub(crate) fn record_async_routed(lists: u64) {
     count(C_RG_ASYNC_ROUTED, lists);
@@ -5030,7 +4995,12 @@ pub(crate) fn plan_submission_async_overlap(
         // strictly when >=2 distinct pooled transient resources exist across >=2 passes,
         // skipping clustering/async/split overhead and emitting 0 fake bridge lists!
         if dag.passes.len() >= 2 && dag_has_aliasable_pooled_pair(dag) {
-            let fg = lower_dag_to_frame_graph_with_opts(dag, None, false);
+            let fg = lower_dag_to_frame_graph_with_opts(
+                dag,
+                #[cfg(test)]
+                None,
+                false,
+            );
             let alias_cfg = rg::ScheduleConfig {
                 enable_sync_split: false,
                 enable_clustering: false,
@@ -5085,6 +5055,7 @@ pub(crate) fn plan_submission_async_overlap(
             let (plan, _clustered, _rg_ver, _alias_saved, sched) =
                 evaluate_async_compute_window_with_opts(
                     d,
+                    #[cfg(test)]
                     None,
                     min_run,
                     allow_cross_submit_overlap,
@@ -6310,6 +6281,7 @@ fn lower_aliasing_op_to_d3d12(
 /// `alias::pack_transient_aliases`, and `NullGpuBackend::verify` execute against real
 /// production pass graphs (`FN2-GFX.2`), preserving `PodStreamPassSpec.dispatch_count`
 /// and `has_global_barrier` when `pod_specs` is supplied.
+#[cfg(test)]
 fn lower_dag_to_frame_graph_with_specs(
     dag: &RenderGraphDag,
     pod_specs: Option<&[PodStreamPassSpec]>,
@@ -6319,7 +6291,7 @@ fn lower_dag_to_frame_graph_with_specs(
 
 fn lower_dag_to_frame_graph_with_opts(
     dag: &RenderGraphDag,
-    pod_specs: Option<&[PodStreamPassSpec]>,
+    #[cfg(test)] pod_specs: Option<&[PodStreamPassSpec]>,
     pure_compute_submit: bool,
 ) -> rg::FrameGraph {
     let mut fg = rg::FrameGraph::new();
@@ -6342,6 +6314,7 @@ fn lower_dag_to_frame_graph_with_opts(
             && accs
                 .iter()
                 .any(|&a| a.dep.span.is_none() && !is_bounded_title_va_dep(a.dep));
+        #[cfg(test)]
         let spec_opt = pod_specs.and_then(|s| s.get(pass_idx));
         let pass_name = match node.kind {
             PassKind::RtBuildPass => "RT_BLAS_Build",
@@ -6351,17 +6324,27 @@ fn lower_dag_to_frame_graph_with_opts(
             _ => "",
         };
         let mut rg_pass = rg::PassNode::new(rg::PassId(pass_idx as u32), pass_name, rg_kind);
-        rg_pass.has_global_barrier = node.kind == PassKind::BarrierPass
-            || (!pure_compute_submit && accs.is_empty())
-            || spec_opt.is_some_and(|sp| sp.has_global_barrier);
+        rg_pass.has_global_barrier =
+            node.kind == PassKind::BarrierPass || (!pure_compute_submit && accs.is_empty());
+        #[cfg(test)]
+        if spec_opt.is_some_and(|sp| sp.has_global_barrier) {
+            rg_pass.has_global_barrier = true;
+        }
         rg_pass.allow_async = rg_kind == rg::PassKind::Compute
             && !node.has_discard
             && !has_unknown_span
             && !rg_pass.has_global_barrier;
-        rg_pass.dispatch_count = match spec_opt {
-            Some(sp) if rg_kind == rg::PassKind::Compute => sp.dispatch_count.max(1),
-            _ => u32::from(rg_kind == rg::PassKind::Compute),
-        };
+        #[cfg(test)]
+        {
+            rg_pass.dispatch_count = match spec_opt {
+                Some(sp) if rg_kind == rg::PassKind::Compute => sp.dispatch_count.max(1),
+                _ => u32::from(rg_kind == rg::PassKind::Compute),
+            };
+        }
+        #[cfg(not(test))]
+        {
+            rg_pass.dispatch_count = u32::from(rg_kind == rg::PassKind::Compute);
+        }
         rg_pass.estimated_gpu_us = match node.kind {
             PassKind::RtBuildPass => 350,
             PassKind::ComputePass if pure_compute_submit || node.list_kind == 2 => 250,
@@ -6581,19 +6564,7 @@ pub(crate) fn cluster_passes(dag: &RenderGraphDag) -> PassClusterPlan {
     PassClusterPlan { clusters, subchsw_before, subchsw_after, subchsw_saved }
 }
 
-/// Live entry point (`LARP_RG_ASYNC_OVERLAP`, default ON; `=0` or `LARP_ASYNC_COMPUTE=0`
-/// disables) running [`classify_async_compute_batches`], [`cluster_passes`], AND
-/// `larp_rendergraph`'s pass-level async-window verifier + interval alias colorer on `dag`,
-/// emitting `rg_async_windows_found`, `rg_async_passes_routed`, `rg_sync_splits`,
-/// `rg_verified_windows`, `rg_alias_vram_saved_bytes`, and `rg_subchsw_saved` telemetry.
-pub(crate) fn evaluate_async_compute_window(
-    dag: &RenderGraphDag,
-    min_independent_passes: usize,
-) -> Option<AsyncOverlapPlan> {
-    evaluate_async_compute_window_with_specs(dag, None, min_independent_passes)
-        .map(|(plan, _, _, _, _)| plan)
-}
-
+#[cfg(test)]
 fn evaluate_async_compute_window_with_specs(
     dag: &RenderGraphDag,
     pod_specs: Option<&[PodStreamPassSpec]>,
@@ -6610,7 +6581,7 @@ fn evaluate_async_compute_window_with_specs(
 
 fn evaluate_async_compute_window_with_opts(
     dag: &RenderGraphDag,
-    pod_specs: Option<&[PodStreamPassSpec]>,
+    #[cfg(test)] pod_specs: Option<&[PodStreamPassSpec]>,
     min_independent_passes: usize,
     allow_cross_submit_overlap: bool,
     pure_compute_submit: bool,
@@ -6636,8 +6607,17 @@ fn evaluate_async_compute_window_with_opts(
         .passes
         .iter()
         .any(|p| matches!(p.kind, PassKind::ComputePass | PassKind::RtBuildPass));
-    if dag.passes.len() >= min_passes && (pod_specs.is_some() || has_compute_pass) {
-        let fg = lower_dag_to_frame_graph_with_opts(dag, pod_specs, pure_compute_submit);
+    #[cfg(test)]
+    let has_pod_specs = pod_specs.is_some();
+    #[cfg(not(test))]
+    let has_pod_specs = false;
+    if dag.passes.len() >= min_passes && (has_pod_specs || has_compute_pass) {
+        let fg = lower_dag_to_frame_graph_with_opts(
+            dag,
+            #[cfg(test)]
+            pod_specs,
+            pure_compute_submit,
+        );
         let make_rg_cfg = |enable_clustering: bool| rg::ScheduleConfig {
             enable_sync_split: render_graph_split_on(),
             enable_clustering,
@@ -6716,6 +6696,7 @@ fn async_access_conflicts(c_acc: PassAccess, g_acc: PassAccess) -> bool {
 /// Groups contiguous independent compute/RT-build batches into single-fence
 /// [`AsyncWindow`]s containing at least `min_independent_passes` passes so fence
 /// ping-pong never turns overlap net-negative.
+#[cfg(test)]
 pub(crate) fn classify_async_compute_batches(
     dag: &RenderGraphDag,
     min_independent_passes: usize,

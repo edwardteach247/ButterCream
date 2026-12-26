@@ -2823,6 +2823,7 @@ impl UpstreamFrustumState {
     /// Verifies every plane normal is finite & non-degenerate, `d` is finite,
     /// `cam_pos` is finite, and `max_dist` is positive & finite before enabling
     /// hardware frustum/distance culling (fail-safe: unvalidated frames emit unculled).
+    #[cfg(test)]
     #[inline]
     pub fn is_valid_finite(&self) -> bool {
         if self.valid == 0 || !self.max_dist.is_finite() || self.max_dist <= 0.0 {
@@ -2863,18 +2864,10 @@ impl UpstreamFrustumState {
     }
 }
 
-/// Bounded mailbox transferring once-per-frame upstream mutation batches and the
-/// latest verified camera frustum from `p78_parallel` to the RT recording thread.
-const UPSTREAM_INBOX_MAX_MUTATIONS: usize = 1 << 18;
-
 #[derive(Default)]
 struct UpstreamSoaInbox {
     pending: Vec<UpstreamEntityMutation>,
     frustum: UpstreamFrustumState,
-    last_epoch: u64,
-    batches_submitted: u64,
-    mutations_submitted: u64,
-    mutations_dropped: u64,
     serial_verify_epoch: u64,
     serial_verify_count: u32,
     serial_verify_hash: u64,
@@ -2892,10 +2885,6 @@ static UPSTREAM_INBOX: Mutex<UpstreamSoaInbox> = Mutex::new(UpstreamSoaInbox {
         cam_pos: [0.0; 3],
         max_dist: 0.0,
     },
-    last_epoch: 0,
-    batches_submitted: 0,
-    mutations_submitted: 0,
-    mutations_dropped: 0,
     serial_verify_epoch: 0,
     serial_verify_count: 0,
     serial_verify_hash: 0,
@@ -4904,6 +4893,7 @@ fn resolve_guest_blas(blas: &BlasIndex, guest_blas_va: u64) -> (u64, u32, u8) {
 }
 
 /// Single column `CopyBufferRegion` slice produced by [`pack_dirty_columns`].
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ArenaCopyCmd {
     pub(crate) dst_offset: u64,
@@ -4913,6 +4903,7 @@ pub(crate) struct ArenaCopyCmd {
 
 /// Computes the exact total scratch bytes required to pack `spans` (plus a 16-byte
 /// zero block for clearing `out_counters` and coalesced `alive_bits` `u64` words).
+#[cfg(test)]
 pub(crate) fn compute_dirty_pack_bytes(scene_len: usize, spans: &[DirtySpan]) -> u64 {
     let mut total = 16u64; // 16-byte zero region at offset 0 for `out_counters` clear.
     let mut last_alive_end = 0usize;
@@ -4945,6 +4936,7 @@ pub(crate) fn compute_dirty_pack_bytes(scene_len: usize, spans: &[DirtySpan]) ->
 ///
 /// # Safety
 /// `scratch` must be writable for at least `compute_dirty_pack_bytes(scene.slot_len(), spans)` bytes.
+#[cfg(test)]
 pub(crate) unsafe fn pack_dirty_columns(
     scene: &RetainedSoaScene,
     layout: &SoaGpuLayout,
@@ -5056,7 +5048,6 @@ struct RetainedSoaTlas {
     packed_descs: Vec<AlignedDesc>,
     copy_offsets: Vec<u32>,
     dirty_spans: Vec<DirtySpan>,
-    copy_cmds: Vec<ArenaCopyCmd>,
     last_dirty_spans: usize,
     last_dirty_slots: usize,
 }

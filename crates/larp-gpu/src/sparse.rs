@@ -1022,8 +1022,10 @@ pub(crate) fn virtual_mips_tier_ok(tier: i32) -> bool {
 /// Minimum standard 64 KiB tile count required for a multi-mip texture to enter
 /// `VirtualTex` (`FN2-MEM.1`). Smaller textures stay on 4 KiB-packed `texheap` +
 /// `mips::Store` to eliminate 64 KiB internal tile fragmentation and `UpdateTileMappings` churn.
+#[cfg(test)]
 pub(crate) const VIRTUAL_MIPS_MIN_TILES: u32 = 4;
 /// Minimum full mip-chain byte footprint (`256 KiB` = 4 × 64 KiB tiles) for `VirtualTex`.
+#[cfg(test)]
 pub(crate) const VIRTUAL_MIPS_MIN_BYTES: u64 = VIRTUAL_MIPS_MIN_TILES as u64 * TILE;
 
 /// Returns `(block_dim_px, bytes_per_block)` for formats supported by
@@ -1667,7 +1669,6 @@ pub(crate) struct VirtualTex {
     desc: D3D12_RESOURCE_DESC,
     num_standard_mips: u32,
     array_size: u32,
-    mip_levels: u32,
     has_packed: bool,
     /// Lock-free mirror of tile bytes currently owned in `TEX_REGISTRY`.
     held_bytes: Arc<AtomicU64>,
@@ -1799,7 +1800,6 @@ impl VirtualTex {
         let has_packed = plan.num_packed_mips > 0;
         let num_standard_mips = plan.num_standard_mips;
         let array_size = plan.array_size;
-        let mip_levels = plan.mip_levels;
         let held_counter = Arc::new(AtomicU64::new(held_bytes));
         let id = {
             let mut r = tex_registry();
@@ -1837,7 +1837,6 @@ impl VirtualTex {
             desc: vdesc,
             num_standard_mips,
             array_size,
-            mip_levels,
             has_packed,
             held_bytes: held_counter,
         }))
@@ -1862,11 +1861,6 @@ impl VirtualTex {
     #[inline]
     pub(crate) fn num_standard_mips(&self) -> u32 {
         self.num_standard_mips
-    }
-
-    #[inline]
-    pub(crate) fn mip_levels(&self) -> u32 {
-        self.mip_levels
     }
 
     /// Ensures standard mips `[first, num_standard_mips)` across all slices have

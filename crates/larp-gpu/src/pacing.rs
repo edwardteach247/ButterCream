@@ -1259,18 +1259,6 @@ static ADAPTIVE_GPU_BOUND: AtomicBool = AtomicBool::new(false);
 static ADAPTIVE_STATE: Mutex<Option<AdaptiveFrameAhead>> = Mutex::new(None);
 
 #[inline]
-pub(crate) fn effective_frame_ahead(
-    cfg: FrameAheadConfig,
-    adaptive_gpu_bound: bool,
-) -> u8 {
-    match cfg {
-        FrameAheadConfig::Fixed(n) => n,
-        FrameAheadConfig::Verify => 1,
-        FrameAheadConfig::Auto => u8::from(!adaptive_gpu_bound),
-    }
-}
-
-#[inline]
 fn should_suppress_frame_ahead(
     cfg: FrameAheadConfig,
     adaptive_gpu_bound: bool,
@@ -1290,12 +1278,6 @@ fn should_gate_fence_for(
         FrameAheadConfig::Fixed(_) | FrameAheadConfig::Verify => false,
     };
     allowed && adaptive_gpu_bound && !infgpu
-}
-
-/// Effective frame-ahead depth considering `LARP_FRAME_AHEAD` and `AdaptiveFrameAhead`.
-#[inline]
-pub(crate) fn current_effective_frame_ahead() -> u8 {
-    effective_frame_ahead(frame_ahead_config(), ADAPTIVE_GPU_BOUND.load(Relaxed))
 }
 
 /// Updates the adaptive `LARP_FRAME_AHEAD` hysteresis state from a ~333 ms

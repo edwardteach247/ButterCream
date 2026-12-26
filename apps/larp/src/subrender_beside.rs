@@ -243,6 +243,7 @@ pub(crate) fn requested_kinds_with_queues(
 
 /// Pure env parser honoring both `LARP_GUEST_ASYNC_BESIDE` (default OFF; opt-in `1|good`
 /// -> `0x5C43`) and the global permanent `LARP_ASYNC_COMPUTE=0` safety kill-switch.
+#[cfg(test)]
 pub(crate) fn requested_kinds_from(
     beside_val: Option<&str>,
     async_compute_val: Option<&str>,

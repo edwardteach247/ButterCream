@@ -41,6 +41,7 @@ static LOWERED: AtomicU64 = AtomicU64::new(0);
 static RAISED: AtomicU64 = AtomicU64::new(0);
 static MAX_US: AtomicU64 = AtomicU64::new(0);
 
+#[cfg(test)]
 pub(crate) fn priority_counts() -> [u64; 3] {
     [
         LOWERED.load(Relaxed),

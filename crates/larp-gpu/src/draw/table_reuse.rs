@@ -231,13 +231,6 @@ pub(super) fn flush_tls_stats() {
     let _ = TLS_STATS.try_with(TlsStats::flush);
 }
 
-#[inline]
-pub(super) fn parse_flag_on(value: Option<&str>) -> bool {
-    value.map(str::trim).is_none_or(|v| {
-        !matches!(v.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
-    })
-}
-
 /// Default ON (`LARP_INTRA_LIST_TABLE_REUSE=0` disables for A/B testing).
 #[inline(always)]
 pub(super) fn enabled() -> bool {
@@ -647,17 +640,6 @@ impl Hasher {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn flag_parsing_defaults_on_and_honors_disable() {
-        assert!(parse_flag_on(None));
-        assert!(parse_flag_on(Some("1")));
-        assert!(parse_flag_on(Some("true")));
-        assert!(!parse_flag_on(Some("0")));
-        assert!(!parse_flag_on(Some("off")));
-        assert!(!parse_flag_on(Some("FALSE")));
-        assert!(!parse_flag_on(Some("no")));
-    }
 
     fn flatten_words(blocks: &[WordsBlock], len: usize) -> Vec<u32> {
         blocks.iter().flat_map(|b| b.0).take(len).collect()
