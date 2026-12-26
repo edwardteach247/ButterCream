@@ -281,7 +281,7 @@ impl TlsEpochTable {
     /// still finishing) until all 32 slots are even (idle) and `overflow_depth == 0`.
     /// Returns `true` if all slots became idle, `false` if bounded wait expired.
     pub(crate) fn wait_all_idle(&self, exclude_slot: Option<usize>) -> bool {
-        const EPOCH_WAIT_SLEEPS: u32 = 200;
+        const EPOCH_WAIT_SLEEPS: usize = 200;
         for spin in 0..(EPOCH_WAIT_SPINS + EPOCH_WAIT_YIELDS + EPOCH_WAIT_SLEEPS) {
             if !self.is_any_odd(exclude_slot) {
                 return true;
@@ -300,7 +300,7 @@ impl TlsEpochTable {
     /// Waits for idle even epochs and captures all 32 slot values in a single
     /// linear scan when uncontended (`< 150 ns`).
     pub(crate) fn wait_idle_and_snapshot(&self, exclude_slot: Option<usize>) -> EpochSnapshot {
-        const EPOCH_WAIT_SLEEPS: u32 = 200;
+        const EPOCH_WAIT_SLEEPS: usize = 200;
         let mut slots = [0u64; TLS_EPOCH_SLOTS];
         for spin in 0..(EPOCH_WAIT_SPINS + EPOCH_WAIT_YIELDS + EPOCH_WAIT_SLEEPS) {
             let mut busy = self.overflow_depth.0.load(Acquire) != 0;
