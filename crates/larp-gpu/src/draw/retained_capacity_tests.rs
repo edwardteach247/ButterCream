@@ -56,15 +56,6 @@ fn full_overwrite_fullscreen_and_bound_dsv_eligibility() {
 }
 
 #[test]
-fn pod_skip_worker_com_delegates_to_cmd_sink() {
-    let id = 0xD000_0051u64;
-    assert_eq!(
-        super::pod_skip_worker_com(id),
-        crate::host::cmd_sink::pod_only_active(id)
-    );
-}
-
-#[test]
 fn retained_bytes_counts_state_and_nested_container_capacities() {
     let mut state = State::default();
     state.scratch.values.reserve_exact(128);

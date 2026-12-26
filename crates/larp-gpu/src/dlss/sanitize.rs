@@ -558,7 +558,6 @@ pub(super) fn record_pair(
         write_pair_views(device, cpu, step, 0, &c);
         write_pair_views(device, cpu, step, 2, &v);
 
-        list.materialize_pod_prefix(crate::host::frame_compiler::PodFallbackReason::Other);
         let raw_list = &list.list;
         let ua = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         crate::barriers::record_state_transitions7(&list.list7, &[(&c.out, REST, ua), (&v.out, REST, ua)]);
@@ -611,7 +610,6 @@ fn record_prepared(
         let cpu = heap.GetCPUDescriptorHandleForHeapStart();
         write_pair_views(device, cpu, step, 0, &item);
 
-        list.materialize_pod_prefix(crate::host::frame_compiler::PodFallbackReason::Other);
         let raw_list = &list.list;
         let ua = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         crate::barriers::record_state_transitions7(&list.list7, &[(&item.out, REST, ua)]);

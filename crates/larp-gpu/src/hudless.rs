@@ -300,7 +300,6 @@ pub(crate) fn before_target_draw(list: &HostList, target: This, pipeline: &HostP
     let [to, back] = crate::barriers::around(texture, crate::barriers::WHOLE, layout, crate::barriers::ACCESS_COPY_SOURCE);
     crate::barriers::loom_work(list);
     list.mark_gpu_work();
-    list.materialize_pod_prefix(crate::host::frame_compiler::PodFallbackReason::CopyClear);
     crate::barriers::record_textures(&list.list, std::slice::from_ref(&to));
     // SAFETY: an open list; the source is in a copy-source layout in it,
     // ours is a copy's destination; same size, one level, formats of one

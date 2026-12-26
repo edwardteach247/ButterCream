@@ -1222,55 +1222,27 @@ impl Sent {
         let srv_k = Arg::Srv as u8;
         let tbl_k = Arg::Table as u8;
         let l = &list.list;
-        let q = pod_queue_id(list);
-        let skip_com = pod_skip_worker_com(list.id());
         let bind_one = |kind: u8, param: u32, val: u64| {
-            let hk = if kind == cbv_k {
-                if compute {
-                    crate::host::frame_compiler::BIND_CMP_CBV
-                } else {
-                    crate::host::frame_compiler::BIND_GFX_CBV
-                }
-            } else if kind == srv_k {
-                if compute {
-                    crate::host::frame_compiler::BIND_CMP_SRV
-                } else {
-                    crate::host::frame_compiler::BIND_GFX_SRV
-                }
-            } else if compute {
-                crate::host::frame_compiler::BIND_CMP_TABLE
-            } else {
-                crate::host::frame_compiler::BIND_GFX_TABLE
-            };
-            crate::host::frame_compiler::pod_record_bind_table(
-                list.id(),
-                q,
-                hk,
-                param as u16,
-                val,
-            );
-            if !skip_com {
-                // SAFETY: open list; active root CBV/SRV/table slot already bound with live VA/handle.
-                unsafe {
-                    if kind == cbv_k {
-                        if compute {
-                            l.SetComputeRootConstantBufferView(param, val);
-                        } else {
-                            l.SetGraphicsRootConstantBufferView(param, val);
-                        }
-                    } else if kind == srv_k {
-                        if compute {
-                            l.SetComputeRootShaderResourceView(param, val);
-                        } else {
-                            l.SetGraphicsRootShaderResourceView(param, val);
-                        }
+            // SAFETY: open list; active root CBV/SRV/table slot already bound with live VA/handle.
+            unsafe {
+                if kind == cbv_k {
+                    if compute {
+                        l.SetComputeRootConstantBufferView(param, val);
                     } else {
-                        let h = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: val };
-                        if compute {
-                            l.SetComputeRootDescriptorTable(param, h);
-                        } else {
-                            l.SetGraphicsRootDescriptorTable(param, h);
-                        }
+                        l.SetGraphicsRootConstantBufferView(param, val);
+                    }
+                } else if kind == srv_k {
+                    if compute {
+                        l.SetComputeRootShaderResourceView(param, val);
+                    } else {
+                        l.SetGraphicsRootShaderResourceView(param, val);
+                    }
+                } else {
+                    let h = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: val };
+                    if compute {
+                        l.SetComputeRootDescriptorTable(param, h);
+                    } else {
+                        l.SetGraphicsRootDescriptorTable(param, h);
                     }
                 }
             }
@@ -1434,9 +1406,6 @@ impl Sent {
     /// after an in-line mid-list `gather_cs` clobbered the compute root signature.
     pub(super) unsafe fn rebind_all_compute(&self, list: &HostList) {
         let c = 1usize;
-        let id = list.id();
-        let q = pod_queue_id(list);
-        let skip_com = pod_skip_worker_com(id);
         for p in 0..SENT_INLINE {
             let k = self.kinds[c][p];
             if k == 0 {
@@ -1446,87 +1415,31 @@ impl Sent {
             let val = self.values[c][p];
             unsafe {
                 if k == Arg::Srv as u8 {
-                    crate::host::frame_compiler::pod_record_bind_table(
-                        id,
-                        q,
-                        crate::host::frame_compiler::BIND_CMP_SRV,
-                        param as u16,
-                        val,
-                    );
-                    if !skip_com {
-                        list.list.SetComputeRootShaderResourceView(param, val);
-                    }
+                    list.list.SetComputeRootShaderResourceView(param, val);
                 } else if k == Arg::Cbv as u8 {
-                    crate::host::frame_compiler::pod_record_bind_table(
-                        id,
-                        q,
-                        crate::host::frame_compiler::BIND_CMP_CBV,
-                        param as u16,
-                        val,
-                    );
-                    if !skip_com {
-                        list.list.SetComputeRootConstantBufferView(param, val);
-                    }
+                    list.list.SetComputeRootConstantBufferView(param, val);
                 } else if k == Arg::Uav as u8 {
-                    crate::host::frame_compiler::pod_record_bind_table(
-                        id,
-                        q,
-                        crate::host::frame_compiler::BIND_CMP_UAV,
-                        param as u16,
-                        val,
-                    );
-                    if !skip_com {
-                        list.list.SetComputeRootUnorderedAccessView(param, val);
-                    }
+                    list.list.SetComputeRootUnorderedAccessView(param, val);
                 } else if k == Arg::Table as u8 {
-                    crate::host::frame_compiler::pod_record_bind_table(
-                        id,
-                        q,
-                        crate::host::frame_compiler::BIND_CMP_TABLE,
-                        param as u16,
-                        val,
-                    );
-                    if !skip_com {
-                        list.list
-                            .SetComputeRootDescriptorTable(param, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: val });
-                    }
+                    list.list
+                        .SetComputeRootDescriptorTable(param, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: val });
                 } else if k == Arg::Constants as u8 {
                     let s = self.const_slot[c][p];
                     if s != u8::MAX {
                         let ic = &self.inline_consts[c][s as usize];
                         if ic.len > 0 {
-                            crate::host::frame_compiler::pod_record_root_constants(
-                                id,
-                                q,
-                                true,
-                                param as u16,
+                            list.list.SetComputeRoot32BitConstants(
+                                param,
+                                u32::from(ic.len),
+                                ic.words.as_ptr().cast(),
                                 0,
-                                &ic.words[..usize::from(ic.len)],
                             );
-                            if !skip_com {
-                                list.list.SetComputeRoot32BitConstants(
-                                    param,
-                                    u32::from(ic.len),
-                                    ic.words.as_ptr().cast(),
-                                    0,
-                                );
-                            }
                         }
                     } else if let Some(w) = self.words[c].get(p)
                         && !w.is_empty()
                     {
-                        crate::host::frame_compiler::pod_record_root_constants(
-                            id,
-                            q,
-                            true,
-                            param as u16,
-                            0,
-                            w,
-                        );
-                        if !skip_com {
-                            list.list
-                                .SetComputeRoot32BitConstants(param, w.len() as u32, w.as_ptr().cast(), 0);
-                        }
+                        list.list
+                            .SetComputeRoot32BitConstants(param, w.len() as u32, w.as_ptr().cast(), 0);
                     }
                 }
             }
@@ -1538,66 +1451,20 @@ impl Sent {
             let param = (SENT_INLINE + idx) as u32;
             unsafe {
                 if k == Arg::Srv as u8 {
-                    crate::host::frame_compiler::pod_record_bind_table(
-                        id,
-                        q,
-                        crate::host::frame_compiler::BIND_CMP_SRV,
-                        param as u16,
-                        val,
-                    );
-                    if !skip_com {
-                        list.list.SetComputeRootShaderResourceView(param, val);
-                    }
+                    list.list.SetComputeRootShaderResourceView(param, val);
                 } else if k == Arg::Cbv as u8 {
-                    crate::host::frame_compiler::pod_record_bind_table(
-                        id,
-                        q,
-                        crate::host::frame_compiler::BIND_CMP_CBV,
-                        param as u16,
-                        val,
-                    );
-                    if !skip_com {
-                        list.list.SetComputeRootConstantBufferView(param, val);
-                    }
+                    list.list.SetComputeRootConstantBufferView(param, val);
                 } else if k == Arg::Uav as u8 {
-                    crate::host::frame_compiler::pod_record_bind_table(
-                        id,
-                        q,
-                        crate::host::frame_compiler::BIND_CMP_UAV,
-                        param as u16,
-                        val,
-                    );
-                    if !skip_com {
-                        list.list.SetComputeRootUnorderedAccessView(param, val);
-                    }
+                    list.list.SetComputeRootUnorderedAccessView(param, val);
                 } else if k == Arg::Table as u8 {
-                    crate::host::frame_compiler::pod_record_bind_table(
-                        id,
-                        q,
-                        crate::host::frame_compiler::BIND_CMP_TABLE,
-                        param as u16,
-                        val,
-                    );
-                    if !skip_com {
-                        list.list
-                            .SetComputeRootDescriptorTable(param, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: val });
-                    }
+                    list.list
+                        .SetComputeRootDescriptorTable(param, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: val });
                 } else if k == Arg::Constants as u8
                     && let Some(w) = self.words[c].get(param as usize)
                     && !w.is_empty()
                 {
-                    crate::host::frame_compiler::pod_record_root_constants(
-                        id,
-                        q,
-                        true,
-                        param as u16,
-                        0,
-                        w,
-                    );
-                    if !skip_com {
-                        list.list
-                            .SetComputeRoot32BitConstants(param, w.len() as u32, w.as_ptr().cast(), 0);
-                    }
+                    list.list
+                        .SetComputeRoot32BitConstants(param, w.len() as u32, w.as_ptr().cast(), 0);
                 }
             }
         }
@@ -1735,27 +1602,9 @@ impl Sent {
             // SAFETY: caller guarantees an open list with `param` in the bound root signature.
             unsafe {
                 if compute {
-                    crate::host::frame_compiler::pod_record_bind_table(
-                        list.id(),
-                        pod_queue_id(list),
-                        crate::host::frame_compiler::BIND_CMP_SRV,
-                        param as u16,
-                        value,
-                    );
-                    if !pod_skip_worker_com(list.id()) {
-                        list.list.SetComputeRootShaderResourceView(param, value);
-                    }
+                    list.list.SetComputeRootShaderResourceView(param, value);
                 } else {
-                    crate::host::frame_compiler::pod_record_bind_table(
-                        list.id(),
-                        pod_queue_id(list),
-                        crate::host::frame_compiler::BIND_GFX_SRV,
-                        param as u16,
-                        value,
-                    );
-                    if !pod_skip_worker_com(list.id()) {
-                        list.list.SetGraphicsRootShaderResourceView(param, value);
-                    }
+                    list.list.SetGraphicsRootShaderResourceView(param, value);
                 }
             }
         }
@@ -1772,27 +1621,9 @@ impl Sent {
             unsafe {
                 let h = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: value };
                 if compute {
-                    crate::host::frame_compiler::pod_record_bind_table(
-                        list.id(),
-                        pod_queue_id(list),
-                        crate::host::frame_compiler::BIND_CMP_TABLE,
-                        param as u16,
-                        value,
-                    );
-                    if !pod_skip_worker_com(list.id()) {
-                        list.list.SetComputeRootDescriptorTable(param, h);
-                    }
+                    list.list.SetComputeRootDescriptorTable(param, h);
                 } else {
-                    crate::host::frame_compiler::pod_record_bind_table(
-                        list.id(),
-                        pod_queue_id(list),
-                        crate::host::frame_compiler::BIND_GFX_TABLE,
-                        param as u16,
-                        value,
-                    );
-                    if !pod_skip_worker_com(list.id()) {
-                        list.list.SetGraphicsRootDescriptorTable(param, h);
-                    }
+                    list.list.SetGraphicsRootDescriptorTable(param, h);
                 }
             }
         }
@@ -1821,40 +1652,18 @@ impl Sent {
             return;
         }
         let l = &list.list;
-        if crate::host::frame_compiler::enabled() {
-            let hk = match (kind, compute) {
-                (Arg::Table, false) => crate::host::frame_compiler::BIND_GFX_TABLE,
-                (Arg::Table, true) => crate::host::frame_compiler::BIND_CMP_TABLE,
-                (Arg::Cbv, false) => crate::host::frame_compiler::BIND_GFX_CBV,
-                (Arg::Cbv, true) => crate::host::frame_compiler::BIND_CMP_CBV,
-                (Arg::Srv, false) => crate::host::frame_compiler::BIND_GFX_SRV,
-                (Arg::Srv, true) => crate::host::frame_compiler::BIND_CMP_SRV,
-                (Arg::Uav, false) => crate::host::frame_compiler::BIND_GFX_UAV,
-                (Arg::Uav, true) => crate::host::frame_compiler::BIND_CMP_UAV,
-                (Arg::Constants, _) => unreachable!(),
-            };
-            crate::host::frame_compiler::pod_record_bind_table(
-                list.id(),
-                pod_queue_id(list),
-                hk,
-                param as u16,
-                value,
-            );
-        }
         // SAFETY: the caller's.
-        if !pod_skip_worker_com(list.id()) {
-            unsafe {
-                match (kind, compute) {
-                    (Arg::Srv, false) => l.SetGraphicsRootShaderResourceView(param, value),
-                    (Arg::Srv, true) => l.SetComputeRootShaderResourceView(param, value),
-                    (Arg::Cbv, false) => l.SetGraphicsRootConstantBufferView(param, value),
-                    (Arg::Cbv, true) => l.SetComputeRootConstantBufferView(param, value),
-                    (Arg::Uav, false) => l.SetGraphicsRootUnorderedAccessView(param, value),
-                    (Arg::Uav, true) => l.SetComputeRootUnorderedAccessView(param, value),
-                    (Arg::Table, false) => l.SetGraphicsRootDescriptorTable(param, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: value }),
-                    (Arg::Table, true) => l.SetComputeRootDescriptorTable(param, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: value }),
-                    (Arg::Constants, _) => unreachable!("constants are set whole (Sent::constants)"),
-                }
+        unsafe {
+            match (kind, compute) {
+                (Arg::Srv, false) => l.SetGraphicsRootShaderResourceView(param, value),
+                (Arg::Srv, true) => l.SetComputeRootShaderResourceView(param, value),
+                (Arg::Cbv, false) => l.SetGraphicsRootConstantBufferView(param, value),
+                (Arg::Cbv, true) => l.SetComputeRootConstantBufferView(param, value),
+                (Arg::Uav, false) => l.SetGraphicsRootUnorderedAccessView(param, value),
+                (Arg::Uav, true) => l.SetComputeRootUnorderedAccessView(param, value),
+                (Arg::Table, false) => l.SetGraphicsRootDescriptorTable(param, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: value }),
+                (Arg::Table, true) => l.SetComputeRootDescriptorTable(param, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: value }),
+                (Arg::Constants, _) => unreachable!("constants are set whole (Sent::constants)"),
             }
         }
     }
@@ -1975,23 +1784,13 @@ impl Sent {
                         return;
                     };
                     tablefill_add(N::RootConstants, 1);
-                    crate::host::frame_compiler::pod_record_root_constants(
-                        list.id(),
-                        pod_queue_id(list),
-                        compute,
-                        param as u16,
-                        start as u16,
-                        &values[start..end],
-                    );
                     let (l, count) = (&list.list, (end - start) as u32);
                     // SAFETY: the caller's; D3D12 preserves untouched words outside [start, end).
-                    if !pod_skip_worker_com(list.id()) {
-                        unsafe {
-                            if compute {
-                                l.SetComputeRoot32BitConstants(param, count, values.as_ptr().add(start).cast(), start as u32);
-                            } else {
-                                l.SetGraphicsRoot32BitConstants(param, count, values.as_ptr().add(start).cast(), start as u32);
-                            }
+                    unsafe {
+                        if compute {
+                            l.SetComputeRoot32BitConstants(param, count, values.as_ptr().add(start).cast(), start as u32);
+                        } else {
+                            l.SetGraphicsRoot32BitConstants(param, count, values.as_ptr().add(start).cast(), start as u32);
                         }
                     }
                     return;
@@ -2125,23 +1924,13 @@ impl Sent {
             extra[idx].0 = k;
         }
         tablefill_add(N::RootConstants, 1);
-        crate::host::frame_compiler::pod_record_root_constants(
-            list.id(),
-            pod_queue_id(list),
-            compute,
-            param as u16,
-            start as u16,
-            &values[start..end],
-        );
         let (l, count) = (&list.list, (end - start) as u32);
         // SAFETY: the caller's; D3D12 preserves untouched words outside [start, end).
-        if !pod_skip_worker_com(list.id()) {
-            unsafe {
-                if compute {
-                    l.SetComputeRoot32BitConstants(param, count, values[start..].as_ptr().cast(), start as u32);
-                } else {
-                    l.SetGraphicsRoot32BitConstants(param, count, values[start..].as_ptr().cast(), start as u32);
-                }
+        unsafe {
+            if compute {
+                l.SetComputeRoot32BitConstants(param, count, values[start..].as_ptr().cast(), start as u32);
+            } else {
+                l.SetGraphicsRoot32BitConstants(param, count, values[start..].as_ptr().cast(), start as u32);
             }
         }
     }

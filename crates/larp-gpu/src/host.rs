@@ -33,13 +33,18 @@ mod cardwait;
 pub(crate) mod cmd_sink;
 pub(crate) mod direct_recorder;
 pub(crate) mod fills_after;
-pub(crate) mod frame_arena;
-pub(crate) mod frame_compiler;
+// Temporary stub solely for sibling-owned `shadow.rs:4164`; deleted in coordinator stitch.
+pub(crate) mod frame_compiler {
+    #[allow(dead_code)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum PodFallbackReason {
+        CopyClear,
+    }
+}
 mod heap_copies;
 pub(crate) mod line_dir;
 mod mpo;
 mod neutral;
-pub(crate) mod pod_replay;
 pub(crate) mod presentq;
 pub(crate) mod recomp_mem;
 mod retirebuckets;
@@ -5009,8 +5014,6 @@ fn bury_from_land(finished: u64) {
 }
 
 fn bury_inner(finished: u64, from_land: bool, allow_overflow: bool) {
-    frame_arena::on_fence_land(finished);
-    frame_compiler::on_fence_land(finished);
     direct_recorder::on_fence_land(finished);
     line_dir::try_reclaim();
     let bucketed = retirebuckets::on();
@@ -9206,9 +9209,6 @@ pub(crate) struct HostList {
     /// Title barriers recorded while the list is still foldable into a prelude.
     barrier_batches: Mutex<crate::barriers::BarrierArena>,
     has_barriers: std::sync::atomic::AtomicBool,
-    /// True when any barrier on this list was NOT captured into POD (fail-closed
-    /// guard preventing double-emission or dropped barriers under `LARP_POD_FRAME_COMPILER=1`).
-    has_unrecorded_barriers: std::sync::atomic::AtomicBool,
     /// True when `deferred.after_signal` holds one or more callbacks (`W17D-1`).
     has_after_signal: std::sync::atomic::AtomicBool,
     /// The twins of depth textures the list's commands name
@@ -11372,12 +11372,6 @@ fn record_twin_copy(
 ) -> bool {
     let list = &host_list.list;
     let list7 = &host_list.list7;
-    let list_id = host_list.id();
-    let pod_q = host_list.pod_queue_id();
-    let pod_on = frame_compiler::enabled()
-        && !host_list.has_unrecorded_barriers()
-        && !frame_compiler::is_list_fallback_fast(list_id);
-    let pod_only = pod_on && cmd_sink::pod_only_active(list_id);
     let whole = is_all_subresources(sub);
     let [mips, slices, _] = depth.shape();
     let depth = &depth.texture;
@@ -11404,54 +11398,22 @@ fn record_twin_copy(
             SubresourceIndex: index,
         },
     };
-    let sub_fp = |index: u32| -> [u8; 32] {
-        let mut bytes = [0u8; 32];
-        bytes[0..8].copy_from_slice(&u64::from(index).to_ne_bytes());
-        bytes
-    };
     let Some(through) = &twin.through else {
         if whole {
-            if pod_on {
-                frame_compiler::pod_record_copy_resource(list_id, pod_q, to, from);
-            }
-            if !pod_only {
-                // SAFETY: an open list and two live textures of one shape.
-                unsafe { list.CopyResource(to, from) };
-            }
+            // SAFETY: an open list and two live textures of one shape.
+            unsafe { list.CopyResource(to, from) };
         } else {
             for index in twin_copy_indices(sub, mips, slices) {
-                if pod_on {
-                    let fp = sub_fp(index);
-                    frame_compiler::pod_record_copy_texture_region(
-                        list_id,
-                        pod_q,
-                        to,
-                        from,
-                        frame_compiler::CopyTextureRegionPod {
-                            dst_x: 0,
-                            dst_y: 0,
-                            dst_z: 0,
-                            dst_kind: 0,
-                            src_kind: 0,
-                            has_box: 0,
-                            dst_footprint_bytes: fp,
-                            src_footprint_bytes: fp,
-                            source_box: [0; 6],
-                        },
+                // SAFETY: an open list and two live textures of one shape.
+                unsafe {
+                    list.CopyTextureRegion(
+                        &subresource(to, index),
+                        0,
+                        0,
+                        0,
+                        &subresource(from, index),
+                        None,
                     );
-                }
-                if !pod_only {
-                    // SAFETY: an open list and two live textures of one shape.
-                    unsafe {
-                        list.CopyTextureRegion(
-                            &subresource(to, index),
-                            0,
-                            0,
-                            0,
-                            &subresource(from, index),
-                            None,
-                        );
-                    }
                 }
             }
         }
@@ -11476,50 +11438,14 @@ fn record_twin_copy(
             PlacedFootprint: *row,
         },
     };
-    let placed_fp = |row: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT| -> [u8; 32] {
-        let mut bytes = [0u8; 32];
-        // SAFETY: `D3D12_PLACED_SUBRESOURCE_FOOTPRINT` is 32 packed bytes.
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                std::ptr::from_ref(row).cast::<u8>(),
-                bytes.as_mut_ptr(),
-                32,
-            );
-        }
-        bytes
-    };
     let (common, source, dest) = (
         D3D12_RESOURCE_STATE_COMMON,
         D3D12_RESOURCE_STATE_COPY_SOURCE,
         D3D12_RESOURCE_STATE_COPY_DEST,
     );
     let record_buf_tr = |before: D3D12_RESOURCE_STATES, after: D3D12_RESOURCE_STATES| {
-        if pod_on {
-            let (sb, ab) = legacy_buffer_state_to_enhanced(before, false);
-            let (sa, aa) = if after == D3D12_RESOURCE_STATE_COMMON {
-                (D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_ACCESS_COMMON)
-            } else {
-                legacy_buffer_state_to_enhanced(after, false)
-            };
-            frame_compiler::pod_record_enhanced_barriers(
-                list_id,
-                pod_q,
-                &[],
-                &[(
-                    through.clone(),
-                    sb.0 as u32,
-                    sa.0 as u32,
-                    ab.0 as u32,
-                    aa.0 as u32,
-                    0,
-                    u64::MAX,
-                )],
-            );
-        }
-        if !pod_only {
-            // SAFETY: open list and live `through` buffer.
-            unsafe { record_buffer_transition7(list7, through, before, after, false) };
-        }
+        // SAFETY: open list and live `through` buffer.
+        unsafe { record_buffer_transition7(list7, through, before, after, false) };
     };
     // SAFETY: an open list and live resources; the buffer was made as big
     // as these footprints, and rests in the common state between copies.
@@ -11527,57 +11453,15 @@ fn record_twin_copy(
     record_buf_tr(common, dest);
     for (i, row) in rows.iter().enumerate() {
         let index = first_from + i as u32;
-        if pod_on {
-            frame_compiler::pod_record_copy_texture_region(
-                list_id,
-                pod_q,
-                through,
-                from,
-                frame_compiler::CopyTextureRegionPod {
-                    dst_x: 0,
-                    dst_y: 0,
-                    dst_z: 0,
-                    dst_kind: 1,
-                    src_kind: 0,
-                    has_box: 0,
-                    dst_footprint_bytes: placed_fp(row),
-                    src_footprint_bytes: sub_fp(index),
-                    source_box: [0; 6],
-                },
-            );
-        }
-        if !pod_only {
-            unsafe {
-                list.CopyTextureRegion(&placed(row), 0, 0, 0, &subresource(from, index), None);
-            }
+        unsafe {
+            list.CopyTextureRegion(&placed(row), 0, 0, 0, &subresource(from, index), None);
         }
     }
     record_buf_tr(dest, source);
     for (i, row) in rows.iter().enumerate() {
         let index = first_to + i as u32;
-        if pod_on {
-            frame_compiler::pod_record_copy_texture_region(
-                list_id,
-                pod_q,
-                to,
-                through,
-                frame_compiler::CopyTextureRegionPod {
-                    dst_x: 0,
-                    dst_y: 0,
-                    dst_z: 0,
-                    dst_kind: 0,
-                    src_kind: 1,
-                    has_box: 0,
-                    dst_footprint_bytes: sub_fp(index),
-                    src_footprint_bytes: placed_fp(row),
-                    source_box: [0; 6],
-                },
-            );
-        }
-        if !pod_only {
-            unsafe {
-                list.CopyTextureRegion(&subresource(to, index), 0, 0, 0, &placed(row), None);
-            }
+        unsafe {
+            list.CopyTextureRegion(&subresource(to, index), 0, 0, 0, &placed(row), None);
         }
     }
     record_buf_tr(source, common);
@@ -13166,10 +13050,6 @@ type AfterSignal = Box<dyn FnOnce(QueueFence) + Send>;
 /// the upload buffers its GPU commands read, kept until the list is reset.
 #[derive(Default)]
 struct Deferred {
-    /// Per-list contiguous 64B-aligned POD bump arena (`V5-D2`): backs
-    /// `pipe_ids`, `card_reads`, `writes`, `mdei_words`, and `mdei_raw_jobs`,
-    /// resetting all five in `O(1)` on `larp-land` without per-`Vec` heap churn.
-    pod_arena: frame_arena::PodArena,
     /// Destination, source, bytes.
     copies: Vec<Step>,
     uploads: Vec<PooledUpload>,
@@ -13181,12 +13061,11 @@ struct Deferred {
     kept: SendKept,
     /// Snapshot of interned `u32` pipeline name IDs flushed from [`RecordCache`]
     /// on close so post-close slow-submission / DRED reports remain intact after
-    /// the recording cache returns to the pool (backed by `pod_arena`).
-    pipe_ids: frame_arena::ArenaVec<u32>,
+    /// the recording cache returns to the pool.
+    pipe_ids: Vec<u32>,
     /// What card-constants copies read: `(shadow_ptr, from, to)` for cross-queue
-    /// ordering ([`Touch`]), backed by `pod_arena` (removes a dedicated `Mutex`
-    /// from `HostList`).
-    card_reads: frame_arena::ArenaVec<(usize, usize, usize)>,
+    /// ordering ([`Touch`]).
+    card_reads: Vec<(usize, usize, usize)>,
     /// The objects of `kept`, by interface pointer: each is kept once
     /// however often the list's commands name it.
     kept_ids: GenSet<usize>,
@@ -13231,8 +13110,8 @@ struct Deferred {
     /// Textures the list has used ([`HostList::first_use`]).
     textures: GenSet<usize>,
     /// Bottom-of-pipe writes, done once the list has run: address, what,
-    /// bytes (backed by `pod_arena`).
-    writes: frame_arena::ArenaVec<(usize, crate::queue::Written, usize)>,
+    /// bytes.
+    writes: Vec<(usize, crate::queue::Written, usize)>,
     /// Textures read back (texture to buffer copies), done once the list
     /// has run: the host buffer the list copies the texels into, the title
     /// memory they go to, the bytes of a row, the rows, the title's row
@@ -13260,13 +13139,11 @@ struct Deferred {
     /// The bytes of the indirect scratch buffer the clamps of this
     /// recording wrote, from its start ([`HostList::indirect_slot`]).
     indirect_used: u64,
-    /// Phase 18B MDEI CPU-written prefix words + packed 5-dword gather job headers
-    /// (backed by `pod_arena`).
-    mdei_words: frame_arena::ArenaVec<u32>,
+    /// Phase 18B MDEI CPU-written prefix words + packed 5-dword gather job headers.
+    mdei_words: Vec<u32>,
     /// Unsorted raw gather jobs accumulated during recording; grouped by
-    /// `(src_buf_idx, dst_buf_idx)` inside `HostList::finalize_mdei_uploads`
-    /// (backed by `pod_arena`).
-    mdei_raw_jobs: frame_arena::ArenaVec<crate::indirect::MdeiRawJob>,
+    /// `(src_buf_idx, dst_buf_idx)` inside `HostList::finalize_mdei_uploads`.
+    mdei_raw_jobs: Vec<crate::indirect::MdeiRawJob>,
     /// Deduplicated indirect source buffers referenced by `mdei_raw_jobs`.
     mdei_src_bufs: Vec<ID3D12Resource>,
     /// Deduplicated indirect destination scratch buffers referenced by `mdei_raw_jobs`.
@@ -13346,7 +13223,6 @@ pub(crate) struct DeferredReap {
     live_serials: Vec<u64>,
     retire_live_stamps: Vec<u64>,
     buffer_reads: Vec<crate::descriptor::host::BufferRead>,
-    arena_slabs: Vec<frame_arena::FrameSlab>,
 }
 
 impl DeferredReap {
@@ -13424,9 +13300,6 @@ impl DeferredReap {
         if !self.leases.is_empty() {
             crate::allocators::drop_leases_batch(std::mem::take(&mut self.leases));
         }
-        if !self.arena_slabs.is_empty() {
-            frame_arena::return_list_slabs_batch(&mut self.arena_slabs);
-        }
     }
 
     pub(crate) fn flush(mut self) {
@@ -13467,7 +13340,6 @@ impl Deferred {
     /// the caller can offload them outside `self.deferred()` via `reap_now`.
     fn clear(&mut self, reap: &mut DeferredReap, flags: DeferredClearFlags) {
         let Deferred {
-            pod_arena,
             copies,
             uploads,
             upload_bytes,
@@ -13529,8 +13401,8 @@ impl Deferred {
             reap.kept.0.extend(kept.0.drain(..));
             kept.0.reuse();
         }
-        pipe_ids.clear_o1();
-        card_reads.clear_o1();
+        pipe_ids.clear();
+        card_reads.clear();
         kept_ids.reuse();
         if flags.has_copies_held {
             if !copies_held.is_empty() {
@@ -13601,7 +13473,7 @@ impl Deferred {
         }
         refreshed.reuse();
         textures.reuse();
-        writes.clear_o1();
+        writes.clear();
         if !backs.is_empty() {
             for (res, _, _) in backs.drain(..) {
                 reap.uploads.push(res);
@@ -13622,9 +13494,8 @@ impl Deferred {
         readback_backs.reuse();
         *budget_zeroed = false;
         *indirect_used = 0;
-        mdei_words.clear_o1();
-        mdei_raw_jobs.clear_o1();
-        pod_arena.reset_into(&mut reap.arena_slabs);
+        mdei_words.clear();
+        mdei_raw_jobs.clear();
         if flags.has_mdei {
             if !mdei_src_bufs.is_empty() {
                 reap.uploads.extend(mdei_src_bufs.drain(..));
@@ -15467,9 +15338,8 @@ impl QueueFlightRing {
         self.overflow_pushes.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Lock-free MPSC enqueue (`LARP_LOCKFREE_QUEUE_RINGS=1`) using CAS on
-    /// `tail` and `Release` slot publication, with FIFO-preserving overflow
-    /// fallback if all 512 slots are temporarily full.
+    /// Lock-free MPSC enqueue (unit-tested via `line_wait_lock_tests`).
+    #[cfg(test)]
     fn push_mpsc(&self, flight: Box<Flight>) {
         sendprep::note_ring_hit(false);
         let lists_count = flight.lists_count;
@@ -15511,13 +15381,8 @@ impl QueueFlightRing {
         }
     }
 
-    /// Enqueues `flight` lock-free (uses MPSC CAS + overflow fallback when
-    /// `LARP_LOCKFREE_QUEUE_RINGS=1`, else SPSC path under `self.submitted`).
+    /// Enqueues `flight` on the SPSC queue ring under `self.submitted`.
     fn push(&self, flight: Box<Flight>) {
-        if frame_arena::lockfree_queue_rings_enabled() {
-            self.push_mpsc(flight);
-            return;
-        }
         let t = self.tail.0.load(Ordering::Relaxed) & !QUEUE_RING_OVERFLOW_BIT;
         while t.wrapping_sub(self.reclaim_head.0.load(Ordering::Acquire)) >= QUEUE_RING_CAP {
             wake_relay_always();
@@ -15556,19 +15421,12 @@ impl QueueFlightRing {
         if count == 0 && !has_overflow {
             return f(&[]);
         }
-        let mpsc_on = frame_arena::lockfree_queue_rings_enabled();
         if count <= 8 && !has_overflow {
             let mut inline: [Option<&Flight>; 8] = [None; 8];
             let mut n = 0usize;
             for idx in 0..count {
                 let slot = &self.slots[h.wrapping_add(idx) & QUEUE_RING_MASK];
-                let mut ptr = slot.load(Ordering::Acquire);
-                if ptr.is_null() && mpsc_on {
-                    while ptr.is_null() {
-                        std::hint::spin_loop();
-                        ptr = slot.load(Ordering::Acquire);
-                    }
-                }
+                let ptr = slot.load(Ordering::Acquire);
                 if !ptr.is_null() {
                     // SAFETY: `h + idx >= reader_guard`, so consumer cannot reclaim until `_pin` drops.
                     inline[n] = Some(unsafe { &*ptr });
@@ -15587,13 +15445,17 @@ impl QueueFlightRing {
         let mut overflow_refs = Vec::with_capacity(count);
         for idx in 0..count {
             let slot = &self.slots[h.wrapping_add(idx) & QUEUE_RING_MASK];
-            let mut ptr = slot.load(Ordering::Acquire);
-            if ptr.is_null() && mpsc_on {
-                while ptr.is_null() {
+            #[cfg(not(test))]
+            let ptr = slot.load(Ordering::Acquire);
+            #[cfg(test)]
+            let ptr = {
+                let mut p = slot.load(Ordering::Acquire);
+                while p.is_null() {
                     std::hint::spin_loop();
-                    ptr = slot.load(Ordering::Acquire);
+                    p = slot.load(Ordering::Acquire);
                 }
-            }
+                p
+            };
             if !ptr.is_null() {
                 // SAFETY: `h + idx >= reader_guard`, pinned until `_pin` drops.
                 overflow_refs.push(unsafe { &*ptr });
@@ -18199,21 +18061,12 @@ fn relay_worker() {
     let mut fetch: Option<RelayFetch> = None;
     let mut max_landed_num: u64 = 0;
     let mut spsc_drain_buf: Vec<sendprep::SubmitEntry> = Vec::new();
-    let mut lf_drain_buf: Vec<frame_arena::SubmitBatchRecord> = Vec::new();
     let mut unfinished_writers: Vec<(usize, usize, usize, usize, u64)> = Vec::new();
     let mut reads_buf: Vec<(usize, usize, usize)> = Vec::new();
     loop {
         if sendprep::spsc_submit_enabled() {
             spsc_drain_buf.clear();
             let _ = sendprep::spsc_drain_submits(&mut spsc_drain_buf, 64);
-        }
-        if frame_arena::lockfree_queue_rings_enabled() {
-            lf_drain_buf.clear();
-            // SAFETY: `relay_worker` is the sole consumer draining `QUEUE_SUBMIT_RINGS`.
-            unsafe {
-                let _ = frame_arena::drain_submit_records(0, &mut lf_drain_buf, 64);
-                let _ = frame_arena::drain_submit_records(1, &mut lf_drain_buf, 64);
-            }
         }
         sendprep::maybe_log_spsc_stats();
         // SAFETY: plain queries.
@@ -19484,7 +19337,6 @@ impl Host {
                 has_synced_twin: std::sync::atomic::AtomicBool::new(false),
                 barrier_batches: Mutex::default(),
                 has_barriers: std::sync::atomic::AtomicBool::new(false),
-                has_unrecorded_barriers: std::sync::atomic::AtomicBool::new(false),
                 has_after_signal: std::sync::atomic::AtomicBool::new(false),
                 twins: Mutex::default(),
                 has_twins: std::sync::atomic::AtomicBool::new(false),
@@ -19784,31 +19636,6 @@ impl Host {
                         tracing::warn!(error = %e, "direct_recorder: single prelude segment failed; falling back");
                     }
                 }
-            } else if frame_compiler::enabled() {
-                // Route through `pod_replay::PhysicalBatchPool` so physical command
-                // lists are pooled and recycled strictly on `Host::bury(finished)`.
-                match pod_replay::record_coalesced_batch(
-                    &self.device,
-                    crate::allocators::DIRECT,
-                    number,
-                    |list, list7| {
-                        let cmd = SmallCmd {
-                            list: list.clone(),
-                            list7: list7.clone(),
-                            list10: list.cast::<ID3D12GraphicsCommandList10>().ok(),
-                        };
-                        Self::record_prelude(&cmd, &mut work);
-                    },
-                ) {
-                    Ok(cmd) => {
-                        lists[slot] = Some(cmd);
-                        recycle_prelude_vec(work, free_vecs);
-                        return;
-                    }
-                    Err(e) => {
-                        tracing::warn!(error = %e, "pod_replay: single prelude batch failed; falling back");
-                    }
-                }
             }
             let Some((lease, cmd)) = self.small_list() else {
                 fail(format_args!("no host list for the submission prelude"));
@@ -19825,7 +19652,7 @@ impl Host {
         }
         // Under `LARP_DIRECT_SEG_RECORDER` (default ON), record non-parallel
         // prelude slots directly onto pooled `larp_d3d12_exec::SegmentPool`
-        // segments with zero `None` holes and zero `pod_replay` fallback.
+        // segments with zero `None` holes.
         if direct_recorder::enabled() && pending.len() < PARALLEL_PRELUDE_MIN {
             let mut failed = Vec::new();
             for (slot, mut work) in pending.drain(..) {
@@ -19857,68 +19684,6 @@ impl Host {
                 return;
             }
             *pending = failed;
-        }
-        // Under `LARP_POD_FRAME_COMPILER=1` (when `LARP_DIRECT_SEG_RECORDER=0`),
-        // physically coalesce contiguous prelude slots through `pod_replay::record_coalesced_batch`.
-        if !direct_recorder::enabled() && frame_compiler::enabled() {
-            let kinds: Vec<pod_replay::SlotCoalesceKind> = (0..lists.len())
-                .map(|idx| {
-                    if pending.iter().any(|&(s, _)| s == idx) {
-                        pod_replay::SlotCoalesceKind::Prelude
-                    } else {
-                        pod_replay::SlotCoalesceKind::Hard
-                    }
-                })
-                .collect();
-            let runs = pod_replay::plan_prelude_coalesce_runs(&kinds);
-            if !runs.is_empty() {
-                for run in runs {
-                    let mut merged: Vec<PreludeWork<CardFill>> = Vec::new();
-                    let mut first_slot = run.start;
-                    let mut kept = Vec::new();
-                    let mut taken = 0usize;
-                    for (slot, mut work) in pending.drain(..) {
-                        if slot >= run.start && slot < run.end {
-                            if taken == 0 {
-                                first_slot = slot;
-                            }
-                            merged.append(&mut work);
-                            recycle_prelude_vec(work, free_vecs);
-                            taken += 1;
-                        } else {
-                            kept.push((slot, work));
-                        }
-                    }
-                    *pending = kept;
-                    if taken > 0 {
-                        match pod_replay::record_coalesced_batch(
-                            &self.device,
-                            crate::allocators::DIRECT,
-                            number,
-                            |list, list7| {
-                                let cmd = SmallCmd {
-                                    list: list.clone(),
-                                    list7: list7.clone(),
-                                    list10: list.cast::<ID3D12GraphicsCommandList10>().ok(),
-                                };
-                                Self::record_prelude(&cmd, &mut merged);
-                            },
-                        ) {
-                            Ok(cmd) => {
-                                lists[first_slot] = Some(cmd);
-                                recycle_prelude_vec(merged, free_vecs);
-                            }
-                            Err(e) => {
-                                tracing::warn!(error = %e, "pod_replay: coalesced prelude batch failed");
-                                pending.push((first_slot, merged));
-                            }
-                        }
-                    }
-                }
-                if pending.is_empty() {
-                    return;
-                }
-            }
         }
 
         struct PreludeTask {
@@ -26931,7 +26696,7 @@ impl Host {
             self.prepare_execute_flush();
         }
         let active_ends = coalesce_trailing_ends(
-            crate::encode::coalesce_lists() || frame_compiler::enabled(),
+            crate::encode::coalesce_lists(),
             lists.len(),
             ends,
             &jobs,
@@ -28096,16 +27861,6 @@ impl Host {
         release_submission_lock(submitted);
         crate::relaywatch::note_submit();
         LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
-        frame_arena::enqueue_submit_record(frame_arena::SubmitBatchRecord {
-            queue: flight_q as u8,
-            flags: 0,
-            _pad: 0,
-            list_count: lists_count as u32,
-            fence: flight_f,
-            flight_num,
-            physical_lists: lists_count as u32,
-            logical_lists: n_lists as u32,
-        });
         wake_relay_for_queue(flight_q);
         crate::submitzones::to(crate::submitzones::Place::Most);
         let cap = effective_late_most(
@@ -28397,16 +28152,6 @@ impl Host {
         drop(submitted);
         crate::relaywatch::note_submit();
         LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
-        frame_arena::enqueue_submit_record(frame_arena::SubmitBatchRecord {
-            queue: graphics as u8,
-            flags: 3,
-            _pad: 0,
-            list_count: 1,
-            fence: mark,
-            flight_num: number,
-            physical_lists: 1,
-            logical_lists: 1,
-        });
         wake_relay_for_queue(graphics);
         sendprep::spsc_enqueue_submit(sendprep::SubmitEntry {
             queue: graphics as u8,
@@ -28566,16 +28311,6 @@ impl Host {
         drop(submitted);
         crate::relaywatch::note_submit();
         LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
-        frame_arena::enqueue_submit_record(frame_arena::SubmitBatchRecord {
-            queue: flight_q as u8,
-            flags: 1,
-            _pad: 0,
-            list_count: 1,
-            fence: flight_f,
-            flight_num: number,
-            physical_lists: 1,
-            logical_lists: 1,
-        });
         wake_relay_for_queue(flight_q);
         sendprep::spsc_enqueue_submit(sendprep::SubmitEntry {
             queue: flight_q as u8,
@@ -28689,16 +28424,6 @@ impl Host {
         drop(submitted);
         crate::relaywatch::note_submit();
         LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
-        frame_arena::enqueue_submit_record(frame_arena::SubmitBatchRecord {
-            queue: crate::queues::GRAPHICS as u8,
-            flags: 2,
-            _pad: 0,
-            list_count: 1,
-            fence,
-            flight_num: this_submission,
-            physical_lists: 1,
-            logical_lists: 1,
-        });
         wake_relay_for_queue(crate::queues::GRAPHICS);
         sendprep::spsc_enqueue_submit(sendprep::SubmitEntry {
             queue: crate::queues::GRAPHICS as u8,
@@ -29290,12 +29015,8 @@ impl Host {
         let mut pending_solo: Option<(usize, &HostList)> = None;
         let mut leading_solo: Option<&HostList> = None;
         let materialize_solo = |pending_solo: &mut Option<(usize, &HostList)>,
-                                prelude: &mut Vec<PreludeWork<CardFill>>,
-                                run_to_slot: &mut [Option<usize>]| {
-            if let Some((solo_i, solo)) = pending_solo.take() {
-                if !run_to_slot.is_empty() {
-                    run_to_slot[solo_i] = Some(pod_replay::SLOT_FOLDED);
-                }
+                                prelude: &mut Vec<PreludeWork<CardFill>>| {
+            if let Some((_solo_i, solo)) = pending_solo.take() {
                 if let Some(batches) = solo.fold_barriers(true, unique) {
                     queue_barriers(prelude, batches);
                 }
@@ -29305,15 +29026,12 @@ impl Host {
         let cardzones_on = crate::cardzones::active();
         let passthrough = prelude_passthrough();
         let parallel_preludes = !cardzones_on;
-        let fc_on = frame_compiler::enabled();
         let direct_seg_on = direct_recorder::enabled();
         if direct_seg_on {
             direct_recorder::begin_submission();
         }
-        let mut run_to_slot: Vec<Option<usize>> = if fc_on { vec![None; runs.len()] } else { Vec::new() };
-        let mut run_ends_at_write: Vec<bool> = if fc_on { vec![false; runs.len()] } else { Vec::new() };
         let skip_empty_on = late && !own && crate::perf_flags::opt_skip_empty_lists() && !cardzones_on;
-        let coalesce = crate::encode::coalesce_lists() || fc_on;
+        let coalesce = crate::encode::coalesce_lists();
         let rt_buildq_on = crate::rt::buildq::mode() != crate::rt::buildq::OFF;
         let direct_trust = crate::shadow::direct_heap_trust();
         let any_waits = PLANNED.with(|p| p.borrow().values().any(|v| matches!(v, Planned::Wait(..))));
@@ -29346,7 +29064,7 @@ impl Host {
                     in_preludes = true;
                 }
                 let resolved = vb_meta[next_vb].1;
-                materialize_solo(&mut pending_solo, prelude, &mut run_to_slot);
+                materialize_solo(&mut pending_solo, prelude);
                 apply_layout_entries(&resolved.entries);
                 for shadow in &resolved.held_copies {
                     if shadow.tracks_inflight() {
@@ -29401,7 +29119,7 @@ impl Host {
                 if repeat_sync || list.has_card_fills.load(Ordering::Relaxed) {
                     let fills = list.prelude_fills(&mut noted);
                     if repeat_sync || !fills.is_empty() {
-                        materialize_solo(&mut pending_solo, prelude, &mut run_to_slot);
+                        materialize_solo(&mut pending_solo, prelude);
                     }
                     if let Some(batch) = list.take_fed_snapshots(&fills) {
                         if repeat_sync && !ends_in_full_wait(prelude) {
@@ -29416,7 +29134,7 @@ impl Host {
                 // following read-only lists into ONE coalesced prelude compute pass,
                 // eliminating mid-render-pass Graphics<->Compute switches.
                 if i >= mdei_hoisted_through && list.has_mdei_pre() {
-                    materialize_solo(&mut pending_solo, prelude, &mut run_to_slot);
+                    materialize_solo(&mut pending_solo, prelude);
                     let mdei_end = vb_meta
                         .get(next_vb)
                         .map_or(runs.len(), |&(p, _)| p.min(runs.len()));
@@ -29435,27 +29153,20 @@ impl Host {
                     Vec::new()
                 };
                 let raw_ends_at_write = list.ends_at_write();
-                let baphomet_unawaited = (fc_on || direct_seg_on)
+                let baphomet_unawaited = direct_seg_on
                     && raw_ends_at_write
-                    && frame_compiler::baphomet_enabled()
-                    && frame_compiler::is_list_baphomet_unawaited(list.id())
+                    && direct_recorder::baphomet_enabled()
+                    && direct_recorder::is_list_baphomet_unawaited(list.id())
                     && !has_job
                     && rt_boundary.is_none()
                     && list.deferred_ro().writes.len() <= 1;
-                if baphomet_unawaited && direct_seg_on {
+                if baphomet_unawaited {
                     direct_recorder::record_baphomet_suppressed();
-                }
-                if fc_on && (raw_ends_at_write || has_job || rt_boundary.is_some()) {
-                    frame_compiler::record_split_kind(
-                        baphomet_unawaited,
-                        has_job,
-                        rt_boundary.is_some(),
-                    );
                 }
                 let ends_at_write = raw_ends_at_write && !baphomet_unawaited;
                 if direct_seg_on {
-                    let baph_loose = frame_compiler::baphomet_enabled()
-                        && frame_compiler::is_list_baphomet_loose(list.id());
+                    let baph_loose = direct_recorder::baphomet_enabled()
+                        && direct_recorder::is_list_baphomet_loose(list.id());
                     let rt_flags = u16::from(list.rt_read.load(Ordering::Relaxed))
                         | (u16::from(list.rt_write.load(Ordering::Relaxed)) << 1);
                     let write_mask = u64::from(
@@ -29487,9 +29198,6 @@ impl Host {
                         sampler_heap_ptr: 0,
                     });
                 }
-                if fc_on {
-                    run_ends_at_write[i] = ends_at_write;
-                }
                 let write_mark = late && (ends_at_write || has_job);
                 #[cfg(feature = "diagnostics")]
                 let separate = !late && timing();
@@ -29517,9 +29225,6 @@ impl Host {
                             if lists.is_empty() && pre_lists.is_some() && fold_barriers && !cardzones_on {
                                 leading_solo = Some(list);
                             }
-                            if fc_on {
-                                run_to_slot[i] = Some(lists.len());
-                            }
                             lists.push(Some(list.list.clone().into()));
                             groups_of.push(ends.len());
                             ends.push(lists.len());
@@ -29529,16 +29234,13 @@ impl Host {
                         }
                         continue;
                     }
-                    materialize_solo(&mut pending_solo, prelude, &mut run_to_slot);
+                    materialize_solo(&mut pending_solo, prelude);
                     if !read_bridges.is_empty() {
                         prelude.push(PreludeWork::ReadBridges(read_bridges));
                     }
                     if let Some(batches) = list.fold_barriers(true, unique) {
                         list.layouts_submitted();
                         queue_barriers(prelude, batches);
-                    }
-                    if fc_on {
-                        run_to_slot[i] = Some(pod_replay::SLOT_FOLDED);
                     }
                     let standalone = if write_mark || separate {
                         if parallel_preludes && !prelude.is_empty() {
@@ -29563,7 +29265,7 @@ impl Host {
                     continue;
                 }
                 if !read_bridges.is_empty() {
-                    materialize_solo(&mut pending_solo, prelude, &mut run_to_slot);
+                    materialize_solo(&mut pending_solo, prelude);
                     prelude.push(PreludeWork::ReadBridges(read_bridges));
                 }
                 let skip_empty = skip_empty_on
@@ -29576,7 +29278,7 @@ impl Host {
                 let send_title_list = !released && !skip_empty;
                 let standalone = if send_title_list || write_mark || separate || rt_boundary.is_some() {
                     if prelude.is_empty()
-                        && let Some((solo_i, solo)) = pending_solo.take()
+                        && let Some((_solo_i, solo)) = pending_solo.take()
                     {
                         if lists.is_empty()
                             && pre_lists.is_some()
@@ -29585,13 +29287,10 @@ impl Host {
                         {
                             leading_solo = Some(solo);
                         }
-                        if fc_on {
-                            run_to_slot[solo_i] = Some(lists.len());
-                        }
                         lists.push(Some(solo.list.clone().into()));
                         false
                     } else {
-                        materialize_solo(&mut pending_solo, prelude, &mut run_to_slot);
+                        materialize_solo(&mut pending_solo, prelude);
                         if parallel_preludes && !prelude.is_empty() {
                             let spare = free_prelude_vecs.pop().unwrap_or_default();
                             pending_preludes.push((lists.len(), std::mem::replace(prelude, spare)));
@@ -29618,9 +29317,6 @@ impl Host {
                         crate::allocators::sent_untouched();
                     }
                     list.layouts_submitted();
-                    if fc_on && hudless == 0 {
-                        run_to_slot[i] = Some(lists.len());
-                    }
                     lists.push(Some(list.list.clone().into()));
                     if hudless != 0 {
                         crate::hudless::submitted(list.take_hudless());
@@ -29639,8 +29335,7 @@ impl Host {
                     }
                 }
             } else {
-                let slot_ref = fc_on.then(|| &mut run_to_slot[i]);
-                let cmp_ends_at_write = self.submit_compute_run(
+                let _cmp_ends_at_write = self.submit_compute_run(
                     i,
                     queue,
                     this_submission,
@@ -29657,11 +29352,7 @@ impl Host {
                     &mut groups_of,
                     ends,
                     &mut jobs,
-                    slot_ref,
                 );
-                if fc_on {
-                    run_ends_at_write[i] = cmp_ends_at_write;
-                }
             }
         }
         while next_vb < vb_meta.len() {
@@ -29670,7 +29361,7 @@ impl Host {
                 in_preludes = true;
             }
             let resolved = vb_meta[next_vb].1;
-            materialize_solo(&mut pending_solo, prelude, &mut run_to_slot);
+            materialize_solo(&mut pending_solo, prelude);
             apply_layout_entries(&resolved.entries);
             for shadow in &resolved.held_copies {
                 if shadow.tracks_inflight() {
@@ -29704,7 +29395,6 @@ impl Host {
                 &mut rt_at,
                 &mut jobs,
                 firsts_opt,
-                fc_on.then_some(run_to_slot.as_mut_slice()),
             );
             if merged > 0 {
                 COALESCE_STATS[CS_ADJACENT_PRELUDES].fetch_add(merged as u64, Ordering::Relaxed);
@@ -29720,26 +29410,20 @@ impl Host {
             self.finish_parallel_preludes(this_submission, pending_preludes, free_prelude_vecs, lists);
         }
         let mut tail = if prelude.is_empty()
-            && let Some((solo_i, solo)) = pending_solo.take()
+            && let Some((_solo_i, solo)) = pending_solo.take()
         {
             if share_trailing_prelude(true, late && fold_barriers) {
-                if fc_on {
-                    run_to_slot[solo_i] = Some(pod_replay::SLOT_FOLDED);
-                }
                 Some(SubmissionTail::SoloBarrier {
                     host: self,
                     solo,
                     unique,
                 })
             } else {
-                if fc_on {
-                    run_to_slot[solo_i] = Some(lists.len());
-                }
                 lists.push(Some(solo.list.clone().into()));
                 None
             }
         } else {
-            materialize_solo(&mut pending_solo, prelude, &mut run_to_slot);
+            materialize_solo(&mut pending_solo, prelude);
             if share_trailing_prelude(!prelude.is_empty(), late && fold_barriers) {
                 Some(self.open_prelude(prelude))
             } else {
@@ -30095,13 +29779,6 @@ impl Host {
                 for (pos, _) in &mut rt_at {
                     *pos += pre_count;
                 }
-                if fc_on {
-                    for slot in run_to_slot.iter_mut().flatten() {
-                        if *slot != pod_replay::SLOT_FOLDED {
-                            *slot += pre_count;
-                        }
-                    }
-                }
                 if pre_count == 1 {
                     lists.insert(0, pre_vec.pop().unwrap());
                 } else {
@@ -30248,54 +29925,12 @@ impl Host {
             };
             crate::submitzones::to(crate::submitzones::Place::Execute);
             crate::watchdog::mark(crate::watchdog::SUBMIT, crate::watchdog::SUBMIT_EXEC);
-            let job_positions: Vec<usize> = if fc_on && !jobs.is_empty() {
-                jobs.iter().map(|&(p, _)| p).collect()
-            } else {
-                Vec::new()
-            };
-            let (mut pod_coalesced, mut pod_physical) = (0usize, 0usize);
             let signalled = crate::submitzones::host(|| {
-                // V7-E1: pre-`send_groups` POD replay & physical command-list
-                // substitution using exact `run_to_slot` mapping so folded,
-                // dropped, or interleaved prelude lists never block or misalign
-                // substitution.
-                let mut async_split = None;
-                if fc_on && late && !direct_seg_on {
-                    let alloc_kind = if queue == crate::queues::COMPUTE {
-                        crate::allocators::COMPUTE
-                    } else {
-                        crate::allocators::DIRECT
-                    };
-                    let allow_async_split = queue == crate::queues::GRAPHICS
-                        && !own
-                        && !has_rt_work
-                        && crate::queues::compute_queue()
-                        && crate::barriers::graph::rg_async_overlap_on();
-                    (pod_coalesced, pod_physical, async_split) =
-                        pod_replay::substitute_eligible_pod_runs_mapped(
-                            &self.device,
-                            alloc_kind,
-                            runs,
-                            &run_to_slot,
-                            lists,
-                            ends,
-                            &mut rt_at,
-                            &mut jobs,
-                            this_submission,
-                            allow_async_split,
-                        );
-                } else if fc_on && late && direct_seg_on {
-                    // `DirectSegmentedRecorder` supersedes the submit-thread POD triple-walk.
-                    direct_recorder::record_pod_replay_skipped();
-                }
                 // The compute queue's lists and the relay's fetch go to the
-                // queues one at a time ([`Host::behind_fetch`]); serialize
-                // POD-extracted async-compute fork/join submissions identically.
-                let _order = (queue == crate::queues::COMPUTE || async_split.is_some()).then(|| {
+                // queues one at a time ([`Host::behind_fetch`]).
+                let _order = (queue == crate::queues::COMPUTE).then(|| {
                     let order = QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner());
-                    if queue == crate::queues::COMPUTE {
-                        self.behind_fetch();
-                    }
+                    self.behind_fetch();
                     order
                 });
                 // A group that would end with the submission's last list
@@ -30343,46 +29978,7 @@ impl Host {
                 {
                     host_publish = Some(HostPublishGuard::enter());
                 }
-                let res = if let Some(split) = async_split {
-                    let split_at = split.split_slot.min(lists.len());
-                    let pre_ends: Vec<usize> =
-                        ends.iter().copied().filter(|&e| e <= split_at).collect();
-                    let post_ends: Vec<usize> = ends
-                        .iter()
-                        .copied()
-                        .filter(|&e| e > split_at)
-                        .map(|e| e - split_at)
-                        .collect();
-                    let (mut pre_marks, fork_fence) = if split_at > 0 {
-                        self.send_groups_with(
-                            &mut submitted,
-                            queue,
-                            &lists[..split_at],
-                            &pre_ends,
-                            Vec::new(),
-                            true,
-                        )?
-                    } else {
-                        (Vec::new(), self.signal_with(&mut submitted, queue, true)?)
-                    };
-                    let _ = self.order(crate::queues::COMPUTE, fork_fence, crate::queues::WHY_SHARED);
-                    let cmp_len = split.async_compute_lists.len() as u64;
-                    let cmp_opts: Vec<Option<ID3D12CommandList>> =
-                        split.async_compute_lists.into_iter().map(Some).collect();
-                    self.execute_split(&mut submitted, crate::queues::COMPUTE, &cmp_opts)?;
-                    crate::barriers::graph::record_async_routed(cmp_len);
-                    let join_fence = self.signal_with(&mut submitted, crate::queues::COMPUTE, true)?;
-                    let _ = self.order(queue, join_fence, crate::queues::WHY_SHARED);
-                    let (post_marks, fence) = self.send_groups(
-                        &mut submitted,
-                        queue,
-                        &lists[split_at..],
-                        &post_ends,
-                        Vec::new(),
-                    )?;
-                    pre_marks.extend(post_marks);
-                    Ok((pre_marks, fence))
-                } else if rt_at.is_empty() {
+                let res = if rt_at.is_empty() {
                     self.send_groups(&mut submitted, queue, &lists, &ends, jobs)
                 } else {
                     self.send_groups_rt(
@@ -30417,62 +30013,6 @@ impl Host {
             if direct_seg_on {
                 let _ = direct_recorder::finish_submission();
                 direct_recorder::maybe_log_stats();
-            }
-            if fc_on {
-                // V7-E1 compilation telemetry: pre-submit POD substitution already
-                // replaced eligible contiguous runs inside `lists` before `send_groups`.
-                let metas: Vec<frame_compiler::LogicalListMeta> = runs
-                    .iter()
-                    .enumerate()
-                    .map(|(ri, run)| frame_compiler::LogicalListMeta {
-                        queue_id: queue as u32,
-                        is_barrier_only: run.is_barrier_only(),
-                        has_rt_boundary: run.has_rt_boundary.load(Ordering::Relaxed),
-                        has_queue_job: run.has_queue_job.load(Ordering::Relaxed),
-                        ends_at_write: run_ends_at_write[ri],
-                    })
-                    .collect();
-                let submit_plan = frame_compiler::plan_submit_groups(&metas);
-                let mut pod_stream = frame_arena::checkout_worker_stream(0, queue as u32, this_submission);
-                {
-                    let mut w = frame_arena::PodStreamWriter::new(&mut pod_stream);
-                    for (ri, run) in runs.iter().enumerate() {
-                        run.record_submission_pod_ops(queue as u32, &mut w);
-                        let is_hard_split = ends.contains(&(ri + 1 + pre_count))
-                            || rt_at.iter().any(|&(p, _)| p == ri + 1 + pre_count)
-                            || job_positions.contains(&(ri + 1 + pre_count));
-                        if is_hard_split {
-                            w.write_sync_boundary(frame_arena::SyncBoundaryOp {
-                                fence_value: fence,
-                                queue_id: queue as u32,
-                                kind: frame_arena::SYNC_EXEC_SPLIT,
-                                flags: 0,
-                                _pad: 0,
-                            });
-                        }
-                    }
-                }
-                let logical_lists = (runs.len() + vb_meta.len() + usize::from(pre_count > 0)) as u64;
-                let physical_lists = lists.len() as u64;
-                let coalesced_lists = logical_lists
-                    .saturating_sub(physical_lists)
-                    .max(submit_plan.coalesced_barriers as u64)
-                    .max(pod_coalesced as u64);
-                let exec_calls = (ends.len() + usize::from(lists.len() > ends.last().copied().unwrap_or(0))) as u64;
-                let sync_splits = (rt_at.len() + job_positions.len() + submit_plan.sync_exec_splits) as u64;
-                // `pod_physical` batches remain pinned in `pod_replay::PHYSICAL_POOL`
-                // until `Host::bury(finished)` passes `this_submission`.
-                let _ = pod_physical;
-                frame_compiler::compile_submission_pod_stream(
-                    &pod_stream,
-                    logical_lists,
-                    physical_lists,
-                    coalesced_lists,
-                    exec_calls,
-                    sync_splits,
-                );
-                let _ = frame_compiler::seal_worker_stream_for_fence(pod_stream, this_submission);
-                frame_compiler::maybe_log_stats();
             }
             if has_rt_write {
                 self.last_rt_write_fence[queue].fetch_max(fence, Ordering::Release);
@@ -31608,19 +31148,6 @@ impl HostList {
         }
         crate::query::close(self);
         if self.has_budget.load(Ordering::Relaxed) {
-            if frame_compiler::enabled()
-                && !frame_compiler::is_list_fallback_fast(self.id())
-                && self.has_unrecorded_barriers()
-            {
-                if cmd_sink::pod_only_active(self.id()) {
-                    self.materialize_pod_prefix(frame_compiler::PodFallbackReason::TexBarrier);
-                } else {
-                    frame_compiler::mark_pod_fallback_reason(
-                        self.id(),
-                        frame_compiler::PodFallbackReason::TexBarrier,
-                    );
-                }
-            }
             self.card_budget_out();
         }
         // The fills held for the close (`crate::fillclose`), on the thread
@@ -31685,7 +31212,7 @@ impl HostList {
         }
         self.closed_side(LEASE_LIST);
         self.finish_record_cache();
-        frame_compiler::seal_list_stream(self.id());
+        direct_recorder::seal_baphomet_flags(self.id());
     }
 
     /// Flushes recorded pipeline name IDs into `Deferred::pipe_ids` (preserving
@@ -31698,16 +31225,16 @@ impl HostList {
             return;
         };
         let pipe_count = (*cache.pipe_count.get_mut() as usize).min(PIPE_RING);
-        // Always retain recorded pipeline IDs on close (copied into the bump `pod_arena`
-        // and cleared in O(1)) so Release `DEVICE_HUNG` / `DEVICE_REMOVED` reports name
-        // the exact pipelines in flight instead of logging `pipelines {}` (GH #40).
+        // Always retain recorded pipeline IDs on close (cleared in O(1) on reuse)
+        // so Release `DEVICE_HUNG` / `DEVICE_REMOVED` reports name the exact
+        // pipelines in flight instead of logging `pipelines {}` (GH #40).
         if pipe_count > 0 {
             let mut deferred = self.deferred();
-            let Deferred { pod_arena, pipe_ids, .. } = &mut *deferred;
-            pipe_ids.clear_keep_cap();
-            pipe_ids.reserve(pod_arena, pipe_count);
+            let Deferred { pipe_ids, .. } = &mut *deferred;
+            pipe_ids.clear();
+            pipe_ids.reserve(pipe_count);
             for a in &mut cache.pipe_ids[..pipe_count] {
-                pipe_ids.push(pod_arena, *a.get_mut());
+                pipe_ids.push(*a.get_mut());
             }
             drop(deferred);
             self.has_deferred_any.store(true, Ordering::Release);
@@ -31716,164 +31243,6 @@ impl HostList {
             self.has_prior_indirect_hazard.store(true, Ordering::Relaxed);
         }
         return_record_cache(cache);
-    }
-
-    /// Minimal cohesive `V6-E1` POD-opcode encoder for `LARP_FRAME_COMPILER=1`:
-    /// captures submission-level `HostList` metadata (`copies`, `barriers`,
-    /// `rt_boundary`, `mdei_raw_jobs`, `writes`, `queue_job`, `repeat.syncs`)
-    /// into a `FrameEpochArena`-backed [`frame_arena::PodStream`].
-    /// Per-draw/dispatch opcode capture requires follow-up wiring inside
-    /// `draw.rs` (`dispatch:14345`, `draw:21047`, `DrawInstanced:21616`,
-    /// `DrawIndexedInstanced:21624`, Direct MDEI `:23773-23892`).
-    /// Clean `pub(crate)` zero-mutex POD recorder handle for `draw.rs` follow-up
-    /// wiring (`LARP_POD_FRAME_COMPILER=1`). Returns `None` with one relaxed load
-    /// when disabled and adds zero bytes to `HostList`.
-    #[allow(dead_code)]
-    #[inline(always)]
-    pub(crate) fn pod_recorder(&self, queue_id: u32) -> Option<frame_compiler::PodCommandListRecorder> {
-        if !frame_compiler::enabled() {
-            return None;
-        }
-        Some(frame_compiler::PodCommandListRecorder::begin(
-            0,
-            queue_id,
-            self.id.load(Ordering::Relaxed),
-        ))
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn record_submission_pod_ops(&self, queue_id: u32, writer: &mut frame_arena::PodStreamWriter<'_>) {
-        if !frame_arena::frame_compiler_enabled() && !frame_compiler::enabled() {
-            return;
-        }
-        if self.repeat().syncs || self.has_rt_wait.load(Ordering::Relaxed) {
-            writer.write_sync_boundary(frame_arena::SyncBoundaryOp {
-                fence_value: 0,
-                queue_id,
-                kind: frame_arena::SYNC_FENCE_WAIT,
-                flags: 0,
-                _pad: 0,
-            });
-        }
-        if self.has_rt_boundary.load(Ordering::Relaxed) {
-            writer.write_rt_build(
-                frame_arena::RtBuildOp {
-                    dest_gpu_va: 0,
-                    scratch_gpu_va: 0,
-                    input_gpu_va: 0,
-                    prim_or_inst_count: 1,
-                    build_kind: 0,
-                },
-                0,
-                &[],
-            );
-        }
-        if self.has_barriers.load(Ordering::Relaxed) {
-            writer.write_barrier_pod::<u32>(0, 0, 0, &[]);
-        }
-        let has_copies = self.has_copies.load(Ordering::Relaxed);
-        let has_writes = self.has_writes.load(Ordering::Relaxed);
-        let has_mdei = (self.cold_dirty.load(Ordering::Relaxed) & COLD_MDEI_RAW) != 0;
-        let mut emitted_draw = false;
-        if has_copies || has_writes || has_mdei {
-            let d = self.deferred_ro();
-            if has_copies {
-                for step in &d.copies {
-                    match step {
-                        &Step::Copy(dst, src, len, _) => writer.write_copy(
-                            frame_arena::CopyOp { src_addr: src as u64, dst_addr: dst as u64, len_bytes: len as u64, kind: 0, flags: 0 },
-                            0,
-                            &[],
-                        ),
-                        &Step::Fill(dst, src, len, _) => writer.write_copy(
-                            frame_arena::CopyOp { src_addr: src as u64, dst_addr: dst as u64, len_bytes: len as u64, kind: 1, flags: 0 },
-                            0,
-                            &[],
-                        ),
-                        &Step::HostRead(src, len, _) => writer.write_copy(
-                            frame_arena::CopyOp { src_addr: src as u64, dst_addr: 0, len_bytes: len as u64, kind: 2, flags: 0 },
-                            0,
-                            &[],
-                        ),
-                        Step::Refresh(_, addr, len, _) => writer.write_copy(
-                            frame_arena::CopyOp { src_addr: *addr as u64, dst_addr: *addr as u64, len_bytes: *len as u64, kind: 3, flags: 0 },
-                            0,
-                            &[],
-                        ),
-                        Step::Exact(_, addr, len, _) => writer.write_copy(
-                            frame_arena::CopyOp { src_addr: *addr as u64, dst_addr: *addr as u64, len_bytes: *len as u64, kind: 4, flags: 0 },
-                            0,
-                            &[],
-                        ),
-                        Step::GpuWrite(_, addr, len) => writer.write_copy(
-                            frame_arena::CopyOp { src_addr: 0, dst_addr: *addr as u64, len_bytes: *len as u64, kind: 5, flags: 0 },
-                            0,
-                            &[],
-                        ),
-                        Step::Run(_) | Step::Host(_) => writer.write_sync_boundary(
-                            frame_arena::SyncBoundaryOp {
-                                fence_value: 0,
-                                queue_id,
-                                kind: frame_arena::SYNC_UAV_FLUSH,
-                                flags: 0,
-                                _pad: 0,
-                            },
-                        ),
-                    }
-                }
-            }
-            if has_mdei && !d.mdei_raw_jobs.is_empty() {
-                writer.write_draw(
-                    frame_arena::DrawOp {
-                        pso_id: self.last_pipe.load(Ordering::Relaxed),
-                        vertex_or_index_count: d.mdei_raw_jobs.len() as u32,
-                        instance_count: 1,
-                        first_vertex_or_index: 0,
-                        base_vertex: 0,
-                        first_instance: 0,
-                        pass_id: 0,
-                        flags: 0,
-                    },
-                    frame_arena::OPCODE_FLAG_INDIRECT,
-                    &[],
-                );
-                emitted_draw = true;
-            }
-            if has_writes {
-                writer.write_sync_boundary(frame_arena::SyncBoundaryOp {
-                    fence_value: 0,
-                    queue_id,
-                    kind: frame_arena::SYNC_UAV_FLUSH,
-                    flags: 0,
-                    _pad: 0,
-                });
-            }
-        }
-        if !emitted_draw && self.has_gpu_work() {
-            writer.write_draw(
-                frame_arena::DrawOp {
-                    pso_id: self.last_pipe.load(Ordering::Relaxed),
-                    vertex_or_index_count: 0,
-                    instance_count: 1,
-                    first_vertex_or_index: 0,
-                    base_vertex: 0,
-                    first_instance: 0,
-                    pass_id: 0,
-                    flags: 0,
-                },
-                0,
-                &[],
-            );
-        }
-        if self.has_queue_job.load(Ordering::Relaxed) {
-            writer.write_sync_boundary(frame_arena::SyncBoundaryOp {
-                fence_value: 0,
-                queue_id,
-                kind: frame_arena::SYNC_FENCE_SIGNAL,
-                flags: 0,
-                _pad: 0,
-            });
-        }
     }
 
     /// Opens the list for recording on one of this thread's allocators,
@@ -32137,7 +31506,6 @@ impl HostList {
             if (cold_bits & COLD_BARRIERS) != 0 && std::mem::replace(self.has_barriers.get_mut(), false) {
                 self.barrier_batches.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
             }
-            *self.has_unrecorded_barriers.get_mut() = false;
             *self.has_after_signal.get_mut() = false;
             if (cold_bits & COLD_TWINS) != 0 && std::mem::replace(self.has_twins.get_mut(), false) {
                 self.twins.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
@@ -32554,7 +31922,6 @@ impl HostList {
                 self.has_barriers.store(false, Ordering::Relaxed);
                 self.barrier_batches.lock().unwrap_or_else(|e| e.into_inner()).clear();
             }
-            self.has_unrecorded_barriers.store(false, Ordering::Relaxed);
             self.has_after_signal.store(false, Ordering::Relaxed);
             if (cold & COLD_TWINS) != 0 && self.has_twins.load(Ordering::Relaxed) {
                 self.has_twins.store(false, Ordering::Relaxed);
@@ -32620,7 +31987,6 @@ impl HostList {
     /// Notes that this list recorded a ray-tracing structure/positions write so
     /// cross-queue submissions carrying RT reads or writes are ordered against it.
     pub(crate) fn note_rt_write(&self) {
-        self.materialize_pod_prefix(frame_compiler::PodFallbackReason::Other);
         self.taint_non_rt_pending_discards_if_active();
         self.rt_write.store(true, Ordering::Relaxed);
         self.dirty.store(true, Ordering::Relaxed);
@@ -33399,32 +32765,9 @@ impl HostList {
         }
         let from_s = D3D12_RESOURCE_STATES(from as i32);
         let to_s = D3D12_RESOURCE_STATES(to as i32);
-        let pod_only = cmd_sink::pod_only_active(self.id());
-        let pod_ok = if frame_compiler::enabled()
-            && !self.has_unrecorded_barriers()
-            && !frame_compiler::is_list_fallback_fast(self.id())
-        {
-            // SAFETY: valid open command list.
-            let list_type = unsafe { self.list7.GetType() };
-            let tex = crate::barriers::state_transition_texture(&copy.texture, from_s, to_s, list_type);
-            frame_compiler::pod_record_host_barriers(
-                self.id(),
-                self.pod_queue_id(),
-                &[],
-                &[],
-                std::slice::from_ref(&tex),
-            )
-        } else {
-            false
-        };
-        if pod_only && !pod_ok {
-            self.materialize_pod_prefix(frame_compiler::PodFallbackReason::TexBarrier);
-        }
         self.mark_gpu_barrier_work();
-        if !(pod_only && pod_ok) {
-            let tr = [(&copy.texture, from_s, to_s)];
-            crate::barriers::record_state_transitions7(&self.list7, &tr);
-        }
+        let tr = [(&copy.texture, from_s, to_s)];
+        crate::barriers::record_state_transitions7(&self.list7, &tr);
     }
 
     /// Before the close: every texture of the layer's own the list has out
@@ -33454,36 +32797,8 @@ impl HostList {
             })
             .collect();
         if !transitions.is_empty() {
-            let pod_only = cmd_sink::pod_only_active(self.id());
-            let pod_ok = if frame_compiler::enabled()
-                && !self.has_unrecorded_barriers()
-                && !frame_compiler::is_list_fallback_fast(self.id())
-            {
-                // SAFETY: valid open command list.
-                let list_type = unsafe { self.list7.GetType() };
-                let pod_texs: Vec<crate::barriers::Texture> = transitions
-                    .iter()
-                    .map(|&(res, from, to)| {
-                        crate::barriers::state_transition_texture(res, from, to, list_type)
-                    })
-                    .collect();
-                frame_compiler::pod_record_host_barriers(
-                    self.id(),
-                    self.pod_queue_id(),
-                    &[],
-                    &[],
-                    &pod_texs,
-                )
-            } else {
-                false
-            };
-            if pod_only && !pod_ok {
-                self.materialize_pod_prefix(frame_compiler::PodFallbackReason::TexBarrier);
-            }
             self.mark_gpu_barrier_work();
-            if !(pod_only && pod_ok) {
-                crate::barriers::record_state_transitions7(&self.list7, &transitions);
-            }
+            crate::barriers::record_state_transitions7(&self.list7, &transitions);
         }
     }
 
@@ -33583,76 +32898,39 @@ impl HostList {
             list_type,
         );
         let sync_after = D3D12_BARRIER_SYNC(sync_after_u32 as i32);
-        let pod_on = frame_compiler::enabled()
-            && !self.has_unrecorded_barriers()
-            && !frame_compiler::is_list_fallback_fast(self.id());
-        let pod_only = pod_on && cmd_sink::pod_only_active(self.id());
-        let mut pod_texs = if pod_on { Vec::with_capacity(twins.len()) } else { Vec::new() };
         for twin in twins {
             self.holds_twin(twin);
-            if pod_on {
-                pod_texs.push(crate::barriers::graph::make_tex_barrier(
-                    [D3D12_BARRIER_SYNC_ALL.0 as u32, sync_after_u32],
-                    [
-                        D3D12_BARRIER_ACCESS_NO_ACCESS.0 as u32,
-                        D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 as u32,
-                    ],
-                    [
-                        D3D12_BARRIER_LAYOUT_UNDEFINED.0 as u32,
-                        D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS.0 as u32,
-                    ],
-                    twin.colour.texture.as_raw(),
-                    crate::barriers::WHOLE,
-                    0,
-                ));
-            }
-        }
-        let pod_ok = if pod_on {
-            frame_compiler::pod_record_host_barriers(
-                self.id(),
-                self.pod_queue_id(),
-                &[],
-                &[],
-                &pod_texs,
-            )
-        } else {
-            false
-        };
-        if pod_only && !pod_ok {
-            self.materialize_pod_prefix(frame_compiler::PodFallbackReason::TexBarrier);
         }
         self.mark_gpu_barrier_work();
-        if !(pod_only && pod_ok) {
-            let mut barriers = Vec::with_capacity(twins.len());
-            for twin in twins {
-                barriers.push(D3D12_TEXTURE_BARRIER {
-                    SyncBefore: D3D12_BARRIER_SYNC_ALL,
-                    SyncAfter: sync_after,
-                    AccessBefore: D3D12_BARRIER_ACCESS_NO_ACCESS,
-                    AccessAfter: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
-                    LayoutBefore: D3D12_BARRIER_LAYOUT_UNDEFINED,
-                    LayoutAfter: D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
-                    // SAFETY: borrowed pointer; `self.holds_twin` keeps it live until list reset.
-                    pResource: unsafe { std::mem::transmute_copy(&twin.colour.texture) },
-                    Subresources: D3D12_BARRIER_SUBRESOURCE_RANGE {
-                        IndexOrFirstMipLevel: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                        NumMipLevels: 0,
-                        FirstArraySlice: 0,
-                        NumArraySlices: 0,
-                        FirstPlane: 0,
-                        NumPlanes: 0,
-                    },
-                    Flags: D3D12_TEXTURE_BARRIER_FLAG_NONE,
-                });
-            }
-            let group = D3D12_BARRIER_GROUP {
-                Type: D3D12_BARRIER_TYPE_TEXTURE,
-                NumBarriers: barriers.len() as u32,
-                Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: barriers.as_ptr() },
-            };
-            // SAFETY: open command list and live placed resources held by `self.twins`.
-            unsafe { self.list7.Barrier(&[group]) };
+        let mut barriers = Vec::with_capacity(twins.len());
+        for twin in twins {
+            barriers.push(D3D12_TEXTURE_BARRIER {
+                SyncBefore: D3D12_BARRIER_SYNC_ALL,
+                SyncAfter: sync_after,
+                AccessBefore: D3D12_BARRIER_ACCESS_NO_ACCESS,
+                AccessAfter: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                LayoutBefore: D3D12_BARRIER_LAYOUT_UNDEFINED,
+                LayoutAfter: D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
+                // SAFETY: borrowed pointer; `self.holds_twin` keeps it live until list reset.
+                pResource: unsafe { std::mem::transmute_copy(&twin.colour.texture) },
+                Subresources: D3D12_BARRIER_SUBRESOURCE_RANGE {
+                    IndexOrFirstMipLevel: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    NumMipLevels: 0,
+                    FirstArraySlice: 0,
+                    NumArraySlices: 0,
+                    FirstPlane: 0,
+                    NumPlanes: 0,
+                },
+                Flags: D3D12_TEXTURE_BARRIER_FLAG_NONE,
+            });
         }
+        let group = D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_TEXTURE,
+            NumBarriers: barriers.len() as u32,
+            Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: barriers.as_ptr() },
+        };
+        // SAFETY: open command list and live placed resources held by `self.twins`.
+        unsafe { self.list7.Barrier(&[group]) };
     }
 
     /// V2 Loop 2A (`LARP_SCOPED_TWIN_BARRIER`): emits resource-scoped Enhanced
@@ -33670,52 +32948,11 @@ impl HostList {
             list_type,
         );
         let sync = D3D12_BARRIER_SYNC(sync_u32 as i32);
-        let pod_on = frame_compiler::enabled()
-            && !self.has_unrecorded_barriers()
-            && !frame_compiler::is_list_fallback_fast(self.id());
-        let pod_only = pod_on && cmd_sink::pod_only_active(self.id());
-        let mut pod_texs = if pod_on { Vec::with_capacity(twins.len() * 2) } else { Vec::new() };
-        let push_pod = |out: &mut Vec<crate::barriers::Texture>, res: &ID3D12Resource| {
-            out.push(crate::barriers::graph::make_tex_barrier(
-                [sync_u32, sync_u32],
-                [
-                    D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 as u32,
-                    D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 as u32,
-                ],
-                [
-                    D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS.0 as u32,
-                    D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS.0 as u32,
-                ],
-                res.as_raw(),
-                crate::barriers::WHOLE,
-                0,
-            ));
-        };
         for twin in twins {
             self.holds_twin(twin);
-            if pod_on {
-                push_pod(&mut pod_texs, &twin.colour.texture);
-                if let Some(plane) = twin.plane() {
-                    push_pod(&mut pod_texs, &plane.texture);
-                }
-            }
-        }
-        let pod_ok = if pod_on {
-            frame_compiler::pod_record_host_barriers(
-                self.id(),
-                self.pod_queue_id(),
-                &[],
-                &[],
-                &pod_texs,
-            )
-        } else {
-            false
-        };
-        if pod_only && !pod_ok {
-            self.materialize_pod_prefix(frame_compiler::PodFallbackReason::TexBarrier);
         }
         self.mark_gpu_barrier_work();
-        if !(pod_only && pod_ok) {
+        {
             let mut barriers = Vec::with_capacity(twins.len() * 2);
             let push_tex = |out: &mut Vec<D3D12_TEXTURE_BARRIER>, res: &ID3D12Resource| {
                 out.push(D3D12_TEXTURE_BARRIER {
@@ -33921,19 +33158,6 @@ impl HostList {
         let prepared = prepare_plane_pass(self, &depth.texture, &plane.texture, sub);
         if prepared.is_none() {
             return false;
-        }
-        // `record_plane_pass` mutates descriptor heaps/SRV/DSV slots directly via
-        // native COM calls; materialize any prior `PodOnly` prefix ONCE first, or
-        // mark fallback in dual-COM mode so replay never drops the plane pass.
-        if frame_compiler::enabled() && !frame_compiler::is_list_fallback_fast(self.id()) {
-            if cmd_sink::pod_only_active(self.id()) {
-                self.materialize_pod_prefix(frame_compiler::PodFallbackReason::TexBarrier);
-            } else {
-                frame_compiler::mark_pod_fallback_reason(
-                    self.id(),
-                    frame_compiler::PodFallbackReason::TexBarrier,
-                );
-            }
         }
         let mut recorded_pass: Option<bool> = None;
         let mut skipped_exit = false;
@@ -34667,56 +33891,18 @@ impl HostList {
     /// null resource or invalid texture barrier.
     pub(crate) fn record_pod_emitted_barriers(
         &self,
-        globals: &[crate::barriers::Global],
-        buffers: &[crate::barriers::Buffer],
-        textures: &[crate::barriers::Texture],
-    ) {
-        if !frame_compiler::enabled()
-            || (globals.is_empty() && buffers.is_empty() && textures.is_empty())
-            || self.has_unrecorded_barriers.load(Ordering::Relaxed)
-            || frame_compiler::is_list_fallback_fast(self.id())
-        {
-            return;
-        }
-        let q = if self.alloc_kind() == crate::allocators::COMPUTE {
-            crate::queues::COMPUTE as u32
-        } else {
-            crate::queues::GRAPHICS as u32
-        };
-        if !frame_compiler::pod_record_host_barriers(self.id(), q, globals, buffers, textures) {
-            self.has_unrecorded_barriers.store(true, Ordering::Relaxed);
-            self.materialize_pod_prefix(frame_compiler::PodFallbackReason::TexBarrier);
-        }
-    }
+        _globals: &[crate::barriers::Global],
+        _buffers: &[crate::barriers::Buffer],
+        _textures: &[crate::barriers::Texture],
+    ) {}
 
+    // Temporary no-op stub solely for sibling-owned `shadow.rs:4164`; deleted in coordinator stitch.
     #[inline(always)]
-    pub(crate) fn has_unrecorded_barriers(&self) -> bool {
-        self.has_unrecorded_barriers.load(Ordering::Relaxed)
-    }
-
-    /// Transitions a `PodOnly` list into fallback mode and replays its recorded
-    /// POD prefix onto `self.list7` ONCE before executing an unsupported native
-    /// COM op (`cmd_sink::materialize_prefix_for_fallback`).
-    #[inline(always)]
-    fn pod_queue_id(&self) -> u32 {
-        if self.alloc_kind() == crate::allocators::COMPUTE {
-            crate::queues::COMPUTE as u32
-        } else {
-            crate::queues::GRAPHICS as u32
-        }
-    }
-
-    #[track_caller]
     pub(crate) fn materialize_pod_prefix(
         &self,
-        reason: frame_compiler::PodFallbackReason,
+        _reason: frame_compiler::PodFallbackReason,
     ) -> bool {
-        if !frame_compiler::enabled() {
-            return false;
-        }
-        let loc = std::panic::Location::caller();
-        let _caller_guard = frame_compiler::PendingFbCallerGuard::enter(loc.file(), loc.line());
-        cmd_sink::materialize_prefix_for_fallback(self.id(), self.pod_queue_id(), &self.list7, reason)
+        false
     }
 
     /// Bumps the list's indirect-argument invalidation epoch when a GPU
@@ -34908,29 +34094,26 @@ impl HostList {
                 v.push(mapped);
             }
         }
-        let Deferred { pod_arena, mdei_words, mdei_raw_jobs, .. } = &mut *d;
+        let Deferred { mdei_words, mdei_raw_jobs, .. } = &mut *d;
         let base_prefix_dw = mdei_words.len() as u32;
-        mdei_words.extend_from_slice(pod_arena, prefixes);
+        mdei_words.extend_from_slice(prefixes);
         let base_dst_dw = (dst_off_bytes / 4) as u32;
-        mdei_raw_jobs.reserve(pod_arena, count);
+        mdei_raw_jobs.reserve(count);
         for (idx, &(local_src_idx, src_at)) in entries.iter().enumerate() {
             let src_idx = if let Some(v) = src_map_vec.as_ref() {
                 v[usize::from(local_src_idx)]
             } else {
                 src_map[usize::from(local_src_idx)]
             };
-            mdei_raw_jobs.push(
-                pod_arena,
-                crate::indirect::MdeiRawJob {
-                    src_buf_idx: src_idx,
-                    dst_buf_idx: dst_idx,
-                    dst_dw: base_dst_dw + (idx as u32) * stride_dw,
-                    src_dw: (src_at / 4) as u32,
-                    prefix_dw: base_prefix_dw + (idx as u32) * prefix_dw,
-                    prefix_len: prefix_dw,
-                    args_len: args_dw,
-                },
-            );
+            mdei_raw_jobs.push(crate::indirect::MdeiRawJob {
+                src_buf_idx: src_idx,
+                dst_buf_idx: dst_idx,
+                dst_dw: base_dst_dw + (idx as u32) * stride_dw,
+                src_dw: (src_at / 4) as u32,
+                prefix_dw: base_prefix_dw + (idx as u32) * prefix_dw,
+                prefix_len: prefix_dw,
+                args_len: args_dw,
+            });
         }
         true
     }
@@ -34942,7 +34125,13 @@ impl HostList {
         if (self.cold_dirty.load(Ordering::Relaxed) & COLD_MDEI_RAW) == 0 {
             return;
         }
-        frame_arena::with_worker_scratch::<u32, ()>(|words| {
+        thread_local! {
+            static MDEI_WORDS_SCRATCH: std::cell::RefCell<Vec<u32>> =
+                const { std::cell::RefCell::new(Vec::new()) };
+        }
+        MDEI_WORDS_SCRATCH.with(|cell| {
+            let mut words = cell.borrow_mut();
+            words.clear();
             let ranges = {
                 let mut d = self.deferred_ro();
                 if d.mdei_raw_jobs.is_empty() {
@@ -34969,8 +34158,8 @@ impl HostList {
                     }
                     ranges.push((key.0, key.1, group_off_dw, n));
                 }
-                d.mdei_raw_jobs.clear_keep_cap();
-                d.mdei_words.clear_keep_cap();
+                d.mdei_raw_jobs.clear();
+                d.mdei_words.clear();
                 ranges
             };
             match crate::indirect::mdei_alloc_upload_or_fallback(words.as_slice()) {
@@ -35078,9 +34267,9 @@ impl HostList {
             cache.pipe_ids[idx & (PIPE_RING - 1)].store(name_id, Ordering::Relaxed);
         } else {
             let mut deferred = self.deferred();
-            let Deferred { pod_arena, pipe_ids, .. } = &mut *deferred;
+            let Deferred { pipe_ids, .. } = &mut *deferred;
             if pipe_ids.len() < PIPE_RING {
-                pipe_ids.push(pod_arena, name_id);
+                pipe_ids.push(name_id);
             }
             drop(deferred);
             self.has_deferred_any.store(true, Ordering::Release);
@@ -35260,46 +34449,20 @@ impl HostList {
         // SAFETY: an open list; source, destination, and zero buffers are live and bounds-checked.
         unsafe {
             crate::barriers::card_copy_before(self, Some(&shadow.buffer), &buffer, was_readable);
-            let skip_com = cmd_sink::pod_only_active(self.id());
-            frame_compiler::pod_record_copy_buffer_region(
-                self.id(),
-                self.pod_queue_id(),
-                &buffer,
-                at,
-                &shadow.buffer,
-                offset,
-                len,
-            );
-            if !skip_com {
-                self.list.CopyBufferRegion(&buffer, at, &shadow.buffer, offset, len);
-            }
+            self.list.CopyBufferRegion(&buffer, at, &shadow.buffer, offset, len);
             if let Some(ref zb) = zero_buffer {
-                frame_compiler::pod_record_copy_buffer_region(
-                    self.id(),
-                    self.pod_queue_id(),
-                    &buffer,
-                    at + len,
-                    zb,
-                    0,
-                    zeros,
-                );
-                if !skip_com {
-                    self.list.CopyBufferRegion(&buffer, at + len, zb, 0, zeros);
-                }
+                self.list.CopyBufferRegion(&buffer, at + len, zb, 0, zeros);
             }
             crate::barriers::card_copy_after(self, Some(&shadow.buffer), &buffer);
             self.has_card_constants.store(true, Ordering::Relaxed);
             {
                 let mut d = self.deferred();
-                let Deferred { pod_arena, card_reads, .. } = &mut *d;
-                card_reads.push(
-                    pod_arena,
-                    (
-                        std::ptr::from_ref(shadow) as usize,
-                        address as usize,
-                        (address + len) as usize,
-                    ),
-                );
+                let Deferred { card_reads, .. } = &mut *d;
+                card_reads.push((
+                    std::ptr::from_ref(shadow) as usize,
+                    address as usize,
+                    (address + len) as usize,
+                ));
             }
             self.has_card_reads.store(true, Ordering::Relaxed);
             self.mark_cold(COLD_CARD_CONSTANTS);
@@ -35355,31 +34518,17 @@ impl HostList {
         self.mark_gpu_work();
         unsafe {
             crate::barriers::card_copy_before(self, Some(&shadow.buffer), &buffer, was_readable);
-            frame_compiler::pod_record_copy_buffer_region(
-                self.id(),
-                self.pod_queue_id(),
-                &buffer,
-                at,
-                &shadow.buffer,
-                offset,
-                len,
-            );
-            if !cmd_sink::pod_only_active(self.id()) {
-                self.list.CopyBufferRegion(&buffer, at, &shadow.buffer, offset, len);
-            }
+            self.list.CopyBufferRegion(&buffer, at, &shadow.buffer, offset, len);
             crate::barriers::card_copy_after(self, Some(&shadow.buffer), &buffer);
             self.has_card_constants.store(true, Ordering::Relaxed);
             {
                 let mut d = self.deferred();
-                let Deferred { pod_arena, card_reads, .. } = &mut *d;
-                card_reads.push(
-                    pod_arena,
-                    (
-                        std::ptr::from_ref(shadow) as usize,
-                        address as usize,
-                        (address + len) as usize,
-                    ),
-                );
+                let Deferred { card_reads, .. } = &mut *d;
+                card_reads.push((
+                    std::ptr::from_ref(shadow) as usize,
+                    address as usize,
+                    (address + len) as usize,
+                ));
             }
             self.has_card_reads.store(true, Ordering::Relaxed);
             self.mark_cold(COLD_CARD_CONSTANTS);
@@ -35433,18 +34582,7 @@ impl HostList {
         // SAFETY: open list; live source and destination buffers with valid ranges.
         unsafe {
             crate::barriers::card_copy_before(self, None, &buffer, was_readable);
-            frame_compiler::pod_record_copy_buffer_region(
-                self.id(),
-                self.pod_queue_id(),
-                &buffer,
-                at,
-                source,
-                offset,
-                len,
-            );
-            if !cmd_sink::pod_only_active(self.id()) {
-                self.list.CopyBufferRegion(&buffer, at, source, offset, len);
-            }
+            self.list.CopyBufferRegion(&buffer, at, source, offset, len);
             crate::barriers::card_copy_after(self, None, &buffer);
             self.has_card_constants.store(true, Ordering::Relaxed);
             self.mark_cold(COLD_CARD_CONSTANTS);
@@ -35472,18 +34610,7 @@ impl HostList {
         unsafe {
             std::ptr::copy_nonoverlapping(bytes.as_ptr(), data, bytes.len());
             crate::barriers::card_copy_before(self, None, buffer, true);
-            frame_compiler::pod_record_copy_buffer_region(
-                self.id(),
-                self.pod_queue_id(),
-                buffer,
-                at + byte,
-                &*upload,
-                from,
-                bytes.len() as u64,
-            );
-            if !cmd_sink::pod_only_active(self.id()) {
-                self.list.CopyBufferRegion(buffer, at + byte, &*upload, from, bytes.len() as u64);
-            }
+            self.list.CopyBufferRegion(buffer, at + byte, &*upload, from, bytes.len() as u64);
             crate::barriers::card_copy_after(self, None, buffer);
         }
         true
@@ -35878,8 +35005,8 @@ impl HostList {
     /// Stores `what` (`bytes` of it) at `dst` once the list has run.
     pub(crate) fn defer_write(&self, dst: *mut u8, what: crate::queue::Written, bytes: usize) {
         let mut d = self.deferred();
-        let Deferred { pod_arena, writes, .. } = &mut *d;
-        writes.push(pod_arena, (dst as usize, what, bytes));
+        let Deferred { writes, .. } = &mut *d;
+        writes.push((dst as usize, what, bytes));
         drop(d);
         self.has_writes.store(true, Ordering::Release);
     }
@@ -35890,11 +35017,17 @@ impl HostList {
         if !self.has_writes.load(Ordering::Acquire) {
             return;
         }
-        frame_arena::with_worker_scratch::<(usize, crate::queue::Written, usize), ()>(|scratch| {
+        thread_local! {
+            static WRITES_SCRATCH: std::cell::RefCell<Vec<(usize, crate::queue::Written, usize)>> =
+                const { std::cell::RefCell::new(Vec::new()) };
+        }
+        WRITES_SCRATCH.with(|cell| {
+            let mut scratch = cell.borrow_mut();
+            scratch.clear();
             {
                 let mut d = self.deferred();
                 scratch.extend_from_slice(d.writes.as_slice());
-                d.writes.clear_keep_cap();
+                d.writes.clear();
             }
             self.has_writes.store(false, Ordering::Relaxed);
             for &(at, what, bytes) in scratch.as_slice() {
@@ -36224,45 +35357,21 @@ impl HostList {
         before: D3D12_RESOURCE_STATES,
         after: D3D12_RESOURCE_STATES,
         is_cmp: bool,
-        pod_on: bool,
-        pod_only: bool,
     ) {
-        if pod_on && !crate::heapfeed::is_l0_buffer_raw(card.as_raw() as usize) {
-            let (sb, ab) = legacy_buffer_state_to_enhanced(before, is_cmp);
-            let (sa, aa) = if after == D3D12_RESOURCE_STATE_COMMON {
-                (D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_ACCESS_COMMON)
-            } else {
-                legacy_buffer_state_to_enhanced(after, is_cmp)
-            };
-            frame_compiler::pod_record_enhanced_barriers(
-                self.id(),
-                self.pod_queue_id(),
-                &[],
-                &[(card.clone(), sb.0 as u32, sa.0 as u32, ab.0 as u32, aa.0 as u32, 0, u64::MAX)],
-            );
-        }
-        if !pod_only {
-            // SAFETY: open list and live buffer owned by `self`.
-            unsafe {
-                record_buffer_transition7(&self.list7, card, before, after, is_cmp);
-            }
+        // SAFETY: open list and live buffer owned by `self`.
+        unsafe {
+            record_buffer_transition7(&self.list7, card, before, after, is_cmp);
         }
     }
 
     fn promote_card_budget_uav(&self, card: &ID3D12Resource) {
         self.mark_gpu_work();
-        let pod_on = frame_compiler::enabled()
-            && !self.has_unrecorded_barriers()
-            && !frame_compiler::is_list_fallback_fast(self.id());
-        let pod_only = pod_on && cmd_sink::pod_only_active(self.id());
         let is_cmp = self.alloc_kind == crate::allocators::COMPUTE;
         self.record_budget_buf_transition(
             card,
             D3D12_RESOURCE_STATE_COMMON,
             D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
             is_cmp,
-            pod_on,
-            pod_only,
         );
     }
 
@@ -36296,36 +35405,20 @@ impl HostList {
         // common state at the start of every recording.
         self.mark_gpu_work();
         let is_cmp = self.alloc_kind == crate::allocators::COMPUTE;
-        let pod_on = frame_compiler::enabled()
-            && !self.has_unrecorded_barriers()
-            && !frame_compiler::is_list_fallback_fast(self.id());
-        let pod_only = pod_on && cmd_sink::pod_only_active(self.id());
         self.record_budget_buf_transition(
             card,
             D3D12_RESOURCE_STATE_COMMON,
             D3D12_RESOURCE_STATE_COPY_DEST,
             is_cmp,
-            pod_on,
-            pod_only,
         );
-        if pod_on {
-            let pod_q = self.pod_queue_id();
-            for offset in [0u64, 4, 8, 12, 16, 20, 24, 28, 32, 36] {
-                frame_compiler::pod_record_write_buffer_immediate(self.id(), pod_q, at + offset, 0, 0);
-            }
-        }
-        if !pod_only {
-            unsafe {
-                list2.WriteBufferImmediate(zeros.len() as u32, zeros.as_ptr(), None);
-            }
+        unsafe {
+            list2.WriteBufferImmediate(zeros.len() as u32, zeros.as_ptr(), None);
         }
         self.record_budget_buf_transition(
             card,
             D3D12_RESOURCE_STATE_COPY_DEST,
             D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
             is_cmp,
-            pod_on,
-            pod_only,
         );
     }
 
@@ -36348,35 +35441,16 @@ impl HostList {
         // SAFETY: an open list; both buffers are the list's own. The
         // mapped one is promoted from common to the copy destination.
         let is_cmp = self.alloc_kind == crate::allocators::COMPUTE;
-        let pod_on = frame_compiler::enabled()
-            && !self.has_unrecorded_barriers()
-            && !frame_compiler::is_list_fallback_fast(self.id());
-        let pod_only = pod_on && cmd_sink::pod_only_active(self.id());
         let copy_len = (bubbles::BUDGET_WORDS * 4) as u64;
         self.record_budget_buf_transition(
             card,
             D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
             D3D12_RESOURCE_STATE_COPY_SOURCE,
             is_cmp,
-            pod_on,
-            pod_only,
         );
-        if pod_on {
-            frame_compiler::pod_record_copy_buffer_region(
-                self.id(),
-                self.pod_queue_id(),
-                mapped,
-                0,
-                card,
-                0,
-                copy_len,
-            );
-        }
-        if !pod_only {
-            // The budget spent too, for the frame line (`BUDGET_SPENT`).
-            unsafe {
-                self.list.CopyBufferRegion(mapped, 0, card, 0, copy_len);
-            }
+        // The budget spent too, for the frame line (`BUDGET_SPENT`).
+        unsafe {
+            self.list.CopyBufferRegion(mapped, 0, card, 0, copy_len);
         }
         if zero_at_close
             && let Some(list2) = self.list2.as_ref()
@@ -36393,33 +35467,15 @@ impl HostList {
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
                 D3D12_RESOURCE_STATE_COPY_DEST,
                 is_cmp,
-                pod_on,
-                pod_only,
             );
-            if pod_on {
-                let pod_q = self.pod_queue_id();
-                for i in 0..bubbles::BUDGET_WORDS {
-                    frame_compiler::pod_record_write_buffer_immediate(
-                        self.id(),
-                        pod_q,
-                        at + (i * 4) as u64,
-                        0,
-                        0,
-                    );
-                }
-            }
-            if !pod_only {
-                unsafe {
-                    list2.WriteBufferImmediate(zeros.len() as u32, zeros.as_ptr(), None);
-                }
+            unsafe {
+                list2.WriteBufferImmediate(zeros.len() as u32, zeros.as_ptr(), None);
             }
             self.record_budget_buf_transition(
                 card,
                 D3D12_RESOURCE_STATE_COPY_DEST,
                 D3D12_RESOURCE_STATE_COMMON,
                 is_cmp,
-                pod_on,
-                pod_only,
             );
             self.budget_close_pending.store(true, Ordering::Relaxed);
         } else {
@@ -36428,8 +35484,6 @@ impl HostList {
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
                 D3D12_RESOURCE_STATE_COMMON,
                 is_cmp,
-                pod_on,
-                pod_only,
             );
         }
     }
@@ -45575,20 +44629,7 @@ impl Host {
         let mut va_lookups: Vec<(usize, usize, bool)> = Vec::new();
         let mut shadow_spans: FastMap<usize, crate::barriers::discard_zero::Span> =
             FastMap::default();
-        let mut pod_specs: Option<Vec<crate::barriers::graph::PodStreamPassSpec>> = None;
-        let fc_on = frame_compiler::enabled();
-        let mut any_pod_spec = false;
-        let mut raw_pod_specs: Vec<Option<crate::barriers::graph::PodStreamPassSpec>> = if fc_on {
-            Vec::with_capacity(runs.len())
-        } else {
-            Vec::new()
-        };
         for (idx, r) in runs.iter().enumerate() {
-            if fc_on {
-                let sp = frame_compiler::inspect_list_pod_spec(r.id());
-                any_pod_spec |= sp.is_some();
-                raw_pod_specs.push(sp);
-            }
             let mut sync_after = 0u32;
             let mut has_discard = false;
             let mut textures = Vec::new();
@@ -45725,46 +44766,9 @@ impl Host {
                 buffers,
             });
         }
-        if any_pod_spec {
-            let mut built = Vec::with_capacity(runs.len());
-            for (idx, opt_spec) in raw_pod_specs.into_iter().enumerate() {
-                if let Some(spec) = opt_spec {
-                    built.push(spec);
-                } else {
-                    let s = &snaps[idx];
-                    let textures = s
-                        .textures
-                        .iter()
-                        .map(|&(raw, sub, readonly, discard)| {
-                            crate::barriers::graph::PodStreamTextureAccess {
-                                raw,
-                                sub,
-                                readonly,
-                                discard,
-                            }
-                        })
-                        .collect();
-                    built.push(crate::barriers::graph::PodStreamPassSpec {
-                        has_draw: !s.is_compute_list && s.has_gpu_work,
-                        has_dispatch: s.is_compute_list && s.has_gpu_work,
-                        dispatch_count: u32::from(s.is_compute_list && s.has_gpu_work),
-                        has_discard: s.has_discard,
-                        is_compute_only: s.is_compute_list && s.has_gpu_work && !s.has_discard,
-                        textures,
-                        buffers: s.buffers.clone(),
-                        ..Default::default()
-                    });
-                }
-            }
-            pod_specs = Some(built);
-        }
         let dag = with_cross_list_span_lookup(frame, |base_span_of| {
             if shadow_spans.is_empty() {
-                if let Some(specs) = pod_specs.as_deref() {
-                    crate::barriers::graph::build_dag_from_pod_streams(specs, base_span_of)
-                } else {
-                    build_dag_from_run_snapshots(&snaps, base_span_of)
-                }
+                build_dag_from_run_snapshots(&snaps, base_span_of)
             } else {
                 let span_of = |raw: *mut core::ffi::c_void| {
                     if let Some(&sp) = shadow_spans.get(&(raw as usize)) {
@@ -45772,11 +44776,7 @@ impl Host {
                     }
                     base_span_of(raw)
                 };
-                if let Some(specs) = pod_specs.as_deref() {
-                    crate::barriers::graph::build_dag_from_pod_streams(specs, &span_of)
-                } else {
-                    build_dag_from_run_snapshots(&snaps, &span_of)
-                }
+                build_dag_from_run_snapshots(&snaps, &span_of)
             }
         });
         plan_submission_async_overlap(ctx, &dag, &run_meta, 2)
@@ -45802,7 +44802,6 @@ impl Host {
         groups_of: &mut Vec<usize>,
         ends: &mut Vec<usize>,
         jobs: &mut Vec<(usize, QueueJob)>,
-        out_slot: Option<&mut Option<usize>>,
     ) -> bool {
         let job = list.take_queue_job();
         let has_job = job.is_some();
@@ -45826,20 +44825,16 @@ impl Host {
         }
         let hudless = list.hudless();
         let raw_ends_at_write = list.ends_at_write();
-        let fc_on = frame_compiler::enabled();
         let direct_seg_on = direct_recorder::enabled();
-        let baphomet_unawaited = (fc_on || direct_seg_on)
+        let baphomet_unawaited = direct_seg_on
             && raw_ends_at_write
-            && frame_compiler::baphomet_enabled()
-            && frame_compiler::is_list_baphomet_unawaited(list.id())
+            && direct_recorder::baphomet_enabled()
+            && direct_recorder::is_list_baphomet_unawaited(list.id())
             && !has_job
             && !has_rt
             && list.deferred_ro().writes.len() <= 1;
-        if baphomet_unawaited && direct_seg_on {
+        if baphomet_unawaited {
             direct_recorder::record_baphomet_suppressed();
-        }
-        if fc_on && (raw_ends_at_write || has_job || has_rt) {
-            frame_compiler::record_split_kind(baphomet_unawaited, has_job, has_rt);
         }
         let ends_at_write = raw_ends_at_write && !baphomet_unawaited;
         if list.released() {
@@ -45852,11 +44847,6 @@ impl Host {
                 crate::allocators::sent_untouched();
             }
             list.layouts_submitted();
-            if hudless == 0
-                && let Some(slot_ref) = out_slot
-            {
-                *slot_ref = Some(lists.len());
-            }
             lists.push(Some(list.list.clone().into()));
             if hudless != 0 {
                 crate::hudless::submitted(list.take_hudless());
@@ -46099,7 +45089,6 @@ fn coalesce_adjacent_preludes<T, L, R, J>(
     rt_at: &mut [(usize, R)],
     jobs: &mut [(usize, J)],
     firsts: Option<&mut [usize]>,
-    run_to_slot: Option<&mut [Option<usize>]>,
 ) -> usize {
     if pending.len() < 2 {
         return 0;
@@ -46165,13 +45154,6 @@ fn coalesce_adjacent_preludes<T, L, R, J>(
     if let Some(firsts) = firsts {
         for f in firsts.iter_mut() {
             *f -= removed.partition_point(|&r| r <= *f);
-        }
-    }
-    if let Some(slots) = run_to_slot {
-        for slot in slots.iter_mut().flatten() {
-            if *slot != pod_replay::SLOT_FOLDED {
-                *slot = shift_boundary(*slot);
-            }
         }
     }
     removed.len()

@@ -1532,9 +1532,6 @@ impl State {
                         ID3D12CommandSignature::from_raw_borrowed(&signature_raw),
                     ) {
                         (Some(bounded), Some(signature)) => {
-                            list.materialize_pod_prefix(
-                                crate::host::frame_compiler::PodFallbackReason::Indirect,
-                            );
                             list4.SetPipelineState1(ser.state_object());
                             list.list.ExecuteIndirect(signature, 1, bounded, at, None, 0);
                             true
@@ -1559,9 +1556,6 @@ impl State {
                     && (crate::rrraw::armed() || crate::rrraw::state::watching())
                     && let Some(program) = p.raw_program()
                 {
-                    list.materialize_pod_prefix(
-                        crate::host::frame_compiler::PodFallbackReason::Indirect,
-                    );
                     // SAFETY: `bounded_raw` and `counter_raw` remain alive through this call.
                     unsafe {
                         ID3D12Resource::from_raw_borrowed(&bounded_raw).and_then(|bounded| {
@@ -1585,9 +1579,6 @@ impl State {
                     None
                 };
                 if matches!(raw_gate, Some(Ok(_))) {
-                    list.materialize_pod_prefix(
-                        crate::host::frame_compiler::PodFallbackReason::Indirect,
-                    );
                     self.host_pipeline = 0;
                     self.host_roots[1] = 0;
                     if !self.bind(list, p, true) {
@@ -1615,28 +1606,14 @@ impl State {
                                 }
                                 _ => (counter_res, counter_raw.map_or(0, |(_, off)| off)),
                             };
-                            let pod_ei_ok = raw_gate.is_none();
-                            if pod_ei_ok {
-                                crate::host::frame_compiler::pod_record_execute_indirect(
-                                    list.id(),
-                                    pod_queue_id(list),
-                                    signature,
-                                    max,
-                                    bounded,
-                                    at,
-                                    exec_cnt.map(|b| (b, exec_cnt_off)),
-                                );
-                            }
-                            if !pod_ei_ok || !pod_skip_worker_com(list.id()) {
-                                list.list.ExecuteIndirect(
-                                    signature,
-                                    max,
-                                    bounded,
-                                    at,
-                                    exec_cnt,
-                                    exec_cnt_off,
-                                );
-                            }
+                            list.list.ExecuteIndirect(
+                                signature,
+                                max,
+                                bounded,
+                                at,
+                                exec_cnt,
+                                exec_cnt_off,
+                            );
                             true
                         }
                         _ => false,

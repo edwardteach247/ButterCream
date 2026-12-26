@@ -4330,8 +4330,7 @@ pub(crate) fn build_dag_from_pod_streams(
     dag
 }
 
-/// Combined RenderGraph pass-level schedule returned by [`plan_pass_graph`] for
-/// consumption by `host::frame_compiler` and `host::pod_replay` (`FN2-GFX.2` / `NS3-3.2`).
+/// Combined RenderGraph pass-level schedule returned by [`plan_pass_graph`] (`FN2-GFX.2` / `NS3-3.2`).
 #[derive(Clone, Debug)]
 pub(crate) struct PassGraphPlan {
     pub(crate) pass_count: usize,
@@ -4640,7 +4639,7 @@ pub(crate) fn record_async_saved_wait() {
 }
 
 /// Records compute-typed physical command lists genuinely dispatched onto
-/// `queues::COMPUTE` by `pod_replay` async-compute splitting (`FN2-GFX.2`).
+/// `queues::COMPUTE` by async-compute splitting (`FN2-GFX.2`).
 #[inline]
 pub(crate) fn record_async_routed(lists: u64) {
     count(C_RG_ASYNC_ROUTED, lists);
