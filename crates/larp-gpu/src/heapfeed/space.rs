@@ -15,7 +15,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering::{AcqRel, Acquire, Relaxed, Release, SeqCst}};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering::{AcqRel, Acquire, Relaxed, Release, SeqCst}};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
@@ -77,108 +77,9 @@ pub(crate) static CONTIG_IPI_AVOIDED: AtomicU64 = AtomicU64::new(0);
 pub(crate) static CONTIG_IPI_CALLS: AtomicU64 = AtomicU64::new(0);
 pub(crate) static CONTIG_DRAW92_DEDUPED: AtomicU64 = AtomicU64::new(0);
 pub(crate) static CONTIG_DIRTY_RANGE_BYTES: AtomicU64 = AtomicU64::new(0);
-pub(crate) static CONTIG_FH_PREFIX_SKIPPED_BYTES: AtomicU64 = AtomicU64::new(0);
-pub(crate) static CONTIG_REBAR_ALIAS_EVICTED: AtomicU64 = AtomicU64::new(0);
-pub(crate) static CONTIG_REBAR_ALIAS_RESIDENT: AtomicU64 = AtomicU64::new(0);
 static LAST_CONTIG_LOG_MS: AtomicU64 = AtomicU64::new(0);
 static CONTIG_LOG_EPOCH: OnceLock<Instant> = OnceLock::new();
 const CONTIG_STAGE0_LOG_INTERVAL_MS: u64 = 10_000;
-
-/// Registry of freshly-allocated, zero-writer brand-new `[0, 120 MiB)`
-/// placeholder-replaced `MEM_PRIVATE` spans eligible for one-shot
-/// `OpenExistingHeapFromAddress*` + immediate `Evict()` / demand `MakeResident()`.
-///
-/// **Hard safety invariants:**
-/// - Only 64 KiB-aligned non-empty spans with `size <= REBAR_SPLIT_BYTES` (`120 MiB`)
-///   may be registered (never upper `[120, 220 MiB)` CPU-read RAM).
-/// - Every `XMemMapPhysicalPages` / `commit_placeholders_with` / `VirtualFree`
-///   call overlapping `[base, base + size)` immediately invalidates the entry
-///   so already-populated RAGE pages can NEVER be opened.
-/// - Claiming a span consumes it one-shot so it can never be opened twice.
-#[derive(Default)]
-struct BrandNewRebarPlaceholderRegistry {
-    eligible: Vec<(usize, usize)>,
-}
-
-impl BrandNewRebarPlaceholderRegistry {
-    fn register(&mut self, base: usize, size: usize) -> bool {
-        if !validate_brand_new_rebar_placeholder_args(base, size) {
-            return false;
-        }
-        let end = base + size;
-        // Drop any overlapping stale entry before inserting this fresh span.
-        self.eligible.retain(|&(b, s)| b.saturating_add(s) <= base || b >= end);
-        self.eligible.push((base, size));
-        true
-    }
-
-    fn invalidate(&mut self, base: usize, size: usize) {
-        if base == 0 || size == 0 {
-            return;
-        }
-        let end = base.saturating_add(size);
-        self.eligible.retain(|&(b, s)| b.saturating_add(s) <= base || b >= end);
-    }
-
-    fn claim(&mut self, base: usize, size: usize) -> bool {
-        if !validate_brand_new_rebar_placeholder_args(base, size) {
-            return false;
-        }
-        if let Some(pos) = self.eligible.iter().position(|&(b, s)| b == base && s == size) {
-            self.eligible.swap_remove(pos);
-            true
-        } else {
-            false
-        }
-    }
-}
-
-static BRAND_NEW_REBAR_PLACEHOLDERS: OnceLock<Mutex<BrandNewRebarPlaceholderRegistry>> =
-    OnceLock::new();
-
-fn brand_new_rebar_placeholders() -> &'static Mutex<BrandNewRebarPlaceholderRegistry> {
-    BRAND_NEW_REBAR_PLACEHOLDERS
-        .get_or_init(|| Mutex::new(BrandNewRebarPlaceholderRegistry::default()))
-}
-
-#[inline]
-pub(crate) const fn validate_brand_new_rebar_placeholder_args(base: usize, size: usize) -> bool {
-    base != 0
-        && size != 0
-        && (size as u64) <= REBAR_SPLIT_BYTES
-        && (base & (GRANULE as usize - 1)) == 0
-        && (size & (GRANULE as usize - 1)) == 0
-        && base.checked_add(size).is_some()
-}
-
-/// Registers a freshly-allocated zero-writer brand-new placeholder replacement
-/// (`VirtualAlloc2(MEM_RESERVE | MEM_COMMIT | MEM_REPLACE_PLACEHOLDER)`) bounded
-/// strictly to `<= 120 MiB` so [`ContiguousWindow::create`] may alias it in-place
-/// via `OpenExistingHeapFromAddress*` + immediate `Evict()`.
-pub fn register_brand_new_rebar_placeholder(base: usize, size: usize) -> bool {
-    brand_new_rebar_placeholders()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .register(base, size)
-}
-
-/// Invalidates any registered brand-new placeholder overlapping `[base, base + size)`.
-/// Called on `XMemMapPhysicalPages`, placeholder commits, and `VirtualFree` so
-/// already-populated or freed RAGE pages can NEVER be opened by
-/// `OpenExistingHeapFromAddress*`.
-pub fn invalidate_brand_new_rebar_placeholder(base: usize, size: usize) {
-    brand_new_rebar_placeholders()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .invalidate(base, size);
-}
-
-fn claim_brand_new_rebar_placeholder(base: usize, size: usize) -> bool {
-    brand_new_rebar_placeholders()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .claim(base, size)
-}
 
 /// Cache-line-isolated wrapper (64 B) for zero false sharing across recorder
 /// TLS sequence epochs (`[CachePadded<AtomicU64>; 32]`).
@@ -761,12 +662,9 @@ pub(crate) fn maybe_log_contig_stage0(win: &ContiguousWindow, turns_snapshots: u
     let wc_sfences_emitted = CONTIG_WC_SFENCES_EMITTED.swap(0, Relaxed);
     let rebar_direct_bytes = CONTIG_REBAR_DIRECT_BYTES.swap(0, Relaxed);
     let dirty_range_bytes = CONTIG_DIRTY_RANGE_BYTES.swap(0, Relaxed);
-    let fh_prefix_skipped_bytes = CONTIG_FH_PREFIX_SKIPPED_BYTES.swap(0, Relaxed);
     let ipi_avoided = CONTIG_IPI_AVOIDED.swap(0, Relaxed);
     let ipi_calls = CONTIG_IPI_CALLS.load(Relaxed);
     let draw92_deduped = CONTIG_DRAW92_DEDUPED.swap(0, Relaxed);
-    let rebar_alias_evicted = CONTIG_REBAR_ALIAS_EVICTED.load(Relaxed);
-    let rebar_alias_resident = CONTIG_REBAR_ALIAS_RESIDENT.load(Relaxed);
     tracing::info!(
         interval_ms = now_ms.saturating_sub(prev),
         clwb_writeback_bytes,
@@ -787,15 +685,11 @@ pub(crate) fn maybe_log_contig_stage0(win: &ContiguousWindow, turns_snapshots: u
         clwb_sfences = wc_sfences_emitted,
         rebar_direct_bytes,
         dirty_range_bytes,
-        fh_prefix_skipped_bytes,
-        rebar_alias_evicted,
-        rebar_alias_resident,
         ipi_avoided,
         ipi_calls,
         draw92_deduped,
         whole_retries = win.cached.as_ref().map_or(0, CachedSplit::retries),
         cached_direct_wc = !win.cached_cpu_ptr.is_null(),
-        rebar_aliased = win.rebar_aliased(),
         turns_snapshots,
         "fn2_mem3_contig_stats"
     );
@@ -859,10 +753,6 @@ pub fn contiguous_lasting_incremental_enabled() -> bool {
         );
         on
     })
-}
-
-fn parse_opt_in(val: Option<&str>) -> bool {
-    val.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
 }
 
 fn parse_default_on(val: Option<&str>) -> bool {
@@ -1095,10 +985,6 @@ pub(crate) struct CachedSplit {
     /// `written_back_with_nt` fast path reads a clean shared L1D line).
     whole_active: CachePadded<AtomicU32>,
     pieces: Box<[PieceSlot]>,
-    /// Per-FH-slot (`FH1..=FH3`) `(base, synced_end)` high-water mark so
-    /// multi-turn frames sharing a buffer base stream only the dirty appended
-    /// tail `[synced_end, bytes)` until `frameheap_flip` resets the slot.
-    fh_synced: Mutex<[(usize, usize); 3]>,
     /// Per-64-KiB-granule dirty flag marked by `written_back_with_nt` (zero RMW
     /// when already dirty; bypassed completely when disjoint from seeded `LASTING`)
     /// and cleared before incremental `LASTING` sync copies.
@@ -1132,7 +1018,6 @@ impl CachedSplit {
             epochs: Box::new(TlsEpochTable::new()),
             whole_active: CachePadded(AtomicU32::new(0)),
             pieces,
-            fh_synced: Mutex::new([(0, 0); 3]),
             lasting_dirty,
             lasting_dirty_gen: AtomicU64::new(0),
             lasting_clean_gen: AtomicU64::new(0),
@@ -1141,40 +1026,6 @@ impl CachedSplit {
             lasting_in_progress: AtomicU32::new(0),
             lasting_sync_lock: Mutex::new(()),
             again: AtomicU64::new(0),
-        }
-    }
-
-    /// Computes `(dirty_at, dirty_bytes, skipped_prefix)` for FH slot `0..3`
-    /// (`FH1..=FH3`): if `at` matches the previously-synced base and `bytes >= prev_end`,
-    /// streams only the newly appended dirty tail `[at + prev_end, at + bytes)`.
-    pub(crate) fn fh_dirty_tail(&self, slot: usize, at: usize, bytes: usize) -> (usize, usize, usize) {
-        if slot >= 3 || at == 0 || bytes == 0 {
-            return (at, bytes, 0);
-        }
-        let guard = self.fh_synced.lock().unwrap_or_else(|e| e.into_inner());
-        let (prev_base, prev_end) = guard[slot];
-        if prev_base == at && prev_end != 0 && bytes >= prev_end {
-            (at.saturating_add(prev_end), bytes - prev_end, prev_end)
-        } else {
-            (at, bytes, 0)
-        }
-    }
-
-    /// Records `(at, bytes)` as the latest synced high-water mark for FH slot `0..3`.
-    pub(crate) fn mark_fh_synced(&self, slot: usize, at: usize, bytes: usize) {
-        if slot >= 3 || at == 0 {
-            return;
-        }
-        let mut guard = self.fh_synced.lock().unwrap_or_else(|e| e.into_inner());
-        guard[slot] = (at, bytes);
-    }
-
-    /// Resets per-FH synced high-water marks for the newly-active bases after
-    /// `+0x267_84B0` (`frameheap_flip`) rotates buffers.
-    pub(crate) fn reset_fh_synced_for_bases(&self, bases: &[usize; 3]) {
-        let mut guard = self.fh_synced.lock().unwrap_or_else(|e| e.into_inner());
-        for (slot, &base) in bases.iter().enumerate() {
-            guard[slot] = (base, 0);
         }
     }
 
@@ -1969,178 +1820,13 @@ unsafe fn stream_lines_avx(from: *const u8, to: *mut u8, bytes: usize) {
     }
 }
 
-/// In-place brand-new `[0, 120 MiB)` placeholder VA alias backed by
-/// `ID3D12Device13::OpenExistingHeapFromAddress1` (whole-alloc fallback
-/// `ID3D12Device3::OpenExistingHeapFromAddress`), immediately `Evict()`-ed on
-/// creation and made resident on first GPU demand via [`Self::ensure_resident`].
-///
-/// **Safety invariants:**
-/// - NEVER uses `OpenExistingHeapFromFileMapping` (leaks Windows commit).
-/// - NEVER opens already-populated RAGE pages (enforced by one-shot
-///   [`claim_brand_new_rebar_placeholder`] + `query_open_existing_heap_ready`).
-/// - NEVER maps `[120, 220 MiB)` CPU-read RAM (`size <= REBAR_SPLIT_BYTES`).
-/// - NEVER passes `heap` to `UpdateTileMappings` (which removes the device).
-/// - `buffer` is declared strictly before `heap` so Rust drops the placed
-///   resource before releasing the underlying heap.
-struct BrandNewRebarAlias {
-    buffer: ID3D12Resource,
-    heap: ID3D12Heap,
-    gpu_va: u64,
-    resident: AtomicBool,
-}
-
-impl BrandNewRebarAlias {
-    fn try_open_evicted(device: &ID3D12Device, base: usize, size: usize) -> Option<Self> {
-        if !validate_brand_new_rebar_placeholder_args(base, size) {
-            return None;
-        }
-        if !claim_brand_new_rebar_placeholder(base, size) {
-            return None;
-        }
-        if !crate::regions::query_open_existing_heap_ready(base, size) {
-            tracing::warn!(
-                base = format_args!("{base:#x}"),
-                size = format_args!("{size:#x}"),
-                "heapfeed contiguous: brand-new ReBAR placeholder failed VirtualQuery readiness; falling back to discrete GPU_UPLOAD"
-            );
-            return None;
-        }
-        let device3: ID3D12Device3 = device.cast().ok()?;
-        let heap: ID3D12Heap = if let Ok(device13) = device.cast::<ID3D12Device13>() {
-            // SAFETY: `base..base+size` is a verified one-shot brand-new zero-writer
-            // 64 KiB-aligned `MEM_PRIVATE` RW placeholder replacement (<= 120 MiB);
-            // NEVER uses `OpenExistingHeapFromFileMapping`.
-            match unsafe { device13.OpenExistingHeapFromAddress1(base as *const core::ffi::c_void, size) } {
-                Ok(h) => h,
-                Err(_) => unsafe { device3.OpenExistingHeapFromAddress(base as *const core::ffi::c_void) }.ok()?,
-            }
-        } else {
-            // SAFETY: same verified brand-new zero-writer placeholder span.
-            unsafe { device3.OpenExistingHeapFromAddress(base as *const core::ffi::c_void) }.ok()?
-        };
-        // Mandatory immediate `Evict()` right after opening brand-new zero-writer
-        // pages: stays unpinned until `ensure_resident()` on first GPU demand.
-        if let Ok(pageable) = heap.cast::<ID3D12Pageable>() {
-            // SAFETY: freshly opened brand-new heap with zero bound resources yet.
-            if unsafe { device.Evict(&[Some(pageable)]) }.is_ok() {
-                CONTIG_REBAR_ALIAS_EVICTED.fetch_add(1, Relaxed);
-            }
-        }
-        // SAFETY: live opened `ID3D12Heap`.
-        let heap_size = unsafe { heap.GetDesc() }.SizeInBytes;
-        if heap_size < size as u64 {
-            tracing::warn!(
-                base = format_args!("{base:#x}"),
-                size = format_args!("{size:#x}"),
-                heap_size = format_args!("{heap_size:#x}"),
-                "heapfeed contiguous: opened ReBAR placeholder heap smaller than requested span; falling back"
-            );
-            return None;
-        }
-        let flags = D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-        let mut buffer: Option<ID3D12Resource> = None;
-        let created = if let Ok(device10) = device.cast::<ID3D12Device10>() {
-            let desc1 = D3D12_RESOURCE_DESC1 {
-                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-                Width: size as u64,
-                Height: 1,
-                DepthOrArraySize: 1,
-                MipLevels: 1,
-                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-                Flags: flags,
-                ..Default::default()
-            };
-            // SAFETY: placed resource inside verified opened heap of >= `size` bytes.
-            unsafe {
-                device10.CreatePlacedResource2(
-                    &heap,
-                    0,
-                    &desc1,
-                    D3D12_BARRIER_LAYOUT_UNDEFINED,
-                    None,
-                    None,
-                    &mut buffer,
-                )
-            }
-            .or_else(|_| unsafe {
-                device.CreatePlacedResource(
-                    &heap,
-                    0,
-                    &buffer_desc(size as u64, flags),
-                    D3D12_RESOURCE_STATE_COMMON,
-                    None,
-                    &mut buffer,
-                )
-            })
-        } else {
-            // SAFETY: placed resource inside verified opened heap of >= `size` bytes.
-            unsafe {
-                device.CreatePlacedResource(
-                    &heap,
-                    0,
-                    &buffer_desc(size as u64, flags),
-                    D3D12_RESOURCE_STATE_COMMON,
-                    None,
-                    &mut buffer,
-                )
-            }
-        };
-        if let Err(err) = created {
-            tracing::warn!(
-                %err,
-                base = format_args!("{base:#x}"),
-                size = format_args!("{size:#x}"),
-                "heapfeed contiguous: CreatePlacedResource over brand-new ReBAR alias failed; falling back"
-            );
-            return None;
-        }
-        let buffer = buffer?;
-        // SAFETY: live placed resource.
-        let gpu_va = unsafe { buffer.GetGPUVirtualAddress() };
-        Some(Self {
-            buffer,
-            heap,
-            gpu_va,
-            resident: AtomicBool::new(false),
-        })
-    }
-
-    /// Makes the evicted brand-new placeholder heap resident on first GPU demand.
-    #[inline]
-    fn ensure_resident(&self, device: &ID3D12Device) -> bool {
-        if self.resident.load(Acquire) {
-            return true;
-        }
-        let Ok(pageable) = self.heap.cast::<ID3D12Pageable>() else {
-            return false;
-        };
-        // SAFETY: live opened heap owned by `self`.
-        if unsafe { device.MakeResident(&[Some(pageable)]) }.is_ok() {
-            if !self.resident.swap(true, AcqRel) {
-                CONTIG_REBAR_ALIAS_RESIDENT.fetch_add(1, Relaxed);
-            }
-            true
-        } else {
-            false
-        }
-    }
-}
-
 /// D3D12 contiguous 4 GiB `CreateReservedResource` tile-backed window with a
 /// dedicated `UpdateTileMappings` / copy queue (`DIRECT` for universal driver
 /// compatibility, zero edits to `host.rs`).
 pub(crate) struct ContiguousWindow {
-    device: ID3D12Device,
-    /// Single 4 GiB reserved buffer (or placed resource over [`BrandNewRebarAlias`]
-    /// when `cached_bytes == 0` and brand-new placeholder aliasing succeeded) so
-    /// RAGE's `ByteAddressBuffer` SRV sees zero holes.
-    /// Declared strictly before `rebar_alias` so all COM refs to the placed
-    /// resource drop before the opened heap.
+    /// Single 4 GiB reserved buffer so RAGE's `ByteAddressBuffer` SRV sees zero holes.
     pub(crate) reserved: ID3D12Resource,
     pub(crate) gpu_va: u64,
-    /// Optional in-place brand-new `[0, 120 MiB)` placeholder VA alias.
-    rebar_alias: Option<BrandNewRebarAlias>,
     /// Backing `GPU_UPLOAD` ReBAR heaps covering `[0, rebar_bytes)`.
     rebar_heaps: Vec<ID3D12Heap>,
     /// Placed resource over `rebar_heaps` providing persistent WC CPU write pointer
@@ -2148,10 +1834,6 @@ pub(crate) struct ContiguousWindow {
     _rebar_placed: Vec<ID3D12Resource>,
     pub(crate) rebar_cpu_ptr: *mut u8,
     pub(crate) rebar_bytes: u64,
-    /// `true` iff `[0, rebar_bytes)` was backed in-place on freshly-allocated
-    /// brand-new placeholder pages via `OpenExistingHeapFromAddress` (never
-    /// `OpenExistingHeapFromFileMapping` and never already-populated RAGE pages).
-    rebar_aliased: AtomicBool,
     /// Backing VRAM heaps covering `[rebar_bytes, rebar_bytes + cached_bytes)`.
     /// Prefers `GPU_UPLOAD` (`cached_cpu_ptr != null`) for lock-free zero-fence
     /// direct WC stream copies matching `121-cointosser` `Cached::copy`, falling
@@ -2271,60 +1953,6 @@ impl ContiguousWindow {
         let mapper_queue: ID3D12CommandQueue = unsafe { device.CreateCommandQueue(&qdesc) }.ok()?;
         let mapper_fence: ID3D12Fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.ok()?;
         let mapper_event = unsafe { windows::Win32::System::Threading::CreateEventW(None, false, false, None) }.ok()?;
-
-        // True in-place `[0, <= 120 MiB)` brand-new placeholder VA aliasing via
-        // `OpenExistingHeapFromAddress*` + immediate `Evict()` / demand `MakeResident()`.
-        // Strictly restricted to `cached_bytes == 0` (D3D12 forbids `UpdateTileMappings`
-        // on opened heaps, and upper `[120, 220 MiB)` RAM must never be aliased into WC)
-        // and one-shot registered zero-writer brand-new placeholder allocations.
-        if cached_bytes == 0
-            && rebar_bytes != 0
-            && let Some(alias) = BrandNewRebarAlias::try_open_evicted(&device, start as usize, rebar_bytes as usize)
-        {
-            let reserved = alias.buffer.clone();
-            let gpu_va = alias.gpu_va;
-            // SAFETY: live placed resource.
-            let _ = unsafe {
-                reserved.SetName(&HSTRING::from(format!(
-                    "contiguous gfx heap brand-new alias ({start:#x}+{rebar_bytes:#x})"
-                )))
-            };
-            let tiles = rebar_bytes / GRANULE;
-            CONTIGUOUS_REBAR_TILES.fetch_add(tiles, Relaxed);
-            tracing::info!(
-                start = format_args!("{start:#x}"),
-                len_mib = len >> 20,
-                rebar_mib = rebar_bytes >> 20,
-                rebar_aliased = true,
-                gpu_va = format_args!("{gpu_va:#x}"),
-                "heapfeed contiguous: aliased brand-new [0, 120 MiB) placeholder in-place via OpenExistingHeapFromAddress* (evicted until MakeResident)"
-            );
-            return Some(Self {
-                device,
-                reserved,
-                gpu_va,
-                rebar_alias: Some(alias),
-                rebar_heaps: Vec::new(),
-                _rebar_placed: Vec::new(),
-                rebar_cpu_ptr: start as *mut u8,
-                rebar_bytes,
-                rebar_aliased: AtomicBool::new(true),
-                default_heaps: Vec::new(),
-                _cached_placed: Vec::new(),
-                cached_cpu_ptr: std::ptr::null_mut(),
-                cached_bytes: 0,
-                mapper_queue,
-                mapper_fence,
-                mapper_event,
-                fence_next: AtomicU64::new(0),
-                copy_state: Mutex::new(None),
-                tracker: Mutex::new(GranuleTracker::new()),
-                cached: None,
-                title_start: start,
-                title_len: len,
-                retired_heaps: Mutex::new(VecDeque::new()),
-            });
-        }
 
         // Reserve a single 4 GiB virtual window (2 * STEP) with UAV access.
         let mut reserved: Option<ID3D12Resource> = None;
@@ -2566,15 +2194,12 @@ impl ContiguousWindow {
 
         let cached = (cached_bytes != 0).then(|| CachedSplit::new((start + rebar_bytes) as usize, cached_bytes as usize));
         let win = Self {
-            device,
             reserved,
             gpu_va,
-            rebar_alias: None,
             rebar_heaps,
             _rebar_placed: rebar_placed,
             rebar_cpu_ptr,
             rebar_bytes,
-            rebar_aliased: AtomicBool::new(false),
             default_heaps,
             _cached_placed: cached_placed,
             cached_cpu_ptr,
@@ -2605,13 +2230,6 @@ impl ContiguousWindow {
         Some(win)
     }
 
-    /// Returns `true` iff `[0, rebar_bytes)` is mapped in-place on brand-new
-    /// placeholder pages via `OpenExistingHeapFromAddress` (zero copy needed).
-    #[inline]
-    pub(crate) fn rebar_aliased(&self) -> bool {
-        self.rebar_aliased.load(Acquire)
-    }
-
     /// Streams `[addr, addr + bytes)` directly into the `[0, 120 MiB)`
     /// write-only ReBAR split via `vmovntdq` (`>= 4096 B`) or coalesced plain WC
     /// stores (`< 4096 B`) — bypassing `safecopy` (`larp_read_in_place`) and
@@ -2626,10 +2244,6 @@ impl ContiguousWindow {
             || !validate_rebar_bounds(self.title_start, self.rebar_bytes, addr, end)
         {
             return 0;
-        }
-        if self.rebar_aliased() {
-            record_rebar_direct_bytes_tls(bytes as u64);
-            return bytes;
         }
         let off = addr - self.title_start as usize;
         // SAFETY: `validate_rebar_bounds` guarantees `off..off+bytes <= rebar_bytes`
@@ -2818,35 +2432,6 @@ impl ContiguousWindow {
         }
     }
 
-    /// Dirty-range-only FH1–FH3 copy for `Turns::drain_specific`: skips any
-    /// already-synced prefix on the same active FH base (`fh_dirty_tail`) and
-    /// streams only `[dirty_at, dirty_at + dirty_bytes)` via coalesced AVX NT
-    /// stores (`0` false retries).
-    pub(crate) fn whole_fh_copy(&self, slot: usize, addr: usize, bytes: usize) -> usize {
-        let Some(cached) = &self.cached else {
-            return 0;
-        };
-        let (dirty_at, dirty_bytes, skipped_prefix) = cached.fh_dirty_tail(slot, addr, bytes);
-        if skipped_prefix != 0 {
-            CONTIG_FH_PREFIX_SKIPPED_BYTES.fetch_add(skipped_prefix as u64, Relaxed);
-        }
-        if dirty_bytes == 0 {
-            return 0;
-        }
-        let copied = self.whole_copy(dirty_at, dirty_bytes);
-        if copied != 0 {
-            cached.mark_fh_synced(slot, addr, bytes);
-        }
-        copied
-    }
-
-    /// Resets per-FH dirty high-water marks after `+0x267_84B0` (`frameheap_flip`).
-    pub(crate) fn reset_fh_synced_for_bases(&self, bases: &[usize; 3]) {
-        if let Some(cached) = &self.cached {
-            cached.reset_fh_synced_for_bases(bases);
-        }
-    }
-
     /// Syncs `LASTING` (`gpupool`) incrementally by default (initial full seed
     /// on first sight or span change, then dirty-granule-only coalesced re-copies),
     /// or falls back to legacy full `whole_copy` when
@@ -2934,13 +2519,10 @@ impl ContiguousWindow {
         while rh.front().is_some_and(|(f, _)| *f <= completed) {
             let _ = rh.pop_front();
         }
-        let _ = (&self.device, &self.rebar_heaps, &self.default_heaps);
+        let _ = (&self.rebar_heaps, &self.default_heaps);
     }
 
     pub(crate) fn shadow_view(&self) -> (ID3D12Resource, *mut u8, u64) {
-        if let Some(alias) = &self.rebar_alias {
-            let _ = alias.ensure_resident(&self.device);
-        }
         (self.reserved.clone(), self.rebar_cpu_ptr, self.gpu_va)
     }
 }
@@ -3016,16 +2598,6 @@ mod tests {
         assert_eq!(copied, 3 * GRANULE as usize);
         assert_eq!(card[4], 0, "retry overwrote stale granule 0 bytes");
         assert!(!split.written_back_with(base + LEN, 64, |_, _| {}));
-    }
-
-    #[test]
-    fn opt_in_flag_parser_requires_explicit_enable() {
-        assert!(!parse_opt_in(None));
-        assert!(!parse_opt_in(Some("0")));
-        assert!(!parse_opt_in(Some("auto")));
-        assert!(parse_opt_in(Some("1")));
-        assert!(parse_opt_in(Some("TRUE")));
-        assert!(parse_opt_in(Some("on")));
     }
 
     #[test]
@@ -3457,7 +3029,7 @@ mod tests {
 
         // 2. Multi-threaded storm of `clwb` writes on unrelated granule 3 while
         //    repeatedly bulk-copying granules `0..2`: still ZERO retries!
-        let done = Arc::new(AtomicBool::new(false));
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let split_w = split.clone();
         let done_w = done.clone();
         let writer = std::thread::spawn(move || {
@@ -3475,57 +3047,5 @@ mod tests {
         writer.join().unwrap();
         assert_eq!(total, 64 * 2 * G, "zero extra bytes under concurrent unrelated clwb storm");
         assert_eq!(split.retries(), 0, "zero retries under concurrent unrelated clwb storm");
-    }
-
-    #[test]
-    fn fh_dirty_tail_skips_synced_prefix_and_resets_on_flip() {
-        const G: usize = GRANULE as usize;
-        let split = CachedSplit::new(0x4000_0000, 16 * G);
-        let fh1_a = 0x4000_0000usize;
-        let fh1_b = 0x4004_0000usize;
-
-        // First turn on FH1 buffer A copies full [0, 128 KiB).
-        assert_eq!(split.fh_dirty_tail(0, fh1_a, 2 * G), (fh1_a, 2 * G, 0));
-        split.mark_fh_synced(0, fh1_a, 2 * G);
-
-        // Second turn on same FH1 buffer A copies ONLY dirty tail [128 KiB, 192 KiB).
-        assert_eq!(split.fh_dirty_tail(0, fh1_a, 3 * G), (fh1_a + 2 * G, G, 2 * G));
-        split.mark_fh_synced(0, fh1_a, 3 * G);
-
-        // Exact repeat with zero new FH bytes skips completely.
-        assert_eq!(split.fh_dirty_tail(0, fh1_a, 3 * G), (fh1_a + 3 * G, 0, 3 * G));
-
-        // Flip rotating FH1 from A -> B resets high-water cleanly.
-        split.reset_fh_synced_for_bases(&[fh1_b, 0, 0]);
-        assert_eq!(split.fh_dirty_tail(0, fh1_b, G), (fh1_b, G, 0));
-        split.mark_fh_synced(0, fh1_b, G);
-
-        // Flip reusing the SAME base B resets synced_end to 0 so new frame copies from 0.
-        split.reset_fh_synced_for_bases(&[fh1_b, 0, 0]);
-        assert_eq!(split.fh_dirty_tail(0, fh1_b, 2 * G), (fh1_b, 2 * G, 0));
-    }
-
-    #[test]
-    fn brand_new_rebar_placeholder_registry_enforces_120_mib_one_shot_and_invalidation() {
-        let base_a = 0x0001_2000_0000usize;
-        let base_b = 0x0001_3000_0000usize;
-        let g = GRANULE as usize;
-
-        // Rejects zero, unaligned, and > 120 MiB spans (upper [120, 220 MiB) protection).
-        assert!(!register_brand_new_rebar_placeholder(0, g));
-        assert!(!register_brand_new_rebar_placeholder(base_a, 0));
-        assert!(!register_brand_new_rebar_placeholder(base_a + 4096, g));
-        assert!(!register_brand_new_rebar_placeholder(base_a, g + 4096));
-        assert!(!register_brand_new_rebar_placeholder(base_a, REBAR_SPLIT_BYTES as usize + g));
-
-        // Valid registration is strictly one-shot claimable.
-        assert!(register_brand_new_rebar_placeholder(base_a, 2 * g));
-        assert!(claim_brand_new_rebar_placeholder(base_a, 2 * g));
-        assert!(!claim_brand_new_rebar_placeholder(base_a, 2 * g));
-
-        // Overlapping invalidation (e.g., XMemMapPhysicalPages / VirtualFree) blocks claim.
-        assert!(register_brand_new_rebar_placeholder(base_b, 4 * g));
-        invalidate_brand_new_rebar_placeholder(base_b + g, 4096);
-        assert!(!claim_brand_new_rebar_placeholder(base_b, 4 * g));
     }
 }
