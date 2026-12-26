@@ -4177,9 +4177,7 @@ impl HostHeap {
         fn init() -> bool {
             static INIT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             let on = *INIT.get_or_init(|| {
-                let on = !std::env::var("LARP_FAST_BUF_MIRROR").is_ok_and(|v| {
-                    matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
-                });
+                let on = true;
                 tracing::info!(on, "views: lock-free fed-heap buffer mirror fast path (LARP_FAST_BUF_MIRROR)");
                 on
             });
@@ -8602,13 +8600,9 @@ fn twin_uav(
 /// Whether a 0-byte constant view becomes a null CBV (`LARP_EMPTY_CONSTANTS`:
 /// unset or `null` = yes; `place` = legacy 0-byte CBV at its address;
 /// `52-larp-on-arc 8f93d00b`, lezmox, GPL-3.0-or-later).
-fn empty_constants_null() -> bool {
-    static NULL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *NULL.get_or_init(|| {
-        let null = !std::env::var("LARP_EMPTY_CONSTANTS").is_ok_and(|v| v.trim().eq_ignore_ascii_case("place"));
-        tracing::info!(null, "constant views of 0 bytes: null views (LARP_EMPTY_CONSTANTS=place: as before)");
-        null
-    })
+#[inline(always)]
+const fn empty_constants_null() -> bool {
+    true
 }
 
 fn constant_bytes(size: u32) -> u32 {

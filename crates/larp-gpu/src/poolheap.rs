@@ -1013,12 +1013,9 @@ fn partition_into_slabs(
     slabs
 }
 
-fn old_pool_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        !std::env::var("LARP_OLD_POOL")
-            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
-    })
+#[inline(always)]
+const fn old_pool_on() -> bool {
+    true
 }
 
 fn demote_heaps(heaps: &[ID3D12Heap]) {
@@ -1180,6 +1177,7 @@ const NOT_EVICTED: usize = 11;
 const COUNTS: usize = 12;
 static COUNT: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
+#[cfg(test)]
 fn parse_alias_evict(larp: Option<&str>, clancy: Option<&str>) -> bool {
     let val = larp.or(clancy);
     !matches!(
@@ -1195,8 +1193,10 @@ fn evict_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         let larp = std::env::var("LARP_ALIAS_EVICT").ok();
-        let clancy = std::env::var("CLANCY_ALIAS_EVICT").ok();
-        let on = parse_alias_evict(larp.as_deref(), clancy.as_deref());
+        let on = !matches!(
+            larp.as_deref().map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+            Some("0" | "off" | "false" | "no")
+        );
         if !on {
             tracing::info!("alias pool: heaps let go of are not evicted (LARP_ALIAS_EVICT=0)");
         }
@@ -2223,13 +2223,9 @@ fn kind(desc: &D3D12_RESOURCE_DESC) -> usize {
 /// `LARP_POOL_PACKED_APART=0` (or `off`/`false`/`no`) allows packed float
 /// (`R11G11B10_FLOAT`) alias-pool textures to share heap memory with other
 /// members; on by default when VRAM budget has room (`ravana 74e3ae83`, GPL-3.0-or-later).
-fn packed_apart_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        !std::env::var("LARP_POOL_PACKED_APART")
-            .ok()
-            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
-    })
+#[inline(always)]
+const fn packed_apart_on() -> bool {
+    true
 }
 
 /// Whether `LARP_POOL_PACKED_APART` has physical VRAM headroom to keep
@@ -2331,19 +2327,13 @@ fn apart_intervals(
 fn pool_pack_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        !std::env::var("LARP_POOL_PACK")
-            .ok()
-            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+        true
     })
 }
 
-fn uhd_pack_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        !std::env::var("LARP_UHD_PACK")
-            .ok()
-            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
-    })
+#[inline(always)]
+const fn uhd_pack_on() -> bool {
+    true
 }
 
 /// Geometry of a placed pool member passed to [`multi_order_pack`] (`20-tequila 53d17a9`, `W9C-8`).

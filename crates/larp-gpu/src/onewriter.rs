@@ -18,22 +18,13 @@
 //! [`Claim::Circle`] instead of deadlocking.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
+use std::sync::{Condvar, Mutex, MutexGuard};
 
 /// Whether per-slot parallel writers are enabled (`LARP_ONEWRITER`, default ON;
 /// `0`/`off`/`false`/`no` serializes disjoint slots for A/B comparison).
-pub fn enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = !std::env::var("LARP_ONEWRITER").is_ok_and(|v| {
-            matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
-        });
-        tracing::info!(
-            on,
-            "onewriter: per-block global table writer locks (LARP_ONEWRITER)"
-        );
-        on
-    })
+#[inline(always)]
+pub const fn enabled() -> bool {
+    true
 }
 
 /// Returns a stable, non-zero identifier unique to the calling thread.

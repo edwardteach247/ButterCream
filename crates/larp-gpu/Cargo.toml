@@ -21,6 +21,7 @@ larp-d3d12-exec = { path = "../larp-d3d12-exec" }
 larp-tracy.workspace = true
 anyhow.workspace = true
 larp-formats.workspace = true
+larp-game.workspace = true
 larp-pipeline.workspace = true
 larp-shader = { workspace = true, features = ["host"] }
 mimalloc = { version = "0.1", optional = true }

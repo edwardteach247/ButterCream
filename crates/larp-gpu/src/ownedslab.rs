@@ -70,11 +70,12 @@ fn slack_bytes() -> u64 {
 
 /// Whether transient short-lived window buffers use their own dedicated 4 MiB
 /// slab pool (`RAVANA_WINDOWS_APART`, default ON unless `0`).
-pub(crate) fn windows_apart_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| parse_bool_default_on(std::env::var("RAVANA_WINDOWS_APART").ok().as_deref()))
+#[inline(always)]
+pub(crate) const fn windows_apart_enabled() -> bool {
+    true
 }
 
+#[cfg(test)]
 fn parse_bool_default_on(raw: Option<&str>) -> bool {
     !matches!(
         raw.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
@@ -875,13 +876,9 @@ pub(crate) fn take_pending_zeros() -> Vec<(ID3D12Resource, u64)> {
     std::mem::take(&mut *queue)
 }
 
-fn reuse_env_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = parse_bool_default_on(std::env::var("LARP_COPY_SLAB_REUSE").ok().as_deref());
-        tracing::info!(on, "perf: reuse freed copy-slab slots (LARP_COPY_SLAB_REUSE)");
-        on
-    })
+#[inline(always)]
+const fn reuse_env_enabled() -> bool {
+    true
 }
 
 #[inline]

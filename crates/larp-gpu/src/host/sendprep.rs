@@ -86,8 +86,7 @@ fn parts() -> usize {
     static PARTS: OnceLock<usize> = OnceLock::new();
     *PARTS.get_or_init(|| {
         let primary = std::env::var("LARP_SEND_AS_PREPARED_PARTS").ok();
-        let alias = std::env::var("LARP_SENDPREP_PARTS").ok();
-        parse_parts(primary.as_deref(), alias.as_deref())
+        parse_parts(primary.as_deref(), None)
     })
 }
 

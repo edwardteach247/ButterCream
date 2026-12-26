@@ -11,7 +11,6 @@
 //! `LARP_DSTORAGE_RETRY_ADLER=0|off|false|no` disables (default ON).
 
 use std::os::windows::fs::FileExt;
-use std::sync::OnceLock;
 
 use super::{END_OF_FILE, HRESULT, INVALID_DATA, from_win32};
 
@@ -20,11 +19,9 @@ const RPF_SHORT_TRAILER_DEST: usize = 65_536;
 const ADLER_TRAILER_BYTES: usize = 4;
 
 /// Whether truncated Adler-32 trailer retry is enabled (default ON).
-pub(super) fn adler_retry_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        super::default_on_flag(std::env::var("LARP_DSTORAGE_RETRY_ADLER").ok().as_deref())
-    })
+#[inline(always)]
+pub(super) const fn adler_retry_enabled() -> bool {
+    true
 }
 
 fn read_exact_at(file: &std::fs::File, out: &mut [u8], offset: u64) -> Result<(), HRESULT> {

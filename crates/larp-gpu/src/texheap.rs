@@ -77,6 +77,7 @@ fn spare_pool_enabled() -> bool {
 /// Burn-in kill-switch for RTDS + sharded-small spare prewarming, priority
 /// replenishment, and 8 GB VRAM large-bucket gating (`LARP_TEXHEAP_PREWARM_RTDS`,
 /// default ON; `0|off|false|no` restores legacy `non_small_planned` / 4-small behavior).
+#[cfg(test)]
 fn parse_prewarm_rtds(val: Option<&str>) -> bool {
     !matches!(
         val.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
@@ -84,9 +85,8 @@ fn parse_prewarm_rtds(val: Option<&str>) -> bool {
     )
 }
 
-fn prewarm_rtds_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| parse_prewarm_rtds(std::env::var("LARP_TEXHEAP_PREWARM_RTDS").ok().as_deref()))
+const fn prewarm_rtds_enabled() -> bool {
+    true
 }
 
 #[inline]
@@ -2372,8 +2372,7 @@ pub(crate) fn keep_empty_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let larp = std::env::var("LARP_TEXHEAP_KEEP_EMPTY").ok();
-        let clancy = std::env::var("CLANCY_TEXHEAP_KEEP_EMPTY").ok();
-        let on = should_keep_empty_heaps(false, parse_keep_empty(larp.as_deref(), clancy.as_deref()));
+        let on = should_keep_empty_heaps(false, parse_keep_empty(larp.as_deref(), None));
         tracing::info!(
             on,
             "placed textures: empty D3D12MA heaps kept under room ceiling (LARP_TEXHEAP_KEEP_EMPTY)"
@@ -2734,14 +2733,7 @@ fn block_config() -> BlockConfig {
     static CFG: OnceLock<BlockConfig> = OnceLock::new();
     *CFG.get_or_init(|| {
         let primary = std::env::var("LARP_TEXHEAP_BLOCK_MB").ok();
-        let lnx = std::env::var("LNX_TEX_BLOCK_MB").ok();
-        let env_mb = parse_block_mb_env(primary.as_deref(), lnx.as_deref());
-        if primary.is_none() && env_mb.is_some() {
-            tracing::info!(
-                mb = env_mb.unwrap_or(0),
-                "LNX_TEX_BLOCK_MB: streamed texture heap block override"
-            );
-        }
+        let env_mb = parse_block_mb_env(primary.as_deref(), None);
         if env_mb.is_none() && crate::host::uma_opt() {
             return BlockConfig {
                 block: 16 << 20,

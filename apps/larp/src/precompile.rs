@@ -844,162 +844,19 @@ pub(crate) fn worker_batch_tag(shard: &str, batch_idx: usize, total_batches: usi
     }
 }
 
-/// Runtime-only `LARP_*` prefixes ignored by the `--if-needed` stamp digest
-/// (mirrors `larp_gpu::pipeline::manifest::RUNTIME_ONLY_PREFIXES`; keep in sync
-/// until `manifest::affects_blobs` is re-exported through `larp_hle`).
-const STAMP_RUNTIME_ONLY_PREFIXES: &[&str] = &[
-    "LARP_W4_",
-    "LARP_PRELOAD_",
-    "LARP_LOG_",
-    "LARP_BENCH_",
-    "LARP_NATIVE_",
-    "LARP_PARITY_",
-    "LARP_CAPTURE_",
-    "LARP_REFLEX_",
-    "LARP_APU_",
-    "LARP_DSP_",
-    "LARP_AUDIO_",
-    "LARP_SKIP_",
-    "LARP_FG_",
-    "LARP_MODS_",
-    "LARP_SAVES_",
-    "LARP_DATA_",
-    "LARP_HDR_",
-    "LARP_FSR_REACTIVE_",
-    "LARP_RT_OMM_",
-    "LARP_CONTIGUOUS_",
-    "LARP_DLSS_NR_",
-];
-
-/// Path-only `LARP_*` variables ignored by the `--if-needed` stamp digest
-/// (`pipelines_dir` itself is hashed directly; mirrors `manifest::PLACES`).
-const STAMP_PLACES: &[&str] = &[
-    "LARP_GAME_DIR",
-    "LARP_DATA_DIR",
-    "LARP_CACHE_DIR",
-    "LARP_PIPELINE_CACHE_DIR",
-    "LARP_SAVES_DIR",
-    "LARP_F10_SYNC_PATH",
-    "LARP_CAPTURE",
-    "LARP_INPUT_SCRIPT",
-    "LARP_CONTROLS_INI",
-    "LARP_DLSS_PATH",
-    "LARP_FSR_PATH",
-    "LARP_XESS_PATH",
-    "LARP_DITTOSR_PATH",
-    "LARP_STREAMLINE_DIR",
-    "LARP_SDL_PATH",
-    "LARP_MFG_UNLOCKER_DLL",
-    "LARP_WRONGGPU_PATH",
-    "LARP_DLSSG_HOST_PATH",
-    "LARP_IGDEXT_PATH",
-    "LARP_AGS_PATH",
-    "LARP_NR",
-];
-
-/// Common runtime-only `LARP_*` switches excluded from the `--if-needed` stamp
-/// digest (fail-closed: any unknown `LARP_*`/`VKD3D_*` var stays included so a
-/// newly added shader-keyed switch never causes a stale `--if-needed` skip).
-const STAMP_RUNTIME_ONLY: &[&str] = &[
-    "LARP_WARM",
-    "LARP_WARM_START_S",
-    "LARP_WARM_LATER",
-    "LARP_WARM_LATER_IN_PLAY",
-    "LARP_WARM_MANIFEST",
-    "LARP_WARM_DRIVER_BLOBS",
-    "LARP_PRELOAD",
-    "LARP_PIPELINE_WORKERS",
-    "LARP_SUBRENDER_WORKERS",
-    "LARP_WORK_QUEUE_THREADS",
-    "LARP_D3D_BG_IDLE",
-    "LARP_D3D_BG_CORES",
-    "LARP_DXCACHE_READAHEAD",
-    "LARP_WARM_BG_GFX",
-    "LARP_SAMPLER_PROBES",
-    "LARP_D3DSCACHE_WARM_TRACK",
-    "LARP_SETTINGS_PATH",
-    "LARP_STREAMLINE_PATH",
-    "LARP_SKODAR_PATH",
-    "LARP_PAD_FILE",
-    "LARP_ADAPTER",
-    "LARP_CRASH_DUMP",
-    "LARP_GPU_TIMING",
-    "LARP_HOST_NAME",
-    "LARP_DSTORAGE_STAGING_MB",
-    "LARP_DSTORAGE_WORKERS",
-    "LARP_RAM_BUDGET_MB",
-    "LARP_LOW_VRAM",
-    "LARP_UMA_MODE",
-    "LARP_FAST_PLAY_BASE",
-    "LARP_TLS_DIRECT",
-    "LARP_MAP_MOUSE",
-    "LARP_TRAINER",
-    "LARP_DLSS_NR",
-    "LARP_ECOQOS",
-    "LARP_CORES_BG",
-    "LARP_BG_ECORES",
-    "LARP_BULK_CORES",
-    "LARP_LOG",
-    "LARP_CARD_TIMES",
-    "LARP_CARD_TIMES_SLOW",
-    "LARP_VIRTUAL_MIPS",
-    "LARP_POD_FRAME_COMPILER",
-    "LARP_TRACY_FINE",
-    "LARP_TRACY_WAIT",
-    "LARP_BENCH",
-    "LARP_HEADLESS",
-    "LARP_TOUR",
-    "LARP_FRAME_CAP",
-    "LARP_FRAME_RATE",
-    "LARP_BACKGROUND_FPS",
-    "LARP_VSYNC",
-    "LARP_PRESENT_VSYNC",
-    "LARP_TEARING",
-    "LARP_PERF_OVERLAY",
-    "LARP_OVERLAY_THEME",
-    "LARP_PANEL_STYLE",
-    "LARP_F10_STAGED",
-    "LARP_LAUNCHER_SYNC",
-    "LARP_RESOLUTION",
-    "LARP_UPSCALER",
-    "LARP_UPSCALER_SCALE",
-    "LARP_REFLEX",
-    "LARP_FRAME_GENERATOR",
-    "LARP_FRAME_GENERATION",
-    "LARP_HDR",
-    "LARP_DLSS_PRESET",
-    "LARP_CONTROLS",
-    "LARP_PROMPTS",
-    "LARP_GAME_LANGUAGE",
-    "LARP_PLAY_LOG",
-    "LARP_SAFE_MODE",
-    "LARP_SAFE_STRICT",
-    "LARP_NO_MODS",
-    "LARP_PIX",
-    "LARP_PIX_MARKERS",
-    "LARP_MEM",
-    "LARP_MEM_LINES",
-    "LARP_HITCH_MS",
-    "LARP_FRAME_TIMES_FILE",
-    "LARP_SCRIPT_GUARD",
-    "LARP_HEAT_HAZE",
-    "LARP_SERIES_S_MIP_BIAS_UPSCALER",
-    "LARP_PIN_SYMMETRIC",
-    "LARP_CARD_STALL_REMOVE",
-    "LARP_FRESH_DISCARD",
-    "LARP_RECENT_RUNS",
-    "LARP_PRECOMPILE_POISON_GUARD",
-    "LARP_RT_DIRTY_LIVE_TABLE",
-];
+/// Returns the single authoritative runtime-only slice shared identically with
+/// `larp_gpu::pipeline::manifest` (NS3-0.6).
+#[cfg(test)]
+pub(crate) fn stamp_runtime_only_slice() -> &'static [&'static str] {
+    larp_game::flags::RUNTIME_ONLY_ENV_VARS
+}
 
 pub(crate) fn stamp_env_affects_blobs(upper_key: &str) -> bool {
     if larp_shader::SWITCHES.contains(&upper_key) {
         return true;
     }
     (upper_key.starts_with("LARP_") || upper_key.starts_with("VKD3D_"))
-        && !STAMP_RUNTIME_ONLY.contains(&upper_key)
-        && !STAMP_PLACES.contains(&upper_key)
-        && !STAMP_RUNTIME_ONLY_PREFIXES.iter().any(|prefix| upper_key.starts_with(prefix))
+        && !larp_game::flags::is_runtime_only(upper_key)
 }
 
 /// Component-wise inputs to the fast `--if-needed` / `--check` precompile stamp.
@@ -2392,6 +2249,53 @@ pub(crate) mod driver_blobs {
             let named: Vec<&str> = ord.iter().map(|&n| keys[n].as_str()).collect();
             assert_eq!(named, ["e3", "e1", "e2", "s2", "s1"]);
             assert_eq!(counts, [3, 2, 0]);
+        }
+
+        #[test]
+        fn stamp_runtime_only_slice_shares_pointer_and_preserves_digest() {
+            let slice = super::super::stamp_runtime_only_slice();
+            assert_eq!(slice.as_ptr(), larp_game::flags::RUNTIME_ONLY_ENV_VARS.as_ptr());
+            assert!(std::ptr::eq(slice, larp_game::flags::RUNTIME_ONLY_ENV_VARS));
+            for &var in slice {
+                if !larp_shader::SWITCHES.contains(&var) {
+                    assert!(
+                        !super::super::stamp_env_affects_blobs(var),
+                        "stamp_env_affects_blobs({var}) must be false"
+                    );
+                }
+            }
+            for &place in larp_game::flags::PLACE_ENV_VARS {
+                assert!(
+                    !super::super::stamp_env_affects_blobs(place),
+                    "stamp_env_affects_blobs({place}) must be false"
+                );
+            }
+            let base = super::super::compute_stamp_components(
+                "build",
+                "src",
+                &[],
+                "rules",
+                "amd",
+                std::path::Path::new("pipelines"),
+                Some("scope"),
+                "replace",
+                Vec::<(std::ffi::OsString, std::ffi::OsString)>::new(),
+            );
+            let with_rt = super::super::compute_stamp_components(
+                "build",
+                "src",
+                &[],
+                "rules",
+                "amd",
+                std::path::Path::new("pipelines"),
+                Some("scope"),
+                "replace",
+                slice
+                    .iter()
+                    .map(|&k| (std::ffi::OsString::from(k), std::ffi::OsString::from("1"))),
+            );
+            assert_eq!(base.digest, with_rt.digest, "runtime-only flags must not bust stamp digest");
+            assert_eq!(base.env, with_rt.env);
         }
     }
 }

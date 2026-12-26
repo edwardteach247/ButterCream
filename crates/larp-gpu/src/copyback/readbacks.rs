@@ -65,7 +65,7 @@ fn parse_ahead_unblock(val: Option<&str>) -> bool {
 fn init_ahead_unblock_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     let on = *ON.get_or_init(|| {
-        let on = parse_ahead_unblock(std::env::var("LARP_AHEAD_UNBLOCK_READBACKS").ok().as_deref());
+        let on = true;
         tracing::info!(
             on,
             "frame ahead: on-demand readback settle (LARP_AHEAD_UNBLOCK_READBACKS)"

@@ -1405,12 +1405,7 @@ fn title_priority_cap_active() -> bool {
     *ACTIVE.get_or_init(|| {
         let raw = std::env::var("LARP_TITLE_PRIORITY_CAP")
             .ok()
-            .filter(|v| !v.trim().is_empty())
-            .or_else(|| {
-                std::env::var("CLANCY_TITLE_PRIORITY_CAP")
-                    .ok()
-                    .filter(|v| !v.trim().is_empty())
-            });
+            .filter(|v| !v.trim().is_empty());
         let explicit = parse_title_priority_cap(raw.as_deref());
         let process = host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void)();
         let get = host!("kernel32.dll", "GetProcessAffinityMask": extern "system" fn(*mut c_void, *mut usize, *mut usize) -> i32);

@@ -3,24 +3,7 @@
 //! disable it for A/B testing without rebuilding.
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU8, Ordering};
 
-#[inline(always)]
-fn cached_env_bool(cache: &AtomicU8, cell: &OnceLock<bool>, var: &str, label: &str) -> bool {
-    match cache.load(Ordering::Relaxed) {
-        2 => true,
-        1 => false,
-        _ => cached_env_bool_slow(cache, cell, var, label),
-    }
-}
-
-#[cold]
-#[inline(never)]
-fn cached_env_bool_slow(cache: &AtomicU8, cell: &OnceLock<bool>, var: &str, label: &str) -> bool {
-    let on = env_bool(cell, var, label);
-    cache.store(if on { 2 } else { 1 }, Ordering::Release);
-    on
-}
 
 #[inline]
 pub(crate) fn env_bool(cell: &OnceLock<bool>, var: &str, label: &str) -> bool {
@@ -33,69 +16,45 @@ pub(crate) fn env_bool(cell: &OnceLock<bool>, var: &str, label: &str) -> bool {
 }
 
 #[inline(always)]
-pub(crate) fn fast_heap_tables() -> bool {
-    static CACHE: AtomicU8 = AtomicU8::new(0);
-    static ON: OnceLock<bool> = OnceLock::new();
-    cached_env_bool(&CACHE, &ON, "LARP_FAST_HEAP_TABLES", "fast heap table cache")
-}
-
-#[inline]
-pub(crate) fn opt_copy_batch() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    env_bool(&ON, "LARP_OPT_COPY_BATCH", "copy-upload batching & coalescing")
+pub(crate) const fn fast_heap_tables() -> bool {
+    true
 }
 
 #[inline(always)]
-pub(crate) fn opt_view_mirror() -> bool {
-    static CACHE: AtomicU8 = AtomicU8::new(0);
-    static ON: OnceLock<bool> = OnceLock::new();
-    cached_env_bool(&CACHE, &ON, "LARP_OPT_VIEW_MIRROR", "descriptor view mirror fast path")
-}
-
-#[inline]
-pub(crate) fn opt_list_reuse() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    env_bool(&ON, "LARP_OPT_LIST_REUSE", "command-list reset/recycle fast path")
-}
-
-#[inline]
-pub(crate) fn opt_release_held() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    env_bool(
-        &ON,
-        "LARP_OPT_RELEASE_HELD",
-        "non-blocking release_held + bounded COM reaper",
-    )
+pub(crate) const fn opt_copy_batch() -> bool {
+    true
 }
 
 #[inline(always)]
-pub(crate) fn opt_twin_elide() -> bool {
-    static CACHE: AtomicU8 = AtomicU8::new(0);
-    static ON: OnceLock<bool> = OnceLock::new();
-    cached_env_bool(
-        &CACHE,
-        &ON,
-        "LARP_OPT_TWIN_ELIDE",
-        "WP-6.5 depth-twin dirty/unused copy elision",
-    )
+pub(crate) const fn opt_view_mirror() -> bool {
+    true
 }
 
-#[inline]
-pub(crate) fn opt_skip_empty_lists() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    env_bool(
-        &ON,
-        "LARP_OPT_SKIP_EMPTY_LISTS",
-        "elide no-op host command lists at submit",
-    )
+#[inline(always)]
+pub(crate) const fn opt_list_reuse() -> bool {
+    true
 }
 
-/// Default ON (`LARP_HEAP_COPY_COMPACT=0`/`off` disables): sweep-line last-writer
+#[inline(always)]
+pub(crate) const fn opt_release_held() -> bool {
+    true
+}
+
+#[inline(always)]
+pub(crate) const fn opt_twin_elide() -> bool {
+    true
+}
+
+#[inline(always)]
+pub(crate) const fn opt_skip_empty_lists() -> bool {
+    true
+}
+
+/// Baked-in ON (NS3-0.6 pruned legacy burn-in switch): sweep-line last-writer
 /// compaction & contiguous coalescing for overlapping fed graphics-heap copy batches.
-#[inline]
-pub(crate) fn heap_copy_compact() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    env_bool(&ON, "LARP_HEAP_COPY_COMPACT", "graphics heap copy compaction")
+#[inline(always)]
+pub(crate) const fn heap_copy_compact() -> bool {
+    true
 }
 
 /// Default ON (`LARP_RT_LIVE_CHUNKED=0`/`off` disables): 4 MiB bucketed incremental
@@ -118,19 +77,15 @@ pub(crate) fn rt_copy_share_pos() -> bool {
 /// Default ON (`LARP_RETIRE_BUCKETS=0`/`off` disables): per-submission `BTreeMap`
 /// retirement buckets (`Atlas C11` / `Darner #274`), replacing linear scans on `bury()`.
 #[inline(always)]
-pub(crate) fn retire_buckets() -> bool {
-    static CACHE: AtomicU8 = AtomicU8::new(0);
-    static ON: OnceLock<bool> = OnceLock::new();
-    cached_env_bool(&CACHE, &ON, "LARP_RETIRE_BUCKETS", "per-submission retirement buckets")
+pub(crate) const fn retire_buckets() -> bool {
+    true
 }
 
-/// Default ON (`LARP_UPLOAD_POOL=0`/`off` disables): power-of-two sharded mapped
+/// Baked-in ON (NS3-0.6 pruned legacy burn-in switch): power-of-two sharded mapped
 /// upload buffer pool (`Atlas C60 UploadPool v2`, 64 KiB..32 MiB, 256 MiB hard / 128 MiB soft cap).
 #[inline(always)]
-pub(crate) fn upload_pool() -> bool {
-    static CACHE: AtomicU8 = AtomicU8::new(0);
-    static ON: OnceLock<bool> = OnceLock::new();
-    cached_env_bool(&CACHE, &ON, "LARP_UPLOAD_POOL", "UploadPool v2 mapped upload reuse")
+pub(crate) const fn upload_pool() -> bool {
+    true
 }
 
 /// Opt-in (`LARP_MEMORY_EXPERIMENT=1`, default OFF): periodically release

@@ -1487,18 +1487,9 @@ impl Hosted {
 // (unified parallel `mirror_batch` + `hold_batch` are already live in
 // `descriptor.rs` / `texevents::hold_batch`).
 /// Whether `LARP_TEX_READY_OPT` is enabled (default ON; `0|off|false|no` disables).
-fn tex_ready_opt_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = !std::env::var("LARP_TEX_READY_OPT").is_ok_and(|v| {
-            matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
-        });
-        tracing::info!(
-            on,
-            "texture events: lock-free max_view_stamp readiness check (LARP_TEX_READY_OPT, default ON)"
-        );
-        on
-    })
+#[inline(always)]
+const fn tex_ready_opt_enabled() -> bool {
+    true
 }
 
 /// What is noted of a texture's host view (`17-revive` `ad98511` / `larpcity/larp#5655`).
@@ -6824,15 +6815,9 @@ static OBJECTS_WAITING: std::sync::atomic::AtomicBool = std::sync::atomic::Atomi
 /// back).
 /// `LARP_OBJECT_DEDUP` (default ON; `0`/`off`/`false`/`no` disables; `20-tequila 27d787d` / VODKA v0.7.1):
 /// drops overwritten contiguous same-texture `ObjectUpload` copies before recording.
-fn object_dedup_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = !std::env::var("LARP_OBJECT_DEDUP").is_ok_and(|v| {
-            matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
-        });
-        tracing::info!(on, "texture events: drop overwritten same-texture object copies (LARP_OBJECT_DEDUP)");
-        on
-    })
+#[inline(always)]
+const fn object_dedup_enabled() -> bool {
+    true
 }
 
 type ObjectCopy = (u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT);

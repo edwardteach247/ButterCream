@@ -682,31 +682,16 @@ fn submit_worker(lane: &'static SubmitLane) {
     /// Default ON (`LARP_SUBMIT_COALESCE=0` disables): coalesce consecutive
     /// queued `SubmitJob::Run` jobs targeting the same host queue, reducing
     /// WDDM `ExecuteCommandLists` / `Signal` crossings and per-submit overhead.
-    fn submit_coalesce_enabled() -> bool {
-        static ON: OnceLock<bool> = OnceLock::new();
-        *ON.get_or_init(|| {
-            let on = !std::env::var("LARP_SUBMIT_COALESCE")
-                .ok()
-                .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
-            tracing::info!(on, "queues: adjacent same-queue submit coalescing (LARP_SUBMIT_COALESCE)");
-            on
-        })
+    #[inline(always)]
+    const fn submit_coalesce_enabled() -> bool {
+        true
     }
     /// Default ON (`LARP_SUBMIT_COALESCE_ACROSS_SIGNALS=0` reverts to direct
     /// `Run+Run` coalescing only): also coalesce same-queue `Run+Signal+Run`
     /// sequences when all 4 fence/memory/waiter/provenance guards hold.
-    fn submit_coalesce_across_signals_enabled() -> bool {
-        static ON: OnceLock<bool> = OnceLock::new();
-        *ON.get_or_init(|| {
-            let on = !std::env::var("LARP_SUBMIT_COALESCE_ACROSS_SIGNALS")
-                .ok()
-                .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
-            tracing::info!(
-                on,
-                "queues: fence-aware cross-signal submit coalescing (LARP_SUBMIT_COALESCE_ACROSS_SIGNALS)"
-            );
-            on
-        })
+    #[inline(always)]
+    const fn submit_coalesce_across_signals_enabled() -> bool {
+        true
     }
     let coalesce = submit_coalesce_enabled();
     let coalesce_across_signals = coalesce && submit_coalesce_across_signals_enabled();
@@ -1457,17 +1442,9 @@ fn parse_present_dep_wait(val: Option<&str>) -> bool {
 
 /// Default ON (`LARP_PRESENT_DEP_WAIT=0` disables scoped `QueueUpTo` and
 /// `Held::Wait` grace waiting at Present for A/B testing).
-#[inline]
-fn present_dep_wait_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = parse_present_dep_wait(std::env::var("LARP_PRESENT_DEP_WAIT").ok().as_deref());
-        tracing::info!(
-            on,
-            "queues: presenting-queue dep wait before scoped escape (LARP_PRESENT_DEP_WAIT)"
-        );
-        on
-    })
+#[inline(always)]
+const fn present_dep_wait_enabled() -> bool {
+    true
 }
 
 fn drain_held(forcing: DrainForce) {

@@ -361,19 +361,9 @@ struct AliasView {
 /// `LARP_PIECES_INTERVAL_DEDUP` (default ON; `0`/`off`/`false`/`no` disables):
 /// aliases overlapping immutable read-only `Kind::Placed` buffer objects in the
 /// same `pager` block generation onto one master piece (`FN2-MEM.2`).
-#[inline]
-fn interval_dedup_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = !std::env::var("LARP_PIECES_INTERVAL_DEDUP").is_ok_and(|v| {
-            matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
-        });
-        tracing::info!(
-            on,
-            "pieces: VRAM interval deduplication for read-only placed buffers (LARP_PIECES_INTERVAL_DEDUP)"
-        );
-        on
-    })
+#[inline(always)]
+const fn interval_dedup_enabled() -> bool {
+    true
 }
 
 /// Only non-empty read-only `Kind::Placed` / `Kind::Other` buffers (never
@@ -690,14 +680,9 @@ impl FreeRuns {
 
 /// `LARP_PIECE_MERGE` (default ON; `0`/`off`/`false`/`no` disables): coalesces
 /// adjacent contiguous same-buffer piece `CopyUp` runs (`04-jaxe c3a9cd2d`).
-#[inline]
-fn piece_merge_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        !std::env::var("LARP_PIECE_MERGE").is_ok_and(|v| {
-            matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
-        })
-    })
+#[inline(always)]
+const fn piece_merge_enabled() -> bool {
+    true
 }
 
 /// `LARP_PIECES_DIRECT` (`04-jaxe c3a9cd2d`, Wave 4D-1 / V3-4.5): places

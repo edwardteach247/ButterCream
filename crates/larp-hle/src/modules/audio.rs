@@ -206,7 +206,10 @@ default_on_switch!(atomic_context, "LARP_XMA_ATOMIC_CONTEXT");
 default_on_switch!(notify_wait, "LARP_AUDIO_NOTIFY_WAIT");
 default_on_switch!(alloc_unlocked, "LARP_APU_ALLOC_UNLOCKED");
 // Non-blocking XMA enable/disable mailbox (clean-room port; concept from iamsandakelum/ravana e6f76d9c, GPL-3.0-or-later).
-default_on_switch!(xma_pending, "LARP_XMA_PENDING");
+#[inline(always)]
+const fn xma_pending() -> bool {
+    true
+}
 
 /// Behavior of `LARP_XMA_RING_BOUNDS` when a voice's declared output ring
 /// exceeds its own APU heap allocation.

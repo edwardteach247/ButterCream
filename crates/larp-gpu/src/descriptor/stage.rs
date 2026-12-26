@@ -1288,7 +1288,7 @@ pub(crate) fn buffer_seq() -> u64 {
         #[cold]
         #[inline(never)]
         fn init() -> bool {
-            let on = buffer_seq_isolated(std::env::var("LARP_BUFFER_SEQ_ISOLATE").ok().as_deref());
+            let on = true;
             ISOLATE.store(if on { 2 } else { 1 }, Relaxed);
             on
         }

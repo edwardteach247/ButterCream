@@ -372,16 +372,9 @@ static FACTORY_VTABLE: Methods<16> = Methods([
 
 // Files.
 
-fn overlapped_io_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = std::env::var_os("LARP_DSTORAGE_OVERLAPPED").is_none_or(|v| {
-            let s = v.to_string_lossy();
-            !matches!(s.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
-        });
-        tracing::info!(on, "dstorage: parallel OVERLAPPED fallback I/O (LARP_DSTORAGE_OVERLAPPED)");
-        on
-    })
+#[inline(always)]
+const fn overlapped_io_enabled() -> bool {
+    true
 }
 
 /// Minimum request size routed through `FILE_FLAG_NO_BUFFERING` in `auto` mode.
@@ -488,16 +481,9 @@ static STAGE0_LAST_MS: AtomicU64 = AtomicU64::new(0);
 /// allocates `AlignedBuf` via `std::alloc::alloc` (skipping 4..23 MiB zero-faulting
 /// before unbuffered OS reads overwrite it) and unlocks calm-pressure `8 MiB` retention
 /// (`12 MiB` total cap) on 16 GiB-class hosts (`Some(14..=23)`).
-fn uninit_scratch_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = default_on_flag(std::env::var("LARP_DSTORAGE_UNINIT_SCRATCH").ok().as_deref());
-        tracing::info!(
-            on,
-            "dstorage: uninit AlignedBuf scratch & calm 16 GiB 8 MiB retention (LARP_DSTORAGE_UNINIT_SCRATCH=0: alloc_zeroed + 4 MiB cap)"
-        );
-        on
-    })
+#[inline(always)]
+const fn uninit_scratch_enabled() -> bool {
+    true
 }
 
 #[inline]
@@ -514,7 +500,7 @@ fn current_pressure_low() -> bool {
 fn par_large_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = default_on_flag(std::env::var("LARP_DSTORAGE_PAR_LARGE").ok().as_deref());
+        let on = true;
         let ram = total_ram_gib();
         let headroom = larp_gpu::commit_pressure::last_headroom_bytes().map(|b| b >> 30);
         let scale_on = commit_scale_enabled();
@@ -1810,33 +1796,30 @@ fn opt_in_flag(raw: Option<&str>) -> bool {
 /// routes background bulk archive reads through separate handles hinted
 /// `IoPriorityHintLow` (after `larp-more-better` v0.6.1 B8 / `recompdev/tequila` `ae01ee1`).
 fn low_io_priority_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    !on_wine() && *ON.get_or_init(|| default_on_flag(std::env::var("LARP_DSTORAGE_LOW_IO_PRIO").ok().as_deref()))
+    !on_wine()
 }
 
 /// `LARP_DSTORAGE_URGENT_ROADS` (default ON; `0|off|false|no` disables):
 /// breaks virtual-clock ties in favor of higher-priority lanes (`20-tequila 93ae8fc`).
-fn urgent_roads_first() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| default_on_flag(std::env::var("LARP_DSTORAGE_URGENT_ROADS").ok().as_deref()))
+#[inline(always)]
+const fn urgent_roads_first() -> bool {
+    true
 }
 
 /// `LARP_DSTORAGE_DIRECT_PLAIN_MIP` (default ON; `0|off|false|no` disables):
 /// reads plain archive files directly into held `Destination::Buffer` mip memory
 /// with zero bounce copy (`01-vodka 7971c01` / `lmb#219`).
-fn direct_plain_mip_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        default_on_flag(std::env::var("LARP_DSTORAGE_DIRECT_PLAIN_MIP").ok().as_deref())
-    })
+#[inline(always)]
+const fn direct_plain_mip_enabled() -> bool {
+    true
 }
 
 /// `LARP_DSTORAGE_COMMIT_SCALE` (default ON; `0|off|false|no` disables):
 /// tightens `ZlibRamCache` (`192 MiB`) and worker reuse buffers (`160 MiB`)
 /// automatically on `<= 16 GiB` host RAM or tight commit headroom (`W14C-7a`).
-fn commit_scale_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| default_on_flag(std::env::var("LARP_DSTORAGE_COMMIT_SCALE").ok().as_deref()))
+#[inline(always)]
+const fn commit_scale_enabled() -> bool {
+    true
 }
 
 #[inline]
@@ -1857,9 +1840,9 @@ fn lane_tie_order(class: usize, urgent_first: bool) -> usize {
 
 /// `LARP_DSTORAGE_MIP_NORMAL_PRIO` (default ON; `0|off` disables): keeps texture
 /// mip reads and High/Realtime lanes on normal-priority handles.
-fn mip_normal_priority_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| default_on_flag(std::env::var("LARP_DSTORAGE_MIP_NORMAL_PRIO").ok().as_deref()))
+#[inline(always)]
+const fn mip_normal_priority_enabled() -> bool {
+    true
 }
 
 /// `LARP_DSTORAGE_STORE_ZLIB` (strictly opt-in, default OFF; `1|on` enables):
@@ -7391,9 +7374,7 @@ const ZLIB_CACHE_MAX_ENTRIES_PER_SHARD: usize = 4096;
 fn large_zlib_cache_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = default_on_flag(
-            std::env::var("LARP_DSTORAGE_LARGE_ZLIB_CACHE").ok().as_deref(),
-        );
+        let on = true;
         tracing::info!(
             on,
             max_entry_mib = zlib_cache_max_entry_for_host(
@@ -8004,9 +7985,7 @@ fn zlib_ram_cache() -> &'static ZlibRamCache {
         let large_on = large_zlib_cache_enabled();
         reuse::update_budget_for_host(ram, headroom, scale_on);
         update_large_unbuf_cap(ram, headroom, scale_on);
-        let mb = std::env::var("LARP_INFLATE_CACHE_MB")
-            .or_else(|_| std::env::var("LARP_DSTORAGE_ZLIB_CACHE_MB"))
-            .ok()
+        let mb = std::env::var("LARP_INFLATE_CACHE_MB").ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
             .unwrap_or_else(|| default_zlib_cache_mb_scaled(ram, headroom, scale_on))
             .min(2048);
@@ -8018,7 +7997,7 @@ fn zlib_ram_cache() -> &'static ZlibRamCache {
             large_entry = large_on,
             active_shards = zlib_cache_active_shards_for(mb << 20, ram, large_on),
             max_entry_mib = zlib_cache_max_entry_for_host(ram, current_pressure_low(), large_on) >> 20,
-            "dstorage: in-memory second-chance CLOCK zlib chunk cache (LARP_INFLATE_CACHE_MB / LARP_DSTORAGE_ZLIB_CACHE_MB=0 disables; LARP_DSTORAGE_COMMIT_SCALE=0 disables scaling; LARP_DSTORAGE_LARGE_ZLIB_CACHE=0 caps entries at 4 MiB)"
+            "dstorage: in-memory second-chance CLOCK zlib chunk cache (LARP_INFLATE_CACHE_MB=0 disables)"
         );
         ZlibRamCache::new_for_host(mb << 20, ram, large_on)
     })

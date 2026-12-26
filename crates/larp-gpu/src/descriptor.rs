@@ -270,19 +270,9 @@ static SHADER_HEAPS_SHARDS: [HeapRegistryShard; DESC_HEAP_SHARDS] =
 
 /// Whether 16-shard cacheline-padded descriptor-heap registry reads are enabled
 /// (`LARP_DESC_HEAP_SHARDS`, default ON; `0`/`off`/`false`/`no` uses the single lock).
-fn desc_heap_shards_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = !std::env::var("LARP_DESC_HEAP_SHARDS").is_ok_and(|v| {
-            matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
-        });
-        tracing::info!(
-            on,
-            shards = DESC_HEAP_SHARDS,
-            "descriptor: 16-shard cacheline-padded heap registry (LARP_DESC_HEAP_SHARDS)"
-        );
-        on
-    })
+#[inline(always)]
+const fn desc_heap_shards_enabled() -> bool {
+    true
 }
 
 #[inline]
@@ -1724,9 +1714,7 @@ fn patterns_hash_wide_enabled() -> bool {
     #[cold]
     #[inline(never)]
     fn init() -> bool {
-        let on = !std::env::var("LARP_PATTERNS_HASH_WIDE").is_ok_and(|v| {
-            matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
-        });
+        let on = true;
         tracing::info!(
             on,
             "descriptor: 4-lane wide placed-view pattern hash (LARP_PATTERNS_HASH_WIDE)"
@@ -1850,18 +1838,9 @@ const VIEW_TABLE_SPARE: usize = 4;
 
 /// Whether `LARP_VIEWS_TABLE_TRIM` is enabled (default ON; `0`/`off`/`false`/`no`
 /// disables releasing emptied [`ViewList`] pages).
-fn views_table_trim() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = !std::env::var("LARP_VIEWS_TABLE_TRIM").is_ok_and(|v| {
-            matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
-        });
-        tracing::info!(
-            on,
-            "views' table: release emptied pages past {VIEW_TABLE_KEEP} kept + {VIEW_TABLE_SPARE} spare (LARP_VIEWS_TABLE_TRIM, default ON)"
-        );
-        on
-    })
+#[inline(always)]
+const fn views_table_trim() -> bool {
+    true
 }
 
 #[inline]
@@ -2386,18 +2365,9 @@ const VIEW_TAG_CONSOLE_SAMPLER: u32 = 5;
 const VIEW_TAG_PLACED: u32 = 6;
 
 /// Whether `LARP_VIEW_SEQLOCK` is enabled (default ON; `0|off|false|no` disables).
-fn view_seqlock_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = !std::env::var("LARP_VIEW_SEQLOCK").is_ok_and(|v| {
-            matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
-        });
-        tracing::info!(
-            on,
-            "descriptor views: lock-free 256x1024 VIEW_PAGES seqlock (LARP_VIEW_SEQLOCK, default ON)"
-        );
-        on
-    })
+#[inline(always)]
+const fn view_seqlock_enabled() -> bool {
+    true
 }
 
 struct ViewSlot {
@@ -3167,7 +3137,7 @@ fn fast_buf_shape_enabled() -> bool {
     fn init() -> bool {
         static INIT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let on = *INIT.get_or_init(|| {
-            let on = fast_buf_shape_setting(std::env::var("LARP_FAST_BUF_SHAPE").ok().as_deref());
+            let on = true;
             tracing::info!(
                 on,
                 "views: 1-CL standard placed-buffer shape cache (LARP_FAST_BUF_SHAPE)"

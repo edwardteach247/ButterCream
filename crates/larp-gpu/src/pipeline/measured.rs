@@ -90,9 +90,9 @@ fn parse_enabled(raw: Option<&str>) -> bool {
 }
 
 /// `LARP_PSO_STALL_PRIORITY` (default ON; `0`/`off`/`false`/`no` disables).
-pub(super) fn enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| parse_enabled(std::env::var("LARP_PSO_STALL_PRIORITY").ok().as_deref()))
+#[inline(always)]
+pub(super) const fn enabled() -> bool {
+    true
 }
 
 /// `[ranked, served, reserved_ordinary, recorded]` telemetry counters.

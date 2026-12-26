@@ -523,18 +523,9 @@ struct DownsamplePass {
 /// bound again on the same command list with unchanged `write_epoch` and scale
 /// reuses its already-downsampled target in `SHADING_RATE_SOURCE` with zero
 /// barriers, descriptor heap switches, or compute dispatches.
-pub(crate) fn cache_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = !std::env::var("LARP_VRS_CACHE").is_ok_and(|v| {
-            matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
-        });
-        tracing::info!(
-            on,
-            "vrs: per-list rate-image downsample cache (LARP_VRS_CACHE, Atlas Loom C57)"
-        );
-        on
-    })
+#[inline(always)]
+pub(crate) const fn cache_on() -> bool {
+    true
 }
 
 /// `[calls, downsamples, same_list_hits, cross_list_same_frame]`.

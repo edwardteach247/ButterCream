@@ -408,18 +408,9 @@ pub(crate) fn is_direct() -> bool {
 /// `LARP_DIRECT_GRAPHICS_HEAP` (`FN2-MEM.3`, default ON; `0`/`off`/`false`/`no` disables):
 /// enables split ReBAR `GPU_UPLOAD` direct write-through, `cards_own` host RAM reclaim,
 /// and `ID3D12Device13::OpenExistingHeapFromAddress1` (`L0`) constant sub-ranges.
-pub(crate) fn direct_graphics_heap_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = !std::env::var("LARP_DIRECT_GRAPHICS_HEAP").is_ok_and(|v| {
-            matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
-        });
-        tracing::info!(
-            on,
-            "heapfeed: split direct ReBAR / L0 / L1 graphics heap (LARP_DIRECT_GRAPHICS_HEAP)"
-        );
-        on
-    })
+#[inline(always)]
+pub(crate) const fn direct_graphics_heap_enabled() -> bool {
+    true
 }
 
 fn parse_l0_direct(val: Option<&str>) -> bool {
@@ -1872,6 +1863,7 @@ static DIAG_FH_AHEAD_WRITES: AtomicU64 = AtomicU64::new(0);
 #[cfg(feature = "diagnostics")]
 static DIAG_FH_AHEAD_BYTES: AtomicU64 = AtomicU64::new(0);
 
+#[cfg(test)]
 fn parse_selective_rebar(val: Option<&str>) -> bool {
     !val.is_some_and(|v| {
         matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no")
@@ -1883,7 +1875,7 @@ fn parse_selective_rebar(val: Option<&str>) -> bool {
 fn init_selective_rebar_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     let on = *ON.get_or_init(|| {
-        let on = parse_selective_rebar(std::env::var("LARP_AHEAD_SELECTIVE_REBAR").ok().as_deref());
+        let on = true;
         tracing::info!(
             on,
             "fed graphics heap: selective ReBAR for verified 3-buffered Frame Heaps 1-3 during frame-ahead (LARP_AHEAD_SELECTIVE_REBAR)"
@@ -2648,6 +2640,7 @@ const DIRECT_STRIPE_SHIFT_4K: usize = 12;
 const DIRECT_STRIPE_SHIFT_16K: usize = 14;
 const DIRECT_STRIPES: usize = 8192;
 
+#[cfg(test)]
 fn parse_heapfeed_4k_stripe(val: Option<&str>) -> bool {
     !val.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
 }
@@ -2656,7 +2649,7 @@ fn parse_heapfeed_4k_stripe(val: Option<&str>) -> bool {
 fn direct_stripe_shift() -> usize {
     static SHIFT: OnceLock<usize> = OnceLock::new();
     *SHIFT.get_or_init(|| {
-        let on_4k = parse_heapfeed_4k_stripe(std::env::var("LARP_HEAPFEED_4K_STRIPE").ok().as_deref());
+        let on_4k = true;
         let shift = if on_4k {
             DIRECT_STRIPE_SHIFT_4K
         } else {
@@ -3327,20 +3320,14 @@ static FEED_SEQ: AtomicU64 = AtomicU64::new(1);
 static FEED_LANES_COUNT: AtomicUsize = AtomicUsize::new(0);
 static FEED_LANES: Mutex<Vec<Arc<FeedLane>>> = Mutex::new(Vec::new());
 
+#[cfg(test)]
 fn parse_tls_feed_lanes(val: Option<&str>) -> bool {
     !val.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
 }
 
-fn tls_feed_lanes_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = parse_tls_feed_lanes(std::env::var("LARP_TLS_FEED_LANES").ok().as_deref());
-        tracing::info!(
-            on,
-            "fed graphics heap: per-thread 64 KiB staging lanes for <=4 KiB fallback writes (LARP_TLS_FEED_LANES, default ON)"
-        );
-        on
-    })
+#[inline(always)]
+const fn tls_feed_lanes_enabled() -> bool {
+    true
 }
 
 #[repr(align(128))]
@@ -5861,18 +5848,9 @@ mod plan {
     }
 }
 
-fn resolve_uploads_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let raw = std::env::var("LARP_RESOLVE_UPLOADS")
-            .or_else(|_| std::env::var("JAXE_RESOLVE_UPLOADS"))
-            .ok();
-        let on = !raw.as_deref().is_some_and(|v| {
-            matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
-        });
-        tracing::info!(on, "heapfeed: sweep-line upload dedup (LARP_RESOLVE_UPLOADS)");
-        on
-    })
+#[inline(always)]
+const fn resolve_uploads_enabled() -> bool {
+    true
 }
 
 /// Drains queued fed-heap copies for submission `number` so `Host::submit`

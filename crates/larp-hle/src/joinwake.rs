@@ -193,6 +193,7 @@ const fn unfinished_of(word: u32) -> u32 {
 }
 
 /// Parses `RAVANA_JOIN_WATCH` (or fallback `LARP_JOIN_WATCH`): ON unless `0`/`off`/`false`/`no`.
+#[cfg(test)]
 fn parse_watch_enabled(ravana: Option<&str>, larp: Option<&str>) -> bool {
     if ravana.is_some() {
         default_on(ravana)
@@ -202,10 +203,7 @@ fn parse_watch_enabled(ravana: Option<&str>, larp: Option<&str>) -> bool {
 }
 
 fn watch_enabled() -> bool {
-    parse_watch_enabled(
-        std::env::var("RAVANA_JOIN_WATCH").ok().as_deref(),
-        std::env::var("LARP_JOIN_WATCH").ok().as_deref(),
-    )
+    default_on(std::env::var("LARP_JOIN_WATCH").ok().as_deref())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

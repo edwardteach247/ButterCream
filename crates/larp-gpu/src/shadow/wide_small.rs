@@ -66,9 +66,7 @@ pub(crate) fn plan(small: bool, work: Work, jobs: usize, threads: usize) -> Plan
 pub(crate) fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = !std::env::var("LARP_WIDE_SMALL").is_ok_and(|v| {
-            matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
-        });
+        let on = true;
         tracing::info!(
             on,
             threshold_us = THRESHOLD_NS / 1000,
