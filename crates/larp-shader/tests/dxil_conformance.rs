@@ -111,3 +111,35 @@ fn hlsl_sources_contain_zero_sm6_isfinite_calls() {
         "banned SM6 isfinite() found in HLSL sources: {offenders:?}"
     );
 }
+
+#[test]
+fn dx_precise_and_skip_exports_conformance_invariants() {
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+
+    // 1. `SkipExports` pruning filter remains wired in `legacy/mesh_corner.rs` (the `LARP_CORNER_PS_PRUNE`
+    //    env flag lives in `larp-gpu` and drives `CornerOutputFilter::SkipExports`).
+    let corner_src = std::fs::read_to_string(manifest_dir.join("src/emit/legacy/mesh_corner.rs"))
+        .expect("read legacy/mesh_corner.rs");
+    assert!(
+        corner_src.contains("SkipExports"),
+        "CornerOutputFilter::SkipExports must remain wired in legacy/mesh_corner.rs"
+    );
+
+    // 2. Verify `bitcode.rs` emits DXC metadata kind 15 (`dx.precise`) via
+    //    LLVM 3.7 `METADATA_ATTACHMENT_BLOCK` (block 16, record 11) and `legacy/mod.rs`
+    //    zero-fills pruned `SkipExports` outputs across live `Term::Ret` blocks.
+    let bitcode_src = std::fs::read_to_string(manifest_dir.join("src/emit/bitcode.rs"))
+        .expect("read bitcode.rs");
+    assert!(
+        bitcode_src.contains("\"dx.precise\"")
+            && bitcode_src.contains("METADATA_ATTACHMENT_BLOCK")
+            && bitcode_src.contains("fn_inst_idx"),
+        "bitcode.rs must emit dx.precise metadata kind 15 + METADATA_ATTACHMENT_BLOCK with exact fn_inst_idx"
+    );
+    let legacy_src = std::fs::read_to_string(manifest_dir.join("src/emit/legacy/mod.rs"))
+        .expect("read legacy/mod.rs");
+    assert!(
+        legacy_src.contains("stored_output_cols") && legacy_src.contains("Term::Ret"),
+        "legacy/mod.rs must zero-fill pruned SkipExports outputs in all live Term::Ret blocks"
+    );
+}

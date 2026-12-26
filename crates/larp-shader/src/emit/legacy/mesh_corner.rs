@@ -193,9 +193,11 @@ pub enum CornerOutputFilter {
     /// 0-based `OSG1` indices appear in this strictly sorted, deduplicated list.
     KeepOutputs(Vec<u8>),
     /// Keep `osg_keep` generic elements in `OSG1` for strict D3D12 `VS.OSG1 ⊇ PS.ISG1`
-    /// linkage, while dropping Pass-B computation and live `storeOutput` exports for
-    /// `skip_exports` (generic elements declared in `PS.ISG1` with `ReadWriteMask == 0`).
-    /// The culled off-screen vertex block still writes constant zeros to keep `OSG1` valid.
+    /// linkage, while dropping Pass-B computation for `skip_exports` (generic elements
+    /// declared in `PS.ISG1` with `ReadWriteMask == 0`). Both live vertex return blocks
+    /// and the culled off-screen vertex block emit constant zeros for `skip_exports` via
+    /// [`super::emit_culled_outputs`] so every declared `OSG1` output is written on all
+    /// control-flow paths (zero unwritten-output UB).
     SkipExports {
         osg_keep: Vec<u8>,
         skip_exports: Vec<u8>,
@@ -3762,6 +3764,94 @@ mod tests {
                 v.validate(&mut cm_pos.vertex.dxil).expect("validate PositionOnly");
                 v.validate(&mut cm_tc1.vertex.dxil).expect("validate KeepOutputs([2])");
                 v.validate(&mut cm_skip.vertex.dxil).expect("validate SkipExports");
+            }
+            // Verify `SkipExports` writes EVERY `OSG1` output (including skipped `id=2`,
+            // `TEXCOORD1`) on BOTH the live vertex path AND the culled `emit_degenerate` path
+            // (`c8de6dc0` UB fix: zero unwritten `OSG1` outputs on live vertices!).
+            {
+                let mut s = Shader::new(false);
+                s.outputs = vec![
+                    SigElement {
+                        name: "SV_Position".into(),
+                        index: 0,
+                        kind: 3,
+                        comp: 9,
+                        interp: 4,
+                        row: Some(0),
+                        col: 0,
+                        cols: 4,
+                        usage: 0xF,
+                        half: false,
+                    },
+                    SigElement {
+                        name: "TEXCOORD".into(),
+                        index: 0,
+                        kind: 0,
+                        comp: 9,
+                        interp: 2,
+                        row: Some(1),
+                        col: 0,
+                        cols: 4,
+                        usage: 0xF,
+                        half: false,
+                    },
+                    SigElement {
+                        name: "TEXCOORD".into(),
+                        index: 1,
+                        kind: 0,
+                        comp: 9,
+                        interp: 2,
+                        row: Some(2),
+                        col: 0,
+                        cols: 2,
+                        usage: 0x3,
+                        half: false,
+                    },
+                ];
+                let (_fp, _corner, _g, _pa, _mid, degen, _culled) = emit_entry(&mut s, 8);
+                let live_ret = s.m.new_block();
+                // Simulate Pass B writing `SV_Position` (id=0) and `TEXCOORD0` (id=1),
+                // while `SkipExports` dropped Pass B's computation & exports for `TEXCOORD1` (id=2).
+                let f1 = s.m.f32(1.0_f32.to_bits());
+                let r0 = s.m.i32(0);
+                for id in [0u32, 1u32] {
+                    let id_v = s.m.i32(id);
+                    for col in 0..4u8 {
+                        let cv = s.m.i8(col);
+                        s.op(live_ret, "storeOutput.f32", Attr::NoUnwind, s.t.void, 5, &[id_v, r0, cv, f1]);
+                    }
+                }
+                s.m.terminate(live_ret, Term::Ret);
+                s.m.terminate(_pa, Term::Br(live_ret));
+                s.m.terminate(_mid, Term::Br(degen));
+                // Before `emit_culled_outputs`, id=2 cols 0..2 are missing on live vertices.
+                let before = s.m.stored_output_cols();
+                assert!(!before.contains(&(2, 0)) && !before.contains(&(2, 1)));
+                assert!(!s.m.block_stored_output_cols(live_ret).contains(&(2, 0)));
+                assert!(!s.m.block_stored_output_cols(live_ret).contains(&(2, 1)));
+                emit_culled_outputs(&mut s, degen);
+                s.m.terminate(degen, Term::Ret);
+                // After `emit_culled_outputs`, BOTH `live_ret` and `degen` must store constant 0.0
+                // to id=2 cols 0..2 so `SkipExports` never leaves OSG1 registers undefined on live
+                // vertices.
+                let live_cols = s.m.block_stored_output_cols(live_ret);
+                let degen_cols = s.m.block_stored_output_cols(degen);
+                for col in 0..2u8 {
+                    assert!(
+                        live_cols.contains(&(2, col)),
+                        "SkipExports id=2 col={col} must be written in live_ret: {live_cols:?}"
+                    );
+                    assert!(
+                        degen_cols.contains(&(2, col)),
+                        "SkipExports id=2 col={col} must be written in degen: {degen_cols:?}"
+                    );
+                }
+                let mut dxil = s.finish();
+                if let Some(vp) = Validator::default_path() {
+                    let mut v = Validator::load(Some(&vp)).unwrap();
+                    v.validate(&mut dxil)
+                        .expect("dxil.dll must validate SkipExports live-zero-filled VS");
+                }
             }
         });
     }

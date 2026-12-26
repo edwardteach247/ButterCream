@@ -1973,6 +1973,110 @@ impl Module {
         }
     }
 
+    /// Returns every `(output_sig_id, col)` written by any `dx.op.storeOutput.*`
+    /// call currently present in the module.
+    pub(crate) fn stored_output_cols(&self) -> BTreeSet<(u32, u8)> {
+        let mut out = BTreeSet::new();
+        for blk in &self.blocks {
+            for &i in &blk.body {
+                if let Op::Call(f, args) = &self.insts[i as usize].op
+                    && self.funcs[*f as usize].name.starts_with("dx.op.storeOutput.")
+                    && let (Some(&sig_v), Some(&col_v)) = (args.get(1), args.get(3))
+                    && let (Some(sig_id), Some(col)) = (self.int_value(sig_v), self.int_value(col_v))
+                    && let (Ok(sig_id), Ok(col)) = (u32::try_from(sig_id), u8::try_from(col))
+                {
+                    out.insert((sig_id, col));
+                }
+            }
+        }
+        out
+    }
+
+    #[cfg(test)]
+    pub(crate) fn block_stored_output_cols(&self, blk: usize) -> BTreeSet<(u32, u8)> {
+        let mut out = BTreeSet::new();
+        for &i in &self.blocks[blk].body {
+            if let Op::Call(f, args) = &self.insts[i as usize].op
+                && self.funcs[*f as usize].name.starts_with("dx.op.storeOutput.")
+                && let (Some(&sig_v), Some(&col_v)) = (args.get(1), args.get(3))
+                && let (Some(sig_id), Some(col)) = (self.int_value(sig_v), self.int_value(col_v))
+                && let (Ok(sig_id), Ok(col)) = (u32::try_from(sig_id), u8::try_from(col))
+            {
+                out.insert((sig_id, col));
+            }
+        }
+        out
+    }
+
+    /// Returns the backward dataflow cone of `self.strict_outputs` (`SV_Position`,
+    /// `SV_ClipDistance`, `SV_CullDistance`, `SV_Depth*`) and explicit `self.strict_insts`
+    /// (`keep_strict`) that require `!dx.precise` metadata so drivers (`nvgpucomp64` /
+    /// `amdxc64`) cannot contract `FFMA` or reassociate position/depth math differently
+    /// between Z-prepass (`PositionOnly`) and color-pass shaders (`c8de6dc0`).
+    pub(super) fn precise_fp_insts(&self) -> Vec<bool> {
+        if self.strict_outputs.is_empty() && self.strict_insts.is_empty() {
+            return Vec::new();
+        }
+        let mut precise = vec![false; self.insts.len()];
+        let mut work: Vec<u32> = Vec::new();
+        let mark = |v: V, precise: &mut [bool], work: &mut Vec<u32>| {
+            if let V::Inst(idx) = v
+                && !precise[idx as usize]
+            {
+                precise[idx as usize] = true;
+                work.push(idx);
+            }
+        };
+        for &i in &self.strict_insts {
+            if let Some(slot) = precise.get_mut(i as usize)
+                && !*slot
+            {
+                *slot = true;
+                work.push(i);
+            }
+        }
+        let mut has_stores = false;
+        for blk in &self.blocks {
+            for &i in &blk.body {
+                match &self.insts[i as usize].op {
+                    Op::Store(..) => has_stores = true,
+                    Op::Call(f, args) if !self.strict_outputs.is_empty() => {
+                        let name = self.funcs[*f as usize].name.as_str();
+                        if (name.starts_with("dx.op.storeOutput.")
+                            || name.starts_with("dx.op.storeVertexOutput."))
+                            && let Some(&sig_v) = args.get(1)
+                            && let Some(sig_id) = self.int_value(sig_v)
+                            && u32::try_from(sig_id)
+                                .ok()
+                                .is_some_and(|id| self.strict_outputs.contains(&id))
+                            && let Some(&val) = args.get(4)
+                        {
+                            mark(val, &mut precise, &mut work);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut seeded_lds = false;
+        while let Some(i) = work.pop() {
+            if matches!(self.insts[i as usize].op, Op::Load(..)) && has_stores && !seeded_lds {
+                seeded_lds = true;
+                for blk in &self.blocks {
+                    for &s in &blk.body {
+                        if let Op::Store(_, val) = self.insts[s as usize].op {
+                            mark(val, &mut precise, &mut work);
+                        }
+                    }
+                }
+            }
+            for_each_operand(&self.insts[i as usize].op, |v| {
+                mark(v, &mut precise, &mut work);
+            });
+        }
+        precise
+    }
+
     pub(super) fn strict_fp_insts(&self) -> Vec<bool> {
         let mut strict = vec![false; self.insts.len()];
         for &i in &self.strict_insts {
@@ -2967,8 +3071,58 @@ impl Module {
         }
         w.exit();
 
+        let precise_fp = self.precise_fp_insts();
+        // DXIL `!dx.precise` attachment eligibility: non-void float/half/double `dx.op.*`
+        // calls (e.g. `FMad`, `unary`, `binary`, `dot*`, `loadInput`) and float/half/double
+        // binary ops (`fadd`/`fsub`/`fmul`/`fdiv`) in the `precise_fp` backward cone.
+        let is_precise_inst = |i: u32| -> bool {
+            if !precise_fp.get(i as usize).copied().unwrap_or(false) {
+                return false;
+            }
+            let inst = &self.insts[i as usize];
+            if !matches!(
+                self.types[inst.ty.0 as usize],
+                TypeDef::Float | TypeDef::Half | TypeDef::Double
+            ) {
+                return false;
+            }
+            match &inst.op {
+                Op::Call(f, _) => self.funcs[*f as usize].name.starts_with("dx.op."),
+                Op::Bin(op, _, _) => matches!(op, Bin::Add | Bin::Sub | Bin::Mul | Bin::SDiv),
+                _ => false,
+            }
+        };
+        let needs_precise_md = !precise_fp.is_empty()
+            && self
+                .blocks
+                .iter()
+                .flat_map(|b| b.body.iter())
+                .any(|&i| is_precise_inst(i));
+        let existing_i32_ty = self
+            .ty_i32
+            .or_else(|| self.type_ids.get(&TypeDef::Int(32)).copied().map(Ty));
+        let (precise_i32_ty, extra_i32_ty) = if needs_precise_md {
+            match existing_i32_ty {
+                Some(t) => (Some(t), false),
+                None => (Some(Ty(self.types.len() as u32)), true),
+            }
+        } else {
+            (None, false)
+        };
+        let (precise_one_const, extra_one_const) = if let Some(t) = precise_i32_ty {
+            match self.const_ids.get(&(t, Const::Int(1))).copied() {
+                Some(id) => (Some(id), false),
+                None => (Some(self.consts.len() as u32), true),
+            }
+        } else {
+            (None, false)
+        };
+
         w.enter(TYPE_BLOCK, 4);
-        w.record(1, &[self.types.len() as u64]);
+        w.record(
+            1,
+            &[(self.types.len() + usize::from(extra_i32_ty)) as u64],
+        );
         for t in &self.types {
             match t {
                 TypeDef::Void => w.record(2, &[]),
@@ -2997,6 +3151,9 @@ impl Module {
                     w.record(21, &r);
                 }
             }
+        }
+        if extra_i32_ty {
+            w.record(7, &[32]);
         }
         w.exit();
 
@@ -3075,6 +3232,12 @@ impl Module {
                 }
             }
         }
+        if extra_one_const && let Some(t) = precise_i32_ty {
+            if current != Some(t) {
+                w.record(1, &[u64::from(t.0)]);
+            }
+            w.record(4, &[signed(1)]);
+        }
         w.exit();
 
         // Phis nothing reads are left out (one register per phi makes many).
@@ -3143,7 +3306,7 @@ impl Module {
         let from = |b: usize| fold[b].map_or(pos[b], |(p, _)| pos[p]);
 
         // Instruction value ids, in layout order.
-        let base = funcs + self.consts.len() as u32;
+        let base = funcs + self.consts.len() as u32 + u32::from(extra_one_const);
         let mut ids = vec![u32::MAX; self.insts.len()];
         let mut next = base;
         for b in layout.iter().map(|&b| &self.blocks[b]) {
@@ -3179,6 +3342,15 @@ impl Module {
                 }
             }
         }
+        let precise_md_id = if let (Some(t), Some(one_cid)) = (precise_i32_ty, precise_one_const) {
+            let val_md = self.mds.len() as u64;
+            w.record(2, &[u64::from(t.0), u64::from(funcs + one_cid)]);
+            let node_md = val_md + 1;
+            w.record(3, &[val_md + 1]);
+            Some(node_md)
+        } else {
+            None
+        };
         for (name, nodes) in &self.named {
             w.record_bytes(4, &[], name.as_bytes());
             r.clear();
@@ -3203,6 +3375,9 @@ impl Module {
             "nonnull",
             "dereferenceable",
             "dereferenceable_or_null",
+            "dx.temp",
+            "dx.precise",
+            "dx.dbg.varlayout",
         ]
         .into_iter()
         .enumerate()
@@ -3227,6 +3402,8 @@ impl Module {
         w.enter(FUNCTION_BLOCK, 4);
         w.record(1, &[layout.len() as u64]);
         let mut inst_id = base;
+        let mut fn_inst_idx = 0u64;
+        let mut precise_attach: Vec<u64> = Vec::new();
         for &cur_blk in &layout {
             let b = &self.blocks[cur_blk];
             for &i in b.phis.iter().filter(|&&i| live[i as usize]).chain(&b.body) {
@@ -3316,6 +3493,10 @@ impl Module {
                         w.record(46, &[rel(*p), rel(*c), rel(*n), 0, 6, 1, 6, 0]);
                     }
                 }
+                if precise_md_id.is_some() && is_precise_inst(i) {
+                    precise_attach.push(fn_inst_idx);
+                }
+                fn_inst_idx += 1;
                 if !self.is_void(inst.ty) {
                     inst_id += 1;
                 }
@@ -3329,6 +3510,16 @@ impl Module {
                     w.record(11, &[target(t), target(f), u64::from(inst_id - a)]);
                 }
             }
+            fn_inst_idx += 1;
+        }
+        if let Some(md_id) = precise_md_id
+            && !precise_attach.is_empty()
+        {
+            w.enter(METADATA_ATTACHMENT_BLOCK, 3);
+            for &idx in &precise_attach {
+                w.record(11, &[idx, MD_KIND_DX_PRECISE, md_id]);
+            }
+            w.exit();
         }
         w.exit();
         w.exit();
@@ -3343,7 +3534,9 @@ const CONSTANTS_BLOCK: u64 = 11;
 const FUNCTION_BLOCK: u64 = 12;
 const VALUE_SYMTAB_BLOCK: u64 = 14;
 const METADATA_BLOCK: u64 = 15;
+const METADATA_ATTACHMENT_BLOCK: u64 = 16;
 const TYPE_BLOCK: u64 = 17;
+const MD_KIND_DX_PRECISE: u64 = 15;
 
 /// Calls `f` with every value `op` reads, in operand order.
 fn for_each_operand(op: &Op, mut f: impl FnMut(V)) {
@@ -3639,5 +3832,202 @@ mod tests {
         m.single_latches(true);
         let bytes = m.write();
         assert!(bytes.starts_with(b"BC\xC0\xDE"));
+    }
+
+    /// Minimal LLVM 3.7 bitstream reader verifying `METADATA_BLOCK` kind `"dx.precise"`
+    /// and `FUNCTION_BLOCK -> METADATA_ATTACHMENT_BLOCK` (block 16, record 11) records.
+    fn decode_precise_attachments(bc: &[u8]) -> (Option<u64>, Vec<(u64, u64, u64)>) {
+        struct Reader<'a> {
+            b: &'a [u8],
+            pos: usize,
+        }
+        impl<'a> Reader<'a> {
+            fn read(&mut self, n: u32) -> u64 {
+                let mut v = 0u64;
+                for i in 0..n {
+                    let byte = self.b[self.pos / 8];
+                    v |= u64::from((byte >> (self.pos % 8)) & 1) << i;
+                    self.pos += 1;
+                }
+                v
+            }
+            fn vbr(&mut self, w: u32) -> u64 {
+                let mut v = 0u64;
+                let mut shift = 0u32;
+                let hi = 1u64 << (w - 1);
+                loop {
+                    let c = self.read(w);
+                    v |= (c & (hi - 1)) << shift;
+                    if c & hi == 0 {
+                        return v;
+                    }
+                    shift += w - 1;
+                }
+            }
+            fn align32(&mut self) {
+                let rem = self.pos % 32;
+                if rem != 0 {
+                    self.pos += 32 - rem;
+                }
+            }
+        }
+        fn walk(
+            r: &mut Reader<'_>,
+            bid: u64,
+            w: u32,
+            end: usize,
+            precise_kind: &mut Option<u64>,
+            attaches: &mut Vec<(u64, u64, u64)>,
+        ) {
+            while r.pos < end {
+                let code = r.read(w);
+                match code {
+                    0 => {
+                        r.align32();
+                        return;
+                    }
+                    1 => {
+                        let sub = r.vbr(8);
+                        let sw = r.vbr(4) as u32;
+                        r.align32();
+                        let words = r.read(32) as usize;
+                        let sub_end = r.pos + words * 32;
+                        if matches!(sub, 8 | 12 | 15 | 16) {
+                            walk(r, sub, sw, sub_end, precise_kind, attaches);
+                        }
+                        r.pos = sub_end;
+                    }
+                    3 => {
+                        let rc = r.vbr(6);
+                        let nops = r.vbr(6) as usize;
+                        let ops: Vec<u64> = (0..nops).map(|_| r.vbr(6)).collect();
+                        if bid == 15 && rc == 6 && ops.len() > 1 {
+                            let name: Vec<u8> = ops[1..].iter().map(|&x| x as u8).collect();
+                            if name == b"dx.precise" {
+                                *precise_kind = Some(ops[0]);
+                            }
+                        } else if bid == 16 && rc == 11 && ops.len() >= 3 {
+                            attaches.push((ops[0], ops[1], ops[2]));
+                        }
+                    }
+                    _ => panic!("unexpected abbrev code {code} in larp-shader bitstream"),
+                }
+            }
+        }
+        assert!(bc.starts_with(b"BC\xC0\xDE"));
+        let mut r = Reader { b: bc, pos: 32 };
+        let mut kind = None;
+        let mut attaches = Vec::new();
+        walk(&mut r, 0, 2, bc.len() * 8, &mut kind, &mut attaches);
+        (kind, attaches)
+    }
+
+    #[test]
+    fn dx_precise_metadata_attachment_validates_with_dxil_dll_multi_block() {
+        use super::super::container::SigElement;
+        use super::super::shader::Shader;
+        use super::super::validator::Validator;
+
+        // Multi-block VS: `SV_Position` (strict output 0) computed via `loadInput`,
+        // `fmul` + `fadd`, and `dx.op.tertiary.f32(FMad)` across two blocks (proving
+        // `fn_inst_idx` accounts for void instructions + terminators), while `TEXCOORD0`
+        // (non-strict output 1) uses separate arithmetic that must NOT be marked precise.
+        let mut s = Shader::new(false);
+        s.inputs = vec![SigElement {
+            name: "SV_VertexID".into(),
+            index: 0,
+            kind: 1,
+            comp: 5,
+            interp: 0,
+            row: Some(0),
+            col: 0,
+            cols: 1,
+            usage: 1,
+            half: false,
+        }];
+        s.outputs = vec![
+            SigElement {
+                name: "SV_Position".into(),
+                index: 0,
+                kind: 3,
+                comp: 9,
+                interp: 4,
+                row: Some(0),
+                col: 0,
+                cols: 4,
+                usage: 0xF,
+                half: false,
+            },
+            SigElement {
+                name: "TEXCOORD".into(),
+                index: 0,
+                kind: 0,
+                comp: 9,
+                interp: 2,
+                row: Some(1),
+                col: 0,
+                cols: 4,
+                usage: 0xF,
+                half: false,
+            },
+        ];
+        let e = s.entry;
+        let b1 = s.m.new_block();
+        let undef = s.m.undef(s.t.i32);
+        let z0 = s.m.i32(0);
+        let c0 = s.m.i8(0);
+        let vid = s.op(e, "loadInput.i32", Attr::ReadNone, s.t.i32, 4, &[z0, z0, c0, undef]);
+        let vf = s.m.cast(e, Cast::UiToFp, vid, s.t.f32);
+        let two = s.m.f32(2.0_f32.to_bits());
+        let half = s.m.f32(0.5_f32.to_bits());
+        let one = s.m.f32(1.0_f32.to_bits());
+        // Strict SV_Position path across block boundary:
+        let pos_mul = s.m.bin(e, Bin::Mul, vf, two);
+        s.m.terminate(e, Term::Br(b1));
+        let pos_add = s.m.bin(b1, Bin::Add, pos_mul, half);
+        let pos_fmad = s.op(
+            b1,
+            "tertiary.f32",
+            Attr::ReadNone,
+            s.t.f32,
+            46,
+            &[pos_add, half, one],
+        );
+        // Non-strict TEXCOORD0 path:
+        let tex_mul = s.m.bin(b1, Bin::Mul, vf, half);
+        let tex_add = s.m.bin(b1, Bin::Add, tex_mul, one);
+        let id0 = s.m.i32(0);
+        let id1 = s.m.i32(1);
+        for (col, val) in [pos_fmad, pos_add, pos_mul, one].into_iter().enumerate() {
+            let cv = s.m.i8(col as u8);
+            s.op(b1, "storeOutput.f32", Attr::NoUnwind, s.t.void, 5, &[id0, z0, cv, val]);
+        }
+        for (col, val) in [tex_add, tex_mul, half, one].into_iter().enumerate() {
+            let cv = s.m.i8(col as u8);
+            s.op(b1, "storeOutput.f32", Attr::NoUnwind, s.t.void, 5, &[id1, z0, cv, val]);
+        }
+        s.m.terminate(b1, Term::Ret);
+        let mut dxil = s.finish();
+
+        // Extract DXIL bitcode from container and verify METADATA_ATTACHMENT records.
+        let container = crate::dxbc::Container::parse(&dxil).expect("parse DXBC");
+        let part = container.part(crate::dxbc::FourCC::DXIL).expect("DXIL part");
+        let bc_off = u32::from_le_bytes(part.data[16..20].try_into().unwrap()) as usize + 8;
+        let (kind, attaches) = decode_precise_attachments(&part.data[bc_off..]);
+        assert_eq!(kind, Some(MD_KIND_DX_PRECISE), "dx.precise kind must be id 15");
+        assert!(
+            attaches.len() >= 3,
+            "expected >=3 !dx.precise attachments on SV_Position mul/add/FMad, got {attaches:?}"
+        );
+        assert!(
+            attaches.iter().all(|&(_, k, _)| k == MD_KIND_DX_PRECISE),
+            "every attachment must use kind 15 (dx.precise): {attaches:?}"
+        );
+
+        let vp = Validator::default_path().expect("dxil.dll not found");
+        let mut validator = Validator::load(Some(&vp)).expect("load dxil.dll");
+        validator
+            .validate(&mut dxil)
+            .expect("dxil.dll must validate VS with !dx.precise METADATA_ATTACHMENT");
     }
 }

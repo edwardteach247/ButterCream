@@ -227,10 +227,57 @@ pub fn with_config<R>(cfg: LegacyShaderConfig, f: impl FnOnce() -> R) -> R {
 /// Writes finite off-screen `(-2.0, -2.0, -2.0, 1.0)` for `SV_Position` and zeros
 /// for all other output elements/columns into `block` (does not terminate `block`).
 /// Never emits QNAN.
+///
+/// Also closes `SkipExports` UB (`c8de6dc0`): any `(id, col)` declared in `s.outputs`
+/// that has zero live `storeOutput` writes anywhere in the module (e.g. generic `OSG1`
+/// elements retained for strict `VS.OSG1 ⊇ PS.ISG1` linkage while Pass-B computation
+/// was pruned) gets a constant-zero `storeOutput` emitted into every live `Term::Ret`
+/// block (`b != block`) so no declared `OSG1` output is left unwritten on live vertices.
 pub(crate) fn emit_culled_outputs(s: &mut Shader, block: usize) {
     let f_zero = s.m.f32(0);
     let i_zero = s.m.i32(0);
     let cull_pos = CULL_POS_BITS.map(|bits| s.m.f32(bits));
+
+    // Close `SkipExports` UB on live vertices before writing `block` (`emit_degenerate`):
+    // emit constant zero `storeOutput` in every live `Term::Ret` block for any declared
+    // `(id, col)` that currently has zero `storeOutput` writes in `s.m`.
+    let live_ret_blocks: Vec<usize> = (0..s.m.block_count())
+        .filter(|&b| b != block && matches!(s.m.term(b), Some(Term::Ret)))
+        .collect();
+    if !live_ret_blocks.is_empty() {
+        let written = s.m.stored_output_cols();
+        let count = s.outputs.len();
+        for id in 0..count {
+            let (comp, cols) = (s.outputs[id].comp, s.outputs[id].cols);
+            let is_float = comp == 9;
+            let name = if is_float {
+                "storeOutput.f32"
+            } else {
+                "storeOutput.i32"
+            };
+            let val = if is_float { f_zero } else { i_zero };
+            let id_v = s.m.i32(id as u32);
+            let row0 = s.m.i32(0);
+            for col in 0..cols {
+                if written.contains(&(id as u32, col)) {
+                    continue;
+                }
+                s.outputs[id].usage |= 1u8 << col;
+                let col_v = s.m.i8(col);
+                for &ret_blk in &live_ret_blocks {
+                    s.op(
+                        ret_blk,
+                        name,
+                        super::bitcode::Attr::NoUnwind,
+                        s.t.void,
+                        5,
+                        &[id_v, row0, col_v, val],
+                    );
+                }
+            }
+        }
+    }
+
     let count = s.outputs.len();
     for id in 0..count {
         let (kind, comp, cols) = {
