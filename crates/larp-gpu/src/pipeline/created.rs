@@ -309,7 +309,8 @@ pub(crate) fn note(key: &str, record: &Record, shaders: &[Arc<Shader>]) {
         if !prewarm_hashes.is_empty() {
             prewarm_hashes.sort_unstable();
             prewarm_hashes.dedup();
-            let _ = super::make::queue_stream_prewarm(&prewarm_hashes);
+            let self_key = CompactKey16::parse(key).0;
+            let _ = super::make::queue_stream_prewarm_excluding(&prewarm_hashes, Some(self_key));
         }
     }
 }
@@ -1238,6 +1239,7 @@ impl<'a> ListedShaders<'a> {
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn resolve(&mut self, stage: &'static str, short: &str) -> Option<Arc<Shader>> {
         if short.len() != 16 || !short.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
             return None;
@@ -1647,6 +1649,7 @@ pub(crate) struct Listed {
     /// Stage and container hash, as `Shader` has them.
     pub(crate) shaders: Vec<(&'static str, String)>,
     /// A stream's subobjects, type and data; `None` if it was no stream.
+    #[cfg_attr(not(test), allow(dead_code))]
     state: Option<Vec<(u32, Vec<u8>)>>,
 }
 
@@ -1717,6 +1720,7 @@ pub(crate) fn prepare_at<'a>(bytes: &'a [u8], entry: &PipelineIdxEntry) -> Optio
     prepare_listed_body(bytes.get(start..end)?)
 }
 
+#[cfg(test)]
 impl Listed {
     fn graphics_raw(&self) -> Option<GraphicsState> {
         let mut graphics = GraphicsState::default();

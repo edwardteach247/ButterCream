@@ -5665,8 +5665,11 @@ mod partial_unmap_tests {
         }
     }
 
+    static PARTIAL_UNMAP_TEST_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn overlap_left_entries_are_evicted_when_partial_unmap_enabled() {
+        let _serial = PARTIAL_UNMAP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let origin = 0x0000_0040_5EED_0000u64;
         assert!(!crate::mips::is_handle(origin));
         let addr_a = origin;
@@ -5741,6 +5744,7 @@ mod partial_unmap_tests {
 
     #[test]
     fn mip_handle_release_never_evicts_neighboring_handles() {
+        let _serial = PARTIAL_UNMAP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let h_prev = 0x4000_0000_7E57_013Fu64;
         let h_free = 0x4000_0000_7E57_0140u64;
         assert!(crate::mips::is_handle(h_prev));
@@ -6587,6 +6591,9 @@ fn feed_made(
         detile_jobs(tiled);
         0
     } else {
+        if matches!(fill, Fill::Video { .. }) && !check_on() {
+            VIDEO_DIRECT_DETILE_FALLBACKS.fetch_add(1, Relaxed);
+        }
         with_runs(address, size, &runs, Reader::Object, detile_jobs).1
     };
     let uploaded = fed.len();
@@ -6628,14 +6635,17 @@ fn feed_made(
 
 static VIDEO_DIRECT_DETILE_HITS: AtomicU64 = AtomicU64::new(0);
 static VIDEO_DIRECT_DETILE_BYTES: AtomicU64 = AtomicU64::new(0);
+static VIDEO_DIRECT_DETILE_FALLBACKS: AtomicU64 = AtomicU64::new(0);
 
-/// Stage 0 counters for zero-copy synchronous video-plane detiling directly into
-/// upload buffers (eliminates `~6.5 MB/f` thread-local `READ` plane copies).
-#[cfg(test)]
-pub(crate) fn video_direct_detile_stats() -> (u64, u64) {
+/// Stage 0 counters `(hits, bytes, fallbacks)` for zero-copy synchronous
+/// video-plane detiling directly into upload buffers (eliminates `~6.5 MB/f`
+/// thread-local `READ` plane copies).
+#[cfg(any(feature = "diagnostics", test))]
+pub(crate) fn video_direct_detile_stats() -> (u64, u64, u64) {
     (
         VIDEO_DIRECT_DETILE_HITS.load(Relaxed),
         VIDEO_DIRECT_DETILE_BYTES.load(Relaxed),
+        VIDEO_DIRECT_DETILE_FALLBACKS.load(Relaxed),
     )
 }
 
@@ -6660,6 +6670,7 @@ fn note_video_direct_detile(bytes: usize) {
             video_direct_detile_hits = hits,
             video_direct_detile_bytes = total_bytes,
             video_direct_detile_mb = format_args!("{:.1}", total_bytes as f64 / (1024.0 * 1024.0)),
+            video_direct_detile_fallbacks = VIDEO_DIRECT_DETILE_FALLBACKS.load(Relaxed),
             "texevents: video-plane direct-to-upload detile active"
         );
     }
@@ -7827,10 +7838,12 @@ pub(crate) fn report(frames: f64) {
         NOT_MADE.load(Relaxed),
         MADE_UNLIKE.load(Relaxed),
     );
+    let (vd_hits, vd_bytes, vd_fallbacks) = video_direct_detile_stats();
     tracing::debug!(
         "  texture events per frame, video planes (tex_bink_writeback_frame_planes): write-backs {:.2}, of them of the \
          same set as the player's last {:.2}; planes uploaded {:.2}, into the textures placed views show {:.2} \
-         ({:.2} MB) and into the title's own objects {:.2} ({:.2} MB), {:.2} ms in the write-backs; planes with no \
+         ({:.2} MB) and into the title's own objects {:.2} ({:.2} MB), {:.2} ms in the write-backs; direct-to-upload \
+         detile hits {} ({:.1} MB, fallbacks {}); planes with no \
          texture at their address {:.2} (expected 0); textures at a plane not uploaded (no host copy yet, \
          no console layout, or written by the host): placed views' {:.2}, the title's objects' {:.2}; write-backs \
          that did nothing: no plane textures of its own (player+408) {:.2}, not playing (player+452) {:.2}, set \
@@ -7843,6 +7856,9 @@ pub(crate) fn report(frames: f64) {
         per(VIDEO_TEXTURES + 1),
         mb(VIDEO_BYTES + 1),
         c[VIDEO_US] as f64 / 1e3 / frames,
+        vd_hits,
+        vd_bytes as f64 / (1024.0 * 1024.0),
+        vd_fallbacks,
         per(VIDEO_NO_TEXTURE),
         per(VIDEO_LEFT),
         per(VIDEO_LEFT + 1),
@@ -9437,10 +9453,11 @@ mod arena_tests {
         assert!(!video_direct_detile_eligible(&[(0, 4097)], 4096));
         assert!(!video_direct_detile_eligible(&[(u64::MAX - 4, 8)], 4096));
 
-        let (hits_before, bytes_before) = video_direct_detile_stats();
+        let (hits_before, bytes_before, fb_before) = video_direct_detile_stats();
         note_video_direct_detile(3_300_000);
-        let (hits_after, bytes_after) = video_direct_detile_stats();
+        let (hits_after, bytes_after, fb_after) = video_direct_detile_stats();
         assert_eq!(hits_after, hits_before + 1);
         assert_eq!(bytes_after, bytes_before + 3_300_000);
+        assert_eq!(fb_after, fb_before);
     }
 }

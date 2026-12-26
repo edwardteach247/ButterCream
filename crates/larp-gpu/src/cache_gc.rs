@@ -125,8 +125,9 @@ impl CacheGcIndex {
 
     pub(crate) fn from_live(live: &KeySet) -> Self {
         let mut idx = Self::with_capacity(live.len());
+        let prev = global_index().read().unwrap_or_else(|e| e.into_inner());
         for &key in live {
-            let prev_size = lookup_binary(&key).map_or(0, |m| m.size);
+            let prev_size = prev.get(&key).map_or(0, |m| m.size);
             idx.insert(key, BinaryMeta { size: prev_size, live: true });
         }
         idx
@@ -214,6 +215,21 @@ pub fn note_indexed_batch<'a>(keys: impl IntoIterator<Item = &'a [u8; 16]>) {
         if !idx.contains_key(&key) {
             idx.insert(key, BinaryMeta { size: 0, live: true });
         }
+    }
+}
+
+/// Bulk-seeds `binaries_by_key` with known byte sizes (e.g. `PackVault` startup
+/// index) under a single write lock, preserving any existing non-zero size when
+/// `size == 0`.
+pub fn note_indexed_batch_with_sizes(entries: impl IntoIterator<Item = ([u8; 16], u64)>) {
+    let mut idx = global_index().write().unwrap_or_else(|e| e.into_inner());
+    for (key, size) in entries {
+        let merged_size = if size > 0 {
+            size
+        } else {
+            idx.get(&key).map_or(0, |m| m.size)
+        };
+        idx.insert(key, BinaryMeta { size: merged_size, live: true });
     }
 }
 
@@ -708,26 +724,6 @@ fn scan<T>(
 }
 
 #[cfg(test)]
-pub(crate) fn test_collect(
-    current: &Path,
-    decode: Decode,
-    publish: Publish,
-    idle: fn() -> bool,
-) -> GcResult<(usize, usize)> {
-    let mut stats = Stats::default();
-    collect(
-        current,
-        grace(None, None).unwrap(),
-        decode,
-        publish,
-        idle,
-        |_| {},
-        &mut stats,
-    )?;
-    Ok((stats.blobs, stats.shaders))
-}
-
-#[cfg(test)]
 mod tests {
     use super::*;
     use std::io::Write;
@@ -835,6 +831,15 @@ mod tests {
         note_indexed_batch([&extra, &extra2]);
         assert_eq!(lookup_binary(&extra), Some(BinaryMeta { size: 8192, live: true }));
         assert_eq!(lookup_binary(&extra2), Some(BinaryMeta { size: 0, live: true }));
+        // Sized batch seeding (PackVault startup) records exact byte sizes and survives `from_live`.
+        let packed = [0xEFu8; 16];
+        note_indexed_batch_with_sizes([(packed, 65_536), (extra, 0)]);
+        assert_eq!(lookup_binary(&packed), Some(BinaryMeta { size: 65_536, live: true }));
+        assert_eq!(lookup_binary(&extra), Some(BinaryMeta { size: 8192, live: true }));
+        let mut live = KeySet::default();
+        live.insert(packed);
+        let rebuilt = CacheGcIndex::from_live(&live);
+        assert_eq!(rebuilt.get(&packed), Some(&BinaryMeta { size: 65_536, live: true }));
         notify_removed(&probe_key);
         assert!(lookup_binary(&probe_key).is_none());
 
