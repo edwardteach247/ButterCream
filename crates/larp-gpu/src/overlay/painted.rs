@@ -272,6 +272,11 @@ fn build_full_details(
     let shown = super::perf::shown_text(&pal);
     let mut top_threads = Vec::new();
     if let Some(cpu) = super::threads::figures(super::perf::full_painted_visible) {
+        let total_cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+        let _ = super::corebusy::publish_thread_samples(
+            cpu.top.iter().map(|t| (t.name.as_str(), t.percent)),
+            total_cores,
+        );
         if cpu_proc_pct.is_none() {
             *cpu_proc_pct = Some(cpu.process.clamp(0.0, 100.0));
         }

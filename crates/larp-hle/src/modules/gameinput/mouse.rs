@@ -4874,6 +4874,56 @@ fn lmb_rebound_at_the_wheel(cfg: &Bindings) -> bool {
         || cfg.buttons.iter().any(|&(vk, _)| vk == LMB)
 }
 
+/// Guards against `Alt+Enter` fullscreen toggles leaking a held `Enter` press
+/// into gameplay confirm/`A` until `Enter` is released once (`02-larpcity`, `NS3-6.1`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct AltEnterEnterGuard {
+    latched: bool,
+}
+
+impl AltEnterEnterGuard {
+    fn step(&mut self, alt_down: bool, enter_down: bool) -> bool {
+        if !enter_down {
+            self.latched = false;
+            return false;
+        }
+        if alt_down {
+            self.latched = true;
+        }
+        self.latched
+    }
+}
+
+/// Requires sustained stick deflection (`> 0.65`) or deliberate step movement
+/// (`> 0.12`) across 3 consecutive samples before auto-KBM yields to a stick,
+/// preventing tiny drifting sticks from stealing KBM control (`02-larpcity`, `NS3-6.1`).
+#[derive(Clone, Copy, Debug, Default)]
+struct StickDriftAutoKbmGuard {
+    streak: u8,
+    prev_mag: f32,
+}
+
+impl StickDriftAutoKbmGuard {
+    #[allow(dead_code)]
+    fn should_yield_to_pad(&mut self, stick_mag: f32) -> bool {
+        if !stick_mag.is_finite() {
+            self.streak = 0;
+            return false;
+        }
+        let delta = (stick_mag - self.prev_mag).abs();
+        self.prev_mag = stick_mag;
+        if stick_mag > 0.65 || (stick_mag > 0.30 && delta > 0.12) {
+            self.streak = self.streak.saturating_add(1);
+            self.streak >= 3
+        } else {
+            self.streak = 0;
+            false
+        }
+    }
+}
+
+static ALT_ENTER_GUARD: Mutex<AltEnterEnterGuard> = Mutex::new(AltEnterEnterGuard { latched: false });
+
 /// Builds a `PadState` from PC Mouse & Keyboard when `LARP_CONTROLS=mnk` or mouse is captured.
 pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     let cfg = load_config();
@@ -4905,6 +4955,17 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
 
     // Lightweight read-only minigame auto-pointing (`LARP_NATIVE_MINIGAME_POINTING=1`).
     let minigame_active = captured && !map_open && !wheel_open && super::minigame::active();
+
+    // `02-larpcity` Alt+Enter guard: suppress held Enter from firing confirm/A
+    // during or immediately after an Alt+Enter fullscreen toggle until released once.
+    #[cfg(windows)]
+    let alt_down = unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(0x12) } < 0;
+    #[cfg(not(windows))]
+    let alt_down = false;
+    let suppress_enter_a = ALT_ENTER_GUARD
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .step(alt_down, key_held(keys, 0x0D));
 
     // Right-Stick mouse hold (default Alt) for carjacking / lockpicking / fishing
     // under `LARP_MOUSE_CAMERA=direct`: temporarily pauses direct camera look and
@@ -4966,6 +5027,9 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
             direct_active,
         ),
     );
+    if suppress_enter_a && key_held(keys, 0x0D) {
+        buttons &= !A;
+    }
 
     // Triggers: a mouse-button bind (e.g. `rt = Mouse4`) is read from the
     // mouse buttons; the hard LMB/RMB claims only stand while that trigger
@@ -6027,6 +6091,26 @@ mod tests {
         apply_tab_wheel_overrides(&cfg, &[ks(b'Q')], 0, &mut q_buttons, &mut q_rt, &mut q_swallow);
         assert_eq!(q_buttons, LEFT);
         assert!(!q_swallow);
+    }
+
+    #[test]
+    fn alt_enter_and_drifting_stick_auto_kbm_guards_work() {
+        let mut ae = AltEnterEnterGuard::default();
+        assert!(!ae.step(false, false));
+        assert!(ae.step(true, true), "Alt+Enter must swallow Enter");
+        assert!(ae.step(false, true), "held Enter stays swallowed after Alt releases");
+        assert!(!ae.step(false, false), "releasing Enter clears latch");
+        assert!(!ae.step(false, true), "fresh Enter press passes through");
+
+        let mut drift = StickDriftAutoKbmGuard::default();
+        // Steady 0.40 stick drift never steals KBM focus.
+        for _ in 0..10 {
+            assert!(!drift.should_yield_to_pad(0.40));
+        }
+        // Deliberate full deflection across 3 polls yields cleanly.
+        assert!(!drift.should_yield_to_pad(0.85));
+        assert!(!drift.should_yield_to_pad(0.88));
+        assert!(drift.should_yield_to_pad(0.90));
     }
 
     #[test]

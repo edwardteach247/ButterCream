@@ -28,6 +28,9 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize,
 
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 
+#[path = "native_throttle.rs"]
+pub(crate) mod native_throttle;
+
 use crate::native_gym;
 use crate::native_live::{self, STANDINS, Standin};
 use crate::native_pool;
@@ -355,6 +358,10 @@ fn write_default_bindings() {
 
 unsafe extern "C" fn input_update(_regs: *mut larp_loader::callhook::Regs) {
     subscribe_keyboard();
+    native_throttle::step_frame(
+        our_window_in_front(),
+        larp_hle::settings::is_open() || larp_hle::settings::panel::is_open(),
+    );
     if KBM_SUBSCRIBED.load(Ordering::Relaxed) {
         refresh_bindings();
         native_live::read(|live| crate::chords::step(&live.chords, key_down));
@@ -3453,9 +3460,13 @@ fn analog_vehicle_trigger(action: u32) -> Option<f32> {
         )
     });
     let depth = if gas.contains(&action) {
-        travel[0]
+        let resolved = native_throttle::resolve_throttle(travel[0], travel[1], 0.0);
+        native_throttle::note_trigger(false, resolved.gas);
+        resolved.gas
     } else if brake.contains(&action) {
-        travel[1]
+        let resolved = native_throttle::resolve_throttle(travel[0], travel[1], 0.0);
+        native_throttle::note_trigger(true, resolved.brake);
+        resolved.brake
     } else {
         return None;
     };

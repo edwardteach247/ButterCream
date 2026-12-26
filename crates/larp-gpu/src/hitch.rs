@@ -92,8 +92,10 @@ pub(crate) enum Extra {
     VmUnmap = 12,
     VmSplit = 13,
     DstorageWait = 14,
+    PrepSend = 15,
+    FgLock = 16,
 }
-const EXTRA_COUNT: usize = 15;
+const EXTRA_COUNT: usize = 17;
 
 const EXTRA_NAMES: [&str; EXTRA_COUNT] = [
     "submit_total",
@@ -111,6 +113,8 @@ const EXTRA_NAMES: [&str; EXTRA_COUNT] = [
     "vm_unmap",
     "vm_split",
     "dstorage_wait",
+    "prep_send",
+    "fg_lock",
 ];
 
 struct Config {
@@ -450,6 +454,30 @@ pub fn record_dstorage_wait(us: u64, arg: u64) {
     record_dstorage_wait_max(us);
 }
 
+/// Records CPU preparation time spent staging a submission before `ExecuteCommandLists`
+/// (`prep_send` hitch breakdown, `NS3-6.1` / `L14-leotux aad12d20`).
+#[inline]
+pub fn record_prep_send(us: u64, arg: u64) {
+    record_extra(Extra::PrepSend, us, arg);
+}
+
+/// Records time spent blocked on a frame-generation lock (`fg_lock_ms` hitch split, `NS3-6.1`).
+#[inline]
+pub fn record_fg_lock(us: u64, arg: u64) {
+    record_extra(Extra::FgLock, us, arg);
+}
+
+fn format_split_note(prep_send_us: u64, fg_lock_us: u64) -> String {
+    if prep_send_us == 0 && fg_lock_us == 0 {
+        return String::new();
+    }
+    format!(
+        " prep_send_ms={:.2} fg_lock_ms={:.2}",
+        prep_send_us as f64 / 1000.0,
+        fg_lock_us as f64 / 1000.0
+    )
+}
+
 /// Increments per-frame ray-tracing structure build/rehydrate count (`W14E-4`).
 #[inline]
 pub fn add_rt_built(n: u64) {
@@ -777,13 +805,17 @@ pub(crate) fn frame_end(dt_us: u32) -> (u64, u64) {
 
     let ds_note = format_dstorage_breakdown(ds_phases, ds_max_wait, ds_peak_depth, ds_refusals)
         .unwrap_or_default();
+    let split_note = format_split_note(
+        extras[Extra::PrepSend as usize],
+        extras[Extra::FgLock as usize],
+    );
     let work_note = format_frame_work(work).unwrap_or_default();
     let [_, _, making, waiting] = crate::pipeline::host_counts();
     let frame = crate::frame::current();
     tracing::warn!(
         target: "larp_gpu::hitch",
         "hitch frame={frame} t_ms={now_unix_ms} dt_ms={dt_ms:.1} draws={draws_delta} submits={submits} \
-         submit_ms={:.1} present_ms={:.1} (copy={:.1} call={:.1}) gap_ms={:.1} \
+         submit_ms={:.1} present_ms={:.1} (copy={:.1} call={:.1}) gap_ms={:.1}{split_note} \
          settle={settles}/{:.1}ms({}) pso={making}/{waiting} \
          stages=[{stages_str}] waits=[{waits_str}] other=[{other_str}]{ds_note}{work_note}",
         submit_us as f64 / 1000.0,
@@ -896,5 +928,16 @@ mod tests {
         assert!(extra_triggers_slow_call(Extra::DstorageWait));
         assert!(extra_triggers_slow_call(Extra::CreateHeap));
         assert!(extra_triggers_slow_call(Extra::FrameWait));
+        assert!(extra_triggers_slow_call(Extra::PrepSend));
+        assert!(extra_triggers_slow_call(Extra::FgLock));
+    }
+
+    #[test]
+    fn prep_send_and_fg_lock_split_formats_only_when_nonzero() {
+        assert_eq!(format_split_note(0, 0), "");
+        assert_eq!(
+            format_split_note(2350, 750),
+            " prep_send_ms=2.35 fg_lock_ms=0.75"
+        );
     }
 }

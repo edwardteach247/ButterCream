@@ -1020,6 +1020,7 @@ mod sampler {
     /// One of the title's frames reached the host's present (on either
     /// path).
     pub(crate) fn frame() {
+        super::super::corebusy::record_accepted_present();
         if !visible() {
             return;
         }
@@ -1505,6 +1506,12 @@ mod sampler {
                     rows.push(line("VRAM", format!("{:.1} / {:.1} GB", gb(g[0][1]), gb(g[0][0])), over));
                 }
                 rows.push(line("RAM", format!("{:.1} GB", gb(crate::host::private_resident())), Tone::Value));
+                if let Some(split) = super::super::corebusy::core_split() {
+                    rows.push(line("CPU", split.format_short(), Tone::Dim));
+                }
+                if let Some(warn_key) = super::super::corebusy::active_compact_warn() {
+                    rows.push(line("WARN", warn_key, Tone::Fixed));
+                }
                 if advisor_on {
                     advisor_rows(&mut rows, avg_fps, avg_ms, busy, making, vram);
                 }
@@ -1595,8 +1602,20 @@ mod sampler {
                 rows.push(shown);
             }
             if let Some(cpu) = super::super::threads::figures(full_visible) {
-                rows.push(line("CPU proc", format!("{:.0}%", cpu.process), Tone::Rgb(classic_load_color(cpu.process))));
+                let total_cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+                let _ = super::super::corebusy::publish_thread_samples(
+                    cpu.top.iter().map(|t| (t.name.as_str(), t.percent)),
+                    total_cores,
+                );
+                let proc_lbl = super::super::corebusy::core_split()
+                    .map_or_else(|| format!("{:.0}%", cpu.process), |s| s.format_short());
+                rows.push(line("CPU proc", proc_lbl, Tone::Rgb(classic_load_color(cpu.process))));
                 rows.push(classic_load_meter(cpu.process));
+                rows.push(line(
+                    "Accepted",
+                    format!("{}", super::super::corebusy::accepted_presents()),
+                    Tone::Dim,
+                ));
                 for t in cpu.top.iter().take(2) {
                     let short: String = t.name.chars().take(18).collect();
                     rows.push(line(&short, format!("{:.0}%", t.percent), Tone::Dim));

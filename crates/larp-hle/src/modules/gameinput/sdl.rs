@@ -22,6 +22,9 @@
 //! its joystick code makes message-only windows, which no enumeration of
 //! windows lists.
 
+#[path = "impulse/mod.rs"]
+pub(super) mod impulse;
+
 use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::os::windows::ffi::OsStrExt;
@@ -92,6 +95,16 @@ const SDL_HINT_OVERRIDE: c_int = 2;
 const PS_IGNORE_DEVICES: &str = "0x054C/0x05C4,0x054C/0x09CC,0x054C/0x0BA0,0x054C/0x0CE6,0x054C/0x0DF2";
 /// Stage 0 counter: failed rumble-stop writes queued for immediate retry (`W19Q-3C`).
 static RUMBLE_STOP_RETRIES: AtomicU64 = AtomicU64::new(0);
+/// Stage 0 counter: event-driven SDL HID hotplug wake notifications (`W20E-1`).
+static HOTPLUG_WAKES: AtomicU64 = AtomicU64::new(0);
+/// Stage 0 counter: duplicate button-press edges suppressed across slot handoffs (`W20E-1`).
+static DUP_PRESSES_DROPPED: AtomicU64 = AtomicU64::new(0);
+/// Latest active SDL prompt pad kind for startup/prompt queries (`W19A-4 #2`).
+static LATEST_PROMPT_PAD: AtomicU8 = AtomicU8::new(ConnectedPad::None as u8);
+/// Periodic fallback hotplug check when a pad is connected and no PnP event arrived.
+const HOTPLUG_SAFETY_POLL: Duration = Duration::from_secs(1);
+/// Deduplication window suppressing duplicate identical presses during slot handoff/reconnect.
+const DUP_PRESS_WINDOW: Duration = Duration::from_millis(60);
 
 /// Merges Sony HID VID/PID pairs in front of any existing
 /// `SDL_GAMECONTROLLER_IGNORE_DEVICES` value, including `@file` references
@@ -394,7 +407,7 @@ struct Snapshot {
 }
 
 /// Between the thread and the source.
-struct Shared {
+pub(super) struct Shared {
     pads: Mutex<[Option<Snapshot>; PADS]>,
     /// The 4 motor speeds `[low, high, left_trigger, right_trigger]` the title
     /// asked for last per slot that the thread has not sent yet.
@@ -405,6 +418,50 @@ struct Shared {
     ps_slot_ids: [AtomicU64; PADS],
     /// Most-recently-active PlayStation HID pad ID for slot-0 rumble routing.
     last_active_ps_hid: AtomicU64,
+}
+
+impl Shared {
+    /// Returns the connected physical controller kind SDL currently sees for prompts (`W19A-4 #2`).
+    pub(super) fn prompt_pad(&self) -> ConnectedPad {
+        ConnectedPad::from_u8(self.pad_kind.load(Ordering::Relaxed))
+    }
+}
+
+/// Returns the latest SDL controller kind for startup button-prompt selection (`W19A-4 #2`).
+#[allow(dead_code)]
+pub(super) fn prompt_pad() -> ConnectedPad {
+    ConnectedPad::from_u8(LATEST_PROMPT_PAD.load(Ordering::Relaxed))
+}
+
+/// Suppresses duplicate identical rising-edge button presses emitted within
+/// [`DUP_PRESS_WINDOW`] across USB/BT handoff or hotplug reconnect (`W20E-1`).
+#[derive(Clone, Copy, Debug, Default)]
+struct DupPressGuard {
+    last_pressed_mask: u32,
+    last_pressed_at: Option<Instant>,
+    prev_buttons: u32,
+}
+
+impl DupPressGuard {
+    /// Filters `buttons`, stripping newly pressed bits identical to the previous
+    /// press edge when repeated inside [`DUP_PRESS_WINDOW`].
+    fn filter(&mut self, buttons: u32, now: Instant) -> (u32, bool) {
+        let rising = buttons & !self.prev_buttons;
+        self.prev_buttons = buttons;
+        if rising != 0 {
+            if rising == self.last_pressed_mask
+                && self
+                    .last_pressed_at
+                    .is_some_and(|at| now.saturating_duration_since(at) < DUP_PRESS_WINDOW)
+            {
+                DUP_PRESSES_DROPPED.fetch_add(1, Ordering::Relaxed);
+                return (buttons & !rising, true);
+            }
+            self.last_pressed_mask = rising;
+            self.last_pressed_at = Some(now);
+        }
+        (buttons, false)
+    }
 }
 
 /// The source: SDL's pads plus native PlayStation & Switch HID pads filling empty slots.
@@ -754,6 +811,10 @@ struct Pad {
     raw: Raw,
     /// Suppresses buttons already held on the controller's first report (`W20E-1`).
     stuck_buttons: StuckButtons,
+    /// Suppresses duplicate rising-edge presses across slot handoff/reconnect (`W20E-1`).
+    dup_press: DupPressGuard,
+    /// Whether wheel-slip impulse trigger synthesis drove this pad last tick (`W20E-1`).
+    wheel_impulse_active: bool,
     /// Main motor speeds being held, and when they were last sent.
     rumble: Option<((u16, u16), Instant)>,
     /// Independent resend state for Xbox impulse triggers.
@@ -931,6 +992,10 @@ struct Thread<'a> {
     effect_refused: bool,
     /// Last battery poll timestamp for `padcfg` HUD/F10 readout.
     last_power_poll: Option<Instant>,
+    /// Last `hidwatch::changes()` counter observed for event-driven SDL hotplug (`W20E-1`).
+    last_hid_gen: u64,
+    /// Last time `self.plug()` ran (for periodic non-HID virtual-pad safety check).
+    last_plug_at: Option<Instant>,
 }
 
 /// The thread that owns SDL: starts it, tells `ready` how it went, then
@@ -952,6 +1017,8 @@ fn run(ready: SyncSender<Result<String, String>>, shared: &Shared) {
         rumble_refused: false,
         effect_refused: false,
         last_power_poll: None,
+        last_hid_gen: super::hidwatch::changes(),
+        last_plug_at: None,
     };
     // The first poll sees the pads there are.
     thread.tick();
@@ -961,13 +1028,21 @@ fn run(ready: SyncSender<Result<String, String>>, shared: &Shared) {
     }
     let throttle = throttle_enabled();
     loop {
+        let any_pad = thread.pads.iter().any(Option::is_some);
         let sleep_for = poll_interval(
             throttle,
-            thread.pads.iter().any(Option::is_some),
+            any_pad,
             host::focused(),
             thread.has_active_rumble(),
         );
-        std::thread::sleep(sleep_for);
+        if !any_pad {
+            let seen = super::hidwatch::changes();
+            if super::hidwatch::wait(seen, sleep_for) {
+                HOTPLUG_WAKES.fetch_add(1, Ordering::Relaxed);
+            }
+        } else {
+            std::thread::sleep(sleep_for);
+        }
         thread.tick();
     }
 }
@@ -977,14 +1052,25 @@ impl Thread<'_> {
         self.pads
             .iter()
             .flatten()
-            .any(|p| p.rumble.is_some() || p.trigger_rumble_held.is_some())
+            .any(|p| p.rumble.is_some() || p.trigger_rumble_held.is_some() || p.wheel_impulse_active)
     }
 
     fn tick(&mut self) {
         pump();
         // SAFETY: SDL's call, on its thread.
         unsafe { (self.api.update_gamepads)() };
-        self.plug();
+        let hid_gen = super::hidwatch::changes();
+        let any_pad = self.pads.iter().any(Option::is_some);
+        let need_plug = !any_pad
+            || hid_gen != self.last_hid_gen
+            || self
+                .last_plug_at
+                .is_none_or(|at| at.elapsed() >= HOTPLUG_SAFETY_POLL);
+        if need_plug {
+            self.last_hid_gen = hid_gen;
+            self.last_plug_at = Some(Instant::now());
+            self.plug();
+        }
         self.read();
         self.rumble();
         self.poll_power();
@@ -1094,6 +1180,7 @@ impl Thread<'_> {
             let parity = self.dualsense_parity(gamepad);
             let mut raw = Raw::read(&self.api, gamepad, parity.is_some());
             let mut stuck_buttons = StuckButtons::default();
+            let mut dup_press = DupPressGuard::default();
             let (filtered, suppressed) = stuck_buttons.filter(raw.buttons);
             if suppressed {
                 super::note_stuck_buttons_suppressed();
@@ -1103,13 +1190,15 @@ impl Thread<'_> {
                     "host pads: button held in first report for {name}; suppressed until released once"
                 );
             }
-            raw.buttons = filtered;
+            raw.buttons = dup_press.filter(filtered, now).0;
             self.pads[slot] = Some(Pad {
                 id,
                 gamepad,
                 name,
                 raw,
                 stuck_buttons,
+                dup_press,
+                wheel_impulse_active: false,
                 rumble: None,
                 trigger_rumble_held: None,
                 trigger_rumble,
@@ -1137,17 +1226,20 @@ impl Thread<'_> {
             ConnectedPad::None
         };
         self.shared.pad_kind.store(kind as u8, Ordering::Relaxed);
+        LATEST_PROMPT_PAD.store(kind as u8, Ordering::Relaxed);
     }
 
     /// The open pads' states into the snapshot.
     fn read(&mut self) {
+        let now = Instant::now();
         let mut changed = [None; PADS];
         for (slot, pad) in self.pads.iter_mut().enumerate() {
             let Some(pad) = pad else {
                 continue;
             };
             let mut raw = Raw::read(&self.api, pad.gamepad, pad.parity.is_some());
-            raw.buttons = pad.stuck_buttons.filter(raw.buttons).0;
+            let unstuck = pad.stuck_buttons.filter(raw.buttons).0;
+            raw.buttons = pad.dup_press.filter(unstuck, now).0;
             if raw != pad.raw {
                 pad.raw = raw;
                 self.changes[slot] = self.changes[slot].wrapping_add(1);
@@ -1346,16 +1438,28 @@ impl Thread<'_> {
                 continue;
             }
 
-            // 3. Xbox One / Series X|S / Elite impulse triggers via `SDL_RumbleGamepadTriggers`.
+            // 3. Xbox One / Series X|S / Elite impulse triggers via `SDL_RumbleGamepadTriggers`,
+            // mixed cleanly with `impulse::wheels` tire-slip/ABS synthesis (`W20E-1`).
             if pad.trigger_rumble && super::trigger_rumble_enabled()
                 && let Some(rumble_triggers) = self.api.rumble_gamepad_triggers
             {
+                let wheel_trig = impulse::wheels::current_at(Instant::now());
                 let asked_trig = asked[slot].map(|[_, _, lt, rt]| (lt, rt));
                 let held_trig = pad
                     .trigger_rumble_held
                     .filter(|(_, sent)| sent.elapsed() >= RUMBLE_RESEND)
                     .map(|(speeds, _)| speeds);
-                if let Some(speeds @ (lt, rt)) = asked_trig.or(held_trig) {
+                let wheel_stopping = pad.wheel_impulse_active && wheel_trig == (0, 0);
+                let next_trig = if let Some(base) = asked_trig {
+                    Some(impulse::wheels::mix(base, wheel_trig))
+                } else if wheel_trig != (0, 0) {
+                    Some(wheel_trig)
+                } else if wheel_stopping {
+                    Some((0, 0))
+                } else {
+                    held_trig
+                };
+                if let Some(speeds @ (lt, rt)) = next_trig {
                     let stop = speeds == (0, 0);
                     // SAFETY: an open gamepad.
                     let sent = unsafe {
@@ -1370,8 +1474,10 @@ impl Thread<'_> {
                         );
                         pad.trigger_rumble = false;
                         pad.trigger_rumble_held = None;
+                        pad.wheel_impulse_active = false;
                     } else {
                         pad.trigger_rumble_held = (!stop).then(|| (speeds, Instant::now()));
+                        pad.wheel_impulse_active = wheel_trig != (0, 0);
                     }
                 }
             }
@@ -1737,5 +1843,20 @@ mod throttle_tests {
         assert_eq!((low, high), (0, 0));
         assert!(sent_at.elapsed() >= RUMBLE_RESEND);
         assert_eq!(next_rumble_state(false, true, (100, 200), now), (Some(((100, 200), now)), false));
+    }
+
+    #[test]
+    fn dup_press_guard_suppresses_identical_press_inside_window() {
+        let t0 = Instant::now();
+        let mut guard = DupPressGuard::default();
+        assert_eq!(guard.filter(A, t0), (A, false));
+        assert_eq!(guard.filter(0, t0 + Duration::from_millis(10)), (0, false));
+        // Duplicate identical edge inside 60 ms window dropped.
+        assert_eq!(guard.filter(A, t0 + Duration::from_millis(25)), (0, true));
+        // Distinct button passes through.
+        assert_eq!(guard.filter(B, t0 + Duration::from_millis(30)), (B, false));
+        // Same button after window passes through.
+        assert_eq!(guard.filter(0, t0 + Duration::from_millis(40)), (0, false));
+        assert_eq!(guard.filter(B, t0 + Duration::from_millis(120)), (B, false));
     }
 }
