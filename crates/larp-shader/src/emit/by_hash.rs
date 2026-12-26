@@ -2080,9 +2080,10 @@ fn rules_for_with_phone(
     }
     // (tag 47) Scoped source digests: changes to each scoped subsystem file invalidate only
     // the shaders that can invoke it (LMB `af6892c` 11 gates + `pairs.rs` for W11D-6
-    // + `bvh_lift.rs` and `legacy/*` for V7-A7a).
+    // + `bvh_lift.rs` and `legacy/*` for V7-A7a + 10 patch-scoped modules for NS3-5.1;
+    // `emit/postfx.rs` is fed by `larp-gpu/src/shader_cache.rs::mix_program_tags`).
     {
-        let gates = scoped_gates(h, program, sited, l.alike);
+        let gates = scoped_gates_with_lowering(h, program, sited, &l);
         let scoped_open: Vec<&str> = gates
             .iter()
             .filter(|&&(_, on)| on)
@@ -2092,11 +2093,7 @@ fn rules_for_with_phone(
             f.u64(47);
             f.list(&scoped_open, |f, name| {
                 f.bytes(name.as_bytes());
-                let digest = crate::SCOPED_DIGESTS
-                    .iter()
-                    .find(|(n, _)| *n == *name)
-                    .map_or([0xff; 32], |(_, d)| *d);
-                f.bytes(&digest);
+                f.bytes(&lookup_scoped_digest(name));
             });
             any = true;
         }
@@ -2176,16 +2173,61 @@ fn rules_for_with_phone(
     if any { *f.0.finalize().as_bytes() } else { NO_RULES }
 }
 
+/// Single-program hash constants for patch-scoped modules whose constants are private
+/// to their own modules (`lower::reflection_color` / `emit::tile_balance`); verified
+/// against the source text by unit test in this module.
+const PROBE_RESOLVE_HASH: u64 = 0x34fb_51b8_a031_2e82;
+const TILE_BALANCE_HASH: u64 = 0x7b2c_3c1d_b229_8f44;
+
+fn tile_balance_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_TILE_BALANCE_CLAMP").is_none_or(|v| v != "0"))
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_SCOPED_DIGEST_OVERRIDE: std::cell::Cell<Option<(&'static str, [u8; 32])>> =
+        const { std::cell::Cell::new(None) };
+}
+
+fn lookup_scoped_digest(name: &str) -> [u8; 32] {
+    #[cfg(test)]
+    if let Some((target, digest)) = TEST_SCOPED_DIGEST_OVERRIDE.get()
+        && target == name
+    {
+        return digest;
+    }
+    crate::scoped_digest(name).unwrap_or([0xff; 32])
+}
+
 /// Evaluates the per-shader scoped-source digest gates for tag 47.
 ///
 /// Kept in one array so the unit test in `emit/mod.rs` verifies 1-to-1 parity with
 /// `crate::SCOPED_DIGESTS` (`build.rs::SCOPED_SOURCES`).
-fn scoped_gates(
+fn scoped_gates_with_lowering(
     h: u64,
     program: Option<&crate::NativeProgram>,
     sited: bool,
-    alike: bool,
-) -> [(&'static str, bool); 22] {
+    l: &Lowering,
+) -> [(&'static str, bool); 33] {
+    scoped_gates_eval(
+        h,
+        program,
+        sited,
+        l,
+        super::bitcode::opt::scene_opt_enabled(),
+        tile_balance_enabled(),
+    )
+}
+
+fn scoped_gates_eval(
+    h: u64,
+    program: Option<&crate::NativeProgram>,
+    sited: bool,
+    l: &Lowering,
+    scene_opt_on: bool,
+    tile_balance_on: bool,
+) -> [(&'static str, bool); 33] {
     let all = program.is_none() || sited;
     let ms = program.as_ref().is_none_or(|p| {
         p.stage == crate::HwStage::Ms || matches!(p.io, crate::native::StageIo::Ms(_))
@@ -2195,6 +2237,9 @@ fn scoped_gates(
     });
     let vs = program.as_ref().is_none_or(|p| {
         p.stage == crate::HwStage::Vs || matches!(p.io, crate::native::StageIo::Vs { .. })
+    });
+    let cs = program.as_ref().is_none_or(|p| {
+        p.stage == crate::HwStage::Cs || matches!(p.io, crate::native::StageIo::Cs(_))
     });
     let cs64 = program
         .as_ref()
@@ -2227,21 +2272,40 @@ fn scoped_gates(
                 || super::hdr_join::finite_composite(h),
         ),
         ("emit/join.rs", all || super::hdr_join::cache_tag(h) == Some(41)),
-        ("emit/alike.rs", all || alike || wave32_cs64),
+        ("emit/alike.rs", all || l.alike || wave32_cs64),
+        ("emit/atlas.rs", l.shadow_atlas),
         ("emit/bitcode/mesh_fold.rs", all || ms),
+        (
+            "emit/bitcode/opt/foliage_mesh.rs",
+            scene_opt_on && super::bitcode::opt::foliage_mesh::applies(h),
+        ),
         ("emit/bitcode/opt/mesh_fold_v2.rs", all || ms),
+        (
+            "emit/bitcode/opt/scene.rs",
+            scene_opt_on && h == super::bitcode::opt::scene::COMPOSITE,
+        ),
         ("emit/bitcode/opt/sm120_picks.rs", b2_picks),
         ("emit/bitcode/opt/use_recompute.rs", b2_recompute),
         ("emit/bitcode/opt/use_recompute/measured.rs", b2_recompute_measured),
         ("emit/bitcode/pairs.rs", needs_pairs),
         ("emit/by_hash/sample_grad_bias.rs", h == 0xd4f7_cbbb_f181_e452),
+        ("emit/cascade_tiles.rs", l.cascade_tiles.is_some() || l.fma_split),
+        ("emit/diffuse_guard.rs", l.splice.is_some()),
         ("emit/exchanges.rs", all || wave32_cs64),
         ("emit/intersect.rs", all || features.bvh),
+        ("emit/lamp_profiles.rs", l.lamp_profile.is_some()),
+        ("emit/local_visibility.rs", l.local_visibility.is_some()),
         ("emit/lower/perm.rs", all || features.perm_or_movrel),
+        ("emit/lower/reflection_color.rs", cs && h == PROBE_RESOLVE_HASH),
+        ("emit/lower/reflections.rs", l.reflections.is_some()),
         ("emit/lower/rr_raw.rs", all || raw_sites::rr_raw(h)),
         ("emit/own_bits.rs", all || cs64),
+        // Fed in `larp-gpu/src/shader_cache.rs::mix_program_tags` whenever `applied.any()`
+        // (rules_for does not receive per-session `postfx::Strips`).
+        ("emit/postfx.rs", false),
         ("emit/rayquery.rs", all),
         ("emit/sites.rs", all),
+        ("emit/tile_balance.rs", tile_balance_on && h == TILE_BALANCE_HASH),
         // `V7-A7a`: `bvh_lift.rs` and `legacy/*` isolated to their active regimes/stages so
         // unrelated legacy edits never invalidate modern RTX/RDNA2+/Arc shaders.
         ("emit/bvh_lift.rs", all || (features.bvh && bvh_lift_on)),
@@ -2262,6 +2326,17 @@ fn scoped_gates(
     ]
 }
 
+fn scoped_gates(
+    h: u64,
+    program: Option<&crate::NativeProgram>,
+    sited: bool,
+    alike: bool,
+) -> [(&'static str, bool); 33] {
+    let mut l = lowering_for(h, &[]);
+    l.alike = alike;
+    scoped_gates_with_lowering(h, program, sited, &l)
+}
+
 #[cfg(test)]
 pub(crate) fn scoped_gate_names() -> Vec<&'static str> {
     scoped_gates(0, None, false, false)
@@ -2276,7 +2351,7 @@ pub(crate) fn scoped_gates_for_test(
     program: Option<&crate::NativeProgram>,
     sited: bool,
     alike: bool,
-) -> [(&'static str, bool); 22] {
+) -> [(&'static str, bool); 33] {
     scoped_gates(h, program, sited, alike)
 }
 
@@ -3441,5 +3516,93 @@ mod wide_tiles_audit {
         super::super::lower::TEST_HOST_WAVE32.set(prev_w);
         sm120_picks::TEST_SM120_PICKS.set(prev_picks);
         use_recompute::TEST_USE_RECOMPUTE.set(prev_rec);
+    }
+
+    #[test]
+    fn moved_patch_modules_have_active_scoped_gates_and_stay_isolated() {
+        use crate::native::{ComputeIo, HwStage, NativeProgram, StageIo};
+
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        // Guard private-constant parity for the two single-program modules whose hashes live outside `by_hash`.
+        let rc_src = std::fs::read_to_string(root.join("src/emit/lower/reflection_color.rs")).unwrap();
+        assert!(rc_src.contains("pub(super) const PROBE_RESOLVE_HASH: u64 = 0x34fb_51b8_a031_2e82;"));
+        let tb_src = std::fs::read_to_string(root.join("src/emit/tile_balance.rs")).unwrap();
+        assert!(tb_src.contains("const PROGRAM: &str = \"7b2c3c1db2298f44\";"));
+
+        let prev_lp = TEST_LAMP_PROFILES.replace(Some(true));
+        let prev_lv = TEST_LOCAL_VISIBILITY.replace(Some(true));
+        let prev_dg = TEST_DIFFUSE_GUARD.replace(Some(true));
+        let prev_rq = TEST_REFLECTIONS.replace(Some(true));
+
+        let endpgm = 0xBF81_0000_u32.to_le_bytes().to_vec();
+        let cs_prog = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 0,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: StageIo::Cs(ComputeIo { rsrc2: 0, threads: [32, 1, 1] }),
+            code: endpgm,
+        };
+        let unrelated = 0x1234_5678_9abc_def0_u64;
+        let fake_digest = [0xA5; 32];
+
+        let gate = |h: u64, l: &Lowering, scene_on: bool, tb_on: bool, name: &str| -> bool {
+            scoped_gates_eval(h, Some(&cs_prog), false, l, scene_on, tb_on)
+                .into_iter()
+                .find(|(n, _)| *n == name)
+                .unwrap_or_else(|| panic!("missing gate {name}"))
+                .1
+        };
+
+        let digest_cases: &[(&str, u64)] = &[
+            ("emit/atlas.rs", SHADOW_ATLAS_LINEAR_IR[0]),
+            ("emit/diffuse_guard.rs", super::super::diffuse_guard::DIFFUSE_GUARD.hash),
+            ("emit/lamp_profiles.rs", super::super::lamp_profiles::LAMP_PROFILES[0].0),
+            ("emit/local_visibility.rs", super::super::local_visibility::LOCAL_VISIBILITY[0].0),
+            ("emit/lower/reflection_color.rs", PROBE_RESOLVE_HASH),
+            ("emit/lower/reflections.rs", u64::from_str_radix(REFLECTED[0].hash, 16).unwrap()),
+            ("emit/tile_balance.rs", TILE_BALANCE_HASH),
+        ];
+        for &(name, target_h) in digest_cases {
+            assert!(crate::scoped_digest(name).is_some(), "{name} missing from SCOPED_DIGESTS");
+            let base_target = rules_for_with_phone(target_h, &[], Rules::default(), Some(&cs_prog), None, 0);
+            let base_other = rules_for_with_phone(unrelated, &[], Rules::default(), Some(&cs_prog), None, 0);
+            let prev = TEST_SCOPED_DIGEST_OVERRIDE.replace(Some((name, fake_digest)));
+            let mod_target = rules_for_with_phone(target_h, &[], Rules::default(), Some(&cs_prog), None, 0);
+            let mod_other = rules_for_with_phone(unrelated, &[], Rules::default(), Some(&cs_prog), None, 0);
+            TEST_SCOPED_DIGEST_OVERRIDE.set(prev);
+            assert_ne!(base_target, mod_target, "{name} edit did not invalidate target {target_h:016x}");
+            assert_eq!(base_other, mod_other, "{name} edit leaked to unrelated {unrelated:016x}");
+        }
+
+        // Verify `cascade_tiles.rs`, `foliage_mesh.rs`, and `scene.rs` gates directly.
+        let l_tile = Lowering {
+            cascade_tiles: Some(super::super::cascade_tiles::Kind::TileList),
+            ..Lowering::default()
+        };
+        let l_fma = Lowering { fma_split: true, ..Lowering::default() };
+        assert!(gate(unrelated, &l_tile, false, false, "emit/cascade_tiles.rs"));
+        assert!(gate(unrelated, &l_fma, false, false, "emit/cascade_tiles.rs"));
+        assert!(!gate(unrelated, &Lowering::default(), false, false, "emit/cascade_tiles.rs"));
+
+        let foliage_h = 0x89a6_2261_7919_c92a_u64;
+        assert!(gate(foliage_h, &Lowering::default(), true, false, "emit/bitcode/opt/foliage_mesh.rs"));
+        assert!(!gate(foliage_h, &Lowering::default(), false, false, "emit/bitcode/opt/foliage_mesh.rs"));
+        assert!(!gate(unrelated, &Lowering::default(), true, false, "emit/bitcode/opt/foliage_mesh.rs"));
+
+        let composite_h = super::super::bitcode::opt::scene::COMPOSITE;
+        assert!(gate(composite_h, &Lowering::default(), true, false, "emit/bitcode/opt/scene.rs"));
+        assert!(!gate(composite_h, &Lowering::default(), false, false, "emit/bitcode/opt/scene.rs"));
+        assert!(!gate(unrelated, &Lowering::default(), true, false, "emit/bitcode/opt/scene.rs"));
+
+        // `emit/postfx.rs` is published in `SCOPED_DIGESTS` and fed in `shader_cache::mix_program_tags`.
+        assert!(crate::scoped_digest("emit/postfx.rs").is_some());
+        assert!(!gate(unrelated, &Lowering::default(), true, true, "emit/postfx.rs"));
+
+        TEST_LAMP_PROFILES.set(prev_lp);
+        TEST_LOCAL_VISIBILITY.set(prev_lv);
+        TEST_DIFFUSE_GUARD.set(prev_dg);
+        TEST_REFLECTIONS.set(prev_rq);
     }
 }

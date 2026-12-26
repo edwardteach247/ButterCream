@@ -628,10 +628,25 @@ pub fn use_shader_cache(dir: PathBuf) {
     let _ = CACHE_DIR.set(dir.clone());
     match Cache::open(dir) {
         Ok(cache) => {
+            let (core_sources, scoped_patches) = source_split_counts();
+            tracing::info!(
+                format_version = FORMAT_VERSION,
+                core_sources,
+                scoped_patches,
+                "shader cache: opened"
+            );
             let _ = CACHE.set(cache);
         }
         Err(e) => tracing::warn!(error = %e, "shader cache: cannot be opened, every shader is translated afresh"),
     }
+}
+
+/// Returns `(core_sources, scoped_patches)` from `larp-shader`'s split digest metadata.
+pub(crate) fn source_split_counts() -> (usize, usize) {
+    (
+        larp_shader::CORE_SOURCE_FILES,
+        larp_shader::PATCH_SCOPED_FILES.len(),
+    )
 }
 
 /// Configured translated-shader cache folder, if any.
@@ -1036,13 +1051,23 @@ pub(crate) fn reload_dxil(key: &CacheKey) -> Option<Vec<u8>> {
     reload_dxil_from(CACHE.get()?, key)
 }
 
-/// Mixes `hdr_join::cache_tag(hash)` and active per-program `postfx::Strips` into a
-/// per-program rules digest ONLY when active for this container (zero cache impact for
-/// SDR runs and non-matching shaders).
+/// Mixes `hdr_join::cache_tag(hash)` and active per-program `postfx::Strips` (plus
+/// `emit/postfx.rs`'s scoped digest) into a per-program rules digest ONLY when active
+/// for this container (zero cache impact for SDR runs and default non-stripped shaders).
 fn mix_program_tags(
+    rules: [u8; 32],
+    container: &[u8],
+    applied_strips: larp_shader::emit::Strips,
+) -> [u8; 32] {
+    let postfx_digest = larp_shader::scoped_digest("emit/postfx.rs").unwrap_or([0xff; 32]);
+    mix_program_tags_with_postfx(rules, container, applied_strips, postfx_digest)
+}
+
+fn mix_program_tags_with_postfx(
     mut rules: [u8; 32],
     container: &[u8],
     applied_strips: larp_shader::emit::Strips,
+    postfx_digest: [u8; 32],
 ) -> [u8; 32] {
     let b = blake3::hash(container);
     let hash = u64::from_be_bytes(b.as_bytes()[..8].try_into().unwrap_or([0; 8]));
@@ -1067,6 +1092,8 @@ fn mix_program_tags(
             u8::from(applied.dof),
             0,
         ]);
+        h.update(b"postfx_digest=");
+        h.update(&postfx_digest);
         rules = *h.finalize().as_bytes();
     }
     rules
@@ -3177,6 +3204,46 @@ fn mix_program_tags_ignores_heat_haze() {
     assert_ne!(
         mix_program_tags(base, container, larp_shader::emit::Strips::default()),
         mix_program_tags(base, container, vig)
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn postfx_scoped_digest_only_keys_stripped_programs() {
+    assert_eq!(FORMAT_VERSION, 6);
+    assert_eq!(source_split_counts(), (larp_shader::CORE_SOURCE_FILES, larp_shader::PATCH_SCOPED_FILES.len()));
+    assert_eq!(larp_shader::CORE_SOURCE_FILES, 94);
+    assert_eq!(larp_shader::PATCH_SCOPED_FILES.len(), 33);
+    assert!(larp_shader::scoped_digest("emit/postfx.rs").is_some());
+
+    let base = [0x42u8; 32];
+    let container = b"PS_Composite_Test";
+    let d1 = [0x11u8; 32];
+    let d2 = [0x22u8; 32];
+    let none = larp_shader::emit::Strips::default();
+    let haze_only = larp_shader::emit::Strips {
+        heat_haze: true,
+        ..none
+    };
+    let vig = larp_shader::emit::Strips {
+        vignette: true,
+        ..none
+    };
+
+    assert_eq!(
+        mix_program_tags_with_postfx(base, container, none, d1),
+        mix_program_tags_with_postfx(base, container, none, d2),
+        "default non-stripped shaders must ignore emit/postfx.rs digest edits"
+    );
+    assert_eq!(
+        mix_program_tags_with_postfx(base, container, haze_only, d1),
+        mix_program_tags_with_postfx(base, container, haze_only, d2),
+        "heat_haze-only strips must ignore emit/postfx.rs digest edits"
+    );
+    assert_ne!(
+        mix_program_tags_with_postfx(base, container, vig, d1),
+        mix_program_tags_with_postfx(base, container, vig, d2),
+        "active postfx strips must invalidate when emit/postfx.rs digest changes"
     );
 }
 
