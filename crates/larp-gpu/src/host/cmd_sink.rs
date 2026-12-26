@@ -8,8 +8,10 @@
 use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY;
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_BARRIER_GROUP, D3D12_BARRIER_GROUP_0, D3D12_BARRIER_TYPE_GLOBAL, D3D12_GLOBAL_BARRIER,
-    D3D12_GPU_DESCRIPTOR_HANDLE, ID3D12CommandSignature, ID3D12PipelineState, ID3D12Resource,
-    ID3D12RootSignature,
+    D3D12_GPU_DESCRIPTOR_HANDLE, D3D12_WRITEBUFFERIMMEDIATE_MODE,
+    D3D12_WRITEBUFFERIMMEDIATE_PARAMETER, ID3D12CommandSignature, ID3D12DescriptorHeap,
+    ID3D12GraphicsCommandList4, ID3D12GraphicsCommandList6, ID3D12GraphicsCommandList7,
+    ID3D12PipelineState, ID3D12Resource, ID3D12RootSignature, ID3D12StateObject,
 };
 
 use super::HostList;
@@ -202,5 +204,83 @@ impl<'a> ListRecorder<'a> {
         }
         // SAFETY: caller guarantees live copy-compatible buffers and valid offsets.
         unsafe { self.list.list.CopyBufferRegion(dst, dst_off, src, src_off, len_bytes) };
+    }
+
+    /// Returns the cached `ID3D12GraphicsCommandList4` pointer with zero `QueryInterface` (`W20C-4`).
+    #[inline(always)]
+    #[allow(dead_code)]
+    pub(crate) fn cached_list4(&self) -> Option<&ID3D12GraphicsCommandList4> {
+        let l4 = self.list.list4.as_ref()?;
+        super::direct_recorder::record_qi_elided(1);
+        Some(l4)
+    }
+
+    /// Returns the cached `ID3D12GraphicsCommandList6` pointer with zero `QueryInterface` (`W20C-4`).
+    #[inline(always)]
+    #[allow(dead_code)]
+    pub(crate) fn cached_list6(&self) -> Option<&ID3D12GraphicsCommandList6> {
+        let l6 = self.list.list6.as_ref()?;
+        super::direct_recorder::record_qi_elided(1);
+        Some(l6)
+    }
+
+    /// Returns the cached `ID3D12GraphicsCommandList7` reference directly (`W20C-4`).
+    #[inline(always)]
+    #[allow(dead_code)]
+    pub(crate) fn list7(&self) -> &ID3D12GraphicsCommandList7 {
+        &self.list.list7
+    }
+
+    /// Binds a DXR `ID3D12StateObject` using the cached `CommandList4` vtable (`0` `QI`).
+    #[inline(always)]
+    #[allow(dead_code)]
+    pub(crate) fn set_pipeline_state1(&self, state: &ID3D12StateObject) -> bool {
+        let Some(l4) = self.cached_list4() else {
+            return false;
+        };
+        // SAFETY: caller holds an open list and live state object.
+        unsafe { l4.SetPipelineState1(state) };
+        true
+    }
+
+    /// Emits `DispatchMesh` via cached `CommandList7` (inherits `List6`, `0` `QI`).
+    #[inline(always)]
+    #[allow(dead_code)]
+    pub(crate) fn dispatch_mesh(&self, x: u32, y: u32, z: u32) {
+        if x == 0 || y == 0 || z == 0 {
+            return;
+        }
+        // SAFETY: caller holds an open graphics list with mesh PSO bound.
+        unsafe { self.list.list7.DispatchMesh(x, y, z) };
+    }
+
+    /// Emits an inline `WriteBufferImmediate` progress write on the open segment
+    /// without closing it (`0` `SYNC_ALL` barriers, `NS3-3.1`).
+    #[inline(always)]
+    #[allow(dead_code)]
+    pub(crate) fn write_buffer_immediate(&self, dst_gpu_va: u64, value: u32, mode: i32) -> bool {
+        if dst_gpu_va == 0 {
+            return false;
+        }
+        let param = D3D12_WRITEBUFFERIMMEDIATE_PARAMETER {
+            Dest: dst_gpu_va,
+            Value: value,
+        };
+        let mode_val = D3D12_WRITEBUFFERIMMEDIATE_MODE(mode);
+        let mode_ptr = matches!(mode, 1 | 2).then_some(core::ptr::from_ref(&mode_val));
+        // SAFETY: `list7` inherits `ID3D12GraphicsCommandList2::WriteBufferImmediate`.
+        unsafe { self.list.list7.WriteBufferImmediate(1, &param, mode_ptr) };
+        true
+    }
+
+    /// Rebinds descriptor heaps across hard queue-wait splits (`113-build-z3r0 ac37376`).
+    #[inline(always)]
+    #[allow(dead_code)]
+    pub(crate) fn rebind_descriptor_heaps(&self, heaps: &[Option<ID3D12DescriptorHeap>]) {
+        if heaps.is_empty() {
+            return;
+        }
+        // SAFETY: caller holds an open list and live shader-visible descriptor heaps.
+        unsafe { self.list.list.SetDescriptorHeaps(heaps) };
     }
 }

@@ -379,6 +379,7 @@ fn is_split_eligible(op: TextureBarrierOp) -> bool {
         && op.access_after != access::NO_ACCESS
         && op.layout_before != ResourceLayout::Undefined
         && op.layout_after != ResourceLayout::Undefined
+        && op.layout_before != op.layout_after
 }
 
 /// Validates bidirectional `SYNC_SPLIT` Begin/End symmetry.
@@ -396,6 +397,7 @@ pub fn split_pair_legal(begin: TextureBarrierOp, end: TextureBarrierOp) -> bool 
         && end.access_before == access::NO_ACCESS
         && begin.layout_before == end.layout_before
         && begin.layout_after == end.layout_after
+        && begin.layout_before != begin.layout_after
         && begin.sync_before != sync::NONE
         && end.sync_after != sync::NONE
 }

@@ -1,7 +1,115 @@
 //! Indirect draw/dispatch execution (`State::execute_indirect`), rect/corner
-//! indirect expansion, command signatures, `HostIaMirror`, and `rrspec` lookup.
+//! indirect expansion, `LARP_INDIRECT_GUARD` (`W18C-4`) batch-cull count clamping,
+//! command signatures, `HostIaMirror`, and `rrspec` lookup.
 
 use super::*;
+
+/// Maximum safe command count for batch-cull indirect executions (`W18C-4`).
+const MAX_BATCH_CULL_INDIRECT_COUNT: u32 = 65_535;
+/// Hard safety ceiling preventing uninitialized/corrupted `u32::MAX` indirect counts.
+const MAX_GENERAL_INDIRECT_COUNT: u32 = 262_144;
+
+static INDIRECT_GUARD_CHECKED: AtomicU64 = AtomicU64::new(0);
+static INDIRECT_GUARD_CLAMPED: AtomicU64 = AtomicU64::new(0);
+static INDIRECT_GUARD_DROPPED: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+pub(super) fn parse_indirect_guard_env(raw: Option<&str>) -> bool {
+    !raw.is_some_and(|v| {
+        matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+    })
+}
+
+/// Default-ON burn-in kill-switch (`LARP_INDIRECT_GUARD=0|1`, default `1`; `W18C-4`).
+#[inline(always)]
+pub(super) fn indirect_guard_enabled() -> bool {
+    use std::sync::atomic::AtomicU8;
+    static STATE: AtomicU8 = AtomicU8::new(0);
+    let s = STATE.load(Ordering::Relaxed);
+    if s != 0 {
+        return s == 2;
+    }
+    #[cold]
+    #[inline(never)]
+    fn init() -> bool {
+        let on = parse_indirect_guard_env(std::env::var("LARP_INDIRECT_GUARD").ok().as_deref());
+        STATE.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+        tracing::info!(
+            on,
+            "draw: batch-cull & OOB indirect count guard (LARP_INDIRECT_GUARD, W18C-4)"
+        );
+        on
+    }
+    init()
+}
+
+/// Stage-0 snapshot of `LARP_INDIRECT_GUARD` counters (`checked, clamped, dropped`).
+#[inline]
+#[allow(dead_code)]
+pub(crate) fn indirect_guard_stats() -> (u64, u64, u64) {
+    (
+        INDIRECT_GUARD_CHECKED.load(Ordering::Relaxed),
+        INDIRECT_GUARD_CLAMPED.load(Ordering::Relaxed),
+        INDIRECT_GUARD_DROPPED.load(Ordering::Relaxed),
+    )
+}
+
+/// Minimum payload bytes read for the last record of one indirect signature kind.
+#[inline]
+const fn min_indirect_arg_bytes(kind: u32) -> u64 {
+    match kind {
+        0 => 16, // DrawInstanced
+        1 => 20, // DrawIndexedInstanced
+        _ => 12, // Dispatch / DispatchMesh / DispatchMeshX
+    }
+}
+
+/// Pure `W18C-4` (`LARP_INDIRECT_GUARD`) indirect count clamp:
+/// - Bounds `max` to records physically fitting inside `args_left_bytes` (honoring
+///   padded trailing strides on `max == 1` via `min_indirect_arg_bytes(kind)`).
+/// - Clamps impossible batch-cull counts to `65_535` (and general counts to `262_144`).
+/// Returns `(clamped_max, was_clamped)`.
+#[inline]
+pub(super) const fn clamp_indirect_max_count(
+    enabled: bool,
+    kind: u32,
+    max: u32,
+    stride: u32,
+    args_left_bytes: u64,
+    is_cull_chain: bool,
+) -> (u32, bool) {
+    if !enabled || max == 0 {
+        return (max, false);
+    }
+    if stride == 0 {
+        return (0, true);
+    }
+    let stride_u64 = stride as u64;
+    let tail_bytes = min_indirect_arg_bytes(kind);
+    let min_first = if tail_bytes < stride_u64 { tail_bytes } else { stride_u64 };
+    let fit_records = if args_left_bytes < min_first {
+        0u32
+    } else {
+        let extra = (args_left_bytes - min_first) / stride_u64;
+        let total = 1u64.saturating_add(extra);
+        if total > u32::MAX as u64 {
+            u32::MAX
+        } else {
+            total as u32
+        }
+    };
+    let hard_cap = if is_cull_chain {
+        MAX_BATCH_CULL_INDIRECT_COUNT
+    } else {
+        MAX_GENERAL_INDIRECT_COUNT
+    };
+    let limit = if fit_records < hard_cap { fit_records } else { hard_cap };
+    if max > limit {
+        (limit, true)
+    } else {
+        (max, false)
+    }
+}
 
 /// Outcome of [`State::execute_indirect`]: distinguishes transient async-PSO
 /// skips (`PipelinePending`) from genuine unsupported/dropped indirect calls.
@@ -610,6 +718,38 @@ impl State {
         {
             why("misaligned indirect host offset");
             return IndirectOutcome::Dropped;
+        }
+        let guard_on = indirect_guard_enabled();
+        let is_cull_guard = self.cull_chain_dispatched || is_cull_chain_pipeline(p);
+        let (max, guard_clamped) = clamp_indirect_max_count(
+            guard_on,
+            kind,
+            max,
+            stride,
+            args_left_bytes,
+            is_cull_guard,
+        );
+        if guard_on {
+            INDIRECT_GUARD_CHECKED.fetch_add(1, Ordering::Relaxed);
+            if guard_clamped {
+                let n = INDIRECT_GUARD_CLAMPED.fetch_add(1, Ordering::Relaxed) + 1;
+                if n <= 8 || n.is_power_of_two() {
+                    tracing::warn!(
+                        kind,
+                        stride,
+                        clamped_max = max,
+                        args_left_bytes,
+                        is_cull_guard,
+                        clamped_total = n,
+                        "indirect_guard: clamped impossible/OOB indirect count (LARP_INDIRECT_GUARD)"
+                    );
+                }
+                if max == 0 {
+                    INDIRECT_GUARD_DROPPED.fetch_add(1, Ordering::Relaxed);
+                    why("indirect guard clamped impossible count to 0");
+                    return IndirectOutcome::Dropped;
+                }
+            }
         }
         // A dispatch by a program that takes the number of its first group,
         // which may have more groups than the host runs in one dimension:
@@ -1298,7 +1438,13 @@ impl State {
             && stride == 12
             && args_left_bytes >= 12
             && let Some(ser) = p.ser.as_ref()
-            && list.list.cast::<ID3D12GraphicsCommandList4>().is_ok()
+            && {
+                let ok = list.list4.is_some();
+                if ok {
+                    crate::host::direct_recorder::record_qi_elided(1);
+                }
+                ok
+            }
             && let Some(conv) = crate::host::host()
                 .and_then(|h| crate::rt::indirect_rays::IndirectRaysConverter::get_or_init(&h.device))
             && let Some(src) = (unsafe { ID3D12Resource::from_raw_borrowed(&args_buf_raw) })
@@ -1518,9 +1664,10 @@ impl State {
                 let Some(ser) = p.ser.as_ref() else {
                     return IndirectOutcome::Dropped;
                 };
-                let Ok(list4) = list.list.cast::<ID3D12GraphicsCommandList4>() else {
+                let Some(list4) = list.list4.as_ref() else {
                     return IndirectOutcome::Dropped;
                 };
+                crate::host::direct_recorder::record_qi_elided(1);
                 crate::barriers::raytracing_uav_sync(list);
                 list.keep(ser.sbt_resource());
                 // SAFETY: open list; title RayGen compute root signature and root args were
@@ -2294,5 +2441,35 @@ impl HostIaMirror {
         }
         self.ib = Some(key);
         true
+    }
+}
+
+#[cfg(test)]
+mod indirect_guard_tests {
+    use super::*;
+
+    #[test]
+    fn indirect_guard_clamps_impossible_batch_cull_and_oob_counts_preserving_valid_records() {
+        assert!(parse_indirect_guard_env(None));
+        assert!(parse_indirect_guard_env(Some("1")));
+        assert!(!parse_indirect_guard_env(Some("0")));
+        assert!(!parse_indirect_guard_env(Some("off")));
+
+        // Valid single record with padded stride (12B Dispatch record in 12B tail, stride 32).
+        assert_eq!(clamp_indirect_max_count(true, 2, 1, 32, 12, false), (1, false));
+        // Valid 64-record draw batch fitting in 64 * 16 = 1024 bytes.
+        assert_eq!(clamp_indirect_max_count(true, 0, 64, 16, 1024, false), (64, false));
+        // OOB count (100 records asked, only 4 fit in 64 bytes of stride 16) -> clamped to 4!
+        assert_eq!(clamp_indirect_max_count(true, 0, 100, 16, 64, false), (4, true));
+        // Impossible batch-cull count (u32::MAX with huge buffer) -> clamped to 65,535!
+        assert_eq!(
+            clamp_indirect_max_count(true, 10, u32::MAX, 12, 1 << 30, true),
+            (MAX_BATCH_CULL_INDIRECT_COUNT, true)
+        );
+        // Zero stride or sub-record buffer drops cleanly to 0.
+        assert_eq!(clamp_indirect_max_count(true, 0, 4, 0, 1024, false), (0, true));
+        assert_eq!(clamp_indirect_max_count(true, 1, 1, 20, 8, false), (0, true));
+        // Kill-switch (`LARP_INDIRECT_GUARD=0`) passes through untouched.
+        assert_eq!(clamp_indirect_max_count(false, 10, u32::MAX, 12, 16, true), (u32::MAX, false));
     }
 }

@@ -8674,16 +8674,22 @@ impl State {
                         let stage_idx = _stage_idx;
                         #[cfg(not(feature = "diagnostics"))]
                         let cache_ways = if stage_idx < 4 { cache_ways_cfg } else { 0 };
+                        // NS3-1.3 / NS3-3.2: evaluate `oldshadows::passed_over()` BEFORE
+                        // checking `stage_bind_cache` so (a) tracer `Seen::last` stays
+                        // current across cache-hit frames (no false `Why::Gap`) and
+                        // (b) camera cuts / post-load gaps bypass cached history SRVs.
+                        let pass_over_old_shadows =
+                            stage.old_shadows && crate::oldshadows::passed_over();
                         #[cfg(feature = "diagnostics")]
                         let cache_hit: Option<(Arg, u64)> = None;
                         #[cfg(not(feature = "diagnostics"))]
-                        let shift_epoch = if cache_ways > 0 && bctx.pack_t252 {
+                        let shift_epoch = if cache_ways > 0 && !pass_over_old_shadows && bctx.pack_t252 {
                             get_shift_epoch(&mut bctx.cached_shift_epoch, bl.host)
                         } else {
                             0
                         };
                         #[cfg(not(feature = "diagnostics"))]
-                        let cache_hit = if cache_ways > 0 {
+                        let cache_hit = if cache_ways > 0 && !old_shadows_bypass_bind_cache(stage.old_shadows, pass_over_old_shadows) {
                             self.lookup_stage_bind_cache_cold(
                                 list,
                                 list_id,
@@ -8728,7 +8734,7 @@ impl State {
                                 compute,
                                 stores: stage_stores,
                             };
-                            self.no_old_shadows = stage.old_shadows && crate::oldshadows::passed_over();
+                            self.no_old_shadows = pass_over_old_shadows;
                             let view = self.table_lists(&call, &mut bctx);
                             let passed_old_shadows = self.no_old_shadows;
                             self.no_old_shadows = false;
@@ -12860,11 +12866,7 @@ impl State {
                 crate::frameword::WATCH.placed(index.is_some());
             }
             if passed_over {
-                for k in crate::oldshadows::HISTORY {
-                    if let Some(w) = words.get_mut(start + k as usize) {
-                        *w = host.title_null();
-                    }
-                }
+                apply_old_shadows_null_srvs(&mut words[start..], host.title_null());
             }
             if !passed_over && !had_frame_word && twins.is_empty() && (needs_strip || !viewed.is_empty()) && reach as usize <= len && (viewed.is_empty() || bytes_len <= 64) {
                 let (chunk, offset, _) = self.put(list, heap_key, host, &words[start..start + len])?;
@@ -19953,6 +19955,24 @@ const fn should_try_workgraph_cull_mesh_draw(
     mesh_nodes_ready && has_list10 && vertices_gpu != 0 && indices_gpu != 0 && meshlet_count != 0
 }
 
+/// True when a local-light shadow tracer must bypass `stage_bind_cache` to
+/// substitute null SRVs for `crate::oldshadows::HISTORY` (`NS3-1.3`/`NS3-3.2`).
+#[inline(always)]
+const fn old_shadows_bypass_bind_cache(stage_old_shadows: bool, passed_over: bool) -> bool {
+    stage_old_shadows && passed_over
+}
+
+/// Replaces `crate::oldshadows::HISTORY` (`[10, 11]`) entries in `table_words`
+/// with `null_slot` so local-light RT shadow tracers drop stale history frames.
+#[inline]
+fn apply_old_shadows_null_srvs(table_words: &mut [u32], null_slot: u32) {
+    for k in crate::oldshadows::HISTORY {
+        if let Some(w) = table_words.get_mut(k as usize) {
+            *w = null_slot;
+        }
+    }
+}
+
 fn is_cull_chain_pipeline(p: &HostPipeline) -> bool {
     p.stages.iter().any(|s| s.shader.cull)
 }
@@ -20322,3 +20342,27 @@ mod v2_bypass_tests;
 
 #[cfg(test)]
 mod bake_pixel_shader_tests;
+
+#[cfg(test)]
+mod old_shadows_tests {
+    use super::*;
+
+    #[test]
+    fn old_shadows_bypasses_bind_cache_and_substitutes_history_null_srvs() {
+        assert!(!old_shadows_bypass_bind_cache(false, false));
+        assert!(!old_shadows_bypass_bind_cache(false, true));
+        assert!(!old_shadows_bypass_bind_cache(true, false));
+        assert!(old_shadows_bypass_bind_cache(true, true));
+
+        let mut words = [0x1111u32; 16];
+        let null_slot = 0xDEAD_0000u32;
+        apply_old_shadows_null_srvs(&mut words, null_slot);
+        for (i, &w) in words.iter().enumerate() {
+            if crate::oldshadows::HISTORY.contains(&(i as u32)) {
+                assert_eq!(w, null_slot, "HISTORY slot {i} must become null SRV");
+            } else {
+                assert_eq!(w, 0x1111u32, "non-HISTORY slot {i} must stay untouched");
+            }
+        }
+    }
+}
