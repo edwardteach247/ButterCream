@@ -9251,8 +9251,7 @@ pub(crate) fn host_intel_wave_none() -> bool {
 }
 
 /// Stage 0 activation counter for `wave_none_group64` translations.
-#[allow(dead_code)]
-pub(crate) fn intel_wave_none_applied() -> u64 {
+pub fn intel_wave_none_applied() -> u64 {
     INTEL_WAVE_NONE_APPLIED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
@@ -10235,16 +10234,7 @@ impl<'a> Lower<'a> {
                 && x.native.wave64
                 && group == 64
                 && !LANE_PAIRS.get()
-                && host_intel_wave_none();
-            if wave_none_group64 {
-                let hits = INTEL_WAVE_NONE_APPLIED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-                let h = super::by_hash::current_hash();
-                INTEL_WAVE_NONE_LOGGED.call_once(|| {
-                    eprintln!(
-                        "larp-shader: stage0 ns3_51_intel_wave_none applied={hits} first={h:016x} group=64 wave_size=None (LARP_INTEL_WAVE_NONE=0 reverts)"
-                    );
-                });
-            }
+                && super::TargetCaps::from_host().intel_wave_none_group64;
             // A host whose waves are at most 32 lanes (NVIDIA) refuses `WaveSize(64)`. A console
             // wave64 program whose cross-lane code stays inside 32-lane halves â€“ DPP rows,
             // `ds_swizzle`, `v_permlane16` / `v_permlanex16`, which the ISA confines there â€“ runs
@@ -10613,8 +10603,20 @@ impl<'a> Lower<'a> {
                     i.name() == "v_readfirstlane_b32"
                         && !i.writes.first().is_some_and(|w| x.res.waterfall.reads.contains(&w.1))
                 });
-            if wave_none_group64 {
+            // Only emit `WaveSize = None` once Group64 lowering actually succeeded (`wave != 64`):
+            // when `lds_ok` failed on an un-widened attempt, keep `Some(64)` so `widen()`/`emit_forms`
+            // sees `stuck` and widens `!all` branches into real `w64_*` group barriers instead of
+            // shipping raw Wave64 instructions under `WaveSize = None` (`NS3-5.1` Wave 2).
+            if wave_none_group64 && wave != 64 {
                 s.wave_size = None;
+                let hits =
+                    INTEL_WAVE_NONE_APPLIED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                let h = super::by_hash::current_hash();
+                INTEL_WAVE_NONE_LOGGED.call_once(|| {
+                    eprintln!(
+                        "larp-shader: stage0 ns3_51_intel_wave_none applied={hits} first={h:016x} group=64 wave_size=None (LARP_INTEL_WAVE_NONE=0 reverts)"
+                    );
+                });
             } else if console_lanes || one_wave && s.lds_dwords > 0 || needs_first_lane_wave {
                 s.wave_size = Some(wave);
             } else if compute_wave32() && !host_uses_wave32() && group >= 32 {
@@ -11924,6 +11926,9 @@ impl<'a> Lower<'a> {
         let mut r_lo = self.s.m.extract(c, split, 0);
         let mut r_hi = self.s.m.extract(c, split, 1);
         if self.exchange.is_some() {
+            if self.wave_none_group64 {
+                return Err("f64 wave sum under wave_none_group64");
+            }
             if !self.all_lanes(self.cur_ir) {
                 need(self.cur_ir);
                 return Err("a wave reduction where not every lane runs");
@@ -11987,6 +11992,9 @@ impl<'a> Lower<'a> {
         }
         if self.local {
             return Err("a wave sum of 16-bit floats in a half-wave");
+        }
+        if self.wave_none_group64 {
+            return Err("a wave sum of 16-bit floats under wave_none_group64");
         }
         // two host waves of 32 that exchange, or one host wave of 64 lanes
         let halves = match (&self.exchange, self.s.wave_size) {
@@ -14219,7 +14227,7 @@ impl<'a> Lower<'a> {
                 if !self.balloting.insert(lo) {
                     return Err("a lane mask whose lanes depend on its own value");
                 }
-                let xy = if super::host_intel_windows()
+                let xy = if (super::host_intel_windows() || self.wave_none_group64)
                     && self.exchange.as_ref().is_some_and(|e| !e.1)
                     && !self.local
                     && !local_body
@@ -16120,38 +16128,24 @@ impl<'a> Lower<'a> {
         self.s.op(at, "waveIsFirstLane", Attr::NoUnwind, i1t, 110, &[])
     }
 
-    /// Initializes `dwords` contiguous slots starting at `slot` to `vals` (guarded by `tid == 0`
-    /// when `at == self.cur`, else identical constant store matching `wave_base`).
+    /// Initializes `vals.len()` contiguous slots starting at `slot` to constant `vals` in
+    /// block `at` without splitting basic blocks (every lane writes the identical constant
+    /// before `group_sync(at)`, matching `wave_base` so callers holding cached `at`/`self.cur`
+    /// never see stale pre-split blocks or forward references outside phis).
     fn w64_init_slots(&mut self, at: usize, slot: u32, vals: &[V]) -> usize {
-        let tid = self.console_thread();
-        let zero = self.s.m.i32(0);
         let lds = self.s.lds();
-        if at == self.cur {
-            let is0 = self.s.m.cmp(self.cur, pred::EQ, tid, zero);
-            let g = self.begin_guarded(Some(is0));
-            for (k, &val) in vals.iter().enumerate() {
-                let idx = self.s.m.i32(slot + k as u32);
-                let ptr = self.s.m.element(self.cur, lds, idx);
-                self.s.m.store(self.cur, ptr, val);
-            }
-            self.end_guarded(g, &[]);
-            self.group_sync(self.cur);
-            self.cur
-        } else {
-            for (k, &val) in vals.iter().enumerate() {
-                let idx = self.s.m.i32(slot + k as u32);
-                let ptr = self.s.m.element(at, lds, idx);
-                self.s.m.store(at, ptr, val);
-            }
-            self.group_sync(at);
-            at
+        for (k, &val) in vals.iter().enumerate() {
+            let idx = self.s.m.i32(slot + k as u32);
+            let ptr = self.s.m.element(at, lds, idx);
+            self.s.m.store(at, ptr, val);
         }
+        self.group_sync(at);
+        at
     }
 
     /// Exact workgroup-wide 64-thread `any(set)` across arbitrary SIMD8/16/32/64 host waves
     /// (mirrors `group_wave64.hlsli::GroupAny64` with a trailing barrier for safe reuse).
-    /// Returns `(result, updated_block)` so callers passing `at == self.cur` stay in the
-    /// post-split join block.
+    /// Always branchless in block `at` (never splits `self.cur` or invalidates cached blocks).
     fn w64_any(&mut self, at: usize, set: V) -> Result<(V, usize), Why> {
         let slot = self.w64_slot.ok_or("missing w64 scratch slot for GroupAny64")?;
         let (i1t, i32t) = (self.s.t.i1, self.s.t.i32);
@@ -16162,20 +16156,10 @@ impl<'a> Lower<'a> {
         let w_any = self.s.op(at, "waveAnyTrue", Attr::NoUnwind, i1t, 113, &[set]);
         let is_first = self.w64_is_first_lane(at);
         let do_wr = self.s.m.bin(at, Bin::And, w_any, is_first);
-        let at = if at == self.cur {
-            let g = self.begin_guarded(Some(do_wr));
-            let idx = self.s.m.i32(slot);
-            let ptr = self.s.m.element(self.cur, lds, idx);
-            self.s.m.store(self.cur, ptr, one);
-            self.end_guarded(g, &[]);
-            self.cur
-        } else {
-            let v = self.s.m.select(at, do_wr, one, zero);
-            let idx = self.s.m.i32(slot);
-            let ptr = self.s.m.element(at, lds, idx);
-            self.s.m.atomic(at, Rmw::Or, ptr, v);
-            at
-        };
+        let v = self.s.m.select(at, do_wr, one, zero);
+        let idx = self.s.m.i32(slot);
+        let ptr = self.s.m.element(at, lds, idx);
+        self.s.m.atomic(at, Rmw::Or, ptr, v);
         self.group_sync(at);
         let idx = self.s.m.i32(slot);
         let ptr = self.s.m.element(at, lds, idx);
@@ -16187,6 +16171,7 @@ impl<'a> Lower<'a> {
 
     /// Exact workgroup-wide 64-bit ballot `(lo, hi)` across arbitrary SIMD8/16/32/64 host waves
     /// (mirrors `group_wave64.hlsli::GroupTileTail_64` ballot path).
+    /// Always branchless in block `at` so `mask_dword`/`wave64_ballot` never split `self.cur`.
     fn w64_ballot(&mut self, at: usize, bit: V) -> Result<(V, V), Why> {
         let slot = self.w64_slot.ok_or("missing w64 scratch slot for GroupBallot64")?;
         let i32t = self.s.t.i32;
@@ -16212,23 +16197,12 @@ impl<'a> Lower<'a> {
         let wa_lo = self.s.op(at, "waveActiveBit.i32", Attr::NoUnwind, i32t, 120, &[my_lo, k_or]);
         let wa_hi = self.s.op(at, "waveActiveBit.i32", Attr::NoUnwind, i32t, 120, &[my_hi, k_or]);
         let is_first = self.w64_is_first_lane(at);
-        let at = if at == self.cur {
-            let g = self.begin_guarded(Some(is_first));
-            let p0 = self.s.m.element(self.cur, lds, s0);
-            let p1 = self.s.m.element(self.cur, lds, s1);
-            self.s.m.atomic(self.cur, Rmw::Or, p0, wa_lo);
-            self.s.m.atomic(self.cur, Rmw::Or, p1, wa_hi);
-            self.end_guarded(g, &[]);
-            self.cur
-        } else {
-            let v_lo = self.s.m.select(at, is_first, wa_lo, zero);
-            let v_hi = self.s.m.select(at, is_first, wa_hi, zero);
-            let p0 = self.s.m.element(at, lds, s0);
-            let p1 = self.s.m.element(at, lds, s1);
-            self.s.m.atomic(at, Rmw::Or, p0, v_lo);
-            self.s.m.atomic(at, Rmw::Or, p1, v_hi);
-            at
-        };
+        let v_lo = self.s.m.select(at, is_first, wa_lo, zero);
+        let v_hi = self.s.m.select(at, is_first, wa_hi, zero);
+        let p0 = self.s.m.element(at, lds, s0);
+        let p1 = self.s.m.element(at, lds, s1);
+        self.s.m.atomic(at, Rmw::Or, p0, v_lo);
+        self.s.m.atomic(at, Rmw::Or, p1, v_hi);
         self.group_sync(at);
         let p0 = self.s.m.element(at, lds, s0);
         let p1 = self.s.m.element(at, lds, s1);
@@ -16250,44 +16224,19 @@ impl<'a> Lower<'a> {
         let s0 = self.s.m.i32(slot);
         let s8 = self.s.m.i32(slot + 8);
         if op == Op::AddF {
-            let tid = self.console_thread();
-            let k8 = self.s.m.i32(8);
-            let lt8 = self.s.m.cmp(at, pred::IULT, tid, k8);
-            let at = if at == self.cur {
-                let g = self.begin_guarded(Some(lt8));
-                let idx = self.s.m.bin(self.cur, Bin::Add, s0, tid);
-                let ptr = self.s.m.element(self.cur, lds, idx);
-                self.s.m.store(self.cur, ptr, zero);
-                let g_cnt = self.s.m.cmp(self.cur, pred::EQ, tid, zero);
-                let gc = self.begin_guarded(Some(g_cnt));
-                let cp = self.s.m.element(self.cur, lds, s8);
-                self.s.m.store(self.cur, cp, zero);
-                self.end_guarded(gc, &[]);
-                self.end_guarded(g, &[]);
-                self.group_sync(self.cur);
-                self.cur
-            } else {
-                for k in 0..9u32 {
-                    let sk = self.s.m.i32(slot + k);
-                    let ptr = self.s.m.element(at, lds, sk);
-                    self.s.m.store(at, ptr, zero);
-                }
-                self.group_sync(at);
-                at
-            };
-            let is_first = self.w64_is_first_lane(at);
-            let at = if at == self.cur {
-                let g = self.begin_guarded(Some(is_first));
-                let cp = self.s.m.element(self.cur, lds, s8);
-                let wid = self.s.m.atomic(self.cur, Rmw::Add, cp, one);
-                let idx = self.s.m.bin(self.cur, Bin::Add, s0, wid);
-                let ptr = self.s.m.element(self.cur, lds, idx);
-                self.s.m.store(self.cur, ptr, rb);
-                self.end_guarded(g, &[]);
-                self.cur
-            } else {
+            if at != self.cur {
                 return Err("GroupReduce64 AddF outside current block");
-            };
+            }
+            let at = self.w64_init_slots(at, slot, &[zero; 9]);
+            let is_first = self.w64_is_first_lane(at);
+            let g = self.begin_guarded(Some(is_first));
+            let cp = self.s.m.element(self.cur, lds, s8);
+            let wid = self.s.m.atomic(self.cur, Rmw::Add, cp, one);
+            let idx = self.s.m.bin(self.cur, Bin::Add, s0, wid);
+            let ptr = self.s.m.element(self.cur, lds, idx);
+            self.s.m.store(self.cur, ptr, rb);
+            self.end_guarded(g, &[]);
+            let at = self.cur;
             self.group_sync(at);
             let mut vals = Vec::with_capacity(8);
             for k in 0..8u32 {
@@ -16337,18 +16286,9 @@ impl<'a> Lower<'a> {
         let init_v = self.s.m.i32(init_k);
         let at = self.w64_init_slots(at, slot, &[init_v]);
         let is_first = self.w64_is_first_lane(at);
-        let at = if at == self.cur {
-            let g = self.begin_guarded(Some(is_first));
-            let ptr = self.s.m.element(self.cur, lds, s0);
-            self.s.m.atomic(self.cur, rmw, ptr, val_in);
-            self.end_guarded(g, &[]);
-            self.cur
-        } else {
-            let v = self.s.m.select(at, is_first, val_in, init_v);
-            let ptr = self.s.m.element(at, lds, s0);
-            self.s.m.atomic(at, rmw, ptr, v);
-            at
-        };
+        let v = self.s.m.select(at, is_first, val_in, init_v);
+        let ptr = self.s.m.element(at, lds, s0);
+        self.s.m.atomic(at, rmw, ptr, v);
         self.group_sync(at);
         let ptr = self.s.m.element(at, lds, s0);
         let raw = self.s.m.load(at, ptr);

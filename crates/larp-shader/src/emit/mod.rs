@@ -170,6 +170,85 @@ pub use bitcode::opt::{
     wavec_ir_stage0_stats,
 };
 pub use bitcode::opt::sample_grad_bias::applied_count as road_sample_grad_bias_applied;
+pub use bitcode::opt::ser_hint::{
+    NATIVE_COMPUTE_FOLDS, NativeComputeFold, NativeFoldKind, SER_HINT_ONLY, SER_HINT_PLANS,
+    SerHintKind, SerHintLowerReport, SerHintPlan, SerHintSite, native_compute_fold_for,
+    ser_hint_plan_for, ser_hint_stage0_stats,
+};
+pub use lower::intel_wave_none_applied;
+
+/// Backend-agnostic target GPU capability descriptor governing pure-Rust Mid-IR lowering
+/// (`NS3-5.1` Wave 2: folds `shaders/replace/intel/`, `shaders/replace/6_9/`, and
+/// `shaders/native/` into `larp-shader` instead of build-time `dxc.exe` shader copies).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TargetCaps {
+    /// Target DXIL shader model minor version (`6..=10`).
+    pub sm_minor: u32,
+    /// Maximum host wave size (`32` or `64`).
+    pub max_wave: u32,
+    /// Whether the host runs 32-lane waves by default.
+    pub uses_wave32: bool,
+    /// Whether native 16-bit FP16 lowering is verified on this host.
+    pub native_16bit: bool,
+    /// Host DXR ray-tracing tier (`0`, `11`, `12`).
+    pub rt_tier: u32,
+    /// Intel Arc `Wave=NONE` Group64 lowering (`LARP_INTEL_WAVE_NONE`).
+    pub intel_wave_none_group64: bool,
+    /// Hard guardrail: DXR 1.2 SER is strictly hint-only (`dx::MaybeReorderThread` with
+    /// `HitObject::MakeNop()`, NEVER `HitObject::TraceRay` / `Invoke`).
+    pub ser_hint_only: bool,
+    /// Whether DXR 1.2 SER coherence hints are active (`lib_6_9` target).
+    pub ser_reorders: bool,
+    /// True only when emitting a DXR 1.2 `lib_6_9` RayGen shader (never true for `cs_6_6`/`cs_6_10`).
+    pub ser_raygen_target: bool,
+}
+
+impl TargetCaps {
+    /// Captures the active host capability configuration from `larp-shader` globals.
+    pub fn from_host() -> Self {
+        Self {
+            sm_minor: lower::target_shader_model() & 0xF,
+            max_wave: lower::host_max_wave(),
+            uses_wave32: lower::host_uses_wave32(),
+            native_16bit: lower::host_native_16bit_verified(),
+            rt_tier: lower::host_rt_tier().max(0) as u32,
+            intel_wave_none_group64: lower::host_intel_wave_none(),
+            ser_hint_only: SER_HINT_ONLY,
+            ser_reorders: lower::host_supports_dxr12(),
+            ser_raygen_target: false,
+        }
+    }
+
+    /// Preset for Intel Arc Windows `Wave=NONE` Group64 lowering (`-171.7k` LOC `intel/`).
+    pub const fn intel_arc_wave_none() -> Self {
+        Self {
+            sm_minor: 6,
+            max_wave: 32,
+            uses_wave32: true,
+            native_16bit: true,
+            rt_tier: 11,
+            intel_wave_none_group64: true,
+            ser_hint_only: SER_HINT_ONLY,
+            ser_reorders: false,
+            ser_raygen_target: false,
+        }
+    }
+
+    /// Preset for DXR 1.2 hint-only SER lowering (`-5.1k` LOC `6_9/`, `SER_HINT_ONLY = true`).
+    pub const fn dxr12_ser_hint_only() -> Self {
+        Self {
+            sm_minor: 9,
+            max_wave: 32,
+            uses_wave32: true,
+            native_16bit: true,
+            rt_tier: 12,
+            intel_wave_none_group64: false,
+            ser_hint_only: SER_HINT_ONLY,
+            ser_reorders: true,
+            ser_raygen_target: true,
+        }
+    }
+}
 pub use bvh_lift::{LiftStatsSnapshot as BvhLiftStats, lift_stats as bvh_lift_stats};
 pub use by_hash::{
     glass_rays, glass_rays_refused, reflection_program, reflection_quality,

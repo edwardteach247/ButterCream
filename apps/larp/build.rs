@@ -93,12 +93,11 @@ fn main() {
 }
 
 /// A replacement's stage names and dxc's target profiles.
-const STAGES: [(&str, &str); 5] = [
+const STAGES: [(&str, &str); 4] = [
     ("compute", "cs_6_6"),
     ("pixel", "ps_6_6"),
     ("vertex", "vs_6_6"),
     ("mesh", "ms_6_6"),
-    ("raygen", "lib_6_9"),
 ];
 
 /// The target profile of a file named `<16 hex>.<stage>` (without its
@@ -353,7 +352,6 @@ fn uses_resolve_virt_slot(path: &Path, root: &Path, visited: &mut std::collectio
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CompilerTier {
     Default,
-    Sm6_9,
     Sm6_10,
 }
 
@@ -380,35 +378,8 @@ fn probe_dxc(dxc: &Path, tag: &str, profile: &str, hlsl: &str) -> bool {
     ok
 }
 
-fn supports_lib_6_9(dxc: &Path) -> bool {
-    probe_dxc(
-        dxc,
-        "69",
-        "lib_6_9",
-        "[shader(\"raygeneration\")] void main() { dx::HitObject h = dx::HitObject::MakeNop(); dx::MaybeReorderThread(h, 0u, 1u); }\n",
-    )
-}
-
 fn supports_cs_6_10(dxc: &Path) -> bool {
     probe_dxc(dxc, "610", "cs_6_10", "[numthreads(1,1,1)] void main() {}\n")
-}
-
-/// Auto-discovers a DXC 1.9+ compiler capable of `lib_6_9` DXR 1.2 SER
-/// (`DXC_6_9` env -> primary DXC -> Windows Kits `10.0.26100.0+`).
-fn dxc_6_9(primary: &Path) -> Option<PathBuf> {
-    if let Some(p) = std::env::var_os("DXC_6_9")
-        .filter(|d| !d.is_empty())
-        .map(PathBuf::from)
-        .filter(|p| p.is_file())
-    {
-        return supports_lib_6_9(&p).then_some(p);
-    }
-    if supports_lib_6_9(primary) {
-        return Some(primary.to_path_buf());
-    }
-    windows_kits_dxc_candidates()
-        .into_iter()
-        .find(|cand| cand.as_path() != primary && supports_lib_6_9(cand))
 }
 
 /// Auto-discovers an SM 6.10 DXC compiler (`DXC_6_10` env -> `%LOCALAPPDATA%\dilih\sm610-preview`
@@ -737,14 +708,11 @@ fn replacements() {
     let repo = manifest_dir.join("..").join("..");
     let shaders = repo.join("shaders");
     let sources = shaders.join("replace");
-    let sources_6_9 = sources.join("6_9");
-    let sources_intel = sources.join("intel");
     let sources_hdr = shaders.join("replace-hdr");
     let out = repo.join("target").join("shader-replace");
     println!("cargo:rerun-if-changed={}", shaders.display());
     println!("cargo:rerun-if-changed={}", out.display());
     println!("cargo:rerun-if-env-changed=DXC");
-    println!("cargo:rerun-if-env-changed=DXC_6_9");
     println!("cargo:rerun-if-env-changed=DXC_6_10");
     println!("cargo:rerun-if-env-changed=LOCALAPPDATA");
     let Ok(entries) = std::fs::read_dir(&sources) else {
@@ -756,10 +724,8 @@ fn replacements() {
     let mut include = modified(&manifest_dir.join("build.rs"));
     newest_include(&shaders, &mut include);
     let primary_dxc = dxc();
-    let compiler_6_9 = dxc_6_9(&primary_dxc);
     let compiler_6_10 = dxc_6_10(&primary_dxc);
     let mut compiler: Option<PathBuf> = Some(primary_dxc);
-    let mut warned_no_6_9 = false;
     let mut warned_no_6_10 = false;
     let mut failed: Vec<String> = Vec::new();
     let mut jobs: Vec<CompileJob> = Vec::new();
@@ -1111,154 +1077,11 @@ fn replacements() {
         }
     }
 
-    // V3-6.1: DXR 1.2 RayGen SER (`lib_6_9`) replacements under `shaders/replace/6_9/`.
-    if let Ok(ser_entries) = std::fs::read_dir(&sources_6_9) {
-        let mut ser_files: Vec<PathBuf> = ser_entries.flatten().map(|e| e.path()).filter(|p| p.is_file()).collect();
-        ser_files.sort();
-        for path in &ser_files {
-            let (Some(name), Some(kind)) =
-                (path.file_stem().and_then(|s| s.to_str()), path.extension().and_then(|e| e.to_str()))
-            else {
-                continue;
-            };
-            if kind == "views" || kind == "interface" {
-                let Some(_) = profile(name) else {
-                    failed.push(format!("{}: not named <16 hex digits>.<raygen|compute>.{kind}", path.display()));
-                    continue;
-                };
-                if compiler_6_9.is_none() {
-                    continue;
-                }
-                let file_name = format!("{name}.{kind}");
-                let dir_6_9 = out.join("6_9");
-                expected_by_dir.entry(dir_6_9.clone()).or_default().insert(file_name.clone());
-                std::fs::create_dir_all(&dir_6_9).unwrap_or_else(|e| panic!("{}: {e}", dir_6_9.display()));
-                let to = dir_6_9.join(&file_name);
-                if modified(&to) < modified(path)
-                    && let Err(e) = std::fs::copy(path, &to)
-                {
-                    failed.push(format!("{}: {e}", to.display()));
-                }
-                continue;
-            }
-            if kind != "hlsl" {
-                continue;
-            }
-            let Some(profile) = profile(name) else {
-                failed.push(format!("{}: not named <16 hex digits>.<raygen|compute>.hlsl", path.display()));
-                continue;
-            };
-            if compiler_6_9.is_none() {
-                if !warned_no_6_9 {
-                    warned_no_6_9 = true;
-                    println!("cargo:warning=No SM 6.9 DXC (DXC_6_9 or Windows Kits 10.0.26100.0+) found; skipping optional DXR 1.2 SER lib_6_9 variants");
-                }
-                continue;
-            }
-            let from = modified(path);
-            let source = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-            let uses_min16 = source.contains("min16");
-            let ieee_strict = !uses_min16 && needs_ieee_strict(profile, path, &source, &sources);
-            let enable_16bit = !uses_min16;
-            let uses_layout = uses_view_heap_layout(path, &sources, &mut std::collections::HashSet::new());
-            let uses_indirection = uses_resolve_virt_slot(path, &sources, &mut std::collections::HashSet::new());
-            let out_name = format!("{name}.dxil");
-            let mut queue_6_9 = |base_out: PathBuf, defs: &'static [&'static str]| {
-                for (dir, wide) in [(base_out.join("6_9"), false), (base_out.join("heap-2097152").join("6_9"), true)] {
-                    if wide && !uses_layout {
-                        continue;
-                    }
-                    expected_by_dir.entry(dir.clone()).or_default().insert(out_name.clone());
-                    std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
-                    let to = dir.join(&out_name);
-                    if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
-                        continue;
-                    }
-                    jobs.push((
-                        path.clone(),
-                        to,
-                        profile,
-                        uses_layout.then_some(if wide { 2_097_152 } else { 1_000_000 }),
-                        CompilerTier::Sm6_9,
-                        ieee_strict,
-                        enable_16bit,
-                        defs,
-                    ));
-                }
-            };
-            queue_6_9(out.clone(), NONE_DEFINES);
-            if uses_indirection {
-                queue_6_9(out.join("indirection"), INDIRECTION_DEFINES);
-            }
-        }
-    }
-
-    // W9B-7 (52-larp-on-arc): Intel Arc-only low-scratch compute shaders (`shaders/replace/intel/`).
-    if let Ok(intel_entries) = std::fs::read_dir(&sources_intel) {
-        let mut intel_files: Vec<PathBuf> = intel_entries.flatten().map(|e| e.path()).filter(|p| p.is_file()).collect();
-        intel_files.sort();
-        for path in &intel_files {
-            let (Some(name), Some(kind)) =
-                (path.file_stem().and_then(|s| s.to_str()), path.extension().and_then(|e| e.to_str()))
-            else {
-                continue;
-            };
-            if kind == "views" || kind == "interface" {
-                let Some(_) = profile(name) else {
-                    failed.push(format!("{}: not named <16 hex digits>.<compute|pixel|vertex|mesh>.{kind}", path.display()));
-                    continue;
-                };
-                let file_name = format!("{name}.{kind}");
-                let dir_intel = out.join("intel");
-                expected_by_dir.entry(dir_intel.clone()).or_default().insert(file_name.clone());
-                std::fs::create_dir_all(&dir_intel).unwrap_or_else(|e| panic!("{}: {e}", dir_intel.display()));
-                let to = dir_intel.join(&file_name);
-                if modified(&to) < modified(path)
-                    && let Err(e) = std::fs::copy(path, &to)
-                {
-                    failed.push(format!("{}: {e}", to.display()));
-                }
-                continue;
-            }
-            if kind != "hlsl" {
-                continue;
-            }
-            let Some(profile) = profile(name) else {
-                failed.push(format!("{}: not named <16 hex digits>.<compute|pixel|vertex|mesh>.hlsl", path.display()));
-                continue;
-            };
-            let from = modified(path);
-            let source = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-            let uses_min16 = source.contains("min16");
-            let ieee_strict = !uses_min16 && needs_ieee_strict(profile, path, &source, &sources);
-            let enable_16bit = !uses_min16;
-            let uses_layout = uses_view_heap_layout(path, &sources, &mut std::collections::HashSet::new());
-            let defs = if source.contains("LARP_COMMITTED_GUARD") { INTEL_DEFINES } else { NONE_DEFINES };
-            let out_name = format!("{name}.dxil");
-            let base_dir = out.join("intel");
-            for (dir, wide) in [(base_dir.clone(), false), (base_dir.join("heap-2097152"), true)] {
-                if wide && !uses_layout {
-                    continue;
-                }
-                expected_by_dir.entry(dir.clone()).or_default().insert(out_name.clone());
-                std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
-                let to = dir.join(&out_name);
-                if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
-                    continue;
-                }
-                jobs.push((
-                    path.clone(),
-                    to,
-                    profile,
-                    uses_layout.then_some(if wide { 2_097_152 } else { 1_000_000 }),
-                    CompilerTier::Default,
-                    ieee_strict,
-                    enable_16bit,
-                    defs,
-                ));
-            }
-        }
-    }
+    // NS3-5.1 Wave 2: `replace/intel/` (13 files, -171,748 LOC), `replace/6_9/` +
+    // `ser_common.hlsli` + 5 orphan `.compute.views` (11 files, -5,072 LOC), and
+    // `shaders/native/` (5 files, -38,194 LOC) folded into `TargetCaps` / pure-Rust
+    // lowering (`emit/lower.rs` Intel Wave=NONE Group64 + `emit/bitcode/opt/ser_hint.rs`
+    // SER_HINT_ONLY). Their empty `expected_by_dir` entries above auto-clean stale `.dxil`.
 
     // V2: optional RenoDX HDR tone-map replacements under shaders/replace-hdr/<16 hex>.<stage>.hdr.hlsl.
     if let Ok(hdr_entries) = std::fs::read_dir(&sources_hdr) {
@@ -1328,7 +1151,6 @@ fn replacements() {
         std::thread::scope(|s| {
             for _ in 0..workers {
                 let dxc_path = &dxc_path;
-                let compiler_6_9 = &compiler_6_9;
                 let compiler_6_10 = &compiler_6_10;
                 let sources = &sources;
                 let jobs = &jobs;
@@ -1338,7 +1160,6 @@ fn replacements() {
                     let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let Some((from, to, profile, heap_size, tier, ieee_strict, enable_16bit, defines)) = jobs.get(i) else { break };
                     let tool = match tier {
-                        CompilerTier::Sm6_9 => compiler_6_9.as_deref().unwrap_or(dxc_path.as_path()),
                         CompilerTier::Sm6_10 => compiler_6_10.as_deref().unwrap_or(dxc_path.as_path()),
                         CompilerTier::Default => dxc_path.as_path(),
                     };
