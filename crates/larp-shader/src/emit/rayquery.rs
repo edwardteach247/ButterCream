@@ -215,9 +215,11 @@ fn is_backface_split_eligible(site: &sites::Site, dyn_ssa: Option<DynamicSsa>) -
     let Some(body) = site.body.as_ref() else {
         return false;
     };
-    site.flags == sites::FORCE_NON_OPAQUE
+    let flags_static = dyn_ssa.map_or(site.flags, |d| d.flags_static);
+    let has_dyn_flags = dyn_ssa.is_some_and(|d| matches!(d.flags, SsaU32::Reg(_)));
+    flags_static == sites::FORCE_NON_OPAQUE
+        && !has_dyn_flags
         && site.lane_flags.is_none()
-        && dyn_ssa.is_none()
         && matches!(body.commit, sites::Commit::Ne(0xfe))
         && site.group.is_empty()
         && site.loads.is_empty()
@@ -3641,18 +3643,28 @@ mod tests {
         s.flags = sites::FORCE_NON_OPAQUE | sites::ACCEPT_FIRST_HIT_AND_END_SEARCH;
         assert!(!is_backface_split_eligible(&s, None));
 
-        // lane_flags or dynamic SSA present.
+        // lane_flags or dynamic-register ray flags present (const DynamicSsa from auto-bvh-lift IS eligible).
         let mut s = base.clone();
         s.lane_flags = Some(12);
         assert!(!is_backface_split_eligible(&s, None));
-        let dyn_ssa = DynamicSsa {
+        let const_dyn_ssa = DynamicSsa {
             flags_static: sites::FORCE_NON_OPAQUE,
             flags: SsaU32::Const(sites::FORCE_NON_OPAQUE),
             mask: SsaU32::Const(0xff),
             mask_shifted_24: false,
             tmin: Tmin::Const(0.0),
         };
-        assert!(!is_backface_split_eligible(&base, Some(dyn_ssa)));
+        assert!(is_backface_split_eligible(&base, Some(const_dyn_ssa)));
+        let reg_flags_ssa = DynamicSsa {
+            flags: SsaU32::Reg(crate::ir::Reg::V(10)),
+            ..const_dyn_ssa
+        };
+        assert!(!is_backface_split_eligible(&base, Some(reg_flags_ssa)));
+        let bad_static_flags_ssa = DynamicSsa {
+            flags_static: sites::CULL_BACK_FACING_TRIANGLES,
+            ..const_dyn_ssa
+        };
+        assert!(!is_backface_split_eligible(&base, Some(bad_static_flags_ssa)));
 
         // Non-empty site loads, body loads, or group.
         static FAKE_LOADS: &[(usize, sites::Field)] = &[(0x100, sites::Field::InstanceId)];
