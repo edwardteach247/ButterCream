@@ -4939,7 +4939,10 @@ mod tests {
         assert!(pixel_count >= 3, "expected >= 3 remaining pixel replacements, got {pixel_count}");
         assert_eq!(quad_count, pixel_count, "expected all {pixel_count} pixel replacements to attach .quad.dxil");
         let ind_count = loaded.values().filter(|f| f.indirection.is_some()).count();
-        assert!(ind_count >= 25, "expected >= 25 indirection variants, got {ind_count}");
+        assert!(
+            ind_count >= 12,
+            "expected >= 12 active indirection variants after NS3-5.1 retired 18 miss-only variants, got {ind_count}"
+        );
         let intel_only_count = loaded.values().filter(|f| f.intel_only).count();
         assert_eq!(intel_only_count, 11, "expected 11 Intel Arc-only low-scratch compute shaders");
         let bmg_count = loaded.values().filter(|f| f.battlemage.is_some()).count();
