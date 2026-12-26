@@ -4454,6 +4454,16 @@ pub(crate) fn bake_pending(device: &ID3D12Device, dest: u64, geometries: &[BakeG
     true
 }
 
+/// Human-readable active OMM format (`"4-state"` default, `"2-state"` when overridden
+/// via `LARP_RT_OMM_FORMAT=2state`) for Stage 0 activation telemetry.
+#[inline]
+pub(crate) fn omm_format_name() -> &'static str {
+    match bake::configured_format() {
+        Format::FourState => "4-state",
+        Format::TwoState => "2-state",
+    }
+}
+
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(crate) fn summary() -> String {
     let (total, ia, mesh, bindless) = vertex_source_counts();
@@ -4461,7 +4471,8 @@ pub(crate) fn summary() -> String {
     let tier0_hit_records_synced = tier0_hit_records_synced();
     let ld = tier0_leaf_diag();
     format!(
-        "omm_sources={total} (ia={ia} mesh={mesh} bindless={bindless}) omm_linked={} omm_bake_dispatched={} omm_bake_cached={} omm_bake_failed={} omm_deferred_rebuilds={} mixed_geoms={} per_tri_omm_built={} tier0_checked={tier0_checked} tier0_promoted={tier0_promoted} tier0_geom_promoted={tier0_promoted} tier0_hit_records_synced={tier0_hit_records_synced} tier0_non_opaque_kept={tier0_kept_non_opaque} tier0_kept_non_opaque={tier0_kept_non_opaque} tier0_guard_blocked={tier0_guard_blocked} tier0_leaf_scanned={} tier0_leaf_bits={:?} tier0_leaf_geoms=(zero={},all_op={},all_non={},mixed={},oob_gi={})",
+        "omm_format={} omm_sources={total} (ia={ia} mesh={mesh} bindless={bindless}) omm_linked={} omm_bake_dispatched={} omm_bake_cached={} omm_bake_failed={} omm_deferred_rebuilds={} mixed_geoms={} per_tri_omm_built={} tier0_checked={tier0_checked} tier0_promoted={tier0_promoted} tier0_geom_promoted={tier0_promoted} tier0_hit_records_synced={tier0_hit_records_synced} tier0_non_opaque_kept={tier0_kept_non_opaque} tier0_kept_non_opaque={tier0_kept_non_opaque} tier0_guard_blocked={tier0_guard_blocked} tier0_leaf_scanned={} tier0_leaf_bits={:?} tier0_leaf_geoms=(zero={},all_op={},all_non={},mixed={},oob_gi={})",
+        omm_format_name(),
         linked(),
         BAKE_COUNTS.dispatched.load(Ordering::Relaxed),
         BAKE_COUNTS.skipped_cached.load(Ordering::Relaxed),
@@ -5700,5 +5711,33 @@ mod tests {
         assert!(p1 >= p0);
         assert!(s1 >= s0 + 2);
         assert!(k1 >= k0);
+    }
+
+    #[test]
+    fn ns3_4_2_four_state_omm_default_and_ada_blackwell_rdna4_matrix() {
+        // Default OMM format is 4-state (`OC1_4_STATE`, 2 bits/micro-tri) with zero `isfinite()` in bake HLSL.
+        assert_eq!(bake::parse_omm_format(None), Format::FourState);
+        assert_eq!(omm_format_name(), "4-state");
+        assert!(summary().contains("omm_format="));
+        let hlsl = bake::emit_bake_hlsl_with_hit_guards(None);
+        assert!(!hlsl.contains("isfinite("), "OMM bake HLSL must never emit SM6 isfinite()");
+
+        let dxr12 = Some(d3d12::RAYTRACING_TIER_1_2);
+        let dxr11 = Some(D3D12_RAYTRACING_TIER_1_1.0);
+        // Ada (RTX 4090 `0x2684`), Blackwell (`0x2b85` RTX 5090, `0x2d04` RTX 5060 Ti, `0x2d59` Laptop RTX 5060),
+        // and AMD RDNA 4 (`0x1002:0x7550`) all enable 4-state OMM by default at DXR 1.2.
+        for card in [
+            (0x10de, 0x2684),
+            (0x10de, 0x2b85),
+            (0x10de, 0x2d04),
+            (0x10de, 0x2d59),
+            (0x1002, 0x7550),
+        ] {
+            assert!(device_ok_for(dxr12, Some(card), OmmMode::Bake, false), "card {card:04x?} must enable 4-state OMM");
+            assert!(!device_ok_for(dxr11, Some(card), OmmMode::Bake, false), "tier 1.1 must never enable 4-state OMM");
+        }
+        // Ampere (RTX 3090 `0x2204`) stays OFF by default (no HW OMM) unless explicitly opted in.
+        assert!(!device_ok_for(dxr12, Some((0x10de, 0x2204)), OmmMode::Bake, false));
+        assert!(device_ok_for(dxr12, Some((0x10de, 0x2204)), OmmMode::Bake, true));
     }
 }
