@@ -520,8 +520,9 @@ fn ultra_demand_refill_ready(
     cooldown: TrimCooldownState,
     now_ms: u64,
     small_floor_bucket: bool,
+    reg_non_rtds_bucket: bool,
 ) -> bool {
-    let tier_ok = ultra_low_vram || (low_vram && small_floor_bucket);
+    let tier_ok = ultra_low_vram || (low_vram && (small_floor_bucket || reg_non_rtds_bucket));
     enabled
         && tier_ok
         && demand_refill
@@ -1341,7 +1342,12 @@ fn bucket_target_for_vram(
     if spec.size < regular_block {
         return small_bucket_target_for_tier(effective_base, low_vram, ultra_low_vram, prewarm_rtds);
     }
-    let rtds_share = if effective_base >= 10 {
+    // On <= 8 GB GPUs (`low_vram = true`), reserve at most 1 RT/DS spare so
+    // non-RT/DS streaming pools keep the extra slots instead of repeatedly
+    // warming and trimming unused RT/DS heaps.
+    let rtds_share = if low_vram {
+        usize::from(effective_base >= 2)
+    } else if effective_base >= 10 {
         3
     } else if effective_base >= 4 {
         2
@@ -1381,6 +1387,11 @@ fn bucket_target_for(spec: SpareSpec, effective_base: usize, has_rtds: bool, reg
 #[inline]
 fn is_small_bucket(spec: SpareSpec, regular_block: u64) -> bool {
     !is_rtds(spec) && spec.size < regular_block
+}
+
+#[inline]
+fn is_reg_non_rtds_bucket(spec: SpareSpec, regular_block: u64) -> bool {
+    !is_rtds(spec) && spec.size == regular_block
 }
 
 /// Whether `spec` counts against the shared `effective` regular spare quota.
@@ -1649,7 +1660,7 @@ pub(crate) fn notify_headroom() {
     let cooldown = if cooldown_on { trim_cooldown_state() } else { TrimCooldownState::default() };
     if cooldown_on && cooldown.is_cooling_down(now_ms) {
         let allow_ultra_refill = ultra_refill_enabled()
-            && (cached_ultra_low_vram() || (cached_low_vram() && small_spare_floor_now() > 0))
+            && (cached_ultra_low_vram() || cached_low_vram())
             && ULTRA_REFILL_PENDING.load(Ordering::Acquire)
             && TRIM_EXCESS.load(Ordering::Acquire) == 0
             && crate::commit_pressure::current() < crate::commit_pressure::CommitPressure::Critical
@@ -1918,6 +1929,7 @@ fn spare_pool() -> &'static Arc<SparePool> {
                                         any_needed = true;
                                         let small_floor_bucket =
                                             is_small_bucket(b.spec, regular_block) && small_spare_floor_now() > 0;
+                                        let reg_non_rtds_bucket = is_reg_non_rtds_bucket(b.spec, regular_block);
                                         let demand_ok = ultra_demand_refill_ready(
                                             ultra_on,
                                             ultra_low,
@@ -1931,6 +1943,7 @@ fn spare_pool() -> &'static Arc<SparePool> {
                                             cooldown,
                                             now_ms,
                                             small_floor_bucket,
+                                            reg_non_rtds_bucket,
                                         );
                                         if cooling_down && !demand_ok {
                                             return None;
@@ -2289,15 +2302,15 @@ pub extern "C" fn larp_texheap_take_spare(size: u64, alignment: u64, flags: u32)
             regular_block,
             prewarm_rtds,
         );
+        let is_small_floor = is_small_bucket(spec, regular_block) && small_spare_floor_now() > 0;
+        let is_reg_non_rtds = is_reg_non_rtds_bucket(spec, regular_block);
         if popped.is_none()
             && need_more
             && ultra_refill_enabled()
             && (cached_ultra_low_vram()
-                || (cached_low_vram()
-                    && is_small_bucket(spec, regular_block)
-                    && small_spare_floor_now() > 0))
+                || (cached_low_vram() && (is_small_floor || is_reg_non_rtds)))
             && cap > 0
-            && (effective > 0 || (is_small_bucket(spec, regular_block) && small_spare_floor_now() > 0))
+            && (effective > 0 || is_small_floor)
             && planned_here == 0
             && TRIM_EXCESS.load(Ordering::Acquire) == 0
         {
@@ -4657,12 +4670,13 @@ mod tests {
         assert!(spare_kind(large_64m, b32) == SpareKind::Large);
         assert!(spare_kind(large_rtds_64m, b32) == SpareKind::Large);
 
-        // 8 GB VRAM (`low_vram = true`): strictly leaner than legacy at every effective level.
+        // 8 GB VRAM (`low_vram = true`): strictly leaner than legacy at every effective level,
+        // with RT/DS capped to 1 spare so regular non-RT/DS streaming pools keep the extra slots.
         for (eff, exp_reg, exp_rtds, exp_small, exp_large, exp_cap_mb) in [
-            (12usize, 9usize, 3usize, 2usize, 0usize, 400u64), // legacy: 480 MiB (-80 MiB)
-            (6, 4, 2, 2, 0, 208),                              // legacy: 352 MiB (-144 MiB)
-            (4, 2, 2, 1, 0, 136),                              // legacy: 208 MiB (-72 MiB)
-            (3, 2, 1, 0, 0, 96),                               // legacy: 104 MiB (-8 MiB)
+            (12usize, 11usize, 1usize, 2usize, 0usize, 400u64), // legacy: 480 MiB (-80 MiB)
+            (6, 5, 1, 2, 0, 208),                               // legacy: 352 MiB (-144 MiB)
+            (4, 3, 1, 1, 0, 136),                               // legacy: 208 MiB (-72 MiB)
+            (3, 2, 1, 0, 0, 96),                                // legacy: 104 MiB (-8 MiB)
             (2, 1, 1, 0, 0, 64),
             (1, 1, 0, 0, 0, 32),
             (0, 0, 0, 0, 0, 0),
@@ -4876,29 +4890,38 @@ mod tests {
         let mut cd = TrimCooldownState::default();
         cd.arm(1_000);
         // Too soon after trim (< 500 ms): must stay blocked to avoid trim/warm thrash.
-        assert!(!ultra_demand_refill_ready(true, true, false, true, 0, 1, 2, 0, false, cd, 1_000 + ULTRA_REFILL_MIN_DELAY_MS - 1, false));
+        assert!(!ultra_demand_refill_ready(true, true, false, true, 0, 1, 2, 0, false, cd, 1_000 + ULTRA_REFILL_MIN_DELAY_MS - 1, false, false));
         // At >= 500 ms during active cooldown with live miss demand and clean pressure: allow ONE refill.
-        assert!(ultra_demand_refill_ready(true, true, false, true, 0, 1, 2, 0, false, cd, 1_000 + ULTRA_REFILL_MIN_DELAY_MS, false));
+        assert!(ultra_demand_refill_ready(true, true, false, true, 0, 1, 2, 0, false, cd, 1_000 + ULTRA_REFILL_MIN_DELAY_MS, false, false));
         // Kill-switch, non-ultra/non-low GPU, no demand miss, already planned, cap=0, effective=0 (non-small-floor),
         // pending trim excess, critical commit pressure, or expired cooldown all return false.
-        assert!(!ultra_demand_refill_ready(false, true, false, true, 0, 1, 2, 0, false, cd, 1_500, false));
-        assert!(!ultra_demand_refill_ready(true, false, false, true, 0, 1, 2, 0, false, cd, 1_500, false));
-        assert!(!ultra_demand_refill_ready(true, false, false, true, 0, 1, 2, 0, false, cd, 1_500, true));
-        assert!(!ultra_demand_refill_ready(true, false, true, true, 0, 1, 2, 0, false, cd, 1_500, false));
-        assert!(ultra_demand_refill_ready(true, false, true, true, 0, 1, 2, 0, false, cd, 1_500, true));
-        assert!(!ultra_demand_refill_ready(true, true, false, false, 0, 1, 2, 0, false, cd, 1_500, false));
-        assert!(!ultra_demand_refill_ready(true, true, false, true, 1, 1, 2, 0, false, cd, 1_500, false));
-        assert!(!ultra_demand_refill_ready(true, true, false, true, 0, 0, 2, 0, false, cd, 1_500, false));
-        assert!(!ultra_demand_refill_ready(true, true, false, true, 0, 1, 0, 0, false, cd, 1_500, false));
-        assert!(!ultra_demand_refill_ready(true, true, false, true, 0, 1, 2, 1, false, cd, 1_500, false));
-        assert!(!ultra_demand_refill_ready(true, true, false, true, 0, 1, 2, 0, true, cd, 1_500, false));
-        assert!(!ultra_demand_refill_ready(true, true, false, true, 0, 1, 2, 0, false, cd, 6_000, false));
+        assert!(!ultra_demand_refill_ready(false, true, false, true, 0, 1, 2, 0, false, cd, 1_500, false, false));
+        assert!(!ultra_demand_refill_ready(true, false, false, true, 0, 1, 2, 0, false, cd, 1_500, false, false));
+        assert!(!ultra_demand_refill_ready(true, false, false, true, 0, 1, 2, 0, false, cd, 1_500, true, false));
+        assert!(!ultra_demand_refill_ready(true, false, false, true, 0, 1, 2, 0, false, cd, 1_500, false, true));
+        assert!(!ultra_demand_refill_ready(true, false, true, true, 0, 1, 2, 0, false, cd, 1_500, false, false));
+        assert!(ultra_demand_refill_ready(true, false, true, true, 0, 1, 2, 0, false, cd, 1_500, true, false));
+        // Regular non-RT/DS on `low_vram` may refill 1 spare at `effective > 0`, but stays blocked at `effective == 0`
+        // and when delay/planned/trim_excess/commit guards trip.
+        assert!(ultra_demand_refill_ready(true, false, true, true, 0, 1, 2, 0, false, cd, 1_500, false, true));
+        assert!(!ultra_demand_refill_ready(true, false, true, true, 0, 1, 2, 0, false, cd, 1_000 + ULTRA_REFILL_MIN_DELAY_MS - 1, false, true));
+        assert!(!ultra_demand_refill_ready(true, false, true, true, 0, 1, 0, 0, false, cd, 1_500, false, true));
+        assert!(!ultra_demand_refill_ready(true, false, true, true, 1, 1, 2, 0, false, cd, 1_500, false, true));
+        assert!(!ultra_demand_refill_ready(true, false, true, true, 0, 1, 2, 1, false, cd, 1_500, false, true));
+        assert!(!ultra_demand_refill_ready(true, false, true, true, 0, 1, 2, 0, true, cd, 1_500, false, true));
+        assert!(!ultra_demand_refill_ready(true, true, false, false, 0, 1, 2, 0, false, cd, 1_500, false, false));
+        assert!(!ultra_demand_refill_ready(true, true, false, true, 1, 1, 2, 0, false, cd, 1_500, false, false));
+        assert!(!ultra_demand_refill_ready(true, true, false, true, 0, 0, 2, 0, false, cd, 1_500, false, false));
+        assert!(!ultra_demand_refill_ready(true, true, false, true, 0, 1, 0, 0, false, cd, 1_500, false, false));
+        assert!(!ultra_demand_refill_ready(true, true, false, true, 0, 1, 2, 1, false, cd, 1_500, false, false));
+        assert!(!ultra_demand_refill_ready(true, true, false, true, 0, 1, 2, 0, true, cd, 1_500, false, false));
+        assert!(!ultra_demand_refill_ready(true, true, false, true, 0, 1, 2, 0, false, cd, 6_000, false, false));
         // Small-floor bucket (`small_floor=1`, `cap=1`) must remain refill-eligible at `effective=0` (`>=80%` VRAM)
         // when pressure/trim/commit guards are clean, while still honoring trim_excess/commit_critical/cap=0.
-        assert!(ultra_demand_refill_ready(true, true, false, true, 0, 1, 0, 0, false, cd, 1_500, true));
-        assert!(!ultra_demand_refill_ready(true, true, false, true, 0, 0, 0, 0, false, cd, 1_500, true));
-        assert!(!ultra_demand_refill_ready(true, true, false, true, 0, 1, 0, 1, false, cd, 1_500, true));
-        assert!(!ultra_demand_refill_ready(true, true, false, true, 0, 1, 0, 0, true, cd, 1_500, true));
+        assert!(ultra_demand_refill_ready(true, true, false, true, 0, 1, 0, 0, false, cd, 1_500, true, false));
+        assert!(!ultra_demand_refill_ready(true, true, false, true, 0, 0, 0, 0, false, cd, 1_500, true, false));
+        assert!(!ultra_demand_refill_ready(true, true, false, true, 0, 1, 0, 1, false, cd, 1_500, true, false));
+        assert!(!ultra_demand_refill_ready(true, true, false, true, 0, 1, 0, 0, true, cd, 1_500, true, false));
     }
 
     #[test]
