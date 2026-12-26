@@ -848,10 +848,10 @@ impl State {
         };
         match nat {
             crate::native::Indirect::No => exec(),
-            crate::native::Indirect::Run { i, pso } => {
+            crate::native::Indirect::Run { i, pso, first_bind } => {
                 crate::host::frame_compiler::pod_record_pso(list.id(), pod_queue_id(list), &pso);
                 if !pod_skip_worker_com(list.id()) {
-                    unsafe { list.list.SetPipelineState(&pso) };
+                    first_bind.run(pso.as_raw() as usize, || unsafe { list.list.SetPipelineState(&pso) });
                 }
                 if !exec() {
                     return false;
@@ -861,7 +861,7 @@ impl State {
                 crate::native::ran_native(i);
                 true
             }
-            crate::native::Indirect::Check { i, pso, param, dword, word, number, scratch } => {
+            crate::native::Indirect::Check { i, pso, first_bind, param, dword, word, number, scratch } => {
                 if !exec() {
                     return false;
                 }
@@ -877,10 +877,8 @@ impl State {
                 );
                 crate::host::frame_compiler::pod_record_pso(list.id(), q, &pso);
                 if !pod_skip_worker_com(list.id()) {
-                    unsafe {
-                        list.list.SetComputeRoot32BitConstant(param, word, dword);
-                        list.list.SetPipelineState(&pso);
-                    }
+                    unsafe { list.list.SetComputeRoot32BitConstant(param, word, dword) };
+                    first_bind.run(pso.as_raw() as usize, || unsafe { list.list.SetPipelineState(&pso) });
                 }
                 if !exec() {
                     return false;
@@ -2299,7 +2297,9 @@ impl State {
                                         pso,
                                     );
                                     if !skip_com {
-                                        list.list.SetPipelineState(pso);
+                                        crate::pipeline::host::bind_pso_raw(pso.as_raw() as usize, || {
+                                            list.list.SetPipelineState(pso);
+                                        });
                                     }
                                     self.host_pipeline = self.mdei_run.pso_raw;
                                 } else {
@@ -2621,7 +2621,9 @@ impl State {
                         if let Some(pso) = orig_pso {
                             crate::host::frame_compiler::pod_record_pso(id, q, pso);
                             if !skip_com {
-                                list.list.SetPipelineState(pso);
+                                crate::pipeline::host::bind_pso_raw(pso.as_raw() as usize, || {
+                                    list.list.SetPipelineState(pso);
+                                });
                             }
                         }
                         #[cfg(not(feature = "diagnostics"))]
@@ -3187,7 +3189,9 @@ impl State {
                     crate::host::frame_compiler::pod_record_pso(id, q, pso);
                     if !skip_com {
                         list.list.SetComputeRootSignature(root_sig);
-                        list.list.SetPipelineState(pso);
+                        crate::pipeline::host::bind_pso_raw(pso.as_raw() as usize, || {
+                            list.list.SetPipelineState(pso);
+                        });
                     }
                     self.sent.rebind_all_compute(list);
                     self.host_roots[1] = self.mdei_run.root_raw;
@@ -3195,7 +3199,9 @@ impl State {
                 } else {
                     crate::host::frame_compiler::pod_record_pso(id, q, pso);
                     if !skip_com {
-                        list.list.SetPipelineState(pso);
+                        crate::pipeline::host::bind_pso_raw(pso.as_raw() as usize, || {
+                            list.list.SetPipelineState(pso);
+                        });
                     }
                     self.host_pipeline = self.mdei_run.pso_raw;
                     self.host_roots[1] = 0;
@@ -3379,7 +3385,9 @@ impl State {
             // SAFETY: open list; `pso` is immortal; graphics root signature & args remain bound.
             unsafe {
                 if !pod_skip_worker_com(list.id()) {
-                    list.list.SetPipelineState(pso);
+                    crate::pipeline::host::bind_pso_raw(pso.as_raw() as usize, || {
+                        list.list.SetPipelineState(pso);
+                    });
                 }
                 self.host_pipeline = self.mdei_run.pso_raw;
                 self.host_roots[1] = 0;
@@ -3877,7 +3885,9 @@ impl State {
             {
                 crate::host::frame_compiler::pod_record_pso(id, q, pso);
                 if !skip_com {
-                    list.list.SetPipelineState(pso);
+                    crate::pipeline::host::bind_pso_raw(pso.as_raw() as usize, || {
+                        list.list.SetPipelineState(pso);
+                    });
                 }
             }
             if plan.bind_topology && matches!(entry.kind, 0 | 1) {

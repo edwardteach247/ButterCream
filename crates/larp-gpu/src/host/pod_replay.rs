@@ -925,7 +925,8 @@ impl ReplaySink for D3d12ReplaySink {
         let Some(list7) = self.list7() else { return };
         if let Some(pso) = self.resources.psos.get(pso_key as usize) {
             // SAFETY: open list; strong COM ref pinned inside `self.resources`.
-            unsafe { list7.SetPipelineState(pso) };
+            let key = windows::core::Interface::as_raw(pso) as usize;
+            crate::pipeline::host::bind_pso_raw(key, || unsafe { list7.SetPipelineState(pso) });
         }
     }
 
