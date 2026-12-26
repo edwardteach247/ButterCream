@@ -107,14 +107,20 @@ fn parse_env_tile_heap_mb(val: Option<&str>) -> Option<u64> {
     }
 }
 
+/// DXGI VRAM budget ceiling (`<= 8.5 GiB`) for 8 GB DXR/RT-capable GPUs that
+/// automatically engage `h4` (`4/4/4/16` MiB card/geom/textiles/RT-tile heaps)
+/// per `5060-lead` Cycle 15 2×2 `A-B-A-B` proof (`-197 MiB` `nvidia-smi` peak,
+/// `33.5 -> 0.0` trim ticks; non-DXR 8 GB Pascal stays at `32 MiB`).
+const TIGHT_DXR_VRAM_MAX_BYTES: u64 = 8_704 << 20;
+
 /// Pure resolver for `CardGeometry` (`4`) / `CardTexTilesBase` (`9`) / `CardTexTilesFine` (`10`) pool heap size.
-/// Defaults to `4 MiB` (`FIXED_TILE_HEAP`) on `ultra_low_vram` (`<= 4,608 MiB`)
-/// when `LARP_HEAP_SMALL_16MB` is unset, shrinking trapped empty tile holes
-/// (e.g. `280/784 MB` geom + `119/392 MB` textiles on 3 GiB GTX 970M).
+/// Defaults to `4 MiB` (`FIXED_TILE_HEAP`) on `ultra_low_vram` (`<= 4,608 MiB`) OR
+/// tight `<= 8.5 GiB` DXR/RT-capable GPUs (`NS3-2.3` `h4` promotion) when
+/// `LARP_HEAP_SMALL_16MB` is unset, shrinking trapped empty tile holes.
 /// Override with `=0` (keep `card_heap_bytes`) or `=2|4|8|16|32` (MiB).
 #[inline]
 const fn tile_pool_heap_bytes_for(
-    ultra_low_vram: bool,
+    compact_tile_heaps: bool,
     card_heap_bytes: u64,
     card_env: Option<bool>,
     tile_env_mb: Option<u64>,
@@ -122,7 +128,7 @@ const fn tile_pool_heap_bytes_for(
     match tile_env_mb {
         Some(0) => card_heap_bytes,
         Some(mb) => mb << 20,
-        None if ultra_low_vram && card_env.is_none() => FIXED_TILE_HEAP,
+        None if compact_tile_heaps && card_env.is_none() => FIXED_TILE_HEAP,
         None => card_heap_bytes,
     }
 }
@@ -130,21 +136,26 @@ const fn tile_pool_heap_bytes_for(
 /// Pure resolver for card pool heap size (`Card`, `CardGeometry`,
 /// `CardTransient`, `CardPinned`, `CardUpload`).
 #[inline]
-const fn card_heap_bytes_for(ultra_low_vram: bool, env_override: Option<bool>) -> u64 {
+const fn card_heap_bytes_for(
+    ultra_low_vram: bool,
+    tight_dxr_vram: bool,
+    env_override: Option<bool>,
+) -> u64 {
     match env_override {
         Some(false) => HEAP_SMALL,
         Some(true) => HEAP_SMALL_LOW_VRAM,
         None if ultra_low_vram => HEAP_SMALL_ULTRA_LOW_VRAM,
+        None if tight_dxr_vram => HEAP_SMALL_LOW_VRAM,
         None => HEAP_SMALL,
     }
 }
 
 /// Pure resolver for `4 MiB` fixed RT tile heaps (`CardTilesFixed`).
 #[inline]
-const fn rt_tile_heap_4mb_for(ultra_low_vram: bool, env_override: Option<bool>) -> bool {
+const fn rt_tile_heap_4mb_for(compact_tile_heaps: bool, env_override: Option<bool>) -> bool {
     match env_override {
         Some(v) => v,
-        None => ultra_low_vram,
+        None => compact_tile_heaps,
     }
 }
 
@@ -168,6 +179,30 @@ fn textiles_heap_env_override() -> Option<u64> {
     *OVERRIDE.get_or_init(|| parse_env_tile_heap_mb(std::env::var("LARP_TEXTILES_HEAP_MB").ok().as_deref()))
 }
 
+fn resolve_heap_tier_full(
+    figures: Option<crate::cardmem::Figures>,
+    card_env: Option<bool>,
+    rt_env: Option<bool>,
+    geom_env_mb: Option<u64>,
+    textiles_env_mb: Option<u64>,
+    dxr_capable: bool,
+) -> HeapTierConfig {
+    let budget = figures.map_or(0, |f| f.budget);
+    let ultra_low_vram = crate::texheap::is_ultra_low_vram_budget(budget);
+    let tight_dxr_vram =
+        !ultra_low_vram && dxr_capable && budget > 0 && budget <= TIGHT_DXR_VRAM_MAX_BYTES;
+    let compact_tile_heaps = ultra_low_vram || tight_dxr_vram;
+    let card_heap_bytes = card_heap_bytes_for(ultra_low_vram, tight_dxr_vram, card_env);
+    HeapTierConfig {
+        ultra_low_vram,
+        budget_mb: budget >> 20,
+        card_heap_bytes,
+        rt_tiles_4mb: rt_tile_heap_4mb_for(compact_tile_heaps, rt_env),
+        geom_heap_bytes: tile_pool_heap_bytes_for(compact_tile_heaps, card_heap_bytes, card_env, geom_env_mb),
+        textiles_heap_bytes: tile_pool_heap_bytes_for(compact_tile_heaps, card_heap_bytes, card_env, textiles_env_mb),
+    }
+}
+
 fn resolve_heap_tier_ex(
     figures: Option<crate::cardmem::Figures>,
     card_env: Option<bool>,
@@ -175,17 +210,7 @@ fn resolve_heap_tier_ex(
     geom_env_mb: Option<u64>,
     textiles_env_mb: Option<u64>,
 ) -> HeapTierConfig {
-    let budget = figures.map_or(0, |f| f.budget);
-    let ultra_low_vram = crate::texheap::is_ultra_low_vram_budget(budget);
-    let card_heap_bytes = card_heap_bytes_for(ultra_low_vram, card_env);
-    HeapTierConfig {
-        ultra_low_vram,
-        budget_mb: budget >> 20,
-        card_heap_bytes,
-        rt_tiles_4mb: rt_tile_heap_4mb_for(ultra_low_vram, rt_env),
-        geom_heap_bytes: tile_pool_heap_bytes_for(ultra_low_vram, card_heap_bytes, card_env, geom_env_mb),
-        textiles_heap_bytes: tile_pool_heap_bytes_for(ultra_low_vram, card_heap_bytes, card_env, textiles_env_mb),
-    }
+    resolve_heap_tier_full(figures, card_env, rt_env, geom_env_mb, textiles_env_mb, false)
 }
 
 #[cfg(test)]
@@ -216,13 +241,15 @@ fn heap_tier() -> HeapTierConfig {
         );
     }
     let figures = cached.or_else(crate::cardmem::figures);
+    let dxr_capable = crate::rt::expected_on();
     *CONFIG.get_or_init(|| {
-        let cfg = resolve_heap_tier_ex(
+        let cfg = resolve_heap_tier_full(
             figures,
             card_heap_env_override(),
             rt_tiles_4mb_env_override(),
             geom_heap_env_override(),
             textiles_heap_env_override(),
+            dxr_capable,
         );
         if cfg.ultra_low_vram
             || cfg.card_heap_bytes != HEAP_SMALL
@@ -2755,6 +2782,22 @@ mod tests {
         let non_ulv = resolve_heap_tier_ex(Some(fig(7_162)), None, None, None, None);
         assert_eq!(non_ulv.geom_heap_bytes, 32 << 20);
         assert_eq!(non_ulv.textiles_heap_bytes, 32 << 20);
+        // NS3-2.3 `h4` promotion: <=8.5 GiB DXR/RT-capable GPUs (RTX 5060 / 5060 Ti 8 GB)
+        // auto-enable 4/4/4/16 MiB heaps; 12 GB DXR and 8 GB non-DXR (Pascal) stay at 32 MiB.
+        let rtx_8g = resolve_heap_tier_full(Some(fig(7_380)), None, None, None, None, true);
+        assert!(!rtx_8g.ultra_low_vram);
+        assert_eq!(rtx_8g.card_heap_bytes, 16 << 20);
+        assert_eq!(rtx_8g.geom_heap_bytes, 4 << 20);
+        assert_eq!(rtx_8g.textiles_heap_bytes, 4 << 20);
+        assert!(rtx_8g.rt_tiles_4mb);
+        let rtx_8g_off = resolve_heap_tier_full(Some(fig(7_380)), Some(false), Some(false), None, None, true);
+        assert_eq!(rtx_8g_off.card_heap_bytes, 32 << 20);
+        assert_eq!(rtx_8g_off.geom_heap_bytes, 32 << 20);
+        assert!(!rtx_8g_off.rt_tiles_4mb);
+        let rtx_12g = resolve_heap_tier_full(Some(fig(11_264)), None, None, None, None, true);
+        assert_eq!(rtx_12g.card_heap_bytes, 32 << 20);
+        assert_eq!(rtx_12g.geom_heap_bytes, 32 << 20);
+        assert!(!rtx_12g.rt_tiles_4mb);
         assert_eq!(heap_size(Kind::Upload), 64 << 20);
         assert!(warm_threshold(Kind::Upload) > MOST);
         assert_eq!(warm_threshold(Kind::CardGeometry), 24 << 20);

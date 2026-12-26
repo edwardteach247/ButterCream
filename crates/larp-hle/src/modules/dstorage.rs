@@ -9113,13 +9113,17 @@ mod queue_tests {
         let disabled = ZlibRamCache::new_for_host(512 << 20, Some(32), false);
         assert!(!disabled.accepts_at(CHUNK, false));
 
-        // 512 MiB total -> 32 MiB/shard on calm 32 GiB host.
+        // 512 MiB total -> 4 active shards = 128 MiB/shard on calm 32 GiB host
+        // (avoids single-entry shard thrash when caching 12..32 MiB large chunks).
         let cache = ZlibRamCache::new_for_host(512 << 20, Some(32), true);
+        assert_eq!(cache.active_shards, ZLIB_CACHE_MID_SHARDS);
+        assert_eq!(cache.shard_budget, 128 << 20);
         assert!(cache.accepts_at(CHUNK, false));
         assert!(!cache.accepts_at(CHUNK, true));
         assert!(!cache.accepts_at((32 << 20) + 1, false));
-        // Still clamped to shard_budget (20 MiB/shard < 32 MiB max_entry).
-        let narrow = ZlibRamCache::new_for_host(320 << 20, Some(32), true);
+        // Still clamped to shard_budget (80 MiB / 4 = 20 MiB/shard < 32 MiB max_entry).
+        let narrow = ZlibRamCache::new_for_host(80 << 20, Some(32), true);
+        assert_eq!(narrow.shard_budget, 20 << 20);
         assert!(narrow.accepts_at(20 << 20, false));
         assert!(!narrow.accepts_at(21 << 20, false));
 

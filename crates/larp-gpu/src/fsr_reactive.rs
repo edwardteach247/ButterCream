@@ -729,17 +729,12 @@ pub(crate) fn submitted(id: u64) {
 
 fn take_opaque_copy(list: &HostList, target_addr: usize) -> Option<CapturedOpaque> {
     let same_list_id = take_list_reactive_copy(list_key(list));
-    {
+    if same_list_id != 0 {
         let mut pending = lock(&PENDING);
-        let pos = if same_list_id != 0 {
-            pending
-                .iter()
-                .position(|c| c.id == same_list_id && c.target == target_addr)
-        } else {
-            None
-        }
-        .or_else(|| pending.iter().rposition(|c| c.target == target_addr));
-        if let Some(i) = pos {
+        if let Some(i) = pending
+            .iter()
+            .position(|c| c.id == same_list_id && c.target == target_addr)
+        {
             let captured = pending.remove(i);
             pending.retain(|c| c.target != target_addr);
             drop(pending);
@@ -748,6 +743,9 @@ fn take_opaque_copy(list: &HostList, target_addr: usize) -> Option<CapturedOpaqu
             return Some(captured);
         }
     }
+    // Never steal an unsubmitted `PENDING` capture recorded on a *different* parallel
+    // command list (its `CopyResource` has not executed on the GPU yet!); consume only
+    // captures already promoted to `SUBMITTED` once their recording list was submitted.
     let mut submitted = lock(&SUBMITTED);
     let pos = submitted.iter().rposition(|c| c.target == target_addr);
     let found = pos.map(|i| submitted.remove(i));
