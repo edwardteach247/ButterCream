@@ -312,7 +312,14 @@ fn displaced_in(code: &[u8], target: u64) -> Option<(Vec<u8>, Vec<usize>)> {
         match ins.flow_control() {
             FlowControl::Next => {
                 if ins.is_ip_rel_memory_operand() {
-                    if offsets.displacement_size() != 4 {
+                    // `build_detour_code` re-aims a RIP-relative operand from
+                    // the field's end (`target + at + 4`), so the field must
+                    // be the instruction's last bytes: an immediate after the
+                    // displacement would make the recomputed target wrong by
+                    // the immediate's length. Refuse such instructions.
+                    if offsets.displacement_size() != 4
+                        || len + offsets.displacement_offset() + 4 != len + ins.len()
+                    {
                         return None;
                     }
                     relative.push(len + offsets.displacement_offset());
@@ -452,4 +459,29 @@ pub unsafe fn replay_install(functions: &[(usize, usize, u32)]) -> Vec<(usize, D
         }
     }
     failed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn displaced_in_refuses_rip_relative_operand_followed_by_immediate() {
+        // `cmp rax, qword ptr [rip+0x1000]; imm32 0` — the disp field is
+        // not the instruction's last bytes, so re-aiming from the field's
+        // end would address the wrong location. Refuse.
+        let code = [
+            0x48, 0x3B, 0x05, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC3,
+        ];
+        assert!(displaced_in(&code, 0x1_4000_1000).is_none());
+    }
+
+    #[test]
+    fn displaced_in_accepts_rip_relative_operand_at_instruction_end() {
+        // `mov rax, qword ptr [rip+0x1000]` (disp is last) then `ret`.
+        let code = [0x48, 0x8B, 0x05, 0x00, 0x10, 0x00, 0x00, 0xC3];
+        let (bytes, relative) = displaced_in(&code, 0x1_4000_1000).expect("disp-at-end is detourable");
+        assert_eq!(bytes, &code[..7]);
+        assert_eq!(relative, vec![3]);
+    }
 }
