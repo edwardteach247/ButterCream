@@ -48,11 +48,16 @@ use super::{Attr, Bin, Cast, Inst, Lower, Reg, Rmw, Term, V, Why, pred};
 use crate::native::RootType;
 
 /// Always-on Stage 0 `AtomicU64` counters for `W18D-5` `HitOrigin` / `CommittedHitSentinel`
-/// phi propagation, dynamic SSA `tmin` lowering, and `NS3-5.1` pure-HW 2-trace `FORCE_OPAQUE`
-/// backface-split lowering.
+/// phi propagation, dynamic SSA `tmin` lowering, `NS3-5.1` pure-HW `FORCE_OPAQUE`
+/// backface-split lowering (1-trace-first + 2-trace fallback), `AllocateRayQuery` static
+/// handle coalescing, branchless `Proceed()` steps, and deferred extended-field getters.
 static STAT_RAYQUERY_PHI_HIT_ORIGIN: AtomicU64 = AtomicU64::new(0);
 static STAT_RAYQUERY_DYNAMIC_TMIN: AtomicU64 = AtomicU64::new(0);
 static STAT_RAYQUERY_BACKFACE_SPLIT: AtomicU64 = AtomicU64::new(0);
+static STAT_RAYQUERY_BACKFACE_1TRACE: AtomicU64 = AtomicU64::new(0);
+static STAT_RAYQUERY_COALESCE_STATIC: AtomicU64 = AtomicU64::new(0);
+static STAT_RAYQUERY_BRANCHLESS_PROCEED: AtomicU64 = AtomicU64::new(0);
+static STAT_RAYQUERY_EXT_DEFER: AtomicU64 = AtomicU64::new(0);
 
 /// Returns cumulative `HitOrigin` / `CommittedHitSentinel` merge phis emitted by `rayquery`.
 #[allow(dead_code)]
@@ -67,23 +72,53 @@ pub fn rayquery_dynamic_tmin_count() -> u64 {
 }
 
 /// Returns cumulative `FORCE_NON_OPAQUE` `Commit::Ne(0xfe)` sites lowered via the
-/// pure-HW 2-trace `FORCE_OPAQUE` backface split (`LARP_RQ_BACKFACE_SPLIT`).
+/// pure-HW `FORCE_OPAQUE` backface split (`LARP_RQ_BACKFACE_SPLIT`).
 #[allow(dead_code)]
 pub fn rayquery_backface_split_count() -> u64 {
     STAT_RAYQUERY_BACKFACE_SPLIT.load(Ordering::Relaxed)
+}
+
+/// Returns cumulative backface-split sites lowered with 1-trace-first no-cull `FORCE_OPAQUE`
+/// traversal (`LARP_RQ_BACKFACE_1TRACE`, eliminating the second trace on misses & back-face hits).
+#[allow(dead_code)]
+pub fn rayquery_backface_1trace_count() -> u64 {
+    STAT_RAYQUERY_BACKFACE_1TRACE.load(Ordering::Relaxed)
+}
+
+/// Returns cumulative `AllocateRayQuery` calls whose non-structural static flags were moved
+/// to `TraceRayInline` so sequential sites coalesce onto shared handles (`LARP_RQ_COALESCE_STATIC`).
+#[allow(dead_code)]
+pub fn rayquery_coalesce_static_count() -> u64 {
+    STAT_RAYQUERY_COALESCE_STATIC.load(Ordering::Relaxed)
+}
+
+/// Returns cumulative non-counted `ray_proceed` steps emitted without a separate `candidate` block.
+#[allow(dead_code)]
+pub fn rayquery_branchless_proceed_count() -> u64 {
+    STAT_RAYQUERY_BRANCHLESS_PROCEED.load(Ordering::Relaxed)
+}
+
+/// Returns cumulative extended-field sites whose non-pool getters & `ObjectToWorld` matrix
+/// were deferred after `PoolQuery::pool_triangle_positions` to cut live VGPR pressure.
+#[allow(dead_code)]
+pub fn rayquery_ext_defer_count() -> u64 {
+    STAT_RAYQUERY_EXT_DEFER.load(Ordering::Relaxed)
 }
 
 #[cfg(test)]
 thread_local! {
     static TEST_RQ_BACKFACE_SPLIT: std::cell::Cell<Option<bool>> =
         const { std::cell::Cell::new(None) };
+    static TEST_RQ_BACKFACE_1TRACE: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+    static TEST_RQ_COALESCE_STATIC: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// `LARP_RQ_BACKFACE_SPLIT` (default ON; `=0|off|false|no` burn-in kill-switch):
 /// splits structurally eligible `FORCE_NON_OPAQUE` `Commit::Ne(0xfe)` sites (empty loads,
-/// single-block body) into two static pure-HW `FORCE_OPAQUE` traces (nearest back face, then
-/// nearest front face `<= back_t`), falling back to `FORCE_NON_OPAQUE` only if a
-/// `TRIANGLE_CULL_DISABLE` instance slips past face culling.
+/// single-block body) into pure-HW `FORCE_OPAQUE` trace(s), falling back to `FORCE_NON_OPAQUE`
+/// only if a `TRIANGLE_CULL_DISABLE` instance slips past face culling.
 fn rq_backface_split_enabled() -> bool {
     #[cfg(test)]
     if let Some(on) = TEST_RQ_BACKFACE_SPLIT.get() {
@@ -100,6 +135,75 @@ fn rq_backface_split_enabled() -> bool {
             Some("0" | "off" | "false" | "no")
         )
     })
+}
+
+/// `LARP_RQ_BACKFACE_1TRACE` (default ON; `=0|off|false|no` burn-in kill-switch):
+/// runs a single no-cull `FORCE_OPAQUE` trace first on eligible `Commit::Ne(0xfe)` sites,
+/// finishing in 1 trace on misses and back-face-first hits (`99.8%+` of `f22a76fc` Sites 4 & 5)
+/// and reusing the same `FORCE_OPAQUE` handle for a second `CULL_FRONT_FACING` trace only when
+/// Query 1 hits a front face. `=0` reverts to the legacy 2-trace `CULL_FRONT` + `CULL_BACK` path.
+fn rq_backface_1trace_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_RQ_BACKFACE_1TRACE.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("LARP_RQ_BACKFACE_1TRACE")
+                .ok()
+                .as_deref()
+                .map(|v| v.trim().to_ascii_lowercase())
+                .as_deref(),
+            Some("0" | "off" | "false" | "no")
+        )
+    })
+}
+
+/// `LARP_RQ_COALESCE_STATIC` (default ON; `=0|off|false|no` burn-in kill-switch):
+/// keeps structural static flags (`FORCE_OPAQUE`, `ACCEPT_FIRST_HIT`, `SKIP_PROCEDURAL`) on
+/// `AllocateRayQuery` while passing dynamic TTU flags (`CULL_*` on NVIDIA, `FORCE_NON_OPAQUE`
+/// on `BackfaceSplit` rare fallback and NVIDIA) through `TraceRayInline`, letting `opt.rs`
+/// coalesce sequential `RayQuery` handles and cut live handle pressure across `Proceed()`.
+fn rq_coalesce_static_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_RQ_COALESCE_STATIC.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("LARP_RQ_COALESCE_STATIC")
+                .ok()
+                .as_deref()
+                .map(|v| v.trim().to_ascii_lowercase())
+                .as_deref(),
+            Some("0" | "off" | "false" | "no")
+        )
+    })
+}
+
+/// Computes `AllocateRayQuery(constRayFlags)` while preserving all full flags on `TraceRayInline`.
+/// Always retains `FORCE_OPAQUE` (`0x1`), `ACCEPT_FIRST_HIT_AND_END_SEARCH` (`0x4`), and
+/// `SKIP_PROCEDURAL_PRIMITIVES` (`0x200`).
+fn alloc_ray_flags(flags: u32, skip_proc: bool, strip_non_opaque_all_vendors: bool) -> u32 {
+    let base = ray_flags(flags, skip_proc);
+    if !rq_coalesce_static_enabled() {
+        return base;
+    }
+    let mut out = base;
+    if strip_non_opaque_all_vendors {
+        out &= !sites::FORCE_NON_OPAQUE;
+    }
+    if super::host_nvidia() {
+        out &= !(CULL_BACK_FACING_TRIANGLES
+            | CULL_FRONT_FACING_TRIANGLES
+            | sites::FORCE_NON_OPAQUE);
+    }
+    if out != base {
+        STAT_RAYQUERY_COALESCE_STATIC.fetch_add(1, Ordering::Relaxed);
+    }
+    out
 }
 
 /// Structural eligibility predicate for the pure-HW 2-trace `FORCE_OPAQUE` backface split
@@ -302,18 +406,18 @@ struct Ray {
     in_heap: Option<V>,
 }
 
-/// Pure-HW 2-trace `FORCE_OPAQUE` split state captured at `E` (`Kind::Trace`) and
+/// Pure-HW `FORCE_OPAQUE` split state captured at `E` (`Kind::Trace`) and
 /// dominated through `head` / `cand` / `commit` / `out`.
 #[derive(Clone, Copy)]
 struct BackfaceSplit {
-    /// `i1`: true iff both opaque face-culled queries were free of `TRIANGLE_CULL_DISABLE`
-    /// face mismatches (false on untraced lanes and fallback lanes).
+    /// `i1`: true on untraced lanes and pure-HW fast-path lanes; false strictly when
+    /// `fb_blk` traced `rq_fb` due to a `TRIANGLE_CULL_DISABLE` mismatch.
     fast: V,
-    /// `i1`: nearest back-face hit flag (valid when `fast` is true).
+    /// `i1`: nearest back-face hit flag (valid when `fast` is true; false when untraced).
     fast_back_hit: V,
-    /// `i32` bits: nearest back-face committed `t` (0 when missed).
+    /// `f32`: nearest back-face committed `t` (`0.0` when missed or untraced).
     fast_back_t: V,
-    /// `i32` bits: nearest front-face committed `t` within `[tmin, back_t]` (0 when missed).
+    /// `i32` bits: nearest front-face committed `t` (`0` when missed or untraced).
     fast_front_t: V,
 }
 
@@ -654,7 +758,7 @@ impl<'a> Lower<'a> {
         } else {
             flags_static
         };
-        let alloc_flags = self.s.m.i32(ray_flags(raw_flags, skip_proc));
+        let alloc_flags = self.s.m.i32(alloc_ray_flags(raw_flags, skip_proc, false));
         let rq = if self.ray_queries.is_empty() {
             self.shared_ray_query()
         } else {
@@ -720,22 +824,45 @@ impl<'a> Lower<'a> {
             // the hit-guarded block across all vendors (including NVIDIA).
             let read_hit = self.s.m.new_block();
             self.s.m.terminate(done, Term::CondBr(hit, read_hit, join));
-            let t = site
-                .needs_t()
-                .then(|| self.s.op(read_hit, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 200, &[rq]));
-            let front = extended
-                .then(|| self.s.op(read_hit, "rayQuery_StateScalar.i1", Attr::ReadOnly, i1, 192, &[rq]));
-            let bary = extended.then(|| self.query_barycentrics(read_hit, rq, true));
-            let mut committed = Vec::new();
             self.cur = read_hit;
-            if extended {
-                let (fields, geometry) = self.query_fields(read_hit, rq, true);
-                committed = fields;
+            let (t, front, bary, committed) = if extended {
+                // Fetch only the 3 pool-lookup keys before `pool_triangle_positions`, deferring
+                // `t`, `front`, `bary`, `id`, `contrib`, and the 12-float `ObjectToWorld` matrix
+                // until after the pool memory loads to cut peak VGPR pressure.
+                let index = self.s.op(read_hit, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 207, &[rq]);
+                let geometry = self.s.op(read_hit, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 209, &[rq]);
+                let prim = self.s.op(read_hit, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 210, &[rq]);
                 let view = self.view_index(s, site)?.0;
-                let triangle = [committed[2], geometry, committed[4]];
                 let tru = self.s.m.bool(true);
-                committed.extend(self.matrix_and_corners(site, rq, tru, view, triangle));
-            }
+                let corners = if site.needs_triangle_vertices() {
+                    let mut query = PoolQuery { s: &mut self.s, cur: self.cur };
+                    let out = query.pool_triangle_positions(rq, tru, view, [index, geometry, prim]);
+                    self.cur = query.cur;
+                    out
+                } else {
+                    [self.s.m.f32(0); 9]
+                };
+                let end_blk = self.cur;
+                let t = site
+                    .needs_t()
+                    .then(|| self.s.op(end_blk, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 200, &[rq]));
+                let front = Some(self.s.op(end_blk, "rayQuery_StateScalar.i1", Attr::ReadOnly, i1, 192, &[rq]));
+                let bary = Some(self.query_barycentrics(end_blk, rq, true));
+                let id = self.s.op(end_blk, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 208, &[rq]);
+                let contrib = self.s.op(end_blk, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 215, &[rq]);
+                let eight = self.s.m.i32(8);
+                let geom_shl = self.s.m.bin(end_blk, Bin::Shl, geometry, eight);
+                let mut committed = Vec::with_capacity(26);
+                committed.extend([id, contrib, index, geom_shl, prim]);
+                committed.extend(self.emit_object_to_world_and_pack_corners(end_blk, rq, corners));
+                STAT_RAYQUERY_EXT_DEFER.fetch_add(1, Ordering::Relaxed);
+                (t, front, bary, committed)
+            } else {
+                let t = site
+                    .needs_t()
+                    .then(|| self.s.op(read_hit, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 200, &[rq]));
+                (t, None, None, Vec::new())
+            };
             let end = self.cur;
             self.s.m.terminate(end, Term::Br(join));
             (end, self.s.m.bool(true), one, t, front, bary, committed)
@@ -795,29 +922,20 @@ impl<'a> Lower<'a> {
         Ok(Traced { hit, sentinel, t, front, bary, committed })
     }
 
-    /// Extended committed fields after the five (`sites::Site::extended_fields`), as dwords
-    /// from `self.cur`: `CommittedObjectToWorld3x4` row by row, then triangle corners.
-    fn matrix_and_corners(&mut self, site: &sites::Site, rq: V, hit: V, view: u32, triangle: [V; 3]) -> Vec<V> {
+    /// Reads `CommittedObjectToWorld3x4` row by row in `blk` (strictly after `pool_triangle_positions`
+    /// so its 12 floats are never live across the 4-stage pool memory loads) and packs all 21 dwords
+    /// (`ObjectToWorld` then `corners`).
+    fn emit_object_to_world_and_pack_corners(&mut self, blk: usize, rq: V, corners: [V; 9]) -> Vec<V> {
         let (i32t, f32t) = (self.s.t.i32, self.s.t.f32);
-        let c = self.cur;
         let mut floats = Vec::with_capacity(21);
         for row in 0..3 {
             for column in 0..4 {
                 let (r, k) = (self.s.m.i32(row), self.s.m.i8(column));
-                floats.push(self.s.op(c, "rayQuery_StateMatrix.f32", Attr::ReadOnly, f32t, 188, &[rq, r, k]));
+                floats.push(self.s.op(blk, "rayQuery_StateMatrix.f32", Attr::ReadOnly, f32t, 188, &[rq, r, k]));
             }
         }
-        let corners = if site.needs_triangle_vertices() {
-            let mut query = PoolQuery { s: &mut self.s, cur: self.cur };
-            let out = query.pool_triangle_positions(rq, hit, view, triangle);
-            self.cur = query.cur;
-            out
-        } else {
-            [self.s.m.f32(0); 9]
-        };
         floats.extend(corners);
-        let j = self.cur;
-        floats.into_iter().map(|v| self.s.m.cast(j, Cast::Bitcast, v, i32t)).collect()
+        floats.into_iter().map(|v| self.s.m.cast(blk, Cast::Bitcast, v, i32t)).collect()
     }
 
     /// The structure view `k` of site `s` (`SLOT_RTAS`): descriptor-tracked index among the
@@ -985,7 +1103,7 @@ impl<'a> Lower<'a> {
         } else {
             flags_static
         };
-        let alloc_flags = self.s.m.i32(ray_flags(raw_flags, skip_proc));
+        let alloc_flags = self.s.m.i32(alloc_ray_flags(raw_flags, skip_proc, false));
         let rq = self.s.op(c, "allocateRayQuery", Attr::NoUnwind, i32t, 178, &[alloc_flags]);
         let (mut valid, tmin, tmax) = self.ray_valid(tmin, clamp_tmin, tmax, origin, direction);
         if let Some(in_heap) = in_heap {
@@ -1086,14 +1204,21 @@ impl<'a> Lower<'a> {
         done
     }
 
-    /// Lowers an eligible `FORCE_NON_OPAQUE` `Commit::Ne(0xfe)` site at `E` into two static
-    /// pure-HW `FORCE_OPAQUE` traces:
-    /// 1. `rq_back` (`FORCE_OPAQUE | CULL_FRONT_FACING_TRIANGLES`) finds nearest back face.
-    /// 2. `rq_front` (`FORCE_OPAQUE | CULL_BACK_FACING_TRIANGLES`) finds nearest front face
-    ///    within `[tmin, back_t]` (skipped if `rq_back` hit a `CULL_DISABLE` front face).
-    /// 3. Self-verifies `CommittedTriangleFrontFace` on both committed hits; if either shows
-    ///    a `TRIANGLE_CULL_DISABLE` mismatch, traces `rq_fb` (`FORCE_NON_OPAQUE`) and enters
-    ///    the original software `Proceed()` loop seamlessly.
+    /// Lowers an eligible `FORCE_NON_OPAQUE` `Commit::Ne(0xfe)` site at `E` into pure-HW
+    /// `FORCE_OPAQUE` traversal, falling back to `rq_fb` (`FORCE_NON_OPAQUE`) only if a
+    /// `TRIANGLE_CULL_DISABLE` instance slips past face culling.
+    ///
+    /// Default (`LARP_RQ_BACKFACE_1TRACE=1`): 1-trace-first single-handle algorithm:
+    /// 1. `rq_op` (`AllocateRayQuery(FORCE_OPAQUE | SKIP_PROCEDURAL)`) traces with NO face culling.
+    ///    - Miss (`99.8%+` of `f22a76fc` Sites 4 & 5) -> done in 1 trace!
+    ///    - Back-face hit (`!is_front`) -> global nearest triangle is already a back face -> done in 1 trace!
+    ///    - Front-face hit (`is_front`, `t1`) -> `t1` is provably the nearest front face; reuse `rq_op`
+    ///      with `FORCE_OPAQUE | CULL_FRONT_FACING` for Query 2 (fallback to `rq_fb` only if Q2 hits
+    ///      a `TRIANGLE_CULL_DISABLE` front face).
+    /// 2. Untraced lanes take `fast = true` with `(hit=false, t=0.0, proceed=0)`, killing `traced`
+    ///    at `E` and proving `bs.fast == false => traced == true` at `X'`.
+    ///
+    /// Legacy (`LARP_RQ_BACKFACE_1TRACE=0`): 2-trace `CULL_FRONT` + `CULL_BACK` (`6e24d28f`).
     #[allow(clippy::too_many_arguments)]
     fn ray_trace_backface_split(
         &mut self,
@@ -1115,17 +1240,11 @@ impl<'a> Lower<'a> {
     ) -> Result<(), Why> {
         let (i1, i32t, f32t, void) = (self.s.t.i1, self.s.t.i32, self.s.t.f32, self.s.t.void);
         let c = self.cur;
-        let back_flag_bits = ray_flags(
-            sites::FORCE_OPAQUE | CULL_FRONT_FACING_TRIANGLES,
-            skip_proc,
-        );
-        let front_flag_bits = ray_flags(
-            sites::FORCE_OPAQUE | CULL_BACK_FACING_TRIANGLES,
-            skip_proc,
-        );
         let fb_flag_bits = ray_flags(sites::FORCE_NON_OPAQUE, skip_proc);
+        let fb_alloc_bits = alloc_ray_flags(sites::FORCE_NON_OPAQUE, skip_proc, true);
         let flags_fb = self.s.m.i32(fb_flag_bits);
-        let rq_fb = self.s.op(c, "allocateRayQuery", Attr::NoUnwind, i32t, 178, &[flags_fb]);
+        let alloc_fb = self.s.m.i32(fb_alloc_bits);
+        let rq_fb = self.s.op(c, "allocateRayQuery", Attr::NoUnwind, i32t, 178, &[alloc_fb]);
         let (mut valid, tmin, tmax) = self.ray_valid(tmin, clamp_tmin, tmax, origin, direction);
         if let Some(in_heap) = in_heap {
             let cc = self.cur;
@@ -1137,107 +1256,258 @@ impl<'a> Lower<'a> {
             Some(g) => self.s.m.bin(self.cur, Bin::And, g, valid),
             None => valid,
         };
-        let trace = self.s.m.new_block();
-        let back_read = self.s.m.new_block();
-        let back_join = self.s.m.new_block();
-        let front_blk = self.s.m.new_block();
-        let front_read = self.s.m.new_block();
-        let front_join = self.s.m.new_block();
-        let fb_blk = self.s.m.new_block();
-        let join = self.s.m.new_block();
         let head_c = self.cur;
-        self.s.m.terminate(head_c, Term::CondBr(traced, trace, join));
-
         let fls = self.s.m.bool(false);
         let tru = self.s.m.bool(true);
         let zero = self.s.m.i32(COMMITTED_HIT_SENTINEL);
+        let zero_f = self.s.m.f32(0);
         let one = self.s.m.i32(COMMITTED_HIT_VALUE);
         let sentinel_first = self.s.m.i32(BACKFACE_SPLIT_SENTINEL_FIRST);
 
-        let handle = target.handle(&mut self.s, trace);
-        let mask = mask_reg.unwrap_or_else(|| self.emit_ray_mask(trace, site.mask, dyn_mask));
+        let (fast, fast_back_hit, fast_back_t, fast_front_t, proceed_init, count_init) =
+            if rq_backface_1trace_enabled() {
+                let trace = self.s.m.new_block();
+                let q1_read = self.s.m.new_block();
+                let q2_blk = self.s.m.new_block();
+                let q2_read = self.s.m.new_block();
+                let fb_blk = self.s.m.new_block();
+                let join = self.s.m.new_block();
+                self.s.m.terminate(head_c, Term::CondBr(traced, trace, join));
 
-        // Query 1: nearest back face (pure-HW static FORCE_OPAQUE | CULL_FRONT_FACING).
-        let flags_back = self.s.m.i32(back_flag_bits);
-        let rq_back = self.s.op(trace, "allocateRayQuery", Attr::NoUnwind, i32t, 178, &[flags_back]);
-        let mut back_args = vec![rq_back, handle, flags_back, mask];
-        back_args.extend(origin);
-        back_args.push(tmin);
-        back_args.extend(direction);
-        back_args.push(tmax);
-        self.s.op(trace, "rayQuery_TraceRayInline", Attr::NoUnwind, void, 179, &back_args);
-        let back_done = self.emit_opaque_proceed(trace, rq_back, skip_proc);
-        let back_status = self.s.op(back_done, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 184, &[rq_back]);
-        let back_hit = self.s.m.cmp(back_done, pred::EQ, back_status, one);
-        self.s.m.terminate(back_done, Term::CondBr(back_hit, back_read, back_join));
+                let handle = target.handle(&mut self.s, trace);
+                let mask = mask_reg.unwrap_or_else(|| self.emit_ray_mask(trace, site.mask, dyn_mask));
 
-        // V7-A3: read committed getters strictly inside hit-guarded block.
-        let back_is_front = self.s.op(back_read, "rayQuery_StateScalar.i1", Attr::ReadOnly, i1, 192, &[rq_back]);
-        let back_t_f = self.s.op(back_read, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 200, &[rq_back]);
-        let back_t_bits_r = self.s.m.cast(back_read, Cast::Bitcast, back_t_f, i32t);
-        self.s.m.terminate(back_read, Term::Br(back_join));
+                // Single pure-HW FORCE_OPAQUE handle reused across Q1 (no-cull) and Q2 (CULL_FRONT).
+                let q1_flag_bits = ray_flags(sites::FORCE_OPAQUE, skip_proc);
+                let q2_flag_bits = ray_flags(
+                    sites::FORCE_OPAQUE | CULL_FRONT_FACING_TRIANGLES,
+                    skip_proc,
+                );
+                let flags_q1 = self.s.m.i32(q1_flag_bits);
+                let flags_q2 = self.s.m.i32(q2_flag_bits);
+                let rq_op = self.s.op(trace, "allocateRayQuery", Attr::NoUnwind, i32t, 178, &[flags_q1]);
 
-        let fb1 = self.s.m.phi(back_join, i1);
-        self.s.m.set_phi(fb1, vec![(back_is_front, back_read), (fls, back_done)]);
-        let back_t_f_phi = self.s.m.phi(back_join, f32t);
-        self.s.m.set_phi(back_t_f_phi, vec![(back_t_f, back_read), (tmax, back_done)]);
-        let back_t_bits = self.s.m.phi(back_join, i32t);
-        self.s.m.set_phi(back_t_bits, vec![(back_t_bits_r, back_read), (zero, back_done)]);
-        self.s.m.terminate(back_join, Term::CondBr(fb1, fb_blk, front_blk));
+                // Query 1: global nearest triangle (no face culling -> immune to CULL_DISABLE).
+                let mut q1_args = vec![rq_op, handle, flags_q1, mask];
+                q1_args.extend(origin);
+                q1_args.push(tmin);
+                q1_args.extend(direction);
+                q1_args.push(tmax);
+                self.s.op(trace, "rayQuery_TraceRayInline", Attr::NoUnwind, void, 179, &q1_args);
+                let q1_done = self.emit_opaque_proceed(trace, rq_op, skip_proc);
+                let q1_status = self.s.op(q1_done, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 184, &[rq_op]);
+                let q1_hit = self.s.m.cmp(q1_done, pred::EQ, q1_status, one);
+                // Miss -> straight to join in 1 trace!
+                self.s.m.terminate(q1_done, Term::CondBr(q1_hit, q1_read, join));
 
-        // Query 2: nearest front face within [tmin, back_t] (pure-HW static FORCE_OPAQUE | CULL_BACK_FACING).
-        let flags_front = self.s.m.i32(front_flag_bits);
-        let rq_front = self.s.op(front_blk, "allocateRayQuery", Attr::NoUnwind, i32t, 178, &[flags_front]);
-        let mut front_args = vec![rq_front, handle, flags_front, mask];
-        front_args.extend(origin);
-        front_args.push(tmin);
-        front_args.extend(direction);
-        front_args.push(back_t_f_phi);
-        self.s.op(front_blk, "rayQuery_TraceRayInline", Attr::NoUnwind, void, 179, &front_args);
-        let front_done = self.emit_opaque_proceed(front_blk, rq_front, skip_proc);
-        let front_status = self.s.op(front_done, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 184, &[rq_front]);
-        let front_hit = self.s.m.cmp(front_done, pred::EQ, front_status, one);
-        self.s.m.terminate(front_done, Term::CondBr(front_hit, front_read, front_join));
+                // V7-A3: read committed getters strictly inside hit-guarded block.
+                let q1_is_front = self.s.op(q1_read, "rayQuery_StateScalar.i1", Attr::ReadOnly, i1, 192, &[rq_op]);
+                let q1_t = self.s.op(q1_read, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 200, &[rq_op]);
+                // Back face first -> straight to join in 1 trace! Front face -> run Q2.
+                self.s.m.terminate(q1_read, Term::CondBr(q1_is_front, q2_blk, join));
 
-        let front_is_front = self.s.op(front_read, "rayQuery_StateScalar.i1", Attr::ReadOnly, i1, 192, &[rq_front]);
-        let front_t_f = self.s.op(front_read, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 200, &[rq_front]);
-        let front_t_bits_r = self.s.m.cast(front_read, Cast::Bitcast, front_t_f, i32t);
-        let fb2_r = self.s.m.bin(front_read, Bin::Xor, front_is_front, tru);
-        self.s.m.terminate(front_read, Term::Br(front_join));
+                // Query 2 (front-face-first only): nearest back face via CULL_FRONT_FACING on same rq_op.
+                let q1_t_bits = self.s.m.cast(q2_blk, Cast::Bitcast, q1_t, i32t);
+                let mut q2_args = vec![rq_op, handle, flags_q2, mask];
+                q2_args.extend(origin);
+                q2_args.push(tmin);
+                q2_args.extend(direction);
+                q2_args.push(tmax);
+                self.s.op(q2_blk, "rayQuery_TraceRayInline", Attr::NoUnwind, void, 179, &q2_args);
+                let q2_done = self.emit_opaque_proceed(q2_blk, rq_op, skip_proc);
+                let q2_status = self.s.op(q2_done, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 184, &[rq_op]);
+                let q2_hit = self.s.m.cmp(q2_done, pred::EQ, q2_status, one);
+                self.s.m.terminate(q2_done, Term::CondBr(q2_hit, q2_read, join));
 
-        let fb2 = self.s.m.phi(front_join, i1);
-        self.s.m.set_phi(fb2, vec![(fb2_r, front_read), (fls, front_done)]);
-        let front_hit_phi = self.s.m.phi(front_join, i1);
-        self.s.m.set_phi(front_hit_phi, vec![(tru, front_read), (fls, front_done)]);
-        let front_t_bits = self.s.m.phi(front_join, i32t);
-        self.s.m.set_phi(front_t_bits, vec![(front_t_bits_r, front_read), (zero, front_done)]);
-        self.s.m.terminate(front_join, Term::CondBr(fb2, fb_blk, join));
+                let q2_is_front = self.s.op(q2_read, "rayQuery_StateScalar.i1", Attr::ReadOnly, i1, 192, &[rq_op]);
+                let q2_t = self.s.op(q2_read, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 200, &[rq_op]);
+                // Self-verify: if Q2 hit a TRIANGLE_CULL_DISABLE front face, fall back to rq_fb.
+                self.s.m.terminate(q2_read, Term::CondBr(q2_is_front, fb_blk, join));
 
-        // Rare fallback when a TRIANGLE_CULL_DISABLE triangle slips into rq_back or rq_front.
-        let mut fb_args = vec![rq_fb, handle, flags_fb, mask];
-        fb_args.extend(origin);
-        fb_args.push(tmin);
-        fb_args.extend(direction);
-        fb_args.push(tmax);
-        self.s.op(fb_blk, "rayQuery_TraceRayInline", Attr::NoUnwind, void, 179, &fb_args);
-        self.s.m.terminate(fb_blk, Term::Br(join));
+                let mut fb_args = vec![rq_fb, handle, flags_fb, mask];
+                fb_args.extend(origin);
+                fb_args.push(tmin);
+                fb_args.extend(direction);
+                fb_args.push(tmax);
+                self.s.op(fb_blk, "rayQuery_TraceRayInline", Attr::NoUnwind, void, 179, &fb_args);
+                self.s.m.terminate(fb_blk, Term::Br(join));
 
-        self.cur = join;
-        let fast = self.s.m.phi(join, i1);
-        self.s.m.set_phi(fast, vec![(fls, head_c), (tru, front_join), (fls, fb_blk)]);
-        let fast_back_hit = self.s.m.phi(join, i1);
-        self.s.m.set_phi(fast_back_hit, vec![(fls, head_c), (back_hit, front_join), (fls, fb_blk)]);
-        let fast_back_t = self.s.m.phi(join, i32t);
-        self.s.m.set_phi(fast_back_t, vec![(zero, head_c), (back_t_bits, front_join), (zero, fb_blk)]);
-        let fast_front_t = self.s.m.phi(join, i32t);
-        self.s.m.set_phi(fast_front_t, vec![(zero, head_c), (front_t_bits, front_join), (zero, fb_blk)]);
+                self.cur = join;
+                let fast = self.s.m.phi(join, i1);
+                self.s.m.set_phi(
+                    fast,
+                    vec![
+                        (tru, head_c),
+                        (tru, q1_done),
+                        (tru, q1_read),
+                        (tru, q2_done),
+                        (tru, q2_read),
+                        (fls, fb_blk),
+                    ],
+                );
+                let fast_back_hit = self.s.m.phi(join, i1);
+                self.s.m.set_phi(
+                    fast_back_hit,
+                    vec![
+                        (fls, head_c),
+                        (fls, q1_done),
+                        (tru, q1_read),
+                        (fls, q2_done),
+                        (tru, q2_read),
+                        (fls, fb_blk),
+                    ],
+                );
+                let fast_back_t = self.s.m.phi(join, f32t);
+                self.s.m.set_phi(
+                    fast_back_t,
+                    vec![
+                        (zero_f, head_c),
+                        (zero_f, q1_done),
+                        (q1_t, q1_read),
+                        (zero_f, q2_done),
+                        (q2_t, q2_read),
+                        (zero_f, fb_blk),
+                    ],
+                );
+                let fast_front_t = self.s.m.phi(join, i32t);
+                self.s.m.set_phi(
+                    fast_front_t,
+                    vec![
+                        (zero, head_c),
+                        (zero, q1_done),
+                        (zero, q1_read),
+                        (q1_t_bits, q2_done),
+                        (q1_t_bits, q2_read),
+                        (zero, fb_blk),
+                    ],
+                );
+                let proceed_init = self.s.m.phi(join, i32t);
+                self.s.m.set_phi(
+                    proceed_init,
+                    vec![
+                        (zero, head_c),
+                        (zero, q1_done),
+                        (zero, q1_read),
+                        (one, q2_done),
+                        (one, q2_read),
+                        (one, fb_blk),
+                    ],
+                );
+                let count_init = self.s.m.phi(join, i32t);
+                self.s.m.set_phi(
+                    count_init,
+                    vec![
+                        (zero, head_c),
+                        (zero, q1_done),
+                        (zero, q1_read),
+                        (sentinel_first, q2_done),
+                        (sentinel_first, q2_read),
+                        (zero, fb_blk),
+                    ],
+                );
+                STAT_RAYQUERY_BACKFACE_1TRACE.fetch_add(1, Ordering::Relaxed);
+                (fast, fast_back_hit, fast_back_t, fast_front_t, proceed_init, count_init)
+            } else {
+                // Legacy 2-trace `CULL_FRONT` + `CULL_BACK` (`6e24d28f`, `LARP_RQ_BACKFACE_1TRACE=0`).
+                let back_flag_bits = ray_flags(
+                    sites::FORCE_OPAQUE | CULL_FRONT_FACING_TRIANGLES,
+                    skip_proc,
+                );
+                let front_flag_bits = ray_flags(
+                    sites::FORCE_OPAQUE | CULL_BACK_FACING_TRIANGLES,
+                    skip_proc,
+                );
+                let trace = self.s.m.new_block();
+                let back_read = self.s.m.new_block();
+                let back_join = self.s.m.new_block();
+                let front_blk = self.s.m.new_block();
+                let front_read = self.s.m.new_block();
+                let front_join = self.s.m.new_block();
+                let fb_blk = self.s.m.new_block();
+                let join = self.s.m.new_block();
+                self.s.m.terminate(head_c, Term::CondBr(traced, trace, join));
 
-        let fast_proceed = self.s.m.select(front_join, front_hit_phi, one, zero);
-        let fast_count = self.s.m.select(front_join, front_hit_phi, sentinel_first, zero);
-        let proceed_init = self.s.m.phi(join, i32t);
-        self.s.m.set_phi(proceed_init, vec![(zero, head_c), (fast_proceed, front_join), (one, fb_blk)]);
-        let count_init = self.s.m.phi(join, i32t);
-        self.s.m.set_phi(count_init, vec![(zero, head_c), (fast_count, front_join), (zero, fb_blk)]);
+                let handle = target.handle(&mut self.s, trace);
+                let mask = mask_reg.unwrap_or_else(|| self.emit_ray_mask(trace, site.mask, dyn_mask));
+
+                let flags_back = self.s.m.i32(back_flag_bits);
+                let rq_back = self.s.op(trace, "allocateRayQuery", Attr::NoUnwind, i32t, 178, &[flags_back]);
+                let mut back_args = vec![rq_back, handle, flags_back, mask];
+                back_args.extend(origin);
+                back_args.push(tmin);
+                back_args.extend(direction);
+                back_args.push(tmax);
+                self.s.op(trace, "rayQuery_TraceRayInline", Attr::NoUnwind, void, 179, &back_args);
+                let back_done = self.emit_opaque_proceed(trace, rq_back, skip_proc);
+                let back_status = self.s.op(back_done, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 184, &[rq_back]);
+                let back_hit = self.s.m.cmp(back_done, pred::EQ, back_status, one);
+                self.s.m.terminate(back_done, Term::CondBr(back_hit, back_read, back_join));
+
+                let back_is_front = self.s.op(back_read, "rayQuery_StateScalar.i1", Attr::ReadOnly, i1, 192, &[rq_back]);
+                let back_t_f = self.s.op(back_read, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 200, &[rq_back]);
+                self.s.m.terminate(back_read, Term::Br(back_join));
+
+                let fb1 = self.s.m.phi(back_join, i1);
+                self.s.m.set_phi(fb1, vec![(back_is_front, back_read), (fls, back_done)]);
+                let back_t_f_phi = self.s.m.phi(back_join, f32t);
+                self.s.m.set_phi(back_t_f_phi, vec![(back_t_f, back_read), (tmax, back_done)]);
+                let back_t_hit_f = self.s.m.phi(back_join, f32t);
+                self.s.m.set_phi(back_t_hit_f, vec![(back_t_f, back_read), (zero_f, back_done)]);
+                self.s.m.terminate(back_join, Term::CondBr(fb1, fb_blk, front_blk));
+
+                let flags_front = self.s.m.i32(front_flag_bits);
+                let rq_front = self.s.op(front_blk, "allocateRayQuery", Attr::NoUnwind, i32t, 178, &[flags_front]);
+                let mut front_args = vec![rq_front, handle, flags_front, mask];
+                front_args.extend(origin);
+                front_args.push(tmin);
+                front_args.extend(direction);
+                front_args.push(back_t_f_phi);
+                self.s.op(front_blk, "rayQuery_TraceRayInline", Attr::NoUnwind, void, 179, &front_args);
+                let front_done = self.emit_opaque_proceed(front_blk, rq_front, skip_proc);
+                let front_status = self.s.op(front_done, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 184, &[rq_front]);
+                let front_hit = self.s.m.cmp(front_done, pred::EQ, front_status, one);
+                self.s.m.terminate(front_done, Term::CondBr(front_hit, front_read, front_join));
+
+                let front_is_front = self.s.op(front_read, "rayQuery_StateScalar.i1", Attr::ReadOnly, i1, 192, &[rq_front]);
+                let front_t_f = self.s.op(front_read, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 200, &[rq_front]);
+                let front_t_bits_r = self.s.m.cast(front_read, Cast::Bitcast, front_t_f, i32t);
+                let fb2_r = self.s.m.bin(front_read, Bin::Xor, front_is_front, tru);
+                self.s.m.terminate(front_read, Term::Br(front_join));
+
+                let fb2 = self.s.m.phi(front_join, i1);
+                self.s.m.set_phi(fb2, vec![(fb2_r, front_read), (fls, front_done)]);
+                let front_hit_phi = self.s.m.phi(front_join, i1);
+                self.s.m.set_phi(front_hit_phi, vec![(tru, front_read), (fls, front_done)]);
+                let front_t_bits = self.s.m.phi(front_join, i32t);
+                self.s.m.set_phi(front_t_bits, vec![(front_t_bits_r, front_read), (zero, front_done)]);
+                self.s.m.terminate(front_join, Term::CondBr(fb2, fb_blk, join));
+
+                let mut fb_args = vec![rq_fb, handle, flags_fb, mask];
+                fb_args.extend(origin);
+                fb_args.push(tmin);
+                fb_args.extend(direction);
+                fb_args.push(tmax);
+                self.s.op(fb_blk, "rayQuery_TraceRayInline", Attr::NoUnwind, void, 179, &fb_args);
+                self.s.m.terminate(fb_blk, Term::Br(join));
+
+                self.cur = join;
+                let fast = self.s.m.phi(join, i1);
+                self.s.m.set_phi(fast, vec![(tru, head_c), (tru, front_join), (fls, fb_blk)]);
+                let fast_back_hit = self.s.m.phi(join, i1);
+                self.s.m.set_phi(fast_back_hit, vec![(fls, head_c), (back_hit, front_join), (fls, fb_blk)]);
+                let fast_back_t = self.s.m.phi(join, f32t);
+                self.s.m.set_phi(fast_back_t, vec![(zero_f, head_c), (back_t_hit_f, front_join), (zero_f, fb_blk)]);
+                let fast_front_t = self.s.m.phi(join, i32t);
+                self.s.m.set_phi(fast_front_t, vec![(zero, head_c), (front_t_bits, front_join), (zero, fb_blk)]);
+
+                let fast_proceed = self.s.m.select(front_join, front_hit_phi, one, zero);
+                let fast_count = self.s.m.select(front_join, front_hit_phi, sentinel_first, zero);
+                let proceed_init = self.s.m.phi(join, i32t);
+                self.s.m.set_phi(proceed_init, vec![(zero, head_c), (fast_proceed, front_join), (one, fb_blk)]);
+                let count_init = self.s.m.phi(join, i32t);
+                self.s.m.set_phi(count_init, vec![(zero, head_c), (fast_count, front_join), (zero, fb_blk)]);
+                (fast, fast_back_hit, fast_back_t, fast_front_t, proceed_init, count_init)
+            };
 
         self.write_placed(inst, s.proceed_count(), count_init, None);
         self.write_placed(inst, s.proceed(), proceed_init, None);
@@ -1287,8 +1557,8 @@ impl<'a> Lower<'a> {
         let count = self.i32_of(count)?;
         let zero = self.s.m.i32(COMMITTED_HIT_SENTINEL);
         let one = self.s.m.i32(1);
-        let (abort, step, candidate, join) = (
-            self.s.m.new_block(),
+        let counted_cand = sites::counted() && !sites::is_dynamic(s.site);
+        let (abort, step, join) = (
             self.s.m.new_block(),
             self.s.m.new_block(),
             self.s.m.new_block(),
@@ -1314,17 +1584,31 @@ impl<'a> Lower<'a> {
         self.s.op(abort, "rayQuery_Abort", Attr::NoUnwind, void, 181, &[rq]);
         self.s.m.terminate(abort, Term::Br(join));
         let more = self.s.op(step, "rayQuery_Proceed.i1", Attr::NoUnwind, i1, 180, &[rq]);
-        self.s.m.terminate(step, Term::CondBr(more, candidate, join));
-        let next = self.s.m.bin(candidate, Bin::Add, count, one);
-        if sites::counted() && !sites::is_dynamic(s.site) {
+        let (mut count_in, mut flag_in) = if counted_cand {
+            let candidate = self.s.m.new_block();
+            self.s.m.terminate(step, Term::CondBr(more, candidate, join));
+            let next = self.s.m.bin(candidate, Bin::Add, count, one);
             self.body_count(candidate, s, 1);
-        }
-        self.s.m.terminate(candidate, Term::Br(join));
+            self.s.m.terminate(candidate, Term::Br(join));
+            (
+                vec![(count, abort), (count, step), (next, candidate)],
+                vec![(zero, abort), (zero, step), (one, candidate)],
+            )
+        } else {
+            // Release / non-counted path: emit branchless step (count+1 is dead when !more
+            // since `join` immediately exits the loop when flag==0).
+            let next = self.s.m.bin(step, Bin::Add, count, one);
+            let step_flag = self.s.m.select(step, more, one, zero);
+            self.s.m.terminate(step, Term::Br(join));
+            STAT_RAYQUERY_BRANCHLESS_PROCEED.fetch_add(1, Ordering::Relaxed);
+            (
+                vec![(count, abort), (next, step)],
+                vec![(zero, abort), (step_flag, step)],
+            )
+        };
         self.cur = join;
         let count_phi = self.s.m.phi(join, i32t);
         let flag = self.s.m.phi(join, i32t);
-        let mut count_in = vec![(count, abort), (count, step), (next, candidate)];
-        let mut flag_in = vec![(zero, abort), (zero, step), (one, candidate)];
         if let Some((sentinel_done, fast_flag, fast_blk)) = fast_incoming {
             count_in.push((sentinel_done, fast_blk));
             flag_in.push((fast_flag, fast_blk));
@@ -2089,44 +2373,46 @@ impl<'a> Lower<'a> {
         let bs = self.open_backface_split(s)?;
         let (j, out, sentinel_phi) = if let Some(bs) = bs {
             // Fast path reads the nearest back face directly from `E`'s phis (zero
-            // `rayQuery_StateScalar` calls); fallback queries `rq_fb`.
+            // `rayQuery_StateScalar` calls). Untraced lanes also carry `fast=true` with
+            // `(hit=false, t=0.0)`, so `fast=false` strictly implies `traced=true` and
+            // `traced` dies at `E`.
             let (i1, f32t) = (self.s.t.i1, self.s.t.f32);
-            let (fast_blk, fb_blk, merge_blk) = (
-                self.s.m.new_block(),
-                self.s.m.new_block(),
-                self.s.m.new_block(),
-            );
-            self.s.m.terminate(c, Term::CondBr(bs.fast, fast_blk, fb_blk));
+            let (fb_blk, merge_blk) = (self.s.m.new_block(), self.s.m.new_block());
             let fls = self.s.m.bool(false);
+            let tru = self.s.m.bool(true);
             let one = self.s.m.i32(COMMITTED_HIT_VALUE);
             let zero = self.s.m.i32(COMMITTED_HIT_SENTINEL);
             let no_t = self.s.m.f32(0);
-            let fast_hit = self.s.m.select(fast_blk, run, bs.fast_back_hit, fls);
-            let fast_sent = self.s.m.select(fast_blk, fast_hit, one, zero);
-            let fast_t = needs_t.then(|| {
-                let bt = self.s.m.cast(fast_blk, Cast::Bitcast, bs.fast_back_t, f32t);
-                self.s.m.select(fast_blk, run, bt, no_t)
-            });
-            self.s.m.terminate(fast_blk, Term::Br(merge_blk));
+            let (fast_pred, fast_hit, fast_t) = if let Some(g) = guard {
+                let fast_blk = self.s.m.new_block();
+                self.s.m.terminate(c, Term::CondBr(bs.fast, fast_blk, fb_blk));
+                let fh = self.s.m.select(fast_blk, g, bs.fast_back_hit, fls);
+                let ft = needs_t.then(|| self.s.m.select(fast_blk, g, bs.fast_back_t, no_t));
+                self.s.m.terminate(fast_blk, Term::Br(merge_blk));
+                (fast_blk, fh, ft)
+            } else {
+                // Direct edge `c -> merge_blk` with zero intermediate `fast_blk`.
+                self.s.m.terminate(c, Term::CondBr(bs.fast, merge_blk, fb_blk));
+                (c, bs.fast_back_hit, needs_t.then_some(bs.fast_back_t))
+            };
 
+            let fb_run = guard.unwrap_or(tru);
             let (fb_join, fb_phis) =
-                self.committed_record(fb_blk, run, rq, needs_t, false, false, false, false);
-            let fb_sent = self.s.m.select(fb_join, fb_phis[0], one, zero);
+                self.committed_record(fb_blk, fb_run, rq, needs_t, false, false, false, false);
             self.s.m.terminate(fb_join, Term::Br(merge_blk));
 
             let hit_phi = self.s.m.phi(merge_blk, i1);
-            self.s.m.set_phi(hit_phi, vec![(fast_hit, fast_blk), (fb_phis[0], fb_join)]);
-            let sent_phi = self.s.m.phi(merge_blk, i32t);
-            self.s.m.set_phi(sent_phi, vec![(fast_sent, fast_blk), (fb_sent, fb_join)]);
+            self.s.m.set_phi(hit_phi, vec![(fast_hit, fast_pred), (fb_phis[0], fb_join)]);
+            let sent = self.s.m.select(merge_blk, hit_phi, one, zero);
             let mut phis = Vec::with_capacity(1 + usize::from(needs_t));
             phis.push(hit_phi);
             if let Some(ft) = fast_t {
                 let t_phi = self.s.m.phi(merge_blk, f32t);
-                self.s.m.set_phi(t_phi, vec![(ft, fast_blk), (fb_phis[1], fb_join)]);
+                self.s.m.set_phi(t_phi, vec![(ft, fast_pred), (fb_phis[1], fb_join)]);
                 phis.push(t_phi);
             }
             STAT_RAYQUERY_PHI_HIT_ORIGIN.fetch_add(1, Ordering::Relaxed);
-            (merge_blk, phis, sent_phi)
+            (merge_blk, phis, sent)
         } else if extended {
             let (i1, f32t) = (self.s.t.i1, self.s.t.f32);
             let test = self.s.m.new_block();
@@ -2143,26 +2429,45 @@ impl<'a> Lower<'a> {
                 self.s.m.i32(0),
                 self.s.m.f32(0),
             );
+            // Fetch only the 3 pool-lookup keys before `pool_triangle_positions`, deferring
+            // `t`, `front`, `bary`, `id`, `contrib`, and `ObjectToWorld` (12 floats) until
+            // after the 4-stage pool loads so ~15 VGPRs stay out of the pool live set.
+            let index = self.s.op(read, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 207, &[rq]);
+            let geom = self.s.op(read, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 209, &[rq]);
+            let prim = self.s.op(read, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 210, &[rq]);
+            self.cur = read;
+            let corners = if site.needs_triangle_vertices() {
+                let mut query = PoolQuery { s: &mut self.s, cur: self.cur };
+                let out = query.pool_triangle_positions(rq, tru, ext_view.expect("ext_view"), [index, geom, prim]);
+                self.cur = query.cur;
+                out
+            } else {
+                [self.s.m.f32(0); 9]
+            };
+            let end = self.cur;
             let mut vals = Vec::new();
             if needs_t {
-                let tv = self.s.op(read, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 200, &[rq]);
+                let tv = self.s.op(end, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 200, &[rq]);
                 vals.push((tv, no_t, no_t));
             }
             if needs_front {
-                let fv = self.s.op(read, "rayQuery_StateScalar.i1", Attr::ReadOnly, i1, 192, &[rq]);
+                let fv = self.s.op(end, "rayQuery_StateScalar.i1", Attr::ReadOnly, i1, 192, &[rq]);
                 vals.push((fv, fls, fls));
             }
-            let (mut flds, geom) = self.query_fields(read, rq, true);
             if counted {
                 vals.push((geom, zero, zero));
             }
             if needs_bary {
-                vals.extend(self.query_barycentrics(read, rq, true).map(|v| (v, no_t, no_t)));
+                vals.extend(self.query_barycentrics(end, rq, true).map(|v| (v, no_t, no_t)));
             }
-            self.cur = read;
-            let triangle = [flds[2], geom, flds[4]];
-            flds.extend(self.matrix_and_corners(site, rq, tru, ext_view.expect("ext_view"), triangle));
-            let end = self.cur;
+            let id = self.s.op(end, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 208, &[rq]);
+            let contrib = self.s.op(end, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 215, &[rq]);
+            let eight = self.s.m.i32(8);
+            let geom_shl = self.s.m.bin(end, Bin::Shl, geom, eight);
+            let mut flds = Vec::with_capacity(26);
+            flds.extend([id, contrib, index, geom_shl, prim]);
+            flds.extend(self.emit_object_to_world_and_pack_corners(end, rq, corners));
+            STAT_RAYQUERY_EXT_DEFER.fetch_add(1, Ordering::Relaxed);
             vals.extend(flds.into_iter().map(|v| (v, zero, zero)));
             self.s.m.terminate(end, Term::Br(join));
             let hit_phi_state = emit_hit_origin_sentinel_phi(
@@ -2340,14 +2645,16 @@ impl PoolQuery<'_> {
         let array = self.s.root_uav_handle(sites::SLOT_INSTANCES + view as u8);
         let pool = self.s.root_uav_handle(sites::SLOT_POOL);
         let (undef, align) = (self.s.m.undef(i32t), self.s.m.i32(4));
-        let mut load = |l: &mut Self, block: usize, handle: V, byte: V, n: u8| -> Vec<V> {
+        let ret_i32 = self.s.m.named_struct("dx.types.ResRet.i32", vec![i32t; 5]);
+        let mask1 = self.s.m.i8(1);
+        let load = |l: &mut Self, block: usize, handle: V, byte: V, n: u8| -> Vec<V> {
             let mask = l.s.m.i8((1u8 << n) - 1);
             let r = l.s.op(block, "rawBufferLoad.f32", Attr::ReadOnly, l.s.t.res_ret, 139, &[handle, byte, undef, mask, align]);
             (0..u32::from(n)).map(|k| l.s.m.extract(block, r, k)).collect()
         };
-        let dword = |l: &mut Self, block: usize, handle: V, byte: V, load: &mut dyn FnMut(&mut Self, usize, V, V, u8) -> Vec<V>| {
-            let f = load(l, block, handle, byte, 1)[0];
-            l.s.m.cast(block, Cast::Bitcast, f, i32t)
+        let dword = |l: &mut Self, block: usize, handle: V, byte: V| -> V {
+            let r = l.s.op(block, "rawBufferLoad.i32", Attr::ReadOnly, ret_i32, 139, &[handle, byte, undef, mask1, align]);
+            l.s.m.extract(block, r, 0)
         };
         let (instance, header, extent, read, none, join) = (
             self.s.m.new_block(),
@@ -2360,28 +2667,25 @@ impl PoolQuery<'_> {
         self.s.m.terminate(c, Term::CondBr(hit, instance, none));
         let four = self.s.m.i32(4);
         let byte = self.s.m.bin(instance, Bin::Mul, index, four);
-        let at = dword(self, instance, array, byte, &mut load);
+        let at = dword(self, instance, array, byte);
         let early = self.s.m.i32(0x7fff_0000);
         let has = self.s.m.cmp(instance, pred::IULT, at, early);
         self.s.m.terminate(instance, Term::CondBr(has, header, none));
-        let geometries = dword(self, header, pool, at, &mut load);
+        let geometries = dword(self, header, pool, at);
         let in_copy = self.s.m.cmp(header, pred::IULT, geometry, geometries);
         self.s.m.terminate(header, Term::CondBr(in_copy, extent, none));
         let one = self.s.m.i32(1);
         let g = self.s.m.bin(extent, Bin::Add, geometry, one);
         let g = self.s.m.bin(extent, Bin::Mul, g, four);
         let g = self.s.m.bin(extent, Bin::Add, at, g);
-        let first = dword(self, extent, pool, g, &mut load);
+        let first = dword(self, extent, pool, g);
         let t = self.s.m.bin(extent, Bin::Add, geometries, one);
         let t = self.s.m.bin(extent, Bin::Mul, t, four);
         let t = self.s.m.bin(extent, Bin::Add, at, t);
-        let triangles = dword(self, extent, pool, t, &mut load);
+        let triangles = dword(self, extent, pool, t);
         let triangle = self.s.m.bin(extent, Bin::Add, first, primitive);
         let in_copy = self.s.m.cmp(extent, pred::IULT, triangle, triangles);
-        let two = self.s.m.i32(2);
-        let area = self.s.m.bin(extent, Bin::Add, geometries, two);
-        let area = self.s.m.bin(extent, Bin::Mul, area, four);
-        let area = self.s.m.bin(extent, Bin::Add, at, area);
+        let area = self.s.m.bin(extent, Bin::Add, t, four);
         let stride = self.s.m.i32(36);
         let tri = self.s.m.bin(extent, Bin::Mul, triangle, stride);
         let tri = self.s.m.bin(extent, Bin::Add, area, tri);
@@ -3633,5 +3937,143 @@ mod tests {
         crate::emit::set_host_rt_tier(prev_rt_tier);
 
         assert!(fails.is_empty(), "Backface split failures:\n{}", fails.join("\n"));
+    }
+
+    #[test]
+    fn w3_f22a_alloc_ray_flags_and_switches() {
+        let prev_nv = super::super::TEST_HOST_NVIDIA.replace(Some(true));
+        let prev_cs = TEST_RQ_COALESCE_STATIC.replace(Some(true));
+        let prev_1t = TEST_RQ_BACKFACE_1TRACE.replace(Some(true));
+
+        let before = rayquery_coalesce_static_count();
+        // On NVIDIA: CULL_BACK (0x10), CULL_FRONT (0x20), FORCE_NON_OPAQUE (0x2) strip from
+        // AllocateRayQuery while FORCE_OPAQUE (0x1), ACCEPT_FIRST_HIT (0x4), SKIP_PROC (0x200) stay.
+        assert_eq!(alloc_ray_flags(CULL_BACK_FACING_TRIANGLES, true, false), 0x200);
+        assert_eq!(alloc_ray_flags(sites::FORCE_NON_OPAQUE, true, true), 0x200);
+        assert_eq!(alloc_ray_flags(sites::FORCE_OPAQUE | CULL_FRONT_FACING_TRIANGLES, true, false), 0x201);
+        assert_eq!(
+            alloc_ray_flags(sites::ACCEPT_FIRST_HIT_AND_END_SEARCH | CULL_BACK_FACING_TRIANGLES, true, false),
+            0x204
+        );
+        assert_eq!(alloc_ray_flags(sites::FORCE_OPAQUE, true, false), 0x201);
+        assert!(rayquery_coalesce_static_count() >= before + 4);
+
+        // On non-NVIDIA (AMD/Intel): CULL_BACK stays static on regular sites; only BackfaceSplit's
+        // rare fallback strips FORCE_NON_OPAQUE.
+        super::super::TEST_HOST_NVIDIA.set(Some(false));
+        assert_eq!(alloc_ray_flags(CULL_BACK_FACING_TRIANGLES, true, false), 0x210);
+        assert_eq!(alloc_ray_flags(sites::FORCE_NON_OPAQUE, true, true), 0x200);
+        assert_eq!(alloc_ray_flags(sites::FORCE_NON_OPAQUE, true, false), 0x202);
+
+        // Kill-switch =0 restores exact unmodified flags on all vendors.
+        TEST_RQ_COALESCE_STATIC.set(Some(false));
+        super::super::TEST_HOST_NVIDIA.set(Some(true));
+        assert_eq!(alloc_ray_flags(CULL_BACK_FACING_TRIANGLES, true, false), 0x210);
+        assert_eq!(alloc_ray_flags(sites::FORCE_NON_OPAQUE, true, true), 0x202);
+
+        // 1-trace switch toggle.
+        assert!(rq_backface_1trace_enabled());
+        TEST_RQ_BACKFACE_1TRACE.set(Some(false));
+        assert!(!rq_backface_1trace_enabled());
+
+        super::super::TEST_HOST_NVIDIA.set(prev_nv);
+        TEST_RQ_COALESCE_STATIC.set(prev_cs);
+        TEST_RQ_BACKFACE_1TRACE.set(prev_1t);
+    }
+
+    #[test]
+    fn w3_f22a_stat_counters_real_shaders() {
+        use std::collections::{BTreeMap, HashSet};
+        use std::path::PathBuf;
+
+        let local = match std::env::var("LOCALAPPDATA") {
+            Ok(v) => v,
+            Err(_) => return,
+        };
+        let catalog = PathBuf::from(local).join(r"larp\cache\pipelines\created-shaders.bin");
+        let Ok(bytes) = std::fs::read(&catalog) else {
+            return;
+        };
+        let Some(mut rest) = bytes.strip_prefix(b"VICPSHD1") else {
+            return;
+        };
+        const TOP3: &[&str] = &[
+            "f22a76fcb967ee59",
+            "36f04a4ed0ad1d9b",
+            "6d7fe7745ab9c6d8",
+        ];
+        let mut need: HashSet<&str> = TOP3.iter().copied().collect();
+        let mut containers: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+        while let Some((len, tail)) = rest.split_first_chunk::<4>() {
+            let n = u32::from_le_bytes(*len) as usize;
+            let Some((c, tail)) = tail.split_at_checked(n) else {
+                break;
+            };
+            let h = blake3::hash(c).to_hex();
+            let short = &h[..16];
+            if need.remove(short) {
+                containers.insert(short.to_owned(), c.to_vec());
+                if need.is_empty() {
+                    break;
+                }
+            }
+            rest = tail;
+        }
+        assert!(need.is_empty(), "Missing Top 3 retail containers: {need:?}");
+
+        let prev_nv = super::super::TEST_HOST_NVIDIA.replace(Some(true));
+        let prev_amd = super::super::TEST_HOST_AMD.replace(Some(false));
+        let prev_w32 = super::super::TEST_HOST_WAVE32.replace(Some(true));
+        let prev_bs = TEST_RQ_BACKFACE_SPLIT.replace(Some(true));
+        let prev_1t = TEST_RQ_BACKFACE_1TRACE.replace(Some(true));
+        let prev_cs = TEST_RQ_COALESCE_STATIC.replace(Some(true));
+        let prev_rt_tier = crate::emit::host_rt_tier();
+        crate::emit::set_host_rt_tier(11);
+        sites::set_host_rt_mode(true, sites::TrianglePositions::Pool, false);
+
+        let b_split = rayquery_backface_split_count();
+        let b_1t = rayquery_backface_1trace_count();
+        let b_cs = rayquery_coalesce_static_count();
+        let b_bp = rayquery_branchless_proceed_count();
+        let b_ed = rayquery_ext_defer_count();
+
+        for &h in TOP3 {
+            crate::emit::translate(containers.get(h).unwrap()).expect("translate top3 nv_w32");
+        }
+
+        let d_split = rayquery_backface_split_count() - b_split;
+        let d_1t = rayquery_backface_1trace_count() - b_1t;
+        let d_cs = rayquery_coalesce_static_count() - b_cs;
+        let d_bp = rayquery_branchless_proceed_count() - b_bp;
+        let d_ed = rayquery_ext_defer_count() - b_ed;
+
+        // f22a76fc has 2 BackfaceSplit sites + 3 normal sites; 36f04a4e has 4 sites;
+        // 6d7fe774 has 6 extended sites + 1 BackfaceSplit site.
+        println!(
+            "STAT_TOP3(nv_w32): split=+{d_split} 1trace=+{d_1t} coalesce=+{d_cs} branchless_proceed=+{d_bp} ext_defer=+{d_ed}"
+        );
+        assert_eq!(d_split, 3, "expected 3 BackfaceSplit sites (f22a S4/S5 + 6d7f S7)");
+        assert_eq!(d_1t, 3, "expected 3 1-trace-first sites");
+        assert!(d_cs >= 10, "expected >=10 coalesced AllocateRayQuery sites, got {d_cs}");
+        assert!(d_bp >= 16, "expected >=16 branchless Proceed steps, got {d_bp}");
+        assert_eq!(d_ed, 6, "expected 6 extended-field deferred sites in 6d7fe774");
+
+        // Verify kill-switches disable 1trace and coalesce cleanly without breaking translate.
+        TEST_RQ_BACKFACE_1TRACE.set(Some(false));
+        TEST_RQ_COALESCE_STATIC.set(Some(false));
+        let b_1t_off = rayquery_backface_1trace_count();
+        let b_cs_off = rayquery_coalesce_static_count();
+        crate::emit::translate(containers.get("f22a76fcb967ee59").unwrap())
+            .expect("translate f22a kill-switch off");
+        assert_eq!(rayquery_backface_1trace_count() - b_1t_off, 0);
+        assert_eq!(rayquery_coalesce_static_count() - b_cs_off, 0);
+
+        super::super::TEST_HOST_NVIDIA.set(prev_nv);
+        super::super::TEST_HOST_AMD.set(prev_amd);
+        super::super::TEST_HOST_WAVE32.set(prev_w32);
+        TEST_RQ_BACKFACE_SPLIT.set(prev_bs);
+        TEST_RQ_BACKFACE_1TRACE.set(prev_1t);
+        TEST_RQ_COALESCE_STATIC.set(prev_cs);
+        crate::emit::set_host_rt_tier(prev_rt_tier);
     }
 }
