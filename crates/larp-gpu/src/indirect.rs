@@ -1004,13 +1004,20 @@ fn output_dimensions() -> (u32, u32) {
 /// gather of indirect light: 8 for each 16x16 tile of 2560x1440); clamped
 /// to what the host runs, the tiles at the bottom of the screen kept what
 /// they showed before. The scratch buffer, and where in it the records are.
+/// Stage 0 counter: split invocations recorded by [`bound_split`] (`W20A-2`).
+static RAY_LIST_SPLITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 pub(crate) fn bound_split(list: &HostList, src: (&ID3D12Resource, u64)) -> Option<(ID3D12Resource, u64)> {
     let spec = (2, 12, 1);
     validate_layout(spec, src.1, None)?;
     let (c, budget) = (clamp()?, list.budget()?);
     let bytes = u64::from(SPLIT) * PART_BYTES;
     let (dst, at) = list.indirect_slot(bytes)?;
-    clamp_into_at(list, c, (&dst, at), budget, src, None, spec, IN_PARTS).then_some((dst, at))
+    let ok = clamp_into_at(list, c, (&dst, at), budget, src, None, spec, IN_PARTS);
+    if ok {
+        RAY_LIST_SPLITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    ok.then_some((dst, at))
 }
 
 /// Records, in `list`, the clamp of one console mesh record at `src`
@@ -2030,6 +2037,7 @@ pub(crate) enum Bound {
 const OVER: &[(&str, OverKind)] = &[
     ("002e93a6cc2aa355", OverKind::ByContent),          // TraceShadowRays_Half: by content (W15B-2, 72-kittygasm-mogasmic 1714fc3)
     ("07c93bfb77fecebb", OverKind::ByContent),          // TraceShadowRays_Full: by content (W15B-2, 72-kittygasm-mogasmic 1714fc3)
+    ("08e50a381bf0a55d", OverKind::ByContent),          // Ray-list dispatch split >65,535 groups (NS3-1.2 / W20A-2)
     ("0e64f14fae060d04", OverKind::ByContent),          // TraceShadowRays_Quarter: by content (W15B-2, 72-kittygasm-mogasmic 1714fc3)
     ("0ea6fac38d096770", OverKind::ByContent),          // DenoiseShadowMaskLDSPacked: by content
     ("0f303afc7d91c03a", OverKind::ByContent),          // TrailMapBlitBlurCombineFade: 65,536 groups during world entry
@@ -2037,13 +2045,18 @@ const OVER: &[(&str, OverKind)] = &[
     ("1f1fbd86759b3da2", OverKind::Tile8x8),            // ProjDecalReduceClassification_Scalarized: 129,600 at 2160p
     ("2dc364df5d3278b8", OverKind::FinalGather16x16x8), // FinalGather_0_1_1_0: 115,200 at 1440p
     ("34992f2b65a789a5", OverKind::Tile8x8),            // TemporalResolve1_Alpha: 129,600 at 2160p
+    ("3592426e3e9142d8", OverKind::ByContent),          // Primary_GatherVBuffer_WithFar ray-list split (NS3-1.2 / W20A-2)
     ("4e816e1ef600ddcf", OverKind::ByContent),          // TraceShadowRays_Fullres: by content (W15B-2, 72-kittygasm-mogasmic 1714fc3)
     ("559d9f0184e15fe3", OverKind::ByContent),          // TraceShadowRays_Checkerboard: by content
     ("71883e40620a567a", OverKind::Tile8x8),            // TemporalResolve2_Opaque_FrameStatistics: 129,600 at 2160p
     ("731a39171b568298", OverKind::ByContent),          // IndirectApplyDiffusionInScattering_HeatHaze: 130,680 at 2160p (W14A-3, 02-larpcity #426)
+    ("8e5d070d8d4793ea", OverKind::ByContent),          // Ray-list dispatch split >65,535 groups (NS3-1.2 / W20A-2)
     ("940c2635dc1312f4", OverKind::FinalGather16x16x8), // FinalGather_1_1_1_0: 115,200 at 1440p
     ("96ccb14ef981fd85", OverKind::ByContent),          // TraceShadowRays_Eighth: by content (W15B-2, 72-kittygasm-mogasmic 1714fc3)
+    ("a41f0b553a07e79d", OverKind::ByContent),          // Ray-list dispatch split >65,535 groups (NS3-1.2 / W20A-2)
+    ("a74a0746279f960d", OverKind::ByContent),          // Ray-list dispatch split >65,535 groups (NS3-1.2 / W20A-2)
     ("a7ea75e2653e54d1", OverKind::ByContent),          // DenoiseShadowMaskLDS: by content (W15B-2, 72-kittygasm-mogasmic 1714fc3)
+    ("aeb93e0888250bd3", OverKind::ByContent),          // Primary_GatherVBuffer ray-list split (NS3-1.2 / W20A-2)
     ("b1eb5db361c10621", OverKind::ByContent),          // DenoiseShadowMaskPoissonDisc: by content (W15B-2, 72-kittygasm-mogasmic 1714fc3)
     ("b96880482a17f632", OverKind::Tile8x8),            // ProjDecalReduceClassification_Vectorized
     ("c4183d3cbee28e8e", OverKind::Tile8x8),            // ProjDecalResolve_Vectorized
@@ -6815,6 +6828,28 @@ mod tests {
             assert!(BOUNDED.binary_search_by_key(&h, |&(k, _)| k).is_err(), "{h} must not duplicate BOUNDED");
             assert_eq!(bounded_at(h, false, false, false), None, "{h} must split");
         }
+    }
+
+    #[test]
+    fn ray_dispatch_split_65535_covers_all_seven_ray_list_hashes() {
+        assert!(OVER.windows(2).all(|w| w[0].0 < w[1].0), "OVER must stay sorted");
+        for h in [
+            "08e50a381bf0a55d",
+            "3592426e3e9142d8",
+            "8e5d070d8d4793ea",
+            "a41f0b553a07e79d",
+            "a74a0746279f960d",
+            "aeb93e0888250bd3",
+        ] {
+            assert!(OVER.binary_search_by_key(&h, |&(k, _)| k).is_ok(), "{h} missing from OVER");
+            assert!(OVER_Q3.binary_search(&h).is_err(), "{h} must not duplicate OVER_Q3");
+            assert!(BOUNDED.binary_search_by_key(&h, |&(k, _)| k).is_err(), "{h} must not duplicate BOUNDED");
+            assert_eq!(bounded_at(h, false, false, false), None, "{h} must split at 65,535 limit");
+        }
+        // 7th ray-list hash (`6d7fe7745ab9c6d8`) splits in OVER_Q3 when Q3/4K active.
+        assert!(OVER_Q3.binary_search(&"6d7fe7745ab9c6d8").is_ok());
+        assert_eq!(bounded_at("6d7fe7745ab9c6d8", true, false, false), None);
+        assert_eq!(split_parts_for(OverKind::ByContent, 2560, 1440), SPLIT);
     }
 
     #[test]

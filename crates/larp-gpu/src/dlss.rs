@@ -529,9 +529,10 @@ pub fn render_frame_begins() {
     let taken = TAKEN.load(Relaxed);
     let phases_ready = crate::pipeline::render_phases_ready();
     let can_ask = phases_ready && request != 0 && taken != NOT_TAKEN;
+    let upscaler_on = wanted() && NOT_USED.get().is_none();
     let end_raw = crate::rrraw::state::frame_begins(can_ask);
-    let scale_waits = own_scale_waits(upscaler_of(taken), OWN_SCALE.load(Relaxed), OWN_TAKEN.load(Relaxed));
-    if should_raise_reset_request(request, taken, asked_for(), phases_ready)
+    let scale_waits = upscaler_on && own_scale_waits(upscaler_of(taken), OWN_SCALE.load(Relaxed), OWN_TAKEN.load(Relaxed));
+    if (upscaler_on && should_raise_reset_request(request, taken, asked_for(), phases_ready))
         || (can_ask && (end_raw || scale_waits))
     {
         // SAFETY: the title's global in its mapped image, a byte its own
@@ -722,7 +723,40 @@ static OWN_SCALE: AtomicU64 = AtomicU64::new(0);
 static OWN_TAKEN: AtomicU64 = AtomicU64::new(0);
 
 fn own_scale_waits(upscaler: u32, scale: u64, taken: u64) -> bool {
-    upscaler == OWN && scale != taken
+    upscaler == OWN && scale != taken && (scale != 0 || taken != 0)
+}
+
+/// Exponential NGX feature-creation refusal backoff (`600..=38400` frames).
+const NGX_RETRY_MIN_FRAMES: u64 = 600;
+const NGX_RETRY_MAX_FRAMES: u64 = 38_400;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RefusalBackoff {
+    asked: ([u32; 2], [u32; 2], bool, bool),
+    retry_at_frame: u64,
+    wait_frames: u64,
+}
+
+impl RefusalBackoff {
+    fn blocked(&self, asked: ([u32; 2], [u32; 2], bool, bool), now_frame: u64) -> bool {
+        self.asked == asked && now_frame < self.retry_at_frame
+    }
+
+    fn record(
+        prev: Option<RefusalBackoff>,
+        asked: ([u32; 2], [u32; 2], bool, bool),
+        now_frame: u64,
+    ) -> RefusalBackoff {
+        let wait_frames = match prev {
+            Some(p) if p.asked == asked => p.wait_frames.saturating_mul(2).clamp(NGX_RETRY_MIN_FRAMES, NGX_RETRY_MAX_FRAMES),
+            _ => NGX_RETRY_MIN_FRAMES,
+        };
+        RefusalBackoff {
+            asked,
+            retry_at_frame: now_frame.saturating_add(wait_frames),
+            wait_frames,
+        }
+    }
 }
 
 /// Asks for a render size of `numerator / denominator` of the output on the
@@ -2324,6 +2358,21 @@ mod history_tests {
                 .any(|n| idle2.after_rr(n, None, t0 + Duration::from_secs(20) + Duration::from_millis(n), &backoff, || true))
         );
     }
+
+    #[test]
+    fn dlss_refusal_exponential_backoff_scales_600_to_38400() {
+        let asked = ([1280, 720], [2560, 1440], true, false);
+        let mut r = None;
+        for (i, expected) in [600u64, 1200, 2400, 4800, 9600, 19200, 38400, 38400].into_iter().enumerate() {
+            let now = i as u64 * 100_000;
+            let next = RefusalBackoff::record(r, asked, now);
+            assert_eq!(next.wait_frames, expected);
+            assert!(next.blocked(asked, now + expected - 1));
+            assert!(!next.blocked(asked, now + expected));
+            assert!(!next.blocked(([1920, 1080], [2560, 1440], true, false), now));
+            r = Some(next);
+        }
+    }
 }
 
 impl Drop for Feature {
@@ -2406,9 +2455,9 @@ struct Context {
     /// Idle-SR VRAM reclamation state on `<10 GiB` GPUs (`01-vodka 90aeb8f`).
     sr_idle: Mutex<SrIdle>,
     /// What the last feature that could not be made was asked for (render
-    /// and output size, auto exposure, ray reconstruction): not tried again as long as the
-    /// title asks the same.
-    refused: Mutex<Option<([u32; 2], [u32; 2], bool, bool)>>,
+    /// and output size, auto exposure, ray reconstruction), backed off exponentially
+    /// from 600 to 38,400 frames so transient driver/VRAM refusals recover cleanly.
+    refused: Mutex<Option<RefusalBackoff>>,
     /// Free-before-create + menu debounce state (`09-darner 323933de`/`9bf84ebe`).
     remake: Mutex<Remake>,
     /// Made for FSR: the runtime's side ([`crate::fsr`]); none, for DLSS/XeSS.
@@ -3493,7 +3542,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 );
                 let old = slot.replace(feature.clone());
                 (Some(feature), old, true, false)
-            } else if *refused == Some(asked) {
+            } else if refused.as_ref().is_some_and(|r| r.blocked(asked, crate::frame::current())) {
                 (None, slot.take(), false, false)
             } else {
                 let now = Instant::now();
@@ -3570,7 +3619,12 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     };
                     let create_oom = matches!(made, Err(MakeError::OutOfMemory));
                     let made = made.ok();
-                    *refused = made.is_none().then_some(asked);
+                    let now_frame = crate::frame::current();
+                    *refused = if made.is_none() {
+                        Some(RefusalBackoff::record(*refused, asked, now_frame))
+                    } else {
+                        None
+                    };
                     let feature = made.map(Arc::new);
                     *slot = feature.clone();
                     (feature, None, false, create_oom)
@@ -4020,8 +4074,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     let released = slots[usize::from(rr)].take();
                     ctx.sr_slot_live.store(slots[0].is_some(), std::sync::atomic::Ordering::Release);
                     if !rr {
-                        *ctx.refused.lock().unwrap_or_else(|e| e.into_inner()) =
-                            Some((wanted_render, upscale, auto_exposure, false));
+                        let mut refused = ctx.refused.lock().unwrap_or_else(|e| e.into_inner());
+                        let asked = (wanted_render, upscale, auto_exposure, false);
+                        *refused = Some(RefusalBackoff::record(*refused, asked, crate::frame::current()));
                     }
                     let kept_old = std::mem::take(&mut *ctx.kept.lock().unwrap_or_else(|e| e.into_inner()));
                     (released, kept_old)

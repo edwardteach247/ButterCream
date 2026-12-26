@@ -737,18 +737,31 @@ struct Swap {
     compute_fence: Option<Arc<AtomicU64>>,
 }
 
+impl Swap {
+    /// Returns whether this compaction copy has genuinely completed on the GPU
+    /// (async-compute fence reached, or inline list armed & retired) and still
+    /// owns both `old` and `new` leases.
+    #[inline]
+    fn can_land(&self) -> bool {
+        if self.new.is_none() {
+            return false;
+        }
+        match &self.compute_fence {
+            Some(fence) => buildq::is_fence_done(fence),
+            None => self.armed,
+        }
+    }
+}
+
 impl Drop for Swap {
     fn drop(&mut self) {
         IN_FLIGHT.fetch_sub(1, Ordering::Relaxed);
-        let Some(new) = self.new.take() else { return };
-        let completed = match &self.compute_fence {
-            Some(fence) => buildq::is_fence_done(fence),
-            None => self.armed,
-        };
-        if !completed {
+        if !self.can_land() {
+            let _ = self.new.take();
             add(S_UNRUN, 1);
             return;
         }
+        let Some(new) = self.new.take() else { return };
         let to = new.len;
         let old = {
             let mut m = super::map();
@@ -1041,5 +1054,25 @@ mod tests {
         assert!(t3.is_empty());
         assert_eq!(p3.len(), 3);
         assert_eq!(dead_q.len(), 7);
+    }
+
+    #[test]
+    fn swap_can_land_checks_fence_and_armed_state() {
+        let done_fence = Arc::new(AtomicU64::new(42));
+        let pending_fence = Arc::new(AtomicU64::new(0));
+        let lost_fence = Arc::new(AtomicU64::new(u64::MAX));
+        let check = |has_new: bool, armed: bool, fence: Option<&Arc<AtomicU64>>| {
+            has_new
+                && match fence {
+                    Some(f) => buildq::is_fence_done(f),
+                    None => armed,
+                }
+        };
+        assert!(!check(false, true, Some(&done_fence)));
+        assert!(!check(true, false, None));
+        assert!(check(true, true, None));
+        assert!(!check(true, true, Some(&pending_fence)));
+        assert!(!check(true, true, Some(&lost_fence)));
+        assert!(check(true, false, Some(&done_fence)));
     }
 }

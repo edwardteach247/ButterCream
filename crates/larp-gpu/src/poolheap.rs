@@ -135,19 +135,62 @@ pub(crate) fn poolheap_alias_saved_mib() -> u64 {
     ALIAS_SAVED_BYTES.load(Relaxed) >> 20
 }
 
-/// Preserves `W18A-6`: excludes `R8G8B8A8` G-buffer RT/UAV textures from aliasing
-/// whenever DLSS Ray Reconstruction is active.
+/// Preserves `W18A-6` (clean-room scoped): excludes `R8G8B8A8` G-buffer RT/UAV
+/// textures at active render dimensions (`[rw..=rw+16, rh..=rh+16]`) from aliasing
+/// whenever DLSS Ray Reconstruction is active and the card is not in `share_pool()`
+/// VRAM-constrained mode.
 #[inline]
-pub(crate) fn is_dlss_rr_gbuffer_excluded(desc: &D3D12_RESOURCE_DESC, rr_active: bool) -> bool {
+pub(crate) fn is_dlss_rr_gbuffer_excluded_for(
+    desc: &D3D12_RESOURCE_DESC,
+    rr_active: bool,
+    render_size: Option<[u32; 2]>,
+    share_pool: bool,
+) -> bool {
     use windows::Win32::Graphics::Dxgi::Common::{
         DXGI_FORMAT_R8G8B8A8_TYPELESS, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
     };
-    rr_active
-        && desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER
-        && matches!(
-            desc.Format,
-            DXGI_FORMAT_R8G8B8A8_TYPELESS | DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
-        )
+    if !rr_active || share_pool || desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
+        return false;
+    }
+    if !matches!(
+        desc.Format,
+        DXGI_FORMAT_R8G8B8A8_TYPELESS | DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
+    ) {
+        return false;
+    }
+    match render_size {
+        Some([rw, rh]) if rw > 0 && rh > 0 => {
+            let w = desc.Width;
+            let h = u64::from(desc.Height);
+            let rw = u64::from(rw);
+            let rh = u64::from(rh);
+            (rw..=rw.saturating_add(16)).contains(&w) && (rh..=rh.saturating_add(16)).contains(&h)
+        }
+        _ => true,
+    }
+}
+
+#[inline]
+pub(crate) fn is_dlss_rr_gbuffer_excluded(desc: &D3D12_RESOURCE_DESC, rr_active: bool) -> bool {
+    if !rr_active {
+        return false;
+    }
+    let render_size = crate::dlss::live_sizes().map(|(r, _)| r);
+    let share_pool = crate::cardmem::share_pool();
+    is_dlss_rr_gbuffer_excluded_for(desc, rr_active, render_size, share_pool)
+}
+
+/// Stage 0 counter: `R8_UINT | R16_UINT` and `<=64 KiB` textures isolated from
+/// incompatible shared alias alignments (`W20A-8`).
+static UINT_SMALL_ISOLATED: AtomicU64 = AtomicU64::new(0);
+
+/// Isolates `R8_UINT | R16_UINT` textures and `<=64 KiB` textures from incompatible
+/// shared alias alignments (`W20A-8`).
+#[inline]
+pub(crate) fn is_uint_or_small_alias_isolated(desc: &D3D12_RESOURCE_DESC, bytes: u64) -> bool {
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8_UINT, DXGI_FORMAT_R16_UINT};
+    desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER
+        && (matches!(desc.Format, DXGI_FORMAT_R8_UINT | DXGI_FORMAT_R16_UINT) || bytes <= PAGE as u64)
 }
 
 /// Pure RenderGraph lifetime interval input (re-exported from `larp_vram`).
@@ -1776,15 +1819,19 @@ impl Ended {
             let sb = slab_bytes();
             let nz = poolheap_not_zeroed_flag();
             if sb > 0 && crate::host::host().is_some_and(|h| crate::hostcaps::of(&h.device).heap_tier >= D3D12_RESOURCE_HEAP_TIER_2.0) {
-                crate::host::retire(RecycledSlabs { heaps, want_size: sb, want_flags: nz });
+                crate::host::retire_as(
+                    crate::host::Retiring::PlacedHeap,
+                    bytes,
+                    RecycledSlabs { heaps, want_size: sb, want_flags: nz },
+                );
             } else {
-                crate::host::retire(heaps);
+                crate::host::retire_as(crate::host::Retiring::PlacedHeap, bytes, heaps);
             }
             "freed once in-flight lists land"
         } else if can_evict_replaced(evict_on(), self.left, self.live_tokens) {
             // Live zombie COM refs still hold these heaps, but zero layer
             // `PlacementToken`s remain; schedule GPU-retired `Evict()`.
-            crate::host::retire(Evicted(heaps));
+            crate::host::retire_as(crate::host::Retiring::PlacedHeap, bytes, Evicted(heaps));
             "not freed, evicted once in-flight lists land"
         } else {
             COUNT[NOT_EVICTED].fetch_add(1, Relaxed);
@@ -2634,12 +2681,25 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
     let raw_isolating = crate::rrraw::state::isolating();
     let rr_active = crate::dlss::rr_active();
     let raw_formats = RAW_REFLECTIONS.map(|f| f.0);
+    let uint_small_flags: Vec<bool> = ones
+        .iter()
+        .map(|o| is_uint_or_small_alias_isolated(&o.desc, o.bytes))
+        .collect();
+    let uint_small_count = uint_small_flags.iter().filter(|&&f| f).count() as u64;
+    if uint_small_count != 0 {
+        UINT_SMALL_ISOLATED.fetch_add(uint_small_count, Relaxed);
+        tracing::debug!(
+            isolated = uint_small_count,
+            "alias pool: isolated R8_UINT/R16_UINT and <=64 KiB textures (W20A-8)"
+        );
+    }
     let heaps_n = if one_heap { 1 } else { 3 };
     let pack_with = |isolate_packed: bool, isolate_raw: bool| -> (Vec<u64>, Vec<Vec<(u64, u64, usize)>>) {
         let mut placed: Vec<Vec<(u64, u64, usize)>> = vec![Vec::new(); heaps_n];
         let mut offsets = vec![0u64; ones.len()];
-        let isolated = |desc: &D3D12_RESOURCE_DESC| {
-            (isolate_packed && is_packed_float(desc))
+        let isolated = |idx: usize, desc: &D3D12_RESOURCE_DESC| {
+            uint_small_flags[idx]
+                || (isolate_packed && is_packed_float(desc))
                 || (isolate_raw && desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER && raw_formats.contains(&desc.Format.0))
                 || is_dlss_rr_gbuffer_excluded(desc, rr_active)
         };
@@ -2650,7 +2710,7 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
                 if !shares[i][j] {
                     return 0;
                 }
-                if isolated(&ones[i].desc) || isolated(&ones[j].desc) {
+                if isolated(i, &ones[i].desc) || isolated(j, &ones[j].desc) {
                     return 0;
                 }
                 if incompatible_float_alias((&ones[i].desc, ones[i].bytes), (&ones[j].desc, ones[j].bytes), common[i][j]) {
@@ -2731,12 +2791,12 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
                 let mut conflict = BitMatrix::new(m);
                 for a in 0..m {
                     let ia = of[a];
-                    let a_apart = isolated(&ones[ia].desc);
+                    let a_apart = isolated(ia, &ones[ia].desc);
                     for b in (a + 1)..m {
                         let ib = of[b];
                         let apart = !shares[ia][ib]
                             || a_apart
-                            || isolated(&ones[ib].desc)
+                            || isolated(ib, &ones[ib].desc)
                             || incompatible_float_alias(
                                 (&ones[ia].desc, ones[ia].bytes),
                                 (&ones[ib].desc, ones[ib].bytes),
@@ -4256,6 +4316,42 @@ mod tests {
         assert_eq!(allowed_overlap(4 * MIB, 4 * MIB, 4 * MIB, 4 * MIB, 6 * MIB), 4 * MIB);
         // Zero common bytes allows zero overlap.
         assert_eq!(allowed_overlap(0, 4 * MIB, 4 * MIB, 4 * MIB, 4 * MIB), 0);
+    }
+
+    #[test]
+    fn poolheap_uint_small_isolation_and_rr_gbuffer_scope() {
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        };
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_R8_UINT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R16_UINT,
+        };
+        let tex = |fmt, w, h| D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Format: fmt,
+            Width: w,
+            Height: h,
+            ..Default::default()
+        };
+        let buf = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Format: DXGI_FORMAT_R8_UINT,
+            ..Default::default()
+        };
+        assert!(super::is_uint_or_small_alias_isolated(&tex(DXGI_FORMAT_R8_UINT, 512, 512), 256 << 10));
+        assert!(super::is_uint_or_small_alias_isolated(&tex(DXGI_FORMAT_R16_UINT, 512, 512), 512 << 10));
+        assert!(super::is_uint_or_small_alias_isolated(&tex(DXGI_FORMAT_R8G8B8A8_UNORM, 64, 64), 64 << 10));
+        assert!(!super::is_uint_or_small_alias_isolated(&tex(DXGI_FORMAT_R8G8B8A8_UNORM, 1280, 720), 4 << 20));
+        assert!(!super::is_uint_or_small_alias_isolated(&buf, 4 << 10));
+
+        let gbuf = tex(DXGI_FORMAT_R8G8B8A8_UNORM, 1280, 720);
+        let gbuf_pad = tex(DXGI_FORMAT_R8G8B8A8_UNORM, 1296, 736);
+        let small = tex(DXGI_FORMAT_R8G8B8A8_UNORM, 256, 256);
+        assert!(super::is_dlss_rr_gbuffer_excluded_for(&gbuf, true, Some([1280, 720]), false));
+        assert!(super::is_dlss_rr_gbuffer_excluded_for(&gbuf_pad, true, Some([1280, 720]), false));
+        assert!(!super::is_dlss_rr_gbuffer_excluded_for(&small, true, Some([1280, 720]), false));
+        assert!(!super::is_dlss_rr_gbuffer_excluded_for(&gbuf, true, Some([1280, 720]), true));
+        assert!(!super::is_dlss_rr_gbuffer_excluded_for(&gbuf, false, Some([1280, 720]), false));
     }
 
     #[test]

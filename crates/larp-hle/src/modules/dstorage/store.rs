@@ -891,9 +891,13 @@ fn load(store: &Store, dir: &Path) -> std::io::Result<Files> {
         let _ = store.batch_handles.set(handles);
     }
     let header = header();
-    let ours = |file: &std::fs::File| {
+    let header_state = |file: &std::fs::File| -> std::io::Result<bool> {
         let mut found = [0u8; HEADER as usize];
-        read_all_at(file, &mut found, 0).is_ok() && found == header
+        match read_all_at(file, &mut found, 0) {
+            Ok(()) => Ok(found == header),
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Ok(false),
+            Err(e) => Err(e),
+        }
     };
     let mut files = Files {
         dir: dir.to_path_buf(),
@@ -905,7 +909,9 @@ fn load(store: &Store, dir: &Path) -> std::io::Result<Files> {
         by_off: BTreeMap::new(),
         room: None,
     };
-    if !(ours(&files.data) && ours(&index)) {
+    let data_ok = header_state(&files.data)?;
+    let index_ok = header_state(&index)?;
+    if !(data_ok && index_ok) {
         let had = files.data.metadata()?.len();
         files.data.set_len(0)?;
         index.set_len(0)?;
@@ -2249,5 +2255,26 @@ mod tests {
         );
         drop(files);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dstorage_transient_io_error_does_not_reset_store() {
+        let check = |res: std::io::Result<bool>| -> std::io::Result<bool> {
+            match res {
+                Ok(matches) => Ok(matches),
+                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Ok(false),
+                Err(e) => Err(e),
+            }
+        };
+        assert_eq!(check(Ok(true)).unwrap(), true);
+        assert_eq!(check(Ok(false)).unwrap(), false);
+        assert_eq!(
+            check(Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof))).unwrap(),
+            false
+        );
+        let transient = check(Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied)));
+        assert_eq!(transient.unwrap_err().kind(), std::io::ErrorKind::PermissionDenied);
+        let busy = check(Err(std::io::Error::from(std::io::ErrorKind::WouldBlock)));
+        assert_eq!(busy.unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
     }
 }

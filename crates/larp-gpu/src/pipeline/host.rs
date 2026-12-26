@@ -1653,6 +1653,49 @@ pub(crate) struct TablePlan {
     pub(crate) constant_reads: Vec<(u32, u32, u32)>,
 }
 
+/// Stage 0 counter: ray-hit lookup table entries bounded via `LARP_HIT_RECORD_ENDS`.
+static HIT_RECORD_ENDS_APPLIED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn parse_hit_record_ends(raw: Option<&str>) -> bool {
+    !raw.map(str::trim).is_some_and(|v| {
+        ["0", "off", "false", "no"].iter().any(|off| v.eq_ignore_ascii_case(off))
+    })
+}
+
+/// Whether 64-byte hit-lookup paint records receive bounded views (default-ON unless
+/// `LARP_HIT_RECORD_ENDS=0`, ref `02-larpcity 579e4a76b #1150`).
+fn hit_record_ends() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_hit_record_ends(std::env::var("LARP_HIT_RECORD_ENDS").ok().as_deref());
+        tracing::info!(
+            on,
+            "descriptors: bounded 64 B ray-hit paint views (LARP_HIT_RECORD_ENDS=0 disables)"
+        );
+        on
+    })
+}
+
+/// Returns `(table_slot, entry_index)` pairs for 64-byte `Srv` record tables inside
+/// ray-hit lookup programs (identified by reading both 68-byte and 116-byte `Srv`
+/// scene-record lists) so reads past a single-record view yield zero instead of
+/// adjacent heap bytes (`02-larpcity 579e4a76b #1150`).
+fn ended_entries(table_used: &[larp_shader::UsedResource]) -> Vec<(u8, u32)> {
+    let has_stride = |stride| {
+        table_used
+            .iter()
+            .any(|u| u.kind == larp_shader::ResourceType::Srv && u.stride == stride)
+    };
+    if !has_stride(68) || !has_stride(116) {
+        return Vec::new();
+    }
+    table_used
+        .iter()
+        .filter(|u| u.kind == larp_shader::ResourceType::Srv && u.stride == 64)
+        .map(|u| (u.slot, u.table_offset_dwords / 8))
+        .collect()
+}
+
 fn compute_slot_and_named(every_slot: bool, slot_bits: &[u64], named_bits: &[u64]) -> (Vec<u64>, [u64; 4], bool) {
     let bits: Vec<u64> = if every_slot {
         named_bits.to_vec()
@@ -1698,6 +1741,15 @@ impl Plan {
             .filter(|u| u.root == RootType::Table && !direct_entry(u))
             .copied()
             .collect();
+        let ended = if hit_record_ends() {
+            let entries = ended_entries(&table_used);
+            if !entries.is_empty() {
+                HIT_RECORD_ENDS_APPLIED.fetch_add(entries.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            }
+            entries
+        } else {
+            Vec::new()
+        };
         let mut slots: Vec<u8> = host
             .user_data
             .iter()
@@ -1729,7 +1781,13 @@ impl Plan {
                 halves.dedup();
                 let slot_bits = {
                     let mut bits = Vec::new();
-                    for v in host.slot_views.iter().filter(|v| v.0 == slot && v.1 != larp_shader::emit::EVERY_ENTRY) {
+                    for v in host
+                        .slot_views
+                        .iter()
+                        .filter(|v| v.1 != larp_shader::emit::EVERY_ENTRY)
+                        .chain(&ended)
+                        .filter(|v| v.0 == slot)
+                    {
                         let at = v.1 as usize / 64;
                         if bits.len() <= at {
                             bits.resize(at + 1, 0u64);
@@ -2614,11 +2672,65 @@ impl FirstBind {
     }
 }
 
+/// Dedicated per-raw-sibling-PSO `FirstBind` tracker (`W20A-3`) so sibling PSOs
+/// never share `HostPipeline::first_bind` and skip driver first-bind serialization.
+#[derive(Default)]
+pub(crate) struct RawFirstBinds {
+    primary_key: std::sync::atomic::AtomicUsize,
+    primary_done: std::sync::atomic::AtomicBool,
+    extra_done: std::sync::Mutex<Vec<usize>>,
+}
+
+impl RawFirstBinds {
+    pub(crate) fn run<R>(&self, pso_raw: usize, bind: impl FnOnce() -> R) -> R {
+        if !first_bind_lock_enabled() {
+            return bind();
+        }
+        let pk = self.primary_key.load(std::sync::atomic::Ordering::Acquire);
+        if pk == pso_raw && self.primary_done.load(std::sync::atomic::Ordering::Acquire) {
+            return bind();
+        }
+        self.run_slow(pso_raw, bind)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn run_slow<R>(&self, pso_raw: usize, bind: impl FnOnce() -> R) -> R {
+        if self.extra_done.lock().unwrap_or_else(|e| e.into_inner()).contains(&pso_raw) {
+            return bind();
+        }
+        let _held = FIRST_BIND_LOCKS[first_bind_stripe(pso_raw)].lock().unwrap_or_else(|e| e.into_inner());
+        let result = bind();
+        match self.primary_key.compare_exchange(
+            0,
+            pso_raw,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+        ) {
+            Ok(_) => {
+                self.primary_done.store(true, std::sync::atomic::Ordering::Release);
+            }
+            Err(existing) if existing == pso_raw => {
+                self.primary_done.store(true, std::sync::atomic::Ordering::Release);
+            }
+            Err(_) => {
+                let mut extra = self.extra_done.lock().unwrap_or_else(|e| e.into_inner());
+                if !extra.contains(&pso_raw) {
+                    extra.push(pso_raw);
+                }
+            }
+        }
+        result
+    }
+}
+
 pub(crate) struct HostPipeline {
     pub(crate) depth_bias: Option<[f32; 3]>,
     _shared_shadow: Option<Arc<ShadowSlot>>,
     /// Serializes first `SetPipelineState` bind per PSO (`W16A-10 #1`).
     pub(crate) first_bind: FirstBind,
+    /// Dedicated first-bind serialization for raw sibling PSOs (`W20A-3`).
+    pub(crate) raw_first_binds: RawFirstBinds,
     /// A compute pipeline (else graphics).
     pub(crate) compute: bool,
     /// A mesh pipeline (graphics without vertex input).
@@ -2819,6 +2931,20 @@ fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline>
 }
 
 impl HostPipeline {
+    #[inline]
+    pub(crate) fn run_first_bind<R>(
+        &self,
+        active_pso: &ID3D12PipelineState,
+        pso_raw: usize,
+        bind: impl FnOnce() -> R,
+    ) -> R {
+        if std::ptr::eq(active_pso, &self.pso) {
+            self.first_bind.run(pso_raw, bind)
+        } else {
+            self.raw_first_binds.run(pso_raw, bind)
+        }
+    }
+
     /// The pipeline a compute dispatch under `token` runs: the raw form while the frame is raw.
     #[inline]
     pub(crate) fn bound_pso(&self, token: crate::rrraw::state::Token) -> &ID3D12PipelineState {
@@ -3865,6 +3991,7 @@ impl HostPipeline {
                 depth_bias: None,
                 _shared_shadow: None,
                 first_bind: FirstBind::default(),
+                raw_first_binds: RawFirstBinds::default(),
                 compute: true,
                 mesh: false,
                 mesh_exec: crate::legacy::MeshExec::Native,
@@ -4900,6 +5027,7 @@ impl HostPipeline {
                     depth_bias,
                     _shared_shadow: None,
                     first_bind: FirstBind::default(),
+                    raw_first_binds: RawFirstBinds::default(),
                     compute: false,
                     mesh: true,
                     mesh_exec,
@@ -5130,6 +5258,7 @@ impl HostPipeline {
                 depth_bias,
                 _shared_shadow: shared,
                 first_bind: FirstBind::default(),
+                raw_first_binds: RawFirstBinds::default(),
                 compute: false,
                 mesh: true,
                 mesh_exec: crate::legacy::MeshExec::Native,
@@ -5441,6 +5570,7 @@ impl HostPipeline {
             depth_bias,
             _shared_shadow: shared,
             first_bind: FirstBind::default(),
+            raw_first_binds: RawFirstBinds::default(),
             compute: false,
             mesh: false,
             mesh_exec: crate::legacy::MeshExec::Native,
@@ -8061,6 +8191,39 @@ mod graphics_state_tests {
             }
         });
         assert_eq!(most.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // W20A-3: dedicated RawFirstBinds serializes each sibling PSO independently.
+        let rfb = RawFirstBinds::default();
+        assert!(!rfb.primary_done.load(std::sync::atomic::Ordering::Relaxed));
+        rfb.run(0x1110, || {});
+        assert_eq!(rfb.primary_key.load(std::sync::atomic::Ordering::Relaxed), 0x1110);
+        assert!(rfb.primary_done.load(std::sync::atomic::Ordering::Relaxed));
+        rfb.run(0x2220, || {});
+        assert!(rfb.extra_done.lock().unwrap().contains(&0x2220));
+
+        // LARP_HIT_RECORD_ENDS (`02-larpcity 579e4a76b #1150`).
+        assert!(parse_hit_record_ends(None));
+        assert!(!parse_hit_record_ends(Some("0")));
+        assert!(!parse_hit_record_ends(Some("off")));
+        let mk = |kind, slot, entry: u32, stride| larp_shader::UsedResource {
+            kind,
+            root: larp_shader::RootType::Table,
+            table_offset_dwords: entry * 8,
+            lower_bound: entry,
+            stride,
+            dwords: 8,
+            user_data: 0,
+            slot,
+        };
+        let lookup = [
+            mk(larp_shader::ResourceType::Srv, 2, 7, 64),
+            mk(larp_shader::ResourceType::Srv, 2, 28, 116),
+            mk(larp_shader::ResourceType::Srv, 2, 29, 68),
+            mk(larp_shader::ResourceType::Uav, 2, 31, 64),
+            mk(larp_shader::ResourceType::Srv, 3, 5, 64),
+        ];
+        assert_eq!(ended_entries(&lookup), vec![(2, 7), (3, 5)]);
+        assert_eq!(ended_entries(&lookup[..2]), Vec::<(u8, u32)>::new());
 
         let make_host = |stage: HwStage, dxil: Vec<u8>| HostShader {
             stage,
