@@ -102,7 +102,7 @@ def compute_frame_stats(rows: list[tuple[int, int, int]]) -> dict:
             "true_01pct_low_fps": 0.0,
             "worst_ms": 0.0,
             "avg_minus_1pct_fps": 0.0,
-            "hitches_50ms": 0,
+            "hitches_33ms": 0,
             "hitches_100ms": 0,
             "hitches_250ms": 0,
             "hitches_1000ms": 0,
@@ -153,7 +153,7 @@ def compute_frame_stats(rows: list[tuple[int, int, int]]) -> dict:
         "true_01pct_low_fps": round(low01_fps, 2),
         "worst_ms": round(us_sorted[-1] / 1000.0, 2),
         "avg_minus_1pct_fps": round(avg_fps - low1_fps, 2),
-        "hitches_50ms": sum(1 for u in us_sorted if u >= 50_000),
+        "hitches_33ms": sum(1 for u in us_sorted if u >= 33_000),
         "hitches_100ms": sum(1 for u in us_sorted if u >= 100_000),
         "hitches_250ms": sum(1 for u in us_sorted if u >= 250_000),
         "hitches_1000ms": sum(1 for u in us_sorted if u >= 1_000_000),
@@ -371,7 +371,11 @@ def analyze_tour_v1(
                     "true_01pct_low_fps": round(c_01 - b_01, 2),
                     "p99_ms": round(float(cur.get("p99_ms", 0.0)) - float(base.get("p99_ms", 0.0)), 2),
                     "worst_ms": round(float(cur.get("worst_ms", 0.0)) - float(base.get("worst_ms", 0.0)), 2),
-                    "hitches_50ms": int(cur.get("hitches_50ms", 0)) - int(base.get("hitches_50ms", 0)),
+                    "hitches_33ms": (
+                        int(cur.get("hitches_33ms", 0)) - int(base["hitches_33ms"])
+                        if "hitches_33ms" in base
+                        else None
+                    ),
                     "hitches_100ms": int(cur.get("hitches_100ms", 0)) - int(base.get("hitches_100ms", 0)),
                 }
             deltas["cpu_prep_avg_ms"] = round(
@@ -419,7 +423,7 @@ def analyze_tour_v1(
         "",
         "## Aggregate Rollups",
         "",
-        "| Rollup | Frames | Avg FPS | Med FPS | True 1% Low | True 0.1% Low | p95 ms | p99 ms | Worst ms | >=50ms | >=100ms | Avg Draws |",
+        "| Rollup | Frames | Avg FPS | Med FPS | True 1% Low | True 0.1% Low | p95 ms | p99 ms | Worst ms | >=33ms | >=100ms | Avg Draws |",
         "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
     for title, st in [
@@ -433,14 +437,14 @@ def analyze_tour_v1(
             f"| {title} | {st['frames']} | **{st['avg_fps']:.1f}** | {st['med_fps']:.1f} | "
             f"**{st['true_1pct_low_fps']:.1f}** | {st['true_01pct_low_fps']:.1f} | "
             f"{st['p95_ms']:.1f} | {st['p99_ms']:.1f} | {st['worst_ms']:.1f} | "
-            f"{st['hitches_50ms']} | {st['hitches_100ms']} | {st['avg_draws']:.0f} |"
+            f"{st['hitches_33ms']} | {st['hitches_100ms']} | {st['avg_draws']:.0f} |"
         )
 
     lines += [
         "",
         "## Per-Scene Breakdown",
         "",
-        "| Scene | Phase | Frames | Avg FPS | True 1% Low | True 0.1% Low | p99 ms | Worst ms | >=50ms | Avg Draws |",
+        "| Scene | Phase | Frames | Avg FPS | True 1% Low | True 0.1% Low | p99 ms | Worst ms | >=33ms | Avg Draws |",
         "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
     for sc in scene_reports:
@@ -451,7 +455,7 @@ def analyze_tour_v1(
             lines.append(
                 f"| `{sc['scene_id']}` | {pname} | {st['frames']} | **{st['avg_fps']:.1f}** | "
                 f"**{st['true_1pct_low_fps']:.1f}** | {st['true_01pct_low_fps']:.1f} | "
-                f"{st['p99_ms']:.1f} | {st['worst_ms']:.1f} | {st['hitches_50ms']} | {st['avg_draws']:.0f} |"
+                f"{st['p99_ms']:.1f} | {st['worst_ms']:.1f} | {st['hitches_33ms']} | {st['avg_draws']:.0f} |"
             )
 
     lines += [
@@ -491,7 +495,7 @@ def analyze_tour_v1(
             "",
             f"## Delta vs Baseline (`{b_name}`, commit `{b_git}` -> `{summary['git_head']}`)",
             "",
-            "| Rollup | Avg FPS (Base -> After) | Delta Avg | 1% Low (Base -> After) | Delta 1% | 0.1% Low Delta | p99 ms Delta | >=50ms / >=100ms Delta |",
+            "| Rollup | Avg FPS (Base -> After) | Delta Avg | 1% Low (Base -> After) | Delta 1% | 0.1% Low Delta | p99 ms Delta | >=33ms / >=100ms Delta |",
             "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
         ]
         for key, label in [
@@ -509,11 +513,15 @@ def analyze_tour_v1(
             d_1p = c_1p - b_1p
             d_01 = float(cur.get("true_01pct_low_fps", 0.0)) - float(base.get("true_01pct_low_fps", 0.0))
             d_p99 = float(cur.get("p99_ms", 0.0)) - float(base.get("p99_ms", 0.0))
-            d_h50 = int(cur.get("hitches_50ms", 0)) - int(base.get("hitches_50ms", 0))
+            d_h33_str = (
+                f"{int(cur.get('hitches_33ms', 0)) - int(base['hitches_33ms']):+d}"
+                if "hitches_33ms" in base
+                else "n/a"
+            )
             d_h100 = int(cur.get("hitches_100ms", 0)) - int(base.get("hitches_100ms", 0))
             lines.append(
                 f"| **{label}** | {b_avg:.1f} -> **{c_avg:.1f}** | `{d_avg:+.1f}` (`{pct_avg:+.1f}%`) | "
-                f"{b_1p:.1f} -> **{c_1p:.1f}** | `{d_1p:+.1f}` | `{d_01:+.1f}` | `{d_p99:+.1f} ms` | `{d_h50:+d}` / `{d_h100:+d}` |"
+                f"{b_1p:.1f} -> **{c_1p:.1f}** | `{d_1p:+.1f}` | `{d_01:+.1f}` | `{d_p99:+.1f} ms` | `{d_h33_str}` / `{d_h100:+d}` |"
             )
 
         b_prep = float(baseline_summary.get("cpu_prep_avg_ms", 0.0))
@@ -617,17 +625,17 @@ def analyze_tour_v1(
         "stand_1pct_fps": steady_stats["true_1pct_low_fps"],
         "stand_01pct_fps": steady_stats["true_01pct_low_fps"],
         "stand_worst_ms": steady_stats["worst_ms"],
-        "stand_h50": steady_stats["hitches_50ms"],
+        "stand_h33": steady_stats["hitches_33ms"],
         "stand_h100": steady_stats["hitches_100ms"],
         "motion_avg_fps": pan_stats["avg_fps"],
         "motion_1pct_fps": pan_stats["true_1pct_low_fps"],
         "motion_01pct_fps": pan_stats["true_01pct_low_fps"],
         "motion_worst_ms": pan_stats["worst_ms"],
-        "motion_h50": pan_stats["hitches_50ms"],
+        "motion_h33": pan_stats["hitches_33ms"],
         "motion_h100": pan_stats["hitches_100ms"],
         "comb_avg_fps": overall_stats["avg_fps"],
         "comb_1pct_fps": overall_stats["true_1pct_low_fps"],
-        "comb_h50": overall_stats["hitches_50ms"],
+        "comb_h33": overall_stats["hitches_33ms"],
         "comb_h100": overall_stats["hitches_100ms"],
         "comb_h250": overall_stats["hitches_250ms"],
         "prep_ms": summary["cpu_prep_avg_ms"],
@@ -956,7 +964,7 @@ def main() -> int:
         "",
         "## Phase Summary (Exact Per-Frame Intervals)",
         "",
-        "| Phase | Frames | Avg FPS | Med FPS | Max(p99) FPS | True 1% Low | True 0.1% Low | Gap (Avg-1%) | p95 ms | p99 ms | Worst ms | >=50ms | >=100ms | >=250ms | Avg Draws |",
+        "| Phase | Frames | Avg FPS | Med FPS | Max(p99) FPS | True 1% Low | True 0.1% Low | Gap (Avg-1%) | p95 ms | p99 ms | Worst ms | >=33ms | >=100ms | >=250ms | Avg Draws |",
         "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
     for title, st in [
@@ -968,7 +976,7 @@ def main() -> int:
             f"| {title} | {st['frames']} | **{st['avg_fps']:.1f}** | {st['med_fps']:.1f} | {st['p99_fast_fps']:.1f} | "
             f"**{st['true_1pct_low_fps']:.1f}** | {st['true_01pct_low_fps']:.1f} | {st['avg_minus_1pct_fps']:.1f} | "
             f"{st['p95_ms']:.1f} | {st['p99_ms']:.1f} | {st['worst_ms']:.1f} | "
-            f"{st['hitches_50ms']} | {st['hitches_100ms']} | {st['hitches_250ms']} | {st['avg_draws']:.0f} |"
+            f"{st['hitches_33ms']} | {st['hitches_100ms']} | {st['hitches_250ms']} | {st['avg_draws']:.0f} |"
         )
 
     if baseline_summary:
@@ -979,12 +987,16 @@ def main() -> int:
             d_avg = cur["avg_fps"] - base.get("avg_fps", 0.0)
             d_1p = cur["true_1pct_low_fps"] - base.get("true_1pct_low_fps", 0.0)
             d_01 = cur["true_01pct_low_fps"] - base.get("true_01pct_low_fps", 0.0)
-            d_h50 = cur["hitches_50ms"] - base.get("hitches_50ms", 0)
+            d_h33_str = (
+                f"{cur['hitches_33ms'] - base['hitches_33ms']:+d}"
+                if "hitches_33ms" in base
+                else "n/a"
+            )
             d_h100 = cur["hitches_100ms"] - base.get("hitches_100ms", 0)
             d_w = cur["worst_ms"] - base.get("worst_ms", 0.0)
             lines.append(
                 f"- **{label}:** Avg `{d_avg:+.1f} FPS` | 1% Low `{d_1p:+.1f} FPS` | 0.1% Low `{d_01:+.1f} FPS` | "
-                f"Worst `{d_w:+.1f} ms` | >=50ms `{d_h50:+d}` | >=100ms `{d_h100:+d}`"
+                f"Worst `{d_w:+.1f} ms` | >=33ms `{d_h33_str}` | >=100ms `{d_h100:+d}`"
             )
 
     lines += ["", "## Hitch Attribution by Culprit (Standing + Motion)", ""]
@@ -1050,17 +1062,17 @@ def main() -> int:
         "stand_1pct_fps": stand_stats["true_1pct_low_fps"],
         "stand_01pct_fps": stand_stats["true_01pct_low_fps"],
         "stand_worst_ms": stand_stats["worst_ms"],
-        "stand_h50": stand_stats["hitches_50ms"],
+        "stand_h33": stand_stats["hitches_33ms"],
         "stand_h100": stand_stats["hitches_100ms"],
         "motion_avg_fps": motion_stats["avg_fps"],
         "motion_1pct_fps": motion_stats["true_1pct_low_fps"],
         "motion_01pct_fps": motion_stats["true_01pct_low_fps"],
         "motion_worst_ms": motion_stats["worst_ms"],
-        "motion_h50": motion_stats["hitches_50ms"],
+        "motion_h33": motion_stats["hitches_33ms"],
         "motion_h100": motion_stats["hitches_100ms"],
         "comb_avg_fps": combined_stats["avg_fps"],
         "comb_1pct_fps": combined_stats["true_1pct_low_fps"],
-        "comb_h50": combined_stats["hitches_50ms"],
+        "comb_h33": combined_stats["hitches_33ms"],
         "comb_h100": combined_stats["hitches_100ms"],
         "comb_h250": combined_stats["hitches_250ms"],
         "prep_ms": summary["cpu_prep_avg_ms"],
@@ -1079,12 +1091,12 @@ def main() -> int:
     print(
         f"  Standing : Avg {stand_stats['avg_fps']:.1f} FPS | 1% Low {stand_stats['true_1pct_low_fps']:.1f} FPS | "
         f"0.1% Low {stand_stats['true_01pct_low_fps']:.1f} FPS | Worst {stand_stats['worst_ms']:.1f} ms | "
-        f"Hitches >=50/100/250ms: {stand_stats['hitches_50ms']}/{stand_stats['hitches_100ms']}/{stand_stats['hitches_250ms']}"
+        f"Hitches >=33/100/250ms: {stand_stats['hitches_33ms']}/{stand_stats['hitches_100ms']}/{stand_stats['hitches_250ms']}"
     )
     print(
         f"  Boat 360 : Avg {motion_stats['avg_fps']:.1f} FPS | 1% Low {motion_stats['true_1pct_low_fps']:.1f} FPS | "
         f"0.1% Low {motion_stats['true_01pct_low_fps']:.1f} FPS | Worst {motion_stats['worst_ms']:.1f} ms | "
-        f"Hitches >=50/100/250ms: {motion_stats['hitches_50ms']}/{motion_stats['hitches_100ms']}/{motion_stats['hitches_250ms']}"
+        f"Hitches >=33/100/250ms: {motion_stats['hitches_33ms']}/{motion_stats['hitches_100ms']}/{motion_stats['hitches_250ms']}"
     )
     print(
         f"  Combined : Avg {combined_stats['avg_fps']:.1f} FPS | 1% Low {combined_stats['true_1pct_low_fps']:.1f} FPS | "
@@ -1106,15 +1118,17 @@ def main() -> int:
 def _write_cycle_ledgers(out_root: Path, ledger: list[dict], recent_limit: int = 20) -> None:
     """Write full Markdown ledger + compact recent-head cycle_ledger.md from cycle_ledger.json."""
     header = [
-        "| Cycle | Label | Commit | Preset | Stand Avg | Stand 1% | Stand Worst | Stand >=50/>=100 | Boat Avg | Boat 1% | Boat Worst | Boat >=50/>=100 | Comb Avg | Comb 1% | Comb >=250ms | Prep ms | Top Culprit |",
+        "| Cycle | Label | Commit | Preset | Stand Avg | Stand 1% | Stand Worst | Stand >=33/>=100 | Boat Avg | Boat 1% | Boat Worst | Boat >=33/>=100 | Comb Avg | Comb 1% | Comb >=250ms | Prep ms | Top Culprit |",
         "| ---: | --- | --- | --- | ---: | ---: | ---: | --- | ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: | --- |",
     ]
 
     def _fmt_row(e: dict) -> str:
+        s_h = f"{e['stand_h33']}" if "stand_h33" in e else f"{e['stand_h50']}(50+)"
+        m_h = f"{e['motion_h33']}" if "motion_h33" in e else f"{e['motion_h50']}(50+)"
         return (
             f"| {e['cycle']} | `{e['label']}` | `{e['git_head']}` | `{e['preset']}` | "
-            f"{e['stand_avg_fps']:.1f} | **{e['stand_1pct_fps']:.1f}** | {e['stand_worst_ms']:.0f}ms | {e['stand_h50']}/{e['stand_h100']} | "
-            f"{e['motion_avg_fps']:.1f} | **{e['motion_1pct_fps']:.1f}** | {e['motion_worst_ms']:.0f}ms | {e['motion_h50']}/{e['motion_h100']} | "
+            f"{e['stand_avg_fps']:.1f} | **{e['stand_1pct_fps']:.1f}** | {e['stand_worst_ms']:.0f}ms | {s_h}/{e['stand_h100']} | "
+            f"{e['motion_avg_fps']:.1f} | **{e['motion_1pct_fps']:.1f}** | {e['motion_worst_ms']:.0f}ms | {m_h}/{e['motion_h100']} | "
             f"{e['comb_avg_fps']:.1f} | **{e['comb_1pct_fps']:.1f}** | {e['comb_h250']} | {e['prep_ms']:.1f} | `{e['top_culprit']}` |"
         )
 
