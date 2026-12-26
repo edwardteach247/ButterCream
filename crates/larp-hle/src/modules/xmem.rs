@@ -326,6 +326,8 @@ pub(crate) fn small_tex_refused_count() -> u64 {
 
 /// Refuses a standalone 2 MiB page commit for textures smaller than 64 KiB
 /// (`flags == 0x283, protect == 0x2004`; `07-oceandrive b2366c6`, GPL-3.0-or-later).
+/// Guards retail `1.0.2.1` call sites registered in `larp_titledb` as
+/// `SymbolId::XmemSmallTex` and `SymbolId::XmemSmallTexHelper`.
 /// Returning null makes the title allocate from its GPU heap and record
 /// ownership so release frees it instead of leaking 2 MiB of VA per texture.
 #[inline]
@@ -1359,9 +1361,18 @@ fn virtual_alloc_aligned(
     if base.is_null() && small_texture_commit(size, kind, flags, protect) {
         let n = SMALL_TEX_REFUSED.fetch_add(1, Ordering::Relaxed) + 1;
         if n <= 8 || n.is_power_of_two() {
+            let db = larp_loader::larp_titledb::TitleDb::retail_1_0_2_1();
+            let site_rva = db
+                .get(larp_loader::larp_titledb::SymbolId::XmemSmallTex)
+                .map_or(0, |e| e.rva);
+            let helper_rva = db
+                .get(larp_loader::larp_titledb::SymbolId::XmemSmallTexHelper)
+                .map_or(0, |e| e.rva);
             tracing::info!(
                 small_tex_refused = n,
                 size,
+                site_rva = format_args!("{site_rva:#x}"),
+                helper_rva = format_args!("{helper_rva:#x}"),
                 "xmem: refused standalone 2 MiB commit for small texture; title falls back to GPU heap"
             );
         }
@@ -5225,6 +5236,37 @@ pub mod low_room {
         }
     }
 
+    /// Summarizes and formats `< 4 GiB` virtual address space regions for
+    /// diagnostic logging when low-window reservation fails.
+    pub(super) fn format_low_va_layout(
+        regions: &[LowVaRegion],
+        limit: usize,
+    ) -> (LowVaSummary, String, String) {
+        let s = summarize_low_va_regions(regions, limit);
+        let fmt_free = if s.top_free.is_empty() {
+            "none".to_string()
+        } else {
+            s.top_free
+                .iter()
+                .map(|(b, sz)| format!("{b:#x}:{}MiB", sz / MIB))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let fmt_used = if s.top_used.is_empty() {
+            "none".to_string()
+        } else {
+            s.top_used
+                .iter()
+                .map(|(b, sz, st)| {
+                    let kind = if *st == MEM_COMMIT { "commit" } else { "reserve" };
+                    format!("{b:#x}:{}MiB({kind})", sz / MIB)
+                })
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        (s, fmt_free, fmt_used)
+    }
+
     /// Dumps `< 4 GiB` virtual address space layout via `VirtualQuery` to aid
     /// diagnosis when reserving the 32-bit placeholder window fails.
     pub(crate) fn log_va_layout(caller: &str, error: u32) {
@@ -5237,7 +5279,7 @@ pub mod low_room {
             if n == 0 || info.RegionSize == 0 {
                 break;
             }
-            let size = info.RegionSize.min(LOW_END + 1 - at);
+            let size = info.RegionSize.min(LOW_END.saturating_sub(at).saturating_add(1));
             regions.push(LowVaRegion {
                 base: at,
                 size,
@@ -5245,22 +5287,7 @@ pub mod low_room {
             });
             at = at.saturating_add(info.RegionSize);
         }
-        let s = summarize_low_va_regions(&regions, 5);
-        let fmt_free = s
-            .top_free
-            .iter()
-            .map(|(b, sz)| format!("{b:#x}:{}MiB", sz / MIB))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let fmt_used = s
-            .top_used
-            .iter()
-            .map(|(b, sz, st)| {
-                let kind = if *st == MEM_COMMIT { "commit" } else { "reserve" };
-                format!("{b:#x}:{}MiB({kind})", sz / MIB)
-            })
-            .collect::<Vec<_>>()
-            .join(", ");
+        let (s, fmt_free, fmt_used) = format_low_va_layout(&regions, 5);
         tracing::warn!(
             caller,
             error,
@@ -5342,6 +5369,7 @@ pub mod low_room {
             mb = size / MIB,
             "memory: room under 4 GiB not held"
         );
+        log_va_layout("low_room", error);
     }
 
     /// Releases the held reservation for a 32-bit allocation retry.
@@ -5418,6 +5446,7 @@ mod working_set_tests {
 
     #[test]
     fn sweep_valloc_regions_releases_lock_during_query_and_checks_generation() {
+        let _guard = XMEM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // Real committed pages keep concurrent tests' `VirtualQueryEx` sweeps from dropping them.
         // SAFETY: private committed test pages released at the end of the test.
         let p_reused = unsafe { VirtualAlloc(std::ptr::null(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) };
@@ -6212,6 +6241,7 @@ mod working_set_tests {
 
     #[test]
     fn only_small_texture_own_2m_commit_is_refused() {
+        let _guard = XMEM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let commit = MEM_RESERVE | MEM_COMMIT;
         for (size, kind, flags, protect, refused) in [
             (4096, PAGES_2M | commit, 0x283, 0x2004, true),
@@ -6242,7 +6272,109 @@ mod working_set_tests {
         );
         assert!(!at.is_null());
         // SAFETY: freeing the allocation created directly above.
-        assert_ne!(unsafe { VirtualFree(at, 0, MEM_RELEASE) }, 0);
+        assert!(release_valloc_commit(at as usize, || unsafe {
+            VirtualFree(at, 0, MEM_RELEASE) != 0
+        }));
+    }
+
+    #[test]
+    fn small_texture_2m_refusal_stress_zero_va_leaks() {
+        let _guard = XMEM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let db = larp_loader::larp_titledb::TitleDb::retail_1_0_2_1();
+        for id in [
+            larp_loader::larp_titledb::SymbolId::XmemSmallTex,
+            larp_loader::larp_titledb::SymbolId::XmemSmallTexHelper,
+        ] {
+            let entry = db.get(id).expect("small-tex symbol registered in TitleDb");
+            assert_ne!(entry.rva, 0);
+            assert_eq!(entry.subsystem, larp_loader::larp_titledb::Subsystem::Memory);
+        }
+
+        let commit = MEM_RESERVE | MEM_COMMIT;
+        let pre_pool_committed = VALLOC_COMMITTED.load(Ordering::Relaxed);
+        let pre_pool_gpu_opt = VALLOC_GPU_OPT.load(Ordering::Relaxed);
+        let pre_pool_regions = VALLOC_REGIONS.lock().unwrap_or_else(|e| e.into_inner()).len();
+
+        // Simulate a backing internal GPU heap pool (non-PAGES_2M) where RAGE suballocates
+        // `< 64 KiB` textures once standalone 2 MiB commits are refused.
+        let pool = XMemVirtualAlloc(std::ptr::null_mut(), 2 * MIB, commit, 0x283, 0x2004);
+        assert!(!pool.is_null());
+
+        let refused_before = small_tex_refused_count();
+        let committed_before = VALLOC_COMMITTED.load(Ordering::Relaxed);
+        let gpu_opt_before = VALLOC_GPU_OPT.load(Ordering::Relaxed);
+        let regions_before = VALLOC_REGIONS.lock().unwrap_or_else(|e| e.into_inner()).len();
+        assert_eq!(committed_before, pre_pool_committed + 2 * MIB);
+        assert_eq!(gpu_opt_before, pre_pool_gpu_opt + 2 * MIB);
+        assert_eq!(regions_before, pre_pool_regions + 1);
+
+        let sizes = [256usize, 1024, 4096, 8192, 16384, 32768, 49152, (64 << 10) - 1];
+        const EXPORT_CALLS: usize = 256;
+        const GUARD_CALLS: usize = 64;
+        for i in 0..EXPORT_CALLS {
+            let sz = sizes[i % sizes.len()];
+            let at = XMemVirtualAlloc(std::ptr::null_mut(), sz, PAGES_2M | commit, 0x283, 0x2004);
+            assert!(at.is_null(), "expected refusal for {sz}B standalone 2 MiB commit");
+        }
+        // Under simulated pool pressure, verify zero OS commit attempts reach `commit_span`.
+        for i in 0..GUARD_CALLS {
+            let sz = sizes[i % sizes.len()];
+            let at = virtual_alloc_with(
+                std::ptr::null_mut(),
+                sz,
+                PAGES_2M | commit,
+                0x283,
+                0x2004,
+                |_, _, _| panic!("refused small texture must never attempt commit_span"),
+            );
+            assert!(at.is_null(), "expected refusal for {sz}B under pool pressure");
+        }
+
+        let refused_after = small_tex_refused_count();
+        assert!(
+            refused_after >= refused_before + (EXPORT_CALLS + GUARD_CALLS) as u64,
+            "expected >= {} refusals, got {}",
+            EXPORT_CALLS + GUARD_CALLS,
+            refused_after.saturating_sub(refused_before)
+        );
+        assert_eq!(VALLOC_COMMITTED.load(Ordering::Relaxed), committed_before);
+        assert_eq!(VALLOC_GPU_OPT.load(Ordering::Relaxed), gpu_opt_before);
+        assert_eq!(
+            VALLOC_REGIONS.lock().unwrap_or_else(|e| e.into_inner()).len(),
+            regions_before
+        );
+
+        // Verify a 64 KiB heap-sized commit still succeeds and is tracked (proving leak checks are live).
+        let chunk = XMemVirtualAlloc(
+            std::ptr::null_mut(),
+            64 << 10,
+            PAGES_2M | commit,
+            0x283,
+            0x2004,
+        );
+        assert!(!chunk.is_null());
+        assert_eq!(
+            VALLOC_COMMITTED.load(Ordering::Relaxed),
+            committed_before + (64 << 10)
+        );
+        assert_eq!(
+            VALLOC_GPU_OPT.load(Ordering::Relaxed),
+            gpu_opt_before + (64 << 10)
+        );
+
+        // SAFETY: freeing allocations created directly above.
+        assert!(release_valloc_commit(chunk as usize, || unsafe {
+            VirtualFree(chunk, 0, MEM_RELEASE) != 0
+        }));
+        assert!(release_valloc_commit(pool as usize, || unsafe {
+            VirtualFree(pool, 0, MEM_RELEASE) != 0
+        }));
+        assert_eq!(VALLOC_COMMITTED.load(Ordering::Relaxed), pre_pool_committed);
+        assert_eq!(VALLOC_GPU_OPT.load(Ordering::Relaxed), pre_pool_gpu_opt);
+        assert_eq!(
+            VALLOC_REGIONS.lock().unwrap_or_else(|e| e.into_inner()).len(),
+            pre_pool_regions
+        );
     }
 
     #[test]
@@ -6264,5 +6396,38 @@ mod working_set_tests {
             s.top_used,
             vec![(0x1110_0000, 128 * MIB, MEM_RESERVE), (0x0410_0000, 16 * MIB, MEM_COMMIT)]
         );
+    }
+
+    #[test]
+    fn low_va_layout_formatter_renders_synthetic_regions_and_empty_sets() {
+        use windows_sys::Win32::System::Memory::MEM_FREE;
+        let regions = [
+            low_room::LowVaRegion { base: 0x0010_0000, size: 64 * MIB, state: MEM_FREE },
+            low_room::LowVaRegion { base: 0x0410_0000, size: 16 * MIB, state: MEM_COMMIT },
+            low_room::LowVaRegion { base: 0x0510_0000, size: 192 * MIB, state: MEM_FREE },
+            low_room::LowVaRegion { base: 0x1110_0000, size: 128 * MIB, state: MEM_RESERVE },
+            low_room::LowVaRegion { base: 0x1910_0000, size: 192 * MIB, state: MEM_FREE },
+        ];
+        let (s, fmt_free, fmt_used) = low_room::format_low_va_layout(&regions, 2);
+        assert_eq!(s.free_bytes, (64 + 192 + 192) * MIB);
+        assert_eq!(s.reserved_bytes, 128 * MIB);
+        assert_eq!(s.committed_bytes, 16 * MIB);
+        // Tie on 192 MiB breaks deterministically by ascending base address.
+        assert_eq!(fmt_free, "0x5100000:192MiB, 0x19100000:192MiB");
+        assert_eq!(fmt_used, "0x11100000:128MiB(reserve), 0x4100000:16MiB(commit)");
+
+        let (empty_s, empty_free, empty_used) = low_room::format_low_va_layout(&[], 5);
+        assert_eq!(empty_s.free_bytes, 0);
+        assert_eq!(empty_s.reserved_bytes, 0);
+        assert_eq!(empty_s.committed_bytes, 0);
+        assert_eq!(empty_free, "none");
+        assert_eq!(empty_used, "none");
+
+        let used_only = [
+            low_room::LowVaRegion { base: 0x0020_0000, size: 48 * MIB, state: MEM_COMMIT },
+        ];
+        let (_, free_str, used_str) = low_room::format_low_va_layout(&used_only, 5);
+        assert_eq!(free_str, "none");
+        assert_eq!(used_str, "0x200000:48MiB(commit)");
     }
 }

@@ -147,6 +147,9 @@ pub enum SymbolId {
     JobPoolAsks,
     JobPoolSleeps,
     JobPoolWakes,
+    // NS3-1.1 / NS3-1.3: small-texture 2 MiB commit helper and !rt Low-GI probe preset table.
+    XmemSmallTexHelper,
+    LowProbes,
 }
 
 /// Declarative symbol descriptor stored in a [`TitleDb`].
@@ -179,7 +182,7 @@ pub fn mask_byte_len(mask: &[PrologueByte]) -> usize {
     mask.iter().map(|b| b.byte_len()).sum()
 }
 
-/// Verified core retail `1.0.2.1` symbol registry (49/49 non-empty masks).
+/// Verified core retail `1.0.2.1` symbol registry (51/51 non-empty masks).
 ///
 /// Executable entries carry verified retail `1.0.2.1` instruction prologues;
 /// `.data` BSS globals (currently [`SymbolId::LetterboxBlend`]) use a typed
@@ -574,6 +577,28 @@ pub const RETAIL_1_0_2_1_SYMBOLS: &[SymbolEntry] = &[
         rva: 0x04DA_42B1,
         prologue_mask: exact_bytes![0xE8, 0x7A, 0x16, 0x26, 0xFB],
         subsystem: Subsystem::Scheduler,
+    },
+    // NS3-1.1: retail 1.0.2.1 .text small-texture 2 MiB commit helper
+    // (`push rsi; sub rsp, 0x40; test byte ptr [rcx+0x44], 0x40; mov rsi, rcx`).
+    SymbolEntry {
+        id: SymbolId::XmemSmallTexHelper,
+        name: "xmem_small_tex_helper",
+        rva: 0x04FB_0460,
+        prologue_mask: exact_bytes![
+            0x56, 0x48, 0x83, 0xEC, 0x40, 0xF6, 0x41, 0x44, 0x40, 0x48, 0x89, 0xCE
+        ],
+        subsystem: Subsystem::Memory,
+    },
+    // NS3-1.3: retail 1.0.2.1 .data LOW_PROBES preset table (`+4` is `[0]: 2 -> 4`, `+16` is `[12]: 0 -> 1`).
+    SymbolEntry {
+        id: SymbolId::LowProbes,
+        name: "low_probes",
+        rva: 0x06B4_D760,
+        prologue_mask: exact_bytes![
+            0x20, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0x3F, 0x00, 0x00,
+            0x00, 0x40
+        ],
+        subsystem: Subsystem::RayTracing,
     },
 ];
 
@@ -1437,11 +1462,70 @@ mod tests {
     }
 
     #[test]
+    fn ns3_1_1_xmem_helper_and_low_probes_symbols_verified() {
+        let db = TitleDb::retail_1_0_2_1();
+
+        let helper = db
+            .get(SymbolId::XmemSmallTexHelper)
+            .expect("XmemSmallTexHelper registered");
+        assert_eq!(helper.rva, 0x04FB_0460);
+        assert_eq!(helper.subsystem, Subsystem::Memory);
+        assert_eq!(
+            db.find_by_rva(0x04FB_0460).unwrap().id,
+            SymbolId::XmemSmallTexHelper
+        );
+        let helper_bytes = [
+            0x56, 0x48, 0x83, 0xEC, 0x40, 0xF6, 0x41, 0x44, 0x40, 0x48, 0x89, 0xCE,
+        ];
+        assert_eq!(
+            db.verify_prologue_slice(&helper_bytes, helper, None)
+                .unwrap()
+                .bytes_checked,
+            12
+        );
+        let mut helper_bad = helper_bytes;
+        helper_bad[5] = 0x90;
+        assert!(matches!(
+            db.verify_prologue_slice(&helper_bad, helper, None),
+            Err(TitleDbError::PrologueMismatch {
+                name: "xmem_small_tex_helper",
+                offset: 5,
+                ..
+            })
+        ));
+
+        let low_probes = db.get(SymbolId::LowProbes).expect("LowProbes registered");
+        assert_eq!(low_probes.rva, 0x06B4_D760);
+        assert_eq!(low_probes.subsystem, Subsystem::RayTracing);
+        assert_eq!(db.find_by_rva(0x06B4_D760).unwrap().id, SymbolId::LowProbes);
+        let low_probes_bytes = [
+            0x20, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0x3F, 0x00, 0x00,
+            0x00, 0x40,
+        ];
+        assert_eq!(
+            db.verify_prologue_slice(&low_probes_bytes, low_probes, None)
+                .unwrap()
+                .bytes_checked,
+            16
+        );
+        let mut low_probes_bad = low_probes_bytes;
+        low_probes_bad[4] = 0x04;
+        assert!(matches!(
+            db.verify_prologue_slice(&low_probes_bad, low_probes, None),
+            Err(TitleDbError::PrologueMismatch {
+                name: "low_probes",
+                offset: 4,
+                ..
+            })
+        ));
+    }
+
+    #[test]
     fn all_retail_1_0_2_1_symbols_have_non_empty_prologues() {
-        assert_eq!(RETAIL_1_0_2_1_SYMBOLS.len(), 49);
+        assert_eq!(RETAIL_1_0_2_1_SYMBOLS.len(), 51);
         assert!(
             RETAIL_1_0_2_1_SYMBOLS.iter().all(|s| !s.prologue_mask.is_empty()),
-            "all 49 retail 1.0.2.1 TitleDB entries must carry a non-empty prologue_mask"
+            "all 51 retail 1.0.2.1 TitleDB entries must carry a non-empty prologue_mask"
         );
 
         let db = TitleDb::retail_1_0_2_1();
