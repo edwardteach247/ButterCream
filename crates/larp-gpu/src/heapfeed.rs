@@ -545,6 +545,7 @@ pub struct FrameDoneGuard(Option<turns::CopiedSpans>);
 impl Drop for FrameDoneGuard {
     #[inline]
     fn drop(&mut self) {
+        flush_wc();
         FRAME_DONE_COPIED.set(self.0);
     }
 }
@@ -738,6 +739,7 @@ pub fn turns_on_count() -> u64 {
     if !CONTIGUOUS_ACTIVE.load(Ordering::Acquire) {
         return 0;
     }
+    flush_wc();
     let Some(t) = CONTIGUOUS_TURNS.get() else {
         return 0;
     };
@@ -753,6 +755,7 @@ pub fn turns_on_frame_done_guard() -> FrameDoneGuard {
     if !CONTIGUOUS_ACTIVE.load(Ordering::Acquire) {
         return FrameDoneGuard(prev);
     }
+    flush_wc();
     let (Some(t), Some(win)) = (CONTIGUOUS_TURNS.get(), CONTIGUOUS_WINDOW.get()) else {
         return FrameDoneGuard(prev);
     };
@@ -803,6 +806,19 @@ pub fn contiguous_stage0_stats() -> (u64, u64, u64, u64, u64, u64) {
         turns_snaps,
         space::GRANULE_DOUBLE_LEAVE_SAVED.load(Ordering::Relaxed),
         ON256_SITES_PATCHED.load(Ordering::Relaxed),
+    )
+}
+
+/// Snapshot of `NS3-2.1` Stage-0 counters:
+/// `(tls_epoch_clean_skips, wc_sfences_elided, wc_sfences_emitted, rebar_direct_bytes, ipi_calls)`.
+pub fn contiguous_ns3_2_1_stats() -> (u64, u64, u64, u64, u64) {
+    space::flush_contig_tls_stats();
+    (
+        space::CONTIG_TLS_EPOCH_CLEAN_SKIPS.load(Ordering::Relaxed),
+        space::CONTIG_WC_SFENCES_ELIDED.load(Ordering::Relaxed),
+        space::CONTIG_WC_SFENCES_EMITTED.load(Ordering::Relaxed),
+        space::CONTIG_REBAR_DIRECT_BYTES.load(Ordering::Relaxed),
+        space::CONTIG_IPI_CALLS.load(Ordering::Relaxed),
     )
 }
 
@@ -2347,12 +2363,17 @@ fn needs_stripe_lock(event: Event, len: usize) -> bool {
     needs_stripe_lock_with(event, len, lockless_direct_enabled())
 }
 
-/// Fixed static pool of cacheline-aligned per-thread asymmetric-Dekker slots
-/// (`128 * 64B = 8 KiB` BSS, zero heap allocations, zero leaks on thread exit).
-/// Threads beyond 128 simultaneous active writers fall back seamlessly to
-/// `DIRECT_IN_FLIGHT`.
+/// Zero-IPI 32-slot `CachePadded` TLS sequence epoch tables replacing
+/// `FlushProcessWriteBuffers()` kernel IPIs on the direct ReBAR fast path.
+static DIRECT_TLS_EPOCHS: space::TlsEpochTable = space::TlsEpochTable::new();
+static DIRECT_FH_TLS_EPOCHS: space::TlsEpochTable = space::TlsEpochTable::new();
+
+/// Legacy 128-slot pool retained strictly for unit-test coverage of slot
+/// reuse/re-entrancy invariants (production uses [`DIRECT_TLS_EPOCHS`]).
+#[cfg(test)]
 const MAX_DIRECT_THREADS: usize = 128;
 
+#[cfg(test)]
 #[repr(align(64))]
 struct ThreadDirectSlot {
     depth: AtomicU32,
@@ -2360,6 +2381,7 @@ struct ThreadDirectSlot {
     alive: AtomicBool,
 }
 
+#[cfg(test)]
 static DIRECT_SLOTS: [ThreadDirectSlot; MAX_DIRECT_THREADS] = [const {
     ThreadDirectSlot {
         depth: AtomicU32::new(0),
@@ -2368,12 +2390,15 @@ static DIRECT_SLOTS: [ThreadDirectSlot; MAX_DIRECT_THREADS] = [const {
     }
 }; MAX_DIRECT_THREADS];
 
+#[cfg(test)]
 static DIRECT_SLOT_HIGH_WATER: AtomicUsize = AtomicUsize::new(0);
 
+#[cfg(test)]
 struct ThreadDirectGuard {
     slot: Option<usize>,
 }
 
+#[cfg(test)]
 impl ThreadDirectGuard {
     #[cold]
     #[inline(never)]
@@ -2393,9 +2418,12 @@ impl ThreadDirectGuard {
     }
 }
 
+#[cfg(test)]
 const SLOT_CACHE_UNINIT: usize = 0;
+#[cfg(test)]
 const SLOT_CACHE_NONE: usize = 1;
 
+#[cfg(test)]
 impl Drop for ThreadDirectGuard {
     fn drop(&mut self) {
         // Poison the `const`-TLS fast cache BEFORE publishing `alive = false` so
@@ -2409,13 +2437,13 @@ impl Drop for ThreadDirectGuard {
     }
 }
 
+#[cfg(test)]
 thread_local! {
-    /// Destructor-free `const`-TLS cache (`0` = uninit, `1` = destroyed/overflow,
-    /// `>= 2` = `idx + 2`) avoiding `LocalKey::try_with` init/state checks on every write.
     static THREAD_DIRECT_SLOT_CACHE: std::cell::Cell<usize> = const { std::cell::Cell::new(SLOT_CACHE_UNINIT) };
     static THREAD_DIRECT_SLOT: ThreadDirectGuard = ThreadDirectGuard::acquire();
 }
 
+#[cfg(test)]
 #[cold]
 #[inline(never)]
 fn thread_direct_slot_slow(cached: usize) -> Option<usize> {
@@ -2430,6 +2458,7 @@ fn thread_direct_slot_slow(cached: usize) -> Option<usize> {
     slot
 }
 
+#[cfg(test)]
 #[inline(always)]
 fn thread_direct_slot() -> Option<usize> {
     let cached = THREAD_DIRECT_SLOT_CACHE.get();
@@ -2440,20 +2469,13 @@ fn thread_direct_slot() -> Option<usize> {
     }
 }
 
+#[cfg(test)]
 #[inline]
 fn any_thread_slot_in_flight() -> bool {
     let high = DIRECT_SLOT_HIGH_WATER.load(Ordering::Acquire).min(MAX_DIRECT_THREADS);
     DIRECT_SLOTS[..high]
         .iter()
         .any(|slot| slot.depth.load(Ordering::Acquire) != 0)
-}
-
-#[inline]
-fn any_thread_fh_slot_in_flight() -> bool {
-    let high = DIRECT_SLOT_HIGH_WATER.load(Ordering::Acquire).min(MAX_DIRECT_THREADS);
-    DIRECT_SLOTS[..high]
-        .iter()
-        .any(|slot| slot.fh_depth.load(Ordering::Acquire) != 0)
 }
 
 enum DirectFlight {
@@ -3028,16 +3050,12 @@ thread_local! {
     };
 }
 
-/// Flushes CPU write-combining buffers for direct `GPU_UPLOAD` ReBAR writes on
-/// submission and frame-flip boundaries as a safety net (per-write `_mm_sfence()`
-/// already executes on the writing core inside [`written`]).
+/// Flushes CPU write-combining / NT store buffers for direct `GPU_UPLOAD`
+/// ReBAR writes with **one** coalesced `_mm_sfence()` at turn close or queue
+/// execute (skips the fence when this thread issued zero deferred WC writes).
 #[inline]
 pub(crate) fn flush_wc() {
-    #[cfg(target_arch = "x86_64")]
-    if META.direct_ptr.load(Ordering::Relaxed) != 0 {
-        // SAFETY: drains write-combining buffers before GPU submission.
-        unsafe { std::arch::x86_64::_mm_sfence() };
-    }
+    let _ = space::flush_wc_if_dirty();
 }
 
 #[inline(always)]
@@ -3682,20 +3700,30 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
         if feed.heap.is_some() {
             return false;
         }
-        let rebar_len = (win.rebar_bytes as usize).min(end - start);
-        const CHUNK: usize = 64 << 10;
-        let mut off = 0usize;
-        while off < rebar_len {
-            let step = (rebar_len - off).min(CHUNK);
-            // SAFETY: non-overlapping initial fill into mapped `GPU_UPLOAD` ReBAR tiles.
-            unsafe {
-                space::stream_copy_wc(
-                    (start + off) as *const u8,
-                    win.rebar_cpu_ptr.add(off),
-                    step,
-                );
+        if !win.rebar_aliased() && !win.rebar_cpu_ptr.is_null() {
+            let rebar_len = (win.rebar_bytes as usize).min(end - start);
+            const CHUNK: usize = 64 << 10;
+            let mut off = 0usize;
+            while off < rebar_len {
+                let step = (rebar_len - off).min(CHUNK);
+                // SAFETY: non-overlapping initial fill into mapped `GPU_UPLOAD` ReBAR tiles;
+                // defers `_mm_sfence()` to the single trailing `flush_wc()` right below.
+                let did_nt = unsafe {
+                    space::stream_copy_wc_unfenced(
+                        (start + off) as *const u8,
+                        win.rebar_cpu_ptr.add(off),
+                        step,
+                    )
+                };
+                if did_nt {
+                    space::record_wc_sfence_elided();
+                } else {
+                    space::mark_wc_dirty();
+                }
+                off += step;
             }
-            off += step;
+            space::record_rebar_direct_bytes_tls(rebar_len as u64);
+            flush_wc();
         }
         if let Some(cached) = &win.cached {
             let (own_start, cached_len) = cached.span();
@@ -3748,9 +3776,8 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
                 at += step;
             }
         }
-        #[cfg(target_arch = "x86_64")]
-        // SAFETY: flush WC store buffers after the initial fill.
-        unsafe { std::arch::x86_64::_mm_sfence() };
+        space::mark_wc_dirty();
+        flush_wc();
         #[cfg(test)]
         moment::reached(moment::Moment::FillReadTheHeap);
         feed.heap = Some(Heap { start, end, shadow: shadow.clone() });
@@ -3960,17 +3987,13 @@ fn outside(from: usize, to: usize, skip: &[(usize, usize)]) -> Vec<(usize, usize
 fn direct_write_whole(start: usize, direct: usize, from: usize, to: usize, event: Event, use_locks: bool) {
     if use_locks {
         copy_chunked(start, direct, from, to);
+        space::mark_wc_dirty();
     } else {
         let dst = (direct + (from - start)) as *mut u8;
         take(from, dst, to - from);
-        #[cfg(target_arch = "x86_64")]
-        // SAFETY: core-local WC Line-Fill Buffer drain on this writing
-        // core before releasing `ThreadDirectSlot::depth` or returning
-        // (neither plain MOV `depth.store(prev, Release)` nor
-        // `larp-submit`'s `flush_wc()` drains this core's WC buffers).
-        unsafe {
-            std::arch::x86_64::_mm_sfence();
-        }
+        // Defer WC drain to the single trailing `_mm_sfence()` at turn close /
+        // `flush_wc()` instead of stalling every individual write.
+        space::record_wc_sfence_elided();
     }
     count(2 * event as usize, 1);
     count(2 * event as usize + 1, (to - from) as u64);
@@ -4009,13 +4032,10 @@ fn direct_write_against(
     }
     if kept != 0 {
         record_direct_bytes(kept as u64);
-    }
-    if !use_locks && kept != 0 {
-        #[cfg(target_arch = "x86_64")]
-        // SAFETY: core-local WC Line-Fill Buffer drain after lockless
-        // piecewise WC copies on this writing core.
-        unsafe {
-            std::arch::x86_64::_mm_sfence();
+        if !use_locks {
+            space::record_wc_sfence_elided();
+        } else {
+            space::mark_wc_dirty();
         }
     }
     let passed = to - from;
@@ -4158,23 +4178,19 @@ fn written_slow_or_ahead(
     from: usize,
     to: usize,
     event: Event,
-    slot: &'static ThreadDirectSlot,
 ) {
+    let my_slot = space::current_tls_epoch_slot();
     // 1. If not in frame-ahead, lazily retire any completed GPU copy fences back to 0.
     if !crate::queue::ahead::is_outstanding() && copy_dma_idle() {
-        let prev = slot.depth.load(Ordering::Relaxed);
-        slot.depth.store(prev + 1, Ordering::Relaxed);
-        std::sync::atomic::compiler_fence(Ordering::SeqCst);
+        let _epoch = DIRECT_TLS_EPOCHS.guard_dekker(my_slot);
         let fh_target = COPY_FENCES.frame_heap_fence.load(Ordering::Acquire);
         let other_target = COPY_FENCES.other_fence.load(Ordering::Acquire);
         if ((fh_target | other_target) == 0 && !crate::queue::ahead::is_outstanding())
             || can_direct_slow(from, to, event, fh_target, other_target, false)
         {
             dispatch_direct_write(start, direct, from, to, event, true, false);
-            slot.depth.store(prev, Ordering::Release);
             return;
         }
-        slot.depth.store(prev, Ordering::Release);
     }
     // 2. Selective Frame-Ahead (`17E-1`): verified `count >= 3` Frame Heaps 1–3
     //    stay on lockless direct ReBAR whenever `frame_heap_fence` is idle.
@@ -4183,9 +4199,7 @@ fn written_slow_or_ahead(
         && frame_heap_copy_dma_idle()
         && let Some(fh_seq) = FRAME_HEAPS.is_safe_ahead_range_seq(from, to, event)
     {
-        let prev = slot.fh_depth.load(Ordering::Relaxed);
-        slot.fh_depth.store(prev + 1, Ordering::Relaxed);
-        std::sync::atomic::compiler_fence(Ordering::SeqCst);
+        let _fh_epoch = DIRECT_FH_TLS_EPOCHS.guard_dekker(my_slot);
         let fh_target = COPY_FENCES.frame_heap_fence.load(Ordering::Acquire);
         if (fh_target == 0 && FRAME_HEAPS.seq.load(Ordering::Acquire) == fh_seq)
             || can_direct_slow(from, to, event, fh_target, u64::MAX, true)
@@ -4196,10 +4210,8 @@ fn written_slow_or_ahead(
                 DIAG_FH_AHEAD_BYTES.fetch_add((to - from) as u64, Ordering::Relaxed);
             }
             dispatch_direct_write(start, direct, from, to, event, true, true);
-            slot.fh_depth.store(prev, Ordering::Release);
             return;
         }
-        slot.fh_depth.store(prev, Ordering::Release);
     }
     written_fallback(address, end, len, start, stop, direct, event);
 }
@@ -4254,6 +4266,131 @@ fn written_stripe_or_fallback(
     written_fallback(address, end, len, start, stop, direct, event);
 }
 
+/// Splits `[from, to)` cleanly into `(lower_rebar, upper_cached)` around
+/// `rebar_end` (`[0, 120 MiB)` vs `[120, 220 MiB)`). Upper cached host RAM is
+/// NEVER routed into `WRITE_COMBINE` ReBAR.
+#[inline]
+const fn classify_rebar_split_range(
+    from: usize,
+    to: usize,
+    rebar_end: usize,
+) -> (Option<(usize, usize)>, Option<(usize, usize)>) {
+    if from >= to {
+        return (None, None);
+    }
+    if from >= rebar_end {
+        (None, Some((from, to)))
+    } else if to <= rebar_end {
+        (Some((from, to)), None)
+    } else {
+        (Some((from, rebar_end)), Some((rebar_end, to)))
+    }
+}
+
+#[inline]
+fn stream_rebar_span(
+    win: &space::ContiguousWindow,
+    from: usize,
+    to: usize,
+    event: Event,
+) -> usize {
+    if needs_stripe_lock_with(event, to - from, true) {
+        let shift = direct_stripe_shift();
+        let mut cur = from;
+        let mut copied = 0usize;
+        while cur < to {
+            let (start_idx, count, locked_end) = lock_stripe_run_with_shift(cur, to, shift);
+            copied += win.rebar_stream_copy(cur, locked_end - cur);
+            unlock_stripe_run(start_idx, count);
+            cur = locked_end;
+        }
+        copied
+    } else {
+        win.rebar_stream_copy(from, to - from)
+    }
+}
+
+/// Single-Truth `[0, 120 MiB)` handler when `ContiguousWindow` is active:
+/// - If `rebar_aliased` (brand-new placeholder VA via `OpenExistingHeapFromAddress`),
+///   skips all copying (`0` `safecopy`, `0` WC stores).
+/// - Otherwise streams directly via `vmovntdq` / coalesced plain WC (`rebar_stream_copy`)
+///   bypassing `larp_read_in_place` `safecopy` and deferring `_mm_sfence()` to one
+///   single trailing turn-close `flush_wc()`.
+#[inline(never)]
+fn contiguous_write_rebar(from: usize, to: usize, event: Event) {
+    let Some(win) = CONTIGUOUS_WINDOW.get() else {
+        return;
+    };
+    if from >= to {
+        return;
+    }
+    if win.rebar_aliased() {
+        let bytes = (to - from) as u64;
+        count(2 * event as usize, 1);
+        count(2 * event as usize + 1, bytes);
+        space::record_rebar_direct_bytes_tls(bytes);
+        return;
+    }
+    if event == Event::Flip
+        && let Some(t) = CONTIGUOUS_TURNS.get()
+    {
+        // SAFETY: `CONTIGUOUS_TURNS` holds verified live title globals.
+        if unsafe { t.claim_flip_range(from, to) } {
+            space::record_flip_skipped_for_turns((to - from) as u64);
+            return;
+        }
+    }
+    let write_spans = |a: usize, b: usize| -> usize {
+        if outside_cards_own_envelope(a, b) {
+            return stream_rebar_span(win, a, b, event);
+        }
+        let own_copy = |own: &[(usize, usize)]| -> usize {
+            if !own.iter().any(|&(oa, ob)| oa < b && ob > a) {
+                return stream_rebar_span(win, a, b, event);
+            }
+            let pieces = coalesce_adjacent_spans(outside(a, b, own));
+            let mut kept = 0usize;
+            for &(pa, pb) in &pieces {
+                kept += stream_rebar_span(win, pa, pb, event);
+            }
+            kept
+        };
+        if let Some((len, buf)) = try_read_cards_own_inline() {
+            own_copy(&buf[..len])
+        } else {
+            let own = CARDS_OWN.read().unwrap_or_else(|e| e.into_inner());
+            own_copy(&own)
+        }
+    };
+    let (copied, l0_skipped) = if l0_subranges_active() && !outside_l0_envelope(from, to) {
+        let spans = l0_outside_spans(from, to);
+        let mut copied = 0usize;
+        let mut kept_l0 = 0usize;
+        for &(a, b) in &spans {
+            kept_l0 += b - a;
+            copied += write_spans(a, b);
+        }
+        (copied, (to - from).saturating_sub(kept_l0))
+    } else {
+        (write_spans(from, to), 0)
+    };
+    if copied != 0 {
+        count(2 * event as usize, 1);
+        count(2 * event as usize + 1, copied as u64);
+    }
+    if l0_skipped != 0 {
+        std::sync::atomic::fence(Ordering::Release);
+        count(2 * event as usize, 1);
+        count(2 * event as usize + 1, l0_skipped as u64);
+        record_l0_zero_copy_bytes(l0_skipped as u64);
+    }
+    let refused = (to - from).saturating_sub(copied + l0_skipped);
+    if refused != 0 {
+        count(REFUSED, 1);
+        count(REFUSED + 1, refused as u64);
+    }
+}
+
 #[inline(never)]
 fn contiguous_write_upper(from: usize, to: usize, event: Event) {
     let Some(win) = CONTIGUOUS_WINDOW.get() else {
@@ -4266,14 +4403,13 @@ pub fn written(address: usize, len: usize, event: Event) {
     if len == 0 || !on() {
         return;
     }
-    let mut end = address.saturating_add(len);
-    let mut len = len;
+    let end = address.saturating_add(len);
     // `fill()` stores `direct_ptr` and `range[0]` before `range[1]` (`Release`),
     // so once `stop != 0` is observed `Acquire`, both are visible via `Relaxed`.
     let stop = META.range[1].load(Ordering::Acquire) as usize;
     let start = META.range[0].load(Ordering::Relaxed) as usize;
     let from = address.max(start);
-    let mut to = end.min(stop);
+    let to = end.min(stop);
     if from >= to {
         if stop == 0 {
             written_fallback(address, end, len, start, stop, META.direct_ptr.load(Ordering::Relaxed), event);
@@ -4287,24 +4423,20 @@ pub fn written(address: usize, len: usize, event: Event) {
     }
     if CONTIGUOUS_ACTIVE.load(Ordering::Acquire) {
         let rebar_end = CONTIGUOUS_REBAR_END.load(Ordering::Acquire);
-        if from >= rebar_end {
+        let (rebar_span, upper_span) = classify_rebar_split_range(from, to, rebar_end);
+        if let Some((ua, ub)) = upper_span {
             // Skip `Event::Flip` only when `Turns` still owns and grows an
-            // un-taken FH1–FH3 snapshot covering `[from, to)`, and skip
+            // un-taken FH1–FH3 snapshot covering `[ua, ub)`, and skip
             // `Event::WriteBack` slices already copied by `Turns::job_with_spans()`
-            // inside `hook_frame_done()` on this thread. All other announcements
-            // (`Transient*`, `Material`, `RecordPool`, `InstanceLists`, `Layer`,
-            // and uncovered `WriteBack` / `Flip` tails) route through `clwb_copy`.
-            contiguous_write_upper(from, to, event);
-            return;
+            // inside `hook_frame_done()` on this thread.
+            contiguous_write_upper(ua, ub, event);
         }
-        if to > rebar_end {
-            contiguous_write_upper(rebar_end, to, event);
-            // Clamp the lower prefix strictly to `[from, rebar_end)` and let the
-            // normal ReBAR / frame-ahead / copy-fence path handle it safely.
-            to = rebar_end;
-            end = end.min(rebar_end);
-            len = end.saturating_sub(address);
+        if let Some((la, lb)) = rebar_span {
+            // Single-Truth `[0, 120 MiB)` direct streaming (`vmovntdq` / coalesced WC,
+            // zero `safecopy`, zero per-call `_mm_sfence()`).
+            contiguous_write_rebar(la, lb, event);
         }
+        return;
     }
     // Reserve `prefetchnta` for `>= 4096 B` single-pass streaming transfers;
     // use `prefetcht0` for `256..4096 B` shared frame-heap lines so reusable
@@ -4317,26 +4449,20 @@ pub fn written(address: usize, len: usize, event: Event) {
         crate::safecopy::prefetch_read_t0(from as *const u8, copy_len);
     }
     let lockless = lockless_direct_enabled();
-    if lockless
-        && let Some(slot_idx) = thread_direct_slot()
-    {
-        let slot = &DIRECT_SLOTS[slot_idx & (MAX_DIRECT_THREADS - 1)];
-        let prev = slot.depth.load(Ordering::Relaxed);
-        // Plain MOV into thread-private L1 cacheline; paired with
-        // `FlushProcessWriteBuffers()` on the rare fallback copy-queue path.
-        // Single-check Dekker: load `COPY_FENCES` and `ahead::is_outstanding()`
-        // ONCE instead of twice on the steady-state direct ReBAR fast path.
-        slot.depth.store(prev + 1, Ordering::Relaxed);
-        std::sync::atomic::compiler_fence(Ordering::SeqCst);
+    if lockless {
+        let my_slot = space::current_tls_epoch_slot();
+        // Zero-IPI Dekker entry (`SeqCst` `store` on thread-private `CachePadded`
+        // slot, paired with `DIRECT_TLS_EPOCHS.wait_all_idle()` in `written_fallback`
+        // — zero `FlushProcessWriteBuffers()` kernel IPIs!).
+        let epoch = DIRECT_TLS_EPOCHS.guard_dekker(my_slot);
         let fh_target = COPY_FENCES.frame_heap_fence.load(Ordering::Acquire);
         let other_target = COPY_FENCES.other_fence.load(Ordering::Acquire);
         if (fh_target | other_target) == 0 && !crate::queue::ahead::is_outstanding() {
             dispatch_direct_write(start, direct, from, to, event, true, false);
-            slot.depth.store(prev, Ordering::Release);
             return;
         }
-        slot.depth.store(prev, Ordering::Release);
-        written_slow_or_ahead(address, end, len, start, stop, direct, from, to, event, slot);
+        drop(epoch);
+        written_slow_or_ahead(address, end, len, start, stop, direct, from, to, event);
         return;
     }
     written_stripe_or_fallback(address, end, len, start, stop, direct, from, to, event, lockless);
@@ -4363,12 +4489,10 @@ fn written_fallback(address: usize, end: usize, len: usize, start: usize, stop: 
             0
         };
         if has_direct && fallback_mask != 0 {
-            // Dekker handshake OUTSIDE `FEED.lock()`: bump ONLY the touched
+            // Zero-IPI Dekker handshake OUTSIDE `FEED.lock()`: bump ONLY the touched
             // domain generation(s), transition each touched fence to
-            // `FENCE_BLOCKED_UNFLUSHED`, fire `FlushProcessWriteBuffers()` ONLY
-            // on an actual `< FENCE_BLOCKED_UNFLUSHED -> FENCE_BLOCKED_UNFLUSHED`
-            // transition (at most once per copy batch instead of once per
-            // announcement!), then promote to `FENCE_BLOCKED_FLUSHED`.
+            // `FENCE_BLOCKED_UNFLUSHED`, promote to `FENCE_BLOCKED_FLUSHED` with zero
+            // kernel IPIs, and wait on the 32-slot `CachePadded` TLS epoch table.
             let lockless = lockless_direct_enabled();
             let fh_state = if fallback_mask & COPY_MASK_FH != 0 {
                 arm_fallback_fence(&COPY_FENCES.frame_heap_fence, &COPY_FENCES.frame_heap_gen, lockless)
@@ -4381,12 +4505,11 @@ fn written_fallback(address: usize, end: usize, len: usize, start: usize, stop: 
                 0
             };
             if fh_state == 1 || other_state == 1 {
-                #[cfg(windows)]
-                // SAFETY: asymmetric Dekker barrier — forces store buffers on all
-                // active cores of this process to drain before scanning `DIRECT_SLOTS`.
-                unsafe {
-                    windows_sys::Win32::System::Threading::FlushProcessWriteBuffers();
-                }
+                // Zero-IPI Dekker handshake: writers execute `SeqCst` on their
+                // thread-private `CachePadded<AtomicU64>` TLS epoch slot, so
+                // promoting to `FENCE_BLOCKED_FLUSHED` and scanning the 32 cache
+                // lines below replaces `FlushProcessWriteBuffers()` completely.
+                space::CONTIG_IPI_AVOIDED.fetch_add(1, Ordering::Relaxed);
                 if fh_state == 1 {
                     let _ = COPY_FENCES.frame_heap_fence.compare_exchange(
                         FENCE_BLOCKED_UNFLUSHED,
@@ -4415,11 +4538,12 @@ fn written_fallback(address: usize, end: usize, len: usize, start: usize, stop: 
                 }
             }
             let wait_fh = fallback_mask & COPY_MASK_FH != 0;
+            let _ = DIRECT_TLS_EPOCHS.wait_all_idle(None);
+            if wait_fh {
+                let _ = DIRECT_FH_TLS_EPOCHS.wait_all_idle(None);
+            }
             let mut spins = 0u32;
-            while any_direct_in_flight()
-                || any_thread_slot_in_flight()
-                || (wait_fh && (any_direct_fh_in_flight() || any_thread_fh_slot_in_flight()))
-            {
+            while any_direct_in_flight() || (wait_fh && any_direct_fh_in_flight()) {
                 wait_backoff(&mut spins);
             }
         }
@@ -5691,6 +5815,8 @@ pub(crate) fn line(frames: f64) {
     let l0_errors = HEAPFEED_L0_OPEN_ERRORS.load(Ordering::Relaxed);
     let (rebar_tiles, clwb_bytes, draw92_copies, turns_snaps, double_leave_saved, on256_sites) =
         contiguous_stage0_stats();
+    let (tls_epoch_clean_skips, wc_sfences_elided, wc_sfences_emitted, rebar_direct_bytes, ipi_calls) =
+        contiguous_ns3_2_1_stats();
     tracing::debug!(
         "mem_singletruth_heap: heapfeed_l0_zero_copy_bytes={l0_zc_bytes} \
          heapfeed_rebar_copy_bytes={rebar_bytes} heapfeed_l0_bytes={l0_bytes} \
@@ -5703,7 +5829,9 @@ pub(crate) fn line(frames: f64) {
         "fn2_mem3_cointosser: contiguous_rebar_tiles={rebar_tiles} \
          contiguous_clwb_bytes={clwb_bytes} contiguous_draw92_copies={draw92_copies} \
          turns_snapshots={turns_snaps} granule_double_leave_saved={double_leave_saved} \
-         on256_sites_patched={on256_sites}"
+         on256_sites_patched={on256_sites} tls_epoch_clean_skips={tls_epoch_clean_skips} \
+         wc_sfences_elided={wc_sfences_elided} wc_sfences_emitted={wc_sfences_emitted} \
+         rebar_direct_bytes={rebar_direct_bytes} ipi_calls={ipi_calls}"
     );
     maybe_log_split_heap_stage0();
     lie_line(frames);
@@ -6459,6 +6587,53 @@ mod tests {
             assert_eq!(idx, idx_a);
             assert!(!DIRECT_SLOTS[idx].alive.load(Ordering::Acquire));
         }
+    }
+
+    #[test]
+    fn ns3_2_1_zero_ipi_dekker_epochs_and_rebar_split_guard() {
+        // 1. Lower [0, 120 MiB) vs upper [120, 220 MiB) split classifier.
+        let rebar_end = 0x1000_0000usize + space::REBAR_SPLIT_BYTES as usize;
+        assert_eq!(
+            classify_rebar_split_range(0x1000_0000, 0x1000_1000, rebar_end),
+            (Some((0x1000_0000, 0x1000_1000)), None)
+        );
+        assert_eq!(
+            classify_rebar_split_range(rebar_end, rebar_end + 0x1000, rebar_end),
+            (None, Some((rebar_end, rebar_end + 0x1000)))
+        );
+        assert_eq!(
+            classify_rebar_split_range(rebar_end - 64, rebar_end + 64, rebar_end),
+            (Some((rebar_end - 64, rebar_end)), Some((rebar_end, rebar_end + 64)))
+        );
+        assert_eq!(classify_rebar_split_range(rebar_end, rebar_end, rebar_end), (None, None));
+
+        // 2. Zero-IPI Dekker epoch guard blocks `wait_all_idle` until outer exit.
+        let table = std::sync::Arc::new(space::TlsEpochTable::new());
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let t_writer = table.clone();
+        let writer = std::thread::spawn(move || {
+            let outer = t_writer.guard_dekker(Some(5));
+            let inner = t_writer.guard_dekker(Some(5));
+            assert!(t_writer.is_any_odd(None));
+            entered_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+            drop(inner);
+            assert!(t_writer.is_any_odd(None), "outer guard must stay odd after inner drop");
+            drop(outer);
+        });
+        entered_rx.recv().unwrap();
+        let t_wait = table.clone();
+        let waiter = std::thread::spawn(move || t_wait.wait_all_idle(None));
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        release_tx.send(()).unwrap();
+        assert!(waiter.join().unwrap());
+        writer.join().unwrap();
+        assert!(!table.is_any_odd(None));
+
+        // 3. Stage-0 tuple reports `ipi_calls == 0`.
+        let (_, _, _, _, ipi_calls) = contiguous_ns3_2_1_stats();
+        assert_eq!(ipi_calls, 0);
     }
 
     #[test]

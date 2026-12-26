@@ -123,6 +123,78 @@ fn commit_with_oom_retry<T>(
     }
 }
 
+/// Maximum size of a brand-new `[0, 120 MiB)` ReBAR placeholder reservation
+/// eligible for in-place `OpenExistingHeapFromAddress` aliasing (`NS3-2.1`).
+/// Upper `[120, 220 MiB)` CPU-read RAM is strictly excluded (`649 ns`/word cliff).
+pub const REBAR_ALIAS_MAX_BYTES: usize = 120 << 20;
+
+/// Pure alignment and ceiling check for brand-new `[0, 120 MiB)` placeholder
+/// reservations (64 KiB-aligned, non-zero, `<= 120 MiB`).
+#[inline]
+pub const fn validate_rebar_placeholder_size(size: usize) -> bool {
+    size != 0 && (size & 0xFFFF) == 0 && size <= REBAR_ALIAS_MAX_BYTES
+}
+
+/// Owned freshly-reserved `MEM_RESERVE_PLACEHOLDER` region for brand-new
+/// `[0, 120 MiB)` in-place `OpenExistingHeapFromAddress` aliasing (NEVER
+/// `OpenExistingHeapFromFileMapping` and NEVER already-populated RAGE pages).
+pub struct RebarPlaceholder {
+    base: usize,
+    size: usize,
+}
+
+impl RebarPlaceholder {
+    #[inline]
+    pub fn base(&self) -> usize {
+        self.base
+    }
+
+    #[inline]
+    pub fn size(&self) -> usize {
+        self.size
+    }
+}
+
+impl Drop for RebarPlaceholder {
+    fn drop(&mut self) {
+        if self.base != 0 {
+            // SAFETY: `self.base` is an owned reservation returned by `VirtualAlloc2`.
+            unsafe {
+                let _ = VirtualFree(self.base as *mut c_void, 0, MEM_RELEASE);
+            }
+        }
+    }
+}
+
+/// Reserves a brand-new 64 KiB-aligned `MEM_RESERVE | MEM_RESERVE_PLACEHOLDER`
+/// VA window bounded to `<= 120 MiB` (`REBAR_ALIAS_MAX_BYTES`) so callers can
+/// pair it with `OpenExistingHeapFromAddress` + immediate `Evict`/`MakeResident`.
+/// Never uses `CreateFileMappingW` / `OpenExistingHeapFromFileMapping`.
+pub fn reserve_brand_new_rebar_placeholder(size: usize) -> Option<RebarPlaceholder> {
+    if !validate_rebar_placeholder_size(size) {
+        return None;
+    }
+    // SAFETY: reserves fresh uncommitted placeholder VA in the current process.
+    let ptr = unsafe {
+        VirtualAlloc2(
+            GetCurrentProcess(),
+            std::ptr::null(),
+            size,
+            MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+            PAGE_NOACCESS,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if ptr.is_null() {
+        return None;
+    }
+    Some(RebarPlaceholder {
+        base: ptr as usize,
+        size,
+    })
+}
+
 /// Standard memory the title has handed to the system.
 static TRANSFERRED: AtomicUsize = AtomicUsize::new(0);
 
@@ -6429,5 +6501,16 @@ mod working_set_tests {
         let (_, free_str, used_str) = low_room::format_low_va_layout(&used_only, 5);
         assert_eq!(free_str, "none");
         assert_eq!(used_str, "0x200000:48MiB(commit)");
+    }
+
+    #[test]
+    fn rebar_placeholder_size_enforces_64k_and_120_mib_ceiling() {
+        assert!(!validate_rebar_placeholder_size(0));
+        assert!(!validate_rebar_placeholder_size(4096));
+        assert!(!validate_rebar_placeholder_size((64 << 10) + 1));
+        assert!(validate_rebar_placeholder_size(64 << 10));
+        assert!(validate_rebar_placeholder_size(REBAR_ALIAS_MAX_BYTES));
+        assert!(!validate_rebar_placeholder_size(REBAR_ALIAS_MAX_BYTES + (64 << 10)));
+        assert!(!validate_rebar_placeholder_size(220 << 20));
     }
 }

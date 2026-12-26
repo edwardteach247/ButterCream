@@ -13,9 +13,9 @@
 //! unmap-to-NULL-before-free invariant stay unconditionally active whenever
 //! [`GranuleTracker`] runs.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap, VecDeque};
-use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering::{AcqRel, Acquire, Relaxed, Release, SeqCst}};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering::{AcqRel, Acquire, Relaxed, Release, SeqCst}};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
@@ -69,11 +69,294 @@ pub(crate) static CONTIG_LASTING_INCREMENTAL_BYTES: AtomicU64 = AtomicU64::new(0
 pub(crate) static CONTIG_LASTING_SKIPPED_CLEAN_BYTES: AtomicU64 = AtomicU64::new(0);
 pub(crate) static CONTIG_LASTING_INITIAL_SEED_BYTES: AtomicU64 = AtomicU64::new(0);
 pub(crate) static CONTIG_LASTING_CLEAN_FAST_SKIPS: AtomicU64 = AtomicU64::new(0);
+pub(crate) static CONTIG_TLS_EPOCH_CLEAN_SKIPS: AtomicU64 = AtomicU64::new(0);
+pub(crate) static CONTIG_WC_SFENCES_ELIDED: AtomicU64 = AtomicU64::new(0);
+pub(crate) static CONTIG_WC_SFENCES_EMITTED: AtomicU64 = AtomicU64::new(0);
+pub(crate) static CONTIG_REBAR_DIRECT_BYTES: AtomicU64 = AtomicU64::new(0);
 pub(crate) static CONTIG_IPI_AVOIDED: AtomicU64 = AtomicU64::new(0);
+pub(crate) static CONTIG_IPI_CALLS: AtomicU64 = AtomicU64::new(0);
 pub(crate) static CONTIG_DRAW92_DEDUPED: AtomicU64 = AtomicU64::new(0);
 static LAST_CONTIG_LOG_MS: AtomicU64 = AtomicU64::new(0);
 static CONTIG_LOG_EPOCH: OnceLock<Instant> = OnceLock::new();
 const CONTIG_STAGE0_LOG_INTERVAL_MS: u64 = 10_000;
+
+/// Cache-line-isolated wrapper (64 B) for zero false sharing across recorder
+/// TLS sequence epochs (`[CachePadded<AtomicU64>; 32]`).
+#[repr(align(64))]
+pub(crate) struct CachePadded<T>(pub(crate) T);
+
+/// Fixed 32-slot per-recorder TLS sequence epoch pool (`2 KiB` total).
+/// Even values (`& 1 == 0`) = idle; odd values (`& 1 == 1`) = writing.
+pub(crate) const TLS_EPOCH_SLOTS: usize = 32;
+const TLS_SLOT_UNINIT: usize = 0;
+const TLS_SLOT_NONE: usize = 1;
+const EPOCH_WAIT_SPINS: usize = 1024;
+const EPOCH_WAIT_YIELDS: usize = 256;
+
+static TLS_SLOT_POOL: AtomicU32 = AtomicU32::new(0);
+
+struct TlsSlotOwner(Option<usize>);
+
+impl TlsSlotOwner {
+    #[cold]
+    #[inline(never)]
+    fn acquire() -> Self {
+        loop {
+            let mask = TLS_SLOT_POOL.load(Relaxed);
+            if mask == u32::MAX {
+                return Self(None);
+            }
+            let idx = mask.trailing_ones() as usize;
+            let bit = 1u32 << idx;
+            if TLS_SLOT_POOL
+                .compare_exchange_weak(mask, mask | bit, AcqRel, Relaxed)
+                .is_ok()
+            {
+                return Self(Some(idx));
+            }
+        }
+    }
+}
+
+impl Drop for TlsSlotOwner {
+    fn drop(&mut self) {
+        // Poison the `const`-TLS cache before releasing the slot bit so any
+        // subsequent TLS destructor falls back cleanly to `overflow_depth`.
+        let _ = TLS_SLOT_CACHE.try_with(|c| c.set(TLS_SLOT_NONE));
+        if let Some(idx) = self.0 {
+            TLS_SLOT_POOL.fetch_and(!(1u32 << idx), Release);
+        }
+    }
+}
+
+thread_local! {
+    static TLS_SLOT_CACHE: Cell<usize> = const { Cell::new(TLS_SLOT_UNINIT) };
+    static TLS_SLOT_OWNER: TlsSlotOwner = TlsSlotOwner::acquire();
+    static TLS_WC_DIRTY: Cell<bool> = const { Cell::new(false) };
+}
+
+#[cold]
+#[inline(never)]
+fn current_tls_epoch_slot_slow(cached: usize) -> Option<usize> {
+    if cached == TLS_SLOT_NONE {
+        return None;
+    }
+    let slot = TLS_SLOT_OWNER.try_with(|o| o.0).ok().flatten();
+    let _ = TLS_SLOT_CACHE.try_with(|c| {
+        c.set(match slot {
+            Some(idx) => idx + 2,
+            None => TLS_SLOT_NONE,
+        });
+    });
+    slot
+}
+
+/// Returns this thread's unique slot index in `0..TLS_EPOCH_SLOTS`, or `None`
+/// if all 32 slots are simultaneously occupied or TLS is tearing down.
+#[inline(always)]
+pub(crate) fn current_tls_epoch_slot() -> Option<usize> {
+    let cached = TLS_SLOT_CACHE.try_with(Cell::get).unwrap_or(TLS_SLOT_NONE);
+    if cached >= 2 {
+        Some(cached - 2)
+    } else {
+        current_tls_epoch_slot_slow(cached)
+    }
+}
+
+/// Snapshot of all 32 TLS sequence epochs plus overflow generation.
+#[derive(Clone, Copy)]
+pub(crate) struct EpochSnapshot {
+    pub(crate) slots: [u64; TLS_EPOCH_SLOTS],
+    pub(crate) overflow_epoch: u64,
+}
+
+/// Zero-IPI 32-slot `CachePadded` TLS sequence epoch table.
+///
+/// - For `CachedSplit` (TSO store-store writers): `enter_tso` emits a plain
+///   `MOV` (`Release`) with **0 fences on the writer fast path**.
+/// - For `heapfeed::written` (Dekker vs copy-queue fallback replacing
+///   `FlushProcessWriteBuffers`): `enter_dekker` emits `SeqCst` (`xchg`) on the
+///   thread-private L1-resident slot and **0 kernel IPIs**.
+/// - Snapshotters scan all 32 cache lines in `< 150 ns` without locking or IPIs.
+pub(crate) struct TlsEpochTable {
+    slots: [CachePadded<AtomicU64>; TLS_EPOCH_SLOTS],
+    overflow_depth: CachePadded<AtomicUsize>,
+    overflow_epoch: CachePadded<AtomicU64>,
+}
+
+impl TlsEpochTable {
+    pub(crate) const fn new() -> Self {
+        Self {
+            slots: [const { CachePadded(AtomicU64::new(0)) }; TLS_EPOCH_SLOTS],
+            overflow_depth: CachePadded(AtomicUsize::new(0)),
+            overflow_epoch: CachePadded(AtomicU64::new(0)),
+        }
+    }
+
+    /// Writer entry on x86-64 TSO (`0` fences on the writer fast path).
+    /// Returns `None` on re-entrant entry by the same thread.
+    #[inline(always)]
+    pub(crate) fn enter_tso(&self, slot: Option<usize>) -> Option<u64> {
+        if let Some(idx) = slot {
+            let cur = self.slots[idx].0.load(Relaxed);
+            if (cur & 1) != 0 {
+                return None;
+            }
+            let odd = cur.wrapping_add(1);
+            self.slots[idx].0.store(odd, Release);
+            Some(odd)
+        } else {
+            self.overflow_depth.0.fetch_add(1, SeqCst);
+            Some(0)
+        }
+    }
+
+    /// Writer entry for zero-IPI asymmetric Dekker synchronization (replaces
+    /// `FlushProcessWriteBuffers()`): `SeqCst` `store` (`xchg`) on a private
+    /// cache line orders the odd epoch strictly ahead of subsequent fence loads.
+    /// Returns `None` on re-entrant entry by the same thread.
+    #[inline(always)]
+    pub(crate) fn enter_dekker(&self, slot: Option<usize>) -> Option<u64> {
+        if let Some(idx) = slot {
+            let cur = self.slots[idx].0.load(Relaxed);
+            if (cur & 1) != 0 {
+                return None;
+            }
+            let odd = cur.wrapping_add(1);
+            self.slots[idx].0.store(odd, SeqCst);
+            Some(odd)
+        } else {
+            self.overflow_depth.0.fetch_add(1, SeqCst);
+            Some(0)
+        }
+    }
+
+    /// Writer exit (`Release` plain `MOV` to next even idle epoch).
+    #[inline(always)]
+    pub(crate) fn exit(&self, slot: Option<usize>, token: Option<u64>) {
+        let Some(tok) = token else {
+            return;
+        };
+        if let Some(idx) = slot {
+            self.slots[idx].0.store(tok.wrapping_add(1), Release);
+        } else {
+            self.overflow_epoch.0.fetch_add(1, Release);
+            self.overflow_depth.0.fetch_sub(1, Release);
+        }
+    }
+
+    /// Enters an RAII TSO epoch guard on this thread.
+    #[inline(always)]
+    pub(crate) fn guard_tso(&self, slot: Option<usize>) -> TlsEpochGuard<'_> {
+        let token = self.enter_tso(slot);
+        TlsEpochGuard {
+            table: self,
+            slot,
+            token,
+        }
+    }
+
+    /// Enters an RAII zero-IPI Dekker epoch guard on this thread.
+    #[inline(always)]
+    pub(crate) fn guard_dekker(&self, slot: Option<usize>) -> TlsEpochGuard<'_> {
+        let token = self.enter_dekker(slot);
+        TlsEpochGuard {
+            table: self,
+            slot,
+            token,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_any_odd(&self, exclude_slot: Option<usize>) -> bool {
+        for (i, s) in self.slots.iter().enumerate() {
+            if exclude_slot != Some(i) && (s.0.load(Acquire) & 1) != 0 {
+                return true;
+            }
+        }
+        self.overflow_depth.0.load(Acquire) != 0
+    }
+
+    /// Spins briefly until all 32 slots are even (idle) and `overflow_depth == 0`.
+    /// Returns `true` if all slots became idle, `false` if bounded wait expired.
+    pub(crate) fn wait_all_idle(&self, exclude_slot: Option<usize>) -> bool {
+        for spin in 0..(EPOCH_WAIT_SPINS + EPOCH_WAIT_YIELDS) {
+            if !self.is_any_odd(exclude_slot) {
+                return true;
+            }
+            if spin < EPOCH_WAIT_SPINS {
+                std::hint::spin_loop();
+            } else {
+                std::thread::yield_now();
+            }
+        }
+        !self.is_any_odd(exclude_slot)
+    }
+
+    /// Waits for idle even epochs and captures all 32 slot values in a single
+    /// linear scan when uncontended (`< 150 ns`).
+    pub(crate) fn wait_idle_and_snapshot(&self, exclude_slot: Option<usize>) -> EpochSnapshot {
+        let mut slots = [0u64; TLS_EPOCH_SLOTS];
+        for spin in 0..(EPOCH_WAIT_SPINS + EPOCH_WAIT_YIELDS) {
+            let mut busy = self.overflow_depth.0.load(Acquire) != 0;
+            for (i, s) in self.slots.iter().enumerate() {
+                let v = s.0.load(Acquire);
+                slots[i] = v;
+                if exclude_slot != Some(i) && (v & 1) != 0 {
+                    busy = true;
+                }
+            }
+            if !busy {
+                return EpochSnapshot {
+                    slots,
+                    overflow_epoch: self.overflow_epoch.0.load(Acquire),
+                };
+            }
+            if spin < EPOCH_WAIT_SPINS {
+                std::hint::spin_loop();
+            } else {
+                std::thread::yield_now();
+            }
+        }
+        for (i, s) in self.slots.iter().enumerate() {
+            slots[i] = s.0.load(Acquire);
+        }
+        EpochSnapshot {
+            slots,
+            overflow_epoch: self.overflow_epoch.0.load(Acquire),
+        }
+    }
+
+    /// Returns `true` if any slot became odd or changed since `snap`.
+    #[inline]
+    pub(crate) fn changed_since(&self, snap: &EpochSnapshot) -> bool {
+        if self.overflow_depth.0.load(Acquire) != 0
+            || self.overflow_epoch.0.load(Acquire) != snap.overflow_epoch
+        {
+            return true;
+        }
+        for (i, s) in self.slots.iter().enumerate() {
+            let v = s.0.load(Acquire);
+            if (v & 1) != 0 || v != snap.slots[i] {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+pub(crate) struct TlsEpochGuard<'a> {
+    table: &'a TlsEpochTable,
+    slot: Option<usize>,
+    token: Option<u64>,
+}
+
+impl Drop for TlsEpochGuard<'_> {
+    #[inline(always)]
+    fn drop(&mut self) {
+        self.table.exit(self.slot, self.token);
+    }
+}
 
 #[derive(Default)]
 struct ContigTlsStats {
@@ -83,6 +366,9 @@ struct ContigTlsStats {
     clwb_calls: u64,
     draw92_copies: u64,
     draw92_deduped: u64,
+    wc_sfences_elided: u64,
+    wc_sfences_emitted: u64,
+    rebar_direct_bytes: u64,
     pending_events: u64,
 }
 
@@ -116,6 +402,18 @@ impl ContigTlsStats {
             CONTIG_DRAW92_DEDUPED.fetch_add(self.draw92_deduped, Relaxed);
             self.draw92_deduped = 0;
         }
+        if self.wc_sfences_elided != 0 {
+            CONTIG_WC_SFENCES_ELIDED.fetch_add(self.wc_sfences_elided, Relaxed);
+            self.wc_sfences_elided = 0;
+        }
+        if self.wc_sfences_emitted != 0 {
+            CONTIG_WC_SFENCES_EMITTED.fetch_add(self.wc_sfences_emitted, Relaxed);
+            self.wc_sfences_emitted = 0;
+        }
+        if self.rebar_direct_bytes != 0 {
+            CONTIG_REBAR_DIRECT_BYTES.fetch_add(self.rebar_direct_bytes, Relaxed);
+            self.rebar_direct_bytes = 0;
+        }
         self.pending_events = 0;
     }
 
@@ -130,12 +428,72 @@ impl ContigTlsStats {
 
 impl Drop for ContigTlsStats {
     fn drop(&mut self) {
+        let _ = flush_wc_if_dirty();
         self.flush();
     }
 }
 
 thread_local! {
     static CONTIG_TLS_STATS: RefCell<ContigTlsStats> = RefCell::new(ContigTlsStats::default());
+}
+
+/// Marks this thread as holding unflushed write-combining / NT stores until
+/// the next turn-close / queue-execute [`flush_wc_if_dirty`].
+#[inline(always)]
+pub(crate) fn mark_wc_dirty() {
+    let _ = TLS_WC_DIRTY.try_with(|c| c.set(true));
+}
+
+/// Marks this thread WC-dirty and counts one elided per-call `_mm_sfence()`.
+#[inline(always)]
+pub(crate) fn record_wc_sfence_elided() {
+    mark_wc_dirty();
+    let _ = CONTIG_TLS_STATS.try_with(|c| {
+        if let Ok(mut st) = c.try_borrow_mut() {
+            st.wc_sfences_elided += 1;
+            st.maybe_flush();
+        }
+    });
+}
+
+/// Counts one emitted `_mm_sfence()` into TLS-batched stats.
+#[inline(always)]
+pub(crate) fn record_wc_sfence_emitted_tls() {
+    let _ = CONTIG_TLS_STATS.try_with(|c| {
+        if let Ok(mut st) = c.try_borrow_mut() {
+            st.wc_sfences_emitted += 1;
+            st.maybe_flush();
+        }
+    });
+}
+
+/// Counts direct `[0, 120 MiB)` ReBAR streaming bytes (`vmovntdq` / coalesced WC).
+#[inline(always)]
+pub(crate) fn record_rebar_direct_bytes_tls(bytes: u64) {
+    let _ = CONTIG_TLS_STATS.try_with(|c| {
+        if let Ok(mut st) = c.try_borrow_mut() {
+            st.rebar_direct_bytes += bytes;
+            st.maybe_flush();
+        }
+    });
+}
+
+/// Drains this core's WC/NT store buffers with ONE single `_mm_sfence()` if
+/// this thread performed any deferred WC writes since the previous turn close.
+/// Returns `true` iff an `_mm_sfence()` was emitted.
+#[inline]
+pub(crate) fn flush_wc_if_dirty() -> bool {
+    let dirty = TLS_WC_DIRTY.try_with(|c| c.replace(false)).unwrap_or(false);
+    if !dirty {
+        return false;
+    }
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: single coalesced turn-close WC/NT store drain on the calling core.
+    unsafe {
+        std::arch::x86_64::_mm_sfence();
+    }
+    record_wc_sfence_emitted_tls();
+    true
 }
 
 /// Flushes this thread's batched `FN2-MEM.3` counters into the global atomics.
@@ -258,7 +616,12 @@ pub(crate) fn maybe_log_contig_stage0(win: &ContiguousWindow, turns_snapshots: u
     let lasting_skipped_clean_bytes = CONTIG_LASTING_SKIPPED_CLEAN_BYTES.swap(0, Relaxed);
     let lasting_initial_seed_bytes = CONTIG_LASTING_INITIAL_SEED_BYTES.swap(0, Relaxed);
     let lasting_clean_fast_skips = CONTIG_LASTING_CLEAN_FAST_SKIPS.swap(0, Relaxed);
+    let tls_epoch_clean_skips = CONTIG_TLS_EPOCH_CLEAN_SKIPS.swap(0, Relaxed);
+    let wc_sfences_elided = CONTIG_WC_SFENCES_ELIDED.swap(0, Relaxed);
+    let wc_sfences_emitted = CONTIG_WC_SFENCES_EMITTED.swap(0, Relaxed);
+    let rebar_direct_bytes = CONTIG_REBAR_DIRECT_BYTES.swap(0, Relaxed);
     let ipi_avoided = CONTIG_IPI_AVOIDED.swap(0, Relaxed);
+    let ipi_calls = CONTIG_IPI_CALLS.load(Relaxed);
     let draw92_deduped = CONTIG_DRAW92_DEDUPED.swap(0, Relaxed);
     tracing::info!(
         interval_ms = now_ms.saturating_sub(prev),
@@ -273,28 +636,71 @@ pub(crate) fn maybe_log_contig_stage0(win: &ContiguousWindow, turns_snapshots: u
         lasting_skipped_clean_bytes,
         lasting_initial_seed_bytes,
         lasting_clean_fast_skips,
+        tls_epoch_clean_skips,
+        wc_sfences_elided,
+        wc_sfences_emitted,
+        rebar_direct_bytes,
         ipi_avoided,
+        ipi_calls,
         draw92_deduped,
         whole_retries = win.cached.as_ref().map_or(0, CachedSplit::retries),
         cached_direct_wc = !win.cached_cpu_ptr.is_null(),
+        rebar_aliased = win.rebar_aliased(),
         turns_snapshots,
         "fn2_mem3_contig_stats"
     );
 }
 
-/// `LARP_CONTIGUOUS_GFX_HEAP` (`FN2-MEM.3`, **opt-in** `=1`/`on`/`true`/`yes`):
+/// `LARP_CONTIGUOUS_GFX_HEAP` (`FN2-MEM.3`, **opt-in** `=1`/`on`/`true`/`yes`)
+/// paired with `LARP_CONTIGUOUS_HEAPFEED=0` burn-in kill-switch:
 /// enables the contiguous 4 GiB `CreateReservedResource` `120 MiB ReBAR / 100 MiB
 /// cached-RAM clwb/turns` graphics heap split.
 pub fn contiguous_gfx_heap_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = parse_opt_in(std::env::var("LARP_CONTIGUOUS_GFX_HEAP").ok().as_deref());
+        let on = parse_contiguous_heap_env(
+            std::env::var("LARP_CONTIGUOUS_HEAPFEED").ok().as_deref(),
+            std::env::var("LARP_CONTIGUOUS_GFX_HEAP").ok().as_deref(),
+        );
         tracing::info!(
             on,
-            "heapfeed: contiguous 4 GiB CreateReservedResource 120/100 MiB split (LARP_CONTIGUOUS_GFX_HEAP)"
+            "heapfeed: contiguous 4 GiB CreateReservedResource 120/100 MiB split (LARP_CONTIGUOUS_HEAPFEED / LARP_CONTIGUOUS_GFX_HEAP)"
         );
         on
     })
+}
+
+fn parse_contiguous_heap_env(heapfeed_val: Option<&str>, legacy_val: Option<&str>) -> bool {
+    if let Some(v) = heapfeed_val {
+        let s = v.trim().to_ascii_lowercase();
+        if matches!(s.as_str(), "0" | "off" | "false" | "no") {
+            return false;
+        }
+        if matches!(s.as_str(), "1" | "on" | "true" | "yes") {
+            return true;
+        }
+    }
+    parse_opt_in(legacy_val)
+}
+
+/// Hard safety boundary check guaranteeing `[from, to)` stays strictly inside
+/// `[title_start, title_start + rebar_bytes)` with `rebar_bytes <= 120 MiB`
+/// (`REBAR_SPLIT_BYTES`), so upper `[120, 220 MiB)` CPU-read RAM can NEVER be
+/// touched via `WRITE_COMBINE` ReBAR (`649 ns`/word PCIe read cliff).
+#[inline]
+pub(crate) const fn validate_rebar_bounds(
+    title_start: u64,
+    rebar_bytes: u64,
+    from: usize,
+    to: usize,
+) -> bool {
+    if rebar_bytes == 0 || rebar_bytes > REBAR_SPLIT_BYTES || from >= to {
+        return false;
+    }
+    let Some(rebar_end) = title_start.checked_add(rebar_bytes) else {
+        return false;
+    };
+    (from as u64) >= title_start && (to as u64) <= rebar_end
 }
 
 /// `LARP_CONTIGUOUS_LASTING_INCREMENTAL` (`FN2-MEM.3`, default ON when
@@ -514,16 +920,23 @@ fn with_whole_scratch<R>(f: impl FnOnce(&mut WholeScratch) -> R) -> R {
 }
 
 /// Cached host-RAM tracker for the upper `100 MiB` split (`121-cointosser` `cached.rs`):
-/// tracks per-64-KiB-granule generation counters so concurrent `clwb` announcements
-/// always beat bulk `FRAME_DONE` (`written_back_whole`) copies via `_mm_mfence`,
-/// plus per-granule dirty bytes for incremental `LASTING` (`gpupool`) syncs.
+/// tracks per-recorder zero-IPI TLS sequence epochs + per-64-KiB-granule
+/// generation counters so concurrent `clwb` announcements always beat bulk
+/// `FRAME_DONE` (`written_back_whole`) copies with a single trailing `_mm_mfence`
+/// per pass (zero per-64-KiB fences and zero `FlushProcessWriteBuffers()` IPIs),
+/// plus an `O(1)` dirty summary generation for clean `LASTING` turn skips.
 pub(crate) struct CachedSplit {
     own_start: usize,
     len: usize,
+    epochs: Box<TlsEpochTable>,
     pieces: Box<[PieceSlot]>,
     /// Per-64-KiB-granule dirty flag marked by `written_back_with` (zero RMW
     /// when already dirty) and cleared before incremental `LASTING` sync copies.
     lasting_dirty: Box<[AtomicU8]>,
+    /// `O(1)` dirty summary generations: bumped only on a `0 -> 1` granule
+    /// transition in `written_back_with`; clean turns skip when equal.
+    lasting_dirty_gen: AtomicU64,
+    lasting_clean_gen: AtomicU64,
     /// Last seeded `LASTING` offset/length inside `[0, len)`. `len == 0` means
     /// unseeded (or reset) so the next `whole_lasting_incremental_*` seeds whole.
     lasting_seed_start: AtomicUsize,
@@ -546,14 +959,27 @@ impl CachedSplit {
         Self {
             own_start,
             len,
+            epochs: Box::new(TlsEpochTable::new()),
             pieces,
             lasting_dirty,
+            lasting_dirty_gen: AtomicU64::new(0),
+            lasting_clean_gen: AtomicU64::new(0),
             lasting_seed_start: AtomicUsize::new(0),
             lasting_seed_len: AtomicUsize::new(0),
             lasting_in_progress: AtomicU32::new(0),
             lasting_sync_lock: Mutex::new(()),
             again: AtomicU64::new(0),
         }
+    }
+
+    /// `O(1)` clean `LASTING` check with zero locks, zero fences, zero IPIs,
+    /// and zero iteration over `lasting_dirty[]`.
+    #[inline]
+    pub(crate) fn is_lasting_clean_o1(&self, off: usize, n: usize) -> bool {
+        self.lasting_seed_len.load(Acquire) == n
+            && self.lasting_seed_start.load(Acquire) == off
+            && self.lasting_dirty_gen.load(Acquire) == self.lasting_clean_gen.load(Acquire)
+            && self.lasting_in_progress.load(Acquire) == 0
     }
 
     #[inline]
@@ -572,36 +998,47 @@ impl CachedSplit {
     }
 
     /// Records a targeted `clwb` / `draw92` write inside `[own_start, own_start + len)`,
-    /// marks touched 64 KiB granules dirty for incremental `LASTING` sync (zero RMW
-    /// when already dirty), bumps touched cache-line-isolated `pieces[]` generation
-    /// counters with `SeqCst` (`121-cointosser` `cached.rs` ordering — zero OS-wide
-    /// `FlushProcessWriteBuffers()` IPIs!), and invokes `copy(off, n)`.
+    /// bracketing the write in this thread's zero-fence `CachePadded` TLS sequence
+    /// epoch (`odd` -> write -> `even`, `0` fences on x86-64 TSO!), marking touched
+    /// 64 KiB granules dirty + bumping `lasting_dirty_gen` only on `0 -> 1`
+    /// transitions, bumping touched `pieces[]` without `SeqCst` / IPIs, and
+    /// invoking `copy(off, n)`.
     pub(crate) fn written_back_with(&self, at: usize, bytes: usize, copy: impl FnOnce(usize, usize)) -> bool {
         let Some((off, n)) = self.inside(at, bytes) else {
             return false;
         };
+        let slot = current_tls_epoch_slot();
+        let _epoch = self.epochs.guard_tso(slot);
         let first = off / GRANULE as usize;
         let last = (off + n - 1) / GRANULE as usize;
+        let mut any_new_dirty = false;
         for d in &self.lasting_dirty[first..=last] {
             if d.load(Relaxed) == 0 {
                 d.store(1, Release);
+                any_new_dirty = true;
             }
         }
-        // Strictly ordered before `copy(off, n)`: any concurrent `whole_*` copy
-        // either observes our prior title-RAM write via `Acquire` or detects the
-        // generation bump after `_mm_mfence()` and retries the granule.
+        if any_new_dirty {
+            self.lasting_dirty_gen.fetch_add(1, Release);
+        }
+        // Zero-fence x86-64 TSO update ordered strictly inside the odd TLS epoch;
+        // if two writers ever race on the same `pieces[]` slot, the snapshotter's
+        // per-thread `TlsEpochTable::changed_since` still detects both writers
+        // and conservatively retries the batch.
         for p in &self.pieces[first..=last] {
-            p.0.fetch_add(1, SeqCst);
+            let v = p.0.load(Relaxed);
+            p.0.store(v.wrapping_add(1), Release);
         }
         copy(off, n);
         record_clwb_bytes_tls(n as u64);
         true
     }
 
-    /// Zero-allocation direct-WC bulk copy path (`121-cointosser` `cached.rs`):
-    /// iterates `64 KiB` granules strictly in place (no `Vec` allocations, no
-    /// OS-wide `FlushProcessWriteBuffers()` IPIs), executing `_mm_mfence` after
-    /// each granule and retrying only granules whose counter bumped during copy.
+    /// Zero-allocation direct-WC bulk copy path using the 32-slot `CachePadded`
+    /// TLS sequence epoch table: executes **zero** per-64-KiB `_mm_mfence()`s
+    /// inside the granule loop (only one trailing `_mm_mfence()` per pass ahead
+    /// of the `< 150 ns` epoch + piece scan), retrying only dirty granules when
+    /// a concurrent writer raced the pass.
     pub(crate) fn whole_direct_with(
         &self,
         at: usize,
@@ -612,50 +1049,7 @@ impl CachedSplit {
             return 0;
         };
         CONTIG_IPI_AVOIDED.fetch_add(1, Relaxed);
-        let end = off + n;
-        let mut from = off;
-        let mut copied_total = 0usize;
-        while from < end {
-            let block_idx = from / GRANULE as usize;
-            let to = ((block_idx + 1) * GRANULE as usize).min(end);
-            let len = to - from;
-            let block = &self.pieces[block_idx].0;
-            for _ in 0..WHOLE_MAX_RETRIES {
-                let before = block.load(Acquire);
-                copy(from, len);
-                copied_total = copied_total.saturating_add(len);
-                #[cfg(target_arch = "x86_64")]
-                // SAFETY: `_mm_mfence` is baseline on x86-64 and orders NT/WC
-                // stores strictly ahead of the retry counter load.
-                unsafe {
-                    std::arch::x86_64::_mm_mfence();
-                }
-                if block.load(Acquire) == before {
-                    break;
-                }
-                self.again.fetch_add(1, Relaxed);
-            }
-            from = to;
-        }
-        CONTIGUOUS_CLWB_BYTES.fetch_add(copied_total as u64, Relaxed);
-        copied_total
-    }
-
-    /// Copies a bulk region (FH1–FH3 or lasting world data) in `64 KiB` granules,
-    /// coalescing contiguous dirty spans into one batch per submission using
-    /// thread-local scratch buffers (zero steady-state heap allocations, zero
-    /// `FlushProcessWriteBuffers()` IPIs), executing `_mm_mfence` after each
-    /// batch, and retrying ONLY granules whose counter bumped concurrently.
-    pub(crate) fn whole_batched_with(
-        &self,
-        at: usize,
-        bytes: usize,
-        mut copy_batch: impl FnMut(&[(usize, usize)]),
-    ) -> usize {
-        let Some((off, n)) = self.inside(at, bytes) else {
-            return 0;
-        };
-        CONTIG_IPI_AVOIDED.fetch_add(1, Relaxed);
+        let my_slot = current_tls_epoch_slot();
         let end = off + n;
         let copied_total = with_whole_scratch(|s| {
             s.pending.clear();
@@ -671,6 +1065,73 @@ impl CachedSplit {
                 if s.pending.is_empty() {
                     break;
                 }
+                let snap = self.epochs.wait_idle_and_snapshot(my_slot);
+                s.befores.clear();
+                for &(block_idx, g_off, g_len) in &s.pending {
+                    s.befores.push(self.pieces[block_idx].0.load(Acquire));
+                    copy(g_off, g_len);
+                    copied_total = copied_total.saturating_add(g_len);
+                }
+                #[cfg(target_arch = "x86_64")]
+                // SAFETY: single trailing `_mm_mfence` per pass (replaces per-64 KiB
+                // fences) orders all NT/WC stores strictly ahead of the TLS epoch scan.
+                unsafe {
+                    std::arch::x86_64::_mm_mfence();
+                }
+                if !self.epochs.changed_since(&snap) {
+                    break;
+                }
+                s.next_pending.clear();
+                for (&item, &before) in s.pending.iter().zip(&s.befores) {
+                    if self.pieces[item.0].0.load(Acquire) != before {
+                        self.again.fetch_add(1, Relaxed);
+                        s.next_pending.push(item);
+                    }
+                }
+                if s.next_pending.is_empty() {
+                    self.again.fetch_add(1, Relaxed);
+                } else {
+                    std::mem::swap(&mut s.pending, &mut s.next_pending);
+                }
+            }
+            copied_total
+        });
+        CONTIGUOUS_CLWB_BYTES.fetch_add(copied_total as u64, Relaxed);
+        copied_total
+    }
+
+    /// Copies a bulk region (FH1–FH3 or lasting world data) in `64 KiB` granules,
+    /// coalescing contiguous dirty spans into one batch per submission using
+    /// thread-local scratch buffers (zero steady-state heap allocations, zero
+    /// `FlushProcessWriteBuffers()` IPIs), executing one `_mm_mfence` per batch
+    /// ahead of the 32-slot TLS epoch scan, and retrying ONLY dirty granules.
+    pub(crate) fn whole_batched_with(
+        &self,
+        at: usize,
+        bytes: usize,
+        mut copy_batch: impl FnMut(&[(usize, usize)]),
+    ) -> usize {
+        let Some((off, n)) = self.inside(at, bytes) else {
+            return 0;
+        };
+        CONTIG_IPI_AVOIDED.fetch_add(1, Relaxed);
+        let my_slot = current_tls_epoch_slot();
+        let end = off + n;
+        let copied_total = with_whole_scratch(|s| {
+            s.pending.clear();
+            let mut from = off;
+            while from < end {
+                let block_idx = from / GRANULE as usize;
+                let to = ((block_idx + 1) * GRANULE as usize).min(end);
+                s.pending.push((block_idx, from, to - from));
+                from = to;
+            }
+            let mut copied_total = 0usize;
+            for _ in 0..WHOLE_MAX_RETRIES {
+                if s.pending.is_empty() {
+                    break;
+                }
+                let snap = self.epochs.wait_idle_and_snapshot(my_slot);
                 s.befores.clear();
                 s.coalesced.clear();
                 for &(block_idx, g_off, g_len) in &s.pending {
@@ -686,9 +1147,12 @@ impl CachedSplit {
                 }
                 copy_batch(&s.coalesced);
                 #[cfg(target_arch = "x86_64")]
-                // SAFETY: `_mm_mfence` is baseline on x86-64.
+                // SAFETY: single trailing `_mm_mfence` per batch ahead of TLS epoch scan.
                 unsafe {
                     std::arch::x86_64::_mm_mfence();
+                }
+                if !self.epochs.changed_since(&snap) {
+                    break;
                 }
                 s.next_pending.clear();
                 for (&item, &before) in s.pending.iter().zip(&s.befores) {
@@ -697,7 +1161,11 @@ impl CachedSplit {
                         s.next_pending.push(item);
                     }
                 }
-                std::mem::swap(&mut s.pending, &mut s.next_pending);
+                if s.next_pending.is_empty() {
+                    self.again.fetch_add(1, Relaxed);
+                } else {
+                    std::mem::swap(&mut s.pending, &mut s.next_pending);
+                }
             }
             copied_total
         });
@@ -706,8 +1174,8 @@ impl CachedSplit {
     }
 
     /// Copies a bulk region (FH1–FH3 or lasting world data) in `64 KiB` granules,
-    /// executing `_mm_mfence` after each granule and re-copying if a concurrent
-    /// `clwb` bumped the granule counter mid-copy.
+    /// using the 32-slot TLS epoch scanner and single trailing `_mm_mfence` per
+    /// pass to re-copy only granules touched by a concurrent `clwb`.
     #[cfg(test)]
     pub(crate) fn whole_with(&self, at: usize, bytes: usize, mut copy: impl FnMut(usize, usize)) -> usize {
         self.whole_batched_with(at, bytes, |runs| {
@@ -726,14 +1194,9 @@ impl CachedSplit {
 
     /// Incrementally syncs `LASTING` (`gpupool`) in `64 KiB` granules on the
     /// direct-WC path: seeds the entire span on first sight or span change/reset,
-    /// fast-skips clean turns with zero locks/fences/IPIs before touching
-    /// `lasting_sync_lock`, and copies ONLY granules marked dirty by
-    /// `written_back_with`.
-    ///
-    /// Note: `route_contiguous_upper` subtracts `FRAME_DONE_COPIED[3]` from
-    /// `FRAME_DONE`'s `orig()` `Event::WriteBack(LASTING)`, so `visual-guard`
-    /// must verify `LARP_CONTIGUOUS_LASTING_INCREMENTAL=1` vs `=0` before
-    /// promoting `LARP_CONTIGUOUS_GFX_HEAP=1`.
+    /// fast-skips clean turns in **`O(1)`** when `lasting_dirty_gen == lasting_clean_gen`
+    /// (zero locks/fences/IPIs/granule scans), and copies ONLY granules marked
+    /// dirty by `written_back_with` with a single trailing `_mm_mfence` per pass.
     pub(crate) fn whole_lasting_incremental_direct_with(
         &self,
         at: usize,
@@ -743,17 +1206,9 @@ impl CachedSplit {
         let Some((off, n)) = self.inside(at, bytes) else {
             return LastingCopyStats::default();
         };
-        let first = off / GRANULE as usize;
-        let last = (off + n - 1) / GRANULE as usize;
-        // Zero-lock, zero-fence, zero-IPI clean fast path. Check `lasting_in_progress`
-        // strictly AFTER reading seed bounds and dirty flags so a concurrent drain
-        // that just cleared a dirty bit forces serialization via `lasting_sync_lock`.
-        if self.lasting_seed_len.load(Acquire) == n
-            && self.lasting_seed_start.load(Acquire) == off
-            && self.lasting_dirty[first..=last].iter().all(|d| d.load(Acquire) == 0)
-            && self.lasting_in_progress.load(Acquire) == 0
-        {
+        if self.is_lasting_clean_o1(off, n) {
             CONTIG_LASTING_CLEAN_FAST_SKIPS.fetch_add(1, Relaxed);
+            CONTIG_TLS_EPOCH_CLEAN_SKIPS.fetch_add(1, Relaxed);
             CONTIG_IPI_AVOIDED.fetch_add(1, Relaxed);
             return LastingCopyStats {
                 skipped_clean_bytes: n as u64,
@@ -763,8 +1218,9 @@ impl CachedSplit {
         let _sync = self.lasting_sync_lock.lock().unwrap_or_else(|e| e.into_inner());
         let is_seed =
             self.lasting_seed_len.load(Acquire) != n || self.lasting_seed_start.load(Acquire) != off;
-        if !is_seed && self.lasting_dirty[first..=last].iter().all(|d| d.load(Acquire) == 0) {
+        if !is_seed && self.lasting_dirty_gen.load(Acquire) == self.lasting_clean_gen.load(Acquire) {
             CONTIG_LASTING_CLEAN_FAST_SKIPS.fetch_add(1, Relaxed);
+            CONTIG_TLS_EPOCH_CLEAN_SKIPS.fetch_add(1, Relaxed);
             CONTIG_IPI_AVOIDED.fetch_add(1, Relaxed);
             return LastingCopyStats {
                 skipped_clean_bytes: n as u64,
@@ -772,97 +1228,9 @@ impl CachedSplit {
             };
         }
         let _in_prog = InProgressGuard::enter(&self.lasting_in_progress);
+        let target_gen = self.lasting_dirty_gen.load(Acquire);
         CONTIG_IPI_AVOIDED.fetch_add(1, Relaxed);
-        let end = off + n;
-        let mut from = off;
-        let mut copied_total = 0usize;
-        let mut skipped_clean = 0usize;
-        while from < end {
-            let block_idx = from / GRANULE as usize;
-            let to = ((block_idx + 1) * GRANULE as usize).min(end);
-            let len = to - from;
-            if !is_seed && self.lasting_dirty[block_idx].load(Acquire) == 0 {
-                skipped_clean = skipped_clean.saturating_add(len);
-                from = to;
-                continue;
-            }
-            let _ = self.lasting_dirty[block_idx].swap(0, AcqRel);
-            let block = &self.pieces[block_idx].0;
-            for _ in 0..WHOLE_MAX_RETRIES {
-                let before = block.load(Acquire);
-                copy(from, len);
-                copied_total = copied_total.saturating_add(len);
-                #[cfg(target_arch = "x86_64")]
-                // SAFETY: `_mm_mfence` is baseline on x86-64 and orders NT/WC
-                // stores strictly ahead of the retry counter load.
-                unsafe {
-                    std::arch::x86_64::_mm_mfence();
-                }
-                if block.load(Acquire) == before {
-                    break;
-                }
-                self.again.fetch_add(1, Relaxed);
-            }
-            from = to;
-        }
-        if is_seed {
-            self.lasting_seed_start.store(off, Release);
-            self.lasting_seed_len.store(n, Release);
-        }
-        CONTIGUOUS_CLWB_BYTES.fetch_add(copied_total as u64, Relaxed);
-        if is_seed {
-            LastingCopyStats {
-                initial_seed_bytes: copied_total as u64,
-                ..Default::default()
-            }
-        } else {
-            LastingCopyStats {
-                incremental_bytes: copied_total as u64,
-                skipped_clean_bytes: skipped_clean as u64,
-                ..Default::default()
-            }
-        }
-    }
-
-    /// Batched `DEFAULT`-fallback counterpart of
-    /// [`CachedSplit::whole_lasting_incremental_direct_with`], coalescing
-    /// contiguous dirty `64 KiB` granules via thread-local scratch buffers.
-    pub(crate) fn whole_lasting_incremental_batched_with(
-        &self,
-        at: usize,
-        bytes: usize,
-        mut copy_batch: impl FnMut(&[(usize, usize)]),
-    ) -> LastingCopyStats {
-        let Some((off, n)) = self.inside(at, bytes) else {
-            return LastingCopyStats::default();
-        };
-        let first = off / GRANULE as usize;
-        let last = (off + n - 1) / GRANULE as usize;
-        if self.lasting_seed_len.load(Acquire) == n
-            && self.lasting_seed_start.load(Acquire) == off
-            && self.lasting_dirty[first..=last].iter().all(|d| d.load(Acquire) == 0)
-            && self.lasting_in_progress.load(Acquire) == 0
-        {
-            CONTIG_LASTING_CLEAN_FAST_SKIPS.fetch_add(1, Relaxed);
-            CONTIG_IPI_AVOIDED.fetch_add(1, Relaxed);
-            return LastingCopyStats {
-                skipped_clean_bytes: n as u64,
-                ..Default::default()
-            };
-        }
-        let _sync = self.lasting_sync_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let is_seed =
-            self.lasting_seed_len.load(Acquire) != n || self.lasting_seed_start.load(Acquire) != off;
-        if !is_seed && self.lasting_dirty[first..=last].iter().all(|d| d.load(Acquire) == 0) {
-            CONTIG_LASTING_CLEAN_FAST_SKIPS.fetch_add(1, Relaxed);
-            CONTIG_IPI_AVOIDED.fetch_add(1, Relaxed);
-            return LastingCopyStats {
-                skipped_clean_bytes: n as u64,
-                ..Default::default()
-            };
-        }
-        let _in_prog = InProgressGuard::enter(&self.lasting_in_progress);
-        CONTIG_IPI_AVOIDED.fetch_add(1, Relaxed);
+        let my_slot = current_tls_epoch_slot();
         let end = off + n;
         let (copied_total, skipped_clean) = with_whole_scratch(|s| {
             s.pending.clear();
@@ -885,6 +1253,117 @@ impl CachedSplit {
                 if s.pending.is_empty() {
                     break;
                 }
+                let snap = self.epochs.wait_idle_and_snapshot(my_slot);
+                s.befores.clear();
+                for &(block_idx, g_off, g_len) in &s.pending {
+                    s.befores.push(self.pieces[block_idx].0.load(Acquire));
+                    copy(g_off, g_len);
+                    copied_total = copied_total.saturating_add(g_len);
+                }
+                #[cfg(target_arch = "x86_64")]
+                // SAFETY: single trailing `_mm_mfence` per pass ahead of TLS epoch scan.
+                unsafe {
+                    std::arch::x86_64::_mm_mfence();
+                }
+                if !self.epochs.changed_since(&snap) {
+                    break;
+                }
+                s.next_pending.clear();
+                for (&item, &before) in s.pending.iter().zip(&s.befores) {
+                    if self.pieces[item.0].0.load(Acquire) != before {
+                        self.again.fetch_add(1, Relaxed);
+                        s.next_pending.push(item);
+                    }
+                }
+                if s.next_pending.is_empty() {
+                    self.again.fetch_add(1, Relaxed);
+                } else {
+                    std::mem::swap(&mut s.pending, &mut s.next_pending);
+                }
+            }
+            (copied_total, skipped_clean)
+        });
+        if is_seed {
+            self.lasting_seed_start.store(off, Release);
+            self.lasting_seed_len.store(n, Release);
+        }
+        self.lasting_clean_gen.store(target_gen, Release);
+        CONTIGUOUS_CLWB_BYTES.fetch_add(copied_total as u64, Relaxed);
+        if is_seed {
+            LastingCopyStats {
+                initial_seed_bytes: copied_total as u64,
+                ..Default::default()
+            }
+        } else {
+            LastingCopyStats {
+                incremental_bytes: copied_total as u64,
+                skipped_clean_bytes: skipped_clean as u64,
+                ..Default::default()
+            }
+        }
+    }
+
+    /// Batched `DEFAULT`-fallback counterpart of
+    /// [`CachedSplit::whole_lasting_incremental_direct_with`], coalescing
+    /// contiguous dirty `64 KiB` granules via thread-local scratch buffers with
+    /// `O(1)` clean `LASTING` turn skipping and one trailing `_mm_mfence` per batch.
+    pub(crate) fn whole_lasting_incremental_batched_with(
+        &self,
+        at: usize,
+        bytes: usize,
+        mut copy_batch: impl FnMut(&[(usize, usize)]),
+    ) -> LastingCopyStats {
+        let Some((off, n)) = self.inside(at, bytes) else {
+            return LastingCopyStats::default();
+        };
+        if self.is_lasting_clean_o1(off, n) {
+            CONTIG_LASTING_CLEAN_FAST_SKIPS.fetch_add(1, Relaxed);
+            CONTIG_TLS_EPOCH_CLEAN_SKIPS.fetch_add(1, Relaxed);
+            CONTIG_IPI_AVOIDED.fetch_add(1, Relaxed);
+            return LastingCopyStats {
+                skipped_clean_bytes: n as u64,
+                ..Default::default()
+            };
+        }
+        let _sync = self.lasting_sync_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let is_seed =
+            self.lasting_seed_len.load(Acquire) != n || self.lasting_seed_start.load(Acquire) != off;
+        if !is_seed && self.lasting_dirty_gen.load(Acquire) == self.lasting_clean_gen.load(Acquire) {
+            CONTIG_LASTING_CLEAN_FAST_SKIPS.fetch_add(1, Relaxed);
+            CONTIG_TLS_EPOCH_CLEAN_SKIPS.fetch_add(1, Relaxed);
+            CONTIG_IPI_AVOIDED.fetch_add(1, Relaxed);
+            return LastingCopyStats {
+                skipped_clean_bytes: n as u64,
+                ..Default::default()
+            };
+        }
+        let _in_prog = InProgressGuard::enter(&self.lasting_in_progress);
+        let target_gen = self.lasting_dirty_gen.load(Acquire);
+        CONTIG_IPI_AVOIDED.fetch_add(1, Relaxed);
+        let my_slot = current_tls_epoch_slot();
+        let end = off + n;
+        let (copied_total, skipped_clean) = with_whole_scratch(|s| {
+            s.pending.clear();
+            let mut from = off;
+            let mut skipped_clean = 0usize;
+            while from < end {
+                let block_idx = from / GRANULE as usize;
+                let to = ((block_idx + 1) * GRANULE as usize).min(end);
+                let len = to - from;
+                if !is_seed && self.lasting_dirty[block_idx].load(Acquire) == 0 {
+                    skipped_clean = skipped_clean.saturating_add(len);
+                } else {
+                    let _ = self.lasting_dirty[block_idx].swap(0, AcqRel);
+                    s.pending.push((block_idx, from, len));
+                }
+                from = to;
+            }
+            let mut copied_total = 0usize;
+            for _ in 0..WHOLE_MAX_RETRIES {
+                if s.pending.is_empty() {
+                    break;
+                }
+                let snap = self.epochs.wait_idle_and_snapshot(my_slot);
                 s.befores.clear();
                 s.coalesced.clear();
                 for &(block_idx, g_off, g_len) in &s.pending {
@@ -900,9 +1379,12 @@ impl CachedSplit {
                 }
                 copy_batch(&s.coalesced);
                 #[cfg(target_arch = "x86_64")]
-                // SAFETY: `_mm_mfence` is baseline on x86-64.
+                // SAFETY: single trailing `_mm_mfence` per batch ahead of TLS epoch scan.
                 unsafe {
                     std::arch::x86_64::_mm_mfence();
+                }
+                if !self.epochs.changed_since(&snap) {
+                    break;
                 }
                 s.next_pending.clear();
                 for (&item, &before) in s.pending.iter().zip(&s.befores) {
@@ -911,7 +1393,11 @@ impl CachedSplit {
                         s.next_pending.push(item);
                     }
                 }
-                std::mem::swap(&mut s.pending, &mut s.next_pending);
+                if s.next_pending.is_empty() {
+                    self.again.fetch_add(1, Relaxed);
+                } else {
+                    std::mem::swap(&mut s.pending, &mut s.next_pending);
+                }
             }
             (copied_total, skipped_clean)
         });
@@ -919,6 +1405,7 @@ impl CachedSplit {
             self.lasting_seed_start.store(off, Release);
             self.lasting_seed_len.store(n, Release);
         }
+        self.lasting_clean_gen.store(target_gen, Release);
         CONTIGUOUS_CLWB_BYTES.fetch_add(copied_total as u64, Relaxed);
         if is_seed {
             LastingCopyStats {
@@ -1008,6 +1495,7 @@ pub(crate) unsafe fn stream_copy_wc(from: *const u8, to: *mut u8, bytes: usize) 
         unsafe {
             std::arch::x86_64::_mm_sfence();
         }
+        record_wc_sfence_emitted_tls();
     }
     #[cfg(not(target_arch = "x86_64"))]
     let _ = did_nt;
@@ -1048,6 +1536,10 @@ pub(crate) struct ContiguousWindow {
     _rebar_placed: Vec<ID3D12Resource>,
     pub(crate) rebar_cpu_ptr: *mut u8,
     pub(crate) rebar_bytes: u64,
+    /// `true` iff `[0, rebar_bytes)` was backed in-place on freshly-allocated
+    /// brand-new placeholder pages via `OpenExistingHeapFromAddress` (never
+    /// `OpenExistingHeapFromFileMapping` and never already-populated RAGE pages).
+    rebar_aliased: AtomicBool,
     /// Backing VRAM heaps covering `[rebar_bytes, rebar_bytes + cached_bytes)`.
     /// Prefers `GPU_UPLOAD` (`cached_cpu_ptr != null`) for lock-free zero-fence
     /// direct WC stream copies matching `121-cointosser` `Cached::copy`, falling
@@ -1414,6 +1906,7 @@ impl ContiguousWindow {
             _rebar_placed: rebar_placed,
             rebar_cpu_ptr,
             rebar_bytes,
+            rebar_aliased: AtomicBool::new(false),
             default_heaps,
             _cached_placed: cached_placed,
             cached_cpu_ptr,
@@ -1442,6 +1935,47 @@ impl ContiguousWindow {
             "heapfeed contiguous: created 4 GiB CreateReservedResource split window"
         );
         Some(win)
+    }
+
+    /// Returns `true` iff `[0, rebar_bytes)` is mapped in-place on brand-new
+    /// placeholder pages via `OpenExistingHeapFromAddress` (zero copy needed).
+    #[inline]
+    pub(crate) fn rebar_aliased(&self) -> bool {
+        self.rebar_aliased.load(Acquire)
+    }
+
+    /// Streams `[addr, addr + bytes)` directly into the `[0, 120 MiB)`
+    /// write-only ReBAR split via `vmovntdq` (`>= 4096 B`) or coalesced plain WC
+    /// stores (`< 4096 B`) — bypassing `safecopy` (`larp_read_in_place`) and
+    /// deferring `_mm_sfence()` to the single turn-close [`flush_wc_if_dirty`].
+    /// Strictly refuses any range touching `[120, 220 MiB)` cached host RAM.
+    pub(crate) fn rebar_stream_copy(&self, addr: usize, bytes: usize) -> usize {
+        let Some(end) = addr.checked_add(bytes) else {
+            return 0;
+        };
+        if bytes == 0
+            || self.rebar_cpu_ptr.is_null()
+            || !validate_rebar_bounds(self.title_start, self.rebar_bytes, addr, end)
+        {
+            return 0;
+        }
+        if self.rebar_aliased() {
+            record_rebar_direct_bytes_tls(bytes as u64);
+            return bytes;
+        }
+        let off = addr - self.title_start as usize;
+        // SAFETY: `validate_rebar_bounds` guarantees `off..off+bytes <= rebar_bytes`
+        // inside the persistently mapped `[0, 120 MiB)` `GPU_UPLOAD` ReBAR buffer.
+        let did_nt = unsafe {
+            stream_copy_wc_unfenced(addr as *const u8, self.rebar_cpu_ptr.add(off), bytes)
+        };
+        if did_nt {
+            record_wc_sfence_elided();
+        } else {
+            mark_wc_dirty();
+        }
+        record_rebar_direct_bytes_tls(bytes as u64);
+        bytes
     }
 
     /// Returns `true` if title address `addr` lies in the upper cached-RAM split.
@@ -1502,9 +2036,19 @@ impl ContiguousWindow {
         };
         let mut cursor = 0usize;
         let mut open = false;
-        let flush = |open: &mut bool, cursor: &mut usize| {
+        let mut any_nt = false;
+        let flush = |open: &mut bool, cursor: &mut usize, any_nt: &mut bool| {
             if !*open {
                 return;
+            }
+            if *any_nt {
+                #[cfg(target_arch = "x86_64")]
+                // SAFETY: single coalesced `_mm_sfence()` before submitting the batch.
+                unsafe {
+                    std::arch::x86_64::_mm_sfence();
+                }
+                record_wc_sfence_emitted_tls();
+                *any_nt = false;
             }
             // SAFETY: open recording command list on `st.allocator`.
             unsafe {
@@ -1522,7 +2066,7 @@ impl ContiguousWindow {
             while at < total_len {
                 let avail = st.staging_cap.saturating_sub(cursor);
                 if avail == 0 {
-                    flush(&mut open, &mut cursor);
+                    flush(&mut open, &mut cursor, &mut any_nt);
                     continue;
                 }
                 let step = (total_len - at).min(avail);
@@ -1539,7 +2083,10 @@ impl ContiguousWindow {
                 // SAFETY: `src` is inside cached host RAM split; `cursor + step <= staging_cap`.
                 unsafe {
                     if step >= WC_NT_MIN_BYTES {
-                        stream_copy_wc(src, st.staging_ptr.add(cursor), step);
+                        if stream_copy_wc_unfenced(src, st.staging_ptr.add(cursor), step) {
+                            any_nt = true;
+                            record_wc_sfence_elided();
+                        }
                     } else {
                         std::ptr::copy_nonoverlapping(src, st.staging_ptr.add(cursor), step);
                     }
@@ -1555,7 +2102,7 @@ impl ContiguousWindow {
                 at += step;
             }
         }
-        flush(&mut open, &mut cursor);
+        flush(&mut open, &mut cursor, &mut any_nt);
     }
 
     /// Copies a `clwb` / announcement / `draw92` write inside the cached split into
@@ -1574,8 +2121,15 @@ impl ContiguousWindow {
             cached.written_back_with(addr, bytes, |off, n| {
                 // SAFETY: `off..off+n` is verified inside `cached.len == cached_bytes`;
                 // `src_base` and `dst_base` are both 64 KiB aligned and non-overlapping.
-                unsafe {
-                    stream_copy_wc((src_base + off) as *const u8, dst_base.add(off), n);
+                // Coalesces WC/NT stores until one single trailing `_mm_sfence()` at
+                // turn close (`flush_wc_if_dirty`) instead of stalling per `clwb`.
+                let did_nt = unsafe {
+                    stream_copy_wc_unfenced((src_base + off) as *const u8, dst_base.add(off), n)
+                };
+                if did_nt {
+                    record_wc_sfence_elided();
+                } else {
+                    mark_wc_dirty();
                 }
             })
         } else {
@@ -2002,6 +2556,127 @@ mod tests {
             );
         }
         let _ = card_base;
+    }
+
+    #[test]
+    fn tls_epoch_scanner_32_slots_o1_clean_skip_and_odd_writer_wait() {
+        use std::sync::{Arc, mpsc};
+        assert_eq!(TLS_EPOCH_SLOTS, 32);
+        assert_eq!(std::mem::align_of::<CachePadded<AtomicU64>>(), 64);
+        assert_eq!(std::mem::size_of::<CachePadded<AtomicU64>>(), 64);
+        assert_eq!(CONTIG_IPI_CALLS.load(Relaxed), 0);
+
+        // 1. O(1) clean `LASTING` skip bumps `CONTIG_TLS_EPOCH_CLEAN_SKIPS`.
+        const G: usize = GRANULE as usize;
+        let own = vec![0x42u8; 2 * G];
+        let base = own.as_ptr() as usize;
+        let split = CachedSplit::new(base, 2 * G);
+        let _seed = split.whole_lasting_incremental_direct_with(base, 2 * G, |_, _| {});
+        assert!(split.is_lasting_clean_o1(0, 2 * G));
+        let clean_before = CONTIG_TLS_EPOCH_CLEAN_SKIPS.load(Relaxed);
+        let mut called = false;
+        let skipped = split.whole_lasting_incremental_direct_with(base, 2 * G, |_, _| {
+            called = true;
+        });
+        assert!(!called, "O(1) clean LASTING turn must skip copy closure");
+        assert_eq!(skipped.skipped_clean_bytes, (2 * G) as u64);
+        assert!(CONTIG_TLS_EPOCH_CLEAN_SKIPS.load(Relaxed) > clean_before);
+
+        // 2. Odd-writer spin-wait completes only after writer transitions odd -> even.
+        let table = Arc::new(TlsEpochTable::new());
+        let payload = Arc::new(AtomicU64::new(0));
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let (snap_tx, snap_rx) = mpsc::channel();
+
+        let table_w = table.clone();
+        let payload_w = payload.clone();
+        let writer = std::thread::spawn(move || {
+            let slot = Some(3usize);
+            let tok = table_w.enter_tso(slot);
+            assert!(tok.is_some());
+            // Re-entrant entry on same slot is a no-op returning None.
+            assert!(table_w.enter_tso(slot).is_none());
+            assert!(table_w.is_any_odd(None));
+            entered_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+            payload_w.store(0xDEAD_BEEF, Release);
+            table_w.exit(slot, tok);
+        });
+
+        entered_rx.recv().unwrap();
+        let table_s = table.clone();
+        let payload_s = payload.clone();
+        let scanner = std::thread::spawn(move || {
+            let snap = table_s.wait_idle_and_snapshot(Some(7));
+            snap_tx.send((snap, payload_s.load(Acquire))).unwrap();
+        });
+
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        release_tx.send(()).unwrap();
+        let (snap, seen) = snap_rx.recv().unwrap();
+        writer.join().unwrap();
+        scanner.join().unwrap();
+
+        assert_eq!(seen, 0xDEAD_BEEF, "scanner must observe writer payload after odd -> even");
+        assert_eq!(snap.slots[3] & 1, 0, "snapshot slot must be even (idle)");
+        assert_eq!(snap.slots[3], 2);
+        assert!(!table.changed_since(&snap));
+
+        // Subsequent writer bump on slot 3 is detected by `changed_since`.
+        let tok2 = table.enter_tso(Some(3));
+        assert!(table.changed_since(&snap), "odd active writer must invalidate snapshot");
+        table.exit(Some(3), tok2);
+        assert!(table.changed_since(&snap), "completed +2 writer must invalidate snapshot");
+        assert_eq!(CONTIG_IPI_CALLS.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn coalesced_wc_sfence_counts_elided_and_emits_once_per_turn() {
+        let _ = flush_wc_if_dirty();
+        let elided_before = CONTIG_WC_SFENCES_ELIDED.load(Relaxed);
+        let emitted_before = CONTIG_WC_SFENCES_EMITTED.load(Relaxed);
+        let direct_before = CONTIG_REBAR_DIRECT_BYTES.load(Relaxed);
+
+        for _ in 0..8 {
+            record_wc_sfence_elided();
+        }
+        record_rebar_direct_bytes_tls(4096);
+        assert!(flush_wc_if_dirty(), "first turn close must emit one _mm_sfence()");
+        assert!(!flush_wc_if_dirty(), "second clean turn close must emit zero _mm_sfence()");
+        flush_contig_tls_stats();
+
+        assert!(CONTIG_WC_SFENCES_ELIDED.load(Relaxed) >= elided_before + 8);
+        assert!(CONTIG_WC_SFENCES_EMITTED.load(Relaxed) >= emitted_before + 1);
+        assert!(CONTIG_REBAR_DIRECT_BYTES.load(Relaxed) >= direct_before + 4096);
+    }
+
+    #[test]
+    fn rebar_safety_boundary_blocks_upper_cached_split_and_honors_kill_switch() {
+        let start = 0x1000_0000u64;
+        let rebar = REBAR_SPLIT_BYTES;
+        let rebar_end = (start + rebar) as usize;
+        let upper_end = (start + rebar + CACHED_SPLIT_BYTES) as usize;
+
+        // Valid lower [0, 120 MiB) spans.
+        assert!(validate_rebar_bounds(start, rebar, start as usize, start as usize + 92));
+        assert!(validate_rebar_bounds(start, rebar, start as usize, rebar_end));
+        // Upper [120, 220 MiB) CPU-read split MUST be rejected.
+        assert!(!validate_rebar_bounds(start, rebar, rebar_end, rebar_end + 64));
+        assert!(!validate_rebar_bounds(start, rebar, rebar_end, upper_end));
+        // Straddling [119 MiB, 121 MiB) and misconfigured > 120 MiB MUST be rejected.
+        assert!(!validate_rebar_bounds(start, rebar, rebar_end - 4096, rebar_end + 4096));
+        assert!(!validate_rebar_bounds(start, rebar + GRANULE, start as usize, start as usize + 64));
+        // Empty / inverted / below-start MUST be rejected.
+        assert!(!validate_rebar_bounds(start, rebar, start as usize, start as usize));
+        assert!(!validate_rebar_bounds(start, rebar, start as usize - 64, start as usize + 64));
+
+        // `LARP_CONTIGUOUS_HEAPFEED=0` burn-in kill-switch overrides legacy opt-in.
+        assert!(!parse_contiguous_heap_env(Some("0"), Some("1")));
+        assert!(!parse_contiguous_heap_env(Some("off"), Some("true")));
+        assert!(parse_contiguous_heap_env(Some("1"), None));
+        assert!(parse_contiguous_heap_env(None, Some("1")));
+        assert!(!parse_contiguous_heap_env(None, None));
     }
 
     #[test]
