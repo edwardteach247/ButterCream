@@ -1,29 +1,63 @@
-//! Opt-in video-memory chunk heap compaction (`LARP_CHUNK_COMPACT=1`, off by
-//! default; port of `larpcity/larp#5692` & `Mangrove VIr c9bf210`, GPL-3.0).
+//! Video-memory chunk heap compaction (port of `larpcity/larp#5692` &
+//! `Mangrove VIr c9bf210`, GPL-3.0).
 //!
-//! When off (the default), nothing here runs and zero compaction overhead is
-//! incurred. When enabled (`LARP_CHUNK_COMPACT=1`):
-//! - `crate::pieces` defaults sparse geometry chunk size to 1 MiB (unless
-//!   `LARP_GEOMETRY_CHUNK_MB` is explicitly set) and prefers free runs inside
-//!   already-mapped chunks (`held_fit`).
-//! - `crate::sparse::moves` compacts fragmented `Kind::CardGeometry` heaps on
-//!   the graphics queue behind both copy queues and signals `tiles_fence`.
+//! Default-ON on `tight_dxr_vram` GPUs (`<= 8.5 GiB` DXR/RT-capable; e.g. RTX
+//! 5060 / 5060 Ti 8 GB) via `crate::sparse::moves` (`4 MiB` cap every `16`
+//! frames, without enabling `pieces::held_fit`); `LARP_CHUNK_COMPACT=0` is the
+//! 1-release burn-in kill-switch and `LARP_CHUNK_COMPACT=1` opts in on other
+//! GPUs (also enabling `pieces::held_fit` unless `LARP_PIECES_HELD_FIT=0`).
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-fn parse_on(val: Option<&str>) -> bool {
-    matches!(
-        val.map(str::trim).map(str::to_ascii_lowercase).as_deref(),
-        Some("1" | "on" | "true" | "yes")
-    )
+fn parse_tristate(val: Option<&str>) -> Option<bool> {
+    match val.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        Some("1" | "on" | "true" | "yes") => Some(true),
+        Some("0" | "off" | "false" | "no") => Some(false),
+        _ => None,
+    }
 }
 
-/// `LARP_CHUNK_COMPACT` (read once; default OFF).
+fn decide_chunks(env: Option<bool>, tight_dxr_vram: bool) -> bool {
+    env.unwrap_or(tight_dxr_vram)
+}
+
+fn env_override() -> Option<bool> {
+    static OVERRIDE: OnceLock<Option<bool>> = OnceLock::new();
+    *OVERRIDE.get_or_init(|| parse_tristate(std::env::var("LARP_CHUNK_COMPACT").ok().as_deref()))
+}
+
+/// True only when the user explicitly passed `LARP_CHUNK_COMPACT=1` (preserves
+/// legacy opt-in coupling to `pieces::held_fit` without turning it on for the
+/// `tight_dxr_vram` default, where `held_fit` regressed load time and pinning).
+pub(crate) fn chunks_explicit_on() -> bool {
+    env_override() == Some(true)
+}
+
+/// `LARP_CHUNK_COMPACT` (default-ON on `tight_dxr_vram` `<= 8.5 GiB` DXR GPUs;
+/// `=0` kill-switch disables, `=1` opts in on larger/non-DXR GPUs).
+/// Does not latch before `cardmem`/`Host` initialize so tier detection is exact.
 pub(crate) fn chunks() -> bool {
+    if let Some(v) = env_override() {
+        return v;
+    }
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| parse_on(std::env::var("LARP_CHUNK_COMPACT").ok().as_deref()))
+    if let Some(&on) = ON.get() {
+        return on;
+    }
+    if crate::cardmem::cached_figures().is_none() && crate::host::host_if_initialized().is_none() {
+        return false;
+    }
+    *ON.get_or_init(|| {
+        let tight = crate::heaps::is_tight_dxr_vram();
+        if tight {
+            tracing::info!(
+                "compact: sparse chunk compaction enabled on tight_dxr_vram (4 MiB / every 16 frames; LARP_CHUNK_COMPACT=0 disables)"
+            );
+        }
+        tight
+    })
 }
 
 /// Compaction look timing counters.
@@ -124,11 +158,15 @@ mod tests {
     }
 
     #[test]
-    fn chunk_compaction_is_off_by_default() {
-        assert!(!parse_on(None));
-        assert!(!parse_on(Some("0")));
-        assert!(!parse_on(Some("off")));
-        assert!(parse_on(Some("1")));
-        assert!(parse_on(Some("true")));
+    fn chunk_compaction_defaults_on_only_for_tight_dxr_vram() {
+        assert_eq!(parse_tristate(None), None);
+        assert_eq!(parse_tristate(Some("0")), Some(false));
+        assert_eq!(parse_tristate(Some("off")), Some(false));
+        assert_eq!(parse_tristate(Some("1")), Some(true));
+        assert_eq!(parse_tristate(Some("true")), Some(true));
+        assert!(!decide_chunks(None, false));
+        assert!(decide_chunks(None, true));
+        assert!(!decide_chunks(Some(false), true));
+        assert!(decide_chunks(Some(true), false));
     }
 }

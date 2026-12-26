@@ -84,6 +84,7 @@ const MOST: u64 = 32 << 20;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct HeapTierConfig {
     ultra_low_vram: bool,
+    tight_dxr_vram: bool,
     budget_mb: u64,
     card_heap_bytes: u64,
     rt_tiles_4mb: bool,
@@ -199,6 +200,7 @@ fn resolve_heap_tier_full(
     let card_heap_bytes = card_heap_bytes_for(ultra_low_vram, tight_dxr_vram, card_env);
     HeapTierConfig {
         ultra_low_vram,
+        tight_dxr_vram,
         budget_mb: budget >> 20,
         card_heap_bytes,
         rt_tiles_4mb: rt_tile_heap_4mb_for(compact_tile_heaps, rt_env),
@@ -283,6 +285,11 @@ fn heap_tier() -> HeapTierConfig {
         }
         cfg
     })
+}
+
+/// True on tight `<= 8.5 GiB` DXR/RT-capable GPUs (e.g. RTX 5060 / 5060 Ti 8 GB).
+pub(crate) fn is_tight_dxr_vram() -> bool {
+    heap_tier().tight_dxr_vram
 }
 
 /// True when `4 MiB` fixed RT tile heaps (`W14C-8`, `84-victory-ma b3816bd`)
@@ -2793,6 +2800,7 @@ mod tests {
         // non-DXR (Pascal) stay at 32 MiB; <=4.5 GiB ultra-low VRAM stays 4/4/4/8 MiB.
         let rtx_8g = resolve_heap_tier_full(Some(fig(7_380)), None, None, None, None, true);
         assert!(!rtx_8g.ultra_low_vram);
+        assert!(rtx_8g.tight_dxr_vram);
         assert_eq!(rtx_8g.card_heap_bytes, 16 << 20);
         assert_eq!(rtx_8g.geom_heap_bytes, 8 << 20);
         assert_eq!(rtx_8g.textiles_heap_bytes, 8 << 20);
@@ -2802,6 +2810,7 @@ mod tests {
         assert_eq!(rtx_8g_off.geom_heap_bytes, 32 << 20);
         assert!(!rtx_8g_off.rt_tiles_4mb);
         let rtx_12g = resolve_heap_tier_full(Some(fig(11_264)), None, None, None, None, true);
+        assert!(!rtx_12g.tight_dxr_vram);
         assert_eq!(rtx_12g.card_heap_bytes, 32 << 20);
         assert_eq!(rtx_12g.geom_heap_bytes, 32 << 20);
         assert!(!rtx_12g.rt_tiles_4mb);

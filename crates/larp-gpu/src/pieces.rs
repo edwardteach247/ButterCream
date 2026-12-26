@@ -153,7 +153,7 @@ fn held_fit_enabled() -> bool {
     if let Some(&on) = ON.get() {
         return on;
     }
-    let compact = crate::compact::chunks();
+    let compact = crate::compact::chunks_explicit_on();
     let env = std::env::var("LARP_PIECES_HELD_FIT").ok();
     let cached = crate::cardmem::cached_figures();
     if cached.is_none() && crate::host::host_if_initialized().is_none() {
@@ -205,11 +205,11 @@ fn chunk_bytes() -> u64 {
         return parse_chunk_bytes(
             std::env::var("LARP_GEOMETRY_CHUNK_MB").ok().as_deref(),
             0,
-            crate::compact::chunks(),
+            crate::compact::chunks_explicit_on(),
         );
     };
     let vram = host.adapter_memory();
-    let compact = crate::compact::chunks();
+    let compact = crate::compact::chunks_explicit_on();
     *BYTES.get_or_init(|| {
         let bytes = parse_chunk_bytes(std::env::var("LARP_GEOMETRY_CHUNK_MB").ok().as_deref(), vram, compact);
         tracing::info!(chunk_mb = bytes >> 20, vram_mb = vram >> 20, compact, "pieces: sparse geometry chunk size");
