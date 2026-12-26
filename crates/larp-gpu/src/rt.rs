@@ -1446,12 +1446,12 @@ pub(crate) fn trim_pools() -> u64 {
     drop(io_items);
     drop(post_items);
     for slab in live_items {
-        crate::host::retire(slab.resource);
+        crate::host::retire_as(crate::host::Retiring::RtPrebuilt, slab.cap, slab.resource);
     }
     if !staging_items.is_empty() {
         C[C_SLABS_RELEASED].fetch_add(staging_items.len() as u64, Ordering::Relaxed);
         for res in staging_items {
-            crate::host::retire(res);
+            crate::host::retire_as(crate::host::Retiring::RtPrebuilt, 0, res);
         }
     }
     uav_bytes + io_bytes + post_bytes + live_bytes + staging_bytes
@@ -1523,12 +1523,12 @@ pub(crate) fn trim_pools_try() -> u64 {
     drop(io_items);
     drop(post_items);
     for slab in live_items {
-        crate::host::retire(slab.resource);
+        crate::host::retire_as(crate::host::Retiring::RtPrebuilt, slab.cap, slab.resource);
     }
     if !staging_items.is_empty() {
         C[C_SLABS_RELEASED].fetch_add(staging_items.len() as u64, Ordering::Relaxed);
         for res in staging_items {
-            crate::host::retire(res);
+            crate::host::retire_as(crate::host::Retiring::RtPrebuilt, 0, res);
         }
     }
     uav_bytes + io_bytes + post_bytes + live_bytes + staging_bytes
@@ -2189,6 +2189,9 @@ fn visible_version<T>(
 
 static EARLIER_BOUND: AtomicU64 = AtomicU64::new(0);
 static UNSEEN: AtomicU64 = AtomicU64::new(0);
+/// Clean-room RTAS visibility guard counter: mapped top-level structures refused
+/// because neither the current build nor an earlier version is visible to the calling list.
+static UNSUBMITTED_REFUSALS: AtomicU64 = AtomicU64::new(0);
 
 #[inline]
 fn structure_refit_ready(abandoned: &AtomicBool) -> bool {
@@ -3819,7 +3822,7 @@ fn gone(m: &mut StructureMap, at: u64) -> Option<Structure> {
                 let mut retired = Vec::new();
                 omm::take_blas_omms(at, &mut retired);
                 if !retired.is_empty() {
-                    crate::host::retire(retired);
+                    crate::host::retire_as(crate::host::Retiring::RtStructure, 0, retired);
                 }
                 omm::clear_blas_sources(at);
             }
@@ -3966,7 +3969,7 @@ pub(crate) fn prune_live() {
                 .collect();
             drop(d);
             if !evicted.is_empty() {
-                crate::host::retire(evicted);
+                crate::host::retire_as(crate::host::Retiring::RtStructure, 0, evicted);
             }
             return;
         }
@@ -3980,7 +3983,7 @@ pub(crate) fn prune_live() {
         evicted
     };
     if !evicted.is_empty() {
-        crate::host::retire(evicted);
+        crate::host::retire_as(crate::host::Retiring::RtStructure, 0, evicted);
     }
 }
 
@@ -5577,6 +5580,7 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
         drop(tops);
         if unseen {
             UNSEEN.fetch_add(1, Ordering::Relaxed);
+            UNSUBMITTED_REFUSALS.fetch_add(1, Ordering::Relaxed);
         } else if let Some(early) = early
             && let Some(array) = reserve_array(title, early.len, 0)
         {
@@ -5938,7 +5942,7 @@ impl Drop for Lease {
         };
         if let Some(b) = emptied {
             C[C_SLABS_RELEASED].fetch_add(1, Ordering::Relaxed);
-            crate::host::retire(b.resource);
+            crate::host::retire_as(crate::host::Retiring::RtPrebuilt, b.len, b.resource);
         }
     }
 }
@@ -6184,7 +6188,7 @@ impl Drop for CachedDecodes {
             }
         };
         if let Some(b) = emptied {
-            crate::host::retire(b.resource);
+            crate::host::retire_as(crate::host::Retiring::RtStructure, b.len, b.resource);
         }
     }
 }
@@ -6395,7 +6399,11 @@ fn free_block_now(at: u64) {
     arrays_end(at, block.len);
     C[C_BLOCKS_RELEASED].fetch_add(1, Ordering::Relaxed);
     // (a reserved block's memory goes once no span of it is left either)
-    crate::host::retire((block.resource, block.sparse, block.seed));
+    crate::host::retire_as(
+        crate::host::Retiring::RtStructure,
+        block.len,
+        (block.resource, block.sparse, block.seed),
+    );
 }
 
 fn seed_top(

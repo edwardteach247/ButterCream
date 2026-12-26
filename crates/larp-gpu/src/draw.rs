@@ -4488,6 +4488,16 @@ const DIRECT_BUFFER_KEY: u32 = 1 << 31;
 /// different in-bounds static spans of the same frame/camera CBV share one memo slot.
 /// Out-of-range spans (`size < d_end`), root CBVs, and non-constant buffers keep their
 /// full key so they never alias.
+/// Parses `LARP_STARTUP_STALL_S` (seconds, default `0` = disabled) for the
+/// startup-wait escape hatch (`W20A-12`).
+#[allow(dead_code)]
+fn parse_startup_stall_s(raw: Option<&str>) -> std::time::Duration {
+    let secs = raw
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(0);
+    std::time::Duration::from_secs(secs)
+}
+
 #[inline(always)]
 fn direct_memo_end_key(is_constant: bool, cbv: bool, size: u32, d_end: u32) -> u32 {
     if is_constant && !cbv && size >= d_end {
@@ -9106,9 +9116,9 @@ impl State {
                 blend_factor(list, Some(&factor));
             }
             crate::host::frame_compiler::pod_record_pso(list.id(), pod_queue_id(list), active_pso);
-            // SAFETY: an open list and a live pipeline (`W16A-10 #1` serializes first bind per PSO).
+            // SAFETY: an open list and a live pipeline (`W16A-10 #1` / `W20A-3` serializes first bind per PSO & raw sibling).
             if !pod_skip_worker_com(list.id()) {
-                p.first_bind.run(pso_raw, || unsafe { l.SetPipelineState(active_pso) });
+                p.run_first_bind(active_pso, pso_raw, || unsafe { l.SetPipelineState(active_pso) });
             }
             if let Some(v) = variant {
                 list.keep(&v.pso);

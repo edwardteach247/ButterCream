@@ -167,11 +167,17 @@ const NONE: u32 = u32::MAX;
 /// Consecutive `MODE_ON` refusals tolerated before stopping retries until
 /// Anti-Lag 2 is toggled off and back on (`02-larpcity 29b2e61cd`, `#237`).
 const MAX_ENABLE_REFUSALS: u32 = 3;
+/// Consecutive driver `Update()` stalls exceeding [`SLOW_UPDATE_MS`] before
+/// backing off Anti-Lag 2 for the current enable cycle.
+const SLOW_UPDATE_LIMIT: u32 = 3;
+const SLOW_UPDATE_MS: u64 = 100;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct RefusalState {
     epoch: u64,
     count: u32,
+    slow_streak: u32,
+    slow_tripped: bool,
     last_hr: Option<HRESULT>,
 }
 
@@ -179,12 +185,27 @@ impl RefusalState {
     fn reset(&mut self) {
         self.epoch = self.epoch.wrapping_add(1);
         self.count = 0;
+        self.slow_streak = 0;
+        self.slow_tripped = false;
         self.last_hr = None;
     }
 
     fn clear_refusals(&mut self) {
         self.count = 0;
         self.last_hr = None;
+    }
+
+    fn record_latency(&mut self, elapsed: std::time::Duration) -> bool {
+        if elapsed >= std::time::Duration::from_millis(SLOW_UPDATE_MS) {
+            self.slow_streak = self.slow_streak.saturating_add(1).min(SLOW_UPDATE_LIMIT);
+            if self.slow_streak >= SLOW_UPDATE_LIMIT && !self.slow_tripped {
+                self.slow_tripped = true;
+                return true;
+            }
+        } else {
+            self.slow_streak = 0;
+        }
+        false
     }
 
     fn record(&mut self, hr: HRESULT) -> bool {
@@ -195,7 +216,7 @@ impl RefusalState {
     }
 
     fn is_capped(&self) -> bool {
-        self.count >= MAX_ENABLE_REFUSALS
+        self.count >= MAX_ENABLE_REFUSALS || self.slow_tripped
     }
 
     fn capped_hr(&self) -> Option<HRESULT> {
@@ -208,6 +229,8 @@ impl RefusalState {
 static REFUSAL: Mutex<RefusalState> = Mutex::new(RefusalState {
     epoch: 0,
     count: 0,
+    slow_streak: 0,
+    slow_tripped: false,
     last_hr: None,
 });
 
@@ -415,7 +438,20 @@ fn update_tick(
         }
     }
     // Null pacing update accepts both `S_OK` and `S_FALSE` per AMD SDK.
+    // Repro-gated 3x >100 ms backoff stops driver stalls from freezing game ticks.
+    if refusal.lock().unwrap_or_else(PoisonError::into_inner).slow_tripped {
+        return S_OK;
+    }
+    let started = std::time::Instant::now();
     let hr = update(None);
+    let elapsed = started.elapsed();
+    let tripped = refusal.lock().unwrap_or_else(PoisonError::into_inner).record_latency(elapsed);
+    if tripped {
+        tracing::warn!(
+            elapsed_ms = elapsed.as_millis() as u64,
+            "Anti-Lag 2: pausing updates after {SLOW_UPDATE_LIMIT} consecutive >{SLOW_UPDATE_MS}ms stalls; toggle off/on to retry"
+        );
+    }
     if hr == S_OK || hr == S_FALSE {
         paced.fetch_add(1, Relaxed);
         S_OK
@@ -727,5 +763,24 @@ mod tests {
         assert!(!suppresses_waitable_for(false, true));
         assert!(!suppresses_waitable_for(true, false));
         assert!(suppresses_waitable_for(true, true));
+    }
+
+    #[test]
+    fn antilag_backoff_trips_after_three_consecutive_100ms_stalls() {
+        let mut st = RefusalState::default();
+        assert!(!st.record_latency(std::time::Duration::from_millis(120)));
+        assert!(!st.record_latency(std::time::Duration::from_millis(105)));
+        // Fast call clears streak.
+        assert!(!st.record_latency(std::time::Duration::from_millis(2)));
+        assert_eq!(st.slow_streak, 0);
+        assert!(!st.is_capped());
+        // Three consecutive >100 ms stalls trip backoff.
+        assert!(!st.record_latency(std::time::Duration::from_millis(100)));
+        assert!(!st.record_latency(std::time::Duration::from_millis(101)));
+        assert!(st.record_latency(std::time::Duration::from_millis(250)));
+        assert!(st.is_capped());
+        st.reset();
+        assert!(!st.is_capped());
+        assert_eq!(st.slow_streak, 0);
     }
 }

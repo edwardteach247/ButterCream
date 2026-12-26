@@ -4129,6 +4129,20 @@ const fn retire_hold_heaps_default(_is_amd: bool) -> bool {
     false
 }
 
+/// Parses `LARP_HOLD_FREED` (default-ON unless `0|off|false|no`).
+#[inline]
+fn hold_freed_asked(value: Option<&std::ffi::OsStr>, default: bool) -> bool {
+    retire_hold_asked(value, default)
+}
+
+/// Returns whether `LARP_HOLD_FREED` is active (default-ON across all GPUs so
+/// replaced `poolheap` heaps and freed RT/shadow/texture resources wait for
+/// recorded-but-unsubmitted command lists before release/eviction).
+#[inline]
+pub(crate) fn hold_freed() -> bool {
+    retire_hold_mode() != RETIRE_MODE_OFF
+}
+
 #[cold]
 #[inline(never)]
 fn retire_hold_mode_slow() -> u8 {
@@ -4136,8 +4150,9 @@ fn retire_hold_mode_slow() -> u8 {
     let all = *ALL_ENV.get_or_init(|| {
         retire_hold_asked(std::env::var_os("LARP_RETIRE_HOLD").as_deref(), false)
     });
+    let hold_freed_on = hold_freed_asked(std::env::var_os("LARP_HOLD_FREED").as_deref(), true);
     if host_if_initialized().is_none() {
-        let heaps = retire_hold_asked(std::env::var_os("LARP_RETIRE_HOLD_HEAPS").as_deref(), false);
+        let heaps = retire_hold_asked(std::env::var_os("LARP_RETIRE_HOLD_HEAPS").as_deref(), hold_freed_on);
         return if all {
             RETIRE_MODE_ALL
         } else if heaps {
@@ -4149,7 +4164,7 @@ fn retire_hold_mode_slow() -> u8 {
     let amd = crate::vendor::vendor() == crate::vendor::AMD;
     let heaps = retire_hold_asked(
         std::env::var_os("LARP_RETIRE_HOLD_HEAPS").as_deref(),
-        retire_hold_heaps_default(amd),
+        hold_freed_on || retire_hold_heaps_default(amd),
     );
     let mode = if all {
         RETIRE_MODE_ALL
@@ -4166,8 +4181,9 @@ fn retire_hold_mode_slow() -> u8 {
             tracing::info!(
                 all,
                 heaps,
+                hold_freed = hold_freed_on,
                 amd,
-                "retire: opt-in kind-aware live-list retirement hold active (LARP_RETIRE_HOLD / LARP_RETIRE_HOLD_HEAPS)"
+                "retire: live-list retirement hold active (LARP_HOLD_FREED=0 disables; LARP_RETIRE_HOLD / LARP_RETIRE_HOLD_HEAPS)"
             );
         }
     }
@@ -31323,14 +31339,33 @@ impl HostList {
         // SAFETY: our list.
         if let Err(e) = unsafe { self.list.Close() } {
             note_out_of_memory(&e, "a host command list close");
+            let notes_tail = self
+                .cold_try_lock()
+                .map(|cold| {
+                    let tail: Vec<&str> = cold
+                        .notes
+                        .iter()
+                        .rev()
+                        .take(8)
+                        .rev()
+                        .map(|(s, _)| s.as_str())
+                        .collect();
+                    if tail.is_empty() {
+                        String::new()
+                    } else {
+                        format!("; last notes: {}", tail.join(" | "))
+                    }
+                })
+                .unwrap_or_default();
             fail(format_args!(
-                "{}",
+                "{}{}",
                 format_list_close_failure(
                     "a host command list did not close",
                     e.code(),
                     &e.to_string(),
                     "a command recorded into it was invalid",
-                )
+                ),
+                notes_tail
             ));
         }
         self.closed_side(LEASE_LIST);
@@ -46153,3 +46188,21 @@ mod hold_copy_miss_and_gen_index_tests;
 
 #[cfg(test)]
 mod ahead_landing_tests;
+
+#[cfg(test)]
+mod hold_freed_ns3_1_2_tests {
+    use std::ffi::OsStr;
+    use super::hold_freed_asked;
+
+    #[test]
+    fn hold_freed_defaults_on_and_honors_disable_switch() {
+        assert!(hold_freed_asked(None, true));
+        assert!(hold_freed_asked(Some(OsStr::new("")), true));
+        for on in ["1", "on", "TRUE", "yes"] {
+            assert!(hold_freed_asked(Some(OsStr::new(on)), false), "{on}");
+        }
+        for off in ["0", "off", "false", "NO"] {
+            assert!(!hold_freed_asked(Some(OsStr::new(off)), true), "{off}");
+        }
+    }
+}

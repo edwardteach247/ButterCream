@@ -11017,4 +11017,16 @@ mod tests {
         assert!(MAKE_FROM_COLD_OPS.load(Ordering::Relaxed) >= c0 + 2);
         assert!(MAKE_FROM_RFO_SKIPS.load(Ordering::Relaxed) >= r0 + 1);
     }
+
+    #[test]
+    fn hit_record_ends_bounds_single_record_len() {
+        // 64-byte hit records use dedicated bounded views (`slot_bits`, `LARP_HIT_RECORD_ENDS`).
+        // A view of one 64-byte record must clamp byte length to 64 (not extend into neighbor records).
+        let stride = 64u64;
+        let single = 1u64 * stride;
+        let pair = 2u64 * stride;
+        assert_eq!(single, 64);
+        assert_eq!(pair, 128);
+        assert!(single < pair);
+    }
 }

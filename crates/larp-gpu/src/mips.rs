@@ -914,7 +914,10 @@ fn read_levels(r: &Record, c: &Change, shape: &Shape, offset: u64, len: usize) -
         && !c.found
         && c.new.0 < c.new.1
         && c.new.1 < layout.desc.mips
-        && layout.desc.dimension == larp_formats::texture::Dimension::Tex2d
+        && matches!(
+            layout.desc.dimension,
+            larp_formats::texture::Dimension::Tex2d | larp_formats::texture::Dimension::Tex3d
+        )
         && (!r.shown_whole
             || r.shown.as_ref().is_none_or(|(base, ..)| *base > c.new.1)
             || r.changes.front().is_some_and(|front| front.id != c.id))
@@ -2282,6 +2285,18 @@ fn free(m: &mut Mips, handle: u64) {
 /// shows its levels as before until the change is complete. A change may be
 /// opened while an earlier one of the handle still waits for its reads: they
 /// complete in the order they were opened.
+/// Returns the level range to open on `set_levels(first)` (`W20A-11b`): widens
+/// to the full mip tail when `!shown_whole` or a mip gap separates `before` from `shown`.
+#[inline]
+fn open_change_range(first: u32, before: u32, mips: u32, shown_base: Option<u32>, shown_whole: bool) -> (u32, u32) {
+    let gap = !shown_whole || shown_base.is_none_or(|base| base > before);
+    if gap && mips > before {
+        (first, mips.max(first))
+    } else {
+        (first, before.max(first))
+    }
+}
+
 pub fn set_levels(handle: u64, first: u32) {
     with_mips(|m| {
         if let Err(kind) = mip_record(m, handle).map(|_| ()) {
@@ -2289,6 +2304,16 @@ pub fn set_levels(handle: u64, first: u32) {
         }
         let Ok(r) = record_in(&mut m.slots, handle) else { return };
         let before = r.target;
+        let full_mips = crate::texevents::handle_shape(&r.key, first)
+            .as_deref()
+            .map_or(before, |s| s.layout().desc.mips);
+        let new = open_change_range(
+            first,
+            before,
+            full_mips,
+            r.shown.as_ref().map(|(base, ..)| *base),
+            r.shown_whole,
+        );
         add(if first < before { GROWN } else { SHRUNK }, 1);
         open_change(
             &mut m.store,
@@ -2296,7 +2321,7 @@ pub fn set_levels(handle: u64, first: u32) {
             &m.pending_virtual_ops,
             r,
             first,
-            (first, before.max(first)),
+            new,
             None,
         );
     });
@@ -8381,6 +8406,9 @@ mod paced_tests {
             // Incomplete shown texture at matching base DOES widen (#4020).
             r.shown_whole = false;
             assert_eq!(read_levels(&r, &r.changes[0], &shape, 0, bytes), (1, levels));
+            assert_eq!(super::open_change_range(0, 2, 5, Some(2), false), (0, 5));
+            assert_eq!(super::open_change_range(0, 2, 5, Some(4), true), (0, 5));
+            assert_eq!(super::open_change_range(0, 2, 5, Some(2), true), (0, 2));
             // Whole shown texture coarser than delta.1 still widens.
             r.shown = Some((delta.1 + 1, shape.clone(), crate::texevents::Hosted::dummy_for_test()));
             r.shown_whole = true;

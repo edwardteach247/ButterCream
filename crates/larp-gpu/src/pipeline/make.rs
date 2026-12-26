@@ -2024,23 +2024,30 @@ pub(crate) fn peek_for_bind(p: &Pending) -> Option<&HostPipeline> {
     if p.asked.load(Ordering::Relaxed) == u64::MAX {
         return None;
     }
-    let made = p.made.get()?.as_ref()?;
     let frame = crate::frame::current();
     if p.last_used.load(Ordering::Relaxed) != frame {
-        p.last_used.store(frame, Ordering::Relaxed);
+        p.last_used.store(frame, Ordering::Release);
+    }
+    let made = p.made.get()?.as_ref()?;
+    if p.pressed.load(Ordering::Acquire) {
+        return None;
     }
     Some(made)
 }
 #[inline]
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
-    if p.asked.load(Ordering::Relaxed) != u64::MAX
-        && let Some(made) = p.made.get()
-    {
+    if p.asked.load(Ordering::Relaxed) != u64::MAX {
+        // Store `last_used` before loading `made` so `take_back_for_pressure`
+        // cannot swap out and bury a pipeline concurrently borrowed by `ready()`.
         let frame = crate::frame::current();
         if p.last_used.load(Ordering::Relaxed) != frame {
-            p.last_used.store(frame, Ordering::Relaxed);
+            p.last_used.store(frame, Ordering::Release);
         }
-        return made.as_ref();
+        if let Some(made) = p.made.get()
+            && !p.pressed.load(Ordering::Acquire)
+        {
+            return made.as_ref();
+        }
     }
     ready_slow(p)
 }
@@ -3900,8 +3907,13 @@ struct Graved(#[allow(dead_code)] Box<Option<HostPipeline>>);
 // SAFETY: D3D12 objects inside `HostPipeline` are free-threaded (same as `Pending`).
 unsafe impl Send for Graved {}
 
+/// Minimum wall-clock age before a pressure-evicted pipeline in `GRAVE` can be
+/// freed, guarding against bursts of 300 fast menu/loading frames (`[CLEAN-ROOM]`
+/// PSO UAF guard).
+const GRAVE_MIN_AGE: Duration = Duration::from_secs(5);
+
 static ASKED_GRAPHICS: Mutex<Vec<Arc<Pending>>> = Mutex::new(Vec::new());
-static GRAVE: Mutex<VecDeque<(u64, Graved)>> = Mutex::new(VecDeque::new());
+static GRAVE: Mutex<VecDeque<(u64, Instant, Graved)>> = Mutex::new(VecDeque::new());
 static GRAVE_LEN: AtomicUsize = AtomicUsize::new(0);
 static PRESSURE_SHORT: AtomicBool = AtomicBool::new(false);
 static PRESSURE_NV_HEAP: AtomicBool = AtomicBool::new(false);
@@ -3918,16 +3930,23 @@ struct PressureState {
 
 static PRESSURE_STATE: Mutex<Option<PressureState>> = Mutex::new(None);
 
+#[inline]
+fn grave_ready_to_bury(at_frame: u64, now_frame: u64, at_time: Instant, now_time: Instant) -> bool {
+    now_frame.saturating_sub(at_frame) >= GRAVE_FRAMES
+        && now_time.saturating_duration_since(at_time) >= GRAVE_MIN_AGE
+}
+
 fn bury_graved(now_frame: u64) {
     if GRAVE_LEN.load(Ordering::Relaxed) == 0 {
         return;
     }
+    let now_time = Instant::now();
     let mut grave = GRAVE.lock().unwrap_or_else(|e| e.into_inner());
     while grave
         .front()
-        .is_some_and(|(at, _)| now_frame.saturating_sub(*at) >= GRAVE_FRAMES)
+        .is_some_and(|(at, at_time, _)| grave_ready_to_bury(*at, now_frame, *at_time, now_time))
     {
-        if let Some((_, g)) = grave.pop_front() {
+        if let Some((_, _, g)) = grave.pop_front() {
             GRAVE_LEN.fetch_sub(1, Ordering::Relaxed);
             crate::host::retire(g);
         }
@@ -3948,7 +3967,13 @@ fn take_back_for_pressure(p: &Pending, frame: u64, cutoff: u64) -> bool {
         if asked != u64::MAX && (last == u64::MAX || last > cutoff) {
             return false;
         }
-        p.pressed.store(true, Ordering::Release);
+        p.pressed.store(true, Ordering::SeqCst);
+        std::sync::atomic::fence(Ordering::SeqCst);
+        let recheck_last = p.last_used.load(Ordering::SeqCst);
+        if asked != u64::MAX && (recheck_last == u64::MAX || recheck_last > cutoff) {
+            p.pressed.store(false, Ordering::Release);
+            return false;
+        }
         let taken = p.made.take();
         if taken.is_none() {
             p.pressed.store(false, Ordering::Release);
@@ -3966,7 +3991,7 @@ fn take_back_for_pressure(p: &Pending, frame: u64, cutoff: u64) -> bool {
     GRAVE
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .push_back((frame, Graved(taken)));
+        .push_back((frame, Instant::now(), Graved(taken)));
     GRAVE_LEN.fetch_add(1, Ordering::Relaxed);
     true
 }
@@ -11553,5 +11578,13 @@ mod tests {
         bg_compute.finish_handoff();
         assert_eq!(bg_pending_total(bg_gfx.pending_count(), bg_compute.pending_count(), 3), 3);
         assert_eq!(bg_pending_total(bg_gfx.pending_count(), bg_compute.pending_count(), 0), 0);
+    }
+
+    #[test]
+    fn grave_requires_both_frame_count_and_wall_age() {
+        let t0 = Instant::now();
+        assert!(!grave_ready_to_bury(10, 10 + GRAVE_FRAMES - 1, t0, t0 + GRAVE_MIN_AGE));
+        assert!(!grave_ready_to_bury(10, 10 + GRAVE_FRAMES, t0, t0 + Duration::from_secs(4)));
+        assert!(grave_ready_to_bury(10, 10 + GRAVE_FRAMES, t0, t0 + GRAVE_MIN_AGE));
     }
 }

@@ -8016,6 +8016,15 @@ fn should_skip_inflate_backoff(holding_input: bool, frame: u64, pending: usize) 
     holding_input || frame < 180 || pending >= BURST_BOOST_PENDING
 }
 
+static SHORT_INFLATE_WARNS: AtomicU64 = AtomicU64::new(0);
+const SHORT_INFLATE_WARN_LIMIT: u64 = 8;
+
+/// Records a short zlib inflate (`written < expected`) and returns whether to log (first 8).
+#[inline]
+fn note_short_inflate(written: usize, expected: usize) -> bool {
+    written < expected && SHORT_INFLATE_WARNS.fetch_add(1, Ordering::Relaxed) < SHORT_INFLATE_WARN_LIMIT
+}
+
 fn inflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
     let _zone = larp_tracy::zone!("dstorage: inflate");
     // W15C-7 (`L10-univied f69eb33`): yield briefly when frame-critical
@@ -8032,7 +8041,17 @@ fn inflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
             INFLATE_BACKOFF_YIELDS.fetch_add(1, Ordering::Relaxed);
         }
     }
-    stats::timed(Phase::Inflate, || inflate_into(source, out))
+    let expected = out.len();
+    let written = stats::timed(Phase::Inflate, || inflate_into(source, out))?;
+    if note_short_inflate(written, expected) {
+        tracing::warn!(
+            src_len = source.len(),
+            written,
+            expected,
+            "dstorage: short zlib inflate output (first 8 warned)"
+        );
+    }
+    Ok(written)
 }
 
 fn alloc_zeroed(size: usize) -> Result<Vec<u8>, HRESULT> {
@@ -11679,5 +11698,21 @@ mod queue_tests {
         // Non-matching chunk yields zero hashes and zero dispatches.
         assert!(!has_shader_signature_hint(&vec![0x55u8; 128]));
         assert_eq!(dispatch_prewarm_scan(&vec![0x55u8; 128], |_| panic!("must not call")), 0);
+    }
+
+    #[test]
+    fn short_inflate_warning_rate_limits_to_first_eight() {
+        let before = SHORT_INFLATE_WARNS.load(Ordering::Relaxed);
+        assert!(!note_short_inflate(64, 64));
+        assert!(!note_short_inflate(128, 64));
+        assert_eq!(SHORT_INFLATE_WARNS.load(Ordering::Relaxed), before);
+        let mut warned = 0usize;
+        for _ in 0..12 {
+            if note_short_inflate(32, 64) {
+                warned += 1;
+            }
+        }
+        assert!(warned <= SHORT_INFLATE_WARN_LIMIT as usize);
+        assert_eq!(SHORT_INFLATE_WARNS.load(Ordering::Relaxed), before + 12);
     }
 }
