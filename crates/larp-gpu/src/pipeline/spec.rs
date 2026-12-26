@@ -287,6 +287,8 @@ pub(crate) struct Variant {
     places: Vec<Place>,
     values: Vec<u32>,
     pub(crate) pso: ID3D12PipelineState,
+    /// Per-PSO first-bind guard so variants never skip `FirstBind` after `p.pso` bound.
+    pub(crate) first_bind: super::host::FirstBind,
 }
 
 /// Where a host pipeline stands with its variant(s).
@@ -594,7 +596,12 @@ impl Job {
                     plain_bytes = base_dxil.len(),
                     "shader variants: made"
                 );
-                Some(Variant { places: places.to_vec(), values: values.to_vec(), pso })
+                Some(Variant {
+                    places: places.to_vec(),
+                    values: values.to_vec(),
+                    pso,
+                    first_bind: super::host::FirstBind::default(),
+                })
             }
             Err(e) => {
                 tracing::warn!(

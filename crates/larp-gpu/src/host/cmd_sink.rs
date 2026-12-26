@@ -205,7 +205,8 @@ impl<'a> ListRecorder<'a> {
         }
         if !self.pod_only {
             // SAFETY: caller holds an open list and live PSO.
-            unsafe { self.list.list.SetPipelineState(pso) };
+            let key = windows::core::Interface::as_raw(pso) as usize;
+            crate::pipeline::host::bind_pso_raw(key, || unsafe { self.list.list.SetPipelineState(pso) });
         }
     }
 

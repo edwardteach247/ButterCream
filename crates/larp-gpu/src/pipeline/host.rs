@@ -2630,25 +2630,111 @@ fn compute_overwrite_flags(
     )
 }
 
-/// Serializes the first `SetPipelineState` of each host PSO across threads
-/// (`01-vodka 42d8d12`, `W16A-10 #1`, #2624/#911). Subsequent binds cost one Acquire load.
-/// `LARP_PSO_FIRST_BIND_LOCK=0` disables it.
+/// Serializes `SetPipelineState` calls across threads (`01-vodka 42d8d12`,
+/// `W16A-10 #1`, #2624/#911; NVIDIA driver `621.47` `nvwgf2umx.dll+0xfd8ab9`
+/// `0xC0000409` `FAST_FAIL_FATAL_APP_EXIT` mitigation).
+///
+/// `LARP_PSO_FIRST_BIND_LOCK` modes:
+/// - unset / `auto`: `Striped` when NVIDIA leaves D3D12 background shader work
+///   active (Windows Developer Mode off), otherwise `First`.
+/// - `first` / `1` / `on` / `true` / `yes`: serialize only each PSO's first
+///   bind; subsequent binds cost one Acquire load.
+/// - `striped`: hold the 64-stripe lock on every `SetPipelineState` for a PSO
+///   key (serializes concurrent same-PSO binds even after the first bind).
+/// - `always` / `global`: hold a single global lock across all `SetPipelineState`
+///   calls (strictest diagnostic/workaround mode).
+/// - `0` / `off` / `false` / `no`: disabled.
 #[derive(Default)]
 pub(crate) struct FirstBind(std::sync::atomic::AtomicBool);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+enum FirstBindMode {
+    Off = 1,
+    First = 2,
+    Striped = 3,
+    Always = 4,
+}
 
 const FIRST_BIND_STRIPES: usize = 64;
 static FIRST_BIND_LOCKS: [std::sync::Mutex<()>; FIRST_BIND_STRIPES] =
     [const { std::sync::Mutex::new(()) }; FIRST_BIND_STRIPES];
+static GLOBAL_BIND_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static FIRST_BIND_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
-fn parse_first_bind_lock(raw: Option<&str>) -> bool {
-    !raw.map(str::trim).is_some_and(|v| {
-        ["0", "off", "false", "no"].iter().any(|off| v.eq_ignore_ascii_case(off))
-    })
+fn parse_first_bind_lock_mode(raw: Option<&str>) -> Option<FirstBindMode> {
+    let trimmed = raw.map(str::trim).unwrap_or("");
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+        return None;
+    }
+    if ["0", "off", "false", "no"].iter().any(|off| trimmed.eq_ignore_ascii_case(off)) {
+        return Some(FirstBindMode::Off);
+    }
+    if ["striped", "all_striped"].iter().any(|s| trimmed.eq_ignore_ascii_case(s)) {
+        return Some(FirstBindMode::Striped);
+    }
+    if ["always", "global"].iter().any(|s| trimmed.eq_ignore_ascii_case(s)) {
+        return Some(FirstBindMode::Always);
+    }
+    if ["first", "1", "on", "true", "yes"].iter().any(|s| trimmed.eq_ignore_ascii_case(s)) {
+        return Some(FirstBindMode::First);
+    }
+    tracing::warn!(
+        value = trimmed,
+        "LARP_PSO_FIRST_BIND_LOCK: unknown value; using auto (expected auto|first|striped|always|0)"
+    );
+    None
 }
 
-fn first_bind_lock_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| parse_first_bind_lock(std::env::var("LARP_PSO_FIRST_BIND_LOCK").ok().as_deref()))
+fn auto_first_bind_mode(is_nvidia: bool, bg_still_running: bool) -> FirstBindMode {
+    if is_nvidia && bg_still_running {
+        FirstBindMode::Striped
+    } else {
+        FirstBindMode::First
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn resolve_first_bind_mode() -> FirstBindMode {
+    let raw = std::env::var("LARP_PSO_FIRST_BIND_LOCK").ok();
+    let explicit = parse_first_bind_lock_mode(raw.as_deref());
+    let (mode, cache) = if let Some(mode) = explicit {
+        (mode, true)
+    } else {
+        let vendor = crate::vendor::vendor();
+        let bg = crate::background::still_running_unasked();
+        match bg {
+            Some(bg_running) if vendor != 0 => {
+                (auto_first_bind_mode(vendor == crate::vendor::NVIDIA, bg_running), true)
+            }
+            _ => (FirstBindMode::First, false),
+        }
+    };
+    if cache
+        && FIRST_BIND_MODE
+            .compare_exchange(0, mode as u8, std::sync::atomic::Ordering::Release, std::sync::atomic::Ordering::Relaxed)
+            .is_ok()
+        && mode != FirstBindMode::First
+    {
+        tracing::info!(
+            ?mode,
+            explicit = explicit.is_some(),
+            "pipelines: SetPipelineState lock mode active (LARP_PSO_FIRST_BIND_LOCK)"
+        );
+    }
+    mode
+}
+
+#[inline]
+fn first_bind_mode() -> FirstBindMode {
+    match FIRST_BIND_MODE.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => FirstBindMode::Off,
+        2 => FirstBindMode::First,
+        3 => FirstBindMode::Striped,
+        4 => FirstBindMode::Always,
+        _ => resolve_first_bind_mode(),
+    }
 }
 
 fn first_bind_stripe(key: usize) -> usize {
@@ -2656,74 +2742,73 @@ fn first_bind_stripe(key: usize) -> usize {
     (mixed >> 58) as usize & (FIRST_BIND_STRIPES - 1)
 }
 
-impl FirstBind {
-    pub(crate) fn run<R>(&self, key: usize, bind: impl FnOnce() -> R) -> R {
-        if self.0.load(std::sync::atomic::Ordering::Acquire) || !first_bind_lock_enabled() {
-            return bind();
-        }
-        self.run_locked(key, bind)
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn run_locked<R>(&self, key: usize, bind: impl FnOnce() -> R) -> R {
-        let _held = FIRST_BIND_LOCKS[first_bind_stripe(key)].lock().unwrap_or_else(|e| e.into_inner());
-        let result = bind();
-        self.0.store(true, std::sync::atomic::Ordering::Release);
-        result
-    }
-}
-
-/// Dedicated per-raw-sibling-PSO `FirstBind` tracker (`W20A-3`) so sibling PSOs
-/// never share `HostPipeline::first_bind` and skip driver first-bind serialization.
-#[derive(Default)]
-pub(crate) struct RawFirstBinds {
-    primary_key: std::sync::atomic::AtomicUsize,
-    primary_done: std::sync::atomic::AtomicBool,
-    extra_done: std::sync::Mutex<Vec<usize>>,
-}
-
-impl RawFirstBinds {
-    pub(crate) fn run<R>(&self, pso_raw: usize, bind: impl FnOnce() -> R) -> R {
-        if !first_bind_lock_enabled() {
-            return bind();
-        }
-        let pk = self.primary_key.load(std::sync::atomic::Ordering::Acquire);
-        if pk == pso_raw && self.primary_done.load(std::sync::atomic::Ordering::Acquire) {
-            return bind();
-        }
-        self.run_slow(pso_raw, bind)
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn run_slow<R>(&self, pso_raw: usize, bind: impl FnOnce() -> R) -> R {
-        if self.extra_done.lock().unwrap_or_else(|e| e.into_inner()).contains(&pso_raw) {
-            return bind();
-        }
-        let _held = FIRST_BIND_LOCKS[first_bind_stripe(pso_raw)].lock().unwrap_or_else(|e| e.into_inner());
-        let result = bind();
-        match self.primary_key.compare_exchange(
-            0,
-            pso_raw,
-            std::sync::atomic::Ordering::AcqRel,
-            std::sync::atomic::Ordering::Acquire,
-        ) {
-            Ok(_) => {
-                self.primary_done.store(true, std::sync::atomic::Ordering::Release);
-            }
-            Err(existing) if existing == pso_raw => {
-                self.primary_done.store(true, std::sync::atomic::Ordering::Release);
-            }
-            Err(_) => {
-                let mut extra = self.extra_done.lock().unwrap_or_else(|e| e.into_inner());
-                if !extra.contains(&pso_raw) {
-                    extra.push(pso_raw);
+#[inline]
+fn run_with_mode<R>(
+    mode: FirstBindMode,
+    done: Option<&std::sync::atomic::AtomicBool>,
+    key: usize,
+    bind: impl FnOnce() -> R,
+) -> R {
+    match mode {
+        FirstBindMode::Off => bind(),
+        FirstBindMode::First => {
+            if let Some(flag) = done {
+                if flag.load(std::sync::atomic::Ordering::Acquire) {
+                    bind()
+                } else {
+                    run_first_locked(key, flag, bind)
                 }
+            } else {
+                bind()
             }
         }
-        result
+        FirstBindMode::Striped => run_striped_locked(key, done, bind),
+        FirstBindMode::Always => run_global_locked(done, bind),
     }
+}
+
+#[cold]
+#[inline(never)]
+fn run_first_locked<R>(key: usize, flag: &std::sync::atomic::AtomicBool, bind: impl FnOnce() -> R) -> R {
+    let _held = FIRST_BIND_LOCKS[first_bind_stripe(key)].lock().unwrap_or_else(|e| e.into_inner());
+    let result = bind();
+    flag.store(true, std::sync::atomic::Ordering::Release);
+    result
+}
+
+#[inline(never)]
+fn run_striped_locked<R>(key: usize, flag: Option<&std::sync::atomic::AtomicBool>, bind: impl FnOnce() -> R) -> R {
+    let _held = FIRST_BIND_LOCKS[first_bind_stripe(key)].lock().unwrap_or_else(|e| e.into_inner());
+    let result = bind();
+    if let Some(flag) = flag {
+        flag.store(true, std::sync::atomic::Ordering::Release);
+    }
+    result
+}
+
+#[inline(never)]
+fn run_global_locked<R>(flag: Option<&std::sync::atomic::AtomicBool>, bind: impl FnOnce() -> R) -> R {
+    let _held = GLOBAL_BIND_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let result = bind();
+    if let Some(flag) = flag {
+        flag.store(true, std::sync::atomic::Ordering::Release);
+    }
+    result
+}
+
+impl FirstBind {
+    #[inline]
+    pub(crate) fn run<R>(&self, key: usize, bind: impl FnOnce() -> R) -> R {
+        run_with_mode(first_bind_mode(), Some(&self.0), key, bind)
+    }
+}
+
+/// Applies the active [`FirstBindMode`] guard at `SetPipelineState` sites that
+/// rebind an already-created `ID3D12PipelineState` without holding a `&FirstBind`
+/// (e.g. MDEI restores and POD replay). Zero-lock fast path under `First`/`Off`.
+#[inline]
+pub(crate) fn bind_pso_raw<R>(key: usize, bind: impl FnOnce() -> R) -> R {
+    run_with_mode(first_bind_mode(), None, key, bind)
 }
 
 pub(crate) struct HostPipeline {
@@ -2731,8 +2816,6 @@ pub(crate) struct HostPipeline {
     _shared_shadow: Option<Arc<ShadowSlot>>,
     /// Serializes first `SetPipelineState` bind per PSO (`W16A-10 #1`).
     pub(crate) first_bind: FirstBind,
-    /// Dedicated first-bind serialization for raw sibling PSOs (`W20A-3`).
-    pub(crate) raw_first_binds: RawFirstBinds,
     /// A compute pipeline (else graphics).
     pub(crate) compute: bool,
     /// A mesh pipeline (graphics without vertex input).
@@ -2933,24 +3016,17 @@ fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline>
 }
 
 impl HostPipeline {
+    /// Returns the active `ID3D12PipelineState` together with its own [`FirstBind`]
+    /// guard so alternate `rrraw` sibling PSOs never bypass first-bind locking.
     #[inline]
-    pub(crate) fn run_first_bind<R>(
+    pub(crate) fn bound_pso_and_guard(
         &self,
-        active_pso: &ID3D12PipelineState,
-        pso_raw: usize,
-        bind: impl FnOnce() -> R,
-    ) -> R {
-        if std::ptr::eq(active_pso, &self.pso) {
-            self.first_bind.run(pso_raw, bind)
-        } else {
-            self.raw_first_binds.run(pso_raw, bind)
-        }
-    }
-
-    /// The pipeline a compute dispatch under `token` runs: the raw form while the frame is raw.
-    #[inline]
-    pub(crate) fn bound_pso(&self, token: crate::rrraw::state::Token) -> &ID3D12PipelineState {
-        self.raw.as_ref().and_then(|raw| raw.bound(token)).unwrap_or(&self.pso)
+        token: crate::rrraw::state::Token,
+    ) -> (&ID3D12PipelineState, &FirstBind) {
+        self.raw
+            .as_ref()
+            .and_then(|raw| raw.bound_with_guard(token))
+            .unwrap_or((&self.pso, &self.first_bind))
     }
 
     pub(crate) fn raw_program(&self) -> Option<u64> {
@@ -3994,7 +4070,6 @@ impl HostPipeline {
                 depth_bias: None,
                 _shared_shadow: None,
                 first_bind: FirstBind::default(),
-                raw_first_binds: RawFirstBinds::default(),
                 compute: true,
                 mesh: false,
                 mesh_exec: crate::legacy::MeshExec::Native,
@@ -5031,7 +5106,6 @@ impl HostPipeline {
                     depth_bias,
                     _shared_shadow: None,
                     first_bind: FirstBind::default(),
-                    raw_first_binds: RawFirstBinds::default(),
                     compute: false,
                     mesh: true,
                     mesh_exec,
@@ -5262,7 +5336,6 @@ impl HostPipeline {
                 depth_bias,
                 _shared_shadow: shared,
                 first_bind: FirstBind::default(),
-                raw_first_binds: RawFirstBinds::default(),
                 compute: false,
                 mesh: true,
                 mesh_exec: crate::legacy::MeshExec::Native,
@@ -5574,7 +5647,6 @@ impl HostPipeline {
             depth_bias,
             _shared_shadow: shared,
             first_bind: FirstBind::default(),
-            raw_first_binds: RawFirstBinds::default(),
             compute: false,
             mesh: false,
             mesh_exec: crate::legacy::MeshExec::Native,
@@ -8169,41 +8241,56 @@ mod graphics_state_tests {
         assert!(!should_link_mesh_with_switch(true, false, false, false, false, true, true));
         assert!(!should_link_mesh_with_switch(true, false, false, false, false, false, false));
 
-        // FirstBind unit checks (`W16A-10 #1`, `01-vodka 42d8d12`).
-        assert!(parse_first_bind_lock(None));
-        assert!(parse_first_bind_lock(Some("1")));
-        assert!(!parse_first_bind_lock(Some("0")));
-        assert!(!parse_first_bind_lock(Some(" off ")));
+        // FirstBind unit checks (`W16A-10 #1`, `01-vodka 42d8d12`, driver 621.47 mitigation).
+        assert_eq!(parse_first_bind_lock_mode(None), None);
+        assert_eq!(parse_first_bind_lock_mode(Some("auto")), None);
+        assert_eq!(parse_first_bind_lock_mode(Some("1")), Some(FirstBindMode::First));
+        assert_eq!(parse_first_bind_lock_mode(Some("first")), Some(FirstBindMode::First));
+        assert_eq!(parse_first_bind_lock_mode(Some("striped")), Some(FirstBindMode::Striped));
+        assert_eq!(parse_first_bind_lock_mode(Some("always")), Some(FirstBindMode::Always));
+        assert_eq!(parse_first_bind_lock_mode(Some("global")), Some(FirstBindMode::Always));
+        assert_eq!(parse_first_bind_lock_mode(Some("0")), Some(FirstBindMode::Off));
+        assert_eq!(parse_first_bind_lock_mode(Some(" off ")), Some(FirstBindMode::Off));
+        assert_eq!(auto_first_bind_mode(true, true), FirstBindMode::Striped);
+        assert_eq!(auto_first_bind_mode(true, false), FirstBindMode::First);
+        assert_eq!(auto_first_bind_mode(false, true), FirstBindMode::First);
+        assert_eq!(auto_first_bind_mode(false, false), FirstBindMode::First);
         let used: std::collections::HashSet<usize> =
             (0..256usize).map(|i| first_bind_stripe(0x1_2340_0000 + i * 0x100)).collect();
         assert!(used.len() > FIRST_BIND_STRIPES / 2);
-        let fb = FirstBind::default();
-        let inside = std::sync::atomic::AtomicUsize::new(0);
-        let most = std::sync::atomic::AtomicUsize::new(0);
-        let bar = std::sync::Barrier::new(4);
-        std::thread::scope(|s| {
-            for _ in 0..4 {
-                s.spawn(|| {
-                    bar.wait();
-                    fb.run(0x7ff0_1234_5670, || {
-                        let cur = inside.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-                        most.fetch_max(cur, std::sync::atomic::Ordering::SeqCst);
-                        std::thread::sleep(std::time::Duration::from_millis(2));
-                        inside.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        let assert_serialized = |mode: FirstBindMode, already_bound: bool, keys: [usize; 4]| {
+            let fb = FirstBind(std::sync::atomic::AtomicBool::new(already_bound));
+            let inside = std::sync::atomic::AtomicUsize::new(0);
+            let most = std::sync::atomic::AtomicUsize::new(0);
+            let bar = std::sync::Barrier::new(4);
+            let (fb_ref, inside_ref, most_ref, bar_ref) = (&fb, &inside, &most, &bar);
+            std::thread::scope(|s| {
+                for key in keys {
+                    s.spawn(move || {
+                        bar_ref.wait();
+                        run_with_mode(mode, Some(&fb_ref.0), key, || {
+                            let cur = inside_ref.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                            most_ref.fetch_max(cur, std::sync::atomic::Ordering::SeqCst);
+                            std::thread::sleep(std::time::Duration::from_millis(2));
+                            inside_ref.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                        });
                     });
-                });
-            }
-        });
-        assert_eq!(most.load(std::sync::atomic::Ordering::SeqCst), 1);
-
-        // W20A-3: dedicated RawFirstBinds serializes each sibling PSO independently.
-        let rfb = RawFirstBinds::default();
-        assert!(!rfb.primary_done.load(std::sync::atomic::Ordering::Relaxed));
-        rfb.run(0x1110, || {});
-        assert_eq!(rfb.primary_key.load(std::sync::atomic::Ordering::Relaxed), 0x1110);
-        assert!(rfb.primary_done.load(std::sync::atomic::Ordering::Relaxed));
-        rfb.run(0x2220, || {});
-        assert!(rfb.extra_done.lock().unwrap().contains(&0x2220));
+                }
+            });
+            assert_eq!(most.load(std::sync::atomic::Ordering::SeqCst), 1, "{mode:?} already={already_bound}");
+        };
+        assert_serialized(FirstBindMode::First, false, [0x7ff0_1234_5670; 4]);
+        assert_serialized(FirstBindMode::Striped, true, [0x7ff0_1234_5670; 4]);
+        assert_serialized(
+            FirstBindMode::Always,
+            true,
+            [0x1_0000_0000, 0x2_0000_0100, 0x3_0000_0200, 0x4_0000_0300],
+        );
+        // After a First-mode bind completes, subsequent binds bypass the stripe lock.
+        let fb = FirstBind(std::sync::atomic::AtomicBool::new(true));
+        let _held = FIRST_BIND_LOCKS[first_bind_stripe(0x7ff0_1234_5670)].lock().unwrap();
+        assert_eq!(run_with_mode(FirstBindMode::First, Some(&fb.0), 0x7ff0_1234_5670, || 7), 7);
+        drop(_held);
 
         // LARP_HIT_RECORD_ENDS (`02-larpcity 579e4a76b #1150`).
         assert!(parse_hit_record_ends(None));
