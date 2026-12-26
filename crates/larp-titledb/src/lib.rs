@@ -179,25 +179,33 @@ pub fn mask_byte_len(mask: &[PrologueByte]) -> usize {
     mask.iter().map(|b| b.byte_len()).sum()
 }
 
-/// Verified core retail `1.0.2.1` symbol registry.
+/// Verified core retail `1.0.2.1` symbol registry (49/49 non-empty masks).
 ///
-/// Entries with `prologue_mask: &[]` record RVAs verified from live roadmap /
-/// source anchors where exact prologue bytes have not yet been captured in-tree;
-/// [`TitleDb::verify_prologue`] fails closed on empty masks rather than passing
-/// vacuously.
+/// Executable entries carry verified retail `1.0.2.1` instruction prologues;
+/// `.data` BSS globals (currently [`SymbolId::LetterboxBlend`]) use a typed
+/// 4-byte [`PrologueByte::Wildcard`] span because they are uninitialized on
+/// disk and hold live runtime data rather than code. [`TitleDb::verify_prologue`]
+/// still fails closed on empty masks rather than passing vacuously.
 pub const RETAIL_1_0_2_1_SYMBOLS: &[SymbolEntry] = &[
+    // retail 1.0.2.1 .text file_off 0x193D620: call rel32; mov r8, r15; mov r15, rax
     SymbolEntry {
         id: SymbolId::XmemSmallTex,
         name: "xmem_small_tex",
         rva: 0x0193_E220,
-        prologue_mask: &[],
+        prologue_mask: exact_bytes![
+            0xE8, 0x9B, 0x1A, 0x60, 0x04, 0x4D, 0x89, 0xF8, 0x49, 0x89, 0xC7
+        ],
         subsystem: Subsystem::Memory,
     },
+    // retail 1.0.2.1 .text file_off 0x32613D0: push r15..rbx; sub rsp, 0xf8
     SymbolEntry {
         id: SymbolId::P78RtVis,
         name: "p78_rt_vis",
         rva: 0x0326_1FD0,
-        prologue_mask: &[],
+        prologue_mask: exact_bytes![
+            0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53,
+            0x48, 0x81, 0xEC, 0xF8
+        ],
         subsystem: Subsystem::RayTracing,
     },
     SymbolEntry {
@@ -242,18 +250,23 @@ pub const RETAIL_1_0_2_1_SYMBOLS: &[SymbolEntry] = &[
         prologue_mask: exact_bytes![0x49, 0x89, 0xC8, 0x48, 0x8B, 0x49, 0x10],
         subsystem: Subsystem::Memory,
     },
+    // `.data` BSS global `f32` (uninitialized `0.0f` on disk, live runtime `f32` in `[0.0, 1.0]`),
+    // NOT executable code — wildcard 4-byte span verifies the readable `f32` slot width.
     SymbolEntry {
         id: SymbolId::LetterboxBlend,
         name: "letterbox_blend",
         rva: 0x098C_16CC,
-        prologue_mask: &[],
+        prologue_mask: &[PrologueByte::Wildcard; 4],
         subsystem: Subsystem::Display,
     },
+    // retail 1.0.2.1 .text file_off 0x55C9620: sub rsp, 0x88; vmovaps [rsp+0x70], xmm13
     SymbolEntry {
         id: SymbolId::CullAreaFar,
         name: "cull_area_far",
         rva: 0x055C_A220,
-        prologue_mask: &[],
+        prologue_mask: exact_bytes![
+            0x48, 0x81, 0xEC, 0x88, 0x00, 0x00, 0x00, 0xC5, 0x78, 0x29, 0x6C, 0x24, 0x70
+        ],
         subsystem: Subsystem::Graphics,
     },
     SymbolEntry {
@@ -1164,11 +1177,17 @@ mod tests {
         ));
 
         // Empty prologue mask fails closed rather than passing vacuously.
-        let empty = db.get(SymbolId::XmemSmallTex).unwrap();
-        assert!(!empty.has_verified_prologue());
+        const EMPTY_ENTRY: SymbolEntry = SymbolEntry {
+            id: SymbolId::XmemSmallTex,
+            name: "synthetic_empty",
+            rva: 0x1000,
+            prologue_mask: &[],
+            subsystem: Subsystem::Memory,
+        };
+        assert!(!EMPTY_ENTRY.has_verified_prologue());
         assert!(matches!(
-            db.verify_prologue_slice(&ok_bytes, empty, None),
-            Err(TitleDbError::EmptyPrologue("xmem_small_tex"))
+            db.verify_prologue_slice(&ok_bytes, &EMPTY_ENTRY, None),
+            Err(TitleDbError::EmptyPrologue("synthetic_empty"))
         ));
 
         // Wildcard + TLS tolerance (original gs:[0x58], LARP_TLS_DIRECT gs:[0x1490], legacy thunk).
@@ -1415,5 +1434,70 @@ mod tests {
         assert_eq!(fn2_cpu1::JOB_POOLS_RVA, 0x071B_FD00);
         assert_eq!(fn2_cpu1::JOB_POOL_SIZE, 0x40);
         assert_eq!(fn2_cpu1::JOB_QUEUE_SIZE, 0x6008);
+    }
+
+    #[test]
+    fn all_retail_1_0_2_1_symbols_have_non_empty_prologues() {
+        assert_eq!(RETAIL_1_0_2_1_SYMBOLS.len(), 49);
+        assert!(
+            RETAIL_1_0_2_1_SYMBOLS.iter().all(|s| !s.prologue_mask.is_empty()),
+            "all 49 retail 1.0.2.1 TitleDB entries must carry a non-empty prologue_mask"
+        );
+
+        let db = TitleDb::retail_1_0_2_1();
+
+        let xmem = db.get(SymbolId::XmemSmallTex).unwrap();
+        let xmem_bytes = [0xE8, 0x9B, 0x1A, 0x60, 0x04, 0x4D, 0x89, 0xF8, 0x49, 0x89, 0xC7];
+        assert_eq!(
+            db.verify_prologue_slice(&xmem_bytes, xmem, None).unwrap().bytes_checked,
+            11
+        );
+        let mut xmem_bad = xmem_bytes;
+        xmem_bad[0] = 0x90;
+        assert!(matches!(
+            db.verify_prologue_slice(&xmem_bad, xmem, None),
+            Err(TitleDbError::PrologueMismatch { name: "xmem_small_tex", offset: 0, .. })
+        ));
+
+        let p78 = db.get(SymbolId::P78RtVis).unwrap();
+        let p78_bytes = [
+            0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53,
+            0x48, 0x81, 0xEC, 0xF8,
+        ];
+        assert_eq!(
+            db.verify_prologue_slice(&p78_bytes, p78, None).unwrap().bytes_checked,
+            16
+        );
+        let mut p78_bad = p78_bytes;
+        p78_bad[15] = 0x88;
+        assert!(matches!(
+            db.verify_prologue_slice(&p78_bad, p78, None),
+            Err(TitleDbError::PrologueMismatch { name: "p78_rt_vis", offset: 15, .. })
+        ));
+
+        let cull = db.get(SymbolId::CullAreaFar).unwrap();
+        let cull_bytes = [
+            0x48, 0x81, 0xEC, 0x88, 0x00, 0x00, 0x00, 0xC5, 0x78, 0x29, 0x6C, 0x24, 0x70,
+        ];
+        assert_eq!(
+            db.verify_prologue_slice(&cull_bytes, cull, None).unwrap().bytes_checked,
+            13
+        );
+        let mut cull_bad = cull_bytes;
+        cull_bad[7] = 0xC4;
+        assert!(matches!(
+            db.verify_prologue_slice(&cull_bad, cull, None),
+            Err(TitleDbError::PrologueMismatch { name: "cull_area_far", offset: 7, .. })
+        ));
+
+        // `.data` BSS global `f32`: wildcard 4-byte span accepts any runtime float value,
+        // and rejects shorter slices.
+        let lb = db.get(SymbolId::LetterboxBlend).unwrap();
+        let lb_match = db.verify_prologue_slice(&0.5f32.to_le_bytes(), lb, None).unwrap();
+        assert_eq!((lb_match.bytes_checked, lb_match.wildcards_matched), (4, 4));
+        assert!(matches!(
+            db.verify_prologue_slice(&[0u8; 3], lb, None),
+            Err(TitleDbError::TooShort { name: "letterbox_blend", needed: 4, got: 3 })
+        ));
     }
 }

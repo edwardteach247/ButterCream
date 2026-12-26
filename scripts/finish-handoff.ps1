@@ -4,7 +4,7 @@
     Runs once after all phases in a larger handoff .md / port are completed via Tier 1:
       1. Full workspace unit tests + clippy lints
       2. Tier 2 (Fat-LTO release) OR Tier 3 (2-stage LLVM PGO + ThinLTO-750 release; NO diag build for releases)
-      3. Live Tour-Explosion benchmark + visual PNG capture + Baseline -> After delta table
+      3. Live Tour-Explosion benchmark + visual PNG capture + live ngfx (1440p) & Tracy (infgpu) profiler captures + Baseline -> After delta table
       4. Clean git commit (if needed) + annotated semver git tag
       5. Slim release packaging via $env:BUTTERCREAM_ROOT\Package-ButterCream-Release.bat
          (Buttercream-Win11.zip + ButterCreme-Launcher.zip + manifest.json + HANDOFF-DELTAS.md + RELEASE-NOTES.md)
@@ -55,6 +55,7 @@ param(
     [switch]$SkipClippy,
     [switch]$SkipBuild,
     [switch]$SkipBench,
+    [switch]$SkipProfilers,
     [switch]$SkipCommit,
     [switch]$SkipTag,
     [switch]$SkipPackage,
@@ -73,8 +74,63 @@ $packagerBat = Join-Path $workspaceRoot "Package-ButterCream-Release.bat"
 $mirrorPublishPs1 = Join-Path $workspaceRoot "ButterCream-Launcher\Publish-ForgejoRelease.ps1"
 $pgoScript = Join-Path $repoRoot "scripts\build-pgo.ps1"
 $benchScript = Join-Path $repoRoot "scripts\bench\buttercream-bench.ps1"
+$profileScript = Join-Path $repoRoot "scripts\profile\buttercream-profile.ps1"
 $combinedTourHelper = Join-Path $repoRoot "scripts\bench\new-combined-tour.ps1"
 $deltaLedgerPath = Join-Path $BenchOutRoot "handoff_deltas.md"
+
+function Get-PrimaryGpuVendor {
+    $vendor = "Unknown"
+    try {
+        $gpus = Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue
+        foreach ($g in $gpus) {
+            if ($g.Name -match "NVIDIA") { return "NVIDIA" }
+            if ($g.Name -match "AMD|Radeon") { $vendor = "AMD"; continue }
+            if ($g.Name -match "Intel" -and $vendor -eq "Unknown") { $vendor = "Intel" }
+        }
+    } catch {}
+    return $vendor
+}
+
+function Find-TracyCaptureExe {
+    $roots = @()
+    if ($env:LARP_TRACY_DIR) { $roots += $env:LARP_TRACY_DIR }
+    $roots += @(
+        (Join-Path $repoRoot "bin"),
+        "C:\Tools\Tracy*",
+        "C:\Program Files\Tracy*",
+        "$workspaceRoot\tools\tracy*",
+        "$env:USERPROFILE\Downloads\tracy*"
+    )
+    $cmd = Get-Command "tracy-capture.exe" -ErrorAction SilentlyContinue
+    if ($cmd -and $cmd.Source) { return $cmd.Source }
+    foreach ($r in $roots) {
+        $hit = Get-Item -Path (Join-Path $r "tracy-capture.exe") -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | Select-Object -First 1
+        if ($hit) { return $hit.FullName }
+    }
+    return $null
+}
+
+function Find-NewestProfileRunAfter([string]$OutRoot, [string]$LabelSubstr, [datetime]$SinceUtc) {
+    if (-not (Test-Path -LiteralPath $OutRoot -PathType Container)) { return $null }
+    return (Get-ChildItem -LiteralPath $OutRoot -Directory -ErrorAction SilentlyContinue |
+        Where-Object { $_.LastWriteTimeUtc -ge $SinceUtc.AddSeconds(-2) -and $_.Name -like "*$LabelSubstr*" } |
+        Sort-Object LastWriteTimeUtc -Descending |
+        Select-Object -First 1)
+}
+
+function Build-ProfilerArtifactsMarkdown([int]$TierNum, [array]$Artifacts) {
+    if (-not $Artifacts -or $Artifacts.Count -eq 0) { return "" }
+    $sb = New-Object System.Text.StringBuilder
+    [void]$sb.AppendLine("### Live Tier $TierNum Profiler Captures (NO stale ``Retained from 6.0.0`` reuse)")
+    [void]$sb.AppendLine("")
+    [void]$sb.AppendLine("| Tool | Mode | Status | Artifact |")
+    [void]$sb.AppendLine("| --- | --- | --- | --- |")
+    foreach ($a in $Artifacts) {
+        [void]$sb.AppendLine("| ``$($a.Tool)`` | ``$($a.Mode)`` | $($a.Status) | ``$($a.Path)`` |")
+    }
+    [void]$sb.AppendLine("")
+    return $sb.ToString()
+}
 
 function Find-LatestBaselineRun([string]$OutRoot, [string]$ModeName, [string]$PreferredPreset) {
     if (-not (Test-Path -LiteralPath $OutRoot -PathType Container)) { return $null }
@@ -535,6 +591,12 @@ try {
                 $secMode = if ($PrimaryMode -eq "1440p") { "maxfps" } else { "1440p" }
                 Write-Host "  3.  buttercream-bench.ps1 -Tour explosion -Profile release -Mode $PrimaryMode -CaptureWorld (-BaselineDir) AND -Tour smoke -Mode $secMode"
             }
+            if (-not $SkipProfilers) {
+                $profTourPreview = if ($Tier -eq 3) { "explosion_highway.txt" } else { "explosion" }
+                $gpuPreview = Get-PrimaryGpuVendor
+                $ngfxPreview = if ($gpuPreview -eq "NVIDIA") { "buttercream-profile.ps1 -Tool ngfx -Profile release -Mode 1440p -Tour $profTourPreview" } else { "SKIP (non-NVIDIA GPU: $gpuPreview)" }
+                Write-Host "  3p. Live profiler captures (zero 'Retained from 6.0.0' reuse): $ngfxPreview  AND  buttercream-profile.ps1 -Tool tracy -Profile tracy -Mode infgpu -Tour $profTourPreview -DurationSeconds 30 -Build"
+            }
             Write-Host "  3b. Print Baseline -> After delta table and append to $deltaLedgerPath"
         }
         if (-not $SkipCommit) { Write-Host "  4a. git add -A; git commit (if working tree dirty)" }
@@ -630,11 +692,14 @@ try {
     # [3/6] Benchmarks + Visual PNG Capture (Tour-Explosion stress test) + Baseline -> After Deltas
     $safeSlug = ($HandoffName -replace '[^a-zA-Z0-9._-]', '_')
     $recordedRuns = @()
+    $profilerArtifacts = @()
     $deltaMarkdown = ""
     if (-not $SkipBench) {
+        $profilerTour = "explosion"
         Write-Host "[3/6] Running Tier $Tier Tour-Explosion verification benchmarks..." -ForegroundColor Cyan
         if ($Tier -eq 3) {
             $combinedTour = & $combinedTourHelper -OutPath (Join-Path $BenchOutRoot "explosion_highway.txt")
+            $profilerTour = $combinedTour
             Write-Host "[3/6] Running Tier 3 Tour-Explosion + 3x HighwayGlide (8 scenes, single boot)..." -ForegroundColor Cyan
 
             $lblMax = "$safeSlug-$Tag-maxfps"
@@ -674,6 +739,86 @@ try {
             & $benchScript -Tour smoke -Profile release -Mode $secMode -Cycle $Cycle -Label $lblSec -OutRoot $BenchOutRoot
             if ($LASTEXITCODE -ne 0) { throw "Tier 2 secondary smoke failed (exit $LASTEXITCODE)." }
         }
+
+        if (-not $SkipProfilers) {
+            if (-not (Test-Path -LiteralPath $profileScript -PathType Leaf)) {
+                throw "Missing profiler harness: $profileScript (refusing to reuse stale 6.0.0 captures)."
+            }
+            $profileOutRoot = Join-Path $workspaceRoot "runs\buttercreme-profiles\release-gates\$Tag-tier$Tier"
+            New-Item -ItemType Directory -Path $profileOutRoot -Force | Out-Null
+            $gpuVendor = Get-PrimaryGpuVendor
+
+            Write-Host ""
+            Write-Host "================ LIVE TIER $Tier PROFILER GATE (ngfx + Tracy) ================" -ForegroundColor Cyan
+            Write-Host "  Output Root : $profileOutRoot" -ForegroundColor Gray
+            Write-Host "  GPU Vendor  : $gpuVendor" -ForegroundColor Gray
+            Write-Host "  Policy      : Fresh captures only — stale 'Retained from 6.0.0' numbers are FORBIDDEN." -ForegroundColor Yellow
+
+            if ($gpuVendor -ne "NVIDIA") {
+                Write-Warning "[3p/6] GPU vendor is '$gpuVendor' (non-NVIDIA): gracefully skipping -Tool ngfx (NVIDIA Nsight Graphics)."
+                $profilerArtifacts += [PSCustomObject]@{
+                    Tool   = "ngfx"
+                    Mode   = "1440p"
+                    Status = "SKIPPED (non-NVIDIA: $gpuVendor)"
+                    Path   = "n/a"
+                }
+            } else {
+                $lblNgfx = "$safeSlug-$Tag-ngfx-1440p"
+                $tNgfx = (Get-Date).ToUniversalTime()
+                Write-Host "[3p/6] Capturing live Nsight Graphics GPU Trace (-Tool ngfx -Mode 1440p)..." -ForegroundColor Cyan
+                & $profileScript -Tool ngfx -Profile release -Mode 1440p -Tour $profilerTour -DelaySeconds 55 -Label $lblNgfx -OutRoot $profileOutRoot
+                if ($LASTEXITCODE -ne 0) {
+                    throw "LIVE Tier $Tier ngfx capture failed (exit $LASTEXITCODE). Refusing to fall back to stale 'Retained from 6.0.0' data."
+                }
+                $ngfxDir = Find-NewestProfileRunAfter $profileOutRoot $lblNgfx $tNgfx
+                $ngfxHits = @()
+                if ($ngfxDir) {
+                    $ngfxHits = @(Get-ChildItem -LiteralPath $ngfxDir.FullName -File -ErrorAction SilentlyContinue |
+                        Where-Object { $_.Length -gt 0 -and ($_.Name -match '\.(ngfx.*|gpudump|csv|json)$') })
+                }
+                if (-not $ngfxDir -or $ngfxHits.Count -eq 0) {
+                    throw "LIVE Tier $Tier ngfx capture produced no non-empty trace/export artifact under '$profileOutRoot'. Refusing to reuse stale 'Retained from 6.0.0' data."
+                }
+                $profilerArtifacts += [PSCustomObject]@{
+                    Tool   = "ngfx"
+                    Mode   = "1440p"
+                    Status = "CAPTURED ($($ngfxHits.Count) file(s))"
+                    Path   = $ngfxDir.FullName
+                }
+            }
+
+            $tracyCapExe = Find-TracyCaptureExe
+            if (-not $tracyCapExe) {
+                throw "LIVE Tier $Tier Tracy gate failed: tracy-capture.exe not found (refusing GUI hang or stale 'Retained from 6.0.0' data)."
+            }
+            $tracyBin = Join-Path $repoRoot "target\tracy\larp.exe"
+            if (-not (Test-Path -LiteralPath $tracyBin -PathType Leaf)) {
+                Write-Host "[3p/6] Building target\tracy\larp.exe (--profile tracy --features tracy)..." -ForegroundColor Cyan
+                & cargo build --profile tracy -p larp --features tracy
+                if ($LASTEXITCODE -ne 0) {
+                    throw "LIVE Tier $Tier Tracy binary build failed (exit $LASTEXITCODE)."
+                }
+            }
+            $lblTracy = "$safeSlug-$Tag-tracy-infgpu"
+            $tTracy = (Get-Date).ToUniversalTime()
+            Write-Host "[3p/6] Capturing live Tracy timeline (-Tool tracy -Mode infgpu, 30s)..." -ForegroundColor Cyan
+            & $profileScript -Tool tracy -Profile tracy -Mode infgpu -Tour $profilerTour -DurationSeconds 30 -Build -Label $lblTracy -OutRoot $profileOutRoot
+            if ($LASTEXITCODE -ne 0) {
+                throw "LIVE Tier $Tier Tracy capture failed (exit $LASTEXITCODE). Refusing to fall back to stale 'Retained from 6.0.0' data."
+            }
+            $tracyDir = Find-NewestProfileRunAfter $profileOutRoot $lblTracy $tTracy
+            $tracyTrace = if ($tracyDir) { Join-Path $tracyDir.FullName "trace.tracy" } else { "" }
+            if (-not $tracyDir -or -not (Test-Path -LiteralPath $tracyTrace -PathType Leaf) -or ((Get-Item -LiteralPath $tracyTrace).Length -le 0)) {
+                throw "LIVE Tier $Tier Tracy capture produced no non-empty trace.tracy under '$profileOutRoot'. Refusing to reuse stale 'Retained from 6.0.0' data."
+            }
+            $profilerArtifacts += [PSCustomObject]@{
+                Tool   = "tracy"
+                Mode   = "infgpu"
+                Status = "CAPTURED"
+                Path   = $tracyTrace
+            }
+            Write-Host "======================================================================" -ForegroundColor Cyan
+        }
     }
 
     # [4/6] Clean git commit (if dirty) + annotated semver tag
@@ -701,9 +846,15 @@ try {
         $ErrorActionPreference = $prevEap
     }
 
-    # [4c/6] Record & display Baseline -> After Handoff Deltas
-    if ($recordedRuns.Count -gt 0) {
-        $deltaMarkdown = Build-HandoffDeltaMarkdown -HandoffTitle $HandoffName -ReleaseTag $Tag -CommitSha $headSha -Branch $branchName -TierNum $Tier -SummaryNotes $summaryNotes -Runs $recordedRuns
+    # [4c/6] Record & display Baseline -> After Handoff Deltas (+ live profiler artifact paths)
+    if ($recordedRuns.Count -gt 0 -or $profilerArtifacts.Count -gt 0) {
+        if ($recordedRuns.Count -gt 0) {
+            $deltaMarkdown = Build-HandoffDeltaMarkdown -HandoffTitle $HandoffName -ReleaseTag $Tag -CommitSha $headSha -Branch $branchName -TierNum $Tier -SummaryNotes $summaryNotes -Runs $recordedRuns
+        }
+        $profilerMarkdown = Build-ProfilerArtifactsMarkdown -TierNum $Tier -Artifacts $profilerArtifacts
+        if ($profilerMarkdown) {
+            $deltaMarkdown += $profilerMarkdown
+        }
         if (-not (Test-Path -LiteralPath $BenchOutRoot -PathType Container)) {
             New-Item -ItemType Directory -Path $BenchOutRoot -Force | Out-Null
         }
