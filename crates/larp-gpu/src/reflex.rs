@@ -438,6 +438,11 @@ fn wanted_now() -> u8 {
         return Mode::Off as u8;
     }
     let wanted = promoted(resolved_wanted_raw(WANTED.load(Relaxed)), dlss_fg);
+    let wanted = if wanted == Mode::On as u8 && crate::karma_awake::boost_requested() {
+        Mode::Boost as u8
+    } else {
+        wanted
+    };
     if wanted != Mode::Off as u8 && !fg_needs && !markers_only() && !sleep_enabled() {
         return Mode::Off as u8;
     }

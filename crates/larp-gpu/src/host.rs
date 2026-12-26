@@ -40322,6 +40322,7 @@ impl Meter {
             self.intervals.push(dt_us);
             let (t_ms, draws_delta) = crate::hitch::frame_end(dt_us);
             crate::queue::ahead::note_frame_draws(draws_delta);
+            crate::karma_awake::frame(draws_delta);
             maybe_auto_profiler_capture(draws_delta);
             self.samples.push((t_ms, dt_us, draws_delta));
         }

@@ -1411,6 +1411,8 @@ pub(crate) struct State {
     /// What stands in a list's place while [`State::stand`] has it: a list
     /// is taken out and put back by its pointer, at every bind of a table.
     lent: Option<Box<Built>>,
+    /// The stage being bound is shown no shadows of the frame before (`crate::oldshadows`).
+    no_old_shadows: bool,
     /// Single dynamic slots the list took and has not used yet, and the
     /// title heap they are of.
     singles: (usize, Vec<u32>),
@@ -5701,6 +5703,7 @@ impl State {
             built_pool,
             built_pool_bytes,
             lent,
+            no_old_shadows,
             singles,
             byte_views,
             const_views,
@@ -5776,6 +5779,7 @@ impl State {
         *hud_radar_group = 0;
         *ui_halved = false;
         *cull_chain_dispatched = false;
+        *no_old_shadows = false;
         *pipeline = 0;
         *heaps = HeapPair([0; 2]);
         graphics.reuse();
@@ -8829,10 +8833,14 @@ impl State {
                                 compute,
                                 stores: stage_stores,
                             };
+                            self.no_old_shadows = stage.old_shadows && crate::oldshadows::passed_over();
                             let view = self.table_lists(&call, &mut bctx);
+                            let passed_old_shadows = self.no_old_shadows;
+                            self.no_old_shadows = false;
                             if let Some(_v) = view {
                                 #[cfg(not(feature = "diagnostics"))]
                                 if cache_ways > 0
+                                    && !passed_old_shadows
                                     && let Some(ref now) = bctx.stage_counts
                                 {
                                     self.populate_stage_bind_cache(&StageBindCacheInsert {
@@ -13064,7 +13072,8 @@ impl State {
         }
         let needs_strip = strip_packed && built.has_packed_shift;
         let pack_t252 = packed_t252_fast();
-        if !needs_strip && twins.is_empty() && viewed.is_empty() && reach as usize <= len && frame_word.is_none() {
+        let passed_over = self.no_old_shadows && compute && slot == crate::oldshadows::TABLE;
+        if !passed_over && !needs_strip && twins.is_empty() && viewed.is_empty() && reach as usize <= len && frame_word.is_none() {
             let c = built.chunk;
             if chunk_state.0 == 0 {
                 chunk_state.0 = c;
@@ -13072,7 +13081,8 @@ impl State {
                 chunk_state.1 = false;
             }
             starts.push(Placed { slot, source: Source::table(at), len: len as u32, chunk: c, offset: built.offset });
-        } else if twins.is_empty()
+        } else if !passed_over
+            && twins.is_empty()
             && frame_word.is_none()
             && reach as usize <= len
             && (viewed.is_empty() || bytes_len <= 64)
@@ -13152,7 +13162,14 @@ impl State {
                 }
                 crate::frameword::WATCH.placed(index.is_some());
             }
-            if !had_frame_word && twins.is_empty() && (needs_strip || !viewed.is_empty()) && reach as usize <= len && (viewed.is_empty() || bytes_len <= 64) {
+            if passed_over {
+                for k in crate::oldshadows::HISTORY {
+                    if let Some(w) = words.get_mut(start + k as usize) {
+                        *w = host.title_null();
+                    }
+                }
+            }
+            if !passed_over && !had_frame_word && twins.is_empty() && (needs_strip || !viewed.is_empty()) && reach as usize <= len && (viewed.is_empty() || bytes_len <= 64) {
                 let (chunk, offset, _) = self.put(list, heap_key, host, &words[start..start + len])?;
                 let b = self.built_existing_mut(compute, at);
                 b.slot_words.clear();

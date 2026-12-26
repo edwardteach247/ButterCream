@@ -1558,6 +1558,8 @@ pub(crate) struct Stage {
     /// (`larp_shader::emit::sites::listed`) and binds no host structure
     /// view: what `crate::rt::walks_bound` is told of at each bind.
     pub(crate) walks_listed: bool,
+    /// Reads local-light RT shadows of the previous frame (`crate::oldshadows`).
+    pub(crate) old_shadows: bool,
     /// Its replacement picks structures from the view heap
     /// (`crate::shader_replace::heap_structures`): each bind keeps what the
     /// heap's structure slots show (`crate::rt::heap_structures`).
@@ -3760,6 +3762,7 @@ impl HostPipeline {
                             walks_listed: !translated.replaced
                                 && !t.root_srvs.iter().any(|&s| larp_shader::emit::sites::is_rtas_slot(s))
                                 && u64::from_str_radix(&shader.hash, 16).is_ok_and(larp_shader::emit::sites::listed),
+                            old_shadows: crate::oldshadows::is_tracer(&shader.hash),
                             heap_structures: !stage_fallback
                                 && uses_heap_structures(&shader.hash, translated.replaced, &t.root_srvs),
                             quad,
@@ -4325,6 +4328,7 @@ impl HostPipeline {
                                         .any(|&s| larp_shader::emit::sites::is_rtas_slot(s))
                                     && u64::from_str_radix(&shader.hash, 16)
                                         .is_ok_and(larp_shader::emit::sites::listed),
+                                old_shadows: crate::oldshadows::is_tracer(&shader.hash),
                                 heap_structures: !stage_fallback
                                     && uses_heap_structures(
                                         &shader.hash,

@@ -79,6 +79,9 @@ pub(super) fn slim() -> Slim {
                  left out while no replacement in use reads them (positions)"
             );
         }
+        if !slim.compact {
+            crate::rrraw::state::note_own_compaction_off();
+        }
         slim
     })
 }
