@@ -62,6 +62,10 @@ pub struct GrcFlushCounters {
     pub grc_flush_verified: AtomicU64,
     pub grc_flush_mismatches: AtomicU64,
     pub grc_flush_native_draws: AtomicU64,
+    pub flush_verify_gfx_checked: AtomicU64,
+    pub flush_verify_cmp_checked: AtomicU64,
+    pub flush_verify_mismatches: AtomicU64,
+    pub direct_sm66_draws_dispatched: AtomicU64,
     pub table_fill_verified: AtomicU64,
     pub table_fill_mismatches: AtomicU64,
     pub table_fill_pending_skipped: AtomicU64,
@@ -90,6 +94,10 @@ impl GrcFlushCounters {
             grc_flush_verified: AtomicU64::new(0),
             grc_flush_mismatches: AtomicU64::new(0),
             grc_flush_native_draws: AtomicU64::new(0),
+            flush_verify_gfx_checked: AtomicU64::new(0),
+            flush_verify_cmp_checked: AtomicU64::new(0),
+            flush_verify_mismatches: AtomicU64::new(0),
+            direct_sm66_draws_dispatched: AtomicU64::new(0),
             table_fill_verified: AtomicU64::new(0),
             table_fill_mismatches: AtomicU64::new(0),
             table_fill_pending_skipped: AtomicU64::new(0),
@@ -114,6 +122,10 @@ impl GrcFlushCounters {
             grc_flush_verified: self.grc_flush_verified.load(Ordering::Relaxed),
             grc_flush_mismatches: self.grc_flush_mismatches.load(Ordering::Relaxed),
             grc_flush_native_draws: self.grc_flush_native_draws.load(Ordering::Relaxed),
+            flush_verify_gfx_checked: self.flush_verify_gfx_checked.load(Ordering::Relaxed),
+            flush_verify_cmp_checked: self.flush_verify_cmp_checked.load(Ordering::Relaxed),
+            flush_verify_mismatches: self.flush_verify_mismatches.load(Ordering::Relaxed),
+            direct_sm66_draws_dispatched: self.direct_sm66_draws_dispatched.load(Ordering::Relaxed),
             table_fill_verified: self.table_fill_verified.load(Ordering::Relaxed),
             table_fill_mismatches: self.table_fill_mismatches.load(Ordering::Relaxed),
             table_fill_pending_skipped: self.table_fill_pending_skipped.load(Ordering::Relaxed),
@@ -133,6 +145,10 @@ impl GrcFlushCounters {
         s.grc_flush_verified
             .saturating_add(s.grc_flush_mismatches)
             .saturating_add(s.grc_flush_native_draws)
+            .saturating_add(s.flush_verify_gfx_checked)
+            .saturating_add(s.flush_verify_cmp_checked)
+            .saturating_add(s.flush_verify_mismatches)
+            .saturating_add(s.direct_sm66_draws_dispatched)
             .saturating_add(s.table_fill_verified)
             .saturating_add(s.table_fill_mismatches)
             .saturating_add(s.bindless_persistent_slots)
@@ -160,6 +176,10 @@ pub struct GrcFlushStatsSnapshot {
     pub grc_flush_verified: u64,
     pub grc_flush_mismatches: u64,
     pub grc_flush_native_draws: u64,
+    pub flush_verify_gfx_checked: u64,
+    pub flush_verify_cmp_checked: u64,
+    pub flush_verify_mismatches: u64,
+    pub direct_sm66_draws_dispatched: u64,
     pub table_fill_verified: u64,
     pub table_fill_mismatches: u64,
     pub table_fill_pending_skipped: u64,
@@ -555,6 +575,44 @@ pub unsafe fn compare_fill(
                     continue;
                 }
             }
+            // Skip entries left unresolved because the caller supplied no null/RT fallback table
+            // pointer for an empty or zero-descriptor view slot.
+            let object = unsafe {
+                context
+                    .add(group.slots_off + slot * 8)
+                    .cast::<*const u8>()
+                    .read_unaligned()
+            };
+            if object.is_null() {
+                let shape = null_descriptor_shape_index(
+                    word,
+                    fill.shape_flag,
+                    fill.shape_shift,
+                    fill.shape_mask,
+                    group.nulls_len,
+                );
+                let rt_idx = shape.min(NULL_RT_STRUCTURE_SLOTS - 1);
+                let has_rt = !fill.rt_null_ptrs[rt_idx].is_null()
+                    && ((group.nulls_len == NULL_RT_STRUCTURE_SLOTS && (word & fill.shape_flag) != 0)
+                        || group.null_ptrs.is_null()
+                        || group.nulls_len == 0);
+                if !has_rt && (group.null_ptrs.is_null() || group.nulls_len == 0) {
+                    continue;
+                }
+            } else {
+                let raw_desc = unsafe {
+                    object
+                        .add(group.view_desc_off)
+                        .cast::<*const u8>()
+                        .read_unaligned()
+                };
+                if raw_desc.is_null() {
+                    let (rt_idx, _) = null_srv_for_zero_addr(slot as u32, 0);
+                    if fill.rt_null_ptrs[rt_idx].is_null() {
+                        continue;
+                    }
+                }
+            }
             let pos = ((word >> fill.position_shift) & fill.position_mask) as usize;
             let byte_off = pos * DESCRIPTOR_BYTES;
             let theirs = unsafe { std::slice::from_raw_parts(engine_dst.add(byte_off), DESCRIPTOR_BYTES) };
@@ -805,7 +863,9 @@ impl FlushLayout {
                 after_signature: 0,
                 after_signature_op142: 0,
                 compute_reset: 0x0000_03FF_FFFD_FFFF,
-                compute_after_signature: 0x70,
+                // Retail `render.rs:2228` ORs `0x70` into `root_sig_dirty_off` (`+4` upper dword:
+                // bits 36..=38 = `root_read | root_write | root_constants`).
+                compute_after_signature: 0x70u64 << 32,
             },
             draw: DrawFields {
                 list: 0x127C8,
@@ -1200,6 +1260,21 @@ pub fn draw_state_windows(layout: &FlushLayout) -> [ContextWindow; 13] {
     ]
 }
 
+/// Returns only verified non-zero `draw_state` shadow windows so uncaptured
+/// `0`-offset fields in [`FlushLayout::retail_1_0_2_1`] never shadow `ctx + 0`.
+pub fn draw_state_windows_verified(layout: &FlushLayout) -> ([ContextWindow; MAX_SHADOW_WINDOWS], usize) {
+    let all = draw_state_windows(layout);
+    let mut out = [ContextWindow::default(); MAX_SHADOW_WINDOWS];
+    let mut len = 0usize;
+    for w in all {
+        if w.offset != 0 && w.size != 0 && len < MAX_SHADOW_WINDOWS {
+            out[len] = w;
+            len += 1;
+        }
+    }
+    (out, len)
+}
+
 pub fn compute_wide_windows(layout: &FlushLayout) -> [ContextWindow; 6] {
     let d = &layout.draw;
     [
@@ -1526,7 +1601,7 @@ fn emit_root_arguments(
     let d = &layout.draw;
     let m = &layout.masks;
     if (mask & m.root_read) != 0 {
-        let count = read_unaligned_copy::<u8>(program, fields.read_count) as usize;
+        let count = (read_unaligned_copy::<u8>(program, fields.read_count) as usize).min(8);
         let base_root = read_unaligned_copy::<u8>(program, fields.read_root) as u16;
         let arr_off = if compute { d.compute_read } else { d.draw_read };
         for i in 0..count {
@@ -1539,7 +1614,7 @@ fn emit_root_arguments(
         }
     }
     if (mask & m.root_write) != 0 {
-        let count = read_unaligned_copy::<u8>(program, fields.write_count) as usize;
+        let count = (read_unaligned_copy::<u8>(program, fields.write_count) as usize).min(8);
         let base_root = read_unaligned_copy::<u8>(program, fields.write_root) as u16;
         let arr_off = if compute { d.compute_write } else { d.draw_write };
         for i in 0..count {
@@ -1552,7 +1627,7 @@ fn emit_root_arguments(
         }
     }
     if (mask & m.root_constants) != 0 {
-        let count = read_unaligned_copy::<u8>(program, fields.constants_count) as usize;
+        let count = (read_unaligned_copy::<u8>(program, fields.constants_count) as usize).min(64);
         if count != 0 {
             let root = read_unaligned_copy::<u8>(program, fields.constants_root) as u16;
             let mut raw = vec![0u8; count * 4];
@@ -1604,7 +1679,9 @@ pub fn build_pipeline_key(layout: &FlushLayout, ctx: &ContextShadow) -> [u8; PIP
 /// `draw_state` must delegate to the engine.
 #[inline]
 pub fn draw_state_needs_engine(layout: &FlushLayout, ctx: &ContextShadow, mask: u64) -> bool {
-    (mask & layout.masks.targets) != 0 && ctx.get_u8(layout.draw.track_active) == 1
+    layout.draw.track_active != 0
+        && (mask & layout.masks.targets) != 0
+        && ctx.get_u8(layout.draw.track_active) == 1
 }
 
 /// Decoder 1/4: `grcContext::Flush` graphics bindings (`SymbolId::GrcFlushDrawBindings`).
@@ -1687,29 +1764,33 @@ pub fn decode_draw_state(
     }
 
     // Topology (fan / quad emulation matches RAGE).
-    let topo = ctx.get_u8(d.topology);
-    if topo != ctx.get_u8(d.topology_applied) {
-        ctx.put_u8(d.topology_applied, topo);
-        let emulated = topo == o.topology_fan || topo == o.topology_quads;
-        sink.emit(FlushCommand::Topology(u32::from(if emulated {
-            o.topology_emulated
-        } else {
-            topo
-        })));
+    if d.topology != 0 && d.topology_applied != 0 {
+        let topo = ctx.get_u8(d.topology);
+        if topo != ctx.get_u8(d.topology_applied) {
+            ctx.put_u8(d.topology_applied, topo);
+            let emulated = topo == o.topology_fan || topo == o.topology_quads;
+            sink.emit(FlushCommand::Topology(u32::from(if emulated {
+                o.topology_emulated
+            } else {
+                topo
+            })));
+        }
     }
 
     // Op126 (no dirty bit; compared directly with applied).
-    let op126 = ctx.get_u32(d.op126);
-    if ((op126 ^ ctx.get_u32(d.op126_applied)) & o.op126_compare) != 0 {
-        let pair = [
-            (op126 >> o.op126_shift_a) & o.op126_mask,
-            (op126 >> o.op126_shift_b) & o.op126_mask,
-        ];
-        sink.emit(FlushCommand::Op126 {
-            value: op126 & o.op126_mask,
-            pair,
-        });
-        ctx.put_u32(d.op126_applied, op126);
+    if d.op126 != 0 && d.op126_applied != 0 && o.op126_compare != 0 {
+        let op126 = ctx.get_u32(d.op126);
+        if ((op126 ^ ctx.get_u32(d.op126_applied)) & o.op126_compare) != 0 {
+            let pair = [
+                (op126 >> o.op126_shift_a) & o.op126_mask,
+                (op126 >> o.op126_shift_b) & o.op126_mask,
+            ];
+            sink.emit(FlushCommand::Op126 {
+                value: op126 & o.op126_mask,
+                pair,
+            });
+            ctx.put_u32(d.op126_applied, op126);
+        }
     }
 
     // Pipeline state & root signature + op75.
@@ -1724,12 +1805,18 @@ pub fn decode_draw_state(
             let found = engine.pipeline_lookup(ctx.live_ptr(), &key, wait);
             ctx.put_u64(d.applied_pipeline, found as u64);
             if !found.is_null() {
-                let raw_rec = read_unaligned_copy::<u64>(found, o.pipeline_record);
+                let raw_rec = if o.pipeline_record != 0 {
+                    read_unaligned_copy::<u64>(found, o.pipeline_record)
+                } else {
+                    0
+                };
                 record = engine.pipeline_record(ctx.live_ptr(), raw_rec, d.pipeline);
                 ctx.put_u64(d.pipeline, record);
-                let obj = read_unaligned_copy::<*const u8>(found, o.pipeline_object);
-                if !obj.is_null() {
-                    signature = read_unaligned_copy::<u64>(obj, o.object_signature);
+                if o.pipeline_object != 0 && o.object_signature != 0 {
+                    let obj = read_unaligned_copy::<*const u8>(found, o.pipeline_object);
+                    if !obj.is_null() {
+                        signature = read_unaligned_copy::<u64>(obj, o.object_signature);
+                    }
                 }
             }
             emit_pso = true;
@@ -1737,7 +1824,11 @@ pub fn decode_draw_state(
     } else if given != ctx.get_u64(d.applied_pipeline) {
         signature = read_unaligned_copy::<u64>(program, o.draw_program.signature);
         ctx.put_u64(d.applied_pipeline, given);
-        let raw_rec = read_unaligned_copy::<u64>(given as *const u8, o.pipeline_record);
+        let raw_rec = if o.pipeline_record != 0 {
+            read_unaligned_copy::<u64>(given as *const u8, o.pipeline_record)
+        } else {
+            0
+        };
         record = engine.pipeline_record(ctx.live_ptr(), raw_rec, d.pipeline);
         ctx.put_u64(d.pipeline, record);
         emit_pso = true;
@@ -1754,16 +1845,20 @@ pub fn decode_draw_state(
             mask |= m.after_signature;
         } else {
             mask |= m.after_signature_op142;
-            ctx.put_u64(d.op142_applied, u64::MAX);
+            if d.op142_applied != 0 {
+                ctx.put_u64(d.op142_applied, u64::MAX);
+            }
         }
-        let shared = read_unaligned_copy::<*const u8>(program, o.draw_shared);
-        let op75 = u8::from(
-            !shared.is_null()
-                && (read_unaligned_copy::<u8>(shared, o.shared_flags) & o.shared_op75) != 0,
-        );
-        if ctx.get_u8(d.op75_applied) != op75 {
-            sink.emit(FlushCommand::Op75(u32::from(op75)));
-            ctx.put_u8(d.op75_applied, op75);
+        if o.draw_shared != 0 && d.op75_applied != 0 {
+            let shared = read_unaligned_copy::<*const u8>(program, o.draw_shared);
+            let op75 = u8::from(
+                !shared.is_null()
+                    && (read_unaligned_copy::<u8>(shared, o.shared_flags) & o.shared_op75) != 0,
+            );
+            if ctx.get_u8(d.op75_applied) != op75 {
+                sink.emit(FlushCommand::Op75(u32::from(op75)));
+                ctx.put_u8(d.op75_applied, op75);
+            }
         }
     }
 
@@ -1816,14 +1911,14 @@ pub fn decode_draw_state(
     }
 
     // Stencil ref.
-    if (mask & m.stencil) != 0 {
+    if (mask & m.stencil) != 0 && d.stencil_applied != 0 {
         let s = ctx.get_u32(d.stencil);
         ctx.put_u32(d.stencil_applied, s);
         sink.emit(FlushCommand::StencilRef(s));
     }
 
     // Op142.
-    if (mask & m.op142) != 0 {
+    if (mask & m.op142) != 0 && d.op142_applied != 0 {
         let v = ctx.get_u64(d.op142);
         if ctx.get_u64(d.op142_applied) != v {
             ctx.put_u64(d.op142_applied, v);
@@ -1832,7 +1927,7 @@ pub fn decode_draw_state(
     }
 
     // Blend factor.
-    if (mask & m.blend) != 0 {
+    if (mask & m.blend) != 0 && d.blend_applied != 0 {
         let factor = [
             ctx.get_f32(d.blend),
             ctx.get_f32(d.blend + 4),
@@ -1844,7 +1939,7 @@ pub fn decode_draw_state(
     }
 
     // Render targets + depth target.
-    if (mask & m.targets) != 0 {
+    if (mask & m.targets) != 0 && o.view_handle != 0 && o.view_resource != 0 {
         let count = ctx.get_u32(d.color_count).min(8) as usize;
         let mut colors = Vec::with_capacity(count);
         for i in 0..count {
@@ -1854,14 +1949,14 @@ pub fn decode_draw_state(
             }
             colors.push(read_unaligned_copy::<u64>(view, o.view_handle));
             let res = read_unaligned_copy::<u64>(view, o.view_resource);
-            if engine.resource_tracked(res) {
+            if engine.resource_tracked(res) && d.emitted_any != 0 {
                 ctx.put_u8(d.emitted_any, 1);
             }
         }
         let dsv_view = ctx.get_u64(d.depth_target) as *const u8;
         let depth = if !dsv_view.is_null() {
             let res = read_unaligned_copy::<u64>(dsv_view, o.view_resource);
-            if engine.resource_tracked(res) {
+            if engine.resource_tracked(res) && d.emitted_any != 0 {
                 ctx.put_u8(d.emitted_any, 1);
             }
             Some(read_unaligned_copy::<u64>(dsv_view, o.view_handle))
@@ -1872,12 +1967,14 @@ pub fn decode_draw_state(
         if (mask & m.targets_emit) != 0 {
             sink.emit(FlushCommand::Targets { colors, depth });
         }
-        let ks = ctx.get_u16(d.key_state);
-        ctx.put_u16(d.key_state_applied, ks);
+        if d.key_state_applied != 0 {
+            let ks = ctx.get_u16(d.key_state);
+            ctx.put_u16(d.key_state_applied, ks);
+        }
     }
 
     // Depth bounds.
-    if (mask & m.depth_bounds) != 0 {
+    if (mask & m.depth_bounds) != 0 && d.depth_bounds_applied != 0 {
         let state = ctx.get_u16(d.key_state);
         let pair = engine.depth_bounds_for_state(state, ctx.get_u64(d.depth_bounds));
         let min = f32::from_bits(pair as u32);
@@ -1891,7 +1988,7 @@ pub fn decode_draw_state(
     }
 
     // Scissor clamped to truncated viewport bounds.
-    if (mask & m.scissor) != 0 {
+    if (mask & m.scissor) != 0 && d.scissor_applied != 0 {
         let vx = ctx.get_f32(d.viewport);
         let vy = ctx.get_f32(d.viewport + 4);
         let vw = ctx.get_f32(d.viewport + 8);
@@ -1925,7 +2022,7 @@ pub fn decode_draw_state(
     }
 
     // Viewport.
-    if (mask & m.viewport) != 0 {
+    if (mask & m.viewport) != 0 && d.viewport_applied != 0 {
         sink.emit(FlushCommand::Viewport(ViewportIr {
             top_left_x: ctx.get_f32(d.viewport),
             top_left_y: ctx.get_f32(d.viewport + 4),
@@ -2295,14 +2392,14 @@ pub fn decode_draw_bindings_fast(
     }
     let p = &o.draw_program;
     if (mask & m.root_read) != 0 {
-        let count = read_unaligned_copy::<u8>(program, p.read_count) as usize;
+        let count = (read_unaligned_copy::<u8>(program, p.read_count) as usize).min(8);
         let base_root = read_unaligned_copy::<u8>(program, p.read_root) as u16;
         for i in 0..count {
             sink.set_root_read_view(false, base_root + i as u16, ctx.get_u64(d.draw_read + i * 8));
         }
     }
     if (mask & m.root_write) != 0 {
-        let count = read_unaligned_copy::<u8>(program, p.write_count) as usize;
+        let count = (read_unaligned_copy::<u8>(program, p.write_count) as usize).min(8);
         let base_root = read_unaligned_copy::<u8>(program, p.write_root) as u16;
         for i in 0..count {
             sink.set_root_write_view(
@@ -2313,7 +2410,7 @@ pub fn decode_draw_bindings_fast(
         }
     }
     if (mask & m.root_constants) != 0 {
-        let count = read_unaligned_copy::<u8>(program, p.constants_count) as usize;
+        let count = (read_unaligned_copy::<u8>(program, p.constants_count) as usize).min(64);
         if count != 0 {
             let root = read_unaligned_copy::<u8>(program, p.constants_root) as u16;
             if let Some(words) = scratch.read_root_constants_inline(ctx, d.draw_constants, count) {
@@ -2357,6 +2454,29 @@ pub fn verify_flush_equivalence(
     }
     stats.grc_flush_verified.fetch_add(1, Ordering::Relaxed);
     Ok(())
+}
+
+/// Typed wrapper over [`verify_flush_equivalence`] updating per-lane Stage 0
+/// counters (`flush_verify_gfx_checked`, `flush_verify_cmp_checked`, and
+/// `flush_verify_mismatches`) for `N == 0` graphics and `N == 1` compute.
+pub fn verify_flush_equivalence_typed(
+    compute: bool,
+    shadow: &ContextShadow,
+    engine_cmds: &[FlushCommand],
+    our_cmds: &[FlushCommand],
+    stats: &GrcFlushCounters,
+) -> Result<(), String> {
+    let res = verify_flush_equivalence(shadow, engine_cmds, our_cmds, stats);
+    if res.is_ok() {
+        if compute {
+            stats.flush_verify_cmp_checked.fetch_add(1, Ordering::Relaxed);
+        } else {
+            stats.flush_verify_gfx_checked.fetch_add(1, Ordering::Relaxed);
+        }
+    } else {
+        stats.flush_verify_mismatches.fetch_add(1, Ordering::Relaxed);
+    }
+    res
 }
 
 // ============================================================================
@@ -2904,6 +3024,72 @@ mod tests {
         assert_eq!((entries, unresolved), (2, 0));
         assert_eq!(&dst[0..32], &d_rt[4]);
         assert_eq!(&dst[32..64], &d_rt[3]);
+    }
+
+    #[test]
+    fn verify_flush_equivalence_typed_tracks_gfx_cmp_and_retail_windows_skip_zero() {
+        let retail = FlushLayout::retail_1_0_2_1();
+        assert_eq!(retail.masks.compute_after_signature, 0x70u64 << 32);
+        let (wins, win_len) = draw_state_windows_verified(&retail);
+        assert!(win_len > 0);
+        for w in &wins[..win_len] {
+            assert_ne!(w.offset, 0);
+            assert_ne!(w.size, 0);
+        }
+
+        let mut mem = [0u8; 64];
+        let stats = GrcFlushCounters::new();
+        let shadow = ContextShadow::live(mem.as_mut_ptr());
+        let gfx_cmds = [FlushCommand::Table {
+            compute: false,
+            root: 1,
+            handle: 0x1234,
+        }];
+        let cmp_cmds = [FlushCommand::Table {
+            compute: true,
+            root: 0,
+            handle: 0x5678,
+        }];
+        let bad_cmds = [FlushCommand::Table {
+            compute: true,
+            root: 0,
+            handle: 0x9999,
+        }];
+
+        assert!(verify_flush_equivalence_typed(false, &shadow, &gfx_cmds, &gfx_cmds, &stats).is_ok());
+        assert!(verify_flush_equivalence_typed(true, &shadow, &cmp_cmds, &cmp_cmds, &stats).is_ok());
+        assert!(verify_flush_equivalence_typed(true, &shadow, &cmp_cmds, &bad_cmds, &stats).is_err());
+
+        let snap = stats.snapshot(0);
+        assert_eq!(snap.flush_verify_gfx_checked, 1);
+        assert_eq!(snap.flush_verify_cmp_checked, 1);
+        assert_eq!(snap.flush_verify_mismatches, 1);
+        assert_eq!(snap.grc_flush_verified, 2);
+        assert_eq!(snap.grc_flush_mismatches, 1);
+
+        // `compare_fill` skips unresolved null entries when no null/RT table is supplied
+        // while still verifying non-null descriptors byte-for-byte.
+        let d_srv = [0x44u8; DESCRIPTOR_BYTES];
+        let mut view_srv = [0u8; 0x40];
+        write_u64(&mut view_srv, 0x18, d_srv.as_ptr() as u64);
+        let fill = TableFillLayout::retail_1_0_2_1_gfx(
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null(),
+        );
+        let mut ctx = vec![0u8; 0x13000];
+        write_u64(&mut ctx, 0x0040 + 8, view_srv.as_ptr() as u64);
+        let mut table = vec![0u8; 0x18 + 2 * 4];
+        table[0x0B] = 2;
+        write_u32(&mut table, 0x18, (0 << 16) | 1);
+        write_u32(&mut table, 0x18 + 4, (1 << 16) | 2); // null slot, no null_ptrs
+        let block = unsafe { ctx.as_mut_ptr().add(fill.list_block_off) };
+        let mut engine_dst = vec![0xEEu8; 2 * DESCRIPTOR_BYTES];
+        engine_dst[0..32].copy_from_slice(&d_srv);
+        let cmp = unsafe { compare_fill(&fill, block, table.as_ptr(), engine_dst.as_ptr(), &stats) };
+        assert_eq!(cmp.same, 1);
+        assert_eq!(cmp.different, 0);
+        assert_eq!(cmp.still_pending, 1);
     }
 
 }
