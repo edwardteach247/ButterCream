@@ -13,6 +13,7 @@ blake3.workspace = true
 clap.workspace = true
 iced-x86.workspace = true
 larp-pe.workspace = true
+larp-titledb.workspace = true
 memchr.workspace = true
 walkdir.workspace = true
 

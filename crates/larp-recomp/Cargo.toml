@@ -9,6 +9,7 @@ publish.workspace = true
 
 [dependencies]
 larp-loader.workspace = true
+larp-titledb.workspace = true
 tracing.workspace = true
 
 [target.'cfg(windows)'.dependencies]

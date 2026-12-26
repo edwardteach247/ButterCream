@@ -11,6 +11,7 @@ publish.workspace = true
 larp-core.workspace = true
 larp-gpu.workspace = true
 larp-loader.workspace = true
+larp-titledb.workspace = true
 larp-pe.workspace = true
 larp-formats.workspace = true
 larp-game.workspace = true
