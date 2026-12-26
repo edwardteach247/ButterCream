@@ -103,15 +103,20 @@ fn natives(root: &Path) {
     let src = root.join("shaders").join("native");
     let check_hdr = src.join("native_check.hlsli");
     let heap_hdr = root.join("shaders").join("replace").join("view_heap_layout.hlsli");
-    println!("cargo:rerun-if-changed={}", src.display());
-    println!("cargo:rerun-if-changed={}", check_hdr.display());
-    println!("cargo:rerun-if-changed={}", heap_hdr.display());
+    if src.is_dir() {
+        println!("cargo:rerun-if-changed={}", src.display());
+    }
+    if check_hdr.is_file() {
+        println!("cargo:rerun-if-changed={}", check_hdr.display());
+    }
+    if heap_hdr.is_file() {
+        println!("cargo:rerun-if-changed={}", heap_hdr.display());
+    }
     println!("cargo:rerun-if-env-changed=DXC");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         std::fs::write(&table, "pub(crate) static PROGRAMS: &[(&str, &str, u32, &[u8])] = &[];\n").expect("native table");
         return;
     }
-    let dxc = native_dxc();
     let dir = out.join("native");
     std::fs::create_dir_all(&dir).expect("OUT_DIR/native");
     let mut names: Vec<PathBuf> = std::fs::read_dir(&src)
@@ -192,6 +197,7 @@ fn natives(root: &Path) {
 
     let to_build: Vec<&Job> = jobs.iter().filter(|(fresh, _)| !*fresh).map(|(_, j)| j).collect();
     if !to_build.is_empty() {
+        let dxc = native_dxc();
         let workers = std::thread::available_parallelism().map_or(4, |n| n.get()).min(to_build.len()).max(1);
         let next = std::sync::atomic::AtomicUsize::new(0);
         std::thread::scope(|s| {
@@ -296,7 +302,6 @@ fn fgcar_passes(here: &Path) {
         latest
     }
     let src_mtime = max_mtime(&ffx_root);
-    let compiler = native_dxc();
     let to_build: Vec<_> = PASSES
         .iter()
         .filter(|&&(name, _, _)| {
@@ -312,6 +317,7 @@ fn fgcar_passes(here: &Path) {
     if to_build.is_empty() {
         return;
     }
+    let compiler = native_dxc();
     let failed: Vec<String> = std::thread::scope(|scope| {
         let jobs: Vec<_> = to_build
             .into_iter()

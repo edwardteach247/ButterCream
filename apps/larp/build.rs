@@ -723,9 +723,8 @@ fn replacements() {
     std::fs::create_dir_all(&out).unwrap_or_else(|e| panic!("{}: {e}", out.display()));
     let mut include = modified(&manifest_dir.join("build.rs"));
     newest_include(&shaders, &mut include);
-    let primary_dxc = dxc();
-    let compiler_6_10 = dxc_6_10(&primary_dxc);
-    let mut compiler: Option<PathBuf> = Some(primary_dxc);
+    let mut compiler: Option<PathBuf> = None;
+    let mut compiler_6_10: Option<Option<PathBuf>> = None;
     let mut warned_no_6_10 = false;
     let mut failed: Vec<String> = Vec::new();
     let mut jobs: Vec<CompileJob> = Vec::new();
@@ -1042,7 +1041,11 @@ fn replacements() {
         }
         // P7: optional SM 6.10 dual-target build for RT shaders using CommittedTriangleObjectPositions.
         if profile == "cs_6_6" && source.contains("CommittedTriangleObjectPositions") {
-            if compiler_6_10.is_some() {
+            let resolved_6_10 = compiler_6_10.get_or_insert_with(|| {
+                let primary = compiler.get_or_insert_with(dxc);
+                dxc_6_10(primary)
+            });
+            if resolved_6_10.is_some() {
                 let mut queue_6_10 = |base_out: PathBuf, defs: &'static [&'static str]| {
                     for (dir, wide) in [(base_out.join("6_10"), false), (base_out.join("heap-2097152").join("6_10"), true)] {
                         if wide && !uses_layout {
@@ -1145,13 +1148,14 @@ fn replacements() {
     }
     if !jobs.is_empty() {
         let dxc_path = compiler.get_or_insert_with(dxc).clone();
+        let resolved_6_10 = compiler_6_10.unwrap_or(None);
         let workers = std::thread::available_parallelism().map_or(4, |n| n.get()).min(jobs.len()).clamp(1, 8);
         let next = std::sync::atomic::AtomicUsize::new(0);
         let errs = std::sync::Mutex::new(Vec::<String>::new());
         std::thread::scope(|s| {
             for _ in 0..workers {
                 let dxc_path = &dxc_path;
-                let compiler_6_10 = &compiler_6_10;
+                let resolved_6_10 = &resolved_6_10;
                 let sources = &sources;
                 let jobs = &jobs;
                 let next = &next;
@@ -1160,7 +1164,7 @@ fn replacements() {
                     let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let Some((from, to, profile, heap_size, tier, ieee_strict, enable_16bit, defines)) = jobs.get(i) else { break };
                     let tool = match tier {
-                        CompilerTier::Sm6_10 => compiler_6_10.as_deref().unwrap_or(dxc_path.as_path()),
+                        CompilerTier::Sm6_10 => resolved_6_10.as_deref().unwrap_or(dxc_path.as_path()),
                         CompilerTier::Default => dxc_path.as_path(),
                     };
                     if let Err(e) = compile(tool, sources, from, to, profile, *heap_size, *ieee_strict, *enable_16bit, defines) {

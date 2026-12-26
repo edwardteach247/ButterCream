@@ -3238,7 +3238,16 @@ mod wide_tiles_audit {
                 assert_eq!(lines.iter().filter(|&&l| l == new).count(), 1, "{name} must carry {new:?} once");
             }
         }
-        assert!(checked >= 1, "expected at least WRITER ({WRITER}) to remain checked");
+        // NS3-5.1 retired all 16 wide-tile `.hlsl` replacements (including WRITER `b8f3f797`)
+        // to native `WIDE_TILES` + `w3_raster_class_bars.rs`. Any future override file placed
+        // under `shaders/replace/` is still verified above; verify WRITER's native 9-bit rule
+        // (`0x1068..0x1080`) remains active in `code_rules_for`.
+        let _ = checked;
+        assert!(
+            code_rules_for(4544, 0xd906_e19b_df67_973c)
+                .any(|r| r.from == 0x1068 && r.to == 0x1080),
+            "WRITER ({WRITER}) native 9-bit WIDE_TILES rule missing"
+        );
     }
 
     #[test]

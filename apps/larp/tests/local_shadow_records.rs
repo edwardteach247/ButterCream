@@ -43,6 +43,22 @@ fn each_reservation_is_counted_on_one_ballot() {
         .join("..")
         .join("shaders")
         .join("replace-rt-miss-only");
+    if !sources.is_dir() {
+        // NS3-5.1 retired all 4 local-light shadow ray `.hlsl` replacements to pure-Rust
+        // `emit/atlas.rs` + `emit/rayquery.rs` (`0` `.hlsl` files under `shaders/`).
+        let replace = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("shaders")
+            .join("replace");
+        for hash in PROGRAMS {
+            assert!(
+                !replace.join(format!("{hash}.compute.hlsl")).is_file(),
+                "{hash}.compute.hlsl unexpectedly restored under shaders/replace/"
+            );
+        }
+        return;
+    }
     for hash in PROGRAMS {
         let path = sources.join(format!("{hash}.compute.hlsl"));
         let source =

@@ -1902,17 +1902,6 @@ pub(super) fn map_operands(op: &mut Op, mut f: impl FnMut(V) -> V) {
     }
 }
 
-/// Parses an opt-in environment switch: strictly OFF by default unless set to
-/// `1`, `on`, `true`, or `yes` (case-insensitive, trimmed).
-pub(crate) fn env_switch_opt_in(name: &str) -> bool {
-    std::env::var(name).ok().is_some_and(|v| {
-        matches!(
-            v.trim().to_ascii_lowercase().as_str(),
-            "1" | "on" | "true" | "yes"
-        )
-    })
-}
-
 /// Parses a default-ON environment switch: ON unless explicitly set to
 /// `0`, `off`, `false`, or `no` (case-insensitive, trimmed).
 pub(crate) fn env_switch_default_on(name: &str) -> bool {

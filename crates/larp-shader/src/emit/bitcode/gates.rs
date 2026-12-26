@@ -14,7 +14,7 @@ use std::collections::{HashMap, HashSet};
 
 use super::opt::Effect;
 use super::{
-    Attr, Bin, Block, Const, Inst, Module, Op, Term, Ty, TypeDef, V, for_each_operand, successors,
+    Attr, Bin, Block, Inst, Module, Op, Term, Ty, TypeDef, V, for_each_operand, successors,
 };
 
 /// The most selects on one condition a gate takes.

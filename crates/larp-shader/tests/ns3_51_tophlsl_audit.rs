@@ -372,45 +372,22 @@ fn tophlsl_manifest_and_include_graph_are_complete() {
     }
 
     let shaders_root = repo_root().join("shaders");
-    let replace_dir = shaders_root.join("replace");
-    assert!(replace_dir.is_dir(), "missing {}", replace_dir.display());
-    for entry in std::fs::read_dir(&replace_dir).expect("read shaders/replace").flatten() {
-        let p = entry.path();
-        if !p.is_file() {
-            continue;
-        }
-        let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("");
-        if matches!(ext, "hlsl" | "hlsli") {
-            let name = p.file_name().unwrap().to_str().unwrap();
-            assert!(
-                seen_files.contains(name),
-                "untracked top-level file in shaders/replace/: {name} (update ns3_51_tophlsl_audit.rs)"
-            );
-        }
-    }
+    let mut remaining = Vec::new();
+    collect_shader_files(&shaders_root, &shaders_root, &mut remaining);
+    assert!(
+        remaining.is_empty(),
+        "NS3-5.1 enforces 0 .hlsl/.hlsli files under shaders/, found: {:?}",
+        remaining.iter().map(|(rel, _)| rel.as_str()).collect::<Vec<_>>()
+    );
 
     let callers = build_include_callers(&shaders_root);
     assert_eq!(callers.len(), TOP_HLSLI.len());
-    // Existing 0-caller orphaned headers on 13c91933 stay visible in the graph check.
-    for orphan in [
-        "trace_shadow_rays.hlsli",
-        "shadow_history.hlsli",
-        "noise_shuffle.hlsli",
-        "intel_table_atomics.hlsli",
-        "tile_wave.hlsli",
-        "p9_wave_binning.hlsli",
-    ] {
+    for (hdr, list) in &callers {
         assert!(
-            callers[orphan].is_empty(),
-            "{orphan} unexpectedly gained #include callers: {:?}",
-            callers[orphan]
+            list.is_empty(),
+            "{hdr} unexpectedly has #include callers after 0-HLSL retirement: {list:?}"
         );
     }
-    assert!(
-        callers["ser_common.hlsli"].iter().all(|c| c.starts_with("replace/6_9/")),
-        "ser_common.hlsli should only be used by replace/6_9/: {:?}",
-        callers["ser_common.hlsli"]
-    );
 }
 
 #[test]

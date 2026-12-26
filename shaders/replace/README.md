@@ -1,5 +1,11 @@
 # Replacement shaders
 
+> **NorthStar V3 (`NS3-5.1`) Status:** All shipped `.hlsl` replacements, `.hlsli` headers, and
+> `.interface` files have been retired to 100% pure-Rust `larp-shader` (`0` `.hlsl` files in
+> `shaders/`, `0` build-time `dxc.exe` invocations for title shader replacements). The
+> `LARP_SHADER_REPLACE=<dir>` and optional `shaders/replace-hdr/` loader hooks documented below
+> remain intact for user-supplied overrides (such as RenoDX HDR tone-mappers) and diagnostics.
+
 HLSL of our own for title programs whose translation is the wrong shape: written by hand, or made from
 the translation (below, "From a translation"). Each file here,
 `<hash>.<stage>.hlsl`, compiles to `target/shader-replace/<hash>.<stage>.dxil`; every run uses the compiled
