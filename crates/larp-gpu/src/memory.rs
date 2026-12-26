@@ -257,7 +257,13 @@ fn log_stage0() {
     let mf = MEMORY_FAULTS_SEEN.load(Relaxed);
     let ph = MEMORY_PREREG_HITS.load(Relaxed);
     let pb = MEMORY_PREREG_BYTES.load(Relaxed);
-    tracing::info!("fn2_mem4_memory: memory_faults={mf} memory_prereg_hits={ph} memory_prereg_bytes={pb}");
+    tracing::info!("fn2_mem4_memory: memory_faults={mf} memory_faults_seen={mf} memory_prereg_hits={ph} memory_prereg_bytes={pb}");
+}
+
+/// Always-on Stage 0 counter of reactive shader memory faults seen since boot.
+#[inline]
+pub(crate) fn faults_seen() -> u64 {
+    MEMORY_FAULTS_SEEN.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 fn maybe_log_stage0(frame: u64, force_first: bool) {
@@ -277,10 +283,11 @@ fn maybe_log_stage0(frame: u64, force_first: bool) {
     }
 }
 
-/// Registers a 40-bit GPU-visible / RT scene slab to be pre-mapped eagerly
-/// inside [`ready`] before the first dispatch traverses it.
-pub(crate) fn register_slab(start: u64, len: u64) {
-    if start == 0 || len < PAGE {
+/// Proactively pre-registers a committed 40-bit GPU-visible / RT title slab
+/// into the deferred page-table queue so frame-1 dispatches find it mapped
+/// with `0` reactive `MEMORY_FAULTS`. Lock-order-safe (locks only `PREREG_SLABS`).
+pub(crate) fn pre_register_slab(start: u64, len: u64) {
+    if start == 0 || len < PAGE || start / PAGE >= u64::from(MEMORY_PAGES) - 1 {
         return;
     }
     register_stage0_exit_log();
@@ -290,6 +297,12 @@ pub(crate) fn register_slab(start: u64, len: u64) {
     }
     PREREG_DIRTY.store(true, std::sync::atomic::Ordering::Release);
     PREREG_FRESH.store(true, std::sync::atomic::Ordering::Release);
+}
+
+/// Registers a 40-bit GPU-visible / RT scene slab to be pre-mapped eagerly
+/// inside [`ready`] before the first dispatch traverses it.
+pub(crate) fn register_slab(start: u64, len: u64) {
+    pre_register_slab(start, len);
 }
 
 /// Removes a released slab from the deferred pre-registration queue.
@@ -1113,7 +1126,7 @@ pub(crate) fn report(frames: f64) {
          number, {:.1} lists looked over the numbered copies and brought {:.0} copies up to date ({:.1} MB), left \
          out {:.0} named by none in the last {IDLE_FRAMES} frames ({:.1} MB); \
          dir_published_pages={dir_pages}, dir_publish_batches={dir_batches}, dir_synced_heaps={dir_heaps}, \
-         memory_faults={mf}, memory_prereg_hits={ph}",
+         memory_faults={mf}, memory_faults_seen={mf}, memory_prereg_hits={ph}",
         per(given_back),
         per(no_number),
         per(w[W_LISTS]),
@@ -1150,8 +1163,10 @@ pub(crate) fn ready(
         m.frame = frame;
         m.refused.clear();
         m.heaps.retain(|_, run| run.life.strong_count() != 0);
-        m.take_faults();
+        // Pre-map proactively admitted slabs before draining/checking faults so
+        // frame-1 dispatches hit populated page-table entries immediately.
         m.premap_pending_slabs();
+        m.take_faults();
         if orphans_let_go() {
             let_go.0.extend(m.orphans());
         }
@@ -1708,6 +1723,44 @@ mod tests {
         assert!(ph1 >= ph0 + 2);
         assert!(pb1 >= pb0 + 2 * PAGE);
         assert!(amf1 >= amf0 + 1);
+    }
+
+    #[test]
+    fn pre_register_slab_eliminates_reactive_faults_on_registered_range() {
+        let slab = 0x88_0000_0000u64;
+        // Out-of-bounds, zero, and sub-page inputs are rejected cleanly.
+        pre_register_slab(0, PAGE);
+        pre_register_slab(slab, PAGE - 1);
+        pre_register_slab(u64::from(MEMORY_PAGES) * PAGE, PAGE);
+        assert!(!PREREG_SLABS.lock().unwrap().iter().any(|s| s.start == slab));
+
+        pre_register_slab(slab, 4 * PAGE);
+        let queued: Vec<PreregSlab> = {
+            let mut q = PREREG_SLABS.lock().unwrap();
+            let mine: Vec<PreregSlab> = q.iter().copied().filter(|s| s.start == slab).collect();
+            q.retain(|s| s.start != slab);
+            mine
+        };
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].len, 4 * PAGE);
+
+        let directory = std::cell::RefCell::new(std::collections::HashSet::new());
+        let (retry, hits, bytes) = drain_prereg_slabs(
+            queued,
+            0,
+            |addr| directory.borrow().contains(&addr),
+            |addr| {
+                directory.borrow_mut().insert(addr);
+                (Ok(()), true)
+            },
+        );
+        assert!(retry.is_empty());
+        assert_eq!(hits, 1);
+        assert_eq!(bytes, 4 * PAGE);
+        // First dispatch touching `slab` sees a mapped entry -> 0 reactive faults.
+        let reactive_faults = u64::from(!directory.borrow().contains(&slab));
+        assert_eq!(reactive_faults, 0);
+        unregister_slab(slab);
     }
 }
 

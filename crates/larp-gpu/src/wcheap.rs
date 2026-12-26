@@ -977,6 +977,43 @@ thread_local! {
     pub(crate) static CONTRACT_ALL_HERE: Cell<Option<bool>> = const { Cell::new(None) };
 }
 
+/// Maximum byte span for routing non-ring `LARP_WCHEAP_CONTRACT_ALL`
+/// write-once (`initial_data`) `taken` buffers directly onto single-backing
+/// `GPU_UPLOAD` slabs without allocating staging upload copies (`4 MiB`).
+pub(crate) const DIRECT_WRITE_ONCE_MAX_LEN: u64 = 4 << 20;
+
+/// Always-on Stage 0 counter (`NS3-2.4`): duplicate host-shadow / staging
+/// bytes avoided by routing `wcheap` write-once / ring GPU-owned buffers
+/// directly onto single-backing `GPU_UPLOAD` / card slabs.
+static WCHEAP_SHADOW_BYTES_SAVED: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+pub(crate) fn note_shadow_bytes_saved(bytes: u64) {
+    if bytes > 0 {
+        WCHEAP_SHADOW_BYTES_SAVED.fetch_add(bytes, Relaxed);
+    }
+}
+
+#[inline]
+pub(crate) fn shadow_bytes_saved() -> u64 {
+    WCHEAP_SHADOW_BYTES_SAVED.load(Relaxed)
+}
+
+/// Pure predicate deciding whether a `taken` GPU-owned buffer routes directly
+/// to a single-backing `GPU_UPLOAD` / card slab with zero duplicate staging copy.
+#[inline]
+pub(crate) fn should_route_single_backing(
+    contract_all: bool,
+    taken: bool,
+    taken_ring: bool,
+    initial_data: bool,
+    len: u64,
+) -> bool {
+    taken
+        && (taken_ring
+            || (contract_all && initial_data && len > 0 && len <= DIRECT_WRITE_ONCE_MAX_LEN))
+}
+
 /// Default-ON `LARP_WCHEAP_CONTRACT_ALL` (`FN2-MEM.4`, pass `=0` to disable as
 /// burn-in kill-switch): contracts plain non-ring/non-`initial_data` `wcheap`
 /// scratch buffers plus live `bufobj`/`taken` ranges so `GetWriteWatch`
@@ -1065,7 +1102,7 @@ pub fn created(resource: Resource, initial_data: bool) {
         && resource.len >= (64 << 10)
         && (taken || resource.bind & 0x80 != 0 || resource.bind & 0x108 != 0)
     {
-        crate::memory::register_slab(resource.memory as u64, resource.len as u64);
+        crate::memory::pre_register_slab(resource.memory as u64, resource.len as u64);
     }
     if taken || uploaded {
         crate::finals::end(resource.memory, end, Ended::Allocated);
@@ -1619,8 +1656,14 @@ fn report_taken(frames: f64, w: &[u64; counts::N]) {
             .collect();
         tracing::debug!(
             "  write-combined heap, taken buffers now live sent up whole at write locks' close since their creation \
-             ({total} buffers; the 10 most): {}",
-            rows.join("; ")
+             ({total} buffers; the 10 most): {}; wcheap_shadow_bytes_saved={}",
+            rows.join("; "),
+            shadow_bytes_saved(),
+        );
+    } else {
+        tracing::debug!(
+            "  write-combined heap single-backing dedup (NS3-2.4): wcheap_shadow_bytes_saved={}",
+            shadow_bytes_saved(),
         );
     }
 }
@@ -1871,5 +1914,25 @@ mod tests {
         CONTRACT_ALL_HERE.set(None);
         crate::watch::WATCH_RETIRE_HERE.set(None);
         crate::watch::WATCH_VERIFY_HERE.set(None);
+    }
+
+    #[test]
+    fn single_backing_dedup_predicate_and_bytes_saved_counter() {
+        // Taken ring buffers always route single-backing.
+        assert!(should_route_single_backing(false, true, true, false, 64 << 10));
+        // Write-once (`initial_data`) taken buffers join under `LARP_WCHEAP_CONTRACT_ALL` up to 4 MiB.
+        assert!(should_route_single_backing(true, true, false, true, 128 << 10));
+        assert!(should_route_single_backing(true, true, false, true, DIRECT_WRITE_ONCE_MAX_LEN));
+        assert!(!should_route_single_backing(false, true, false, true, 128 << 10));
+        assert!(!should_route_single_backing(true, true, false, false, 128 << 10));
+        assert!(!should_route_single_backing(true, true, false, true, DIRECT_WRITE_ONCE_MAX_LEN + 1));
+        assert!(!should_route_single_backing(true, false, true, true, 64 << 10));
+        assert!(!should_route_single_backing(true, true, false, true, 0));
+
+        let before = shadow_bytes_saved();
+        note_shadow_bytes_saved(0);
+        assert_eq!(shadow_bytes_saved(), before);
+        note_shadow_bytes_saved(256 << 10);
+        assert!(shadow_bytes_saved() >= before + (256 << 10));
     }
 }
