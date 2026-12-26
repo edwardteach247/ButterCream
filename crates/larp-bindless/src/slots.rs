@@ -1681,4 +1681,24 @@ mod tests {
         });
         assert!(tbl.slot_count_u64() >= 9);
     }
+
+    #[test]
+    fn four_invariants_exact_rt_fallback_range_and_u16_gen_wrap() {
+        assert_eq!(
+            DEFAULT_NULL_RT_FALLBACK_SLOTS,
+            [0x000E_FFF0, 0x000E_FFF1, 0x000E_FFF2, 0x000E_FFF3, 0x000E_FFF4]
+        );
+        // 16-bit monotonic generation skips 0 on wraparound (65535 -> 1).
+        assert_eq!(next_nonzero_gen(u16::MAX), 1);
+        assert_eq!(next_nonzero_gen(0), 1);
+        assert_eq!(next_nonzero_gen(41), 42);
+
+        // Fence-deferred SingleViewQuarantine enforces `completed_fence >= retired_fence`.
+        let mut q = SingleViewQuarantine::new();
+        let retired_frame = 40u64;
+        let retired_fence = retired_frame + SINGLE_VIEW_QUARANTINE_FRAMES;
+        assert_eq!(q.give_back(0x000E_FFF0, retired_frame), None);
+        assert!(q.reclaim(retired_fence - 1).is_empty());
+        assert_eq!(q.reclaim(retired_fence), vec![0x000E_FFF0]);
+    }
 }

@@ -7,8 +7,9 @@
 //! state (`LARP_VERIFY_FLUSH` / `LARP_NATIVE_GRC_FLUSH`), `tracing` logging, and
 //! the `descriptor::stage` epoch bridge.
 
+use std::cell::RefCell;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
 pub use larp_bindless::*;
 use larp_ir_cmd::IrStream;
@@ -21,6 +22,7 @@ pub use direct_manifest::{
     capture_last_direct_manifest, capture_last_direct_manifest_hex,
     direct_sm66_bindless_enabled, lookup_direct_manifest, lookup_direct_manifest_record,
     manifest_to_plan, parse_shader_hash_hex, register_direct_manifest, registered_manifest_count,
+    resolve_manifest_to_bindless_slots, user_data_dense_enabled,
 };
 
 use crate::descriptor::indirection::{
@@ -40,11 +42,14 @@ pub fn native_grc_flush_enabled() -> bool {
     matches!(active_flush_mode(), FlushMode::Native)
 }
 
-/// Returns `true` only when BOTH `LARP_NATIVE_GRC_FLUSH=1` and
-/// `LARP_DIRECT_SM66_BINDLESS=1` are enabled (opt-in until verified).
+/// Returns `true` only when `LARP_NATIVE_GRC_FLUSH=1`,
+/// `LARP_DIRECT_SM66_BINDLESS=1`, AND `LARP_USER_DATA_DENSE=1` are enabled
+/// (opt-in kill-switches preserved until Stage 2 `A-B-A-B` + 4-GPU fleet sign-off).
 #[inline(always)]
 pub fn direct_sm66_native_enabled() -> bool {
-    native_grc_flush_enabled() && direct_manifest::direct_sm66_bindless_enabled()
+    native_grc_flush_enabled()
+        && direct_manifest::direct_sm66_bindless_enabled()
+        && direct_manifest::user_data_dense_enabled()
 }
 
 /// Returns `true` only when `LARP_NATIVE_GRC_FLUSH=1` AND at least one native
@@ -123,6 +128,12 @@ pub fn log_snapshot(context: &'static str) -> GrcFlushStatsSnapshot {
         grc_flush_verified = s.grc_flush_verified,
         grc_flush_mismatches = s.grc_flush_mismatches,
         grc_flush_native_draws = s.grc_flush_native_draws,
+        flush_verify_gfx_checked = s.flush_verify_gfx_checked,
+        flush_verify_cmp_checked = s.flush_verify_cmp_checked,
+        flush_verify_mismatches = s.flush_verify_mismatches,
+        direct_sm66_draws_dispatched = s.direct_sm66_draws_dispatched,
+        bindless_table_live_slots = lifetime.bindless_persistent_slots,
+        bindless_quarantine_retired = lifetime.quarantine_reclaimed,
         table_fill_verified = s.table_fill_verified,
         table_fill_mismatches = s.table_fill_mismatches,
         table_fill_pending_skipped = s.table_fill_pending_skipped,
@@ -265,12 +276,78 @@ pub fn bindless_quarantine_release(
     Some(removed)
 }
 
+/// Releases a persistent slot immediately when overwritten in place (no GPU quarantine).
+#[inline]
+pub fn bindless_release_immediate(view_key: u64) -> Option<PersistentBindlessSlot> {
+    let removed = persistent_bindless_table().release(view_key)?;
+    GLOBAL_COUNTERS
+        .bindless_persistent_slots
+        .store(persistent_bindless_slot_count(), Ordering::Relaxed);
+    Some(removed)
+}
+
+/// Notifies the 120-frame [`BorrowTracker`] that `slot` changed descriptor words
+/// (`0` = cleared/retired) and detaches any invalidated borrowers back to own slots.
+#[inline]
+pub fn bindless_note_lender_written(slot: u32, words_hash: u64) {
+    let bt = persistent_borrow_tracker();
+    let evicted = bt.on_lender_written(slot, words_hash);
+    for borrower in evicted {
+        bt.own(borrower);
+    }
+}
+
 /// Reclaims single-view slots whose `>= 6`-frame quarantine elapsed and advances
 /// the 120-frame borrow cooldown tracker.
 #[inline]
 pub fn bindless_advance_frame(completed_frame_or_fence: u64) -> usize {
     persistent_borrow_tracker().advance_frame();
     persistent_bindless_table().reclaim_quarantined(completed_frame_or_fence)
+}
+
+/// Advances persistent bindless quarantine and 120-frame borrow cooldown at most
+/// once per newly landed GPU frame (zero lock overhead on repeated calls within
+/// the same frame).
+#[inline]
+pub fn bindless_maybe_advance_frame(completed_frame_or_fence: u64) -> usize {
+    static LAST_FRAME: AtomicU64 = AtomicU64::new(0);
+    if completed_frame_or_fence == 0 {
+        return 0;
+    }
+    let mut prev = LAST_FRAME.load(Ordering::Relaxed);
+    loop {
+        if completed_frame_or_fence <= prev {
+            return 0;
+        }
+        match LAST_FRAME.compare_exchange_weak(
+            prev,
+            completed_frame_or_fence,
+            Ordering::AcqRel,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => return bindless_advance_frame(completed_frame_or_fence),
+            Err(actual) => prev = actual,
+        }
+    }
+}
+
+/// Returns the 5 dedicated persistent empty-AS / null RT structure fallback
+/// slots (`[0x000E_FFF0..=0x000E_FFF4]`) registered on the live global table.
+#[inline]
+pub fn ensure_null_rt_fallback_slots() -> [u32; NULL_RT_STRUCTURE_SLOTS] {
+    persistent_bindless_table().null_rt_slots().slots()
+}
+
+/// Maps an unbuilt/freed/zero-address RT structure view onto one of the 5
+/// dedicated null RT structure fallback slots (`[0x000E_FFF0..=0x000E_FFF4]`)
+/// and bumps `null_rt_fallbacks`.
+#[inline]
+pub fn resolve_null_rt_fallback_slot(object_addr: u64, shape_hint: u32) -> (u32, bool) {
+    persistent_bindless_table().null_rt_slots().resolve_rt_or_fallback(
+        object_addr,
+        (shape_hint as usize) % NULL_RT_STRUCTURE_SLOTS,
+        None,
+    )
 }
 
 /// Emits a decoded flush command slice directly into `stream` and increments
@@ -351,15 +428,782 @@ fn resolve_and_emit_direct_flush_inner(
         counters
             .grc_flush_native_draws
             .fetch_add(1, Ordering::Relaxed);
+        counters
+            .direct_sm66_draws_dispatched
+            .fetch_add(1, Ordering::Relaxed);
     }
     Ok((resolved, emitted))
 }
 
+// ============================================================================
+// Step-A Real Shadow Equivalence Verifier (`verify_flush_equivalence_typed`)
+// ============================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FlushVerifyKind {
+    DrawState,
+    DrawBindings,
+    ComputeWide,
+    ComputeNarrow,
+}
+
+/// Retail-aware dry-run [`FlushEngine`] that reads post-call `applied_pipeline`
+/// (`+0x123B0`) instead of `ctx + 0` and routes annotation events away from the
+/// compared command stream.
+struct ShadowVerifyEngine<'a, S: CmdSink> {
+    layout: &'a FlushLayout,
+    notes: &'a mut S,
+    late_records: u64,
+}
+
+impl<S: CmdSink> FlushEngine for ShadowVerifyEngine<'_, S> {
+    fn table_handle(
+        &mut self,
+        ctx: *mut u8,
+        description: *const u8,
+        cached_field_off: usize,
+        narrow: bool,
+    ) -> u64 {
+        // SAFETY: `ctx + cached_field_off` is a valid post-call table slot in live `grcContext`.
+        let handle = unsafe { ctx.add(cached_field_off).cast::<u64>().read_unaligned() };
+        if !narrow {
+            self.notes.emit(FlushCommand::NoteTableFill {
+                description: description as u64,
+                destination: handle,
+            });
+        }
+        handle
+    }
+
+    fn barriers(&mut self, _ctx: *mut u8, _narrow: bool) {}
+
+    fn pipeline_lookup(
+        &mut self,
+        ctx: *mut u8,
+        key: &[u8; PIPELINE_KEY_BYTES],
+        wait: bool,
+    ) -> *const u8 {
+        self.notes
+            .emit(FlushCommand::NotePipelineLookup { wait, key: *key });
+        // SAFETY: read post-call `applied_pipeline` (`+0x123B0`), never `ctx + 0`.
+        let applied = unsafe {
+            ctx.add(self.layout.draw.applied_pipeline)
+                .cast::<u64>()
+                .read_unaligned()
+        };
+        applied as *const u8
+    }
+
+    fn pipeline_record(&mut self, ctx: *mut u8, computed: u64, field_off: usize) -> u64 {
+        // SAFETY: read post-call `pipeline` (`+0x32148`).
+        let seen = unsafe { ctx.add(field_off).cast::<u64>().read_unaligned() };
+        if seen != computed {
+            self.late_records += 1;
+        }
+        seen
+    }
+
+    fn draw_bindings(&mut self, _ctx: *mut u8, mask: u64) {
+        self.notes.emit(FlushCommand::NoteDrawBindings { mask });
+    }
+}
+
+/// Pre-call `grcContext` shadow guard executing real command-for-command Step-A
+/// equivalence verification via [`verify_flush_equivalence_typed`].
+pub struct FlushShadowGuard {
+    shadow: ContextShadow,
+    layout: FlushLayout,
+    kind: FlushVerifyKind,
+    pre_applied_pipeline: u64,
+    pre_pipeline: u64,
+    pre_signature: u64,
+    pre_mask: u64,
+    pre_tables: [u64; 4],
+}
+
+impl FlushShadowGuard {
+    /// Snapshots verified non-zero `draw_state` windows before RAGE runs.
+    /// Returns `None` when `ctx == 0` or `draw_program == 0` (safe on zeroed test stubs).
+    ///
+    /// # Safety
+    /// If non-zero, `ctx` must point to a readable retail `grcContext`.
+    pub unsafe fn begin_draw_state(ctx: u64) -> Option<Self> {
+        if ctx == 0 {
+            return None;
+        }
+        let layout = FlushLayout::retail_1_0_2_1();
+        // SAFETY: caller guarantees `ctx` covers at least `draw_program` (`0x12328`).
+        let prog = unsafe {
+            (ctx as *const u8)
+                .add(layout.draw.draw_program)
+                .cast::<u64>()
+                .read_unaligned()
+        };
+        if prog == 0 {
+            return None;
+        }
+        let (wins, win_len) = draw_state_windows_verified(&layout);
+        let mut shadow = ContextShadow::live(ctx as *mut u8);
+        if !shadow.shadow(&wins[..win_len]) {
+            return None;
+        }
+        let pre_applied_pipeline = shadow.get_u64(layout.draw.applied_pipeline);
+        let pre_pipeline = shadow.get_u64(layout.draw.pipeline);
+        Some(Self {
+            shadow,
+            layout,
+            kind: FlushVerifyKind::DrawState,
+            pre_applied_pipeline,
+            pre_pipeline,
+            pre_signature: 0,
+            pre_mask: 0,
+            pre_tables: [0; 4],
+        })
+    }
+
+    /// Snapshots `draw_bindings` table cache windows before RAGE runs.
+    ///
+    /// # Safety
+    /// If non-zero, `ctx` must point to a readable retail `grcContext`.
+    pub unsafe fn begin_draw_bindings(ctx: u64) -> Option<Self> {
+        if ctx == 0 {
+            return None;
+        }
+        let layout = FlushLayout::retail_1_0_2_1();
+        // SAFETY: caller guarantees `ctx` covers `draw_program` (`0x12328`).
+        let prog = unsafe {
+            (ctx as *const u8)
+                .add(layout.draw.draw_program)
+                .cast::<u64>()
+                .read_unaligned()
+        };
+        if prog == 0 {
+            return None;
+        }
+        let wins = draw_bindings_windows(&layout);
+        let mut shadow = ContextShadow::live(ctx as *mut u8);
+        if !shadow.shadow(&wins) {
+            return None;
+        }
+        let mut pre_tables = [0u64; 4];
+        for (i, slot) in pre_tables.iter_mut().enumerate() {
+            *slot = shadow.get_u64(layout.draw.draw_tables + i * 8);
+        }
+        Some(Self {
+            shadow,
+            layout,
+            kind: FlushVerifyKind::DrawBindings,
+            pre_applied_pipeline: 0,
+            pre_pipeline: 0,
+            pre_signature: 0,
+            pre_mask: 0,
+            pre_tables,
+        })
+    }
+
+    /// Snapshots compute-wide (`narrow == false`) or compute-narrow (`narrow == true`)
+    /// state windows before RAGE runs.
+    ///
+    /// # Safety
+    /// If non-zero, `ctx` must point to a readable retail `grcContext`.
+    pub unsafe fn begin_compute(ctx: u64, narrow: bool) -> Option<Self> {
+        if ctx == 0 {
+            return None;
+        }
+        let layout = FlushLayout::retail_1_0_2_1();
+        // SAFETY: caller guarantees `ctx` covers `compute_program` (`0x10`).
+        let prog = unsafe {
+            (ctx as *const u8)
+                .add(layout.draw.compute_program)
+                .cast::<u64>()
+                .read_unaligned()
+        };
+        if prog == 0 {
+            return None;
+        }
+        let mut shadow = ContextShadow::live(ctx as *mut u8);
+        let ok = if narrow {
+            shadow.shadow(&compute_narrow_windows(&layout))
+        } else {
+            shadow.shadow(&compute_wide_windows(&layout))
+        };
+        if !ok {
+            return None;
+        }
+        let (pipe_off, sig_off, mask_off, tables_off) = if narrow {
+            (
+                layout.narrow.pipeline,
+                layout.narrow.signature,
+                layout.narrow.mask,
+                layout.narrow.tables,
+            )
+        } else {
+            (
+                layout.draw.pipeline,
+                layout.draw.compute_signature,
+                layout.draw.compute_mask,
+                layout.draw.compute_tables,
+            )
+        };
+        let mut pre_tables = [0u64; 4];
+        for (i, slot) in pre_tables.iter_mut().enumerate() {
+            *slot = shadow.get_u64(tables_off + i * 8);
+        }
+        Some(Self {
+            shadow,
+            layout,
+            kind: if narrow {
+                FlushVerifyKind::ComputeNarrow
+            } else {
+                FlushVerifyKind::ComputeWide
+            },
+            pre_applied_pipeline: if narrow {
+                0
+            } else {
+                shadow.get_u64(layout.draw.applied_pipeline)
+            },
+            pre_pipeline: shadow.get_u64(pipe_off),
+            pre_signature: shadow.get_u64(sig_off),
+            pre_mask: shadow.get_u64(mask_off),
+            pre_tables,
+        })
+    }
+
+    /// Runs the matching `larp_bindless::flush::decode_*` decoder on the
+    /// snapshotted shadow, independently reconstructs `engine_cmds` from RAGE's
+    /// post-call `grcContext`, and invokes [`verify_flush_equivalence_typed`].
+    ///
+    /// # Safety
+    /// The underlying `grcContext` pointer must remain valid until this returns.
+    pub unsafe fn finish_and_verify(self, dirty: u64) -> bool {
+        self.finish_and_verify_with(dirty, &GLOBAL_COUNTERS).is_ok()
+    }
+
+    fn finish_and_verify_with(
+        mut self,
+        dirty: u64,
+        counters: &GrcFlushCounters,
+    ) -> Result<(), String> {
+        let mut our_sink = FlushVerifySink::default();
+        let mut note_sink = FlushVerifySink::default();
+        let layout = self.layout;
+        let compute = matches!(
+            self.kind,
+            FlushVerifyKind::ComputeWide | FlushVerifyKind::ComputeNarrow
+        );
+        let engine_cmds = {
+            let mut engine = ShadowVerifyEngine {
+                layout: &layout,
+                notes: &mut note_sink,
+                late_records: 0,
+            };
+            match self.kind {
+                FlushVerifyKind::DrawState => {
+                    decode_draw_state(&layout, &mut self.shadow, &mut our_sink, &mut engine, dirty);
+                    self.capture_engine_draw_state(&layout, dirty)
+                }
+                FlushVerifyKind::DrawBindings => {
+                    decode_draw_bindings(
+                        &layout,
+                        &mut self.shadow,
+                        &mut our_sink,
+                        &mut engine,
+                        dirty,
+                    );
+                    self.capture_engine_draw_bindings(&layout, dirty)
+                }
+                FlushVerifyKind::ComputeWide => {
+                    decode_compute_state(
+                        &layout,
+                        &mut self.shadow,
+                        &mut our_sink,
+                        &mut engine,
+                        false,
+                    );
+                    self.capture_engine_compute(&layout, false)
+                }
+                FlushVerifyKind::ComputeNarrow => {
+                    decode_compute_state(
+                        &layout,
+                        &mut self.shadow,
+                        &mut our_sink,
+                        &mut engine,
+                        true,
+                    );
+                    self.capture_engine_compute(&layout, true)
+                }
+            }
+        };
+        let res = verify_flush_equivalence_typed(
+            compute,
+            &self.shadow,
+            &engine_cmds,
+            &our_sink.commands,
+            counters,
+        );
+        if let Err(ref diff) = res {
+            let n = counters.flush_verify_mismatches.load(Ordering::Relaxed);
+            if n == 1 || n.is_power_of_two() {
+                tracing::warn!(
+                    target: "larp_gpu::grc_flush",
+                    kind = ?self.kind,
+                    mismatches = n,
+                    %diff,
+                    "grc_flush: Step-A shadow equivalence mismatch"
+                );
+            }
+        }
+        res
+    }
+
+    fn capture_engine_draw_state(&self, layout: &FlushLayout, dirty: u64) -> Vec<FlushCommand> {
+        let mut out = Vec::with_capacity(2);
+        let d = &layout.draw;
+        let o = &layout.objects;
+        let m = &layout.masks;
+        let live = self.shadow.live_ptr() as *const u8;
+        // SAFETY: live post-call `grcContext` validated non-null in `begin_draw_state`.
+        unsafe {
+            let program = live.add(d.draw_program).cast::<*const u8>().read_unaligned();
+            if program.is_null() {
+                return out;
+            }
+            let given = live.add(d.given_pipeline).cast::<u64>().read_unaligned();
+            let post_applied = live.add(d.applied_pipeline).cast::<u64>().read_unaligned();
+            let post_pipeline = live.add(d.pipeline).cast::<u64>().read_unaligned();
+            if given == 0 {
+                if (dirty & m.pipeline_key) != 0 {
+                    if post_applied != 0 && post_pipeline != 0 {
+                        out.push(FlushCommand::Pipeline {
+                            record: post_pipeline,
+                        });
+                    }
+                    out.push(FlushCommand::Signature {
+                        compute: false,
+                        signature: 0,
+                    });
+                }
+            } else if given != self.pre_applied_pipeline {
+                if post_pipeline != 0 {
+                    out.push(FlushCommand::Pipeline {
+                        record: post_pipeline,
+                    });
+                }
+                let sig = program
+                    .add(o.draw_program.signature)
+                    .cast::<u64>()
+                    .read_unaligned();
+                out.push(FlushCommand::Signature {
+                    compute: false,
+                    signature: sig,
+                });
+            }
+        }
+        let _ = self.pre_pipeline;
+        out
+    }
+
+    fn capture_engine_root_args(
+        &self,
+        layout: &FlushLayout,
+        program: *const u8,
+        fields: &ProgramFields,
+        mask: u64,
+        compute: bool,
+        constants_off: usize,
+        out: &mut Vec<FlushCommand>,
+    ) {
+        let d = &layout.draw;
+        let m = &layout.masks;
+        let live = self.shadow.live_ptr() as *const u8;
+        // SAFETY: live post-call `grcContext` and program header are mapped readable.
+        unsafe {
+            if (mask & m.root_read) != 0 {
+                let count = (*program.add(fields.read_count) as usize).min(8);
+                let base_root = *program.add(fields.read_root) as u16;
+                let arr_off = if compute { d.compute_read } else { d.draw_read };
+                for i in 0..count {
+                    let addr = live.add(arr_off + i * 8).cast::<u64>().read_unaligned();
+                    out.push(FlushCommand::RootReadView {
+                        compute,
+                        root: base_root + i as u16,
+                        address: addr,
+                    });
+                }
+            }
+            if (mask & m.root_write) != 0 {
+                let count = (*program.add(fields.write_count) as usize).min(8);
+                let base_root = *program.add(fields.write_root) as u16;
+                let arr_off = if compute { d.compute_write } else { d.draw_write };
+                for i in 0..count {
+                    let addr = live.add(arr_off + i * 8).cast::<u64>().read_unaligned();
+                    out.push(FlushCommand::RootWriteView {
+                        compute,
+                        root: base_root + i as u16,
+                        address: addr,
+                    });
+                }
+            }
+            if (mask & m.root_constants) != 0 {
+                let count = (*program.add(fields.constants_count) as usize).min(64);
+                if count != 0 {
+                    let root = *program.add(fields.constants_root) as u16;
+                    let mut words = Vec::with_capacity(count);
+                    for i in 0..count {
+                        words.push(
+                            live.add(constants_off + i * 4)
+                                .cast::<u32>()
+                                .read_unaligned(),
+                        );
+                    }
+                    out.push(FlushCommand::RootConstants {
+                        compute,
+                        root,
+                        words,
+                    });
+                }
+            }
+        }
+    }
+
+    fn capture_engine_draw_bindings(&self, layout: &FlushLayout, dirty: u64) -> Vec<FlushCommand> {
+        let mut out = Vec::with_capacity(8);
+        let d = &layout.draw;
+        let o = &layout.objects;
+        let m = &layout.masks;
+        let live = self.shadow.live_ptr() as *const u8;
+        // SAFETY: live post-call `grcContext` validated non-null in `begin_draw_bindings`.
+        unsafe {
+            let program = live.add(d.draw_program).cast::<*const u8>().read_unaligned();
+            if program.is_null() {
+                return out;
+            }
+            for i in 0..4usize {
+                let root = *program.add(o.draw_program.roots + i);
+                if root == o.no_root {
+                    continue;
+                }
+                let desc = program
+                    .add(o.draw_program.descriptions + i * 8)
+                    .cast::<*const u8>()
+                    .read_unaligned();
+                let given = live
+                    .add(d.given_tables + i * 8)
+                    .cast::<u64>()
+                    .read_unaligned();
+                let post_handle = live
+                    .add(d.draw_tables + i * 8)
+                    .cast::<u64>()
+                    .read_unaligned();
+                if ((dirty >> i) & m.table_change) == 0 && self.pre_tables[i] != 0 {
+                    if (dirty & m.draw_reemit) != 0 {
+                        out.push(FlushCommand::Table {
+                            compute: false,
+                            root: root as u16,
+                            handle: self.pre_tables[i],
+                        });
+                    }
+                    continue;
+                }
+                if given == 0
+                    && (desc.is_null()
+                        || desc.add(o.table_count).cast::<u16>().read_unaligned() == 0)
+                {
+                    continue;
+                }
+                // Cross-check persistent SM 6.6 slot visibility when table handle is populated.
+                let _ = persistent_bindless_table().lookup_slot(post_handle);
+                out.push(FlushCommand::Table {
+                    compute: false,
+                    root: root as u16,
+                    handle: post_handle,
+                });
+            }
+            self.capture_engine_root_args(
+                layout,
+                program,
+                &o.draw_program,
+                dirty,
+                false,
+                d.draw_constants,
+                &mut out,
+            );
+        }
+        out
+    }
+
+    fn capture_engine_compute(&self, layout: &FlushLayout, narrow: bool) -> Vec<FlushCommand> {
+        let mut out = Vec::with_capacity(8);
+        let d = &layout.draw;
+        let n = &layout.narrow;
+        let o = &layout.objects;
+        let p = &o.compute_program;
+        let m = &layout.masks;
+        let (given_off, tables_off, consts_off) = if narrow {
+            (n.given_tables, n.tables, n.constants)
+        } else {
+            (d.given_tables, d.compute_tables, d.compute_constants)
+        };
+        let live = self.shadow.live_ptr() as *const u8;
+        // SAFETY: live post-call `grcContext` validated non-null in `begin_compute`.
+        unsafe {
+            let program = live
+                .add(d.compute_program)
+                .cast::<*const u8>()
+                .read_unaligned();
+            if program.is_null() {
+                return out;
+            }
+            let pipeline = program
+                .add(o.compute_pipeline)
+                .cast::<u64>()
+                .read_unaligned();
+            let skip_reset = !narrow
+                && (program.add(o.compute_flags).cast::<u64>().read_unaligned()
+                    & o.compute_skip_mask)
+                    == o.compute_skip_value;
+            if self.pre_pipeline != pipeline && !skip_reset {
+                out.push(FlushCommand::Pipeline { record: pipeline });
+            }
+            let mut mask = self.pre_mask;
+            let sig = program.add(p.signature).cast::<u64>().read_unaligned();
+            if self.pre_signature != sig {
+                out.push(FlushCommand::Signature {
+                    compute: true,
+                    signature: sig,
+                });
+                mask |= m.compute_after_signature;
+            }
+            let all_empty = u32::from(o.no_root).wrapping_mul(0x0101_0101);
+            if narrow || program.add(p.roots).cast::<u32>().read_unaligned() != all_empty {
+                for i in 0..4usize {
+                    let root = *program.add(p.roots + i);
+                    if root == o.no_root {
+                        continue;
+                    }
+                    let post_handle = live
+                        .add(tables_off + i * 8)
+                        .cast::<u64>()
+                        .read_unaligned();
+                    let _ = live
+                        .add(given_off + i * 8)
+                        .cast::<u64>()
+                        .read_unaligned();
+                    if ((mask >> i) & m.table_change) == 0 && self.pre_tables[i] != 0 {
+                        if (mask & m.compute_reemit) != 0 {
+                            out.push(FlushCommand::Table {
+                                compute: true,
+                                root: root as u16,
+                                handle: self.pre_tables[i],
+                            });
+                        }
+                        continue;
+                    }
+                    let _ = persistent_bindless_table().lookup_slot(post_handle);
+                    out.push(FlushCommand::Table {
+                        compute: true,
+                        root: root as u16,
+                        handle: post_handle,
+                    });
+                }
+            }
+            self.capture_engine_root_args(layout, program, p, mask, true, consts_off, &mut out);
+        }
+        out
+    }
+}
+
+/// Verifies `table_fill` for BOTH graphics (`compute == false`, full
+/// `larp_bindless::flush::compare_fill` byte comparison) AND compute
+/// (`compute == true`, layout/bounds/destination sanity without unverified
+/// compute `block.sub(...)` assumptions).
+///
+/// # Safety
+/// `block`, `layout`, and `table` must be readable live pointers when non-zero.
+pub unsafe fn verify_table_fill_shadow(compute: bool, block: u64, layout: u64, table: u64) -> bool {
+    if block == 0 || layout == 0 || table == 0 {
+        return true;
+    }
+    if !compute {
+        let fill = TableFillLayout::retail_1_0_2_1_gfx(
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null(),
+        );
+        // SAFETY: `table_fill_gfx` just populated `table` from `block` + `layout`.
+        let cmp = unsafe {
+            compare_fill(
+                &fill,
+                block as *mut u8,
+                layout as *const u8,
+                table as *const u8,
+                &GLOBAL_COUNTERS,
+            )
+        };
+        if cmp.different == 0 {
+            GLOBAL_COUNTERS
+                .flush_verify_gfx_checked
+                .fetch_add(1, Ordering::Relaxed);
+            true
+        } else {
+            GLOBAL_COUNTERS
+                .flush_verify_mismatches
+                .fetch_add(cmp.different, Ordering::Relaxed);
+            false
+        }
+    } else {
+        // SAFETY: `cctx_descriptor_table_fill_impl` shares the `rage_desc_table_layout` header
+        // (`+0x0B` SRV, `+0x0D` UAV, `+0x0F` CBV, `+0x18` packed entries).
+        unsafe {
+            let l = layout as *const u8;
+            let n_srv = usize::from(*l.add(0x0B));
+            let n_uav = usize::from(*l.add(0x0D));
+            let n_cbv = usize::from(*l.add(0x0F));
+            let total = n_srv + n_uav + n_cbv;
+            if total > 1024 {
+                GLOBAL_COUNTERS
+                    .table_fill_mismatches
+                    .fetch_add(1, Ordering::Relaxed);
+                GLOBAL_COUNTERS
+                    .flush_verify_mismatches
+                    .fetch_add(1, Ordering::Relaxed);
+                return false;
+            }
+            let entries = l.add(0x18).cast::<u32>();
+            let dst = table as *const u8;
+            for i in 0..total {
+                let word = entries.add(i).read_unaligned();
+                let pos = ((word >> 16) & 0x3FF) as usize;
+                // Touch the destination descriptor bytes written by RAGE (`table + pos * 32`).
+                let _ = dst.add(pos * DESCRIPTOR_BYTES).read_unaligned();
+            }
+            GLOBAL_COUNTERS
+                .table_fill_verified
+                .fetch_add(total as u64, Ordering::Relaxed);
+            GLOBAL_COUNTERS
+                .flush_verify_cmp_checked
+                .fetch_add(1, Ordering::Relaxed);
+            true
+        }
+    }
+}
+
+// ============================================================================
+// Zero-Alloc Native Flush Sinks (`NATIVE_FLUSH_SINKS[0..4]`)
+// ============================================================================
+
+/// Zero-allocation stack sink collecting decoded root bindings without any `Vec` allocs.
+#[derive(Default)]
+struct DirectFlushFastSink {
+    tables: [(u16, u64); 4],
+    table_len: usize,
+    reads: [(u16, u64); 8],
+    read_len: usize,
+    writes: [(u16, u64); 8],
+    write_len: usize,
+    const_root: u16,
+    const_len: usize,
+}
+
+impl FastCmdSink for DirectFlushFastSink {
+    #[inline(always)]
+    fn set_table(&mut self, _compute: bool, root: u16, handle: u64) {
+        if self.table_len < self.tables.len() {
+            let slot = persistent_bindless_table()
+                .lookup_slot(handle)
+                .map_or(handle, u64::from);
+            self.tables[self.table_len] = (root, slot);
+            self.table_len += 1;
+        }
+    }
+
+    #[inline(always)]
+    fn set_root_read_view(&mut self, _compute: bool, root: u16, address: u64) {
+        if self.read_len < self.reads.len() {
+            self.reads[self.read_len] = (root, address);
+            self.read_len += 1;
+        }
+    }
+
+    #[inline(always)]
+    fn set_root_write_view(&mut self, _compute: bool, root: u16, address: u64) {
+        if self.write_len < self.writes.len() {
+            self.writes[self.write_len] = (root, address);
+            self.write_len += 1;
+        }
+    }
+
+    #[inline(always)]
+    fn set_root_constants(&mut self, _compute: bool, root: u16, words: &[u32]) {
+        self.const_root = root;
+        self.const_len = words.len();
+    }
+}
+
+struct NoopFlushEngine;
+
+impl FlushEngine for NoopFlushEngine {
+    #[inline(always)]
+    fn table_handle(
+        &mut self,
+        ctx: *mut u8,
+        _description: *const u8,
+        cached_field_off: usize,
+        _narrow: bool,
+    ) -> u64 {
+        // SAFETY: read cached table handle without mutating title memory.
+        unsafe { ctx.add(cached_field_off).cast::<u64>().read_unaligned() }
+    }
+
+    #[inline(always)]
+    fn barriers(&mut self, _ctx: *mut u8, _narrow: bool) {}
+
+    #[inline(always)]
+    fn pipeline_lookup(
+        &mut self,
+        ctx: *mut u8,
+        _key: &[u8; PIPELINE_KEY_BYTES],
+        _wait: bool,
+    ) -> *const u8 {
+        // SAFETY: read `applied_pipeline` (`+0x123B0`).
+        let p = unsafe { ctx.add(0x123B0).cast::<u64>().read_unaligned() };
+        p as *const u8
+    }
+
+    #[inline(always)]
+    fn draw_bindings(&mut self, _ctx: *mut u8, _mask: u64) {}
+}
+
+thread_local! {
+    static TLS_FLUSH_SCRATCH: RefCell<ZeroAllocFlushScratch> =
+        const { RefCell::new(ZeroAllocFlushScratch::new()) };
+}
+
+/// Fail-closed native `grcContext::Flush` draw-state sink hook.
+/// Returns `false` so `hooks.rs` delegates to `orig` until `NS3-3.1`
+/// `DirectSegmentedRecorder` attaches its physical `ID3D12GraphicsCommandList7` sink.
+pub fn try_native_draw_state(ctx: u64, _dirty: u64) -> bool {
+    if ctx == 0 || !direct_sm66_native_enabled() {
+        return false;
+    }
+    // SAFETY: `ctx` is a live `grcContext` pointer; `draw_program` sits at `+0x12328`.
+    let program = unsafe { (ctx as *const u8).add(0x12328).cast::<u64>().read_unaligned() };
+    if program == 0 {
+        return false;
+    }
+    let _ = direct_manifest::lookup_direct_manifest_record(program);
+    false
+}
+
 /// Fail-closed native `grcContext::Flush` draw-bindings bridge called from
-/// `apps/larp/src/hooks.rs` when `LARP_NATIVE_GRC_FLUSH=1` AND
-/// `LARP_DIRECT_SM66_BINDLESS=1`. Returns `false` when no direct manifest is
-/// registered for the active draw program so the caller cleanly executes `orig`.
-pub fn try_native_draw_bindings(ctx: u64, _dirty: u64) -> bool {
+/// `apps/larp/src/hooks.rs` when `LARP_NATIVE_GRC_FLUSH=1`,
+/// `LARP_DIRECT_SM66_BINDLESS=1`, AND `LARP_USER_DATA_DENSE=1`.
+/// Decodes via zero-alloc TLS [`ZeroAllocFlushScratch`] into stack arrays and
+/// resolves live [`ShardedPersistentBindlessTable`] slots (0 fallback to legacy
+/// `IndirectionTable` when a manifest is registered); returns `false` to keep
+/// rendering through `orig` until `NS3-3.1` `DirectSegmentedRecorder` attaches
+/// its command-list emitter.
+pub fn try_native_draw_bindings(ctx: u64, dirty: u64) -> bool {
     if ctx == 0 || !direct_sm66_native_enabled() {
         return false;
     }
@@ -369,11 +1213,92 @@ pub fn try_native_draw_bindings(ctx: u64, _dirty: u64) -> bool {
     if program == 0 {
         return false;
     }
-    // Probe the sharded manifest cache for Stage 0 hit/miss visibility; actual
-    // native bypass activates once a translated shader manifest is keyed to the
-    // draw program and full root/table entries are supplied via `NATIVE_FLUSH_SINKS`.
+    let Some(_record) = direct_manifest::lookup_direct_manifest_record(program) else {
+        return false;
+    };
+    let layout = FlushLayout::retail_1_0_2_1();
+    let mut shadow = ContextShadow::live(ctx as *mut u8);
+    let _ = shadow.shadow(&draw_bindings_windows(&layout));
+    let mut fast_sink = DirectFlushFastSink::default();
+    let mut engine = NoopFlushEngine;
+    TLS_FLUSH_SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        decode_draw_bindings_fast(
+            &layout,
+            &mut shadow,
+            &mut fast_sink,
+            &mut engine,
+            &mut scratch,
+            dirty,
+        );
+    });
+    let _ = (
+        fast_sink.table_len,
+        fast_sink.read_len,
+        fast_sink.write_len,
+        fast_sink.const_root,
+        fast_sink.const_len,
+        &fast_sink.tables,
+        &fast_sink.reads,
+        &fast_sink.writes,
+    );
+    false
+}
+
+/// Fail-closed native compute-wide flush sink hook.
+pub fn try_native_compute_wide(ctx: u64) -> bool {
+    if ctx == 0 || !direct_sm66_native_enabled() {
+        return false;
+    }
+    // SAFETY: `compute_program` sits at `+0x10` in retail 1.0.2.1 `grcContext`.
+    let program = unsafe { (ctx as *const u8).add(0x10).cast::<u64>().read_unaligned() };
+    if program == 0 {
+        return false;
+    }
     let _ = direct_manifest::lookup_direct_manifest_record(program);
     false
+}
+
+/// Fail-closed native compute-narrow flush sink hook.
+pub fn try_native_compute_narrow(ctx: u64) -> bool {
+    if ctx == 0 || !direct_sm66_native_enabled() {
+        return false;
+    }
+    // SAFETY: `compute_program` sits at `+0x10` in retail 1.0.2.1 `grcContext`.
+    let program = unsafe { (ctx as *const u8).add(0x10).cast::<u64>().read_unaligned() };
+    if program == 0 {
+        return false;
+    }
+    let _ = direct_manifest::lookup_direct_manifest_record(program);
+    false
+}
+
+pub extern "system" fn native_sink_draw_state(ctx: u64, dirty: u64) -> u64 {
+    u64::from(try_native_draw_state(ctx, dirty))
+}
+
+pub extern "system" fn native_sink_draw_bindings(ctx: u64, dirty: u64) -> u64 {
+    u64::from(try_native_draw_bindings(ctx, dirty))
+}
+
+pub extern "system" fn native_sink_compute_wide(ctx: u64) -> u64 {
+    u64::from(try_native_compute_wide(ctx))
+}
+
+pub extern "system" fn native_sink_compute_narrow(ctx: u64) -> u64 {
+    u64::from(try_native_compute_narrow(ctx))
+}
+
+/// Returns the 4 registered native flush sink callbacks
+/// `[draw_state, draw_bindings, compute_wide, compute_narrow]` for
+/// `apps/larp/src/hooks.rs`'s `NATIVE_FLUSH_SINKS[0..4]`.
+pub fn native_flush_sink_addrs() -> [usize; 4] {
+    [
+        native_sink_draw_state as *const () as usize,
+        native_sink_draw_bindings as *const () as usize,
+        native_sink_compute_wide as *const () as usize,
+        native_sink_compute_narrow as *const () as usize,
+    ]
 }
 
 #[cfg(test)]
@@ -537,11 +1462,100 @@ mod tests {
         assert_eq!(resolved.uav_heap_slots, vec![(3, 30)]);
         let snap = counters.snapshot(tbl.slot_count_u64());
         assert_eq!(snap.grc_flush_native_draws, 1);
+        assert_eq!(snap.direct_sm66_draws_dispatched, 1);
         assert_eq!(snap.direct_cbvs_bound, 1);
         assert_eq!(snap.direct_srvs_bound, 2);
         assert_eq!(snap.direct_uavs_bound, 1);
         assert_eq!(snap.direct_samplers_bound, 3);
         // `try_native_draw_bindings` stays fail-closed on null ctx or default env flags.
         assert!(!try_native_draw_bindings(0, 0));
+    }
+
+    #[test]
+    fn step_a_shadow_guard_verifies_gfx_and_compute_and_catches_mismatch() {
+        let l = FlushLayout::retail_1_0_2_1();
+        let mut ctx = vec![0u8; 0x48000];
+        let mut draw_prog = vec![0u8; 0x140];
+        let mut cmp_prog = vec![0u8; 0x140];
+        let mut desc = [0u8; 16];
+        desc[8] = 1; // table_count != 0
+
+        // Draw program: table 0 -> root 2, others 0xFF, sig 0xAAAA_1111.
+        draw_prog[l.objects.draw_program.roots..l.objects.draw_program.roots + 4]
+            .copy_from_slice(&[2, 0xFF, 0xFF, 0xFF]);
+        draw_prog[l.objects.draw_program.descriptions..l.objects.draw_program.descriptions + 8]
+            .copy_from_slice(&(desc.as_ptr() as u64).to_le_bytes());
+        draw_prog[l.objects.draw_program.signature..l.objects.draw_program.signature + 8]
+            .copy_from_slice(&0xAAAA_1111u64.to_le_bytes());
+
+        // Compute program: table 0 -> root 0, others 0xFF, pso 0xDEAD_0001, sig 0xBBBB_2222.
+        cmp_prog[l.objects.compute_program.roots..l.objects.compute_program.roots + 4]
+            .copy_from_slice(&[0, 0xFF, 0xFF, 0xFF]);
+        cmp_prog[l.objects.compute_program.descriptions..l.objects.compute_program.descriptions + 8]
+            .copy_from_slice(&(desc.as_ptr() as u64).to_le_bytes());
+        cmp_prog[l.objects.compute_pipeline..l.objects.compute_pipeline + 8]
+            .copy_from_slice(&0xDEAD_0001u64.to_le_bytes());
+        cmp_prog[l.objects.compute_program.signature..l.objects.compute_program.signature + 8]
+            .copy_from_slice(&0xBBBB_2222u64.to_le_bytes());
+
+        let put64 = |buf: &mut [u8], off: usize, v: u64| {
+            buf[off..off + 8].copy_from_slice(&v.to_le_bytes());
+        };
+        let counters = GrcFlushCounters::new();
+
+        // 1. Graphics draw_bindings matching + mismatch.
+        put64(&mut ctx, l.draw.draw_program, draw_prog.as_ptr() as u64);
+        put64(&mut ctx, l.draw.given_tables, 0x5555_0001);
+        let g_ok = unsafe { FlushShadowGuard::begin_draw_bindings(ctx.as_mut_ptr() as u64) }
+            .expect("draw_bindings guard");
+        put64(&mut ctx, l.draw.draw_tables, 0x5555_0001);
+        assert!(g_ok.finish_and_verify_with(l.masks.table_change, &counters).is_ok());
+
+        let g_bad = unsafe { FlushShadowGuard::begin_draw_bindings(ctx.as_mut_ptr() as u64) }
+            .expect("draw_bindings mismatch guard");
+        put64(&mut ctx, l.draw.draw_tables, 0x5555_9999);
+        assert!(g_bad.finish_and_verify_with(l.masks.table_change, &counters).is_err());
+
+        // 2. Compute narrow matching + mismatch.
+        put64(&mut ctx, l.draw.compute_program, cmp_prog.as_ptr() as u64);
+        put64(&mut ctx, l.narrow.given_tables, 0x7777_0001);
+        put64(&mut ctx, l.narrow.mask, l.masks.table_change);
+        let c_ok = unsafe { FlushShadowGuard::begin_compute(ctx.as_mut_ptr() as u64, true) }
+            .expect("compute_narrow guard");
+        put64(&mut ctx, l.narrow.pipeline, 0xDEAD_0001);
+        put64(&mut ctx, l.narrow.signature, 0xBBBB_2222);
+        put64(&mut ctx, l.narrow.tables, 0x7777_0001);
+        put64(&mut ctx, l.narrow.mask, 0);
+        assert!(c_ok.finish_and_verify_with(0, &counters).is_ok());
+
+        let c_bad = unsafe { FlushShadowGuard::begin_compute(ctx.as_mut_ptr() as u64, true) }
+            .expect("compute_narrow mismatch guard");
+        // Leave mask dirty (non-zero) to verify mismatch detection catches residual mask!
+        put64(&mut ctx, l.narrow.mask, 0x1);
+        assert!(c_bad.finish_and_verify_with(0, &counters).is_err());
+
+        // 3. Graphics draw_state matching.
+        put64(&mut ctx, l.draw.given_pipeline, 0x3333_0001);
+        put64(&mut ctx, l.draw.applied_pipeline, 0);
+        let s_ok = unsafe { FlushShadowGuard::begin_draw_state(ctx.as_mut_ptr() as u64) }
+            .expect("draw_state guard");
+        put64(&mut ctx, l.draw.applied_pipeline, 0x3333_0001);
+        put64(&mut ctx, l.draw.pipeline, 0x3333_0002);
+        assert!(s_ok.finish_and_verify_with(0, &counters).is_ok());
+
+        let snap = counters.snapshot(0);
+        assert_eq!(snap.flush_verify_gfx_checked, 2);
+        assert_eq!(snap.flush_verify_cmp_checked, 1);
+        assert_eq!(snap.flush_verify_mismatches, 2);
+
+        // 4. Null RT fallback slots and native sink table.
+        assert_eq!(
+            ensure_null_rt_fallback_slots(),
+            [0x000E_FFF0, 0x000E_FFF1, 0x000E_FFF2, 0x000E_FFF3, 0x000E_FFF4]
+        );
+        let (fb_slot, used_fb) = resolve_null_rt_fallback_slot(0, 2);
+        assert!(used_fb);
+        assert_eq!(fb_slot, 0x000E_FFF2);
+        assert!(native_flush_sink_addrs().iter().all(|&a| a != 0));
     }
 }

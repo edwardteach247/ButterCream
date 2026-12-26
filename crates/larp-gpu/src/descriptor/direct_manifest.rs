@@ -12,7 +12,9 @@ use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 
 use larp_bindless::{
-    DirectManifestPlan, DirectStage, GrcFlushCounters, resolve_direct_sm66_enabled,
+    DirectBindingCounts, DirectFallbackReason, DirectManifestPlan, DirectResolvedBinding,
+    DirectStage, GrcFlushCounters, TableEntrySource, resolve_direct_manifest_bindings,
+    resolve_direct_sm66_enabled,
 };
 use larp_shader::emit::DirectBindingManifest;
 use larp_shader::native::HwStage;
@@ -258,13 +260,35 @@ pub fn capture_last_direct_manifest_hex(hash_hex: &str) -> bool {
     capture_last_direct_manifest(hash)
 }
 
+/// Returns whether `LARP_USER_DATA_DENSE` is active (delegates to
+/// `larp_shader::emit::user_data_layout()` so host & translator never diverge).
+#[inline(always)]
+pub fn user_data_dense_enabled() -> bool {
+    larp_shader::emit::user_data_layout().0
+}
+
+/// Resolves a warm-cached `FORMAT_VERSION 6` (or cold-captured)
+/// [`DirectBindingManifest`] directly into live `ShardedPersistentBindlessTable`
+/// slots and promoted root CBV/SRV GPU VAs with **zero** fallback to legacy
+/// `IndirectionTable`.
+pub fn resolve_manifest_to_bindless_slots(
+    shader_hash: u64,
+    entries: &[TableEntrySource],
+) -> Result<(DirectResolvedBinding, DirectBindingCounts), DirectFallbackReason> {
+    let record = lookup_direct_manifest_record(shader_hash)
+        .ok_or(DirectFallbackReason::ManifestMissing)?;
+    resolve_direct_manifest_bindings(
+        &record.plan,
+        entries,
+        crate::descriptor::indirection::persistent_bindless_table(),
+        Some(crate::descriptor::indirection::persistent_borrow_tracker()),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use larp_bindless::{
-        BindlessHeapKind, ShardedPersistentBindlessTable, TableEntrySource,
-        resolve_direct_manifest_bindings,
-    };
+    use larp_bindless::{BindlessHeapKind, ShardedPersistentBindlessTable};
 
     fn test_manifest() -> DirectBindingManifest {
         DirectBindingManifest {
@@ -354,5 +378,40 @@ mod tests {
         // Without a prior `emit::emit` on this thread with direct flags ON, capture fails closed.
         let _ = capture_last_direct_manifest(key.wrapping_add(1));
         assert!(!capture_last_direct_manifest_hex("bad!"));
+
+        // Resolve directly through global `ShardedPersistentBindlessTable` (no `IndirectionTable`).
+        let tbl = crate::descriptor::indirection::persistent_bindless_table();
+        let view_key = 0xDEAD_C0DE_1000_0001_u64;
+        let obj_addr = 0x0000_7000_1234_0000_u64;
+        let slot = tbl
+            .get_or_assign_for_object(view_key, BindlessHeapKind::Resource, 900_001, obj_addr, 1, 1)
+            .expect("persistent slot assigned");
+        let entries = [
+            TableEntrySource {
+                table_param: 0,
+                entry: 0,
+                gpu_va: 0xA000_0000,
+                ..Default::default()
+            },
+            TableEntrySource {
+                table_param: 0,
+                entry: 1,
+                gpu_va: 0xA000_0100,
+                ..Default::default()
+            },
+            TableEntrySource {
+                table_param: 1,
+                entry: 0,
+                view_key,
+                object_addr: obj_addr,
+                expected_gen: slot.generation,
+                ..Default::default()
+            },
+        ];
+        let (resolved, counts) =
+            resolve_manifest_to_bindless_slots(key, &entries).expect("direct slot resolution");
+        assert_eq!(resolved.srv_heap_slots, vec![(4, 900_001, false)]);
+        assert_eq!(counts.cbvs_bound, 1);
+        let _ = tbl.release(view_key);
     }
 }

@@ -2740,11 +2740,16 @@ fn flush_hook_mode(mode: FlushRelayMode) -> larp_loader::larp_titledb::HookMode 
 #[inline]
 fn maybe_log_grc_flush_verify(total: u64) {
     if total != 0 && (total & 0xFFFF) == 0 {
+        let snap = larp_hle::modules::d3d12x::grc_flush::log_snapshot("verify_progress");
         tracing::info!(
             target: "larp::grc_flush",
             grc_flush_verified = GRC_FLUSH_VERIFIED.load(Ordering::Relaxed),
             grc_flush_mismatches = GRC_FLUSH_MISMATCHES.load(Ordering::Relaxed),
             grc_flush_native_calls = GRC_FLUSH_NATIVE_CALLS.load(Ordering::Relaxed),
+            flush_verify_gfx_checked = snap.flush_verify_gfx_checked,
+            flush_verify_cmp_checked = snap.flush_verify_cmp_checked,
+            flush_verify_mismatches = snap.flush_verify_mismatches,
+            direct_sm66_draws_dispatched = snap.direct_sm66_draws_dispatched,
             table_fill_verified = TABLE_FILL_VERIFIED.load(Ordering::Relaxed),
             table_fill_mismatches = TABLE_FILL_MISMATCHES.load(Ordering::Relaxed),
             "grc_flush verify progress"
@@ -2764,71 +2769,28 @@ fn record_native_flush_call() {
     }
 }
 
-/// Read-only graphics `table_fill` verifier comparing every non-pending,
-/// non-null 32-byte descriptor against `table + pos * 32` after the original runs.
-unsafe fn verify_table_fill_gfx_readonly(block: u64, layout: u64, table: u64) {
-    if block == 0 || layout == 0 || table == 0 {
-        return;
-    }
-    const DESC_BYTES: usize = 32;
-    let l = layout as *const u8;
-    let b = block as *const u8;
-    let dst = table as *const u8;
-    unsafe {
-        let n_srv = usize::from(*l.add(0x0B));
-        let n_uav = usize::from(*l.add(0x0D));
-        let n_cbv = usize::from(*l.add(0x0F));
-        let mut entry = l.add(0x18).cast::<u32>();
-        let groups: [(usize, usize, usize, usize); 3] = [
-            (n_srv, 0x12740, 0xC580, 0x18),
-            (n_uav, 0x0EDC0, 0, 0x18),
-            (n_cbv, 0x0D240, 0xB6C0, 0x38),
-        ];
-        for (count, slots_sub, pending_sub, view_desc_off) in groups {
-            for _ in 0..count {
-                let word = entry.read_unaligned();
-                entry = entry.add(1);
-                let slot = (word & 0x7FF) as usize;
-                if pending_sub != 0
-                    && b.sub(pending_sub).cast::<u16>().add(slot).read_unaligned() != 0
-                {
-                    continue;
-                }
-                let obj = b.sub(slots_sub).cast::<*const u8>().add(slot).read_unaligned();
-                if obj.is_null() {
-                    continue;
-                }
-                let desc = obj.add(view_desc_off).cast::<*const u8>().read_unaligned();
-                if desc.is_null() {
-                    continue;
-                }
-                let pos = ((word >> 16) & 0x3FF) as usize;
-                let ours = std::slice::from_raw_parts(desc, DESC_BYTES);
-                let theirs = std::slice::from_raw_parts(dst.add(pos * DESC_BYTES), DESC_BYTES);
-                if ours == theirs {
-                    TABLE_FILL_VERIFIED.fetch_add(1, Ordering::Relaxed);
-                } else {
-                    TABLE_FILL_MISMATCHES.fetch_add(1, Ordering::Relaxed);
-                    larp_loader::record_verify_mismatch();
-                }
-            }
-        }
-    }
-}
-
 extern "system" fn verify_draw_state_thunk(ctx: u64, dirty: u64) -> u64 {
     let orig: extern "system" fn(u64, u64) -> u64 =
         unsafe { std::mem::transmute(ORIG_FLUSH_DRAW_STATE.load(Ordering::Acquire)) };
     if ctx == 0 {
         return orig(ctx, dirty);
     }
-    let c = ctx as *const u8;
-    // Verified retail 1.0.2.1 offsets (`FlushLayout::retail_1_0_2_1`):
-    // `given_pipeline = +0x12330`, `applied_pipeline = +0x123B0`.
-    let given_pipeline = unsafe { c.add(0x12330).cast::<u64>().read_unaligned() };
+    // SAFETY: `ctx` is a live `grcContext` (or `>= 0x12400` zeroed test stub where `draw_program == 0`).
+    let guard =
+        unsafe { larp_hle::modules::d3d12x::grc_flush::FlushShadowGuard::begin_draw_state(ctx) };
+    let given_pipeline = if guard.is_none() {
+        // Verified retail 1.0.2.1 offsets (`FlushLayout::retail_1_0_2_1`):
+        // `given_pipeline = +0x12330`, `applied_pipeline = +0x123B0`.
+        unsafe { (ctx as *const u8).add(0x12330).cast::<u64>().read_unaligned() }
+    } else {
+        0
+    };
     let ret = orig(ctx, dirty);
-    let ok = if given_pipeline != 0 {
-        let applied = unsafe { c.add(0x123B0).cast::<u64>().read_unaligned() };
+    let ok = if let Some(g) = guard {
+        // SAFETY: `ctx` remained valid across `orig`.
+        unsafe { g.finish_and_verify(dirty) }
+    } else if given_pipeline != 0 {
+        let applied = unsafe { (ctx as *const u8).add(0x123B0).cast::<u64>().read_unaligned() };
         applied == given_pipeline
     } else {
         true
@@ -2848,8 +2810,15 @@ extern "system" fn native_draw_state_thunk(ctx: u64, dirty: u64) -> u64 {
     record_native_flush_call();
     let sink = NATIVE_FLUSH_SINKS[0].load(Ordering::Acquire);
     if sink != 0 {
-        let f: extern "system" fn(u64, u64) -> u64 = unsafe { std::mem::transmute(sink) };
-        return f(ctx, dirty);
+        if sink == larp_hle::modules::d3d12x::grc_flush::native_sink_draw_state as *const () as usize
+        {
+            if larp_hle::modules::d3d12x::grc_flush::try_native_draw_state(ctx, dirty) {
+                return 0;
+            }
+        } else {
+            let f: extern "system" fn(u64, u64) -> u64 = unsafe { std::mem::transmute(sink) };
+            return f(ctx, dirty);
+        }
     }
     let orig: extern "system" fn(u64, u64) -> u64 =
         unsafe { std::mem::transmute(ORIG_FLUSH_DRAW_STATE.load(Ordering::Acquire)) };
@@ -2860,10 +2829,17 @@ extern "system" fn native_draw_bindings_thunk(ctx: u64, dirty: u64) -> u64 {
     record_native_flush_call();
     let sink = NATIVE_FLUSH_SINKS[1].load(Ordering::Acquire);
     if sink != 0 {
-        let f: extern "system" fn(u64, u64) -> u64 = unsafe { std::mem::transmute(sink) };
-        return f(ctx, dirty);
-    }
-    if larp_hle::modules::d3d12x::grc_flush::direct_sm66_native_enabled()
+        if sink
+            == larp_hle::modules::d3d12x::grc_flush::native_sink_draw_bindings as *const () as usize
+        {
+            if larp_hle::modules::d3d12x::grc_flush::try_native_draw_bindings(ctx, dirty) {
+                return 0;
+            }
+        } else {
+            let f: extern "system" fn(u64, u64) -> u64 = unsafe { std::mem::transmute(sink) };
+            return f(ctx, dirty);
+        }
+    } else if larp_hle::modules::d3d12x::grc_flush::direct_sm66_native_enabled()
         && larp_hle::modules::d3d12x::grc_flush::try_native_draw_bindings(ctx, dirty)
     {
         return 0;
@@ -2877,8 +2853,16 @@ extern "system" fn native_compute_wide_thunk(ctx: u64) -> u64 {
     record_native_flush_call();
     let sink = NATIVE_FLUSH_SINKS[2].load(Ordering::Acquire);
     if sink != 0 {
-        let f: extern "system" fn(u64) -> u64 = unsafe { std::mem::transmute(sink) };
-        return f(ctx);
+        if sink
+            == larp_hle::modules::d3d12x::grc_flush::native_sink_compute_wide as *const () as usize
+        {
+            if larp_hle::modules::d3d12x::grc_flush::try_native_compute_wide(ctx) {
+                return 0;
+            }
+        } else {
+            let f: extern "system" fn(u64) -> u64 = unsafe { std::mem::transmute(sink) };
+            return f(ctx);
+        }
     }
     let orig: extern "system" fn(u64) -> u64 =
         unsafe { std::mem::transmute(ORIG_FLUSH_COMPUTE_WIDE.load(Ordering::Acquire)) };
@@ -2889,8 +2873,16 @@ extern "system" fn native_compute_narrow_thunk(ctx: u64) -> u64 {
     record_native_flush_call();
     let sink = NATIVE_FLUSH_SINKS[3].load(Ordering::Acquire);
     if sink != 0 {
-        let f: extern "system" fn(u64) -> u64 = unsafe { std::mem::transmute(sink) };
-        return f(ctx);
+        if sink
+            == larp_hle::modules::d3d12x::grc_flush::native_sink_compute_narrow as *const () as usize
+        {
+            if larp_hle::modules::d3d12x::grc_flush::try_native_compute_narrow(ctx) {
+                return 0;
+            }
+        } else {
+            let f: extern "system" fn(u64) -> u64 = unsafe { std::mem::transmute(sink) };
+            return f(ctx);
+        }
     }
     let orig: extern "system" fn(u64) -> u64 =
         unsafe { std::mem::transmute(ORIG_FLUSH_COMPUTE_NARROW.load(Ordering::Acquire)) };
@@ -2903,35 +2895,16 @@ extern "system" fn verify_draw_bindings_thunk(ctx: u64, dirty: u64) -> u64 {
     if ctx == 0 {
         return orig(ctx, dirty);
     }
-    let c = ctx as *const u8;
-    let pipe = unsafe { c.add(0x12328).cast::<*const u8>().read_unaligned() };
-    let mut expected = [0u64; 4];
-    let mut active = [false; 4];
-    if !pipe.is_null() {
-        unsafe {
-            for i in 0..4usize {
-                let root = *pipe.add(0x50 + i);
-                let given = c.add(0x32160 + i * 8).cast::<u64>().read_unaligned();
-                if root != 0xFF && given != 0 && ((dirty >> i) & 0x1011) != 0 {
-                    expected[i] = given;
-                    active[i] = true;
-                }
-            }
-        }
-    }
+    // SAFETY: `ctx` is a live `grcContext` with `draw_program` at `+0x12328`.
+    let guard =
+        unsafe { larp_hle::modules::d3d12x::grc_flush::FlushShadowGuard::begin_draw_bindings(ctx) };
     let ret = orig(ctx, dirty);
-    let mut ok = true;
-    unsafe {
-        for i in 0..4usize {
-            if active[i] {
-                let actual = c.add(0x32180 + i * 8).cast::<u64>().read_unaligned();
-                if actual != expected[i] {
-                    ok = false;
-                    break;
-                }
-            }
-        }
-    }
+    let ok = if let Some(g) = guard {
+        // SAFETY: `ctx` remained valid across `orig`.
+        unsafe { g.finish_and_verify(dirty) }
+    } else {
+        true
+    };
     let total = if ok {
         GRC_FLUSH_VERIFIED.fetch_add(1, Ordering::Relaxed) + 1
     } else {
@@ -2946,36 +2919,54 @@ extern "system" fn verify_draw_bindings_thunk(ctx: u64, dirty: u64) -> u64 {
 extern "system" fn verify_compute_wide_thunk(ctx: u64) -> u64 {
     let orig: extern "system" fn(u64) -> u64 =
         unsafe { std::mem::transmute(ORIG_FLUSH_COMPUTE_WIDE.load(Ordering::Acquire)) };
-    let ret = orig(ctx);
-    if ctx != 0 {
-        let rem = unsafe { (ctx as *const u8).add(0x12528).cast::<u64>().read_unaligned() };
-        let total = if rem == 0 {
-            GRC_FLUSH_VERIFIED.fetch_add(1, Ordering::Relaxed) + 1
-        } else {
-            GRC_FLUSH_MISMATCHES.fetch_add(1, Ordering::Relaxed);
-            larp_loader::record_verify_mismatch();
-            GRC_FLUSH_VERIFIED.load(Ordering::Relaxed)
-        };
-        maybe_log_grc_flush_verify(total);
+    if ctx == 0 {
+        return orig(ctx);
     }
+    // SAFETY: `ctx` is a live `grcContext` with `compute_program` at `+0x10`.
+    let guard =
+        unsafe { larp_hle::modules::d3d12x::grc_flush::FlushShadowGuard::begin_compute(ctx, false) };
+    let ret = orig(ctx);
+    let ok = if let Some(g) = guard {
+        // SAFETY: `ctx` remained valid across `orig`.
+        unsafe { g.finish_and_verify(0) }
+    } else {
+        unsafe { (ctx as *const u8).add(0x12528).cast::<u64>().read_unaligned() == 0 }
+    };
+    let total = if ok {
+        GRC_FLUSH_VERIFIED.fetch_add(1, Ordering::Relaxed) + 1
+    } else {
+        GRC_FLUSH_MISMATCHES.fetch_add(1, Ordering::Relaxed);
+        larp_loader::record_verify_mismatch();
+        GRC_FLUSH_VERIFIED.load(Ordering::Relaxed)
+    };
+    maybe_log_grc_flush_verify(total);
     ret
 }
 
 extern "system" fn verify_compute_narrow_thunk(ctx: u64) -> u64 {
     let orig: extern "system" fn(u64) -> u64 =
         unsafe { std::mem::transmute(ORIG_FLUSH_COMPUTE_NARROW.load(Ordering::Acquire)) };
-    let ret = orig(ctx);
-    if ctx != 0 {
-        let rem = unsafe { (ctx as *const u8).add(0x20).cast::<u64>().read_unaligned() };
-        let total = if rem == 0 {
-            GRC_FLUSH_VERIFIED.fetch_add(1, Ordering::Relaxed) + 1
-        } else {
-            GRC_FLUSH_MISMATCHES.fetch_add(1, Ordering::Relaxed);
-            larp_loader::record_verify_mismatch();
-            GRC_FLUSH_VERIFIED.load(Ordering::Relaxed)
-        };
-        maybe_log_grc_flush_verify(total);
+    if ctx == 0 {
+        return orig(ctx);
     }
+    // SAFETY: `ctx` is a live `grcContext` with `compute_program` at `+0x10`.
+    let guard =
+        unsafe { larp_hle::modules::d3d12x::grc_flush::FlushShadowGuard::begin_compute(ctx, true) };
+    let ret = orig(ctx);
+    let ok = if let Some(g) = guard {
+        // SAFETY: `ctx` remained valid across `orig`.
+        unsafe { g.finish_and_verify(0) }
+    } else {
+        unsafe { (ctx as *const u8).add(0x20).cast::<u64>().read_unaligned() == 0 }
+    };
+    let total = if ok {
+        GRC_FLUSH_VERIFIED.fetch_add(1, Ordering::Relaxed) + 1
+    } else {
+        GRC_FLUSH_MISMATCHES.fetch_add(1, Ordering::Relaxed);
+        larp_loader::record_verify_mismatch();
+        GRC_FLUSH_VERIFIED.load(Ordering::Relaxed)
+    };
+    maybe_log_grc_flush_verify(total);
     ret
 }
 
@@ -3023,9 +3014,23 @@ fn table_filled<const N: usize>(block: u64, layout: u64, table: u64) -> u64 {
         unsafe { std::mem::transmute(TABLE_FILLS[N].load(Ordering::Relaxed)) };
     let result = original(block, layout, table);
     larp_hle::tablefill::filled(table, layout);
-    if N == 0 && flush_relay_mode() == FlushRelayMode::Verify {
-        // SAFETY: `table_fill_gfx` just filled `table` from `block` + `layout`.
-        unsafe { verify_table_fill_gfx_readonly(block, layout, table) };
+    if flush_relay_mode() == FlushRelayMode::Verify {
+        // SAFETY: `table_fill_gfx` (`N == 0`) or `cctx_descriptor_table_fill_impl` (`N == 1`)
+        // just filled `table` from `block` + `layout`.
+        let ok = unsafe {
+            larp_hle::modules::d3d12x::grc_flush::verify_table_fill_shadow(
+                N == 1,
+                block,
+                layout,
+                table,
+            )
+        };
+        if ok {
+            TABLE_FILL_VERIFIED.fetch_add(1, Ordering::Relaxed);
+        } else {
+            TABLE_FILL_MISMATCHES.fetch_add(1, Ordering::Relaxed);
+            larp_loader::record_verify_mismatch();
+        }
     }
     result
 }
@@ -3046,6 +3051,18 @@ pub fn install_grc_flush_relays(blake3_hex: &str, base: usize, image_size: usize
     let mode = flush_relay_mode();
     if mode == FlushRelayMode::Off {
         return 0;
+    }
+    if mode == FlushRelayMode::Native
+        && larp_hle::modules::d3d12x::grc_flush::direct_sm66_native_enabled()
+    {
+        let addrs = larp_hle::modules::d3d12x::grc_flush::native_flush_sink_addrs();
+        for (slot, addr) in NATIVE_FLUSH_SINKS.iter().zip(addrs) {
+            slot.store(addr, Ordering::Release);
+        }
+        tracing::info!(
+            target: "larp::grc_flush",
+            "grc_flush: registered NATIVE_FLUSH_SINKS[0..4] (zero-alloc direct SM 6.6 bindless)"
+        );
     }
     use larp_loader::larp_titledb::{SymbolId, TitleDb};
     let db = TitleDb::retail_1_0_2_1();

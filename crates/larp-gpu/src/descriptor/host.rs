@@ -2474,6 +2474,7 @@ impl HostHeap {
                 let slot = h.indirection_view_slot();
                 let _ = h.raw_at_held(slot, buf, 0, ind.byte_width());
             }
+            let _ = crate::grc_flush::ensure_null_rt_fallback_slots();
         }
         Some(h)
     }
@@ -3542,11 +3543,73 @@ impl HostHeap {
     /// `frame::current() + 1` has landed on the GPU.
     /// Records `dirty_ring` strictly after clearing `virt_to_phys`.
     #[inline]
+    #[allow(dead_code)]
     fn retire_phys_slot(&self, virt: u32) {
+        self.retire_phys_slot_with_key(virt, 0);
+    }
+
+    #[inline(always)]
+    fn bindless_view_key(&self, index: u32, made_key: u64) -> u64 {
+        let mut x = made_key
+            ^ (u64::from(index) << 32)
+            ^ self.paging_id.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ u64::from(self.sampler);
+        x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        let mixed = x ^ (x >> 31);
+        if mixed == 0 { 1 } else { mixed }
+    }
+
+    #[inline]
+    fn bindless_register_slot(
+        &self,
+        index: u32,
+        phys: u32,
+        prev_made: u64,
+        new_made: u64,
+        fresh_phys: bool,
+        object_addr: u64,
+    ) {
+        if phys >= self.phys_cap || new_made == prev_made {
+            return;
+        }
+        if prev_made != 0 && prev_made != BATCH_PENDING && prev_made != REMADE_AWAY && !fresh_phys {
+            let prev_key = self.bindless_view_key(index, prev_made);
+            let _ = crate::grc_flush::bindless_release_immediate(prev_key);
+        }
+        if new_made == 0 || new_made == BATCH_PENDING || new_made == REMADE_AWAY {
+            crate::grc_flush::bindless_note_lender_written(phys, 0);
+            return;
+        }
+        let heap_kind = if self.sampler {
+            larp_bindless::BindlessHeapKind::Sampler
+        } else {
+            larp_bindless::BindlessHeapKind::Resource
+        };
+        let view_key = self.bindless_view_key(index, new_made);
+        let _ = crate::grc_flush::bindless_slot_for_object(view_key, heap_kind, phys, object_addr);
+        let words_hash = larp_bindless::hash_descriptor_words(&[
+            new_made as u32,
+            (new_made >> 32) as u32,
+            object_addr as u32,
+            (object_addr >> 32) as u32,
+        ]);
+        crate::grc_flush::bindless_note_lender_written(phys, words_hash);
+    }
+
+    #[inline]
+    fn retire_phys_slot_with_key(&self, virt: u32, prev_made: u64) {
+        let cur_frame = crate::frame::current();
         if let Some(ind) = &self.indirection
-            && ind.retire(virt, crate::frame::current()).is_some()
+            && let Some(phys) = ind.retire(virt, cur_frame)
         {
             self.dirty_ring.record_dirty(virt);
+            crate::grc_flush::bindless_note_lender_written(phys, 0);
+        }
+        if prev_made != 0 && prev_made != BATCH_PENDING && prev_made != REMADE_AWAY {
+            let prev_key = self.bindless_view_key(virt, prev_made);
+            let _ = crate::grc_flush::bindless_quarantine_release(prev_key, cur_frame);
         }
     }
 
@@ -3891,9 +3954,11 @@ impl HostHeap {
             w.fetch_and(!bit, std::sync::atomic::Ordering::Release);
         }
         if self.indirection.is_some() {
-            self.retire_phys_slot(index);
+            self.retire_phys_slot_with_key(index, key);
             return;
         }
+        let _ = crate::grc_flush::bindless_release_immediate(self.bindless_view_key(index, key));
+        crate::grc_flush::bindless_note_lender_written(index, 0);
         let stand_in = match view_at(key as u32, (key >> 32) as u32) {
             Some(view) => {
                 let stand_in = neutral_for(&view, self.cpu(index));
@@ -3992,6 +4057,7 @@ impl HostHeap {
     /// landed quarantine backlog remains for the next pass.
     pub(crate) fn buffer_changes(&self) -> Vec<u32> {
         let landed = crate::host::last_landed_frame();
+        let _ = crate::grc_flush::bindless_maybe_advance_frame(landed);
         let more_quarantine = if self.indirection.is_some() {
             self.drain_buffer_changes_quarantine(landed)
         } else {
@@ -4573,7 +4639,7 @@ impl HostHeap {
                     .get(reg_word)
                     .is_some_and(|w| w.load(std::sync::atomic::Ordering::Relaxed) & reg_bit != 0);
                 self.store_made(index, 0);
-                self.retire_phys_slot(index);
+                self.retire_phys_slot_with_key(index, prev_made);
                 self.note_buffer(index, None, true);
                 if was_reg_tex {
                     if let Some(w) = self.is_registry_tex.get(reg_word) {
@@ -5029,7 +5095,21 @@ impl HostHeap {
         (!stays).then_some(which)
     }
 
-    /// [`HostHeap::mirror_by`] for a draw (`for_draw`), else as at the
+    /// Extracts the guest object/resource virtual address carried by a [`View`]
+/// for 16-bit generation ABA tracking inside `ShardedPersistentBindlessTable`.
+#[inline(always)]
+fn view_object_addr(view: &View) -> u64 {
+    match view {
+        View::Constant(addr, _) => *addr,
+        View::Shader(res, _) | View::Unordered(res, _, _) => {
+            super::structure_address(view).unwrap_or(*res as u64)
+        }
+        View::Placed(_, _, desc) => u64::from(desc[10]) | (u64::from(desc[11]) << 32),
+        View::Sampler(_) | View::ConsoleSampler(_) => 0,
+    }
+}
+
+/// [`HostHeap::mirror_by`] for a draw (`for_draw`), else as at the
     /// title's write of the record.
     pub(crate) fn mirror(&self, index: u32, handle: u64, for_draw: bool) -> Option<View> {
         self.mirror_by(index, handle, if for_draw { By::Draw } else { By::Write })
@@ -5156,7 +5236,7 @@ impl HostHeap {
                     self.dirty_ring.record_dirty(index);
                 }
                 if self.indirection.is_some() {
-                    self.retire_phys_slot(index);
+                    self.retire_phys_slot_with_key(index, prev_made);
                 } else if crate::perf_flags::opt_view_mirror()
                     && prev_made == 0
                     && wanted != NULL_KIND_OTHER
@@ -5379,7 +5459,7 @@ impl HostHeap {
                     self.dirty_ring.record_dirty(index);
                 }
                 if self.indirection.is_some() {
-                    self.retire_phys_slot(index);
+                    self.retire_phys_slot_with_key(index, prev_made);
                 } else if crate::perf_flags::opt_view_mirror()
                     && prev_made == 0
                     && self.null_kind[index as usize].load(std::sync::atomic::Ordering::Acquire) == wanted
@@ -5801,7 +5881,7 @@ impl HostHeap {
             }
             self.store_made(index, 0);
             if self.indirection.is_some() {
-                self.retire_phys_slot(index);
+                self.retire_phys_slot_with_key(index, prev_made);
             } else {
                 self.null_kind[index as usize].store(
                     if self.sampler { NULL_KIND_OTHER } else { NULL_KIND_DEFAULT_SRV },
@@ -6077,8 +6157,11 @@ impl HostHeap {
             // (`crate::rt`, programs that pick it from the heap). Tag its
             // shift slot with `SHIFT_STRUCTURE` (`0x80`, S1) so heap-structure
             // shadow shaders never trace non-structure views on AMD RDNA 2.
-            return crate::rt::show(handle, title, self.cpu(phys))
-                .map(|k| (Some(k), larp_shader::emit::SHIFT_STRUCTURE));
+            let shown = crate::rt::show(handle, title, self.cpu(phys));
+            if shown.is_none() {
+                let _ = crate::grc_flush::resolve_null_rt_fallback_slot(title, phys);
+            }
+            return shown.map(|k| (Some(k), larp_shader::emit::SHIFT_STRUCTURE));
         }
         let found = judged?;
         // A placed texture of the registry (every such record was
@@ -6563,6 +6646,14 @@ impl HostHeap {
             if final_made != 0 {
                 self.store_made(index, final_made);
             }
+            self.bindless_register_slot(
+                index,
+                phys,
+                prev_made,
+                final_made,
+                fresh_phys,
+                view_object_addr(&view),
+            );
             if let Some(fence) = paging.fence {
                 queue_paging_slot((self.paging_id, index), handle, record, fence, paging.source);
             }
@@ -6821,6 +6912,14 @@ impl HostHeap {
             final_made = 0;
         }
         self.store_made(index, final_made);
+        self.bindless_register_slot(
+            index,
+            phys,
+            item.prev_made,
+            final_made,
+            fresh_phys,
+            view_object_addr(&item.view),
+        );
         if let Some(fence) = paging.fence {
             let record = [VIEW_TAG, item.key as u32, (item.key >> 32) as u32];
             queue_paging_slot((self.paging_id, index), handle, record, fence, paging.source);
@@ -11137,5 +11236,34 @@ mod tests {
         assert!(kept_slots_low_vram_eligible(KEPT_SWEEP_LOW_VRAM_MAX_BYTES));
         assert!(!kept_slots_low_vram_eligible(KEPT_SWEEP_LOW_VRAM_MAX_BYTES + 1));
         assert!(!kept_slots_low_vram_eligible(24 << 30));
+    }
+
+    #[test]
+    fn bindless_view_object_addr_and_live_table_helpers() {
+        use super::{View, view_object_addr};
+        let mut placed_desc = [0u32; 16];
+        placed_desc[10] = 0x5678_9AB0;
+        placed_desc[11] = 0x0000_1234;
+        assert_eq!(view_object_addr(&View::Constant(0x4000_0000, 256)), 0x4000_0000);
+        assert_eq!(view_object_addr(&View::Placed(false, [0; 14], placed_desc)), 0x0000_1234_5678_9AB0);
+        assert_eq!(view_object_addr(&View::Shader(0x9000, None)), 0x9000);
+        assert_eq!(view_object_addr(&View::Sampler([0; 13])), 0);
+
+        let key = 0xFEED_1234_5678_0001_u64;
+        let obj = 0x0000_4444_0000_1000_u64;
+        let slot = crate::grc_flush::bindless_slot_for_object(
+            key,
+            larp_bindless::BindlessHeapKind::Resource,
+            950_001,
+            obj,
+        )
+        .expect("live table assigns slot");
+        assert_eq!(crate::grc_flush::bindless_lookup_slot_lock_free(key), Some(950_001));
+        assert!(crate::grc_flush::bindless_quarantine_release(key, 10).is_some());
+        assert_eq!(crate::grc_flush::bindless_lookup_slot_lock_free(key), None);
+        assert_eq!(slot.slot_index, 950_001);
+        let (fb, used_fb) = crate::grc_flush::resolve_null_rt_fallback_slot(0, 4);
+        assert!(used_fb);
+        assert_eq!(fb, 0x000E_FFF4);
     }
 }
