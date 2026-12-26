@@ -4,8 +4,8 @@
 //! without the minigame's action named in bindings.ini (#314: the safe's dial).
 //!
 //! After skuza-oss/vodka 0.5.5 (8c65543, `native_actions.rs`; GPL-3.0-or-later): a control's
-//! resolved enabled bit is bit 1 of its byte `+0x158` (set by `0x1401d66b0`, `or byte
-//! [rcx+0x158], 2`; cleared by `0x1401d6790`, `and byte [rcx+0x158], 0xfd`, e.g. the scripts'
+//! resolved enabled bit is bit 1 of its byte `+0x158` (set by `RVA 0x001d_66b0`, `or byte
+//! [rcx+0x158], 2`; cleared by `RVA 0x001d_6790`, `and byte [rcx+0x158], 0xfd`, e.g. the scripts'
 //! `DISABLE_CONTROL_ACTION`). The right stick is a minigame's when, with the mouse captured in
 //! the world:
 //! - a mapping of one of the known minigame stick actions ([`MINIGAME`]) under `RIGHT_X` or
@@ -22,10 +22,10 @@
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
+use larp_titledb::rvadb::hle::minigame::{CONTROLS_COUNT, SOURCES_CAP};
+
 const BUILD_1_0_2_1: &str = "b99f876b74d4a77f";
-const CONTROLS_COUNT: usize = 0xab7_7bd4;
 const CONTROL_SIZE: usize = 0x160;
-const SOURCES_CAP: usize = 0xab7_7e80;
 const LEFT_TRIGGER: u32 = 0x3009;
 const RIGHT_TRIGGER: u32 = 0x300c;
 const LEFT_X: u32 = 0x3010;

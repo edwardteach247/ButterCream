@@ -4,17 +4,18 @@
 
 //! `LARP_JOIN_WAKE=1|all|report|0` (default `1`; `0`/`off` disables: nothing
 //! placed, behaviour unchanged): when the title's main thread enters a
-//! task-graph join (`TaskGraph_WaitAndReset` `0x145098940`) whose graph is not
-//! done, sleeping job workers are woken for the work queued in their pools
-//! instead of leaving that work to the workers the title happened to signal.
+//! task-graph join (`TaskGraph_WaitAndReset`, `rvadb::hle::joinwake::WAIT_RESET`)
+//! whose graph is not done, sleeping job workers are woken for the work queued
+//! in their pools instead of leaving that work to the workers the title happened
+//! to signal.
 //!
 //! Ported from Gimzzy larp v4.0.4 (`joinwake.rs`) with ButterCream hardening:
-//! - Uses a direct `larp_loader::detour` Win64 wrapper with a 2-instruction
-//!   naked trampoline on `TaskGraph_WaitAndReset` (`0x145098940`) so `CALL`/`RET`
+//! - Uses a direct `larp_loader::detour` Win64 wrapper with a `.pdata`-registered
+//!   leaf trampoline on `TaskGraph_WaitAndReset` (`WAIT_RESET`) so `CALL`/`RET`
 //!   stay balanced (zero RSB poisoning) while preserving exact caller return
 //!   address identity (`MAIN_JOIN_RET`) and nested `LARP_JOIN_WAKE_PENDING` depth.
-//! - Hooks ONLY `TaskGraph_WaitAndReset` function entry (`0x145098940`), never
-//!   the mid-function `WAIT_END` (`0x145098990`) whose 16-byte-aligned stack
+//! - Hooks ONLY `TaskGraph_WaitAndReset` function entry (`WAIT_RESET`), never
+//!   the mid-function `WAIT_END` (`RVA 0x0509_8990`) whose 16-byte-aligned stack
 //!   caused 8-byte misalignment GPFs (`0xC0000005`) under `callhook::hook_entry`
 //!   (`27-cnf-kittygasm b856123`).
 //! - Verifies the executable BLAKE3 hash and all 7 code sites byte-for-byte
@@ -29,6 +30,14 @@ use std::sync::atomic::{
 use std::time::{Duration, Instant};
 
 use larp_loader::callhook::{self, Regs};
+use larp_titledb::rvadb::{
+    self,
+    hle::joinwake::{
+        CREATE_POOL, DESC_WAIT_CALL, DESC_WAIT_FN, MAIN_JOIN_RET, POOL_POP, POOLS, QUEUE_EMPTY,
+        QUEUE_POP, WAIT_RESET, WAIT_THUNK,
+    },
+};
+pub(crate) use larp_titledb::rvadb::hle::joinwake::{SIGNAL_PENDING, WAKE_WORKERS};
 use windows_sys::Win32::System::Threading::{
     GetCurrentThread, GetCurrentThreadId, GetThreadPriority, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
 };
@@ -83,35 +92,28 @@ fn stats_requested(mode: Mode) -> bool {
         .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"))
 }
 
-// ---- places (image offsets, build b99f876b) ----
+// ---- places (image offsets, build b99f876b; RVAs live in larp_titledb::rvadb::hle::joinwake) ----
 
-const WAIT_RESET: usize = 0x0509_8940;
 const WAIT_RESET_PROLOGUE: [u8; 5] = [0x56, 0x48, 0x83, 0xec, 0x20];
 
-const CREATE_POOL: usize = 0x0582_cab0;
 const CREATE_POOL_BYTES: [u8; 21] = [
     0x89, 0xc8, 0x49, 0x89, 0xd0, 0x89, 0xca, 0x48, 0x8d, 0x0d, 0x42, 0x32, 0x99, 0x01, 0x48, 0xc1, 0xe0, 0x06,
     0x48, 0x01, 0xc1,
 ];
-const POOL_POP: usize = 0x04d9_d9f0;
 const POOL_POP_BYTES: [u8; 33] = [
     0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x20, 0x48, 0x63, 0x79, 0x18, 0x48, 0x85, 0xff, 0x78, 0x44, 0x48, 0x69,
     0xdf, 0x08, 0x60, 0x00, 0x00, 0x48, 0x89, 0xce, 0x48, 0xff, 0xc7, 0x48, 0x8b, 0x4e, 0x08,
 ];
-const QUEUE_EMPTY: usize = 0x04d9_da50;
 const QUEUE_EMPTY_BYTES: [u8; 11] = [0x8b, 0x01, 0x8b, 0x49, 0x04, 0x39, 0xc8, 0x0f, 0x94, 0xc0, 0xc3];
-const QUEUE_POP: usize = 0x04d9_da60;
 const QUEUE_POP_BYTES: [u8; 15] = [
     0x8b, 0x41, 0x04, 0x41, 0x89, 0xc0, 0x89, 0xc2, 0x41, 0x81, 0xe0, 0xff, 0x07, 0x00, 0x00,
 ];
-pub(crate) const SIGNAL_PENDING: usize = 0x04da_4200;
 pub(crate) const SIGNAL_BYTES: [u8; 60] = [
     0x56, 0x57, 0x48, 0x83, 0xec, 0x28, 0x89, 0xd6, 0x48, 0x89, 0xcf, 0x83, 0xc6, 0x0f, 0xc1, 0xee,
     0x04, 0x89, 0xf2, 0xe8, 0x28, 0x00, 0x00, 0x00, 0x2b, 0x77, 0x14, 0x85, 0xf6, 0x7e, 0x09, 0x48,
     0x8b, 0x4f, 0x28, 0x48, 0x85, 0xc9, 0x75, 0x07, 0x48, 0x83, 0xc4, 0x28, 0x5f, 0x5e, 0xc3, 0x89,
     0xf2, 0x48, 0x83, 0xc4, 0x28, 0x5f, 0x5e, 0xe9, 0x04, 0x00, 0x00, 0x00,
 ];
-pub(crate) const WAKE_WORKERS: usize = 0x04da_4240;
 pub(crate) const WAKE_BYTES: [u8; 150] = [
     0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xec, 0x20, 0x8b, 0x71, 0x14, 0x48, 0x85, 0xf6,
     0x74, 0x79, 0x48, 0x8b, 0x01, 0x39, 0xf2, 0x49, 0x89, 0xf0, 0x0f, 0x4d, 0xd6, 0x49, 0xc1, 0xe0,
@@ -125,8 +127,7 @@ pub(crate) const WAKE_BYTES: [u8; 150] = [
     0x5d, 0x5f, 0x5e, 0x41, 0x5e, 0xc3,
 ];
 
-/// Descriptor wait (`0x1405df600`) pre-wake call site (`0x1405df640`, W9C+-4 `LARP_JOINWAKE_5DF640`).
-const DESC_WAIT_FN: usize = 0x005d_f600;
+/// Descriptor wait (`DESC_WAIT_FN`) pre-wake call site (`DESC_WAIT_CALL`, W9C+-4 `LARP_JOINWAKE_5DF640`).
 const DESC_WAIT_BODY: [u8; 81] = [
     0x56, 0x48, 0x83, 0xec, 0x20, 0x41, 0x0f, 0xb6, 0xc0, 0x48, 0x8d, 0x04, 0x80, 0x83, 0x7c, 0x81,
     0x08, 0x00, 0x78, 0x37, 0x8a, 0x44, 0x81, 0x10, 0x84, 0xc0, 0x78, 0x2f, 0x0f, 0xb6, 0xc0, 0x48,
@@ -135,16 +136,11 @@ const DESC_WAIT_BODY: [u8; 81] = [
     0xe8, 0x8b, 0x8e, 0xb9, 0xff, 0xc7, 0x06, 0x00, 0x00, 0x00, 0x00, 0x48, 0x83, 0xc4, 0x20, 0x5e,
     0xc3,
 ];
-const DESC_WAIT_CALL: usize = 0x005d_f640;
 const DESC_WAIT_CALL_BYTES: [u8; 5] = [0xe8, 0x8b, 0x8e, 0xb9, 0xff];
-const WAIT_THUNK: usize = 0x0017_84d0;
 const WAIT_THUNK_BYTES: [u8; 12] = [0xba, 0xff, 0xff, 0xff, 0xff, 0x48, 0xff, 0x25, 0x44, 0xb6, 0x61, 0x06];
 
-/// Four pool objects (0x40 bytes each) from `0x1471bfd00`.
-const POOLS: usize = 0x071b_fd00;
+/// Stride of each of the four pool objects starting at `POOLS`.
 const POOL_STRIDE: usize = 0x40;
-/// `World_JoinGraphUpdate` return address (`call` at `0x14067b774`): learns the main thread.
-const MAIN_JOIN_RET: u64 = 0x0067_b779;
 
 // ---- state ----
 
@@ -155,7 +151,7 @@ static POOLS_OK: AtomicBool = AtomicBool::new(false);
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static MAIN_TID: AtomicU32 = AtomicU32::new(0);
 static DESC_ACTIVE: AtomicBool = AtomicBool::new(false);
-/// Trampoline to the original `TaskGraph_WaitAndReset` (`0x145098940`) placed via
+/// Trampoline to the original `TaskGraph_WaitAndReset` (`WAIT_RESET`) placed via
 /// `larp_loader::detour` (balanced `CALL`/`RET`, zero RSB poisoning).
 static WAIT_RESET_ORIG: AtomicUsize = AtomicUsize::new(0);
 
@@ -462,7 +458,7 @@ fn default_on(raw: Option<&str>) -> bool {
     !matches!(raw.map(str::trim), Some("0" | "off" | "false" | "no"))
 }
 
-/// Descriptor wait (`0x1405df640`) with pre-wake policy on `title-main`.
+/// Descriptor wait (`DESC_WAIT_CALL`) with pre-wake policy on `title-main`.
 ///
 /// # Safety
 /// The descriptor wait hook is installed and the guest handle is valid.
@@ -471,7 +467,7 @@ pub unsafe extern "system" fn desc_wait(handle: usize) -> u32 {
         desc_entered();
     }
     unsafe {
-        let wait = std::mem::transmute::<usize, WaitThunk>(BASE.load(Relaxed) + WAIT_THUNK);
+        let wait = std::mem::transmute::<usize, WaitThunk>(rvadb::resolve_rva(BASE.load(Relaxed), WAIT_THUNK));
         wait(handle)
     }
 }
@@ -498,20 +494,26 @@ fn desc_entered() {
 
 unsafe fn install_desc_wait(base: usize, hook: WaitThunk) {
     // SAFETY: mapped title image at `base`, verified before patching.
-    let body = unsafe { std::slice::from_raw_parts((base + DESC_WAIT_FN) as *const u8, DESC_WAIT_BODY.len()) };
-    let thunk = unsafe { std::slice::from_raw_parts((base + WAIT_THUNK) as *const u8, WAIT_THUNK_BYTES.len()) };
+    let body = unsafe { std::slice::from_raw_parts(rvadb::resolve_rva(base, DESC_WAIT_FN) as *const u8, DESC_WAIT_BODY.len()) };
+    let thunk = unsafe { std::slice::from_raw_parts(rvadb::resolve_rva(base, WAIT_THUNK) as *const u8, WAIT_THUNK_BYTES.len()) };
     if body != DESC_WAIT_BODY || thunk != WAIT_THUNK_BYTES {
-        tracing::warn!("join wake: descriptor wait at 0x1405df640 did not match expected bytes; not placed");
+        tracing::warn!(
+            at = format_args!("{:#x}", rvadb::retail_va(DESC_WAIT_CALL)),
+            "join wake: descriptor wait did not match expected bytes; not placed"
+        );
         return;
     }
     if let Err(e) = unsafe {
-        larp_loader::call_site(base + DESC_WAIT_CALL, &DESC_WAIT_CALL_BYTES, hook as *const () as usize)
+        larp_loader::call_site(rvadb::resolve_rva(base, DESC_WAIT_CALL), &DESC_WAIT_CALL_BYTES, hook as *const () as usize)
     } {
         tracing::warn!("join wake: descriptor wait hook not placed ({e})");
         return;
     }
     DESC_ACTIVE.store(true, Relaxed);
-    tracing::info!("join wake (LARP_JOINWAKE_5DF640=1): active on descriptor wait 0x1405df640 (main thread only)");
+    tracing::info!(
+        at = format_args!("{:#x}", rvadb::retail_va(DESC_WAIT_CALL)),
+        "join wake (LARP_JOINWAKE_5DF640=1): active on descriptor wait (main thread only)"
+    );
 }
 
 /// Records entry into a tracked `LARP_JOIN_WAKE_PENDING` join on this thread.
@@ -655,7 +657,7 @@ fn scaled_job_pool_workers(
     }
 }
 
-/// RAGE `Job_CreatePoolN` descriptor (`desc` at `rdx`, verified at `0x141AD0D60`).
+/// RAGE `Job_CreatePoolN` descriptor (`desc` at `rdx`, verified at `RVA 0x01ad_0d60`).
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct PoolDesc {
@@ -685,7 +687,7 @@ unsafe extern "C" fn on_create_pool(regs: *mut Regs) {
     if target <= desc.worker_count {
         return;
     }
-    // Extend optional per-worker affinity array so `0x141AD0EA5` never reads past
+    // Extend optional per-worker affinity array so `RVA 0x01ad_0ea5` never reads past
     // the caller's original array when `r13 >= orig_workers`.
     let new_aff = if desc.affinity_array != 0 {
         let mut aff = vec![u32::MAX; target as usize];
@@ -921,22 +923,23 @@ fn wait_pre(graph: u64, ret: u64, tid: u32, main: u32) -> (bool, bool, bool, [(u
     (active_join, entered_pending, m.wakes(), plan)
 }
 
-/// Thin naked entry trampoline for `TaskGraph_WaitAndReset` (`0x145098940..0x1450989a1`).
+/// Returns the `.pdata`-registered leaf entry trampoline for
+/// `TaskGraph_WaitAndReset` (`RVA 0x0509_8940..0x0509_89a1`).
 ///
 /// Verified against `game_scarlett_master.exe` 1.0.2.1 (`UNWIND_INFO` `flags = 0`):
 /// 1-arg Win64 ABI `(rcx = TaskGraph *) -> void`; `rdx` is overwritten at
-/// `0x145098953` (`lea rdx, [rip + 0x56]`) and neither `r8`/`r9`/`xmm0..xmm5` nor
+/// `RVA 0x0509_8953` (`lea rdx, [rip + 0x56]`) and neither `r8`/`r9`/`xmm0..xmm5` nor
 /// stack args are read (and the wait path calls `WaitForSingleObject` at
-/// `0x145098988` before tail-jumping `[rcx] + 0x40`). Captures the caller's exact
+/// `RVA 0x0509_8988` before tail-jumping `[rcx] + 0x40`). Captures the caller's exact
 /// return address from `[rsp]` into `rdx` without mutating the stack so `CALL`/`RET`
 /// remain paired (zero RSB poisoning) and `MAIN_JOIN_RET` (`+0x67b779`) stays intact.
-#[unsafe(naked)]
-unsafe extern "win64" fn wait_reset_detour(_graph: u64) -> u64 {
-    core::arch::naked_asm!(
-        "mov rdx, [rsp]",
-        "jmp {inner}",
-        inner = sym wait_reset_wrapper,
-    )
+fn wait_reset_detour_addr() -> Result<usize, &'static str> {
+    static ENTRY: OnceLock<Result<usize, &'static str>> = OnceLock::new();
+    *ENTRY.get_or_init(|| {
+        crate::modules::waits::pdata_stub::emit_leaf_capture_ret(
+            wait_reset_wrapper as *const () as usize,
+        )
+    })
 }
 
 /// Direct Win64 wrapper for `TaskGraph_WaitAndReset` (`rcx = graph`, `rdx = caller ret`).
@@ -1016,7 +1019,7 @@ unsafe fn verify_all_sites(base: usize) -> bool {
         if found != want {
             tracing::warn!(
                 "join wake: {what} at {:#x} mismatch ({found:02x?} != {want:02x?}); nothing placed",
-                0x1_4000_0000usize + off
+                rvadb::retail_va(off)
             );
             return false;
         }
@@ -1055,12 +1058,19 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
     // mid-function `WAIT_END` (its 16B-aligned stack caused 8B misalignment GPFs, `b856123`).
     // `WAIT_RESET_PROLOGUE` is `push rsi; sub rsp, 0x20` (5 whole bytes, zero RIP-relative).
     // SAFETY: bytes verified above; no title threads running; `BASE` is already published.
+    let detour_stub = match wait_reset_detour_addr() {
+        Ok(addr) => addr,
+        Err(e) => {
+            tracing::warn!("join wake: failed to emit .pdata trampoline ({e}); nothing placed");
+            return;
+        }
+    };
     if let Err(e) = unsafe {
         larp_loader::detour(
-            base + WAIT_RESET,
+            rvadb::resolve_rva(base, WAIT_RESET),
             &WAIT_RESET_PROLOGUE,
             &[],
-            wait_reset_detour as *const () as usize,
+            detour_stub,
             &WAIT_RESET_ORIG,
         )
     } {
@@ -1128,13 +1138,14 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
         }
     }
     tracing::info!(
-        "join wake (LARP_JOIN_WAKE={}, stats={}, pools=4, proactive_signal={}, pending_hook={}, desc_wait={}, watch={}): hooked TaskGraph_WaitAndReset 0x145098940",
+        "join wake (LARP_JOIN_WAKE={}, stats={}, pools=4, proactive_signal={}, pending_hook={}, desc_wait={}, watch={}): hooked TaskGraph_WaitAndReset {:#x}",
         m.text(),
         if track { "on" } else { "off" },
         proactive_ok,
         crate::joinpending::active(),
         descriptor_wait_installed(),
         WATCHER.get().is_some(),
+        rvadb::retail_va(WAIT_RESET),
     );
 
     if track {
@@ -1465,11 +1476,19 @@ mod tests {
             std::ptr::copy_nonoverlapping(caller_bytes.as_ptr(), caller as *mut u8, caller_bytes.len());
             std::ptr::copy_nonoverlapping(target_bytes.as_ptr(), target as *mut u8, target_bytes.len());
             (target as *mut u8).add(target_bytes.len()).write(0xC3); // ret
+            let stub = wait_reset_detour_addr().expect(".pdata wait_reset trampoline");
+            let mut img = 0u64;
+            let rt = windows_sys::Win32::System::Diagnostics::Debug::RtlLookupFunctionEntry(
+                stub as u64,
+                &mut img,
+                std::ptr::null_mut(),
+            );
+            assert!(!rt.is_null(), "wait_reset detour stub must register .pdata");
             larp_loader::detour(
                 target,
                 &WAIT_RESET_PROLOGUE,
                 &[],
-                wait_reset_detour as *const () as usize,
+                stub,
                 &WAIT_RESET_ORIG,
             )
             .expect("detour");

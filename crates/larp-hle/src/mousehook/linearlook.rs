@@ -3,40 +3,40 @@
 //! build 1.0.2.1 (`09-darner d1800bef` / `4bfd5327`, GPL-3.0-or-later).
 //!
 //! While the mouse is captured and keyboard/mouse was the last input, replaces
-//! the turn scales `(a, b)` returned by `0x140a05220` (called from `0x140a051d7`)
+//! the turn scales `(a, b)` returned by `TURN_SCALE` (called from `TURN_SCALE_CALL`)
 //! with `(dt * m_x, dt * m_y)` — i.e., ramp at full 1.0 so turn rate follows
 //! input linearly. Controllers keep the title's original stick ramp.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use larp_titledb::rvadb::{
+    self,
+    hle::linearlook::{
+        ENGINE_TIMER, OTHER_TIMER, TIMER_PICK_AT, TURN_SCALE, TURN_SCALE_CALL, TURN_SCALE_TAIL_AT,
+    },
+};
+
 use crate::modules::gameinput::{self, mouse};
 
-/// `call 0x140a05220` in the turn node's update (`0x140a05140`).
-const TURN_SCALE_CALL: usize = 0x00a0_51d7;
+/// `call TURN_SCALE` in the turn node's update (`RVA 0x00a0_5140`).
 const TURN_SCALE_CALL_OLD: [u8; 5] = [0xE8, 0x44, 0x00, 0x00, 0x00];
-/// The turn scales `(a, b)` (`0x140a05220`).
-const TURN_SCALE: usize = 0x00a0_5220;
-/// Its start up to the mode test (`cmp byte [r14 + 0x1d], 1; jne`).
+/// Start of `TURN_SCALE` up to the mode test (`cmp byte [r14 + 0x1d], 1; jne`).
 const TURN_SCALE_HEAD: [u8; 0x34] = [
     0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x58, 0xc5, 0xf8, 0x29, 0x74, 0x24,
     0x40, 0x8b, 0x41, 0x0c, 0x48, 0x89, 0xcb, 0x48, 0x8b, 0x49, 0x10, 0x4c, 0x89, 0xc6, 0x48, 0x89, 0xd7, 0xff,
     0xc8, 0x4c, 0x8b, 0x34, 0xc1, 0x41, 0x80, 0x7e, 0x1d, 0x01, 0x0f, 0x85, 0x8b, 0x00, 0x00, 0x00,
 ];
 /// Its tail: `a *= [node + 0x60][0]`, `b *= [node + 0x60][1]`.
-const TURN_SCALE_TAIL_AT: usize = 0x00a0_52ae;
 const TURN_SCALE_TAIL: [u8; 0x23] = [
     0x48, 0x8b, 0x43, 0x60, 0xc5, 0xfa, 0x10, 0x07, 0xc5, 0xf8, 0x28, 0x74, 0x24, 0x40, 0xc5, 0xfa, 0x59, 0x00,
     0xc5, 0xfa, 0x11, 0x07, 0xc5, 0xfa, 0x10, 0x06, 0xc5, 0xfa, 0x59, 0x40, 0x04, 0xc5, 0xfa, 0x11, 0x06,
 ];
 /// The caller's timer choice: `lea rax, [ENGINE_TIMER]; lea rcx, [OTHER_TIMER]; cmp byte
 /// [r14 + 0x1c], 0; cmovne rcx, rax; vmovss xmm3, [rcx + 0xc]`.
-const TIMER_PICK_AT: usize = 0x00a0_5171;
 const TIMER_PICK: [u8; 0x1c] = [
     0x48, 0x8d, 0x05, 0xc8, 0x9d, 0x1b, 0x0a, 0x48, 0x8d, 0x0d, 0xd9, 0x31, 0xf5, 0x09, 0x41, 0x80, 0x7e, 0x1c,
     0x00, 0x48, 0x0f, 0x45, 0xc8, 0xc5, 0xfa, 0x10, 0x59, 0x0c,
 ];
-const ENGINE_TIMER: usize = 0x0abb_ef40;
-const OTHER_TIMER: usize = 0x0a95_8358;
 
 /// The image, once the redirect is in (0: not).
 static BASE: AtomicUsize = AtomicUsize::new(0);
@@ -59,7 +59,7 @@ fn linear_scales(dt: f32, m: [f32; 2]) -> Option<[f32; 2]> {
 }
 
 /// Direct Win64 call-site wrapper for `TURN_SCALE_CALL`
-/// (`0x140A051D7 -> 0x140A05220`): verified ABI `(rcx = node, rdx = a, r8 = b, xmm3 = dt: f32) -> void`
+/// (`TURN_SCALE_CALL -> TURN_SCALE`): verified ABI `(rcx = node, rdx = a, r8 = b, xmm3 = dt: f32) -> void`
 /// with no `r9`/`xmm0..xmm2`/stack args; keeps balanced `CALL`/`RET` (zero RSB poisoning).
 unsafe extern "win64" fn turn_scale_wrapper(node: u64, a: u64, b: u64, dt: f32) {
     let should_override = applies(mouse::linear_look_now(), mouse::mouse_captured(), gameinput::last_input())
@@ -67,15 +67,15 @@ unsafe extern "win64" fn turn_scale_wrapper(node: u64, a: u64, b: u64, dt: f32) 
         && a != 0
         && b != 0;
     let base = BASE.load(Ordering::Acquire);
-    // SAFETY: verified target `0x140A05220` with matching `(rcx, rdx, r8, xmm3)` Win64 ABI.
+    // SAFETY: verified target `rvadb::hle::linearlook::TURN_SCALE` with matching `(rcx, rdx, r8, xmm3)` Win64 ABI.
     let orig: unsafe extern "win64" fn(u64, u64, u64, f32) =
-        unsafe { std::mem::transmute(base + TURN_SCALE) };
+        unsafe { std::mem::transmute(rvadb::resolve_rva(base, TURN_SCALE)) };
     unsafe { orig(node, a, b, dt) };
     if !should_override {
         return;
     }
     let _ = std::panic::catch_unwind(|| {
-        // SAFETY: `node` is the turn node `0x140a05220` just read through the same fields;
+        // SAFETY: `node` is the turn node `TURN_SCALE` just read through the same fields;
         // every pointer is range-checked before dereferencing.
         unsafe {
             let count = ((node + 0x0c) as *const u32).read_unaligned() as u64;

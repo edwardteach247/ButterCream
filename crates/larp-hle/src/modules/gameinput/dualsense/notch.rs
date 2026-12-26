@@ -1,7 +1,7 @@
 //! The R2 throttle notch in vehicles, as the PS5 build adds it.
 //!
 //! Both builds run a vehicle trigger producer each frame (Xbox
-//! `0x140d1b510`) that drives the trigger effect sources by name. On the
+//! `rvadb::hle::dualsense::notch::PRODUCER`) that drives the trigger effect sources by name. On the
 //! PS5 (`sub_5B32C20`, 0x5b34543..0x5b35a0e) the source 1937662562 gives R2
 //! the "notch" profile the chooser picks for the car: one bump at 70% of
 //! the pull. The Xbox build has the source and its data, but its producer
@@ -9,7 +9,7 @@
 //! the producer runs, then, while a DualSense is open, the PS5 block:
 //!
 //! - only for vehicle classes other than 8, with the producer's gate
-//!   (`0x140d1bab0`) and the vehicle's component-12 byte +0x14d (a flag
+//!   (`PRODUCER_GATE`) and the vehicle's component-12 byte +0x14d (a flag
 //!   scripts set; no component counts as set). The PS5 also asks its
 //!   Adaptive Speed Limiter setting (+0x27c of its settings object), which
 //!   the Xbox build has no counterpart of: `super::limiter_setting` stands
@@ -26,19 +26,13 @@
 
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
 
-/// The producer's call in `0x140d1ab40`, and the producer.
-const CALL_SITE: usize = 0xd1_ab6a;
+use larp_titledb::rvadb::hle::dualsense::notch::{
+    CALL_SITE, COMPONENT_12, COMPONENT_17, CONTROL_MODE, PLAYER_VEHICLE, PRODUCER, PRODUCER_GATE,
+    PROFILE_CHOOSER, SOURCE_FIND, SOURCE_GET,
+};
+
+/// The producer's call bytes in `RVA 0x00d1_ab40` (calls `PRODUCER`).
 const CALL: [u8; 5] = [0xe8, 0xa1, 0x09, 0x00, 0x00];
-const PRODUCER: usize = 0xd1_b510;
-/// The title functions the PS5 block calls, in the Xbox build.
-const PLAYER_VEHICLE: usize = 0x4dd_7540;
-const CONTROL_MODE: usize = 0x74_f3b0;
-const PROFILE_CHOOSER: usize = 0xd1_bc90;
-const PRODUCER_GATE: usize = 0xd1_bab0;
-const SOURCE_FIND: usize = 0xd1_b0b0;
-const SOURCE_GET: usize = 0xd1_b010;
-const COMPONENT_12: usize = 0x4ec_2d10;
-const COMPONENT_17: usize = 0x4e2_4670;
 
 /// The notch source's name, and the type its object answers to.
 const NOTCH_SOURCE: u32 = 1_937_662_562;

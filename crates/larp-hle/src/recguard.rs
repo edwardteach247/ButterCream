@@ -3,27 +3,26 @@
 //! when type-0x1a records approach `0xff00` bytes.
 //!
 //! Uses ButterCream's 256-bit YMM-safe `larp_loader::callhook::hook_entry` at
-//! `0x144e4e010` (all bytes verified before patching). Fast path is a single
-//! `u16` read + compare (`used + 0x30 <= 0xff00`) with zero locks, zero
-//! `_rdtsc`, zero hash tables, and zero background threads.
+//! `rvadb::hle::recguard::PUSHER` (all bytes verified before patching). Fast
+//! path is a single `u16` read + compare (`used + 0x30 <= 0xff00`) with zero
+//! locks, zero `_rdtsc`, zero hash tables, and zero background threads.
 
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
 use larp_loader::callhook::{self, Regs};
+use larp_titledb::rvadb::{
+    self,
+    hle::recguard::{
+        COMPACT, DEDUP_EXEMPTION, GROW_CAP_STORE, KILL, KILL_RELEASE_CALL, PUSHER,
+        PUSHER_CALL_SITE,
+    },
+};
 
 use crate::hookguard::guard;
 
-const PREFERRED: u64 = 0x1_4000_0000;
-
-/// The type-0x1a pusher.
-const PUSHER: usize = 0x04e4_e010;
 /// Its prologue: push r14; push rsi; push rdi; push rbx; sub rsp,0x28.
 const PUSHER_PROLOGUE: [u8; 9] = [0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x28];
-/// The title's record kill.
-const KILL: usize = 0x04e4_e790;
-/// The title's compaction.
-const COMPACT: usize = 0x0529_6600;
 
 /// Every byte relied on in the known title build.
 const CHECKS: &[(usize, &[u8], &str)] = &[
@@ -33,7 +32,7 @@ const CHECKS: &[(usize, &[u8], &str)] = &[
             0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x28, 0x4d, 0x89, 0xce, 0x4c, 0x89, 0xc3, 0x41, 0xb0, 0x1a,
             0x41, 0xb1, 0x20, 0x48, 0x89, 0xce, 0xe8, 0x63, 0x4d, 0xf5, 0xff,
         ],
-        "type-0x1a pusher 0x144e4e010",
+        "type-0x1a pusher (RVA 0x04e4_e010)",
     ),
     (
         KILL,
@@ -41,17 +40,17 @@ const CHECKS: &[(usize, &[u8], &str)] = &[
             0x56, 0x48, 0x83, 0xec, 0x20, 0x0f, 0xb7, 0x41, 0x0c, 0xa9, 0x00, 0x10, 0x00, 0x00, 0x75, 0x1a, 0x25, 0xff,
             0xef, 0x00, 0x00, 0xc7, 0x41, 0x08, 0x00, 0x00, 0x00, 0x00, 0xc6, 0x41, 0x0f, 0x00, 0x66, 0x89, 0x41, 0x0c,
         ],
-        "record kill 0x144e4e790",
+        "record kill (RVA 0x04e4_e790)",
     ),
-    (0x04e4_e7ba, &[0x48, 0x89, 0xce, 0xe8, 0xde, 0x34, 0xf8, 0xff], "record kill's release call"),
+    (KILL_RELEASE_CALL, &[0x48, 0x89, 0xce, 0xe8, 0xde, 0x34, 0xf8, 0xff], "record kill's release call"),
     (
         COMPACT,
         &[0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x18],
-        "compact 0x145296600",
+        "compact (RVA 0x0529_6600)",
     ),
-    (0x04da_2eac, &[0x49, 0x89, 0x5e, 0x08, 0x66, 0x41, 0x89, 0x7e, 0x28], "grow's 16-bit cap store 0x144da2eb0"),
-    (0x04e4_e59e, &[0x80, 0xfb, 0x1a, 0x74, 0xb8], "dedup's type-0x1a exemption 0x144e4e59e"),
-    (0x04e4_df49, &[0xe8, 0xc2, 0x00, 0x00, 0x00], "the pusher's call site 0x144e4df49"),
+    (GROW_CAP_STORE, &[0x49, 0x89, 0x5e, 0x08, 0x66, 0x41, 0x89, 0x7e, 0x28], "grow's 16-bit cap store (RVA 0x04da_2eb0)"),
+    (DEDUP_EXEMPTION, &[0x80, 0xfb, 0x1a, 0x74, 0xb8], "dedup's type-0x1a exemption (RVA 0x04e4_e59e)"),
+    (PUSHER_CALL_SITE, &[0xe8, 0xc2, 0x00, 0x00, 0x00], "the pusher's call site (RVA 0x04e4_df49)"),
 ];
 
 const NEAR: u32 = 0xff00;
@@ -251,13 +250,13 @@ fn differences(base: usize, size: usize, checks: &[(usize, &[u8], &str)]) -> Vec
     let mut bad = Vec::new();
     for &(rva, want, what) in checks {
         if rva + want.len() > size {
-            bad.push(format!("{:#x} ({what}): outside image", rva as u64 + PREFERRED));
+            bad.push(format!("{:#x} ({what}): outside image", rvadb::retail_va_u64(rva as u64)));
             continue;
         }
         // SAFETY: inside the mapped title image (size checked).
-        let got = unsafe { std::slice::from_raw_parts((base + rva) as *const u8, want.len()) };
+        let got = unsafe { std::slice::from_raw_parts(rvadb::resolve_rva(base, rva) as *const u8, want.len()) };
         if got != want {
-            bad.push(format!("{:#x} ({what}): bytes mismatch", rva as u64 + PREFERRED));
+            bad.push(format!("{:#x} ({what}): bytes mismatch", rvadb::retail_va_u64(rva as u64)));
         }
     }
     bad
@@ -289,7 +288,8 @@ pub unsafe fn install(base: usize, size: usize, known_build: bool) {
     }
     tracing::info!(
         mode = if mode == Mode::Act { "1" } else { "report" },
-        "recset guard: active at 0x144e4e010 (YMM-safe, LARP_RECSET_GUARD=0 disables)"
+        at = format_args!("{:#x}", rvadb::retail_va(PUSHER)),
+        "recset guard: active (YMM-safe, LARP_RECSET_GUARD=0 disables)"
     );
 }
 

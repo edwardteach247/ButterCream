@@ -11,26 +11,26 @@
 //! to the pad's speaker port (`0x8388301`; the recording: mono, in the first
 //! 256 floats of the port's buffer, the phone's sounds, a call, the police
 //! radio). Where the pad has no speaker the routing puts selector 6 on
-//! selector 2's group, the television's (PS5 and Xbox alike, `0x144de67b0`).
+//! selector 2's group, the television's (PS5 and Xbox alike, `RVA 0x04de_67b0`).
 //!
 //! The Xbox build makes no `Pad` group, and its routing always takes that
 //! fallback; its selector-6 case keeps only the haptics. Here, while a
 //! DualSense is open and its USB audio is playing:
 //!
 //! - `Pad` is made and registered before `PadHaptics`, as on the PS5 (the
-//!   call to `PadHaptics`' maker in the audio set-up, `0x141d2dd9d`);
-//! - the fallback leaves selector 6 alone (`0x144de69cf`);
-//! - the selector's group lookup (`0x144de7250`, called at `0x144de6ab3`)
+//!   call to `PadHaptics`' maker in the audio set-up, `MAKERS_CALL`);
+//! - the fallback leaves selector 6 alone (`FALLBACK`);
+//! - the selector's group lookup (`LOOKUP`, called at `LOOKUP_CALL`)
 //!   gives `Pad` for selector 6;
-//! - the selector-6 case (`0x144de6bc0`) makes the PS5's send with the
-//!   title's own send (`0x144de7800`: group, gain, the voice's sends, the
+//! - the selector-6 case (`SELECTOR_6`) makes the PS5's send with the
+//!   title's own send (`SEND`: group, gain, the voice's sends, the
 //!   channel) before the haptics;
 //! - the group's frame is taken at the mixer's output step (`haptics`) and
 //!   played on the speaker: the pad's 4-channel USB audio, channel 2, with
 //!   the pad's output path set to its speaker (`set_report`).
 //!
 //! The same voice also goes to the television as it goes there without
-//! the speaker: the routing's send for its group (`0x144de7060`: the group
+//! the speaker: the routing's send for its group (`PAN_SEND`: the group
 //! selector 2 looks up, the voice's gain, its pan from the routing's frame,
 //! its sends), so the phone, calls and the police radio are heard from the
 //! pad and the television at once. The television's send is never left
@@ -43,42 +43,36 @@ use std::collections::VecDeque;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
+use larp_titledb::rvadb::{
+    self,
+    hle::dualsense::speaker::{
+        FALLBACK, LOOKUP, LOOKUP_CALL, MAKE_GROUP, MAKERS_CALL, PAD_HAPTICS_MAKER, PAN_SEND,
+        RADIO_GROUP_STORE, RADIO_UPDATE, REGISTER_GROUP, SELECTOR_6, SELECTOR_6_CASE, SEND,
+        SOUND_OF_HANDLE, SOUND_STOP,
+    },
+};
+
 use super::super::lock;
 use super::haptics::{FRAME, GROUP_BUFFERS, GROUP_CHANNELS, GROUP_COUNT, GROUP_SIZE, GROUPS, MANAGER};
 
-/// The call to `PadHaptics`' maker in the audio set-up.
-const MAKERS_CALL: usize = 0x1d2_dd9d;
+/// The call bytes to `PadHaptics`' maker at `MAKERS_CALL`.
 const MAKERS_CALL_BYTES: [u8; 5] = [0xe8, 0x2e, 0x52, 0xf8, 0x03];
-const PAD_HAPTICS_MAKER: usize = 0x5cb_2fd0;
-/// The mix manager's group maker and its registration.
-const MAKE_GROUP: usize = 0x180_e380;
-const REGISTER_GROUP: usize = 0x58f_baa0;
 /// In the manager: the room for groups (u32, beside the count of groups
 /// made), and the registered groups' count (of 18 places from +0x1240).
 const GROUP_ROOM: usize = 0x10;
 const REGISTERED: usize = 0x12d0;
 const REGISTER_ROOM: u32 = 18;
 
-/// The routing's fallback, `mov edi, 2` (the voice's selector 6 made 2).
-const FALLBACK: usize = 0x4de_69cf;
+/// The routing's fallback (`FALLBACK`), `mov edi, 2` (the voice's selector 6 made 2).
 const FALLBACK_BYTES: [u8; 5] = [0xbf, 0x02, 0x00, 0x00, 0x00];
-/// The selector's group lookup and its call in the routing.
-const LOOKUP: usize = 0x4de_7250;
-const LOOKUP_CALL: usize = 0x4de_6ab3;
+/// The selector's group lookup call bytes (`LOOKUP_CALL -> LOOKUP`).
 const LOOKUP_CALL_BYTES: [u8; 5] = [0xe8, 0x98, 0x07, 0x00, 0x00];
-/// The routing's `je` to its selector-6 case, and the case.
-const SELECTOR_6: usize = 0x4de_6bc0;
+/// The routing's `je` to its selector-6 case (`SELECTOR_6 -> SELECTOR_6_CASE`).
 const SELECTOR_6_BYTES: [u8; 6] = [0x0f, 0x84, 0xf6, 0x03, 0x00, 0x00];
-const SELECTOR_6_CASE: usize = 0x4de_6fbc;
-/// The title's single-channel send: group (ecx), gain (xmm1), the voice's
-/// sends (r8), the channel (r9d); its first bytes.
-const SEND: usize = 0x4de_7800;
+/// First bytes of `SEND`: group (ecx), gain (xmm1), voice's sends (r8), channel (r9d).
 const SEND_ENTRY: [u8; 8] = [0x48, 0x83, 0xec, 0x48, 0x83, 0xf9, 0xff, 0x74];
 
-/// The routing's send to a group with the voice's pan: group (ecx), gain
-/// (xmm1), the pan (r8: four vectors in the routing's frame at +0x50), the
-/// voice's sends (r9); its first bytes.
-const PAN_SEND: usize = 0x4de_7060;
+/// First bytes of `PAN_SEND`: group (ecx), gain (xmm1), pan (r8: routing frame +0x50), sends (r9).
 const PAN_SEND_ENTRY: [u8; 8] = [0x83, 0xf9, 0xff, 0x74, 0x3d, 0xc4, 0xe2, 0x79];
 
 /// The most samples kept waiting (50 ms).
@@ -147,18 +141,14 @@ pub(super) fn apply_bt_zero_enum_led(block: &mut [u8]) {
 
 /// Police-radio emitter route-6 hooks (`LARP_DS_POLICE_RADIO`, default ON;
 /// adapted from `57-larp-more-better` `af6892c`).
-const RADIO_GROUP_STORE: usize = 0xb9_a3bd;
 const RADIO_GROUP_STORE_BYTES: [u8; 9] = [0x66, 0x41, 0x89, 0x84, 0x24, 0x82, 0x03, 0x00, 0x00];
 const RADIO_ROUTE_STORE: [u8; 9] = [0x41, 0xc6, 0x84, 0x24, 0x94, 0x03, 0x00, 0x00, 0x06];
-const RADIO_UPDATE: usize = 0xb9_9f80;
 const RADIO_UPDATE_PROLOGUE: [u8; 19] = [
     0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xec, 0x08,
     0x04, 0x00, 0x00,
 ];
 const RADIO_SOUND_B: usize = 0x18;
-const SOUND_OF_HANDLE: usize = 0x4da_31b0;
 const SOUND_OF_HANDLE_PROLOGUE: [u8; 5] = [0x44, 0x0f, 0xb6, 0x41, 0x06];
-const SOUND_STOP: usize = 0x95_19a0;
 const SOUND_STOP_PROLOGUE: [u8; 6] = [0x41, 0x56, 0x56, 0x57, 0x55, 0x53];
 const SOUND_STOP_HASH: u32 = 0x7585_d45d;
 const RADIO_SEEN_MAX: usize = 64;
@@ -168,19 +158,20 @@ static INSTALLED: AtomicBool = AtomicBool::new(false);
 /// `Pad`: the group and its index (-1 until made).
 static GROUP: AtomicUsize = AtomicUsize::new(0);
 static GROUP_ID: AtomicI32 = AtomicI32::new(-1);
+/// Address of the mirrored `AtomicI32` inside the `.pdata` selector-6 stub's data page.
+static GROUP_ID_SLOT: AtomicUsize = AtomicUsize::new(0);
 /// Read by the fallback's stub: 1 while selector 6 goes to `Pad`; and
 /// whether it ever did.
 static ROUTED: AtomicU32 = AtomicU32::new(0);
 static EVER: AtomicBool = AtomicBool::new(false);
-/// The selector's group lookup in the image, for [`stub`].
+/// The selector's group lookup & send addresses in the image.
 static LOOKUP_AT: AtomicUsize = AtomicUsize::new(0);
 static SEND_AT: AtomicUsize = AtomicUsize::new(0);
 static PAN_SEND_AT: AtomicUsize = AtomicUsize::new(0);
 /// The television's group for the voice being routed to `Pad` (-1: none),
-/// set by [`group_for`] just before [`selector_6`] reads
+/// set by [`group_for`] just before [`selector_6_inner`] reads
 /// it in the same routing call.
 static TV_GROUP: AtomicI32 = AtomicI32::new(-1);
-static CASE_AT: AtomicUsize = AtomicUsize::new(0);
 /// Linear gain applied to `Pad` speaker samples (`LARP_DS_SPEAKER_GAIN_DB`, default `0.0` dB).
 static SPEAKER_GAIN: AtomicU32 = AtomicU32::new(0x3f80_0000);
 /// 1 while the TV/main output send in [`selector_6`] should also run (fail closed = 1).
@@ -389,21 +380,42 @@ pub(super) unsafe fn install(base: usize) -> Result<(), String> {
         }
     }
     BASE.store(base, Ordering::Release);
-    LOOKUP_AT.store(base + LOOKUP, Ordering::Release);
-    SEND_AT.store(base + SEND, Ordering::Release);
-    PAN_SEND_AT.store(base + PAN_SEND, Ordering::Release);
-    CASE_AT.store(base + SELECTOR_6_CASE, Ordering::Release);
+    LOOKUP_AT.store(rvadb::resolve_rva(base, LOOKUP), Ordering::Release);
+    SEND_AT.store(rvadb::resolve_rva(base, SEND), Ordering::Release);
+    PAN_SEND_AT.store(rvadb::resolve_rva(base, PAN_SEND), Ordering::Release);
+    let (selector_6_addr, group_id_slot) = emit_selector_6_stub(
+        rvadb::resolve_rva(base, SELECTOR_6),
+        selector_6_inner as *const () as usize,
+        rvadb::resolve_rva(base, SELECTOR_6_CASE),
+    )?;
+    GROUP_ID_SLOT.store(group_id_slot, Ordering::Release);
     lock(&RING).reserve(BACKLOG);
     // SAFETY: the caller's; each site was compared above.
     unsafe {
-        larp_loader::call_site(base + MAKERS_CALL, &MAKERS_CALL_BYTES, make_groups as *const () as usize)
-            .map_err(|e| format!("the group makers: {e}"))?;
-        larp_loader::call_stub(base + FALLBACK, &FALLBACK_BYTES, &fallback_stub())
-            .map_err(|e| format!("the routing's fallback: {e}"))?;
-        larp_loader::call_site(base + LOOKUP_CALL, &LOOKUP_CALL_BYTES, group_for as *const () as usize)
-            .map_err(|e| format!("the group lookup: {e}"))?;
-        jump_site_local(base + SELECTOR_6, &SELECTOR_6_BYTES, selector_6 as *const () as usize)
-            .map_err(|e| format!("the selector-6 case: {e}"))?;
+        larp_loader::call_site(
+            rvadb::resolve_rva(base, MAKERS_CALL),
+            &MAKERS_CALL_BYTES,
+            make_groups as *const () as usize,
+        )
+        .map_err(|e| format!("the group makers: {e}"))?;
+        larp_loader::call_stub(
+            rvadb::resolve_rva(base, FALLBACK),
+            &FALLBACK_BYTES,
+            &fallback_stub(),
+        )
+        .map_err(|e| format!("the routing's fallback: {e}"))?;
+        larp_loader::call_site(
+            rvadb::resolve_rva(base, LOOKUP_CALL),
+            &LOOKUP_CALL_BYTES,
+            group_for as *const () as usize,
+        )
+        .map_err(|e| format!("the group lookup: {e}"))?;
+        jump_site_local(
+            rvadb::resolve_rva(base, SELECTOR_6),
+            &SELECTOR_6_BYTES,
+            selector_6_addr,
+        )
+        .map_err(|e| format!("the selector-6 case: {e}"))?;
     }
     let gain = speaker_gain_from_text(std::env::var("LARP_DS_SPEAKER_GAIN_DB").ok().as_deref());
     SPEAKER_GAIN.store(gain.to_bits(), Ordering::Relaxed);
@@ -562,6 +574,11 @@ extern "system" fn make_groups() {
                     register(manager, group);
                     GROUP.store(group, Ordering::Release);
                     GROUP_ID.store(id, Ordering::Release);
+                    let slot = GROUP_ID_SLOT.load(Ordering::Acquire);
+                    if slot != 0 {
+                        // SAFETY: 4-byte-aligned `AtomicI32` slot inside the stub's data page.
+                        (*(slot as *const AtomicI32)).store(id, Ordering::Release);
+                    }
                     tracing::info!(group = id, "DualSense: speaker: the PS5's Pad group made");
                 }
             } else {
@@ -573,7 +590,7 @@ extern "system" fn make_groups() {
     }
 }
 
-/// A group's index among the manager's groups (`0x144eef150`).
+/// A group's index among the manager's groups (`RVA 0x04ee_f150`).
 fn index(group: usize, groups: usize) -> Option<i32> {
     let offset = group.checked_sub(groups).filter(|_| groups != 0)?;
     (offset % GROUP_SIZE == 0).then(|| i32::try_from(offset / GROUP_SIZE).ok()).flatten()
@@ -595,46 +612,92 @@ extern "system" fn group_for(engine: usize, selector: u32, flag: u8) -> i32 {
     original(engine, selector, flag)
 }
 
-/// The routing's selector-6 case, entered from its `je`: when the voice's
-/// group (r15d) is `Pad`, the PS5's send, `0x144de7800(Pad, 2 x gain
-/// (xmm6), the voice's sends (rdi), channel 0)`, and the television's, the
-/// routing's own send for selector 2's group, `0x144de7060(TV, gain (xmm6),
-/// the voice's pan (the routing's frame +0x50), the voice's sends (rdi))`,
-/// as the voice gets without the speaker; then the case as it was (the
-/// haptics of a flagged sound). The sends use only registers the case sets
-/// before it reads them (callee-saved: r14, r15, rbx, rdi, xmm6); the stack
-/// stays 16-aligned for the calls.
-#[unsafe(naked)]
-extern "system" fn selector_6() {
-    core::arch::naked_asm!(
-        "cmp r15d, dword ptr [rip + {id}]",
-        "jne 2f",
-        "sub rsp, 0x20",
-        "mov ecx, r15d",
-        "vaddss xmm1, xmm6, xmm6",
-        "mov r8, rdi",
-        "xor r9d, r9d",
-        "call qword ptr [rip + {send}]",
-        "mov ecx, dword ptr [rip + {tv}]",
-        "cmp ecx, -1",
-        "je 3f",
-        "cmp dword ptr [rip + {tv_on}], 0",
-        "je 3f",
-        "vmovaps xmm1, xmm6",
-        "lea r8, [rsp + 0x70]",
-        "mov r9, rdi",
-        "call qword ptr [rip + {pan_send}]",
-        "3:",
-        "add rsp, 0x20",
-        "2:",
-        "jmp qword ptr [rip + {case}]",
-        id = sym GROUP_ID,
-        send = sym SEND_AT,
-        tv = sym TV_GROUP,
-        tv_on = sym TV_SEND_ON,
-        pan_send = sym PAN_SEND_AT,
-        case = sym CASE_AT,
+/// Rust body invoked by the `.pdata`-registered selector-6 stub when `r15d == Pad`:
+/// emits the PS5's mono `SEND(Pad, 2 * gain, sends, 0)` and (when active) the
+/// television's `PAN_SEND(TV, gain, pan, sends)`.
+extern "system" fn selector_6_inner(group: i32, gain: f32, sends: usize, pan: usize) {
+    // SAFETY: `SEND_AT` and `PAN_SEND_AT` were byte-verified before installing
+    // the selector-6 jump; `sends` (rdi) and `pan` (routing frame +0x50) are
+    // live for this routing call on the title's mixer thread.
+    unsafe {
+        let send: extern "system" fn(i32, f32, usize, u32) =
+            std::mem::transmute(SEND_AT.load(Ordering::Relaxed));
+        send(group, gain + gain, sends, 0);
+        let tv = TV_GROUP.load(Ordering::Relaxed);
+        if tv != -1 && TV_SEND_ON.load(Ordering::Relaxed) != 0 {
+            let pan_send: extern "system" fn(i32, f32, usize, usize) =
+                std::mem::transmute(PAN_SEND_AT.load(Ordering::Relaxed));
+            pan_send(tv, gain, pan, sends);
+        }
+    }
+}
+
+/// Emits a `.pdata`-registered mid-function stub for the routing's selector-6
+/// `je` (`owner_site`), chaining `UNW_FLAG_CHAININFO` to the owning routing
+/// function when mapped inside `+2 GiB` above the title image.
+///
+/// Fast path (`r15d != Pad`): touches zero GPRs/XMMs and jumps directly to
+/// `case_addr`. Active `Pad` path: reserves `0x20` shadow space (keeping the
+/// routing frame's 16-byte stack alignment), calls `inner_fn(r15d, xmm6, rdi,
+/// orig_rsp + 0x50)`, restores `rsp`, and jumps to `case_addr`.
+/// Returns `(stub_addr, group_id_slot_addr)`.
+fn emit_selector_6_stub(
+    owner_site: usize,
+    inner_fn: usize,
+    case_addr: usize,
+) -> Result<(usize, usize), String> {
+    use crate::modules::waits::pdata_stub;
+
+    let body_unwind = pdata_stub::alloc_small_unwind(4, 0x20);
+    pdata_stub::emit_midfunc_chained(
+        owner_site,
+        24,
+        |code_addr, data_addr| {
+            // SAFETY: freshly carved 24-byte 8-byte-aligned slot in writable data page.
+            unsafe {
+                (data_addr as *mut AtomicI32).write(AtomicI32::new(-1));
+                ((data_addr + 8) as *mut u64).write(inner_fn as u64);
+                ((data_addr + 16) as *mut u64).write(case_addr as u64);
+            }
+            let mut c = Vec::with_capacity(46);
+            // [0..9): zero-clobber fast check (`rsp` unchanged)
+            let disp_id = i32::try_from(data_addr as i64 - (code_addr + 7) as i64)
+                .expect("slab disp32");
+            c.extend_from_slice(&[0x44, 0x3B, 0x3D]); // cmp r15d, dword ptr [rip + slot_id]
+            c.extend_from_slice(&disp_id.to_le_bytes());
+            c.extend_from_slice(&[0x75, 0x1E]); // jne exit_case (+30 -> 39)
+            debug_assert_eq!(c.len(), 9);
+            // [9..39): `sub rsp, 0x20` shadow frame active
+            c.extend_from_slice(&[0x48, 0x83, 0xEC, 0x20]); // sub rsp, 0x20
+            c.extend_from_slice(&[0x44, 0x89, 0xF9]); // mov ecx, r15d
+            c.extend_from_slice(&[0xC5, 0xF8, 0x28, 0xCE]); // vmovaps xmm1, xmm6
+            c.extend_from_slice(&[0x49, 0x89, 0xF8]); // mov r8, rdi
+            c.extend_from_slice(&[0x4C, 0x8D, 0x4C, 0x24, 0x70]); // lea r9, [rsp + 0x70]
+            let disp_inner =
+                i32::try_from((data_addr + 8) as i64 - (code_addr + c.len() + 6) as i64)
+                    .expect("slab disp32");
+            c.extend_from_slice(&[0xFF, 0x15]); // call qword ptr [rip + slot_inner]
+            c.extend_from_slice(&disp_inner.to_le_bytes());
+            c.push(0x90); // nop (prevents epilog classification on call return address)
+            c.extend_from_slice(&[0x48, 0x83, 0xC4, 0x20]); // add rsp, 0x20
+            debug_assert_eq!(c.len(), 39);
+            // [39..46): `rsp` restored; `3E` prefix avoids tail-call epilog mis-unwind
+            let disp_case =
+                i32::try_from((data_addr + 16) as i64 - (code_addr + c.len() + 7) as i64)
+                    .expect("slab disp32");
+            c.extend_from_slice(&[0x3E, 0xFF, 0x25]); // ds: jmp qword ptr [rip + slot_case]
+            c.extend_from_slice(&disp_case.to_le_bytes());
+            debug_assert_eq!(c.len(), 46);
+            debug_assert!(larp_loader::whole_instructions(&c));
+            c
+        },
+        &[
+            (0, 9, &pdata_stub::LEAF_UNWIND_INFO),
+            (9, 39, &body_unwind),
+            (39, 46, &pdata_stub::LEAF_UNWIND_INFO),
+        ],
     )
+    .map_err(str::to_string)
 }
 
 /// Runs the displaced police-radio group store and, while `RADIO_ROUTED != 0`,
@@ -1031,5 +1094,96 @@ mod tests {
         block[1] = 0x04;
         apply_bt_zero_enum_led(&mut block);
         assert_eq!(block[BT_LED_ENABLE_OFFSET], BT_LED_ENABLE_IMMEDIATE);
+    }
+
+    #[test]
+    fn pdata_selector_6_stub_registers_all_regions_and_routes_pad_and_skip_paths() {
+        use windows_sys::Win32::System::Diagnostics::Debug::RtlLookupFunctionEntry;
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+
+        static CALLED: AtomicU32 = AtomicU32::new(0);
+        static SEEN_GROUP: AtomicI32 = AtomicI32::new(-1);
+        static SEEN_GAIN: AtomicU32 = AtomicU32::new(0);
+        static SEEN_SENDS: AtomicUsize = AtomicUsize::new(0);
+        static SEEN_PAN_VAL: AtomicU64 = AtomicU64::new(0);
+
+        extern "system" fn mock_inner(group: i32, gain: f32, sends: usize, pan: usize) {
+            CALLED.fetch_add(1, Ordering::Relaxed);
+            SEEN_GROUP.store(group, Ordering::Relaxed);
+            SEEN_GAIN.store(gain.to_bits(), Ordering::Relaxed);
+            SEEN_SENDS.store(sends, Ordering::Relaxed);
+            // SAFETY: `pan` points to our harness stack frame at `[orig_rsp + 0x50]`.
+            SEEN_PAN_VAL.store(unsafe { *(pan as *const u64) }, Ordering::Relaxed);
+        }
+
+        let page = unsafe {
+            VirtualAlloc(std::ptr::null(), 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE)
+        } as usize;
+        assert_ne!(page, 0);
+        let case_ep = page + 0x200;
+        let (stub_addr, id_slot) =
+            emit_selector_6_stub(0, mock_inner as *const () as usize, case_ep)
+                .expect("emit selector_6 stub");
+
+        // All three `.pdata` regions (0, 9, 39) must be registered with Windows unwind tables.
+        for off in [0usize, 9, 39] {
+            let mut img = 0u64;
+            let rt = unsafe {
+                RtlLookupFunctionEntry((stub_addr + off) as u64, &mut img, std::ptr::null_mut())
+            };
+            assert!(!rt.is_null(), "selector_6 stub offset +{off} must have registered .pdata");
+        }
+
+        // Harness at `page`: extern "system" fn(stub: usize, group_id: i32) -> u64
+        // Sets up a 16-byte-aligned routing frame (`sub rsp, 0x80`), writes sentinel
+        // `0xDEAD_BEEF_CAFE_BABE` at `[rsp + 0x50]`, loads r15d=group_id, rdi=0x7777,
+        // xmm6=0.75f, rax=0x4242 (to verify zero-clobber on skip), and `jmp rcx` (mimicking `je`).
+        let mut drv = Vec::new();
+        drv.extend_from_slice(&[0x57, 0x41, 0x57]); // push rdi; push r15 (2 pushes + ret = 24 => rsp%16==8)
+        drv.extend_from_slice(&[0x48, 0x81, 0xEC, 0x88, 0x00, 0x00, 0x00]); // sub rsp, 0x88 => rsp%16==0!
+        drv.extend_from_slice(&[0x0F, 0x29, 0x74, 0x24, 0x70]); // movaps [rsp+0x70], xmm6
+        drv.extend_from_slice(&[0x48, 0xB8]); // mov rax, 0xDEAD_BEEF_CAFE_BABE
+        drv.extend_from_slice(&0xDEAD_BEEF_CAFE_BABEu64.to_le_bytes());
+        drv.extend_from_slice(&[0x48, 0x89, 0x44, 0x24, 0x50]); // mov [rsp+0x50], rax
+        drv.extend_from_slice(&[0x41, 0x89, 0xD7]); // mov r15d, edx
+        drv.extend_from_slice(&[0xBF, 0x77, 0x77, 0x00, 0x00]); // mov edi, 0x7777
+        drv.push(0xBA); // mov edx, 0.75f.to_bits()
+        drv.extend_from_slice(&0.75f32.to_bits().to_le_bytes());
+        drv.extend_from_slice(&[0x66, 0x0F, 0x6E, 0xF2]); // movd xmm6, edx
+        drv.extend_from_slice(&[0xB8, 0x42, 0x42, 0x00, 0x00]); // mov eax, 0x4242
+        drv.extend_from_slice(&[0xFF, 0xE1]); // jmp rcx (enter selector_6 stub as `je`)
+
+        // case_ep: restores xmm6 + stack frame + r15/rdi and returns `rax`.
+        let case_code: [u8; 16] = [
+            0x0F, 0x28, 0x74, 0x24, 0x70, // movaps xmm6, [rsp+0x70]
+            0x48, 0x81, 0xC4, 0x88, 0x00, 0x00, 0x00, // add rsp, 0x88
+            0x41, 0x5F, // pop r15
+            0x5F, // pop rdi
+            0xC3, // ret
+        ];
+
+        unsafe {
+            std::ptr::copy_nonoverlapping(drv.as_ptr(), page as *mut u8, drv.len());
+            std::ptr::copy_nonoverlapping(case_code.as_ptr(), case_ep as *mut u8, case_code.len());
+            let run: extern "system" fn(usize, i32) -> u64 = std::mem::transmute(page);
+
+            // Fast skip path (`group_id_slot == -1`, `r15d == 7`): inner NOT called, `rax` untouched!
+            CALLED.store(0, Ordering::Relaxed);
+            assert_eq!(run(stub_addr, 7), 0x4242);
+            assert_eq!(CALLED.load(Ordering::Relaxed), 0);
+
+            // Active Pad path (`group_id_slot == 7`, `r15d == 7`): inner called with exact args & pan!
+            (*(id_slot as *const AtomicI32)).store(7, Ordering::Release);
+            let _ = run(stub_addr, 7);
+            assert_eq!(CALLED.load(Ordering::Relaxed), 1);
+            assert_eq!(SEEN_GROUP.load(Ordering::Relaxed), 7);
+            assert_eq!(f32::from_bits(SEEN_GAIN.load(Ordering::Relaxed)), 0.75);
+            assert_eq!(SEEN_SENDS.load(Ordering::Relaxed), 0x7777);
+            assert_eq!(SEEN_PAN_VAL.load(Ordering::Relaxed), 0xDEAD_BEEF_CAFE_BABE);
+
+            let _ = VirtualFree(page as _, 0, MEM_RELEASE);
+        }
     }
 }
