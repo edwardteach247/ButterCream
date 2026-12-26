@@ -98,7 +98,6 @@ fn room(figures: Option<(u64, u64)>) -> bool {
 /// Enqueues newly created title texture `this` (flags `flags`, backing VA `address`)
 /// for asynchronous host-side creation. Safe to call from any thread; no-op when
 /// disabled or under tests.
-#[allow(dead_code)]
 pub(crate) fn created(this: This, flags: u32, address: usize) {
     if this.is_null()
         || !enabled()

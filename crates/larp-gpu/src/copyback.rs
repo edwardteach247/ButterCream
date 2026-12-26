@@ -213,29 +213,105 @@ pub(crate) fn mapped(
 
 // ----- The copies -----
 
+/// Pre-read per-buffer `ALL_SHADING|COPY -> COPY` enhanced barriers emitted
+/// ahead of `readbacks::record_raw` (`NS3-2.4` bonus from `970m-lead`: eliminates
+/// `D3D12_BARRIER_TYPE_GLOBAL` full GPU drains + L2 flushes `~11.7x/f`).
+static PRE_READ_BARRIERS: AtomicU64 = AtomicU64::new(0);
+static PRE_READ_RESOURCES: AtomicU64 = AtomicU64::new(0);
+
+/// Returns `(batches, deduplicated_sources)` emitted by `record_copy_barriers`.
+#[allow(dead_code)]
+pub(crate) fn pre_read_barrier_totals() -> (u64, u64) {
+    (
+        PRE_READ_BARRIERS.load(Relaxed),
+        PRE_READ_RESOURCES.load(Relaxed),
+    )
+}
+
+/// Builds a whole-buffer pre-read `ALL_SHADING|COPY -> COPY` Enhanced Barrier
+/// scoped strictly to one readback source buffer (`offset == 0, size == u64::MAX`).
+fn pre_read_buffer_barrier(resource: *mut core::ffi::c_void) -> RawBufferBarrier {
+    RawBufferBarrier {
+        sync_before: crate::barriers::SYNC_ALL_SHADING | crate::barriers::SYNC_COPY,
+        sync_after: crate::barriers::SYNC_COPY,
+        access_before: crate::barriers::ACCESS_UNORDERED_ACCESS | crate::barriers::ACCESS_COPY_DEST,
+        access_after: crate::barriers::ACCESS_COPY_SOURCE,
+        resource,
+        offset: 0,
+        size: u64::MAX,
+    }
+}
+
 /// Emits a single fused `ID3D12GraphicsCommandList7::Barrier` call for
-/// [`behind`]: an enhanced global `ALL_SHADING|COPY -> COPY` barrier when
-/// `has_buffer_copies` is true (covering both shader UAV writes and prior copy
-/// writes to readback objects) combined with the `to` texture barriers.
+/// [`behind`]: per-buffer `ALL_SHADING|COPY -> COPY` barriers on the
+/// deduplicated non-L0 `copies` source buffers (zero `D3D12_BARRIER_TYPE_GLOBAL`
+/// full-GPU drain!) combined with the `to` texture barriers.
 /// Requires `ID3D12GraphicsCommandList7` explicitly when `!to.is_empty()`, and
 /// falls back to legacy `UAV(NULL)` only on the buffer-only path (`to.is_empty()`).
-/// Ported from `L3-vibox f2b639ac`/`3d3c53aa` (GPL-3.0-or-later).
+/// Ported from `L3-vibox f2b639ac`/`3d3c53aa` (GPL-3.0-or-later) and refined for
+/// per-buffer Enhanced Barriers (`NS3-2.4`).
 fn record_copy_barriers(
     list: &windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList,
-    has_buffer_copies: bool,
+    copies: &[readbacks::Copy],
     to: &[crate::barriers::Texture],
 ) {
     use windows::Win32::Graphics::Direct3D12::{
-        D3D12_BARRIER_ACCESS, D3D12_BARRIER_GROUP, D3D12_BARRIER_GROUP_0, D3D12_BARRIER_SYNC,
-        D3D12_BARRIER_TYPE_GLOBAL, D3D12_BARRIER_TYPE_TEXTURE, D3D12_GLOBAL_BARRIER,
-        D3D12_TEXTURE_BARRIER, ID3D12GraphicsCommandList7,
+        D3D12_BARRIER_GROUP, D3D12_BARRIER_GROUP_0, D3D12_BARRIER_TYPE_BUFFER,
+        D3D12_BARRIER_TYPE_TEXTURE, D3D12_BUFFER_BARRIER, D3D12_TEXTURE_BARRIER,
+        ID3D12GraphicsCommandList7,
     };
     use windows::core::Interface;
 
+    const _: () = assert!(
+        std::mem::size_of::<RawBufferBarrier>() == std::mem::size_of::<D3D12_BUFFER_BARRIER>()
+    );
+    const _: () = assert!(
+        std::mem::align_of::<RawBufferBarrier>() == std::mem::align_of::<D3D12_BUFFER_BARRIER>()
+    );
     const _: () = assert!(std::mem::size_of::<crate::barriers::Texture>() == std::mem::size_of::<D3D12_TEXTURE_BARRIER>());
     const _: () = assert!(std::mem::align_of::<crate::barriers::Texture>() == std::mem::align_of::<D3D12_TEXTURE_BARRIER>());
 
-    if !has_buffer_copies && to.is_empty() {
+    let sources = readbacks::dedup_source_ptrs(copies);
+    if sources.is_empty() && to.is_empty() {
+        return;
+    }
+    const INLINE_BUF_BARRIERS: usize = 8;
+    let mut inline = [RawBufferBarrier {
+        sync_before: 0,
+        sync_after: 0,
+        access_before: 0,
+        access_after: 0,
+        resource: std::ptr::null_mut(),
+        offset: 0,
+        size: 0,
+    }; INLINE_BUF_BARRIERS];
+    let mut inline_len = 0usize;
+    let mut overflow: Vec<RawBufferBarrier> = Vec::new();
+    for ptr in sources {
+        if crate::heapfeed::is_l0_buffer_raw(ptr as usize) {
+            continue;
+        }
+        let b = pre_read_buffer_barrier(ptr);
+        if overflow.is_empty() && inline_len < INLINE_BUF_BARRIERS {
+            inline[inline_len] = b;
+            inline_len += 1;
+        } else {
+            if overflow.is_empty() {
+                overflow.reserve(inline_len + 4);
+                overflow.extend_from_slice(&inline[..inline_len]);
+            }
+            overflow.push(b);
+        }
+    }
+    let buf_slice: &[RawBufferBarrier] = if overflow.is_empty() {
+        &inline[..inline_len]
+    } else {
+        &overflow
+    };
+    if buf_slice.is_empty() {
+        if !to.is_empty() {
+            crate::barriers::record_textures(list, to);
+        }
         return;
     }
     let list7 = match list.cast::<ID3D12GraphicsCommandList7>() {
@@ -247,40 +323,40 @@ fn record_copy_barriers(
         }
         Err(e) => crate::host::fail(format_args!("a host list is no ID3D12GraphicsCommandList7 ({e})")),
     };
-    let global = D3D12_GLOBAL_BARRIER {
-        SyncBefore: D3D12_BARRIER_SYNC(
-            (crate::barriers::SYNC_ALL_SHADING | crate::barriers::SYNC_COPY) as i32,
-        ),
-        SyncAfter: D3D12_BARRIER_SYNC(crate::barriers::SYNC_COPY as i32),
-        AccessBefore: D3D12_BARRIER_ACCESS(
-            (crate::barriers::ACCESS_UNORDERED_ACCESS | crate::barriers::ACCESS_COPY_DEST) as i32,
-        ),
-        AccessAfter: D3D12_BARRIER_ACCESS(crate::barriers::ACCESS_COPY_SOURCE as i32),
-    };
-    // SAFETY: `barriers::Texture` is `#[repr(C)]` with size/align asserted against
-    // `D3D12_TEXTURE_BARRIER` above, so casting the slice pointer directly is zero-alloc.
+    // SAFETY: `RawBufferBarrier` and `barriers::Texture` are `#[repr(C)]` with
+    // size/align asserted against D3D12 barrier structs above.
     let mut groups = [D3D12_BARRIER_GROUP::default(); 2];
-    let mut n_groups = 0usize;
-    if has_buffer_copies {
-        groups[n_groups] = D3D12_BARRIER_GROUP {
-            Type: D3D12_BARRIER_TYPE_GLOBAL,
-            NumBarriers: 1,
-            Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: &global },
-        };
-        n_groups += 1;
-    }
+    groups[0] = D3D12_BARRIER_GROUP {
+        Type: D3D12_BARRIER_TYPE_BUFFER,
+        NumBarriers: buf_slice.len() as u32,
+        Anonymous: D3D12_BARRIER_GROUP_0 {
+            pBufferBarriers: buf_slice.as_ptr().cast::<D3D12_BUFFER_BARRIER>(),
+        },
+    };
+    let mut n_groups = 1usize;
     if !to.is_empty() {
-        groups[n_groups] = D3D12_BARRIER_GROUP {
+        groups[1] = D3D12_BARRIER_GROUP {
             Type: D3D12_BARRIER_TYPE_TEXTURE,
             NumBarriers: to.len() as u32,
             Anonymous: D3D12_BARRIER_GROUP_0 {
                 pTextureBarriers: to.as_ptr().cast::<D3D12_TEXTURE_BARRIER>(),
             },
         };
-        n_groups += 1;
+        n_groups = 2;
     }
-    // SAFETY: `list7` is open and local barrier structs/`to` slice outlive the call.
+    // SAFETY: `list7` is open; `copies` keeps every source `Arc<Shadow>` alive
+    // and local barrier arrays/`to` slice outlive the call.
     unsafe { list7.Barrier(&groups[..n_groups]) };
+    let n_bufs = buf_slice.len() as u64;
+    let calls = PRE_READ_BARRIERS.fetch_add(1, Relaxed) + 1;
+    let total_res = PRE_READ_RESOURCES.fetch_add(n_bufs, Relaxed) + n_bufs;
+    if calls == 1 {
+        tracing::info!(
+            sources = n_bufs,
+            total_res,
+            "copyback: pre-read per-buffer enhanced barrier active (0 global drain, first emit)"
+        );
+    }
 }
 
 /// Post-read `BufferCopyAfter` enhanced barriers emitted behind `readbacks::record_raw`
@@ -523,7 +599,7 @@ pub(crate) fn behind<'a>(
     tail.mark("layer: copies back behind the lists");
     let list = tail.list();
     // The textures are live (the runs and the work hold them).
-    record_copy_barriers(list, !buffer_copies.is_empty(), &to);
+    record_copy_barriers(list, &buffer_copies, &to);
     buffers::record(list, &mut kept, number);
     readbacks::record_raw(list, &buffer_copies);
     record_post_read_barriers(list, &buffer_copies, &from);
@@ -653,7 +729,9 @@ pub(crate) fn report(frames: f64) {
         ever[WATER_READS],
     );
     tracing::debug!(
-        "  copyback post-read BufferCopyAfter enhanced barriers: calls {}, deduplicated source buffers {}",
+        "  copyback enhanced barriers: pre-read calls {} ({} bufs, 0 global), post-read calls {} ({} bufs)",
+        PRE_READ_BARRIERS.load(Relaxed),
+        PRE_READ_RESOURCES.load(Relaxed),
         POST_READ_BARRIERS.load(Relaxed),
         POST_READ_RESOURCES.load(Relaxed),
     );
@@ -661,7 +739,7 @@ pub(crate) fn report(frames: f64) {
 
 #[cfg(test)]
 mod post_read_barrier_tests {
-    use super::{RawBufferBarrier, post_read_buffer_barrier};
+    use super::{RawBufferBarrier, post_read_buffer_barrier, pre_read_buffer_barrier};
     use windows::Win32::Graphics::Direct3D12::{
         D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ,
         D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE,
@@ -719,5 +797,24 @@ mod post_read_barrier_tests {
             on.access_after & D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE.0 as u32,
             0
         );
+    }
+
+    #[test]
+    fn pre_read_buffer_barrier_scopes_sync_access_to_source_buffer() {
+        let ptr = 0x8000usize as *mut core::ffi::c_void;
+        let b = pre_read_buffer_barrier(ptr);
+        assert_eq!(
+            b.sync_before,
+            crate::barriers::SYNC_ALL_SHADING | crate::barriers::SYNC_COPY
+        );
+        assert_eq!(b.sync_after, crate::barriers::SYNC_COPY);
+        assert_eq!(
+            b.access_before,
+            crate::barriers::ACCESS_UNORDERED_ACCESS | crate::barriers::ACCESS_COPY_DEST
+        );
+        assert_eq!(b.access_after, crate::barriers::ACCESS_COPY_SOURCE);
+        assert_eq!(b.resource, ptr);
+        assert_eq!(b.offset, 0);
+        assert_eq!(b.size, u64::MAX);
     }
 }

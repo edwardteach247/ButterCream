@@ -4149,25 +4149,28 @@ fn hand_out_resource_placed(
     if placed {
         resource.host.placed.store(true, std::sync::atomic::Ordering::Relaxed);
     }
+    let mut makeahead_target: Option<(This, u32, usize)> = None;
     // The host copy waits for the texture's first use ([`Hosted`]).
     if desc.dimension != BUFFER {
         let at = std::ptr::from_ref::<Resource>(&resource) as usize;
+        let data_addr = resource.data() as usize;
+        makeahead_target = Some((at as This, desc.flags, data_addr));
         let anchor = !placed && drop_evict();
         {
             let mut all = textures();
             all.0.objects.insert(at);
             if anchor {
-                *all.0.anchors.entry(resource.data() as u64).or_default() += 1;
+                *all.0.anchors.entry(data_addr as u64).or_default() += 1;
             }
         }
         if !fills(&desc) {
             targets_at()
                 .write()
                 .unwrap_or_else(|e| e.into_inner())
-                .entry(resource.data() as u64)
+                .entry(data_addr as u64)
                 .or_default()
                 .push(at);
-            object_changed(resource.data() as u64);
+            object_changed(data_addr as u64);
         }
     }
     // A buffer at a piece's address (`crate::pieces`) is no title buffer:
@@ -4176,7 +4179,13 @@ fn hand_out_resource_placed(
         let at = std::ptr::from_ref::<Resource>(&resource) as usize;
         crate::shadow::register(at, resource.data() as u64, desc.width);
     }
-    object::hand_out(RESOURCE, resource, iid, &RESOURCE_IIDS, out)
+    let hr = object::hand_out(RESOURCE, resource, iid, &RESOURCE_IIDS, out);
+    if hr == S_OK {
+        if let Some((this, flags, addr)) = makeahead_target {
+            crate::makeahead::created(this, flags, addr);
+        }
+    }
+    hr
 }
 
 /// A resource of the layer's, not yet in any table and not handed out.

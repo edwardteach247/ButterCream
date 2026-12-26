@@ -802,6 +802,19 @@ define_larp_flags! {
     "LARP_RECENT_RUNS" => FlagCategory::BurnIn { expires: "8.0" },
     "LARP_PRECOMPILE_POISON_GUARD" => FlagCategory::SafetySwitch,
     "LARP_RT_DIRTY_LIVE_TABLE" => FlagCategory::BurnIn { expires: "8.0" },
+    // Wave NS3-3 runtime flags (non-shader-cache; LARP_DIRECT_SM66_BINDLESS &
+    // LARP_USER_DATA_DENSE affect DXIL codegen and stay out of RUNTIME_ONLY).
+    "LARP_ASYNC_COMPUTE" => FlagCategory::SafetySwitch,
+    "LARP_BAPHOMET_COALESCE" => FlagCategory::BurnIn { expires: "8.0" },
+    "LARP_CORNER_INDIRECT_OPT" => FlagCategory::BurnIn { expires: "8.0" },
+    "LARP_CORNER_MDEI" => FlagCategory::BurnIn { expires: "8.0" },
+    "LARP_CORNER_PREPASS" => FlagCategory::BurnIn { expires: "8.0" },
+    "LARP_DIRECT_SEG_RECORDER" => FlagCategory::BurnIn { expires: "8.0" },
+    "LARP_GUEST_ASYNC_BESIDE" => FlagCategory::BurnIn { expires: "8.0" },
+    "LARP_MAKEAHEAD" => FlagCategory::BurnIn { expires: "8.0" },
+    "LARP_MDEI_DIRECT_NO_SOLO" => FlagCategory::BurnIn { expires: "8.0" },
+    "LARP_MDEI_PASS_HOIST" => FlagCategory::BurnIn { expires: "8.0" },
+    "LARP_MDEI_SCOPED_HAZARD" => FlagCategory::BurnIn { expires: "8.0" },
 }
 
 /// Shared runtime-only environment-variable prefixes excluded from both
