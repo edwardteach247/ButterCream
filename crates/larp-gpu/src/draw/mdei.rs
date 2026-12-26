@@ -764,6 +764,7 @@ impl State {
                     return true;
                 }
             }
+            self.sent.sync_cbvs(list, kind == DISPATCH);
             unsafe {
                 let Some(bounded) = ID3D12Resource::from_raw_borrowed(&bounded_raw) else {
                     return false;
@@ -2215,6 +2216,7 @@ impl State {
                                 list.note_program(|| {
                                     format!("{} corner_vpg={corner_vpg} n=1", self.program_text("mdei_solo"))
                                 });
+                                self.sent.sync_cbvs(list, compute);
                                 list.list.ExecuteIndirect(sig, 1, dst_buf, dst_at, None, 0);
                             }
                         }
@@ -2228,6 +2230,7 @@ impl State {
                     ) {
                         #[cfg(not(feature = "diagnostics"))]
                         list.note_program(|| format!("{} kind={kind} n=1", self.program_text("mdei_solo")));
+                        self.sent.sync_cbvs(list, compute);
                         list.list.ExecuteIndirect(sig, 1, src_buf, d0_src_at, None, 0);
                     }
                 }
@@ -2398,6 +2401,7 @@ impl State {
                         list.note_program(|| {
                             format!("{} corner_vpg={corner_vpg} idx={idx}/{n}", self.program_text("mdei_solo"))
                         });
+                        self.sent.sync_cbvs(list, compute);
                         list.list.ExecuteIndirect(sig, 1, &dst_buf, dst_at, None, 0);
                     }
                 }
@@ -2425,6 +2429,7 @@ impl State {
                         list.note_program(|| {
                             format!("{} kind={kind} idx=0/{n}", self.program_text("mdei_solo"))
                         });
+                        self.sent.sync_cbvs(list, compute);
                         list.list.ExecuteIndirect(sig, 1, src_buf, d0.src_at, None, 0);
                     }
                 }
@@ -2474,6 +2479,7 @@ impl State {
                             list.note_program(|| {
                                 format!("{} kind={kind} idx={idx}/{n}", self.program_text("mdei_solo"))
                             });
+                            self.sent.sync_cbvs(list, compute);
                             list.list.ExecuteIndirect(sig, 1, src_buf, d.src_at, None, 0);
                         }
                     }
@@ -3803,6 +3809,7 @@ impl State {
                     list.list7.RSSetShadingRateImage(None);
                 }
                 self.rebind_prepass_baseline_with_plan(list, entry, &plan);
+                self.sent.sync_cbvs(list, false);
                 crate::query::before_draw(list);
                 if let (Some(sig), Some(dst_buf)) = (
                     ID3D12CommandSignature::from_raw_borrowed(&sig_ptr),

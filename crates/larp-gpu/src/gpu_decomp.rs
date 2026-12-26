@@ -3023,7 +3023,6 @@ pub(crate) struct SharedComputeQueue {
     queue: ID3D12CommandQueue,
     fence: ID3D12Fence,
     submit_fence: Mutex<u64>,
-    signalled: AtomicU64,
 }
 
 // SAFETY: D3D12 command queue and fence handles are free-threaded; queue submission
@@ -3048,7 +3047,6 @@ impl SharedComputeQueue {
             queue,
             fence,
             submit_fence: Mutex::new(0),
-            signalled: AtomicU64::new(0),
         })
     }
 
@@ -3057,33 +3055,12 @@ impl SharedComputeQueue {
             windows::core::Interface::cast(cmd_list).map_err(|_| DecompError::GpuDispatchFailed)?;
         let mut next = self.submit_fence.lock().unwrap_or_else(|e| e.into_inner());
         let target = next_fence_value(*next).ok_or(DecompError::DeviceLost)?;
-        crate::host::debug_order_cross_queue(&self.queue);
         unsafe {
-            self.queue.ExecuteCommandLists(&[Some(list)]);
+            crate::host::queue_execute(&self.queue, &[Some(list)]);
             *next = target;
             self.queue.Signal(&self.fence, target).map_err(|_| DecompError::DeviceLost)?;
         }
-        self.signalled.store(target, Ordering::Release);
         Ok(target)
-    }
-}
-
-/// Under `LARP_D3D12_DEBUG=1`, orders `queue` behind any already-signalled
-/// `SharedComputeQueue` work (strictly acyclic). Zero-cost no-op in Release.
-pub(crate) fn wait_shared_compute_if_debug(queue: &ID3D12CommandQueue) {
-    if !crate::host::d3d12_debug() {
-        return;
-    }
-    let Some(Some(shared)) = SHARED_COMPUTE.get() else {
-        return;
-    };
-    if windows::core::Interface::as_raw(queue) == windows::core::Interface::as_raw(&shared.queue) {
-        return;
-    }
-    let sig = shared.signalled.load(Ordering::Acquire);
-    if sig > 0 {
-        // SAFETY: `sig` was already signalled on `shared.queue` before this call.
-        let _ = unsafe { crate::host::queue_wait(queue, &shared.fence, sig) };
     }
 }
 

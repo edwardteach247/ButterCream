@@ -822,6 +822,9 @@ pub extern "C" fn larp_rt_build_b_dispatch_batch(
             };
             list.list7.Barrier(&[post_g]);
         }
+        // Rebind any active `DATA_STATIC_WHILE_SET_AT_EXECUTE` root descriptors after
+        // prior writable barriers on this command list (`id=1003` safety).
+        state.sync_cbvs(list, true);
         // SAFETY: open command list; `sig`, `default_buf` (`DEFAULT` VRAM in
         // `ACCESS_INDIRECT_ARGUMENT`), and `default_off` are fence-guarded and sized.
         unsafe {

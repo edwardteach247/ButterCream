@@ -7609,6 +7609,13 @@ impl State {
         self.bump_draw_state();
     }
 
+    /// Rebinds any active `DATA_STATIC_WHILE_SET_AT_EXECUTE` root CBVs/SRVs/tables
+    /// after a writable barrier occurred on this thread (`id=1003` safety).
+    #[inline(always)]
+    pub(crate) fn sync_cbvs(&mut self, list: &HostList, compute: bool) {
+        self.sent.sync_cbvs(list, compute);
+    }
+
     /// Work of the layer's recorded on the host list bound its own descriptor
     /// heaps and compute pipeline (`crate::rt::omm::record_prepared_on_host`).
     #[allow(dead_code)]
@@ -10678,6 +10685,7 @@ impl State {
                 self.native_konst_record(list, p, param, k);
             }
             pso_guard.run(pso.as_raw() as usize, || unsafe { list.list.SetPipelineState(&pso) });
+            self.sent.sync_cbvs(list, true);
             unsafe { list.list.Dispatch(x, y, 1) };
             self.host_pipeline = pso.as_raw() as usize;
             list.keep(&pso);
@@ -10885,6 +10893,7 @@ impl State {
         k.prepass_first_bind.run(k.prepass.as_raw() as usize, || unsafe {
             list.list.SetPipelineState(&k.prepass)
         });
+        self.sent.sync_cbvs(list, true);
         unsafe { list.list.Dispatch(1, 1, 1) };
         crate::barriers::written_for_constants(list, &k.buffer);
         unsafe { list.list.SetComputeRoot32BitConstant(param, k.cbv, k.dword) };

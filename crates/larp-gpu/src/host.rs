@@ -1015,7 +1015,8 @@ pub(crate) unsafe fn queue_execute(queue: &ID3D12CommandQueue, lists: &[Option<I
     }
     let _note = crate::stall::doing(crate::stall::Doing::CardSubmit, lists.len() as u64);
     if d3d12_debug() {
-        debug_order_cross_queue(queue);
+        debug_execute_command_lists(queue, lists);
+        return;
     }
     // SAFETY: caller upholds D3D12 ExecuteCommandLists contract.
     unsafe { queue.ExecuteCommandLists(lists) };
@@ -12775,43 +12776,60 @@ pub(crate) fn root_signature_from_params_with_flags(
     }
 }
 
-/// Under `LARP_D3D12_DEBUG=1`, orders `queue` behind every already-signalled
-/// fence on all other host/auxiliary queues so `d3d12sdklayers` never reports
-/// cross-queue `id=1047` on reused scratch/streaming/RT buffers. Strictly
-/// acyclic (every waited value was signalled before this call). Zero Release cost.
+/// Under `LARP_D3D12_DEBUG=1`, enforces a strict total submission order across
+/// all command queues (`GRAPHICS`, `COMPUTE`, `COPY`, `SharedComputeQueue`,
+/// `rt::buildq`) using a single mutex + monotonic fence (`Wait(prev) ->
+/// ExecuteCommandLists -> Signal(prev+1)`), closing the CPU race window between
+/// `ExecuteCommandLists` and `Signal` so `d3d12sdklayers` never emits `id=1047`.
+/// Strictly acyclic (total order `1 -> 2 -> 3 -> ...`). Zero Release cost.
 #[cold]
-pub(crate) fn debug_order_cross_queue(queue: &ID3D12CommandQueue) {
-    if !d3d12_debug() {
+fn debug_execute_command_lists(queue: &ID3D12CommandQueue, lists: &[Option<ID3D12CommandList>]) {
+    struct DebugCrossOrder {
+        device_raw: usize,
+        fence: ID3D12Fence,
+        val: u64,
+    }
+    // SAFETY: D3D12 fences are free-threaded; access is serialized by the enclosing Mutex.
+    unsafe impl Send for DebugCrossOrder {}
+    static STATE: Mutex<Option<DebugCrossOrder>> = Mutex::new(None);
+    let Some(host) = host_if_initialized() else {
+        unsafe { queue.ExecuteCommandLists(lists) };
+        return;
+    };
+    let host_dev_raw = host.device.as_raw() as usize;
+    let q_dev_raw = unsafe {
+        let mut dev: Option<ID3D12Device> = None;
+        let _ = queue.GetDevice(&mut dev);
+        dev.map_or(0, |d| d.as_raw() as usize)
+    };
+    if q_dev_raw != host_dev_raw {
+        unsafe { queue.ExecuteCommandLists(lists) };
         return;
     }
-    let q_raw = windows::core::Interface::as_raw(queue);
-    if let Some(host) = host_if_initialized() {
-        for idx in [crate::queues::GRAPHICS, crate::queues::COMPUTE] {
-            if q_raw != windows::core::Interface::as_raw(&host.queues[idx]) {
-                let sig = host.signalled[idx].load(Ordering::Acquire);
-                if sig > 0 {
-                    // SAFETY: `sig` was already signalled on `host.queues[idx]`.
-                    let _ = unsafe { queue_wait(queue, &host.fences[idx], sig) };
-                }
-            }
-        }
-        if q_raw != windows::core::Interface::as_raw(&host.copy_queue) {
-            let sig = host.copy_sent.load(Ordering::Acquire);
-            if sig > 0 {
-                let _ = unsafe { queue_wait(queue, &host.copy_fence, sig) };
-            }
-            let up_sig = host.upload_sent.load(Ordering::Acquire);
-            if up_sig > 0 {
-                let _ = unsafe { queue_wait(queue, &host.upload_fence, up_sig) };
-            }
-            let rt_sig = host.rt_tiles_submitted.load(Ordering::Acquire);
-            if rt_sig > 0 {
-                let _ = unsafe { queue_wait(queue, &host.rt_tiles_fence, rt_sig) };
-            }
-        }
+    let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let order = guard.get_or_insert_with(|| {
+        let fence: ID3D12Fence = unsafe {
+            host.device
+                .CreateFence(0, D3D12_FENCE_FLAG_NONE)
+                .expect("D3D12 debug cross-queue fence")
+        };
+        name(&fence, || "debug cross-queue total-order fence".into());
+        DebugCrossOrder { device_raw: host_dev_raw, fence, val: 0 }
+    });
+    if order.device_raw != host_dev_raw {
+        unsafe { queue.ExecuteCommandLists(lists) };
+        return;
     }
-    crate::gpu_decomp::wait_shared_compute_if_debug(queue);
-    crate::rt::buildq::wait_if_debug(queue);
+    // SAFETY: serialized under `STATE`; `order.val` was already signalled on its
+    // predecessor queue on the same D3D12 device before the lock was released.
+    unsafe {
+        if order.val > 0 {
+            let _ = queue.Wait(&order.fence, order.val);
+        }
+        queue.ExecuteCommandLists(lists);
+        order.val += 1;
+        let _ = queue.Signal(&order.fence, order.val);
+    }
 }
 
 pub(crate) fn card_compare_root_signature(
