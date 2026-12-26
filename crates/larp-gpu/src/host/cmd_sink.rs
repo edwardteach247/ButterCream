@@ -625,7 +625,7 @@ fn materialize_prefix_inner(
 /// Pure test hook exercising the exact production materialization & double-guard
 /// state machine against a mock [`ReplaySink`] without requiring a live D3D12 device.
 #[cfg(test)]
-pub(crate) fn materialize_prefix_with_sink<S: ReplaySink>(
+pub(crate) fn materialize_prefix_with_sink<S: crate::host::frame_compiler::ReplaySink>(
     list_id: u64,
     reason: FallbackReason,
     sink: &mut S,
