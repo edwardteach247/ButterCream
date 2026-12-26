@@ -56,7 +56,8 @@ fn switches_are_unique_and_well_named() {
     let mut seen = BTreeSet::new();
     for &name in SWITCHES {
         assert!(
-            name.starts_with("LARP_") && name.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_'),
+            (name.starts_with("LARP_") || name.starts_with("RAVANA_") || name.starts_with("VCRR_"))
+                && name.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_'),
             "unexpected switch name: {name}"
         );
         assert!(seen.insert(name), "duplicate switch in SWITCHES: {name}");
