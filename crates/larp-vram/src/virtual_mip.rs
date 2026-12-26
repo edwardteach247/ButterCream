@@ -10,24 +10,25 @@ pub const VIRTUAL_SHELL_LRU_CAP: usize = 4_096;
 /// `mip 0..FINE_MIP_CUTOFF` (`0..=2`) are transient streamed fine mips routed to
 /// `CardTexTilesFine`; `mip >= FINE_MIP_CUTOFF` and packed mip tails are long-lived
 /// base mips routed to `CardTexTilesBase`.
-pub const FINE_MIP_CUTOFF: u32 = 3;
+const FINE_MIP_CUTOFF: u32 = 3;
 
 /// Standard D3D12 tiled-resource tile size in bytes (`64 KiB`).
-pub const VIRTUAL_MIPS_TILE_BYTES: u64 = 64 << 10;
+const VIRTUAL_MIPS_TILE_BYTES: u64 = 64 << 10;
 /// Minimum standard tile count for Tier High (`>= 10 GiB` VRAM, `256 KiB`).
-pub const VIRTUAL_MIPS_MIN_TILES_HIGH: u32 = 4;
+const VIRTUAL_MIPS_MIN_TILES_HIGH: u32 = 4;
 /// Minimum standard tile count for Tier Mid / explicit `mid` (`6..9.9 GiB`, `1 MiB`).
-pub const VIRTUAL_MIPS_MIN_TILES_MID: u32 = 16;
+const VIRTUAL_MIPS_MIN_TILES_MID: u32 = 16;
 /// Dedicated VRAM threshold (`10 GiB`) for default-ON High-tier virtual mips.
-pub const VIRTUAL_MIPS_HIGH_VRAM_BYTES: u64 = 10 << 30;
+const VIRTUAL_MIPS_HIGH_VRAM_BYTES: u64 = 10 << 30;
 /// Lower dedicated VRAM bound (`6 GiB`) for Mid-tier (`6..9.9 GiB`) virtual mips.
-pub const VIRTUAL_MIPS_MID_MIN_VRAM_BYTES: u64 = 6 << 30;
+const VIRTUAL_MIPS_MID_MIN_VRAM_BYTES: u64 = 6 << 30;
 /// Upper dedicated VRAM bound (`4.5 GiB` = `4,608 MiB`) for Low-tier GPUs.
-pub const VIRTUAL_MIPS_LOW_MAX_VRAM_BYTES: u64 = 9 << 29;
+#[cfg(test)]
+const VIRTUAL_MIPS_LOW_MAX_VRAM_BYTES: u64 = 9 << 29;
 /// DXGI used-percentage threshold blocking new Mid-tier `VirtualTex` creations.
-pub const VIRTUAL_MIPS_MID_LIMIT_PCT: u32 = 85;
+const VIRTUAL_MIPS_MID_LIMIT_PCT: u32 = 85;
 /// DXGI used-percentage recovery threshold re-enabling Mid-tier admissions (5% band).
-pub const VIRTUAL_MIPS_MID_ENTER_PCT: u32 = 80;
+const VIRTUAL_MIPS_MID_ENTER_PCT: u32 = 80;
 
 /// LOD-agnostic key identifying a persistent `VirtualTex` `ReservedResource` shell
 /// independent of its current `ResourceMinLODClamp` (`NS3-2.2`).
@@ -83,34 +84,6 @@ pub struct DualTileArenaStats {
 }
 
 impl DualTileArenaStats {
-    #[inline]
-    fn slot_mut(&mut self, arena: TexTileArena) -> &mut TileArenaCounters {
-        match arena {
-            TexTileArena::Base => &mut self.base,
-            TexTileArena::Fine => &mut self.fine,
-        }
-    }
-
-    #[inline]
-    pub fn record_alloc(&mut self, arena: TexTileArena, tiles: u64) {
-        let s = self.slot_mut(arena);
-        s.live_tiles = s.live_tiles.saturating_add(tiles);
-        s.free_tiles = s.free_tiles.saturating_sub(tiles);
-    }
-
-    #[inline]
-    pub fn record_free(&mut self, arena: TexTileArena, tiles: u64) {
-        let s = self.slot_mut(arena);
-        s.live_tiles = s.live_tiles.saturating_sub(tiles);
-        s.free_tiles = s.free_tiles.saturating_add(tiles);
-    }
-
-    #[inline]
-    pub fn record_reclaimed(&mut self, arena: TexTileArena, heaps: u64) {
-        let s = self.slot_mut(arena);
-        s.empty_heaps_reclaimed = s.empty_heaps_reclaimed.saturating_add(heaps);
-    }
-
     #[inline]
     pub const fn from_snapshots(base: TileArenaCounters, fine: TileArenaCounters) -> Self {
         Self { base, fine }
@@ -465,6 +438,32 @@ impl VirtualMipLedger {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl DualTileArenaStats {
+        fn slot_mut(&mut self, arena: TexTileArena) -> &mut TileArenaCounters {
+            match arena {
+                TexTileArena::Base => &mut self.base,
+                TexTileArena::Fine => &mut self.fine,
+            }
+        }
+
+        fn record_alloc(&mut self, arena: TexTileArena, tiles: u64) {
+            let s = self.slot_mut(arena);
+            s.live_tiles = s.live_tiles.saturating_add(tiles);
+            s.free_tiles = s.free_tiles.saturating_sub(tiles);
+        }
+
+        fn record_free(&mut self, arena: TexTileArena, tiles: u64) {
+            let s = self.slot_mut(arena);
+            s.live_tiles = s.live_tiles.saturating_sub(tiles);
+            s.free_tiles = s.free_tiles.saturating_add(tiles);
+        }
+
+        fn record_reclaimed(&mut self, arena: TexTileArena, heaps: u64) {
+            let s = self.slot_mut(arena);
+            s.empty_heaps_reclaimed = s.empty_heaps_reclaimed.saturating_add(heaps);
+        }
+    }
 
     fn sample_plan() -> TexTilePlan {
         TexTilePlan {

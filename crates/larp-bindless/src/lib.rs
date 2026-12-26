@@ -4,20 +4,18 @@
 //! Zero `windows` / D3D12 COM dependencies. Runtime global locks, telemetry
 //! logging, and `descriptor::stage` epoch wiring live in `larp-gpu`.
 
-pub mod direct;
-pub mod flush;
-pub mod slots;
+mod direct;
+mod flush;
+mod slots;
 
 pub use direct::*;
 pub use flush::*;
 pub use slots::{
-    AtomicSingleViewQuarantine, BINDLESS_TABLE_SHARDS, BORROW_COOLDOWN_FRAMES,
     BindlessHeapKind, BindlessLifetimeSnapshot, BorrowStatsSnapshot, BorrowTracker,
-    DEFAULT_NULL_RT_FALLBACK_SLOTS, NULL_RT_STRUCTURE_SLOTS, NULL_SRV_DIM_MAX, NULL_SRV_DIM_MIN,
-    NullRtFallbackSlots, OBJECT_ADDR_MASK, PersistentBindlessSlot, PersistentBindlessTable,
-    QuarantineStatsSnapshot, SHIFT_FLAG_RT_STRUCTURE, SINGLE_VIEW_QUARANTINE_FRAMES,
-    SINGLE_VIEW_QUARANTINE_MAX_HELD, ShardedPersistentBindlessTable, SingleViewQuarantine,
-    ViewRecordTag, clamp_null_srv_dimension, hash_descriptor_words,
+    DEFAULT_NULL_RT_FALLBACK_SLOTS, NULL_RT_STRUCTURE_SLOTS, NullRtFallbackSlots,
+    PersistentBindlessSlot, PersistentBindlessTable, QuarantineStatsSnapshot,
+    SHIFT_FLAG_RT_STRUCTURE, ShardedPersistentBindlessTable, SingleViewQuarantine,
+    hash_descriptor_words,
 };
 
 /// Bytes a read-only typed SRV shows past its last element to tolerate console

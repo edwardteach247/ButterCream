@@ -39,7 +39,7 @@ impl Default for AsyncCostModel {
 /// builds, `gpu_decomp`, and `subrender_beside` `0x5C43` non-lighting compute work)
 /// eligible for `D3D12_COMMAND_LIST_TYPE_COMPUTE` async windows (`NS3-3.2`).
 #[inline]
-pub fn is_proven_heavy_async_pass(name: &str) -> bool {
+fn is_proven_heavy_async_pass(name: &str) -> bool {
     name.contains("UpdateParticles")
         || name.contains("BLAS")
         || name.contains("RtBuild")
@@ -49,7 +49,7 @@ pub fn is_proven_heavy_async_pass(name: &str) -> bool {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct AsyncPlanStats {
+pub(crate) struct AsyncPlanStats {
     pub windows: Vec<AsyncComputeWindow>,
     pub async_compute_passes: usize,
     pub blocked_cost_model: usize,
@@ -58,7 +58,7 @@ pub struct AsyncPlanStats {
 
 /// Identifies legal async-compute windows in `scheduled`, updates queue/fence edges
 /// in place, and returns all planned windows and cost-model / dependency rejections.
-pub fn plan_async_compute_windows(
+pub(crate) fn plan_async_compute_windows(
     passes: &[PassNode],
     order: &[usize],
     scheduled: &mut [ScheduledPass],

@@ -26,12 +26,8 @@ pub mod sync {
     pub const RAYTRACING: u32 = 0x40_0000;
     pub const SPLIT: u32 = 0x8000_0000;
 
-    /// Pure non-compute graphics stages eligible for split hoisting across compute.
-    pub const GFX_ONLY: u32 =
-        DRAW | INDEX_INPUT | VERTEX_SHADING | PIXEL_SHADING | DEPTH_STENCIL | RENDER_TARGET;
-
     #[inline]
-    pub const fn normalize_all(mask: u32) -> u32 {
+    pub(crate) const fn normalize_all(mask: u32) -> u32 {
         if (mask & SPLIT) != 0 {
             SPLIT
         } else if (mask & ALL) != 0 {
@@ -42,13 +38,13 @@ pub mod sync {
     }
 
     #[inline]
-    pub const fn is_split(mask: u32) -> bool {
+    pub(crate) const fn is_split(mask: u32) -> bool {
         (mask & SPLIT) != 0
     }
 
     /// True when `have` covers all synchronization scopes requested by `need`.
     #[inline]
-    pub const fn covers(have: u32, need: u32) -> bool {
+    pub(crate) const fn covers(have: u32, need: u32) -> bool {
         if need == NONE {
             return true;
         }
@@ -61,7 +57,7 @@ pub mod sync {
     }
 
     #[inline]
-    pub const fn expand(mut s: u32) -> u32 {
+    const fn expand(mut s: u32) -> u32 {
         if (s & ALL_SHADING) != 0 {
             s |= VERTEX_SHADING | PIXEL_SHADING | COMPUTE_SHADING | NON_PIXEL_SHADING | RAYTRACING;
         }
@@ -96,32 +92,16 @@ pub mod access {
     pub const SHADING_RATE_SOURCE: u32 = 0x1_0000;
     pub const NO_ACCESS: u32 = 0x8000_0000;
 
-    pub const READ_ONLY_MASK: u32 = VERTEX_BUFFER
-        | CONSTANT_BUFFER
-        | INDEX_BUFFER
-        | DEPTH_STENCIL_READ
-        | SHADER_RESOURCE
-        | INDIRECT_ARGUMENT
-        | COPY_SOURCE
-        | RESOLVE_SOURCE
-        | RTAS_READ
-        | SHADING_RATE_SOURCE;
-
-    pub const WRITE_MASK: u32 =
+    const WRITE_MASK: u32 =
         RENDER_TARGET | UNORDERED_ACCESS | DEPTH_STENCIL_WRITE | COPY_DEST | RESOLVE_DEST | RTAS_WRITE;
 
     #[inline]
-    pub const fn is_pure_read(bits: u32) -> bool {
-        bits != COMMON && bits != NO_ACCESS && (bits & !READ_ONLY_MASK) == 0
-    }
-
-    #[inline]
-    pub const fn is_write(bits: u32) -> bool {
+    pub(crate) const fn is_write(bits: u32) -> bool {
         (bits & WRITE_MASK) != 0
     }
 
     #[inline]
-    pub const fn covers(have: u32, need: u32) -> bool {
+    pub(crate) const fn covers(have: u32, need: u32) -> bool {
         if need == NO_ACCESS {
             return true;
         }
@@ -159,20 +139,7 @@ pub enum ResourceLayout {
 
 impl ResourceLayout {
     #[inline]
-    pub const fn is_read_only(self) -> bool {
-        matches!(
-            self,
-            Self::GenericRead
-                | Self::DepthStencilRead
-                | Self::ShaderResource
-                | Self::CopySource
-                | Self::ResolveSource
-                | Self::Present
-        )
-    }
-
-    #[inline]
-    pub const fn from_u32(v: u32) -> Option<Self> {
+    pub(crate) const fn from_u32(v: u32) -> Option<Self> {
         Some(match v {
             0 => Self::Undefined,
             1 => Self::Common,
@@ -204,7 +171,7 @@ pub enum PassKind {
 
 impl PassKind {
     #[inline]
-    pub const fn from_u8(v: u8) -> Option<Self> {
+    pub(crate) const fn from_u8(v: u8) -> Option<Self> {
         Some(match v {
             0 => Self::Graphics,
             1 => Self::Compute,
@@ -233,7 +200,7 @@ pub enum ResourceKind {
 
 impl ResourceKind {
     #[inline]
-    pub const fn from_u8(v: u8) -> Option<Self> {
+    pub(crate) const fn from_u8(v: u8) -> Option<Self> {
         Some(match v {
             0 => Self::Buffer,
             1 => Self::TextureRtDs,
@@ -259,7 +226,7 @@ pub enum ExclusionReason {
 
 impl ExclusionReason {
     #[inline]
-    pub const fn from_u8(v: u8) -> Option<Self> {
+    pub(crate) const fn from_u8(v: u8) -> Option<Self> {
         Some(match v {
             0 => Self::None,
             1 => Self::Persistent,
@@ -275,19 +242,14 @@ impl ExclusionReason {
 
 /// DXGI-like format class constants used for `W18A-6` DLSS-RR G-buffer exclusion.
 pub mod dxgi_fmt {
-    pub const R8G8B8A8_TYPELESS: u32 = 27;
     pub const R8G8B8A8_UNORM: u32 = 28;
-    pub const R8G8B8A8_UNORM_SRGB: u32 = 29;
     pub const R11G11B10_FLOAT: u32 = 26;
     pub const R16G16B16A16_FLOAT: u32 = 10;
-    pub const R32G32B32A32_FLOAT: u32 = 2;
     pub const D32_FLOAT: u32 = 40;
-    pub const D24_UNORM_S8_UINT: u32 = 45;
-    pub const R32_TYPELESS: u32 = 39;
 
     #[inline]
-    pub const fn is_dlss_rr_gbuffer_rgba8(fmt: u32) -> bool {
-        matches!(fmt, R8G8B8A8_TYPELESS | R8G8B8A8_UNORM | R8G8B8A8_UNORM_SRGB)
+    pub(crate) const fn is_dlss_rr_gbuffer_rgba8(fmt: u32) -> bool {
+        larp_vram::is_dlss_rr_gbuffer_rgba8(fmt)
     }
 }
 
@@ -349,12 +311,12 @@ impl ByteRange {
     pub const ALL: Self = Self { offset: 0, size: u64::MAX };
 
     #[inline]
-    pub const fn end(self) -> u64 {
+    const fn end(self) -> u64 {
         self.offset.saturating_add(self.size)
     }
 
     #[inline]
-    pub const fn overlaps(self, other: Self) -> bool {
+    pub(crate) const fn overlaps(self, other: Self) -> bool {
         self.offset < other.end() && other.offset < self.end()
     }
 }
@@ -368,7 +330,7 @@ pub enum ResourceRange {
 
 impl ResourceRange {
     #[inline]
-    pub fn overlaps(self, other: Self) -> bool {
+    pub(crate) fn overlaps(self, other: Self) -> bool {
         match (self, other) {
             (Self::Texture(a), Self::Texture(b)) => a.overlaps(b),
             (Self::Buffer(a), Self::Buffer(b)) => a.overlaps(b),
@@ -397,7 +359,7 @@ pub struct ResourceDesc {
 
 impl ResourceDesc {
     /// Creates a transient alias-eligible resource description (`64 KiB` aligned).
-    pub fn transient(
+    pub(crate) fn transient(
         id: ResourceId,
         name: impl Into<String>,
         kind: ResourceKind,
@@ -422,7 +384,7 @@ impl ResourceDesc {
     }
 
     /// Creates a persistent/external resource excluded from transient aliasing.
-    pub fn persistent(
+    pub(crate) fn persistent(
         id: ResourceId,
         name: impl Into<String>,
         kind: ResourceKind,
@@ -448,7 +410,7 @@ impl ResourceDesc {
 
     /// Whether this resource may share transient heap memory under `dlss_rr_active`.
     #[inline]
-    pub fn alias_eligible(&self, dlss_rr_active: bool) -> bool {
+    pub(crate) fn alias_eligible(&self, dlss_rr_active: bool) -> bool {
         if !self.is_transient || !self.can_alias || self.exclusion != ExclusionReason::None {
             return false;
         }
@@ -525,7 +487,7 @@ impl ResourceUsage {
     }
 
     #[inline]
-    pub const fn is_write(self) -> bool {
+    pub(crate) const fn is_write(self) -> bool {
         self.discard || access::is_write(self.access)
     }
 }
@@ -567,7 +529,7 @@ impl FullOverwriteSpec {
 
     /// Fail-closed validation: every single safety condition must hold.
     #[inline]
-    pub const fn proves_full_overwrite(&self) -> bool {
+    pub(crate) const fn proves_full_overwrite(&self) -> bool {
         self.full_viewport_scissor
             && !self.blend_enabled
             && self.color_write_mask == 0xF
@@ -615,7 +577,7 @@ impl PassNode {
         }
     }
 
-    pub fn is_full_overwrite(&self, resource: ResourceId, required: SubresourceRange) -> bool {
+    pub(crate) fn is_full_overwrite(&self, resource: ResourceId, required: SubresourceRange) -> bool {
         self.full_overwrite_targets.iter().any(|spec| {
             spec.resource == resource
                 && spec.proves_full_overwrite()
@@ -623,7 +585,7 @@ impl PassNode {
         })
     }
 
-    pub fn touches_resource(&self, resource: ResourceId) -> bool {
+    pub(crate) fn touches_resource(&self, resource: ResourceId) -> bool {
         self.reads.iter().any(|r| r.resource == resource)
             || self.writes.iter().any(|w| w.resource == resource)
     }
@@ -631,7 +593,7 @@ impl PassNode {
 
 /// FNV-1a 64-bit stable hash used for pass hashes and trace integrity checks.
 #[inline]
-pub fn fnv1a_64(bytes: &[u8]) -> u64 {
+fn fnv1a_64(bytes: &[u8]) -> u64 {
     let mut h = 0xcbf2_9ce4_8422_2325u64;
     for &b in bytes {
         h ^= u64::from(b);
@@ -641,7 +603,7 @@ pub fn fnv1a_64(bytes: &[u8]) -> u64 {
 }
 
 /// Pure IEEE CRC32 (reversed polynomial `0xEDB8_8320`) for `.bcrg` trace validation.
-pub fn crc32(bytes: &[u8]) -> u32 {
+pub(crate) fn crc32(bytes: &[u8]) -> u32 {
     let mut crc = !0u32;
     for &b in bytes {
         crc ^= u32::from(b);

@@ -12,21 +12,21 @@ use crate::slots::{
 
 /// Base shader register (`b128..` / `t128..`) used by `larp-shader`'s promoted
 /// direct root CBVs and root SRVs (`FN2-SHD.4`).
-pub const SLOT_DIRECT_BASE: u8 = 128;
+const SLOT_DIRECT_BASE: u8 = 128;
 /// Maximum promoted direct slots in `GlobalGfx` dense pixel root signature (`8..15`).
-pub const GLOBAL_GFX_PS_DIRECT_SLOTS: u8 = 7;
+const GLOBAL_GFX_PS_DIRECT_SLOTS: u8 = 7;
 /// First root parameter index for promoted PS direct CBVs/SRVs in `GlobalGfx`.
-pub const GLOBAL_GFX_PS_DIRECT_BASE_PARAM: u16 = 8;
+const GLOBAL_GFX_PS_DIRECT_BASE_PARAM: u16 = 8;
 /// Maximum promoted direct slots in `GlobalCompute` root signature (`15..21`).
-pub const GLOBAL_CS_DIRECT_SLOTS: u8 = 6;
+const GLOBAL_CS_DIRECT_SLOTS: u8 = 6;
 /// First root parameter index for promoted CS direct CBVs/SRVs in `GlobalCompute`.
-pub const GLOBAL_CS_DIRECT_BASE_PARAM: u16 = 15;
+const GLOBAL_CS_DIRECT_BASE_PARAM: u16 = 15;
 
 /// Namespace bases encoded into `IrCmd::BindRootTable::root_param` by
 /// [`emit_direct_bindings_to_pod_stream`] so SRV, UAV, and sampler SM 6.6 heap
 /// indices stay lossless and disjoint.
-pub const DIRECT_IR_PARAM_UAV_BASE: u16 = 0x1000;
-pub const DIRECT_IR_PARAM_SAMPLER_BASE: u16 = 0x2000;
+const DIRECT_IR_PARAM_UAV_BASE: u16 = 0x1000;
+const DIRECT_IR_PARAM_SAMPLER_BASE: u16 = 0x2000;
 
 /// Pure env parser for `LARP_DIRECT_SM66_BINDLESS` (default OFF until verified).
 #[inline]

@@ -9,28 +9,28 @@ const MAX_DENSE_SLOTS: usize = 4096;
 
 /// Compact growable `u64`-word bitset.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct BitSet {
+pub(crate) struct BitSet {
     words: Vec<u64>,
 }
 
 impl BitSet {
     #[inline]
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self { words: Vec::new() }
     }
 
     #[inline]
-    pub fn with_bits(bits: usize) -> Self {
+    pub(crate) fn with_bits(bits: usize) -> Self {
         Self { words: vec![0; bits.div_ceil(64)] }
     }
 
     #[inline]
-    pub fn clear(&mut self) {
+    pub(crate) fn clear(&mut self) {
         self.words.fill(0);
     }
 
     #[inline]
-    pub fn ensure_bit(&mut self, bit: usize) {
+    fn ensure_bit(&mut self, bit: usize) {
         let word = bit >> 6;
         if word >= self.words.len() {
             self.words.resize(word + 1, 0);
@@ -39,7 +39,7 @@ impl BitSet {
 
     /// Sets `bit` and returns `true` iff it was previously unset.
     #[inline]
-    pub fn insert(&mut self, bit: usize) -> bool {
+    pub(crate) fn insert(&mut self, bit: usize) -> bool {
         self.ensure_bit(bit);
         let word = bit >> 6;
         let mask = 1u64 << (bit & 63);
@@ -49,29 +49,16 @@ impl BitSet {
     }
 
     #[inline]
-    pub fn contains(&self, bit: usize) -> bool {
+    pub(crate) fn contains(&self, bit: usize) -> bool {
         let word = bit >> 6;
         self.words
             .get(word)
             .is_some_and(|&w| (w & (1u64 << (bit & 63))) != 0)
     }
 
-    #[inline]
-    pub fn remove(&mut self, bit: usize) -> bool {
-        let word = bit >> 6;
-        if let Some(w) = self.words.get_mut(word) {
-            let mask = 1u64 << (bit & 63);
-            let was_set = (*w & mask) != 0;
-            *w &= !mask;
-            was_set
-        } else {
-            false
-        }
-    }
-
     /// Iterates every set bit index in ascending order.
     #[inline]
-    pub fn iter_ones(&self) -> impl Iterator<Item = usize> + '_ {
+    pub(crate) fn iter_ones(&self) -> impl Iterator<Item = usize> + '_ {
         self.words.iter().enumerate().flat_map(|(wi, &word)| {
             let mut rem = word;
             std::iter::from_fn(move || {
@@ -89,7 +76,7 @@ impl BitSet {
 /// Flat `u32`-keyed map backed by a dense `Vec<Option<T>>` + [`BitSet`] for IDs
 /// `< 4096` and a compact `Vec<(u32, T)>` overflow tail for sparse high IDs.
 #[derive(Clone, Debug)]
-pub struct FlatIdMap<T> {
+pub(crate) struct FlatIdMap<T> {
     slots: Vec<Option<T>>,
     present: BitSet,
     overflow: Vec<(u32, T)>,
@@ -104,7 +91,7 @@ impl<T> Default for FlatIdMap<T> {
 
 impl<T> FlatIdMap<T> {
     #[inline]
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             slots: Vec::new(),
             present: BitSet::new(),
@@ -114,7 +101,7 @@ impl<T> FlatIdMap<T> {
     }
 
     #[inline]
-    pub fn with_capacity(cap: usize) -> Self {
+    pub(crate) fn with_capacity(cap: usize) -> Self {
         let dense = cap.min(MAX_DENSE_SLOTS);
         Self {
             slots: Vec::with_capacity(dense),
@@ -125,17 +112,17 @@ impl<T> FlatIdMap<T> {
     }
 
     #[inline]
-    pub fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.count
     }
 
     #[inline]
-    pub fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.count == 0
     }
 
     #[inline]
-    pub fn clear(&mut self) {
+    pub(crate) fn clear(&mut self) {
         for idx in self.present.iter_ones() {
             if let Some(slot) = self.slots.get_mut(idx) {
                 *slot = None;
@@ -147,7 +134,7 @@ impl<T> FlatIdMap<T> {
     }
 
     #[inline]
-    pub fn contains(&self, key: u32) -> bool {
+    pub(crate) fn contains(&self, key: u32) -> bool {
         let idx = key as usize;
         if idx < MAX_DENSE_SLOTS {
             self.present.contains(idx)
@@ -157,7 +144,7 @@ impl<T> FlatIdMap<T> {
     }
 
     #[inline]
-    pub fn insert(&mut self, key: u32, value: T) -> Option<T> {
+    pub(crate) fn insert(&mut self, key: u32, value: T) -> Option<T> {
         let idx = key as usize;
         if idx < MAX_DENSE_SLOTS {
             if idx >= self.slots.len() {
@@ -179,7 +166,7 @@ impl<T> FlatIdMap<T> {
     }
 
     #[inline]
-    pub fn get(&self, key: u32) -> Option<&T> {
+    pub(crate) fn get(&self, key: u32) -> Option<&T> {
         let idx = key as usize;
         if idx < MAX_DENSE_SLOTS {
             if !self.present.contains(idx) {
@@ -192,7 +179,7 @@ impl<T> FlatIdMap<T> {
     }
 
     #[inline]
-    pub fn get_mut(&mut self, key: u32) -> Option<&mut T> {
+    pub(crate) fn get_mut(&mut self, key: u32) -> Option<&mut T> {
         let idx = key as usize;
         if idx < MAX_DENSE_SLOTS {
             if !self.present.contains(idx) {
@@ -208,7 +195,7 @@ impl<T> FlatIdMap<T> {
     }
 
     #[inline]
-    pub fn values(&self) -> impl Iterator<Item = &T> + '_ {
+    pub(crate) fn values(&self) -> impl Iterator<Item = &T> + '_ {
         self.present
             .iter_ones()
             .filter_map(|i| self.slots.get(i).and_then(Option::as_ref))
@@ -216,7 +203,7 @@ impl<T> FlatIdMap<T> {
     }
 
     #[inline]
-    pub fn iter(&self) -> impl Iterator<Item = (u32, &T)> + '_ {
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (u32, &T)> + '_ {
         self.present
             .iter_ones()
             .filter_map(|i| self.slots.get(i).and_then(Option::as_ref).map(|v| (i as u32, v)))

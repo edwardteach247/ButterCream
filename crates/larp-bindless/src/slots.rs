@@ -28,23 +28,23 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
 use std::sync::{Mutex, RwLock};
 
 /// Mask extracting the canonical 48-bit virtual address portion of a guest object pointer.
-pub const OBJECT_ADDR_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
+const OBJECT_ADDR_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
 /// Minimum completed frames/fences a released single-view slot stays quarantined (`given_back.rs`).
-pub const SINGLE_VIEW_QUARANTINE_FRAMES: u64 = 6;
+const SINGLE_VIEW_QUARANTINE_FRAMES: u64 = 6;
 /// Safety cap bounding quarantined single-view slots if frame reclamation stalls (`given_back.rs`).
-pub const SINGLE_VIEW_QUARANTINE_MAX_HELD: usize = 100_000;
+const SINGLE_VIEW_QUARANTINE_MAX_HELD: usize = 100_000;
 /// Minimum unchanged frames before a ready-table slot may borrow a lender slot (`places.rs`).
-pub const BORROW_COOLDOWN_FRAMES: u32 = 120;
+const BORROW_COOLDOWN_FRAMES: u32 = 120;
 /// Number of dedicated persistent empty-AS / null RT structure fallback slots (`views.rs`).
 pub const NULL_RT_STRUCTURE_SLOTS: usize = 5;
 /// `t253` shift-list marker bit identifying a raytracing acceleration structure slot (`views.rs`).
 pub const SHIFT_FLAG_RT_STRUCTURE: u32 = 0x80;
 /// Lower bound for clamped null SRV dimensions (`views.rs:1094`).
-pub const NULL_SRV_DIM_MIN: u32 = 2;
+const NULL_SRV_DIM_MIN: u32 = 2;
 /// Upper bound for clamped null SRV dimensions (`views.rs:1094`).
-pub const NULL_SRV_DIM_MAX: u32 = 10;
+const NULL_SRV_DIM_MAX: u32 = 10;
 /// Number of shards in [`ShardedPersistentBindlessTable`] and [`BorrowTracker`].
-pub const BINDLESS_TABLE_SHARDS: usize = 64;
+const BINDLESS_TABLE_SHARDS: usize = 64;
 /// Number of direct-mapped lock-free L1 lookup slots (`4096 % 64 == 0`, so each
 /// L1 bucket maps uniquely to a single shard writer!).
 const L1_CACHE_SLOTS: usize = 4096;
@@ -72,38 +72,17 @@ impl BindlessHeapKind {
 /// 48-bit object address paired with its 16-bit monotonic object generation tag
 /// (`CoinTosser` `records.rs` invariant).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub struct ViewRecordTag {
-    pub addr_48: u64,
-    pub generation: u16,
+pub(crate) struct ViewRecordTag {
+    pub(crate) addr_48: u64,
+    pub(crate) generation: u16,
 }
 
 impl ViewRecordTag {
     #[inline(always)]
-    pub const fn new(addr: u64, generation: u16) -> Self {
+    pub(crate) const fn new(addr: u64, generation: u16) -> Self {
         Self {
             addr_48: addr & OBJECT_ADDR_MASK,
             generation,
-        }
-    }
-
-    #[inline(always)]
-    pub const fn null() -> Self {
-        Self {
-            addr_48: 0,
-            generation: 0,
-        }
-    }
-
-    #[inline(always)]
-    pub const fn pack_word_u64(self) -> u64 {
-        (self.addr_48 & OBJECT_ADDR_MASK) | ((self.generation as u64) << 48)
-    }
-
-    #[inline(always)]
-    pub const fn unpack_word_u64(word: u64) -> Self {
-        Self {
-            addr_48: word & OBJECT_ADDR_MASK,
-            generation: (word >> 48) as u16,
         }
     }
 }
@@ -143,7 +122,7 @@ pub const fn hash_descriptor_words(words: &[u32]) -> u64 {
 /// Clamps a null SRV dimension word to D3D12's valid non-buffer range `2..=10`
 /// (`CoinTosser` `views.rs:1094`).
 #[inline(always)]
-pub const fn clamp_null_srv_dimension(raw_dim: u32) -> u32 {
+pub(crate) const fn clamp_null_srv_dimension(raw_dim: u32) -> u32 {
     if raw_dim < NULL_SRV_DIM_MIN {
         NULL_SRV_DIM_MIN
     } else if raw_dim > NULL_SRV_DIM_MAX {
@@ -285,7 +264,7 @@ impl SingleViewQuarantine {
 
 /// Thread-safe [`SingleViewQuarantine`] with wait-free atomic Stage 0 counters.
 #[derive(Debug)]
-pub struct AtomicSingleViewQuarantine {
+struct AtomicSingleViewQuarantine {
     inner: Mutex<SingleViewQuarantine>,
     held: AtomicU64,
     reclaimed: AtomicU64,
@@ -294,20 +273,10 @@ pub struct AtomicSingleViewQuarantine {
     early: AtomicU64,
 }
 
-impl Default for AtomicSingleViewQuarantine {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl AtomicSingleViewQuarantine {
-    pub fn new() -> Self {
-        Self::with_policy(SINGLE_VIEW_QUARANTINE_FRAMES, SINGLE_VIEW_QUARANTINE_MAX_HELD)
-    }
-
-    pub fn with_policy(hold_frames: u64, max_held: usize) -> Self {
+    fn new() -> Self {
         Self {
-            inner: Mutex::new(SingleViewQuarantine::with_policy(hold_frames, max_held)),
+            inner: Mutex::new(SingleViewQuarantine::new()),
             held: AtomicU64::new(0),
             reclaimed: AtomicU64::new(0),
             peak: AtomicU64::new(0),
@@ -316,7 +285,7 @@ impl AtomicSingleViewQuarantine {
         }
     }
 
-    pub fn give_back(&self, slot_index: u32, frame_or_fence: u64) -> Option<u32> {
+    fn give_back(&self, slot_index: u32, frame_or_fence: u64) -> Option<u32> {
         let (evicted, len) = {
             let mut q = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let ev = q.give_back(slot_index, frame_or_fence);
@@ -331,7 +300,7 @@ impl AtomicSingleViewQuarantine {
         evicted
     }
 
-    pub fn reclaim_into(&self, completed_frame_or_fence: u64, out: &mut Vec<u32>) -> usize {
+    fn reclaim_into(&self, completed_frame_or_fence: u64, out: &mut Vec<u32>) -> usize {
         let (drained, len) = {
             let mut q = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let n = q.reclaim_into(completed_frame_or_fence, out);
@@ -344,7 +313,7 @@ impl AtomicSingleViewQuarantine {
         drained
     }
 
-    pub fn stats(&self) -> QuarantineStatsSnapshot {
+    fn stats(&self) -> QuarantineStatsSnapshot {
         QuarantineStatsSnapshot {
             quarantine_held: self.held.load(Ordering::Relaxed),
             quarantine_reclaimed: self.reclaimed.load(Ordering::Relaxed),
@@ -401,7 +370,7 @@ impl BorrowTracker {
         Self::with_cooldown(slot_count, BORROW_COOLDOWN_FRAMES)
     }
 
-    pub fn with_cooldown(slot_count: u32, cooldown_frames: u32) -> Self {
+    fn with_cooldown(slot_count: u32, cooldown_frames: u32) -> Self {
         let n = slot_count as usize;
         Self {
             cooldown_frames,
@@ -565,15 +534,6 @@ impl BorrowTracker {
         evicted
     }
 
-    pub fn borrowers(&self, lender: u32) -> Vec<u32> {
-        self.lent_shards[lender as usize % BINDLESS_TABLE_SHARDS]
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&lender)
-            .cloned()
-            .unwrap_or_default()
-    }
-
     pub fn stats(&self) -> BorrowStatsSnapshot {
         BorrowStatsSnapshot {
             borrow_hits: self.borrow_hits.load(Ordering::Relaxed),
@@ -623,16 +583,6 @@ impl NullRtFallbackSlots {
         }
     }
 
-    pub const fn from_base(base_slot: u32) -> Self {
-        Self::new([
-            base_slot,
-            base_slot + 1,
-            base_slot + 2,
-            base_slot + 3,
-            base_slot + 4,
-        ])
-    }
-
     #[inline(always)]
     pub const fn slots(&self) -> [u32; NULL_RT_STRUCTURE_SLOTS] {
         self.slots
@@ -676,15 +626,6 @@ impl NullRtFallbackSlots {
         self.null_rt_fallbacks.fetch_add(1, Ordering::Relaxed);
         (self.slot_for_shape(shape_index), true)
     }
-
-    /// Maps a zero-address placed SRV (`views.rs:1091-1095`) onto its dedicated
-    /// null fallback slot and clamped D3D12 dimension (`2..=10`).
-    #[inline]
-    pub fn fallback_for_zero_addr(&self, slot: u32, raw_dim_word: u32) -> (u32, u32) {
-        self.null_rt_fallbacks.fetch_add(1, Ordering::Relaxed);
-        let shape = (slot as usize) % NULL_RT_STRUCTURE_SLOTS;
-        (self.slots[shape], clamp_null_srv_dimension(raw_dim_word))
-    }
 }
 
 // ============================================================================
@@ -708,13 +649,6 @@ pub struct PersistentBindlessTable {
 impl PersistentBindlessTable {
     pub fn new() -> Self {
         Self::default()
-    }
-
-    pub fn with_null_rt_slots(slots: [u32; NULL_RT_STRUCTURE_SLOTS]) -> Self {
-        Self {
-            null_rt: NullRtFallbackSlots::new(slots),
-            ..Self::default()
-        }
     }
 
     #[inline]
@@ -758,23 +692,9 @@ impl PersistentBindlessTable {
         Some(slot)
     }
 
-    /// Read-only generation check against the live slot table.
-    #[inline]
-    pub fn lookup_checked_readonly(
-        &self,
-        view_key: u64,
-        expected_gen: u16,
-    ) -> Option<PersistentBindlessSlot> {
-        let slot = self.by_view.get(&view_key).copied()?;
-        if expected_gen != 0 && slot.generation != expected_gen {
-            return None;
-        }
-        Some(slot)
-    }
-
     /// Validates a 48-bit address + 16-bit generation record tag against live objects.
     #[inline]
-    pub fn is_record_live(&self, tag: ViewRecordTag) -> bool {
+    pub(crate) fn is_record_live(&self, tag: ViewRecordTag) -> bool {
         tag.addr_48 != 0
             && self
                 .live_addr_generations
@@ -807,19 +727,12 @@ impl PersistentBindlessTable {
     }
 
     /// Advances the monotonic non-zero 16-bit generation for `object_addr`.
-    pub fn next_generation_for_addr(&mut self, object_addr: u64) -> u16 {
+    fn next_generation_for_addr(&mut self, object_addr: u64) -> u16 {
         let addr_48 = object_addr & OBJECT_ADDR_MASK;
         let next = next_nonzero_gen(self.addr_generations.get(&addr_48).copied().unwrap_or(0));
         self.addr_generations.insert(addr_48, next);
         self.live_addr_generations.insert(addr_48, next);
         next
-    }
-
-    /// Marks `object_addr` freed so stale ready-table copies carrying its old
-    /// 16-bit generation resolve to null fallback, without resetting the counter.
-    pub fn release_object(&mut self, object_addr: u64) -> Option<u16> {
-        self.live_addr_generations
-            .remove(&(object_addr & OBJECT_ADDR_MASK))
     }
 
     /// Assigns `preferred_slot` to `view_key` (or returns its existing 1:1 slot).
@@ -1040,7 +953,7 @@ impl ShardedPersistentBindlessTable {
         Self::with_null_rt_slots(DEFAULT_NULL_RT_FALLBACK_SLOTS)
     }
 
-    pub fn with_null_rt_slots(slots: [u32; NULL_RT_STRUCTURE_SLOTS]) -> Self {
+    fn with_null_rt_slots(slots: [u32; NULL_RT_STRUCTURE_SLOTS]) -> Self {
         Self {
             l1: (0..L1_CACHE_SLOTS).map(|_| L1Slot::new()).collect(),
             shards: (0..BINDLESS_TABLE_SHARDS).map(|_| RwLock::default()).collect(),
@@ -1151,7 +1064,7 @@ impl ShardedPersistentBindlessTable {
     }
 
     #[inline]
-    pub fn is_record_live(&self, tag: ViewRecordTag) -> bool {
+    pub(crate) fn is_record_live(&self, tag: ViewRecordTag) -> bool {
         if tag.addr_48 == 0 {
             return false;
         }
@@ -1443,6 +1356,37 @@ impl ShardedPersistentBindlessTable {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl ViewRecordTag {
+        const fn pack_word_u64(self) -> u64 {
+            (self.addr_48 & OBJECT_ADDR_MASK) | ((self.generation as u64) << 48)
+        }
+
+        const fn unpack_word_u64(word: u64) -> Self {
+            Self {
+                addr_48: word & OBJECT_ADDR_MASK,
+                generation: (word >> 48) as u16,
+            }
+        }
+    }
+
+    impl NullRtFallbackSlots {
+        const fn from_base(base_slot: u32) -> Self {
+            Self::new([
+                base_slot,
+                base_slot + 1,
+                base_slot + 2,
+                base_slot + 3,
+                base_slot + 4,
+            ])
+        }
+
+        fn fallback_for_zero_addr(&self, slot: u32, raw_dim_word: u32) -> (u32, u32) {
+            self.null_rt_fallbacks.fetch_add(1, Ordering::Relaxed);
+            let shape = (slot as usize) % NULL_RT_STRUCTURE_SLOTS;
+            (self.slots[shape], clamp_null_srv_dimension(raw_dim_word))
+        }
+    }
 
     #[test]
     fn persistent_bindless_slots_stay_1to1_and_isolate_mip_epoch() {

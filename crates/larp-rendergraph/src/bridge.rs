@@ -15,9 +15,9 @@
 
 use crate::arena::{FlatIdMap, ResourceArena};
 use crate::types::{
-    BarrierOp, BoundaryBridgePlan, BufferBarrierOp, ByteRange, GlobalBarrierOp, ResourceId,
-    ResourceKind, ResourceLayout, ScheduledPass, SegmentBoundary, SegmentResourceTouch,
-    SubresourceRange, TextureBarrierOp, access, sync,
+    BarrierOp, BoundaryBridgePlan, BufferBarrierOp, GlobalBarrierOp, ResourceId, ResourceKind,
+    ResourceLayout, ScheduledPass, SegmentBoundary, SegmentResourceTouch, SubresourceRange,
+    TextureBarrierOp, access, sync,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,14 +50,14 @@ impl BridgeSolver {
     }
 
     #[inline]
-    pub fn reset(&mut self) {
+    fn reset(&mut self) {
         self.states.clear();
         self.head_by_res.clear();
         self.next_link.clear();
     }
 
     /// Seeds initial resource states before Segment 0.
-    pub fn seed(
+    fn seed(
         &mut self,
         resources: &[(ResourceId, ResourceKind, ResourceLayout)],
     ) {
@@ -203,17 +203,6 @@ impl BridgeSolver {
                 st.last_read_access = access::COMMON;
             }
         }
-    }
-
-    /// Solves minimal cross-segment [`BoundaryBridgePlan`]s across `segments`.
-    pub fn solve_segments(
-        &mut self,
-        initial_resources: &[(ResourceId, ResourceKind, ResourceLayout)],
-        segments: &[SegmentBoundary],
-    ) -> Vec<BoundaryBridgePlan> {
-        let mut bridges = Vec::with_capacity(segments.len().min(64));
-        self.solve_segments_into(initial_resources, segments, &mut bridges);
-        bridges
     }
 
     /// Zero-allocation steady-state solver populating caller-owned `out` with
@@ -510,15 +499,6 @@ impl BridgeSolver {
     }
 }
 
-/// Convenience one-shot wrapper around [`BridgeSolver::solve_segments`].
-pub fn solve_segment_bridges(
-    initial_resources: &[(ResourceId, ResourceKind, ResourceLayout)],
-    segments: &[SegmentBoundary],
-) -> Vec<BoundaryBridgePlan> {
-    let mut solver = BridgeSolver::new();
-    solver.solve_segments(initial_resources, segments)
-}
-
 /// Extracts executable [`BoundaryBridgePlan`] descriptors directly from a
 /// compiled [`ScheduledPass`] slice, grouping every cross-pass transition,
 /// aliasing activation, global barrier, and `SYNC_SPLIT` end-half into minimal
@@ -566,35 +546,44 @@ pub const fn global_barrier_copy_common_safe(op: GlobalBarrierOp) -> bool {
     !((op.sync_after & sync::COPY) != 0 && op.access_before == access::COMMON)
 }
 
-/// Clean-room D3D12 helper: converts a legacy null-resource UAV barrier into a
-/// scoped Enhanced `GlobalBarrierOp` (zero `sync::ALL` drain).
-#[inline]
-pub const fn null_uav_to_global_barrier(compute_only: bool) -> GlobalBarrierOp {
-    let scope = if compute_only {
-        sync::COMPUTE_SHADING
-    } else {
-        sync::ALL_SHADING
-    };
-    GlobalBarrierOp {
-        sync_before: scope,
-        sync_after: scope,
-        access_before: access::UNORDERED_ACCESS,
-        access_after: access::UNORDERED_ACCESS,
-    }
-}
-
-/// Dummy helper referencing `ByteRange` cleanly so docs/callers share exact range types.
-#[inline]
-pub const fn whole_buffer_range() -> ByteRange {
-    ByteRange::ALL
-}
-
 #[cfg(test)]
 mod tests {
     use std::time::Instant;
 
     use super::*;
-    use crate::types::PassKind;
+    use crate::types::{ByteRange, PassKind};
+
+    fn solve_segments(
+        solver: &mut BridgeSolver,
+        initial_resources: &[(ResourceId, ResourceKind, ResourceLayout)],
+        segments: &[SegmentBoundary],
+    ) -> Vec<BoundaryBridgePlan> {
+        let mut bridges = Vec::with_capacity(segments.len().min(64));
+        solver.solve_segments_into(initial_resources, segments, &mut bridges);
+        bridges
+    }
+
+    fn solve_segment_bridges(
+        initial_resources: &[(ResourceId, ResourceKind, ResourceLayout)],
+        segments: &[SegmentBoundary],
+    ) -> Vec<BoundaryBridgePlan> {
+        let mut solver = BridgeSolver::new();
+        solve_segments(&mut solver, initial_resources, segments)
+    }
+
+    const fn null_uav_to_global_barrier(compute_only: bool) -> GlobalBarrierOp {
+        let scope = if compute_only {
+            sync::COMPUTE_SHADING
+        } else {
+            sync::ALL_SHADING
+        };
+        GlobalBarrierOp {
+            sync_before: scope,
+            sync_after: scope,
+            access_before: access::UNORDERED_ACCESS,
+            access_after: access::UNORDERED_ACCESS,
+        }
+    }
 
     #[test]
     fn flat_arena_solves_60_segments_under_budget_with_zero_btreemap() {
@@ -645,10 +634,10 @@ mod tests {
 
         let mut solver = BridgeSolver::new();
         // Warm backing Vecs once to mirror steady-state per-frame reuse.
-        let _ = solver.solve_segments(&initial, &segments);
+        let _ = solve_segments(&mut solver, &initial, &segments);
 
         let t0 = Instant::now();
-        let bridges = solver.solve_segments(&initial, &segments);
+        let bridges = solve_segments(&mut solver, &initial, &segments);
         let elapsed = t0.elapsed();
 
         #[cfg(not(debug_assertions))]
