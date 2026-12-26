@@ -1953,16 +1953,40 @@ fn execute_soft_decommit(p64: u32, sub_mask: u16, snap_gen: u64) {
         return;
     }
     let page_base = sm.base + idx * PAGE;
-    if State::written(page_base, 0) {
-        return;
-    }
+    let eligible_mask = if sub_mask == 0xFFFF {
+        if State::written(page_base, 0) {
+            return;
+        }
+        0xFFFF
+    } else {
+        // Check exact contiguous 4 KiB runs so an in-flight read on an unrelated
+        // sibling slot on a shared 64 KiB small page never blocks valid sub-pages.
+        let mut ok_mask = 0u16;
+        let mut scan = sub_mask;
+        while scan != 0 {
+            let s = scan.trailing_zeros();
+            let shifted = scan >> s;
+            let run = (!shifted).trailing_zeros().min(16 - s);
+            let run_mask = (((1u32 << run) - 1) << s) as u16;
+            scan &= !run_mask;
+            let addr = page_base + (s as usize) * 4096;
+            let bytes = (run as usize) * 4096;
+            if !State::written_range(addr, bytes) {
+                ok_mask |= run_mask;
+            }
+        }
+        if ok_mask == 0 {
+            return;
+        }
+        ok_mask
+    };
     // Atomically claim the 4 KiB bits BEFORE `VirtualFree` so VEH always sees them.
     let mut old = cur;
     let newly_set = loop {
         if (old & SOFT_GEN_MASK) != snap_gen {
             return;
         }
-        let add_bits = sub_mask & !(old as u16);
+        let add_bits = eligible_mask & !(old as u16);
         if add_bits == 0 {
             return;
         }
@@ -1990,21 +2014,22 @@ fn execute_soft_decommit(p64: u32, sub_mask: u16, snap_gen: u64) {
     }
 }
 
-/// Logs periodic soft-decommit telemetry every 256 MiB peak milestone (1 atomic load fast path).
+/// Logs periodic soft-decommit telemetry every 256 MiB cumulative milestone (1 atomic load fast path).
 #[inline]
 fn record_soft_decommit_bytes(bytes: u64) {
     COMMITTED.fetch_sub(bytes, Relaxed);
     let total = SOFT_DECOMMIT_BYTES.fetch_add(bytes, Relaxed) + bytes;
     let cum = PAGER_DECOMMITTED_CUM_BYTES.fetch_add(bytes, Relaxed) + bytes;
     add(DECOMMITS, 1);
-    static PEAK_MILESTONE: AtomicU64 = AtomicU64::new(0);
-    let step = total >> 28; // 256 MiB chunks
-    if step > PEAK_MILESTONE.load(Relaxed) {
-        let prev = PEAK_MILESTONE.fetch_max(step, Relaxed);
+    static CUM_MILESTONE: AtomicU64 = AtomicU64::new(0);
+    let step = cum >> 28; // 256 MiB cumulative chunks
+    if step > CUM_MILESTONE.load(Relaxed) {
+        let prev = CUM_MILESTONE.fetch_max(step, Relaxed);
         if step > prev {
             tracing::info!(
                 soft_decommitted_mb = total >> 20,
                 pager_decommitted_mb = cum >> 20,
+                pager_block_decommitted_mb = block_decommitted_mb_total(),
                 arena_committed_mb = COMMITTED.load(Relaxed) >> 20,
                 write_faults = SOFT_WRITE_FAULTS.load(Relaxed),
                 read_faults = SOFT_READ_FAULTS.load(Relaxed),
@@ -3096,6 +3121,19 @@ impl WarmPool {
             out.push(item);
         }
     }
+
+    /// Releases retained slab/index heap capacity once `WarmPool` is empty
+    /// (focus loss or `>= 60 s` quiet trim, `NS3-2.3`).
+    fn shrink_if_empty(&mut self) {
+        if self.count == 0 {
+            self.nodes.clear();
+            self.nodes.shrink_to_fit();
+            self.free_indices.clear();
+            self.free_indices.shrink_to_fit();
+            self.by_exact.clear();
+            self.by_exact.shrink_to_fit();
+        }
+    }
 }
 
 /// The longest run of free slots in a small page's bitmap: its start and
@@ -3294,7 +3332,37 @@ struct VmReaper {
     wake: std::sync::Condvar,
 }
 
+/// Idle duration (`60 s`) without pager chunk allocation before idle `WarmPool`
+/// blocks and deferred soft-decommits are trimmed off-thread (`NS3-2.3`).
+const QUIET_WARM_IDLE_MS: u64 = 60_000;
+/// Minimum spacing (`5 s`) between repeated quiet/unfocused trim sweeps.
+const QUIET_TRIM_INTERVAL_MS: u64 = 5_000;
+static LAST_WARM_ACTIVITY_MS: AtomicU64 = AtomicU64::new(0);
+static LAST_QUIET_TRIM_MS: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+fn should_trim_quiet_or_unfocused(
+    now_ms: u64,
+    last_activity_ms: u64,
+    last_trim_ms: u64,
+    focused: bool,
+    focus_just_lost: bool,
+) -> bool {
+    if focus_just_lost {
+        return true;
+    }
+    if last_trim_ms != 0 && now_ms.saturating_sub(last_trim_ms) < QUIET_TRIM_INTERVAL_MS {
+        return false;
+    }
+    if !focused {
+        return true;
+    }
+    last_activity_ms != 0 && now_ms.saturating_sub(last_activity_ms) >= QUIET_WARM_IDLE_MS
+}
+
 fn clear_deferred_soft_on_close() {
+    LAST_WARM_ACTIVITY_MS.store(0, Relaxed);
+    LAST_QUIET_TRIM_MS.store(0, Relaxed);
     if let Some(r) = VM_REAPER_INSTANCE.get() {
         let mut q = r.queues.lock().unwrap_or_else(|e| e.into_inner());
         q.deferred.clear();
@@ -3321,11 +3389,72 @@ fn flush_deferred_soft_now() {
     r.wake.notify_one();
 }
 
-/// Immediately flushes calm-deferred uploaded-page soft-decommit jobs when
-/// window focus is lost (`NS3-2.3` quiet/focus-loss hygiene) so backgrounded
-/// sessions return idle arena RAM cleanly off-thread on `larp-vm-reaper`.
-pub(crate) fn on_focus_lost() {
+/// Non-blocking off-thread `WarmPool` drain + idle vector shrink for focus-loss
+/// and `>= 60 s` quiet sessions (`NS3-2.3`). Never blocks `finish_look_refresh`
+/// on `STATE.lock()` or synchronous `VirtualFree`.
+fn trim_warm_pool_async() -> u64 {
+    let batch = {
+        let Ok(mut guard) = STATE.try_lock() else {
+            return 0;
+        };
+        let Some(st) = guard.as_mut() else {
+            return 0;
+        };
+        let freed_bytes = st.warm.bytes as u64;
+        let mut items = Vec::new();
+        if !st.warm.is_empty() {
+            st.warm.drain_all(&mut items);
+        }
+        st.warm.shrink_if_empty();
+        if st.resting.is_empty() && st.resting.capacity() > 64 {
+            st.resting.shrink_to_fit();
+        }
+        if st.resting_small.is_empty() && st.resting_small.capacity() > 64 {
+            st.resting_small.shrink_to_fit();
+        }
+        if st.pending_decommits.is_empty() && st.pending_decommits.capacity() > 64 {
+            st.pending_decommits.shrink_to_fit();
+        }
+        if items.is_empty() {
+            return 0;
+        }
+        // Hold `DecommitGuard` before releasing `STATE` so `pager::close()`
+        // cannot overtake this batch handoff to `larp-vm-reaper`.
+        (st.base, st.arena_gen, st.async_decommit, items, freed_bytes, DecommitGuard::enter())
+    };
+    let (base, arena_gen, async_decommit, items, freed_bytes, batch_guard) = batch;
+    if async_decommit {
+        enqueue_decommit_batch(base, arena_gen, items);
+        drop(batch_guard);
+    } else {
+        finish_decommits(PendingBatch {
+            base,
+            arena_gen,
+            items,
+            _guard: Some(batch_guard),
+        });
+    }
+    if freed_bytes != 0 {
+        crate::ram::gave(crate::ram::Source::KeptPages, freed_bytes);
+    }
+    freed_bytes
+}
+
+/// Periodic quiet/focus-loss pager trim invoked from `cardmem::finish_look_refresh`
+/// (`NS3-2.3`): on focus loss or `>= 60 s` without pager chunk allocation, flushes
+/// calm-deferred soft-decommits and drains idle `WarmPool` blocks off-thread on
+/// `larp-vm-reaper` (zero blocking on the present thread).
+pub(crate) fn note_focus_and_quiet_tick(now_ms: u64, focused: bool) {
+    static WAS_FOCUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+    let focus_just_lost = WAS_FOCUSED.swap(focused, Relaxed) && !focused;
+    let last_activity = LAST_WARM_ACTIVITY_MS.load(Relaxed);
+    let last_trim = LAST_QUIET_TRIM_MS.load(Relaxed);
+    if !should_trim_quiet_or_unfocused(now_ms, last_activity, last_trim, focused, focus_just_lost) {
+        return;
+    }
+    LAST_QUIET_TRIM_MS.store(now_ms, Relaxed);
     flush_deferred_soft_now();
+    let _ = trim_warm_pool_async();
 }
 
 static VM_REAPER_INSTANCE: OnceLock<VmReaper> = OnceLock::new();
@@ -4633,6 +4762,7 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
         finish_decommits(pending);
         match handed {
             Handed::Done => {
+                LAST_WARM_ACTIVITY_MS.store(crate::host::now_ms(), Relaxed);
                 reset_refusal_spin();
                 return true;
             }
@@ -6338,5 +6468,39 @@ mod partial_unmap_tests {
         PAGER_BLOCK_DECOMMITTED_CUM_BYTES.fetch_add(2 << 20, Relaxed);
         assert_eq!(decommitted_mb_total(), live_before);
         assert!(block_decommitted_mb_total() >= ((block_before + (2 << 20)) >> 20));
+    }
+
+    #[test]
+    fn quiet_and_focus_loss_warm_pool_trim_policy_and_shrink() {
+        // Active focused gameplay before 60 s idle does not trim.
+        assert!(!should_trim_quiet_or_unfocused(10_000, 0, 0, true, false));
+        assert!(!should_trim_quiet_or_unfocused(69_999, 10_000, 0, true, false));
+        // Crossing `>= 60 s` idle while focused triggers quiet trim, then rate-limits for 5 s.
+        assert!(should_trim_quiet_or_unfocused(70_000, 10_000, 0, true, false));
+        assert!(!should_trim_quiet_or_unfocused(74_999, 10_000, 70_000, true, false));
+        assert!(should_trim_quiet_or_unfocused(75_000, 10_000, 70_000, true, false));
+        // Immediate focus loss bypasses the 5 s spacing and 60 s quiet timer.
+        assert!(should_trim_quiet_or_unfocused(12_000, 11_500, 11_900, false, true));
+        // Sustained unfocused state trims on the 5 s cadence.
+        assert!(!should_trim_quiet_or_unfocused(15_000, 11_500, 12_000, false, false));
+        assert!(should_trim_quiet_or_unfocused(17_000, 11_500, 12_000, false, false));
+
+        // `WarmPool::drain_all` + `shrink_if_empty` returns cleanly to empty reusable state.
+        let mut pool = WarmPool::new();
+        assert!(pool.push(0, 0, 1));
+        assert!(pool.push(4, 2, 4));
+        assert_eq!(pool.bytes, 5 * PAGE);
+        let mut out = Vec::new();
+        pool.drain_all(&mut out);
+        assert_eq!(out.len(), 2);
+        assert!(pool.is_empty());
+        assert_eq!(pool.bytes, 0);
+        pool.shrink_if_empty();
+        assert_eq!(pool.nodes.capacity(), 0);
+        assert_eq!(pool.free_indices.capacity(), 0);
+        // Pool remains fully usable after shrink.
+        assert!(pool.push(8, 1, 2));
+        assert_eq!(pool.pop_for(1, 2), Some((8, 2)));
+        assert!(pool.is_empty());
     }
 }

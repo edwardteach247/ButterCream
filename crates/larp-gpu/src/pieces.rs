@@ -371,7 +371,7 @@ struct AliasView {
 /// Minimum byte length eligible for cross-chunk content-addressed VRAM dedup.
 const CONTENT_DEDUP_MIN_BYTES: usize = 32;
 /// Maximum distinct masters tracked per `(len, quick_sig)` bucket (O(1) worst case).
-const CONTENT_BUCKET_CAP: usize = 8;
+const CONTENT_BUCKET_CAP: usize = 16;
 
 /// Entry stored inside `State::content_by_quick[(len, quick_sig)]`.
 #[derive(Clone, Copy)]
@@ -427,14 +427,17 @@ const fn is_content_dedup_eligible(kind: Kind, bind: u16, len: usize) -> bool {
     }
 }
 
-/// Fast (~15–50 ns) VEH-safe sampled content signature over `[system, system + len)`.
-/// For `len <= 192`, hashes the entire buffer with BLAKE3 immediately so no
-/// second pass is ever needed. Returns `None` if `safecopy::copy_known` fails.
+/// Fast (~20–60 ns) VEH-safe sampled content signature over `[system, system + len)`.
+/// For `len <= 256`, hashes the entire buffer with BLAKE3 immediately so no
+/// second pass is ever needed. Larger buffers sample 4×64 B windows (`0`,
+/// `len/3`, `2*(len/3)`, `len-64`) to cut zero-padded vertex/CBV collisions.
+/// Returns `None` if `safecopy::copy_known` fails or the range wraps.
 fn quick_content_sig(system: usize, len: usize) -> Option<QuickSig> {
     if len < CONTENT_DEDUP_MIN_BYTES || system == 0 {
         return None;
     }
-    let mut sample = [0u8; 192];
+    system.checked_add(len)?;
+    let mut sample = [0u8; 256];
     if len <= sample.len() {
         if !crate::safecopy::copy_known(system as *const u8, sample.as_mut_ptr(), len) {
             return None;
@@ -443,11 +446,13 @@ fn quick_content_sig(system: usize, len: usize) -> Option<QuickSig> {
         let sig = u64::from_le_bytes(hash[..8].try_into().unwrap()) | 1;
         return Some(QuickSig { sig, full_hash: Some(hash) });
     }
-    let mid = (len / 2).saturating_sub(32);
-    let tail = len - 64;
-    if !crate::safecopy::copy_known(system as *const u8, sample.as_mut_ptr(), 64)
-        || !crate::safecopy::copy_known((system + mid) as *const u8, sample[64..128].as_mut_ptr(), 64)
-        || !crate::safecopy::copy_known((system + tail) as *const u8, sample[128..192].as_mut_ptr(), 64)
+    let max_off = len - 64;
+    let w1 = (len / 3).min(max_off);
+    let w2 = ((len / 3) * 2).min(max_off);
+    if !crate::safecopy::copy_known(system as *const u8, sample[0..64].as_mut_ptr(), 64)
+        || !crate::safecopy::copy_known((system + w1) as *const u8, sample[64..128].as_mut_ptr(), 64)
+        || !crate::safecopy::copy_known((system + w2) as *const u8, sample[128..192].as_mut_ptr(), 64)
+        || !crate::safecopy::copy_known((system + max_off) as *const u8, sample[192..256].as_mut_ptr(), 64)
     {
         return None;
     }
@@ -734,11 +739,12 @@ pub(crate) fn maybe_log_mem_singletruth() {
     let hits = DEDUP_HITS.load(Relaxed);
     let dedup_bytes = DEDUP_BYTES.load(Relaxed);
     let (_, decommit_mib) = crate::pager::decommit_stage0_stats();
+    let pager_decommitted_mb = crate::pager::decommitted_mb_total();
     let (gpu_only_pages, gpu_only_mib) = crate::pager::gpu_only_decommit_stage0_stats();
     let step = (dedup_bytes >> 26)
-        .saturating_add(decommit_mib >> 8)
+        .saturating_add(pager_decommitted_mb >> 8)
         .saturating_add(gpu_only_mib >> 4)
-        .max(u64::from(decommit_mib > 0 || gpu_only_pages > 0));
+        .max(u64::from(decommit_mib > 0 || pager_decommitted_mb > 0 || gpu_only_pages > 0));
     let prev = LAST_SINGLETRUTH_LOG_STEP.load(Relaxed);
     let first_hit = hits >= 1 && !FIRST_DEDUP_HIT_LOGGED.swap(true, Relaxed);
     let hit_milestone = matches!(hits, 16 | 256 | 4096);
@@ -1535,6 +1541,7 @@ impl State {
         for &entry in bucket {
             let Some(p) = self.pieces.get(&entry.address) else { continue };
             if p.id != entry.id
+                || !p.owner_alive
                 || p.written
                 || p.used != len
                 || p.alias_refs >= u32::MAX
@@ -1587,6 +1594,7 @@ impl State {
         for &entry in bucket {
             let Some(p) = self.pieces.get(&entry.address) else { continue };
             if p.id != entry.id
+                || !p.owner_alive
                 || p.written
                 || p.used != len
                 || p.alias_refs >= u32::MAX
@@ -1702,6 +1710,7 @@ impl State {
         let probe = self.masters_by_gen.probe(bind, pager_block_gen, system, len, |e| {
             let p = self.pieces.get(&e.address)?;
             if p.id != e.id
+                || !p.owner_alive
                 || p.pager_block_gen != pager_block_gen
                 || p.written
                 || p.alias_refs >= u32::MAX
@@ -1783,9 +1792,9 @@ impl State {
             return release_master.then(|| self.release(view.master_address)).flatten();
         }
         let address = self.by_object.remove(&object)?;
-        let (alias_refs, pgen, pid) = if let Some(p) = self.pieces.get_mut(&address) {
+        let (alias_refs, pgen, pid, used, quick_sig) = if let Some(p) = self.pieces.get_mut(&address) {
             p.owner_alive = false;
-            (p.alias_refs, p.pager_block_gen, p.id)
+            (p.alias_refs, p.pager_block_gen, p.id, p.used, p.quick_sig)
         } else {
             return None;
         };
@@ -1795,7 +1804,14 @@ impl State {
         }
         // If a cross-chunk content alias survives on this master, promote it now
         // so `p.system` immediately migrates to a live owner's backing chunk.
-        let _ = self.promote_content_alias(address);
+        // Otherwise detach from `content_by_quick` so no future content probe
+        // can ever hash or alias onto a detached owner's `p.system`.
+        if !self.promote_content_alias(address) && quick_sig != 0 {
+            self.unregister_content_master(used, quick_sig, address, pid);
+            if let Some(p) = self.pieces.get_mut(&address) {
+                p.quick_sig = 0;
+            }
+        }
         None
     }
 
@@ -2655,6 +2671,9 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
                 }
                 add(REFUSED, 1);
                 drop(g);
+                if let Some(r) = remade_rel {
+                    finish_released(&[r]);
+                }
                 if !settled_drop.is_empty() {
                     crate::host::reap_now(0, settled_drop);
                 }
@@ -2769,6 +2788,9 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
                 add(NO_BUFFER, 1);
                 add(REFUSED, 1);
                 drop(g);
+                if let Some(r) = remade_rel {
+                    finish_released(&[r]);
+                }
                 if !settled_drop.is_empty() {
                     crate::host::reap_now(0, settled_drop);
                 }
@@ -3554,17 +3576,11 @@ pub(crate) fn take_split() -> (Vec<crate::host::CopyUp>, Vec<crate::host::CopyUp
 
 /// The copies waiting for the submission about to start, plus whether any copy
 /// is an in-place overwrite (`filled()`). Never touches `STATE`.
-#[allow(dead_code)]
 pub(crate) fn take_with_overwrite() -> (Vec<crate::host::CopyUp>, bool) {
     let (mut fresh, overwrites) = take_split();
     let has_overwrite = !overwrites.is_empty();
     fresh.extend(overwrites);
     (fresh, has_overwrite)
-}
-
-#[allow(dead_code)]
-pub(crate) fn take() -> Vec<crate::host::CopyUp> {
-    take_with_overwrite().0
 }
 
 /// The title finished writing a vertex copy whose vertex buffer uses `len`
@@ -5108,14 +5124,14 @@ mod tests {
         assert!(!is_content_dedup_eligible(Kind::Placed, 0x9, 16));
 
         // Real in-memory buffers: two disjoint identical 4 KiB buffers + one differing only
-        // in an interior byte outside head/mid/tail 64 B windows (same `quick_sig`, different BLAKE3).
+        // in an interior byte outside the 4×64 B windows (same `quick_sig`, different BLAKE3).
         let mut buf_a = vec![0x5Au8; 4096];
         for (i, b) in buf_a.iter_mut().enumerate() {
             *b = ((i * 31) ^ (i >> 3)) as u8;
         }
         let buf_b = buf_a.clone();
         let mut buf_c = buf_a.clone();
-        buf_c[1024] ^= 0x01; // interior byte outside [0..64), [2016..2080), [4032..4096)
+        buf_c[1024] ^= 0x01; // interior byte outside [0..64), [1365..1429), [2730..2794), [4032..4096)
 
         let qa = quick_content_sig(buf_a.as_ptr() as usize, buf_a.len()).expect("quick sig a");
         let qb = quick_content_sig(buf_b.as_ptr() as usize, buf_b.len()).expect("quick sig b");
@@ -5124,14 +5140,24 @@ mod tests {
         assert_eq!(qa.sig, qc.sig, "interior flip must collide quick_sig to exercise Stage-B BLAKE3");
         assert!(qa.full_hash.is_none());
 
+        // Flipping inside the 1/3 or 2/3 windows must differentiate `quick_sig` immediately.
+        let mut buf_w1 = buf_a.clone();
+        buf_w1[buf_a.len() / 3 + 7] ^= 0x80;
+        let qw1 = quick_content_sig(buf_w1.as_ptr() as usize, buf_w1.len()).expect("quick sig w1");
+        assert_ne!(qa.sig, qw1.sig);
+        let mut buf_w2 = buf_a.clone();
+        buf_w2[(buf_a.len() / 3) * 2 + 7] ^= 0x80;
+        let qw2 = quick_content_sig(buf_w2.as_ptr() as usize, buf_w2.len()).expect("quick sig w2");
+        assert_ne!(qa.sig, qw2.sig);
+
         let ha = blake3_system(buf_a.as_ptr() as usize, buf_a.len()).expect("blake3 a");
         let hb = blake3_system(buf_b.as_ptr() as usize, buf_b.len()).expect("blake3 b");
         let hc = blake3_system(buf_c.as_ptr() as usize, buf_c.len()).expect("blake3 c");
         assert_eq!(ha, hb);
         assert_ne!(ha, hc, "BLAKE3 must reject interior-byte collision");
 
-        // Small <= 192 B buffer computes full BLAKE3 immediately in Stage A.
-        let small = vec![0xA5u8; 128];
+        // Small <= 256 B buffers compute full BLAKE3 immediately in Stage A.
+        let small = vec![0xA5u8; 256];
         let qs = quick_content_sig(small.as_ptr() as usize, small.len()).expect("quick small");
         assert_eq!(qs.full_hash, blake3_system(small.as_ptr() as usize, small.len()));
 
@@ -5178,5 +5204,43 @@ mod tests {
         assert!(s.pieces.is_empty());
         assert!(s.content_by_quick.is_empty());
         assert!(s.alias_by_system.is_empty());
+    }
+
+    #[test]
+    fn detached_owner_with_surviving_interval_alias_unregisters_content_master() {
+        let buf = vec![0x3Cu8; 4096];
+        let sys = buf.as_ptr() as usize;
+        let q = quick_content_sig(sys, buf.len()).expect("quick sig");
+        let h = blake3_system(sys, buf.len()).expect("blake3");
+
+        let mut s = State::default();
+        insert_placed_master(&mut s, 0xA0000, 300, 0xF100, sys, buf.len(), 0x9, Kind::Placed, 60);
+        {
+            let p = s.pieces.get_mut(&0xA0000).unwrap();
+            p.quick_sig = q.sig;
+            p.content_hash = Some(h);
+        }
+        s.register_content_master(0xA0000, 300, buf.len(), q.sig);
+        // Attach a sub-range interval alias (not a content alias).
+        assert_eq!(s.try_alias_from_master(0xF101, 0x9, 60, sys + 0x200, 0x800), Some(0xA0200));
+        assert_eq!(s.collect_content_candidates(buf.len(), q.sig).len(), 1);
+
+        // Detaching the owner keeps VRAM alive for interval alias 0xF101, but MUST
+        // immediately remove the detached master from `content_by_quick` so no
+        // future content probe can hash/alias onto a detached owner's `p.system`.
+        assert!(s.detach_object(0xF100).is_none());
+        let p = s.pieces.get(&0xA0000).expect("master stays alive for interval alias");
+        assert!(!p.owner_alive);
+        assert_eq!(p.quick_sig, 0);
+        assert!(s.content_by_quick.is_empty());
+        assert!(s.collect_content_candidates(buf.len(), q.sig).is_empty());
+        assert_eq!(
+            s.try_content_alias_with_hash(0xF102, 0x9, Kind::Placed, 61, sys, buf.len(), q.sig, h),
+            AliasAttempt::Miss(None)
+        );
+
+        // Releasing the last interval alias frees the master cleanly.
+        assert_eq!(s.detach_object(0xF101).map(|(a, _, id)| (a, id)), Some((0xA0000, 300)));
+        assert!(s.pieces.is_empty());
     }
 }
