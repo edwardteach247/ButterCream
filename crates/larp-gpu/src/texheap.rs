@@ -124,14 +124,15 @@ pub(crate) fn ultra_low_blocks_enabled() -> bool {
     })
 }
 
-/// Opt-in `4 MiB` regular D3D12MA blocks on `ultra_low_vram` (`<= 4,608 MiB`,
-/// when `LARP_TEXHEAP_ULTRA_LOW_BLOCKS` is ON). Default OFF (`8 MiB` regular
-/// avoids `4,091 ms` `create_heap` churn under `LARP_VIRTUAL_MIPS=0`); set
-/// `LARP_TEXHEAP_4MB=1` to opt in.
+/// Burn-in kill-switch for `4 MiB` regular D3D12MA blocks on `ultra_low_vram`
+/// (`<= 4,608 MiB`, when `LARP_TEXHEAP_ULTRA_LOW_BLOCKS` is ON). Default ON
+/// (eliminates `~121–141 MiB` wasted `st_free` slack and `~57–64 MiB` peak
+/// PCIe spill on 3 GB Maxwell, `+0.25..+0.40 FPS` GP/Burst, `0` visual fails);
+/// `LARP_TEXHEAP_4MB=0|off|false|no` restores `8 MiB` regular for 1 release.
 fn parse_ultra_low_4mb_enabled(val: Option<&str>) -> bool {
-    matches!(
+    !matches!(
         val.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
-        Some("1" | "on" | "true" | "yes")
+        Some("0" | "off" | "false" | "no")
     )
 }
 
@@ -4950,11 +4951,14 @@ mod tests {
         assert!(!parse_ultra_low_blocks_enabled(Some("FALSE")));
         assert!(!parse_ultra_low_blocks_enabled(Some("no")));
 
-        // LARP_TEXHEAP_4MB defaults OFF (opt-in 1|on|true|yes); LARP_COMPACT_DRAIN_BLOCKS defaults ON.
-        assert!(!super::parse_ultra_low_4mb_enabled(None));
-        assert!(!super::parse_ultra_low_4mb_enabled(Some("0")));
+        // LARP_TEXHEAP_4MB defaults ON (1-release kill-switch 0|off|false|no restores 8 MiB); LARP_COMPACT_DRAIN_BLOCKS defaults ON.
+        assert!(super::parse_ultra_low_4mb_enabled(None));
         assert!(super::parse_ultra_low_4mb_enabled(Some("1")));
         assert!(super::parse_ultra_low_4mb_enabled(Some("on")));
+        assert!(!super::parse_ultra_low_4mb_enabled(Some("0")));
+        assert!(!super::parse_ultra_low_4mb_enabled(Some("off")));
+        assert!(!super::parse_ultra_low_4mb_enabled(Some("FALSE")));
+        assert!(!super::parse_ultra_low_4mb_enabled(Some("no")));
         assert!(super::parse_compact_drain_blocks_enabled(None));
         assert!(!super::parse_compact_drain_blocks_enabled(Some("0")));
         assert_eq!(super::parse_ultra_large_mb(None), 16);
@@ -4962,7 +4966,7 @@ mod tests {
         assert_eq!(super::parse_ultra_large_mb(Some("8")), 16);
         assert_eq!(super::parse_ultra_large_mb(Some("128")), 64);
 
-        // ultra_low_vram with LARP_TEXHEAP_4MB=1 (opt-in): (4 MiB, 4 MiB, 16 MiB, true).
+        // ultra_low_vram with LARP_TEXHEAP_4MB default ON: (4 MiB, 4 MiB, 16 MiB, true).
         assert_eq!(
             super::block_sizes_for_budget_ex(Some(2_494 * MIB), true, PX_720P, None, true, true),
             (4 * MIB, 4 * MIB, 16 * MIB, true)
@@ -4977,7 +4981,7 @@ mod tests {
             super::block_sizes_for_budget_ex(Some(2_494 * MIB), true, PX_720P, Some(4), true, false),
             (4 * MIB, 4 * MIB, 16 * MIB, true)
         );
-        // ultra_low_vram default (<= 4,608 MiB): (8 MiB, 4 MiB, 16 MiB) + MinBlockCount = 0 flag.
+        // ultra_low_vram with LARP_TEXHEAP_4MB=0 (<= 4,608 MiB): (8 MiB, 4 MiB, 16 MiB) + MinBlockCount = 0 flag.
         assert_eq!(
             block_sizes_for_budget(Some(2_488 * MIB), true, PX_540P, None, true),
             (8 * MIB, 4 * MIB, 16 * MIB, true)
