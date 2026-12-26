@@ -1078,7 +1078,7 @@ struct Check {
     kind: Kind,
     shifted: bool,
     first: u32,
-    mut new: (u32, u32),
+    new: (u32, u32),
     shape: Arc<Shape>,
     hosted: Arc<Hosted>,
     expected: Option<Arc<Hashes>>,

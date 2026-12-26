@@ -194,8 +194,9 @@ impl ResourceLayout {
 
 /// Execution queue / engine class for a RenderGraph pass.
 #[repr(u8)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum PassKind {
+    #[default]
     Graphics = 0,
     Compute = 1,
     Copy = 2,

@@ -2365,7 +2365,7 @@ mod history_tests {
         let mut r = None;
         for (i, expected) in [600u64, 1200, 2400, 4800, 9600, 19200, 38400, 38400].into_iter().enumerate() {
             let now = i as u64 * 100_000;
-            let next = RefusalBackoff::record(r, asked, now);
+            let next = super::RefusalBackoff::record(r, asked, now);
             assert_eq!(next.wait_frames, expected);
             assert!(next.blocked(asked, now + expected - 1));
             assert!(!next.blocked(asked, now + expected));

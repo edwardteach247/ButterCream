@@ -1927,6 +1927,7 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
                     record_dedup_miss(&DEDUP_MISS_PARTIAL);
                 }
                 AliasAttempt::Miss(None) => {
+                    let s = g.get_or_insert_with(State::default);
                     if s.has_live_gen_mismatch(pager_block_gen, system, len) {
                         DEDUP_MISS_GEN_MISMATCH.fetch_add(1, Relaxed);
                     } else {

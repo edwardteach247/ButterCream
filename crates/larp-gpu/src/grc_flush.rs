@@ -649,6 +649,14 @@ impl FlushShadowGuard {
         for (i, slot) in pre_tables.iter_mut().enumerate() {
             *slot = shadow.get_u64(tables_off + i * 8);
         }
+        let pre_applied_pipeline = if narrow {
+            0
+        } else {
+            shadow.get_u64(layout.draw.applied_pipeline)
+        };
+        let pre_pipeline = shadow.get_u64(pipe_off);
+        let pre_signature = shadow.get_u64(sig_off);
+        let pre_mask = shadow.get_u64(mask_off);
         Some(Self {
             shadow,
             layout,
@@ -657,14 +665,10 @@ impl FlushShadowGuard {
             } else {
                 FlushVerifyKind::ComputeWide
             },
-            pre_applied_pipeline: if narrow {
-                0
-            } else {
-                shadow.get_u64(layout.draw.applied_pipeline)
-            },
-            pre_pipeline: shadow.get_u64(pipe_off),
-            pre_signature: shadow.get_u64(sig_off),
-            pre_mask: shadow.get_u64(mask_off),
+            pre_applied_pipeline,
+            pre_pipeline,
+            pre_signature,
+            pre_mask,
             pre_tables,
         })
     }

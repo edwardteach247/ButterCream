@@ -6652,7 +6652,7 @@ fn view_object_addr(view: &View) -> u64 {
                 prev_made,
                 final_made,
                 fresh_phys,
-                view_object_addr(&view),
+                Self::view_object_addr(&view),
             );
             if let Some(fence) = paging.fence {
                 queue_paging_slot((self.paging_id, index), handle, record, fence, paging.source);
@@ -6918,7 +6918,7 @@ fn view_object_addr(view: &View) -> u64 {
             item.prev_made,
             final_made,
             fresh_phys,
-            view_object_addr(&item.view),
+            Self::view_object_addr(&item.view),
         );
         if let Some(fence) = paging.fence {
             let record = [VIEW_TAG, item.key as u32, (item.key >> 32) as u32];
@@ -11240,14 +11240,14 @@ mod tests {
 
     #[test]
     fn bindless_view_object_addr_and_live_table_helpers() {
-        use super::{View, view_object_addr};
+        use super::{HostHeap, View};
         let mut placed_desc = [0u32; 16];
         placed_desc[10] = 0x5678_9AB0;
         placed_desc[11] = 0x0000_1234;
-        assert_eq!(view_object_addr(&View::Constant(0x4000_0000, 256)), 0x4000_0000);
-        assert_eq!(view_object_addr(&View::Placed(false, [0; 14], placed_desc)), 0x0000_1234_5678_9AB0);
-        assert_eq!(view_object_addr(&View::Shader(0x9000, None)), 0x9000);
-        assert_eq!(view_object_addr(&View::Sampler([0; 13])), 0);
+        assert_eq!(HostHeap::view_object_addr(&View::Constant(0x4000_0000, 256)), 0x4000_0000);
+        assert_eq!(HostHeap::view_object_addr(&View::Placed(false, [0; 14], placed_desc)), 0x0000_1234_5678_9AB0);
+        assert_eq!(HostHeap::view_object_addr(&View::Shader(0x9000, None)), 0x9000);
+        assert_eq!(HostHeap::view_object_addr(&View::Sampler([0; 13])), 0);
 
         let key = 0xFEED_1234_5678_0001_u64;
         let obj = 0x0000_4444_0000_1000_u64;
