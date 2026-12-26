@@ -194,16 +194,16 @@ static INSTALLED: AtomicBool = AtomicBool::new(false);
 static STAGE_PROBE: AtomicPtr<()> = AtomicPtr::new(std::ptr::null_mut());
 static BATCH_DISPATCH_CB: AtomicPtr<()> = AtomicPtr::new(std::ptr::null_mut());
 
-/// Opt-in (`LARP_RT_BUILD_INDIRECT=1|on|true|yes` enables; Bucket 3 regime gate —
-/// see `larp_gpu::indirect::rt_build_indirect_enabled`): batches consecutive same-PSO
-/// Loop 1 & Loop 5 dispatches into `ExecuteIndirect`.
+/// Default ON (`NS3-4.2`; `LARP_RT_BUILD_INDIRECT=0|off|false|no` burn-in kill-switch —
+/// matches `larp_gpu::indirect::rt_build_indirect_enabled`): batches consecutive same-PSO
+/// Loop 1 & Loop 5 dispatches into `DEFAULT`-VRAM `ExecuteIndirect`.
 #[inline]
 pub fn batch_indirect_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var("LARP_RT_BUILD_INDIRECT")
+        !std::env::var("LARP_RT_BUILD_INDIRECT")
             .ok()
-            .is_some_and(|v| crate::parse_bool(&v) == Some(true))
+            .is_some_and(|v| crate::parse_bool(&v) == Some(false))
     })
 }
 
