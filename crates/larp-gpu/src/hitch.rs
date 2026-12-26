@@ -836,7 +836,7 @@ pub(crate) fn report_intervals(samples: &[(u64, u32, u64)]) {
     if samples.len() >= 2 {
         let mut us: Vec<u32> = samples.iter().map(|s| s.1).collect();
         let sum_us: u64 = us.iter().map(|&v| u64::from(v)).sum();
-        let over50 = us.iter().filter(|&&v| v >= 50_000).count();
+        let over33 = us.iter().filter(|&&v| v >= 33_000).count();
         let over100 = us.iter().filter(|&&v| v >= 100_000).count();
         let over250 = us.iter().filter(|&&v| v >= 250_000).count();
         us.sort_unstable();
@@ -856,7 +856,7 @@ pub(crate) fn report_intervals(samples: &[(u64, u32, u64)]) {
             target: "larp_gpu::frame_times",
             "frames={n} avg_fps={avg_fps:.1} med_ms={:.1} p95_ms={:.1} p99_ms={:.1} \
              low1_fps={low1_fps:.1} low01_fps={low01_fps:.1} worst_ms={:.1} \
-             over50={over50} over100={over100} over250={over250}",
+             over33={over33} over100={over100} over250={over250}",
             at(0.5),
             at(0.95),
             at(0.99),

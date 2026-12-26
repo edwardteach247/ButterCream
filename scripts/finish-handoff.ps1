@@ -202,12 +202,13 @@ function Build-HandoffDeltaMarkdown([string]$HandoffTitle, [string]$ReleaseTag, 
                 @{ Key = "motion"; Name = "Camera Pan 1% Low"; Field = "true_1pct_low_fps"; Unit = " FPS"; Pct = $false },
                 @{ Key = "combined"; Name = "Overall p99 Frame Time"; Field = "p99_ms"; Unit = " ms"; Pct = $false },
                 @{ Key = "combined"; Name = "Overall Worst Frame Time"; Field = "worst_ms"; Unit = " ms"; Pct = $false },
-                @{ Key = "combined"; Name = "Hitches >=50 ms"; Field = "hitches_50ms"; Unit = ""; Pct = $false; Int = $true },
+                @{ Key = "combined"; Name = "Hitches >=33 ms"; Field = "hitches_33ms"; Unit = ""; Pct = $false; Int = $true },
                 @{ Key = "combined"; Name = "Hitches >=100 ms"; Field = "hitches_100ms"; Unit = ""; Pct = $false; Int = $true }
             )) {
                 $bSec = $base.($pair.Key)
                 $cSec = $cur.($pair.Key)
                 if (-not $bSec -or -not $cSec) { continue }
+                if ($null -eq $bSec.PSObject.Properties[$pair.Field] -or $null -eq $cSec.PSObject.Properties[$pair.Field]) { continue }
                 $bv = [double]$bSec.($pair.Field)
                 $cv = [double]$cSec.($pair.Field)
                 $dv = $cv - $bv
@@ -265,9 +266,9 @@ function Build-HandoffDeltaMarkdown([string]$HandoffTitle, [string]$ReleaseTag, 
         } else {
             [void]$sb.AppendLine("### $modeLabel (``$($cur.preset)``) — First Baseline Captured: ``$($cur.run_name)`` (``$($cur.git_head)``)")
             [void]$sb.AppendLine("")
-            [void]$sb.AppendLine(('- Overall Tour: Avg **{0:F1} FPS** | 1% Low **{1:F1} FPS** | 0.1% Low **{2:F1} FPS** | p99 `{3:F1} ms` | >=50ms `{4}` | >=100ms `{5}`' -f `
+            [void]$sb.AppendLine(('- Overall Tour: Avg **{0:F1} FPS** | 1% Low **{1:F1} FPS** | 0.1% Low **{2:F1} FPS** | p99 `{3:F1} ms` | >=33ms `{4}` | >=100ms `{5}`' -f `
                 [double]$cur.combined.avg_fps, [double]$cur.combined.true_1pct_low_fps, [double]$cur.combined.true_01pct_low_fps, `
-                [double]$cur.combined.p99_ms, [int]$cur.combined.hitches_50ms, [int]$cur.combined.hitches_100ms))
+                [double]$cur.combined.p99_ms, [int]$cur.combined.hitches_33ms, [int]$cur.combined.hitches_100ms))
             [void]$sb.AppendLine(('- Subsystems: CPU Prep `{0:F2} ms` | Peak VRAM `{1:F0} MiB` | Peak Private RAM `{2:F0} MB`' -f `
                 [double]$cur.cpu_prep_avg_ms, [double]$cur.gpu_combined.peak_vram_mb, [double]$cur.ram_private_peak_mb))
             if ($cur.scenes -and @($cur.scenes).Count -gt 0) {
@@ -424,7 +425,7 @@ function Build-ReleaseNotesMarkdown(
         $perfHeading = if ($hasHwy) { '## Performance Results (`Tour-Explosion + 3x HighwayGlide`)' } else { '## Performance Results (`Tour-Explosion`)' }
         [void]$sb.AppendLine($perfHeading)
         [void]$sb.AppendLine('')
-        [void]$sb.AppendLine('| Preset | Avg FPS | 1% Low | Steady Avg | Hitches (>=50ms) | Peak VRAM |')
+        [void]$sb.AppendLine('| Preset | Avg FPS | 1% Low | Steady Avg | Hitches (>=33ms) | Peak VRAM |')
         [void]$sb.AppendLine('| --- | ---: | ---: | ---: | ---: | ---: |')
 
         foreach ($r in $Runs) {
@@ -440,25 +441,32 @@ function Build-ReleaseNotesMarkdown(
             $cAvg = [double]$cur.combined.avg_fps
             $c1p = [double]$cur.combined.true_1pct_low_fps
             $cStd = [double]$cur.standing.avg_fps
-            $cHit = [int]$cur.combined.hitches_50ms
+            $cHasHit = ($null -ne $cur.combined.PSObject.Properties['hitches_33ms'])
+            $cHit = if ($cHasHit) { [int]$cur.combined.hitches_33ms } else { 0 }
             $cVram = [double]$cur.gpu_combined.peak_vram_mb
 
             if ($base) {
                 $bAvg = [double]$base.combined.avg_fps
                 $b1p = [double]$base.combined.true_1pct_low_fps
                 $bStd = [double]$base.standing.avg_fps
-                $bHit = [int]$base.combined.hitches_50ms
+                $bHasHit = ($null -ne $base.combined.PSObject.Properties['hitches_33ms'])
+                $bHit = if ($bHasHit) { [int]$base.combined.hitches_33ms } else { 0 }
                 $bVram = [double]$base.gpu_combined.peak_vram_mb
 
                 $dAvg = $cAvg - $bAvg
                 $dAvgPct = if ($bAvg -gt 0) { Format-Signed (($dAvg / $bAvg) * 100.0) "F1" "%" } else { "+0.0%" }
-                $dHit = $cHit - $bHit
-                $dHitStr = if ($dHit -ge 0) { "+$dHit" } else { "$dHit" }
-
                 $avgCell = '**{0:F1} FPS** (`{1}` / `{2}`)' -f $cAvg, (Format-Signed $dAvg "F1" " FPS"), $dAvgPct
                 $lowCell = '**{0:F1} FPS** (`{1}`)' -f $c1p, (Format-Signed ($c1p - $b1p) "F1" " FPS")
                 $stdCell = '**{0:F1} FPS** (`{1}`)' -f $cStd, (Format-Signed ($cStd - $bStd) "F1" " FPS")
-                $hitCell = '**{0}** (`{1}`)' -f $cHit, $dHitStr
+                if ($cHasHit -and $bHasHit) {
+                    $dHit = $cHit - $bHit
+                    $dHitStr = if ($dHit -ge 0) { "+$dHit" } else { "$dHit" }
+                    $hitCell = '**{0}** (`{1}`)' -f $cHit, $dHitStr
+                } elseif ($cHasHit) {
+                    $hitCell = '**{0}**' -f $cHit
+                } else {
+                    $hitCell = 'n/a'
+                }
                 $vramCell = '**{0:F0} MiB** (`{1}`)' -f $cVram, (Format-Signed ($cVram - $bVram) "F0" " MiB")
             } else {
                 $avgCell = '**{0:F1} FPS**' -f $cAvg

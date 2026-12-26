@@ -2439,3 +2439,100 @@ fn classify_shadow_cascade_distinguishes_near_far_and_non_shadow() {
     assert_eq!(super::classify_shadow_cascade(true, false, 0.0, 2560.0, 1280.0, 1280.0, 1280, 5120, 0), None);
     assert_eq!(super::classify_shadow_cascade(true, true, 0.0, 0.0, 1280.0, 720.0, 1280, 720, 0), None);
 }
+
+#[test]
+fn prepass_entry_uses_draw0_ff_snapshot_not_next_draw_mutations() {
+    let mut s = State::default();
+    s.mdei_run.active = true;
+    s.mdei_run.pso_raw = 0x1000;
+    s.mdei_run.root_raw = 0x2000;
+    s.host_topology = 4;
+    s.viewports.push(D3D12_VIEWPORT {
+        TopLeftX: 0.0,
+        TopLeftY: 0.0,
+        Width: 1280.0,
+        Height: 720.0,
+        MinDepth: 0.0,
+        MaxDepth: 1.0,
+    });
+    s.scissors.push(RECT { left: 0, top: 0, right: 1280, bottom: 720 });
+    s.blend = Some([0.25, 0.5, 0.75, 1.0]);
+    s.stencil = Some(0x11);
+    s.depth_bounds = Some([0.1, 0.9]);
+    s.shading_rate = Some((0, Some([0, 0])));
+    // Capture Draw #0's exact state before Draw #(K+1) mutates `State`.
+    s.capture_mdei_ff_snap();
+
+    // Simulate title `with_state_only` mutations for Draw #(K+1) before `flush_mdei` runs.
+    s.set_viewports(&[D3D12_VIEWPORT {
+        TopLeftX: 100.0,
+        TopLeftY: 50.0,
+        Width: 320.0,
+        Height: 180.0,
+        MinDepth: 0.0,
+        MaxDepth: 1.0,
+    }]);
+    s.set_scissors(&[RECT { left: 923, top: 105, right: 1227, bottom: 334 }]);
+    s.blend = Some([0.0, 0.0, 0.0, 0.0]);
+    s.stencil = Some(0x7F);
+    s.depth_bounds = Some([0.4, 0.6]);
+    s.shading_rate = Some((1, None));
+    s.host_topology = 2;
+
+    // Draw #0's `PrepassDrawEntry` must keep Draw #0's exact state.
+    let d0 = s
+        .snapshot_prepass_entry_inner(0xCAFE, 0xBEEF, 0, 2, 0, false, false, 384, true)
+        .expect("valid ff_snap");
+    assert_eq!(d0.viewport_len, 1);
+    assert_eq!(d0.viewports[0].Width, 1280.0);
+    assert_eq!(d0.viewports[0].Height, 720.0);
+    assert_eq!(d0.scissor_len, 1);
+    assert_eq!(
+        (d0.scissors[0].left, d0.scissors[0].top, d0.scissors[0].right, d0.scissors[0].bottom),
+        (0, 0, 1280, 720)
+    );
+    assert_eq!(d0.blend, Some([0.25, 0.5, 0.75, 1.0]));
+    assert_eq!(d0.stencil, Some(0x11));
+    assert_eq!(d0.depth_bounds, Some([0.1, 0.9]));
+    assert_eq!(d0.shading_rate, Some((0, Some([0, 0]))));
+
+    // Baseline snapshot for the NEW Draw #(K+1) (`use_mdei_ff_snap = false`) must use live `State`.
+    let next = s
+        .snapshot_prepass_entry_inner(0, 0, 0, 0, 0, false, false, 0, false)
+        .expect("live baseline");
+    assert_eq!(next.viewports[0].Width, 320.0);
+    assert_eq!(
+        (next.scissors[0].left, next.scissors[0].top, next.scissors[0].right, next.scissors[0].bottom),
+        (923, 105, 1227, 334)
+    );
+    assert_eq!(next.stencil, Some(0x7F));
+    assert_eq!(next.host_topology, 2);
+
+    // `clear_for_reuse` invalidates `ff_snap` so stale Draw #0 state cannot leak or return live state.
+    s.mdei_run.clear_for_reuse();
+    assert!(
+        s.snapshot_prepass_entry_inner(0xCAFE, 0xBEEF, 0, 2, 0, false, false, 384, true)
+            .is_none()
+    );
+
+    // `ui_halved` scales snapshotted viewport/scissor rectangles to match `emit_viewports`/`emit_scissors`.
+    s.ui_halved = true;
+    s.set_viewports(&[D3D12_VIEWPORT {
+        TopLeftX: 0.0,
+        TopLeftY: 0.0,
+        Width: 3840.0,
+        Height: 2160.0,
+        MinDepth: 0.0,
+        MaxDepth: 1.0,
+    }]);
+    s.set_scissors(&[RECT { left: 0, top: 0, right: 3840, bottom: 2160 }]);
+    s.capture_mdei_ff_snap();
+    s.ui_halved = false;
+    s.set_scissors(&[RECT { left: 10, top: 20, right: 30, bottom: 40 }]);
+    let halved = s
+        .snapshot_prepass_entry_inner(0xCAFE, 0xBEEF, 0, 1, 0, false, false, 384, true)
+        .expect("halved ff_snap");
+    assert_eq!(halved.viewports[0].Width, 1920.0);
+    assert_eq!(halved.viewports[0].Height, 1080.0);
+    assert_eq!((halved.scissors[0].right, halved.scissors[0].bottom), (1920, 1080));
+}
