@@ -39,6 +39,7 @@ use crate::dxbc::{Container, FourCC};
 use crate::ir::Reg;
 
 pub(crate) mod tune_table;
+pub(crate) mod w3_foliage_hist;
 #[path = "by_hash/big5.rs"]
 pub(crate) mod big5; // FN2-4E-BIG5
 #[path = "by_hash/hair_rdna.rs"]
@@ -280,7 +281,7 @@ pub(crate) fn lds_bytes(code: &[u8]) -> Option<u32> {
     if is_ultra_gi_temporal_resolve(len, fnv) && !super::host_ultra_gi_reflections() {
         return None;
     }
-    LDS_BYTES.iter().find(|e| e.0 == len && e.1 == fnv).map(|e| e.2)
+    LDS_BYTES.iter().find(|e| e.0 == len && e.1 == fnv).map(|e| e.2).or_else(|| w3_foliage_hist::lds_bytes(len, fnv))
 }
 
 /// The replacement of CS_DefragHeap_ComputeRelocations' scan (0xcc..0x5dc), for the two builds
@@ -634,6 +635,7 @@ fn code_rules_for(len: usize, fnv: u64) -> impl Iterator<Item = &'static Code> {
         .chain(opt_in)
         .chain(w3_raster_class_bars::RULES)
         .chain(wide_tile_rules(len, fnv))
+        .chain(w3_foliage_hist::code_rules())
         .filter(|r| r.every_host || super::host_uses_wave32())
         .filter(move |r| ultra_gi || !is_ultra_gi_cache_widening(r))
         .filter(move |r| r.len == len && r.fnv == fnv)
@@ -1725,6 +1727,7 @@ fn rule_for_host(h: u64, nvidia: bool) -> Option<Rule> {
     if let Some(r) = big5::rule_override(h) {
         return Some(r);
     }
+    if let Some(r) = w3_foliage_hist::rule_override(h) { return r; }
     // CS_ShadowRenderTiledCascadesAlphaCB chooses a filter for the whole console wave.
     // On NVIDIA keep both halves in that decision when targeting 32-lane waves (#5601).
     if h == 0x922e_1d0e_e1e1_9a85 && nvidia {
