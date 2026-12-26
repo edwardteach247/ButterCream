@@ -38,8 +38,8 @@ fn dxbc_container_parses_valid_part_and_rejects_malformed_inputs() {
     assert_eq!(parsed.parts[0].fourcc, FourCC::DXIL);
     assert_eq!(parsed.parts[0].data, &payload);
 
-    assert_eq!(Container::parse(b"NOT_DXBC"), Err(ShaderError::NotDxbc));
-    assert_eq!(Container::parse(&raw[..16]), Err(ShaderError::NotDxbc));
+    assert!(matches!(Container::parse(b"NOT_DXBC"), Err(ShaderError::NotDxbc)));
+    assert!(matches!(Container::parse(&raw[..16]), Err(ShaderError::NotDxbc)));
 
     let mut truncated = raw.clone();
     truncated[0x18..0x1C].copy_from_slice(&(raw.len() as u32 + 16).to_le_bytes());
