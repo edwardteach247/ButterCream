@@ -2137,15 +2137,28 @@ pub(crate) fn for_each_view_heap(mut f: impl FnMut(&HostHeap)) {
     }
 }
 
+/// Lock-free 1-compare range check testing whether `handle` falls inside the
+/// conservative address envelope of any live shader-visible descriptor heap.
+#[inline(always)]
+pub(crate) fn handle_in_shader_heaps(handle: u64) -> bool {
+    let span = super::SHADER_HEAPS_BOUNDS.len.load(Acquire);
+    if handle == 0 || span == 0 {
+        return false;
+    }
+    let min = super::SHADER_HEAPS_BOUNDS.min.load(Relaxed);
+    handle.wrapping_sub(min) < span
+}
+
 /// Safely resolves a title shader-visible descriptor `handle` into its live
 /// persistent SM 6.6 bindless heap slot index via `ShardedPersistentBindlessTable`,
-/// validating `[start, end)` bounds against `SHADER_HEAPS` before touching memory.
+/// rejecting out-of-envelope handles lock-free via `SHADER_HEAPS_BOUNDS` and
+/// reading the 16-shard cacheline-padded registry (`read_shader_heaps`).
 #[inline]
 pub(crate) fn lookup_bindless_slot_for_handle(handle: u64) -> Option<u32> {
-    if handle == 0 || super::SHADER_HEAPS_BOUNDS.len.load(Relaxed) == 0 {
+    if !handle_in_shader_heaps(handle) {
         return None;
     }
-    let heaps = super::SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let heaps = super::read_shader_heaps();
     for &(start, end, at, _) in heaps.iter() {
         if handle < start || handle >= end {
             continue;
@@ -2165,6 +2178,113 @@ pub(crate) fn lookup_bindless_slot_for_handle(handle: u64) -> Option<u32> {
         return crate::grc_flush::bindless_lookup_slot_lock_free(view_key);
     }
     None
+}
+
+/// Caps the staged-view allocation span `[stage_base, stage_base + staged)` so
+/// `descriptor::stage` never allocates over the 5 reserved null/empty RT AS
+/// fallback slots `[0x000E_FFF0..=0x000E_FFF4]` (`CoinTosser` Invariant D)
+/// while keeping `view_heap_limit` / `view_title_limit` / shader cache keys unchanged.
+#[inline]
+fn stage_region_slots_avoiding_null_rt(
+    stage_base: u32,
+    staged: u32,
+    null_rt_slots: &[u32; larp_bindless::NULL_RT_STRUCTURE_SLOTS],
+) -> u32 {
+    let stage_end = stage_base.saturating_add(staged);
+    let mut limit = stage_end;
+    for &slot in null_rt_slots {
+        if slot >= stage_base && slot < limit {
+            limit = slot;
+        }
+    }
+    limit.saturating_sub(stage_base)
+}
+
+/// Initializes the 5 dedicated persistent null/empty RT AS fallback slots
+/// `[0x000E_FFF0..=0x000E_FFF4]` with type-matched D3D12 null SRVs (Buffer Raw,
+/// Texture1D, Texture2D, Texture3D, TextureCube) while leaving their `t253` /
+/// `t255` shift bits at `0` (NOT `0x80` `SHIFT_STRUCTURE`) so local-light RT
+/// shadow shaders safely skip tracing them with zero D3D12 Debug errors.
+fn init_null_rt_fallback_descriptors(
+    heap: &HostHeap,
+    heap_size: u32,
+    null_rt_slots: &[u32; larp_bindless::NULL_RT_STRUCTURE_SLOTS],
+) {
+    let Some(host) = host() else { return };
+    let descs = [
+        // 0: Raw buffer SRV
+        D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_TYPELESS,
+            ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_SRV {
+                    FirstElement: 0,
+                    NumElements: 0,
+                    StructureByteStride: 0,
+                    Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                },
+            },
+        },
+        // 1: Texture1D SRV
+        D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE1D,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture1D: D3D12_TEX1D_SRV {
+                    MipLevels: 1,
+                    ..Default::default()
+                },
+            },
+        },
+        // 2: Texture2D SRV
+        D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2D: D3D12_TEX2D_SRV {
+                    MipLevels: 1,
+                    ..Default::default()
+                },
+            },
+        },
+        // 3: Texture3D SRV
+        D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE3D,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture3D: D3D12_TEX3D_SRV {
+                    MipLevels: 1,
+                    ..Default::default()
+                },
+            },
+        },
+        // 4: TextureCube SRV
+        D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURECUBE,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                TextureCube: D3D12_TEXCUBE_SRV {
+                    MipLevels: 1,
+                    ..Default::default()
+                },
+            },
+        },
+    ];
+    for (&slot, desc) in null_rt_slots.iter().zip(&descs) {
+        if slot < heap_size {
+            // SAFETY: `slot < heap_size` inside this live CBV_SRV_UAV heap; null resource is valid.
+            unsafe {
+                host.device
+                    .CreateShaderResourceView(None::<&ID3D12Resource>, Some(desc), heap.cpu(slot));
+            }
+            heap.set_shift(slot, 0);
+        }
+    }
 }
 
 impl HostHeap {
@@ -2444,10 +2564,13 @@ impl HostHeap {
         }
         tracing::debug!(ms = started.elapsed().as_millis(), "host descriptor heap: its slots made null");
         if !sampler {
+            let null_rt_slots = crate::grc_flush::ensure_null_rt_fallback_slots();
+            let stage_base = dynamic_base + SINGLES;
+            let stage_slots = stage_region_slots_avoiding_null_rt(stage_base, STAGED, &null_rt_slots);
             let shifts = h.shifts.as_ref().map(|s| s.1.clone());
-            super::stage::use_region(&h.heap, h.cpu, h.step, dynamic_base + SINGLES, STAGED, shifts);
+            super::stage::use_region(&h.heap, h.cpu, h.step, stage_base, stage_slots, shifts);
             #[cfg(feature = "diagnostics")]
-            crate::shows::heap(h.cpu, h.step, [dynamic_base, dynamic_base + SINGLES, slots_end]);
+            crate::shows::heap(h.cpu, h.step, [dynamic_base, stage_base, slots_end]);
             #[cfg(feature = "diagnostics")]
             crate::loopreport::show(&h, dynamic_base);
             if let Some(ind) = &h.indirection
@@ -2456,7 +2579,7 @@ impl HostHeap {
                 let slot = h.indirection_view_slot();
                 let _ = h.raw_at_held(slot, buf, 0, ind.byte_width());
             }
-            let _ = crate::grc_flush::ensure_null_rt_fallback_slots();
+            init_null_rt_fallback_descriptors(&h, size, &null_rt_slots);
         }
         Some(h)
     }
@@ -3544,9 +3667,20 @@ impl HostHeap {
         prev_made: u64,
         new_made: u64,
         fresh_phys: bool,
+        again: bool,
         object_addr: u64,
     ) {
-        if phys >= self.phys_cap || new_made == prev_made {
+        if phys >= self.phys_cap {
+            return;
+        }
+        if new_made == prev_made {
+            if again && new_made != 0 && new_made != BATCH_PENDING && new_made != REMADE_AWAY {
+                // Streamed mip-handle swap (`W18C-1`): advance `mip_epoch` in place
+                // without moving the persistent SM 6.6 slot index, generation, or `BUFFER_SEQ`.
+                let (_, mip_epoch, _) = super::stage::seq_and_mip_and_buffer_epochs();
+                let view_key = self.bindless_view_key(index, new_made);
+                let _ = crate::grc_flush::bindless_advance_mip_epoch(view_key, mip_epoch);
+            }
             return;
         }
         if prev_made != 0 && prev_made != BATCH_PENDING && prev_made != REMADE_AWAY && !fresh_phys {
@@ -3907,7 +4041,10 @@ impl HostHeap {
             self.retire_phys_slot_with_key(index, key);
             return;
         }
-        let _ = crate::grc_flush::bindless_release_immediate(self.bindless_view_key(index, key));
+        let _ = crate::grc_flush::bindless_quarantine_release(
+            self.bindless_view_key(index, key),
+            crate::frame::current(),
+        );
         crate::grc_flush::bindless_note_lender_written(index, 0);
         let stand_in = match view_at(key as u32, (key >> 32) as u32) {
             Some(view) => {
@@ -6589,6 +6726,7 @@ fn view_object_addr(view: &View) -> u64 {
                 prev_made,
                 final_made,
                 fresh_phys,
+                again,
                 Self::view_object_addr(&view),
             );
             if let Some(fence) = paging.fence {
@@ -6855,6 +6993,7 @@ fn view_object_addr(view: &View) -> u64 {
             item.prev_made,
             final_made,
             fresh_phys,
+            true,
             Self::view_object_addr(&item.view),
         );
         if let Some(fence) = paging.fence {
@@ -11113,5 +11252,18 @@ mod tests {
         let (fb, used_fb) = crate::grc_flush::resolve_null_rt_fallback_slot(0, 4);
         assert!(used_fb);
         assert_eq!(fb, 0x000E_FFF4);
+
+        // Staged region stops strictly before `[0x000E_FFF0..=0x000E_FFF4]` on 1M portable heaps
+        // so `descriptor::stage` can never clobber the 5 null RT fallback slots.
+        let stage_base = super::title_end(super::PORTABLE_VIEWS) + 1 + super::SINGLES;
+        let null_rt = crate::grc_flush::ensure_null_rt_fallback_slots();
+        let capped = super::stage_region_slots_avoiding_null_rt(stage_base, super::STAGED, &null_rt);
+        assert!(capped > 150_000, "staged region retains >150k slots: {capped}");
+        assert_eq!(stage_base + capped, 0x000E_FFF0);
+        // On wide heaps where `stage_base > 0x000E_FFF4`, `STAGED` stays uncapped.
+        assert_eq!(
+            super::stage_region_slots_avoiding_null_rt(1_200_000, super::STAGED, &null_rt),
+            super::STAGED
+        );
     }
 }

@@ -6,6 +6,7 @@
 
 use larp_rendergraph::trace::{IrCmd, IrStream};
 
+use crate::flush::{FlushMode, parse_env_falsy, resolve_flush_mode_for_sm66};
 use crate::slots::{
     BorrowTracker, SHIFT_FLAG_RT_STRUCTURE, ShardedPersistentBindlessTable, ViewRecordTag,
 };
@@ -28,15 +29,90 @@ const GLOBAL_CS_DIRECT_BASE_PARAM: u16 = 15;
 const DIRECT_IR_PARAM_UAV_BASE: u16 = 0x1000;
 const DIRECT_IR_PARAM_SAMPLER_BASE: u16 = 0x2000;
 
-/// Pure env parser for `LARP_DIRECT_SM66_BINDLESS` (default OFF until verified).
+/// Pure env + SM 6.6 capability parser for `LARP_DIRECT_SM66_BINDLESS`
+/// (`NS3-3.3` Step B: default-ON on SM 6.6 capable GPUs; `0`/`off`/`false`/`no`
+/// acts as the 1-release burn-in kill-switch; `!sm66_capable` fails closed OFF).
+#[inline]
+pub fn resolve_direct_sm66_enabled_for_sm66(raw: Option<&str>, sm66_capable: bool) -> bool {
+    sm66_capable && !parse_env_falsy(raw)
+}
+
+/// Pure env parser for `LARP_DIRECT_SM66_BINDLESS` assuming an SM 6.6 capable GPU
+/// (Step B default-ON; `0`/`off`/`false`/`no` disables).
 #[inline]
 pub fn resolve_direct_sm66_enabled(raw: Option<&str>) -> bool {
-    raw.is_some_and(|v| {
+    resolve_direct_sm66_enabled_for_sm66(raw, true)
+}
+
+/// Pure env + SM 6.6 capability parser for `LARP_USER_DATA_DENSE`
+/// (`NS3-3.3` Step B paired default-ON on SM 6.6 capable GPUs; `0`/`off`/`false`/`no`
+/// acts as the 1-release burn-in kill-switch; `!sm66_capable` fails closed OFF).
+#[inline]
+pub fn resolve_user_data_dense_for_sm66(raw: Option<&str>, sm66_capable: bool) -> bool {
+    sm66_capable && !parse_env_falsy(raw)
+}
+
+/// Resolved Step B paired activation state across `LARP_VERIFY_FLUSH`,
+/// `LARP_NATIVE_GRC_FLUSH`, `LARP_DIRECT_SM66_BINDLESS`, `LARP_USER_DATA_DENSE`,
+/// and hardware SM 6.6 capability.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StepBActivation {
+    pub flush_mode: FlushMode,
+    pub sm66_capable: bool,
+    pub native_flush: bool,
+    pub direct_sm66_bindless: bool,
+    pub user_data_dense: bool,
+    /// `true` iff all 3 Step B gates are active on an SM 6.6 capable GPU and
+    /// `LARP_VERIFY_FLUSH` is not forcing shadow-verification mode.
+    pub paired_active: bool,
+}
+
+/// Evaluates the full `NS3-3.3` Step B paired activation chain:
+/// - `LARP_VERIFY_FLUSH=1` always forces `FlushMode::Verify` (`paired_active = false`).
+/// - `!sm66_capable` fails closed (`FlushMode::Off`, all gates `false`).
+/// - Any explicit `=0`/`off`/`false`/`no` kill-switch on `LARP_NATIVE_GRC_FLUSH`,
+///   `LARP_DIRECT_SM66_BINDLESS`, or `LARP_USER_DATA_DENSE` disables `paired_active`.
+///   When `LARP_NATIVE_GRC_FLUSH` is unset (default), killing `LARP_DIRECT_SM66_BINDLESS=0`
+///   or `LARP_USER_DATA_DENSE=0` also keeps `flush_mode = FlushMode::Off` so Wave B
+///   `A-B-A-B` baselines stay cleanly bypass-free (explicit `LARP_NATIVE_GRC_FLUSH=1`
+///   still arms `FlushMode::Native` for isolated relay testing).
+pub fn resolve_step_b_activation(
+    verify_env: Option<&str>,
+    native_env: Option<&str>,
+    direct_sm66_env: Option<&str>,
+    user_data_dense_env: Option<&str>,
+    sm66_capable: bool,
+) -> StepBActivation {
+    let base_mode = resolve_flush_mode_for_sm66(verify_env, native_env, sm66_capable);
+    let direct_sm66_bindless = resolve_direct_sm66_enabled_for_sm66(direct_sm66_env, sm66_capable);
+    let user_data_dense = resolve_user_data_dense_for_sm66(user_data_dense_env, sm66_capable);
+    let explicit_native_on = native_env.is_some_and(|v| {
         matches!(
             v.trim().to_ascii_lowercase().as_str(),
             "1" | "on" | "true" | "yes"
         )
-    })
+    });
+    let flush_mode = match base_mode {
+        FlushMode::Verify => FlushMode::Verify,
+        FlushMode::Off => FlushMode::Off,
+        FlushMode::Native => {
+            if explicit_native_on || (direct_sm66_bindless && user_data_dense) {
+                FlushMode::Native
+            } else {
+                FlushMode::Off
+            }
+        }
+    };
+    let native_flush = flush_mode == FlushMode::Native;
+    let paired_active = native_flush && direct_sm66_bindless && user_data_dense;
+    StepBActivation {
+        flush_mode,
+        sm66_capable,
+        native_flush,
+        direct_sm66_bindless,
+        user_data_dense,
+        paired_active,
+    }
 }
 
 /// Hardware shader stage corresponding to `larp_shader::native::HwStage`.
@@ -440,9 +516,52 @@ mod tests {
 
     #[test]
     fn resolve_direct_bindings_honors_all_four_invariants_and_emits_pod_ir() {
-        assert!(!resolve_direct_sm66_enabled(None));
+        assert!(resolve_direct_sm66_enabled(None));
         assert!(!resolve_direct_sm66_enabled(Some("0")));
+        assert!(!resolve_direct_sm66_enabled(Some("off")));
         assert!(resolve_direct_sm66_enabled(Some("1")));
+        assert!(!resolve_direct_sm66_enabled_for_sm66(None, false));
+        assert!(!resolve_direct_sm66_enabled_for_sm66(Some("1"), false));
+        assert!(resolve_user_data_dense_for_sm66(None, true));
+        assert!(!resolve_user_data_dense_for_sm66(Some("0"), true));
+        assert!(!resolve_user_data_dense_for_sm66(Some("1"), false));
+
+        // Paired Step B default-ON on SM 6.6 capable GPUs.
+        let def_sm66 = resolve_step_b_activation(None, None, None, None, true);
+        assert_eq!(def_sm66.flush_mode, FlushMode::Native);
+        assert!(def_sm66.paired_active);
+        assert!(def_sm66.native_flush && def_sm66.direct_sm66_bindless && def_sm66.user_data_dense);
+
+        // Fail-closed auto-OFF when `!sm66`.
+        let no_sm66 = resolve_step_b_activation(None, Some("1"), Some("1"), Some("1"), false);
+        assert_eq!(no_sm66.flush_mode, FlushMode::Off);
+        assert!(!no_sm66.paired_active);
+        assert!(!no_sm66.native_flush && !no_sm66.direct_sm66_bindless && !no_sm66.user_data_dense);
+
+        // Each 1-release burn-in `=0` kill-switch cleanly disables Step B.
+        let kill_native = resolve_step_b_activation(None, Some("0"), None, None, true);
+        assert_eq!(kill_native.flush_mode, FlushMode::Off);
+        assert!(!kill_native.paired_active);
+        let kill_direct = resolve_step_b_activation(None, None, Some("0"), None, true);
+        assert_eq!(kill_direct.flush_mode, FlushMode::Off);
+        assert!(!kill_direct.paired_active);
+        let kill_dense = resolve_step_b_activation(None, None, None, Some("0"), true);
+        assert_eq!(kill_dense.flush_mode, FlushMode::Off);
+        assert!(!kill_dense.paired_active);
+
+        // Explicit `LARP_NATIVE_GRC_FLUSH=1` still arms relays even if a sibling switch is 0,
+        // while keeping `paired_active == false`.
+        let solo_native = resolve_step_b_activation(None, Some("1"), Some("0"), None, true);
+        assert_eq!(solo_native.flush_mode, FlushMode::Native);
+        assert!(!solo_native.paired_active);
+
+        // `LARP_VERIFY_FLUSH=1` ALWAYS wins (even on `!sm66` or with native flags set).
+        let verify_sm66 = resolve_step_b_activation(Some("1"), Some("1"), Some("1"), Some("1"), true);
+        assert_eq!(verify_sm66.flush_mode, FlushMode::Verify);
+        assert!(!verify_sm66.paired_active);
+        let verify_legacy = resolve_step_b_activation(Some("1"), None, None, None, false);
+        assert_eq!(verify_legacy.flush_mode, FlushMode::Verify);
+        assert!(!verify_legacy.paired_active);
 
         let tbl = ShardedPersistentBindlessTable::new();
         let bt = BorrowTracker::new(64);

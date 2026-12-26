@@ -2676,8 +2676,10 @@ pub fn global_tables(blake3_hex: &str, base: usize) {
 /// The two fill functions as they were (graphics, async compute).
 static TABLE_FILLS: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
 
-/// FN2-GFX.3 relay mode resolved from `LARP_VERIFY_FLUSH` (`--verify-flush`)
-/// and `LARP_NATIVE_GRC_FLUSH` (default `Off` = bypass-free).
+/// NS3-3.3 Step B relay mode resolved from `LARP_VERIFY_FLUSH` (`--verify-flush`),
+/// `LARP_NATIVE_GRC_FLUSH`, `LARP_DIRECT_SM66_BINDLESS`, and `LARP_USER_DATA_DENSE`.
+/// Default is `Native` (paired Step B default-ON; runtime fails closed if `!sm66`
+/// once `D3D12CreateDevice` runs, and any `=0` kill-switch keeps relays `Off`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FlushRelayMode {
     Off,
@@ -2685,18 +2687,25 @@ enum FlushRelayMode {
     Native,
 }
 
-fn flush_relay_mode_from(verify_env: Option<&str>, native_env: Option<&str>) -> FlushRelayMode {
-    let truthy = |raw: Option<&str>| {
-        raw.is_some_and(|v| {
-            matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
-        })
-    };
-    if truthy(verify_env) {
-        FlushRelayMode::Verify
-    } else if truthy(native_env) {
-        FlushRelayMode::Native
-    } else {
-        FlushRelayMode::Off
+fn flush_relay_mode_from(
+    verify_env: Option<&str>,
+    native_env: Option<&str>,
+    direct_sm66_env: Option<&str>,
+    user_data_dense_env: Option<&str>,
+) -> FlushRelayMode {
+    use larp_hle::modules::d3d12x::grc_flush::{FlushMode, resolve_step_b_activation};
+    match resolve_step_b_activation(
+        verify_env,
+        native_env,
+        direct_sm66_env,
+        user_data_dense_env,
+        true,
+    )
+    .flush_mode
+    {
+        FlushMode::Verify => FlushRelayMode::Verify,
+        FlushMode::Native => FlushRelayMode::Native,
+        FlushMode::Off => FlushRelayMode::Off,
     }
 }
 
@@ -2706,6 +2715,8 @@ fn flush_relay_mode() -> FlushRelayMode {
         flush_relay_mode_from(
             std::env::var("LARP_VERIFY_FLUSH").ok().as_deref(),
             std::env::var("LARP_NATIVE_GRC_FLUSH").ok().as_deref(),
+            std::env::var("LARP_DIRECT_SM66_BINDLESS").ok().as_deref(),
+            std::env::var("LARP_USER_DATA_DENSE").ok().as_deref(),
         )
     })
 }
@@ -2758,7 +2769,25 @@ fn maybe_log_grc_flush_verify(total: u64) {
 
 #[inline]
 fn record_native_flush_call() {
-    let calls = GRC_FLUSH_NATIVE_CALLS.fetch_add(1, Ordering::Relaxed) + 1;
+    thread_local! {
+        static LOCAL_CALLS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    }
+    const BATCH: u32 = 256;
+    let next = LOCAL_CALLS.with(|c| {
+        let v = c.get().wrapping_add(1);
+        if v >= BATCH {
+            c.set(0);
+            true
+        } else {
+            c.set(v);
+            false
+        }
+    });
+    if !next {
+        return;
+    }
+    let calls = GRC_FLUSH_NATIVE_CALLS.fetch_add(u64::from(BATCH), Ordering::Relaxed)
+        + u64::from(BATCH);
     if (calls & 0xFFFF) == 0 {
         let snap = larp_hle::modules::d3d12x::grc_flush::log_snapshot("native_progress");
         tracing::info!(
@@ -3053,29 +3082,40 @@ extern "system" fn table_filled_compute(block: u64, layout: u64, table: u64) -> 
 
 /// Installs `larp-titledb` `.pdata`-safe [`larp_loader::AtomicRelayHook`] relays
 /// for `table_fill` and the 4 `grcContext::Flush` entry points using zero raw
-/// hex RVAs. No-op (bypass-free) when neither `--verify-flush` nor
-/// `LARP_NATIVE_GRC_FLUSH=1` is active.
+/// hex RVAs. No-op (bypass-free) when `FlushRelayMode::Off` (explicit `=0`
+/// burn-in kill-switch). When `FlushRelayMode::Native`, arms `NATIVE_FLUSH_SINKS[0..4]`
+/// and RAGE's verified compute `pre_bind` barrier callbacks; runtime dispatch
+/// still fails closed per-adapter if `!sm66` and per-pipeline if a shader lacks
+/// a `DirectBindingManifest`.
 pub fn install_grc_flush_relays(blake3_hex: &str, base: usize, image_size: usize) -> usize {
     let mode = flush_relay_mode();
     if mode == FlushRelayMode::Off {
         return 0;
     }
+    use larp_loader::larp_titledb::rvadb::recomp::render as recomp_rvadb;
+    use larp_loader::larp_titledb::rvadb::resolve_rva;
+    use larp_loader::larp_titledb::{SymbolId, TitleDb};
+    let db = TitleDb::retail_1_0_2_1();
+    if !db.build().matches_hex(blake3_hex) {
+        return 0;
+    }
     if mode == FlushRelayMode::Native
-        && larp_hle::modules::d3d12x::grc_flush::direct_sm66_native_enabled()
+        && larp_hle::modules::d3d12x::grc_flush::step_b_env_enabled()
     {
         let addrs = larp_hle::modules::d3d12x::grc_flush::native_flush_sink_addrs();
         for (slot, addr) in NATIVE_FLUSH_SINKS.iter().zip(addrs) {
             slot.store(addr, Ordering::Release);
         }
+        let wide_pre_bind = resolve_rva(base, recomp_rvadb::GFX_PRE_BIND_RVA);
+        let narrow_pre_bind = resolve_rva(base, recomp_rvadb::CMP_PRE_BIND_RVA);
+        larp_hle::modules::d3d12x::grc_flush::register_compute_pre_bind_callbacks(
+            wide_pre_bind,
+            narrow_pre_bind,
+        );
         tracing::info!(
             target: "larp::grc_flush",
-            "grc_flush: registered NATIVE_FLUSH_SINKS[0..4] (zero-alloc direct SM 6.6 bindless)"
+            "grc_flush: armed NATIVE_FLUSH_SINKS[0..4] + compute pre_bind barrier callbacks (NS3-3.3 Step B; runtime SM 6.6 gated)"
         );
-    }
-    use larp_loader::larp_titledb::{SymbolId, TitleDb};
-    let db = TitleDb::retail_1_0_2_1();
-    if !db.build().matches_hex(blake3_hex) {
-        return 0;
     }
     let Ok(zone) = larp_loader::RelayZone::create_near(base, image_size, 0x1_0000, 0x4000) else {
         tracing::warn!("grc_flush: failed to reserve RelayZone near title image");
@@ -6691,13 +6731,25 @@ mod fence_wait_tests {
     #[test]
     fn grc_flush_relay_mode_and_titledb_resolution() {
         use super::{FlushRelayMode, flush_relay_mode_from};
+        use larp_loader::larp_titledb::rvadb::recomp::render as recomp_rvadb;
         use larp_loader::larp_titledb::{SymbolId, TitleDb};
 
-        assert_eq!(flush_relay_mode_from(None, None), FlushRelayMode::Off);
-        assert_eq!(flush_relay_mode_from(Some("0"), Some("0")), FlushRelayMode::Off);
-        assert_eq!(flush_relay_mode_from(Some("1"), None), FlushRelayMode::Verify);
-        assert_eq!(flush_relay_mode_from(Some("1"), Some("1")), FlushRelayMode::Verify);
-        assert_eq!(flush_relay_mode_from(None, Some("1")), FlushRelayMode::Native);
+        // Step B paired default-ON (all unset -> Native); any `=0` kill-switch -> Off.
+        assert_eq!(flush_relay_mode_from(None, None, None, None), FlushRelayMode::Native);
+        assert_eq!(flush_relay_mode_from(Some("0"), Some("0"), None, None), FlushRelayMode::Off);
+        assert_eq!(flush_relay_mode_from(None, Some("0"), None, None), FlushRelayMode::Off);
+        assert_eq!(flush_relay_mode_from(None, None, Some("0"), None), FlushRelayMode::Off);
+        assert_eq!(flush_relay_mode_from(None, None, None, Some("0")), FlushRelayMode::Off);
+        // `LARP_VERIFY_FLUSH=1` always wins regardless of native/direct/dense flags.
+        assert_eq!(flush_relay_mode_from(Some("1"), None, None, None), FlushRelayMode::Verify);
+        assert_eq!(flush_relay_mode_from(Some("1"), Some("1"), Some("1"), Some("1")), FlushRelayMode::Verify);
+        assert_eq!(flush_relay_mode_from(Some("1"), Some("0"), Some("0"), Some("0")), FlushRelayMode::Verify);
+        // Explicit `LARP_NATIVE_GRC_FLUSH=1` still arms relays cleanly.
+        assert_eq!(flush_relay_mode_from(None, Some("1"), None, None), FlushRelayMode::Native);
+        assert_eq!(flush_relay_mode_from(None, Some("1"), Some("0"), None), FlushRelayMode::Native);
+
+        assert_ne!(recomp_rvadb::GFX_PRE_BIND_RVA, 0);
+        assert_ne!(recomp_rvadb::CMP_PRE_BIND_RVA, 0);
 
         let db = TitleDb::retail_1_0_2_1();
         for id in [

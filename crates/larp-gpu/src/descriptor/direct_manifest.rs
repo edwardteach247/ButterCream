@@ -14,10 +14,63 @@ use std::sync::{Arc, OnceLock, RwLock};
 use larp_bindless::{
     DirectBindingCounts, DirectFallbackReason, DirectManifestPlan, DirectResolvedBinding,
     DirectStage, GrcFlushCounters, TableEntrySource, resolve_direct_manifest_bindings,
-    resolve_direct_sm66_enabled,
+    resolve_direct_sm66_enabled_for_sm66, resolve_user_data_dense_for_sm66,
 };
 use larp_shader::emit::DirectBindingManifest;
 use larp_shader::native::HwStage;
+
+/// Minimum D3D12 shader model (`D3D_SHADER_MODEL_6_6 = 0x66`) required for
+/// Step B direct SM 6.6 `ResourceDescriptorHeap` / `SamplerDescriptorHeap` bindless.
+pub const SM66_MIN_SHADER_MODEL: i32 = 0x66;
+
+/// Pure SM 6.6 + Resource Binding Tier 3 eligibility predicate (`NS3-3.3` Step B).
+#[inline(always)]
+pub const fn sm66_capable_from_caps(shader_model: i32, binding_tier3: bool) -> bool {
+    shader_model >= SM66_MIN_SHADER_MODEL && binding_tier3
+}
+
+/// Queries live hardware SM 6.6 + Binding Tier 3 capability once `hostcaps::of(device)`
+/// has initialized (`None` before `D3D12CreateDevice`, `Some(bool)` thereafter).
+/// Latches into a single relaxed `AtomicU8` once known so hot paths never re-query D3D12.
+#[inline(always)]
+pub fn sm66_capability_known() -> Option<bool> {
+    // 0 = unknown (device not yet created), 1 = unsupported (!sm66), 2 = supported (sm66 + tier 3)
+    static SM66_STATE: AtomicU8 = AtomicU8::new(0);
+    match SM66_STATE.load(Ordering::Relaxed) {
+        2 => return Some(true),
+        1 => return Some(false),
+        _ => {}
+    }
+    #[cold]
+    fn probe() -> Option<bool> {
+        let sm = crate::hostcaps::shader_model();
+        if sm == 0 {
+            return None;
+        }
+        let tier3 = crate::host::host_if_initialized()
+            .map_or(true, |h| crate::hostcaps::of(&h.device).binding_tier3);
+        let ok = sm66_capable_from_caps(sm, tier3);
+        if !ok {
+            tracing::info!(
+                target: "larp_gpu::grc_flush",
+                shader_model = format_args!("{sm:#x}"),
+                binding_tier3 = tier3,
+                "direct_manifest: GPU below SM 6.6 + Binding Tier 3; Step B direct bindless auto-OFF (fail-closed)"
+            );
+        }
+        Some(ok)
+    }
+    let known = probe()?;
+    SM66_STATE.store(if known { 2 } else { 1 }, Ordering::Relaxed);
+    Some(known)
+}
+
+/// Returns `true` iff the live D3D12 adapter has been confirmed SM 6.6 + Binding
+/// Tier 3 capable (strictly fail-closed `false` before device init or on `!sm66` GPUs).
+#[inline(always)]
+pub fn sm66_capable() -> bool {
+    sm66_capability_known().unwrap_or(false)
+}
 
 /// Number of cache shards (`hash & (DIRECT_MANIFEST_SHARDS - 1)`).
 pub const DIRECT_MANIFEST_SHARDS: usize = 64;
@@ -208,9 +261,11 @@ pub fn parse_shader_hash_hex(hash_hex: &str) -> Option<u64> {
     u64::from_str_radix(trimmed, 16).ok()
 }
 
-/// Returns whether `LARP_DIRECT_SM66_BINDLESS` is enabled (default OFF).
+/// Pure env switch for `LARP_DIRECT_SM66_BINDLESS` (Step B default-ON;
+/// `0`/`off`/`false`/`no` acts as the 1-release burn-in kill-switch).
+/// Safe to query during early boot before `D3D12CreateDevice` runs.
 #[inline(always)]
-pub fn direct_sm66_bindless_enabled() -> bool {
+pub fn direct_sm66_bindless_env_enabled() -> bool {
     static STATE: AtomicU8 = AtomicU8::new(u8::MAX);
     let cached = STATE.load(Ordering::Relaxed);
     if cached != u8::MAX {
@@ -220,13 +275,14 @@ pub fn direct_sm66_bindless_enabled() -> bool {
     fn init() -> bool {
         static ON: OnceLock<bool> = OnceLock::new();
         *ON.get_or_init(|| {
-            let on = resolve_direct_sm66_enabled(
+            let on = resolve_direct_sm66_enabled_for_sm66(
                 std::env::var("LARP_DIRECT_SM66_BINDLESS").ok().as_deref(),
+                true,
             );
-            if on {
+            if !on {
                 tracing::info!(
                     target: "larp_gpu::grc_flush",
-                    "direct_manifest: LARP_DIRECT_SM66_BINDLESS=1 active"
+                    "direct_manifest: LARP_DIRECT_SM66_BINDLESS=0 burn-in kill-switch active"
                 );
             }
             on
@@ -235,6 +291,14 @@ pub fn direct_sm66_bindless_enabled() -> bool {
     let on = init();
     STATE.store(u8::from(on), Ordering::Relaxed);
     on
+}
+
+/// Returns whether `LARP_DIRECT_SM66_BINDLESS` is active on the live host GPU
+/// (Step B default-ON on SM 6.6 + Binding Tier 3 GPUs; fail-closed OFF if `!sm66`
+/// or `LARP_DIRECT_SM66_BINDLESS=0`).
+#[inline(always)]
+pub fn direct_sm66_bindless_enabled() -> bool {
+    direct_sm66_bindless_env_enabled() && sm66_capable()
 }
 
 #[inline(always)]
@@ -479,11 +543,45 @@ pub fn capture_last_direct_manifest_hex(hash_hex: &str) -> bool {
     capture_last_direct_manifest(hash)
 }
 
-/// Returns whether `LARP_USER_DATA_DENSE` is active (delegates to
-/// `larp_shader::emit::user_data_layout()` so host & translator never diverge).
+/// Pure env switch for `LARP_USER_DATA_DENSE` (Step B paired default-ON;
+/// `0`/`off`/`false`/`no` acts as the 1-release burn-in kill-switch).
+/// Safe to query during early boot before `D3D12CreateDevice` runs.
+#[inline(always)]
+pub fn user_data_dense_env_enabled() -> bool {
+    static STATE: AtomicU8 = AtomicU8::new(u8::MAX);
+    let cached = STATE.load(Ordering::Relaxed);
+    if cached != u8::MAX {
+        return cached == 1;
+    }
+    #[cold]
+    fn init() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| {
+            let on = resolve_user_data_dense_for_sm66(
+                std::env::var("LARP_USER_DATA_DENSE").ok().as_deref(),
+                true,
+            );
+            if !on {
+                tracing::info!(
+                    target: "larp_gpu::grc_flush",
+                    "direct_manifest: LARP_USER_DATA_DENSE=0 burn-in kill-switch active"
+                );
+            }
+            on
+        })
+    }
+    let on = init();
+    STATE.store(u8::from(on), Ordering::Relaxed);
+    on
+}
+
+/// Returns whether `LARP_USER_DATA_DENSE` is active for Step B paired promotion
+/// (default-ON on SM 6.6 + Binding Tier 3 GPUs; fail-closed OFF if `!sm66` or
+/// `LARP_USER_DATA_DENSE=0`). Per-pipeline manifest lookups still fail closed
+/// cleanly whenever a shader lacks a cached `DirectBindingManifest`.
 #[inline(always)]
 pub fn user_data_dense_enabled() -> bool {
-    larp_shader::emit::user_data_layout().0
+    user_data_dense_env_enabled() && sm66_capable()
 }
 
 /// Resolves a warm-cached `FORMAT_VERSION 6` (or cold-captured)
@@ -670,5 +768,21 @@ mod tests {
         // Empty slice fails closed without recording a spurious miss.
         assert!(manifests.lookup_first_record(&[], &counters).is_none());
         assert_eq!(counters.direct_manifest_misses.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn sm66_capability_gate_requires_sm66_and_binding_tier3() {
+        assert!(sm66_capable_from_caps(0x66, true));
+        assert!(sm66_capable_from_caps(0x68, true));
+        assert!(sm66_capable_from_caps(0x69, true));
+        assert!(!sm66_capable_from_caps(0x65, true));
+        assert!(!sm66_capable_from_caps(0, true));
+        assert!(!sm66_capable_from_caps(0x66, false));
+        assert!(!sm66_capable_from_caps(0x68, false));
+        // Headless unit test without D3D12CreateDevice fails closed.
+        assert_eq!(sm66_capability_known(), None);
+        assert!(!sm66_capable());
+        assert!(!direct_sm66_bindless_enabled());
+        assert!(!user_data_dense_enabled());
     }
 }
