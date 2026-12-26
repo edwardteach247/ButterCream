@@ -3857,7 +3857,23 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 let ok_size = d.Width >= u64::from(render[0]) && d.Height >= render[1];
                 if ok_fmt && ok_size {
                     let is_alias = placed == Placed::Current || crate::resource::alias_of(res_this).is_some();
-                    let restore = (!same_as_input && !is_alias && has_host_side)
+                    // D3D12_DEBUG id=1334: trust the command list's actual tracked layout instead of
+                    // RAGE's stale FFX `res_state` (e.g. `0x8=UA` when the resource is already in
+                    // `SHADER_RESOURCE`/`GENERIC_READ`), avoiding mismatched `[UA->SRV]`/`[SRV->UA]` pairs.
+                    let already_srv_readable = crate::resource::host_side_ref(res_this).is_some_and(|(tex, _)| {
+                        let layouts = list.layouts_now_sourced(tex);
+                        !layouts.is_empty()
+                            && layouts.iter().all(|&(_, l, _)| {
+                                matches!(
+                                    l,
+                                    crate::barriers::LAYOUT_SHADER_RESOURCE
+                                        | crate::barriers::LAYOUT_DIRECT_SHADER_RESOURCE
+                                        | crate::barriers::LAYOUT_GENERIC_READ
+                                        | crate::barriers::LAYOUT_DIRECT_GENERIC_READ
+                                )
+                            })
+                    });
+                    let restore = (!same_as_input && !is_alias && has_host_side && !already_srv_readable)
                         .then_some(valid_state)
                         .flatten()
                         .filter(|&before| (res_state & crate::ffx::STATE_COMPUTE_READ == 0) && before != 0x40);

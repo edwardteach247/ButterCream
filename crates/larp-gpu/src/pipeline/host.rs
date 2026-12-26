@@ -3198,9 +3198,9 @@ impl HostPipeline {
                         let desc_flags = if kind == D3D12_ROOT_PARAMETER_TYPE_CBV {
                             D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE
                         } else if kind == D3D12_ROOT_PARAMETER_TYPE_SRV {
-                            if is_shared_sys_srv(slot) {
+                            if is_shared_sys_srv(slot) || larp_shader::emit::sites::is_rtas_slot(slot) {
                                 D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE
-                            } else if larp_shader::emit::sites::is_rtas_slot(slot) || !stage_stores {
+                            } else if !stage_stores {
                                 D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE
                             } else {
                                 D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE
@@ -3943,11 +3943,10 @@ impl HostPipeline {
                                         if slot == larp_shader::emit::SLOT_SHIFTS
                                             || slot == larp_shader::emit::SLOT_STRIDES
                                             || slot == larp_shader::emit::SLOT_MEMORY
+                                            || larp_shader::emit::sites::is_rtas_slot(slot)
                                         {
                                             D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE
-                                        } else if larp_shader::emit::sites::is_rtas_slot(slot)
-                                            || !stage_stores
-                                        {
+                                        } else if !stage_stores {
                                             D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE
                                         } else {
                                             D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE
@@ -6272,9 +6271,9 @@ fn try_global_root_signature<'a>(
                 push_table(&mut params, &mut ranges, &mut param_keys, larp_shader::emit::SLOT_TABLES, all);
                 push_desc(&mut params, &mut param_keys, srv, 2, vol, all);
                 push_desc(&mut params, &mut param_keys, srv, 3, vol, all);
-                push_desc(&mut params, &mut param_keys, srv, larp_shader::emit::sites::SLOT_RTAS, stat, all);
-                push_desc(&mut params, &mut param_keys, srv, larp_shader::emit::sites::SLOT_RTAS + 1, stat, all);
-                push_desc(&mut params, &mut param_keys, srv, larp_shader::emit::sites::SLOT_RTAS + 2, stat, all);
+                push_desc(&mut params, &mut param_keys, srv, larp_shader::emit::sites::SLOT_RTAS, vol, all);
+                push_desc(&mut params, &mut param_keys, srv, larp_shader::emit::sites::SLOT_RTAS + 1, vol, all);
+                push_desc(&mut params, &mut param_keys, srv, larp_shader::emit::sites::SLOT_RTAS + 2, vol, all);
                 push_desc(&mut params, &mut param_keys, uav, crate::rt::SLOT_POOL, vol, all);
                 push_desc(&mut params, &mut param_keys, uav, crate::rt::SLOT_INSTANCES, vol, all);
                 push_desc(&mut params, &mut param_keys, uav, crate::rt::SLOT_INSTANCES + 1, vol, all);

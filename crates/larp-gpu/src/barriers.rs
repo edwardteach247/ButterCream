@@ -1777,7 +1777,7 @@ const LAYOUT_SHADING_RATE_SOURCE: u32 = 11;
 const LAYOUT_DIRECT_COMMON: u32 = 18;
 pub(crate) const LAYOUT_DIRECT_GENERIC_READ: u32 = 19;
 const LAYOUT_DIRECT_UNORDERED_ACCESS: u32 = 20;
-const LAYOUT_DIRECT_SHADER_RESOURCE: u32 = 21;
+pub(crate) const LAYOUT_DIRECT_SHADER_RESOURCE: u32 = 21;
 const LAYOUT_DIRECT_COPY_SOURCE: u32 = 22;
 const LAYOUT_DIRECT_COPY_DEST: u32 = 23;
 const LAYOUT_COMPUTE_COMMON: u32 = 24;
@@ -7876,7 +7876,7 @@ pub(crate) fn note_cbv_write_barrier() {
 
 #[inline(always)]
 pub(crate) fn is_writable_barrier_access(a: u32) -> bool {
-    a == ACCESS_COMMON || (a & (ACCESS_UNORDERED_ACCESS | ACCESS_COPY_DEST)) != 0
+    a == ACCESS_COMMON || (a & (ACCESS_UNORDERED_ACCESS | ACCESS_COPY_DEST | ACCESS_RTAS_WRITE)) != 0
 }
 
 fn record_plain_checked(

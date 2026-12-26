@@ -724,6 +724,25 @@ extern "system" fn frame_begins(_sender: usize) {
 
 fn handed_over(_: usize, _: usize) {
     if let Some(b) = BESIDE.get() {
+        // Runtime hardware safety gate: `subrender::install` runs before D3D12 device
+        // init resolves `queues::one_queue()` (auto-ON on Maxwell/Pascal). If the active
+        // GPU lacks a dedicated modern async-compute queue, disable guest async lending
+        // cleanly on first frame handover even if `LARP_GUEST_ASYNC_BESIDE=1` was set.
+        if larp_hle::host_has_async_compute_queue() == Some(false) {
+            static SAID_DISABLED: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            if !SAID_DISABLED.swap(true, Relaxed) {
+                tracing::warn!(
+                    "subrender_beside: disabling guest async compute lending on single-queue/pre-Turing/legacy GPU"
+                );
+            }
+            // SAFETY: clears prepared-frame dispatch kinds and guest switch between frames.
+            unsafe {
+                put_at(b.kinds_at, 0u32);
+                put_at(b.switch, 0u8);
+            }
+            return;
+        }
         // SAFETY: updates prepared-frame dispatch kinds only between frames.
         unsafe { put_at(b.kinds_at, b.may()) };
     }

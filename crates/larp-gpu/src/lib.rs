@@ -429,3 +429,17 @@ pub fn q3_indirect_split() -> bool {
 pub fn set_ultra_gi_reflections(on: bool) {
     larp_shader::emit::set_host_ultra_gi_reflections(on);
 }
+
+/// Returns `Some(true)` once `Host` is initialized on a modern multi-queue GPU that
+/// supports a dedicated async-compute queue (`!one_queue && mesh && !pre_turing_nv`),
+/// `Some(false)` on single-queue / Maxwell / Pascal / `!mesh` GPUs, or `None` before
+/// D3D12 device initialization completes. Never triggers lazy device creation.
+#[inline]
+pub fn host_has_async_compute_queue() -> Option<bool> {
+    let host = host::host_if_initialized()?;
+    let one_queue = queues::for_kind(2) == queues::GRAPHICS;
+    let legacy_no_mesh = !hostcaps::of(&host.device).mesh;
+    let pre_turing_nv =
+        host.is_nvidia() && host.device_id().is_some_and(|id| !vendor::rtx(id));
+    Some(!one_queue && !legacy_no_mesh && !pre_turing_nv)
+}
