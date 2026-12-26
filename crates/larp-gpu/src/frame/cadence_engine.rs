@@ -62,7 +62,7 @@ fn fg_active_live() -> bool {
 }
 
 #[inline]
-fn effective_cap_u32() -> u32 {
+pub(crate) fn effective_cap_u32() -> u32 {
     let cap = crate::framecap::effective_cap_fps();
     if cap > 0.0 && cap < crate::framecap::UNCAPPED_FPS {
         cap.round() as u32

@@ -1529,12 +1529,28 @@ fn mark_pod_fallback_slow(list_id: u64, reason: PodFallbackReason) {
 
 /// Seals a finished list's POD capture on `Close()`/`detach` (idempotent).
 /// Increments `pod_recorded_lists` once per non-empty, non-fallback list.
+/// When `DirectSegmentedRecorder` is active with `LARP_POD_FRAME_COMPILER=0`,
+/// still consumes Baphomet TLS bits so `Host::submit` sees real Baphomet markers.
 #[inline(always)]
 pub(crate) fn seal_list_stream(list_id: u64) {
     if !enabled() {
+        if super::direct_recorder::enabled() && baphomet_enabled() {
+            seal_baphomet_flags_only(list_id);
+        }
         return;
     }
     seal_list_stream_slow(list_id);
+}
+
+#[inline(never)]
+fn seal_baphomet_flags_only(list_id: u64) {
+    let baph_loose = consume_baphomet_loose_split();
+    let baph_unawaited = consume_unawaited_label_word();
+    let baph_bits = (u8::from(baph_unawaited) * BAPH_BIT_UNAWAITED_LABEL)
+        | (u8::from(baph_loose) * BAPH_BIT_LOOSE_SPLIT);
+    if baph_bits != 0 {
+        baphomet_flags_insert(list_id, baph_bits);
+    }
 }
 
 #[inline(never)]
@@ -1762,6 +1778,9 @@ pub(crate) fn record_test_prefix_ops(
 #[inline(always)]
 pub(crate) fn clear_list_stream(list_id: u64) {
     if POD_FRAME_COMPILER_CACHE.load(Ordering::Relaxed) != 2 {
+        if super::direct_recorder::enabled() && baphomet_enabled() {
+            baphomet_flags_remove(list_id);
+        }
         return;
     }
     clear_list_stream_slow(list_id);
@@ -7282,6 +7301,19 @@ mod tests {
         clear_list_stream_slow(list_id);
         assert!(!is_list_baphomet_loose(list_id));
         assert!(!is_list_baphomet_unawaited(list_id));
+
+        // DirectSegmentedRecorder-only path (LARP_POD_FRAME_COMPILER=0):
+        // `seal_baphomet_flags_only` + `baphomet_flags_remove` must persist and clear cleanly.
+        let direct_id = 0xBC00_0000_0000_05B2u64;
+        baphomet_flags_remove(direct_id);
+        set_baphomet_loose_split(true);
+        mark_unawaited_label_word();
+        seal_baphomet_flags_only(direct_id);
+        assert!(is_list_baphomet_loose(direct_id));
+        assert!(is_list_baphomet_unawaited(direct_id));
+        baphomet_flags_remove(direct_id);
+        assert!(!is_list_baphomet_loose(direct_id));
+        assert!(!is_list_baphomet_unawaited(direct_id));
     }
 
     #[test]

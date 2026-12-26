@@ -140,6 +140,22 @@ fn take_waitable_consumed() -> bool {
     WAITABLE_CONSUMED_THIS_FRAME.swap(false, AcqRel)
 }
 
+/// Returns `true` when Mode C (`TwoStageFlatLimiter`) has live hardware GPU
+/// timing showing the GPU is missing the active FPS cap by >12.5%
+/// (`gpu_tail_ema_us > cap_period_us * 9 / 8`). In that GPU-bound cap-miss regime,
+/// stalling frame-start on depth-1 `WAITABLE_HANDLE` drains the GPU pipeline
+/// between frames (`5060-lead` Cycle 17/19/21: `-1.3..1.6 FPS`, `+2.56 ms/f`
+/// `msbp_med`, `+78%` `CardWait`); releasing it keeps depth-2 overlap while
+/// preserving depth-1 backpressure whenever actually hitting the cap.
+#[inline]
+pub(crate) const fn is_mode_c_gpu_bound_below_cap(cap_fps: u32, gpu_tail_ema_us: u64) -> bool {
+    if cap_fps == 0 || gpu_tail_ema_us == 0 {
+        return false;
+    }
+    let cap_period_us = 1_000_000u64 / (cap_fps as u64);
+    gpu_tail_ema_us > cap_period_us + (cap_period_us / 8)
+}
+
 /// Pure policy check deciding whether `host::wait_waitable_frame_start` must wait
 /// on a live `WAITABLE_HANDLE` (`raw != 0`).
 #[inline]
@@ -148,16 +164,19 @@ pub(crate) const fn waitable_at_frame_start_state(
     pacer_owns_waitable: bool,
     backpressure_fix: bool,
     is_two_stage: bool,
+    gpu_bound_below_cap: bool,
 ) -> bool {
     if !pacer_enabled {
         return true;
     }
-    backpressure_fix && !pacer_owns_waitable && is_two_stage
+    backpressure_fix && !pacer_owns_waitable && is_two_stage && !gpu_bound_below_cap
 }
 
 /// True when `host::wait_waitable_frame_start` must wait on `WAITABLE_HANDLE`
 /// because `present_pacer::begin_render_gate` will skip it (Mode B disabled, or
-/// Mode C `TwoStageFlatLimiter`). Mode A (Reflex/AL2) and Mode D (FG) stay untouched.
+/// Mode C `TwoStageFlatLimiter` when hitting the cap). Releases depth-1
+/// frame-start stall when Mode C is genuinely GPU-bound below its cap; Mode A
+/// (Reflex/AL2) and Mode D (FG) stay untouched.
 #[inline]
 pub(crate) fn should_wait_waitable_at_frame_start() -> bool {
     let pacer_on = enabled();
@@ -168,7 +187,18 @@ pub(crate) fn should_wait_waitable_at_frame_start() -> bool {
     let auth = crate::frame::cadence_engine::refresh_authority();
     let pacer_owns = crate::frame::cadence_engine::allows_render_gate_sleep(auth, pacer_on);
     let is_two_stage = crate::frame::cadence_engine::allows_two_stage_gate(auth);
-    waitable_at_frame_start_state(pacer_on, pacer_owns, fix_on, is_two_stage)
+    let gpu_bound_below_cap = is_two_stage
+        && is_mode_c_gpu_bound_below_cap(
+            crate::frame::cadence_engine::effective_cap_u32(),
+            gpu_tail_ema_us(),
+        );
+    waitable_at_frame_start_state(
+        pacer_on,
+        pacer_owns,
+        fix_on,
+        is_two_stage,
+        gpu_bound_below_cap,
+    )
 }
 
 /// Pure policy check determining whether Mode B [`PresentPacer`] is actively
@@ -1525,15 +1555,26 @@ mod tests {
 
         // Waitable semaphore handoff:
         // - Pacer OFF: frame start always waits (legacy behavior).
-        assert!(waitable_at_frame_start_state(false, false, true, false));
-        assert!(waitable_at_frame_start_state(false, false, false, true));
+        assert!(waitable_at_frame_start_state(false, false, true, false, false));
+        assert!(waitable_at_frame_start_state(false, false, false, true, true));
         // - Mode B (pacer owns waitable): begin_render_gate is sole waiter (no double-wait!).
-        assert!(!waitable_at_frame_start_state(true, true, true, false));
-        // - Mode C (TwoStageFlatLimiter): begin_render_gate skips waitable -> frame start MUST wait!
-        assert!(waitable_at_frame_start_state(true, false, true, true));
+        assert!(!waitable_at_frame_start_state(true, true, true, false, false));
+        // - Mode C (TwoStageFlatLimiter) hitting cap: frame start MUST wait for depth-1 latency!
+        assert!(waitable_at_frame_start_state(true, false, true, true, false));
+        // - Mode C GPU-bound below cap: skip depth-1 waitable stall to keep GPU pipeline fed.
+        assert!(!waitable_at_frame_start_state(true, false, true, true, true));
         // - Kill-switch OFF in Mode C restores legacy dropped waitable.
-        assert!(!waitable_at_frame_start_state(true, false, false, true));
+        assert!(!waitable_at_frame_start_state(true, false, false, true, false));
         // - Mode A / Mode D (`!pacer_owns && !is_two_stage`): untouched!
-        assert!(!waitable_at_frame_start_state(true, false, true, false));
+        assert!(!waitable_at_frame_start_state(true, false, true, false, false));
+
+        // Mode C GPU-bound cap-miss predicate (> 1.125x cap period):
+        assert!(!is_mode_c_gpu_bound_below_cap(0, 30_000));
+        assert!(!is_mode_c_gpu_bound_below_cap(144, 0));
+        assert!(!is_mode_c_gpu_bound_below_cap(144, 6_944)); // right on 144 Hz cap
+        assert!(!is_mode_c_gpu_bound_below_cap(144, 7_800)); // inside 12.5% hysteresis band
+        assert!(is_mode_c_gpu_bound_below_cap(144, 22_000)); // 45 FPS GPU-bound under 144 Hz cap
+        assert!(!is_mode_c_gpu_bound_below_cap(60, 12_000)); // 60 FPS cap with headroom
+        assert!(is_mode_c_gpu_bound_below_cap(60, 22_000));  // 45 FPS GPU-bound under 60 FPS cap
     }
 }

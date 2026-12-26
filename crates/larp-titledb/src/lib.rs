@@ -744,7 +744,7 @@ pub const RETAIL_1_0_2_1_SYMBOLS: &[SymbolEntry] = &[
         id: SymbolId::SunReachConst,
         name: "sun_reach_const",
         rva: 0x0615_BE20,
-        prologue_mask: exact_bytes![0x35, 0xFA, 0x0E, 0x3C, 0x60, 0x0B, 0x63, 0x3B],
+        prologue_mask: exact_bytes![0x35, 0xFA, 0x0E, 0x3C, 0x60, 0x0B, 0xB6, 0x3B],
         subsystem: Subsystem::Graphics,
     },
 ];

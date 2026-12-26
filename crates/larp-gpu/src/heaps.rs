@@ -108,19 +108,22 @@ fn parse_env_tile_heap_mb(val: Option<&str>) -> Option<u64> {
 }
 
 /// DXGI VRAM budget ceiling (`<= 8.5 GiB`) for 8 GB DXR/RT-capable GPUs that
-/// automatically engage `h4` (`4/4/4/16` MiB card/geom/textiles/RT-tile heaps)
-/// per `5060-lead` Cycle 15 2×2 `A-B-A-B` proof (`-197 MiB` `nvidia-smi` peak,
-/// `33.5 -> 0.0` trim ticks; non-DXR 8 GB Pascal stays at `32 MiB`).
+/// automatically engage `h8` (`8/8/4/16` MiB geom/textiles/RT-tile/card heaps)
+/// per `5060-lead` Cycle 20+21 double-sealed 2×2 `A-B-A-B` proof (SR + FG=2x:
+/// `>=100ms -71.4%`, `Burst 1%/0.1% +2.90/+4.60`, `geom heaps -50.2%`, `FG 1% Low +0.35`;
+/// non-DXR 8 GB Pascal stays at `32 MiB`; `<= 4.5 GiB` ultra-low VRAM stays `4/4/4/8`).
 const TIGHT_DXR_VRAM_MAX_BYTES: u64 = 8_704 << 20;
+const TIGHT_DXR_TILE_HEAP: u64 = 8 << 20;
 
 /// Pure resolver for `CardGeometry` (`4`) / `CardTexTilesBase` (`9`) / `CardTexTilesFine` (`10`) pool heap size.
-/// Defaults to `4 MiB` (`FIXED_TILE_HEAP`) on `ultra_low_vram` (`<= 4,608 MiB`) OR
-/// tight `<= 8.5 GiB` DXR/RT-capable GPUs (`NS3-2.3` `h4` promotion) when
-/// `LARP_HEAP_SMALL_16MB` is unset, shrinking trapped empty tile holes.
+/// Defaults to `4 MiB` (`FIXED_TILE_HEAP`) on `ultra_low_vram` (`<= 4,608 MiB`) and
+/// `8 MiB` (`TIGHT_DXR_TILE_HEAP`, `NS3-2.3` `h8` promotion) on tight `<= 8.5 GiB`
+/// DXR/RT-capable GPUs when `LARP_HEAP_SMALL_16MB` is unset.
 /// Override with `=0` (keep `card_heap_bytes`) or `=2|4|8|16|32` (MiB).
 #[inline]
 const fn tile_pool_heap_bytes_for(
-    compact_tile_heaps: bool,
+    ultra_low_vram: bool,
+    tight_dxr_vram: bool,
     card_heap_bytes: u64,
     card_env: Option<bool>,
     tile_env_mb: Option<u64>,
@@ -128,7 +131,8 @@ const fn tile_pool_heap_bytes_for(
     match tile_env_mb {
         Some(0) => card_heap_bytes,
         Some(mb) => mb << 20,
-        None if compact_tile_heaps && card_env.is_none() => FIXED_TILE_HEAP,
+        None if ultra_low_vram && card_env.is_none() => FIXED_TILE_HEAP,
+        None if tight_dxr_vram && card_env.is_none() => TIGHT_DXR_TILE_HEAP,
         None => card_heap_bytes,
     }
 }
@@ -198,8 +202,8 @@ fn resolve_heap_tier_full(
         budget_mb: budget >> 20,
         card_heap_bytes,
         rt_tiles_4mb: rt_tile_heap_4mb_for(compact_tile_heaps, rt_env),
-        geom_heap_bytes: tile_pool_heap_bytes_for(compact_tile_heaps, card_heap_bytes, card_env, geom_env_mb),
-        textiles_heap_bytes: tile_pool_heap_bytes_for(compact_tile_heaps, card_heap_bytes, card_env, textiles_env_mb),
+        geom_heap_bytes: tile_pool_heap_bytes_for(ultra_low_vram, tight_dxr_vram, card_heap_bytes, card_env, geom_env_mb),
+        textiles_heap_bytes: tile_pool_heap_bytes_for(ultra_low_vram, tight_dxr_vram, card_heap_bytes, card_env, textiles_env_mb),
     }
 }
 
@@ -2784,13 +2788,14 @@ mod tests {
         let non_ulv = resolve_heap_tier_ex(Some(fig(7_162)), None, None, None, None);
         assert_eq!(non_ulv.geom_heap_bytes, 32 << 20);
         assert_eq!(non_ulv.textiles_heap_bytes, 32 << 20);
-        // NS3-2.3 `h4` promotion: <=8.5 GiB DXR/RT-capable GPUs (RTX 5060 / 5060 Ti 8 GB)
-        // auto-enable 4/4/4/16 MiB heaps; 12 GB DXR and 8 GB non-DXR (Pascal) stay at 32 MiB.
+        // NS3-2.3 `h8` promotion (5060-lead Cycle 20+21 double-sealed): <=8.5 GiB DXR/RT-capable
+        // GPUs (RTX 5060 / 5060 Ti 8 GB) auto-enable 8/8/4/16 MiB heaps; 12 GB DXR and 8 GB
+        // non-DXR (Pascal) stay at 32 MiB; <=4.5 GiB ultra-low VRAM stays 4/4/4/8 MiB.
         let rtx_8g = resolve_heap_tier_full(Some(fig(7_380)), None, None, None, None, true);
         assert!(!rtx_8g.ultra_low_vram);
         assert_eq!(rtx_8g.card_heap_bytes, 16 << 20);
-        assert_eq!(rtx_8g.geom_heap_bytes, 4 << 20);
-        assert_eq!(rtx_8g.textiles_heap_bytes, 4 << 20);
+        assert_eq!(rtx_8g.geom_heap_bytes, 8 << 20);
+        assert_eq!(rtx_8g.textiles_heap_bytes, 8 << 20);
         assert!(rtx_8g.rt_tiles_4mb);
         let rtx_8g_off = resolve_heap_tier_full(Some(fig(7_380)), Some(false), Some(false), None, None, true);
         assert_eq!(rtx_8g_off.card_heap_bytes, 32 << 20);

@@ -31231,36 +31231,49 @@ impl Host {
         first_error
     }
 
-    /// Suppresses benign `id=926` (`D3D12_MESSAGE_ID_HEAP_ADDRESS_RANGE_INTERSECTS_MULTIPLE_BUFFERS`)
-    /// InfoQueue spam when `cardmem::share_buffers()` intentionally aliases placed resources
-    /// on shared 128 MiB `poolheap` slabs (unless `LARP_D3D12_DEBUG_KEEP_926=1`).
+    /// Suppresses benign `D3D12_MESSAGE_SEVERITY_INFO`/`MESSAGE` object-lifecycle spam
+    /// (which floods `DXGIDebug.dll` during 6,000+ PSO warmup while keeping 100% of
+    /// `CORRUPTION`/`ERROR`/`WARNING` diagnostics) and benign `id=926`
+    /// (`D3D12_MESSAGE_ID_HEAP_ADDRESS_RANGE_INTERSECTS_MULTIPLE_BUFFERS`) when
+    /// `cardmem::share_buffers()` intentionally aliases placed resources on shared
+    /// 128 MiB `poolheap` slabs (unless `LARP_D3D12_DEBUG_KEEP_926=1`).
     fn configure_infoqueue_filters(&self) {
         let Some(queue) = &self.messages else {
             return;
         };
+        let mut deny_severities = [
+            windows::Win32::Graphics::Direct3D12::D3D12_MESSAGE_SEVERITY_INFO,
+            windows::Win32::Graphics::Direct3D12::D3D12_MESSAGE_SEVERITY_MESSAGE,
+        ];
         let share = crate::cardmem::share_buffers();
         let keep_env = std::env::var("LARP_D3D12_DEBUG_KEEP_926").ok();
-        if !should_filter_infoqueue_id_926(share, keep_env.as_deref()) {
-            return;
-        }
+        let filter_926 = should_filter_infoqueue_id_926(share, keep_env.as_deref());
         let mut deny_ids = [D3D12_MESSAGE_ID_HEAP_ADDRESS_RANGE_INTERSECTS_MULTIPLE_BUFFERS];
         let filter = D3D12_INFO_QUEUE_FILTER {
             AllowList: D3D12_INFO_QUEUE_FILTER_DESC::default(),
             DenyList: D3D12_INFO_QUEUE_FILTER_DESC {
-                NumIDs: deny_ids.len() as u32,
-                pIDList: deny_ids.as_mut_ptr(),
+                NumSeverities: deny_severities.len() as u32,
+                pSeverityList: deny_severities.as_mut_ptr(),
+                NumIDs: if filter_926 { deny_ids.len() as u32 } else { 0 },
+                pIDList: if filter_926 { deny_ids.as_mut_ptr() } else { std::ptr::null_mut() },
                 ..D3D12_INFO_QUEUE_FILTER_DESC::default()
             },
         };
-        // SAFETY: `filter` and `deny_ids` remain live and properly aligned across `PushStorageFilter`.
+        // SAFETY: `filter`, `deny_severities`, and `deny_ids` remain live across `PushStorageFilter`.
         match unsafe { queue.PushStorageFilter(&filter) } {
             Ok(()) => tracing::info!(
+                filter_926,
                 id = D3D12_MESSAGE_ID_HEAP_ADDRESS_RANGE_INTERSECTS_MULTIPLE_BUFFERS.0,
-                "D3D12 InfoQueue: filtering benign id=926 (share_buffers() active; poolheap alias slabs intentionally overlap; set LARP_D3D12_DEBUG_KEEP_926=1 to keep)"
+                "D3D12 InfoQueue: filtering INFO/MESSAGE object-lifecycle spam (keeping CORRUPTION/ERROR/WARNING){}",
+                if filter_926 {
+                    " + benign id=926 (share_buffers() active; set LARP_D3D12_DEBUG_KEEP_926=1 to keep)"
+                } else {
+                    ""
+                }
             ),
             Err(e) => tracing::warn!(
                 error = %e,
-                "D3D12 InfoQueue: failed to push id=926 storage filter"
+                "D3D12 InfoQueue: failed to push storage filter"
             ),
         }
     }
@@ -45719,13 +45732,17 @@ impl Host {
         let hudless = list.hudless();
         let raw_ends_at_write = list.ends_at_write();
         let fc_on = frame_compiler::enabled();
-        let baphomet_unawaited = fc_on
+        let direct_seg_on = direct_recorder::enabled();
+        let baphomet_unawaited = (fc_on || direct_seg_on)
             && raw_ends_at_write
             && frame_compiler::baphomet_enabled()
             && frame_compiler::is_list_baphomet_unawaited(list.id())
             && !has_job
             && !has_rt
             && list.deferred_ro().writes.len() <= 1;
+        if baphomet_unawaited && direct_seg_on {
+            direct_recorder::record_baphomet_suppressed();
+        }
         if fc_on && (raw_ends_at_write || has_job || has_rt) {
             frame_compiler::record_split_kind(baphomet_unawaited, has_job, has_rt);
         }
