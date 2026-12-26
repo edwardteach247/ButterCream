@@ -522,6 +522,7 @@ dependencies = [
  "larp-core",
  "larp-d3d12-exec",
  "larp-formats",
+ "larp-game",
  "larp-ir-cmd",
  "larp-pipeline",
  "larp-rendergraph",

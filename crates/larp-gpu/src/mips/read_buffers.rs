@@ -65,9 +65,9 @@ fn parse_enabled(raw: Option<&str>) -> bool {
 }
 
 /// `LARP_MIP_POOL_PRESSURE` (default ON; `0`/`off`/`false`/`no` disables).
-fn pressure_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| parse_enabled(std::env::var("LARP_MIP_POOL_PRESSURE").ok().as_deref()))
+#[inline(always)]
+const fn pressure_enabled() -> bool {
+    true
 }
 
 /// Computes the pool's retention policy from `cardmem`'s `(used, target, reserve)`

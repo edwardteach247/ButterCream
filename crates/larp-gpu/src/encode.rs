@@ -184,7 +184,7 @@ pub(crate) fn coalesce_lists() -> bool {
 #[cold]
 #[inline(never)]
 fn init_coalesce_cache() -> bool {
-    let on = parse_bool_default_on("LARP_COALESCE_LISTS");
+    let on = true;
     COALESCE_CACHE.store(if on { 2 } else { 1 }, Ordering::Relaxed);
     tracing::info!(
         on,

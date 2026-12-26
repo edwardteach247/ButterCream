@@ -392,7 +392,7 @@ pub(super) fn heap_pass_parallel_enabled() -> bool {
     #[cold]
     #[inline(never)]
     fn init() -> bool {
-        let on = !matches!(std::env::var("LARP_HEAP_PASS_PAR").ok().as_deref(), Some("0" | "false" | "off"));
+        let on = true;
         STATE.store(if on { 2 } else { 1 }, Ordering::Relaxed);
         on
     }
@@ -416,10 +416,7 @@ pub(super) fn heap_pass_async_enabled() -> bool {
     fn init() -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let on = *ON.get_or_init(|| {
-            let on = !matches!(
-                std::env::var("LARP_HEAP_PASS_ASYNC").ok().as_deref(),
-                Some("0" | "false" | "off" | "no")
-            );
+            let on = true;
             if !on {
                 tracing::info!("LARP_HEAP_PASS_ASYNC=0: running heap_pass inline on recording thread");
             }
@@ -447,10 +444,7 @@ pub(super) fn heap_pass_prewarm_enabled() -> bool {
     fn init() -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let on = *ON.get_or_init(|| {
-            let on = !matches!(
-                std::env::var("LARP_HEAP_PASS_PREWARM").ok().as_deref(),
-                Some("0" | "false" | "off" | "no")
-            );
+            let on = true;
             if !on {
                 tracing::info!("LARP_HEAP_PASS_PREWARM=0: loading-screen heap_pass prewarm disabled");
             }
@@ -478,10 +472,7 @@ pub(super) fn view_pass_catchup_enabled() -> bool {
     fn init() -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let on = *ON.get_or_init(|| {
-            let on = !matches!(
-                std::env::var("LARP_VIEW_PASS_CATCHUP").ok().as_deref(),
-                Some("0" | "false" | "off" | "no")
-            );
+            let on = true;
             if !on {
                 tracing::info!("LARP_VIEW_PASS_CATCHUP=0: mid-frame heap buffer catch-up disabled");
             }

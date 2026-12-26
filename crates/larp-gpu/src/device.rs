@@ -452,10 +452,7 @@ pub(crate) fn anisotropy_all() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         parse_anisotropy_all(
-            std::env::var("LARP_ANISOTROPY_ALL")
-                .or_else(|_| std::env::var("JAXE_ANISOTROPY_ALL"))
-                .ok()
-                .as_deref(),
+            std::env::var("LARP_ANISOTROPY_ALL").ok().as_deref(),
         )
     })
 }

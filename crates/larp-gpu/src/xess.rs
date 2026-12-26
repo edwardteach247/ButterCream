@@ -132,9 +132,7 @@ fn wide(s: &str) -> Vec<u16> {
 }
 
 pub(crate) fn xess_dir() -> Option<String> {
-    std::env::var("LARP_XESS_PATH")
-        .or_else(|_| std::env::var("JAXE_XESS_PATH"))
-        .ok()
+    std::env::var("LARP_XESS_PATH").ok()
         .filter(|p| !p.trim().is_empty())
         .or_else(|| {
             let exe = std::env::current_exe().ok()?;
@@ -862,9 +860,7 @@ fn restore_sanitize_uav(list: &HostList, tex: &ID3D12Resource) {
 fn negate_jitter() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var("LARP_XESS_JITTER")
-            .or_else(|_| std::env::var("JAXE_XESS_JITTER"))
-            .as_deref()
+        std::env::var("LARP_XESS_JITTER").as_deref()
             == Ok("negate")
     })
 }

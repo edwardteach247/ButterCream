@@ -385,6 +385,7 @@ const fn idle_ms_for_class(card_pressure: bool, class: IdleClass) -> u64 {
 
 /// Kill-switch `LARP_UPLOAD_WARM_FIX` (default ON; `0|off|false|no` restores
 /// legacy 2.5 s `Upload` idle hold and skip-on-busy warm behavior).
+#[cfg(test)]
 fn parse_upload_warm_fix(asked: Option<&str>) -> bool {
     !asked.map(str::trim).is_some_and(|v| {
         v == "0"
@@ -394,14 +395,9 @@ fn parse_upload_warm_fix(asked: Option<&str>) -> bool {
     })
 }
 
-fn upload_warm_fix_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let asked = std::env::var("LARP_UPLOAD_WARM_FIX").ok();
-        let on = parse_upload_warm_fix(asked.as_deref());
-        tracing::info!(enabled = on, "heaps: upload warm fix (LARP_UPLOAD_WARM_FIX)");
-        on
-    })
+#[inline(always)]
+const fn upload_warm_fix_enabled() -> bool {
+    true
 }
 
 static UPLOAD_WARM_RETRIES: AtomicU64 = AtomicU64::new(0);

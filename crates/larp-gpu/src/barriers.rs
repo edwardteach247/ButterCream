@@ -223,11 +223,11 @@ fn init_barrier_flags() -> u16 {
         if scoped_buf {
             tracing::info!("barriers: LARP_SCOPED_BUFFER_BARRIER=1, using resource-scoped D3D12_BUFFER_BARRIERs");
         }
-        let scoped_multi = env_default_on("LARP_SCOPED_MULTI_BARRIER");
+        let scoped_multi = true;
         tracing::info!(on = scoped_multi, "barriers: multi-copy scoped buffer barriers & non-UAV depth-twin elision (LARP_SCOPED_MULTI_BARRIER)");
-        let exact_sync = env_default_on("LARP_EXACT_BARRIER_SYNC");
+        let exact_sync = true;
         tracing::info!(on = exact_sync, "barriers: per-resource exact SyncBefore narrowing & UAV elision (LARP_EXACT_BARRIER_SYNC)");
-        let sync_decode = env_default_on("LARP_SYNC_DECODE");
+        let sync_decode = true;
         tracing::info!(on = sync_decode, "barriers: Scarlett D3D12XBOX_SYNC_FLAGS decode, metadata-only & legacy RAR buffer skip (LARP_SYNC_DECODE)");
         // W10A-2 triage (Bucket 4/1 on Windows NVIDIA D3D12): narrowing WAR `SRV -> UAV`
         // buffer barriers to `ACCESS_NO_ACCESS` (`[NO_ACCESS, NO_ACCESS]` global or
@@ -2211,6 +2211,7 @@ fn pure_read_layout(layout: u32) -> bool {
 /// `LARP_DISCARD_READ_KEEP`: default ON (`0|off|false|no` disables).
 /// Skips discard-zeroing a shader-written UAV-only texture when transitioned
 /// from `LAYOUT_UNDEFINED` into a pure-read layout (`81-bandaid` `c42c70b`).
+#[cfg(test)]
 fn parse_discard_read_keep(raw: Option<&str>) -> bool {
     !raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
 }
@@ -2237,16 +2238,9 @@ fn should_clear_aliased_rt(
         && !(keep_read && pure_read_layout(layout_after) && pure_read_layout(after_layout))
 }
 
-fn discard_read_keep() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = parse_discard_read_keep(std::env::var("LARP_DISCARD_READ_KEEP").ok().as_deref());
-        tracing::info!(
-            on,
-            "barriers: shader-written UAV-only textures keep content on UNDEFINED -> read discard (LARP_DISCARD_READ_KEEP)"
-        );
-        on
-    })
+#[inline(always)]
+const fn discard_read_keep() -> bool {
+    true
 }
 
 /// Bounded sharded set keyed by `Arc::as_ptr(&host_tex)` holding `Weak<T>` so

@@ -1461,20 +1461,14 @@ fn register_override_hooks() {
     });
 }
 
-fn kept_over_drop_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        !std::env::var("LARP_KEPT_OVER_DROP")
-            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
-    })
+#[inline(always)]
+const fn kept_over_drop_on() -> bool {
+    true
 }
 
-fn reset_room_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        !std::env::var("LARP_RESET_ROOM")
-            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
-    })
+#[inline(always)]
+const fn reset_room_on() -> bool {
+    true
 }
 
 #[inline]
@@ -1764,14 +1758,9 @@ fn wake_encoder() {
 /// `Weak<Hosted>` textures to the bounded [`crate::work_queue`] worker pool as soon
 /// as mip ops enqueue (`02-larpcity #6457`/`#6797`, `Mangrove 5765dd7`) so host
 /// `ID3D12Resource` creation overlaps with recording before `take_paced()` drains.
-#[inline]
-fn mips_ahead_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        !std::env::var("LARP_MIPS_AHEAD").is_ok_and(|v| {
-            matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
-        })
-    })
+#[inline(always)]
+const fn mips_ahead_enabled() -> bool {
+    true
 }
 
 fn queue(ops: impl IntoIterator<Item = Op>) {
@@ -3027,18 +3016,9 @@ fn relocated(
 /// into cached memory, then stream the same rows into the upload footprint.
 /// The existing CPU image represents one plane only; volumes and incompatible
 /// footprints fall back to the regular detile path.
-fn mip0_detile_once_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        !matches!(
-            std::env::var("LARP_MIP0_DETILE_ONCE")
-                .ok()
-                .as_deref()
-                .map(|s| s.trim().to_ascii_lowercase())
-                .as_deref(),
-            Some("0" | "off" | "false" | "no")
-        )
-    })
+#[inline(always)]
+const fn mip0_detile_once_enabled() -> bool {
+    true
 }
 
 fn cpu_mip0(
@@ -5381,17 +5361,9 @@ const LEAVE_SLICE_OVER: std::time::Duration = std::time::Duration::from_millis(2
 static LEAVE_LONGEST_US: AtomicU64 = AtomicU64::new(0);
 
 /// Whether bounded leave-room compaction slices (`RAVANA_LEAVE_SLICES`, default ON) are active.
-pub(crate) fn leave_slices_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        !matches!(
-            std::env::var("RAVANA_LEAVE_SLICES")
-                .ok()
-                .map(|v| v.trim().to_ascii_lowercase())
-                .as_deref(),
-            Some("0" | "false" | "off" | "no")
-        )
-    })
+#[inline(always)]
+pub(crate) const fn leave_slices_enabled() -> bool {
+    true
 }
 
 /// CPU time budget for one compaction / leave-room slice (`RAVANA_LEAVE_SLICES`:
@@ -7897,6 +7869,7 @@ pub mod level_pace {
     static FAST_SINCE_MS: AtomicU64 = AtomicU64::new(0);
     static ORIGIN: OnceLock<Instant> = OnceLock::new();
 
+    #[cfg(test)]
     fn parse_enabled(raw: Option<&str>) -> bool {
         !matches!(
             raw.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
@@ -7904,15 +7877,9 @@ pub mod level_pace {
         )
     }
 
-    pub fn enabled() -> bool {
-        static ON: OnceLock<bool> = OnceLock::new();
-        *ON.get_or_init(|| {
-            let on = parse_enabled(std::env::var("RAVANA_LEVEL_PACE").ok().as_deref());
-            if !on {
-                tracing::info!("mips level_pace: off (RAVANA_LEVEL_PACE=0)");
-            }
-            on
-        })
+    #[inline(always)]
+    pub const fn enabled() -> bool {
+        true
     }
 
     /// Initializes the monotonic origin for [`frame`].

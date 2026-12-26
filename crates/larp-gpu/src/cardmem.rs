@@ -224,17 +224,9 @@ pub(crate) fn slim_vram_reserve() -> bool {
 
 /// `LARP_ALIAS_PACK_BEST` (default ON unless `0|off|false|no`, `47-clancy f669d65`):
 /// leaves `3 GiB` headroom before keeping alias-pool members apart on `<10 GiB` cards.
-pub(crate) fn alias_pack_best() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        !matches!(
-            std::env::var("LARP_ALIAS_PACK_BEST")
-                .ok()
-                .map(|v| v.trim().to_ascii_lowercase())
-                .as_deref(),
-            Some("0" | "off" | "false" | "no")
-        )
-    })
+#[inline(always)]
+pub(crate) const fn alias_pack_best() -> bool {
+    true
 }
 
 /// Room left for the world before keeping alias-pool members apart (`47-clancy f669d65`).
@@ -1789,9 +1781,7 @@ static PLACED_SINCE_RESET: AtomicU64 = AtomicU64::new(0);
 #[allow(dead_code)]
 pub(crate) fn frame_reset() {
     static OFF: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-        std::env::var("LARP_PLACE_AT_RESET")
-            .or_else(|_| std::env::var("JAXE_PLACE_AT_RESET"))
-            .is_ok_and(|v| v.trim() == "0")
+        std::env::var("LARP_PLACE_AT_RESET").is_ok_and(|v| v.trim() == "0")
     });
     let n = FRAME_RESETS.fetch_add(1, Relaxed) + 1;
     if n < 2 || *OFF {

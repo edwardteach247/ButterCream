@@ -219,13 +219,9 @@ pub(crate) fn elastic_stalled() -> bool {
 
 /// `RAVANA_PAGER_EXACT` (`46-ravana f251b4b4`, default ON; `0` restores old block-span check):
 /// requires exact `rounded == b.committed * PAGE` on block release and subtracts exact committed bytes.
-fn pager_exact_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        !std::env::var("RAVANA_PAGER_EXACT").is_ok_and(|v| {
-            matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
-        })
-    })
+#[inline(always)]
+const fn pager_exact_enabled() -> bool {
+    true
 }
 static PAUSE_SAID: AtomicU8 = AtomicU8::new(0);
 const SAID_LENT: u8 = 1;
@@ -2560,18 +2556,9 @@ const WARM_HEADROOM_REFRESH: Duration = Duration::from_millis(250);
 const WARM_NONE: u32 = u32::MAX;
 const MAX_RECLAIM_RETRIES: usize = 2;
 
-fn keep_commit() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = !std::env::var("LARP_STREAM_KEEP_COMMIT").is_ok_and(|v| {
-            matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
-        });
-        tracing::info!(
-            on,
-            "streamed: keep warm pool committed up to 2 GiB on spare-RAM hosts (LARP_STREAM_KEEP_COMMIT)"
-        );
-        on
-    })
+#[inline(always)]
+const fn keep_commit() -> bool {
+    true
 }
 
 fn warm_cap_override() -> Option<usize> {
@@ -4948,23 +4935,16 @@ static PARTIAL_UNMAP_EVICTED: AtomicU64 = AtomicU64::new(0);
 static PARTIAL_UNMAP_BYTES: AtomicU64 = AtomicU64::new(0);
 
 #[inline]
+#[cfg(test)]
 fn partial_unmap_value(raw: Option<&str>) -> bool {
     !raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
 }
 
 /// Runtime kill-switch for partial-slot GPU unmap eviction (default ON;
 /// `LARP_PAGER_PARTIAL_UNMAP=0|off|false|no` restores the legacy skip).
-pub(crate) fn partial_unmap_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let raw = std::env::var("LARP_PAGER_PARTIAL_UNMAP").ok();
-        let on = partial_unmap_value(raw.as_deref());
-        tracing::info!(
-            on,
-            "streamed memory: partial-slot GPU unmap eviction (LARP_PAGER_PARTIAL_UNMAP)"
-        );
-        on
-    })
+#[inline(always)]
+pub(crate) const fn partial_unmap_enabled() -> bool {
+    true
 }
 
 fn add(i: usize, n: u64) {

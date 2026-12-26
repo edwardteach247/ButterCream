@@ -285,17 +285,9 @@ pub unsafe fn wait_on_address(addr: *const c_void, cmp: *const c_void, size: usi
 
 /// Whether to install the title's native `WaitOnAddress` fence wait detour on supported
 /// builds (`LARP_OPT_FENCE_WAIT=0`/`off`/`false`/`no` to disable; default on).
-pub fn opt_fence_wait() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = !std::env::var("LARP_OPT_FENCE_WAIT")
-            .ok()
-            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
-        if !on {
-            tracing::info!("perf: title fence wait disabled via LARP_OPT_FENCE_WAIT");
-        }
-        on
-    })
+#[inline(always)]
+pub const fn opt_fence_wait() -> bool {
+    true
 }
 
 extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {

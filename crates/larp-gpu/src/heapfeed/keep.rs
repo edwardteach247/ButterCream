@@ -8,7 +8,7 @@
 //! reusing the smallest finished buffer avoids allocating, mapping, and
 //! retiring a ~12 MiB upload buffer every frame. No-op on direct ReBAR GPUs.
 
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
 
 use windows::Win32::Graphics::Direct3D12::{D3D12_RANGE, ID3D12Resource};
 
@@ -22,12 +22,9 @@ const STEP: u64 = 1 << 20;
 /// Idle sweeps before retiring an unused pooled buffer.
 const IDLE_SWEEPS: u8 = 3;
 
-pub(crate) fn on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        !std::env::var("LARP_OPT_FEED_KEEP_UPLOAD")
-            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
-    })
+#[inline(always)]
+pub(crate) const fn on() -> bool {
+    true
 }
 
 pub(super) struct Own {

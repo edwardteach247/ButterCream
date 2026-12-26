@@ -3542,19 +3542,9 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
 }
 
 /// Default ON (`LARP_SPARE_NO_DOUBLE_CLEAR=0` disables for A/B testing).
-#[inline]
-fn spare_no_double_clear_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = !std::env::var("LARP_SPARE_NO_DOUBLE_CLEAR").is_ok_and(|v| {
-            matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
-        });
-        tracing::info!(
-            on,
-            "list: skip second clear on freshly acquired spare host (LARP_SPARE_NO_DOUBLE_CLEAR)"
-        );
-        on
-    })
+#[inline(always)]
+const fn spare_no_double_clear_enabled() -> bool {
+    true
 }
 
 /// A resource barrier as titles pass it: type, flags, then a resource and
@@ -6127,14 +6117,8 @@ fn canonicalize_clear_f32(v: f32) -> f32 {
 }
 
 #[inline(always)]
-fn clear_fast_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        !matches!(
-            std::env::var("LARP_CLEAR_FAST").ok().as_deref().map(str::trim),
-            Some("0" | "off" | "OFF" | "false" | "FALSE" | "no" | "NO")
-        )
-    })
+const fn clear_fast_on() -> bool {
+    true
 }
 
 pub(crate) fn clear_rtv_on(

@@ -7,8 +7,6 @@
 //! recordings on the same `HostList` skip the `COMMON -> COPY_DEST -> WBI -> UAV`
 //! prelude bubble and transition directly `COMMON -> UNORDERED_ACCESS`.
 
-use std::sync::OnceLock;
-
 pub(super) const BUDGET_WORDS: usize = 10;
 
 pub(super) fn budget_zero_at_close() -> bool {
@@ -16,14 +14,7 @@ pub(super) fn budget_zero_at_close() -> bool {
     if let Some(on) = BUDGET_ZERO_AT_CLOSE_OVERRIDE.with(std::cell::Cell::get) {
         return on;
     }
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        let on = !std::env::var("LARP_BUDGET_ZERO_AT_CLOSE").is_ok_and(|v| {
-            matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
-        });
-        tracing::info!(on, "indirect budget: zero card budget at list close (LARP_BUDGET_ZERO_AT_CLOSE)");
-        on
-    })
+    true
 }
 
 #[cfg(test)]

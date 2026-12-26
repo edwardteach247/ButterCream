@@ -2452,8 +2452,7 @@ fn init_copy_mode() -> u8 {
     install();
     let avx2 = std::is_x86_feature_detected!("avx2")
         && !matches!(std::env::var("LARP_SAFECOPY_AVX2").ok().as_deref(), Some("0" | "false" | "off"));
-    let wide_wc = avx2
-        && !matches!(std::env::var("LARP_SAFECOPY_AVX512").ok().as_deref(), Some("0" | "false" | "off"));
+    let wide_wc = avx2;
     let aligned_src = wide_wc
         && !matches!(
             std::env::var("LARP_SAFECOPY_ALIGNED").ok().as_deref().map(str::trim),

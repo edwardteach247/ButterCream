@@ -1408,9 +1408,9 @@ struct StoreFlagsCache {
     flushing: std::sync::Mutex<()>,
 }
 
-fn store_flags_disk_enabled() -> bool {
-    !std::env::var("LARP_STORE_FLAGS_CACHE")
-        .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false"))
+#[inline(always)]
+const fn store_flags_disk_enabled() -> bool {
+    true
 }
 
 fn store_flags_path() -> Option<std::path::PathBuf> {

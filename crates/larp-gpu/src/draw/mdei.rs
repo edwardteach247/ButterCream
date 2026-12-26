@@ -4875,8 +4875,7 @@ pub(super) fn mdei_pass_hoist_mode() -> PassHoistMode {
     #[cold]
     #[inline(never)]
     fn init() -> PassHoistMode {
-        let raw = std::env::var("LARP_MDEI_PASS_HOIST").ok();
-        let mode = parse_pass_hoist_mode(true, raw.as_deref());
+        let mode = parse_pass_hoist_mode(true, None);
         MODE.store(mode as u8, Ordering::Relaxed);
         tracing::info!(?mode, "draw: MDEI pass hoist mode (LARP_MDEI_PASS_HOIST, V6-E2)");
         mode

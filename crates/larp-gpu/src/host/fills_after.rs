@@ -30,33 +30,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use crate::shadow::Shadow;
 
 /// `RAVANA_FILLS_BEHIND_WRITES` (default ON unless `0`/`off`/`false`/`no`).
-pub(crate) fn behind_writes_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = !std::env::var("RAVANA_FILLS_BEHIND_WRITES").is_ok_and(|v| {
-            matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
-        });
-        tracing::info!(
-            on,
-            "cbv fills: run-by-run GPU-written CBV fill recovery (RAVANA_FILLS_BEHIND_WRITES)"
-        );
-        on
-    })
+#[inline(always)]
+pub(crate) const fn behind_writes_on() -> bool {
+    true
 }
 
 /// `RAVANA_FILLS_OVER_TAKES` (default ON unless `0`/`off`/`false`/`no`).
-pub(crate) fn over_takes_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = !std::env::var("RAVANA_FILLS_OVER_TAKES").is_ok_and(|v| {
-            matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
-        });
-        tracing::info!(
-            on,
-            "cbv fills: GPU-side copy for fills over taken buffers (RAVANA_FILLS_OVER_TAKES)"
-        );
-        on
-    })
+#[inline(always)]
+pub(crate) const fn over_takes_on() -> bool {
+    true
 }
 
 /// Diagnostic counters: `[lists_runs, card_own_runs, takes_runs, left_own, left_unbacked]`.

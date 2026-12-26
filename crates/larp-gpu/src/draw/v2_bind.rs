@@ -37,8 +37,7 @@ pub(super) fn enabled() -> bool {
     fn init() -> bool {
         static ON: OnceLock<bool> = OnceLock::new();
         let on = *ON.get_or_init(|| {
-            let val = std::env::var("LARP_V2_BIND_ZERO_ALLOC").ok();
-            let on = parse_flag_on(val.as_deref());
+            let on = true;
             tracing::info!(
                 on,
                 "draw: zero-alloc OM/topology bind dedup (LARP_V2_BIND_ZERO_ALLOC)"

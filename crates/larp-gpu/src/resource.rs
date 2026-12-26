@@ -554,15 +554,9 @@ impl Twin {
 /// `44-lumegx-rdna1 c626343`): elides redundant per-list depth<->twin copies
 /// and depth-plane restore passes when the twin is already synced and no write
 /// modified the depth texture or twin since.
-pub(crate) fn twin_keep() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = !std::env::var("LARP_TWIN_KEEP").is_ok_and(|v| {
-            matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
-        });
-        tracing::info!(on, "depth twins: per-list twin sync & write elision (LARP_TWIN_KEEP)");
-        on
-    })
+#[inline(always)]
+pub(crate) const fn twin_keep() -> bool {
+    true
 }
 
 /// Per-frame counts of elided depth-twin operations (`[0]` = colour/stencil copies,
@@ -621,12 +615,13 @@ pub(crate) static PLANES: [std::sync::atomic::AtomicU64; 2] =
 /// Opt-in A/B env flag (`LARP_LAZY_DEPTH_UAV_TWIN`, default ON unless `0|off|false|no`,
 /// `W14A-17`, `82-cal b1bbfdc`): defer depth-UAV colour twin allocation until a UAV view
 /// creation or UAV enhanced barrier actually needs it.
-pub(crate) fn lazy_depth_uav_twin() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| parse_lazy_depth_uav_twin(std::env::var("LARP_LAZY_DEPTH_UAV_TWIN").ok().as_deref()))
+#[inline(always)]
+pub(crate) const fn lazy_depth_uav_twin() -> bool {
+    true
 }
 
 #[inline]
+#[cfg(test)]
 fn parse_lazy_depth_uav_twin(value: Option<&str>) -> bool {
     !matches!(
         value.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
@@ -2205,18 +2200,9 @@ fn textures() -> TextureTable {
     TextureTable(TEXTURES.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
-fn drop_evict() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = !std::env::var("LARP_PLACED_DROP_EVICT").is_ok_and(|v| {
-            matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
-        });
-        tracing::info!(
-            on,
-            "placed textures: retire views with last texture owner (LARP_PLACED_DROP_EVICT)"
-        );
-        on
-    })
+#[inline(always)]
+const fn drop_evict() -> bool {
+    true
 }
 
 /// Locks the live texture object set so deferred bindless paging retries can
@@ -4949,13 +4935,9 @@ static PLACED_TEXTURES: std::sync::Mutex<std::collections::BTreeMap<(u64, [u32; 
 /// Evicts placed-texture entries from [`PLACED_TEXTURES`] when their backing
 /// streaming-arena range is unmapped (`20-tequila` `e0120c4`, default on;
 /// `0`/`off` disables).
-fn unmap_evict() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    crate::perf_flags::env_bool(
-        &ON,
-        "LARP_PLACED_UNMAP_EVICT",
-        "placed textures of unmapped memory evicted",
-    )
+#[inline(always)]
+const fn unmap_evict() -> bool {
+    true
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

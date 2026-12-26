@@ -401,9 +401,7 @@ fn amd_whole_allotments_for(is_amd: bool, on_wine: bool, physical_ram: u64, env:
 fn amd_whole_allotments(host: &crate::host::Host, physical_ram: u64) -> bool {
     static ENV: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     let env = ENV.get_or_init(|| {
-        std::env::var("LARP_AMD_WHOLE_ALLOTMENTS")
-            .ok()
-            .or_else(|| std::env::var("RAVANA_AMD_WHOLE_ALLOTMENTS").ok())
+        std::env::var("LARP_AMD_WHOLE_ALLOTMENTS").ok()
     });
     amd_whole_allotments_for(host.is_amd(), crate::host::on_wine(), physical_ram, env.as_deref())
 }

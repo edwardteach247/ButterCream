@@ -6553,7 +6553,7 @@ fn parse_shadow_radix(val: Option<&str>) -> bool {
 fn init_shadow_radix_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let on = *ON.get_or_init(|| {
-        let on = parse_shadow_radix(std::env::var("LARP_SHADOW_RADIX").ok().as_deref());
+        let on = true;
         tracing::info!(
             on,
             "shadow: lock-free 48-bit ShadowDir radix page directory + CPU EBR (LARP_SHADOW_RADIX)"
@@ -9947,14 +9947,8 @@ impl Default for SentPages {
 /// is active for non-direct buffer-object uploads (`LARP_SHADOW_CRC_SKIP`, default ON;
 /// `0|off|false|no` falls back to legacy `LARP_OBJECT_PAGES` fingerprints for A/B).
 #[inline(always)]
-fn shadow_crc_skip() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        !matches!(
-            std::env::var("LARP_SHADOW_CRC_SKIP").ok().as_deref().map(str::trim),
-            Some("0" | "off" | "OFF" | "false" | "FALSE" | "no" | "NO")
-        )
-    })
+const fn shadow_crc_skip() -> bool {
+    true
 }
 
 /// Hardware-accelerated 4x interleaved CRC-32C (`_mm_crc32_u64` runtime SSE4.2,

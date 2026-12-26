@@ -629,16 +629,9 @@ fn clamp_fits_enabled() -> bool {
 /// Default ON (`LARP_INDIRECT_SINGLE_RECORD=0` disables): specializes
 /// `records == 1` indirect clamps with `[numthreads(1, 1, 1)]` to drop
 /// groupshared reduction and both group barriers (`02-larpcity #514`).
-fn single_record_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = parse_bool_default_on(std::env::var("LARP_INDIRECT_SINGLE_RECORD").ok().as_deref());
-        tracing::info!(
-            on,
-            "indirect: single-record [numthreads(1,1,1)] clamp PSO (LARP_INDIRECT_SINGLE_RECORD)"
-        );
-        on
-    })
+#[inline(always)]
+const fn single_record_enabled() -> bool {
+    true
 }
 
 #[inline]
@@ -950,18 +943,9 @@ pub(crate) fn set_output_size(width: u32, height: u32) {
 }
 
 /// Whether `LARP_SMART_SPLIT` (Atlas Loom C53) is active (default ON; `=0` disables).
-pub(crate) fn smart_split() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = !std::env::var("LARP_SMART_SPLIT").is_ok_and(|v| {
-            matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
-        });
-        tracing::info!(
-            on,
-            "indirect: resolution-aware smart split & clamp elision (LARP_SMART_SPLIT, Atlas Loom C53)"
-        );
-        on
-    })
+#[inline(always)]
+pub(crate) const fn smart_split() -> bool {
+    true
 }
 
 /// Number of `max_1d_groups`-group parts needed for `kind` at output `width x height`
@@ -2750,9 +2734,7 @@ pub(crate) fn mdei_compute_enabled() -> bool {
     #[cold]
     #[inline(never)]
     fn init() -> bool {
-        let on = !std::env::var("LARP_MDEI_COMPUTE").is_ok_and(|v| {
-            matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
-        });
+        let on = true;
         STATE.store(if on { 2 } else { 1 }, Relaxed);
         on
     }
@@ -5149,33 +5131,10 @@ pub(crate) struct ScopedBufferWrite {
 #[allow(dead_code)]
 #[inline(always)]
 pub(crate) fn mdei_pass_hoist_enabled() -> bool {
-    use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
     if !mdei_enabled() {
         return false;
     }
-    static STATE: AtomicU8 = AtomicU8::new(0);
-    let s = STATE.load(Relaxed);
-    if s != 0 {
-        return s == 2;
-    }
-    #[cold]
-    #[inline(never)]
-    fn init() -> bool {
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let on = *ON.get_or_init(|| {
-            let on = !std::env::var("LARP_MDEI_PASS_HOIST").is_ok_and(|v| {
-                matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
-            });
-            tracing::info!(
-                on,
-                "indirect: render-pass-boundary hoisted MDEI gather (LARP_MDEI_PASS_HOIST, V5-D3)"
-            );
-            on
-        });
-        STATE.store(if on { 2 } else { 1 }, Relaxed);
-        on
-    }
-    init()
+    true
 }
 
 /// Reason [`PassGatherBatch::push_run`] rejected a deferred gather request.

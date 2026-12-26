@@ -78,9 +78,9 @@ fn crc_check_on() -> bool {
 /// `DILIH_DSTORAGE_HIT_DIRECT`, 0d6870a78): a hit whose destination is a
 /// transient buffer of ours is read straight into it, its CRC checked on
 /// the bytes there, instead of into a buffer and copied.
-pub(crate) fn direct() -> bool {
-    static DIRECT: OnceLock<bool> = OnceLock::new();
-    *DIRECT.get_or_init(|| std::env::var_os("LARP_DSTORAGE_HIT_DIRECT").is_none_or(|v| v != "0"))
+#[inline(always)]
+pub(crate) const fn direct() -> bool {
+    true
 }
 
 const MAGIC: &[u8; 16] = b"larp dstorage\0\0\0";

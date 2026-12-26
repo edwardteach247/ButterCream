@@ -14,54 +14,16 @@
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
-struct Gate {
-    val: AtomicU8,
-    once: OnceLock<bool>,
-    var: &'static str,
-    label: &'static str,
-}
-
-impl Gate {
-    const fn new(var: &'static str, label: &'static str) -> Self {
-        Self {
-            val: AtomicU8::new(0),
-            once: OnceLock::new(),
-            var,
-            label,
-        }
-    }
-
-    #[inline(always)]
-    fn on(&self) -> bool {
-        match self.val.load(Ordering::Relaxed) {
-            2 => true,
-            1 => false,
-            _ => self.init(),
-        }
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn init(&self) -> bool {
-        let v = crate::perf_flags::env_bool(&self.once, self.var, self.label);
-        self.val.store(if v { 2 } else { 1 }, Ordering::Relaxed);
-        v
-    }
-}
-
-static STAGE_ELIDE: Gate = Gate::new("LARP_W4_STAGE_ELIDE", "wave4 stage/stand_idle elision");
-static GUEST_READ_FAST: Gate = Gate::new("LARP_W4_GUEST_READ_FAST", "wave4 fast AVX2 sub-64B guest read");
-
-/// Stage / `stand_idle` elision switch (default ON; `LARP_W4_STAGE_ELIDE=0` disables).
+/// Stage / `stand_idle` elision (baked-in ON; NS3-0.6 pruned Wave 4 switch).
 #[inline(always)]
-pub(crate) fn stage_elide() -> bool {
-    STAGE_ELIDE.on()
+pub(crate) const fn stage_elide() -> bool {
+    true
 }
 
-/// Fast AVX2 guest-memory read switch (default ON; `LARP_W4_GUEST_READ_FAST=0` disables).
+/// Fast AVX2 guest-memory read (baked-in ON; NS3-0.6 pruned Wave 4 switch).
 #[inline(always)]
-pub(crate) fn guest_read_fast() -> bool {
-    GUEST_READ_FAST.on()
+pub(crate) const fn guest_read_fast() -> bool {
+    true
 }
 
 /// Returns `true` if a shader stage is `stand_idle` (carries no user-data
