@@ -137,17 +137,19 @@ const SMALL_CARD_THRESHOLD: u64 = 10 << 30;
 static HELD_FIT_HITS: AtomicU64 = AtomicU64::new(0);
 static HELD_FIT_MISSES: AtomicU64 = AtomicU64::new(0);
 
-fn decide_held_fit(env: Option<&str>, compact_chunks: bool, ultra_low_vram: bool) -> bool {
+fn decide_held_fit(env: Option<&str>, compact_chunks: bool) -> bool {
     match env.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
         Some("1" | "on" | "true" | "yes") => true,
         Some("0" | "off" | "false" | "no") => false,
-        _ => compact_chunks || ultra_low_vram,
+        _ => compact_chunks,
     }
 }
 
 /// Prefer already-mapped `1 MiB` sparse geometry chunks before allocating fresh
-/// chunks (`LARP_PIECES_HELD_FIT=0|1`). Auto-enabled on `ultra_low_vram`
-/// (`<= 4,608 MiB`) and whenever `LARP_CHUNK_COMPACT=1`, with zero chunk moves.
+/// chunks (`LARP_PIECES_HELD_FIT=0|1`). Defaults OFF on `tight_dxr_vram` and
+/// `ultra_low_vram` (where `compact::chunks()` runs `4 MiB / 16f` compaction
+/// without `held_fit`); still enabled when `LARP_CHUNK_COMPACT=1` or
+/// `LARP_PIECES_HELD_FIT=1` is passed explicitly.
 fn held_fit_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     if let Some(&on) = ON.get() {
@@ -155,21 +157,16 @@ fn held_fit_enabled() -> bool {
     }
     let compact = crate::compact::chunks_explicit_on();
     let env = std::env::var("LARP_PIECES_HELD_FIT").ok();
-    let cached = crate::cardmem::cached_figures();
-    if cached.is_none() && crate::host::host_if_initialized().is_none() {
-        return decide_held_fit(env.as_deref(), compact, false);
+    if crate::cardmem::cached_figures().is_none() && crate::host::host_if_initialized().is_none() {
+        return decide_held_fit(env.as_deref(), compact);
     }
-    let ultra_low_vram = cached
-        .or_else(crate::cardmem::figures)
-        .is_some_and(|f| crate::texheap::is_ultra_low_vram_budget(f.budget));
     *ON.get_or_init(|| {
-        let on = decide_held_fit(env.as_deref(), compact, ultra_low_vram);
+        let on = decide_held_fit(env.as_deref(), compact);
         if on || env.is_some() {
             tracing::info!(
                 on,
                 compact,
-                ultra_low_vram,
-                "pieces: held_fit enabled (LARP_PIECES_HELD_FIT=0 disables)"
+                "pieces: held_fit configured (LARP_PIECES_HELD_FIT=0|1 overrides)"
             );
         }
         on
@@ -3880,11 +3877,10 @@ mod tests {
         assert_eq!(parse_chunk_bytes(Some("4"), 8 << 30, true), 4 << 20);
         assert_eq!(parse_chunk_bytes(Some("8"), 12 << 30, false), 8 << 20);
         assert_eq!(parse_chunk_bytes(Some("3"), 8 << 30, false), 1 << 20);
-        assert!(decide_held_fit(None, false, true));
-        assert!(decide_held_fit(None, true, false));
-        assert!(!decide_held_fit(None, false, false));
-        assert!(!decide_held_fit(Some("0"), true, true));
-        assert!(decide_held_fit(Some("1"), false, false));
+        assert!(!decide_held_fit(None, false));
+        assert!(decide_held_fit(None, true));
+        assert!(!decide_held_fit(Some("0"), true));
+        assert!(decide_held_fit(Some("1"), false));
     }
 
     #[test]

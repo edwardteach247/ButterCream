@@ -1,11 +1,12 @@
 //! Video-memory chunk heap compaction (port of `larpcity/larp#5692` &
 //! `Mangrove VIr c9bf210`, GPL-3.0).
 //!
-//! Default-ON on `tight_dxr_vram` GPUs (`<= 8.5 GiB` DXR/RT-capable; e.g. RTX
-//! 5060 / 5060 Ti 8 GB) via `crate::sparse::moves` (`4 MiB` cap every `16`
-//! frames, without enabling `pieces::held_fit`); `LARP_CHUNK_COMPACT=0` is the
-//! 1-release burn-in kill-switch and `LARP_CHUNK_COMPACT=1` opts in on other
-//! GPUs (also enabling `pieces::held_fit` unless `LARP_PIECES_HELD_FIT=0`).
+//! Default-ON on `tight_dxr_vram` (`<= 8.5 GiB` DXR/RT-capable; e.g. RTX 5060 /
+//! 5060 Ti 8 GB) and `ultra_low_vram` (`<= 4.5 GiB` budget; e.g. GTX 970M 3 GB)
+//! GPUs via `crate::sparse::moves` (`4 MiB` cap every `16` frames, without
+//! enabling `pieces::held_fit`); `LARP_CHUNK_COMPACT=0` is the 1-release
+//! burn-in kill-switch and `LARP_CHUNK_COMPACT=1` opts in on other GPUs (also
+//! enabling `pieces::held_fit` unless `LARP_PIECES_HELD_FIT=0`).
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
@@ -19,8 +20,8 @@ fn parse_tristate(val: Option<&str>) -> Option<bool> {
     }
 }
 
-fn decide_chunks(env: Option<bool>, tight_dxr_vram: bool) -> bool {
-    env.unwrap_or(tight_dxr_vram)
+fn decide_chunks(env: Option<bool>, tight_dxr_vram: bool, ultra_low_vram: bool) -> bool {
+    env.unwrap_or(tight_dxr_vram || ultra_low_vram)
 }
 
 fn env_override() -> Option<bool> {
@@ -30,14 +31,16 @@ fn env_override() -> Option<bool> {
 
 /// True only when the user explicitly passed `LARP_CHUNK_COMPACT=1` (preserves
 /// legacy opt-in coupling to `pieces::held_fit` without turning it on for the
-/// `tight_dxr_vram` default, where `held_fit` regressed load time and pinning).
+/// `tight_dxr_vram` / `ultra_low_vram` defaults, where `held_fit` regressed
+/// load time and pinning or was neutral while compaction carried the win).
 pub(crate) fn chunks_explicit_on() -> bool {
     env_override() == Some(true)
 }
 
-/// `LARP_CHUNK_COMPACT` (default-ON on `tight_dxr_vram` `<= 8.5 GiB` DXR GPUs;
-/// `=0` kill-switch disables, `=1` opts in on larger/non-DXR GPUs).
-/// Does not latch before `cardmem`/`Host` initialize so tier detection is exact.
+/// `LARP_CHUNK_COMPACT` (default-ON on `tight_dxr_vram` `<= 8.5 GiB` DXR and
+/// `ultra_low_vram` `<= 4.5 GiB` GPUs; `=0` kill-switch disables, `=1` opts in
+/// on larger/non-DXR GPUs). Does not latch before `cardmem`/`Host` initialize
+/// so tier detection is exact.
 pub(crate) fn chunks() -> bool {
     if let Some(v) = env_override() {
         return v;
@@ -51,12 +54,23 @@ pub(crate) fn chunks() -> bool {
     }
     *ON.get_or_init(|| {
         let tight = crate::heaps::is_tight_dxr_vram();
-        if tight {
+        let ultra = crate::cardmem::cached_figures()
+            .or_else(crate::cardmem::figures)
+            .is_some_and(|f| crate::texheap::is_ultra_low_vram_budget(f.budget));
+        let on = decide_chunks(None, tight, ultra);
+        if on {
+            let tier = match (tight, ultra) {
+                (true, true) => "tight_dxr_vram+ultra_low_vram",
+                (true, false) => "tight_dxr_vram",
+                (false, true) => "ultra_low_vram",
+                (false, false) => unreachable!(),
+            };
             tracing::info!(
-                "compact: sparse chunk compaction enabled on tight_dxr_vram (4 MiB / every 16 frames; LARP_CHUNK_COMPACT=0 disables)"
+                tier,
+                "compact: sparse chunk compaction enabled (4 MiB / every 16 frames; LARP_CHUNK_COMPACT=0 disables)"
             );
         }
-        tight
+        on
     })
 }
 
@@ -158,15 +172,17 @@ mod tests {
     }
 
     #[test]
-    fn chunk_compaction_defaults_on_only_for_tight_dxr_vram() {
+    fn chunk_compaction_defaults_on_for_tight_dxr_and_ultra_low_vram() {
         assert_eq!(parse_tristate(None), None);
         assert_eq!(parse_tristate(Some("0")), Some(false));
         assert_eq!(parse_tristate(Some("off")), Some(false));
         assert_eq!(parse_tristate(Some("1")), Some(true));
         assert_eq!(parse_tristate(Some("true")), Some(true));
-        assert!(!decide_chunks(None, false));
-        assert!(decide_chunks(None, true));
-        assert!(!decide_chunks(Some(false), true));
-        assert!(decide_chunks(Some(true), false));
+        assert!(!decide_chunks(None, false, false));
+        assert!(decide_chunks(None, true, false));
+        assert!(decide_chunks(None, false, true));
+        assert!(decide_chunks(None, true, true));
+        assert!(!decide_chunks(Some(false), true, true));
+        assert!(decide_chunks(Some(true), false, false));
     }
 }
