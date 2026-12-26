@@ -623,6 +623,7 @@ struct ShardGcPlan {
 ///   when kept bytes still exceed `budget_bytes`, sparsest then oldest first, capped at
 ///   `LIB_GC_MAX_SPARSE_EVICT_KEYS` live keys per session so fragmented shards self-compact
 ///   without triggering a cold-compile storm.
+#[cfg(test)]
 fn plan_shard_gc(
     prev: &ShardEpochLedger,
     shards: &[ShardGcInfo],
@@ -1787,6 +1788,7 @@ impl PackVault {
 
         let entries = index.len();
         if entries > 0 {
+            crate::cache_gc::note_indexed_batch_with_sizes(index.iter().map(|(&k, e)| (k, e.len)));
             tracing::info!(
                 entries,
                 mb = format_args!("{:.1}", valid_len as f64 / (1024.0 * 1024.0)),
@@ -5793,8 +5795,14 @@ fn say(at: &str) {
                 p.packfile_index_hits.load(Relaxed),
             )
         });
-    let (stream_prewarm_chunks, stream_prewarm_hashes, stream_prewarm_queued) =
-        super::make::stream_prewarm_stats();
+    let (
+        stream_prewarm_chunks,
+        stream_prewarm_hashes,
+        stream_prewarm_queued,
+        stream_prewarm_materialized,
+        stream_prewarm_resident,
+        stream_prewarm_skipped_budget,
+    ) = super::make::stream_prewarm_stats_full();
     let cache_gc_indexed = crate::cache_gc::indexed_binary_count();
     let (recent_runs_in, recent_runs_kept, recent_runs_dropped, recent_run_id) =
         super::recent::stats();
@@ -5835,6 +5843,9 @@ fn say(at: &str) {
         stream_prewarm_chunks,
         stream_prewarm_hashes,
         stream_prewarm_queued,
+        stream_prewarm_materialized,
+        stream_prewarm_resident,
+        stream_prewarm_skipped_budget,
         cache_gc_indexed,
         recent_runs_in,
         recent_runs_kept,

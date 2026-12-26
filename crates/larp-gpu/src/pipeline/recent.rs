@@ -148,7 +148,7 @@ impl Recent {
             let file = out.into_inner()?;
             file.sync_data()?;
             drop(file);
-            std::fs::rename(&tmp, &target)
+            super::manifest::rename_retried(&tmp, &target)
         })();
         if write_res.is_err() {
             let _ = std::fs::remove_file(&tmp);
@@ -201,6 +201,10 @@ pub(crate) fn note_used(dir: &Path, keys: &[String]) {
     if keys.is_empty() {
         return;
     }
+    // Trigger stream-ahead PSO prewarm for sibling permutations of newly drawn keys
+    // without holding `RECENT` or `SHARED` locks (`FN2-GFX.4` Part 2), even when
+    // `LARP_RECENT_RUNS=0` disables the rolling preload window.
+    let _ = super::make::queue_stream_prewarm_for_keys(keys);
     let Some(runs) = runs() else {
         return;
     };
@@ -208,9 +212,6 @@ pub(crate) fn note_used(dir: &Path, keys: &[String]) {
         let res = recent.used(dir, keys, runs);
         (res, recent.now.len(), recent.last.saturating_add(1))
     });
-    // Trigger stream-ahead PSO prewarm for sibling permutations of newly drawn keys
-    // without holding `RECENT` or `SHARED` locks (`FN2-GFX.4` Part 2).
-    let _ = super::make::queue_stream_prewarm_for_keys(keys);
     match res {
         (Ok(true), drawn, run) => {
             LAST_RUN.store(run, Ordering::Relaxed);
