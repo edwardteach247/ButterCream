@@ -1008,10 +1008,10 @@ unsafe fn table_written(t: &HeapEvents, of: &Instances) {
 /// `gbuf_material_rebuild_texture_indices_q`), by the material each was
 /// passed, one entry per setter. A setter that replaces a stamped instance
 /// stores the new handle before it fills the new instance
-/// (set_texture_index: handle @0x144F66A7D, copy of the old table
-/// @0x144F66A8E, the slot @0x144F66A2D; rebuild: handle @0x14249A909, the
-/// table @0x14249A929; set_cb_param: handle @0x144F969E6, the block
-/// @0x144F96A0A), and one that finds the instance unstamped writes it in
+/// (set_texture_index: handle @title+0x4F66A7D, copy of the old table
+/// @title+0x4F66A8E, the slot @title+0x4F66A2D; rebuild: handle @title+0x249A909, the
+/// table @title+0x249A929; set_cb_param: handle @title+0x4F969E6, the block
+/// @title+0x4F96A0A), and one that finds the instance unstamped writes it in
 /// place; neither holds anything against a bind. A bind in between binds
 /// and stamps the handle as it then stands, and the bytes the bind's detour
 /// took are of an instance still being written. The card reads them when

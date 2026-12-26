@@ -229,8 +229,8 @@ fn links_in(pool: &Pool, at: u16, links: &[u16]) -> Walk {
 /// first block of `size` or more, or the sentinel. The loop compares the
 /// sign-extended link with the zero-extended sentinel; the first test is
 /// of 16 bits. On the block found the title links the owner in before it
-/// (the block's `addr_prev`, 0x1426268A5) and, on an exact fit, takes the
-/// block out of both lists (its `addr_next`, 0x1426268BF, and its free
+/// (the block's `addr_prev`, title+0x26268A5) and, on an exact fit, takes the
+/// block out of both lists (its `addr_next`, title+0x26268BF, and its free
 /// links in `sub_1426268F0`).
 fn first_fit(pool: &Pool, size: u32) -> Walk {
     let Some(head) = pool.node(pool.head) else {
@@ -258,8 +258,8 @@ fn first_fit(pool: &Pool, size: u32) -> Walk {
 /// `sub_142626930(owner, size)`'s walk: from the sentinel's `free_prev`
 /// back to the head, the last block of `size` or more. On the block found
 /// the title links the owner in after it (the block's `addr_next`,
-/// 0x1426269A3) and, on an exact fit, takes the block out of both lists
-/// (its `addr_prev`, 0x1426269B9, and its free links in `sub_1426268F0`).
+/// title+0x26269A3) and, on an exact fit, takes the block out of both lists
+/// (its `addr_prev`, title+0x26269B9, and its free links in `sub_1426268F0`).
 fn last_fit(pool: &Pool, size: u32) -> Walk {
     let Some(sentinel) = pool.node(pool.sentinel) else {
         return Walk::Off { index: pool.sentinel, after: None };
@@ -285,7 +285,7 @@ fn last_fit(pool: &Pool, size: u32) -> Walk {
 
 /// The free-block node `sub_140AD5100` takes for the block it frees when
 /// neither neighbour is free: the first of size 0 from the first
-/// free-block node on (0x140AD51B0; the search does not skip the head or
+/// free-block node on (title+0x0AD51B0; the search does not skip the head or
 /// the sentinel), else where the search ends.
 fn spare(pool: &Pool) -> u16 {
     let first = usize::from(pool.first_free);
@@ -296,7 +296,7 @@ fn spare(pool: &Pool) -> u16 {
 
 /// `sub_140AD5100(owner)`'s walk: none if the node is not linked or an
 /// address neighbour is a free block (it merges instead; with both free,
-/// the second merge, `sub_140AD52F0` at 0x140AD532D, takes the next
+/// the second merge, `sub_140AD52F0` at title+0x0AD532D, takes the next
 /// block's `addr_next` and `free_next`); else an unused free-block node
 /// for the block ([`spare`]), then a walk from its `addr_prev` back past
 /// owner nodes to the free block or the head the new block is linked in

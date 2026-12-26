@@ -21,6 +21,7 @@ use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use iced_x86::{Decoder, DecoderOptions, FlowControl};
+use larp_loader::larp_titledb::{SymbolId, TitleDb};
 use larp_pe::ImageInfo;
 
 const PSO_LOOKUP_RVA: usize = 0x00b5_a5d0;
@@ -1274,12 +1275,23 @@ fn install_div4_patch(base: usize) {
         0x48, 0x8B, 0x05, 0xB0, 0xE7, 0x07, 0x05,
         0x48, 0x89, 0x4C, 0x24, 0x3C,
     ];
+    let db = TitleDb::retail_1_0_2_1();
+    let (Some(fmt_chk), Some(pre_win), Some(post_win), Some(helper), Some(fmt_stride)) = (
+        db.resolve(base, SymbolId::RageDiv4FormatCheck),
+        db.resolve(base, SymbolId::RageDiv4PreWindow),
+        db.resolve(base, SymbolId::RageDiv4PostWindow),
+        db.resolve(base, SymbolId::RageDiv4Helper),
+        db.resolve(base, SymbolId::RageDiv4FmtStrideEntry),
+    ) else {
+        tracing::warn!("rage_opt: div4 patch skipped (TitleDb symbol missing)");
+        return;
+    };
     let checks_ok = unsafe {
-        std::slice::from_raw_parts((base + 0x04d9_f28e) as *const u8, 2) == [0xB1, 0x27]
-            && std::slice::from_raw_parts((base + 0x04d9_f2da) as *const u8, PRE_DIV_WINDOW.len()) == PRE_DIV_WINDOW
-            && std::slice::from_raw_parts((base + 0x04d9_f2fb) as *const u8, POST_DIV_WINDOW.len()) == POST_DIV_WINDOW
-            && std::slice::from_raw_parts((base + 0x04d9_f3c0) as *const u8, HELPER_4D9F3C0.len()) == HELPER_4D9F3C0
-            && ((base + 0x061e_d5b8 + 0x26 * 4) as *const u32).read_unaligned() == 32
+        std::slice::from_raw_parts(fmt_chk as *const u8, 2) == [0xB1, 0x27]
+            && std::slice::from_raw_parts(pre_win as *const u8, PRE_DIV_WINDOW.len()) == PRE_DIV_WINDOW
+            && std::slice::from_raw_parts(post_win as *const u8, POST_DIV_WINDOW.len()) == POST_DIV_WINDOW
+            && std::slice::from_raw_parts(helper as *const u8, HELPER_4D9F3C0.len()) == HELPER_4D9F3C0
+            && (fmt_stride as *const u32).read_unaligned() == 32
     };
     if !checks_ok {
         tracing::warn!("rage_opt: div4 patch skipped (context/helper/table verification mismatch)");
@@ -1346,7 +1358,12 @@ fn install_fast_tanf(base: usize) {
         tracing::info!("rage_opt: fast tanf disabled (LARP_FAST_TANF=0)");
         return;
     }
-    let jmp_check = unsafe { std::slice::from_raw_parts((base + 0x05f4_0840) as *const u8, 6) };
+    let db = TitleDb::retail_1_0_2_1();
+    let Some(thunk_addr) = db.resolve(base, SymbolId::RageTanfThunk) else {
+        tracing::warn!("rage_opt: fast tanf skipped (TitleDb symbol missing)");
+        return;
+    };
+    let jmp_check = unsafe { std::slice::from_raw_parts(thunk_addr as *const u8, 6) };
     if jmp_check != [0xFF, 0x25, 0xCA, 0x3E, 0x85, 0x00] {
         tracing::warn!("rage_opt: fast tanf skipped (0x5f40840 thunk mismatch)");
         return;

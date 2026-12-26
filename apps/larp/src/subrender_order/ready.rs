@@ -5,14 +5,14 @@
 //! A task's list may depend on something (its first word: a counter the
 //! title makes negative, `sub_140005940`, when the thing is done; a thread
 //! that steps it up and finds it above zero waits on the kernel object beside
-//! it, `0x1443C42E6`). The title's thread takes the ring's next task first
+//! it, `title+0x43C42E6`). The title's thread takes the ring's next task first
 //! and waits afterwards, so it stands still with a task while others that
 //! could run lie in the ring. With the longest first that is worse than as
 //! queued: the longest of the tasks that depend on something are taken at the
 //! row's begin.
 //!
 //! When `LARP_LF_RING=0` (stock `RING_LOCK` path), the thread's taking of the
-//! ring's lock (`0x1443C42AC`) is replaced here (`lock_and_look`). Under the
+//! ring's lock (`title+0x43C42AC`) is replaced here (`lock_and_look`). Under the
 //! lock the ring's first task is looked at: if it can run, all is as before.
 //! If not, the first one in the ring's order that can, and that is in reach of
 //! the hand-over places (`super::REACH`), is put before it, keeping relative
@@ -35,7 +35,7 @@ use super::{BASE, COUNT, LOCK, REACH, RING, RING_LEN, TAKEN, TASK, TASKS, UNLOCK
 
 /// The call with which a thread takes the ring's lock to take a task.
 const TAKE_CALL: usize = 0x043c_42ac;
-/// Title wait helper (`0x1402a1be0`) for `LARP_RECORD_WAITS_APART`.
+/// Title wait helper (`title+0x02a1be0`) for `LARP_RECORD_WAITS_APART`.
 const WAIT: usize = 0x002a_1be0;
 /// How long a thread that finds no task that can run looks again before it
 /// takes one that cannot.
@@ -50,7 +50,7 @@ static MAKING: AtomicBool = AtomicBool::new(false);
 static CHECKING: AtomicBool = AtomicBool::new(false);
 /// Tasks are taken by whether they can run (`lock_and_look` or `LF_RING`).
 static TAKING: AtomicBool = AtomicBool::new(false);
-/// Whether `ready` replaced `TAKE_CALL` (`0x1443C42AC`) on the `RING_LOCK` path.
+/// Whether `ready` replaced `TAKE_CALL` (`title+0x43C42AC`) on the `RING_LOCK` path.
 static OWNS_TAKE_CALL: AtomicBool = AtomicBool::new(false);
 
 /// Returns `true` when `ready` installed `lock_and_look` at `0x043C_42AC`
@@ -313,7 +313,7 @@ fn say(when: &str) {
 
 /// `LARP_RECORD_WAITS_APART=1` (off by default): phase 90 (`+0x527B80`)
 /// goes through up to 56 things registered for it (`+0x32B500`) and waits for
-/// the counter of each, at +20h, before it uses it (`0x140527B99`).
+/// the counter of each, at +20h, before it uses it (`title+0x0527B99`).
 const WAIT_CALL: usize = 0x0052_7bcd;
 const PHASE_90: u64 = 0x0052_7b80;
 /// How many are registered, and the pointers to them.
@@ -504,7 +504,7 @@ pub(super) unsafe fn install(base: usize, lf_active: bool) {
                     OWNS_TAKE_CALL.store(true, Relaxed);
                 } else {
                     tracing::warn!(
-                        "LARP_RECORD_READY: the call at 0x1443c42ac not replaced: the tasks are taken without regard to what they depend on"
+                        "LARP_RECORD_READY: the call at title+0x43c42ac not replaced: the tasks are taken without regard to what they depend on"
                     );
                 }
                 ok

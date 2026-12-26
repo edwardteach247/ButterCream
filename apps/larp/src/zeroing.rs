@@ -9,6 +9,7 @@
 //! eliminates ~2,000 `#UD` VEH faults/frame across both guest and `larp-recomp` callers!
 
 use std::sync::OnceLock;
+use larp_loader::larp_titledb::{SymbolId, TitleDb};
 
 /// Build 1.0.2.1 RVA of the `clzero` context-zeroing helper (also called by
 /// `rage_opt.rs` and `larp-recomp/src/render.rs`).
@@ -62,7 +63,7 @@ extern "win64" fn zero_ctx_no_clzero(ctx: *mut u8) {
     }
 }
 
-/// Installs the Intel `!has_clzero()` detour at `base + 0x4E8_AA10` when the host CPU
+/// Installs the Intel `!has_clzero()` detour at `SymbolId::ZeroCtxClzero` when the host CPU
 /// lacks `CLZERO` (or when explicitly forced via `LARP_INTEL_ZEROING=1`). No-op on AMD.
 ///
 /// # Safety
@@ -83,11 +84,18 @@ pub unsafe fn install(base: usize, info: &larp_pe::ImageInfo) {
     let Some(text) = info.sections.iter().find(|s| s.name.eq_ignore_ascii_case(".text")) else {
         return;
     };
+    let db = TitleDb::retail_1_0_2_1();
+    let Some(rva) = db.rva(SymbolId::ZeroCtxClzero).map(|v| v as usize) else {
+        return;
+    };
     let text_end = (text.rva as usize).saturating_add(text.virtual_size as usize);
-    if ZERO_CTX_RVA < text.rva as usize || ZERO_CTX_RVA + 128 > text_end {
+    if rva < text.rva as usize || rva + 128 > text_end {
         return;
     }
-    let site = (base + ZERO_CTX_RVA) as *mut u8;
+    let Some(site_addr) = db.resolve(base, SymbolId::ZeroCtxClzero) else {
+        return;
+    };
+    let site = site_addr as *mut u8;
     // Verify `0F 01 FC` (`clzero`) appears inside the function body before detouring.
     let window = unsafe { std::slice::from_raw_parts(site, 128) };
     if !window.windows(3).any(|w| w == [0x0F, 0x01, 0xFC]) {

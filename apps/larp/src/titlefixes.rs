@@ -427,7 +427,7 @@ mod null_guards {
     }
 
     // Guard 5: GC mark-object NULL / low-sentinel / tagged cell header guard (`+0x6e03d8`, GH #71, GH #72).
-    // In `gc_mark_obj` (`0x1406e0250`), the nursery branch (`+0x6e0299`) skips to the epilogue
+    // In `gc_mark_obj` (`title+0x06e0250`), the nursery branch (`+0x6e0299`) skips to the epilogue
     // (`+0x6e039a`) on `al & 0x02 != 0` and masks/stores on `al & 0x01 != 0`, whereas the old-gen
     // branch (`+0x6e02f8`) only checks `al & 0x01` and then re-reads `mov rax, [rsi]` at `+0x6e03d8`
     // before `mov rbx, [rax + 0x8]` with no low-address or tag-bit check.
@@ -581,7 +581,10 @@ mod null_guards {
         #[test]
         fn gc_mark_null_guard_stub_encoding_matches_offsets() {
             assert_eq!(GC_MARK_SITE + GC_MARK_CODE.len(), GC_MARK_RESUME);
-            let stub = gc_mark_stub(0x1122_3344_5566_7788, 0x1406_E03D_F, 0x1406_E039_A);
+            let test_base = 0x2000_0000usize;
+            let resume = test_base + GC_MARK_RESUME;
+            let epilogue = test_base + GC_MARK_EPILOGUE;
+            let stub = gc_mark_stub(0x1122_3344_5566_7788, resume, epilogue);
             assert_eq!(
                 &stub[0..19],
                 &[
@@ -599,8 +602,8 @@ mod null_guards {
             assert_eq!(&stub[33..35], &[0x48, 0xB8]);
             assert_eq!(u64::from_le_bytes(stub[35..43].try_into().unwrap()), 0x1122_3344_5566_7788);
             assert_eq!(&stub[43..47], &[0xF0, 0x48, 0xFF, 0x00]);
-            assert_eq!(u64::from_le_bytes(stub[25..33].try_into().unwrap()), 0x1406_E03D_F);
-            assert_eq!(u64::from_le_bytes(stub[53..61].try_into().unwrap()), 0x1406_E039_A);
+            assert_eq!(u64::from_le_bytes(stub[25..33].try_into().unwrap()), resume as u64);
+            assert_eq!(u64::from_le_bytes(stub[53..61].try_into().unwrap()), epilogue as u64);
             assert_eq!(gc_mark_null_skips(), 0);
         }
     }

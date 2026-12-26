@@ -1,21 +1,21 @@
 //! `V3-2.1` — Multi-threaded parallelization & software prefetching of `phase 78`
-//! (`0x143261FD0`, RT visibility / instance-gather & material staging, `~5.4 ms/f`).
+//! (`title+0x3261FD0`, RT visibility / instance-gather & material staging, `~5.4 ms/f`).
 //!
-//! Full `.pdata`-exact static closure + live anatomy proved `0x143261FD0` has:
+//! Full `.pdata`-exact static closure + live anatomy proved `title+0x3261FD0` has:
 //! - 0 indirect jumps across all 12 cloned regions (`~95 KiB` per worker) covering
-//!   `0x143261FD0..0x14326C771` and every transitive callee touching the static
-//!   scratch structs `[0x14840DCD0 .. 0x1484207B0)` or `d918` / `647e` / `644c` / `dc54`.
-//! - Static `atFixedArray` scratch `[0x14840DCD0 .. 0x1484207B0)` (~76.5 KiB):
+//!   `title+0x3261FD0..title+0x326C771` and every transitive callee touching the static
+//!   scratch structs `[title+0x840DCD0 .. title+0x84207B0)` or `d918` / `647e` / `644c` / `dc54`.
+//! - Static `atFixedArray` scratch `[title+0x840DCD0 .. title+0x84207B0)` (~76.5 KiB):
 //!   constructor-initialized capacities are snapshotted once on first entry into each
 //!   worker's private 128 KiB data slice.
-//! - Three early-read-before-bump GPU staging arrays (`0x14840D918`, `0x14840647E`,
-//!   `0x14840644C`) partitioned cleanly across workers (100% lock-free).
-//! - One contiguous 72-byte staging array (`0x14840DC54`, 11 sites) atomized in place
+//! - Three early-read-before-bump GPU staging arrays (`title+0x840D918`, `title+0x840647E`,
+//!   `title+0x840644C`) partitioned cleanly across workers (100% lock-free).
+//! - One contiguous 72-byte staging array (`title+0x840DC54`, 11 sites) atomized in place
 //!   with lock-free `lock xadd`.
-//! - Low-frequency shared mutators (`0x144E93BD0`, `0x140291A00`, `0x14503B340`,
-//!   `0x14326BE60`, `0x14840D894`, `0x14840647A`, `0x14840647C`, `0x14840DB10`, and
+//! - Low-frequency shared mutators (`title+0x4E93BD0`, `title+0x0291A00`, `title+0x503B340`,
+//!   `title+0x326BE60`, `title+0x840D894`, `title+0x840647A`, `title+0x840647C`, `title+0x840DB10`, and
 //!   9 external helpers) serialized via zero-stack-shift Win64 spinlock wrappers.
-//! - Software prefetching (`prefetcht0`) 4 entries ahead at `0x1432626FF` attacks the
+//! - Software prefetching (`prefetcht0`) 4 entries ahead at `title+0x32626FF` attacks the
 //!   `CPI = 29.10` entity-pointer-chase stall measured by AMD uProf.
 //! - `LARP_P78_PARALLEL=0` disables cleanly (zero-overhead stock fallback).
 
@@ -26,6 +26,7 @@ use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicUsize
 use std::sync::OnceLock;
 
 use iced_x86::{Decoder, DecoderOptions, FlowControl, Instruction, OpKind};
+use larp_loader::larp_titledb::{SymbolId, TitleDb};
 use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
 use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READ, VirtualProtect};
 use windows_sys::Win32::System::Threading::{
@@ -43,11 +44,11 @@ const BUILD_1021: &str = "b99f876b74d4a77f";
 // points to `&buckets[1]` (`b0 + 0x460`, confirmed across all runs: `nb=3`, `c0=b0+0x460`,
 // `c1=0`, `c2=0`), so the `b0_child == 0` guard never dispatched work to it. Overlapping `b1`
 // concurrently with `b0` is unsafe:
-// - `0x144E93BD0` (`FN_BUCKET_APPEND`, `0x144E93C39` -> `0x144E940B5`) recursively appends
-//   forwarded instances from `b0` into `b0->+0xE0` (`b1`), so `b1`'s epilogue (`0x143265E57`,
+// - `title+0x4E93BD0` (`FN_BUCKET_APPEND`, `title+0x4E93C39` -> `title+0x4E940B5`) recursively appends
+//   forwarded instances from `b0` into `b0->+0xE0` (`b1`), so `b1`'s epilogue (`title+0x3265E57`,
 //   scanning `b1+0x38[0..b1+0x10C]` outside `LOCK_BUCKET`) would race with `W0..W3`'s appends.
-// - `0x1406A8870` (`R_H1`, `0x1406AB0FB..0x1406AB112`) executes an unlocked
-//   `inc dword ptr [b1+0x110]` while `0x143262946..0x143262970` compares `[b1+0x110]` against
+// - `title+0x06A8870` (`R_H1`, `title+0x06AB0FB..title+0x06AB112`) executes an unlocked
+//   `inc dword ptr [b1+0x110]` while `title+0x3262946..title+0x3262970` compares `[b1+0x110]` against
 //   `[b1+0x330]`.
 // Overlapping `b2` alone (`0.03–0.09 ms/f`) does not justify an extra `ABOVE_NORMAL` thread,
 // 2 MiB stack, 128 KiB `DATA_SLAB`, ~98 KiB `CODE_SLAB`, per-dispatch futex wake, and 20% slice
@@ -102,11 +103,11 @@ const R_H14_START: usize = 0x0326_B1E0; // SwissTable A mutator (LOCK_SWISS_A + 
 const R_H14_END: usize = 0x0326_BE53;
 const R_H15_START: usize = 0x0326_BE60; // SwissTable B epilogue helper (LOCK_SWISS_B + leaf LOCK_ITEMS)
 const R_H15_END: usize = 0x0326_C771;
-const R_H16_START: usize = 0x0326_6D10; // SwissTable A helper calling 0x140180D00 + 0x144EE12F0 (LOCK_SWISS_A)
+const R_H16_START: usize = 0x0326_6D10; // SwissTable A helper calling title+0x0180D00 + title+0x4EE12F0 (LOCK_SWISS_A)
 const R_H16_END: usize = 0x0326_847C;
-const R_H17_START: usize = 0x0326_8480; // unlocked helper calling 0x140291A00
+const R_H17_START: usize = 0x0326_8480; // unlocked helper calling title+0x0291A00
 const R_H17_END: usize = 0x0326_8D2B;
-const R_H18_START: usize = 0x0326_8D30; // SwissTable A helper calling 0x144EE2B60 + 0x144EE12F0 (LOCK_SWISS_A)
+const R_H18_START: usize = 0x0326_8D30; // SwissTable A helper calling title+0x4EE2B60 + title+0x4EE12F0 (LOCK_SWISS_A)
 const R_H18_END: usize = 0x0326_94D3;
 const R_H19_START: usize = 0x0326_94E0; // SwissTable A helper (LOCK_SWISS_A)
 const R_H19_END: usize = 0x0326_9CC5;
@@ -135,6 +136,11 @@ const REGIONS: [(usize, usize); NUM_REGIONS] = [
     (R_H19_START, R_H19_END),
 ];
 
+// Near-image hint offset for `VirtualAlloc` proximity (not a title symbol).
+const NEAR_DATA_HINT_OFF: usize = 0x0400_0000;
+#[cfg(test)]
+const BSS_SCRATCH_17244: usize = 0x0841_7244;
+
 // Global `.bss` RVAs.
 const BSS_SCRATCH_START: usize = 0x0840_DCD0;
 const BSS_SCRATCH_END: usize = 0x0842_07B0; // covers both dcd0..16e34 and 17240..203a4 (right before 0x0842_07C0!)
@@ -149,8 +155,8 @@ const BSS_D894: usize = 0x0840_D894;
 const BSS_DB10: usize = 0x0840_DB10;
 const BSS_DC54: usize = 0x0840_DC54;
 const BSS_BUCKETS_ARRAY: usize = 0x0840_A500;
-const BSS_DCB0_CAP: usize = 0x0840_DCA8; // u32 capacity of 0x14840DCB0 array
-const BSS_DCB0_LEN: usize = 0x0840_DCAC; // u32 length of 0x14840DCB0 array
+const BSS_DCB0_CAP: usize = 0x0840_DCA8; // u32 capacity of title+0x840DCB0 array
+const BSS_DCB0_LEN: usize = 0x0840_DCAC; // u32 length of title+0x840DCB0 array
 const BSS_SWISS_B_ARRAY: usize = 0x0840_D850; // 2× 16B double-buffered SwissTable B
 const BSS_SWISS_A_ARRAY: usize = 0x0840_D870; // 2× 16B double-buffered SwissTable A
 const BUCKET_STRIDE: usize = 0x460;
@@ -175,11 +181,11 @@ const SWISS_B_EXT_CALLEES: [usize; 1] = [
     0x055B_B360, // SwissTable B find-or-insert
 ];
 const ITEMS_EXT_CALLEES: [usize; 10] = [
-    0x04EE_12F0, // items_634c + d8ec + a4b0 + 0x140075240
+    0x04EE_12F0, // items_634c + d8ec + a4b0 + title+0x0075240
     0x0007_51C0, // d90c + dc50
     0x0007_5240, // 6358/635c/6360 + d8f8 + db10 + BLAS free
     0x0007_5230, // RT BLAS allocator
-    0x00BF_AFA0, // RT BLAS free (0x140093420 hook)
+    0x00BF_AFA0, // RT BLAS free (title+0x0093420 hook)
     0x04FA_F600, // RT compaction query free
     0x04EE_02D0, // d90c
     0x04EE_03D0, // d900
@@ -189,7 +195,7 @@ const ITEMS_EXT_CALLEES: [usize; 10] = [
 
 // Near-image per-worker data layout (128 KiB per worker in `DATA_SLAB`).
 const WORKER_DATA_STRIDE: usize = 0x2_0000;
-const OFF_SCRATCH: usize = 0x0000; // 0x12AE0 bytes ([0x14840DCD0 .. 0x1484207B0))
+const OFF_SCRATCH: usize = 0x0000; // 0x12AE0 bytes ([title+0x840DCD0 .. title+0x84207B0))
 const OFF_D918: usize = 0x1_5000; // u16
 const OFF_D918_CAP: usize = 0x1_5004; // u32
 const OFF_647E: usize = 0x1_5008; // u16
@@ -209,10 +215,10 @@ const OFF_RET_9CD0_A567: usize = 0x1_5050; // u64 return save for R12 0x0326_A56
 
 // Shared data region at the end of `DATA_SLAB` (offset `NUM_WORKERS * WORKER_DATA_STRIDE`, 64B cacheline-separated!).
 const SHARED_DATA_OFF: usize = NUM_WORKERS * WORKER_DATA_STRIDE;
-const OFF_LOCK_BUCKET: usize = 0x0000; // u8 dedicated spinlock for 0x144E93BD0 ONLY
-const OFF_LOCK_SWISS_B: usize = 0x0040; // u8 spinlock for SwissTable B (`0x14840D850`)
+const OFF_LOCK_BUCKET: usize = 0x0000; // u8 dedicated spinlock for title+0x4E93BD0 ONLY
+const OFF_LOCK_SWISS_B: usize = 0x0040; // u8 spinlock for SwissTable B (`title+0x840D850`)
 const OFF_SEQ_SWISS_B: usize = 0x0044; // u32 seqlock counter (odd = write in progress, even = clean)
-const OFF_LOCK_SWISS_A: usize = 0x0080; // u8 spinlock for SwissTable A (`0x14840D870`)
+const OFF_LOCK_SWISS_A: usize = 0x0080; // u8 spinlock for SwissTable A (`title+0x840D870`)
 const OFF_SEQ_SWISS_A: usize = 0x0084; // u32 seqlock counter (odd = write in progress, even = clean)
 const OFF_LOCK_ITEMS: usize = 0x00C0; // u8 leaf spinlock for items_634c/635c, RT alloc/free, d900/d90c
 const OFF_LOCK_D894: usize = 0x0100; // u8 spinlock
@@ -329,12 +335,15 @@ extern "win64" fn p78_prof_lock_exit(slot_dom: u32, w: u32) {
     lock.store(false, Ordering::Release);
 }
 
-/// Exact SwissTable A (`0x14840D870[cur]`) lookup used for the double-checked re-probe
-/// inside `R12` (`0x143269CD0`) at `0x0326_A567` under `LOCK_SWISS_A`.
+/// Exact SwissTable A (`title+0x840D870[cur]`) lookup used for the double-checked re-probe
+/// inside `R12` (`title+0x3269CD0`) at `0x0326_A567` under `LOCK_SWISS_A`.
 /// Returns `&entry.value` (`group + 0x18 + slot * 0x78`) if `key` is already in `cur`, else `0`.
 extern "win64" fn p78_swiss_a_find_cur(key: u64) -> usize {
     let base = IMAGE_BASE.load(Ordering::Relaxed);
-    unsafe { swiss_find_in_table(base + BSS_SWISS_A_ARRAY, ((base + 0x0840_D8A8) as *const u32).read(), key) }
+    let Some(cur_idx_addr) = TitleDb::retail_1_0_2_1().resolve(base, SymbolId::P78SwissCurIdx) else {
+        return 0;
+    };
+    unsafe { swiss_find_in_table(base + BSS_SWISS_A_ARRAY, (cur_idx_addr as *const u32).read(), key) }
 }
 
 unsafe fn swiss_find_in_table(array_addr: usize, cur_idx: u32, key: u64) -> usize {
@@ -421,7 +430,7 @@ fn shared_data_addr(off: usize) -> usize {
     DATA_SLAB.load(Ordering::Relaxed) + SHARED_DATA_OFF + off
 }
 
-/// Lock-free atomic replacement for `0x1455BB6A0` (`0x14840647C` u16 bump <= 0x8000).
+/// Lock-free atomic replacement for `title+0x55BB6A0` (`title+0x840647C` u16 bump <= 0x8000).
 extern "win64" fn p78_atomic_647c(count: u16) -> u16 {
     let base = IMAGE_BASE.load(Ordering::Relaxed);
     let cell = unsafe { &*((base + BSS_647C) as *const AtomicU16) };
@@ -487,7 +496,7 @@ fn span_within_rel32(from_base: usize, from_len: usize, to_base: usize, to_len: 
     i32::try_from(low).is_ok() && i32::try_from(high).is_ok()
 }
 
-/// Called by Worker 0 right at `0x143265E57` (end of `b0`'s main loop, BEFORE running
+/// Called by Worker 0 right at `title+0x3265E57` (end of `b0`'s main loop, BEFORE running
 /// `b0`'s epilogue) to guarantee Workers 1..3 have finished appending all `b0` instances.
 extern "win64" fn p78_w0_join_b0_slices() {
     if !B0_SLICED_ACTIVE.load(Ordering::Acquire) {
@@ -968,9 +977,16 @@ fn clone_and_relocate_region(
 
 /// Builds all 4 per-worker cloned code instances & shared atomic/lock stubs in `CODE_SLAB`.
 fn build_cloned_code(base: usize) -> anyhow::Result<[usize; NUM_WORKERS]> {
+    let db = TitleDb::retail_1_0_2_1();
+    let swiss_cur_idx = db
+        .resolve(base, SymbolId::P78SwissCurIdx)
+        .ok_or_else(|| anyhow::anyhow!("TitleDb missing P78SwissCurIdx"))?;
+    let items_635c = db
+        .resolve(base, SymbolId::P78Items635c)
+        .ok_or_else(|| anyhow::anyhow!("TitleDb missing P78Items635c"))?;
     // `DATA_SLAB` stays read-write in `near_data` (the loader's trailing `stub_slab` is sealed
     // `PAGE_EXECUTE_READ` by `LoadedImage::finalize_large_page_protections`).
-    let data_slab = larp_loader::near_data(base + 0x0400_0000, DATA_SLAB_BYTES)
+    let data_slab = larp_loader::near_data(base + NEAR_DATA_HINT_OFF, DATA_SLAB_BYTES)
         .map_err(|e| anyhow::anyhow!("near_data(DATA_SLAB) failed: {e}"))?;
     DATA_SLAB.store(data_slab, Ordering::Release);
 
@@ -987,7 +1003,7 @@ fn build_cloned_code(base: usize) -> anyhow::Result<[usize; NUM_WORKERS]> {
             (addr, true)
         }
         _ => {
-            let addr = larp_loader::near_data(base + 0x0400_0000, CODE_SLAB_BYTES)
+            let addr = larp_loader::near_data(base + NEAR_DATA_HINT_OFF, CODE_SLAB_BYTES)
                 .map_err(|e| anyhow::anyhow!("near_data(CODE_SLAB) failed: {e}"))?;
             (addr, false)
         }
@@ -1160,7 +1176,7 @@ fn build_cloned_code(base: usize) -> anyhow::Result<[usize; NUM_WORKERS]> {
         }
         entries[w] = region_clones[0];
 
-        // Leaf `LOCK_BUCKET` wrapper (`0x144E93BD0`).
+        // Leaf `LOCK_BUCKET` wrapper (`title+0x4E93BD0`).
         let wrap_bucket_append = emit_spinlock_call_wrapper(
             &mut cw,
             lock_bucket,
@@ -1187,7 +1203,7 @@ fn build_cloned_code(base: usize) -> anyhow::Result<[usize; NUM_WORKERS]> {
         // - R8 (`0291a00`), R10 (`552d4c0`), R12 (`3269cd0`) enter 100% LOCK-FREE with seqlock + double-check!
         // - R16, R18, R19, R14 hold `LOCK_SWISS_A`; R3 holds `LOCK_SWISS_A -> LOCK_ITEMS`; R15 holds `LOCK_SWISS_B`.
         // - All domain wrappers are per-worker reentrant (`holds_swiss_a/b/items`), so nested calls like
-        //   `R16 -> R2 -> 0x144EE1950` tail-jump cleanly without deadlocking!
+        //   `R16 -> R2 -> title+0x4EE1950` tail-jump cleanly without deadlocking!
         let mut call_redirects_normal: Vec<(usize, usize)> = Vec::with_capacity(32);
         call_redirects_normal.push((base + FN_D918_CAP, stub_d918_cap));
         call_redirects_normal.push((base + FN_647E_CAP, stub_647e_cap));
@@ -1315,7 +1331,7 @@ fn build_cloned_code(base: usize) -> anyhow::Result<[usize; NUM_WORKERS]> {
         };
 
         // ---- 1) R8 (`0x0029_1A00`, SwissTable B): seqlock cur-probe + LOCK_SWISS_B + leaf LOCK_ITEMS ----
-        // Seqlock read-begin at `0x0029_1C5E` (`mov eax, [0x14840D8A8]`, 6B; eax is dead!).
+        // Seqlock read-begin at `0x0029_1C5E` (`mov eax, [title+0x840D8A8]`, 6B; eax is dead!).
         cw.align(16);
         let stub_0291_probe_begin = cw.pc();
         {
@@ -1338,7 +1354,7 @@ fn build_cloned_code(base: usize) -> anyhow::Result<[usize; NUM_WORKERS]> {
             cw.emit_rel32_at(&[0x89, 0x05], seq_b_tmp)?; // mov [seq_b_tmp], eax
             let held_off = cw.buf.len();
             cw.buf[jne_held + 1] = (held_off - (jne_held + 2)) as u8;
-            cw.emit_rel32_at(&[0x8B, 0x05], base + 0x0840_D8A8)?; // mov eax, [0x14840D8A8]
+            cw.emit_rel32_at(&[0x8B, 0x05], swiss_cur_idx)?; // mov eax, [title+0x840D8A8]
             cw.emit_jmp_rel32(region_clones[8] + (0x0029_1C64 - R_H8_START))?;
         }
 
@@ -1468,7 +1484,7 @@ fn build_cloned_code(base: usize) -> anyhow::Result<[usize; NUM_WORKERS]> {
             cw.emit(&[0xC3]);
         }
 
-        // Leaf `LOCK_ITEMS` around R8's inline `0x14840634c` (`371d..37dd`) and `0x14840635c` (`39bb..3ac1`) pushes.
+        // Leaf `LOCK_ITEMS` around R8's inline `title+0x840634c` (`371d..37dd`) and `title+0x840635c` (`39bb..3ac1`) pushes.
         cw.align(16);
         let stub_r8_634c_lock = cw.pc();
         {
@@ -1490,7 +1506,7 @@ fn build_cloned_code(base: usize) -> anyhow::Result<[usize; NUM_WORKERS]> {
         let stub_r8_635c_lock = cw.pc();
         {
             emit_inline_lock(&mut cw, lock_items, None, None, None)?;
-            cw.emit_rel32_at(&[0x44, 0x8B, 0x35], base + 0x0840_635C)?; // mov r14d, [0x14840635c]
+            cw.emit_rel32_at(&[0x44, 0x8B, 0x35], items_635c)?; // mov r14d, [title+0x0840_635c]
             cw.emit_jmp_rel32(region_clones[8] + (0x0029_39C2 - R_H8_START))?;
         }
         cw.align(16);
@@ -1519,7 +1535,7 @@ fn build_cloned_code(base: usize) -> anyhow::Result<[usize; NUM_WORKERS]> {
             let even_off = cw.buf.len();
             cw.buf[jz_even + 1] = (even_off - (jz_even + 2)) as u8;
             cw.emit_rel32_at(&[0x89, 0x05], seq_b_tmp)?;
-            cw.emit_rel32_at(&[0x8B, 0x05], base + 0x0840_D8A8)?;
+            cw.emit_rel32_at(&[0x8B, 0x05], swiss_cur_idx)?;
             cw.emit_jmp_rel32(region_clones[0] + (0x0326_411A - R_MAIN_START))?;
         }
         cw.align(16);
@@ -1654,7 +1670,7 @@ fn build_cloned_code(base: usize) -> anyhow::Result<[usize; NUM_WORKERS]> {
             cw.emit_rel32_at(&[0x89, 0x15], seq_a_tmp)?;
             let held_off = cw.buf.len();
             cw.buf[jne_held + 1] = (held_off - (jne_held + 2)) as u8;
-            cw.emit_rel32_at(&[0x8B, 0x15], base + 0x0840_D8A8)?; // mov edx, [0x14840D8A8]
+            cw.emit_rel32_at(&[0x8B, 0x15], swiss_cur_idx)?; // mov edx, [title+0x0840_D8A8]
             cw.emit_jmp_rel32(region_clones[12] + (0x0326_9FB9 - R_H12_START))?;
         }
 
@@ -1685,7 +1701,7 @@ fn build_cloned_code(base: usize) -> anyhow::Result<[usize; NUM_WORKERS]> {
             // Pop return address (`0x0326_A56C`) so rsp matches R12 frame (0 mod 16!).
             cw.emit_rel32_at(&[0x8F, 0x05], ret_9cd0_a567)?;
             emit_inline_lock(&mut cw, lock_swiss_a, Some(seq_swiss_a), Some(holds_swiss_a), Some(23))?;
-            // Double-check SwissTable A `cur` for `r14` (preserving ecx/edx = args to 0x1400751c0!).
+            // Double-check SwissTable A `cur` for `r14` (preserving ecx/edx = args to title+0x00751c0!).
             cw.emit(&[0x51, 0x52]); // push rcx; push rdx (rsp still 0 mod 16!)
             cw.emit(&[0x48, 0x83, 0xEC, 0x20]); // sub rsp, 0x20
             cw.emit(&[0x4C, 0x89, 0xF1]); // mov rcx, r14
@@ -1697,7 +1713,7 @@ fn build_cloned_code(base: usize) -> anyhow::Result<[usize; NUM_WORKERS]> {
             let jz_miss = cw.buf.len();
             cw.emit(&[0x74, 0x00]);
             // Another worker already inserted `r14` while we extracted materials!
-            // Restore exact `0x0326_A0C7` register state and jump straight to `0x144E93BD0` + return!
+            // Restore exact `0x0326_A0C7` register state and jump straight to `title+0x4E93BD0` + return!
             cw.emit(&[0x49, 0x89, 0xC0]); // mov r8, rax
             cw.emit(&[0x4C, 0x8D, 0x8C, 0x24, 0xD0, 0x00, 0x00, 0x00]); // lea r9, [rsp+0xd0]
             cw.emit(&[0x48, 0x8B, 0xB4, 0x24, 0xC0, 0x02, 0x00, 0x00]); // mov rsi, [rsp+0x2c0]
@@ -1707,7 +1723,7 @@ fn build_cloned_code(base: usize) -> anyhow::Result<[usize; NUM_WORKERS]> {
             cw.emit_jmp_rel32(region_clones[12] + (0x0326_A0C7 - R_H12_START))?;
             let miss_off = cw.buf.len();
             cw.buf[jz_miss + 1] = (miss_off - (jz_miss + 2)) as u8;
-            // Still missing -> call `0x1400751C0` under leaf `LOCK_ITEMS`, keep `LOCK_SWISS_A` held until ret!
+            // Still missing -> call `title+0x00751C0` under leaf `LOCK_ITEMS`, keep `LOCK_SWISS_A` held until ret!
             cw.emit_call_rel32(wrap_items_00751c0)?;
             cw.emit_rel32_at(&[0xFF, 0x25], ret_9cd0_a567)?;
         }
@@ -1780,7 +1796,7 @@ fn build_cloned_code(base: usize) -> anyhow::Result<[usize; NUM_WORKERS]> {
             Ok(())
         };
 
-        // Per-worker software prefetch stub at `0x1432626FF`.
+        // Per-worker software prefetch stub at `title+0x32626FF`.
         cw.align(16);
         let stub_prefetch = cw.pc();
         {
@@ -1815,8 +1831,8 @@ fn build_cloned_code(base: usize) -> anyhow::Result<[usize; NUM_WORKERS]> {
             cw.emit_jmp_rel32(region_clones[0] + (0x0326_270B - R_MAIN_START))?;
         }
 
-        // Dynamic `AtomicU32` chunk-stealing stubs at `0x143262640` (first chunk, preserves `rax`)
-        // and `0x143262907` (next chunk when current chunk finishes; jumps directly to `0x1432626DD`).
+        // Dynamic `AtomicU32` chunk-stealing stubs at `title+0x3262640` (first chunk, preserves `rax`)
+        // and `title+0x3262907` (next chunk when current chunk finishes; jumps directly to `title+0x32626DD`).
         let (stub_slice_bounds, stub_chunk_next) = {
             let chunk_next_addr = shared_data_addr(OFF_CHUNK_NEXT);
             let chunk_total_addr = shared_data_addr(OFF_CHUNK_TOTAL);
@@ -1829,7 +1845,7 @@ fn build_cloned_code(base: usize) -> anyhow::Result<[usize; NUM_WORKERS]> {
             cw.align(16);
             let p_first = cw.pc();
             {
-                cw.emit(&[0x50]); // push rax (live across 0x143262640 -> 0x143262645!)
+                cw.emit(&[0x50]); // push rax (live across title+0x3262640 -> title+0x3262645!)
                 cw.emit(&[0xB8]);
                 cw.emit(&CHUNK_SIZE.to_le_bytes()); // mov eax, CHUNK_SIZE
                 cw.emit_rel32_at(&[0xF0, 0x0F, 0xC1, 0x05], chunk_next_addr)?; // lock xadd [chunk_next], eax
@@ -2107,14 +2123,14 @@ fn build_cloned_code(base: usize) -> anyhow::Result<[usize; NUM_WORKERS]> {
         from_stub_slab = code_from_stub_slab,
         code_slab = format_args!("{code_slab:#x}"),
         data_slab = format_args!("{data_slab:#x}"),
-        "p78_parallel: built 4 cloned RT visibility instances (0x143261FD0 + 19 helper regions)"
+        "p78_parallel: built 4 cloned RT visibility instances (title+0x3261FD0 + 19 helper regions)"
     );
     Ok(entries)
 }
 
 /// Copies the title's constructor-initialized `.bss` scratch template
-/// `[base + 0x0840_DCD0 .. base + 0x0842_07B0)` (including all inline `atFixedArray`
-/// capacity fields like `0x14840DCD0`, `0x14840F8E0`, `0x148417240`) into every
+/// `[title+0x0840_DCD0 .. title+0x0842_07B0)` (including all inline `atFixedArray`
+/// capacity fields like `title+0x840DCD0`, `title+0x840F8E0`, `title+0x8417240`) into every
 /// worker's private scratch slice once on the very first in-world dispatch.
 #[inline]
 unsafe fn ensure_scratch_seeded(base: usize) {
@@ -2206,10 +2222,10 @@ fn worker_loop(w: usize) {
     }
 }
 
-/// Installs `build_b` (`0x143260DB0`) opt-in native recompilation
+/// Installs `build_b` (`title+0x3260DB0`) opt-in native recompilation
 /// (`LARP_RECOMP_BUILD_B=1`) and/or sub-loop profiling (`LARP_P78_PROFILE=1` /
-/// Tracy), plus the `V3-2.1` parallel hook at `base + 0x016E_FAB6`
-/// (`call 0x143261FD0`).
+/// Tracy), plus the `V3-2.1` parallel hook at `SymbolId::P78CallSite`
+/// (`call title+0x3261FD0`).
 pub fn install(blake3_hex: &str, base: usize) -> bool {
     if !blake3_hex.starts_with(BUILD_1021) {
         return false;
@@ -2236,9 +2252,14 @@ pub fn install(blake3_hex: &str, base: usize) -> bool {
                 WORKER_ENTRIES[w].store(e, Ordering::Release);
             }
             const P78_3261FD0_OLD: [u8; 5] = [0xE8, 0x15, 0x25, 0xB7, 0x01];
+            let db = TitleDb::retail_1_0_2_1();
+            let Some(call_site_addr) = db.resolve(base, SymbolId::P78CallSite) else {
+                tracing::warn!("p78_parallel: P78CallSite missing from TitleDb, falling back to stock");
+                return false;
+            };
             match unsafe {
                 larp_loader::call_site(
-                    base + 0x016E_FAB6,
+                    call_site_addr,
                     &P78_3261FD0_OLD,
                     p78_hook_3261fd0_entry as *const () as usize,
                 )
@@ -2250,13 +2271,13 @@ pub fn install(blake3_hex: &str, base: usize) -> bool {
                     true
                 }
                 Err(err) => {
-                    tracing::warn!(%err, "p78_parallel: call_site hook failed, falling back to stock 0x143261FD0");
+                    tracing::warn!(%err, "p78_parallel: call_site hook failed, falling back to stock title+0x3261FD0");
                     false
                 }
             }
         }
         Err(err) => {
-            tracing::warn!(%err, "p78_parallel: code clone failed, falling back to stock 0x143261FD0");
+            tracing::warn!(%err, "p78_parallel: code clone failed, falling back to stock title+0x3261FD0");
             false
         }
     }
@@ -2364,7 +2385,7 @@ unsafe fn merge_worker_partitions(
     }
 }
 
-/// Hook entry installed at `base + 0x016E_FAB6` replacing `call 0x143261FD0`.
+/// Hook entry installed at `SymbolId::P78CallSite` replacing `call title+0x03261FD0`.
 extern "system" fn p78_hook_3261fd0_entry(bucket: usize) -> u64 {
     let base = IMAGE_BASE.load(Ordering::Relaxed);
     let arr_base = base + BSS_BUCKETS_ARRAY;
@@ -2455,7 +2476,7 @@ extern "system" fn p78_hook_3261fd0_entry(bucket: usize) -> u64 {
         match eval.decision {
             BypassDecision::Hit(entry) => {
                 // SAFETY: `try_replay_staging_cursors` fails closed while
-                // `PAYLOAD_REPLAY_VERIFIED` is `false` so `0x143261FD0` is never skipped
+                // `PAYLOAD_REPLAY_VERIFIED` is `false` so `title+0x3261FD0` is never skipped
                 // without restoring staging payloads, `bucket+0x38`, `b1`, and `dcb0`.
                 if unsafe { try_replay_staging_cursors(base, pre_cursors, entry.deltas) } {
                     P78_BYPASS_HITS.fetch_add(1, Ordering::Relaxed);
@@ -2522,7 +2543,7 @@ extern "system" fn p78_hook_3261fd0_entry(bucket: usize) -> u64 {
     }
 
     unsafe { ensure_scratch_seeded(base) };
-    // Pre-grow double-buffered SwissTables A (`0x14840D870`) and B (`0x14840D850`) on Worker 0
+    // Pre-grow double-buffered SwissTables A (`title+0x840D870`) and B (`title+0x840D850`) on Worker 0
     // BEFORE waking Workers 1..3 so `groups` pointers never reallocate during unlocked inline probes!
     unsafe {
         let rehash_a: extern "win64" fn(*mut u8, u32) = std::mem::transmute(base + FN_SWISS_A_REHASH);
@@ -2539,8 +2560,8 @@ extern "system" fn p78_hook_3261fd0_entry(bucket: usize) -> u64 {
                 }
             }
         }
-        // Also pre-grow `0x14840DCB0` (`cap` at `0x14840DCA8`, `len` at `0x14840DCAC`) so `0x140291A00`
-        // never reallocates `0x14840DCB0` while `0x144E93BD0` reads it under separate `LOCK_BUCKET`!
+        // Also pre-grow `title+0x840DCB0` (`cap` at `title+0x840DCA8`, `len` at `title+0x840DCAC`) so `title+0x0291A00`
+        // never reallocates `title+0x840DCB0` while `title+0x4E93BD0` reads it under separate `LOCK_BUCKET`!
         let dcb0_cap = ((base + BSS_DCB0_CAP) as *const u32).read();
         let dcb0_len = ((base + BSS_DCB0_LEN) as *const u32).read();
         if dcb0_cap < dcb0_len.saturating_add(1024) {
@@ -2773,8 +2794,10 @@ mod tests {
         src.extend_from_slice(&[0x0F, 0xB7, 0x0D]);
         src.extend_from_slice(&d2.to_le_bytes());
 
-        // Extended scratch at 0x148417244 (Region 11)
-        let s17244 = base + 0x0841_7244;
+        // Extended scratch at title+0x0841_7244 (Region 11)
+        let s17244 = TitleDb::retail_1_0_2_1()
+            .resolve(base, SymbolId::P78ScratchExt17244)
+            .unwrap_or(base + BSS_SCRATCH_17244);
         let d3 = (s17244 as i64 - (orig_start + 6 + 7 + 6) as i64) as i32;
         src.extend_from_slice(&[0x8B, 0x0D]);
         src.extend_from_slice(&d3.to_le_bytes());
@@ -2799,8 +2822,8 @@ mod tests {
         assert_eq!(NUM_WORKERS, 4);
         assert_eq!(EXPECTED_SLICE_WORKERS, 3);
         let base = 0x1_4000_0000usize;
-        let stub = base + 0x0B20_0000;
-        let data_below = base + 0x0400_0000 - 0x4000_0000;
+        let stub = base.wrapping_add(0x0B20_0000);
+        let data_below = (base + NEAR_DATA_HINT_OFF) - 0x4000_0000;
         assert!(span_within_rel32(stub, CODE_SLAB_BYTES, data_below, DATA_SLAB_BYTES));
         assert!(span_within_rel32(stub, CODE_SLAB_BYTES, base, IMAGE_REL32_SPAN));
         assert!(!span_within_rel32(stub, CODE_SLAB_BYTES, stub + 0x8000_0000, DATA_SLAB_BYTES));
@@ -3194,7 +3217,7 @@ mod tests {
 }
 
 // ---------------------------------------------------------------------------
-// `V4-E1`: `build_b` (`0x143260DB0`) sub-loop instrumentation & opt-in recomp
+// `V4-E1`: `build_b` (`title+0x3260DB0`) sub-loop instrumentation & opt-in recomp
 // ---------------------------------------------------------------------------
 
 use larp_recomp::rt_build::{
@@ -3221,15 +3244,15 @@ struct BuildBVtblSite {
 }
 
 const BUILD_B_RIP_SITES: [BuildBRipSite; 5] = [
-    // `mov ebx, dword ptr [rip + 0x51a5314]` -> `0x14840634c`
+    // `mov ebx, dword ptr [rip + 0x51a5314]` -> `title+0x840634c`
     BuildBRipSite { rva: 0x0326_1032, orig: &[0x8B, 0x1D, 0x14, 0x53, 0x1A, 0x05], disp_off: 2, target_rva: 0x0840_634C, stage: BB_L1 },
-    // `mov r13d, dword ptr [rip + 0x51a4c38]` -> `0x14840635c`
+    // `mov r13d, dword ptr [rip + 0x51a4c38]` -> `title+0x840635c`
     BuildBRipSite { rva: 0x0326_171D, orig: &[0x44, 0x8B, 0x2D, 0x38, 0x4C, 0x1A, 0x05], disp_off: 3, target_rva: 0x0840_635C, stage: BB_L2 },
-    // `mov rax, qword ptr [rip + 0x51bef3b]` -> `0x1484207b0`
+    // `mov rax, qword ptr [rip + 0x51bef3b]` -> `title+0x84207b0`
     BuildBRipSite { rva: 0x0326_186E, orig: &[0x48, 0x8B, 0x05, 0x3B, 0xEF, 0x1B, 0x05], disp_off: 3, target_rva: 0x0842_07B0, stage: BB_L3 },
-    // `mov rax, qword ptr [rip + 0x51abf27]` -> `0x14840dac0`
+    // `mov rax, qword ptr [rip + 0x51abf27]` -> `title+0x840dac0`
     BuildBRipSite { rva: 0x0326_1B92, orig: &[0x48, 0x8B, 0x05, 0x27, 0xBF, 0x1A, 0x05], disp_off: 3, target_rva: 0x0840_DAC0, stage: BB_L4 },
-    // `cmp byte ptr [rip + 0x51abbfa], 0x0` -> `0x14840d8e3`
+    // `cmp byte ptr [rip + 0x51abbfa], 0x0` -> `title+0x840d8e3`
     BuildBRipSite { rva: 0x0326_1CE2, orig: &[0x80, 0x3D, 0xFA, 0xBB, 0x1A, 0x05, 0x00], disp_off: 2, target_rva: 0x0840_D8E3, stage: BB_L5 },
 ];
 
@@ -3560,7 +3583,7 @@ fn install_build_b_recomp_and_prof(blake3_hex: &str, base: usize) {
     tracing::info!(
         sites = patches.len(),
         stub_bytes = buf.len(),
-        "p78_parallel: installed build_b (0x143260DB0) sub-loop profiling hooks"
+        "p78_parallel: installed build_b (title+0x3260DB0) sub-loop profiling hooks"
     );
 }
 
@@ -3691,21 +3714,21 @@ static UPSTREAM_FRAME_EPOCH: AtomicU64 = AtomicU64::new(0);
 // `FN2-GFX.5` Part A Stage 0 counters for opt-in `LARP_P78_UPSTREAM_BYPASS=1` (default OFF).
 //
 // Soundness proof (`PAYLOAD_REPLAY_VERIFIED = false`):
-// `0x143261FD0(bucket)` mutates far more than the 4 staging cursor integers in
+// `title+0x3261FD0(bucket)` mutates far more than the 4 staging cursor integers in
 // `UpstreamBypassCursors`:
 //   1. Backing staging arrays for `d918` (material staging), `647e`, `644c`, and `dc54`
 //      (72-byte staging array) — base pointer RVAs & element strides are not yet verified
 //      in this repo.
-//   2. `0x14840DCB0` (`cap` at `0x0840_DCA8`, `len` at `0x0840_DCAC`, grown by `0x145D425E0`),
-//      written by `0x140291A00` and read by `0x144E93BD0` — pointer-vs-inline layout and
+//   2. `title+0x840DCB0` (`cap` at `0x0840_DCA8`, `len` at `0x0840_DCAC`, grown by `title+0x5D425E0`),
+//      written by `title+0x0291A00` and read by `title+0x4E93BD0` — pointer-vs-inline layout and
 //      element stride are not yet verified in this repo (so blind memcpy is unsafe).
 //   3. Forwarded instances in `bucket+0x38` (`+0x24`, `+0x10C`) and `b0->+0xE0 == b1`
-//      (`+0x110` in `R_H1`) via `FN_BUCKET_APPEND` (`0x144E93BD0`).
-//   4. Shared SwissTable A (`0x14840D870`), SwissTable B (`0x14840D850`), `0x14840647A`,
-//      `0x14840647C`, `0x14840D894`, `0x14840DB10`, `0x14840634C`, and `0x14840635C`.
+//      (`+0x110` in `R_H1`) via `FN_BUCKET_APPEND` (`title+0x4E93BD0`).
+//   4. Shared SwissTable A (`title+0x840D870`), SwissTable B (`title+0x840D850`), `title+0x840647A`,
+//      `title+0x840647C`, `title+0x840D894`, `title+0x840DB10`, `title+0x840634C`, and `title+0x840635C`.
 // Until full backing-payload replay is proven from verified retail 1.0.2.1 RVAs,
 // `try_replay_staging_cursors` fails closed so `LARP_P78_UPSTREAM_BYPASS=1` runs purely
-// as an exact Stage 0 shadow-telemetry / parity probe without skipping `0x143261FD0`.
+// as an exact Stage 0 shadow-telemetry / parity probe without skipping `title+0x3261FD0`.
 const PAYLOAD_REPLAY_VERIFIED: bool = false;
 
 static P78_BYPASS_HITS: AtomicU64 = AtomicU64::new(0);
@@ -4228,8 +4251,12 @@ unsafe fn read_side_cursors(base: usize, bucket: usize) -> UpstreamSideCursors {
             c647a: ((base + BSS_647A) as *const u16).read(),
             c647c: ((base + BSS_647C) as *const u16).read(),
             d894: ((base + BSS_D894) as *const u32).read(),
-            c634c: ((base + 0x0840_634C) as *const u32).read(),
-            c635c: ((base + 0x0840_635C) as *const u32).read(),
+            c634c: TitleDb::retail_1_0_2_1()
+                .resolve(base, SymbolId::P78Items634c)
+                .map_or(0, |a| (a as *const u32).read()),
+            c635c: TitleDb::retail_1_0_2_1()
+                .resolve(base, SymbolId::P78Items635c)
+                .map_or(0, |a| (a as *const u32).read()),
             db10: ((base + BSS_DB10) as *const u64).read(),
         }
     }
@@ -4553,7 +4580,7 @@ fn finish_upstream_bucket_exit(
                         exp_ret = expected.ret_val,
                         got_ret = ret_val,
                         mismatches = n,
-                        "p78_upstream_bypass: verify mismatch against live 0x143261FD0 (first 8)"
+                        "p78_upstream_bypass: verify mismatch against live title+0x3261FD0 (first 8)"
                     );
                 }
             }
@@ -5132,7 +5159,7 @@ mod upstream_soa_tests {
         drifted_side.out_inst += 1;
         assert!(!cache.verify_against(entry, deltas, drifted_side, 0x55, 915));
 
-        // Buckets that append to 0x14840DCB0 refuse bypass and clear slot.
+        // Buckets that append to title+0x840DCB0 refuse bypass and clear slot.
         let mut dcb0_mut = deltas;
         dcb0_mut.dcb0_len = 2;
         assert!(!cache.record_miss(key, dcb0_mut, side, 0, 700));

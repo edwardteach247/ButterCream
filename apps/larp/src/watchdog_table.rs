@@ -128,7 +128,6 @@ mod tests {
     }
 
     #[cfg(target_arch = "x86_64")]
-    #[unsafe(naked)]
     unsafe extern "system" fn probe_group(
         entry: *const u8,
         controls: *const u8,
@@ -137,31 +136,47 @@ mod tests {
         hash: u32,
         second: u32,
     ) -> u8 {
+        let out: u64;
         // Set up the two register layouts, then consume the returned flags
-        // exactly as the title's JNE would. Preserve Win64 nonvolatiles.
-        std::arch::naked_asm!(
-            "mov rax, rcx",
-            "vmovdqu xmm0, [rdx]",
-            "vmovdqa xmm1, xmm0",
-            "mov ecx, r8d",
-            "mov r10d, r8d",
-            "mov r8d, r9d",
-            "mov edx, r9d",
-            "cmp dword ptr [rsp + 48], 0",
-            "je 2f",
-            "mov edx, [rsp + 40]",
-            "2:",
-            "push rbp",
-            "push rsi",
-            "mov ebp, [rsp + 56]",
-            "sub rsp, 40",
-            "call rax",
-            "setne al",
-            "add rsp, 40",
-            "pop rsi",
-            "pop rbp",
-            "ret",
-        )
+        // exactly as the title's JNE would. Preserve Win64 nonvolatiles and
+        // align `rsp` to 16 B before calling `entry` so LLVM unwind info stays intact.
+        // SAFETY: `entry` is a private RWX test page containing a 12-byte AVX probe + `ret`;
+        // `FIRST`/`SECOND` do not touch `rdi`, and `rbp`/`rsi`/`rdi` are restored before exit.
+        unsafe {
+            std::arch::asm!(
+                "vmovdqu xmm0, [rdx]",
+                "vmovdqa xmm1, xmm0",
+                "mov edx, r9d",
+                "test ecx, ecx",
+                "cmovne edx, r11d",
+                "mov ecx, r8d",
+                "mov r10d, r8d",
+                "mov r8d, r9d",
+                "push rbp",
+                "push rsi",
+                "push rdi",
+                "mov rdi, rsp",
+                "and rsp, -16",
+                "sub rsp, 32",
+                "mov ebp, r11d",
+                "call rax",
+                "setne al",
+                "movzx eax, al",
+                "mov rsp, rdi",
+                "pop rdi",
+                "pop rsi",
+                "pop rbp",
+                in("rax") entry,
+                in("rdx") controls,
+                in("r8") index as usize,
+                in("r9") mask as usize,
+                in("r11") hash as usize,
+                in("rcx") second as usize,
+                lateout("rax") out,
+                clobber_abi("system"),
+            );
+        }
+        out as u8
     }
 
     #[cfg(target_arch = "x86_64")]
