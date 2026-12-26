@@ -287,9 +287,27 @@ impl<'a> Lower<'a> {
         let mut regs = Vec::new();
         let mut vals = Vec::new();
         let guard = match s.kind {
-            Kind::Init | Kind::Trace | Kind::Commit => return Ok(()),
+            Kind::Init => {
+                for r in s.spares() {
+                    self.write_placed(inst, r, zero, None);
+                }
+                return Ok(());
+            }
+            Kind::Trace => {
+                self.write_placed(inst, s.proceed_count(), zero, None);
+                self.write_placed(inst, s.proceed(), zero, None);
+                return Ok(());
+            }
+            Kind::Commit => {
+                if site.flags & sites::ACCEPT_FIRST_HIT_AND_END_SEARCH != 0 {
+                    let guard = self.guard(b, i)?;
+                    self.write_placed(inst, s.proceed(), zero, guard);
+                }
+                return Ok(());
+            }
             Kind::Proceed => {
                 self.write_placed(inst, s.proceed(), zero, None);
+                self.write_placed(inst, s.proceed_count(), zero, None);
                 return Ok(());
             }
             Kind::Query | Kind::Committed => {
@@ -2512,5 +2530,287 @@ mod tests {
         );
         assert!(!ir.contains("fcmp"), "dynamic tmin guard must not emit fcmp:\n{ir}");
         assert!(!ir.contains("isfinite"), "must never emit SM6 isfinite:\n{ir}");
+    }
+
+    #[test]
+    #[ignore = "NS3-5.1 offline retail validation of 18 miss-only + 16 battlemage shaders via dxil.dll"]
+    fn ns3_51_validate_18_miss_and_16_battlemage_retail() {
+        use std::collections::{BTreeMap, HashSet};
+        use std::path::PathBuf;
+        use crate::dxbc::{Container, FourCC};
+        use crate::emit::legacy::{self, LegacyShaderConfig, SFI0_RAYTRACING_1_1};
+        use crate::emit::sites;
+        use crate::emit::validator::Validator;
+
+        const MISS_18: &[&str] = &[
+            "002e93a6cc2aa355",
+            "07c93bfb77fecebb",
+            "0873f80dd84a3c5c",
+            "0e64f14fae060d04",
+            "17829ac71aab4e8d",
+            "32ed072b9f845048",
+            "3592426e3e9142d8",
+            "36f04a4ed0ad1d9b",
+            "6d7fe7745ab9c6d8",
+            "96ccb14ef981fd85",
+            "a1b20bc47e3c9597",
+            "afeea48bbb9913ad",
+            "b58eb3ca6ee46427",
+            "caf96a3229145fa6",
+            "dbdbf36298727135",
+            "e8c962358d862e3f",
+            "f22a76fcb967ee59",
+            "f607780aa8e502d0",
+        ];
+        const BMG_16: &[&str] = &[
+            "02737aba304c298a",
+            "17829ac71aab4e8d",
+            "306e8053bb5c7b83",
+            "32ed072b9f845048",
+            "3592426e3e9142d8",
+            "36f04a4ed0ad1d9b",
+            "3adb6fc86da11a5b",
+            "3d121c93c7f9a057",
+            "559d9f0184e15fe3",
+            "9ac4b1d124bf5473",
+            "a1b20bc47e3c9597",
+            "a74a0746279f960d",
+            "aeb93e0888250bd3",
+            "afeea48bbb9913ad",
+            "be59cd593738e557",
+            "f22a76fcb967ee59",
+        ];
+
+        fn psv0_structure_count(dxil: &[u8]) -> usize {
+            let Ok(c) = Container::parse(dxil) else { return 0 };
+            let Some(psv) = c.part(FourCC::PSV0) else { return 0 };
+            let d = psv.data;
+            let u32_at = |at: usize| u32::from_le_bytes(d[at..at + 4].try_into().unwrap()) as usize;
+            if d.len() < 16 {
+                return 0;
+            }
+            let info = u32_at(0);
+            if d.len() < info + 12 {
+                return 0;
+            }
+            let count = u32_at(info + 4);
+            let stride = u32_at(info + 8);
+            let table_at = info + 12;
+            if stride < 24 {
+                return 0;
+            }
+            (0..count)
+                .filter(|&k| {
+                    let at = table_at + k * stride;
+                    at + 20 <= d.len() && u32_at(at + 16) == 16
+                })
+                .count()
+        }
+
+        fn translate_strict(raw: &[u8]) -> Result<crate::emit::HostShader, String> {
+            let c = Container::parse(raw).map_err(|e| format!("parse: {e}"))?;
+            let mut native = crate::emit::translated_program(&c).map_err(|e| format!("decode: {e}"))?;
+            crate::emit::postfx::apply(&mut native);
+            let p = crate::spill::build(&native).map_err(|e| format!("spill: {e}"))?;
+            let q = sites::substituted(&c, &native, &p).ok_or_else(|| "sites::substituted returned None".to_owned())?;
+            crate::emit::translate_built(&c, &native, &q).map_err(|e| format!("translate_built: {e}"))
+        }
+
+        fn dump_dxil_ir(dxil: &[u8], tag: &str) -> String {
+            let tmp = std::env::temp_dir().join(format!("ns3-51-{tag}-{}.dxil", std::process::id()));
+            std::fs::write(&tmp, dxil).expect("write temp dxil");
+            let dxc = r"C:\Program Files (x86)\Windows Kits\10\bin\10.0.26100.0\x64\dxc.exe";
+            let out = std::process::Command::new(dxc)
+                .args(["-dumpbin"])
+                .arg(&tmp)
+                .output()
+                .expect("run dxc -dumpbin");
+            let _ = std::fs::remove_file(&tmp);
+            assert!(out.status.success(), "dxc -dumpbin failed for {tag}: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        }
+
+        fn count_substr(haystack: &str, needle: &str) -> usize {
+            haystack.matches(needle).count()
+        }
+
+        fn check_committed_getters_guarded(disasm: &str) -> Result<(), String> {
+            // Ensure no committed getter call (`@dx.op.rayQuery_State*` with op 188,192,194,200,207..=211,215)
+            // shares a basic block with `CommittedStatus` (op 184).
+            for block in disasm.split("\n; <label>:") {
+                let calls_status = block.contains("call i32 @dx.op.rayQuery_StateScalar.i32(i32 184,");
+                if !calls_status {
+                    continue;
+                }
+                for op in [188, 192, 194, 200, 207, 208, 209, 210, 211, 215] {
+                    let needle = format!("(i32 {op},");
+                    if block.lines().any(|l| l.contains("@dx.op.rayQuery_State") && l.contains(&needle)) {
+                        return Err(format!("committed getter op {op} shares basic block with CommittedStatus(184)"));
+                    }
+                }
+            }
+            Ok(())
+        }
+
+        let local = std::env::var("LOCALAPPDATA").expect("LOCALAPPDATA");
+        let catalog = PathBuf::from(local).join(r"larp\cache\pipelines\created-shaders.bin");
+        let bytes = std::fs::read(&catalog).expect("read created-shaders.bin");
+        let mut rest = bytes.strip_prefix(b"VICPSHD1").expect("VICPSHD1 magic");
+        let mut need: HashSet<&str> = MISS_18.iter().chain(BMG_16.iter()).copied().collect();
+        let mut containers: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+        while let Some((len, tail)) = rest.split_first_chunk::<4>() {
+            let n = u32::from_le_bytes(*len) as usize;
+            let Some((c, tail)) = tail.split_at_checked(n) else { break };
+            let h = blake3::hash(c).to_hex();
+            let short = &h[..16];
+            if need.remove(short) {
+                containers.insert(short.to_owned(), c.to_vec());
+                if need.is_empty() {
+                    break;
+                }
+            }
+            rest = tail;
+        }
+        assert!(need.is_empty(), "Missing retail containers: {need:?}");
+
+        let val_path = Validator::default_path().expect("dxil.dll not found");
+        let mut validator = Validator::load(Some(&val_path)).expect("load dxil.dll");
+
+        // Part 1: 18/18 miss-only under no_rt_miss=true AND set_host_rt_mode(false, Pool, false) (rt_tier=0).
+        let prev_rt_tier = crate::emit::host_rt_tier();
+        crate::emit::set_host_rt_tier(0);
+        sites::set_host_rt_mode(false, sites::TrianglePositions::Pool, false);
+        let miss_cfg = LegacyShaderConfig {
+            no_rt_miss: true,
+            ..Default::default()
+        };
+        let mut miss_ok = 0usize;
+        let mut miss_fail = Vec::new();
+        legacy::with_config(miss_cfg, || {
+            for &h in MISS_18 {
+                let raw = containers.get(h).expect("miss container");
+                match translate_strict(raw) {
+                    Ok(mut hs) => {
+                        let val_res = validator.validate(&mut hs.dxil);
+                        let sfi0 = legacy::read_sfi0(&hs.dxil);
+                        let rt_flag = (sfi0 & SFI0_RAYTRACING_1_1) != 0;
+                        let structures = psv0_structure_count(&hs.dxil);
+                        let rtas_srvs: Vec<u8> = hs
+                            .root_srvs
+                            .iter()
+                            .copied()
+                            .filter(|&s| sites::is_rtas_slot(s))
+                            .collect();
+                        let rtas_ud: Vec<u32> = hs
+                            .user_data
+                            .iter()
+                            .filter_map(|u| match u.root {
+                                crate::native::RootType::Other(k)
+                                    if (sites::USER_RTAS..sites::USER_RTAS + u32::from(sites::RTAS_VIEWS)).contains(&k) =>
+                                {
+                                    Some(k)
+                                }
+                                _ => None,
+                            })
+                            .collect();
+                        let rt_uavs: Vec<u8> = hs
+                            .root_uavs
+                            .iter()
+                            .copied()
+                            .filter(|&s| {
+                                (sites::SLOT_INSTANCES..sites::SLOT_INSTANCES + sites::RTAS_VIEWS).contains(&s)
+                                    || s == sites::SLOT_POOL
+                                    || s == sites::SLOT_RT_COUNTS
+                            })
+                            .collect();
+                        let disasm = dump_dxil_ir(&hs.dxil, &format!("miss-{h}"));
+                        let rq_alloc = count_substr(&disasm, "call i32 @dx.op.allocateRayQuery");
+                        let rq_ops = count_substr(&disasm, "@dx.op.rayQuery_");
+                        let isfin = count_substr(&disasm, "isfinite");
+                        let rtas_decl = count_substr(&disasm, "RaytracingAccelerationStructure");
+                        let ok = val_res.is_ok()
+                            && !rt_flag
+                            && structures == 0
+                            && rtas_srvs.is_empty()
+                            && rtas_ud.is_empty()
+                            && rt_uavs.is_empty()
+                            && rq_alloc == 0
+                            && rq_ops == 0
+                            && rtas_decl == 0
+                            && isfin == 0;
+                        println!(
+                            "MISS {h}: val={} sfi0_rt={} structs={} rtas_srvs={rtas_srvs:?} rtas_ud={rtas_ud:?} rt_uavs={rt_uavs:?} rq_alloc={rq_alloc} rq_ops={rq_ops} rtas_decl={rtas_decl} isfinite={isfin} bytes={}",
+                            if val_res.is_ok() { "OK" } else { "ERR" },
+                            rt_flag,
+                            structures,
+                            hs.dxil.len()
+                        );
+                        if ok {
+                            miss_ok += 1;
+                        } else {
+                            miss_fail.push(format!("{h}: val={val_res:?} rt_flag={rt_flag} structs={structures} rtas_srvs={rtas_srvs:?} rtas_ud={rtas_ud:?} rt_uavs={rt_uavs:?} rq_alloc={rq_alloc} rq_ops={rq_ops} rtas_decl={rtas_decl} isfin={isfin}"));
+                        }
+                    }
+                    Err(e) => {
+                        println!("MISS {h}: STRICT TRANSLATE ERR: {e}");
+                        miss_fail.push(format!("{h}: strict translate err {e}"));
+                    }
+                }
+            }
+        });
+        println!("=== MISS SUMMARY: {miss_ok}/{} OK ===", MISS_18.len());
+
+        // Part 2: 16/16 battlemage under committed_guard=true + host_intel_windows=true.
+        crate::emit::set_host_rt_tier(prev_rt_tier);
+        sites::set_host_rt_mode(true, sites::TrianglePositions::Pool, true);
+        let prev_intel = crate::emit::TEST_INTEL_WINDOWS.replace(Some(true));
+        let mut bmg_ok = 0usize;
+        let mut bmg_fail = Vec::new();
+        for &h in BMG_16 {
+            let raw = containers.get(h).expect("bmg container");
+            match translate_strict(raw) {
+                Ok(mut hs) => {
+                    let val_res = validator.validate(&mut hs.dxil);
+                    let sfi0 = legacy::read_sfi0(&hs.dxil);
+                    let structures = psv0_structure_count(&hs.dxil);
+                    let disasm = dump_dxil_ir(&hs.dxil, &format!("bmg-{h}"));
+                    let rq_alloc = count_substr(&disasm, "call i32 @dx.op.allocateRayQuery");
+                    let rq_calls = disasm.lines().filter(|l| l.contains("call ") && l.contains("@dx.op.rayQuery_")).count();
+                    let barriers = disasm.lines().filter(|l| l.contains("call void @dx.op.barrier(")).count();
+                    let isfin = count_substr(&disasm, "isfinite");
+                    let guard_res = check_committed_getters_guarded(&disasm);
+                    let ok = val_res.is_ok() && isfin == 0 && guard_res.is_ok() && rq_alloc > 0;
+                    println!(
+                        "BMG  {h}: val={} sfi0={sfi0:#x} structs={structures} rq_alloc={rq_alloc} rq_calls={rq_calls} barriers={barriers} guard={} isfinite={isfin} bytes={} root_srvs={:?} root_uavs={:?}",
+                        if val_res.is_ok() { "OK" } else { "ERR" },
+                        if guard_res.is_ok() { "OK" } else { "ERR" },
+                        hs.dxil.len(),
+                        hs.root_srvs,
+                        hs.root_uavs,
+                    );
+                    if h == "559d9f0184e15fe3" {
+                        for (ln, line) in disasm.lines().enumerate() {
+                            if line.contains("@dx.op.barrier(") || line.contains("atomicrmw") && line.contains("2036") {
+                                println!("  559d9f01:{ln}: {}", line.trim());
+                            }
+                        }
+                    }
+                    if ok {
+                        bmg_ok += 1;
+                    } else {
+                        bmg_fail.push(format!("{h}: val={val_res:?} guard={guard_res:?} rq_alloc={rq_alloc} isfin={isfin}"));
+                    }
+                }
+                Err(e) => {
+                    println!("BMG  {h}: STRICT TRANSLATE ERR: {e}");
+                    bmg_fail.push(format!("{h}: strict translate err {e}"));
+                }
+            }
+        }
+        crate::emit::TEST_INTEL_WINDOWS.set(prev_intel);
+        println!("=== BMG SUMMARY: {bmg_ok}/{} OK ===", BMG_16.len());
+
+        assert!(miss_fail.is_empty(), "MISS failures:\n{}", miss_fail.join("\n"));
+        assert!(bmg_fail.is_empty(), "BMG failures:\n{}", bmg_fail.join("\n"));
     }
 }

@@ -4943,7 +4943,10 @@ mod tests {
         let intel_only_count = loaded.values().filter(|f| f.intel_only).count();
         assert_eq!(intel_only_count, 11, "expected 11 Intel Arc-only low-scratch compute shaders");
         let bmg_count = loaded.values().filter(|f| f.battlemage.is_some()).count();
-        assert_eq!(bmg_count, 16, "expected 16 Battlemage guarded RT shader copies");
+        assert_eq!(
+            bmg_count, 0,
+            "NS3-5.1 retired all 16 Battlemage HLSL copies to pure-Rust native DXIL"
+        );
         for ps in ["64ea0f3428db6a24", "6539386abadf88c7"] {
             let h = ReplacementHash::parse(ps).unwrap();
             let f = loaded.get(&(h, "pixel")).unwrap_or_else(|| panic!("missing pixel shader {ps}"));
