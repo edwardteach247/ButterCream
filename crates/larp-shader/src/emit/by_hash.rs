@@ -2588,9 +2588,9 @@ mod w9d_phase3a_by_hash_tests {
         for h in [0xe4a9_f58e_3acf_cf7b, 0x1f1f_bd86_759b_3da2] {
             assert_eq!(rule_of(h), Some(Rule::LanePairs), "{h:016x}");
         }
-        // FN2-4E-BIG5: `2561af9577c47289` uses `WaveWideMade` by default (`-48.8%` DXIL,
-        // `-51.7%` insts, `-49.3%` samples, bounded loops verified); `=0` restores `LanePairs`.
-        assert_eq!(big5::with_big5_rule_fix(true, || rule_of(0x2561_af95_77c4_7289)), Some(Rule::WaveWideMade));
+        // FN2-4E-BIG5: `2561af9577c47289` stays on `LanePairs` (live RTX 3080 Ti CardTimes proved
+        // `WaveWideMade` regressed 0.158 -> 1.121 ms/f due to 14 unfused barriers inside the 64-thread loop).
+        assert_eq!(big5::with_big5_rule_fix(true, || rule_of(0x2561_af95_77c4_7289)), Some(Rule::LanePairs));
         assert_eq!(big5::with_big5_rule_fix(false, || rule_of(0x2561_af95_77c4_7289)), Some(Rule::LanePairs));
         assert!(stripped_gone_of(0x1f1f_bd86_759b_3da2));
     }
