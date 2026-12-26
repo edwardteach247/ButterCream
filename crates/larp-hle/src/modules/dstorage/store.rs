@@ -531,7 +531,7 @@ unsafe fn read_nobuf_into_raw(
         let step = (buf_len - got).min(64 << 20);
         // SAFETY: `got` stays sector-aligned until EOF returns a partial read; `ptr` owns `buf_len` bytes.
         let dst = unsafe { std::slice::from_raw_parts_mut(ptr.add(got), step) };
-        match file.seek_read(dst, offset + got as u64)? {
+        match super::shield::file_read(|| file.seek_read(dst, offset + got as u64))? {
             0 => return Err(std::io::ErrorKind::UnexpectedEof.into()),
             n => {
                 got += n;
@@ -550,6 +550,11 @@ unsafe fn read_nobuf_into_raw(
 #[inline]
 fn free_space_covers(free: Option<u64>, need_bytes: u64, min_free: u64) -> bool {
     free.is_some_and(|bytes| bytes >= min_free.saturating_add(need_bytes))
+}
+
+#[inline]
+fn record_fits_store_cap(record_len: u64, cap: u64) -> bool {
+    HEADER.checked_add(record_len).is_some_and(|total| total <= cap)
 }
 
 struct BatchHandles {
@@ -721,12 +726,21 @@ fn cache_seek_penalty(dir: &Path) -> Option<bool> {
     use std::os::windows::fs::OpenOptionsExt as _;
     use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
 
-    let directory = OpenOptions::new()
-        .access_mode(0)
-        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
-        .open(dir)
-        .ok()?;
-    super::seek_penalty(&directory)
+    // Walk ancestors so a fresh first run (before `<cache>\dstorage` exists)
+    // still detects the backing volume's seek penalty accurately.
+    for cand in dir.ancestors() {
+        let Ok(directory) = OpenOptions::new()
+            .access_mode(0)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(cand)
+        else {
+            continue;
+        };
+        if let Some(penalty) = super::seek_penalty(&directory) {
+            return Some(penalty);
+        }
+    }
+    None
 }
 
 /// Keeps decoded results in `dir` (a folder of the cache) across runs. The
@@ -871,7 +885,7 @@ fn free_bytes(dir: &Path) -> Option<u64> {
 
 fn read_all_at(file: &std::fs::File, mut out: &mut [u8], mut at: u64) -> std::io::Result<()> {
     while !out.is_empty() {
-        match file.seek_read(out, at)? {
+        match super::shield::file_read(|| file.seek_read(out, at))? {
             0 => return Err(std::io::ErrorKind::UnexpectedEof.into()),
             n => {
                 out = &mut out[n..];
@@ -1351,7 +1365,8 @@ fn load(store: &Store, dir: &Path) -> std::io::Result<Files> {
     let existing_data_len = probe_existing_len(&data_path)?;
     let existing_index_len = probe_existing_len(&index_path)?;
     let (data, index) = (open_file(&data_path)?, open_file(&index_path)?);
-    let nobuf_sector = if store.is_ssd {
+    let is_ssd = store.is_ssd || super::seek_penalty(&data) == Some(false);
+    let nobuf_sector = if is_ssd {
         super::query_sector_size(&data)
             .filter(|&s| store_nobuf_enabled(Some(false), s))
             .unwrap_or(0)
@@ -1865,7 +1880,7 @@ impl Ahead {
         self.valid = 0;
         if self.streak >= 3 && out.len() <= WINDOW / 2 {
             self.bytes.resize(WINDOW, 0);
-            if let Ok(n) = file.seek_read(&mut self.bytes, at)
+            if let Ok(n) = super::shield::file_read(|| file.seek_read(&mut self.bytes, at))
                 && n >= out.len()
             {
                 self.base = at;
@@ -2338,6 +2353,10 @@ impl Wanted<'_> {
                 return None;
             }
             let record_len = (RECORD_HEAD + self.file.path.len()).saturating_add(bytes.len()) as u64;
+            if !record_fits_store_cap(record_len, store.cap) {
+                OVER_CAP.fetch_add(1, Relaxed);
+                return None;
+            }
             if !store.has_room(record_len) {
                 NO_ROOM.fetch_add(1, Relaxed);
                 return None;
@@ -2567,10 +2586,15 @@ mod tests {
         let newer = FileId { time: 8, ..file() };
         assert_eq!(get(&store, &newer, 0, 3000), None);
         // A changed byte of the data: the record fails its CRC.
+        // Drop `files` first because `open_file` denies concurrent writers, and
+        // `files.data` may use `FILE_FLAG_NO_BUFFERING` on SSDs.
         let at = store.index.get(&Key::of(&f, &request(4096, 2000))).unwrap().offset;
-        write_all_at(&files.data, &[0xff], at + RECORD_HEAD as u64 + f.path.len() as u64 + 10).unwrap();
+        drop(files);
+        let raw_data = open_file(&dir.join("data.bin")).unwrap();
+        write_all_at(&raw_data, &[0xff], at + RECORD_HEAD as u64 + f.path.len() as u64 + 10).unwrap();
+        drop(raw_data);
         assert_eq!(get(&store, &f, 4096, 2000), None);
-        drop((store, files));
+        drop(store);
         // A damaged index record is left out, a torn one at the end cut off.
         let index = std::fs::OpenOptions::new().write(true).open(dir.join("index.bin")).unwrap();
         write_all_at(&index, &[0x55], HEADER + 3).unwrap();
@@ -2941,19 +2965,23 @@ mod tests {
             let k = Key::of(f, &request(0, n as u32));
             map.insert(k, store.index.get(&k).unwrap());
         }
+        // `load()` calls `should_reset_stale_store` on a buffered handle before `reopen_nobuf_data`.
+        let data_len = files.data_len;
+        drop(files);
+        let raw_data = open_file(&dir.join("data.bin")).unwrap();
         // >= 1/8 free: never triggers even if 0% match.
-        assert_eq!(should_reset_stale_store(cap * 2, files.data_len, &files.data, &map, |_, _, _| false), None);
+        assert_eq!(should_reset_stale_store(cap * 2, data_len, &raw_data, &map, |_, _, _| false), None);
         // 2/3 match: keeps store.
         assert_eq!(
-            should_reset_stale_store(cap, files.data_len, &files.data, &map, |p, _, _| p != "x:\\pack\\c.rpf"),
+            should_reset_stale_store(cap, data_len, &raw_data, &map, |p, _, _| p != "x:\\pack\\c.rpf"),
             None
         );
         // 1/3 match (<50%) and <1/8 free: resets store.
         assert_eq!(
-            should_reset_stale_store(cap, files.data_len, &files.data, &map, |p, _, _| p == "x:\\pack\\a.rpf"),
+            should_reset_stale_store(cap, data_len, &raw_data, &map, |p, _, _| p == "x:\\pack\\a.rpf"),
             Some((3, 1))
         );
-        drop(files);
+        drop(raw_data);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3181,5 +3209,37 @@ mod tests {
         let missing = std::env::temp_dir().join(format!("bc_store_missing_{}.bin", std::process::id()));
         let _ = std::fs::remove_file(&missing);
         assert_eq!(probe_existing_len(&missing).unwrap(), None);
+    }
+
+    #[test]
+    fn record_cap_and_shield_file_read_and_ancestor_probe() {
+        assert!(!record_fits_store_cap(1, 0));
+        assert!(!record_fits_store_cap(1, HEADER));
+        assert!(record_fits_store_cap(1, HEADER + 1));
+        assert!(!record_fits_store_cap(u64::MAX, u64::MAX));
+
+        // Ancestor walk handles a leaf directory that does not exist yet.
+        let base = dir("ancestor-probe");
+        let missing = base.join("nested").join("dstorage");
+        let _ = std::fs::remove_dir_all(&missing);
+        assert_eq!(cache_seek_penalty(&missing), cache_seek_penalty(&base));
+
+        // Ensure `read_all_at` and `Ahead::read` route through `shield::file_read`.
+        let p = base.join("shield-read.bin");
+        std::fs::write(&p, vec![0x5Au8; 8192]).unwrap();
+        let f = open_file(&p).unwrap();
+        let before = super::super::shield::file_read_calls();
+        let mut buf = [0u8; 64];
+        read_all_at(&f, &mut buf, 0).unwrap();
+        let after_all = super::super::shield::file_read_calls();
+        assert!(after_all > before);
+        let mut ahead = Ahead::new();
+        for i in 0..4u64 {
+            ahead.read(&f, &mut buf, i * 64).unwrap();
+        }
+        let after_ahead = super::super::shield::file_read_calls();
+        assert!(after_ahead > after_all);
+        drop(f);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
