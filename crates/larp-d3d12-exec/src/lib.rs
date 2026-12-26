@@ -1,13 +1,19 @@
-//! Pure-Rust, zero-global-lock execution planning & cadence state machines (`FN2-ARC.2`).
+//! Zero-global-lock execution planning, cadence state machines, and direct
+//! D3D12 segmented command-list execution (`FN2-ARC.2` / `NS3-3.1`).
 //!
-//! Zero `windows` / D3D12 COM dependencies, zero global mutexes, zero `unsafe`:
 //! - [`cadence`]: `FrameCadenceEngine` Mode A/B/C/D pacing authority & `TwoStageState`
 //! - [`exec_plan`]: `ListBatchPlan` / `PodExecPlan` batch coalescer & `FenceRetirementTracker`
+//! - [`segment_pool`]: 64-byte [`PassSummary`], [`SegmentPool`] owning pooled
+//!   `(ID3D12CommandAllocator, ID3D12GraphicsCommandList7)` segments with cached
+//!   `CommandList2/4/6/7/10` interfaces, [`GpuSink`] abstraction, and inline
+//!   Baphomet absorption planner.
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_op_in_unsafe_fn)]
 
 pub mod cadence;
 pub mod exec_plan;
+pub mod segment_pool;
 
 pub use cadence::*;
 pub use exec_plan::*;
+pub use segment_pool::*;

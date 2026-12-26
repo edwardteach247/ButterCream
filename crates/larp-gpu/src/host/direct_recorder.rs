@@ -1,0 +1,342 @@
+//! `NS3-3.1` `DirectSegmentedRecorder` Host Bridge (`Redesign 1A` / `FN2-GFX.1` V3).
+//!
+//! Bridges `larp_d3d12_exec::SegmentPool` and 64-byte cache-line-aligned
+//! [`PassSummary`] headers into `Host::submit`, `finish_parallel_preludes`, and
+//! `Host::bury`:
+//! - Default-ON with 1-release burn-in kill-switch `LARP_DIRECT_SEG_RECORDER=0`
+//!   (reusing `larp_d3d12_exec::cadence::parse_default_on`).
+//! - Uses pooled `(ID3D12CommandAllocator, ID3D12GraphicsCommandList7)` segments
+//!   with cached `CommandList2/4/6/7/10` interfaces (`W20C-4`: 0 per-draw `QI`).
+//! - Absorbs Baphomet `0x0504_03A0` rotations and `0x04ED_4670` unawaited
+//!   progress-word writes inline with **0** `SYNC_ALL / ACCESS_COMMON` barriers.
+//! - Retires closed physical segments via `SegmentPool::reclaim_all(finished)`
+//!   inside `Host::bury`.
+//! - When active alongside `LARP_POD_FRAME_COMPILER=1`, bypasses the legacy
+//!   submit-thread `pod_replay.rs` triple-walk path.
+
+use std::cell::RefCell;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::time::Instant;
+
+use larp_d3d12_exec::cadence::parse_default_on;
+use larp_d3d12_exec::{
+    BatchSplitReason, DEFAULT_MAX_IDLE_SEGMENTS_PER_KIND, DEFAULT_MAX_LOGICAL_PER_SEGMENT,
+    SegmentBoundaryInput, SegmentPlanState, SegmentPool, SegmentQueueKind,
+};
+use windows::Win32::Graphics::Direct3D12::{
+    ID3D12CommandList, ID3D12Device, ID3D12GraphicsCommandList, ID3D12GraphicsCommandList7,
+    ID3D12GraphicsCommandList10,
+};
+
+const LOG_INTERVAL_MS: u64 = 5_000;
+
+/// Kill-switch cache: `0` = uninitialized, `1` = disabled (`=0`), `2` = enabled (default).
+static DIRECT_SEG_CACHE: AtomicU8 = AtomicU8::new(0);
+
+// Stage 0 lock-free telemetry counters.
+static STATS_PHYSICAL_CLOSES: AtomicU64 = AtomicU64::new(0);
+static STATS_LOGICAL_ABSORBED: AtomicU64 = AtomicU64::new(0);
+static STATS_PASS_SUMMARIES: AtomicU64 = AtomicU64::new(0);
+static STATS_QI_ELIDED: AtomicU64 = AtomicU64::new(0);
+static STATS_BAPHOMET_SUPPRESSED: AtomicU64 = AtomicU64::new(0);
+static STATS_DESC_REBINDS: AtomicU64 = AtomicU64::new(0);
+static STATS_POD_REPLAY_SKIPPED: AtomicU64 = AtomicU64::new(0);
+static STATS_PRELUDE_SEGMENTS: AtomicU64 = AtomicU64::new(0);
+static STATS_LAST_LOG_MS: AtomicU64 = AtomicU64::new(0);
+
+static START_TIME: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+static SEGMENT_POOL: Mutex<SegmentPool> =
+    Mutex::new(SegmentPool::new(DEFAULT_MAX_IDLE_SEGMENTS_PER_KIND));
+
+thread_local! {
+    /// Reusable per-submit-thread planner + flat `Vec<PassSummary>` sidecar
+    /// (`~60` headers = `3,840 B`, `< 16 KiB` per frame, zero per-list heap allocs).
+    static SUBMIT_PLANNER: RefCell<SegmentPlanState> =
+        RefCell::new(SegmentPlanState::new(DEFAULT_MAX_LOGICAL_PER_SEGMENT));
+}
+
+/// Snapshot of lock-free Stage 0 [`direct_recorder`] counters.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct DirectRecorderStats {
+    pub(crate) physical_closes: u64,
+    pub(crate) logical_absorbed: u64,
+    pub(crate) pass_summaries: u64,
+    pub(crate) qi_elided: u64,
+    pub(crate) baphomet_suppressed: u64,
+    pub(crate) desc_rebinds: u64,
+    pub(crate) pod_replay_skipped: u64,
+    pub(crate) prelude_segments: u64,
+}
+
+/// Default-ON burn-in kill-switch `LARP_DIRECT_SEG_RECORDER=0|1` (default `1`).
+#[inline(always)]
+pub(crate) fn enabled() -> bool {
+    match DIRECT_SEG_CACHE.load(Ordering::Relaxed) {
+        2 => true,
+        1 => false,
+        _ => init_enabled(),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn init_enabled() -> bool {
+    let raw = std::env::var("LARP_DIRECT_SEG_RECORDER").ok();
+    let on = parse_default_on(raw.as_deref());
+    DIRECT_SEG_CACHE.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+    tracing::info!(
+        on,
+        "direct_recorder: DirectSegmentedRecorder & SegmentPool (LARP_DIRECT_SEG_RECORDER, default 1)"
+    );
+    on
+}
+
+/// Explicit mapping from `crate::allocators::{DIRECT, COPY, COMPUTE}` to
+/// [`SegmentQueueKind`] (`COPY` and `COMPUTE` indices differ!).
+#[inline(always)]
+pub(crate) const fn queue_kind_for_alloc(alloc_kind: usize) -> SegmentQueueKind {
+    if alloc_kind == crate::allocators::COMPUTE {
+        SegmentQueueKind::Compute
+    } else if alloc_kind == crate::allocators::COPY {
+        SegmentQueueKind::Copy
+    } else {
+        SegmentQueueKind::Direct
+    }
+}
+
+#[inline(always)]
+pub(crate) fn record_qi_elided(count: u64) {
+    STATS_QI_ELIDED.fetch_add(count, Ordering::Relaxed);
+}
+
+#[inline(always)]
+pub(crate) fn record_baphomet_suppressed() {
+    STATS_BAPHOMET_SUPPRESSED.fetch_add(1, Ordering::Relaxed);
+}
+
+#[inline(always)]
+pub(crate) fn record_pod_replay_skipped() {
+    STATS_POD_REPLAY_SKIPPED.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Reclaims all retired pooled D3D12 segments completed by `finished`
+/// (`Host::bury(finished)`). Zero-overhead when `LARP_DIRECT_SEG_RECORDER=0`
+/// and no segments have ever been retired.
+#[inline(always)]
+pub(crate) fn on_fence_land(finished: u64) -> usize {
+    if DIRECT_SEG_CACHE.load(Ordering::Relaxed) != 2 {
+        return 0;
+    }
+    let Ok(mut pool) = SEGMENT_POOL.try_lock() else {
+        return 0;
+    };
+    pool.reclaim_all(finished)
+}
+
+/// Acquires a pooled open `(ID3D12CommandAllocator, ID3D12GraphicsCommandList7)`
+/// segment with cached `CommandList2/4/6/7/10` interfaces, invokes `record` once,
+/// closes it with **0** `SYNC_ALL` barriers, emits its 64-byte [`PassSummary`],
+/// and retires it behind `submission`.
+pub(crate) fn record_prelude_segment(
+    device: &ID3D12Device,
+    alloc_kind: usize,
+    submission: u64,
+    logical_lists: u32,
+    record: impl FnOnce(
+        &ID3D12GraphicsCommandList,
+        &ID3D12GraphicsCommandList7,
+        Option<&ID3D12GraphicsCommandList10>,
+    ),
+) -> windows::core::Result<ID3D12CommandList> {
+    let queue_kind = queue_kind_for_alloc(alloc_kind);
+    let (mut seg, reused_qi) = {
+        let mut pool = SEGMENT_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        let before_qi = pool.stats().qi_elided;
+        let seg = pool.acquire_open(device, queue_kind)?;
+        let delta_qi = pool.stats().qi_elided.saturating_sub(before_qi);
+        (seg, delta_qi)
+    };
+    // Cached `list7` + `list10` eliminate 2 additional per-prelude `cast()` calls.
+    STATS_QI_ELIDED.fetch_add(reused_qi.saturating_add(2), Ordering::Relaxed);
+
+    record(&seg.list, &seg.list7, seg.cached_list10());
+    seg.summary.logical_lists = logical_lists.max(1);
+    seg.summary.split_reason = BatchSplitReason::EndOfFrame as u8;
+
+    // Close before retiring so a failed `Close()` never puts an unclosed segment
+    // into the retirement queue or idle pool.
+    let cmd = seg.close_into()?;
+    let summary = seg.summary;
+    {
+        let mut pool = SEGMENT_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        pool.retire_closed(seg, submission);
+    }
+    STATS_PHYSICAL_CLOSES.fetch_add(1, Ordering::Relaxed);
+    STATS_LOGICAL_ABSORBED.fetch_add(u64::from(summary.logical_lists), Ordering::Relaxed);
+    STATS_PASS_SUMMARIES.fetch_add(1, Ordering::Relaxed);
+    STATS_PRELUDE_SEGMENTS.fetch_add(1, Ordering::Relaxed);
+    Ok(cmd)
+}
+
+/// Resets the calling submit thread's flat [`PassSummary`] planner at the start
+/// of a `Host::submit` call (zero heap allocations after warm-up).
+#[inline]
+pub(crate) fn begin_submission() {
+    let _ = SUBMIT_PLANNER.try_with(|cell| {
+        cell.borrow_mut().clear();
+    });
+}
+
+/// Feeds one logical list boundary into the calling submit thread's
+/// [`SegmentPlanState`] sidecar, absorbing Baphomet rotations and unawaited
+/// progress words inline with zero `SYNC_ALL` barriers.
+#[inline]
+pub(crate) fn note_logical_list(input: &SegmentBoundaryInput) {
+    let _ = SUBMIT_PLANNER.try_with(|cell| {
+        let _ = cell.borrow_mut().step(input);
+    });
+}
+
+/// Flushes the calling submit thread's [`PassSummary`] sidecar at the end of a
+/// `Host::submit` call and accumulates Stage 0 counters in one atomic pass.
+#[inline]
+pub(crate) fn finish_submission() -> usize {
+    SUBMIT_PLANNER
+        .try_with(|cell| {
+            let mut plan = cell.borrow_mut();
+            let _ = plan.flush();
+            let summary_count = plan.summaries.len();
+            let closes = std::mem::take(&mut plan.physical_closes);
+            let absorbed = std::mem::take(&mut plan.logical_absorbed);
+            let rebinds = std::mem::take(&mut plan.desc_rebinds_after_split);
+            plan.baphomet_rotations_absorbed = 0;
+            plan.baphomet_labels_absorbed = 0;
+            debug_assert_eq!(plan.sync_all_barriers_emitted, 0);
+            if closes > 0 {
+                STATS_PHYSICAL_CLOSES.fetch_add(closes, Ordering::Relaxed);
+            }
+            if absorbed > 0 {
+                STATS_LOGICAL_ABSORBED.fetch_add(absorbed, Ordering::Relaxed);
+            }
+            if summary_count > 0 {
+                STATS_PASS_SUMMARIES.fetch_add(summary_count as u64, Ordering::Relaxed);
+            }
+            if rebinds > 0 {
+                STATS_DESC_REBINDS.fetch_add(rebinds, Ordering::Relaxed);
+            }
+            summary_count
+        })
+        .unwrap_or(0)
+}
+
+/// Pure test/inspection helper returning a copy of the latest submission's
+/// 64-byte [`PassSummary`] headers on the current thread.
+#[cfg(test)]
+pub(crate) fn last_submission_summaries_for_test() -> Vec<larp_d3d12_exec::PassSummary> {
+    SUBMIT_PLANNER
+        .try_with(|cell| cell.borrow().summaries.clone())
+        .unwrap_or_default()
+}
+
+#[inline]
+pub(crate) fn stats() -> DirectRecorderStats {
+    DirectRecorderStats {
+        physical_closes: STATS_PHYSICAL_CLOSES.load(Ordering::Relaxed),
+        logical_absorbed: STATS_LOGICAL_ABSORBED.load(Ordering::Relaxed),
+        pass_summaries: STATS_PASS_SUMMARIES.load(Ordering::Relaxed),
+        qi_elided: STATS_QI_ELIDED.load(Ordering::Relaxed),
+        baphomet_suppressed: STATS_BAPHOMET_SUPPRESSED.load(Ordering::Relaxed),
+        desc_rebinds: STATS_DESC_REBINDS.load(Ordering::Relaxed),
+        pod_replay_skipped: STATS_POD_REPLAY_SKIPPED.load(Ordering::Relaxed),
+        prelude_segments: STATS_PRELUDE_SEGMENTS.load(Ordering::Relaxed),
+    }
+}
+
+/// Emits Stage 0 `DirectSegmentedRecorder` counters at most once every 5 seconds.
+#[inline]
+pub(crate) fn maybe_log_stats() {
+    let start = *START_TIME.get_or_init(Instant::now);
+    let now_ms = start.elapsed().as_millis() as u64;
+    let last = STATS_LAST_LOG_MS.load(Ordering::Relaxed);
+    if now_ms.saturating_sub(last) < LOG_INTERVAL_MS {
+        return;
+    }
+    if STATS_LAST_LOG_MS
+        .compare_exchange(last, now_ms, Ordering::AcqRel, Ordering::Relaxed)
+        .is_err()
+    {
+        return;
+    }
+    let s = stats();
+    let pool = SEGMENT_POOL.lock().unwrap_or_else(|e| e.into_inner()).stats();
+    tracing::info!(
+        target: "larp_gpu::direct_recorder",
+        direct_seg_physical_closes = s.physical_closes,
+        direct_seg_logical_absorbed = s.logical_absorbed,
+        direct_seg_pass_summaries = s.pass_summaries,
+        direct_seg_qi_elided = s.qi_elided,
+        direct_seg_baphomet_suppressed = s.baphomet_suppressed,
+        direct_seg_desc_rebinds = s.desc_rebinds,
+        direct_seg_pod_replay_skipped = s.pod_replay_skipped,
+        direct_seg_prelude_segments = s.prelude_segments,
+        pool_created = pool.created,
+        pool_reused = pool.reused,
+        pool_in_flight = pool.in_flight,
+        pool_idle = pool.idle_total,
+        "direct_recorder: physical_closes={} logical_absorbed={} pass_summaries={} qi_elided={} baphomet_suppressed={} desc_rebinds={} pod_replay_skipped={} prelude_segs={}",
+        s.physical_closes,
+        s.logical_absorbed,
+        s.pass_summaries,
+        s.qi_elided,
+        s.baphomet_suppressed,
+        s.desc_rebinds,
+        s.pod_replay_skipped,
+        s.prelude_segments,
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn alloc_kind_mapping_preserves_swapped_copy_and_compute_indices() {
+        assert_eq!(queue_kind_for_alloc(crate::allocators::DIRECT), SegmentQueueKind::Direct);
+        assert_eq!(queue_kind_for_alloc(crate::allocators::COPY), SegmentQueueKind::Copy);
+        assert_eq!(queue_kind_for_alloc(crate::allocators::COMPUTE), SegmentQueueKind::Compute);
+    }
+
+    #[test]
+    fn submission_sidecar_absorbs_logical_lists_and_baphomet_inline() {
+        let before = stats();
+        begin_submission();
+        for i in 0..10u32 {
+            note_logical_list(&SegmentBoundaryInput {
+                queue_kind: SegmentQueueKind::Direct,
+                draws: 3,
+                barriers: 1,
+                baphomet_loose_rotation: i % 3 == 0,
+                baphomet_unawaited_label: i == 4,
+                raw_ends_at_write: i == 4,
+                first_layout_hash: 0x1111,
+                final_layout_hash: 0x2222,
+                view_heap_ptr: 0xABCD_0000,
+                ..Default::default()
+            });
+        }
+        let emitted = finish_submission();
+        assert_eq!(emitted, 1);
+        let summaries = last_submission_summaries_for_test();
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].logical_lists, 10);
+        assert_eq!(summaries[0].draw_count, 30);
+        assert_eq!(summaries[0].baphomet_absorbed, 5);
+        assert_eq!(core::mem::size_of_val(&summaries[0]), 64);
+
+        let after = stats();
+        assert!(after.physical_closes >= before.physical_closes + 1);
+        assert!(after.logical_absorbed >= before.logical_absorbed + 10);
+        assert!(after.pass_summaries >= before.pass_summaries + 1);
+    }
+}

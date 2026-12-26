@@ -472,6 +472,18 @@ impl<T> FenceRetirementTracker<T> {
         self.pending.push_back((fence, item));
     }
 
+    /// Inserts `(fence, item)` keeping `pending` sorted in ascending fence order
+    /// (`O(1)` fast path when submissions arrive in order; binary-search insert on
+    /// rare out-of-order enqueue so retirement never stalls behind a higher fence).
+    pub fn enqueue_sorted(&mut self, fence: u64, item: T) {
+        if self.pending.back().is_none_or(|&(last, _)| last <= fence) {
+            self.pending.push_back((fence, item));
+            return;
+        }
+        let idx = self.pending.partition_point(|&(f, _)| f <= fence);
+        self.pending.insert(idx, (fence, item));
+    }
+
     pub fn drain_completed(&mut self, completed_fence: u64, mut on_retire: impl FnMut(T)) -> usize {
         let mut count = 0usize;
         while let Some(&(fence, _)) = self.pending.front() {

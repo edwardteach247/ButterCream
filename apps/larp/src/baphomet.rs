@@ -1,38 +1,27 @@
-//! Baphomet Patch (`FN2-GFX.1`, adapted from `09-darner` `9fb71388`, GPL-3.0-or-later).
+//! Baphomet Patch (`FN2-GFX.1` / `NS3-3.1`, adapted from `09-darner` `9fb71388`, GPL-3.0-or-later).
 //!
-//! Eliminates spurious physical command-list splits and barrier flushes on two
-//! retail `1.0.2.1` RAGE command-list entry points:
-//! - `0x0504_03A0` (`ListSplits`): RAGE rotates its guest list token within the
-//!   same segment strictly to sort draw packets. Marks the thread's
-//!   `frame_compiler` state `loose = true` so the open `PodStream` / physical
-//!   list carries across the token rotation without forcing `Close()` /
-//!   `ExecuteCommandLists`.
-//! - `0x04ED_4670` (`LabelWord`): RAGE writes an unawaited GPU progress marker
-//!   word. Classifies the marker `goes_on(false)` so it records inline as
-//!   `IrOpcode::WriteBufferImmediate` instead of splitting physical lists or
-//!   taking `PodFallbackReason::Other`.
+//! Resolves both retail `1.0.2.1` RAGE command-list entry points exclusively via
+//! `larp_titledb::TitleDb::retail_1_0_2_1()` (zero raw hex RVAs or hardcoded
+//! prologues) and installs `.pdata`-safe [`larp_loader::AtomicRelayHook`] relays
+//! behind `ymm0..ymm15`-preserving pre-call thunks:
+//! - `SymbolId::BAPHOMET_ROTATE` (`ListSplits`): RAGE rotates its guest list token
+//!   within the same segment strictly to sort draw packets. Marks the thread's
+//!   state `loose = true` so the open `DirectSegmentedRecorder` / `PodStream`
+//!   segment carries across the token rotation without closing or emitting a
+//!   global barrier.
+//! - `SymbolId::BAPHOMET_PROGRESS` (`LabelWord`): RAGE writes an unawaited GPU
+//!   progress marker word. Classifies the marker `goes_on(false)` so it records
+//!   inline as `WriteBufferImmediate` instead of splitting physical segments.
 //!
 //! Controlled by kill-switch `LARP_BAPHOMET_COALESCE=0|1` (default `1`).
 
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-/// Retail `1.0.2.1` executable BLAKE3 digest (`larp_titledb::RETAIL_1_0_2_1_BLAKE3`).
-pub const RETAIL_1_0_2_1_BLAKE3: &str =
-    "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
-
-/// `ListSplits` (`0x0504_03A0`, `.text` file offset `0x0503_F7A0`, `RSI_RDI_28`).
-pub const LIST_SPLITS_RVA: usize = 0x0504_03A0;
-pub const LIST_SPLITS_ENTRY: &[u8] = &[0x56, 0x57, 0x48, 0x83, 0xEC, 0x28];
-pub const LIST_SPLITS_PROLOGUE: [u8; 16] = [
-    0x56, 0x57, 0x48, 0x83, 0xEC, 0x28, 0x8B, 0x41, 0x08, 0x48, 0x89, 0xCE, 0x39, 0xD0, 0x0F, 0x94,
-];
-
-/// `LabelWord` (`0x04ED_4670`, `.text` file offset `0x04ED_3A70`, `RSI_RDI_28`).
-pub const LABEL_WORD_RVA: usize = 0x04ED_4670;
-pub const LABEL_WORD_ENTRY: &[u8] = &[0x56, 0x57, 0x48, 0x83, 0xEC, 0x28];
-pub const LABEL_WORD_PROLOGUE: [u8; 16] = [
-    0x56, 0x57, 0x48, 0x83, 0xEC, 0x28, 0x48, 0x8B, 0x79, 0x48, 0x89, 0xD6, 0x48, 0x85, 0xFF, 0x74,
-];
+use larp_loader::larp_titledb::{SymbolEntry, SymbolId, TitleDb};
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+use larp_loader::larp_titledb::HookMode;
 
 const WHICH_LIST_SPLITS: u32 = 2;
 const WHICH_LABEL_WORD: u32 = 4;
@@ -40,6 +29,8 @@ const WHICH_LABEL_WORD: u32 = 4;
 static INSTALLED: AtomicBool = AtomicBool::new(false);
 static O_LIST_SPLITS: AtomicUsize = AtomicUsize::new(0);
 static O_LABEL_WORD: AtomicUsize = AtomicUsize::new(0);
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+static INSTALLED_RELAYS: OnceLock<Vec<larp_loader::AtomicRelayHook>> = OnceLock::new();
 
 #[cfg(not(test))]
 unsafe extern "C" {
@@ -87,7 +78,7 @@ extern "system" fn before(which: u32) {
 extern "system" fn before(_which: u32) {}
 
 /// Preserves all caller-saved registers (`rax, rcx, rdx, r8..r11, rflags, ymm0..ymm15`)
-/// across the pre-call hook and tail-jumps to the original retail prologue.
+/// across the pre-call hook and tail-jumps to the `.pdata`-registered relay trampoline.
 #[cfg(target_arch = "x86_64")]
 macro_rules! baphomet_thunk {
     ($name:ident, $original:ident, $which:expr) => {
@@ -162,69 +153,104 @@ baphomet_thunk!(list_splits_thunk, O_LIST_SPLITS, WHICH_LIST_SPLITS);
 #[cfg(target_arch = "x86_64")]
 baphomet_thunk!(label_word_thunk, O_LABEL_WORD, WHICH_LABEL_WORD);
 
-struct DetourSpec<'a> {
-    name: &'static str,
-    rva: usize,
-    entry: &'static [u8],
-    prologue: &'static [u8; 16],
+struct RelaySpec<'a> {
+    entry: &'static SymbolEntry,
     hook: usize,
     original: &'a AtomicUsize,
 }
 
-fn verify_prologues(base: usize, specs: &[DetourSpec<'_>]) -> Result<(), String> {
-    for spec in specs {
-        // SAFETY: mapped title image verified before any title thread executes.
-        let got = unsafe { core::slice::from_raw_parts((base + spec.rva) as *const u8, spec.prologue.len()) };
-        if got != spec.prologue.as_slice() {
-            return Err(format!(
-                "baphomet: {} at title+{:#x} prologue mismatch (expected {:02x?}, got {:02x?})",
-                spec.name, spec.rva, spec.prologue, got
-            ));
-        }
+fn resolve_specs<'a>(
+    db: &TitleDb,
+    rotate_hook: usize,
+    progress_hook: usize,
+    rotate_orig: &'a AtomicUsize,
+    progress_orig: &'a AtomicUsize,
+) -> Option<[RelaySpec<'a>; 2]> {
+    let rotate = db.get(SymbolId::BAPHOMET_ROTATE)?;
+    let progress = db.get(SymbolId::BAPHOMET_PROGRESS)?;
+    if !rotate.has_verified_prologue() || !progress.has_verified_prologue() {
+        return None;
     }
-    Ok(())
+    Some([
+        RelaySpec {
+            entry: rotate,
+            hook: rotate_hook,
+            original: rotate_orig,
+        },
+        RelaySpec {
+            entry: progress,
+            hook: progress_hook,
+            original: progress_orig,
+        },
+    ])
 }
 
-fn install_all_atomic<FDetour, FRestore>(
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+fn pe_image_size(base: usize) -> Option<usize> {
+    if base == 0 {
+        return None;
+    }
+    // SAFETY: `base` is the mapped title PE image header verified before title threads start.
+    unsafe {
+        let dos = base as *const u8;
+        if dos.cast::<u16>().read_unaligned() != 0x5A4D {
+            return None;
+        }
+        let e_lfanew = dos.add(0x3C).cast::<u32>().read_unaligned() as usize;
+        if e_lfanew == 0 || e_lfanew > 0x1000 {
+            return None;
+        }
+        let nt = dos.add(e_lfanew);
+        if nt.cast::<u32>().read_unaligned() != 0x0000_4550 {
+            return None;
+        }
+        let size = nt.add(0x50).cast::<u32>().read_unaligned() as usize;
+        (size > 0x1000).then_some(size)
+    }
+}
+
+fn install_all_atomic<H, FInstall, FActivate, FRollback>(
     base: usize,
-    specs: &[DetourSpec<'_>; 2],
-    mut apply_detour: FDetour,
-    mut restore_bytes: FRestore,
-) -> Result<usize, String>
+    specs: &[RelaySpec<'_>; 2],
+    mut install_one: FInstall,
+    mut activate_one: FActivate,
+    mut rollback_one: FRollback,
+) -> Result<Vec<H>, String>
 where
-    FDetour: FnMut(usize, &'static [u8], usize, &AtomicUsize) -> Result<(), String>,
-    FRestore: FnMut(usize, &'static [u8]),
+    FInstall: FnMut(usize, usize, &AtomicUsize) -> Result<H, String>,
+    FActivate: FnMut(&H),
+    FRollback: FnMut(H),
 {
-    let mut placed: Vec<(usize, &'static [u8], &AtomicUsize)> = Vec::with_capacity(specs.len());
+    let mut placed: Vec<(H, &AtomicUsize)> = Vec::with_capacity(specs.len());
     for spec in specs {
-        if let Err(err) = apply_detour(base + spec.rva, spec.entry, spec.hook, spec.original) {
-            for (addr, orig_bytes, orig_slot) in placed.into_iter().rev() {
-                restore_bytes(addr, orig_bytes);
-                orig_slot.store(0, Ordering::Release);
+        let target = base
+            .checked_add(spec.entry.rva as usize)
+            .ok_or_else(|| format!("baphomet: address overflow for {}", spec.entry.name))?;
+        match install_one(target, spec.hook, spec.original) {
+            Ok(handle) => placed.push((handle, spec.original)),
+            Err(err) => {
+                for (handle, orig_slot) in placed.into_iter().rev() {
+                    rollback_one(handle);
+                    orig_slot.store(0, Ordering::Release);
+                }
+                return Err(format!(
+                    "baphomet: {} at title+{:#x} .pdata relay failed: {err}; rolled back all baphomet hooks",
+                    spec.entry.name, spec.entry.rva
+                ));
             }
-            return Err(format!(
-                "baphomet: {} at title+{:#x} detour failed: {err}; rolled back all baphomet hooks",
-                spec.name, spec.rva
-            ));
-        }
-        placed.push((base + spec.rva, spec.entry, spec.original));
-    }
-    Ok(placed.len())
-}
-
-#[cfg(target_os = "windows")]
-unsafe fn restore_code_bytes(target: usize, orig: &[u8]) {
-    let mut current = vec![0u8; orig.len()];
-    // SAFETY: mapped code verified readable at `target` before any title thread runs.
-    unsafe { core::ptr::copy_nonoverlapping(target as *const u8, current.as_mut_ptr(), orig.len()) };
-    if current != orig {
-        if let Err(e) = unsafe { larp_loader::patch(target, &current, orig) } {
-            tracing::error!("baphomet: rollback at {target:#x} failed: {e}");
         }
     }
+    // Activate only after EVERY trampoline pointer is stored with Release ordering.
+    let mut handles = Vec::with_capacity(placed.len());
+    for (handle, _) in placed {
+        activate_one(&handle);
+        handles.push(handle);
+    }
+    Ok(handles)
 }
 
-/// Installs the Baphomet Patch (`0x0504_03A0` `ListSplits`, `0x04ED_4670` `LabelWord`)
+/// Installs the Baphomet Patch (`SymbolId::BAPHOMET_ROTATE` & `SymbolId::BAPHOMET_PROGRESS`)
+/// via `larp-titledb` verification and `.pdata`-registered `AtomicRelayHook` relays
 /// before title threads start. Safe no-op on non-retail builds, non-AVX CPUs, or
 /// when `LARP_BAPHOMET_COALESCE=0`.
 pub fn install(blake3_hex: &str, base: usize) {
@@ -239,56 +265,88 @@ pub fn install(blake3_hex: &str, base: usize) {
             tracing::info!("baphomet: disabled (LARP_BAPHOMET_COALESCE=0)");
             return;
         }
-        if !blake3_hex.eq_ignore_ascii_case(RETAIL_1_0_2_1_BLAKE3) {
+        let db = TitleDb::retail_1_0_2_1();
+        if !db.build().matches_hex(blake3_hex) {
             tracing::debug!("baphomet: skipping non-retail build");
             return;
         }
         if !std::is_x86_feature_detected!("avx") {
-            tracing::info!("baphomet: AVX unavailable; skipping ymm-preserving detours");
+            tracing::info!("baphomet: AVX unavailable; skipping ymm-preserving relays");
             return;
         }
+        let Some(image_size) = pe_image_size(base) else {
+            tracing::warn!("baphomet: could not read mapped PE SizeOfImage; skipping relays");
+            return;
+        };
+        let Some(specs) = resolve_specs(
+            db,
+            list_splits_thunk as *const () as usize,
+            label_word_thunk as *const () as usize,
+            &O_LIST_SPLITS,
+            &O_LABEL_WORD,
+        ) else {
+            tracing::warn!("baphomet: TitleDb entries missing or unverified; skipping relays");
+            return;
+        };
         if INSTALLED.swap(true, Ordering::AcqRel) {
             return;
         }
-        let specs = [
-            DetourSpec {
-                name: "ListSplits",
-                rva: LIST_SPLITS_RVA,
-                entry: LIST_SPLITS_ENTRY,
-                prologue: &LIST_SPLITS_PROLOGUE,
-                hook: list_splits_thunk as *const () as usize,
-                original: &O_LIST_SPLITS,
-            },
-            DetourSpec {
-                name: "LabelWord",
-                rva: LABEL_WORD_RVA,
-                entry: LABEL_WORD_ENTRY,
-                prologue: &LABEL_WORD_PROLOGUE,
-                hook: label_word_thunk as *const () as usize,
-                original: &O_LABEL_WORD,
-            },
-        ];
-        if let Err(why) = verify_prologues(base, &specs) {
-            INSTALLED.store(false, Ordering::Release);
-            tracing::warn!("{why}");
-            return;
+        for spec in &specs {
+            let end = (spec.entry.rva as usize).saturating_add(spec.entry.mask_byte_len());
+            if end > image_size {
+                INSTALLED.store(false, Ordering::Release);
+                tracing::warn!(
+                    symbol = spec.entry.name,
+                    rva = format_args!("{:#x}", spec.entry.rva),
+                    image_size,
+                    "baphomet: symbol outside mapped image"
+                );
+                return;
+            }
+            // SAFETY: bounds checked against mapped PE `SizeOfImage` before title threads run.
+            if let Err(err) = unsafe { db.verify_prologue(base, spec.entry) } {
+                INSTALLED.store(false, Ordering::Release);
+                tracing::warn!(symbol = spec.entry.name, %err, "baphomet: prologue mismatch");
+                return;
+            }
         }
+        let Ok(zone) = larp_loader::RelayZone::create_near(base, image_size, 0x1_0000, 0x4000) else {
+            INSTALLED.store(false, Ordering::Release);
+            tracing::warn!("baphomet: failed to reserve .pdata RelayZone near title image");
+            return;
+        };
         match install_all_atomic(
             base,
             &specs,
-            |addr, entry, hook, orig| {
-                // SAFETY: exact 16-byte prologues verified above before title threads start;
-                // both 6-byte entries (`push rsi; push rdi; sub rsp, 0x28`) have zero RIP-relative ops.
-                unsafe { larp_loader::detour(addr, entry, &[], hook, orig) }.map_err(|e| e.to_string())
+            |target, hook, orig_slot| {
+                // Install in `HookMode::Off` first so `orig_slot` always holds the
+                // `.pdata`-registered trampoline before switching live to `HookMode::Replace`.
+                // SAFETY: exact retail 1.0.2.1 prologues verified via `TitleDb::verify_prologue`.
+                let relay = unsafe { zone.install(target, 0, hook, HookMode::Off) }
+                    .map_err(|e| e.to_string())?;
+                orig_slot.store(relay.original(), Ordering::Release);
+                Ok(relay)
             },
-            |addr, orig| unsafe { restore_code_bytes(addr, orig) },
+            |relay| {
+                let _ = relay.set_mode(HookMode::Replace);
+            },
+            |relay| {
+                if let Err(e) = relay.uninstall() {
+                    tracing::error!("baphomet: relay rollback failed: {e}");
+                }
+            },
         ) {
-            Ok(placed) => tracing::info!(
-                placed,
-                list_splits_rva = format_args!("{LIST_SPLITS_RVA:#x}"),
-                label_word_rva = format_args!("{LABEL_WORD_RVA:#x}"),
-                "baphomet: installed ListSplits (loose=true) & LabelWord (goes_on=false) hooks"
-            ),
+            Ok(relays) => {
+                let _ = zone.seal();
+                let placed = relays.len();
+                let _ = INSTALLED_RELAYS.set(relays);
+                tracing::info!(
+                    placed,
+                    rotate_rva = format_args!("{:#x}", specs[0].entry.rva),
+                    progress_rva = format_args!("{:#x}", specs[1].entry.rva),
+                    "baphomet: installed TitleDb .pdata relays (loose=true & goes_on=false)"
+                );
+            }
             Err(why) => {
                 INSTALLED.store(false, Ordering::Release);
                 tracing::warn!("{why}");
@@ -331,45 +389,36 @@ mod tests {
     }
 
     #[test]
-    fn partial_detour_failure_rolls_back_first_hook() {
+    fn resolves_titledb_entries_and_rolls_back_partial_relay_failure() {
+        let db = TitleDb::retail_1_0_2_1();
         let orig0 = AtomicUsize::new(0);
         let orig1 = AtomicUsize::new(0);
-        let specs = [
-            DetourSpec {
-                name: "ListSplits",
-                rva: LIST_SPLITS_RVA,
-                entry: LIST_SPLITS_ENTRY,
-                prologue: &LIST_SPLITS_PROLOGUE,
-                hook: 0x1000,
-                original: &orig0,
-            },
-            DetourSpec {
-                name: "LabelWord",
-                rva: LABEL_WORD_RVA,
-                entry: LABEL_WORD_ENTRY,
-                prologue: &LABEL_WORD_PROLOGUE,
-                hook: 0x2000,
-                original: &orig1,
-            },
-        ];
-        let mut restored = Vec::new();
+        let specs = resolve_specs(db, 0x1000, 0x2000, &orig0, &orig1)
+            .expect("both Baphomet symbols registered with verified prologues");
+        assert_eq!(specs[0].entry.id, SymbolId::BAPHOMET_ROTATE);
+        assert_eq!(specs[1].entry.id, SymbolId::BAPHOMET_PROGRESS);
+
+        let mut rolled_back = Vec::new();
+        let mut activated = Vec::new();
         let mut calls = 0usize;
         let err = install_all_atomic(
             0x1_0000_0000,
             &specs,
-            |addr, _entry, _hook, slot| {
+            |addr, _hook, slot| {
                 calls += 1;
                 if calls == 2 {
                     return Err("injected failure".to_owned());
                 }
                 slot.store(addr + 0x40, Ordering::Release);
-                Ok(())
+                Ok(addr)
             },
-            |addr, _bytes| restored.push(addr),
+            |&addr| activated.push(addr),
+            |addr| rolled_back.push(addr),
         )
-        .expect_err("second detour fails");
+        .expect_err("second relay fails");
         assert!(err.contains("rolled back"));
-        assert_eq!(restored, vec![0x1_0000_0000 + LIST_SPLITS_RVA]);
+        assert_eq!(rolled_back, vec![0x1_0000_0000 + specs[0].entry.rva as usize]);
+        assert!(activated.is_empty(), "must not activate before both trampolines exist");
         assert_eq!(orig0.load(Ordering::Acquire), 0);
         assert_eq!(orig1.load(Ordering::Acquire), 0);
     }

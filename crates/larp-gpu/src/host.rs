@@ -31,6 +31,7 @@ mod bubbles;
 #[cfg(not(feature = "diagnostics"))]
 mod cardwait;
 pub(crate) mod cmd_sink;
+pub(crate) mod direct_recorder;
 pub(crate) mod fills_after;
 pub(crate) mod frame_arena;
 pub(crate) mod frame_compiler;
@@ -4902,6 +4903,7 @@ fn bury_from_land(finished: u64) {
 fn bury_inner(finished: u64, from_land: bool, allow_overflow: bool) {
     frame_arena::on_fence_land(finished);
     frame_compiler::on_fence_land(finished);
+    direct_recorder::on_fence_land(finished);
     line_dir::try_reclaim();
     let bucketed = retirebuckets::on();
     if RETIRED_LISTS_COUNT.load(Ordering::Acquire) > 0 {
@@ -8988,6 +8990,13 @@ struct ColdListState {
 
 pub(crate) struct HostList {
     pub(crate) list: ID3D12GraphicsCommandList,
+    /// Cached `ID3D12GraphicsCommandList2` (`WriteBufferImmediate`), cast once
+    /// when the list is created (`W20C-4` / `NS3-3.1`: 0 per-call `QueryInterface`).
+    pub(crate) list2: Option<ID3D12GraphicsCommandList2>,
+    /// Cached `ID3D12GraphicsCommandList4` (render passes / `SetPipelineState1`).
+    pub(crate) list4: Option<ID3D12GraphicsCommandList4>,
+    /// Cached `ID3D12GraphicsCommandList6` (`DispatchMesh`).
+    pub(crate) list6: Option<ID3D12GraphicsCommandList6>,
     /// The same list as `ID3D12GraphicsCommandList7`, for its `Barrier`
     /// (`crate::barriers`): cast once when the list is made.
     pub(crate) list7: ID3D12GraphicsCommandList7,
@@ -19316,10 +19325,16 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             crate::passes::watch(&list);
             let list7 = list.cast::<ID3D12GraphicsCommandList7>()?;
+            let list2 = list.cast::<ID3D12GraphicsCommandList2>().ok();
+            let list4 = list.cast::<ID3D12GraphicsCommandList4>().ok();
+            let list6 = list.cast::<ID3D12GraphicsCommandList6>().ok();
             let list9 = list.cast::<ID3D12GraphicsCommandList9>().ok();
             let list10 = list.cast::<ID3D12GraphicsCommandList10>().ok();
             Ok(HostList {
                 list,
+                list2,
+                list4,
+                list6,
                 list7,
                 list9,
                 list10,
@@ -19637,7 +19652,31 @@ impl Host {
         }
         if pending.len() == 1 {
             let (slot, mut work) = pending.pop().unwrap();
-            if frame_compiler::enabled() {
+            if direct_recorder::enabled() {
+                match direct_recorder::record_prelude_segment(
+                    &self.device,
+                    crate::allocators::DIRECT,
+                    number,
+                    1,
+                    |list, list7, list10| {
+                        let cmd = SmallCmd {
+                            list: list.clone(),
+                            list7: list7.clone(),
+                            list10: list10.cloned(),
+                        };
+                        Self::record_prelude(&cmd, &mut work);
+                    },
+                ) {
+                    Ok(cmd) => {
+                        lists[slot] = Some(cmd);
+                        recycle_prelude_vec(work, free_vecs);
+                        return;
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "direct_recorder: single prelude segment failed; falling back");
+                    }
+                }
+            } else if frame_compiler::enabled() {
                 // Route through `pod_replay::PhysicalBatchPool` so physical command
                 // lists are pooled and recycled strictly on `Host::bury(finished)`.
                 match pod_replay::record_coalesced_batch(
@@ -19676,9 +19715,44 @@ impl Host {
             recycle_prelude_vec(work, free_vecs);
             return;
         }
-        // Under `LARP_POD_FRAME_COMPILER=1`, physically coalesce contiguous prelude
-        // slots through `pod_replay::record_coalesced_batch` (zero per-slot list churn).
-        if frame_compiler::enabled() {
+        // Under `LARP_DIRECT_SEG_RECORDER` (default ON), record non-parallel
+        // prelude slots directly onto pooled `larp_d3d12_exec::SegmentPool`
+        // segments with zero `None` holes and zero `pod_replay` fallback.
+        if direct_recorder::enabled() && pending.len() < PARALLEL_PRELUDE_MIN {
+            let mut failed = Vec::new();
+            for (slot, mut work) in pending.drain(..) {
+                match direct_recorder::record_prelude_segment(
+                    &self.device,
+                    crate::allocators::DIRECT,
+                    number,
+                    1,
+                    |list, list7, list10| {
+                        let cmd = SmallCmd {
+                            list: list.clone(),
+                            list7: list7.clone(),
+                            list10: list10.cloned(),
+                        };
+                        Self::record_prelude(&cmd, &mut work);
+                    },
+                ) {
+                    Ok(cmd) => {
+                        lists[slot] = Some(cmd);
+                        recycle_prelude_vec(work, free_vecs);
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "direct_recorder: inline prelude segment failed; falling back");
+                        failed.push((slot, work));
+                    }
+                }
+            }
+            if failed.is_empty() {
+                return;
+            }
+            *pending = failed;
+        }
+        // Under `LARP_POD_FRAME_COMPILER=1` (when `LARP_DIRECT_SEG_RECORDER=0`),
+        // physically coalesce contiguous prelude slots through `pod_replay::record_coalesced_batch`.
+        if !direct_recorder::enabled() && frame_compiler::enabled() {
             let kinds: Vec<pod_replay::SlotCoalesceKind> = (0..lists.len())
                 .map(|idx| {
                     if pending.iter().any(|&(s, _)| s == idx) {
@@ -29095,6 +29169,10 @@ impl Host {
         let passthrough = prelude_passthrough();
         let parallel_preludes = !cardzones_on;
         let fc_on = frame_compiler::enabled();
+        let direct_seg_on = direct_recorder::enabled();
+        if direct_seg_on {
+            direct_recorder::begin_submission();
+        }
         let mut run_to_slot: Vec<Option<usize>> = if fc_on { vec![None; runs.len()] } else { Vec::new() };
         let mut run_ends_at_write: Vec<bool> = if fc_on { vec![false; runs.len()] } else { Vec::new() };
         let skip_empty_on = late && !own && crate::perf_flags::opt_skip_empty_lists() && !cardzones_on;
@@ -29220,13 +29298,16 @@ impl Host {
                     Vec::new()
                 };
                 let raw_ends_at_write = list.ends_at_write();
-                let baphomet_unawaited = fc_on
+                let baphomet_unawaited = (fc_on || direct_seg_on)
                     && raw_ends_at_write
                     && frame_compiler::baphomet_enabled()
                     && frame_compiler::is_list_baphomet_unawaited(list.id())
                     && !has_job
                     && rt_boundary.is_none()
                     && list.deferred_ro().writes.len() <= 1;
+                if baphomet_unawaited && direct_seg_on {
+                    direct_recorder::record_baphomet_suppressed();
+                }
                 if fc_on && (raw_ends_at_write || has_job || rt_boundary.is_some()) {
                     frame_compiler::record_split_kind(
                         baphomet_unawaited,
@@ -29235,6 +29316,40 @@ impl Host {
                     );
                 }
                 let ends_at_write = raw_ends_at_write && !baphomet_unawaited;
+                if direct_seg_on {
+                    let baph_loose = frame_compiler::baphomet_enabled()
+                        && frame_compiler::is_list_baphomet_loose(list.id());
+                    let rt_flags = u16::from(list.rt_read.load(Ordering::Relaxed))
+                        | (u16::from(list.rt_write.load(Ordering::Relaxed)) << 1);
+                    let write_mask = u64::from(
+                        list.has_gpu_write.load(Ordering::Relaxed)
+                            || list.has_writes.load(Ordering::Relaxed),
+                    );
+                    let read_mask = u64::from(list.has_card_reads.load(Ordering::Relaxed));
+                    let has_bar = list.has_barriers.load(Ordering::Relaxed);
+                    let layout_hash = if has_bar { list.id() } else { 0 };
+                    direct_recorder::note_logical_list(&larp_d3d12_exec::SegmentBoundaryInput {
+                        queue_kind: direct_recorder::queue_kind_for_alloc(list.alloc_kind()),
+                        draws: u32::from(gpu_work),
+                        dispatches: 0,
+                        barriers: u32::from(has_bar),
+                        rt_flags,
+                        first_layout_hash: layout_hash,
+                        final_layout_hash: layout_hash,
+                        read_mask,
+                        write_mask,
+                        baphomet_loose_rotation: baph_loose,
+                        baphomet_unawaited_label: baphomet_unawaited,
+                        has_queue_job: has_job,
+                        has_rt_boundary: rt_boundary.is_some(),
+                        raw_ends_at_write,
+                        requires_queue_wait_split: false,
+                        is_released: released,
+                        is_empty_untouched: !gpu_work && was_untouched,
+                        view_heap_ptr: list.bound_view_heap.load(Ordering::Relaxed),
+                        sampler_heap_ptr: 0,
+                    });
+                }
                 if fc_on {
                     run_ends_at_write[i] = ends_at_write;
                 }
@@ -30008,7 +30123,7 @@ impl Host {
                 // dropped, or interleaved prelude lists never block or misalign
                 // substitution.
                 let mut async_split = None;
-                if fc_on && late {
+                if fc_on && late && !direct_seg_on {
                     let alloc_kind = if queue == crate::queues::COMPUTE {
                         crate::allocators::COMPUTE
                     } else {
@@ -30032,6 +30147,9 @@ impl Host {
                             this_submission,
                             allow_async_split,
                         );
+                } else if fc_on && late && direct_seg_on {
+                    // `DirectSegmentedRecorder` supersedes the submit-thread POD triple-walk.
+                    direct_recorder::record_pod_replay_skipped();
                 }
                 // The compute queue's lists and the relay's fetch go to the
                 // queues one at a time ([`Host::behind_fetch`]); serialize
@@ -30158,6 +30276,10 @@ impl Host {
                         done(qf);
                     }
                 }
+            }
+            if direct_seg_on {
+                let _ = direct_recorder::finish_submission();
+                direct_recorder::maybe_log_stats();
             }
             if fc_on {
                 // V7-E1 compilation telemetry: pre-submit POD substitution already
@@ -35956,7 +36078,8 @@ impl HostList {
     /// atomics, at least two in a row for every clamp; in mapped memory on
     /// a card of its own each of them crosses the bus.
     fn make_card_budget(&self) -> Option<ID3D12Resource> {
-        self.list.cast::<ID3D12GraphicsCommandList2>().ok()?;
+        let _ = self.list2.as_ref()?;
+        direct_recorder::record_qi_elided(1);
         let buffer = host()?.placed_uav_buffer(Pool::Bind, 256)?;
         name(&buffer, || "indirect budget".to_owned());
         Some(buffer)
@@ -35966,9 +36089,10 @@ impl HostList {
     /// copy of the budget: common, written as a copy, then left for
     /// unordered access until the list closes ([`HostList::card_budget_out`]).
     fn zero_card_budget(&self, card: &ID3D12Resource) {
-        let Ok(list2) = self.list.cast::<ID3D12GraphicsCommandList2>() else {
+        let Some(list2) = self.list2.as_ref() else {
             return;
         };
+        direct_recorder::record_qi_elided(1);
         // SAFETY: a live buffer.
         let at = unsafe { card.GetGPUVirtualAddress() };
         let zeros = [0u64, 4, 8, 12, 16, 20, 24, 28, 32, 36].map(|offset| D3D12_WRITEBUFFERIMMEDIATE_PARAMETER {
@@ -36062,8 +36186,9 @@ impl HostList {
             }
         }
         if zero_at_close
-            && let Ok(list2) = self.list.cast::<ID3D12GraphicsCommandList2>()
+            && let Some(list2) = self.list2.as_ref()
         {
+            direct_recorder::record_qi_elided(1);
             let at = unsafe { card.GetGPUVirtualAddress() };
             let zeros: [D3D12_WRITEBUFFERIMMEDIATE_PARAMETER; bubbles::BUDGET_WORDS] =
                 std::array::from_fn(|i| D3D12_WRITEBUFFERIMMEDIATE_PARAMETER {

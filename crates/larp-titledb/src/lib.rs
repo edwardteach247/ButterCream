@@ -152,6 +152,13 @@ pub enum SymbolId {
     LowProbes,
 }
 
+impl SymbolId {
+    /// NS3-3.1 alias for [`Self::ListSplits`] (`0x0504_03A0`, same-segment Baphomet rotation).
+    pub const BAPHOMET_ROTATE: Self = Self::ListSplits;
+    /// NS3-3.1 alias for [`Self::LabelWord`] (`0x04ED_4670`, unawaited Baphomet progress word).
+    pub const BAPHOMET_PROGRESS: Self = Self::LabelWord;
+}
+
 /// Declarative symbol descriptor stored in a [`TitleDb`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SymbolEntry {
@@ -1419,6 +1426,18 @@ mod tests {
             db.verify_prologue_slice(&label_bytes, split, None),
             Err(TitleDbError::PrologueMismatch { name: "list_splits", offset: 6, .. })
         ));
+
+        // NS3-3.1 aliases map uniquely onto the existing retail 1.0.2.1 entries (zero dup RVAs).
+        assert_eq!(SymbolId::BAPHOMET_ROTATE, SymbolId::ListSplits);
+        assert_eq!(SymbolId::BAPHOMET_PROGRESS, SymbolId::LabelWord);
+        assert_eq!(
+            &split_bytes[..12],
+            &[0x56, 0x57, 0x48, 0x83, 0xEC, 0x28, 0x8B, 0x41, 0x08, 0x48, 0x89, 0xCE]
+        );
+        assert_eq!(
+            &label_bytes[..12],
+            &[0x56, 0x57, 0x48, 0x83, 0xEC, 0x28, 0x48, 0x8B, 0x79, 0x48, 0x89, 0xD6]
+        );
     }
 
     #[test]

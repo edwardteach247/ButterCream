@@ -1,6 +1,6 @@
 [package]
 name = "larp-d3d12-exec"
-description = "Pure-Rust, zero-global-lock FrameCadenceEngine Mode A/B/C/D state machine and PodExecPlan / ListBatchPlan batching and retirement planner."
+description = "Zero-global-lock FrameCadenceEngine Mode A/B/C/D state machine, PodExecPlan / ListBatchPlan coalescer, and DirectSegmentedRecorder SegmentPool (NS3-3.1)."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,6 +9,24 @@ publish.workspace = true
 
 [dependencies]
 larp-ir-cmd.workspace = true
+windows = { workspace = true, features = [
+    "Win32_Devices_Display",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D_Fxc",
+    "Win32_Graphics_Direct3D12",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
+    "Win32_Graphics_Imaging",
+    "Win32_Security",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_DataExchange",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Power",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+] }
 
 [lints]
 workspace = true
