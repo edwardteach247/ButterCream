@@ -1,6 +1,6 @@
 //! The R2 throttle notch in vehicles, ported from the title's PS5 build.
 //!
-//! Both builds keep a per-frame vehicle trigger producer (Xbox `0x140d1b510`)
+//! Both builds keep a per-frame vehicle trigger producer (Xbox `RVA 0x00D1_B510`)
 //! that drives the trigger-effect sources by name. On the PS5 (`sub_5B32C20`,
 //! 0x5b34543..0x5b35a0e) the source 1937662562 gives R2 the "notch" profile
 //! the chooser picks for cars: one bump at 70% of the pull. The Xbox build has
@@ -8,7 +8,7 @@
 //! wraps the producer's call and, after it, does what the PS5 does:
 //!
 //! - only for vehicle classes other than 8 (class 8 is left as the title
-//!   leaves it), with the producer's gate (`0x140d1bab0`) and the vehicle's
+//!   leaves it), with the producer's gate (`RVA 0x00D1_BAB0`) and the vehicle's
 //!   component-12 byte +0x14d (a script-set flag; no component counts as set).
 //!   The PS5 also asks a user setting (+0x27c of its settings object), which
 //!   the Xbox build has no counterpart of; DualSense mode stands for it;
@@ -24,18 +24,14 @@
 
 use std::sync::atomic::{AtomicI32, AtomicU32, AtomicUsize, Ordering};
 
-/// The producer's call in its caller `0x140d1ab40`, and the producer.
-const CALL_SITE: usize = 0xd1_ab6a;
-const PRODUCER: usize = 0xd1_b510;
-/// The title functions the PS5 block calls, as the Xbox build has them.
-const PLAYER_VEHICLE: usize = 0x4dd_7540;
-const CONTROL_MODE: usize = 0x74_f3b0;
-const PROFILE_CHOOSER: usize = 0xd1_bc90;
-const PRODUCER_GATE: usize = 0xd1_bab0;
-const SOURCE_FIND: usize = 0xd1_b0b0;
-const SOURCE_GET: usize = 0xd1_b010;
-const COMPONENT_12: usize = 0x4ec_2d10;
-const COMPONENT_17: usize = 0x4e2_4670;
+use larp_titledb::rvadb::recomp::vehicle_notch::{
+    CALL_SITE_RVA as CALL_SITE, COMPONENT_12_RVA as COMPONENT_12, COMPONENT_17_RVA as COMPONENT_17,
+    CONTROL_MODE_RVA as CONTROL_MODE, PLAYER_VEHICLE_RVA as PLAYER_VEHICLE,
+    PRODUCER_GATE_RVA as PRODUCER_GATE, PRODUCER_RVA as PRODUCER,
+    PROFILE_CHOOSER_RVA as PROFILE_CHOOSER, SOURCE_FIND_RVA as SOURCE_FIND,
+    SOURCE_GET_RVA as SOURCE_GET,
+};
+use larp_titledb::rvadb::resolve_rva;
 
 /// The notch source's name, and the type its object answers to.
 const NOTCH_SOURCE: u32 = 1_937_662_562;
@@ -104,9 +100,9 @@ fn throttle() -> f32 {
 }
 
 fn at<T>(offset: usize) -> T {
-    let addr = BASE.load(Ordering::Relaxed) + offset;
+    let addr = resolve_rva(BASE.load(Ordering::Relaxed), offset);
     // SAFETY: `T` is a function pointer type matching the title function
-    // at `offset` (see the constants above).
+    // at `offset` (see `larp_titledb::rvadb::recomp::vehicle_notch`).
     unsafe { std::mem::transmute_copy(&addr) }
 }
 
@@ -225,13 +221,14 @@ pub unsafe fn install(base: usize, size: usize, log: bool) {
     if CALL_SITE + 5 > size {
         return;
     }
-    let site = (base + CALL_SITE) as *const u8;
+    let site_addr = resolve_rva(base, CALL_SITE);
+    let site = site_addr as *const u8;
     // SAFETY: inside the mapped image (checked above); nothing runs yet.
     unsafe {
         let old = *(site as *const [u8; 5]);
         let rel = i32::from_le_bytes([old[1], old[2], old[3], old[4]]);
         if old[0] != 0xe8
-            || (base + CALL_SITE + 5).wrapping_add(rel as isize as usize) != base + PRODUCER
+            || (site_addr + 5).wrapping_add(rel as isize as usize) != resolve_rva(base, PRODUCER)
         {
             tracing::warn!(
                 "R2 notch: not installed, the call is not the expected one (another build?)"
@@ -240,7 +237,7 @@ pub unsafe fn install(base: usize, size: usize, log: bool) {
         }
         BASE.store(base, Ordering::Relaxed);
         LOG.store(log as usize, Ordering::Relaxed);
-        if let Err(e) = crate::detour::call_site(base + CALL_SITE, &old, producer as *const () as usize) {
+        if let Err(e) = crate::detour::call_site(site_addr, &old, producer as *const () as usize) {
             tracing::warn!(error = %e, "R2 notch: not installed");
             return;
         }

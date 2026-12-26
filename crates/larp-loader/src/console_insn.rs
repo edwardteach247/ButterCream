@@ -1740,16 +1740,19 @@ mod patch_tests {
 
     #[test]
     fn clzero_stub_validates_cmp_and_fits_slot() {
+        use larp_titledb::rvadb::{RETAIL_1_0_2_1_IMAGE_BASE_U64, retail_va_u64};
         let code = [0x0f, 0x01, 0xfc, 0x48, 0x83, 0xc0, 0x40, 0x48, 0x39, 0xd0, 0x72, 0xf4];
-        assert!(clzero_can_patch(0x14000_0000, &code));
+        let site = RETAIL_1_0_2_1_IMAGE_BASE_U64;
+        let stub = retail_va_u64(0x10_0000);
+        assert!(clzero_can_patch(site, &code));
         // Crossing a 16-byte boundary at offset 12 cannot fit 5-byte jmp in one cmpxchg16b.
-        assert!(!clzero_can_patch(0x14000_000c, &code));
-        let (buf, len) = clzero_stub(0x14000_0000, 0x14010_0000, [0x48, 0x39, 0xd0]).unwrap();
+        assert!(!clzero_can_patch(retail_va_u64(0x0c), &code));
+        let (buf, len) = clzero_stub(site, stub, [0x48, 0x39, 0xd0]).unwrap();
         assert!(len <= STUB_SLOT as usize);
         assert!(buf[0] == 0x48 || buf[0] == 0x51); // AVX2 (`sub rsp, 0x20`) or scalar (`push rcx`)
-        assert!(clzero_stub(0x14000_0000, 0x14010_0000, [0x48, 0x39, 0xc8]).is_some()); // `cmp rax, rcx` safe
+        assert!(clzero_stub(site, stub, [0x48, 0x39, 0xc8]).is_some()); // `cmp rax, rcx` safe
         // Reject cmp rax, rax.
-        assert!(clzero_stub(0x14000_0000, 0x14010_0000, [0x48, 0x39, 0xc0]).is_none());
+        assert!(clzero_stub(site, stub, [0x48, 0x39, 0xc0]).is_none());
     }
 
     #[test]

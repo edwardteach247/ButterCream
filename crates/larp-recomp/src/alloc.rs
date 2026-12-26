@@ -21,39 +21,30 @@ use std::sync::atomic::{
 
 use super::{FunctionTarget, RecompStatus};
 
-pub const ALLOC_LCM_BUMP_RVA: usize = 0x03_1e30;
-pub const ALIGN_DOWN_REL_RVA: usize = 0x55b_0c00;
-pub const ALIGN_UP_REL_RVA: usize = 0x55b_0890;
-pub const FLUSH_CPU_CACHE_CLWB_RVA: usize = 0x4e4_b670;
-pub const FLUSH_VIDEO_PLANES_CLWB_RVA: usize = 0x532_f140;
-pub const FILL_BUFFER_NT_0XFF_RVA: usize = 0x4f1_81e0;
-pub const ZERO_BUFFER_1024_NT_RVA: usize = 0x4d9_f6c0;
-pub const SET_TLS_ALLOCATOR_RVA: usize = 0x4fd_9d80;
-pub const PUSH_SCOPED_TLS_ALLOC_RVA: usize = 0x4fd_9dd0;
-pub const ALLOC_ENGINE_ALIGNED_RVA: usize = 0x000_3a10;
-pub const FREE_ENGINE_BLOCK_DIRECT_RVA: usize = 0x000_3ab0;
-pub const PUSH_SCOPED_MEM_TYPE_HEAP_RVA: usize = 0x4fc_9930;
-pub const PUSH_DEFAULT_HEAP_TLS_SCOPE_RVA: usize = 0x4ec_6720;
-pub const POP_DEFAULT_HEAP_TLS_SCOPE_RVA: usize = 0x4ec_6670;
+use larp_titledb::rvadb::recomp::alloc as rvadb;
 
-const TYPE_ALIGN_TABLE_RVA: usize = 0x620_85c0;
-const POOL_SUB_BASE_RVA: usize = 0x77a_e1d0;
-const POOL_BIAS_RVA: usize = 0x77a_e2a0;
-const POOL_BASE_RVA: usize = 0x77a_e310;
-const POOL_STATE_RVA: usize = 0x77a_e340;
-const OOM_LOCK_RVA: usize = 0x77a_e4a8;
-const OOM_GUARD_RVA: usize = 0x77a_e4c8;
-const INIT_GUARD_ENTER_RVA: usize = 0x55d_b8cc;
-const INIT_GUARD_LEAVE_RVA: usize = 0x55d_b934;
-const TLS_INIT_HELPER_RVA: usize = 0x55d_b994;
-const DEFAULT_HEAP_TABLE_RVA: usize = 0x0aad_45b0;
-const ENGINE_ALLOC_DISPATCH_RVA: usize = 0x4fa_c3c0;
-const ENGINE_FREE_DISPATCH_RVA: usize = 0x009_3420;
-const STATIC_POOL0_BASE_RVA: usize = 0x09e1_dac0;
-const STATIC_POOL_LEN_RVA: usize = 0x09e1_dac8;
-const STATIC_POOL1_BASE_RVA: usize = 0x09e1_dad0;
-const ALLOC_LIST_ITER_BEGIN_RVA: usize = 0x005_a140;
-const ALLOC_LIST_ITER_END_RVA: usize = 0x005_a120;
+pub const ALLOC_LCM_BUMP_RVA: usize = rvadb::ALLOC_LCM_BUMP_RVA;
+pub const ALIGN_DOWN_REL_RVA: usize = rvadb::ALIGN_DOWN_REL_RVA;
+pub const ALIGN_UP_REL_RVA: usize = rvadb::ALIGN_UP_REL_RVA;
+pub const FLUSH_CPU_CACHE_CLWB_RVA: usize = rvadb::FLUSH_CPU_CACHE_CLWB_RVA;
+pub const FLUSH_VIDEO_PLANES_CLWB_RVA: usize = rvadb::FLUSH_VIDEO_PLANES_CLWB_RVA;
+pub const FILL_BUFFER_NT_0XFF_RVA: usize = rvadb::FILL_BUFFER_NT_0XFF_RVA;
+pub const ZERO_BUFFER_1024_NT_RVA: usize = rvadb::ZERO_BUFFER_1024_NT_RVA;
+pub const SET_TLS_ALLOCATOR_RVA: usize = rvadb::SET_TLS_ALLOCATOR_RVA;
+pub const PUSH_SCOPED_TLS_ALLOC_RVA: usize = rvadb::PUSH_SCOPED_TLS_ALLOC_RVA;
+pub const ALLOC_ENGINE_ALIGNED_RVA: usize = rvadb::ALLOC_ENGINE_ALIGNED_RVA;
+pub const FREE_ENGINE_BLOCK_DIRECT_RVA: usize = rvadb::FREE_ENGINE_BLOCK_DIRECT_RVA;
+pub const PUSH_SCOPED_MEM_TYPE_HEAP_RVA: usize = rvadb::PUSH_SCOPED_MEM_TYPE_HEAP_RVA;
+pub const PUSH_DEFAULT_HEAP_TLS_SCOPE_RVA: usize = rvadb::PUSH_DEFAULT_HEAP_TLS_SCOPE_RVA;
+pub const POP_DEFAULT_HEAP_TLS_SCOPE_RVA: usize = rvadb::POP_DEFAULT_HEAP_TLS_SCOPE_RVA;
+
+use rvadb::{
+    ALLOC_LIST_ITER_BEGIN_RVA, ALLOC_LIST_ITER_END_RVA, DEFAULT_HEAP_TABLE_RVA,
+    ENGINE_ALLOC_DISPATCH_RVA, ENGINE_FREE_DISPATCH_RVA, INIT_GUARD_ENTER_RVA,
+    INIT_GUARD_LEAVE_RVA, OOM_GUARD_RVA, OOM_LOCK_RVA, POOL_BASE_RVA, POOL_BIAS_RVA,
+    POOL_STATE_RVA, POOL_SUB_BASE_RVA, STATIC_POOL0_BASE_RVA, STATIC_POOL1_BASE_RVA,
+    STATIC_POOL_LEN_RVA, TLS_INIT_HELPER_RVA, TYPE_ALIGN_TABLE_RVA,
+};
 const TLS_ALLOCATOR_OFFSET: usize = 0x13a8;
 const TLS_HEAP_SCOPE_STACK_OFFSET: usize = 0x480;
 const TLS_HEAP_SCOPE_DEPTH_OFFSET: usize = 0x500;
@@ -331,7 +322,7 @@ unsafe fn alloc_lcm_bump_core(
 /// Reset-safety invariant:
 /// - `LCM_RESET_EPOCH` is a seqlock-style monotonic counter incremented before
 ///   (odd = reset in progress) and after (even = stable) every call to
-///   `recomp_advance_lcm_pools` (`0x1426784B0`, the sole runtime reset site for
+///   `recomp_advance_lcm_pools` (`FRAMEHEAP_FLIP_RVA`, `RVA 0x0267_84B0`, the sole runtime reset site for
 ///   `POOL_STATE[0..6]` verified across all 95.25 MiB of `.text`).
 /// - Because pools rotate across 2–3 ring buffers (`pool_base` repeats every 2–3
 ///   frames!), tagging every TLS slab with `epoch` makes cross-frame buffer
@@ -376,7 +367,7 @@ thread_local! {
 }
 
 /// Arms the per-thread 16 KiB bump slab cache once `heap_events::flipping`
-/// (`0x1426784B0` `frameheap_flip`, the sole runtime reset site for `POOL_STATE[0..6]`)
+/// (`FRAMEHEAP_FLIP_RVA`, `RVA 0x0267_84B0` `frameheap_flip`, the sole runtime reset site for `POOL_STATE[0..6]`)
 /// is installed and bracketing every flip with `on_frameheap_flip_begin/end`.
 pub fn arm_lcm_tls_slabs() {
     LCM_RESET_EPOCH.0.fetch_and(!EPOCH_UNARMED, std::sync::atomic::Ordering::Release);
@@ -387,14 +378,14 @@ pub fn arm_lcm_tls_slabs() {
     );
 }
 
-/// Called immediately BEFORE `frameheap_flip` (`0x1426784B0`) rotates the 6 LCM pools.
+/// Called immediately BEFORE `frameheap_flip` (`RVA 0x0267_84B0`) rotates the 6 LCM pools.
 /// `AcqRel` orders subsequent flip writes after publishing the odd in-progress epoch.
 #[inline]
 pub fn on_frameheap_flip_begin() {
     LCM_RESET_EPOCH.0.fetch_add(1, AcqRel);
 }
 
-/// Called immediately AFTER `frameheap_flip` (`0x1426784B0`) finishes rotating the 6 LCM pools.
+/// Called immediately AFTER `frameheap_flip` (`RVA 0x0267_84B0`) finishes rotating the 6 LCM pools.
 /// `AcqRel` publishes all rotated `POOL_BASE`/`POOL_STATE` updates to workers loading
 /// `LCM_RESET_EPOCH` with `Acquire`.
 #[inline]

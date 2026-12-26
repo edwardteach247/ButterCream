@@ -22,33 +22,30 @@ use std::sync::atomic::{
 
 use super::{FunctionTarget, RecompStatus, STATS};
 
+use larp_titledb::rvadb::recomp::sync as rvadb;
+
 // ---------------------------------------------------------------------------
 // Image offsets & verified prologue signatures (game_scarlett_master.exe 1.0.2.1).
 
-pub const CRIT_SECTION_LOCK_RVA: usize = 0x000_4b40;
-pub const CRIT_SECTION_UNLOCK_RVA: usize = 0x4d9_dab0;
-pub const MPMC_PRIORITY_POP_RVA: usize = 0x4d9_d9f0;
-pub const MPMC_PRIORITY_PUSH_RVA: usize = 0x4da_41a0;
-pub const MPMC_DRAIN_QUEUE_RVA: usize = 0x4d9_d900;
-pub const MARK_STREAMING_BIT_RVA: usize = 0x4d9_ed60;
-pub const MARK_STREAMING_RAW_RVA: usize = 0x4d9_edf0;
-pub const RWLOCK_ACQ_READ_RVA: usize = 0x007_16e0;
-pub const RWLOCK_ACQ_WRITE_RVA: usize = 0x00f_d6e0;
-pub const RWLOCK_REL_READ_RVA: usize = 0x02c_59f0;
-pub const RWLOCK_REL_WRITE_RVA: usize = 0x046_5670;
-pub const RWLOCK_REL_SHARED_DIRECT_RVA: usize = 0x032_3580;
-pub const WAIT_GFX_FLUSH_RVA: usize = 0x003_7a50;
+pub const CRIT_SECTION_LOCK_RVA: usize = rvadb::CRIT_SECTION_LOCK_RVA;
+pub const CRIT_SECTION_UNLOCK_RVA: usize = rvadb::CRIT_SECTION_UNLOCK_RVA;
+pub const MPMC_PRIORITY_POP_RVA: usize = rvadb::MPMC_PRIORITY_POP_RVA;
+pub const MPMC_PRIORITY_PUSH_RVA: usize = rvadb::MPMC_PRIORITY_PUSH_RVA;
+pub const MPMC_DRAIN_QUEUE_RVA: usize = rvadb::MPMC_DRAIN_QUEUE_RVA;
+pub const MARK_STREAMING_BIT_RVA: usize = rvadb::MARK_STREAMING_BIT_RVA;
+pub const MARK_STREAMING_RAW_RVA: usize = rvadb::MARK_STREAMING_RAW_RVA;
+pub const RWLOCK_ACQ_READ_RVA: usize = rvadb::RWLOCK_ACQ_READ_RVA;
+pub const RWLOCK_ACQ_WRITE_RVA: usize = rvadb::RWLOCK_ACQ_WRITE_RVA;
+pub const RWLOCK_REL_READ_RVA: usize = rvadb::RWLOCK_REL_READ_RVA;
+pub const RWLOCK_REL_WRITE_RVA: usize = rvadb::RWLOCK_REL_WRITE_RVA;
+pub const RWLOCK_REL_SHARED_DIRECT_RVA: usize = rvadb::RWLOCK_REL_SHARED_DIRECT_RVA;
+pub const WAIT_GFX_FLUSH_RVA: usize = rvadb::WAIT_GFX_FLUSH_RVA;
 
-const INIT_TLS_TID_RVA: usize = 0x10d_65a0;
-const CRIT_SECTION_WAIT_RVA: usize = 0x0a7_c330;
-const CRIT_SECTION_WAKE_RVA: usize = 0x001_9c50;
-const RWLOCK_GET_TID_RVA: usize = 0x000_63f0;
-const WAIT_EVENT_ACQ_SLOW_RVA: usize = 0x000_6180;
-const WAIT_EVENT_REL_SLOW_RVA: usize = 0x000_62d0;
-const GFX_FLUSH_EVENT_TABLE_RVA: usize = 0x75d_efc0;
-const GFX_FLUSH_WAIT_OBJ_RVA: usize = 0x02a_1be0;
-const STREAMING_MGR_PTR_RVA: usize = 0x764_b240;
-const MPMC_DRAIN_ITEM_RVA: usize = 0x000_4330;
+use rvadb::{
+    CRIT_SECTION_WAIT_RVA, CRIT_SECTION_WAKE_RVA, GFX_FLUSH_EVENT_TABLE_RVA,
+    GFX_FLUSH_WAIT_OBJ_RVA, INIT_TLS_TID_RVA, MPMC_DRAIN_ITEM_RVA, MURMUR3_PTR_CS_RVA,
+    RWLOCK_GET_TID_RVA, STREAMING_MGR_PTR_RVA, WAIT_EVENT_ACQ_SLOW_RVA, WAIT_EVENT_REL_SLOW_RVA,
+};
 
 const TLS_TID_OFFSET: usize = 0x1454;
 const TLS_RWLOCK_TID_OFFSET: usize = 0x1438;
@@ -205,7 +202,7 @@ static WAIT_SEM_INDEX_LUT: [std::sync::atomic::AtomicU8; 128] = {
 };
 
 /// Distributed 128-slot per-thread reader-slot RWLock upgrading `MURMUR3_PTR_CS`
-/// (`base + 0x098C_1878`, verified 10/10 xrefs go exclusively through
+/// (`MURMUR3_PTR_CS_RVA`, `RVA 0x098C_1878`, verified 10/10 xrefs go exclusively through
 /// `recomp_critical_section_lock`/`unlock`): pure read-only probes in
 /// `recomp_murmur3_locked_lookup_ptr` stamp only the calling thread's own
 /// 64-byte-padded [`MurmurReaderSlot`] (`SeqCst` Dekker check against
@@ -214,7 +211,6 @@ static WAIT_SEM_INDEX_LUT: [std::sync::atomic::AtomicU8; 128] = {
 /// `WaitOnAddress`-backed 3-state writer futex, publish `active = 1` (`SeqCst`),
 /// and drain active reader slots (plus the overflow counter beyond 128 live
 /// threads) with exponential `spin_loop` backoff (`1..=64`) + `WaitOnAddress`.
-const MURMUR3_PTR_CS_RVA: usize = 0x098C_1878;
 
 #[cfg(windows)]
 const MURMUR3_READER_SLOTS: usize = 128;
@@ -1212,7 +1208,7 @@ unsafe fn mark_streaming_bit_raw_inner(mgr: *const u8, id: u32) {
 /// place (and `+0x2595da0` frees `mgr` on shutdown), so an unhooked 503-pointer
 /// mirror is not provably sound across re-init/teardown.
 pub extern "win64" fn recomp_mark_streaming_bit(base_id: u32, packed: u32) {
-    // SAFETY: `SYNC_HOT.streaming_mgr_slot` points to `[image_base + 0x764b240]`.
+    // SAFETY: `SYNC_HOT.streaming_mgr_slot` points to `[resolve_rva(image_base, STREAMING_MGR_PTR_RVA)]`.
     unsafe {
         let mgr_slot = SYNC_HOT.streaming_mgr_slot.load(Relaxed) as *const *const u8;
         let mgr = mgr_slot.read();
@@ -2097,7 +2093,7 @@ mod tests {
             mark_streaming_bit_raw_inner(mgr.as_ptr(), idx);
             assert_eq!(bitset[1], 1u32 << 5);
 
-            // Sentinel id 0x0fff_ffff sets bit 0x4000 at [base + 0x104948].
+            // Sentinel id 0x0fff_ffff sets bit 0x4000 at [sentinel_buf + 0x10_4948].
             mark_streaming_bit_raw_inner(mgr.as_ptr(), 0xffff_ffff);
             assert_eq!((sentinel_buf.as_ptr().add(0x10_4948) as *const u32).read(), 0x4000);
         }
@@ -2403,8 +2399,9 @@ mod tests {
         assert_eq!((uninit >> SYNC_FAST_TLS_SHIFT) as usize, 0);
 
         // Overflowing TLS offset falls back to 0 cleanly without corrupting addr.
-        let over = pack_sync_fast(0x1498_c1878, 0x1_0000);
-        assert_eq!((over & SYNC_FAST_ADDR_MASK) as usize, 0x1498_c1878);
+        let murmur_va = larp_titledb::rvadb::retail_va(MURMUR3_PTR_CS_RVA);
+        let over = pack_sync_fast(murmur_va, 0x1_0000);
+        assert_eq!((over & SYNC_FAST_ADDR_MASK) as usize, murmur_va);
         assert_eq!((over >> SYNC_FAST_TLS_SHIFT) as usize, 0);
     }
 }

@@ -1,5 +1,5 @@
 //! Native-Rust recompilation of retail `1.0.2.1` `build_b`
-//! (`0x143260DB0..0x143261FAD`, 4,606 B — `phase 78` RT BVH staging,
+//! (`RVA 0x0326_0DB0..0x0326_1FAD`, 4,606 B — `phase 78` RT BVH staging,
 //! compaction, BLAS/TLAS batched builds, and dynamic updates).
 //!
 //! Default ON (`LARP_RECOMP_BUILD_B=0` or `LARP_RECOMP=0` disables). Fail-closed unless:
@@ -9,7 +9,7 @@
 //!   (`+0x0326_1032`), 17-byte epilogue (`+0x0326_1F9D`), and all 11 `i32`
 //!   entries of jump table `+0x0675_6AF4` match retail `1.0.2.1` verbatim.
 //!
-//! Optimizations over stock `0x143260DB0` (preserving exact observable state):
+//! Optimizations over stock `RVA 0x0326_0DB0` (preserving exact observable state):
 //! - Memoizes Loop 1's resolved `items_634c` SwissTable value pointers into a
 //!   reusable TLS buffer and reuses them in Loop 3 after validating matching
 //!   `count`, `items` pointer, `table_idx`, live `groups` pointer, and
@@ -18,10 +18,11 @@
 //! - Replaces stack `_chkstk` VLAs in Loops 2 and 3 with reusable TLS `Vec`s.
 //! - Prefetches 4 entries ahead (`prefetcht0`) in Loops 1, 2, 3 (both item and
 //!   memoized value pointer), and 5.
-//! - Hoists Loop 1's PSO table pointer chain (`0x14840DAA8`/`0x14840DAB8`)
-//!   outside the loop and elides redundant `vtable+0x60` (`SetPSO`) calls when
-//!   consecutive items pick the same non-null PSO (reloading and invalidating
-//!   across the slow path `0x143261390..0x14326140F` that calls `0x143261FB0`).
+//! - Hoists Loop 1's PSO table pointer chain (`RVA_PSO_L1_OBJ`/`RVA_PSO_L1_IDX`,
+//!   `RVA 0x0840_DAA8`/`0x0840_DAB8`) outside the loop and elides redundant
+//!   `vtable+0x60` (`SetPSO`) calls when consecutive items pick the same non-null
+//!   PSO (reloading and invalidating across the slow path `RVA 0x0326_1390..0x0326_140F`
+//!   that calls `FN_0326_1FB0`).
 
 #![cfg(all(windows, target_arch = "x86_64"))]
 
@@ -48,13 +49,25 @@ pub const STAGE_COUNT: usize = 10;
 
 pub type StageProbeFn = extern "win64" fn(u8);
 
-const RVA_BUILD_B: usize = 0x0326_0DB0;
-const RVA_LOOP1_HDR: usize = 0x0326_1032;
-const RVA_EPILOGUE: usize = 0x0326_1F9D;
-const RVA_JUMP_TABLE: usize = 0x0675_6AF4;
+use larp_titledb::rvadb::recomp::rt_build::{
+    FN_0003_7930, FN_0007_5420, FN_0261_DDC0, FN_0326_0D50, FN_0326_1FB0, FN_04E3_E310,
+    FN_04E3_E340, FN_04E6_CF90, FN_04E8_F430, FN_04E9_29D0, FN_04FA_7A70, FN_04FA_7A90,
+    FN_052A_0A00, FN_055D_B994, RVA_7C1_73B0, RVA_7C1_73B4, RVA_8D7_A9D0, RVA_999_EF14,
+    RVA_840_C814, RVA_840_D8D0, RVA_840_DACA, RVA_840_DACC, RVA_840_DACE, RVA_840_DC78,
+    RVA_840_DCB8, RVA_840_DCC0, RVA_840_63A0, RVA_840_63A8, RVA_840_63C2, RVA_840_63C6,
+    RVA_840_63C8, RVA_840_63CC, RVA_840_63CE, RVA_840_6380, RVA_840_6388, RVA_840_6390,
+    RVA_840_6398, RVA_840_6440, RVA_842_07B0, RVA_842_07B8, RVA_842_07C0, RVA_842_07C8,
+    RVA_842_07D8, RVA_842_07F8, RVA_856_268A, RVA_856_268C, RVA_BUILD_B, RVA_DISP_D8F0,
+    RVA_DISP_D8F4, RVA_EPILOGUE, RVA_FLAG_D8E1, RVA_FLAG_D8E3, RVA_FLAG_D8E4, RVA_ITEMS_634C,
+    RVA_ITEMS_635C, RVA_ITEMS_6350, RVA_ITEMS_6360, RVA_ITEMS_D894, RVA_ITEMS_D898, RVA_JUMP_TABLE,
+    RVA_LOOP1_HDR, RVA_NEG_ZERO_MASK, RVA_PSO_FIX_IDX, RVA_PSO_FIX_OBJ, RVA_PSO_L1_IDX,
+    RVA_PSO_L1_OBJ, RVA_PSO_L4_IDX, RVA_PSO_L4_OBJ, RVA_PSO_L5_IDX, RVA_PSO_L5_OBJ, RVA_SWISS_A,
+    RVA_SWISS_B, RVA_TABLE_IDX, VTBL_CMP_CTX_RVA, VTBL_GFX_CTX_RVA,
+};
+
 const MIN_IMAGE_SIZE: usize = RVA_JUMP_TABLE + JUMP_TABLE_1021.len() * 4;
 
-// First 24 bytes of `0x143260DB0` (stops before `mov rsi, rcx` and `gs:[0x58]`).
+// First 24 bytes of `RVA_BUILD_B` (`RVA 0x0326_0DB0`, stops before `mov rsi, rcx` and `gs:[0x58]`).
 const PROLOGUE_1021: [u8; 24] = [
     0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41,
     0x54, 0x56, 0x57, 0x53, 0x48, 0x81, 0xEC, 0xA8,
@@ -69,97 +82,22 @@ const EPILOGUE_1021: [u8; 17] = [
     0xC3,
 ];
 
-// 11 `i32` offsets relative to `0x146756AF4` for `kind` 0..=10.
+// 11 `i32` offsets relative to `RVA_JUMP_TABLE` (`RVA 0x0675_6AF4`) for `kind` 0..=10.
 const JUMP_TABLE_1021: [i32; 11] = [
-    -0x34F_5881, // 0 -> 0x143261273
-    -0x34F_5881, // 1 -> 0x143261273
-    -0x34F_582E, // 2 -> 0x1432612C6
-    -0x34F_57C4, // 3 -> 0x143261330
-    -0x34F_57B1, // 4 -> 0x143261343
-    -0x34F_5808, // 5 -> 0x1432612EC
-    -0x34F_57F5, // 6 -> 0x1432612FF
-    -0x34F_57CE, // 7 -> 0x143261326
-    -0x34F_56BE, // 8 -> 0x143261436 (default)
-    -0x34F_578E, // 9 -> 0x143261366
-    -0x34F_5798, // 10 -> 0x14326135C
+    -0x34F_5881, // 0 -> RVA 0x0326_1273
+    -0x34F_5881, // 1 -> RVA 0x0326_1273
+    -0x34F_582E, // 2 -> RVA 0x0326_12C6
+    -0x34F_57C4, // 3 -> RVA 0x0326_1330
+    -0x34F_57B1, // 4 -> RVA 0x0326_1343
+    -0x34F_5808, // 5 -> RVA 0x0326_12EC
+    -0x34F_57F5, // 6 -> RVA 0x0326_12FF
+    -0x34F_57CE, // 7 -> RVA 0x0326_1326
+    -0x34F_56BE, // 8 -> RVA 0x0326_1436 (default)
+    -0x34F_578E, // 9 -> RVA 0x0326_1366
+    -0x34F_5798, // 10 -> RVA 0x0326_135C
 ];
 
-// Callee RVAs (retail 1.0.2.1).
-const FN_0003_7930: usize = 0x0003_7930;
-const FN_0007_5420: usize = 0x0007_5420;
-const FN_0261_DDC0: usize = 0x0261_DDC0;
-const FN_0326_0D50: usize = 0x0326_0D50;
-const FN_0326_1FB0: usize = 0x0326_1FB0;
-const FN_04E3_E310: usize = 0x04E3_E310;
-const FN_04E3_E340: usize = 0x04E3_E340;
-const FN_04E6_CF90: usize = 0x04E6_CF90;
-const FN_04E8_F430: usize = 0x04E8_F430;
-const FN_04E9_29D0: usize = 0x04E9_29D0;
-const FN_04FA_7A70: usize = 0x04FA_7A70;
-const FN_04FA_7A90: usize = 0x04FA_7A90;
-const FN_052A_0A00: usize = 0x052A_0A00;
-const FN_055D_B994: usize = 0x055D_B994;
-
-// Data / constant RVAs (retail 1.0.2.1).
-const RVA_NEG_ZERO_MASK: usize = 0x05FC_6F10;
-const RVA_7C1_73B0: usize = 0x07C1_73B0;
-const RVA_7C1_73B4: usize = 0x07C1_73B4;
-const RVA_ITEMS_634C: usize = 0x0840_634C;
-const RVA_ITEMS_6350: usize = 0x0840_6350;
-const RVA_ITEMS_635C: usize = 0x0840_635C;
-const RVA_ITEMS_6360: usize = 0x0840_6360;
-const RVA_840_6380: usize = 0x0840_6380;
-const RVA_840_6388: usize = 0x0840_6388;
-const RVA_840_6390: usize = 0x0840_6390;
-const RVA_840_6398: usize = 0x0840_6398;
-const RVA_840_63A0: usize = 0x0840_63A0;
-const RVA_840_63A8: usize = 0x0840_63A8;
-const RVA_840_63C2: usize = 0x0840_63C2;
-const RVA_840_63C6: usize = 0x0840_63C6;
-const RVA_840_63C8: usize = 0x0840_63C8;
-const RVA_840_63CC: usize = 0x0840_63CC;
-const RVA_840_63CE: usize = 0x0840_63CE;
-const RVA_840_6440: usize = 0x0840_6440;
-const RVA_840_C814: usize = 0x0840_C814;
-const RVA_SWISS_B: usize = 0x0840_D850;
-const RVA_SWISS_A: usize = 0x0840_D870;
-const RVA_ITEMS_D894: usize = 0x0840_D894;
-const RVA_ITEMS_D898: usize = 0x0840_D898;
-const RVA_TABLE_IDX: usize = 0x0840_D8A8;
-const RVA_840_D8D0: usize = 0x0840_D8D0;
-const RVA_FLAG_D8E1: usize = 0x0840_D8E1;
-const RVA_FLAG_D8E3: usize = 0x0840_D8E3;
-const RVA_FLAG_D8E4: usize = 0x0840_D8E4;
-const RVA_DISP_D8F0: usize = 0x0840_D8F0;
-const RVA_DISP_D8F4: usize = 0x0840_D8F4;
-const RVA_PSO_L1_OBJ: usize = 0x0840_DAA8;
-const RVA_PSO_FIX_OBJ: usize = 0x0840_DAB0;
-const RVA_PSO_L1_IDX: usize = 0x0840_DAB8;
-const RVA_PSO_FIX_IDX: usize = 0x0840_DAB9;
-const RVA_PSO_L4_OBJ: usize = 0x0840_DAC0;
-const RVA_PSO_L4_IDX: usize = 0x0840_DAC8;
-const RVA_840_DACA: usize = 0x0840_DACA;
-const RVA_840_DACC: usize = 0x0840_DACC;
-const RVA_840_DACE: usize = 0x0840_DACE;
-const RVA_840_DC78: usize = 0x0840_DC78;
-const RVA_840_DCB8: usize = 0x0840_DCB8;
-const RVA_840_DCC0: usize = 0x0840_DCC0;
-const RVA_842_07B0: usize = 0x0842_07B0;
-const RVA_842_07B8: usize = 0x0842_07B8;
-const RVA_842_07C0: usize = 0x0842_07C0;
-const RVA_842_07C8: usize = 0x0842_07C8;
-const RVA_842_07D8: usize = 0x0842_07D8;
-const RVA_842_07F8: usize = 0x0842_07F8;
-const RVA_PSO_L5_OBJ: usize = 0x0856_2680;
-const RVA_PSO_L5_IDX: usize = 0x0856_2688;
-const RVA_856_268A: usize = 0x0856_268A;
-const RVA_856_268C: usize = 0x0856_268C;
-const RVA_8D7_A9D0: usize = 0x08D7_A9D0;
-const RVA_999_EF14: usize = 0x0999_EF14;
-
-// Compute/graphics command-context vtables (retail 1.0.2.1).
-const VTBL_GFX_CTX_RVA: usize = 0x061E_D2C0;
-const VTBL_CMP_CTX_RVA: usize = 0x061E_CFC0;
+// Compute/graphics command-context offsets (retail 1.0.2.1).
 const CTX_GFX_CMD_LIST_OFF: usize = 0x127C8;
 const CTX_CMP_CMD_LIST_OFF: usize = 0x12348;
 const CTX_GFX_ROOT_CONSTS_OFF: usize = 0x475A0;
@@ -489,7 +427,7 @@ fn verify_jump_table(bytes: &[u8]) -> bool {
     true
 }
 
-/// Installs the opt-in native `build_b` (`0x143260DB0`) detour if
+/// Installs the opt-in native `build_b` (`RVA_BUILD_B`, `RVA 0x0326_0DB0`) detour if
 /// `LARP_RECOMP_BUILD_B=1` is set and all retail 1.0.2.1 byte signatures match.
 ///
 /// # Safety
@@ -632,7 +570,7 @@ impl PsoTable {
     }
 }
 
-/// Exact mapping of the Loop 1 jump table (`0x146756AF4`, `kind` `0..=10`).
+/// Exact mapping of the Loop 1 jump table (`RVA_JUMP_TABLE`, `RVA 0x0675_6AF4`, `kind` `0..=10`).
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn select_loop1_pso_offset(
@@ -694,7 +632,7 @@ enum Loop3Emit {
     Blas(usize, usize, u8),
 }
 
-/// Exact decision logic of Loop 3 (`0x1432619BC..0x143261A90`).
+/// Exact decision logic of Loop 3 (`RVA 0x0326_19BC..0x0326_1A90`).
 #[inline(always)]
 fn classify_loop3_item(r8d: u32, p18: usize, p20: usize, p28: usize, w40: u32) -> Loop3Emit {
     if (r8d & (1 << 9)) != 0 && p18 != 0 && p20 != 0 && (w40 & 0x4000) == 0 {
@@ -718,7 +656,7 @@ fn classify_loop3_item(r8d: u32, p18: usize, p20: usize, p28: usize, w40: u32) -
     Loop3Emit::Blas(p28, second, u8::from(is_20))
 }
 
-/// Exact bit-packing of Loop 5 (`0x143261ED4..0x143261F30`).
+/// Exact bit-packing of Loop 5 (`RVA 0x0326_1ED4..0x0326_1F30`).
 #[inline(always)]
 fn pack_loop5_args(v3c: u32, w: u32, w28: u32, w38: u32, w40: u32) -> (u32, u32, u32, u32, u32) {
     let lo = v3c & 0xFFFF;
@@ -832,7 +770,7 @@ unsafe fn build_b_impl(
         );
         type Vt2E8 = unsafe extern "win64" fn(*mut u8, *const usize, *const usize, *const usize, u32);
 
-        // --- Prologue / initial bindings (0x143260DB0..0x143261032) ---
+        // --- Prologue / initial bindings (RVA 0x0326_0DB0..0x0326_1032) ---
         emit_stage(STAGE_PRE);
         call_marker_begin(*(ctx.add(8) as *const *mut u8), 0x33);
 
@@ -854,7 +792,7 @@ unsafe fn build_b_impl(
         let rdi_dc78 = *((base + RVA_840_DC78) as *const usize);
         if rdi_dc78 != 0 {
             let stride: usize = if *((base + RVA_842_07D8) as *const u8) != 0 { 0x10000 } else { 0x6000 };
-            // Retail `0x1400751B0` is `movzx eax, byte ptr [base + 0x0840_D8E1]; inc eax; ret`.
+            // Retail `RVA 0x0007_51B0` is `movzx eax, byte ptr [RVA_FLAG_D8E1]; inc eax; ret`.
             let fi = usize::from(*((base + RVA_FLAG_D8E1) as *const u8)) + 1;
             let slot_f0 = u32::from(*((base + RVA_840_63C6) as *const u16));
             vtbl_fn::<VtF0>(ctx, 0xF0)(ctx, slot_f0, rdi_dc78, fi.wrapping_mul(stride), 0x40);
@@ -886,7 +824,7 @@ unsafe fn build_b_impl(
         }
         vtbl_fn::<Vt90>(ctx, 0xD0)(ctx, u32::from(*((base + RVA_840_DACC) as *const u16)), rdi_res);
 
-        // --- Loop 1 (0x143261032..0x14326171D) ---
+        // --- Loop 1 (RVA 0x0326_1032..0x0326_171D) ---
         emit_stage(STAGE_L1);
         let count1 = *((base + RVA_ITEMS_634C) as *const u32) as usize;
         let mut memo_ptr1 = 0usize;
@@ -1011,7 +949,7 @@ unsafe fn build_b_impl(
                     pso_tbl = PsoTable::load(base, RVA_PSO_L1_OBJ, RVA_PSO_L1_IDX);
                 }
 
-                // Retail `0x1400751B0` returns `u32::from([base + 0x0840_D8E1]) + 1`, so
+                // Retail `RVA 0x0007_51B0` returns `u32::from([RVA_FLAG_D8E1]) + 1`, so
                 // `mode_eax >= 2` holds iff `d8e1 != 0`.
                 let d8e1 = *((base + RVA_FLAG_D8E1) as *const u8) != 0;
                 let kind = (*(r12 as *const u32)) & 0xF;
@@ -1034,7 +972,7 @@ unsafe fn build_b_impl(
                     batcher.flush(|run_pso, run_items, run_tail| {
                         emit_anchored_run(base, ctx, run_pso, run_items, run_tail, batch_cb);
                     });
-                    // Both `0x1461ed2c0+0x60` and `0x1461ecfc0+0x60` target `0x145161cf0`, which
+                    // Both `VTBL_GFX_CTX_RVA+0x60` and `VTBL_CMP_CTX_RVA+0x60` target `RVA 0x0516_1CF0`, which
                     // immediately returns when `*(*(ctx + 8) + 0x10) == pso`. Checking the live
                     // slot avoids a stale local `last_pso` if `vtbl+0x160` rolls a command list.
                     let cur_pso = *(*(ctx.add(8) as *const *const usize)).add(2);
@@ -1070,7 +1008,7 @@ unsafe fn build_b_impl(
             });
         }
 
-        // Post-Loop-1 fixed dispatches + marker end (0x143261522..0x14326171D).
+        // Post-Loop-1 fixed dispatches + marker end (RVA 0x0326_1522..0x0326_171D).
         if is_mode_1_or_2(ctx) {
             vtbl_fn::<Vt1B0>(ctx, 0x200)(ctx, *((base + RVA_840_6380) as *const usize), 5);
             vtbl_fn::<Vt1B0>(ctx, 0x200)(ctx, *((base + RVA_840_6390) as *const usize), 5);
@@ -1094,7 +1032,7 @@ unsafe fn build_b_impl(
         }
         call_marker_end(*(ctx.add(8) as *const *mut u8));
 
-        // --- Loop 2 (0x14326171D..0x14326186E) ---
+        // --- Loop 2 (RVA 0x0326_171D..0x0326_186E) ---
         emit_stage(STAGE_L2);
         let count2 = *((base + RVA_ITEMS_635C) as *const u32) as usize;
         if count2 != 0 {
@@ -1144,7 +1082,7 @@ unsafe fn build_b_impl(
             );
         }
 
-        // --- Loop 3 (0x14326186E..0x143261B92) ---
+        // --- Loop 3 (RVA 0x0326_186E..0x0326_1B92) ---
         emit_stage(STAGE_L3);
         let obj_7b0 = *((base + RVA_842_07B0) as *const *const u8);
         *((base + RVA_842_07F8) as *mut usize) = *(obj_7b0.add(0x18) as *const usize);
@@ -1230,7 +1168,7 @@ unsafe fn build_b_impl(
             }
 
             let mut blas_cnt = scratch.blas_a.len() as u32;
-            // Retail `0x143260D50` exits immediately when `[base + 0x0840_D8E4] != 0`.
+            // Retail `FN_0326_0D50` (`RVA 0x0326_0D50`) exits immediately when `[RVA_FLAG_D8E4] != 0`.
             if *((base + RVA_FLAG_D8E4) as *const u8) == 0 {
                 let call_boot_append: unsafe extern "win64" fn(*mut usize, *mut usize, *mut u8, *mut u32) =
                     std::mem::transmute(base + FN_0326_0D50);
@@ -1277,7 +1215,7 @@ unsafe fn build_b_impl(
             0,
         );
 
-        // --- Loop 4 (0x143261B92..0x143261CE2) ---
+        // --- Loop 4 (RVA 0x0326_1B92..0x0326_1CE2) ---
         emit_stage(STAGE_L4);
         let pso4 = PsoTable::load(base, RVA_PSO_L4_OBJ, RVA_PSO_L4_IDX).lookup(0, 5);
         vtbl_fn::<VtSetPso>(ctx, 0x60)(ctx, pso4);
@@ -1300,7 +1238,7 @@ unsafe fn build_b_impl(
             i4 += 1;
         }
 
-        // --- Loop 5 (0x143261CE2..0x143261F9D) ---
+        // --- Loop 5 (RVA 0x0326_1CE2..0x0326_1F9D) ---
         if *((base + RVA_FLAG_D8E3) as *const u8) != 0 {
             emit_stage(STAGE_L5);
             call_marker_begin(*(ctx.add(8) as *const *mut u8), 0);
@@ -1398,17 +1336,14 @@ unsafe fn build_b_impl(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use larp_titledb::rvadb::recomp::rt_build::JUMP_TABLE_TARGET_RVAS;
+    use larp_titledb::rvadb::{RETAIL_1_0_2_1_IMAGE_BASE, retail_va};
 
     #[test]
     fn jump_table_targets_match_retail_1021() {
-        let base_va = 0x1_4675_6AF4_i64;
-        let expected_vas = [
-            0x1_4326_1273, 0x1_4326_1273, 0x1_4326_12C6, 0x1_4326_1330,
-            0x1_4326_1343, 0x1_4326_12EC, 0x1_4326_12FF, 0x1_4326_1326,
-            0x1_4326_1436, 0x1_4326_1366, 0x1_4326_135C,
-        ];
-        for (off, exp) in JUMP_TABLE_1021.iter().zip(expected_vas) {
-            assert_eq!(base_va + i64::from(*off), exp);
+        let base_va = retail_va(RVA_JUMP_TABLE) as i64;
+        for (off, exp_rva) in JUMP_TABLE_1021.iter().zip(JUMP_TABLE_TARGET_RVAS) {
+            assert_eq!(base_va + i64::from(*off), retail_va(exp_rva) as i64);
         }
         let mut raw = Vec::new();
         for off in JUMP_TABLE_1021 {
@@ -1464,7 +1399,7 @@ mod tests {
         // If bit14 is set and mode==1 or 2, emit BLAS.
         assert_eq!(classify_loop3_item(0x10, 1, 2, 3, 0x4000), Loop3Emit::Blas(3, 1, 0));
         assert_eq!(classify_loop3_item(0x20, 1, 2, 3, 0x4000), Loop3Emit::Blas(3, 2, 1));
-        // Mode==2 with p18==0 still emits using p20 when p20!=0 (0x143261A84 branch).
+        // Mode==2 with p18==0 still emits using p20 when p20!=0 (RVA 0x0326_1A84 branch).
         assert_eq!(classify_loop3_item(0x20, 0, 2, 3, 0), Loop3Emit::Blas(3, 2, 1));
         // Mode==2 with p20==0 falls back to p18.
         assert_eq!(classify_loop3_item(0x20, 1, 0, 3, 0), Loop3Emit::Blas(3, 1, 1));
@@ -1523,14 +1458,14 @@ mod tests {
         assert!(should_attempt_indirect_batch(8));
 
         assert_eq!(
-            ctx_offsets_for_vtable(0x1_4000_0000, 0x1_461E_D2C0),
+            ctx_offsets_for_vtable(RETAIL_1_0_2_1_IMAGE_BASE, retail_va(VTBL_GFX_CTX_RVA)),
             Some((0x127C8, 0x475A0))
         );
         assert_eq!(
-            ctx_offsets_for_vtable(0x1_4000_0000, 0x1_461E_CFC0),
+            ctx_offsets_for_vtable(RETAIL_1_0_2_1_IMAGE_BASE, retail_va(VTBL_CMP_CTX_RVA)),
             Some((0x12348, 0x47120))
         );
-        assert_eq!(ctx_offsets_for_vtable(0x1_4000_0000, 0x1_4600_0000), None);
+        assert_eq!(ctx_offsets_for_vtable(RETAIL_1_0_2_1_IMAGE_BASE, retail_va(0x0600_0000)), None);
 
         let mk = |tag: u32, gx: u32| RtBuildDispatchItem { consts: [tag, 1, 2, 3], groups_x: gx };
         let mut items = Vec::new();

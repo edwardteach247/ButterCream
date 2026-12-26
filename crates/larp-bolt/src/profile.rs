@@ -2,12 +2,12 @@
 //!
 //! Supports:
 //! 1. **AMD uProf CSV (`report.csv`)**: rows like
-//!    `"larp-image-b99f876b74d4a77f.dll!0x1450705ff",0.15%,0.05%,...`
+//!    `"larp-image-b99f876b74d4a77f.dll!0x7ff6150705ff",0.15%,0.05%,...`
 //!    (accepts both cycle `%` and raw numeric sample counts).
 //! 2. **ETW / `xperf -a profile -detail` & PerfView text/CSV**:
 //!    `larp.exe (16708), 12345, 0.42, larp-image-...dll!0x7ff612345000`
 //!    (and `module+0x<rva>` offset syntax).
-//! 3. **Simple RVA/VA CSV / TSV**: `0x1450705ff,1234` or `0x50705ff 1234`.
+//! 3. **Simple RVA/VA CSV / TSV**: `0x7ff6150705ff,1234` or `0x50705ff 1234`.
 //! 4. **LBR / dynamic call-edge / stackwalk formats**:
 //!    - `0xsrc -> 0xdst, weight` (or `=>`, `:`, whitespace)
 //!    - `E,0xsrc,0xdst,weight` / `edge,0xsrc,0xdst,weight`
@@ -511,7 +511,7 @@ fn parse_addr_token(
     target_module: Option<&str>,
 ) -> Option<RawAddr> {
     let trimmed = tok.trim().trim_matches('"').trim_matches('\'');
-    // Strip trailing symbol annotations such as `larp-image-...dll!0x140001000 (fn+0x4)`.
+    // Strip trailing symbol annotations such as `larp-image-...dll!0x7ff612341000 (fn+0x4)`.
     let clean = trimmed
         .split_once(' ')
         .map_or(trimmed, |(head, _)| head.trim_end_matches([',', ';']));
@@ -1263,11 +1263,11 @@ fn parse_sample_row(
     if let Some((addr, weight)) = parse_xperf_line(line, expected_hash, target_module) {
         return (weight > 0.0).then_some(ParsedRow::Sample(addr, weight));
     }
-    // 2. AMD uProf / PerfView row: `"larp-image-...dll!0x1450705ff",0.15%,...`
+    // 2. AMD uProf / PerfView row: `"larp-image-...dll!0x7ff6150705ff",0.15%,...`
     if let Some((addr, weight)) = parse_module_line(line, expected_hash, target_module) {
         return (weight > 0.0).then_some(ParsedRow::Sample(addr, weight));
     }
-    // 3. Simple `0x1450705ff,123.4` or `0x50705ff 123`.
+    // 3. Simple `0x7ff6150705ff,123.4` or `0x50705ff 123`.
     if let Some((addr, weight)) = parse_simple_line(line) {
         return (weight > 0.0).then_some(ParsedRow::Sample(addr, weight));
     }
@@ -1293,7 +1293,7 @@ fn parse_xperf_line(
 }
 
 /// Parses an AMD uProf / PerfView row such as:
-/// `"larp-image-b99f876b74d4a77f.dll!0x1450705ff",0.15%,0.05%,...`
+/// `"larp-image-b99f876b74d4a77f.dll!0x7ff6150705ff",0.15%,0.05%,...`
 /// or `"larp.exe+0x50705ff",42`.
 fn parse_module_line(
     line: &str,
@@ -1335,7 +1335,7 @@ fn parse_module_line(
     Some((addr, weight))
 }
 
-/// Parses simple `0x1450705ff,123.4` or `0x50705ff 123` lines.
+/// Parses simple `0x7ff6150705ff,123.4` or `0x50705ff 123` lines.
 fn parse_simple_line(line: &str) -> Option<(RawAddr, f64)> {
     let clean = line.trim_matches('"');
     let hex_str = clean
@@ -1374,19 +1374,24 @@ fn parse_first_weight(s: &str) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use larp_titledb::rvadb::{RETAIL_1_0_2_1_IMAGE_BASE_U64, retail_va_u64};
 
     #[test]
     fn parses_uprof_xperf_and_simple_profiles() {
-        let csv = r#"
-FUNCTION,"CYCLES_NOT_IN_HALT","RETIRED_INST"
-"larp-image-b99f876b74d4a77f.dll!0x1450705ff",0.15%,0.05%,5.26
-"larp-image-b99f876b74d4a77f.dll!0x1450705ff",0.10%,0.04%,4.00
-"larp.exe!0x140012340",2.50%,1.00%
-larp.exe (16708), 500, 1.20, larp-image-b99f876b74d4a77f.dll+0x4da33f0
-0x4da33f0,42.5
-"#;
+        let csv = format!(
+            "\n\
+             FUNCTION,\"CYCLES_NOT_IN_HALT\",\"RETIRED_INST\"\n\
+             \"larp-image-b99f876b74d4a77f.dll!{:#x}\",0.15%,0.05%,5.26\n\
+             \"larp-image-b99f876b74d4a77f.dll!{:#x}\",0.10%,0.04%,4.00\n\
+             \"larp.exe!{:#x}\",2.50%,1.00%\n\
+             larp.exe (16708), 500, 1.20, larp-image-b99f876b74d4a77f.dll+0x4da33f0\n\
+             0x4da33f0,42.5\n",
+            retail_va_u64(0x507_05ff),
+            retail_va_u64(0x507_05ff),
+            retail_va_u64(0x1_2340),
+        );
         let mut p = ProfileData::default();
-        let n = p.parse_str(csv, 0x1_4000_0000, 0x1000, 0x5F4_0966);
+        let n = p.parse_str(&csv, RETAIL_1_0_2_1_IMAGE_BASE_U64, 0x1000, 0x5F4_0966);
         assert_eq!(n, 4);
         assert!((p.samples[&0x507_05ff] - 0.25).abs() < 1e-9);
         assert!((p.samples[&0x4da_33f0] - 542.5).abs() < 1e-9);
@@ -1396,7 +1401,7 @@ larp.exe (16708), 500, 1.20, larp-image-b99f876b74d4a77f.dll+0x4da33f0
     #[test]
     fn normalizes_aslr_rebased_vas_explicit_header_and_inferred() {
         let aslr = 0x7ff6_a120_0000u64;
-        let canonical = 0x1_4000_0000u64;
+        let canonical = RETAIL_1_0_2_1_IMAGE_BASE_U64;
 
         // 1. Explicit `--aslr-base` override.
         let mut p1 = ProfileData::default();
@@ -1463,7 +1468,7 @@ larp.exe (16708), 500, 1.20, larp-image-b99f876b74d4a77f.dll+0x4da33f0
             aslr + 0x1000
         );
         let mut p = ProfileData::default();
-        let samples = p.parse_str(&text, 0x1_4000_0000, 0x1000, 0x10000);
+        let samples = p.parse_str(&text, RETAIL_1_0_2_1_IMAGE_BASE_U64, 0x1000, 0x10000);
         assert_eq!(samples, 0);
         assert_eq!(p.edges_matched, 4);
         assert!((p.edges[&(0x1000, 0x2000)] - 125.5).abs() < 1e-9);
@@ -1473,20 +1478,26 @@ larp.exe (16708), 500, 1.20, larp-image-b99f876b74d4a77f.dll+0x4da33f0
 
     #[test]
     fn skips_zero_weight_rows_and_filters_other_larp_image_hashes() {
-        let csv = r#"
-"larp-image-b99f876b74d4a77f.dll!0x140004ba0",0.27%,0.07%
-"larp-image-b99f876b74d4a77f.dll!0x140005000",0.00%,0.00%
-"larp-image-b99f876b74d4a77f.dll!0x140006000",0.0000,1.0000
-"larp-image-cb71456919aada87.dll!0x140007000",9.50%,5.00%
-"larp-image-b99f876b74d4a77f.dll!0x140008000"
-0x9000,0
-0x9010,0.0000
-0x9020
-0x9030,42
-"#;
+        let csv = format!(
+            "\n\
+             \"larp-image-b99f876b74d4a77f.dll!{:#x}\",0.27%,0.07%\n\
+             \"larp-image-b99f876b74d4a77f.dll!{:#x}\",0.00%,0.00%\n\
+             \"larp-image-b99f876b74d4a77f.dll!{:#x}\",0.0000,1.0000\n\
+             \"larp-image-cb71456919aada87.dll!{:#x}\",9.50%,5.00%\n\
+             \"larp-image-b99f876b74d4a77f.dll!{:#x}\"\n\
+             0x9000,0\n\
+             0x9010,0.0000\n\
+             0x9020\n\
+             0x9030,42\n",
+            retail_va_u64(0x4ba0),
+            retail_va_u64(0x5000),
+            retail_va_u64(0x6000),
+            retail_va_u64(0x7000),
+            retail_va_u64(0x8000),
+        );
         let mut p = ProfileData::default();
         p.set_expected_module_hash(Some("b99f876b74d4a77f"));
-        let n = p.parse_str(csv, 0x1_4000_0000, 0x1000, 0x5F4_0966);
+        let n = p.parse_str(&csv, RETAIL_1_0_2_1_IMAGE_BASE_U64, 0x1000, 0x5F4_0966);
         assert_eq!(n, 4);
         assert!((p.samples[&0x4ba0] - 0.27).abs() < 1e-9);
         assert!(!p.samples.contains_key(&0x5000), "0.00% row must not become weight 1.0");
@@ -1502,7 +1513,7 @@ larp.exe (16708), 500, 1.20, larp-image-b99f876b74d4a77f.dll+0x4da33f0
     #[test]
     fn parse_hex_u64_handles_prefixes_and_underscores() {
         assert_eq!(parse_hex_u64("0x7ff6_a120_0000"), Some(0x7ff6_a120_0000));
-        assert_eq!(parse_hex_u64(" 140000000 "), Some(0x1_4000_0000));
+        assert_eq!(parse_hex_u64(" 140000000 "), Some(RETAIL_1_0_2_1_IMAGE_BASE_U64));
         assert_eq!(parse_hex_u64(""), None);
         assert_eq!(parse_hex_u64("0xzz"), None);
     }
@@ -1524,7 +1535,7 @@ larp.exe (16708), 500, 1.20, larp-image-b99f876b74d4a77f.dll+0x4da33f0
         );
         let mut p = ProfileData::default();
         p.set_expected_module_hash(Some("b99f876b74d4a77f"));
-        let samples = p.parse_str(&text, 0x1_4000_0000, 0x1000, 0x10000);
+        let samples = p.parse_str(&text, RETAIL_1_0_2_1_IMAGE_BASE_U64, 0x1000, 0x10000);
         assert_eq!(samples, 0);
         assert_eq!(p.edges_matched, 3);
         assert!((p.edges[&(0x1000, 0x2000)] - 42.0).abs() < 1e-9);
@@ -1570,7 +1581,7 @@ larp.exe (16708), 500, 1.20, larp-image-b99f876b74d4a77f.dll+0x4da33f0
         );
         let mut p = ProfileData::default();
         p.set_expected_module_hash(Some("b99f876b74d4a77f"));
-        let samples = p.parse_str(&text, 0x1_4000_0000, 0x1000, 0x10000);
+        let samples = p.parse_str(&text, RETAIL_1_0_2_1_IMAGE_BASE_U64, 0x1000, 0x10000);
         assert_eq!(samples, 0);
         assert_eq!(p.detected_base, Some(aslr));
         assert!(!p.base_inferred);
@@ -1587,26 +1598,37 @@ larp.exe (16708), 500, 1.20, larp-image-b99f876b74d4a77f.dll+0x4da33f0
 
     #[test]
     fn parses_uprof_callgraph_and_css_csv_rows() {
-        let csv = r#"
-CALL GRAPH
-FUNCTION,SELF SAMPLES,INCLUSIVE SAMPLES,SELF %
-"larp-image-b99f876b74d4a77f.dll!0x140002000",50,300,15.0%
-"  <- larp-image-b99f876b74d4a77f.dll!0x140001000",0,200,10.0%
-"  -> larp-image-b99f876b74d4a77f.dll!0x140003000",0,120,6.0%
-"  -> larp-image-cb71456919aada87.dll!0x140004000",0,999,50.0%
-"larp-image-cb71456919aada87.dll!0x140009000",10,100,1.0%
-"  -> larp-image-b99f876b74d4a77f.dll!0x140005000",0,100,1.0%
-
-CALLER,CALLER MODULE,CALLEE,CALLEE MODULE,SELF SAMPLES,INCLUSIVE SAMPLES
-"larp-image-b99f876b74d4a77f.dll!0x140001000",larp-image,"larp-image-b99f876b74d4a77f.dll!0x140002000",larp-image,0,75
-"larp-image-b99f876b74d4a77f.dll!0x140003000",larp-image,"ntdll.dll!0x7ff800001000",ntdll.dll,0,50
-
-HOT FUNCTIONS
-"larp-image-b99f876b74d4a77f.dll!0x140006000",12.5%,1.0%
-"#;
+        let csv = format!(
+            "\n\
+             CALL GRAPH\n\
+             FUNCTION,SELF SAMPLES,INCLUSIVE SAMPLES,SELF %\n\
+             \"larp-image-b99f876b74d4a77f.dll!{:#x}\",50,300,15.0%\n\
+             \"  <- larp-image-b99f876b74d4a77f.dll!{:#x}\",0,200,10.0%\n\
+             \"  -> larp-image-b99f876b74d4a77f.dll!{:#x}\",0,120,6.0%\n\
+             \"  -> larp-image-cb71456919aada87.dll!{:#x}\",0,999,50.0%\n\
+             \"larp-image-cb71456919aada87.dll!{:#x}\",10,100,1.0%\n\
+             \"  -> larp-image-b99f876b74d4a77f.dll!{:#x}\",0,100,1.0%\n\
+             \n\
+             CALLER,CALLER MODULE,CALLEE,CALLEE MODULE,SELF SAMPLES,INCLUSIVE SAMPLES\n\
+             \"larp-image-b99f876b74d4a77f.dll!{:#x}\",larp-image,\"larp-image-b99f876b74d4a77f.dll!{:#x}\",larp-image,0,75\n\
+             \"larp-image-b99f876b74d4a77f.dll!{:#x}\",larp-image,\"ntdll.dll!0x7ff800001000\",ntdll.dll,0,50\n\
+             \n\
+             HOT FUNCTIONS\n\
+             \"larp-image-b99f876b74d4a77f.dll!{:#x}\",12.5%,1.0%\n",
+            retail_va_u64(0x2000),
+            retail_va_u64(0x1000),
+            retail_va_u64(0x3000),
+            retail_va_u64(0x4000),
+            retail_va_u64(0x9000),
+            retail_va_u64(0x5000),
+            retail_va_u64(0x1000),
+            retail_va_u64(0x2000),
+            retail_va_u64(0x3000),
+            retail_va_u64(0x6000),
+        );
         let mut p = ProfileData::default();
         p.set_expected_module_hash(Some("b99f876b74d4a77f"));
-        let samples = p.parse_str(csv, 0x1_4000_0000, 0x1000, 0x10000);
+        let samples = p.parse_str(&csv, RETAIL_1_0_2_1_IMAGE_BASE_U64, 0x1000, 0x10000);
         // 1 pivot self sample (0x2000 = 50) + 1 HOT FUNCTIONS sample (0x6000 = 12.5).
         assert_eq!(samples, 2);
         assert!((p.samples[&0x2000] - 50.0).abs() < 1e-9);
@@ -1651,7 +1673,7 @@ HOT FUNCTIONS
         );
         let mut p = ProfileData::default();
         p.set_expected_module_hash(Some("b99f876b74d4a77f"));
-        let samples = p.parse_str(&text, 0x1_4000_0000, 0x1000, 0x10000);
+        let samples = p.parse_str(&text, RETAIL_1_0_2_1_IMAGE_BASE_U64, 0x1000, 0x10000);
         assert_eq!(samples, 2);
         assert!((p.samples[&0x2000] - 10.0).abs() < 1e-9);
         assert!((p.samples[&0x4000] - 5.0).abs() < 1e-9);
@@ -1693,7 +1715,7 @@ HOT FUNCTIONS
         );
         let mut p = ProfileData::default();
         p.set_target_module(Some("C:\\ButterCream\\target\\release\\larp.exe"));
-        let samples = p.parse_str(&text, 0x1_4000_0000, 0x1000, 0x20000);
+        let samples = p.parse_str(&text, RETAIL_1_0_2_1_IMAGE_BASE_U64, 0x1000, 0x20000);
         assert_eq!(
             p.detected_base,
             Some(host_aslr),

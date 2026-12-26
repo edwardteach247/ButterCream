@@ -26,64 +26,36 @@ use std::sync::atomic::{
 
 use super::{FunctionTarget, RecompStatus};
 
+use larp_titledb::rvadb::recomp::render as rvadb;
+use larp_titledb::rvadb::resolve_rva;
+
 // ---------------------------------------------------------------------------
 // Image offsets & verified prologue signatures (game_scarlett_master.exe 1.0.2.1).
 
-pub const BIND_SHADER_PARAMS_RVA: usize = 0x4da_8bd0;
-pub const CLEAR_BOUND_SLOTS_RVA: usize = 0x4da_9ec0;
-pub const BIND_GFX_TABLES_RVA: usize = 0x248_c2a0;
-pub const BIND_CMP_TABLES_RVA: usize = 0x248_c6b0;
-pub const BIND_GFX_TABLES_ALT_RVA: usize = 0x003_2130;
-pub const BIND_DRAW_VERTEX_STREAMS_RVA: usize = 0x003_3cc0;
-pub const INDIRECT_DRAW_DISPATCH_RVA: usize = 0x4e3_3e10;
-pub const INDIRECT_DRAW_OFFSET_RVA: usize = 0x555_e800;
+pub const BIND_SHADER_PARAMS_RVA: usize = rvadb::BIND_SHADER_PARAMS_RVA;
+pub const CLEAR_BOUND_SLOTS_RVA: usize = rvadb::CLEAR_BOUND_SLOTS_RVA;
+pub const BIND_GFX_TABLES_RVA: usize = rvadb::BIND_GFX_TABLES_RVA;
+pub const BIND_CMP_TABLES_RVA: usize = rvadb::BIND_CMP_TABLES_RVA;
+pub const BIND_GFX_TABLES_ALT_RVA: usize = rvadb::BIND_GFX_TABLES_ALT_RVA;
+pub const BIND_DRAW_VERTEX_STREAMS_RVA: usize = rvadb::BIND_DRAW_VERTEX_STREAMS_RVA;
+pub const INDIRECT_DRAW_DISPATCH_RVA: usize = rvadb::INDIRECT_DRAW_DISPATCH_RVA;
+pub const INDIRECT_DRAW_OFFSET_RVA: usize = rvadb::INDIRECT_DRAW_OFFSET_RVA;
 
 // Callees & globals verified against Ghidra + PE disassembly.
-const HEAP_BASE_PTR_RVA: usize = 0x75d_f140;
-const INDIRECT_ARG_BUF_RVA: usize = 0x75d_f108;
-const RING_BASE_PTR_RVA: usize = 0x75d_f1b8;
-const RING_RECORDS_PTR_RVA: usize = 0x75d_f1c0;
-const RING_PAGE_SIZE_RVA: usize = 0x75d_f1cc;
-const DESC_STRIDE_RVA: usize = 0x75e_7000;
-const DESC_GPU_OFFSET_RVA: usize = 0x75e_73b0;
-const INDIRECT_CMD_SIG_RVA: usize = 0x75e_75f8;
-const DEFAULT_CBV_REG_RVA: usize = 0x760_e1e2;
-const DEVICE_PTR_RVA: usize = 0x875_9d00;
-const TEX_HANDLE_TABLE_RVA: usize = 0x9c3_e108;
-const FRAME_STAMP_RVA: usize = 0xa94_37ac;
-
-const CLEAR_SRV_TRACKED_RVA: usize = 0x000_4430;
-const CLEAR_CBV_TRACKED_RVA: usize = 0x000_6b10;
-const FLUSH_STATE_FULL_RVA: usize = 0x003_2520;
-const CLEAR_SLOTS_PRE_RVA: usize = 0x4e8_aa10;
-
-const GFX_TABLE_FILL_RVA: usize = 0x4d9_efd0;
-const GFX_SRV_DIRTY_HELPER_RVA: usize = 0x4d9_f1f0;
-const GFX_CBV_DIRTY_HELPER_RVA: usize = 0x4d9_f500;
-const GFX_NULL_SRV_DESCS_RVA: usize = 0x75e_7540;
-const GFX_NULL_UAV_DESCS_RVA: usize = 0x75e_7570;
-const GFX_NULL_CBV_DESC_RVA: usize = 0x75e_7598;
-const CMP_TABLE_FILL_RVA: usize = 0x4ee_c8e0;
-
-const GFX_ENSURE_CMDLIST_RVA: usize = 0x018_8430;
-const CMP_ENSURE_CMDLIST_RVA: usize = 0x247_4a90;
-const GFX_PRE_BIND_RVA: usize = 0x4e3_4010;
-const CMP_PRE_BIND_RVA: usize = 0x4da_6190;
-const GFX_ALLOC_SLOW_RVA: usize = 0x4d9_f450;
-const CMP_ALLOC_SLOW_RVA: usize = 0x4e3_2460;
-
-// Callees & globals for `vic_BindDrawVertexStreams` (`+0x0033cc0`).
-const TLS_LAZY_INIT_RVA: usize = 0x55d_b994;
-const MESH_CHECK_READY_RVA: usize = 0x4d9_db40;
-const MESH_BIND_GEOM_RVA: usize = 0x555_ee70;
-const PRE_DRAW_NOTIFY_RVA: usize = 0x4f2_2150;
-const MAP_VERTEX_SLOT_RVA: usize = 0x078_b960;
-const MAP_VERTEX_SLOT_TABLE_RVA: usize = 0x61e_0270;
-const DUMMY_VB_GLOBAL_RVA: usize = 0x9ab_3b70;
-const DUMMY_VB_INIT_RVA: usize = 0x43a_4ab0;
-const ROOT_CBV0_REMAP_BASE_RVA: usize = 0x9e1_dac0;
-const ROOT_CBV0_REMAP_SIZE_RVA: usize = 0x9e1_dac8;
-const ROOT_CBV0_REMAP_DST_RVA: usize = 0x9e1_dad0;
+use rvadb::{
+    CLEAR_CBV_TRACKED_RVA, CLEAR_SLOTS_PRE_RVA, CLEAR_SRV_TRACKED_RVA, CMP_ALLOC_SLOW_RVA,
+    CMP_ENSURE_CMDLIST_RVA, CMP_PRE_BIND_RVA, CMP_TABLE_FILL_RVA, DEFAULT_CBV_REG_RVA,
+    DESC_GPU_OFFSET_RVA, DESC_STRIDE_RVA, DEVICE_PTR_RVA, DRAW_VERTEX_STREAMS_VBUF_PATCH0_RVA,
+    DRAW_VERTEX_STREAMS_VBUF_PATCH1_RVA, DRAW_VERTEX_STREAMS_VBUF_PATCH_END_RVA,
+    DUMMY_VB_GLOBAL_RVA, DUMMY_VB_INIT_RVA, FLUSH_STATE_FULL_RVA, FRAME_STAMP_RVA,
+    GFX_ALLOC_SLOW_RVA, GFX_CBV_DIRTY_HELPER_RVA, GFX_ENSURE_CMDLIST_RVA, GFX_NULL_CBV_DESC_RVA,
+    GFX_NULL_SRV_DESCS_RVA, GFX_NULL_UAV_DESCS_RVA, GFX_PRE_BIND_RVA, GFX_SRV_DIRTY_HELPER_RVA,
+    GFX_TABLE_FILL_RVA, HEAP_BASE_PTR_RVA, INDIRECT_ARG_BUF_RVA, INDIRECT_CMD_SIG_RVA,
+    MAP_VERTEX_SLOT_RVA, MAP_VERTEX_SLOT_TABLE_RVA, MESH_BIND_GEOM_RVA, MESH_CHECK_READY_RVA,
+    PRE_DRAW_NOTIFY_RVA, RING_BASE_PTR_RVA, RING_PAGE_SIZE_RVA, RING_RECORDS_PTR_RVA,
+    ROOT_CBV0_REMAP_BASE_RVA, ROOT_CBV0_REMAP_DST_RVA, ROOT_CBV0_REMAP_SIZE_RVA,
+    TEX_HANDLE_TABLE_RVA, TLS_LAZY_INIT_RVA,
+};
 
 #[allow(dead_code)]
 pub(crate) const BIND_SHADER_PARAMS_PROLOGUE: &[u8] = &[
@@ -1437,7 +1409,7 @@ unsafe fn fill_gfx_table_native_opt(
     layout: *const u8,
     dst: *mut u8,
 ) {
-    // SAFETY: offsets verified directly against `0x144D9EFD0..0x144D9F1F0` disassembly.
+    // SAFETY: offsets verified directly against `GFX_TABLE_FILL_RVA..GFX_SRV_DIRTY_HELPER_RVA` (`RVA 0x04D9_EFD0..0x04D9_F1F0`) disassembly.
     unsafe {
         let ctx = ring_ctx.sub(0x12780);
         let n_srv = usize::from(*layout.add(0x0B));
@@ -1842,7 +1814,7 @@ unsafe fn fill_gfx_table_native_baseline(
     layout: *const u8,
     dst: *mut u8,
 ) {
-    // SAFETY: offsets verified directly against `0x144D9EFD0..0x144D9F1F0` disassembly.
+    // SAFETY: offsets verified directly against `GFX_TABLE_FILL_RVA..GFX_SRV_DIRTY_HELPER_RVA` (`RVA 0x04D9_EFD0..0x04D9_F1F0`) disassembly.
     unsafe {
         let ctx = ring_ctx.sub(0x12780);
         let n_srv = usize::from(*layout.add(0x0B));
@@ -2799,8 +2771,8 @@ pub extern "win64" fn recomp_bind_gfx_descriptor_tables_alt(ctx: *mut u8, dirty:
 // ---------------------------------------------------------------------------
 // 3c. `vic_BindDrawVertexStreams` (`+0x0033cc0`, #2 hottest self on render
 //     threads): collapses 16 `tls::redirect` thunk calls into a single inline
-//     `gs:[0x58]` TLS read and inlines `0x14078b960` (slot lookup),
-//     `0x1443a4ab0` (dummy VB singleton), and `0x144f80240` (root CBV0 bind).
+//     `gs:[0x58]` TLS read and inlines `MAP_VERTEX_SLOT_RVA` (`RVA 0x0078_B960`, slot lookup),
+//     `DUMMY_VB_INIT_RVA` (`RVA 0x043A_4AB0`, dummy VB singleton), and `RVA 0x04F8_0240` (root CBV0 bind).
 
 type LazyTlsInitFn = unsafe extern "win64" fn();
 type MeshCheckReadyFn = unsafe extern "win64" fn(*const u8) -> u8;
@@ -2958,9 +2930,9 @@ unsafe extern "C" fn tls_lazy_init_cold(base: usize) {
     }
 }
 
-/// Retail `0x144f22150` sets `cl = 1` and tail-jumps to `0x140093250`, which
-/// checks `[tls + 0x08] != 0` (already guaranteed) and immediately returns
-/// whenever `(tls[0x8a0] & 0x09) != 0x09`.
+/// Retail `PRE_DRAW_NOTIFY_RVA` (`RVA 0x04F2_2150`) sets `cl = 1` and tail-jumps to
+/// `RVA 0x0009_3250`, which checks `[tls + 0x08] != 0` (already guaranteed) and
+/// immediately returns whenever `(tls[0x8a0] & 0x09) != 0x09`.
 #[cold]
 #[inline(never)]
 unsafe extern "C" fn pre_draw_notify_cold(base: usize) {
@@ -3614,10 +3586,16 @@ pub(crate) unsafe fn apply(
     // Only install once `pieces::install` has supplied `rootsize_learned` and patched
     // the two `vbuf+0x38` loads at `+0x0033EF9` and `+0x003433E`.
     if rootsize_learned.is_some()
-        && 0x003_4342 <= size
+        && DRAW_VERTEX_STREAMS_VBUF_PATCH_END_RVA <= size
         && unsafe {
-            std::slice::from_raw_parts((base + 0x003_3EF9) as *const u8, 4) == [0x48, 0x8b, 0x50, 0x38]
-                && std::slice::from_raw_parts((base + 0x003_433E) as *const u8, 4) == [0x49, 0x8b, 0x51, 0x38]
+            std::slice::from_raw_parts(
+                resolve_rva(base, DRAW_VERTEX_STREAMS_VBUF_PATCH0_RVA) as *const u8,
+                4,
+            ) == [0x48, 0x8b, 0x50, 0x38]
+                && std::slice::from_raw_parts(
+                    resolve_rva(base, DRAW_VERTEX_STREAMS_VBUF_PATCH1_RVA) as *const u8,
+                    4,
+                ) == [0x49, 0x8b, 0x51, 0x38]
         }
     {
         let t = FunctionTarget {

@@ -21,17 +21,18 @@ use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 use super::{FunctionTarget, RecompStatus};
 
-/// Image RVA of `vic_SpatialRadiusCullAvx2` (`0x1454c03e0 - 0x140000000`).
-pub const SPATIAL_RADIUS_CULL_RVA: usize = 0x54c_03e0;
-/// Image RVA of `CULL_AdvanceSpatialGridIterator` (`0x144eaa760 - 0x140000000`).
-pub const ADVANCE_SPATIAL_GRID_ITER_RVA: usize = 0x4ea_a760;
+use larp_titledb::rvadb::recomp::spatial as rvadb;
 
-const BITSET_VTABLE_FN_A_RVA: usize = 0x5ea_fc40;
-const BITSET_VTABLE_FN_B_RVA: usize = 0x23c_73d0;
+/// Image RVA of `vic_SpatialRadiusCullAvx2` (`RVA 0x054C_03E0`).
+pub const SPATIAL_RADIUS_CULL_RVA: usize = rvadb::SPATIAL_RADIUS_CULL_RVA;
+/// Image RVA of `CULL_AdvanceSpatialGridIterator` (`RVA 0x04EA_A760`).
+pub const ADVANCE_SPATIAL_GRID_ITER_RVA: usize = rvadb::ADVANCE_SPATIAL_GRID_ITER_RVA;
+
+use rvadb::{BITSET_VTABLE_FN_A_RVA, BITSET_VTABLE_FN_B_RVA};
 
 static IMAGE_BASE: AtomicUsize = AtomicUsize::new(0);
 
-/// Verified 24-byte prologue of `vic_SpatialRadiusCullAvx2` (`0x1454c03e0..0x1454c03f8`).
+/// Verified 24-byte prologue of `vic_SpatialRadiusCullAvx2` (`RVA 0x054C_03E0..0x054C_03F8`).
 pub(crate) const SPATIAL_RADIUS_CULL_PROLOGUE: &[u8] = &[
     0x56, 0x57, 0x48, 0x83, 0xec, 0x48, 0xc5, 0x78, 0x29, 0x4c, 0x24, 0x30,
     0xc5, 0x78, 0x29, 0x44, 0x24, 0x20, 0xc5, 0xf8, 0x29, 0x7c, 0x24, 0x10,
@@ -908,7 +909,7 @@ pub extern "win64" fn recomp_spatial_radius_cull(
 type SpatialGridCheckFn = unsafe extern "win64" fn(*const u8, u32) -> u8;
 
 /// Fast 64-bit `trailing_zeros()` bitset scan used by `CULL_AdvanceSpatialGridIterator`
-/// for the inline occupancy bitset path (`vtable[+0xf0]` is `0x145eafc40` or `0x1423c73d0`).
+/// for the inline occupancy bitset path (`vtable[+0xf0]` is `BITSET_VTABLE_FN_A_RVA` or `BITSET_VTABLE_FN_B_RVA`).
 #[inline]
 unsafe fn advance_bitset_scan(bitset: *const u8, mut idx: u32, limit: u32) -> Option<u32> {
     while idx < limit {

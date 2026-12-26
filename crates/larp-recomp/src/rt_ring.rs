@@ -6,20 +6,20 @@
 //! `FlushInstructionCache`, and RAII `VirtualFree` rollback on every error path.
 //!
 //! ## Static Retail `1.0.2.1` (`game_scarlett_master.exe`) Proof
-//! In `0x140075480..0x140075A07` (TLAS build-input ring emitter, entered via
-//! `bt dword ptr [rsi+10h], 1Ch` at `0x140075597 -> 0x140075793`):
-//! - `0x1400757C9`: calls `0x144DB7900` (`gbuf_ring_lock_write(ring, &[rsp+0x70])`).
-//!   If `al == 0`, branches to `0x1400758B5` (never reaches `0x758DB`).
-//! - Path A (`([rsi+10h] & 0x3FF_FFFF) == 0`, `0x1400757F7 -> 0x1400758D9`):
+//! In `RVA 0x0007_5480..0x0007_5A07` (TLAS build-input ring emitter, entered via
+//! `bt dword ptr [rsi+10h], 1Ch` at `RVA 0x0007_5597 -> 0x0007_5793`):
+//! - `RVA 0x0007_57C9`: calls `RVA 0x04DB_7900` (`gbuf_ring_lock_write(ring, &[rsp+0x70])`).
+//!   If `al == 0`, branches to `RVA 0x0007_58B5` (never reaches `0x758DB`).
+//! - Path A (`([rsi+10h] & 0x3FF_FFFF) == 0`, `RVA 0x0007_57F7 -> 0x0007_58D9`):
 //!   executes `xor ebx, ebx` (`31 DB`) and falls through to `0x758DB` (`ebx == 0`).
-//! - Path B (`count > 0`, `0x140075807..0x1400758B3`):
+//! - Path B (`count > 0`, `RVA 0x0007_5807..0x0007_58B3`):
 //!   initializes `xor ebx, ebx`, emits each active 64-byte `D3D12_RAYTRACING_INSTANCE_DESC`
 //!   sequentially at `[r12 + old_ebx * 64]` with `inc ebx`, and exits via `jmp 0x758DB`
 //!   (`EB 26`) with `ebx == emitted_count`.
-//! - No other branch or jump-table target in `0x140075480..0x140075A07` reaches `0x758DB`.
-//! - Immediately after `call 0x144E8ABD0` returns to `0x758E8`, `0x7590E` executes
+//! - No other branch or jump-table target in `RVA 0x0007_5480..0x0007_5A07` reaches `0x758DB`.
+//! - Immediately after `call CALL_RVA` (`RVA 0x04E8_ABD0`) returns to `0x758E8`, `0x7590E` executes
 //!   `mov dword ptr [rdi+30h], ebx` (`89 5F 30`), storing `NumDescs = ebx`.
-//! - Inside `0x144E8ABD0 -> 0x144E8ABE0` (`title_tex_unlock`), `[r8+0x28]` is read as
+//! - Inside `RVA 0x04E8_ABD0 -> 0x04E8_ABE0` (`title_tex_unlock`), `[r8+0x28]` is read as
 //!   `D3D12_RANGE.End`; when zero, `cmove r8, rax` passes `NULL` to `Unmap`, and when
 //!   non-zero it passes `&lock+0x20` (`D3D12_RANGE { Begin: 0, End: ebx * 64 }`).
 //!
@@ -39,29 +39,29 @@ use windows_sys::Win32::System::Memory::{
 };
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
+use larp_titledb::rvadb::recomp::rt_ring as rvadb;
+
 const BUILD_1021: &str = "b99f876b74d4a77f";
 
 /// Retail `1.0.2.1` RVAs for the RT instance-ring unlock site and its verified invariants.
-pub const SITE_RVA: usize = 0x0007_58DB;
-pub const CALL_RVA: usize = 0x04E8_ABD0;
-pub const RET_RVA: usize = 0x0007_58E8;
+pub const SITE_RVA: usize = rvadb::SITE_RVA;
+pub const CALL_RVA: usize = rvadb::CALL_RVA;
+pub const RET_RVA: usize = rvadb::RET_RVA;
 
-const LOOP_EXIT_JMP_RVA: usize = 0x0007_58B3;
-const ZERO_COUNT_EBX_RVA: usize = 0x0007_58D9;
-const STORE_NUM_DESCS_RVA: usize = 0x0007_590E;
+use rvadb::{LOOP_EXIT_JMP_RVA, STORE_NUM_DESCS_RVA, ZERO_COUNT_EBX_RVA};
 const MIN_IMAGE_SIZE: usize = CALL_RVA + 5;
 
-/// `jmp +0x26` (`0x1400758B3 -> 0x1400758DB`), loop exit with `ebx = emitted_count`.
+/// `jmp +0x26` (`RVA 0x0007_58B3 -> 0x0007_58DB`), loop exit with `ebx = emitted_count`.
 const LOOP_EXIT_JMP_1021: [u8; 2] = [0xEB, 0x26];
-/// `xor ebx, ebx` (`0x1400758D9`), zero-count path falling through to `0x1400758DB`.
+/// `xor ebx, ebx` (`RVA 0x0007_58D9`), zero-count path falling through to `RVA 0x0007_58DB`.
 const ZERO_COUNT_EBX_1021: [u8; 2] = [0x31, 0xDB];
-/// `lea rcx, [rsp+0x70]; vzeroupper; call 0x144E8ABD0` at `0x1400758DB..0x1400758E8`.
+/// `lea rcx, [rsp+0x70]; vzeroupper; call CALL_RVA` at `RVA 0x0007_58DB..0x0007_58E8`.
 const SITE_OLD_1021: [u8; 13] = [
     0x48, 0x8D, 0x4C, 0x24, 0x70, // lea rcx, [rsp+0x70]
     0xC5, 0xF8, 0x77, // vzeroupper
-    0xE8, 0xE8, 0x52, 0xE1, 0x04, // call 0x144E8ABD0
+    0xE8, 0xE8, 0x52, 0xE1, 0x04, // call CALL_RVA (RVA 0x04E8_ABD0)
 ];
-/// `mov dword ptr [rdi+0x30], ebx` at `0x14007590E`, storing `NumDescs = ebx`.
+/// `mov dword ptr [rdi+0x30], ebx` at `RVA 0x0007_590E`, storing `NumDescs = ebx`.
 const STORE_NUM_DESCS_1021: [u8; 3] = [0x89, 0x5F, 0x30];
 
 /// Exact encoded byte length of the trampoline emitted by [`encode_trampoline`].
@@ -259,7 +259,7 @@ impl Drop for OwnedPage {
 }
 
 /// Installs the `W11C-10d` exact `ebx * 64` RT instance-ring upload hook at
-/// `base + 0x758DB` on verified retail `1.0.2.1`.
+/// `SITE_RVA` (`RVA 0x0007_58DB`) on verified retail `1.0.2.1`.
 ///
 /// # Safety
 /// Must be called during pre-launch single-threaded init before `spawn_main`,
@@ -386,7 +386,7 @@ mod tests {
 
     #[test]
     fn checked_rel32_and_site_patch_enforce_exact_bounds() {
-        let from = 0x1_4007_58DBusize;
+        let from = larp_titledb::rvadb::retail_va(SITE_RVA);
         // Exact i32::MAX and i32::MIN displacements succeed.
         let max_target = (from + 5) + (i32::MAX as usize);
         assert_eq!(compute_rel32(from, max_target), Some(i32::MAX));
@@ -464,8 +464,8 @@ mod tests {
 
     #[test]
     fn encode_trampoline_layout_matches_exact_targets() {
-        let call_va = 0x0000_0001_44E8_ABD0usize;
-        let ret_va = 0x0000_0001_4007_58E8usize;
+        let call_va = larp_titledb::rvadb::retail_va(CALL_RVA);
+        let ret_va = larp_titledb::rvadb::retail_va(RET_RVA);
         let code = encode_trampoline(call_va, ret_va);
         assert_eq!(code.len(), TRAMP_LEN);
         assert_eq!(&code[0..5], &[0x48, 0x8D, 0x4C, 0x24, 0x70]); // lea rcx, [rsp+0x70]

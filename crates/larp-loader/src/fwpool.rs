@@ -2,14 +2,14 @@
 //! (`unsafe extern "C" fn(slot_idx: u32)`), replacing the single global
 //! `FWPOOL_CS` bottleneck (`1,474 ms` / `22,129` waits in Wave 2 pre-baseline)
 //! with:
-//! 1. Lock-free dirty-slot bitset pre-check (`base + 0x077A_CCD8`).
-//! 2. Atomic `lock or` patch on the shared bitset word write at `base + 0x524_7E56`
-//!    (`or dword ptr [rax + 4*r12], ecx` on `0x1477acce8`), making disjoint
+//! 1. Lock-free dirty-slot bitset pre-check (`FWPOOL_BITSET_SLOT_RVA`, `RVA 0x077A_CCD8`).
+//! 2. Atomic `lock or` patch on the shared bitset word write at `FWPOOL_BITSET_OR_RVA` (`RVA 0x0524_7E56`)
+//!    (`or dword ptr [rax + 4*r12], ecx` on `FWPOOL_BITSET_WRITE_SLOT_RVA`), making disjoint
 //!    `slot_idx` workers 100% race-free even within the same 32-slot word!
 //! 3. 64 cache-line-aligned per-pool `CRITICAL_SECTION` stripes (`slot_idx & 63`)
-//!    protecting each `0x58`-byte pool descriptor (`base + 0x076D_5CD0`).
+//!    protecting each `0x58`-byte pool descriptor (`FWPOOL_DESC_BASE_RVA`, `RVA 0x076D_5CD0`).
 //! 4. Distributed per-thread reader-slot RWLock backed by `SRWLOCK` protecting
-//!    the global SwissTable (`0x1477AE160`):
+//!    the global SwissTable (`FWPOOL_SWISSTABLE_RVA`, `RVA 0x077A_E160`):
 //!    - Uncontended concurrent reads (`*(pool_desc + 0x14) == 0` or no zero-ref
 //!      handles) stamp only the calling thread's own 64-byte-padded
 //!      `PaddedReaderSlot` (`SeqCst` Dekker check against `WRITER.active`) —
@@ -44,48 +44,50 @@ use windows_sys::Win32::System::Threading::{
     TryAcquireSRWLockExclusive, TryAcquireSRWLockShared, TryEnterCriticalSection,
 };
 
+use larp_titledb::rvadb::recomp::fwpool::{
+    FWPOOL_BITSET_OR_RVA, FWPOOL_BITSET_WRITE_SLOT_RVA, FWPOOL_DESC_BASE_RVA, FWPOOL_DESC_LEA_RVA,
+    FWPOOL_REFCOUNT_LOAD_RVA, FWPOOL_REFCOUNT_SLOT_RVA, FWPOOL_RVA as DB_FWPOOL_RVA,
+};
+use larp_titledb::rvadb::resolve_rva;
+
 pub const NO_FWPOOL_GUARD_ENV: &str = "LARP_NO_FWPOOL_GUARD";
-pub const FWPOOL_RVA: usize = 0x524_7960;
+pub const FWPOOL_RVA: usize = DB_FWPOOL_RVA;
 pub const FWPOOL_PROLOGUE: [u8; 16] = [
     0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x48,
 ];
-/// Verified 7-byte instruction at `base + 0x524_7970` (`target + 16`):
+/// Verified 7-byte instruction at `FWPOOL_BITSET_LOAD_RVA` (`RVA 0x0524_7970`, `target + 16`):
 /// `mov rax, qword ptr [rip + 0x0256_5361]` -> loads read-only dirty-slot bitset pointer
-/// from `base + 0x077A_CCD8`. When bit `slot_idx` is 0, `0x145247960` immediately returns
-/// without touching any state, so checking this bit lock-free avoids >95% of lock acquisitions.
+/// from `FWPOOL_BITSET_SLOT_RVA` (`RVA 0x077A_CCD8`). When bit `slot_idx` is 0, `FWPOOL_RVA`
+/// immediately returns without touching any state, so checking this bit lock-free avoids >95%
+/// of lock acquisitions.
 const FWPOOL_BITSET_LOAD_INSN: [u8; 7] = [0x48, 0x8B, 0x05, 0x61, 0x53, 0x56, 0x02];
 const FWPOOL_BITSET_RIP_DISP: usize = 0x0256_5361;
 
-/// Verified `lea rdx, [rip + 0x0248_E32F]` at `base + 0x524_799A`: pool descriptor base
-/// `base + 0x076D_5CD0` (`0x58` bytes per `slot_idx`, `rbp = pool_base + slot_idx*0x58 + 8`).
-/// `[rbp + 0x14]` (`+0x1C`) is the tracked-handle count and `[rbp + 0x18]` (`+0x20`) is
-/// the `*const u32` tracked-handle array; Loop 2 (`0x145247B26`) ONLY enters the SwissTable
-/// unload/null-store path when some handle `(h & 0x3FFFFF) != 0x3FFFFF` has
-/// `refcount_array[h & 0x3FFFFF] == 0` (`mov rcx, [rip + 0x0256_51B9]` at `0x524_7B08`,
-/// pointing to `base + 0x077A_CCC8`).
-const FWPOOL_DESC_LEA_RVA: usize = 0x524_799A;
+/// Verified `lea rdx, [rip + 0x0248_E32F]` at `FWPOOL_DESC_LEA_RVA` (`RVA 0x0524_799A`):
+/// pool descriptor base `FWPOOL_DESC_BASE_RVA` (`RVA 0x076D_5CD0`, `0x58` bytes per `slot_idx`,
+/// `rbp = pool_base + slot_idx*0x58 + 8`). `[rbp + 0x14]` (`+0x1C`) is the tracked-handle
+/// count and `[rbp + 0x18]` (`+0x20`) is the `*const u32` tracked-handle array; Loop 2
+/// (`RVA 0x0524_7B26`) ONLY enters the SwissTable unload/null-store path when some handle
+/// `(h & 0x3FFFFF) != 0x3FFFFF` has `refcount_array[h & 0x3FFFFF] == 0`
+/// (`mov rcx, [rip + 0x0256_51B9]` at `FWPOOL_REFCOUNT_LOAD_RVA`, pointing to
+/// `FWPOOL_REFCOUNT_SLOT_RVA`, `RVA 0x077A_CCC8`).
 const FWPOOL_DESC_LEA_INSN: [u8; 7] = [0x48, 0x8D, 0x15, 0x2F, 0xE3, 0x48, 0x02];
-const FWPOOL_DESC_BASE_RVA: usize = 0x076D_5CD0;
 const FWPOOL_DESC_STRIDE: usize = 0x58;
 const FWPOOL_DESC_TRACKED_COUNT_OFF: usize = 0x08 + 0x14; // `rbp + 0x14`
 const FWPOOL_DESC_TRACKED_PTR_OFF: usize = 0x08 + 0x18; // `rbp + 0x18`
-const FWPOOL_REFCOUNT_LOAD_RVA: usize = 0x524_7B08;
 const FWPOOL_REFCOUNT_LOAD_INSN: [u8; 7] = [0x48, 0x8B, 0x0D, 0xB9, 0x51, 0x56, 0x02];
-const FWPOOL_REFCOUNT_SLOT_RVA: usize = 0x077A_CCC8;
 const FWPOOL_HANDLE_MASK: u32 = 0x3F_FFFF;
 const FWPOOL_MAX_SCAN: usize = 4096;
 
-/// Verified 11-byte sequence at `base + 0x524_7E56`:
-/// `mov rax, qword ptr [rip + 0x0256_4E8B]` (`0x1477ACCE8`)
+/// Verified 11-byte sequence at `FWPOOL_BITSET_OR_RVA` (`RVA 0x0524_7E56`):
+/// `mov rax, qword ptr [rip + 0x0256_4E8B]` (`FWPOOL_BITSET_WRITE_SLOT_RVA`, `RVA 0x077A_CCE8`)
 /// `or dword ptr [rax + 4*r12], ecx` (non-atomic bitset word RMW!)
 /// Replaced via `call_stub` with an atomic `lock or dword ptr [rax + 4*r12], ecx`
 /// so all 64 `slot_idx & 63` stripes run 100% concurrently with zero bitset races.
-const FWPOOL_BITSET_OR_RVA: usize = 0x524_7E56;
 const FWPOOL_BITSET_OR_INSN: [u8; 11] = [
     0x48, 0x8B, 0x05, 0x8B, 0x4E, 0x56, 0x02, // mov rax, [rip + 0x02564E8B]
     0x42, 0x09, 0x0C, 0xA0, // or dword ptr [rax + 4*r12], ecx
 ];
-const FWPOOL_BITSET_WRITE_SLOT_RVA: usize = 0x077A_CCE8;
 
 const STRIPE_COUNT: usize = 64;
 const STRIPE_MASK: usize = STRIPE_COUNT - 1;
@@ -284,11 +286,11 @@ static WRITER: WriterControl = WriterControl {
 };
 static FWPOOL_LOCKS_INIT: Once = Once::new();
 static FWPOOL_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
-/// Address of the title's global pointer to the `u32` dirty-slot bitset (`base + 0x077A_CCD8`).
+/// Address of the title's global pointer to the `u32` dirty-slot bitset (`FWPOOL_BITSET_SLOT_RVA`, `RVA 0x077A_CCD8`).
 static FWPOOL_BITSET_SLOT: AtomicUsize = AtomicUsize::new(0);
-/// Address of the title's pool descriptor array (`base + 0x076D_5CD0`).
+/// Address of the title's pool descriptor array (`FWPOOL_DESC_BASE_RVA`, `RVA 0x076D_5CD0`).
 static FWPOOL_DESC_BASE: AtomicUsize = AtomicUsize::new(0);
-/// Address of the title's global pointer to the `u16` handle refcount array (`base + 0x077A_CCC8`).
+/// Address of the title's global pointer to the `u16` handle refcount array (`FWPOOL_REFCOUNT_SLOT_RVA`, `RVA 0x077A_CCC8`).
 static FWPOOL_REFCOUNT_SLOT: AtomicUsize = AtomicUsize::new(0);
 /// True once `0x524_7E56` has been atomized (`lock or`) and `0x524_799A` verified,
 /// unlocking 64-way `slot_idx & 63` striping + concurrent SwissTable shared reads.
@@ -691,7 +693,7 @@ pub fn skipped_empty_calls() -> u64 {
     }
 }
 
-/// Lock-free read-only pre-check matching `0x145247970..0x145247986`: returns `true`
+/// Lock-free read-only pre-check matching `RVA 0x0524_7970..0x0524_7986`: returns `true`
 /// when bit `slot_idx` in `*(bitset_slot)` is definitively 0, meaning `orig(slot_idx)`
 /// would return immediately with zero side effects.
 #[inline(always)]
@@ -699,7 +701,7 @@ unsafe fn slot_bit_is_clear(bitset_slot: usize, slot_idx: u32) -> bool {
     if bitset_slot == 0 {
         return false;
     }
-    // SAFETY: `bitset_slot` points to the verified title global `*(base + 0x077A_CCD8)`.
+    // SAFETY: `bitset_slot` points to the verified title global `*(FWPOOL_BITSET_SLOT_RVA)`.
     let bitset_ptr = unsafe { (*(bitset_slot as *const AtomicUsize)).load(Ordering::Acquire) };
     if bitset_ptr == 0 {
         return false;
@@ -707,15 +709,15 @@ unsafe fn slot_bit_is_clear(bitset_slot: usize, slot_idx: u32) -> bool {
     let word_idx = (slot_idx >> 5) as usize;
     let bit_mask = 1u32 << (slot_idx & 31);
     // SAFETY: `orig(slot_idx)` itself unconditionally reads `dword ptr [rax + (slot_idx>>5)*4]`
-    // as its very first memory access after loading `rax = [0x1477ACCD8]`.
+    // as its very first memory access after loading `rax = [FWPOOL_BITSET_SLOT_RVA]`.
     let word = unsafe { (&*(bitset_ptr as *const AtomicU32).add(word_idx)).load(Ordering::Acquire) };
     (word & bit_mask) == 0
 }
 
 /// Checks whether any tracked handle in `[rbp + 0x18][0..count]` has `refcount == 0`
-/// (matching `0x145247ACF..0x145247B26`), which is the ONLY condition under which
-/// `0x145247960` enters `0x145247B26` and zeroes an entry's value pointer in the
-/// shared SwissTable (`0x1477AE160`).
+/// (matching `RVA 0x0524_7ACF..0x0524_7B26`), which is the ONLY condition under which
+/// `FWPOOL_RVA` enters `RVA 0x0524_7B26` and zeroes an entry's value pointer in the
+/// shared SwissTable (`FWPOOL_SWISSTABLE_RVA`, `RVA 0x077A_E160`).
 #[inline(always)]
 unsafe fn slot_has_unloads(desc_base: usize, refcount_slot: usize, slot_idx: u32) -> bool {
     if desc_base == 0 {
@@ -733,7 +735,7 @@ unsafe fn slot_has_unloads(desc_base: usize, refcount_slot: usize, slot_idx: u32
     }
     let handles_atom = (desc + FWPOOL_DESC_TRACKED_PTR_OFF) as *const AtomicUsize;
     let refcounts_atom = refcount_slot as *const AtomicUsize;
-    // SAFETY: `orig(slot_idx)` reads `qword ptr [rbp + 0x18]` and `qword ptr [0x1477ACCC8]`
+    // SAFETY: `orig(slot_idx)` reads `qword ptr [rbp + 0x18]` and `qword ptr [FWPOOL_REFCOUNT_SLOT_RVA]`
     // unconditionally whenever `count != 0`.
     let handles_addr = unsafe { (*handles_atom).load(Ordering::Acquire) };
     let refcounts_addr = unsafe { (*refcounts_atom).load(Ordering::Acquire) };
@@ -747,11 +749,11 @@ unsafe fn slot_has_unloads(desc_base: usize, refcount_slot: usize, slot_idx: u32
     let handles_ptr = handles_addr as *const AtomicU32;
     let refcounts_ptr = refcounts_addr as *const AtomicU16;
     for i in 0..count {
-        // SAFETY: `0..count` is the exact loop bound at `0x145247AEF..0x145247B1F`;
+        // SAFETY: `0..count` is the exact loop bound at `RVA 0x0524_7AEF..0x0524_7B1F`;
         // atomic `Acquire` avoids UB against concurrent updates.
         let h = unsafe { (*handles_ptr.add(i)).load(Ordering::Acquire) } & FWPOOL_HANDLE_MASK;
         if h != FWPOOL_HANDLE_MASK {
-            // SAFETY: exact `word ptr [rcx + 2*rdx]` read at `0x145247B0F`.
+            // SAFETY: exact `word ptr [rcx + 2*rdx]` read at `RVA 0x0524_7B0F`.
             if unsafe { (*refcounts_ptr.add(h as usize)).load(Ordering::Acquire) } == 0 {
                 return true;
             }
@@ -871,7 +873,7 @@ unsafe fn acquire_striped_locks(
 
 unsafe extern "C" fn guarded_fw_pool_worker(slot_idx: u32) {
     let bitset_slot = FWPOOL_BITSET_SLOT.load(Ordering::Acquire);
-    // SAFETY: verified against `0x145247970..0x145247986` (read-only bitset check).
+    // SAFETY: verified against `RVA 0x0524_7970..0x0524_7986` (read-only bitset check).
     if unsafe { slot_bit_is_clear(bitset_slot, slot_idx) } {
         inc_skipped();
         return;
@@ -944,7 +946,7 @@ pub unsafe fn install(
     {
         return InstallResult::OutOfBounds;
     }
-    let target = base + rva;
+    let target = resolve_rva(base, rva);
     // SAFETY: bounds checked above against `image_size`.
     let found = unsafe { std::slice::from_raw_parts(target as *const u8, expected_prologue.len()) };
     if found != expected_prologue {
@@ -956,10 +958,14 @@ pub unsafe fn install(
     if load_at + FWPOOL_BITSET_LOAD_INSN.len() <= image_size {
         // SAFETY: bounds checked against `image_size`.
         let load_bytes = unsafe {
-            std::slice::from_raw_parts((base + load_at) as *const u8, FWPOOL_BITSET_LOAD_INSN.len())
+            std::slice::from_raw_parts(
+                resolve_rva(base, load_at) as *const u8,
+                FWPOOL_BITSET_LOAD_INSN.len(),
+            )
         };
         if load_bytes == FWPOOL_BITSET_LOAD_INSN {
-            let slot_addr = base + load_at + FWPOOL_BITSET_LOAD_INSN.len() + FWPOOL_BITSET_RIP_DISP;
+            let slot_addr =
+                resolve_rva(base, load_at + FWPOOL_BITSET_LOAD_INSN.len() + FWPOOL_BITSET_RIP_DISP);
             FWPOOL_BITSET_SLOT.store(slot_addr, Ordering::Release);
             tracing::info!(
                 bitset_slot = format_args!("{slot_addr:#x}"),
@@ -975,40 +981,46 @@ pub unsafe fn install(
     // the pool-descriptor base LEA (`0x524_799A`) and bitset `or` (`0x524_7E56`) match.
     let desc_ok = FWPOOL_DESC_LEA_RVA + FWPOOL_DESC_LEA_INSN.len() <= image_size && unsafe {
         std::slice::from_raw_parts(
-            (base + FWPOOL_DESC_LEA_RVA) as *const u8,
+            resolve_rva(base, FWPOOL_DESC_LEA_RVA) as *const u8,
             FWPOOL_DESC_LEA_INSN.len(),
         ) == FWPOOL_DESC_LEA_INSN
     };
     let or_ok = FWPOOL_BITSET_OR_RVA + FWPOOL_BITSET_OR_INSN.len() <= image_size && unsafe {
         std::slice::from_raw_parts(
-            (base + FWPOOL_BITSET_OR_RVA) as *const u8,
+            resolve_rva(base, FWPOOL_BITSET_OR_RVA) as *const u8,
             FWPOOL_BITSET_OR_INSN.len(),
         ) == FWPOOL_BITSET_OR_INSN
     };
     let refcount_ok = FWPOOL_REFCOUNT_LOAD_RVA + FWPOOL_REFCOUNT_LOAD_INSN.len() <= image_size && unsafe {
         std::slice::from_raw_parts(
-            (base + FWPOOL_REFCOUNT_LOAD_RVA) as *const u8,
+            resolve_rva(base, FWPOOL_REFCOUNT_LOAD_RVA) as *const u8,
             FWPOOL_REFCOUNT_LOAD_INSN.len(),
         ) == FWPOOL_REFCOUNT_LOAD_INSN
     };
     if desc_ok && or_ok {
-        let stub = build_atomic_bitset_or_stub(base + FWPOOL_BITSET_WRITE_SLOT_RVA);
+        let stub = build_atomic_bitset_or_stub(resolve_rva(base, FWPOOL_BITSET_WRITE_SLOT_RVA));
         // SAFETY: exact 11-byte instruction sequence verified above; no title thread running yet.
-        match unsafe { crate::call_stub(base + FWPOOL_BITSET_OR_RVA, &FWPOOL_BITSET_OR_INSN, &stub) } {
+        match unsafe {
+            crate::call_stub(
+                resolve_rva(base, FWPOOL_BITSET_OR_RVA),
+                &FWPOOL_BITSET_OR_INSN,
+                &stub,
+            )
+        } {
             Ok(()) => {
-                FWPOOL_DESC_BASE.store(base + FWPOOL_DESC_BASE_RVA, Ordering::Release);
-                FWPOOL_REFCOUNT_SLOT.store(
-                    if refcount_ok { base + FWPOOL_REFCOUNT_SLOT_RVA } else { 0 },
-                    Ordering::Release,
-                );
+                let desc_base_addr = resolve_rva(base, FWPOOL_DESC_BASE_RVA);
+                let refcount_slot_addr = if refcount_ok {
+                    resolve_rva(base, FWPOOL_REFCOUNT_SLOT_RVA)
+                } else {
+                    0
+                };
+                FWPOOL_DESC_BASE.store(desc_base_addr, Ordering::Release);
+                FWPOOL_REFCOUNT_SLOT.store(refcount_slot_addr, Ordering::Release);
                 FWPOOL_STRIPED.store(true, Ordering::Release);
                 tracing::info!(
                     stripes = STRIPE_COUNT,
-                    desc_base = format_args!("{:#x}", base + FWPOOL_DESC_BASE_RVA),
-                    refcount_slot = format_args!(
-                        "{:#x}",
-                        if refcount_ok { base + FWPOOL_REFCOUNT_SLOT_RVA } else { 0 }
-                    ),
+                    desc_base = format_args!("{desc_base_addr:#x}"),
+                    refcount_slot = format_args!("{refcount_slot_addr:#x}"),
                     "fwpool: 64-way striped CS + refcount-exact concurrent SwissTable SRWLock + atomic bitset OR armed"
                 );
             }
@@ -1059,7 +1071,8 @@ mod tests {
 
     #[test]
     fn atomic_bitset_or_stub_decodes_cleanly() {
-        let stub = build_atomic_bitset_or_stub(0x1_477A_CCE8);
+        let stub =
+            build_atomic_bitset_or_stub(larp_titledb::rvadb::retail_va(FWPOOL_BITSET_WRITE_SLOT_RVA));
         assert!(crate::whole_instructions(&stub));
         assert_eq!(stub[13], 0xF0); // LOCK prefix
         assert_eq!(stub[18], 0xC3); // RET
