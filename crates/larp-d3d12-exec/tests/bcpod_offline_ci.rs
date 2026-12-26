@@ -1,5 +1,5 @@
-//! End-to-end `<1s` offline CI pipeline exercising all 5 COM-free crates together:
-//! `larp-ir-cmd` (`.bcpod` codec) -> `larp-bindless` (persistent 1:1 SM 6.6 slots +
+//! End-to-end `<1s` offline CI pipeline exercising all 4 COM-free/exec crates together:
+//! `larp-rendergraph::trace` (`.bcpod` codec) -> `larp-bindless` (persistent 1:1 SM 6.6 slots +
 //! flush IR emitter) -> `larp-d3d12-exec` (`FrameCadenceEngine` + `PodExecPlan` +
 //! `FenceRetirementTracker`) -> `larp-vram` (`TransientAliasPacker`, `GeometrySlabIndex`,
 //! `ReadbackRing`, `VirtualMipLedger`) -> `larp-rendergraph` (`SYNC_SPLIT`, async
@@ -14,7 +14,7 @@ use larp_d3d12_exec::{
     AuthorityInputs, CadenceAuthority, FenceRetirementTracker, FrameBatchConfig,
     FrameCadenceEngine, plan_ir_streams, select_authority,
 };
-use larp_ir_cmd::{
+use larp_rendergraph::trace::{
     BcpodTrace, BufferBarrierIr, DispatchArgsIr, DrawArgsIr, IrCmd, IrStream, PassEdge,
     PodPassKind, SyncKind, TextureBarrierIr, summarize_ir_stream,
 };
@@ -43,7 +43,7 @@ fn bcpod_end_to_end_null_gpu_ci_pipeline_runs_under_1s() {
         .expect("buf slot");
     assert_eq!((slot_tex.slot_index, slot_buf.slot_index), (42, 43));
 
-    // 2. Build realistic multi-pass `.bcpod` frame stream (`larp-ir-cmd` + `larp-bindless`).
+    // 2. Build realistic multi-pass `.bcpod` frame stream (`larp-rendergraph::trace` + `larp-bindless`).
     let mut streams = Vec::new();
     let gbuf_albedo = 10u64;
     let gbuf_depth = 11u64;

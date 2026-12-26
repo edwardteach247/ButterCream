@@ -6,7 +6,7 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use larp_ir_cmd::{IndexBufferViewIr, IrCmd, IrStream, RectIr, VertexBufferViewIr, ViewportIr};
+use larp_rendergraph::trace::{IndexBufferViewIr, IrCmd, IrStream, RectIr, VertexBufferViewIr, ViewportIr};
 
 use crate::slots::{
     DEFAULT_NULL_RT_FALLBACK_SLOTS, NULL_RT_STRUCTURE_SLOTS, clamp_null_srv_dimension,
@@ -1331,7 +1331,7 @@ pub enum FlushCommand {
 }
 
 /// Sink receiving decoded flush commands (implemented by dry-run verifier and
-/// direct `larp_ir_cmd::IrStream` POD IR emitter).
+/// direct `larp_rendergraph::trace::IrStream` POD IR emitter).
 pub trait CmdSink {
     fn emit(&mut self, cmd: FlushCommand);
 }
@@ -1349,7 +1349,7 @@ impl CmdSink for FlushVerifySink {
 }
 
 /// Direct POD IR sink translating decoded [`FlushCommand`] records straight
-/// into `larp_ir_cmd::IrStream`, resolving table handles via an optional caller-
+/// into `larp_rendergraph::trace::IrStream`, resolving table handles via an optional caller-
 /// supplied persistent 1:1 SM 6.6 bindless lookup closure.
 pub struct IrStreamSink<'a, F = fn(u64) -> Option<u32>> {
     pub stream: &'a mut IrStream,

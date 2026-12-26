@@ -3,7 +3,7 @@
 
 use std::collections::VecDeque;
 
-use larp_ir_cmd::{IrCmd, IrStream, SyncKind};
+use larp_rendergraph::trace::{BcpodError, IrCmd, IrStream, SyncKind};
 
 /// Tuning knobs for coalescing logical streams into `8-16` physical batches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -379,11 +379,11 @@ pub fn compile_list_batches(
     out.stats.output_batches = out.batches.len();
 }
 
-/// Plans physical command-list batches directly from canonical `larp_ir_cmd::IrStream`s.
+/// Plans physical command-list batches directly from canonical `larp_rendergraph::trace::IrStream`s.
 pub fn plan_ir_streams(
     config: FrameBatchConfig,
     streams: &[IrStream],
-) -> Result<PodExecPlan, larp_ir_cmd::BcpodError> {
+) -> Result<PodExecPlan, BcpodError> {
     let mut ops = Vec::new();
     let mut total_weight = 0u64;
     for (s_idx, stream) in streams.iter().enumerate() {
@@ -513,7 +513,7 @@ impl<T> FenceRetirementTracker<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use larp_ir_cmd::{DispatchArgsIr, DrawArgsIr};
+    use larp_rendergraph::trace::{DispatchArgsIr, DrawArgsIr};
 
     #[test]
     fn ir_streams_coalesce_across_same_queue_and_split_on_sync_boundaries() {
