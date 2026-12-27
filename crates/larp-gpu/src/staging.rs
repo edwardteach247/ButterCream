@@ -478,7 +478,12 @@ fn current_trim_policy() -> (TrimPolicy, bool) {
         .filter(|f| f.budget != 0)
         .map(|f| (f.used, f.target(), f.reserve()));
     let non_local_tight = crate::cardmem::non_local_tight();
-    let base = retention_policy_for(None, avail_ram, commit_pressure, commit_headroom, vram, non_local_tight);
+    let mut base = retention_policy_for(None, avail_ram, commit_pressure, commit_headroom, vram, non_local_tight);
+    if crate::cardmem::low_vram() {
+        // Keep `< 10 GiB` cards at `MAX_IDLE_ARENAS` (`3 × 16 MiB = 48 MiB` per
+        // `Staging`) instead of expanding to `MAX_WATERMARK_IDLE_ARENAS` (`128 MiB`).
+        base.allow_watermark = false;
+    }
     let hint = crate::memman::budget_hint();
     let effective = apply_budget_hint(base, hint, false);
     let budget_guided = hint != crate::memman::BUDGET_CALM && effective != base;

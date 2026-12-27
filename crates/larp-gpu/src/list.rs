@@ -2445,6 +2445,10 @@ pub(crate) fn recycle_batch(batch: Vec<(Vec<Detached>, Vec<usize>)>) {
         }
         return;
     }
+    let rb_start = std::time::Instant::now();
+    let mut clear_us = 0u64;
+    let mut release_us = 0u64;
+    let mut uploads_n = 0usize;
     let total_lists: usize = batch.iter().map(|(l, _)| l.len()).sum();
     let mut next_list_id = crate::host::fresh_id_batch(total_lists as u64);
     let mut states: Vec<(Box<crate::draw::State>, usize)> = Vec::with_capacity(total_lists);
@@ -2541,11 +2545,14 @@ pub(crate) fn recycle_batch(batch: Vec<(Vec<Detached>, Vec<usize>)>) {
             };
             if let Some(mut state) = _state {
                 let _z = larp_tracy::zone!("recycle: state.clear_into");
+                let t = std::time::Instant::now();
                 state.clear_into(&mut reap);
+                clear_us = clear_us.saturating_add(t.elapsed().as_micros() as u64);
                 let bytes = state.retained_bytes_cached();
                 states.push((state, bytes));
             }
             if !_uploads.is_empty() {
+                uploads_n += _uploads.len();
                 dropped_uploads.extend(_uploads);
             }
             // Stage 2 prefetch: bring `next.host` and `next._state` tail into L1/L2
@@ -2608,7 +2615,9 @@ pub(crate) fn recycle_batch(batch: Vec<(Vec<Detached>, Vec<usize>)>) {
                 let id = next_list_id;
                 next_list_id += 1;
                 if !host.released() {
+                    let t = std::time::Instant::now();
                     host.release_owned_with_id(id, &mut reap);
+                    release_us = release_us.saturating_add(t.elapsed().as_micros() as u64);
                 }
             }
             let bytes = host.idle_bytes();
@@ -2616,14 +2625,20 @@ pub(crate) fn recycle_batch(batch: Vec<(Vec<Detached>, Vec<usize>)>) {
             projected[kind] += 1;
         }
     }
+    let t_flush = std::time::Instant::now();
     {
         let _z = larp_tracy::zone!("recycle: flush_recycled");
         reap.flush_recycled();
     }
+    let flush_us = t_flush.elapsed().as_micros() as u64;
+    let t_states = std::time::Instant::now();
+    let states_n = states.len();
     if !states.is_empty() {
         let _z = larp_tracy::zone!("recycle: keep_spare_states");
         keep_spare_states(states);
     }
+    let states_us = t_states.elapsed().as_micros() as u64;
+    let t_idle = std::time::Instant::now();
     {
         let _z = larp_tracy::zone!("recycle: push_idle_batch");
         for (kind, hosts) in to_idle.into_iter().enumerate() {
@@ -2643,10 +2658,31 @@ pub(crate) fn recycle_batch(batch: Vec<(Vec<Detached>, Vec<usize>)>) {
             let _ = before;
         }
     }
+    let idle_us = t_idle.elapsed().as_micros() as u64;
+    let t_reap = std::time::Instant::now();
+    let dropped_n = dropped_hosts.len();
     if !reap.is_empty() || !dropped_hosts.is_empty() || !dropped_uploads.is_empty() {
         let _z = larp_tracy::zone!("recycle: reap_now");
         let upload_bytes = reap.upload_bytes();
         crate::host::reap_now(upload_bytes, (reap, dropped_hosts, dropped_uploads));
+    }
+    let reap_us = t_reap.elapsed().as_micros() as u64;
+    let rb_us = rb_start.elapsed().as_micros() as u64;
+    if rb_us >= 8_000 {
+        tracing::warn!(
+            total_ms = format_args!("{:.2}", rb_us as f64 / 1000.0),
+            lists_n = total_lists,
+            states_n,
+            uploads_n,
+            dropped_n,
+            clear_ms = format_args!("{:.2}", clear_us as f64 / 1000.0),
+            release_ms = format_args!("{:.2}", release_us as f64 / 1000.0),
+            flush_ms = format_args!("{:.2}", flush_us as f64 / 1000.0),
+            states_ms = format_args!("{:.2}", states_us as f64 / 1000.0),
+            idle_ms = format_args!("{:.2}", idle_us as f64 / 1000.0),
+            reap_ms = format_args!("{:.2}", reap_us as f64 / 1000.0),
+            "land: slow list::recycle_batch (>8 ms) sub-phase breakdown"
+        );
     }
 }
 

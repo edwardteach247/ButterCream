@@ -24,8 +24,10 @@ use larp_formats::texture::{Dimension, Layout, Swizzle};
 /// Maximum single-op tiled or detiled size routed through GPU compute detile (64 MiB).
 const MAX_OP_BYTES: u64 = 64 * 1024 * 1024;
 /// Maximum pooled VRAM kept across frames for transient detile staging buffers:
-/// `128 MiB` on `>= 20 GiB` GPUs (RTX 4090/5090), `32 MiB` below (Wave 4D-1 / V3-4.5).
-const POOL_BUDGET_LOW_BYTES: u64 = 32 * 1024 * 1024;
+/// `128 MiB` on `>= 20 GiB` GPUs (RTX 4090/5090), `64 MiB` below (matches `MAX_OP_BYTES`
+/// so a single 33–64 MiB batch is never rejected/reallocated on return; still reclaimed
+/// down to `0` by `trim_scratch_pool` on VRAM pressure).
+const POOL_BUDGET_LOW_BYTES: u64 = 64 * 1024 * 1024;
 const POOL_BUDGET_HIGH_BYTES: u64 = 128 * 1024 * 1024;
 /// Maximum number of retained staging buffers in `SCRATCH_POOL` so tiny slices
 /// never poison the pool and force repeated synchronous `CreateCommittedResource` calls.
@@ -250,6 +252,9 @@ static VRAM_PRESSURE_FALLBACKS: AtomicU64 = AtomicU64::new(0);
 static SCRATCH_POOL_HITS: AtomicU64 = AtomicU64::new(0);
 static SCRATCH_POOL_MISSES: AtomicU64 = AtomicU64::new(0);
 static SCRATCH_POOL_EVICTS: AtomicU64 = AtomicU64::new(0);
+static SCRATCH_POOL_EVICT_BYTES: AtomicU64 = AtomicU64::new(0);
+static SCRATCH_POOL_MAX_ALLOC_BYTES: AtomicU64 = AtomicU64::new(0);
+static SCRATCH_POOL_MAX_EVICT_BYTES: AtomicU64 = AtomicU64::new(0);
 
 const ASYNC_RING_SLOTS: usize = 4;
 
@@ -318,7 +323,7 @@ fn log_async_stats(batches: u64, dispatches: u64, fallbacks: u64, force_fallback
                 .is_ok()
         {
             tracing::info!(
-                "gpu_detile: gpu_detile_batches={} gpu_detile_async_batches={} gpu_detile_async_dispatches={} gpu_detile_async_fallbacks={} bounds_rejected={} vram_pressure_fallbacks={} scratch_hits={} scratch_misses={} scratch_evicts={}",
+                "gpu_detile: gpu_detile_batches={} gpu_detile_async_batches={} gpu_detile_async_dispatches={} gpu_detile_async_fallbacks={} bounds_rejected={} vram_pressure_fallbacks={} scratch_hits={} scratch_misses={} scratch_evicts={} scratch_evict_mib={} scratch_max_alloc_kib={} scratch_max_evict_kib={}",
                 total,
                 batches,
                 dispatches,
@@ -328,6 +333,9 @@ fn log_async_stats(batches: u64, dispatches: u64, fallbacks: u64, force_fallback
                 SCRATCH_POOL_HITS.load(Relaxed),
                 SCRATCH_POOL_MISSES.load(Relaxed),
                 SCRATCH_POOL_EVICTS.load(Relaxed),
+                SCRATCH_POOL_EVICT_BYTES.load(Relaxed) >> 20,
+                SCRATCH_POOL_MAX_ALLOC_BYTES.load(Relaxed) >> 10,
+                SCRATCH_POOL_MAX_EVICT_BYTES.load(Relaxed) >> 10,
             );
         }
     }
@@ -872,15 +880,23 @@ fn pipeline(device: &ID3D12Device) -> Option<&'static Pipeline> {
     .as_ref()
 }
 
+/// Pure VRAM headroom floor: `768 MiB` on `>= 12 GiB` cards, scaling down to
+/// `budget / 16` (floor `256 MiB`) on smaller cards so `8 GB` cards (`~6.8 GiB`
+/// DXGI budget -> `436 MiB` margin) are not forced into CPU detile below `target`.
+#[inline]
+fn min_vram_headroom_bytes(budget: u64) -> u64 {
+    MIN_VRAM_HEADROOM_BYTES.min((budget / 16).max(256 << 20))
+}
+
 /// Pure VRAM headroom gate: rejects GPU detile staging when local VRAM usage
-/// is at/above `target` or has less than [`MIN_VRAM_HEADROOM_BYTES`] remaining
+/// is at/above `target` or has less than [`min_vram_headroom_bytes`] remaining
 /// under `budget`, falling back cleanly to zero-VRAM CPU detile + `COPY_STREAM` DMA.
 #[inline]
 fn vram_headroom_allows(used: u64, budget: u64, target: u64) -> bool {
     if budget == 0 {
         return true;
     }
-    used < target && budget.saturating_sub(used) >= MIN_VRAM_HEADROOM_BYTES
+    used < target && budget.saturating_sub(used) >= min_vram_headroom_bytes(budget)
 }
 
 /// Whether `layout` and the batch sizes are eligible for GPU compute detiling.
@@ -1298,6 +1314,34 @@ impl<T> ScratchPoolCore<T> {
         }
         evicted
     }
+
+    /// Evicts completed idle staging buffers (largest first) until retained bytes
+    /// are at or below `keep_bytes`, preserving any buffer still referenced by
+    /// in-flight graphics or async compute work.
+    fn trim_idle(
+        &mut self,
+        keep_bytes: u64,
+        completed_submission: u64,
+        completed_compute: u64,
+    ) -> Vec<(T, u64)> {
+        let mut total: u64 = self.entries.iter().map(|e| e.size).sum();
+        let mut evicted = Vec::new();
+        while total > keep_bytes {
+            let victim = (0..self.entries.len())
+                .filter(|&i| {
+                    let e = &self.entries[i];
+                    e.ready_after <= completed_submission && e.compute_ready_after <= completed_compute
+                })
+                .max_by_key(|&i| (self.entries[i].size, std::cmp::Reverse(self.entries[i].ready_after)));
+            let Some(i) = victim else {
+                break;
+            };
+            let e = self.entries.swap_remove(i);
+            total = total.saturating_sub(e.size);
+            evicted.push((e.buffer, e.size));
+        }
+        evicted
+    }
 }
 
 // SAFETY: D3D12 resources are free-threaded; entries are guarded by `SCRATCH_POOL`.
@@ -1412,7 +1456,9 @@ pub(crate) fn take_scratch(
     }
     SCRATCH_POOL_MISSES.fetch_add(1, Relaxed);
     let vram = crate::host::host().map_or(0, |h| h.adapter_memory());
-    alloc_scratch(device, scratch_alloc_bytes(want, vram))
+    let alloc_bytes = scratch_alloc_bytes(want, vram);
+    SCRATCH_POOL_MAX_ALLOC_BYTES.fetch_max(alloc_bytes, Relaxed);
+    alloc_scratch(device, alloc_bytes)
 }
 
 /// Returns a staging buffer to the pool after submission `submission` finishes.
@@ -1426,9 +1472,33 @@ pub(crate) fn return_scratch(buffer: ID3D12Resource, size: u64, _state: D3D12_RE
     if !evicted.is_empty() {
         SCRATCH_POOL_EVICTS.fetch_add(evicted.len() as u64, Relaxed);
         for (buf, sz) in evicted {
+            SCRATCH_POOL_EVICT_BYTES.fetch_add(sz, Relaxed);
+            SCRATCH_POOL_MAX_EVICT_BYTES.fetch_max(sz, Relaxed);
             crate::host::reap_now(usize::try_from(sz).unwrap_or(usize::MAX), buf);
         }
     }
+}
+
+/// Trims completed idle GPU-detile scratch buffers down to `keep_bytes` (largest
+/// first) for VRAM pressure reclamation. Returns the total bytes released.
+pub(crate) fn trim_scratch_pool(keep_bytes: u64) -> u64 {
+    let completed_submission = crate::host::finished();
+    let completed_compute = crate::gpu_decomp::shared_compute_completed_value();
+    let evicted = {
+        let mut pool = SCRATCH_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        pool.trim_idle(keep_bytes, completed_submission, completed_compute)
+    };
+    let mut freed = 0u64;
+    if !evicted.is_empty() {
+        SCRATCH_POOL_EVICTS.fetch_add(evicted.len() as u64, Relaxed);
+        for (buf, sz) in evicted {
+            freed = freed.saturating_add(sz);
+            SCRATCH_POOL_EVICT_BYTES.fetch_add(sz, Relaxed);
+            SCRATCH_POOL_MAX_EVICT_BYTES.fetch_max(sz, Relaxed);
+            crate::host::reap_now(usize::try_from(sz).unwrap_or(usize::MAX), buf);
+        }
+    }
+    freed
 }
 
 /// Encodes compute dispatches for `batches` into `list`, returning `(offsets, dispatch_count)`.
@@ -1667,6 +1737,9 @@ pub(crate) unsafe fn record_dispatches(
                 scratch_hits = SCRATCH_POOL_HITS.load(Relaxed),
                 scratch_misses = SCRATCH_POOL_MISSES.load(Relaxed),
                 scratch_evicts = SCRATCH_POOL_EVICTS.load(Relaxed),
+                scratch_evict_mib = SCRATCH_POOL_EVICT_BYTES.load(Relaxed) >> 20,
+                scratch_max_alloc_kib = SCRATCH_POOL_MAX_ALLOC_BYTES.load(Relaxed) >> 10,
+                scratch_max_evict_kib = SCRATCH_POOL_MAX_EVICT_BYTES.load(Relaxed) >> 10,
                 "gpu_detile: inline DIRECT batch dispatched"
             );
         }
@@ -2250,8 +2323,35 @@ mod tests {
         let target = 9_450 << 20;
         assert!(vram_headroom_allows(8_000 << 20, budget, target));
         assert!(!vram_headroom_allows(9_450 << 20, budget, target));
-        assert!(!vram_headroom_allows(9_800 << 20, budget, 10_000 << 20));
+        assert!(!vram_headroom_allows(9_900 << 20, budget, 10_000 << 20)); // 600 MiB < budget/16 (656 MiB)
         assert!(vram_headroom_allows(0, 0, 0));
+        // 8 GB DXGI budget (~6,978 MiB): budget/16 = 436 MiB (not hardcoded 768 MiB).
+        let b8 = 6_978 << 20;
+        let t8 = 6_542 << 20;
+        assert_eq!(min_vram_headroom_bytes(b8), b8 / 16);
+        assert!(vram_headroom_allows(6_300 << 20, b8, t8));
+        assert!(!vram_headroom_allows(6_542 << 20, b8, t8));
+        // 3 GB card: floor stays at 256 MiB.
+        assert_eq!(min_vram_headroom_bytes(3_072 << 20), 256 << 20);
+        // 12+ GB card: capped at 768 MiB.
+        assert_eq!(min_vram_headroom_bytes(16_384 << 20), MIN_VRAM_HEADROOM_BYTES);
+    }
+
+    #[test]
+    fn scratch_pool_trim_idle_evicts_largest_completed_and_skips_inflight() {
+        let mut pool: ScratchPoolCore<u32> = ScratchPoolCore::new();
+        let budget = 64 << 20;
+        pool.put(1, 4 << 20, 5, 10, budget, MAX_POOL_ENTRIES);
+        pool.put(2, 16 << 20, 5, 10, budget, MAX_POOL_ENTRIES);
+        pool.put(3, 32 << 20, 12, 10, budget, MAX_POOL_ENTRIES); // graphics in-flight
+        pool.put(4, 8 << 20, 5, 20, budget, MAX_POOL_ENTRIES);   // compute in-flight
+        let evicted = pool.trim_idle(0, 10, 15);
+        assert_eq!(evicted, vec![(2, 16 << 20), (1, 4 << 20)]);
+        assert_eq!(pool.entries.len(), 2);
+        // Once fences advance past 12/20, the remaining two buffers reclaim cleanly.
+        let evicted2 = pool.trim_idle(0, 12, 20);
+        assert_eq!(evicted2, vec![(3, 32 << 20), (4, 8 << 20)]);
+        assert!(pool.entries.is_empty());
     }
 
     #[test]

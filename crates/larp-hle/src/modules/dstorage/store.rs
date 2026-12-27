@@ -517,6 +517,19 @@ fn store_nobuf_enabled(seek_penalty: Option<bool>, sector: usize) -> bool {
 /// Plans a strictly sector-aligned `[aligned_offset, aligned_offset + aligned_len)`
 /// read covering `[offset, offset + len)` for `FILE_FLAG_NO_BUFFERING`.
 #[inline]
+/// Plans one sector-aligned unbuffered read covering `[offset, offset + head_len + body_len)`
+/// so `head` and `body` share a single NVMe syscall/IRP instead of re-reading the overlapping
+/// sector twice.
+pub(crate) fn plan_nobuf_record_read(
+    offset: u64,
+    head_len: usize,
+    body_len: usize,
+    sector: usize,
+) -> Option<super::AlignedRange> {
+    let total = head_len.checked_add(body_len)?;
+    plan_nobuf_read(offset, total, sector)
+}
+
 pub(crate) fn plan_nobuf_read(offset: u64, len: usize, sector: usize) -> Option<super::AlignedRange> {
     if !(512..=65_536).contains(&sector) || !sector.is_power_of_two() {
         return None;
@@ -2344,12 +2357,14 @@ impl Wanted<'_> {
                 None => &mut stack_head[..head_len],
             };
             let mut nobuf_head_ok = false;
+            let mut body_ok = false;
             if n >= NOBUF_MIN_BYTES
                 && sector > 0
-                && let Some(range) = plan_nobuf_read(loc.offset, head_len, sector)
+                && let Some(range) = plan_nobuf_record_read(loc.offset, head_len, n, sector)
                 && let Some(mut aligned) = reader.take_aligned(range.len, sector)
             {
-                let required = range.head_skip + head_len;
+                let total = head_len + n;
+                let required = range.head_skip + total;
                 if let Some(nf) = reader.nobuf_file_for(&store.data, sector)
                     && let Ok(done) = unsafe {
                         read_nobuf_into_raw(
@@ -2363,8 +2378,13 @@ impl Wanted<'_> {
                     }
                 {
                     unsafe { aligned.assume_init(done.min(range.len)) };
-                    head.copy_from_slice(&aligned.as_slice(required)[range.head_skip..required]);
+                    let bytes = aligned.as_slice(required);
+                    let head_end = range.head_skip + head_len;
+                    head.copy_from_slice(&bytes[range.head_skip..head_end]);
+                    out.copy_from_slice(&bytes[head_end..required]);
+                    note_nobuf_read();
                     nobuf_head_ok = true;
+                    body_ok = true;
                 }
                 reader.return_aligned(aligned);
             }
@@ -2381,39 +2401,6 @@ impl Wanted<'_> {
                     }
                 }
             };
-            let mut body_ok = false;
-            if head_ok && n >= NOBUF_MIN_BYTES && sector > 0 {
-                if super::is_unbuffered_aligned(out.as_ptr() as usize, body, n, sector) {
-                    if let Some(nf) = reader.nobuf_file_for(&store.data, sector)
-                        && unsafe { read_nobuf_into_raw(nf, out.as_mut_ptr(), n, body, n, sector) }.is_ok()
-                    {
-                        note_nobuf_read();
-                        body_ok = true;
-                    }
-                } else if let Some(range) = plan_nobuf_read(body, n, sector)
-                    && let Some(mut aligned) = reader.take_aligned(range.len, sector)
-                {
-                    let required = range.head_skip + n;
-                    if let Some(nf) = reader.nobuf_file_for(&store.data, sector)
-                        && let Ok(done) = unsafe {
-                            read_nobuf_into_raw(
-                                nf,
-                                aligned.as_mut_ptr(),
-                                range.len,
-                                range.offset,
-                                required,
-                                sector,
-                            )
-                        }
-                    {
-                        unsafe { aligned.assume_init(done.min(range.len)) };
-                        out.copy_from_slice(&aligned.as_slice(required)[range.head_skip..required]);
-                        note_nobuf_read();
-                        body_ok = true;
-                    }
-                    reader.return_aligned(aligned);
-                }
-            }
             if head_ok && !body_ok {
                 body_ok = reader
                     .file_for(&store.data)
@@ -3444,5 +3431,20 @@ mod tests {
         assert_eq!(err.raw_os_error(), Some(32));
         assert_eq!(cap_calls, OPEN_SHARING_RETRIES + 1);
         assert_eq!(cap_sleeps, OPEN_SHARING_RETRIES);
+    }
+
+    #[test]
+    fn plan_nobuf_record_read_covers_head_and_body_in_one_aligned_range() {
+        let sector = 4096;
+        let offset = 17;
+        let head_len = 96;
+        let body_len = 4 << 20;
+        let r = plan_nobuf_record_read(offset, head_len, body_len, sector).expect("aligned range");
+        assert_eq!(r.offset, 0);
+        assert_eq!(r.head_skip, 17);
+        assert_eq!(r.len % sector, 0);
+        assert!(r.head_skip + head_len + body_len <= r.len);
+        // Must also handle overflow safely.
+        assert!(plan_nobuf_record_read(0, usize::MAX, 1, sector).is_none());
     }
 }

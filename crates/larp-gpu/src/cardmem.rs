@@ -359,12 +359,12 @@ pub(crate) struct Figures {
 
 impl Figures {
     /// What the layer aims to stay under: the budget less a safety margin
-    /// (at least [`MARGIN_LEAST`]). 12 GB-class GPUs (`10..13 GiB` DXGI budget)
+    /// (at least [`MARGIN_LEAST`]). 8–12 GB-class GPUs (`6..13 GiB` DXGI budget)
     /// reserve a 10% margin instead of 1/16 so kept-mip eviction and idle
     /// sparse-tile unmapping engage before physical VRAM reaches the WDDM
-    /// paging cliff (~94%+ alongside desktop/DWM overhead).
+    /// paging cliff (~90–94%+ alongside desktop/DWM overhead).
     pub(crate) fn target(&self) -> u64 {
-        let margin = if self.budget >= LOW_VRAM_UNDER && self.budget < HIGH_VRAM_FROM {
+        let margin = if self.budget >= (6 << 30) && self.budget < HIGH_VRAM_FROM {
             self.budget / 10
         } else {
             self.budget / 16
@@ -3615,8 +3615,10 @@ mod tests {
         };
         let target = f_8g.target();
         let most = f_8g.most();
-        assert_eq!(target, 7680 * MIB);
-        assert_eq!(most, 7936 * MIB);
+        let expected_target = 8192 * MIB - (8192 * MIB) / 10;
+        let expected_most = 8192 * MIB - (8192 * MIB - expected_target) / 2;
+        assert_eq!(target, expected_target);
+        assert_eq!(most, expected_most);
         let cushion = 256 * MIB;
         // Slightly above target with aim <= most + cushion -> capped to `cushion`.
         let small_over = Figures {
