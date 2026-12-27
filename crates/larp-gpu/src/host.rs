@@ -2687,9 +2687,45 @@ static READY_MIPS_BATCHES: Mutex<std::collections::VecDeque<PreparedMipsBatch>> 
 static READY_MIPS_INFLIGHT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static MIPS_ENCODE_WAKE_LOCK: Mutex<u64> = Mutex::new(0);
 static MIPS_ENCODE_WAKE_CV: std::sync::Condvar = std::sync::Condvar::new();
+/// Frame during which `take_paced()` returned empty while ops remained queued
+/// (frame budget exhausted), paired with `URGENT_EPOCH` sampled before that call.
+/// `wake_mips_encoder()` skips locking/notifying while paused for this frame
+/// unless a new urgent op arrives or the frame advances.
+static MIPS_ENCODE_PAUSED_FRAME: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(u64::MAX);
+static MIPS_ENCODE_PAUSED_URGENT: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+#[inline]
+const fn should_wake_mips_encoder(
+    inflight: usize,
+    max_prepared: usize,
+    paused_frame: u64,
+    cur_frame: u64,
+    paused_urgent: u64,
+    cur_urgent: u64,
+) -> bool {
+    if inflight >= max_prepared {
+        return false;
+    }
+    if paused_frame == cur_frame && paused_urgent == cur_urgent {
+        return false;
+    }
+    true
+}
 
 fn wake_mips_encoder() {
     if !async_mips_encode_on() {
+        return;
+    }
+    if !should_wake_mips_encoder(
+        READY_MIPS_INFLIGHT.load(Ordering::Acquire),
+        MAX_PREPARED_MIPS,
+        MIPS_ENCODE_PAUSED_FRAME.load(Ordering::Acquire),
+        crate::frame::current(),
+        MIPS_ENCODE_PAUSED_URGENT.load(Ordering::Acquire),
+        crate::mips::urgent_epoch(),
+    ) {
         return;
     }
     ensure_mips_encoder_started();
@@ -2723,27 +2759,19 @@ fn mips_encode_worker() {
     frame_thread();
     // Run at NORMAL priority: async pre-encoding runs off `larp-submit` and should
     // not preempt `larp-relay` or title recording threads.
-    let mut last_seq = 0u64;
     let mut last_empty_frame: Option<u64> = None;
+    let mut last_empty_urgent: u64 = 0;
     loop {
         {
             let mut seq = MIPS_ENCODE_WAKE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             loop {
                 let inflight = READY_MIPS_INFLIGHT.load(Ordering::Acquire);
                 let frame = crate::frame::current();
-                let budget_paused = last_empty_frame == Some(frame);
-                if inflight < MAX_PREPARED_MIPS
-                    && crate::mips::has_pending()
-                    && (*seq != last_seq || !budget_paused)
-                {
-                    last_seq = *seq;
+                let urgent = crate::mips::urgent_epoch();
+                let budget_paused =
+                    last_empty_frame == Some(frame) && urgent == last_empty_urgent;
+                if inflight < MAX_PREPARED_MIPS && crate::mips::has_pending() && !budget_paused {
                     break;
-                }
-                if *seq != last_seq && inflight < MAX_PREPARED_MIPS {
-                    last_seq = *seq;
-                    if crate::mips::has_pending() {
-                        break;
-                    }
                 }
                 let _noted = crate::stall::doing(crate::stall::Doing::Idle, 0);
                 seq = MIPS_ENCODE_WAKE_CV.wait(seq).unwrap_or_else(|e| e.into_inner());
@@ -2756,14 +2784,26 @@ fn mips_encode_worker() {
         if READY_MIPS_INFLIGHT.load(Ordering::Acquire) >= MAX_PREPARED_MIPS {
             continue;
         }
+        let frame_before = crate::frame::current();
+        let urgent_before = crate::mips::urgent_epoch();
         let ops = crate::mips::take_paced();
         if ops.is_empty() {
             if crate::mips::has_pending() {
-                last_empty_frame = Some(crate::frame::current());
+                let _wake_guard =
+                    MIPS_ENCODE_WAKE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                MIPS_ENCODE_PAUSED_URGENT.store(urgent_before, Ordering::Release);
+                MIPS_ENCODE_PAUSED_FRAME.store(frame_before, Ordering::Release);
+                last_empty_frame = Some(frame_before);
+                last_empty_urgent = urgent_before;
+            } else {
+                MIPS_ENCODE_PAUSED_FRAME.store(u64::MAX, Ordering::Release);
+                last_empty_frame = None;
             }
             continue;
         }
+        MIPS_ENCODE_PAUSED_FRAME.store(u64::MAX, Ordering::Release);
         last_empty_frame = None;
+        last_empty_urgent = urgent_before;
         let _zone = larp_tracy::zone!("larp-mips-encode: pre-record batch");
         let batch = host.encode_mips_batch(ops);
         {
@@ -5189,6 +5229,24 @@ const fn reaper_plan_enqueue(
     ReaperDecision::Enqueue { overflow_saved }
 }
 
+const REAPER_COALESCE_BATCH: usize = 64;
+const REAPER_COALESCE_BYTES: usize = REAPER_BYTE_BUDGET / 4;
+const REAPER_COALESCE_WAIT: std::time::Duration = std::time::Duration::from_millis(2);
+const REAPER_IDLE_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
+const REAPER_EMPTY_COALESCE_POLLS: u32 = 4;
+
+#[inline]
+const fn should_wake_reaper(
+    parked_long: bool,
+    queued_batches: usize,
+    prev_bytes: usize,
+    next_bytes: usize,
+) -> bool {
+    parked_long
+        || queued_batches == REAPER_COALESCE_BATCH
+        || (prev_bytes < REAPER_COALESCE_BYTES && next_bytes >= REAPER_COALESCE_BYTES)
+}
+
 fn reaper_try_push(
     state: &mut ReaperState,
     live_bytes: &std::sync::atomic::AtomicUsize,
@@ -5216,8 +5274,13 @@ fn reaper_try_push(
                 live_objects.fetch_add(objects, Ordering::Relaxed);
             }
             state.queue.push((item, bytes, objects));
-            let wake = state.sleeping;
-            if wake {
+            let wake = should_wake_reaper(
+                state.sleeping,
+                state.queue.len(),
+                cur_bytes,
+                cur_bytes.saturating_add(bytes),
+            );
+            if wake && state.sleeping {
                 state.sleeping = false;
             }
             Ok((overflow_saved, wake))
@@ -5262,15 +5325,52 @@ fn ensure_reaper_started() -> bool {
                     };
                     let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
                 }
+                let mut empty_polls = 0u32;
                 loop {
                     let batch = {
                         let mut state = REAPER_STATE.lock().unwrap_or_else(|e| e.into_inner());
-                        while state.queue.is_empty() {
-                            state.sleeping = true;
-                            state = REAPER_CV.wait(state).unwrap_or_else(|e| e.into_inner());
+                        loop {
+                            if !state.queue.is_empty() {
+                                state.sleeping = false;
+                                empty_polls = 0;
+                                if state.queue.len() < REAPER_COALESCE_BATCH
+                                    && REAPER_BYTES.load(Ordering::Relaxed) < REAPER_COALESCE_BYTES
+                                {
+                                    let deadline = std::time::Instant::now() + REAPER_COALESCE_WAIT;
+                                    while state.queue.len() < REAPER_COALESCE_BATCH
+                                        && REAPER_BYTES.load(Ordering::Relaxed)
+                                            < REAPER_COALESCE_BYTES
+                                    {
+                                        let rem = deadline
+                                            .saturating_duration_since(std::time::Instant::now());
+                                        if rem.is_zero() {
+                                            break;
+                                        }
+                                        let (ns, res) = REAPER_CV
+                                            .wait_timeout(state, rem)
+                                            .unwrap_or_else(|e| e.into_inner());
+                                        state = ns;
+                                        if res.timed_out() {
+                                            break;
+                                        }
+                                    }
+                                }
+                                break std::mem::take(&mut state.queue);
+                            }
+                            let wait = if empty_polls >= REAPER_EMPTY_COALESCE_POLLS {
+                                state.sleeping = true;
+                                REAPER_IDLE_WAIT
+                            } else {
+                                state.sleeping = false;
+                                empty_polls = empty_polls.saturating_add(1);
+                                REAPER_COALESCE_WAIT
+                            };
+                            state = REAPER_CV
+                                .wait_timeout(state, wait)
+                                .map(|r| r.0)
+                                .unwrap_or_else(|e| e.into_inner().0);
+                            state.sleeping = false;
                         }
-                        state.sleeping = false;
-                        std::mem::take(&mut state.queue)
                     };
                     for (item, bytes, objects) in batch {
                         drop_reaper_item(item, bytes, objects);
@@ -46849,7 +46949,7 @@ const fn should_encode_mips_inline(sync_only: bool, encoder_alive: bool) -> bool
 
 #[cfg(test)]
 mod mips_encode_dispatch_tests {
-    use super::should_encode_mips_inline;
+    use super::{should_encode_mips_inline, should_wake_mips_encoder};
 
     #[test]
     fn mips_send_async_never_steals_inline_when_worker_alive() {
@@ -46857,5 +46957,41 @@ mod mips_encode_dispatch_tests {
         assert!(should_encode_mips_inline(false, false));
         assert!(should_encode_mips_inline(true, true));
         assert!(should_encode_mips_inline(true, false));
+    }
+
+    #[test]
+    fn wake_mips_encoder_skips_when_full_or_budget_paused_without_urgent() {
+        // Full prepared slot never wakes regardless of pause/urgent state.
+        assert!(!should_wake_mips_encoder(1, 1, u64::MAX, 10, 0, 5));
+        assert!(!should_wake_mips_encoder(2, 1, 9, 10, 0, 1));
+        // Normal unpaused push wakes.
+        assert!(should_wake_mips_encoder(0, 1, u64::MAX, 10, 0, 0));
+        // Budget-paused same frame + unchanged urgent epoch suppresses wake storm.
+        assert!(!should_wake_mips_encoder(0, 1, 10, 10, 7, 7));
+        // Urgent op arriving in the same paused frame wakes immediately.
+        assert!(should_wake_mips_encoder(0, 1, 10, 10, 7, 8));
+        // Advancing to the next frame clears the pause and wakes immediately.
+        assert!(should_wake_mips_encoder(0, 1, 10, 11, 7, 7));
+    }
+
+    #[test]
+    fn reaper_wakes_only_on_long_park_batch_or_byte_threshold_edge() {
+        use super::{REAPER_COALESCE_BATCH, REAPER_COALESCE_BYTES, should_wake_reaper};
+        assert!(should_wake_reaper(true, 1, 0, 0));
+        assert!(!should_wake_reaper(false, 1, 0, 1024));
+        assert!(!should_wake_reaper(false, REAPER_COALESCE_BATCH - 1, 0, 1024));
+        assert!(should_wake_reaper(false, REAPER_COALESCE_BATCH, 0, 1024));
+        assert!(should_wake_reaper(
+            false,
+            2,
+            REAPER_COALESCE_BYTES - 1,
+            REAPER_COALESCE_BYTES
+        ));
+        assert!(!should_wake_reaper(
+            false,
+            2,
+            REAPER_COALESCE_BYTES,
+            REAPER_COALESCE_BYTES + 1024
+        ));
     }
 }

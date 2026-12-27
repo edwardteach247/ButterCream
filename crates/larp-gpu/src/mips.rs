@@ -1734,6 +1734,21 @@ static ENCODER_WAKE: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
 /// allowing `take_paced()` to skip the O(N) reverse `rposition` scan in O(1)
 /// during normal streaming bursts.
 static HAS_URGENT_OPS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Monotonic counter incremented whenever an urgent op is queued or marked so
+/// `larp-mips-encode` wakes immediately for urgent work without bypassing its
+/// per-frame budget pause on normal streaming pushes.
+static URGENT_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[inline]
+fn mark_urgent_pending() {
+    HAS_URGENT_OPS.store(true, Ordering::Release);
+    URGENT_EPOCH.fetch_add(1, Ordering::Release);
+}
+
+#[inline]
+pub(crate) fn urgent_epoch() -> u64 {
+    URGENT_EPOCH.load(Ordering::Acquire)
+}
 
 /// Registers the wake callback invoked whenever new mip ops are pushed to `OPS`.
 pub(crate) fn register_encoder_wake(f: fn()) {
@@ -1774,7 +1789,7 @@ fn queue(ops: impl IntoIterator<Item = Op>) {
         queued.extend(ops);
         for op in &queued[start..] {
             if matches!(op, Op::Shows { hosted, .. } if hosted.is_urgent()) {
-                HAS_URGENT_OPS.store(true, Ordering::Release);
+                mark_urgent_pending();
             }
             if ahead_on {
                 let mut note = |h: &Arc<Hosted>| {
@@ -3778,7 +3793,7 @@ fn exchange(handle: u64, r: &Record, first: u32, shape: Arc<Shape>, hosted: Arc<
         crate::texevents::handle_shows(handle, r.key, first, shape, hosted);
         queued.extend(ops);
         if urgent {
-            HAS_URGENT_OPS.store(true, Ordering::Release);
+            mark_urgent_pending();
         }
         OPS_PENDING.store(true, Ordering::Release);
     }
@@ -7450,7 +7465,7 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
                 crate::texevents::handle_shows(handle, key, 0, shape.clone(), hosted.clone());
                 queued.extend(ops);
                 if urgent {
-                    HAS_URGENT_OPS.store(true, Ordering::Release);
+                    mark_urgent_pending();
                 }
                 OPS_PENDING.store(true, Ordering::Release);
             }
@@ -7639,7 +7654,7 @@ pub(crate) fn object_asked(handle: u64, words: &[u32; 14], layout: u32) -> AtHan
             }
         }
         hosted.mark_urgent();
-        HAS_URGENT_OPS.store(true, Ordering::Release);
+        mark_urgent_pending();
         Ok(hosted)
     });
     let hosted = match hosted {
