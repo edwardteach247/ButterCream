@@ -612,6 +612,12 @@ mod tests {
     fn without_console_flags_clears_top_byte_only() {
         let d = without_console_flags(dummy_versioned(ROOT_SIG_VERSION_1_2, 0, 0xab00_0035).desc);
         assert_eq!(d.flags, 0x0000_0035);
+        // Step B SM 6.6 directly-indexed heap flags (`0x400 | 0x800`) must survive intact.
+        const SM66_HEAP_FLAGS: u32 = 0x400 | 0x800;
+        let sm66 = without_console_flags(
+            dummy_versioned(ROOT_SIG_VERSION_1_2, 0, 0xcd00_0000 | SM66_HEAP_FLAGS | 0x1).desc,
+        );
+        assert_eq!(sm66.flags, SM66_HEAP_FLAGS | 0x1);
     }
 
     #[test]

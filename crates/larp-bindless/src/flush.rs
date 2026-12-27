@@ -26,13 +26,14 @@ const MAX_TABLE_POSITIONS: usize = 1 << 10;
 /// Active runtime mode for `grcContext::Flush` / `table_fill` replacement.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FlushMode {
-    /// Bypass-free original path (default).
+    /// Bypass-free original path (`!sm66` auto-OFF or explicit `=0` burn-in kill-switch).
     Off,
     /// Dry-run shadow equivalence (`--verify-flush` / `LARP_VERIFY_FLUSH=1`):
     /// engine runs live while Rust runs on a shadow copy and compares 1:1.
     Verify,
-    /// Direct native Rust flush to PC POD IR (`LARP_NATIVE_GRC_FLUSH=1`,
-    /// default OFF until live `--verify-flush` proves zero mismatches).
+    /// Direct native Rust flush to PC `DirectSegmentedRecorder` / POD IR
+    /// (`LARP_NATIVE_GRC_FLUSH`, Step B default-ON on SM 6.6 capable GPUs;
+    /// `=0` disables as a 1-release burn-in kill-switch).
     Native,
 }
 
@@ -45,16 +46,38 @@ fn parse_env_truthy(raw: Option<&str>) -> bool {
     })
 }
 
-/// Pure env parser for [`FlushMode`]. When both flags are set, `Verify` wins
-/// so dry-run verification always fails closed.
-pub fn resolve_flush_mode(verify_env: Option<&str>, native_env: Option<&str>) -> FlushMode {
+pub(crate) fn parse_env_falsy(raw: Option<&str>) -> bool {
+    raw.is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "off" | "false" | "no"
+        )
+    })
+}
+
+/// Pure env + SM 6.6 capability parser for [`FlushMode`] (`NS3-3.3` Step B).
+/// - `LARP_VERIFY_FLUSH=1` ALWAYS wins so `--verify-flush` fails closed.
+/// - `!sm66_capable` ALWAYS fails closed to `FlushMode::Off`.
+/// - Explicit `LARP_NATIVE_GRC_FLUSH=0|off|false|no` acts as the 1-release burn-in kill-switch.
+/// - Otherwise (unset/empty or truthy) defaults to `FlushMode::Native` on SM 6.6 GPUs.
+pub fn resolve_flush_mode_for_sm66(
+    verify_env: Option<&str>,
+    native_env: Option<&str>,
+    sm66_capable: bool,
+) -> FlushMode {
     if parse_env_truthy(verify_env) {
         FlushMode::Verify
-    } else if parse_env_truthy(native_env) {
-        FlushMode::Native
-    } else {
+    } else if !sm66_capable || parse_env_falsy(native_env) {
         FlushMode::Off
+    } else {
+        FlushMode::Native
     }
+}
+
+/// Pure env parser for [`FlushMode`] assuming an SM 6.6 capable GPU.
+/// When both flags are set, `Verify` wins so dry-run verification always fails closed.
+pub fn resolve_flush_mode(verify_env: Option<&str>, native_env: Option<&str>) -> FlushMode {
+    resolve_flush_mode_for_sm66(verify_env, native_env, true)
 }
 
 /// Always-on Stage 0 telemetry counters for `FN2-GFX.3`.
@@ -2594,13 +2617,24 @@ mod tests {
     }
 
     #[test]
-    fn env_mode_resolution_prefers_verify_and_defaults_off() {
-        assert_eq!(resolve_flush_mode(None, None), FlushMode::Off);
+    fn env_mode_resolution_prefers_verify_and_defaults_native_on_sm66() {
+        // Step B: default-ON (`Native`) on SM 6.6 capable GPUs; `=0` kill-switch -> `Off`.
+        assert_eq!(resolve_flush_mode(None, None), FlushMode::Native);
+        assert_eq!(resolve_flush_mode(None, Some("")), FlushMode::Native);
         assert_eq!(resolve_flush_mode(Some("0"), Some("0")), FlushMode::Off);
+        assert_eq!(resolve_flush_mode(None, Some("off")), FlushMode::Off);
+        assert_eq!(resolve_flush_mode(None, Some("false")), FlushMode::Off);
         assert_eq!(resolve_flush_mode(Some("1"), None), FlushMode::Verify);
         assert_eq!(resolve_flush_mode(Some("true"), Some("1")), FlushMode::Verify);
+        assert_eq!(resolve_flush_mode(Some("1"), Some("0")), FlushMode::Verify);
         assert_eq!(resolve_flush_mode(Some("0"), Some("1")), FlushMode::Native);
         assert_eq!(resolve_flush_mode(None, Some("on")), FlushMode::Native);
+
+        // Non-SM 6.6 GPUs fail closed to `Off` (while `LARP_VERIFY_FLUSH=1` still works).
+        assert_eq!(resolve_flush_mode_for_sm66(None, None, false), FlushMode::Off);
+        assert_eq!(resolve_flush_mode_for_sm66(None, Some("1"), false), FlushMode::Off);
+        assert_eq!(resolve_flush_mode_for_sm66(Some("1"), None, false), FlushMode::Verify);
+        assert_eq!(resolve_flush_mode_for_sm66(None, None, true), FlushMode::Native);
     }
 
     #[test]

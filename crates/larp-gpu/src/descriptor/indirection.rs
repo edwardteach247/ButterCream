@@ -852,6 +852,14 @@ pub fn persistent_borrow_tracker() -> &'static BorrowTracker {
     BORROWS.get_or_init(|| BorrowTracker::new(VIRTUAL_VIEWS_MAX))
 }
 
+/// Returns `true` when Step B direct SM 6.6 bindless + native `grcContext::Flush`
+/// is live with warm/cold `DirectBindingManifest`s so direct-manifest draws bypass
+/// legacy `IndirectionTable` / `SLOT_TABLES` descriptor translation overhead.
+#[inline(always)]
+pub(crate) fn direct_bindless_bypass_ready() -> bool {
+    crate::grc_flush::direct_manifest_fast_path_active()
+}
+
 /// Lock-free Stage 0 count of live persistent 1:1 SM 6.6 bindless slots.
 #[inline(always)]
 pub fn persistent_bindless_slot_count() -> u64 {
