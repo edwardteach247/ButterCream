@@ -1562,6 +1562,11 @@ fn account_direct_manifest_native(
     }
     for &((table_param, entry), _reg, shape, _props1) in &plan.views {
         srvs += 1;
+        // Only RT structure views consume `resolved_slot` below (null-RT fallback tracking);
+        // skip the expensive `SHADER_HEAPS.read()` + bindless lookup on non-RT SRVs.
+        if (shape & SHIFT_FLAG_RT_STRUCTURE) == 0 {
+            continue;
+        }
         let table_handle = bound_tables
             .iter()
             .flatten()
@@ -1575,7 +1580,7 @@ fn account_direct_manifest_native(
         } else {
             None
         };
-        if resolved_slot.is_none() && (shape & SHIFT_FLAG_RT_STRUCTURE) != 0 {
+        if resolved_slot.is_none() {
             if in_heaps {
                 let _ = resolve_null_rt_fallback_slot(0, entry);
             } else {
