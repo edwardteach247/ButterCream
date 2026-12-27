@@ -472,30 +472,6 @@ impl Look {
         self.placed = next_placed;
         true
     }
-
-    /// Charges a hot shader-write copy of `bytes` against this exact DXGI sample
-    /// (`02-larpcity 97b769c1`): strictly gated on `!over_budget()`,
-    /// `used + placed + pending_card + bytes <= budget`, and
-    /// `hot_bytes + bytes <= hot_copy_cap(budget)`.
-    #[allow(dead_code)]
-    fn admit_hot_copy(&mut self, bytes: u64, hot_bytes: u64, pending_card: u64) -> bool {
-        let Some(s) = self.figures else { return true };
-        let f = s.local;
-        if f.budget == 0 {
-            return true;
-        }
-        let Some(next_placed) = self.placed.checked_add(bytes) else {
-            return false;
-        };
-        let Some(charged) = self.placed.checked_add(pending_card) else {
-            return false;
-        };
-        if !may_place_hot_at(f, charged, bytes, hot_bytes) {
-            return false;
-        }
-        self.placed = next_placed;
-        true
-    }
 }
 
 static LOOK: Mutex<Look> = Mutex::new(Look {
@@ -1908,117 +1884,6 @@ fn after_reset() -> Option<u64> {
     g.and_then(|(at, used)| (at.elapsed() < RESET_GRACE).then_some(used))
 }
 
-/// Minimum and maximum card-memory budget reserved for copies with recent
-/// shader-write declarations so GPU-side piece comparison stays active between
-/// [`Figures::target`] and `budget` while `used <= budget`
-/// (`02-larpcity 97b769c1`, adapted from `sher1y/Jagermeister`).
-pub(crate) const CARD_HOT_LEAST: u64 = 256 << 20;
-pub(crate) const CARD_HOT_MOST: u64 = 768 << 20;
-
-/// Scaled hot shader-write copy budget for `budget` bytes: a sixteenth of
-/// `budget` clamped to [`CARD_HOT_LEAST`]..=[`CARD_HOT_MOST`] (`256..=768 MiB`,
-/// giving 8–12 GB GPUs a selective 512–768 MiB hot-copy tier), or
-/// [`CARD_HOT_MOST`] when `budget == 0`.
-pub(crate) fn hot_copy_cap(budget: u64) -> u64 {
-    if budget == 0 {
-        CARD_HOT_MOST
-    } else {
-        (budget / 16).clamp(CARD_HOT_LEAST, CARD_HOT_MOST)
-    }
-}
-
-/// Maximum bytes of hot shader-write copies kept on the card under `f`:
-/// [`hot_copy_cap`] while `used <= budget`, `0` once over budget.
-pub(crate) fn hot_copy_limit_for(f: Option<Figures>) -> u64 {
-    match f {
-        Some(f) if f.over_budget() => 0,
-        Some(f) => hot_copy_cap(f.budget),
-        None => CARD_HOT_MOST,
-    }
-}
-
-/// Current byte limit for hot shader-write copies kept on the card.
-#[allow(dead_code)]
-pub(crate) fn hot_copy_limit() -> u64 {
-    hot_copy_limit_for(figures())
-}
-
-/// Whether placing new cold card-backed or mapped copies of title memory is
-/// blocked by card memory pressure (`used > budget` or `pressure >= MOST_PRESSURE`).
-#[allow(dead_code)]
-pub(crate) fn copies_blocked_at(f: Figures, pressure: u32) -> bool {
-    f.over_budget() || pressure >= MOST_PRESSURE
-}
-
-/// Dynamic ceiling for card-mirrored buffer copies (`max_bytes` at most,
-/// scaled to a quarter of `f.target()` on smaller budgets).
-#[allow(dead_code)]
-pub(crate) fn copies_card_cap_for(f: Figures, max_bytes: u64) -> u64 {
-    if f.budget == 0 { max_bytes } else { (f.target() / 4).min(max_bytes) }
-}
-
-/// Dynamic ceiling for mapped loose windows (`max_bytes` at most, scaled to
-/// 30% of `f.target()` on smaller budgets).
-#[allow(dead_code)]
-pub(crate) fn copies_mapped_cap_for(f: Figures, max_bytes: u64) -> u64 {
-    if f.budget == 0 { max_bytes } else { (f.target() / 10 * 3).min(max_bytes) }
-}
-
-/// Combined dynamic ceiling for placeable `Pool::Copies` allocations, 40% of
-/// `f.target()` at most.
-#[allow(dead_code)]
-pub(crate) fn copies_placeable_cap_for(f: Figures, max_bytes: u64) -> u64 {
-    if f.budget == 0 { max_bytes } else { (f.target() / 10 * 4).min(max_bytes) }
-}
-
-/// Target bytes of placeable card/mapped copies to shed back to PC memory when
-/// card memory is past `target()` or thinning pressure reached `CARD_OVER_MOST`.
-#[allow(dead_code)]
-pub(crate) fn copies_shed_target_for(f: Option<Figures>, pressure: u32) -> u64 {
-    const SHED_MIN: u64 = 64 << 20;
-    const SHED_MAX: u64 = 512 << 20;
-    if let Some(excess) = f.filter(|f| f.budget != 0 && f.used > f.target()).map(|f| f.used - f.target()) {
-        excess.clamp(SHED_MIN, SHED_MAX)
-    } else if pressure >= CARD_OVER_MOST {
-        SHED_MIN
-    } else {
-        0
-    }
-}
-
-/// Whether a hot shader-write copy of `bytes` may be placed on the card under
-/// `f`, `placed`, and `hot_bytes`: strictly requires `!over_budget()`,
-/// `used + placed + bytes <= budget` when `budget != 0`, and
-/// `hot_bytes + bytes <= hot_copy_cap(f.budget)`.
-pub(crate) fn may_place_hot_at(f: Figures, placed: u64, bytes: u64, hot_bytes: u64) -> bool {
-    if f.over_budget() {
-        return false;
-    }
-    let fits_budget = f.budget == 0 || fits_growth(f.used, placed, bytes, f.budget);
-    let fits_hot = u128::from(hot_bytes) + u128::from(bytes) <= u128::from(hot_copy_cap(f.budget));
-    fits_budget && fits_hot
-}
-
-/// Admits a hot shader-write copy of `bytes` against the current DXGI sample
-/// and [`CARD_HOT_MOST`] budget tier (`02-larpcity 97b769c1`).
-#[allow(dead_code)]
-pub(crate) fn may_place_hot(bytes: u64, hot_bytes: u64) -> bool {
-    let (admitted, refresh) = {
-        let mut l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let refresh = refresh_look_locked(&mut l);
-        let pending_card = admission::pending_bytes(crate::hostmem::Place::Card);
-        let ok = l.admit_hot_copy(bytes, hot_bytes, pending_card);
-        if ok {
-            PLACED_SINCE.store(l.placed, Relaxed);
-        }
-        (ok, refresh)
-    };
-    if let Some(refresh) = refresh {
-        finish_look_refresh(refresh);
-    }
-    admitted
-}
-
 /// Whether a copy of title memory of `bytes` may be made in the card's
 /// memory instead of the PC's (`crate::shadow`): under half of budget on
 /// low-VRAM cards (`< 10 GiB`), 70% on 12 GB cards, 80% on larger cards, or
@@ -3196,44 +3061,6 @@ mod tests {
         // Overflow rejected safely without mutating `placed`.
         assert!(!l.admit_copy(u64::MAX, 0, 0, normal_cap));
         assert_eq!(l.placed, 1 * GB + 512 * MB);
-    }
-
-    #[test]
-    fn hot_copy_budget_tier_scales_for_8_to_12gb_and_blocks_over_budget() {
-        use super::{
-            CARD_HOT_LEAST, CARD_HOT_MOST, Figures, copies_card_cap_for, copies_mapped_cap_for,
-            copies_placeable_cap_for, copies_shed_target_for, hot_copy_cap, hot_copy_limit_for,
-            may_place_hot_at,
-        };
-        const GB: u64 = 1 << 30;
-        const MB: u64 = 1 << 20;
-
-        assert_eq!(hot_copy_cap(0), CARD_HOT_MOST);
-        assert_eq!(hot_copy_cap(4 * GB), CARD_HOT_LEAST); // 256 MiB floor
-        assert_eq!(hot_copy_cap(8 * GB), 512 * MB); // 8 GB -> 512 MiB hot tier
-        assert_eq!(hot_copy_cap(11 * GB), 704 * MB); // 11 GB DXGI budget (12 GB card) -> 704 MiB
-        assert_eq!(hot_copy_cap(16 * GB), CARD_HOT_MOST); // 768 MiB cap
-
-        let f8_mid = Figures { budget: 8 * GB, system: 8 * GB, used: 7 * GB + 768 * MB };
-        assert!(f8_mid.used > f8_mid.target());
-        assert!(!f8_mid.over_budget());
-        assert_eq!(hot_copy_limit_for(Some(f8_mid)), 512 * MB);
-        // Between target() and budget: admits up to remaining budget (256 MiB) AND <= hot_copy_cap (512 MiB).
-        assert!(may_place_hot_at(f8_mid, 0, 128 * MB, 256 * MB));
-        // Exceeding budget (7.75G + 384M > 8G) is strictly blocked.
-        assert!(!may_place_hot_at(f8_mid, 0, 384 * MB, 0));
-        // Exceeding hot_copy_cap (512 MiB) is strictly blocked even with budget room.
-        assert!(!may_place_hot_at(f8_mid, 0, 128 * MB, 448 * MB));
-
-        let f8_over = Figures { budget: 8 * GB, system: 8 * GB, used: 8 * GB + MB };
-        assert_eq!(hot_copy_limit_for(Some(f8_over)), 0);
-        assert!(!may_place_hot_at(f8_over, 0, MB, 0));
-
-        // Dynamic cold copy caps scale below target() and shed past target().
-        assert!(copies_card_cap_for(f8_mid, 4 * GB) <= f8_mid.target() / 4);
-        assert!(copies_mapped_cap_for(f8_mid, 4 * GB) <= f8_mid.target() / 10 * 3);
-        assert!(copies_placeable_cap_for(f8_mid, 4 * GB) <= f8_mid.target() / 10 * 4);
-        assert!(copies_shed_target_for(Some(f8_mid), 0) >= 64 * MB);
     }
 
     #[test]

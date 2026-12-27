@@ -3097,8 +3097,16 @@ impl State {
 
         // 5. D3D12 spec: root arguments and IA buffers modified by `ExecuteIndirect` are
         //    UNDEFINED afterwards — invalidate every modified root param & VBV/IBV cache!
+        //    Keep `draws[n - 1]`'s live GPU VA in `Sent::values` (with `kinds == 0`) so
+        //    `rebind_cbvs_cold` still rebinds any un-overwritten slot after a writable barrier.
+        let last_draw = &self.mdei_run.draws[n - 1];
         for di in 0..usize::from(desc_count) {
-            self.sent.forget(compute, u32::from(desc_params[di]));
+            let param = desc_params[di];
+            let last_va = (0..usize::from(last_draw.desc_len))
+                .find(|&i| last_draw.desc_params[i] == param)
+                .map_or(base_descs[di], |i| last_draw.desc_addrs[i]);
+            self.sent
+                .forget_mdei_desc(compute, u32::from(param), desc_kinds[di], last_va);
         }
         for ci in 0..usize::from(const_count) {
             self.sent.forget(compute, u32::from(const_params[ci]));

@@ -3635,6 +3635,7 @@ pub fn written(address: usize, len: usize, event: Event) {
         }
         return;
     }
+    lasting_diff::invalidate_overlap(from, to);
     let direct = META.direct_ptr.load(Ordering::Relaxed);
     if direct == 0 {
         written_fallback(address, end, len, start, stop, direct, event);
@@ -3692,7 +3693,7 @@ pub fn written(address: usize, len: usize, event: Event) {
 /// Works identically across `MapViewOfFile3` section views, `MEM_LARGE_PAGES`,
 /// AWE, ReBAR, and non-ReBAR GPUs without `GetWriteWatch` or `clwb` reliance.
 mod lasting_diff {
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     use std::sync::{Mutex, OnceLock};
 
     pub(super) const MIN_BYTES: usize = 8 << 20;
@@ -3721,6 +3722,7 @@ mod lasting_diff {
     struct Cache {
         tick: u64,
         slots: [Option<Slot>; SLOTS],
+        in_flight: Option<(usize, usize, bool)>,
         logged_ranges: [(usize, usize); MAX_LOGGED_RANGES],
         logged_count: usize,
     }
@@ -3730,9 +3732,61 @@ mod lasting_diff {
             Self {
                 tick: 0,
                 slots: [const { None }; SLOTS],
+                in_flight: None,
                 logged_ranges: [(0, 0); MAX_LOGGED_RANGES],
                 logged_count: 0,
             }
+        }
+
+        fn active_bounds(&self) -> (usize, usize, u64) {
+            let mut min_a = usize::MAX;
+            let mut max_b = 0usize;
+            let mut count = 0u64;
+            for s in self.slots.iter().flatten() {
+                if !s.shadow.is_empty() {
+                    min_a = min_a.min(s.from);
+                    max_b = max_b.max(s.to);
+                    count += 1;
+                }
+            }
+            (min_a, max_b, count)
+        }
+
+        fn invalidate_overlap(&mut self, from: usize, to: usize) -> bool {
+            let mut changed = false;
+            if from >= to {
+                return false;
+            }
+            for s in self.slots.iter_mut().flatten() {
+                if !s.shadow.is_empty() && s.from < to && s.to > from {
+                    s.shadow = Vec::new();
+                    s.consecutive_collapses = 0;
+                    changed = true;
+                }
+            }
+            if let Some((if_from, if_to, ref mut inv)) = self.in_flight
+                && if_from < to
+                && if_to > from
+            {
+                *inv = true;
+            }
+            changed
+        }
+
+        fn invalidate_overlap_except(&mut self, from: usize, to: usize) -> bool {
+            let mut changed = false;
+            for s in self.slots.iter_mut().flatten() {
+                if (s.from != from || s.to != to)
+                    && !s.shadow.is_empty()
+                    && s.from < to
+                    && s.to > from
+                {
+                    s.shadow = Vec::new();
+                    s.consecutive_collapses = 0;
+                    changed = true;
+                }
+            }
+            changed
         }
 
         fn note_range_once(&mut self, from: usize, to: usize, reason: &str) {
@@ -3796,6 +3850,7 @@ mod lasting_diff {
         fn insert_seed(&mut self, from: usize, to: usize, seed: Vec<u8>) -> u64 {
             let mut evicts = 0u64;
             let need = seed.len();
+            let _ = self.invalidate_overlap_except(from, to);
             if let Some(slot) = self.slots.iter_mut().find_map(|s| s.as_mut().filter(|s| s.from == from && s.to == to)) {
                 slot.shadow = seed;
                 slot.last_used = self.tick;
@@ -3828,6 +3883,70 @@ mod lasting_diff {
 
     static LOCK: Mutex<()> = Mutex::new(());
     static STATE: Mutex<Cache> = Mutex::new(Cache::new());
+    // Fast lock-free filter for `invalidate_overlap`: `ACTIVE_COUNT == 0` when
+    // zero slots hold shadow bytes AND no `acquire_and_diff` is in flight.
+    static ACTIVE_COUNT: AtomicU64 = AtomicU64::new(0);
+    static IN_FLIGHT: AtomicU64 = AtomicU64::new(0);
+    static ACTIVE_MIN: AtomicUsize = AtomicUsize::new(usize::MAX);
+    static ACTIVE_MAX: AtomicUsize = AtomicUsize::new(0);
+
+    fn publish_bounds(cache: &Cache) {
+        let (min_a, max_b, slots) = cache.active_bounds();
+        let in_flight = u64::from(cache.in_flight.is_some());
+        if slots == 0 {
+            ACTIVE_MIN.store(usize::MAX, Ordering::Release);
+            ACTIVE_MAX.store(0, Ordering::Release);
+        } else {
+            ACTIVE_MIN.fetch_min(min_a, Ordering::Release);
+            ACTIVE_MAX.fetch_max(max_b, Ordering::Release);
+            ACTIVE_MIN.store(min_a, Ordering::Release);
+            ACTIVE_MAX.store(max_b, Ordering::Release);
+        }
+        ACTIVE_COUNT.store(slots + in_flight, Ordering::Release);
+        IN_FLIGHT.store(in_flight, Ordering::Release);
+    }
+
+    #[inline(always)]
+    pub(super) fn invalidate_overlap(from: usize, to: usize) {
+        if from >= to || ACTIVE_COUNT.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let in_flight = IN_FLIGHT.load(Ordering::Acquire);
+        if in_flight == 0 {
+            let min_a = ACTIVE_MIN.load(Ordering::Acquire);
+            let max_b = ACTIVE_MAX.load(Ordering::Acquire);
+            if from >= max_b || to <= min_a {
+                return;
+            }
+        }
+        invalidate_overlap_cold(from, to);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn invalidate_overlap_cold(from: usize, to: usize) {
+        let mut cache = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        if cache.invalidate_overlap(from, to) {
+            publish_bounds(&cache);
+        }
+    }
+
+    fn abort_in_flight() {
+        let mut cache = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        cache.in_flight = None;
+        publish_bounds(&cache);
+    }
+
+    struct InFlightDropGuard(bool);
+
+    impl Drop for InFlightDropGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                abort_in_flight();
+            }
+        }
+    }
+
     // `[calls, full_seeds, empty_skips, diff_us_sum, skipped_bytes, sent_bytes,
     //   spans_sum, dirty_bytes_sum, evicts, collapses, bypassed, cold_new, read_us_sum, cmp_us_sum]`
     static STATS: [AtomicU64; 14] = [const { AtomicU64::new(0) }; 14];
@@ -3847,6 +3966,16 @@ mod lasting_diff {
         pub(super) to: usize,
         pub(super) collapsed: bool,
         pub(super) cold_new: bool,
+        pub(super) in_flight: bool,
+    }
+
+    impl Drop for DiffPlan {
+        fn drop(&mut self) {
+            if self.in_flight {
+                self.in_flight = false;
+                abort_in_flight();
+            }
+        }
     }
 
     #[inline(always)]
@@ -4128,6 +4257,7 @@ mod lasting_diff {
                     to,
                     collapsed: true,
                     cold_new: false,
+                    in_flight: false,
                 });
             }
             let rem_start = full_lines * LINE_BYTES;
@@ -4154,6 +4284,7 @@ mod lasting_diff {
                             to,
                             collapsed: true,
                             cold_new: false,
+                            in_flight: false,
                         });
                     }
                     tail_update = Some((off + rem_start, cur.to_vec()));
@@ -4180,6 +4311,7 @@ mod lasting_diff {
             to,
             collapsed: false,
             cold_new: false,
+            in_flight: false,
         })
     }
 
@@ -4217,22 +4349,46 @@ mod lasting_diff {
             Diff(Option<DiffPlan>),
             Cold,
         }
+        let mut flight_guard = InFlightDropGuard(false);
         let lookup = {
             let mut cache = STATE.lock().unwrap_or_else(|e| e.into_inner());
             cache.tick = cache.tick.wrapping_add(1);
             let tick = cache.tick;
-            if let Some(slot) = cache.slots.iter_mut().find_map(|s| s.as_mut().filter(|s| s.from == from && s.to == to)) {
-                slot.last_used = tick;
-                slot.hits = slot.hits.saturating_add(1);
-                if tick < slot.skip_until {
+            if let Some(slot_idx) = cache
+                .slots
+                .iter()
+                .position(|s| s.as_ref().is_some_and(|s| s.from == from && s.to == to))
+            {
+                let (bypass, shadow_empty) = {
+                    let slot = cache.slots[slot_idx].as_mut().unwrap();
+                    slot.last_used = tick;
+                    slot.hits = slot.hits.saturating_add(1);
+                    (tick < slot.skip_until, slot.shadow.is_empty())
+                };
+                if bypass {
                     Lookup::Bypass
-                } else if slot.shadow.is_empty() {
-                    cache.note_range_once(from, to, "reprobe");
-                    Lookup::Cold
                 } else {
-                    Lookup::Diff(diff_against_shadow(from, to, &slot.shadow, has_avx2(), read_chunk_safe))
+                    cache.in_flight = Some((from, to, false));
+                    publish_bounds(&cache);
+                    flight_guard.0 = true;
+                    if shadow_empty {
+                        cache.note_range_once(from, to, "reprobe");
+                        Lookup::Cold
+                    } else {
+                        let slot = cache.slots[slot_idx].as_ref().unwrap();
+                        Lookup::Diff(diff_against_shadow(
+                            from,
+                            to,
+                            &slot.shadow,
+                            has_avx2(),
+                            read_chunk_safe,
+                        ))
+                    }
                 }
             } else {
+                cache.in_flight = Some((from, to, false));
+                publish_bounds(&cache);
+                flight_guard.0 = true;
                 cache.note_range_once(from, to, "cold_new");
                 Lookup::Cold
             }
@@ -4260,6 +4416,8 @@ mod lasting_diff {
                         plan.full_seed = Some(seed);
                     }
                 }
+                flight_guard.0 = false;
+                plan.in_flight = true;
                 return Some((guard, plan));
             }
             Lookup::Diff(None) | Lookup::Cold => {}
@@ -4276,6 +4434,7 @@ mod lasting_diff {
             off += step;
         }
         let seed_us = t0.elapsed().as_micros() as u64;
+        flight_guard.0 = false;
         let plan = DiffPlan {
             spans: vec![(from, to)],
             full_seed: Some(seed),
@@ -4291,52 +4450,65 @@ mod lasting_diff {
             to,
             collapsed: false,
             cold_new: matches!(lookup, Lookup::Cold),
+            in_flight: true,
         };
         Some((guard, plan))
     }
 
     pub(super) fn commit_plan(mut plan: DiffPlan) {
+        let was_in_flight = plan.in_flight;
+        plan.in_flight = false;
         let is_full = plan.full_seed.is_some();
         let is_empty = plan.spans.is_empty();
         let is_collapsed = plan.collapsed;
         let is_cold_new = plan.cold_new;
         let mut evicts = 0u64;
-        if is_full || !is_empty || is_collapsed {
+        {
             let mut cache = STATE.lock().unwrap_or_else(|e| e.into_inner());
-            let tick = cache.tick;
-            if let Some(slot) = cache
-                .slots
-                .iter_mut()
-                .find_map(|s| s.as_mut().filter(|s| s.from == plan.from && s.to == plan.to))
-            {
-                slot.last_used = tick;
-                if is_collapsed {
-                    slot.consecutive_collapses = slot.consecutive_collapses.saturating_add(1);
-                    if slot.consecutive_collapses >= COLLAPSE_THRESHOLD {
-                        // Drop shadow bytes and bypass diffing briefly for genuinely dynamic buffers.
-                        slot.shadow = Vec::new();
-                        slot.skip_until = tick.wrapping_add(BYPASS_CALLS);
-                        slot.consecutive_collapses = 0;
+            let invalidated = if was_in_flight {
+                cache.in_flight.take().is_some_and(|(_, _, inv)| inv)
+            } else {
+                false
+            };
+            if invalidated {
+                let _ = cache.invalidate_overlap(plan.from, plan.to);
+            } else if is_full || !is_empty || is_collapsed {
+                let tick = cache.tick;
+                let _ = cache.invalidate_overlap_except(plan.from, plan.to);
+                if let Some(slot) = cache
+                    .slots
+                    .iter_mut()
+                    .find_map(|s| s.as_mut().filter(|s| s.from == plan.from && s.to == plan.to))
+                {
+                    slot.last_used = tick;
+                    if is_collapsed {
+                        slot.consecutive_collapses = slot.consecutive_collapses.saturating_add(1);
+                        if slot.consecutive_collapses >= COLLAPSE_THRESHOLD {
+                            // Drop shadow bytes and bypass diffing briefly for genuinely dynamic buffers.
+                            slot.shadow = Vec::new();
+                            slot.skip_until = tick.wrapping_add(BYPASS_CALLS);
+                            slot.consecutive_collapses = 0;
+                        } else {
+                            apply_plan_to_shadow(&mut slot.shadow, &mut plan);
+                        }
                     } else {
+                        slot.consecutive_collapses = 0;
                         apply_plan_to_shadow(&mut slot.shadow, &mut plan);
                     }
-                } else {
-                    slot.consecutive_collapses = 0;
-                    apply_plan_to_shadow(&mut slot.shadow, &mut plan);
+                } else if let Some(seed) = plan.full_seed.take() {
+                    evicts = cache.insert_seed(plan.from, plan.to, seed);
                 }
-            } else if let Some(seed) = plan.full_seed.take() {
-                evicts = cache.insert_seed(plan.from, plan.to, seed);
+            } else {
+                // Clean diff resets collapse streak.
+                if let Some(slot) = cache
+                    .slots
+                    .iter_mut()
+                    .find_map(|s| s.as_mut().filter(|s| s.from == plan.from && s.to == plan.to))
+                {
+                    slot.consecutive_collapses = 0;
+                }
             }
-        } else {
-            // Clean diff resets collapse streak.
-            let mut cache = STATE.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(slot) = cache
-                .slots
-                .iter_mut()
-                .find_map(|s| s.as_mut().filter(|s| s.from == plan.from && s.to == plan.to))
-            {
-                slot.consecutive_collapses = 0;
-            }
+            publish_bounds(&cache);
         }
         let calls = STATS[0].fetch_add(1, Ordering::Relaxed) + 1;
         if is_full {
@@ -4406,6 +4578,75 @@ mod lasting_diff {
             cache.slots.iter().any(|s| s.as_ref().is_some_and(|s| s.from == hot_from)),
             "hot slot must survive a 1-shot burst"
         );
+    }
+
+    #[cfg(test)]
+    pub(super) fn partial_write_invalidates_and_never_drops_b_to_a_check() {
+        let mut cache = Cache::new();
+        let base = 0x3000_0000usize;
+        let len = 32 << 10;
+        let end = base + len;
+
+        // 1. Seed slot with bytes A.
+        cache.tick = 1;
+        assert_eq!(cache.insert_seed(base, end, vec![0xAAu8; len]), 0);
+        assert_eq!(cache.active_bounds(), (base, end, 1));
+
+        // 2. Non-overlapping write MUST leave slot intact.
+        assert!(!cache.invalidate_overlap(end, end + 4096));
+        assert!(!cache.invalidate_overlap(base - 4096, base));
+        assert_eq!(cache.active_bounds(), (base, end, 1));
+
+        // 3. Overlapping partial write (e.g. <8 MiB WriteBack or direct write with B)
+        //    MUST invalidate the cached shadow so returning to A cannot skip the B -> A upload.
+        assert!(cache.invalidate_overlap(base + 4096, base + 8192));
+        assert_eq!(cache.active_bounds(), (usize::MAX, 0, 0));
+        assert!(
+            cache.slots[0].as_ref().is_some_and(|s| s.shadow.is_empty()),
+            "partial overlapping write must clear shadow bytes"
+        );
+
+        // 4. Subsequent full WriteBack with bytes A sees empty shadow -> full upload span.
+        let slot = cache.slots[0].as_ref().unwrap();
+        let needs_full_reseed = slot.shadow.is_empty();
+        assert!(needs_full_reseed);
+
+        // 5. Overlapping resized seed invalidates the narrower slot so it cannot go stale.
+        cache.tick = 2;
+        assert_eq!(cache.insert_seed(base, end, vec![0xAAu8; len]), 0);
+        assert_eq!(cache.active_bounds(), (base, end, 1));
+        cache.tick = 3;
+        let _ = cache.insert_seed(base, end + 4096, vec![0xBBu8; len + 4096]);
+        let narrow_shadow_empty = cache
+            .slots
+            .iter()
+            .flatten()
+            .find(|s| s.from == base && s.to == end)
+            .is_none_or(|s| s.shadow.is_empty());
+        assert!(narrow_shadow_empty, "resized overlapping seed must clear narrower slot");
+
+        // 6. Verify bypass `skip_until` metadata survives partial invalidation.
+        cache.slots[0] = Some(Slot {
+            from: base,
+            to: end,
+            shadow: vec![0xCCu8; 64],
+            last_used: 10,
+            hits: 5,
+            consecutive_collapses: 2,
+            skip_until: 42,
+        });
+        assert!(cache.invalidate_overlap(base, base + 64));
+        let s = cache.slots[0].as_ref().unwrap();
+        assert!(s.shadow.is_empty());
+        assert_eq!(s.skip_until, 42);
+        assert_eq!(s.consecutive_collapses, 0);
+
+        // 7. In-flight diff touching overlapping bytes gets marked invalidated.
+        cache.in_flight = Some((base, end, false));
+        assert!(!cache.invalidate_overlap(end, end + 128));
+        assert_eq!(cache.in_flight, Some((base, end, false)));
+        assert!(!cache.invalidate_overlap(base + 128, base + 256));
+        assert_eq!(cache.in_flight, Some((base, end, true)));
     }
 }
 
@@ -4514,6 +4755,9 @@ fn written_fallback(address: usize, end: usize, len: usize, start: usize, stop: 
                 && lto - lfrom <= LANE_WRITE_MAX
                 && try_tls_feed_lane(start, lfrom, lto, event, fallback_mask)
             {
+                if pending_diff.is_none() {
+                    lasting_diff::invalidate_overlap(lfrom, lto);
+                }
                 drop(made.take());
                 return;
             }
@@ -4541,6 +4785,9 @@ fn written_fallback(address: usize, end: usize, len: usize, start: usize, stop: 
             return;
         };
         let (start, from, to) = (heap.start, at.max(heap.start), end.min(heap.end));
+        if pending_diff.is_none() && from < to {
+            lasting_diff::invalidate_overlap(from, to);
+        }
         // The range that wants upload memory, and where it begins.
         let mut wanted: Option<(UploadWant, usize)> = None;
         let staging_epoch = STAGING_EPOCH.load(Ordering::Relaxed) & 1;
@@ -6323,6 +6570,11 @@ mod tests {
     #[test]
     fn lasting_diff_slru_protects_hot_slot_and_caps_memory() {
         lasting_diff::cache_eviction_and_hot_protection_check();
+    }
+
+    #[test]
+    fn lasting_diff_partial_and_direct_writes_invalidate_overlap() {
+        lasting_diff::partial_write_invalidates_and_never_drops_b_to_a_check();
     }
 
     #[test]

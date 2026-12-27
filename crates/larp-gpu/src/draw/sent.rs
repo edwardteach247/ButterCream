@@ -47,6 +47,13 @@ pub(super) struct Sent {
     pub(super) words: [Vec<Vec<u32>>; 2],
     /// Last `barriers::cbv_write_barrier_epoch()` observed per bind point (`0=gfx, 1=cmp`).
     pub(super) cbv_epoch: [u64; 2],
+    /// Root descriptor slots (`param < 64`) modified by MDEI `ExecuteIndirect(N)` and
+    /// cleared from `kinds[c]` (so subsequent shaders using `param` always rebind fresh),
+    /// while preserving `draws[n - 1]`'s live GPU VA in `values[c][p]`. When a writable
+    /// barrier occurs before `Set*RootSignature` or a rebind of `param`, `rebind_cbvs_cold`
+    /// rebinds these hardware-live slots so D3D12 never emits `id=1003`.
+    pub(super) mdei_clobbered_cbv: [u64; 2],
+    pub(super) mdei_clobbered_srv: [u64; 2],
     pub(super) mdei_capture: MdeiRootCapture,
 }
 
@@ -62,6 +69,8 @@ impl Default for Sent {
             inline_consts: [[InlineConst::default(); SENT_CONST_SLOTS]; 2],
             words: Default::default(),
             cbv_epoch: [0; 2],
+            mdei_clobbered_cbv: [0; 2],
+            mdei_clobbered_srv: [0; 2],
             mdei_capture_active: false,
             mdei_capture: MdeiRootCapture::default(),
         }
@@ -1197,6 +1206,8 @@ impl Sent {
         if !self.extra[c].is_empty() {
             self.extra[c].iter_mut().for_each(|e| e.0 = 0);
         }
+        self.mdei_clobbered_cbv[c] = 0;
+        self.mdei_clobbered_srv[c] = 0;
         self.cbv_epoch[c] = crate::barriers::cbv_write_barrier_epoch();
     }
 
@@ -1262,6 +1273,60 @@ impl Sent {
         for (idx, &(k, val)) in self.extra[c].iter().enumerate() {
             if (k == cbv_k || k == srv_k || k == tbl_k) && val != 0 && val != u64::MAX {
                 bind_one(k, (SENT_INLINE + idx) as u32, val);
+            }
+        }
+        let mut stale_cbv = self.mdei_clobbered_cbv[c];
+        while stale_cbv != 0 {
+            let p = stale_cbv.trailing_zeros() as usize;
+            stale_cbv &= stale_cbv - 1;
+            let val = self.values[c][p];
+            if val != 0 && val != u64::MAX {
+                bind_one(cbv_k, p as u32, val);
+            }
+        }
+        let mut stale_srv = self.mdei_clobbered_srv[c];
+        while stale_srv != 0 {
+            let p = stale_srv.trailing_zeros() as usize;
+            stale_srv &= stale_srv - 1;
+            let val = self.values[c][p];
+            if val != 0 && val != u64::MAX {
+                bind_one(srv_k, p as u32, val);
+            }
+        }
+    }
+
+    /// Invalidates a root descriptor modified by MDEI `ExecuteIndirect(N)` while
+    /// keeping `last_va` (held alive by `list`) available to `rebind_cbvs_cold` so
+    /// subsequent draws/dispatches on the same root signature that omit `param`
+    /// never trigger `D3D12_DEBUG id=1003` on a stale slab binding.
+    #[inline]
+    pub(super) fn forget_mdei_desc(
+        &mut self,
+        compute: bool,
+        param: u32,
+        desc_kind: u8,
+        last_va: u64,
+    ) {
+        self.forget(compute, param);
+        let p = param as usize;
+        if p < SENT_INLINE && last_va != 0 && last_va != u64::MAX {
+            let c = usize::from(compute);
+            let bit = 1u64 << p;
+            match desc_kind {
+                crate::indirect::MDEI_DESC_CBV => {
+                    self.values[c][p] = last_va;
+                    self.mdei_clobbered_cbv[c] |= bit;
+                    self.mdei_clobbered_srv[c] &= !bit;
+                }
+                crate::indirect::MDEI_DESC_SRV => {
+                    self.values[c][p] = last_va;
+                    self.mdei_clobbered_srv[c] |= bit;
+                    self.mdei_clobbered_cbv[c] &= !bit;
+                }
+                _ => {
+                    self.mdei_clobbered_cbv[c] &= !bit;
+                    self.mdei_clobbered_srv[c] &= !bit;
+                }
             }
         }
     }
@@ -1345,6 +1410,9 @@ impl Sent {
             }
             self.kinds[c][p] = k;
             self.values[c][p] = value;
+            let clear = !(1u64 << p);
+            self.mdei_clobbered_cbv[c] &= clear;
+            self.mdei_clobbered_srv[c] &= clear;
             tablefill_add(if table { N::RootTables } else { N::RootViews }, 1);
             return true;
         }
@@ -1918,6 +1986,9 @@ impl Sent {
         };
         if p < SENT_INLINE {
             self.kinds[c][p] = k;
+            let clear = !(1u64 << p);
+            self.mdei_clobbered_cbv[c] &= clear;
+            self.mdei_clobbered_srv[c] &= clear;
         } else {
             let idx = p - SENT_INLINE;
             let extra = &mut self.extra[c];
@@ -1936,5 +2007,57 @@ impl Sent {
                 l.SetGraphicsRoot32BitConstants(param, count, values[start..].as_ptr().cast(), start as u32);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mdei_clobbered_descriptors_persist_until_rebind_or_begin() {
+        let mut sent = Sent::default();
+        assert_eq!(sent.mdei_clobbered_cbv, [0, 0]);
+        assert_eq!(sent.mdei_clobbered_srv, [0, 0]);
+
+        // Seed compute root slots 2 (CBV), 5 (SRV), 9 (UAV).
+        assert!(sent.record_arg(true, 2, Arg::Cbv, 0x1000_0100));
+        assert!(sent.record_arg(true, 5, Arg::Srv, 0x2000_0200));
+        assert!(sent.record_arg(true, 9, Arg::Uav, 0x3000_0300));
+
+        // Simulate MDEI ExecuteIndirect(N) ending with new VAs on params 2, 5, and 9.
+        sent.forget_mdei_desc(true, 2, crate::indirect::MDEI_DESC_CBV, 0x1000_0900);
+        sent.forget_mdei_desc(true, 5, crate::indirect::MDEI_DESC_SRV, 0x2000_0900);
+        sent.forget_mdei_desc(true, 9, crate::indirect::MDEI_DESC_UAV, 0x3000_0900);
+
+        // `kinds` MUST be cleared so subsequent shaders using 2/5/9 rebind fresh.
+        assert_eq!(sent.kinds[1][2], 0);
+        assert_eq!(sent.kinds[1][5], 0);
+        assert_eq!(sent.kinds[1][9], 0);
+        // Live `draws[n - 1]` VAs stay in `values` for `rebind_cbvs_cold` (CBV/SRV only;
+        // UAVs are `DATA_VOLATILE` and never tracked for `id=1003`).
+        assert_eq!(sent.values[1][2], 0x1000_0900);
+        assert_eq!(sent.values[1][5], 0x2000_0900);
+        assert_eq!(sent.mdei_clobbered_cbv[1], 1u64 << 2);
+        assert_eq!(sent.mdei_clobbered_srv[1], 1u64 << 5);
+        assert_eq!(sent.mdei_clobbered_cbv[0], 0);
+        assert_eq!(sent.mdei_clobbered_srv[0], 0);
+
+        // Rebinding param 2 clears only bit 2 and records the fresh slot.
+        assert!(sent.record_arg(true, 2, Arg::Cbv, 0x4000_0000));
+        assert_eq!(sent.mdei_clobbered_cbv[1], 0);
+        assert_eq!(sent.mdei_clobbered_srv[1], 1u64 << 5);
+        assert_eq!(sent.values[1][2], 0x4000_0000);
+
+        // Switching compute root signature (`begin(true)`) clears remaining masks.
+        sent.begin(true);
+        assert_eq!(sent.mdei_clobbered_cbv[1], 0);
+        assert_eq!(sent.mdei_clobbered_srv[1], 0);
+
+        // Zero / sentinel VAs are ignored cleanly without latching stale bits.
+        sent.forget_mdei_desc(false, 3, crate::indirect::MDEI_DESC_CBV, 0);
+        sent.forget_mdei_desc(false, 4, crate::indirect::MDEI_DESC_SRV, u64::MAX);
+        assert_eq!(sent.mdei_clobbered_cbv[0], 0);
+        assert_eq!(sent.mdei_clobbered_srv[0], 0);
     }
 }

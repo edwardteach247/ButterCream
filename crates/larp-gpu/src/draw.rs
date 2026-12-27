@@ -11700,8 +11700,8 @@ impl State {
                                 *dst = val;
                             }
                         }
-                        crate::host::cmd_sink::ListRecorder::new(list)
-                            .set_compute_root_32bit_constants(param, &vals, 0);
+                        // SAFETY: open list with `pipe.cs_root` bound (`dispatch_expanded_mesh*_with_epoch`).
+                        unsafe { self.sent.constants(list, true, param, &vals) };
                     }
                     for &(slot, param) in &stage.root_cbvs {
                         let gpu = if larp_shader::emit::is_direct_constant_slot(slot) {
@@ -11723,19 +11723,16 @@ impl State {
                         let Some(gpu) = gpu else {
                             return false;
                         };
-                        crate::host::cmd_sink::ListRecorder::new(list)
-                            .set_compute_root_cbv(param, gpu);
+                        // SAFETY: open list with `pipe.cs_root` bound; live 256B-aligned CBV VA.
+                        unsafe { self.sent.set(list, true, param, Arg::Cbv, gpu) };
                     }
                     if let Some(param) = stage.tables_param
                         && let Some((arg, handle)) = list_view
                     {
-                        let rec = crate::host::cmd_sink::ListRecorder::new(list);
+                        // SAFETY: open list with `pipe.cs_root` bound; live descriptor handle / SRV VA.
                         match arg {
-                            Arg::Table => rec.set_compute_root_descriptor_table(
-                                param,
-                                D3D12_GPU_DESCRIPTOR_HANDLE { ptr: handle },
-                            ),
-                            Arg::Srv => rec.set_compute_root_srv(param, handle),
+                            Arg::Table => unsafe { self.sent.set_table(list, true, param, handle) },
+                            Arg::Srv => unsafe { self.sent.set_srv(list, true, param, handle) },
                             _ => {}
                         }
                     }
@@ -11746,8 +11743,8 @@ impl State {
                         else {
                             return false;
                         };
-                        crate::host::cmd_sink::ListRecorder::new(list)
-                            .set_compute_root_srv(param, gpu);
+                        // SAFETY: open list with `pipe.cs_root` bound; live SRV VA.
+                        unsafe { self.sent.set_srv(list, true, param, gpu) };
                     }
                     if let Some(param) = stage.shifts_param {
                         let Some(gpu) = self
@@ -11756,8 +11753,8 @@ impl State {
                         else {
                             return false;
                         };
-                        crate::host::cmd_sink::ListRecorder::new(list)
-                            .set_compute_root_srv(param, gpu);
+                        // SAFETY: open list with `pipe.cs_root` bound; live SRV VA.
+                        unsafe { self.sent.set_srv(list, true, param, gpu) };
                     }
                     for &(slot, param) in &stage.root_srvs {
                         let gpu = if larp_shader::emit::is_direct_constant_slot(slot) {
@@ -11777,14 +11774,14 @@ impl State {
                         let Some(gpu) = gpu else {
                             return false;
                         };
-                        crate::host::cmd_sink::ListRecorder::new(list)
-                            .set_compute_root_srv(param, gpu);
+                        // SAFETY: open list with `pipe.cs_root` bound; live SRV VA.
+                        unsafe { self.sent.set_srv(list, true, param, gpu) };
                     }
                     for &(slot, param) in &stage.root_uavs {
                         if slot == larp_shader::emit::SLOT_FAULTS {
                             if let Some(ref m) = memory {
-                                crate::host::cmd_sink::ListRecorder::new(list)
-                                    .set_compute_root_uav(param, m.faults);
+                                // SAFETY: open list with `pipe.cs_root` bound; live faults UAV VA.
+                                unsafe { self.sent.set(list, true, param, Arg::Uav, m.faults) };
                             }
                             continue;
                         }
@@ -11796,6 +11793,9 @@ impl State {
                             return false;
                         }
                     }
+                    // Rebind any `DATA_STATIC_WHILE_SET_AT_EXECUTE` compute root slots if
+                    // `root_uav` / `refresh` / `upload_view` emitted a writable barrier above.
+                    self.sent.sync_cbvs(list, true);
                     true
     }
 

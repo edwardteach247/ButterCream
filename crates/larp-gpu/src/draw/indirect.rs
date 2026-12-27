@@ -1635,6 +1635,10 @@ impl State {
                 };
                 crate::host::direct_recorder::record_qi_elided(1);
                 crate::barriers::raytracing_uav_sync(list);
+                // Rebind active `DATA_STATIC_WHILE_SET_AT_EXECUTE` root descriptors after
+                // `rt_order.before` / `raytracing_uav_sync` barriers before `ExecuteIndirect`
+                // (`D3D12_DEBUG id=1003`).
+                self.sent.sync_cbvs(list, true);
                 list.keep(ser.sbt_resource());
                 // SAFETY: open list; title RayGen compute root signature and root args were
                 // rebound by `self.bind(list, p, true)` after `IndirectRaysConverter` ran;
@@ -1869,6 +1873,7 @@ impl State {
         }
         if !rt_synced_before {
             crate::barriers::raytracing_uav_sync(list);
+            self.sent.sync_cbvs(list, true);
             // GH #10F: `in_flight()` stops scanning backward at `BARRIER`, so re-emit
             // the DRED program marker after `raytracing_uav_sync` before `DispatchRays`
             // (zero cost when `!dred_on()`).
