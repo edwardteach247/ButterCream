@@ -266,14 +266,15 @@ impl HeapMirrorPool {
                     .name(format!("larp-heap-mirror-{i}"))
                     .spawn(move || {
                         crate::host::frame_thread();
-                        // Match `larp-heap-pass` (`THREAD_PRIORITY_ABOVE_NORMAL`) so helpers
-                        // aren't starved by recording threads while `larp-heap-pass` waits on them.
+                        // Match `larp-drain-mirror-*` and RAGE recording workers (`THREAD_PRIORITY_HIGHEST`)
+                        // so helpers aren't preempted while MMCSS `larp-submit` waits on `larp-heap-pass`
+                        // or `HeapMirrorPool::run` during `heap_catch_up_for_submit`.
                         #[cfg(windows)]
                         unsafe {
                             use windows_sys::Win32::System::Threading::{
-                                GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+                                GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
                             };
-                            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+                            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
                         }
                         let mut seen = 0u64;
                         loop {
@@ -500,6 +501,107 @@ pub(super) static ASYNC_HEAP_LAST_HEAP: std::sync::atomic::AtomicUsize = std::sy
 
 pub(super) type PendingHeapRefresh = (u64, u64, std::sync::Arc<crate::host::HeapPassSpans>);
 
+/// Spin budget before entering `worker.done_cond.wait` when `larp-heap-pass` is
+/// nearly done (matches `reclaim_and_wait_helpers` and `run_parallel_raw`).
+const ASYNC_HEAP_SPIN_ITERS: usize = 256;
+
+/// Stage 0 counters for `wait_async_heap_pass_for_submit` / `heap_catch_up_for_submit`
+/// so `Place::Lock` latency splits cleanly across `done_cond`, `apply_refresh`, and
+/// `catch_up` (`drain`, `mirror`, `replace`, `refresh`).
+static HEAP_WAIT_CALLS: AtomicU64 = AtomicU64::new(0);
+static HEAP_WAIT_SPIN_HITS: AtomicU64 = AtomicU64::new(0);
+static HEAP_WAIT_COND_WAITS: AtomicU64 = AtomicU64::new(0);
+static HEAP_WAIT_DONE_US: AtomicU64 = AtomicU64::new(0);
+static HEAP_WAIT_APPLY_US: AtomicU64 = AtomicU64::new(0);
+static HEAP_WAIT_CATCHUP_US: AtomicU64 = AtomicU64::new(0);
+static HEAP_CATCHUP_CALLS: AtomicU64 = AtomicU64::new(0);
+static HEAP_CATCHUP_EMPTY: AtomicU64 = AtomicU64::new(0);
+static HEAP_CATCHUP_SLOTS: AtomicU64 = AtomicU64::new(0);
+static HEAP_CATCHUP_PAR: AtomicU64 = AtomicU64::new(0);
+static HEAP_CATCHUP_DRAIN_US: AtomicU64 = AtomicU64::new(0);
+static HEAP_CATCHUP_MIRROR_US: AtomicU64 = AtomicU64::new(0);
+static HEAP_CATCHUP_REPLACE_US: AtomicU64 = AtomicU64::new(0);
+static HEAP_CATCHUP_REFRESH_US: AtomicU64 = AtomicU64::new(0);
+static HEAP_WAIT_LAST_LOG_MS: AtomicU64 = AtomicU64::new(0);
+static HEAP_WAIT_EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
+#[inline]
+fn maybe_log_heap_wait_stats(now: std::time::Instant) {
+    let calls = HEAP_WAIT_CALLS.load(Ordering::Relaxed);
+    if calls == 0 || (calls & 255) != 0 {
+        return;
+    }
+    let epoch = *HEAP_WAIT_EPOCH.get_or_init(|| now);
+    let now_ms = now.saturating_duration_since(epoch).as_millis() as u64;
+    let prev = HEAP_WAIT_LAST_LOG_MS.load(Ordering::Relaxed);
+    if now_ms.saturating_sub(prev) < 5_000 {
+        return;
+    }
+    if HEAP_WAIT_LAST_LOG_MS
+        .compare_exchange(prev, now_ms, Ordering::AcqRel, Ordering::Relaxed)
+        .is_err()
+    {
+        return;
+    }
+    tracing::info!(
+        calls,
+        spin_hits = HEAP_WAIT_SPIN_HITS.load(Ordering::Relaxed),
+        cond_waits = HEAP_WAIT_COND_WAITS.load(Ordering::Relaxed),
+        done_ms = HEAP_WAIT_DONE_US.load(Ordering::Relaxed) as f64 / 1000.0,
+        apply_ms = HEAP_WAIT_APPLY_US.load(Ordering::Relaxed) as f64 / 1000.0,
+        catchup_ms = HEAP_WAIT_CATCHUP_US.load(Ordering::Relaxed) as f64 / 1000.0,
+        catchup_calls = HEAP_CATCHUP_CALLS.load(Ordering::Relaxed),
+        catchup_empty = HEAP_CATCHUP_EMPTY.load(Ordering::Relaxed),
+        catchup_slots = HEAP_CATCHUP_SLOTS.load(Ordering::Relaxed),
+        catchup_par = HEAP_CATCHUP_PAR.load(Ordering::Relaxed),
+        drain_ms = HEAP_CATCHUP_DRAIN_US.load(Ordering::Relaxed) as f64 / 1000.0,
+        mirror_ms = HEAP_CATCHUP_MIRROR_US.load(Ordering::Relaxed) as f64 / 1000.0,
+        replace_ms = HEAP_CATCHUP_REPLACE_US.load(Ordering::Relaxed) as f64 / 1000.0,
+        refresh_ms = HEAP_CATCHUP_REFRESH_US.load(Ordering::Relaxed) as f64 / 1000.0,
+        "heap_wait: submit-side async heap pass breakdown"
+    );
+}
+
+#[inline]
+pub(super) fn completed_heap_matches(completed_heap: usize, last_heap: usize) -> bool {
+    last_heap != 0 && completed_heap == last_heap
+}
+
+#[inline]
+pub(super) fn spin_wait_completed(completed: &AtomicU64, need_stamp: u64, max_iters: usize) -> bool {
+    for _ in 0..max_iters {
+        if completed.load(Ordering::Acquire) >= need_stamp {
+            return true;
+        }
+        std::hint::spin_loop();
+    }
+    completed.load(Ordering::Acquire) >= need_stamp
+}
+
+/// Drains every pending refresh slot with `stamp <= need_stamp` in ascending
+/// stamp order while preserving any newer pre-kicked refresh (`stamp > need_stamp`).
+#[inline]
+pub(super) fn drain_pending_refreshes<T>(
+    pending_refresh: &mut [Option<(u64, u64, T)>; 2],
+    need_stamp: u64,
+) -> ([Option<(u64, u64, T)>; 2], usize) {
+    let mut taken: [Option<(u64, u64, T)>; 2] = [None, None];
+    let mut n = 0usize;
+    for slot in pending_refresh {
+        if slot.as_ref().is_some_and(|(s, _, _)| *s <= need_stamp) {
+            taken[n] = slot.take();
+            n += 1;
+        }
+    }
+    if n == 2
+        && let (Some((s0, ..)), Some((s1, ..))) = (&taken[0], &taken[1])
+        && s0 > s1
+    {
+        taken.swap(0, 1);
+    }
+    (taken, n)
+}
+
 pub(super) struct AsyncHeapState {
     pub(super) queue: std::collections::VecDeque<(usize, u64, u64)>,
     pub(super) busy: bool,
@@ -510,6 +612,11 @@ pub(super) struct AsyncHeapState {
     /// Last active shader-visible view heap (one owned ref held across frames
     /// for submit-thread `heap_catch_up` and `frame::begin` pre-kick without dangling-pointer hazards).
     pub(super) last_heap: usize,
+    /// Heap address matching `last_heap` that has completed at least one
+    /// `run_heap_pass_core` (`picks.passes >= 1`), proving `heap_catch_up_for_submit`
+    /// can skip its pre-drain `HEAP_PICKS.lock()` with zero ABA risk while `last_heap`
+    /// holds its refcount.
+    pub(super) completed_heap: usize,
 }
 
 #[inline]
@@ -534,20 +641,22 @@ pub(super) fn async_heap_worker() -> Option<&'static AsyncHeapWorker> {
                 completed: 0,
                 pending_refresh: [None, None],
                 last_heap: 0,
+                completed_heap: 0,
             }),
             work_cond: std::sync::Condvar::new(),
             done_cond: std::sync::Condvar::new(),
         }));
         let spawned = std::thread::Builder::new().name("larp-heap-pass".into()).spawn(move || {
-            // Raise `larp-heap-pass` above NORMAL so title recording workers (HIGHEST)
-            // never preempt it and cause priority-inversion stalls when `larp-submit`
-            // (MMCSS Games) joins `wait_async_heap_pass_for_submit` (`dsvk/bandaid` a0dd1ec).
+            // Raise `larp-heap-pass` to `THREAD_PRIORITY_HIGHEST` (matching `larp-drain-mirror-*`
+            // and title recording workers) so RAGE recorders never preempt it and cause
+            // priority-inversion stalls when MMCSS `larp-submit` joins
+            // `wait_async_heap_pass_for_submit` (`dsvk/bandaid` a0dd1ec).
             #[cfg(windows)]
             unsafe {
                 use windows::Win32::System::Threading::{
-                    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+                    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
                 };
-                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
             }
             loop {
                 let (heap_addr, stamp, frame) = {
@@ -576,6 +685,9 @@ pub(super) fn async_heap_worker() -> Option<&'static AsyncHeapWorker> {
                                 pending_refresh_mask(&st.pending_refresh),
                                 Ordering::Release,
                             );
+                            if st.last_heap == heap_addr {
+                                st.completed_heap = heap_addr;
+                            }
                         }
                         if stamp > st.completed {
                             st.completed = stamp;
@@ -700,6 +812,148 @@ pub(crate) fn kick_async_heap_pass_at_frame_begin(frame: u64) {
     }
 }
 
+/// Submit-thread fast path for `LARP_VIEW_PASS_CATCHUP` replacing the double-locked,
+/// allocating `State::heap_catch_up` call inside `wait_async_heap_pass_for_submit`:
+/// - Reuses TLS scratch buffers (`results`, `asks`, `seen_only_held`) with zero steady-state allocs.
+/// - Skips the pre-drain `HEAP_PICKS.lock()` when `known_initialized` proves `picks.passes >= 1`
+///   for the refcounted `st.last_heap` (ABA-safe).
+/// - Mirrors dirty slots completely unlocked (`HeapMirrorPool` when `>= HEAP_PASS_PAR_MIN_SLOTS`).
+/// - Leaves `picks.retired_*` for `larp-heap-pass` to send to `larp-reaper` off the submit thread.
+fn heap_catch_up_for_submit(
+    heap: &crate::descriptor::Heap,
+    host: &crate::descriptor::host::HostHeap,
+    list: &HostList,
+    known_initialized: bool,
+) -> Option<usize> {
+    #[derive(Default)]
+    struct CatchUpScratch {
+        results: Vec<SlotMirror>,
+        asks: Vec<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)>,
+        seen_only_held: crate::host::FastSet<usize>,
+    }
+    thread_local! {
+        static CATCHUP_SCRATCH: std::cell::RefCell<CatchUpScratch> =
+            std::cell::RefCell::new(CatchUpScratch::default());
+    }
+    struct ScratchGuard(CatchUpScratch);
+    impl Drop for ScratchGuard {
+        fn drop(&mut self) {
+            self.0.results.clear();
+            if self.0.results.capacity() > 16_384 {
+                self.0.results.shrink_to(2048);
+            }
+            self.0.asks.clear();
+            if self.0.asks.capacity() > 8_192 {
+                self.0.asks.shrink_to(1024);
+            }
+            self.0.seen_only_held.clear();
+            if self.0.seen_only_held.capacity() > 8_192 {
+                self.0.seen_only_held.shrink_to(1024);
+            }
+            let taken = std::mem::take(&mut self.0);
+            let _ = CATCHUP_SCRATCH.try_with(|c| {
+                if let Ok(mut slot) = c.try_borrow_mut() {
+                    *slot = taken;
+                }
+            });
+        }
+    }
+
+    let _zone = larp_tracy::zone_fine!("heap_wait: catch_up");
+    let t0 = std::time::Instant::now();
+    let slots = if known_initialized {
+        let _drain_zone = larp_tracy::zone_fine!("heap_catchup: drain");
+        host.buffer_changes()
+    } else {
+        let _drain_zone = larp_tracy::zone_fine!("heap_catchup: drain");
+        let kept = larp_tracy::lock_mutex(&HEAP_PICKS, larp_tracy::location!("lock wait: HEAP_PICKS"));
+        let Some(picks) = kept.as_ref().and_then(|m| m.get(&(std::ptr::from_ref(host) as usize))) else {
+            return None;
+        };
+        if picks.passes == 0 {
+            return None;
+        }
+        host.buffer_changes()
+    };
+    let t_after_drain = std::time::Instant::now();
+    HEAP_CATCHUP_DRAIN_US.fetch_add(t_after_drain.saturating_duration_since(t0).as_micros() as u64, Ordering::Relaxed);
+    HEAP_CATCHUP_CALLS.fetch_add(1, Ordering::Relaxed);
+    if slots.is_empty() {
+        HEAP_CATCHUP_EMPTY.fetch_add(1, Ordering::Relaxed);
+        return Some(0);
+    }
+    HEAP_CATCHUP_SLOTS.fetch_add(slots.len() as u64, Ordering::Relaxed);
+
+    let mut guard = ScratchGuard(CATCHUP_SCRATCH.with(|c| std::mem::take(&mut *c.borrow_mut())));
+    let CatchUpScratch { results, asks, seen_only_held } = &mut guard.0;
+    results.clear();
+    {
+        let _mirror_zone = larp_tracy::zone_fine!("heap_catchup: mirror");
+        if slots.len() >= HEAP_PASS_PAR_MIN_SLOTS && heap_pass_parallel_enabled() {
+            HEAP_CATCHUP_PAR.fetch_add(1, Ordering::Relaxed);
+            results.resize_with(slots.len(), || SlotMirror::Replace { picked: None, retry: false });
+            HeapMirrorPool::get().run(heap, host, &slots, results);
+        } else {
+            results.reserve(slots.len());
+            let _walk = crate::descriptor::host::HeapPassWalk::enter();
+            let _retire_batch = crate::descriptor::host::batch_retire_guard();
+            for &index in &slots {
+                results.push(mirror_heap_slot(heap, host, index));
+            }
+        }
+    }
+    let t_after_mirror = std::time::Instant::now();
+    HEAP_CATCHUP_MIRROR_US.fetch_add(
+        t_after_mirror.saturating_duration_since(t_after_drain).as_micros() as u64,
+        Ordering::Relaxed,
+    );
+
+    asks.clear();
+    seen_only_held.clear();
+    {
+        let _replace_zone = larp_tracy::zone_fine!("heap_catchup: replace");
+        let mut kept = larp_tracy::lock_mutex(&HEAP_PICKS, larp_tracy::location!("lock wait: HEAP_PICKS"));
+        if let Some(picks) = kept.as_mut().and_then(|m| m.get_mut(&(std::ptr::from_ref(host) as usize))) {
+            debug_assert!(!known_initialized || picks.passes > 0);
+            for (&index, outcome) in slots.iter().zip(results.drain(..)) {
+                let SlotMirror::Replace { picked: now, retry } = outcome else {
+                    continue;
+                };
+                if retry {
+                    picks.retry.push(index);
+                }
+                if let Some((shadow, from, to)) = now.as_ref().and_then(|p| p.copy.as_ref()) {
+                    if shadow.only_held() {
+                        if seen_only_held.insert(std::sync::Arc::as_ptr(shadow) as usize) {
+                            asks.push((shadow.clone(), *from, *to));
+                        }
+                    } else {
+                        asks.push((shadow.clone(), *from, *to));
+                    }
+                }
+                picks.replace(index, now);
+            }
+        }
+    }
+    let t_after_replace = std::time::Instant::now();
+    HEAP_CATCHUP_REPLACE_US.fetch_add(
+        t_after_replace.saturating_duration_since(t_after_mirror).as_micros() as u64,
+        Ordering::Relaxed,
+    );
+
+    {
+        let _refresh_zone = larp_tracy::zone_fine!("heap_catchup: refresh");
+        for (shadow, from, to) in asks.drain(..) {
+            shadow.refresh(list, from, to - from, Ask::sized(Who::HeapViews, to - from));
+        }
+    }
+    HEAP_CATCHUP_REFRESH_US.fetch_add(
+        t_after_replace.elapsed().as_micros() as u64,
+        Ordering::Relaxed,
+    );
+    Some(slots.len())
+}
+
 /// Ensures any off-thread `HeapPass` up through `need_stamp` has completed
 /// before `Host::submit` plans/executes a submission whose lists bound the
 /// view heap, and attaches the pass's buffer-copy refreshes to `target`.
@@ -717,28 +971,30 @@ pub(crate) fn wait_async_heap_pass_for_submit(need_stamp: u64, target: &HostList
         return;
     };
     let _zone = larp_tracy::zone_fine!("submit: wait async heap pass");
-    let (pending, catchup_heap) = {
+    HEAP_WAIT_CALLS.fetch_add(1, Ordering::Relaxed);
+    let t_enter = std::time::Instant::now();
+    if ASYNC_HEAP_COMPLETED.load(Ordering::Acquire) < need_stamp {
+        if spin_wait_completed(&ASYNC_HEAP_COMPLETED, need_stamp, ASYNC_HEAP_SPIN_ITERS) {
+            HEAP_WAIT_SPIN_HITS.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    let (pending, catchup_heap, completed_heap_matches_last) = {
+        let _wait_zone = larp_tracy::zone_fine!("heap_wait: done_cond");
         let mut st = worker.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut waited = false;
         while st.completed < need_stamp {
+            waited = true;
             st = worker.done_cond.wait(st).unwrap_or_else(|e| e.into_inner());
+        }
+        if waited {
+            HEAP_WAIT_COND_WAITS.fetch_add(1, Ordering::Relaxed);
         }
         // Drain every pending refresh with `stamp <= need_stamp` while preserving any
         // newer frame's pre-kicked refresh (`stamp > need_stamp`) in its double-buffer slot!
-        let mut taken: [Option<PendingHeapRefresh>; 2] = [None, None];
-        let mut n = 0usize;
-        for slot in &mut st.pending_refresh {
-            if slot.as_ref().is_some_and(|(s, _, _)| *s <= need_stamp) {
-                taken[n] = slot.take();
-                n += 1;
-            }
+        let (taken, n) = drain_pending_refreshes(&mut st.pending_refresh, need_stamp);
+        if n != 0 {
+            ASYNC_HEAP_PENDING_MASK.store(pending_refresh_mask(&st.pending_refresh), Ordering::Release);
         }
-        if n == 2
-            && let (Some((s0, ..)), Some((s1, ..))) = (&taken[0], &taken[1])
-            && s0 > s1
-        {
-            taken.swap(0, 1);
-        }
-        ASYNC_HEAP_PENDING_MASK.store(pending_refresh_mask(&st.pending_refresh), Ordering::Release);
         let heap = if view_pass_catchup_enabled()
             && st.last_heap != 0
             && crate::descriptor::host::any_buffer_changes()
@@ -748,11 +1004,26 @@ pub(crate) fn wait_async_heap_pass_for_submit(need_stamp: u64, target: &HostList
         } else {
             0
         };
-        (taken, heap)
+        let initialized = heap != 0 && completed_heap_matches(st.completed_heap, heap);
+        (taken, heap, initialized)
     };
-    for item in pending.into_iter().flatten() {
-        let (_, frame, spans) = item;
-        apply_heap_pass_refresh(target, &spans, frame);
+    let t_after_done = std::time::Instant::now();
+    HEAP_WAIT_DONE_US.fetch_add(t_after_done.saturating_duration_since(t_enter).as_micros() as u64, Ordering::Relaxed);
+    let mut had_pending = false;
+    {
+        let _apply_zone = larp_tracy::zone_fine!("heap_wait: apply_refresh");
+        for item in pending.into_iter().flatten() {
+            had_pending = true;
+            let (_, frame, spans) = item;
+            apply_heap_pass_refresh(target, &spans, frame);
+        }
+    }
+    let t_after_apply = std::time::Instant::now();
+    if had_pending {
+        HEAP_WAIT_APPLY_US.fetch_add(
+            t_after_apply.saturating_duration_since(t_after_done).as_micros() as u64,
+            Ordering::Relaxed,
+        );
     }
     if catchup_heap != 0 {
         let heap_this = catchup_heap as This;
@@ -760,10 +1031,12 @@ pub(crate) fn wait_async_heap_pass_for_submit(need_stamp: u64, target: &HostList
         if let Some(host) = heap.host()
             && host.has_buffer_changes()
         {
-            State::heap_catch_up(heap, host, target, true);
+            heap_catch_up_for_submit(heap, host, target, completed_heap_matches_last);
         }
         crate::descriptor::release_heap(heap_this);
+        HEAP_WAIT_CATCHUP_US.fetch_add(t_after_apply.elapsed().as_micros() as u64, Ordering::Relaxed);
     }
+    maybe_log_heap_wait_stats(t_after_apply);
 }
 
 pub(super) fn apply_heap_pass_refresh(list: &HostList, spans: &std::sync::Arc<crate::host::HeapPassSpans>, frame: u64) {
@@ -2565,6 +2838,10 @@ impl Picks {
                 if shadow.has_direct() {
                     shadow.mark_in_heap_spans();
                     direct_bufobjs.push(shadow.clone());
+                } else if shadow.tracks_inflight() {
+                    // Pre-mark on `larp-heap-pass` while the span is warm in L1/L2
+                    // so `mark_heap_spans_slow` on `larp-submit` skips `SeqCst` stores.
+                    shadow.mark_in_heap_spans();
                 }
                 if let Some(object) = shadow.uploaded_object() {
                     uploaded.push(object.clone());
@@ -2634,4 +2911,57 @@ pub(super) fn meets(joined: &[(u64, u64)], (start, end): (u64, u64)) -> bool {
     // their ends too.
     let k = joined.partition_point(|r| r.1 <= start);
     joined.get(k).is_some_and(|r| r.0 < end)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn completed_heap_matches_requires_nonzero_exact_match() {
+        assert!(!completed_heap_matches(0, 0));
+        assert!(!completed_heap_matches(0x1000, 0));
+        assert!(!completed_heap_matches(0, 0x1000));
+        assert!(!completed_heap_matches(0x1000, 0x2000));
+        assert!(completed_heap_matches(0x1000, 0x1000));
+    }
+
+    #[test]
+    fn spin_wait_completed_observes_immediate_and_concurrent_progress() {
+        let stamp = AtomicU64::new(5);
+        assert!(spin_wait_completed(&stamp, 5, 4));
+        assert!(spin_wait_completed(&stamp, 4, 0));
+        assert!(!spin_wait_completed(&stamp, 6, 8));
+
+        let shared = std::sync::Arc::new(AtomicU64::new(1));
+        let tx = std::sync::Arc::clone(&shared);
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            tx.store(2, Ordering::Release);
+        });
+        // Even if the short spin budget expires, waiting on the mutex/condvar finishes safely.
+        let _ = spin_wait_completed(&shared, 2, 16);
+        handle.join().unwrap();
+        assert!(spin_wait_completed(&shared, 2, 1));
+    }
+
+    #[test]
+    fn drain_pending_refreshes_sorts_ascending_and_preserves_newer_slot() {
+        let mut slots = [Some((11u64, 10u64, "newer")), Some((10u64, 9u64, "older"))];
+        let (taken, n) = drain_pending_refreshes(&mut slots, 11);
+        assert_eq!(n, 2);
+        assert_eq!(taken, [Some((10, 9, "older")), Some((11, 10, "newer"))]);
+        assert_eq!(slots, [None, None]);
+
+        let mut slots = [Some((12u64, 11u64, "future")), Some((11u64, 10u64, "cur"))];
+        let (taken, n) = drain_pending_refreshes(&mut slots, 11);
+        assert_eq!(n, 1);
+        assert_eq!(taken, [Some((11, 10, "cur")), None]);
+        assert_eq!(slots, [Some((12, 11, "future")), None]);
+
+        let (taken_empty, n_empty) = drain_pending_refreshes(&mut slots, 11);
+        assert_eq!(n_empty, 0);
+        assert_eq!(taken_empty, [None, None]);
+        assert_eq!(slots, [Some((12, 11, "future")), None]);
+    }
 }

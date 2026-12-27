@@ -30108,6 +30108,7 @@ impl Host {
         if !pending_preludes.is_empty() {
             crate::submitzones::to(crate::submitzones::Place::Preludes);
             self.finish_parallel_preludes(this_submission, pending_preludes, free_prelude_vecs, lists);
+            crate::submitzones::to(crate::submitzones::Place::CardBefore);
         }
         if let Some(tail) = tail {
             tail.close(this_submission, lists);
