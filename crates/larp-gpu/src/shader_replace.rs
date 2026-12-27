@@ -1468,6 +1468,9 @@ fn resolve_folder_source(
     if let Some(dir) = env_dir {
         let dir = PathBuf::from(dir);
         let bundled = is_bundled_folder(Some(&dir), exe);
+        if bundled && !dir.is_dir() {
+            return FolderSource::NoBundledFolder;
+        }
         return FolderSource::Explicit(dir, bundled);
     }
     let Some(exe) = exe else {
@@ -4304,11 +4307,20 @@ mod tests {
         assert!(!is_bundled_folder(Some(Path::new(r"C:\custom\shader-replace")), Some(exe)));
         assert!(!is_bundled_folder(Some(Path::new(r"C:\custom\shader-replace")), None));
 
-        // 0-HLSL (NS3-5.1): missing default shader-replace/ succeeds cleanly as NoBundledFolder,
-        // while an explicit LARP_SHADER_REPLACE path still resolves as Explicit so read() validates it.
+        // 0-HLSL (NS3-5.1): missing default shader-replace/ (including when Launcher/bench/fleet
+        // explicitly passes LARP_SHADER_REPLACE=<exe_dir>/shader-replace) succeeds cleanly as
+        // NoBundledFolder, while a custom non-bundled LARP_SHADER_REPLACE path still resolves as
+        // Explicit so read() validates it loudly.
         let missing_exe = Path::new(r"C:\nonexistent-bc-dir\larp.exe");
         assert_eq!(resolve_folder_source(None, Some(missing_exe)), FolderSource::NoBundledFolder);
         assert_eq!(resolve_folder_source(None, None), FolderSource::NoBundledFolder);
+        assert_eq!(
+            resolve_folder_source(
+                Some(std::ffi::OsStr::new(r"C:\nonexistent-bc-dir\shader-replace")),
+                Some(missing_exe),
+            ),
+            FolderSource::NoBundledFolder,
+        );
         assert_eq!(
             resolve_folder_source(Some(std::ffi::OsStr::new(r"C:\custom\shader-replace")), Some(missing_exe)),
             FolderSource::Explicit(PathBuf::from(r"C:\custom\shader-replace"), false)
