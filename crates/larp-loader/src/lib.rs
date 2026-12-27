@@ -107,8 +107,8 @@ pub use tls::{
 pub use tls_watch::{TlsWatchCounts, tls_watch_counts};
 pub use windows::{
     BindReport, LoadedImage, MissingImport, SlotError, WithTitleDlls, alloc_from_stub_slab,
-    is_large_page_image, load, load_title_dll, load_title_dlls, protect_for_patch,
-    restore_after_patch, restore_size_of_image_at_base,
+    is_large_page_image, load, load_title_dll, load_title_dlls, mapped_image_size,
+    protect_for_patch, restore_after_patch, restore_size_of_image_at_base,
 };
 
 use std::sync::atomic::{AtomicBool, Ordering};

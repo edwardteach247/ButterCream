@@ -30,27 +30,53 @@ pub fn supported() -> bool {
 /// Installs the AVX-512 occlusion detours using RVAs supplied by `larp-titledb`.
 /// Falls back cleanly (leaving the title functions untouched) on CPUs without AVX-512.
 ///
+/// Follows any 5-byte `0xE9 rel32` BOLT `.texthot` trampoline inside
+/// `[base, base + image_len)` so cached BOLT guest PEs detour the relocated hot
+/// body directly (catching both `.text` trampoline callers and rewritten `.texthot`
+/// direct callers).
+///
 /// # Safety
-/// The title image is mapped at `base` and no title threads are executing yet.
-pub unsafe fn install(spec: &OcclusionSpec, base: usize) -> Result<(), String> {
+/// The title image is mapped at `[base, base + image_len)` and no title threads
+/// are executing yet.
+pub unsafe fn install(spec: &OcclusionSpec, base: usize, image_len: usize) -> Result<(), String> {
     if !raster::supported() {
         tracing::info!("hook: software occlusion stays on title code (no AVX-512)");
         return Ok(());
     }
     // SAFETY: caller guarantees mapped image matching `spec` with signature `raster::Cut`.
     raster::set_cutters(spec.cutters.map(|rva| unsafe {
-        let addr = base.wrapping_add(rva);
-        std::mem::transmute::<usize, raster::Cut>(addr)
+        let raw = base.wrapping_add(rva);
+        let resolved = larp_loader::larp_titledb::TitleDb::follow_bolt_trampoline(
+            base, image_len, raw, 5,
+        )
+        .unwrap_or(raw);
+        std::mem::transmute::<usize, raster::Cut>(resolved)
     }));
     let hooks = [
         (&spec.mesh, raster::mesh as *const () as usize),
         (&spec.small, raster::raster_small as *const () as usize),
         (&spec.large, raster::raster_large as *const () as usize),
     ];
+    let mut bolt_trampolines = 0u32;
     for ((function, hook), title) in hooks.into_iter().zip(&TITLE) {
-        let target = base
+        let raw_target = base
             .checked_add(function.rva)
             .ok_or_else(|| "occlusion RVA overflow".to_owned())?;
+        // SAFETY: `[base, base + image_len)` is mapped readable code.
+        let target = match unsafe {
+            larp_loader::larp_titledb::TitleDb::follow_bolt_trampoline(
+                base,
+                image_len,
+                raw_target,
+                function.entry.len(),
+            )
+        } {
+            Some(dest) => {
+                bolt_trampolines += 1;
+                dest
+            }
+            None => raw_target,
+        };
         // SAFETY: caller guarantees mapped image before title execution.
         unsafe {
             larp_loader::detour(
@@ -63,7 +89,10 @@ pub unsafe fn install(spec: &OcclusionSpec, base: usize) -> Result<(), String> {
             .map_err(|e| format!("occlusion detour failed: {e}"))?;
         }
     }
-    tracing::info!("hook: software occlusion accelerated with bit-exact AVX-512");
+    tracing::info!(
+        bolt_trampolines,
+        "hook: software occlusion accelerated with bit-exact AVX-512"
+    );
     Ok(())
 }
 
@@ -766,5 +795,53 @@ mod tests {
                 occlusion::raster_large(list, -4, records, depth, &origin);
             }
         }
+    }
+
+    #[test]
+    fn bolt_trampoline_resolves_relocated_texthot_prologue() {
+        use larp_loader::larp_titledb::{PrologueByte, Subsystem, SymbolEntry, SymbolId, TitleDb};
+
+        let mut img = vec![0x90u8; 0x200];
+        let orig_rva = 0x20usize;
+        let hot_rva = 0x100usize;
+        let rel = (hot_rva as isize - (orig_rva as isize + 5)) as i32;
+        img[orig_rva] = 0xE9;
+        img[orig_rva + 1..orig_rva + 5].copy_from_slice(&rel.to_le_bytes());
+        let entry_bytes = [0x41u8, 0x57, 0x41, 0x56, 0x41, 0x55];
+        img[hot_rva..hot_rva + entry_bytes.len()].copy_from_slice(&entry_bytes);
+
+        let base = img.as_ptr() as usize;
+        // SAFETY: `img` is a valid contiguous buffer of `img.len()` bytes.
+        let dest = unsafe {
+            TitleDb::follow_bolt_trampoline(base, img.len(), base + orig_rva, entry_bytes.len())
+        };
+        assert_eq!(dest, Some(base + hot_rva));
+
+        const MASK: &[PrologueByte] = &[
+            PrologueByte::Exact(0x41),
+            PrologueByte::Exact(0x57),
+            PrologueByte::Exact(0x41),
+            PrologueByte::Exact(0x56),
+            PrologueByte::Exact(0x41),
+            PrologueByte::Exact(0x55),
+        ];
+        let sym = SymbolEntry {
+            id: SymbolId::OcclusionMesh,
+            name: "occlusion_mesh_test",
+            rva: orig_rva as u32,
+            prologue_mask: MASK,
+            subsystem: Subsystem::Graphics,
+        };
+        let db = TitleDb::retail_1_0_2_1();
+        // SAFETY: `[base, base + img.len())` is valid readable memory.
+        assert!(unsafe { db.verify_prologue_in_image(base, img.len(), &sym) }.is_ok());
+
+        // Out-of-image jump must be rejected cleanly.
+        let bad_rel = 0x4000i32;
+        img[orig_rva + 1..orig_rva + 5].copy_from_slice(&bad_rel.to_le_bytes());
+        let bad_dest = unsafe {
+            TitleDb::follow_bolt_trampoline(base, img.len(), base + orig_rva, entry_bytes.len())
+        };
+        assert_eq!(bad_dest, None);
     }
 }

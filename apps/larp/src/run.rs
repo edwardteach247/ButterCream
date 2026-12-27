@@ -515,7 +515,8 @@ pub fn run(
     // untouched title bytes before any hook patches `.text`, emitting Stage 0 telemetry.
     {
         let db = larp_loader::larp_titledb::TitleDb::retail_1_0_2_1();
-        let img_size = image.info().size_of_image as usize;
+        let img_size = larp_loader::mapped_image_size(image.base())
+            .unwrap_or(image.info().size_of_image as usize);
         if hash.eq_ignore_ascii_case(db.build().blake3_hex) {
             for entry in db.entries() {
                 let len = entry.mask_byte_len();
@@ -523,7 +524,7 @@ pub fn run(
                     continue;
                 }
                 // SAFETY: `entry.rva + len <= img_size` inside mapped readable title image.
-                if let Err(err) = unsafe { db.verify_prologue(image.base(), entry) } {
+                if let Err(err) = unsafe { db.verify_prologue_in_image(image.base(), img_size, entry) } {
                     tracing::warn!(symbol = entry.name, rva = format_args!("{:#x}", entry.rva), %err, "titledb: prologue mismatch");
                 }
             }
@@ -642,7 +643,11 @@ pub fn run(
                     ],
                 };
                 // SAFETY: mapped verified retail 1.0.2.1 image; no title thread runs yet.
-                if let Err(why) = unsafe { crate::occlusion::install(&spec, image.base()) } {
+                let true_img_size = larp_loader::mapped_image_size(image.base())
+                    .unwrap_or(image.info().size_of_image as usize);
+                if let Err(why) =
+                    unsafe { crate::occlusion::install(&spec, image.base(), true_img_size) }
+                {
                     tracing::warn!(why, "occlusion: AVX-512 install failed; leaving title occlusion active");
                 }
             }

@@ -1493,6 +1493,85 @@ impl TitleDb {
         res
     }
 
+    /// Follows a 5-byte `jmp rel32` (`0xE9`) BOLT `.texthot` trampoline at `addr`
+    /// when the jump target and its `needed` bytes lie within `[base, base + mapped_len)`.
+    ///
+    /// # Safety
+    /// `[base, base + mapped_len)` must be mapped readable memory.
+    pub unsafe fn follow_bolt_trampoline(
+        base: usize,
+        mapped_len: usize,
+        addr: usize,
+        needed: usize,
+    ) -> Option<usize> {
+        let img_end = base.checked_add(mapped_len)?;
+        if addr < base || addr.checked_add(5)? > img_end {
+            return None;
+        }
+        // SAFETY: `[addr, addr + 5)` lies inside `[base, base + mapped_len)`.
+        let stub = unsafe { std::slice::from_raw_parts(addr as *const u8, 5) };
+        if stub[0] != 0xE9 {
+            return None;
+        }
+        let rel = i32::from_le_bytes([stub[1], stub[2], stub[3], stub[4]]);
+        let dest = addr.checked_add(5)?.checked_add_signed(rel as isize)?;
+        if dest < base || dest.checked_add(needed)? > img_end {
+            return None;
+        }
+        Some(dest)
+    }
+
+    /// Like [`Self::verify_prologue`], but when a cached BOLT guest PE relocated a
+    /// function to `.texthot` leaving a 5-byte `0xE9 rel32` stub at `entry.rva`,
+    /// verifies the exact prologue bytes at the in-image trampoline destination.
+    ///
+    /// # Safety
+    /// `[base, base + mapped_len)` must be mapped readable memory.
+    pub unsafe fn verify_prologue_in_image(
+        &self,
+        base: usize,
+        mapped_len: usize,
+        entry: &SymbolEntry,
+    ) -> Result<PrologueMatch, TitleDbError> {
+        if base == 0 {
+            self.stats.prologue_fail.fetch_add(1, Ordering::Relaxed);
+            return Err(TitleDbError::NullBase(entry.name));
+        }
+        if entry.prologue_mask.is_empty() {
+            self.stats.prologue_fail.fetch_add(1, Ordering::Relaxed);
+            return Err(TitleDbError::EmptyPrologue(entry.name));
+        }
+        let needed = entry.mask_byte_len();
+        let addr = base.checked_add(entry.rva as usize).ok_or_else(|| {
+            self.stats.prologue_fail.fetch_add(1, Ordering::Relaxed);
+            TitleDbError::AddressOverflow(entry.name)
+        })?;
+        // SAFETY: caller guarantees `[base, base + mapped_len)` is mapped readable memory
+        // and `entry.rva + needed <= mapped_len`.
+        let actual = unsafe { std::slice::from_raw_parts(addr as *const u8, needed) };
+        let mut res = verify_prologue_bytes(entry.name, actual, entry.prologue_mask, None);
+        if res.is_err()
+            && entry.prologue_mask.first() != Some(&PrologueByte::Exact(0xE9))
+            && let Some(dest) = unsafe { Self::follow_bolt_trampoline(base, mapped_len, addr, needed) }
+        {
+            // SAFETY: `follow_bolt_trampoline` bounds-checked `[dest, dest + needed)`.
+            let relocated = unsafe { std::slice::from_raw_parts(dest as *const u8, needed) };
+            let reloc_res = verify_prologue_bytes(entry.name, relocated, entry.prologue_mask, None);
+            if reloc_res.is_ok() {
+                res = reloc_res;
+            }
+        }
+        match &res {
+            Ok(_) => {
+                self.stats.prologue_ok.fetch_add(1, Ordering::Relaxed);
+            }
+            Err(_) => {
+                self.stats.prologue_fail.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        res
+    }
+
     /// Pure slice-based variant of [`Self::verify_prologue`] with optional exact
     /// `LARP_TLS_DIRECT` TEB slot offset constraint (e.g. `larp_loader::direct_tls_block_offset()`).
     pub fn verify_prologue_slice(
