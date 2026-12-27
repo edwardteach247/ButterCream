@@ -741,7 +741,9 @@ impl Pending {
             if scratch.texs.capacity() > 256 {
                 scratch.texs = Vec::new();
             }
-            super::graph::count(super::graph::C_SPLITS_KEPT, self.split_texs.len() as u64);
+            if !self.split_texs.is_empty() {
+                super::graph::count(super::graph::C_SPLITS_KEPT, self.split_texs.len() as u64);
+            }
         });
     }
 
@@ -878,14 +880,18 @@ impl Pending {
             if scratch.texs.capacity() > 256 {
                 scratch.texs = Vec::new();
             }
-            super::graph::count(super::graph::C_SPLITS_KEPT, self.split_texs.len() as u64);
+            if !self.split_texs.is_empty() {
+                super::graph::count(super::graph::C_SPLITS_KEPT, self.split_texs.len() as u64);
+            }
         });
     }
 
     /// Moves open `SYNC_SPLIT` End halves directly into `Pending` when they are disjoint
-    /// from all currently buffered resources (respecting exact `poolheap_span` dependencies
+    /// from currently buffered resources (respecting exact `poolheap_span` dependencies
     /// when `LARP_RENDER_GRAPH_SPLIT` is active and never absorbing across a discard),
-    /// so `flush_slow` emits ONE `Barrier()` call instead of two.
+    /// so `flush_slow` emits ONE `Barrier()` call instead of two. When only a subset is
+    /// disjoint, absorbs the disjoint subset into `Pending` (shrinking any pre-flush split
+    /// call) and returns `false` so the conflicting remainder still records strictly first.
     fn try_absorb_splits_into_pending(&mut self) -> bool {
         if !self.has_splits() || self.textures.iter().any(|t| t.discards_contents() || t.flags != 0) {
             return false;
@@ -893,40 +899,62 @@ impl Pending {
         let check_spans = super::graph::on()
             && super::graph::render_graph_split_on()
             && self.split_meta.as_deref().is_some_and(|m| !m.split_tex_spans.is_empty());
-        for (idx, st) in self.split_texs.iter().enumerate() {
-            if check_spans {
+        let mut keep = 0usize;
+        let mut absorbed = 0usize;
+        let mut new_bloom = 0u64;
+        let total = self.split_texs.len();
+        for idx in 0..total {
+            let st = self.split_texs[idx];
+            let st_span = if check_spans {
+                self.split_meta
+                    .as_deref()
+                    .and_then(|m| m.split_tex_spans.get(idx).copied())
+                    .flatten()
+            } else {
+                None
+            };
+            let conflicts = if check_spans {
                 let meta = self.split_meta.as_deref().unwrap();
-                let st_span = meta.split_tex_spans.get(idx).copied().unwrap_or(None);
                 let st_dep = super::graph::ResourceDep::texture(st.resource as usize, st.sub, st_span);
-                if self.textures.iter().any(|t| {
+                self.textures.iter().any(|t| {
                     let t_span = super::graph::lookup_tex_span(t.resource, &meta.res_spans);
                     let t_dep = super::graph::ResourceDep::texture(t.resource as usize, t.sub, t_span);
                     st_dep.conflicts_with(t_dep)
-                }) {
-                    return false;
-                }
+                })
             } else {
                 let bits = ptr_bloom_bits(st.resource);
-                if (self.tex_bloom & bits) == bits
+                (self.tex_bloom & bits) == bits
                     && self
                         .textures
                         .iter()
                         .any(|t| t.resource == st.resource && super::sub_ranges_overlap(t.sub, st.sub))
+            };
+            if conflicts {
+                new_bloom |= ptr_bloom_bits(st.resource);
+                self.split_texs[keep] = st;
+                if let Some(meta) = self.split_meta.as_deref_mut()
+                    && idx < meta.split_tex_spans.len()
                 {
-                    return false;
+                    meta.split_tex_spans[keep] = st_span;
                 }
+                keep += 1;
+            } else {
+                self.tex_bloom |= ptr_bloom_bits(st.resource);
+                self.textures.push(st);
+                absorbed += 1;
             }
         }
-        for t in self.split_texs.drain(..) {
-            self.tex_bloom |= ptr_bloom_bits(t.resource);
-            self.textures.push(t);
+        self.split_texs.truncate(keep);
+        if let Some(meta) = self.split_meta.as_deref_mut()
+            && meta.split_tex_spans.len() > keep
+        {
+            meta.split_tex_spans.truncate(keep);
         }
-        self.split_tex_bloom = 0;
-        if let Some(meta) = self.split_meta.as_deref_mut() {
-            meta.split_tex_spans.clear();
+        self.split_tex_bloom = new_bloom;
+        if absorbed > 0 {
+            super::graph::count(super::graph::C_SPLITS_MERGED_FLUSH, 1);
         }
-        super::graph::count(super::graph::C_SPLITS_MERGED_FLUSH, 1);
-        true
+        keep == 0
     }
 
     /// Records any remaining scoped `owed_textures` in their own `Barrier()` call
@@ -1385,7 +1413,7 @@ pub(crate) fn work(list: &HostList) {
         None
     };
     if held_rt.is_some() || s.has_pending.load(Acquire) || s.has_deferred_gfx.load(Acquire) {
-        flush_slow_with(list, true, held_rt, &[], &[], &[]);
+        flush_slow_with(list, true, held_rt, &[], &[], &[], false);
     } else if s.has_res_chains.load(Acquire) {
         s.clear_res_chains_slow();
     }
@@ -1413,7 +1441,7 @@ pub(crate) fn layer(list: &HostList) {
             super::rtpar::settle(list);
             None
         };
-        flush_slow_with(list, true, held_rt, &[], &[], &[]);
+        flush_slow_with(list, true, held_rt, &[], &[], &[], false);
     } else if s.has_res_chains.load(Acquire) {
         s.clear_res_chains_slow();
     }
@@ -1438,7 +1466,7 @@ pub(crate) fn flush(list: &HostList) {
     if held_rt.is_none() && !s.has_pending.load(Acquire) && !s.has_deferred_gfx.load(Acquire) {
         return;
     }
-    flush_slow_with(list, false, held_rt, &[], &[], &[]);
+    flush_slow_with(list, false, held_rt, &[], &[], &[], false);
 }
 
 /// Compute dispatch about to be recorded: settles any held RT barrier and flushes
@@ -1551,7 +1579,7 @@ pub(super) fn flush_with_global(list: &HostList, g: Global) -> bool {
         return false;
     }
     let held_rt = super::rtpar::take_held(list, s.has_raytracing());
-    flush_slow_with(list, true, held_rt, &[g], &[], &[]);
+    flush_slow_with(list, true, held_rt, &[g], &[], &[], false);
     true
 }
 
@@ -1673,7 +1701,7 @@ pub(super) fn flush_with_buffers(list: &HostList, buffers: &[Buffer]) -> bool {
         return false;
     }
     let held_rt = super::rtpar::take_held(list, s.has_raytracing());
-    flush_slow_with(list, true, held_rt, &[], buffers, &[]);
+    flush_slow_with(list, true, held_rt, &[], buffers, &[], true);
     true
 }
 
@@ -1698,7 +1726,7 @@ pub(crate) fn flush_with_textures(list: &HostList, textures: &[Texture]) -> bool
         return false;
     }
     let held_rt = super::rtpar::take_held(list, s.has_raytracing());
-    flush_slow_with(list, true, held_rt, &[], &[], textures);
+    flush_slow_with(list, true, held_rt, &[], &[], textures, false);
     true
 }
 
@@ -1727,7 +1755,7 @@ pub(super) fn flush_with_buffers_and_textures(
         return false;
     }
     let held_rt = super::rtpar::take_held(list, s.has_raytracing());
-    flush_slow_with(list, true, held_rt, &[], buffers, textures);
+    flush_slow_with(list, true, held_rt, &[], buffers, textures, false);
     true
 }
 
@@ -1776,6 +1804,7 @@ fn flush_slow_with(
     tail_globals: &[Global],
     tail_buffers: &[Buffer],
     tail_textures: &[Texture],
+    hoist_non_reading_splits: bool,
 ) {
     let s = &list.loom;
     let mut p = s.pending.lock();
@@ -1783,18 +1812,30 @@ fn flush_slow_with(
         s.clear_res_chains_locked(&mut p);
     }
     s.has_pending.store(false, Release);
-    s.has_deferred_gfx.store(false, Release);
-    s.has_compute_splits.store(false, Release);
     let include_rt = s.has_raytracing.load(Acquire) || crate::rt::active();
     let has_tail = !tail_globals.is_empty() || !tail_buffers.is_empty() || !tail_textures.is_empty();
+    let graph_on = super::graph::on();
+    // Pure buffer copies (`buffer_copy_before`) touch zero textures (apart from any
+    // pooled-heap alias checked below via `pooled_span_from_raw`), so keep non-conflicting
+    // open splits alive AND hoist pending `RT/DSV -> SRV/COPY` barriers across the copy.
+    let keep_splits = hoist_non_reading_splits
+        && graph_on
+        && super::graph::render_graph_split_on()
+        && sync_split()
+        && list.alloc_kind() != crate::allocators::COMPUTE
+        && extra_global.is_none()
+        && tail_globals.is_empty()
+        && tail_textures.is_empty()
+        && p.globals.is_empty()
+        && !p.has_owed();
     if (!tail_buffers.is_empty() || !tail_textures.is_empty()) && p.has_splits() {
         p.record_conflicting_splits(list, tail_buffers, tail_textures, &[]);
     }
     if !tail_textures.is_empty() && p.has_owed_textures() {
         p.record_conflicting_owed_textures(list, tail_textures, include_rt);
     }
-    if p.has_splits() {
-        if !(super::graph::on()
+    if !keep_splits && p.has_splits() {
+        if !(graph_on
             && (!p.is_empty() || p.has_owed() || extra_global.is_some() || has_tail)
             && p.try_absorb_splits_into_pending())
         {
@@ -1806,11 +1847,18 @@ fn flush_slow_with(
         p.push(&[g], &[], &[]);
     }
     if has_tail {
-        if super::graph::on() {
+        if graph_on {
             if !p.try_merge_incoming(tail_globals, tail_buffers, tail_textures) {
                 if !p.is_empty() || p.has_owed() {
                     if p.drain_owed_into_pending(true, include_rt) {
                         p.record_owed_textures(list, false);
+                    }
+                    if keep_splits && !p.textures.is_empty() && p.globals.is_empty() {
+                        let split_n =
+                            p.hoist_splits_for_dispatch_with(tail_buffers, &[], &[], false, true);
+                        if split_n > 0 {
+                            count(C_SYNC_SPLIT, u64::from(split_n));
+                        }
                     }
                     p.record(list);
                 }
@@ -1822,10 +1870,20 @@ fn flush_slow_with(
             p.push(tail_globals, tail_buffers, tail_textures);
         }
     }
-    if p.has_owed() && p.drain_owed_into_pending(super::graph::on(), include_rt) {
+    if keep_splits && !p.textures.is_empty() && p.globals.is_empty() {
+        let split_n = p.hoist_splits_for_dispatch_with(tail_buffers, &[], &[], false, true);
+        if split_n > 0 {
+            count(C_SYNC_SPLIT, u64::from(split_n));
+        }
+    }
+    if p.has_owed() && p.drain_owed_into_pending(graph_on, include_rt) {
         p.record_owed_textures(list, false);
     }
     p.record(list);
+    let splits_open = p.has_splits();
+    s.has_deferred_gfx.store(splits_open || p.has_owed(), Release);
+    s.has_compute_splits
+        .store(splits_open && p.has_compute_visible_splits(), Release);
 }
 
 #[inline]
@@ -2222,7 +2280,7 @@ pub(super) fn title_with_spans(
             s.chain.store(0, Relaxed);
         }
         if held_rt.is_some() || s.has_pending.load(Acquire) || s.has_deferred_gfx.load(Acquire) {
-            flush_slow_with(list, true, held_rt, &[], &[], &[]);
+            flush_slow_with(list, true, held_rt, &[], &[], &[], false);
         } else if s.has_res_chains.load(Acquire) {
             s.clear_res_chains_slow();
         }
@@ -3667,6 +3725,58 @@ mod tests {
         p.split_tex_bloom = ptr_bloom_bits(0x100 as *mut _);
         assert!(!p.try_absorb_splits_into_pending());
         assert!(p.has_splits());
+
+        // Mixed `[conflicting, disjoint]` End halves: disjoint absorbs into `Pending`,
+        // conflicting stays in `split_texs` (returns `false` so conflicting emits first!).
+        let disjoint_end = Texture {
+            sync: [SYNC_SPLIT, SYNC_PIXEL_SHADING],
+            access: [ACCESS_RENDER_TARGET, ACCESS_SHADER_RESOURCE],
+            layout: [LAYOUT_RENDER_TARGET, LAYOUT_SHADER_RESOURCE],
+            resource: 0x300 as *mut _,
+            sub: [0, 1, 0, 1, 0, 1],
+            flags: 0,
+        };
+        let mut p_mix = Pending::default();
+        p_mix.push(
+            &[],
+            &[],
+            &[tex(
+                [SYNC_COMPUTE_SHADING; 2],
+                [ACCESS_UNORDERED_ACCESS; 2],
+                [LAYOUT_UNORDERED_ACCESS; 2],
+                0x100,
+            )],
+        );
+        p_mix.split_texs.push(split_texs[0]);
+        p_mix.split_texs.push(disjoint_end);
+        p_mix.split_tex_bloom = ptr_bloom_bits(0x100 as *mut _) | ptr_bloom_bits(0x300 as *mut _);
+        assert!(!p_mix.try_absorb_splits_into_pending());
+        assert_eq!(p_mix.split_texs.len(), 1);
+        assert_eq!(p_mix.split_texs[0].resource, 0x100 as *mut _);
+        assert_eq!(p_mix.textures.len(), 2);
+        assert_eq!(p_mix.textures[1].resource, 0x300 as *mut _);
+
+        // `RT/DSV -> COPY_SOURCE` splits across non-reading buffer copy (`allow_rt_dsv_all_shading = true`)
+        // and sets `has_compute_visible_splits()` so any subsequent compute dispatch closes it!
+        let mut p_copy = Pending::default();
+        p_copy.push(
+            &[],
+            &[],
+            &[tex(
+                [SYNC_RENDER_TARGET, SYNC_COPY],
+                [ACCESS_RENDER_TARGET, super::super::ACCESS_COPY_SOURCE],
+                [LAYOUT_RENDER_TARGET, super::super::LAYOUT_COPY_SOURCE],
+                0x400,
+            )],
+        );
+        p_copy.note_res_spans(&[(
+            0x400,
+            super::super::discard_zero::committed_span(0x400, 1, 1, super::super::WHOLE),
+        )]);
+        assert_eq!(p_copy.hoist_splits_for_dispatch_with(&[], &[], &[], false, false), 0);
+        assert_eq!(p_copy.hoist_splits_for_dispatch_with(&[], &[], &[], false, true), 1);
+        assert!(p_copy.has_compute_visible_splits());
+        assert!(super::super::graph::split_pair_legal(p_copy.textures[0], p_copy.split_texs[0]));
 
         // Disjoint mips of the same texture both split; overlapping subresources stay atomic.
         if super::super::graph::on() {

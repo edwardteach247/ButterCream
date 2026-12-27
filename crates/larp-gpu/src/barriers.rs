@@ -9290,15 +9290,22 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
                 &read.tex_res_spans,
                 has_side_effects,
             ) {
-                if !has_side_effects && graph_on {
-                    graph::optimize_batch_for_opts(
-                        &mut read.kept,
-                        &mut read.buffers,
-                        &mut read.textures,
-                        false,
-                        false,
-                        is_compute,
-                    );
+                if graph_on {
+                    if !has_side_effects {
+                        graph::optimize_batch_for_opts(
+                            &mut read.kept,
+                            &mut read.buffers,
+                            &mut read.textures,
+                            false,
+                            false,
+                            is_compute,
+                        );
+                    } else if read.textures.len() > 1 {
+                        graph::fold_chained_textures_masked(
+                            &mut read.textures,
+                            &mut read.tex_no_elide,
+                        );
+                    }
                 }
                 if (read.kept.len() | read.buffers.len() | read.textures.len()) != 0 {
                     {
@@ -10862,6 +10869,58 @@ fn transition_runs(items: &[Transition]) -> Vec<std::ops::Range<usize>> {
     runs
 }
 
+/// Maps one legacy Xbox/D3D12 `D3D12_RESOURCE_STATES` value to an exact
+/// `(sync, access, layout)` triple for [`with_transition_group`] / [`title_transition`].
+/// Strips only Xbox compression hint bits (`pc_state`), never buffer-only bits, so
+/// combined states like `PIXEL_SHADER_RESOURCE | VERTEX_AND_CONSTANT_BUFFER` or
+/// `GENERIC_READ` fall back conservatively to `(SYNC_ALL, ACCESS_COMMON, layout)`.
+#[inline]
+fn transition_record_side(raw_state: u32) -> (u32, u32, u32) {
+    let pc = crate::host::pc_state(raw_state);
+    match pc {
+        0x4 => (SYNC_RENDER_TARGET, ACCESS_RENDER_TARGET, LAYOUT_RENDER_TARGET),
+        0x8 => (
+            SYNC_ALL_SHADING | SYNC_CLEAR_UAV,
+            ACCESS_UNORDERED_ACCESS,
+            LAYOUT_UNORDERED_ACCESS,
+        ),
+        0x10 => (
+            SYNC_DEPTH_STENCIL,
+            ACCESS_DEPTH_STENCIL_WRITE | ACCESS_DEPTH_STENCIL_READ,
+            LAYOUT_DEPTH_STENCIL_WRITE,
+        ),
+        0x20 => (SYNC_DEPTH_STENCIL, ACCESS_DEPTH_STENCIL_READ, LAYOUT_DEPTH_STENCIL_READ),
+        0x40 => (SYNC_NON_PIXEL_SHADING, ACCESS_SHADER_RESOURCE, LAYOUT_SHADER_RESOURCE),
+        0x80 => (SYNC_PIXEL_SHADING, ACCESS_SHADER_RESOURCE, LAYOUT_SHADER_RESOURCE),
+        0xc0 => (SYNC_ALL_SHADING, ACCESS_SHADER_RESOURCE, LAYOUT_SHADER_RESOURCE),
+        0x400 => (SYNC_COPY, ACCESS_COPY_DEST, LAYOUT_COPY_DEST),
+        0x800 => (SYNC_COPY, ACCESS_COPY_SOURCE, LAYOUT_COPY_SOURCE),
+        0x1000 => (SYNC_RESOLVE, ACCESS_RESOLVE_DEST, LAYOUT_RESOLVE_DEST),
+        0x2000 => (SYNC_RESOLVE, ACCESS_RESOLVE_SOURCE, LAYOUT_RESOLVE_SOURCE),
+        0x100_0000 => (
+            SYNC_PIXEL_SHADING,
+            ACCESS_SHADING_RATE_SOURCE,
+            LAYOUT_SHADING_RATE_SOURCE,
+        ),
+        _ => (SYNC_ALL, ACCESS_COMMON, state_layout(raw_state)),
+    }
+}
+
+#[inline]
+fn transition_texture_record(resource: usize, sub: u32, before: u32, after: u32) -> TextureRecord {
+    let (s0, a0, l0) = transition_record_side(before);
+    let (s1, a1, l1) = transition_record_side(after);
+    TextureRecord {
+        sync: [s0, s1],
+        access: [a0, a1],
+        layout: [l0, l1],
+        resource,
+        sub: [sub, 0, 0, 0, 0, 0],
+        flags: 0,
+        _pad: 0,
+    }
+}
+
 /// Emits legacy texture transitions as `D3D12_BARRIER_GROUP` calls matching
 /// [`title_transitions`] ordering and batching rules.
 fn with_transition_group(items: &[Transition], mut emit: impl FnMut(u32, *const u8)) {
@@ -10870,15 +10929,7 @@ fn with_transition_group(items: &[Transition], mut emit: impl FnMut(u32, *const 
     }
     if items.len() == 1 || !batch_transitions_enabled() {
         for t in items {
-            let record = TextureRecord {
-                sync: [SYNC_ALL, SYNC_ALL],
-                access: [ACCESS_COMMON, ACCESS_COMMON],
-                layout: [state_layout(t.before), state_layout(t.after)],
-                resource: t.resource,
-                sub: [t.sub, 0, 0, 0, 0, 0],
-                flags: 0,
-                _pad: 0,
-            };
+            let record = transition_texture_record(t.resource, t.sub, t.before, t.after);
             let group = Group { kind: GROUP_TEXTURE, count: 1, records: std::ptr::from_ref(&record).cast() };
             emit(1, std::ptr::from_ref(&group).cast());
         }
@@ -10892,15 +10943,7 @@ fn with_transition_group(items: &[Transition], mut emit: impl FnMut(u32, *const 
             recs.clear();
             recs.reserve(run.len());
             for t in &items[run] {
-                recs.push(TextureRecord {
-                    sync: [SYNC_ALL, SYNC_ALL],
-                    access: [ACCESS_COMMON, ACCESS_COMMON],
-                    layout: [state_layout(t.before), state_layout(t.after)],
-                    resource: t.resource,
-                    sub: [t.sub, 0, 0, 0, 0, 0],
-                    flags: 0,
-                    _pad: 0,
-                });
+                recs.push(transition_texture_record(t.resource, t.sub, t.before, t.after));
             }
             let group = Group {
                 kind: GROUP_TEXTURE,
@@ -10921,15 +10964,7 @@ pub(crate) fn title_transitions(list: &HostList, items: &[Transition]) {
 }
 
 pub(crate) fn title_transition(list: &HostList, resource: usize, subresource: u32, before: u32, after: u32) {
-    let record = TextureRecord {
-        sync: [SYNC_ALL, SYNC_ALL],
-        access: [ACCESS_COMMON, ACCESS_COMMON],
-        layout: [state_layout(before), state_layout(after)],
-        resource,
-        sub: [subresource, 0, 0, 0, 0, 0],
-        flags: 0,
-        _pad: 0,
-    };
+    let record = transition_texture_record(resource, subresource, before, after);
     let group = Group { kind: GROUP_TEXTURE, count: 1, records: std::ptr::from_ref(&record).cast() };
     title_groups(list, 1, std::ptr::from_ref(&group).cast());
 }
@@ -11148,8 +11183,10 @@ fn sync_wait_barrier(list: &HostList, barrier: Global, defer: bool) {
     crate::passes::by(stats::SITE_SYNC);
     list.note_barriers(&[barrier], &[], &[]);
     list.set_stage_state(advance_stage_state_on_global(list.stage_state(), barrier));
-    if barrier == FULL || !defer {
+    if barrier == FULL || (!defer && barrier.access[0] == ACCESS_COMMON) {
         graph::bump_cross_list_epoch();
+    } else if !defer {
+        graph::invalidate_cross_list_access(barrier.access[0]);
     }
     let handled = if defer {
         loom::push_global(list, barrier)
@@ -15038,6 +15075,37 @@ mod device_copy_source_tests {
         assert!(guest_split_side(D3D12_RESOURCE_STATE_DEPTH_WRITE.0 as u32, LAYOUT_DEPTH_STENCIL_WRITE).is_some());
         assert!(guest_split_side(D3D12_RESOURCE_STATE_DEPTH_READ.0 as u32, LAYOUT_DEPTH_STENCIL_READ).is_some());
         assert!(guest_split_side(D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0 as u32, LAYOUT_SHADER_RESOURCE).is_some());
+
+        // Legacy `title_transition` / `with_transition_group` preserve pure
+        // `SYNC_PIXEL_SHADING` (even with Xbox compression hint bits >= bit 25)
+        // and `SYNC_NON_PIXEL_SHADING`, while keeping `GENERIC_READ` / combined
+        // states / `COMMON` conservative (`SYNC_ALL` / `ACCESS_COMMON`).
+        use super::{
+            ACCESS_RENDER_TARGET, SYNC_ALL_SHADING, SYNC_NON_PIXEL_SHADING,
+            SYNC_PIXEL_SHADING, SYNC_RENDER_TARGET,
+        };
+        let ps_rec = super::transition_texture_record(0x100, 0, 0x4, 0x80 | 0x0200_0000);
+        assert_eq!(ps_rec.sync, [SYNC_RENDER_TARGET, SYNC_PIXEL_SHADING]);
+        assert_eq!(ps_rec.access, [ACCESS_RENDER_TARGET, ACCESS_SHADER_RESOURCE]);
+        assert_eq!(ps_rec.layout, [LAYOUT_RENDER_TARGET, LAYOUT_SHADER_RESOURCE]);
+        assert!(pair_legal(ps_rec.sync[0], ps_rec.access[0], ps_rec.layout[0]));
+        assert!(pair_legal(ps_rec.sync[1], ps_rec.access[1], ps_rec.layout[1]));
+
+        let nps_rec = super::transition_texture_record(0x100, 0, 0x80, 0x40);
+        assert_eq!(nps_rec.sync, [SYNC_PIXEL_SHADING, SYNC_NON_PIXEL_SHADING]);
+        let all_srv_rec = super::transition_texture_record(0x100, 0, 0x4, 0xc0);
+        assert_eq!(all_srv_rec.sync, [SYNC_RENDER_TARGET, SYNC_ALL_SHADING]);
+        let gen_rec = super::transition_texture_record(
+            0x100,
+            0,
+            0x0,
+            D3D12_RESOURCE_STATE_GENERIC_READ.0 as u32,
+        );
+        assert_eq!(gen_rec.sync, [SYNC_ALL, SYNC_ALL]);
+        assert_eq!(gen_rec.access, [ACCESS_COMMON, ACCESS_COMMON]);
+        let mixed_ps_vb = super::transition_texture_record(0x100, 0, 0x81, 0x4);
+        assert_eq!(mixed_ps_vb.sync, [SYNC_ALL, SYNC_RENDER_TARGET]);
+        assert_eq!(mixed_ps_vb.access, [ACCESS_COMMON, ACCESS_RENDER_TARGET]);
     }
 
     #[test]

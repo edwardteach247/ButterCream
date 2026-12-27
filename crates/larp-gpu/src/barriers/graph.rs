@@ -147,7 +147,13 @@ pub(super) const fn split_after_allowed(t: &Texture, allow_rt_dsv_all_shading: b
         } else {
             0
         };
-    rt_dsv_producer && srv_consumer && (s1 & !allowed_after_sync) == 0
+    let copy_consumer = (matches!(t.layout[1], LAYOUT_COPY_SOURCE | LAYOUT_DIRECT_COPY_SOURCE)
+        && t.access[1] == ACCESS_COPY_SOURCE
+        && s1 == SYNC_COPY)
+        || (matches!(t.layout[1], LAYOUT_COPY_DEST | LAYOUT_DIRECT_COPY_DEST)
+            && t.access[1] == ACCESS_COPY_DEST
+            && s1 == SYNC_COPY);
+    rt_dsv_producer && ((srv_consumer && (s1 & !allowed_after_sync) == 0) || copy_consumer)
 }
 
 /// Stage-complete writer sync scope persisted across list boundaries for exclusive-write
@@ -739,6 +745,15 @@ const MULTI_ACCESS_LAYOUT_MASK: u32 = (1 << LAYOUT_COMMON)
     | (1 << LAYOUT_COMPUTE_COMMON)
     | (1 << LAYOUT_COMPUTE_GENERIC_READ);
 
+const COMMON_LAYOUT_MASK: u32 = (1 << LAYOUT_COMMON)
+    | (1 << LAYOUT_DIRECT_COMMON)
+    | (1 << LAYOUT_COMPUTE_COMMON);
+
+#[inline(always)]
+fn is_common_layout(layout: u32) -> bool {
+    (layout == LAYOUT_UNDEFINED) | ((layout < 32) && ((COMMON_LAYOUT_MASK >> layout) & 1) != 0)
+}
+
 #[inline(always)]
 fn is_multi_access_layout(layout: u32) -> bool {
     (layout == LAYOUT_UNDEFINED) | ((layout < 32) && ((MULTI_ACCESS_LAYOUT_MASK >> layout) & 1) != 0)
@@ -1087,6 +1102,9 @@ pub(super) fn try_merge_texture_pair(prev: Texture, next: Texture) -> Option<Tex
         }
         let sync = [merge_sync(prev.sync[0], next.sync[0]), next.sync[1]];
         let access = [merge_access(prev.access[0], next.access[0]), next.access[1]];
+        if merge_introduces_unsafe_copy_common(sync, access, prev.access, next.access) {
+            return None;
+        }
         return Some(Texture { sync, access, layout: [a, c], ..prev });
     }
 
@@ -1105,15 +1123,33 @@ pub(super) fn try_merge_texture_pair(prev: Texture, next: Texture) -> Option<Tex
         return Some(Texture { sync, access, layout: [a, b], ..prev });
     }
 
-    // Case 4: `A -> B` followed by `B -> C` across concrete single-purpose layouts
-    // (never crosses `COMMON`, `GENERIC_READ`, or `UNDEFINED`).
-    if !is_multi_access_layout(a) && !is_multi_access_layout(b) && !is_multi_access_layout(c) {
-        return Some(Texture {
-            sync: [prev.sync[0], next.sync[1]],
-            access: [prev.access[0], next.access[1]],
-            layout: [a, c],
-            ..prev
-        });
+    // Case 4: `A -> B` followed by `B -> C` across concrete intermediate layout `B`
+    // (never crosses `COMMON`, `GENERIC_READ` intermediate bridge, or `UNDEFINED`).
+    if !is_multi_access_layout(b) {
+        let sync = [prev.sync[0], next.sync[1]];
+        let access = [prev.access[0], next.access[1]];
+        if !is_multi_access_layout(a) && !is_multi_access_layout(c) {
+            if merge_introduces_unsafe_copy_common(sync, access, prev.access, next.access) {
+                return None;
+            }
+            return Some(Texture { sync, access, layout: [a, c], ..prev });
+        }
+        // Extend Case 4 for explicit-access `*_GENERIC_READ` endpoints (e.g.
+        // `GENERIC_READ -> RT -> COPY_DEST`, `COPY_DEST -> RT -> GENERIC_READ`,
+        // or `GENERIC_READ -> RT -> GENERIC_READ`) while refusing `COMMON`,
+        // `UNDEFINED`, `ACCESS_COMMON`, and wider intermediate `next.sync[0]`.
+        if !is_common_layout(a)
+            && !is_common_layout(c)
+            && prev.access[0] != ACCESS_COMMON
+            && next.access[1] != ACCESS_COMMON
+            && sync_covers(prev.sync[1], next.sync[0])
+            && access_covers(prev.access[1], next.access[0])
+            && !merge_introduces_unsafe_copy_common(sync, access, prev.access, next.access)
+            && super::pair_legal(sync[0], access[0], a)
+            && super::pair_legal(sync[1], access[1], c)
+        {
+            return Some(Texture { sync, access, layout: [a, c], ..prev });
+        }
     }
     None
 }
@@ -1562,6 +1598,65 @@ fn optimize_globals_inner(globals: &mut Vec<Global>) -> u32 {
         }
     }
     (g_before - globals.len()) as u32
+}
+
+/// Folds chained same-resource/subresource non-`no_elide` texture transitions in place
+/// via [`try_merge_texture_pair`] when `title_groups` runs on a batch whose `has_side_effects`
+/// flag skips full [`optimize_batch_for_opts`] (leaving all `no_elide` twin/discard/aliased-zero
+/// entries completely untouched and keeping `no_elide` aligned 1:1 with `textures`).
+pub(super) fn fold_chained_textures_masked(
+    textures: &mut Vec<Texture>,
+    no_elide: &mut Vec<bool>,
+) -> u32 {
+    let t_before = textures.len();
+    if t_before <= 1 {
+        return 0;
+    }
+    let mut out = 0usize;
+    let mut reduced = 0u32;
+    for i in 0..t_before {
+        let t = textures[i];
+        let protected = no_elide.get(i).copied().unwrap_or(false);
+        let mut merged = false;
+        if !protected {
+            let mut overlaps = 0usize;
+            let mut hit_idx = 0usize;
+            for (j, dst) in textures[..out].iter().enumerate() {
+                if dst.resource == t.resource && sub_ranges_overlap(dst.sub, t.sub) {
+                    overlaps += 1;
+                    hit_idx = j;
+                    if overlaps > 1 {
+                        break;
+                    }
+                }
+            }
+            if overlaps == 1
+                && !no_elide.get(hit_idx).copied().unwrap_or(false)
+                && let Some(m) = try_merge_texture_pair(textures[hit_idx], t)
+            {
+                textures[hit_idx] = m;
+                merged = true;
+                reduced += 1;
+            }
+        }
+        if !merged {
+            if out != i {
+                textures[out] = t;
+                if out < no_elide.len() {
+                    no_elide[out] = protected;
+                }
+            }
+            out += 1;
+        }
+    }
+    if reduced != 0 {
+        textures.truncate(out);
+        if no_elide.len() > out {
+            no_elide.truncate(out);
+        }
+        count(C_TEXTURES_MERGED, u64::from(reduced));
+    }
+    reduced
 }
 
 /// Drops no-ops, collapses on `FULL`, and subsumes/merges zero-false-dep global barriers
@@ -2163,6 +2258,28 @@ pub(crate) fn invalidate_cross_list_resources_entries(resources: &[usize]) {
     }
 }
 
+/// Invalidates only persisted cross-list entries whose `access_after` overlaps `access`
+/// (used by non-`FULL`, non-deferred scoped `sync_wait_barrier`s instead of bumping
+/// [`CROSS_LIST_EPOCH`] globally).
+pub(crate) fn invalidate_cross_list_access(access: u32) {
+    if access == ACCESS_COMMON || access == ACCESS_NO_ACCESS {
+        bump_cross_list_epoch();
+        return;
+    }
+    if !CROSS_LIST_NONEMPTY.load(Acquire) {
+        return;
+    }
+    let mut guard = CROSS_LIST_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(xstate) = guard.as_mut() {
+        let before = xstate.entries.len();
+        xstate.entries.retain(|_, v| (v.access_after & access) == 0);
+        if xstate.entries.len() != before {
+            xstate.generation = xstate.generation.wrapping_add(1).max(1);
+        }
+        CROSS_LIST_NONEMPTY.store(!xstate.entries.is_empty(), Release);
+    }
+}
+
 /// Narrows and observes inline `loom` texture batches through [`CROSS_LIST_STATE`]
 /// strictly before `record_in_place` with zero worker-thread lock contention
 /// (`try_lock()`, fail-closed on contention) and zero `id=1334`/`id=1331` risk:
@@ -2303,9 +2420,15 @@ impl CrossListResourceState {
         if globals.is_empty() {
             return false;
         }
-        let full_global = globals
-            .iter()
-            .any(|g| g.access[0] == ACCESS_COMMON || g.access[1] == ACCESS_COMMON);
+        // Full wipe ONLY for opaque `ACCESS_COMMON` producers, `SYNC_ALL` flushes with
+        // `ACCESS_COMMON` after, or `ACCESS_NO_ACCESS -> ACCESS_COMMON`. Scoped
+        // `sync_wait_flags` globals (`[CS, ALL], [UAV, COMMON]`, `[RT, ALL], [RT, COMMON]`,
+        // `[DS, ALL], [DSW, COMMON]`) only evict entries overlapping `g.access[0]`.
+        let full_global = globals.iter().any(|g| {
+            g.access[0] == ACCESS_COMMON
+                || (g.access[1] == ACCESS_COMMON
+                    && ((g.sync[0] & SYNC_ALL) != 0 || g.access[0] == ACCESS_NO_ACCESS))
+        });
         if full_global {
             // Opaque ACCESS_COMMON global resets per-resource producer knowledge.
             self.entries.clear();
@@ -2444,11 +2567,14 @@ impl CrossListResourceState {
             return;
         }
         let key = (res, t.sub);
+        // Once a discard/UNDEFINED acquisition (`layout[0] == UNDEFINED` or `flags == 1`)
+        // finishes, the resource IS in concrete `layout[1]`, so seed outgoing exclusive-write
+        // state while still evicting `layout[1] == UNDEFINED`, `SYNC_SPLIT`, `SYNC_NONE`,
+        // unknown flags (`flags & !1 != 0`), and compute-queue layouts.
         if t.sync[1] == SYNC_SPLIT
             || t.sync[1] == SYNC_NONE
             || t.layout[1] == LAYOUT_UNDEFINED
-            || t.discards_contents()
-            || t.flags != 0
+            || (t.flags & !1) != 0
             || is_compute_queue_layout(t.layout[1])
             || (is_compute && Self::is_compute_only_illegal_layout(t.layout[1]))
         {
@@ -2670,8 +2796,7 @@ impl CrossListResourceState {
             }
             if t.sync[1] == SYNC_SPLIT
                 || t.layout[1] == LAYOUT_UNDEFINED
-                || t.discards_contents()
-                || t.flags != 0
+                || (t.flags & !1) != 0
             {
                 self.entries.remove(&key);
             } else {
@@ -2684,12 +2809,17 @@ impl CrossListResourceState {
                     is_compute,
                     rt_active,
                 );
+                let persisted_access = if t.discards_contents() {
+                    cross_list_concrete_write_access(t.layout[1], t.access[1]).unwrap_or(t.access[1])
+                } else {
+                    t.access[1]
+                };
                 self.entries.insert(
                     key,
                     CrossListEntry {
                         layout: t.layout[1],
                         sync_after: persisted_sync,
-                        access_after: t.access[1],
+                        access_after: persisted_access,
                         is_compute,
                         span: live_span,
                         frame,
@@ -9347,6 +9477,229 @@ mod tests {
             0xB200,
         );
         assert!(!split_after_allowed(&rt_gen_nocopy, true));
+
+        // Scoped `sync_wait_flags` global (`[CS, ALL], [UAV, COMMON]`) evicts ONLY UAV entries,
+        // preserving unrelated RT/DSW/COPY_DEST producers; `LAYOUT_UNDEFINED -> RT/UAV`
+        // acquisitions seed outgoing state so subsequent cold `SYNC_ALL` narrows cleanly.
+        let mut sw = CrossListResourceState::default();
+        let mut acq = [
+            tex(
+                [SYNC_NONE, SYNC_RENDER_TARGET],
+                [ACCESS_NO_ACCESS, ACCESS_RENDER_TARGET],
+                [LAYOUT_UNDEFINED, LAYOUT_RENDER_TARGET],
+                0xA100,
+            ),
+            Texture {
+                sync: [SYNC_ALL, SYNC_COMPUTE_SHADING],
+                access: [ACCESS_NO_ACCESS, ACCESS_UNORDERED_ACCESS],
+                layout: [LAYOUT_UNDEFINED, LAYOUT_UNORDERED_ACCESS],
+                resource: 0xB200 as *mut _,
+                sub: WHOLE,
+                flags: 1,
+            },
+        ];
+        assert_eq!(sw.handoff_inline_batch(50, false, false, &[], &mut acq), 0);
+        let cs_partial_flush = Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_ALL],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_COMMON],
+        };
+        assert_eq!(sw.handoff_inline_batch(50, false, false, &[cs_partial_flush], &mut []), 0);
+        let mut post_sw = [
+            tex(
+                [SYNC_ALL, SYNC_PIXEL_SHADING],
+                [ACCESS_COMMON, ACCESS_SHADER_RESOURCE],
+                [LAYOUT_RENDER_TARGET, LAYOUT_SHADER_RESOURCE],
+                0xA100,
+            ),
+            tex(
+                [SYNC_ALL, SYNC_PIXEL_SHADING],
+                [ACCESS_COMMON, ACCESS_SHADER_RESOURCE],
+                [LAYOUT_UNORDERED_ACCESS, LAYOUT_SHADER_RESOURCE],
+                0xB200,
+            ),
+        ];
+        assert_eq!(sw.handoff_inline_batch(50, false, false, &[], &mut post_sw), 1);
+        assert_eq!(post_sw[0].sync[0], SYNC_RENDER_TARGET);
+        assert_eq!(post_sw[0].access[0], ACCESS_RENDER_TARGET);
+        assert_eq!(post_sw[1].sync[0], SYNC_ALL);
+        // `RT/DSW -> COPY_SOURCE / COPY_DEST` split allowed ONLY when `allow_rt_dsv_all_shading = true`.
+        let rt_copy_dst = tex(
+            [SYNC_RENDER_TARGET, SYNC_COPY],
+            [ACCESS_RENDER_TARGET, ACCESS_COPY_DEST],
+            [LAYOUT_RENDER_TARGET, LAYOUT_COPY_DEST],
+            0xA100,
+        );
+        let dsv_copy_src = tex(
+            [SYNC_DEPTH_STENCIL, SYNC_COPY],
+            [ACCESS_DEPTH_STENCIL_WRITE, ACCESS_COPY_SOURCE],
+            [LAYOUT_DEPTH_STENCIL_WRITE, LAYOUT_COPY_SOURCE],
+            0xC300,
+        );
+        assert!(!split_after_allowed(&rt_copy_dst, false));
+        assert!(split_after_allowed(&rt_copy_dst, true));
+        let (cb, ce) = hoist_split_pair(rt_copy_dst);
+        assert!(split_pair_legal(cb, ce));
+        assert!(!split_after_allowed(&dsv_copy_src, false));
+        assert!(split_after_allowed(&dsv_copy_src, true));
+        let (db, de) = hoist_split_pair(dsv_copy_src);
+        assert!(split_pair_legal(db, de));
+    }
+
+    #[test]
+    fn chained_all_shading_rt_copy_dest_folds_and_preserves_pixel_shading() {
+        // 1. `ALL_SHADING -> RT` + `RT -> COPY_DEST` (both `LAYOUT_SHADER_RESOURCE` and
+        //    `LAYOUT_GENERIC_READ`/`LAYOUT_DIRECT_GENERIC_READ`) collapses to `ALL_SHADING -> COPY_DEST`.
+        for srv_layout in [LAYOUT_SHADER_RESOURCE, LAYOUT_GENERIC_READ, LAYOUT_DIRECT_GENERIC_READ] {
+            let mut batch = vec![
+                tex(
+                    [SYNC_ALL_SHADING, SYNC_RENDER_TARGET],
+                    [ACCESS_SHADER_RESOURCE, ACCESS_RENDER_TARGET],
+                    [srv_layout, LAYOUT_RENDER_TARGET],
+                    0x7520,
+                ),
+                tex(
+                    [SYNC_RENDER_TARGET, SYNC_COPY],
+                    [ACCESS_RENDER_TARGET, ACCESS_COPY_DEST],
+                    [LAYOUT_RENDER_TARGET, LAYOUT_COPY_DEST],
+                    0x7520,
+                ),
+            ];
+            let stats = optimize_batch(&mut Vec::new(), &mut Vec::new(), &mut batch, false);
+            assert_eq!(stats.textures_reduced, 1);
+            assert_eq!(batch.len(), 1);
+            assert_eq!(batch[0].layout, [srv_layout, LAYOUT_COPY_DEST]);
+            assert_eq!(batch[0].sync, [SYNC_ALL_SHADING, SYNC_COPY]);
+            assert_eq!(batch[0].access, [ACCESS_SHADER_RESOURCE, ACCESS_COPY_DEST]);
+            assert!(super::super::pair_legal(batch[0].sync[0], batch[0].access[0], batch[0].layout[0]));
+            assert!(super::super::pair_legal(batch[0].sync[1], batch[0].access[1], batch[0].layout[1]));
+        }
+
+        // 2. Refuse unsafe `DISCARD`, `LAYOUT_COMMON` endpoint/bridge, `SYNC_SPLIT`,
+        //    `ACCESS_NO_ACCESS`, and subresource-mismatch chains.
+        let rt_to_copy = tex(
+            [SYNC_RENDER_TARGET, SYNC_COPY],
+            [ACCESS_RENDER_TARGET, ACCESS_COPY_DEST],
+            [LAYOUT_RENDER_TARGET, LAYOUT_COPY_DEST],
+            0x7521,
+        );
+        let discard_prev = Texture {
+            sync: [SYNC_ALL_SHADING, SYNC_RENDER_TARGET],
+            access: [ACCESS_SHADER_RESOURCE, ACCESS_RENDER_TARGET],
+            layout: [LAYOUT_SHADER_RESOURCE, LAYOUT_RENDER_TARGET],
+            resource: 0x7521 as *mut _,
+            sub: WHOLE,
+            flags: 1,
+        };
+        let common_prev = tex(
+            [SYNC_ALL, SYNC_RENDER_TARGET],
+            [ACCESS_COMMON, ACCESS_RENDER_TARGET],
+            [LAYOUT_COMMON, LAYOUT_RENDER_TARGET],
+            0x7521,
+        );
+        let sub_prev = tex_sub(
+            [SYNC_ALL_SHADING, SYNC_RENDER_TARGET],
+            [ACCESS_SHADER_RESOURCE, ACCESS_RENDER_TARGET],
+            [LAYOUT_SHADER_RESOURCE, LAYOUT_RENDER_TARGET],
+            0x7521,
+            [0, 1, 0, 1, 0, 1],
+        );
+        let split_prev = tex(
+            [SYNC_ALL_SHADING, SYNC_SPLIT],
+            [ACCESS_SHADER_RESOURCE, ACCESS_RENDER_TARGET],
+            [LAYOUT_SHADER_RESOURCE, LAYOUT_RENDER_TARGET],
+            0x7521,
+        );
+        let no_acc_prev = tex(
+            [SYNC_ALL_SHADING, SYNC_RENDER_TARGET],
+            [ACCESS_NO_ACCESS, ACCESS_RENDER_TARGET],
+            [LAYOUT_SHADER_RESOURCE, LAYOUT_RENDER_TARGET],
+            0x7521,
+        );
+        let wider_mid_next = tex(
+            [SYNC_ALL, SYNC_COPY],
+            [ACCESS_RENDER_TARGET, ACCESS_COPY_DEST],
+            [LAYOUT_RENDER_TARGET, LAYOUT_COPY_DEST],
+            0x7521,
+        );
+        let gr_prev = tex(
+            [SYNC_ALL_SHADING, SYNC_RENDER_TARGET],
+            [ACCESS_SHADER_RESOURCE, ACCESS_RENDER_TARGET],
+            [LAYOUT_GENERIC_READ, LAYOUT_RENDER_TARGET],
+            0x7521,
+        );
+        assert!(try_merge_texture_pair(discard_prev, rt_to_copy).is_none());
+        assert!(try_merge_texture_pair(common_prev, rt_to_copy).is_none());
+        assert!(try_merge_texture_pair(sub_prev, rt_to_copy).is_none());
+        assert!(try_merge_texture_pair(split_prev, rt_to_copy).is_none());
+        assert!(try_merge_texture_pair(no_acc_prev, rt_to_copy).is_none());
+        assert!(try_merge_texture_pair(gr_prev, wider_mid_next).is_none());
+
+        // 3. `fold_chained_textures_masked` collapses non-`no_elide` chains even on
+        //    `has_side_effects` batches while keeping `no_elide` siblings untouched.
+        let mut mixed = vec![
+            tex(
+                [SYNC_ALL_SHADING, SYNC_RENDER_TARGET],
+                [ACCESS_SHADER_RESOURCE, ACCESS_RENDER_TARGET],
+                [LAYOUT_SHADER_RESOURCE, LAYOUT_RENDER_TARGET],
+                0x7522,
+            ),
+            tex(
+                [SYNC_ALL, SYNC_DEPTH_STENCIL],
+                [ACCESS_NO_ACCESS, ACCESS_DEPTH_STENCIL_WRITE],
+                [LAYOUT_UNDEFINED, LAYOUT_DEPTH_STENCIL_WRITE],
+                0x7523,
+            ),
+            tex(
+                [SYNC_RENDER_TARGET, SYNC_COPY],
+                [ACCESS_RENDER_TARGET, ACCESS_COPY_DEST],
+                [LAYOUT_RENDER_TARGET, LAYOUT_COPY_DEST],
+                0x7522,
+            ),
+        ];
+        let mut no_elide = vec![false, true, false];
+        assert_eq!(fold_chained_textures_masked(&mut mixed, &mut no_elide), 1);
+        assert_eq!(mixed.len(), 2);
+        assert_eq!(no_elide, vec![false, true]);
+        assert_eq!(mixed[0].layout, [LAYOUT_SHADER_RESOURCE, LAYOUT_COPY_DEST]);
+        assert_eq!(mixed[1].layout, [LAYOUT_UNDEFINED, LAYOUT_DEPTH_STENCIL_WRITE]);
+
+        // 4. Preserve pure `SYNC_PIXEL_SHADING` (and `SYNC_NON_PIXEL_SHADING`) on SRVs
+        //    while keeping `SYNC_ALL` / `GENERIC_READ` without explicit PS at `SYNC_ALL_SHADING`.
+        let mut srvs = vec![
+            tex(
+                [SYNC_RENDER_TARGET, SYNC_PIXEL_SHADING],
+                [ACCESS_RENDER_TARGET, ACCESS_SHADER_RESOURCE],
+                [LAYOUT_RENDER_TARGET, LAYOUT_SHADER_RESOURCE],
+                0x8001,
+            ),
+            tex(
+                [SYNC_PIXEL_SHADING | SYNC_COPY, SYNC_RENDER_TARGET],
+                [ACCESS_SHADER_RESOURCE, ACCESS_RENDER_TARGET],
+                [LAYOUT_SHADER_RESOURCE, LAYOUT_RENDER_TARGET],
+                0x8002,
+            ),
+            tex(
+                [SYNC_RENDER_TARGET, SYNC_NON_PIXEL_SHADING],
+                [ACCESS_RENDER_TARGET, ACCESS_SHADER_RESOURCE],
+                [LAYOUT_RENDER_TARGET, LAYOUT_SHADER_RESOURCE],
+                0x8003,
+            ),
+            tex(
+                [SYNC_COPY, SYNC_ALL],
+                [ACCESS_COPY_DEST, ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE],
+                [LAYOUT_COPY_DEST, LAYOUT_GENERIC_READ],
+                0x8004,
+            ),
+        ];
+        assert_eq!(narrow_textures(&mut srvs, &[false; 4], false, false), 2);
+        assert_eq!(srvs[0].sync[1], SYNC_PIXEL_SHADING);
+        assert_eq!(srvs[1].sync[0], SYNC_PIXEL_SHADING);
+        assert_eq!(srvs[2].sync[1], SYNC_NON_PIXEL_SHADING);
+        assert_eq!(srvs[3].sync[1], SYNC_ALL_SHADING | SYNC_COPY);
+        for t in &srvs {
+            assert!(super::super::pair_legal(t.sync[0], t.access[0], t.layout[0]));
+            assert!(super::super::pair_legal(t.sync[1], t.access[1], t.layout[1]));
+        }
     }
 
     #[test]
