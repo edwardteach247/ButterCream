@@ -1022,8 +1022,10 @@ pub(crate) fn virtual_mips_tier_ok(tier: i32) -> bool {
 /// Minimum standard 64 KiB tile count required for a multi-mip texture to enter
 /// `VirtualTex` (`FN2-MEM.1`). Smaller textures stay on 4 KiB-packed `texheap` +
 /// `mips::Store` to eliminate 64 KiB internal tile fragmentation and `UpdateTileMappings` churn.
+#[cfg(test)]
 pub(crate) const VIRTUAL_MIPS_MIN_TILES: u32 = 4;
 /// Minimum full mip-chain byte footprint (`256 KiB` = 4 × 64 KiB tiles) for `VirtualTex`.
+#[cfg(test)]
 pub(crate) const VIRTUAL_MIPS_MIN_BYTES: u64 = VIRTUAL_MIPS_MIN_TILES as u64 * TILE;
 
 /// Returns `(block_dim_px, bytes_per_block)` for formats supported by
@@ -1667,7 +1669,6 @@ pub(crate) struct VirtualTex {
     desc: D3D12_RESOURCE_DESC,
     num_standard_mips: u32,
     array_size: u32,
-    mip_levels: u32,
     has_packed: bool,
     /// Lock-free mirror of tile bytes currently owned in `TEX_REGISTRY`.
     held_bytes: Arc<AtomicU64>,
@@ -1799,7 +1800,6 @@ impl VirtualTex {
         let has_packed = plan.num_packed_mips > 0;
         let num_standard_mips = plan.num_standard_mips;
         let array_size = plan.array_size;
-        let mip_levels = plan.mip_levels;
         let held_counter = Arc::new(AtomicU64::new(held_bytes));
         let id = {
             let mut r = tex_registry();
@@ -1837,7 +1837,6 @@ impl VirtualTex {
             desc: vdesc,
             num_standard_mips,
             array_size,
-            mip_levels,
             has_packed,
             held_bytes: held_counter,
         }))
@@ -1862,11 +1861,6 @@ impl VirtualTex {
     #[inline]
     pub(crate) fn num_standard_mips(&self) -> u32 {
         self.num_standard_mips
-    }
-
-    #[inline]
-    pub(crate) fn mip_levels(&self) -> u32 {
-        self.mip_levels
     }
 
     /// Ensures standard mips `[first, num_standard_mips)` across all slices have
@@ -2570,20 +2564,51 @@ impl Moves {
     }
 }
 
+fn compaction_due(
+    enabled: bool,
+    fg_active: bool,
+    cur_frame: u64,
+    last_frame: u64,
+    now_us: u64,
+    resume_us: u64,
+    card_over: bool,
+) -> bool {
+    if !enabled || (fg_active && !card_over) || now_us < resume_us {
+        return false;
+    }
+    last_frame == u64::MAX || cur_frame.saturating_sub(last_frame) >= MOVE_EVERY
+}
+
 /// Picks up to [`MOVE_MOST`] of mapped `Class::Geometry` chunks from fragmented
 /// heaps into strictly fuller existing `Kind::CardGeometry` heaps (`#5692`).
+/// Throttled to once every [`MOVE_EVERY`] frames (not submissions) and paused
+/// while frame generation is active unless VRAM usage exceeds `target`.
 pub(crate) fn moves() -> Option<Moves> {
     if !crate::compact::chunks() {
         return None;
     }
-    static LOOKS: AtomicU64 = AtomicU64::new(0);
-    if !LOOKS.fetch_add(1, Ordering::Relaxed).is_multiple_of(MOVE_EVERY) {
+    let card_over = crate::cardmem::cached_figures().is_some_and(|f| f.used > f.target());
+    let fg_active = crate::dlssfg::any_fg_active();
+    let cur_frame = crate::frame::current();
+    let now_us = crate::host::now_us();
+    static LAST_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+    static RESUME_US: AtomicU64 = AtomicU64::new(0);
+    let last_frame = LAST_FRAME.load(Ordering::Relaxed);
+    if !compaction_due(
+        true,
+        fg_active,
+        cur_frame,
+        last_frame,
+        now_us,
+        RESUME_US.load(Ordering::Relaxed),
+        card_over,
+    ) {
         return None;
     }
-    let card_over = crate::cardmem::cached_figures()
-        .is_some_and(|f| f.used.saturating_add(f.reserve() / 2) > f.target());
-    static RESUME_US: AtomicU64 = AtomicU64::new(0);
-    if crate::host::now_us() < RESUME_US.load(Ordering::Relaxed) {
+    if LAST_FRAME
+        .compare_exchange(last_frame, cur_frame, Ordering::Relaxed, Ordering::Relaxed)
+        .is_err()
+    {
         return None;
     }
     let started = std::time::Instant::now();
@@ -2591,7 +2616,7 @@ pub(crate) fn moves() -> Option<Moves> {
     let picked = from.and_then(pick);
     crate::compact::CHUNKS.looked(started, picked.is_some());
     if matches!(picked, Some(None)) {
-        RESUME_US.store(crate::host::now_us().saturating_add(MOVE_REST_US), Ordering::Relaxed);
+        RESUME_US.store(now_us.saturating_add(MOVE_REST_US), Ordering::Relaxed);
     }
     picked.flatten()
 }
@@ -3146,6 +3171,18 @@ mod tests {
             live_unmap_policy(false, 101, 100, Some((b8, b8 - (2048 << 20)))),
             LiveUnmapPolicy { tier: UnmapTier::Healthy, allow: false, max_ops: 64 }
         );
+    }
+
+    #[test]
+    fn compaction_due_gates_by_frame_and_fg_pressure() {
+        assert!(!compaction_due(false, false, 100, u64::MAX, 0, 0, false));
+        assert!(compaction_due(true, false, 100, u64::MAX, 0, 0, false));
+        assert!(!compaction_due(true, false, 115, 100, 0, 0, false));
+        assert!(compaction_due(true, false, 116, 100, 0, 0, false));
+        assert!(!compaction_due(true, false, 200, 100, 999, 1_000, false));
+        assert!(compaction_due(true, false, 200, 100, 1_000, 1_000, false));
+        assert!(!compaction_due(true, true, 200, 100, 0, 0, false));
+        assert!(compaction_due(true, true, 200, 100, 0, 0, true));
     }
 }
 

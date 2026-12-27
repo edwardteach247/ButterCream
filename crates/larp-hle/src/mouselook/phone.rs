@@ -1,7 +1,7 @@
 //! The phone's screen by touch: the mouse is a finger on it.
 //!
-//! The phone's apps are `fwuiWidget` trees, but not screens of the title's menu loop (`0x1422bf310`): their
-//! focus controllers act on events (`0x1418601e0`). Every move of their selection goes through one of two
+//! The phone's apps are `fwuiWidget` trees, but not screens of the title's menu loop (`RVA 0x022b_f310`): their
+//! focus controllers act on events (`RVA 0x0186_01e0`). Every move of their selection goes through one of two
 //! functions, hooked here, so what is selected is always known. The finger ([`set_touch`] turns it off and on) is a
 //! dot that starts in the middle and moves with the mouse, a cursor; until the mouse is used it is not there, and
 //! a controller works the phone as ever. What it is over is selected ([`point`]), in whichever of the screen's
@@ -15,6 +15,13 @@
 use std::ffi::c_void;
 use std::sync::{Mutex, PoisonError};
 
+use larp_titledb::rvadb::hle::phone::{
+    CONTEXT, CONTROLLER, EVENTS, FOCUS_WIDGET, INVALIDATE, ITEM_INDEX, ITEM_PLACE, LAYER_CLASS,
+    LEAVE_LIST, LIST_WIDGET, LONG_LIST, NO_REPEAT, PAINT_PASS, SCALER, SCROLL_BY, SCROLL_RANGE,
+    SCROLL_TO, SCROLLED, SECTION, SELECT_NEAREST, SELECTABLE, SEND, SET_ACTIVE, SET_COLUMN,
+    SET_ROW, SHIFT_ROWS, SHOW_ITEM, SHOW_PART, TAKE_OVER, UNSELECT,
+};
+
 use super::*;
 
 /// What the player's mouse counts for one step move the finger by, about a row of the phone's lists.
@@ -24,18 +31,12 @@ const STEP_GAP_US: u64 = 100_000;
 /// With no move of the selection after this long, there is nothing that way.
 const STEP_WAIT_US: u64 = 280_000;
 
-/// The phone's focus controllers' class.
-const CONTROLLER: u64 = 0x061b_9f10;
 /// Selects a widget: `rcx` the controller's focus (its `+0x78`), `r8` the widget, `r9d` its slot.
-const FOCUS_WIDGET: usize = 0x0230_b6e0;
 const FOCUS_WIDGET_PROLOGUE: [u8; 6] = [0x41, 0x56, 0x56, 0x57, 0x55, 0x53];
 
-/// The phone's screen is this scaled: what is in it has its own units.
-const SCALER: u64 = 0x0631_2440;
 /// The topmost layer over all apps: its class and its name's hash.
-const LAYER: (u64, u32) = (0x0631_a9a0, 0x2fd0_8c8f);
+const LAYER: (u64, u32) = (LAYER_CLASS, 0x2fd0_8c8f);
 /// `(widget, parts)`: marks what of a widget is to be painted again.
-const INVALIDATE: usize = 0x0076_c100;
 const INVALIDATE_PROLOGUE: [u8; 7] = [0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x20];
 const CONTENT: u32 = 0x200;
 /// All parts, as a widget just shown has them.
@@ -47,90 +48,59 @@ const AGAIN_US: [u64; 4] = [0, 60_000, 200_000, 450_000];
 /// In a widget's flags (`+0x148`): it has nothing of its own to draw. The title sets it for empty layers, gives
 /// them nothing to draw on and drops what [`INVALIDATE`] asks; it clears it like this for those that do draw.
 const DRAWS_NOTHING: u32 = 1;
-/// `(screens)`, each frame: paints the widgets marked. Their count is at `+0x12e4` and the widgets at `+0x12e8`,
-/// each at its own index (`+0x130`).
-const PAINT_PASS: usize = 0x0530_d5e0;
 /// `(controller, &point)`: selects the item of its list whose centre is nearest to the point (in the phone's
 /// units), and makes the list its screen's. The title's own, for the arrows out of one list into another.
-const SELECT_NEAREST: usize = 0x0232_ed00;
 const SELECT_NEAREST_PROLOGUE: [u8; 12] = [0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53];
-/// A list in a list: what holds the items of one part of a page.
-const SECTION: u64 = 0x0631_ad00;
 /// `(list widget, item, &slot, &line, &column, &row)`: where an item is in the widget its parent is.
-const ITEM_PLACE: usize = 0x02a2_94d0;
 const ITEM_PLACE_PROLOGUE: [u8; 10] = [0x48, 0x8b, 0x01, 0x48, 0x8b, 0x80, 0xd0, 0x02, 0x00, 0x00];
 /// `(widget)`: itself if it is one that has items, or 0.
-const LIST_WIDGET: usize = 0x0232_8ed0;
 const LIST_WIDGET_PROLOGUE: [u8; 9] = [0x56, 0x57, 0x48, 0x83, 0xec, 0x28, 0x48, 0x85, 0xc9];
 /// `(a controller's +0x30)`: what [`FOCUS_WIDGET`] takes second.
-const CONTEXT: usize = 0x0160_1b90;
 const CONTEXT_PROLOGUE: [u8; 4] = [0x48, 0x83, 0xec, 0x28];
 /// `(controller, column)`, and the row's: where the arrows go on from.
-const SET_COLUMN: usize = 0x0232_e8f0;
 const SET_COLUMN_PROLOGUE: [u8; 9] = [0x39, 0x91, 0x9c, 0x01, 0x00, 0x00, 0x75, 0x01, 0xc3];
-const SET_ROW: usize = 0x0232_e910;
 const SET_ROW_PROLOGUE: [u8; 9] = [0x39, 0x91, 0xa0, 0x01, 0x00, 0x00, 0x75, 0x01, 0xc3];
 /// `(controller, 1)`: its list is its screen's.
-const SET_ACTIVE: usize = 0x0232_e930;
 const SET_ACTIVE_PROLOGUE: [u8; 15] = [0x56, 0x48, 0x83, 0xec, 0x20, 0x48, 0x8d, 0x81, 0xb1, 0x01, 0x00, 0x00, 0x88, 0x91, 0xb1];
 /// `(controller + 0x160)`: no arrow is held in it any more.
-const NO_REPEAT: usize = 0x0230_b090;
 const NO_REPEAT_PROLOGUE: [u8; 14] = [0xc5, 0xf9, 0x76, 0xc0, 0x48, 0xc7, 0x01, 0x00, 0x00, 0x00, 0x00, 0xc7, 0x41, 0x08];
 /// `(controller's parent, controller)`: of the lists there, this is the one now.
-const TAKE_OVER: usize = 0x0232_e720;
 const TAKE_OVER_PROLOGUE: [u8; 16] = [0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xec, 0x48];
 /// `(widget, whether another is selected next)`: shows an item as not selected; nothing if it does not show it.
 /// [`SELECT_NEAREST`] forgets what was selected without this, for the title did it before.
-const UNSELECT: usize = 0x0230_b540;
 const UNSELECT_PROLOGUE: [u8; 15] = [0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x40, 0x48, 0x8d, 0x7c, 0x24, 0x28, 0x48, 0x89, 0xce];
 /// `(controller)`: its list is left for another: its item is unselected, it is no longer its screen's (`+0x1b1`).
-const LEAVE_LIST: usize = 0x0232_e8a0;
 const LEAVE_LIST_PROLOGUE: [u8; 14] = [0x56, 0x48, 0x83, 0xec, 0x20, 0x48, 0x89, 0xc8, 0x66, 0x83, 0x78, 0x68, 0x00, 0x74];
 /// A screen with nothing to select for this long is one for the arrows; sooner it may still be opening.
 const EMPTY_US: u64 = 600_000;
 /// `(widget)`: an item that can be selected.
-const SELECTABLE: usize = 0x00c8_0b90;
 const SELECTABLE_PROLOGUE: [u8; 7] = [0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x30];
 /// How far beside an item (the phone's units) the finger still is on it: more than half of the gap between the
 /// icons, across the corners too.
 const NEAR: f32 = 20.0;
-/// What scrolls (`0x146311fe0` and its kind): this function is at `+0x398` of their vtable. What they are
+/// What scrolls (`RVA 0x0631_1fe0` and its kind): `SCROLL_BY` is at `+0x398` of their vtable. What they are
 /// scrolled to is at `+0x3b0`, in the phone's units.
-const SCROLL_BY: usize = 0x02a2_a4e0;
 const SCROLL_BY_SLOT: u64 = 0x398;
 /// `(scroller, &range)`: how far it scrolls each way; 0 if it does not.
-const SCROLL_RANGE: usize = 0x058c_8c50;
 const SCROLL_RANGE_PROLOGUE: [u8; 7] = [0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x40];
 /// `(scroller, &place, &range)`: scrolls it there, no further than the range; 0 if that is where it is.
-const SCROLL_TO: usize = 0x02a2_8cd0;
 const SCROLL_TO_PROLOGUE: [u8; 12] = [0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x81, 0xec, 0x98, 0x00, 0x00, 0x00];
 /// `(scroller, 0)`: after [`SCROLL_TO`], what is in it is placed and painted again.
-const SCROLLED: usize = 0x02a2_a680;
 const SCROLLED_PROLOGUE: [u8; 11] = [0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x60];
 /// What scrolls keeps the item the title last asked it to show until it had to move for it: its path at `+0x1d0`
 /// (`+0x1c0` points there, the length at `+0x290` and `+0x1c8`) and whether to glide there (`+0x4ca`). The first
-/// item of a list just opened is in view, so it is kept, and the next layout goes back to it (`0x145872080`).
+/// item of a list just opened is in view, so it is kept, and the next layout goes back to it (`RVA 0x0587_2080`).
 const TO_SHOW: [u64; 5] = [0x1c0, 0x1d0, 0x290, 0x1c8, 0x4ca];
 /// `(scroller, &path, glide)`: scrolls it to the item of that path; an empty path is no item, then nothing moves.
-const SHOW_ITEM: usize = 0x02a3_f3b0;
 const SHOW_ITEM_PROLOGUE: [u8; 6] = [0x41, 0x57, 0x41, 0x56, 0x56, 0x57];
 /// `(scroller, &part, glide)`: scrolls it to that part (x, y, 0 to 1) of its range.
-const SHOW_PART: usize = 0x02a3_f070;
 const SHOW_PART_PROLOGUE: [u8; 5] = [0x41, 0x56, 0x56, 0x57, 0x53];
-/// A long list: room for all its items (`+0x1e0`), and widgets (its children, in their items' order) for those
-/// about the one selected only. The title moves them along with the selection, by [`SHIFT_ROWS`].
-const LONG_LIST: u64 = 0x0631_b060;
 /// `(a widget's +0xf8)`: which item of its list it shows; -1 for none.
-const ITEM_INDEX: usize = 0x02a2_d4f0;
 const ITEM_INDEX_PROLOGUE: [u8; 4] = [0x48, 0x83, 0xec, 0x28];
-/// The event's vtable. After it the list's name (its `+0x1d0`), how many items its widgets move on by, and
-/// whether round its ends (`0x142a3ac90` sends it like this).
-const SHIFT_ROWS: usize = 0x0631_71c0;
 /// `(the events' queue, &event)`: sends it, from any thread; it is copied. The queue is what [`EVENTS`] holds.
-const SEND: usize = 0x01b1_9f00;
+/// (`SHIFT_ROWS` event vtable is sent as in `RVA 0x02a3_ac90`.)
 const SEND_PROLOGUE: [u8; 14] = [0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x60, 0x80, 0xb9, 0x10, 0x2b, 0x08, 0x00, 0x01];
 /// `()`: the events' queue.
-const EVENTS: usize = 0x0078_7a40;
 const EVENTS_PROLOGUE: [u8; 3] = [0x48, 0x8b, 0x05];
 /// Widgets asked to move on have, after this, or they are asked again.
 const SHIFT_WAIT_US: u64 = 250_000;
@@ -1096,7 +1066,7 @@ fn nested(base: usize, w: u64, item: u64) -> bool {
 }
 
 /// Selects the [`nested`] `item` of the list of `controller`: as [`SELECT_NEAREST`] does once it has found one,
-/// but with its place in its own parent, as the title's event for a widget to select (`0x1418605d0`).
+/// but with its place in its own parent, as the title's event for a widget to select (`RVA 0x0186_05d0`).
 ///
 /// # Safety
 /// As [`items`], for a controller with the input and one of its items.
@@ -1542,7 +1512,7 @@ unsafe fn forget_shown(w: u64) {
     if u64_at(path) != own || u64_at(count) == 0 {
         return;
     }
-    // SAFETY: the caller's; its own fields, as `0x142a3f3b0` sets them.
+    // SAFETY: the caller's; its own fields, as `SHOW_ITEM` sets them.
     unsafe {
         *(length as *mut u32) = 0;
         *(count as *mut u64) = 0;

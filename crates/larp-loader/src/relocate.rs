@@ -110,10 +110,17 @@ unsafe fn layout(base: usize) -> Option<Layout> {
         if header_u32(pe) != 0x4550 || header_u16(optional) != 0x20B {
             return None;
         }
-        let len = header_u32(optional.checked_add(56)?) as usize;
-        if len == 0 {
+        let header_len = header_u32(optional.checked_add(56)?) as usize;
+        if header_len == 0 {
             return None;
         }
+        // When a BOLT PE has its in-memory `OptionalHeader.SizeOfImage` restored
+        // to retail `1.0.2.1` for `.asi`/`VISE` compatibility (`NS3-4.1`), honor
+        // the true full mapped extent recorded by `larp-loader` so `.pdata2` and
+        // `.texthot` stay visible to `move_data` and `function_ends`.
+        let len = crate::windows::mapped_image_size(base)
+            .map_or(header_len, |mapped| mapped.max(header_len));
+        let len_u32 = u32::try_from(len).ok()?;
         let image_end = base.checked_add(len)?;
         let u16_at = |at: usize| -> Option<u16> {
             let p = base.checked_add(at)?;
@@ -189,7 +196,7 @@ unsafe fn layout(base: usize) -> Option<Layout> {
             }
             at += block;
         }
-        Some(Layout { len: len as u32, code, functions, pointers })
+        Some(Layout { len: len_u32, code, functions, pointers })
     }
 }
 
@@ -534,5 +541,55 @@ mod tests {
         bytes[0x1FFF] = 0xC3;
         let ends = unsafe { function_ends(bytes.as_ptr() as usize, &[0x1F80]) };
         assert_eq!(ends, vec![Some(0x2000)]);
+    }
+
+    #[test]
+    fn bolt_restored_size_of_image_preserves_pdata2_and_texthot_in_layout_and_function_ends() {
+        let mut bytes = vec![0u8; 0x4000];
+        let retail_soi = 0x2000u32;
+        let bolt_mapped_len = 0x4000usize;
+        let optional = write_minimal_pe(&mut bytes, retail_soi);
+        let pe = optional - 24;
+        // 3 sections: `.text` (0x1000..0x2000), `.pdata2` (0x2000..0x3000), `.texthot` (0x3000..0x3100).
+        bytes[pe + 6..pe + 8].copy_from_slice(&3u16.to_le_bytes());
+        let sec0 = optional + 240;
+        let write_sec = |buf: &mut [u8], idx: usize, name: &[u8], vsize: u32, rva: u32, chars: u32| {
+            let off = sec0 + idx * 40;
+            buf[off..off + name.len()].copy_from_slice(name);
+            buf[off + 8..off + 12].copy_from_slice(&vsize.to_le_bytes());
+            buf[off + 12..off + 16].copy_from_slice(&rva.to_le_bytes());
+            buf[off + 36..off + 40].copy_from_slice(&chars.to_le_bytes());
+        };
+        write_sec(&mut bytes, 0, b".text", 0x1000, 0x1000, 0x6000_0020);
+        write_sec(&mut bytes, 1, b".pdata2", 0x1000, 0x2000, 0x4000_0040);
+        write_sec(&mut bytes, 2, b".texthot", 0x0100, 0x3000, 0x6000_0020);
+
+        // DataDirectory[3] (EXCEPTION) points at `.pdata2` at 0x2000 (past restored retail SOI).
+        let dir3 = optional + 112 + 8 * 3;
+        bytes[dir3..dir3 + 4].copy_from_slice(&0x2000u32.to_le_bytes());
+        bytes[dir3 + 4..dir3 + 8].copy_from_slice(&24u32.to_le_bytes());
+        // Two sorted RUNTIME_FUNCTION entries: `.text` 0x1000..0x1010 and `.texthot` 0x3000..0x3020.
+        bytes[0x2000..0x2004].copy_from_slice(&0x1000u32.to_le_bytes());
+        bytes[0x2004..0x2008].copy_from_slice(&0x1010u32.to_le_bytes());
+        bytes[0x200C..0x2010].copy_from_slice(&0x3000u32.to_le_bytes());
+        bytes[0x2010..0x2014].copy_from_slice(&0x3020u32.to_le_bytes());
+
+        // Empty DataDirectory[5] (BASERELOC) inside the image.
+        let dir5 = optional + 112 + 8 * 5;
+        bytes[dir5..dir5 + 4].copy_from_slice(&0x2100u32.to_le_bytes());
+        bytes[dir5 + 4..dir5 + 8].copy_from_slice(&0u32.to_le_bytes());
+
+        let img_ptr = bytes.as_ptr() as usize;
+        // Without loader registration, restored retail SizeOfImage still fails closed.
+        assert!(unsafe { layout(img_ptr) }.is_none());
+
+        // With `larp-loader`'s registered mapped span, both `.text` and `.texthot` plus `.pdata2` resolve cleanly.
+        crate::windows::register_mapped_image(img_ptr, bolt_mapped_len);
+        let parsed = unsafe { layout(img_ptr) }.expect("registered BOLT image must parse past restored SizeOfImage");
+        assert_eq!(parsed.len, bolt_mapped_len as u32);
+        assert_eq!(parsed.code, vec![0x1000..0x2000, 0x3000..0x3100]);
+        assert_eq!(parsed.functions, vec![(0x1000, 0x1010), (0x3000, 0x3020)]);
+        assert_eq!(unsafe { function_ends(img_ptr, &[0x1000, 0x3000]) }, vec![Some(0x1010), Some(0x3020)]);
+        crate::windows::unregister_mapped_image(img_ptr);
     }
 }

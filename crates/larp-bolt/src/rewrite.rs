@@ -182,7 +182,6 @@ pub fn relocate_function(
         let ins_rel = (ins.ip() - old_start_va) as usize;
         let next_rel = (ins.next_ip() - old_start_va) as usize;
         let new_next_va = image_base + u64::from(new_rva) + next_rel as u64;
-        let new_next_rva = new_rva + next_rel as u32;
 
         if ins.is_ip_rel_memory_operand() {
             let co = decoder.get_constant_offsets(&ins);
@@ -210,13 +209,15 @@ pub fn relocate_function(
                     if !co.has_immediate() || co.immediate_size() != 4 {
                         bail!("non-rel32 external branch at rva {:#x}", old_rva + ins_rel as u32);
                     }
-                    let old_target_rva = target_va.wrapping_sub(image_base) as u32;
-                    let final_target_rva = moved_targets
-                        .get(&old_target_rva)
-                        .copied()
-                        .unwrap_or(old_target_rva);
-                    let rel_i64 = i64::from(final_target_rva) - i64::from(new_next_rva);
-                    let rel = i32::try_from(rel_i64).map_err(|_| {
+                    let final_target_va = target_va
+                        .checked_sub(image_base)
+                        .and_then(|v| u32::try_from(v).ok())
+                        .and_then(|old_target_rva| moved_targets.get(&old_target_rva).copied())
+                        .map_or(target_va, |new_target_rva| {
+                            image_base.wrapping_add(u64::from(new_target_rva))
+                        });
+                    let rel_i128 = i128::from(final_target_va) - i128::from(new_next_va);
+                    let rel = i32::try_from(rel_i128).map_err(|_| {
                         anyhow::anyhow!(
                             "branch rel32 overflow moving {old_rva:#x} -> {new_rva:#x}"
                         )
@@ -465,11 +466,12 @@ pub fn retarget_rdata_dir64(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use larp_titledb::rvadb::{RETAIL_1_0_2_1_IMAGE_BASE_U64, resolve_rva_u64};
 
     #[test]
     fn relocates_rip_relative_and_external_call_accurately() {
-        // Function at RVA 0x1000 (image_base = 0x1_4000_0000):
-        //   +0x00: 48 8b 05 fa 0f 00 00  mov rax, [rip + 0xffa] -> VA 0x1_4000_2001
+        // Function at RVA 0x1000 (image_base = RETAIL_1_0_2_1_IMAGE_BASE_U64):
+        //   +0x00: 48 8b 05 fa 0f 00 00  mov rax, [rip + 0xffa] -> RVA 0x2001
         //   +0x07: e8 f4 0f 00 00        call +0xff4 -> RVA 0x2000 (moved to 0xB20_0100)
         //   +0x0c: 74 02                 je +2 -> +0x10 (internal rel8)
         //   +0x0e: 31 c0                 xor eax, eax
@@ -481,7 +483,7 @@ mod tests {
             0x31, 0xC0,
             0xC3,
         ];
-        let image_base = 0x1_4000_0000u64;
+        let image_base = RETAIL_1_0_2_1_IMAGE_BASE_U64;
         let rf = RuntimeFunction {
             begin_rva: 0x1000,
             end_rva: 0x1011,
@@ -498,28 +500,38 @@ mod tests {
         moved.insert(0x2000, 0x0B20_0100);
         let reloc = relocate_function(&orig, 0x1000, 0x0B20_0000, image_base, &moved).unwrap();
 
-        // Decode relocated bytes at 0x1_4B20_0000 and verify exact target VAs!
-        let mut dec = Decoder::with_ip(64, &reloc, image_base + 0x0B20_0000, DecoderOptions::NONE);
+        // Decode relocated bytes at RVA 0x0B20_0000 and verify exact target VAs!
+        let mut dec = Decoder::with_ip(
+            64,
+            &reloc,
+            resolve_rva_u64(image_base, 0x0B20_0000),
+            DecoderOptions::NONE,
+        );
         let i0 = dec.decode();
-        assert_eq!(i0.ip_rel_memory_address(), image_base + 0x2001);
+        assert_eq!(i0.ip_rel_memory_address(), resolve_rva_u64(image_base, 0x2001));
         let i1 = dec.decode();
-        assert_eq!(i1.near_branch_target(), image_base + 0x0B20_0100);
+        assert_eq!(i1.near_branch_target(), resolve_rva_u64(image_base, 0x0B20_0100));
         let i2 = dec.decode();
-        assert_eq!(i2.near_branch_target(), image_base + 0x0B20_0010);
+        assert_eq!(i2.near_branch_target(), resolve_rva_u64(image_base, 0x0B20_0010));
 
         // Verify unmoved caller retargeting patches direct call in-place straight to `.texthot`.
         let mut unmoved = orig;
         let patched = retarget_unmoved_function(&mut unmoved, 0x1000, image_base, &moved);
         assert_eq!(patched, 1);
-        let mut udec = Decoder::with_ip(64, &unmoved, image_base + 0x1000, DecoderOptions::NONE);
+        let mut udec = Decoder::with_ip(
+            64,
+            &unmoved,
+            resolve_rva_u64(image_base, 0x1000),
+            DecoderOptions::NONE,
+        );
         let _ = udec.decode();
         let u1 = udec.decode();
-        assert_eq!(u1.near_branch_target(), image_base + 0x0B20_0100);
+        assert_eq!(u1.near_branch_target(), resolve_rva_u64(image_base, 0x0B20_0100));
     }
 
     #[test]
     fn indirect_branch_and_non_simple_unwind_stay_unmovable() {
-        let image_base = 0x1_4000_0000u64;
+        let image_base = RETAIL_1_0_2_1_IMAGE_BASE_U64;
         // `lea rax, [rip + 0x1ff9]` (-> 0x3000 in .rdata); `jmp rax`; padded with `nop`s to 16 B.
         let mut switch_fn = [0x90u8; 16];
         switch_fn[0..7].copy_from_slice(&[0x48, 0x8D, 0x05, 0xF9, 0x1F, 0x00, 0x00]);

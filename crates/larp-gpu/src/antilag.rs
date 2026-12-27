@@ -374,7 +374,7 @@ fn update_tick(
 ) -> HRESULT {
     if !wanted {
         let mut state = refusal.lock().unwrap_or_else(PoisonError::into_inner);
-        if state.count != 0 || state.last_hr.is_some() {
+        if state.count != 0 || state.last_hr.is_some() || state.slow_streak != 0 || state.slow_tripped {
             state.reset();
         }
     }
@@ -782,5 +782,50 @@ mod tests {
         st.reset();
         assert!(!st.is_capped());
         assert_eq!(st.slow_streak, 0);
+
+        // End-to-end `update_tick`: toggling Anti-Lag 2 off (!wanted) and back on
+        // must clear `slow_tripped` so updates resume cleanly.
+        let given = AtomicU32::new(MODE_ON);
+        let asked = AtomicBool::new(true);
+        let enabled = AtomicBool::new(true);
+        let paced = AtomicU64::new(0);
+        let refusal = Mutex::new(RefusalState {
+            epoch: 1,
+            count: 0,
+            slow_streak: SLOW_UPDATE_LIMIT,
+            slow_tripped: true,
+            last_hr: None,
+        });
+        let mut calls = 0usize;
+        // While tripped, null pacing updates are skipped.
+        assert_eq!(
+            update_tick(true, true, &given, &asked, &enabled, None, &paced, &refusal, |_| {
+                calls += 1;
+                S_OK
+            }),
+            S_OK
+        );
+        assert_eq!(calls, 0);
+        // Toggling off clears slow_tripped and transitions to MODE_OFF.
+        assert_eq!(
+            update_tick(false, false, &given, &asked, &enabled, None, &paced, &refusal, |_| {
+                calls += 1;
+                S_OK
+            }),
+            S_OK
+        );
+        assert!(!refusal.lock().unwrap().slow_tripped);
+        assert_eq!(given.load(Relaxed), MODE_OFF);
+        // Toggling back on re-enables and paces normally.
+        assert_eq!(
+            update_tick(true, true, &given, &asked, &enabled, None, &paced, &refusal, |_| {
+                calls += 1;
+                S_OK
+            }),
+            S_OK
+        );
+        assert_eq!(given.load(Relaxed), MODE_ON);
+        assert_eq!(paced.load(Relaxed), 1);
+        assert_eq!(calls, 3);
     }
 }

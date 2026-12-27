@@ -6,20 +6,20 @@
 //! PS5 build does while a DualSense is open, and as the Xbox build does
 //! otherwise:
 //!
-//! - the curve `0x1443a2ba0` (two callers: the single-strength rumble
-//!   emitter `0x1441c5e30`, and the scripts' pad shake `0x142233d50`, whose
+//! - the curve (`CURVE`, two callers: the single-strength rumble
+//!   emitter `RVA 0x041c_5e30`, and the scripts' pad shake `RVA 0x0223_3d50`, whose
 //!   strength is the script's 0..256 / 256). Strength `v`, clamped to 0..1:
 //!   - PS5 (`sub_8B31570`): below 0.1 only the light motor, at
 //!     `5.8333 v + 0.41667`; from 0.1 the heavy motor at `0.925 v + 0.075`,
 //!     and from 0.9 the light one at full as well;
 //!   - Xbox: the light motor at `0.996 v + 0.004`; from 0.5 the heavy one
 //!     at `0.8 v + 0.2`; above 0.9 the light one at the function's 250;
-//! - the pad-shake helper `0x14112d920` (28 callers: vehicles, weapons,
+//! - the pad-shake helper (`SHAKE`, 28 callers: vehicles, weapons,
 //!   impacts), duration, intensity and delay, levels of 256:
 //!   - PS5 (`0x270f220`): both motors at `254 v + 1`;
 //!   - Xbox: below 0.2 the light motor only, at `249 v + 1`; from 0.2 the
 //!     heavy one at `160 v + 40`; above 0.9 the light one at 250;
-//! - its copy `0x142234860`, with no delay, whose only caller (`0x140538ba0`)
+//! - its copy (`TRACKS`), with no delay, whose only caller (`RVA 0x0053_8ba0`)
 //!   plays the Xbox build's rumble tracks: envelopes some sounds carry for
 //!   its motors (engine, driving, burnout). The PS5 build reads none of
 //!   them for its motors (its control update has no such call; its pad
@@ -27,25 +27,21 @@
 //!   dropped.
 //!
 //! The helpers hand their levels to the title's two-motor submit
-//! (`0x14112d9d0`) as the originals do.
+//! (`SUBMIT`) as the originals do.
 
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
-const CURVE: usize = 0x43a_2ba0;
+use larp_titledb::rvadb::hle::dualsense::rumble::{
+    CURVE, MANAGER, SHAKE, SHAKE_MULTIPLIER, SUBMIT, TRACKS,
+};
+
 /// `vmovss xmm0, [rip+..]; vxorps xmm2, xmm2, xmm2; vminss xmm0, xmm0, xmm1`.
 const CURVE_ENTRY: [u8; 16] = [
     0xc5, 0xfa, 0x10, 0x05, 0x30, 0x43, 0xc2, 0x01, 0xc5, 0xe8, 0x57, 0xd2, 0xc5, 0xfa, 0x5d, 0xc1,
 ];
-const SHAKE: usize = 0x112_d920;
 /// `sub rsp, 0x38; vmulss xmm0, xmm1, [rip+..]`.
 const SHAKE_ENTRY: [u8; 12] = [0x48, 0x83, 0xec, 0x38, 0xc5, 0xf2, 0x59, 0x05, 0x64, 0xa8, 0x71, 0x05];
-const TRACKS: usize = 0x223_4860;
 const TRACKS_ENTRY: [u8; 12] = [0x48, 0x83, 0xec, 0x38, 0xc5, 0xf2, 0x59, 0x05, 0x24, 0x39, 0x61, 0x04];
-/// Both helpers' displaced `vmulss` instructions read this same `f32` (`Nerr/larp-nerr` `0e13cf52`).
-const SHAKE_MULTIPLIER: usize = 0x684_8190;
-/// The two-motor submit and the pad-shake manager the helpers hand it.
-const SUBMIT: usize = 0x112_d9d0;
-const MANAGER: usize = 0xab7_78d0;
 
 static BASE: AtomicUsize = AtomicUsize::new(0);
 /// Rumble-track calls dropped since the last [`tracks_dropped`], and the
@@ -95,7 +91,7 @@ fn ps5_split(x: f32) -> (f32, f32) {
     }
 }
 
-/// The Xbox build's split, exactly as `0x1443a2ba0` makes it: (heavy,
+/// The Xbox build's split, exactly as `CURVE` makes it: (heavy,
 /// light). Above 0.9 the light level is its own 250 (full once clamped).
 fn xbox_split(x: f32) -> (f32, f32) {
     let v = if x.is_nan() || x < 0.0 { 0.0 } else { x.min(1.0) };
@@ -129,7 +125,7 @@ fn ps5_shake(v: f32) -> (i32, i32) {
     (level, level)
 }
 
-/// The Xbox build's, exactly as `0x14112d920` makes them (scaling by the
+/// The Xbox build's, exactly as `SHAKE` makes them (scaling by the
 /// displaced live vibration-slider multiplier before clamping; shared by
 /// gameplay shakes and rumble tracks, leaving `ps5_shake`/`curve`/`xbox_split` untouched).
 fn xbox_shake(intensity: f32) -> (i32, i32) {

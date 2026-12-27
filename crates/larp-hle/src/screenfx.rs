@@ -18,21 +18,20 @@
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+use larp_titledb::rvadb::{
+    self,
+    hle::screenfx::{BUILD_CALL_SITE, BUILDER, VALUES, VIGNETTE_TABLES},
+};
+
 /// The first 16 hex digits of build 1.0.2.1's BLAKE3 hash.
 const BUILD_1_0_2_1: &str = "b99f876b74d4a77f";
 
-/// `0x14162dda4: call 0x14162ddb0`, the post-processing settings builder.
-/// Verified against `game_scarlett_master.exe` 1.0.2.1:
-/// - Caller `0x14162dda0`: `sub rsp, 0x28; call 0x14162ddb0; mov al, 1; add rsp, 0x28; ret`
-/// - Callee `0x14162ddb0..0x14163075b` (`UNWIND_INFO` `flags = 0`, single `ret` at `0x141630544`):
+/// `BUILD_CALL_SITE` (`RVA 0x0162_dda4`) calling `BUILDER` (`RVA 0x0162_ddb0`),
+/// the post-processing settings builder. Verified against `game_scarlett_master.exe` 1.0.2.1:
+/// - Caller `RVA 0x0162_dda0`: `sub rsp, 0x28; call BUILDER; mov al, 1; add rsp, 0x28; ret`
+/// - Callee `RVA 0x0162_ddb0..0x0163_075b` (`UNWIND_INFO` `flags = 0`, single `ret` at `RVA 0x0163_0544`):
 ///   0-arg `void` builder with no incoming stack arguments or `xmm0..xmm5` inputs.
-const BUILD_CALL_SITE: usize = 0x0162_dda4;
 const BUILD_CALL_OLD: [u8; 5] = [0xE8, 0x07, 0x00, 0x00, 0x00];
-const BUILDER: usize = 0x0162_ddb0;
-/// The frame's values, one `f32` a variable, by the variable's index.
-const VALUES: usize = 0x0ab4_8d40;
-/// The vignettes asked for: two tables, each four entries of 0x40 bytes from +0x10.
-const VIGNETTE_TABLES: [usize; 2] = [0x0765_9a80, 0x0765_9b90];
 
 /// Fade-to-black / transition protection threshold: values strictly above `5.0`
 /// are never neutralized so cutscene transitions remain intact.
@@ -228,7 +227,7 @@ unsafe fn exit_build(values: *mut f32, vignette_tables: [*mut u8; 2], mut saved:
     let _ = UNDER_WAY.try_with(|slot| slot.set(saved.values));
 }
 
-/// Direct Win64 call-site wrapper for `0x14162DDA4 -> 0x14162DDB0`: forwards
+/// Direct Win64 call-site wrapper for `BUILD_CALL_SITE -> BUILDER`: forwards
 /// `rcx..r9` and preserves `rax` with balanced `CALL`/`RET` (zero RSB poisoning).
 /// Each nested invocation saves/restores its own stack-local [`SavedState`] in
 /// LIFO order, and Rust work is wrapped in `catch_unwind` so no panic ever
@@ -237,14 +236,14 @@ unsafe extern "win64" fn builder_wrapper(rcx: u64, rdx: u64, r8: u64, r9: u64) -
     let base = BASE.load(Ordering::Acquire);
     // SAFETY: `BASE` is published with `Release` before `call_site` patches `BUILD_CALL_SITE`.
     let orig: unsafe extern "win64" fn(u64, u64, u64, u64) -> u64 =
-        unsafe { std::mem::transmute(base + BUILDER) };
+        unsafe { std::mem::transmute(rvadb::resolve_rva(base, BUILDER)) };
     let off = Effect::ALL.map(is_off);
     if off == [false; 4] || base == 0 {
-        // SAFETY: verified 0-arg `void` builder at `0x14162DDB0`.
+        // SAFETY: verified 0-arg `void` builder at `rvadb::hle::screenfx::BUILDER`.
         return unsafe { orig(rcx, rdx, r8, r9) };
     }
-    let values = (base + VALUES) as *mut f32;
-    let tables = VIGNETTE_TABLES.map(|table| (base + table) as *mut u8);
+    let values = rvadb::resolve_rva(base, VALUES) as *mut f32;
+    let tables = VIGNETTE_TABLES.map(|table| rvadb::resolve_rva(base, table) as *mut u8);
     let saved = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         // SAFETY: build-checked title `VALUES` array and `VIGNETTE_TABLES`.
         unsafe { enter_build(values, tables, off) }

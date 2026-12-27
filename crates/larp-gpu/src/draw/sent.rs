@@ -615,6 +615,7 @@ pub(super) fn zero_u64_inline(slice: &mut [u64]) {
 ///
 /// # Safety
 /// `src` and `dst` must be valid for `n` `u16` elements and must not overlap.
+#[cfg(test)]
 #[allow(unused_mut)]
 #[inline(always)]
 pub(super) unsafe fn copy_u16_seq_inline(mut src: *const u16, mut dst: *mut u16, n: usize) {
@@ -944,6 +945,7 @@ pub(super) fn replace_copy_u16_blocks_inline(dst: &mut Vec<u16>, src: &[table_re
     }
 }
 
+#[cfg(test)]
 #[inline(always)]
 pub(super) fn replace_copy_u32_inline(dst: &mut Vec<u32>, src: &[u32]) {
     let n = src.len();
@@ -958,6 +960,7 @@ pub(super) fn replace_copy_u32_inline(dst: &mut Vec<u32>, src: &[u32]) {
     }
 }
 
+#[cfg(test)]
 #[inline(always)]
 pub(super) fn replace_copy_u16_inline(dst: &mut Vec<u16>, src: &[u16]) {
     let n = src.len();
@@ -1208,7 +1211,7 @@ impl Sent {
         }
         let c = usize::from(compute);
         let ep = crate::barriers::cbv_write_barrier_epoch();
-        if ep == self.cbv_epoch[c] {
+        if ep == self.cbv_epoch[c] && !crate::host::d3d12_debug() {
             return;
         }
         self.rebind_cbvs_cold(list, compute, c, ep);

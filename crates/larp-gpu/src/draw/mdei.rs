@@ -652,26 +652,32 @@ impl State {
         }
         self.mdei_run.direct = false;
         if corner_vpg != 0 {
-            if allow_pass_hoist && !p.window_visibility_barrier && !(p.any_uav_writes || p.any_stores) {
-                self.mdei_run.pass_hoist = true;
-                self.mdei_run.inline_gather = false;
-                if self.pass_boundary_epoch == u64::MAX {
-                    self.pass_boundary_epoch = list.indirect_epoch();
-                }
-            } else {
-                self.mdei_run.inline_gather = true;
-                self.mdei_run.pass_hoist = false;
+            let (use_pass_hoist, use_inline) = select_mdei_gather_mode(
+                corner_vpg,
+                hazard_after_prep,
+                allow_pass_hoist,
+                allow_inline,
+                p.any_uav_writes || p.any_stores,
+                p.window_visibility_barrier,
+            );
+            self.mdei_run.pass_hoist = use_pass_hoist;
+            self.mdei_run.inline_gather = use_inline;
+            if use_pass_hoist && self.pass_boundary_epoch == u64::MAX {
+                self.pass_boundary_epoch = list.indirect_epoch();
             }
         } else if hazard_after_prep {
-            if allow_pass_hoist && !allow_inline {
-                self.mdei_run.pass_hoist = true;
-                self.mdei_run.inline_gather = false;
-                if self.pass_boundary_epoch == u64::MAX {
-                    self.pass_boundary_epoch = list.indirect_epoch();
-                }
-            } else {
-                self.mdei_run.inline_gather = true;
-                self.mdei_run.pass_hoist = false;
+            let (use_pass_hoist, use_inline) = select_mdei_gather_mode(
+                0,
+                true,
+                allow_pass_hoist,
+                allow_inline,
+                p.any_uav_writes || p.any_stores,
+                p.window_visibility_barrier,
+            );
+            self.mdei_run.pass_hoist = use_pass_hoist;
+            self.mdei_run.inline_gather = use_inline;
+            if use_pass_hoist && self.pass_boundary_epoch == u64::MAX {
+                self.pass_boundary_epoch = list.indirect_epoch();
             }
         } else {
             self.mdei_run.inline_gather = false;
@@ -758,6 +764,7 @@ impl State {
                     return true;
                 }
             }
+            self.sent.sync_cbvs(list, kind == DISPATCH);
             unsafe {
                 let Some(bounded) = ID3D12Resource::from_raw_borrowed(&bounded_raw) else {
                     return false;
@@ -920,12 +927,20 @@ impl State {
                             && let Some(src_buf_idx) = self.mdei_run.intern_buf_raw(bounded_raw as usize)
                         {
                             if hazard_now && !self.mdei_run.inline_gather {
-                                if allow_pass_hoist && (corner_vpg != 0 || !allow_inline) {
+                                let (use_pass_hoist, use_inline) = select_mdei_gather_mode(
+                                    corner_vpg,
+                                    true,
+                                    allow_pass_hoist,
+                                    allow_inline,
+                                    p.any_uav_writes || p.any_stores,
+                                    p.window_visibility_barrier,
+                                );
+                                if use_pass_hoist {
                                     self.mdei_run.pass_hoist = true;
                                     if self.pass_boundary_epoch == u64::MAX {
                                         self.pass_boundary_epoch = list.indirect_epoch();
                                     }
-                                } else {
+                                } else if use_inline {
                                     self.mdei_run.inline_gather = true;
                                     self.mdei_run.pass_hoist = false;
                                 }
@@ -1203,9 +1218,7 @@ impl State {
         }
         #[cfg(not(feature = "diagnostics"))]
         {
-            if crate::cardzones::active()
-                || (compute && crate::pipeline::spec::mode() != crate::pipeline::spec::Mode::Off)
-            {
+            if crate::cardzones::active() {
                 return;
             }
             let bind_idx = usize::from(compute);
@@ -2001,12 +2014,6 @@ impl State {
             }
         } else if direct {
             crate::indirect::mdei_direct_min_run()
-        } else if inline_gather {
-            if compute {
-                crate::indirect::mdei_inline_compute_min_run()
-            } else {
-                crate::indirect::mdei_inline_min_run()
-            }
         } else {
             crate::indirect::mdei_min_run()
         };
@@ -2209,6 +2216,7 @@ impl State {
                                 list.note_program(|| {
                                     format!("{} corner_vpg={corner_vpg} n=1", self.program_text("mdei_solo"))
                                 });
+                                self.sent.sync_cbvs(list, compute);
                                 list.list.ExecuteIndirect(sig, 1, dst_buf, dst_at, None, 0);
                             }
                         }
@@ -2222,6 +2230,7 @@ impl State {
                     ) {
                         #[cfg(not(feature = "diagnostics"))]
                         list.note_program(|| format!("{} kind={kind} n=1", self.program_text("mdei_solo")));
+                        self.sent.sync_cbvs(list, compute);
                         list.list.ExecuteIndirect(sig, 1, src_buf, d0_src_at, None, 0);
                     }
                 }
@@ -2392,6 +2401,7 @@ impl State {
                         list.note_program(|| {
                             format!("{} corner_vpg={corner_vpg} idx={idx}/{n}", self.program_text("mdei_solo"))
                         });
+                        self.sent.sync_cbvs(list, compute);
                         list.list.ExecuteIndirect(sig, 1, &dst_buf, dst_at, None, 0);
                     }
                 }
@@ -2419,6 +2429,7 @@ impl State {
                         list.note_program(|| {
                             format!("{} kind={kind} idx=0/{n}", self.program_text("mdei_solo"))
                         });
+                        self.sent.sync_cbvs(list, compute);
                         list.list.ExecuteIndirect(sig, 1, src_buf, d0.src_at, None, 0);
                     }
                 }
@@ -2468,6 +2479,7 @@ impl State {
                             list.note_program(|| {
                                 format!("{} kind={kind} idx={idx}/{n}", self.program_text("mdei_solo"))
                             });
+                            self.sent.sync_cbvs(list, compute);
                             list.list.ExecuteIndirect(sig, 1, src_buf, d.src_at, None, 0);
                         }
                     }
@@ -2757,8 +2769,6 @@ impl State {
         debug_assert_eq!(written, total_dw);
         unsafe { self.mdei_run.prefix_scratch.set_len(written) };
 
-        let mut chained_clamp: Option<&crate::host::workgraphs::MdeiChainedClampSpec> = None;
-        let _ = &mut chained_clamp;
         let (exec_buf, exec_off) = if direct {
             let Some((upload_buf, upload_off)) =
                 crate::indirect::mdei_alloc_upload_offset(&self.mdei_run.prefix_scratch, align)
@@ -2819,39 +2829,6 @@ impl State {
                     return MdeiEmitOutcome::Failed;
                 }
                 crate::indirect::note_corner_mdei_batch(n as u64);
-            } else if let Some(chained) = chained_clamp
-                && mdei_chained_clamp_enabled()
-                && !self.mdei_run.buf_raws.is_empty()
-                && let Some(src_raw) = self.mdei_run.buf_raws.first().copied()
-                && {
-                    let src_ptr = src_raw as *mut std::ffi::c_void;
-                    let src_opt = unsafe { ID3D12Resource::from_raw_borrowed(&src_ptr) };
-                    src_opt.is_some()
-                }
-            {
-                let src_ptr = self.mdei_run.buf_raws[0] as *mut std::ffi::c_void;
-                let src_res = unsafe { ID3D12Resource::from_raw_borrowed(&src_ptr) }.unwrap();
-                let jobs_offset_dw = written as u32;
-                let job_count = n as u32;
-                let batch = crate::indirect::MdeiDispatchBatch {
-                    src_buf: src_res.clone(),
-                    dst_buf: dst_buf.clone(),
-                    upload_buf: _upload_buf.clone(),
-                    upload_gpu,
-                    jobs_offset_dw,
-                    job_count,
-                };
-                if !crate::indirect::record_mdei_gather_with_chained_clamp(
-                    &list.list,
-                    &list.list7,
-                    list.list10.as_ref(),
-                    is_compute_queue,
-                    &batch,
-                    chained,
-                    Some(list),
-                ) {
-                    return MdeiEmitOutcome::Failed;
-                }
             } else if !crate::indirect::record_mdei_gather_inline(
                 &list.list,
                 &list.list7,
@@ -3832,6 +3809,7 @@ impl State {
                     list.list7.RSSetShadingRateImage(None);
                 }
                 self.rebind_prepass_baseline_with_plan(list, entry, &plan);
+                self.sent.sync_cbvs(list, false);
                 crate::query::before_draw(list);
                 if let (Some(sig), Some(dst_buf)) = (
                     ID3D12CommandSignature::from_raw_borrowed(&sig_ptr),
@@ -4582,12 +4560,45 @@ pub(super) fn mdei_pass_hoist_mode() -> PassHoistMode {
     #[cold]
     #[inline(never)]
     fn init() -> PassHoistMode {
-        let mode = parse_pass_hoist_mode(true, None);
+        let raw = std::env::var("LARP_MDEI_PASS_HOIST").ok();
+        let mode = parse_pass_hoist_mode(true, raw.as_deref());
         MODE.store(mode as u8, Ordering::Relaxed);
-        tracing::info!(?mode, "draw: MDEI pass hoist mode (LARP_MDEI_PASS_HOIST, V6-E2)");
+        tracing::info!(?mode, "draw: MDEI pass hoist mode (LARP_MDEI_PASS_HOIST, NS3-3.2)");
         mode
     }
     init()
+}
+
+/// Selects `(use_pass_hoist, use_inline_gather)` for an MDEI run so whole-pass
+/// `LARP_MDEI_PASS_HOIST=prepass` hoisting cleanly takes priority for non-UAV
+/// draws before Draw #0, while `6b8a69e6` `LARP_CORNER_MDEI_UAV_INLINE` keeps
+/// UAV/store `CornerVs` draws strictly on non-reordered `inline_gather` (`NS3-3.2`).
+#[inline(always)]
+pub(super) const fn select_mdei_gather_mode(
+    corner_vpg: u32,
+    hazard_after_prep: bool,
+    allow_pass_hoist: bool,
+    allow_inline: bool,
+    writes_uav: bool,
+    window_visibility_barrier: bool,
+) -> (bool, bool) {
+    if corner_vpg != 0 {
+        if allow_pass_hoist && !writes_uav && !window_visibility_barrier {
+            (true, false)
+        } else {
+            (false, true)
+        }
+    } else if hazard_after_prep {
+        if allow_pass_hoist && !writes_uav && !window_visibility_barrier {
+            (true, false)
+        } else if allow_inline {
+            (false, true)
+        } else {
+            (false, true)
+        }
+    } else {
+        (false, false)
+    }
 }
 
 #[inline(always)]
@@ -4773,6 +4784,7 @@ pub(super) const fn corner_mdei_eligible_with_uav_inline(
 /// Eligibility predicate for batched `CornerVs` arg-expand MDEI (`LARP_CORNER_MDEI`),
 /// matching all existing MDEI safety guards plus `stride >= 12` (4B-aligned),
 /// `verts_per_group != 0`, and `!any_uav_writes && !any_stores`.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 #[inline]
 pub(super) const fn corner_mdei_eligible(
@@ -4856,6 +4868,7 @@ pub(super) const fn corner_mdei_can_append_state(
 /// Accumulates into `batch` whenever `batch` already holds runs for
 /// `pass_boundary_epoch` (never wiping earlier runs unless `reset_per_run` or the
 /// epoch changed).
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn stage_mdei_run_into_pass_batch(
     batch: &mut crate::indirect::PassGatherBatch,
@@ -4887,6 +4900,7 @@ pub(super) fn stage_mdei_run_into_pass_batch(
     )
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn stage_mdei_run_into_pass_batch_with_epoch(
     batch: &mut crate::indirect::PassGatherBatch,
@@ -5136,5 +5150,22 @@ mod corner_midpass_tests {
         assert!(!corner_mdei_eligible_with_uav_inline(
             true, true, true, 1, false, 12, 0, 12, 384, true, false, false, true, false, false, true
         ));
+    }
+
+    #[test]
+    fn mdei_pass_hoist_prepass_pairs_cleanly_with_corner_uav_inline() {
+        assert_eq!(parse_pass_hoist_mode(true, None), PassHoistMode::PrePass);
+        assert_eq!(parse_pass_hoist_mode(true, Some("prepass")), PassHoistMode::PrePass);
+        assert_eq!(parse_pass_hoist_mode(true, Some("legacy")), PassHoistMode::Legacy);
+        assert_eq!(parse_pass_hoist_mode(true, Some("multirun")), PassHoistMode::MultiRun);
+        assert_eq!(parse_pass_hoist_mode(true, Some("0")), PassHoistMode::Off);
+        assert_eq!(parse_pass_hoist_mode(false, Some("prepass")), PassHoistMode::Off);
+
+        // Non-UAV draw before Draw #0 prefers whole-pass PrePass hoist over inline gather.
+        assert_eq!(select_mdei_gather_mode(0, true, true, true, false, false), (true, false));
+        assert_eq!(select_mdei_gather_mode(384, true, true, true, false, false), (true, false));
+        // UAV/store CornerVs draw (`6b8a69e6` `LARP_CORNER_MDEI_UAV_INLINE`) stays strictly on inline_gather.
+        assert_eq!(select_mdei_gather_mode(384, true, false, true, true, false), (false, true));
+        assert_eq!(select_mdei_gather_mode(384, true, true, true, true, false), (false, true));
     }
 }

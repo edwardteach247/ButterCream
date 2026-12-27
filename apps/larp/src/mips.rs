@@ -293,7 +293,7 @@ impl At {
     /// What names the texinfo's content but its first level
     /// (`larp_gpu::mips::Content`): the hash of its file's path (the
     /// file record's +36) and its index in the file's texinfos, as
-    /// `tex_mip_texinfo_name_hash` 0x1450E2130 computes it. None with no
+    /// `tex_mip_texinfo_name_hash` RVA 0x50E2130 computes it. None with no
     /// record, or a texinfo before the record's texinfos.
     fn content(&self, texinfo: usize) -> Option<layer::Content> {
         // SAFETY: the title's texinfo and its array of file records.
@@ -537,7 +537,7 @@ fn hand_out(t: &At, kind: Kind, texinfo: usize, class: Class, first: u32, size: 
     let cpu_read = hash == t.m.globals.readback_hash;
     // The title's view of a cube in a whole range names level 0 of the
     // description shifted to the range's first level
-    // (`desc_rewrite_texture_srv_mip_range` 0x144ECC67F, 0x144ECC6C6): the
+    // (`desc_rewrite_texture_srv_mip_range` RVA 0x4ECC67F, RVA 0x4ECC6C6): the
     // range's bytes are that image. The description's array size (+4), kind
     // (+6, 2 a cube), levels (+0xA) and flags (+0xC, +0xD), as the view
     // writer reads them from the texture's copy.
@@ -627,7 +627,7 @@ fn set_levels(handle: u64, first: u32) {
     }
 }
 
-/// In place of `tex_mip_residency_update_q(job) -> issued seq` 0x140122CE0,
+/// In place of `tex_mip_residency_update_q(job) -> issued seq` RVA 0x122CE0,
 /// with `tex_mip_drop_levels_q`, `tex_mip_commit_levels_q` and
 /// `tex_mip_create_texture_fresh_range_q`, which only it calls: the job's
 /// drops, then its loads, then the count and the job moved to the reading
@@ -647,7 +647,7 @@ extern "system" fn residency_update(job: u64) -> u64 {
             loop {
                 let entry = Entry(entries + 16 * i as usize);
                 let levels = entry.levels();
-                // 0x140122D5C: drops (cur > w) to none, or of an in-place set.
+                // RVA 0x122D5C: drops (cur > w) to none, or of an in-place set.
                 if (levels & 7) as u8 > (levels >> 61) as u8 {
                     let texinfo = entry.texinfo();
                     if levels < 1 << 61 || u64::from(t.class(texinfo).n()) < levels >> 61 {
@@ -665,7 +665,7 @@ extern "system" fn residency_update(job: u64) -> u64 {
         }
         let out = get::<i32>(job + 0x7C);
         if out < 0 {
-            // 0x140122DBB
+            // RVA 0x122DBB
             t.pool_release(out.wrapping_mul(-65536) as i64 as u64);
         }
         let mut i = get::<u32>(job + 0x68);
@@ -679,7 +679,7 @@ extern "system" fn residency_update(job: u64) -> u64 {
                 let class = t.class(texinfo);
                 let (cur, w, n) = (entry.cur(), entry.wanted(), class.n());
                 if cur >= w {
-                    // 0x140122E98: a drop to a coarser whole set (or the
+                    // RVA 0x122E98: a drop to a coarser whole set (or the
                     // same): one read of the set into a new whole range.
                     if w >= 1 && n >= w {
                         let first = class.first(w);
@@ -687,7 +687,7 @@ extern "system" fn residency_update(job: u64) -> u64 {
                         let size = t.round_size(bytes);
                         let handle = hand_out_whole(t, texinfo, class, first, size, t.name_hash(texinfo), &mut counter);
                         entry.set_memory(handle);
-                        // 0x140122F1B (none for a set the layer has on
+                        // RVA 0x122F1B (none for a set the layer has on
                         // the card)
                         t.read_for(handle, layer::wants_reads(handle), texinfo, first, 0, 0, bytes);
                         layer::issued(handle);
@@ -696,17 +696,17 @@ extern "system" fn residency_update(job: u64) -> u64 {
                 } else {
                     if cur == 0 {
                         let texture = if n >= w {
-                            // 0x140123043: the first residency, whole.
+                            // RVA 0x123043: the first residency, whole.
                             let size = t.round_size(u32::from(class.pages(class.first(w))) << 12);
                             fresh_range(t, texinfo, class.first(w), size, class.size(), &mut counter)
                         } else {
-                            // 0x140122F52: the first residency, in place. The
+                            // RVA 0x122F52: the first residency, in place. The
                             // title placed the texture at its range plus
                             // class+48; nothing is added to a handle.
                             let hash = t.name_hash(texinfo);
                             let handle = hand_out(t, Kind::InPlace, texinfo, class, class.first(w), class.size(), hash);
                             let view = u64::from(class.size().wrapping_sub(u32::from(class.base())));
-                            // 0x140122FF3
+                            // RVA 0x122FF3
                             t.create_texture(hash, class, handle, view)
                         };
                         if texture == 0 {
@@ -714,17 +714,17 @@ extern "system" fn residency_update(job: u64) -> u64 {
                         }
                         entry.set_memory(texture);
                     } else if n >= w {
-                        // 0x140123015: whole -> whole.
+                        // RVA 0x123015: whole -> whole.
                         let size = t.round_size(u32::from(class.pages(class.first(w))) << 12);
                         let handle = hand_out_whole(t, texinfo, class, class.first(w), size, t.name_hash(texinfo), &mut counter);
                         entry.set_memory(handle);
                     } else if n >= cur {
-                        // 0x140122E62: whole -> in place.
+                        // RVA 0x122E62: whole -> in place.
                         let hash = t.name_hash(texinfo);
                         let handle = hand_out(t, Kind::InPlace, texinfo, class, class.first(w), class.size(), hash);
                         entry.set_memory(handle);
                     }
-                    // 0x14012306D (in place -> in place: the memory as it is).
+                    // RVA 0x12306D (in place -> in place: the memory as it is).
                     commit_levels(t, entry.texinfo(), entry);
                 }
                 i += 1;
@@ -736,7 +736,7 @@ extern "system" fn residency_update(job: u64) -> u64 {
                 }
             }
         }
-        // 0x14012308B
+        // RVA 0x12308B
         let pages_in = get::<i32>(job + 0x78);
         t.pool_release((i64::from(pages_in.wrapping_shl(16))).wrapping_sub(i64::from(counter)) as u64);
         put::<u64>(job + 0x58, u64::MAX);
@@ -755,7 +755,7 @@ extern "system" fn residency_update(job: u64) -> u64 {
 }
 
 /// `tex_mip_create_texture_fresh_range_q(texinfo, size, view size,
-/// &counter)` 0x145204D60: a whole handle of `size` bytes holding the levels
+/// &counter)` RVA 0x5204D60: a whole handle of `size` bytes holding the levels
 /// from entry `first` (the residency update's wanted count; the title's
 /// function had no use for it), and the texture placed at it with a view of
 /// `view` bytes (`size` when 0). The title's allocation could fail and give
@@ -765,7 +765,7 @@ fn fresh_range(t: &At, texinfo: usize, first: u32, size: u32, view: u32, counter
     let hash = t.name_hash(texinfo);
     let handle = hand_out_whole(t, texinfo, class, first, size, hash, counter);
     let view = if view != 0 { view } else { size };
-    // 0x145204E12
+    // RVA 0x5204E12
     t.create_texture(hash, class, handle, u64::from(view))
 }
 
@@ -781,7 +781,7 @@ fn slot_takes(t: &At, slot: Slot, memory: u64) {
     }
 }
 
-/// `tex_mip_commit_levels_q(texinfo, entry)` 0x1443C4850: the reads of the
+/// `tex_mip_commit_levels_q(texinfo, entry)` RVA 0x43C4850: the reads of the
 /// job's new levels. A whole set: one read of it into the whole handle. In
 /// place: per new level entry (one read of them all for a single slice).
 /// The title's mapping of the new levels' pages (pager op 2, per slice) is
@@ -794,7 +794,7 @@ fn commit_levels(t: &At, texinfo: usize, entry: Entry) {
     let slot = t.slot(texinfo);
     let (cur, w) = (entry.cur(), entry.wanted());
     if cur == 0 && w == 0 {
-        // 0x1443C48CF
+        // RVA 0x43C48CF
         slot.set_texture(entry.memory());
         slot.set_resident(0);
         return;
@@ -802,10 +802,10 @@ fn commit_levels(t: &At, texinfo: usize, entry: Entry) {
     let class = t.class(texinfo);
     let n = class.n();
     if n >= w {
-        // 0x1443C48DF: the whole set into the whole handle.
+        // RVA 0x43C48DF: the whole set into the whole handle.
         let memory = entry.memory();
         let handle = if memory == 0 {
-            // 0x1443C490B
+            // RVA 0x43C490B
             self::memory(slot.texture())
         } else if cur != 0 {
             memory
@@ -817,27 +817,27 @@ fn commit_levels(t: &At, texinfo: usize, entry: Entry) {
         };
         let first = class.first(entry.wanted());
         let bytes = u32::from(class.pages(first)) << 12;
-        // 0x1443C4BD8
+        // RVA 0x43C4BD8
         t.read_for(handle, layer::wants_reads(handle), texinfo, first, 0, 0, bytes);
         layer::issued(handle);
         return;
     }
     let (handle, held) = if cur == 0 {
-        // 0x1443C48F5: the first residency, in place.
+        // RVA 0x43C48F5: the first residency, in place.
         slot_takes(t, slot, entry.memory());
         (self::memory(slot.texture()), 0)
     } else if n < cur {
-        // 0x1443C4945: in place -> in place, the slot texture's handle grows.
+        // RVA 0x43C4945: in place -> in place, the slot texture's handle grows.
         let handle = self::memory(slot.texture());
         set_levels(handle, class.first(w));
         (handle, cur)
     } else {
-        // 0x1443C48C1: whole -> in place, every level into the new handle.
+        // RVA 0x43C48C1: whole -> in place, every level into the new handle.
         (entry.memory(), 0)
     };
     // The layer may have the new level set on the card: then no read.
     let wants = layer::wants_reads(handle);
-    // 0x1443C4962
+    // RVA 0x43C4962
     let next = class.first(held + 1);
     let start = if held == 0 { 0 } else { class.offset(next) };
     let slices = class.slices();
@@ -846,7 +846,7 @@ fn commit_levels(t: &At, texinfo: usize, entry: Entry) {
         let last = class.first(w);
         let bytes = u32::from(class.pages(last).wrapping_add(class.offset(last)).wrapping_sub(start)) << 12;
         if slices == 1 {
-            // 0x1443C4A7F: the new levels in one read.
+            // RVA 0x43C4A7F: the new levels in one read.
             t.read_for(handle, wants, texinfo, next, 0, to, bytes);
             layer::issued(handle);
             return;
@@ -865,7 +865,7 @@ fn commit_levels(t: &At, texinfo: usize, entry: Entry) {
                 let mut from = 0u32;
                 for slice in 0..u32::from(slices) {
                     let to = u32::from(class.offset(at)).wrapping_add(slice.wrapping_mul(u32::from(class.stride()))) << 12;
-                    // 0x1443C4B41
+                    // RVA 0x43C4B41
                     t.read_for(handle, wants, texinfo, at, from, to, part);
                     from = from.wrapping_add(part);
                 }
@@ -878,7 +878,7 @@ fn commit_levels(t: &At, texinfo: usize, entry: Entry) {
     layer::issued(handle);
 }
 
-/// `tex_mip_drop_levels_q(texinfo, entry, &counter)` 0x1443C4D90: a drop
+/// `tex_mip_drop_levels_q(texinfo, entry, &counter)` RVA 0x43C4D90: a drop
 /// to no level gives the slot texture's handle back and releases or empties
 /// the texture; a drop in place shrinks the handle's level set (the title
 /// unmapped the dropped levels' pages, pager op 5 per slice).
@@ -886,7 +886,7 @@ fn drop_levels(t: &At, texinfo: usize, entry: Entry, counter: &mut i32) {
     let slot = t.slot(texinfo);
     let (cur, w) = (entry.cur(), entry.wanted());
     if cur == 0 && w == 0 {
-        // 0x1443C4F03
+        // RVA 0x43C4F03
         if slot.dword8() == 0 && slot.texture() != 0 {
             t.release_ref(slot.texture());
             slot.set_texture(0);
@@ -897,13 +897,13 @@ fn drop_levels(t: &At, texinfo: usize, entry: Entry, counter: &mut i32) {
     let class = t.class(texinfo);
     let n = class.n();
     let keep = if n >= cur {
-        // 0x1443C4F1E: a whole set dropped. The residency update calls the
+        // RVA 0x43C4F1E: a whole set dropped. The residency update calls the
         // drop only for w == 0 or n < w, so with n >= cur > w, w is 0.
         if w != 0 {
             unreached(0x1_443C_4F4E, "a whole set dropped to some levels");
         }
         let size = t.round_size(u32::from(class.pages(class.first(cur))) << 12);
-        // 0x1443C4F49: `tex_mip_free_fresh_range_q`.
+        // RVA 0x43C4F49: `tex_mip_free_fresh_range_q`.
         let texture = slot.texture();
         if let Some(bytes) = release_whole(self::memory(texture), size) {
             *counter = counter.wrapping_sub(bytes as i32);
@@ -911,12 +911,12 @@ fn drop_levels(t: &At, texinfo: usize, entry: Entry, counter: &mut i32) {
         set_memory(texture, 0);
         entry.memory() != 0 || slot.dword8() != 0
     } else if w == 0 {
-        // 0x1443C4EC9: in place, to none.
+        // RVA 0x43C4EC9: in place, to none.
         let (dword8, memory) = (slot.dword8(), entry.memory());
         free_texture_va(slot.texture());
         memory != 0 || dword8 != 0
     } else {
-        // 0x1443C4F6D: in place, to fewer.
+        // RVA 0x43C4F6D: in place, to fewer.
         let handle = self::memory(slot.texture());
         set_levels(handle, class.first(w));
         layer::issued(handle);
@@ -926,18 +926,18 @@ fn drop_levels(t: &At, texinfo: usize, entry: Entry, counter: &mut i32) {
         return;
     };
     if keep {
-        // 0x1443C4F88
+        // RVA 0x43C4F88
         t.take_storage(slot.texture(), 0);
         t.set_min_mip(slot.texture(), 0, 0x1_443C_4F88, class);
     } else {
-        // 0x1443C4F5F
+        // RVA 0x43C4F5F
         t.release_ref(slot.texture());
         slot.set_texture(0);
     }
     slot.set_resident(0);
 }
 
-/// `tex_mip_free_texture_va_q(texture)` 0x14041DB90: an in-place texture's
+/// `tex_mip_free_texture_va_q(texture)` RVA 0x41DB90: an in-place texture's
 /// handle released and its memory field cleared (the title gave the range's
 /// address space back), with no count.
 fn free_texture_va(texture: u64) {
@@ -948,7 +948,7 @@ fn free_texture_va(texture: u64) {
     }
 }
 
-/// In place of `tex_mip_release_levels_q(texinfo, entry)` 0x140121C70: a
+/// In place of `tex_mip_release_levels_q(texinfo, entry)` RVA 0x121C70: a
 /// job whose memory changed gives the old memory back (entry +8) after its
 /// swap-in; the slot's counters and view as the title's.
 extern "system" fn release_levels(texinfo: u64, entry: u64) -> u64 {
@@ -963,48 +963,48 @@ extern "system" fn release_levels(texinfo: u64, entry: u64) -> u64 {
     let class = t.class(texinfo);
     let n = class.n();
     if n >= cur {
-        // 0x140121D40: the old whole range.
+        // RVA 0x121D40: the old whole range.
         slot.set_requested(w);
         slot.pending().fetch_sub(1, Ordering::SeqCst);
         if slot.pending().load(Ordering::SeqCst) == 0 {
             slot.set_resident(entry.wanted());
             let first = slot.shown(class);
             if class.late_view() {
-                // 0x140121E9A
+                // RVA 0x121E9A
                 t.set_min_mip(slot.texture(), first, 0x1_4012_1E9A, class);
             } else {
-                // 0x140121E82
+                // RVA 0x121E82
                 t.slot_set_min_mip(texinfo, first);
             }
         }
         let size = t.round_size(u32::from(class.pages(class.first(entry.cur()))) << 12);
-        // 0x140121EE7: `xmem_mip_free_gpu_only`; 0x140121F02 the count.
+        // RVA 0x121EE7: `xmem_mip_free_gpu_only`; RVA 0x121F02 the count.
         if let Some(bytes) = release_whole(entry.memory(), size).or((!small(size)).then_some(size)) {
             if bytes != 0 {
                 t.pool_release(u64::from(bytes));
             }
         }
     } else if n >= w {
-        // 0x140121CD4: the old in-place memory (in place -> whole).
+        // RVA 0x121CD4: the old in-place memory (in place -> whole).
         slot.set_requested(w);
         slot.pending().fetch_sub(1, Ordering::SeqCst);
         if slot.pending().load(Ordering::SeqCst) == 0 {
             slot.set_resident(entry.wanted());
-            // 0x140121DF5
+            // RVA 0x121DF5
             t.slot_set_min_mip(texinfo, slot.shown(class));
         }
         let at = class.first(entry.cur());
         let bytes = ((u32::from(class.offset(at)) + u32::from(class.pages(at))) << 12).wrapping_add(0xFFFF) & 0x3FFF_0000;
-        // 0x140121E56, 0x140121E62: the unmap and the address space's free.
+        // RVA 0x121E56, RVA 0x121E62: the unmap and the address space's free.
         release_in_place(entry.memory());
-        // 0x140121E73
+        // RVA 0x121E73
         t.pool_release(u64::from(bytes));
     }
     0
 }
 
 /// In place of `tex_mip_release_ready_q(class key, levels, old memory)`
-/// 0x144FD2620: whether the old memory of a releasing job has no read
+/// RVA 0x4FD2620: whether the old memory of a releasing job has no read
 /// still to land (the title asked whether its pages were I/O-pinned).
 extern "system" fn release_ready(key: u64, levels: u64, old: u64) -> u64 {
     let t = at();
@@ -1017,7 +1017,7 @@ extern "system" fn release_ready(key: u64, levels: u64, old: u64) -> u64 {
     if n < cur && u64::from(n) < levels >> 61 {
         return 1;
     }
-    // 0x144FD2697
+    // RVA 0x4FD2697
     if !layer::is_handle(old) {
         warn(Warn::NotHandle, || format!("a releasing job's old memory is no handle ({old:#x})"));
         return 1;
@@ -1025,7 +1025,7 @@ extern "system" fn release_ready(key: u64, levels: u64, old: u64) -> u64 {
     u64::from(!layer::reads_pending(old))
 }
 
-/// In place of `tex_mip_drop_ready_q(texinfo, levels)` 0x144FD26E0:
+/// In place of `tex_mip_drop_ready_q(texinfo, levels)` RVA 0x4FD26E0:
 /// whether the slot texture's handle has no read still to land (the title
 /// asked whether the dropped levels' pages were I/O-pinned).
 extern "system" fn drop_ready(texinfo: u64, levels: u64) -> u64 {
@@ -1037,15 +1037,15 @@ extern "system" fn drop_ready(texinfo: u64, levels: u64) -> u64 {
     }
     let class = t.class(texinfo);
     if class.n() < cur {
-        // 0x144FD2783
+        // RVA 0x4FD2783
         if class.slices() == 0 {
             return 1;
         }
     } else if w != 0 {
-        // 0x144FD272C
+        // RVA 0x4FD272C
         return 1;
     }
-    // 0x144FD2818, 0x144FD2762
+    // RVA 0x4FD2818, RVA 0x4FD2762
     let handle = memory(t.slot(texinfo).texture());
     if !layer::is_handle(handle) {
         warn(Warn::NotHandle, || format!("a dropping texture's memory is no handle ({handle:#x})"));
@@ -1054,7 +1054,7 @@ extern "system" fn drop_ready(texinfo: u64, levels: u64) -> u64 {
     u64::from(!layer::reads_pending(handle))
 }
 
-/// In place of `tex_mip_swap_in_levels(texinfo, entry)` 0x1443C4BF0: the
+/// In place of `tex_mip_swap_in_levels(texinfo, entry)` RVA 0x43C4BF0: the
 /// slot texture takes the job's levels. A whole set or a switch to a whole
 /// set: the texture's memory becomes the job's handle and the job keeps the
 /// old one for its release (the title rounded an old in-place address down
@@ -1084,7 +1084,7 @@ fn swap_levels(t: &At, texinfo: usize, entry: Entry) {
     if cur != 0 && (n >= cur || n >= w) {
         let old = memory(texture);
         let pitch = if n >= cur {
-            // 0x1443C4C78
+            // RVA 0x43C4C78
             let bytes = if n >= w {
                 u32::from(class.pages(class.first(w))) << 12
             } else {
@@ -1092,7 +1092,7 @@ fn swap_levels(t: &At, texinfo: usize, entry: Entry) {
             };
             bytes >> 10
         } else {
-            // 0x1443C4C9C
+            // RVA 0x43C4C9C
             4 * u32::from(class.pages(class.first(w)))
         };
         set_memory(texture, entry.memory());
@@ -1105,22 +1105,22 @@ fn swap_levels(t: &At, texinfo: usize, entry: Entry) {
         entry.set_memory(old);
         slot.pending().fetch_add(1, Ordering::SeqCst);
     } else {
-        // 0x1443C4C52: the first residency, or in place -> in place.
+        // RVA 0x43C4C52: the first residency, or in place -> in place.
         if slot.pending().load(Ordering::SeqCst) == 0 {
             slot.set_resident(entry.wanted());
         }
         entry.set_memory(0);
         slot.set_requested(entry.wanted());
     }
-    // 0x1443C4D1E
+    // RVA 0x43C4D1E
     if !class.late_view() || entry.memory() == 0 {
-        // 0x1443C4D8B
+        // RVA 0x43C4D8B
         t.set_min_mip(slot.texture(), slot.shown(class), 0x1_443C_4D8B, class);
     }
 }
 
 /// In place of `tex_mip_slot_free_memory_q(texinfo, &slot.texture) ->
-/// texture` 0x14516B5D0, with `tex_mip_free_fresh_range_q`: the slot
+/// texture` RVA 0x516B5D0, with `tex_mip_free_fresh_range_q`: the slot
 /// texture's handle released and the count given back (a small range at
 /// its size), the slot returned to the free list.
 extern "system" fn slot_free_memory(texinfo: u64, at_texture: u64) -> u64 {
@@ -1136,7 +1136,7 @@ extern "system" fn slot_free_memory(texinfo: u64, at_texture: u64) -> u64 {
         let requested = u32::from(slot.requested());
         let in_place = if requested != 0 { class.n() < requested } else { class.n() == 0 };
         if in_place {
-            // 0x14516B649
+            // RVA 0x516B649
             free_texture_va(texture);
         } else {
             // SAFETY: the title's texinfo; `tex_mip_slot_requested_bytes_q(its
@@ -1144,13 +1144,13 @@ extern "system" fn slot_free_memory(texinfo: u64, at_texture: u64) -> u64 {
             let bytes =
                 unsafe { t.call2(t.m.calls.requested_bytes, u64::from(get::<u32>(texinfo)), u64::from(index)) } as u32;
             let size = t.round_size(bytes);
-            // 0x14516B682: `tex_mip_free_fresh_range_q`, of the slot's texture.
+            // RVA 0x516B682: `tex_mip_free_fresh_range_q`, of the slot's texture.
             let owner = slot.texture();
             let given = release_whole(memory(owner), size).or((!small(size)).then_some(size));
             set_memory(owner, 0);
             if let Some(bytes) = given {
                 if bytes != 0 {
-                    // 0x14516B69D
+                    // RVA 0x516B69D
                     t.pool_release(u64::from(bytes));
                 }
             }
@@ -1180,7 +1180,7 @@ fn texture_address(texture: usize) -> u64 {
     }
 }
 
-/// In place of `tex_get_gpu_address(texture) -> address` 0x144ECC8F0. Its
+/// In place of `tex_get_gpu_address(texture) -> address` RVA 0x4ECC8F0. Its
 /// callers left are not mip textures' (the copies, `tex_release`,
 /// `tex_take_storage_or_release_deferred_q` with a resource object, the
 /// aliased targets): a mip handle here is said. A loaded handle is asked
@@ -1232,7 +1232,7 @@ fn view_words(t: &At, texture: usize, srv: &Block<40>) -> Block<64> {
 }
 
 /// In place of `desc_write_texture_srv(view, texture, params) -> bool`
-/// 0x14501F530: the title's choice of view kind, format and range; the
+/// RVA 0x501F530: the title's choice of view kind, format and range; the
 /// placed view at a handle is the layer's.
 extern "system" fn write_view(view: u64, texture: u64, params: u64) -> u64 {
     let t = at();
@@ -1255,7 +1255,7 @@ extern "system" fn write_view(view: u64, texture: u64, params: u64) -> u64 {
     let mapping = p32(0);
     srv.u32(8, if mapping == 2 { 0x1688 } else { (mapping & 0xFFFF_EFFF) ^ 0x1924 });
     let c = u32::from(pb(0x18));
-    // 0x14501F5AD: the format's plane by params+0x18.
+    // RVA 0x501F5AD: the format's plane by params+0x18.
     match texture_format {
         0x37 => {
             if c != 1 {
@@ -1291,7 +1291,7 @@ extern "system" fn write_view(view: u64, texture: u64, params: u64) -> u64 {
     let f14 = p32(0x14) as f32;
     // SAFETY: as above.
     let (array, dim, msaa, flags13) = unsafe { (get::<u16>(tex + 0x3C), tb(0x3E), tb(0x41), get::<i8>(tex + 0x45)) };
-    // 0x14501F5F5: the view kind, by params+0x19 or by the texture.
+    // RVA 0x501F5F5: the view kind, by params+0x19 or by the texture.
     let kind = match pb(0x19) {
         0 => match dim {
             1 if msaa != 0 => if array > 1 || flags13 < 0 { 7 } else { 6 },
@@ -1315,27 +1315,27 @@ extern "system" fn write_view(view: u64, texture: u64, params: u64) -> u64 {
     };
     match kind {
         4 => {
-            // 0x14501F630
+            // RVA 0x501F630
             srv.u32(4, 4);
             srv.f32(0x1C, f14);
             srv.u64(0x10, p64(4));
             srv.u32(0x18, u32::from(format == 0x16 || format == 0x78));
         }
         2 | 9 | 8 => {
-            // 0x14501F72F, 0x14501F780, 0x14501F7EF
+            // RVA 0x501F72F, RVA 0x501F780, RVA 0x501F7EF
             srv.u32(4, kind);
             srv.u64(0x10, p64(4));
             srv.f32(0x18, f14);
         }
         5 => {
-            // 0x14501F7C0
+            // RVA 0x501F7C0
             srv.u32(4, 5);
             // SAFETY: the parameters' 16 bytes from +4.
             unsafe { srv.copy16(0x10, p + 4) };
             srv.f32(0x24, f14);
         }
         10 => {
-            // 0x14501F851
+            // RVA 0x501F851
             srv.u32(4, 10);
             srv.u64(0x10, p64(4));
             srv.u32(0x18, p32(0xC).wrapping_mul(6));
@@ -1343,39 +1343,39 @@ extern "system" fn write_view(view: u64, texture: u64, params: u64) -> u64 {
             srv.f32(0x20, f14);
         }
         3 => {
-            // 0x14501F8D5
+            // RVA 0x501F8D5
             srv.u32(4, 3);
             // SAFETY: the parameters' 16 bytes from +4.
             unsafe { srv.copy16(0x10, p + 4) };
             srv.f32(0x20, f14);
         }
         6 => {
-            // 0x14501F8AB
+            // RVA 0x501F8AB
             srv.u32(4, 6);
             srv.u32(0x10, 0);
         }
         7 => {
-            // 0x14501F8EA
+            // RVA 0x501F8EA
             srv.u32(4, 7);
             srv.u64(0x10, p64(0xC));
         }
         _ => {}
     }
-    // 0x14501F664: the alias format's view.
+    // RVA 0x501F664: the alias format's view.
     let alias = if pb(0x1B) == 1 { u32::from(tb(0x4B)) } else { 0 };
     if alias != 0 {
         srv.u32(0, alias);
     } else if t.tracked(tex) {
-        // 0x14501F753: `desc_create_srv(resource, srv, slot)`.
+        // RVA 0x501F753: `desc_create_srv(resource, srv, slot)`.
         // SAFETY: the texture's resource object; the block lives through it.
         unsafe { t.call3(t.m.calls.create_srv, get::<u64>(tex + 0x20), srv.at() as u64, slot) };
         return 1;
     }
-    // 0x14501F686
+    // RVA 0x501F686
     let words = view_words(t, tex, &srv);
     let mut resource = Block::<56>::new();
     if alias != 0 {
-        // 0x14501F7FC: the resource object's own description (vt+0x50),
+        // RVA 0x501F7FC: the resource object's own description (vt+0x50),
         // the alias format, the render-target and unordered-access flags
         // cleared.
         // SAFETY: the texture's resource object, which the title's path
@@ -1395,13 +1395,13 @@ extern "system" fn write_view(view: u64, texture: u64, params: u64) -> u64 {
         // SAFETY: the title's texture: its bind flags (+0xE).
         t.d3d_desc(&mut resource, tex + 0x38, unsafe { get::<u16>(tex + 0xE) });
     }
-    // 0x14501F6FE
+    // RVA 0x501F6FE
     placed_view(t, tex, &resource, &words, slot);
     1
 }
 
 /// In place of `desc_rewrite_texture_srv_mip_range(view, first level,
-/// mode)` 0x144ECC510: the view of the texture's levels from `first` on
+/// mode)` RVA 0x4ECC510: the view of the texture's levels from `first` on
 /// (15: its coarsest only). For a texture whose memory is a handle the cube
 /// view keeps the full description and names its first level, as every
 /// other kind, where the title shifted the description to start at the
@@ -1426,7 +1426,7 @@ extern "system" fn rewrite_view(view: u64, first: u64, mode: u64) -> u64 {
     let levels = u32::from(tb(0x42));
     let mut first = first as u32;
     if first == 15 {
-        // 0x144ECC66C
+        // RVA 0x4ECC66C
         first = levels.wrapping_sub(1);
     }
     let mut srv = Block::<40>::new();
@@ -1437,7 +1437,7 @@ extern "system" fn rewrite_view(view: u64, first: u64, mode: u64) -> u64 {
     let (array, dim, flags12, flags13) = unsafe { (get::<u16>(tex + 0x3C), tb(0x3E), tb(0x44), get::<i8>(tex + 0x45)) };
     let mut shifted = false;
     if (dim < 2 && array >= 2) || (dim == 2 && array >= 7) || flags13 < 0 {
-        // 0x144ECC758
+        // RVA 0x4ECC758
         srv.u32(4, 5);
         srv.u32(0x10, first);
         srv.u32(0x14, levels.wrapping_sub(first));
@@ -1446,7 +1446,7 @@ extern "system" fn rewrite_view(view: u64, first: u64, mode: u64) -> u64 {
         srv.u32(0x20, u32::from(format == 0x16));
         srv.u32(0x24, 0);
     } else if dim == 2 {
-        // 0x144ECC67F
+        // RVA 0x4ECC67F
         srv.u32(4, 9);
         srv.u32(0x10, first);
         srv.u32(0x14, levels.wrapping_sub(first));
@@ -1455,13 +1455,13 @@ extern "system" fn rewrite_view(view: u64, first: u64, mode: u64) -> u64 {
         let handle = unsafe { get::<usize>(tex + 0x20) == 0 && layer::is_handle(get::<u64>(tex + 0x18)) };
         shifted = flags12 & 0x10 == 0 && !t.tracked(tex) && first != levels.wrapping_sub(1) && !handle;
     } else if dim == 3 && array >= 2 {
-        // 0x144ECC79C
+        // RVA 0x4ECC79C
         srv.u32(4, 8);
         srv.u32(0x10, first);
         srv.u32(0x14, levels.wrapping_sub(first));
         srv.u32(0x18, 0);
     } else {
-        // 0x144ECC5B0
+        // RVA 0x4ECC5B0
         srv.u32(4, 4);
         srv.u32(0x10, first);
         srv.u32(0x14, levels.wrapping_sub(first));
@@ -1469,12 +1469,12 @@ extern "system" fn rewrite_view(view: u64, first: u64, mode: u64) -> u64 {
         srv.u32(0x1C, 0);
     }
     if !shifted && t.tracked(tex) {
-        // 0x144ECC7D5
+        // RVA 0x4ECC7D5
         // SAFETY: the texture's resource object; the block lives through it.
         return unsafe { t.call3(t.m.calls.create_srv, get::<u64>(tex + 0x20), srv.at() as u64, slot) };
     }
     if shifted {
-        // 0x144ECC6C6: the view from level 0 of a description that starts
+        // RVA 0x4ECC6C6: the view from level 0 of a description that starts
         // at `first`.
         srv.u32(0x10, 0);
     }
@@ -1488,7 +1488,7 @@ extern "system" fn rewrite_view(view: u64, first: u64, mode: u64) -> u64 {
         resource.u32(0x18, resource.get32(0x18) >> (first & 0x1F));
         resource.u16(0x1E, resource.get_u16(0x1E).wrapping_sub(first as u16));
     }
-    // 0x144ECC658
+    // RVA 0x4ECC658
     placed_view(t, tex, &resource, &words, slot)
 }
 
@@ -1508,7 +1508,7 @@ fn tls_ready(t: &At) {
     }
 }
 
-/// In place of `tex_hashed_texture_readback_once_q()` 0x140123730: the one
+/// In place of `tex_hashed_texture_readback_once_q()` RVA 0x123730: the one
 /// mip texture the title's CPU reads, read once into the title's table of
 /// 16-byte texels. The title copied the texture's memory to the readback
 /// item's buffer on the card and read it three frames later; the layer
@@ -1527,7 +1527,7 @@ extern "system" fn readback_once() -> u64 {
             return 0;
         }
         let dictionary = u64::from(get::<u32>(t.g(g.readback_dict)));
-        // 0x14012389D
+        // RVA 0x12389D
         if t.call1(t.m.calls.dict_ready, dictionary) as u8 == 0 {
             return 0;
         }
@@ -1551,7 +1551,7 @@ extern "system" fn readback_once() -> u64 {
             }
             return 0;
         };
-        // 0x1401238D4
+        // RVA 0x1238D4
         let item = t.call1(t.m.calls.readback_item, texture) as usize;
         put::<u64>(t.g(g.readback_item), item as u64);
         if item == 0 {
@@ -1613,11 +1613,11 @@ extern "system" fn readback_once() -> u64 {
         }
         put::<u64>(item + 0x18, plain.as_ptr() as u64);
         put::<u8>(item + 0x4A, 1);
-        // 0x1401237C5: byte +0x121A4 of the context at +0x12A8 of the
+        // RVA 0x1237C5: byte +0x121A4 of the context at +0x12A8 of the
         // thread's block of the title's := 1, as the title writes it
         // before its reads.
         put::<u8>(get::<usize>(crate::hooks::title_tls_block() + 0x12A8) + 0x121A4, 1);
-        // 0x1401237E6: every texel through the item's reader (vt+0).
+        // RVA 0x1237E6: every texel through the item's reader (vt+0).
         let texel: extern "system" fn(usize, usize, u64, u64, u64, u64, u64, u64, u64) -> u64 =
             std::mem::transmute(get::<usize>(get::<usize>(item)));
         let table = t.g(g.readback_table);
@@ -1642,7 +1642,7 @@ extern "system" fn readback_once() -> u64 {
 }
 
 /// The reader's item freed (its copy destination +0x50, then the item) and
-/// the done flag set: 0x140123876.
+/// the done flag set: RVA 0x123876.
 fn finish_readback(t: &At, item: usize) {
     let g = &t.m.globals;
     tls_ready(t);
@@ -1655,7 +1655,7 @@ fn finish_readback(t: &At, item: usize) {
     }
 }
 
-/// In place of `tex_init_loaded_q(texture, &map) -> texture` 0x140325090: a
+/// In place of `tex_init_loaded_q(texture, &map) -> texture` RVA 0x325090: a
 /// loaded texture's place, the title's lines in the title's order; where
 /// the title passed the texture's memory to `tex_create_d3d_resource`, a
 /// loaded handle for the description as it then stands, with the bytes at
@@ -1670,22 +1670,22 @@ extern "system" fn init_loaded(texture: u64, map: u64) -> u64 {
     // SAFETY: the title's texture, being placed, and its map; the title's
     // functions of these arguments; the blocks live through each call.
     unsafe {
-        // 0x14032509B: the resource base fixes +0x18, +0x28 and +0x30.
+        // RVA 0x32509B: the resource base fixes +0x18, +0x28 and +0x30.
         t.call2(c.place_base, texture, map);
-        // 0x1403250AB
+        // RVA 0x3250AB
         put::<usize>(tex, t.g(t.m.globals.loaded_vtable));
         let bind = get::<u16>(tex + 0xE);
-        // 0x1403250B4
+        // RVA 0x3250B4
         if t.call1(c.needs_state_track, u64::from(bind)) as u8 != 0 {
-            // 0x1403250D5: slices 1 for a volume, else the array size.
+            // RVA 0x3250D5: slices 1 for a volume, else the array size.
             let slices = if get::<u8>(tex + 0x3E) != 3 { u32::from(get::<u16>(tex + 0x3C)) } else { 1 };
-            // 0x1403250D9
+            // RVA 0x3250D9
             t.call4(c.alloc_state_track, texture, u64::from(get::<u8>(tex + 0x42)), u64::from(slices), u64::from(bind));
         }
-        // 0x1403250EB: count * stride, the texture's bytes.
+        // RVA 0x3250EB: count * stride, the texture's bytes.
         let size = (u32::from(get::<u16>(tex + 0xC)) & 0xFFF).wrapping_mul(get::<u32>(tex + 8));
         let plain = || t.call1(c.plain_size, (tex + 0x38) as u64) as u32;
-        // 0x1403250F6: the level count cut, one at a time and not below 1,
+        // RVA 0x3250F6: the level count cut, one at a time and not below 1,
         // while the bytes are under the description's.
         if size < plain() {
             let mut levels = get::<u8>(tex + 0x42).wrapping_sub(1);
@@ -1701,7 +1701,7 @@ extern "system" fn init_loaded(texture: u64, map: u64) -> u64 {
                 }
             }
         }
-        // 0x140325118
+        // RVA 0x325118
         let memory = get::<u64>(tex + 0x18);
         let handle = if memory == 0 || layer::is_handle(memory) {
             warn(Warn::LoadedMemory, || {
@@ -1732,7 +1732,7 @@ extern "system" fn init_loaded(texture: u64, map: u64) -> u64 {
         let mut placement = Block::<48>::new();
         placement.u64(0x10, handle.unwrap_or(memory));
         placement.u64(0x18, u64::from(size));
-        // 0x140325141
+        // RVA 0x325141
         let created = t.call4(c.create_resource, texture, placement.at() as u64, 0, 0) as u8 != 0;
         if let Some(handle) = handle {
             layer::field_names(handle, get::<u64>(tex + 0x18) == handle);
@@ -1740,40 +1740,40 @@ extern "system" fn init_loaded(texture: u64, map: u64) -> u64 {
         if !created {
             unreached(0x1_4032_522D, "tex_create_d3d_resource failed for a loaded texture");
         }
-        // 0x140325152
+        // RVA 0x325152
         t.call1(c.view_init, get::<u64>(tex + 0x28));
         let srv = get::<usize>(tex + 0x28);
-        // 0x14032515B: the view's kind by dimension.
+        // RVA 0x32515B: the view's kind by dimension.
         let (array, flags13) = (get::<u16>(tex + 0x3C), get::<i8>(tex + 0x45));
         let (dimension, kind) = match get::<u8>(tex + 0x3E) {
-            // 0x1403251EF
+            // RVA 0x3251EF
             0 => (0u8, if array <= 1 && flags13 >= 0 { 0x20u8 } else { 0x30 }),
-            // 0x140325244
+            // RVA 0x325244
             1 if get::<u8>(tex + 0x41) != 0 => (1, if array <= 1 && flags13 >= 0 { 0x50 } else { 0x70 }),
-            // 0x140325179
+            // RVA 0x325179
             1 => (1, if array <= 1 && flags13 >= 0 { 0x40 } else { 0x60 }),
-            // 0x14032520D
+            // RVA 0x32520D
             2 => (2, if array <= 6 && flags13 >= 0 { 0x80 } else { 0x90 }),
-            // 0x14032523B
+            // RVA 0x32523B
             3 => (3, 0xA0),
-            // 0x140325262
+            // RVA 0x325262
             _ => (4, 0x10),
         };
-        // 0x140325199
+        // RVA 0x325199
         put::<usize>(srv + 8, tex);
         put::<u8>(srv + 0x10, kind | dimension);
         put::<u32>(srv + 0x12, u32::MAX);
         put::<u16>(srv + 0x16, u16::MAX);
-        // 0x1403251B8: the parameters: +0 the texture's word +0x4C, +4 every
+        // RVA 0x3251B8: the parameters: +0 the texture's word +0x4C, +4 every
         // level and slice (the title's 16 bytes), +0x14 0.
         let mut params = Block::<32>::new();
         params.copy16(4, t.g(t.m.globals.view_params_all));
         params.u64(0x14, 0);
         params.u32(0, u32::from(get::<u16>(tex + 0x4C)));
         let mut packed = Block::<16>::new();
-        // 0x1403251CB
+        // RVA 0x3251CB
         t.call3(c.view_params_clamp, texture, packed.at_mut() as u64, params.at_mut() as u64);
-        // 0x1403251DA: the view writer, replaced above.
+        // RVA 0x3251DA: the view writer, replaced above.
         if write_view(srv as u64, texture, params.at() as u64) as u8 == 0 {
             unreached(0x1_4032_5233, "desc_write_texture_srv failed for a loaded texture");
         }
@@ -1784,7 +1784,7 @@ extern "system" fn init_loaded(texture: u64, map: u64) -> u64 {
     texture
 }
 
-/// In place of `tex_release(texture)` 0x144FB0460, for every texture: its
+/// In place of `tex_release(texture)` RVA 0x4FB0460, for every texture: its
 /// resource object and owned memory given up now, the title's lines; and
 /// the layer told that the memory field no longer names a loaded handle
 /// (+0x18 is left as the title leaves it).
@@ -1796,17 +1796,17 @@ extern "system" fn release(texture: u64) -> u64 {
     // parts block lives through the call.
     unsafe {
         let memory = get::<u64>(tex + 0x18);
-        // 0x144FB0465
+        // RVA 0x4FB0465
         if get::<u8>(tex + 0x44) & 0x40 != 0 && memory != 0 {
             unreached(0x1_44FB_0508, "tex_release of a texture with description flag 0x40 and memory");
         }
-        // 0x144FB0479: the parts {+0 the object, +8 the owned memory's
+        // RVA 0x4FB0479: the parts {+0 the object, +8 the owned memory's
         // address, +0x10 dword +0x14, +0x14 mem & 3, +0x15 mem & 0x40}.
         let mut parts = Block::<32>::new();
         parts.u64(0, get::<u64>(tex + 0x20));
         let mut flags = get::<u16>(tex + 0x10);
         let address = if flags & 4 != 0 {
-            // 0x144FB04D2
+            // RVA 0x4FB04D2
             let address = gpu_address(texture);
             flags = get::<u16>(tex + 0x10);
             address
@@ -1818,10 +1818,10 @@ extern "system" fn release(texture: u64) -> u64 {
         parts.0[0x14] = (flags & 3) as u8;
         parts.0[0x15] = ((flags >> 6) & 1) as u8;
         if get::<u8>(tex + 0xE) & 0x40 != 0 {
-            // 0x144FB04DD: a depth texture. Not owned: its attribute of kind
+            // RVA 0x4FB04DD: a depth texture. Not owned: its attribute of kind
             // 2 decides (0xFF at +0x11, or none: a private reservation).
             let private = flags & 4 != 0 || {
-                // 0x144FB050E
+                // RVA 0x4FB050E
                 let mut node = get::<u64>(tex + 0x30);
                 let mut private = true;
                 while node != 0 {
@@ -1834,9 +1834,9 @@ extern "system" fn release(texture: u64) -> u64 {
                 }
                 private
             };
-            // 0x144FB04E2
+            // RVA 0x4FB04E2
             if private && get::<u8>(tex + 0x45) & 4 != 0 {
-                // 0x144FB04F0, 0x144FB0500: VirtualFree(address, 0,
+                // RVA 0x4FB04F0, RVA 0x4FB0500: VirtualFree(address, 0,
                 // MEM_RELEASE) through the title's import.
                 let at = t.call2(c.cpu_address_of, memory, get::<u64>(tex + 0x20));
                 let free: extern "system" fn(u64, u64, u32) -> i32 =
@@ -1844,7 +1844,7 @@ extern "system" fn release(texture: u64) -> u64 {
                 free(at, 0, 0x8000);
             }
         }
-        // 0x144FB04BC
+        // RVA 0x4FB04BC
         t.call1(c.release_parts, parts.at() as u64);
         put::<u64>(tex + 0x20, 0);
         if layer::is_loaded(memory) {
@@ -2077,7 +2077,7 @@ pub unsafe fn plain_layout(block: usize) -> usize {
         let shift = if block_format(format) { 2 } else { 0 };
         let bits = t.call1(t.m.calls.bits_per_element, u64::from(format)) as u32;
         let (format, level64) = (u64::from(format), u64::from(level));
-        // 0x140979D0C, 0x140979D22, 0x140979D34, 0x140979D4B
+        // RVA 0x979D0C, RVA 0x979D22, RVA 0x979D34, RVA 0x979D4B
         let row = (t.call3(c.row_pitch, u64::from(get::<u16>(block)), format, level64) as u32) << shift;
         let slice = t.call2(c.slice_pitch, block as u64, level64) as u32;
         let rows = (t.call3(c.level_extent, u64::from(get::<u16>(block + 2)), format, level64) as u32) >> shift;
@@ -2332,14 +2332,14 @@ unsafe fn loaded_view(
 static RAMP_IMAGES: LazyLock<std::sync::RwLock<HashMap<u64, Box<[u8]>>>> = LazyLock::new(Default::default);
 
 /// The format the colour ramp reads (it leaves any other alone,
-/// 0x14077A770): four bytes a texel.
+/// RVA 0x77A770): four bytes a texel.
 const RAMP_FORMAT: u64 = 0x1C;
 
 /// At the call of `tex_cpu_address_of_q(memory, resource)` in
-/// `tex_colour_ramp_sample_cpu_q` (0x14077A75D), every sample: the address
+/// `tex_colour_ramp_sample_cpu_q` (RVA 0x77A75D), every sample: the address
 /// the ramp adds its layout's offsets to. For a loaded handle, level 0's
 /// plain image at the title's row pitch for the format the ramp reads, kept
-/// until the texture's release; 0 (the ramp skips the sample, 0x14077A76A)
+/// until the texture's release; 0 (the ramp skips the sample, RVA 0x77A76A)
 /// when the layer has none. The ramp's layout objects are all
 /// [`ramp_layout`]'s, kept by the texture's size, so a texture with no
 /// handle, read at its memory through one of them, is said.
@@ -2387,7 +2387,7 @@ extern "system" fn ramp_address(memory: u64, resource: u64) -> u64 {
 /// The image for the colour ramp's first ask for loaded `handle`, with
 /// `LARP_RAMP_KEEP` at `mode`; `read` is the layer's read-back. `None`: there
 /// is none. `Some(None)`: the sampler refuses the texture's format whatever its
-/// address (0x14077A770), so it is told there is none, with no read.
+/// address (RVA 0x77A770), so it is told there is none, with no read.
 fn ramp_image(mode: u8, handle: u64, read: impl FnOnce() -> Option<layer::CpuImage>) -> Option<Option<layer::CpuImage>> {
     use layer::rampkeep::{self as rk, Answer, Ev};
     if mode == rk::OFF {
@@ -2429,10 +2429,10 @@ fn ramp_image(mode: u8, handle: u64, read: impl FnOnce() -> Option<layer::CpuIma
 }
 
 /// At the call of `tex_xg_layout_create_q(description block)` in
-/// `tex_colour_ramp_sample_cpu_q` (0x14077A876), once per texture size: a
+/// `tex_colour_ramp_sample_cpu_q` (RVA 0x77A876), once per texture size: a
 /// layout object for a plain image.
 extern "system" fn ramp_layout(block: u64) -> u64 {
-    // SAFETY: the ramp's description block (0x14077A7FE to 0x14077A873).
+    // SAFETY: the ramp's description block (RVA 0x77A7FE to RVA 0x77A873).
     unsafe { plain_layout(block as usize) as u64 }
 }
 
@@ -2442,7 +2442,7 @@ extern "system" fn ramp_layout(block: u64) -> u64 {
 /// ([`release`]). Shared, so a release leaves a reader its bytes.
 static ROWS_MEMORY: LazyLock<std::sync::RwLock<HashMap<u64, std::sync::Arc<[u8]>>>> = LazyLock::new(Default::default);
 
-/// The value that ends a row before its length (0x14404D959).
+/// The value that ends a row before its length (RVA 0x404D959).
 const ROW_END: u32 = 0xFFFF_BBFF;
 
 /// The number of rows and words per row encoded in the title's width.
@@ -2451,7 +2451,7 @@ fn row_dimensions(width: u16) -> (u32, u32) {
     (u32::from(width) >> shift, 1 << shift)
 }
 
-/// In place of `tex_rows_u32_read_from_memory_q(object)` 0x14404D770: the
+/// In place of `tex_rows_u32_read_from_memory_q(object)` RVA 0x404D770: the
 /// rows of dwords an archetype extension object keeps ({+0x20 capacity,
 /// +0x24 count, +0x28 rows of {count, count, values}}), read once per
 /// object from the first texture of its archetype's drawable that has
@@ -2469,7 +2469,7 @@ extern "system" fn rows_from_memory(object: u64) {
     // SAFETY: the title's object, drawable, texture list and textures, as
     // its function reads them; its allocator's memory.
     unsafe {
-        // 0x14404D78E
+        // RVA 0x404D78E
         let archetype = get::<u64>(o + 8);
         if archetype == 0 {
             return;
@@ -2478,9 +2478,9 @@ extern "system" fn rows_from_memory(object: u64) {
         if drawable == 0 {
             return;
         }
-        // 0x14404D7B1: the drawable's textures, a list ended by 0.
+        // RVA 0x404D7B1: the drawable's textures, a list ended by 0.
         let mut list = (get::<u64>(get::<usize>(drawable + 0x10) + 0x30) & !7) as usize;
-        // 0x14404D7BD: the rows the object has go.
+        // RVA 0x404D7BD: the rows the object has go.
         let had = get::<u32>(o + 0x24) as usize;
         let rows_at = get::<usize>(o + 0x28);
         for e in (0..had).map(|i| rows_at + 16 * i) {
@@ -2496,7 +2496,7 @@ extern "system" fn rows_from_memory(object: u64) {
         if list == 0 {
             return;
         }
-        // 0x14404D81C: the first texture with a view other than the default
+        // RVA 0x404D81C: the first texture with a view other than the default
         // texture's, memory, and a width that gives a row.
         let default = get::<u64>(t.g(t.m.globals.default_view));
         let (tex, rows, row_len) = loop {
@@ -2512,9 +2512,9 @@ extern "system" fn rows_from_memory(object: u64) {
                 }
             }
         };
-        // 0x14404D87B
+        // RVA 0x404D87B
         if get::<u32>(o + 0x20) < rows {
-            // 0x14404D89A: room for the rows.
+            // RVA 0x404D89A: room for the rows.
             let room = t.call2(c.alloc_aligned, 8, u64::from(rows << 4));
             if get::<u32>(o + 0x24) != 0 {
                 unreached(0x1_4404_DA28, "the object has rows after they were cleared");
@@ -2526,7 +2526,7 @@ extern "system" fn rows_from_memory(object: u64) {
             put::<u64>(o + 0x28, room);
             put::<u32>(o + 0x20, rows);
         }
-        // 0x14404D8ED
+        // RVA 0x404D8ED
         let rows_at = get::<usize>(o + 0x28);
         if rows_at == 0 {
             unreached(0x1_4404_D8FF, "no memory for the object's rows");
@@ -2545,7 +2545,7 @@ extern "system" fn rows_from_memory(object: u64) {
         };
         let mut values = Vec::with_capacity(row_len as usize);
         for row in 0..rows {
-            // 0x14404D934: the row's place, by the texture's fields again.
+            // RVA 0x404D934: the row's place, by the texture's fields again.
             let at = (u64::from((0x100u32 >> (get::<u8>(tex + 0x38) & 7)).wrapping_mul(row)) << 2) as usize;
             values.clear();
             for i in 0..row_len as usize {
@@ -2561,12 +2561,12 @@ extern "system" fn rows_from_memory(object: u64) {
                 }
                 values.push(value);
             }
-            // 0x14404D975
+            // RVA 0x404D975
             let count = values.len() as u32;
             let kept = if count == 0 {
                 0
             } else {
-                // 0x14404D97D
+                // RVA 0x404D97D
                 let kept = t.call2(c.alloc_aligned, 4, u64::from(count) << 2);
                 if kept == 0 {
                     unreached(0x1_4404_DA0A, "no memory for a row's values");
@@ -2574,7 +2574,7 @@ extern "system" fn rows_from_memory(object: u64) {
                 std::ptr::copy_nonoverlapping(values.as_ptr(), kept as *mut u32, count as usize);
                 kept
             };
-            // 0x14404D9B4
+            // RVA 0x404D9B4
             let e = get::<usize>(o + 0x28) + 16 * row as usize;
             put::<u32>(e + 4, 0);
             let old = get::<u64>(e + 8);
@@ -2659,8 +2659,8 @@ fn readback_item(t: &At, texture: u64, level: u32, copy_out: bool) -> usize {
     unsafe { t.call3(t.m.calls.readback_sync_level, texture, u64::from(level), u64::from(copy_out)) as usize }
 }
 
-/// What the title's copy out (`tex_readback_item_copy_out_q` 0x1456E1930,
-/// `tex_readback_item_copy_to_q` 0x140979D80) leaves in `item`, with the
+/// What the title's copy out (`tex_readback_item_copy_out_q` RVA 0x56E1930,
+/// `tex_readback_item_copy_to_q` RVA 0x979D80) leaves in `item`, with the
 /// layer's plain image of the item's level (+0x40) of loaded `handle` in
 /// place of the title's detile of the texture's memory: the image in the
 /// title's allocation laid out by the item's layout object (its row and
@@ -2683,16 +2683,16 @@ unsafe fn give_image(t: &At, item: usize, handle: u64, site: u64) {
         if layout == 0 || get::<usize>(layout) != t.g(t.m.globals.layout_vtable) {
             unreached(site, "a loaded texture's readback item has no layout object of the title's");
         }
-        // 0x1456E1941: the plain image's size, layout vt+56.
+        // RVA 0x56E1941: the plain image's size, layout vt+56.
         let plain_size: extern "system" fn(usize) -> u32 = std::mem::transmute(get::<usize>(get::<usize>(layout) + 56));
         let size = plain_size(layout);
         put::<u32>(item + 0x24, size);
-        // 0x1456E195A
+        // RVA 0x56E195A
         let to = t.call1(c.new16, u64::from(size)) as usize;
         if to == 0 {
             unreached(site, "xmem_new16 gave no memory for a readback item's image");
         }
-        // 0x140979D80: in place of the layout's detile (vt+40), the layer's
+        // RVA 0x979D80: in place of the layout's detile (vt+40), the layer's
         // image of the level.
         let level = get::<u32>(item + 0x40);
         let Some(image) = layer::level_image(handle, level) else {
@@ -2705,23 +2705,23 @@ unsafe fn give_image(t: &At, item: usize, handle: u64, site: u64) {
             depth: get::<u32>(layout + 44),
         };
         lay_out(&image, measures, to as *mut u8, size as usize, "a wind readback item");
-        // 0x140979DB7
+        // RVA 0x979DB7
         t.call1(c.item_free_source, item as u64);
         put::<u64>(item + 0x18, to as u64);
         let mut bytes = get::<u32>(item + 0x24);
         if bytes == 0 {
-            // 0x140979DE0
+            // RVA 0x979DE0
             bytes = t.call1(c.plain_size, (item + 8) as u64) as u32;
         }
         put::<u32>(item + 0x24, bytes);
         put::<u8>(item + 0x4A, 1);
-        // 0x1456E1966
+        // RVA 0x56E1966
         put::<u8>(item + 0x49, 1);
     }
 }
 
 /// In place of `tex_bc_readback_sync_level0_q(texture) -> cache`
-/// 0x1456E1990: the wind's block cache over level 0 of a block-format
+/// RVA 0x56E1990: the wind's block cache over level 0 of a block-format
 /// texture. A loaded texture's item is made with no copy out and given the
 /// layer's image of level 0 ([`give_image`]); another's as the title makes
 /// it, copied out.
@@ -2730,10 +2730,10 @@ extern "system" fn bc_level0(texture: u64) -> u64 {
     let tex = texture as usize;
     // SAFETY: the title's texture and its allocation of the cache.
     unsafe {
-        // 0x1456E199E
+        // RVA 0x56E199E
         let cache = t.call1(t.m.calls.new16, 0x4508) as usize;
         let handle = loaded_handle(tex);
-        // 0x1456E19AE
+        // RVA 0x56E19AE
         let item = readback_item(t, texture, 0, handle.is_none());
         if let Some(handle) = handle
             && item != 0
@@ -2741,11 +2741,11 @@ extern "system" fn bc_level0(texture: u64) -> u64 {
             give_image(t, item, handle, 0x1_456E_19AE);
         }
         put::<u64>(cache, item as u64);
-        // 0x1456E19B6
+        // RVA 0x56E19B6
         if !block_format(get::<u8>(tex + 0x3F)) {
             unreached(0x1_456E_1A3C, "the wind's level 0 readback of a texture of no block format");
         }
-        // 0x1456E19DE: the tags, then the locks.
+        // RVA 0x56E19DE: the tags, then the locks.
         std::ptr::write_bytes((cache + 0x4008) as *mut u8, 0xFF, 0x400);
         std::ptr::write_bytes((cache + 0x4408) as *mut u8, 0, 0x100);
         cache as u64
@@ -2753,7 +2753,7 @@ extern "system" fn bc_level0(texture: u64) -> u64 {
 }
 
 /// In place of `tex_wind_entry_level_readbacks_create_q(entry)`
-/// 0x1409782F0: an entry's level caches (every level for entry +0xB9 == 1,
+/// RVA 0x9782F0: an entry's level caches (every level for entry +0xB9 == 1,
 /// else level 0), each with its readback item. A loaded texture's items are
 /// made with no copy out and given the layer's image of their level
 /// ([`give_image`]), where the title's read the texture's memory in place;
@@ -2769,43 +2769,43 @@ extern "system" fn wind_levels(entry: u64) -> u64 {
         if texture == 0 || get::<u32>(e + 0xDC) != 0 {
             return texture;
         }
-        // 0x14097831C
+        // RVA 0x97831C
         let mut levels = 1u32;
         if get::<u8>(e + 0xB9) == 1 {
-            // 0x1409783FB
+            // RVA 0x9783FB
             levels = u32::from(get::<u8>(texture as usize + 0x42));
             if levels == 0 {
                 put::<u32>(e + 0xDC, 0);
                 return texture;
             }
         }
-        // 0x140978331
+        // RVA 0x978331
         let count = if get::<u32>(e + 0xD8) >= levels {
             0
         } else {
-            // 0x140978342
+            // RVA 0x978342
             t.call2(c.array_reserve, (e + 0xD8) as u64, u64::from(levels));
             get::<u32>(e + 0xDC)
         };
         if count != levels {
-            // 0x140978371
+            // RVA 0x978371
             let items = get::<usize>(e + 0xE0);
             std::ptr::write_bytes((items + 8 * count as usize) as *mut u8, 0, 8 * levels.wrapping_sub(count) as usize);
         }
         put::<u32>(e + 0xDC, levels);
         let handle = loaded_handle(texture as usize);
         for level in 0..levels {
-            // 0x140978391
+            // RVA 0x978391
             let cache = t.call1(c.new16, 0x1010) as usize;
             if cache != 0 {
-                // 0x1409783AA
+                // RVA 0x9783AA
                 let item = readback_item(t, get::<u64>(e + 0xD0), level, false);
                 if let Some(handle) = handle
                     && item != 0
                 {
                     give_image(t, item, handle, 0x1_4097_83AA);
                 }
-                // 0x1409783B1: 256 tags {-1, 0xDEADBEEFDEADBEEF, 0}.
+                // RVA 0x9783B1: 256 tags {-1, 0xDEADBEEFDEADBEEF, 0}.
                 for i in (0..0x1000).step_by(16) {
                     put::<u32>(cache + i, u32::MAX);
                     put::<u16>(cache + i + 12, 0);
@@ -2814,7 +2814,7 @@ extern "system" fn wind_levels(entry: u64) -> u64 {
                 put::<u64>(cache + 0x1008, item as u64);
                 put::<u32>(cache + 0x1000, 0x100);
             }
-            // 0x1409783E9
+            // RVA 0x9783E9
             put::<usize>(get::<usize>(e + 0xE0) + 8 * level as usize, cache);
         }
         get::<u64>(e + 0xE0)
@@ -2910,7 +2910,7 @@ mod row_tests {
 
     #[test]
     fn loaded_rows_survive_placement_without_a_gpu_image() {
-        // One row of eight words, as in the 0x14404D956 crash. The
+        // One row of eight words, as in the RVA 0x404D956 crash. The
         // descriptor intentionally has no host layout. All data is synthetic.
         let (rows, words) = row_dimensions(13);
         assert_eq!((rows, words), (1, 8));

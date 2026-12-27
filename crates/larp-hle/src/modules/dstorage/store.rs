@@ -118,12 +118,16 @@ const INDEX_CHUNK_RECORDS: usize = 65_536 / INDEX_RECORD;
 /// Minimum decoded destination size for opt-in plain-ZLIB caching (`LARP_DSTORAGE_STORE_ZLIB`,
 /// `01-vodka 2475487`, W11C-9b).
 const ZLIB_STORE_MIN_BYTES: u32 = 16 * 1024;
-/// DILIH ran 4 GB at ~90 % hits while turning (AO261/AO262); 8 leaves room
-/// for more of the map.
+/// Default disk store cap (GiB) on SSDs when plain-ZLIB persistence is off (Win11 IoRing).
 const DEFAULT_CAP_GB: u64 = 8;
-/// Separate budget for opt-in plain-ZLIB entries (`LARP_DSTORAGE_ZLIB_CAP_MB`, MiB):
-/// half of `DEFAULT_CAP_GB` (8 GiB) so opt-in plain-ZLIB persistence cannot starve BCPack entries.
-const DEFAULT_ZLIB_CAP_MB: u64 = 4096;
+/// Default disk store cap (GiB) on SSDs when plain-ZLIB persistence is active (`!IoRing` /
+/// `LARP_DSTORAGE_STORE_ZLIB=1`): gives `8 GiB` plain-ZLIB + `4 GiB` BCPack headroom so
+/// plain-ZLIB entries never wrap-evict or starve BCPack (`c49-ds-c12g-z8192`: `SLOW100 136->5`,
+/// `dec 119.5->70.5s`, `rd 330.8->168.8s`).
+const DEFAULT_CAP_GB_WITH_ZLIB: u64 = 12;
+/// Separate budget for plain-ZLIB entries (`LARP_DSTORAGE_ZLIB_CAP_MB`, MiB):
+/// fits cleanly inside `DEFAULT_CAP_GB_WITH_ZLIB` (12 GiB) with 4 GiB reserved for BCPack.
+const DEFAULT_ZLIB_CAP_MB: u64 = 8192;
 /// No growing `data.bin` below this much free room on its drive.
 #[cfg(not(test))]
 const MIN_FREE: u64 = 20 << 30;
@@ -527,7 +531,7 @@ unsafe fn read_nobuf_into_raw(
         let step = (buf_len - got).min(64 << 20);
         // SAFETY: `got` stays sector-aligned until EOF returns a partial read; `ptr` owns `buf_len` bytes.
         let dst = unsafe { std::slice::from_raw_parts_mut(ptr.add(got), step) };
-        match file.seek_read(dst, offset + got as u64)? {
+        match super::shield::file_read(|| file.seek_read(dst, offset + got as u64))? {
             0 => return Err(std::io::ErrorKind::UnexpectedEof.into()),
             n => {
                 got += n;
@@ -546,6 +550,11 @@ unsafe fn read_nobuf_into_raw(
 #[inline]
 fn free_space_covers(free: Option<u64>, need_bytes: u64, min_free: u64) -> bool {
     free.is_some_and(|bytes| bytes >= min_free.saturating_add(need_bytes))
+}
+
+#[inline]
+fn record_fits_store_cap(record_len: u64, cap: u64) -> bool {
+    HEADER.checked_add(record_len).is_some_and(|total| total <= cap)
 }
 
 struct BatchHandles {
@@ -601,13 +610,6 @@ impl Store {
         };
         free_space_covers(free, need_bytes, MIN_FREE)
     }
-}
-
-/// Public check whether the opened store drive has `MIN_FREE + need_bytes` available
-/// (`L12 b117392`: call before buffering/copying decoded bytes for persistence).
-#[allow(dead_code)]
-pub(crate) fn has_room(need_bytes: u64) -> bool {
-    STORE.get().is_some_and(|s| s.has_room(need_bytes))
 }
 
 /// Where an entry's data record is.
@@ -711,20 +713,34 @@ fn parse_zlib_cap_bytes(raw: Option<&str>) -> u64 {
 
 // Probe the cache volume, which may be on a different drive from the archives.
 // An explicit zero keeps the existing read-only (no new entries) cap (`37-legend 48cdf3a`).
-fn store_cap(raw: Option<&str>, penalty: impl FnOnce() -> Option<bool>) -> Option<u64> {
-    parse_cap_bytes(raw).or_else(|| (penalty() != Some(true)).then_some(DEFAULT_CAP_GB << 30))
+fn store_cap_for(
+    raw: Option<&str>,
+    zlib_enabled: bool,
+    penalty: impl FnOnce() -> Option<bool>,
+) -> Option<u64> {
+    let default_gb = if zlib_enabled { DEFAULT_CAP_GB_WITH_ZLIB } else { DEFAULT_CAP_GB };
+    parse_cap_bytes(raw).or_else(|| (penalty() != Some(true)).then_some(default_gb << 30))
 }
 
 fn cache_seek_penalty(dir: &Path) -> Option<bool> {
     use std::os::windows::fs::OpenOptionsExt as _;
     use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
 
-    let directory = OpenOptions::new()
-        .access_mode(0)
-        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
-        .open(dir)
-        .ok()?;
-    super::seek_penalty(&directory)
+    // Walk ancestors so a fresh first run (before `<cache>\dstorage` exists)
+    // still detects the backing volume's seek penalty accurately.
+    for cand in dir.ancestors() {
+        let Ok(directory) = OpenOptions::new()
+            .access_mode(0)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(cand)
+        else {
+            continue;
+        };
+        if let Some(penalty) = super::seek_penalty(&directory) {
+            return Some(penalty);
+        }
+    }
+    None
 }
 
 /// Keeps decoded results in `dir` (a folder of the cache) across runs. The
@@ -732,7 +748,7 @@ fn cache_seek_penalty(dir: &Path) -> Option<bool> {
 pub(crate) fn open(dir: PathBuf) {
     let setting = std::env::var("LARP_DSTORAGE_CACHE_GB").ok();
     let seek_penalty = cache_seek_penalty(&dir);
-    let Some(cap) = store_cap(setting.as_deref(), || seek_penalty) else {
+    let Some(cap) = store_cap_for(setting.as_deref(), super::store_zlib_enabled(), || seek_penalty) else {
         tracing::info!(dir = %dir.display(), "dstorage store: disabled on cache volume with seek penalty");
         return;
     };
@@ -832,6 +848,13 @@ struct Files {
     by_off: BTreeMap<u64, Key>,
     /// The drive's free space in bytes, as last asked.
     room: Option<(Instant, u64)>,
+    /// Active `FILE_FLAG_NO_BUFFERING` sector size on `data` (`0` = buffered).
+    nobuf_sector: usize,
+    /// Cached last written sector `(aligned_offset, sector_bytes)` so sequential
+    /// byte-packed appends avoid read-modify-write syscalls.
+    tail_sector: Option<(u64, super::AlignedBuf)>,
+    /// Reusable sector-aligned staging buffer for `FILE_FLAG_NO_BUFFERING` writes.
+    nobuf_buf: Option<super::AlignedBuf>,
 }
 
 impl Files {
@@ -862,7 +885,7 @@ fn free_bytes(dir: &Path) -> Option<u64> {
 
 fn read_all_at(file: &std::fs::File, mut out: &mut [u8], mut at: u64) -> std::io::Result<()> {
     while !out.is_empty() {
-        match file.seek_read(out, at)? {
+        match super::shield::file_read(|| file.seek_read(out, at))? {
             0 => return Err(std::io::ErrorKind::UnexpectedEof.into()),
             n => {
                 out = &mut out[n..];
@@ -902,6 +925,268 @@ fn open_file(path: &Path) -> std::io::Result<std::fs::File> {
         // A second process does not write the same store.
         .share_mode(FILE_SHARE_READ)
         .open(path)
+}
+
+fn open_file_nobuf(path: &Path) -> std::io::Result<std::fs::File> {
+    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_NO_BUFFERING;
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .share_mode(FILE_SHARE_READ)
+        .custom_flags(FILE_FLAG_NO_BUFFERING)
+        .open(path)
+}
+
+fn reopen_nobuf_data(
+    path: &Path,
+    existing: std::fs::File,
+    sector: usize,
+) -> std::io::Result<(std::fs::File, usize)> {
+    if sector == 0 {
+        return Ok((existing, 0));
+    }
+    let _ = existing.sync_all();
+    drop(existing);
+    match open_file_nobuf(path) {
+        Ok(file) => Ok((file, sector)),
+        Err(error) => {
+            tracing::debug!(
+                %error,
+                "dstorage store: FILE_FLAG_NO_BUFFERING writer handle unavailable; using buffered writer"
+            );
+            Ok((open_file(path)?, 0))
+        }
+    }
+}
+
+/// Writes `buf[..al_len]` to a `FILE_FLAG_NO_BUFFERING` file at `al_start`
+/// in sector-aligned steps (at most 64 MiB per syscall).
+///
+/// # Safety
+/// `ptr` must be valid for reads of `al_len` initialized bytes until return.
+unsafe fn write_nobuf_raw(
+    file: &std::fs::File,
+    ptr: *const u8,
+    al_len: usize,
+    al_start: u64,
+    sector: usize,
+) -> std::io::Result<()> {
+    if al_len == 0 {
+        return Ok(());
+    }
+    if !super::is_unbuffered_aligned(ptr as usize, al_start, al_len, sector) {
+        return Err(std::io::Error::from_raw_os_error(87)); // ERROR_INVALID_PARAMETER
+    }
+    let mut put = 0usize;
+    while put < al_len {
+        let step = (al_len - put).min(64 << 20);
+        // SAFETY: `put` stays sector-aligned and `ptr` covers `al_len` initialized bytes.
+        let src = unsafe { std::slice::from_raw_parts(ptr.add(put), step) };
+        match file.seek_write(src, al_start + put as u64)? {
+            0 => return Err(std::io::ErrorKind::WriteZero.into()),
+            n => {
+                put += n;
+                if put < al_len && !n.is_multiple_of(sector) {
+                    return Err(std::io::ErrorKind::WriteZero.into());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Writes byte-packed `[offset .. offset + head.len() + body.len())` into `files.data`
+/// via `FILE_FLAG_NO_BUFFERING` so NTFS never dirties Cache Manager pages against
+/// concurrent `NO_BUFFERING` readers (`CcFlushCache` / `FCB->Resource` stalls).
+fn write_data_nobuf(
+    files: &mut Files,
+    offset: u64,
+    head: &[u8],
+    body: &[u8],
+) -> std::io::Result<()> {
+    let sector = files.nobuf_sector;
+    let sec = sector as u64;
+    let total = head.len().checked_add(body.len()).ok_or(std::io::ErrorKind::InvalidInput)?;
+    if total == 0 {
+        return Ok(());
+    }
+    let end = offset.checked_add(total as u64).ok_or(std::io::ErrorKind::InvalidInput)?;
+    let al_start = offset & !(sec - 1);
+    let al_end = end.checked_next_multiple_of(sec).ok_or(std::io::ErrorKind::InvalidInput)?;
+    let al_len = usize::try_from(al_end - al_start).map_err(|_| std::io::ErrorKind::InvalidInput)?;
+    let lead = (offset - al_start) as usize;
+    let tail_start = lead + total;
+    let tail_len = al_len - tail_start;
+    let last_sector_off = al_end - sec;
+
+    let mut stage = match files.nobuf_buf.take() {
+        Some(buf) if buf.fits(al_len, sector) => buf,
+        _ => super::AlignedBuf::new_with_mode(al_len, sector, true)
+            .ok_or(std::io::ErrorKind::OutOfMemory)?,
+    };
+    let mut tail_cache = match files.tail_sector.take() {
+        Some((off, buf)) if buf.fits(sector, sector) => Some((off, buf)),
+        _ => super::AlignedBuf::new_with_mode(sector, sector, true).map(|b| (u64::MAX, b)),
+    };
+    let dst = stage.as_mut_ptr();
+    let mut single_sector_read = false;
+
+    if lead > 0 {
+        let cached_hit = tail_cache.as_ref().is_some_and(|(off, _)| *off == al_start);
+        if cached_hit {
+            if let Some((_, ref tbuf)) = tail_cache {
+                // SAFETY: `lead < sector <= tbuf.init_len()` and `dst` covers `al_len >= lead`.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(tbuf.as_ptr(), dst, lead);
+                }
+            }
+        } else {
+            let need = files.data_len.min(al_start + sec).saturating_sub(al_start) as usize;
+            let got = if need > 0 {
+                let Some((_, ref mut tbuf)) = tail_cache else {
+                    files.nobuf_buf = Some(stage);
+                    return Err(std::io::ErrorKind::OutOfMemory.into());
+                };
+                match unsafe {
+                    read_nobuf_into_raw(&files.data, tbuf.as_mut_ptr(), sector, al_start, need.min(sector), sector)
+                } {
+                    Ok(n) => {
+                        let init = n.min(sector);
+                        unsafe { tbuf.assume_init(init) };
+                        init
+                    }
+                    Err(e) => {
+                        files.nobuf_buf = Some(stage);
+                        return Err(e);
+                    }
+                }
+            } else {
+                0
+            };
+            let copy_lead = lead.min(got);
+            if copy_lead > 0 {
+                if let Some((_, ref tbuf)) = tail_cache {
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(tbuf.as_ptr(), dst, copy_lead);
+                    }
+                }
+            }
+            if copy_lead < lead {
+                unsafe {
+                    std::ptr::write_bytes(dst.add(copy_lead), 0, lead - copy_lead);
+                }
+            }
+            if last_sector_off == al_start && tail_len > 0 && end < files.data_len {
+                let copy_end = got.min(sector);
+                if copy_end > tail_start {
+                    if let Some((_, ref tbuf)) = tail_cache {
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(
+                                tbuf.as_ptr().add(tail_start),
+                                dst.add(tail_start),
+                                copy_end - tail_start,
+                            );
+                        }
+                    }
+                }
+                if copy_end < al_len {
+                    unsafe {
+                        std::ptr::write_bytes(dst.add(copy_end), 0, al_len - copy_end);
+                    }
+                }
+                single_sector_read = true;
+            }
+        }
+    }
+
+    // SAFETY: `lead + head.len() + body.len() <= al_len` and `dst` is exclusively owned.
+    unsafe {
+        std::ptr::copy_nonoverlapping(head.as_ptr(), dst.add(lead), head.len());
+        std::ptr::copy_nonoverlapping(body.as_ptr(), dst.add(lead + head.len()), body.len());
+    }
+
+    if tail_len > 0 && !single_sector_read {
+        if end >= files.data_len {
+            // Appending past previous EOF: zero-fill unused tail bytes with no read syscall.
+            unsafe {
+                std::ptr::write_bytes(dst.add(tail_start), 0, tail_len);
+            }
+        } else {
+            let need = files.data_len.min(al_end).saturating_sub(last_sector_off) as usize;
+            let got = if need > 0 {
+                let Some((_, ref mut tbuf)) = tail_cache else {
+                    files.nobuf_buf = Some(stage);
+                    return Err(std::io::ErrorKind::OutOfMemory.into());
+                };
+                match unsafe {
+                    read_nobuf_into_raw(
+                        &files.data,
+                        tbuf.as_mut_ptr(),
+                        sector,
+                        last_sector_off,
+                        need.min(sector),
+                        sector,
+                    )
+                } {
+                    Ok(n) => {
+                        let init = n.min(sector);
+                        unsafe { tbuf.assume_init(init) };
+                        init
+                    }
+                    Err(e) => {
+                        files.nobuf_buf = Some(stage);
+                        return Err(e);
+                    }
+                }
+            } else {
+                0
+            };
+            let in_sec_start = (end - last_sector_off) as usize;
+            let copy_end = got.min(sector);
+            if copy_end > in_sec_start {
+                if let Some((_, ref tbuf)) = tail_cache {
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            tbuf.as_ptr().add(in_sec_start),
+                            dst.add(tail_start),
+                            copy_end - in_sec_start,
+                        );
+                    }
+                }
+                let wrote = copy_end - in_sec_start;
+                if wrote < tail_len {
+                    unsafe {
+                        std::ptr::write_bytes(dst.add(tail_start + wrote), 0, tail_len - wrote);
+                    }
+                }
+            } else {
+                unsafe {
+                    std::ptr::write_bytes(dst.add(tail_start), 0, tail_len);
+                }
+            }
+        }
+    }
+
+    // SAFETY: every byte in `[0..al_len]` was written above.
+    unsafe { stage.assume_init(al_len) };
+    let res = unsafe { write_nobuf_raw(&files.data, stage.as_ptr(), al_len, al_start, sector) };
+    if res.is_ok() {
+        if let Some((ref mut off, ref mut tbuf)) = tail_cache {
+            // SAFETY: `al_len >= sector` and `tbuf` owns `sector` writable bytes.
+            unsafe {
+                std::ptr::copy_nonoverlapping(stage.as_ptr().add(al_len - sector), tbuf.as_mut_ptr(), sector);
+                tbuf.assume_init(sector);
+            }
+            *off = last_sector_off;
+            files.tail_sector = tail_cache;
+        }
+    }
+    if stage.cap() <= SCRATCH_RETAIN_CAP {
+        files.nobuf_buf = Some(stage);
+    }
+    res
 }
 
 /// Returns shared `(overlapped, sync)` read-only handles on `data.bin` so
@@ -1028,11 +1313,60 @@ fn should_reset_stale_store(
     (sampled > 0 && matched * 2 < sampled).then_some((sampled, matched))
 }
 
+/// Probes an existing store file's byte length BEFORE opening for write so
+/// transient OS/sharing/permission errors never fall through to `set_len(0)`
+/// (`WL2-L1 #3d`). Returns `Ok(None)` strictly on `ErrorKind::NotFound`.
+fn probe_existing_len(path: &Path) -> std::io::Result<Option<u64>> {
+    match std::fs::metadata(path) {
+        Ok(meta) => Ok(Some(meta.len())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HeaderCheck {
+    Valid,
+    ResetEmpty,
+    ResetMismatch,
+}
+
+/// Distinguishes a genuinely new/empty or identity-mismatched store file (safe to
+/// reset via `set_len(0)`) from a transient `IoError` or short read on a non-empty
+/// existing file (`file_len >= expected.len()`), which must abort `load()` without
+/// wiping `data.bin` / `index.bin` (`WL2-L1 #3d`).
+fn classify_header_read(
+    file_len: u64,
+    expected: &[u8],
+    read_res: std::io::Result<&[u8]>,
+) -> std::io::Result<HeaderCheck> {
+    match read_res {
+        Ok(found) => {
+            if found == expected {
+                Ok(HeaderCheck::Valid)
+            } else {
+                Ok(HeaderCheck::ResetMismatch)
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof && file_len < expected.len() as u64 => {
+            Ok(HeaderCheck::ResetEmpty)
+        }
+        Err(e) => Err(e),
+    }
+}
+
 /// Opens the two files (emptied if another identity made them) and reads
 /// the index.
 fn load(store: &Store, dir: &Path) -> std::io::Result<Files> {
-    let (data, index) = (open_file(&dir.join("data.bin"))?, open_file(&dir.join("index.bin"))?);
-    let nobuf_sector = if store.is_ssd {
+    let data_path = dir.join("data.bin");
+    let index_path = dir.join("index.bin");
+    // Probe existing files BEFORE opening with `create(true)` so transient I/O
+    // errors abort cleanly instead of wiping a populated store (`WL2-L1 #3d`).
+    let existing_data_len = probe_existing_len(&data_path)?;
+    let existing_index_len = probe_existing_len(&index_path)?;
+    let (data, index) = (open_file(&data_path)?, open_file(&index_path)?);
+    let is_ssd = store.is_ssd || super::seek_penalty(&data) == Some(false);
+    let nobuf_sector = if is_ssd {
         super::query_sector_size(&data)
             .filter(|&s| store_nobuf_enabled(Some(false), s))
             .unwrap_or(0)
@@ -1051,13 +1385,17 @@ fn load(store: &Store, dir: &Path) -> std::io::Result<Files> {
         let _ = store.batch_handles.set(handles);
     }
     let header = header();
-    let header_state = |file: &std::fs::File| -> std::io::Result<bool> {
-        let mut found = [0u8; HEADER as usize];
-        match read_all_at(file, &mut found, 0) {
-            Ok(()) => Ok(found == header),
-            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Ok(false),
-            Err(e) => Err(e),
+    let check_header = |file: &std::fs::File, existing_len: Option<u64>| -> std::io::Result<HeaderCheck> {
+        let actual_len = match existing_len {
+            Some(l) => l,
+            None => file.metadata()?.len(),
+        };
+        if actual_len == 0 {
+            return Ok(HeaderCheck::ResetEmpty);
         }
+        let mut found = [0u8; HEADER as usize];
+        let res = read_all_at(file, &mut found, 0).map(|()| found.as_slice());
+        classify_header_read(actual_len, &header, res)
     };
     let mut files = Files {
         dir: dir.to_path_buf(),
@@ -1068,10 +1406,13 @@ fn load(store: &Store, dir: &Path) -> std::io::Result<Files> {
         index_end: HEADER,
         by_off: BTreeMap::new(),
         room: None,
+        nobuf_sector: 0,
+        tail_sector: None,
+        nobuf_buf: None,
     };
-    let data_ok = header_state(&files.data)?;
-    let index_ok = header_state(&index)?;
-    if !(data_ok && index_ok) {
+    let data_check = check_header(&files.data, existing_data_len)?;
+    let index_check = check_header(&index, existing_index_len)?;
+    if data_check != HeaderCheck::Valid || index_check != HeaderCheck::Valid {
         let had = files.data.metadata()?.len();
         files.data.set_len(0)?;
         index.set_len(0)?;
@@ -1082,8 +1423,13 @@ fn load(store: &Store, dir: &Path) -> std::io::Result<Files> {
         tracing::info!(
             dir = %dir.display(),
             emptied_mb = had >> 20,
+            ?data_check,
+            ?index_check,
             "dstorage store: new (another decoder, format or none before)"
         );
+        let (nobuf_data, active_nobuf) = reopen_nobuf_data(&dir.join("data.bin"), files.data, nobuf_sector)?;
+        files.data = nobuf_data;
+        files.nobuf_sector = active_nobuf;
         return Ok(files);
     }
     let data_len = files.data.metadata()?.len();
@@ -1180,6 +1526,9 @@ fn load(store: &Store, dir: &Path) -> std::io::Result<Files> {
         unindexed_data_bytes = data_len - files.data_len,
         "dstorage store: read"
     );
+    let (nobuf_data, active_nobuf) = reopen_nobuf_data(&dir.join("data.bin"), files.data, nobuf_sector)?;
+    files.data = nobuf_data;
+    files.nobuf_sector = active_nobuf;
     store.index.replace_all(map);
     Ok(files)
 }
@@ -1243,6 +1592,7 @@ fn write(store: &Store, mut files: Files) {
     loop {
         let Some(entry) = next_entry_with(store, &WRITING, WRITER_IDLE, &mut || {
             write_buf = Vec::new();
+            files.nobuf_buf = None;
             KEPT_POOL.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }) else {
             return;
@@ -1316,24 +1666,35 @@ fn write_one_with(
             tracing::debug!(%error, "dstorage store: the index was not written anew; it is replayed whole next start");
         }
     }
-    let Some(index_file) = &files.index else {
+    if files.index.is_none() {
         return Err(std::io::ErrorKind::NotFound.into());
-    };
+    }
     let head_len = RECORD_HEAD + entry.path.len();
     let merge = bytes.len() <= WRITE_MERGE_MAX;
     write_buf.clear();
     write_buf.reserve(if merge { head_len + bytes.len() } else { head_len });
-    write_buf.extend_from_slice(&RECORD_MAGIC.to_le_bytes());
-    write_buf.extend_from_slice(&loc.path_len.to_le_bytes());
-    write_buf.extend_from_slice(&entry.key.0);
-    write_buf.extend_from_slice(entry.path.as_bytes());
-    if merge {
-        write_buf.extend_from_slice(bytes);
-        write_all_at(&files.data, write_buf, loc.offset)?;
+    if files.nobuf_sector > 0 {
+        write_buf.extend_from_slice(&RECORD_MAGIC.to_le_bytes());
+        write_buf.extend_from_slice(&loc.path_len.to_le_bytes());
+        write_buf.extend_from_slice(&entry.key.0);
+        write_buf.extend_from_slice(entry.path.as_bytes());
+        write_data_nobuf(files, loc.offset, write_buf, bytes)?;
     } else {
-        write_all_at(&files.data, write_buf, loc.offset)?;
-        write_all_at(&files.data, bytes, loc.offset + head_len as u64)?;
+        write_buf.extend_from_slice(&RECORD_MAGIC.to_le_bytes());
+        write_buf.extend_from_slice(&loc.path_len.to_le_bytes());
+        write_buf.extend_from_slice(&entry.key.0);
+        write_buf.extend_from_slice(entry.path.as_bytes());
+        if merge {
+            write_buf.extend_from_slice(bytes);
+            write_all_at(&files.data, write_buf, loc.offset)?;
+        } else {
+            write_all_at(&files.data, write_buf, loc.offset)?;
+            write_all_at(&files.data, bytes, loc.offset + head_len as u64)?;
+        }
     }
+    let Some(index_file) = &files.index else {
+        return Err(std::io::ErrorKind::NotFound.into());
+    };
     write_all_at(index_file, &loc.index_record(&entry.key), files.index_end)?;
     if write_buf.capacity() > SCRATCH_RETAIN_CAP {
         *write_buf = Vec::new();
@@ -1519,7 +1880,7 @@ impl Ahead {
         self.valid = 0;
         if self.streak >= 3 && out.len() <= WINDOW / 2 {
             self.bytes.resize(WINDOW, 0);
-            if let Ok(n) = file.seek_read(&mut self.bytes, at)
+            if let Ok(n) = super::shield::file_read(|| file.seek_read(&mut self.bytes, at))
                 && n >= out.len()
             {
                 self.base = at;
@@ -1893,13 +2254,42 @@ impl Wanted<'_> {
                 Some(v) => &mut v[..head_len],
                 None => &mut stack_head[..head_len],
             };
-            let head_ok = match reader.file_for(&store.data) {
-                Some((f, ahead)) => ahead.read(f, head, loc.offset).is_ok(),
-                None => {
-                    if let Some(v) = heap_head {
-                        reader.return_scratch(v);
+            let mut nobuf_head_ok = false;
+            if n >= NOBUF_MIN_BYTES
+                && sector > 0
+                && let Some(range) = plan_nobuf_read(loc.offset, head_len, sector)
+                && let Some(mut aligned) = reader.take_aligned(range.len, sector)
+            {
+                let required = range.head_skip + head_len;
+                if let Some(nf) = reader.nobuf_file_for(&store.data, sector)
+                    && let Ok(done) = unsafe {
+                        read_nobuf_into_raw(
+                            nf,
+                            aligned.as_mut_ptr(),
+                            range.len,
+                            range.offset,
+                            required,
+                            sector,
+                        )
                     }
-                    return Err(Unread::NoReader);
+                {
+                    unsafe { aligned.assume_init(done.min(range.len)) };
+                    head.copy_from_slice(&aligned.as_slice(required)[range.head_skip..required]);
+                    nobuf_head_ok = true;
+                }
+                reader.return_aligned(aligned);
+            }
+            let head_ok = if nobuf_head_ok {
+                true
+            } else {
+                match reader.file_for(&store.data) {
+                    Some((f, ahead)) => ahead.read(f, head, loc.offset).is_ok(),
+                    None => {
+                        if let Some(v) = heap_head {
+                            reader.return_scratch(v);
+                        }
+                        return Err(Unread::NoReader);
+                    }
                 }
             };
             let mut body_ok = false;
@@ -1963,6 +2353,10 @@ impl Wanted<'_> {
                 return None;
             }
             let record_len = (RECORD_HEAD + self.file.path.len()).saturating_add(bytes.len()) as u64;
+            if !record_fits_store_cap(record_len, store.cap) {
+                OVER_CAP.fetch_add(1, Relaxed);
+                return None;
+            }
             if !store.has_room(record_len) {
                 NO_ROOM.fetch_add(1, Relaxed);
                 return None;
@@ -2192,10 +2586,15 @@ mod tests {
         let newer = FileId { time: 8, ..file() };
         assert_eq!(get(&store, &newer, 0, 3000), None);
         // A changed byte of the data: the record fails its CRC.
+        // Drop `files` first because `open_file` denies concurrent writers, and
+        // `files.data` may use `FILE_FLAG_NO_BUFFERING` on SSDs.
         let at = store.index.get(&Key::of(&f, &request(4096, 2000))).unwrap().offset;
-        write_all_at(&files.data, &[0xff], at + RECORD_HEAD as u64 + f.path.len() as u64 + 10).unwrap();
+        drop(files);
+        let raw_data = open_file(&dir.join("data.bin")).unwrap();
+        write_all_at(&raw_data, &[0xff], at + RECORD_HEAD as u64 + f.path.len() as u64 + 10).unwrap();
+        drop(raw_data);
         assert_eq!(get(&store, &f, 4096, 2000), None);
-        drop((store, files));
+        drop(store);
         // A damaged index record is left out, a torn one at the end cut off.
         let index = std::fs::OpenOptions::new().write(true).open(dir.join("index.bin")).unwrap();
         write_all_at(&index, &[0x55], HEADER + 3).unwrap();
@@ -2414,6 +2813,10 @@ mod tests {
         assert_eq!(parse_zlib_cap_bytes(Some("0")), 0);
         assert_eq!(parse_zlib_cap_bytes(Some(" 512 ")), 512 << 20);
         assert_eq!(parse_zlib_cap_bytes(Some("bad")), DEFAULT_ZLIB_CAP_MB << 20);
+        assert_eq!(store_cap_for(None, false, || Some(false)), Some(DEFAULT_CAP_GB << 30));
+        assert_eq!(store_cap_for(None, true, || Some(false)), Some(DEFAULT_CAP_GB_WITH_ZLIB << 30));
+        assert_eq!(store_cap_for(None, true, || Some(true)), None);
+        assert_eq!(store_cap_for(Some("6"), true, || Some(false)), Some(6 << 30));
     }
 
     #[test]
@@ -2562,19 +2965,23 @@ mod tests {
             let k = Key::of(f, &request(0, n as u32));
             map.insert(k, store.index.get(&k).unwrap());
         }
+        // `load()` calls `should_reset_stale_store` on a buffered handle before `reopen_nobuf_data`.
+        let data_len = files.data_len;
+        drop(files);
+        let raw_data = open_file(&dir.join("data.bin")).unwrap();
         // >= 1/8 free: never triggers even if 0% match.
-        assert_eq!(should_reset_stale_store(cap * 2, files.data_len, &files.data, &map, |_, _, _| false), None);
+        assert_eq!(should_reset_stale_store(cap * 2, data_len, &raw_data, &map, |_, _, _| false), None);
         // 2/3 match: keeps store.
         assert_eq!(
-            should_reset_stale_store(cap, files.data_len, &files.data, &map, |p, _, _| p != "x:\\pack\\c.rpf"),
+            should_reset_stale_store(cap, data_len, &raw_data, &map, |p, _, _| p != "x:\\pack\\c.rpf"),
             None
         );
         // 1/3 match (<50%) and <1/8 free: resets store.
         assert_eq!(
-            should_reset_stale_store(cap, files.data_len, &files.data, &map, |p, _, _| p == "x:\\pack\\a.rpf"),
+            should_reset_stale_store(cap, data_len, &raw_data, &map, |p, _, _| p == "x:\\pack\\a.rpf"),
             Some((3, 1))
         );
-        drop(files);
+        drop(raw_data);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2661,6 +3068,76 @@ mod tests {
     }
 
     #[test]
+    fn nobuf_writer_round_trips_byte_packed_append_turn_and_single_sector_overwrite() {
+        let dir = dir("nobuf-wr");
+        let path = dir.join("data.bin");
+        let hdr = header();
+        std::fs::write(&path, &hdr).unwrap();
+        let buffered = open_file(&path).unwrap();
+        let sector = super::super::query_sector_size(&buffered).unwrap_or(4096);
+        let (file, active_sec) = reopen_nobuf_data(&path, buffered, sector).unwrap();
+        if active_sec == 0 {
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        let mut files = Files {
+            dir: dir.clone(),
+            data: file,
+            index: None,
+            head: HEADER,
+            data_len: HEADER,
+            index_end: HEADER,
+            by_off: BTreeMap::new(),
+            room: None,
+            nobuf_sector: active_sec,
+            tail_sector: None,
+            nobuf_buf: None,
+        };
+        let mut model = hdr.to_vec();
+
+        // 1) Sequential byte-packed appends starting at offset 48 (preserving header 0..48).
+        let a_h = bytes(1, 20);
+        let a_b = bytes(2, 500);
+        write_data_nobuf(&mut files, 48, &a_h, &a_b).unwrap();
+        model.extend_from_slice(&a_h);
+        model.extend_from_slice(&a_b);
+        files.data_len = model.len() as u64;
+        files.head = files.data_len;
+
+        // 2) Cross-sector append hitting `tail_sector` cache + >64 KiB payload.
+        let b_h = bytes(3, 33);
+        let b_b = bytes(4, 70_123);
+        let off_b = files.head;
+        write_data_nobuf(&mut files, off_b, &b_h, &b_b).unwrap();
+        model.extend_from_slice(&b_h);
+        model.extend_from_slice(&b_b);
+        files.data_len = model.len() as u64;
+        files.head = files.data_len;
+
+        // 3) Wrap-turn overwrite inside sector 0 (single-sector overwrite preserving header + tail).
+        let c_h = bytes(5, 16);
+        let c_b = bytes(6, 100);
+        write_data_nobuf(&mut files, 48, &c_h, &c_b).unwrap();
+        model[48..64].copy_from_slice(&c_h);
+        model[64..164].copy_from_slice(&c_b);
+
+        // 4) Multi-sector wrap overwrite preserving trailing bytes inside `files.data_len`.
+        let d_h = bytes(7, 40);
+        let d_b = bytes(8, 9_500);
+        let d_off = 164u64;
+        write_data_nobuf(&mut files, d_off, &d_h, &d_b).unwrap();
+        let d_end = d_off as usize + d_h.len() + d_b.len();
+        model[d_off as usize..d_off as usize + d_h.len()].copy_from_slice(&d_h);
+        model[d_off as usize + d_h.len()..d_end].copy_from_slice(&d_b);
+
+        drop(files);
+        let on_disk = std::fs::read(&path).unwrap();
+        assert!(on_disk.len() >= model.len());
+        assert_eq!(&on_disk[..model.len()], &model[..]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn has_room_checks_min_free_plus_need_bytes_and_overflow() {
         assert!(!free_space_covers(None, 0, MIN_FREE));
         assert!(!free_space_covers(Some(MIN_FREE - 1), 0, MIN_FREE));
@@ -2677,5 +3154,92 @@ mod tests {
         assert!(!files.has_room(u64::MAX));
         drop(files);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn header_validation_distinguishes_notfound_mismatch_and_transient_io_errors() {
+        let expected = header();
+        // Matching header -> Valid.
+        assert_eq!(
+            classify_header_read(HEADER, &expected, Ok(&expected)).unwrap(),
+            HeaderCheck::Valid
+        );
+        // Different identity -> ResetMismatch (safe to reset).
+        let mut other = expected;
+        other[16] ^= 0xFF;
+        assert_eq!(
+            classify_header_read(HEADER, &expected, Ok(&other)).unwrap(),
+            HeaderCheck::ResetMismatch
+        );
+        // Empty / truncated brand-new file (`len < HEADER`) with UnexpectedEof -> ResetEmpty.
+        assert_eq!(
+            classify_header_read(
+                0,
+                &expected,
+                Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "empty")),
+            )
+            .unwrap(),
+            HeaderCheck::ResetEmpty
+        );
+        assert_eq!(
+            classify_header_read(
+                HEADER - 1,
+                &expected,
+                Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "short")),
+            )
+            .unwrap(),
+            HeaderCheck::ResetEmpty
+        );
+        // Transient UnexpectedEof on a populated file (`len >= HEADER`) MUST error (never wipe!).
+        let short_nonempty = classify_header_read(
+            HEADER * 10,
+            &expected,
+            Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "transient short read")),
+        );
+        assert!(short_nonempty.is_err(), "short read on non-empty store must not truncate");
+        // Transient PermissionDenied / Interrupted / Other IO error MUST error (never wipe!).
+        let transient = classify_header_read(
+            HEADER * 10,
+            &expected,
+            Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "av scan lock")),
+        );
+        assert!(transient.is_err(), "transient IO error must abort load without set_len(0)");
+
+        // Missing file probes cleanly as `Ok(None)`.
+        let missing = std::env::temp_dir().join(format!("bc_store_missing_{}.bin", std::process::id()));
+        let _ = std::fs::remove_file(&missing);
+        assert_eq!(probe_existing_len(&missing).unwrap(), None);
+    }
+
+    #[test]
+    fn record_cap_and_shield_file_read_and_ancestor_probe() {
+        assert!(!record_fits_store_cap(1, 0));
+        assert!(!record_fits_store_cap(1, HEADER));
+        assert!(record_fits_store_cap(1, HEADER + 1));
+        assert!(!record_fits_store_cap(u64::MAX, u64::MAX));
+
+        // Ancestor walk handles a leaf directory that does not exist yet.
+        let base = dir("ancestor-probe");
+        let missing = base.join("nested").join("dstorage");
+        let _ = std::fs::remove_dir_all(&missing);
+        assert_eq!(cache_seek_penalty(&missing), cache_seek_penalty(&base));
+
+        // Ensure `read_all_at` and `Ahead::read` route through `shield::file_read`.
+        let p = base.join("shield-read.bin");
+        std::fs::write(&p, vec![0x5Au8; 8192]).unwrap();
+        let f = open_file(&p).unwrap();
+        let before = super::super::shield::file_read_calls();
+        let mut buf = [0u8; 64];
+        read_all_at(&f, &mut buf, 0).unwrap();
+        let after_all = super::super::shield::file_read_calls();
+        assert!(after_all > before);
+        let mut ahead = Ahead::new();
+        for i in 0..4u64 {
+            ahead.read(&f, &mut buf, i * 64).unwrap();
+        }
+        let after_ahead = super::super::shield::file_read_calls();
+        assert!(after_ahead > after_all);
+        drop(f);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

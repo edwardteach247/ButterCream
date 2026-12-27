@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 
 /// Alignment unit (256 bytes) required for constant-buffer view aliases.
-pub const GEOMETRY_UNIT: u64 = 256;
+const GEOMETRY_UNIT: u64 = 256;
 
 /// Immutable interval-dedup master entry scoped to a single `pager` block generation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -66,11 +66,6 @@ impl GeometrySlabIndex {
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.masters_by_gen.is_empty()
-    }
-
-    #[inline]
-    pub fn generation_count(&self) -> usize {
-        self.masters_by_gen.len()
     }
 
     /// Registers an immutable master range `[system, system + len)` under `pager_block_gen`.

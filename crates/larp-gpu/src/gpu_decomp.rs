@@ -2322,23 +2322,8 @@ impl GpuBlockDetilePipeline {
                 ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
             },
         ];
-        let desc = D3D12_ROOT_SIGNATURE_DESC {
-            NumParameters: params.len() as u32,
-            pParameters: params.as_ptr(),
-            NumStaticSamplers: 0,
-            pStaticSamplers: std::ptr::null(),
-            Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
-        };
-        let mut blob = None;
-        let mut err = None;
-        unsafe {
-            D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, Some(&mut err))?;
-        }
-        let blob = blob.expect("block detile root signature blob");
-        let root_signature: ID3D12RootSignature = unsafe {
-            let bytes = std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
-            device.CreateRootSignature(0, bytes)?
-        };
+        let root_signature: ID3D12RootSignature =
+            crate::host::root_signature_from_params(device, &params)?;
         let mut pso_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
             pRootSignature: std::mem::ManuallyDrop::new(Some(root_signature.clone())),
             CS: D3D12_SHADER_BYTECODE {
@@ -2460,32 +2445,8 @@ impl GpuDecompPipeline {
                 ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
             },
         ];
-        let desc = D3D12_ROOT_SIGNATURE_DESC {
-            NumParameters: params.len() as u32,
-            pParameters: params.as_ptr(),
-            NumStaticSamplers: 0,
-            pStaticSamplers: std::ptr::null(),
-            Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
-        };
-        let mut blob = None;
-        let mut err = None;
-        // SAFETY: valid descriptors and out pointers.
-        unsafe {
-            D3D12SerializeRootSignature(
-                &desc,
-                D3D_ROOT_SIGNATURE_VERSION_1,
-                &mut blob,
-                Some(&mut err),
-            )?;
-        }
-        let blob = blob.expect("root signature blob");
-        let root_signature: ID3D12RootSignature = unsafe {
-            let bytes = std::slice::from_raw_parts(
-                blob.GetBufferPointer().cast::<u8>(),
-                blob.GetBufferSize(),
-            );
-            device.CreateRootSignature(0, bytes)?
-        };
+        let root_signature: ID3D12RootSignature =
+            crate::host::root_signature_from_params(device, &params)?;
         let mut pso_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
             pRootSignature: std::mem::ManuallyDrop::new(Some(root_signature.clone())),
             CS: D3D12_SHADER_BYTECODE {
@@ -3079,6 +3040,7 @@ impl SharedComputeQueue {
         };
         let queue: ID3D12CommandQueue =
             unsafe { device.CreateCommandQueue(&q_desc) }.map_err(|_| DecompError::DeviceUnavailable)?;
+        crate::host::name(&queue, || "shared compute queue (gpu_decomp/detile)".into());
         let fence: ID3D12Fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }
             .map_err(|_| DecompError::DeviceUnavailable)?;
         Ok(Self {
@@ -3094,7 +3056,7 @@ impl SharedComputeQueue {
         let mut next = self.submit_fence.lock().unwrap_or_else(|e| e.into_inner());
         let target = next_fence_value(*next).ok_or(DecompError::DeviceLost)?;
         unsafe {
-            self.queue.ExecuteCommandLists(&[Some(list)]);
+            crate::host::queue_execute(&self.queue, &[Some(list)]);
             *next = target;
             self.queue.Signal(&self.fence, target).map_err(|_| DecompError::DeviceLost)?;
         }
@@ -3102,11 +3064,12 @@ impl SharedComputeQueue {
     }
 }
 
+static SHARED_COMPUTE: OnceLock<Option<Arc<SharedComputeQueue>>> = OnceLock::new();
+
 /// Lazily initializes and returns the process-wide dedicated `COMPUTE` queue + fence.
 /// Does NOT allocate `GpuDecompRuntime` staging buffers or load `bcpack` DXIL when
 /// `LARP_GPU_DECOMP=0`.
 pub(crate) fn shared_compute_queue(device: &ID3D12Device) -> Option<Arc<SharedComputeQueue>> {
-    static SHARED_COMPUTE: OnceLock<Option<Arc<SharedComputeQueue>>> = OnceLock::new();
     SHARED_COMPUTE
         .get_or_init(|| match SharedComputeQueue::new(device) {
             Ok(q) => {
@@ -3119,6 +3082,16 @@ pub(crate) fn shared_compute_queue(device: &ID3D12Device) -> Option<Arc<SharedCo
             }
         })
         .clone()
+}
+
+/// Returns the latest completed fence value on [`SharedComputeQueue`], or `0` if
+/// the shared compute queue has not been initialized yet (zero side effects).
+pub(crate) fn shared_compute_completed_value() -> u64 {
+    let Some(Some(shared)) = SHARED_COMPUTE.get() else {
+        return 0;
+    };
+    // SAFETY: `shared.fence` is a live `ID3D12Fence`.
+    unsafe { shared.fence.GetCompletedValue() }
 }
 
 /// Executes a closed `D3D12_COMMAND_LIST_TYPE_COMPUTE` command list on the shared

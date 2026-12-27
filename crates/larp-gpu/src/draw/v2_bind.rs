@@ -17,13 +17,6 @@ static OM_SKIPPED: AtomicU64 = AtomicU64::new(0);
 static TOPO_EMITTED: AtomicU64 = AtomicU64::new(0);
 static TOPO_SKIPPED: AtomicU64 = AtomicU64::new(0);
 
-#[inline]
-pub(super) fn parse_flag_on(value: Option<&str>) -> bool {
-    value.map(str::trim).is_none_or(|v| {
-        !matches!(v.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
-    })
-}
-
 /// Default ON (`LARP_V2_BIND_ZERO_ALLOC=0` disables for A/B testing).
 #[inline(always)]
 pub(super) fn enabled() -> bool {
@@ -156,15 +149,6 @@ impl V2BindState {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn flag_parsing_defaults_on_and_honors_disable() {
-        assert!(parse_flag_on(None));
-        assert!(parse_flag_on(Some("on")));
-        assert!(!parse_flag_on(Some("0")));
-        assert!(!parse_flag_on(Some("false")));
-        assert!(!parse_flag_on(Some("OFF")));
-    }
 
     #[test]
     fn dedups_om_and_topology_without_allocation() {

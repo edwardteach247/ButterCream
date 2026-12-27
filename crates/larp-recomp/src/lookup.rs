@@ -13,32 +13,26 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 
 use super::{FunctionTarget, RecompStatus};
 
-pub const LOOKUP_SHADER_PARAM_RVA: usize = 0x1d_7580;
-pub const OPEN_HASH_LOOKUP_U32_RVA: usize = 0x04_7dc0;
-pub const FIND_NEXT_PRIME_RVA: usize = 0x00f_6200;
-pub const LOOKUP_CHAINED_MAP_U32_RVA: usize = 0x50c_ef40;
-pub const LOOKUP_GLOBAL_CHAINED_U64_RVA: usize = 0x165_d660;
-pub const FIND_KEY_IN_CHAINED_TABLES_RVA: usize = 0x007_46e0;
-pub const MURMUR3_LOOKUP_U16_RVA: usize = 0x08e_8930;
-pub const MURMUR3_LOCKED_LOOKUP_PTR_RVA: usize = 0x4f6_1f30;
-pub const LOOKUP_ENTITY_FADE_PARAMS_RVA: usize = 0x4da_33f0;
-pub const RT_SWISSTABLE_A_RVA: usize = 0x4ee_2b60;
-pub const RT_SWISSTABLE_B_RVA: usize = 0x55b_b360;
+use larp_titledb::rvadb::recomp::lookup as rvadb;
 
-const RT_SWISSTABLE_A_REHASH_RVA: usize = 0x200_ab10;
-const RT_SWISSTABLE_B_REHASH_RVA: usize = 0x200_a950;
+pub const LOOKUP_SHADER_PARAM_RVA: usize = rvadb::LOOKUP_SHADER_PARAM_RVA;
+pub const OPEN_HASH_LOOKUP_U32_RVA: usize = rvadb::OPEN_HASH_LOOKUP_U32_RVA;
+pub const FIND_NEXT_PRIME_RVA: usize = rvadb::FIND_NEXT_PRIME_RVA;
+pub const LOOKUP_CHAINED_MAP_U32_RVA: usize = rvadb::LOOKUP_CHAINED_MAP_U32_RVA;
+pub const LOOKUP_GLOBAL_CHAINED_U64_RVA: usize = rvadb::LOOKUP_GLOBAL_CHAINED_U64_RVA;
+pub const FIND_KEY_IN_CHAINED_TABLES_RVA: usize = rvadb::FIND_KEY_IN_CHAINED_TABLES_RVA;
+pub const MURMUR3_LOOKUP_U16_RVA: usize = rvadb::MURMUR3_LOOKUP_U16_RVA;
+pub const MURMUR3_LOCKED_LOOKUP_PTR_RVA: usize = rvadb::MURMUR3_LOCKED_LOOKUP_PTR_RVA;
+pub const LOOKUP_ENTITY_FADE_PARAMS_RVA: usize = rvadb::LOOKUP_ENTITY_FADE_PARAMS_RVA;
+pub const RT_SWISSTABLE_A_RVA: usize = rvadb::RT_SWISSTABLE_A_RVA;
+pub const RT_SWISSTABLE_B_RVA: usize = rvadb::RT_SWISSTABLE_B_RVA;
 
-const MURMUR3_TABLE1_RVA: usize = 0x75c_7268;
-const MURMUR3_TABLE2_RVA: usize = 0x75c_72a8;
-const GLOBAL_CHAINED_U64_BUCKETS_RVA: usize = 0x800_2878;
-const GLOBAL_CHAINED_U64_COUNT_RVA: usize = 0x800_2880;
-const MURMUR3_PTR_CAP_RVA: usize = 0x98c_1840;
-const MURMUR3_PTR_ENTRIES_RVA: usize = 0x98c_1848;
-const MURMUR3_PTR_CS_RVA: usize = 0x98c_1878;
-const ENTITY_FADE_BASE2_RVA: usize = 0x752_89a0;
-const ENTITY_FADE_COUNT_RVA: usize = 0x752_89ac;
-const ENTITY_FADE_TABLE_RVA: usize = 0x752_89b0;
-const FRAME_STAMP_RVA: usize = 0xa94_37ac;
+use rvadb::{
+    ENTITY_FADE_BASE2_RVA, ENTITY_FADE_COUNT_RVA, ENTITY_FADE_TABLE_RVA, FRAME_STAMP_RVA,
+    GLOBAL_CHAINED_U64_BUCKETS_RVA, GLOBAL_CHAINED_U64_COUNT_RVA, MURMUR3_PTR_CAP_RVA,
+    MURMUR3_PTR_CS_RVA, MURMUR3_PTR_ENTRIES_RVA, MURMUR3_TABLE1_RVA, MURMUR3_TABLE2_RVA,
+    RT_SWISSTABLE_A_REHASH_RVA, RT_SWISSTABLE_B_REHASH_RVA,
+};
 const TLS_SUBRENDER_FLAG_OFFSET: usize = 0x1110;
 
 static IMAGE_BASE: AtomicUsize = AtomicUsize::new(0);
@@ -87,23 +81,23 @@ pub(crate) const MURMUR3_LOCKED_LOOKUP_PTR_PROLOGUE: &[u8] = &[
     0x83, 0xc4, 0x20, 0x5e,
 ];
 
-/// First 16 bytes of `0x144DA33F0` (#1 guest address in Wave 2 uProf at 0.195 IPC),
+/// First 16 bytes of `LOOKUP_ENTITY_FADE_PARAMS_RVA` (`RVA 0x04DA_33F0`, #1 guest address in Wave 2 uProf at 0.195 IPC),
 /// stopping before `cmp [rip + 0x27855a6], ecx` (zero RIP-relative bytes in prologue).
 pub(crate) const LOOKUP_ENTITY_FADE_PARAMS_PROLOGUE: &[u8] = &[
     0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x4c, 0x8b, 0x5c, 0x24, 0x58, 0x48,
     0x8b, 0x44, 0x24, 0x50,
 ];
 
-/// First 26 bytes of `0x144EE2B60` (`RT_SwissTableFindOrInsertA`, called 3x per item in
-/// `0x143260DB0` `build_b` + `0x143261FD0`, zero RIP-relative bytes).
+/// First 26 bytes of `RT_SWISSTABLE_A_RVA` (`RVA 0x04EE_2B60`, `RT_SwissTableFindOrInsertA`,
+/// called 3x per item in `RVA 0x0326_0DB0` `build_b` + `RVA 0x0326_1FD0`, zero RIP-relative bytes).
 pub(crate) const RT_SWISSTABLE_A_PROLOGUE: &[u8] = &[
     0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53,
     0x48, 0x83, 0xec, 0x28, 0x48, 0xbe, 0xcd, 0x8c, 0x55, 0xed, 0xd7, 0xaf,
     0x51, 0xff,
 ];
 
-/// First 26 bytes of `0x1455BB360` (`RT_SwissTableFindOrInsertB`, identical layout to A
-/// with rehash helper at `+0x200a950`, zero RIP-relative bytes).
+/// First 26 bytes of `RT_SWISSTABLE_B_RVA` (`RVA 0x055B_B360`, `RT_SwissTableFindOrInsertB`,
+/// identical layout to A with rehash helper at `+0x200a950`, zero RIP-relative bytes).
 pub(crate) const RT_SWISSTABLE_B_PROLOGUE: &[u8] = &[
     0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53,
     0x48, 0x83, 0xec, 0x28, 0x48, 0xbf, 0xcd, 0x8c, 0x55, 0xed, 0xd7, 0xaf,
@@ -1194,7 +1188,7 @@ pub extern "win64" fn recomp_murmur3_locked_lookup_ptr(key: u32) -> usize {
     }
 }
 
-/// Generation-tagged 256-entry 32B-aligned TLS cache for `0x144DA33F0` on subrender
+/// Generation-tagged 256-entry 32B-aligned TLS cache for `LOOKUP_ENTITY_FADE_PARAMS_RVA` (`RVA 0x04DA_33F0`) on subrender
 /// recording threads, eliminating repeated 3-level pointer chases (`0.203 IPC`)
 /// during draw-list recording where entity fade records are immutable for the frame.
 /// `vals` sits at offset 0 (32B-aligned, zero misaligned loads/stores) and `stamp` +
@@ -1538,8 +1532,8 @@ unsafe extern "win64" fn lookup_entity_fade_params_cached(
     }
 }
 
-/// Replacement for `0x144DA33F0` (#1 guest address in Wave 2 uProf, `0.195 IPC`):
-/// verified instruction-by-instruction against `0x144DA33F0..0x144DA3528`.
+/// Replacement for `LOOKUP_ENTITY_FADE_PARAMS_RVA` (`RVA 0x04DA_33F0`, #1 guest address in Wave 2 uProf, `0.195 IPC`):
+/// verified instruction-by-instruction against `RVA 0x04DA_33F0..0x04DA_3528`.
 /// Executes the dominant non-subrender (`tls + 0x1110 == 0`, >93% of ETW samples)
 /// uncached lookup inline with zero wrapper stack-arg copy or call/ret overhead,
 /// and tail-calls [`lookup_entity_fade_params_cached`] (256-entry 32B-aligned
@@ -1695,7 +1689,7 @@ pub(crate) unsafe fn apply(base: usize, size: usize, pool: &mut super::DetourPoo
     replaced
 }
 
-// ---- `V3-2.2`: Recompiled `0x144EE2B60` & `0x1455BB360` RT SwissTable find-or-insert ----
+// ---- `V3-2.2`: Recompiled `RT_SWISSTABLE_A_RVA` (`RVA 0x04EE_2B60`) & `RT_SWISSTABLE_B_RVA` (`RVA 0x055B_B360`) RT SwissTable find-or-insert ----
 
 const RT_SWISS_GROUP_BYTES: usize = 0x790;
 const RT_SWISS_ENTRY_BYTES: usize = 0x78;
@@ -1744,8 +1738,9 @@ unsafe fn rt_swiss_write_out(out: *mut u8, groups: *mut u8, total_slots: u32, sl
     groups
 }
 
-/// Bit-exact Rust recompilation of `0x144EE2B60` and `0x1455BB360` (`phase 78` `0x143260DB0`
-/// Loops 1–3 & `0x143261FD0` SwissTable find-or-insert), fronted by a 256-entry direct-mapped
+/// Bit-exact Rust recompilation of `RT_SWISSTABLE_A_RVA` (`RVA 0x04EE_2B60`) and
+/// `RT_SWISSTABLE_B_RVA` (`RVA 0x055B_B360`, `phase 78` `RVA 0x0326_0DB0` Loops 1–3 &
+/// `RVA 0x0326_1FD0` SwissTable find-or-insert), fronted by a 256-entry direct-mapped
 /// mutation-safe TLS hit cache (re-validates live `groups`, `tag < 0x80`, and `entry.key == key`).
 #[inline]
 unsafe fn rt_swisstable_find_or_insert_impl(
@@ -1757,7 +1752,7 @@ unsafe fn rt_swisstable_find_or_insert_impl(
     unsafe {
         let key = key_ptr.read();
         // Fast mutation-safe TLS cache hit probe (eliminates fmix64 + SIMD tag scan on
-        // repeated lookups across `0x143260DB0`'s 3 loops over `items_634c`).
+        // repeated lookups across `build_b` (`RVA 0x0326_0DB0`)'s 3 loops over `items_634c`).
         let group_count = (table as *const u32).read();
         if group_count != 0 {
             let groups = (table.add(8) as *const *mut u8).read();

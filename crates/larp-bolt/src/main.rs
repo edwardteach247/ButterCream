@@ -60,6 +60,11 @@ struct Cli {
     #[arg(long, default_value_t = false)]
     no_retarget_rdata: bool,
 
+    /// Explicit target module name for profile matching (e.g. `larp.exe` when optimizing
+    /// host `larp.exe`; omitted defaults to guest `larp-image-<hash>` / `game_scarlett_master.exe`).
+    #[arg(long)]
+    target_module: Option<String>,
+
     /// Re-read and verify `.pdata2` ordering, section bounds, and `BCBOLT01` provenance after writing `--output`.
     #[arg(long, default_value_t = false)]
     verify: bool,
@@ -109,7 +114,12 @@ fn main() -> Result<()> {
     };
 
     let mut prof = larp_bolt::profile::ProfileData::default();
-    prof.set_expected_module_hash(Some(&source_hash_hex[..16]));
+    if let Some(target_mod) = cli.target_module.as_deref() {
+        prof.set_target_module(Some(target_mod));
+        println!("target module  {target_mod}");
+    } else {
+        prof.set_expected_module_hash(Some(&source_hash_hex[..16]));
+    }
     for path in &cli.profile {
         let prev_edges = prof.edges_matched;
         let matched = prof.load_file_with_base(

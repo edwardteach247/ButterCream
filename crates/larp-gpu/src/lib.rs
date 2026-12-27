@@ -28,7 +28,6 @@ macro_rules! eprintln {
 }
 
 mod submitzones;
-mod sendjoin;
 mod fgcar;
 mod frameword;
 pub mod bench_ipc;
@@ -90,7 +89,6 @@ pub mod rampkeep;
 pub mod viewkeep;
 mod bufobj;
 pub(crate) mod bufahead;
-mod dirtyspans;
 pub(crate) mod memman;
 /// The title's freed view slots, held back from its pool while lists in flight can name them.
 pub mod slotfree;
@@ -430,4 +428,18 @@ pub fn q3_indirect_split() -> bool {
 /// Enables or disables Ultra GI temporal-resolve cache widening (`27-cnf-kittygasm` `39bdc67`).
 pub fn set_ultra_gi_reflections(on: bool) {
     larp_shader::emit::set_host_ultra_gi_reflections(on);
+}
+
+/// Returns `Some(true)` once `Host` is initialized on a modern multi-queue GPU that
+/// supports a dedicated async-compute queue (`!one_queue && mesh && !pre_turing_nv`),
+/// `Some(false)` on single-queue / Maxwell / Pascal / `!mesh` GPUs, or `None` before
+/// D3D12 device initialization completes. Never triggers lazy device creation.
+#[inline]
+pub fn host_has_async_compute_queue() -> Option<bool> {
+    let host = host::host_if_initialized()?;
+    let one_queue = queues::for_kind(2) == queues::GRAPHICS;
+    let legacy_no_mesh = !hostcaps::of(&host.device).mesh;
+    let pre_turing_nv =
+        host.is_nvidia() && host.device_id().is_some_and(|id| !vendor::rtx(id));
+    Some(!one_queue && !legacy_no_mesh && !pre_turing_nv)
 }

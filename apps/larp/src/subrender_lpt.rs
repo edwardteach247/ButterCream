@@ -20,6 +20,8 @@ use std::ffi::c_void;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
+use larp_loader::larp_titledb::rvadb::{self, resolve_rva};
+
 /// Dynamic Win32 `WaitOnAddress` / `WakeByAddressAll` loader (`api-ms-win-core-synch-l1-2-0.dll`)
 /// so split-phase synchronization is 100% lock-free (no `Mutex` / `Condvar`).
 struct SynchApi {
@@ -1134,7 +1136,7 @@ struct BucketHeader {
     bytes: [u8; 48],
 }
 
-/// Detour on `RenderDrawBucket` (`base + 0x04FF_4760`, 8 integer args).
+/// Detour on `RenderDrawBucket` (`rvadb::apps::SUBRENDER_RENDER_DRAW_BUCKET_FN_RVA`, 8 integer args).
 /// - `TLS_BUCKET_SPLIT == 0`: non-split phase, forwards immediately (1 TLS load).
 /// - `TLS_BUCKET_SPLIT & 0x80 != 0` (`V3-2.3` dynamic work-stealing): Z-tested /
 ///   order-independent split phases (`p69`, `p76`, `p25`, `p24`, `p26`, `p67`,
@@ -1167,7 +1169,7 @@ extern "system" fn render_draw_bucket_hook(
         return orig(bucket, a2, a3, a4, a5, a6, draw_state, a8);
     }
     // SAFETY: `bucket` is a live 48-byte RAGE draw bucket (`+0x24 = i32 count`,
-    // `+0x28 = *const [u8; 32] items`); `0x140139BB0` reads only those two fields.
+    // `+0x28 = *const [u8; 32] items`); retail RVA `0x139BB0` reads only those two fields.
     unsafe {
         let count = *((bucket + 0x24) as *const i32);
         let items = *((bucket + 0x28) as *const usize);
@@ -1259,7 +1261,7 @@ pub(crate) fn record_p78_3261fd0_profile(bidx: usize, dt_us: u32) {
 
 extern "system" fn p78_prof_3261fd0(bucket: usize) -> u64 {
     let base = LPT_BASE.load(Ordering::Relaxed);
-    let arr_base = base + 0x0840_A500;
+    let arr_base = resolve_rva(base, rvadb::apps::SUBRENDER_P78_BUCKET_ARRAY_RVA);
     let bidx = if bucket >= arr_base {
         ((bucket - arr_base) / 0x460).min(3)
     } else {
@@ -1269,18 +1271,18 @@ extern "system" fn p78_prof_3261fd0(bucket: usize) -> u64 {
         (
             ((bucket + 0x9c) as *const u32).read(),
             ((bucket + 0xac) as *const u32).read(),
-            ((base + 0x0840_D918) as *const u16).read(),
-            ((base + 0x0840_DC54) as *const u32).read(),
-            ((base + 0x0840_647A) as *const u16).read(),
-            ((base + 0x0840_647C) as *const u16).read(),
-            ((base + 0x0840_647E) as *const u16).read(),
-            ((base + 0x0840_D894) as *const u32).read(),
-            ((base + 0x0840_634C) as *const u32).read(),
+            (resolve_rva(base, rvadb::apps::SUBRENDER_P78_STAT_D918_RVA) as *const u16).read(),
+            (resolve_rva(base, rvadb::apps::SUBRENDER_P78_STAT_DC54_RVA) as *const u32).read(),
+            (resolve_rva(base, rvadb::apps::SUBRENDER_P78_STAT_647A_RVA) as *const u16).read(),
+            (resolve_rva(base, rvadb::apps::SUBRENDER_P78_STAT_647C_RVA) as *const u16).read(),
+            (resolve_rva(base, rvadb::apps::SUBRENDER_P78_STAT_647E_RVA) as *const u16).read(),
+            (resolve_rva(base, rvadb::apps::SUBRENDER_P78_STAT_D894_RVA) as *const u32).read(),
+            (resolve_rva(base, rvadb::apps::SUBRENDER_P78_ITEMS_634C_RVA) as *const u32).read(),
         )
     };
     let t0 = crate::subrender_order::rdtsc_now();
     let f: extern "system" fn(usize) -> u64 =
-        unsafe { std::mem::transmute(base + 0x0326_1FD0) };
+        unsafe { std::mem::transmute(resolve_rva(base, rvadb::apps::SUBRENDER_P78_BUCKET_FN_RVA)) };
     let r = f(bucket);
     let dt = crate::subrender_order::tsc_delta_us(crate::subrender_order::rdtsc_now().wrapping_sub(t0));
     P78_PROF_BUCKETS_ACTIVE.fetch_add(1, Ordering::Relaxed);
@@ -1293,13 +1295,13 @@ extern "system" fn p78_prof_3261fd0(bucket: usize) -> u64 {
             let (out_inst, post_d918, post_dc54, post_647a, post_647c, post_647e, post_d894, post_634c) = unsafe {
                 (
                     ((bucket + 0x24) as *const u32).read(),
-                    ((base + 0x0840_D918) as *const u16).read(),
-                    ((base + 0x0840_DC54) as *const u32).read(),
-                    ((base + 0x0840_647A) as *const u16).read(),
-                    ((base + 0x0840_647C) as *const u16).read(),
-                    ((base + 0x0840_647E) as *const u16).read(),
-                    ((base + 0x0840_D894) as *const u32).read(),
-                    ((base + 0x0840_634C) as *const u32).read(),
+                    (resolve_rva(base, rvadb::apps::SUBRENDER_P78_STAT_D918_RVA) as *const u16).read(),
+                    (resolve_rva(base, rvadb::apps::SUBRENDER_P78_STAT_DC54_RVA) as *const u32).read(),
+                    (resolve_rva(base, rvadb::apps::SUBRENDER_P78_STAT_647A_RVA) as *const u16).read(),
+                    (resolve_rva(base, rvadb::apps::SUBRENDER_P78_STAT_647C_RVA) as *const u16).read(),
+                    (resolve_rva(base, rvadb::apps::SUBRENDER_P78_STAT_647E_RVA) as *const u16).read(),
+                    (resolve_rva(base, rvadb::apps::SUBRENDER_P78_STAT_D894_RVA) as *const u32).read(),
+                    (resolve_rva(base, rvadb::apps::SUBRENDER_P78_ITEMS_634C_RVA) as *const u32).read(),
                 )
             };
             tracing::info!(
@@ -1360,7 +1362,7 @@ fn run_build_b_profiled(base: usize, a1: usize, a2: usize, a3: usize, a4: usize,
     #[cfg(all(windows, target_arch = "x86_64"))]
     crate::p78_parallel::build_b_prof_begin();
     let f: extern "system" fn(usize, usize, usize, usize, usize) -> u64 =
-        unsafe { std::mem::transmute(base + 0x0326_0DB0) };
+        unsafe { std::mem::transmute(resolve_rva(base, rvadb::apps::SUBRENDER_P78_BUILD_FN_RVA)) };
     let r = f(a1, a2, a3, a4, a5);
     #[cfg(all(windows, target_arch = "x86_64"))]
     crate::p78_parallel::build_b_prof_end();
@@ -1378,8 +1380,8 @@ extern "system" fn p78_hook_build_a(a1: usize, a2: usize, a3: usize, a4: usize, 
         let dt = crate::subrender_order::tsc_delta_us(crate::subrender_order::rdtsc_now().wrapping_sub(t0));
         P78_PROF_BUILD_A_US.fetch_add(u64::from(dt), Ordering::Relaxed);
         P78_PROF_BUILD_A_CALLS.fetch_add(1, Ordering::Relaxed);
-        let nb = unsafe { ((base + 0x0840_A4F4) as *const u32).read() };
-        let ni = unsafe { ((base + 0x0840_634C) as *const u32).read() };
+        let nb = unsafe { (resolve_rva(base, rvadb::apps::SUBRENDER_P78_BUCKETS_TOTAL_RVA) as *const u32).read() };
+        let ni = unsafe { (resolve_rva(base, rvadb::apps::SUBRENDER_P78_ITEMS_634C_RVA) as *const u32).read() };
         P78_PROF_BUCKETS_TOTAL.fetch_add(u64::from(nb), Ordering::Relaxed);
         P78_PROF_ITEMS_634C.fetch_add(u64::from(ni), Ordering::Relaxed);
         let frames = P78_PROF_FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
@@ -1399,8 +1401,8 @@ extern "system" fn p78_hook_build_b(a1: usize, a2: usize, a3: usize, a4: usize, 
         let dt = crate::subrender_order::tsc_delta_us(crate::subrender_order::rdtsc_now().wrapping_sub(t0));
         P78_PROF_BUILD_B_US.fetch_add(u64::from(dt), Ordering::Relaxed);
         P78_PROF_BUILD_B_CALLS.fetch_add(1, Ordering::Relaxed);
-        let nb = unsafe { ((base + 0x0840_A4F4) as *const u32).read() };
-        let ni = unsafe { ((base + 0x0840_634C) as *const u32).read() };
+        let nb = unsafe { (resolve_rva(base, rvadb::apps::SUBRENDER_P78_BUCKETS_TOTAL_RVA) as *const u32).read() };
+        let ni = unsafe { (resolve_rva(base, rvadb::apps::SUBRENDER_P78_ITEMS_634C_RVA) as *const u32).read() };
         P78_PROF_BUCKETS_TOTAL.fetch_add(u64::from(nb), Ordering::Relaxed);
         P78_PROF_ITEMS_634C.fetch_add(u64::from(ni), Ordering::Relaxed);
         let frames = P78_PROF_FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
@@ -1413,8 +1415,9 @@ extern "system" fn p78_hook_build_b(a1: usize, a2: usize, a3: usize, a4: usize, 
 extern "system" fn p69_part_b_entry(this_ptr: usize, arg_u32: u32) -> u64 {
     P69_B_CALLS.fetch_add(1, Ordering::Relaxed);
     let base = LPT_BASE.load(Ordering::Relaxed);
-    // SAFETY: retail phase 69 (`g-buffer, batch lod`) body at `base + 0x00DC_0130`.
-    let body: extern "system" fn(usize, u32) -> u64 = unsafe { std::mem::transmute(base + 0x00DC_0130) };
+    // SAFETY: retail phase 69 (`g-buffer, batch lod`) body (`SUBRENDER_P69_BODY_RVA`).
+    let body: extern "system" fn(usize, u32) -> u64 =
+        unsafe { std::mem::transmute(resolve_rva(base, rvadb::apps::SUBRENDER_P69_BODY_RVA)) };
     body(this_ptr, arg_u32)
 }
 
@@ -1422,8 +1425,9 @@ extern "system" fn p69_part_b_entry(this_ptr: usize, arg_u32: u32) -> u64 {
 extern "system" fn p76_part_b_entry(this_ptr: usize, arg_u32: u32) -> u64 {
     P76_B_CALLS.fetch_add(1, Ordering::Relaxed);
     let base = LPT_BASE.load(Ordering::Relaxed);
-    // SAFETY: retail phase 76 (`g-buffer, trees`) body at `base + 0x00F0_8D30`.
-    let body: extern "system" fn(usize, u32) -> u64 = unsafe { std::mem::transmute(base + 0x00F0_8D30) };
+    // SAFETY: retail phase 76 (`g-buffer, trees`) body (`SUBRENDER_P76_BODY_RVA`).
+    let body: extern "system" fn(usize, u32) -> u64 =
+        unsafe { std::mem::transmute(resolve_rva(base, rvadb::apps::SUBRENDER_P76_BODY_RVA)) };
     body(this_ptr, arg_u32)
 }
 
@@ -1432,8 +1436,9 @@ extern "system" fn p25_part_b_entry(this_ptr: usize, arg_u32: u32) -> u64 {
     P25_B_CALLS.fetch_add(1, Ordering::Relaxed);
     let _skip = larp_hle::legacy::enter_skip_phase_draws(25);
     let base = LPT_BASE.load(Ordering::Relaxed);
-    // SAFETY: retail cascade shadows (`pid=25`) body at `base + 0x0111_C550`.
-    let body: extern "system" fn(usize, u32) -> u64 = unsafe { std::mem::transmute(base + 0x0111_C550) };
+    // SAFETY: retail cascade shadows (`pid=25`) body (`SUBRENDER_CASCADE_SHADOW_BODY_RVA`).
+    let body: extern "system" fn(usize, u32) -> u64 =
+        unsafe { std::mem::transmute(resolve_rva(base, rvadb::apps::SUBRENDER_CASCADE_SHADOW_BODY_RVA)) };
     body(this_ptr, arg_u32)
 }
 
@@ -1442,8 +1447,9 @@ extern "system" fn p24_part_b_entry(this_ptr: usize, arg_u32: u32) -> u64 {
     P24_B_CALLS.fetch_add(1, Ordering::Relaxed);
     let _skip = larp_hle::legacy::enter_skip_phase_draws(24);
     let base = LPT_BASE.load(Ordering::Relaxed);
-    // SAFETY: retail cascade shadows (`pid=24`) body at `base + 0x0111_C550`.
-    let body: extern "system" fn(usize, u32) -> u64 = unsafe { std::mem::transmute(base + 0x0111_C550) };
+    // SAFETY: retail cascade shadows (`pid=24`) body (`SUBRENDER_CASCADE_SHADOW_BODY_RVA`).
+    let body: extern "system" fn(usize, u32) -> u64 =
+        unsafe { std::mem::transmute(resolve_rva(base, rvadb::apps::SUBRENDER_CASCADE_SHADOW_BODY_RVA)) };
     body(this_ptr, arg_u32)
 }
 
@@ -1451,24 +1457,27 @@ extern "system" fn p24_part_b_entry(this_ptr: usize, arg_u32: u32) -> u64 {
 extern "system" fn p26_part_b_entry(this_ptr: usize, arg_u32: u32) -> u64 {
     let _skip = larp_hle::legacy::enter_skip_phase_draws(26);
     let base = LPT_BASE.load(Ordering::Relaxed);
-    // SAFETY: retail cascade shadows 3 (`pid=26`) body at `base + 0x0111_C550`.
-    let body: extern "system" fn(usize, u32) -> u64 = unsafe { std::mem::transmute(base + 0x0111_C550) };
+    // SAFETY: retail cascade shadows 3 (`pid=26`) body (`SUBRENDER_CASCADE_SHADOW_BODY_RVA`).
+    let body: extern "system" fn(usize, u32) -> u64 =
+        unsafe { std::mem::transmute(resolve_rva(base, rvadb::apps::SUBRENDER_CASCADE_SHADOW_BODY_RVA)) };
     body(this_ptr, arg_u32)
 }
 
 #[inline(never)]
 extern "system" fn p67_part_b_entry(this_ptr: usize, arg_u32: u32) -> u64 {
     let base = LPT_BASE.load(Ordering::Relaxed);
-    // SAFETY: retail g-buffer main opaque (`pid=67`) body at `base + 0x00FD_2D90`.
-    let body: extern "system" fn(usize, u32) -> u64 = unsafe { std::mem::transmute(base + 0x00FD_2D90) };
+    // SAFETY: retail g-buffer main opaque (`pid=67`) body (`SUBRENDER_P67_BODY_RVA`).
+    let body: extern "system" fn(usize, u32) -> u64 =
+        unsafe { std::mem::transmute(resolve_rva(base, rvadb::apps::SUBRENDER_P67_BODY_RVA)) };
     body(this_ptr, arg_u32)
 }
 
 #[inline(never)]
 extern "system" fn p70_part_b_entry(this_ptr: usize, arg_u32: u32) -> u64 {
     let base = LPT_BASE.load(Ordering::Relaxed);
-    // SAFETY: retail g-buffer lod (`pid=70`) body at `base + 0x00DC_05D0`.
-    let body: extern "system" fn(usize, u32) -> u64 = unsafe { std::mem::transmute(base + 0x00DC_05D0) };
+    // SAFETY: retail g-buffer lod (`pid=70`) body (`SUBRENDER_P70_BODY_RVA`).
+    let body: extern "system" fn(usize, u32) -> u64 =
+        unsafe { std::mem::transmute(resolve_rva(base, rvadb::apps::SUBRENDER_P70_BODY_RVA)) };
     body(this_ptr, arg_u32)
 }
 
@@ -1476,16 +1485,18 @@ extern "system" fn p70_part_b_entry(this_ptr: usize, arg_u32: u32) -> u64 {
 extern "system" fn p77_part_b_entry(this_ptr: usize, arg_u32: u32) -> u64 {
     let _skip = larp_hle::legacy::enter_skip_phase_draws(77);
     let base = LPT_BASE.load(Ordering::Relaxed);
-    // SAFETY: retail g-buffer grass (`pid=77`) body at `base + 0x00EC_9F40`.
-    let body: extern "system" fn(usize, u32) -> u64 = unsafe { std::mem::transmute(base + 0x00EC_9F40) };
+    // SAFETY: retail g-buffer grass (`pid=77`) body (`SUBRENDER_P77_BODY_RVA`).
+    let body: extern "system" fn(usize, u32) -> u64 =
+        unsafe { std::mem::transmute(resolve_rva(base, rvadb::apps::SUBRENDER_P77_BODY_RVA)) };
     body(this_ptr, arg_u32)
 }
 
 #[inline(never)]
 extern "system" fn p74_part_b_entry(this_ptr: usize, arg_u32: u32) -> u64 {
     let base = LPT_BASE.load(Ordering::Relaxed);
-    // SAFETY: retail g-buffer decals (`pid=74`) body at `base + 0x011C_E1A0`.
-    let body: extern "system" fn(usize, u32) -> u64 = unsafe { std::mem::transmute(base + 0x011C_E1A0) };
+    // SAFETY: retail g-buffer decals (`pid=74`) body (`SUBRENDER_P74_BODY_RVA`).
+    let body: extern "system" fn(usize, u32) -> u64 =
+        unsafe { std::mem::transmute(resolve_rva(base, rvadb::apps::SUBRENDER_P74_BODY_RVA)) };
     body(this_ptr, arg_u32)
 }
 
@@ -1493,8 +1504,9 @@ extern "system" fn p74_part_b_entry(this_ptr: usize, arg_u32: u32) -> u64 {
 extern "system" fn lighting_part_a2_entry(this_ptr: usize, arg_u32: u32) -> u64 {
     PART_A2_CALLS.fetch_add(1, Ordering::Relaxed);
     let base = LPT_BASE.load(Ordering::Relaxed);
-    // SAFETY: retail lighting phase body at `base + 0x15b4ab0`.
-    let body: extern "system" fn(usize, u32) -> u64 = unsafe { std::mem::transmute(base + 0x015B_4AB0) };
+    // SAFETY: retail lighting phase body (`SUBRENDER_LIGHTING_BODY_RVA`).
+    let body: extern "system" fn(usize, u32) -> u64 =
+        unsafe { std::mem::transmute(resolve_rva(base, rvadb::apps::SUBRENDER_LIGHTING_BODY_RVA)) };
     body(this_ptr, arg_u32)
 }
 
@@ -1502,7 +1514,8 @@ extern "system" fn lighting_part_a2_entry(this_ptr: usize, arg_u32: u32) -> u64 
 extern "system" fn lighting_part_b_entry(this_ptr: usize, arg_u32: u32) -> u64 {
     PART_B_CALLS.fetch_add(1, Ordering::Relaxed);
     let base = LPT_BASE.load(Ordering::Relaxed);
-    let body: extern "system" fn(usize, u32) -> u64 = unsafe { std::mem::transmute(base + 0x015B_4AB0) };
+    let body: extern "system" fn(usize, u32) -> u64 =
+        unsafe { std::mem::transmute(resolve_rva(base, rvadb::apps::SUBRENDER_LIGHTING_BODY_RVA)) };
     body(this_ptr, arg_u32)
 }
 
@@ -1510,7 +1523,8 @@ extern "system" fn lighting_part_b_entry(this_ptr: usize, arg_u32: u32) -> u64 {
 extern "system" fn lighting_part_c_entry(this_ptr: usize, arg_u32: u32) -> u64 {
     PART_C_CALLS.fetch_add(1, Ordering::Relaxed);
     let base = LPT_BASE.load(Ordering::Relaxed);
-    let body: extern "system" fn(usize, u32) -> u64 = unsafe { std::mem::transmute(base + 0x015B_4AB0) };
+    let body: extern "system" fn(usize, u32) -> u64 =
+        unsafe { std::mem::transmute(resolve_rva(base, rvadb::apps::SUBRENDER_LIGHTING_BODY_RVA)) };
     body(this_ptr, arg_u32)
 }
 
@@ -1518,7 +1532,8 @@ extern "system" fn lighting_part_c_entry(this_ptr: usize, arg_u32: u32) -> u64 {
 extern "system" fn p11_part_b_entry(this_ptr: usize, arg_u32: u32) -> u64 {
     P11_B_CALLS.fetch_add(1, Ordering::Relaxed);
     let base = LPT_BASE.load(Ordering::Relaxed);
-    let body: extern "system" fn(usize, u32) -> u64 = unsafe { std::mem::transmute(base + 0x0125_8AE0) };
+    let body: extern "system" fn(usize, u32) -> u64 =
+        unsafe { std::mem::transmute(resolve_rva(base, rvadb::apps::SUBRENDER_P11_BODY_RVA)) };
     body(this_ptr, arg_u32)
 }
 
@@ -1573,7 +1588,7 @@ fn inject_lighting_split(list: usize, base: usize) -> (bool, bool, bool) {
             return (false, false, false);
         }
 
-        let target_fn = base + 0x015B_4AA0;
+        let target_fn = resolve_rva(base, rvadb::apps::SUBRENDER_LIGHTING_ENTRY_RVA);
         let part_a2_addr = (&raw mut PART_A2_PHASE) as usize;
         let part_b_addr = (&raw mut PART_B_PHASE) as usize;
         let part_c_addr = (&raw mut PART_C_PHASE) as usize;
@@ -1601,7 +1616,9 @@ fn inject_lighting_split(list: usize, base: usize) -> (bool, bool, bool) {
         let src_arg = ((src_phase + 0x18) as *const u32).read();
 
         let a2_dil = if want_4way {
-            lighting_dil_snapshot((base + 0x08FD_C570) as *const *const u8)
+            lighting_dil_snapshot(
+                resolve_rva(base, rvadb::apps::SUBRENDER_LIGHTING_STATE_PTR_RVA) as *const *const u8,
+            )
         } else {
             None
         };
@@ -1671,7 +1688,7 @@ fn inject_p11_split(list: usize, base: usize) -> bool {
             return false;
         }
 
-        let target_fn = base + 0x0125_8AD0;
+        let target_fn = resolve_rva(base, rvadb::apps::SUBRENDER_P11_ENTRY_RVA);
         let p11_b_addr = (&raw mut P11_B_PHASE) as usize;
         let mut found_j: Option<usize> = None;
         for j in 0..count {
@@ -1860,7 +1877,7 @@ fn transition_ext_split(
 // - phase 15 (`0x0f`, wrapper `+0x004A_DB60`, body `+0x004A_DB70`, 0x27e B): 0 direct
 //   `RenderDrawBucket` calls; delegates to `+0x017B_D7F0` (22.3 KiB, 171 callees, reaching
 //   `RenderDrawBucket` only at depth 3 via `+0x032B_A140`) and performs non-atomic R/W of
-//   shared global `byte [0x14765A1C1]`.
+//   shared global `byte [RVA 0x765A1C1]`.
 // - phase 14 (`0x0e`, wrapper `+0x0130_4DD0`, body `+0x0130_4DE0`, 0xb19 B): composite
 //   multi-stage pass (markers `0x70/0x7a/0x7c/0x7e`) interleaving 1 direct + indirect
 //   `RenderDrawBucket` calls (`+0x0060_F880`, `+0x0060_ECF0 -> +0x0060_F260` [3x]) with
@@ -1868,11 +1885,11 @@ fn transition_ext_split(
 //   `+0x00A2_7D60`, `+0x025E_FCF0`, `+0x039F_1830`); needs a marker/inner-pass split.
 // - phase 65 (`0x41`, wrapper `+0x0135_3D40`, body `+0x0135_3D50`, 0xc9e B): 3 direct
 //   `RenderDrawBucket` calls, but unconditionally calls `grcContext::Clear` (`+0x050A_5E80`
-//   at `+0x0135_3E53`, wiping Part A's depth/stencil), writes non-TLS `.bss` `0x148527B50`
+//   at `+0x0135_3E53`, wiping Part A's depth/stencil), writes non-TLS `.bss` RVA `0x8527B50`
 //   (12 direct RIP writes) + 2 immediate draws, and runs trailing pass `+0x0356_5230`.
 // - phase 17 (`0x11`, wrapper `+0x00A8_DD00`, body `+0x00A8_DD10`, 0xc2 B): 0
 //   `RenderDrawBucket` calls; dispatches non-bucket passes via `+0x00A8_DDE0` and
-//   `+0x0292_73E0 -> +0x00D9_ECA0` (writes globals `0x1476B4500` / `0x1476B4591`).
+//   `+0x0292_73E0 -> +0x00D9_ECA0` (writes globals RVA `0x76B4500` / RVA `0x76B4591`).
 pub(crate) fn on_run_phases_enter(list: usize) {
     on_row_begin();
     let row_num = ROW_COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -2079,7 +2096,8 @@ unsafe fn bind_static_cbv(base: usize, gctx: usize, id_rva: usize, cbv_rva: usiz
             cell.write(cbv);
             let dirty = (gctx + 0x20) as *mut u64;
             dirty.write(dirty.read() | (0x1000u64 << (id & 3)));
-            let notify: extern "system" fn(usize, u32, u32) = std::mem::transmute(base + 0x04DA_8E20);
+            let notify: extern "system" fn(usize, u32, u32) =
+                std::mem::transmute(resolve_rva(base, rvadb::apps::SUBRENDER_NOTIFY_CBV_RVA));
             notify(gctx, id, 0);
             *((gctx + 0x70C0 + slot * 2) as *mut u16) = 0;
         }
@@ -2218,17 +2236,22 @@ extern "C" fn on_light_at_3f(this_ptr: usize, out_rdi: *mut usize) -> usize {
             *((tls + 0x9A4) as *mut u8) = 1;
             *((tls + 0x9A5) as *mut u8) = 0;
         }
-        let bind_gbuffers: extern "system" fn(usize) = std::mem::transmute(base + 0x050D_0D10);
+        let bind_gbuffers: extern "system" fn(usize) =
+            std::mem::transmute(resolve_rva(base, rvadb::apps::SUBRENDER_BIND_GBUFFERS_RVA));
         if gctx != 0 {
             bind_gbuffers(gctx);
             bind_static_cbv(base, gctx, 0x0876_A790, 0x0876_A750);
             bind_static_cbv(base, gctx, 0x0876_F2E0, 0x0876_F2A0);
         }
         if role != 4 {
-            let bind_depth_srv: extern "system" fn() = std::mem::transmute(base + 0x050C_CB70);
-            let bind_cbv_1: extern "system" fn() = std::mem::transmute(base + 0x001D_9C50);
-            let bind_cbv_2: extern "system" fn() = std::mem::transmute(base + 0x001D_9CF0);
-            let bind_gi_cbv: extern "system" fn() = std::mem::transmute(base + 0x0357_4440);
+            let bind_depth_srv: extern "system" fn() =
+                std::mem::transmute(resolve_rva(base, rvadb::apps::SUBRENDER_BIND_DEPTH_SRV_RVA));
+            let bind_cbv_1: extern "system" fn() =
+                std::mem::transmute(resolve_rva(base, rvadb::apps::SUBRENDER_BIND_CBV_1_RVA));
+            let bind_cbv_2: extern "system" fn() =
+                std::mem::transmute(resolve_rva(base, rvadb::apps::SUBRENDER_BIND_CBV_2_RVA));
+            let bind_gi_cbv: extern "system" fn() =
+                std::mem::transmute(resolve_rva(base, rvadb::apps::SUBRENDER_BIND_GI_CBV_RVA));
             bind_depth_srv();
             bind_cbv_1();
             bind_cbv_2();
@@ -2249,9 +2272,9 @@ extern "C" fn on_light_at_3f(this_ptr: usize, out_rdi: *mut usize) -> usize {
         out_rdi.write(target_rdi);
     }
     match role {
-        4 => base + 0x015B_5120,
-        3 => base + 0x015B_63AB,
-        _ => base + 0x015B_5C3C,
+        4 => resolve_rva(base, rvadb::apps::SUBRENDER_LIGHTING_PART_A2_RVA),
+        3 => resolve_rva(base, rvadb::apps::SUBRENDER_LIGHTING_PART_C_RESUME_RVA),
+        _ => resolve_rva(base, rvadb::apps::SUBRENDER_LIGHTING_PART_B_RESUME_RVA),
     }
 }
 
@@ -2285,13 +2308,20 @@ extern "C" fn on_p11_at_58(this_ptr: usize) -> usize {
         let gctx = *((tls + 0x12A8) as *const usize);
         let worker_idx = *((tls + 0x1294) as *const u8) as usize;
         let vp_ptr = this_ptr + 0x7C0 + worker_idx * 0x730;
-        let set_vp: extern "system" fn(usize) = std::mem::transmute(base + 0x0500_3EE0);
-        let bind_g0: extern "system" fn(u32) = std::mem::transmute(base + 0x050C_C3C0);
-        let bind_gbuffers: extern "system" fn(usize) = std::mem::transmute(base + 0x050D_0D10);
-        let bind_depth_srv: extern "system" fn() = std::mem::transmute(base + 0x050C_CB70);
-        let bind_cbv_1: extern "system" fn() = std::mem::transmute(base + 0x001D_9C50);
-        let bind_cbv_2: extern "system" fn() = std::mem::transmute(base + 0x001D_9CF0);
-        let bind_gi_cbv: extern "system" fn() = std::mem::transmute(base + 0x0357_4440);
+        let set_vp: extern "system" fn(usize) =
+            std::mem::transmute(resolve_rva(base, rvadb::apps::SUBRENDER_SET_VP_RVA));
+        let bind_g0: extern "system" fn(u32) =
+            std::mem::transmute(resolve_rva(base, rvadb::apps::SUBRENDER_BIND_G0_RVA));
+        let bind_gbuffers: extern "system" fn(usize) =
+            std::mem::transmute(resolve_rva(base, rvadb::apps::SUBRENDER_BIND_GBUFFERS_RVA));
+        let bind_depth_srv: extern "system" fn() =
+            std::mem::transmute(resolve_rva(base, rvadb::apps::SUBRENDER_BIND_DEPTH_SRV_RVA));
+        let bind_cbv_1: extern "system" fn() =
+            std::mem::transmute(resolve_rva(base, rvadb::apps::SUBRENDER_BIND_CBV_1_RVA));
+        let bind_cbv_2: extern "system" fn() =
+            std::mem::transmute(resolve_rva(base, rvadb::apps::SUBRENDER_BIND_CBV_2_RVA));
+        let bind_gi_cbv: extern "system" fn() =
+            std::mem::transmute(resolve_rva(base, rvadb::apps::SUBRENDER_BIND_GI_CBV_RVA));
         if gctx != 0 {
             bind_gbuffers(gctx);
             bind_static_cbv(base, gctx, 0x0876_A790, 0x0876_A750);
@@ -2304,7 +2334,7 @@ extern "C" fn on_p11_at_58(this_ptr: usize) -> usize {
         bind_cbv_2();
         bind_gi_cbv();
     }
-    base + 0x0125_90B2
+    resolve_rva(base, rvadb::apps::SUBRENDER_P11_PART_B_RESUME_RVA)
 }
 
 extern "C" fn on_p11_at_6d() -> usize {
@@ -2384,7 +2414,8 @@ unsafe fn rebind_deferred_mirror_state(base: usize) {
         if gctx == 0 {
             return;
         }
-        let bind_uav: extern "system" fn(usize, u8) = std::mem::transmute(base + 0x0202_E7D0);
+        let bind_uav: extern "system" fn(usize, u8) =
+            std::mem::transmute(resolve_rva(base, rvadb::apps::SUBRENDER_BIND_MIRROR_UAV_RVA));
         bind_uav(gctx, 0);
         rebind_deferred_mirror_cbvs(base, gctx);
     }
@@ -2396,28 +2427,34 @@ unsafe fn rebind_deferred_mirror_cbvs(base: usize, gctx: usize) {
     // SAFETY: retail 1.0.2.1 RVAs and non-null `gctx` on the active worker thread.
     unsafe {
         let upload_cbv: extern "system" fn(usize, u32, *const u8, usize) -> usize =
-            std::mem::transmute(base + 0x04E3_D460);
-        let notify_cbv: extern "system" fn(usize, u32, usize) = std::mem::transmute(base + 0x04DA_8E20);
+            std::mem::transmute(resolve_rva(base, rvadb::apps::SUBRENDER_UPLOAD_CBV_RVA));
+        let notify_cbv: extern "system" fn(usize, u32, usize) =
+            std::mem::transmute(resolve_rva(base, rvadb::apps::SUBRENDER_NOTIFY_CBV_RVA));
         let bind_cbv = |id: u16, data: *const u8, len: usize| {
             let dst = upload_cbv(gctx, u32::from(id), data, len);
             notify_cbv(gctx, u32::from(id), dst);
             *((gctx + 0x70C0 + usize::from(id >> 2) * 2) as *mut u16) = 0;
         };
 
-        let id0 = *((base + 0x0765_8A00) as *const u16);
+        let id0 = *(resolve_rva(base, rvadb::apps::SUBRENDER_MIRROR_CBV_ID0_RVA) as *const u16);
         if id0 != 0 {
-            let flags = deferred_mirror_flags(*((base + 0x0765_8974) as *const u32));
+            let flags = deferred_mirror_flags(
+                *(resolve_rva(base, rvadb::apps::SUBRENDER_MIRROR_FLAGS_GLOBAL_RVA) as *const u32),
+            );
             bind_cbv(id0, flags.0.as_ptr().cast(), size_of_val(&flags));
         }
 
-        let id2 = *((base + 0x0765_8A02) as *const u16);
+        let id2 = *(resolve_rva(base, rvadb::apps::SUBRENDER_MIRROR_CBV_ID2_RVA) as *const u16);
         if id2 != 0 {
-            let get_weights: extern "system" fn() -> *const f32 = std::mem::transmute(base + 0x025E_85C0);
-            let get_tau: extern "system" fn() -> f32 = std::mem::transmute(base + 0x025E_6980);
-            let title_expf: extern "system" fn(f32) -> f32 = std::mem::transmute(base + 0x05F4_0780);
+            let get_weights: extern "system" fn() -> *const f32 =
+                std::mem::transmute(resolve_rva(base, rvadb::apps::SUBRENDER_MIRROR_GET_WEIGHTS_RVA));
+            let get_tau: extern "system" fn() -> f32 =
+                std::mem::transmute(resolve_rva(base, rvadb::apps::SUBRENDER_MIRROR_GET_TAU_RVA));
+            let title_expf: extern "system" fn(f32) -> f32 =
+                std::mem::transmute(resolve_rva(base, rvadb::apps::SUBRENDER_TITLE_EXPF_RVA));
             let weights = get_weights().cast::<[f32; 5]>();
             if !weights.is_null() {
-                let dt = *((base + 0x0A94_3794) as *const f32);
+                let dt = *(resolve_rva(base, rvadb::apps::SUBRENDER_FRAME_DT_RVA) as *const f32);
                 let blend = deferred_mirror_blend(*weights, dt, || get_tau(), |x| title_expf(x));
                 bind_cbv(id2, blend.0.as_ptr().cast(), size_of_val(&blend));
             }
@@ -2432,7 +2469,7 @@ extern "system" fn light_at_49b(a: usize, b: usize, c: usize, d: usize) -> u64 {
     }
     let base = LPT_BASE.load(Ordering::Relaxed);
     let f: extern "system" fn(usize, usize, usize, usize) -> u64 =
-        unsafe { std::mem::transmute(base + 0x0329_8510) };
+        unsafe { std::mem::transmute(resolve_rva(base, rvadb::apps::SUBRENDER_LIGHT_49B_FN_RVA)) };
     let result = f(a, b, c, d);
     if part_b {
         // SAFETY: Part B worker thread with live TLS and `gctx`.
@@ -2623,9 +2660,9 @@ larp_p11_at_6d:
 extern "system" fn lpt_worker_lock_and_pick(mutex: usize) -> usize {
     let base = LPT_BASE.load(Ordering::Relaxed);
     let lock_fn: extern "system" fn(usize) -> usize =
-        unsafe { std::mem::transmute(base + 0x04E9_B640) };
+        unsafe { std::mem::transmute(resolve_rva(base, rvadb::apps::SUBRENDER_LOCK_QUEUE_RVA)) };
     let unlock_fn: extern "system" fn(usize) -> usize =
-        unsafe { std::mem::transmute(base + 0x04E9_B630) };
+        unsafe { std::mem::transmute(resolve_rva(base, rvadb::apps::SUBRENDER_UNLOCK_QUEUE_RVA)) };
     let beside_on = crate::subrender::beside::is_active();
     let dyn_pop = lpt_dynamic_pop_enabled();
 
@@ -3202,7 +3239,7 @@ extern "system" fn fallback_exec_task(task: usize, gctx: usize, async_ctx: usize
     let t0 = crate::subrender_order::rdtsc_now();
     on_exec_enter(task);
     let exec: extern "system" fn(usize, usize, usize) -> u64 =
-        unsafe { std::mem::transmute(base + 0x043C_4370) };
+        unsafe { std::mem::transmute(resolve_rva(base, rvadb::apps::SUBRENDER_EXEC_TASK_FN_RVA)) };
     let res = unsafe {
         crate::subrender::beside::exec_with_lease(
             base,
@@ -3237,9 +3274,18 @@ pub fn install(blake3_hex: &str, base: usize, threads: usize, order_active: bool
     if let Some(tls_idx) = larp_loader::title_tls_index() {
         TITLE_TLS_INDEX.store(tls_idx as usize, Ordering::Release);
     }
-    LIGHT_MARKER_TARGET.store(base + 0x0036_9A50, Ordering::Release);
-    LIGHT_5120_TARGET.store(base + 0x050C_CB70, Ordering::Release);
-    LIGHT_63B4_TARGET.store(base + 0x052D_22E0, Ordering::Release);
+    LIGHT_MARKER_TARGET.store(
+        resolve_rva(base, rvadb::apps::SUBRENDER_LIGHT_MARKER_FN_RVA),
+        Ordering::Release,
+    );
+    LIGHT_5120_TARGET.store(
+        resolve_rva(base, rvadb::apps::SUBRENDER_BIND_DEPTH_SRV_RVA),
+        Ordering::Release,
+    );
+    LIGHT_63B4_TARGET.store(
+        resolve_rva(base, rvadb::apps::SUBRENDER_LIGHT_63B4_TARGET_RVA),
+        Ordering::Release,
+    );
 
     // Ensure `run_phases` detour is active even when worker expansion stayed at 5 threads.
     let run_phases_ready = crate::subrender::ensure_run_phases_detour(s, base);
@@ -3253,7 +3299,7 @@ pub fn install(blake3_hex: &str, base: usize, threads: usize, order_active: bool
             && !crate::subrender_order::ready_owns_take_call()
         {
             if let Err(e) = larp_loader::call_site(
-                base + 0x043C_42AC,
+                resolve_rva(base, rvadb::apps::SUBRENDER_POP_LOCK_CALL_RVA),
                 &POP_LOCK_OLD,
                 lpt_worker_lock_and_pick as *const () as usize,
             ) {
@@ -3262,7 +3308,7 @@ pub fn install(blake3_hex: &str, base: usize, threads: usize, order_active: bool
         }
         if !order_active {
             if let Err(e) = larp_loader::call_site(
-                base + 0x043C_430F,
+                resolve_rva(base, rvadb::apps::SUBRENDER_EXEC_TASK_CALL_RVA),
                 &EXEC_OLD,
                 fallback_exec_task as *const () as usize,
             ) {
@@ -3271,8 +3317,8 @@ pub fn install(blake3_hex: &str, base: usize, threads: usize, order_active: bool
         }
         if larp_core::phase::parity_active() {
             if let Err(e) = larp_loader::detour_found(
-                base + 0x0036_9A50,
-                base + 0x0036_9A79,
+                resolve_rva(base, rvadb::apps::SUBRENDER_LIGHT_MARKER_FN_RVA),
+                resolve_rva(base, rvadb::apps::SUBRENDER_LIGHT_MARKER_END_RVA),
                 light_parity_marker as *const () as usize,
                 &ORIG_MARKER_369A50,
             ) {
@@ -3289,8 +3335,8 @@ pub fn install(blake3_hex: &str, base: usize, threads: usize, order_active: bool
         let need_free_hook = (lighting_split_enabled() || p11_split_enabled() || want_bucket_splits) && run_phases_ready;
         let free_ok = if need_free_hook {
             larp_loader::detour_found(
-                base + 0x04EA_5B20,
-                base + 0x04EA_5B74,
+                resolve_rva(base, rvadb::apps::SUBRENDER_FREE_PHASE_FN_RVA),
+                resolve_rva(base, rvadb::apps::SUBRENDER_FREE_PHASE_END_RVA),
                 safe_free_phase as *const () as usize,
                 &ORIG_FREE_PHASE,
             )
@@ -3308,16 +3354,44 @@ pub fn install(blake3_hex: &str, base: usize, threads: usize, order_active: bool
             const AT_63B4_OLD: [u8; 5] = [0xE8, 0x27, 0xBF, 0xD1, 0x03];
             const AT_4E_OLD: [u8; 5] = [0xE8, 0x01, 0x36, 0xDB, 0xFE];
 
-            let h1 = larp_loader::call_site(base + 0x015B_4B71, &AT_3F_OLD, larp_light_at_3f as *const () as usize);
-            let h2 = larp_loader::call_site(base + 0x015B_58AE, &AT_47_OLD, light_at_47 as *const () as usize);
-            let h3 = larp_loader::call_site(base + 0x015B_5C66, &AT_49_OLD, larp_light_at_49 as *const () as usize);
-            let h4 = larp_loader::call_site(base + 0x015B_6207, &AT_49B_OLD, light_at_49b as *const () as usize);
-            let h5 = larp_loader::call_site(base + 0x015B_644A, &AT_4E_OLD, light_at_4e as *const () as usize);
+            let h1 = larp_loader::call_site(
+                resolve_rva(base, rvadb::apps::SUBRENDER_LIGHTING_CALL_AT_3F_RVA),
+                &AT_3F_OLD,
+                larp_light_at_3f as *const () as usize,
+            );
+            let h2 = larp_loader::call_site(
+                resolve_rva(base, rvadb::apps::SUBRENDER_LIGHTING_CALL_AT_47_RVA),
+                &AT_47_OLD,
+                light_at_47 as *const () as usize,
+            );
+            let h3 = larp_loader::call_site(
+                resolve_rva(base, rvadb::apps::SUBRENDER_LIGHTING_CALL_AT_49_RVA),
+                &AT_49_OLD,
+                larp_light_at_49 as *const () as usize,
+            );
+            let h4 = larp_loader::call_site(
+                resolve_rva(base, rvadb::apps::SUBRENDER_LIGHTING_CALL_AT_49B_RVA),
+                &AT_49B_OLD,
+                light_at_49b as *const () as usize,
+            );
+            let h5 = larp_loader::call_site(
+                resolve_rva(base, rvadb::apps::SUBRENDER_LIGHTING_CALL_AT_4E_RVA),
+                &AT_4E_OLD,
+                light_at_4e as *const () as usize,
+            );
             match (&free_ok, h1, h2, h3, h4, h5) {
                 (Ok(()), Ok(()), Ok(()), Ok(()), Ok(()), Ok(())) => {
                     SPLIT_INSTALLED.store(true, Ordering::Release);
-                    let h6 = larp_loader::call_site(base + 0x015B_5C14, &AT_48_OLD, light_at_48 as *const () as usize);
-                    let h7 = larp_loader::call_site(base + 0x015B_63B4, &AT_63B4_OLD, larp_light_at_63b4 as *const () as usize);
+                    let h6 = larp_loader::call_site(
+                        resolve_rva(base, rvadb::apps::SUBRENDER_LIGHTING_CALL_AT_48_RVA),
+                        &AT_48_OLD,
+                        light_at_48 as *const () as usize,
+                    );
+                    let h7 = larp_loader::call_site(
+                        resolve_rva(base, rvadb::apps::SUBRENDER_LIGHTING_CALL_AT_63B4_RVA),
+                        &AT_63B4_OLD,
+                        larp_light_at_63b4 as *const () as usize,
+                    );
                     if h6.is_ok() && h7.is_ok() {
                         SPLIT_3WAY_INSTALLED.store(true, Ordering::Release);
                         let h8 = if lighting_split_4way_enabled() {
@@ -3325,7 +3399,7 @@ pub fn install(blake3_hex: &str, base: usize, threads: usize, order_active: bool
                                 .map_err(|e| tracing::warn!("lighting 4-way byte check failed: {e}"))
                                 .and_then(|()| {
                                     larp_loader::call_site(
-                                        base + 0x015B_5120,
+                                        resolve_rva(base, rvadb::apps::SUBRENDER_LIGHTING_PART_A2_RVA),
                                         &AT_5120_OLD,
                                         larp_light_at_5120 as *const () as usize,
                                     )
@@ -3358,12 +3432,20 @@ pub fn install(blake3_hex: &str, base: usize, threads: usize, order_active: bool
             const P11_AT_6D_OLD: [u8; 5] = [0xE8, 0x91, 0x09, 0x11, 0xFF];
             let p_bytes = verify_byte_checks(base, &P11_END_RT_CHECK);
             let p1 = p_bytes.as_ref().map(|_| ()).map_err(|e| e.clone()).and_then(|()| {
-                larp_loader::call_site(base + 0x0125_8B62, &P11_AT_58_OLD, larp_p11_at_58 as *const () as usize)
-                    .map_err(|e| e.to_string())
+                larp_loader::call_site(
+                    resolve_rva(base, rvadb::apps::SUBRENDER_P11_CALL_AT_58_RVA),
+                    &P11_AT_58_OLD,
+                    larp_p11_at_58 as *const () as usize,
+                )
+                .map_err(|e| e.to_string())
             });
             let p2 = p_bytes.as_ref().map(|_| ()).map_err(|e| e.clone()).and_then(|()| {
-                larp_loader::call_site(base + 0x0125_90BA, &P11_AT_6D_OLD, larp_p11_at_6d as *const () as usize)
-                    .map_err(|e| e.to_string())
+                larp_loader::call_site(
+                    resolve_rva(base, rvadb::apps::SUBRENDER_P11_CALL_AT_6D_RVA),
+                    &P11_AT_6D_OLD,
+                    larp_p11_at_6d as *const () as usize,
+                )
+                .map_err(|e| e.to_string())
             });
             match (&free_ok, p1, p2) {
                 (Ok(()), Ok(()), Ok(())) => {
@@ -3378,8 +3460,8 @@ pub fn install(blake3_hex: &str, base: usize, threads: usize, order_active: bool
 
         if want_bucket_splits && run_phases_ready {
             let b_ok = larp_loader::detour_found(
-                base + 0x04FF_4760,
-                base + 0x04FF_4871,
+                resolve_rva(base, rvadb::apps::SUBRENDER_RENDER_DRAW_BUCKET_FN_RVA),
+                resolve_rva(base, rvadb::apps::SUBRENDER_RENDER_DRAW_BUCKET_END_RVA),
                 render_draw_bucket_hook as *const () as usize,
                 &ORIG_RENDER_DRAW_BUCKET,
             );
@@ -3417,18 +3499,18 @@ pub fn install(blake3_hex: &str, base: usize, threads: usize, order_active: bool
             };
             if p78_profile_enabled() && !p78_par {
                 let _ = larp_loader::call_site(
-                    base + 0x016E_FAB6,
+                    resolve_rva(base, rvadb::apps::SUBRENDER_P78_CALL_BUCKET_FN_RVA),
                     &P78_3261FD0_OLD,
                     p78_prof_3261fd0 as *const () as usize,
                 );
             }
             let _ = larp_loader::call_site(
-                base + 0x016F_20DA,
+                resolve_rva(base, rvadb::apps::SUBRENDER_P78_CALL_BUILD_A_RVA),
                 &P78_BUILD_A_OLD,
                 p78_hook_build_a as *const () as usize,
             );
             let _ = larp_loader::call_site(
-                base + 0x016F_221B,
+                resolve_rva(base, rvadb::apps::SUBRENDER_P78_CALL_BUILD_B_RVA),
                 &P78_BUILD_B_OLD,
                 p78_hook_build_b as *const () as usize,
             );

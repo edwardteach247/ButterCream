@@ -17,7 +17,7 @@ pub struct ClusterResult {
 }
 
 #[inline]
-pub fn usages_conflict(a: ResourceUsage, b: ResourceUsage) -> bool {
+fn usages_conflict(a: ResourceUsage, b: ResourceUsage) -> bool {
     if a.resource != b.resource {
         if a.alias_space != 0 && a.alias_space == b.alias_space {
             return true;
@@ -35,7 +35,7 @@ pub fn usages_conflict(a: ResourceUsage, b: ResourceUsage) -> bool {
 }
 
 /// True iff pass `a` and pass `b` share any RAW/WAR/WAW, layout, discard, or global barrier edge.
-pub fn passes_have_dependency(a: &PassNode, b: &PassNode) -> bool {
+pub(crate) fn passes_have_dependency(a: &PassNode, b: &PassNode) -> bool {
     if a.has_global_barrier || b.has_global_barrier {
         return true;
     }
@@ -66,7 +66,7 @@ pub fn count_subchsw(kinds: impl Iterator<Item = PassKind>) -> usize {
 
 /// Estimates pipeline `go_idle` drains (each Graphics<->Compute transition drains
 /// both front-end and shading stages; Copy transitions are cheaper but still serialize).
-pub fn count_go_idle(passes: &[PassNode], order: &[usize]) -> usize {
+pub(crate) fn count_go_idle(passes: &[PassNode], order: &[usize]) -> usize {
     let mut prev: Option<PassKind> = None;
     let mut drains = 0usize;
     for &idx in order {

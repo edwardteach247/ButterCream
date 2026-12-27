@@ -21,24 +21,21 @@
 
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
+use larp_titledb::rvadb::hle::timecycle::{TC_APPLY_RVA, TC_CHECK_RVA, VALUES_RVA};
+
 /// First 16 hex digits of supported retail build `1.0.2.1`'s BLAKE3 digest.
 const BUILD_1_0_2_1: &str = "b99f876b74d4a77f";
 
-/// `TC_ApplyAllModifiers` (`0x140494CA0`, verified 44-byte 0-arg `void` routine).
+/// `TC_ApplyAllModifiers` (`rvadb::hle::timecycle::TC_APPLY_RVA`, verified 44-byte 0-arg `void` routine).
 /// First 9 bytes are whole, position-independent instructions:
 /// `push rsi; sub rsp, 0x20; xor ecx, ecx; xor esi, esi`.
-const TC_APPLY_RVA: usize = 0x0049_4CA0;
 const TC_APPLY_ENTRY: &[u8] = &[0x56, 0x48, 0x83, 0xEC, 0x20, 0x31, 0xC9, 0x31, 0xF6];
 
 /// Fail-closed `.rdata` signature verified read-only before patching `TC_ApplyAllModifiers`.
-const TC_CHECK_RVA: usize = 0x065D_9A20;
 const TC_CHECK_BYTES: [u8; 16] = [
     0x00, 0x00, 0x00, 0x00, 0x36, 0xE5, 0x32, 0xEB,
     0x0A, 0xD7, 0x63, 0x3F, 0x04, 0x00, 0x00, 0x00,
 ];
-
-/// Frame timecycle `f32` values array (`screenfx::VALUES`).
-const VALUES_RVA: usize = 0x0AB4_8D40;
 
 /// Water 2nd Refraction timecycle index.
 pub const WATER_REFRACT2_INDEX: usize = 1252;

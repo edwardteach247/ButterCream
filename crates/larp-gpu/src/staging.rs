@@ -148,15 +148,6 @@ impl BackpressureLimits {
     };
 }
 
-/// Snapshot of Stage 0 staging backpressure telemetry counters.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct BackpressureStats {
-    pub staging_reaped: u64,
-    pub staging_backpressure_waits: u64,
-    pub inflight_buffers: usize,
-    pub inflight_bytes: u64,
-}
-
 /// Computes RAM-tier-scaled backpressure caps (`<= 16 GiB` defaults to `64` buffers / `128 MiB`,
 /// scaling smoothly for `>= 32 GiB` hosts; honors `LARP_STAGING_BACKPRESSURE=0` and `LARP_STAGING_MAX_MB`).
 fn ram_tier_limits(
@@ -301,22 +292,6 @@ impl BackpressureQueue {
             return Ok(());
         }
         Err(self.entries.front().map_or(finished, |e| e.submission))
-    }
-}
-
-/// Non-blocking reap helper for external callers / telemetry checks.
-pub(crate) fn reap_completed(finished: u64) -> usize {
-    BACKPRESSURE.lock().unwrap_or_else(|e| e.into_inner()).reap_completed(finished)
-}
-
-/// Snapshot of clean-room staging backpressure counters.
-pub fn backpressure_stats() -> BackpressureStats {
-    let q = BACKPRESSURE.lock().unwrap_or_else(|e| e.into_inner());
-    BackpressureStats {
-        staging_reaped: STAGING_REAPED.load(Relaxed),
-        staging_backpressure_waits: STAGING_BACKPRESSURE_WAITS.load(Relaxed),
-        inflight_buffers: q.entries.len(),
-        inflight_bytes: q.inflight_bytes,
     }
 }
 

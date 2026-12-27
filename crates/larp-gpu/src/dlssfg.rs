@@ -613,21 +613,18 @@ pub(crate) fn camera_now() -> Option<Camera> {
 }
 
 /// Alias used by `crate::oldshadows` (and future consumers).
-#[allow(dead_code)]
 pub(crate) fn current_camera() -> Option<Camera> {
     camera_now()
 }
 
 /// Tracks frame-to-frame camera discontinuities (position jump > 5 m or sharp
 /// orientation cut) so temporal shadow history resets on teleport/cut.
-#[allow(dead_code)]
 #[derive(Default)]
 pub(crate) struct CameraCutTracker {
     prev: Option<Camera>,
 }
 
 impl CameraCutTracker {
-    #[allow(dead_code)]
     pub(crate) fn check(&mut self, current: Option<Camera>) -> bool {
         let Some(cam) = current else {
             return self.prev.take().is_some();
@@ -1169,10 +1166,10 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<(u64
     }
     let generation = slot.generation;
     // W8C-3: rotate `COPY_SETS` free-only input copies whenever async-compute FG
-    // (`GELLHORN_FG_BESIDE` or `LARP_FG_COMPUTE`) or XeFG is active so Frame N+1's
+    // (`GELLHORN_FG_BESIDE`) or XeFG is active so Frame N+1's
     // graphics `CopyResource` never overwrites Frame N's depth/MVs mid-flight!
     let sl_active = crate::slfg::live() && (dlss_chosen() || crate::slfg::generating() != 0);
-    let want = if skodar_asked() || sl_active || crate::xefg::presents() || beside_on() || ngx_compute_asked() {
+    let want = if skodar_asked() || sl_active || crate::xefg::presents() || beside_on() {
         COPY_SETS
     } else {
         1
@@ -1580,6 +1577,34 @@ pub(crate) const XEFG_INPUT_STATE: D3D12_RESOURCE_STATES = INPUT_REST;
 
 #[cfg(test)]
 #[test]
+fn camera_cut_tracker_detects_teleports_rotations_and_missing_frames() {
+    let make_cam = |pos: [f32; 3], back: [f32; 3]| Camera {
+        matrix: [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [back[0], back[1], back[2], 0.0],
+            [pos[0], pos[1], pos[2], 1.0],
+        ],
+        near: 0.1,
+        far: 1000.0,
+        fov_degrees: 60.0,
+        aspect: 16.0 / 9.0,
+    };
+    let mut tracker = CameraCutTracker::default();
+    assert!(!tracker.check(Some(make_cam([0.0, 0.0, 0.0], [0.0, 0.0, 1.0]))));
+    // Small 1m step is continuous.
+    assert!(!tracker.check(Some(make_cam([1.0, 0.0, 0.0], [0.0, 0.0, 1.0]))));
+    // >5m jump triggers reset.
+    assert!(tracker.check(Some(make_cam([10.0, 0.0, 0.0], [0.0, 0.0, 1.0]))));
+    // 90-degree orientation cut (dot = 0.0 < 0.7) triggers reset.
+    assert!(tracker.check(Some(make_cam([10.0, 0.0, 0.0], [1.0, 0.0, 0.0]))));
+    // Missing camera after active camera triggers reset.
+    assert!(tracker.check(None));
+    assert!(!tracker.check(None));
+}
+
+#[cfg(test)]
+#[test]
 fn a_discarded_recording_has_no_inputs_when_its_list_is_reused() {
     let mut pending = vec![(1, "discarded recording"), (2, "another list")];
     assert_eq!(take_pending(&mut pending, 1), Some("discarded recording"));
@@ -1876,8 +1901,6 @@ struct Beside {
 }
 
 static NO_BESIDE: AtomicBool = AtomicBool::new(false);
-static NGX_COMPUTE_GIVEN_UP: AtomicBool = AtomicBool::new(false);
-const COMPUTE_FAILURES_TO_GIVE_UP: u32 = 3;
 
 fn beside_on() -> bool {
     if NO_BESIDE.load(Relaxed) {
@@ -1889,22 +1912,6 @@ fn beside_on() -> bool {
             std::env::var("GELLHORN_FG_BESIDE").ok().as_deref().map(str::trim),
             Some("0" | "off" | "OFF" | "false" | "FALSE" | "no" | "NO")
         )
-    })
-}
-
-/// Opt-in (`LARP_FG_COMPUTE=1`, W8C-3): evaluate NGX DLSS Frame Generation on the
-/// dedicated high-priority async compute queue (`Beside`) beside the title's next
-/// graphics frame, with automatic 3-failure fallback back to the graphics queue.
-fn ngx_compute_asked() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = std::env::var("LARP_FG_COMPUTE")
-            .ok()
-            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"));
-        if on {
-            tracing::info!("frame generation: async-compute NGX DLSS FG opted in (LARP_FG_COMPUTE=1)");
-        }
-        on
     })
 }
 
@@ -2025,9 +2032,6 @@ struct Presenting {
     unsettled: Vec<(u64, Arc<Pictures>, Option<ID3D12Resource>)>,
     /// Car/shadow distortion mask for AMD FSR 3.1 FG (`crate::fgcar`).
     car: Option<crate::fgcar::mask::Mask>,
-    /// Consecutive async-compute NGX DLSS FG failures (`LARP_FG_COMPUTE`), falling
-    /// back to the graphics queue at `COMPUTE_FAILURES_TO_GIVE_UP` without disabling FG.
-    ngx_compute_failures: u32,
     pictures: Option<Arc<Pictures>>,
     feature: Option<Arc<Feature>>,
     /// What a feature that could not be made was asked for: not asked again.
@@ -2709,7 +2713,6 @@ impl Presenting {
             beside: None,
             unsettled: Vec::new(),
             car: None,
-            ngx_compute_failures: 0,
             pictures: None,
             feature: None,
             refused: None,
@@ -4370,8 +4373,6 @@ pub(crate) fn present_with_descs(
     // plane of the present ([`crate::hudless`]).
     let hudless = if over.is_empty() { hudless } else { None };
     let mut deferred_fsr = false;
-    let mut deferred_ngx = false;
-    let mut ngx_compute_failed = false;
     let mut replaced_history = None;
     let mut car = p.car.take();
     let mut old_car = None;
@@ -4391,12 +4392,6 @@ pub(crate) fn present_with_descs(
         let use_beside_fsr = beside_on()
             && hudless.is_none()
             && matches!(feature.as_deref().map(|f| &f.of), Some(Of::Fsr(_)));
-        // W8C-3 (`LARP_FG_COMPUTE`): never run NGX `make_feature` on compute (`made.is_none()`).
-        let use_beside_ngx = ngx_compute_asked()
-            && !NO_BESIDE.load(Relaxed)
-            && !NGX_COMPUTE_GIVEN_UP.load(Relaxed)
-            && made.is_none()
-            && matches!(feature.as_deref().map(|f| &f.of), Some(Of::Ngx(_)));
         // SAFETY: an open list of ours; the title's textures, read where
         // the layouts they have hold a copy's read or bracketed to where
         // one does (`crate::barriers::bracket`); our pictures and copies in
@@ -4450,12 +4445,6 @@ pub(crate) fn present_with_descs(
                     // Defer FSR 3.1 FG + `fgcar` + `mvfg::border` onto the dedicated high-priority
                     // compute queue immediately after this graphics copy list runs.
                     deferred_fsr = true;
-                    return;
-                }
-                if use_beside_ngx {
-                    // Defer NGX DLSS FG evaluation onto the dedicated high-priority compute queue
-                    // (`LARP_FG_COMPUTE=1`) immediately after this graphics copy list runs.
-                    deferred_ngx = true;
                     return;
                 }
                 match &feature.of {
@@ -4698,48 +4687,6 @@ pub(crate) fn present_with_descs(
             let _ = p.run(host, |list| settle_pictures(list, &pictures, None));
             failure = Some("compute queue FSR FG submission failed".to_owned());
         }
-    } else if ran && deferred_ngx
-        && let Some(feature_ref) = feature.as_ref()
-        && let Of::Ngx(ngx) = &feature_ref.of
-    {
-        static NGX_FRAME_ID: AtomicU64 = AtomicU64::new(1);
-        let frame_id = NGX_FRAME_ID.fetch_add(1, Relaxed);
-        let evaluation = Evaluation {
-            feature: ngx,
-            pictures: &pictures,
-            inputs: &inputs,
-            view: &view,
-            clip_to_earlier: single(&view.clip_to_clip_of(&earlier)),
-            earlier_to_clip: single(&earlier.clip_to_clip_of(&view)),
-            reset: decision,
-            count: each,
-            frame_id,
-            hudless: hudless_fit(hudless.as_ref(), &pictures.kept),
-            distortion_field: None,
-        };
-        let beside_ran = p.run_beside(host, |list| {
-            for index in 1..=each {
-                let result = evaluate(list, &evaluation, index);
-                if !succeeded(result) {
-                    eval_invalid_param = result == NGX_INVALID_PARAMETER;
-                    eval_platform_error = result == PLATFORM_ERROR;
-                    failure = Some(format!("compute-queue NGX evaluation returned {result:#x}"));
-                    break;
-                }
-            }
-        });
-        if beside_ran {
-            p.unsettled.push((p.sent, pictures.clone(), hudless.clone()));
-            if failure.is_some() {
-                ngx_compute_failed = true;
-            } else {
-                p.ngx_compute_failures = 0;
-            }
-        } else {
-            let _ = p.run(host, |list| settle_pictures(list, &pictures, hudless.as_ref()));
-            failure = Some("compute queue NGX DLSS FG submission failed".to_owned());
-            ngx_compute_failed = true;
-        }
     }
     if ran {
         p.mvfg_tables.hold(p.sent, tables_taken);
@@ -4796,7 +4743,7 @@ pub(crate) fn present_with_descs(
             if eval_invalid_param {
                 warn_if_dlss_version_mismatch();
             }
-            if !ngx_compute_failed && remakes_after(eval_platform_error, p.platform_remade, platform_retry()) {
+            if remakes_after(eval_platform_error, p.platform_remade, platform_retry()) {
                 p.platform_remade = true;
                 if let Some(old) = p.feature.take() {
                     set_precreate_active(None);
@@ -4816,22 +4763,9 @@ pub(crate) fn present_with_descs(
                         generator.name()
                     );
                 }
-                if ngx_compute_failed {
-                    // W8C-3 (`LARP_FG_COMPUTE`): fall back to the graphics queue after 3
-                    // consecutive compute-queue failures without disabling DLSS FG itself!
-                    p.ngx_compute_failures += 1;
-                    if p.ngx_compute_failures >= COMPUTE_FAILURES_TO_GIVE_UP
-                        && !NGX_COMPUTE_GIVEN_UP.swap(true, Relaxed)
-                    {
-                        tracing::warn!(
-                            "frame generation: {COMPUTE_FAILURES_TO_GIVE_UP} async-compute NGX evaluations failed ({why}); falling back to graphics queue"
-                        );
-                    }
-                } else {
-                    p.failures += 1;
-                    if p.failures >= FAILURES_TO_GIVE_UP {
-                        give_up(generator, format_args!("{FAILURES_TO_GIVE_UP} generations failed in a row, the last: {why}"));
-                    }
+                p.failures += 1;
+                if p.failures >= FAILURES_TO_GIVE_UP {
+                    give_up(generator, format_args!("{FAILURES_TO_GIVE_UP} generations failed in a row, the last: {why}"));
                 }
             }
         }

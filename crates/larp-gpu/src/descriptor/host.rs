@@ -1311,13 +1311,6 @@ pub(crate) struct HostHeap {
     /// (`larp_shader::emit::SLOT_STRIDES`): an upload buffer of
     /// `SLOT_STRIDES_COUNT` dwords, its GPU address and its mapping.
     strides: Option<(ID3D12Resource, u64, usize)>,
-    /// `V6-E3`: `true` when `strides` (`SLOT_META`, `t255`) was allocated with
-    /// `D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS` for `patcher.hlsl` (`u1`).
-    strides_uav_capable: bool,
-    /// `V6-E3`: shared with [`Shifts`] so title-slot (`< phys_cap`) writes skip
-    /// redundant CPU `write_volatile` stores into `strides` while `patcher.hlsl`
-    /// updates `u1` (`dst_meta`), whereas dynamic/staged slots always write inline.
-    skip_cpu_strides_mirror: std::sync::Arc<AtomicBool>,
     /// Shadow copy of `strides` (`SLOT_META`, `t255`) in normal RAM so no-op writes
     /// skip touching write-combined GPU memory AND `write_stride` / `write_shift`
     /// compose disjoint bitfields (`0..26, 30..31` vs `27..29`) lock-free.
@@ -1353,9 +1346,6 @@ pub(crate) struct HostHeap {
     /// `V5-D4`: lock-free write-time dirty-slot generation ring enabling O(1)
     /// descriptor-table freshness verification and incremental dirty drains.
     dirty_ring: super::mirror::MirrorDirtyRing,
-    /// `V6-E3`: reusable per-heap coalescing encoder drained by `Host::submit`
-    /// `PreBatch` when `LARP_GPU_DESC_PATCHER=1`.
-    patch_encoder: Mutex<super::mirror::patcher::PatchBatchEncoder>,
     /// Diagnostics: per slot (the title's, then the dynamic ones), why the
     /// placed texture view it was last made from reads nothing
     /// (`crate::nullviews`; 0: it reads its texture, or is no such view).
@@ -2072,6 +2062,9 @@ fn low_vram_kept_sweep_enabled() -> bool {
 /// command list reference is ever cleared.
 pub(crate) fn sweep_kept_on_frame_reset() -> usize {
     use std::sync::atomic::Ordering::Relaxed;
+    // Always advance persistent SM 6.6 bindless quarantine (6-frame hold) and
+    // 120-frame scratch-slot borrow cooldown on `frame_reset` across all VRAM tiers.
+    let _ = crate::grc_flush::bindless_maybe_advance_frame(crate::host::last_landed_frame());
     if !super::keptsweep::on() && !low_vram_kept_sweep_enabled() {
         return 0;
     }
@@ -2142,6 +2135,36 @@ pub(crate) fn for_each_view_heap(mut f: impl FnMut(&HostHeap)) {
             f(host_heap);
         }
     }
+}
+
+/// Safely resolves a title shader-visible descriptor `handle` into its live
+/// persistent SM 6.6 bindless heap slot index via `ShardedPersistentBindlessTable`,
+/// validating `[start, end)` bounds against `SHADER_HEAPS` before touching memory.
+#[inline]
+pub(crate) fn lookup_bindless_slot_for_handle(handle: u64) -> Option<u32> {
+    if handle == 0 || super::SHADER_HEAPS_BOUNDS.len.load(Relaxed) == 0 {
+        return None;
+    }
+    let heaps = super::SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    for &(start, end, at, _) in heaps.iter() {
+        if handle < start || handle >= end {
+            continue;
+        }
+        // SAFETY: a heap listed in `SHADER_HEAPS` stays alive while the read lock is held
+        // and `handle` lies strictly within `[start, end)`.
+        let heap = unsafe { &*(at as *const super::Heap) };
+        let step = u64::from(super::increment(heap.desc.kind)?);
+        if step == 0 {
+            return None;
+        }
+        let slot_index = ((handle - start) / step) as u32;
+        let host_heap = heap.host.get()?.as_ref()?;
+        let (rec_i, rec_gen) = super::view_head(handle)?;
+        let made_key = (u64::from(rec_gen) << 32) | u64::from(rec_i);
+        let view_key = host_heap.bindless_view_key(slot_index, made_key);
+        return crate::grc_flush::bindless_lookup_slot_lock_free(view_key);
+    }
+    None
 }
 
 impl HostHeap {
@@ -2272,34 +2295,13 @@ impl HostHeap {
             u64::from(step),
             sampler,
         ));
-        let patcher_v2 = super::mirror::gpu_desc_patcher_v2_enabled();
-        let want_uav = super::mirror::gpu_desc_patcher_enabled()
-            && (super::mirror::desc_patcher_skip_cpu_mirror_enabled() || patcher_v2);
-        let table = |what: &'static str, allow_uav: bool| {
+        let table = |what: &'static str| {
             (!sampler)
                 .then(|| {
                     let bytes = u64::from(larp_shader::emit::SLOT_STRIDES_COUNT) * 4;
-                    // Read by shaders, only written by the CPU (or `patcher.hlsl`
-                    // `u1` for `strides`): in the card's memory, as the lists'
-                    // scratch memory.
-                    let (made, is_uav) = if allow_uav {
-                        match host.card_mapped_buffer_as(crate::hostmem::Pool::Bind, bytes, true) {
-                            Some(made) => (Some(made), true),
-                            None => {
-                                if patcher_v2 {
-                                    super::mirror::patcher::note_v2_fallback();
-                                    tracing::info!(
-                                        what,
-                                        "descriptor: ReBAR UAV unavailable for patcher_v2; falling back to non-UAV buffer"
-                                    );
-                                }
-                                (host.card_mapped_buffer(crate::hostmem::Pool::Bind, bytes), false)
-                            }
-                        }
-                    } else {
-                        (host.card_mapped_buffer(crate::hostmem::Pool::Bind, bytes), false)
-                    };
-                    let (buffer, data) = match made {
+                    // Read by shaders, only written by the CPU: in the card's memory,
+                    // as the lists' scratch memory.
+                    let (buffer, data) = match host.card_mapped_buffer(crate::hostmem::Pool::Bind, bytes) {
                         Some(made) => made,
                         None => host.upload_buffer(crate::hostmem::Pool::Bind, bytes)?,
                     };
@@ -2309,15 +2311,11 @@ impl HostHeap {
                         buffer.GetGPUVirtualAddress()
                     };
                     crate::host::name(&buffer, || what.to_owned());
-                    Some((buffer, gpu, data as usize, is_uav))
+                    Some((buffer, gpu, data as usize))
                 })
                 .flatten()
         };
-        let (strides, strides_uav_capable) = match table("element strides by view heap slot", want_uav) {
-            Some((buf, gpu, data, is_uav)) => (Some((buf, gpu, data)), is_uav),
-            None => (None, false),
-        };
-        let skip_cpu_strides_mirror = std::sync::Arc::new(AtomicBool::new(false));
+        let strides = table("element strides by view heap slot");
         let strides_held: std::sync::Arc<[std::sync::atomic::AtomicU32]> = if strides.is_some() {
             let len = (size as usize).min(larp_shader::emit::SLOT_STRIDES_COUNT as usize);
             (0..len).map(|_| std::sync::atomic::AtomicU32::new(0)).collect()
@@ -2333,7 +2331,7 @@ impl HostHeap {
             (SINGLES, end + 1)
         };
         let kept_end = if sampler { phys_cap } else { dynamic_base + dynamic };
-        let shifts = table("raw view shifts by view heap slot", false).map(|(buffer, gpu, data, _)| {
+        let shifts = table("raw view shifts by view heap slot").map(|(buffer, gpu, data)| {
             let s = match &strides {
                 Some((sbuf, _, sdata)) => Shifts::new_fused(
                     buffer,
@@ -2342,8 +2340,7 @@ impl HostHeap {
                     *sdata as *mut u32,
                     std::sync::Arc::clone(&strides_held),
                     phys_cap,
-                )
-                .with_skip_cpu_strides_mirror(std::sync::Arc::clone(&skip_cpu_strides_mirror)),
+                ),
                 None => Shifts::new(buffer, data as *mut u32, phys_cap),
             }
             .with_epoch_base(kept_end);
@@ -2354,18 +2351,6 @@ impl HostHeap {
         } else {
             None
         };
-        if !sampler
-            && (super::mirror::desc_patcher_skip_cpu_mirror_enabled() || patcher_v2)
-            && super::mirror::gpu_desc_patcher_enabled()
-            && let Some(ind) = indirection.as_ref()
-            && ind.is_uav_capable()
-            && super::mirror::patcher::ensure_patcher_healthy(host)
-        {
-            let _ = ind.enable_skip_cpu_mirror();
-            if strides_uav_capable {
-                skip_cpu_strides_mirror.store(true, Release);
-            }
-        }
         let count = if !sampler && use_indirection && indirection.is_none() {
             phys_cap
         } else {
@@ -2430,8 +2415,6 @@ impl HostHeap {
             },
             strides_held,
             strides,
-            strides_uav_capable,
-            skip_cpu_strides_mirror,
             shifts,
             is_buffer: (0..(count as usize).div_ceil(64))
                 .map(|_| std::sync::atomic::AtomicU64::new(0))
@@ -2445,7 +2428,6 @@ impl HostHeap {
                 .collect(),
             changed: ChangedSlots::new(count),
             dirty_ring: super::mirror::MirrorDirtyRing::new(),
-            patch_encoder: Mutex::new(super::mirror::patcher::PatchBatchEncoder::new()),
             #[cfg(feature = "diagnostics")]
             null_why: (0..if sampler { 0 } else { kept_end })
                 .map(|_| std::sync::atomic::AtomicU8::new(0))
@@ -3331,9 +3313,6 @@ impl HostHeap {
         if end != 0 {
             let start = self.heap_view.0[0].load(Relaxed);
             if address >= start && address + u64::from(size) <= end {
-                if crate::heapfeed::overlaps_l0_subrange(address, u64::from(size)) {
-                    return None;
-                }
                 return Some(address - start);
             }
             return None;
@@ -3357,13 +3336,9 @@ impl HostHeap {
     #[inline(never)]
     fn heap_view_init(&self, address: u64, size: u32) -> Option<u64> {
         use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
-        crate::heapfeed::set_draw_l0_routed(true);
         let (range, tried) = &self.heap_view;
         let within = |start: u64, end: u64| {
-            (address >= start
-                && address + u64::from(size) <= end
-                && !crate::heapfeed::overlaps_l0_subrange(address, u64::from(size)))
-            .then(|| address - start)
+            (address >= start && address + u64::from(size) <= end).then(|| address - start)
         };
         // (Tried and not made.)
         if range[0].load(Relaxed) == u64::MAX {
@@ -3725,13 +3700,7 @@ impl HostHeap {
     /// before any list that reads it is submitted.
     #[inline]
     pub(crate) fn set_shift(&self, index: u32, shift: u32) {
-        if write_shift_inner(self.shifts.as_ref().map(|s| &*s.1), index, shift)
-            && index < self.phys_cap
-            && self.skip_cpu_strides_mirror.load(Acquire)
-            && let Some(virt) = self.virt_of_phys(index)
-        {
-            self.dirty_ring.record_dirty(virt);
-        }
+        let _ = write_shift_inner(self.shifts.as_ref().map(|s| &*s.1), index, shift);
     }
 
     /// Lock-free CPU shadow of raw-view shifts, for callers that hoist the
@@ -3759,25 +3728,6 @@ impl HostHeap {
     #[inline(always)]
     pub(crate) fn phys_cap(&self) -> u32 {
         self.phys_cap
-    }
-
-    /// `V6-E3`: `true` when `strides` (`SLOT_META`, `t255`) supports UAV writes.
-    #[inline(always)]
-    pub(crate) fn strides_uav_capable(&self) -> bool {
-        self.strides_uav_capable
-    }
-
-    /// `V6-E3`: `true` when title-slot CPU `write_volatile` updates into
-    /// `strides` are skipped in favor of `patcher.hlsl` `u1` writes.
-    #[inline(always)]
-    pub(crate) fn skip_cpu_strides_mirror(&self) -> bool {
-        self.skip_cpu_strides_mirror.load(Acquire)
-    }
-
-    /// `V6-E3`: disables skipping CPU writes into `strides` on patcher fallback.
-    #[inline(always)]
-    pub(crate) fn disable_skip_cpu_strides_mirror(&self) {
-        self.skip_cpu_strides_mirror.store(false, Release);
     }
 
     /// Number of `SLOT_META` entries tracked in `strides_held`.
@@ -4113,6 +4063,11 @@ impl HostHeap {
             #[cfg(feature = "diagnostics")]
             self.set_null_why(phys, 0);
             self.store_made(index, 0);
+            crate::grc_flush::bindless_note_lender_written(phys, 0);
+            let _ = crate::grc_flush::bindless_quarantine_release(
+                self.bindless_view_key(index, made),
+                crate::frame::current(),
+            );
             self.null_kind[phys as usize].store(kind, Release);
             kind_cell.store(NULL_KIND_OTHER, Relaxed);
             self.keep(phys, None);
@@ -4139,31 +4094,6 @@ impl HostHeap {
     #[inline(always)]
     pub(crate) fn dirty_ring(&self) -> &super::mirror::MirrorDirtyRing {
         &self.dirty_ring
-    }
-
-    /// `V6-E3`: locks this heap's reusable [`super::mirror::patcher::PatchBatchEncoder`]
-    /// for draining `self.dirty_ring()` and encoding `GpuDescriptorPatcher` dispatches.
-    #[inline(always)]
-    pub(crate) fn patch_encoder(
-        &self,
-    ) -> std::sync::MutexGuard<'_, super::mirror::patcher::PatchBatchEncoder> {
-        self.patch_encoder.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    /// `V7-E3`: resolves a guest VA against the global `GuestVaToBindlessTable`
-    /// into a 16-byte `SlotTableBypassEntry` matching `patcher.hlsl`
-    /// (`PATCH_DISPATCH_RAW32_REBAR`), falling back to `self.title_null()`.
-    #[allow(dead_code)]
-    #[inline]
-    pub(crate) fn resolve_guest_va_bypass_entry(
-        &self,
-        guest_va: u64,
-    ) -> super::indirection::SlotTableBypassEntry {
-        let null_slot = self.title_null();
-        super::indirection::guest_va_bindless_table()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .resolve_bypass_entry(guest_va, null_slot)
     }
 
     #[inline(always)]
@@ -4381,15 +4311,6 @@ impl HostHeap {
                     }
                     match held.compare_exchange_weak(cur, next, std::sync::atomic::Ordering::Release, Relaxed) {
                         Ok(_) => {
-                            if phys < self.phys_cap
-                                && self.skip_cpu_strides_mirror.load(Acquire)
-                            {
-                                super::mirror::patcher::note_cpu_write_skipped();
-                                if let Some(virt) = self.virt_of_phys(phys) {
-                                    self.dirty_ring.record_dirty(virt);
-                                }
-                                return;
-                            }
                             // SAFETY: inside the mapping; shaders read it while we write (a
                             // dword, either value is one the slot had).
                             unsafe { (*data as *mut u32).add(phys as usize).write_volatile(next) };
@@ -5460,26 +5381,35 @@ fn view_object_addr(view: &View) -> u64 {
                 }
                 if self.indirection.is_some() {
                     self.retire_phys_slot_with_key(index, prev_made);
-                } else if crate::perf_flags::opt_view_mirror()
-                    && prev_made == 0
-                    && self.null_kind[index as usize].load(std::sync::atomic::Ordering::Acquire) == wanted
-                {
-                    self.set_shift(index, 0);
-                    if publish_after {
-                        self.write_stride_lockfree_phys(index, stride_and_kind.unwrap_or(0));
-                    }
-                    #[cfg(feature = "diagnostics")]
-                    self.set_null_why(index, 0);
                 } else {
-                    null_for(&view, self.cpu(index));
-                    self.set_shift(index, 0);
-                    if publish_after {
-                        self.write_stride_lockfree_phys(index, stride_and_kind.unwrap_or(0));
+                    crate::grc_flush::bindless_note_lender_written(index, 0);
+                    if prev_made != 0 && prev_made != BATCH_PENDING && prev_made != REMADE_AWAY {
+                        let _ = crate::grc_flush::bindless_quarantine_release(
+                            self.bindless_view_key(index, prev_made),
+                            crate::frame::current(),
+                        );
                     }
-                    self.keep(index, None);
-                    self.null_kind[index as usize].store(wanted, std::sync::atomic::Ordering::Release);
-                    #[cfg(feature = "diagnostics")]
-                    self.set_null_why(index, 0);
+                    if crate::perf_flags::opt_view_mirror()
+                        && prev_made == 0
+                        && self.null_kind[index as usize].load(std::sync::atomic::Ordering::Acquire) == wanted
+                    {
+                        self.set_shift(index, 0);
+                        if publish_after {
+                            self.write_stride_lockfree_phys(index, stride_and_kind.unwrap_or(0));
+                        }
+                        #[cfg(feature = "diagnostics")]
+                        self.set_null_why(index, 0);
+                    } else {
+                        null_for(&view, self.cpu(index));
+                        self.set_shift(index, 0);
+                        if publish_after {
+                            self.write_stride_lockfree_phys(index, stride_and_kind.unwrap_or(0));
+                        }
+                        self.keep(index, None);
+                        self.null_kind[index as usize].store(wanted, std::sync::atomic::Ordering::Release);
+                        #[cfg(feature = "diagnostics")]
+                        self.set_null_why(index, 0);
+                    }
                 }
                 drop(guard);
                 if let Some((addr, len)) = ahead {
@@ -5883,6 +5813,13 @@ fn view_object_addr(view: &View) -> u64 {
             if self.indirection.is_some() {
                 self.retire_phys_slot_with_key(index, prev_made);
             } else {
+                crate::grc_flush::bindless_note_lender_written(index, 0);
+                if prev_made != 0 && prev_made != BATCH_PENDING && prev_made != REMADE_AWAY {
+                    let _ = crate::grc_flush::bindless_quarantine_release(
+                        self.bindless_view_key(index, prev_made),
+                        crate::frame::current(),
+                    );
+                }
                 self.null_kind[index as usize].store(
                     if self.sampler { NULL_KIND_OTHER } else { NULL_KIND_DEFAULT_SRV },
                     std::sync::atomic::Ordering::Relaxed,
@@ -7502,11 +7439,6 @@ pub(crate) struct Shifts<B = ID3D12Resource> {
     /// `Shifts` so both `HostHeap::set_shift` and `stage::Heap` updates fuse bits 27..29
     /// (`VIEW_SHIFT_MASK | VIEW_STRUCTURE`) into `t255` atomically.
     fused_strides: Option<(B, *mut u32, std::sync::Arc<[std::sync::atomic::AtomicU32]>)>,
-    /// `V6-E3`: when set and `true`, title-slot (`index < title_count`) writes
-    /// update `strides_held` only and skip the CPU `write_volatile` into
-    /// `strides_card` so `patcher.hlsl` performs the coalesced GPU UAV update.
-    /// Dynamic/staged slots (`index >= title_count`) always write inline.
-    skip_cpu_strides_mirror: Option<std::sync::Arc<AtomicBool>>,
     /// Monotonic epoch incremented with `Release` whenever any slot with
     /// `index >= epoch_base` changes its packed `t252` shift/structure bits,
     /// allowing `draw.rs` to detect and re-pack stale `Built` words (`#6436`).
@@ -7545,7 +7477,6 @@ impl<B> Shifts<B> {
             title_count,
             epoch_base: title_count,
             fused_strides: None,
-            skip_cpu_strides_mirror: None,
             table_shift_epoch: CacheAlignedU64(std::sync::atomic::AtomicU64::new(1)),
         }
     }
@@ -7566,14 +7497,8 @@ impl<B> Shifts<B> {
             title_count,
             epoch_base: title_count,
             fused_strides: Some((strides_buf, strides_card, strides_held)),
-            skip_cpu_strides_mirror: None,
             table_shift_epoch: CacheAlignedU64(std::sync::atomic::AtomicU64::new(1)),
         }
-    }
-
-    fn with_skip_cpu_strides_mirror(mut self, flag: std::sync::Arc<AtomicBool>) -> Self {
-        self.skip_cpu_strides_mirror = Some(flag);
-        self
     }
 
     fn with_epoch_base(mut self, epoch_base: u32) -> Self {
@@ -7593,7 +7518,7 @@ pub(super) fn write_shift<B>(shifts: Option<&Shifts<B>>, index: u32, shift: u32)
 
 #[inline]
 fn write_shift_inner<B>(shifts: Option<&Shifts<B>>, index: u32, shift: u32) -> bool {
-    use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+    use std::sync::atomic::Ordering::{Relaxed, Release};
     debug_assert_eq!(shift & larp_shader::emit::SHIFT_MASK, shift);
     const SHIFT_META_MASK: u32 =
         larp_shader::emit::VIEW_SHIFT_MASK | larp_shader::emit::VIEW_STRUCTURE;
@@ -7633,10 +7558,6 @@ fn write_shift_inner<B>(shifts: Option<&Shifts<B>>, index: u32, shift: u32) -> b
                 meta_changed = true;
             }
         } else {
-            let skip_wc = shifts
-                .skip_cpu_strides_mirror
-                .as_ref()
-                .is_some_and(|f| f.load(Acquire));
             let mut cur = sh.load(Relaxed);
             loop {
                 let next = (cur & !SHIFT_META_MASK) | shift_bits;
@@ -7645,12 +7566,8 @@ fn write_shift_inner<B>(shifts: Option<&Shifts<B>>, index: u32, shift: u32) -> b
                 }
                 match sh.compare_exchange_weak(cur, next, Release, Relaxed) {
                     Ok(_) => {
-                        if !skip_wc {
-                            // SAFETY: inside `strides_card` (`index < strides_held.len() <= SLOT_STRIDES_COUNT`).
-                            unsafe { strides_card.add(index as usize).write_volatile(next) };
-                        } else {
-                            super::mirror::patcher::note_cpu_write_skipped();
-                        }
+                        // SAFETY: inside `strides_card` (`index < strides_held.len() <= SLOT_STRIDES_COUNT`).
+                        unsafe { strides_card.add(index as usize).write_volatile(next) };
                         meta_changed = true;
                         break;
                     }
@@ -7920,43 +7837,16 @@ fn buffer_srv(
 ) -> Option<(Kept, u32)> {
     let (read, bytes) = srv_shader_range(address, &desc)?;
     let owner = view_owner(address, len, read, bytes, false);
-    let mut l0_rebased = false;
     let shadow = match preselected {
         Some(wanted) => wanted.map(crate::shadow::Found::Shared),
-        None => {
-            if owner == TakenRange::Ordinary
-                && bytes > 0
-                && let Some(l0) = crate::heapfeed::l0_shadow_holding(read, bytes)
-            {
-                l0_rebased = true;
-                Some(crate::shadow::Found::Shared(l0))
-            } else {
-                if owner == TakenRange::Ordinary
-                    && bytes > 0
-                    && crate::heapfeed::overlaps_l0_subrange(read, bytes)
-                {
-                    static SAID_WIDE_L0: std::sync::atomic::AtomicBool =
-                        std::sync::atomic::AtomicBool::new(false);
-                    if !SAID_WIDE_L0.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                        tracing::warn!(
-                            address = format_args!("{address:#x}"),
-                            len,
-                            read = format_args!("{read:#x}"),
-                            bytes,
-                            "buffer_srv: wide/spanning SRV overlaps L0 sub-range without fitting in one L0 VAD (said once)"
-                        );
-                    }
-                }
-                find_backing(address, len, owner)
-            }
-        }
+        None => find_backing(address, len, owner),
     };
     let Some(shadow) = shadow else {
         null_buffer(buffer_null::NO_COPY);
         return None;
     };
-    let view_addr = if owner != TakenRange::Ordinary || l0_rebased {
-        // The first element is already included in `read` (rebased onto owner/gather/L0 copy).
+    let view_addr = if owner != TakenRange::Ordinary {
+        // The first element is already included in `read` (rebased onto owner/gather copy).
         desc.Anonymous.Buffer.FirstElement = 0;
         read
     } else {
@@ -8040,7 +7930,6 @@ pub(super) fn fed_bytes_with_stride_inner(
         && base.saturating_add(width.max(1)) <= end
         && read >= start
         && read.saturating_add(bytes) <= end
-        && !crate::heapfeed::overlaps_l0_subrange(read, bytes)
     {
         Ok((read, len, if stride > 0 { stride } else { 1 }))
     } else {
@@ -8317,19 +8206,11 @@ fn buffer_uav(
         Some(wanted) => wanted.map(crate::shadow::Found::Shared),
         None => find_backing(address, len, owner),
     };
-    let Some(mut shadow) = shadow else {
+    let Some(shadow) = shadow else {
         null_buffer(w::NO_COPY);
         return None;
     };
-    let mut flags = shadow.host_shape().1;
-    if flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 == 0 && shadow.is_l0() {
-        if crate::heapfeed::evict_l0_for_uav(address, len)
-            && let Some(fallback) = find_backing(address, len, owner)
-        {
-            shadow = fallback;
-            flags = shadow.host_shape().1;
-        }
-    }
+    let flags = shadow.host_shape().1;
     if flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 == 0 {
         static SAID_NOT_WRITABLE: std::sync::atomic::AtomicBool =
             std::sync::atomic::AtomicBool::new(false);
@@ -8337,7 +8218,6 @@ fn buffer_uav(
             tracing::warn!(
                 address = format_args!("{address:#x}"),
                 len,
-                is_l0 = shadow.is_l0(),
                 "unordered buffer view: shaders cannot write its host copy, left null (said once)"
             );
         }
@@ -10609,38 +10489,6 @@ mod tests {
         assert_eq!(w2 & (VIEW_INTEGER | VIEW_SIGNED), VIEW_INTEGER | VIEW_SIGNED);
         assert_eq!(w2 & VIEW_SHIFT_MASK, 0);
         assert_eq!(w2 & VIEW_STRUCTURE, VIEW_STRUCTURE);
-    }
-
-    #[test]
-    fn skip_cpu_strides_mirror_skips_title_slots_but_keeps_dynamic_slots() {
-        use std::sync::Arc;
-        use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-        use larp_shader::emit::{VIEW_SHIFT_SHIFT, VIEW_STRIDE_BITS};
-
-        let mut shift_mem = vec![0u32; 80].into_boxed_slice();
-        let mut stride_mem = vec![0u32; 80].into_boxed_slice();
-        let shift_ptr = shift_mem.as_mut_ptr();
-        let stride_ptr = stride_mem.as_mut_ptr();
-        let held: Arc<[AtomicU32]> = (0..80).map(|_| AtomicU32::new(0)).collect();
-        held[5].store(16, Ordering::Relaxed);
-        unsafe { stride_ptr.add(5).write_volatile(16) };
-
-        let skip_flag = Arc::new(AtomicBool::new(true));
-        let shifts = Shifts::new_fused((), shift_ptr, (), stride_ptr, Arc::clone(&held), 64)
-            .with_skip_cpu_strides_mirror(Arc::clone(&skip_flag));
-
-        // Title slot (< 64): updates `held[5]` and `shifts.card[5]`, skips `stride_ptr[5]`.
-        assert!(write_shift_inner(Some(&shifts), 5, 12));
-        assert_eq!(unsafe { shift_ptr.add(5).read_volatile() }, 12);
-        assert_eq!(unsafe { stride_ptr.add(5).read_volatile() }, 16);
-        let h5 = held[5].load(Ordering::Acquire);
-        assert_eq!(h5 & VIEW_STRIDE_BITS, 16);
-        assert_eq!((h5 >> (VIEW_SHIFT_SHIFT - 2)) & 12, 12);
-
-        // Dynamic/staged slot (>= 64): MUST still write `stride_ptr[70]` inline!
-        assert!(write_shift_inner(Some(&shifts), 70, 8));
-        let s70 = unsafe { stride_ptr.add(70).read_volatile() };
-        assert_eq!((s70 >> (VIEW_SHIFT_SHIFT - 2)) & 12, 8);
     }
 
     #[test]

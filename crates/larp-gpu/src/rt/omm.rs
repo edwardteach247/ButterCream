@@ -1582,6 +1582,11 @@ pub(crate) struct AlphaSource {
     pub(crate) uv_refresh: Option<(Arc<crate::shadow::Shadow>, u64)>,
     /// Optional tracked host texture copy for `alpha_srv`.
     pub(crate) alpha_host_tex: Option<Arc<crate::resource::HostTexture>>,
+    /// Finest resident/mapped mip level to bind on the bake `Texture2D` SRV
+    /// (critical for streamed/virtual `texevents::Hosted` textures).
+    pub(crate) alpha_most_detailed_mip: u32,
+    /// Optional validated `D3D12_SHADER_4_COMPONENT_MAPPING` (`0` = default).
+    pub(crate) alpha_component_mapping: u32,
     /// Backing resources to keep alive during the bake pass.
     pub(crate) keep: Vec<ID3D12Resource>,
 }
@@ -1651,12 +1656,24 @@ pub(crate) fn is_index_only_format(dxgi_fmt: u32) -> bool {
 /// bindless draw's observed SRV geometry spans: prefers unambiguous 2-component
 /// UV buffers first, falling back to packed 4-component `R16G16B16A16` float/norm
 /// buffers only when another non-index geometry candidate is present.
+///
+/// Raw (`is_raw`) and untyped structured (`DXGI_FORMAT_UNKNOWN`) spans are kept
+/// fail-closed unless paired with an explicit known UV DXGI format so normals,
+/// tangents, or meshlet headers are never misread as UVs.
 pub(crate) fn pick_mesh_uv_index(spans: &[MeshGeomSpan]) -> Option<(usize, bake::UvFormat)> {
-    let valid_uv = |s: &MeshGeomSpan| s.title_va != 0 && s.stride > 0 && s.len_bytes >= u64::from(s.stride);
+    let valid_uv = |s: &MeshGeomSpan, fmt: bake::UvFormat| {
+        let elem_bytes: u64 = if fmt == bake::UvFormat::F32x2 { 8 } else { 4 };
+        s.title_va != 0
+            && !s.is_raw
+            && u64::from(s.stride) >= elem_bytes
+            && s.len_bytes >= u64::from(s.stride)
+    };
     if let Some((idx, fmt)) = spans.iter().enumerate().find_map(|(i, s)| {
-        (valid_uv(s) && is_two_comp_uv_format(s.dxgi_fmt))
-            .then(|| uv_format_of_dxgi(s.dxgi_fmt).map(|f| (i, f)))
+        is_two_comp_uv_format(s.dxgi_fmt)
+            .then(|| uv_format_of_dxgi(s.dxgi_fmt))
             .flatten()
+            .filter(|&f| valid_uv(s, f))
+            .map(|f| (i, f))
     }) {
         return Some((idx, fmt));
     }
@@ -1681,9 +1698,15 @@ pub(crate) fn pick_mesh_uv_index(spans: &[MeshGeomSpan]) -> Option<(usize, bake:
     spans
         .iter()
         .enumerate()
-        .filter(|(_, s)| valid_uv(s) && is_packed_uv4(s.dxgi_fmt))
-        .min_by_key(|&(i, s)| (i == 0, s.stride))
-        .and_then(|(i, s)| uv_format_of_dxgi(s.dxgi_fmt).map(|f| (i, f)))
+        .filter_map(|(i, s)| {
+            is_packed_uv4(s.dxgi_fmt)
+                .then(|| uv_format_of_dxgi(s.dxgi_fmt))
+                .flatten()
+                .filter(|&f| valid_uv(s, f))
+                .map(|f| (i, s, f))
+        })
+        .min_by_key(|&(i, s, f)| (i == 0, f == bake::UvFormat::I16Snorm2, s.stride))
+        .map(|(i, _, f)| (i, f))
 }
 
 /// Whether `spans[idx]` should be registered as a BLAS vertex-position span
@@ -1792,6 +1815,24 @@ pub(crate) fn validate_texture2d_srv_desc(desc: &D3D12_RESOURCE_DESC) -> Option<
         return None;
     }
     valid_texture2d_srv_format(desc.Format)
+}
+
+/// Computes clamped `(most_detailed_mip, mip_levels, shader_4_component_mapping)`
+/// for creating a bake `Texture2D` SRV from an [`AlphaSource`].
+pub(crate) fn alpha_tex_srv_params(total_mips: u32, requested_mip: u32, mapping: u32) -> (u32, u32, u32) {
+    let total = total_mips.max(1);
+    let mip = requested_mip.min(total - 1);
+    let levels = total - mip;
+    let valid_mapping = mapping != 0
+        && (mapping & !0x1fff) == 0
+        && (mapping & 0x1000) != 0
+        && (0..4).all(|c| ((mapping >> (c * 3)) & 7) <= 5);
+    let swizzle = if valid_mapping {
+        mapping
+    } else {
+        D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING
+    };
+    (mip, levels, swizzle)
 }
 
 struct RegisteredSource {
@@ -3839,7 +3880,7 @@ pub(crate) fn prepare_pending(
         uv_byte_offset: u64,
         bound_uv_bytes: u64,
         uv_refresh_len: u64,
-        validated_alpha: Option<(ID3D12Resource, DXGI_FORMAT, u32)>,
+        validated_alpha: Option<(ID3D12Resource, DXGI_FORMAT, u32, u32, u32)>,
         data_offset: u64,
         descs_offset: u64,
         scratch_offset: u64,
@@ -3918,7 +3959,12 @@ pub(crate) fn prepare_pending(
                     BAKE_COUNTS.failed.fetch_add(1, Ordering::Relaxed);
                     continue;
                 };
-                Some((tex, srv_fmt, u32::from(tdesc.MipLevels.max(1))))
+                let (most_detailed_mip, mip_levels, swizzle) = alpha_tex_srv_params(
+                    u32::from(tdesc.MipLevels.max(1)),
+                    source.alpha_most_detailed_mip,
+                    source.alpha_component_mapping,
+                );
+                Some((tex, srv_fmt, most_detailed_mip, mip_levels, swizzle))
             }
             None => {
                 if source.alpha_srv.ptr == 0 {
@@ -4092,14 +4138,14 @@ pub(crate) fn prepare_pending(
         unsafe { device.CreateShaderResourceView(&g.uv_res, Some(&uv_srv_desc), uv_cpu) };
 
         match &g.validated_alpha {
-            Some((tex, fmt, mips)) => {
+            Some((tex, fmt, most_detailed_mip, mips, swizzle)) => {
                 let tex_srv_desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
                     Format: *fmt,
                     ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
-                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                    Shader4ComponentMapping: *swizzle,
                     Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
                         Texture2D: D3D12_TEX2D_SRV {
-                            MostDetailedMip: 0,
+                            MostDetailedMip: *most_detailed_mip,
                             MipLevels: *mips,
                             PlaneSlice: 0,
                             ResourceMinLODClamp: 0.0,
@@ -4454,6 +4500,16 @@ pub(crate) fn bake_pending(device: &ID3D12Device, dest: u64, geometries: &[BakeG
     true
 }
 
+/// Human-readable active OMM format (`"4-state"` default, `"2-state"` when overridden
+/// via `LARP_RT_OMM_FORMAT=2state`) for Stage 0 activation telemetry.
+#[inline]
+pub(crate) fn omm_format_name() -> &'static str {
+    match bake::configured_format() {
+        Format::FourState => "4-state",
+        Format::TwoState => "2-state",
+    }
+}
+
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(crate) fn summary() -> String {
     let (total, ia, mesh, bindless) = vertex_source_counts();
@@ -4461,7 +4517,8 @@ pub(crate) fn summary() -> String {
     let tier0_hit_records_synced = tier0_hit_records_synced();
     let ld = tier0_leaf_diag();
     format!(
-        "omm_sources={total} (ia={ia} mesh={mesh} bindless={bindless}) omm_linked={} omm_bake_dispatched={} omm_bake_cached={} omm_bake_failed={} omm_deferred_rebuilds={} mixed_geoms={} per_tri_omm_built={} tier0_checked={tier0_checked} tier0_promoted={tier0_promoted} tier0_geom_promoted={tier0_promoted} tier0_hit_records_synced={tier0_hit_records_synced} tier0_non_opaque_kept={tier0_kept_non_opaque} tier0_kept_non_opaque={tier0_kept_non_opaque} tier0_guard_blocked={tier0_guard_blocked} tier0_leaf_scanned={} tier0_leaf_bits={:?} tier0_leaf_geoms=(zero={},all_op={},all_non={},mixed={},oob_gi={})",
+        "omm_format={} omm_sources={total} (ia={ia} mesh={mesh} bindless={bindless}) omm_linked={} omm_bake_dispatched={} omm_bake_cached={} omm_bake_failed={} omm_deferred_rebuilds={} mixed_geoms={} per_tri_omm_built={} tier0_checked={tier0_checked} tier0_promoted={tier0_promoted} tier0_geom_promoted={tier0_promoted} tier0_hit_records_synced={tier0_hit_records_synced} tier0_non_opaque_kept={tier0_kept_non_opaque} tier0_kept_non_opaque={tier0_kept_non_opaque} tier0_guard_blocked={tier0_guard_blocked} tier0_leaf_scanned={} tier0_leaf_bits={:?} tier0_leaf_geoms=(zero={},all_op={},all_non={},mixed={},oob_gi={})",
+        omm_format_name(),
         linked(),
         BAKE_COUNTS.dispatched.load(Ordering::Relaxed),
         BAKE_COUNTS.skipped_cached.load(Ordering::Relaxed),
@@ -4801,6 +4858,8 @@ mod tests {
             sampler_clamp: false,
             uv_refresh: None,
             alpha_host_tex: None,
+            alpha_most_detailed_mip: 0,
+            alpha_component_mapping: 0,
             keep: vec![uv_buf],
         };
         let dest = 0x7E_0000_2000;
@@ -4840,6 +4899,8 @@ mod tests {
             sampler_clamp: false,
             uv_refresh: None,
             alpha_host_tex: None,
+            alpha_most_detailed_mip: 0,
+            alpha_component_mapping: 0,
             keep: vec![buf],
         };
         assert!(register_vertex_span(base_va, 16 * 100, 16, src));
@@ -5016,6 +5077,102 @@ mod tests {
         assert!(choose_sampler_clamp(false, true));
         assert!(choose_sampler_clamp(true, false));
         assert!(choose_sampler_clamp(true, true));
+
+        // Bad-stride 2-comp span must NOT shadow a valid subsequent UV span.
+        let bad_then_good = [
+            MeshGeomSpan {
+                title_va: 0xA0_0000,
+                len_bytes: 1024,
+                dxgi_fmt: DXGI_FORMAT_R32G32_FLOAT.0 as u32,
+                stride: 4, // too small for F32x2 (needs 8 B)
+                is_raw: false,
+            },
+            MeshGeomSpan {
+                title_va: 0xA1_0000,
+                len_bytes: 1024,
+                dxgi_fmt: DXGI_FORMAT_R16G16_UNORM.0 as u32,
+                stride: 4,
+                is_raw: false,
+            },
+        ];
+        assert_eq!(pick_mesh_uv_index(&bad_then_good), Some((1, UvFormat::U16Unorm2)));
+
+        // Raw spans (`is_raw = true`) and untyped structured SRVs (`DXGI_FORMAT_UNKNOWN`)
+        // stay fail-closed (never guess UV encoding without format metadata).
+        let raw_and_untyped_structured = [
+            MeshGeomSpan {
+                title_va: 0xB0_0000,
+                len_bytes: 4096,
+                dxgi_fmt: DXGI_FORMAT_R32_TYPELESS.0 as u32,
+                stride: 4,
+                is_raw: true,
+            },
+            MeshGeomSpan {
+                title_va: 0xB1_0000,
+                len_bytes: 2048,
+                dxgi_fmt: DXGI_FORMAT_UNKNOWN.0 as u32,
+                stride: 8,
+                is_raw: false,
+            },
+        ];
+        assert_eq!(pick_mesh_uv_index(&raw_and_untyped_structured), None);
+
+        // Raw span carrying a 2-comp format tag is still rejected fail-closed.
+        let raw_tagged = [MeshGeomSpan {
+            title_va: 0xB2_0000,
+            len_bytes: 1024,
+            dxgi_fmt: DXGI_FORMAT_R16G16_UNORM.0 as u32,
+            stride: 4,
+            is_raw: true,
+        }];
+        assert_eq!(pick_mesh_uv_index(&raw_tagged), None);
+
+        // Packed 4-component fallback prefers FLOAT/UNORM UV over SNORM tangent/normal.
+        let snorm_and_float_uv4 = [
+            MeshGeomSpan {
+                title_va: 0xC0_0000,
+                len_bytes: 3072,
+                dxgi_fmt: DXGI_FORMAT_UNKNOWN.0 as u32,
+                stride: 12,
+                is_raw: false,
+            },
+            MeshGeomSpan {
+                title_va: 0xC1_0000,
+                len_bytes: 2048,
+                dxgi_fmt: DXGI_FORMAT_R16G16B16A16_SNORM.0 as u32,
+                stride: 8,
+                is_raw: false,
+            },
+            MeshGeomSpan {
+                title_va: 0xC2_0000,
+                len_bytes: 2048,
+                dxgi_fmt: DXGI_FORMAT_R16G16B16A16_FLOAT.0 as u32,
+                stride: 8,
+                is_raw: false,
+            },
+        ];
+        assert_eq!(pick_mesh_uv_index(&snorm_and_float_uv4), Some((2, UvFormat::F16x2)));
+
+        // Bake SRV mip clamping + component mapping validation.
+        assert_eq!(
+            alpha_tex_srv_params(8, 2, D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING),
+            (2, 6, D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING)
+        );
+        assert_eq!(
+            alpha_tex_srv_params(4, 10, 0),
+            (3, 1, D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING)
+        );
+        let custom_swizzle = 0x1000 | (0) | (1 << 3) | (2 << 6) | (0 << 9); // (R,G,B,R)
+        assert_eq!(alpha_tex_srv_params(5, 1, custom_swizzle), (1, 4, custom_swizzle));
+        // Invalid component value (6) or missing always-set bit falls back to default.
+        assert_eq!(
+            alpha_tex_srv_params(5, 0, 0x1000 | (6 << 9)),
+            (0, 5, D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING)
+        );
+        assert_eq!(
+            alpha_tex_srv_params(5, 0, 0x0688),
+            (0, 5, D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING)
+        );
     }
 
     #[test]
@@ -5089,6 +5246,8 @@ mod tests {
             sampler_clamp: clamp,
             uv_refresh: None,
             alpha_host_tex: None,
+            alpha_most_detailed_mip: 0,
+            alpha_component_mapping: 0,
             keep: vec![buf.clone()],
         };
 
@@ -5264,6 +5423,8 @@ mod tests {
             sampler_clamp: false,
             uv_refresh: None,
             alpha_host_tex: None,
+            alpha_most_detailed_mip: 0,
+            alpha_component_mapping: 0,
             keep: Vec::new(),
         };
 
@@ -5331,6 +5492,8 @@ mod tests {
             sampler_clamp: false,
             uv_refresh: None,
             alpha_host_tex: None,
+            alpha_most_detailed_mip: 0,
+            alpha_component_mapping: 0,
             keep: Vec::new(),
         };
         {
@@ -5700,5 +5863,33 @@ mod tests {
         assert!(p1 >= p0);
         assert!(s1 >= s0 + 2);
         assert!(k1 >= k0);
+    }
+
+    #[test]
+    fn ns3_4_2_four_state_omm_bake_hlsl_zero_isfinite_and_tier_matrix() {
+        // Default OMM format is 4-state (`OC1_4_STATE`, 2 bits/micro-tri) with zero `isfinite()` in bake HLSL.
+        assert_eq!(bake::parse_omm_format(None), Format::FourState);
+        assert_eq!(omm_format_name(), "4-state");
+        assert!(summary().contains("omm_format="));
+        let hlsl = bake::emit_bake_hlsl_with_hit_guards(None);
+        assert!(!hlsl.contains("isfinite("), "OMM bake HLSL must never emit SM6 isfinite()");
+
+        let dxr12 = Some(d3d12::RAYTRACING_TIER_1_2);
+        let dxr11 = Some(D3D12_RAYTRACING_TIER_1_1.0);
+        // Ada (RTX 4090 `0x2684`), Blackwell (`0x2b85` RTX 5090, `0x2d04` RTX 5060 Ti, `0x2d59` Laptop RTX 5060),
+        // and AMD RDNA 4 (`0x1002:0x7550`) all enable 4-state OMM by default at DXR 1.2.
+        for card in [
+            (0x10de, 0x2684),
+            (0x10de, 0x2b85),
+            (0x10de, 0x2d04),
+            (0x10de, 0x2d59),
+            (0x1002, 0x7550),
+        ] {
+            assert!(device_ok_for(dxr12, Some(card), OmmMode::Bake, false), "card {card:04x?} must enable 4-state OMM");
+            assert!(!device_ok_for(dxr11, Some(card), OmmMode::Bake, false), "tier 1.1 must never enable 4-state OMM");
+        }
+        // Ampere (RTX 3090 `0x2204`) stays OFF by default (no HW OMM) unless explicitly opted in.
+        assert!(!device_ok_for(dxr12, Some((0x10de, 0x2204)), OmmMode::Bake, false));
+        assert!(device_ok_for(dxr12, Some((0x10de, 0x2204)), OmmMode::Bake, true));
     }
 }

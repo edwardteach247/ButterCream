@@ -88,7 +88,7 @@ pub struct CompileStats {
 
 /// Pure op class tracked in [`CompiledBatch`] counters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ExecOpClass {
+enum ExecOpClass {
     Draw,
     Dispatch,
     Copy,
@@ -99,20 +99,20 @@ pub enum ExecOpClass {
 
 /// Pure COM-free descriptor of one recorded op fed into [`compile_list_batches`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ExecOpDesc {
-    pub stream_idx: u32,
-    pub queue_id: u32,
-    pub chunk_idx: u32,
-    pub byte_start: u32,
-    pub byte_end: u32,
-    pub op_index: u32,
-    pub class: ExecOpClass,
-    pub weight: u64,
-    pub pre_wait_fence: Option<u64>,
-    pub pre_sync_flag: bool,
-    pub post_split: BatchSplitReason,
-    pub signal_fence: Option<u64>,
-    pub ends_with_present: bool,
+struct ExecOpDesc {
+    stream_idx: u32,
+    queue_id: u32,
+    chunk_idx: u32,
+    byte_start: u32,
+    byte_end: u32,
+    op_index: u32,
+    class: ExecOpClass,
+    weight: u64,
+    pre_wait_fence: Option<u64>,
+    pre_sync_flag: bool,
+    post_split: BatchSplitReason,
+    signal_fence: Option<u64>,
+    ends_with_present: bool,
 }
 
 /// Reusable compiled batch plan with flat span storage (zero per-batch `Vec`).
@@ -124,7 +124,7 @@ pub struct ListBatchPlan {
 }
 
 impl ListBatchPlan {
-    pub fn clear(&mut self) {
+    fn clear(&mut self) {
         self.batches.clear();
         self.spans.clear();
         self.stats = CompileStats::default();
@@ -133,13 +133,6 @@ impl ListBatchPlan {
     #[inline(always)]
     pub fn batches(&self) -> &[CompiledBatch] {
         &self.batches
-    }
-
-    #[inline(always)]
-    pub fn batch_spans(&self, batch: &CompiledBatch) -> &[BatchSpan] {
-        let start = batch.span_start as usize;
-        let end = start + batch.span_len as usize;
-        &self.spans[start..end]
     }
 
     #[inline(always)]
@@ -154,7 +147,7 @@ pub type PodExecPlan = ListBatchPlan;
 /// Coalesces `ops` (in exact submit order) into minimal physical batches inside `out`,
 /// preserving queue transitions, fence waits/signals, presents, UAV flushes, and
 /// `ExecSplit` boundaries.
-pub fn compile_list_batches(
+fn compile_list_batches(
     config: FrameBatchConfig,
     input_streams: usize,
     total_ops: u64,
@@ -475,7 +468,7 @@ impl<T> FenceRetirementTracker<T> {
     /// Inserts `(fence, item)` keeping `pending` sorted in ascending fence order
     /// (`O(1)` fast path when submissions arrive in order; binary-search insert on
     /// rare out-of-order enqueue so retirement never stalls behind a higher fence).
-    pub fn enqueue_sorted(&mut self, fence: u64, item: T) {
+    pub(crate) fn enqueue_sorted(&mut self, fence: u64, item: T) {
         if self.pending.back().is_none_or(|&(last, _)| last <= fence) {
             self.pending.push_back((fence, item));
             return;

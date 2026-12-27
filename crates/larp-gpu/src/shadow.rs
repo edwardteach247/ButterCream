@@ -292,10 +292,6 @@ pub(crate) struct Shadow {
     /// Of the fed heap: the host heap `buffer` is placed over, for buffers
     /// of the same bytes on another element grid ([`Shadow::on_element`]).
     lines: Option<Lines>,
-    /// Of a zero-copy `L0` sub-range (`OpenExistingHeapFromAddress1` /
-    /// `OpenExistingHeapFromAddress`, `FN2-MEM.3`): keeps the underlying
-    /// `ID3D12Heap` alive strictly longer than `self.buffer` (CL0 drops first).
-    l0_heap: Option<windows::Win32::Graphics::Direct3D12::ID3D12Heap>,
 
     // --- Mirror-refresh & tracking mutexes (isolated from cold RO & atomics) ---
     _cl_mutexes: Align64,
@@ -3497,13 +3493,11 @@ pub(crate) fn memory_line() {
     );
     tracing::info!(
         "  copies numbered for shaders that read title memory by address {} alive {} MB, {} of them {} MB named by \
-         none lately, {} held by nothing else let go so far {} MB",
+         none lately",
         numbered[0],
         numbered[1] >> 20,
         numbered[2],
         numbered[3] >> 20,
-        numbered[4],
-        numbered[5] >> 20,
     );
 }
 
@@ -4306,7 +4300,6 @@ impl Shadow {
             _owned_slab: None,
             card: None,
             lines: None,
-            l0_heap: None,
             _cl_mutexes: Align64,
             copied: Mutex::new(vec![0; pages as usize]),
             sent: Mutex::new(SentPages::Empty),
@@ -4366,21 +4359,6 @@ impl Shadow {
         })
     }
 
-    /// Opt-in gate (`LARP_SMALL_UPLOAD_SLAB=1`, default `0` for safe A/B) routing
-    /// small (`<= 48 KiB`) `Taken` ring `GPU_UPLOAD` allocations through the
-    /// zeroed 8 MiB `shadow::slab::alloc_direct()` pool (`V6-C2`).
-    fn small_upload_slab_enabled() -> bool {
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| {
-            Self::small_upload_slab_for(std::env::var("LARP_SMALL_UPLOAD_SLAB").ok().as_deref())
-        })
-    }
-
-    #[inline]
-    fn small_upload_slab_for(raw: Option<&str>) -> bool {
-        matches!(raw.map(str::trim), Some("1" | "true" | "TRUE" | "on" | "ON"))
-    }
-
     fn owned_copy(start: u64, len: u64, window: bool, taken_ring: bool, initial_data: bool) -> Option<Shadow> {
         let size = len.next_multiple_of(1 << 16);
         let taken = !window && crate::regions::in_taken(start as usize, len as usize);
@@ -4403,22 +4381,7 @@ impl Shadow {
             }
             buffer
         });
-        let direct_taken_slab = if single_backing
-            && pooled.is_none()
-            && !window
-            && readback.is_none()
-            && Self::taken_direct_enabled()
-            && Self::small_upload_slab_enabled()
-            && len > 0
-            && len <= slab::SMALL_UPLOAD_MAX_LEN
-            && slab::enabled()
-        {
-            slab::alloc_direct_zeroed(len)
-        } else {
-            None
-        };
-        let direct_taken = if direct_taken_slab.is_none()
-            && single_backing
+        let direct_taken = if single_backing
             && pooled.is_none()
             && !window
             && readback.is_none()
@@ -4428,8 +4391,7 @@ impl Shadow {
         } else {
             None
         };
-        let sub = if direct_taken_slab.is_none()
-            && direct_taken.is_none()
+        let sub = if direct_taken.is_none()
             && pooled.is_none()
             && !window
             && readback.is_none()
@@ -4448,19 +4410,7 @@ impl Shadow {
         } else {
             None
         };
-        let (mut shadow, tracked_size) = if let Some((buffer, direct, gpu, lease)) = direct_taken_slab {
-            let slot_len = lease.len;
-            let base = lease.base;
-            debug_assert!(base <= u32::MAX as u64 && slot_len <= u32::MAX as u64);
-            let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), gpu, start, len);
-            shadow.base = base as u32;
-            shadow.slot_len = slot_len as u32;
-            shadow.slab = Some(lease);
-            shadow.direct = direct;
-            shadow.unzeroed = false;
-            *shadow.direct_ready.get_mut() = false;
-            (shadow, slot_len)
-        } else if let Some((buffer, direct, zeroed)) = direct_taken {
+        let (mut shadow, tracked_size) = if let Some((buffer, direct, zeroed)) = direct_taken {
             crate::host::name(&buffer, || {
                 let kind = if taken_ring { "taken ring" } else { "wcheap write-once" };
                 format!("title memory {start:#x}+{len:#x}, {kind} (GPU_UPLOAD direct)")
@@ -4597,32 +4547,6 @@ impl Shadow {
         shadow.lines = Some(Lines { heap, origin: PAD, bytes: size + PAD, made: Mutex::new(Vec::new()) });
         shadow.recompute_hot_flags(true, true, false, false, false, false);
         Some(shadow)
-    }
-
-    /// Wraps a zero-copy `L0` (`OpenExistingHeapFromAddress*`) placed buffer
-    /// as a non-watched fed [`Shadow`] (`writes_stay() == true`, `tracks_inflight() == false`).
-    /// `buffer` sits in CL0 so D3D12 always releases it strictly before `l0_heap` (CL6+).
-    pub(crate) fn from_existing_l0(existing: ExistingL0Heap) -> Shadow {
-        let mut shadow = Shadow::new(
-            existing.buffer,
-            std::ptr::null_mut(),
-            existing.gpu,
-            existing.base as u64,
-            0,
-        );
-        LIVE[0].fetch_sub(1, Ordering::Relaxed);
-        shadow.len = existing.size;
-        *shadow.watched.get_mut() = NOT_WATCHED;
-        shadow.l0_heap = Some(existing.heap);
-        shadow.recompute_hot_flags(true, true, false, false, false, false);
-        shadow
-    }
-
-    /// Whether this `Shadow` wraps a zero-copy `L0` (`OpenExistingHeapFromAddress*`)
-    /// CPU-written read-only heap (`allow_uav = false`).
-    #[inline(always)]
-    pub(crate) fn is_l0(&self) -> bool {
-        self.l0_heap.is_some()
     }
 
     /// Whether the copy's bytes can be had in a buffer on another element
@@ -9899,8 +9823,6 @@ const SENT_PAGE: usize = 4096;
 /// Per-copy upload diff state protected by `Shadow::sent` (lock order: `shadow.sent` -> `OWNED_SENDS`).
 enum SentPages {
     Empty,
-    /// Legacy `LARP_OBJECT_PAGES` multiply-rotate fingerprints (`LARP_SHADOW_CRC_SKIP=0`).
-    Fingerprints(Vec<[u64; 4]>),
     /// `W14C-1` (`37-legend 850a781`+`69404f4`): CRC-32 + 4x interleaved CRC-32C.
     Crc(changed_crc::Last),
     /// Permanent whole uploads after `Shadow::reached_by_address()` (`69404f4`).
@@ -9911,14 +9833,6 @@ impl Default for SentPages {
     fn default() -> Self {
         Self::Empty
     }
-}
-
-/// Whether `W14C-1` hardware-accelerated 4x interleaved CRC-32C + CRC-32 page-skip
-/// is active for non-direct buffer-object uploads (`LARP_SHADOW_CRC_SKIP`, default ON;
-/// `0|off|false|no` falls back to legacy `LARP_OBJECT_PAGES` fingerprints for A/B).
-#[inline(always)]
-const fn shadow_crc_skip() -> bool {
-    true
 }
 
 /// Hardware-accelerated 4x interleaved CRC-32C (`_mm_crc32_u64` runtime SSE4.2,
@@ -10132,77 +10046,6 @@ fn object_pages() -> bool {
     })
 }
 
-/// Fast 256-bit 4-lane multiply-rotate fingerprint for one up-to-4KiB page
-/// (`30-port-gellhorn` `44c001c` / `17-revive` `d64150f`, GPL-3.0).
-fn fingerprint(bytes: &[u8]) -> [u64; 4] {
-    const K: [u64; 4] = [
-        0x9e37_79b9_7f4a_7c15,
-        0xc2b2_ae3d_27d4_eb4f,
-        0x1656_67b1_9e37_79f9,
-        0xff51_afd7_ed55_8ccd,
-    ];
-    let mut h = [bytes.len() as u64, 0, 0, 0];
-    let mut chunks = bytes.chunks_exact(32);
-    for chunk in &mut chunks {
-        for lane in 0..4 {
-            let off = lane * 8;
-            let w = u64::from_le_bytes(chunk[off..off + 8].try_into().unwrap());
-            h[lane] = (h[lane] ^ w).wrapping_mul(K[lane]).rotate_left(29);
-        }
-    }
-    let rem = chunks.remainder();
-    if !rem.is_empty() {
-        let mut tail = [0u8; 32];
-        tail[..rem.len()].copy_from_slice(rem);
-        for lane in 0..4 {
-            let off = lane * 8;
-            let w = u64::from_le_bytes(tail[off..off + 8].try_into().unwrap());
-            h[lane] = (h[lane] ^ w).wrapping_mul(K[lane]).rotate_left(29);
-        }
-    }
-    h
-}
-
-/// Compares each `SENT_PAGE` chunk of `shadow`'s title bytes against `prints`,
-/// returning coalesced `(at, len)` runs, the concatenated changed bytes, and
-/// `(page_index, new_fingerprint)` updates.
-fn changed_pages(
-    shadow: &Shadow,
-    prints: &[[u64; 4]],
-) -> (Vec<(u64, u64)>, Vec<u8>, Vec<(usize, [u64; 4])>) {
-    let mut runs: Vec<(u64, u64)> = Vec::new();
-    let mut bytes: Vec<u8> = Vec::new();
-    let mut updates: Vec<(usize, [u64; 4])> = Vec::new();
-    let mut page = [0u8; SENT_PAGE];
-    let len = shadow.len as usize;
-    let mut offset = 0usize;
-    let mut idx = 0usize;
-    while offset < len {
-        let take = (len - offset).min(SENT_PAGE);
-        let slice = &mut page[..take];
-        if !crate::host::read_title((shadow.start + offset as u64) as *const u8, slice) {
-            slice.fill(0);
-        }
-        let fp = fingerprint(slice);
-        if prints.get(idx).copied() != Some(fp) {
-            let at = offset as u64;
-            let n = take as u64;
-            if let Some(last) = runs.last_mut()
-                && last.0 + last.1 == at
-            {
-                last.1 += n;
-            } else {
-                runs.push((at, n));
-            }
-            bytes.extend_from_slice(slice);
-            updates.push((idx, fp));
-        }
-        offset += take;
-        idx += 1;
-    }
-    (runs, bytes, updates)
-}
-
 /// Copies `len` committed host bytes from `src` into write-combined staging
 /// memory `dst` using `safecopy::copy_known` (aligned 64B WC bursts + bounded
 /// `prefetchnta`), falling back to `copy_nonoverlapping` on non-x86_64 or an
@@ -10406,12 +10249,10 @@ fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
         }
         // Strict lock order: `shadow.sent` before `OWNED_SENDS` (never nested with `direct_lock`).
         let mut sent_guard = by_pages.then(|| shadow.sent.lock().unwrap_or_else(|e| e.into_inner()));
-        let use_crc = shadow_crc_skip();
         if let Some(ref mut guard) = sent_guard
             && !matches!(**guard, SentPages::Whole)
-            && use_crc
         {
-            if matches!(**guard, SentPages::Empty | SentPages::Fingerprints(_)) {
+            if matches!(**guard, SentPages::Empty) {
                 **guard = SentPages::Crc(changed_crc::Last::default());
             }
             let SentPages::Crc(last) = &mut **guard else { unreachable!() };
@@ -10486,79 +10327,6 @@ fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
             }
             continue;
         }
-        if let Some(ref mut guard) = sent_guard
-            && let SentPages::Fingerprints(prints) = &mut **guard
-        {
-            let (runs, bytes, updates) = changed_pages(shadow, prints);
-            if runs.is_empty() {
-                if let Some(object) = &shadow.uploaded {
-                    crate::bufobj::sent(object, crate::bufobj::Sent::Close, &[]);
-                }
-                drop(sent_guard);
-                drop(made);
-                return;
-            }
-            let total = bytes.len() as u64;
-            let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
-            match sends.staging.cut_from(total, &mut made) {
-                Ok(piece) => {
-                    let crate::staging::Piece { buffer: upload, offset, data, arena } = piece;
-                    let epoch = sends.epoch;
-                    let mut from = 0u64;
-                    for (i, &(at, len)) in runs.iter().enumerate() {
-                        if i > 0 {
-                            sends.staging.shared(arena);
-                        }
-                        sends.sends.push(OwnedSend {
-                            copy: shadow.clone(),
-                            upload: upload.clone(),
-                            offset: offset + from,
-                            at,
-                            len,
-                            tail: 0,
-                            arena,
-                            zero_buf: false,
-                        });
-                        from += len;
-                    }
-                    OWNED_IN_FLIGHT[epoch].fetch_add(1, Ordering::AcqRel);
-                    OWNED_WAITING.store(true, Ordering::Release);
-                    // Drop `OWNED_SENDS` BEFORE WC memcpy / fingerprint updates / `bufobj::sent`!
-                    drop(sends);
-                    let _flight = OwnedFlightGuard(epoch);
-                    // SAFETY: `piece` holds `total == bytes.len()` bytes of mapped upload memory;
-                    // `OwnedFlightGuard` keeps `owned_sends()` from submitting until this copy finishes.
-                    unsafe {
-                        copy_to_wc(bytes.as_ptr(), data, bytes.len());
-                    }
-                    drop(_flight);
-                    for (idx, fp) in updates {
-                        if idx < prints.len() {
-                            prints[idx] = fp;
-                        }
-                    }
-                    if let Some(object) = &shadow.uploaded {
-                        crate::bufobj::sent(object, crate::bufobj::Sent::Close, &bytes);
-                    }
-                    drop(sent_guard);
-                    drop(made);
-                    return;
-                }
-                Err(want) => {
-                    drop(sends);
-                    drop(sent_guard);
-                    drop(made.take());
-                    match want.make() {
-                        Some(m) => made = Some(m),
-                        None => {
-                            no_upload(shadow);
-                            return;
-                        }
-                    }
-                }
-            }
-            continue;
-        }
         let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
         match sends.staging.cut_from(shadow.len, &mut made) {
             Ok(piece) => {
@@ -10569,10 +10337,7 @@ fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
                 // Drop `OWNED_SENDS` IMMEDIATELY after reserving the upload slot so `larp-submit`
                 // and sibling uploaders never wait on `read_title` / WC memcpy / hashing!
                 drop(sends);
-                let legacy_seed = sent_guard
-                    .as_deref_mut()
-                    .filter(|s| !use_crc && !matches!(**s, SentPages::Whole));
-                fill_owned_upload(epoch, data, shadow, why, copy_len, legacy_seed);
+                fill_owned_upload(epoch, data, shadow, why, copy_len);
                 #[cfg(not(feature = "diagnostics"))]
                 if let Some(next_watch) = fallback_watch_update {
                     shadow.watch_since.store(next_watch, Ordering::Relaxed);
@@ -10668,7 +10433,6 @@ fn fill_owned_upload(
     shadow: &Arc<Shadow>,
     why: Upload,
     copy_len: u64,
-    sent: Option<&mut SentPages>,
 ) {
     let _flight = OwnedFlightGuard(epoch);
     let len = shadow.len;
@@ -10685,12 +10449,10 @@ fn fill_owned_upload(
                 Upload::First => crate::bufobj::Sent::First,
                 Upload::Written | Upload::Readback => crate::bufobj::Sent::Close,
             };
-            // Diagnostics builds' check hashes what goes up, and `LARP_OBJECT_PAGES`
-            // seeds per-4KiB fingerprints: read beside so we never read back from
-            // write-combined upload memory.
+            // Diagnostics builds' check hashes what goes up: read beside so we
+            // never read back from write-combined upload memory.
             #[cfg(feature = "diagnostics")]
             {
-                let _ = sent;
                 let mut beside = vec![0u8; len as usize];
                 if !crate::host::read_title(shadow.start as *const u8, &mut beside) {
                     beside.fill(0);
@@ -10703,19 +10465,7 @@ fn fill_owned_upload(
                 crate::bufobj::sent(object, why, &beside);
             }
             #[cfg(not(feature = "diagnostics"))]
-            if let Some(sent_slot) = sent {
-                let mut beside = vec![0u8; len as usize];
-                if !crate::host::read_title(shadow.start as *const u8, &mut beside) {
-                    beside.fill(0);
-                }
-                // SAFETY: `beside` and `into` are distinct slices of identical length `len`.
-                unsafe {
-                    copy_to_wc(beside.as_ptr(), into.as_mut_ptr(), beside.len());
-                }
-                drop(_flight);
-                *sent_slot = SentPages::Fingerprints(beside.chunks(SENT_PAGE).map(fingerprint).collect());
-                crate::bufobj::sent(object, why, &beside);
-            } else {
+            {
                 if !crate::host::read_title(shadow.start as *const u8, into) {
                     into.fill(0);
                 }
@@ -11537,11 +11287,7 @@ pub(crate) fn existing_copies_with(
     let Some(end) = address.checked_add(len) else {
         return ExistingCopies::Fallback;
     };
-    // Lock-free zero-clone fast paths first (`L0` zero-copy sub-ranges, fed graphics heap, streamed pieces, TLS caches).
-    if let Some(l0) = crate::heapfeed::l0_shadow_holding(address, len) {
-        on_copy(&l0);
-        return ExistingCopies::Scoped(1);
-    }
+    // Lock-free zero-clone fast paths first (fed graphics heap, streamed pieces, TLS caches).
     if let Some(fed) = crate::heapfeed::copy_holding(address, len) {
         on_copy(fed);
         return ExistingCopies::Scoped(1);
@@ -11588,11 +11334,8 @@ pub(crate) fn existing_single_copy(address: u64, len: u64) -> Option<Arc<Shadow>
         return None;
     }
     let end = address.checked_add(len)?;
-    // Lock-free fast paths first (`L0` zero-copy sub-ranges, fed graphics heap and streamed pieces) so
+    // Lock-free fast paths first (fed graphics heap and streamed pieces) so
     // hot BarrierX buffer lookups avoid taking `KEPT` or `BUFFERS` locks.
-    if let Some(l0) = crate::heapfeed::l0_shadow_holding(address, len) {
-        return Some(l0);
-    }
     if let Some(fed) = crate::heapfeed::copy_holding(address, len) {
         return Some(Arc::clone(fed));
     }
@@ -11625,15 +11368,6 @@ pub(crate) fn existing_single_copy(address: u64, len: u64) -> Option<Arc<Shadow>
     Some(Arc::clone(shadow))
 }
 
-/// Invalidates per-thread `draw::Memo`, `KEPT`, and `BARRIER_COPY_CACHE`
-/// entries whenever `heapfeed` publishes or evicts an `L0` zero-copy sub-range
-/// so no thread retains a stale whole-heap `FED.buffer` `Bounded` span.
-pub(crate) fn invalidate_l0_caches() {
-    CACHE_EPOCHS.fed_opened.fetch_add(1, Ordering::Release);
-    CACHE_EPOCHS.opened_removed.fetch_add(1, Ordering::Release);
-    CACHE_EPOCHS.opened.fetch_add(1, Ordering::Release);
-}
-
 /// Like [`find`], returning the non-overlapping validity span `[from, until)`
 /// and buffer `end` when backed by a registered buffer entry so `draw::Memo`
 /// can hit across differing offsets inside the same buffer.
@@ -11652,33 +11386,16 @@ pub(crate) fn find_bounded(address: u64, len: u64) -> Option<Bounded> {
             copy,
         });
     }
-    if let Some(l0) = crate::heapfeed::l0_shadow_holding(address, len.max(1)) {
-        #[cfg(feature = "diagnostics")]
-        KEPT_ASKS[0].fetch_add(1, Ordering::Relaxed);
-        let (from, l0_end) = {
-            let (s, l) = l0.span();
-            (s, s.saturating_add(l))
-        };
-        return Some(Bounded {
-            from,
-            until: l0_end,
-            end: l0_end,
-            opened: CACHE_EPOCHS.opened.load(Ordering::Acquire),
-            object: None,
-            copy: l0,
-        });
-    }
     if let Some(fed) = crate::heapfeed::copy_holding(address, len.max(1)) {
         #[cfg(feature = "diagnostics")]
         KEPT_ASKS[0].fetch_add(1, Ordering::Relaxed);
-        let (heap_from, fed_end) = crate::heapfeed::range().unwrap_or_else(|| {
+        let (from, fed_end) = crate::heapfeed::range().unwrap_or_else(|| {
             let (s, l) = fed.span();
             (s, s.saturating_add(l))
         });
-        let (from, until) = crate::heapfeed::fed_non_l0_gap(address, len.max(1), heap_from, fed_end);
         return Some(Bounded {
             from,
-            until,
+            until: fed_end,
             end: fed_end,
             opened: CACHE_EPOCHS.opened.load(Ordering::Acquire),
             object: None,
@@ -11744,12 +11461,6 @@ pub(crate) fn found(address: u64, len: u64) -> Option<Found> {
         return crate::pieces::answer(address)
             .filter(|copy| copy.left(address) >= end - address)
             .map(Found::Shared);
-    }
-    // Zero-copy `L0` sub-range (checked before `FED` so routed dynamic constants bind directly).
-    if let Some(l0) = crate::heapfeed::l0_shadow_holding(address, len.max(1)) {
-        #[cfg(feature = "diagnostics")]
-        KEPT_ASKS[0].fetch_add(1, Ordering::Relaxed);
-        return Some(Found::Shared(l0));
     }
     // Fed graphics heap: zero TLS, zero lock, zero Arc refcount churn.
     if let Some(fed) = crate::heapfeed::copy_holding(address, len.max(1)) {
@@ -12083,8 +11794,8 @@ fn holding_span<'a, S: 'static>(
 ///
 /// The title describes the placed views of its vertex and index buffers
 /// with the buffer's count x stride rounded up to 16 B
-/// (`desc_create_buffer_srv_r16_q` 0x1415E6C70, `desc_create_buffer_srv_raw_q`
-/// 0x144EC5A70; `gbuf_create_resource` 0x14006DC20 sizes their API resource
+/// (`desc_create_buffer_srv_r16_q` RVA 0x015E_6C70 / `rvadb::gpu::DESC_CREATE_BUFFER_SRV_R16_RVA`, `desc_create_buffer_srv_raw_q`
+/// RVA 0x04EC_5A70 / `rvadb::gpu::DESC_CREATE_BUFFER_SRV_RAW_RVA`; `gbuf_create_resource` RVA 0x0006_DC20 / `rvadb::gpu::GBUF_CREATE_RESOURCE_RVA` sizes their API resource
 /// so too), while their memory is count x stride, allocated on 16 B, and
 /// such a buffer with no API resource is registered with count x stride
 /// (`crate::bufobj`). The view's elements end inside count x stride; the 4
@@ -12800,7 +12511,7 @@ fn lookup_impl<const NEED_BOUNDED: bool>(address: u64, len: u64, end: u64) -> Op
                 } else {
                     match sends {
                         Some((epoch, data, copy_len)) => {
-                            fill_owned_upload(epoch, data, &copy, Upload::First, copy_len, None);
+                            fill_owned_upload(epoch, data, &copy, Upload::First, copy_len);
                         }
                         None if first => no_upload(&copy),
                         None => {}
@@ -13605,13 +13316,13 @@ mod tests {
     /// entry: it grows only with the memory the title's asks reach.
     #[test]
     fn asks_in_one_window_share_its_key() {
-        let base = 0x4000_0000u64;
-        let first = window_of(base + 0x1000, base + 0x1001, WINDOW);
-        assert_eq!(first, (base, WINDOW));
-        assert_eq!(window_of(base + WINDOW - 0x100, base + WINDOW, WINDOW), first);
+        let origin = 0x4000_0000u64;
+        let first = window_of(origin + 0x1000, origin + 0x1001, WINDOW);
+        assert_eq!(first, (origin, WINDOW));
+        assert_eq!(window_of(origin + WINDOW - 0x100, origin + WINDOW, WINDOW), first);
         // An ask that crosses the window's end takes the next one too,
         // under a key of its own.
-        assert_eq!(window_of(base + WINDOW - 0x100, base + WINDOW + 1, WINDOW), (base, 2 * WINDOW));
+        assert_eq!(window_of(origin + WINDOW - 0x100, origin + WINDOW + 1, WINDOW), (origin, 2 * WINDOW));
     }
 
     #[test]
@@ -13788,9 +13499,6 @@ mod slab {
     /// Stage 3.5: Exact multiple of `ALIGN` (`64 * 1536 = 98,304 = 96 KiB`), doubling
     /// ReBAR direct-write slab coverage for title buffer objects with zero 64 KiB rounding waste.
     pub(super) const MAX_LEN: u64 = 96 << 10;
-    /// Cap for opt-in `LARP_SMALL_UPLOAD_SLAB=1` zeroed `Taken` ring `GPU_UPLOAD`
-    /// sub-allocations (`32 * 1536 = 49,152 = 48 KiB`, `V6-C2`).
-    pub(super) const SMALL_UPLOAD_MAX_LEN: u64 = 48 << 10;
 
     pub(super) fn enabled() -> bool {
         static ON: OnceLock<bool> = OnceLock::new();
@@ -14094,40 +13802,6 @@ mod slab {
         Some((buffer, data, gpu, Lease { slab: idx, direct: true, base: 0, len: slot }, true))
     }
 
-    /// Guarantees a `DIRECT_SLABS` slice is zero-initialized before handing it
-    /// to a caller expecting zeroed memory: virgin slices come from a zeroed
-    /// committed `GPU_UPLOAD` heap (`D3D12_HEAP_FLAG_NONE`), while recycled
-    /// slices from `free` are explicitly zeroed via the persistent mapping.
-    ///
-    /// # Safety
-    /// When `!virgin && !ptr.is_null()`, `ptr` must be valid for `len` writable bytes.
-    pub(super) unsafe fn ensure_direct_slice_zeroed(ptr: *mut u8, len: u64, virgin: bool) -> bool {
-        if virgin {
-            return true;
-        }
-        if ptr.is_null() {
-            return false;
-        }
-        // SAFETY: caller guarantees `ptr` points to `len` writable mapped bytes.
-        unsafe { std::ptr::write_bytes(ptr, 0, len as usize) };
-        true
-    }
-
-    /// Allocates a guaranteed-zeroed `<= 48 KiB` slice from the 8 MiB
-    /// `DIRECT_SLABS` `GPU_UPLOAD` pool (`LARP_SMALL_UPLOAD_SLAB=1`, `V6-C2`).
-    pub(super) fn alloc_direct_zeroed(len: u64) -> Option<(ID3D12Resource, *mut u8, u64, Lease)> {
-        if len == 0 || len > SMALL_UPLOAD_MAX_LEN {
-            return None;
-        }
-        let (buffer, ptr, gpu, lease, virgin) = alloc_direct(len)?;
-        // SAFETY: `alloc_direct` returns a slice valid for `lease.len` bytes.
-        if unsafe { !ensure_direct_slice_zeroed(ptr, lease.len, virgin) } {
-            drop(lease);
-            return None;
-        }
-        Some((buffer, ptr, gpu, lease))
-    }
-
     #[cfg(test)]
     mod tests {
         use super::*;
@@ -14138,32 +13812,12 @@ mod slab {
                 assert_eq!(ALIGN % div, 0, "ALIGN={ALIGN} must divide by {div}");
             }
             assert_eq!(MAX_LEN % ALIGN, 0);
-            assert_eq!(SMALL_UPLOAD_MAX_LEN % ALIGN, 0);
             assert_eq!(SLAB_BYTES % 65536, 0);
             assert_eq!(SLAB_BYTES_ULTRA_LOW % 65536, 0);
             assert_eq!(slab_bytes_for(true, None), SLAB_BYTES_ULTRA_LOW);
             assert_eq!(slab_bytes_for(false, None), SLAB_BYTES);
             assert_eq!(slab_bytes_for(true, Some("0")), SLAB_BYTES);
             assert_eq!(slab_bytes_for(false, Some("1")), SLAB_BYTES_ULTRA_LOW);
-        }
-
-        #[test]
-        fn small_upload_slab_defaults_off_and_zeroes_recycled_slices() {
-            assert!(!super::super::Shadow::small_upload_slab_for(None));
-            assert!(!super::super::Shadow::small_upload_slab_for(Some("0")));
-            assert!(!super::super::Shadow::small_upload_slab_for(Some("off")));
-            assert!(super::super::Shadow::small_upload_slab_for(Some("1")));
-            assert!(super::super::Shadow::small_upload_slab_for(Some("true")));
-
-            // Virgin slice leaves bytes untouched (already zeroed by D3D12_HEAP_FLAG_NONE).
-            let mut buf = [0xA5u8; 64];
-            assert!(unsafe { ensure_direct_slice_zeroed(buf.as_mut_ptr(), 64, true) });
-            assert!(buf.iter().all(|&b| b == 0xA5));
-            // Recycled non-virgin slice MUST be zeroed before handing out.
-            assert!(unsafe { ensure_direct_slice_zeroed(buf.as_mut_ptr(), 64, false) });
-            assert!(buf.iter().all(|&b| b == 0));
-            // Null mapping on recycled slice fails closed instead of returning unzeroed memory.
-            assert!(!unsafe { ensure_direct_slice_zeroed(std::ptr::null_mut(), 64, false) });
         }
 
         #[test]
@@ -15385,73 +15039,73 @@ mod shadow_dir_tests {
         assert!(offset_of!(super::BarrierCacheSet<Arc<super::Shadow>>, copy0) < 64);
         assert_eq!(offset_of!(super::BarrierCacheSet<Arc<super::Shadow>>, copy1), 64);
 
-        let base = 0x7200_0000_0000u64;
+        let region_addr = 0x7200_0000_0000u64;
         let a = Arc::new(11u32);
         let b = Arc::new(22u32);
         let mut cache: super::BarrierCopyCache<Arc<u32>> = super::BarrierCopyCache::new();
         let (o, rem, lg) = super::cache_epochs();
-        cache.insert(o, rem, lg, base + 0x1000, 0x1000, super::CachedCopies::Single(Arc::clone(&a)));
-        cache.insert(o, rem, lg, base + 0x4000, 0x1000, super::CachedCopies::Single(Arc::clone(&b)));
+        cache.insert(o, rem, lg, region_addr + 0x1000, 0x1000, super::CachedCopies::Single(Arc::clone(&a)));
+        cache.insert(o, rem, lg, region_addr + 0x4000, 0x1000, super::CachedCopies::Single(Arc::clone(&b)));
         cache.insert(
             o,
             rem,
             lg,
-            base + 0x8000,
+            region_addr + 0x8000,
             0x1000,
             super::CachedCopies::Multi(Box::new(vec![Arc::clone(&a), Arc::clone(&b)])),
         );
-        cache.insert(o, rem, lg, base + 0xC000, 0x1000, super::CachedCopies::NoneBacked);
-        cache.insert(o, rem, lg, base + 0xD000, 0x1000, super::CachedCopies::Fallback);
+        cache.insert(o, rem, lg, region_addr + 0xC000, 0x1000, super::CachedCopies::NoneBacked);
+        cache.insert(o, rem, lg, region_addr + 0xD000, 0x1000, super::CachedCopies::Fallback);
 
         let probe = |c: &mut super::BarrierCopyCache<Arc<u32>>, addr: u64, o: u64, rem: u64, lg: u64| {
             let mut vals = Vec::new();
             let res = c.lookup_with(o, rem, lg, addr, 0x1000, &mut |v| vals.push(**v));
             (res, vals)
         };
-        assert_eq!(probe(&mut cache, base + 0x1000, o, rem, lg), (Some(super::ExistingCopies::Scoped(1)), vec![11]));
+        assert_eq!(probe(&mut cache, region_addr + 0x1000, o, rem, lg), (Some(super::ExistingCopies::Scoped(1)), vec![11]));
         assert_eq!(
-            probe(&mut cache, base + 0x8000, o, rem, lg),
+            probe(&mut cache, region_addr + 0x8000, o, rem, lg),
             (Some(super::ExistingCopies::Scoped(2)), vec![11, 22])
         );
-        assert_eq!(probe(&mut cache, base + 0xC000, o, rem, lg), (Some(super::ExistingCopies::NoneBacked), vec![]));
-        assert_eq!(probe(&mut cache, base + 0xD000, o, rem, lg), (Some(super::ExistingCopies::Fallback), vec![]));
+        assert_eq!(probe(&mut cache, region_addr + 0xC000, o, rem, lg), (Some(super::ExistingCopies::NoneBacked), vec![]));
+        assert_eq!(probe(&mut cache, region_addr + 0xD000, o, rem, lg), (Some(super::ExistingCopies::Fallback), vec![]));
 
         // Disjoint add keeps all cached slots warm via `OPENED_RING`.
-        super::insert(0xC160_0001, base + 0x2_0000, 0x1000, super::Registered::Mirrored);
+        super::insert(0xC160_0001, region_addr + 0x2_0000, 0x1000, super::Registered::Mirrored);
         let (o1, rem1, lg1) = super::cache_epochs();
-        assert_eq!(probe(&mut cache, base + 0x1000, o1, rem1, lg1), (Some(super::ExistingCopies::Scoped(1)), vec![11]));
-        assert_eq!(probe(&mut cache, base + 0x4000, o1, rem1, lg1), (Some(super::ExistingCopies::Scoped(1)), vec![22]));
+        assert_eq!(probe(&mut cache, region_addr + 0x1000, o1, rem1, lg1), (Some(super::ExistingCopies::Scoped(1)), vec![11]));
+        assert_eq!(probe(&mut cache, region_addr + 0x4000, o1, rem1, lg1), (Some(super::ExistingCopies::Scoped(1)), vec![22]));
 
         // Overlapping add invalidates only the overlapping slot and drops its `Arc`.
-        super::insert(0xC160_0002, base + 0x1800, 0x1000, super::Registered::Mirrored);
+        super::insert(0xC160_0002, region_addr + 0x1800, 0x1000, super::Registered::Mirrored);
         let (o2, rem2, lg2) = super::cache_epochs();
-        assert_eq!(probe(&mut cache, base + 0x1000, o2, rem2, lg2), (None, vec![]));
+        assert_eq!(probe(&mut cache, region_addr + 0x1000, o2, rem2, lg2), (None, vec![]));
         assert_eq!(Arc::strong_count(&a), 2); // local `a` + `Multi` entry at `0x8000`
-        assert_eq!(probe(&mut cache, base + 0x4000, o2, rem2, lg2), (Some(super::ExistingCopies::Scoped(1)), vec![22]));
+        assert_eq!(probe(&mut cache, region_addr + 0x4000, o2, rem2, lg2), (Some(super::ExistingCopies::Scoped(1)), vec![22]));
 
         // Removal bumps `opened_removed`, flushing every cached slot and dropping all pinned `Arc`s.
-        super::unregister(0xC160_0002, base + 0x1800);
+        super::unregister(0xC160_0002, region_addr + 0x1800);
         let (o3, rem3, lg3) = super::cache_epochs();
         assert!(rem3 > rem2);
-        assert_eq!(probe(&mut cache, base + 0x4000, o3, rem3, lg3), (None, vec![]));
-        assert_eq!(probe(&mut cache, base + 0x8000, o3, rem3, lg3), (None, vec![]));
+        assert_eq!(probe(&mut cache, region_addr + 0x4000, o3, rem3, lg3), (None, vec![]));
+        assert_eq!(probe(&mut cache, region_addr + 0x8000, o3, rem3, lg3), (None, vec![]));
         assert_eq!(Arc::strong_count(&a), 1);
         assert_eq!(Arc::strong_count(&b), 1);
 
         // `loose_gen` bump also flushes and releases pinned `Arc`s.
-        cache.insert(o3, rem3, lg3, base + 0x4000, 0x1000, super::CachedCopies::Single(Arc::clone(&b)));
+        cache.insert(o3, rem3, lg3, region_addr + 0x4000, 0x1000, super::CachedCopies::Single(Arc::clone(&b)));
         assert_eq!(Arc::strong_count(&b), 2);
-        assert_eq!(probe(&mut cache, base + 0x4000, o3, rem3, lg3 + 1), (None, vec![]));
+        assert_eq!(probe(&mut cache, region_addr + 0x4000, o3, rem3, lg3 + 1), (None, vec![]));
         assert_eq!(Arc::strong_count(&b), 1);
 
         // Crossing a 32-bit `opened` high-word boundary also flushes so `verified_lo: u32` never aliases.
         let wrap_before = 0x0000_0000_FFFF_FFFFu64;
         let wrap_after = 0x0000_0001_0000_0000u64;
-        cache.insert(wrap_before, rem3, lg3 + 1, base + 0x4000, 0x1000, super::CachedCopies::Single(Arc::clone(&b)));
+        cache.insert(wrap_before, rem3, lg3 + 1, region_addr + 0x4000, 0x1000, super::CachedCopies::Single(Arc::clone(&b)));
         assert_eq!(Arc::strong_count(&b), 2);
-        assert_eq!(probe(&mut cache, base + 0x4000, wrap_after, rem3, lg3 + 1), (None, vec![]));
+        assert_eq!(probe(&mut cache, region_addr + 0x4000, wrap_after, rem3, lg3 + 1), (None, vec![]));
         assert_eq!(Arc::strong_count(&b), 1);
-        super::unregister(0xC160_0001, base + 0x2_0000);
+        super::unregister(0xC160_0001, region_addr + 0x2_0000);
 
         // End-to-end TLS pointer cache stability, add/remove invalidation, and teardown poison.
         std::thread::spawn(move || {
@@ -15462,7 +15116,7 @@ mod shadow_dir_tests {
             let k2 = super::kept_answers_ptr().expect("kept TLS ptr");
             assert_eq!(k1, k2);
 
-            let addr = base + 0x5_0000;
+            let addr = region_addr + 0x5_0000;
             let mut scratch = Vec::new();
             assert_eq!(super::existing_copies_with(addr, 0x1000, &mut scratch, |_| {}), super::ExistingCopies::Fallback);
             // Adding an enclosing in-class entry invalidates the cached `Fallback` -> `NoneBacked`.
@@ -15742,19 +15396,6 @@ mod shadow_dir_tests {
     }
 
     #[test]
-    fn open_existing_heap_l0_validates_alignment_and_overflow() {
-        use crate::shadow::{open_existing_heap_l0, validate_open_existing_heap_args};
-        assert!(!validate_open_existing_heap_args(0, 65536));
-        assert!(!validate_open_existing_heap_args(0x10000, 0));
-        assert!(!validate_open_existing_heap_args(0x10100, 65536));
-        assert!(!validate_open_existing_heap_args(0x10000, 65535));
-        assert!(!validate_open_existing_heap_args(usize::MAX - 0xFFFF, 0x20000));
-        assert!(validate_open_existing_heap_args(0x10000, 65536));
-        // Without a live D3D12 device in unit tests, fallback returns None cleanly.
-        assert!(open_existing_heap_l0(0x10000, 65536, false).is_none());
-    }
-
-    #[test]
     fn card_most_bytes_selects_ultra_low_low_high_and_env_override() {
         use super::{CARD_MOST, CARD_MOST_LOW_VRAM, CARD_MOST_ULTRA_LOW_VRAM, card_most_bytes_for};
         assert_eq!(CARD_MOST_ULTRA_LOW_VRAM, 64 << 20);
@@ -15867,333 +15508,5 @@ mod shadow_dir_tests {
             window_mapped_limit_for(false, false, false, 24 << 30, None),
             WINDOW_MAPPED_MOST_ULTRA_VRAM
         );
-    }
-}
-
-/// Zero-copy `L0` (`WRITE_BACK`) buffer backed by `ID3D12Device13::OpenExistingHeapFromAddress1`
-/// (with `ID3D12Device3::OpenExistingHeapFromAddress` whole-allocation fallback)
-/// (`FN2-MEM.3`; approach adapted from `OtherRepos/lowtide-vi/src/graphics/src/host/memory.cpp:83-106`,
-/// `GPL-3.0-or-later`).
-///
-/// **Safety invariants:**
-/// - NEVER uses `OpenExistingHeapFromFileMapping` (leaks Windows commit after process exit).
-/// - NEVER performs tile mappings into an opened heap (removes the device!).
-/// - `buffer` is declared before `heap` so D3D12 drops the placed resource strictly
-///   before releasing the underlying heap.
-pub(crate) struct ExistingL0Heap {
-    pub(crate) buffer: ID3D12Resource,
-    pub(crate) heap: windows::Win32::Graphics::Direct3D12::ID3D12Heap,
-    pub(crate) gpu: u64,
-    pub(crate) base: usize,
-    pub(crate) size: u64,
-    pub(crate) resident: std::sync::atomic::AtomicBool,
-}
-
-impl ExistingL0Heap {
-    /// Makes the underlying cross-adapter heap resident on demand before first
-    /// GPU bind/read (paired with immediate `Evict()` right after opening).
-    pub(crate) fn ensure_resident(&self, device: &windows::Win32::Graphics::Direct3D12::ID3D12Device) -> bool {
-        if self.resident.load(Ordering::Acquire) {
-            return true;
-        }
-        use windows::core::Interface;
-        let Ok(pageable) = self.heap.cast::<windows::Win32::Graphics::Direct3D12::ID3D12Pageable>() else {
-            return false;
-        };
-        // SAFETY: `self.heap` is a live heap opened on brand-new zero-writer memory.
-        if unsafe { device.MakeResident(&[Some(pageable)]) }.is_ok() {
-            self.resident.store(true, Ordering::Release);
-            true
-        } else {
-            false
-        }
-    }
-
-    /// Makes the heap resident on demand via the global `Host` device.
-    pub(crate) fn ensure_resident_on_host(&self) -> bool {
-        let Some(h) = host() else {
-            return false;
-        };
-        self.ensure_resident(&h.device)
-    }
-}
-
-/// Brand-new zero-writer guard for `OpenExistingHeapFromAddress*` (`121-cointosser`
-/// `space.rs` / `pieces.rs` invariant): Windows reads and rewrites the first byte of
-/// every opened page during heap creation, silently clobbering concurrent writers on
-/// live/streamed memory. Only explicitly registered brand-new zero-writer regions may
-/// be opened, and each registration is consumed once.
-#[derive(Default)]
-struct BrandNewHeapGuard {
-    registered: std::collections::HashSet<(usize, usize)>,
-    opened: std::collections::HashSet<(usize, usize)>,
-}
-
-impl BrandNewHeapGuard {
-    #[cfg(test)]
-    fn register(&mut self, base: usize, size: usize) -> bool {
-        if !validate_open_existing_heap_args(base, size) || self.opened.contains(&(base, size)) {
-            return false;
-        }
-        self.registered.insert((base, size))
-    }
-
-    fn claim_for_open(&mut self, base: usize, size: usize) -> bool {
-        if !self.registered.remove(&(base, size)) {
-            return false;
-        }
-        self.opened.insert((base, size))
-    }
-
-    #[cfg(test)]
-    fn mark_dirty_or_released(&mut self, base: usize, size: usize) {
-        self.registered.remove(&(base, size));
-    }
-}
-
-static BRAND_NEW_L0_GUARD: std::sync::OnceLock<Mutex<BrandNewHeapGuard>> = std::sync::OnceLock::new();
-
-fn brand_new_l0_guard() -> &'static Mutex<BrandNewHeapGuard> {
-    BRAND_NEW_L0_GUARD.get_or_init(|| Mutex::new(BrandNewHeapGuard::default()))
-}
-
-/// Verifies `OpenExistingHeapFromAddress*` 64 KiB alignment and overflow invariants.
-#[inline]
-pub(crate) const fn validate_open_existing_heap_args(base: usize, size: usize) -> bool {
-    base != 0
-        && size != 0
-        && (base & 0xFFFF) == 0
-        && (size & 0xFFFF) == 0
-        && base.checked_add(size).is_some()
-}
-
-/// Opens an existing committed host RAM sub-range `[base, base + size)` strictly for
-/// CPU-read + 1x-GPU-read constant sub-ranges via `ID3D12Device13::OpenExistingHeapFromAddress1`
-/// (falling back to `ID3D12Device3::OpenExistingHeapFromAddress` for whole allocations)
-/// with `D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER`.
-///
-/// Returns `None` cleanly when disabled (`LARP_DIRECT_GRAPHICS_HEAP=0` or
-/// `LARP_HEAPFEED_L0_DIRECT=0`), unaligned, uncommitted, unavailable, or rejected
-/// by D3D12 (logging the exact `HRESULT`).
-pub(crate) fn open_existing_heap_l0(base: usize, size: usize, allow_uav: bool) -> Option<ExistingL0Heap> {
-    use windows::Win32::Graphics::Direct3D12::{
-        D3D12_BARRIER_LAYOUT_UNDEFINED, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DESC1,
-        D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER,
-        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON,
-        D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ID3D12Device3, ID3D12Device13, ID3D12Heap,
-    };
-    use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
-    use windows::core::Interface;
-
-    if !crate::heapfeed::direct_graphics_heap_enabled()
-        || !crate::heapfeed::l0_direct_enabled()
-        || !validate_open_existing_heap_args(base, size)
-    {
-        return None;
-    }
-    if !brand_new_l0_guard()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .claim_for_open(base, size)
-    {
-        crate::heapfeed::record_l0_open_error();
-        tracing::warn!(
-            base = format_args!("{base:#x}"),
-            size = format_args!("{size:#x}"),
-            "heapfeed L0: refused OpenExistingHeapFromAddress* on non-brand-new/unregistered memory (zero-writer invariant)"
-        );
-        return None;
-    }
-    let h = host()?;
-    if !crate::regions::query_open_existing_heap_ready(base, size) {
-        crate::heapfeed::record_l0_open_error();
-        tracing::warn!(
-            base = format_args!("{base:#x}"),
-            size = format_args!("{size:#x}"),
-            "heapfeed L0: skipped uncommitted/non-RW/guard/multi-VAD sub-range before OpenExistingHeapFromAddress1"
-        );
-        return None;
-    }
-    let device10 = h.device10()?;
-    let device3: ID3D12Device3 = device10.cast().ok()?;
-    let heap: ID3D12Heap = if let Ok(device13) = device10.cast::<ID3D12Device13>() {
-        // SAFETY: `base` and `size` are non-null 64 KiB-aligned committed RW pages;
-        // NEVER uses OpenExistingHeapFromFileMapping (leaks Windows commit after exit).
-        match unsafe { device13.OpenExistingHeapFromAddress1(base as *const core::ffi::c_void, size) } {
-            Ok(heap) => heap,
-            Err(err1) => {
-                // Whole-allocation fallback on older drivers/edge cases.
-                // SAFETY: same verified committed RW base.
-                match unsafe { device3.OpenExistingHeapFromAddress(base as *const core::ffi::c_void) } {
-                    Ok(heap) => heap,
-                    Err(err3) => {
-                        crate::heapfeed::record_l0_open_error();
-                        tracing::warn!(
-                            base = format_args!("{base:#x}"),
-                            size = format_args!("{size:#x}"),
-                            hr_addr1 = format_args!("{:#010x}", err1.code().0 as u32),
-                            hr_addr = format_args!("{:#010x}", err3.code().0 as u32),
-                            "heapfeed L0: OpenExistingHeapFromAddress1 and fallback OpenExistingHeapFromAddress failed; keeping ReBAR copy"
-                        );
-                        return None;
-                    }
-                }
-            }
-        }
-    } else {
-        // SAFETY: `base` is non-null 64 KiB-aligned committed RW allocation.
-        match unsafe { device3.OpenExistingHeapFromAddress(base as *const core::ffi::c_void) } {
-            Ok(heap) => heap,
-            Err(err3) => {
-                crate::heapfeed::record_l0_open_error();
-                tracing::warn!(
-                    base = format_args!("{base:#x}"),
-                    size = format_args!("{size:#x}"),
-                    hr_addr = format_args!("{:#010x}", err3.code().0 as u32),
-                    "heapfeed L0: OpenExistingHeapFromAddress failed (ID3D12Device13 unavailable); keeping ReBAR copy"
-                );
-                return None;
-            }
-        }
-    };
-    // Mandatory immediate `Evict()` right after opening brand-new zero-writer memory:
-    // pages stay unpinned until `ensure_resident()` / `MakeResident()` is called on demand.
-    if let Ok(pageable) = heap.cast::<windows::Win32::Graphics::Direct3D12::ID3D12Pageable>() {
-        // SAFETY: freshly opened brand-new zero-writer heap with zero placed resources bound yet.
-        let _ = unsafe { h.device.Evict(&[Some(pageable)]) };
-    }
-    // SAFETY: live ID3D12Heap returned above.
-    let heap_size = unsafe { heap.GetDesc() }.SizeInBytes;
-    if heap_size < size as u64 {
-        let vad_info = {
-            #[cfg(windows)]
-            {
-                use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
-                let mut mbi = MEMORY_BASIC_INFORMATION::default();
-                // SAFETY: queries our own address space into `mbi`.
-                if unsafe { VirtualQuery(base as *const _, &mut mbi, size_of::<MEMORY_BASIC_INFORMATION>()) } != 0 {
-                    (mbi.AllocationBase as usize, mbi.RegionSize, mbi.Type)
-                } else {
-                    (0, 0, 0)
-                }
-            }
-            #[cfg(not(windows))]
-            {
-                (0usize, 0usize, 0u32)
-            }
-        };
-        crate::heapfeed::record_l0_open_error();
-        tracing::warn!(
-            base = format_args!("{base:#x}"),
-            size = format_args!("{size:#x}"),
-            heap_size = format_args!("{heap_size:#x}"),
-            alloc_base = format_args!("{:#x}", vad_info.0),
-            region_size = format_args!("{:#x}", vad_info.1),
-            mem_type = format_args!("{:#x}", vad_info.2),
-            "heapfeed L0: opened heap smaller than requested sub-range; keeping ReBAR copy"
-        );
-        return None;
-    }
-    let mut flags = D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER;
-    if allow_uav {
-        flags |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-    }
-    let desc1 = D3D12_RESOURCE_DESC1 {
-        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-        Width: size as u64,
-        Height: 1,
-        DepthOrArraySize: 1,
-        MipLevels: 1,
-        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-        Flags: flags,
-        ..Default::default()
-    };
-    let mut buffer: Option<ID3D12Resource> = None;
-    // Prefer Enhanced-Barrier-native `CreatePlacedResource2` (matches `host.rs` buffers);
-    // fall back to `CreatePlacedResource` only if `CreatePlacedResource2` rejects.
-    // SAFETY: placed resource inside verified `OpenExistingHeapFromAddress*` heap of >= `size` bytes.
-    let created = unsafe {
-        device10.CreatePlacedResource2(
-            &heap,
-            0,
-            &desc1,
-            D3D12_BARRIER_LAYOUT_UNDEFINED,
-            None,
-            None,
-            &mut buffer,
-        )
-    }
-    .or_else(|_| {
-        let desc = D3D12_RESOURCE_DESC {
-            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-            Width: size as u64,
-            Height: 1,
-            DepthOrArraySize: 1,
-            MipLevels: 1,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-            Flags: flags,
-            ..Default::default()
-        };
-        // SAFETY: same verified heap & size.
-        unsafe {
-            device3.CreatePlacedResource(
-                &heap,
-                0,
-                &desc,
-                D3D12_RESOURCE_STATE_COMMON,
-                None,
-                &mut buffer,
-            )
-        }
-    });
-    if let Err(err) = created {
-        crate::heapfeed::record_l0_open_error();
-        tracing::warn!(
-            base = format_args!("{base:#x}"),
-            size = format_args!("{size:#x}"),
-            hr = format_args!("{:#010x}", err.code().0 as u32),
-            "heapfeed L0: CreatePlacedResource2/CreatePlacedResource failed; keeping ReBAR copy"
-        );
-        return None;
-    }
-    let buffer = buffer?;
-    // SAFETY: live placed buffer resource.
-    let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-    crate::heapfeed::record_l0_bytes(size as u64);
-    tracing::info!(
-        base = format_args!("{base:#x}"),
-        size = format_args!("{size:#x}"),
-        gpu = format_args!("{gpu:#x}"),
-        "heapfeed L0: opened zero-copy brand-new WRITE_BACK heap via OpenExistingHeapFromAddress* (evicted until MakeResident)"
-    );
-    Some(ExistingL0Heap {
-        buffer,
-        heap,
-        gpu,
-        base,
-        size: size as u64,
-        resident: std::sync::atomic::AtomicBool::new(false),
-    })
-}
-
-#[cfg(test)]
-mod l0_brand_new_tests {
-    use super::*;
-
-    #[test]
-    fn brand_new_guard_allows_single_open_and_rejects_unregistered_or_tainted() {
-        let mut g = BrandNewHeapGuard::default();
-        assert!(!g.claim_for_open(0x10_0000, 0x1_0000), "unregistered must fail closed");
-        assert!(!g.register(0x10_0001, 0x1_0000), "unaligned base rejected");
-        assert!(g.register(0x10_0000, 0x1_0000));
-        assert!(g.claim_for_open(0x10_0000, 0x1_0000), "first open on brand-new succeeds");
-        assert!(!g.claim_for_open(0x10_0000, 0x1_0000), "re-open rejected");
-        assert!(!g.register(0x10_0000, 0x1_0000), "already-opened range cannot re-register");
-
-        assert!(g.register(0x20_0000, 0x2_0000));
-        g.mark_dirty_or_released(0x20_0000, 0x2_0000);
-        assert!(!g.claim_for_open(0x20_0000, 0x2_0000), "tainted/dirty range rejected");
     }
 }

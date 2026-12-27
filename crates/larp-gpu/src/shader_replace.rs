@@ -224,9 +224,7 @@ struct File {
     quad: Option<Box<(Vec<u8>, Vec<Binding>, u32, u32)>>,
     /// W8B-4 (Mangrove `origin/vir`): opt-in distant shadow history (`LARP_SHADOW_HISTORY`).
     shadow_history: Option<Box<File>>,
-    /// W8B-4 (Mangrove `origin/vir`): opt-in blue-noise shuffle (`LARP_RT_NOISE_SHUFFLE=1`).
-    noise_shuffle: Option<Box<File>>,
-    /// W8B-4 (Mangrove `origin/vir`): opt-in exact Wave64 XOR-tree tile reduction (`LARP_TILE_64=1`).
+    /// AMD Wave64 barrier-free `tile64/` variant (`SPRITE_WAVE64_HASH` / `TRAIL_WAVE64_HASH`).
     tile64: Option<Box<File>>,
     /// `NM-0c`: clean-miss compute replacement (`<hash>.compute.miss.dxil`), selected
     /// strictly when `!crate::rt::expected_on()` (fixes dark cars/windows near street lamps
@@ -252,9 +250,7 @@ const INTEL_DIR: &str = "intel";
 const BATTLEMAGE_DIR: &str = "battlemage";
 /// V3-5.1: `IndirectionTable`-enabled replacement variants (`LARP_INDIRECTION_TABLE=1`).
 const INDIRECTION_DIR: &str = "indirection";
-/// W8B-4: opt-in blue-noise decorrelation (`LARP_RT_NOISE_SHUFFLE=1`).
-const NOISE_SHUFFLE_DIR: &str = "noise-shuffle";
-/// W8B-4: opt-in exact Wave64 XOR-tree tile reduction (`LARP_TILE_64=1`).
+/// AMD Wave64 barrier-free `tile64/` variants (`SPRITE_WAVE64_HASH` / `TRAIL_WAVE64_HASH`).
 const TILE64_DIR: &str = "tile64";
 
 /// Whether the host device supports SM 6.9 + DXR 1.2 Shader Execution Reordering.
@@ -744,26 +740,6 @@ fn shadow_history_folder() -> Option<&'static str> {
     *FOLDER.get_or_init(|| shadow_history_folder_of(std::env::var("LARP_SHADOW_HISTORY").ok().as_deref()))
 }
 
-/// W8B-4: `LARP_RT_NOISE_SHUFFLE=1` (default OFF).
-fn noise_shuffle_enabled_for(val: Option<&str>) -> bool {
-    val.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
-}
-
-fn noise_shuffle_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| noise_shuffle_enabled_for(std::env::var("LARP_RT_NOISE_SHUFFLE").ok().as_deref()))
-}
-
-/// W8B-4: `LARP_TILE_64=1` (default OFF — opt-in exact Wave64 XOR-tree tile reduction).
-fn tile64_enabled_for(val: Option<&str>) -> bool {
-    val.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
-}
-
-fn tile64_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| tile64_enabled_for(std::env::var("LARP_TILE_64").ok().as_deref()))
-}
-
 /// Cycle 13 Lane A: `2561af9577c47289` (`ptfx_CS_lightAtlas_Sprite`, RayQuery-free) and
 /// Cycle 14 Lane B: `c06aa62112ffba4c` (`ptfx_CS_lightAtlas_Trail`, RayQuery-free) native
 /// `[WaveSize(64)]` barrier-free `tile64/` variants. Default-ON on AMD GPUs reporting Wave64
@@ -842,13 +818,12 @@ fn is_tile64_variant_path(path: &Path) -> bool {
 }
 
 /// Selects the overlay sub-variant of `file` given explicit flag states so unit tests
-/// verify precedence across `indirection/` and opt-in overlays (`shadow-history*`,
-/// `noise-shuffle`, `tile64`) without mutating process-global env state.
+/// verify precedence across `indirection/` and overlays (`shadow-history*`, `tile64`)
+/// without mutating process-global env state.
 fn pick_overlay_for(
     file: &File,
     indirection_on: bool,
     shadow_history_on: bool,
-    noise_shuffle_on: bool,
     tile64_on: bool,
 ) -> &File {
     let need_ind = indirection_on && file.indirection.is_some();
@@ -858,11 +833,6 @@ fn pick_overlay_for(
     if shadow_history_on
         && let Some(sh) = file.shadow_history.as_deref()
         && let Some(chosen) = pick_opt_in(sh, need_ind)
-    {
-        chosen
-    } else if noise_shuffle_on
-        && let Some(ns) = file.noise_shuffle.as_deref()
-        && let Some(chosen) = pick_opt_in(ns, need_ind)
     {
         chosen
     } else if tile64_on
@@ -969,7 +939,6 @@ fn select_variant_for_env(
                 file,
                 indirection_on,
                 shadow_history_folder().is_some(),
-                noise_shuffle_enabled(),
                 tile64_on,
             )
         }
@@ -978,7 +947,6 @@ fn select_variant_for_env(
             file,
             indirection_on,
             shadow_history_folder().is_some(),
-            noise_shuffle_enabled(),
             tile64_on,
         )
     };
@@ -1018,8 +986,7 @@ fn select_variant_for_tile64(
 }
 
 fn select_variant_for(hash: ReplacementHash, file: &File, rt_active: bool) -> Option<&File> {
-    let tile64_on = tile64_enabled()
-        || (hash == SPRITE_WAVE64_HASH && sprite_wave64_enabled())
+    let tile64_on = (hash == SPRITE_WAVE64_HASH && sprite_wave64_enabled())
         || (hash == TRAIL_WAVE64_HASH && trail_wave64_enabled());
     select_variant_for_tile64(hash, file, rt_active, tile64_on)
 }
@@ -1316,41 +1283,28 @@ fn folder_identity(dir: &Path) -> [u8; 32] {
         subdirs.push(format!("{sh}/{INDIRECTION_DIR}"));
         subdirs.push(format!("{sh}/{INDIRECTION_DIR}/heap-2097152"));
     }
-    if noise_shuffle_enabled() {
-        subdirs.push(NOISE_SHUFFLE_DIR.to_owned());
-        subdirs.push(format!("{NOISE_SHUFFLE_DIR}/heap-2097152"));
-        subdirs.push(format!("{NOISE_SHUFFLE_DIR}/{INDIRECTION_DIR}"));
-        subdirs.push(format!("{NOISE_SHUFFLE_DIR}/{INDIRECTION_DIR}/heap-2097152"));
-    }
-    if tile64_enabled() {
-        subdirs.push(TILE64_DIR.to_owned());
-        subdirs.push(format!("{TILE64_DIR}/heap-2097152"));
-        subdirs.push(format!("{TILE64_DIR}/{INDIRECTION_DIR}"));
-        subdirs.push(format!("{TILE64_DIR}/{INDIRECTION_DIR}/heap-2097152"));
-    } else {
-        for (allowed, target_hash) in [
-            (sprite_wave64_allowed_by_env(), SPRITE_WAVE64_HASH),
-            (trail_wave64_allowed_by_env(), TRAIL_WAVE64_HASH),
+    for (allowed, target_hash) in [
+        (sprite_wave64_allowed_by_env(), SPRITE_WAVE64_HASH),
+        (trail_wave64_allowed_by_env(), TRAIL_WAVE64_HASH),
+    ] {
+        if !allowed {
+            continue;
+        }
+        let name = format!("{target_hash}.compute.dxil");
+        for sub in [
+            TILE64_DIR,
+            "tile64/heap-2097152",
+            "tile64/indirection",
+            "tile64/indirection/heap-2097152",
         ] {
-            if !allowed {
-                continue;
-            }
-            let name = format!("{target_hash}.compute.dxil");
-            for sub in [
-                TILE64_DIR,
-                "tile64/heap-2097152",
-                "tile64/indirection",
-                "tile64/indirection/heap-2097152",
-            ] {
-                let path = dir.join(sub).join(&name);
-                hash.update(&(sub.len() as u64).to_le_bytes());
-                hash.update(sub.as_bytes());
-                if let Ok(bytes) = std::fs::read(&path) {
-                    hash.update(&(bytes.len() as u64).to_le_bytes());
-                    hash.update(&bytes);
-                } else {
-                    hash.update(&0u64.to_le_bytes());
-                }
+            let path = dir.join(sub).join(&name);
+            hash.update(&(sub.len() as u64).to_le_bytes());
+            hash.update(sub.as_bytes());
+            if let Ok(bytes) = std::fs::read(&path) {
+                hash.update(&(bytes.len() as u64).to_le_bytes());
+                hash.update(&bytes);
+            } else {
+                hash.update(&0u64.to_le_bytes());
             }
         }
     }
@@ -1732,7 +1686,6 @@ fn read(dir: &Path, bundled: bool) -> Result<Replacements, String> {
             indirection: None,
             quad: None,
             shadow_history: None,
-            noise_shuffle: None,
             tile64: None,
             miss: None,
             is_miss: false,
@@ -1904,8 +1857,6 @@ fn read(dir: &Path, bundled: bool) -> Result<Replacements, String> {
     let bmg_dir = dir.join(BATTLEMAGE_DIR);
     let bmg_ind_dir = bmg_dir.join(INDIRECTION_DIR);
     let sh_dir = shadow_history_folder().map(|s| dir.join(s));
-    let ns_dir = noise_shuffle_enabled().then(|| dir.join(NOISE_SHUFFLE_DIR));
-    let t64_dir = tile64_enabled().then(|| dir.join(TILE64_DIR));
     let sprite_t64_dir = sprite_wave64_allowed_by_env().then(|| dir.join(TILE64_DIR));
     let trail_t64_dir = trail_wave64_allowed_by_env().then(|| dir.join(TILE64_DIR));
     for (&k, file) in &mut files {
@@ -1999,15 +1950,9 @@ fn read(dir: &Path, bundled: bool) -> Result<Replacements, String> {
             sh.indirection = load_overlay(&sh, &d.join(INDIRECTION_DIR), "shadow-history indirection", &mut refused);
             file.shadow_history = Some(sh);
         }
-        if let Some(ref d) = ns_dir
-            && let Some(mut ns) = load_overlay(file, d, "noise-shuffle", &mut refused)
-        {
-            ns.indirection = load_overlay(&ns, &d.join(INDIRECTION_DIR), "noise-shuffle indirection", &mut refused);
-            file.noise_shuffle = Some(ns);
-        }
-        let t64_for_file = t64_dir
-            .as_ref()
-            .or_else(|| (k == (SPRITE_WAVE64_HASH, "compute")).then_some(sprite_t64_dir.as_ref()).flatten())
+        let t64_for_file = (k == (SPRITE_WAVE64_HASH, "compute"))
+            .then_some(sprite_t64_dir.as_ref())
+            .flatten()
             .or_else(|| (k == (TRAIL_WAVE64_HASH, "compute")).then_some(trail_t64_dir.as_ref()).flatten());
         if let Some(d) = t64_for_file
             && let Some(mut t64) = load_overlay(file, d, "tile64", &mut refused)
@@ -2527,7 +2472,6 @@ fn load(path: &Path, bundled: bool) -> Result<(ReplacementKey, File), String> {
         indirection: None,
         quad: None,
         shadow_history: None,
-        noise_shuffle: None,
         tile64: None,
         miss: None,
         is_miss: false,
@@ -4412,11 +4356,6 @@ mod tests {
         assert_eq!(shadow_history_folder_of(Some("1")), Some("shadow-history"));
         assert_eq!(shadow_history_folder_of(Some("strong")), Some("shadow-history-strong"));
         assert_eq!(shadow_history_folder_of(Some("2")), Some("shadow-history-strong"));
-
-        assert!(!noise_shuffle_enabled_for(None));
-        assert!(noise_shuffle_enabled_for(Some("1")));
-        assert!(!tile64_enabled_for(None));
-        assert!(tile64_enabled_for(Some("1")));
     }
 
     #[test]
@@ -4444,7 +4383,6 @@ mod tests {
             indirection: None,
             quad: None,
             shadow_history: None,
-            noise_shuffle: None,
             tile64: None,
             miss: None,
             is_miss: false,
@@ -4459,23 +4397,19 @@ mod tests {
         let mut sh = mk("sh/base.dxil");
         sh.indirection = Some(Box::new(mk("sh/ind/base.dxil")));
         base.shadow_history = Some(Box::new(sh));
-        let mut ns = mk("ns/base.dxil");
-        ns.indirection = Some(Box::new(mk("ns/ind/base.dxil")));
-        base.noise_shuffle = Some(Box::new(ns));
         base.tile64 = Some(Box::new(mk("t64/base.dxil"))); // intentionally no indirection sub-variant
 
-        assert_eq!(path_of(pick_overlay_for(&base, true, false, false, false)), "ind/base.dxil");
-        assert_eq!(path_of(pick_overlay_for(&base, true, true, false, false)), "sh/ind/base.dxil");
-        assert_eq!(path_of(pick_overlay_for(&base, false, true, false, false)), "sh/base.dxil");
-        assert_eq!(path_of(pick_overlay_for(&base, true, false, true, false)), "ns/ind/base.dxil");
+        assert_eq!(path_of(pick_overlay_for(&base, true, false, false)), "ind/base.dxil");
+        assert_eq!(path_of(pick_overlay_for(&base, true, true, false)), "sh/ind/base.dxil");
+        assert_eq!(path_of(pick_overlay_for(&base, false, true, false)), "sh/base.dxil");
         // Missing combined variant must safely fall back to indirection rather than non-indirection.
-        assert_eq!(path_of(pick_overlay_for(&base, true, false, false, true)), "ind/base.dxil");
-        assert_eq!(path_of(pick_overlay_for(&base, false, false, false, true)), "t64/base.dxil");
+        assert_eq!(path_of(pick_overlay_for(&base, true, false, true)), "ind/base.dxil");
+        assert_eq!(path_of(pick_overlay_for(&base, false, false, true)), "t64/base.dxil");
 
         // Shaders that do not use resolve_virt_slot (base.indirection == None) keep working with indirection_on.
         let mut non_ind = mk("plain.dxil");
-        non_ind.noise_shuffle = Some(Box::new(mk("ns/plain.dxil")));
-        assert_eq!(path_of(pick_overlay_for(&non_ind, true, false, true, false)), "ns/plain.dxil");
+        non_ind.tile64 = Some(Box::new(mk("t64/plain.dxil")));
+        assert_eq!(path_of(pick_overlay_for(&non_ind, true, false, true)), "t64/plain.dxil");
     }
 
     #[test]
@@ -4537,7 +4471,6 @@ mod tests {
             indirection: None,
             quad: None,
             shadow_history: None,
-            noise_shuffle: None,
             tile64: None,
             miss: None,
             is_miss: false,
@@ -4792,7 +4725,6 @@ mod tests {
             indirection: None,
             quad: None,
             shadow_history: None,
-            noise_shuffle: None,
             tile64: None,
             miss: None,
             is_miss: false,
@@ -5196,7 +5128,6 @@ mod tests {
             indirection: None,
             quad: None,
             shadow_history: None,
-            noise_shuffle: None,
             tile64: None,
             miss: None,
             is_miss: false,

@@ -9,7 +9,7 @@ use crate::types::{
 };
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct AliasPlanStats {
+pub(crate) struct AliasPlanStats {
     pub placements: Vec<AliasPlacement>,
     pub heap_sizes: Vec<u64>,
     pub unaliased_bytes: u64,
@@ -45,7 +45,7 @@ type BucketItem = (ResourceId, u64, u64, usize, usize, usize, usize, bool, Exclu
 /// lifetimes across concurrent async-compute windows so concurrently executing passes
 /// NEVER alias memory, packs intervals largest-first via greedy interval coloring,
 /// emits exact aliasing barriers, and computes fail-closed full-overwrite clear elision.
-pub fn pack_transient_aliases(
+pub(crate) fn pack_transient_aliases(
     resources: &ResourceArena,
     passes: &[PassNode],
     order: &[usize],

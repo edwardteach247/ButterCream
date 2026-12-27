@@ -1,5 +1,5 @@
-//! The mouse on the title's world map (build 1.0.2.1; RVAs from the
-//! preferred base `0x140000000`), with mouse and keyboard on (not
+//! The mouse on the title's world map (build 1.0.2.1; RVAs live in
+//! `larp_titledb::rvadb::hle::mapmouse`), with mouse and keyboard on (not
 //! `LARP_CONTROLS=pad`; `LARP_MAP_MOUSE=0` turns this part off).
 //!
 //! Ported from Darner (`crates/darner-hle/src/mousehook.rs` and
@@ -31,6 +31,16 @@ use std::sync::{LazyLock, Mutex, MutexGuard};
 use std::time::Instant;
 
 use larp_loader::callhook::{self, Regs};
+use larp_titledb::rvadb::{
+    self,
+    hle::mapmouse::{
+        MAP_ADD_TARGET_DELTA, MAP_BIND_INPUT, MAP_CENTER_CURSOR_SITE, MAP_DTOR_ENTRY,
+        MAP_GET_CAM_SITE, MAP_GET_CAM_TARGET, MAP_HOVER_COORDS_SITE, MAP_HOVER_COORDS_TARGET,
+        MAP_INIT_CURSOR, MAP_INPUT_HANDLER_VTABLE, MAP_MARK_PANNED, MAP_MGR, MAP_MGR_RESET_IDLE,
+        MAP_ON_DRAG_POST, MAP_SCREEN_NORM_TO_WORLD, MAP_SET_CURSOR_ACTIVE, MAP_SET_CURSOR_NORM,
+        MAP_SET_INTERIOR_MODE, MAP_UNBIND_INPUT, MAP_UPDATE_ENTRY, MAP_ZOOM_STEP_PIVOT,
+    },
+};
 use windows_sys::Win32::Foundation::{HWND, RECT};
 use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 
@@ -46,42 +56,21 @@ pub(crate) struct MapPad {
     pub right_trigger: bool,
 }
 
-const PREFERRED: usize = 0x1_4000_0000;
-
-const MAP_MGR: usize = 0x074f_c260;
-const MAP_INPUT_HANDLER_VTABLE: usize = 0x061b_ae50;
-const MAP_UPDATE_ENTRY: usize = 0x0232_2ea0;
 const MAP_UPDATE_PROLOGUE: [u8; 8] = [0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54];
-const MAP_BIND_INPUT: usize = 0x0232_3df0;
 const MAP_BIND_PROLOGUE: [u8; 7] = [0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x40];
-const MAP_UNBIND_INPUT: usize = 0x0232_2a20;
 const MAP_UNBIND_PROLOGUE: [u8; 5] = [0x56, 0x48, 0x83, 0xec, 0x20];
 const MAP_UNBIND_CHECK: [u8; 10] = [0x56, 0x48, 0x83, 0xec, 0x20, 0x48, 0x83, 0x79, 0x48, 0x00];
-const MAP_DTOR_ENTRY: usize = 0x0232_2dc0;
 const MAP_DTOR_PROLOGUE: [u8; 6] = [0x56, 0x57, 0x48, 0x83, 0xec, 0x28];
-const MAP_GET_CAM_SITE: usize = 0x0232_2ec3;
-const MAP_GET_CAM_TARGET: usize = 0x0232_4020;
 const MAP_GET_CAM_OLD: [u8; 5] = [0xE8, 0x58, 0x11, 0x00, 0x00];
-const MAP_CENTER_CURSOR_SITE: usize = 0x0232_3392;
-const MAP_ADD_TARGET_DELTA: usize = 0x022d_aac0;
 const MAP_ADD_TARGET_DELTA_PROLOGUE: [u8; 5] = [0x56, 0x48, 0x83, 0xec, 0x60];
-const MAP_ZOOM_STEP_PIVOT: usize = 0x022d_af20;
 const MAP_ZOOM_STEP_PIVOT_PROLOGUE: [u8; 12] = [0x48, 0x83, 0xec, 0x28, 0x48, 0x83, 0xb9, 0xc0, 0x01, 0x00, 0x00, 0x00];
-const MAP_SCREEN_NORM_TO_WORLD: usize = 0x022d_a8c0;
 const MAP_SCREEN_NORM_TO_WORLD_PROLOGUE: [u8; 8] = [0x56, 0x48, 0x83, 0xec, 0x30, 0x48, 0x89, 0xce];
-const MAP_SET_INTERIOR_MODE: usize = 0x022d_a980;
 const MAP_SET_INTERIOR_MODE_PROLOGUE: [u8; 8] = [0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x20, 0x48];
-const MAP_ON_DRAG_POST: usize = 0x022c_9be0;
 const MAP_ON_DRAG_POST_PROLOGUE: [u8; 8] = [0x56, 0x48, 0x83, 0xec, 0x40, 0xc4, 0xe2, 0x79];
-const MAP_SET_CURSOR_NORM: usize = 0x0232_46d0;
 const MAP_SET_CURSOR_NORM_PROLOGUE: [u8; 8] = [0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x50, 0xc5];
-const MAP_INIT_CURSOR: usize = 0x0232_4060;
 const MAP_INIT_CURSOR_PROLOGUE: [u8; 8] = [0x56, 0x57, 0x48, 0x83, 0xec, 0x48, 0x48, 0x89];
-const MAP_SET_CURSOR_ACTIVE: usize = 0x0232_40c0;
 const MAP_SET_CURSOR_ACTIVE_PROLOGUE: [u8; 8] = [0x48, 0x81, 0xc1, 0x59, 0x01, 0x00, 0x00, 0x45];
-const MAP_MARK_PANNED: usize = 0x0232_4120;
 const MAP_MARK_PANNED_PROLOGUE: [u8; 8] = [0x38, 0x91, 0x5b, 0x01, 0x00, 0x00, 0x75, 0x01];
-const MAP_MGR_RESET_IDLE: usize = 0x022d_dfc0;
 const MAP_MGR_RESET_IDLE_PROLOGUE: [u8; 8] = [0xc7, 0x81, 0xb8, 0x04, 0x00, 0x00, 0x00, 0x00];
 /// The map counts as open while its handler updated this recently.
 const MAP_UPDATE_STALE_US: u64 = 250_000;
@@ -243,7 +232,7 @@ unsafe fn widget_from_holder(holder: u64) -> Option<u64> {
     if !ptr_ok(holder) {
         return None;
     }
-    // SAFETY: a validated widget holder (`0x14530dc70` reads `+0x10`).
+    // SAFETY: a validated widget holder (`RVA 0x0530_dc70` reads `+0x10`).
     let w = unsafe { ((holder + 0x10) as *const u64).read_unaligned() };
     ptr_ok(w).then_some(w)
 }
@@ -253,7 +242,7 @@ unsafe fn is_widget_visible(w: u64) -> bool {
         return false;
     }
     // SAFETY: a validated `fwuiWidget*`: vtable pointer and visibility bytes
-    // as `0x14530e200` and `0x142a2b0b9..0x142a2b0c9` read them.
+    // as `RVA 0x0530_e200` and `RVA 0x02a2_b0b9..0x02a2_b0c9` read them.
     unsafe {
         let vtbl = (w as *const u64).read_unaligned();
         if !ptr_ok(vtbl) {
@@ -269,7 +258,7 @@ unsafe fn is_map_handler_bound(base: usize, handler: u64) -> bool {
     if base == 0 || !ptr_ok(handler) {
         return false;
     }
-    // SAFETY: pointer-validated; vtable `0x1461bae50`, the root behaviour's
+    // SAFETY: pointer-validated; vtable `MAP_INPUT_HANDLER_VTABLE`, the root behaviour's
     // active byte (`+0x3c`) and the live input binding (`+0x48`).
     unsafe {
         if (handler as *const u64).read_unaligned() != (base + MAP_INPUT_HANDLER_VTABLE) as u64 {
@@ -446,14 +435,14 @@ unsafe extern "C" fn map_center_cursor_before(regs: *mut Regs) {
 }
 
 /// Direct Win64 call-site wrapper for `MAP_GET_CAM_SITE`
-/// (`0x142322EC3 -> 0x142324020`): verified 1-arg ABI `(rcx = holder) -> rax`
+/// (`MAP_GET_CAM_SITE -> MAP_GET_CAM_TARGET`): verified 1-arg ABI `(rcx = holder) -> rax`
 /// with no `rdx`/`r8`/`r9`/`xmm0..xmm5`/stack args; keeps balanced `CALL`/`RET`.
 unsafe extern "win64" fn map_get_cam_wrapper(holder: u64) -> u64 {
     let caller = GETTER_CALLER.replace(GetterCaller::NONE);
     let base = BASE.load(Ordering::Acquire);
-    // SAFETY: verified target `0x142324020` with matching 1-GPR Win64 ABI.
+    // SAFETY: verified target `MAP_GET_CAM_TARGET` with matching 1-GPR Win64 ABI.
     let orig: unsafe extern "win64" fn(u64) -> u64 =
-        unsafe { std::mem::transmute(base + MAP_GET_CAM_TARGET) };
+        unsafe { std::mem::transmute(rvadb::resolve_rva(base, MAP_GET_CAM_TARGET)) };
     let cam = unsafe { orig(holder) };
     map_cam_returned(cam, caller);
     cam
@@ -1135,7 +1124,13 @@ pub unsafe fn install(base: usize) {
         && larp_core::NATIVE_OUTPUT.get().is_some()
     {
         // SAFETY: this is a checked call site in the mapped image, before title threads start.
-        if let Err(e) = unsafe { callhook::redirect_call(base + 0x0232_3009, base + 0x0232_4d50, map_hover_coordinates) } {
+        if let Err(e) = unsafe {
+            callhook::redirect_call(
+                rvadb::resolve_rva(base, MAP_HOVER_COORDS_SITE),
+                rvadb::resolve_rva(base, MAP_HOVER_COORDS_TARGET),
+                map_hover_coordinates,
+            )
+        } {
             tracing::warn!(error = %e, "virtual HUD: map hover coordinate hook not placed");
         } else {
             tracing::info!("virtual HUD: map hover coordinate hook installed");
@@ -1202,7 +1197,7 @@ pub unsafe fn install(base: usize) {
             }
         };
     tracing::info!(
-        at = format_args!("{:#x}", PREFERRED + MAP_GET_CAM_SITE),
+        at = format_args!("{:#x}", rvadb::retail_va(MAP_GET_CAM_SITE)),
         zoom_ok,
         raycast_ok,
         helpers_ok,
@@ -1272,14 +1267,14 @@ mod tests {
         cam.0[0x450] = 1; // opening: keep inputs untouched
         let holder = [0_u64, 0, cam.0.as_ptr() as u64];
         let mut handler_a = [0_u64; 10];
-        handler_a[0] = (PREFERRED + MAP_INPUT_HANDLER_VTABLE) as u64;
+        handler_a[0] = rvadb::retail_va(MAP_INPUT_HANDLER_VTABLE) as u64;
         handler_a[0x30 / 8] = holder.as_ptr() as u64;
         handler_a[0x38 / 8] = 1 << 32;
         handler_a[0x48 / 8] = 0x30000;
         let handler_b = handler_a;
 
         let prev_zoom = ZOOM_OK.swap(true, Ordering::Relaxed);
-        BASE.store(PREFERRED, Ordering::Release);
+        BASE.store(rvadb::RETAIL_1_0_2_1_IMAGE_BASE, Ordering::Release);
         // SAFETY: `Regs` is plain integers.
         let mut regs: Regs = unsafe { std::mem::zeroed() };
         regs.rcx = handler_a.as_ptr() as u64;

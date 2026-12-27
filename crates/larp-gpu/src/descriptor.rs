@@ -868,10 +868,10 @@ fn mirror_batch_inner(handles: &[u64], again: bool) {
         }
 
         // Phase 2: parallel lock-free descriptor writes (`CreateSRV` + `keep_shown` + `made`).
-        // Wave D.3: lowered parallel threshold `64 -> 16` so mid-size streaming bursts
-        // offload `CreateShaderResourceView` off `larp-submit`.
-        if resolved.len() >= 64 {
-            crate::host::run_parallel_slice_cfg(&resolved, 64, 16, host::apply_resolved_mirror);
+        // Avoid waking `larp-drain-mirror-*` helpers on small bursts and use coarser
+        // 64-slot work-steal chunks to reduce atomic `fetch_add` steals and tail stalls.
+        if resolved.len() >= 128 {
+            crate::host::run_parallel_slice_cfg(&resolved, 128, 64, host::apply_resolved_mirror);
         } else if !resolved.is_empty() {
             let _retire_batch = host::batch_retire_guard();
             for item in &resolved {
@@ -885,11 +885,11 @@ fn mirror_batch_inner(handles: &[u64], again: bool) {
 
     // Step 3: rare non-registry / buffer / null / uninitialized fallback slots.
     if !fallback.is_empty() {
-        if fallback.len() >= 64 {
+        if fallback.len() >= 128 {
             if again {
-                crate::host::run_parallel_slice_cfg(&fallback, 64, 16, remake_drain_ref);
+                crate::host::run_parallel_slice_cfg(&fallback, 128, 64, remake_drain_ref);
             } else {
-                crate::host::run_parallel_slice_cfg(&fallback, 64, 16, mirror_now_ref);
+                crate::host::run_parallel_slice_cfg(&fallback, 128, 64, mirror_now_ref);
             }
         } else {
             let _retire_batch = (fallback.len() >= 8).then(host::batch_retire_guard);

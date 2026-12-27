@@ -639,32 +639,6 @@ pub(crate) fn forget(resource: usize) {
     release(Block { buffer: k.buffer.clone(), data: k.data, size: k.size });
 }
 
-/// Previews whether [`written`] would schedule any readback copy for `runs`,
-/// without consuming pending `first` copies or changing accounting (`04-jaxe 6a57cb3`).
-pub(crate) fn will_copy(runs: &[Vec<&HostList>]) -> bool {
-    let kepts = kept();
-    if kepts.by_resource.is_empty() {
-        return false;
-    }
-    if !kepts.first.is_empty() {
-        return true;
-    }
-    let mut hit = false;
-    for group in runs {
-        for run in group {
-            run.visit_wrote(|resource, _| {
-                if !hit && kepts.by_resource.contains_key(&resource) {
-                    hit = true;
-                }
-            });
-            if hit {
-                return true;
-            }
-        }
-    }
-    false
-}
-
 /// The buffers to copy behind a submission of `runs`: of each texture the
 /// runs' lists moved into a write state, and each asked for since the last
 /// submission with a host copy already made.
@@ -1057,9 +1031,8 @@ mod water_fallback_tests {
     }
 
     #[test]
-    fn item_pitch_and_rows_ignores_missing_blocks_and_empty_runs_do_not_copy() {
+    fn item_pitch_and_rows_ignores_missing_blocks() {
         assert_eq!(super::item_pitch_and_rows(0), None);
         assert_eq!(super::item_pitch_and_rows(usize::MAX), None);
-        assert!(!super::will_copy(&[]));
     }
 }

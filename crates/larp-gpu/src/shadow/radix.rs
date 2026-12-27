@@ -1186,24 +1186,24 @@ mod tests {
     fn direct_and_split_precedence_spill_and_cross_granule() {
         let h = Harness::new();
         let mut tls = TlsCache::new();
-        let base = 0x0000_2000_0000u64;
+        let origin = 0x0000_2000_0000u64;
 
         // Empty granule miss.
         let ep0 = h.radix.epoch();
         assert!(matches!(
-            h.radix.lookup_with_tls(&mut tls, ep0, base, base + 16),
+            h.radix.lookup_with_tls(&mut tls, ep0, origin, origin + 16),
             FastLookup::Miss { empty_granule: true }
         ));
         assert!(matches!(
-            h.radix.check_held_with_tls(&mut tls, ep0, base, base + 16),
+            h.radix.check_held_with_tls(&mut tls, ep0, origin, origin + 16),
             FastViewExtent::EmptyGranule
         ));
 
         // Single direct entry spanning 3 granules.
-        let p_outer = Arc::new(TestPayload { id: 1, start: base, end: base + 3 * GRANULE_SIZE });
+        let p_outer = Arc::new(TestPayload { id: 1, start: origin, end: origin + 3 * GRANULE_SIZE });
         h.insert(1, p_outer.start, p_outer.end, Some(Arc::clone(&p_outer)), false);
         let ep1 = h.radix.epoch();
-        match h.radix.lookup_with_tls(&mut tls, ep1, base + GRANULE_SIZE, base + GRANULE_SIZE + 64) {
+        match h.radix.lookup_with_tls(&mut tls, ep1, origin + GRANULE_SIZE, origin + GRANULE_SIZE + 64) {
             FastLookup::Hit { copy, has_object: false, is_direct: true } => {
                 assert!(Arc::ptr_eq(&copy, &p_outer));
             }
@@ -1213,7 +1213,7 @@ mod tests {
         // Insert 5 overlapping entries in granule 0 to force SmallRuns inline -> spilled transition.
         let mut payloads = Vec::new();
         for i in 0..5u64 {
-            let s = base + 0x100 * (i + 1);
+            let s = origin + 0x100 * (i + 1);
             let e = s + 0x400;
             let p = Arc::new(TestPayload { id: 10 + i, start: s, end: e });
             h.insert(10 + i as usize, s, e, Some(Arc::clone(&p)), false);
@@ -1221,18 +1221,18 @@ mod tests {
         }
         let ep2 = h.radix.epoch();
         // Query inside highest-start inner entry -> must win with `is_direct == false`.
-        let q = base + 0x520;
+        let q = origin + 0x520;
         match h.radix.lookup_with_tls(&mut tls, ep2, q, q + 0x20) {
             FastLookup::Hit { copy, is_direct: false, .. } => assert_eq!(copy.id, 14),
             _ => panic!("expected split Hit on highest-precedence inner entry"),
         }
         // Query past inner entries in granule 0 -> falls back to outer entry (id 1).
-        match h.radix.lookup_with_tls(&mut tls, ep2, base + 0x1000, base + 0x1020) {
+        match h.radix.lookup_with_tls(&mut tls, ep2, origin + 0x1000, origin + 0x1020) {
             FastLookup::Hit { copy, is_direct: false, .. } => assert_eq!(copy.id, 1),
             _ => panic!("expected split Hit on outer entry"),
         }
         // Granule 1 remains direct!
-        match h.radix.lookup_with_tls(&mut tls, ep2, base + GRANULE_SIZE + 0x20, base + GRANULE_SIZE + 0x40) {
+        match h.radix.lookup_with_tls(&mut tls, ep2, origin + GRANULE_SIZE + 0x20, origin + GRANULE_SIZE + 0x40) {
             FastLookup::Hit { copy, is_direct: true, .. } => assert_eq!(copy.id, 1),
             _ => panic!("granule 1 should remain TAG_DIRECT"),
         }

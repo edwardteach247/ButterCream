@@ -286,7 +286,22 @@ struct PendingClear {
 // SAFETY: D3D12 resources are free-threaded.
 unsafe impl Send for PendingClear {}
 
+/// Placed/aliased/pooled RT or DS texture awaiting a one-time birth
+/// `DiscardResource` on `PreBatch` (`UNDEFINED -> RT/DSW` + `FLAG_DISCARD` ->
+/// `DiscardResource` -> initial layout) so first-use `CopyTextureRegion` /
+/// `CopyResource` never triggers D3D12 `id=1422` (`CREATE_NOT_ZEROED`).
+struct PendingBirthDiscard {
+    texture: ID3D12Resource,
+    layout: u32,
+    flags: u32,
+    legacy_state: Option<D3D12_RESOURCE_STATES>,
+}
+
+// SAFETY: D3D12 resources are free-threaded.
+unsafe impl Send for PendingBirthDiscard {}
+
 static PENDING_RT_CLEARS: Mutex<Vec<PendingClear>> = Mutex::new(Vec::new());
+static PENDING_BIRTH_DISCARDS: Mutex<Vec<PendingBirthDiscard>> = Mutex::new(Vec::new());
 static HAS_PENDING: AtomicBool = AtomicBool::new(false);
 
 struct ClearRtvHeap {
@@ -332,19 +347,147 @@ fn enqueue_clear(texture: &ID3D12Resource, plain: &D3D12_RESOURCE_DESC, layout: 
         format: plain.Format,
         array_size: plain.DepthOrArraySize,
     });
-    HAS_PENDING.store(true, Ordering::Release);
+    drop(q);
+    HAS_PENDING.store(true, Ordering::SeqCst);
 }
 
-/// Lock-free fast check: true iff any newly placed render targets await
-/// discard + clear before the next GPU submission uses them.
+/// Enqueues a one-time birth `DiscardResource` on `PreBatch` (`UNDEFINED ->
+/// RT/DSW` with `FLAG_DISCARD` -> `DiscardResource` -> `layout`) for an
+/// Enhanced-Barrier placed/aliased/pooled RT/DS texture (`id=1422`).
+/// Returns `false` if `layout` cannot be reached on a DIRECT command list.
+pub(crate) fn enqueue_birth_discard(texture: &ID3D12Resource, flags: u32, layout: u32) -> bool {
+    let undef = D3D12_BARRIER_LAYOUT_UNDEFINED.0 as u32;
+    if layout != undef && !direct_layout(layout) {
+        return false;
+    }
+    let mut q = PENDING_BIRTH_DISCARDS.lock().unwrap_or_else(|e| e.into_inner());
+    q.push(PendingBirthDiscard {
+        texture: texture.clone(),
+        layout,
+        flags,
+        legacy_state: None,
+    });
+    drop(q);
+    HAS_PENDING.store(true, Ordering::SeqCst);
+    true
+}
+
+/// Enqueues a one-time birth `DiscardResource` on `PreBatch` for a legacy
+/// `CreatePlacedResource` RT/DS texture (`texheap::texture` / `placed_host_texture`).
+/// Textures created in `COMMON` use Enhanced Barriers; textures created in any
+/// other legacy state use legacy `ResourceBarrier` to avoid `id=1350`.
+pub(crate) fn enqueue_birth_discard_legacy(
+    texture: &ID3D12Resource,
+    flags: u32,
+    state: D3D12_RESOURCE_STATES,
+) -> bool {
+    let (layout, legacy_state) = if state == D3D12_RESOURCE_STATE_COMMON {
+        (D3D12_BARRIER_LAYOUT_COMMON.0 as u32, None)
+    } else {
+        (D3D12_BARRIER_LAYOUT_COMMON.0 as u32, Some(state))
+    };
+    let mut q = PENDING_BIRTH_DISCARDS.lock().unwrap_or_else(|e| e.into_inner());
+    q.push(PendingBirthDiscard {
+        texture: texture.clone(),
+        layout,
+        flags,
+        legacy_state,
+    });
+    drop(q);
+    HAS_PENDING.store(true, Ordering::SeqCst);
+    true
+}
+
+/// Returns a D3D12-valid `(SyncAfter, AccessAfter)` pair for transitioning a
+/// freshly birth-discarded RT/DS texture back to its initial `layout` on
+/// `PreBatch` (avoiding `SYNC_NONE` `id=1417` if the same submission immediately
+/// copies into or reads the texture).
+fn post_discard_sync_access(
+    layout: D3D12_BARRIER_LAYOUT,
+    is_depth: bool,
+    deny_srv: bool,
+) -> (D3D12_BARRIER_SYNC, D3D12_BARRIER_ACCESS) {
+    match layout {
+        D3D12_BARRIER_LAYOUT_COMMON | D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_COMMON => {
+            (D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_ACCESS_COMMON)
+        }
+        D3D12_BARRIER_LAYOUT_GENERIC_READ => {
+            if deny_srv {
+                (D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_ACCESS_COPY_SOURCE)
+            } else {
+                (
+                    D3D12_BARRIER_SYNC_ALL_SHADING | D3D12_BARRIER_SYNC_COPY,
+                    D3D12_BARRIER_ACCESS_SHADER_RESOURCE | D3D12_BARRIER_ACCESS_COPY_SOURCE,
+                )
+            }
+        }
+        D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_GENERIC_READ => {
+            let mut sync = D3D12_BARRIER_SYNC_COPY;
+            let mut access = D3D12_BARRIER_ACCESS_COPY_SOURCE;
+            if !deny_srv {
+                sync |= D3D12_BARRIER_SYNC_ALL_SHADING;
+                access |= D3D12_BARRIER_ACCESS_SHADER_RESOURCE;
+            }
+            if is_depth {
+                sync |= D3D12_BARRIER_SYNC_DEPTH_STENCIL;
+                access |= D3D12_BARRIER_ACCESS_DEPTH_STENCIL_READ;
+            }
+            (sync, access)
+        }
+        D3D12_BARRIER_LAYOUT_RENDER_TARGET => (
+            D3D12_BARRIER_SYNC_RENDER_TARGET,
+            D3D12_BARRIER_ACCESS_RENDER_TARGET,
+        ),
+        D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS
+        | D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_UNORDERED_ACCESS => (
+            D3D12_BARRIER_SYNC_ALL_SHADING | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW,
+            D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+        ),
+        D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE => (
+            D3D12_BARRIER_SYNC_DEPTH_STENCIL,
+            D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE,
+        ),
+        D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_READ => (
+            D3D12_BARRIER_SYNC_DEPTH_STENCIL,
+            D3D12_BARRIER_ACCESS_DEPTH_STENCIL_READ,
+        ),
+        D3D12_BARRIER_LAYOUT_SHADER_RESOURCE
+        | D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_SHADER_RESOURCE => (
+            D3D12_BARRIER_SYNC_ALL_SHADING,
+            D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+        ),
+        D3D12_BARRIER_LAYOUT_COPY_SOURCE | D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_COPY_SOURCE => {
+            (D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_ACCESS_COPY_SOURCE)
+        }
+        D3D12_BARRIER_LAYOUT_COPY_DEST | D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_COPY_DEST => {
+            (D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_ACCESS_COPY_DEST)
+        }
+        D3D12_BARRIER_LAYOUT_RESOLVE_SOURCE => (
+            D3D12_BARRIER_SYNC_RESOLVE,
+            D3D12_BARRIER_ACCESS_RESOLVE_SOURCE,
+        ),
+        D3D12_BARRIER_LAYOUT_RESOLVE_DEST => (
+            D3D12_BARRIER_SYNC_RESOLVE,
+            D3D12_BARRIER_ACCESS_RESOLVE_DEST,
+        ),
+        D3D12_BARRIER_LAYOUT_SHADING_RATE_SOURCE => (
+            D3D12_BARRIER_SYNC_PIXEL_SHADING,
+            D3D12_BARRIER_ACCESS_SHADING_RATE_SOURCE,
+        ),
+        _ => (D3D12_BARRIER_SYNC_NONE, D3D12_BARRIER_ACCESS_NO_ACCESS),
+    }
+}
+
+/// Lock-free fast check: true iff any newly placed render targets or placed/aliased
+/// RT/DS textures await birth discard/clear before the next GPU submission uses them.
 #[inline]
 pub(crate) fn has_pending() -> bool {
     HAS_PENDING.load(Ordering::Acquire)
 }
 
-/// Drains all pending placed-RT discard+clear operations directly into `list7`
-/// (the submission's `PreBatch` command list on `GRAPHICS`), appending the
-/// cleared textures to `retain` so they stay alive until that submission finishes.
+/// Drains all pending birth-discard and placed-RT discard+clear operations directly
+/// into `list7` (the submission's `PreBatch` command list on `GRAPHICS`), appending
+/// the initialized textures to `retain` so they stay alive until that submission finishes.
 pub(crate) fn drain_into(
     host: &crate::host::Host,
     list7: &ID3D12GraphicsCommandList7,
@@ -353,19 +496,173 @@ pub(crate) fn drain_into(
     if !HAS_PENDING.load(Ordering::Acquire) {
         return 0;
     }
-    let items = {
-        let mut q = PENDING_RT_CLEARS.lock().unwrap_or_else(|e| e.into_inner());
-        HAS_PENDING.store(false, Ordering::Release);
-        if q.is_empty() {
-            return 0;
-        }
+    // Dekker clear before taking both queues so any concurrent push re-arms HAS_PENDING.
+    HAS_PENDING.store(false, Ordering::SeqCst);
+    let discards = {
+        let mut q = PENDING_BIRTH_DISCARDS.lock().unwrap_or_else(|e| e.into_inner());
         std::mem::take(&mut *q)
     };
+    let items = {
+        let mut q = PENDING_RT_CLEARS.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *q)
+    };
+    if discards.is_empty() && items.is_empty() {
+        return 0;
+    }
     let began = Instant::now();
+    let mut total_count = 0usize;
+
+    // 1. Placed/aliased/pooled RT/DS birth DiscardResource (`id=1422`, no RTV heap needed).
+    if !discards.is_empty() {
+        let mut enhanced_pre = Vec::new();
+        let mut enhanced_post = Vec::new();
+        let mut enhanced_textures: Vec<&ID3D12Resource> = Vec::new();
+        let mut legacy_pre: Vec<D3D12_RESOURCE_BARRIER> = Vec::new();
+        let mut legacy_post: Vec<D3D12_RESOURCE_BARRIER> = Vec::new();
+        let mut legacy_textures: Vec<&ID3D12Resource> = Vec::new();
+
+        for d in &discards {
+            let is_depth = (d.flags & 2) != 0;
+            let deny_srv = (d.flags & 8) != 0;
+            if let Some(st) = d.legacy_state {
+                let target_state = if is_depth {
+                    D3D12_RESOURCE_STATE_DEPTH_WRITE
+                } else {
+                    D3D12_RESOURCE_STATE_RENDER_TARGET
+                };
+                if st != target_state {
+                    legacy_pre.push(D3D12_RESOURCE_BARRIER {
+                        Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                            Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                                // SAFETY: borrowed; `retain` keeps `d.texture` alive until GPU completion.
+                                pResource: unsafe { std::mem::transmute_copy(&d.texture) },
+                                Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                StateBefore: st,
+                                StateAfter: target_state,
+                            }),
+                        },
+                    });
+                    legacy_post.push(D3D12_RESOURCE_BARRIER {
+                        Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                            Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                                // SAFETY: borrowed; `retain` keeps `d.texture` alive until GPU completion.
+                                pResource: unsafe { std::mem::transmute_copy(&d.texture) },
+                                Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                StateBefore: target_state,
+                                StateAfter: st,
+                            }),
+                        },
+                    });
+                }
+                legacy_textures.push(&d.texture);
+            } else {
+                let (target, sync, access) = if is_depth {
+                    (
+                        D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE,
+                        D3D12_BARRIER_SYNC_DEPTH_STENCIL,
+                        D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE,
+                    )
+                } else {
+                    (
+                        D3D12_BARRIER_LAYOUT_RENDER_TARGET,
+                        D3D12_BARRIER_SYNC_RENDER_TARGET,
+                        D3D12_BARRIER_ACCESS_RENDER_TARGET,
+                    )
+                };
+                enhanced_pre.push(D3D12_TEXTURE_BARRIER {
+                    SyncBefore: D3D12_BARRIER_SYNC_NONE,
+                    SyncAfter: sync,
+                    AccessBefore: D3D12_BARRIER_ACCESS_NO_ACCESS,
+                    AccessAfter: access,
+                    LayoutBefore: D3D12_BARRIER_LAYOUT_UNDEFINED,
+                    LayoutAfter: target,
+                    // SAFETY: borrowed; `retain` keeps `d.texture` alive until GPU completion.
+                    pResource: unsafe { std::mem::transmute_copy(&d.texture) },
+                    Subresources: D3D12_BARRIER_SUBRESOURCE_RANGE {
+                        IndexOrFirstMipLevel: u32::MAX,
+                        ..Default::default()
+                    },
+                    Flags: D3D12_TEXTURE_BARRIER_FLAG_DISCARD,
+                });
+                enhanced_textures.push(&d.texture);
+                let undef = D3D12_BARRIER_LAYOUT_UNDEFINED.0 as u32;
+                if d.layout != target.0 as u32 && d.layout != undef {
+                    let after_layout = D3D12_BARRIER_LAYOUT(d.layout as i32);
+                    let (after_sync, after_access) =
+                        post_discard_sync_access(after_layout, is_depth, deny_srv);
+                    enhanced_post.push(D3D12_TEXTURE_BARRIER {
+                        SyncBefore: sync,
+                        SyncAfter: after_sync,
+                        AccessBefore: access,
+                        AccessAfter: after_access,
+                        LayoutBefore: target,
+                        LayoutAfter: after_layout,
+                        // SAFETY: borrowed; `retain` keeps `d.texture` alive until GPU completion.
+                        pResource: unsafe { std::mem::transmute_copy(&d.texture) },
+                        Subresources: D3D12_BARRIER_SUBRESOURCE_RANGE {
+                            IndexOrFirstMipLevel: u32::MAX,
+                            ..Default::default()
+                        },
+                        Flags: Default::default(),
+                    });
+                }
+            }
+        }
+
+        // SAFETY: open DIRECT `list7`; all discarded textures are pushed to `retain`.
+        unsafe {
+            if !enhanced_pre.is_empty() {
+                let pre_group = D3D12_BARRIER_GROUP {
+                    Type: D3D12_BARRIER_TYPE_TEXTURE,
+                    NumBarriers: enhanced_pre.len() as u32,
+                    Anonymous: D3D12_BARRIER_GROUP_0 {
+                        pTextureBarriers: enhanced_pre.as_ptr(),
+                    },
+                };
+                list7.Barrier(&[pre_group]);
+                for tex in enhanced_textures {
+                    list7.DiscardResource(tex, None);
+                }
+                if !enhanced_post.is_empty() {
+                    let post_group = D3D12_BARRIER_GROUP {
+                        Type: D3D12_BARRIER_TYPE_TEXTURE,
+                        NumBarriers: enhanced_post.len() as u32,
+                        Anonymous: D3D12_BARRIER_GROUP_0 {
+                            pTextureBarriers: enhanced_post.as_ptr(),
+                        },
+                    };
+                    list7.Barrier(&[post_group]);
+                }
+            }
+            if !legacy_textures.is_empty() {
+                if !legacy_pre.is_empty() {
+                    list7.ResourceBarrier(&legacy_pre);
+                }
+                for tex in legacy_textures {
+                    list7.DiscardResource(tex, None);
+                }
+                if !legacy_post.is_empty() {
+                    list7.ResourceBarrier(&legacy_post);
+                }
+            }
+        }
+        total_count += discards.len();
+        for d in discards {
+            retain.push(d.texture);
+        }
+    }
+
+    if items.is_empty() {
+        return total_count;
+    }
     let count = items.len();
     let mut heap_guard = CLEAR_RTV_HEAP.lock().unwrap_or_else(|e| e.into_inner());
     let Some(Ok(rtv)) = heap_guard.as_mut() else {
-        return 0;
+        return total_count;
     };
     let target = D3D12_BARRIER_LAYOUT_RENDER_TARGET;
     let (none, rt) = (
@@ -465,7 +762,7 @@ pub(crate) fn drain_into(
     let us = began.elapsed().as_micros() as u64;
     COUNTS[INIT_US].fetch_add(us, Relaxed);
     COUNTS[INIT_US_MAX].fetch_max(us, Relaxed);
-    count
+    total_count + count
 }
 
 /// Once a second: with the switch on, what was placed, when it changed, at
@@ -608,5 +905,42 @@ mod tests {
         // Non-NVIDIA stays off by default, unless explicitly set =1.
         assert!(!decide_enabled(None, true, false, false, false).0);
         assert!(decide_enabled(Some("1"), false, false, false, false).0);
+    }
+
+    #[test]
+    fn post_discard_sync_access_matches_layout_without_sync_none_hazards() {
+        assert_eq!(
+            post_discard_sync_access(D3D12_BARRIER_LAYOUT_COMMON, false, false),
+            (D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_ACCESS_COMMON)
+        );
+        assert_eq!(
+            post_discard_sync_access(D3D12_BARRIER_LAYOUT_COPY_DEST, false, false),
+            (D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_ACCESS_COPY_DEST)
+        );
+        assert_eq!(
+            post_discard_sync_access(D3D12_BARRIER_LAYOUT_COPY_SOURCE, true, true),
+            (D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_ACCESS_COPY_SOURCE)
+        );
+        assert_eq!(
+            post_discard_sync_access(D3D12_BARRIER_LAYOUT_SHADER_RESOURCE, false, false),
+            (
+                D3D12_BARRIER_SYNC_ALL_SHADING,
+                D3D12_BARRIER_ACCESS_SHADER_RESOURCE
+            )
+        );
+        assert_eq!(
+            post_discard_sync_access(D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_READ, true, false),
+            (
+                D3D12_BARRIER_SYNC_DEPTH_STENCIL,
+                D3D12_BARRIER_ACCESS_DEPTH_STENCIL_READ
+            )
+        );
+        assert_eq!(
+            post_discard_sync_access(D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_GENERIC_READ, true, true),
+            (
+                D3D12_BARRIER_SYNC_COPY | D3D12_BARRIER_SYNC_DEPTH_STENCIL,
+                D3D12_BARRIER_ACCESS_COPY_SOURCE | D3D12_BARRIER_ACCESS_DEPTH_STENCIL_READ
+            )
+        );
     }
 }

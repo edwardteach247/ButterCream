@@ -43,6 +43,7 @@ static MANUAL_BASE: AtomicUsize = AtomicUsize::new(0);
 static MANUAL_END: AtomicUsize = AtomicUsize::new(0);
 static MANUAL_GRANULARITY: AtomicUsize = AtomicUsize::new(4096);
 static MANUAL_LARGE_PAGES: AtomicBool = AtomicBool::new(false);
+static MANUAL_PLACEHOLDER_MAPPED: AtomicBool = AtomicBool::new(false);
 static LP_RANGE_START: AtomicUsize = AtomicUsize::new(0);
 static LP_RANGE_END: AtomicUsize = AtomicUsize::new(0);
 static LP_GRANULARITY: AtomicUsize = AtomicUsize::new(2 << 20);
@@ -62,7 +63,7 @@ static MAPPED_IMAGE_BASES: [AtomicUsize; MAX_MAPPED_IMAGES] =
 static MAPPED_IMAGE_ENDS: [AtomicUsize; MAX_MAPPED_IMAGES] =
     [const { AtomicUsize::new(0) }; MAX_MAPPED_IMAGES];
 
-fn register_mapped_image(base: usize, size: usize) {
+pub(crate) fn register_mapped_image(base: usize, size: usize) {
     if base <= SLOT_BUSY || size == 0 {
         return;
     }
@@ -86,7 +87,7 @@ fn register_mapped_image(base: usize, size: usize) {
     );
 }
 
-fn unregister_mapped_image(base: usize) {
+pub(crate) fn unregister_mapped_image(base: usize) {
     if base <= SLOT_BUSY {
         return;
     }
@@ -124,6 +125,36 @@ pub(crate) fn in_mapped_image(at: u64) -> bool {
         }
     }
     false
+}
+
+/// Returns the true mapped byte extent recorded for `base` by `larp-loader`
+/// (before any clean-room in-memory `OptionalHeader.SizeOfImage` restoration
+/// for retail `.asi`/`VISE` compatibility), or `None` if `base` is untracked.
+/// Lock-free and safe to query during relocation/header scans.
+#[inline]
+pub(crate) fn mapped_image_size(base: usize) -> Option<usize> {
+    if base <= SLOT_BUSY {
+        return None;
+    }
+    for i in 0..MAX_MAPPED_IMAGES {
+        if MAPPED_IMAGE_BASES[i].load(Ordering::Acquire) == base {
+            let end = MAPPED_IMAGE_ENDS[i].load(Ordering::Acquire);
+            return end.checked_sub(base).filter(|&len| len > 0);
+        }
+    }
+    None
+}
+
+/// Returns `true` iff `at` lies inside our active `VirtualAlloc2` +
+/// `CreateFileMappingW(SEC_LARGE_PAGES)` + `MapViewOfFile3(MEM_REPLACE_PLACEHOLDER)`
+/// large-page view (which Windows reports with `VirtualQuery().Type == MEM_MAPPED`).
+/// Lock-free and VEH-safe.
+#[inline]
+pub(crate) fn in_placeholder_large_page(at: u64) -> bool {
+    let Ok(addr) = usize::try_from(at) else {
+        return false;
+    };
+    MANUAL_PLACEHOLDER_MAPPED.load(Ordering::Acquire) && is_large_page_image(addr)
 }
 
 /// Pure predicate for `protect_for_patch` on `MEM_LARGE_PAGES` spans where
@@ -310,6 +341,9 @@ struct ManualMapping {
 const PLACEHOLDER_GRAIN: usize = 64 * 1024;
 /// Trailing stub slab reserved for placeholder-remapped images (`256 KiB`, 4 x `64 KiB`).
 const PLACEHOLDER_STUB_SLAB_BYTES: usize = 256 * 1024;
+/// `MapViewOfFile3` flags required to atomically replace a `2 MiB`-aligned placeholder
+/// with a `SEC_LARGE_PAGES` view backed by real `2 MiB` large pages on Windows 10 1703+ / 11.
+const PLACEHOLDER_LARGE_PAGE_MAP_FLAGS: u32 = MEM_REPLACE_PLACEHOLDER | MEM_LARGE_PAGES;
 
 /// Selects the target `2 MiB`-aligned pure-RX span for in-place placeholder
 /// `SEC_LARGE_PAGES` remapping:
@@ -543,21 +577,42 @@ pub struct BindReport {
     pub missing: Vec<MissingImport>,
 }
 
-fn large_pages_enabled() -> bool {
-    let raw = std::env::var("LARP_LARGE_PAGES").ok();
-    match raw.as_deref().map(str::trim) {
-        Some("0" | "false" | "off" | "no" | "FALSE" | "OFF" | "NO") => false,
-        Some("1" | "true" | "on" | "yes" | "TRUE" | "ON" | "YES") => true,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LargePageMode {
+    Off,
+    FullThenPlaceholder,
+    PlaceholderOnly,
+}
+
+fn parse_large_page_mode(raw: Option<&str>, viper_compat: bool) -> LargePageMode {
+    match raw.map(str::trim) {
+        Some("0" | "false" | "off" | "no" | "FALSE" | "OFF" | "NO") => LargePageMode::Off,
+        Some("placeholder" | "PLACEHOLDER" | "texthot" | "TEXTHOT") => {
+            LargePageMode::PlaceholderOnly
+        }
+        Some("1" | "true" | "on" | "yes" | "TRUE" | "ON" | "YES" | "full" | "FULL" | "auto" | "AUTO") => {
+            LargePageMode::FullThenPlaceholder
+        }
         _ => {
-            if crate::viper_compat_active() {
-                tracing::info!(
-                    "V3-2.4 2 MiB MEM_LARGE_PAGES deferred for VIper compatibility (upstream v0.3.12 VirtualProtect 87 on 2 MiB pages; VIPER_OFF=1 or LARP_VIPER_COMPAT=0 restores)"
-                );
-                return false;
+            if viper_compat {
+                LargePageMode::Off
+            } else {
+                LargePageMode::FullThenPlaceholder
             }
-            true
         }
     }
+}
+
+fn large_pages_mode() -> LargePageMode {
+    let raw = std::env::var("LARP_LARGE_PAGES").ok();
+    let viper = crate::viper_compat_active();
+    let mode = parse_large_page_mode(raw.as_deref(), viper);
+    if raw.is_none() && viper && mode == LargePageMode::Off {
+        tracing::info!(
+            "V3-2.4 2 MiB MEM_LARGE_PAGES deferred for VIper compatibility (upstream v0.3.12 VirtualProtect 87 on 2 MiB pages; VIPER_OFF=1 or LARP_VIPER_COMPAT=0 restores, or LARP_LARGE_PAGES=placeholder for .texthot-only)"
+        );
+    }
+    mode
 }
 
 fn manual_map_test_enabled() -> bool {
@@ -824,16 +879,18 @@ unsafe fn replace_private_placeholder(addr: usize, len: usize) -> Result<()> {
 
 /// Maps the guest PE inside a `2 MiB`-aligned `VirtualAlloc2(MEM_RESERVE_PLACEHOLDER)`
 /// reservation and remaps `.texthot` (or an interior `2 MiB`-aligned `.text` window)
-/// in place using `CreateFileMappingW(SEC_LARGE_PAGES)` + `MapViewOfFile3(MEM_REPLACE_PLACEHOLDER)`
-/// so `backing_base == source_va` at the exact target RVA.
+/// in place using `CreateFileMappingW(SEC_LARGE_PAGES)` +
+/// `MapViewOfFile3(MEM_REPLACE_PLACEHOLDER | MEM_LARGE_PAGES)` so
+/// `backing_base == source_va` at the exact target RVA.
 ///
-/// Only runs when `SeLockMemoryPrivilege` is already enabled (read-only `TOKEN_QUERY`;
-/// ZERO privilege or OS security mutations). Uses `4 KiB` private pages for prefix/suffix
-/// ranges outside the large-page span so partial large-page backing succeeds even when
-/// physical RAM is too fragmented for a single contiguous `180+ MiB` `MEM_LARGE_PAGES` alloc.
+/// Only runs when `SeLockMemoryPrivilege` is present in the current process token
+/// (enabling an already-assigned token privilege if needed; ZERO OS security policy
+/// mutations). Uses `4 KiB` private pages for prefix/suffix ranges outside the
+/// large-page span so partial large-page backing succeeds even when physical RAM
+/// is too fragmented for a single contiguous `180+ MiB` `MEM_LARGE_PAGES` alloc.
 fn try_load_placeholder_large_pages(prepared: &PreparedImage, path: PathBuf) -> Result<LoadedImage> {
     if !has_enabled_lock_memory_privilege() {
-        bail!("SeLockMemoryPrivilege not enabled in process token (read-only check)");
+        enable_lock_memory_privilege()?;
     }
     let lp_grain = unsafe { GetLargePageMinimum() };
     if lp_grain != (2 << 20) {
@@ -995,7 +1052,7 @@ fn try_load_placeholder_large_pages(prepared: &PreparedImage, path: PathBuf) -> 
             hot_va as *const c_void,
             0,
             splits.lp_len,
-            MEM_REPLACE_PLACEHOLDER,
+            PLACEHOLDER_LARGE_PAGE_MAP_FLAGS,
             PAGE_EXECUTE_READWRITE,
             std::ptr::null_mut(),
             0,
@@ -1048,6 +1105,7 @@ fn try_load_placeholder_large_pages(prepared: &PreparedImage, path: PathBuf) -> 
     LP_RANGE_END.store(hot_va + splits.lp_len, Ordering::Relaxed);
     LP_GRANULARITY.store(lp_grain, Ordering::Relaxed);
     MANUAL_LARGE_PAGES.store(true, Ordering::Relaxed);
+    MANUAL_PLACEHOLDER_MAPPED.store(true, Ordering::Release);
     MANUAL_FINALIZED.store(false, Ordering::Release);
     let stub_slab_base = base + image_alloc_size;
     STUB_SLAB_CUR.store(stub_slab_base, Ordering::Relaxed);
@@ -1059,6 +1117,7 @@ fn try_load_placeholder_large_pages(prepared: &PreparedImage, path: PathBuf) -> 
         LP_RANGE_START.store(0, Ordering::Release);
         LP_RANGE_END.store(0, Ordering::Release);
         MANUAL_LARGE_PAGES.store(false, Ordering::Release);
+        MANUAL_PLACEHOLDER_MAPPED.store(false, Ordering::Release);
         STUB_SLAB_CUR.store(0, Ordering::Release);
         STUB_SLAB_END.store(0, Ordering::Release);
         return Err(e);
@@ -1190,6 +1249,7 @@ fn try_load_manual(prepared: &PreparedImage, path: PathBuf, want_large_pages: bo
         LP_RANGE_END.store(0, Ordering::Relaxed);
     }
     MANUAL_LARGE_PAGES.store(want_large_pages, Ordering::Relaxed);
+    MANUAL_PLACEHOLDER_MAPPED.store(false, Ordering::Release);
     MANUAL_FINALIZED.store(false, Ordering::Release);
     let stub_slab_base = base + image_alloc_size;
     STUB_SLAB_CUR.store(stub_slab_base, Ordering::Relaxed);
@@ -1260,20 +1320,34 @@ pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
                 Ok(loaded) => return Ok(loaded),
                 Err(e) => tracing::warn!(error = %e, "LARP_MANUAL_MAP_TEST failed; falling back to LoadLibraryExW"),
             }
-        } else if large_pages_enabled() {
-            match try_load_manual(prepared, path.clone(), true) {
-                Ok(loaded) => return Ok(loaded),
-                Err(e) => {
-                    tracing::info!(
-                        reason = %e,
-                        "V3-2.4 full 2 MiB MEM_LARGE_PAGES unavailable; trying placeholder SEC_LARGE_PAGES remap"
-                    );
+        } else {
+            match large_pages_mode() {
+                LargePageMode::Off => {}
+                LargePageMode::PlaceholderOnly => {
                     match try_load_placeholder_large_pages(prepared, path.clone()) {
                         Ok(loaded) => return Ok(loaded),
                         Err(pe) => tracing::info!(
                             reason = %pe,
                             "NS3-4.1 placeholder SEC_LARGE_PAGES remap unavailable; falling back cleanly to 4 KiB LoadLibraryExW"
                         ),
+                    }
+                }
+                LargePageMode::FullThenPlaceholder => {
+                    match try_load_manual(prepared, path.clone(), true) {
+                        Ok(loaded) => return Ok(loaded),
+                        Err(e) => {
+                            tracing::info!(
+                                reason = %e,
+                                "V3-2.4 full 2 MiB MEM_LARGE_PAGES unavailable; trying placeholder SEC_LARGE_PAGES remap"
+                            );
+                            match try_load_placeholder_large_pages(prepared, path.clone()) {
+                                Ok(loaded) => return Ok(loaded),
+                                Err(pe) => tracing::info!(
+                                    reason = %pe,
+                                    "NS3-4.1 placeholder SEC_LARGE_PAGES remap unavailable; falling back cleanly to 4 KiB LoadLibraryExW"
+                                ),
+                            }
+                        }
                     }
                 }
             }
@@ -1512,7 +1586,7 @@ impl LoadedImage {
     }
 
     /// Bytes remapped in place via `VirtualAlloc2(MEM_RESERVE_PLACEHOLDER)` +
-    /// `CreateFileMappingW(SEC_LARGE_PAGES)` + `MapViewOfFile3(MEM_REPLACE_PLACEHOLDER)`.
+    /// `CreateFileMappingW(SEC_LARGE_PAGES)` + `MapViewOfFile3(MEM_REPLACE_PLACEHOLDER | MEM_LARGE_PAGES)`.
     pub fn placeholder_mapped_bytes(&self) -> usize {
         self.manual
             .as_ref()
@@ -1520,51 +1594,45 @@ impl LoadedImage {
             .map_or(0, |p| p.lp_len)
     }
 
+    /// Returns the exact mapped `(start_va, len_bytes)` backed by `2 MiB` large pages,
+    /// or `None` when the image was mapped onto standard `4 KiB` pages.
+    pub fn large_page_span(&self) -> Option<(usize, usize)> {
+        let m = self.manual.as_ref()?;
+        if !m.large_pages {
+            return None;
+        }
+        if let Some(p) = &m.placeholder {
+            Some((self.base().wrapping_add(p.lp_rva), p.lp_len))
+        } else {
+            Some((self.base(), m.total_alloc_size))
+        }
+    }
+
+    /// Returns `true` iff `[va .. va + len)` lies completely within this image's
+    /// active `2 MiB` large-page span.
+    pub fn is_range_large_page(&self, va: usize, len: usize) -> bool {
+        let Some((start, span_len)) = self.large_page_span() else {
+            return false;
+        };
+        if len == 0 || va == 0 {
+            return false;
+        }
+        let Some(end) = va.checked_add(len) else {
+            return false;
+        };
+        let Some(span_end) = start.checked_add(span_len) else {
+            return false;
+        };
+        va >= start && end <= span_end
+    }
+
     /// Clean-room restoration of the mapped PE32+ `OptionalHeader.SizeOfImage`
     /// field (offset `0x38`) back to the retail `1.0.2.1` value so `.asi` / `VISE`
     /// plugins recognize the BOLT-optimized executable while ButterCream's Rust
     /// `self.info.size_of_image` continues bounding `.pdata2` and `.texthot`.
     pub fn restore_size_of_image_header(&self, retail_size_of_image: u32) -> bool {
-        let base = self.base();
-        if base == 0 {
-            return false;
-        }
-        // SAFETY: `base` points to a mapped PE32+ header of at least `0x1000` bytes.
-        let hdr_view = unsafe { std::slice::from_raw_parts(base as *const u8, 0x1000) };
-        let Some((soi_off, current_soi, size_of_headers)) = locate_pe32plus_size_of_image(hdr_view)
-        else {
-            return false;
-        };
-        if !should_restore_size_of_image(current_soi, retail_size_of_image, size_of_headers) {
-            return false;
-        }
-        let soi_addr = base + soi_off;
-        let mut old = 0u32;
-        // SAFETY: `soi_addr..soi_addr+4` lies inside the mapped PE header.
-        if !unsafe { protect_for_patch(soi_addr, 4, PAGE_READWRITE, &mut old) } {
-            tracing::warn!(
-                addr = format_args!("{soi_addr:#x}"),
-                error = %std::io::Error::last_os_error(),
-                "NS3-4.1 restore_size_of_image_header: protect_for_patch failed"
-            );
-            return false;
-        }
-        let ptr = soi_addr as *mut u32;
-        // SAFETY: writable 4-byte PE header field inside current process image.
-        let verified = unsafe {
-            ptr.write_unaligned(retail_size_of_image);
-            ptr.read_unaligned() == retail_size_of_image
-        };
-        // SAFETY: restores the prior protection saved by `protect_for_patch`.
-        unsafe { restore_after_patch(soi_addr, 4, old) };
-        if verified {
-            tracing::info!(
-                previous_soi = format_args!("{current_soi:#x}"),
-                retail_soi = format_args!("{retail_size_of_image:#x}"),
-                "NS3-4.1 restored in-memory OptionalHeader.SizeOfImage for retail mod compat"
-            );
-        }
-        verified
+        // SAFETY: `self.base()` is a mapped PE32+ image owned by `LoadedImage`.
+        unsafe { restore_size_of_image_at_base(self.base(), retail_size_of_image) }
     }
 
     /// `true` when manually mapped (either `2 MiB MEM_LARGE_PAGES` or `LARP_MANUAL_MAP_TEST`).
@@ -2046,6 +2114,7 @@ impl LoadedImage {
                 LP_RANGE_START.store(0, Ordering::Release);
                 LP_RANGE_END.store(0, Ordering::Release);
                 MANUAL_LARGE_PAGES.store(false, Ordering::Release);
+                MANUAL_PLACEHOLDER_MAPPED.store(false, Ordering::Release);
                 MANUAL_FINALIZED.store(false, Ordering::Release);
                 STUB_SLAB_CUR.store(0, Ordering::Release);
                 STUB_SLAB_END.store(0, Ordering::Release);
@@ -2062,6 +2131,55 @@ impl LoadedImage {
         // SAFETY: guaranteed by the caller.
         unsafe { FreeLibrary(self.module) };
     }
+}
+
+/// Restores the in-memory PE32+ `OptionalHeader.SizeOfImage` field at `base`
+/// back to `retail_size_of_image` (clean-room `NS3-4.1` invariant for `.asi` /
+/// `VISE` mod compatibility) using `protect_for_patch` / `restore_after_patch`.
+///
+/// # Safety
+/// `base` must be `0` or point to a mapped readable PE32+ image header of at
+/// least `0x1000` bytes.
+pub unsafe fn restore_size_of_image_at_base(base: usize, retail_size_of_image: u32) -> bool {
+    if base == 0 {
+        return false;
+    }
+    // SAFETY: caller guarantees `base` points to a mapped PE32+ header of at least `0x1000` bytes.
+    let hdr_view = unsafe { std::slice::from_raw_parts(base as *const u8, 0x1000) };
+    let Some((soi_off, current_soi, size_of_headers)) = locate_pe32plus_size_of_image(hdr_view)
+    else {
+        return false;
+    };
+    if !should_restore_size_of_image(current_soi, retail_size_of_image, size_of_headers) {
+        return false;
+    }
+    let soi_addr = base + soi_off;
+    let mut old = 0u32;
+    // SAFETY: `soi_addr..soi_addr+4` lies inside the mapped PE header.
+    if !unsafe { protect_for_patch(soi_addr, 4, PAGE_READWRITE, &mut old) } {
+        tracing::warn!(
+            addr = format_args!("{soi_addr:#x}"),
+            error = %std::io::Error::last_os_error(),
+            "NS3-4.1 restore_size_of_image_header: protect_for_patch failed"
+        );
+        return false;
+    }
+    let ptr = soi_addr as *mut u32;
+    // SAFETY: writable 4-byte PE header field inside current process image.
+    let verified = unsafe {
+        ptr.write_unaligned(retail_size_of_image);
+        ptr.read_unaligned() == retail_size_of_image
+    };
+    // SAFETY: restores the prior protection saved by `protect_for_patch`.
+    unsafe { restore_after_patch(soi_addr, 4, old) };
+    if verified {
+        tracing::info!(
+            previous_soi = format_args!("{current_soi:#x}"),
+            retail_soi = format_args!("{retail_size_of_image:#x}"),
+            "NS3-4.1 restored in-memory OptionalHeader.SizeOfImage for retail mod compat"
+        );
+    }
+    verified
 }
 
 /// Why an address in an image could not be used for a hook.
@@ -2148,6 +2266,11 @@ mod tests {
         register_mapped_image(base_a, size_a);
         register_mapped_image(base_b, size_b);
 
+        assert_eq!(mapped_image_size(base_a), Some(size_a));
+        assert_eq!(mapped_image_size(base_b), Some(size_b));
+        assert_eq!(mapped_image_size(0), None);
+        assert_eq!(mapped_image_size(1), None);
+
         assert!(!in_mapped_image((base_a - 1) as u64));
         assert!(in_mapped_image(base_a as u64));
         assert!(in_mapped_image((base_a + 0x55B_1811) as u64));
@@ -2160,10 +2283,12 @@ mod tests {
         assert!(!in_mapped_image(u64::MAX));
 
         unregister_mapped_image(base_a);
+        assert_eq!(mapped_image_size(base_a), None);
         assert!(!in_mapped_image((base_a + 0x1000) as u64));
         assert!(in_mapped_image((base_b + 0x1000) as u64));
 
         unregister_mapped_image(base_b);
+        assert_eq!(mapped_image_size(base_b), None);
         assert!(!in_mapped_image((base_b + 0x1000) as u64));
     }
 
@@ -2290,5 +2415,177 @@ mod tests {
         assert!(!addr_in_range(0x1_4000_1000, 0x1_4B20_0000, 0x1_4B60_0000));
         assert!(!addr_in_range(0x1_4B60_0000, 0x1_4B20_0000, 0x1_4B60_0000));
         assert!(!addr_in_range(0x1_4B20_0000, 0, 0x1_4B60_0000));
+    }
+
+    #[test]
+    fn placeholder_large_page_map_flags_and_mode_parsing() {
+        assert_eq!(
+            PLACEHOLDER_LARGE_PAGE_MAP_FLAGS,
+            MEM_REPLACE_PLACEHOLDER | MEM_LARGE_PAGES
+        );
+        assert_eq!(parse_large_page_mode(Some("0"), false), LargePageMode::Off);
+        assert_eq!(parse_large_page_mode(Some("off"), false), LargePageMode::Off);
+        assert_eq!(
+            parse_large_page_mode(Some("placeholder"), true),
+            LargePageMode::PlaceholderOnly
+        );
+        assert_eq!(
+            parse_large_page_mode(Some("texthot"), false),
+            LargePageMode::PlaceholderOnly
+        );
+        assert_eq!(
+            parse_large_page_mode(Some("1"), true),
+            LargePageMode::FullThenPlaceholder
+        );
+        assert_eq!(parse_large_page_mode(None, true), LargePageMode::Off);
+        assert_eq!(
+            parse_large_page_mode(None, false),
+            LargePageMode::FullThenPlaceholder
+        );
+    }
+
+    #[test]
+    fn live_win32_placeholder_split_map_view_and_release_exact_va() {
+        // Exercises the exact Windows 10/11 VirtualAlloc2(MEM_RESERVE_PLACEHOLDER) ->
+        // VirtualFree(MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) -> replace_private_placeholder ->
+        // CreateFileMappingW -> MapViewOfFile3(MEM_REPLACE_PLACEHOLDER) -> release_placeholder_pieces
+        // pipeline at 64 KiB granularity (runs cleanly on unprivileged hosts without SeLockMemoryPrivilege).
+        let grain = PLACEHOLDER_GRAIN;
+        let total = 3 * grain;
+        let splits = compute_placeholder_splits(total, grain, grain, grain).unwrap();
+        let proc = unsafe { GetCurrentProcess() };
+
+        let mem = unsafe {
+            VirtualAlloc2(
+                proc,
+                std::ptr::null(),
+                total,
+                MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+                PAGE_NOACCESS,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        assert!(!mem.is_null(), "VirtualAlloc2(MEM_RESERVE_PLACEHOLDER) failed");
+        let base = mem as usize;
+        let mut guard = PlaceholderGuard {
+            base,
+            splits,
+            prefix_split_done: false,
+            suffix_split_done: false,
+            lp_mapped: false,
+            armed: true,
+        };
+
+        assert_ne!(
+            unsafe {
+                VirtualFree(
+                    base as *mut c_void,
+                    splits.prefix_len,
+                    MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER,
+                )
+            },
+            0
+        );
+        guard.prefix_split_done = true;
+
+        let hot_va = base + splits.lp_rva;
+        assert_ne!(
+            unsafe {
+                VirtualFree(
+                    hot_va as *mut c_void,
+                    splits.lp_len,
+                    MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER,
+                )
+            },
+            0
+        );
+        guard.suffix_split_done = true;
+
+        unsafe {
+            replace_private_placeholder(base, splits.prefix_len).expect("prefix replace");
+            replace_private_placeholder(base + splits.suffix_rva, splits.suffix_len)
+                .expect("suffix replace");
+        }
+
+        let section = unsafe {
+            CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                std::ptr::null(),
+                PAGE_EXECUTE_READWRITE | SEC_COMMIT,
+                0,
+                splits.lp_len as u32,
+                std::ptr::null(),
+            )
+        };
+        assert!(!section.is_null(), "CreateFileMappingW failed");
+        let mapped = unsafe {
+            MapViewOfFile3(
+                section,
+                proc,
+                hot_va as *const c_void,
+                0,
+                splits.lp_len,
+                MEM_REPLACE_PLACEHOLDER,
+                PAGE_EXECUTE_READWRITE,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        unsafe { CloseHandle(section) };
+        assert_eq!(
+            mapped.Value as usize, hot_va,
+            "MapViewOfFile3 must land at exact target RVA (backing_base == source_va)"
+        );
+        guard.lp_mapped = true;
+
+        // Verify contiguous writes/reads across prefix, mapped section, and suffix.
+        unsafe {
+            *(base as *mut u32) = 0x1122_3344;
+            *(hot_va as *mut u32) = 0xAABB_CCDD;
+            *((base + splits.suffix_rva) as *mut u32) = 0x5566_7788;
+            assert_eq!(*(base as *const u32), 0x1122_3344);
+            assert_eq!(*(hot_va as *const u32), 0xAABB_CCDD);
+            assert_eq!(*((base + splits.suffix_rva) as *const u32), 0x5566_7788);
+        }
+        drop(guard);
+    }
+
+    #[test]
+    fn live_win32_restore_size_of_image_at_base_updates_readonly_header_and_restores_protect() {
+        let page = unsafe {
+            VirtualAlloc(std::ptr::null(), 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
+        };
+        assert!(!page.is_null());
+        let base = page as usize;
+        let opt = 0x80usize + 24;
+        unsafe {
+            let buf = std::slice::from_raw_parts_mut(base as *mut u8, 0x1000);
+            buf[0..2].copy_from_slice(b"MZ");
+            buf[0x3C..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+            buf[0x80..0x84].copy_from_slice(b"PE\0\0");
+            buf[opt..opt + 2].copy_from_slice(&0x020Bu16.to_le_bytes());
+            buf[opt + 56..opt + 60].copy_from_slice(&0x0B60_0000u32.to_le_bytes());
+            buf[opt + 60..opt + 64].copy_from_slice(&0x1000u32.to_le_bytes());
+            // Seal the PE header page read-only exactly as `LoadLibraryExW` does.
+            let mut old = 0u32;
+            assert_ne!(VirtualProtect(page, 0x1000, PAGE_READONLY, &mut old), 0);
+
+            assert!(restore_size_of_image_at_base(base, 0x0B06_D000));
+            let after = ((base + opt + 56) as *const u32).read_unaligned();
+            assert_eq!(after, 0x0B06_D000);
+
+            // Page protection must be restored to PAGE_READONLY.
+            let mut mbi: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+            assert_ne!(
+                VirtualQuery(page, &mut mbi, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()),
+                0
+            );
+            assert_eq!(mbi.Protect & 0xFF, PAGE_READONLY);
+
+            // Second restore is an idempotent no-op.
+            assert!(!restore_size_of_image_at_base(base, 0x0B06_D000));
+            assert_ne!(VirtualFree(page, 0, MEM_RELEASE), 0);
+        }
     }
 }

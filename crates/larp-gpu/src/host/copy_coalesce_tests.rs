@@ -49,6 +49,7 @@ fn can_coalesce_batch_signal_rejects_stream_and_waited_jobs() {
     let frame_tiles = CopyJob::FrameTiles {
         ops: Vec::new(),
         wait_tiles_fence: 0,
+        wait_gfx_fence: 0,
         signal_copy_val: 2,
     };
     assert!(!can_coalesce_batch_signal(&frame_tiles));

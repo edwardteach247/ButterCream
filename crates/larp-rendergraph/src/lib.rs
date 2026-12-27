@@ -6,25 +6,21 @@
 //! `COMPUTE` windows, transient resource interval aliasing, and full-overwrite clear
 //! elision) in `<80 µs` steady-state (`<50 ms` cold offline CI).
 
-pub mod alias;
-pub mod arena;
-pub mod async_compute;
-pub mod barriers;
-pub mod bridge;
+mod alias;
+mod arena;
+mod async_compute;
+mod barriers;
+mod bridge;
 pub mod cluster;
-pub mod null_gpu;
+mod null_gpu;
 pub mod trace;
-pub mod types;
+mod types;
 
-pub use alias::AliasPlanStats;
-pub use arena::{BitSet, FlatIdMap, PassArena, ResourceArena};
-pub use async_compute::{AsyncCostModel, AsyncPlanStats};
-pub use barriers::{BarrierSolveStats, solve_barriers, split_pair_legal};
-pub use bridge::{
-    BridgeSolver, global_barrier_copy_common_safe, null_uav_to_global_barrier,
-    solve_segment_bridges,
-};
-pub use cluster::{ClusterResult, cluster_passes, count_subchsw, passes_have_dependency};
+pub use arena::{PassArena, ResourceArena};
+pub use async_compute::AsyncCostModel;
+pub use barriers::split_pair_legal;
+pub use bridge::{BridgeSolver, global_barrier_copy_common_safe};
+pub use cluster::{ClusterResult, cluster_passes, count_subchsw};
 pub use null_gpu::{HazardError, NullGpuBackend, ScheduleMetrics};
 pub use trace::{TraceError, decode_trace, encode_trace};
 pub use types::*;
@@ -108,13 +104,6 @@ impl FrameGraph {
         id
     }
 
-    pub fn set_exclusion(&mut self, id: ResourceId, reason: ExclusionReason) {
-        if let Some(desc) = self.resources.get_mut(&id) {
-            desc.exclusion = reason;
-            desc.can_alias = reason == ExclusionReason::None;
-        }
-    }
-
     pub fn add_pass(&mut self, mut pass: PassNode) -> PassId {
         let id = PassId(self.next_pass);
         self.next_pass += 1;
@@ -134,12 +123,12 @@ impl FrameGraph {
         self.passes.iter_mut().find(|p| p.id == id)
     }
 
-    pub fn insert_resource(&mut self, desc: ResourceDesc) {
+    pub(crate) fn insert_resource(&mut self, desc: ResourceDesc) {
         self.next_res = self.next_res.max(desc.id.0.saturating_add(1));
         self.resources.insert(desc.id, desc);
     }
 
-    pub fn insert_pass(&mut self, pass: PassNode) {
+    pub(crate) fn insert_pass(&mut self, pass: PassNode) {
         self.next_pass = self.next_pass.max(pass.id.0.saturating_add(1));
         self.passes.push(pass);
     }
@@ -149,7 +138,7 @@ impl FrameGraph {
     pub fn compile(&self, cfg: &ScheduleConfig) -> Result<CompiledSchedule, CompileError> {
         // Validate resource references and uniqueness up front via a flat dense map
         // (avoids oversized bitsets if sparse high `PassId`s appear in decoded traces).
-        let mut seen_passes: FlatIdMap<()> = FlatIdMap::with_capacity(self.passes.len());
+        let mut seen_passes: arena::FlatIdMap<()> = arena::FlatIdMap::with_capacity(self.passes.len());
         for p in &self.passes {
             if seen_passes.insert(p.id.0, ()).is_some() {
                 return Err(CompileError::DuplicatePassId(p.id));
@@ -217,7 +206,7 @@ impl FrameGraph {
                 cfg.async_cost_model,
             )
         } else {
-            AsyncPlanStats::default()
+            async_compute::AsyncPlanStats::default()
         };
 
         // 3. Universal transient alias interval coloring + full-overwrite clear elision.
@@ -232,7 +221,7 @@ impl FrameGraph {
                 cfg.unified_tier2_heap,
             )
         } else {
-            AliasPlanStats::default()
+            alias::AliasPlanStats::default()
         };
 
         // 4. Global Enhanced Barrier + `SYNC_SPLIT` solver (run AFTER aliasing so

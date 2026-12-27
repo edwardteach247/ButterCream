@@ -309,7 +309,8 @@ pub(crate) fn note(key: &str, record: &Record, shaders: &[Arc<Shader>]) {
         if !prewarm_hashes.is_empty() {
             prewarm_hashes.sort_unstable();
             prewarm_hashes.dedup();
-            let _ = super::make::queue_stream_prewarm(&prewarm_hashes);
+            let self_key = CompactKey16::parse(key).0;
+            let _ = super::make::queue_stream_prewarm_excluding(&prewarm_hashes, Some(self_key));
         }
     }
 }
@@ -1182,6 +1183,10 @@ pub(crate) fn shaders_file_path() -> Option<std::sync::Arc<Path>> {
     super::blobs::dir().map(|dir| std::sync::Arc::from(dir.join(SHADERS_FILE).into_boxed_path()))
 }
 
+pub(crate) fn pipelines_file_path() -> Option<std::sync::Arc<Path>> {
+    super::blobs::dir().map(|dir| std::sync::Arc::from(dir.join(FILE).into_boxed_path()))
+}
+
 /// First 8 bytes of a BLAKE3 digest as big-endian `u64`, matching the 16
 /// lowercase hex digits of `Shader::hash` without heap allocation.
 #[inline]
@@ -1234,6 +1239,7 @@ impl<'a> ListedShaders<'a> {
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn resolve(&mut self, stage: &'static str, short: &str) -> Option<Arc<Shader>> {
         if short.len() != 16 || !short.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
             return None;
@@ -1643,6 +1649,7 @@ pub(crate) struct Listed {
     /// Stage and container hash, as `Shader` has them.
     pub(crate) shaders: Vec<(&'static str, String)>,
     /// A stream's subobjects, type and data; `None` if it was no stream.
+    #[cfg(test)]
     state: Option<Vec<(u32, Vec<u8>)>>,
 }
 
@@ -1713,6 +1720,7 @@ pub(crate) fn prepare_at<'a>(bytes: &'a [u8], entry: &PipelineIdxEntry) -> Optio
     prepare_listed_body(bytes.get(start..end)?)
 }
 
+#[cfg(test)]
 impl Listed {
     fn graphics_raw(&self) -> Option<GraphicsState> {
         let mut graphics = GraphicsState::default();
@@ -1793,6 +1801,7 @@ fn listed(body: &[u8]) -> Option<Listed> {
         let stage = *STAGES.get(usize::from(at.u8()?))?;
         shaders.push((stage, format!("{:016x}", at.u64()?)));
     }
+    #[cfg(test)]
     let state = match at.u8()? {
         0 => None,
         _ => {
@@ -1805,7 +1814,22 @@ fn listed(body: &[u8]) -> Option<Listed> {
             Some(state)
         }
     };
-    Some(Listed { shaders, state })
+    #[cfg(not(test))]
+    match at.u8()? {
+        0 => {}
+        _ => {
+            while !at.0.is_empty() {
+                let _kind = at.u32()?;
+                let len = at.u32()? as usize;
+                let _ = at.bytes(len)?;
+            }
+        }
+    }
+    Some(Listed {
+        shaders,
+        #[cfg(test)]
+        state,
+    })
 }
 
 /// Visits each valid recipe in file order, returning the append boundary.
@@ -1879,7 +1903,7 @@ fn valid_listed(body: &[u8]) -> bool {
 }
 
 /// Zero-alloc decoder for one record body (borrows subobject stream bytes).
-fn prepare_listed_body(body: &[u8]) -> Option<PreparedListed<'_>> {
+pub(crate) fn prepare_listed_body(body: &[u8]) -> Option<PreparedListed<'_>> {
     let mut at = Reader(body);
     let count = usize::from(at.u8()?);
     if count > 8 {

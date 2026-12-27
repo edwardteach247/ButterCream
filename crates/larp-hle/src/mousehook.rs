@@ -6,9 +6,9 @@
 //! TrustNo1, trustno1/Darner): the look hook and the radial
 //! wheel check.
 //!
-//! Hooks `look_pull` (`0x140e4e3d0`), the one consumer that fills the
-//! `LookInputBlock` `(dHeading, dPitch)` radian deltas for both of the
-//! title's look cameras. When it returns, the raw mouse motion since the last
+//! Hooks `look_pull` (`rvadb::hle::mousehook::LOOK_PULL`), the one consumer
+//! that fills the `LookInputBlock` `(dHeading, dPitch)` radian deltas for both
+//! of the title's look cameras. When it returns, the raw mouse motion since the last
 //! call, times the sensitivity and the title's own zoom scale (`[block +
 //! 0x30]`, `[block + 0x34]`), is added to the deltas `[block + 0x00]`
 //! (heading) and `[block + 0x04]` (pitch): no stick, no dead zone, no
@@ -21,23 +21,19 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize,
 use std::sync::{LazyLock, Mutex};
 use std::time::Instant;
 
+use larp_titledb::rvadb::{
+    self,
+    hle::mousehook::{
+        ENGINE_FRAME, ENGINE_TIME_MS, FOV_PUBLISH_CALL, FOV_PUBLISH_TARGET, HUD_STD_STATE_VFN,
+        LOCAL_PLAYER, LOOK_PULL, MENU_PAUSE, SYS_PAUSE, UI_FRONTEND_ACTIVE, UI_HUD_MGR, USER_PAUSE,
+    },
+};
+
 use crate::modules::gameinput::mouse;
 
 pub(crate) mod linearlook;
 
-const PREFERRED: usize = 0x1_4000_0000;
-const LOOK_PULL: usize = 0x00e4_e3d0;
 const LOOK_PULL_PROLOGUE: [u8; 8] = [0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53];
-
-const ENGINE_TIME_MS: usize = 0x0abb_ef40;
-const ENGINE_FRAME: usize = 0x0abb_ef44;
-const UI_FRONTEND_ACTIVE: usize = 0x0984_8c01;
-const USER_PAUSE: usize = 0x0abb_e2e0;
-const MENU_PAUSE: usize = 0x0abb_e2e1;
-const SYS_PAUSE: usize = 0x0744_6278;
-const LOCAL_PLAYER: usize = 0x0ab5_6e38;
-const UI_HUD_MGR: usize = 0x0999_abd8;
-const HUD_STD_STATE_VFN: usize = 0x04df_8430;
 
 const HUD_QUICK_SELECT: u32 = 0x2c79_0e9c; // joaat("hud_quick_select"): weapon / equipment / radio wheel
 const HUD_PAUSE_MENU: u32 = 0x01c4_6ad2; // joaat("pause_menu")
@@ -46,8 +42,6 @@ const HUD_CELLPHONE: u32 = 0xc44a_10d7; // joaat("cellphone") (`51-larp-battlema
 const HUD_PHONE: u32 = 0x515f_8e76; // joaat("phone") (`51-larp-battlemage 6cd5fbf`)
 
 /// Opt-in camera FOV handoff hook (`LARP_FOV_ZOOM=1`, `57-larp-more-better` PR #25 `e747ec0`).
-const FOV_PUBLISH_CALL: usize = 0x00c6_cb20;
-const FOV_PUBLISH_TARGET: usize = 0x00f5_1cb0;
 const FOV_PUBLISH_LEA_RCX: [u8; 8] = [0x48, 0x8d, 0x8c, 0x24, 0xd0, 0x01, 0x00, 0x00];
 const CAM_FRAME_FOV_OFF: usize = 0x50;
 
@@ -431,7 +425,7 @@ unsafe extern "system" fn look_detour(block: u64, arg2: u64, arg3: u64, arg4: u6
 }
 
 /// Zeroes the heading/pitch deltas and "looked lately" fields of a live
-/// `LookInputBlock` returned by `LOOK_PULL` (`0x140e4e3d0`), leaving zoom
+/// `LookInputBlock` returned by `LOOK_PULL`, leaving zoom
 /// scales (`+0x30`/`+0x34`) and timestamp (`+0x90`) untouched.
 ///
 /// # Safety
@@ -853,7 +847,7 @@ pub unsafe fn install(base: usize) {
         )
     } {
         Ok(()) => tracing::info!(
-            at = format_args!("{:#x}", PREFERRED + LOOK_PULL),
+            at = format_args!("{:#x}", rvadb::retail_va(LOOK_PULL)),
             radians_per_count = *CAMERA_SENS,
             "mouse camera: direct 1:1 camera hook installed (LARP_MOUSE_CAMERA=direct, RSB-safe detour)"
         ),
@@ -893,8 +887,8 @@ mod turn_callback_tests {
     fn read_engine_frame_rejects_null_low_and_truncated_images() {
         assert_eq!(read_engine_frame(0, 0x0B00_0000), None);
         assert_eq!(read_engine_frame(0x1000, 0x0B00_0000), None);
-        assert_eq!(read_engine_frame(PREFERRED, ENGINE_FRAME), None);
-        assert_eq!(read_engine_frame(PREFERRED, ENGINE_FRAME + 3), None);
+        assert_eq!(read_engine_frame(rvadb::RETAIL_1_0_2_1_IMAGE_BASE, ENGINE_FRAME), None);
+        assert_eq!(read_engine_frame(rvadb::RETAIL_1_0_2_1_IMAGE_BASE, ENGINE_FRAME + 3), None);
         assert_eq!(read_engine_frame(usize::MAX - 0x10, 0x0B00_0000), None);
     }
 

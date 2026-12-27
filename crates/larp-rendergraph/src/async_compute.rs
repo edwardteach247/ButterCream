@@ -16,6 +16,12 @@ pub struct AsyncCostModel {
     pub min_window_gpu_us: u32,
     /// Estimated round-trip cross-queue fork+join fence overhead (microseconds).
     pub fence_overhead_us: u32,
+    /// When `true`, allows pure-`COMPUTE` micro-submissions (e.g. `subrender_beside`
+    /// `0x5C43` compute lists, `CS_UpdateParticles`, RT BLAS builds, `gpu_decomp`)
+    /// that overlap concurrent in-flight `GRAPHICS` submissions across queue submits
+    /// to form verified [`AsyncComputeWindow`]s even when zero `Graphics` passes
+    /// sit inside the same micro-submit (`NS3-3.2`).
+    pub allow_cross_submit_overlap: bool,
 }
 
 impl Default for AsyncCostModel {
@@ -24,12 +30,26 @@ impl Default for AsyncCostModel {
             min_dispatches: 3,
             min_window_gpu_us: 120,
             fence_overhead_us: 45,
+            allow_cross_submit_overlap: false,
         }
     }
 }
 
+/// True for proven disjoint heavy compute passes (`CS_UpdateParticles`, RT BLAS
+/// builds, `gpu_decomp`, and `subrender_beside` `0x5C43` non-lighting compute work)
+/// eligible for `D3D12_COMMAND_LIST_TYPE_COMPUTE` async windows (`NS3-3.2`).
+#[inline]
+fn is_proven_heavy_async_pass(name: &str) -> bool {
+    name.contains("UpdateParticles")
+        || name.contains("BLAS")
+        || name.contains("RtBuild")
+        || name.contains("GpuDecomp")
+        || name.contains("gpu_decomp")
+        || name.contains("BesideAsync")
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct AsyncPlanStats {
+pub(crate) struct AsyncPlanStats {
     pub windows: Vec<AsyncComputeWindow>,
     pub async_compute_passes: usize,
     pub blocked_cost_model: usize,
@@ -38,7 +58,7 @@ pub struct AsyncPlanStats {
 
 /// Identifies legal async-compute windows in `scheduled`, updates queue/fence edges
 /// in place, and returns all planned windows and cost-model / dependency rejections.
-pub fn plan_async_compute_windows(
+pub(crate) fn plan_async_compute_windows(
     passes: &[PassNode],
     order: &[usize],
     scheduled: &mut [ScheduledPass],
@@ -46,10 +66,13 @@ pub fn plan_async_compute_windows(
 ) -> AsyncPlanStats {
     let n = scheduled.len();
     let mut stats = AsyncPlanStats::default();
-    if n < 2 {
+    if n == 0 || (n < 2 && !cost.allow_cross_submit_overlap) {
         return stats;
     }
 
+    let has_any_graphics = order
+        .iter()
+        .any(|&idx| passes[idx].kind == PassKind::Graphics);
     let mut next_fence_id = 1u32;
     let mut i = 0usize;
     while i < n {
@@ -71,12 +94,21 @@ pub fn plan_async_compute_windows(
         let end = i - 1;
 
         // Check for an adjacent independent graphics region after (or before) this
-        // compute run to overlap against.
-        let overlap_range = find_independent_graphics_overlap(passes, order, start, end);
-        let Some((ov_start, ov_end)) = overlap_range else {
-            stats.blocked_dependency += end - start + 1;
-            continue;
-        };
+        // compute run to overlap against. When `allow_cross_submit_overlap` is set
+        // and the micro-submission contains zero `Graphics` passes (pure `COMPUTE`
+        // queue work overlapping concurrent in-flight `GRAPHICS` submissions),
+        // treat `[start..=end]` as a verified cross-submit async compute window.
+        let (ov_start, ov_end, cross_submit) =
+            match find_independent_graphics_overlap(passes, order, start, end) {
+                Some((s, e)) => (s, e, false),
+                None if cost.allow_cross_submit_overlap && !has_any_graphics => {
+                    (start, end, true)
+                }
+                None => {
+                    stats.blocked_dependency += end - start + 1;
+                    continue;
+                }
+            };
 
         let dispatch_count: u32 = (start..=end)
             .map(|s| passes[order[s]].dispatch_count)
@@ -84,15 +116,26 @@ pub fn plan_async_compute_windows(
         let estimated_gpu_us: u32 = (start..=end)
             .map(|s| passes[order[s]].estimated_gpu_us)
             .sum();
-        let gfx_overlap_us: u32 = (ov_start..=ov_end)
-            .map(|s| passes[order[s]].estimated_gpu_us)
-            .sum();
+        let has_proven_heavy = (start..=end)
+            .any(|s| is_proven_heavy_async_pass(&passes[order[s]].name));
+        let gfx_overlap_us: u32 = if cross_submit {
+            estimated_gpu_us
+        } else {
+            (ov_start..=ov_end)
+                .map(|s| passes[order[s]].estimated_gpu_us)
+                .sum()
+        };
         let expected_overlap_us = estimated_gpu_us.min(gfx_overlap_us);
+        let eff_min_dispatches = if has_proven_heavy {
+            1
+        } else {
+            cost.min_dispatches
+        };
 
         // Cost-model gate: keep tiny or fence-dominated compute windows on `DIRECT`.
-        if dispatch_count < cost.min_dispatches
+        if dispatch_count < eff_min_dispatches
             || estimated_gpu_us < cost.min_window_gpu_us
-            || expected_overlap_us <= cost.fence_overhead_us
+            || (!cross_submit && expected_overlap_us <= cost.fence_overhead_us)
         {
             stats.blocked_cost_model += end - start + 1;
             continue;
@@ -102,31 +145,30 @@ pub fn plan_async_compute_windows(
         let fork_fence_id = next_fence_id;
         let join_fence_id = next_fence_id + 1;
         next_fence_id += 2;
-        let is_backward = ov_end < start;
+        let is_backward = !cross_submit && ov_end < start;
 
-        // Fork edge:
-        // - Forward overlap (`ov_start > end`): pass immediately before `start` signals;
-        //   compute window waits.
-        // - Backward overlap (`ov_end < start`): pass immediately before `ov_start` signals;
-        //   compute window waits so it executes concurrently with `ov_start..=ov_end`.
-        let fork_signal_slot = if is_backward {
-            ov_start.checked_sub(1)
-        } else {
-            start.checked_sub(1)
-        };
-        if let Some(sig_slot) = fork_signal_slot {
-            scheduled[sig_slot].post_fences.push(FenceOp {
-                fence_id: fork_fence_id,
-                signal_queue: scheduled[sig_slot].queue,
-                wait_queue: PassKind::Compute,
-                is_signal: true,
-            });
-            scheduled[start].pre_fences.push(FenceOp {
-                fence_id: fork_fence_id,
-                signal_queue: scheduled[sig_slot].queue,
-                wait_queue: PassKind::Compute,
-                is_signal: false,
-            });
+        // Fork edge (only emitted for intra-submit graphics<->compute windows;
+        // cross-submit windows synchronize via Host::order queue fences).
+        if !cross_submit {
+            let fork_signal_slot = if is_backward {
+                ov_start.checked_sub(1)
+            } else {
+                start.checked_sub(1)
+            };
+            if let Some(sig_slot) = fork_signal_slot {
+                scheduled[sig_slot].post_fences.push(FenceOp {
+                    fence_id: fork_fence_id,
+                    signal_queue: scheduled[sig_slot].queue,
+                    wait_queue: PassKind::Compute,
+                    is_signal: true,
+                });
+                scheduled[start].pre_fences.push(FenceOp {
+                    fence_id: fork_fence_id,
+                    signal_queue: scheduled[sig_slot].queue,
+                    wait_queue: PassKind::Compute,
+                    is_signal: false,
+                });
+            }
         }
 
         for slot in &mut scheduled[start..=end] {
@@ -134,26 +176,28 @@ pub fn plan_async_compute_windows(
             slot.async_window = Some(window_id);
         }
 
-        // Join edge: last compute pass signals; first pass AFTER the overlapped region
-        // waits so compute genuinely overlaps graphics on the async queue!
-        let join_wait_slot = if is_backward {
-            end + 1
-        } else {
-            (ov_end + 1).min(n - 1)
-        };
-        if join_wait_slot < n && join_wait_slot > end {
-            scheduled[end].post_fences.push(FenceOp {
-                fence_id: join_fence_id,
-                signal_queue: PassKind::Compute,
-                wait_queue: PassKind::Graphics,
-                is_signal: true,
-            });
-            scheduled[join_wait_slot].pre_fences.push(FenceOp {
-                fence_id: join_fence_id,
-                signal_queue: PassKind::Compute,
-                wait_queue: PassKind::Graphics,
-                is_signal: false,
-            });
+        // Join edge for intra-submit windows: last compute pass signals; first pass
+        // AFTER the overlapped region waits so compute genuinely overlaps graphics!
+        if !cross_submit {
+            let join_wait_slot = if is_backward {
+                end + 1
+            } else {
+                (ov_end + 1).min(n - 1)
+            };
+            if join_wait_slot < n && join_wait_slot > end {
+                scheduled[end].post_fences.push(FenceOp {
+                    fence_id: join_fence_id,
+                    signal_queue: PassKind::Compute,
+                    wait_queue: PassKind::Graphics,
+                    is_signal: true,
+                });
+                scheduled[join_wait_slot].pre_fences.push(FenceOp {
+                    fence_id: join_fence_id,
+                    signal_queue: PassKind::Compute,
+                    wait_queue: PassKind::Graphics,
+                    is_signal: false,
+                });
+            }
         }
 
         stats.async_compute_passes += end - start + 1;

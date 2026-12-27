@@ -96,17 +96,16 @@ impl TransientAliasPacker {
     }
 }
 
-/// Convenience helper using standard 64 KiB D3D12 placement granularity.
-pub fn pack_transient_intervals(
-    items: &[TransientInterval],
-    rr_active: bool,
-) -> TransientAliasPlan {
-    TransientAliasPacker::new(TRANSIENT_PAGE_BYTES).pack(items, rr_active)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn pack_transient_intervals(
+        items: &[TransientInterval],
+        rr_active: bool,
+    ) -> TransientAliasPlan {
+        TransientAliasPacker::new(TRANSIENT_PAGE_BYTES).pack(items, rr_active)
+    }
 
     #[test]
     fn alias_packer_shares_disjoint_lifetimes_and_excludes_rr_rgba8() {

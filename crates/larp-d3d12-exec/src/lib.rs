@@ -6,15 +6,14 @@
 //! - [`mpo`]: Pure-Rust DXGI/MPO hardware-composition evaluation & transition debouncing
 //! - [`segment_pool`]: 64-byte [`PassSummary`], [`SegmentPool`] owning pooled
 //!   `(ID3D12CommandAllocator, ID3D12GraphicsCommandList7)` segments with cached
-//!   `CommandList2/4/6/7/10` interfaces, [`GpuSink`] abstraction, and inline
-//!   Baphomet absorption planner.
+//!   `CommandList2/4/6/7/10` interfaces, and inline Baphomet absorption planner.
 
 #![deny(unsafe_op_in_unsafe_fn)]
 
 pub mod cadence;
-pub mod exec_plan;
+mod exec_plan;
 pub mod mpo;
-pub mod segment_pool;
+mod segment_pool;
 
 pub use cadence::*;
 pub use exec_plan::*;

@@ -2,12 +2,12 @@
 //!
 //! Supports:
 //! 1. **AMD uProf CSV (`report.csv`)**: rows like
-//!    `"larp-image-b99f876b74d4a77f.dll!0x1450705ff",0.15%,0.05%,...`
+//!    `"larp-image-b99f876b74d4a77f.dll!0x7ff6150705ff",0.15%,0.05%,...`
 //!    (accepts both cycle `%` and raw numeric sample counts).
 //! 2. **ETW / `xperf -a profile -detail` & PerfView text/CSV**:
 //!    `larp.exe (16708), 12345, 0.42, larp-image-...dll!0x7ff612345000`
 //!    (and `module+0x<rva>` offset syntax).
-//! 3. **Simple RVA/VA CSV / TSV**: `0x1450705ff,1234` or `0x50705ff 1234`.
+//! 3. **Simple RVA/VA CSV / TSV**: `0x7ff6150705ff,1234` or `0x50705ff 1234`.
 //! 4. **LBR / dynamic call-edge / stackwalk formats**:
 //!    - `0xsrc -> 0xdst, weight` (or `=>`, `:`, whitespace)
 //!    - `E,0xsrc,0xdst,weight` / `edge,0xsrc,0xdst,weight`
@@ -52,6 +52,10 @@ pub struct ProfileData {
     /// rows to the exact target executable (prevents mixing title DLL samples such as
     /// `xboxbvhbuilder.dll` into `game_scarlett_master.exe` RVAs).
     pub expected_module_hash: Option<String>,
+    /// Optional explicit target module basename (e.g. `"larp.exe"` when running
+    /// `larp-bolt` against the host executable instead of guest `larp-image-*`).
+    /// When `None`, matches guest title modules (`larp-image`, `game_scarlett`, `larp-bolt-`).
+    pub target_module: Option<String>,
 }
 
 impl ProfileData {
@@ -62,6 +66,21 @@ impl ProfileData {
             .map(str::trim)
             .filter(|s| s.len() >= 8)
             .map(|s| s.to_ascii_lowercase());
+    }
+
+    /// Sets an explicit target module basename (e.g. `"larp.exe"` for host PGO/BOLT
+    /// profiles) instead of the default guest title module filter.
+    pub fn set_target_module(&mut self, module: Option<&str>) {
+        self.target_module = module
+            .map(|s| {
+                let trimmed = s.trim().trim_matches('"').trim_matches('\'');
+                trimmed
+                    .rsplit(['\\', '/'])
+                    .next()
+                    .unwrap_or(trimmed)
+                    .to_ascii_lowercase()
+            })
+            .filter(|s| !s.is_empty());
     }
 
     /// Parses a profile file using the PE's canonical `image_base` (with automatic
@@ -118,6 +137,7 @@ impl ProfileData {
         let mut rows: Vec<ParsedRow> = Vec::new();
         let mut header_base: Option<u64> = None;
         let expected_hash = self.expected_module_hash.as_deref();
+        let target_module = self.target_module.as_deref();
         let mut state = StackParseState::default();
 
         for raw_line in text.lines() {
@@ -129,25 +149,25 @@ impl ProfileData {
                 continue;
             }
             if aslr_base.is_none() && header_base.is_none() {
-                if let Some(b) = extract_explicit_base(line, expected_hash) {
+                if let Some(b) = extract_explicit_base(line, expected_hash, target_module) {
                     header_base = Some(b);
                 }
             }
             if line.starts_with('#') {
                 continue;
             }
-            if state.consume_line(line, raw_line, expected_hash, &mut rows) {
+            if state.consume_line(line, raw_line, expected_hash, target_module, &mut rows) {
                 continue;
             }
-            if parse_folded_stack_line(line, expected_hash, &mut rows) {
+            if parse_folded_stack_line(line, expected_hash, target_module, &mut rows) {
                 continue;
             }
-            if parse_etw_dumper_stack_line(line, expected_hash, &mut rows) {
+            if parse_etw_dumper_stack_line(line, expected_hash, target_module, &mut rows) {
                 continue;
             }
-            if let Some(edge) = parse_edge_row(line, expected_hash) {
+            if let Some(edge) = parse_edge_row(line, expected_hash, target_module) {
                 rows.push(edge);
-            } else if let Some(sample) = parse_sample_row(line, expected_hash) {
+            } else if let Some(sample) = parse_sample_row(line, expected_hash, target_module) {
                 rows.push(sample);
             }
         }
@@ -314,8 +334,28 @@ fn extract_module_hash_prefix<'a>(lower_name: &'a str) -> Option<&'a str> {
     None
 }
 
-fn is_title_module(name: &str, expected_hash: Option<&str>) -> bool {
-    let lower = name.to_ascii_lowercase();
+fn is_target_module(
+    name: &str,
+    expected_hash: Option<&str>,
+    target_module: Option<&str>,
+) -> bool {
+    let lower = name.trim().trim_matches('"').trim_matches('\'').to_ascii_lowercase();
+    if let Some(target) = target_module {
+        let base = lower
+            .rsplit(['\\', '/', ',', ' ', '\t'])
+            .next()
+            .unwrap_or(lower.as_str())
+            .trim_matches(['"', '\'', '(', ')']);
+        if base == target {
+            return true;
+        }
+        if let Some(stem) = target.strip_suffix(".exe")
+            && base == stem
+        {
+            return true;
+        }
+        return false;
+    }
     if let Some(found_hash) = extract_module_hash_prefix(&lower) {
         return match expected_hash {
             Some(exp) => found_hash.starts_with(exp) || exp.starts_with(found_hash),
@@ -328,7 +368,11 @@ fn is_title_module(name: &str, expected_hash: Option<&str>) -> bool {
 /// Extracts an explicit ASLR/runtime module base from a comment, metadata line,
 /// or ETW/xperf `ImageLoad` record (e.g. `# aslr_base=0x7ff612340000` or
 /// `ImageLoad, larp.exe (1234), 0x7ff612340000, ..., larp-image-....dll`).
-fn extract_explicit_base(line: &str, expected_hash: Option<&str>) -> Option<u64> {
+fn extract_explicit_base(
+    line: &str,
+    expected_hash: Option<&str>,
+    target_module: Option<&str>,
+) -> Option<u64> {
     let lower = line.to_ascii_lowercase();
     let keys = [
         "aslr_base",
@@ -363,13 +407,35 @@ fn extract_explicit_base(line: &str, expected_hash: Option<&str>) -> Option<u64>
         }
     }
 
-    // ETW/xperf `ImageLoad` / `I-DCStart` / module summary line mentioning the title module.
-    if is_title_module(&lower, expected_hash)
+    // ETW/xperf `ImageLoad` / `I-DCStart` / `I-DCEnd` / module summary line mentioning
+    // the target module. For comma-delimited records (`ImageLoad, larp.exe (1234), 0xbase,
+    // 0xsize, <module_path>[, extra Win11 signature cols]`), skip the event name and
+    // `proc (PID)` columns so `ntdll.dll` loaded inside process `larp.exe` is never
+    // mistaken for `larp.exe`'s own module base, while tolerating trailing metadata columns.
+    let target_matched = if line.contains(',') {
+        let cols = split_csv_fields(line);
+        let mut found = false;
+        for col in cols.iter().skip(2) {
+            let trimmed = col.trim();
+            if trimmed.ends_with(')') {
+                continue;
+            }
+            if is_target_module(trimmed, expected_hash, target_module) {
+                found = true;
+                break;
+            }
+        }
+        found
+    } else {
+        is_target_module(line, expected_hash, target_module)
+    };
+    if target_matched
         && !lower.contains("!0x")
         && !lower.contains("+0x")
         && (lower.contains("imageload")
             || lower.contains("image_load")
             || lower.contains("i-dcstart")
+            || lower.contains("i-dcend")
             || lower.contains("module")
             || lower.starts_with('#'))
     {
@@ -450,39 +516,41 @@ fn parse_leading_hex_digits(body: &str) -> Option<u64> {
     parse_hex_u64(&body[..hex_len])
 }
 
-/// Parses either `module!0x<va>`, `module+0x<rva>` (requiring a title module name),
+/// Parses either `module!0x<va>`, `module+0x<rva>` (requiring a matching target module name),
 /// or a bare `0x<va_or_rva>` token.
 fn parse_addr_token(
     tok: &str,
-    require_title_module: bool,
+    require_target_module: bool,
     expected_hash: Option<&str>,
+    target_module: Option<&str>,
 ) -> Option<RawAddr> {
     let trimmed = tok.trim().trim_matches('"').trim_matches('\'');
-    // Strip trailing symbol annotations such as `larp-image-...dll!0x140001000 (fn+0x4)`.
-    let clean = trimmed
-        .split_once(' ')
-        .map_or(trimmed, |(head, _)| head.trim_end_matches([',', ';']));
-    let lower = clean.to_ascii_lowercase();
+    let lower = trimmed.to_ascii_lowercase();
+    // Search `!0x` / `+0x` before splitting on whitespace so Windows paths containing
+    // spaces (e.g. `C:\projects\GTAVI CL\...\larp.exe!0x7ff7... (fn+0x4)`) stay intact.
     if let Some(bang) = lower.find("!0x") {
-        let module = &clean[..bang];
-        if !is_title_module(module, expected_hash) {
+        let module = &trimmed[..bang];
+        if !is_target_module(module, expected_hash, target_module) {
             return None;
         }
-        let val = parse_hex_u64(&clean[bang + 1..])?;
+        let val = parse_leading_hex(&trimmed[bang + 1..])?;
         return Some(RawAddr::VaOrRva(val));
     }
     if let Some(plus) = lower.find("+0x") {
-        let module = &clean[..plus];
-        if !is_title_module(module, expected_hash) {
+        let module = &trimmed[..plus];
+        if !is_target_module(module, expected_hash, target_module) {
             return None;
         }
-        let val = parse_hex_u64(&clean[plus + 1..])?;
+        let val = parse_leading_hex(&trimmed[plus + 1..])?;
         let rva = u32::try_from(val).ok()?;
         return Some(RawAddr::Rva(rva));
     }
-    if require_title_module {
+    if require_target_module {
         return None;
     }
+    let clean = trimmed
+        .split_once(' ')
+        .map_or(trimmed, |(head, _)| head.trim_end_matches([',', ';']));
     if clean.starts_with("0x") || clean.starts_with("0X") {
         let val = parse_hex_u64(clean)?;
         return Some(RawAddr::VaOrRva(val));
@@ -592,13 +660,15 @@ impl StackParseState {
         line: &str,
         raw_line: &str,
         expected_hash: Option<&str>,
+        target_module: Option<&str>,
         rows: &mut Vec<ParsedRow>,
     ) -> bool {
         let lower = line.to_ascii_lowercase();
 
         // 1. Collect indented frames belonging to an active `Stackwalk`/`CallStack` block.
         if self.in_stack_block {
-            if let Some(frame) = parse_stack_block_frame(line, raw_line, expected_hash) {
+            if let Some(frame) = parse_stack_block_frame(line, raw_line, expected_hash, target_module)
+            {
                 self.stack_block_frames.push(frame);
                 return true;
             }
@@ -646,17 +716,20 @@ impl StackParseState {
             if let Some(rest) = line.strip_prefix("->") {
                 if let (Some(prev), Some(next), true) = (
                     self.butterfly_prev_frame,
-                    parse_addr_token(rest.trim(), true, expected_hash),
+                    parse_addr_token(rest.trim(), true, expected_hash, target_module),
                     self.butterfly_weight > 0.0,
                 ) {
                     rows.push(ParsedRow::Edge(prev, next, self.butterfly_weight));
                     self.butterfly_prev_frame = Some(next);
                 } else {
-                    self.butterfly_prev_frame = parse_addr_token(rest.trim(), true, expected_hash);
+                    self.butterfly_prev_frame =
+                        parse_addr_token(rest.trim(), true, expected_hash, target_module);
                 }
                 return true;
             }
-            if let Some((w, frame_opt)) = parse_butterfly_head_line(line, expected_hash) {
+            if let Some((w, frame_opt)) =
+                parse_butterfly_head_line(line, expected_hash, target_module)
+            {
                 self.butterfly_weight = w;
                 self.butterfly_prev_frame = frame_opt;
                 return true;
@@ -705,8 +778,8 @@ impl StackParseState {
                     if let (Some(ct), Some(dt)) =
                         (cols.get(layout.caller_col), cols.get(layout.callee_col))
                     {
-                        let caller = parse_addr_token(ct, false, expected_hash);
-                        let callee = parse_addr_token(dt, false, expected_hash);
+                        let caller = parse_addr_token(ct, false, expected_hash, target_module);
+                        let callee = parse_addr_token(dt, false, expected_hash, target_module);
                         let weight = layout
                             .weight_col
                             .and_then(|wi| cols.get(wi))
@@ -751,7 +824,7 @@ impl StackParseState {
             if let Some(role) = explicit_role {
                 if let (Some(cur), Some(other)) = (
                     self.uprof_current_fn,
-                    parse_addr_token(frame_str, true, expected_hash),
+                    parse_addr_token(frame_str, true, expected_hash, target_module),
                 ) {
                     if let Some(w) = pick_uprof_weight(&cols, self.uprof_weight_col) {
                         let edge = match role {
@@ -767,7 +840,7 @@ impl StackParseState {
             if let Some(role) = self.uprof_role {
                 if let (Some(cur), Some(other)) = (
                     self.uprof_current_fn,
-                    parse_addr_token(frame_str, true, expected_hash),
+                    parse_addr_token(frame_str, true, expected_hash, target_module),
                 ) {
                     if let Some(w) = pick_uprof_weight(&cols, self.uprof_weight_col) {
                         let edge = match role {
@@ -781,7 +854,7 @@ impl StackParseState {
             }
 
             // Pivot/header function row inside a `CALL GRAPH` section.
-            if let Some(addr) = parse_addr_token(frame_str, true, expected_hash) {
+            if let Some(addr) = parse_addr_token(frame_str, true, expected_hash, target_module) {
                 self.uprof_current_fn = Some(addr);
                 self.uprof_role = None;
                 if let Some(w) = cols.get(1).and_then(|s| parse_first_weight(s)) {
@@ -962,6 +1035,7 @@ fn parse_stack_block_frame(
     line: &str,
     raw_line: &str,
     expected_hash: Option<&str>,
+    target_module: Option<&str>,
 ) -> Option<Option<RawAddr>> {
     let indented = raw_line.starts_with(' ') || raw_line.starts_with('\t');
     let mut body = line.trim();
@@ -981,18 +1055,22 @@ fn parse_stack_block_frame(
         return None;
     }
     let first_tok = body.split_whitespace().next()?;
-    if let Some(addr) = parse_addr_token(first_tok, false, expected_hash) {
+    if let Some(addr) = parse_addr_token(first_tok, false, expected_hash, target_module) {
         return Some(Some(addr));
     }
     if indented && (first_tok.contains('!') || first_tok.contains('+')) {
-        // Known non-title frame inside an active stack block: preserve gap so we
+        // Known non-target frame inside an active stack block: preserve gap so we
         // never fabricate an edge across a foreign module.
         return Some(None);
     }
     None
 }
 
-fn parse_butterfly_head_line(line: &str, expected_hash: Option<&str>) -> Option<(f64, Option<RawAddr>)> {
+fn parse_butterfly_head_line(
+    line: &str,
+    expected_hash: Option<&str>,
+    target_module: Option<&str>,
+) -> Option<(f64, Option<RawAddr>)> {
     let mut parts = line.split_whitespace();
     let w_tok = parts.next()?.replace(',', "");
     let weight: f64 = w_tok.parse().ok()?;
@@ -1006,7 +1084,7 @@ fn parse_butterfly_head_line(line: &str, expected_hash: Option<&str>) -> Option<
     } else {
         second
     };
-    let frame = parse_addr_token(frame_tok, true, expected_hash);
+    let frame = parse_addr_token(frame_tok, true, expected_hash, target_module);
     if frame.is_some() || frame_tok.contains("!0x") || frame_tok.contains("+0x") || frame_tok.contains('!') {
         Some((weight, frame))
     } else {
@@ -1015,10 +1093,11 @@ fn parse_butterfly_head_line(line: &str, expected_hash: Option<&str>) -> Option<
 }
 
 /// Parses a folded call-stack line (`caller;mid;callee <weight>`, root -> leaf),
-/// emitting adjacent `(caller, callee, weight)` edges for title-image frames.
+/// emitting adjacent `(caller, callee, weight)` edges for target-image frames.
 fn parse_folded_stack_line(
     line: &str,
     expected_hash: Option<&str>,
+    target_module: Option<&str>,
     rows: &mut Vec<ParsedRow>,
 ) -> bool {
     let Some((stack_part, weight_str)) = line.rsplit_once(|c: char| c.is_ascii_whitespace()) else {
@@ -1041,7 +1120,7 @@ fn parse_folded_stack_line(
     }
     let parsed: Vec<Option<RawAddr>> = frames
         .iter()
-        .map(|f| parse_addr_token(f, false, expected_hash))
+        .map(|f| parse_addr_token(f, false, expected_hash, target_module))
         .collect();
     if !parsed.iter().any(|p| p.is_some()) {
         return false;
@@ -1059,6 +1138,7 @@ fn parse_folded_stack_line(
 fn parse_etw_dumper_stack_line(
     line: &str,
     expected_hash: Option<&str>,
+    target_module: Option<&str>,
     rows: &mut Vec<ParsedRow>,
 ) -> bool {
     let lower = line.to_ascii_lowercase();
@@ -1071,7 +1151,7 @@ fn parse_etw_dumper_stack_line(
     }
     let parsed: Vec<Option<RawAddr>> = cols[3..]
         .iter()
-        .map(|f| parse_addr_token(f, false, expected_hash))
+        .map(|f| parse_addr_token(f, false, expected_hash, target_module))
         .collect();
     for win in parsed.windows(2) {
         if let (Some(callee), Some(caller)) = (win[0], win[1]) {
@@ -1081,16 +1161,20 @@ fn parse_etw_dumper_stack_line(
     true
 }
 
-fn parse_edge_row(line: &str, expected_hash: Option<&str>) -> Option<ParsedRow> {
+fn parse_edge_row(
+    line: &str,
+    expected_hash: Option<&str>,
+    target_module: Option<&str>,
+) -> Option<ParsedRow> {
     // 1. Arrow syntax: `src -> dst, weight` or `src => dst:weight` or `src -> dst weight`.
     let arrow = line.find("->").or_else(|| line.find("=>"));
     if let Some(pos) = arrow {
         let lhs_raw = line[..pos].trim();
         let lhs_clean = strip_edge_prefix(lhs_raw).unwrap_or(lhs_raw);
-        let src = parse_addr_token(lhs_clean, false, expected_hash)?;
+        let src = parse_addr_token(lhs_clean, false, expected_hash, target_module)?;
         let rhs = line[pos + 2..].trim_start();
         let (dst_tok, tail) = split_first_field(rhs);
-        let dst = parse_addr_token(dst_tok, false, expected_hash)?;
+        let dst = parse_addr_token(dst_tok, false, expected_hash, target_module)?;
         let rest = tail.trim_start_matches([' ', '\t', ',', ';', ':']);
         let weight = if rest.is_empty() {
             1.0
@@ -1104,8 +1188,8 @@ fn parse_edge_row(line: &str, expected_hash: Option<&str>) -> Option<ParsedRow> 
     if let Some(body) = strip_edge_prefix(line) {
         let fields = split_fields(body, 4);
         if fields.len() >= 2 {
-            let src = parse_addr_token(fields[0], false, expected_hash)?;
-            let dst = parse_addr_token(fields[1], false, expected_hash)?;
+            let src = parse_addr_token(fields[0], false, expected_hash, target_module)?;
+            let dst = parse_addr_token(fields[1], false, expected_hash, target_module)?;
             let weight = if fields.len() >= 3 {
                 parse_first_weight(fields[2])?
             } else {
@@ -1119,8 +1203,8 @@ fn parse_edge_row(line: &str, expected_hash: Option<&str>) -> Option<ParsedRow> 
     // 3. Multi-column `src,dst,weight` / `src\tdst\tweight` / `src dst weight`.
     let fields = split_fields(line, 4);
     if fields.len() >= 3 {
-        let src = parse_addr_token(fields[0], false, expected_hash)?;
-        let dst = parse_addr_token(fields[1], false, expected_hash)?;
+        let src = parse_addr_token(fields[0], false, expected_hash, target_module)?;
+        let dst = parse_addr_token(fields[1], false, expected_hash, target_module)?;
         let w_tok = fields[2].trim().trim_matches('"');
         if w_tok.starts_with("0x") || w_tok.starts_with("0X") {
             return None;
@@ -1185,45 +1269,61 @@ fn split_fields(s: &str, max: usize) -> Vec<&str> {
     out
 }
 
-fn parse_sample_row(line: &str, expected_hash: Option<&str>) -> Option<ParsedRow> {
-    // 1. ETW / xperf CSV: `larp.exe (PID), weight, pct, larp-image-...dll!0x...`
-    if let Some((addr, weight)) = parse_xperf_line(line, expected_hash) {
+fn parse_sample_row(
+    line: &str,
+    expected_hash: Option<&str>,
+    target_module: Option<&str>,
+) -> Option<ParsedRow> {
+    // 1. ETW / xperf CSV: `larp.exe (PID), weight, pct, larp-image-...dll!0x...` (or `larp.exe!0x...`)
+    if let Some((addr, weight)) = parse_xperf_line(line, expected_hash, target_module) {
         return (weight > 0.0).then_some(ParsedRow::Sample(addr, weight));
     }
-    // 2. AMD uProf / PerfView row: `"larp-image-...dll!0x1450705ff",0.15%,...`
-    if let Some((addr, weight)) = parse_module_line(line, expected_hash) {
+    // 2. AMD uProf / PerfView row: `"larp-image-...dll!0x7ff6150705ff",0.15%,...`
+    if let Some((addr, weight)) = parse_module_line(line, expected_hash, target_module) {
         return (weight > 0.0).then_some(ParsedRow::Sample(addr, weight));
     }
-    // 3. Simple `0x1450705ff,123.4` or `0x50705ff 123`.
+    // 3. Simple `0x7ff6150705ff,123.4` or `0x50705ff 123`.
     if let Some((addr, weight)) = parse_simple_line(line) {
         return (weight > 0.0).then_some(ParsedRow::Sample(addr, weight));
     }
     None
 }
 
-fn parse_xperf_line(line: &str, expected_hash: Option<&str>) -> Option<(RawAddr, f64)> {
+fn parse_xperf_line(
+    line: &str,
+    expected_hash: Option<&str>,
+    target_module: Option<&str>,
+) -> Option<(RawAddr, f64)> {
     let mut parts = line.splitn(4, ',');
     let proc = parts.next()?.trim().trim_matches('"');
     let weight_s = parts.next()?.trim();
     let _pct_s = parts.next()?;
     let sym = parts.next()?.trim().trim_matches('"');
-    if !proc.to_ascii_lowercase().starts_with("larp.exe") {
+    let proc_lc = proc.to_ascii_lowercase();
+    let proc_ok = proc_lc.starts_with("larp.exe")
+        || proc_lc.starts_with("larp.bolt.exe")
+        || target_module.is_some_and(|tm| proc_lc.starts_with(tm));
+    if !proc_ok {
         return None;
     }
-    let addr = parse_addr_token(sym, true, expected_hash)?;
+    let addr = parse_addr_token(sym, true, expected_hash, target_module)?;
     let weight = parse_first_weight(weight_s)?;
     Some((addr, weight))
 }
 
 /// Parses an AMD uProf / PerfView row such as:
-/// `"larp-image-b99f876b74d4a77f.dll!0x1450705ff",0.15%,0.05%,...`
-/// or `"larp-image-b99f876b74d4a77f.dll+0x50705ff",42`.
-fn parse_module_line(line: &str, expected_hash: Option<&str>) -> Option<(RawAddr, f64)> {
+/// `"larp-image-b99f876b74d4a77f.dll!0x7ff6150705ff",0.15%,0.05%,...`
+/// or `"larp.exe+0x50705ff",42`.
+fn parse_module_line(
+    line: &str,
+    expected_hash: Option<&str>,
+    target_module: Option<&str>,
+) -> Option<(RawAddr, f64)> {
     let lower = line.to_ascii_lowercase();
     let sep = lower.find("!0x").or_else(|| lower.find("+0x"))?;
     let is_plus = lower.as_bytes()[sep] == b'+';
     let prefix = &line[..sep];
-    if !is_title_module(prefix, expected_hash) {
+    if !is_target_module(prefix, expected_hash, target_module) {
         return None;
     }
     let after = &line[sep + 3..];
@@ -1254,7 +1354,7 @@ fn parse_module_line(line: &str, expected_hash: Option<&str>) -> Option<(RawAddr
     Some((addr, weight))
 }
 
-/// Parses simple `0x1450705ff,123.4` or `0x50705ff 123` lines.
+/// Parses simple `0x7ff6150705ff,123.4` or `0x50705ff 123` lines.
 fn parse_simple_line(line: &str) -> Option<(RawAddr, f64)> {
     let clean = line.trim_matches('"');
     let hex_str = clean
@@ -1293,19 +1393,24 @@ fn parse_first_weight(s: &str) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use larp_titledb::rvadb::{RETAIL_1_0_2_1_IMAGE_BASE_U64, retail_va_u64};
 
     #[test]
     fn parses_uprof_xperf_and_simple_profiles() {
-        let csv = r#"
-FUNCTION,"CYCLES_NOT_IN_HALT","RETIRED_INST"
-"larp-image-b99f876b74d4a77f.dll!0x1450705ff",0.15%,0.05%,5.26
-"larp-image-b99f876b74d4a77f.dll!0x1450705ff",0.10%,0.04%,4.00
-"larp.exe!0x140012340",2.50%,1.00%
-larp.exe (16708), 500, 1.20, larp-image-b99f876b74d4a77f.dll+0x4da33f0
-0x4da33f0,42.5
-"#;
+        let csv = format!(
+            "\n\
+             FUNCTION,\"CYCLES_NOT_IN_HALT\",\"RETIRED_INST\"\n\
+             \"larp-image-b99f876b74d4a77f.dll!{:#x}\",0.15%,0.05%,5.26\n\
+             \"larp-image-b99f876b74d4a77f.dll!{:#x}\",0.10%,0.04%,4.00\n\
+             \"larp.exe!{:#x}\",2.50%,1.00%\n\
+             larp.exe (16708), 500, 1.20, larp-image-b99f876b74d4a77f.dll+0x4da33f0\n\
+             0x4da33f0,42.5\n",
+            retail_va_u64(0x507_05ff),
+            retail_va_u64(0x507_05ff),
+            retail_va_u64(0x1_2340),
+        );
         let mut p = ProfileData::default();
-        let n = p.parse_str(csv, 0x1_4000_0000, 0x1000, 0x5F4_0966);
+        let n = p.parse_str(&csv, RETAIL_1_0_2_1_IMAGE_BASE_U64, 0x1000, 0x5F4_0966);
         assert_eq!(n, 4);
         assert!((p.samples[&0x507_05ff] - 0.25).abs() < 1e-9);
         assert!((p.samples[&0x4da_33f0] - 542.5).abs() < 1e-9);
@@ -1315,7 +1420,7 @@ larp.exe (16708), 500, 1.20, larp-image-b99f876b74d4a77f.dll+0x4da33f0
     #[test]
     fn normalizes_aslr_rebased_vas_explicit_header_and_inferred() {
         let aslr = 0x7ff6_a120_0000u64;
-        let canonical = 0x1_4000_0000u64;
+        let canonical = RETAIL_1_0_2_1_IMAGE_BASE_U64;
 
         // 1. Explicit `--aslr-base` override.
         let mut p1 = ProfileData::default();
@@ -1382,7 +1487,7 @@ larp.exe (16708), 500, 1.20, larp-image-b99f876b74d4a77f.dll+0x4da33f0
             aslr + 0x1000
         );
         let mut p = ProfileData::default();
-        let samples = p.parse_str(&text, 0x1_4000_0000, 0x1000, 0x10000);
+        let samples = p.parse_str(&text, RETAIL_1_0_2_1_IMAGE_BASE_U64, 0x1000, 0x10000);
         assert_eq!(samples, 0);
         assert_eq!(p.edges_matched, 4);
         assert!((p.edges[&(0x1000, 0x2000)] - 125.5).abs() < 1e-9);
@@ -1392,20 +1497,26 @@ larp.exe (16708), 500, 1.20, larp-image-b99f876b74d4a77f.dll+0x4da33f0
 
     #[test]
     fn skips_zero_weight_rows_and_filters_other_larp_image_hashes() {
-        let csv = r#"
-"larp-image-b99f876b74d4a77f.dll!0x140004ba0",0.27%,0.07%
-"larp-image-b99f876b74d4a77f.dll!0x140005000",0.00%,0.00%
-"larp-image-b99f876b74d4a77f.dll!0x140006000",0.0000,1.0000
-"larp-image-cb71456919aada87.dll!0x140007000",9.50%,5.00%
-"larp-image-b99f876b74d4a77f.dll!0x140008000"
-0x9000,0
-0x9010,0.0000
-0x9020
-0x9030,42
-"#;
+        let csv = format!(
+            "\n\
+             \"larp-image-b99f876b74d4a77f.dll!{:#x}\",0.27%,0.07%\n\
+             \"larp-image-b99f876b74d4a77f.dll!{:#x}\",0.00%,0.00%\n\
+             \"larp-image-b99f876b74d4a77f.dll!{:#x}\",0.0000,1.0000\n\
+             \"larp-image-cb71456919aada87.dll!{:#x}\",9.50%,5.00%\n\
+             \"larp-image-b99f876b74d4a77f.dll!{:#x}\"\n\
+             0x9000,0\n\
+             0x9010,0.0000\n\
+             0x9020\n\
+             0x9030,42\n",
+            retail_va_u64(0x4ba0),
+            retail_va_u64(0x5000),
+            retail_va_u64(0x6000),
+            retail_va_u64(0x7000),
+            retail_va_u64(0x8000),
+        );
         let mut p = ProfileData::default();
         p.set_expected_module_hash(Some("b99f876b74d4a77f"));
-        let n = p.parse_str(csv, 0x1_4000_0000, 0x1000, 0x5F4_0966);
+        let n = p.parse_str(&csv, RETAIL_1_0_2_1_IMAGE_BASE_U64, 0x1000, 0x5F4_0966);
         assert_eq!(n, 4);
         assert!((p.samples[&0x4ba0] - 0.27).abs() < 1e-9);
         assert!(!p.samples.contains_key(&0x5000), "0.00% row must not become weight 1.0");
@@ -1421,7 +1532,7 @@ larp.exe (16708), 500, 1.20, larp-image-b99f876b74d4a77f.dll+0x4da33f0
     #[test]
     fn parse_hex_u64_handles_prefixes_and_underscores() {
         assert_eq!(parse_hex_u64("0x7ff6_a120_0000"), Some(0x7ff6_a120_0000));
-        assert_eq!(parse_hex_u64(" 140000000 "), Some(0x1_4000_0000));
+        assert_eq!(parse_hex_u64(" 140000000 "), Some(RETAIL_1_0_2_1_IMAGE_BASE_U64));
         assert_eq!(parse_hex_u64(""), None);
         assert_eq!(parse_hex_u64("0xzz"), None);
     }
@@ -1443,7 +1554,7 @@ larp.exe (16708), 500, 1.20, larp-image-b99f876b74d4a77f.dll+0x4da33f0
         );
         let mut p = ProfileData::default();
         p.set_expected_module_hash(Some("b99f876b74d4a77f"));
-        let samples = p.parse_str(&text, 0x1_4000_0000, 0x1000, 0x10000);
+        let samples = p.parse_str(&text, RETAIL_1_0_2_1_IMAGE_BASE_U64, 0x1000, 0x10000);
         assert_eq!(samples, 0);
         assert_eq!(p.edges_matched, 3);
         assert!((p.edges[&(0x1000, 0x2000)] - 42.0).abs() < 1e-9);
@@ -1489,7 +1600,7 @@ larp.exe (16708), 500, 1.20, larp-image-b99f876b74d4a77f.dll+0x4da33f0
         );
         let mut p = ProfileData::default();
         p.set_expected_module_hash(Some("b99f876b74d4a77f"));
-        let samples = p.parse_str(&text, 0x1_4000_0000, 0x1000, 0x10000);
+        let samples = p.parse_str(&text, RETAIL_1_0_2_1_IMAGE_BASE_U64, 0x1000, 0x10000);
         assert_eq!(samples, 0);
         assert_eq!(p.detected_base, Some(aslr));
         assert!(!p.base_inferred);
@@ -1506,26 +1617,37 @@ larp.exe (16708), 500, 1.20, larp-image-b99f876b74d4a77f.dll+0x4da33f0
 
     #[test]
     fn parses_uprof_callgraph_and_css_csv_rows() {
-        let csv = r#"
-CALL GRAPH
-FUNCTION,SELF SAMPLES,INCLUSIVE SAMPLES,SELF %
-"larp-image-b99f876b74d4a77f.dll!0x140002000",50,300,15.0%
-"  <- larp-image-b99f876b74d4a77f.dll!0x140001000",0,200,10.0%
-"  -> larp-image-b99f876b74d4a77f.dll!0x140003000",0,120,6.0%
-"  -> larp-image-cb71456919aada87.dll!0x140004000",0,999,50.0%
-"larp-image-cb71456919aada87.dll!0x140009000",10,100,1.0%
-"  -> larp-image-b99f876b74d4a77f.dll!0x140005000",0,100,1.0%
-
-CALLER,CALLER MODULE,CALLEE,CALLEE MODULE,SELF SAMPLES,INCLUSIVE SAMPLES
-"larp-image-b99f876b74d4a77f.dll!0x140001000",larp-image,"larp-image-b99f876b74d4a77f.dll!0x140002000",larp-image,0,75
-"larp-image-b99f876b74d4a77f.dll!0x140003000",larp-image,"ntdll.dll!0x7ff800001000",ntdll.dll,0,50
-
-HOT FUNCTIONS
-"larp-image-b99f876b74d4a77f.dll!0x140006000",12.5%,1.0%
-"#;
+        let csv = format!(
+            "\n\
+             CALL GRAPH\n\
+             FUNCTION,SELF SAMPLES,INCLUSIVE SAMPLES,SELF %\n\
+             \"larp-image-b99f876b74d4a77f.dll!{:#x}\",50,300,15.0%\n\
+             \"  <- larp-image-b99f876b74d4a77f.dll!{:#x}\",0,200,10.0%\n\
+             \"  -> larp-image-b99f876b74d4a77f.dll!{:#x}\",0,120,6.0%\n\
+             \"  -> larp-image-cb71456919aada87.dll!{:#x}\",0,999,50.0%\n\
+             \"larp-image-cb71456919aada87.dll!{:#x}\",10,100,1.0%\n\
+             \"  -> larp-image-b99f876b74d4a77f.dll!{:#x}\",0,100,1.0%\n\
+             \n\
+             CALLER,CALLER MODULE,CALLEE,CALLEE MODULE,SELF SAMPLES,INCLUSIVE SAMPLES\n\
+             \"larp-image-b99f876b74d4a77f.dll!{:#x}\",larp-image,\"larp-image-b99f876b74d4a77f.dll!{:#x}\",larp-image,0,75\n\
+             \"larp-image-b99f876b74d4a77f.dll!{:#x}\",larp-image,\"ntdll.dll!0x7ff800001000\",ntdll.dll,0,50\n\
+             \n\
+             HOT FUNCTIONS\n\
+             \"larp-image-b99f876b74d4a77f.dll!{:#x}\",12.5%,1.0%\n",
+            retail_va_u64(0x2000),
+            retail_va_u64(0x1000),
+            retail_va_u64(0x3000),
+            retail_va_u64(0x4000),
+            retail_va_u64(0x9000),
+            retail_va_u64(0x5000),
+            retail_va_u64(0x1000),
+            retail_va_u64(0x2000),
+            retail_va_u64(0x3000),
+            retail_va_u64(0x6000),
+        );
         let mut p = ProfileData::default();
         p.set_expected_module_hash(Some("b99f876b74d4a77f"));
-        let samples = p.parse_str(csv, 0x1_4000_0000, 0x1000, 0x10000);
+        let samples = p.parse_str(&csv, RETAIL_1_0_2_1_IMAGE_BASE_U64, 0x1000, 0x10000);
         // 1 pivot self sample (0x2000 = 50) + 1 HOT FUNCTIONS sample (0x6000 = 12.5).
         assert_eq!(samples, 2);
         assert!((p.samples[&0x2000] - 50.0).abs() < 1e-9);
@@ -1570,7 +1692,7 @@ HOT FUNCTIONS
         );
         let mut p = ProfileData::default();
         p.set_expected_module_hash(Some("b99f876b74d4a77f"));
-        let samples = p.parse_str(&text, 0x1_4000_0000, 0x1000, 0x10000);
+        let samples = p.parse_str(&text, RETAIL_1_0_2_1_IMAGE_BASE_U64, 0x1000, 0x10000);
         assert_eq!(samples, 2);
         assert!((p.samples[&0x2000] - 10.0).abs() < 1e-9);
         assert!((p.samples[&0x4000] - 5.0).abs() < 1e-9);
@@ -1578,5 +1700,78 @@ HOT FUNCTIONS
         assert_eq!(p.edges_matched, 4);
         assert!((p.edges[&(0x1000, 0x2000)] - 485.0).abs() < 1e-9);
         assert!((p.edges[&(0x2000, 0x3000)] - 61.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn parses_host_larp_exe_uprof_and_etw_callgraph_without_foreign_contamination() {
+        let host_aslr = 0x7ff7_2000_0000u64;
+        let ntdll_aslr = 0x7ff8_9000_0000u64;
+        let text = format!(
+            "ImageLoad, larp.exe (4242), 0x{ntdll_aslr:x}, 0x00200000, C:\\Windows\\System32\\ntdll.dll\n\
+             ImageLoad, larp.exe (4242), 0x{host_aslr:x}, 0x01800000, C:\\ButterCream\\target\\release\\larp.exe\n\
+             \"HOT FUNCTIONS\",\n\
+             \"larp.exe!0x{:x}\",8.5%,2.0%\n\
+             \"larp-image-b99f876b74d4a77f.dll!0x{:x}\",25.0%,10.0%\n\
+             \"CALL GRAPH (CYCLES_NOT_IN_HALT)\",\n\
+             FUNCTION,SELF SAMPLES,INCLUSIVE SAMPLES\n\
+             \"larp.exe!0x{:x}\",30,400\n\
+             \"  <- larp.exe!0x{:x}\",0,350\n\
+             \"  -> larp.exe!0x{:x}\",0,220\n\
+             \"  -> ntdll.dll!0x{:x}\",0,999\n\
+             HOT FUNCTIONS,\n\
+             larp.exe (4242), 120, 1.5, larp.exe!0x{:x}\n\
+             Stack, 55555, 100, larp.exe!0x{:x}, larp.exe!0x{:x}, larp-image-b99f876b74d4a77f.dll!0x{:x}\n",
+            host_aslr + 0x1010,
+            host_aslr + 0x1010,
+            host_aslr + 0x1020,
+            host_aslr + 0x1010,
+            host_aslr + 0x1030,
+            ntdll_aslr + 0x2000,
+            host_aslr + 0x1030,
+            host_aslr + 0x1030,
+            host_aslr + 0x1020,
+            host_aslr + 0x1010,
+        );
+        let mut p = ProfileData::default();
+        p.set_target_module(Some("C:\\ButterCream\\target\\release\\larp.exe"));
+        let samples = p.parse_str(&text, RETAIL_1_0_2_1_IMAGE_BASE_U64, 0x1000, 0x20000);
+        assert_eq!(
+            p.detected_base,
+            Some(host_aslr),
+            "must detect larp.exe base, not ntdll.dll base"
+        );
+        assert!(!p.base_inferred);
+        assert_eq!(samples, 3);
+        assert!((p.samples[&0x1010] - 8.5).abs() < 1e-9);
+        assert!((p.samples[&0x1020] - 30.0).abs() < 1e-9);
+        assert!((p.samples[&0x1030] - 120.0).abs() < 1e-9);
+        assert_eq!(p.edges_matched, 3);
+        assert!((p.edges[&(0x1010, 0x1020)] - 350.0).abs() < 1e-9);
+        assert!((p.edges[&(0x1020, 0x1030)] - 221.0).abs() < 1e-9);
+        assert!(!p.edges.contains_key(&(0x1020, 0x2000)));
+    }
+
+    #[test]
+    fn parses_paths_with_spaces_i_dcend_trailing_cols_and_bolt_host_xperf() {
+        let host_aslr = 0x7ff7_3000_0000u64;
+        let ntdll_aslr = 0x7ff8_a000_0000u64;
+        let text = format!(
+            "I-DCEnd, larp.bolt.exe (77), 0x{ntdll_aslr:x}, 0x00200000, C:\\Windows\\System32\\ntdll.dll, 0, Unchecked\n\
+             I-DCEnd, larp.bolt.exe (77), 0x{host_aslr:x}, 0x01800000, C:\\projects\\GTAVI CL\\ButterCream\\target\\release\\larp.bolt.exe, 0, Unchecked\n\
+             larp.bolt.exe (77), 88, 1.2, \"C:\\projects\\GTAVI CL\\ButterCream\\target\\release\\larp.bolt.exe!0x{:x} (fn+0x4)\"\n\
+             \"C:\\projects\\GTAVI CL\\ButterCream\\target\\release\\larp.bolt.exe!0x{:x}\" -> \"C:\\projects\\GTAVI CL\\ButterCream\\target\\release\\larp.bolt.exe!0x{:x}\", 45\n",
+            host_aslr + 0x1010,
+            host_aslr + 0x1010,
+            host_aslr + 0x1020,
+        );
+        let mut p = ProfileData::default();
+        p.set_target_module(Some("larp.bolt.exe"));
+        let samples = p.parse_str(&text, RETAIL_1_0_2_1_IMAGE_BASE_U64, 0x1000, 0x20000);
+        assert_eq!(p.detected_base, Some(host_aslr));
+        assert!(!p.base_inferred);
+        assert_eq!(samples, 1);
+        assert!((p.samples[&0x1010] - 88.0).abs() < 1e-9);
+        assert_eq!(p.edges_matched, 1);
+        assert!((p.edges[&(0x1010, 0x1020)] - 45.0).abs() < 1e-9);
     }
 }

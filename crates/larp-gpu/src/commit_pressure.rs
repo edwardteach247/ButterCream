@@ -209,6 +209,7 @@ static LEVEL: AtomicU8 = AtomicU8::new(CommitPressure::Normal as u8);
 static WARNED: AtomicU8 = AtomicU8::new(0);
 static PLAY_WARM_STOPPED: AtomicBool = AtomicBool::new(false);
 static LAST_HEADROOM: AtomicU64 = AtomicU64::new(u64::MAX);
+static LAST_GROWTH: AtomicU64 = AtomicU64::new(0);
 
 /// Current commit-pressure level: one relaxed atomic load.
 #[inline]
@@ -221,6 +222,36 @@ pub(crate) fn current() -> CommitPressure {
 pub fn last_headroom_bytes() -> Option<u64> {
     let v = LAST_HEADROOM.load(Ordering::Relaxed);
     (v != u64::MAX).then_some(v)
+}
+
+#[inline]
+fn usable_headroom_for(
+    raw_headroom: Option<u64>,
+    last_headroom: Option<u64>,
+    last_growth: u64,
+    sim_cap: Option<u64>,
+) -> Option<u64> {
+    if let Some(cap) = sim_cap {
+        return last_headroom.or(raw_headroom).map(|h| h.min(cap));
+    }
+    match raw_headroom {
+        Some(raw) => Some(raw.saturating_add(last_growth)),
+        None => last_headroom,
+    }
+}
+
+/// Live commit headroom including last-sampled auto-expanding pagefile growth
+/// (respecting `LARP_SIM_COMMIT_MB` if set). Reacts immediately to rapid drops
+/// on fixed pagefiles (`growth == 0`) while avoiding false critical-commit spare
+/// flushes on Windows hosts with system-managed pagefiles.
+#[inline]
+pub fn usable_headroom_bytes(raw_commit_headroom: Option<u64>) -> Option<u64> {
+    usable_headroom_for(
+        raw_commit_headroom,
+        last_headroom_bytes(),
+        LAST_GROWTH.load(Ordering::Relaxed),
+        sim_commit_cap_bytes(),
+    )
 }
 
 /// True once usable commit headroom dropped below `4 GiB` (`PLAY_WARM_STOP_BELOW`),
@@ -249,6 +280,7 @@ pub(crate) fn sample_and_note() -> Option<Reading> {
 /// below `4 GiB` and triggering immediate mip + empty-heap trimming on pressure rise.
 pub(crate) fn note(reading: Reading) {
     LAST_HEADROOM.store(reading.headroom, Ordering::Relaxed);
+    LAST_GROWTH.store(reading.growth, Ordering::Relaxed);
     if !enabled() {
         return;
     }
@@ -388,5 +420,36 @@ mod tests {
         for on in [Some("1"), Some("on"), Some("ON"), Some("true"), Some(" yes ")] {
             assert!(parse_bool_flag(on), "{on:?}");
         }
+    }
+
+    #[test]
+    fn usable_headroom_adds_pagefile_growth_and_respects_sim_cap_and_fixed_files() {
+        use super::usable_headroom_for;
+        // Auto-expanding pagefile: raw commit_free=945 MiB + 93 GiB growth -> healthy headroom.
+        assert_eq!(
+            usable_headroom_for(Some(945 << 20), Some(94 * GIB), 93 * GIB, None),
+            Some((945 << 20) + 93 * GIB)
+        );
+        // Fixed pagefile (growth=0): live raw drop takes effect immediately without 5 s staleness.
+        assert_eq!(
+            usable_headroom_for(Some(900 << 20), Some(8 * GIB), 0, None),
+            Some(900 << 20)
+        );
+        // Before first sample (last_headroom=None, growth=0): returns raw unchanged.
+        assert_eq!(
+            usable_headroom_for(Some(2 * GIB), None, 0, None),
+            Some(2 * GIB)
+        );
+        // Missing live sample falls back to last_headroom.
+        assert_eq!(usable_headroom_for(None, Some(6 * GIB), 4 * GIB, None), Some(6 * GIB));
+        // QA simulation cap clamps reported headroom even when growth/raw are large.
+        assert_eq!(
+            usable_headroom_for(Some(10 * GIB), Some(12 * GIB), 93 * GIB, Some(2 * GIB)),
+            Some(2 * GIB)
+        );
+        assert_eq!(
+            usable_headroom_for(Some(10 * GIB), Some(1 << 30), 93 * GIB, Some(2 * GIB)),
+            Some(1 * GIB)
+        );
     }
 }

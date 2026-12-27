@@ -724,11 +724,31 @@ pub fn forget_app_nvph() -> u64 {
     crate::drivercache::forget_app_nvph()
 }
 
+/// Live progress snapshot reported by [`rewarm_used_with_stats`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RewarmProgress {
+    pub done: usize,
+    pub total: usize,
+    pub loaded: usize,
+    pub compiled: usize,
+    pub missing: usize,
+}
+
 /// Like [`rewarm_used`], invoking `on_progress(done, total)` periodically so
 /// CLI/Launcher UIs do not appear stalled during the bounded NVIDIA tail pass.
 pub fn rewarm_used_with_progress(
     threads: usize,
     on_progress: impl Fn(usize, usize) + Sync,
+) -> Result<RewarmSummary, String> {
+    rewarm_used_with_stats(threads, |p| on_progress(p.done, p.total))
+}
+
+/// Like [`rewarm_used_with_progress`], also reporting live `loaded` (cache hit),
+/// `compiled` (driver miss), and `missing` counts so UIs accurately distinguish
+/// cache loads from actual recompilation.
+pub fn rewarm_used_with_stats(
+    threads: usize,
+    on_progress: impl Fn(RewarmProgress) + Sync,
 ) -> Result<RewarmSummary, String> {
     let host = crate::host::host().ok_or("no D3D12 host device")?;
     if host.adapter_vendor() != Some(0x10DE) {
@@ -762,7 +782,7 @@ pub fn rewarm_used_with_progress(
     let missing = AtomicUsize::new(0);
     let deadline = started + REWARM_TAIL_BUDGET;
     let total = plan.records.len();
-    on_progress(0, total);
+    on_progress(RewarmProgress { done: 0, total, ..Default::default() });
     std::thread::scope(|s| {
         for _ in 0..threads.clamp(1, total.max(1)) {
             s.spawn(|| {
@@ -796,21 +816,36 @@ pub fn rewarm_used_with_progress(
                     }
                     let finished = done.fetch_add(1, Ordering::Relaxed) + 1;
                     if finished == total || finished.is_multiple_of(64) {
-                        on_progress(finished, total);
+                        on_progress(RewarmProgress {
+                            done: finished,
+                            total,
+                            loaded: loaded.load(Ordering::Relaxed),
+                            compiled: compiled.load(Ordering::Relaxed),
+                            missing: missing.load(Ordering::Relaxed),
+                        });
                     }
                 }
             });
         }
     });
     let final_done = done.into_inner();
+    let final_loaded = loaded.into_inner();
+    let final_compiled = compiled.into_inner();
+    let final_missing = missing.into_inner();
     if final_done < total {
-        on_progress(final_done, total);
+        on_progress(RewarmProgress {
+            done: final_done,
+            total,
+            loaded: final_loaded,
+            compiled: final_compiled,
+            missing: final_missing,
+        });
     }
     Ok(RewarmSummary {
         selected: total,
-        loaded: loaded.into_inner(),
-        compiled: compiled.into_inner(),
-        missing: missing.into_inner(),
+        loaded: final_loaded,
+        compiled: final_compiled,
+        missing: final_missing,
         elapsed_ms: started.elapsed().as_millis() as u64,
         skipped_non_nvidia: false,
     })
@@ -1003,11 +1038,13 @@ pub(super) const ANOTHER_TRY: usize = 5;
 /// Whether a precompile run is safe to stamp as complete (`121-cointosser` `is_whole`).
 /// Refuses stamping when any PSO hit transient OOM (`another_time > 0`) or could
 /// not be persisted (`not_kept > 0`), or the run did not finish `through` all shards.
+#[cfg(test)]
 pub(crate) fn is_whole(through: bool, another_time: u64, not_kept: u64) -> bool {
     through && another_time == 0 && not_kept == 0
 }
 
 /// Returns `true` for transient OOM / page-file commitment-limit HRESULTs.
+#[cfg(test)]
 #[inline]
 pub(crate) const fn is_transient_oom_hr(hr: u32) -> bool {
     hr == 0x8007_000E || hr == 0x8007_05AF || hr == 1455

@@ -33,6 +33,14 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
+use larp_titledb::rvadb::hle::ultrawide::{
+    FRUSTUM_ASPECT_SITE, FRUSTUM_ASPECT_TARGET, OUTPUT_ASPECT_RVA, SAFEZONE_REFRESH_SITE,
+    SAFEZONE_SITE_1, SAFEZONE_SITE_2, SAFEZONE_TARGET_1, SAFEZONE_TARGET_2,
+    SAFEZONE_VISIT_THUNK_RVA, SAFEZONE_VISITOR_BUILD_RVA, SAFEZONE_VISITOR_CALL_RVA,
+    SAFEZONE_VTABLE_RVA, UI_HEIGHT_RVA, UI_WIDTH_RVA, VFOV_SYNC_SITE, VFOV_SYNC_TARGET,
+    VIEWBOX_PARAMS_VTABLE_RVA, VIEWBOX_VTABLE_RVA,
+};
+
 /// First 16 hex digits of supported retail build `1.0.2.1`'s BLAKE3 digest.
 const SUPPORTED_BUILD: &str = "b99f876b74d4a77f";
 
@@ -45,45 +53,25 @@ const MAX_VALID_ASPECT: f32 = 6.0;
 /// Legacy 16:9 UI render-target size kept unchanged to avoid VRAM bloat.
 pub const UI_RT_NO_BLOAT: (u32, u32) = (3840, 2160);
 
-/// Site 1: `0x140737D0D: call 0x14073C0D0` (returns constant `16.0/9.0` in `xmm0`).
-const FRUSTUM_ASPECT_SITE: usize = 0x0073_7D0D;
-const FRUSTUM_ASPECT_TARGET: usize = 0x0073_C0D0;
+/// Site 1: `FRUSTUM_ASPECT_SITE` calling `FRUSTUM_ASPECT_TARGET` (returns constant `16.0/9.0` in `xmm0`).
 const FRUSTUM_ASPECT_OLD: [u8; 5] = [0xE8, 0xBE, 0x43, 0x00, 0x00];
-/// Title global storing the active output aspect (`f32`).
-const OUTPUT_ASPECT_RVA: usize = 0x0A94_3960;
 
-/// Site 2: `0x140737BA6: call 0x1453AF7F0` (syncs `[rcx+0x20]` -> `[rcx+0x180]`,
+/// Site 2: `VFOV_SYNC_SITE` calling `VFOV_SYNC_TARGET` (syncs `[rcx+0x20]` -> `[rcx+0x180]`,
 /// leaving vertical FOV degrees at `[rcx+0x1D0]` for `tanf(vfov/2)` at `+0x737D26`).
-const VFOV_SYNC_SITE: usize = 0x0073_7BA6;
-const VFOV_SYNC_TARGET: usize = 0x053A_F7F0;
 const VFOV_SYNC_OLD: [u8; 5] = [0xE8, 0x45, 0x7C, 0xC7, 0x04];
 const VIEWPORT_VFOV_OFF: usize = 0x1D0;
 
-/// Site 3a: `0x141F69E02: call 0x1405C61A0` (UI safezone node-tree walk).
-const SAFEZONE_SITE_1: usize = 0x01F6_9E02;
-const SAFEZONE_TARGET_1: usize = 0x005C_61A0;
+/// Site 3a: `SAFEZONE_SITE_1` calling `SAFEZONE_TARGET_1` (UI safezone node-tree walk).
 const SAFEZONE_OLD_1: [u8; 5] = [0xE8, 0x99, 0xC3, 0x65, 0xFE];
 
-/// Site 3b: `0x1412A5051: call 0x1407BD520` (UI safezone scale pair computation).
-const SAFEZONE_SITE_2: usize = 0x012A_5051;
-const SAFEZONE_TARGET_2: usize = 0x007B_D520;
+/// Site 3b: `SAFEZONE_SITE_2` calling `SAFEZONE_TARGET_2` (UI safezone scale pair computation).
 const SAFEZONE_OLD_2: [u8; 5] = [0xE8, 0xCA, 0x84, 0x51, 0xFF];
 
 /// Preserved refresh write (`vmovups [rsi + 0x114], xmm0`) — verified read-only, never patched.
-const SAFEZONE_REFRESH_SITE: usize = 0x01E0_FD30;
 const SAFEZONE_REFRESH_EXPECTED: [u8; 8] = [0xC5, 0xF8, 0x11, 0x86, 0x14, 0x01, 0x00, 0x00];
 
-/// Retail `1.0.2.1` runtime UI output dimension globals and vtables for
-/// clean-room fail-closed `uiSafezone` visitor anchoring.
-const UI_WIDTH_RVA: usize = 0x092D_7924;
-const UI_HEIGHT_RVA: usize = 0x092D_7928;
-const SAFEZONE_VTABLE_RVA: usize = 0x061A_16D0;
-const VIEWBOX_VTABLE_RVA: usize = 0x0631_2440;
-const VIEWBOX_PARAMS_VTABLE_RVA: usize = 0x0630_FF60;
-const SAFEZONE_VISIT_THUNK_RVA: usize = 0x022C_2A90;
-const SAFEZONE_VISITOR_BUILD_RVA: usize = 0x01F6_9DEC;
+/// Retail `1.0.2.1` expected byte signatures for clean-room fail-closed `uiSafezone` visitor anchoring.
 const SAFEZONE_VISITOR_BUILD_EXPECTED: [u8; 7] = [0x48, 0x89, 0x02, 0x4C, 0x89, 0x42, 0x08];
-const SAFEZONE_VISITOR_CALL_RVA: usize = 0x005C_633A;
 const SAFEZONE_VISITOR_CALL_EXPECTED: [u8; 10] = [0x48, 0x8B, 0x0E, 0x48, 0x8B, 0x46, 0x08, 0x48, 0x85, 0xC9];
 const SAFEZONE_VISIT_THUNK_EXPECTED: [u8; 6] = [0x48, 0x89, 0xD1, 0x4C, 0x89, 0xC2];
 

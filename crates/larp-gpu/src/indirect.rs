@@ -767,25 +767,6 @@ pub(crate) fn big_render() -> bool {
     big_render_for(w, h, crate::dlss::effective_scale())
 }
 
-/// `LARP_SPLIT_UNREAD=1` (opt-in, default OFF; `W9A-2` / `09-darner bf9947db`):
-/// splits `Bound::Unread` indirect dispatches into multiple parts even though
-/// no bound was read for them. Off by default so particle/batch-builder
-/// dispatches run directly without ~5 ms/frame of clamp+barrier overhead at 4K,
-/// while [`OVER`] and [`OVER_Q3`] (when `q3_split() || big_render()`) stay split.
-pub(crate) fn split_unread() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = std::env::var("LARP_SPLIT_UNREAD").ok().is_some_and(|v| {
-            matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")
-        });
-        tracing::info!(
-            on,
-            "indirect: split Bound::Unread dispatches into parts (LARP_SPLIT_UNREAD=1)"
-        );
-        on
-    })
-}
-
 /// Validates a supported single-argument indirect command signature and returns
 /// the total byte range `stride * max` (`W9C-6` / `50-larp-nerr 32382ef`).
 pub(crate) fn record_bytes(args: &[[u32; 4]], stride: u32, max: u32) -> Option<u64> {
@@ -954,8 +935,8 @@ pub(crate) fn bound_split(list: &HostList, src: (&ID3D12Resource, u64)) -> Optio
     let bytes = u64::from(SPLIT) * PART_BYTES;
     let (dst, at) = list.indirect_slot(bytes)?;
     let ok = clamp_into_at(list, c, (&dst, at), budget, src, None, spec, IN_PARTS);
-    if ok {
-        RAY_LIST_SPLITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if ok && RAY_LIST_SPLITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
+        tracing::info!("indirect: >65,535-group ray-list dispatch split active (W20A-2)");
     }
     ok.then_some((dst, at))
 }
@@ -1577,6 +1558,7 @@ pub(crate) fn report_corner_indirect_stats() {
         corner_midpass_chunks,
         corner_midpass_draws,
         corner_midpass_overflows,
+        ray_list_splits = RAY_LIST_SPLITS.load(std::sync::atomic::Ordering::Relaxed),
         corner_prepass_rej_drawn = rej[CornerPrepassReject::Drawn as usize],
         corner_prepass_rej_epoch = rej[CornerPrepassReject::Epoch as usize],
         corner_prepass_rej_kill = rej[CornerPrepassReject::KillOrUav as usize],
@@ -2176,19 +2158,11 @@ impl BoundClass {
                     (None, split_parts())
                 } else if let Some(b) = fallback {
                     (Some(b), 1)
-                } else if split_unread() {
-                    (None, split_parts())
                 } else {
                     (Some(Bound::Unread), 1)
                 }
             }
-            Self::Unread => {
-                if hw_covers_all || !split_unread() {
-                    (Some(Bound::Unread), 1)
-                } else {
-                    (None, split_parts())
-                }
-            }
+            Self::Unread => (Some(Bound::Unread), 1),
         }
     }
 
@@ -2639,93 +2613,6 @@ fn amd_mesh_mdei_gated_log_once() {
         amd_mesh_mdei_gated = 1u64,
         "indirect: amd_mesh_mdei_gated skipped native mesh MDEI batch on AMD (set LARP_AMD_MESH_MDEI=1 to opt in)"
     );
-}
-
-/// `V3-4.2` / `NS3-3.2`: In-line mid-list `gather_cs` mode (`LARP_MDEI_INLINE`):
-/// - `0` / `off` (DEFAULT): Pure prelude-hoisted MDEI + range-exact `written_ranges`
-///   + `IBV`/`VBV`/`CBV`/`UAV`/`SRV`/`CONSTANT` signatures. Profile-first 4-Bucket
-///   triage on RTX 3080 Ti `1440p` proved mid-list `gather_cs` + 2 buffer barriers
-///   causes `-3.6 FPS` (`all`: 73 Gfx<->Compute WFI drains/f) and `-1.0 FPS` (`compute`:
-///   drains concurrent compute wave overlap), whereas pure prelude-hoisted holds
-///   `36.9 FPS` with `Pan 0.1% +3.1 FPS` and `-161 MiB` VRAM.
-///   Cross-GPU confirmation (`gtx1080-lead`, Pascal): `LARP_MDEI_INLINE=compute` is
-///   Bucket 4 (`96.0%` / `6.40M` wasted `n == 1` `icmp` solo runs, `1.4%` `inline_draws`,
-///   `CT sum_mean +1.55 ms` worse, `table_roll_breaks 0->20`) — DO NOT promote!
-/// - `compute`: Opt-in Compute-only (`DISPATCH`) in-line gather (Bucket 4).
-/// - `all` / `1` / `on`: Opt-in Graphics + Compute in-line gather.
-#[inline(always)]
-pub(crate) fn mdei_inline_mode() -> u8 {
-    use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
-    static STATE: AtomicU8 = AtomicU8::new(0);
-    let s = STATE.load(Relaxed);
-    if s != 0 {
-        return s - 1;
-    }
-    #[cold]
-    #[inline(never)]
-    fn init() -> u8 {
-        static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-        let mode = *MODE.get_or_init(|| {
-            let mode = match std::env::var("LARP_MDEI_INLINE")
-                .ok()
-                .as_deref()
-                .map(|s| s.trim().to_ascii_lowercase())
-                .as_deref()
-            {
-                Some("compute" | "cs") => 1u8,
-                Some("1" | "all" | "on" | "true" | "yes") => 2u8,
-                _ => 0u8, // default: off (pure prelude-hoisted; zero mid-list WFI drains!)
-            };
-            tracing::info!(
-                mode = match mode { 0 => "off", 1 => "compute", _ => "all" },
-                gfx_min = mdei_inline_min_run(),
-                compute_min = mdei_inline_compute_min_run(),
-                "indirect: in-line mid-list Mega-MDEI gather + IBV/VBV/CBV/UAV signatures (LARP_MDEI_INLINE)"
-            );
-            mode
-        });
-        STATE.store(mode + 1, Relaxed);
-        mode
-    }
-    init()
-}
-
-/// Returns whether in-line mid-list `gather_cs` is allowed for `is_compute`.
-#[inline(always)]
-pub(crate) fn mdei_inline_allowed(is_compute: bool) -> bool {
-    match mdei_inline_mode() {
-        0 => false,
-        1 => is_compute,
-        _ => true,
-    }
-}
-
-/// Minimum run length for Graphics in-line mid-list MDEI (`LARP_MDEI_INLINE_MIN_RUN`,
-/// default `16`, amortizing Gfx<->Compute switch + scoped barriers when opted in via `=all`).
-#[inline]
-pub(crate) fn mdei_inline_min_run() -> usize {
-    static MIN: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *MIN.get_or_init(|| {
-        std::env::var("LARP_MDEI_INLINE_MIN_RUN")
-            .ok()
-            .and_then(|v| v.trim().parse::<usize>().ok())
-            .unwrap_or(16)
-            .clamp(2, 64)
-    })
-}
-
-/// Minimum run length for Compute in-line mid-list MDEI (`LARP_MDEI_INLINE_COMPUTE_MIN_RUN`,
-/// default `8`, zero Gfx<->Compute switch, amortizing 2 compute buffer barriers).
-#[inline]
-pub(crate) fn mdei_inline_compute_min_run() -> usize {
-    static MIN: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *MIN.get_or_init(|| {
-        std::env::var("LARP_MDEI_INLINE_COMPUTE_MIN_RUN")
-            .ok()
-            .and_then(|v| v.trim().parse::<usize>().ok())
-            .unwrap_or(8)
-            .clamp(2, 64)
-    })
 }
 
 /// Global shared fence-guarded 32 MiB (4 × 8 MiB quadrant) MDEI destination
@@ -3830,36 +3717,20 @@ unsafe fn emit_borrowed_buffer_barriers(
     };
     if raws.len() <= MDEI_INLINE_BARRIER_CAP {
         let mut buf = [const { std::mem::MaybeUninit::<D3D12_BUFFER_BARRIER>::uninit() }; MDEI_INLINE_BARRIER_CAP];
-        let mut n = 0usize;
-        for &raw in raws {
-            if crate::heapfeed::is_l0_buffer_raw(raw) {
-                continue;
-            }
-            buf[n].write(make(raw));
-            n += 1;
-        }
-        if n == 0 {
-            return;
+        for (i, &raw) in raws.iter().enumerate() {
+            buf[i].write(make(raw));
         }
         let group = D3D12_BARRIER_GROUP {
             Type: D3D12_BARRIER_TYPE_BUFFER,
-            NumBarriers: n as u32,
+            NumBarriers: raws.len() as u32,
             Anonymous: D3D12_BARRIER_GROUP_0 {
                 pBufferBarriers: buf.as_ptr().cast::<D3D12_BUFFER_BARRIER>(),
             },
         };
-        // SAFETY: `buf[..n]` is initialized with live borrowed resources.
+        // SAFETY: `buf[..raws.len()]` is initialized with live borrowed resources.
         unsafe { list7.Barrier(&[group]) };
     } else {
-        let buf: Vec<D3D12_BUFFER_BARRIER> = raws
-            .iter()
-            .copied()
-            .filter(|&raw| !crate::heapfeed::is_l0_buffer_raw(raw))
-            .map(make)
-            .collect();
-        if buf.is_empty() {
-            return;
-        }
+        let buf: Vec<D3D12_BUFFER_BARRIER> = raws.iter().copied().map(make).collect();
         let group = D3D12_BARRIER_GROUP {
             Type: D3D12_BARRIER_TYPE_BUFFER,
             NumBarriers: buf.len() as u32,
@@ -3982,9 +3853,6 @@ unsafe fn emit_mdei_gather_pre_barriers(
             MDEI_INLINE_BARRIER_CAP * 2];
         let mut i = 0usize;
         for &raw in src_raws {
-            if crate::heapfeed::is_l0_buffer_raw(raw) {
-                continue;
-            }
             buf[i].write(make(
                 raw,
                 src_sync_before,
@@ -3995,9 +3863,6 @@ unsafe fn emit_mdei_gather_pre_barriers(
             i += 1;
         }
         for &raw in war_dst_raws {
-            if crate::heapfeed::is_l0_buffer_raw(raw) {
-                continue;
-            }
             buf[i].write(make(
                 raw,
                 dst_sync_before,
@@ -4006,9 +3871,6 @@ unsafe fn emit_mdei_gather_pre_barriers(
                 dst_access_after,
             ));
             i += 1;
-        }
-        if i == 0 {
-            return;
         }
         let group = D3D12_BARRIER_GROUP {
             Type: D3D12_BARRIER_TYPE_BUFFER,
@@ -4022,9 +3884,6 @@ unsafe fn emit_mdei_gather_pre_barriers(
     } else {
         let mut buf = Vec::with_capacity(total);
         for &raw in src_raws {
-            if crate::heapfeed::is_l0_buffer_raw(raw) {
-                continue;
-            }
             buf.push(make(
                 raw,
                 src_sync_before,
@@ -4034,9 +3893,6 @@ unsafe fn emit_mdei_gather_pre_barriers(
             ));
         }
         for &raw in war_dst_raws {
-            if crate::heapfeed::is_l0_buffer_raw(raw) {
-                continue;
-            }
             buf.push(make(
                 raw,
                 dst_sync_before,
@@ -4044,9 +3900,6 @@ unsafe fn emit_mdei_gather_pre_barriers(
                 dst_access_before,
                 dst_access_after,
             ));
-        }
-        if buf.is_empty() {
-            return;
         }
         let group = D3D12_BARRIER_GROUP {
             Type: D3D12_BARRIER_TYPE_BUFFER,
@@ -4595,9 +4448,6 @@ fn record_mdei_gather_inline_inner(
         let src_gpu = unsafe { src_res.GetGPUVirtualAddress() };
         src_gpus[src_n] = (src_gpu, jobs_off_dw, job_count);
         src_n += 1;
-        if crate::heapfeed::is_l0_buffer_raw(src_raws[src_idx]) {
-            continue;
-        }
         let borrowed_res = unsafe { ID3D12Resource::from_raw(raw) };
         pre_barriers[pre_n].write(D3D12_BUFFER_BARRIER {
             SyncBefore: sync_before,
@@ -5591,35 +5441,20 @@ unsafe fn emit_pass_gather_barriers(
     if specs.len() <= MDEI_INLINE_BARRIER_CAP {
         let mut buf =
             [const { std::mem::MaybeUninit::<D3D12_BUFFER_BARRIER>::uninit() }; MDEI_INLINE_BARRIER_CAP];
-        let mut n = 0usize;
-        for s in specs {
-            if crate::heapfeed::is_l0_buffer_raw(s.buf_raw) {
-                continue;
-            }
-            buf[n].write(make(s));
-            n += 1;
-        }
-        if n == 0 {
-            return;
+        for (i, s) in specs.iter().enumerate() {
+            buf[i].write(make(s));
         }
         let group = D3D12_BARRIER_GROUP {
             Type: D3D12_BARRIER_TYPE_BUFFER,
-            NumBarriers: n as u32,
+            NumBarriers: specs.len() as u32,
             Anonymous: D3D12_BARRIER_GROUP_0 {
                 pBufferBarriers: buf.as_ptr().cast::<D3D12_BUFFER_BARRIER>(),
             },
         };
-        // SAFETY: `buf[..n]` is initialized with live borrowed resources.
+        // SAFETY: `buf[..specs.len()]` is initialized with live borrowed resources.
         unsafe { list7.Barrier(&[group]) };
     } else {
-        let buf: Vec<D3D12_BUFFER_BARRIER> = specs
-            .iter()
-            .filter(|s| !crate::heapfeed::is_l0_buffer_raw(s.buf_raw))
-            .map(make)
-            .collect();
-        if buf.is_empty() {
-            return;
-        }
+        let buf: Vec<D3D12_BUFFER_BARRIER> = specs.iter().map(make).collect();
         let group = D3D12_BARRIER_GROUP {
             Type: D3D12_BARRIER_TYPE_BUFFER,
             NumBarriers: buf.len() as u32,
@@ -5804,7 +5639,8 @@ pub(crate) fn mdei_gather_ready() -> bool {
 }
 
 // ---------------------------------------------------------------------------
-// GPU-2d: `rt_build` Loop 1 & Loop 5 `ExecuteIndirect(RootConstants+Dispatch)`
+// GPU-2d / NS3-4.2: `rt_build` Loop 1 & Loop 5 `ExecuteIndirect` C-ABI item
+// & single-source-of-truth forwarding shims (`crate::rt::build_b`).
 // ---------------------------------------------------------------------------
 
 /// C-ABI dispatch item mirroring `larp_recomp::rt_build::RtBuildDispatchItem`.
@@ -5815,337 +5651,31 @@ pub struct RtBuildDispatchItem {
     pub groups_x: u32,
 }
 
-static RT_BUILD_INDIRECT_BATCHES: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
-static RT_BUILD_INDIRECT_ITEMS: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
-static RT_BUILD_INDIRECT_FALLBACKS: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
-static RT_BUILD_DEFAULT_INDIRECT_CALLS: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
-
-/// Default capacity of the dedicated `D3D12_HEAP_TYPE_DEFAULT` VRAM ring backing
-/// `rt_build` Loop 1/5 `ExecuteIndirect` arguments (`ACCESS_INDIRECT_ARGUMENT`).
-const RT_BUILD_DEFAULT_RING_BYTES: u64 = 4 << 20;
-
-struct RtBuildDefaultRing {
-    buf: ID3D12Resource,
-    cap: u64,
-    ring: GuardedRing,
-}
-// SAFETY: D3D12 resources are free-threaded; `GuardedRing` hands out disjoint
-// 256-byte-aligned sub-ranges guarded by per-quadrant GPU landed-frame fences.
-unsafe impl Send for RtBuildDefaultRing {}
-unsafe impl Sync for RtBuildDefaultRing {}
-
-fn rt_build_default_ring() -> Option<&'static RtBuildDefaultRing> {
-    static RING: std::sync::OnceLock<Option<RtBuildDefaultRing>> = std::sync::OnceLock::new();
-    RING.get_or_init(|| {
-        let h = host()?;
-        let cap = RT_BUILD_DEFAULT_RING_BYTES;
-        let buf = crate::heaps::buffer(
-            &h.device,
-            crate::heaps::Kind::Card,
-            crate::hostmem::Pool::Bind,
-            cap,
-            D3D12_RESOURCE_STATE_COMMON,
-            D3D12_RESOURCE_FLAG_NONE,
-        )
-        .or_else(|| {
-            let heap = D3D12_HEAP_PROPERTIES {
-                Type: D3D12_HEAP_TYPE_DEFAULT,
-                ..Default::default()
-            };
-            let desc = D3D12_RESOURCE_DESC {
-                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-                Width: cap,
-                Height: 1,
-                DepthOrArraySize: 1,
-                MipLevels: 1,
-                SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC {
-                    Count: 1,
-                    Quality: 0,
-                },
-                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-                Flags: D3D12_RESOURCE_FLAG_NONE,
-                ..Default::default()
-            };
-            let mut made: Option<ID3D12Resource> = None;
-            // SAFETY: plain committed `D3D12_HEAP_TYPE_DEFAULT` VRAM buffer creation.
-            let res = unsafe {
-                h.device.CreateCommittedResource(
-                    &heap,
-                    D3D12_HEAP_FLAG_NONE,
-                    &desc,
-                    D3D12_RESOURCE_STATE_COMMON,
-                    None,
-                    &mut made,
-                )
-            };
-            match res {
-                Ok(()) => made.inspect(|b| {
-                    crate::hostmem::committed(crate::hostmem::Pool::Bind, &heap, b);
-                }),
-                Err(e) => {
-                    tracing::warn!(error = %e, cap, "indirect: rt_build DEFAULT VRAM ring allocation failed");
-                    None
-                }
-            }
-        })?;
-        crate::host::name(&buf, || format!("rt_build default indirect ring {cap:#x}"));
-        tracing::info!(
-            ring_mb = cap >> 20,
-            "indirect: allocated DEFAULT VRAM ring for rt_build Loop 1/5 ExecuteIndirect (LARP_RT_BUILD_INDIRECT=0 disables)"
-        );
-        Some(RtBuildDefaultRing {
-            buf,
-            cap,
-            ring: GuardedRing::new(),
-        })
-    })
-    .as_ref()
-}
-
-fn rt_build_alloc_default(size: u64, align: u64) -> Option<(&'static ID3D12Resource, u64)> {
-    let ring = rt_build_default_ring()?;
-    let eff_align = align.max(MDEI_RING_ALIGN);
-    let off = ring.ring.alloc(ring.cap, size, eff_align)?;
-    Some((&ring.buf, off))
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct RtBuildDefaultBarrierSpec {
-    pub(crate) sync_before: D3D12_BARRIER_SYNC,
-    pub(crate) sync_after: D3D12_BARRIER_SYNC,
-    pub(crate) access_before: D3D12_BARRIER_ACCESS,
-    pub(crate) access_after: D3D12_BARRIER_ACCESS,
-    pub(crate) offset: u64,
-    pub(crate) size: u64,
-}
-
-/// Pre-copy Enhanced Barrier into the `D3D12_HEAP_TYPE_DEFAULT` `rt_build` indirect ring.
-#[inline]
-pub(crate) const fn rt_build_default_pre_copy_barrier(
-    same_list_reused: bool,
-) -> RtBuildDefaultBarrierSpec {
-    if same_list_reused {
-        RtBuildDefaultBarrierSpec {
-            sync_before: D3D12_BARRIER_SYNC_EXECUTE_INDIRECT,
-            sync_after: D3D12_BARRIER_SYNC_COPY,
-            access_before: D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT,
-            access_after: D3D12_BARRIER_ACCESS_COPY_DEST,
-            offset: 0,
-            size: u64::MAX,
-        }
-    } else {
-        RtBuildDefaultBarrierSpec {
-            sync_before: D3D12_BARRIER_SYNC_NONE,
-            sync_after: D3D12_BARRIER_SYNC_COPY,
-            access_before: D3D12_BARRIER_ACCESS_NO_ACCESS,
-            access_after: D3D12_BARRIER_ACCESS_COPY_DEST,
-            offset: 0,
-            size: u64::MAX,
-        }
-    }
-}
-
-/// Post-copy Enhanced Barrier publishing `DEFAULT`-VRAM indirect arguments to `ExecuteIndirect`.
-#[inline]
-pub(crate) const fn rt_build_default_post_copy_barrier() -> RtBuildDefaultBarrierSpec {
-    RtBuildDefaultBarrierSpec {
-        sync_before: D3D12_BARRIER_SYNC_COPY,
-        sync_after: D3D12_BARRIER_SYNC_EXECUTE_INDIRECT,
-        access_before: D3D12_BARRIER_ACCESS_COPY_DEST,
-        access_after: D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT,
-        offset: 0,
-        size: u64::MAX,
-    }
-}
-
-#[inline]
-pub(crate) fn rt_build_default_arg_bytes(stride_dw: u32, count: usize) -> Option<u64> {
-    u64::from(stride_dw).checked_mul(4)?.checked_mul(count as u64)
-}
-
-#[inline]
-pub(crate) fn parse_rt_build_indirect_enabled(raw: Option<&str>) -> bool {
-    !raw.is_some_and(|v| {
-        matches!(
-            v.trim().to_ascii_lowercase().as_str(),
-            "0" | "off" | "false" | "no"
-        )
-    })
-}
-
-/// Default ON (`NS3-4.2`; `LARP_RT_BUILD_INDIRECT=0|off|false|no` burn-in kill-switch):
-/// stages `rt_build` Loop 1/5 indirect argument records into `D3D12_HEAP_TYPE_DEFAULT` VRAM
-/// via `CopyBufferRegion` + Enhanced Barrier (`ACCESS_INDIRECT_ARGUMENT`, zero PCIe stalls!).
-pub(crate) fn rt_build_indirect_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = parse_rt_build_indirect_enabled(
-            std::env::var("LARP_RT_BUILD_INDIRECT").ok().as_deref(),
-        );
-        tracing::info!(
-            on,
-            "indirect: rt_build Loop 1/5 DEFAULT-VRAM ExecuteIndirect batching (LARP_RT_BUILD_INDIRECT=0 disables)"
-        );
-        on
-    })
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum RtBuildConstPlan {
-    /// Shader ignores `title_ridx`; pure 1-arg `DISPATCH` (`ByteStride = 16`).
-    PureDispatch,
-    /// `title_ridx` maps to one contiguous slice inside `user_data` (`ByteStride = (len + 3) * 4`).
-    SingleConstSlice {
-        dest_off: u8,
-        len: u8,
-        src_dwords: [u8; 8],
-    },
-}
-
-/// Pure planner mapping `title_ridx` dwords (`0..num_consts`) into the host
-/// `user_data` root constant parameter layout. Rejects disjoint multi-slices,
-/// duplicates, or out-of-range offsets so the caller falls back cleanly.
-pub(crate) fn plan_rt_build_const_layout(
-    user_data: &[larp_shader::emit::UserData],
-    title_ridx: u8,
-    num_consts: u32,
-    host_param_dwords: u32,
-) -> Option<RtBuildConstPlan> {
-    if host_param_dwords == 0 || host_param_dwords > 64 || num_consts == 0 || num_consts > 4 {
-        return None;
-    }
-    let mut entries = [(0u32, 0u8); 8];
-    let mut n = 0usize;
-    for u in user_data {
-        if u.root == larp_shader::RootType::Constants && u.slot == title_ridx {
-            if n >= entries.len() || u.dword >= num_consts || u.index >= host_param_dwords {
-                return None;
-            }
-            entries[n] = (u.index, u.dword as u8);
-            n += 1;
-        }
-    }
-    if n == 0 {
-        return Some(RtBuildConstPlan::PureDispatch);
-    }
-    entries[..n].sort_unstable_by_key(|&(dst, _)| dst);
-    let base = entries[0].0;
-    let mut src_dwords = [0u8; 8];
-    src_dwords[0] = entries[0].1;
-    for i in 1..n {
-        let prev = entries[i - 1].0;
-        let cur = entries[i].0;
-        if cur != prev + 1 {
-            return None;
-        }
-        src_dwords[i] = entries[i].1;
-    }
-    Some(RtBuildConstPlan::SingleConstSlice {
-        dest_off: u8::try_from(base).ok()?,
-        len: u8::try_from(n).ok()?,
-        src_dwords,
-    })
-}
-
-/// Packs `items` into contiguous D3D12 indirect command records matching
-/// either `expanded_mesh_dispatch_signature()` (`PureDispatch`) or the
-/// 1-constant + `DISPATCH` `MdeiSigKey` (`SingleConstSlice`).
-/// Returns the command stride in dwords.
-pub(crate) fn pack_rt_build_indirect_words(
-    plan: &RtBuildConstPlan,
-    items: &[RtBuildDispatchItem],
-    tiny_sim: bool,
-    out: &mut Vec<u32>,
-) -> Result<u32, &'static str> {
-    if items.len() < 2 {
-        return Err("count_lt_2");
-    }
-    out.clear();
-    let stride_dw = match *plan {
-        RtBuildConstPlan::PureDispatch => {
-            out.reserve(items.len().checked_mul(4).ok_or("overflow")?);
-            for it in items {
-                if it.groups_x == 0 || it.groups_x > PART {
-                    return Err("bad_groups_x");
-                }
-                let gx = if tiny_sim { 1 } else { it.groups_x };
-                out.extend_from_slice(&[gx, 1, 1, 0]);
-            }
-            4
-        }
-        RtBuildConstPlan::SingleConstSlice { len, src_dwords, .. } => {
-            let l = usize::from(len);
-            let sd = u32::from(len) + 3;
-            out.reserve(items.len().checked_mul(sd as usize).ok_or("overflow")?);
-            for it in items {
-                if it.groups_x == 0 || it.groups_x > PART {
-                    return Err("bad_groups_x");
-                }
-                for &dw in &src_dwords[..l] {
-                    out.push(it.consts[usize::from(dw)]);
-                }
-                let gx = if tiny_sim { 1 } else { it.groups_x };
-                out.extend_from_slice(&[gx, 1, 1]);
-            }
-            sd
-        }
-    };
-    Ok(stride_dw)
-}
-
-#[inline]
-fn rt_build_mdei_key(root_raw: usize, host_param: u8, dest_off: u8, len: u8) -> MdeiSigKey {
-    MdeiSigKey {
-        root_raw,
-        kind: 2,
-        has_ibv: false,
-        vbv_count: 0,
-        vbv_slots: [0; MDEI_MAX_VBVS],
-        desc_count: 0,
-        desc_params: [0; MDEI_MAX_DESCS],
-        desc_kinds: [0; MDEI_MAX_DESCS],
-        const_count: 1,
-        const_params: [host_param, 0, 0],
-        const_offsets: [dest_off, 0, 0],
-        const_lens: [len, 0, 0],
-    }
-}
-
-/// C-ABI bridge returning cumulative Stage 0 counters for `build_b_prof_summary`.
+/// C-ABI bridge returning cumulative Stage 0 counters from `crate::rt::build_b`.
 #[unsafe(no_mangle)]
 pub extern "C" fn larp_rt_build_indirect_stats(
     out_batches: *mut u64,
     out_items: *mut u64,
     out_fallbacks: *mut u64,
 ) {
-    use std::sync::atomic::Ordering::Relaxed;
-    // SAFETY: nullable output pointers checked before write.
-    unsafe {
-        if !out_batches.is_null() {
-            *out_batches = RT_BUILD_INDIRECT_BATCHES.load(Relaxed);
-        }
-        if !out_items.is_null() {
-            *out_items = RT_BUILD_INDIRECT_ITEMS.load(Relaxed);
-        }
-        if !out_fallbacks.is_null() {
-            *out_fallbacks = RT_BUILD_INDIRECT_FALLBACKS.load(Relaxed);
-        }
-    }
+    crate::rt::build_b::larp_rt_build_b_indirect_stats(
+        out_batches,
+        out_items,
+        out_fallbacks,
+        std::ptr::null_mut(),
+        std::ptr::null_mut(),
+        std::ptr::null_mut(),
+    );
 }
 
 /// C-ABI bridge returning cumulative `DEFAULT`-VRAM `build_b` `ExecuteIndirect` calls.
 #[unsafe(no_mangle)]
 pub extern "C" fn larp_rt_build_default_indirect_calls() -> u64 {
-    RT_BUILD_DEFAULT_INDIRECT_CALLS.load(std::sync::atomic::Ordering::Relaxed)
+    crate::rt::build_b::stage0_stats().3
 }
 
-/// C-ABI bridge invoked by `larp-recomp::rt_build` Loop 1 & Loop 5 to emit
-/// `items[0..count]` as one `ExecuteIndirect` call after the anchor dispatch.
-/// Returns `1` on success, `0` when the caller must fall back per-item.
+/// C-ABI forwarding shim delegating to the canonical 4-slot ping-pong
+/// `D3D12_HEAP_TYPE_DEFAULT` VRAM `ExecuteIndirect` batcher in `crate::rt::build_b`.
 #[unsafe(no_mangle)]
 pub extern "C" fn larp_rt_build_dispatch_batch(
     cmd_list: *mut std::ffi::c_void,
@@ -6155,248 +5685,14 @@ pub extern "C" fn larp_rt_build_dispatch_batch(
     items: *const RtBuildDispatchItem,
     count: usize,
 ) -> u32 {
-    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-    use windows::core::Interface;
-
-    static RT_BUILD_FB_REASONS: [AtomicU64; 11] = [
-        AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
-        AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
-        AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
-    ];
-    let fail = |reason: usize| -> u32 {
-        RT_BUILD_FB_REASONS[reason.min(10)].fetch_add(1, Relaxed);
-        let total = RT_BUILD_INDIRECT_FALLBACKS.fetch_add(1, Relaxed) + 1;
-        if total == 100 {
-            tracing::info!(
-                args = RT_BUILD_FB_REASONS[0].load(Relaxed),
-                vtbl = RT_BUILD_FB_REASONS[1].load(Relaxed),
-                split = RT_BUILD_FB_REASONS[2].load(Relaxed),
-                no_pso = RT_BUILD_FB_REASONS[3].load(Relaxed),
-                pso_flags = RT_BUILD_FB_REASONS[4].load(Relaxed),
-                struct_idx = RT_BUILD_FB_REASONS[5].load(Relaxed),
-                no_user_data = RT_BUILD_FB_REASONS[6].load(Relaxed),
-                const_plan = RT_BUILD_FB_REASONS[7].load(Relaxed),
-                upload = RT_BUILD_FB_REASONS[8].load(Relaxed),
-                sig = RT_BUILD_FB_REASONS[9].load(Relaxed),
-                bind = RT_BUILD_FB_REASONS[10].load(Relaxed),
-                title_ridx,
-                num_consts,
-                count,
-                "indirect: rt_build_indirect first-100 fallback reason breakdown"
-            );
-        }
-        0
-    };
-    if !rt_build_indirect_enabled()
-        || cmd_list.is_null()
-        || title_pso == 0
-        || title_ridx > u8::MAX as u32
-        || !(1..=4).contains(&num_consts)
-        || items.is_null()
-        || count < 2
-        || count > u32::MAX as usize
-    {
-        return fail(0);
-    }
-    let hooks = crate::list::direct_list_hooks();
-    // SAFETY: title command lists are COM objects whose first word is their vtable pointer.
-    let vtbl = unsafe { cmd_list.cast::<usize>().read() };
-    if vtbl != hooks.vtable_std && vtbl != hooks.vtable_newer {
-        return fail(1);
-    }
-    // `list.rs::tests::state_cell_dirty_tracking_and_list_hot_layout` locks
-    // `offset_of!(List, split_active) == 0x980`; never bypass an active split encoder.
-    let split_active = unsafe { cmd_list.cast::<u8>().add(0x980).read() != 0 };
-    if split_active {
-        return fail(2);
-    }
-    let _ = title_pso; // RAGE grcPipelineState* wrapper; resolve real host PSO from `State` bound by the anchor dispatch.
-    let ridx_u8 = title_ridx as u8;
-    // SAFETY: caller supplies `count` initialized `RtBuildDispatchItem` records.
-    let slice = unsafe { std::slice::from_raw_parts(items, count) };
-    let tiny_sim = crate::draw::infinite_gpu_sim() == crate::draw::InfiniteGpuSim::Tiny;
-
-    let mut emitted = false;
-    let mut reason = 3usize;
-    crate::list::with_state(cmd_list.cast::<crate::object::Object>(), |list, state| {
-        let Some(p) = state.resolve_pipeline() else {
-            reason = 3;
-            return;
-        };
-        let group_base_overflow =
-            p.group_base.is_some() && slice.iter().any(|it| it.groups_x > crate::indirect::PART);
-        if !p.compute
-            || p.stages.len() != 1
-            || p.ser.is_some()
-            || group_base_overflow
-            || p.window_visibility_barrier
-            || p.post_temporal_barrier
-            || p.rt_gather_primary_far
-            || p.rt_gather_irradiance_far
-            || crate::native::is_candidate_enabled(p)
-            || crate::gametaa::follows(p)
-            || crate::barriers::exposure_wait_active()
-            || crate::pipeline::spec::mode() != crate::pipeline::spec::Mode::Off
-        {
-            reason = 4;
-            return;
-        }
-        let stage = &p.stages[0];
-        if stage
-            .plan
-            .structure_user
-            .iter()
-            .any(|opt| opt.is_some_and(|(s, _)| s == ridx_u8))
-            || stage
-                .plan
-                .tables
-                .iter()
-                .any(|tb| tb.indexed.iter().any(|ix| ix.constant_slot == ridx_u8))
-        {
-            reason = 5;
-            return;
-        }
-        let Some((host_param, host_dwords)) = stage.user_data else {
-            reason = 6;
-            return;
-        };
-        let Ok(host_param_u8) = u8::try_from(host_param) else {
-            reason = 6;
-            return;
-        };
-        let Some(plan) = plan_rt_build_const_layout(
-            &stage.translated().host.user_data,
-            ridx_u8,
-            num_consts,
-            host_dwords,
-        ) else {
-            reason = 7;
-            return;
-        };
-        thread_local! {
-            static SCRATCH: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
-        }
-        let packed = SCRATCH.with(|cell| {
-            let mut buf = cell.borrow_mut();
-            let stride_dw = pack_rt_build_indirect_words(&plan, slice, tiny_sim, &mut buf).ok()?;
-            let arg_bytes = rt_build_default_arg_bytes(stride_dw, count)?;
-            let (upload_buf, upload_off) = mdei_alloc_upload_offset(&buf, 4)?;
-            let (default_buf, default_off) = rt_build_alloc_default(arg_bytes, 4)?;
-            Some((upload_buf, upload_off, default_buf, default_off, arg_bytes))
-        });
-        let Some((upload_buf, upload_off, default_buf, default_off, arg_bytes)) = packed else {
-            reason = 8;
-            return;
-        };
-        let sig_raw = match plan {
-            RtBuildConstPlan::PureDispatch => {
-                let Some(sig) = expanded_mesh_dispatch_signature() else {
-                    reason = 9;
-                    return;
-                };
-                sig.as_raw()
-            }
-            RtBuildConstPlan::SingleConstSlice { dest_off, len, .. } => {
-                let key = rt_build_mdei_key(p.root.as_raw() as usize, host_param_u8, dest_off, len);
-                let Some(raw) = mdei_command_signature_raw(key, &p.root) else {
-                    reason = 9;
-                    return;
-                };
-                raw
-            }
-        };
-        // SAFETY: immortal TLS/global cached command signature.
-        let Some(sig) = (unsafe { ID3D12CommandSignature::from_raw_borrowed(&sig_raw) }) else {
-            reason = 9;
-            return;
-        };
-        if !state.bind(list, p, true) {
-            reason = 10;
-            return;
-        }
-        list.keep(upload_buf);
-        list.keep(default_buf);
-        let pre = rt_build_default_pre_copy_barrier(true);
-        let post = rt_build_default_post_copy_barrier();
-        // SAFETY: open command list; `default_buf` is immortal in `DEFAULT` VRAM and
-        // `ManuallyDrop` borrows without COM AddRef/Release.
-        unsafe {
-            let pre_borrowed = ID3D12Resource::from_raw(default_buf.as_raw());
-            let pre_b = D3D12_BUFFER_BARRIER {
-                SyncBefore: pre.sync_before,
-                SyncAfter: pre.sync_after,
-                AccessBefore: pre.access_before,
-                AccessAfter: pre.access_after,
-                pResource: std::mem::ManuallyDrop::new(Some(pre_borrowed)),
-                Offset: pre.offset,
-                Size: pre.size,
-            };
-            let pre_g = D3D12_BARRIER_GROUP {
-                Type: D3D12_BARRIER_TYPE_BUFFER,
-                NumBarriers: 1,
-                Anonymous: D3D12_BARRIER_GROUP_0 {
-                    pBufferBarriers: &pre_b,
-                },
-            };
-            list.list7.Barrier(&[pre_g]);
-            list.list.CopyBufferRegion(
-                default_buf,
-                default_off,
-                upload_buf,
-                upload_off,
-                arg_bytes,
-            );
-            let post_borrowed = ID3D12Resource::from_raw(default_buf.as_raw());
-            let post_b = D3D12_BUFFER_BARRIER {
-                SyncBefore: post.sync_before,
-                SyncAfter: post.sync_after,
-                AccessBefore: post.access_before,
-                AccessAfter: post.access_after,
-                pResource: std::mem::ManuallyDrop::new(Some(post_borrowed)),
-                Offset: post.offset,
-                Size: post.size,
-            };
-            let post_g = D3D12_BARRIER_GROUP {
-                Type: D3D12_BARRIER_TYPE_BUFFER,
-                NumBarriers: 1,
-                Anonymous: D3D12_BARRIER_GROUP_0 {
-                    pBufferBarriers: &post_b,
-                },
-            };
-            list.list7.Barrier(&[post_g]);
-        }
-        crate::barriers::loom_dispatch(list);
-        // SAFETY: open command list; `sig`, `default_buf` (`DEFAULT` VRAM, now in
-        // `ACCESS_INDIRECT_ARGUMENT`), and `default_off` are fence-guarded and sized.
-        unsafe {
-            list.list
-                .ExecuteIndirect(sig, count as u32, default_buf, default_off, None, 0);
-        }
-        list.note_compute_work();
-        list.note_prior_indirect_hazard();
-        let last = slice[slice.len() - 1];
-        state.set_constants(true, title_ridx, &last.consts[..num_consts as usize], 0);
-        // `ExecuteIndirect` mutated host root constants outside `State::sent`;
-        // force the next dispatch/draw to re-bind root sig/PSO (`sent.begin(true)`).
-        state.host_compute_lost();
-        emitted = true;
-    });
-    if emitted {
-        let batches = RT_BUILD_INDIRECT_BATCHES.fetch_add(1, Relaxed) + 1;
-        let total_items = RT_BUILD_INDIRECT_ITEMS.fetch_add(count as u64, Relaxed) + count as u64;
-        let default_calls = RT_BUILD_DEFAULT_INDIRECT_CALLS.fetch_add(1, Relaxed) + 1;
-        if batches == 1 {
-            tracing::info!(
-                batches,
-                total_items,
-                rt_build_b_default_indirect_calls = default_calls,
-                "indirect: rt_build DEFAULT-VRAM ExecuteIndirect batching active (first batch emitted)"
-            );
-        }
-        1
-    } else {
-        fail(reason)
-    }
+    crate::rt::build_b::larp_rt_build_b_dispatch_batch(
+        cmd_list,
+        title_pso,
+        title_ridx,
+        num_consts,
+        items,
+        count,
+    )
 }
 
 #[cfg(test)]
@@ -7083,13 +6379,6 @@ mod tests {
 
     #[test]
     fn pass_gather_batch_coalesces_pass_runs_into_one_dispatch_with_exact_barrier_ordering() {
-        // Guardrail: LARP_MDEI_INLINE must remain default OFF (zero mid-pass switches).
-        if std::env::var_os("LARP_MDEI_INLINE").is_none() {
-            assert_eq!(mdei_inline_mode(), 0);
-            assert!(!mdei_inline_allowed(false));
-            assert!(!mdei_inline_allowed(true));
-        }
-
         let mut batch = PassGatherBatch::new();
         // Render pass starts at boundary epoch 12 (after a compute culling pass wrote src at epoch 10).
         batch.begin_pass(12);
@@ -7273,7 +6562,6 @@ mod tests {
         let (hoist1, solo1) = mdei_stage0_stats();
         assert!(hoist1 >= hoist0 + 4);
         assert!(solo1 >= solo0 + 2);
-        assert_eq!(mdei_inline_mode(), 0, "LARP_MDEI_INLINE must stay default OFF (Bucket 4)");
         assert!(pass_gather_prepass_hoist_allowed(true, true, 5, 5, true, true));
         assert!(!pass_gather_prepass_hoist_allowed(true, true, 5, 6, true, true));
         assert!(!pass_gather_prepass_hoist_allowed(true, false, 5, 5, true, true));
@@ -7416,9 +6704,9 @@ mod tests {
 
     #[test]
     fn rt_build_indirect_layout_planning_and_packing() {
-        use super::{
-            RtBuildConstPlan, RtBuildDispatchItem, pack_rt_build_indirect_words,
-            plan_rt_build_const_layout, rt_build_mdei_key,
+        use super::RtBuildDispatchItem;
+        use crate::rt::build_b::{
+            ConstPlan, mdei_sig_key, pack_indirect_words, plan_const_layout,
         };
         use larp_shader::RootType;
         use larp_shader::emit::UserData;
@@ -7436,35 +6724,34 @@ mod tests {
             UserData { index: 5, slot: 0, root: RootType::Constants, dword: 3 },
             UserData { index: 3, slot: 0, root: RootType::Constants, dword: 1 },
         ];
-        let plan = plan_rt_build_const_layout(&ud, 0, 4, 8).expect("single contiguous slice");
-        assert_eq!(
-            plan,
-            RtBuildConstPlan::SingleConstSlice {
-                dest_off: 2,
-                len: 4,
-                src_dwords: [0, 1, 2, 3, 0, 0, 0, 0],
-            }
-        );
+        let plan = plan_const_layout(&ud, 0, 4, 8).expect("single contiguous slice");
+        let ConstPlan::ConstSlices { count, slices } = plan else {
+            panic!("expected ConstSlices");
+        };
+        assert_eq!(count, 1);
+        assert_eq!(slices[0].dest_off, 2);
+        assert_eq!(slices[0].len, 4);
+        assert_eq!(slices[0].src_dwords, [0, 1, 2, 3]);
 
         let items = [
             RtBuildDispatchItem { consts: [10, 11, 12, 13], groups_x: 7 },
             RtBuildDispatchItem { consts: [20, 21, 22, 23], groups_x: 9 },
         ];
         let mut words = Vec::new();
-        let stride_dw = pack_rt_build_indirect_words(&plan, &items, false, &mut words).unwrap();
+        let stride_dw = pack_indirect_words(&plan, &items, false, &mut words).unwrap();
         assert_eq!(stride_dw, 7);
         assert_eq!(
             words,
             vec![10, 11, 12, 13, 7, 1, 1, 20, 21, 22, 23, 9, 1, 1]
         );
-        let key = rt_build_mdei_key(0x1234, 3, 2, 4);
+        let key = mdei_sig_key(0x1234, 3, count, &slices);
         assert_eq!(key.stride_dwords(), stride_dw);
         assert_eq!(key.byte_stride(), stride_dw * 4);
         assert!(!key.has_64bit());
 
         // Count < 2 rejected cleanly.
         assert_eq!(
-            pack_rt_build_indirect_words(&plan, &items[..1], false, &mut words),
+            pack_indirect_words(&plan, &items[..1], false, &mut words),
             Err("count_lt_2")
         );
         // Zero / over-limit groups_x rejected cleanly.
@@ -7473,7 +6760,7 @@ mod tests {
             RtBuildDispatchItem { consts: [1, 2, 3, 4], groups_x: 0 },
         ];
         assert_eq!(
-            pack_rt_build_indirect_words(&plan, &bad, false, &mut words),
+            pack_indirect_words(&plan, &bad, false, &mut words),
             Err("bad_groups_x")
         );
         let over = [
@@ -7481,66 +6768,77 @@ mod tests {
             RtBuildDispatchItem { consts: [1, 2, 3, 4], groups_x: super::PART + 1 },
         ];
         assert_eq!(
-            pack_rt_build_indirect_words(&plan, &over, false, &mut words),
+            pack_indirect_words(&plan, &over, false, &mut words),
             Err("bad_groups_x")
         );
         // PureDispatch fallback when title_ridx is unused (16-byte stride).
-        let pure = plan_rt_build_const_layout(&ud, 9, 4, 8).unwrap();
-        assert_eq!(pure, RtBuildConstPlan::PureDispatch);
-        let pure_stride = pack_rt_build_indirect_words(&pure, &items, false, &mut words).unwrap();
+        let pure = plan_const_layout(&ud, 9, 4, 8).unwrap();
+        assert_eq!(pure, ConstPlan::PureDispatch);
+        let pure_stride = pack_indirect_words(&pure, &items, false, &mut words).unwrap();
         assert_eq!(pure_stride, 4);
         assert_eq!(words, vec![7, 1, 1, 0, 9, 1, 1, 0]);
-        // Disjoint slices rejected so caller falls back cleanly.
+        // Disjoint 2-slice layout succeeds via canonical `rt::build_b` multi-slice planner.
         let gap = [
             UserData { index: 0, slot: 0, root: RootType::Constants, dword: 0 },
             UserData { index: 2, slot: 0, root: RootType::Constants, dword: 1 },
         ];
-        assert_eq!(plan_rt_build_const_layout(&gap, 0, 4, 8), None);
+        let split = plan_const_layout(&gap, 0, 4, 8).expect("2-slice layout succeeds");
+        assert!(matches!(split, ConstPlan::ConstSlices { count: 2, .. }));
         // Out-of-range dword rejected.
         let oob = [UserData { index: 0, slot: 0, root: RootType::Constants, dword: 4 }];
-        assert_eq!(plan_rt_build_const_layout(&oob, 0, 4, 8), None);
+        assert_eq!(plan_const_layout(&oob, 0, 4, 8), None);
     }
 
     #[test]
     fn ns3_4_2_rt_build_default_indirect_barrier_layout_and_kill_switch() {
         use super::{
-            MDEI_RING_ALIGN, RT_BUILD_DEFAULT_RING_BYTES, parse_rt_build_indirect_enabled,
-            rt_build_default_arg_bytes, rt_build_default_post_copy_barrier,
-            rt_build_default_pre_copy_barrier,
+            MDEI_RING_ALIGN, larp_rt_build_default_indirect_calls, larp_rt_build_indirect_stats,
+        };
+        use crate::rt::build_b::{
+            DEFAULT_RING_SLOT_BYTES, DEFAULT_RING_SLOTS, arg_bytes, parse_enabled,
+            post_copy_barrier, pre_copy_barrier, stage0_stats,
         };
 
-        assert!(parse_rt_build_indirect_enabled(None));
-        assert!(parse_rt_build_indirect_enabled(Some("1")));
-        assert!(parse_rt_build_indirect_enabled(Some("ON")));
-        assert!(parse_rt_build_indirect_enabled(Some("true")));
+        assert!(parse_enabled(None, None));
+        assert!(parse_enabled(None, Some("1")));
+        assert!(parse_enabled(None, Some("ON")));
+        assert!(parse_enabled(None, Some("true")));
         for off in ["0", "off", " FALSE ", "no"] {
-            assert!(!parse_rt_build_indirect_enabled(Some(off)));
+            assert!(!parse_enabled(None, Some(off)));
         }
-        assert_eq!(RT_BUILD_DEFAULT_RING_BYTES, 4 << 20);
-        assert_eq!(RT_BUILD_DEFAULT_RING_BYTES % MDEI_RING_ALIGN, 0);
-        assert_eq!(rt_build_default_arg_bytes(7, 10), Some(280));
-        assert_eq!(rt_build_default_arg_bytes(4, 3), Some(48));
+        let total_vram = DEFAULT_RING_SLOTS as u64 * DEFAULT_RING_SLOT_BYTES;
+        assert_eq!(total_vram, 4 << 20);
+        assert_eq!(DEFAULT_RING_SLOT_BYTES % MDEI_RING_ALIGN, 0);
+        assert_eq!(arg_bytes(7, 10), Some(280));
+        assert_eq!(arg_bytes(4, 3), Some(48));
 
-        let pre_first = rt_build_default_pre_copy_barrier(false);
+        let pre_first = pre_copy_barrier(false);
         assert_eq!(pre_first.sync_before, D3D12_BARRIER_SYNC_NONE);
         assert_eq!(pre_first.sync_after, D3D12_BARRIER_SYNC_COPY);
         assert_eq!(pre_first.access_before, D3D12_BARRIER_ACCESS_NO_ACCESS);
         assert_eq!(pre_first.access_after, D3D12_BARRIER_ACCESS_COPY_DEST);
         assert_eq!((pre_first.offset, pre_first.size), (0, u64::MAX));
 
-        let pre_reuse = rt_build_default_pre_copy_barrier(true);
+        let pre_reuse = pre_copy_barrier(true);
         assert_eq!(pre_reuse.sync_before, D3D12_BARRIER_SYNC_EXECUTE_INDIRECT);
         assert_eq!(pre_reuse.sync_after, D3D12_BARRIER_SYNC_COPY);
         assert_eq!(pre_reuse.access_before, D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT);
         assert_eq!(pre_reuse.access_after, D3D12_BARRIER_ACCESS_COPY_DEST);
         assert_eq!((pre_reuse.offset, pre_reuse.size), (0, u64::MAX));
 
-        let post = rt_build_default_post_copy_barrier();
+        let post = post_copy_barrier();
         assert_eq!(post.sync_before, D3D12_BARRIER_SYNC_COPY);
         assert_eq!(post.sync_after, D3D12_BARRIER_SYNC_EXECUTE_INDIRECT);
         assert_eq!(post.access_before, D3D12_BARRIER_ACCESS_COPY_DEST);
         assert_eq!(post.access_after, D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT);
         assert_eq!((post.offset, post.size), (0, u64::MAX));
+
+        // Verify C-ABI forwarding shims mirror canonical `rt::build_b::stage0_stats()`.
+        let (mut b, mut i, mut f) = (u64::MAX, u64::MAX, u64::MAX);
+        larp_rt_build_indirect_stats(&mut b, &mut i, &mut f);
+        let (sb, si, sf, sd, _, _) = stage0_stats();
+        assert_eq!((b, i, f), (sb, si, sf));
+        assert_eq!(larp_rt_build_default_indirect_calls(), sd);
     }
 
     #[test]

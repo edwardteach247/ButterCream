@@ -142,6 +142,12 @@ pub struct TextHotMapping {
 }
 
 impl TextHotMapping {
+    /// Returns the mapped `.texthot` virtual address (`base + rva`), or `0` if absent.
+    #[inline]
+    pub fn source_va(&self) -> usize {
+        self.source_va
+    }
+
     /// Returns the `2 MiB` large-page backing base (`== source_va` when mapped in
     /// place by `larp-loader` via `MEM_LARGE_PAGES` or `MapViewOfFile3` placeholder
     /// remapping, `None` on unprivileged `LoadLibraryExW` fallback).
@@ -159,13 +165,14 @@ impl TextHotMapping {
     /// Formats the canonical Stage 0 telemetry string.
     pub fn stage0_status(&self) -> String {
         format!(
-            "texthot_large_pages={} texthot_bytes={} texthot_rva={:#x} virtual_locked={} locked_bytes={} backing_base={:#x} bolt_large_pages_active={} bolt_placeholder_mapped_bytes={} bolt_unprivileged_vlock_fallback={} fallback_reason={}",
+            "texthot_large_pages={} texthot_bytes={} texthot_rva={:#x} virtual_locked={} locked_bytes={} backing_base={:#x} source_va={:#x} bolt_large_pages_active={} bolt_placeholder_mapped_bytes={} bolt_unprivileged_vlock_fallback={} fallback_reason={}",
             self.texthot_large_pages,
             self.texthot_bytes,
             self.texthot_rva,
             self.virtual_locked,
             self.locked_bytes,
             self.backing_base,
+            self.source_va,
             self.bolt_large_pages_active,
             self.bolt_placeholder_mapped_bytes,
             self.bolt_unprivileged_vlock_fallback,
@@ -338,7 +345,7 @@ pub fn map_or_lock_texthot_with_ops_and_bytes(
         return m;
     }
 
-    if ops.is_already_large_page(sec) && sec.two_mib_aligned {
+    if ops.is_already_large_page(sec) && sec.two_mib_aligned && sec.base != 0 {
         let aligned_len = sec.aligned_backing_bytes().unwrap_or(0);
         let mapped_bytes = if loader_placeholder_bytes > 0 {
             loader_placeholder_bytes
@@ -364,18 +371,25 @@ pub fn map_or_lock_texthot_with_ops_and_bytes(
     }
 
     let lock_len = sec.virtual_size.min(MAX_TEXTHOT_LOCK_BYTES);
+    let rva_aligned = (sec.rva as usize & (LARGE_PAGE_BYTES - 1)) == 0;
     let mut unprivileged = false;
-    let (base_reason, locked_suffix_reason) = if !sec.two_mib_aligned {
+    let (base_reason, locked_suffix_reason) = if !rva_aligned {
         ("texthot_not_2mib_aligned", "texthot_not_2mib_aligned")
     } else {
         let priv_status = ops.query_privilege();
         if priv_status != PrivilegeStatus::Enabled {
+            // Check privilege before VA alignment: unprivileged `LoadLibraryExW`
+            // fallback maps DLLs at 64 KiB ASLR alignment (not 2 MiB) 31/32 times,
+            // so a 2 MiB-aligned `.texthot` RVA without `SeLockMemoryPrivilege`
+            // must still report `bolt_unprivileged_vlock_fallback = true`.
             unprivileged = matches!(
                 priv_status,
                 PrivilegeStatus::Absent | PrivilegeStatus::AssignedNotEnabled
             );
             let r = priv_status.fallback_reason();
             (r, r)
+        } else if !sec.two_mib_aligned {
+            ("texthot_not_2mib_aligned", "texthot_not_2mib_aligned")
         } else if ops.large_page_minimum() != LARGE_PAGE_BYTES {
             ("large_page_minimum_not_2mib", "large_page_minimum_not_2mib")
         } else {
@@ -444,6 +458,82 @@ pub fn map_or_lock_texthot_with_state(
     map_or_lock_texthot_with_loader(image_base, already_large_pages, 0)
 }
 
+/// Returns `true` iff `large_page_span` (`(span_start_va, span_len_bytes)`) covers
+/// the entire mapped `.texthot` range `[sec.va() .. sec.va() + sec.virtual_size)`.
+#[inline]
+pub fn span_covers_texthot(
+    section: TextHotSection,
+    large_page_span: Option<(usize, usize)>,
+) -> bool {
+    let Some((lp_start, lp_len)) = large_page_span else {
+        return false;
+    };
+    if section.base == 0 || section.virtual_size == 0 || lp_start == 0 || lp_len == 0 {
+        return false;
+    }
+    let Some(lp_end) = lp_start.checked_add(lp_len) else {
+        return false;
+    };
+    let va = section.va();
+    let Some(va_end) = va.checked_add(section.virtual_size) else {
+        return false;
+    };
+    va >= lp_start && va_end <= lp_end
+}
+
+/// Same as [`map_or_lock_texthot_with_loader`], but verifies that the loader's
+/// active `2 MiB` large-page span (`Some((lp_start_va, lp_len))`) actually covers
+/// `.texthot`'s exact virtual address range before reporting `backing_base == source_va`.
+pub fn map_or_lock_texthot_with_span(
+    image_base: usize,
+    large_page_span: Option<(usize, usize)>,
+    loader_placeholder_bytes: usize,
+) -> TextHotMapping {
+    // SAFETY: callers supply a loaded PE image base (or `0` to report missing).
+    let section = unsafe { detect_texthot_in_mapped_image(image_base) };
+    let already_large_pages = section.is_some_and(|sec| span_covers_texthot(sec, large_page_span));
+    let mapped_bytes = if already_large_pages {
+        loader_placeholder_bytes
+    } else {
+        0
+    };
+    #[cfg(windows)]
+    {
+        let mut ops = win32::Win32LargePageOps {
+            already_large_pages,
+        };
+        map_or_lock_texthot_with_ops_and_bytes(section, &mut ops, mapped_bytes)
+    }
+    #[cfg(not(windows))]
+    {
+        struct UnsupportedOps {
+            already_large_pages: bool,
+        }
+        impl LargePageOps for UnsupportedOps {
+            fn is_already_large_page(&self, _section: TextHotSection) -> bool {
+                self.already_large_pages
+            }
+            fn query_privilege(&self) -> PrivilegeStatus {
+                PrivilegeStatus::Unsupported
+            }
+            fn large_page_minimum(&self) -> usize {
+                0
+            }
+            fn prefetch_virtual_memory(&mut self, _: usize, _: usize) -> bool {
+                false
+            }
+            fn virtual_lock(&mut self, _: usize, _: usize) -> Result<(), u32> {
+                Err(0)
+            }
+            fn virtual_unlock(&mut self, _: usize, _: usize) {}
+        }
+        let mut ops = UnsupportedOps {
+            already_large_pages,
+        };
+        map_or_lock_texthot_with_ops_and_bytes(section, &mut ops, mapped_bytes)
+    }
+}
+
 /// Same as [`map_or_lock_texthot_with_state`], additionally recording the exact
 /// `loader_placeholder_bytes` mapped via `VirtualAlloc2(MEM_RESERVE_PLACEHOLDER)`
 /// + `CreateFileMappingW(SEC_LARGE_PAGES)` + `MapViewOfFile3(MEM_REPLACE_PLACEHOLDER)`.
@@ -501,6 +591,7 @@ mod win32 {
     const TOKEN_PRIVILEGES_CLASS: u32 = 3;
     const SE_PRIVILEGE_ENABLED: u32 = 0x0000_0002;
     const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+    const ERROR_WORKING_SET_QUOTA: u32 = 1453;
 
     #[repr(C)]
     struct MemoryRangeEntry {
@@ -536,6 +627,16 @@ mod win32 {
             number_of_entries: usize,
             virtual_addresses: *const MemoryRangeEntry,
             flags: u32,
+        ) -> i32;
+        fn GetProcessWorkingSetSize(
+            h_process: *mut c_void,
+            lp_minimum_working_set_size: *mut usize,
+            lp_maximum_working_set_size: *mut usize,
+        ) -> i32;
+        fn SetProcessWorkingSetSize(
+            h_process: *mut c_void,
+            dw_minimum_working_set_size: usize,
+            dw_maximum_working_set_size: usize,
         ) -> i32;
         fn VirtualLock(lp_address: *const c_void, dw_size: usize) -> i32;
         pub(super) fn VirtualUnlock(lp_address: *const c_void, dw_size: usize) -> i32;
@@ -672,10 +773,27 @@ mod win32 {
         fn virtual_lock(&mut self, va: usize, len: usize) -> Result<(), u32> {
             // SAFETY: locking mapped `.texthot` range in current process.
             if unsafe { VirtualLock(va as *const c_void, len) } != 0 {
-                Ok(())
-            } else {
-                Err(unsafe { GetLastError() })
+                return Ok(());
             }
+            let err = unsafe { GetLastError() };
+            if err == ERROR_WORKING_SET_QUOTA {
+                // Raise only this process's soft working-set minimum so a 3..16 MiB
+                // `.texthot` unprivileged `VirtualLock` succeeds without touching OS
+                // security policy.
+                let proc = unsafe { GetCurrentProcess() };
+                let (mut min_ws, mut max_ws) = (0usize, 0usize);
+                if unsafe { GetProcessWorkingSetSize(proc, &mut min_ws, &mut max_ws) } != 0 {
+                    let need_min = min_ws.saturating_add(len).saturating_add(4 << 20);
+                    let need_max = max_ws.max(need_min.saturating_add(32 << 20));
+                    if unsafe { SetProcessWorkingSetSize(proc, need_min, need_max) } != 0
+                        && unsafe { VirtualLock(va as *const c_void, len) } != 0
+                    {
+                        return Ok(());
+                    }
+                    return Err(unsafe { GetLastError() });
+                }
+            }
+            Err(err)
         }
 
         fn virtual_unlock(&mut self, va: usize, len: usize) {
@@ -754,6 +872,7 @@ mod tests {
         assert!(missing.stage0_status().contains("texthot_bytes=0"));
         assert!(missing.stage0_status().contains("locked_bytes=0"));
         assert!(missing.stage0_status().contains("backing_base=0x0"));
+        assert!(missing.stage0_status().contains("source_va=0x0"));
         assert!(missing.stage0_status().contains("fallback_reason=no_texthot_section"));
         assert_eq!(ops.prefetch_calls, 0);
         assert_eq!(ops.lock_calls, 0);
@@ -798,7 +917,9 @@ mod tests {
             assert_eq!(m.fallback_reason.as_deref(), Some(expected));
             assert_eq!(ops.prefetch_calls, 1);
             assert_eq!(ops.lock_calls, 1);
+            assert_eq!(m.source_va(), sec.va());
             assert!(m.stage0_status().contains("backing_base=0x0"));
+            assert!(m.stage0_status().contains(&format!("source_va={:#x}", sec.va())));
             assert!(m.stage0_status().contains("bolt_large_pages_active=false"));
             assert!(m.stage0_status().contains("bolt_placeholder_mapped_bytes=0"));
             assert!(m.stage0_status().contains("bolt_unprivileged_vlock_fallback=true"));
@@ -855,6 +976,7 @@ mod tests {
         assert!(!already.bolt_unprivileged_vlock_fallback);
         assert!(already.virtual_locked);
         assert_eq!(already.locked_bytes, (2 << 20) + 512);
+        assert_eq!(already.source_va(), sec.va());
         assert_eq!(already.backing_ptr(), Some(sec.va() as *const u8));
         assert_eq!(already.backing_len(), 4 << 20);
         assert_eq!(already.fallback_reason, None);
@@ -865,6 +987,7 @@ mod tests {
         assert!(already.stage0_status().contains(&format!("bolt_placeholder_mapped_bytes={}", 4 << 20)));
         assert!(already.stage0_status().contains("bolt_unprivileged_vlock_fallback=false"));
         assert!(already.stage0_status().contains(&format!("backing_base={:#x}", sec.va())));
+        assert!(already.stage0_status().contains(&format!("source_va={:#x}", sec.va())));
         assert!(already.stage0_status().contains("fallback_reason=none"));
         // Drop without calling `leak()` must NOT call VirtualUnlock on external loader mapping.
         drop(already);
@@ -946,5 +1069,50 @@ mod tests {
             assert!(!ops.prefetch_virtual_memory(0, 4096));
             assert!(!ops.prefetch_virtual_memory(page.as_ptr() as usize, 0));
         }
+    }
+
+    #[test]
+    fn span_covers_texthot_requires_exact_range_containment() {
+        let sec = make_section(0x1_4000_0000, 0x0B20_0000, 3 << 20, 0x6000_0020);
+        // Exact 4 MiB placeholder span covering `.texthot` (3 MiB).
+        assert!(span_covers_texthot(sec, Some((0x1_4B20_0000, 4 << 20))));
+        // Full-image large-page span covering entire PE.
+        assert!(span_covers_texthot(sec, Some((0x1_4000_0000, 0x0B80_0000))));
+        // Interior `.text` large-page span does NOT cover `.texthot` at 0x0B20_0000.
+        assert!(!span_covers_texthot(sec, Some((0x1_4020_0000, 0x05C0_0000))));
+        // Truncated span (2 MiB < 3 MiB `.texthot`) must NOT claim full coverage.
+        assert!(!span_covers_texthot(sec, Some((0x1_4B20_0000, 2 << 20))));
+        assert!(!span_covers_texthot(sec, None));
+        // Raw file metadata (`base == 0`) is never a mapped large-page span.
+        let file_sec = make_section(0, 0x0B20_0000, 3 << 20, 0x6000_0020);
+        assert!(!span_covers_texthot(file_sec, Some((0x0B20_0000, 4 << 20))));
+    }
+
+    #[test]
+    fn unprivileged_64kib_aslr_loadlibrary_reports_privilege_fallback_honestly() {
+        // `LoadLibraryExW` maps DLLs on 64 KiB boundaries (not 2 MiB) 31/32 times.
+        // `.texthot`'s RVA (`0x0B20_0000`) IS 2 MiB-aligned, so an unprivileged launch
+        // must still report `bolt_unprivileged_vlock_fallback = true` and the real
+        // privilege reason instead of `texthot_not_2mib_aligned`.
+        let aslr_64k_base = 0x7FF6_A121_0000usize;
+        let sec = make_section(aslr_64k_base, 0x0B20_0000, 3 << 20, 0x6000_0020);
+        assert!(!sec.two_mib_aligned);
+        let mut ops = MockOps {
+            privilege: Some(PrivilegeStatus::Absent),
+            min_large_page: LARGE_PAGE_BYTES,
+            ..Default::default()
+        };
+        let m = map_or_lock_texthot_with_ops(Some(sec), &mut ops);
+        assert!(!m.texthot_large_pages);
+        assert!(!m.bolt_large_pages_active);
+        assert!(m.bolt_unprivileged_vlock_fallback);
+        assert!(m.virtual_locked);
+        assert_eq!(m.locked_bytes, 3 << 20);
+        assert_eq!(m.backing_ptr(), None);
+        assert_eq!(
+            m.fallback_reason.as_deref(),
+            Some("se_lock_memory_privilege_absent")
+        );
+        m.leak();
     }
 }

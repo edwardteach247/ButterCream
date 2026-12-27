@@ -38,7 +38,7 @@ use crate::native_pool;
 /// The one build these addresses are for.
 const BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
 pub(crate) static BASE: AtomicUsize = AtomicUsize::new(0);
-/// The per-frame input update (`0x142232ff0`), on the game's update thread.
+/// The per-frame input update (RVA `0x2232ff0`), on the game's update thread.
 const INPUT_UPDATE: usize = 0x223_2ff0;
 const INPUT_UPDATE_ENTRY: [u8; 6] = [0x56, 0x57, 0x48, 0x83, 0xec, 0x48];
 

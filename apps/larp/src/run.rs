@@ -67,8 +67,7 @@ pub fn run(
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
     let source_hash = blake3::hash(&original);
     #[cfg(windows)]
-    let retail_size_of_image = larp_pe::layout::optional_header_offset(&original)
-        .and_then(|opt| larp_pe::layout::read_u32(&original, opt + 56));
+    let retail_size_of_image = extract_pe_size_of_image(&original);
     let auto_bolt_path = images.join(format!("larp-bolt-{}.exe", &source_hash.to_hex()[..16]));
     let bolt_disabled = matches!(
         std::env::var("LARP_BOLT").ok().as_deref().map(str::trim),
@@ -195,24 +194,30 @@ pub fn run(
         if !image.is_full_large_page() {
             prefetch_and_lock_guest_text(image.base());
         }
-        let texthot = larp_bolt::large_pages::map_or_lock_texthot_with_loader(
+        let texthot = larp_bolt::large_pages::map_or_lock_texthot_with_span(
             image.base(),
-            image.is_large_page(),
+            image.large_page_span(),
             image.placeholder_mapped_bytes(),
         );
         tracing::info!("{}", texthot.stage0_status());
-        let size_of_image_restored = if bolt_image_loaded
-            && let Some(retail_soi) = retail_size_of_image
-        {
-            image.restore_size_of_image_header(retail_soi)
-        } else {
-            false
-        };
+        let size_of_image_restored = restore_bolt_size_of_image_if_needed(
+            bolt_image_loaded,
+            retail_size_of_image,
+            image.base(),
+        );
         let bolt_large_pages_active = texthot.bolt_large_pages_active || image.is_large_page();
         let bolt_placeholder_mapped_bytes = image
             .placeholder_mapped_bytes()
             .max(texthot.bolt_placeholder_mapped_bytes);
         let bolt_unprivileged_vlock_fallback = texthot.bolt_unprivileged_vlock_fallback;
+        let stage0_backing_base = texthot.backing_ptr().map_or(0usize, |p| p as usize);
+        let stage0_source_va = texthot.source_va();
+        let stage0_locked_bytes = texthot.locked_bytes;
+        let stage0_texthot_lp = texthot.texthot_large_pages;
+        let stage0_fallback_reason = texthot
+            .fallback_reason
+            .clone()
+            .unwrap_or_else(|| "none".to_owned());
         if texthot.virtual_locked || texthot.backing_ptr().is_some() {
             texthot.leak();
         }
@@ -220,6 +225,11 @@ pub fn run(
             bolt_large_pages_active,
             bolt_placeholder_mapped_bytes,
             bolt_unprivileged_vlock_fallback,
+            texthot_large_pages = stage0_texthot_lp,
+            backing_base = format_args!("{stage0_backing_base:#x}"),
+            source_va = format_args!("{stage0_source_va:#x}"),
+            locked_bytes = stage0_locked_bytes,
+            fallback_reason = %stage0_fallback_reason,
             size_of_image_restored,
             "NS3-4.1 bolt_stage0"
         );
@@ -1373,6 +1383,32 @@ fn quiet_title_watchdog(base: usize, hash: &blake3::Hash) {
     }
 }
 
+/// Extracts `OptionalHeader.SizeOfImage` from raw PE32+ bytes so retail
+/// `SizeOfImage` can be restored in memory after loading a BOLT-expanded PE.
+#[cfg(any(windows, test))]
+fn extract_pe_size_of_image(pe: &[u8]) -> Option<u32> {
+    larp_pe::layout::optional_header_offset(pe)
+        .and_then(|opt| larp_pe::layout::read_u32(pe, opt + 56))
+}
+
+/// Restores retail `OptionalHeader.SizeOfImage` in memory before `set_main_image`,
+/// `viper_load`, or `.asi`/`VISE` plugin scans run (clean-room `NS3-4.1` invariant).
+#[cfg(windows)]
+fn restore_bolt_size_of_image_if_needed(
+    bolt_image_loaded: bool,
+    retail_size_of_image: Option<u32>,
+    image_base: usize,
+) -> bool {
+    if !bolt_image_loaded {
+        return false;
+    }
+    let Some(retail_soi) = retail_size_of_image else {
+        return false;
+    };
+    // SAFETY: `image_base` is the mapped guest PE image header in our process.
+    unsafe { larp_loader::restore_size_of_image_at_base(image_base, retail_soi) }
+}
+
 /// Pins hot `.text` pages of `larp.exe` and `D3D12Core.dll` into the process
 /// working set (`LARP_LOCK_HOT_CODE`, default ON; `0|off|false|no` disables)
 /// when `>= 4 GiB` of physical RAM is available, preventing Windows from paging
@@ -1438,6 +1474,12 @@ fn lock_hot_code_pages() {
     let mut ranges = Vec::new();
     // SAFETY: null retrieves the main executable module handle.
     let self_mod = unsafe { GetModuleHandleW(std::ptr::null()) };
+    let host_texthot = if !self_mod.is_null() {
+        // SAFETY: `self_mod` is our own mapped PE32+ executable header.
+        unsafe { larp_bolt::large_pages::detect_texthot_in_mapped_image(self_mod as usize) }
+    } else {
+        None
+    };
     ranges.extend(collect_text_ranges(self_mod));
     let d3d12core: [u16; 14] = [
         b'D' as u16, b'3' as u16, b'D' as u16, b'1' as u16, b'2' as u16, b'C' as u16, b'o' as u16,
@@ -1473,6 +1515,22 @@ fn lock_hot_code_pages() {
         if unsafe { VirtualLock(addr as *const _, take) } != 0 {
             locked += take;
         }
+    }
+    if let Some(sec) = host_texthot {
+        use windows_sys::Win32::System::Memory::{PrefetchVirtualMemory, WIN32_MEMORY_RANGE_ENTRY};
+        let entry = WIN32_MEMORY_RANGE_ENTRY {
+            VirtualAddress: sec.va() as *mut _,
+            NumberOfBytes: sec.virtual_size,
+        };
+        let prefetched = unsafe { PrefetchVirtualMemory(GetCurrentProcess(), 1, &entry, 0) != 0 };
+        tracing::info!(
+            host_texthot_rva = format_args!("{:#x}", sec.rva),
+            host_texthot_bytes = sec.virtual_size,
+            host_texthot_source_va = format_args!("{:#x}", sec.va()),
+            host_texthot_two_mib_aligned = sec.two_mib_aligned,
+            host_texthot_prefetched = prefetched,
+            "NS3-4.1 host_texthot_stage0"
+        );
     }
     if locked > 0 {
         tracing::info!(
@@ -1594,8 +1652,74 @@ fn prefetch_and_lock_guest_text(base: usize) {
 
 #[cfg(test)]
 mod guest_text_lock_tests {
-    use super::{should_lock_guest_text, should_round_own_sizes_on_grid};
+    use super::{extract_pe_size_of_image, should_lock_guest_text, should_round_own_sizes_on_grid};
     use larp_game::settings::{map_menu_ini_value, restart_forwarded_env_vars};
+
+    #[test]
+    fn extract_pe_size_of_image_reads_pe32plus_header_and_rejects_bad_inputs() {
+        let mut pe = vec![0u8; 0x200];
+        pe[0..2].copy_from_slice(b"MZ");
+        pe[0x3C..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        pe[0x80..0x84].copy_from_slice(b"PE\0\0");
+        let opt = 0x80 + 24;
+        pe[opt..opt + 2].copy_from_slice(&0x020Bu16.to_le_bytes());
+        pe[opt + 56..opt + 60].copy_from_slice(&0x0B06_D000u32.to_le_bytes());
+        assert_eq!(extract_pe_size_of_image(&pe), Some(0x0B06_D000));
+        assert_eq!(extract_pe_size_of_image(&[0u8; 32]), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn restore_bolt_size_of_image_restores_retail_soi_in_memory_and_preserves_protection() {
+        use super::restore_bolt_size_of_image_if_needed;
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_READONLY,
+            PAGE_READWRITE, VirtualAlloc, VirtualFree, VirtualProtect, VirtualQuery,
+        };
+
+        let page = unsafe {
+            VirtualAlloc(std::ptr::null(), 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
+        };
+        assert!(!page.is_null(), "VirtualAlloc failed");
+        let base = page as usize;
+        let opt = 0x80usize + 24;
+        let sec_sentinel_off = opt + 0xF0;
+        unsafe {
+            let hdr = std::slice::from_raw_parts_mut(base as *mut u8, 0x1000);
+            hdr[0..2].copy_from_slice(b"MZ");
+            hdr[0x3C..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+            hdr[0x80..0x84].copy_from_slice(b"PE\0\0");
+            hdr[opt..opt + 2].copy_from_slice(&0x020Bu16.to_le_bytes());
+            hdr[opt + 56..opt + 60].copy_from_slice(&0x0B60_0000u32.to_le_bytes());
+            hdr[opt + 60..opt + 64].copy_from_slice(&0x1000u32.to_le_bytes());
+            hdr[sec_sentinel_off..sec_sentinel_off + 8].copy_from_slice(b".texthot");
+
+            let mut old = 0u32;
+            assert_ne!(VirtualProtect(page, 0x1000, PAGE_READONLY, &mut old), 0);
+
+            // Non-BOLT launch must leave SizeOfImage untouched.
+            assert!(!restore_bolt_size_of_image_if_needed(false, Some(0x0B06_D000), base));
+            assert_eq!(((base + opt + 56) as *const u32).read_unaligned(), 0x0B60_0000);
+
+            // BOLT launch restores retail SizeOfImage in memory before mod/.asi scans.
+            assert!(restore_bolt_size_of_image_if_needed(true, Some(0x0B06_D000), base));
+            assert_eq!(((base + opt + 56) as *const u32).read_unaligned(), 0x0B06_D000);
+            // Adjacent `.texthot` section header bytes remain completely intact.
+            assert_eq!(
+                std::slice::from_raw_parts((base + sec_sentinel_off) as *const u8, 8),
+                b".texthot"
+            );
+            // Read-only PE header protection is restored cleanly.
+            let mut mbi: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+            assert_ne!(
+                VirtualQuery(page, &mut mbi, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()),
+                0
+            );
+            assert_eq!(mbi.Protect & 0xFF, PAGE_READONLY);
+
+            assert_ne!(VirtualFree(page, 0, MEM_RELEASE), 0);
+        }
+    }
 
     #[test]
     fn guest_text_lock_is_opt_in_only() {

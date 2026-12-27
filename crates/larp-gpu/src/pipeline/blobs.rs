@@ -623,6 +623,7 @@ struct ShardGcPlan {
 ///   when kept bytes still exceed `budget_bytes`, sparsest then oldest first, capped at
 ///   `LIB_GC_MAX_SPARSE_EVICT_KEYS` live keys per session so fragmented shards self-compact
 ///   without triggering a cold-compile storm.
+#[cfg(test)]
 fn plan_shard_gc(
     prev: &ShardEpochLedger,
     shards: &[ShardGcInfo],
@@ -1787,6 +1788,7 @@ impl PackVault {
 
         let entries = index.len();
         if entries > 0 {
+            crate::cache_gc::note_indexed_batch_with_sizes(index.iter().map(|(&k, e)| (k, e.len)));
             tracing::info!(
                 entries,
                 mb = format_args!("{:.1}", valid_len as f64 / (1024.0 * 1024.0)),
@@ -2732,7 +2734,9 @@ impl Store {
 
     fn warm_disk_index(&self) {
         if let Some(dir) = self.entries.as_ref() {
-            let _ = self.disk_index.get_or_init(|| RwLock::new(Self::scan_disk(dir)));
+            let idx = self.disk_index.get_or_init(|| RwLock::new(Self::scan_disk(dir)));
+            let guard = idx.read().unwrap_or_else(|e| e.into_inner());
+            crate::cache_gc::note_indexed_batch(guard.iter());
         }
     }
 
@@ -3525,6 +3529,9 @@ fn spawn_legacy_loose_gc(pipelines_root: PathBuf, store_ref: &'static Store, is_
                             guard.remove(k);
                         }
                     }
+                    for k in removed_keys {
+                        crate::cache_gc::notify_removed(k);
+                    }
                 },
                 || {
                     if !stop() {
@@ -3917,25 +3924,10 @@ struct NameKey {
 
 const NAME_PREFIX_CAP: usize = 4096;
 static NAME_PREFIXES: OnceLock<RwLock<crate::host::FastMap<NameKey, (blake3::Hasher, u8)>>> = OnceLock::new();
-static NAME_PREFIX_DISABLED: AtomicBool = AtomicBool::new(false);
 
+#[inline(always)]
 fn name_prefix_enabled() -> bool {
-    static ENV_OK: OnceLock<bool> = OnceLock::new();
-    let env_ok = *ENV_OK.get_or_init(|| {
-        std::env::var("LARP_MEMORY_EXPERIMENT")
-            .ok()
-            .is_none_or(|v| v.trim() == "0")
-    });
-    env_ok && !NAME_PREFIX_DISABLED.load(Acquire)
-}
-
-/// Permanently disables and clears the pointer-keyed BLAKE3 name prefix cache
-/// (called when `make::trim_unused` may drop `Arc<Shader>` entries, preventing ABA).
-pub(super) fn disable_name_prefix_cache() {
-    NAME_PREFIX_DISABLED.store(true, Release);
-    if let Some(cache) = NAME_PREFIXES.get() {
-        cache.write().unwrap_or_else(|e| e.into_inner()).clear();
-    }
+    true
 }
 
 fn name_cached_inner(
@@ -5298,6 +5290,7 @@ fn write_packed(pack: &PackVault, dir: &Path, key: [u8; 16], name: &str, blob: &
             {
                 index.write().unwrap_or_else(|e| e.into_inner()).insert(key);
             }
+            crate::cache_gc::note_indexed(key, blob.len() as u64, true);
         }
         Ok(false) => {}
         Err(e) => {
@@ -5422,20 +5415,24 @@ fn write(dir: &Path, name: &str, blob: &[u8], replace: bool) {
             COUNTS.written_bytes.fetch_add((HEADER + blob.len()) as u64, Relaxed);
             // Insert into `disk_index` ONLY after the disk rename succeeds so
             // failed writes never poison `on_disk()`.
-            if let Some(s) = store()
-                && let Some(index) = s.disk_index.get()
-                && let Some(key) = parse_blob_key(name)
-            {
-                index.write().unwrap_or_else(|e| e.into_inner()).insert(key);
+            if let Some(key) = parse_blob_key(name) {
+                if let Some(s) = store()
+                    && let Some(index) = s.disk_index.get()
+                {
+                    index.write().unwrap_or_else(|e| e.into_inner()).insert(key);
+                }
+                crate::cache_gc::note_indexed(key, blob.len() as u64, true);
             }
         }
         Ok(Placed::There) => {
             COUNTS.there.fetch_add(1, Relaxed);
-            if let Some(s) = store()
-                && let Some(index) = s.disk_index.get()
-                && let Some(key) = parse_blob_key(name)
-            {
-                index.write().unwrap_or_else(|e| e.into_inner()).insert(key);
+            if let Some(key) = parse_blob_key(name) {
+                if let Some(s) = store()
+                    && let Some(index) = s.disk_index.get()
+                {
+                    index.write().unwrap_or_else(|e| e.into_inner()).insert(key);
+                }
+                crate::cache_gc::note_indexed(key, blob.len() as u64, true);
             }
         }
         Err(e) => {
@@ -5798,8 +5795,15 @@ fn say(at: &str) {
                 p.packfile_index_hits.load(Relaxed),
             )
         });
-    let (stream_prewarm_chunks, stream_prewarm_hashes, stream_prewarm_queued) =
-        super::make::stream_prewarm_stats();
+    let (
+        stream_prewarm_chunks,
+        stream_prewarm_hashes,
+        stream_prewarm_queued,
+        stream_prewarm_materialized,
+        stream_prewarm_resident,
+        stream_prewarm_skipped_budget,
+    ) = super::make::stream_prewarm_stats_full();
+    let cache_gc_indexed = crate::cache_gc::indexed_binary_count();
     let (recent_runs_in, recent_runs_kept, recent_runs_dropped, recent_run_id) =
         super::recent::stats();
     let (lib_hits, lib_misses, lib_stored, lib_sealed) = store()
@@ -5839,6 +5843,10 @@ fn say(at: &str) {
         stream_prewarm_chunks,
         stream_prewarm_hashes,
         stream_prewarm_queued,
+        stream_prewarm_materialized,
+        stream_prewarm_resident,
+        stream_prewarm_skipped_budget,
+        cache_gc_indexed,
         recent_runs_in,
         recent_runs_kept,
         recent_runs_dropped,

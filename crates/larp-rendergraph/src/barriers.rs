@@ -39,7 +39,7 @@ struct SplitCandidate {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct BarrierSolveStats {
+pub(crate) struct BarrierSolveStats {
     pub raw_barriers: usize,
     pub emitted_barriers: usize,
     pub rar_elided: usize,
@@ -48,7 +48,7 @@ pub struct BarrierSolveStats {
 
 /// Solves minimal Enhanced Barriers across `scheduled` (in final execution order)
 /// and hoists eligible `SYNC_SPLIT` pairs across non-conflicting intermediate passes.
-pub fn solve_barriers(
+pub(crate) fn solve_barriers(
     resources: &ResourceArena,
     passes: &[PassNode],
     scheduled: &mut [ScheduledPass],
@@ -379,6 +379,7 @@ fn is_split_eligible(op: TextureBarrierOp) -> bool {
         && op.access_after != access::NO_ACCESS
         && op.layout_before != ResourceLayout::Undefined
         && op.layout_after != ResourceLayout::Undefined
+        && op.layout_before != op.layout_after
 }
 
 /// Validates bidirectional `SYNC_SPLIT` Begin/End symmetry.
@@ -396,6 +397,7 @@ pub fn split_pair_legal(begin: TextureBarrierOp, end: TextureBarrierOp) -> bool 
         && end.access_before == access::NO_ACCESS
         && begin.layout_before == end.layout_before
         && begin.layout_after == end.layout_after
+        && begin.layout_before != begin.layout_after
         && begin.sync_before != sync::NONE
         && end.sync_after != sync::NONE
 }

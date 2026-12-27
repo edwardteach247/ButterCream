@@ -43,7 +43,6 @@ use larp_gpu::mips::Destination;
 mod destinations;
 mod ioring;
 mod notice;
-mod prefetch;
 mod retry;
 mod reuse;
 mod scratch;
@@ -1687,6 +1686,7 @@ fn with_tls_read_buf<R>(len: usize, align: usize, f: impl FnOnce(&mut AlignedBuf
         return Some(f(&mut empty));
     }
     if len <= TLS_READ_BUF_CAP && align <= UNBUFFERED_MIN_SECTOR {
+        let mut spilled_small: Option<AlignedBuf> = None;
         let cached = TLS_UNBUF_BUF
             .try_with(|cell| {
                 let mut slot = cell.try_borrow_mut().ok()?;
@@ -1694,11 +1694,15 @@ fn with_tls_read_buf<R>(len: usize, align: usize, f: impl FnOnce(&mut AlignedBuf
                 if buf.fits(len, UNBUFFERED_MIN_SECTOR) {
                     Some(buf)
                 } else {
+                    spilled_small = Some(buf);
                     None
                 }
             })
             .ok()
             .flatten();
+        if let Some(old) = spilled_small {
+            shared_aligned_pool().give(old);
+        }
         if let Some(buf) = cached {
             TLS_READ_BUF_HITS.fetch_add(1, Ordering::Relaxed);
             let mut guard = TlsAlignedGuard(Some(buf));
@@ -1930,12 +1934,33 @@ const fn mip_normal_priority_enabled() -> bool {
     true
 }
 
-/// `LARP_DSTORAGE_STORE_ZLIB` (strictly opt-in, default OFF; `1|on` enables):
+fn decide_store_zlib(raw: Option<&str>, ioring_active: bool) -> bool {
+    match raw.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("1" | "on" | "true" | "yes") => true,
+        Some("0" | "off" | "false" | "no") => false,
+        _ => !ioring_active,
+    }
+}
+
+/// `LARP_DSTORAGE_STORE_ZLIB` (default ON when IoRing v3 is unavailable, e.g.
+/// Win10 `19045`, OFF otherwise; `1|on` forces ON, `0|off` forces OFF):
 /// gates plain-ZLIB decoded-result store persistence alongside BCPack
-/// (`skuza-oss/vodka` `2475487`).
+/// (`skuza-oss/vodka` `2475487`), bounded separately by `DEFAULT_ZLIB_CAP_MB`
+/// (4096 MiB) and `MIN_FREE` (20 GiB).
 pub(super) fn store_zlib_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| opt_in_flag(std::env::var("LARP_DSTORAGE_STORE_ZLIB").ok().as_deref()))
+    *ON.get_or_init(|| {
+        let ioring_active = ioring_v3_enabled();
+        let raw = std::env::var("LARP_DSTORAGE_STORE_ZLIB").ok();
+        let on = decide_store_zlib(raw.as_deref(), ioring_active);
+        tracing::info!(
+            on,
+            ioring_active,
+            explicit = raw.is_some(),
+            "dstorage: plain-ZLIB store caching gate resolved (LARP_DSTORAGE_STORE_ZLIB=0|1 overrides)"
+        );
+        on
+    })
 }
 
 #[inline]
@@ -1993,9 +2018,6 @@ fn hint_low_io_priority(reader: &std::fs::File) {
 struct File {
     path: String,
     file: std::fs::File,
-    /// Best-effort read-ahead mapping (`20-tequila`, `LARP_DSTORAGE_PREFETCH`).
-    #[cfg(windows)]
-    mapping: prefetch::Mapping,
     /// `FILE_FLAG_OVERLAPPED` reopened handle for Win11 `IoRing` reads so all 8
     /// worker threads execute concurrently without serializing on the Windows
     /// kernel synchronous `FILE_OBJECT->Lock` (`file` stays synchronous for `seek_read`).
@@ -2074,8 +2096,6 @@ impl File {
         Self {
             path,
             file,
-            #[cfg(windows)]
-            mapping: prefetch::Mapping::default(),
             overlapped,
             overlapped_low: OnceLock::new(),
             unbuffered,
@@ -3183,7 +3203,7 @@ static PREWARM_CALLBACK: OnceLock<fn(&[u64]) -> usize> = OnceLock::new();
 const MIN_PREWARM_SCAN_BYTES: usize = 64;
 const MAX_PREWARM_SCAN_BYTES: usize = 16 * 1024 * 1024;
 const MAX_PREWARM_COPY_BYTES: usize = 2 * 1024 * 1024;
-const PREWARM_HINT_BYTES: usize = 1024;
+const PREWARM_HINT_BYTES: usize = 16 * 1024;
 const MAX_PREWARM_HASHES_PER_CHUNK: usize = 64;
 const PREWARM_QUEUE_CAP: usize = 16;
 
@@ -3867,19 +3887,6 @@ fn burst_boost_enabled(pending: usize) -> bool {
     )
 }
 
-/// Best-effort `PrefetchVirtualMemory` read-ahead of the next queued file read.
-/// Stage 3.5: default OFF (`LARP_DSTORAGE_PREFETCH=1` opts in) because
-/// `MapViewOfFile` + `UnmapViewOfFile` per read locks the process VAD tree and
-/// forces cross-core TLB shootdowns while Win11 IoRing already pipelines NVMe I/O.
-fn prefetch_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var("LARP_DSTORAGE_PREFETCH")
-            .ok()
-            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
-    })
-}
-
 const BURST_BOOST_PENDING: usize = 4;
 const BURST_BOOST_PENDING_LOAD: usize = 8;
 const WORLD_LOAD_SETTLE: std::time::Duration = std::time::Duration::from_secs(5);
@@ -4287,6 +4294,15 @@ enum BatchSlot {
         len: usize,
         op: usize,
     },
+    /// SSD `FILE_FLAG_NO_BUFFERING` sector-aligned `data.bin` batch read (`>= 64 KiB`)
+    /// bypassing the OS file cache directly into a 4 KiB-aligned `AlignedBuf` (`IORING_REF_RAW`).
+    StoreRecordAligned {
+        loc: store::Loc,
+        buf: AlignedBuf,
+        range: AlignedRange,
+        len: usize,
+        op: usize,
+    },
 }
 
 enum SlotGiveBack {
@@ -4573,7 +4589,6 @@ fn execute_batch_slot(
     job: &Job,
     slot: Option<BatchSlot>,
     batch_op_results: &[Result<usize, HRESULT>],
-    next: Option<&Request>,
     mip_normal: bool,
     cache_io_skipped: bool,
     non_ioring: bool,
@@ -4621,7 +4636,7 @@ fn execute_batch_slot(
                 }
                 Ok(Served::Stored)
             } else {
-                execute_with_preread(&job.request, job.into.as_ref(), next, None)
+                execute_with_preread(&job.request, job.into.as_ref(), None)
             }
         }
         Some(BatchSlot::StoreRecord { loc, buf, len, op }) => {
@@ -4671,9 +4686,67 @@ fn execute_batch_slot(
                 }
                 res
             } else {
-                execute_with_preread(&job.request, job.into.as_ref(), next, None)
+                execute_with_preread(&job.request, job.into.as_ref(), None)
             };
             give_back = SlotGiveBack::Retained(buf, len);
+            out
+        }
+        Some(BatchSlot::StoreRecordAligned { loc, buf, range, len, op }) => {
+            let head_len = loc.head_len();
+            let req_end = range.head_skip + len;
+            let rec_opt = (batch_op_results[op].is_ok()
+                && len >= head_len + loc.decoded_len()
+                && req_end <= buf.init_len())
+            .then(|| &buf.as_slice(req_end)[range.head_skip..req_end]);
+            let ok = rec_opt.is_some_and(|rec| {
+                store::wanted(&job.request, file_id(&job.request)).is_some_and(|w| {
+                    w.verify_and_count_batch(
+                        loc,
+                        &rec[..head_len],
+                        &rec[head_len..head_len + loc.decoded_len()],
+                    )
+                })
+            });
+            let out = if ok {
+                let rec = rec_opt.unwrap();
+                let size = job.request.destination_size as usize;
+                let n = loc.decoded_len().min(size);
+                let body = &rec[head_len..head_len + n];
+                let plain_zlib = (job.request.options & BCPACK == 0) && (job.request.options & ZLIB != 0);
+                let zlib_key = if plain_zlib && zlib_ram_cache().accepts(n) {
+                    file_id(&job.request).map(|fid| ZlibKey::File(store::Key::of(fid, &job.request)))
+                } else {
+                    None
+                };
+                let admit = zlib_key
+                    .as_ref()
+                    .is_some_and(|k| matches!(zlib_ram_cache().lookup_or_admit(k, n), ZlibLookup::Admit));
+                let mut promoted: Option<Arc<[u8]>> = None;
+                let res = hitch_phase(larp_gpu::hitch::DstoragePhase::Write, || {
+                    stats::timed(Phase::Write, || {
+                        into_destination(&job.request, job.into.as_ref(), size, |dst| {
+                            dst[..n].copy_from_slice(body);
+                            if plain_zlib {
+                                crate::exitgame::patch_inflated(&mut dst[..n]);
+                                if admit {
+                                    promoted = Some(Arc::from(&dst[..n]));
+                                }
+                            }
+                            Ok(n)
+                        })
+                    })
+                })
+                .map(|()| Served::Stored);
+                if res.is_ok()
+                    && let (Some(key), Some(bytes)) = (zlib_key, promoted)
+                {
+                    zlib_ram_cache().insert(key, bytes);
+                }
+                res
+            } else {
+                execute_with_preread(&job.request, job.into.as_ref(), None)
+            };
+            give_back = SlotGiveBack::Aligned(buf, range.len);
             out
         }
         Some(BatchSlot::Archive { buf, len, op: op_i }) => {
@@ -4681,7 +4754,6 @@ fn execute_batch_slot(
                 Ok(_) => execute_with_preread_inner(
                     &job.request,
                     job.into.as_ref(),
-                    next,
                     Some(&buf[..len]),
                     cache_io_skipped,
                     non_ioring,
@@ -4699,7 +4771,6 @@ fn execute_batch_slot(
                     execute_with_preread_inner(
                         &job.request,
                         job.into.as_ref(),
-                        next,
                         Some(view),
                         cache_io_skipped,
                         non_ioring,
@@ -4713,7 +4784,6 @@ fn execute_batch_slot(
         None => execute_with_preread_inner(
             &job.request,
             job.into.as_ref(),
-            next,
             None,
             cache_io_skipped,
             non_ioring,
@@ -4743,7 +4813,6 @@ fn work(
     let shield_on = shield_enabled() && !shield_burst && shield_reader < 2;
     let mut is_below_normal = false;
     let mut backlog_unpinned = false;
-    let do_prefetch = prefetch_enabled();
     let ntreadfile_hooked = ioring::ntreadfile_hooked();
     let use_ioring = !ntreadfile_hooked && ioring_v3_enabled();
     let mip_normal = mip_normal_priority_enabled();
@@ -4769,7 +4838,7 @@ fn work(
         // syscalls while holding the mutex.
         let mut pending_starved = false;
         let mut pending_finished = false;
-        let next = {
+        let pending = {
             let mut lanes = scheduler.lock();
             if detile_staging > 0 {
                 lanes.staged -= std::mem::take(&mut detile_staging);
@@ -4878,24 +4947,14 @@ fn work(
                     &mut batch,
                 );
             }
-            let next = if do_prefetch && batch.len() == 1 {
-                lanes
-                    .lanes
-                    .get(&batch[0].lane)
-                    .and_then(|l| l.reads.front())
-                    .map(|r| r.1.request)
-            } else {
-                None
-            };
             let pending: usize = lanes.lanes.values().map(|l| l.reads.len()).sum();
             LAST_PENDING_READS.store(pending, Ordering::Relaxed);
             if drop_in_play {
                 backlog_unpinned = next_backlog_unpinned(backlog_unpinned, pending, unpin_pending);
             }
             idle_since = None;
-            (next, pending)
+            pending
         };
-        let (next, pending) = next;
         wake_status_addrs(&mut wakes);
         if pending_starved {
             scheduler.work.notify_all();
@@ -5047,13 +5106,27 @@ fn work(
                             planned_ops += 2;
                         } else if !store::check() {
                             let len = loc.record_len_usize();
-                            let buf = scratch.take_retained(len);
-                            batch_slots[idx] = Some(BatchSlot::StoreRecord {
-                                loc,
-                                buf,
-                                len,
-                                op: planned_ops,
-                            });
+                            if len >= UNBUFFERED_MIN_BYTES
+                                && let Some((_, sector)) = store::batch_nobuf_handle()
+                                && let Some(range) = align_unbuffered_range(loc.offset(), len, sector)
+                                && let Some(buf) = scratch.take_aligned(range.len, sector)
+                            {
+                                batch_slots[idx] = Some(BatchSlot::StoreRecordAligned {
+                                    loc,
+                                    buf,
+                                    range,
+                                    len,
+                                    op: planned_ops,
+                                });
+                            } else {
+                                let buf = scratch.take_retained(len);
+                                batch_slots[idx] = Some(BatchSlot::StoreRecord {
+                                    loc,
+                                    buf,
+                                    len,
+                                    op: planned_ops,
+                                });
+                            }
                             planned_ops += 1;
                         }
                         continue;
@@ -5121,14 +5194,12 @@ fn work(
                                     ioring_file,
                                     fallback_file: sync_file,
                                     offset: range.offset,
-                                    // `FN2-IO.2`: route unbuffered handles through the 4 KiB-aligned registered slab ring
-                                    // (avoiding per-SQE MDL lock/unlock and OS page-cache copies) when enabled.
+                                    // `ArchiveAligned` already owns a 4 KiB-aligned `AlignedBuf`
+                                    // (`is_unbuffered_aligned` verified above): DMA directly via
+                                    // `IORING_REF_RAW` with `unbuf_sector: None` to skip redundant
+                                    // 4 MiB `reg_bounce` copies and 512 KiB slab splits.
                                     zero_copy: use_ub || out.len() > IORING_REG_BOUNCE_MAX,
-                                    unbuf_sector: if use_ub && ioring::unbuf_slab_on() {
-                                        entry.state.active_unbuffered(*req_len).map(|(_, s)| s)
-                                    } else {
-                                        None
-                                    },
+                                    unbuf_sector: None,
                                     out,
                                     done: 0,
                                     err: None,
@@ -5160,12 +5231,10 @@ fn work(
                                     ioring_file,
                                     fallback_file: sync_file,
                                     offset: req.offset,
+                                    // `PlainDirect` with `use_ub` already verified 4 KiB alignment:
+                                    // DMA directly into destination buffer with zero `reg_bounce` copy.
                                     zero_copy: true,
-                                    unbuf_sector: if use_ub && ioring::unbuf_slab_on() {
-                                        entry.state.active_unbuffered(out.len()).map(|(_, s)| s)
-                                    } else {
-                                        None
-                                    },
+                                    unbuf_sector: None,
                                     out,
                                     done: 0,
                                     err: None,
@@ -5243,6 +5312,34 @@ fn work(
                                     err: None,
                                 });
                             }
+                            Some(BatchSlot::StoreRecordAligned { buf, range, len, .. }) => {
+                                let (ov, sync) = store_handles.unwrap();
+                                let buf_align = buf.align();
+                                let rec_nobuf = store_nobuf.filter(|&(_, s)| {
+                                    buf_align.is_multiple_of(s)
+                                        && is_unbuffered_aligned(
+                                            buf.as_ptr() as usize,
+                                            range.offset,
+                                            range.len,
+                                            s,
+                                        )
+                                });
+                                // SAFETY: `ioring::read_batch` only writes into `out`; we mark
+                                // `[0..done]` initialized immediately after `read_batch` returns.
+                                let out = unsafe { buf.as_mut_io_buf(0, range.len) };
+                                op_min_bytes.push(range.head_skip + *len);
+                                op_is_store_nobuf.push(rec_nobuf.is_some());
+                                ops.push(ioring::BatchReadOp {
+                                    ioring_file: rec_nobuf.map_or(ov, |(f, _)| f),
+                                    fallback_file: sync,
+                                    offset: range.offset,
+                                    zero_copy: true,
+                                    unbuf_sector: None,
+                                    out,
+                                    done: 0,
+                                    err: None,
+                                });
+                            }
                             None => {}
                         }
                     }
@@ -5262,14 +5359,23 @@ fn work(
                     }
                     drop(ops);
                     for (idx, slot) in batch_slots.iter_mut().enumerate() {
-                        if let Some(BatchSlot::ArchiveAligned { buf, range, op, .. }) = slot
-                            && let Some(Ok(done)) = batch_op_results.get(*op).copied()
-                        {
-                            // SAFETY: `ioring::read_batch` wrote contiguous bytes `[0..done]`.
-                            unsafe { buf.assume_init(done.min(range.len)) };
-                            if is_large_solo_zlib(&batch[idx].request) {
-                                LARGE_ZLIB_BATCH_DIRECT_HITS.fetch_add(1, Ordering::Relaxed);
+                        match slot {
+                            Some(BatchSlot::ArchiveAligned { buf, range, op, .. }) => {
+                                if let Some(Ok(done)) = batch_op_results.get(*op).copied() {
+                                    // SAFETY: `ioring::read_batch` wrote contiguous bytes `[0..done]`.
+                                    unsafe { buf.assume_init(done.min(range.len)) };
+                                    if is_large_solo_zlib(&batch[idx].request) {
+                                        LARGE_ZLIB_BATCH_DIRECT_HITS.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                }
                             }
+                            Some(BatchSlot::StoreRecordAligned { buf, range, op, .. }) => {
+                                if let Some(Ok(done)) = batch_op_results.get(*op).copied() {
+                                    // SAFETY: `ioring::read_batch` wrote contiguous bytes `[0..done]`.
+                                    unsafe { buf.assume_init(done.min(range.len)) };
+                                }
+                            }
+                            _ => {}
                         }
                     }
                 }));
@@ -5294,6 +5400,9 @@ fn work(
                             } else {
                                 scratch.give_aligned(buf, range.len);
                             }
+                        }
+                        Some(BatchSlot::StoreRecordAligned { buf, range, .. }) => {
+                            scratch.give_aligned(buf, range.len);
                         }
                         Some(BatchSlot::Archive { buf, len, .. })
                         | Some(BatchSlot::StoreRecord { buf, len, .. }) => {
@@ -5596,7 +5705,6 @@ fn work(
                                 &job,
                                 slot,
                                 &ops,
-                                None,
                                 mip_normal,
                                 skipped,
                                 !use_ioring,
@@ -5613,7 +5721,6 @@ fn work(
                             &job,
                             slot,
                             &ops,
-                            None,
                             mip_normal,
                             skipped,
                             !use_ioring,
@@ -5634,7 +5741,6 @@ fn work(
                     &job,
                     slot,
                     &batch_op_results,
-                    next.as_ref(),
                     mip_normal,
                     skipped,
                     !use_ioring,
@@ -5679,7 +5785,6 @@ fn work(
                     &job,
                     slot,
                     &batch_op_results,
-                    next.as_ref(),
                     mip_normal,
                     cache_skipped,
                     !use_ioring,
@@ -6542,37 +6647,6 @@ impl Request {
         (self.options & !(ZLIB | BCPACK) == 0 && !self.source.is_null())
             .then(|| self.source.cast_mut().cast())
     }
-
-    /// Best-effort OS page-cache prefetch for `next` if it reads the same
-    /// file we already hold pinned (`20-tequila`).
-    fn prefetch_next(&self, next: &Request) {
-        #[cfg(windows)]
-        {
-            let Some(file) = self.file_source() else {
-                return;
-            };
-            // The next request may already have completed. Only our own file is pinned.
-            if next.file_source() != Some(file)
-                || next.destination.is_null()
-                || (next.options == 0 && next.source_size > next.destination_size)
-            {
-                return;
-            }
-            // SAFETY: this queued request holds the file reference until `release_file`.
-            let entry = &unsafe { &*file }.state;
-            let Some(id) = entry.id.as_ref() else {
-                return;
-            };
-            if store_wanted(next, Some(id)).is_some_and(|wanted| wanted.may_be_cached()) {
-                return;
-            }
-            entry
-                .mapping
-                .hint(&entry.file, id.size, next.offset, next.source_size);
-        }
-        #[cfg(not(windows))]
-        let _ = next;
-    }
 }
 
 /// A queued read request, holding a reference on its file source (if any) so
@@ -6801,18 +6875,18 @@ extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
 /// requests start at the title's Submit and not before.
 ///
 /// The title fills a batch of up to 4,095 requests into a queue of 4,159
-/// (`g_xmem_stream_batch_request_limit` 4095, set by sub_1428CB7D0; the
+/// (`g_xmem_stream_batch_request_limit` 4095, set by `sub_1428CB7D0`; the
 /// queue line in the log says its capacity) and only at its own Submit
-/// (`xmem_pager_submit_vfn` 0x1400E88F0) makes their destinations: first
-/// `xmem_pager_flush` 0x140F2C470 maps the batch's pages in its CPU window
+/// (`xmem_pager_submit_vfn`, RVA `0x000e_88f0`) makes their destinations: first
+/// `xmem_pager_flush` (RVA `0x00f2_c470`) maps the batch's pages in its CPU window
 /// (`XMemMapPhysicalPagesScatter`) and its GPU window (the page-mapping
 /// copies) and writes each mapped page's physical frame into
-/// `g_xmem_pager_page_frames` (`xmem_pager_set_page_frame` 0x1455AA6A0,
+/// `g_xmem_pager_page_frames` (`xmem_pager_set_page_frame`, RVA `0x055a_a6a0`,
 /// called only there), the array a page-destination request names; then
 /// it enqueues the status entry and submits. A request started before
 /// that reads the page array of the last mapping of those pages (no code
-/// clears an entry when a page is unmapped: `xmem_pager_take_page_frame`
-/// 0x14221BA60 leaves it) or zeros (`filled`), and an address destination
+/// clears an entry when a page is unmapped: `xmem_pager_take_page_frame`,
+/// RVA `0x0221_ba60`, leaves it) or zeros (`filled`), and an address destination
 /// in the CPU window is written before its pages are mapped there: the
 /// bytes go to the pages of the range's previous owner, and the pages the
 /// title's resource gets keep what they held. The title sees the request
@@ -6956,16 +7030,14 @@ fn fail(request: &Request, hr: HRESULT, why: &str) -> HRESULT {
 fn execute_with_preread(
     request: &Request,
     into: Option<&Destination>,
-    next: Option<&Request>,
     preread: Option<&[u8]>,
 ) -> Result<Served, HRESULT> {
-    execute_with_preread_inner(request, into, next, preread, false, false)
+    execute_with_preread_inner(request, into, preread, false, false)
 }
 
 fn execute_with_preread_inner(
     request: &Request,
     into: Option<&Destination>,
-    next: Option<&Request>,
     preread: Option<&[u8]>,
     cache_io_skipped: bool,
     non_ioring: bool,
@@ -7166,7 +7238,6 @@ fn execute_with_preread_inner(
     }
     let mut kept = None;
     let mut cache_bytes: Option<Arc<[u8]>> = None;
-    let mut prefetched = false;
     let mut preread_once = preread;
     let mut decode = |raw_override: Option<&[u8]>, allow_adler_retry: bool| -> Result<(), HRESULT> {
         kept = None;
@@ -7182,12 +7253,6 @@ fn execute_with_preread_inner(
         } else {
             unpacked_source(request, bc, &mut source_slot, &mut bounce_slot)?
         };
-        if !prefetched {
-            prefetched = true;
-            if let Some(next) = next {
-                request.prefetch_next(next);
-            }
-        }
         let records = bcpack::records_len(bc, size).and_then(|len| records.get(len));
         stats::timed(Phase::Write, || {
             into_destination(request, into, size, |out| {
@@ -8320,11 +8385,27 @@ fn inflate_owned(source: &[u8], size: usize) -> Result<Vec<u8>, HRESULT> {
         {
             // SAFETY: `deflate_raw_uninit`/`zlib_uninit` returned `Ok(written)` and initialized `..written`.
             unsafe { bytes.set_len(written) };
+            if note_short_inflate(written, size) {
+                tracing::warn!(
+                    src_len = source.len(),
+                    written,
+                    expected = size,
+                    "dstorage: short zlib inflate_owned output (first 8 warned)"
+                );
+            }
             return Ok(bytes);
         }
     }
     bytes.resize(size, 0);
     let written = inflate_into(source, &mut bytes)?;
+    if note_short_inflate(written, size) {
+        tracing::warn!(
+            src_len = source.len(),
+            written,
+            expected = size,
+            "dstorage: short zlib inflate_owned output (first 8 warned)"
+        );
+    }
     bytes.truncate(written);
     Ok(bytes)
 }
@@ -8525,6 +8606,32 @@ fn note_retried_read(error: &std::io::Error) {
     }
 }
 
+/// Maximum single-SQE payload kept on the `4 KiB`-aligned registered `IoRing` unbuffered slab;
+/// larger `FILE_FLAG_NO_BUFFERING` reads (`> 512 KiB`) issue one single-IRP overlapped `ReadFile`
+/// (up to `64 MiB`) instead of splitting across `512 KiB` `IoRing` SQEs (`27.5 -> 4.8 ms` avg on Win11).
+const UNBUF_IORING_SLAB_MAX: usize = 512 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UnbufReadBackend {
+    IoRingSlab,
+    OverlappedDirect,
+}
+
+#[inline]
+fn unbuf_read_backend(
+    use_ioring: bool,
+    probed: bool,
+    slab_on: bool,
+    sector: usize,
+    want: usize,
+) -> UnbufReadBackend {
+    if use_ioring && probed && slab_on && sector <= 4096 && want <= UNBUF_IORING_SLAB_MAX {
+        UnbufReadBackend::IoRingSlab
+    } else {
+        UnbufReadBackend::OverlappedDirect
+    }
+}
+
 /// Reads at least `required` bytes (up to `buf_len`) from `entry.unbuffered` at `offset`
 /// into raw pointer `ptr`, where `(ptr, offset, buf_len)` are strictly `sector`-aligned.
 /// Returns `Some(Ok(done))` with `done >= required` initialized bytes, or `None` to fall
@@ -8557,30 +8664,34 @@ unsafe fn read_unbuffered_aligned_raw(
             Err(hr) => return Some(Err(hr)),
         };
         let want = (buf_len - done).min(chunk_cap);
-        let can_ioring = use_ioring && entry.is_unbuffered_probed() && want > IORING_REG_BOUNCE_MAX;
-        let can_unbuf_slab =
-            use_ioring && entry.is_unbuffered_probed() && ioring::unbuf_slab_on() && sector <= 4096;
-        let read_res = if can_ioring {
-            // SAFETY: `ioring::read_with_fallback` only writes into the disjoint chunk
-            // `[done..done + want]` (outside this file's ownership, typed `&mut [u8]`)
-            // using zero-copy `IORING_REF_RAW` direct DMA into the sector-aligned buffer
-            // (full QD=64, zero bounce memcpy for >512 KiB streaming chunks).
-            let chunk = unsafe { std::slice::from_raw_parts_mut(ptr.add(done), want) };
-            ioring::read_with_fallback(ub, &entry.file, chunk, at)
-        } else if can_unbuf_slab {
-            // <= 512 KiB unbuffered reads route through the 4 KiB-aligned registered
-            // slab ring instead of falling back to synchronous ReadFile.
-            let chunk = unsafe { std::slice::from_raw_parts_mut(ptr.add(done), want) };
-            ioring::read_unbuf_slab(ub, &entry.file, chunk, at, sector)
-        } else {
-            // SAFETY: `ptr + done` is valid for writes of `want` bytes within `buf_len`.
-            unsafe { read_overlapped_chunk_raw(ub.as_raw_handle(), ptr.add(done), want, at) }
+        let backend = unbuf_read_backend(
+            use_ioring,
+            entry.is_unbuffered_probed(),
+            ioring::unbuf_slab_on(),
+            sector,
+            want,
+        );
+        let read_res = match backend {
+            UnbufReadBackend::IoRingSlab => {
+                // <= 512 KiB unbuffered reads use one 4 KiB-aligned registered slab SQE
+                // instead of falling back to synchronous ReadFile.
+                // SAFETY: `[done..done + want]` is exclusively owned inside `buf_len`.
+                let chunk = unsafe { std::slice::from_raw_parts_mut(ptr.add(done), want) };
+                ioring::read_unbuf_slab(ub, &entry.file, chunk, at, sector)
+            }
+            UnbufReadBackend::OverlappedDirect => {
+                // > 512 KiB `FILE_FLAG_NO_BUFFERING` reads (and non-IoRing / >4 KiB sector)
+                // issue a single overlapped `ReadFile` IRP (up to 64 MiB) instead of chopping
+                // across 512 KiB `IoRing` SQEs.
+                // SAFETY: `ptr + done` is valid for writes of `want` bytes within `buf_len`.
+                unsafe { read_overlapped_chunk_raw(ub.as_raw_handle(), ptr.add(done), want, at) }
+            }
         };
         match read_res {
             Ok(0) => return Some(Err(END_OF_FILE)),
             Ok(n) if n > want => return Some(Err(E_FAIL)),
             Ok(n) => {
-                if !can_ioring && !can_unbuf_slab {
+                if matches!(backend, UnbufReadBackend::OverlappedDirect) {
                     entry.mark_unbuffered_ok();
                 }
                 done += n;
@@ -9247,37 +9358,6 @@ mod queue_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[test]
-    fn prefetch_uses_only_the_running_reads_file_reference() {
-        let file = std::fs::File::open(std::env::current_exe().unwrap()).unwrap();
-        let id = store::FileId::of("test.exe", &file).unwrap();
-        let source = Instance::create(
-            Object::new("dstorage file", &FILE_VTABLE),
-            File::new("test.exe".to_owned(), file, None, Some(id)),
-        );
-        let mut destination = [0xa5u8; 16];
-        let req = Request {
-            options: 0,
-            destination: destination.as_mut_ptr().cast(),
-            _page_offset: 0,
-            destination_size: destination.len() as u32,
-            source,
-            offset: 0,
-            source_size: 2,
-            intermediate_size: 0,
-            tag: 0,
-            name: std::ptr::null(),
-        };
-        let running = QueuedRequest::new(req);
-        let queued = QueuedRequest::new(req);
-        let snapshot = queued.request;
-        assert_eq!(release(source.cast::<Instance<File>>()), 2);
-        drop(queued);
-        running.prefetch_next(&snapshot);
-        assert_eq!(destination, [0xa5; 16]);
-        drop(running);
-    }
-
     // Standard RFC 1950 zlib encoding of b"hello world":
     // header: 0x78 0x9c, raw deflate: 0xcb 0x48 0xcd 0xc9 0xc9 0x57 0x28 0xcf 0x2f 0xca 0x49 0x01 0x00,
     // adler32: 0x1a 0x0b 0x04 0x5d.
@@ -9562,6 +9642,31 @@ mod queue_tests {
         assert!(!is_unbuffered_aligned(0x10_0000, 4096, 0, 4096));
         assert!(is_invalid_parameter(&std::io::Error::from_raw_os_error(87)));
         assert!(!is_invalid_parameter(&std::io::Error::from_raw_os_error(2)));
+
+        assert_eq!(
+            unbuf_read_backend(true, true, true, 4096, UNBUF_IORING_SLAB_MAX),
+            UnbufReadBackend::IoRingSlab
+        );
+        assert_eq!(
+            unbuf_read_backend(true, true, true, 4096, UNBUF_IORING_SLAB_MAX + 4096),
+            UnbufReadBackend::OverlappedDirect
+        );
+        assert_eq!(
+            unbuf_read_backend(true, true, false, 4096, 65_536),
+            UnbufReadBackend::OverlappedDirect
+        );
+        assert_eq!(
+            unbuf_read_backend(true, false, true, 4096, 65_536),
+            UnbufReadBackend::OverlappedDirect
+        );
+        assert_eq!(
+            unbuf_read_backend(true, true, true, 8192, 65_536),
+            UnbufReadBackend::OverlappedDirect
+        );
+        assert_eq!(
+            unbuf_read_backend(false, true, true, 4096, 65_536),
+            UnbufReadBackend::OverlappedDirect
+        );
     }
 
     #[test]
@@ -10122,6 +10227,22 @@ mod queue_tests {
         let _ = std::fs::remove_file(&path);
         assert_eq!(n, expected.len());
         assert_eq!(got, expected);
+    }
+
+    #[test]
+    fn store_zlib_defaults_on_without_ioring_and_respects_overrides() {
+        assert!(decide_store_zlib(None, false));
+        assert!(!decide_store_zlib(None, true));
+        assert!(decide_store_zlib(Some(""), false));
+        assert!(!decide_store_zlib(Some("auto"), true));
+        assert!(!decide_store_zlib(Some("0"), false));
+        assert!(!decide_store_zlib(Some(" off "), false));
+        assert!(!decide_store_zlib(Some("false"), false));
+        assert!(!decide_store_zlib(Some("no"), false));
+        assert!(decide_store_zlib(Some("1"), true));
+        assert!(decide_store_zlib(Some(" ON "), true));
+        assert!(decide_store_zlib(Some("true"), true));
+        assert!(decide_store_zlib(Some("yes"), true));
     }
 
     #[test]
@@ -11437,7 +11558,6 @@ mod queue_tests {
                 &req,
                 Some(&Destination::Title),
                 None,
-                None,
                 false,
                 true,
             );
@@ -11451,7 +11571,6 @@ mod queue_tests {
             let res2 = execute_with_preread_inner(
                 &req,
                 Some(&Destination::Title),
-                None,
                 None,
                 true,
                 true,
@@ -11879,6 +11998,12 @@ mod queue_tests {
         // Non-matching chunk yields zero hashes and zero dispatches.
         assert!(!has_shader_signature_hint(&vec![0x55u8; 128]));
         assert_eq!(dispatch_prewarm_scan(&vec![0x55u8; 128], |_| panic!("must not call")), 0);
+
+        // Widened `PREWARM_HINT_BYTES` (16 KiB) detects DXBC containers after a 4 KiB header.
+        assert_eq!(PREWARM_HINT_BYTES, 16 * 1024);
+        let mut padded = vec![0u8; 4096];
+        padded.extend_from_slice(&d1);
+        assert!(has_shader_signature_hint(&padded[..padded.len().min(PREWARM_HINT_BYTES)]));
     }
 
     #[test]
@@ -11901,11 +12026,11 @@ mod queue_tests {
     fn tls_unbuf_read_buf_reuses_uninit_4mib_without_zeroing() {
         let _ = release_unbuf_scratch();
         let hits_before = TLS_READ_BUF_HITS.load(Ordering::Relaxed);
-        let first_ptr = with_tls_read_buf(64 << 10, UNBUFFERED_MIN_SECTOR, |b| {
+        let (first_ptr, first_cap) = with_tls_read_buf(64 << 10, UNBUFFERED_MIN_SECTOR, |b| {
             assert_eq!(b.init_len(), 0, "new TLS aligned buffer must skip zero-faulting");
             assert!(b.cap() >= (64 << 10));
             assert!(b.cap() <= TLS_READ_BUF_CAP);
-            b.as_ptr() as usize
+            (b.as_ptr() as usize, b.cap())
         })
         .unwrap();
         let second_ptr = with_tls_read_buf(64 << 10, UNBUFFERED_MIN_SECTOR, |b| {
@@ -11920,7 +12045,18 @@ mod queue_tests {
         .unwrap();
         assert_eq!(first_ptr, second_ptr, "TLS read buffer must reuse same allocation");
         assert!(TLS_READ_BUF_HITS.load(Ordering::Relaxed) >= hits_before + 1);
+
+        // Size upgrade returns the smaller TLS buffer to `shared_aligned_pool()` instead of dropping it.
+        let _ = shared_aligned_pool().drain();
+        let upgrade_len = first_cap + UNBUFFERED_MIN_SECTOR;
+        assert!(upgrade_len <= TLS_READ_BUF_CAP);
+        let _ = with_tls_read_buf(upgrade_len, UNBUFFERED_MIN_SECTOR, |b| {
+            assert!(b.cap() >= upgrade_len);
+        })
+        .unwrap();
+        assert!(shared_aligned_pool().is_non_empty(), "undersized TLS buffer must return to shared pool");
+
         let released = release_unbuf_scratch();
-        assert!(released >= (64 << 10));
+        assert!(released >= upgrade_len);
     }
 }

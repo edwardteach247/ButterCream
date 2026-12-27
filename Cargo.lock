@@ -466,6 +466,7 @@ dependencies = [
  "clap",
  "iced-x86",
  "larp-pe",
+ "larp-titledb",
  "memchr",
  "walkdir",
 ]
@@ -507,6 +508,7 @@ dependencies = [
  "larp-core",
  "larp-formats",
  "larp-loader",
+ "larp-titledb",
  "memchr",
  "thiserror 2.0.21",
  "tracing",
@@ -526,9 +528,11 @@ dependencies = [
  "larp-d3d12-exec",
  "larp-formats",
  "larp-game",
+ "larp-loader",
  "larp-pipeline",
  "larp-rendergraph",
  "larp-shader",
+ "larp-titledb",
  "larp-tracy",
  "larp-vram",
  "memchr",
@@ -559,6 +563,7 @@ dependencies = [
  "larp-opus",
  "larp-pe",
  "larp-simd",
+ "larp-titledb",
  "larp-tracy",
  "opus-pure",
  "tracing",
@@ -594,6 +599,7 @@ dependencies = [
  "larp-gpu",
  "larp-hle",
  "larp-loader",
+ "larp-titledb",
  "tracing",
  "windows-sys",
 ]
@@ -629,6 +635,7 @@ name = "larp-recomp"
 version = "0.1.0"
 dependencies = [
  "larp-loader",
+ "larp-titledb",
  "tracing",
  "windows-sys",
 ]

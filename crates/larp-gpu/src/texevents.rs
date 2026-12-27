@@ -368,7 +368,7 @@ fn footprints(d: &D3D12_RESOURCE_DESC, first: u32, base: u32) -> Option<Footprin
 /// levels from `first` on, (offset, length), smallest level first in each
 /// slice: one run from 0 for one slice (`Layout::bytes_from`), one run per
 /// slice for several (slice s at s times the slice's size, its levels from
-/// `first` a prefix of it: `tex_mip_commit_levels_q` 0x1443C4850 reads and
+/// `first` a prefix of it: `tex_mip_commit_levels_q` (RVA 0x043C_4850 / `rvadb::gpu::TEX_MIP_COMMIT_LEVELS_RVA`) reads and
 /// maps them so per slice). `None` where the layout's slices are not the
 /// title's (3D, thick blocks, several samples) and `first` is not 0.
 fn runs(layout: &larp_formats::texture::Layout, first: u32) -> Option<Vec<(u64, u64)>> {
@@ -1439,15 +1439,26 @@ impl Hosted {
     /// before it has finished, and any async `COPY_STREAM` upload (`upload_fence`)
     /// has completed on the GPU.
     fn copied_before_any_reader(&self) -> bool {
+        let mut uf = UploadFenceCache::default();
+        self.copied_before_any_reader_at(crate::host::finished(), view_age(), &mut uf)
+    }
+
+    #[inline]
+    fn copied_before_any_reader_at(
+        &self,
+        finished: u64,
+        view_age_on: bool,
+        uf: &mut UploadFenceCache,
+    ) -> bool {
         let sent = self.sent.load(std::sync::atomic::Ordering::Acquire);
-        if sent == 0 || crate::host::finished() + 1 < sent {
+        if sent == 0 || finished + 1 < sent {
             return false;
         }
         let sf = self.stream_fence.load(std::sync::atomic::Ordering::Acquire);
-        if sf != 0 && !crate::host::upload_fence_completed(sf) {
+        if sf != 0 && !uf.completed(sf, crate::host::upload_fence_completed) {
             return false;
         }
-        !view_age() || self.views_old()
+        !view_age_on || self.views_old_at_finished(finished)
     }
 
     /// What is noted of the host view of `words`, if anything (`#5655`).
@@ -1472,12 +1483,51 @@ impl Hosted {
     }
 
     /// Every submission started before any of its views was made has finished.
-    fn views_old(&self) -> bool {
-        let finished = crate::host::finished();
+    #[inline]
+    fn views_old_at_finished(&self, finished: u64) -> bool {
         if tex_ready_opt_enabled() {
             return self.views_old_fast(finished);
         }
         views_old_at(&self.viewed.lock().unwrap_or_else(|e| e.into_inner()), finished)
+    }
+
+    /// Every submission started before any of its views was made has finished.
+    #[allow(dead_code)]
+    fn views_old(&self) -> bool {
+        self.views_old_at_finished(crate::host::finished())
+    }
+}
+
+/// Per-call monotonic `upload_fence` completion cache so batch scans over
+/// thousands of `HELD` / `hold_batch` slots invoke `ID3D12Fence::GetCompletedValue`
+/// only at distinct frontier values instead of once per slot.
+struct UploadFenceCache {
+    done: u64,
+    pending: u64,
+}
+
+impl Default for UploadFenceCache {
+    fn default() -> Self {
+        Self { done: 0, pending: u64::MAX }
+    }
+}
+
+impl UploadFenceCache {
+    #[inline]
+    fn completed(&mut self, sf: u64, query: impl FnOnce(u64) -> bool) -> bool {
+        if sf == 0 || sf <= self.done {
+            return true;
+        }
+        if sf >= self.pending {
+            return false;
+        }
+        if query(sf) {
+            self.done = sf;
+            true
+        } else {
+            self.pending = sf;
+            false
+        }
     }
 }
 
@@ -3657,7 +3707,7 @@ pub(crate) fn placed(view: &View) {
     let began = std::time::Instant::now();
     let address = address(desc);
     // A mip slot's texture object before its first levels: no memory
-    // (`tex_mip_slot_texture_create_unplaced` 0x14501F1A0 views GPU
+    // (`tex_mip_slot_texture_create_unplaced` RVA 0x0501_F1A0 / `rvadb::gpu::TEX_MIP_SLOT_TEXTURE_CREATE_UNPLACED_RVA` views GPU
     // address 0, with 15 levels and 4095 slices, unclamped). The title
     // reads it only after the swap-in gave it a handle and wrote the view
     // again; until then its slot is null.
@@ -4207,7 +4257,21 @@ struct MakingSeen {
 /// whether nothing runs on the card (the copy not sent yet, every
 /// submission started has finished).
 fn exposure(new: &Hosted, young: bool) -> Option<bool> {
-    (young || !new.copied_before_any_reader()).then(|| crate::host::finished() >= crate::host::started())
+    let finished = crate::host::finished();
+    let mut uf = UploadFenceCache::default();
+    exposure_at(new, young, finished, crate::host::started(), view_age(), &mut uf)
+}
+
+#[inline]
+fn exposure_at(
+    new: &Hosted,
+    young: bool,
+    finished: u64,
+    started: u64,
+    view_age_on: bool,
+    uf: &mut UploadFenceCache,
+) -> Option<bool> {
+    (young || !new.copied_before_any_reader_at(finished, view_age_on, uf)).then(|| finished >= started)
 }
 
 /// Counts a write that came while a list could run before the copy (a
@@ -4603,6 +4667,10 @@ pub(crate) fn hold_batch(items: &[BatchHoldInput<'_>], reverted: &[u64]) -> Vec<
     // Claim every slot before locking `REGISTRY`, drop strictly after unlocking.
     let claims: Vec<shown::Claim<'_>> = items.iter().map(|item| SHOWN.claim(item.handle)).collect();
     let out = with_registry(|r| {
+        let finished = crate::host::finished();
+        let started = crate::host::started();
+        let view_age_on = view_age();
+        let mut uf = UploadFenceCache::default();
         let mut held_guard = if HOLDING.load(Relaxed) > 0 { Some(held()) } else { None };
         if let Some(hmap) = held_guard.as_mut() {
             for &handle in reverted {
@@ -4709,14 +4777,18 @@ pub(crate) fn hold_batch(items: &[BatchHoldInput<'_>], reverted: &[u64]) -> Vec<
             #[cfg(not(feature = "diagnostics"))]
             let diag = ();
             let note = match &texture.texture {
-                Ok((hosted, words)) if view_age() => Some(hosted.view_note(words)),
+                Ok((hosted, words)) if view_age_on => Some(hosted.view_note(words)),
                 _ => None,
             };
-            let young = note.is_some_and(|n| view_young_at(n, crate::host::finished()));
+            let young = note.is_some_and(|n| view_young_at(n, finished));
             if note == Some(None) {
                 VIEW_UNNOTED.fetch_add(1, Relaxed);
             }
-            let early = if class == SHOWED_SAME && !young { None } else { exposure(&new, young) };
+            let early = if class == SHOWED_SAME && !young {
+                None
+            } else {
+                exposure_at(&new, young, finished, started, view_age_on, &mut uf)
+            };
             let keep = early.is_some() && (young || matches!(class, SHOWED_IN_PLACE | SHOWED_MOVED | SHOWED_NOTHING));
             if keep {
                 let hmap = held_guard.get_or_insert_with(self::held);
@@ -4836,13 +4908,21 @@ fn same_texture(old_key: &[u32; 14], old: &[u32; 10], new_key: &[u32; 14], new: 
 pub(crate) fn due() -> Vec<u64> {
     let mut due = Vec::new();
     if HOLDING.load(Relaxed) > 0 {
+        let finished = crate::host::finished();
+        let view_age_on = view_age();
+        let mut uf = UploadFenceCache::default();
         let mut held = held();
-        due.extend(held.iter_mut().filter(|(_, h)| h.hosted.left.load(Relaxed) || h.hosted.copied_before_any_reader()).map(
-            |(&handle, h)| {
-                h.due = true;
-                handle
-            },
-        ));
+        due.extend(
+            held.iter_mut()
+                .filter(|(_, h)| {
+                    h.hosted.left.load(Relaxed)
+                        || h.hosted.copied_before_any_reader_at(finished, view_age_on, &mut uf)
+                })
+                .map(|(&handle, h)| {
+                    h.due = true;
+                    handle
+                }),
+        );
     }
     due
 }
@@ -5665,18 +5745,21 @@ mod partial_unmap_tests {
         }
     }
 
+    static PARTIAL_UNMAP_TEST_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn overlap_left_entries_are_evicted_when_partial_unmap_enabled() {
-        let base = 0x0000_0040_5EED_0000u64;
-        assert!(!crate::mips::is_handle(base));
-        let addr_a = base;
-        let addr_b = base + 0x2000;
-        let addr_c = base + 0x6000;
-        let free_start = base + 0x4000;
+        let _serial = PARTIAL_UNMAP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let origin = 0x0000_0040_5EED_0000u64;
+        assert!(!crate::mips::is_handle(origin));
+        let addr_a = origin;
+        let addr_b = origin + 0x2000;
+        let addr_c = origin + 0x6000;
+        let free_start = origin + 0x4000;
         let free_len = 0x1000;
         let slot_a = 0x0000_0040_9999_0001u64;
 
-        let shape_a = test_shape(0x5000); // spans [base, base + 0x5000), overlaps [free_start, free_start + 0x1000)
+        let shape_a = test_shape(0x5000); // spans [origin, origin + 0x5000), overlaps [free_start, free_start + 0x1000)
         let shape_b = test_shape(0x1000); // sits between A and free_start without overlapping
         let shape_c = test_shape(0x1000); // lies past free_start + free_len
 
@@ -5741,6 +5824,7 @@ mod partial_unmap_tests {
 
     #[test]
     fn mip_handle_release_never_evicts_neighboring_handles() {
+        let _serial = PARTIAL_UNMAP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let h_prev = 0x4000_0000_7E57_013Fu64;
         let h_free = 0x4000_0000_7E57_0140u64;
         assert!(crate::mips::is_handle(h_prev));
@@ -6001,7 +6085,7 @@ thread_local! {
     static UNLOCKING: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
 }
 
-/// The calling thread enters `tex_unlock` 0x144E8ABE0 with a lock of
+/// The calling thread enters `tex_unlock` (RVA 0x04E8_ABE0 / `rvadb::gpu::TEX_UNLOCK_RVA`) with a lock of
 /// `mode` (`rage_tex_lock` +60: 1 read, 2 write, 3 read-write, 4 discard,
 /// 5 no-overwrite), or (`None`) has left it. The Unmap it makes takes the
 /// mode ([`object_unmapped`]).
@@ -6556,20 +6640,21 @@ fn feed_made(
     // Zero-copy detile fast path for synchronous Bink `video_written` planes:
     // Bink just wrote every byte of `[read_at, read_at + size)` (window-A) on
     // this exact thread and holds the player's plane buffers alive across
-    // `video_written`. Check window-A against `pager::is_committed` (whose arena
-    // is window-A) as well as committed heaps, detiling directly into upload
-    // memory without copying ~3.3 MB/frame into thread-local `READ`.
+    // `video_written`. Supports both single-run and multi-run committed planes
+    // strictly inside `[0, size)`, checking window-A against `pager::is_committed`
+    // as well as committed heaps, detiling directly into upload memory without
+    // copying ~6.5 MB/frame into thread-local `READ`.
     let zero_copy_ptr: Option<usize> = if matches!(fill, Fill::Video { .. })
         && !check_on()
-        && size > 0
-        && runs.len() == 1
-        && runs[0] == (0, size as u64)
+        && video_direct_detile_eligible(&runs, size)
     {
         if read_at != 0
             && (crate::regions::in_committed_heap(read_at, size) || crate::pager::is_committed(read_at, size))
         {
             Some(read_at)
-        } else if crate::regions::in_committed_heap(address as usize, size) {
+        } else if crate::regions::in_committed_heap(address as usize, size)
+            || crate::pager::is_committed(address as usize, size)
+        {
             Some(address as usize)
         } else {
             None
@@ -6578,6 +6663,7 @@ fn feed_made(
         None
     };
     let _missing = if let Some(ptr) = zero_copy_ptr {
+        note_video_direct_detile(size);
         // SAFETY: Bink synchronously wrote `[ptr, ptr + size)` on this thread
         // and keeps the plane buffers alive for the duration of `video_written`;
         // every page was verified committed immediately above.
@@ -6585,6 +6671,9 @@ fn feed_made(
         detile_jobs(tiled);
         0
     } else {
+        if matches!(fill, Fill::Video { .. }) && !check_on() {
+            VIDEO_DIRECT_DETILE_FALLBACKS.fetch_add(1, Relaxed);
+        }
         with_runs(address, size, &runs, Reader::Object, detile_jobs).1
     };
     let uploaded = fed.len();
@@ -6624,6 +6713,49 @@ fn feed_made(
     uploaded
 }
 
+static VIDEO_DIRECT_DETILE_HITS: AtomicU64 = AtomicU64::new(0);
+static VIDEO_DIRECT_DETILE_BYTES: AtomicU64 = AtomicU64::new(0);
+static VIDEO_DIRECT_DETILE_FALLBACKS: AtomicU64 = AtomicU64::new(0);
+
+/// Stage 0 counters `(hits, bytes, fallbacks)` for zero-copy synchronous
+/// video-plane detiling directly into upload buffers (eliminates `~6.5 MB/f`
+/// thread-local `READ` plane copies).
+#[cfg(any(feature = "diagnostics", test))]
+pub(crate) fn video_direct_detile_stats() -> (u64, u64, u64) {
+    (
+        VIDEO_DIRECT_DETILE_HITS.load(Relaxed),
+        VIDEO_DIRECT_DETILE_BYTES.load(Relaxed),
+        VIDEO_DIRECT_DETILE_FALLBACKS.load(Relaxed),
+    )
+}
+
+/// Returns `true` when all written video-plane `runs` are non-empty and strictly
+/// inside `[0, size)`, allowing direct detile from the committed Bink plane
+/// buffer straight into the D3D12 upload buffer without copying into `READ`.
+#[inline]
+fn video_direct_detile_eligible(runs: &[(u64, u64)], size: usize) -> bool {
+    if size == 0 || runs.is_empty() {
+        return false;
+    }
+    let size_u64 = size as u64;
+    runs.iter()
+        .all(|&(off, len)| len > 0 && off.checked_add(len).is_some_and(|end| end <= size_u64))
+}
+
+fn note_video_direct_detile(bytes: usize) {
+    let hits = VIDEO_DIRECT_DETILE_HITS.fetch_add(1, Relaxed) + 1;
+    let total_bytes = VIDEO_DIRECT_DETILE_BYTES.fetch_add(bytes as u64, Relaxed) + bytes as u64;
+    if hits == 1 || hits % 256 == 0 {
+        tracing::info!(
+            video_direct_detile_hits = hits,
+            video_direct_detile_bytes = total_bytes,
+            video_direct_detile_mb = format_args!("{:.1}", total_bytes as f64 / (1024.0 * 1024.0)),
+            video_direct_detile_fallbacks = VIDEO_DIRECT_DETILE_FALLBACKS.load(Relaxed),
+            "texevents: video-plane direct-to-upload detile active"
+        );
+    }
+}
+
 /// Whether an event of the title's has said the memory of texture object
 /// `resource` written ([`Filled`] `told`): a host copy made from here on is
 /// filled from it ([`object_made`]).
@@ -6659,7 +6791,7 @@ fn stated(address: u64, fill: Fill, from: u32) {
 }
 
 /// The video player wrote back the set `set` of `player`
-/// (`tex_bink_writeback_frame_planes` 0x14532F140, at the end of
+/// (`tex_bink_writeback_frame_planes` RVA 0x0532_F140 / `rvadb::gpu::TEX_BINK_WRITEBACK_FRAME_PLANES_RVA`, at the end of
 /// `tex_bink_decode_frame` after the decode was waited for): `planes` are
 /// its present planes, (index in the set, pointer in window A). Each plane
 /// is read whole at its window-B address, where the title created its
@@ -7786,10 +7918,12 @@ pub(crate) fn report(frames: f64) {
         NOT_MADE.load(Relaxed),
         MADE_UNLIKE.load(Relaxed),
     );
+    let (vd_hits, vd_bytes, vd_fallbacks) = video_direct_detile_stats();
     tracing::debug!(
         "  texture events per frame, video planes (tex_bink_writeback_frame_planes): write-backs {:.2}, of them of the \
          same set as the player's last {:.2}; planes uploaded {:.2}, into the textures placed views show {:.2} \
-         ({:.2} MB) and into the title's own objects {:.2} ({:.2} MB), {:.2} ms in the write-backs; planes with no \
+         ({:.2} MB) and into the title's own objects {:.2} ({:.2} MB), {:.2} ms in the write-backs; direct-to-upload \
+         detile hits {} ({:.1} MB, fallbacks {}); planes with no \
          texture at their address {:.2} (expected 0); textures at a plane not uploaded (no host copy yet, \
          no console layout, or written by the host): placed views' {:.2}, the title's objects' {:.2}; write-backs \
          that did nothing: no plane textures of its own (player+408) {:.2}, not playing (player+452) {:.2}, set \
@@ -7802,6 +7936,9 @@ pub(crate) fn report(frames: f64) {
         per(VIDEO_TEXTURES + 1),
         mb(VIDEO_BYTES + 1),
         c[VIDEO_US] as f64 / 1e3 / frames,
+        vd_hits,
+        vd_bytes as f64 / (1024.0 * 1024.0),
+        vd_fallbacks,
         per(VIDEO_NO_TEXTURE),
         per(VIDEO_LEFT),
         per(VIDEO_LEFT + 1),
@@ -9377,5 +9514,61 @@ mod arena_tests {
         assert!(eff_coarse > eff_fine);
         assert_eq!(coarse[5], 6);
         assert_eq!(fine[5], 9);
+    }
+
+    #[test]
+    fn video_direct_detile_supports_single_and_multi_run_committed_planes() {
+        use crate::texevents::{note_video_direct_detile, video_direct_detile_eligible, video_direct_detile_stats};
+
+        // Single full-plane run and multi-run stripe planes inside `0..size` qualify.
+        assert!(video_direct_detile_eligible(&[(0, 2_097_152)], 2_097_152));
+        assert!(video_direct_detile_eligible(
+            &[(0, 1_048_576), (1_048_576, 524_288), (1_572_864, 524_288)],
+            2_097_152
+        ));
+        // Empty, zero-size, zero-length run, out-of-bounds, or overflow reject cleanly.
+        assert!(!video_direct_detile_eligible(&[], 4096));
+        assert!(!video_direct_detile_eligible(&[(0, 4096)], 0));
+        assert!(!video_direct_detile_eligible(&[(0, 0)], 4096));
+        assert!(!video_direct_detile_eligible(&[(0, 4097)], 4096));
+        assert!(!video_direct_detile_eligible(&[(u64::MAX - 4, 8)], 4096));
+
+        let (hits_before, bytes_before, fb_before) = video_direct_detile_stats();
+        note_video_direct_detile(3_300_000);
+        let (hits_after, bytes_after, fb_after) = video_direct_detile_stats();
+        assert_eq!(hits_after, hits_before + 1);
+        assert_eq!(bytes_after, bytes_before + 3_300_000);
+        assert_eq!(fb_after, fb_before);
+    }
+
+    #[test]
+    fn upload_fence_cache_collapses_monotonic_queries() {
+        let mut cache = crate::texevents::UploadFenceCache::default();
+        let queries = std::cell::Cell::new(0usize);
+        let query = |sf: u64| {
+            queries.set(queries.get() + 1);
+            sf <= 10
+        };
+        assert!(cache.completed(0, query));
+        assert_eq!(queries.get(), 0);
+        // 1000 slots at fence 10 -> 1 query.
+        for _ in 0..1000 {
+            assert!(cache.completed(10, query));
+        }
+        assert_eq!(queries.get(), 1);
+        // Lower fences reuse `done`.
+        assert!(cache.completed(7, query));
+        assert!(cache.completed(1, query));
+        assert_eq!(queries.get(), 1);
+        // Pending frontier 12 -> 1 query; higher fences reuse `pending`.
+        assert!(!cache.completed(12, query));
+        assert_eq!(queries.get(), 2);
+        for sf in 12..1012 {
+            assert!(!cache.completed(sf, query));
+        }
+        assert_eq!(queries.get(), 2);
+        // Unchecked middle fence 11 still queries truthfully.
+        assert!(!cache.completed(11, query));
+        assert_eq!(queries.get(), 3);
     }
 }

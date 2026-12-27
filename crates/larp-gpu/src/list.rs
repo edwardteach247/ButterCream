@@ -1189,27 +1189,6 @@ pub(crate) fn has_any_host_lists(this: This) -> bool {
     !list.earlier.is_empty() || list.host.is_some() || has_pending_barriers(list)
 }
 
-/// Fast lock-free check used by `sendprep` so splitting never blocks the title's
-/// submit thread waiting for async parallel-encode workers to finish chunks.
-pub(crate) fn any_has_pending_chunks(lists: &[This]) -> bool {
-    for &this in lists {
-        if this.is_null() {
-            continue;
-        }
-        // SAFETY: closed title command lists passed to `ExecuteCommandLists`.
-        let list = unsafe { &*this.cast::<List>() };
-        if list.has_pending_chunks
-            && list
-                .earlier
-                .iter()
-                .any(|p| matches!(&p.host, PartHost::Pending(h) if !h.is_ready()))
-        {
-            return true;
-        }
-    }
-    false
-}
-
 struct PendingDetached {
     handle: crate::encode::ChunkHandle,
     /// Deferred `LARP_READBACKS_WHOLE` hold, forwarded to each resolved
@@ -7658,22 +7637,17 @@ const fn list_table(newer: bool) -> [*const (); 160] {
 /// Every slot up to the limit exists and logs, for the methods newer
 /// titles add.
 static LIST_FUNCTIONS: Table<160> = Table(list_table(false));
-/// Cross-crate bridge (`W11C-10c`) forwarding Heap 0/2 alloc/free detours from
-/// `apps/larp` (via `larp_hle::stallfeed`) into `crate::host::recomp_mem` without
-/// touching `crates/larp-gpu/src/lib.rs`.
+/// Cross-crate compatibility shims (`apps/larp` / `larp_hle::stallfeed` bridge).
+/// `LARP_RECOMP_READBACK` retired in `NS3-4.4`.
 #[doc(hidden)]
-pub extern "system" fn recomp_mem_on_alloc(addr: u64, len: u64, cpu_access: u8, heap_bits: u8) {
-    crate::host::recomp_mem::on_alloc(addr, len, cpu_access, heap_bits);
-}
+pub extern "system" fn recomp_mem_on_alloc(_addr: u64, _len: u64, _cpu_access: u8, _heap_bits: u8) {}
 
 #[doc(hidden)]
-pub extern "system" fn recomp_mem_on_free(addr: u64) {
-    crate::host::recomp_mem::on_free(addr);
-}
+pub extern "system" fn recomp_mem_on_free(_addr: u64) {}
 
 #[doc(hidden)]
 pub fn recomp_mem_mode() -> u8 {
-    crate::host::recomp_mem::mode()
+    0
 }
 
 static NEWER_LIST_FUNCTIONS: Table<160> = Table(list_table(true));

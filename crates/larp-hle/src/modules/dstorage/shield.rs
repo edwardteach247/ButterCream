@@ -7,7 +7,9 @@ use super::{Destination, Job, notice, set_worker_priority};
 use std::cell::Cell;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::Mutex;
+#[cfg(test)]
+use std::sync::MutexGuard;
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::CloseHandle;
 use windows_sys::Win32::System::Threading::{
@@ -238,6 +240,7 @@ fn raise_with(available: bool) -> Guard {
 // Helpers can own `lanes` at below-normal priority. Keep the guard on
 // uncontended updates only; a contended update relinquishes it once,
 // strictly BEFORE the blocking lock acquisition.
+#[cfg(test)]
 fn try_protected<'a, T>(mutex: &'a Mutex<T>, guard: &mut Option<Guard>) -> Option<MutexGuard<'a, T>> {
     guard.as_ref()?;
     match mutex.try_lock() {
@@ -251,7 +254,7 @@ fn try_protected<'a, T>(mutex: &'a Mutex<T>, guard: &mut Option<Guard>) -> Optio
     }
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 pub(super) fn lock<'a, T>(mutex: &'a Mutex<T>, guard: &mut Option<Guard>) -> MutexGuard<'a, T> {
     try_protected(mutex, guard).unwrap_or_else(|| mutex.lock().unwrap_or_else(|e| e.into_inner()))
 }

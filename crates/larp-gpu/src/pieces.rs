@@ -137,17 +137,19 @@ const SMALL_CARD_THRESHOLD: u64 = 10 << 30;
 static HELD_FIT_HITS: AtomicU64 = AtomicU64::new(0);
 static HELD_FIT_MISSES: AtomicU64 = AtomicU64::new(0);
 
-fn decide_held_fit(env: Option<&str>, compact_chunks: bool, ultra_low_vram: bool) -> bool {
+fn decide_held_fit(env: Option<&str>, compact_chunks: bool) -> bool {
     match env.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
         Some("1" | "on" | "true" | "yes") => true,
         Some("0" | "off" | "false" | "no") => false,
-        _ => compact_chunks || ultra_low_vram,
+        _ => compact_chunks,
     }
 }
 
 /// Prefer already-mapped `1 MiB` sparse geometry chunks before allocating fresh
-/// chunks (`LARP_PIECES_HELD_FIT=0|1`). Auto-enabled on `ultra_low_vram`
-/// (`<= 4,608 MiB`) and whenever `LARP_CHUNK_COMPACT=1`, with zero chunk moves.
+/// chunks (`LARP_PIECES_HELD_FIT=0|1`). Defaults OFF on `tight_dxr_vram` and
+/// `ultra_low_vram` (where `compact::chunks()` runs `4 MiB / 16f` compaction
+/// without `held_fit`); still enabled when `LARP_CHUNK_COMPACT=1` or
+/// `LARP_PIECES_HELD_FIT=1` is passed explicitly.
 fn held_fit_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     if let Some(&on) = ON.get() {
@@ -155,21 +157,16 @@ fn held_fit_enabled() -> bool {
     }
     let compact = crate::compact::chunks_explicit_on();
     let env = std::env::var("LARP_PIECES_HELD_FIT").ok();
-    let cached = crate::cardmem::cached_figures();
-    if cached.is_none() && crate::host::host_if_initialized().is_none() {
-        return decide_held_fit(env.as_deref(), compact, false);
+    if crate::cardmem::cached_figures().is_none() && crate::host::host_if_initialized().is_none() {
+        return decide_held_fit(env.as_deref(), compact);
     }
-    let ultra_low_vram = cached
-        .or_else(crate::cardmem::figures)
-        .is_some_and(|f| crate::texheap::is_ultra_low_vram_budget(f.budget));
     *ON.get_or_init(|| {
-        let on = decide_held_fit(env.as_deref(), compact, ultra_low_vram);
+        let on = decide_held_fit(env.as_deref(), compact);
         if on || env.is_some() {
             tracing::info!(
                 on,
                 compact,
-                ultra_low_vram,
-                "pieces: held_fit enabled (LARP_PIECES_HELD_FIT=0 disables)"
+                "pieces: held_fit configured (LARP_PIECES_HELD_FIT=0|1 overrides)"
             );
         }
         on
@@ -177,9 +174,10 @@ fn held_fit_enabled() -> bool {
 }
 
 /// Free runs of a large buffer checked for room inside already-mapped sparse
-/// chunks before falling back to best-fit (`LARP_CHUNK_COMPACT`, `#5692`, or
-/// `ultra_low_vram` via `LARP_PIECES_HELD_FIT`).
-const FIT_LOOK: usize = 128;
+/// chunks before falling back to best-fit (`ultra_low_vram` or explicit
+/// `LARP_PIECES_HELD_FIT=1`). Bounded to 16 stack-allocated low-address probes
+/// so `STATE.write()` never heap-allocates or fragments high-address runs.
+const FIT_LOOK: usize = 16;
 
 fn parse_chunk_bytes(raw: Option<&str>, vram_bytes: u64, compact_chunks: bool) -> u64 {
     if let Some(mb) = raw.and_then(|v| v.trim().parse::<u64>().ok())
@@ -332,6 +330,11 @@ struct Piece {
     alias_refs: u32,
     /// Pager block generation when registered as a dedup master (0 = ineligible).
     pager_block_gen: u64,
+    /// Two-stage content-addressed VRAM dedup key (`NS3-2.3`): fast 64-bit
+    /// sampled signature (`0` = not indexed) and lazily verified 256-bit BLAKE3
+    /// digest cached once a second buffer hits the same `(used, quick_sig)` bucket.
+    quick_sig: u64,
+    content_hash: Option<[u8; 32]>,
     /// Thread currently performing the initial `go_up()` for a pre-registered
     /// pending-upload master (prevents self-deadlock on re-entrant `make`).
     uploader: Option<std::thread::ThreadId>,
@@ -348,16 +351,144 @@ pub(crate) use larp_vram::{DedupMiss, GeometrySlabIndex, SlabProbe, is_gpu_only_
 // interval-dedup; routed CPU-read `bind=9` `VB|SRV` pages to `MEM_DECOMMIT`, causing 256+ READ faults in 2-3 ms).
 
 /// Read-only aliased buffer object sharing a live master piece's VRAM with
-/// 0 upload bytes and 0 extra allocation (`FN2-MEM.2`).
+/// 0 upload bytes and 0 extra allocation (`FN2-MEM.2` / `NS3-2.3`).
 #[derive(Clone, Copy)]
 struct AliasView {
     master_address: u64,
     master_id: u64,
     view_address: u64,
-    #[allow(dead_code)]
     system: usize,
-    #[allow(dead_code)]
     used: usize,
+    pager_block_gen: u64,
+    bind: u16,
+    kind: Kind,
+    /// `true` when deduplicated across disjoint `pager` chunks by exact 256-bit
+    /// BLAKE3 content equality; tracked in `alias_by_system` and eligible for
+    /// live owner promotion if the original master's `pager` chunk is released.
+    is_content_alias: bool,
+}
+
+/// Minimum byte length eligible for cross-chunk content-addressed VRAM dedup.
+const CONTENT_DEDUP_MIN_BYTES: usize = 32;
+/// Maximum distinct masters tracked per `(len, quick_sig)` bucket (O(1) worst case).
+const CONTENT_BUCKET_CAP: usize = 16;
+
+/// Entry stored inside `State::content_by_quick[(len, quick_sig)]`.
+#[derive(Clone, Copy)]
+struct ContentEntry {
+    address: u64,
+    id: u64,
+}
+
+/// Inline system-range entry for cross-chunk content aliases so `pieces::released`
+/// detaches aliases cleanly when their own `pager` chunk is freed.
+#[derive(Clone, Copy)]
+struct AliasSystemEntry {
+    object: usize,
+    system: usize,
+    end: usize,
+}
+
+impl AliasSystemEntry {
+    #[inline]
+    fn new(object: usize, system: usize, used: usize) -> Self {
+        Self { object, system, end: system.saturating_add(used.max(1)) }
+    }
+
+    #[inline]
+    fn meets(self, a: usize, b: usize) -> bool {
+        self.system < b && a < self.end
+    }
+}
+
+/// Stage-A sampled signature computed lock-free outside `STATE`.
+#[derive(Clone, Copy)]
+struct QuickSig {
+    sig: u64,
+    full_hash: Option<[u8; 32]>,
+}
+
+/// Strictly read-only buffer classes safe for cross-chunk content-addressed VRAM
+/// deduplication (`NS3-2.3`).
+///
+/// Live `a8-cardtimes` diagnostics proved shaders declare UAV writes (`~55/f`,
+/// `236 MB`) exclusively into `Kind::Placed && bind == 0x8` pieces (`0.00/f` for
+/// `Kind::Other`, `bind == 0x9`, `bind == 0x4`, `bind == 0x1..=0x3`). Therefore
+/// `Kind::Placed && bind == 0x8` is strictly excluded from content deduplication.
+#[inline]
+const fn is_content_dedup_eligible(kind: Kind, bind: u16, len: usize) -> bool {
+    if len < CONTENT_DEDUP_MIN_BYTES || is_gpu_writable_bind(bind) {
+        return false;
+    }
+    match kind {
+        Kind::Placed => matches!(bind, 0x1 | 0x2 | 0x3 | 0x4 | 0x9),
+        Kind::Other => matches!(bind, 0x1 | 0x2 | 0x3 | 0x4 | 0x8 | 0x9),
+        Kind::VertexCopy => false,
+    }
+}
+
+/// Fast (~20–60 ns) VEH-safe sampled content signature over `[system, system + len)`.
+/// For `len <= 256`, hashes the entire buffer with BLAKE3 immediately so no
+/// second pass is ever needed. Larger buffers sample 4×64 B windows (`0`,
+/// `len/3`, `2*(len/3)`, `len-64`) to cut zero-padded vertex/CBV collisions.
+/// Returns `None` if `safecopy::copy_known` fails or the range wraps.
+fn quick_content_sig(system: usize, len: usize) -> Option<QuickSig> {
+    if len < CONTENT_DEDUP_MIN_BYTES || system == 0 {
+        return None;
+    }
+    system.checked_add(len)?;
+    let mut sample = [0u8; 256];
+    if len <= sample.len() {
+        if !crate::safecopy::copy_known(system as *const u8, sample.as_mut_ptr(), len) {
+            return None;
+        }
+        let hash = *blake3::hash(&sample[..len]).as_bytes();
+        let sig = u64::from_le_bytes(hash[..8].try_into().unwrap()) | 1;
+        return Some(QuickSig { sig, full_hash: Some(hash) });
+    }
+    let max_off = len - 64;
+    let w1 = (len / 3).min(max_off);
+    let w2 = ((len / 3) * 2).min(max_off);
+    if !crate::safecopy::copy_known(system as *const u8, sample[0..64].as_mut_ptr(), 64)
+        || !crate::safecopy::copy_known((system + w1) as *const u8, sample[64..128].as_mut_ptr(), 64)
+        || !crate::safecopy::copy_known((system + w2) as *const u8, sample[128..192].as_mut_ptr(), 64)
+        || !crate::safecopy::copy_known((system + max_off) as *const u8, sample[192..256].as_mut_ptr(), 64)
+    {
+        return None;
+    }
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ (len as u64);
+    for chunk in sample.chunks_exact(8) {
+        let w = u64::from_le_bytes(chunk.try_into().unwrap());
+        h ^= w;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    h ^= h >> 33;
+    Some(QuickSig { sig: h | 1, full_hash: None })
+}
+
+/// Computes the exact 256-bit BLAKE3 digest over `[system, system + len)` via
+/// VEH-safe `safecopy::copy_known` in 16 KiB stack chunks (zero heap alloc).
+fn blake3_system(system: usize, len: usize) -> Option<[u8; 32]> {
+    if system == 0 || len == 0 {
+        return None;
+    }
+    let mut hasher = blake3::Hasher::new();
+    let mut buf = [0u8; 16 * 1024];
+    let mut off = 0usize;
+    while off < len {
+        let take = (len - off).min(buf.len());
+        let Some(src) = system.checked_add(off) else {
+            return None;
+        };
+        if !crate::safecopy::copy_known(src as *const u8, buf.as_mut_ptr(), take) {
+            return None;
+        }
+        hasher.update(&buf[..take]);
+        off += take;
+    }
+    Some(*hasher.finalize().as_bytes())
 }
 
 #[cfg(test)]
@@ -408,6 +539,9 @@ static BIND_HIST_VALS: [AtomicU64; BIND_HIST_SLOTS] = [const { AtomicU64::new(0)
 static BIND_HIST_OVERFLOW: AtomicU64 = AtomicU64::new(0);
 static DEDUP_HITS: AtomicU64 = AtomicU64::new(0);
 static DEDUP_BYTES: AtomicU64 = AtomicU64::new(0);
+static CONTENT_DEDUP_HITS: AtomicU64 = AtomicU64::new(0);
+static CONTENT_DEDUP_BYTES: AtomicU64 = AtomicU64::new(0);
+static DEDUP_WRITTEN_CANARY: AtomicU64 = AtomicU64::new(0);
 static DEDUP_MISS_NO_GEN: AtomicU64 = AtomicU64::new(0);
 static DEDUP_MISS_KIND: AtomicU64 = AtomicU64::new(0);
 static DEDUP_MISS_BIND: AtomicU64 = AtomicU64::new(0);
@@ -516,6 +650,15 @@ pub(crate) fn dedup_stage0_stats() -> (u64, u64) {
     (DEDUP_HITS.load(Relaxed), DEDUP_BYTES.load(Relaxed))
 }
 
+/// Stage 0 `(pieces_content_dedup_hits, pieces_content_dedup_bytes, pieces_dedup_written_canary)` totals (`NS3-2.3`).
+pub(crate) fn content_dedup_stage0_stats() -> (u64, u64, u64) {
+    (
+        CONTENT_DEDUP_HITS.load(Relaxed),
+        CONTENT_DEDUP_BYTES.load(Relaxed),
+        DEDUP_WRITTEN_CANARY.load(Relaxed),
+    )
+}
+
 /// Stage 0 `(no_gen, kind, bind, partial, reverse, not_uploaded)` dedup miss totals (`FN2-MEM.2`).
 pub(crate) fn dedup_miss_stage0_stats() -> (u64, u64, u64, u64, u64, u64) {
     (
@@ -548,6 +691,9 @@ fn record_dedup_miss(counter: &AtomicU64) {
 fn emit_mem_singletruth() {
     let hits = DEDUP_HITS.load(Relaxed);
     let dedup_bytes = DEDUP_BYTES.load(Relaxed);
+    let content_hits = CONTENT_DEDUP_HITS.load(Relaxed);
+    let content_bytes = CONTENT_DEDUP_BYTES.load(Relaxed);
+    let written_canary = DEDUP_WRITTEN_CANARY.load(Relaxed);
     let (m_no_gen, m_kind, m_bind, m_partial, m_reverse, m_not_uploaded) = dedup_miss_stage0_stats();
     let m_gen_mismatch = DEDUP_MISS_GEN_MISMATCH.load(Relaxed);
     let m_no_master = DEDUP_MISS_NO_MASTER.load(Relaxed);
@@ -558,6 +704,7 @@ fn emit_mem_singletruth() {
     let binds = format_bind_hist();
     let (decommit_pages, decommit_mib) = crate::pager::decommit_stage0_stats();
     let pager_decommitted_mb = crate::pager::decommitted_mb_total();
+    let pager_block_decommitted_mb = crate::pager::block_decommitted_mb_total();
     let (gpu_only_pages, gpu_only_mib) = crate::pager::gpu_only_decommit_stage0_stats();
     let (skip_not_gpu, skip_cpu_lock, skip_inflight) = crate::pager::gpu_only_skip_stats();
     let gpu_calls = GPU_ONLY_CALLS.load(Relaxed);
@@ -568,12 +715,15 @@ fn emit_mem_singletruth() {
     let kept_slots_swept = crate::descriptor::host::kept_slots_swept();
     tracing::info!(
         "mem_singletruth: pieces_dedup_hits={hits} pieces_dedup_bytes={dedup_bytes} \
+         pieces_content_dedup_hits={content_hits} pieces_content_dedup_bytes={content_bytes} \
+         pieces_dedup_written_canary={written_canary} \
          copy_stream_flying_waits={copy_waits} kept_slots_swept={kept_slots_swept} \
          dedup_miss_no_gen={m_no_gen} dedup_miss_kind={m_kind} dedup_miss_bind={m_bind} \
          dedup_miss_partial={m_partial} dedup_miss_reverse={m_reverse} dedup_miss_not_uploaded={m_not_uploaded} \
          dedup_miss_gen_mismatch={m_gen_mismatch} dedup_miss_no_master={m_no_master} \
          pager_decommit_pages={decommit_pages} pager_decommit_mib={decommit_mib} \
          pager_decommitted_mb={pager_decommitted_mb} \
+         pager_block_decommitted_mb={pager_block_decommitted_mb} \
          gpu_only_pages={gpu_only_pages} gpu_only_mib={gpu_only_mib} \
          pieces_total={total} kinds=[{k0},{k1},{k2}] binds=[{binds}] \
          gpu_only_calls={gpu_calls} gpu_only_skip_not_gpu={skip_not_gpu} \
@@ -589,11 +739,12 @@ pub(crate) fn maybe_log_mem_singletruth() {
     let hits = DEDUP_HITS.load(Relaxed);
     let dedup_bytes = DEDUP_BYTES.load(Relaxed);
     let (_, decommit_mib) = crate::pager::decommit_stage0_stats();
+    let pager_decommitted_mb = crate::pager::decommitted_mb_total();
     let (gpu_only_pages, gpu_only_mib) = crate::pager::gpu_only_decommit_stage0_stats();
     let step = (dedup_bytes >> 26)
-        .saturating_add(decommit_mib >> 8)
+        .saturating_add(pager_decommitted_mb >> 8)
         .saturating_add(gpu_only_mib >> 4)
-        .max(u64::from(decommit_mib > 0 || gpu_only_pages > 0));
+        .max(u64::from(decommit_mib > 0 || pager_decommitted_mb > 0 || gpu_only_pages > 0));
     let prev = LAST_SINGLETRUTH_LOG_STEP.load(Relaxed);
     let first_hit = hits >= 1 && !FIRST_DEDUP_HIT_LOGGED.swap(true, Relaxed);
     let hit_milestone = matches!(hits, 16 | 256 | 4096);
@@ -870,10 +1021,17 @@ struct State {
     /// system ranges may meet each other's), with immutable `(address, system, end)`
     /// stored inline so range scans never touch `pieces`.
     by_system: crate::host::FastMap<usize, Vec<SystemEntry>>,
+    /// By each [`REACH`] bytes of the arena a cross-chunk content alias's system
+    /// range meets, so `pieces::released` detaches aliases when their own `pager`
+    /// chunk is freed and promotes surviving aliases when a master's chunk frees.
+    alias_by_system: crate::host::FastMap<usize, Vec<AliasSystemEntry>>,
     /// A buffer object's piece.
     by_object: crate::host::FastMap<usize, u64>,
     /// Per-`pager`-block interval index of immutable read-only `Kind::Placed` masters (`FN2-MEM.2`, `larp-vram`).
     masters_by_gen: GeometrySlabIndex,
+    /// Two-stage content-addressed index `(used_len, quick_sig) -> live immutable masters`
+    /// for cross-chunk VRAM deduplication (`NS3-2.3`, exact 256-bit BLAKE3 verified on hit).
+    content_by_quick: crate::host::FastMap<(usize, u64), Vec<ContentEntry>>,
     /// Aliased read-only buffer objects mapped onto an existing master piece (`FN2-MEM.2`).
     by_alias_object: crate::host::FastMap<usize, AliasView>,
     /// Reverse index from `master_address` -> aliased objects for O(aliases) pager eviction.
@@ -1251,6 +1409,262 @@ impl State {
         self.masters_by_gen.invalidate_overlapping(a, b);
     }
 
+    fn register_content_master(&mut self, address: u64, id: u64, used: usize, quick_sig: u64) {
+        if quick_sig == 0 || used < CONTENT_DEDUP_MIN_BYTES {
+            return;
+        }
+        let Some(p) = self.pieces.get(&address) else {
+            return;
+        };
+        if p.id != id
+            || p.written
+            || !p.owner_alive
+            || p.used != used
+            || p.quick_sig != quick_sig
+            || !is_content_dedup_eligible(p.kind, p.bind, p.used)
+        {
+            return;
+        }
+        let bucket = self.content_by_quick.entry((used, quick_sig)).or_default();
+        if bucket.len() >= CONTENT_BUCKET_CAP
+            || bucket.iter().any(|e| e.address == address && e.id == id)
+        {
+            return;
+        }
+        bucket.push(ContentEntry { address, id });
+    }
+
+    fn unregister_content_master(&mut self, used: usize, quick_sig: u64, address: u64, id: u64) {
+        if quick_sig == 0 {
+            return;
+        }
+        if let Some(bucket) = self.content_by_quick.get_mut(&(used, quick_sig)) {
+            bucket.retain(|e| !(e.address == address && e.id == id));
+            if bucket.is_empty() {
+                self.content_by_quick.remove(&(used, quick_sig));
+            }
+        }
+    }
+
+    fn index_alias_system(&mut self, object: usize, system: usize, used: usize) {
+        let entry = AliasSystemEntry::new(object, system, used);
+        let first = system / REACH;
+        let last = (entry.end - 1) / REACH;
+        for part in first..=last {
+            let had_master = self.by_system.contains_key(&part);
+            let bucket = self.alias_by_system.entry(part).or_default();
+            let was_empty = bucket.is_empty();
+            bucket.push(entry);
+            if was_empty && !had_master {
+                system_pages_set(part);
+            }
+        }
+    }
+
+    fn unindex_alias_system(&mut self, object: usize, system: usize, used: usize) {
+        let end = system.saturating_add(used.max(1));
+        let first = system / REACH;
+        let last = (end - 1) / REACH;
+        for part in first..=last {
+            if let Some(there) = self.alias_by_system.get_mut(&part) {
+                if let Some(pos) = there.iter().position(|e| e.object == object) {
+                    there.swap_remove(pos);
+                }
+                if there.is_empty() {
+                    self.alias_by_system.remove(&part);
+                    if !self.by_system.contains_key(&part) {
+                        system_pages_clear(part);
+                    }
+                }
+            }
+        }
+    }
+
+    fn has_alias_meeting(&self, a: usize, b: usize) -> bool {
+        if a >= b || self.alias_by_system.is_empty() {
+            return false;
+        }
+        let first = a / REACH;
+        let last = (b - 1) / REACH;
+        for part in first..=last {
+            let Some(there) = self.alias_by_system.get(&part) else { continue };
+            if there.iter().any(|&entry| entry.meets(a, b)) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn alias_objects_meeting(&self, a: usize, b: usize) -> Vec<usize> {
+        if a >= b || self.alias_by_system.is_empty() {
+            return Vec::new();
+        }
+        let first = a / REACH;
+        let last = (b - 1) / REACH;
+        let mut found = Vec::new();
+        for part in first..=last {
+            let Some(there) = self.alias_by_system.get(&part) else { continue };
+            for &entry in there {
+                if entry.meets(a, b) {
+                    found.push(entry.object);
+                }
+            }
+        }
+        if first != last && found.len() > 1 {
+            found.sort_unstable();
+            found.dedup();
+        }
+        found
+    }
+
+    /// Probes `content_by_quick[(len, quick_sig)]` for an exact 256-bit BLAKE3
+    /// match against a live, non-written, read-only immutable master piece.
+    fn try_content_alias_with_hash(
+        &mut self,
+        object: usize,
+        bind: u16,
+        kind: Kind,
+        pager_block_gen: u64,
+        system: usize,
+        len: usize,
+        quick_sig: u64,
+        incoming_hash: [u8; 32],
+    ) -> AliasAttempt {
+        if quick_sig == 0 || !is_content_dedup_eligible(kind, bind, len) {
+            return AliasAttempt::Miss(None);
+        }
+        let Some(bucket) = self.content_by_quick.get(&(len, quick_sig)) else {
+            return AliasAttempt::Miss(None);
+        };
+        let mut pending: Option<(u64, u64, Option<std::thread::ThreadId>)> = None;
+        let mut ready_master: Option<(u64, u64)> = None;
+        for &entry in bucket {
+            let Some(p) = self.pieces.get(&entry.address) else { continue };
+            if p.id != entry.id
+                || !p.owner_alive
+                || p.written
+                || p.used != len
+                || p.alias_refs >= u32::MAX
+                || !is_content_dedup_eligible(p.kind, p.bind, p.used)
+            {
+                continue;
+            }
+            if p.content_hash != Some(incoming_hash) {
+                continue;
+            }
+            if p.ready.load(Ordering::Acquire) {
+                ready_master = Some((entry.address, entry.id));
+                break;
+            }
+            pending.get_or_insert((entry.address, entry.id, p.uploader));
+        }
+        if let Some((master_address, master_id)) = ready_master {
+            if let Some(p) = self.pieces.get_mut(&master_address) {
+                p.alias_refs += 1;
+                let view = AliasView {
+                    master_address,
+                    master_id,
+                    view_address: master_address,
+                    system,
+                    used: len,
+                    pager_block_gen,
+                    bind,
+                    kind,
+                    is_content_alias: true,
+                };
+                self.by_alias_object.insert(object, view);
+                self.aliases_by_master.entry(master_address).or_default().push(object);
+                self.index_alias_system(object, system, len);
+                return AliasAttempt::Hit(master_address);
+            }
+        }
+        if let Some((master_address, master_id, uploader)) = pending {
+            return AliasAttempt::Pending { master_address, master_id, uploader };
+        }
+        AliasAttempt::Miss(None)
+    }
+
+    /// Collects live eligible candidates in `content_by_quick[(len, quick_sig)]`
+    /// that still need a lazy 256-bit BLAKE3 digest computed outside `STATE.write()`.
+    fn collect_content_candidates(&self, len: usize, quick_sig: u64) -> Vec<(u64, u64, usize, usize, bool)> {
+        let Some(bucket) = self.content_by_quick.get(&(len, quick_sig)) else {
+            return Vec::new();
+        };
+        let mut out = Vec::with_capacity(bucket.len());
+        for &entry in bucket {
+            let Some(p) = self.pieces.get(&entry.address) else { continue };
+            if p.id != entry.id
+                || !p.owner_alive
+                || p.written
+                || p.used != len
+                || p.alias_refs >= u32::MAX
+                || !is_content_dedup_eligible(p.kind, p.bind, p.used)
+            {
+                continue;
+            }
+            // Never read CPU backing pages of a soft-decommitted master without a cached digest.
+            if p.content_hash.is_none() && p.decommitted {
+                continue;
+            }
+            out.push((entry.address, entry.id, p.system, p.used, p.content_hash.is_some()));
+        }
+        out
+    }
+
+    /// Promotes a surviving cross-chunk content alias on `master_address` to be
+    /// the piece's live `(object, system, used, pager_block_gen)` owner so
+    /// releasing or ending the original master never leaves `p.system` dangling
+    /// or frees VRAM still referenced by live aliases (`0` READ faults / `0` UAF).
+    fn promote_content_alias(&mut self, master_address: u64) -> bool {
+        let Some(victim_obj) = self.aliases_by_master.get(&master_address).and_then(|objs| {
+            objs.iter()
+                .copied()
+                .find(|o| self.by_alias_object.get(o).is_some_and(|v| v.is_content_alias))
+        }) else {
+            return false;
+        };
+        let Some(view) = self.by_alias_object.remove(&victim_obj) else {
+            return false;
+        };
+        if let Some(objs) = self.aliases_by_master.get_mut(&master_address) {
+            if let Some(pos) = objs.iter().position(|&o| o == victim_obj) {
+                objs.swap_remove(pos);
+            }
+            if objs.is_empty() {
+                self.aliases_by_master.remove(&master_address);
+            }
+        }
+        self.unindex_alias_system(victim_obj, view.system, view.used);
+        let (old_object, old_system, old_used, old_gen, pid) = {
+            let Some(p) = self.pieces.get_mut(&master_address) else {
+                return false;
+            };
+            let prev = (p.object, p.system, p.used, p.pager_block_gen, p.id);
+            p.object = victim_obj;
+            p.system = view.system;
+            p.used = view.used;
+            p.pager_block_gen = view.pager_block_gen;
+            p.bind = view.bind;
+            p.kind = view.kind;
+            p.owner_alive = true;
+            p.decommitted = false;
+            p.alias_refs = p.alias_refs.saturating_sub(1);
+            prev
+        };
+        if self.by_object.get(&old_object) == Some(&master_address) {
+            self.by_object.remove(&old_object);
+        }
+        self.by_object.insert(victim_obj, master_address);
+        self.unregister_master(old_gen, master_address, pid);
+        self.unindex_system(master_address, old_system, old_used);
+        self.index_system(master_address, view.system, view.used);
+        if view.pager_block_gen != 0 {
+            self.register_master(master_address, pid, view.pager_block_gen, view.system, view.used);
+        }
+        PIECES_GEN.fetch_add(1, Ordering::Release);
+        true
+    }
+
     /// Zero-allocation check for whether a live eligible master overlaps
     /// `[system, system + len)` under a different `pager_block_gen` (diagnostic
     /// counter only; never bypasses epoch matching).
@@ -1296,6 +1710,7 @@ impl State {
         let probe = self.masters_by_gen.probe(bind, pager_block_gen, system, len, |e| {
             let p = self.pieces.get(&e.address)?;
             if p.id != e.id
+                || !p.owner_alive
                 || p.pager_block_gen != pager_block_gen
                 || p.written
                 || p.alias_refs >= u32::MAX
@@ -1317,6 +1732,10 @@ impl State {
                     view_address,
                     system,
                     used: len,
+                    pager_block_gen,
+                    bind,
+                    kind: p.kind,
+                    is_content_alias: false,
                 };
                 self.by_alias_object.insert(object, view);
                 self.aliases_by_master.entry(master.address).or_default().push(object);
@@ -1351,6 +1770,9 @@ impl State {
     /// piece only when both `owner_alive == false` and `alias_refs == 0`.
     fn detach_object(&mut self, object: usize) -> Option<(u64, u64, u64)> {
         if let Some(view) = self.by_alias_object.remove(&object) {
+            if view.is_content_alias {
+                self.unindex_alias_system(object, view.system, view.used);
+            }
             if let Some(objs) = self.aliases_by_master.get_mut(&view.master_address) {
                 if let Some(pos) = objs.iter().position(|&o| o == object) {
                     objs.swap_remove(pos);
@@ -1370,14 +1792,27 @@ impl State {
             return release_master.then(|| self.release(view.master_address)).flatten();
         }
         let address = self.by_object.remove(&object)?;
-        let (release_now, pgen, pid) = if let Some(p) = self.pieces.get_mut(&address) {
+        let (alias_refs, pgen, pid, used, quick_sig) = if let Some(p) = self.pieces.get_mut(&address) {
             p.owner_alive = false;
-            (p.alias_refs == 0, p.pager_block_gen, p.id)
+            (p.alias_refs, p.pager_block_gen, p.id, p.used, p.quick_sig)
         } else {
             return None;
         };
         self.unregister_master(pgen, address, pid);
-        release_now.then(|| self.release(address)).flatten()
+        if alias_refs == 0 {
+            return self.release(address);
+        }
+        // If a cross-chunk content alias survives on this master, promote it now
+        // so `p.system` immediately migrates to a live owner's backing chunk.
+        // Otherwise detach from `content_by_quick` so no future content probe
+        // can ever hash or alias onto a detached owner's `p.system`.
+        if !self.promote_content_alias(address) && quick_sig != 0 {
+            self.unregister_content_master(used, quick_sig, address, pid);
+            if let Some(p) = self.pieces.get_mut(&address) {
+                p.quick_sig = 0;
+            }
+        }
+        None
     }
 
     /// Releases a single alias or owner when `unmade(address)` has no thread-local
@@ -1444,7 +1879,8 @@ impl State {
     }
 
     /// Removes a released piece's system range from `by_system` and clears a page's
-    /// bit in [`SYSTEM_PAGES`] only when its bucket becomes empty. Must hold `STATE.write()`.
+    /// bit in [`SYSTEM_PAGES`] only when both `by_system` and `alias_by_system`
+    /// buckets are empty. Must hold `STATE.write()`.
     fn unindex_system(&mut self, address: u64, system: usize, used: usize) {
         let end = system.saturating_add(used.max(1));
         let first = system / REACH;
@@ -1456,7 +1892,9 @@ impl State {
                 }
                 if there.is_empty() {
                     self.by_system.remove(&part);
-                    system_pages_clear(part);
+                    if !self.alias_by_system.contains_key(&part) {
+                        system_pages_clear(part);
+                    }
                 }
             }
         }
@@ -1570,18 +2008,23 @@ impl State {
     }
 
     /// Prefers room for `n` units inside sparse chunks that already have backing
-    /// tiles mapped (`LARP_CHUNK_COMPACT`, `#5692`), testing start and end of up
-    /// to [`FIT_LOOK`] candidate free runs per large buffer.
+    /// tiles mapped (`ultra_low_vram` or explicit `LARP_PIECES_HELD_FIT=1`),
+    /// probing low-address starts of up to [`FIT_LOOK`] candidate free runs per
+    /// large buffer using stack storage (`0` heap allocations under `STATE.write()`).
     fn held_fit(&mut self, n: u32) -> Option<(u32, u32)> {
         let len = u64::from(n) * UNIT;
+        let mut tries = [(0u32, 0u32); FIT_LOOK];
+        let mut ranges = [(0u64, 0u64); FIT_LOOK];
         for (&slot, b) in &mut self.buffers {
             let (Some(free), Some(sparse)) = (b.free.as_mut(), b.sparse.as_ref()) else { continue };
-            let tries = fit_tries(free, n, FIT_LOOK);
-            if tries.is_empty() {
+            let count = fit_tries_into(free, n, &mut tries);
+            if count == 0 {
                 continue;
             }
-            let ranges: Vec<(u64, u64)> = tries.iter().map(|&(_, at)| (u64::from(at) * UNIT, len)).collect();
-            if let Some(i) = sparse.first_held(&ranges) {
+            for i in 0..count {
+                ranges[i] = (u64::from(tries[i].1) * UNIT, len);
+            }
+            if let Some(i) = sparse.first_held(&ranges[..count]) {
                 let (run, at) = tries[i];
                 take_at(free, run, at, n);
                 let hits = HELD_FIT_HITS.fetch_add(1, Ordering::Relaxed) + 1;
@@ -1605,9 +2048,14 @@ impl State {
     fn release(&mut self, address: u64) -> Option<(u64, u64, u64)> {
         let p = self.pieces.remove(&address)?;
         self.unregister_master(p.pager_block_gen, address, p.id);
+        self.unregister_content_master(p.used, p.quick_sig, address, p.id);
         if let Some(objs) = self.aliases_by_master.remove(&address) {
             for obj in objs {
-                self.by_alias_object.remove(&obj);
+                if let Some(view) = self.by_alias_object.remove(&obj)
+                    && view.is_content_alias
+                {
+                    self.unindex_alias_system(obj, view.system, view.used);
+                }
             }
         }
         PIECES_GEN.fetch_add(1, Ordering::Release);
@@ -1759,17 +2207,26 @@ fn take_units(free: &mut FreeRuns, n: u32) -> Option<u32> {
     Some(first)
 }
 
-/// Candidate `(run_start, take_at)` placements from the first `most` free runs
-/// large enough for `n` units, probing both ends of each run (`#5692`).
-fn fit_tries(free: &FreeRuns, n: u32, most: usize) -> Vec<(u32, u32)> {
-    let mut tries = Vec::new();
-    for &(len, run) in free.by_size.range((n, 0)..).take(most) {
-        tries.push((run, run));
-        if len > n {
-            tries.push((run, run + len - n));
-        }
+/// Writes up to `out.len()` low-address candidate `(run_start, take_at)`
+/// placements into `out` with zero heap allocation (probing only the low end
+/// so high-address sparse chunks stay free to unmap cleanly).
+fn fit_tries_into(free: &FreeRuns, n: u32, out: &mut [(u32, u32)]) -> usize {
+    let mut count = 0usize;
+    for &(_len, run) in free.by_size.range((n, 0)..).take(out.len()) {
+        out[count] = (run, run);
+        count += 1;
     }
-    tries
+    count
+}
+
+/// Candidate `(run_start, take_at)` placements from the first `most` free runs
+/// large enough for `n` units.
+#[cfg(test)]
+fn fit_tries(free: &FreeRuns, n: u32, most: usize) -> Vec<(u32, u32)> {
+    let mut out = vec![(0u32, 0u32); most];
+    let count = fit_tries_into(free, n, &mut out);
+    out.truncate(count);
+    out
 }
 
 /// Cuts `[at, at + n)` out of the free run starting at `run`, keeping any
@@ -1871,6 +2328,15 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
             }
         }
     };
+    // Stage A (`NS3-2.3`): compute fast sampled content signature outside `STATE`
+    // (~15–50 ns; zero full-buffer read on unique buffers; excludes `Placed && bind==0x8`).
+    let quick = if dedup_on && pager_block_gen != 0 && is_content_dedup_eligible(kind, bind, len) {
+        quick_content_sig(system, len)
+    } else {
+        None
+    };
+    let quick_sig = quick.map_or(0, |q| q.sig);
+    let mut incoming_content_hash = quick.and_then(|q| q.full_hash);
     let this_tid = std::thread::current().id();
     let plen = (len as u64).max(1).next_multiple_of(UNIT);
     let settled_drop;
@@ -1883,10 +2349,11 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
             remade_rel = s.detach_object(object);
             add(REMADE, 1);
         }
-        // `FN2-MEM.2` Part A: alias read-only placed/`Other` buffer directly onto a
-        // live master piece in the same pager block generation (0 upload bytes, 0 extra VRAM).
-        // If a pre-registered master is still uploading on another thread, wait briefly
-        // outside `STATE` before retrying once so same-frame bursts share one VRAM handle.
+        // `FN2-MEM.2` / `NS3-2.3` Part A:
+        // 1) Try same-`pager`-block interval dedup (`masters_by_gen`) first.
+        // 2) On `Miss(None)`, try two-stage content-addressed `MasterPiece` dedup
+        //    (`content_by_quick` + exact 256-bit BLAKE3 verification) across disjoint
+        //    `pager` chunks for strictly read-only immutable buffers (`0` READ faults).
         if pager_block_gen != 0 {
             let mut attempt = s.try_alias_attempt(object, bind, pager_block_gen, system, len);
             if let AliasAttempt::Pending { master_address, master_id, uploader } = attempt {
@@ -1927,6 +2394,128 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
                     record_dedup_miss(&DEDUP_MISS_PARTIAL);
                 }
                 AliasAttempt::Miss(None) => {
+                    let mut content_hit: Option<u64> = None;
+                    if quick_sig != 0 {
+                        let s = g.get_or_insert_with(State::default);
+                        let candidates = s.collect_content_candidates(len, quick_sig);
+                        if !candidates.is_empty() {
+                            // Fast path: if `incoming_content_hash` is already known (len <= 192)
+                            // and all candidates already have cached digests, match without dropping `g`.
+                            let all_hashed = candidates.iter().all(|c| c.4);
+                            let mut c_attempt = if let Some(h) = incoming_content_hash
+                                && all_hashed
+                            {
+                                s.try_content_alias_with_hash(
+                                    object,
+                                    bind,
+                                    kind,
+                                    pager_block_gen,
+                                    system,
+                                    len,
+                                    quick_sig,
+                                    h,
+                                )
+                            } else {
+                                drop(g);
+                                let inc = match incoming_content_hash {
+                                    Some(h) => Some(h),
+                                    None => {
+                                        let h = blake3_system(system, len);
+                                        incoming_content_hash = h;
+                                        h
+                                    }
+                                };
+                                let mut computed: Vec<(u64, u64, [u8; 32])> = Vec::new();
+                                if inc.is_some() && candidates.iter().any(|c| !c.4) {
+                                    // Hold `STATE.read()` while hashing uncached candidate
+                                    // masters so `pieces::released` cannot unmap them mid-read.
+                                    let rg = state_read();
+                                    if let Some(rs) = rg.as_ref() {
+                                        for &(c_addr, c_id, _, _, has_hash) in &candidates {
+                                            if has_hash {
+                                                continue;
+                                            }
+                                            if let Some(p) = rs.current(c_addr, c_id)
+                                                && !p.written
+                                                && !p.decommitted
+                                                && p.content_hash.is_none()
+                                                && p.used == len
+                                                && let Some(ch) = blake3_system(p.system, p.used)
+                                            {
+                                                computed.push((c_addr, c_id, ch));
+                                            }
+                                        }
+                                    }
+                                }
+                                g = state_write();
+                                let s = g.get_or_insert_with(State::default);
+                                for (c_addr, c_id, ch) in computed {
+                                    if let Some(p) = s.pieces.get_mut(&c_addr)
+                                        && p.id == c_id
+                                        && !p.written
+                                        && p.content_hash.is_none()
+                                    {
+                                        p.content_hash = Some(ch);
+                                    }
+                                }
+                                if let Some(h) = inc {
+                                    s.try_content_alias_with_hash(
+                                        object,
+                                        bind,
+                                        kind,
+                                        pager_block_gen,
+                                        system,
+                                        len,
+                                        quick_sig,
+                                        h,
+                                    )
+                                } else {
+                                    AliasAttempt::Miss(None)
+                                }
+                            };
+                            if let AliasAttempt::Pending { master_address, master_id, uploader } = c_attempt
+                                && let Some(h) = incoming_content_hash
+                            {
+                                if uploader != Some(this_tid) {
+                                    drop(g);
+                                    wait_for_pending_master(master_address, master_id);
+                                    g = state_write();
+                                    let s = g.get_or_insert_with(State::default);
+                                    c_attempt = s.try_content_alias_with_hash(
+                                        object,
+                                        bind,
+                                        kind,
+                                        pager_block_gen,
+                                        system,
+                                        len,
+                                        quick_sig,
+                                        h,
+                                    );
+                                }
+                            }
+                            if let AliasAttempt::Hit(alias_addr) = c_attempt {
+                                content_hit = Some(alias_addr);
+                            }
+                        }
+                    }
+                    if let Some(alias_addr) = content_hit {
+                        drop(g);
+                        if let Some(r) = remade_rel {
+                            finish_released(&[r]);
+                        }
+                        if !settled_drop.is_empty() {
+                            crate::host::reap_now(0, settled_drop);
+                        }
+                        DEDUP_HITS.fetch_add(1, Relaxed);
+                        DEDUP_BYTES.fetch_add(len as u64, Relaxed);
+                        CONTENT_DEDUP_HITS.fetch_add(1, Relaxed);
+                        CONTENT_DEDUP_BYTES.fetch_add(len as u64, Relaxed);
+                        LAST_MADE_OBJECT.with(|c| c.set((alias_addr, object)));
+                        maybe_log_mem_singletruth();
+                        #[cfg(feature = "diagnostics")]
+                        add(MADE_US, began.elapsed().as_micros() as u64);
+                        return Some(alias_addr);
+                    }
                     let s = g.get_or_insert_with(State::default);
                     if s.has_live_gen_mismatch(pager_block_gen, system, len) {
                         DEDUP_MISS_GEN_MISMATCH.fetch_add(1, Relaxed);
@@ -1992,6 +2581,8 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
                         owner_alive: true,
                         alias_refs: 0,
                         pager_block_gen,
+                        quick_sig,
+                        content_hash: incoming_content_hash,
                         uploader: (pager_block_gen != 0).then_some(this_tid),
                         span,
                         #[cfg(feature = "diagnostics")]
@@ -2002,6 +2593,9 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
                 s.by_object.insert(object, address);
                 if pager_block_gen != 0 {
                     s.register_master(address, id, pager_block_gen, system, len);
+                }
+                if quick_sig != 0 {
+                    s.register_content_master(address, id, len, quick_sig);
                 }
                 PIECES_GEN.fetch_add(1, Ordering::Release);
                 Ok((address, id))
@@ -2077,6 +2671,9 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
                 }
                 add(REFUSED, 1);
                 drop(g);
+                if let Some(r) = remade_rel {
+                    finish_released(&[r]);
+                }
                 if !settled_drop.is_empty() {
                     crate::host::reap_now(0, settled_drop);
                 }
@@ -2109,8 +2706,12 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
                 s.own_made += 1;
                 add(OWN_MADE, 1);
             }
-            if let Some(&old) = s.by_object.get(&object) {
-                remade_rel = s.release(old);
+            if s.by_object.contains_key(&object) || s.by_alias_object.contains_key(&object) {
+                if let Some(r) = s.detach_object(object) {
+                    if let Some(prev) = remade_rel.replace(r) {
+                        finish_released(&[prev]);
+                    }
+                }
                 add(REMADE, 1);
             }
             #[cfg(feature = "diagnostics")]
@@ -2153,6 +2754,8 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
                     owner_alive: true,
                     alias_refs: 0,
                     pager_block_gen,
+                    quick_sig,
+                    content_hash: incoming_content_hash,
                     uploader: (pager_block_gen != 0).then_some(this_tid),
                     span,
                     #[cfg(feature = "diagnostics")]
@@ -2163,6 +2766,9 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
             s.by_object.insert(object, address);
             if pager_block_gen != 0 {
                 s.register_master(address, id, pager_block_gen, system, len);
+            }
+            if quick_sig != 0 {
+                s.register_content_master(address, id, len, quick_sig);
             }
             PIECES_GEN.fetch_add(1, Ordering::Release);
             (address, id)
@@ -2182,13 +2788,20 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
                 add(NO_BUFFER, 1);
                 add(REFUSED, 1);
                 drop(g);
+                if let Some(r) = remade_rel {
+                    finish_released(&[r]);
+                }
                 if !settled_drop.is_empty() {
                     crate::host::reap_now(0, settled_drop);
                 }
                 return None;
             };
-            if let Some(&old) = s.by_object.get(&object) {
-                remade_rel = s.release(old);
+            if s.by_object.contains_key(&object) || s.by_alias_object.contains_key(&object) {
+                if let Some(r) = s.detach_object(object) {
+                    if let Some(prev) = remade_rel.replace(r) {
+                        finish_released(&[prev]);
+                    }
+                }
                 add(REMADE, 1);
             }
             #[cfg(feature = "diagnostics")]
@@ -2231,6 +2844,8 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
                     owner_alive: true,
                     alias_refs: 0,
                     pager_block_gen,
+                    quick_sig,
+                    content_hash: incoming_content_hash,
                     uploader: (pager_block_gen != 0).then_some(this_tid),
                     span: Some(span),
                     #[cfg(feature = "diagnostics")]
@@ -2241,6 +2856,9 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
             s.by_object.insert(object, address);
             if pager_block_gen != 0 {
                 s.register_master(address, id, pager_block_gen, system, len);
+            }
+            if quick_sig != 0 {
+                s.register_content_master(address, id, len, quick_sig);
             }
             PIECES_GEN.fetch_add(1, Ordering::Release);
             (address, id)
@@ -2399,6 +3017,9 @@ fn page_may_complete_gpu_only(page_addr: usize, page_len: usize, has_soft_decomm
     let Some(s) = g.as_ref() else {
         return false;
     };
+    if s.has_alias_meeting(page_addr, page_end) {
+        return false;
+    }
     let meeting = s.meeting(page_addr, page_end);
     if meeting.is_empty() {
         return false;
@@ -2455,6 +3076,10 @@ fn plan_gpu_only_page_in(
     }
     let mut g = table.write().unwrap_or_else(|e| e.into_inner());
     let s = g.as_mut()?;
+    if s.has_alias_meeting(page_addr, page_end) {
+        GPU_ONLY_SKIP_BIND.fetch_add(1, Relaxed);
+        return None;
+    }
     let meeting = s.meeting(page_addr, page_end);
     if meeting.is_empty() {
         GPU_ONLY_SKIP_GAP.fetch_add(1, Relaxed);
@@ -2951,17 +3576,11 @@ pub(crate) fn take_split() -> (Vec<crate::host::CopyUp>, Vec<crate::host::CopyUp
 
 /// The copies waiting for the submission about to start, plus whether any copy
 /// is an in-place overwrite (`filled()`). Never touches `STATE`.
-#[allow(dead_code)]
 pub(crate) fn take_with_overwrite() -> (Vec<crate::host::CopyUp>, bool) {
     let (mut fresh, overwrites) = take_split();
     let has_overwrite = !overwrites.is_empty();
     fresh.extend(overwrites);
     (fresh, has_overwrite)
-}
-
-#[allow(dead_code)]
-pub(crate) fn take() -> Vec<crate::host::CopyUp> {
-    take_with_overwrite().0
 }
 
 /// The title finished writing a vertex copy whose vertex buffer uses `len`
@@ -2985,13 +3604,23 @@ pub(crate) fn filled(system: usize, len: usize) {
         meeting
             .into_iter()
             .filter_map(|address| {
-                let p = s.pieces.get_mut(&address)?;
-                p.pager_block_gen = 0;
-                #[cfg(feature = "diagnostics")]
-                if p.bound {
-                    add(FILLED_BOUND, 1);
-                    p.bound = false;
+                let (pid, pused, pqsig) = {
+                    let p = s.pieces.get_mut(&address)?;
+                    p.pager_block_gen = 0;
+                    let prev_q = p.quick_sig;
+                    p.quick_sig = 0;
+                    p.content_hash = None;
+                    #[cfg(feature = "diagnostics")]
+                    if p.bound {
+                        add(FILLED_BOUND, 1);
+                        p.bound = false;
+                    }
+                    (p.id, p.used, prev_q)
+                };
+                if pqsig != 0 {
+                    s.unregister_content_master(pused, pqsig, address, pid);
                 }
+                let p = s.pieces.get(&address)?;
                 let from = a.max(p.system);
                 let to = b.min(p.system + p.used);
                 (to > from).then(|| (address, p.id, from, to - from, (from - p.system) as u64))
@@ -3009,7 +3638,9 @@ pub(crate) fn filled(system: usize, len: usize) {
 }
 
 /// The streaming allocator takes the memory `[system, system + len)` back
-/// (`crate::pager`): the pieces whose system copies meet it are released.
+/// (`crate::pager`): the pieces whose system copies meet it are released (or,
+/// if a cross-chunk content alias survives outside `[system, system + len)`,
+/// promoted cleanly so VRAM stays live and `p.system` stays valid with 0 UAF).
 pub(crate) fn released(system: usize, len: usize) -> bool {
     if RANGE[1].load(Relaxed) == 0 {
         return false;
@@ -3021,31 +3652,50 @@ pub(crate) fn released(system: usize, len: usize) -> bool {
     {
         let g = state_read();
         let Some(s) = g.as_ref() else { return false };
-        if !s.has_meeting(a, b) {
+        if !s.has_meeting(a, b) && !s.has_alias_meeting(a, b) {
             return false;
         }
     }
-    let detached: Vec<(u64, u64, u64)> = {
+    let (any_touched, detached): (bool, Vec<(u64, u64, u64)>) = {
         let mut g = state_write();
         let Some(s) = g.as_mut() else { return false };
-        let meeting = s.meeting(a, b);
-        if meeting.is_empty() {
-            return false;
-        }
-        let mut out = Vec::with_capacity(meeting.len());
-        for address in meeting {
-            if let Some(r) = s.release(address) {
-                add(RELEASED, 1);
-                out.push(r);
+        let mut out = Vec::new();
+        let mut touched = false;
+        // Step 1: detach every cross-chunk content alias whose own backing chunk
+        // meets `[a, b)` first, so any remaining content alias on a master is
+        // guaranteed to live strictly outside `[a, b)`.
+        let alias_objs = s.alias_objects_meeting(a, b);
+        if !alias_objs.is_empty() {
+            touched = true;
+            for obj in alias_objs {
+                if let Some(r) = s.detach_object(obj) {
+                    add(RELEASED, 1);
+                    out.push(r);
+                }
             }
         }
-        out
+        // Step 2: release masters meeting `[a, b)` or promote a surviving live
+        // cross-chunk content alias to own the VRAM allocation & backing pointer.
+        let meeting = s.meeting(a, b);
+        if !meeting.is_empty() {
+            touched = true;
+            out.reserve(meeting.len());
+            for address in meeting {
+                if s.promote_content_alias(address) {
+                    continue;
+                }
+                if let Some(r) = s.release(address) {
+                    add(RELEASED, 1);
+                    out.push(r);
+                }
+            }
+        }
+        (touched, out)
     };
-    let any = !detached.is_empty();
-    if any {
+    if !detached.is_empty() {
         finish_released(&detached);
     }
-    any
+    any_touched
 }
 
 /// Records diagnostic attribution when a piece address is answered.
@@ -3336,15 +3986,33 @@ pub(crate) fn gpu_written(address: u64, len: u64) {
         add(WRITES_NO_PIECE, 1);
         return;
     };
-    let (pid, pgen, pkind, pbind) = {
+    let (pid, pgen, pkind, pbind, pused, pqsig, palias) = {
         let Some(p) = s.pieces.get_mut(&a) else { return };
         if !p.written {
             p.written = true;
             PIECES_GEN.fetch_add(1, Ordering::Release);
         }
-        (p.id, p.pager_block_gen, p.kind, p.bind)
+        let prev_q = p.quick_sig;
+        p.quick_sig = 0;
+        p.content_hash = None;
+        (p.id, p.pager_block_gen, p.kind, p.bind, p.used, prev_q, p.alias_refs)
     };
     s.unregister_master(pgen, a, pid);
+    if pqsig != 0 {
+        s.unregister_content_master(pused, pqsig, a, pid);
+    }
+    if palias > 0 {
+        let n = DEDUP_WRITTEN_CANARY.fetch_add(1, Relaxed) + 1;
+        if n == 1 || n.is_power_of_two() {
+            tracing::warn!(
+                n,
+                kind = ?pkind,
+                bind = format_args!("{pbind:#x}"),
+                alias_refs = palias,
+                "pieces: shader write declared into aliased master piece (DEDUP_WRITTEN_CANARY)"
+            );
+        }
+    }
     #[cfg(feature = "diagnostics")]
     {
         WRITERS.note(std::panic::Location::caller(), 1);
@@ -3880,15 +4548,14 @@ mod tests {
         assert_eq!(parse_chunk_bytes(Some("4"), 8 << 30, true), 4 << 20);
         assert_eq!(parse_chunk_bytes(Some("8"), 12 << 30, false), 8 << 20);
         assert_eq!(parse_chunk_bytes(Some("3"), 8 << 30, false), 1 << 20);
-        assert!(decide_held_fit(None, false, true));
-        assert!(decide_held_fit(None, true, false));
-        assert!(!decide_held_fit(None, false, false));
-        assert!(!decide_held_fit(Some("0"), true, true));
-        assert!(decide_held_fit(Some("1"), false, false));
+        assert!(!decide_held_fit(None, false));
+        assert!(decide_held_fit(None, true));
+        assert!(!decide_held_fit(Some("0"), true));
+        assert!(decide_held_fit(Some("1"), false));
     }
 
     #[test]
-    fn held_fit_tries_both_ends_and_take_at_preserves_free_runs_invariants() {
+    fn held_fit_tries_low_ends_and_take_at_preserves_free_runs_invariants() {
         let mut free = FreeRuns {
             by_offset: BTreeMap::new(),
             by_size: std::collections::BTreeSet::new(),
@@ -3897,7 +4564,7 @@ mod tests {
         give(&mut free, 10, 20);
         give(&mut free, 40, 2);
         let tries = fit_tries(&free, 3, 8);
-        assert_eq!(tries, vec![(0, 0), (0, 1), (10, 10), (10, 27)]);
+        assert_eq!(tries, vec![(0, 0), (10, 10)]);
         take_at(&mut free, 10, 27, 3);
         assert_eq!(free.by_offset.get(&10), Some(&17));
         take_at(&mut free, 10, 12, 3);
@@ -4066,6 +4733,8 @@ mod tests {
                 owner_alive: true,
                 alias_refs: 0,
                 pager_block_gen: 0,
+                quick_sig: 0,
+                content_hash: None,
                 uploader: None,
                 span: None,
                 #[cfg(feature = "diagnostics")]
@@ -4153,6 +4822,8 @@ mod tests {
                 owner_alive: true,
                 alias_refs: 0,
                 pager_block_gen,
+                quick_sig: 0,
+                content_hash: None,
                 uploader: None,
                 span: None,
                 #[cfg(feature = "diagnostics")]
@@ -4169,20 +4840,20 @@ mod tests {
     #[test]
     fn interval_dedup_exact_subrange_multiple_views_and_epoch_invalidation() {
         let mut s = State::default();
-        let base = 0x10_0000usize;
-        insert_placed_master(&mut s, 0x1000, 1, 0xA001, base, 0x4000, 0x1 | 0x8, Kind::Placed, 7);
+        let origin = 0x10_0000usize;
+        insert_placed_master(&mut s, 0x1000, 1, 0xA001, origin, 0x4000, 0x1 | 0x8, Kind::Placed, 7);
 
         // Exact match aliases directly with 0 offset.
-        assert_eq!(s.try_alias_from_master(0xA002, 0x1 | 0x8, 7, base, 0x4000), Some(0x1000));
+        assert_eq!(s.try_alias_from_master(0xA002, 0x1 | 0x8, 7, origin, 0x4000), Some(0x1000));
         // Strict sub-range aliases with exact relative offset.
-        assert_eq!(s.try_alias_from_master(0xA003, 0x1 | 0x8, 7, base + 0x500, 0x1000), Some(0x1500));
+        assert_eq!(s.try_alias_from_master(0xA003, 0x1 | 0x8, 7, origin + 0x500, 0x1000), Some(0x1500));
         // Multiple overlapping views share the same master piece.
-        assert_eq!(s.try_alias_from_master(0xA004, 0x1 | 0x8, 7, base + 0x1000, 0x2000), Some(0x2000));
+        assert_eq!(s.try_alias_from_master(0xA004, 0x1 | 0x8, 7, origin + 0x1000, 0x2000), Some(0x2000));
         assert_eq!(s.pieces.get(&0x1000).unwrap().alias_refs, 3);
         // Range extending past master does not alias.
-        assert_eq!(s.try_alias_from_master(0xA005, 0x1 | 0x8, 7, base + 0x3000, 0x2000), None);
+        assert_eq!(s.try_alias_from_master(0xA005, 0x1 | 0x8, 7, origin + 0x3000, 0x2000), None);
         // Epoch bump invalidates stale spans cleanly.
-        assert_eq!(s.try_alias_from_master(0xA006, 0x1 | 0x8, 8, base, 0x1000), None);
+        assert_eq!(s.try_alias_from_master(0xA006, 0x1 | 0x8, 8, origin, 0x1000), None);
         assert_eq!(s.pieces.get(&0x1000).unwrap().alias_refs, 3);
     }
 
@@ -4253,18 +4924,18 @@ mod tests {
     #[test]
     fn interval_dedup_other_subrange_pending_master_and_miss_classification() {
         let mut s = State::default();
-        let base = 0x40_0000usize;
-        insert_placed_master(&mut s, 0x4000, 30, 0xD001, base, 0x4000, 0x1 | 0x8, Kind::Other, 12);
+        let origin = 0x40_0000usize;
+        insert_placed_master(&mut s, 0x4000, 30, 0xD001, origin, 0x4000, 0x1 | 0x8, Kind::Other, 12);
         // Subrange match against immutable `Kind::Other` master succeeds.
-        assert_eq!(s.try_alias_attempt(0xD002, 0x1 | 0x8, 12, base + 0x200, 0x1000), AliasAttempt::Hit(0x4200));
+        assert_eq!(s.try_alias_attempt(0xD002, 0x1 | 0x8, 12, origin + 0x200, 0x1000), AliasAttempt::Hit(0x4200));
         // Reverse-order superrange (new buffer contains master) classifies as `Reverse`.
         assert_eq!(
-            s.try_alias_attempt(0xD003, 0x1 | 0x8, 12, base - 0x200, 0x5000),
+            s.try_alias_attempt(0xD003, 0x1 | 0x8, 12, origin - 0x200, 0x5000),
             AliasAttempt::Miss(Some(DedupMiss::Reverse))
         );
         // Partial overlap classifies as `Partial`.
         assert_eq!(
-            s.try_alias_attempt(0xD004, 0x1 | 0x8, 12, base + 0x3000, 0x2000),
+            s.try_alias_attempt(0xD004, 0x1 | 0x8, 12, origin + 0x3000, 0x2000),
             AliasAttempt::Miss(Some(DedupMiss::Partial))
         );
         // Pre-registered pending-upload master (`ready == false`) matches as `Pending`
@@ -4434,5 +5105,142 @@ mod tests {
         VRAM_DEDUP_HERE.set(None);
         // `bind=9` is NEVER eligible for CPU pager MEM_DECOMMIT.
         assert!(!is_gpu_only_decommit_bind(9));
+    }
+
+    #[test]
+    fn content_dedup_eligibility_blake3_verification_and_cross_chunk_promotion() {
+        // Strict read-only eligibility: excludes `Placed && bind=0x8` (shader UAV target),
+        // `VertexCopy`, writable binds, and tiny `<32 B` headers; allows `Placed` `bind=0x9/0x4/1/2/3`
+        // and `Other` `bind=0x8/0x9/0x4/1/2/3`.
+        assert!(is_content_dedup_eligible(Kind::Placed, 0x9, 4096));
+        assert!(is_content_dedup_eligible(Kind::Placed, 0x4, 64));
+        assert!(is_content_dedup_eligible(Kind::Placed, 0x1, 256));
+        assert!(!is_content_dedup_eligible(Kind::Placed, 0x8, 4096));
+        assert!(is_content_dedup_eligible(Kind::Other, 0x8, 4096));
+        assert!(is_content_dedup_eligible(Kind::Other, 0x9, 4096));
+        assert!(!is_content_dedup_eligible(Kind::VertexCopy, 0x9, 4096));
+        assert!(!is_content_dedup_eligible(Kind::Placed, 0x80, 4096));
+        assert!(!is_content_dedup_eligible(Kind::Other, 0x108, 4096));
+        assert!(!is_content_dedup_eligible(Kind::Placed, 0x9, 16));
+
+        // Real in-memory buffers: two disjoint identical 4 KiB buffers + one differing only
+        // in an interior byte outside the 4×64 B windows (same `quick_sig`, different BLAKE3).
+        let mut buf_a = vec![0x5Au8; 4096];
+        for (i, b) in buf_a.iter_mut().enumerate() {
+            *b = ((i * 31) ^ (i >> 3)) as u8;
+        }
+        let buf_b = buf_a.clone();
+        let mut buf_c = buf_a.clone();
+        buf_c[1024] ^= 0x01; // interior byte outside [0..64), [1365..1429), [2730..2794), [4032..4096)
+
+        let qa = quick_content_sig(buf_a.as_ptr() as usize, buf_a.len()).expect("quick sig a");
+        let qb = quick_content_sig(buf_b.as_ptr() as usize, buf_b.len()).expect("quick sig b");
+        let qc = quick_content_sig(buf_c.as_ptr() as usize, buf_c.len()).expect("quick sig c");
+        assert_eq!(qa.sig, qb.sig);
+        assert_eq!(qa.sig, qc.sig, "interior flip must collide quick_sig to exercise Stage-B BLAKE3");
+        assert!(qa.full_hash.is_none());
+
+        // Flipping inside the 1/3 or 2/3 windows must differentiate `quick_sig` immediately.
+        let mut buf_w1 = buf_a.clone();
+        buf_w1[buf_a.len() / 3 + 7] ^= 0x80;
+        let qw1 = quick_content_sig(buf_w1.as_ptr() as usize, buf_w1.len()).expect("quick sig w1");
+        assert_ne!(qa.sig, qw1.sig);
+        let mut buf_w2 = buf_a.clone();
+        buf_w2[(buf_a.len() / 3) * 2 + 7] ^= 0x80;
+        let qw2 = quick_content_sig(buf_w2.as_ptr() as usize, buf_w2.len()).expect("quick sig w2");
+        assert_ne!(qa.sig, qw2.sig);
+
+        let ha = blake3_system(buf_a.as_ptr() as usize, buf_a.len()).expect("blake3 a");
+        let hb = blake3_system(buf_b.as_ptr() as usize, buf_b.len()).expect("blake3 b");
+        let hc = blake3_system(buf_c.as_ptr() as usize, buf_c.len()).expect("blake3 c");
+        assert_eq!(ha, hb);
+        assert_ne!(ha, hc, "BLAKE3 must reject interior-byte collision");
+
+        // Small <= 256 B buffers compute full BLAKE3 immediately in Stage A.
+        let small = vec![0xA5u8; 256];
+        let qs = quick_content_sig(small.as_ptr() as usize, small.len()).expect("quick small");
+        assert_eq!(qs.full_hash, blake3_system(small.as_ptr() as usize, small.len()));
+
+        // Cross-chunk dedup & live owner promotion when original master's chunk ends/releases.
+        let sys_a = buf_a.as_ptr() as usize;
+        let sys_b = buf_b.as_ptr() as usize;
+        let sys_c = buf_c.as_ptr() as usize;
+        let mut s = State::default();
+        insert_placed_master(&mut s, 0x90000, 200, 0xE100, sys_a, buf_a.len(), 0x9, Kind::Placed, 50);
+        {
+            let p = s.pieces.get_mut(&0x90000).unwrap();
+            p.quick_sig = qa.sig;
+            p.content_hash = Some(ha);
+        }
+        s.register_content_master(0x90000, 200, buf_a.len(), qa.sig);
+
+        // Interior-byte mismatch (buf_c) MUST miss despite identical quick_sig.
+        assert_eq!(
+            s.try_content_alias_with_hash(0xE102, 0x9, Kind::Placed, 52, sys_c, buf_c.len(), qc.sig, hc),
+            AliasAttempt::Miss(None)
+        );
+        // Exact-content disjoint buffer (buf_b) MUST hit and return master VRAM address.
+        assert_eq!(
+            s.try_content_alias_with_hash(0xE101, 0x9, Kind::Placed, 51, sys_b, buf_b.len(), qb.sig, hb),
+            AliasAttempt::Hit(0x90000)
+        );
+        assert_eq!(s.pieces.get(&0x90000).unwrap().alias_refs, 1);
+        assert!(s.has_alias_meeting(sys_b, sys_b + buf_b.len()));
+
+        // Ending original owner (0xE100) promotes content alias (0xE101, sys_b) to live owner!
+        assert!(s.detach_object(0xE100).is_none());
+        let promoted = s.pieces.get(&0x90000).expect("master VRAM stays live");
+        assert!(promoted.owner_alive);
+        assert_eq!(promoted.object, 0xE101);
+        assert_eq!(promoted.system, sys_b);
+        assert_eq!(promoted.pager_block_gen, 51);
+        assert_eq!(promoted.alias_refs, 0);
+        assert!(!s.has_meeting(sys_a, sys_a + buf_a.len()));
+        assert!(s.has_meeting(sys_b, sys_b + buf_b.len()));
+        assert!(!s.has_alias_meeting(sys_b, sys_b + buf_b.len()));
+
+        // Detaching the promoted sole owner now releases the VRAM piece cleanly with zero leak.
+        assert_eq!(s.detach_object(0xE101).map(|(a, _, id)| (a, id)), Some((0x90000, 200)));
+        assert!(s.pieces.is_empty());
+        assert!(s.content_by_quick.is_empty());
+        assert!(s.alias_by_system.is_empty());
+    }
+
+    #[test]
+    fn detached_owner_with_surviving_interval_alias_unregisters_content_master() {
+        let buf = vec![0x3Cu8; 4096];
+        let sys = buf.as_ptr() as usize;
+        let q = quick_content_sig(sys, buf.len()).expect("quick sig");
+        let h = blake3_system(sys, buf.len()).expect("blake3");
+
+        let mut s = State::default();
+        insert_placed_master(&mut s, 0xA0000, 300, 0xF100, sys, buf.len(), 0x9, Kind::Placed, 60);
+        {
+            let p = s.pieces.get_mut(&0xA0000).unwrap();
+            p.quick_sig = q.sig;
+            p.content_hash = Some(h);
+        }
+        s.register_content_master(0xA0000, 300, buf.len(), q.sig);
+        // Attach a sub-range interval alias (not a content alias).
+        assert_eq!(s.try_alias_from_master(0xF101, 0x9, 60, sys + 0x200, 0x800), Some(0xA0200));
+        assert_eq!(s.collect_content_candidates(buf.len(), q.sig).len(), 1);
+
+        // Detaching the owner keeps VRAM alive for interval alias 0xF101, but MUST
+        // immediately remove the detached master from `content_by_quick` so no
+        // future content probe can hash/alias onto a detached owner's `p.system`.
+        assert!(s.detach_object(0xF100).is_none());
+        let p = s.pieces.get(&0xA0000).expect("master stays alive for interval alias");
+        assert!(!p.owner_alive);
+        assert_eq!(p.quick_sig, 0);
+        assert!(s.content_by_quick.is_empty());
+        assert!(s.collect_content_candidates(buf.len(), q.sig).is_empty());
+        assert_eq!(
+            s.try_content_alias_with_hash(0xF102, 0x9, Kind::Placed, 61, sys, buf.len(), q.sig, h),
+            AliasAttempt::Miss(None)
+        );
+
+        // Releasing the last interval alias frees the master cleanly.
+        assert_eq!(s.detach_object(0xF101).map(|(a, _, id)| (a, id)), Some((0xA0000, 300)));
+        assert!(s.pieces.is_empty());
     }
 }

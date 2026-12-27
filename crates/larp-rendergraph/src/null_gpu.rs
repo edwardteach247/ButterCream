@@ -4,8 +4,7 @@
 use crate::CompiledSchedule;
 use crate::arena::{BitSet, FlatIdMap, ResourceArena};
 use crate::types::{
-    BarrierOp, ResourceId, ResourceKind, ResourceLayout, ResourceRange, SubresourceRange, access,
-    sync,
+    BarrierOp, ResourceId, ResourceKind, ResourceLayout, SubresourceRange, access, sync,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -475,10 +474,4 @@ fn apply_barrier(
             }
         }
     }
-}
-
-/// Checks if a resource usage range overlaps (helper exposed for callers/tests).
-#[inline]
-pub fn ranges_overlap(a: ResourceRange, b: ResourceRange) -> bool {
-    a.overlaps(b)
 }

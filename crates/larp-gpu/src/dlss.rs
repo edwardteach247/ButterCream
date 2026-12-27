@@ -55,8 +55,6 @@ use windows::core::Interface;
 
 use crate::object::This;
 
-#[path = "dlss/mask_combine.rs"]
-mod mask_combine;
 #[path = "dlss/sanitize.rs"]
 mod sanitize;
 
@@ -531,7 +529,8 @@ pub fn render_frame_begins() {
     let can_ask = phases_ready && request != 0 && taken != NOT_TAKEN;
     let upscaler_on = wanted() && NOT_USED.get().is_none();
     let end_raw = crate::rrraw::state::frame_begins(can_ask);
-    let scale_waits = upscaler_on && own_scale_waits(upscaler_of(taken), OWN_SCALE.load(Relaxed), OWN_TAKEN.load(Relaxed));
+    let own_placed = upscaler_on && own_sizes_grid_enabled();
+    let scale_waits = own_scale_waits(own_placed, upscaler_of(taken), OWN_SCALE.load(Relaxed), OWN_TAKEN.load(Relaxed));
     if (upscaler_on && should_raise_reset_request(request, taken, asked_for(), phases_ready))
         || (can_ask && (end_raw || scale_waits))
     {
@@ -722,13 +721,51 @@ fn scaled_size_for(width: i32, height: i32, scale: f64, _backend: u32) -> (i32, 
 static OWN_SCALE: AtomicU64 = AtomicU64::new(0);
 static OWN_TAKEN: AtomicU64 = AtomicU64::new(0);
 
-fn own_scale_waits(upscaler: u32, scale: u64, taken: u64) -> bool {
-    upscaler == OWN && scale != taken && (scale != 0 || taken != 0)
+/// Mirrors `apps/larp/src/run.rs` `should_round_own_sizes_on_grid`: when
+/// `LARP_UPSCALER=off` (without `LARP_OWN_SIZE_GRID=1`) or `LARP_OWN_SIZE_GRID=0`,
+/// the title's own-size detours are not placed so `own_scale_waits` must never
+/// raise a frame reset request (`02-larpcity #766` / `W18A-1`).
+fn own_sizes_grid_enabled_for(
+    dlss_wanted: bool,
+    upscaler_env: Option<&str>,
+    own_grid_env: Option<&str>,
+) -> bool {
+    if !dlss_wanted {
+        return false;
+    }
+    let explicit_grid = own_grid_env.map(|v| v.trim().to_ascii_lowercase());
+    if matches!(explicit_grid.as_deref(), Some("0" | "off" | "false" | "no")) {
+        return false;
+    }
+    let upscaler_off = upscaler_env.is_some_and(|v| {
+        matches!(v.trim().to_ascii_lowercase().as_str(), "off" | "0" | "none" | "false")
+    });
+    if upscaler_off {
+        return matches!(explicit_grid.as_deref(), Some("1" | "on" | "true" | "yes"));
+    }
+    true
+}
+
+fn own_sizes_grid_enabled() -> bool {
+    static PLACED: OnceLock<bool> = OnceLock::new();
+    *PLACED.get_or_init(|| {
+        own_sizes_grid_enabled_for(
+            wanted(),
+            std::env::var("LARP_UPSCALER").ok().as_deref(),
+            std::env::var("LARP_OWN_SIZE_GRID").ok().as_deref(),
+        )
+    })
+}
+
+fn own_scale_waits(placed: bool, upscaler: u32, scale: u64, taken: u64) -> bool {
+    placed && upscaler == OWN && scale != taken && (scale != 0 || taken != 0)
 }
 
 /// Exponential NGX feature-creation refusal backoff (`600..=38400` frames).
 const NGX_RETRY_MIN_FRAMES: u64 = 600;
 const NGX_RETRY_MAX_FRAMES: u64 = 38_400;
+/// Stage 0 counter: exponential NGX refusal backoff activations.
+static NGX_REFUSAL_BACKOFFS: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct RefusalBackoff {
@@ -757,6 +794,27 @@ impl RefusalBackoff {
             wait_frames,
         }
     }
+}
+
+fn record_refusal_backoff(
+    prev: Option<RefusalBackoff>,
+    asked: ([u32; 2], [u32; 2], bool, bool),
+    now_frame: u64,
+) -> RefusalBackoff {
+    let next = RefusalBackoff::record(prev, asked, now_frame);
+    let backoffs = NGX_REFUSAL_BACKOFFS.fetch_add(1, Relaxed) + 1;
+    if backoffs <= 16 || backoffs.is_multiple_of(64) {
+        tracing::warn!(
+            dlss_ngx_refusal_backoffs = backoffs,
+            wait_frames = next.wait_frames,
+            retry_at_frame = next.retry_at_frame,
+            render = format_args!("{}x{}", asked.0[0], asked.0[1]),
+            output = format_args!("{}x{}", asked.1[0], asked.1[1]),
+            ray_reconstruction = asked.3,
+            "DLSS: backing off NGX feature creation exponentially"
+        );
+    }
+    next
 }
 
 /// Asks for a render size of `numerator / denominator` of the output on the
@@ -794,6 +852,22 @@ mod own_scale_and_series_s_tests {
         assert_eq!(own_sizes_at(2 << 32 | 3, 2560, 1440), Some(((1706, 960), (2560, 1440))));
         assert_eq!(own_sizes_at(1 << 32 | 2, 2560, 1440), Some(((1280, 720), (2560, 1440))));
         assert_eq!(own_sizes_at(1 << 32 | 1, 0, 1440), None);
+    }
+
+    #[test]
+    fn own_scale_waits_requires_placed_own_grid_and_blocks_upscaler_off() {
+        assert!(!own_sizes_grid_enabled_for(false, None, None));
+        assert!(!own_sizes_grid_enabled_for(true, Some("off"), None));
+        assert!(!own_sizes_grid_enabled_for(true, Some("dlss"), Some("0")));
+        assert!(own_sizes_grid_enabled_for(true, Some("off"), Some("1")));
+        assert!(own_sizes_grid_enabled_for(true, Some("dlss"), None));
+
+        let scale = (1u64 << 32) | 1;
+        assert!(!own_scale_waits(false, OWN, scale, 0));
+        assert!(!own_scale_waits(false, OWN, 0, scale));
+        assert!(own_scale_waits(true, OWN, scale, 0));
+        assert!(!own_scale_waits(true, OWN, scale, scale));
+        assert!(!own_scale_waits(true, DLSS, scale, 0));
     }
 
     #[test]
@@ -1092,7 +1166,6 @@ static NGX: OnceLock<Ngx> = OnceLock::new();
 static FG_NGX: OnceLock<Result<(Ngx, String), String>> = OnceLock::new();
 
 /// NGX, once [`prepare`] made it ready.
-#[allow(dead_code)]
 pub(crate) fn ngx() -> Option<&'static Ngx> {
     NGX.get()
 }
@@ -1448,35 +1521,10 @@ fn preset() -> (u32, [u32; 6], &'static str) {
     }
 }
 
-/// `LARP_DLSS_RR_PRESET`: ray reconstruction's model (`default`, `d`, `e`, `f`).
-fn rr_preset(name: &str) -> Option<u32> {
-    Some(match name.trim().to_ascii_lowercase().as_str() {
-        "" | "default" | "0" => 0,
-        "d" | "4" => 4,
-        "e" | "5" => 5,
-        "f" | "6" => 6,
-        _ => return None,
-    })
-}
-
-const RR_PRESET_E: u32 = 5;
-const RR_PRESET_F: u32 = 6;
-const RR_PRESET_F_MIN_DRIVER: u32 = 58000;
-
-/// Guards DLSS RR preset F on native NVIDIA drivers below `580.00` (`01-vodka 07f9db8`, `W16A-5`).
-/// Unknown or Wine-emulated driver versions leave selection untouched.
+/// Guards DLSS RR preset F on native NVIDIA drivers below `580.00` (`01-vodka 07f9db8`, `W16A-5`),
+/// delegating to the unified resolver in [`crate::rr::resolve_rr_preset_for`].
 fn rr_preset_for(raw: &str, wine: bool, driver: impl FnOnce() -> Option<u32>) -> (u32, Option<u32>, bool) {
-    let trimmed = raw.trim().to_ascii_lowercase();
-    let Some(requested) = rr_preset(&trimmed) else {
-        return (0, None, false);
-    };
-    if requested != 0 && requested != RR_PRESET_F {
-        return (requested, None, true);
-    }
-    match (!wine).then(driver).flatten() {
-        Some(v) if v != 0 && v < RR_PRESET_F_MIN_DRIVER => (RR_PRESET_E, Some(v), true),
-        _ => (requested, None, true),
-    }
+    crate::rr::resolve_rr_preset_for(raw, wine, driver)
 }
 
 fn preset_name(preset: u32) -> String {
@@ -1697,7 +1745,9 @@ pub fn prepare() -> Result<String, String> {
         missing(DLSS_RR, why);
     }
     let rr_preset = {
-        let raw = std::env::var("LARP_DLSS_RR_PRESET").unwrap_or_default();
+        let raw = std::env::var("LARP_DLSS_RR_PRESET")
+            .or_else(|_| std::env::var("LARP_RR_PRESET"))
+            .unwrap_or_default();
         let (preset, fallback, valid) = rr_preset_for(&raw, crate::host::on_wine(), driver_version);
         if !valid && !raw.is_empty() {
             tracing::warn!("LARP_DLSS_RR_PRESET={raw}: not one of default, d, e, f; the default taken");
@@ -2693,7 +2743,6 @@ pub extern "system" fn destroy_context(context: *mut *mut c_void, _alloc: *const
     }
     drop(owned_ctx);
     reset_guard_forget();
-    mask_combine::clear();
     sanitize::clear();
     if crate::rrfixes::on(crate::rrfixes::Fix::Reset) {
         crate::gbuffer::watch(false);
@@ -3306,7 +3355,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     let title_list = read::<usize>(desc, 0x10) as This;
     // `FfxApiResource`: the resource first, 0x30 bytes each.
     let resource = |offset: usize| read::<usize>(desc, offset) as This;
-    let (color, depth, vectors, exposure, reactive, transparency, out) = (
+    let (color, depth, vectors, exposure, reactive, _transparency, out) = (
         resource(0x18),
         resource(0x48),
         resource(0x78),
@@ -3316,7 +3365,6 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         resource(0x138),
     );
     let reactive_state: u32 = read(desc, 0x100);
-    let transparency_state: u32 = read(desc, 0x130);
     let raw_jitter: [f32; 2] = [read(desc, 0x168), read(desc, 0x16C)];
     let jitter = signed_jitter(
         raw_jitter,
@@ -3428,7 +3476,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         ran = true;
         let found = (input(list, color), input(list, depth), input(list, vectors), output(list, out));
         let (Some(color), Some(depth), Some(vectors), Some(out)) = found else {
-            if ctx.rr && crate::rr::under_pressure(crate::rr::vram_headroom()) {
+            if ctx.rr && crate::rr::shed_guides_if_pressured(crate::rr::vram_headroom()) {
                 crate::rrdecode::reset();
             }
             SKIPPED.fetch_add(1, Relaxed);
@@ -3472,8 +3520,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         let rr_inputs = rr_inputs.and_then(Result::ok);
         let rr = rr_inputs.is_some() || held.is_some();
         let auto_exposure = effective_auto_exposure(sr_auto_exposure, rr);
-        if ctx.rr && !rr && crate::rr::under_pressure(crate::rr::vram_headroom()) {
-            // Release cached decoded DLSS-RR guide buffers on skipped menu/loading frames under VRAM pressure;
+        if ctx.rr && !rr && crate::rr::shed_guides_if_pressured(crate::rr::vram_headroom()) {
+            // Release cached decoded DLSS-RR guide buffers after 120f sustained VRAM pressure;
             // in-flight command lists retain their own `Arc` / COM references (`02-larpcity aeee6dc0`).
             crate::rrdecode::reset();
         }
@@ -3623,7 +3671,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                         let made = made.ok();
                         let now_frame = crate::frame::current();
                         *refused = if made.is_none() {
-                            Some(RefusalBackoff::record(*refused, asked, now_frame))
+                            Some(record_refusal_backoff(*refused, asked, now_frame))
                         } else {
                             None
                         };
@@ -3769,9 +3817,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         } else {
             None
         };
-        // Opt-in DLSS §3.15 reactive/transparency mask combiner (`LARP_DLSS_MASK_COMBINE=1`,
-        // default OFF) or legacy single-input reactive mask (`LARP_DLSS_REACTIVE_MASK`).
-        let use_mask_combine = mask_combine::enabled();
+        // Legacy single-input reactive mask (`LARP_DLSS_REACTIVE_MASK`).
         let prepare_mask_input = |list: &crate::host::HostList, res_this: This, res_state: u32, label: &'static str| -> Option<(ID3D12Resource, Option<u32>)> {
             if res_this.is_null() || res_this == title_out {
                 return None;
@@ -3800,20 +3846,32 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             host_res.and_then(|res| {
                 // SAFETY: live D3D12 resource.
                 let d = unsafe { res.GetDesc() };
-                let ok_fmt = if use_mask_combine {
-                    mask_combine::srv_format_and_alpha(d.Format).is_some()
-                } else {
-                    matches!(
-                        d.Format,
-                        windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8_UNORM
-                            | windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R16_UNORM
-                            | windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R16_FLOAT
-                    )
-                };
+                let ok_fmt = matches!(
+                    d.Format,
+                    windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8_UNORM
+                        | windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R16_UNORM
+                        | windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R16_FLOAT
+                );
                 let ok_size = d.Width >= u64::from(render[0]) && d.Height >= render[1];
                 if ok_fmt && ok_size {
                     let is_alias = placed == Placed::Current || crate::resource::alias_of(res_this).is_some();
-                    let restore = (!same_as_input && !is_alias && has_host_side)
+                    // D3D12_DEBUG id=1334: trust the command list's actual tracked layout instead of
+                    // RAGE's stale FFX `res_state` (e.g. `0x8=UA` when the resource is already in
+                    // `SHADER_RESOURCE`/`GENERIC_READ`), avoiding mismatched `[UA->SRV]`/`[SRV->UA]` pairs.
+                    let already_srv_readable = crate::resource::host_side_ref(res_this).is_some_and(|(tex, _)| {
+                        let layouts = list.layouts_now_sourced(tex);
+                        !layouts.is_empty()
+                            && layouts.iter().all(|&(_, l, _)| {
+                                matches!(
+                                    l,
+                                    crate::barriers::LAYOUT_SHADER_RESOURCE
+                                        | crate::barriers::LAYOUT_DIRECT_SHADER_RESOURCE
+                                        | crate::barriers::LAYOUT_GENERIC_READ
+                                        | crate::barriers::LAYOUT_DIRECT_GENERIC_READ
+                                )
+                            })
+                    });
+                    let restore = (!same_as_input && !is_alias && has_host_side && !already_srv_readable)
                         .then_some(valid_state)
                         .flatten()
                         .filter(|&before| (res_state & crate::ffx::STATE_COMPUTE_READ == 0) && before != 0x40);
@@ -3823,34 +3881,14 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 }
             })
         };
-        let reactive_bound = if use_mask_combine || reactive_mask_enabled(ngx, rr) {
+        let reactive_bound = if reactive_mask_enabled(ngx, rr) {
             prepare_mask_input(list, reactive, reactive_state, "reactive")
-        } else {
-            None
-        };
-        let transparency_bound = if use_mask_combine {
-            prepare_mask_input(list, transparency, transparency_state, "transparency")
         } else {
             None
         };
         if let Some((_, Some(before))) = &reactive_bound {
             crate::barriers::title_transition(list, reactive as usize, u32::MAX, *before, 0x40);
         }
-        if let Some((_, Some(before))) = &transparency_bound {
-            crate::barriers::title_transition(list, transparency as usize, u32::MAX, *before, 0x40);
-        }
-        let combined_mask_ptr = if use_mask_combine {
-            mask_combine::record(
-                list,
-                state,
-                reactive_bound.as_ref().map(|(r, _)| r),
-                transparency_bound.as_ref().map(|(t, _)| t),
-                render,
-                wanted_render,
-            )
-        } else {
-            None
-        };
         // Clean non-finite colour and motion vectors (and negative colour) before NGX evaluates
         // so NaN/Inf texels cannot spread into black squares in temporal history (`LARP_DLSS_SANITIZE=0` opts out).
         let vector_area = if ctx.flags & FFX_DISPLAY_RESOLUTION_MV != 0 { upscale } else { render };
@@ -3923,8 +3961,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 map.set_pointer(c"WorldToViewMatrix", to_view.as_ptr().cast());
                 map.set_pointer(c"ViewToClipMatrix", to_clip.as_ptr().cast());
             }
-            let bias_mask_ptr = combined_mask_ptr
-                .or_else(|| (!use_mask_combine).then(|| reactive_bound.as_ref().map(|(r, _)| r.as_raw())).flatten());
+            let bias_mask_ptr = reactive_bound.as_ref().map(|(r, _)| r.as_raw());
             if let Some(mask_ptr) = bias_mask_ptr {
                 map.set_resource(c"DLSS.Input.Bias.Current.Color.Mask", mask_ptr);
                 map.set_u32(c"DLSS.Input.Bias.Current.Color.SubrectBase.X", 0);
@@ -3960,9 +3997,6 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         };
         if let Some((_, Some(before))) = &reactive_bound {
             crate::barriers::title_transition(list, reactive as usize, u32::MAX, 0x40, *before);
-        }
-        if let Some((_, Some(before))) = &transparency_bound {
-            crate::barriers::title_transition(list, transparency as usize, u32::MAX, 0x40, *before);
         }
         // NGX left the list in a state of its own.
         state.after_foreign(list);
@@ -4082,7 +4116,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     if !rr {
                         let mut refused = ctx.refused.lock().unwrap_or_else(|e| e.into_inner());
                         let asked = (wanted_render, upscale, auto_exposure, false);
-                        *refused = Some(RefusalBackoff::record(*refused, asked, crate::frame::current()));
+                        *refused = Some(record_refusal_backoff(*refused, asked, crate::frame::current()));
                     }
                     let kept_old = std::mem::take(&mut *ctx.kept.lock().unwrap_or_else(|e| e.into_inner()));
                     (released, kept_old)
@@ -4954,7 +4988,8 @@ mod jitter_sign_tests {
 
     #[test]
     fn rr_preset_f_falls_back_to_e_below_580_and_camera_carry_invalidates() {
-        use super::{RR_PRESET_E, RR_PRESET_F, RrCameraCarry, rr_preset_for};
+        use super::{RrCameraCarry, rr_preset_for};
+        use crate::rr::{RR_PRESET_E, RR_PRESET_F};
         assert_eq!(rr_preset_for("", false, || Some(57999)), (RR_PRESET_E, Some(57999), true));
         assert_eq!(rr_preset_for("f", false, || Some(57216)), (RR_PRESET_E, Some(57216), true));
         assert_eq!(rr_preset_for("f", false, || Some(58000)), (RR_PRESET_F, None, true));

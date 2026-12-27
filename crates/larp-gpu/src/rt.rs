@@ -102,6 +102,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
+pub(crate) mod build_b;
 pub(crate) mod buildq;
 mod cache;
 pub(crate) mod indirect_rays;
@@ -116,6 +117,18 @@ mod slim;
 /// Architectural guardrail (`NS3-4.2` / `V5-B2`): keep DXR 1.2 SER hint-only
 /// (`dx::MaybeReorderThread`, never SM 6.9 `HitObject` -> Blackwell `0x887A0006` TDR).
 const _: () = assert!(indirect_rays::SER_HINT_ONLY);
+
+/// Pure policy helper (`NS3-4.2`) governing whether RT translation prefers native SM 6.10
+/// position-fetch replacements (`6_10/` folder) over SM 6.6 + position-pool copies.
+/// Requires host SM 6.10 active (`posfetch::on()`), DXR Tier 1.1+, and 6.10 replacements present.
+#[inline]
+pub(crate) const fn prefer_sm610_translation(
+    host_sm610: bool,
+    rt_tier: i32,
+    has_6_10_replacements: bool,
+) -> bool {
+    host_sm610 && rt_tier >= D3D12_RAYTRACING_TIER_1_1.0 && has_6_10_replacements
+}
 
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
@@ -3862,12 +3875,30 @@ fn rt_dirty_live_table_enabled() -> bool {
 static LIVE_PAGES_UPDATED: AtomicU64 = AtomicU64::new(0);
 static LIVE_PAGES_SKIPPED_CLEAN: AtomicU64 = AtomicU64::new(0);
 static LIVE_TABLE_DIRTY_PAGES: AtomicU64 = AtomicU64::new(0);
+static LIVE_TABLE_SLOT_PAGES: AtomicU64 = AtomicU64::new(0);
 static LIVE_TABLE_FULL_REBUILDS: AtomicU64 = AtomicU64::new(0);
 
 /// Page size for dirty-tracked RT live table pages (4 MiB, matching `LIVE_CHUNK_SHIFT`).
 const LIVE_TABLE_PAGE_BYTES: u64 = 1u64 << LIVE_CHUNK_SHIFT;
 /// Maximum dirty 4 MiB keyspace pages patched incrementally before falling back to full rebuild.
-const LIVE_TABLE_INCREMENTAL_MAX_PAGES: usize = 16;
+const LIVE_TABLE_INCREMENTAL_MAX_PAGES: usize = 64;
+
+/// Pure decision helper checking whether a dirty-page batch stays within the
+/// incremental page cap (`<= LIVE_TABLE_INCREMENTAL_MAX_PAGES`) and 50% hash-table
+/// load-factor ceiling given the upper bound on net peak entry growth.
+#[inline]
+const fn live_table_incremental_allows(
+    dirty_pages_len: usize,
+    live_entries: usize,
+    peak_growth_upper: usize,
+    cur_cap: usize,
+) -> bool {
+    dirty_pages_len <= LIVE_TABLE_INCREMENTAL_MAX_PAGES
+        && live_entries
+            .saturating_add(peak_growth_upper)
+            .saturating_mul(2)
+            <= cur_cap
+}
 
 /// Stage 0 counters for 4 MiB dirty-paged RT live-table updates: `(updated, skipped_clean)`.
 pub(crate) fn live_page_stats() -> (u64, u64) {
@@ -3915,8 +3946,8 @@ impl DirtyPageBitset {
         }
     }
 
+    #[cfg(test)]
     #[inline]
-    #[cfg_attr(not(test), allow(dead_code))]
     fn is_dirty(&self, page_idx: usize) -> bool {
         let word = page_idx >> 6;
         self.words
@@ -3925,7 +3956,6 @@ impl DirtyPageBitset {
     }
 
     #[inline]
-    #[cfg_attr(not(test), allow(dead_code))]
     fn dirty_count(&self) -> usize {
         self.words.iter().map(|w| w.count_ones() as usize).sum()
     }
@@ -3935,9 +3965,8 @@ impl DirtyPageBitset {
         self.words.fill(0);
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     fn take_dirty_pages(&mut self) -> Vec<usize> {
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(self.dirty_count());
         for (wi, word) in self.words.iter_mut().enumerate() {
             let mut bits = *word;
             *word = 0;
@@ -4010,7 +4039,10 @@ struct LiveChunk {
     offsets: Vec<u32>,
     unique_buffers: Vec<ID3D12Resource>,
     entries: Vec<LiveEntry>,
-    pending_rows: Vec<PendingRow>,
+    /// Unsubmitted BLAS rows paired with their live [`Recorded`] submission handle so
+    /// [`live_chunked`] automatically filters out rows once their recording list submits
+    /// (preventing permanent `pending_rows` poisoning of `upload_live_tables_paged`).
+    pending_rows: Vec<(PendingRow, Recorded)>,
 }
 // SAFETY: D3D12 resources are free-threaded.
 unsafe impl Send for LiveChunk {}
@@ -4082,17 +4114,20 @@ fn build_live_chunk<'a>(iter: impl Iterator<Item = (u64, &'a Structure)>) -> Opt
     let mut unique_buffers: Vec<ID3D12Resource> = Vec::new();
     let mut seen_ptrs: Vec<usize> = Vec::new();
     let mut entries: Vec<LiveEntry> = Vec::new();
-    let mut pending_rows: Vec<PendingRow> = Vec::new();
+    let mut pending_rows: Vec<(PendingRow, Recorded)> = Vec::new();
     for (address, s) in iter {
         if s.top || s.abandoned.load(Ordering::Acquire) {
             continue;
         }
         if !s.recorded.submitted() {
-            pending_rows.push(PendingRow {
-                title: address,
-                build_gen: s.build_gen,
-                list: s.recorded.list,
-            });
+            pending_rows.push((
+                PendingRow {
+                    title: address,
+                    build_gen: s.build_gen,
+                    list: s.recorded.list,
+                },
+                s.recorded.clone(),
+            ));
         }
         table.push(address);
         table.push(s.gpu);
@@ -4275,9 +4310,8 @@ fn fill_live_hash_table(table: &[u64], offsets: &[u32], htable: &mut Vec<u64>, h
 }
 
 /// Inserts or updates a single `(title, host_gpu, copy_off)` entry in an open-addressed
-/// linear-probing `(htable, hoffsets)` pair. Returns `Ok(true)` if a new slot was occupied,
-/// `Ok(false)` if an existing entry was updated (or `title == 0`), and `Err(())` if the
-/// table is unexpectedly full (caller falls back to full rebuild).
+/// linear-probing `(htable, hoffsets)` pair. Returns `Ok((inserted, written_slot))`, or
+/// `Err(())` if the table is unexpectedly full (caller falls back to full rebuild).
 fn insert_into_hash_table(
     htable: &mut [u64],
     hoffsets: &mut [u32],
@@ -4285,9 +4319,9 @@ fn insert_into_hash_table(
     title: u64,
     host_gpu: u64,
     copy_off: u32,
-) -> Result<bool, ()> {
+) -> Result<(bool, usize), ()> {
     if title == 0 {
-        return Ok(false);
+        return Ok((false, 0));
     }
     let mask_usize = mask as usize;
     if hoffsets.len() <= mask_usize || htable.len() < (mask_usize + 1) * 2 {
@@ -4300,12 +4334,12 @@ fn insert_into_hash_table(
             htable[2 * slot] = title;
             htable[2 * slot + 1] = host_gpu;
             hoffsets[slot] = copy_off;
-            return Ok(true);
+            return Ok((true, slot));
         }
         if cur == title {
             htable[2 * slot + 1] = host_gpu;
             hoffsets[slot] = copy_off;
-            return Ok(false);
+            return Ok((false, slot));
         }
         slot = (slot + 1) & mask_usize;
     }
@@ -4314,7 +4348,8 @@ fn insert_into_hash_table(
 
 /// Applies incremental dirty-page entry updates for a single 4 MiB BLAS chunk (`old -> new`)
 /// directly to `(htable, hoffsets)` using backward-shift deletion + linear-probing insert,
-/// skipping untouched chunks entirely (`02-larpcity 98618ad8a #799`).
+/// skipping untouched chunks entirely (`02-larpcity 98618ad8a #799`) and marking the exact
+/// touched 4 MiB table-byte pages in `dirty_slot_pages`.
 /// Returns `Ok((changed, entry_delta))` where `entry_delta = inserted - removed`.
 #[allow(clippy::too_many_arguments)]
 fn patch_live_hash_table_page_entries(
@@ -4338,9 +4373,7 @@ fn patch_live_hash_table_page_entries(
         if title == 0 {
             continue;
         }
-        let home = (rt_hash_mix(title as u32, (title >> 32) as u32) & mask) as u64;
-        if remove_from_hash_table(htable, hoffsets, mask, title) {
-            dirty_slot_pages.mark_byte_range(home * 16, 16);
+        if remove_from_hash_table_dirty(htable, hoffsets, mask, title, Some(dirty_slot_pages)) {
             removed += 1;
         }
     }
@@ -4350,18 +4383,26 @@ fn patch_live_hash_table_page_entries(
         if title == 0 {
             continue;
         }
-        let home = (rt_hash_mix(title as u32, (title >> 32) as u32) & mask) as u64;
-        if insert_into_hash_table(htable, hoffsets, mask, title, new_table[2 * i + 1], new_offsets[i])? {
+        let (was_new, slot) =
+            insert_into_hash_table(htable, hoffsets, mask, title, new_table[2 * i + 1], new_offsets[i])?;
+        if was_new {
             inserted += 1;
         }
-        dirty_slot_pages.mark_byte_range(home * 16, 16);
+        dirty_slot_pages.mark_byte_range((slot as u64) * 16, 16);
     }
     Ok((true, inserted - removed))
 }
 
 /// Removes `title` from an open-addressed linear-probing `(htable, hoffsets)` pair via
-/// backward-shift deletion so subsequent probe chains remain exact (`W15A-7`, zero HLSL changes).
-fn remove_from_hash_table(htable: &mut [u64], hoffsets: &mut [u32], mask: u32, title: u64) -> bool {
+/// backward-shift deletion so subsequent probe chains remain exact (`W15A-7`, zero HLSL changes),
+/// optionally recording every modified 16-byte slot in `dirty_slot_pages`.
+fn remove_from_hash_table_dirty(
+    htable: &mut [u64],
+    hoffsets: &mut [u32],
+    mask: u32,
+    title: u64,
+    mut dirty_slot_pages: Option<&mut DirtyPageBitset>,
+) -> bool {
     if title == 0 || (mask == 0 && hoffsets.len() <= 1) {
         return false;
     }
@@ -4393,6 +4434,9 @@ fn remove_from_hash_table(htable: &mut [u64], hoffsets: &mut [u32], mask: u32, t
             htable[2 * empty] = key;
             htable[2 * empty + 1] = htable[2 * scan + 1];
             hoffsets[empty] = hoffsets[scan];
+            if let Some(ref mut d) = dirty_slot_pages {
+                d.mark_byte_range((empty as u64) * 16, 16);
+            }
             empty = scan;
         }
         scan = (scan + 1) & mask_usize;
@@ -4400,7 +4444,15 @@ fn remove_from_hash_table(htable: &mut [u64], hoffsets: &mut [u32], mask: u32, t
     htable[2 * empty] = 0;
     htable[2 * empty + 1] = 0;
     hoffsets[empty] = NONE;
+    if let Some(d) = dirty_slot_pages {
+        d.mark_byte_range((empty as u64) * 16, 16);
+    }
     true
+}
+
+#[inline]
+fn remove_from_hash_table(htable: &mut [u64], hoffsets: &mut [u32], mask: u32, title: u64) -> bool {
+    remove_from_hash_table_dirty(htable, hoffsets, mask, title, None)
 }
 
 /// Validates pending foreign BLAS rows against exact `(build_gen, submitted, !abandoned)`
@@ -4509,6 +4561,8 @@ struct LiveGpu {
 struct Live {
     /// Monotonic `BOTTOMS` generation at which this snapshot was captured.
     live_gen: u64,
+    /// Previous `BOTTOMS` generation superseded by this snapshot (for `BlasIndex::sync_paged`).
+    prev_live_gen: u64,
     table: Vec<u64>,
     offsets: Vec<u32>,
     /// Pre-uploaded immutable slice in a 2 MiB VRAM [`LiveSlab`], reused across
@@ -4522,8 +4576,14 @@ struct Live {
     /// Incremental 4 MiB chunks (`LARP_RT_LIVE_CHUNKED`), with prefix-sum start offsets
     /// so `live_subset_indices` resolves directly in O(log chunks) without cloning 20k Arcs.
     chunks: Vec<(usize, Arc<LiveChunk>)>,
+    /// Exact 4 MiB dirty-page delta from `prev_live_gen -> live_gen` (if incremental)
+    /// consumed by `scene_graph::BlasIndex::sync_paged` to avoid O(20k) CPU rebuilds.
+    dirty_chunk_updates: Option<Vec<(u64, Option<Arc<LiveChunk>>)>>,
     /// Unsubmitted BLAS rows present when this snapshot was built (`W15A-7`); empty in steady state.
     pending_rows: Vec<PendingRow>,
+    /// Live [`Recorded`] handles paired with `pending_rows` so `live()` refreshes automatically
+    /// once those recording lists submit instead of staying stuck on `gpu: None`.
+    pending_recorded: Vec<Recorded>,
     full: OnceLock<(Arc<Holds>, Arc<Vec<Arc<Range>>>)>,
 }
 // SAFETY: D3D12 objects are free-threaded.
@@ -4817,23 +4877,20 @@ fn upload_live_tables(table: &[u64], offsets: &[u32]) -> Option<LiveGpu> {
 }
 
 /// Incrementally patches only dirty 4 MiB BLAS pages in [`LIVE_HASH_CACHE`] when table
-/// capacity remains within `[12.5%, 50%]` load factor and `dirty_updates.len() <= 16`.
-/// Falls back cleanly to a full rebuild on initial build, pending foreign rows, resize,
-/// or `full_rebuild`. Lock order: acquired strictly AFTER `MAP`/`DIRTY_BUCKETS`/`LIVE_CHUNKS`.
+/// capacity remains within `[12.5%, 50%]` load factor and
+/// `dirty_updates.len() <= LIVE_TABLE_INCREMENTAL_MAX_PAGES`.
+/// Keeps the CPU page mirror warm even across transient `!pending_empty` frames (returning
+/// `None` so per-list `resolve_pending_rows` runs safely without poisoning subsequent frames!).
+/// Lock order: acquired strictly AFTER `MAP`/`DIRTY_BUCKETS`/`LIVE_CHUNKS`.
 fn upload_live_tables_paged(
     table: &[u64],
     offsets: &[u32],
     chunk_list: &[(usize, Arc<LiveChunk>)],
-    dirty_updates: Option<Vec<(u64, Option<Arc<LiveChunk>>)>>,
+    dirty_updates: Option<&[(u64, Option<Arc<LiveChunk>>)]>,
     full_rebuild: bool,
     pending_empty: bool,
 ) -> Option<LiveGpu> {
     let mut cache = LIVE_HASH_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    if !pending_empty {
-        cache.valid = false;
-        cache.last_gpu = None;
-        return None;
-    }
     let total_entries = offsets.len();
     let cur_cap = cache.hoffsets.len();
     let desired_cap = if total_entries == 0 {
@@ -4851,6 +4908,10 @@ fn upload_live_tables_paged(
     if can_incremental {
         match dirty_updates {
             None => {
+                if !pending_empty {
+                    cache.last_gpu = None;
+                    return None;
+                }
                 if let Some(prev) = cache.last_gpu.clone() {
                     return Some(prev);
                 }
@@ -4859,16 +4920,22 @@ fn upload_live_tables_paged(
                 return Some(gpu);
             }
             Some(updates) if updates.len() <= LIVE_TABLE_INCREMENTAL_MAX_PAGES => {
-                let added_upper: usize = updates
+                // Each dirty page removes its `old_n` entries before inserting `new_n`, so
+                // peak occupancy across the batch is bounded by `live_entries + sum(max(0, new_n - old_n))`.
+                let peak_growth_upper: usize = updates
                     .iter()
-                    .map(|(_, nc)| nc.as_ref().map_or(0, |c| c.offsets.len()))
+                    .map(|(bucket, nc)| {
+                        let old_n = cache.pages.get(bucket).map_or(0, |c| c.offsets.len());
+                        let new_n = nc.as_ref().map_or(0, |c| c.offsets.len());
+                        new_n.saturating_sub(old_n)
+                    })
                     .sum();
-                if cache
-                    .live_entries
-                    .saturating_add(added_upper)
-                    .saturating_mul(2)
-                    <= cur_cap
-                {
+                if live_table_incremental_allows(
+                    updates.len(),
+                    cache.live_entries,
+                    peak_growth_upper,
+                    cur_cap,
+                ) {
                     cache.dirty_slot_pages.clear();
                     let mut patched_pages = 0u64;
                     let mut ok = true;
@@ -4882,7 +4949,7 @@ fn upload_live_tables_paged(
                         ..
                     } = &mut *cache;
                     for (bucket, new_chunk) in updates {
-                        let old_chunk = pages.get(&bucket).cloned();
+                        let old_chunk = pages.get(bucket).cloned();
                         let (old_t, old_o) = match old_chunk.as_deref() {
                             Some(c) => (c.table.as_slice(), c.offsets.as_slice()),
                             None => (&[][..], &[][..]),
@@ -4912,10 +4979,10 @@ fn upload_live_tables_paged(
                                 }
                                 match new_chunk {
                                     Some(c) => {
-                                        pages.insert(bucket, c);
+                                        pages.insert(*bucket, c.clone());
                                     }
                                     None => {
-                                        pages.remove(&bucket);
+                                        pages.remove(bucket);
                                     }
                                 }
                             }
@@ -4926,9 +4993,21 @@ fn upload_live_tables_paged(
                         }
                     }
                     if ok {
+                        let touched_slot_pages = cache.dirty_slot_pages.take_dirty_pages();
+                        if !touched_slot_pages.is_empty() {
+                            LIVE_TABLE_SLOT_PAGES
+                                .fetch_add(touched_slot_pages.len() as u64, Ordering::Relaxed);
+                        }
                         if patched_pages > 0 {
                             LIVE_TABLE_DIRTY_PAGES.fetch_add(patched_pages, Ordering::Relaxed);
-                        } else if let Some(prev) = cache.last_gpu.clone() {
+                        }
+                        if !pending_empty {
+                            cache.last_gpu = None;
+                            return None;
+                        }
+                        if patched_pages == 0
+                            && let Some(prev) = cache.last_gpu.clone()
+                        {
                             return Some(prev);
                         }
                         let gpu =
@@ -4942,7 +5021,7 @@ fn upload_live_tables_paged(
         }
     }
 
-    // Full rebuild path: initial build, resize/shrink, >16 dirty pages, or unexpected overflow.
+    // Full rebuild path: initial build, resize/shrink, >LIVE_TABLE_INCREMENTAL_MAX_PAGES dirty pages, or overflow.
     cache.dirty_slot_pages.clear();
     let LiveHashPageCache {
         htable,
@@ -4962,9 +5041,20 @@ fn upload_live_tables_paged(
     }
     cache.valid = true;
     LIVE_TABLE_FULL_REBUILDS.fetch_add(1, Ordering::Relaxed);
+    if !pending_empty {
+        cache.last_gpu = None;
+        return None;
+    }
     let gpu = copy_hash_arrays_to_live_slab(&cache.htable, &cache.hoffsets, cache.mask);
     cache.last_gpu = gpu.clone();
     gpu
+}
+
+/// Pure helper checking whether a cached [`Live`] snapshot's pending-row state is still
+/// valid (either no pending rows, or at least one pending recording list is still unsubmitted).
+#[inline]
+fn live_pending_still_current(pending_recorded: &[Recorded]) -> bool {
+    pending_recorded.is_empty() || pending_recorded.iter().any(|r| !r.submitted())
 }
 
 /// [`Live`]s made, for the report.
@@ -5009,6 +5099,7 @@ fn live() -> Arc<Live> {
     let fast_at = BOTTOMS.load(Ordering::Acquire);
     if let Some((made_at, live)) = LIVE.read().unwrap_or_else(|e| e.into_inner()).as_ref()
         && *made_at == fast_at
+        && live_pending_still_current(&live.pending_recorded)
     {
         return live.clone();
     }
@@ -5023,11 +5114,13 @@ fn live() -> Arc<Live> {
 #[inline(never)]
 fn live_slow() -> Arc<Live> {
     let mut kept = LIVE.write().unwrap_or_else(|e| e.into_inner());
-    let (at, table, offsets, unique_buffers, entries, pending_rows) = {
+    let prev_live_gen = kept.as_ref().map_or(0, |(made_at, _)| *made_at);
+    let (at, table, offsets, unique_buffers, entries, pending_rows, pending_recorded) = {
         let m = map_read();
         let at = BOTTOMS.load(Ordering::Acquire);
         if let Some((made_at, live)) = kept.as_ref()
             && *made_at == at
+            && live_pending_still_current(&live.pending_recorded)
         {
             return live.clone();
         }
@@ -5038,6 +5131,7 @@ fn live_slow() -> Arc<Live> {
         let mut buf_index: crate::host::FastMap<usize, u32> = crate::host::FastMap::default();
         let mut entries = Vec::with_capacity(count);
         let mut pending_rows: Vec<PendingRow> = Vec::new();
+        let mut pending_recorded: Vec<Recorded> = Vec::new();
         if let Some(m) = m.as_ref() {
             for (address, s) in m.iter_sorted() {
                 if s.top || s.abandoned.load(Ordering::Acquire) {
@@ -5049,6 +5143,7 @@ fn live_slow() -> Arc<Live> {
                         build_gen: s.build_gen,
                         list: s.recorded.list,
                     });
+                    pending_recorded.push(s.recorded.clone());
                 }
                 table.extend_from_slice(&[address, s.gpu]);
                 offsets.push(s.range.as_ref().map_or(NONE, |r| r.at as u32));
@@ -5067,19 +5162,22 @@ fn live_slow() -> Arc<Live> {
                 });
             }
         }
-        (at, table, offsets, unique_buffers, entries, pending_rows)
+        (at, table, offsets, unique_buffers, entries, pending_rows, pending_recorded)
     };
     // (in the order of the title addresses: the map's)
     let gpu = pending_rows.is_empty().then(|| upload_live_tables(&table, &offsets)).flatten();
     let live = Arc::new(Live {
         live_gen: at,
+        prev_live_gen,
         table,
         offsets,
         gpu,
         unique_buffers,
         entries,
         chunks: Vec::new(),
+        dirty_chunk_updates: None,
         pending_rows,
+        pending_recorded,
         full: OnceLock::new(),
     });
     TABLES.fetch_add(1, Ordering::Relaxed);
@@ -5095,11 +5193,13 @@ fn live_slow() -> Arc<Live> {
 #[inline(never)]
 fn live_chunked() -> Arc<Live> {
     let mut kept = LIVE.write().unwrap_or_else(|e| e.into_inner());
-    let (at, table, offsets, chunk_list, pending_rows, dirty_updates, force_full) = {
+    let prev_live_gen = kept.as_ref().map_or(0, |(made_at, _)| *made_at);
+    let (at, table, offsets, chunk_list, pending_rows, pending_recorded, dirty_updates, force_full) = {
         let m = map_read();
         let at = BOTTOMS.load(Ordering::Acquire);
         if let Some((made_at, live)) = kept.as_ref()
             && *made_at == at
+            && live_pending_still_current(&live.pending_recorded)
         {
             return live.clone();
         }
@@ -5179,35 +5279,42 @@ fn live_chunked() -> Arc<Live> {
         let mut offsets = Vec::with_capacity(total_entries);
         let mut chunk_list = Vec::with_capacity(chunks.len());
         let mut pending_rows: Vec<PendingRow> = Vec::new();
+        let mut pending_recorded: Vec<Recorded> = Vec::new();
         let mut prefix = 0usize;
         for c in chunks.values() {
             table.extend_from_slice(&c.table);
             offsets.extend_from_slice(&c.offsets);
-            if !c.pending_rows.is_empty() {
-                pending_rows.extend_from_slice(&c.pending_rows);
+            for (row, rec) in &c.pending_rows {
+                if !rec.submitted() {
+                    pending_rows.push(*row);
+                    pending_recorded.push(rec.clone());
+                }
             }
             chunk_list.push((prefix, c.clone()));
             prefix += c.offsets.len();
         }
-        (at, table, offsets, chunk_list, pending_rows, dirty_updates, force_full)
+        (at, table, offsets, chunk_list, pending_rows, pending_recorded, dirty_updates, force_full)
     };
     let gpu = upload_live_tables_paged(
         &table,
         &offsets,
         &chunk_list,
-        dirty_updates,
+        dirty_updates.as_deref(),
         force_full,
         pending_rows.is_empty(),
     );
     let live = Arc::new(Live {
         live_gen: at,
+        prev_live_gen,
         table,
         offsets,
         gpu,
         unique_buffers: Vec::new(),
         entries: Vec::new(),
         chunks: chunk_list,
+        dirty_chunk_updates: (!force_full).then_some(dirty_updates).flatten(),
         pending_rows,
+        pending_recorded,
         full: OnceLock::new(),
     });
     TABLES.fetch_add(1, Ordering::Relaxed);
@@ -6086,6 +6193,41 @@ struct Lease {
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for Lease {}
 
+static RT_IDLE_SLAB_BORROWS: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+fn parse_rt_idle_slab_borrow(raw: Option<&str>) -> bool {
+    !raw.is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "off" | "false" | "no"
+        )
+    })
+}
+
+/// `W20C-8`: Allows persistent `SLABS` to borrow an idle (`used == 0`) standard-sized
+/// retained slab from `STAGING_SLABS` instead of allocating a fresh RT buffer (default ON;
+/// `LARP_RT_IDLE_SLAB_BORROW=0` disables). Lock discipline: `STAGING_SLABS` is popped and
+/// DROPPED before `SLABS` is acquired (zero nested locks!).
+#[inline]
+fn rt_idle_slab_borrow_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        parse_rt_idle_slab_borrow(std::env::var("LARP_RT_IDLE_SLAB_BORROW").ok().as_deref())
+    })
+}
+
+/// Pure pop helper for `W20C-8` idle-slab borrow between disjoint `BTreeMap` pools.
+fn pop_idle_matching_slab<T>(
+    by_id: &mut BTreeMap<u64, T>,
+    mut is_idle_match: impl FnMut(&T) -> bool,
+) -> Option<T> {
+    let id = by_id
+        .iter()
+        .find_map(|(&id, b)| is_idle_match(b).then_some(id))?;
+    by_id.remove(&id)
+}
+
 /// Whether a newly emptied slab should stay cached inside its pool instead of being retired.
 /// Retains at most one idle standard-size (`slab_sz`) staging slab to avoid per-frame D3D12
 /// create/retire churn on transient rehydrate batches; `trim_pools()` releases it under pressure.
@@ -6256,8 +6398,12 @@ impl Lease {
         }
     }
 
-    /// A range for a structure of `size` bytes: in the first slab with room, else in a new one;
+    /// A range for a structure of `size` bytes: in the first slab with room, else borrowed
+    /// from an idle retained staging slab (`W20C-8`, zero nested locks!), else in a new one;
     /// over half a slab bytes, a slab of its own. `None` when no buffer could be made (counted).
+    ///
+    /// Note (`W20C-7` audit): all `Sparse::span` calls in `rt.rs` (`allocate_once`, `seed_top`,
+    /// `BlockRange::sparse_span`) execute strictly off-lock after releasing `POOL`/`BLOCKS`/`MAP`.
     fn take_once(size: u64, staging: bool) -> Option<Lease> {
         let len = size.max(1).next_multiple_of(256);
         let slab_sz = slab_size();
@@ -6265,6 +6411,43 @@ impl Lease {
         let lock_pool = || if staging { staging_slabs() } else { slabs() };
         if let Some(lease) = try_take_existing_slab(&mut lock_pool(), len, slab_own, staging) {
             return Some(lease);
+        }
+        // `W20C-8`: Before creating a new persistent D3D12 RT buffer, borrow an idle (`used == 0`)
+        // standard slab from `STAGING_SLABS` (lock popped & dropped BEFORE locking `SLABS`!).
+        if !staging && len <= slab_own && rt_idle_slab_borrow_enabled() {
+            let borrowed = {
+                let mut st = staging_slabs();
+                pop_idle_matching_slab(&mut st.by_id, |b| b.used == 0 && b.len == slab_sz)
+            };
+            if let Some(mut b) = borrowed {
+                if let Some(at) = b.free.take(len) {
+                    b.used = len;
+                    b.compacted = false;
+                    let lease_resource = b.resource.clone();
+                    let gpu = b.gpu + at;
+                    let mut s = slabs();
+                    let id = s.next;
+                    s.next += 1;
+                    s.by_id.insert(id, b);
+                    s.leases += 1;
+                    s.leased += len;
+                    RT_IDLE_SLAB_BORROWS.fetch_add(1, Ordering::Relaxed);
+                    return Some(Lease {
+                        slab: id,
+                        at,
+                        len,
+                        resource: lease_resource,
+                        gpu,
+                        staging: false,
+                        cached: AtomicBool::new(false),
+                    });
+                }
+                // Unexpectedly fragmented empty slab: return cleanly without dropping under lock.
+                let mut st = staging_slabs();
+                let id = st.next;
+                st.next += 1;
+                st.by_id.insert(id, b);
+            }
         }
         // Allocate the new D3D12 slab buffer outside the pool lock so other recording
         // threads never stall on driver heap/resource creation.
@@ -10588,8 +10771,7 @@ fn job_from_header_into(
             // `live.full_holds()` shares one cached `Arc<Holds>` in 2 atomic ops.
             const SUBSET_MAX: u32 = if cfg!(feature = "diagnostics") { MAX_SCAN } else { 256 };
             let use_scene_graph = (scene_graph::enabled()
-                || scene_graph::retained_soa_enabled()
-                || scene_graph::gpu_cull_enabled())
+                || scene_graph::retained_soa_enabled())
                 && count <= scene_graph::MAX_INSTANCES
                 && (!writes_position_arrays() || enhanced_barriers());
             let scene_snap = if use_scene_graph {
@@ -14552,231 +14734,12 @@ fn record_jobs(
         {
             // When `LARP_P78_RETAINED_SOA=1`, `emit_tlas_instances_p78_retained_soa`
             // drives the partitioned SoA registry directly below with zero shadow walk.
-            if !scene_graph::p78_retained_soa_enabled()
-                && (scene_graph::upstream_soa_enabled() || scene_graph::soa_verify_enabled())
-            {
+            if !scene_graph::p78_retained_soa_enabled() && scene_graph::soa_verify_enabled() {
                 let _zone = larp_tracy::zone!("rt::p78_retained_soa");
                 scene_graph::p78_retained_soa_sync_and_verify(job.dest, snap.as_slice());
             }
             let live = cached_live.get_or_insert_with(live);
             let (holds, ranges) = live.holds_for(job.referenced_blas.as_deref());
-            // V6-E4 Phase 2 opt-in (`LARP_RT_GPU_CULL=1` or `LARP_RT_UPSTREAM_SOA=1`, default OFF):
-            // dirty-range VRAM SoA arena upload + `culler.hlsl` compute dispatch.
-            if scene_graph::gpu_cull_enabled()
-                && let Some(culler) = host().and_then(|h| culler_pass(&h.device))
-                && let Some((out, recycle, init_state)) =
-                    take_transient_rt_io(u64::from(job.count) * 64, "ray tracing soa culler out")
-            {
-                let mut scratch_info: Option<(ID3D12Resource, u64)> = None;
-                let prep = {
-                    let _zone = larp_tracy::zone!("rt::soa_gpu_cull_prep");
-                    scene_graph::prepare_gpu_cull(
-                        job.dest,
-                        snap.as_slice(),
-                        live.live_gen,
-                        &live.table,
-                        &live.offsets,
-                        write_array,
-                        0,
-                        false,
-                        |need_bytes| {
-                            let (buf, off, _gpu, ptr) = l.scratch_view(need_bytes)?;
-                            scratch_info = Some((buf.to_owned(), off));
-                            Some(ptr)
-                        },
-                    )
-                };
-                if let (Some(prep), Some((scratch_buf, scratch_off))) = (prep, scratch_info) {
-                    l.keep(&prep.arena);
-                    l.keep(&prep.counters);
-                    l.note_rt_write();
-                    if compute
-                        && let Some(dl) = defer_list
-                    {
-                        dl.note_rt_write();
-                    }
-                    l.mark_gpu_work();
-                    let arena_first = prep.arena_legacy_state == D3D12_RESOURCE_STATE_COMMON;
-                    let counters_first = prep.counters_legacy_state == D3D12_RESOURCE_STATE_COMMON;
-                    // SAFETY: open list (`HostList::list7` is always present); `prep.arena`,
-                    // `prep.counters`, `scratch_buf`, and `out` remain alive for the command list lifetime.
-                    unsafe {
-                        let mut pre = [RawBufferBarrier::ZERO; 2];
-                        let mut n = 0usize;
-                        if prep.arena_uploaded {
-                            pre[n] = RawBufferBarrier::new(
-                                &prep.arena,
-                                [
-                                    if arena_first {
-                                        D3D12_BARRIER_SYNC_COMPUTE_SHADING
-                                            | D3D12_BARRIER_SYNC_COPY
-                                            | D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE
-                                            | D3D12_BARRIER_SYNC_RAYTRACING
-                                    } else {
-                                        D3D12_BARRIER_SYNC_COMPUTE_SHADING
-                                    },
-                                    D3D12_BARRIER_SYNC_COPY,
-                                ],
-                                [
-                                    if arena_first {
-                                        D3D12_BARRIER_ACCESS_NO_ACCESS
-                                    } else {
-                                        D3D12_BARRIER_ACCESS_SHADER_RESOURCE
-                                    },
-                                    D3D12_BARRIER_ACCESS_COPY_DEST,
-                                ],
-                            );
-                            n += 1;
-                        }
-                        pre[n] = RawBufferBarrier::new(
-                            &prep.counters,
-                            [
-                                if counters_first {
-                                    D3D12_BARRIER_SYNC_COMPUTE_SHADING
-                                        | D3D12_BARRIER_SYNC_COPY
-                                        | D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE
-                                        | D3D12_BARRIER_SYNC_RAYTRACING
-                                } else {
-                                    D3D12_BARRIER_SYNC_COMPUTE_SHADING
-                                },
-                                D3D12_BARRIER_SYNC_COPY,
-                            ],
-                            [
-                                if counters_first {
-                                    D3D12_BARRIER_ACCESS_NO_ACCESS
-                                } else {
-                                    D3D12_BARRIER_ACCESS_UNORDERED_ACCESS
-                                },
-                                D3D12_BARRIER_ACCESS_COPY_DEST,
-                            ],
-                        );
-                        n += 1;
-                        let _ = init_state;
-                        rt_buffer_barriers(l, &pre[..n]);
-
-                        if prep.arena_uploaded {
-                            for cmd in &prep.copy_cmds {
-                                l.list.CopyBufferRegion(
-                                    &prep.arena,
-                                    cmd.dst_offset,
-                                    &scratch_buf,
-                                    scratch_off + cmd.src_offset,
-                                    cmd.bytes,
-                                );
-                            }
-                        }
-                        // Zero `[emitted, missed, culled, overflow]` from scratch bytes 0..16.
-                        l.list.CopyBufferRegion(&prep.counters, 0, &scratch_buf, scratch_off, 16);
-
-                        let mut post = [RawBufferBarrier::ZERO; 2];
-                        let mut n = 0usize;
-                        if prep.arena_uploaded {
-                            post[n] = RawBufferBarrier::new(
-                                &prep.arena,
-                                [D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_SYNC_COMPUTE_SHADING],
-                                [
-                                    D3D12_BARRIER_ACCESS_COPY_DEST,
-                                    D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
-                                ],
-                            );
-                            n += 1;
-                        } else if arena_first {
-                            post[n] = RawBufferBarrier::new(
-                                &prep.arena,
-                                [
-                                    D3D12_BARRIER_SYNC_COMPUTE_SHADING
-                                        | D3D12_BARRIER_SYNC_COPY
-                                        | D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE
-                                        | D3D12_BARRIER_SYNC_RAYTRACING,
-                                    D3D12_BARRIER_SYNC_COMPUTE_SHADING,
-                                ],
-                                [
-                                    D3D12_BARRIER_ACCESS_NO_ACCESS,
-                                    D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
-                                ],
-                            );
-                            n += 1;
-                        }
-                        post[n] = RawBufferBarrier::new(
-                            &prep.counters,
-                            [D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_SYNC_COMPUTE_SHADING],
-                            [
-                                D3D12_BARRIER_ACCESS_COPY_DEST,
-                                D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
-                            ],
-                        );
-                        n += 1;
-                        rt_buffer_barriers(l, &post[..n]);
-
-                        culler.bind(l);
-                        let cb = prep.constants.as_dwords();
-                        l.list.SetComputeRoot32BitConstants(
-                            0,
-                            scene_graph::CULLER_ROOT_CONSTANTS,
-                            cb.as_ptr().cast(),
-                            0,
-                        );
-                        l.list.SetComputeRootShaderResourceView(1, prep.arena_gpu);
-                        l.list.SetComputeRootShaderResourceView(2, ready.empty_gpu);
-                        l.list.SetComputeRootShaderResourceView(3, ready.empty_gpu);
-                        let out_gpu = out.GetGPUVirtualAddress();
-                        l.list.SetComputeRootUnorderedAccessView(4, out_gpu);
-                        l.list.SetComputeRootUnorderedAccessView(5, prep.counters_gpu);
-                        let array_gpu = match &array {
-                            Some(arr) => ready.copies.gpu + arr.at,
-                            None => ready.copies.gpu,
-                        };
-                        l.list.SetComputeRootUnorderedAccessView(6, array_gpu);
-
-                        if let Some(ref arr) = array {
-                            let need_pool_barrier = !pool_barriered || seen_arrays.contains(&arr.at);
-                            if need_pool_barrier {
-                                rt_buffer_barriers(
-                                    l,
-                                    &[RawBufferBarrier::new(
-                                        &ready.copies._pool,
-                                        [
-                                            D3D12_BARRIER_SYNC_COMPUTE_SHADING,
-                                            D3D12_BARRIER_SYNC_COMPUTE_SHADING,
-                                        ],
-                                        [
-                                            D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
-                                            D3D12_BARRIER_ACCESS_SHADER_RESOURCE
-                                                | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
-                                        ],
-                                    )],
-                                );
-                                pool_barriered = true;
-                            }
-                            seen_arrays.push(arr.at);
-                        }
-                        l.list.Dispatch(prep.dispatch_groups, 1, 1);
-
-                        scene_graph::note_gpu_cull_states(
-                            job.dest,
-                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                        );
-                        if let Some(ref arr) = array {
-                            if write_array {
-                                arr.array_content_id.store(0, Ordering::Release);
-                                POS[X_ARRAYS].fetch_add(1, Ordering::Relaxed);
-                            }
-                            held_arrays.push(arr.clone());
-                        }
-                        #[cfg(feature = "diagnostics")]
-                        {
-                            count_instances(&job.described, &live.table, &live.offsets);
-                            scene_graph::add_diag_misses(prep.misses);
-                        }
-                        passes = true;
-                        gpu_instance_tables += 1;
-                        sc.tables.push((k, out_gpu, holds, ranges));
-                        sc.written.push((out, recycle));
-                        continue;
-                    }
-                }
-            }
             let Some(emitted) = ({
                 let _zone = larp_tracy::zone!("rt::scene_emit");
                 let emit_retained_or_legacy = || {
@@ -14803,12 +14766,25 @@ fn record_jobs(
                     }
                 };
                 if scene_graph::p78_retained_soa_enabled() {
+                    let dirty_borrowed: Option<Vec<(u64, Option<(&[u64], &[u32])>)>> = live
+                        .dirty_chunk_updates
+                        .as_deref()
+                        .filter(|du| du.len() <= LIVE_TABLE_INCREMENTAL_MAX_PAGES)
+                        .map(|du| {
+                            du.iter()
+                                .map(|(b, c)| {
+                                    (*b, c.as_deref().map(|lc| (lc.table.as_slice(), lc.offsets.as_slice())))
+                                })
+                                .collect()
+                        });
                     match scene_graph::emit_tlas_instances_p78_retained_soa(
                         job.dest,
                         snap.as_slice(),
                         live.live_gen,
+                        live.prev_live_gen,
                         &live.table,
                         &live.offsets,
+                        dirty_borrowed.as_deref(),
                         write_array,
                         array.as_ref().map(|a| a.at),
                     ) {
@@ -18351,35 +18327,8 @@ struct RootShape {
 const DECODE_ROOT: RootShape = RootShape { constants: 4, srvs: 1, uavs: 1 };
 /// [`INSTANCES`]: the copies' offsets beside the table (t2), the instance array (u2).
 const INSTANCES_ROOT: RootShape = RootShape { constants: 4, srvs: 3, uavs: 3 };
-/// `culler.hlsl`: 48 root constants (`b0`), 3 SRVs (`t0..t2`), 3 UAVs (`u0..u2`).
-const CULLER_ROOT: RootShape = RootShape {
-    constants: scene_graph::CULLER_ROOT_CONSTANTS,
-    srvs: scene_graph::CULLER_ROOT_SRVS,
-    uavs: scene_graph::CULLER_ROOT_UAVS,
-};
 const TRIANGLES_ROOT: RootShape = RootShape { constants: 16, srvs: 3, uavs: 1 };
 const COPY_ROOT: RootShape = RootShape { constants: 4, srvs: 0, uavs: 1 };
-
-/// Lazily compiles `culler.hlsl` only when `LARP_RT_GPU_CULL=1` or `LARP_RT_UPSTREAM_SOA=1`.
-fn culler_pass(device: &ID3D12Device) -> Option<&'static Pass> {
-    static CULLER_PASS: OnceLock<Option<Pass>> = OnceLock::new();
-    CULLER_PASS
-        .get_or_init(|| {
-            let p = pass(
-                device,
-                "retained soa culler",
-                scene_graph::CULLER_HLSL,
-                &CULLER_ROOT,
-            );
-            if p.is_some() {
-                tracing::info!(
-                    "rt: compiled V6-E4 GPU compute culler (culler.hlsl, cs_5_1)"
-                );
-            }
-            p
-        })
-        .as_ref()
-}
 
 /// One of our passes, `source` compiled for a root signature of `shape`.
 fn pass(device: &ID3D12Device, what: &str, source: &str, shape: &RootShape) -> Option<Pass> {
@@ -19549,12 +19498,68 @@ pub(crate) fn second() {
             );
         }
     }
-    if (omm::device_ok() && omm::linked() > 0) || omm::tier0_enabled() {
+    {
+        static LAST_LIVE_SIG: AtomicU64 = AtomicU64::new(0);
+        static LIVE_LOG_TICKS: AtomicU64 = AtomicU64::new(0);
+        let tick = LIVE_LOG_TICKS.fetch_add(1, Ordering::Relaxed);
+        let (dirty_pages, full_rebuilds) = live_table_page_stats();
+        let slot_pages = LIVE_TABLE_SLOT_PAGES.load(Ordering::Relaxed);
+        let (pages_upd, pages_skip) = live_page_stats();
+        let borrows = RT_IDLE_SLAB_BORROWS.load(Ordering::Relaxed);
+        let sig = dirty_pages
+            .wrapping_add(slot_pages.rotate_left(13))
+            .wrapping_add(full_rebuilds.rotate_left(25))
+            .wrapping_add(pages_upd.rotate_left(37))
+            .wrapping_add(borrows.rotate_left(49));
+        if tick % 10 == 0 && sig != 0 && LAST_LIVE_SIG.swap(sig, Ordering::Relaxed) != sig {
+            tracing::info!(
+                rt_live_table_dirty_pages = dirty_pages,
+                rt_live_table_slot_pages = slot_pages,
+                rt_live_table_full_rebuilds = full_rebuilds,
+                rt_live_pages_updated = pages_upd,
+                rt_live_pages_skipped_clean = pages_skip,
+                rt_idle_slab_borrows = borrows,
+                "rt::live_tables (Stage 0)"
+            );
+        }
+    }
+    {
+        static LAST_BB_SIG: AtomicU64 = AtomicU64::new(0);
+        static BB_LOG_TICKS: AtomicU64 = AtomicU64::new(0);
+        let tick = BB_LOG_TICKS.fetch_add(1, Ordering::Relaxed);
+        let (batches, items, fallbacks, default_calls, multislice, zero_stall) = build_b::stage0_stats();
+        let sig = batches
+            .wrapping_add(items.rotate_left(11))
+            .wrapping_add(fallbacks.rotate_left(23))
+            .wrapping_add(default_calls.rotate_left(35))
+            .wrapping_add(multislice.rotate_left(47));
+        if tick % 10 == 0 && sig != 0 && LAST_BB_SIG.swap(sig, Ordering::Relaxed) != sig {
+            tracing::info!(
+                rt_build_b_batches = batches,
+                rt_build_b_items = items,
+                rt_build_b_fallbacks = fallbacks,
+                rt_build_b_default_indirect_calls = default_calls,
+                rt_build_b_multislice_batches = multislice,
+                rt_build_b_zero_stall_copies = zero_stall,
+                "rt::build_b (Stage 0)"
+            );
+        }
+    }
+    if omm::device_ok() || omm::tier0_enabled() {
         static LAST_OMM_SIG: AtomicU64 = AtomicU64::new(0);
+        static OMM_LOG_TICKS: AtomicU64 = AtomicU64::new(0);
         static LOGGED_T0_CHECKED: std::sync::Once = std::sync::Once::new();
+        static LOGGED_HW_OMM_ACTIVE: std::sync::Once = std::sync::Once::new();
+        let tick = OMM_LOG_TICKS.fetch_add(1, Ordering::Relaxed);
         let (t0_chk, t0_prom, t0_kept, t0_blk) = omm::tier0_counts();
         let t0_synced = omm::tier0_hit_records_synced();
-        let cur = omm::linked()
+        let linked = omm::linked();
+        let per_tri = omm::per_tri_omm_built();
+        let (sources, _, _, _) = omm::vertex_source_counts();
+        let sources = sources as u64;
+        let cur = linked
+            .wrapping_add(per_tri.rotate_left(9))
+            .wrapping_add(sources.rotate_left(13))
             .wrapping_add(t0_chk.rotate_left(17))
             .wrapping_add(t0_prom.rotate_left(29))
             .wrapping_add(t0_synced.rotate_left(37))
@@ -19562,16 +19567,51 @@ pub(crate) fn second() {
             .wrapping_add(t0_blk.rotate_left(53));
         if cur != 0 && LAST_OMM_SIG.swap(cur, Ordering::Relaxed) != cur {
             let line = omm::summary();
+            let prefer_sm610 = prefer_sm610_translation(
+                crate::posfetch::on(),
+                TIER.load(Ordering::Relaxed) as i32,
+                crate::posfetch::skip_copies(),
+            );
+            let mut logged_info = false;
             if t0_chk > 0 || t0_synced > 0 || t0_prom > 0 || t0_kept > 0 {
                 LOGGED_T0_CHECKED.call_once(|| {
                     tracing::info!(
+                        omm_format = omm::omm_format_name(),
+                        ser_hint_only = indirect_rays::SER_HINT_ONLY,
+                        ptlas_active = ptlas::active(),
+                        prefer_sm610,
                         tier0_promoted = t0_prom,
                         tier0_geom_promoted = t0_prom,
                         tier0_hit_records_synced = t0_synced,
                         tier0_non_opaque_kept = t0_kept,
                         "rt::omm (Stage 0): {line}"
                     );
+                    logged_info = true;
                 });
+            }
+            if linked > 0 || per_tri > 0 || sources > 0 {
+                LOGGED_HW_OMM_ACTIVE.call_once(|| {
+                    tracing::info!(
+                        omm_format = omm::omm_format_name(),
+                        ser_hint_only = indirect_rays::SER_HINT_ONLY,
+                        ptlas_active = ptlas::active(),
+                        prefer_sm610,
+                        omm_sources = sources,
+                        omm_linked = linked,
+                        per_tri_omm_built = per_tri,
+                        "rt::omm (Stage 0 hw-active): {line}"
+                    );
+                    logged_info = true;
+                });
+            }
+            if !logged_info && tick % 10 == 0 {
+                tracing::info!(
+                    omm_format = omm::omm_format_name(),
+                    ser_hint_only = indirect_rays::SER_HINT_ONLY,
+                    ptlas_active = ptlas::active(),
+                    prefer_sm610,
+                    "rt::omm (Stage 0): {line}"
+                );
             }
             tracing::debug!("rt::omm: {line}");
         }
@@ -20934,7 +20974,7 @@ mod live_parts_tests {
             .is_some()
         );
         let mismatched_tri = crate::host::workgraphs::RtTrianglesDispatch {
-            uav_base: single_dec.dst_base + 0x1000,
+            uav_base: single_dec.dst_base.wrapping_add(0x1000),
             ..matching_tri
         };
         assert!(
@@ -21926,8 +21966,6 @@ mod live_parts_tests {
         };
         assert!(!has_code_isfinite(super::INSTANCES));
         assert!(super::INSTANCES.contains("0x501502F9u"));
-        assert!(!has_code_isfinite(include_str!("rt/culler.hlsl")));
-        assert!(include_str!("rt/culler.hlsl").contains("0x501502F9u"));
     }
 
     #[test]
@@ -22208,6 +22246,229 @@ mod live_parts_tests {
         assert!(!super::ptlas::can_activate(true, 12, false));
         assert!(!super::ptlas::can_activate(false, 12, true));
         assert!(super::ptlas::can_activate(true, 12, true));
+        // `prefer_sm610_translation` matrix: requires SM 6.10 + DXR 1.1+ + 6_10 replacements.
+        assert!(super::prefer_sm610_translation(true, 12, true));
+        assert!(super::prefer_sm610_translation(true, 11, true));
+        assert!(!super::prefer_sm610_translation(false, 12, true));
+        assert!(!super::prefer_sm610_translation(true, 10, true));
+        assert!(!super::prefer_sm610_translation(true, 12, false));
+    }
+
+    #[test]
+    fn ns3_4_2_pending_submission_unblocks_live_table_cache_and_idle_slab_borrow() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        // 1. Live pending-row freshness flips from unsubmitted -> stale once list submits.
+        let flag = Arc::new(AtomicBool::new(false));
+        let rec = super::Recorded {
+            list: 7,
+            submitted: Arc::clone(&flag),
+            buildq_fence: None,
+        };
+        assert!(super::live_pending_still_current(&[]));
+        assert!(super::live_pending_still_current(std::slice::from_ref(&rec)));
+        flag.store(true, Ordering::Release);
+        assert!(
+            !super::live_pending_still_current(std::slice::from_ref(&rec)),
+            "once all pending BLAS recording lists submit, live() must refresh and promote LiveGpu"
+        );
+
+        // 2. DirtyPageBitset tracks exact modified slot pages across backward-shift removal + insert.
+        let mut htable = vec![0u64; 128];
+        let mut hoffsets = vec![super::NONE; 64];
+        let mut dirty = super::DirtyPageBitset::default();
+        let (changed, delta) = super::patch_live_hash_table_page_entries(
+            &mut htable,
+            &mut hoffsets,
+            63,
+            &[],
+            &[],
+            &[0x1_0000_0000, 0xA_0000_0000, 0x1_0000_1000, 0xA_0000_1000],
+            &[10, 20],
+            &mut dirty,
+        )
+        .unwrap();
+        assert!(changed);
+        assert_eq!(delta, 2);
+        assert_eq!(dirty.dirty_count(), 1);
+        assert_eq!(dirty.take_dirty_pages(), vec![0]);
+        assert_eq!(dirty.dirty_count(), 0);
+    }
+
+    #[test]
+    fn ns3_4_2_live_table_incremental_up_to_64_dirty_pages_and_full_fallback_above_64() {
+        use std::collections::BTreeMap;
+        use super::{
+            DirtyPageBitset, LIVE_CHUNK_SHIFT, LIVE_TABLE_INCREMENTAL_MAX_PAGES,
+            fill_live_hash_table, live_table_incremental_allows,
+            patch_live_hash_table_page_entries, rt_hash_mix,
+        };
+
+        assert_eq!(LIVE_TABLE_INCREMENTAL_MAX_PAGES, 64);
+
+        // 1. Streaming bursts touching 17..=64 dirty pages stay incremental; >64 falls back cleanly.
+        assert!(live_table_incremental_allows(16, 1024, 16, 4096));
+        assert!(live_table_incremental_allows(17, 1024, 17, 4096));
+        assert!(live_table_incremental_allows(48, 1024, 48, 4096));
+        assert!(live_table_incremental_allows(64, 1024, 64, 4096));
+        assert!(
+            !live_table_incremental_allows(65, 1024, 65, 4096),
+            "dirty_pages > 64 must fall back to full rebuild"
+        );
+        // Load-factor ceiling (>50%) still falls back cleanly even when dirty_pages <= 64.
+        assert!(!live_table_incremental_allows(32, 2000, 100, 4096));
+
+        // 2. End-to-end 64-dirty-page burst incremental patch parity vs fresh full rebuild
+        //    (with 80 total 4 MiB pages x 8 entries = 640 entries, cap = 2048).
+        let make_chunk = |map: &BTreeMap<u64, (u64, u32)>, page: u64| -> (Vec<u64>, Vec<u32>) {
+            let lo = page << LIVE_CHUNK_SHIFT;
+            let hi = (page + 1) << LIVE_CHUNK_SHIFT;
+            let mut t = Vec::new();
+            let mut o = Vec::new();
+            for (&k, &(gpu, off)) in map.range(lo..hi) {
+                t.push(k);
+                t.push(gpu);
+                o.push(off);
+            }
+            (t, o)
+        };
+        let lookup = |ht: &[u64], ho: &[u32], mask: u32, key: u64| -> Option<(u64, u32)> {
+            let mut slot = (rt_hash_mix(key as u32, (key >> 32) as u32) & mask) as usize;
+            for _ in 0..=(mask as usize) {
+                let k = ht[2 * slot];
+                if k == key {
+                    return Some((ht[2 * slot + 1], ho[slot]));
+                }
+                if k == 0 {
+                    return None;
+                }
+                slot = (slot + 1) & (mask as usize);
+            }
+            None
+        };
+
+        let mut model: BTreeMap<u64, (u64, u32)> = BTreeMap::new();
+        for p in 0..80u64 {
+            for i in 0..8u64 {
+                let k = (p << LIVE_CHUNK_SHIFT) + (i + 1) * 0x1000;
+                model.insert(k, (0x8000_0000 + k, (p * 16 + i) as u32));
+            }
+        }
+        let mut init_t = Vec::with_capacity(model.len() * 2);
+        let mut init_o = Vec::with_capacity(model.len());
+        for (&k, &(g, off)) in &model {
+            init_t.push(k);
+            init_t.push(g);
+            init_o.push(off);
+        }
+        let mut inc_ht = Vec::new();
+        let mut inc_ho = Vec::new();
+        let mask = fill_live_hash_table(&init_t, &init_o, &mut inc_ht, &mut inc_ho);
+        let cur_cap = inc_ho.len();
+        assert_eq!(cur_cap, 2048); // 640 * 2 = 1280 -> 2048
+
+        let mut page_cache: BTreeMap<u64, (Vec<u64>, Vec<u32>)> =
+            (0..80u64).map(|p| (p, make_chunk(&model, p))).collect();
+        let mut live_entries = model.len();
+
+        // Mutate exactly 64 pages in one burst: remove 1, update 1, add 2 per page (net +1/page = +64).
+        let dirty_pages: Vec<u64> = (0..64u64).collect();
+        for &p in &dirty_pages {
+            let k_del = (p << LIVE_CHUNK_SHIFT) + 0x1000;
+            let k_upd = (p << LIVE_CHUNK_SHIFT) + 0x2000;
+            let k_add1 = (p << LIVE_CHUNK_SHIFT) + 0x9000;
+            let k_add2 = (p << LIVE_CHUNK_SHIFT) + 0xA000;
+            model.remove(&k_del);
+            model.insert(k_upd, (0xC000_0000 + k_upd, 999));
+            model.insert(k_add1, (0xD000_0000 + k_add1, 1001));
+            model.insert(k_add2, (0xD000_0000 + k_add2, 1002));
+        }
+
+        let new_chunks: Vec<(u64, Vec<u64>, Vec<u32>)> = dirty_pages
+            .iter()
+            .map(|&p| {
+                let (nt, no) = make_chunk(&model, p);
+                (p, nt, no)
+            })
+            .collect();
+        let peak_growth_upper: usize = new_chunks
+            .iter()
+            .map(|(p, _, no)| no.len().saturating_sub(page_cache[p].1.len()))
+            .sum();
+        assert_eq!(peak_growth_upper, 64);
+        assert!(
+            live_table_incremental_allows(new_chunks.len(), live_entries, peak_growth_upper, cur_cap),
+            "64 dirty pages with +64 net growth must stay incremental"
+        );
+
+        let mut slot_dirty = DirtyPageBitset::default();
+        let mut patched = 0usize;
+        for (p, nt, no) in new_chunks {
+            let (ot, oo) = &page_cache[&p];
+            let (changed, delta) = patch_live_hash_table_page_entries(
+                &mut inc_ht,
+                &mut inc_ho,
+                mask,
+                ot,
+                oo,
+                &nt,
+                &no,
+                &mut slot_dirty,
+            )
+            .expect("64-page incremental patch must succeed");
+            assert!(changed);
+            assert_eq!(delta, 1);
+            live_entries = live_entries.checked_add_signed(delta).unwrap();
+            patched += 1;
+            page_cache.insert(p, (nt, no));
+        }
+        assert_eq!(patched, 64);
+        assert_eq!(live_entries, model.len());
+        assert!(slot_dirty.dirty_count() >= 1);
+
+        // Full reference table parity check across all 80 pages (64 dirty + 16 untouched).
+        let mut ref_t = Vec::with_capacity(model.len() * 2);
+        let mut ref_o = Vec::with_capacity(model.len());
+        for (&k, &(g, off)) in &model {
+            ref_t.push(k);
+            ref_t.push(g);
+            ref_o.push(off);
+        }
+        let mut ref_ht = Vec::new();
+        let mut ref_ho = Vec::new();
+        let ref_mask = fill_live_hash_table(&ref_t, &ref_o, &mut ref_ht, &mut ref_ho);
+        for p in 0..80u64 {
+            for s in 1..=10u64 {
+                let k = (p << LIVE_CHUNK_SHIFT) + s * 0x1000;
+                assert_eq!(
+                    lookup(&inc_ht, &inc_ho, mask, k),
+                    lookup(&ref_ht, &ref_ho, ref_mask, k),
+                    "64-page burst parity mismatch at page={p} key={k:#x}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ns3_4_2_w20c8_idle_slab_borrow_helper() {
+        // 3. W20C-8 idle slab borrow helper + kill-switch parser.
+        assert!(super::parse_rt_idle_slab_borrow(None));
+        assert!(super::parse_rt_idle_slab_borrow(Some("1")));
+        assert!(!super::parse_rt_idle_slab_borrow(Some("0")));
+        assert!(!super::parse_rt_idle_slab_borrow(Some("off")));
+        let mut staging: std::collections::BTreeMap<u64, (u64, u64)> = std::collections::BTreeMap::from([
+            (1, (4 << 20, 4096)), // busy
+            (2, (2 << 20, 0)),    // non-standard len
+            (3, (4 << 20, 0)),    // idle standard slab -> borrow!
+        ]);
+        let borrowed = super::pop_idle_matching_slab(&mut staging, |&(len, used)| {
+            used == 0 && len == (4 << 20)
+        });
+        assert_eq!(borrowed, Some((4 << 20, 0)));
+        assert!(!staging.contains_key(&3));
+        assert!(staging.contains_key(&1));
+        assert!(staging.contains_key(&2));
     }
 
     #[test]

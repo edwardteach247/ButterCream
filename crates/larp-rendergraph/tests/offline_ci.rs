@@ -547,7 +547,12 @@ fn async_compute_window_emits_fences_and_respects_cost_model_gate() {
     // Raising `min_dispatches` above 6 keeps the window on DIRECT cleanly!
     let gated_cfg = ScheduleConfig {
         enable_clustering: false,
-        async_cost_model: AsyncCostModel { min_dispatches: 8, min_window_gpu_us: 120, fence_overhead_us: 45 },
+        async_cost_model: AsyncCostModel {
+            min_dispatches: 8,
+            min_window_gpu_us: 120,
+            fence_overhead_us: 45,
+            allow_cross_submit_overlap: false,
+        },
         ..Default::default()
     };
     let gated = fg.compile(&gated_cfg).unwrap();
@@ -856,4 +861,49 @@ fn backward_async_overlap_after_clustering_stays_verified_and_preserves_alias_sp
     let pos_w = clustered.order.iter().position(|&i| i == 0).unwrap();
     let pos_r = clustered.order.iter().position(|&i| i == 1).unwrap();
     assert!(pos_w < pos_r, "alias_space conflict must stay serialized, got order={:?}", clustered.order);
+}
+
+#[test]
+fn cross_submit_pure_compute_window_verifies_on_null_gpu_for_heavy_async_passes() {
+    let mut fg = FrameGraph::new();
+    let particles = fg.add_transient_resource("CS_UpdateParticles_Out", ResourceKind::Buffer, 0, 2 << 20, 64 << 10);
+    let blas = fg.add_transient_resource("RT_BLAS_Build_Out", ResourceKind::Buffer, 0, 4 << 20, 64 << 10);
+
+    let p0 = fg.new_pass("CS_UpdateParticles", PassKind::Compute);
+    {
+        let p = fg.pass_mut(p0).unwrap();
+        p.writes.push(ResourceUsage::buffer(particles, sync::COMPUTE_SHADING, access::UNORDERED_ACCESS));
+        p.dispatch_count = 1;
+        p.estimated_gpu_us = 350;
+        p.allow_async = true;
+    }
+    let p1 = fg.new_pass("RT_BLAS_Build", PassKind::Compute);
+    {
+        let p = fg.pass_mut(p1).unwrap();
+        p.writes.push(ResourceUsage::buffer(blas, sync::BUILD_RTAS, access::RTAS_WRITE));
+        p.dispatch_count = 1;
+        p.estimated_gpu_us = 450;
+        p.allow_async = true;
+    }
+
+    // Without cross-submit overlap, pure-compute micro-submit has 0 intra-submit Graphics overlap.
+    let strict = fg.compile(&ScheduleConfig::default()).unwrap();
+    assert_eq!(strict.metrics.async_windows, 0);
+
+    // With cross-submit overlap enabled, pure-compute batch verifies cleanly with 0 dangling fences.
+    let cross_cfg = ScheduleConfig {
+        async_cost_model: AsyncCostModel {
+            min_dispatches: 2,
+            min_window_gpu_us: 0,
+            fence_overhead_us: 0,
+            allow_cross_submit_overlap: true,
+        },
+        ..Default::default()
+    };
+    let sched = fg.compile(&cross_cfg).unwrap();
+    let metrics = NullGpuBackend::verify(&sched).expect("cross-submit pure compute schedule valid");
+    assert_eq!(metrics.async_windows, 1);
+    assert_eq!(metrics.async_compute_passes, 2);
+    assert_eq!(sched.passes[0].queue, PassKind::Compute);
+    assert_eq!(sched.passes[1].queue, PassKind::Compute);
 }

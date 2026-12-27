@@ -11,8 +11,9 @@
 //! build makes the same group but gives it no output (no sends, nothing at
 //! group+0x7b0), so it reaches no speaker.
 //!
-//! A hook in front of the mixer's per-group output step (`0x144e59960`, run
-//! on the title's mixer thread once per frame for each live group) copies
+//! A hook in front of the mixer's per-group output step
+//! (`rvadb::hle::gameinput_haptics::OUTPUT_STEP`, run on the title's mixer
+//! thread once per frame for each live group) copies
 //! that group's two channels into a ring; a thread of ours plays the ring on
 //! channels 3 and 4 (the actuators) of the controller's 4-channel USB audio
 //! endpoint, "Speakers (DualSense Wireless Controller)", through WASAPI in
@@ -33,19 +34,17 @@ use std::f32::consts::TAU;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
-/// The mixer's per-group output step (title offset) and its first 17 bytes
+use larp_titledb::rvadb::hle::gameinput_haptics::{MANAGER, OUTPUT_STEP, PAD_HAPTICS_ID};
+
+/// First 17 bytes of `OUTPUT_STEP`
 /// (`push rsi; push rdi; push rbx; sub rsp, 0xa0; mov rsi, [rcx+0x7b0]`, all
 /// position independent).
-const OUTPUT_STEP: usize = 0x4e5_9960;
 const OUTPUT_PROLOGUE: [u8; 17] = [
     0x56, 0x57, 0x53, 0x48, 0x81, 0xec, 0xa0, 0x00, 0x00, 0x00, 0x48, 0x8b, 0xb1, 0xb0, 0x07, 0x00,
     0x00,
 ];
-/// The mix group manager (a pointer, title offset) and the `PadHaptics`
-/// group's index (u16, a field of the audio engine object at 0x14aa31d00).
-const MANAGER: usize = 0xa92_4088;
-const PAD_HAPTICS_ID: usize = 0xaa3_6944;
-/// In the manager: group count (u32) and the groups (pointer).
+/// In the manager (`MANAGER`): group count (u32) and the groups (pointer);
+/// `PAD_HAPTICS_ID` is the `PadHaptics` group index (`u16` in the audio engine object at `RVA 0x0aa3_1d00`).
 const GROUP_COUNT: usize = 0x14;
 const GROUPS: usize = 0x18;
 const GROUP_SIZE: usize = 0x820;

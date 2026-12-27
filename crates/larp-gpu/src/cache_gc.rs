@@ -90,18 +90,11 @@ impl CacheGcIndex {
     }
 
     #[inline]
-    #[allow(dead_code)]
-    pub(crate) fn is_empty(&self) -> bool {
-        self.binaries_by_key.is_empty()
-    }
-
-    #[inline]
     pub(crate) fn contains_key(&self, key: &Key) -> bool {
         self.binaries_by_key.contains_key(key)
     }
 
     #[inline]
-    #[allow(dead_code)]
     pub(crate) fn get(&self, key: &Key) -> Option<&BinaryMeta> {
         self.binaries_by_key.get(key)
     }
@@ -132,8 +125,10 @@ impl CacheGcIndex {
 
     pub(crate) fn from_live(live: &KeySet) -> Self {
         let mut idx = Self::with_capacity(live.len());
+        let prev = global_index().read().unwrap_or_else(|e| e.into_inner());
         for &key in live {
-            idx.insert(key, BinaryMeta { size: 0, live: true });
+            let prev_size = prev.get(&key).map_or(0, |m| m.size);
+            idx.insert(key, BinaryMeta { size: prev_size, live: true });
         }
         idx
     }
@@ -190,13 +185,11 @@ pub fn lookup_binary(key: &[u8; 16]) -> Option<BinaryMeta> {
     global_index()
         .read()
         .unwrap_or_else(|e| e.into_inner())
-        .binaries_by_key
         .get(key)
         .copied()
 }
 
 /// Number of entries currently indexed in `binaries_by_key`.
-#[allow(dead_code)]
 pub fn indexed_binary_count() -> usize {
     global_index()
         .read()
@@ -204,8 +197,43 @@ pub fn indexed_binary_count() -> usize {
         .len()
 }
 
+/// Inserts or updates `key` in the in-memory `binaries_by_key` index in O(1).
+pub fn note_indexed(key: [u8; 16], size: u64, live: bool) {
+    let mut idx = global_index().write().unwrap_or_else(|e| e.into_inner());
+    let merged_size = if size > 0 {
+        size
+    } else {
+        idx.get(&key).map_or(0, |m| m.size)
+    };
+    idx.insert(key, BinaryMeta { size: merged_size, live });
+}
+
+/// Bulk-seeds `binaries_by_key` from startup on-disk blob discovery under one lock.
+pub fn note_indexed_batch<'a>(keys: impl IntoIterator<Item = &'a [u8; 16]>) {
+    let mut idx = global_index().write().unwrap_or_else(|e| e.into_inner());
+    for &key in keys {
+        if !idx.contains_key(&key) {
+            idx.insert(key, BinaryMeta { size: 0, live: true });
+        }
+    }
+}
+
+/// Bulk-seeds `binaries_by_key` with known byte sizes (e.g. `PackVault` startup
+/// index) under a single write lock, preserving any existing non-zero size when
+/// `size == 0`.
+pub fn note_indexed_batch_with_sizes(entries: impl IntoIterator<Item = ([u8; 16], u64)>) {
+    let mut idx = global_index().write().unwrap_or_else(|e| e.into_inner());
+    for (key, size) in entries {
+        let merged_size = if size > 0 {
+            size
+        } else {
+            idx.get(&key).map_or(0, |m| m.size)
+        };
+        idx.insert(key, BinaryMeta { size: merged_size, live: true });
+    }
+}
+
 /// Removes `key` from the in-memory `binaries_by_key` index in O(1).
-#[allow(dead_code)]
 pub fn notify_removed(key: &[u8; 16]) {
     global_index()
         .write()
@@ -307,16 +335,18 @@ fn run_collection(
     let result = collect(path, grace, decode, publish, idle, removed, &mut stats);
     if let Err(reason) = result {
         tracing::info!(
-            "cache gc: stopped, {reason} ({} blobs and {} shaders reclaimed)",
+            "cache gc: stopped, {reason} ({} blobs and {} shaders reclaimed, binaries_by_key={})",
             stats.blobs,
-            stats.shaders
+            stats.shaders,
+            indexed_binary_count()
         );
     } else {
         tracing::info!(
-            "cache gc: reclaimed {} MB across {} stale pipeline blobs and {} stale shaders",
+            "cache gc: reclaimed {} MB across {} stale pipeline blobs and {} stale shaders (binaries_by_key={})",
             stats.bytes / 1_000_000,
             stats.blobs,
-            stats.shaders
+            stats.shaders,
+            indexed_binary_count()
         );
     }
 }
@@ -602,14 +632,14 @@ fn collect(
                 let key = blob_key(prefix, name)?;
                 (known.contains_key(&key) && !live.contains(&key)).then_some(key)
             },
-            |key, reclaimed| {
+            |key, file_len, reclaimed| {
                 if let Some(bytes) = reclaimed {
                     removed(&key);
                     notify_removed(&key);
                     stats.bytes += bytes;
                     stats.blobs += 1;
                 } else {
-                    next.insert(key, BinaryMeta { size: 0, live: false });
+                    next.insert(key, BinaryMeta { size: file_len, live: false });
                 }
             },
             false,
@@ -630,7 +660,7 @@ fn collect(
                 cutoff,
                 &|| idle().then_some(()).ok_or("pipeline work resumed"),
                 |_, name| is_hex(name, 62).then_some(()),
-                |_, reclaimed| {
+                |_, _, reclaimed| {
                     if let Some(bytes) = reclaimed {
                         stats.bytes += bytes;
                         stats.shaders += 1;
@@ -648,7 +678,7 @@ fn scan<T>(
     cutoff: SystemTime,
     check: &impl Fn() -> GcResult<()>,
     candidate: impl Fn(&str, &str) -> Option<T>,
-    mut finish: impl FnMut(T, Option<u64>),
+    mut finish: impl FnMut(T, u64, Option<u64>),
     shader: bool,
 ) -> GcResult<()> {
     let mut scanned = 0;
@@ -675,37 +705,22 @@ fn scan<T>(
                 continue;
             };
             let mut reclaimed = None;
-            if file.metadata().is_ok_and(|m| {
-                ordinary(&m) && m.is_file() && m.modified().is_ok_and(|t| t < cutoff)
-            }) {
-                check()?;
-                probes += 1;
-                reclaimed = delete_stale(&file.path(), cutoff, shader, || check().is_ok());
+            let mut file_len = 0u64;
+            if let Ok(m) = file.metadata()
+                && ordinary(&m)
+                && m.is_file()
+            {
+                file_len = m.len();
+                if m.modified().is_ok_and(|t| t < cutoff) {
+                    check()?;
+                    probes += 1;
+                    reclaimed = delete_stale(&file.path(), cutoff, shader, || check().is_ok());
+                }
             }
-            finish(key, reclaimed);
+            finish(key, file_len, reclaimed);
         }
     }
     check()
-}
-
-#[cfg(test)]
-pub(crate) fn test_collect(
-    current: &Path,
-    decode: Decode,
-    publish: Publish,
-    idle: fn() -> bool,
-) -> GcResult<(usize, usize)> {
-    let mut stats = Stats::default();
-    collect(
-        current,
-        grace(None, None).unwrap(),
-        decode,
-        publish,
-        idle,
-        |_| {},
-        &mut stats,
-    )?;
-    Ok((stats.blobs, stats.shaders))
 }
 
 #[cfg(test)]
@@ -803,9 +818,28 @@ mod tests {
         assert!(!trimmed.contains_key(&probe_key));
         assert!(!trimmed.same_keys(&idx));
 
-        // Global lookup + notify_removed stay synchronized.
+        // Global lookup + note_indexed + indexed_binary_count + notify_removed stay synchronized.
         *global_index().write().unwrap() = idx;
-        assert!(lookup_binary(&probe_key).is_some());
+        assert_eq!(indexed_binary_count(), 10_000);
+        assert_eq!(lookup_binary(&probe_key), Some(BinaryMeta { size: 4242 * 16, live: true }));
+        let extra = [0xABu8; 16];
+        note_indexed(extra, 8192, true);
+        assert_eq!(indexed_binary_count(), 10_001);
+        assert_eq!(lookup_binary(&extra), Some(BinaryMeta { size: 8192, live: true }));
+        // Batch seeding preserves existing known sizes and adds missing keys.
+        let extra2 = [0xCDu8; 16];
+        note_indexed_batch([&extra, &extra2]);
+        assert_eq!(lookup_binary(&extra), Some(BinaryMeta { size: 8192, live: true }));
+        assert_eq!(lookup_binary(&extra2), Some(BinaryMeta { size: 0, live: true }));
+        // Sized batch seeding (PackVault startup) records exact byte sizes and survives `from_live`.
+        let packed = [0xEFu8; 16];
+        note_indexed_batch_with_sizes([(packed, 65_536), (extra, 0)]);
+        assert_eq!(lookup_binary(&packed), Some(BinaryMeta { size: 65_536, live: true }));
+        assert_eq!(lookup_binary(&extra), Some(BinaryMeta { size: 8192, live: true }));
+        let mut live = KeySet::default();
+        live.insert(packed);
+        let rebuilt = CacheGcIndex::from_live(&live);
+        assert_eq!(rebuilt.get(&packed), Some(&BinaryMeta { size: 65_536, live: true }));
         notify_removed(&probe_key);
         assert!(lookup_binary(&probe_key).is_none());
 

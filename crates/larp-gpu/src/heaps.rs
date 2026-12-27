@@ -328,11 +328,13 @@ const fn heap_size_for_tier_ex(
     }
 }
 
+#[cfg(test)]
 #[inline]
 const fn heap_size_for_card_bytes_ex(kind: usize, card_heap_bytes: u64, textiles_follow_card: bool) -> u64 {
     heap_size_for_tier_ex(kind, card_heap_bytes, textiles_follow_card, card_heap_bytes, card_heap_bytes)
 }
 
+#[cfg(test)]
 #[inline]
 const fn heap_size_for_card_bytes(kind: usize, card_heap_bytes: u64) -> u64 {
     heap_size_for_card_bytes_ex(kind, card_heap_bytes, true)
@@ -573,10 +575,15 @@ struct Heap {
     free: BTreeMap<u64, u64>,
     /// Their bytes.
     free_bytes: u64,
-    /// Monotonic `host::moment()` (ms) when this heap became completely empty,
-    /// or `None` while any piece is live. Used by [`trim_idle`] so burst waves
-    /// do not thrash `DestroyHeap`/`CreateHeap` every few frames.
+    /// Monotonic `host::now_ms()` (ms) when this heap became completely empty,
+    /// or `None` while any piece is live. Used by [`trim_idle`] and cold-heap
+    /// residency hygiene so burst waves do not thrash `DestroyHeap`/`CreateHeap`
+    /// while truly idle heaps demote to `LOW` (>= 15 s) and retire (>= 60 s / unfocused).
     empty_since: Option<u64>,
+    /// True once this empty device-local heap was demoted to
+    /// `D3D12_RESIDENCY_PRIORITY_LOW`; restored to `residency_priority(kind)`
+    /// strictly off-lock upon next allocation.
+    cold_demoted: bool,
 }
 
 impl Heap {
@@ -948,9 +955,15 @@ const fn pc_spare_limit_for(
 }
 
 #[inline]
+fn pc_commit_headroom() -> Option<u64> {
+    let raw = crate::host::system_commit().map(|(used, limit)| limit.saturating_sub(used));
+    crate::commit_pressure::usable_headroom_bytes(raw)
+}
+
+#[inline]
 fn pc_spare_limit() -> usize {
     let commit = crate::commit_pressure::current();
-    let headroom = crate::host::system_commit().map(|(used, limit)| limit.saturating_sub(used));
+    let headroom = pc_commit_headroom();
     let avail_ram = crate::host::available_physical_ram();
     pc_spare_limit_for(commit, headroom, avail_ram)
 }
@@ -1318,7 +1331,13 @@ fn start_warmer() {
                         crate::host::name(&heap, || "a prewarmed heap of placed buffers".into());
                         let mut free = BTreeMap::new();
                         free.insert(0, hs);
-                        let entry = Heap { heap, free, free_bytes: hs, empty_since: Some(crate::host::moment()) };
+                        let entry = Heap {
+                            heap,
+                            free,
+                            free_bytes: hs,
+                            empty_since: Some(crate::host::now_ms()),
+                            cold_demoted: false,
+                        };
                         let mut pool = pool(idx);
                         match pool.heaps.iter().position(Option::is_none) {
                             Some(i) => pool.heaps[i] = Some(entry),
@@ -1411,7 +1430,7 @@ fn request_warm(kind: Kind) {
 }
 
 enum TakeAttempt {
-    Existing(ID3D12Heap, usize, u64, bool),
+    Existing(ID3D12Heap, usize, u64, bool, bool),
     Grow(u64),
     Unavailable,
 }
@@ -1448,6 +1467,7 @@ fn try_take_locked(kind: Kind, len: u64, begin_grow: bool) -> TakeAttempt {
         if was_empty && len > 0 {
             h.empty_since = None;
         }
+        let was_demoted = std::mem::take(&mut h.cold_demoted);
         let heap = h.heap.clone();
         pool.total_free -= len;
         if was_empty && len > 0 {
@@ -1455,7 +1475,7 @@ fn try_take_locked(kind: Kind, len: u64, begin_grow: bool) -> TakeAttempt {
         }
         let target_spares = spare_cap_for(kind as usize, false, tight_card_vram(kind as usize));
         let should_warm = pool_needs_warm(&pool, kind, hs, target_spares);
-        return TakeAttempt::Existing(heap, i, at, should_warm);
+        return TakeAttempt::Existing(heap, i, at, should_warm, was_demoted);
     }
     if begin_grow {
         match pool.creation.begin(Instant::now) {
@@ -1472,7 +1492,10 @@ fn try_take_locked(kind: Kind, len: u64, begin_grow: bool) -> TakeAttempt {
 #[track_caller]
 fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usize, u64)> {
     match try_take_locked(kind, len, false) {
-        TakeAttempt::Existing(heap, i, at, should_warm) => {
+        TakeAttempt::Existing(heap, i, at, should_warm, was_demoted) => {
+            if was_demoted {
+                crate::residency::set_heap(device, &heap, residency_priority(kind));
+            }
             if should_warm {
                 request_warm(kind);
             }
@@ -1488,7 +1511,10 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     let (_upload_permit, _creating) = if kind == Kind::Upload {
         let Some(p) = UPLOAD_REFILL.begin(UPLOAD_GROW_LIMIT) else {
             return match try_take_locked(kind, len, false) {
-                TakeAttempt::Existing(heap, i, at, should_warm) => {
+                TakeAttempt::Existing(heap, i, at, should_warm, was_demoted) => {
+                    if was_demoted {
+                        crate::residency::set_heap(device, &heap, residency_priority(kind));
+                    }
                     if should_warm {
                         request_warm(kind);
                     }
@@ -1503,9 +1529,12 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     };
     // Re-check: another thread or larp-heap-warm may have installed a heap while we waited.
     let attempt = match try_take_locked(kind, len, true) {
-        TakeAttempt::Existing(heap, i, at, should_warm) => {
+        TakeAttempt::Existing(heap, i, at, should_warm, was_demoted) => {
             drop(_creating);
             drop(_upload_permit);
+            if was_demoted {
+                crate::residency::set_heap(device, &heap, residency_priority(kind));
+            }
             if should_warm {
                 request_warm(kind);
             }
@@ -1581,7 +1610,13 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         free.insert(len, free_bytes);
     }
     let is_empty = free_bytes == hs;
-    let made = Heap { heap: heap.clone(), free, free_bytes, empty_since: is_empty.then(crate::host::moment) };
+    let made = Heap {
+        heap: heap.clone(),
+        free,
+        free_bytes,
+        empty_since: is_empty.then(crate::host::now_ms),
+        cold_demoted: false,
+    };
     let mut pool = pool(kind as usize);
     let number = match pool.heaps.iter().position(Option::is_none) {
         Some(i) => {
@@ -1698,7 +1733,7 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
         h.free.insert(at, len);
         let now_empty = h.empty(hs);
         if !was_empty && now_empty {
-            h.empty_since = Some(crate::host::moment());
+            h.empty_since = Some(crate::host::now_ms());
         }
         pool.total_free += added;
         if !was_empty && now_empty {
@@ -1753,7 +1788,7 @@ pub(crate) fn trim_idle(now: u64) {
     let card_over_target = crate::cardmem::over_target();
     let urgent_trim = crate::cardmem::take_urgent_trim();
     let commit = crate::commit_pressure::current();
-    let commit_headroom = crate::host::system_commit().map(|(used, limit)| limit.saturating_sub(used));
+    let commit_headroom = pc_commit_headroom();
     let avail_ram = crate::host::available_physical_ram();
     let pc_limit = pc_spare_limit_for(commit, commit_headroom, avail_ram);
     let upload_calm = calm_upload_for(
@@ -1811,6 +1846,166 @@ pub(crate) fn trim_idle(now: u64) {
     for (kind, heap, place, hs) in to_retire {
         GONE_BY_KIND[kind].fetch_add(1, Ordering::Relaxed);
         retire_heap(heap, place, hs);
+    }
+}
+
+const COLD_HEAP_DEMOTE_MS: u64 = 15_000;
+const COLD_HEAP_RETIRE_MS: u64 = 60_000;
+static HEAPS_PRESSURE_75: AtomicBool = AtomicBool::new(false);
+static HEAPS_FOCUSED: AtomicBool = AtomicBool::new(true);
+static HEAPS_COLD_DEMOTED_LOW: AtomicU64 = AtomicU64::new(0);
+static HEAPS_FOCUS_TRIM_RETIRED: AtomicU64 = AtomicU64::new(0);
+static HEAPS_IDLE_TICK_MS: AtomicU64 = AtomicU64::new(0);
+static HEAPS_UNFOCUSED_TRIM_DONE: AtomicBool = AtomicBool::new(false);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ColdHeapAction {
+    Keep,
+    DemoteLow,
+    Retire,
+}
+
+/// Pure cold-heap residency & container-trim policy (`NS3-2.3`):
+/// - Unfocused OR idle empty `>= 60 s`: retire empty heap immediately.
+/// - Under local/shared `>75%` pressure AND idle empty `>= 15 s` above `spare_cap`: retire.
+/// - Retained idle empty device-local card heap `>= 15 s`: demote to `RESIDENCY_PRIORITY_LOW`
+///   so WDDM evicts idle empty pools before live geometry/texture heaps.
+#[inline]
+const fn cold_heap_action(
+    empty_ms: u64,
+    focused: bool,
+    pressure_75: bool,
+    is_card: bool,
+    above_spare_cap: bool,
+) -> ColdHeapAction {
+    if !focused || empty_ms >= COLD_HEAP_RETIRE_MS {
+        return ColdHeapAction::Retire;
+    }
+    if pressure_75 && empty_ms >= COLD_HEAP_DEMOTE_MS && above_spare_cap {
+        return ColdHeapAction::Retire;
+    }
+    if is_card && empty_ms >= COLD_HEAP_DEMOTE_MS {
+        return ColdHeapAction::DemoteLow;
+    }
+    ColdHeapAction::Keep
+}
+
+/// Trims trailing released (`None`) slots from a pool table and shrinks excess
+/// vector capacity on focus loss or when completely empty (`NS3-2.3`).
+fn shrink_pool_slots<T>(heaps: &mut Vec<Option<T>>, shrink_capacity: bool) -> usize {
+    let before = heaps.len();
+    while heaps.last().is_some_and(Option::is_none) {
+        heaps.pop();
+    }
+    let popped = before.saturating_sub(heaps.len());
+    if shrink_capacity && heaps.capacity() > heaps.len() {
+        heaps.shrink_to_fit();
+    }
+    popped
+}
+
+/// Periodic focus & split `>75%` pressure hygiene tick called from
+/// `cardmem::finish_look_refresh`:
+/// - On focus loss or `>= 60 s` idle: retires empty heaps off-lock and shrinks
+///   trailing pool container slots (`shrink_pool_slots`).
+/// - Under `>75%` pressure (`>= 15 s` idle): retires excess empty heaps above
+///   `spare_cap`.
+/// - For retained empty card heaps (`>= 15 s` idle): demotes residency priority
+///   to `Priority::Low` strictly off-lock (`residency::set_heap`).
+pub(crate) fn note_focus_and_pressure_tick(now_ms: u64, focused: bool, pressure_75: bool) {
+    HEAPS_PRESSURE_75.store(pressure_75, Ordering::Relaxed);
+    HEAPS_FOCUSED.store(focused, Ordering::Relaxed);
+    if focused {
+        HEAPS_UNFOCUSED_TRIM_DONE.store(false, Ordering::Relaxed);
+    }
+    let focus_edge = !focused && !HEAPS_UNFOCUSED_TRIM_DONE.swap(true, Ordering::Relaxed);
+    let prev = HEAPS_IDLE_TICK_MS.load(Ordering::Relaxed);
+    if !focus_edge {
+        if now_ms.saturating_sub(prev) < 5_000 {
+            return;
+        }
+        if HEAPS_IDLE_TICK_MS
+            .compare_exchange(prev, now_ms, Ordering::Relaxed, Ordering::Relaxed)
+            .is_err()
+        {
+            return;
+        }
+    } else {
+        HEAPS_IDLE_TICK_MS.store(now_ms, Ordering::Relaxed);
+    }
+
+    let mut to_retire: Vec<(usize, ID3D12Heap, crate::hostmem::Place, u64)> = Vec::new();
+    let mut to_demote: Vec<ID3D12Heap> = Vec::new();
+    let card_over_target = crate::cardmem::over_target();
+    let commit = crate::commit_pressure::current();
+    let commit_headroom = crate::host::system_commit().map(|(used, limit)| limit.saturating_sub(used));
+    let avail_ram = crate::host::available_physical_ram();
+    let pc_limit = pc_spare_limit_for(commit, commit_headroom, avail_ram);
+
+    for kind in 0..KINDS {
+        let hs = heap_size_idx(kind);
+        let is_card = is_card_idx(kind);
+        let card_pressure = is_card
+            && (pressure_75 || crate::cardmem::low_vram() || card_over_target || crate::cardmem::settling());
+        let tight = tight_card_vram(kind);
+        let base_cap = if !focused {
+            0
+        } else {
+            effective_pc_spare_cap(
+                kind,
+                spare_cap_for(kind, card_pressure, tight),
+                pc_limit,
+                card_over_target,
+            )
+        };
+        let Ok(mut guard) = POOLS[kind].try_lock() else { continue };
+        let p = &mut *guard;
+        let spare_cap = if !focused {
+            0
+        } else {
+            spare_cap_with_cooldown(kind, base_cap, p.creation.is_ready())
+        };
+        for slot in &mut p.heaps {
+            let Some(h) = slot.as_mut() else { continue };
+            if !h.empty(hs) {
+                continue;
+            }
+            let empty_ms = h.empty_since.map_or(COLD_HEAP_RETIRE_MS, |t| now_ms.saturating_sub(t));
+            match cold_heap_action(empty_ms, focused, pressure_75, is_card, p.empty_count > spare_cap) {
+                ColdHeapAction::Retire => {
+                    if let Some(removed) = slot.take() {
+                        p.total_free = p.total_free.saturating_sub(hs);
+                        p.empty_count = p.empty_count.saturating_sub(1);
+                        to_retire.push((kind, removed.heap, place_idx(kind), hs));
+                    }
+                }
+                ColdHeapAction::DemoteLow => {
+                    if !h.cold_demoted {
+                        h.cold_demoted = true;
+                        to_demote.push(h.heap.clone());
+                    }
+                }
+                ColdHeapAction::Keep => {}
+            }
+        }
+        let shrink_cap = !focused || p.heaps.iter().all(Option::is_none);
+        let _ = shrink_pool_slots(&mut p.heaps, shrink_cap);
+    }
+
+    if !to_retire.is_empty() {
+        HEAPS_FOCUS_TRIM_RETIRED.fetch_add(to_retire.len() as u64, Ordering::Relaxed);
+        for (kind, heap, place, hs) in to_retire {
+            GONE_BY_KIND[kind].fetch_add(1, Ordering::Relaxed);
+            retire_heap(heap, place, hs);
+        }
+    }
+    if !to_demote.is_empty()
+        && let Some(host) = crate::host::host_if_initialized()
+    {
+        for heap in &to_demote {
+            crate::residency::set_heap(&host.device, heap, crate::residency::Priority::Low);
+        }
+        HEAPS_COLD_DEMOTED_LOW.fetch_add(to_demote.len() as u64, Ordering::Relaxed);
     }
 }
 
@@ -1898,7 +2093,7 @@ pub(crate) fn offer_idle_pc_spares() {
     let now = crate::host::now_ms();
     let kinds = [Kind::Upload as usize, Kind::ReadBack as usize, Kind::Shared as usize];
     let commit = crate::commit_pressure::current();
-    let commit_headroom = crate::host::system_commit().map(|(used, limit)| limit.saturating_sub(used));
+    let commit_headroom = pc_commit_headroom();
     let avail_ram = crate::host::available_physical_ram();
     let pc_limit = pc_spare_limit_for(commit, commit_headroom, avail_ram);
     let upload_calm = calm_upload_for(
@@ -2030,7 +2225,11 @@ pub(crate) fn repromote_card_heaps(device: &ID3D12Device) {
         let prio = residency_priority(kind);
         let heaps: Vec<ID3D12Heap> = {
             let guard = pool(kind as usize);
-            guard.heaps.iter().filter_map(|s| s.as_ref().map(|h| h.heap.clone())).collect()
+            guard
+                .heaps
+                .iter()
+                .filter_map(|s| s.as_ref().filter(|h| !h.cold_demoted).map(|h| h.heap.clone()))
+                .collect()
         };
         for heap in heaps {
             crate::residency::set_heap(device, &heap, prio);
@@ -2466,7 +2665,7 @@ pub(crate) fn tiles_fuller(pool_kind: crate::hostmem::Pool, len: u64, than: (usi
     }
     let kind = Kind::CardGeometry;
     let hs = heap_size(kind);
-    let (heap, number, at) = {
+    let (heap, number, at, was_demoted) = {
         let mut p = pool(kind as usize);
         let (_, i, at, n) = p
             .heaps
@@ -2486,13 +2685,19 @@ pub(crate) fn tiles_fuller(pool_kind: crate::hostmem::Pool, len: u64, than: (usi
         }
         h.free_bytes -= len;
         h.empty_since = None;
-        let out = (h.heap.clone(), i, at);
+        let was_demoted = std::mem::take(&mut h.cold_demoted);
+        let out = (h.heap.clone(), i, at, was_demoted);
         p.total_free -= len;
         if was_empty {
             p.empty_count = p.empty_count.saturating_sub(1);
         }
         out
     };
+    if was_demoted
+        && let Some(host) = crate::host::host_if_initialized()
+    {
+        crate::residency::set_heap(&host.device, &heap, residency_priority(kind));
+    }
     crate::hostmem::piece(pool_kind, kind.place(), len);
     Some(Tiles { heap: Some(heap), number, at, len, kind, pool: pool_kind })
 }
@@ -3198,5 +3403,32 @@ mod tests {
             base_stats.empty_heaps_reclaimed,
             GONE_BY_KIND[Kind::CardTexTilesBase as usize].load(Ordering::Relaxed)
         );
+    }
+
+    #[test]
+    fn cold_heap_residency_policy_and_pool_slot_container_shrink() {
+        // Warm focused heap (< 15 s) stays Keep even under >75% pressure.
+        assert_eq!(cold_heap_action(COLD_HEAP_DEMOTE_MS - 1, true, true, true, true), ColdHeapAction::Keep);
+        // >75% pressure + >= 15 s idle above spare_cap retires immediately.
+        assert_eq!(cold_heap_action(COLD_HEAP_DEMOTE_MS, true, true, true, true), ColdHeapAction::Retire);
+        // Retained card heap >= 15 s idle (calm or within spare_cap) demotes to LOW.
+        assert_eq!(cold_heap_action(COLD_HEAP_DEMOTE_MS, true, false, true, false), ColdHeapAction::DemoteLow);
+        assert_eq!(cold_heap_action(COLD_HEAP_DEMOTE_MS, true, true, true, false), ColdHeapAction::DemoteLow);
+        // Retained PC heap < 60 s stays Keep (already Priority::Low).
+        assert_eq!(cold_heap_action(COLD_HEAP_DEMOTE_MS, true, false, false, false), ColdHeapAction::Keep);
+        // >= 60 s idle OR focus loss always retires.
+        assert_eq!(cold_heap_action(COLD_HEAP_RETIRE_MS, true, false, true, false), ColdHeapAction::Retire);
+        assert_eq!(cold_heap_action(0, false, false, true, false), ColdHeapAction::Retire);
+
+        // Trailing None slots are popped and capacity shrinks on focus loss / empty pool.
+        let mut slots: Vec<Option<u32>> = Vec::with_capacity(32);
+        slots.extend([Some(1), None, Some(2), None, None]);
+        assert_eq!(shrink_pool_slots(&mut slots, false), 2);
+        assert_eq!(slots, vec![Some(1), None, Some(2)]);
+        slots[0] = None;
+        slots[2] = None;
+        assert_eq!(shrink_pool_slots(&mut slots, true), 3);
+        assert!(slots.is_empty());
+        assert_eq!(slots.capacity(), 0);
     }
 }

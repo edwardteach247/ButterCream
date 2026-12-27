@@ -109,9 +109,9 @@ fn add(i: usize, n: u64) {
 // ----- Read Maps -----
 
 /// The mode of the title's lock this Map of texture `resource` serves, if
-/// `out` is that lock. `tex_lock` 0x145121690 maps a texture with Map
+/// `out` is that lock. `tex_lock` (RVA 0x0512_1690 / `rvadb::gpu::TEX_LOCK_RVA`) maps a texture with Map
 /// (sub 0, the subresource's range, out = the lock itself: `r9 = rsi =
-/// lock` at 0x145121863), so `out` is a `rage_tex_lock` whose +0x30 is the
+/// lock` at RVA 0x0512_1863 / `rvadb::gpu::TEX_LOCK_MAP_CALLSITE_RVA`), so `out` is a `rage_tex_lock` whose +0x30 is the
 /// title's texture, whose +0x20 is this resource, and whose +0x3C is the
 /// mode the caller set (1 read, 2 write, 3 read-write, 4 discard, 5
 /// no-overwrite) [V]. Anything else has no mode here (`None`).
@@ -288,9 +288,6 @@ fn record_copy_barriers(
     let mut inline_len = 0usize;
     let mut overflow: Vec<RawBufferBarrier> = Vec::new();
     for ptr in sources {
-        if crate::heapfeed::is_l0_buffer_raw(ptr as usize) {
-            continue;
-        }
         let b = pre_read_buffer_barrier(ptr);
         if overflow.is_empty() && inline_len < INLINE_BUF_BARRIERS {
             inline[inline_len] = b;
@@ -482,9 +479,6 @@ fn record_post_read_barriers(
     let mut inline_len = 0usize;
     let mut overflow: Vec<RawBufferBarrier> = Vec::new();
     for ptr in sources {
-        if crate::heapfeed::is_l0_buffer_raw(ptr as usize) {
-            continue;
-        }
         let b = post_read_buffer_barrier(ptr, rt);
         if overflow.is_empty() && inline_len < INLINE_BUF_BARRIERS {
             inline[inline_len] = b;

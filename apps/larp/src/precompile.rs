@@ -755,24 +755,34 @@ pub(crate) fn run(opts: Options) -> Result<()> {
             );
         }
     }
-    // Re-open the active `used` / `dispatched` / `quad` set LAST after a full
-    // catalog compile so trailing ~86k permutations do not leave the playing set
-    // evicted from NVIDIA's LRU driver cache (`ReVIctory ca7681d`).
-    if !opts.used_only && opts.limit.is_none() && opts.keep_disk_cache && !todo_indices.is_empty() {
+    // Re-open the active `used` / `dispatched` / `quad` set LAST only after a
+    // substantial full-catalog compile so trailing ~86k permutations do not
+    // leave the playing set evicted from NVIDIA's LRU driver cache (`ReVIctory
+    // ca7681d`). Small/repeat runs (`made < REWARM_MIN_NEW_PIPELINES`) skip it.
+    if should_rewarm_tail(
+        opts.used_only,
+        opts.limit.is_some(),
+        opts.keep_disk_cache,
+        made,
+        todo_indices.len(),
+    ) {
         println!("precompile     rewarming early set for NVIDIA driver cache...");
         let _ = std::io::stdout().flush();
         let rw_threads = worker_threads.clamp(2, 8);
         let emit_progress = opts.progress;
         let last_pct = Mutex::new(usize::MAX);
-        match larp_hle::precompile::rewarm_used_with_progress(rw_threads, |done_n, total_n| {
-            if !emit_progress || total_n == 0 {
+        match larp_hle::precompile::rewarm_used_with_stats(rw_threads, |p| {
+            if !emit_progress || p.total == 0 {
                 return;
             }
-            let pct = done_n.saturating_mul(100) / total_n;
+            let pct = p.done.saturating_mul(100) / p.total;
             let mut guard = last_pct.lock().unwrap_or_else(|e| e.into_inner());
-            if *guard != pct || done_n == total_n {
+            if *guard != pct || p.done == p.total {
                 *guard = pct;
-                println!("progress {done_n}/{total_n} rewarming {pct}");
+                println!(
+                    "progress {}/{} rewarming {pct} loaded={} compiled={} missing={}",
+                    p.done, p.total, p.loaded, p.compiled, p.missing
+                );
                 let _ = std::io::stdout().flush();
             }
         }) {
@@ -792,7 +802,20 @@ pub(crate) fn run(opts: Options) -> Result<()> {
                 tracing::warn!(error = %e, "precompile: post-full early-set tail rewarm failed (non-fatal)");
             }
         }
+    } else if !opts.used_only
+        && opts.limit.is_none()
+        && opts.keep_disk_cache
+        && !todo_indices.is_empty()
+    {
+        println!(
+            "precompile     skipping active-set tail rewarm ({made} newly compiled < {REWARM_MIN_NEW_PIPELINES} threshold)"
+        );
+        let _ = std::io::stdout().flush();
     }
+    // Keep `forget_app_nvph()` AFTER rewarm: `K32GetMappedFileNameW` scans the
+    // parent process's mapped views, so calling it here removes any multi-GiB
+    // `NVIDIA\DXCache\<hex>.nvph` mapped during the run while leaving Windows
+    // `D3DSCache` (warmed above) intact (`B1` / `121-cointosser`).
     let _ = larp_hle::precompile::forget_app_nvph();
     if opts.progress {
         println!("progress {total}/{total} done 100");
@@ -817,6 +840,27 @@ pub(crate) fn merge_worker_roots(private: &Path, main: &Path) -> Result<usize> {
             main.display()
         )
     })
+}
+
+/// Minimum newly compiled pipelines in a full-catalog pass before running
+/// the ~7k active-set `D3DSCache` tail rewarm. Repeat runs that only see a
+/// handful of new or unmarkable (`Made::Nothing` / `WithoutQuadVariant`)
+/// recipes cannot evict the active playing set from the driver LRU cache, so
+/// skipping the tail rewarm avoids re-opening ~7k pipelines on every click.
+pub(crate) const REWARM_MIN_NEW_PIPELINES: usize = 512;
+
+pub(crate) fn should_rewarm_tail(
+    used_only: bool,
+    has_limit: bool,
+    keep_disk_cache: bool,
+    made: usize,
+    todo_count: usize,
+) -> bool {
+    !used_only
+        && !has_limit
+        && keep_disk_cache
+        && todo_count >= REWARM_MIN_NEW_PIPELINES
+        && made >= REWARM_MIN_NEW_PIPELINES
 }
 
 /// Default `(worker_procs, threads_per_proc)` split.
@@ -2296,6 +2340,21 @@ pub(crate) mod driver_blobs {
             );
             assert_eq!(base.digest, with_rt.digest, "runtime-only flags must not bust stamp digest");
             assert_eq!(base.env, with_rt.env);
+        }
+
+        #[test]
+        fn should_rewarm_tail_skips_small_repeat_compiles() {
+            let min = super::super::REWARM_MIN_NEW_PIPELINES;
+            assert!(!super::super::should_rewarm_tail(false, false, true, 0, 1));
+            assert!(!super::super::should_rewarm_tail(false, false, true, 0, min));
+            assert!(!super::super::should_rewarm_tail(false, false, true, 12, 12));
+            assert!(!super::super::should_rewarm_tail(false, false, true, min - 1, min));
+            assert!(!super::super::should_rewarm_tail(false, false, true, min, min - 1));
+            assert!(super::super::should_rewarm_tail(false, false, true, min, min));
+            assert!(super::super::should_rewarm_tail(false, false, true, 80_000, 80_000));
+            assert!(!super::super::should_rewarm_tail(true, false, true, 80_000, 80_000));
+            assert!(!super::super::should_rewarm_tail(false, true, true, 80_000, 80_000));
+            assert!(!super::super::should_rewarm_tail(false, false, false, 80_000, 80_000));
         }
     }
 }

@@ -2311,9 +2311,9 @@ void main(uint3 id : SV_DispatchThreadID) {
             tint: 1.0,
         };
         sparse_tex.dispatch_with(&mut f, &pass, params(0x441)); // opaque_code = 1 -> inv_rate = 4.0
-        let [sparse, _] = sparse_tex.read(&f);
+        let [sparse, _sparse_second] = sparse_tex.read(&f);
         non_sparse_tex.dispatch_with(&mut f, &pass, params(0x444)); // opaque_code = 4 -> inv_rate = 1.0
-        let [non_sparse, _] = non_sparse_tex.read(&f);
+        let [non_sparse, _non_sparse_second] = non_sparse_tex.read(&f);
         f.run();
         let sparse_red: Vec<f32> = sparse.u32_words().into_iter().map(red).collect();
         let non_sparse_red: Vec<f32> = non_sparse.u32_words().into_iter().map(red).collect();

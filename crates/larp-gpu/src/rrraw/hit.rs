@@ -1099,7 +1099,7 @@ pub(super) mod tests {
         };
         let mismatches = AtomicU64::new(0);
         assert!(take_from(&timeline, view, jitter, &mismatches).is_ok());
-        assert!(take_from(&timeline, view, [jitter[0] + 0.014, jitter[1]], &mismatches).is_ok());
+        assert!(take_from(&timeline, view, [jitter[0] + 5e-5, jitter[1]], &mismatches).is_ok());
         assert_eq!(mismatches.load(Ordering::Relaxed), 0);
         let old_epoch = View { frame: 1, ..view };
         let other_depth = View {
@@ -1113,7 +1113,7 @@ pub(super) mod tests {
         for wrong in [old_epoch, other_depth, other_size] {
             assert!(take_from(&timeline, wrong, jitter, &mismatches).is_err());
         }
-        assert!(take_from(&timeline, view, [jitter[0] + 0.016, jitter[1]], &mismatches).is_err());
+        assert!(take_from(&timeline, view, [jitter[0] + 2e-4, jitter[1]], &mismatches).is_err());
         timeline.routes.lock().unwrap()[0].stale = true;
         assert_eq!(
             take_from(&timeline, view, jitter, &mismatches).err(),

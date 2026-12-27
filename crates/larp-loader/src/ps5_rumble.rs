@@ -3,7 +3,7 @@
 //! The title's pad manager holds two rumble emitters: one with a level per
 //! motor and one with a single strength that it splits between the motors.
 //! Both builds keep the first as it is. They split the single strength
-//! differently: the Xbox build (`0x1441c5e30`, with `0x1443a2ba0`) uses a curve
+//! differently: the Xbox build (`RVA 0x041C_5E30`, with `RVA 0x043A_2BA0`) uses a curve
 //! for its own motors, the PS5 build (`sub_8B31570`) one for the DualSense's.
 //! With strength `v` in [0, 1]:
 //!
@@ -15,16 +15,14 @@
 //!
 //! This replaces the Xbox emitter's table entry: it splits the strength as
 //! the PS5 does and hands the result to the title's two-motor emitter
-//! (`0x140c16170`), as the Xbox emitter does with its own split.
+//! (`RVA 0x00C1_6170`), as the Xbox emitter does with its own split.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-/// The single-strength emitter's table entry and the emitter in it.
-const SLOT: usize = 0x619_4e18;
-const SINGLE: usize = 0x41c_5e30;
-/// The two-motor emitter and its object's table (as the Xbox emitter uses).
-const DUAL: usize = 0xc1_6170;
-const DUAL_TABLE: usize = 0x65b_4c68;
+use larp_titledb::rvadb::recomp::ps5_rumble::{
+    DUAL_RVA as DUAL, DUAL_TABLE_RVA as DUAL_TABLE, SINGLE_RVA as SINGLE, SLOT_RVA as SLOT,
+};
+use larp_titledb::rvadb::resolve_rva;
 
 type Dual = extern "system" fn(*mut u8, usize, usize);
 
@@ -61,11 +59,11 @@ extern "system" fn single(this: *const u8, arg: usize, sink: usize) {
         let strength = std::ptr::read_unaligned(this.add(0x10) as *const f32);
         let (large, small) = split(strength);
         let mut dual = [0u8; 0x18];
-        dual[..8].copy_from_slice(&(base + DUAL_TABLE).to_le_bytes());
+        dual[..8].copy_from_slice(&resolve_rva(base, DUAL_TABLE).to_le_bytes());
         dual[8..12].copy_from_slice(&std::ptr::read_unaligned(this.add(8) as *const [u8; 4]));
         dual[0x10..0x14].copy_from_slice(&small.to_le_bytes());
         dual[0x14..0x18].copy_from_slice(&large.to_le_bytes());
-        let emit: Dual = std::mem::transmute(base + DUAL);
+        let emit: Dual = std::mem::transmute(resolve_rva(base, DUAL));
         emit(dual.as_mut_ptr(), arg, sink);
     }
 }
@@ -80,10 +78,10 @@ pub unsafe fn install(base: usize, size: usize) {
     if SLOT + 8 > size {
         return;
     }
-    let at = (base + SLOT) as *mut usize;
+    let at = resolve_rva(base, SLOT) as *mut usize;
     // SAFETY: inside the mapped image (checked above); nothing runs yet.
     unsafe {
-        if *at != base + SINGLE {
+        if *at != resolve_rva(base, SINGLE) {
             tracing::warn!(
                 "PS5 rumble curve: not installed, the table entry is not the expected emitter (another build?)"
             );

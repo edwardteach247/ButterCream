@@ -113,7 +113,6 @@ pub(crate) fn asked_budget() -> Option<u64> {
 }
 
 /// Optional system-RAM budget override (`LARP_RAM_BUDGET_MB`) for low-RAM testing/tuning.
-#[allow(dead_code)]
 pub(crate) fn ram_budget_bytes() -> Option<u64> {
     static MB: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
     *MB.get_or_init(|| {
@@ -964,7 +963,11 @@ fn finish_look_refresh(refresh: LookRefresh) {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .observe(s);
             let focused = process_focused_cached(refresh.now_ms);
-            crate::texheap::note_focus_and_pressure_tick(refresh.now_ms, focused, local_75 || shared_75);
+            let tick_ms = crate::host::now_ms();
+            let pressure_75 = local_75 || shared_75;
+            crate::texheap::note_focus_and_pressure_tick(tick_ms, focused, pressure_75);
+            crate::heaps::note_focus_and_pressure_tick(tick_ms, focused, pressure_75);
+            crate::pager::note_focus_and_quiet_tick(tick_ms, focused);
             trim::tick(s);
         }
     }

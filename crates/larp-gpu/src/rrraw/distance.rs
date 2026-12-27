@@ -596,11 +596,11 @@ mod tests {
 
         let cpu_mismatches = AtomicU64::new(0);
         let mut hits = Vec::new();
+        let jitter = Camera::of_bytes(&constants).unwrap().jitter_pixels(render);
         for (view, serial) in [(first, 19), (second, 20)] {
             if view == second {
                 std::mem::swap(&mut f.list, &mut next_list);
             }
-            let jitter = fixture.trace.camera.jitter_pixels(render);
             fixture.trace = take_from(&timeline, view, jitter, &cpu_mismatches).unwrap();
             let slot = fixture.feedback.acquire().unwrap();
             fixture.dispatch_with_slot(&mut f, &pass, jitter, &slot);

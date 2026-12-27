@@ -581,8 +581,6 @@ pub(crate) struct Pending {
     /// Released under memory pressure (`LARP_PIPELINES_RELEASE`): next draw waits
     /// synchronously for the fast disk-blob reload instead of skipping the draw.
     pressed: AtomicBool,
-    /// Last time the cache saw a use outside its own reference (`LARP_MEMORY_EXPERIMENT`).
-    cache_used_ms: AtomicU64,
     /// The frame a draw or dispatch first asked for it in ([`first_ask`]).
     asked: AtomicU64,
     /// It was made with nothing asking for it and released
@@ -592,8 +590,6 @@ pub(crate) struct Pending {
     /// Present in `used-pipelines.txt` from earlier gameplay: load from its
     /// cached blob and keep resident at boot instead of releasing it.
     keep_resident: AtomicBool,
-    /// Part of the minimal base set held before input unlock in `LARP_FAST_PLAY=1`.
-    is_base: AtomicBool,
     /// Deferred by opt-in `LARP_WARM=used|used_only`.
     deferred: AtomicBool,
     /// An in-world wait expired (`01-vodka a40d8cf`): subsequent requests share
@@ -751,22 +747,29 @@ fn keep_used_siblings() -> bool {
     })
 }
 
-/// Selects up to `cap` unique keys from `used-pipelines.txt`.
-/// When `recency` is true (`LARP_PIPE_HITCH_FIX`), preserves the
+/// Selects up to `cap` unique keys from `used-pipelines.txt`, optionally
+/// restricted to keys in `allowed` (e.g. `recent::keep` rolling `LARP_RECENT_RUNS`
+/// filter). When `recency` is true (`LARP_PIPE_HITCH_FIX`), preserves the
 /// most-recently-appended (tail) unique keys so recently played combat,
 /// explosion, and highway PSOs survive 16 GiB RAM caps instead of dropping
 /// arbitrary hex hashes via alphabetical truncation.
-fn cap_used_keys(listed: &str, cap: usize, recency: bool) -> (HashSet<String>, usize, usize) {
+fn cap_used_keys_with_filter(
+    listed: &str,
+    cap: usize,
+    recency: bool,
+    allowed: Option<&HashSet<String>>,
+) -> (HashSet<String>, usize, usize) {
     let listed = listed.strip_prefix('\u{feff}').unwrap_or(listed);
+    let permits = |line: &str| !line.is_empty() && allowed.is_none_or(|set| set.contains(line));
     if cap == 0 {
-        let unique: HashSet<&str> = listed.lines().filter(|l| !l.is_empty()).collect();
+        let unique: HashSet<&str> = listed.lines().filter(|l| permits(l)).collect();
         let total = unique.len();
         return (HashSet::new(), total, total);
     }
     if recency {
         let mut unique: HashSet<&str> = HashSet::new();
         let mut kept: HashSet<String> = HashSet::new();
-        for line in listed.lines().rev().filter(|l| !l.is_empty()) {
+        for line in listed.lines().rev().filter(|l| permits(l)) {
             if unique.insert(line) && kept.len() < cap {
                 kept.insert(line.to_owned());
             }
@@ -775,7 +778,7 @@ fn cap_used_keys(listed: &str, cap: usize, recency: bool) -> (HashSet<String>, u
         let dropped = total.saturating_sub(kept.len());
         return (kept, total, dropped);
     }
-    let mut set: HashSet<String> = listed.lines().filter(|l| !l.is_empty()).map(str::to_owned).collect();
+    let mut set: HashSet<String> = listed.lines().filter(|l| permits(l)).map(str::to_owned).collect();
     let total = set.len();
     if total > cap {
         // Legacy deterministic alphabetical truncation when `LARP_PIPE_HITCH_FIX=0`.
@@ -788,7 +791,13 @@ fn cap_used_keys(listed: &str, cap: usize, recency: bool) -> (HashSet<String>, u
     (set, total, dropped)
 }
 
-/// Keys loaded from `used-pipelines.txt` once at startup (capped at `LARP_KEEP_USED_PSOS`).
+#[cfg_attr(not(test), allow(dead_code))]
+fn cap_used_keys(listed: &str, cap: usize, recency: bool) -> (HashSet<String>, usize, usize) {
+    cap_used_keys_with_filter(listed, cap, recency, None)
+}
+
+/// Keys loaded from `used-pipelines.txt` once at startup (filtered by rolling
+/// `LARP_RECENT_RUNS` via `super::recent::keep` and capped at `LARP_KEEP_USED_PSOS`).
 fn used_at_start() -> &'static HashSet<String> {
     static USED: OnceLock<HashSet<String>> = OnceLock::new();
     USED.get_or_init(|| {
@@ -797,10 +806,22 @@ fn used_at_start() -> &'static HashSet<String> {
             return HashSet::new();
         }
         let recency = pipe_hitch_fix_enabled();
-        let listed = super::blobs::dir()
-            .and_then(|dir| std::fs::read_to_string(dir.join("used-pipelines.txt")).ok())
-            .unwrap_or_default();
-        let (set, raw_len, dropped) = cap_used_keys(&listed, cap, recency);
+        let (listed, recent_allowed) = match super::blobs::dir() {
+            Some(dir) => {
+                let raw = std::fs::read_to_string(dir.join("used-pipelines.txt")).unwrap_or_default();
+                let all: HashSet<String> = raw
+                    .strip_prefix('\u{feff}')
+                    .unwrap_or(&raw)
+                    .lines()
+                    .filter(|l| !l.is_empty())
+                    .map(str::to_owned)
+                    .collect();
+                let allowed = (!all.is_empty()).then(|| super::recent::keep(dir, all));
+                (raw, allowed)
+            }
+            None => (String::new(), None),
+        };
+        let (set, raw_len, dropped) = cap_used_keys_with_filter(&listed, cap, recency, recent_allowed.as_ref());
         if !set.is_empty() {
             tracing::info!(
                 used_keys = set.len(),
@@ -971,11 +992,9 @@ impl Pending {
             last_used: AtomicU64::new(u64::MAX),
             made_seq: AtomicU64::new(0),
             pressed: AtomicBool::new(false),
-            cache_used_ms: AtomicU64::new(0),
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
             keep_resident: AtomicBool::new(keep_resident),
-            is_base: AtomicBool::new(false),
             deferred: AtomicBool::new(false),
             slow: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
@@ -1016,11 +1035,9 @@ impl Pending {
             last_used: AtomicU64::new(u64::MAX),
             made_seq: AtomicU64::new(0),
             pressed: AtomicBool::new(false),
-            cache_used_ms: AtomicU64::new(0),
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
             keep_resident: AtomicBool::new(keep_resident),
-            is_base: AtomicBool::new(false),
             deferred: AtomicBool::new(false),
             slow: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
@@ -1054,11 +1071,9 @@ impl Pending {
             last_used: AtomicU64::new(u64::MAX),
             made_seq: AtomicU64::new(0),
             pressed: AtomicBool::new(false),
-            cache_used_ms: AtomicU64::new(0),
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
             keep_resident: AtomicBool::new(false),
-            is_base: AtomicBool::new(false),
             deferred: AtomicBool::new(false),
             slow: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
@@ -1378,14 +1393,6 @@ impl Pending {
                 asked
             });
         if keep {
-            // Opt-in `CLANCY_MESH_WARM=1` (default OFF): record a never-executed
-            // 1-group `DispatchMesh` on the worker before publishing so driver
-            // first-use mesh finalization does not stall the title thread.
-            if let Some(p) = made.as_ref()
-                && mesh_warm_wanted(p.mesh, on_worker(), HOLD.load(Ordering::Acquire), mesh_warm())
-            {
-                warm_mesh(p);
-            }
             let kept = if compute { &KEPT_COMPUTE } else { &KEPT_FOR_DRAWS };
             kept.fetch_add(u64::from(made.is_some()), Ordering::Relaxed);
             if made.is_some() {
@@ -1543,6 +1550,7 @@ fn inline_key_of<'a>(
     InlineKey::from_hash(key.finalize())
 }
 
+#[cfg(test)]
 pub(crate) fn key_of<'a>(
     shaders: impl Iterator<Item = (&'a str, &'a str)> + Clone,
     graphics: Option<&GraphicsState>,
@@ -1762,29 +1770,394 @@ pub(crate) fn ab_ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     Some(made)
 }
 
-/// `LARP_QUAD_PREWARM` (`20-tequila 856a875`, `W9C-7`): queues quad-mask
-/// variant `q` in the background before the first fade, keeping it resident
-/// once made without ever blocking the calling draw thread.
-pub(crate) fn prewarm(q: &Arc<Pending>) -> bool {
-    if q.base.is_none()
-        || q.made.get().is_some()
-        || q.warmed.load(Ordering::Relaxed)
-        || q.queue_state.load(Ordering::Relaxed) != NOT_QUEUED
-    {
-        return false;
-    }
-    q.keep_resident.store(true, Ordering::Relaxed);
-    queue(q, false)
-}
-
 /// Maximum PSOs queued per shader hash and per streamed chunk call during
 /// `prewarm_for_hashes` so shared uber-shaders never flood compile workers.
 const MAX_STREAM_PREWARM_PER_HASH: usize = 32;
 const MAX_STREAM_PREWARM_PER_CALL: usize = 64;
+/// Bounded cap on extra resident graphics PSOs promoted by predictive stream-ahead
+/// prewarming so roaming across the entire map never overflows VRAM or driver heaps.
+const STREAM_PREWARM_RESIDENT_CAP: u64 = 1_024;
+const STREAM_PREWARM_MIN_FREE_RAM: u64 = 3 << 30;
 
 static STREAM_PREWARM_CHUNKS: AtomicU64 = AtomicU64::new(0);
 static STREAM_PREWARM_HASHES: AtomicU64 = AtomicU64::new(0);
 static STREAM_PREWARM_QUEUED: AtomicU64 = AtomicU64::new(0);
+static STREAM_PREWARM_MATERIALIZED: AtomicU64 = AtomicU64::new(0);
+static STREAM_PREWARM_RESIDENT: AtomicU64 = AtomicU64::new(0);
+static STREAM_PREWARM_SKIPPED_BUDGET: AtomicU64 = AtomicU64::new(0);
+static STREAM_PREWARM_LAST_LOG: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StreamPrewarmAction {
+    /// Do not queue (already cached on disk with no resident budget, or missing required blob).
+    Skip,
+    /// Promote `keep_resident` / clear `lazy` so `Pending::make()` actually loads & keeps `p.made`
+    /// instead of hitting `manifest_skip` / releasing immediately.
+    QueueResident,
+    /// Resident budget full on an uncached PSO: still compile to disk ahead of frustum entry.
+    QueueDiskWarm,
+}
+
+#[inline]
+fn classify_stream_prewarm_action(
+    is_compute: bool,
+    is_lazy: bool,
+    has_blob: bool,
+    already_resident: bool,
+    allow_resident: bool,
+    require_blob: bool,
+) -> StreamPrewarmAction {
+    if require_blob && !has_blob {
+        return StreamPrewarmAction::Skip;
+    }
+    if already_resident {
+        return StreamPrewarmAction::QueueResident;
+    }
+    if is_compute {
+        if has_blob {
+            if is_lazy && !allow_resident {
+                StreamPrewarmAction::Skip
+            } else {
+                StreamPrewarmAction::QueueResident
+            }
+        } else if allow_resident {
+            StreamPrewarmAction::QueueResident
+        } else {
+            StreamPrewarmAction::QueueDiskWarm
+        }
+    } else if has_blob {
+        // Without `keep_resident = true`, `Pending::make()` treats an unasked graphics
+        // PSO with an existing disk blob as `warming=true` and `manifest_skip`s it (no-op).
+        if allow_resident {
+            StreamPrewarmAction::QueueResident
+        } else {
+            StreamPrewarmAction::Skip
+        }
+    } else if allow_resident {
+        StreamPrewarmAction::QueueResident
+    } else {
+        StreamPrewarmAction::QueueDiskWarm
+    }
+}
+
+#[inline]
+fn stream_prewarm_can_keep_resident_for(
+    offline: bool,
+    card_stopped: bool,
+    card_allows: bool,
+    nv_heap_mb: Option<u32>,
+    avail_ram: Option<u64>,
+    current_resident: u64,
+) -> bool {
+    if offline
+        || card_stopped
+        || !card_allows
+        || nv_heap_mb.is_some_and(|mb| mb <= NV_SHADER_HEAP_COMPACT_MAX_MB)
+        || avail_ram.is_some_and(|avail| avail < STREAM_PREWARM_MIN_FREE_RAM)
+    {
+        return false;
+    }
+    current_resident < STREAM_PREWARM_RESIDENT_CAP
+}
+
+fn stream_prewarm_can_keep_resident() -> bool {
+    stream_prewarm_can_keep_resident_for(
+        OFFLINE_PRECOMPILE.load(Ordering::Relaxed),
+        PRELOAD_CARD.is_stopped(),
+        preload_card_allows(),
+        nv_shader_heap_mb(),
+        crate::host::available_physical_ram(),
+        STREAM_PREWARM_RESIDENT.load(Ordering::Relaxed),
+    )
+}
+
+fn try_reserve_stream_prewarm_resident() -> bool {
+    STREAM_PREWARM_RESIDENT
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+            (cur < STREAM_PREWARM_RESIDENT_CAP).then_some(cur + 1)
+        })
+        .is_ok()
+}
+
+/// Validates and prepares a candidate PSO for stream-ahead queuing so `Pending::make()`
+/// genuinely loads cached blobs into `p.made` (avoiding `manifest_skip` no-ops) while
+/// respecting VRAM, RAM, and NVIDIA `<= 512 MiB` shader-heap limits.
+fn prepare_stream_prewarm_candidate(p: &Pending, require_blob: bool) -> bool {
+    if p.made.get().is_some()
+        || p.queue_state.load(Ordering::Relaxed) != NOT_QUEUED
+        || p.shaders.is_empty()
+        || is_bad_key(p.key())
+        || crashed::is_listed(p.key())
+        || super::skipped_shader(&p.shaders).is_some()
+    {
+        return false;
+    }
+    let blob = has_blob(p);
+    let is_compute = p.computes();
+    let is_lazy = p.lazy.load(Ordering::Relaxed);
+    let already_resident = if is_compute {
+        !is_lazy && keep_compute(p.key())
+    } else {
+        p.keep_resident.load(Ordering::Relaxed)
+    };
+    let allow_resident = already_resident || stream_prewarm_can_keep_resident();
+    match classify_stream_prewarm_action(
+        is_compute,
+        is_lazy,
+        blob,
+        already_resident,
+        allow_resident,
+        require_blob,
+    ) {
+        StreamPrewarmAction::Skip => {
+            if blob && !already_resident && !allow_resident {
+                STREAM_PREWARM_SKIPPED_BUDGET.fetch_add(1, Ordering::Relaxed);
+            }
+            false
+        }
+        StreamPrewarmAction::QueueResident => {
+            if !is_compute && !already_resident {
+                if try_reserve_stream_prewarm_resident() {
+                    p.keep_resident.store(true, Ordering::Relaxed);
+                } else {
+                    STREAM_PREWARM_SKIPPED_BUDGET.fetch_add(1, Ordering::Relaxed);
+                    if blob || require_blob {
+                        return false;
+                    }
+                }
+            } else if is_compute && is_lazy {
+                p.lazy.store(false, Ordering::Relaxed);
+            }
+            p.warmed.store(false, Ordering::Relaxed);
+            p.deferred.store(false, Ordering::Relaxed);
+            true
+        }
+        StreamPrewarmAction::QueueDiskWarm => {
+            p.warmed.store(false, Ordering::Relaxed);
+            p.deferred.store(false, Ordering::Relaxed);
+            true
+        }
+    }
+}
+
+/// Lightweight byte-offset catalog installed once during `listed()` so predictive
+/// stream-prewarm can materialize un-warmed PSOs missing from `SHARED` (especially
+/// under `LARP_WARM=used_only`) via bounded `seek_read` without keeping any Windows
+/// file mapping open across `created::save()`.
+struct StreamPrewarmCatalog {
+    pipes_path: Arc<std::path::Path>,
+    shaders_path: Arc<std::path::Path>,
+    pipe_offsets: crate::host::FastMap<[u8; 16], (u64, u32)>,
+    shader_offsets: crate::host::FastMap<u64, ([u8; 32], u64, u32, bool)>,
+}
+
+static STREAM_PREWARM_CATALOG: OnceLock<StreamPrewarmCatalog> = OnceLock::new();
+
+fn install_stream_prewarm_catalog(
+    pipes_path: Option<Arc<std::path::Path>>,
+    shaders_path: Option<Arc<std::path::Path>>,
+    pipe_idx: &super::created::PipelineIndex,
+    shd_idx: &super::created::ShaderIndex,
+) {
+    let (Some(pipes_path), Some(shaders_path)) = (pipes_path, shaders_path) else {
+        return;
+    };
+    if pipe_idx.entries.is_empty() || shd_idx.entries.is_empty() {
+        return;
+    }
+    let mut pipe_offsets =
+        crate::host::FastMap::with_capacity_and_hasher(pipe_idx.entries.len(), Default::default());
+    for e in &pipe_idx.entries {
+        pipe_offsets.entry(e.pipeline_key).or_insert((e.offset, e.len));
+    }
+    let mut shader_offsets =
+        crate::host::FastMap::with_capacity_and_hasher(shd_idx.entries.len(), Default::default());
+    for e in &shd_idx.entries {
+        shader_offsets
+            .entry(e.short_hash)
+            .or_insert((e.full_blake3, e.offset, e.len, e.is_cull_pixel()));
+    }
+    let pipes_n = pipe_offsets.len();
+    let shaders_n = shader_offsets.len();
+    if STREAM_PREWARM_CATALOG
+        .set(StreamPrewarmCatalog { pipes_path, shaders_path, pipe_offsets, shader_offsets })
+        .is_ok()
+    {
+        tracing::debug!(
+            pipes = pipes_n,
+            shaders = shaders_n,
+            "pipelines: stream_prewarm byte-offset catalog installed (zero open mappings)"
+        );
+    }
+}
+
+fn seek_read_exact(file: &std::fs::File, offset: u64, buf: &mut [u8]) -> bool {
+    use std::os::windows::fs::FileExt;
+    let mut done = 0usize;
+    while done < buf.len() {
+        match file.seek_read(&mut buf[done..], offset + done as u64) {
+            Ok(0) | Err(_) => return false,
+            Ok(n) => done += n,
+        }
+    }
+    true
+}
+
+/// Materializes un-warmed catalog PSOs for `keys` via targeted `seek_read`s against
+/// `created-pipelines.bin` + `created-shaders.bin` (never holds open file mappings).
+fn materialize_catalog_keys(catalog: &StreamPrewarmCatalog, keys: &[[u8; 16]]) -> Vec<Pending> {
+    if keys.is_empty() {
+        return Vec::new();
+    }
+    let Ok(pipe_file) = std::fs::File::open(&catalog.pipes_path) else {
+        return Vec::new();
+    };
+    let Ok(shd_file) = std::fs::File::open(&catalog.shaders_path) else {
+        return Vec::new();
+    };
+    let mut pipe_buf = Vec::new();
+    let mut shd_buf = Vec::new();
+    let mut shader_cache: crate::host::FastMap<(&'static str, u64), Arc<Shader>> =
+        crate::host::FastMap::default();
+    let mut out = Vec::with_capacity(keys.len());
+    for &key in keys {
+        let Some(&(offset, len)) = catalog.pipe_offsets.get(&key) else {
+            continue;
+        };
+        let len = len as usize;
+        if len == 0 || len > 16 << 20 {
+            continue;
+        }
+        pipe_buf.resize(len, 0);
+        if !seek_read_exact(&pipe_file, offset, &mut pipe_buf) {
+            continue;
+        }
+        let Some(listed) = super::created::prepare_listed_body(&pipe_buf) else {
+            continue;
+        };
+        let mut shaders = Vec::with_capacity(listed.shaders_slice().len());
+        let mut ok = true;
+        for &(stage, short_hash) in listed.shaders_slice() {
+            if let Some(cached) = shader_cache.get(&(stage, short_hash)) {
+                shaders.push(Arc::clone(cached));
+                continue;
+            }
+            let Some(&(full_blake3, s_off, s_len, is_cull)) = catalog.shader_offsets.get(&short_hash)
+            else {
+                ok = false;
+                break;
+            };
+            let s_len = s_len as usize;
+            if s_len == 0 || s_len > 32 << 20 {
+                ok = false;
+                break;
+            }
+            shd_buf.resize(s_len, 0);
+            if !seek_read_exact(&shd_file, s_off, &mut shd_buf) {
+                ok = false;
+                break;
+            }
+            let backing = Some((Arc::clone(&catalog.shaders_path), s_off));
+            let known_cull = (stage == "pixel").then_some(is_cull);
+            let shader = super::shader_hashed_backed_with_cull(
+                stage,
+                &shd_buf,
+                blake3::Hash::from_bytes(full_blake3),
+                backing,
+                known_cull,
+            );
+            shader_cache.insert((stage, short_hash), Arc::clone(&shader));
+            shaders.push(shader);
+        }
+        if !ok || shaders.is_empty() {
+            continue;
+        }
+        out.push(Pending::new_with_key(shaders, listed.graphics(), key));
+    }
+    out
+}
+
+fn note_stream_prewarm_queued(added: u64, materialized: u64) {
+    if materialized > 0 {
+        STREAM_PREWARM_MATERIALIZED.fetch_add(materialized, Ordering::Relaxed);
+    }
+    if added == 0 {
+        return;
+    }
+    let total = STREAM_PREWARM_QUEUED.fetch_add(added, Ordering::Relaxed) + added;
+    let last = STREAM_PREWARM_LAST_LOG.load(Ordering::Relaxed);
+    if (total == added || total.saturating_sub(last) >= 64)
+        && STREAM_PREWARM_LAST_LOG
+            .compare_exchange(last, total, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    {
+        tracing::info!(
+            stream_prewarm_chunks = STREAM_PREWARM_CHUNKS.load(Ordering::Relaxed),
+            stream_prewarm_hashes = STREAM_PREWARM_HASHES.load(Ordering::Relaxed),
+            stream_prewarm_queued = total,
+            stream_prewarm_materialized = STREAM_PREWARM_MATERIALIZED.load(Ordering::Relaxed),
+            stream_prewarm_resident = STREAM_PREWARM_RESIDENT.load(Ordering::Relaxed),
+            stream_prewarm_skipped_budget = STREAM_PREWARM_SKIPPED_BUDGET.load(Ordering::Relaxed),
+            "pipelines: stream_prewarm progress"
+        );
+    }
+}
+
+fn run_stream_prewarm_materialization(keys: Vec<[u8; 16]>, require_blob: bool) {
+    if HOLD.load(Ordering::Acquire) || keys.is_empty() {
+        return;
+    }
+    let Some(catalog) = STREAM_PREWARM_CATALOG.get() else {
+        return;
+    };
+    let built = materialize_catalog_keys(catalog, &keys);
+    let mat_count = built.len() as u64;
+    if built.is_empty() {
+        return;
+    }
+    let mut to_queue = Vec::with_capacity(built.len());
+    for pending in built {
+        let p = shared(pending);
+        if prepare_stream_prewarm_candidate(&p, require_blob) {
+            to_queue.push(p);
+        }
+    }
+    if to_queue.is_empty() {
+        if mat_count > 0 {
+            STREAM_PREWARM_MATERIALIZED.fetch_add(mat_count, Ordering::Relaxed);
+        }
+        return;
+    }
+    let (added, _, _) = start_priority_batch_counted(&to_queue, QUEUED);
+    note_stream_prewarm_queued(added, mat_count);
+}
+
+fn dispatch_stream_prewarm_missing(keys: Vec<[u8; 16]>, require_blob: bool) {
+    if keys.is_empty() || STREAM_PREWARM_CATALOG.get().is_none() {
+        return;
+    }
+    if crate::gpu_decomp::global_pool::is_installed() {
+        let _ = crate::gpu_decomp::global_pool::submit_bg(move || {
+            run_stream_prewarm_materialization(keys, require_blob);
+        });
+        return;
+    }
+    static WORKER_TX: OnceLock<Option<std::sync::mpsc::SyncSender<(Vec<[u8; 16]>, bool)>>> = OnceLock::new();
+    let tx = WORKER_TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<(Vec<[u8; 16]>, bool)>(32);
+        let spawned = std::thread::Builder::new()
+            .name("larp-stream-prewarm".into())
+            .spawn(move || {
+                while let Ok((batch, req_blob)) = rx.recv() {
+                    run_stream_prewarm_materialization(batch, req_blob);
+                }
+            });
+        spawned.ok().map(|_| tx)
+    });
+    if let Some(tx) = tx.as_ref() {
+        let _ = tx.try_send((keys, require_blob));
+    }
+}
 
 fn stream_prewarm_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -1796,11 +2169,14 @@ fn stream_prewarm_enabled() -> bool {
     })
 }
 
-pub(super) fn stream_prewarm_stats() -> (u64, u64, u64) {
+pub(super) fn stream_prewarm_stats_full() -> (u64, u64, u64, u64, u64, u64) {
     (
         STREAM_PREWARM_CHUNKS.load(Ordering::Relaxed),
         STREAM_PREWARM_HASHES.load(Ordering::Relaxed),
         STREAM_PREWARM_QUEUED.load(Ordering::Relaxed),
+        STREAM_PREWARM_MATERIALIZED.load(Ordering::Relaxed),
+        STREAM_PREWARM_RESIDENT.load(Ordering::Relaxed),
+        STREAM_PREWARM_SKIPPED_BUDGET.load(Ordering::Relaxed),
     )
 }
 
@@ -1812,6 +2188,33 @@ struct ShaderReverseIndex {
 impl ShaderReverseIndex {
     fn from_map(map: crate::host::FastMap<u64, Vec<[u8; 16]>>) -> Self {
         Self { map, queued_seen: crate::host::FastSet::default() }
+    }
+
+    fn merge_map(&mut self, map: crate::host::FastMap<u64, Vec<[u8; 16]>>) {
+        for (hash, keys) in map {
+            match self.map.entry(hash) {
+                std::collections::hash_map::Entry::Vacant(v) => {
+                    v.insert(keys);
+                }
+                std::collections::hash_map::Entry::Occupied(mut o) => {
+                    let bucket = o.get_mut();
+                    for key in keys {
+                        if bucket.last() != Some(&key) && !bucket.contains(&key) {
+                            bucket.push(key);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn has_pipeline(&self, key: [u8; 16], shaders: &[Arc<Shader>]) -> bool {
+        shaders.iter().all(|shader| {
+            let Ok(hash) = u64::from_str_radix(&shader.hash, 16) else {
+                return true;
+            };
+            self.map.get(&hash).is_some_and(|bucket| bucket.contains(&key))
+        })
     }
 
     fn insert_pipeline(&mut self, key: [u8; 16], shaders: &[Arc<Shader>]) {
@@ -1864,29 +2267,54 @@ impl ShaderReverseIndex {
 
 static STREAM_REVERSE_INDEX: OnceLock<std::sync::RwLock<ShaderReverseIndex>> = OnceLock::new();
 
+fn stream_reverse_index() -> &'static std::sync::RwLock<ShaderReverseIndex> {
+    STREAM_REVERSE_INDEX.get_or_init(|| {
+        std::sync::RwLock::new(ShaderReverseIndex::from_map(crate::host::FastMap::default()))
+    })
+}
+
 fn install_stream_reverse_index(map: crate::host::FastMap<u64, Vec<[u8; 16]>>) {
-    let _ = STREAM_REVERSE_INDEX.set(std::sync::RwLock::new(ShaderReverseIndex::from_map(map)));
+    stream_reverse_index()
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .merge_map(map);
 }
 
 fn record_stream_reverse_index(p: &Pending) {
-    if let Some(rev) = STREAM_REVERSE_INDEX.get()
-        && let Ok(mut guard) = rev.try_write()
-    {
-        guard.insert_pipeline(p.key_raw(), &p.shaders);
+    if !stream_prewarm_enabled() || p.shaders.is_empty() {
+        return;
     }
+    let rev = stream_reverse_index();
+    let key = p.key_raw();
+    if rev
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .has_pipeline(key, &p.shaders)
+    {
+        return;
+    }
+    rev.write()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert_pipeline(key, &p.shaders);
 }
 
 /// Pre-warms cached-blob (`has_blob`) sibling PSOs referencing unseen draw
 /// shader hashes (`B2`, `FN2-GFX.4` Part 2) on background workers at `QUEUED`
-/// priority so newly streamed highway/district shader families warm before the
-/// camera pans onto their other permutations (zero cold compiles).
+/// priority with `keep_resident` promotion so newly streamed highway/district
+/// shader families load into `p.made` before the camera pans onto their other
+/// permutations (zero cold compiles, zero `manifest_skip` no-ops).
+///
+/// Under `LARP_WARM=used_only`, un-warmed sibling PSOs are not yet in `SHARED`;
+/// missing keys are materialized off-thread via [`StreamPrewarmCatalog`].
 fn prewarm_cached_siblings_for_hashes(hashes: &[u64]) -> usize {
-    if !stream_prewarm_enabled() || hashes.is_empty() || HOLD.load(Ordering::Acquire) {
+    if !stream_prewarm_enabled()
+        || hashes.is_empty()
+        || HOLD.load(Ordering::Acquire)
+        || !stream_prewarm_can_keep_resident()
+    {
         return 0;
     }
-    let Some(rev) = STREAM_REVERSE_INDEX.get() else {
-        return 0;
-    };
+    let rev = stream_reverse_index();
     let candidate_keys = {
         let mut guard = rev.write().unwrap_or_else(|e| e.into_inner());
         guard.collect_candidates(
@@ -1899,38 +2327,44 @@ fn prewarm_cached_siblings_for_hashes(hashes: &[u64]) -> usize {
     if candidate_keys.is_empty() {
         return 0;
     }
-    let candidates: Vec<Arc<Pending>> = {
-        let shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(map) = shared.as_ref() else {
-            return 0;
-        };
-        candidate_keys
-            .into_iter()
-            .filter_map(|key| {
-                let p = map.get(&key)?;
-                if p.made.get().is_some()
-                    || p.warmed.load(Ordering::Relaxed)
-                    || p.queue_state.load(Ordering::Relaxed) != NOT_QUEUED
-                    || p.shaders.is_empty()
-                    || super::skipped_shader(&p.shaders).is_some()
+    let mut in_shared: Vec<Arc<Pending>> = Vec::new();
+    let mut missing: Vec<[u8; 16]> = Vec::new();
+    {
+        let shared_guard = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+        let map = shared_guard.as_ref();
+        for key in candidate_keys {
+            if let Some(p) = map.and_then(|m| m.get(&key)) {
+                if p.made.get().is_none()
+                    && p.queue_state.load(Ordering::Relaxed) == NOT_QUEUED
+                    && !p.shaders.is_empty()
                 {
-                    return None;
+                    in_shared.push(Arc::clone(p));
                 }
-                Some(Arc::clone(p))
-            })
-            .collect()
-    };
-    let to_queue: Vec<Arc<Pending>> = candidates.into_iter().filter(|p| has_blob(p)).collect();
-    if to_queue.is_empty() {
+            } else {
+                missing.push(key);
+            }
+        }
+    }
+    let to_queue: Vec<Arc<Pending>> = in_shared
+        .into_iter()
+        .filter(|p| prepare_stream_prewarm_candidate(p, true))
+        .collect();
+    let dispatch_missing = !missing.is_empty() && stream_prewarm_can_keep_resident();
+    if to_queue.is_empty() && !dispatch_missing {
         return 0;
     }
     STREAM_PREWARM_CHUNKS.fetch_add(1, Ordering::Relaxed);
     STREAM_PREWARM_HASHES.fetch_add(hashes.len() as u64, Ordering::Relaxed);
-    let (added, _, _) = start_priority_batch_counted(&to_queue, QUEUED);
-    if added > 0 {
-        STREAM_PREWARM_QUEUED.fetch_add(added, Ordering::Relaxed);
+    let mut added_now = 0u64;
+    if !to_queue.is_empty() {
+        let (added, _, _) = start_priority_batch_counted(&to_queue, QUEUED);
+        added_now = added;
+        note_stream_prewarm_queued(added, 0);
     }
-    added as usize
+    if dispatch_missing {
+        dispatch_stream_prewarm_missing(missing, true);
+    }
+    added_now as usize
 }
 
 fn maybe_prewarm_draw_shaders(p: &Pending) {
@@ -1959,66 +2393,82 @@ fn maybe_prewarm_draw_shaders(p: &Pending) {
 /// Predictive stream-ahead PSO prewarm (`FN2-GFX.4`, default ON;
 /// `LARP_STREAM_PREWARM=0` disables): looks up un-warmed PSOs referencing
 /// `hashes` in the `created.rs` + live `SHARED` shader-to-PSO reverse index,
-/// deduplicating against `manifest.rs` and already-made/queued PSOs, then
-/// queues survivors off-thread to compile workers at `QUEUED` priority.
+/// materializing catalog PSOs absent from `SHARED` (under `LARP_WARM=used_only`)
+/// off-thread via [`StreamPrewarmCatalog`], promoting `keep_resident` within
+/// [`STREAM_PREWARM_RESIDENT_CAP`] so cached blobs actually load into `p.made`
+/// ahead of frustum entry, and queueing uncached compiles at `QUEUED` priority.
 pub fn prewarm_for_hashes(hashes: &[u64]) -> usize {
+    prewarm_for_hashes_excluding(hashes, None)
+}
+
+fn prewarm_for_hashes_excluding(hashes: &[u64], exclude_key: Option<[u8; 16]>) -> usize {
     if !stream_prewarm_enabled() || hashes.is_empty() || HOLD.load(Ordering::Acquire) {
         return 0;
     }
-    let Some(rev) = STREAM_REVERSE_INDEX.get() else {
-        return 0;
-    };
+    let rev = stream_reverse_index();
     let candidate_keys = {
         let mut guard = rev.write().unwrap_or_else(|e| e.into_inner());
         guard.collect_candidates(
             hashes,
             MAX_STREAM_PREWARM_PER_HASH,
             MAX_STREAM_PREWARM_PER_CALL,
-            super::manifest::has_entry,
+            |k| exclude_key.is_some_and(|ex| *k == ex),
         )
     };
     if candidate_keys.is_empty() {
         return 0;
     }
-    let to_queue: Vec<Arc<Pending>> = {
-        let shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(map) = shared.as_ref() else {
-            return 0;
-        };
-        candidate_keys
-            .into_iter()
-            .filter_map(|key| {
-                let p = map.get(&key)?;
-                if p.made.get().is_some()
-                    || p.warmed.load(Ordering::Relaxed)
-                    || p.queue_state.load(Ordering::Relaxed) != NOT_QUEUED
-                    || p.shaders.is_empty()
-                    || super::skipped_shader(&p.shaders).is_some()
+    let mut in_shared: Vec<Arc<Pending>> = Vec::new();
+    let mut missing: Vec<[u8; 16]> = Vec::new();
+    {
+        let shared_guard = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+        let map = shared_guard.as_ref();
+        for key in candidate_keys {
+            if let Some(p) = map.and_then(|m| m.get(&key)) {
+                if p.made.get().is_none()
+                    && p.queue_state.load(Ordering::Relaxed) == NOT_QUEUED
+                    && !p.shaders.is_empty()
                 {
-                    return None;
+                    in_shared.push(Arc::clone(p));
                 }
-                Some(Arc::clone(p))
-            })
-            .collect()
-    };
-    if to_queue.is_empty() {
+            } else {
+                missing.push(key);
+            }
+        }
+    }
+    let to_queue: Vec<Arc<Pending>> = in_shared
+        .into_iter()
+        .filter(|p| prepare_stream_prewarm_candidate(p, false))
+        .collect();
+    if to_queue.is_empty() && missing.is_empty() {
         return 0;
     }
     STREAM_PREWARM_CHUNKS.fetch_add(1, Ordering::Relaxed);
     STREAM_PREWARM_HASHES.fetch_add(hashes.len() as u64, Ordering::Relaxed);
-    let (added, _, _) = start_priority_batch_counted(&to_queue, QUEUED);
-    if added > 0 {
-        STREAM_PREWARM_QUEUED.fetch_add(added, Ordering::Relaxed);
+    let mut added_now = 0u64;
+    if !to_queue.is_empty() {
+        let (added, _, _) = start_priority_batch_counted(&to_queue, QUEUED);
+        added_now = added;
+        note_stream_prewarm_queued(added, 0);
     }
-    added as usize
+    if !missing.is_empty() {
+        dispatch_stream_prewarm_missing(missing, false);
+    }
+    added_now as usize
 }
 
 /// Predictive stream-ahead PSO pre-warm queue entry (`FN2-GFX.4` Part 2).
 /// Triggered when streamed shader/drawable groups register (`created::note`,
 /// `recent::note_used`, or streamed `dstorage` chunks) so un-warmed PSOs compile
-/// off-thread at `QUEUED` priority before frustum entry.
+/// or load from cached blobs off-thread at `QUEUED` priority before frustum entry.
 pub fn queue_stream_prewarm(hashes: &[u64]) -> usize {
-    prewarm_for_hashes(hashes)
+    prewarm_for_hashes_excluding(hashes, None)
+}
+
+/// Like [`queue_stream_prewarm`], excluding `exclude_key` (used by `created::note`
+/// right before `make::created` inserts that same pipeline into `SHARED`).
+pub(crate) fn queue_stream_prewarm_excluding(hashes: &[u64], exclude_key: Option<[u8; 16]>) -> usize {
+    prewarm_for_hashes_excluding(hashes, exclude_key)
 }
 
 /// Resolves graphics shader hashes from newly drawn pipeline keys (`recent::note_used`)
@@ -2338,135 +2788,8 @@ fn ready_slow(p: &Arc<Pending>) -> Option<&HostPipeline> {
     p.made.get()?.as_ref()
 }
 
-/// Opt-in `CLANCY_MESH_WARM=1` (STRICTLY default OFF!): records a newly built
-/// in-play mesh PSO once into a never-executed worker command list before
-/// publishing (`47-clancy-larp f3a455a`).
-fn parse_mesh_warm(raw: Option<&str>) -> bool {
-    matches!(
-        raw.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
-        Some("1" | "on" | "true" | "yes")
-    )
-}
-
-fn mesh_warm() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = parse_mesh_warm(std::env::var("CLANCY_MESH_WARM").ok().as_deref());
-        if on {
-            tracing::info!("pipelines: opt-in worker mesh PSO warm-record enabled (CLANCY_MESH_WARM=1)");
-        }
-        on
-    })
-}
-
-fn mesh_warm_wanted(is_mesh: bool, worker: bool, in_hold: bool, enabled: bool) -> bool {
-    is_mesh && worker && !in_hold && enabled
-}
-
 fn on_worker() -> bool {
     WORKER_SLOT.try_with(|s| s.get() < MAX_SLOTS).unwrap_or(false)
-}
-
-struct WarmList {
-    list: windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList6,
-    heaps: [Option<windows::Win32::Graphics::Direct3D12::ID3D12DescriptorHeap>; 2],
-}
-
-impl WarmList {
-    fn new(
-        device: &windows::Win32::Graphics::Direct3D12::ID3D12Device,
-    ) -> windows::core::Result<(crate::allocators::Lease, Self)> {
-        use windows::Win32::Graphics::Direct3D12::*;
-        use windows::core::Interface;
-        let make_heap = |ty| -> windows::core::Result<ID3D12DescriptorHeap> {
-            let desc = D3D12_DESCRIPTOR_HEAP_DESC {
-                Type: ty,
-                NumDescriptors: 1,
-                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
-                NodeMask: 0,
-            };
-            // SAFETY: valid 1-descriptor shader-visible heap desc.
-            unsafe { device.CreateDescriptorHeap(&desc) }
-        };
-        let heaps = [
-            Some(make_heap(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)?),
-            Some(make_heap(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER)?),
-        ];
-        let (lease, list) = crate::allocators::create(crate::allocators::DIRECT, device)?;
-        match list.cast::<ID3D12GraphicsCommandList6>() {
-            Ok(list6) => Ok((lease, WarmList { list: list6, heaps })),
-            Err(e) => {
-                // SAFETY: our own open list closed without recording.
-                let _ = unsafe { list.Close() };
-                lease.closed();
-                Err(e)
-            }
-        }
-    }
-}
-
-thread_local! {
-    static WARM_LIST: std::cell::RefCell<Option<WarmList>> = const { std::cell::RefCell::new(None) };
-}
-
-static MESH_WARMED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
-
-fn warm_mesh(p: &HostPipeline) {
-    let Some(host) = crate::host::host() else { return };
-    let began = Instant::now();
-    let warmed = WARM_LIST
-        .try_with(|slot| {
-            let mut slot = slot.borrow_mut();
-            let opened = match slot.take() {
-                Some(warm) => {
-                    use windows::core::Interface;
-                    warm.list
-                        .cast::<windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList>()
-                        .and_then(|list| crate::allocators::open(crate::allocators::DIRECT, &list))
-                        .map(|lease| (lease, warm))
-                }
-                None => WarmList::new(&host.device),
-            };
-            let (lease, warm) = match opened {
-                Ok(opened) => opened,
-                Err(e) => {
-                    tracing::debug!(error = %e, "pipelines: no list to warm-record mesh pipeline");
-                    return false;
-                }
-            };
-            // SAFETY: worker-local open list closed immediately and never executed;
-            // heaps, root signature, and PSO are live for the duration.
-            let closed = unsafe {
-                warm.list.SetDescriptorHeaps(&warm.heaps);
-                warm.list.SetGraphicsRootSignature(&p.root);
-                warm.list.SetPipelineState(&p.pso);
-                warm.list.DispatchMesh(1, 1, 1);
-                warm.list.Close()
-            };
-            lease.closed();
-            drop(lease);
-            if let Err(e) = closed {
-                tracing::debug!(error = %e, "pipelines: warm-record mesh list failed to close");
-                return false;
-            }
-            *slot = Some(warm);
-            true
-        })
-        .unwrap_or(false);
-    if !warmed {
-        return;
-    }
-    let us = u64::try_from(began.elapsed().as_micros()).unwrap_or(u64::MAX);
-    let n = MESH_WARMED[0].fetch_add(1, Ordering::Relaxed) + 1;
-    let total = MESH_WARMED[1].fetch_add(us, Ordering::Relaxed) + us;
-    if n <= 8 || n.is_power_of_two() || us >= 100_000 {
-        tracing::info!(
-            warmed = n,
-            this_ms = us / 1000,
-            ms_so_far = total / 1000,
-            "pipelines: opt-in worker mesh PSO warm-record complete (CLANCY_MESH_WARM)"
-        );
-    }
 }
 
 /// Legacy bounded wait (`V5-A4`) retained for `LARP_PSO_URGENT_FIX=0`.
@@ -3693,73 +4016,6 @@ fn ab_key(key: &str) -> InlineKey {
     InlineKey::from_hash(h.finalize())
 }
 
-/// Ephemeral runtime swap decision for opt-in `LARP_PURE_RT_WATER=1` (`PEG-24`).
-/// Default OFF; never alters on-disk shader-cache ABI or `larp_shader::SWITCHES`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum PureRtWaterAction {
-    PassThrough,
-    SwapToWaterRt,
-    GuardWaterRayCull,
-}
-
-fn parse_pure_rt_water(val: Option<&str>) -> bool {
-    matches!(
-        val.map(str::trim).map(str::to_ascii_lowercase).as_deref(),
-        Some("1" | "true" | "on")
-    )
-}
-
-/// Opt-in `LARP_PURE_RT_WATER=1` (default OFF): ephemeral zero-cache-bust water
-/// RT swap (`11276d0c*` -> `049459e0*`) with `03e3e267*` `ud[6] == 2` guard.
-#[inline]
-pub(crate) fn pure_rt_water_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = parse_pure_rt_water(std::env::var("LARP_PURE_RT_WATER").ok().as_deref());
-        if on {
-            tracing::info!(
-                "pure RT water: LARP_PURE_RT_WATER=1 enabled (ephemeral runtime swap 11276d0c* -> 049459e0*; 03e3e267* ud[6]==2 guard)"
-            );
-        }
-        on
-    })
-}
-
-/// Evaluates the ephemeral `PureRtWater` decision without touching disk caches.
-/// Default OFF is always [`PureRtWaterAction::PassThrough`]; `SwapToWaterRt` fails
-/// closed when the target `049459e0*` pipeline is not ready; `GuardWaterRayCull`
-/// triggers strictly for `03e3e267*` with `ud[6] == Some(2)` (water layer).
-#[inline]
-pub(crate) fn pure_rt_water_action(
-    enabled: bool,
-    role: super::host::PureRtWaterRole,
-    ud6: Option<u32>,
-    target_ready: bool,
-) -> PureRtWaterAction {
-    if !enabled {
-        return PureRtWaterAction::PassThrough;
-    }
-    match role {
-        super::host::PureRtWaterRole::WaterSsr if target_ready => PureRtWaterAction::SwapToWaterRt,
-        super::host::PureRtWaterRole::RayBudgetCull if ud6 == Some(2) => {
-            PureRtWaterAction::GuardWaterRayCull
-        }
-        _ => PureRtWaterAction::PassThrough,
-    }
-}
-
-static PURE_RT_WATER_TARGET: OnceLock<Arc<Pending>> = OnceLock::new();
-
-/// Returns the ready ephemeral target pipeline (`049459e0*`) when `LARP_PURE_RT_WATER=1`
-/// and the title has loaded it; queues it non-blockingly if unmade and fails closed to `None`.
-#[inline]
-pub(crate) fn pure_rt_water_target() -> Option<&'static HostPipeline> {
-    if !pure_rt_water_enabled() {
-        return None;
-    }
-    ab_ready(PURE_RT_WATER_TARGET.get()?)
-}
-
 /// Title pipelines by key: the title's creation of one the list named
 /// gets the one queued or made already, and so does a second creation of
 /// the same.
@@ -3773,21 +4029,10 @@ pub(crate) fn shared(p: Pending) -> Arc<Pending> {
         let key = p.key.raw();
         let inserted = !map.contains_key(&key);
         let p = map.entry(key).or_insert_with(|| Arc::new(p));
-        if crate::perf_flags::memory_experiment() {
-            p.cache_used_ms.store(crate::host::now_ms(), Ordering::Relaxed);
-        }
         (p.clone(), inserted)
     };
     if inserted {
         record_stream_reverse_index(&p);
-    }
-    if pure_rt_water_enabled()
-        && p.computes()
-        && p.shaders
-            .first()
-            .is_some_and(|s| super::host::hash_matches_water_shader(&s.hash, super::host::WATER_RT_HASH))
-    {
-        let _ = PURE_RT_WATER_TARGET.set(p.clone());
     }
     p
 }
@@ -3889,6 +4134,7 @@ pub(crate) fn sooner_eviction(a: (u64, u64), b: (u64, u64)) -> std::cmp::Orderin
     a.0.cmp(&b.0).then_with(|| if a.0 == 0 { b.1.cmp(&a.1) } else { a.1.cmp(&b.1) })
 }
 
+#[cfg(test)]
 fn pick_oldest(cands: &[u64], cutoff: u64, max: usize) -> Vec<usize> {
     let mut picked: Vec<usize> = (0..cands.len())
         .filter(|&i| cands[i] != u64::MAX && cands[i] <= cutoff)
@@ -4330,41 +4576,9 @@ pub(crate) fn pressure_pass() {
     }
 }
 
-/// Opt-in `LARP_MEMORY_EXPERIMENT`: removes cache-only pipelines unused >= 120 s.
-pub(crate) fn trim_unused() {
-    super::blobs::disable_name_prefix_cache();
-    let now = crate::host::now_ms();
-    let mut released = Vec::new();
-    if let Some(shared) = SHARED.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-        let unused: Vec<_> = shared
-            .iter()
-            .filter_map(|(&key, p)| {
-                if Arc::strong_count(p) > 1 {
-                    p.cache_used_ms.store(now, Ordering::Relaxed);
-                    return None;
-                }
-                (now.saturating_sub(p.cache_used_ms.load(Ordering::Relaxed)) >= 120_000).then_some(key)
-            })
-            .collect();
-        released.extend(unused.into_iter().filter_map(|key| shared.remove(&key)));
-    }
-    if !released.is_empty() {
-        super::bump_invalidation_epoch();
-        for p in &released {
-            if matches!(p.made.get(), Some(Some(_))) {
-                let kept = if p.computes() { &KEPT_COMPUTE } else { &KEPT_FOR_DRAWS };
-                kept.fetch_sub(1, Ordering::Relaxed);
-            }
-        }
-        let count = released.len();
-        crate::host::retire(released);
-        tracing::debug!(pipelines = count, "memory trim: cache-only pipelines released");
-    }
-}
-
 /// Hands `p` to the workers unless it is queued or made, deferred by `LARP_WARM`,
 /// or one of its shaders is skipped (`LARP_SKIP_PIPELINES`).
-fn queue(p: &Arc<Pending>, from_title: bool) -> bool {
+fn queue(p: &Arc<Pending>, _from_title: bool) -> bool {
     // One made and released already has its blob: its first draw makes it.
     if p.warmed.load(Ordering::Relaxed) || p.shaders.is_empty() || super::skipped_shader(&p.shaders).is_some() {
         return false;
@@ -4403,7 +4617,7 @@ fn queue(p: &Arc<Pending>, from_title: bool) -> bool {
             keep_eager.contains(p.key()),
             p.culls() || p.lasting(),
             false,
-            fast_play().enabled,
+            false,
             true,
         )
         && defer_gfx_to_bg(p)
@@ -4413,8 +4627,7 @@ fn queue(p: &Arc<Pending>, from_title: bool) -> bool {
     if warm::defers(p) {
         return false;
     }
-    let prio = if fast_play_should_base(p, from_title) { BASE } else { QUEUED };
-    start(p, prio);
+    start(p, QUEUED);
     true
 }
 
@@ -4594,6 +4807,7 @@ impl BgComputeState {
         true
     }
 
+    #[cfg(test)]
     fn take_and_start(&mut self) -> Vec<Arc<Pending>> {
         self.started = true;
         std::mem::take(&mut self.pending)
@@ -5081,7 +5295,6 @@ fn start_post_warm_prebind() {
 /// with fading draws but never use the mask. A first request for a new
 /// variant is handled by [`ready`], including its usual cache lookup.
 fn listed() {
-    let fp = fast_play();
     let _ = HOLD_BEGAN.set(Instant::now());
     HOLD.store(waits() && warm::mode() != warm::WarmMode::Off, Ordering::Relaxed);
     super::blobs::prewarm_disk_index();
@@ -5109,6 +5322,12 @@ fn listed() {
                 pipe_cat.bytes(),
                 &pipe_idx,
             ));
+            install_stream_prewarm_catalog(
+                super::created::pipelines_file_path(),
+                super::created::shaders_file_path(),
+                &pipe_idx,
+                &shd_idx,
+            );
         }
         let idx_ms = idx_t0.elapsed().as_millis() as u64;
         let with_variant = super::created::quads();
@@ -5137,10 +5356,10 @@ fn listed() {
             .collect();
         let cap = keep_used_cap();
         let used_only = warm::mode() == warm::WarmMode::UsedOnly;
-        let select_siblings = !fp.enabled && keep_used_siblings() && !used_exact.is_empty();
+        let select_siblings = keep_used_siblings() && !used_exact.is_empty();
         let defer_siblings = used_only && warm_defer_siblings_enabled();
         let promote_siblings = should_promote_siblings_in_hold(
-            fp.enabled,
+            false,
             keep_used_siblings(),
             !used_exact.is_empty(),
             used_only,
@@ -5216,11 +5435,11 @@ fn listed() {
         let bg_keep = (!offline && !super::opening::enabled())
             .then(super::opening::bg_keep_eager)
             .flatten();
-        let bg_keep_gfx = (!offline && !fp.enabled)
+        let bg_keep_gfx = (!offline)
             .then(super::opening::bg_keep_eager_graphics)
             .flatten();
         let [mut queued, mut variants, mut without_shader] = [0u64; 3];
-        let prepare_for_batch = |p: &Arc<Pending>, base: &mut Vec<Arc<Pending>>, bulk: &mut Vec<Arc<Pending>>| -> bool {
+        let prepare_for_batch = |p: &Arc<Pending>, _base: &mut Vec<Arc<Pending>>, bulk: &mut Vec<Arc<Pending>>| -> bool {
             if p.warmed.load(Ordering::Relaxed) || p.shaders.is_empty() || super::skipped_shader(&p.shaders).is_some() {
                 return false;
             }
@@ -5233,11 +5452,7 @@ fn listed() {
             if warm::defers(p) {
                 return false;
             }
-            if fast_play_should_base(p, false) {
-                base.push(Arc::clone(p));
-            } else {
-                bulk.push(Arc::clone(p));
-            }
+            bulk.push(Arc::clone(p));
             true
         };
         for (i, listed) in prepared {
@@ -5351,7 +5566,7 @@ fn listed() {
                     false,
                     p.culls() || p.lasting(),
                     offline,
-                    fp.enabled,
+                    false,
                     holding,
                 );
                 if defer && defer_gfx_to_bg(&p) {
@@ -5481,7 +5696,6 @@ fn listed() {
             unique_graphics_states = unique_states,
             graphics_state_intern_calls = intern_calls,
             without_a_stored_shader = without_shader,
-            fast_play = fp.enabled,
             ms = began.elapsed().as_millis() as u64,
             "pipelines: those of the title's creations in earlier runs are queued"
         );
@@ -5790,27 +6004,17 @@ fn compile_memory_wait(pool_idx: usize, total_workers: usize) {
     }
 }
 
-/// True in Fast Mode (`LARP_FAST_PLAY=1`) while sitting on the starting menu
-/// before the user starts the game (`!WORLD_ENTERED`).
-#[inline]
-fn in_fast_menu_boost() -> bool {
-    fast_play().enabled && !WORLD_ENTERED.load(Ordering::Relaxed)
-}
-
 /// True whenever pipeline workers should use 100% available CPU resources at
-/// `NORMAL` priority (zero E-core offload, zero Fast-Play `bg_cores` parking):
-/// offline `larp precompile`, user-locked-out boot hold (`HOLD`), render-phase
-/// hold (`AT_PHASES`), or Fast Mode while still on the starting menu.
+/// `NORMAL` priority (zero E-core offload): offline `larp precompile`,
+/// user-locked-out boot hold (`HOLD`), or render-phase hold (`AT_PHASES`).
 #[inline]
 pub(super) fn full_compile_burst() -> bool {
     OFFLINE_PRECOMPILE.load(Ordering::Relaxed)
         || HOLD.load(Ordering::Relaxed)
         || AT_PHASES.load(Ordering::Relaxed)
-        || in_fast_menu_boost()
 }
 
-/// True while startup hold, phase warmup, offline precompile, or Fast-Play
-/// starting-menu burst is running.
+/// True while startup hold, phase warmup, or offline precompile is running.
 pub(super) fn bulk_building() -> bool {
     full_compile_burst()
 }
@@ -5834,101 +6038,12 @@ pub fn holding_input() -> bool {
     HOLD.load(Ordering::Relaxed)
 }
 
-/// Fast-Play Debug/Iteration mode (`LARP_FAST_PLAY=1`, default OFF so public
-/// releases keep full startup precompilation):
-/// - Holds menu input only until a minimal base set (`LARP_FAST_PLAY_BASE`,
-///   default `512`) of essential shaders is ready, letting you press Play fast.
-/// - Does not block `wait_until_all_made()` at `frame_render_phases_create`;
-///   the ~22,867 world render-phase pipelines flow into the background queue.
-/// - During gameplay (`!HOLD`), dedicates only `bg_cores` (`LARP_FAST_PLAY_BG_CORES`,
-///   default `(logical / 6).clamp(2, 3)`) at `THREAD_PRIORITY_LOWEST` to drain
-///   background pipelines while reserving all remaining worker threads at
-///   `THREAD_PRIORITY_NORMAL` exclusively to priority-compile on-demand
-///   `REQUESTED` shaders the game actively needs.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct FastPlayConfig {
-    enabled: bool,
-    bg_cores: usize,
-    base_limit: u64,
-}
-
-fn parse_fast_play(
-    raw_enabled: Option<&str>,
-    raw_bg: Option<&str>,
-    raw_base: Option<&str>,
-    logical: usize,
-) -> FastPlayConfig {
-    let enabled = matches!(
-        raw_enabled.unwrap_or_default().trim().to_ascii_lowercase().as_str(),
-        "1" | "true" | "on" | "yes"
-    );
-    let max_bg = (logical / 2).max(1);
-    let default_bg = (logical / 6).clamp(2, 3).min(max_bg);
-    let bg_cores = raw_bg
-        .and_then(|v| v.trim().parse::<usize>().ok())
-        .map_or(default_bg, |v| v.min(max_bg));
-    let base_limit = raw_base
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .map_or(512, |v| v.min(16_384));
-    FastPlayConfig { enabled, bg_cores, base_limit }
-}
-
-fn fast_play() -> FastPlayConfig {
-    static CFG: OnceLock<FastPlayConfig> = OnceLock::new();
-    *CFG.get_or_init(|| {
-        let logical = crate::cpus::usable();
-        let cfg = parse_fast_play(
-            std::env::var("LARP_FAST_PLAY").ok().as_deref(),
-            std::env::var("LARP_FAST_PLAY_BG_CORES").ok().as_deref(),
-            std::env::var("LARP_FAST_PLAY_BASE").ok().as_deref(),
-            logical,
-        );
-        if cfg.enabled {
-            let startup = logical.clamp(2, 64);
-            let priority_cores = startup.saturating_sub(cfg.bg_cores);
-            tracing::info!(
-                base_limit = cfg.base_limit,
-                bg_cores = cfg.bg_cores,
-                priority_cores,
-                startup_workers = startup,
-                logical,
-                "pipelines: fast-play mode enabled (LARP_FAST_PLAY=1); using all logical CPUs during boot & starting menu, then switching to dedicated bg + priority live-draw cores in world"
-            );
-        }
-        cfg
-    })
-}
-
-static BASE_CLAIMED: AtomicU64 = AtomicU64::new(0);
-static BASE_WAITING: AtomicU64 = AtomicU64::new(0);
-static BASE_FINISHED: AtomicU64 = AtomicU64::new(0);
-
-fn fast_play_should_base(p: &Pending, from_title: bool) -> bool {
-    let cfg = fast_play();
-    if !cfg.enabled || cfg.base_limit == 0 || !HOLD.load(Ordering::Relaxed) {
-        return false;
-    }
-    if p.shaders.iter().any(|s| crate::draw::BAKE_PIXEL_SHADERS.contains(&s.hash.as_str())) {
-        return true;
-    }
-    let essential = p.computes()
-        || p.keep_resident.load(Ordering::Relaxed)
-        || (from_title && !p.is_async_geometry());
-    if !essential {
-        return false;
-    }
-    BASE_CLAIMED
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| (n < cfg.base_limit).then_some(n + 1))
-        .is_ok()
-}
-
 /// Distinct pipeline compilation phases shown in the top progress banner so
 /// users can immediately tell startup prewarm, Fast-Play base hold, post-Play
 /// world render-phase pipelines (~22,867), and in-game background compilation apart.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ProgressStage {
     Startup,
-    FastBase,
     RenderPhases,
     Background,
 }
@@ -5937,8 +6052,6 @@ fn progress_title_key(stage: ProgressStage, loading_cache: bool) -> &'static str
     match (stage, loading_cache) {
         (ProgressStage::Startup, false) => "overlay.compiling_startup_pipelines",
         (ProgressStage::Startup, true) => "overlay.loading_startup_pipelines",
-        (ProgressStage::FastBase, false) => "overlay.compiling_base_pipelines",
-        (ProgressStage::FastBase, true) => "overlay.loading_base_pipelines",
         (ProgressStage::RenderPhases, false) => "overlay.compiling_world_pipelines",
         (ProgressStage::RenderPhases, true) => "overlay.loading_world_pipelines",
         (ProgressStage::Background, false) => "overlay.compiling_background_pipelines",
@@ -5953,7 +6066,6 @@ fn wake_workers_after_hold() {
 }
 
 const HOLD_EMPTY: Duration = Duration::from_millis(400);
-const HOLD_EMPTY_FAST: Duration = Duration::from_millis(400);
 
 /// Whether `frame_render_phases_create` was hooked, and whether it has returned
 /// (`09-darner 8741ec24`: defers `g_frame_reset_request` until render phases exist).
@@ -6229,14 +6341,6 @@ pub fn wait_until_all_made() {
     if !waits() {
         return;
     }
-    if fast_play().enabled {
-        let waiting = WAITING.load(Ordering::Relaxed);
-        tracing::info!(
-            queued_in_background = waiting,
-            "pipelines: fast-play mode active, skipping render-phase stall and continuing compilation in background"
-        );
-        return;
-    }
     let began = Instant::now();
     let waiting = WAITING.load(Ordering::Relaxed);
     feeder();
@@ -6272,12 +6376,8 @@ pub fn wait_until_all_made() {
 static FINISHED: AtomicU64 = AtomicU64::new(0);
 
 /// One left the queue made.
-fn finished(p: &Pending) {
+fn finished(_p: &Pending) {
     FINISHED.fetch_add(1, Ordering::Relaxed);
-    if p.is_base.swap(false, Ordering::Relaxed) {
-        BASE_FINISHED.fetch_add(1, Ordering::Relaxed);
-        BASE_WAITING.fetch_sub(1, Ordering::Relaxed);
-    }
     if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
         say_drained();
     }
@@ -6585,7 +6685,6 @@ fn progress() {
     /// made in play would flash the bar (unless an in-use compile stuttered).
     const SHOWN_FROM: u64 = 10;
     const WARM_LOG_EVERY: Duration = Duration::from_secs(30);
-    let fp = fast_play();
     let spawned = std::thread::Builder::new().name("larp-pipelines-progress".into()).spawn(move || {
         // What was finished when the batch began, and since when the queue is empty.
         let mut batch_from = FINISHED.load(Ordering::Relaxed);
@@ -6597,7 +6696,6 @@ fn progress() {
         let mut last_stage: Option<ProgressStage> = None;
         let mut warm_logged_at: Option<Instant> = None;
         let mut empty_since: Option<Instant> = None;
-        let mut base_empty_since: Option<Instant> = None;
         let mut shown: Option<(ProgressStage, u64, u64, bool, bool, u64, u64, u64, u64, Option<String>)> = None;
         let mut eta_tracker = BannerEta::new();
         let mut last = (0u64, Instant::now());
@@ -6701,34 +6799,7 @@ fn progress() {
                 );
                 warm_logged_at = Some(Instant::now());
             }
-            if hold && fp.enabled {
-                let base_waiting = BASE_WAITING.load(Ordering::Relaxed);
-                let base_finished = BASE_FINISHED.load(Ordering::Relaxed);
-                if base_waiting == 0 {
-                    let since = *base_empty_since.get_or_insert_with(Instant::now);
-                    let quiet_enough = if fp.base_limit == 0 {
-                        true
-                    } else if base_finished > 0 {
-                        since.elapsed() >= HOLD_EMPTY_FAST
-                    } else {
-                        since.elapsed() >= HOLD_EMPTY
-                    };
-                    if LISTED_QUEUED.load(Ordering::Relaxed) && quiet_enough {
-                        warm::warm_over();
-                        finish_warm_hold();
-                        tracing::info!(
-                            base_made = base_finished,
-                            background_remaining = waiting,
-                            loaded_with_blob = super::blobs::LOADED.load(Ordering::Relaxed),
-                            skipped_with_blob = super::blobs::PASSED_OVER.load(Ordering::Relaxed),
-                            created_without_blob = super::blobs::MADE.load(Ordering::Relaxed),
-                            "pipelines: fast-play base set ready, title input unlocked while background pipelines compile"
-                        );
-                    }
-                } else {
-                    base_empty_since = None;
-                }
-            } else {
+            {
                 let ready = waiting == 0 && hold && LISTED_QUEUED.load(Ordering::Acquire)
                     && empty_since.is_some_and(|s| s.elapsed() >= HOLD_EMPTY);
                 if hold && !crate::commit_pressure::play_warm_stopped() && warm::start_extra(ready, waiting) {
@@ -6836,9 +6907,7 @@ fn progress() {
                 }
                 continue;
             }
-            let stage = if hold_now && fp.enabled {
-                ProgressStage::FastBase
-            } else if hold_now {
+            let stage = if hold_now {
                 ProgressStage::Startup
             } else if at_phases {
                 ProgressStage::RenderPhases
@@ -6850,11 +6919,7 @@ fn progress() {
                 batch_start = Instant::now();
                 eta_tracker.reset();
             }
-            let (disp_made, disp_of) = if stage == ProgressStage::FastBase {
-                let bm = BASE_FINISHED.load(Ordering::Relaxed);
-                let bo = bm + BASE_WAITING.load(Ordering::Relaxed);
-                (bm, bo)
-            } else if of == 0 && stuttering {
+            let (disp_made, disp_of) = if of == 0 && stuttering {
                 (finished_now, finished_now)
             } else {
                 (made, of)
@@ -7660,9 +7725,6 @@ fn start(p: &Arc<Pending>, priority: u8) -> bool {
                 WARMED_QUEUED.fetch_add(1, Ordering::Relaxed);
             }
         }
-        if priority == BASE && !p.is_base.swap(true, Ordering::Relaxed) {
-            BASE_WAITING.fetch_add(1, Ordering::Relaxed);
-        }
         if priority == REQUESTED {
             if blob {
                 URGENT_BLOB.notify_one();
@@ -7791,9 +7853,6 @@ fn start_priority_batch_counted(tasks: &[Arc<Pending>], priority: u8) -> (u64, u
                 if blob_flags.get(i).copied().unwrap_or(false) {
                     WARMED_QUEUED.fetch_add(1, Ordering::Relaxed);
                 }
-            }
-            if priority == BASE && !p.is_base.swap(true, Ordering::Relaxed) {
-                BASE_WAITING.fetch_add(1, Ordering::Relaxed);
             }
         }
     }
@@ -8377,14 +8436,9 @@ fn disable_worker_power_throttling() {
 }
 
 fn spawn_worker(pool_idx: usize, in_play: usize, total_workers: usize, preload_cpu: usize) -> bool {
-    let fp = fast_play();
-    let priority_only = fp.enabled && pool_idx >= fp.bg_cores;
+    let priority_only = false;
     let slot = NEXT_SLOT.fetch_add(1, Ordering::Relaxed);
-    let name = if priority_only {
-        format!("larp-pipelines-prio-{slot}")
-    } else {
-        format!("larp-pipelines-{slot}")
-    };
+    let name = format!("larp-pipelines-{slot}");
     let mut builder = std::thread::Builder::new().name(name);
     if let Some(stack) = worker_stack() {
         builder = builder.stack_size(stack);
@@ -8398,15 +8452,14 @@ fn spawn_worker(pool_idx: usize, in_play: usize, total_workers: usize, preload_c
         } else {
             0
         };
-        // Run at NORMAL during bulk startup/loading/Fast-Play-menu compilation
-        // so Alt-Tabbing does not EcoQoS-starve shader compiles; drop to LOWEST
-        // once gameplay begins.
+        // Run at NORMAL during bulk startup/loading compilation so Alt-Tabbing
+        // does not EcoQoS-starve shader compiles; drop to LOWEST once gameplay begins.
         // SAFETY: a plain call on our own thread.
         unsafe {
             use windows::Win32::System::Threading::*;
             let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
         }
-        let park_non_burst = !fp.enabled && pool_idx >= in_play;
+        let park_non_burst = pool_idx >= in_play;
         let mut boot_prio = true;
         let mut parked = false;
         let mut offloaded = false;
@@ -8632,7 +8685,8 @@ fn maybe_evict_disk_backed() {
 fn say_drained() {
     use super::blobs::{LOADED, MADE};
     if PEAK.swap(0, Ordering::Relaxed) >= 10 {
-        let (sp_draws, sp_hashes, sp_queued) = stream_prewarm_stats();
+        let (sp_draws, sp_hashes, sp_queued, sp_materialized, sp_resident, sp_skipped_budget) =
+            stream_prewarm_stats_full();
         tracing::info!(
             driver_loaded = LOADED.load(Ordering::Relaxed),
             compiled_new = MADE.load(Ordering::Relaxed),
@@ -8640,6 +8694,9 @@ fn say_drained() {
             stream_prewarm_draws = sp_draws,
             stream_prewarm_hashes = sp_hashes,
             stream_prewarm_queued = sp_queued,
+            stream_prewarm_materialized = sp_materialized,
+            stream_prewarm_resident = sp_resident,
+            stream_prewarm_skipped_budget = sp_skipped_budget,
             "pipeline queue drained (session totals)"
         );
         tracing::debug!(
@@ -9888,45 +9945,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parse_fast_play_defaults_and_overrides() {
-        let off = parse_fast_play(None, None, None, 16);
-        assert!(!off.enabled);
-        assert_eq!(off.bg_cores, 2);
-        assert_eq!(off.base_limit, 512);
-
-        let on = parse_fast_play(Some("1"), None, None, 16);
-        assert!(on.enabled);
-        assert_eq!(on.bg_cores, 2);
-        assert_eq!(on.base_limit, 512);
-
-        let on24 = parse_fast_play(Some("true"), None, None, 24);
-        assert!(on24.enabled);
-        assert_eq!(on24.bg_cores, 3);
-
-        let custom = parse_fast_play(Some("on"), Some("0"), Some("1024"), 16);
-        assert!(custom.enabled);
-        assert_eq!(custom.bg_cores, 0);
-        assert_eq!(custom.base_limit, 1024);
-
-        let clamped = parse_fast_play(Some("yes"), Some("99"), Some("999999"), 16);
-        assert_eq!(clamped.bg_cores, 8);
-        assert_eq!(clamped.base_limit, 16_384);
-    }
-
-    #[test]
     fn progress_stage_keys_are_distinct_across_phases() {
         let keys = [
             progress_title_key(ProgressStage::Startup, false),
             progress_title_key(ProgressStage::Startup, true),
-            progress_title_key(ProgressStage::FastBase, false),
-            progress_title_key(ProgressStage::FastBase, true),
             progress_title_key(ProgressStage::RenderPhases, false),
             progress_title_key(ProgressStage::RenderPhases, true),
             progress_title_key(ProgressStage::Background, false),
             progress_title_key(ProgressStage::Background, true),
         ];
         let unique: HashSet<&str> = keys.into_iter().collect();
-        assert_eq!(unique.len(), 8);
+        assert_eq!(unique.len(), 6);
         let panel = progress_panel(
             ProgressStage::RenderPhases,
             12345,
@@ -10010,7 +10039,6 @@ mod tests {
         // Every bundled locale fits inside panel.columns without clipping.
         let stages = [
             ProgressStage::Startup,
-            ProgressStage::FastBase,
             ProgressStage::RenderPhases,
             ProgressStage::Background,
         ];
@@ -10528,21 +10556,8 @@ mod tests {
     }
 
     #[test]
-    fn w9c7_pso_wait_bounds_quad_prewarm_and_opt_in_mesh_warm() {
-        // CLANCY_MESH_WARM MUST default to OFF (opt-in only)!
-        assert!(!parse_mesh_warm(None));
-        assert!(!parse_mesh_warm(Some("0")));
-        assert!(!parse_mesh_warm(Some("off")));
-        assert!(parse_mesh_warm(Some("1")));
-        assert!(parse_mesh_warm(Some("true")));
-        assert!(mesh_warm_wanted(true, true, false, true));
-        assert!(!mesh_warm_wanted(false, true, false, true));
-        assert!(!mesh_warm_wanted(true, false, false, true));
-        assert!(!mesh_warm_wanted(true, true, true, true));
-        assert!(!mesh_warm_wanted(true, true, false, false));
+    fn w9c7_pso_wait_bounds_in_world() {
         assert!(!on_worker());
-
-        // `LARP_QUAD_PREWARM` parsing lives in `pipeline.rs` (`quad_prewarm_parses_modes`).
 
         // Bounded in-world waits: startup & cull unbounded, graphics 4s, compute/lasting 10s.
         assert_eq!(worker_wait_limit_for(true, false, false), None);
@@ -11090,61 +11105,6 @@ mod tests {
         assert_eq!(apply_cautious_workers(1, 2, false, true), (1, CAUTIOUS_WORKERS));
         assert_eq!(apply_cautious_workers(8, 16, false, false), (8, 16));
         assert_eq!(apply_cautious_workers(8, 16, true, true), (8, 16));
-    }
-
-    #[test]
-    fn peg24_pure_rt_water_env_and_predicate() {
-        use super::super::host::PureRtWaterRole;
-
-        assert!(!parse_pure_rt_water(None));
-        assert!(!parse_pure_rt_water(Some("0")));
-        assert!(!parse_pure_rt_water(Some("false")));
-        assert!(!parse_pure_rt_water(Some("off")));
-        assert!(parse_pure_rt_water(Some("1")));
-        assert!(parse_pure_rt_water(Some(" true ")));
-        assert!(parse_pure_rt_water(Some("ON")));
-
-        // Default OFF is an exact no-op for every role and ud[6].
-        for role in [
-            PureRtWaterRole::None,
-            PureRtWaterRole::WaterSsr,
-            PureRtWaterRole::RayBudgetCull,
-        ] {
-            for ud6 in [None, Some(0), Some(1), Some(2), Some(3)] {
-                for target_ready in [false, true] {
-                    assert_eq!(
-                        pure_rt_water_action(false, role, ud6, target_ready),
-                        PureRtWaterAction::PassThrough
-                    );
-                }
-            }
-        }
-
-        // Opt-in ON: WaterSsr swaps only when target 049459e0* is ready (fail-closed otherwise).
-        assert_eq!(
-            pure_rt_water_action(true, PureRtWaterRole::WaterSsr, None, true),
-            PureRtWaterAction::SwapToWaterRt
-        );
-        assert_eq!(
-            pure_rt_water_action(true, PureRtWaterRole::WaterSsr, None, false),
-            PureRtWaterAction::PassThrough
-        );
-
-        // Opt-in ON: RayBudgetCull guards strictly when ud[6] == Some(2) (water layer).
-        assert_eq!(
-            pure_rt_water_action(true, PureRtWaterRole::RayBudgetCull, Some(2), false),
-            PureRtWaterAction::GuardWaterRayCull
-        );
-        for non_water in [None, Some(0), Some(1), Some(3)] {
-            assert_eq!(
-                pure_rt_water_action(true, PureRtWaterRole::RayBudgetCull, non_water, true),
-                PureRtWaterAction::PassThrough
-            );
-        }
-        assert_eq!(
-            pure_rt_water_action(true, PureRtWaterRole::None, Some(2), true),
-            PureRtWaterAction::PassThrough
-        );
     }
 
     #[test]
@@ -11745,6 +11705,151 @@ mod tests {
         bg_compute.finish_handoff();
         assert_eq!(bg_pending_total(bg_gfx.pending_count(), bg_compute.pending_count(), 3), 3);
         assert_eq!(bg_pending_total(bg_gfx.pending_count(), bg_compute.pending_count(), 0), 0);
+    }
+
+    #[test]
+    fn stream_prewarm_catalog_materializes_unwarmed_psos_without_shared() {
+        let dir = std::env::temp_dir().join(format!("bc_stream_prewarm_cat_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let shd_path = dir.join("created-shaders.bin");
+        let pipe_path = dir.join("created-pipelines.bin");
+
+        // Write a minimal valid DXBC container into `created-shaders.bin`.
+        let mut dxbc = vec![0u8; 64];
+        dxbc[..4].copy_from_slice(b"DXBC");
+        let dxbc_len = dxbc.len() as u32;
+        dxbc[24..28].copy_from_slice(&dxbc_len.to_le_bytes());
+        dxbc[32..].fill(0x42);
+        let full = blake3::hash(&dxbc);
+        let short = u64::from_be_bytes(full.as_bytes()[..8].try_into().unwrap());
+        let shd_offset = 12u64; // header(8) + len(4)
+        let mut shd_file_bytes = Vec::new();
+        shd_file_bytes.extend_from_slice(b"VICSHD01");
+        shd_file_bytes.extend_from_slice(&(dxbc.len() as u32).to_le_bytes());
+        shd_file_bytes.extend_from_slice(&dxbc);
+        std::fs::write(&shd_path, &shd_file_bytes).unwrap();
+
+        // Write a minimal graphics-less compute recipe body: count=1, stage=5 ("compute"), hash=short, state=0.
+        let mut body = Vec::new();
+        body.push(1u8);
+        body.push(5u8); // STAGES[5] == "compute"
+        body.extend_from_slice(&short.to_le_bytes());
+        body.push(0u8); // no graphics state
+        let pipe_offset = 12u64;
+        let mut pipe_file_bytes = Vec::new();
+        pipe_file_bytes.extend_from_slice(b"VICPIP01");
+        pipe_file_bytes.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        pipe_file_bytes.extend_from_slice(&body);
+        std::fs::write(&pipe_path, &pipe_file_bytes).unwrap();
+
+        let key = [0x7Au8; 16];
+        let mut pipe_offsets = crate::host::FastMap::default();
+        pipe_offsets.insert(key, (pipe_offset, body.len() as u32));
+        let mut shader_offsets = crate::host::FastMap::default();
+        shader_offsets.insert(short, (*full.as_bytes(), shd_offset, dxbc.len() as u32, false));
+        let cat = StreamPrewarmCatalog {
+            pipes_path: Arc::from(pipe_path.as_path()),
+            shaders_path: Arc::from(shd_path.as_path()),
+            pipe_offsets,
+            shader_offsets,
+        };
+
+        // Simulate `LARP_WARM=used_only`: key is in reverse index + catalog, NOT in `SHARED`.
+        let mut rev = ShaderReverseIndex::from_map(crate::host::FastMap::default());
+        rev.map.insert(short, vec![key]);
+        let queued_counter = AtomicU64::new(0);
+        let n = collect_and_queue_stream_prewarm(
+            &[short],
+            &mut rev,
+            |_| false,
+            |missing| {
+                let built = materialize_catalog_keys(&cat, missing);
+                assert_eq!(built.len(), 1);
+                assert_eq!(built[0].key_raw(), key);
+                assert_eq!(built[0].shaders.len(), 1);
+                assert_eq!(built[0].shaders[0].hash, format!("{short:016x}"));
+                built.len() as u64
+            },
+            &queued_counter,
+        );
+        assert_eq!(n, 1);
+        assert_eq!(queued_counter.load(Ordering::Relaxed), 1);
+
+        // Verify `StreamPrewarmCatalog` keeps zero open handles (dir deletion succeeds on Windows).
+        std::fs::remove_dir_all(&dir).expect("zero open catalog handles allow clean removal");
+    }
+
+    #[test]
+    fn stream_prewarm_policy_promotes_cached_blobs_and_respects_budget_and_merge() {
+        // Cached graphics blob with resident budget MUST promote to `QueueResident`
+        // (never queued with `keep_resident=false`, which `Pending::make` manifest-skips).
+        assert_eq!(
+            classify_stream_prewarm_action(false, false, true, false, true, true),
+            StreamPrewarmAction::QueueResident
+        );
+        assert_eq!(
+            classify_stream_prewarm_action(false, false, true, false, true, false),
+            StreamPrewarmAction::QueueResident
+        );
+        // Cached graphics blob without resident budget MUST skip (zero no-op worker wakeups).
+        assert_eq!(
+            classify_stream_prewarm_action(false, false, true, false, false, true),
+            StreamPrewarmAction::Skip
+        );
+        assert_eq!(
+            classify_stream_prewarm_action(false, false, true, false, false, false),
+            StreamPrewarmAction::Skip
+        );
+        // Uncached graphics PSO without resident budget still compiles to disk when `!require_blob`.
+        assert_eq!(
+            classify_stream_prewarm_action(false, false, false, false, false, false),
+            StreamPrewarmAction::QueueDiskWarm
+        );
+        assert_eq!(
+            classify_stream_prewarm_action(false, false, false, false, true, true),
+            StreamPrewarmAction::Skip
+        );
+        // Lazy compute PSO promotes when budget allows and skips cached no-op when budget exhausted.
+        assert_eq!(
+            classify_stream_prewarm_action(true, true, true, false, true, true),
+            StreamPrewarmAction::QueueResident
+        );
+        assert_eq!(
+            classify_stream_prewarm_action(true, true, true, false, false, true),
+            StreamPrewarmAction::Skip
+        );
+
+        // Resident budget respects offline, card ceiling, NV <= 512 MiB heap, free RAM, and cap.
+        assert!(stream_prewarm_can_keep_resident_for(false, false, true, Some(1024), Some(8 << 30), 0));
+        assert!(stream_prewarm_can_keep_resident_for(false, false, true, None, Some(8 << 30), STREAM_PREWARM_RESIDENT_CAP - 1));
+        assert!(!stream_prewarm_can_keep_resident_for(true, false, true, Some(1024), Some(8 << 30), 0));
+        assert!(!stream_prewarm_can_keep_resident_for(false, true, true, Some(1024), Some(8 << 30), 0));
+        assert!(!stream_prewarm_can_keep_resident_for(false, false, false, Some(1024), Some(8 << 30), 0));
+        assert!(!stream_prewarm_can_keep_resident_for(false, false, true, Some(512), Some(8 << 30), 0));
+        assert!(!stream_prewarm_can_keep_resident_for(false, false, true, Some(1024), Some(2 << 30), 0));
+        assert!(!stream_prewarm_can_keep_resident_for(false, false, true, Some(1024), Some(8 << 30), STREAM_PREWARM_RESIDENT_CAP));
+
+        // `merge_map` preserves early live registrations alongside catalog entries without dups.
+        let mut rev = ShaderReverseIndex::from_map(crate::host::FastMap::default());
+        let s = test_shader("mesh", "1122334455667788");
+        let h = u64::from_str_radix(&s.hash, 16).unwrap();
+        let early_key = [0x11u8; 16];
+        let cat_key = [0x22u8; 16];
+        rev.insert_pipeline(early_key, &[s.clone()]);
+        assert!(rev.has_pipeline(early_key, &[s.clone()]));
+        let mut catalog_map = crate::host::FastMap::default();
+        catalog_map.insert(h, vec![early_key, cat_key]);
+        rev.merge_map(catalog_map);
+        assert_eq!(rev.map.get(&h).map(Vec::as_slice), Some(&[early_key, cat_key][..]));
+
+        // `cap_used_keys_with_filter` integrates `LARP_RECENT_RUNS` while preserving recency tail.
+        let listed = "aaaa\nbbbb\ncccc\ndddd\neeee\n";
+        let allowed: HashSet<String> = ["aaaa", "cccc", "eeee"].into_iter().map(str::to_owned).collect();
+        let (kept, total, dropped) = cap_used_keys_with_filter(listed, 2, true, Some(&allowed));
+        assert_eq!(total, 3);
+        assert_eq!(dropped, 1);
+        assert_eq!(kept, HashSet::from(["cccc".to_owned(), "eeee".to_owned()]));
     }
 
     #[test]

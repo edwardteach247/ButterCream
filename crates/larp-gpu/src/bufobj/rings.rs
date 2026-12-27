@@ -4,9 +4,9 @@
 //! (`gbuf_ring_lock_write` returned true, on the title's thread) and at each
 //! list's first use of a member under its open lock (`crate::shadow`'s
 //! owned use), the title's thread state is read as the ring functions read
-//! it (`gbuf_ring_lock_write` 0x145121579..0x145121585: the flags byte of
+//! it (`gbuf_ring_lock_write` RVA 0x0512_1579..0x0512_1585 / `rvadb::gpu::GBUF_RING_LOCK_WRITE_TLS_*`: the flags byte of
 //! the thread's title TLS block, `& 6`, choosing the snapshot count
-//! `*0x14ABCE2A8` over the live count 0x14ABCE29C), with the counters and
+//! `*rvadb::gpu::GBUF_RING_SNAPSHOT_COUNT_PTR_RVA` (RVA 0x0ABC_E2A8) over the live count RVA 0x0ABC_E29C), with the counters and
 //! the ring's own counter (ring+0x20: the counter, and the frame it last
 //! advanced at). Counted by (ring, thread flags at the open, at the use),
 //! the first few of each said with the title's chain and the ask.

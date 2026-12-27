@@ -233,25 +233,15 @@ pub fn independent_flip() -> Option<bool> {
     }
 }
 
-fn parse_preload(raw: Option<&str>) -> bool {
-    raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
-}
-
 fn backend_explicit_other(raw: Option<&str>) -> bool {
     raw.map(|v| v.trim().to_ascii_lowercase())
         .is_some_and(|v| !v.is_empty() && v != "streamline" && v != "sl")
 }
 
-/// Whether Streamline may be preloaded at startup even when FG starts off (`LARP_SL_PRELOAD`, default `0`, `26-mandy 24c1d2d88`).
-pub(crate) fn preload_asked() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| parse_preload(std::env::var("LARP_SL_PRELOAD").ok().as_deref()))
-}
-
 /// Whether Streamline should be loaded at startup: always if explicitly named via
-/// `LARP_FG_BACKEND=streamline`, otherwise only if FG is requested at start or `LARP_SL_PRELOAD=1`.
-pub(crate) fn should_load_at_start(explicit_backend: bool, asked_count: u32, preload: bool) -> bool {
-    explicit_backend || asked_count != 0 || preload
+/// `LARP_FG_BACKEND=streamline`, otherwise only if FG is requested at start.
+pub(crate) fn should_load_at_start(explicit_backend: bool, asked_count: u32) -> bool {
+    explicit_backend || asked_count != 0
 }
 
 /// Whether a mute/stalled Streamline gives way to larp's own NGX/FSR path (`LARP_SL_GIVE_UP`, default ON unless `0`).
@@ -328,24 +318,21 @@ pub(crate) fn init() {
             .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "streamline" | "sl"));
         let explicit_backend = backend_streamline();
         let asked_count = crate::dlssfg::asked_count();
-        let preload = preload_asked();
         let other_backend = !explicit_backend
             && backend_explicit_other(raw_backend.as_deref());
         // Keep ButterCream's default `ngx` backend intact when `LARP_FG_BACKEND` is
-        // unset or names another backend unless `LARP_SL_PRELOAD=1` explicitly opts in,
-        // and never preload Streamline at start merely because `sl.interposer.dll` sits
-        // on disk when FG is off (`V7-A7e` `slfg.rs:326`).
+        // unset or names another backend, and never preload Streamline at start merely
+        // because `sl.interposer.dll` sits on disk when FG is off (`V7-A7e` `slfg.rs:326`).
         if other_backend
             || crate::dlssfg::skodar_asked()
             || crate::xefg::on()
-            || (!explicit_backend && !preload)
-            || !should_load_at_start(explicit_streamline, asked_count, preload)
+            || !explicit_backend
+            || !should_load_at_start(explicit_streamline, asked_count)
         {
             tracing::debug!(
                 explicit_backend,
                 explicit_streamline,
                 asked_count,
-                preload,
                 other_backend,
                 "Streamline: skipping startup preload"
             );
@@ -355,8 +342,7 @@ pub(crate) fn init() {
         match load_and_init() {
             Ok(()) => {}
             Err(why) => {
-                let trigger = if explicit_backend { "LARP_FG_BACKEND=streamline" } else { "LARP_SL_PRELOAD=1" };
-                tracing::warn!("Streamline frame generation ({trigger}): {why}; larp's own present stays");
+                tracing::warn!("Streamline frame generation (LARP_FG_BACKEND=streamline): {why}; larp's own present stays");
                 let _ = WHY_NOT.set(why);
             }
         }
@@ -1170,6 +1156,21 @@ impl FocusGate {
     }
 }
 
+/// Decides whether `DLSSG_RETAIN_RESOURCES_WHEN_OFF` stays set when switching
+/// Streamline DLSS-G. Drops retention immediately when the user turns FG off
+/// (`requested == 0`) so DLSS-G releases its VRAM instead of pinning it on
+/// `>=10 GiB` GPUs (`slfg.rs` `NS3-1.3`), while keeping menu/focus behavior
+/// intact when FG remains requested.
+fn retain_resources_when_off(base_retain: bool, enabling: bool, requested: u32, focus: &FocusGate) -> bool {
+    if requested == 0 {
+        return false;
+    }
+    base_retain && focus.retain(enabling)
+}
+
+/// Stage 0 counter: times Streamline DLSS-G dropped `DLSSG_RETAIN_RESOURCES_WHEN_OFF`.
+static RETAIN_DROPPED: AtomicU64 = AtomicU64::new(0);
+
 fn focus_gate_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
@@ -1648,7 +1649,7 @@ pub(crate) fn before_present(
         if requested != 0 && !held {
             once!(warn, "Streamline: a present without a Reflex frame number (Reflex refused?): frame generation needs Reflex");
         }
-        switch(functions, state, false, wanted, size, format);
+        switch(functions, state, false, wanted, requested, size, format);
         drop(guard);
         note_why(if requested == 0 {
             PresentWhy::NotAsked
@@ -1662,7 +1663,7 @@ pub(crate) fn before_present(
     if tagged { &TAGGED } else { &UNTAGGED }.fetch_add(1, Relaxed);
     let cycling = state.restart || state.rearm_pending;
     let enable = settled_on(&mut state.settle, tagged, state.on);
-    switch(functions, state, enable, wanted, size, format);
+    switch(functions, state, enable, wanted, requested, size, format);
     if !state.generated_once
         && never_on(state, wanted, cycling)
         && give_up_allowed()
@@ -1718,6 +1719,7 @@ fn switch(
     state: &mut State,
     on: bool,
     wanted: u32,
+    requested: u32,
     size: [u32; 2],
     format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
 ) {
@@ -1791,7 +1793,7 @@ fn switch(
         return;
     }
     let base_retain = retain_when_off_flags() != 0;
-    let retain = base_retain && state.focus.retain(on);
+    let retain = retain_resources_when_off(base_retain, on, requested, &state.focus);
     let release_now = !on && !retain && state.retained;
     if !changed && !release_now {
         return;
@@ -1817,7 +1819,12 @@ fn switch(
     if !on && !retain && code == abi::RESULT_OK {
         state.focus.pressure = false;
         state.retained = false;
-        tracing::info!("Streamline: background FG off dropped DLSSG_RETAIN_RESOURCES_WHEN_OFF after VRAM warning");
+        let dropped = RETAIN_DROPPED.fetch_add(1, Relaxed) + 1;
+        tracing::info!(
+            slfg_retain_dropped = dropped,
+            user_off = (requested == 0),
+            "Streamline: FG off dropped DLSSG_RETAIN_RESOURCES_WHEN_OFF"
+        );
     }
     state.focus.pressure |= code == abi::RESULT_WARN_OUT_OF_VRAM;
     tracing::info!(
@@ -2405,28 +2412,15 @@ mod slfg_stability_tests {
         assert!(!out_of_sight(&mut u, 1, false, t0 + Duration::from_secs(29)));
         assert!(out_of_sight(&mut u, 1, false, t0 + Duration::from_secs(30)));
 
-        // Preload defaults off unless explicit or asked (`26-mandy 24c1d2d88`).
-        assert!(!parse_preload(None));
-        assert!(!parse_preload(Some("")));
-        assert!(!parse_preload(Some("0")));
-        assert!(!parse_preload(Some("off")));
-        assert!(!parse_preload(Some("false")));
-        assert!(!parse_preload(Some("no")));
-        assert!(parse_preload(Some("1")));
-        assert!(parse_preload(Some("on")));
-        assert!(parse_preload(Some("true")));
-        assert!(parse_preload(Some(" YES ")));
         assert!(!backend_explicit_other(None));
         assert!(!backend_explicit_other(Some("")));
         assert!(!backend_explicit_other(Some("streamline")));
         assert!(!backend_explicit_other(Some("SL")));
         assert!(backend_explicit_other(Some("ngx")));
-        assert!(!should_load_at_start(false, 0, false));
-        assert!(should_load_at_start(false, 1, false));
-        assert!(should_load_at_start(false, 0, true));
-        assert!(should_load_at_start(true, 0, false));
-        assert!(should_load_at_start(true, 0, true));
-        assert!(should_load_at_start(true, 2, false));
+        assert!(!should_load_at_start(false, 0));
+        assert!(should_load_at_start(false, 1));
+        assert!(should_load_at_start(true, 0));
+        assert!(should_load_at_start(true, 2));
 
         // Streamline RSYNC iFlip parser (`45-larp-frontier ae94d13`).
         assert_eq!(parse_rsync_iflip("[RSYNC] fullscreen iFlip is 1"), Some(true));
@@ -2486,6 +2480,21 @@ mod slfg_stability_tests {
         // 2nd consecutive foreground present resumes FG.
         assert!(!gate.update(true));
         assert!(gate.retain(false));
+    }
+
+    #[test]
+    fn user_fg_off_drops_retain_resources_even_on_roomy_foreground_gpu() {
+        let mut gate = FocusGate::default();
+        // User turns FG off (`requested == 0`) while foreground on a >=10 GiB card -> drop retain.
+        assert!(!retain_resources_when_off(true, false, 0, &gate));
+        // Menu/load pause while user still requests FG -> retain on roomy GPU, drop on <10 GiB.
+        assert!(retain_resources_when_off(true, false, 1, &gate));
+        assert!(!retain_resources_when_off(false, false, 1, &gate));
+        // Alt-Tab focus hold without VRAM warning retains on roomy GPU; warning drops it.
+        assert!(gate.update(false));
+        assert!(retain_resources_when_off(true, false, 1, &gate));
+        gate.pressure = true;
+        assert!(!retain_resources_when_off(true, false, 1, &gate));
     }
 
     #[test]
