@@ -8843,7 +8843,6 @@ fn read_from_unbuffered(
 enum BufferedReadPath {
     IoRing,
     Win32Overlapped,
-    Win32SyncShared,
     Win32SyncReaderPool,
 }
 
@@ -8858,11 +8857,12 @@ fn buffered_read_path(
         BufferedReadPath::IoRing
     } else if len < UNBUFFERED_MIN_BYTES {
         // On Win10 (`!use_ioring`), route `<64 KiB` OS-cached reads through the
-        // shared synchronous `entry.file` handle (`FILE_FLAG_SEQUENTIAL_SCAN`),
-        // matching Cycle 5b/7 (`40-50` slow calls, `~1.15 s`) instead of
-        // `entry.overlapped` (`FILE_FLAG_OVERLAPPED`, no `SEQUENTIAL_SCAN`),
-        // which triggered `602-780` synchronized `24-39 ms` stalls (`18.8-24.3 s`).
-        BufferedReadPath::Win32SyncShared
+        // per-worker synchronous handle pool (`ReOpenFile(&self.file, 0)`) instead
+        // of the single shared `entry.file` handle (`FileObject->Lock` convoy across
+        // all 4 workers; `435K-515K` calls, `41-48.5 s` `dstorage_wait` on 970M).
+        // Avoids `entry.overlapped` (`FILE_FLAG_OVERLAPPED`), which triggered
+        // `18.8-24.3 s` stalls in `02be4780`, while HDDs still fall back to `&self.file`.
+        BufferedReadPath::Win32SyncReaderPool
     } else if overlapped_on && has_ov {
         BufferedReadPath::Win32Overlapped
     } else {
@@ -8903,13 +8903,15 @@ fn read_entry_into(entry: &File, offset: u64, out: &mut [u8], use_ioring: bool) 
         ov_handle.is_some(),
         out.len(),
     );
-    if path == BufferedReadPath::Win32SyncShared {
+    if small_non_ioring {
         NON_IORING_SMALL_SYNC_READS.fetch_add(1, Ordering::Relaxed);
     }
     let owned = match path {
         BufferedReadPath::IoRing => ov_handle.is_none().then(|| entry.reader_for(foreground)).flatten(),
-        BufferedReadPath::Win32SyncReaderPool => entry.reader_for(foreground),
-        BufferedReadPath::Win32Overlapped | BufferedReadPath::Win32SyncShared => None,
+        // Keep NORMAL I/O priority parity with `entry.file` on `<64 KiB` Win10 reads
+        // so this strictly isolates removing `FileObject->Lock` contention.
+        BufferedReadPath::Win32SyncReaderPool => entry.reader_for(foreground || small_non_ioring),
+        BufferedReadPath::Win32Overlapped => None,
     };
     let sync_file = owned.as_ref().map_or(&entry.file, |(f, _)| f);
     let ioring_file = ov_handle.unwrap_or(sync_file);
@@ -8933,7 +8935,7 @@ fn read_entry_into(entry: &File, offset: u64, out: &mut [u8], use_ioring: bool) 
                 let ov = ov_handle.expect("Win32Overlapped requires ov_handle");
                 read_overlapped_chunk(ov.as_raw_handle(), &mut out[done..done + want], at)
             }
-            BufferedReadPath::Win32SyncShared | BufferedReadPath::Win32SyncReaderPool => {
+            BufferedReadPath::Win32SyncReaderPool => {
                 shield::file_read(|| sync_file.seek_read(&mut out[done..done + want], at))
             }
         };
@@ -11952,18 +11954,18 @@ mod queue_tests {
     }
 
     #[test]
-    fn win10_small_buffered_reads_use_sync_shared_handle_and_keep_large_direct() {
-        // Pure selector covers Win11 IoRing, Win10 <64 KiB sync shared handle,
+    fn win10_small_buffered_reads_use_sync_reader_pool_and_keep_large_direct() {
+        // Pure selector covers Win11 IoRing, Win10 <64 KiB sync reader pool,
         // and Win10 >=64 KiB overlapped/reader-pool fallback.
         assert_eq!(buffered_read_path(true, true, true, 0x3000), BufferedReadPath::IoRing);
         assert_eq!(buffered_read_path(true, false, false, 0x20000), BufferedReadPath::IoRing);
         assert_eq!(
             buffered_read_path(false, true, true, 0x3000),
-            BufferedReadPath::Win32SyncShared
+            BufferedReadPath::Win32SyncReaderPool
         );
         assert_eq!(
             buffered_read_path(false, true, true, UNBUFFERED_MIN_BYTES - 1),
-            BufferedReadPath::Win32SyncShared
+            BufferedReadPath::Win32SyncReaderPool
         );
         assert_eq!(
             buffered_read_path(false, true, true, UNBUFFERED_MIN_BYTES),
@@ -11978,9 +11980,11 @@ mod queue_tests {
             BufferedReadPath::Win32SyncReaderPool
         );
 
-        // End-to-end Win10 (`!use_ioring`) <64 KiB read hits `Win32SyncShared`,
-        // returns exact bytes, and bumps `NON_IORING_SMALL_SYNC_READS` once;
-        // >=64 KiB unbuffered reads bypass it, and large ZLIB stays direct-eligible.
+        // End-to-end Win10 (`!use_ioring`) <64 KiB read hits `Win32SyncReaderPool`
+        // with a NORMAL-priority reopened handle returned to `entry.readers`
+        // (not `readers_low`), returns exact bytes, and bumps
+        // `NON_IORING_SMALL_SYNC_READS` once; >=64 KiB unbuffered reads bypass it,
+        // and large ZLIB stays direct-eligible.
         let path = std::env::temp_dir().join(format!(
             "larp-dstorage-win10-small-sync-{}.bin",
             std::process::id()
@@ -12000,6 +12004,8 @@ mod queue_tests {
         assert_eq!(read_entry_into(&entry, 0x1234, &mut small, false), Ok(()));
         assert_eq!(small, payload[0x1234..0x1234 + 0x3000]);
         assert_eq!(NON_IORING_SMALL_SYNC_READS.load(Ordering::Relaxed), before + 1);
+        assert_eq!(entry.readers.lock().unwrap().len(), 1);
+        assert_eq!(entry.readers_low.lock().unwrap().len(), 0);
 
         let mut large = vec![0u8; UNBUFFERED_MIN_BYTES];
         assert_eq!(read_entry_into(&entry, 0, &mut large, false), Ok(()));
