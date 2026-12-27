@@ -2634,6 +2634,7 @@ struct PreparedMipsBatch {
 unsafe impl Send for PreparedMipsBatch {}
 
 static MIPS_ENCODE_SERIAL: Mutex<()> = Mutex::new(());
+static MIPS_ENCODER_ALIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static READY_MIPS_BATCHES: Mutex<std::collections::VecDeque<PreparedMipsBatch>> =
     Mutex::new(std::collections::VecDeque::new());
 static READY_MIPS_INFLIGHT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -2657,11 +2658,16 @@ fn ensure_mips_encoder_started() {
     }
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
-        if let Err(e) = std::thread::Builder::new()
+        match std::thread::Builder::new()
             .name("larp-mips-encode".into())
             .spawn(mips_encode_worker)
         {
-            tracing::warn!(error = %e, "mips_send: could not spawn larp-mips-encode worker");
+            Ok(_) => {
+                MIPS_ENCODER_ALIVE.store(true, Ordering::Release);
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "mips_send: could not spawn larp-mips-encode worker");
+            }
         }
     });
 }
@@ -24004,6 +24010,10 @@ impl Host {
                         "mips_send_detail (empty ops, slow submission trim)"
                     );
                 }
+                return;
+            }
+            if !should_encode_mips_inline(sync_only, MIPS_ENCODER_ALIVE.load(Ordering::Acquire)) {
+                wake_mips_encoder();
                 return;
             }
             let serial_guard = if sync_only {
@@ -46301,5 +46311,28 @@ mod discard_tail_kind_tests {
         assert!(push_discard_event_inner(&mut events, &tail, DiscardEvent::TaintNonRt));
         assert_eq!(tail.load(Ordering::Relaxed), DISCARD_TAIL_NON_RT);
         assert_eq!(events.len(), 1);
+    }
+}
+
+/// Normal async gameplay (`!sync_only`) must not steal paced mip encoding
+/// inline on `larp-submit` when `larp-mips-encode` is alive (`c16a`: `5/6`
+/// `mips_send_detail` stalls were `3.7–6.0 ms` inline `encode_ms`). Fall back
+/// to inline only when `LARP_GPU_TIMING` forces synchronous submission or if
+/// spawning `larp-mips-encode` failed.
+#[inline]
+const fn should_encode_mips_inline(sync_only: bool, encoder_alive: bool) -> bool {
+    sync_only || !encoder_alive
+}
+
+#[cfg(test)]
+mod mips_encode_dispatch_tests {
+    use super::should_encode_mips_inline;
+
+    #[test]
+    fn mips_send_async_never_steals_inline_when_worker_alive() {
+        assert!(!should_encode_mips_inline(false, true));
+        assert!(should_encode_mips_inline(false, false));
+        assert!(should_encode_mips_inline(true, true));
+        assert!(should_encode_mips_inline(true, false));
     }
 }
