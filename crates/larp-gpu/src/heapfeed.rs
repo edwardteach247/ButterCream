@@ -3635,12 +3635,16 @@ pub fn written(address: usize, len: usize, event: Event) {
         }
         return;
     }
-    lasting_diff::invalidate_overlap(from, to);
     let direct = META.direct_ptr.load(Ordering::Relaxed);
     if direct == 0 {
+        // `written_fallback()` runs `lasting_diff::acquire_and_diff()` for
+        // `>= MIN_BYTES` `LASTING` `WriteBack`s and calls `invalidate_overlap()`
+        // itself when `pending_diff.is_none()`, so invalidating here would
+        // self-wipe `LASTING`'s own shadow before diffing (`13c615be` P0 bug).
         written_fallback(address, end, len, start, stop, direct, event);
         return;
     }
+    lasting_diff::invalidate_overlap(from, to);
     if CONTIGUOUS_ACTIVE.load(Ordering::Acquire) {
         let rebar_end = CONTIGUOUS_REBAR_END.load(Ordering::Acquire);
         let (rebar_span, upper_span) = classify_rebar_split_range(from, to, rebar_end);
@@ -3698,6 +3702,7 @@ mod lasting_diff {
 
     pub(super) const MIN_BYTES: usize = 8 << 20;
     const CHUNK_BYTES: usize = 16 << 10;
+    const PAGE_BYTES: usize = 4096;
     const LINE_BYTES: usize = 64;
     const MERGE_GAP: usize = 256;
     const SLOTS: usize = 4;
@@ -3705,6 +3710,60 @@ mod lasting_diff {
     const COLLAPSE_THRESHOLD: u32 = 3;
     const BYPASS_CALLS: u64 = 32;
     const MAX_LOGGED_RANGES: usize = 24;
+    const MAX_IN_FLIGHT_INV: usize = 256;
+
+    #[inline(always)]
+    fn forced_words(len: usize) -> usize {
+        len.div_ceil(PAGE_BYTES).div_ceil(64)
+    }
+
+    #[inline]
+    fn mark_forced_range(bits: &mut Vec<u64>, slot_len: usize, rel_a: usize, rel_b: usize) {
+        if slot_len == 0 || rel_a >= rel_b {
+            return;
+        }
+        let end = rel_b.min(slot_len);
+        if rel_a >= end {
+            return;
+        }
+        let need = forced_words(slot_len);
+        if bits.len() != need {
+            bits.resize(need, 0);
+        }
+        let p0 = rel_a / PAGE_BYTES;
+        let p1 = (end - 1) / PAGE_BYTES;
+        for p in p0..=p1 {
+            bits[p / 64] |= 1u64 << (p % 64);
+        }
+    }
+
+    #[inline(always)]
+    fn is_page_forced(bits: &[u64], page: usize) -> bool {
+        let w = page / 64;
+        w < bits.len() && (bits[w] & (1u64 << (page % 64))) != 0
+    }
+
+    #[inline(always)]
+    fn any_forced_in_range(bits: &[u64], off: usize, len: usize) -> bool {
+        if bits.is_empty() || len == 0 {
+            return false;
+        }
+        let p0 = off / PAGE_BYTES;
+        let p1 = (off + len - 1) / PAGE_BYTES;
+        for p in p0..=p1 {
+            if is_page_forced(bits, p) {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[inline]
+    fn clear_forced_bits(bits: &mut [u64], cleared: &[u64]) {
+        for (dst, &mask) in bits.iter_mut().zip(cleared.iter()) {
+            *dst &= !mask;
+        }
+    }
 
     #[repr(align(64))]
     struct AlignedChunk([u8; CHUNK_BYTES]);
@@ -3713,16 +3772,28 @@ mod lasting_diff {
         from: usize,
         to: usize,
         shadow: Vec<u8>,
+        /// Per-`4 KiB`-page forced-send bitset (`384 B` for `12.28 MiB` `LASTING`).
+        /// Partial overlapping writes set only their touched pages instead of wiping
+        /// the entire shadow buffer, preserving `B -> A` soundness while keeping the
+        /// untouched ~99% of `LASTING` skipped (`full_seeds=1`).
+        forced_pages: Vec<u64>,
         last_used: u64,
         hits: u64,
         consecutive_collapses: u32,
         skip_until: u64,
     }
 
+    struct InFlight {
+        from: usize,
+        to: usize,
+        full_inv: bool,
+        inv_ranges: Vec<(usize, usize)>,
+    }
+
     struct Cache {
         tick: u64,
         slots: [Option<Slot>; SLOTS],
-        in_flight: Option<(usize, usize, bool)>,
+        in_flight: Option<InFlight>,
         logged_ranges: [(usize, usize); MAX_LOGGED_RANGES],
         logged_count: usize,
     }
@@ -3753,24 +3824,45 @@ mod lasting_diff {
         }
 
         fn invalidate_overlap(&mut self, from: usize, to: usize) -> bool {
-            let mut changed = false;
+            let mut bounds_changed = false;
             if from >= to {
                 return false;
             }
             for s in self.slots.iter_mut().flatten() {
                 if !s.shadow.is_empty() && s.from < to && s.to > from {
-                    s.shadow = Vec::new();
-                    s.consecutive_collapses = 0;
-                    changed = true;
+                    let ov_a = from.max(s.from) - s.from;
+                    let ov_b = to.min(s.to) - s.from;
+                    let slen = s.shadow.len();
+                    if ov_b.saturating_sub(ov_a) >= (slen / 4) * 3 {
+                        s.shadow = Vec::new();
+                        s.forced_pages.clear();
+                        s.consecutive_collapses = 0;
+                        bounds_changed = true;
+                    } else {
+                        mark_forced_range(&mut s.forced_pages, slen, ov_a, ov_b);
+                    }
                 }
             }
-            if let Some((if_from, if_to, ref mut inv)) = self.in_flight
-                && if_from < to
-                && if_to > from
+            if let Some(ref mut inf) = self.in_flight
+                && inf.from < to
+                && inf.to > from
             {
-                *inv = true;
+                let ia = from.max(inf.from);
+                let ib = to.min(inf.to);
+                let ilen = inf.to.saturating_sub(inf.from);
+                if ib.saturating_sub(ia) >= (ilen / 4) * 3 || inf.inv_ranges.len() >= MAX_IN_FLIGHT_INV {
+                    inf.full_inv = true;
+                } else if let Some(last) = inf.inv_ranges.last_mut()
+                    && ia <= last.1
+                    && ib >= last.0
+                {
+                    last.0 = last.0.min(ia);
+                    last.1 = last.1.max(ib);
+                } else {
+                    inf.inv_ranges.push((ia, ib));
+                }
             }
-            changed
+            bounds_changed
         }
 
         fn invalidate_overlap_except(&mut self, from: usize, to: usize) -> bool {
@@ -3782,6 +3874,7 @@ mod lasting_diff {
                     && s.to > from
                 {
                     s.shadow = Vec::new();
+                    s.forced_pages.clear();
                     s.consecutive_collapses = 0;
                     changed = true;
                 }
@@ -3853,6 +3946,7 @@ mod lasting_diff {
             let _ = self.invalidate_overlap_except(from, to);
             if let Some(slot) = self.slots.iter_mut().find_map(|s| s.as_mut().filter(|s| s.from == from && s.to == to)) {
                 slot.shadow = seed;
+                slot.forced_pages.clear();
                 slot.last_used = self.tick;
                 slot.hits = slot.hits.saturating_add(1);
                 return 0;
@@ -3872,6 +3966,7 @@ mod lasting_diff {
                 from,
                 to,
                 shadow: seed,
+                forced_pages: Vec::new(),
                 last_used: self.tick,
                 hits: 1,
                 consecutive_collapses: 0,
@@ -3956,6 +4051,7 @@ mod lasting_diff {
         pub(super) full_seed: Option<Vec<u8>>,
         pub(super) line_updates: Vec<(usize, [u8; LINE_BYTES])>,
         pub(super) tail_update: Option<(usize, Vec<u8>)>,
+        pub(super) forced_snap: Vec<u64>,
         pub(super) total_bytes: usize,
         pub(super) sent_bytes: usize,
         pub(super) dirty_bytes: usize,
@@ -4156,6 +4252,17 @@ mod lasting_diff {
         to: usize,
         shadow: &[u8],
         use_avx2: bool,
+        read_chunk: impl FnMut(usize, &mut [u8]) -> bool,
+    ) -> Option<DiffPlan> {
+        diff_against_shadow_forced(from, to, shadow, &[], use_avx2, read_chunk)
+    }
+
+    pub(super) fn diff_against_shadow_forced(
+        from: usize,
+        to: usize,
+        shadow: &[u8],
+        forced_pages: &[u64],
+        use_avx2: bool,
         mut read_chunk: impl FnMut(usize, &mut [u8]) -> bool,
     ) -> Option<DiffPlan> {
         let len = to.saturating_sub(from);
@@ -4192,6 +4299,155 @@ mod lasting_diff {
                 return None;
             }
             read_ns = read_ns.saturating_add(tr.elapsed().as_nanos() as u64);
+            let chunk_has_forced = any_forced_in_range(forced_pages, off, chunk_len);
+            if chunk_has_forced {
+                let mut pg_off = 0usize;
+                while pg_off < chunk_len {
+                    let pg_abs = off + pg_off;
+                    let pg_idx = pg_abs / PAGE_BYTES;
+                    let pg_step = (PAGE_BYTES - (pg_abs % PAGE_BYTES)).min(chunk_len - pg_off);
+                    let pg_dst = &dst[pg_off..pg_off + pg_step];
+                    let pg_sh = &sh[pg_off..pg_off + pg_step];
+                    if is_page_forced(forced_pages, pg_idx) {
+                        dirty_bytes += pg_step;
+                        if dirty_bytes > collapse_at {
+                            let diff_us = t0.elapsed().as_micros() as u64;
+                            let read_us = read_ns / 1000;
+                            return Some(DiffPlan {
+                                spans: vec![(from, to)],
+                                full_seed: None,
+                                line_updates: Vec::new(),
+                                tail_update: None,
+                                forced_snap: Vec::new(),
+                                total_bytes: len,
+                                sent_bytes: len,
+                                dirty_bytes,
+                                diff_us,
+                                read_us,
+                                cmp_us: diff_us.saturating_sub(read_us),
+                                from,
+                                to,
+                                collapsed: true,
+                                cold_new: false,
+                                in_flight: false,
+                            });
+                        }
+                        push_merged_span(&mut spans, from + pg_abs, from + pg_abs + pg_step);
+                        let fl = pg_step / LINE_BYTES;
+                        for l in 0..fl {
+                            let ls = l * LINE_BYTES;
+                            let mut copy = [0u8; LINE_BYTES];
+                            copy.copy_from_slice(&pg_dst[ls..ls + LINE_BYTES]);
+                            line_updates.push((pg_abs + ls, copy));
+                        }
+                        let rem = fl * LINE_BYTES;
+                        if rem < pg_step {
+                            tail_update = Some((pg_abs + rem, pg_dst[rem..pg_step].to_vec()));
+                        }
+                    } else {
+                        let fl = pg_step / LINE_BYTES;
+                        let collapsed = {
+                            #[cfg(target_arch = "x86_64")]
+                            if use_avx2 {
+                                // SAFETY: caller verified AVX2 support; slices cover `fl * 64` bytes.
+                                unsafe {
+                                    diff_chunk_avx2(
+                                        pg_dst.as_ptr(),
+                                        pg_sh.as_ptr(),
+                                        fl,
+                                        from,
+                                        pg_abs,
+                                        collapse_at,
+                                        &mut dirty_bytes,
+                                        &mut spans,
+                                        &mut line_updates,
+                                    )
+                                }
+                            } else {
+                                diff_chunk_scalar(
+                                    pg_dst,
+                                    pg_sh,
+                                    fl,
+                                    from,
+                                    pg_abs,
+                                    collapse_at,
+                                    &mut dirty_bytes,
+                                    &mut spans,
+                                    &mut line_updates,
+                                )
+                            }
+                            #[cfg(not(target_arch = "x86_64"))]
+                            {
+                                let _ = use_avx2;
+                                diff_chunk_scalar(
+                                    pg_dst,
+                                    pg_sh,
+                                    fl,
+                                    from,
+                                    pg_abs,
+                                    collapse_at,
+                                    &mut dirty_bytes,
+                                    &mut spans,
+                                    &mut line_updates,
+                                )
+                            }
+                        };
+                        if collapsed {
+                            let diff_us = t0.elapsed().as_micros() as u64;
+                            let read_us = read_ns / 1000;
+                            return Some(DiffPlan {
+                                spans: vec![(from, to)],
+                                full_seed: None,
+                                line_updates: Vec::new(),
+                                tail_update: None,
+                                forced_snap: Vec::new(),
+                                total_bytes: len,
+                                sent_bytes: len,
+                                dirty_bytes,
+                                diff_us,
+                                read_us,
+                                cmp_us: diff_us.saturating_sub(read_us),
+                                from,
+                                to,
+                                collapsed: true,
+                                cold_new: false,
+                                in_flight: false,
+                            });
+                        }
+                        let rem = fl * LINE_BYTES;
+                        if rem < pg_step && &pg_dst[rem..pg_step] != &pg_sh[rem..pg_step] {
+                            dirty_bytes += pg_step - rem;
+                            if dirty_bytes > collapse_at {
+                                let diff_us = t0.elapsed().as_micros() as u64;
+                                let read_us = read_ns / 1000;
+                                return Some(DiffPlan {
+                                    spans: vec![(from, to)],
+                                    full_seed: None,
+                                    line_updates: Vec::new(),
+                                    tail_update: None,
+                                    forced_snap: Vec::new(),
+                                    total_bytes: len,
+                                    sent_bytes: len,
+                                    dirty_bytes,
+                                    diff_us,
+                                    read_us,
+                                    cmp_us: diff_us.saturating_sub(read_us),
+                                    from,
+                                    to,
+                                    collapsed: true,
+                                    cold_new: false,
+                                    in_flight: false,
+                                });
+                            }
+                            tail_update = Some((pg_abs + rem, pg_dst[rem..pg_step].to_vec()));
+                            push_merged_span(&mut spans, from + pg_abs + rem, from + pg_abs + pg_step);
+                        }
+                    }
+                    pg_off += pg_step;
+                }
+                off += chunk_len;
+                continue;
+            }
             let full_lines = chunk_len / LINE_BYTES;
             let collapsed = {
                 #[cfg(target_arch = "x86_64")]
@@ -4247,6 +4503,7 @@ mod lasting_diff {
                     full_seed: None,
                     line_updates: Vec::new(),
                     tail_update: None,
+                    forced_snap: Vec::new(),
                     total_bytes: len,
                     sent_bytes: len,
                     dirty_bytes,
@@ -4274,6 +4531,7 @@ mod lasting_diff {
                             full_seed: None,
                             line_updates: Vec::new(),
                             tail_update: None,
+                            forced_snap: Vec::new(),
                             total_bytes: len,
                             sent_bytes: len,
                             dirty_bytes,
@@ -4301,6 +4559,7 @@ mod lasting_diff {
             full_seed: None,
             line_updates,
             tail_update,
+            forced_snap: forced_pages.to_vec(),
             total_bytes: len,
             sent_bytes,
             dirty_bytes,
@@ -4368,7 +4627,12 @@ mod lasting_diff {
                 if bypass {
                     Lookup::Bypass
                 } else {
-                    cache.in_flight = Some((from, to, false));
+                    cache.in_flight = Some(InFlight {
+                        from,
+                        to,
+                        full_inv: false,
+                        inv_ranges: Vec::new(),
+                    });
                     publish_bounds(&cache);
                     flight_guard.0 = true;
                     if shadow_empty {
@@ -4376,17 +4640,23 @@ mod lasting_diff {
                         Lookup::Cold
                     } else {
                         let slot = cache.slots[slot_idx].as_ref().unwrap();
-                        Lookup::Diff(diff_against_shadow(
+                        Lookup::Diff(diff_against_shadow_forced(
                             from,
                             to,
                             &slot.shadow,
+                            &slot.forced_pages,
                             has_avx2(),
                             read_chunk_safe,
                         ))
                     }
                 }
             } else {
-                cache.in_flight = Some((from, to, false));
+                cache.in_flight = Some(InFlight {
+                    from,
+                    to,
+                    full_inv: false,
+                    inv_ranges: Vec::new(),
+                });
                 publish_bounds(&cache);
                 flight_guard.0 = true;
                 cache.note_range_once(from, to, "cold_new");
@@ -4440,6 +4710,7 @@ mod lasting_diff {
             full_seed: Some(seed),
             line_updates: Vec::new(),
             tail_update: None,
+            forced_snap: Vec::new(),
             total_bytes: len,
             sent_bytes: len,
             dirty_bytes: len,
@@ -4465,12 +4736,9 @@ mod lasting_diff {
         let mut evicts = 0u64;
         {
             let mut cache = STATE.lock().unwrap_or_else(|e| e.into_inner());
-            let invalidated = if was_in_flight {
-                cache.in_flight.take().is_some_and(|(_, _, inv)| inv)
-            } else {
-                false
-            };
-            if invalidated {
+            let inf = if was_in_flight { cache.in_flight.take() } else { None };
+            let full_inv = inf.as_ref().is_some_and(|i| i.full_inv);
+            if full_inv {
                 let _ = cache.invalidate_overlap(plan.from, plan.to);
             } else if is_full || !is_empty || is_collapsed {
                 let tick = cache.tick;
@@ -4486,26 +4754,64 @@ mod lasting_diff {
                         if slot.consecutive_collapses >= COLLAPSE_THRESHOLD {
                             // Drop shadow bytes and bypass diffing briefly for genuinely dynamic buffers.
                             slot.shadow = Vec::new();
+                            slot.forced_pages.clear();
                             slot.skip_until = tick.wrapping_add(BYPASS_CALLS);
                             slot.consecutive_collapses = 0;
                         } else {
                             apply_plan_to_shadow(&mut slot.shadow, &mut plan);
+                            if is_full {
+                                slot.forced_pages.clear();
+                            } else if !plan.forced_snap.is_empty() {
+                                clear_forced_bits(&mut slot.forced_pages, &plan.forced_snap);
+                            }
                         }
                     } else {
                         slot.consecutive_collapses = 0;
                         apply_plan_to_shadow(&mut slot.shadow, &mut plan);
+                        if is_full {
+                            slot.forced_pages.clear();
+                        } else if !plan.forced_snap.is_empty() {
+                            clear_forced_bits(&mut slot.forced_pages, &plan.forced_snap);
+                        }
+                    }
+                    if let Some(ref i) = inf {
+                        let slen = slot.shadow.len();
+                        for &(ia, ib) in &i.inv_ranges {
+                            mark_forced_range(&mut slot.forced_pages, slen, ia.max(slot.from) - slot.from, ib.min(slot.to) - slot.from);
+                        }
                     }
                 } else if let Some(seed) = plan.full_seed.take() {
                     evicts = cache.insert_seed(plan.from, plan.to, seed);
+                    if let Some(ref i) = inf
+                        && !i.inv_ranges.is_empty()
+                        && let Some(slot) = cache
+                            .slots
+                            .iter_mut()
+                            .find_map(|s| s.as_mut().filter(|s| s.from == plan.from && s.to == plan.to))
+                    {
+                        let slen = slot.shadow.len();
+                        for &(ia, ib) in &i.inv_ranges {
+                            mark_forced_range(&mut slot.forced_pages, slen, ia.max(slot.from) - slot.from, ib.min(slot.to) - slot.from);
+                        }
+                    }
                 }
             } else {
-                // Clean diff resets collapse streak.
+                // Clean diff resets collapse streak and clears any snapshotted forced bits.
                 if let Some(slot) = cache
                     .slots
                     .iter_mut()
                     .find_map(|s| s.as_mut().filter(|s| s.from == plan.from && s.to == plan.to))
                 {
                     slot.consecutive_collapses = 0;
+                    if !plan.forced_snap.is_empty() {
+                        clear_forced_bits(&mut slot.forced_pages, &plan.forced_snap);
+                    }
+                    if let Some(ref i) = inf {
+                        let slen = slot.shadow.len();
+                        for &(ia, ib) in &i.inv_ranges {
+                            mark_forced_range(&mut slot.forced_pages, slen, ia.max(slot.from) - slot.from, ib.min(slot.to) - slot.from);
+                        }
+                    }
                 }
             }
             publish_bounds(&cache);
@@ -4592,26 +4898,63 @@ mod lasting_diff {
         assert_eq!(cache.insert_seed(base, end, vec![0xAAu8; len]), 0);
         assert_eq!(cache.active_bounds(), (base, end, 1));
 
-        // 2. Non-overlapping write MUST leave slot intact.
+        // 2. Non-overlapping write MUST leave slot and forced_pages intact.
         assert!(!cache.invalidate_overlap(end, end + 4096));
         assert!(!cache.invalidate_overlap(base - 4096, base));
         assert_eq!(cache.active_bounds(), (base, end, 1));
+        assert!(cache.slots[0].as_ref().unwrap().forced_pages.is_empty());
 
-        // 3. Overlapping partial write (e.g. <8 MiB WriteBack or direct write with B)
-        //    MUST invalidate the cached shadow so returning to A cannot skip the B -> A upload.
-        assert!(cache.invalidate_overlap(base + 4096, base + 8192));
+        // 3. Partial overlapping write (e.g. <8 MiB WriteBack or direct write with B)
+        //    MUST preserve the cached shadow while marking ONLY touched 4 KiB page(s)
+        //    so returning to A STILL uploads page 1 without nuking the untouched 28 KiB.
+        assert!(!cache.invalidate_overlap(base + 4096, base + 8192));
+        assert_eq!(cache.active_bounds(), (base, end, 1));
+        {
+            let slot = cache.slots[0].as_ref().unwrap();
+            assert_eq!(slot.shadow.len(), len);
+            assert!(!is_page_forced(&slot.forced_pages, 0));
+            assert!(is_page_forced(&slot.forced_pages, 1));
+            assert!(!is_page_forced(&slot.forced_pages, 2));
+        }
+
+        // 4. Subsequent full WriteBack with IDENTICAL bytes A MUST still emit ONLY page 1.
+        let src_a = vec![0xAAu8; len];
+        let mut plan = {
+            let slot = cache.slots[0].as_ref().unwrap();
+            diff_against_shadow_forced(base, end, &slot.shadow, &slot.forced_pages, true, |at, dst| {
+                let o = at - base;
+                dst.copy_from_slice(&src_a[o..o + dst.len()]);
+                true
+            })
+            .expect("diff plan")
+        };
+        assert_eq!(plan.spans, vec![(base + 4096, base + 8192)]);
+        assert_eq!(plan.sent_bytes, 4096);
+        assert!(plan.full_seed.is_none());
+        // Simulate commit clearing snapshotted forced bits -> next identical diff skips all 32 KiB.
+        {
+            let slot = cache.slots[0].as_mut().unwrap();
+            apply_plan_to_shadow(&mut slot.shadow, &mut plan);
+            clear_forced_bits(&mut slot.forced_pages, &plan.forced_snap);
+        }
+        let clean = {
+            let slot = cache.slots[0].as_ref().unwrap();
+            diff_against_shadow_forced(base, end, &slot.shadow, &slot.forced_pages, true, |at, dst| {
+                let o = at - base;
+                dst.copy_from_slice(&src_a[o..o + dst.len()]);
+                true
+            })
+            .expect("clean diff plan")
+        };
+        assert!(clean.spans.is_empty());
+
+        // 5. >=75% overlapping write still clears shadow bytes completely.
+        assert!(cache.invalidate_overlap(base, base + (len / 4) * 3));
         assert_eq!(cache.active_bounds(), (usize::MAX, 0, 0));
-        assert!(
-            cache.slots[0].as_ref().is_some_and(|s| s.shadow.is_empty()),
-            "partial overlapping write must clear shadow bytes"
-        );
+        assert!(cache.slots[0].as_ref().unwrap().shadow.is_empty());
+        assert!(cache.slots[0].as_ref().unwrap().forced_pages.is_empty());
 
-        // 4. Subsequent full WriteBack with bytes A sees empty shadow -> full upload span.
-        let slot = cache.slots[0].as_ref().unwrap();
-        let needs_full_reseed = slot.shadow.is_empty();
-        assert!(needs_full_reseed);
-
-        // 5. Overlapping resized seed invalidates the narrower slot so it cannot go stale.
+        // 6. Overlapping resized seed invalidates the narrower slot so it cannot go stale.
         cache.tick = 2;
         assert_eq!(cache.insert_seed(base, end, vec![0xAAu8; len]), 0);
         assert_eq!(cache.active_bounds(), (base, end, 1));
@@ -4625,11 +4968,12 @@ mod lasting_diff {
             .is_none_or(|s| s.shadow.is_empty());
         assert!(narrow_shadow_empty, "resized overlapping seed must clear narrower slot");
 
-        // 6. Verify bypass `skip_until` metadata survives partial invalidation.
+        // 7. Verify bypass `skip_until` metadata survives >=75% invalidation.
         cache.slots[0] = Some(Slot {
             from: base,
             to: end,
             shadow: vec![0xCCu8; 64],
+            forced_pages: Vec::new(),
             last_used: 10,
             hits: 5,
             consecutive_collapses: 2,
@@ -4641,12 +4985,19 @@ mod lasting_diff {
         assert_eq!(s.skip_until, 42);
         assert_eq!(s.consecutive_collapses, 0);
 
-        // 7. In-flight diff touching overlapping bytes gets marked invalidated.
-        cache.in_flight = Some((base, end, false));
+        // 8. Mid-diff in-flight partial write records exact range without full_inv.
+        cache.in_flight = Some(InFlight {
+            from: base,
+            to: end,
+            full_inv: false,
+            inv_ranges: Vec::new(),
+        });
         assert!(!cache.invalidate_overlap(end, end + 128));
-        assert_eq!(cache.in_flight, Some((base, end, false)));
+        assert!(cache.in_flight.as_ref().unwrap().inv_ranges.is_empty());
         assert!(!cache.invalidate_overlap(base + 128, base + 256));
-        assert_eq!(cache.in_flight, Some((base, end, true)));
+        let inf = cache.in_flight.as_ref().unwrap();
+        assert!(!inf.full_inv);
+        assert_eq!(inf.inv_ranges, vec![(base + 128, base + 256)]);
     }
 }
 
