@@ -1254,13 +1254,13 @@ impl Sent {
             let k = self.kinds[c][p];
             if k == cbv_k || k == srv_k || k == tbl_k {
                 let val = self.values[c][p];
-                if val != 0 {
+                if val != 0 && val != u64::MAX {
                     bind_one(k, p as u32, val);
                 }
             }
         }
         for (idx, &(k, val)) in self.extra[c].iter().enumerate() {
-            if (k == cbv_k || k == srv_k || k == tbl_k) && val != 0 {
+            if (k == cbv_k || k == srv_k || k == tbl_k) && val != 0 && val != u64::MAX {
                 bind_one(k, (SENT_INLINE + idx) as u32, val);
             }
         }

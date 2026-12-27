@@ -3809,7 +3809,13 @@ impl State {
                     list.list7.RSSetShadingRateImage(None);
                 }
                 self.rebind_prepass_baseline_with_plan(list, entry, &plan);
-                self.sent.sync_cbvs(list, false);
+                // NOTE: Do NOT call `self.sent.sync_cbvs(list, false)` here!
+                // `rebind_prepass_baseline_with_plan` binds `entry.root_raw` directly without
+                // updating `self.sent`, so `sync_cbvs` would replay stale `self.sent` slots
+                // from a prior graphics root signature onto `entry.root_raw` (crashing Pascal
+                // `nvwgf2umx.dll+0x68a505` with `0xC0000005` read `0xffffffffffffffff`).
+                // Entry #0 already binds 100% of `entry.root_args` fresh after `hoist_pass_gathers`,
+                // and no barriers occur between entries in `queue.entries` (`id=1003` safe).
                 crate::query::before_draw(list);
                 if let (Some(sig), Some(dst_buf)) = (
                     ID3D12CommandSignature::from_raw_borrowed(&sig_ptr),
