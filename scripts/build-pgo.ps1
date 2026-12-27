@@ -375,12 +375,13 @@ function Assert-PgoSteadyHoldReset {
                 if ($matchesReset.Count -gt 0) { $dirSawReset = $true }
                 $matchesSteady = @(Select-String -LiteralPath $lf.FullName -Pattern 'steady_hold.*pgo: reset LLVM profile counters|pgo: reset LLVM profile counters.*steady_hold|reason="steady_hold"' -ErrorAction SilentlyContinue)
                 if ($matchesSteady.Count -gt 0) { $dirSawSteady = $true }
-                $bgLines = @(Select-String -LiteralPath $lf.FullName -Pattern 'bg_gfx_pending_at_measure_start=(\d+)' -ErrorAction SilentlyContinue)
+                $bgLines = @(Select-String -LiteralPath $lf.FullName -Pattern 'bg_gfx_pending_at_measure_start' -ErrorAction SilentlyContinue)
                 foreach ($bgl in $bgLines) {
-                    if ($bgl.Line -match 'bg_gfx_pending_at_measure_start=(\d+)') {
+                    $cleanLine = [regex]::Replace([string]$bgl.Line, '\x1b\[[0-9;]*m', '')
+                    if ($cleanLine -match 'bg_gfx_pending_at_measure_start=(\d+)') {
                         $dirBgVal = [int]$Matches[1]
                     }
-                    if ($bgl.Line -match 'timed_out=true') {
+                    if ($cleanLine -match 'timed_out=true') {
                         $dirBgTimedOut = $true
                     }
                 }
