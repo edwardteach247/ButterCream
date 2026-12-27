@@ -495,23 +495,6 @@ fn mesh_rest_on_fast() -> bool {
 }
 
 #[inline(always)]
-fn mesh_rest_direct_fast() -> bool {
-    static STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
-    let s = STATE.load(Ordering::Relaxed);
-    if s != 0 {
-        return s == 2;
-    }
-    #[cold]
-    #[inline(never)]
-    fn init() -> bool {
-        let on = crate::mesh_rest::rest_direct();
-        STATE.store(if on { 2 } else { 1 }, Ordering::Relaxed);
-        on
-    }
-    init()
-}
-
-#[inline(always)]
 fn cull_wait_chain_fast() -> bool {
     static STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
     let s = STATE.load(Ordering::Relaxed);
@@ -1413,7 +1396,7 @@ pub(crate) struct State {
     /// Cached zero-GS `TOPO(19)` expanded indirect argument buffers (4-entry MRU)
     /// for `(host_list_id, host_list_indirect_epoch, kind, stride, max, arguments, count)`.
     rect_indirect_cache: [Option<RectIndirectCache>; RECT_INDIRECT_CACHE_SLOTS],
-    /// Fast 1-byte guard avoiding a 4-slot loop in `clear_rect_indirect_cache()`
+    /// Fast 1-byte guard avoiding a 4-slot loop in `clear_all_indirect_caches()`
     /// across all `dispatch` and `execute_indirect` calls when no rect cache entry exists.
     has_rect_indirect_cache: bool,
     /// Cached Tier-A `CornerVs` expanded indirect draw buffers (lazily allocated
@@ -2376,7 +2359,7 @@ impl State {
             m.forget();
         }
         self.input_copies.clear();
-        self.clear_rect_indirect_cache();
+        self.clear_all_indirect_caches();
         // The staged slots its lists named may be given back.
         self.live.end();
         if self.tables_gone && self.dynamic.is_empty() {
@@ -6570,6 +6553,10 @@ impl State {
             }
             self.has_rect_indirect_cache = false;
         }
+    }
+
+    #[inline]
+    fn clear_corner_indirect_cache(&mut self) {
         if self.has_corner_indirect_cache {
             if let Some(cache) = self.corner_indirect_cache.as_deref_mut() {
                 for slot in cache.iter_mut() {
@@ -6578,6 +6565,12 @@ impl State {
             }
             self.has_corner_indirect_cache = false;
         }
+    }
+
+    #[inline]
+    fn clear_all_indirect_caches(&mut self) {
+        self.clear_rect_indirect_cache();
+        self.clear_corner_indirect_cache();
     }
 
     #[inline]
@@ -7668,7 +7661,7 @@ impl State {
         list.set_bound_view_heap(0);
         list.note_all_stages();
         list.bump_indirect_epoch();
-        self.clear_rect_indirect_cache();
+        self.clear_all_indirect_caches();
         self.set_again(list);
     }
 
@@ -7700,7 +7693,7 @@ impl State {
     #[cold]
     #[inline(never)]
     fn set_again_after_plane_pass(&mut self) {
-        self.clear_rect_indirect_cache();
+        self.clear_all_indirect_caches();
         self.v2_bind.invalidate_om_and_topology();
         self.host_pipeline = 0;
         self.host_depth_bias = None;
@@ -7727,7 +7720,7 @@ impl State {
     #[cold]
     #[inline(never)]
     fn set_again(&mut self, _list: &HostList) {
-        self.clear_rect_indirect_cache();
+        self.clear_all_indirect_caches();
         self.v2_bind.invalidate_om_and_topology();
         self.host_pipeline = 0;
         self.host_depth_bias = None;
@@ -10407,7 +10400,7 @@ impl State {
         list.note_prior_indirect_hazard();
         self.invalidate_last_draw();
         if self.has_any_indirect_cache() {
-            self.clear_rect_indirect_cache();
+            self.clear_all_indirect_caches();
         }
         list.bump_indirect_epoch();
         let Some(p) = self.resolve_pipeline() else {
@@ -11715,7 +11708,7 @@ impl State {
         self.flush_mdei(list);
         self.invalidate_last_draw();
         if self.has_any_indirect_cache() {
-            self.clear_rect_indirect_cache();
+            self.clear_all_indirect_caches();
         }
         list.bump_indirect_epoch();
         if self.masked_out() {
@@ -11804,10 +11797,6 @@ impl State {
                 self.pass_has_drawn = true;
             }
             self.cull_chain_dispatched = false;
-            if crate::mesh_rest::rest_direct() {
-                list.leave_mesh_pipeline();
-                self.host_pipeline = 0;
-            }
             #[cfg(feature = "diagnostics")]
             crate::passrec::after(list, recorded);
             #[cfg(feature = "diagnostics")]
@@ -17226,7 +17215,7 @@ impl State {
             if prepared.is_some_and(|p| p.any_stores) {
                 list.bump_indirect_epoch();
                 list.note_prior_gpu_write();
-                self.clear_rect_indirect_cache();
+                self.clear_all_indirect_caches();
             }
             // Evaluate full-RT overwrite proof BEFORE tainting bound targets (`FN2-MEM.5`).
             // Fast-skips in 2 loads once the bound RT/DSV set was already tainted on this list epoch.
@@ -17811,7 +17800,7 @@ impl State {
             if p.any_stores {
                 list.bump_indirect_epoch();
                 list.note_prior_gpu_write();
-                self.clear_rect_indirect_cache();
+                self.clear_all_indirect_caches();
             }
             // Evaluate full-RT overwrite proof BEFORE tainting bound targets (`FN2-MEM.5`).
             // Fast-skips in 2 loads once the bound RT/DSV set was already tainted on this list epoch.
@@ -18774,7 +18763,7 @@ impl State {
 
     /// Marks all populated host/fixed-function state dirty without needing a `&HostList`.
     fn set_again_pending(&mut self) {
-        self.clear_rect_indirect_cache();
+        self.clear_all_indirect_caches();
         self.v2_bind.invalidate_om_and_topology();
         self.host_pipeline = 0;
         self.host_depth_bias = None;

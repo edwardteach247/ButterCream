@@ -338,15 +338,11 @@ mod keptagain;
 mod keptorder;
 mod maintenance;
 
-#[allow(unused_imports)]
-pub(crate) use maintenance::flush_ready_for_send as flush_ready_compaction;
-#[allow(dead_code)]
-mod read_buffers;
 pub use keptorder::order_signals;
 
 /// Tiered, `dirty_len`-zeroed mip read-buffer recycler (`Cycle 18 C18-3`).
 ///
-/// Replaces the fixed 4 x 4 MiB VRAM-pressure-gated pool in `read_buffers.rs`
+/// Replaces the legacy fixed 4 x 4 MiB VRAM-pressure-gated pool
 /// for `mips::Memory`:
 /// - Five size tiers (`256 KiB`, `1 MiB`, `4 MiB`, `8 MiB`, `16 MiB`) cover
 ///   both concurrent streaming bursts (>4 in-flight reads) and >4 MiB mip

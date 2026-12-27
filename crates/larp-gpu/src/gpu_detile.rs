@@ -226,25 +226,6 @@ pub fn fused_detile_enabled() -> bool {
     })
 }
 
-/// Snapshot of Stage 0 fused GPU detile telemetry counters.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct FusedStats {
-    pub fused_batches: u64,
-    pub fused_blocks: u64,
-    pub total_us: u64,
-    pub fallback: u64,
-}
-
-#[inline]
-pub fn fused_stats() -> FusedStats {
-    FusedStats {
-        fused_batches: FUSED_BATCHES.load(Relaxed),
-        fused_blocks: FUSED_BLOCKS.load(Relaxed),
-        total_us: FUSED_TOTAL_US.load(Relaxed),
-        fallback: FUSED_FALLBACKS.load(Relaxed),
-    }
-}
-
 pub(crate) fn record_fused_telemetry(batches: u64, blocks: u64, elapsed_us: u64, fallback: u64) {
     let b = FUSED_BATCHES.fetch_add(batches, Relaxed) + batches;
     let blks = FUSED_BLOCKS.fetch_add(blocks, Relaxed) + blocks;
@@ -293,6 +274,7 @@ pub fn async_compute_enabled() -> bool {
 
 /// Stage 0 counters for GPU detile submissions (incl. async `COMPUTE` ring,
 /// bounds safety guard, VRAM headroom fallback, and scratch pool efficiency).
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AsyncDetileStats {
     pub gpu_detile_batches: u64,
@@ -306,11 +288,7 @@ pub struct AsyncDetileStats {
     pub scratch_pool_evicts: u64,
 }
 
-#[inline]
-pub fn detile_batches() -> u64 {
-    DETILE_BATCHES.load(Relaxed)
-}
-
+#[cfg(test)]
 #[inline]
 pub fn async_stats() -> AsyncDetileStats {
     AsyncDetileStats {

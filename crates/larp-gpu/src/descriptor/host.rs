@@ -1160,7 +1160,7 @@ impl ChangedSlots {
 
 /// Compact tag for the null descriptor kind currently resident in a title slot
 /// (expanded to 8 exact typed buffer kinds per `40-delusion 7a6a4b4` so
-/// `LARP_KEPT_SWEEP` writes the exact raw/float/uint/sint null a shader expects,
+/// `<= 12 GiB` VRAM `KeptSlots` sweeps write the exact raw/float/uint/sint null a shader expects,
 /// preventing AMD RDNA device removal on type mismatch).
 const NULL_KIND_OTHER: u8 = 0;
 const NULL_KIND_CBV: u8 = 1;
@@ -1295,7 +1295,7 @@ pub(crate) struct HostHeap {
     /// Per-slot null descriptor kind (protected by `made_locks[index & 63]`)
     /// so repeated `By::Write` buffer views skip redundant `null_for` driver calls.
     null_kind: Box<[std::sync::atomic::AtomicU8]>,
-    /// `LARP_KEPT_SWEEP=1` (`super::keptsweep`): exact null kind of the view
+    /// `<= 12 GiB` VRAM `frame_reset` sweep (`super::keptsweep::stale`): exact null kind of the view
     /// pinned in virtual slot `index` (`NULL_KIND_OTHER` for none/textures);
     /// zero-length when off (zero memory or CPU cost).
     sweep_kind: Box<[std::sync::atomic::AtomicU8]>,
@@ -2047,25 +2047,19 @@ pub(crate) fn kept_slots_swept() -> u64 {
 
 #[inline]
 fn low_vram_kept_sweep_enabled() -> bool {
-    if std::env::var("LARP_KEPT_SWEEP").is_ok_and(|v| {
-        matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
-    }) {
-        return false;
-    }
     crate::host::host_if_initialized()
         .is_some_and(|h| kept_slots_low_vram_eligible(h.adapter_memory()))
 }
 
 /// `[CLEAN-ROOM]` `<= 12 GB` VRAM stale `KeptSlots` sweep invoked from
-/// `cardmem::frame_reset()`. Uses the same two-phase `order_serial()` /
-/// `order_passed()` guard as `super::keptsweep::sweep()` so no in-flight
-/// command list reference is ever cleared.
+/// `cardmem::frame_reset()`. Uses the two-phase `order_serial()` /
+/// `order_passed()` guard so no in-flight command list reference is ever cleared.
 pub(crate) fn sweep_kept_on_frame_reset() -> usize {
     use std::sync::atomic::Ordering::Relaxed;
     // Always advance persistent SM 6.6 bindless quarantine (6-frame hold) and
     // 120-frame scratch-slot borrow cooldown on `frame_reset` across all VRAM tiers.
     let _ = crate::grc_flush::bindless_maybe_advance_frame(crate::host::last_landed_frame());
-    if !super::keptsweep::on() && !low_vram_kept_sweep_enabled() {
+    if !low_vram_kept_sweep_enabled() {
         return 0;
     }
     static LAST_ENDED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -2516,7 +2510,7 @@ impl HostHeap {
             null_kind: (0..phys_cap as usize)
                 .map(|_| std::sync::atomic::AtomicU8::new(if sampler { NULL_KIND_OTHER } else { NULL_KIND_DEFAULT_SRV }))
                 .collect(),
-            sweep_kind: (0..if (super::keptsweep::on() || low_vram_kept_sweep_enabled()) && !sampler {
+            sweep_kind: (0..if low_vram_kept_sweep_enabled() && !sampler {
                 count as usize
             } else {
                 0
@@ -3552,13 +3546,6 @@ impl HostHeap {
         self.dynamic_base + 3
     }
 
-    /// `V6-E3`: returns this heap's `IndirectionTable` when virtualized bindless
-    /// descriptors are active (`LARP_INDIRECTION_TABLE != 0`).
-    #[inline(always)]
-    pub(crate) fn indirection(&self) -> Option<&super::indirection::IndirectionTable> {
-        self.indirection.as_ref()
-    }
-
     /// Ensures the permanent raw SRV of the unified `32 MiB` ReBAR `SLOT_TABLES`
     /// ring is bound at `slot_table_ring_slot()` and returns `(chunk_raw, slot, gpu_base, width)`.
     #[inline]
@@ -3635,15 +3622,6 @@ impl HostHeap {
             ind.publish(virt, phys);
             self.dirty_ring.record_dirty(virt);
         }
-    }
-
-    /// Retires `virt` back to `title_null` and quarantines its physical slot until
-    /// `frame::current() + 1` has landed on the GPU.
-    /// Records `dirty_ring` strictly after clearing `virt_to_phys`.
-    #[inline]
-    #[allow(dead_code)]
-    fn retire_phys_slot(&self, virt: u32) {
-        self.retire_phys_slot_with_key(virt, 0);
     }
 
     #[inline(always)]
@@ -3856,47 +3834,6 @@ impl HostHeap {
     /// The table's buffer, for a list to hold.
     pub(crate) fn strides_buffer(&self) -> Option<&ID3D12Resource> {
         self.strides.as_ref().map(|s| &s.0)
-    }
-
-    /// Physical title-slot capacity (`<= count`).
-    #[inline(always)]
-    pub(crate) fn phys_cap(&self) -> u32 {
-        self.phys_cap
-    }
-
-    /// Number of `SLOT_META` entries tracked in `strides_held`.
-    #[inline(always)]
-    pub(crate) fn strides_meta_count(&self) -> u32 {
-        self.strides_held.len() as u32
-    }
-
-    /// Authoritative CPU shadow of `SLOT_META[phys]`.
-    #[inline(always)]
-    pub(crate) fn strides_held_value(&self, phys: u32) -> Option<u32> {
-        self.strides_held.get(phys as usize).map(|v| v.load(Acquire))
-    }
-
-    /// Copies the authoritative `strides_held[0..count]` prefix into `dst`.
-    pub(crate) fn fill_strides_sync_slice(&self, dst: &mut [u32], count: u32) {
-        let n = (count as usize).min(self.strides_held.len()).min(dst.len());
-        for (i, out) in dst.iter_mut().take(n).enumerate() {
-            *out = self.strides_held[i].load(Acquire);
-        }
-    }
-
-    /// Synchronous fallback full-sync of title-slot `strides_held[0..phys_cap]`
-    /// directly into the mapped `strides` buffer.
-    pub(crate) fn full_sync_strides_to_mapped(&self) -> u32 {
-        let Some((_, _, data)) = &self.strides else {
-            return 0;
-        };
-        let n = (self.phys_cap as usize).min(self.strides_held.len());
-        for i in 0..n {
-            let v = self.strides_held[i].load(Acquire);
-            // SAFETY: `i < n <= SLOT_STRIDES_COUNT`.
-            unsafe { (*data as *mut u32).add(i).write_volatile(v) };
-        }
-        n as u32
     }
 
     /// Raw `(buffer, gpu_va, mapped_ptr)` tuple for the element-stride table (`SLOT_META`).
@@ -4164,7 +4101,7 @@ impl HostHeap {
         self.changed.contains(index)
     }
 
-    /// `LARP_KEPT_SWEEP=1` (`super::keptsweep`): replaces stale constant/buffer
+    /// `<= 12 GiB` VRAM `frame_reset` sweep (`super::keptsweep::stale`): replaces stale constant/buffer
     /// slots whose `VIEWS` entry was released (and is NOT held in `slotfree`)
     /// with the exact typed null descriptor of their kind and drops `kept`.
     pub(super) fn sweep_stale_kept(&self, handle_start: u64, step: u64, generations: &[u32]) -> usize {
@@ -4216,15 +4153,6 @@ impl HostHeap {
             KEPT_SLOTS_SWEPT.fetch_add(swept as u64, Relaxed);
         }
         swept
-    }
-
-    #[inline(always)]
-    fn is_made_ready(&self, index: u32) -> bool {
-        let word = (index as usize) >> 6;
-        let bit = 1u64 << (index & 63);
-        self.made_ready
-            .get(word)
-            .is_some_and(|w| w.load(std::sync::atomic::Ordering::Acquire) & bit != 0)
     }
 
     /// `V5-D4`: lock-free write-time dirty-slot generation ring for this heap.
@@ -5171,53 +5099,6 @@ fn view_object_addr(view: &View) -> u64 {
     /// title's write of the record.
     pub(crate) fn mirror(&self, index: u32, handle: u64, for_draw: bool) -> Option<View> {
         self.mirror_by(index, handle, if for_draw { By::Draw } else { By::Write })
-    }
-
-    /// Mirrors slot `index` for parallel `HeapMirrorPool` workers without moving
-    /// the 128-byte `View` across the return boundary, returning
-    /// `(entry, buffer_copy_watched)`.
-    #[allow(clippy::type_complexity)]
-    #[allow(dead_code)]
-    pub(crate) fn mirror_for_pass_entry(
-        &self,
-        index: u32,
-        handle: u64,
-    ) -> Option<(Option<u32>, Option<(Option<((crate::shadow::Found, u64, u64), (u64, u64))>, (u64, u64))>)> {
-        if index < self.count && self.is_made_ready(index) {
-            let prev_made = self.made[index as usize].load(std::sync::atomic::Ordering::Acquire);
-            if prev_made != 0 {
-                let reg_word = (index as usize) >> 6;
-                let reg_bit = 1u64 << (index & 63);
-                let was_reg_tex = self
-                    .is_registry_tex
-                    .get(reg_word)
-                    .is_some_and(|w| w.load(std::sync::atomic::Ordering::Relaxed) & reg_bit != 0);
-                if !was_reg_tex {
-                    let [tag, i, generation] = super::read_record::<3>(handle);
-                    if tag == VIEW_TAG {
-                        let key = u64::from(generation) << 32 | u64::from(i);
-                        if key != 0 && prev_made == key {
-                            if let Some(view) = view_at(i, generation) {
-                                #[cfg(feature = "diagnostics")]
-                                drawstat::add(drawstat::LOOKED, 1);
-                                let entry = (generation >> super::KIND_SHIFT == 0).then_some(i);
-                                let watched = if view.is_buffer() {
-                                    buffer_copy_watched(&view)
-                                } else {
-                                    None
-                                };
-                                return Some((entry, watched));
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        let mut hint = None;
-        let mut entry = None;
-        let view = self.make_from_with(index, handle, By::Draw, Again::No, false, Some(&mut hint), Some(&mut entry), true)?;
-        let watched = buffer_copy_watched_with_hint(&view, hint);
-        Some((entry, watched))
     }
 
     /// Fast `By::Write` mirror for a buffer view (`view.is_buffer() == true`)
@@ -9907,6 +9788,7 @@ impl NullShape {
 
 /// Writes the exact type-matched null descriptor encoded in `shape` without
 /// needing a 128-byte `View` copy.
+#[cfg(feature = "diagnostics")]
 pub(super) fn null_for_shape(shape: NullShape, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     let dim_uav = match shape {
         NullShape::DefaultSrv => return null_view(at),
@@ -9958,14 +9840,6 @@ pub(super) fn null_for_shape(shape: NullShape, at: D3D12_CPU_DESCRIPTOR_HANDLE) 
         )
     };
     crate::shows::wrote(at, None, "null");
-}
-
-/// Like [`null_for`], for a retired staging slot whose title object pointer
-/// may already have been freed: uses the precomputed `is_buffer` flag without
-/// dereferencing any title resource pointer.
-#[allow(dead_code)]
-pub(super) fn null_for_kind(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE, is_buffer: bool) {
-    null_for_shape(NullShape::of(view, is_buffer), at);
 }
 
 /// Returns whether `view` refers to a buffer resource (while the title object is live).

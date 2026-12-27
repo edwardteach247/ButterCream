@@ -1871,10 +1871,6 @@ pub(crate) fn effective_placeable_cap(budget: u64) -> u64 {
     base.saturating_sub(reserve.min(base / 2))
 }
 
-pub(crate) fn placed_since() -> u64 {
-    PLACED_SINCE.load(Relaxed)
-}
-
 /// `cardmem::frame_reset()` grace period (`04-jaxe a3f6f5c`): after the 2nd
 /// title/upscaler frame reset (resolution / settings / mode reset), places
 /// copies against the pre-reset usage up to `target` for 10 seconds so transient

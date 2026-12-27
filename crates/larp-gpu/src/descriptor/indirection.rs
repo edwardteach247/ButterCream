@@ -199,6 +199,7 @@ impl IndirectionTable {
         self.gpu
     }
 
+    #[cfg(test)]
     #[inline(always)]
     pub(crate) fn title_null(&self) -> u32 {
         self.title_null

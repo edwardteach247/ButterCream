@@ -3119,6 +3119,7 @@ thread_local! {
     static FAST_BUF_SHAPE_TLS_NONSTD: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
+#[cfg(test)]
 fn fast_buf_shape_setting(value: Option<&str>) -> bool {
     !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
 }
@@ -3250,6 +3251,7 @@ fn buf_hot_shape_index_packed(
     (((x ^ (x >> 32)) >> 25) as usize) & (HOT_BUF_SHAPES_SETS - 1)
 }
 
+#[cfg(test)]
 #[inline(always)]
 fn buf_hot_shape_index(lanes: &[u64; 12]) -> usize {
     buf_hot_shape_index_packed(
@@ -3289,19 +3291,6 @@ fn buf_hot_shape_slot_eq_packed(
         | (slot.r_flags_format ^ rf_fmt)
         | (slot.mapping_d_flags ^ mp_df);
     (d0 | d1) == 0
-}
-
-#[inline(always)]
-fn buf_hot_shape_slot_eq(slot: &BufHotShapeSlot, lanes: &[u64; 12]) -> bool {
-    buf_hot_shape_slot_eq_packed(
-        slot,
-        lanes[1],
-        lanes[2],
-        lanes[9],
-        lanes[10],
-        pack_buf_rf_fmt(lanes),
-        pack_buf_mp_df(lanes),
-    )
 }
 
 #[inline(always)]
@@ -3378,6 +3367,7 @@ unsafe fn hot_buf_shape_lookup_set(
     None
 }
 
+#[cfg(test)]
 #[inline(always)]
 fn hot_buf_shape_lookup(idx: usize, lanes: &[u64; 12]) -> Option<u32> {
     // SAFETY: leaf TLS access, no re-entrancy; index masked to `0..HOT_BUF_SHAPES_SETS`.

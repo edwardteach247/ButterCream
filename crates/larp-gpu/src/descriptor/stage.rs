@@ -1268,6 +1268,7 @@ pub(crate) fn seq() -> u64 {
 
 /// Whether `LARP_BUFFER_SEQ_ISOLATE` (`raw`, unset: `None`) keeps placed-texture
 /// changes out of [`buffer_seq`]: on unless `0`, `off`, `false`, or `no` (any case).
+#[cfg(test)]
 fn buffer_seq_isolated(raw: Option<&str>) -> bool {
     !raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
 }

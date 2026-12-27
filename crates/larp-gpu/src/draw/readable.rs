@@ -173,7 +173,6 @@ pub(super) fn readable_texture_side(
                     const SHADER_READ: u32 = 0x40 | 0x80;
                     list.uses(this, copy, SHADER_READ);
                 }
-                copy.note_drawn();
                 const RT_DS_UAV: u32 = 0x1 | 0x2 | 0x8;
                 if !alias
                     && !cast
@@ -496,7 +495,6 @@ pub(super) fn readable_staged(
                 }
                 const SHADER_READ: u32 = 0x40 | 0x80;
                 list.uses(resource as This, copy, SHADER_READ);
-                copy.note_drawn();
                 if !placed || no_write_or_rest {
                     if no_write_or_rest {
                         readable_cache.insert_texture(list_id, tex_writes, ptr);

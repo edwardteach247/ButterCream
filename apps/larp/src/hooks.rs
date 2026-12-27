@@ -5744,23 +5744,12 @@ static VIDEO_FIELDS: [AtomicUsize; 9] = [const { AtomicUsize::new(0) }; 9];
 /// or why it did nothing. Wrapped: one argument in rcx, nothing read above
 /// its return address; the other argument registers are passed on as they
 /// come and `rax` is passed back.
-extern "system" fn planes_written_back(player: u64, b: u64, c: u64, d: u64) -> u64 {
+extern "system" fn planes_written_back(player: u64, _b: u64, _c: u64, _d: u64) -> u64 {
     use larp_hle::texevents::VideoSkip;
-    static KEEP_CLWB: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let keep = *KEEP_CLWB.get_or_init(|| {
-        std::env::var("LARP_KEEP_CLWB").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-    });
     // `tex_bink_writeback_frame_planes` only executes Xbox UMA `CLWB` cache-line
     // writebacks on decoded video planes; coherent PC RAM makes it a pure L1/L2
-    // eviction cost. Skip `original` unless `LARP_KEEP_CLWB=1`.
-    let result = if keep {
-        // SAFETY: the function as it was.
-        let original: extern "system" fn(u64, u64, u64, u64) -> u64 =
-            unsafe { std::mem::transmute(WRITEBACK.load(Ordering::Acquire)) };
-        original(player, b, c, d)
-    } else {
-        0
-    };
+    // eviction cost.
+    let result = 0u64;
     let field = |i: usize| VIDEO_FIELDS[i].load(Ordering::Relaxed);
     let [no_textures_at, state_at, playing, set_at, sets_at, set_stride, plane_stride, sets, planes] =
         std::array::from_fn(field);

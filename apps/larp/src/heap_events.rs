@@ -174,28 +174,6 @@ impl Marks {
     }
 }
 
-static KEEP_CLWB_CACHE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
-
-#[cold]
-#[inline(never)]
-fn keep_clwb_init() -> bool {
-    static KEEP: OnceLock<bool> = OnceLock::new();
-    let on = *KEEP.get_or_init(|| {
-        std::env::var("LARP_KEEP_CLWB").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-    });
-    KEEP_CLWB_CACHE.store(if on { 2 } else { 1 }, Ordering::Release);
-    on
-}
-
-#[inline(always)]
-fn keep_clwb() -> bool {
-    match KEEP_CLWB_CACHE.load(Ordering::Relaxed) {
-        1 => false,
-        2 => true,
-        _ => keep_clwb_init(),
-    }
-}
-
 /// Pre-resolved addresses of the 3 frame-heap base globals checked by
 /// [`written_back`] (`image + f.base + 8 * heap`). Stored once at detour install
 /// so `written_back` (`78M` calls) skips `TABLE.get()` and unrolls into 1 branch.
@@ -220,15 +198,9 @@ fn record_job_wrote_cold(address: usize, len: usize, bases: [usize; 3]) {
 /// final; a range from the current base of a heap the job writes back is
 /// the job's (no other writer starts there), and its end is that heap's
 /// mark. On PC coherent RAM + D3D12 barriers make Xbox UMA `CLWB` loops a
-/// pure L1/L2 eviction penalty, so skip calling `original` unless
-/// `LARP_KEEP_CLWB=1`.
+/// pure L1/L2 eviction penalty, so `original` is always skipped.
 extern "system" fn written_back(address: usize, len: usize) -> u64 {
     if !heapfeed::on() {
-        if keep_clwb() {
-            // SAFETY: the function as it was.
-            let original: extern "system" fn(usize, usize) -> u64 = unsafe { original(WRITEBACK) };
-            return original(address, len);
-        }
         return 0;
     }
     let p0 = WRITEBACK_BASE_PTRS[0].load(Ordering::Relaxed);
@@ -249,11 +221,6 @@ extern "system" fn written_back(address: usize, len: usize) -> u64 {
         if address != 0 && ((address == b0) | (address == b1) | (address == b2)) {
             record_job_wrote_cold(address, len, [b0, b1, b2]);
         }
-    }
-    if keep_clwb() {
-        // SAFETY: the function as it was.
-        let original: extern "system" fn(usize, usize) -> u64 = unsafe { original(WRITEBACK) };
-        return original(address, len);
     }
     0
 }

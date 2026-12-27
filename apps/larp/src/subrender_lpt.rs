@@ -308,36 +308,11 @@ static mut P76_B_PHASE: RagePhase = RagePhase {
     phase_id: 0x4C,
     _pad: [0; 4],
 };
-static mut P25_B_PHASE: RagePhase = RagePhase {
-    dep_sem: 0,
-    fn_ptr: 0,
-    this_ptr: 0,
-    arg_u32: 0,
-    phase_id: 0x19,
-    _pad: [0; 4],
-};
-static mut P24_B_PHASE: RagePhase = RagePhase {
-    dep_sem: 0,
-    fn_ptr: 0,
-    this_ptr: 0,
-    arg_u32: 0,
-    phase_id: 0x18,
-    _pad: [0; 4],
-};
 /// `V3-2.3` additional verified `RenderDrawBucket`-backed phases:
-/// - `P26` (`cascade shadows 3`, `0x0111_C540 -> 0x0111_C550`, Z-only dynamic steal)
 /// - `P67` (`g-buffer main opaque`, `0x00FD_2D80 -> 0x00FD_2D90`, Z-tested dynamic steal)
 /// - `P70` (`g-buffer, lod`, `0x00DC_05C0 -> 0x00DC_05D0`, Z-tested dynamic steal)
 /// - `P77` (`g-buffer, grass`, `0x00EC_9F30 -> 0x00EC_9F40`, Z-tested dynamic steal)
 /// - `P74` (`g-buffer, decals`, `0x011C_E190 -> 0x011C_E1A0`, blend-ordered deterministic slice)
-static mut P26_B_PHASE: RagePhase = RagePhase {
-    dep_sem: 0,
-    fn_ptr: 0,
-    this_ptr: 0,
-    arg_u32: 0,
-    phase_id: 0x1A,
-    _pad: [0; 4],
-};
 static mut P67_B_PHASE: RagePhase = RagePhase {
     dep_sem: 0,
     fn_ptr: 0,
@@ -382,9 +357,6 @@ static P11_SPLIT_ACTIVE_THIS_FRAME: AtomicBool = AtomicBool::new(false);
 static BUCKET_SPLIT_INSTALLED: AtomicBool = AtomicBool::new(false);
 static P69_SPLIT_ACTIVE_THIS_FRAME: AtomicBool = AtomicBool::new(false);
 static P76_SPLIT_ACTIVE_THIS_FRAME: AtomicBool = AtomicBool::new(false);
-static P25_SPLIT_ACTIVE_THIS_FRAME: AtomicBool = AtomicBool::new(false);
-static P24_SPLIT_ACTIVE_THIS_FRAME: AtomicBool = AtomicBool::new(false);
-static P26_SPLIT_ACTIVE_THIS_FRAME: AtomicBool = AtomicBool::new(false);
 static P67_SPLIT_ACTIVE_THIS_FRAME: AtomicBool = AtomicBool::new(false);
 static P70_SPLIT_ACTIVE_THIS_FRAME: AtomicBool = AtomicBool::new(false);
 static P77_SPLIT_ACTIVE_THIS_FRAME: AtomicBool = AtomicBool::new(false);
@@ -392,7 +364,6 @@ static P74_SPLIT_ACTIVE_THIS_FRAME: AtomicBool = AtomicBool::new(false);
 /// Persistent per-phase split state across rows (NOT cleared in `on_run_phases_exit`)
 /// so `ema_wants_split` applies real hysteresis (`on_us` / `on_us / 2`) and sums
 /// `EMA_A + EMA_B` while split instead of oscillating after every row exit.
-const EXT_BIT_P26: u8 = 1 << 0;
 const EXT_BIT_P67: u8 = 1 << 1;
 const EXT_BIT_P70: u8 = 1 << 2;
 const EXT_BIT_P77: u8 = 1 << 3;
@@ -403,9 +374,6 @@ static ROW_COUNTER: AtomicU64 = AtomicU64::new(0);
 static P11_GATE: ReadyGate = ReadyGate::new_ready();
 static P69_GATE: ReadyGate = ReadyGate::new_ready();
 static P76_GATE: ReadyGate = ReadyGate::new_ready();
-static P25_GATE: ReadyGate = ReadyGate::new_ready();
-static P24_GATE: ReadyGate = ReadyGate::new_ready();
-static P26_GATE: ReadyGate = ReadyGate::new_ready();
 static P67_GATE: ReadyGate = ReadyGate::new_ready();
 static P70_GATE: ReadyGate = ReadyGate::new_ready();
 static P77_GATE: ReadyGate = ReadyGate::new_ready();
@@ -447,12 +415,6 @@ const EMA_P69_A: usize = 506;
 const EMA_P69_B: usize = 507;
 const EMA_P76_A: usize = 508;
 const EMA_P76_B: usize = 509;
-const EMA_P25_A: usize = 510;
-const EMA_P25_B: usize = 511;
-const EMA_P24_A: usize = 499;
-const EMA_P24_B: usize = 498;
-const EMA_P26_A: usize = 497;
-const EMA_P26_B: usize = 496;
 const EMA_P67_A: usize = 495;
 const EMA_P67_B: usize = 494;
 const EMA_P70_A: usize = 493;
@@ -485,8 +447,6 @@ static PART_C_CALLS: AtomicU64 = AtomicU64::new(0);
 static P11_B_CALLS: AtomicU64 = AtomicU64::new(0);
 static P69_B_CALLS: AtomicU64 = AtomicU64::new(0);
 static P76_B_CALLS: AtomicU64 = AtomicU64::new(0);
-static P25_B_CALLS: AtomicU64 = AtomicU64::new(0);
-static P24_B_CALLS: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Copy)]
 struct ExecFrame {
@@ -588,29 +548,6 @@ fn p69_split_enabled() -> bool {
 fn p76_split_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| env_default_on("LARP_P76_SPLIT"))
-}
-
-fn parse_env_default_off(val: Option<&str>) -> bool {
-    matches!(
-        val.map(str::trim),
-        Some("1" | "true" | "on" | "yes" | "TRUE" | "ON" | "YES")
-    )
-}
-
-/// 2-way cascade shadow-map splitting (`p24`/`p25`/`p26` at `0x0111_C540` ->
-/// `0x0111_C550`) defaults **OFF** (diagnostic opt-in `LARP_CASCADE_SPLIT=1`).
-/// Unlike the six G-buffer splits (`p69`/`p76`/`p67`/`p70`/`p77`/`p74`, all
-/// clean), `0x0111_C550` executes `LockRT` (`0x050A_5DA0`), a per-cascade depth
-/// slice clear quad (`0x0329_5650` at `0x0111_C733`), dual-pass shadow
-/// `RenderDrawBucket`, and `UnlockRT` (`0x04FA_7AB0`) against a shared
-/// double-buffered shadow atlas (`[r15+0x3268]`). Splitting Part A/Part B across
-/// workers wiped or dropped shadow cascades frame-to-frame (GH `#62`/`#65`/`#67`:
-/// `ftf=29.83`, `spark=82.85`, missing overpass/building shadows even with
-/// `LARP_BUCKET_STEAL=0`) AND ran slower (`50.5` vs `52.8` FPS) than running
-/// `0x0111_C550` unsplit.
-fn cascade_split_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| parse_env_default_off(std::env::var("LARP_CASCADE_SPLIT").ok().as_deref()))
 }
 
 fn bucket_steal_enabled() -> bool {
@@ -730,12 +667,6 @@ fn lpt_ema_slot(phase: usize, base: usize, fn_ptr: usize, pid: u32) -> usize {
         EMA_P69_B
     } else if phase == (&raw const P76_B_PHASE) as usize {
         EMA_P76_B
-    } else if phase == (&raw const P25_B_PHASE) as usize {
-        EMA_P25_B
-    } else if phase == (&raw const P24_B_PHASE) as usize {
-        EMA_P24_B
-    } else if phase == (&raw const P26_B_PHASE) as usize {
-        EMA_P26_B
     } else if phase == (&raw const P67_B_PHASE) as usize {
         EMA_P67_B
     } else if phase == (&raw const P70_B_PHASE) as usize {
@@ -754,12 +685,6 @@ fn lpt_ema_slot(phase: usize, base: usize, fn_ptr: usize, pid: u32) -> usize {
             EMA_P69_A
         } else if fn_rva == 0x00F0_8D20 && P76_SPLIT_ACTIVE_THIS_FRAME.load(Ordering::Relaxed) {
             EMA_P76_A
-        } else if fn_rva == 0x0111_C540 && pid == 25 && P25_SPLIT_ACTIVE_THIS_FRAME.load(Ordering::Relaxed) {
-            EMA_P25_A
-        } else if fn_rva == 0x0111_C540 && pid == 24 && P24_SPLIT_ACTIVE_THIS_FRAME.load(Ordering::Relaxed) {
-            EMA_P24_A
-        } else if fn_rva == 0x0111_C540 && pid == 26 {
-            EMA_P26_A
         } else if fn_rva == 0x00FD_2D80 && pid == 0x43 {
             EMA_P67_A
         } else if fn_rva == 0x00DC_05C0 && pid == 0x46 {
@@ -838,9 +763,6 @@ unsafe fn lpt_eval_phase(phase: usize, base: usize) -> (bool, u32) {
             || (phase == (&raw const P11_B_PHASE) as usize && !P11_GATE.is_ready())
             || (phase == (&raw const P69_B_PHASE) as usize && !P69_GATE.is_ready())
             || (phase == (&raw const P76_B_PHASE) as usize && !P76_GATE.is_ready())
-            || (phase == (&raw const P25_B_PHASE) as usize && !P25_GATE.is_ready())
-            || (phase == (&raw const P24_B_PHASE) as usize && !P24_GATE.is_ready())
-            || (phase == (&raw const P26_B_PHASE) as usize && !P26_GATE.is_ready())
             || (phase == (&raw const P67_B_PHASE) as usize && !P67_GATE.is_ready())
             || (phase == (&raw const P70_B_PHASE) as usize && !P70_GATE.is_ready())
             || (phase == (&raw const P77_B_PHASE) as usize && !P77_GATE.is_ready())
@@ -866,12 +788,6 @@ unsafe fn lpt_eval_phase(phase: usize, base: usize) -> (bool, u32) {
             1_400
         } else if phase == (&raw const P76_B_PHASE) as usize {
             1_350
-        } else if phase == (&raw const P25_B_PHASE) as usize {
-            1_300
-        } else if phase == (&raw const P24_B_PHASE) as usize {
-            850
-        } else if phase == (&raw const P26_B_PHASE) as usize {
-            1_000
         } else if phase == (&raw const P67_B_PHASE) as usize {
             1_600
         } else if phase == (&raw const P70_B_PHASE) as usize {
@@ -892,12 +808,6 @@ unsafe fn lpt_eval_phase(phase: usize, base: usize) -> (bool, u32) {
                 1_400
             } else if fn_rva == 0x00F0_8D20 && P76_SPLIT_ACTIVE_THIS_FRAME.load(Ordering::Acquire) {
                 1_350
-            } else if fn_rva == 0x0111_C540 && pid == 25 && P25_SPLIT_ACTIVE_THIS_FRAME.load(Ordering::Acquire) {
-                1_300
-            } else if fn_rva == 0x0111_C540 && pid == 24 && P24_SPLIT_ACTIVE_THIS_FRAME.load(Ordering::Acquire) {
-                850
-            } else if fn_rva == 0x0111_C540 && pid == 26 && P26_SPLIT_ACTIVE_THIS_FRAME.load(Ordering::Acquire) {
-                1_000
             } else if fn_rva == 0x00FD_2D80 && pid == 0x43 && P67_SPLIT_ACTIVE_THIS_FRAME.load(Ordering::Acquire) {
                 1_600
             } else if fn_rva == 0x00DC_05C0 && pid == 0x46 && P70_SPLIT_ACTIVE_THIS_FRAME.load(Ordering::Acquire) {
@@ -950,9 +860,6 @@ pub(crate) unsafe fn is_task_ready(task: u64) -> bool {
             || (phase == (&raw const P11_B_PHASE) as usize && !P11_GATE.is_ready())
             || (phase == (&raw const P69_B_PHASE) as usize && !P69_GATE.is_ready())
             || (phase == (&raw const P76_B_PHASE) as usize && !P76_GATE.is_ready())
-            || (phase == (&raw const P25_B_PHASE) as usize && !P25_GATE.is_ready())
-            || (phase == (&raw const P24_B_PHASE) as usize && !P24_GATE.is_ready())
-            || (phase == (&raw const P26_B_PHASE) as usize && !P26_GATE.is_ready())
             || (phase == (&raw const P67_B_PHASE) as usize && !P67_GATE.is_ready())
             || (phase == (&raw const P70_B_PHASE) as usize && !P70_GATE.is_ready())
             || (phase == (&raw const P77_B_PHASE) as usize && !P77_GATE.is_ready())
@@ -1432,38 +1339,6 @@ extern "system" fn p76_part_b_entry(this_ptr: usize, arg_u32: u32) -> u64 {
 }
 
 #[inline(never)]
-extern "system" fn p25_part_b_entry(this_ptr: usize, arg_u32: u32) -> u64 {
-    P25_B_CALLS.fetch_add(1, Ordering::Relaxed);
-    let _skip = larp_hle::legacy::enter_skip_phase_draws(25);
-    let base = LPT_BASE.load(Ordering::Relaxed);
-    // SAFETY: retail cascade shadows (`pid=25`) body (`SUBRENDER_CASCADE_SHADOW_BODY_RVA`).
-    let body: extern "system" fn(usize, u32) -> u64 =
-        unsafe { std::mem::transmute(resolve_rva(base, rvadb::apps::SUBRENDER_CASCADE_SHADOW_BODY_RVA)) };
-    body(this_ptr, arg_u32)
-}
-
-#[inline(never)]
-extern "system" fn p24_part_b_entry(this_ptr: usize, arg_u32: u32) -> u64 {
-    P24_B_CALLS.fetch_add(1, Ordering::Relaxed);
-    let _skip = larp_hle::legacy::enter_skip_phase_draws(24);
-    let base = LPT_BASE.load(Ordering::Relaxed);
-    // SAFETY: retail cascade shadows (`pid=24`) body (`SUBRENDER_CASCADE_SHADOW_BODY_RVA`).
-    let body: extern "system" fn(usize, u32) -> u64 =
-        unsafe { std::mem::transmute(resolve_rva(base, rvadb::apps::SUBRENDER_CASCADE_SHADOW_BODY_RVA)) };
-    body(this_ptr, arg_u32)
-}
-
-#[inline(never)]
-extern "system" fn p26_part_b_entry(this_ptr: usize, arg_u32: u32) -> u64 {
-    let _skip = larp_hle::legacy::enter_skip_phase_draws(26);
-    let base = LPT_BASE.load(Ordering::Relaxed);
-    // SAFETY: retail cascade shadows 3 (`pid=26`) body (`SUBRENDER_CASCADE_SHADOW_BODY_RVA`).
-    let body: extern "system" fn(usize, u32) -> u64 =
-        unsafe { std::mem::transmute(resolve_rva(base, rvadb::apps::SUBRENDER_CASCADE_SHADOW_BODY_RVA)) };
-    body(this_ptr, arg_u32)
-}
-
-#[inline(never)]
 extern "system" fn p67_part_b_entry(this_ptr: usize, arg_u32: u32) -> u64 {
     let base = LPT_BASE.load(Ordering::Relaxed);
     // SAFETY: retail g-buffer main opaque (`pid=67`) body (`SUBRENDER_P67_BODY_RVA`).
@@ -1544,9 +1419,6 @@ extern "system" fn safe_free_phase(mgr: usize, phase: usize) -> u64 {
         || phase == (&raw const P11_B_PHASE) as usize
         || phase == (&raw const P69_B_PHASE) as usize
         || phase == (&raw const P76_B_PHASE) as usize
-        || phase == (&raw const P25_B_PHASE) as usize
-        || phase == (&raw const P24_B_PHASE) as usize
-        || phase == (&raw const P26_B_PHASE) as usize
         || phase == (&raw const P67_B_PHASE) as usize
         || phase == (&raw const P70_B_PHASE) as usize
         || phase == (&raw const P77_B_PHASE) as usize
@@ -1938,44 +1810,6 @@ pub(crate) fn on_run_phases_enter(list: usize) {
     } else {
         false
     };
-    let (p25_split, p24_split, p26_split) = if bucket_ready && cascade_split_enabled() {
-        let s25 = inject_bucket_split(
-            list,
-            base,
-            0x0111_C540,
-            25,
-            &raw mut P25_B_PHASE,
-            p25_part_b_entry as *const () as usize,
-            &P25_GATE,
-        );
-        let s24 = inject_bucket_split(
-            list,
-            base,
-            0x0111_C540,
-            24,
-            &raw mut P24_B_PHASE,
-            p24_part_b_entry as *const () as usize,
-            &P24_GATE,
-        );
-        let s26 = if extended_bucket_splits_enabled()
-            && ema_wants_split(row_num, EMA_P26_A, EMA_P26_B, (ext_prev & EXT_BIT_P26) != 0, 800)
-        {
-            inject_bucket_split(
-                list,
-                base,
-                0x0111_C540,
-                26,
-                &raw mut P26_B_PHASE,
-                p26_part_b_entry as *const () as usize,
-                &P26_GATE,
-            )
-        } else {
-            false
-        };
-        (s25, s24, s26)
-    } else {
-        (false, false, false)
-    };
     let ext = bucket_ready && extended_bucket_splits_enabled();
     let p67_split = if ext
         && ema_wants_split(row_num, EMA_P67_A, EMA_P67_B, (ext_prev & EXT_BIT_P67) != 0, 800)
@@ -2038,7 +1872,6 @@ pub(crate) fn on_run_phases_enter(list: usize) {
         false
     };
     for (active, bit, slot_a, slot_b) in [
-        (p26_split, EXT_BIT_P26, EMA_P26_A, EMA_P26_B),
         (p67_split, EXT_BIT_P67, EMA_P67_A, EMA_P67_B),
         (p70_split, EXT_BIT_P70, EMA_P70_A, EMA_P70_B),
         (p77_split, EXT_BIT_P77, EMA_P77_A, EMA_P77_B),
@@ -2054,9 +1887,6 @@ pub(crate) fn on_run_phases_enter(list: usize) {
     P11_SPLIT_ACTIVE_THIS_FRAME.store(p11_split, Ordering::Release);
     P69_SPLIT_ACTIVE_THIS_FRAME.store(p69_split, Ordering::Release);
     P76_SPLIT_ACTIVE_THIS_FRAME.store(p76_split, Ordering::Release);
-    P25_SPLIT_ACTIVE_THIS_FRAME.store(p25_split, Ordering::Release);
-    P24_SPLIT_ACTIVE_THIS_FRAME.store(p24_split, Ordering::Release);
-    P26_SPLIT_ACTIVE_THIS_FRAME.store(p26_split, Ordering::Release);
     P67_SPLIT_ACTIVE_THIS_FRAME.store(p67_split, Ordering::Release);
     P70_SPLIT_ACTIVE_THIS_FRAME.store(p70_split, Ordering::Release);
     P77_SPLIT_ACTIVE_THIS_FRAME.store(p77_split, Ordering::Release);
@@ -2071,9 +1901,6 @@ pub(crate) fn on_run_phases_exit() {
     P11_SPLIT_ACTIVE_THIS_FRAME.store(false, Ordering::Release);
     P69_SPLIT_ACTIVE_THIS_FRAME.store(false, Ordering::Release);
     P76_SPLIT_ACTIVE_THIS_FRAME.store(false, Ordering::Release);
-    P25_SPLIT_ACTIVE_THIS_FRAME.store(false, Ordering::Release);
-    P24_SPLIT_ACTIVE_THIS_FRAME.store(false, Ordering::Release);
-    P26_SPLIT_ACTIVE_THIS_FRAME.store(false, Ordering::Release);
     P67_SPLIT_ACTIVE_THIS_FRAME.store(false, Ordering::Release);
     P70_SPLIT_ACTIVE_THIS_FRAME.store(false, Ordering::Release);
     P77_SPLIT_ACTIVE_THIS_FRAME.store(false, Ordering::Release);
@@ -2951,12 +2778,6 @@ pub(crate) fn on_exec_enter(task: usize) {
                     bucket_kind = 2;
                 } else if phase == (&raw const P76_B_PHASE) as usize {
                     bucket_kind = 4;
-                } else if phase == (&raw const P25_B_PHASE) as usize {
-                    bucket_kind = 6;
-                } else if phase == (&raw const P24_B_PHASE) as usize {
-                    bucket_kind = 8;
-                } else if phase == (&raw const P26_B_PHASE) as usize {
-                    bucket_kind = 10;
                 } else if phase == (&raw const P67_B_PHASE) as usize {
                     bucket_kind = 12;
                 } else if phase == (&raw const P70_B_PHASE) as usize {
@@ -2975,16 +2796,6 @@ pub(crate) fn on_exec_enter(task: usize) {
                         bucket_kind = 1;
                     } else if fn_rva == 0x00F0_8D20 && P76_SPLIT_ACTIVE_THIS_FRAME.load(Ordering::Acquire) {
                         bucket_kind = 3;
-                    } else if fn_rva == 0x0111_C540 && pid == 25 && P25_SPLIT_ACTIVE_THIS_FRAME.load(Ordering::Acquire) {
-                        bucket_kind = 5;
-                    } else if fn_rva == 0x0111_C540 && pid == 24 && P24_SPLIT_ACTIVE_THIS_FRAME.load(Ordering::Acquire) {
-                        bucket_kind = 7;
-                    } else if fn_rva == 0x0111_C540 && pid == 26 {
-                        if P26_SPLIT_ACTIVE_THIS_FRAME.load(Ordering::Acquire) {
-                            bucket_kind = 9;
-                        } else {
-                            transition_ext_split(&EXT_PREV_SPLIT_MASK, EXT_BIT_P26, &LPT_EMA_US[EMA_P26_A], &LPT_EMA_US[EMA_P26_B], false);
-                        }
                     } else if fn_rva == 0x00FD_2D80 && pid == 0x43 {
                         if P67_SPLIT_ACTIVE_THIS_FRAME.load(Ordering::Acquire) {
                             bucket_kind = 11;
@@ -3079,12 +2890,6 @@ pub(crate) fn on_exec_enter(task: usize) {
             2 => { P69_GATE.wait();   TLS_BUCKET_SPLIT.with(|c| c.set(mode(0, 1))); }
             3 => { P76_GATE.signal(); TLS_BUCKET_SPLIT.with(|c| c.set(mode(1, 0))); }
             4 => { P76_GATE.wait();   TLS_BUCKET_SPLIT.with(|c| c.set(mode(1, 1))); }
-            5 => { P25_GATE.signal(); TLS_BUCKET_SPLIT.with(|c| c.set(mode(2, 0))); }
-            6 => { P25_GATE.wait();   TLS_BUCKET_SPLIT.with(|c| c.set(mode(2, 1))); }
-            7 => { P24_GATE.signal(); TLS_BUCKET_SPLIT.with(|c| c.set(mode(3, 0))); }
-            8 => { P24_GATE.wait();   TLS_BUCKET_SPLIT.with(|c| c.set(mode(3, 1))); }
-            9 => { P26_GATE.signal(); TLS_BUCKET_SPLIT.with(|c| c.set(mode(4, 0))); }
-            10 => { P26_GATE.wait();  TLS_BUCKET_SPLIT.with(|c| c.set(mode(4, 1))); }
             11 => { P67_GATE.signal(); TLS_BUCKET_SPLIT.with(|c| c.set(mode(5, 0))); }
             12 => { P67_GATE.wait();   TLS_BUCKET_SPLIT.with(|c| c.set(mode(5, 1))); }
             13 => { P70_GATE.signal(); TLS_BUCKET_SPLIT.with(|c| c.set(mode(6, 0))); }
@@ -3214,9 +3019,6 @@ pub(crate) fn on_exec_exit(dt_us: u64) {
         match frame.bucket_kind {
             1 => P69_GATE.signal(),
             3 => P76_GATE.signal(),
-            5 => P25_GATE.signal(),
-            7 => P24_GATE.signal(),
-            9 => P26_GATE.signal(),
             11 => P67_GATE.signal(),
             13 => P70_GATE.signal(),
             15 => P77_GATE.signal(),
@@ -3330,7 +3132,6 @@ pub fn install(blake3_hex: &str, base: usize, threads: usize, order_active: bool
 
         let want_bucket_splits = p69_split_enabled()
             || p76_split_enabled()
-            || cascade_split_enabled()
             || extended_bucket_splits_enabled();
         let need_free_hook = (lighting_split_enabled() || p11_split_enabled() || want_bucket_splits) && run_phases_ready;
         let free_ok = if need_free_hook {
@@ -3469,12 +3270,11 @@ pub fn install(blake3_hex: &str, base: usize, threads: usize, order_active: bool
                 (Ok(()), Ok(())) => {
                     BUCKET_SPLIT_INSTALLED.store(true, Ordering::Release);
                     tracing::info!(
-                        "bucket splits: installed via RenderDrawBucket (0x04ff4760) — steal={} ext(p67/70/77/74)={} p69={} p76={} cascade24/25/26={}",
+                        "bucket splits: installed via RenderDrawBucket (0x04ff4760) — steal={} ext(p67/70/77/74)={} p69={} p76={}",
                         bucket_steal_enabled(),
                         extended_bucket_splits_enabled(),
                         p69_split_enabled(),
-                        p76_split_enabled(),
-                        cascade_split_enabled()
+                        p76_split_enabled()
                     );
                 }
                 res => {
@@ -3727,8 +3527,8 @@ mod tests {
         assert!(!ema_wants_split_vals(20, 750, 250, false, 800));
         assert!(ema_wants_split_vals(20, 800, 0, false, 800));
         // Transition unsplit -> split divides `a` cleanly across `a` and `b`.
-        transition_ext_split(&mask, EXT_BIT_P26, &a, &b, true);
-        assert_eq!(mask.load(Ordering::Relaxed), EXT_BIT_P26);
+        transition_ext_split(&mask, EXT_BIT_P67, &a, &b, true);
+        assert_eq!(mask.load(Ordering::Relaxed), EXT_BIT_P67);
         assert_eq!((a.load(Ordering::Relaxed), b.load(Ordering::Relaxed)), (500, 500));
         // While split, `a + b` must stay `>= on_us / 2` (no oscillation at 1000 us or 450 us).
         assert!(ema_wants_split_vals(21, 500, 500, true, 800));
@@ -3737,15 +3537,15 @@ mod tests {
         // Re-entering split is idempotent.
         a.store(300, Ordering::Relaxed);
         b.store(320, Ordering::Relaxed);
-        transition_ext_split(&mask, EXT_BIT_P26, &a, &b, true);
+        transition_ext_split(&mask, EXT_BIT_P67, &a, &b, true);
         assert_eq!((a.load(Ordering::Relaxed), b.load(Ordering::Relaxed)), (300, 320));
         // Transition split -> unsplit merges `a + b` into `a` and clears `b`.
-        transition_ext_split(&mask, EXT_BIT_P26, &a, &b, false);
+        transition_ext_split(&mask, EXT_BIT_P67, &a, &b, false);
         assert_eq!(mask.load(Ordering::Relaxed), 0);
         assert_eq!((a.load(Ordering::Relaxed), b.load(Ordering::Relaxed)), (620, 0));
         // Other phase bits stay isolated.
         transition_ext_split(&mask, EXT_BIT_P74, &a, &b, true);
-        transition_ext_split(&mask, EXT_BIT_P26, &a, &b, false);
+        transition_ext_split(&mask, EXT_BIT_P67, &a, &b, false);
         assert_eq!(mask.load(Ordering::Relaxed), EXT_BIT_P74);
     }
 
@@ -3754,19 +3554,6 @@ mod tests {
         let null_state: *const u8 = std::ptr::null();
         // SAFETY: `null_state` is a valid aligned pointer holding null.
         assert_eq!(unsafe { lighting_dil_snapshot(&raw const null_state) }, None);
-    }
-
-    #[test]
-    fn cascade_split_defaults_off_and_honors_opt_in() {
-        assert!(!parse_env_default_off(None));
-        assert!(!parse_env_default_off(Some("")));
-        assert!(!parse_env_default_off(Some("0")));
-        assert!(!parse_env_default_off(Some("false")));
-        assert!(!parse_env_default_off(Some("off")));
-        assert!(parse_env_default_off(Some("1")));
-        assert!(parse_env_default_off(Some("true")));
-        assert!(parse_env_default_off(Some("ON")));
-        assert!(parse_env_default_off(Some(" yes ")));
     }
 
     #[test]

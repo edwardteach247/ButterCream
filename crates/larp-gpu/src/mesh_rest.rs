@@ -221,18 +221,6 @@ pub(crate) fn fenced() -> bool {
     })
 }
 
-/// `LARP_MESH_REST_DIRECT=1`: leave the mesh pipeline immediately after every mesh draw.
-pub(crate) fn rest_direct() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = mode() != Mode::Off && std::env::var("LARP_MESH_REST_DIRECT").as_deref() == Ok("1");
-        if on {
-            tracing::info!("LARP_MESH_REST_DIRECT: the rest pipeline follows every mesh draw");
-        }
-        on
-    })
-}
-
 /// Records an empty UAV barrier after the rest pipeline when [`fenced`] is active.
 pub(crate) fn fence(list: &ID3D12GraphicsCommandList) {
     if !fenced() {

@@ -17,6 +17,7 @@
 //!   previous epoch (`drain_since`) with conservative overflow detection if more
 //!   than `RING_LEN` mutations elapsed.
 
+#[cfg(test)]
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -34,6 +35,7 @@ const SLOT_BITS: u32 = 24;
 const SLOT_MASK: u64 = (1u64 << SLOT_BITS) - 1;
 
 /// Result of draining mutated slots from [`MirrorDirtyRing::drain_since`].
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DirtyDrain {
     /// Heap epoch did not advance since `since_epoch`.
@@ -101,6 +103,7 @@ impl MirrorDirtyRing {
 
     /// O(1) 1-load check: returns `true` iff zero slots anywhere in this heap
     /// have been mutated since `since_epoch`.
+    #[cfg(test)]
     #[inline(always)]
     pub(crate) fn is_heap_unchanged(&self, since_epoch: u64) -> bool {
         self.write_seq.write_seq.load(Ordering::Acquire) == since_epoch
@@ -195,6 +198,7 @@ impl MirrorDirtyRing {
     /// Appends every slot mutated in `(since_epoch, current_epoch]` to `out`.
     /// Returns [`DirtyDrain::Overflow`] if more than `RING_LEN` mutations
     /// occurred or a concurrent writer has not finished storing its ring slot.
+    #[cfg(test)]
     pub(crate) fn drain_since(&self, since_epoch: u64, out: &mut Vec<u32>) -> DirtyDrain {
         let now = self.write_seq.write_seq.load(Ordering::Acquire);
         if now == since_epoch {
@@ -229,6 +233,7 @@ impl MirrorDirtyRing {
 
     /// Drains `(since_epoch, current_epoch]` via [`Self::drain_since`] and
     /// deduplicates repeated slots in-place using last-write-wins order.
+    #[cfg(test)]
     pub(crate) fn drain_coalesced_since(&self, since_epoch: u64, out: &mut Vec<u32>) -> DirtyDrain {
         let start_len = out.len();
         match self.drain_since(since_epoch, out) {

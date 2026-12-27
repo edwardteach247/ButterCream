@@ -349,7 +349,6 @@ define_larp_flags! {
     "LARP_LIST_CUT" => FlagCategory::HwTier,
     "LARP_MESH_REST" => FlagCategory::HwTier,
     "LARP_MESH_FENCE" => FlagCategory::HwTier,
-    "LARP_MESH_REST_DIRECT" => FlagCategory::HwTier,
     "LARP_IGDEXT" => FlagCategory::HwTier,
     "LARP_INTEL_CVV" => FlagCategory::HwTier,
     "LARP_TYPED_ATOMIC64" => FlagCategory::HwTier,
@@ -694,7 +693,6 @@ define_larp_flags! {
     "LARP_COMPACT_TEXTURES" => FlagCategory::HwTier,
     "LARP_CACHE_GC" => FlagCategory::SafetySwitch,
     "LARP_CACHE_GC_GRACE_DAYS" => FlagCategory::SafetySwitch,
-    "LARP_RESIDENCY_IDLE_LOW" => FlagCategory::HwTier,
     "LARP_RR_WATER" => FlagCategory::HwTier,
     "LARP_FRAME_WARP" => FlagCategory::HwTier,
     "LARP_FRAME_WARP_MAX_DEG" => FlagCategory::HwTier,
@@ -764,7 +762,6 @@ define_larp_flags! {
     "LARP_DIRECT_SEG_RECORDER" => FlagCategory::BurnIn { expires: "8.0" },
     "LARP_GUEST_ASYNC_BESIDE" => FlagCategory::BurnIn { expires: "8.0" },
     "LARP_MAKEAHEAD" => FlagCategory::BurnIn { expires: "8.0" },
-    "LARP_MDEI_DIRECT_NO_SOLO" => FlagCategory::BurnIn { expires: "8.0" },
     "LARP_MDEI_PASS_HOIST" => FlagCategory::BurnIn { expires: "8.0" },
     "LARP_MDEI_SCOPED_HAZARD" => FlagCategory::BurnIn { expires: "8.0" },
     // Wave NS3-4 + NS3-6.1 runtime flags (`LARP_JOB_WAIT_MODE` defaults to

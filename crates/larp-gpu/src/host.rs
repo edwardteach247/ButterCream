@@ -3750,7 +3750,6 @@ fn sweep() {
     crate::shadow::let_go_idle();
     crate::rt::trim_live_tables();
     crate::poolheap::trim_layouts();
-    crate::descriptor::keptsweep::sweep();
     crate::compact::tick(crate::frame::current());
     let finished = finished();
     crate::shadow::trim_uploads(finished, now);
@@ -39295,7 +39294,6 @@ pub(crate) fn wait_waitable_frame_start() {
     if crate::draw::is_null_exec() {
         return;
     }
-    crate::resource::residency_tick();
     let raw = WAITABLE_HANDLE.load(Ordering::Acquire);
     if raw != 0 {
         // Wait here only when `present_pacer::begin_render_gate` will NOT wait on

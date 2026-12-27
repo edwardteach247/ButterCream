@@ -1796,9 +1796,6 @@ impl State {
         }
         if matches!(kind, MESH | MESH_X) {
             self.cull_chain_dispatched = false;
-            if mesh_rest_direct_fast() {
-                self.leave_mesh_direct_cold(list);
-            }
         }
         if let Some(m) = self.ia_mirror.as_deref_mut() {
             m.after_simple_indirect(kind);
@@ -1807,7 +1804,7 @@ impl State {
         if kind == DISPATCH || (kind == MESH && !is_corner_mesh) || p.any_stores {
             list.bump_indirect_epoch();
             if self.has_any_indirect_cache() {
-                self.clear_rect_indirect_cache();
+                self.clear_all_indirect_caches();
             }
         }
         #[cfg(feature = "diagnostics")]
@@ -1951,13 +1948,6 @@ impl State {
             crate::pipeline::host::SrShift::WaterResolve => (0, self.sr_water_resolve_back(p)),
             crate::pipeline::host::SrShift::None => (0, 0),
         }
-    }
-
-    #[cold]
-    #[inline(never)]
-    pub(super) fn leave_mesh_direct_cold(&mut self, list: &HostList) {
-        list.leave_mesh_pipeline();
-        self.host_pipeline = 0;
     }
 
     #[cold]

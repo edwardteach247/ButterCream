@@ -1569,6 +1569,7 @@ fn adaptive_cap_bytes_with_floor(
         .saturating_add(large_bytes)
 }
 
+#[cfg(test)]
 #[inline]
 fn adaptive_cap_bytes_for_tier(
     effective: usize,

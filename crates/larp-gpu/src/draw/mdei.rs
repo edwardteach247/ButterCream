@@ -1619,7 +1619,7 @@ impl State {
             if p.any_stores {
                 list.bump_indirect_epoch();
                 list.note_prior_gpu_write();
-                self.clear_rect_indirect_cache();
+                self.clear_all_indirect_caches();
             }
             if crate::barriers::discard_zero::dag_overwrite_elide_enabled()
                 && self.targets_need_discard_taint(list)
@@ -1943,6 +1943,22 @@ impl State {
         }
     }
 
+    /// Returns whether finishing an MDEI flush must bump `list.indirect_epoch()`
+    /// and invalidate cached indirect-argument expansions. Non-UAV graphics
+    /// corner-mesh draws write only to a freshly allocated expansion buffer and
+    /// preserve `corner_indirect_cache` across consecutive draws.
+    #[inline]
+    pub(super) const fn mdei_flush_bumps_indirect_epoch(
+        kind: u32,
+        compute: bool,
+        corner_vpg: u32,
+        writes_uav: bool,
+    ) -> bool {
+        const DISPATCH: u32 = 2;
+        const MESH: u32 = 10;
+        compute || kind == DISPATCH || (kind == MESH && corner_vpg == 0) || writes_uav
+    }
+
     #[inline]
     pub(super) fn finish_mdei_flush(
         &mut self,
@@ -1952,8 +1968,6 @@ impl State {
         writes_uav: bool,
         window_visibility_barrier: bool,
     ) {
-        const DISPATCH: u32 = 2;
-        const MESH: u32 = 10;
         let mdei_wv = window_visibility_barrier.then(|| self.mdei_run.take_mdei_window_vis_bufs());
         if compute {
             list.note_prior_indirect_hazard();
@@ -1965,10 +1979,11 @@ impl State {
                 list.note_prior_gpu_write();
             }
         }
-        if matches!(kind, DISPATCH | MESH) || writes_uav {
+        let corner_vpg = self.mdei_run.corner_verts_per_group;
+        if Self::mdei_flush_bumps_indirect_epoch(kind, compute, corner_vpg, writes_uav) {
             list.bump_indirect_epoch();
             if self.has_any_indirect_cache() {
-                self.clear_rect_indirect_cache();
+                self.clear_all_indirect_caches();
             }
         }
         self.mdei_run.clear_for_reuse();

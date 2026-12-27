@@ -1856,6 +1856,34 @@ fn corner_indirect_cache_key_distinguishes_every_field() {
 }
 
 #[test]
+fn corner_mdei_flush_preserves_cache_and_uav_or_dispatch_invalidates() {
+    // Non-UAV graphics corner-mesh flush preserves `indirect_epoch` and `corner_indirect_cache`.
+    assert!(!super::State::mdei_flush_bumps_indirect_epoch(10, false, 384, false));
+    // Non-UAV regular draw preserves cache.
+    assert!(!super::State::mdei_flush_bumps_indirect_epoch(0, false, 0, false));
+    assert!(!super::State::mdei_flush_bumps_indirect_epoch(1, false, 0, false));
+    // Corner mesh with UAV write, non-corner mesh, compute, and DISPATCH MUST invalidate.
+    assert!(super::State::mdei_flush_bumps_indirect_epoch(10, false, 384, true));
+    assert!(super::State::mdei_flush_bumps_indirect_epoch(10, false, 0, false));
+    assert!(super::State::mdei_flush_bumps_indirect_epoch(2, false, 0, false));
+    assert!(super::State::mdei_flush_bumps_indirect_epoch(2, true, 0, false));
+    assert!(super::State::mdei_flush_bumps_indirect_epoch(10, true, 384, false));
+    assert!(super::State::mdei_flush_bumps_indirect_epoch(0, false, 0, true));
+
+    // Cache clearing is split: clearing rect cache never wipes corner cache.
+    let mut s = State::default();
+    s.has_rect_indirect_cache = true;
+    s.has_corner_indirect_cache = true;
+    s.clear_rect_indirect_cache();
+    assert!(!s.has_rect_indirect_cache);
+    assert!(s.has_corner_indirect_cache);
+    assert!(s.has_any_indirect_cache());
+    s.clear_corner_indirect_cache();
+    assert!(!s.has_corner_indirect_cache);
+    assert!(!s.has_any_indirect_cache());
+}
+
+#[test]
 fn corner_mdei_eligibility_enforces_all_guards() {
     let ok = |corner_mdei_on,
               corner_opt_on,

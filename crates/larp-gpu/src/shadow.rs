@@ -277,8 +277,6 @@ pub(crate) struct Shadow {
     /// A number no other copy has had. Its address is no name for a copy:
     /// one let go and another made may share it.
     id: u64,
-    /// Opt-in `LARP_PLACE_MOVE` mark (zero-cost when unset).
-    pub(crate) place: crate::cardmem::placeline::Mark,
     /// For a read-only view spanning allocations (`W9C-6` / `50-larp-nerr 8952554`):
     /// immutable taken sources in ascending address order.
     gather: Box<[Arc<Shadow>]>,
@@ -3264,7 +3262,6 @@ pub(crate) fn window_use() -> [u64; 7] {
 /// The next read of that memory makes a new copy and copies the window
 /// again. Called before a submission starts, by the thread that submits.
 pub(crate) fn let_go_idle() {
-    crate::cardmem::placeline::mover();
     if DIR_RETIRED_COUNT.load(Ordering::Acquire) != 0 {
         // Advance the EBR safe watermark strictly OUTSIDE `BUFFERS.write()` so
         // `FlushProcessWriteBuffers()` never stalls concurrent recording/submit
@@ -4068,7 +4065,6 @@ impl Shadow {
             self.gather_into(list);
             return;
         }
-        self.place.asked();
         // The layer's card buffer: only held.
         if self.is_owned_flag() {
             self.owned_use(list, address, len, ask);
@@ -4294,7 +4290,6 @@ impl Shadow {
                 static NEXT: AtomicU64 = AtomicU64::new(1);
                 NEXT.fetch_add(1, Ordering::Relaxed)
             },
-            place: crate::cardmem::placeline::Mark::new(),
             gather: Box::default(),
             slab: None,
             _owned_slab: None,
@@ -4763,7 +4758,6 @@ impl Shadow {
     #[track_caller]
     pub(crate) fn gpu_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
         let _zone = larp_tracy::zone_fine!("mirror: shader writes declared");
-        self.place.wrote();
         let len = len.min(self.left(address));
         // Conservative whole-copy directory scans from `crate::memory` pass
         // `explicit_len = 0` so whole-heap directory binds do not serialize
@@ -4826,7 +4820,6 @@ impl Shadow {
     #[track_caller]
     pub(crate) fn gpu_writes_held(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
         let _zone = larp_tracy::zone_fine!("mirror: shader writes declared");
-        self.place.wrote();
         let len = len.min(self.left(address));
         if self.is_fed() {
             list.note_held_range(self, address, len, true);
@@ -12539,7 +12532,6 @@ fn lookup_impl<const NEED_BOUNDED: bool>(address: u64, len: u64, end: u64) -> Op
                 crate::memory::pre_register_slab(copy.start, copy.len);
             }
             note_small(&copy);
-            crate::cardmem::placeline::note(&copy);
             crate::bufahead::note_created();
             return Some(Bounded {
                 from: address,
@@ -12637,8 +12629,6 @@ fn mirrored(start: u64, len: u64) -> Option<Shadow> {
     // A small one in the PC's memory alone: counted alive until its drop.
     if card.is_none() && size < CARD_LEAST {
         SMALL[0].fetch_add(1, Ordering::Relaxed);
-    } else if card.is_none() && size < (1 << 30) {
-        shadow.place.refused(size);
     }
     shadow.card = card;
     Some(shadow)
@@ -13046,9 +13036,6 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
     shadow.skip_taken = !over_taken;
     shadow.mapped = is_mapped;
     shadow.recompute_hot_flags(false, false, false, false, true, false);
-    if !is_mapped {
-        shadow.place.refused(len);
-    }
     let fresh = Arc::new(shadow);
     let mut map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(existing) = map.get(&(start, len)) {
@@ -13059,7 +13046,6 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
         return Some(winner);
     }
     note(&fresh);
-    crate::cardmem::placeline::note(&fresh);
     map.insert((start, len), fresh.clone());
     LOOSE_MAX_LEN.fetch_max(len, Ordering::Release);
     LOOSE_COUNT.store(map.len(), Ordering::Release);
@@ -13067,67 +13053,6 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
     crate::descriptor::stage::changed(start, start + len);
     crate::bufahead::note_created();
     Some(fresh)
-}
-
-/// Opt-in `LARP_PLACE_MOVE`: whether `copy` still has room under the card caps.
-pub(crate) fn place_can_move(copy: &Arc<Shadow>, bytes: u64) -> bool {
-    let Some(host) = host() else { return false };
-    if copy.is_window_flag() {
-        let most = window_mapped_limit();
-        most > 0 && MAPPED[0].load(Ordering::Relaxed) + bytes <= most
-    } else {
-        let most = card_most_bytes();
-        most > 0
-            && (CARD_LEAST..1 << 30).contains(&bytes)
-            && host.card_ready()
-            && CARD_BYTES[0].load(Ordering::Relaxed) + bytes <= most
-    }
-}
-
-/// Opt-in `LARP_PLACE_MOVE`: removes `copy` from its table so the next draw
-/// re-creates it on the card.
-pub(crate) fn place_move(copy: &Arc<Shadow>) -> bool {
-    let (start, len) = (copy.start, copy.len);
-    if copy.is_window_flag() {
-        let old = {
-            let mut map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
-            if !map.get(&(start, len)).is_some_and(|s| Arc::ptr_eq(s, copy)) {
-                return false;
-            }
-            let old = map.remove(&(start, len));
-            LOOSE_COUNT.store(map.len(), Ordering::Release);
-            CACHE_EPOCHS.loose_gen.fetch_add(1, Ordering::Release);
-            crate::descriptor::stage::changed(start, start + len);
-            old
-        };
-        drop(old);
-        return true;
-    }
-    let (old, drained) = {
-        let mut map = buffers_write();
-        let found = map
-            .map
-            .range((start, 0)..=(start, usize::MAX))
-            .find(|(_, e)| e.shadow.as_ref().is_some_and(|s| Arc::ptr_eq(s, copy)))
-            .map(|(&key, entry)| (key, entry.end, entry.object.clone()));
-        let Some((key, end, object)) = found else {
-            return false;
-        };
-        if let Some(object) = object {
-            object.invalidate_cached_shadow();
-        }
-        if let Some(rb) = copy.readback() {
-            rb.invalidate_copy();
-        }
-        let old = map.map.get_mut(&key).and_then(|e| e.shadow.take());
-        map.set_entry_shadow(key, end, None, true);
-        crate::descriptor::stage::taken_changed(start, end);
-        let drained = map.reclaim_dir_retired(false);
-        (old, drained)
-    };
-    reap_dir_retired(drained);
-    drop(old);
-    true
 }
 
 /// For device-removed reports: the copy of title memory whose host range
@@ -14170,11 +14095,8 @@ mod cold_skip_and_dirty4k_tests {
         assert!((320..384).contains(&offset_of!(Shadow, unsized_asks)));
         assert!((320..384).contains(&offset_of!(Shadow, asked)));
 
-        // CL6+ (384..): cold read-only fields (`place` before all mirror mutexes on a separate CL).
+        // CL6+ (384..): cold read-only fields before all mirror mutexes on a separate CL.
         assert_eq!(offset_of!(Shadow, id), 384);
-        let place_off = offset_of!(Shadow, place);
-        assert!(place_off >= 384);
-        let place_cl = place_off / 64;
         for mutex_off in [
             offset_of!(Shadow, copied),
             offset_of!(Shadow, sent),
@@ -14185,7 +14107,7 @@ mod cold_skip_and_dirty4k_tests {
             offset_of!(Shadow, before),
             offset_of!(Shadow, held),
         ] {
-            assert!(mutex_off > place_off && mutex_off / 64 > place_cl);
+            assert!(mutex_off > offset_of!(Shadow, id));
         }
         assert_eq!(offset_of!(Shadow, copied) % 64, 0);
 
