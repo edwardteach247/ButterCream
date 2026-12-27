@@ -3893,9 +3893,11 @@ fn over_budget_reclaim(now: u64) {
         }
     }
     // Tier 2: full reclaim when > 100% budget (any GPU, or `LARP_MEM_TRIM_PCT` if set).
-    // On 10–13 GiB (`!low_vram && mid_or_low_vram`), also preemptively reclaim at `f.target()`
-    // (90% budget) with hysteresis back to 85%. On `< 10 GiB` (`low_vram`) cards, NEVER fire
-    // Tier 2 while `f.used <= f.budget` (`40-delusion e7fcdcc` — 8 GB sits at 90–98% by design!).
+    // On 10–13 GiB (`!low_vram && mid_or_low_vram`), preemptively reclaim at `f.target()`
+    // (90% budget) with hysteresis back to 85%. On `< 10 GiB` (`low_vram`) cards, trigger
+    // preemptive idle-pool reclaim at >= 97% budget (resetting below `f.target()`) so
+    // normal 90–96% gameplay stays quiet while 4K/burst climbs reclaim idle pools before
+    // WDDM pages to PCIe RAM.
     static TRIM_PCT_OVERRIDE: OnceLock<Option<u64>> = OnceLock::new();
     let trim_pct = *TRIM_PCT_OVERRIDE.get_or_init(|| {
         std::env::var("LARP_MEM_TRIM_PCT")
@@ -3905,24 +3907,24 @@ fn over_budget_reclaim(now: u64) {
     });
     let low = crate::cardmem::low_vram();
     let mid_12gb = !low && crate::cardmem::mid_or_low_vram();
-    let tier2_line = match trim_pct {
-        Some(pct) => f.budget.saturating_mul(pct) / 100,
-        None if low => f.budget.saturating_add(1),
-        None => f.target(),
-    };
-    let preempt_due = if trim_pct.is_some() {
-        f.used >= tier2_line
-    } else {
-        mid_12gb && (f.used >= tier2_line || PREEMPT_TRIM_ACTIVE.load(Ordering::Relaxed))
-    };
+    let prev_active = PREEMPT_TRIM_ACTIVE.load(Ordering::Relaxed);
+    let (preempt_due, next_active) = over_budget_tier2_decision(
+        f.used,
+        f.budget,
+        f.target(),
+        low,
+        mid_12gb,
+        trim_pct,
+        prev_active,
+    );
+    if next_active != prev_active {
+        PREEMPT_TRIM_ACTIVE.store(next_active, Ordering::Relaxed);
+    }
     if f.used <= f.budget && !preempt_due {
         if ZERO_RECLAIM_STREAK.load(Ordering::Relaxed) != 0 {
             ZERO_RECLAIM_STREAK.store(0, Ordering::Relaxed);
         }
         return;
-    }
-    if f.used >= tier2_line && mid_12gb {
-        PREEMPT_TRIM_ACTIVE.store(true, Ordering::Relaxed);
     }
     static LAST_RECLAIM: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let last = LAST_RECLAIM.load(Ordering::Relaxed);
@@ -3935,15 +3937,28 @@ fn over_budget_reclaim(now: u64) {
         return;
     }
     let over = f.used.saturating_sub(f.budget).max(f.used.saturating_sub(f.target()));
+    let hard_over = f.used > f.budget;
     let (heaps_n, heaps_b) = crate::heaps::trim_empty_over_budget();
     let rt_b = crate::rt::trim_for_vram_pressure(over.max(64 << 20));
     let recycled_pool_b = crate::poolheap::trim_recycled_slabs_older_than(2_000);
+    let upload_pool_b = trim_upload_pool_pressure(
+        if hard_over { 0 } else { UPLOAD_POOL_LOW_SOFT_BYTES },
+        if hard_over { 0 } else { 30 },
+    );
+    let detile_scratch_b = crate::gpu_detile::trim_scratch_pool(if hard_over { 0 } else { 8 << 20 });
+    crate::mips::trim_if_needed();
     let spares_opt = crate::texheap::reclaimable_spare_bytes_try();
     let spares_b = spares_opt.unwrap_or(0);
     if spares_opt != Some(0) {
         crate::texheap::request_trim(over);
     }
-    let nothing_reclaimable = heaps_b == 0 && rt_b == 0 && recycled_pool_b == 0 && spares_b == 0;
+    let up_stats = take_upload_pool_stats();
+    let nothing_reclaimable = heaps_b == 0
+        && rt_b == 0
+        && recycled_pool_b == 0
+        && spares_b == 0
+        && upload_pool_b == 0
+        && detile_scratch_b == 0;
     let prev_streak = ZERO_RECLAIM_STREAK.load(Ordering::Relaxed);
     let (next_streak, log_info) = over_budget_reclaim_step_streak(prev_streak, nothing_reclaimable);
     ZERO_RECLAIM_STREAK.store(next_streak, Ordering::Relaxed);
@@ -3953,11 +3968,19 @@ fn over_budget_reclaim(now: u64) {
             used_mib = f.used >> 20,
             budget_mib = f.budget >> 20,
             over_mib = over >> 20,
-            preemptive = f.used <= f.budget,
+            preemptive = !hard_over,
             heaps_n,
             heaps_mib = heaps_b >> 20,
             rt_pool_mib = rt_b >> 20,
+            recycled_pool_mib = recycled_pool_b >> 20,
+            upload_pool_mib = upload_pool_b >> 20,
+            detile_scratch_mib = detile_scratch_b >> 20,
             spares_mib = spares_b >> 20,
+            up_hits = up_stats[0],
+            up_misses = up_stats[1],
+            up_returns = up_stats[2],
+            up_trimmed = up_stats[3],
+            up_live_mib = up_stats[4] >> 20,
             zero_streak = next_streak,
             next_interval_ms,
             "vram: over-budget reclaim triggered (LARP_OVERBUDGET_RECLAIM=0 disables)"
@@ -3972,6 +3995,64 @@ fn over_budget_reclaim(now: u64) {
             "vram: over-budget reclaim idle at max backoff"
         );
     }
+}
+
+/// Pure tier-2 preemptive reclaim decision & hysteresis (`(preempt_due, next_active)`).
+/// Keeps `< 10 GiB` cards quiet during normal 90–96% gameplay while engaging idle-pool
+/// reclaim at `>= 97%` budget (releasing below `target`).
+#[inline]
+fn over_budget_tier2_decision(
+    used: u64,
+    budget: u64,
+    target: u64,
+    low_vram: bool,
+    mid_12gb: bool,
+    trim_pct: Option<u64>,
+    prev_active: bool,
+) -> (bool, bool) {
+    if let Some(pct) = trim_pct {
+        let line = budget.saturating_mul(pct) / 100;
+        let due = used >= line;
+        return (due, due);
+    }
+    if mid_12gb {
+        let active = if used >= target { true } else { prev_active };
+        return (active, active);
+    }
+    if low_vram {
+        let enter_line = budget.saturating_mul(97) / 100;
+        let active = if used >= enter_line {
+            true
+        } else if used < target {
+            false
+        } else {
+            prev_active
+        };
+        return (active, active);
+    }
+    (false, false)
+}
+
+#[cfg(test)]
+#[test]
+fn over_budget_tier2_low_vram_hysteresis_and_upload_pool_caps() {
+    let budget = 6_843 << 20;
+    let target = 6_159 << 20;
+    // Normal 90-96% gameplay on 8 GB stays quiet.
+    assert_eq!(over_budget_tier2_decision(6_500 << 20, budget, target, true, false, None, false), (false, false));
+    // Climbing to >=97% engages preemptive idle-pool reclaim.
+    let enter = budget * 97 / 100;
+    assert_eq!(over_budget_tier2_decision(enter, budget, target, true, false, None, false), (true, true));
+    // Stays latched while between target and enter, clears below target.
+    assert_eq!(over_budget_tier2_decision(6_300 << 20, budget, target, true, false, None, true), (true, true));
+    assert_eq!(over_budget_tier2_decision(target - 1, budget, target, true, false, None, true), (false, false));
+    // 12 GB preserves target-line latch.
+    assert_eq!(over_budget_tier2_decision(target, budget, target, false, true, None, false), (true, true));
+    // Explicit override wins over auto policy.
+    assert_eq!(over_budget_tier2_decision(budget * 80 / 100, budget, target, true, false, Some(75), false), (true, true));
+    // UPLOAD_POOL tier caps shrink cleanly on <10 GiB while preserving >=10 GiB defaults.
+    assert_eq!(upload_pool_caps(true), (96 << 20, 32 << 20, 60));
+    assert_eq!(upload_pool_caps(false), (192 << 20, 96 << 20, 180));
 }
 
 /// The number of the last submission finished (waited for, or landed).
@@ -5679,8 +5760,21 @@ const UPLOAD_POOL_MAX: u64 = 32 << 20;
 const UPLOAD_POOL_BUCKETS: usize = 10;
 const UPLOAD_POOL_CAP_BYTES: u64 = 192 << 20;
 const UPLOAD_POOL_SOFT_BYTES: u64 = 96 << 20;
+const UPLOAD_POOL_LOW_CAP_BYTES: u64 = 96 << 20;
+const UPLOAD_POOL_LOW_SOFT_BYTES: u64 = 32 << 20;
 const UPLOAD_POOL_MAX_PER_BUCKET: usize = 16;
 const UPLOAD_POOL_IDLE_FRAMES: u64 = 180;
+const UPLOAD_POOL_LOW_IDLE_FRAMES: u64 = 60;
+
+/// Returns `(hard_cap, soft_target, idle_frames)` for `UPLOAD_POOL` by VRAM tier.
+#[inline]
+fn upload_pool_caps(low_vram: bool) -> (u64, u64, u64) {
+    if low_vram {
+        (UPLOAD_POOL_LOW_CAP_BYTES, UPLOAD_POOL_LOW_SOFT_BYTES, UPLOAD_POOL_LOW_IDLE_FRAMES)
+    } else {
+        (UPLOAD_POOL_CAP_BYTES, UPLOAD_POOL_SOFT_BYTES, UPLOAD_POOL_IDLE_FRAMES)
+    }
+}
 
 struct UploadPoolEntry {
     buffer: ID3D12Resource,
@@ -5803,7 +5897,7 @@ pub(crate) fn take_pooled_upload_arc(
     }))
 }
 
-/// Returns a GPU-idle mapped upload buffer to `UPLOAD_POOL` (up to 256 MiB hard cap).
+/// Returns a GPU-idle mapped upload buffer to `UPLOAD_POOL` (up to the active VRAM-tier cap).
 fn return_pooled_upload(buffer: ID3D12Resource, mapped: usize, cap: u64) {
     let Some((idx, bucket_cap)) = upload_bucket(cap) else {
         return;
@@ -5811,13 +5905,14 @@ fn return_pooled_upload(buffer: ID3D12Resource, mapped: usize, cap: u64) {
     if bucket_cap != cap || mapped == 0 {
         return;
     }
-    if UPLOAD_POOL_BYTES.load(Ordering::Relaxed).saturating_add(cap) > UPLOAD_POOL_CAP_BYTES {
+    let (hard_cap, _, _) = upload_pool_caps(crate::cardmem::low_vram());
+    if UPLOAD_POOL_BYTES.load(Ordering::Relaxed).saturating_add(cap) > hard_cap {
         return;
     }
     let mut bucket = UPLOAD_POOL_BUCKETS_LOCK[idx].lock().unwrap_or_else(|e| e.into_inner());
     if bucket.len() < UPLOAD_POOL_MAX_PER_BUCKET {
         let prev = UPLOAD_POOL_BYTES.fetch_add(cap, Ordering::Relaxed);
-        if prev.saturating_add(cap) <= UPLOAD_POOL_CAP_BYTES {
+        if prev.saturating_add(cap) <= hard_cap {
             bucket.push(UploadPoolEntry {
                 buffer,
                 mapped,
@@ -5831,28 +5926,29 @@ fn return_pooled_upload(buffer: ID3D12Resource, mapped: usize, cap: u64) {
     }
 }
 
-/// Evicts idle upload buffers older than `UPLOAD_POOL_IDLE_FRAMES` whenever
-/// pooled RAM exceeds `UPLOAD_POOL_SOFT_BYTES` (128 MiB). Drops COM resources
-/// outside the bucket mutex.
-pub(crate) fn trim_upload_pool_idle() {
-    if UPLOAD_POOL_BYTES.load(Ordering::Relaxed) <= UPLOAD_POOL_SOFT_BYTES {
-        return;
+/// Evicts idle upload buffers older than `min_idle_frames` down to `target_bytes`,
+/// dropping COM resources outside bucket mutexes. Returns total bytes reclaimed.
+pub(crate) fn trim_upload_pool_pressure(target_bytes: u64, min_idle_frames: u64) -> u64 {
+    if UPLOAD_POOL_BYTES.load(Ordering::Relaxed) <= target_bytes {
+        return 0;
     }
     let now = crate::frame::current();
+    let mut freed = 0u64;
     let mut evicted: Vec<UploadPoolEntry> = Vec::new();
     for idx in (0..UPLOAD_POOL_BUCKETS).rev() {
-        if UPLOAD_POOL_BYTES.load(Ordering::Relaxed) <= UPLOAD_POOL_SOFT_BYTES {
+        if UPLOAD_POOL_BYTES.load(Ordering::Relaxed) <= target_bytes {
             break;
         }
         let mut bucket = UPLOAD_POOL_BUCKETS_LOCK[idx].lock().unwrap_or_else(|e| e.into_inner());
         let mut i = 0;
         while i < bucket.len() {
-            if now.saturating_sub(bucket[i].returned_frame) >= UPLOAD_POOL_IDLE_FRAMES {
+            if now.saturating_sub(bucket[i].returned_frame) >= min_idle_frames {
                 let entry = bucket.swap_remove(i);
+                freed = freed.saturating_add(entry.cap);
                 UPLOAD_POOL_BYTES.fetch_sub(entry.cap, Ordering::Relaxed);
                 UPLOAD_POOL_STATS[3].fetch_add(1, Ordering::Relaxed);
                 evicted.push(entry);
-                if UPLOAD_POOL_BYTES.load(Ordering::Relaxed) <= UPLOAD_POOL_SOFT_BYTES {
+                if UPLOAD_POOL_BYTES.load(Ordering::Relaxed) <= target_bytes {
                     break;
                 }
             } else {
@@ -5861,10 +5957,24 @@ pub(crate) fn trim_upload_pool_idle() {
         }
     }
     drop(evicted);
+    freed
+}
+
+/// Evicts idle upload buffers beyond the active VRAM-tier soft target and idle age
+/// (tighter on `< 10 GiB` cards and under `cardmem` VRAM pressure).
+pub(crate) fn trim_upload_pool_idle() {
+    let (_, soft_bytes, idle_frames) = upload_pool_caps(crate::cardmem::low_vram());
+    let pressure = crate::cardmem::cached_figures()
+        .is_some_and(|f| f.budget != 0 && f.used.saturating_add(f.reserve()) > f.target());
+    let (target, min_idle) = if pressure {
+        (soft_bytes.min(UPLOAD_POOL_LOW_SOFT_BYTES), idle_frames.min(30))
+    } else {
+        (soft_bytes, idle_frames)
+    };
+    let _ = trim_upload_pool_pressure(target, min_idle);
 }
 
 /// Takes `[hits, misses, returns, trimmed, pooled_bytes]` for UploadPool telemetry.
-#[allow(dead_code)]
 pub(crate) fn take_upload_pool_stats() -> [u64; 5] {
     [
         UPLOAD_POOL_STATS[0].swap(0, Ordering::Relaxed),
