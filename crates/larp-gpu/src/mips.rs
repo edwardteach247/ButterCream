@@ -4615,11 +4615,17 @@ impl Store {
         self.trim_to_limit(frame);
         let going: u64 = self.going.iter().map(|g| g.2).sum();
         let room_asked = crate::cardmem::take_room_asked();
-        let asked = f
-            .used
-            .saturating_add(f.reserve())
-            .saturating_sub(f.target())
-            .saturating_add(room_asked);
+        // W23C-3 (ref `42-yotikz 0eab4e1`): on < 10 GiB cards, cap small target
+        // overshoots to `f.reserve()` via `free_wanted()` so dropping kept
+        // textures does not trigger 300–1000 tex/s eviction/re-read thrashing.
+        let asked = if f.budget < crate::cardmem::LOW_VRAM_UNDER {
+            f.free_wanted(f.reserve()).saturating_add(room_asked)
+        } else {
+            f.used
+                .saturating_add(f.reserve())
+                .saturating_sub(f.target())
+                .saturating_add(room_asked)
+        };
         self.over_target = asked > 0;
         if asked == 0 {
             return;
@@ -5605,7 +5611,9 @@ fn flush_virtual_mips_on_submit() {
     }
     let t0 = std::time::Instant::now();
     if crate::sparse::virtual_ops_pending() {
-        crate::sparse::flush_texture_tile_ops(host);
+        // Defer live `mip_out` tile unmaps to end-of-frame (`sparse::flush_texture_tile_ops`
+        // called from `sparse::send`), preventing mid-frame `larp-submit` stalls (`NS3-2.2`).
+        crate::sparse::flush_texture_tile_maps_only(host);
     }
     if !VIRTUAL_OPS_PENDING.load(Ordering::Acquire) {
         let us = t0.elapsed().as_micros() as u64;

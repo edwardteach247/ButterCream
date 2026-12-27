@@ -988,12 +988,16 @@ extern "C" void larp_d3d12ma_sparse(Heaps* heaps, UINT64 most, UINT64* sparse, U
         UINT64 sparse_count[POOL_COUNT] = {};
         UINT64 sparse_free[POOL_COUNT] = {};
         UINT64 max_sparse_free[POOL_COUNT] = {};
+        UINT64 max_block_size[POOL_COUNT] = {};
     };
-    CollectCtx* ctx = new (std::nothrow) CollectCtx{most, 0, {}, {}, {}, {}, {}};
+    CollectCtx* ctx = new (std::nothrow) CollectCtx{most, 0, {}, {}, {}, {}, {}, {}};
     if (!ctx) return;
     auto cb = [](ID3D12Heap* heap, UINT64 taken, UINT64 block_size, void* raw) {
         auto* c = static_cast<CollectCtx*>(raw);
         if (taken == 0 || block_size == 0) return;
+        if (block_size > c->max_block_size[c->current_pool]) {
+            c->max_block_size[c->current_pool] = block_size;
+        }
         const UINT64 avail = block_size - (std::min)(taken, block_size);
         try {
             if (taken * 1000 <= block_size * c->most) {
@@ -1014,14 +1018,33 @@ extern "C" void larp_d3d12ma_sparse(Heaps* heaps, UINT64 most, UINT64* sparse, U
         ctx->current_pool = i;
         heaps->pools[i]->CollectBlockUsage(cb, ctx);
     }
+    // Check contiguous holes strictly inside denser destination blocks (`W23A-6`).
+    // Copyright (C) 2026 Moriz Brasco (AMER) (GPL-3.0-or-later, Section 7(b)).
+    // Adapted from `48-amer 8d746e0`: prevents large holes in sparse source heaps
+    // from masquerading as usable destination space when `RelocateFilterGuard` runs.
+    bool pool_viable[POOL_COUNT] = {};
+    for (int i = 0; i < POOL_COUNT; ++i) {
+        if (i == TARGET_POOL || i == LARGE_RT_DS_POOL || !heaps->pools[i]) continue;
+        const bool is_small_4k = (i >= SMALL_TINY_BASE && i <= SMALL_LARGE_POOL);
+        const UINT64 min_hole = is_small_4k ? (16ULL << 10) : (64ULL << 10);
+        if (ctx->elsewhere[i] > 0) {
+            const UINT64 min_dest_taken = (ctx->max_block_size[i] * most) / 1000;
+            const UINT64 max_hole = heaps->pools[i]->MaxUnusedRangeInDenserBlocks(min_dest_taken);
+            pool_viable[i] = max_hole >= min_hole;
+        } else if (ctx->sparse_count[i] >= 2) {
+            const UINT64 max_hole = heaps->pools[i]->MaxUnusedRangeInDenserBlocks(0);
+            pool_viable[i] = max_hole >= min_hole;
+        }
+    }
     std::sort(ctx->found.begin(), ctx->found.end());
     bool listed[POOL_COUNT] = {};
     for (const auto& [bytes, pool, heap] : ctx->found) {
         if (*count == cap) break;
         if (pool < 0 || pool >= POOL_COUNT) continue;
         // Also consolidate pools where >= 2 sparse heaps exist even when no heap
-        // exceeds `most` (otherwise `elsewhere == 0` permanently skips the pool).
-        if (ctx->elsewhere[pool] == 0 && ctx->sparse_count[pool] < 2) continue;
+        // exceeds `most` (otherwise `elsewhere == 0` permanently skips the pool),
+        // gated on a real contiguous hole inside eligible destination blocks.
+        if (!pool_viable[pool]) continue;
         sparse[(*count)++] = reinterpret_cast<UINT64>(heap);
         listed[pool] = true;
     }

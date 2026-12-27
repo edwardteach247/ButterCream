@@ -90,6 +90,7 @@ struct HeapTierConfig {
     rt_tiles_4mb: bool,
     geom_heap_bytes: u64,
     textiles_heap_bytes: u64,
+    fine_textiles_heap_bytes: u64,
 }
 
 fn parse_env_tristate(val: Option<&str>) -> Option<bool> {
@@ -136,6 +137,25 @@ const fn tile_pool_heap_bytes_for(
         None if tight_dxr_vram && card_env.is_none() => TIGHT_DXR_TILE_HEAP,
         None => card_heap_bytes,
     }
+}
+
+/// Pure resolver for `CardTexTilesFine` (`10`) arena block size (`NS3-2.2`):
+/// defaults to `8 MiB` on `>= 10 GiB` GPUs and `4 MiB` on `< 10 GiB` GPUs (single
+/// truth via `larp_vram::fine_tile_heap_bytes_for_vram`), never inheriting `32 MiB`
+/// blocks that strand thousands of free tiles. Explicit `LARP_TEXTILES_HEAP_MB`
+/// still overrides cleanly.
+#[inline]
+const fn fine_tile_pool_heap_bytes_for(
+    budget_bytes: u64,
+    card_heap_bytes: u64,
+    tile_env_mb: Option<u64>,
+) -> u64 {
+    let sized = match tile_env_mb {
+        Some(0) => card_heap_bytes,
+        Some(mb) => mb << 20,
+        None => larp_vram::fine_tile_heap_bytes_for_vram(budget_bytes),
+    };
+    if sized < card_heap_bytes { sized } else { card_heap_bytes }
 }
 
 /// Pure resolver for card pool heap size (`Card`, `CardGeometry`,
@@ -206,6 +226,7 @@ fn resolve_heap_tier_full(
         rt_tiles_4mb: rt_tile_heap_4mb_for(compact_tile_heaps, rt_env),
         geom_heap_bytes: tile_pool_heap_bytes_for(ultra_low_vram, tight_dxr_vram, card_heap_bytes, card_env, geom_env_mb),
         textiles_heap_bytes: tile_pool_heap_bytes_for(ultra_low_vram, tight_dxr_vram, card_heap_bytes, card_env, textiles_env_mb),
+        fine_textiles_heap_bytes: fine_tile_pool_heap_bytes_for(budget, card_heap_bytes, textiles_env_mb),
     }
 }
 
@@ -318,12 +339,32 @@ const fn heap_size_for_tier_ex(
     geom_heap_bytes: u64,
     textiles_heap_bytes: u64,
 ) -> u64 {
+    heap_size_for_tier_full(
+        kind,
+        card_heap_bytes,
+        textiles_follow_card,
+        geom_heap_bytes,
+        textiles_heap_bytes,
+        textiles_heap_bytes,
+    )
+}
+
+#[inline]
+const fn heap_size_for_tier_full(
+    kind: usize,
+    card_heap_bytes: u64,
+    textiles_follow_card: bool,
+    geom_heap_bytes: u64,
+    textiles_heap_bytes: u64,
+    fine_textiles_heap_bytes: u64,
+) -> u64 {
     match kind {
         1 => HEAP_UPLOAD,
         8 => FIXED_TILE_HEAP,
         4 => geom_heap_bytes,
         0 | 5 | 6 | 7 => card_heap_bytes,
-        9 | 10 if textiles_follow_card => textiles_heap_bytes,
+        9 if textiles_follow_card => textiles_heap_bytes,
+        10 if textiles_follow_card => fine_textiles_heap_bytes,
         _ => HEAP_SMALL,
     }
 }
@@ -486,12 +527,13 @@ pub(crate) fn heap_size(kind: Kind) -> u64 {
 #[inline]
 fn heap_size_idx(kind: usize) -> u64 {
     let tier = heap_tier();
-    heap_size_for_tier_ex(
+    heap_size_for_tier_full(
         kind,
         tier.card_heap_bytes,
         textiles_follow_card_enabled(),
         tier.geom_heap_bytes,
         tier.textiles_heap_bytes,
+        tier.fine_textiles_heap_bytes,
     )
 }
 
@@ -1764,7 +1806,29 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
             base_cap,
             pool.creation.is_ready(),
         );
-        if now_empty && should_release_immediately(kind, pool.empty_count, spare_cap, card_pressure || pc_pressure, calm) {
+        let fine_reclaim_now = if kind == Kind::CardTexTilesFine as usize && now_empty && pool.creation.is_ready() {
+            let count = pool.heaps.iter().filter(|h| h.is_some()).count() as u64;
+            let total = count * hs;
+            let free = pool.total_free.min(total);
+            larp_vram::should_reclaim_empty_fine_heap(
+                pool.empty_count,
+                (total - free) / STEP,
+                free / STEP,
+                card_pressure,
+            )
+        } else {
+            false
+        };
+        if now_empty
+            && (fine_reclaim_now
+                || should_release_immediately(
+                    kind,
+                    pool.empty_count,
+                    spare_cap,
+                    card_pressure || pc_pressure,
+                    calm,
+                ))
+        {
             pool.total_free -= hs;
             pool.empty_count -= 1;
             pool.heaps[heap].take()
@@ -1826,15 +1890,31 @@ pub(crate) fn trim_idle(now: u64) {
         let Ok(mut guard) = POOLS[kind].try_lock() else { continue };
         let p = &mut *guard;
         let spare_cap = spare_cap_with_cooldown(kind, spare_cap, p.creation.is_ready());
-        if p.empty_count <= spare_cap {
+        let fine_defrag = if kind == Kind::CardTexTilesFine as usize && p.empty_count > 0 {
+            let count = p.heaps.iter().filter(|h| h.is_some()).count() as u64;
+            let total = count * hs;
+            let free = p.total_free.min(total);
+            larp_vram::fine_tile_defrag_pressure((total - free) / STEP, free / STEP)
+        } else {
+            false
+        };
+        let eff_spare_cap = if fine_defrag && p.creation.is_ready() { 0 } else { spare_cap };
+        if p.empty_count <= eff_spare_cap {
             continue;
         }
         for slot in &mut p.heaps {
-            if p.empty_count <= spare_cap {
+            if p.empty_count <= eff_spare_cap {
                 break;
             }
             if slot.as_ref().is_some_and(|h| {
-                h.empty(hs) && idle_expired_class(h.empty_since, now, card_pressure || pc_pressure, idle_class)
+                h.empty(hs)
+                    && (fine_defrag
+                        || idle_expired_class(
+                            h.empty_since,
+                            now,
+                            card_pressure || pc_pressure,
+                            idle_class,
+                        ))
             }) && let Some(h) = slot.take()
             {
                 p.total_free -= hs;
@@ -3430,5 +3510,33 @@ mod tests {
         assert_eq!(shrink_pool_slots(&mut slots, true), 3);
         assert!(slots.is_empty());
         assert_eq!(slots.capacity(), 0);
+    }
+
+    #[test]
+    fn fine_tile_arenas_shrink_below_32mb_and_small_card_buffer_heaps_stay_compact() {
+        const GIB: u64 = 1 << 30;
+        const MIB: u64 = 1 << 20;
+        // NS3-2.2: CardTexTilesFine is 8 MiB on >= 10 GiB, 4 MiB on < 10 GiB (never 32 MiB!).
+        assert_eq!(fine_tile_pool_heap_bytes_for(12 * GIB, 32 * MIB, None), 8 * MIB);
+        assert_eq!(fine_tile_pool_heap_bytes_for(16 * GIB, 32 * MIB, None), 8 * MIB);
+        assert_eq!(fine_tile_pool_heap_bytes_for(8 * GIB, 16 * MIB, None), 4 * MIB);
+        assert_eq!(fine_tile_pool_heap_bytes_for(3 * GIB, 8 * MIB, None), 4 * MIB);
+        assert_eq!(
+            heap_size_for_tier_full(
+                Kind::CardTexTilesFine as usize,
+                32 * MIB,
+                true,
+                32 * MIB,
+                32 * MIB,
+                8 * MIB,
+            ),
+            8 * MIB
+        );
+        // W23C-3: < 10 GiB card buffer heaps are <= 64 MiB (32/16/8 MiB).
+        assert!(card_heap_bytes_for(false, true, None) <= 64 * MIB);
+        assert!(card_heap_bytes_for(true, false, None) <= 64 * MIB);
+        assert!(card_heap_bytes_for(false, false, None) <= 64 * MIB);
+        // Explicit LARP_TEXTILES_HEAP_MB=4 overrides fine arena cleanly.
+        assert_eq!(fine_tile_pool_heap_bytes_for(12 * GIB, 32 * MIB, Some(4)), 4 * MIB);
     }
 }

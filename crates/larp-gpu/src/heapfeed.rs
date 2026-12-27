@@ -631,6 +631,25 @@ pub fn turns_init(
 
 struct ContiguousCardSink<'a>(&'a space::ContiguousWindow);
 
+/// Burn-in kill-switch (`LARP_CONTIGUOUS_LASTING_DIFF=0`) restoring full
+/// `whole_copy()` of `LASTING` inside `ContiguousCardSink::copy_whole_lasting`
+/// (`NS3-2.1`, default ON).
+fn contiguous_lasting_diff_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let raw = std::env::var("LARP_CONTIGUOUS_LASTING_DIFF").ok();
+        let on = !matches!(
+            raw.as_deref().map(str::trim).map(str::to_ascii_lowercase).as_deref(),
+            Some("0" | "off" | "false" | "no")
+        );
+        tracing::info!(
+            on,
+            "heapfeed: lasting_diff wired into contiguous whole_lasting_copy (LARP_CONTIGUOUS_LASTING_DIFF=0 restores full copy)"
+        );
+        on
+    })
+}
+
 impl turns::CardSink for ContiguousCardSink<'_> {
     fn copy_whole(&self, at: usize, bytes: usize) {
         let _ = self.0.whole_copy(at, bytes);
@@ -644,6 +663,40 @@ impl turns::CardSink for ContiguousCardSink<'_> {
     }
 
     fn copy_whole_lasting(&self, at: usize, bytes: usize) {
+        if !self.0.in_cached_split(at, bytes) {
+            return;
+        }
+        if contiguous_lasting_diff_enabled()
+            && let Some(end) = at.checked_add(bytes)
+            && let Some((_guard, plan)) = lasting_diff::acquire_and_diff(at, end)
+        {
+            let forced_pages = plan
+                .forced_snap
+                .iter()
+                .map(|w| w.count_ones() as usize)
+                .sum();
+            let stats = if plan.collapsed && plan.full_seed.is_none() {
+                // Fallback to full `whole_copy` if `>75%` dirty and seed snapshot failed.
+                let mut st = self.0.whole_lasting_copy(at, bytes);
+                st.diff_bytes_copied = st.whole_bytes;
+                st.diff_forced_pages = forced_pages as u64;
+                st
+            } else {
+                self.0.whole_lasting_copy_diff_payload(
+                    at,
+                    bytes,
+                    plan.full_seed.as_deref(),
+                    &plan.spans,
+                    &plan.line_updates,
+                    plan.tail_update.as_ref(),
+                    forced_pages,
+                )
+            };
+            // Commit shadow strictly after GPU WC copy + single turn-close `_mm_sfence()`.
+            lasting_diff::commit_plan(plan);
+            space::record_lasting_stats(stats);
+            return;
+        }
         let stats = self.0.whole_lasting_copy(at, bytes);
         space::record_lasting_stats(stats);
     }
@@ -7178,6 +7231,111 @@ mod tests {
     #[test]
     fn lasting_diff_partial_and_direct_writes_invalidate_overlap() {
         lasting_diff::partial_write_invalidates_and_never_drops_b_to_a_check();
+    }
+
+    #[test]
+    fn whole_lasting_diff_preserves_plain_cpu_writes_skips_clean_and_handles_overlap() {
+        let len = 32 * 1024 + 13; // 8 full 4 KiB pages + unaligned 13 B tail
+        let mut live = vec![0x33u8; len];
+        let mut gpu_mirror = vec![0x00u8; len];
+        let mut shadow = live.clone();
+        let base = live.as_ptr() as usize;
+
+        // 1. Cold seed copies 100% into GPU mirror.
+        unsafe {
+            let copied = space::write_diff_payload_to_wc(
+                gpu_mirror.as_mut_ptr(),
+                len,
+                &[],
+                None,
+            );
+            assert_eq!(copied, 0);
+        }
+        gpu_mirror.copy_from_slice(&shadow);
+
+        // 2. Clean turn: 0 bytes copied, full range skipped.
+        let clean = lasting_diff::diff_against_shadow_forced(
+            base,
+            base + len,
+            &shadow,
+            &[],
+            true,
+            |at, dst| {
+                let off = at - base;
+                dst.copy_from_slice(&live[off..off + dst.len()]);
+                true
+            },
+        )
+        .expect("clean diff");
+        assert!(clean.spans.is_empty());
+        assert!(clean.line_updates.is_empty());
+        assert!(clean.tail_update.is_none());
+        assert_eq!(clean.sent_bytes, 0);
+
+        // 3. Plain CPU store (NO `clwb`, NO `forced_pages`) in page 2 + unaligned tail:
+        //    must be detected and written into `gpu_mirror` while skipping untouched pages.
+        live[2 * 4096 + 128 + 7] = 0xAB;
+        live[len - 1] = 0xCD;
+        let mut dirty = lasting_diff::diff_against_shadow_forced(
+            base,
+            base + len,
+            &shadow,
+            &[],
+            true,
+            |at, dst| {
+                let off = at - base;
+                dst.copy_from_slice(&live[off..off + dst.len()]);
+                true
+            },
+        )
+        .expect("plain cpu dirty diff");
+        let copied = unsafe {
+            space::write_diff_payload_to_wc(
+                gpu_mirror.as_mut_ptr(),
+                len,
+                &dirty.line_updates,
+                dirty.tail_update.as_ref(),
+            )
+        };
+        assert_eq!(copied, 64 + 13);
+        assert_eq!(gpu_mirror, live);
+        lasting_diff::apply_plan_to_shadow(&mut shadow, &mut dirty);
+
+        // 4. Overlapping invalidation marks forced 4 KiB page 5 despite identical bytes (B -> A).
+        gpu_mirror[5 * 4096 + 16] = 0xEE; // simulate stale GPU byte before B -> A rollback
+        let forced = vec![1u64 << 5];
+        let mut overlap = lasting_diff::diff_against_shadow_forced(
+            base,
+            base + len,
+            &shadow,
+            &forced,
+            true,
+            |at, dst| {
+                let off = at - base;
+                dst.copy_from_slice(&live[off..off + dst.len()]);
+                true
+            },
+        )
+        .expect("forced overlap diff");
+        let forced_cnt: usize = overlap
+            .forced_snap
+            .iter()
+            .map(|w| w.count_ones() as usize)
+            .sum();
+        assert_eq!(forced_cnt, 1);
+        let forced_copied = unsafe {
+            space::write_diff_payload_to_wc(
+                gpu_mirror.as_mut_ptr(),
+                len,
+                &overlap.line_updates,
+                overlap.tail_update.as_ref(),
+            )
+        };
+        assert_eq!(forced_copied, 4096);
+        assert_eq!(gpu_mirror[5 * 4096 + 16], 0x33, "forced page restored B -> A byte");
+        assert!(forced_copied < len, "untouched pages remained skipped");
+        lasting_diff::apply_plan_to_shadow(&mut shadow, &mut overlap);
+        assert_eq!(shadow, live);
     }
 
     #[test]
