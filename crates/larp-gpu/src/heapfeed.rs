@@ -5119,7 +5119,9 @@ mod plan {
     #[derive(Default)]
     pub(super) struct Plan {
         starts: Vec<(u64, usize)>,
-        active: BinaryHeap<(usize, u64)>,
+        /// Max-heap keyed by `(seq, index, end)` so newer `seq` always wins
+        /// overlapping destination bytes without pre-sorting `Queued` entries by `seq`.
+        active: BinaryHeap<(u64, usize, u64)>,
         pub(super) spans: Vec<Span>,
     }
 
@@ -5130,7 +5132,7 @@ mod plan {
     }
 
     impl Plan {
-        pub(super) fn build(&mut self, n: usize, range: impl Fn(usize) -> (u64, u64)) {
+        pub(super) fn build(&mut self, n: usize, range: impl Fn(usize) -> (u64, u64, u64)) {
             self.starts.clear();
             self.active.clear();
             self.spans.clear();
@@ -5146,10 +5148,10 @@ mod plan {
                     at = start;
                 }
                 while let Some((_, i)) = next.next_if(|&(start, _)| start == at) {
-                    let (_, len) = range(i);
-                    self.active.push((i, at + len));
+                    let (_, len, seq) = range(i);
+                    self.active.push((seq, i, at + len));
                 }
-                let Some(&(index, end)) = self.active.peek() else {
+                let Some(&(_, index, end)) = self.active.peek() else {
                     break;
                 };
                 if end <= at {
@@ -5233,13 +5235,13 @@ pub(crate) fn take_for_send(
     // Wait ONLY for unlocked staging writers in `drain_epoch` (new writers land
     // in `drain_epoch ^ 1` and cannot starve `larp-submit`, with zero 1 ms sleep).
     wait_staging_epoch(drain_epoch);
+    let mut lane_writes: Vec<LaneWrite> = Vec::new();
     if has_lanes {
         let cut_seq = FEED_SEQ.load(Ordering::SeqCst);
         let lanes = {
             let guard = FEED_LANES.lock().unwrap_or_else(|e| e.into_inner());
             guard.clone()
         };
-        let mut lane_writes: Vec<LaneWrite> = Vec::new();
         let mut released_arenas: Vec<usize> = Vec::new();
         let mut dead_lanes: Vec<usize> = Vec::new();
         for (idx, lane) in lanes.iter().enumerate() {
@@ -5314,56 +5316,80 @@ pub(crate) fn take_for_send(
                 );
             }
         }
-        if queued.is_empty() && lane_writes.is_empty() {
-            return None;
-        }
-        if !lane_writes.is_empty() {
-            let mut combined: Vec<(u64, Queued)> =
-                Vec::with_capacity(queued.len() + lane_writes.len());
-            for (seq, q) in queued_seqs.into_iter().zip(queued.into_iter()) {
-                combined.push((seq, q));
-            }
-            for w in lane_writes {
-                combined.push((
-                    w.seq,
-                    Queued {
-                        own_buffer: None,
-                        offset: w.offset,
-                        arena: Some(w.arena),
-                        at: w.at,
-                        len: w.len,
-                    },
-                ));
-            }
-            combined.sort_unstable_by_key(|(seq, _)| *seq);
-            queued = combined.into_iter().map(|(_, q)| q).collect();
-        }
     }
-    if queued.is_empty() {
+    let q_len = queued.len();
+    let total = q_len + lane_writes.len();
+    if total == 0 {
         return None;
     }
+    debug_assert_eq!(q_len, queued_seqs.len());
     if crate::cardzones::times() {
-        lie(&queued);
+        if !lane_writes.is_empty() {
+            let mut all = Vec::with_capacity(total);
+            all.extend(queued.iter().map(|q| (q.at, q.len, q.arena, q.offset)));
+            all.extend(lane_writes.iter().map(|w| (w.at, w.len, Some(w.arena), w.offset)));
+            // Only runs when `LARP_CARD_TIMES` diagnostic logging is enabled.
+            let diag: Vec<Queued> = all
+                .into_iter()
+                .map(|(at, len, arena, offset)| Queued {
+                    own_buffer: None,
+                    offset,
+                    arena,
+                    at,
+                    len,
+                })
+                .collect();
+            lie(&diag);
+        } else {
+            lie(&queued);
+        }
     }
-    if queued.len() > 1 && resolve_uploads_enabled() {
+    if total > 1 && resolve_uploads_enabled() {
         thread_local! {
             static PLAN: std::cell::RefCell<plan::Plan> = std::cell::RefCell::default();
         }
         queued = PLAN.with_borrow_mut(|p| {
-            p.build(queued.len(), |i| (queued[i].at, queued[i].len));
+            p.build(total, |i| {
+                if i < q_len {
+                    (queued[i].at, queued[i].len, queued_seqs[i])
+                } else {
+                    let w = &lane_writes[i - q_len];
+                    (w.at, w.len, w.seq)
+                }
+            });
             p.spans
                 .iter()
                 .map(|span| {
-                    let q = &queued[span.index];
-                    Queued {
-                        own_buffer: q.own_buffer.clone(),
-                        offset: q.offset + (span.at - q.at),
-                        arena: q.arena,
-                        at: span.at,
-                        len: span.len,
+                    if span.index < q_len {
+                        let q = &queued[span.index];
+                        Queued {
+                            own_buffer: q.own_buffer.clone(),
+                            offset: q.offset + (span.at - q.at),
+                            arena: q.arena,
+                            at: span.at,
+                            len: span.len,
+                        }
+                    } else {
+                        let w = &lane_writes[span.index - q_len];
+                        Queued {
+                            own_buffer: None,
+                            offset: w.offset + (span.at - w.at),
+                            arena: Some(w.arena),
+                            at: span.at,
+                            len: span.len,
+                        }
                     }
                 })
                 .collect()
+        });
+    } else if lane_writes.len() == 1 {
+        let w = lane_writes.pop().unwrap();
+        queued.push(Queued {
+            own_buffer: None,
+            offset: w.offset,
+            arena: Some(w.arena),
+            at: w.at,
+            len: w.len,
         });
     }
     coalesce_adjacent_queued(&mut queued);
@@ -5422,7 +5448,7 @@ mod tests {
                     reference[start + byte] = Some((index, byte));
                 }
             }
-            p.build(n, |i| copies[i]);
+            p.build(n, |i| (copies[i].0, copies[i].1, i as u64 + 1));
             let mut cursor = 0;
             for span in &p.spans {
                 let (start, len) = copies[span.index];
@@ -5434,6 +5460,82 @@ mod tests {
                 }
             }
             assert_eq!(reference, actual);
+        }
+    }
+
+    #[test]
+    fn staged_spans_resolve_out_of_order_seq_and_same_offset_ties() {
+        let mut p = plan::Plan::default();
+        // Same-offset ties and overlapping ranges in arbitrary input order:
+        // higher `seq` must win regardless of slice position.
+        let entries = [
+            (10u64, 20u64, 50u64), // newest among [10,30)
+            (10u64, 20u64, 10u64), // oldest at same offset
+            (15u64, 10u64, 70u64), // newest middle [15,25)
+            (10u64, 5u64, 40u64),  // older than seq=50 at same offset
+            (0u64, 12u64, 60u64),  // overrides [10,12) over seq=50
+            (25u64, 10u64, 20u64), // older than seq=50 on [25,30), wins [30,35)
+        ];
+        let mut expected = [None; 40];
+        let mut ordered: Vec<(usize, (u64, u64, u64))> = entries.into_iter().enumerate().collect();
+        ordered.sort_unstable_by_key(|&(_, (_, _, seq))| seq);
+        for (idx, (start, len, _)) in ordered {
+            for b in 0..len {
+                expected[(start + b) as usize] = Some((idx, b as usize));
+            }
+        }
+        p.build(entries.len(), |i| entries[i]);
+        let mut actual = [None; 40];
+        let mut cursor = 0u64;
+        for span in &p.spans {
+            let (start, len, _) = entries[span.index];
+            assert!(span.at >= cursor && span.len > 0);
+            cursor = span.at + span.len;
+            assert!(span.at >= start && cursor <= start + len);
+            for at in span.at..cursor {
+                actual[at as usize] = Some((span.index, (at - start) as usize));
+            }
+        }
+        assert_eq!(expected, actual);
+
+        // Randomized shuffled `seq` stress across 256 batches (incl. duplicate offsets).
+        let mut state = 91u32;
+        let mut rand = || {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            (state >> 16) as usize
+        };
+        for n in (0..96).cycle().take(256) {
+            let mut items = Vec::with_capacity(n);
+            for seq in 0..n {
+                let start = (rand() % 64) as u64 * 4;
+                let len = (rand() % 49) as u64;
+                items.push((start, len, seq as u64 + 1));
+            }
+            for i in (1..n).rev() {
+                let j = rand() % (i + 1);
+                items.swap(i, j);
+            }
+            let mut by_seq: Vec<(usize, (u64, u64, u64))> = items.iter().copied().enumerate().collect();
+            by_seq.sort_unstable_by_key(|&(_, (_, _, seq))| seq);
+            let mut ref_buf = [None; 320];
+            for (idx, (start, len, _)) in by_seq {
+                for b in 0..len {
+                    ref_buf[(start + b) as usize] = Some((idx, b as usize));
+                }
+            }
+            p.build(n, |i| items[i]);
+            let mut got = [None; 320];
+            let mut cur = 0u64;
+            for span in &p.spans {
+                let (start, len, _) = items[span.index];
+                assert!(span.at >= cur && span.len > 0);
+                cur = span.at + span.len;
+                assert!(span.at >= start && cur <= start + len);
+                for at in span.at..cur {
+                    got[at as usize] = Some((span.index, (at - start) as usize));
+                }
+            }
+            assert_eq!(ref_buf, got);
         }
     }
 
