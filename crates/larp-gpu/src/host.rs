@@ -2806,22 +2806,23 @@ pub(crate) fn stream_copy_queue_on() -> bool {
     })
 }
 
-/// Burn-in kill-switch (`LARP_STREAM_PIECES_FRESH=0|1`): routes fresh
-/// (non-overwrite) geometry `pieces_fresh` DMA onto `COPY_STREAM` when Dual Copy
-/// Engine is active, overlapping PCIe DMA with `COPY_FRAME` while ordering behind
-/// `tiles_fence` and `geo_tiles_copy_fence` (`copy_fence`).
-/// Default OFF on `ultra_low_vram` (`<= 4.5 GiB`, e.g. single-DMA-engine Maxwell
-/// 970M where cross-queue copy waits measured `1.42 ms/f` and disabling recovered
-/// `+0.70 FPS` median); default ON on `> 4.5 GiB` GPUs (GTX 1080 / RTX / RDNA).
+/// Defaults OFF (`false`) on all GPUs: commit `228b550b` split fresh
+/// (non-overwrite) geometry `pieces_fresh` DMA onto `COPY_STREAM` while leaving
+/// `pieces_overwrite` (`pieces::filled()` on `Kind::VertexCopy`) on `COPY_FRAME`
+/// with zero `COPY_STREAM <-> COPY_FRAME` fence — allowing stale `fresh` writes
+/// to race/clobber `filled()` overwrites and causing cross-copy-queue `id=1047`
+/// hazards on shared `256 MiB` `pieces` slabs. Routing all pieces to `COPY_FRAME`
+/// restores FIFO ordering (`host.rs:20512`), keeping `COPY_STREAM` dedicated to
+/// async `TextureCopyList` + `RtTiles`. `LARP_STREAM_PIECES_FRESH=1` remains
+/// available strictly as an opt-in diagnostic override for A/B repro/profiling.
 #[inline]
 pub(crate) fn stream_pieces_fresh_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let env = std::env::var("LARP_STREAM_PIECES_FRESH").ok();
-        let default_on = !crate::cardmem::figures()
-            .is_some_and(|f| crate::texheap::is_ultra_low_vram_budget(f.budget));
+        let default_on = false;
         let on = parse_env_override(env.as_deref(), default_on);
-        if env.is_some() || !on {
+        if env.is_some() || on {
             tracing::info!(
                 on,
                 default_on,

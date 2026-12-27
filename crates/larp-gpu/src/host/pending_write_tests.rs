@@ -1031,9 +1031,11 @@ fn route_pieces_fresh_to_stream_honors_dual_queue_and_kill_switch() {
     assert!(!route_pieces_fresh_to_stream(true, false, true));
     assert!(!route_pieces_fresh_to_stream(true, true, false));
     assert!(parse_env_override(None, true));
+    assert!(!parse_env_override(None, false));
     assert!(!parse_env_override(Some("0"), true));
     assert!(!parse_env_override(Some("off"), true));
     assert!(parse_env_override(Some("1"), true));
+    assert!(parse_env_override(Some("1"), false));
 }
 
 #[test]
