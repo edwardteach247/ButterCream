@@ -9096,7 +9096,9 @@ UINT64 BlockVector::MaxUnusedRangeInDenserBlocks(UINT64 minRatioPerMille)
     {
         const NormalBlock* const pBlock = m_Blocks[i];
         D3D12MA_ASSERT(pBlock);
-        if (pBlock->m_pMetadata->IsEmpty())
+        // Match `BlockVector::AllocatePage` during `larp_d3d12ma_relocate` (`maxPass == 0`):
+        // draining blocks are never valid compaction destinations.
+        if (pBlock->m_pMetadata->IsEmpty() || pBlock->m_LarpDraining || pBlock->m_LarpCompactDrain)
         {
             continue;
         }
