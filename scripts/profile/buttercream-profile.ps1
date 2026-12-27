@@ -856,9 +856,41 @@ public static class LarpWinShow {
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowTextW(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
     [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern bool BringWindowToTop(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
+    [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
     [DllImport("user32.dll")] public static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo);
+    private static void ForceForeground(IntPtr hWnd) {
+        if (hWnd == IntPtr.Zero) { return; }
+        IntPtr fg = GetForegroundWindow();
+        uint dummy;
+        uint fgTid = fg != IntPtr.Zero ? GetWindowThreadProcessId(fg, out dummy) : 0;
+        uint targetTid = GetWindowThreadProcessId(hWnd, out dummy);
+        uint curTid = GetCurrentThreadId();
+        bool attachedFg = fgTid != 0 && fgTid != curTid && AttachThreadInput(curTid, fgTid, true);
+        bool attachedTarget = targetTid != 0 && targetTid != curTid && AttachThreadInput(curTid, targetTid, true);
+        try {
+            if (!IsWindowVisible(hWnd)) { ShowWindow(hWnd, 1); } // SW_SHOWNORMAL
+            BringWindowToTop(hWnd);
+            SetForegroundWindow(hWnd);
+        } finally {
+            if (attachedTarget) { AttachThreadInput(curTid, targetTid, false); }
+            if (attachedFg) { AttachThreadInput(curTid, fgTid, false); }
+        }
+        // Fallback: brief Alt press/release clears Windows foreground-lock timeout when AttachThreadInput is blocked.
+        uint afterPid;
+        IntPtr afterFg = GetForegroundWindow();
+        if (afterFg != hWnd && (afterFg == IntPtr.Zero || (GetWindowThreadProcessId(afterFg, out afterPid) == 0 || afterPid != dummy))) {
+            const byte VK_MENU = 0x12;
+            const uint KEYEVENTF_KEYUP = 0x0002;
+            keybd_event(VK_MENU, 0, 0, UIntPtr.Zero);
+            keybd_event(VK_MENU, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
+            BringWindowToTop(hWnd);
+            SetForegroundWindow(hWnd);
+        }
+    }
     public static void SendShiftF11(int pid) {
         EnsureVisible(pid);
         System.Threading.Thread.Sleep(150);
@@ -898,13 +930,11 @@ public static class LarpWinShow {
             uint p;
             GetWindowThreadProcessId(hWnd, out p);
             if ((int)p == pid) {
-                var sb = new StringBuilder(64);
+                var sb = new StringBuilder(128);
                 GetWindowTextW(hWnd, sb, sb.Capacity);
-                if (sb.ToString() == "larp") {
-                    if (!IsWindowVisible(hWnd)) {
-                        ShowWindow(hWnd, 1); // SW_SHOWNORMAL
-                    }
-                    SetForegroundWindow(hWnd);
+                string t = sb.ToString();
+                if (t == "larp" || t.StartsWith("larp ") || t == "ButterCream" || t.StartsWith("ButterCream")) {
+                    ForceForeground(hWnd);
                     found = hWnd;
                     return false;
                 }
@@ -914,11 +944,12 @@ public static class LarpWinShow {
         return found;
     }
     public static bool FocusAndCheck(int pid, IntPtr mainHwnd) {
-        IntPtr hWnd = mainHwnd != IntPtr.Zero ? mainHwnd : EnsureVisible(pid);
+        IntPtr hWnd = EnsureVisible(pid);
+        if (hWnd == IntPtr.Zero) { hWnd = mainHwnd; }
         if (hWnd == IntPtr.Zero) { return false; }
         ShowWindow(hWnd, 9); // SW_RESTORE
-        SetForegroundWindow(hWnd);
-        System.Threading.Thread.Sleep(100);
+        ForceForeground(hWnd);
+        System.Threading.Thread.Sleep(150);
         IntPtr fg = GetForegroundWindow();
         if (fg == IntPtr.Zero) { return false; }
         if (fg == hWnd) { return true; }
