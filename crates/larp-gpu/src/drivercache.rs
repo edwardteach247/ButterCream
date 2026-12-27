@@ -56,6 +56,10 @@ const ONCE_EMPTY_RETRY_SECS: u64 = 10;
 const BUSY_DEFER_POLL_SECS: u64 = 5;
 /// Maximum consecutive busy-deferral polls per look (12 × 5 s = 60 s bound).
 const MAX_BUSY_DEFERS_PER_LOOK: u32 = 12;
+/// Backoff ceiling (seconds) while retrying an interrupted non-final one-shot trim.
+const MAX_INTERRUPTED_RETRY_SECS: u64 = 30;
+/// Bounded retries past `LOOKS` when RAM is healthy before parking at `IDLE_POLL_SECS`.
+const MAX_NON_SHORT_INTERRUPTED_RETRIES: u32 = 3;
 /// Gentle inter-chunk pause (`PIECE` = 4 MiB) during post-warmup early trim so
 /// multi-GiB `VirtualUnlock` loops release `WorkingSetMutex` between chunks
 /// instead of running back-to-back (`Duration::ZERO`) during world entry.
@@ -135,6 +139,61 @@ fn should_skip_for_keep_warm(
 
 fn should_defer_one_shot_for_busy(is_retrim: bool, short_mem: bool, one_shot_done: bool) -> bool {
     !is_retrim && !short_mem && !one_shot_done
+}
+
+/// Only abort a first-pass trim on `pipeline_busy()` when physical RAM is healthy;
+/// under `short_mem` (`< low_mb`) moving dead `.nvph` pages to Standby prevents pagefile thrash.
+fn should_interrupt_for_busy(again: bool, short_mem: bool) -> bool {
+    !again && !short_mem
+}
+
+fn interrupted_retry_period(
+    base_period: Duration,
+    looks: u32,
+    interrupted_streak: u32,
+    short_mem: bool,
+) -> Duration {
+    if looks < LOOKS {
+        return Duration::from_secs(BUSY_DEFER_POLL_SECS);
+    }
+    if short_mem {
+        let secs = if interrupted_streak <= 1 {
+            BUSY_DEFER_POLL_SECS.saturating_mul(3)
+        } else {
+            MAX_INTERRUPTED_RETRY_SECS
+        };
+        return Duration::from_secs(secs.min(MAX_INTERRUPTED_RETRY_SECS));
+    }
+    if interrupted_streak <= MAX_NON_SHORT_INTERRUPTED_RETRIES {
+        let secs = if interrupted_streak <= 1 { 15 } else { MAX_INTERRUPTED_RETRY_SECS };
+        Duration::from_secs(secs)
+    } else {
+        base_period.max(Duration::from_secs(IDLE_POLL_SECS))
+    }
+}
+
+fn partial_offset_for(offsets: &[(usize, usize)], base: usize) -> usize {
+    offsets.iter().find(|&&(b, _)| b == base).map_or(0, |&(_, off)| off)
+}
+
+fn set_partial_offset(offsets: &mut Vec<(usize, usize)>, base: usize, offset: usize) {
+    if offset == 0 {
+        clear_partial_offset(offsets, base);
+        return;
+    }
+    if let Some((_, existing)) = offsets.iter_mut().find(|(b, _)| *b == base) {
+        *existing = offset;
+    } else {
+        offsets.push((base, offset));
+    }
+}
+
+fn clear_partial_offset(offsets: &mut Vec<(usize, usize)>, base: usize) {
+    offsets.retain(|&(b, _)| b != base);
+}
+
+fn prune_partial_offsets(offsets: &mut Vec<(usize, usize)>, live: &[(usize, usize)]) {
+    offsets.retain(|&(base, _)| live.iter().any(|&(b, _)| b == base));
 }
 
 fn pipeline_busy() -> bool {
@@ -877,13 +936,23 @@ fn run(every: u64) {
     let mut zero_gain_streak = 0u32;
     let mut next_pressure_at: Option<Instant> = None;
     let mut last_empty_made: Option<u64> = None;
+    let mut partial_offsets: Vec<(usize, usize)> = Vec::new();
+    let mut interrupted_streak = 0u32;
     loop {
         {
             let (lock, cv) = &WAKE;
+            let deadline = Instant::now() + period;
             let mut pending = lock.lock().unwrap_or_else(|e| e.into_inner());
-            if !*pending {
-                let (g, _) = cv.wait_timeout(pending, period).unwrap_or_else(|e| e.into_inner());
+            while !*pending {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    break;
+                }
+                let (g, res) = cv.wait_timeout(pending, rem).unwrap_or_else(|e| e.into_inner());
                 pending = g;
+                if res.timed_out() {
+                    break;
+                }
             }
             *pending = false;
         }
@@ -995,6 +1064,7 @@ fn run(every: u64) {
             find_full()
         };
         let found: Vec<(usize, usize)> = raw_found.into_iter().filter(|&(_, len)| len >= MIN_VIEW_BYTES).collect();
+        prune_partial_offsets(&mut partial_offsets, &found);
         let find_ms = t_find.elapsed().as_millis();
         if !needs_probe(&found) {
             WARM_MAPPED.store(true, Ordering::Relaxed);
@@ -1041,25 +1111,35 @@ fn run(every: u64) {
         let before = working_set();
         let t_unlock = Instant::now();
         let in_world = crate::hitch::world_frames_drawn() > 0;
-        let fast_boot_trim = is_early || (!again && !in_world);
+        let fast_boot_trim = is_early || (!again && !one_shot_done);
         let pause = trim_pause(fast_boot_trim);
         let pause_every = trim_pause_every(fast_boot_trim, in_world);
         let mut completed_views = Vec::with_capacity(views.len());
         let mut bytes_unlocked = 0u64;
         let mut interrupted = false;
         let mut any_unmapped = false;
+        let interrupt_on_busy = should_interrupt_for_busy(again, short_mem);
         for &(base, len) in &views {
-            let outcome = if again {
-                take_out_budgeted(base, 0, len, pause, pause_every, None, || false)
+            let start_offset = if again {
+                clear_partial_offset(&mut partial_offsets, base);
+                0
             } else {
-                take_out_budgeted(base, 0, len, pause, pause_every, None, pipeline_busy)
+                partial_offset_for(&partial_offsets, base).min(len)
+            };
+            let outcome = if interrupt_on_busy {
+                take_out_budgeted(base, start_offset, len, pause, pause_every, None, pipeline_busy)
+            } else {
+                take_out_budgeted(base, start_offset, len, pause, pause_every, None, || false)
             };
             bytes_unlocked = bytes_unlocked.saturating_add(outcome.bytes_unlocked);
             if outcome.completed {
+                clear_partial_offset(&mut partial_offsets, base);
                 completed_views.push((base, len));
             } else if outcome.unmapped {
+                clear_partial_offset(&mut partial_offsets, base);
                 any_unmapped = true;
             } else {
+                set_partial_offset(&mut partial_offsets, base, outcome.next_offset);
                 interrupted = true;
                 break;
             }
@@ -1070,6 +1150,9 @@ fn run(every: u64) {
         let freed = before.saturating_sub(after);
         let mb = |b: u64| b >> 20;
         if again {
+            if !interrupted {
+                interrupted_streak = 0;
+            }
             record_trimmed_views(&completed_views, &mut done);
             if !completed_views.is_empty() {
                 one_shot_done = true;
@@ -1130,11 +1213,16 @@ fn run(every: u64) {
             } else {
                 ONE_SHOT_TRIMMED_MB.load(Ordering::Relaxed)
             };
+            if interrupted {
+                interrupted_streak = interrupted_streak.saturating_add(1);
+            } else {
+                interrupted_streak = 0;
+            }
             // Park permanently at `IDLE_POLL_SECS` (300 s) once the one-shot pass
             // completes unless physical RAM is already tight with opt-in
             // `LARP_DRIVER_CACHE_RETRIM=1` (`W15A-0`).
-            period = if interrupted && looks < LOOKS {
-                Duration::from_secs(BUSY_DEFER_POLL_SECS)
+            period = if interrupted && !one_shot_done {
+                interrupted_retry_period(base_period, looks, interrupted_streak, short_mem)
             } else if retrim_on && short_of_memory(avail_after, low_mb) {
                 pressure_retrim_period(base_period, true, true, 0)
             } else {
@@ -2643,5 +2731,48 @@ mod tests {
         assert!(ours.iter().all(|f| !base.join(f).exists()));
         assert!(keep.iter().all(|f| base.join(f).exists()));
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn should_interrupt_for_busy_overrides_under_short_mem() {
+        assert!(should_interrupt_for_busy(false, false));
+        assert!(!should_interrupt_for_busy(false, true));
+        assert!(!should_interrupt_for_busy(true, false));
+        assert!(!should_interrupt_for_busy(true, true));
+    }
+
+    #[test]
+    fn partial_offsets_resume_clear_and_prune() {
+        let mut offsets = Vec::new();
+        assert_eq!(partial_offset_for(&offsets, 0x1000), 0);
+        set_partial_offset(&mut offsets, 0x1000, 0);
+        assert!(offsets.is_empty());
+
+        set_partial_offset(&mut offsets, 0x1000, 4 << 20);
+        assert_eq!(partial_offset_for(&offsets, 0x1000), 4 << 20);
+        set_partial_offset(&mut offsets, 0x1000, 12 << 20);
+        assert_eq!(offsets.len(), 1);
+        assert_eq!(partial_offset_for(&offsets, 0x1000), 12 << 20);
+
+        set_partial_offset(&mut offsets, 0x2000, 8 << 20);
+        prune_partial_offsets(&mut offsets, &[(0x2000, 64 << 20)]);
+        assert_eq!(partial_offset_for(&offsets, 0x1000), 0);
+        assert_eq!(partial_offset_for(&offsets, 0x2000), 8 << 20);
+
+        clear_partial_offset(&mut offsets, 0x2000);
+        assert!(offsets.is_empty());
+    }
+
+    #[test]
+    fn interrupted_retry_period_backs_off_then_parks() {
+        let base = Duration::from_secs(60);
+        assert_eq!(interrupted_retry_period(base, 1, 1, false), Duration::from_secs(5));
+        assert_eq!(interrupted_retry_period(base, LOOKS - 1, 3, false), Duration::from_secs(5));
+        assert_eq!(interrupted_retry_period(base, LOOKS, 1, false), Duration::from_secs(15));
+        assert_eq!(interrupted_retry_period(base, LOOKS, 2, false), Duration::from_secs(30));
+        assert_eq!(interrupted_retry_period(base, LOOKS, 3, false), Duration::from_secs(30));
+        assert_eq!(interrupted_retry_period(base, LOOKS, 4, false), Duration::from_secs(IDLE_POLL_SECS));
+        assert_eq!(interrupted_retry_period(base, LOOKS, 1, true), Duration::from_secs(15));
+        assert_eq!(interrupted_retry_period(base, LOOKS, 5, true), Duration::from_secs(30));
     }
 }
