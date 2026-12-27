@@ -93,6 +93,7 @@ mod titlefixes;
 mod translate;
 mod vehfree;
 mod vehlock;
+mod w22_fixes;
 mod watchdog_table;
 mod water_order;
 mod weather;

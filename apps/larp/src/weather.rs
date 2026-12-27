@@ -1182,7 +1182,10 @@ extern "system" fn hook_update_dynamic() {
             unsafe { std::mem::transmute(ORIG_UPDATE_DYNAMIC.load(Ordering::Acquire)) };
         orig();
         // SAFETY: the title's weather step, on its thread.
-        unsafe { rain_tick(t) };
+        unsafe {
+            rain_tick(t);
+            drops_falling_tick(t);
+        }
         return;
     }
 
@@ -1214,6 +1217,7 @@ extern "system" fn hook_update_dynamic() {
 
     unsafe {
         rain_tick(t);
+        drops_falling_tick(t);
         if !weather_tables_ready(t) {
             return;
         }
@@ -1399,6 +1403,143 @@ const RAINY: [(u32, usize); 6] = [
 
 /// The rain fix is on (`LARP_RAIN_FIX`, and its byte check passed).
 static RAIN_ON: AtomicBool = AtomicBool::new(false);
+/// `Q-0.6` (`116-ryuki 401ee99`): explicit opt-in (`LARP_RAIN_FIX=1|on|true|yes`)
+/// for falling-rain `Drops` strength; stays strictly OFF by default.
+static DROPS_ON: AtomicBool = AtomicBool::new(false);
+static DROPS: Mutex<Drops> = Mutex::new(Drops::new());
+
+/// `joaat("w_mod_precip_<strength>_<family>")` modifier weights (`Q-0.6`).
+const PRECIPITATION: [(u32, f32); 16] = [
+    (0x03ab_85b6, 0.0),
+    (0xccf4_59bc, 0.2),
+    (0x342d_c4b6, 0.4),
+    (0x2c20_7b4e, 0.6),
+    (0xce5f_f86f, 0.8),
+    (0x2add_2736, 1.0),
+    (0x2f81_3006, 0.2),
+    (0xdab7_c79c, 0.4),
+    (0x7534_96ae, 0.6),
+    (0x341e_67d4, 0.8),
+    (0x2045_4440, 1.0),
+    (0xf959_e7d1, 0.2),
+    (0xe45b_8e26, 0.4),
+    (0xf10e_1333, 0.6),
+    (0x2574_1297, 0.8),
+    (0x60ce_51bb, 1.0),
+];
+
+/// Active weather blend indices and weights (`Q-0.6`).
+#[derive(Clone, Copy, Debug)]
+struct DropsBlend {
+    from: i32,
+    to: i32,
+    weight: f32,
+    timed: i32,
+    timed_weight: f32,
+}
+
+/// Tracks our override of the falling-rain strength float (`< 0`: title's camera lookup).
+#[derive(Debug, Default)]
+struct Drops {
+    ours: Option<(u32, u32)>,
+}
+
+impl Drops {
+    const fn new() -> Self {
+        Self { ours: None }
+    }
+
+    fn step(&mut self, now: u32, want: Option<f32>) -> Option<u32> {
+        self.ours = self.ours.filter(|&(_, mine)| mine == now);
+        let Some(want) = want.filter(|w| w.is_finite() && *w > 0.0) else {
+            return self.ours.take().map(|(own, _)| own);
+        };
+        let own = match self.ours {
+            Some((own, _)) => own,
+            None if f32::from_bits(now) < 0.0 => now,
+            None => return None,
+        };
+        let mine = want.min(1.0).to_bits();
+        self.ours = Some((own, mine));
+        (mine != now).then_some(mine)
+    }
+
+    fn kept(&self, copy: u32) -> Option<u32> {
+        self.ours.filter(|&(_, mine)| mine == copy).map(|(own, _)| own)
+    }
+}
+
+fn drops_strength_for_type(table: usize, count: usize, index: i32) -> Option<f32> {
+    let idx = usize::try_from(index).ok().filter(|&i| i < count)?;
+    let rec = table + idx * TYPE_STRIDE;
+    // SAFETY: verified table pointer and `idx < count` on the title's weather step.
+    unsafe {
+        let preset = get::<usize>(rec + TYPE_PRESET_AT);
+        let base_rain = if plausible(preset) {
+            let r = get::<f32>(preset + PRESET_RAIN_AT);
+            if r.is_finite() { r.max(0.0) } else { 0.0 }
+        } else {
+            0.0
+        };
+        let mut named = 0.0f32;
+        for k in 0..8usize {
+            let tag = get::<u32>(rec + 0x04 + k * 4);
+            if let Some(&(_, w)) = PRECIPITATION.iter().find(|p| p.0 == tag) {
+                named = named.max(w);
+            }
+        }
+        Some(base_rain.max(named))
+    }
+}
+
+unsafe fn drops_falling_tick(t: &At) {
+    use larp_loader::larp_titledb::w22_b2::{
+        RAIN_BLEND_FROM_RVA, RAIN_BLEND_TO_RVA, RAIN_BLEND_WEIGHT_RVA, RAIN_DROPS_KEPT_RVA,
+        RAIN_DROPS_RVA, RAIN_FORCED_TYPE_RVA, RAIN_HELD_TYPE_RVA, RAIN_OVER_TYPE_RVA,
+        RAIN_OVER_WEIGHT_RVA, RAIN_TRANSITION_FROM_RVA,
+    };
+    if !DROPS_ON.load(Ordering::Relaxed) {
+        return;
+    }
+    let Ok(mut drops) = DROPS.try_lock() else { return };
+    let g = &t.w.globals;
+    // SAFETY: verified retail 1.0.2.1 weather globals read on the title's weather thread.
+    unsafe {
+        let scripted = get::<i32>(t.base + RAIN_OVER_TYPE_RVA) >= 0
+            || get::<i32>(t.base + RAIN_FORCED_TYPE_RVA) >= 0
+            || get::<i32>(t.base + RAIN_HELD_TYPE_RVA) >= 0
+            || get::<i32>(t.base + RAIN_TRANSITION_FROM_RVA) >= 0;
+        let count = get::<u32>(t.g(g.weather_type_count)) as usize;
+        let table = get::<usize>(t.g(g.weather_types_ptr));
+        let want = if scripted || !plausible(table) || count == 0 {
+            None
+        } else {
+            let blend = DropsBlend {
+                from: get::<i32>(t.base + RAIN_BLEND_FROM_RVA),
+                to: get::<i32>(t.base + RAIN_BLEND_TO_RVA),
+                weight: get::<f32>(t.base + RAIN_BLEND_WEIGHT_RVA),
+                timed: get::<i32>(t.base + RAIN_OVER_TYPE_RVA),
+                timed_weight: get::<f32>(t.base + RAIN_OVER_WEIGHT_RVA),
+            };
+            let share = |w: f32| if w.is_finite() { w.clamp(0.0, 1.0) } else { 0.0 };
+            let mut rain = drops_strength_for_type(table, count, blend.from).unwrap_or(0.0);
+            for (i, w) in [(blend.to, share(blend.weight)), (blend.timed, share(blend.timed_weight))] {
+                if let Some(more) = drops_strength_for_type(table, count, i) {
+                    rain += (more - rain) * w;
+                }
+            }
+            (rain > 0.0).then_some(rain.min(1.0))
+        };
+        let now_bits = get::<u32>(t.base + RAIN_DROPS_RVA);
+        if let Some(write_bits) = drops.step(now_bits, want) {
+            put::<u32>(t.base + RAIN_DROPS_RVA, write_bits);
+        }
+        let kept_bits = get::<u32>(t.base + RAIN_DROPS_KEPT_RVA);
+        if let Some(restore_bits) = drops.kept(kept_bits) {
+            put::<u32>(t.base + RAIN_DROPS_KEPT_RVA, restore_bits);
+        }
+    }
+}
 /// Look at the table at the next step (a save loaded).
 static RAIN_RECHECK: AtomicBool = AtomicBool::new(true);
 
@@ -1717,6 +1858,11 @@ pub fn install(blake3_hex: &str, base: usize, size: usize) {
         let c = w.rain_check;
         if image_bytes_match(base, size, c.rva, c.old) {
             RAIN_ON.store(true, Ordering::Relaxed);
+            // `Q-0.6` falling-rain `Drops` strength stays strictly behind explicit opt-in `LARP_RAIN_FIX=1|on|true|yes`.
+            if env_enabled("LARP_RAIN_FIX") {
+                DROPS_ON.store(true, Ordering::Relaxed);
+                tracing::info!("weather: Q-0.6 falling-rain Drops strength armed (explicit LARP_RAIN_FIX=1)");
+            }
             tracing::info!(
                 "weather: rain fix armed (bytes at title+{:#x} as expected; LARP_RAIN_FIX=0 turns it off)",
                 c.rva
@@ -1895,6 +2041,22 @@ mod tests {
 
         let invalid = DateTime { year: 1969, ..valid };
         assert!(!clock_is_valid(&invalid));
+    }
+
+    #[test]
+    fn drops_restores_title_value_and_respects_external_writes() {
+        let (own, half) = ((-1.0f32).to_bits(), 0.5f32.to_bits());
+        let mut d = Drops::new();
+        assert_eq!(d.step(own, None), None);
+        assert_eq!(d.step(own, Some(0.5)), Some(half));
+        assert_eq!(d.step(half, Some(0.5)), None);
+        assert_eq!(d.step(half, Some(4.0)), Some(1.0f32.to_bits()));
+        assert_eq!(d.kept(1.0f32.to_bits()), Some(own));
+        assert_eq!(d.kept(half), None);
+        assert_eq!(d.step(1.0f32.to_bits(), None), Some(own));
+        // Title-owned non-negative value is left untouched.
+        assert_eq!(d.step(half, Some(0.7)), None);
+        assert_eq!(d.step(own, Some(f32::NAN)), None);
     }
 
     #[test]

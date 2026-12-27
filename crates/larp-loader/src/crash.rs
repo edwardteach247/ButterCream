@@ -43,6 +43,62 @@ static SEH_LOG: std::sync::OnceLock<std::fs::File> = std::sync::OnceLock::new();
 /// Tags crash reports with `bench_mode=off|bench` for clean bug triage.
 static BENCH_MODE: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
 
+/// Number of scripted streaming-stop `0x80000003` breakpoints stepped over (`02-larpcity #1399`).
+static STREAM_STOP_PASSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Total streaming-stop breakpoints passed (`02-larpcity #1399`, `LARP_STREAM_STOP`).
+pub fn stream_stop_passed() -> u64 {
+    STREAM_STOP_PASSED.load(Relaxed)
+}
+
+/// Escalating streaming-pause loan floor (`>= 256 MiB`, adding `256 MiB` per pass,
+/// capped by caller budget) so a stalled scripted streaming wait can proceed (`#1399`).
+pub fn stream_stop_loan_bytes(passes: u64) -> u64 {
+    let base = larp_titledb::w22_b2::STREAM_STOP_LEAST_BYTES;
+    base.saturating_mul(passes.saturating_add(1))
+}
+
+/// Optional arena describer for diag-only `LARP_CRASH_ARENA_DUMP` (`104-favela 175b6c4`).
+static ARENA_DESCRIBE: std::sync::OnceLock<fn(usize) -> Option<String>> = std::sync::OnceLock::new();
+
+/// Points `LARP_CRASH_ARENA_DUMP` at a pager arena describer callback (`Q-2.2`).
+#[allow(dead_code)] // Cross-crate registration seam for `larp-gpu::pager`.
+pub fn describe_arena_with(describe: fn(usize) -> Option<String>) {
+    let _ = ARENA_DESCRIBE.set(describe);
+}
+
+fn arena_dump_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("LARP_CRASH_ARENA_DUMP") {
+        Ok(set) => !set.is_empty() && set != "0",
+        Err(_) => false,
+    })
+}
+
+fn pool_dump_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("LARP_CRASH_POOL_DUMP") {
+        Ok(set) => !set.is_empty() && set != "0",
+        Err(_) => false,
+    })
+}
+
+#[derive(Clone, Copy)]
+struct Pool {
+    flags: u64,
+    base: u64,
+    head: u64,
+    stride: u64,
+}
+
+fn pool_head_index(head: u64) -> u64 {
+    head & 0x1_ffff
+}
+
+fn pool_head_is_nil(head: u64) -> bool {
+    pool_head_index(head) == 0x1_ffff
+}
+
 pub fn set_bench_mode(mode: &'static str) {
     let _ = BENCH_MODE.set(mode);
 }
@@ -680,6 +736,11 @@ unsafe fn skip_title_assert(info: *mut EXCEPTION_POINTERS) -> bool {
     let Some(site) = module_of(at) else {
         return false;
     };
+    let is_stream_stop = split_module_offset(&site)
+        .is_some_and(|(m, off)| is_retail_image(m) && off == larp_titledb::w22_b2::STREAM_STOP_RVA);
+    if is_stream_stop && std::env::var_os("LARP_STREAM_STOP").is_some_and(|v| v == "0") {
+        return false;
+    }
     let known = code[1] == 0xeb
         && BENIGN_ASSERTS
             .iter()
@@ -690,6 +751,16 @@ unsafe fn skip_title_assert(info: *mut EXCEPTION_POINTERS) -> bool {
         && std::env::var_os("LARP_SKIP_TITLE_ASSERTS").is_some_and(|v| v == "1");
     if !known && !forced {
         return false;
+    }
+    if is_stream_stop {
+        let passes = STREAM_STOP_PASSED.fetch_add(1, Relaxed) + 1;
+        if passes.is_power_of_two() {
+            tracing::warn!(
+                passes,
+                loan_mib = stream_stop_loan_bytes(passes) >> 20,
+                "stream_stop: passed scripted streaming-stop int3 (#1399, LARP_STREAM_STOP=0 disables)"
+            );
+        }
     }
     static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     if LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
@@ -1055,8 +1126,8 @@ fn split_module_offset(site: &str) -> Option<(&str, usize)> {
 }
 
 /// Known retail 1.0.2.1 title assertion RVAs and the registers carrying their
-/// diagnostics (offsets and meanings attributed to `46-ravana 9c7fadae`).
-const KNOWN_STOPS: [(usize, &str); 4] = [
+/// diagnostics (offsets and meanings attributed to `46-ravana 9c7fadae`, `#1400`, `#1399`).
+const KNOWN_STOPS: [(usize, &str); 6] = [
     (
         0x3_1F50,
         "title assertion: per-frame graphics pool exhausted at top (r12=pool, r14=bottom|(top<<32), r15=requested top)",
@@ -1072,6 +1143,14 @@ const KNOWN_STOPS: [(usize, &str); 4] = [
     (
         0x524_8F91,
         "title assertion: worker-thread object pool full / empty free list (rcx=pool, eax=head, 0x1fffe=empty; LARP_POOL_ROOM doubles these pools unless set to 0)",
+    ),
+    (
+        0x27_EFBE,
+        "stale job worker: object destroyed while queued (#1400; LARP_STALE_JOB_GUARD=0 disables pre-lock guard)",
+    ),
+    (
+        0x227_9DAA,
+        "scripted streaming-stop watchdog int3 (#1399; LARP_STREAM_STOP=0 disables step-over and loan floor)",
     ),
 ];
 
@@ -1278,6 +1357,100 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
     }
     if let Some(counts) = crate::script_guard::counts() {
         line(format!("  {counts}"));
+    }
+    if to_file && let Some(note) = crate::script_guard::empty_read_note() {
+        line(note);
+    }
+    if to_file {
+        let passed = stream_stop_passed();
+        if passed != 0 {
+            line(format!(
+                "  before this, {passed} scripted streaming-stop int3(s) were passed (#1399, LARP_STREAM_STOP)"
+            ));
+        }
+    }
+    // `Q-2.2` (`104-favela 175b6c4`): diag-only arena dump when `LARP_CRASH_ARENA_DUMP` is set.
+    if code == EXCEPTION_ACCESS_VIOLATION && arena_dump_on() {
+        line(format!(
+            "  arena dump: fault {:#x} ({}), instruction at {}",
+            p[1],
+            match p[0] {
+                0 => "read",
+                1 => "write",
+                _ => "execute",
+            },
+            locate(at)
+        ));
+        line(format!(
+            "  arena dump: r10 {:#x} = {} (index), rsi {:#x} = {} (pair), r10 - rsi = {}",
+            context.R10,
+            context.R10 as i64,
+            context.Rsi,
+            context.Rsi as i64,
+            (context.R10 as i64).wrapping_sub(context.Rsi as i64)
+        ));
+        let rcx = context.Rcx as usize;
+        if let Some(base) = read_usize_if_readable(rcx.wrapping_add(0x30)) {
+            line(format!(
+                "  arena dump: [rcx+0x30] = {base:#x}; (fault - base) / 64 = {}",
+                (p[1] as i128 - base as i128) / 64
+            ));
+            match ARENA_DESCRIBE.get() {
+                Some(describe) => {
+                    if let Some(what) = describe(base) {
+                        line(format!("  arena dump: at the base: {what}"));
+                    }
+                    if let Some(what) = describe(p[1]) {
+                        line(format!("  arena dump: at the fault: {what}"));
+                    }
+                }
+                None => line("  arena dump: no describer registered".to_owned()),
+            }
+        } else {
+            line(format!("  arena dump: [rcx+0x30] not readable (rcx {:#x})", context.Rcx));
+        }
+    }
+    // `Q-2.2` (`104-favela 175b6c4`): diag-only 48-byte record allocator free-list dump.
+    if code == EXCEPTION_ACCESS_VIOLATION && p[1] < 0x1000 && pool_dump_on() {
+        line(format!(
+            "  pool dump: fault {:#x} ({}), instruction at {}",
+            p[1],
+            match p[0] {
+                0 => "read",
+                1 => "write",
+                _ => "execute",
+            },
+            locate(at)
+        ));
+        line(format!(
+            "  pool dump: rdi {:#x}, rsi {:#x}, rcx {:#x}, rbx {:#x}, r14 {:#x}",
+            context.Rdi, context.Rsi, context.Rcx, context.Rbx, context.R14
+        ));
+        match title_image_base(at) {
+            Some(image) => {
+                let pool_a_rva = larp_titledb::w22_b2::CRASH_POOL_A_GLOBAL_RVA;
+                let pool_b_rva = larp_titledb::w22_b2::CRASH_POOL_B_RVA;
+                match read_qword(image + pool_a_rva) {
+                    Some(ptr) => line(pool_line(
+                        "A",
+                        &format!("pool at {ptr:#x}, from global image+{pool_a_rva:#x}"),
+                        read_pool(ptr as usize),
+                    )),
+                    None => line(format!(
+                        "  pool dump: A: global image+{pool_a_rva:#x} not readable"
+                    )),
+                }
+                line(pool_line(
+                    "B",
+                    &format!("struct at image+{pool_b_rva:#x}"),
+                    read_pool(image + pool_b_rva),
+                ));
+            }
+            None => line(format!(
+                "  pool dump: faulting instruction not in title image ({})",
+                locate(at)
+            )),
+        }
     }
     if let Some(read) = crate::script_report::empty_read(record, context) {
         use std::fmt::Write;
@@ -2429,5 +2602,102 @@ mod w11_crash_tests {
         assert_eq!(one_bit_off(usize::MAX, is_mapped), None);
         assert_eq!(one_bit_off(valid, is_mapped), None);
         assert_eq!(one_bit_off(valid ^ (1usize << 20) ^ (1usize << 24), is_mapped), None);
+    }
+
+    #[test]
+    fn stream_stop_loan_starts_at_256_mib_and_escalates() {
+        const MIB: u64 = 1 << 20;
+        assert_eq!(stream_stop_loan_bytes(0), 256 * MIB);
+        assert_eq!(stream_stop_loan_bytes(1), 512 * MIB);
+        assert_eq!(stream_stop_loan_bytes(3), 1024 * MIB);
+        assert_eq!(stream_stop_loan_bytes(u64::MAX), u64::MAX);
+    }
+}
+
+fn title_image_base(address: usize) -> Option<usize> {
+    let mut module: HMODULE = null_mut();
+    // SAFETY: queries module containing `address` without taking a reference.
+    let found = unsafe {
+        GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            address as *const u16,
+            &mut module,
+        )
+    };
+    if found == 0 {
+        return None;
+    }
+    let mut path = [0u16; 260];
+    // SAFETY: `module` is loaded; buffer capacity passed.
+    let len = unsafe { GetModuleFileNameW(module, path.as_mut_ptr(), path.len() as u32) };
+    let path = String::from_utf16_lossy(&path[..len as usize]);
+    let name = path.rsplit('\\').next().unwrap_or(&path);
+    name.to_ascii_lowercase().starts_with("larp-image").then_some(module as usize)
+}
+
+fn read_qword(address: usize) -> Option<u64> {
+    if !readable(address, 8) {
+        return None;
+    }
+    // SAFETY: `[address, address + 8)` verified committed & readable above.
+    Some(unsafe { (address as *const u64).read_unaligned() })
+}
+
+fn read_pool(at: usize) -> Option<Pool> {
+    if !readable(at, 0x28) {
+        return None;
+    }
+    Some(Pool {
+        flags: read_qword(at)?,
+        base: read_qword(at + 0x10)?,
+        head: read_qword(at + 0x18)?,
+        stride: read_qword(at + 0x20)?,
+    })
+}
+
+fn pool_line(name: &str, read_from: &str, pool: Option<Pool>) -> String {
+    match pool {
+        Some(pool) => {
+            let index = pool_head_index(pool.head);
+            let state = if pool_head_is_nil(pool.head) {
+                "NIL (list empty)".to_owned()
+            } else {
+                format!("record {index}")
+            };
+            format!(
+                "  pool dump: {name} ({read_from}): flags {:#x}, base {:#x}, head {:#x} (index {:#x}: {state}), stride {:#x} ({})",
+                pool.flags, pool.base, pool.head, index, pool.stride, pool.stride
+            )
+        }
+        None => format!("  pool dump: {name} ({read_from}): not readable"),
+    }
+}
+
+#[cfg(test)]
+mod pool_tests {
+    use super::{Pool, pool_head_index, pool_head_is_nil, pool_line};
+
+    #[test]
+    fn a_nil_head_is_all_ones_in_the_low_17_bits() {
+        assert!(pool_head_is_nil(0x1_ffff));
+        assert!(pool_head_is_nil(0x1_ffff | (0x2a << 17) | (0x3fff << 34)));
+        assert_eq!(pool_head_index(0x1_ffff | (0x2a << 17)), 0x1_ffff);
+        assert!(!pool_head_is_nil(0));
+        assert!(!pool_head_is_nil(0x1_fffe));
+        assert_eq!(pool_head_index(0x1_fffe | (1 << 17)), 0x1_fffe);
+    }
+
+    #[test]
+    fn the_pool_line_marks_nil_and_names_a_live_index() {
+        let empty = Pool { flags: 0x1000, base: 0x2000, head: 0x1_ffff, stride: 0x30 };
+        let line = pool_line("A", "test", Some(empty));
+        assert!(line.contains("pool dump: A"), "{line}");
+        assert!(line.contains("NIL (list empty)"), "{line}");
+        assert!(line.contains("stride 0x30 (48)"), "{line}");
+        let live = Pool { head: 7, ..empty };
+        let line = pool_line("B", "test", Some(live));
+        assert!(line.contains("record 7"), "{line}");
+        assert!(!line.contains("NIL"), "{line}");
+        assert!(pool_line("B", "test", None).contains("not readable"));
     }
 }

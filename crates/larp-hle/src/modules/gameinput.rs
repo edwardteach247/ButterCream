@@ -44,6 +44,7 @@ mod hidwatch;
 mod keyhold;
 mod menumouse;
 mod minigame;
+mod motors;
 #[cfg(windows)]
 mod pad_cursor;
 pub mod padcfg;
@@ -408,6 +409,7 @@ pub fn shutdown() {
         return;
     }
     haptics::shutdown();
+    motors::stop();
     #[cfg(windows)]
     {
         let _ = playstation::stop_rumble();
