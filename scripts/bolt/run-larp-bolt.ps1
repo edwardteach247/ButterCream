@@ -314,6 +314,7 @@ if ($EtlPath) {
             throw "xperf.exe not found on PATH or Windows Performance Toolkit; cannot convert '$EtlPath'."
         }
         New-Item -ItemType Directory -Path $WorkDir -Force | Out-Null
+        $wantEtwStacks = ($Source -eq 'etw-stackwalk') -or ($Source -eq 'auto')
         $etwTxt = Join-Path $WorkDir 'etw_profile.txt'
         Write-Host "[larp-bolt] Exporting ETW profile -> $etwTxt"
         $prevXperfEap = $ErrorActionPreference
@@ -327,156 +328,236 @@ if ($EtlPath) {
         if ($xperfRc -ne 0) {
             throw "xperf profile export failed with exit code $xperfRc."
         }
-        $imgTxt = Join-Path $WorkDir 'etw_imageload.txt'
+        $etwProfileHasAddrs = (Test-Path -LiteralPath $etwTxt -PathType Leaf) -and [bool](Select-String -LiteralPath $etwTxt -Pattern '(!0x|\+0x)' -Quiet -ErrorAction SilentlyContinue)
+        if ($etwProfileHasAddrs) {
+            $resolvedProfiles.Add($etwTxt)
+        }
+
+        $etwDumperRaw = Join-Path $WorkDir 'etw_dumper_raw.txt'
+        $etwDumperStacks = Join-Path $WorkDir 'etw_dumper_stacks.txt'
+        Write-Host "[larp-bolt] Exporting ETW dumper (ImageLoad + SampledProfile + Stack) -> $etwDumperStacks"
         $prevXperfEap = $ErrorActionPreference
         try {
             $ErrorActionPreference = 'Continue'
-            & $xperfPath -i $EtlPath -o $imgTxt -a dumper -range 0 100000000 2>$null
+            & $xperfPath -i $EtlPath -o $etwDumperRaw -a dumper 2>$null
+            $dumperExit = $LASTEXITCODE
         } finally {
             $ErrorActionPreference = $prevXperfEap
         }
-        $imgMatch = $null
-        if (Test-Path -LiteralPath $imgTxt -PathType Leaf) {
-            $imgMatch = Select-String -Path $imgTxt -Pattern 'I-DCStart|I-DCEnd|ImageLoad' -ErrorAction SilentlyContinue |
-                Where-Object {
-                    $parts = $_.Line -split ','
-                    $modCol = if ($parts.Count -gt 0) { $parts[$parts.Count - 1].Trim().Trim('"') } else { '' }
-                    ($modCol -match $etwModuleFilter) -and ($_.Line -match '(0x[0-9a-fA-F]{8,16})')
-                } |
-                Select-Object -First 1
+        if ($dumperExit -ne 0 -or -not (Test-Path -LiteralPath $etwDumperRaw -PathType Leaf)) {
+            throw "xperf -a dumper failed (exit=$dumperExit) for '$EtlPath'."
         }
-        if ($imgMatch) {
-            $hexHits = @([regex]::Matches($imgMatch.Line, '0x[0-9a-fA-F]{4,16}') | ForEach-Object { $_.Value })
-            foreach ($h in $hexHits) {
-                $parsed = Parse-HexUInt64 $h
-                if ($null -ne $parsed -and $parsed -ge 0x10000000 -and -not $detectedEtlBase) {
-                    $detectedEtlBase = $h
-                } elseif ($detectedEtlBase -and $null -ne $parsed -and $parsed -ge 0x10000 -and $parsed -le 0x80000000) {
-                    $detectedEtlSize = $parsed
-                    break
-                }
-            }
-            if ($detectedEtlBase) {
-                Write-Host ("[larp-bolt] Detected {0} module base from ETW: {1} (span=0x{2:x})" -f $TargetMode, $detectedEtlBase, $detectedEtlSize)
-            }
+
+        if (-not ('LarpBoltEtwExtractor' -as [type])) {
+            Add-Type -TypeDefinition @'
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using System.Text;
+using System.Text.RegularExpressions;
+
+public sealed class LarpBoltEtwResult {
+    public string BaseHex;
+    public ulong BaseAddr;
+    public ulong SpanBytes;
+    public long SampleEvents;
+    public long StackFrames;
+    public long EdgeEvents;
+    public int UniqueSamples;
+    public int UniqueEdges;
+}
+
+public static class LarpBoltEtwExtractor {
+    private static bool TryParseHex(string s, out ulong val) {
+        val = 0;
+        if (string.IsNullOrEmpty(s)) return false;
+        s = s.Trim().Trim('"', '\'');
+        if (s.StartsWith("0x", StringComparison.OrdinalIgnoreCase)) s = s.Substring(2);
+        else return false;
+        if (s.Length == 0) return false;
+        return ulong.TryParse(s, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out val);
+    }
+
+    public static LarpBoltEtwResult Extract(string rawPath, string outPath, string moduleRegex, string explicitBaseHex, bool includeStacks) {
+        var res = new LarpBoltEtwResult { BaseHex = "", BaseAddr = 0, SpanBytes = 0x10000000UL };
+        var modRx = new Regex(moduleRegex, RegexOptions.IgnoreCase | RegexOptions.Compiled);
+        ulong explicitBase = 0;
+        bool hasExplicitBase = TryParseHex(explicitBaseHex, out explicitBase) && explicitBase >= 0x10000000UL;
+        if (hasExplicitBase) {
+            res.BaseAddr = explicitBase;
+            res.BaseHex = "0x" + explicitBase.ToString("x16");
         }
-        $resolvedProfiles.Add($etwTxt)
 
-        $wantEtwStacks = ($Source -eq 'etw-stackwalk') -or ($Source -eq 'auto')
-        if ($wantEtwStacks) {
-            $etwStacks = Join-Path $WorkDir 'etw_stacks.txt'
-            Write-Host "[larp-bolt] Exporting ETW call stacks (xperf -a stack -process larp.exe -butterfly 1) -> $etwStacks"
-            $prevXperfEap = $ErrorActionPreference
-            try {
-                $ErrorActionPreference = 'Continue'
-                & $xperfPath -i $EtlPath -o $etwStacks -a stack -process larp.exe -butterfly 1 2>$null
-                $stackExit = $LASTEXITCODE
-            } finally {
-                $ErrorActionPreference = $prevXperfEap
-            }
-            $stackBytes = if (Test-Path -LiteralPath $etwStacks -PathType Leaf) { (Get-Item -LiteralPath $etwStacks).Length } else { 0 }
-            if ($stackExit -ne 0 -or $stackBytes -eq 0) {
-                Write-Warning "xperf -a stack -process larp.exe produced exit=$stackExit bytes=$stackBytes; retrying without -process filter."
-                $prevXperfEap = $ErrorActionPreference
-                try {
-                    $ErrorActionPreference = 'Continue'
-                    & $xperfPath -i $EtlPath -o $etwStacks -a stack -butterfly 1 2>$null
-                    $stackExit = $LASTEXITCODE
-                } finally {
-                    $ErrorActionPreference = $prevXperfEap
-                }
-                $stackBytes = if (Test-Path -LiteralPath $etwStacks -PathType Leaf) { (Get-Item -LiteralPath $etwStacks).Length } else { 0 }
-            }
-            if ($stackExit -ne 0 -or $stackBytes -eq 0) {
-                if ($Source -eq 'etw-stackwalk') {
-                    Write-Warning "xperf call-stack butterfly export failed (exit=$stackExit, bytes=$stackBytes); attempting xperf -a dumper Stack, extraction."
-                } else {
-                    Write-Warning "ETW trace did not yield butterfly edges (exit=$stackExit, bytes=$stackBytes); attempting xperf -a dumper Stack, extraction."
-                }
-            } else {
-                $hasTitleButterfly = [bool](Select-String -LiteralPath $etwStacks -Pattern $etwModuleFilter -Quiet -ErrorAction SilentlyContinue)
-                if ($hasTitleButterfly) {
-                    $resolvedProfiles.Add($etwStacks)
-                } else {
-                    Write-Warning "xperf -a stack -butterfly produced no matching $TargetMode frames; attempting xperf -a dumper Stack, extraction."
-                }
-            }
-
-            if (-not ($resolvedProfiles | Where-Object { $_ -eq $etwStacks })) {
-                $etwDumperRaw = Join-Path $WorkDir 'etw_dumper_raw.txt'
-                $etwDumperStacks = Join-Path $WorkDir 'etw_dumper_stacks.txt'
-                Write-Host "[larp-bolt] Exporting ETW -stackwalk Profile frames (xperf -a dumper) -> $etwDumperStacks"
-                $prevXperfEap = $ErrorActionPreference
-                try {
-                    $ErrorActionPreference = 'Continue'
-                    & $xperfPath -i $EtlPath -o $etwDumperRaw -a dumper 2>$null
-                    $dumperExit = $LASTEXITCODE
-                } finally {
-                    $ErrorActionPreference = $prevXperfEap
-                }
-                if ($dumperExit -eq 0 -and (Test-Path -LiteralPath $etwDumperRaw -PathType Leaf)) {
-                    $baseU64 = if ($AslrBase) { Parse-HexUInt64 $AslrBase } else { Parse-HexUInt64 $detectedEtlBase }
-                    # Full-trace fallback if I-DCStart/I-DCEnd was outside the first 100s window.
-                    if ($null -eq $baseU64) {
-                        foreach ($line in [System.IO.File]::ReadLines($etwDumperRaw)) {
-                            if ($line -match '^(?:\s*)(?:I-DCStart|I-DCEnd|ImageLoad),' -and $line -match $etwModuleFilter) {
-                                $hexHits = @([regex]::Matches($line, '0x[0-9a-fA-F]{4,16}') | ForEach-Object { $_.Value })
-                                foreach ($h in $hexHits) {
-                                    $pVal = Parse-HexUInt64 $h
-                                    if ($null -ne $pVal -and $pVal -ge 0x10000000 -and $null -eq $baseU64) {
-                                        $baseU64 = $pVal
-                                        $detectedEtlBase = $h
-                                    } elseif ($null -ne $baseU64 -and $null -ne $pVal -and $pVal -ge 0x10000 -and $pVal -le 0x80000000) {
-                                        $detectedEtlSize = $pVal
-                                        break
-                                    }
-                                }
-                                if ($null -ne $baseU64) {
-                                    Write-Host ("[larp-bolt] Detected {0} module base from full ETW dumper: {1} (span=0x{2:x})" -f $TargetMode, $detectedEtlBase, $detectedEtlSize)
-                                    break
-                                }
-                            }
+        // Pass 1: find ImageLoad / I-DCStart / I-DCEnd for target module (I-DCEnd is often at end of dump).
+        using (var sr = new StreamReader(rawPath, Encoding.UTF8, true, 1 << 20)) {
+            string line;
+            while ((line = sr.ReadLine()) != null) {
+                if (line.IndexOf("I-DC", StringComparison.Ordinal) < 0 && line.IndexOf("ImageLoad", StringComparison.Ordinal) < 0)
+                    continue;
+                string t = line.TrimStart();
+                if (!(t.StartsWith("I-DCStart,", StringComparison.Ordinal) || t.StartsWith("I-DCEnd,", StringComparison.Ordinal) || t.StartsWith("ImageLoad,", StringComparison.Ordinal)))
+                    continue;
+                string[] parts = t.Split(',');
+                if (parts.Length < 5) continue;
+                string modCol = parts[parts.Length - 1].Trim().Trim('"');
+                if (!modRx.IsMatch(modCol)) {
+                    bool matchedAny = false;
+                    for (int i = 4; i < parts.Length; i++) {
+                        string c = parts[i].Trim().Trim('"');
+                        if (c.Length > 0 && !c.StartsWith("0x", StringComparison.OrdinalIgnoreCase) && modRx.IsMatch(c)) {
+                            matchedAny = true;
+                            break;
                         }
                     }
-                    $endU64 = if ($null -ne $baseU64) { $baseU64 + $detectedEtlSize } else { [uint64]0 }
-                    $keptLines = New-Object System.Collections.Generic.List[string]
-                    $keptStackCount = 0
-                    if ($detectedEtlBase) {
-                        $keptLines.Add("# aslr_base=$detectedEtlBase")
-                    }
-                    $hexAddrRx = [regex]'0x[0-9a-fA-F]{8,16}'
-                    foreach ($line in [System.IO.File]::ReadLines($etwDumperRaw)) {
-                        if ($line -match '^(?:\s*)(?:I-DCStart|I-DCEnd|ImageLoad),' -and $line -match $etwModuleFilter) {
-                            $keptLines.Add($line)
-                        } elseif ($line -match '^(?:\s*)Stack,') {
-                            $keepStack = ($line -match $etwModuleFilter)
-                            if (-not $keepStack -and $null -ne $baseU64) {
-                                foreach ($m in $hexAddrRx.Matches($line)) {
-                                    $addrVal = Parse-HexUInt64 $m.Value
-                                    if ($null -ne $addrVal -and $addrVal -ge $baseU64 -and $addrVal -lt $endU64) {
-                                        $keepStack = $true
-                                        break
-                                    }
-                                }
-                            }
-                            if ($keepStack) {
-                                $keptLines.Add($line)
-                                $keptStackCount++
-                            }
+                    if (!matchedAny) continue;
+                }
+                ulong foundBase = 0;
+                ulong foundSpan = 0;
+                for (int i = 3; i < parts.Length; i++) {
+                    ulong v;
+                    if (!TryParseHex(parts[i], out v)) continue;
+                    if (foundBase == 0) {
+                        if (v >= 0x10000000UL) foundBase = v;
+                    } else {
+                        if (v > foundBase && (v - foundBase) <= 0x80000000UL) {
+                            foundSpan = v - foundBase;
+                            break;
+                        }
+                        if (v >= 0x10000UL && v <= 0x80000000UL) {
+                            foundSpan = v;
+                            break;
                         }
                     }
-                    Remove-Item -LiteralPath $etwDumperRaw -Force -ErrorAction SilentlyContinue
-                    if ($keptStackCount -gt 0) {
-                        [System.IO.File]::WriteAllLines($etwDumperStacks, $keptLines, [System.Text.Encoding]::UTF8)
-                        Write-Host "[larp-bolt] Extracted $keptStackCount matching $TargetMode ETW Stack, rows -> $etwDumperStacks"
-                        $resolvedProfiles.Add($etwDumperStacks)
-                    } elseif ($Source -eq 'etw-stackwalk') {
-                        throw "xperf -a dumper yielded 0 matching $TargetMode Stack, call-graph rows for '$EtlPath'."
+                }
+                if (foundBase != 0) {
+                    if (!hasExplicitBase) {
+                        res.BaseAddr = foundBase;
+                        res.BaseHex = "0x" + foundBase.ToString("x16");
                     }
-                } elseif ($Source -eq 'etw-stackwalk') {
-                    throw "xperf call-stack export failed (butterfly exit=$stackExit, dumper exit=$dumperExit) for '$EtlPath'."
+                    if (foundSpan > 0) res.SpanBytes = foundSpan;
+                    break;
                 }
             }
+        }
+
+        if (res.BaseAddr == 0) {
+            return res;
+        }
+        ulong baseAddr = res.BaseAddr;
+        ulong endAddr = baseAddr + res.SpanBytes;
+
+        var samples = new Dictionary<ulong, long>(65536);
+        var edges = new Dictionary<string, long>(65536);
+        string curKey = null;
+        var curFrames = new List<ulong>(64);
+
+        Action flushStack = () => {
+            if (curFrames.Count >= 2) {
+                for (int i = 0; i + 1 < curFrames.Count; i++) {
+                    ulong callee = curFrames[i];
+                    ulong caller = curFrames[i + 1];
+                    if (callee != 0 && caller != 0) {
+                        string ek = "0x" + caller.ToString("x16") + " -> 0x" + callee.ToString("x16");
+                        long prev;
+                        edges.TryGetValue(ek, out prev);
+                        edges[ek] = prev + 1;
+                        res.EdgeEvents++;
+                    }
+                }
+            }
+            curFrames.Clear();
+        };
+
+        // Pass 2: aggregate SampledProfile hits + Stack call edges inside [baseAddr, endAddr).
+        using (var sr = new StreamReader(rawPath, Encoding.UTF8, true, 1 << 20)) {
+            string line;
+            while ((line = sr.ReadLine()) != null) {
+                string t = line.TrimStart();
+                if (t.StartsWith("SampledProfile,", StringComparison.Ordinal)) {
+                    string[] cols = t.Split(',');
+                    if (cols.Length >= 5) {
+                        ulong pc;
+                        if (TryParseHex(cols[4], out pc) && pc >= baseAddr && pc < endAddr) {
+                            long prev;
+                            samples.TryGetValue(pc, out prev);
+                            samples[pc] = prev + 1;
+                            res.SampleEvents++;
+                        }
+                    }
+                } else if (includeStacks && t.StartsWith("Stack,", StringComparison.Ordinal)) {
+                    string[] cols = t.Split(',');
+                    if (cols.Length < 5) continue;
+                    string c3 = cols[3].Trim();
+                    int frameNo;
+                    if (int.TryParse(c3, NumberStyles.Integer, CultureInfo.InvariantCulture, out frameNo) && frameNo >= 1) {
+                        // Windows 11 single-frame-per-line format: Stack, ts, tid, No., Address, Module!Addr
+                        string key = cols[1].Trim() + "|" + cols[2].Trim();
+                        if (curKey != key || frameNo == 1) {
+                            flushStack();
+                            curKey = key;
+                        }
+                        ulong addr;
+                        if (TryParseHex(cols[4], out addr) && addr >= baseAddr && addr < endAddr) {
+                            curFrames.Add(addr);
+                            res.StackFrames++;
+                        } else {
+                            curFrames.Add(0);
+                        }
+                    } else if (c3.StartsWith("0x", StringComparison.OrdinalIgnoreCase)) {
+                        // Legacy multi-frame single-line format: Stack, ts, tid, leaf, caller, ...
+                        flushStack();
+                        curKey = null;
+                        for (int i = 3; i < cols.Length; i++) {
+                            ulong addr;
+                            if (TryParseHex(cols[i], out addr) && addr >= baseAddr && addr < endAddr) {
+                                curFrames.Add(addr);
+                                res.StackFrames++;
+                            } else {
+                                curFrames.Add(0);
+                            }
+                        }
+                        flushStack();
+                    }
+                }
+            }
+        }
+        flushStack();
+
+        using (var sw = new StreamWriter(outPath, false, Encoding.UTF8, 1 << 16)) {
+            sw.WriteLine("# aslr_base=" + res.BaseHex);
+            foreach (var kv in edges) {
+                sw.Write(kv.Key);
+                sw.Write(", ");
+                sw.WriteLine(kv.Value);
+            }
+            foreach (var kv in samples) {
+                sw.Write("0x");
+                sw.Write(kv.Key.ToString("x16"));
+                sw.Write(',');
+                sw.WriteLine(kv.Value);
+            }
+        }
+        res.UniqueSamples = samples.Count;
+        res.UniqueEdges = edges.Count;
+        return res;
+    }
+}
+'@
+        }
+
+        $etwRes = [LarpBoltEtwExtractor]::Extract($etwDumperRaw, $etwDumperStacks, $etwModuleFilter, $AslrBase, $wantEtwStacks)
+        Remove-Item -LiteralPath $etwDumperRaw -Force -ErrorAction SilentlyContinue
+        if ($etwRes.BaseHex) {
+            $detectedEtlBase = $etwRes.BaseHex
+            $detectedEtlSize = $etwRes.SpanBytes
+            Write-Host ("[larp-bolt] Detected {0} module base from ETW: {1} (span=0x{2:x})" -f $TargetMode, $detectedEtlBase, $detectedEtlSize)
+        }
+        if ($etwRes.UniqueSamples -gt 0 -or $etwRes.UniqueEdges -gt 0) {
+            Write-Host ("[larp-bolt] Extracted ETW {0} profile -> {1} (samples={2} [{3} unique], edges={4} [{5} unique], frames={6})" -f $TargetMode, $etwDumperStacks, $etwRes.SampleEvents, $etwRes.UniqueSamples, $etwRes.EdgeEvents, $etwRes.UniqueEdges, $etwRes.StackFrames)
+            $resolvedProfiles.Add($etwDumperStacks)
+        } elseif ($Source -eq 'etw-stackwalk') {
+            throw "xperf -a dumper yielded 0 matching $TargetMode samples/edges for '$EtlPath' (detectedBase='$detectedEtlBase')."
         }
     }
 }
@@ -546,7 +627,8 @@ if ($TargetModule) {
     $argsList.Add($TargetModule)
 }
 $effectiveAslr = $AslrBase
-if (-not $effectiveAslr -and $detectedEtlBase) {
+$etwHasEmbeddedBase = [bool]($resolvedProfiles | Where-Object { $_ -like '*etw_dumper_stacks.txt' })
+if (-not $effectiveAslr -and $detectedEtlBase -and -not $UProfSessionDir -and -not $etwHasEmbeddedBase) {
     $effectiveAslr = $detectedEtlBase
 }
 if ($effectiveAslr) {
