@@ -3699,7 +3699,11 @@ mod lasting_diff {
     const CHUNK_BYTES: usize = 16 << 10;
     const LINE_BYTES: usize = 64;
     const MERGE_GAP: usize = 256;
-    const SLOTS: usize = 4;
+    const SLOTS: usize = 16;
+    const MAX_SHADOW_BYTES: usize = 128 << 20;
+    const COLLAPSE_THRESHOLD: u32 = 3;
+    const BYPASS_CALLS: u64 = 32;
+    const MAX_LOGGED_RANGES: usize = 24;
 
     #[repr(align(64))]
     struct AlignedChunk([u8; CHUNK_BYTES]);
@@ -3708,12 +3712,125 @@ mod lasting_diff {
         from: usize,
         to: usize,
         shadow: Vec<u8>,
+        last_used: u64,
+        hits: u64,
+        consecutive_collapses: u32,
+        skip_until: u64,
+    }
+
+    struct Cache {
+        tick: u64,
+        slots: [Option<Slot>; SLOTS],
+        logged_ranges: [(usize, usize); MAX_LOGGED_RANGES],
+        logged_count: usize,
+    }
+
+    impl Cache {
+        const fn new() -> Self {
+            Self {
+                tick: 0,
+                slots: [const { None }; SLOTS],
+                logged_ranges: [(0, 0); MAX_LOGGED_RANGES],
+                logged_count: 0,
+            }
+        }
+
+        fn note_range_once(&mut self, from: usize, to: usize, reason: &str) {
+            if self.logged_ranges[..self.logged_count].iter().any(|&(a, b)| a == from && b == to) {
+                return;
+            }
+            if self.logged_count < MAX_LOGGED_RANGES {
+                self.logged_ranges[self.logged_count] = (from, to);
+                self.logged_count += 1;
+                tracing::info!(
+                    idx = self.logged_count,
+                    from = format_args!("{from:#x}"),
+                    to = format_args!("{to:#x}"),
+                    len_kb = (to.saturating_sub(from)) / 1024,
+                    reason,
+                    "heapfeed: LASTING diff saw >=4 MiB WriteBack range"
+                );
+            }
+        }
+
+        fn total_shadow_bytes(&self) -> usize {
+            self.slots.iter().filter_map(|s| s.as_ref()).map(|s| s.shadow.len()).sum()
+        }
+
+        fn pick_evict_idx(&self) -> Option<usize> {
+            // Prefer evicting the oldest probation slot (`hits <= 1`) that holds shadow bytes,
+            // so a burst of unique 1-shot buffers never evicts a hot `LASTING` slot.
+            let probation = self
+                .slots
+                .iter()
+                .enumerate()
+                .filter_map(|(i, s)| s.as_ref().filter(|s| !s.shadow.is_empty() && s.hits <= 1).map(|s| (i, s.last_used)))
+                .min_by_key(|&(_, lu)| lu)
+                .map(|(i, _)| i);
+            if probation.is_some() {
+                return probation;
+            }
+            self.slots
+                .iter()
+                .enumerate()
+                .filter_map(|(i, s)| s.as_ref().filter(|s| !s.shadow.is_empty()).map(|s| (i, s.last_used)))
+                .min_by_key(|&(_, lu)| lu)
+                .map(|(i, _)| i)
+        }
+
+        fn pick_empty_or_evict_meta_idx(&self) -> usize {
+            if let Some(i) = self.slots.iter().position(|s| s.is_none()) {
+                return i;
+            }
+            if let Some(i) = self.pick_evict_idx() {
+                return i;
+            }
+            self.slots
+                .iter()
+                .enumerate()
+                .filter_map(|(i, s)| s.as_ref().map(|s| (i, s.last_used)))
+                .min_by_key(|&(_, lu)| lu)
+                .map_or(0, |(i, _)| i)
+        }
+
+        fn insert_seed(&mut self, from: usize, to: usize, seed: Vec<u8>) -> u64 {
+            let mut evicts = 0u64;
+            let need = seed.len();
+            if let Some(slot) = self.slots.iter_mut().find_map(|s| s.as_mut().filter(|s| s.from == from && s.to == to)) {
+                slot.shadow = seed;
+                slot.last_used = self.tick;
+                slot.hits = slot.hits.saturating_add(1);
+                return 0;
+            }
+            while self.total_shadow_bytes().saturating_add(need) > MAX_SHADOW_BYTES {
+                let Some(idx) = self.pick_evict_idx() else {
+                    break;
+                };
+                self.slots[idx] = None;
+                evicts += 1;
+            }
+            let idx = self.pick_empty_or_evict_meta_idx();
+            if self.slots[idx].is_some() {
+                evicts += 1;
+            }
+            self.slots[idx] = Some(Slot {
+                from,
+                to,
+                shadow: seed,
+                last_used: self.tick,
+                hits: 1,
+                consecutive_collapses: 0,
+                skip_until: 0,
+            });
+            evicts
+        }
     }
 
     static LOCK: Mutex<()> = Mutex::new(());
-    static STATE: Mutex<[Option<Slot>; SLOTS]> = Mutex::new([const { None }; SLOTS]);
-    // `[calls, full_seeds, empty_skips, diff_us_sum, skipped_bytes, sent_bytes, spans_sum, dirty_bytes_sum]`
-    static STATS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+    static STATE: Mutex<Cache> = Mutex::new(Cache::new());
+    // `[calls, full_seeds, empty_skips, diff_us_sum, skipped_bytes, sent_bytes,
+    //   spans_sum, dirty_bytes_sum, evicts, collapses, bypassed, cold_new]`
+    static STATS: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
 
     pub(super) struct DiffPlan {
         pub(super) spans: Vec<(usize, usize)>,
@@ -3726,6 +3843,8 @@ mod lasting_diff {
         pub(super) diff_us: u64,
         pub(super) from: usize,
         pub(super) to: usize,
+        pub(super) collapsed: bool,
+        pub(super) cold_new: bool,
     }
 
     #[inline(always)]
@@ -3743,32 +3862,6 @@ mod lasting_diff {
         })
     }
 
-    #[cfg(target_arch = "x86_64")]
-    #[target_feature(enable = "avx2")]
-    unsafe fn line_64_eq_avx2(a: *const u8, b: *const u8) -> bool {
-        use std::arch::x86_64::{
-            _mm256_loadu_si256, _mm256_or_si256, _mm256_testz_si256, _mm256_xor_si256,
-        };
-        let a0 = unsafe { _mm256_loadu_si256(a.cast()) };
-        let b0 = unsafe { _mm256_loadu_si256(b.cast()) };
-        let a1 = unsafe { _mm256_loadu_si256(a.add(32).cast()) };
-        let b1 = unsafe { _mm256_loadu_si256(b.add(32).cast()) };
-        let diff = _mm256_or_si256(_mm256_xor_si256(a0, b0), _mm256_xor_si256(a1, b1));
-        _mm256_testz_si256(diff, diff) != 0
-    }
-
-    #[inline(always)]
-    fn line_64_eq(a: &[u8], b: &[u8], use_avx2: bool) -> bool {
-        debug_assert!(a.len() == LINE_BYTES && b.len() == LINE_BYTES);
-        #[cfg(target_arch = "x86_64")]
-        if use_avx2 {
-            // SAFETY: caller verified AVX2 support and both slices hold 64 bytes.
-            return unsafe { line_64_eq_avx2(a.as_ptr(), b.as_ptr()) };
-        }
-        let _ = use_avx2;
-        a == b
-    }
-
     fn read_chunk_safe(src: usize, dst: &mut [u8]) -> bool {
         if crate::safecopy::copy_known(src as *const u8, dst.as_mut_ptr(), dst.len()) {
             return true;
@@ -3776,6 +3869,7 @@ mod lasting_diff {
         crate::host::read_title(src as *const u8, dst)
     }
 
+    #[inline(always)]
     fn push_merged_span(spans: &mut Vec<(usize, usize)>, a: usize, b: usize) {
         if let Some(last) = spans.last_mut()
             && a <= last.1.saturating_add(MERGE_GAP)
@@ -3784,6 +3878,81 @@ mod lasting_diff {
         } else {
             spans.push((a, b));
         }
+    }
+
+    /// Scans an entire chunk in one `#[target_feature(enable = "avx2")]` frame so
+    /// LLVM emits ZERO per-line function calls and ZERO per-line `vzeroupper`s.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    unsafe fn diff_chunk_avx2(
+        cur_ptr: *const u8,
+        old_ptr: *const u8,
+        full_lines: usize,
+        from: usize,
+        base_off: usize,
+        collapse_at: usize,
+        dirty_bytes: &mut usize,
+        spans: &mut Vec<(usize, usize)>,
+        line_updates: &mut Vec<(usize, [u8; LINE_BYTES])>,
+    ) -> bool {
+        use std::arch::x86_64::{
+            _mm256_loadu_si256, _mm256_or_si256, _mm256_testz_si256, _mm256_xor_si256,
+        };
+        let mut l = 0usize;
+        while l < full_lines {
+            let ls = l * LINE_BYTES;
+            // SAFETY: caller guarantees `cur_ptr` and `old_ptr` cover `full_lines * 64` bytes.
+            let a0 = unsafe { _mm256_loadu_si256(cur_ptr.add(ls).cast()) };
+            let b0 = unsafe { _mm256_loadu_si256(old_ptr.add(ls).cast()) };
+            let a1 = unsafe { _mm256_loadu_si256(cur_ptr.add(ls + 32).cast()) };
+            let b1 = unsafe { _mm256_loadu_si256(old_ptr.add(ls + 32).cast()) };
+            let diff = _mm256_or_si256(_mm256_xor_si256(a0, b0), _mm256_xor_si256(a1, b1));
+            if _mm256_testz_si256(diff, diff) == 0 {
+                *dirty_bytes += LINE_BYTES;
+                if *dirty_bytes > collapse_at {
+                    return true;
+                }
+                let mut copy = [0u8; LINE_BYTES];
+                // SAFETY: `cur_ptr.add(ls)` holds `LINE_BYTES` valid readable bytes.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(cur_ptr.add(ls), copy.as_mut_ptr(), LINE_BYTES);
+                }
+                line_updates.push((base_off + ls, copy));
+                push_merged_span(spans, from + base_off + ls, from + base_off + ls + LINE_BYTES);
+            }
+            l += 1;
+        }
+        false
+    }
+
+    fn diff_chunk_scalar(
+        dst: &[u8],
+        sh: &[u8],
+        full_lines: usize,
+        from: usize,
+        base_off: usize,
+        collapse_at: usize,
+        dirty_bytes: &mut usize,
+        spans: &mut Vec<(usize, usize)>,
+        line_updates: &mut Vec<(usize, [u8; LINE_BYTES])>,
+    ) -> bool {
+        for l in 0..full_lines {
+            let ls = l * LINE_BYTES;
+            let le = ls + LINE_BYTES;
+            let cur = &dst[ls..le];
+            let old = &sh[ls..le];
+            if cur != old {
+                *dirty_bytes += LINE_BYTES;
+                if *dirty_bytes > collapse_at {
+                    return true;
+                }
+                let mut copy = [0u8; LINE_BYTES];
+                copy.copy_from_slice(cur);
+                line_updates.push((base_off + ls, copy));
+                push_merged_span(spans, from + base_off + ls, from + base_off + le);
+            }
+        }
+        false
     }
 
     /// Pure diff core (unit-testable without D3D12/title memory): compares
@@ -3816,32 +3985,67 @@ mod lasting_diff {
             }
             let sh = &shadow[off..off + chunk_len];
             let full_lines = chunk_len / LINE_BYTES;
-            for l in 0..full_lines {
-                let ls = l * LINE_BYTES;
-                let le = ls + LINE_BYTES;
-                let cur = &dst[ls..le];
-                let old = &sh[ls..le];
-                if !line_64_eq(cur, old, use_avx2) {
-                    dirty_bytes += LINE_BYTES;
-                    if dirty_bytes > collapse_at {
-                        return Some(DiffPlan {
-                            spans: vec![(from, to)],
-                            full_seed: None,
-                            line_updates: Vec::new(),
-                            tail_update: None,
-                            total_bytes: len,
-                            sent_bytes: len,
-                            dirty_bytes,
-                            diff_us: t0.elapsed().as_micros() as u64,
+            let collapsed = {
+                #[cfg(target_arch = "x86_64")]
+                if use_avx2 {
+                    // SAFETY: caller verified AVX2 support; `dst` and `sh` both cover `full_lines * 64` bytes.
+                    unsafe {
+                        diff_chunk_avx2(
+                            dst.as_ptr(),
+                            sh.as_ptr(),
+                            full_lines,
                             from,
-                            to,
-                        });
+                            off,
+                            collapse_at,
+                            &mut dirty_bytes,
+                            &mut spans,
+                            &mut line_updates,
+                        )
                     }
-                    let mut copy = [0u8; LINE_BYTES];
-                    copy.copy_from_slice(cur);
-                    line_updates.push((off + ls, copy));
-                    push_merged_span(&mut spans, from + off + ls, from + off + le);
+                } else {
+                    diff_chunk_scalar(
+                        dst,
+                        sh,
+                        full_lines,
+                        from,
+                        off,
+                        collapse_at,
+                        &mut dirty_bytes,
+                        &mut spans,
+                        &mut line_updates,
+                    )
                 }
+                #[cfg(not(target_arch = "x86_64"))]
+                {
+                    let _ = use_avx2;
+                    diff_chunk_scalar(
+                        dst,
+                        sh,
+                        full_lines,
+                        from,
+                        off,
+                        collapse_at,
+                        &mut dirty_bytes,
+                        &mut spans,
+                        &mut line_updates,
+                    )
+                }
+            };
+            if collapsed {
+                return Some(DiffPlan {
+                    spans: vec![(from, to)],
+                    full_seed: None,
+                    line_updates: Vec::new(),
+                    tail_update: None,
+                    total_bytes: len,
+                    sent_bytes: len,
+                    dirty_bytes,
+                    diff_us: t0.elapsed().as_micros() as u64,
+                    from,
+                    to,
+                    collapsed: true,
+                    cold_new: false,
+                });
             }
             let rem_start = full_lines * LINE_BYTES;
             if rem_start < chunk_len {
@@ -3861,6 +4065,8 @@ mod lasting_diff {
                             diff_us: t0.elapsed().as_micros() as u64,
                             from,
                             to,
+                            collapsed: true,
+                            cold_new: false,
                         });
                     }
                     tail_update = Some((off + rem_start, cur.to_vec()));
@@ -3881,6 +4087,8 @@ mod lasting_diff {
             diff_us: t0.elapsed().as_micros() as u64,
             from,
             to,
+            collapsed: false,
+            cold_new: false,
         })
     }
 
@@ -3913,34 +4121,57 @@ mod lasting_diff {
             return None;
         }
         let guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let existing_plan = {
-            let slots = STATE.lock().unwrap_or_else(|e| e.into_inner());
-            slots
-                .iter()
-                .find_map(|s| s.as_ref().filter(|s| s.from == from && s.to == to))
-                .and_then(|s| diff_against_shadow(from, to, &s.shadow, has_avx2(), read_chunk_safe))
-        };
-        if let Some(plan) = existing_plan {
-            // If `dirty_bytes` exceeded 75%, rebuild a full seed snapshot after commit.
-            if plan.line_updates.is_empty() && plan.tail_update.is_none() && !plan.spans.is_empty() {
-                let mut seed = vec![0u8; len];
-                let mut ok = true;
-                let mut off = 0usize;
-                while off < len {
-                    let step = (len - off).min(CHUNK_BYTES);
-                    if !read_chunk_safe(from + off, &mut seed[off..off + step]) {
-                        ok = false;
-                        break;
-                    }
-                    off += step;
+        enum Lookup {
+            Bypass,
+            Diff(Option<DiffPlan>),
+            Cold,
+        }
+        let lookup = {
+            let mut cache = STATE.lock().unwrap_or_else(|e| e.into_inner());
+            cache.tick = cache.tick.wrapping_add(1);
+            let tick = cache.tick;
+            if let Some(slot) = cache.slots.iter_mut().find_map(|s| s.as_mut().filter(|s| s.from == from && s.to == to)) {
+                slot.last_used = tick;
+                slot.hits = slot.hits.saturating_add(1);
+                if tick < slot.skip_until {
+                    Lookup::Bypass
+                } else if slot.shadow.is_empty() {
+                    cache.note_range_once(from, to, "reprobe");
+                    Lookup::Cold
+                } else {
+                    Lookup::Diff(diff_against_shadow(from, to, &slot.shadow, has_avx2(), read_chunk_safe))
                 }
-                let mut plan = plan;
-                if ok {
-                    plan.full_seed = Some(seed);
+            } else {
+                cache.note_range_once(from, to, "cold_new");
+                Lookup::Cold
+            }
+        };
+        match lookup {
+            Lookup::Bypass => {
+                STATS[10].fetch_add(1, Ordering::Relaxed);
+                return None;
+            }
+            Lookup::Diff(Some(mut plan)) => {
+                // If `dirty_bytes` exceeded 75%, rebuild a full seed snapshot after commit.
+                if plan.collapsed {
+                    let mut seed = vec![0u8; len];
+                    let mut ok = true;
+                    let mut off = 0usize;
+                    while off < len {
+                        let step = (len - off).min(CHUNK_BYTES);
+                        if !read_chunk_safe(from + off, &mut seed[off..off + step]) {
+                            ok = false;
+                            break;
+                        }
+                        off += step;
+                    }
+                    if ok {
+                        plan.full_seed = Some(seed);
+                    }
                 }
                 return Some((guard, plan));
             }
-            return Some((guard, plan));
+            Lookup::Diff(None) | Lookup::Cold => {}
         }
         // Cold seed (or range resized/relocated): snapshot once, commit only after queue succeeds.
         let t0 = std::time::Instant::now();
@@ -3964,6 +4195,8 @@ mod lasting_diff {
             diff_us: t0.elapsed().as_micros() as u64,
             from,
             to,
+            collapsed: false,
+            cold_new: matches!(lookup, Lookup::Cold),
         };
         Some((guard, plan))
     }
@@ -3971,20 +4204,44 @@ mod lasting_diff {
     pub(super) fn commit_plan(mut plan: DiffPlan) {
         let is_full = plan.full_seed.is_some();
         let is_empty = plan.spans.is_empty();
-        if is_full || !is_empty {
-            let mut slots = STATE.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(Some(slot)) = slots
+        let is_collapsed = plan.collapsed;
+        let is_cold_new = plan.cold_new;
+        let mut evicts = 0u64;
+        if is_full || !is_empty || is_collapsed {
+            let mut cache = STATE.lock().unwrap_or_else(|e| e.into_inner());
+            let tick = cache.tick;
+            if let Some(slot) = cache
+                .slots
                 .iter_mut()
-                .find(|s| s.as_ref().is_some_and(|s| s.from == plan.from && s.to == plan.to))
+                .find_map(|s| s.as_mut().filter(|s| s.from == plan.from && s.to == plan.to))
             {
-                apply_plan_to_shadow(&mut slot.shadow, &mut plan);
-            } else if let Some(seed) = plan.full_seed.take() {
-                let target = if let Some(empty) = slots.iter_mut().find(|s| s.is_none()) {
-                    empty
+                slot.last_used = tick;
+                if is_collapsed {
+                    slot.consecutive_collapses = slot.consecutive_collapses.saturating_add(1);
+                    if slot.consecutive_collapses >= COLLAPSE_THRESHOLD {
+                        // Drop shadow bytes and bypass diffing briefly for genuinely dynamic buffers.
+                        slot.shadow = Vec::new();
+                        slot.skip_until = tick.wrapping_add(BYPASS_CALLS);
+                        slot.consecutive_collapses = 0;
+                    } else {
+                        apply_plan_to_shadow(&mut slot.shadow, &mut plan);
+                    }
                 } else {
-                    &mut slots[0]
-                };
-                *target = Some(Slot { from: plan.from, to: plan.to, shadow: seed });
+                    slot.consecutive_collapses = 0;
+                    apply_plan_to_shadow(&mut slot.shadow, &mut plan);
+                }
+            } else if let Some(seed) = plan.full_seed.take() {
+                evicts = cache.insert_seed(plan.from, plan.to, seed);
+            }
+        } else {
+            // Clean diff resets collapse streak.
+            let mut cache = STATE.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(slot) = cache
+                .slots
+                .iter_mut()
+                .find_map(|s| s.as_mut().filter(|s| s.from == plan.from && s.to == plan.to))
+            {
+                slot.consecutive_collapses = 0;
             }
         }
         let calls = STATS[0].fetch_add(1, Ordering::Relaxed) + 1;
@@ -3999,11 +4256,24 @@ mod lasting_diff {
         STATS[5].fetch_add(plan.sent_bytes as u64, Ordering::Relaxed);
         STATS[6].fetch_add(plan.spans.len() as u64, Ordering::Relaxed);
         STATS[7].fetch_add(plan.dirty_bytes as u64, Ordering::Relaxed);
+        if evicts != 0 {
+            STATS[8].fetch_add(evicts, Ordering::Relaxed);
+        }
+        if is_collapsed {
+            STATS[9].fetch_add(1, Ordering::Relaxed);
+        }
+        if is_cold_new {
+            STATS[11].fetch_add(1, Ordering::Relaxed);
+        }
         if calls % 600 == 0 {
             tracing::info!(
                 calls,
                 full_seeds = STATS[1].load(Ordering::Relaxed),
                 empty_skips = STATS[2].load(Ordering::Relaxed),
+                evicts = STATS[8].load(Ordering::Relaxed),
+                collapses = STATS[9].load(Ordering::Relaxed),
+                bypassed = STATS[10].load(Ordering::Relaxed),
+                cold_new = STATS[11].load(Ordering::Relaxed),
                 diff_ms_avg = format_args!("{:.2}", STATS[3].load(Ordering::Relaxed) as f64 / (calls as f64 * 1000.0)),
                 skipped_mb = format_args!("{:.1}", STATS[4].load(Ordering::Relaxed) as f64 / (1024.0 * 1024.0)),
                 sent_mb = format_args!("{:.1}", STATS[5].load(Ordering::Relaxed) as f64 / (1024.0 * 1024.0)),
@@ -4013,6 +4283,31 @@ mod lasting_diff {
                 "heapfeed: LASTING WriteBack AVX2 diff stats"
             );
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn cache_eviction_and_hot_protection_check() {
+        let mut cache = Cache::new();
+        // Hot slot (hits=50) at index 0.
+        let hot_from = 0x1000_0000usize;
+        let hot_len = 8 << 20;
+        cache.tick = 1;
+        assert_eq!(cache.insert_seed(hot_from, hot_from + hot_len, vec![1u8; hot_len]), 0);
+        if let Some(s) = cache.slots[0].as_mut() {
+            s.hits = 50;
+            s.last_used = 1;
+        }
+        // Flood 24 unique 1-shot 8 MiB ranges (192 MiB > 128 MiB cap, 24 > 16 slots).
+        for k in 1..=24usize {
+            cache.tick += 1;
+            let a = hot_from + k * (16 << 20);
+            let _ = cache.insert_seed(a, a + hot_len, vec![k as u8; hot_len]);
+        }
+        assert!(cache.total_shadow_bytes() <= MAX_SHADOW_BYTES);
+        assert!(
+            cache.slots.iter().any(|s| s.as_ref().is_some_and(|s| s.from == hot_from)),
+            "hot slot must survive a 1-shot burst"
+        );
     }
 }
 
@@ -4152,6 +4447,7 @@ fn written_fallback(address: usize, end: usize, len: usize, start: usize, stop: 
         let mut extra_deferred: Vec<(usize, *mut u8, usize)> = Vec::new();
         let mut deferred_count = 0usize;
         let mut any_queued = false;
+        let mut skipped_by_cards_own = false;
         if from < to {
             let mut kept = 0;
             let spans: Vec<(usize, usize)> = if let Some(plan) = &pending_diff {
@@ -4193,6 +4489,10 @@ fn written_fallback(address: usize, end: usize, len: usize, start: usize, stop: 
                         }
                     }
                 } else {
+                    if pending_diff.is_some() {
+                        // Never advance `shadow` past bytes withheld by `cards_own`.
+                        skipped_by_cards_own = true;
+                    }
                     let pieces = outside(sf, st, &feed.cards_own);
                     for (a, b) in pieces {
                         match feed.reserve_copy(start, a, b, staging_epoch, &mut made) {
@@ -4268,7 +4568,9 @@ fn written_fallback(address: usize, end: usize, len: usize, start: usize, stop: 
         drop(made.take());
         let Some((want, a)) = wanted else {
             if let Some(plan) = pending_diff.take() {
-                lasting_diff::commit_plan(plan);
+                if !skipped_by_cards_own {
+                    lasting_diff::commit_plan(plan);
+                }
             }
             drop(lasting_guard);
             return;
@@ -5893,6 +6195,12 @@ mod tests {
         .unwrap();
         assert_eq!(full.spans, vec![(base, base + len)]);
         assert_eq!(full.sent_bytes, len);
+        assert!(full.collapsed);
+    }
+
+    #[test]
+    fn lasting_diff_slru_protects_hot_slot_and_caps_memory() {
+        lasting_diff::cache_eviction_and_hot_protection_check();
     }
 
     #[test]
