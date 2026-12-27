@@ -948,20 +948,23 @@ static SPARE_IDLE_TICK_MS: AtomicU64 = AtomicU64::new(0);
 static SPARE_COLD_DEMOTED_LOW: AtomicU64 = AtomicU64::new(0);
 
 /// Pure policy returning true when a retained non-RT/DS spare texture heap has
-/// sat idle for `>= 15 s` (`SPARE_IDLE_REAP_MS`) or the process lost focus and
-/// should be demoted to `D3D12_RESIDENCY_PRIORITY_LOW`. RT/DS spare heaps stay
-/// `Critical` so frame-start render targets never stall on WDDM page-in.
+/// sat idle for `>= 15 s` (`SPARE_IDLE_REAP_MS`) and should be demoted to
+/// `D3D12_RESIDENCY_PRIORITY_LOW`. Requiring the same `15 s` idle grace as
+/// [`spare_bucket_idle_reap_count`] prevents immediate `NORMAL <-> LOW`
+/// residency thrash when Windows denies initial borderless foreground focus
+/// while actively rendering. RT/DS spare heaps stay `Critical` so frame-start
+/// render targets never stall on WDDM page-in.
 #[inline]
 const fn should_demote_spare_cold(
     last_used_ms: u64,
     now_ms: u64,
-    focused: bool,
+    _focused: bool,
     is_rtds_bucket: bool,
 ) -> bool {
     if is_rtds_bucket {
         return false;
     }
-    !focused || now_ms.saturating_sub(last_used_ms) >= SPARE_IDLE_REAP_MS
+    now_ms.saturating_sub(last_used_ms) >= SPARE_IDLE_REAP_MS
 }
 
 /// Restores a previously `LOW`-demoted non-RT/DS texture spare heap back to
@@ -5470,16 +5473,17 @@ mod tests {
     }
 
     #[test]
-    fn cold_spare_residency_demotion_skips_rtds_and_demotes_cold_or_unfocused_non_rtds() {
+    fn cold_spare_residency_demotion_skips_rtds_and_requires_idle_grace() {
         use super::{SPARE_IDLE_REAP_MS, should_demote_spare_cold};
 
         // RT/DS spares stay Critical even when unfocused or long-idle.
         assert!(!should_demote_spare_cold(0, 120_000, true, true));
         assert!(!should_demote_spare_cold(0, 120_000, false, true));
-        // Focused warm non-RT/DS spare (< 15 s) stays Normal.
+        // Actively used non-RT/DS spares (< 15 s idle) stay Normal even if unfocused.
         assert!(!should_demote_spare_cold(10_000, 10_000 + SPARE_IDLE_REAP_MS - 1, true, false));
-        // Cold non-RT/DS spare (>= 15 s) or unfocused demotes to LOW.
+        assert!(!should_demote_spare_cold(10_000, 10_000 + SPARE_IDLE_REAP_MS - 1, false, false));
+        // Cold non-RT/DS spares (>= 15 s idle) demote to LOW whether focused or unfocused.
         assert!(should_demote_spare_cold(10_000, 10_000 + SPARE_IDLE_REAP_MS, true, false));
-        assert!(should_demote_spare_cold(10_000, 10_500, false, false));
+        assert!(should_demote_spare_cold(10_000, 10_000 + SPARE_IDLE_REAP_MS, false, false));
     }
 }
