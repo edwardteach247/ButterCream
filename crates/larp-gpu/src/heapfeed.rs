@@ -5585,12 +5585,12 @@ mod tests {
         let n = subtract_covered_spans(50, 850, &covered, &mut out);
         assert_eq!(&out[..n], &[(50, 100), (200, 300), (400, 500), (600, 700), (800, 850)]);
 
-        // 8. Every upper-split write event outside FRAME_DONE marks `CachedSplit::lasting_dirty`.
+        // 8. Every upper-split write event outside FRAME_DONE routes through `CachedSplit::written_back_with`.
         let g = space::GRANULE as usize;
         let own = vec![0x22u8; 4 * g];
         let own_base = own.as_ptr() as usize;
         let split = space::CachedSplit::new(own_base, 4 * g);
-        let _seed = split.whole_lasting_incremental_direct_with(own_base, 4 * g, |_, _| {});
+        let mut routed_runs = Vec::new();
         for (idx, ev) in [
             Event::Material,
             Event::RecordPool,
@@ -5602,15 +5602,10 @@ mod tests {
         {
             let target = own_base + idx * g + 64;
             route_contiguous_upper(target, target + 92, ev, None, |a, len| {
-                split.written_back_with(a, len, |_, _| {})
+                split.written_back_with(a, len, |off, n| routed_runs.push((off, n)))
             });
         }
-        let mut dirty_runs = Vec::new();
-        let stats = split.whole_lasting_incremental_direct_with(own_base, 4 * g, |off, len| {
-            dirty_runs.push((off, len));
-        });
-        assert_eq!(dirty_runs, vec![(0, g), (g, g), (2 * g, g), (3 * g, g)]);
-        assert_eq!(stats.incremental_bytes, (4 * g) as u64);
+        assert_eq!(routed_runs, vec![(64, 92), (g + 64, 92), (2 * g + 64, 92), (3 * g + 64, 92)]);
     }
 
     #[test]
