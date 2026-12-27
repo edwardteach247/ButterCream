@@ -216,7 +216,10 @@ fn trim_pause(is_early: bool) -> Duration {
 
 fn trim_pause_every(is_early: bool, in_world: bool) -> usize {
     if !is_early {
-        1
+        // Avoid 10.6–11.6 s `WorkingSetMutex` holds on 16 GiB views during
+        // `again=true` / pressure-wake retrims; still releases the lock and
+        // yields every 4 MiB chunk and sleeps every 16 MiB (`~2.7 s`).
+        EARLY_TRIM_PAUSE_EVERY_WORLD
     } else if in_world {
         EARLY_TRIM_PAUSE_EVERY_WORLD
     } else {
@@ -2285,8 +2288,8 @@ mod tests {
         assert!(trim_pause(true) <= trim_pause(false));
         assert_eq!(trim_pause_every(true, false), EARLY_TRIM_PAUSE_EVERY_BOOT);
         assert_eq!(trim_pause_every(true, true), EARLY_TRIM_PAUSE_EVERY_WORLD);
-        assert_eq!(trim_pause_every(false, false), 1);
-        assert_eq!(trim_pause_every(false, true), 1);
+        assert_eq!(trim_pause_every(false, false), EARLY_TRIM_PAUSE_EVERY_WORLD);
+        assert_eq!(trim_pause_every(false, true), EARLY_TRIM_PAUSE_EVERY_WORLD);
         // Periodic tick with `blobs::MADE == 0` and no mapped views is skipped.
         assert!(should_skip_scan(false, false, false, false, false, 0, None));
         // One-time early post-warmup scan still runs once even when `MADE == 0` (catches DLSS/internal PSOs),
