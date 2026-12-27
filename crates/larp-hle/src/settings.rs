@@ -19,7 +19,7 @@
 //! (`larp_game::settings::When::Reset`).
 
 pub mod binds;
-mod extra;
+pub(crate) mod extra;
 mod file;
 pub mod gamesettings;
 mod handback;

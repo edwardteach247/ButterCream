@@ -115,6 +115,23 @@ pub(super) fn paint(s: &Snapshot, output_w: u32, output_h: u32) -> Canvas {
                 color: *col,
             });
         }
+        if let Some((tag, col)) = super::paint::limiter_badge(s.fps, s.gpu_util_pct, &pal) {
+            kv.push(KvItem {
+                label: "Limiter",
+                value: tag.to_owned(),
+                color: col,
+            });
+        }
+        if let Some(g) = fd.vram
+            && g[0][0] > 0
+            && (g[0][1] as f64) >= (g[0][0] as f64) * 0.97
+        {
+            kv.push(KvItem {
+                label: "VRAM",
+                value: "FULL".to_owned(),
+                color: pal.danger,
+            });
+        }
         if let Some((tag, col)) = super::super::perf::dlssnr_badge() {
             kv.push(KvItem {
                 label: "NR",
@@ -495,7 +512,12 @@ pub(super) fn paint(s: &Snapshot, output_w: u32, output_h: u32) -> Canvas {
     draw_resource_row(&mut out, cy, "CPU", s.cpu_util_pct);
     cy += bar_row_ref * k;
     if has_cpu_sub && let Some(fd) = full {
-        let mut parts: Vec<String> = Vec::with_capacity(4);
+        let mut parts: Vec<String> = Vec::with_capacity(5);
+        if let Some(sys) = s.sys_cpu_pct
+            && sys.is_finite()
+        {
+            parts.push(format!("PC {:.0}%", sys.clamp(0.0, 100.0)));
+        }
         if let Some(prep) = fd.prep_ms {
             parts.push(format!("prep {prep:.1}ms"));
         }

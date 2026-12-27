@@ -1557,6 +1557,108 @@ fn with_keys(pad: PadState, keys: &PadState) -> PadState {
     }
 }
 
+/// Remappable F10 menu key (`LARP_MENU_KEY`, default `F10`/`0x79`; strictly refuses `F11`/`0x7A`).
+static MENU_KEY_VK: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0x79);
+/// Remappable F9 overlay key (`LARP_PANEL_KEY`, default `F9`/`0x78`; strictly refuses `F11`/`0x7A`).
+static PANEL_KEY_VK: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0x78);
+/// Strictly opt-in DualSense Wanted Stars lightbar (`LARP_DS_WANTED_LIGHTBAR=1`, default OFF; `Q-1.1`).
+static DS_WANTED_LIGHTBAR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Strictly opt-in Xbox View tap-map / 400 ms hold-menu (`LARP_XBOX_VIEW_TAP_HOLD=1`, `[CLEAN-ROOM]`, default OFF).
+static XBOX_VIEW_TAP_HOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn hotkey_vk_from_name(name: &str, default_vk: u8) -> u8 {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "f9" => 0x78,
+        "f10" => 0x79,
+        "f12" => 0x7B,
+        "home" => 0x24,
+        "insert" | "ins" => 0x2D,
+        "end" => 0x23,
+        "pageup" | "pgup" => 0x21,
+        "pagedown" | "pgdn" => 0x22,
+        // F11 (0x7A) stays strictly reserved for profiling / HDR .lhdr.
+        _ => default_vk,
+    }
+}
+
+pub fn set_menu_key(name: &str) {
+    MENU_KEY_VK.store(hotkey_vk_from_name(name, 0x79), Ordering::Release);
+}
+
+pub fn menu_key_vk() -> u8 {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        if let Ok(v) = std::env::var("LARP_MENU_KEY") {
+            set_menu_key(&v);
+        }
+    });
+    MENU_KEY_VK.load(Ordering::Acquire)
+}
+
+pub fn set_panel_key(name: &str) {
+    PANEL_KEY_VK.store(hotkey_vk_from_name(name, 0x78), Ordering::Release);
+}
+
+pub fn panel_key_vk() -> u8 {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        if let Ok(v) = std::env::var("LARP_PANEL_KEY") {
+            set_panel_key(&v);
+        }
+    });
+    PANEL_KEY_VK.load(Ordering::Acquire)
+}
+
+pub fn set_wanted_lightbar(on: bool) {
+    DS_WANTED_LIGHTBAR.store(on, Ordering::Release);
+}
+
+pub fn wanted_lightbar_enabled() -> bool {
+    DS_WANTED_LIGHTBAR.load(Ordering::Acquire)
+}
+
+pub fn set_xbox_view_tap_hold(on: bool) {
+    XBOX_VIEW_TAP_HOLD.store(on, Ordering::Release);
+}
+
+pub fn set_bt_haptics(on: bool) {
+    bt_haptics::set_enabled(on);
+}
+
+pub fn xbox_view_tap_hold_enabled() -> bool {
+    XBOX_VIEW_TAP_HOLD.load(Ordering::Acquire)
+}
+
+/// Clean-room Xbox View tap/hold state machine (`Q-1.1`, `W23E-3`, strictly opt-in):
+/// tap (< 400 ms) pulses `VIEW` (map) on release; hold (>= 400 ms) pulses `MENU` (pause) once.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct XboxViewTapHold {
+    down_since_ms: Option<u64>,
+    menu_fired: bool,
+}
+
+impl XboxViewTapHold {
+    pub(crate) const HOLD_MS: u64 = 400;
+
+    /// Returns `(emit_view_tap, emit_menu_hold)`.
+    pub(crate) fn step(&mut self, view_down: bool, now_ms: u64) -> (bool, bool) {
+        if view_down {
+            let start = *self.down_since_ms.get_or_insert(now_ms);
+            if !self.menu_fired && now_ms.saturating_sub(start) >= Self::HOLD_MS {
+                self.menu_fired = true;
+                return (false, true);
+            }
+            (false, false)
+        } else if let Some(_start) = self.down_since_ms.take() {
+            let fired = self.menu_fired;
+            self.menu_fired = false;
+            (!fired, false)
+        } else {
+            (false, false)
+        }
+    }
+}
+
 /// Layer hotkeys:
 /// - **F9** (on release if no chord used): cycles Off -> Simple -> Full overlay.
 /// - **F9 + Arrows**: snaps F9 overlay corner (tl/tr/bl/br).
@@ -1649,8 +1751,9 @@ fn perf_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
         crate::profile::key();
     }
 
-    // F9 overlay cycle + F9 chords
-    let f9 = has(F9);
+    let panel_vk = panel_key_vk();
+    // F9 (or remapped LARP_PANEL_KEY, never F11) overlay cycle + chords
+    let f9 = has(panel_vk);
     let was_f9 = F9_HELD.swap(f9, Ordering::Relaxed);
     if f9 {
         let edges = [
@@ -1700,7 +1803,8 @@ fn perf_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
 
     let panel_owns_f2 = crate::native::enabled() || crate::native::phone_only();
     keys.retain(|k| {
-        !matches!(k.virtual_key, F9 | F12)
+        !matches!(k.virtual_key, F12)
+            && k.virtual_key != panel_vk
             && !(k.virtual_key == F2 && (shift || !panel_owns_f2))
             && !((nr_loaded || dlss_nr_eligible) && k.virtual_key == F6)
             && !(clip && k.virtual_key == KEY_2)
@@ -1803,11 +1907,15 @@ fn menu_input(
         (X, menu::RESET),
         (Y, menu::RESET_ALL),
     ];
+    let menu_vk = menu_key_vk();
     let mut held = KEYS
         .iter()
-        .filter(|(vk, _)| keys.iter().any(|k| k.virtual_key == *vk))
+        .filter(|(vk, _)| {
+            let target = if *vk == 0x79 { menu_vk } else { *vk };
+            keys.iter().any(|k| k.virtual_key == target)
+        })
         .fold(0, |all, (_, action)| all | action);
-    let key_f10 = keys.iter().any(|k| k.virtual_key == 0x79);
+    let key_f10 = keys.iter().any(|k| k.virtual_key == menu_vk);
     let mut toggle_guide = false;
     let mut toggle_lb_rb_view = false;
     let mut raw_pad_buttons = 0u32;
@@ -4843,5 +4951,22 @@ mod wl_e4_tests {
         assert!(!super::host::ignored_vk(0xC2));
         assert!(!super::host::ignored_vk(0xDB));
         assert!(!super::host::ignored_vk(b'W'));
+    }
+
+    #[test]
+    fn hotkey_remapping_refuses_f11_and_xbox_view_tap_hold_splits_400ms() {
+        assert_eq!(super::hotkey_vk_from_name("f11", 0x79), 0x79);
+        assert_eq!(super::hotkey_vk_from_name("F11", 0x78), 0x78);
+        assert_eq!(super::hotkey_vk_from_name("f12", 0x79), 0x7B);
+        assert_eq!(super::hotkey_vk_from_name("home", 0x78), 0x24);
+
+        let mut st = super::XboxViewTapHold::default();
+        assert_eq!(st.step(true, 100), (false, false));
+        assert_eq!(st.step(true, 300), (false, false));
+        assert_eq!(st.step(false, 350), (true, false)); // short tap -> VIEW
+        assert_eq!(st.step(true, 1000), (false, false));
+        assert_eq!(st.step(true, 1400), (false, true)); // >=400 ms hold -> MENU once
+        assert_eq!(st.step(true, 1600), (false, false));
+        assert_eq!(st.step(false, 1700), (false, false)); // release after hold -> no VIEW tap
     }
 }

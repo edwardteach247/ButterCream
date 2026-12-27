@@ -319,6 +319,31 @@ impl CompileBannerGate {
 
 static COMPILE_BANNER_GATE: Mutex<CompileBannerGate> = Mutex::new(CompileBannerGate::new());
 
+static HIDE_PIPELINE_BANNER: OnceLock<AtomicBool> = OnceLock::new();
+
+fn hide_pipeline_banner_cell() -> &'static AtomicBool {
+    HIDE_PIPELINE_BANNER.get_or_init(|| {
+        let hidden = std::env::var("LARP_HIDE_PIPELINE_BANNER").ok().is_some_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
+        });
+        AtomicBool::new(hidden)
+    })
+}
+
+/// Live toggle for hiding the top shader-compile progress banner (`LARP_HIDE_PIPELINE_BANNER`, `Q-2.3`).
+/// `perf::set_loading(true)` still fires for big batches so 1% / 0.1% lows stay uncontaminated.
+pub fn set_hide_pipeline_banner(hide: bool) {
+    hide_pipeline_banner_cell().store(hide, Ordering::Release);
+    if hide {
+        take_away(Place::Top);
+    }
+}
+
+/// Whether the top shader-compile progress banner is currently hidden.
+pub fn hide_pipeline_banner() -> bool {
+    hide_pipeline_banner_cell().load(Ordering::Acquire)
+}
+
 /// Shows `panel` in the middle of the top from the next present on, in
 /// place of the one shown there. Suppresses brief mid-play compile flashes
 /// (`< LARP_COMPILE_BANNER_MIN`, `< 750 ms`) and flags `perf::set_loading(true)`
@@ -337,7 +362,7 @@ pub(crate) fn show_at_top(panel: Panel) {
     if is_big {
         perf::set_loading(true);
     }
-    if show {
+    if show && !hide_pipeline_banner() {
         put(Place::Top, panel);
     }
 }

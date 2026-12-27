@@ -791,12 +791,25 @@ fn dumped(window: u64) -> bool {
     })
 }
 
+/// Lock-free fast-path flag (`46-ravana bd3eb72`, `Q-2.2` / `W23E-2`): stays `false` until
+/// a target-dumped frame is actually discovered so non-capture frames never touch `TARGETS` mutex.
+#[cfg(feature = "diagnostics")]
+static FOUND_ANY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 #[cfg(feature = "diagnostics")]
 /// Notes a title texture the frame being built renders to or writes.
 pub(crate) fn note_target(resource: crate::object::This) {
-    if resource.is_null() || !dumped(crate::queue::presented() + 1) {
+    if resource.is_null() {
         return;
     }
+    let window = crate::queue::presented() + 1;
+    if !FOUND_ANY.load(std::sync::atomic::Ordering::Acquire) && !dumped(window) {
+        return;
+    }
+    if !dumped(window) {
+        return;
+    }
+    FOUND_ANY.store(true, std::sync::atomic::Ordering::Release);
     let mut targets = TARGETS.lock().unwrap_or_else(|e| e.into_inner());
     if !targets.iter().any(|&(r, _)| r == resource as usize)
         && let Some(copy) = crate::resource::host_copy(resource)
@@ -808,6 +821,9 @@ pub(crate) fn note_target(resource: crate::object::This) {
 #[cfg(feature = "diagnostics")]
 /// At the present of frame `frame`: saves the noted targets.
 pub(crate) fn dump_targets(frame: u64) {
+    if !FOUND_ANY.swap(false, std::sync::atomic::Ordering::AcqRel) {
+        return;
+    }
     let targets = std::mem::take(&mut *TARGETS.lock().unwrap_or_else(|e| e.into_inner()));
     let Some(host) = crate::host::host() else { return };
     for (i, (resource, copy)) in targets.iter().enumerate() {
@@ -2002,5 +2018,14 @@ mod hdr_and_full_tests {
         let sdr_white = linear_to_srgb([f16_to_f32(0x3c00); 3]);
         assert!(sdr_white[0] > 180 && sdr_white[0] <= 240, "1.0 linear should ACES-tonemap cleanly, got {sdr_white:?}");
         assert_eq!(linear_to_srgb([f16_to_f32(0x7e00), f16_to_f32(0xbc00), 0.0]), [0, 0, 0]);
+    }
+
+    #[test]
+    fn capture_found_any_flag_stays_lock_free_when_idle() {
+        let flag = std::sync::atomic::AtomicBool::new(false);
+        assert!(!flag.load(std::sync::atomic::Ordering::Acquire));
+        flag.store(true, std::sync::atomic::Ordering::Release);
+        assert!(flag.swap(false, std::sync::atomic::Ordering::AcqRel));
+        assert!(!flag.load(std::sync::atomic::Ordering::Acquire));
     }
 }

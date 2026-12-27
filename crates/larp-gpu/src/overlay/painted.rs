@@ -401,6 +401,43 @@ fn build_full_details(
     }
 }
 
+/// Whole-PC CPU utilization sampler via `GetSystemTimes` (zero overhead when F9 is hidden; `Q-1.3`).
+#[cfg(windows)]
+fn sample_system_cpu_pct() -> Option<f32> {
+    use std::sync::Mutex;
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::GetSystemTimes;
+    fn ft_u64(t: FILETIME) -> u64 {
+        (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime)
+    }
+    static PREV: Mutex<Option<(u64, u64, u64)>> = Mutex::new(None);
+    let (mut idle, mut kernel, mut user) = (FILETIME::default(), FILETIME::default(), FILETIME::default());
+    // SAFETY: valid writable stack FILETIME structs.
+    if unsafe { GetSystemTimes(&mut idle, &mut kernel, &mut user) } == 0 {
+        return None;
+    }
+    let cur = (ft_u64(idle), ft_u64(kernel), ft_u64(user));
+    let mut prev = PREV.lock().unwrap_or_else(|e| e.into_inner());
+    let out = prev.and_then(|(pi, pk, pu)| {
+        let di = cur.0.saturating_sub(pi);
+        let dk = cur.1.saturating_sub(pk);
+        let du = cur.2.saturating_sub(pu);
+        let total = dk.saturating_add(du);
+        if total == 0 {
+            return None;
+        }
+        let busy = total.saturating_sub(di);
+        Some(((busy as f64 / total as f64) * 100.0).clamp(0.0, 100.0) as f32)
+    });
+    *prev = Some(cur);
+    out
+}
+
+#[cfg(not(windows))]
+fn sample_system_cpu_pct() -> Option<f32> {
+    None
+}
+
 impl Recorder {
     fn snapshot(
         &mut self,
@@ -459,6 +496,7 @@ impl Recorder {
             frame_times,
             gpu_util_pct,
             cpu_util_pct,
+            sys_cpu_pct: sample_system_cpu_pct(),
             gpu_edge_c,
             gpu_hotspot_c,
             full,
@@ -696,6 +734,7 @@ mod tests {
             frame_times: sample_frame_times(),
             gpu_util_pct: Some(gpu),
             cpu_util_pct: Some(cpu),
+            sys_cpu_pct: Some((cpu + 12.0).min(100.0)),
             gpu_edge_c: Some(67),
             gpu_hotspot_c: Some(81),
             full,

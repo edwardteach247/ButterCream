@@ -121,8 +121,125 @@ const IDENTITY: u64 = {
 static LAYOUT: AtomicU32 = AtomicU32::new(0);
 static VIBRATION: AtomicU32 = AtomicU32::new(100);
 static DEAD_ZONE: AtomicU32 = AtomicU32::new(0);
+/// Per-stick dead zones (percent, 0..=30; `u32::MAX` falls back to legacy `DEAD_ZONE`; `Q-1.2`).
+static LEFT_DEAD_ZONE: AtomicU32 = AtomicU32::new(u32::MAX);
+static RIGHT_DEAD_ZONE: AtomicU32 = AtomicU32::new(u32::MAX);
+/// Per-stick sensitivity (percent, 50..=200; default 100%).
+static LEFT_SENS: AtomicU32 = AtomicU32::new(100);
+static RIGHT_SENS: AtomicU32 = AtomicU32::new(100);
+/// Stick response curve (`0` = linear, `1` = soft 1.5x, `2` = aggressive 2.0x).
+static STICK_CURVE: AtomicU32 = AtomicU32::new(0);
+/// Optional auto-sprint (`LARP_AUTO_SPRINT=1`, default OFF; `Q-1.2`).
+static AUTO_SPRINT: AtomicBool = AtomicBool::new(false);
+/// Last 1 Hz `controls.ini` hot-reload poll timestamp (millis).
+static CONTROLS_RELOAD_MS: AtomicU64 = AtomicU64::new(0);
 /// pad.ini, beside the settings file ([`load`]).
 static FILE: OnceLock<PathBuf> = OnceLock::new();
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum StickCurve {
+    Linear = 0,
+    Soft = 1,
+    Aggressive = 2,
+}
+
+impl StickCurve {
+    pub fn from_u32(v: u32) -> Self {
+        match v {
+            1 => Self::Soft,
+            2 => Self::Aggressive,
+            _ => Self::Linear,
+        }
+    }
+
+    pub const fn exponent(self) -> f32 {
+        match self {
+            Self::Linear => 1.0,
+            Self::Soft => 1.5,
+            Self::Aggressive => 2.0,
+        }
+    }
+}
+
+pub fn set_left_dead_zone(percent: u32) {
+    LEFT_DEAD_ZONE.store(percent.min(30), Ordering::Relaxed);
+}
+
+pub fn set_right_dead_zone(percent: u32) {
+    RIGHT_DEAD_ZONE.store(percent.min(30), Ordering::Relaxed);
+}
+
+pub fn set_left_sensitivity(percent: u32) {
+    LEFT_SENS.store(percent.clamp(50, 200), Ordering::Relaxed);
+}
+
+pub fn set_right_sensitivity(percent: u32) {
+    RIGHT_SENS.store(percent.clamp(50, 200), Ordering::Relaxed);
+}
+
+pub fn set_stick_curve(curve: StickCurve) {
+    STICK_CURVE.store(curve as u32, Ordering::Relaxed);
+}
+
+pub fn set_auto_sprint(on: bool) {
+    AUTO_SPRINT.store(on, Ordering::Relaxed);
+}
+
+pub fn auto_sprint() -> bool {
+    AUTO_SPRINT.load(Ordering::Relaxed)
+}
+
+/// Applies the aircraft bumper-yaw / TKL flight preset inside `[vehicle]` (`Q-1.1`):
+/// swaps LB/RB with D-pad left/right without mutating `[on_foot]`.
+pub fn apply_flight_bumper_yaw_preset() {
+    let idx = ControlMode::Vehicle as usize;
+    let mut map = MODE_MAPS[idx].load(Ordering::Relaxed);
+    let swap = |m: u64, t: usize, s: usize| -> u64 {
+        let mut out = m;
+        let old_src_t = source_of(m, t);
+        let pos_s = (0..BUTTONS.len()).find(|&k| source_of(m, k) == s).unwrap_or(s);
+        out = (out & !(0xF << (t * 4))) | ((s as u64) << (t * 4));
+        out = (out & !(0xF << (pos_s * 4))) | ((old_src_t as u64) << (pos_s * 4));
+        out
+    };
+    if let (Some(lb), Some(rb), Some(dl), Some(dr)) = (
+        BUTTONS.iter().position(|b| b.1 == "lb"),
+        BUTTONS.iter().position(|b| b.1 == "rb"),
+        BUTTONS.iter().position(|b| b.1 == "left"),
+        BUTTONS.iter().position(|b| b.1 == "right"),
+    ) {
+        map = swap(map, dl, lb);
+        map = swap(map, dr, rb);
+        MODE_MAPS[idx].store(map, Ordering::Relaxed);
+        MODE_ACTIVE[idx].store(true, Ordering::Relaxed);
+    }
+}
+
+/// Throttled 1 Hz `controls.ini` hot-reload gate (`Q-1.2`): returns `true` at most once per 1000 ms.
+pub fn should_poll_controls_ini_1hz(now_ms: u64) -> bool {
+    let last = CONTROLS_RELOAD_MS.load(Ordering::Relaxed);
+    if last != 0 && now_ms.saturating_sub(last) < 1000 {
+        return false;
+    }
+    CONTROLS_RELOAD_MS
+        .compare_exchange(last, now_ms, Ordering::AcqRel, Ordering::Relaxed)
+        .is_ok()
+}
+
+/// Applies per-stick deadzone, response curve, and sensitivity while keeping the rim clamped to `1.0`.
+fn shape_stick(x: f32, y: f32, dead: f32, sens: f32, curve: StickCurve) -> (f32, f32) {
+    let (dx, dy) = if dead > 0.0 { past_dead_zone(x, y, dead) } else { (x, y) };
+    let mag = dx.hypot(dy);
+    if mag <= 0.0 {
+        return (0.0, 0.0);
+    }
+    let exp = curve.exponent();
+    let curved = if (exp - 1.0).abs() > 1e-4 { mag.min(1.0).powf(exp) } else { mag };
+    let scaled = (curved * sens).min(1.0);
+    let k = scaled / mag;
+    (dx * k, dy * k)
+}
 
 fn source_of(map: u64, target: usize) -> usize {
     ((map >> (target * 4)) & 0xF) as usize
@@ -319,15 +436,40 @@ pub(super) fn apply(mut pads: [Option<PadState>; PADS]) -> [Option<PadState>; PA
     let mode = active_mode(max_lt);
     let map = effective_map(mode);
     let edge = effective_edge_map(mode);
-    let dead = dead_zone() as f32 / 100.0;
-    if map == IDENTITY && edge == EDGE_UNBOUND && dead == 0.0 {
+    let base_dead = dead_zone();
+    let l_dead = {
+        let v = LEFT_DEAD_ZONE.load(Ordering::Relaxed);
+        (if v == u32::MAX { base_dead } else { v }) as f32 / 100.0
+    };
+    let r_dead = {
+        let v = RIGHT_DEAD_ZONE.load(Ordering::Relaxed);
+        (if v == u32::MAX { base_dead } else { v }) as f32 / 100.0
+    };
+    let l_sens = LEFT_SENS.load(Ordering::Relaxed) as f32 / 100.0;
+    let r_sens = RIGHT_SENS.load(Ordering::Relaxed) as f32 / 100.0;
+    let curve = StickCurve::from_u32(STICK_CURVE.load(Ordering::Relaxed));
+    let auto_sp = AUTO_SPRINT.load(Ordering::Relaxed);
+    if map == IDENTITY
+        && edge == EDGE_UNBOUND
+        && l_dead == 0.0
+        && r_dead == 0.0
+        && (l_sens - 1.0).abs() < 1e-4
+        && (r_sens - 1.0).abs() < 1e-4
+        && curve == StickCurve::Linear
+        && !auto_sp
+    {
         return pads;
     }
     for pad in pads.iter_mut().flatten() {
         pad.buttons = apply_buttons(map, edge, pad.buttons);
-        if dead > 0.0 {
-            (pad.left_x, pad.left_y) = past_dead_zone(pad.left_x, pad.left_y, dead);
-            (pad.right_x, pad.right_y) = past_dead_zone(pad.right_x, pad.right_y, dead);
+        if l_dead > 0.0 || (l_sens - 1.0).abs() >= 1e-4 || curve != StickCurve::Linear {
+            (pad.left_x, pad.left_y) = shape_stick(pad.left_x, pad.left_y, l_dead, l_sens, curve);
+        }
+        if r_dead > 0.0 || (r_sens - 1.0).abs() >= 1e-4 || curve != StickCurve::Linear {
+            (pad.right_x, pad.right_y) = shape_stick(pad.right_x, pad.right_y, r_dead, r_sens, curve);
+        }
+        if auto_sp && mode == ControlMode::OnFoot && pad.left_x.hypot(pad.left_y) > 0.90 {
+            pad.buttons |= LEFT_STICK;
         }
     }
     pads
@@ -837,5 +979,19 @@ edge_fnr = rs
         ps_report(true, &r, false);
         let raw = PS_BATTERY.load(Ordering::Relaxed);
         assert_eq!((raw & 0xFF, raw >> 8), (55, Power::Charging as u32));
+    }
+
+    #[test]
+    fn per_stick_curve_sensitivity_and_1hz_reload_gate() {
+        let (lin_x, _) = shape_stick(0.5, 0.0, 0.0, 1.0, StickCurve::Linear);
+        let (soft_x, _) = shape_stick(0.5, 0.0, 0.0, 1.0, StickCurve::Soft);
+        let (agg_x, _) = shape_stick(0.5, 0.0, 0.0, 1.0, StickCurve::Aggressive);
+        assert!(agg_x < soft_x && soft_x < lin_x);
+        let (clamped_x, _) = shape_stick(1.0, 0.0, 0.0, 1.5, StickCurve::Linear);
+        assert!((clamped_x - 1.0).abs() < 1e-5);
+        CONTROLS_RELOAD_MS.store(0, Ordering::Relaxed);
+        assert!(should_poll_controls_ini_1hz(1000));
+        assert!(!should_poll_controls_ini_1hz(1500));
+        assert!(should_poll_controls_ini_1hz(2000));
     }
 }

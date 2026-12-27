@@ -864,6 +864,70 @@ pub(crate) fn refresh_swap_chain_once(swap_chain: &IDXGISwapChain3, format: DXGI
     true
 }
 
+/// Live HDR→SDR monitor-move fallback state (`128-claudetheftauto-hustler` Tier B `#8c`, `Q-2.3`):
+/// true only when HDR10 PQ was active on an HDR monitor earlier this session and the window has
+/// since moved onto a non-HDR display (or Windows HDR was toggled off mid-run).
+static EVER_HDR10_PQ: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static SDR_FALLBACK_FROM_PQ: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static LAST_OUTPUT_POLL_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static LAST_POLLED_MONITOR: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+/// Pure helper deciding whether PQ→BT.709 SDR fallback should be engaged.
+const fn should_engage_pq_sdr_fallback(ever_pq: bool, display_hdr: bool, format_is_10bit: bool) -> bool {
+    ever_pq && !display_hdr && format_is_10bit
+}
+
+/// Whether `planes.rs` should convert HDR10 PQ title frames to BT.709 SDR for an SDR display.
+pub fn sdr_fallback_from_pq() -> bool {
+    SDR_FALLBACK_FROM_PQ.load(Ordering::Relaxed)
+}
+
+/// 4 Hz (`250 ms`) DXGI/monitor poll (`MonitorFromWindow` + `IDXGIOutput6::GetDesc1`).
+/// When a borderless HDR10 window is dragged onto an SDR monitor (or Windows HDR toggles off),
+/// switches the swap chain to `G22_NONE_P709`, clears HDR10 metadata, and enables PQ→BT.709 SDR
+/// fallback until HDR returns. Zero `.dxil`, zero `isfinite()`.
+#[allow(dead_code)]
+pub(crate) fn poll_swap_chain_output(swap_chain: &IDXGISwapChain3, format: DXGI_FORMAT, now_ms: u64) -> bool {
+    if !hdr_enabled() {
+        return false;
+    }
+    if hdr_mode() == HdrMode::Hdr10Pq {
+        EVER_HDR10_PQ.store(true, Ordering::Relaxed);
+    }
+    let last = LAST_OUTPUT_POLL_MS.load(Ordering::Relaxed);
+    if last != 0 && now_ms.saturating_sub(last) < 250 {
+        return false;
+    }
+    LAST_OUTPUT_POLL_MS.store(now_ms, Ordering::Relaxed);
+    let monitor = unsafe {
+        swap_chain
+            .GetHwnd()
+            .ok()
+            .filter(|h| !h.0.is_null())
+            .map_or(0isize, |h| MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST).0 as isize)
+    };
+    let prev_mon = LAST_POLLED_MONITOR.swap(monitor, Ordering::Relaxed);
+    let was_hdr = DISPLAY_IS_HDR.load(Ordering::Relaxed);
+    let desc = output_desc_for_swap_chain(swap_chain);
+    let now_hdr = desc.is_some_and(|d| d.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020);
+    if prev_mon == monitor && was_hdr == now_hdr {
+        return false;
+    }
+    record_display_desc(desc, true);
+    let ever_pq = EVER_HDR10_PQ.load(Ordering::Relaxed);
+    let is_10bit = format == DXGI_FORMAT_R10G10B10A2_UNORM;
+    let fallback = should_engage_pq_sdr_fallback(ever_pq, now_hdr, is_10bit);
+    SDR_FALLBACK_FROM_PQ.store(fallback, Ordering::Release);
+    apply_swap_chain(swap_chain, format);
+    if fallback {
+        tracing::info!("HDR monitor-move fallback: window moved to SDR display; presenting G22_NONE_P709 with PQ->BT.709 tonemap");
+    } else if now_hdr && ever_pq {
+        SDR_FALLBACK_FROM_PQ.store(false, Ordering::Release);
+        tracing::info!("HDR monitor-move fallback: window returned to HDR display; HDR10 PQ restored");
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -978,5 +1042,14 @@ mod tests {
         assert!(stage2_calibration_ready());
         mark_stage2_calibration_ready();
         assert!(stage2_calibration_ready());
+    }
+
+    #[test]
+    fn hdr_monitor_move_pq_sdr_fallback_never_triggers_on_plain_sdr() {
+        assert!(!should_engage_pq_sdr_fallback(false, false, true));
+        assert!(!should_engage_pq_sdr_fallback(false, true, true));
+        assert!(should_engage_pq_sdr_fallback(true, false, true));
+        assert!(!should_engage_pq_sdr_fallback(true, true, true));
+        assert!(!should_engage_pq_sdr_fallback(true, false, false));
     }
 }

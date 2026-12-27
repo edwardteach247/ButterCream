@@ -109,6 +109,13 @@ float4 blend_sdr_ui_over_pq(float4 ui, float4 scene_pq, float exposure, bool ui_
 //   bit 4 (16): ten_bit_rt (SDR R10G10B10A2 quantization match)
 //   bit 5 (32): overlay_pass (Paint::Overlay / OverlayArea)
 //   bit 6 (64): has_under (t1 holds a copy of the HDR10 PQ back buffer for gamma-2.2 HUD blend)
+//   bit 7 (128): pq_to_sdr (HDR10 PQ->BT.709 SDR fallback when dragged onto an SDR monitor)
+float3 pq_to_sdr_bt709(float3 pq, float pw_nits, float exposure) {
+    float3 lin2020 = max(pq_to_linear(bc_sanitize_finite3(pq)), 0.0) * exposure;
+    float3 lin709 = max(bt2020_to_bt709(lin2020), 0.0) / max(pw_nits, 80.0);
+    float3 mapped = lin709 / (1.0 + lin709);
+    return pow(saturate(bc_sanitize_finite3(mapped)), 1.0 / 2.2);
+}
 float4 encode_output(float4 col, float2 pos_xy) {
     bool output_pq = (flags & 1u) != 0u;
     bool output_scrgb = (flags & 2u) != 0u;
@@ -116,6 +123,7 @@ float4 encode_output(float4 col, float2 pos_xy) {
     bool ui_linear_premul = (flags & 8u) != 0u;
     bool is_overlay = (flags & 32u) != 0u;
     bool has_under = (flags & 64u) != 0u;
+    bool pq_to_sdr = (flags & 128u) != 0u;
     if (is_overlay) {
         if (output_pq) {
             if (ui_is_hdr) {
@@ -156,6 +164,10 @@ float4 encode_output(float4 col, float2 pos_xy) {
             }
             return float4(lin709 * (paper_white_nits / 80.0), col.a);
         }
+        return col;
+    }
+    if (pq_to_sdr) {
+        col.rgb = pq_to_sdr_bt709(col.rgb, paper_white_nits, exposure_mul);
         return col;
     }
     if (exposure_mul != 1.0) {
@@ -1258,6 +1270,7 @@ fn record_draw(
     let blend = paint.is_overlay();
     let output_pq = crate::hdr::hdr_pq_active();
     let output_scrgb = crate::hdr::hdr_scrgb_active();
+    let pq_to_sdr = !output_pq && !output_scrgb && crate::hdr::sdr_fallback_from_pq();
     let under = if blend && output_pq && !ui_flags.is_hdr && ui.is_none() {
         pass.under.lock().unwrap_or_else(|e| e.into_inner()).get(&host.device, size, format)
     } else {
@@ -1324,7 +1337,8 @@ fn record_draw(
             | (u32::from(ui_flags.linear_premul) << 3)
             | (u32::from(format == DXGI_FORMAT_R10G10B10A2_UNORM) << 4)
             | (u32::from(blend) << 5)
-            | (u32::from(under.is_some()) << 6);
+            | (u32::from(under.is_some()) << 6)
+            | (u32::from(pq_to_sdr) << 7);
         let window_viewport = aspect_viewport(size);
         let mut vp = window_viewport.unwrap_or(D3D12_VIEWPORT {
             TopLeftX: 0.0,

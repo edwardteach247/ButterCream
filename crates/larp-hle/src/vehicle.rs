@@ -243,12 +243,33 @@ fn should_bypass_auto_center() -> bool {
     )
 }
 
+/// Clean-room faster vehicle camera auto-center spring settle factors (`hurry_auto_center`, `Q-0.7` / `W22E-4`).
+/// Applies a crisp 3-stage settle schedule after the mouse-look idle delay expires.
+pub const FAST_TIMES: [f32; 3] = [2.4, 1.8, 1.25];
+
+/// Returns the clean-room `FAST_TIMES` multiplier for an elapsed settle time in seconds.
+pub fn hurry_auto_center_scale(elapsed_secs: f32) -> f32 {
+    if !elapsed_secs.is_finite() || elapsed_secs <= 0.0 {
+        return FAST_TIMES[0];
+    }
+    if elapsed_secs < 0.25 {
+        FAST_TIMES[0]
+    } else if elapsed_secs < 0.60 {
+        FAST_TIMES[1]
+    } else if elapsed_secs < 1.10 {
+        FAST_TIMES[2]
+    } else {
+        1.0
+    }
+}
+
 /// Updates the live vehicle camera auto-center mode (used by `F10 -> Controls`).
 pub fn set_auto_center_mode(mode: AutoCenterMode) {
     AUTO_CENTER_MODE.store(mode as u8, Ordering::Release);
 }
 
-/// Cycles vehicle camera auto-center mode live (`F8`: `auto -> off -> on -> auto`).
+/// Cycles vehicle camera auto-center mode live (`F8`: `auto -> off -> on -> auto`)
+/// and persists the chosen mode to `controls.ini` outside unit tests (`Q-0.7`).
 pub fn cycle_auto_center() -> AutoCenterMode {
     let mut cur = AUTO_CENTER_MODE.load(Ordering::Acquire);
     let next = loop {
@@ -267,6 +288,17 @@ pub fn cycle_auto_center() -> AutoCenterMode {
             Err(observed) => cur = observed,
         }
     };
+    #[cfg(not(test))]
+    {
+        let raw = match next {
+            AutoCenterMode::On => "1",
+            AutoCenterMode::Auto => "auto",
+            AutoCenterMode::Off => "0",
+        };
+        if let Err(e) = crate::settings::extra::persist_controls_value("vehicle_auto_center", raw) {
+            tracing::debug!(error = %e, "vehicle controls: failed to persist F8 auto-center mode");
+        }
+    }
     tracing::info!(
         mode = next.as_str(),
         "vehicle controls: camera auto-center cycled (F8)"
@@ -1033,6 +1065,10 @@ mod tests {
         assert_eq!(cycle_auto_center(), AutoCenterMode::Auto);
         assert_eq!(cycle_auto_center(), AutoCenterMode::Off);
         assert_eq!(cycle_auto_center(), AutoCenterMode::On);
+        assert_eq!(hurry_auto_center_scale(0.10), FAST_TIMES[0]);
+        assert_eq!(hurry_auto_center_scale(0.40), FAST_TIMES[1]);
+        assert_eq!(hurry_auto_center_scale(0.80), FAST_TIMES[2]);
+        assert_eq!(hurry_auto_center_scale(1.50), 1.0);
     }
 
     #[test]
