@@ -782,6 +782,7 @@ unsafe impl Send for Op {}
 /// [`IDLE_US`], and every mapped chunk of a buffer that ended, mapped to NULL, its piece going
 /// back once this submission has finished (and an ended buffer with it).
 pub(crate) fn send(host: &crate::host::Host) {
+    crate::host::drain_retired_tiles(host);
     let pending = PENDING.load(Ordering::Acquire);
     let next_idle = NEXT_IDLE_US.load(Ordering::Acquire);
     if !pending && next_idle == u64::MAX {
@@ -795,7 +796,6 @@ pub(crate) fn send(host: &crate::host::Host) {
     let (mut rt_maps, mut legacy_geo_maps, mut geo_maps, mut unmaps) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     // Whether a chunk of the pieces' or RT buffers is among those mapped/unmapped on GRAPHICS.
     let mut geometry = false;
-    let mut geo_unmaps = false;
     let mut rt_unmaps = false;
     let stream_q = crate::host::stream_copy_queue_on();
     let mut back: Vec<crate::heaps::Tiles> = Vec::new();
@@ -858,9 +858,7 @@ pub(crate) fn send(host: &crate::host::Host) {
                 }
                 let Some(k) = e.chunks.remove(&c) else { continue };
                 let tiles = (e.chunk / TILE) as u32;
-                if e.class == Class::Geometry {
-                    geo_unmaps = true;
-                } else {
+                if e.class != Class::Geometry {
                     rt_unmaps = true;
                 }
                 unmaps.push(Op { resource: e.resource.clone(), tile: c * tiles, tiles, heap: None });
@@ -874,9 +872,7 @@ pub(crate) fn send(host: &crate::host::Host) {
             for id in std::mem::take(dead) {
                 let Some(e) = buffers.remove(&id) else { continue };
                 let (tiles, class) = ((e.chunk / TILE) as u32, e.class as usize);
-                if e.class == Class::Geometry {
-                    geo_unmaps = true;
-                } else {
+                if e.class != Class::Geometry {
                     rt_unmaps = true;
                 }
                 for (c, k) in e.chunks {
@@ -900,14 +896,16 @@ pub(crate) fn send(host: &crate::host::Host) {
             Ordering::Release,
         );
     }
+    let mut unmaps_tiles_target = 0u64;
     if !unmaps.is_empty() {
         host.tiles_send(true, |queue| update(queue, &mut unmaps));
         if rt_unmaps {
             host.note_rt_graphics_tiles();
         }
-        if (stream_q && geo_unmaps) || (crate::host::rt_tiles_copy_queue_on() && rt_unmaps) {
-            host.geometry_tiles_sent();
-        }
+        // Always bump `tiles_fence` after ANY unmap so `copy_queue`/`stream_copy_queue`
+        // and `retire_release_behind_tiles` order strictly behind `UpdateTileMappings(NULL)`.
+        host.geometry_tiles_sent();
+        unmaps_tiles_target = host.tiles_sent_value();
     }
     let rt_maps_len = rt_maps.len();
     if !rt_maps.is_empty() {
@@ -924,8 +922,14 @@ pub(crate) fn send(host: &crate::host::Host) {
         host.geometry_tiles_sent();
     }
     // The buffers before their pieces: no buffer left maps a piece given back.
+    // Wait for `tiles_fence` when unmaps ran so physical tiles are never recycled
+    // while `UpdateTileMappings(NULL)` is still executing on `GRAPHICS`.
     if !back.is_empty() || !ended.is_empty() {
-        crate::host::retire_release(0, (ended, back));
+        if unmaps_tiles_target != 0 {
+            crate::host::retire_release_behind_tiles(unmaps_tiles_target, (ended, back));
+        } else {
+            crate::host::retire_release(0, (ended, back));
+        }
     }
     if let Some(t0) = t0 {
         crate::hitch::record_extra(

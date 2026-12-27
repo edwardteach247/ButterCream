@@ -618,6 +618,8 @@ pub(crate) struct Host {
     stream_tiles_waited: std::sync::atomic::AtomicU64,
     stream_gfx_waited: std::sync::atomic::AtomicU64,
     copy_gfx_waited: std::sync::atomic::AtomicU64,
+    copy_cmp_waited: std::sync::atomic::AtomicU64,
+    copy_stream_waited: std::sync::atomic::AtomicU64,
     compute_tiles_waited: std::sync::atomic::AtomicU64,
     /// Highest `copy_fence` value carrying geometry `UpdateTileMappings`
     /// (`CopyJob::FrameTiles`) on `COPY_FRAME`, waited on by `COPY_STREAM`
@@ -1309,6 +1311,8 @@ enum CopyJob {
         ops: Vec<crate::sparse::Op>,
         wait_tiles_fence: u64,
         wait_gfx_fence: u64,
+        wait_cmp_fence: u64,
+        wait_stream_fence: u64,
         signal_copy_val: u64,
     },
     #[allow(dead_code)]
@@ -1957,6 +1961,8 @@ fn copy_submit_worker(is_stream_worker: bool) {
                 mut ops,
                 wait_tiles_fence,
                 wait_gfx_fence,
+                wait_cmp_fence,
+                wait_stream_fence,
                 signal_copy_val,
             } => {
                 if wait_tiles_fence > host.tiles_waited.load(Ordering::Relaxed) {
@@ -1967,20 +1973,56 @@ fn copy_submit_worker(is_stream_worker: bool) {
                     }
                     host.copy_waited_on_tiles.store(true, Ordering::Relaxed);
                 }
-                if wait_gfx_fence > 0
-                    && should_emit_queue_wait(
+                if wait_gfx_fence > host.copy_gfx_waited.load(Ordering::Relaxed) {
+                    host.copy_gfx_waited.store(wait_gfx_fence, Ordering::Relaxed);
+                    if should_emit_queue_wait(
                         d3d12_debug(),
                         fence_completed_value(&host.fences[crate::queues::GRAPHICS]),
                         wait_gfx_fence,
-                    )
-                {
-                    // SAFETY: explicit Wait on host.fences[GRAPHICS] snapshotted at FrameTiles
-                    // enqueue (strictly before `signal_copy_val` was published) so geometry
-                    // `UpdateTileMappings` never races in-flight GRAPHICS draws (`id=1047`).
-                    if let Err(e) = unsafe {
-                        queue_wait(&host.copy_queue, &host.fences[crate::queues::GRAPHICS], wait_gfx_fence)
-                    } {
-                        fail(format_args!("the copy queue could not wait for graphics geometry readers ({e})"));
+                    ) {
+                        // SAFETY: explicit Wait on host.fences[GRAPHICS] snapshotted at FrameTiles
+                        // enqueue (strictly before `signal_copy_val` was published) so geometry
+                        // `UpdateTileMappings` never races in-flight GRAPHICS draws (`id=1047`).
+                        if let Err(e) = unsafe {
+                            queue_wait(&host.copy_queue, &host.fences[crate::queues::GRAPHICS], wait_gfx_fence)
+                        } {
+                            fail(format_args!("the copy queue could not wait for graphics geometry readers ({e})"));
+                        }
+                    }
+                }
+                if wait_cmp_fence > host.copy_cmp_waited.load(Ordering::Relaxed) {
+                    host.copy_cmp_waited.store(wait_cmp_fence, Ordering::Relaxed);
+                    if should_emit_queue_wait(
+                        d3d12_debug(),
+                        fence_completed_value(&host.fences[crate::queues::COMPUTE]),
+                        wait_cmp_fence,
+                    ) {
+                        // SAFETY: explicit Wait on host.fences[COMPUTE] snapshotted at FrameTiles
+                        // enqueue so geometry `UpdateTileMappings` never races COMPUTE readers.
+                        if let Err(e) = unsafe {
+                            queue_wait(&host.copy_queue, &host.fences[crate::queues::COMPUTE], wait_cmp_fence)
+                        } {
+                            fail(format_args!("the copy queue could not wait for compute geometry readers ({e})"));
+                        }
+                    }
+                }
+                if wait_stream_fence > host.copy_stream_waited.load(Ordering::Relaxed) {
+                    // Drain `stream_copy_submitted >= wait_stream_fence` before emitting Wait so
+                    // `copy_queue` never issues Wait-before-Signal against `larp-copy-stream`.
+                    host.wait_copy_submitted(0, wait_stream_fence, 0, 0);
+                    host.copy_stream_waited.store(wait_stream_fence, Ordering::Relaxed);
+                    if should_emit_queue_wait(
+                        d3d12_debug(),
+                        fence_completed_value(&host.stream_copy_fence),
+                        wait_stream_fence,
+                    ) {
+                        // SAFETY: `wait_stream_fence` was already submitted on `stream_copy_queue`
+                        // and snapshotted strictly before `signal_copy_val` was allocated (acyclic DAG).
+                        if let Err(e) = unsafe {
+                            queue_wait(&host.copy_queue, &host.stream_copy_fence, wait_stream_fence)
+                        } {
+                            fail(format_args!("the copy queue could not wait for stream copy queue ({e})"));
+                        }
                     }
                 }
                 crate::sparse::update_ops(&host.copy_queue, &mut ops);
@@ -4486,6 +4528,17 @@ fn live_list_begin() -> u64 {
     live_list_begin_for(0)
 }
 
+#[cfg(test)]
+#[track_caller]
+pub(crate) fn test_live_list_begin() -> u64 {
+    live_list_begin()
+}
+
+#[cfg(test)]
+pub(crate) fn test_live_list_end(serial: u64) {
+    live_list_end(serial);
+}
+
 fn live_list_end(serial: u64) {
     if serial == 0 {
         return;
@@ -4618,6 +4671,78 @@ fn retire_at() -> Option<u64> {
     let finished = FINISHED.load(Ordering::Acquire);
     let started = STARTED.load(Ordering::SeqCst);
     retirement_stamp(pre_start, started, finished)
+}
+
+/// Returns `(fence_stamp, live_list_stamp)` for retiring pooled geometry VA ranges
+/// (`pieces::State::release`): covers `SUBMIT_PRE_START`, `pending_submit_runs`, and
+/// any command list currently holding a `LIVE_LISTS` serial so a recycled slot can
+/// never be overwritten while a recorded-but-unsubmitted list still references it.
+pub(crate) fn piece_release_fence() -> (u64, u64) {
+    let (serial, oldest) = live_list_watermark();
+    let live_stamp = if oldest <= serial { serial } else { 0 };
+    let pre_start = SUBMIT_PRE_START.load(Ordering::SeqCst) != 0;
+    let finished = FINISHED.load(Ordering::Acquire);
+    let started = STARTED
+        .load(Ordering::SeqCst)
+        .saturating_add(crate::queue::pending_submit_runs());
+    let fence = retirement_stamp(pre_start, started, finished).unwrap_or(finished);
+    (fence, live_stamp)
+}
+
+/// True iff every command list that was live when `stamp` was captured has ended.
+#[inline]
+pub(crate) fn live_lists_cleared_since(stamp: u64) -> bool {
+    stamp == 0 || live_list_watermark().1 > stamp
+}
+
+/// Unmapped sparse resources and physical `heaps::Tiles` waiting for `tiles_fence`
+/// (`UpdateTileMappings(NULL)` on `GRAPHICS`) to complete before entering `retire_release`.
+static RETIRED_TILES: Mutex<std::collections::VecDeque<(u64, Box<dyn std::any::Any + Send>)>> =
+    Mutex::new(std::collections::VecDeque::new());
+static RETIRED_TILES_COUNT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Holds unmapped sparse resources/tiles until `tiles_fence >= tiles_target` completes
+/// on `GRAPHICS`, then forwards them into normal submission-fence `retire_release` so
+/// physical tile heaps are never recycled while `UpdateTileMappings(NULL)` is in flight.
+pub(crate) fn retire_release_behind_tiles<T: Send + 'static>(tiles_target: u64, object: T) {
+    if tiles_target == 0 {
+        retire_release(0, object);
+        return;
+    }
+    if let Some(host) = host()
+        && fence_reached(&host.tiles_fence, tiles_target)
+    {
+        retire_release(0, object);
+        return;
+    }
+    let mut q = RETIRED_TILES.lock().unwrap_or_else(|e| e.into_inner());
+    q.push_back((tiles_target, Box::new(object)));
+    RETIRED_TILES_COUNT.store(q.len(), Ordering::Release);
+}
+
+/// Promotes unmapped sparse objects whose `tiles_fence` target has completed into
+/// `retire_release` (called from `bury_inner` and `sparse::send`).
+pub(crate) fn drain_retired_tiles(host: &Host) {
+    if RETIRED_TILES_COUNT.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let mut ready = Vec::new();
+    {
+        let mut q = RETIRED_TILES.lock().unwrap_or_else(|e| e.into_inner());
+        while q
+            .front()
+            .is_some_and(|(target, _)| fence_reached(&host.tiles_fence, *target))
+        {
+            if let Some((_, obj)) = q.pop_front() {
+                ready.push(obj);
+            }
+        }
+        RETIRED_TILES_COUNT.store(q.len(), Ordering::Release);
+    }
+    for obj in ready {
+        retire_release(0, obj);
+    }
 }
 
 fn push_retired_for_lists(stamp: u64, bytes: u64, obj: RetiredListObj) {
@@ -5214,6 +5339,11 @@ fn bury_from_land(finished: u64) {
 fn bury_inner(finished: u64, from_land: bool, allow_overflow: bool) {
     direct_recorder::on_fence_land(finished);
     line_dir::try_reclaim();
+    if RETIRED_TILES_COUNT.load(Ordering::Acquire) > 0
+        && let Some(host) = host()
+    {
+        drain_retired_tiles(host);
+    }
     let bucketed = retirebuckets::on();
     if RETIRED_LISTS_COUNT.load(Ordering::Acquire) > 0 {
         evict_stale_live_lists(
@@ -7674,6 +7804,8 @@ fn create() -> windows::core::Result<Host> {
             stream_tiles_waited: std::sync::atomic::AtomicU64::new(0),
             stream_gfx_waited: std::sync::atomic::AtomicU64::new(0),
             copy_gfx_waited: std::sync::atomic::AtomicU64::new(0),
+            copy_cmp_waited: std::sync::atomic::AtomicU64::new(0),
+            copy_stream_waited: std::sync::atomic::AtomicU64::new(0),
             compute_tiles_waited: std::sync::atomic::AtomicU64::new(0),
             geo_tiles_copy_fence: std::sync::atomic::AtomicU64::new(0),
             stream_geo_tiles_waited: std::sync::atomic::AtomicU64::new(0),
@@ -27923,12 +28055,20 @@ impl Host {
         if should_route_tiles_async(true, async_copy_submit_on(), d3d12_debug()) {
             let wait_tiles_fence = self.tiles_sent.load(Ordering::Acquire);
             let wait_gfx_fence = self.signalled[crate::queues::GRAPHICS].load(Ordering::Acquire);
+            let wait_cmp_fence = self.signalled[crate::queues::COMPUTE].load(Ordering::Acquire);
+            let wait_stream_fence = if stream_copy_queue_on() {
+                self.stream_copy_queued.load(Ordering::Acquire)
+            } else {
+                0
+            };
             let signal_copy_val = self.copy_queued.fetch_add(1, Ordering::AcqRel) + 1;
             self.geo_tiles_copy_fence.fetch_max(signal_copy_val, Ordering::Release);
             enqueue_copy_job(CopyJob::FrameTiles {
                 ops,
                 wait_tiles_fence,
                 wait_gfx_fence,
+                wait_cmp_fence,
+                wait_stream_fence,
                 signal_copy_val,
             });
             return;
@@ -27948,20 +28088,38 @@ impl Host {
             }
         }
         let gfx_value = self.signalled[crate::queues::GRAPHICS].load(Ordering::Acquire);
-        if gfx_value > 0
-            && should_emit_queue_wait(
+        if gfx_value > self.copy_gfx_waited.load(Ordering::Relaxed) {
+            self.copy_gfx_waited.store(gfx_value, Ordering::Relaxed);
+            if should_emit_queue_wait(
                 d3d12_debug(),
                 fence_completed_value(&self.fences[crate::queues::GRAPHICS]),
                 gfx_value,
-            )
-            && let Err(e) = unsafe {
+            ) && let Err(e) = unsafe {
                 queue_wait(&self.copy_queue, &self.fences[crate::queues::GRAPHICS], gfx_value)
+            } {
+                fail(format_args!("the copy queue could not wait for graphics geometry readers ({e})"));
             }
-        {
-            fail(format_args!("the copy queue could not wait for graphics geometry readers ({e})"));
+        }
+        let cmp_value = self.signalled[crate::queues::COMPUTE].load(Ordering::Acquire);
+        if cmp_value > self.copy_cmp_waited.load(Ordering::Relaxed) {
+            self.copy_cmp_waited.store(cmp_value, Ordering::Relaxed);
+            if should_emit_queue_wait(
+                d3d12_debug(),
+                fence_completed_value(&self.fences[crate::queues::COMPUTE]),
+                cmp_value,
+            ) && let Err(e) = unsafe {
+                queue_wait(&self.copy_queue, &self.fences[crate::queues::COMPUTE], cmp_value)
+            } {
+                fail(format_args!("the copy queue could not wait for compute geometry readers ({e})"));
+            }
         }
         crate::submitzones::host(|| crate::sparse::update_ops(&self.copy_queue, &mut ops));
         COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub(crate) fn tiles_sent_value(&self) -> u64 {
+        self.tiles_sent.load(Ordering::Acquire)
     }
 
     /// A send mapped chunks of the pieces' buffers on the graphics queue

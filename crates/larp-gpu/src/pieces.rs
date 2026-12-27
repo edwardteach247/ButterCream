@@ -1036,6 +1036,10 @@ struct State {
     by_alias_object: crate::host::FastMap<usize, AliasView>,
     /// Reverse index from `master_address` -> aliased objects for O(aliases) pager eviction.
     aliases_by_master: crate::host::FastMap<u64, Vec<usize>>,
+    /// Phase 1: released pieces waiting for recorded-but-unsubmitted command lists
+    /// (`host::LIVE_LISTS`) live at release before promotion to `resting` with a
+    /// fresh submission fence (so recycled VA slots are never overwritten mid-list).
+    resting_lists: VecDeque<(u64, Rest)>,
     resting: VecDeque<(u64, Rest)>,
     next_id: u64,
     large_made: u64,
@@ -1486,6 +1490,90 @@ impl State {
         }
     }
 
+    /// Records a CPU fill over `[a, b)` inside `State`: invalidates overlapping
+    /// interval/content dedup masters, detects content-alias divergence on both
+    /// master ranges and alias backing ranges, and returns `(uploads, breaches)`.
+    fn take_filled(
+        &mut self,
+        a: usize,
+        b: usize,
+    ) -> (
+        Vec<(u64, u64, usize, usize, u64)>,
+        Vec<(Kind, u16, u32, usize, usize, bool)>,
+    ) {
+        // Mutable vertex-copy fills must never remain eligible as immutable dedup masters.
+        self.invalidate_masters_overlapping(a, b);
+        let mut breaches = Vec::new();
+        // Content aliases whose own backing chunk meets `[a, b)` diverge from their
+        // master's VRAM; unregister the master from `content_by_quick` and trip the canary.
+        for obj in self.alias_objects_meeting(a, b) {
+            let Some((master_addr, master_id, from, n)) = self.by_alias_object.get(&obj).map(|v| {
+                let from = a.max(v.system);
+                let to = b.min(v.system + v.used);
+                (v.master_address, v.master_id, from, to.saturating_sub(from))
+            }) else {
+                continue;
+            };
+            let info = self.pieces.get_mut(&master_addr).and_then(|p| {
+                if p.id != master_id {
+                    return None;
+                }
+                let prev_q = p.quick_sig;
+                p.quick_sig = 0;
+                p.content_hash = None;
+                Some((p.used, prev_q, p.kind, p.bind, p.alias_refs))
+            });
+            if let Some((pused, pqsig, pkind, pbind, palias)) = info {
+                if pqsig != 0 {
+                    self.unregister_content_master(pused, pqsig, master_addr, master_id);
+                }
+                breaches.push((pkind, pbind, palias, from, n, true));
+            }
+        }
+        let meeting = self.meeting(a, b);
+        let found = meeting
+            .into_iter()
+            .filter_map(|address| {
+                let has_content_alias = self.aliases_by_master.get(&address).is_some_and(|objs| {
+                    objs.iter()
+                        .any(|o| self.by_alias_object.get(o).is_some_and(|v| v.is_content_alias))
+                });
+                let (pid, pgen, pused, pqsig, pkind, pbind, palias) = {
+                    let p = self.pieces.get_mut(&address)?;
+                    let prev_gen = p.pager_block_gen;
+                    p.pager_block_gen = 0;
+                    let prev_q = p.quick_sig;
+                    p.quick_sig = 0;
+                    p.content_hash = None;
+                    #[cfg(feature = "diagnostics")]
+                    if p.bound {
+                        add(FILLED_BOUND, 1);
+                        p.bound = false;
+                    }
+                    (p.id, prev_gen, p.used, prev_q, p.kind, p.bind, p.alias_refs)
+                };
+                if pgen != 0 {
+                    self.unregister_master(pgen, address, pid);
+                }
+                if pqsig != 0 {
+                    self.unregister_content_master(pused, pqsig, address, pid);
+                }
+                let p = self.pieces.get(&address)?;
+                let from = a.max(p.system);
+                let to = b.min(p.system + p.used);
+                if to > from {
+                    if palias > 0 && has_content_alias {
+                        breaches.push((pkind, pbind, palias, from, to - from, false));
+                    }
+                    Some((address, p.id, from, to - from, (from - p.system) as u64))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        (found, breaches)
+    }
+
     fn has_alias_meeting(&self, a: usize, b: usize) -> bool {
         if a >= b || self.alias_by_system.is_empty() {
             return false;
@@ -1907,8 +1995,26 @@ impl State {
     }
 
     /// What waited for submissions that have now finished is free again.
+    /// Phase 1 promotes entries whose live-at-release command lists have all ended,
+    /// re-stamping them with a fresh submission fence (`SUBMIT_PRE_START` +
+    /// `pending_submit_runs`) so a just-submitted list finishes on GPU first.
     /// Returns detached buffers/spans so the caller drops them outside `STATE`.
     fn settle(&mut self) -> Vec<SettledDrop> {
+        if let Some(&(front_stamp, _)) = self.resting_lists.front()
+            && crate::host::live_lists_cleared_since(front_stamp)
+        {
+            let (raw_fence, _) = crate::host::piece_release_fence();
+            let fence = raw_fence.max(self.resting.back().map_or(0, |r| r.0));
+            while self
+                .resting_lists
+                .front()
+                .is_some_and(|&(stamp, _)| crate::host::live_lists_cleared_since(stamp))
+            {
+                if let Some((_, rest)) = self.resting_lists.pop_front() {
+                    self.resting.push_back((fence, rest));
+                }
+            }
+        }
         let finished = crate::host::submissions().1;
         let mut dropped = Vec::new();
         while self.resting.front().is_some_and(|r| r.0 <= finished) {
@@ -2069,11 +2175,16 @@ impl State {
         if self.by_object.get(&p.object) == Some(&address) {
             self.by_object.remove(&p.object);
         }
-        let started = crate::host::submissions().0;
+        let (fence, live_stamp) = crate::host::piece_release_fence();
         let own = self.buffers.get(&p.slot).is_some_and(|b| b.free.is_none());
         let rest = if own { Rest::Own(p.slot) } else { Rest::Units(p.slot, (p.offset / UNIT) as u32, (p.len / UNIT) as u32, p.span) };
-        self.resting.push_back((started, rest));
-        NEXT_REST.store(self.resting.front().map_or(u64::MAX, |r| r.0), Ordering::Release);
+        if live_stamp != 0 {
+            self.resting_lists.push_back((live_stamp, rest));
+        } else {
+            let monotone = fence.max(self.resting.back().map_or(0, |r| r.0));
+            self.resting.push_back((monotone, rest));
+            NEXT_REST.store(self.resting.front().map_or(u64::MAX, |r| r.0), Ordering::Release);
+        }
         Some((address, address + p.len.max(1), p.id))
     }
 }
@@ -2909,6 +3020,7 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
                         .pieces
                         .get(&address)
                         .is_some_and(|p| p.id == id && !p.written)
+                        && !s.has_alias_meeting(p_start, p_end)
                         && {
                             let meeting = s.meeting(p_start, p_end);
                             meeting.len() == 1 && meeting[0] == address
@@ -3601,38 +3713,26 @@ pub(crate) fn filled(system: usize, len: usize) {
         add(FILLS_NO_PIECE, 1);
         return;
     }
-    let found: Vec<(u64, u64, usize, usize, u64)> = {
+    let (found, breaches) = {
         let mut g = state_write();
         let Some(s) = g.as_mut() else { return };
-        // Mutable vertex-copy fills must never remain eligible as immutable dedup masters.
-        s.invalidate_masters_overlapping(a, b);
-        let meeting = s.meeting(a, b);
-        meeting
-            .into_iter()
-            .filter_map(|address| {
-                let (pid, pused, pqsig) = {
-                    let p = s.pieces.get_mut(&address)?;
-                    p.pager_block_gen = 0;
-                    let prev_q = p.quick_sig;
-                    p.quick_sig = 0;
-                    p.content_hash = None;
-                    #[cfg(feature = "diagnostics")]
-                    if p.bound {
-                        add(FILLED_BOUND, 1);
-                        p.bound = false;
-                    }
-                    (p.id, p.used, prev_q)
-                };
-                if pqsig != 0 {
-                    s.unregister_content_master(pused, pqsig, address, pid);
-                }
-                let p = s.pieces.get(&address)?;
-                let from = a.max(p.system);
-                let to = b.min(p.system + p.used);
-                (to > from).then(|| (address, p.id, from, to - from, (from - p.system) as u64))
-            })
-            .collect()
+        s.take_filled(a, b)
     };
+    for (pkind, pbind, palias, from, n_bytes, via_alias_system) in breaches {
+        let n = DEDUP_WRITTEN_CANARY.fetch_add(1, Relaxed) + 1;
+        if n == 1 || n.is_power_of_two() {
+            tracing::warn!(
+                n,
+                kind = ?pkind,
+                bind = format_args!("{pbind:#x}"),
+                alias_refs = palias,
+                from = format_args!("{from:#x}"),
+                bytes = n_bytes,
+                via_alias_system,
+                "pieces: CPU fill hit content-aliased piece (DEDUP_WRITTEN_CANARY)"
+            );
+        }
+    }
     if found.is_empty() {
         add(FILLS_NO_PIECE, 1);
     } else {
@@ -4416,7 +4516,7 @@ pub(crate) fn report(frames: f64) {
             s.pieces.values().map(|p| p.len).sum::<u64>(),
             s.buffers.values().filter(|b| b.free.is_some()).count(),
             s.buffers.values().filter(|b| b.free.is_none()).count(),
-            s.resting.len(),
+            s.resting.len() + s.resting_lists.len(),
         )
     });
     tracing::debug!(
@@ -4823,9 +4923,13 @@ mod tests {
             let mut g = table.write().unwrap();
             let s = g.as_mut().unwrap();
             assert!(s.pieces.is_empty() && s.by_object.is_empty() && s.by_system.is_empty());
-            assert_eq!(s.resting.len(), 1);
-            let (until, rest) = s.resting.front().unwrap();
-            assert!(*until >= started);
+            assert_eq!(s.resting.len() + s.resting_lists.len(), 1);
+            let rest = if let Some((until, rest)) = s.resting.front() {
+                assert!(*until >= started);
+                rest
+            } else {
+                &s.resting_lists.front().unwrap().1
+            };
             assert!(matches!(rest, Rest::Units(0, 1, 1, None)));
             insert_test_piece(s, UNIT, REACH, 32);
             s.pieces.get_mut(&UNIT).unwrap().id = UNIT + 1;
@@ -4839,6 +4943,27 @@ mod tests {
         assert_eq!(s.by_object.get(&(UNIT as usize)), Some(&UNIT));
         assert_eq!(s.meeting(REACH, REACH + 32), [UNIT]);
         assert_eq!(s.resting.len(), 1);
+    }
+
+    #[test]
+    fn release_waits_for_live_list_then_promotes_with_fresh_fence() {
+        let mut s = State::default();
+        insert_test_piece(&mut s, UNIT, REACH, 16);
+        let live = crate::host::test_live_list_begin();
+        assert!(s.release(UNIT).is_some());
+        // Held in `resting_lists` while any command list recorded before release is still live.
+        assert_eq!(s.resting_lists.len(), 1);
+        assert!(s.resting.is_empty());
+        let _ = s.settle();
+        assert_eq!(s.resting_lists.len(), 1);
+        assert!(s.resting.is_empty());
+        // Once the live list ends, `settle` promotes the entry into `resting` with a fresh fence.
+        crate::host::test_live_list_end(live);
+        let _ = s.settle();
+        assert!(s.resting_lists.is_empty());
+        // With no active GPU submissions in unit tests (`finished == started == 0`), the promoted
+        // entry immediately satisfies `fence <= finished` and settles cleanly.
+        assert!(s.resting.is_empty());
     }
 
     fn insert_placed_master(
@@ -5290,5 +5415,66 @@ mod tests {
         // Releasing the last interval alias frees the master cleanly.
         assert_eq!(s.detach_object(0xF101).map(|(a, _, id)| (a, id)), Some((0xA0000, 300)));
         assert!(s.pieces.is_empty());
+    }
+
+    #[test]
+    fn take_filled_unregisters_masters_and_flags_content_alias_breaches() {
+        let buf_a = vec![0x5Au8; 4096];
+        let buf_b = vec![0x5Au8; 4096];
+        let sys_a = buf_a.as_ptr() as usize;
+        let sys_b = buf_b.as_ptr() as usize;
+        let qa = quick_content_sig(sys_a, buf_a.len()).expect("quick a");
+        let ha = blake3_system(sys_a, buf_a.len()).expect("blake3 a");
+        let qb = quick_content_sig(sys_b, buf_b.len()).expect("quick b");
+        let hb = blake3_system(sys_b, buf_b.len()).expect("blake3 b");
+
+        // Case 1: fill hits a content alias's own backing range `[sys_b, sys_b + len)`.
+        let mut s = State::default();
+        insert_placed_master(&mut s, 0xB0000, 400, 0x1100, sys_a, buf_a.len(), 0x9, Kind::Placed, 70);
+        {
+            let p = s.pieces.get_mut(&0xB0000).unwrap();
+            p.quick_sig = qa.sig;
+            p.content_hash = Some(ha);
+        }
+        s.register_content_master(0xB0000, 400, buf_a.len(), qa.sig);
+        assert_eq!(
+            s.try_content_alias_with_hash(0x1101, 0x9, Kind::Placed, 71, sys_b, buf_b.len(), qb.sig, hb),
+            AliasAttempt::Hit(0xB0000)
+        );
+        assert!(s.has_alias_meeting(sys_b, sys_b + buf_b.len()));
+        let (found_b, breaches_b) = s.take_filled(sys_b, sys_b + 64);
+        assert!(found_b.is_empty());
+        assert_eq!(breaches_b.len(), 1);
+        assert!(breaches_b[0].5, "expected via_alias_system=true");
+        assert_eq!(s.pieces.get(&0xB0000).unwrap().quick_sig, 0);
+        assert!(s.content_by_quick.is_empty());
+
+        // Case 2: fill hits a master that still has a live content alias.
+        {
+            let p = s.pieces.get_mut(&0xB0000).unwrap();
+            p.quick_sig = qa.sig;
+            p.content_hash = Some(ha);
+        }
+        s.register_content_master(0xB0000, 400, buf_a.len(), qa.sig);
+        let (found_a, breaches_a) = s.take_filled(sys_a, sys_a + 128);
+        assert_eq!(found_a.len(), 1);
+        assert_eq!(breaches_a.len(), 1);
+        assert!(!breaches_a[0].5, "expected via_alias_system=false");
+        let p = s.pieces.get(&0xB0000).unwrap();
+        assert_eq!(p.pager_block_gen, 0);
+        assert_eq!(p.quick_sig, 0);
+        assert!(s.content_by_quick.is_empty());
+        assert!(s.masters_by_gen.is_empty());
+
+        // Case 3: fill hits a master with only a same-buffer interval alias -> no breach.
+        let mut s2 = State::default();
+        insert_placed_master(&mut s2, 0xC0000, 401, 0x1200, sys_a, buf_a.len(), 0x9, Kind::Placed, 80);
+        assert_eq!(s2.try_alias_from_master(0x1201, 0x9, 80, sys_a + 256, 512), Some(0xC0100));
+        assert!(!s2.has_alias_meeting(sys_a, sys_a + buf_a.len()));
+        let (found_i, breaches_i) = s2.take_filled(sys_a, sys_a + 512);
+        assert_eq!(found_i.len(), 1);
+        assert!(breaches_i.is_empty());
+        assert_eq!(s2.pieces.get(&0xC0000).unwrap().pager_block_gen, 0);
+        assert!(s2.masters_by_gen.is_empty());
     }
 }
