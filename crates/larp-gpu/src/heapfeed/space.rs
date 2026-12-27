@@ -7,15 +7,20 @@
 //! lasting world data copied to `DEFAULT` VRAM 64 KiB tiles ONLY at `clwb`,
 //! unbatched `92 B` draw records, and `turns::counts` / `FRAME_DONE`).
 //!
-//! Default ON on full-ReBAR (`GPUUploadHeapSupported`) GPUs (`NS3-4.4`,
-//! `LARP_CONTIGUOUS_GFX_HEAP=0` 1-release burn-in kill-switch). The mandatory
-//! 6-frame granule double-leave UAF guard (`left.get(&g) != Some(&since)`) and
+//! Hardware-tier auto-policy (`NS3-2.1` Bucket 3): default ON on `<= 10 GiB`
+//! full-ReBAR (`GPUUploadHeapSupported`) GPUs (e.g. 8 GB RTX 5060 / 5060 Ti:
+//! `+3.1%` FPS, `-285..-650 MiB` `card_pool`, `2.9×` CardWait, prevents 8 GB
+//! DLSS-RR PCIe-spill cliff) and default OFF on `> 10 GiB` GPUs (e.g. 12 GB
+//! RTX 3080 Ti: `+1.9 FPS` at P0 `maxfps` on flat `LARP_FED_HEAP_DIRECT=1`
+//! until `8.0.1` wires `lasting_diff` into `whole_lasting_copy`). Explicit
+//! `LARP_CONTIGUOUS_GFX_HEAP=1|0` always overrides. The mandatory 6-frame
+//! granule double-leave UAF guard (`left.get(&g) != Some(&since)`) and
 //! unmap-to-NULL-before-free invariant stay unconditionally active whenever
 //! [`GranuleTracker`] runs.
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap, VecDeque};
-use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering::{AcqRel, Acquire, Relaxed, Release, SeqCst}};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::{AcqRel, Acquire, Relaxed, Release, SeqCst}};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
@@ -695,28 +700,65 @@ pub(crate) fn maybe_log_contig_stage0(win: &ContiguousWindow, turns_snapshots: u
     );
 }
 
-/// `LARP_CONTIGUOUS_GFX_HEAP` (`FN2-MEM.3`, **opt-in** `=1`/`on`/`true`/`yes`,
-/// default OFF for `8.0.0` per Bucket-3 triage):
+/// Dedicated VRAM ceiling (`10 GiB`) for auto-enabling `LARP_CONTIGUOUS_GFX_HEAP`
+/// on full-ReBAR GPUs (`8 GB` RTX 5060 / 5060 Ti win `+3.1%` FPS & `-285..-650 MiB`
+/// `card_pool`, avoiding the 8 GB DLSS-RR PCIe-spill cliff; `> 10 GiB` GPUs stay
+/// on flat `LARP_FED_HEAP_DIRECT=1` for `+1.9 FPS` at P0 `maxfps` until `lasting_diff`
+/// wires into `whole_lasting_copy`).
+pub(crate) const CONTIGUOUS_AUTO_MAX_VRAM_BYTES: u64 = 10 << 30;
+
+/// Pure hardware-tier policy resolver for `LARP_CONTIGUOUS_GFX_HEAP`:
+/// - Explicit `=1|on|true|yes` -> enabled when `gpu_upload_supported`.
+/// - Explicit `=0|off|false|no` -> disabled.
+/// - Unset / `auto` -> enabled on `<= 10 GiB` full-ReBAR GPUs, disabled on `> 10 GiB`.
+#[inline]
+pub(crate) fn resolve_contiguous_heap_policy(
+    val: Option<&str>,
+    adapter_vram_bytes: u64,
+    gpu_upload_supported: bool,
+) -> bool {
+    if !gpu_upload_supported {
+        return false;
+    }
+    match val.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("1" | "on" | "true" | "yes") => true,
+        Some("0" | "off" | "false" | "no") => false,
+        _ => adapter_vram_bytes > 0 && adapter_vram_bytes <= CONTIGUOUS_AUTO_MAX_VRAM_BYTES,
+    }
+}
+
+/// `LARP_CONTIGUOUS_GFX_HEAP` (`FN2-MEM.3`, **hardware-tier auto-policy** for `8.0.0`):
 /// enables the contiguous 4 GiB `CreateReservedResource` `120 MiB ReBAR / 100 MiB
-/// cached-RAM clwb/turns` graphics heap split (non-ReBAR GPUs automatically fall
-/// back inside [`ContiguousWindow::create`] when `!host.gpu_upload_supported()`).
-/// Kept opt-in until `lasting_diff` wires into `whole_lasting_copy` (currently
-/// `Turns` copies full `12.28 MiB` `LASTING` synchronously every frame = `-1.9 FPS`
-/// at P0 `maxfps` vs flat `LARP_FED_HEAP_DIRECT=1` `CreateCommittedResource`).
+/// cached-RAM clwb/turns` graphics heap split on `<= 10 GiB` full-ReBAR GPUs by
+/// default (`8 GB` Blackwell `+3.1%` FPS, `-285..-650 MiB` `card_pool`), while
+/// keeping `> 10 GiB` GPUs on flat `LARP_FED_HEAP_DIRECT=1` (`+1.9 FPS` P0 `maxfps`).
+/// Explicit `=1` / `=0` always overrides. Does not latch before `Host` initializes.
 pub fn contiguous_gfx_heap_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
+    if let Some(&on) = ON.get() {
+        return on;
+    }
+    let Some(host) = crate::host::host_if_initialized() else {
+        return resolve_contiguous_heap_policy(
+            std::env::var("LARP_CONTIGUOUS_GFX_HEAP").ok().as_deref(),
+            0,
+            true,
+        );
+    };
+    let vram = host.adapter_memory();
+    let rebar = host.gpu_upload_supported();
     *ON.get_or_init(|| {
-        let on = parse_contiguous_heap_env(std::env::var("LARP_CONTIGUOUS_GFX_HEAP").ok().as_deref());
+        let raw = std::env::var("LARP_CONTIGUOUS_GFX_HEAP").ok();
+        let on = resolve_contiguous_heap_policy(raw.as_deref(), vram, rebar);
         tracing::info!(
             on,
-            "heapfeed: contiguous 4 GiB CreateReservedResource 120/100 MiB split (LARP_CONTIGUOUS_GFX_HEAP; opt-in =1, default OFF for 8.0.0)"
+            vram_mb = vram >> 20,
+            gpu_upload_supported = rebar,
+            env_override = raw.as_deref().unwrap_or("auto"),
+            "heapfeed: contiguous 4 GiB CreateReservedResource 120/100 MiB split (LARP_CONTIGUOUS_GFX_HEAP; auto ON <=10GiB ReBAR, OFF >10GiB, =1/=0 override)"
         );
         on
     })
-}
-
-fn parse_contiguous_heap_env(val: Option<&str>) -> bool {
-    val.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
 }
 
 /// Hard safety boundary check guaranteeing `[from, to)` stays strictly inside
@@ -2517,17 +2559,27 @@ mod tests {
         assert!(!validate_rebar_bounds(start, rebar, start as usize, start as usize));
         assert!(!validate_rebar_bounds(start, rebar, start as usize - 64, start as usize + 64));
 
-        // `LARP_CONTIGUOUS_GFX_HEAP` defaults OFF (opt-in `=1`/`on`/`true`/`yes` for 8.0.0).
-        assert!(!parse_contiguous_heap_env(None));
-        assert!(!parse_contiguous_heap_env(Some("")));
-        assert!(parse_contiguous_heap_env(Some("1")));
-        assert!(parse_contiguous_heap_env(Some("on")));
-        assert!(parse_contiguous_heap_env(Some("true")));
-        assert!(parse_contiguous_heap_env(Some("yes")));
-        assert!(!parse_contiguous_heap_env(Some("0")));
-        assert!(!parse_contiguous_heap_env(Some("off")));
-        assert!(!parse_contiguous_heap_env(Some("false")));
-        assert!(!parse_contiguous_heap_env(Some("no")));
+        // `LARP_CONTIGUOUS_GFX_HEAP` hardware-tier auto-policy:
+        // - <= 10 GiB full-ReBAR (e.g. 8 GB Blackwell): auto ON, =0 disables.
+        // - > 10 GiB (e.g. 12 GB RTX 3080 Ti): auto OFF, =1 enables.
+        // - Non-ReBAR: always OFF even if =1.
+        const GIB: u64 = 1 << 30;
+        assert!(resolve_contiguous_heap_policy(None, 8 * GIB, true));
+        assert!(resolve_contiguous_heap_policy(Some(""), 8 * GIB, true));
+        assert!(resolve_contiguous_heap_policy(Some("auto"), 10 * GIB, true));
+        assert!(!resolve_contiguous_heap_policy(Some("0"), 8 * GIB, true));
+        assert!(!resolve_contiguous_heap_policy(Some("off"), 8 * GIB, true));
+        assert!(!resolve_contiguous_heap_policy(Some("false"), 8 * GIB, true));
+        assert!(!resolve_contiguous_heap_policy(Some("no"), 8 * GIB, true));
+        assert!(!resolve_contiguous_heap_policy(None, 12 * GIB, true));
+        assert!(!resolve_contiguous_heap_policy(Some("auto"), 16 * GIB, true));
+        assert!(resolve_contiguous_heap_policy(Some("1"), 12 * GIB, true));
+        assert!(resolve_contiguous_heap_policy(Some("on"), 12 * GIB, true));
+        assert!(resolve_contiguous_heap_policy(Some("true"), 12 * GIB, true));
+        assert!(resolve_contiguous_heap_policy(Some("yes"), 12 * GIB, true));
+        assert!(!resolve_contiguous_heap_policy(None, 8 * GIB, false));
+        assert!(!resolve_contiguous_heap_policy(Some("1"), 8 * GIB, false));
+        assert!(!resolve_contiguous_heap_policy(None, 0, true));
     }
 
     #[test]
