@@ -8291,7 +8291,45 @@ struct Standing {
     ready_source: Option<BuildSource>,
     refit_lease: bool,
     prebuilt_leased: bool,
-    reusable: Option<(BlockRange, Option<Arc<Span>>)>,
+    /// `(block_range, prior_placed_size, prior_sparse_span)` for standing non-leased entries
+    /// whose `BlockRange` is still live at `dest` (valid for TLASes, full BLAS rebuilds, and updates).
+    reusable: Option<(BlockRange, u64, Option<Arc<Span>>)>,
+}
+
+/// Pure classifier deciding whether a `built()` job can reuse its standing `MAP[dest]`
+/// placement without re-probing `range_at(dest)` (which locks the title BVH arena and `BLOCKS`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StandingReuse {
+    /// Standing `(BlockRange, Option<Arc<Span>>)` already covers `need` bytes directly.
+    Exact,
+    /// Standing `BlockRange` covers `need`, but a larger sparse `Span` must be mapped.
+    NeedsSparseSpan,
+    /// Must probe `range_at(dest)` via `placed()` (or prior same-dest / cached static BLAS).
+    Probe,
+}
+
+#[inline]
+fn classify_standing_reuse(
+    has_prior_same_dest: bool,
+    has_built_key: bool,
+    need: u64,
+    block_range: Option<u64>,
+    prior_size: u64,
+    is_sparse: bool,
+    has_span: bool,
+) -> StandingReuse {
+    if has_prior_same_dest || has_built_key || need == 0 {
+        return StandingReuse::Probe;
+    }
+    let Some(range) = block_range.filter(|&r| r > 0 && need <= r) else {
+        return StandingReuse::Probe;
+    };
+    let _ = range;
+    if !is_sparse || (has_span && need <= prior_size) {
+        StandingReuse::Exact
+    } else {
+        StandingReuse::NeedsSparseSpan
+    }
 }
 
 /// Returns `true` when an already-validated standing title `BlockRange` proves `Refit::Title`
@@ -8331,7 +8369,7 @@ fn refit_route(
             false,
             st.prebuilt_leased,
             updating,
-            st.reusable.as_ref().map(|(b, _)| b.range),
+            st.reusable.as_ref().map(|(b, _, _)| b.range),
             need,
         ) {
             return (Refit::Title, None);
@@ -8440,27 +8478,32 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
         false,
         WAIT_BUILT,
     );
-    // Pre-fetch standing-structure metadata (including `refit_route` flags) for update jobs
-    // (`flags & 0x20`) under ONE short `map_read()` scope so `MAP` is NEVER held across
-    // `job_from_header`, `placed` (takes title arena locks), `title_scratch`, or `record`,
-    // and `refit_route` / refused-update accounting never re-acquire `map_read()`.
-    let any_update = raw_descs.iter().any(|w| u64_w(w, 0) != 0 && (w[3] & 0x20) != 0);
-    let mut standing_infos: Vec<Option<Standing>> = if any_update {
+    // Advance fading retirement at most once per `built()` batch (1-ns fast path when empty).
+    fading_advance_if_new_frame(crate::frame::current());
+    // Pre-fetch standing-structure metadata for ALL non-zero `dest` entries (TLASes, full BLAS
+    // rebuilds, and `flags & 0x20` updates) under ONE short `map_read()` scope so `MAP` is NEVER
+    // held across `job_from_header`, `placed` (takes title arena locks), `title_scratch`, or
+    // `record`, and live in-place rebuilds reuse their standing `BlockRange` without locking the
+    // title BVH arena or `Sparse::span` on every frame.
+    let any_dest = raw_descs.iter().any(|w| u64_w(w, 0) != 0);
+    let mut standing_infos: Vec<Option<Standing>> = if any_dest {
         let mut infos = take_standing_scratch();
         infos.reserve(n);
         let guard = map_read();
         let m = guard.as_ref();
         for w in raw_descs {
             let dest = u64_w(w, 0);
-            if dest == 0 || (w[3] & 0x20) == 0 {
+            if dest == 0 {
                 infos.push(None);
                 continue;
             }
+            let is_update = (w[3] & 0x20) != 0;
             infos.push(m.and_then(|m| m.get(&dest)).map(|s| {
-                let ready_source = structure_refit_ready(&s.abandoned).then(|| BuildSource::from(s));
+                let ready_source =
+                    (is_update && structure_refit_ready(&s.abandoned)).then(|| BuildSource::from(s));
                 let reusable = (!s.refit_lease
-                    && ready_source.is_some()
                     && s.lease.is_none()
+                    && s.block_range > 0
                     && s.block_range >= s.size)
                     .then(|| {
                         (
@@ -8469,6 +8512,7 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
                                 range: s.block_range,
                                 sparse: s.sparse_loc.clone(),
                             },
+                            s.size,
                             s.span.clone(),
                         )
                     });
@@ -8513,7 +8557,9 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
     let mut copies_buf = take_copies_buf();
     let mut raw_geoms = take_geom_scratch();
     let mut key_xforms = if built_caching { take_key_xforms_scratch() } else { Vec::new() };
-    let mut built_packed_ib: Option<PackedIbCache> = None;
+    // Share the per-batch packed-IB cache across multi-job batches (including dynamic/updatable
+    // BLASes that bypass `built_caching`), avoiding redundant format-53 reads within the batch.
+    let mut built_packed_ib: Option<PackedIbCache> = (n > 1).then(take_packed_ib_scratch);
     for (i, w) in raw_descs.iter().enumerate() {
         if let Some(next) = raw_descs.get(i + 4)
             && u64_w(next, 0) != 0
@@ -8580,13 +8626,10 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
         {
             wait_async_record_top(WAIT_BUILT);
             reuse(dest, hit, None);
+            drop_later_standing(&mut standing_infos, dest, i + 1);
             continue;
         }
-        let mut standing = if (w[3] & 0x20) != 0 {
-            standing_infos.get_mut(i).and_then(Option::take)
-        } else {
-            None
-        };
+        let mut standing = standing_infos.get_mut(i).and_then(Option::take);
         let (geom_src, pre_xf): (GeomSource<'_>, &[(u32, [u32; 12])]) = match pre_geom_len {
             Some(gn) => (GeomSource::PreRead(&raw_geoms[..gn]), &key_xforms[..]),
             None => (GeomSource::Unread(&mut raw_geoms), &[]),
@@ -8648,16 +8691,32 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
                     Refit::Title => {}
                 }
             }
+            let reuse_kind = match standing.as_ref().and_then(|st| st.reusable.as_ref()) {
+                Some((blk, old_size, sp)) => classify_standing_reuse(
+                    has_prior_same_dest,
+                    built_key.is_some(),
+                    need,
+                    Some(blk.range),
+                    *old_size,
+                    blk.sparse.is_some(),
+                    sp.is_some(),
+                ),
+                None => StandingReuse::Probe,
+            };
             let (block, span, placed_bytes) = if built_key.is_some() {
                 // Static cacheable `built()` BLAS (`W8C-4` #19): build into a layer-owned
                 // `SLABS` `Lease` (`job.block = None`) rather than the title's BVH arena so
                 // `rt::cache` aliases remain 100% immune if the title frees/overwrites `dest`.
                 (None, None, 0)
-            } else if plan.updating()
-                && !has_prior_same_dest
-                && let Some((blk, sp)) = standing.as_mut().and_then(|st| st.reusable.take())
+            } else if reuse_kind == StandingReuse::Exact
+                && let Some((blk, old_size, sp)) = standing.as_mut().and_then(|st| st.reusable.take())
             {
-                opt::note_kept_hit();
+                if plan.updating() {
+                    opt::note_kept_hit();
+                }
+                if need > old_size {
+                    fading_on_alloc(dest, need);
+                }
                 (Some(blk), sp, need)
             } else {
                 let what = match (plan.updating(), job.flags & 0x20 != 0) {
@@ -8665,9 +8724,25 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
                     (_, true) => "an incompatible update, a full build",
                     _ => "a build",
                 };
-                let placed_res = match probed_block {
-                    Some(block) => placed_from_block(dest, block, need, what),
-                    None => placed(dest, need, what),
+                let placed_res = if reuse_kind == StandingReuse::NeedsSparseSpan
+                    && let Some((blk, _, _)) = standing.as_mut().and_then(|st| st.reusable.take())
+                {
+                    let res = placed_from_block(dest, Some(blk), need, what);
+                    if res.is_some() {
+                        fading_on_alloc(dest, need);
+                    }
+                    res
+                } else {
+                    match probed_block {
+                        Some(block) => {
+                            let res = placed_from_block(dest, block, need, what);
+                            if res.is_some() {
+                                fading_on_alloc(dest, need);
+                            }
+                            res
+                        }
+                        None => placed(dest, need, what),
+                    }
                 };
                 let Some((blk, sp)) = placed_res else {
                     if keep_update {
@@ -8757,7 +8832,7 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
         put_key_xforms_scratch(key_xforms);
     }
     put_geom_scratch(raw_geoms);
-    if any_update {
+    if any_dest {
         put_standing_scratch(standing_infos);
     }
     if let Some(map) = seen_dests {
@@ -12200,12 +12275,11 @@ fn geometry_from_words_core(
                 // buffer's piece is counted.
                 #[cfg(feature = "diagnostics")]
                 crate::pieces::header(header, vb);
-                match crate::pieces::header_readable(header, HEADER) {
-                    Some(true) => {}
-                    Some(false) => return Err(Refusal::Header),
-                    None => {
-                        read::<[u32; 8]>(crate::pieces::readable(header, HEADER, crate::pieces::Reader::Header))
-                            .ok_or(Refusal::Header)?;
+                match crate::pieces::resolve_header(header, HEADER) {
+                    crate::pieces::HeaderProbe::ValidDecommitted => {}
+                    crate::pieces::HeaderProbe::OutOfBounds => return Err(Refusal::Header),
+                    crate::pieces::HeaderProbe::ReadAt(addr) => {
+                        read::<[u32; 8]>(addr).ok_or(Refusal::Header)?;
                     }
                 }
                 let hit = find_shadow(copies, shadow_cache.as_deref_mut(), header, HEADER + len)?;
@@ -20823,6 +20897,22 @@ mod live_parts_tests {
         assert!(!refit_can_skip_range_probe(false, false, true, Some(2048), 4096));
         assert!(!refit_can_skip_range_probe(false, false, true, Some(0), 0));
         assert!(!refit_can_skip_range_probe(false, false, true, None, 4096));
+
+        // Standing placement reuse for TLASes & full BLAS rebuilds (`NS3-4.2`).
+        use super::{StandingReuse, classify_standing_reuse};
+        // Non-sparse standing block covering `need` reuses directly with zero arena/span lock.
+        assert_eq!(classify_standing_reuse(false, false, 4096, Some(8192), 2048, false, false), StandingReuse::Exact);
+        // Sparse standing block with existing span >= need reuses directly.
+        assert_eq!(classify_standing_reuse(false, false, 4096, Some(8192), 4096, true, true), StandingReuse::Exact);
+        // Sparse standing block growing within block_range skips `range_at` but maps larger span.
+        assert_eq!(classify_standing_reuse(false, false, 6144, Some(8192), 4096, true, true), StandingReuse::NeedsSparseSpan);
+        assert_eq!(classify_standing_reuse(false, false, 4096, Some(8192), 4096, true, false), StandingReuse::NeedsSparseSpan);
+        // Oversize, prior same-dest, static built-key, or zero need fall back to `Probe`.
+        assert_eq!(classify_standing_reuse(false, false, 16384, Some(8192), 4096, false, false), StandingReuse::Probe);
+        assert_eq!(classify_standing_reuse(true, false, 4096, Some(8192), 4096, false, false), StandingReuse::Probe);
+        assert_eq!(classify_standing_reuse(false, true, 4096, Some(8192), 4096, false, false), StandingReuse::Probe);
+        assert_eq!(classify_standing_reuse(false, false, 0, Some(8192), 4096, false, false), StandingReuse::Probe);
+        assert_eq!(classify_standing_reuse(false, false, 4096, None, 4096, false, false), StandingReuse::Probe);
     }
 
     #[test]

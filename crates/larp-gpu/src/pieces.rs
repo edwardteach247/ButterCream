@@ -1290,10 +1290,10 @@ fn tls_put_piece(found: PieceTlsEntry, epoch: u64) {
 }
 
 #[inline]
-fn lookup_piece_cached(at: u64) -> Option<PieceTlsEntry> {
+fn lookup_piece_cached_with_epoch(at: u64) -> Option<(PieceTlsEntry, u64)> {
     let epoch = PIECES_GEN.load(Ordering::Acquire);
     if let Some(hit) = tls_get_piece(at, epoch) {
-        return Some(hit);
+        return Some((hit, epoch));
     }
     let found = {
         let g = state_read();
@@ -1308,10 +1308,16 @@ fn lookup_piece_cached(at: u64) -> Option<PieceTlsEntry> {
             decommitted: u8::from(p.decommitted),
         }
     };
-    if PIECES_GEN.load(Ordering::Acquire) == epoch {
+    let cur = PIECES_GEN.load(Ordering::Acquire);
+    if cur == epoch {
         tls_put_piece(found, epoch);
     }
-    Some(found)
+    Some((found, cur))
+}
+
+#[inline]
+fn lookup_piece_cached(at: u64) -> Option<PieceTlsEntry> {
+    lookup_piece_cached_with_epoch(at).map(|(e, _)| e)
 }
 
 /// The host copy object of each slot (an own buffer's in each of its
@@ -3629,6 +3635,8 @@ pub(crate) fn filled(system: usize, len: usize) {
     };
     if found.is_empty() {
         add(FILLS_NO_PIECE, 1);
+    } else {
+        PIECES_GEN.fetch_add(1, Ordering::Release);
     }
     for (address, id, from, n, at) in found {
         go_up(address, id, from, n, Some(at), true);
@@ -3849,23 +3857,63 @@ pub(crate) fn readable(at: u64, len: u64, reader: Reader) -> u64 {
     sys
 }
 
-/// Fast bounds validation for RT quantised vertex headers (`rt.rs`) on
-/// soft-decommitted `Kind::Placed` pieces so verifying readability never
-/// faults on reclaimed CPU backing pages. Returns `Some(true)` if `[at, at+len)`
-/// is covered by a live soft-decommitted piece, `Some(false)` if out of bounds,
-/// or `None` to fall back to the normal CPU probe.
-pub(crate) fn header_readable(at: u64, len: u64) -> Option<bool> {
+/// Result of a single-lookup quantised RT vertex header probe (`NS3-4.2`),
+/// combining soft-decommitted bounds validation and live system-copy translation
+/// so `rt::geometry_from_words_core` never performs two piece lookups per VB.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HeaderProbe {
+    ValidDecommitted,
+    OutOfBounds,
+    ReadAt(u64),
+}
+
+/// Resolves an RT quantised vertex header `[at, at + len)` in a single `pieces` lookup.
+#[inline]
+pub(crate) fn resolve_header(at: u64, len: u64) -> HeaderProbe {
     if !holds(at, len) {
-        return None;
+        return HeaderProbe::ReadAt(at);
     }
-    let e = lookup_piece_cached(at)?;
+    let Some(e) = lookup_piece_cached(at) else {
+        add(READ_NO_PIECE, 1);
+        return HeaderProbe::ReadAt(at);
+    };
+    add(READS + Reader::Header as usize, 1);
     if e.decommitted != 0 {
-        add(READS + Reader::Header as usize, 1);
-        return Some((at - e.addr).saturating_add(len) <= e.used);
+        return if (at - e.addr).saturating_add(len) <= e.used {
+            HeaderProbe::ValidDecommitted
+        } else {
+            HeaderProbe::OutOfBounds
+        };
+    }
+    if e.written != 0 {
+        add(READS_WRITTEN + Reader::Header as usize, 1);
     }
     let sys = e.system + (at - e.addr);
     crate::pager::mark_page_cpu_read(sys as usize, len.max(1) as usize);
-    None
+    HeaderProbe::ReadAt(sys)
+}
+
+/// Resolves a packed index buffer address for `bvh::inspect_packed_indices`, returning
+/// `(readable_addr, immutable_piece_epoch)` where `Some(epoch)` is returned strictly
+/// for live, unwritten, non-decommitted `pieces` entries (invalidated by `PIECES_GEN`
+/// on any release, `filled()`, or `gpu_written()`).
+#[inline]
+pub(crate) fn readable_packed_indices(at: u64, len: u64) -> (u64, Option<u64>) {
+    if !holds(at, len) {
+        return (at, None);
+    }
+    let Some((e, epoch)) = lookup_piece_cached_with_epoch(at) else {
+        add(READ_NO_PIECE, 1);
+        return (at, None);
+    };
+    add(READS + Reader::PackedIndices as usize, 1);
+    if e.written != 0 {
+        add(READS_WRITTEN + Reader::PackedIndices as usize, 1);
+    }
+    let sys = e.system + (at - e.addr);
+    crate::pager::mark_page_cpu_read(sys as usize, len.max(1) as usize);
+    let cache_epoch = (e.written == 0 && e.decommitted == 0).then_some(epoch);
+    (sys, cache_epoch)
 }
 
 /// [`readable`] for a piece no program was declared to write: None for

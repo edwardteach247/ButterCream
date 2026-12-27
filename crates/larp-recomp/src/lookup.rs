@@ -1693,7 +1693,8 @@ pub(crate) unsafe fn apply(base: usize, size: usize, pool: &mut super::DetourPoo
 
 const RT_SWISS_GROUP_BYTES: usize = 0x790;
 const RT_SWISS_ENTRY_BYTES: usize = 0x78;
-const RT_SWISS_CACHE_LEN: usize = 256;
+const RT_SWISS_CACHE_LEN: usize = 1024;
+const RT_SWISS_CACHE_SHIFT: u32 = 64 - RT_SWISS_CACHE_LEN.trailing_zeros();
 
 #[derive(Clone, Copy)]
 struct RtSwissCacheEntry {
@@ -1714,7 +1715,7 @@ thread_local! {
 #[inline(always)]
 fn rt_swiss_cache_idx(groups: usize, key: u64) -> usize {
     let h = (key ^ (key >> 27) ^ ((groups as u64) >> 4)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-    ((h >> 56) as usize) & (RT_SWISS_CACHE_LEN - 1)
+    ((h >> RT_SWISS_CACHE_SHIFT) as usize) & (RT_SWISS_CACHE_LEN - 1)
 }
 
 #[inline(always)]
@@ -2695,5 +2696,17 @@ mod tests {
             );
             assert_eq!(out[16], 1); // re-inserted safely!
         }
+
+        // Verify 1024-entry RT SwissTable TLS cache spans all 10 bits cleanly.
+        assert_eq!(RT_SWISS_CACHE_LEN, 1024);
+        let mut seen_high = false;
+        for k in 0..2048u64 {
+            let idx = rt_swiss_cache_idx(0x1000_0000, k.wrapping_mul(0x1234_5678_9ABC_DEF1));
+            assert!(idx < RT_SWISS_CACHE_LEN);
+            if idx >= 512 {
+                seen_high = true;
+            }
+        }
+        assert!(seen_high, "10-bit cache index must address upper half of 1024-slot table");
     }
 }

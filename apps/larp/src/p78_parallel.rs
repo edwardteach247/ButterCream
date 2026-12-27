@@ -528,6 +528,8 @@ fn span_within_rel32(from_base: usize, from_len: usize, to_base: usize, to_len: 
 
 /// Called by Worker 0 right at `title+0x3265E57` (end of `b0`'s main loop, BEFORE running
 /// `b0`'s epilogue) to guarantee Workers 1..3 have finished appending all `b0` instances.
+/// Clears `B0_SLICED_ACTIVE` once all workers have reported done so the post-`w0_entry`
+/// defensive call in `p78_hook_3261fd0_entry` exits in 1 ns without opening a duplicate zone.
 extern "win64" fn p78_w0_join_b0_slices() {
     if !B0_SLICED_ACTIVE.load(Ordering::Acquire) {
         return;
@@ -540,6 +542,17 @@ extern "win64" fn p78_w0_join_b0_slices() {
         JOIN_SPIN_ITERS,
         Some(&W0_JOIN_PARKED),
     );
+    B0_SLICED_ACTIVE.store(false, Ordering::Release);
+}
+
+/// Adaptive hysteresis tracking whether `buckets[1]` met `MIN_SLICE_ITEMS` on the prior frame.
+/// Prevents 3 `ABOVE_NORMAL` `larp-p78-1..3` workers from spinning 6,144 `pause` iterations
+/// (~150 us × 3 P-cores) after `b0` when `b1` runs unsliced (`total < MIN_SLICE_ITEMS`).
+static LAST_B1_WAS_SLICED: AtomicBool = AtomicBool::new(false);
+
+#[inline]
+const fn expect_sliced_followup(bidx: usize, last_b1_sliced: bool) -> bool {
+    bidx == 0 && last_b1_sliced
 }
 
 /// Emits a zero-RFO-bounce TTAS spinlock + `movzx eax, word ptr [bss_647a]` stub (`NS3-4.2`)
@@ -2555,6 +2568,9 @@ extern "system" fn p78_hook_3261fd0_entry(bucket: usize) -> u64 {
         )
     };
     let total = n0.saturating_add(n1);
+    if bidx == 1 {
+        LAST_B1_WAS_SLICED.store(total >= MIN_SLICE_ITEMS, Ordering::Relaxed);
+    }
 
     let bypass_key = if bypass_on {
         let snap = snapshot_upstream_meta();
@@ -2752,7 +2768,10 @@ extern "system" fn p78_hook_3261fd0_entry(bucket: usize) -> u64 {
     }
     B0_SLICES_DONE.store(0, Ordering::Relaxed);
     B0_SLICED_ACTIVE.store(true, Ordering::Release);
-    DISPATCH_EXPECT_FOLLOWUP.store(bidx == 0, Ordering::Relaxed);
+    DISPATCH_EXPECT_FOLLOWUP.store(
+        expect_sliced_followup(bidx, LAST_B1_WAS_SLICED.load(Ordering::Relaxed)),
+        Ordering::Relaxed,
+    );
     DISPATCH_BUCKET_B0.store(bucket, Ordering::Release);
 
     // `SeqCst` pairs with `WORKERS_PARKED.fetch_add(1, SeqCst)` in `worker_loop` so
@@ -5395,10 +5414,24 @@ mod upstream_soa_tests {
         assert!(snapshot_tap_needed(false, true, false));
         assert!(snapshot_tap_needed(true, false, false));
 
-        // Bucket-aware worker spin keeps workers hot across `b0 -> b1` and parks fast after `b1/b2`.
+        // Bucket-aware worker spin keeps workers hot across `b0 -> b1` only when `b1` actually
+        // sliced, avoiding ~150 us × 3 P-core busy-spin waste when `b1 < MIN_SLICE_ITEMS`.
         assert_eq!(worker_wait_spin_budget(true), WORKER_FOLLOWUP_SPIN_ITERS);
         assert_eq!(worker_wait_spin_budget(false), WORKER_IDLE_SPIN_ITERS);
         assert!(WORKER_FOLLOWUP_SPIN_ITERS > WORKER_IDLE_SPIN_ITERS);
+        assert!(expect_sliced_followup(0, true));
+        assert!(!expect_sliced_followup(0, false));
+        assert!(!expect_sliced_followup(1, true));
+        assert!(!expect_sliced_followup(2, true));
+
+        // `p78_w0_join_b0_slices` clears `B0_SLICED_ACTIVE` once workers are done so the
+        // post-`w0_entry` defensive join is an immediate idempotent no-op.
+        B0_SLICES_DONE.store(EXPECTED_SLICE_WORKERS, Ordering::Release);
+        B0_SLICED_ACTIVE.store(true, Ordering::Release);
+        p78_w0_join_b0_slices();
+        assert!(!B0_SLICED_ACTIVE.load(Ordering::Acquire));
+        p78_w0_join_b0_slices();
+        assert!(!B0_SLICED_ACTIVE.load(Ordering::Acquire));
 
         // `P78RtVis` resolves via `TitleDb::retail_1_0_2_1()` to `R_MAIN_START` (0 raw RVAs).
         assert_eq!(

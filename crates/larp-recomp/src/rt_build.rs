@@ -208,15 +208,15 @@ fn should_attempt_indirect_batch(tail_len: usize) -> bool {
     tail_len >= MIN_INDIRECT_TAIL
 }
 
-/// Ordered same-PSO run batcher shared by Loop 1 and Loop 5 (`GPU-2d`).
-/// Splits runs immediately on PSO change or `ran_slow` flush so memory and
-/// command-list ordering match the unbatched loop verbatim.
+/// Ordered same-PSO run batcher retained for unit tests; Loop 1 uses [`RtBuildPsoGroupBatcher`].
+#[cfg(test)]
 struct RtBuildBatcher<'a> {
     pso: usize,
     items: &'a mut Vec<RtBuildDispatchItem>,
     tail: &'a mut Vec<RtBuildDispatchItem>,
 }
 
+#[cfg(test)]
 impl<'a> RtBuildBatcher<'a> {
     #[inline]
     fn new(items: &'a mut Vec<RtBuildDispatchItem>, tail: &'a mut Vec<RtBuildDispatchItem>) -> Self {
@@ -251,6 +251,96 @@ impl<'a> RtBuildBatcher<'a> {
             flush(self.pso, self.items, self.tail);
             self.items.clear();
         }
+    }
+}
+
+#[derive(Default)]
+struct PsoBucket {
+    pso: usize,
+    items: Vec<RtBuildDispatchItem>,
+}
+
+/// PSO-grouped zero-steady-state-allocation batcher for Loop 1 (`NS3-4.2`).
+///
+/// Non-`ran_slow` Loop 1 items write disjoint `[prefix_sum .. prefix_sum + r8d)` slices of the
+/// same bound output buffer with zero intervening UAV barriers, so grouping dispatches by PSO
+/// between `ran_slow` barriers is 100% commutative on the GPU while collapsing ~11-15 fragmented
+/// PSO switches / singleton direct dispatches into 2-4 large `ExecuteIndirect` batches.
+///
+/// On `flush`, the bucket owning the chronologically last pushed item is emitted LAST so the
+/// title context's final active PSO and root-constant shadow buffer match the sequential loop
+/// verbatim.
+struct RtBuildPsoGroupBatcher<'a> {
+    buckets: &'a mut Vec<PsoBucket>,
+    tail: &'a mut Vec<RtBuildDispatchItem>,
+    active: usize,
+    last_bucket: usize,
+}
+
+impl<'a> RtBuildPsoGroupBatcher<'a> {
+    #[inline]
+    fn new(buckets: &'a mut Vec<PsoBucket>, tail: &'a mut Vec<RtBuildDispatchItem>) -> Self {
+        tail.clear();
+        Self {
+            buckets,
+            tail,
+            active: 0,
+            last_bucket: 0,
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, pso: usize, item: RtBuildDispatchItem) {
+        if self.active > 0 && self.buckets[self.last_bucket].pso == pso {
+            self.buckets[self.last_bucket].items.push(item);
+            return;
+        }
+        for i in 0..self.active {
+            if self.buckets[i].pso == pso {
+                self.buckets[i].items.push(item);
+                self.last_bucket = i;
+                return;
+            }
+        }
+        let idx = self.active;
+        if idx < self.buckets.len() {
+            self.buckets[idx].pso = pso;
+            self.buckets[idx].items.clear();
+            self.buckets[idx].items.push(item);
+        } else {
+            let mut items = Vec::with_capacity(32);
+            items.push(item);
+            self.buckets.push(PsoBucket { pso, items });
+        }
+        self.active = idx + 1;
+        self.last_bucket = idx;
+    }
+
+    #[inline]
+    fn flush(
+        &mut self,
+        mut emit: impl FnMut(usize, &[RtBuildDispatchItem], &mut Vec<RtBuildDispatchItem>),
+    ) {
+        if self.active == 0 {
+            return;
+        }
+        let last = self.last_bucket;
+        for i in 0..self.active {
+            if i != last {
+                let b = &mut self.buckets[i];
+                if !b.items.is_empty() {
+                    emit(b.pso, &b.items, self.tail);
+                    b.items.clear();
+                }
+            }
+        }
+        let b = &mut self.buckets[last];
+        if !b.items.is_empty() {
+            emit(b.pso, &b.items, self.tail);
+            b.items.clear();
+        }
+        self.active = 0;
+        self.last_bucket = 0;
     }
 }
 
@@ -511,6 +601,7 @@ struct BuildBScratch {
     blas_a: Vec<usize>,
     blas_b: Vec<usize>,
     blas_c: Vec<u8>,
+    pso_buckets: Vec<PsoBucket>,
     batch_items: Vec<RtBuildDispatchItem>,
     batch_tail: Vec<RtBuildDispatchItem>,
 }
@@ -528,6 +619,7 @@ impl BuildBScratch {
             blas_a: Vec::new(),
             blas_b: Vec::new(),
             blas_c: Vec::new(),
+            pso_buckets: Vec::new(),
             batch_items: Vec::new(),
             batch_tail: Vec::new(),
         }
@@ -834,13 +926,15 @@ unsafe fn build_b_impl(
             let items1 = *((base + RVA_ITEMS_6350) as *const *const u8);
             memo_ptr1 = items1 as usize;
             memo_count1 = count1;
-            memo_tidx1 = *((base + RVA_TABLE_IDX) as *const u32);
+            let mut tidx = *((base + RVA_TABLE_IDX) as *const u32);
+            memo_tidx1 = tidx;
+            let mut d8e1 = *((base + RVA_FLAG_D8E1) as *const u8) != 0;
             scratch.memo.clear();
             scratch.memo.reserve(count1);
             let mut pso_tbl = PsoTable::load(base, RVA_PSO_L1_OBJ, RVA_PSO_L1_IDX);
             let mut prefix_sum = 0u32;
             let batch_cb = batch_dispatch_cb();
-            let mut batcher = RtBuildBatcher::new(&mut scratch.batch_items, &mut scratch.batch_tail);
+            let mut batcher = RtBuildPsoGroupBatcher::new(&mut scratch.pso_buckets, &mut scratch.batch_tail);
 
             for i in 0..count1 {
                 if i + 4 < count1 {
@@ -848,8 +942,7 @@ unsafe fn build_b_impl(
                 }
                 let item = items1.add(i * 16);
                 let flag = item.add(8).read();
-                let tidx = *((base + RVA_TABLE_IDX) as *const u32) as usize;
-                let (groups, r12) = swiss_lookup(base, tidx, flag, item);
+                let (groups, r12) = swiss_lookup(base, tidx as usize, flag, item);
                 scratch.memo.push(MemoEntry { groups: groups as usize, val: r12, key: *(item as *const u64) });
 
                 let p58 = *(r12.add(0x58) as *const *const u8);
@@ -917,6 +1010,11 @@ unsafe fn build_b_impl(
                         let b126 = obj.add(0x126).read();
                         let mut slow = false;
                         if b125 < 0 || (b126 & 2) != 0 {
+                            // Flush any prior grouped dispatches strictly BEFORE `call_0326_1fb0`
+                            // mutates `ctx` bindings or emits side-effecting commands.
+                            batcher.flush(|run_pso, run_items, run_tail| {
+                                emit_anchored_run(base, ctx, run_pso, run_items, run_tail, batch_cb);
+                            });
                             type Vt58 = unsafe extern "win64" fn(*const u8, *mut u32);
                             let mut tmp_id = 0u32;
                             vtbl_fn::<Vt58>(obj, 0x58)(obj, &mut tmp_id);
@@ -945,15 +1043,15 @@ unsafe fn build_b_impl(
                     }
                 };
 
-                if ran_slow {
+                let (kind, p58_now) = if ran_slow {
                     pso_tbl = PsoTable::load(base, RVA_PSO_L1_OBJ, RVA_PSO_L1_IDX);
-                }
+                    tidx = *((base + RVA_TABLE_IDX) as *const u32);
+                    d8e1 = *((base + RVA_FLAG_D8E1) as *const u8) != 0;
+                    ((*(r12 as *const u32)) & 0xF, *(r12.add(0x58) as *const *const u8))
+                } else {
+                    (kind0, p58)
+                };
 
-                // Retail `RVA 0x0007_51B0` returns `u32::from([RVA_FLAG_D8E1]) + 1`, so
-                // `mode_eax >= 2` holds iff `d8e1 != 0`.
-                let d8e1 = *((base + RVA_FLAG_D8E1) as *const u8) != 0;
-                let kind = (*(r12 as *const u32)) & 0xF;
-                let p58_now = *(r12.add(0x58) as *const *const u8);
                 let has_p8 = *(p58_now.add(8) as *const usize) != 0;
                 let w38 = *(p58_now.add(0x38) as *const u32);
                 let d10 = *(p58_now.add(0x10) as *const i32);
@@ -961,20 +1059,12 @@ unsafe fn build_b_impl(
                 let pso = pso_tbl.lookup(pso_off, 5);
                 let groups_x = r14d.wrapping_add(0x1F) >> 5;
                 let dil = u32::from(d8e1);
-                let kind_now = (*(r12 as *const u32)) & 0xF;
-                let r9d = dil + 2 * u32::from(kind_now == 1);
+                let r9d = dil + 2 * u32::from(kind == 1);
                 let cur28 = *(r12.add(0x28) as *const *const u8);
                 let a5_u32 = *(p58_now.add(0x30) as *const u32);
                 let r8d = *(cur28.add(0x18) as *const u32) & 0x7FFF_FFFF;
 
                 if ran_slow {
-                    // Flush any prior batched run strictly before taking the exact slow path.
-                    batcher.flush(|run_pso, run_items, run_tail| {
-                        emit_anchored_run(base, ctx, run_pso, run_items, run_tail, batch_cb);
-                    });
-                    // Both `VTBL_GFX_CTX_RVA+0x60` and `VTBL_CMP_CTX_RVA+0x60` target `RVA 0x0516_1CF0`, which
-                    // immediately returns when `*(*(ctx + 8) + 0x10) == pso`. Checking the live
-                    // slot avoids a stale local `last_pso` if `vtbl+0x160` rolls a command list.
                     let cur_pso = *(*(ctx.add(8) as *const *const usize)).add(2);
                     if cur_pso != pso {
                         vtbl_fn::<VtSetPso>(ctx, 0x60)(ctx, pso);
@@ -984,13 +1074,13 @@ unsafe fn build_b_impl(
                     let step = *((*(r12.add(0x28) as *const *const u8)).add(0x18) as *const u32);
                     prefix_sum = prefix_sum.wrapping_add(step & 0x7FFF_FFFF);
                 } else if batch_cb.is_some() {
-                    let item_rec = RtBuildDispatchItem {
-                        consts: [prefix_sum, r8d, r9d, a5_u32],
-                        groups_x,
-                    };
-                    batcher.push(pso, item_rec, |run_pso, run_items, run_tail| {
-                        emit_anchored_run(base, ctx, run_pso, run_items, run_tail, batch_cb);
-                    });
+                    batcher.push(
+                        pso,
+                        RtBuildDispatchItem {
+                            consts: [prefix_sum, r8d, r9d, a5_u32],
+                            groups_x,
+                        },
+                    );
                     prefix_sum = prefix_sum.wrapping_add(r8d);
                 } else {
                     let cur_pso = *(*(ctx.add(8) as *const *const usize)).add(2);
@@ -1219,23 +1309,32 @@ unsafe fn build_b_impl(
         emit_stage(STAGE_L4);
         let pso4 = PsoTable::load(base, RVA_PSO_L4_OBJ, RVA_PSO_L4_IDX).lookup(0, 5);
         vtbl_fn::<VtSetPso>(ctx, 0x60)(ctx, pso4);
-        let mut i4 = 0usize;
-        while i4 < *(a5.add(8) as *const u32) as usize {
+        let n4 = *(a5.add(8) as *const u32) as usize;
+        if n4 != 0 {
             let arr4 = *(a5 as *const *const u8);
-            let e = arr4.add(i4 * 0x18);
-            if is_mode_1_or_2(ctx) {
-                vtbl_fn::<Vt1B0>(ctx, 0x1F0)(ctx, *(e as *const usize), 5);
+            let mode12 = is_mode_1_or_2(ctx);
+            let slot_daca = u32::from(*((base + RVA_840_DACA) as *const u16));
+            let slot_dace = u32::from(*((base + RVA_840_DACE) as *const u16));
+            let vt_1f0 = vtbl_fn::<Vt1B0>(ctx, 0x1F0);
+            let vt_90 = vtbl_fn::<Vt90>(ctx, 0x90);
+            let vt_d0 = vtbl_fn::<Vt90>(ctx, 0xD0);
+            let vt_88 = vtbl_fn::<Vt88>(ctx, 0x88);
+            let vt_160 = vtbl_fn::<Vt160>(ctx, 0x160);
+            for i4 in 0..n4 {
+                let e = arr4.add(i4 * 0x18);
+                let r0 = *(e as *const usize);
+                if mode12 {
+                    vt_1f0(ctx, r0, 5);
+                }
+                vt_90(ctx, slot_daca, r0);
+                vt_d0(ctx, slot_dace, *(e.add(8) as *const usize));
+                let cnt = *(e.add(0x10) as *const u32);
+                vt_88(ctx, cnt);
+                vt_160(ctx, cnt.wrapping_add(0x3F) >> 6, 1, 1);
+                if mode12 {
+                    vt_1f0(ctx, r0, 3);
+                }
             }
-            vtbl_fn::<Vt90>(ctx, 0x90)(ctx, u32::from(*((base + RVA_840_DACA) as *const u16)), *(e as *const usize));
-            vtbl_fn::<Vt90>(ctx, 0xD0)(ctx, u32::from(*((base + RVA_840_DACE) as *const u16)), *(e.add(8) as *const usize));
-            let cnt = *(e.add(0x10) as *const u32);
-            vtbl_fn::<Vt88>(ctx, 0x88)(ctx, cnt);
-            let cnt2 = *(e.add(0x10) as *const u32);
-            vtbl_fn::<Vt160>(ctx, 0x160)(ctx, cnt2.wrapping_add(0x3F) >> 6, 1, 1);
-            if is_mode_1_or_2(ctx) {
-                vtbl_fn::<Vt1B0>(ctx, 0x1F0)(ctx, *(e as *const usize), 3);
-            }
-            i4 += 1;
         }
 
         // --- Loop 5 (RVA 0x0326_1CE2..0x0326_1F9D) ---
@@ -1274,6 +1373,7 @@ unsafe fn build_b_impl(
             let count5 = *((base + RVA_ITEMS_D894) as *const u32) as usize;
             if count5 != 0 {
                 let items5 = *((base + RVA_ITEMS_D898) as *const *const u8);
+                let tbl = *((base + RVA_840_6440) as *const *const u8);
                 let batch_cb = batch_dispatch_cb();
                 if batch_cb.is_some() {
                     scratch.batch_items.clear();
@@ -1283,13 +1383,18 @@ unsafe fn build_b_impl(
                     if i + 4 < count5 {
                         prefetch_t0(items5.add((i + 4) * 16));
                     }
+                    if i + 2 < count5 {
+                        let next_obj = *(items5.add((i + 2) * 16) as *const *const u8);
+                        if (next_obj as usize) >= 0x10000 {
+                            prefetch_t0(next_obj.add(0x12E));
+                        }
+                    }
                     let it = items5.add(i * 16);
                     let obj = *(it as *const *const u8);
                     let idx = *(obj.add(0x12E) as *const u16);
                     if idx == 0xFFFF {
                         continue;
                     }
-                    let tbl = *((base + RVA_840_6440) as *const *const u8);
                     let rec = tbl.add(usize::from(idx) * 0x44);
                     let v3c = *(rec.add(0x3C) as *const u32);
                     if (v3c >> 16) == 0xFFFF {
@@ -1495,5 +1600,53 @@ mod tests {
                 (0x200, vec![30]),
             ]
         );
+    }
+
+    #[test]
+    fn rt_build_pso_group_batcher_coalesces_interleaved_psos_and_preserves_final_state() {
+        let mk = |prefix: u32, gx: u32| RtBuildDispatchItem {
+            consts: [prefix, 10, 0, 1],
+            groups_x: gx,
+        };
+        let mut buckets = Vec::new();
+        let mut tail = Vec::new();
+        let events = RefCell::new(Vec::<(usize, Vec<u32>)>::new());
+        let mut rec = |pso: usize, run: &[RtBuildDispatchItem], _: &mut Vec<RtBuildDispatchItem>| {
+            events.borrow_mut().push((pso, run.iter().map(|it| it.consts[0]).collect()));
+        };
+
+        let mut g = RtBuildPsoGroupBatcher::new(&mut buckets, &mut tail);
+        // Interleaved PSOs A(0), B(10), A(20), C(30), B(40), A(50):
+        // A is chronologically last, so B & C emit first and A emits last (preserving exact
+        // final PSO=0x100 and final consts prefix=50, while keeping exact per-PSO order).
+        g.push(0x100, mk(0, 4));
+        g.push(0x200, mk(10, 5));
+        g.push(0x100, mk(20, 6));
+        g.push(0x300, mk(30, 7));
+        g.push(0x200, mk(40, 8));
+        g.push(0x100, mk(50, 9));
+        // `ran_slow` barrier flushes grouped buckets strictly before the slow item runs.
+        g.flush(&mut rec);
+        events.borrow_mut().push((0x999, vec![60]));
+        // Post-barrier items reuse bucket Vec capacities with zero allocations.
+        g.push(0x200, mk(70, 2));
+        g.push(0x100, mk(80, 3));
+        g.push(0x200, mk(90, 4));
+        g.flush(&mut rec);
+
+        assert_eq!(
+            events.into_inner(),
+            vec![
+                (0x200, vec![10, 40]),
+                (0x300, vec![30]),
+                (0x100, vec![0, 20, 50]),
+                (0x999, vec![60]),
+                (0x100, vec![80]),
+                (0x200, vec![70, 90]),
+            ]
+        );
+        // Bucket storage kept alive across flushes (zero steady-state reallocation).
+        assert_eq!(buckets.len(), 3);
+        assert!(buckets.iter().all(|b| b.items.is_empty()));
     }
 }

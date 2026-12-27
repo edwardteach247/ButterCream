@@ -36,11 +36,12 @@ use super::{NONE, host, rt_hash_mix};
 /// the GPU `INSTANCES` compute shader.
 pub(super) const MAX_INSTANCES: u32 = 1 << 18;
 
-/// Maximum retained TLAS graphs per worker thread before LRU/generational eviction.
-const MAX_RETAINED_TLASES: usize = 16;
+/// Maximum retained TLAS graphs per worker / shared slot table before LRU eviction.
+/// Sized at 64 so multi-camera / SX2K scenes (~38 simultaneous TLAS targets) never evict thrash.
+const MAX_RETAINED_TLASES: usize = 64;
 
-/// Evict TLAS graphs untouched for more than this many builds.
-const TLAS_EVICT_FRAMES: u64 = 240;
+/// Evict TLAS graphs untouched for more than this many builds (~240 real frames at 5 TLAS/frame).
+const TLAS_EVICT_FRAMES: u64 = 1200;
 
 /// Maximum capacity (slots, power-of-2) of each TLAS's cross-slot retained entity pool.
 const RETAINED_MAX_CAP: usize = 16_384;
@@ -5556,6 +5557,7 @@ struct PartitionLoc {
 #[derive(Clone, Copy)]
 struct P78EntityState {
     guest_blas_va: u64,
+    phys_hash: u64,
     ordinal: u32,
     by_blas_pos: u32,
     slot_idx: u32,
@@ -5661,6 +5663,26 @@ impl FlatBucketIndex {
             cur = nxt;
         }
         None
+    }
+
+    #[inline(always)]
+    fn any_match(&self, key: u64, mut pred: impl FnMut(u32) -> bool) -> bool {
+        if self.vals.is_empty() {
+            return false;
+        }
+        let b = self.bucket_of(key);
+        if self.head_epoch[b] != self.epoch {
+            return false;
+        }
+        let mut cur = self.heads[b];
+        while cur != u32::MAX {
+            let idx = cur as usize;
+            if self.keys[idx] == key && pred(self.vals[idx]) {
+                return true;
+            }
+            cur = self.next[idx];
+        }
+        false
     }
 
     #[inline]
@@ -5858,7 +5880,7 @@ fn estimate_tlas_origin_delta(
     for &ei in unclaimed {
         let ent = &entities[ei as usize];
         if ent.alive != 0 && ent.last_seen_epoch != epoch {
-            scratch_index.insert(phys_struct_hash(&ent.raw_desc), ei);
+            scratch_index.insert(ent.phys_hash, ei);
         }
     }
     let mut samples = [[0.0f32; 3]; 48];
@@ -6910,6 +6932,7 @@ impl PartitionedRtSceneRegistry {
                     }
                     let ent = &mut emit.entities[ent_idx as usize];
                     let prev_missed = ent.missed;
+                    ent.phys_hash = phys_struct_hash(g);
                     ent.raw_desc = *g;
                     ent.packed = packed;
                     ent.copy_offset = packed_coff;
@@ -7019,12 +7042,23 @@ impl PartitionedRtSceneRegistry {
         let mut new_copies = std::mem::take(&mut emit.new_copies);
         let mut unresolved = std::mem::take(&mut emit.unresolved_slots);
         let mut unclaimed = std::mem::take(&mut emit.unclaimed_ents);
-        new_slot_entity.clear();
-        new_slot_entity.resize(count, u32::MAX);
-        new_packed.clear();
-        new_packed.resize(count, AlignedDesc([0u32; 16]));
-        new_copies.clear();
-        new_copies.resize(count, NONE);
+        // Every slot `0..count` is unconditionally written across Phases 1..3; avoid
+        // zeroing ~250 KiB per TLAS build when steady-state buffers are already sized.
+        if new_slot_entity.len() < count {
+            new_slot_entity.resize(count, u32::MAX);
+        } else {
+            new_slot_entity.truncate(count);
+        }
+        if new_packed.len() < count {
+            new_packed.resize(count, AlignedDesc([0u32; 16]));
+        } else {
+            new_packed.truncate(count);
+        }
+        if new_copies.len() < count {
+            new_copies.resize(count, NONE);
+        } else {
+            new_copies.truncate(count);
+        }
         unresolved.clear();
         unclaimed.clear();
 
@@ -7115,23 +7149,21 @@ impl PartitionedRtSceneRegistry {
         // uniform TLAS origin shifts! Retains 100% of static world promotions (`demoted=0`,
         // zero `blas.lookup`) while re-packing bit-exact descriptors for DXR.
         if !unresolved.is_empty() && !unclaimed.is_empty() {
-            // Only estimate a global camera-relative origin shift when >= 50% of the TLAS
-            // shifted out of place (prevents a small moving convoy from masking real deltas).
-            let (origin_delta, pos_tol) = if unresolved.len().saturating_mul(2) >= count {
-                estimate_tlas_origin_delta(
-                    &emit.entities,
-                    guest,
-                    &unresolved,
-                    &unclaimed,
-                    &mut emit.blas_unclaimed_index,
-                    epoch,
-                )
-            } else {
-                ([0.0; 3], STATIC_WORLD_TOL_STILL)
-            };
             let mut still_unresolved = std::mem::take(&mut emit.still_unresolved);
             still_unresolved.clear();
             if unclaimed.len() <= 16 {
+                let (origin_delta, pos_tol) = if unresolved.len().saturating_mul(2) >= count {
+                    estimate_tlas_origin_delta(
+                        &emit.entities,
+                        guest,
+                        &unresolved,
+                        &unclaimed,
+                        &mut emit.blas_unclaimed_index,
+                        epoch,
+                    )
+                } else {
+                    ([0.0; 3], STATIC_WORLD_TOL_STILL)
+                };
                 for &i in &unresolved {
                     let g = &guest[i];
                     let exact_pos = unclaimed.iter().position(|&ei| {
@@ -7190,20 +7222,87 @@ impl PartitionedRtSceneRegistry {
             } else {
                 const NON_FINITE_TAG: u64 = 0xA5A5_5A5A_1234_5678;
                 let mut spatial = std::mem::take(&mut emit.phys_spatial_index);
-                spatial.reset(unclaimed.len());
-                for &idx in &unclaimed {
-                    let ent = &emit.entities[idx as usize];
-                    if ent.alive != 0 && ent.last_seen_epoch != epoch {
-                        let ph = phys_struct_hash(&ent.raw_desc);
-                        let key = if let Some(t_old) = extract_translation(&ent.raw_desc) {
-                            let cx = quantize_cell_axis(t_old[0] + origin_delta[0]);
-                            let cy = quantize_cell_axis(t_old[1] + origin_delta[1]);
-                            let cz = quantize_cell_axis(t_old[2] + origin_delta[2]);
-                            phys_spatial_key(ph, cx, cy, cz)
-                        } else {
-                            ph ^ NON_FINITE_TAG
-                        };
-                        spatial.insert(key, idx);
+                let fill_spatial = |spatial: &mut FlatBucketIndex,
+                                    entities: &[P78EntityState],
+                                    unclaimed: &[u32],
+                                    delta: [f32; 3]| {
+                    spatial.reset(unclaimed.len());
+                    for &idx in unclaimed {
+                        let ent = &entities[idx as usize];
+                        if ent.alive != 0 && ent.last_seen_epoch != epoch {
+                            let ph = ent.phys_hash;
+                            let key = if let Some(t_old) = extract_translation(&ent.raw_desc) {
+                                let cx = quantize_cell_axis(t_old[0] + delta[0]);
+                                let cy = quantize_cell_axis(t_old[1] + delta[1]);
+                                let cz = quantize_cell_axis(t_old[2] + delta[2]);
+                                phys_spatial_key(ph, cx, cy, cz)
+                            } else {
+                                ph ^ NON_FINITE_TAG
+                            };
+                            spatial.insert(key, idx);
+                        }
+                    }
+                };
+                // Build stationary `[0, 0, 0]` spatial index once using cached `ent.phys_hash`.
+                fill_spatial(&mut spatial, &emit.entities, &unclaimed, [0.0; 3]);
+                let mut origin_delta = [0.0f32; 3];
+                let mut pos_tol = STATIC_WORLD_TOL_STILL;
+                if unresolved.len().saturating_mul(2) >= count {
+                    // Fast 16-sample stationary probe: on `p78_parallel` chunk-shuffled frames
+                    // with stationary camera origin (95%+ of gameplay/tours), skip the extra
+                    // `blas_unclaimed_index` build + O(48^2) consensus estimator completely.
+                    let step = (unresolved.len() / 16).max(1);
+                    let mut probed = 0usize;
+                    let mut still_hits = 0usize;
+                    let mut pidx = 0usize;
+                    while pidx < unresolved.len() && probed < 16 {
+                        let g = &guest[unresolved[pidx]];
+                        if let Some(t_new) = extract_translation(g) {
+                            probed += 1;
+                            let ph = phys_struct_hash(g);
+                            let (xs, nx) = axis_cell_candidates(t_new[0], STATIC_WORLD_TOL_STILL);
+                            let (ys, ny) = axis_cell_candidates(t_new[1], STATIC_WORLD_TOL_STILL);
+                            let (zs, nz) = axis_cell_candidates(t_new[2], STATIC_WORLD_TOL_STILL);
+                            'probe: for &cx in &xs[..nx] {
+                                for &cy in &ys[..ny] {
+                                    for &cz in &zs[..nz] {
+                                        let k = phys_spatial_key(ph, cx, cy, cz);
+                                        if spatial.any_match(k, |cand| {
+                                            let ent = &emit.entities[cand as usize];
+                                            ent.alive != 0
+                                                && ent.last_seen_epoch != epoch
+                                                && phys_struct_eq(&ent.raw_desc, g)
+                                                && translation_static_under_delta(
+                                                    &ent.raw_desc,
+                                                    g,
+                                                    [0.0; 3],
+                                                    STATIC_WORLD_TOL_STILL,
+                                                )
+                                        }) {
+                                            still_hits += 1;
+                                            break 'probe;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        pidx += step;
+                    }
+                    let confirmed_stationary = probed > 0 && still_hits >= 2 && still_hits * 4 >= probed;
+                    if !confirmed_stationary {
+                        let (est_delta, est_tol) = estimate_tlas_origin_delta(
+                            &emit.entities,
+                            guest,
+                            &unresolved,
+                            &unclaimed,
+                            &mut emit.blas_unclaimed_index,
+                            epoch,
+                        );
+                        if est_delta != [0.0; 3] {
+                            origin_delta = est_delta;
+                            pos_tol = est_tol;
+                            fill_spatial(&mut spatial, &emit.entities, &unclaimed, origin_delta);
+                        }
                     }
                 }
                 for &i in &unresolved {
@@ -7361,6 +7460,7 @@ impl PartitionedRtSceneRegistry {
                     ent.ordinal = ordinal;
                     ent.last_seen_epoch = epoch;
                     ent.slot_idx = i as u32;
+                    ent.phys_hash = phys_struct_hash(g);
                     ent.raw_desc = *g;
                     ent.packed = packed;
                     ent.copy_offset = packed_coff;
@@ -7380,6 +7480,7 @@ impl PartitionedRtSceneRegistry {
                 } else {
                     let ent_idx = emit.alloc_entity(P78EntityState {
                         guest_blas_va,
+                        phys_hash: phys_struct_hash(g),
                         ordinal,
                         by_blas_pos: u32::MAX,
                         slot_idx: i as u32,
@@ -7427,8 +7528,12 @@ impl PartitionedRtSceneRegistry {
         emit.slot_entity = new_slot_entity;
         emit.packed_descs = new_packed;
         emit.copy_offsets = new_copies;
-        emit.raw_guest.clear();
-        emit.raw_guest.extend_from_slice(guest);
+        if emit.raw_guest.len() == count {
+            emit.raw_guest.copy_from_slice(guest);
+        } else {
+            emit.raw_guest.clear();
+            emit.raw_guest.extend_from_slice(guest);
+        }
         unresolved.clear();
         emit.unresolved_slots = unresolved;
 
@@ -10656,5 +10761,112 @@ mod tests {
         let slot_a = get_or_create_shared_p78_tlas_slot(&mut cache_a, dest, 1);
         let slot_b = get_or_create_shared_p78_tlas_slot(&mut cache_b, dest, 2);
         assert!(Arc::ptr_eq(&slot_a, &slot_b), "distinct recording threads must share one slot per tlas_dest");
+
+        // SX2K regression guard: 40 simultaneous TLAS targets MUST stay resident without LRU thrash.
+        assert!(MAX_RETAINED_TLASES >= 64);
+        assert!(TLAS_EVICT_FRAMES >= 1200);
+        let mut cache_sx = Vec::new();
+        let mut first_slots = Vec::new();
+        for idx in 0..40u64 {
+            let d = 0xE888_0000_0000_0000u64 + (idx << 16);
+            first_slots.push((d, get_or_create_shared_p78_tlas_slot(&mut cache_sx, d, 100 + idx)));
+        }
+        for (idx, (d, orig)) in first_slots.iter().enumerate() {
+            let again = get_or_create_shared_p78_tlas_slot(&mut cache_sx, *d, 200 + idx as u64);
+            assert!(
+                Arc::ptr_eq(orig, &again),
+                "TLAS target {idx} was prematurely evicted under 40-target SX2K load"
+            );
+        }
+    }
+
+    #[test]
+    fn ns3_4_2_stationary_probe_and_cached_phys_hash_preserve_bit_exact_parity() {
+        let mut reg = PartitionedRtSceneRegistry::default();
+        let mut emit = P78TlasEmitState::default();
+        let mut blas = BlasIndex::default();
+        let n = 64usize;
+        let mut table = Vec::with_capacity(n * 2);
+        let mut offsets = Vec::with_capacity(n);
+        for i in 0..n {
+            let gva = 0x5000_0000u64 + (i as u64) * 0x1000;
+            let hva = 0x9000_0000u64 + (i as u64) * 0x1000;
+            table.push(gva);
+            table.push(hva);
+            offsets.push(i as u32);
+        }
+        blas.sync(1, &table, &offsets);
+        let mk_desc = |i: usize, tx: f32, ty: f32, tz: f32, inst_id: u32| -> AlignedDesc {
+            let gva = 0x5000_0000u64 + (i as u64) * 0x1000;
+            let mut w = [0u32; 16];
+            w[0] = 1.0f32.to_bits();
+            w[5] = 1.0f32.to_bits();
+            w[10] = 1.0f32.to_bits();
+            w[3] = tx.to_bits();
+            w[7] = ty.to_bits();
+            w[11] = tz.to_bits();
+            w[12] = (0xFFu32 << 24) | (inst_id & 0x00FF_FFFF);
+            w[13] = (0x01u32 << 24) | ((inst_id * 3) & 0x00FF_FFFF);
+            w[14] = gva as u32;
+            w[15] = (gva >> 32) as u32;
+            AlignedDesc(w)
+        };
+        let frame0: Vec<AlignedDesc> = (0..n)
+            .map(|i| mk_desc(i, (i as f32) * 3.0, 1.5, -2.0, i as u32))
+            .collect();
+        let _ = reg.sync_guest_and_pack(&mut emit, &frame0, &blas, 1, 1, table.len(), offsets.len(), true);
+        // Promote entities to static across quiet frames.
+        for _ in 0..STATIC_PROMOTE_FRAMES {
+            let _ = reg.sync_guest_and_pack(&mut emit, &frame0, &blas, 1, 1, table.len(), offsets.len(), true);
+        }
+        assert_eq!(emit.static_count, n);
+
+        // 1) Stationary chunk-shuffled frame (>50% slots moved, volatile InstanceID changed):
+        //    stationary 16-sample probe MUST hit and retain 100% static promotions with 0 demotions.
+        let mut frame1 = Vec::with_capacity(n);
+        for i in 0..n {
+            let src = (i + 24) % n;
+            frame1.push(mk_desc(src, (src as f32) * 3.0, 1.5, -2.0, (i as u32) + 500));
+        }
+        let demotions_before = reg.demotions;
+        let (st1, _) = reg.sync_guest_and_pack(&mut emit, &frame1, &blas, 1, 1, table.len(), offsets.len(), true);
+        assert_eq!(st1.full_updates, 0);
+        assert_eq!(reg.demotions, demotions_before);
+        for (slot, g) in frame1.iter().enumerate() {
+            let (hva, coff, ms) = resolve_guest_blas(&blas, u64_from_pair(g.0[14], g.0[15]));
+            let (exp, exp_coff, _) = pack_guest_desc_flat(g, hva, coff, ms, has_avx2());
+            assert_eq!(emit.packed_descs[slot].0, exp.0, "slot {slot} packed mismatch after shuffle");
+            assert_eq!(emit.copy_offsets[slot], exp_coff);
+        }
+
+        // 2) Camera-relative uniform origin shift (+15.25, -4.5, +8.0) + shuffle:
+        //    stationary probe MUST miss and fall through to `estimate_tlas_origin_delta`,
+        //    retaining all static promotions bit-exact!
+        let mut frame2 = Vec::with_capacity(n);
+        for i in 0..n {
+            let src = (i + 7) % n;
+            frame2.push(mk_desc(
+                src,
+                (src as f32) * 3.0 + 15.25,
+                1.5 - 4.5,
+                -2.0 + 8.0,
+                (i as u32) + 900,
+            ));
+        }
+        let (st2, _) = reg.sync_guest_and_pack(&mut emit, &frame2, &blas, 1, 1, table.len(), offsets.len(), true);
+        assert_eq!(st2.full_updates, 0);
+        assert_eq!(reg.demotions, demotions_before);
+        for (slot, g) in frame2.iter().enumerate() {
+            let (hva, coff, ms) = resolve_guest_blas(&blas, u64_from_pair(g.0[14], g.0[15]));
+            let (exp, exp_coff, _) = pack_guest_desc_flat(g, hva, coff, ms, has_avx2());
+            assert_eq!(emit.packed_descs[slot].0, exp.0, "slot {slot} packed mismatch after origin shift");
+            assert_eq!(emit.copy_offsets[slot], exp_coff);
+        }
+        // Verify cached `phys_hash` matches live `phys_struct_hash` for every alive entity.
+        for ent in &emit.entities {
+            if ent.alive != 0 {
+                assert_eq!(ent.phys_hash, phys_struct_hash(&ent.raw_desc));
+            }
+        }
     }
 }
