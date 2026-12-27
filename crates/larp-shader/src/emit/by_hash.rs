@@ -52,6 +52,10 @@ pub(crate) mod probe_temporal_32f;
 pub(crate) mod shadow_mip_fuse;
 #[path = "by_hash/shadow_smoothing.rs"]
 pub(crate) mod shadow_smoothing;
+#[path = "by_hash/pengvin_rdna2.rs"]
+pub(crate) mod pengvin_rdna2; // W22D-5 non-Hufflez RDNA2 bytecode patches
+#[path = "by_hash/pyramid_4x3.rs"]
+pub(crate) mod pyramid_4x3; // W23D-7(a) ultrawide 4x3 depth pyramid
 #[path = "by_hash/w3_light_atlas_ptfx.rs"]
 pub(crate) mod w3_light_atlas_ptfx; // NS3-5.1 Wave 3 Big-2 light-atlas ptfx
 #[path = "by_hash/w3_raster_class_bars.rs"]
@@ -249,34 +253,36 @@ pub(crate) fn reflected_holds(code: &[u8], r: &Reflected) -> bool {
     })
 }
 
-/// LDS a program takes that its console header does not give it: what a [`CODE`]
-/// entry of the same program needs beyond the console's allocation (`Nerr` 5.1/5.2).
+/// Reflection temporal-resolve cache (`W23D-5(d)`, `02-larpcity` `00ef22507` #1451):
+/// all 5 variants widened uniformly to 16x16 entries / `4,608 B` LDS (positions at byte 3332).
+const REFLECTION_CACHE_BYTES: u32 = 4608;
+const REFLECTION_CACHE: &[Code] = include!("by_hash/reflection_cache.rs");
+
+/// LDS a program takes that its console header does not give it: what a [`CODE`] /
+/// [`REFLECTION_CACHE`] entry of the same program needs beyond the console's allocation.
 const LDS_BYTES: &[(usize, u64, u32)] = &[
-    // CS_TemporalResolve2_Opaque_FrameStatistics: 192-entry cache (12x16).
-    (8512, 0x425f_4f8e_ab8c_7578, 3584),
-    // CS_TemporalResolve1_Alpha: same 192-entry cache.
-    (9728, 0x4a91_3b36_d8c4_f41d, 3584),
+    // CS_TemporalResolve2_Opaque_FrameStatistics (71883e40620a567a)
+    (8512, 0x425f_4f8e_ab8c_7578, REFLECTION_CACHE_BYTES),
+    // TemporalResolve1_Alpha (34992f2b65a789a5)
+    (9728, 0x4a91_3b36_d8c4_f41d, REFLECTION_CACHE_BYTES),
+    // Opaque resolve build with second neighbour loop
+    (8512, 0x7e3c_ed6b_269c_dc97, REFLECTION_CACHE_BYTES),
+    // Build with colours at byte 256
+    (7168, 0x1b47_fc62_14f0_1eab, REFLECTION_CACHE_BYTES),
+    // Smallest build, two halves of neighbours with colours at byte 256
+    (6272, 0x9182_a516_b505_e2ab, REFLECTION_CACHE_BYTES),
 ];
 
-/// Full-resolution Ultra GI reflection temporal-resolve cache widening (`71883e40620a567a`,
-/// `34992f2b65a789a5`): widens LDS and fill passes, so only apply when Ultra GI
-/// reflections are active (`host_ultra_gi_reflections`, `27-cnf-kittygasm` `39bdc67`).
+/// All 5 temporal-resolve reflection shaders covered by [`REFLECTION_CACHE`] (16x16 / `4,608 B`).
 fn is_ultra_gi_temporal_resolve(len: usize, fnv: u64) -> bool {
     matches!(
         (len, fnv),
-        (8512, 0x425f_4f8e_ab8c_7578) | (9728, 0x4a91_3b36_d8c4_f41d)
+        (8512, 0x425f_4f8e_ab8c_7578)
+            | (9728, 0x4a91_3b36_d8c4_f41d)
+            | (8512, 0x7e3c_ed6b_269c_dc97)
+            | (7168, 0x1b47_fc62_14f0_1eab)
+            | (6272, 0x9182_a516_b505_e2ab)
     )
-}
-
-/// Whether `r` is one of the Ultra GI 192-entry LDS cache-widening stretches (excluding
-/// `34992f2b`'s resolution-independent sparse-tile parity flicker fixes at `0x180`/`0x904`/`0x928`
-/// and narrow-glass unclamped history fixes at `0x224c`/`0x2320`, `CT-A6`).
-fn is_ultra_gi_cache_widening(r: &Code) -> bool {
-    is_ultra_gi_temporal_resolve(r.len, r.fnv)
-        && !matches!(
-            (r.fnv, r.from),
-            (0x4a91_3b36_d8c4_f41d, 0x180 | 0x904 | 0x928 | 0x224c | 0x2320)
-        )
 }
 
 /// Extra LDS bytes [`LDS_BYTES`] gives the program whose stored GFX10 code is `code`.
@@ -288,10 +294,121 @@ pub(crate) fn lds_bytes(code: &[u8]) -> Option<u32> {
     if let Some(bytes) = w3_rt_shadow_tiles_2620::lds_bytes(len, fnv) {
         return Some(bytes);
     }
-    if is_ultra_gi_temporal_resolve(len, fnv) && !super::host_ultra_gi_reflections() {
-        return None;
+    LDS_BYTES
+        .iter()
+        .find(|e| e.0 == len && e.1 == fnv)
+        .map(|e| e.2)
+        .or_else(|| w3_foliage_hist::lds_bytes(len, fnv))
+}
+
+/// `W23D-4(a)` (`02-larpcity` `3a4abe1f1` #1439): 17 upstream `(len, fnv)` ray-record compute
+/// programs that multiply `3.0 * float(index)` (rounding odd indices past `5,592,406` — hitting
+/// 4K `3840x2160 = 8,294,400` px!).
+const WHOLE_RECORDS: &[(usize, u64)] = include!("by_hash/whole_records.rs");
+
+/// The 12 native ButterCream `emit/sites/table/<hash>.rs` ray-record compute shaders, completing
+/// all 29 pure-IR ray-record CS covered by [`whole_records_for`].
+pub(super) const WHOLE_RECORDS_NATIVE_HASHES: &[u64] = &[
+    0x0873_f80d_d84a_3c5c,
+    0x08e5_0a38_1bf0_a55d,
+    0x0fa0_a1fc_b90a_8d21,
+    0x381e_f164_94cc_782d,
+    0x41d9_4341_5588_0e8a,
+    0x47c4_6db3_87f3_0d7e,
+    0x51ad_a146_938b_49a2,
+    0x645f_9200_02a6_a43f,
+    0x6d7f_e774_5ab9_c6d8,
+    0x8e5d_070d_8d47_93ea,
+    0xbe1e_7049_f0bd_75d0,
+    0xc446_97c4_f620_d86e,
+];
+
+/// Whether the program of `code` (its GFX10 code as stored) is one of the 17 upstream
+/// [`WHOLE_RECORDS`] programs.
+#[allow(dead_code)]
+pub(super) fn whole_records(code: &[u8]) -> bool {
+    #[cfg(test)]
+    if TEST_WHOLE_RECORDS.get() {
+        return true;
     }
-    LDS_BYTES.iter().find(|e| e.0 == len && e.1 == fnv).map(|e| e.2).or_else(|| w3_foliage_hist::lds_bytes(len, fnv))
+    WHOLE_RECORDS.iter().any(|&(len, _)| len == code.len())
+        && WHOLE_RECORDS.contains(&(code.len(), code_key(code)))
+}
+
+/// Whether container hash `h` or raw GFX10 `code` is one of all 29 pure-IR ray-record compute
+/// shaders (17 upstream `(len, fnv)` keys + 12 native BC `emit/sites/table` hashes).
+#[allow(dead_code)]
+pub(super) fn whole_records_for(h: u64, code: &[u8]) -> bool {
+    WHOLE_RECORDS_NATIVE_HASHES.contains(&h) || whole_records(code)
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static TEST_WHOLE_RECORDS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(super) static TEST_LOW_LIGHT_HISTORY: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `W23D-4(b)` (`02-larpcity` `47007aa43` #1443): keeps bounced-light temporal history weight
+/// when surface-comparison tolerance `s42 <= 0` (Low GI setting).
+const LOW_LIGHT_HISTORY: &[Code] = include!("by_hash/low_light_history.rs");
+
+fn low_light_history_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_LOW_LIGHT_HISTORY.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| super::lower::parse_switch_default_on("LARP_LOW_LIGHT_HISTORY"))
+}
+
+/// `W22D-2` (`42-yotikz` `1f1711e`): NVIDIA-only multi-lane mesh interleaving table
+/// (`bitcode/weave.rs` wiring by coordinator).
+#[allow(dead_code)]
+pub(super) const LANES: &[(u64, u8)] = include!("by_hash/lanes.rs");
+
+/// `W22D-2` (`42-yotikz` `1f1711e`): NVIDIA-only winning mesh+pixel `PAIRED_HALVES` pairs
+/// (19 winners kept from 60 measured pairs).
+#[allow(dead_code)]
+pub(super) const PAIRED: &[(u64, u64)] = include!("by_hash/paired.rs");
+
+/// Whether pipeline `(mesh, pixel)` uses paired-halves variants on NVIDIA hosts.
+#[allow(dead_code)]
+pub fn travels_in_pairs(mesh: u64, pixel: u64) -> bool {
+    super::lower::host_nvidia() && PAIRED.contains(&(mesh, pixel))
+}
+
+/// Lanes per thread for mesh program `h` on NVIDIA hosts (`1` off-NVIDIA or unlisted;
+/// `LARP_MESH_LANES=0|2|4` overrides for measurement).
+#[allow(dead_code)]
+pub(super) fn lanes_in_one(h: u64) -> usize {
+    static ASKED: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| match std::env::var("LARP_MESH_LANES").as_deref() {
+        Ok("0") => Some(1),
+        Ok("2") => Some(2),
+        Ok("4") => Some(4),
+        _ => None,
+    });
+    if let Some(n) = asked {
+        return n;
+    }
+    if !super::lower::host_nvidia() {
+        return 1;
+    }
+    LANES.iter().find(|e| e.0 == h).map_or(1, |e| usize::from(e.1))
+}
+
+/// `W22D-6` (`51-larp-battlemage` `47c5615`): Intel Alchemist Xe-HPG only — `Rule::WaveWide`
+/// stalls `TV_Tiled_LocalLights` (`6f225b64`) and hangs IGC on both irradiance cache shade
+/// passes (`a53a7977`, `be14e72d`). Strictly rejected `8ab6946` raw `5e3dd99e.compute.hlsl`.
+const INTEL_XE_HPG_WAVE_WIDE_BYPASS: [u64; 3] = [
+    0x6f22_5b64_1c5b_0708,
+    0xa53a_7977_fe76_2268,
+    0xbe14_e72d_8636_2031,
+];
+
+#[allow(dead_code)]
+pub(super) fn intel_xe_hpg_wave_wide_bypass(h: u64) -> bool {
+    INTEL_XE_HPG_WAVE_WIDE_BYPASS.contains(&h)
 }
 
 /// The replacement of CS_DefragHeap_ComputeRelocations' scan (0xcc..0x5dc), for the two builds
@@ -633,8 +750,14 @@ fn code_rules_for(len: usize, fnv: u64) -> impl Iterator<Item = &'static Code> {
     };
     let probe_32f: &[Code] = probe_temporal_32f::active_rules();
     let haze: &[Code] = haze_blur::active_rules();
-    let ultra_gi = super::host_ultra_gi_reflections();
+    let low_light: &[Code] = if low_light_history_enabled() {
+        LOW_LIGHT_HISTORY
+    } else {
+        &[]
+    };
     CODE.iter()
+        .chain(REFLECTION_CACHE)
+        .chain(low_light)
         .chain(SHADOW_ATLAS_LINEAR)
         .chain(w3_rt_shadow_tiles_2620::code_rules())
         .chain(w3_rt_shadow_tiles_2620::intel_queue_rules())
@@ -649,7 +772,6 @@ fn code_rules_for(len: usize, fnv: u64) -> impl Iterator<Item = &'static Code> {
         .chain(wide_tile_rules(len, fnv))
         .chain(w3_foliage_hist::code_rules())
         .filter(|r| r.every_host || super::host_uses_wave32())
-        .filter(move |r| ultra_gi || !is_ultra_gi_cache_widening(r))
         .filter(move |r| r.len == len && r.fnv == fnv)
 }
 
@@ -770,6 +892,12 @@ pub(crate) fn replace_code(code: &mut Vec<u8>) {
         return;
     }
     if w3_shadow_cascades_191e::rewrite(code) {
+        return;
+    }
+    if pyramid_4x3::apply(code) {
+        return;
+    }
+    if pengvin_rdna2::apply(code) {
         return;
     }
     let rules: Vec<&Code> = code_rules(code).collect();
@@ -1375,6 +1503,11 @@ const FINITE_DECALS_TAG: u64 = 62;
 const FENCED_MEETINGS_TAG: u64 = 63;
 const UINT_IMAGE_TAG: u64 = 64;
 const ROAD_SAMPLE_GRAD_BIAS_TAG: u64 = 65;
+const WHOLE_RECORDS_TAG: u64 = 66;
+const PYRAMID_4X3_TAG: u64 = 67;
+const PENGVIN_RDNA2_TAG: u64 = 68;
+#[allow(dead_code)]
+const WEAVE_LANES_TAG: u64 = 69;
 
 /// The lowering details of the program in `c`.
 pub(super) fn lowering(c: &Container) -> Lowering {
@@ -1736,6 +1869,17 @@ fn rule_of(h: u64) -> Option<Rule> {
 }
 
 fn rule_for_host(h: u64, nvidia: bool) -> Option<Rule> {
+    rule_for_host_with_intel(h, nvidia, super::lower::host_intel_wave_none(), false)
+}
+
+/// Extends [`rule_for_host`] with Alchemist Xe-HPG IGC hang bypass (`W22D-6`,
+/// `51-larp-battlemage` `47c5615`). Coordinator passes `host_intel_xe_hpg()` once wired.
+fn rule_for_host_with_intel(
+    h: u64,
+    nvidia: bool,
+    intel_wave_none: bool,
+    intel_xe_hpg: bool,
+) -> Option<Rule> {
     if let Some(wm) = tune_table::tune_for(h).and_then(|tv| tv.wave_mode) {
         return wm.to_rule();
     }
@@ -1754,9 +1898,14 @@ fn rule_for_host(h: u64, nvidia: bool) -> Option<Rule> {
     if h == 0x922e_1d0e_e1e1_9a85 && nvidia {
         return Some(Rule::LanePairs);
     }
+    // Alchemist Xe-HPG only: bypass Rule::WaveWide on `TV_Tiled_LocalLights` (6f225b64) and
+    // both irradiance cache shade passes (a53a7977, be14e72d) to prevent IGC hangs (`W22D-6`).
+    if intel_wave_none && intel_xe_hpg && intel_xe_hpg_wave_wide_bypass(h) {
+        return None;
+    }
     // NS3-51: When Intel Arc Wave=NONE Group64 lowering is active, route the 4 Intel
     // `Rule::LanePairs` Group64 overrides through `widen()`/`Wave=NONE` instead of pairing.
-    if super::lower::host_intel_wave_none()
+    if intel_wave_none
         && matches!(
             h,
             0x2889_c213_28c6_9e58
@@ -1976,6 +2125,31 @@ fn rules_for_with_phone(
         f.u64(WHOLE_PLACES_TAG);
         any = true;
     }
+    // (tag 66) `WHOLE_RECORDS` (`W23D-4(a)`): all 29 pure-IR ray-record compute shaders
+    if WHOLE_RECORDS_NATIVE_HASHES.contains(&h)
+        || program
+            .as_ref()
+            .is_some_and(|p| WHOLE_RECORDS.contains(&(p.code.len(), code_key(&p.code))))
+    {
+        f.u64(WHOLE_RECORDS_TAG);
+        any = true;
+    }
+    // (tag 67) `PYRAMID_4X3` (`W23D-7(a)`): ultrawide 4x3 depth pyramid detour
+    if pyramid_4x3::enabled()
+        && program
+            .as_ref()
+            .is_some_and(|p| pyramid_4x3::find(p.code.len(), code_key(&p.code)).is_some())
+    {
+        f.u64(PYRAMID_4X3_TAG);
+        any = true;
+    }
+    // (tag 68) `PENGVIN_RDNA2` (`W22D-5`): 4 pure console RDNA2 bytecode patches
+    if let Some((pid, bias)) = program.as_ref().and_then(|p| pengvin_rdna2::match_tag(&p.code)) {
+        f.u64(PENGVIN_RDNA2_TAG);
+        f.u32(pid);
+        f.u32(bias as i32 as u32);
+        any = true;
+    }
     if idle_lds_reads_of(h) {
         f.u64(5);
         any = true;
@@ -2006,13 +2180,13 @@ fn rules_for_with_phone(
         f.u64(prof.tag());
         any = true;
     }
-    // (tag 12) conditional Ultra GI temporal-resolve cache widening (`27-cnf-kittygasm` `39bdc67`)
-    if super::host_ultra_gi_reflections()
-        && program
-            .as_ref()
-            .is_some_and(|p| is_ultra_gi_temporal_resolve(p.code.len(), code_key(&p.code)))
+    // (tag 12) unified 16x16 `REFLECTION_CACHE` (`W23D-5(d)`, all 5 variants / 4,608 B LDS)
+    if program
+        .as_ref()
+        .is_some_and(|p| is_ultra_gi_temporal_resolve(p.code.len(), code_key(&p.code)))
     {
         f.u64(12);
+        f.u32(REFLECTION_CACHE_BYTES);
         any = true;
     }
     // (tag 15) `LARP_VIEW_BASES`: record base + optional LDG.128 neighbor coalescing
@@ -2806,7 +2980,7 @@ mod w12d3_by_hash_tests {
         const ALPHA_FNV: u64 = 0x4a91_3b36_d8c4_f41d;
         let rules: Vec<&Code> = CODE
             .iter()
-            .filter(|r| r.len == ALPHA_LEN && r.fnv == ALPHA_FNV && !is_ultra_gi_cache_widening(r))
+            .filter(|r| r.len == ALPHA_LEN && r.fnv == ALPHA_FNV)
             .collect();
         let offs: Vec<usize> = rules.iter().map(|r| r.from).collect();
         assert_eq!(offs, [0x180, 0x904, 0x928, 0x224c, 0x2320]);
@@ -3448,5 +3622,216 @@ mod wide_tiles_audit {
         TEST_LOCAL_VISIBILITY.set(prev_lv);
         TEST_DIFFUSE_GUARD.set(prev_dg);
         TEST_REFLECTIONS.set(prev_rq);
+    }
+}
+
+#[cfg(test)]
+mod w81b_scoped_tests {
+    use super::*;
+
+    #[test]
+    fn whole_records_covers_all_29_ray_record_cs() {
+        assert_eq!(WHOLE_RECORDS.len(), 17);
+        assert_eq!(WHOLE_RECORDS_NATIVE_HASHES.len(), 12);
+        let mut seen_code = std::collections::HashSet::new();
+        for &(len, fnv) in WHOLE_RECORDS {
+            assert!(len > 0 && len % 4 == 0, "unaligned len {len}");
+            assert!(seen_code.insert((len, fnv)), "duplicate ({len}, {fnv:#018x})");
+        }
+        let mut seen_hash = std::collections::HashSet::new();
+        let sites_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("src/emit/sites/table");
+        for &h in WHOLE_RECORDS_NATIVE_HASHES {
+            assert!(seen_hash.insert(h), "duplicate native hash {h:016x}");
+            assert!(
+                sites_dir.join(format!("{h:016x}.rs")).is_file(),
+                "missing sites/table/{h:016x}.rs"
+            );
+            assert!(whole_records_for(h, &[]), "{h:016x}");
+            assert_ne!(
+                rules_for_with_phone(h, &[], Rules::default(), None, None, 0),
+                NO_RULES,
+                "WHOLE_RECORDS_TAG missing for {h:016x}"
+            );
+        }
+        assert!(!whole_records_for(0xdead_beef_cafe_babe, &[0; 8]));
+    }
+
+    #[test]
+    fn low_light_history_decodes_jumps_and_stays_disjoint() {
+        assert_eq!(LOW_LIGHT_HISTORY.len(), 2);
+        let [jump_out, detour] = [ &LOW_LIGHT_HISTORY[0], &LOW_LIGHT_HISTORY[1] ];
+        assert_eq!((jump_out.len, jump_out.fnv), (7808, 0xe36f_ad00_adf6_e332));
+        assert_eq!((detour.len, detour.fnv), (7808, 0xe36f_ad00_adf6_e332));
+        assert_eq!((jump_out.from, jump_out.to), (0xd84, 0xd88));
+        assert_eq!((detour.from, detour.to), (0x1dfc, 0x1e0c));
+        assert!(jump_out.every_host && detour.every_host);
+
+        // Verify branch targets match 0xd84 -> 0x1dfc and 0x1e08 -> 0xd88.
+        let br_target = |at: usize, w: u32| -> usize {
+            assert_eq!(w >> 16, 0xBF82);
+            (at as i64 + 4 + 4 * i64::from(w as u16 as i16)) as usize
+        };
+        assert_eq!(br_target(0xd84, jump_out.words[0]), 0x1dfc);
+        assert_eq!(br_target(0x1e08, detour.words[3]), 0xd88);
+
+        // Decode detour instructions in-context at 0xd84 / 0x1dfc so `gfx10::decode` validates
+        // both real branch targets (`0xd84 -> 0x1dfc` and `0x1e08 -> 0xd88`).
+        let mut words = vec![S_NOP; 7808 / 4];
+        words[0xd84 / 4] = jump_out.words[0];
+        for (i, &w) in detour.words.iter().enumerate() {
+            words[0x1dfc / 4 + i] = w;
+        }
+        *words.last_mut().unwrap() = 0xBF81_0000;
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let insts = crate::gfx10::decode(&bytes).expect("valid GFX10");
+        let names: Vec<_> = insts
+            .iter()
+            .filter(|i| i.offset >= 0x1dfc && i.offset < 0x1e0c)
+            .map(|i| i.name().unwrap())
+            .collect();
+        assert_eq!(
+            names,
+            ["s_cmp_le_i32", "s_cbranch_scc1", "v_mul_legacy_f32", "s_branch"]
+        );
+
+        // Disjoint from all existing entries for the same program in CODE.
+        for r in LOW_LIGHT_HISTORY {
+            for other in CODE.iter().filter(|o| o.len == r.len && o.fnv == r.fnv) {
+                assert!(
+                    r.to <= other.from || other.to <= r.from,
+                    "overlap {:#x}..{:#x} vs {:#x}..{:#x}",
+                    r.from, r.to, other.from, other.to
+                );
+            }
+        }
+
+        // Toggle respects kill-switch.
+        let prev = TEST_LOW_LIGHT_HISTORY.replace(Some(true));
+        assert_eq!(
+            code_rules_for(7808, 0xe36f_ad00_adf6_e332)
+                .filter(|r| r.from == 0xd84 || r.from == 0x1dfc)
+                .count(),
+            2
+        );
+        TEST_LOW_LIGHT_HISTORY.set(Some(false));
+        assert_eq!(
+            code_rules_for(7808, 0xe36f_ad00_adf6_e332)
+                .filter(|r| r.from == 0xd84 || r.from == 0x1dfc)
+                .count(),
+            0
+        );
+        TEST_LOW_LIGHT_HISTORY.set(prev);
+    }
+
+    #[test]
+    fn reflection_cache_unifies_all_5_shaders_to_16x16_4608b() {
+        let expected: [(usize, u64); 5] = [
+            (8512, 0x425f_4f8e_ab8c_7578),
+            (9728, 0x4a91_3b36_d8c4_f41d),
+            (8512, 0x7e3c_ed6b_269c_dc97),
+            (7168, 0x1b47_fc62_14f0_1eab),
+            (6272, 0x9182_a516_b505_e2ab),
+        ];
+        assert_eq!(REFLECTION_CACHE_BYTES, 4608);
+        assert!(3332 + 256 * 4 <= REFLECTION_CACHE_BYTES);
+        assert_eq!(LDS_BYTES.len(), 5);
+        for (len, fnv) in expected {
+            assert!(is_ultra_gi_temporal_resolve(len, fnv), "{fnv:016x}");
+            assert_eq!(
+                LDS_BYTES.iter().find(|e| e.0 == len && e.1 == fnv).map(|e| e.2),
+                Some(4608),
+                "{fnv:016x}"
+            );
+            let entries: Vec<&Code> = REFLECTION_CACHE
+                .iter()
+                .filter(|r| r.len == len && r.fnv == fnv)
+                .collect();
+            assert!(!entries.is_empty(), "no REFLECTION_CACHE rules for {fnv:016x}");
+            for (i, r) in entries.iter().enumerate() {
+                assert!(r.every_host && r.from < r.to && r.to <= r.len);
+                assert_eq!(r.from % 4, 0);
+                assert_eq!(r.words.len() * 4, r.to - r.from);
+                for b in &entries[i + 1..] {
+                    assert!(r.to <= b.from || b.to <= r.from, "{fnv:016x} overlap");
+                }
+                for other in CODE.iter().filter(|o| o.len == len && o.fnv == fnv) {
+                    assert!(
+                        r.to <= other.from || other.to <= r.from,
+                        "{fnv:016x} overlaps CODE {:#x}..{:#x}",
+                        other.from, other.to
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fog_tile_bounds_preserves_pr2998_exits_to_0x7b4() {
+        let g708 = FOG_TILE_BOUNDS
+            .iter()
+            .find(|r| r.from == 0x708)
+            .expect("0x708 entry");
+        let g750 = FOG_TILE_BOUNDS
+            .iter()
+            .find(|r| r.from == 0x750)
+            .expect("0x750 entry");
+        assert_eq!(0x708 + 4 + 4 * (g708.words[0] & 0xFFFF) as usize, 0x7b4);
+        assert_eq!(0x750 + 12 + 4 * (g750.words[2] & 0xFFFF) as usize, 0x7b4);
+    }
+
+    #[test]
+    fn paired_and_lanes_tables_are_well_formed_and_nvidia_gated() {
+        assert_eq!(PAIRED.len(), 19);
+        assert_eq!(LANES.len(), 80);
+        let mut seen_pairs = std::collections::HashSet::new();
+        for &(m, p) in PAIRED {
+            assert!(seen_pairs.insert((m, p)), "duplicate pair ({m:016x}, {p:016x})");
+        }
+        let mut seen_lanes = std::collections::HashSet::new();
+        for &(m, n) in LANES {
+            assert!(seen_lanes.insert(m), "duplicate lane mesh {m:016x}");
+            assert!(matches!(n, 2 | 4), "unexpected lane count {n} for {m:016x}");
+        }
+        let prev_nv = super::super::lower::TEST_HOST_NVIDIA.replace(Some(false));
+        assert!(!travels_in_pairs(PAIRED[0].0, PAIRED[0].1));
+        super::super::lower::TEST_HOST_NVIDIA.set(Some(true));
+        assert!(travels_in_pairs(PAIRED[0].0, PAIRED[0].1));
+        assert!(!travels_in_pairs(PAIRED[0].0 ^ 1, PAIRED[0].1));
+        super::super::lower::TEST_HOST_NVIDIA.set(prev_nv);
+    }
+
+    #[test]
+    fn intel_alchemist_xe_hpg_bypasses_only_three_wave_wide_rules() {
+        let bypass = [
+            0x6f22_5b64_1c5b_0708,
+            0xa53a_7977_fe76_2268,
+            0xbe14_e72d_8636_2031,
+        ];
+        for h in bypass {
+            assert!(intel_xe_hpg_wave_wide_bypass(h));
+            assert_eq!(rule_for_host_with_intel(h, false, true, true), None, "{h:016x}");
+            for (nv, intel, hpg) in [
+                (false, true, false),
+                (true, false, false),
+                (false, false, false),
+                (false, false, true),
+            ] {
+                assert_eq!(
+                    rule_for_host_with_intel(h, nv, intel, hpg),
+                    Some(Rule::WaveWide),
+                    "{h:016x}"
+                );
+            }
+        }
+        for &(h, _) in WHOLE {
+            if !bypass.contains(&h) {
+                assert_eq!(
+                    rule_for_host_with_intel(h, false, true, true),
+                    rule_for_host_with_intel(h, false, true, false),
+                    "{h:016x}"
+                );
+            }
+        }
     }
 }
