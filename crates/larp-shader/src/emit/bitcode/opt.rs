@@ -16515,8 +16515,14 @@ impl Module {
         let mut any_repl = false;
         for (id, inst) in self.insts.iter().enumerate() {
             let use_blk = def_block[id];
+            if use_blk == usize::MAX {
+                continue;
+            }
             if let Op::Call(f, args) = &inst.op {
-                let name = self.funcs[*f as usize].name.as_str();
+                let Some(func) = self.funcs.get(*f as usize) else {
+                    continue;
+                };
+                let name = func.name.as_str();
                 if ((!self.keep_first_lane
                     && name.starts_with("dx.op.waveReadLaneFirst.")
                     && args
@@ -18680,11 +18686,15 @@ impl Module {
                 }
             }
         }
-            for md in &mut self.mds {
+        for md in &mut self.mds {
             if let MdDef::Value(_, V::Func(f)) = md {
                 *f = new[*f as usize];
             }
         }
+        // Neutralize detached dead `Op::Call` entries so any subsequent pass
+        // scanning `0..self.insts.len()` (e.g. second `optimise_with` after
+        // `weave()` or `road.rs`) cannot index past the compacted `self.funcs`.
+        self.scrub_detached_calls();
     }
 
     /// Like [`Module::bounded_memo`], for an `i32` register value holding `float_ty`
@@ -30663,5 +30673,34 @@ mod b2_blackwell_pipeline_tests {
         let V::Inst(cid) = clamped else { panic!() };
         let Op::Call(_, ref cargs) = s.m.insts[cid as usize].op else { panic!() };
         assert_eq!(cargs[1], sum, "clamp must read sum directly instead of carry select");
+    }
+
+    #[test]
+    fn drop_unused_functions_scrubs_detached_calls_before_fold_uniform() {
+        let mut s = crate::emit::shader::Shader::new(false);
+        let b = s.entry;
+        let i32t = s.t.i32;
+        let i1t = s.t.i1;
+        let k0 = s.m.i32(0);
+        let k95 = s.m.i32(95);
+        let k113 = s.m.i32(113);
+        let ktrue = s.m.bool(true);
+        let ft_keep = s.m.func_ty(i32t, vec![i32t, i32t]);
+        s.m.ptr(ft_keep);
+        let f_keep = s.m.function("dx.op.threadIdInGroup.i32", ft_keep, Some(Attr::ReadNone), false);
+        let _live = s.m.call(b, f_keep, vec![k95, k0]);
+        let ft_drop = s.m.func_ty(i1t, vec![i32t, i1t]);
+        s.m.ptr(ft_drop);
+        let f_drop = s.m.function("dx.op.waveAnyTrue", ft_drop, Some(Attr::ReadNone), false);
+        let dead_call = s.m.call(b, f_drop, vec![k113, ktrue]);
+        // Detach the call from `b.body` (simulating DCE before `drop_unused_functions`).
+        let V::Inst(dead_id) = dead_call else { panic!() };
+        s.m.blocks[b].body.retain(|&id| id != dead_id);
+        s.m.terminate(b, Term::Ret);
+        // `drop_unused_functions` removes `f_drop`, shrinking `self.funcs`, and must
+        // scrub the detached `Op::Call(f_drop, _)` so a second `fold_uniform_wave_reads`
+        // (e.g. after `weave()`) cannot index out of bounds into `self.funcs`.
+        s.m.drop_unused_functions();
+        assert!(!s.m.fold_uniform_wave_reads());
     }
 }
