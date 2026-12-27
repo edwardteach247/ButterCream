@@ -62,7 +62,6 @@ pub fn stream_stop_loan_bytes(passes: u64) -> u64 {
 static ARENA_DESCRIBE: std::sync::OnceLock<fn(usize) -> Option<String>> = std::sync::OnceLock::new();
 
 /// Points `LARP_CRASH_ARENA_DUMP` at a pager arena describer callback (`Q-2.2`).
-#[allow(dead_code)] // Cross-crate registration seam for `larp-gpu::pager`.
 pub fn describe_arena_with(describe: fn(usize) -> Option<String>) {
     let _ = ARENA_DESCRIBE.set(describe);
 }

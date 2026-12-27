@@ -268,93 +268,7 @@ fn install_photo_flash(base: usize, size: usize) {
 }
 
 // ---------------------------------------------------------------------------
-// 3. `tree_visibility` (`L1-pengvin tree_visibility.rs`, `HELD_FRAMES = 3`)
-// ---------------------------------------------------------------------------
-
-#[allow(dead_code)] // Cross-crate GPU upload seam pending in `larp-gpu` (`list.rs`).
-pub mod tree_visibility {
-    use std::sync::{LazyLock, Mutex};
-
-    /// Frames a selected far-tree root stays held against billboard fade flicker.
-    pub const HELD_FRAMES: u64 = 3;
-    const PACKED: u128 = 1 << 16;
-
-    #[derive(Clone, Copy, Debug)]
-    pub struct Selected {
-        pub key: u128,
-        pub end: f32,
-    }
-
-    impl Selected {
-        pub fn new(xyz: [f32; 3], slot: u16, packed: bool, end: f32) -> Option<Self> {
-            if !xyz.iter().all(|x| x.is_finite()) {
-                return None;
-            }
-            let place = xyz.iter().fold(0u128, |k, v| (k << 32) | u128::from(v.to_bits()));
-            Some(Self {
-                key: (place << 32) | if packed { PACKED } else { 0 } | u128::from(slot),
-                end,
-            })
-        }
-
-        pub fn packed(&self) -> bool {
-            self.key & PACKED != 0
-        }
-    }
-
-    #[derive(Default)]
-    pub struct Visibility {
-        recorded: Option<u64>,
-        last: Vec<Selected>,
-        pending: Vec<Selected>,
-    }
-
-    impl Visibility {
-        pub fn recent(&self, frame: u64) -> bool {
-            self.recorded
-                .is_some_and(|rec| frame.wrapping_sub(rec) <= HELD_FRAMES)
-        }
-
-        pub fn select(&mut self, item: Selected) {
-            self.pending.push(item);
-        }
-
-        pub fn acquire(&mut self, now: u64) -> &[Selected] {
-            if self.recorded != Some(now) {
-                if !self.recent(now) {
-                    self.last.clear();
-                }
-                self.recorded = Some(now);
-                self.pending.sort_unstable_by_key(|r| r.key);
-                self.pending.dedup_by(|next, kept| {
-                    let same = next.key == kept.key;
-                    if same {
-                        kept.end = if kept.packed() {
-                            kept.end.max(next.end)
-                        } else {
-                            kept.end.min(next.end)
-                        };
-                    }
-                    same
-                });
-                if !self.pending.is_empty() {
-                    std::mem::swap(&mut self.last, &mut self.pending);
-                    self.pending.clear();
-                }
-            }
-            &self.last
-        }
-    }
-
-    pub static STATE: LazyLock<Mutex<Visibility>> = LazyLock::new(Mutex::default);
-
-    pub fn enabled() -> bool {
-        super::switch_on("LARP_TREE_VIS_GUARD")
-    }
-}
-
-// ---------------------------------------------------------------------------
-// 4. `ccd_pair_lookup` (`W22A-4`, `L1-pengvin ccd_pair_lookup.rs`)
+// 3. `ccd_pair_lookup` (`W22A-4`, `L1-pengvin ccd_pair_lookup.rs`)
 // ---------------------------------------------------------------------------
 
 #[cfg(windows)]
@@ -1548,70 +1462,6 @@ fn install_map_types(base: usize, size: usize) {
 }
 
 // ---------------------------------------------------------------------------
-// 14. `spare` (`W22A-8(d)`, 4 x 8 x 4 MiB frame-heap overflow allocator)
-// ---------------------------------------------------------------------------
-
-#[allow(dead_code)] // Cross-crate `constant_heap::tail` seam pending in `larp-gpu`.
-pub mod spare {
-    use super::db;
-
-    pub const CHUNK_BYTES: usize = db::FRAME_HEAP_CHUNK_BYTES;
-    pub const FRAMES_KEPT: usize = db::FRAME_HEAP_FRAMES_KEPT;
-    pub const MOST_CHUNKS: usize = db::FRAME_HEAP_MOST_CHUNKS;
-
-    #[derive(Default)]
-    pub struct Frame {
-        pub epoch: u32,
-        chunks: Vec<(usize, usize)>,
-        current: usize,
-        next: usize,
-    }
-
-    pub fn aligned(from: usize, align: u64, origin: u64) -> usize {
-        let past = (from as i64).wrapping_sub(origin as i64).rem_euclid(align as i64);
-        from + if past == 0 { 0 } else { (align as i64 - past) as usize }
-    }
-
-    impl Frame {
-        pub fn reset_if_new_epoch(&mut self, epoch: u32) {
-            if self.epoch != epoch {
-                self.epoch = epoch;
-                self.current = 0;
-                self.next = 0;
-            }
-        }
-
-        pub fn take(
-            &mut self,
-            size: usize,
-            align: u64,
-            origin: u64,
-            mut more: impl FnMut() -> Option<(usize, usize)>,
-        ) -> Option<usize> {
-            if align == 0 || size > CHUNK_BYTES {
-                return None;
-            }
-            loop {
-                if let Some(&(start, bytes)) = self.chunks.get(self.current) {
-                    let at = aligned(self.next.max(start), align, origin);
-                    if at.checked_add(size).is_some_and(|e| e <= start + bytes) {
-                        self.next = at + size;
-                        return Some(at);
-                    }
-                    self.current += 1;
-                    self.next = 0;
-                    continue;
-                }
-                if self.chunks.len() == MOST_CHUNKS {
-                    return None;
-                }
-                self.chunks.push(more()?);
-            }
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
 // Entry point
 // ---------------------------------------------------------------------------
 
@@ -1636,38 +1486,11 @@ pub fn install(blake3_hex: &str, base: usize, size: usize) {
     }
     install_script_shutdown_gc(base, size);
     install_map_types(base, size);
-    if tree_visibility::enabled() {
-        tracing::info!(
-            held_frames = tree_visibility::HELD_FRAMES,
-            "w22: tree_visibility state machine armed (GPU upload seam pending in list.rs)"
-        );
-    }
-    tracing::info!(
-        frame_mb = (spare::MOST_CHUNKS * spare::CHUNK_BYTES) >> 20,
-        frames = spare::FRAMES_KEPT,
-        "w22: spare 4x8x4MiB frame-heap overflow allocator ready (TAIL seam pending in larp-gpu)"
-    );
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn tree_visibility_holds_roots_for_three_frames_and_dedups() {
-        let mut vis = tree_visibility::Visibility::default();
-        let a = tree_visibility::Selected::new([1.0, 2.0, 3.0], 7, true, 100.0).unwrap();
-        let b = tree_visibility::Selected::new([1.0, 2.0, 3.0], 7, true, 250.0).unwrap();
-        vis.select(a);
-        vis.select(b);
-        let got = vis.acquire(10);
-        assert_eq!(got.len(), 1);
-        assert_eq!(got[0].end, 250.0);
-        assert!(vis.recent(13));
-        assert!(!vis.recent(14));
-        assert_eq!(vis.acquire(13).len(), 1);
-        assert_eq!(vis.acquire(14).len(), 0);
-    }
 
     #[test]
     fn vehicle_lod_compaction_keeps_most_recent_unique_entries_within_cap() {
@@ -1700,23 +1523,5 @@ mod tests {
         assert!(!s.allows_immediate());
         s.scoped_holds = 0;
         assert!(s.allows_immediate());
-    }
-
-    #[test]
-    fn spare_frame_allocator_aligns_and_caps_at_eight_chunks() {
-        let mut f = spare::Frame::default();
-        let mut next_base = 0x1000_0000usize;
-        let mut got = 0usize;
-        while f
-            .take(spare::CHUNK_BYTES - 0x1000, 0x1000, 0, || {
-                let b = next_base;
-                next_base += spare::CHUNK_BYTES;
-                Some((b, spare::CHUNK_BYTES))
-            })
-            .is_some()
-        {
-            got += 1;
-        }
-        assert_eq!(got, spare::MOST_CHUNKS);
     }
 }

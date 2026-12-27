@@ -274,7 +274,7 @@ pub(crate) fn evict_disk_backed() {
                 freed_dxil += n;
                 n_dxil += 1;
                 if shader.counted {
-                    let _ = KEPT[3].try_update(Relaxed, Relaxed, |cur| Some(cur.saturating_sub(n)));
+                    refund_evicted_dxil(n);
                 }
             }
         }
@@ -2461,7 +2461,6 @@ pub(crate) fn charge_reloaded_dxil(bytes: u64) {
 }
 
 /// Refunds evicted DXIL bytes from `KEPT[3]` saturating at zero (`W22C-8`, `#1343`).
-#[cfg_attr(not(test), allow(dead_code))]
 #[inline]
 pub(crate) fn refund_evicted_dxil(bytes: u64) {
     if bytes > 0 {

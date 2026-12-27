@@ -79,7 +79,6 @@ static WORLD_MIP_BIAS_PROBE: OnceLock<fn() -> f32> = OnceLock::new();
 static IMPOSTER_QUALITY_CUR: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(4);
 
 /// Registers the host `world_mip_bias` callback used by the `W22D-5` imposter quality hook.
-#[allow(dead_code)]
 pub fn set_world_mip_bias_probe(probe: fn() -> f32) {
     let _ = WORLD_MIP_BIAS_PROBE.set(probe);
 }

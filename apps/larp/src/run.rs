@@ -1928,9 +1928,9 @@ mod guest_text_lock_tests {
         std::fs::create_dir_all(&dir).unwrap();
         let marker = dir.join("dred-next-run.txt");
         std::fs::write(&marker, "1\n").unwrap();
-        assert_eq!(take_dred_next_run_marker(&dir), Some("1".to_owned()));
+        assert_eq!(super::take_dred_next_run_marker(&dir), Some("1".to_owned()));
         assert!(!marker.exists(), "marker must be consumed after one session");
-        assert_eq!(take_dred_next_run_marker(&dir), None);
+        assert_eq!(super::take_dred_next_run_marker(&dir), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

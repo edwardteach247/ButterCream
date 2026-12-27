@@ -338,7 +338,6 @@ pub(crate) fn rt_tile_kind() -> Kind {
 const RAYS_SMALL_CARD: u64 = 10 << 30;
 const RAYS_HEAP: u64 = 8 << 20;
 const RAYS_MOST: u64 = RAYS_HEAP / 2;
-#[cfg_attr(not(test), allow(dead_code))]
 const RAYS_SPARES: usize = (HEAP_SMALL / RAYS_HEAP) as usize;
 
 #[inline]
@@ -349,9 +348,8 @@ const fn rays_heaps_for(asked: Option<bool>, dedicated: u64) -> bool {
     }
 }
 
-/// True when `< 10 GiB` RT small-buffer heaps (`<= 4 MiB` into `8 MiB` heaps)
-/// are active (`W22C-6`, `02-larpcity #1422`).
-#[allow(dead_code)]
+/// True when `< 10 GiB` RT small-buffer heaps (`<= 4 MiB` into 4 MiB `CardTilesFixed`
+/// heaps) are active (`W22C-6`, `02-larpcity #1422`).
 pub(crate) fn rt_small_heaps_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     let asked = parse_env_tristate(std::env::var("LARP_RT_SMALL_HEAPS").ok().as_deref());
@@ -363,7 +361,6 @@ pub(crate) fn rt_small_heaps_enabled() -> bool {
 
 /// Attempts allocation from the dedicated small RT heap pool first when
 /// `small` is enabled and `pool == Pool::RayTracing` and `len <= RAYS_MOST`.
-#[cfg_attr(not(test), allow(dead_code))]
 fn take_rays_first<T>(
     kind: Kind,
     pool: crate::hostmem::Pool,
@@ -1157,6 +1154,8 @@ const fn spare_cap_for(kind: usize, card_pressure: bool, tight_vram: bool) -> us
         // `CardTexTilesFine`) keep 1 spare when VRAM headroom is ample (<88%),
         // 0 when tight or under pressure so empty fine-mip heaps return cleanly to DXGI.
         6 | 7 | 9 | 10 => if card_pressure || tight_vram { 0 } else { 1 },
+        // Small 4 MiB RT heap pool (`CardTilesFixed`, `W22C-6` `#1422`).
+        8 => if card_pressure || tight_vram { 0 } else { RAYS_SPARES },
         // Upload (64 MiB PC RAM) keeps 2 empty spares during active bursts
         // (128 MiB = 4 x 32 MiB upload rings, 0 MiB VRAM) so world-entry and
         // teleport bursts never hit a 51 ms synchronous `CreateHeap(64 MiB)`.
@@ -2589,8 +2588,14 @@ pub(crate) fn buffer(
     if len > MOST.min(heap_size(kind)) || device_lost() {
         return None;
     }
-    let (heap, number, at) = take(device, kind, len)?;
-    let initial_state = placed_buffer_initial_state(kind, state);
+    let (used_kind, (heap, number, at)) = take_rays_first(
+        kind,
+        pool,
+        len,
+        rt_small_heaps_enabled(),
+        |k| take(device, k, len),
+    )?;
+    let initial_state = placed_buffer_initial_state(used_kind, state);
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
         Width: size.max(1),
@@ -2607,7 +2612,7 @@ pub(crate) fn buffer(
     let placed = unsafe { device.CreatePlacedResource(&heap, at, &desc, initial_state, None, &mut made) };
     let Some(buffer) = placed.as_ref().ok().and(made) else {
         // No placed buffer was counted, so roll back the range without charging a release.
-        put_back(kind as usize, number, at, len);
+        put_back(used_kind as usize, number, at, len);
         if let Err(e) = &placed
             && creation_lost(e, "a placed buffer's creation")
         {
@@ -2618,13 +2623,13 @@ pub(crate) fn buffer(
             tracing::warn!(
                 error = ?placed.err(),
                 size,
-                kind = kind as usize,
+                kind = used_kind as usize,
                 "a buffer could not be placed in a heap of ours: committed instead (said once)"
             );
         });
         return None;
     };
-    attach_piece(buffer, pool, kind, number, at, len)
+    attach_piece(buffer, pool, used_kind, number, at, len)
 }
 
 /// Like [`buffer`], but places the resource via `ID3D12Device10::CreatePlacedResource2`
@@ -2643,7 +2648,13 @@ pub(crate) fn buffer_enhanced(
         return None;
     }
     let device10 = device.cast::<ID3D12Device10>().ok()?;
-    let (heap, number, at) = take(device, kind, len)?;
+    let (used_kind, (heap, number, at)) = take_rays_first(
+        kind,
+        pool,
+        len,
+        rt_small_heaps_enabled(),
+        |k| take(device, k, len),
+    )?;
     let desc = D3D12_RESOURCE_DESC1 {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
         Width: size.max(1),
@@ -2661,7 +2672,7 @@ pub(crate) fn buffer_enhanced(
         device10.CreatePlacedResource2(&heap, at, &desc, D3D12_BARRIER_LAYOUT_UNDEFINED, None, None, &mut made)
     };
     let Some(buffer) = placed.as_ref().ok().and(made) else {
-        put_back(kind as usize, number, at, len);
+        put_back(used_kind as usize, number, at, len);
         if let Err(e) = &placed
             && creation_lost(e, "an enhanced placed buffer's creation")
         {
@@ -2672,13 +2683,13 @@ pub(crate) fn buffer_enhanced(
             tracing::warn!(
                 error = ?placed.err(),
                 size,
-                kind = kind as usize,
+                kind = used_kind as usize,
                 "an enhanced-barrier buffer could not be placed in a heap of ours: committed instead (said once)"
             );
         });
         return None;
     };
-    attach_piece(buffer, pool, kind, number, at, len)
+    attach_piece(buffer, pool, used_kind, number, at, len)
 }
 
 fn attach_piece(

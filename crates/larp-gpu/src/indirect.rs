@@ -7143,10 +7143,8 @@ pub(crate) fn note_missing_compute_dispatch() {
 /// Whether indirect dispatch/draw calls should route through the argument clamp
 /// because a compute dispatch was dropped within the last 60 frames.
 ///
-/// Coordinator stitch hook in `draw/indirect.rs`:
-/// when `crate::indirect::missing_compute_guard_active()`, force argument clamping
-/// (or skip unclamped calls) so stale uninitialized memory cannot trigger a 4B-group TDR.
-#[allow(dead_code)] // Coordinator stitch target from `draw/indirect.rs`.
+/// Used by `draw/indirect.rs` to force argument clamping (or skip unclamped
+/// calls) so stale uninitialized memory cannot trigger a 4B-group TDR.
 #[inline]
 pub(crate) fn missing_compute_guard_active() -> bool {
     let until = MISSING_COMPUTE_UNTIL.load(std::sync::atomic::Ordering::Acquire);

@@ -144,7 +144,7 @@ pub fn uma_mode() -> bool {
     if let Some(v) = forced {
         return v && (crate::host::uma_opt() || crate::host::is_uma_if_ready());
     }
-    (crate::host::uma_opt() || crate::host::is_uma_if_ready()) && !has_explicit_budget()
+    gpu_textures_use_os_ram()
 }
 
 /// True when the active card budget is tight (`< 12,800 MiB`, `27-cnf-kittygasm d73298e`).
@@ -165,7 +165,6 @@ pub fn vram_budget_and_used() -> Option<(u64, u64, u64)> {
 /// only on integrated/UMA adapters where GPU textures reside directly in OS RAM
 /// (never on discrete GPUs with dedicated VRAM or explicit `--card-budget`).
 #[inline]
-#[allow(dead_code)]
 pub(crate) fn gpu_textures_use_os_ram() -> bool {
     gpu_textures_use_os_ram_for(
         crate::host::uma_opt() || crate::host::is_uma_if_ready(),
@@ -174,7 +173,6 @@ pub(crate) fn gpu_textures_use_os_ram() -> bool {
 }
 
 #[inline]
-#[cfg_attr(not(test), allow(dead_code))]
 const fn gpu_textures_use_os_ram_for(is_uma: bool, explicit_budget: bool) -> bool {
     is_uma && !explicit_budget
 }
@@ -185,7 +183,6 @@ pub(crate) const VRAM_NEIGHBOUR_MIN_MB: u64 = 200;
 
 /// Extracts `(pid, name)` from a PDH `\GPU Process Memory(*)\Dedicated Usage`
 /// instance name (format `pid_<digits>_luid_...` or `pid_<digits>`).
-#[cfg_attr(not(test), allow(dead_code))]
 fn parse_pdh_gpu_process_pid(instance: &str) -> Option<u32> {
     let rest = instance.strip_prefix("pid_")?;
     let digits = rest.split('_').next()?;
@@ -194,7 +191,6 @@ fn parse_pdh_gpu_process_pid(instance: &str) -> Option<u32> {
 
 /// Filters external VRAM neighbours holding `>= min_mb` MiB, excluding `self_pid`,
 /// sorted largest-first (`Q-2.2`, `42-yotikz 206b4a4`).
-#[cfg_attr(not(test), allow(dead_code))]
 fn filter_vram_neighbours(samples: &[(u32, u64)], self_pid: u32, min_mb: u64) -> Vec<(u32, u64)> {
     let min_bytes = min_mb.saturating_mul(1 << 20);
     let mut by_pid: Vec<(u32, u64)> = Vec::new();
@@ -216,7 +212,6 @@ fn filter_vram_neighbours(samples: &[(u32, u64)], self_pid: u32, min_mb: u64) ->
 /// Best-effort PDH logger for external processes holding `>= 200 MB` dedicated
 /// VRAM (`Q-2.2`, `42-yotikz 206b4a4`). Rate-limited to once per 30 s and loaded
 /// dynamically from `pdh.dll` (zero link-time dependency, zero hot-path cost).
-#[allow(dead_code)]
 pub(crate) fn log_vram_neighbours() {
     static LAST_MS: AtomicU64 = AtomicU64::new(0);
     let now = crate::host::now_ms();
@@ -1564,6 +1559,7 @@ fn check_wddm_spill_guard(figures: Figures) {
             sustained_looks = action.sustained,
             "WDDM VRAM budget exceeded; consider lowering RT/GI/streaming settings"
         );
+        log_vram_neighbours();
     }
     if action.trim {
         SPILL_TRIM_ASKED.store(true, std::sync::atomic::Ordering::Release);

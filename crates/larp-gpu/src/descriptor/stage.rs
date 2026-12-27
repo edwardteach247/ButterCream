@@ -889,17 +889,12 @@ impl Live {
 
 /// `W23C-2` (`02-larpcity #1365/#1530/#1541`): unsubmitted closed-list retirement
 /// thresholds (`10s / 300f` normal, `2s / 30f` when card memory is full).
-#[allow(dead_code)]
 pub(crate) const ABANDON_NORMAL_MS: u64 = 10_000;
-#[allow(dead_code)]
 pub(crate) const ABANDON_NORMAL_FRAMES: u64 = 300;
-#[allow(dead_code)]
 pub(crate) const ABANDON_FULL_MS: u64 = 2_000;
-#[allow(dead_code)]
 pub(crate) const ABANDON_FULL_FRAMES: u64 = 30;
 
 /// Kill-switch for unsubmitted closed-list retirement (`LARP_GIVE_UP_LISTS=0`).
-#[allow(dead_code)]
 pub(crate) fn give_up_lists_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
@@ -911,11 +906,8 @@ pub(crate) fn give_up_lists_enabled() -> bool {
 
 /// Separate log-spam caps (`02-larpcity #1541`) so abandoned lists never mask
 /// still-live pinned lists holding back VRAM.
-#[allow(dead_code)]
 static ABANDONED_LISTS_LOGGED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-#[allow(dead_code)]
 static PINNED_HOLD_LOGGED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-#[allow(dead_code)]
 const HOLD_LOG_CAP: usize = 16;
 
 /// Metadata tracked for an active serial eligible for `W23C-2` closed-list retirement.
@@ -977,12 +969,6 @@ impl DeferredSlot {
         self.pinned = true;
     }
 
-    #[allow(dead_code)]
-    #[inline]
-    pub(crate) fn is_pinned(&self) -> bool {
-        self.pinned
-    }
-
     #[inline]
     pub(crate) fn serial(&self) -> u64 {
         self.live.serial()
@@ -1031,6 +1017,17 @@ pub(crate) fn mark_list_closed(serial: u64, now_ms: u64, now_frame: u64, pinned:
                 pinned,
             },
         ));
+    }
+}
+
+/// Removes a reset/submitted list's serial from `CLOSED_LISTS` without ending `ORDER.live`.
+pub(crate) fn forget_closed_list(serial: u64) {
+    if serial == 0 {
+        return;
+    }
+    let mut closed = CLOSED_LISTS.lock().unwrap_or_else(|e| e.into_inner());
+    if !closed.is_empty() {
+        closed.retain(|(s, _)| *s != serial);
     }
 }
 

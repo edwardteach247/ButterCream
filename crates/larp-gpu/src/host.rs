@@ -32469,6 +32469,7 @@ impl HostList {
             let cleared_serial = std::mem::replace(self.stage_serial.get_mut(), 0);
             if cleared_serial != 0 {
                 forget_closed_query_answers(cleared_serial);
+                crate::descriptor::stage::forget_closed_list(cleared_serial);
             }
         }
         #[cfg(feature = "diagnostics")]
@@ -32968,6 +32969,7 @@ impl HostList {
             let cleared_serial = self.stage_serial.swap(0, Ordering::Relaxed);
             if cleared_serial != 0 {
                 forget_closed_query_answers(cleared_serial);
+                crate::descriptor::stage::forget_closed_list(cleared_serial);
             }
             self.record_cache.release();
         }
@@ -39709,6 +39711,14 @@ pub fn fg_notice() -> Option<crate::slfg::notice::NoticeBanner> {
     *FG_NOTICE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// `slfg::asked_per_frame()` returns total frames per title frame (`1` when off,
+/// `>= 2` when Streamline FG generates frames), whereas `dlssfg::asked_count()`
+/// returns generated frames (`0` when off).
+#[inline]
+const fn fg_requested(sl_asked_per_frame: u32, dlssfg_asked_count: u32) -> bool {
+    sl_asked_per_frame > 1 || dlssfg_asked_count > 0
+}
+
 fn slfg_notice_why() -> Option<crate::slfg::notice::Why> {
     use crate::slfg::notice::Why;
     if crate::slfg::gave_way() {
@@ -39717,9 +39727,8 @@ fn slfg_notice_why() -> Option<crate::slfg::notice::Why> {
     if crate::slfg::out_of_focus() {
         return Some(Why::NoFocus);
     }
-    let sl_asked = crate::slfg::asked_per_frame();
-    let fg_asked = sl_asked > 0 || crate::dlssfg::asked_count() > 0;
-    if crate::slfg::backend_streamline() && sl_asked > 0 && !crate::slfg::ready() && crate::slfg::dir().is_none() {
+    let fg_asked = fg_requested(crate::slfg::asked_per_frame(), crate::dlssfg::asked_count());
+    if crate::slfg::backend_streamline() && fg_asked && !crate::slfg::ready() && crate::slfg::dir().is_none() {
         return Some(Why::NoFiles);
     }
     if fg_asked
@@ -45092,13 +45101,11 @@ pub fn set_borderless(on: bool) -> bool {
 }
 
 /// Optional mouse-drag cancel hook registered by `larp-hle` (avoids a cyclic
-/// `larp-gpu -> larp-hle` crate dependency). Coordinator stitch hook: call
-/// `larp_gpu::host::register_drag_cancel_hook(larp_hle::settings::look::cancel_mouse_drag_on_message);`
-/// during startup so `WM_CANCELMODE | WM_KILLFOCUS | WM_CAPTURECHANGED | WM_SIZE`
-/// invoke `look.rs:2261` directly.
+/// `larp-gpu -> larp-hle` crate dependency). Registered at startup with
+/// `larp_hle::settings::cancel_mouse_drag_on_message` so
+/// `WM_CANCELMODE | WM_KILLFOCUS | WM_CAPTURECHANGED | WM_SIZE` cancel active drags.
 static DRAG_CANCEL_HOOK: OnceLock<fn(u32) -> bool> = OnceLock::new();
 
-#[allow(dead_code)] // Coordinator stitch target: register `larp_hle::settings::look::cancel_mouse_drag_on_message` at startup.
 pub fn register_drag_cancel_hook(hook: fn(u32) -> bool) {
     let _ = DRAG_CANCEL_HOOK.set(hook);
 }
@@ -47198,5 +47205,15 @@ mod mips_encode_dispatch_tests {
             REAPER_COALESCE_BYTES,
             REAPER_COALESCE_BYTES + 1024
         ));
+    }
+
+    #[test]
+    fn fg_requested_treats_slfg_one_frame_per_title_frame_as_off() {
+        use super::fg_requested;
+        assert!(!fg_requested(0, 0));
+        assert!(!fg_requested(1, 0));
+        assert!(fg_requested(2, 0));
+        assert!(fg_requested(1, 1));
+        assert!(fg_requested(0, 2));
     }
 }

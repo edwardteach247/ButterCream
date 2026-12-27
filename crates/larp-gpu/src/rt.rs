@@ -5103,20 +5103,6 @@ fn take_stale_live<T>(
     kept.take()
 }
 
-/// `W22A-13(a)` (`02-larpcity #1452`): Intel Battlemage (Arc B-series) requires
-/// raw byte-address UAVs (`DXGI_FORMAT_R32_TYPELESS` + `D3D12_BUFFER_UAV_FLAG_RAW`)
-/// for the 21 RT material counters.
-#[allow(dead_code)]
-pub(crate) const RT_MATERIAL_COUNTER_COUNT: u32 = 21;
-#[allow(dead_code)]
-pub(crate) const RT_MATERIAL_COUNTER_BYTES: u32 = RT_MATERIAL_COUNTER_COUNT * 4;
-
-#[inline]
-#[allow(dead_code)]
-pub(crate) const fn needs_raw_rt_counter_uav(vendor_id: u32, device_id: u32) -> bool {
-    vendor_id == 0x8086 && ((device_id & 0xFF00) == 0xE200 || (device_id & 0xFF00) == 0x6400)
-}
-
 /// `W23C-4(b)` (`02-larpcity #1319`): idle age and per-second cap for retiring
 /// stale 4 MiB RT live-table pages on any over-target GPU.
 const LIVE_CHUNK_IDLE_RETIRE_MS: u64 = 5_000;
@@ -21537,12 +21523,6 @@ mod live_parts_tests {
         // `structure_updatable` gates `ALLOW_UPDATE` on the absence of quantized positions.
         assert!(structure_updatable(0x01, false));
         assert!(structure_updatable(0x21, false));
-        // W22A-13(a): Battlemage raw byte-address UAV predicate for 21 RT material counters.
-        assert!(super::needs_raw_rt_counter_uav(0x8086, 0xE20B));
-        assert!(super::needs_raw_rt_counter_uav(0x8086, 0x6400));
-        assert!(!super::needs_raw_rt_counter_uav(0x8086, 0x56A0)); // Alchemist
-        assert!(!super::needs_raw_rt_counter_uav(0x10DE, 0xE20B)); // NVIDIA
-        assert_eq!(super::RT_MATERIAL_COUNTER_BYTES, 84);
         // W22A-13(b): POSITIONS FXC shader supports zero-fill without SM6 isfinite().
         assert!(super::POSITIONS.contains("zero_fill ? uint3(0u, 0u, 0u)"));
         assert!(!super::POSITIONS.contains("isfinite("));

@@ -3479,46 +3479,6 @@ pub(crate) fn texture(
     texture_inner(host, desc, state, false)
 }
 
-/// Returns `true` for small 1-row Map-filled palette textures (e.g. `256x1`
-/// palettes recreated ~65x/s, `W22C-4(c)` / `119-tempo 1d65632`). Placing them
-/// inside D3D12MA's persistent heaps cuts title-thread creation from `1.52 ms`
-/// committed allocation down to `0.04 ms`.
-#[inline]
-#[allow(dead_code)]
-pub(crate) fn is_small_map_filled_palette(desc: &D3D12_RESOURCE_DESC) -> bool {
-    use windows::Win32::Graphics::Direct3D12::{
-        D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
-        D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-    };
-    let forbidden = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0
-        | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0
-        | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0;
-    desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
-        && desc.Height == 1
-        && desc.Width > 0
-        && desc.Width <= 1024
-        && desc.DepthOrArraySize == 1
-        && desc.MipLevels <= 1
-        && desc.SampleDesc.Count <= 1
-        && (desc.Flags.0 & forbidden) == 0
-}
-
-/// Places a small 1-row palette texture (`is_small_map_filled_palette`) inside
-/// D3D12MA's persistent heap (`W22C-4(c)` / `119-tempo 1d65632`). Returns `None`
-/// for non-matching descriptors or allocator fallback so callers fall back cleanly.
-#[track_caller]
-#[allow(dead_code)]
-pub(crate) fn persistent_palette_texture(
-    host: &crate::host::Host,
-    desc: &D3D12_RESOURCE_DESC,
-    state: D3D12_RESOURCE_STATES,
-) -> Option<(ID3D12Resource, u64)> {
-    if !is_small_map_filled_palette(desc) {
-        return None;
-    }
-    texture(host, desc, state)
-}
-
 /// As [`texture`], additionally seeding the consume-once TLS `heap_of` handoff
 /// for callers (`resource::placed_host_texture` -> `texevents::Hosted`) that
 /// immediately query `texheap::heap_of(&texture)` on the same thread.
@@ -5141,24 +5101,6 @@ mod tests {
         assert!(!super::reg_non_rtds_miss_refill_ready(true, true, true, true, 0, 1, 2, 0, false, cd, 1_499));
         assert!(!super::reg_non_rtds_miss_refill_ready(true, true, true, true, 0, 1, 2, 1, false, cd, 1_500));
         assert!(!super::reg_non_rtds_miss_refill_ready(true, true, true, true, 0, 1, 2, 0, true, cd, 1_500));
-
-        // W22C-4(c): 256x1 Map-filled palette helper matches only small 1-row plain 2D textures.
-        let mut pal = windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC::default();
-        pal.Dimension = windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-        pal.Width = 256;
-        pal.Height = 1;
-        pal.DepthOrArraySize = 1;
-        pal.MipLevels = 1;
-        pal.SampleDesc.Count = 1;
-        assert!(super::is_small_map_filled_palette(&pal));
-        let mut tall = pal;
-        tall.Height = 2;
-        assert!(!super::is_small_map_filled_palette(&tall));
-        let mut rt = pal;
-        rt.Flags = windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAGS(
-            windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0,
-        );
-        assert!(!super::is_small_map_filled_palette(&rt));
     }
 
     #[test]
