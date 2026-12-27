@@ -1174,6 +1174,196 @@ const NULL_KIND_BUF_UAV_UINT: u8 = 8;
 const NULL_KIND_BUF_UAV_SINT: u8 = 9;
 const NULL_KIND_DEFAULT_SRV: u8 = 10;
 
+/// Compact 1-byte per-slot descriptor shape tag (`128-claudetheftauto-hustler`
+/// `render/views.rs`, GPL-3.0-or-later) preserving UAV dimension and numeric class
+/// across slot retirement (`return_null_slots_batch` / `make_null`).
+///
+/// Layout: `bits 0..=3` dimension (`1`=buffer, `2`=1D, `3`=1DArray, `4`=2D,
+/// `5`=2DArray, `8`=3D), `bits 4..=5` numeric class (`DECIMALS`/`WHOLE`/`RAW`),
+/// `bit 6` `SLOT_WRITES` (UAV), `bit 7` `SLOT_THERE` (live backing).
+const SLOT_DIM_MASK: u8 = 0x0F;
+const SLOT_NUM_MASK: u8 = 0x30;
+const SLOT_NUM_DECIMALS: u8 = 0x00;
+const SLOT_NUM_WHOLE: u8 = 0x10;
+const SLOT_NUM_RAW: u8 = 0x20;
+const SLOT_WRITES: u8 = 0x40;
+const SLOT_THERE: u8 = 0x80;
+
+const NULL_UAV_DIMS: [u8; 6] = [1, 2, 3, 4, 5, 8];
+const NULL_UAV_NUMS: [u8; 3] = [SLOT_NUM_DECIMALS, SLOT_NUM_WHOLE, SLOT_NUM_RAW];
+const NULL_UAV_COUNT: usize = NULL_UAV_DIMS.len() * NULL_UAV_NUMS.len();
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RetireAction {
+    NullSrv,
+    NullUav(u8),
+}
+
+#[inline]
+fn is_whole_dxgi_format(format: u32) -> bool {
+    matches!(
+        format,
+        3 | 4 | 7 | 8 | 12 | 14 | 17 | 18 | 25 | 30 | 32 | 36 | 38 | 42 | 43 | 50 | 52 | 57 | 59 | 62 | 64
+    )
+}
+
+#[inline]
+fn uav_slot_kind_from_words(words: &[u32; 10], fallback_format: u32, there: bool) -> u8 {
+    let raw_fmt = if words[0] == 0 { fallback_format } else { words[0] };
+    let pc_fmt = crate::resource::pc_format(raw_fmt);
+    let num = if pc_fmt == 0 || is_whole_dxgi_format(pc_fmt) {
+        SLOT_NUM_WHOLE
+    } else {
+        SLOT_NUM_DECIMALS
+    };
+    let (dim, num) = match words[1] {
+        1 if words[0] == 0 || (pc_fmt == 39 && words[8] & 1 != 0) => (1u8, SLOT_NUM_RAW),
+        d @ (1 | 2 | 3 | 4 | 5 | 8) => (d as u8, num),
+        7 => (5u8, num),
+        _ => (4u8, num),
+    };
+    SLOT_WRITES | num | dim | if there { SLOT_THERE } else { 0 }
+}
+
+fn slot_kind_for(view: &View, there: bool) -> u8 {
+    match view {
+        View::Unordered(r, _, Some(words)) => {
+            let fallback = crate::resource::view_format(*r as crate::object::This).unwrap_or(0);
+            uav_slot_kind_from_words(words, fallback, there)
+        }
+        View::Unordered(r, _, None) => {
+            let this = *r as crate::object::This;
+            if crate::resource::buffer_bytes(this).is_some() {
+                SLOT_WRITES | SLOT_NUM_RAW | 1 | if there { SLOT_THERE } else { 0 }
+            } else {
+                let fmt = crate::resource::view_format(this).unwrap_or(0);
+                let pc_fmt = crate::resource::pc_format(fmt);
+                let num = if pc_fmt == 0 || is_whole_dxgi_format(pc_fmt) {
+                    SLOT_NUM_WHOLE
+                } else {
+                    SLOT_NUM_DECIMALS
+                };
+                let dim = crate::resource::null_view_shape(this).map_or(4u8, |(_, d, slices, _)| {
+                    match d {
+                        1 => 1,
+                        2 => if slices > 1 { 3 } else { 2 },
+                        4 => 8,
+                        _ => if slices > 1 { 5 } else { 4 },
+                    }
+                });
+                SLOT_WRITES | num | dim | if there { SLOT_THERE } else { 0 }
+            }
+        }
+        View::Placed(true, resource, desc) => {
+            let mut w = [0u32; 10];
+            w.copy_from_slice(&desc[..10]);
+            if w[1] == 0 && resource[0] == 1 {
+                w[1] = 1;
+            }
+            uav_slot_kind_from_words(&w, 0, there)
+        }
+        _ => 0,
+    }
+}
+
+#[inline]
+fn retire_slot_action(was: u8) -> (RetireAction, u8) {
+    if was & SLOT_WRITES != 0 {
+        let kept = was & !SLOT_THERE;
+        (RetireAction::NullUav(kept), kept)
+    } else {
+        (RetireAction::NullSrv, 0)
+    }
+}
+
+#[inline]
+fn retired_null_kind_for(action: RetireAction) -> u8 {
+    match action {
+        RetireAction::NullSrv => NULL_KIND_DEFAULT_SRV,
+        RetireAction::NullUav(kind) if (kind & SLOT_DIM_MASK) == 1 => match kind & SLOT_NUM_MASK {
+            SLOT_NUM_RAW => NULL_KIND_BUF_UAV_RAW,
+            SLOT_NUM_WHOLE => NULL_KIND_BUF_UAV_UINT,
+            _ => NULL_KIND_BUF_UAV_FLOAT,
+        },
+        RetireAction::NullUav(_) => NULL_KIND_OTHER,
+    }
+}
+
+#[inline]
+fn null_uav_table_index(kind: u8) -> usize {
+    let dim_idx = match kind & SLOT_DIM_MASK {
+        1 => 0,
+        2 => 1,
+        3 => 2,
+        4 => 3,
+        5 => 4,
+        8 => 5,
+        _ => 3,
+    };
+    let num_idx = match kind & SLOT_NUM_MASK {
+        SLOT_NUM_DECIMALS => 0,
+        SLOT_NUM_WHOLE => 1,
+        SLOT_NUM_RAW => 2,
+        _ => 1,
+    };
+    dim_idx * NULL_UAV_NUMS.len() + num_idx
+}
+
+fn null_uav_desc_for_slot_kind(kind: u8) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
+    let dim = kind & SLOT_DIM_MASK;
+    let num = kind & SLOT_NUM_MASK;
+    let format = match (dim, num) {
+        (1, SLOT_NUM_RAW) => DXGI_FORMAT_R32_TYPELESS,
+        (_, SLOT_NUM_WHOLE | SLOT_NUM_RAW) => DXGI_FORMAT_R32_UINT,
+        _ => DXGI_FORMAT_R32_FLOAT,
+    };
+    let mut desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        Format: format,
+        ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+        ..Default::default()
+    };
+    match dim {
+        1 => {
+            desc.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+            desc.Anonymous.Buffer = D3D12_BUFFER_UAV {
+                NumElements: 1,
+                Flags: if num == SLOT_NUM_RAW {
+                    D3D12_BUFFER_UAV_FLAG_RAW
+                } else {
+                    D3D12_BUFFER_UAV_FLAG_NONE
+                },
+                ..Default::default()
+            };
+        }
+        2 => {
+            desc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE1D;
+        }
+        3 => {
+            desc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE1DARRAY;
+            desc.Anonymous.Texture1DArray = D3D12_TEX1D_ARRAY_UAV {
+                ArraySize: 1,
+                ..Default::default()
+            };
+        }
+        5 => {
+            desc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2DARRAY;
+            desc.Anonymous.Texture2DArray = D3D12_TEX2D_ARRAY_UAV {
+                ArraySize: 1,
+                ..Default::default()
+            };
+        }
+        8 => {
+            desc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE3D;
+            desc.Anonymous.Texture3D = D3D12_TEX3D_UAV {
+                WSize: u32::MAX,
+                ..Default::default()
+            };
+        }
+        _ => {}
+    }
+    desc
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum NullBufferKind {
     Raw,
@@ -1295,6 +1485,9 @@ pub(crate) struct HostHeap {
     /// Per-slot null descriptor kind (protected by `made_locks[index & 63]`)
     /// so repeated `By::Write` buffer views skip redundant `null_for` driver calls.
     null_kind: Box<[std::sync::atomic::AtomicU8]>,
+    /// Per-slot 1-byte descriptor shape tag (`SLOT_THERE | SLOT_WRITES | num | dim`)
+    /// preserving typed NULL UAV shapes when slots retire.
+    slot_kind: Box<[std::sync::atomic::AtomicU8]>,
     /// `<= 12 GiB` VRAM `frame_reset` sweep (`super::keptsweep::stale`): exact null kind of the view
     /// pinned in virtual slot `index` (`NULL_KIND_OTHER` for none/textures);
     /// zero-length when off (zero memory or CPU cost).
@@ -2509,6 +2702,9 @@ impl HostHeap {
                 .collect(),
             null_kind: (0..phys_cap as usize)
                 .map(|_| std::sync::atomic::AtomicU8::new(if sampler { NULL_KIND_OTHER } else { NULL_KIND_DEFAULT_SRV }))
+                .collect(),
+            slot_kind: (0..if sampler { 0 } else { phys_cap as usize })
+                .map(|_| std::sync::atomic::AtomicU8::new(0))
                 .collect(),
             sweep_kind: (0..if low_vram_kept_sweep_enabled() && !sampler {
                 count as usize
@@ -4648,7 +4844,12 @@ impl HostHeap {
                 .get(reg_word)
                 .is_some_and(|w| w.load(std::sync::atomic::Ordering::Relaxed) & reg_bit != 0);
             self.store_made(index, 0);
-            self.null_kind[index as usize].store(NULL_KIND_DEFAULT_SRV, std::sync::atomic::Ordering::Relaxed);
+            let was_kind = self.slot_kind.get(index as usize).map_or(0, |k| k.load(std::sync::atomic::Ordering::Relaxed));
+            let (action, next_kind) = retire_slot_action(was_kind);
+            if let Some(k) = self.slot_kind.get(index as usize) {
+                store_u8_if_changed(k, next_kind, std::sync::atomic::Ordering::Relaxed);
+            }
+            self.null_kind[index as usize].store(retired_null_kind_for(action), std::sync::atomic::Ordering::Relaxed);
             self.set_shift(index, 0);
             #[cfg(feature = "diagnostics")]
             self.set_null_why(index, 0);
@@ -4663,7 +4864,10 @@ impl HostHeap {
                 crate::texevents::not_shown(handle);
             }
             let cpu = self.cpu(index);
-            dst_handles.push(cpu);
+            match action {
+                RetireAction::NullUav(uav_kind) => copy_null_uav(&host.device, uav_kind, cpu),
+                RetireAction::NullSrv => dst_handles.push(cpu),
+            }
             crate::shows::wrote(cpu, None, "null");
         }
         if !dst_handles.is_empty() {
@@ -4672,12 +4876,28 @@ impl HostHeap {
         fallback
     }
 
-    /// Makes slot `index` read nothing: a null view, or a plain sampler.
+    /// Makes slot `index` read nothing: a null view (preserving typed NULL UAV
+    /// shape when the slot previously held a UAV), or a plain sampler.
     pub(crate) fn make_null(&self, index: u32) {
         if self.sampler {
             self.null_sampler(index);
         } else {
-            null_view(self.cpu(index));
+            let was_kind = self.slot_kind.get(index as usize).map_or(0, |k| k.load(std::sync::atomic::Ordering::Relaxed));
+            let (action, next_kind) = retire_slot_action(was_kind);
+            if let Some(k) = self.slot_kind.get(index as usize) {
+                store_u8_if_changed(k, next_kind, std::sync::atomic::Ordering::Relaxed);
+            }
+            if let Some(nk) = self.null_kind.get(index as usize) {
+                store_u8_if_changed(nk, retired_null_kind_for(action), std::sync::atomic::Ordering::Relaxed);
+            }
+            let cpu = self.cpu(index);
+            match (action, host()) {
+                (RetireAction::NullUav(uav_kind), Some(h)) => {
+                    copy_null_uav(&h.device, uav_kind, cpu);
+                    crate::shows::wrote(cpu, None, "null");
+                }
+                _ => null_view(cpu),
+            }
         }
         self.set_shift(index, 0);
         #[cfg(feature = "diagnostics")]
@@ -4725,6 +4945,11 @@ impl HostHeap {
     /// Makes slot `index` (as [`HostHeap::make_held`]) a null view of the
     /// kind `view` is.
     pub(crate) fn make_null_for(&self, index: u32, view: &View) {
+        if !self.sampler
+            && let Some(k) = self.slot_kind.get(index as usize)
+        {
+            store_u8_if_changed(k, slot_kind_for(view, false), std::sync::atomic::Ordering::Relaxed);
+        }
         null_for(view, self.cpu(index));
         self.set_shift(index, 0);
     }
@@ -6564,6 +6789,12 @@ fn view_object_addr(view: &View) -> u64 {
                 // `Acquire` observers see a fully-nulled slot.
                 self.null_kind[phys as usize].store(wanted, std::sync::atomic::Ordering::Release);
             }
+            if !self.sampler
+                && let Some(k) = self.slot_kind.get(phys as usize)
+            {
+                let next = slot_kind_for(&view, made_ok);
+                store_u8_if_changed(k, next, std::sync::atomic::Ordering::Relaxed);
+            }
             if fresh_phys {
                 self.publish_phys_slot(index, phys);
             }
@@ -6829,6 +7060,11 @@ fn view_object_addr(view: &View) -> u64 {
         if let Some(k) = self.sweep_kind.get(index as usize) {
             // `apply_resolved` only mirrors registry texture views (never sweepable).
             k.store(NULL_KIND_OTHER, std::sync::atomic::Ordering::Relaxed);
+        }
+        if !self.sampler
+            && let Some(k) = self.slot_kind.get(phys as usize)
+        {
+            store_u8_if_changed(k, 0, std::sync::atomic::Ordering::Relaxed);
         }
         if let Some(wanted) = publish_null_kind {
             self.null_kind[phys as usize].store(wanted, std::sync::atomic::Ordering::Release);
@@ -10131,6 +10367,74 @@ fn copy_null_srv_batch(device: &ID3D12Device, dst_handles: &[D3D12_CPU_DESCRIPTO
     }
 }
 
+struct NullUavBlock {
+    _heap: ID3D12DescriptorHeap,
+    cpu_start: usize,
+    step: usize,
+}
+// SAFETY: Read-only CPU descriptor heap written once during initialization.
+unsafe impl Send for NullUavBlock {}
+unsafe impl Sync for NullUavBlock {}
+
+fn null_uav_block(device: &ID3D12Device) -> Option<&'static NullUavBlock> {
+    static BLOCK: std::sync::OnceLock<Option<NullUavBlock>> = std::sync::OnceLock::new();
+    BLOCK
+        .get_or_init(|| {
+            let desc = D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: NULL_UAV_COUNT as u32,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+                NodeMask: 0,
+            };
+            // SAFETY: plain CPU-only descriptor heap creation.
+            let heap: ID3D12DescriptorHeap = unsafe { device.CreateDescriptorHeap(&desc) }.ok()?;
+            // SAFETY: valid heap & device.
+            let step = unsafe { device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) } as usize;
+            let cpu_start = unsafe { heap.GetCPUDescriptorHandleForHeapStart() }.ptr;
+            for &dim in &NULL_UAV_DIMS {
+                for &num in &NULL_UAV_NUMS {
+                    let kind = SLOT_WRITES | num | dim;
+                    let idx = null_uav_table_index(kind);
+                    let uav = null_uav_desc_for_slot_kind(kind);
+                    let at = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu_start + idx * step };
+                    // SAFETY: slot `idx` within `[0, NULL_UAV_COUNT)` of our CPU heap.
+                    unsafe {
+                        device.CreateUnorderedAccessView(
+                            None::<&ID3D12Resource>,
+                            None::<&ID3D12Resource>,
+                            Some(&uav),
+                            at,
+                        );
+                    }
+                }
+            }
+            Some(NullUavBlock { _heap: heap, cpu_start, step })
+        })
+        .as_ref()
+}
+
+fn copy_null_uav(device: &ID3D12Device, kind: u8, dst: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    let Some(block) = null_uav_block(device) else {
+        let uav = null_uav_desc_for_slot_kind(kind);
+        // SAFETY: valid destination slot; null resource allowed with typed desc.
+        unsafe {
+            device.CreateUnorderedAccessView(
+                None::<&ID3D12Resource>,
+                None::<&ID3D12Resource>,
+                Some(&uav),
+                dst,
+            );
+        }
+        return;
+    };
+    let idx = null_uav_table_index(kind);
+    let src = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: block.cpu_start + idx * block.step };
+    // SAFETY: `dst` and `src` are valid non-overlapping descriptors in CBV_SRV_UAV heaps.
+    unsafe {
+        device.CopyDescriptorsSimple(1, dst, src, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    }
+}
+
 /// A view that reads zeros, for slots whose view the host cannot make.
 /// shortcut: slots with no view at all (kind unknown) get this null 2D
 /// view; null buffer views there did not stop the world's low-address
@@ -11111,5 +11415,70 @@ mod tests {
             super::stage_region_slots_avoiding_null_rt(1_200_000, super::STAGED, &null_rt),
             super::STAGED
         );
+    }
+
+    #[test]
+    fn slot_retirement_preserves_typed_null_uav_shapes_and_retires_srvs_as_null_srv() {
+        use super::*;
+
+        // SRV / untouched slots retire to NullSrv and clear the tag.
+        assert_eq!(retire_slot_action(0), (RetireAction::NullSrv, 0));
+        assert_eq!(retire_slot_action(SLOT_THERE | 4), (RetireAction::NullSrv, 0));
+        assert_eq!(retired_null_kind_for(RetireAction::NullSrv), NULL_KIND_DEFAULT_SRV);
+
+        // Live 3D whole-number UAV clears `THERE` and preserves dimension + class.
+        let live_3d_uav = uav_slot_kind_from_words(&[42, 8, 0, 0, 0, 0, 0, 0, 0, 0], 0, true);
+        assert_eq!(live_3d_uav, SLOT_THERE | SLOT_WRITES | SLOT_NUM_WHOLE | 8);
+        let (act, next) = retire_slot_action(live_3d_uav);
+        assert_eq!(act, RetireAction::NullUav(SLOT_WRITES | SLOT_NUM_WHOLE | 8));
+        assert_eq!(next, SLOT_WRITES | SLOT_NUM_WHOLE | 8);
+        // Repeated retirement continues preserving the typed NULL UAV shape.
+        assert_eq!(retire_slot_action(next), (act, next));
+        assert_eq!(retired_null_kind_for(act), NULL_KIND_OTHER);
+
+        // Raw buffer UAV, 2DArray decimal UAV, 1DArray whole UAV descriptors.
+        let raw_buf = uav_slot_kind_from_words(&[39, 1, 0, 0, 0, 0, 0, 0, 1, 0], 0, true);
+        assert_eq!(raw_buf, SLOT_THERE | SLOT_WRITES | SLOT_NUM_RAW | 1);
+        let (buf_act, _) = retire_slot_action(raw_buf);
+        assert_eq!(retired_null_kind_for(buf_act), NULL_KIND_BUF_UAV_RAW);
+        let raw_desc = null_uav_desc_for_slot_kind(raw_buf);
+        assert_eq!(raw_desc.Format, DXGI_FORMAT_R32_TYPELESS);
+        assert_eq!(raw_desc.ViewDimension, D3D12_UAV_DIMENSION_BUFFER);
+        unsafe {
+            assert_eq!(raw_desc.Anonymous.Buffer.NumElements, 1);
+            assert_eq!(raw_desc.Anonymous.Buffer.Flags, D3D12_BUFFER_UAV_FLAG_RAW);
+        }
+
+        let tex2da = uav_slot_kind_from_words(&[41, 5, 0, 0, 0, 0, 0, 0, 0, 0], 0, false);
+        let d2a = null_uav_desc_for_slot_kind(tex2da);
+        assert_eq!(d2a.Format, DXGI_FORMAT_R32_FLOAT);
+        assert_eq!(d2a.ViewDimension, D3D12_UAV_DIMENSION_TEXTURE2DARRAY);
+        unsafe { assert_eq!(d2a.Anonymous.Texture2DArray.ArraySize, 1) };
+
+        let tex1da = uav_slot_kind_from_words(&[0, 3, 0, 0, 0, 0, 0, 0, 0, 0], 0, true);
+        let d1a = null_uav_desc_for_slot_kind(tex1da);
+        assert_eq!(d1a.Format, DXGI_FORMAT_R32_UINT);
+        assert_eq!(d1a.ViewDimension, D3D12_UAV_DIMENSION_TEXTURE1DARRAY);
+        unsafe { assert_eq!(d1a.Anonymous.Texture1DArray.ArraySize, 1) };
+
+        let d3 = null_uav_desc_for_slot_kind(live_3d_uav);
+        assert_eq!(d3.Format, DXGI_FORMAT_R32_UINT);
+        assert_eq!(d3.ViewDimension, D3D12_UAV_DIMENSION_TEXTURE3D);
+        unsafe { assert_eq!(d3.Anonymous.Texture3D.WSize, u32::MAX) };
+
+        // All 18 (dim, num) entries map bijectively into `0..NULL_UAV_COUNT`.
+        let mut seen = [false; NULL_UAV_COUNT];
+        for &dim in &NULL_UAV_DIMS {
+            for &num in &NULL_UAV_NUMS {
+                let idx = null_uav_table_index(SLOT_WRITES | num | dim);
+                assert!(idx < NULL_UAV_COUNT && !seen[idx]);
+                seen[idx] = true;
+                if dim != 1 {
+                    let td = null_uav_desc_for_slot_kind(SLOT_WRITES | num | dim);
+                    assert_ne!(td.Format, DXGI_FORMAT_R32_TYPELESS, "texture UAV cannot use TYPELESS");
+                }
+            }
+        }
+        assert!(seen.into_iter().all(|v| v));
     }
 }

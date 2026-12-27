@@ -1362,15 +1362,61 @@ fn registry_text(key: &str, value: &str) -> Option<String> {
     Some(String::from_utf16_lossy(&buffer[..len]))
 }
 
-/// Loads NGX's core: from the registry's folders, else by name.
+/// NVIDIA's updater opt-out env var; `_nvngx.dll` reads it once at load time.
+const NO_UPDATER: &str = "__NGX_DISABLE_UPDATER";
+
+fn keep_to_our_model_msg(already_loaded: bool) -> &'static str {
+    if already_loaded {
+        "__NGX_DISABLE_UPDATER=1 set, but _nvngx.dll was already loaded in this process: it may not see it"
+    } else {
+        "__NGX_DISABLE_UPDATER=1 set before loading _nvngx.dll: OTA updater and driver model store disabled"
+    }
+}
+
+/// Checks whether `_nvngx.dll` is already mapped and sets `__NGX_DISABLE_UPDATER=1`
+/// before loading the NGX core (`128-claudetheftauto-hustler` `ngx.rs`, GPL-3.0-or-later).
+fn keep_to_our_model() {
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    let w = wide("_nvngx.dll");
+    // SAFETY: NUL-terminated UTF-16 DLL name; plain query.
+    let early = !unsafe { GetModuleHandleW(w.as_ptr()) }.is_null();
+    // SAFETY: Rust 2024 env mutation during one-time NGX init before loading `_nvngx.dll`.
+    unsafe { std::env::set_var(NO_UPDATER, "1") };
+    if early {
+        tracing::warn!("NGX: {}", keep_to_our_model_msg(true));
+    } else {
+        tracing::info!("NGX: {}", keep_to_our_model_msg(false));
+    }
+}
+
+/// Builds `(path, system32_only)` load candidates for the NGX core. Registry paths
+/// are fully qualified; bare fallback names are restricted to `LOAD_LIBRARY_SEARCH_SYSTEM32`
+/// so an unsigned DLL in the working directory cannot hijack `_nvngx.dll`.
+fn core_load_candidates(registry_folders: &[String]) -> Vec<(String, bool)> {
+    registry_folders
+        .iter()
+        .map(|folder| (format!(r"{}\_nvngx.dll", folder.trim_end_matches('\\')), false))
+        .chain([("_nvngx.dll".to_owned(), true), ("nvngx.dll".to_owned(), true)])
+        .collect()
+}
+
+/// Loads NGX's core: from the registry's folders, else from System32 by name.
 fn load_core() -> Result<(usize, String), String> {
-    use windows_sys::Win32::System::LibraryLoader::LoadLibraryW;
+    use windows_sys::Win32::System::LibraryLoader::{
+        LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW, LoadLibraryW,
+    };
+    keep_to_our_model();
     let mut tried = Vec::new();
-    let named = core_folders().into_iter().map(|folder| format!(r"{}\_nvngx.dll", folder.trim_end_matches('\\')));
-    for path in named.chain(["_nvngx.dll".to_owned(), "nvngx.dll".to_owned()]) {
+    for (path, system32_only) in core_load_candidates(&core_folders()) {
         let w = wide(&path);
-        // SAFETY: a terminated path.
-        let module = unsafe { LoadLibraryW(w.as_ptr()) };
+        // SAFETY: NUL-terminated UTF-16 path; bare names are restricted to System32.
+        let module = unsafe {
+            if system32_only {
+                LoadLibraryExW(w.as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32)
+            } else {
+                LoadLibraryW(w.as_ptr())
+            }
+        };
         if !module.is_null() {
             return Ok((module as usize, path));
         }
@@ -2918,6 +2964,118 @@ fn effective_auto_exposure(auto_exposure: bool, rr: bool) -> bool {
     auto_exposure && !rr
 }
 
+/// Resolves `(bound_exposure, dlss_auto_exposure)` for DLSS-SR vs DLSS-RR.
+///
+/// On Ray Reconstruction, preserves the NGX RR contract (`DLSS_AUTO_EXPOSURE` always
+/// `false`, `ExposureTexture` uses only the title's exposure). On Super Resolution,
+/// a validated 1x1 game-own exposure texel (`00fae01469d3945d`) clears
+/// `DLSS_AUTO_EXPOSURE` and binds as `ExposureTexture`; otherwise SR falls back to
+/// the title's exposure texture or auto-exposure (`128-claudetheftauto-hustler`, GPL-3.0-or-later).
+fn resolve_exposure_binding<T: Copy>(
+    ctx_flags: u32,
+    title_exposure: Option<T>,
+    game_exposure: Option<T>,
+    rr: bool,
+) -> (Option<T>, bool) {
+    if rr {
+        return (title_exposure, effective_auto_exposure(true, true));
+    }
+    if game_exposure.is_some() {
+        (game_exposure, effective_auto_exposure(false, false))
+    } else {
+        (
+            title_exposure,
+            effective_auto_exposure(ctx_flags & FFX_AUTO_EXPOSURE != 0 || title_exposure.is_none(), false),
+        )
+    }
+}
+
+/// Deduplicates non-null resource pointers while preserving first-seen order
+/// for NGX Enhanced `COMMON -> COMMON` handback barriers.
+fn dedup_ngx_handback_targets(touched: &[*mut c_void]) -> Vec<*mut c_void> {
+    let mut out = Vec::with_capacity(touched.len());
+    for &ptr in touched {
+        if !ptr.is_null() && !out.contains(&ptr) {
+            out.push(ptr);
+        }
+    }
+    out
+}
+
+/// Builds one Enhanced `D3D12_TEXTURE_BARRIER` (`COMMON -> COMMON`, `SYNC_ALL`,
+/// `ACCESS_COMMON`) that ends D3D12 legacy `ResourceBarrier` state tracking on an
+/// NGX-touched texture already in `COMMON` (`128-claudetheftauto-hustler` `plain.rs`, GPL-3.0-or-later).
+fn build_ngx_handback_barrier(ptr: *mut c_void) -> windows::Win32::Graphics::Direct3D12::D3D12_TEXTURE_BARRIER {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_LAYOUT_COMMON, D3D12_BARRIER_SUBRESOURCE_RANGE,
+        D3D12_BARRIER_SYNC_ALL, D3D12_TEXTURE_BARRIER, D3D12_TEXTURE_BARRIER_FLAG_NONE,
+    };
+    const _: () = assert!(
+        std::mem::size_of::<std::mem::ManuallyDrop<Option<ID3D12Resource>>>() == std::mem::size_of::<*mut c_void>()
+    );
+    D3D12_TEXTURE_BARRIER {
+        SyncBefore: D3D12_BARRIER_SYNC_ALL,
+        SyncAfter: D3D12_BARRIER_SYNC_ALL,
+        AccessBefore: D3D12_BARRIER_ACCESS_COMMON,
+        AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
+        LayoutBefore: D3D12_BARRIER_LAYOUT_COMMON,
+        LayoutAfter: D3D12_BARRIER_LAYOUT_COMMON,
+        // SAFETY: borrowed non-owning pointer wrapped in `ManuallyDrop` (never dropped).
+        pResource: unsafe { std::mem::transmute_copy(&ptr) },
+        Subresources: D3D12_BARRIER_SUBRESOURCE_RANGE {
+            IndexOrFirstMipLevel: u32::MAX,
+            ..Default::default()
+        },
+        Flags: D3D12_TEXTURE_BARRIER_FLAG_NONE,
+    }
+}
+
+/// Stage 0 counters for `NS3-1.4` Tier A #2 (game-own 1x1 exposure binding) and
+/// Tier A #4 (Enhanced `COMMON -> COMMON` NGX handback barriers).
+static GAME_EXPOSURE_HITS: AtomicU64 = AtomicU64::new(0);
+static NGX_HANDBACK_BARRIERS: AtomicU64 = AtomicU64::new(0);
+
+/// Returns true if all tracked subresources of `tex` on `list` are currently in
+/// `LAYOUT_COMMON` (safe for a zero-mismatch Enhanced `COMMON -> COMMON` handback
+/// barrier without mixing legacy `ResourceBarrier` on Enhanced-layout textures).
+fn texture_is_common_on_list(list: &crate::host::HostList, tex: &std::sync::Arc<crate::resource::HostTexture>) -> bool {
+    let layouts = list.layouts_now_sourced(tex);
+    !layouts.is_empty() && layouts.iter().all(|&(_, l, _)| l == crate::barriers::LAYOUT_COMMON)
+}
+
+/// Emits one Enhanced `COMMON -> COMMON` barrier per unique NGX-touched `COMMON`
+/// texture to end D3D12 legacy state book-keeping without violating Enhanced-layout
+/// textures (`128-claudetheftauto-hustler` `plain.rs`, GPL-3.0-or-later).
+fn emit_ngx_handback_barriers(list: &crate::host::HostList, common_touched: &[*mut c_void]) {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_BARRIER_GROUP, D3D12_BARRIER_GROUP_0, D3D12_BARRIER_TYPE_TEXTURE, ID3D12GraphicsCommandList7,
+    };
+    let Ok(list7) = list.list.cast::<ID3D12GraphicsCommandList7>() else {
+        return;
+    };
+    let unique = dedup_ngx_handback_targets(common_touched);
+    if unique.is_empty() {
+        return;
+    }
+    let common_handback: Vec<_> = unique.iter().map(|&ptr| build_ngx_handback_barrier(ptr)).collect();
+    let common_group = D3D12_BARRIER_GROUP {
+        Type: D3D12_BARRIER_TYPE_TEXTURE,
+        NumBarriers: common_handback.len() as u32,
+        Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: common_handback.as_ptr() },
+    };
+    // SAFETY: valid open CommandList7 and unique live textures verified in `LAYOUT_COMMON`.
+    unsafe { list7.Barrier(&[common_group]) };
+    let raws: Vec<usize> = unique.iter().map(|&ptr| ptr as usize).collect();
+    crate::barriers::graph::invalidate_cross_list_resources_entries(&raws);
+    let total = NGX_HANDBACK_BARRIERS.fetch_add(unique.len() as u64, Relaxed) + unique.len() as u64;
+    if total == unique.len() as u64 {
+        tracing::info!(
+            dlss_ngx_handback_barriers = total,
+            "DLSS: Enhanced COMMON->COMMON NGX handback barriers active (NS3-1.4)"
+        );
+    }
+}
+
 /// Makes a feature on `list` for a render size up to `render` and an output
 /// of `output`.
 fn make_feature(
@@ -3497,12 +3655,17 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         if exposure.is_none() {
             NO_EXPOSURE.fetch_add(1, Relaxed);
         }
+        let game_exposure = crate::resource::game_exposure();
+        let game_exposure_raw = game_exposure.as_ref().map(|(_, tex, _)| tex.texture.as_raw());
         crate::barriers::loom_work(list);
         list.mark_gpu_work();
         let raw = list.list.as_raw();
         let wanted_render = feature_render(ctx.max_render, render, upscale);
-        // With no exposure texture the SR feature finds the exposure; NGX RR always uses `false`.
-        let sr_auto_exposure = ctx.flags & FFX_AUTO_EXPOSURE != 0 || exposure.is_none();
+        // With no exposure texture the SR feature finds the exposure; when a validated
+        // 1x1 game-own exposure texel (`00fae01469d3945d`) exists, SR clears
+        // `DLSS_AUTO_EXPOSURE` and binds it. NGX RR always uses `false`.
+        let (_, sr_auto_exposure) =
+            resolve_exposure_binding(ctx.flags, exposure, game_exposure_raw, false);
         // Ray reconstruction where its guides and camera are available; ride out short
         // missing-guide gaps (`crate::rrhold`) before switching to Super Resolution.
         let rr_inputs = ctx.rr.then(|| rr_inputs(render, planes, fov, depth_inverted));
@@ -3519,7 +3682,45 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         }
         let rr_inputs = rr_inputs.and_then(Result::ok);
         let rr = rr_inputs.is_some() || held.is_some();
-        let auto_exposure = effective_auto_exposure(sr_auto_exposure, rr);
+        let (bound_exposure, auto_exposure) =
+            resolve_exposure_binding(ctx.flags, exposure, game_exposure_raw, rr);
+        let mut game_exposure_back = Vec::new();
+        if !rr
+            && let Some((exp_this, ref exp_tex, exp_val)) = game_exposure
+        {
+            list.uses(exp_this, exp_tex, 0x40);
+            list.keep(&exp_tex.texture);
+            let ranges = list.stated_layouts(exp_tex);
+            let mut there = Vec::new();
+            let iter_ranges: Vec<([u32; 6], u32)> = if ranges.is_empty() {
+                exp_tex.layouts()
+            } else {
+                ranges
+            };
+            for (sub, layout) in iter_ranges {
+                if !crate::barriers::holds(layout, crate::barriers::ACCESS_SHADER_RESOURCE) {
+                    let [to, from] = crate::barriers::around(
+                        &exp_tex.texture,
+                        sub,
+                        layout,
+                        crate::barriers::ACCESS_SHADER_RESOURCE,
+                    );
+                    there.push(to);
+                    game_exposure_back.push(from);
+                }
+            }
+            if !there.is_empty() {
+                crate::barriers::record_textures7_for_list(list, &there);
+            }
+            let hits = GAME_EXPOSURE_HITS.fetch_add(1, Relaxed) + 1;
+            if hits == 1 || hits.is_multiple_of(1000) {
+                tracing::info!(
+                    dlss_game_exposure_hits = hits,
+                    exposure = exp_val,
+                    "DLSS: bound validated 1x1 game exposure texel (00fae01469d3945d)"
+                );
+            }
+        }
         if ctx.rr && !rr && crate::rr::shed_guides_if_pressured(crate::rr::vram_headroom()) {
             // Release cached decoded DLSS-RR guide buffers after 120f sustained VRAM pressure;
             // in-flight command lists retain their own `Arc` / COM references (`02-larpcity aeee6dc0`).
@@ -3974,7 +4175,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             map.set_resource(c"Output", dlss_out);
             map.set_resource(c"Depth", depth);
             map.set_resource(c"MotionVectors", vectors);
-            map.set_resource(c"ExposureTexture", exposure.unwrap_or(std::ptr::null_mut()));
+            map.set_resource(c"ExposureTexture", bound_exposure.unwrap_or(std::ptr::null_mut()));
             map.set_f32(c"Jitter.Offset.X", safe_jitter[0]);
             map.set_f32(c"Jitter.Offset.Y", safe_jitter[1]);
             map.set_f32(c"MV.Scale.X", safe_scale[0]);
@@ -3995,6 +4196,27 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             feature.history.evaluated(dispatch, result, now);
             (result, reset, safe_scale, safe_jitter)
         };
+        if !game_exposure_back.is_empty() {
+            crate::barriers::record_textures7_for_list(list, &game_exposure_back);
+        }
+        {
+            let mut common_touched = Vec::with_capacity(6);
+            for title_res in [title_color, title_depth, title_vectors, title_out, title_exposure] {
+                if let Some((tex, _)) = crate::resource::host_side_ref(title_res)
+                    && texture_is_common_on_list(list, tex)
+                {
+                    common_touched.push(tex.texture.as_raw());
+                }
+            }
+            if !rr
+                && let Some((_, ref exp_tex, _)) = game_exposure
+                && game_exposure_back.is_empty()
+                && texture_is_common_on_list(list, exp_tex)
+            {
+                common_touched.push(exp_tex.texture.as_raw());
+            }
+            emit_ngx_handback_barriers(list, &common_touched);
+        }
         if let Some((_, Some(before))) = &reactive_bound {
             crate::barriers::title_transition(list, reactive as usize, u32::MAX, 0x40, *before);
         }
@@ -5003,5 +5225,78 @@ mod jitter_sign_tests {
         assert!(!carry.update([1920, 1080], 16.0 / 9.0));
         assert!(!carry.update([1920, 1080], 21.0 / 9.0));
         assert!(carry.update([1920, 1080], 21.0 / 9.0));
+    }
+
+    #[test]
+    fn ns3_14_game_exposure_ngx_isolation_and_handback_barrier_contracts() {
+        use super::{
+            FFX_AUTO_EXPOSURE, build_ngx_handback_barrier, core_load_candidates,
+            dedup_ngx_handback_targets, keep_to_our_model_msg, resolve_exposure_binding,
+        };
+        use crate::resource::is_exposure;
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_LAYOUT_COMMON, D3D12_BARRIER_SYNC_ALL,
+            D3D12_TEXTURE_BARRIER_FLAG_NONE,
+        };
+
+        // Tier A #2: `is_exposure` + SR/RR exposure binding contract.
+        assert!(is_exposure(1.0, 0.0));
+        assert!(is_exposure(0.5, -1.0));
+        assert!(!is_exposure(f32::NAN, 0.0));
+        assert!(!is_exposure(2.0, 0.5));
+        assert_eq!(resolve_exposure_binding::<usize>(0, None, Some(0x20), false), (Some(0x20), false));
+        assert_eq!(
+            resolve_exposure_binding::<usize>(FFX_AUTO_EXPOSURE, Some(0x10), Some(0x20), false),
+            (Some(0x20), false)
+        );
+        assert_eq!(resolve_exposure_binding::<usize>(0, None, None, false), (None, true));
+        assert_eq!(
+            resolve_exposure_binding::<usize>(FFX_AUTO_EXPOSURE, Some(0x10), None, false),
+            (Some(0x10), true)
+        );
+        assert_eq!(
+            resolve_exposure_binding::<usize>(0, Some(0x10), None, false),
+            (Some(0x10), false)
+        );
+        // NGX DLSS-RR contract: never set `DLSS_AUTO_EXPOSURE` on RR.
+        assert_eq!(
+            resolve_exposure_binding::<usize>(FFX_AUTO_EXPOSURE, None, Some(0x20), true),
+            (None, false)
+        );
+        assert_eq!(
+            resolve_exposure_binding::<usize>(FFX_AUTO_EXPOSURE, Some(0x10), Some(0x20), true),
+            (Some(0x10), false)
+        );
+
+        // Tier A #3: `__NGX_DISABLE_UPDATER=1` message & System32-only fallback narrowing.
+        assert!(keep_to_our_model_msg(false).contains("__NGX_DISABLE_UPDATER=1"));
+        assert!(keep_to_our_model_msg(true).contains("already loaded"));
+        let candidates = core_load_candidates(&[r"C:\Driver\NGX\".to_owned()]);
+        assert_eq!(
+            candidates,
+            vec![
+                (r"C:\Driver\NGX\_nvngx.dll".to_owned(), false),
+                ("_nvngx.dll".to_owned(), true),
+                ("nvngx.dll".to_owned(), true),
+            ]
+        );
+
+        // Tier A #4: Enhanced `COMMON -> COMMON` handback barrier & deduplication.
+        let p_a = 0x1000usize as *mut std::ffi::c_void;
+        let p_b = 0x2000usize as *mut std::ffi::c_void;
+        let deduped = dedup_ngx_handback_targets(&[std::ptr::null_mut(), p_a, p_a, p_b]);
+        assert_eq!(deduped, vec![p_a, p_b]);
+
+        let b = build_ngx_handback_barrier(p_a);
+        assert_eq!(b.SyncBefore, D3D12_BARRIER_SYNC_ALL);
+        assert_eq!(b.SyncAfter, D3D12_BARRIER_SYNC_ALL);
+        assert_eq!(b.AccessBefore, D3D12_BARRIER_ACCESS_COMMON);
+        assert_eq!(b.AccessAfter, D3D12_BARRIER_ACCESS_COMMON);
+        assert_eq!(b.LayoutBefore, D3D12_BARRIER_LAYOUT_COMMON);
+        assert_eq!(b.LayoutAfter, D3D12_BARRIER_LAYOUT_COMMON);
+        assert_eq!(b.Subresources.IndexOrFirstMipLevel, u32::MAX);
+        assert_eq!(b.Flags, D3D12_TEXTURE_BARRIER_FLAG_NONE);
+        let stored_ptr: *mut std::ffi::c_void = unsafe { std::mem::transmute_copy(&b.pResource) };
+        assert_eq!(stored_ptr, p_a);
     }
 }

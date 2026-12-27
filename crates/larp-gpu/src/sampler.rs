@@ -106,9 +106,11 @@ impl Fields {
     /// with point mips ([`aniso_point_mip`]).
     fn host(&self, aniso_point_mip: bool) -> D3D12_SAMPLER_DESC {
         let linear = |f: u32| u32::from(f == 1 || f == 3);
-        // Anisotropic point with 0 or 1 taps reads one texel: keep it a point
-        // sampler so the host does not smooth it (`01-vodka 951d032` / larp-more-better).
-        let one_tap = self.mag == 2 && self.min == 2 && self.anisotropy <= 1;
+        // Anisotropic point with 0 or 1 taps reads one texel (including asymmetric
+        // `[2, 0]` / `[0, 2]` pairs): keep it a point sampler so the host does not
+        // smooth it (`01-vodka 951d032`, `128-claudetheftauto-hustler` `one_of`).
+        let alone = |f: u32| f == 0 || (f == 2 && self.anisotropy <= 1);
+        let one_tap = alone(self.mag) && alone(self.min);
         // `LARP_ANISOTROPY_ALL=1` (`04-jaxe a3f6f5c`, `W9E-2`): promote plain
         // trilinear samplers (no comparison or min/max reduction) to 16x AF
         // (or `LARP_ANISOTROPY` floor if set).
@@ -710,6 +712,35 @@ mod anisotropy_tests {
         assert_eq!(super::aniso16_ratio(desc4_fallback.Filter.0 as u32, desc4_fallback.MaxAnisotropy, false), 4);
         assert_eq!(super::aniso16_ratio(0x15, 4, true), 4, "trilinear unchanged");
         assert_eq!(super::aniso16_ratio(0xd5, 4, true), 4, "comparison unchanged");
+    }
+
+    #[test]
+    fn asymmetric_aniso_point_and_point_stay_point_when_anisotropy_at_most_one() {
+        for (mag, min) in [(2u32, 0u32), (0, 2)] {
+            for own in [0u32, 1] {
+                let mut words = [0u32; 27];
+                words[1] = mag;
+                words[2] = min;
+                words[3] = 1; // mip: point
+                words[13] = own;
+                let desc = super::console(&words, true);
+                assert_eq!(desc.Filter.0, 0x0, "mag={mag} min={min} aniso={own} must stay point");
+                assert_eq!(desc.MaxAnisotropy, 1);
+            }
+            let mut words = [0u32; 27];
+            words[1] = mag;
+            words[2] = min;
+            words[3] = 1;
+            words[13] = 4;
+            let desc = super::console(&words, true);
+            assert_eq!(desc.Filter.0, 0x54, "mag={mag} min={min} aniso=4 stays anisotropic");
+        }
+        let mut mixed_linear = [0u32; 27];
+        mixed_linear[1] = 1;
+        mixed_linear[2] = 2;
+        mixed_linear[3] = 1;
+        mixed_linear[13] = 1;
+        assert_eq!(super::console(&mixed_linear, true).Filter.0, 0x54);
     }
 
     #[test]
