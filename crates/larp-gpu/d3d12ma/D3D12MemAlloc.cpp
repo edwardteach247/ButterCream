@@ -5929,8 +5929,8 @@ public:
     void CollectBlockUsage(void (*cb)(ID3D12Heap*, UINT64 taken, UINT64 size, void* ctx), void* ctx);
     // Copyright (C) 2026 Moriz Brasco (AMER) (GPL-3.0-or-later, Section 7(b)).
     // larp: largest contiguous unused range across non-empty blocks whose
-    // currently taken bytes exceed `minTakenBytes`.
-    UINT64 MaxUnusedRangeInDenserBlocks(UINT64 minTakenBytes);
+    // fill ratio strictly exceeds `minRatioPerMille` (0..=1000).
+    UINT64 MaxUnusedRangeInDenserBlocks(UINT64 minRatioPerMille);
 
     void WriteBlockInfoToJson(JsonWriter& json);
 
@@ -9088,7 +9088,7 @@ void BlockVector::CollectBlockUsage(void (*cb)(ID3D12Heap*, UINT64 taken, UINT64
 }
 
 // Copyright (C) 2026 Moriz Brasco (AMER) (GPL-3.0-or-later, Section 7(b)).
-UINT64 BlockVector::MaxUnusedRangeInDenserBlocks(UINT64 minTakenBytes)
+UINT64 BlockVector::MaxUnusedRangeInDenserBlocks(UINT64 minRatioPerMille)
 {
     MutexLockRead lock(m_Mutex, m_hAllocator->UseMutex());
     UINT64 maxUnused = 0;
@@ -9103,7 +9103,7 @@ UINT64 BlockVector::MaxUnusedRangeInDenserBlocks(UINT64 minTakenBytes)
         const UINT64 blockSize = pBlock->m_pMetadata->GetSize();
         const UINT64 freeSize = pBlock->m_pMetadata->GetSumFreeSize();
         const UINT64 blockTaken = blockSize >= freeSize ? (blockSize - freeSize) : 0;
-        if (blockTaken <= minTakenBytes)
+        if (blockSize == 0 || (blockSize <= UINT64_MAX / 1000ULL && blockTaken * 1000ULL <= blockSize * minRatioPerMille))
         {
             continue;
         }
@@ -10791,7 +10791,7 @@ void Pool::CollectBlockUsage(void (*cb)(ID3D12Heap*, UINT64 taken, UINT64 size, 
 }
 
 // Copyright (C) 2026 Moriz Brasco (AMER) (GPL-3.0-or-later, Section 7(b)).
-UINT64 Pool::MaxUnusedRangeInDenserBlocks(UINT64 minTakenBytes)
+UINT64 Pool::MaxUnusedRangeInDenserBlocks(UINT64 minRatioPerMille)
 {
     if (!m_Pimpl)
     {
@@ -10803,7 +10803,7 @@ UINT64 Pool::MaxUnusedRangeInDenserBlocks(UINT64 minTakenBytes)
         return 0;
     }
     D3D12MA_DEBUG_GLOBAL_MUTEX_LOCK
-    return bv->MaxUnusedRangeInDenserBlocks(minTakenBytes);
+    return bv->MaxUnusedRangeInDenserBlocks(minRatioPerMille);
 }
 
 void Pool::SetName(LPCWSTR Name)

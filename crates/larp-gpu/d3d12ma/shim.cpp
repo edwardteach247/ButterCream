@@ -988,16 +988,12 @@ extern "C" void larp_d3d12ma_sparse(Heaps* heaps, UINT64 most, UINT64* sparse, U
         UINT64 sparse_count[POOL_COUNT] = {};
         UINT64 sparse_free[POOL_COUNT] = {};
         UINT64 max_sparse_free[POOL_COUNT] = {};
-        UINT64 max_block_size[POOL_COUNT] = {};
     };
-    CollectCtx* ctx = new (std::nothrow) CollectCtx{most, 0, {}, {}, {}, {}, {}, {}};
+    CollectCtx* ctx = new (std::nothrow) CollectCtx{most, 0, {}, {}, {}, {}, {}};
     if (!ctx) return;
     auto cb = [](ID3D12Heap* heap, UINT64 taken, UINT64 block_size, void* raw) {
         auto* c = static_cast<CollectCtx*>(raw);
         if (taken == 0 || block_size == 0) return;
-        if (block_size > c->max_block_size[c->current_pool]) {
-            c->max_block_size[c->current_pool] = block_size;
-        }
         const UINT64 avail = block_size - (std::min)(taken, block_size);
         try {
             if (taken * 1000 <= block_size * c->most) {
@@ -1028,8 +1024,7 @@ extern "C" void larp_d3d12ma_sparse(Heaps* heaps, UINT64 most, UINT64* sparse, U
         const bool is_small_4k = (i >= SMALL_TINY_BASE && i <= SMALL_LARGE_POOL);
         const UINT64 min_hole = is_small_4k ? (16ULL << 10) : (64ULL << 10);
         if (ctx->elsewhere[i] > 0) {
-            const UINT64 min_dest_taken = (ctx->max_block_size[i] * most) / 1000;
-            const UINT64 max_hole = heaps->pools[i]->MaxUnusedRangeInDenserBlocks(min_dest_taken);
+            const UINT64 max_hole = heaps->pools[i]->MaxUnusedRangeInDenserBlocks(most);
             pool_viable[i] = max_hole >= min_hole;
         } else if (ctx->sparse_count[i] >= 2) {
             const UINT64 max_hole = heaps->pools[i]->MaxUnusedRangeInDenserBlocks(0);
