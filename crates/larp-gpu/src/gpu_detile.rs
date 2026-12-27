@@ -24,8 +24,10 @@ use larp_formats::texture::{Dimension, Layout, Swizzle};
 /// Maximum single-op tiled or detiled size routed through GPU compute detile (64 MiB).
 const MAX_OP_BYTES: u64 = 64 * 1024 * 1024;
 /// Maximum pooled VRAM kept across frames for transient detile staging buffers:
-/// `128 MiB` on `>= 20 GiB` GPUs (RTX 4090/5090), `32 MiB` below (Wave 4D-1 / V3-4.5).
-const POOL_BUDGET_LOW_BYTES: u64 = 32 * 1024 * 1024;
+/// `128 MiB` on `>= 20 GiB` GPUs (RTX 4090/5090), `64 MiB` below (matches `MAX_OP_BYTES`
+/// so a single 33–64 MiB batch is never rejected/reallocated on return; still reclaimed
+/// down to `0` by `trim_scratch_pool` on VRAM pressure).
+const POOL_BUDGET_LOW_BYTES: u64 = 64 * 1024 * 1024;
 const POOL_BUDGET_HIGH_BYTES: u64 = 128 * 1024 * 1024;
 /// Maximum number of retained staging buffers in `SCRATCH_POOL` so tiny slices
 /// never poison the pool and force repeated synchronous `CreateCommittedResource` calls.
