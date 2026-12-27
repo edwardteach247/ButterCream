@@ -1996,8 +1996,11 @@ fn wait_backoff(spins: &mut u32) {
 /// and there is zero 1 ms `thread::sleep` overshoot.
 static STAGING_EPOCH: AtomicUsize = AtomicUsize::new(0);
 static STAGING_IN_FLIGHT: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
-static STAGING_WAITERS: AtomicUsize = AtomicUsize::new(0);
-static STAGING_DONE: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
+static STAGING_WAITERS: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
+static STAGING_DONE: [(Mutex<()>, Condvar); 2] = [
+    (Mutex::new(()), Condvar::new()),
+    (Mutex::new(()), Condvar::new()),
+];
 
 struct StagingFlightGuard {
     epoch: usize,
@@ -2009,9 +2012,9 @@ impl Drop for StagingFlightGuard {
     fn drop(&mut self) {
         if self.count != 0 {
             let prev = STAGING_IN_FLIGHT[self.epoch].fetch_sub(self.count, Ordering::SeqCst);
-            if prev == self.count && STAGING_WAITERS.load(Ordering::SeqCst) != 0 {
-                let _g = STAGING_DONE.0.lock().unwrap_or_else(|e| e.into_inner());
-                STAGING_DONE.1.notify_all();
+            if prev == self.count && STAGING_WAITERS[self.epoch].load(Ordering::SeqCst) != 0 {
+                let _g = STAGING_DONE[self.epoch].0.lock().unwrap_or_else(|e| e.into_inner());
+                STAGING_DONE[self.epoch].1.notify_all();
             }
         }
     }
@@ -2024,13 +2027,13 @@ fn wait_staging_epoch(epoch: usize) {
         }
         std::hint::spin_loop();
     }
-    STAGING_WAITERS.fetch_add(1, Ordering::SeqCst);
-    let mut g = STAGING_DONE.0.lock().unwrap_or_else(|e| e.into_inner());
+    STAGING_WAITERS[epoch].fetch_add(1, Ordering::SeqCst);
+    let mut g = STAGING_DONE[epoch].0.lock().unwrap_or_else(|e| e.into_inner());
     while STAGING_IN_FLIGHT[epoch].load(Ordering::SeqCst) != 0 {
-        g = STAGING_DONE.1.wait(g).unwrap_or_else(|e| e.into_inner());
+        g = STAGING_DONE[epoch].1.wait(g).unwrap_or_else(|e| e.into_inner());
     }
     drop(g);
-    STAGING_WAITERS.fetch_sub(1, Ordering::Relaxed);
+    STAGING_WAITERS[epoch].fetch_sub(1, Ordering::Relaxed);
 }
 
 #[repr(align(64))]
