@@ -11,6 +11,7 @@ use std::hash::{BuildHasherDefault, Hasher};
 
 pub(crate) mod bases;
 mod d2;
+mod dag_collapse;
 mod gates;
 mod group;
 mod groups;
@@ -29,6 +30,7 @@ mod spec;
 mod uniform_analysis;
 mod uniformity;
 mod verify;
+mod weave;
 
 /// Fast, deterministic non-cryptographic hasher (FxHash) for internal lookup
 /// tables that are never iterated (so output ordering never depends on hashes).
@@ -106,7 +108,7 @@ pub(super) type FxHashMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
 pub(crate) struct Ty(u32);
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-enum TypeDef {
+pub(super) enum TypeDef {
     Void,
     Int(u32),
     Half,
@@ -271,7 +273,7 @@ impl FloatSign {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Op {
+pub(super) enum Op {
     Bin(Bin, V, V),
     Cast(Cast, V),
     Cmp(u8, V, V),
@@ -291,9 +293,9 @@ enum Op {
 }
 
 #[derive(Debug, Clone)]
-struct Inst {
-    ty: Ty,
-    op: Op,
+pub(super) struct Inst {
+    pub(super) ty: Ty,
+    pub(super) op: Op,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -304,10 +306,10 @@ pub(crate) enum Term {
 }
 
 #[derive(Debug, Clone, Default)]
-struct Block {
-    phis: Vec<u32>,
-    body: Vec<u32>,
-    term: Option<Term>,
+pub(super) struct Block {
+    pub(super) phis: Vec<u32>,
+    pub(super) body: Vec<u32>,
+    pub(super) term: Option<Term>,
 }
 
 /// Function attributes of a `dx.op` declaration.
@@ -320,11 +322,11 @@ pub(crate) enum Attr {
     NoDuplicate = 4,
 }
 
-struct Func {
-    name: String,
-    ty: Ty,
-    attr: Option<Attr>,
-    body: bool,
+pub(super) struct Func {
+    pub(super) name: String,
+    pub(super) ty: Ty,
+    pub(super) attr: Option<Attr>,
+    pub(super) body: bool,
 }
 
 /// A metadata node operand.
@@ -413,9 +415,88 @@ pub(crate) struct Module {
     pixel: bool,
     /// Whether `Rule::LanePairs` pairing was applied to this module.
     pub(crate) lane_pairs: bool,
+    /// Multi-lane mesh interleaving ran (`weave.rs`, `42-yotikz` `1f1711e`, GPL-3.0-or-later):
+    /// allows `opt` to collapse `select(c, x, undef)` left where an inactive copy is absent.
+    pub(super) woven: bool,
 }
 
 impl Module {
+    #[inline]
+    pub(super) fn ty_id(ty: Ty) -> u32 {
+        ty.0
+    }
+
+    #[inline]
+    pub(super) fn insts(&self) -> &[Inst] {
+        &self.insts
+    }
+
+    #[inline]
+    pub(super) fn insts_mut(&mut self) -> &mut [Inst] {
+        &mut self.insts
+    }
+
+    #[inline]
+    pub(super) fn blocks(&self) -> &[Block] {
+        &self.blocks
+    }
+
+    #[inline]
+    pub(super) fn blocks_mut(&mut self) -> &mut [Block] {
+        &mut self.blocks
+    }
+
+    #[inline]
+    pub(super) fn funcs(&self) -> &[Func] {
+        &self.funcs
+    }
+
+    #[inline]
+    pub(super) fn consts(&self) -> &[(Ty, Const)] {
+        &self.consts
+    }
+
+    #[inline]
+    pub(super) fn types(&self) -> &[TypeDef] {
+        &self.types
+    }
+
+    #[inline]
+    pub(super) fn is_strict_inst(&self, id: u32) -> bool {
+        self.strict_insts.contains(&id)
+    }
+
+    #[inline]
+    pub(super) fn float_bits(&self, v: V) -> Option<u32> {
+        match v {
+            V::Const(ci) => match self.consts.get(ci as usize)?.1 {
+                Const::Float(bits) => Some(bits),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    pub(super) fn push_detached(&mut self, ty: Ty, op: Op) -> u32 {
+        let id = self.insts.len() as u32;
+        self.insts.push(Inst { ty, op });
+        id
+    }
+
+    /// Appends a detached IEEE-strict binary op (excluded from fast-math flags and
+    /// `fadd %x, -0.0` / identity folding).
+    pub(super) fn push_strict_bin(&mut self, ty: Ty, op: Bin, a: V, b: V) -> u32 {
+        let id = self.push_detached(ty, Op::Bin(op, a, b));
+        self.strict_insts.push(id);
+        id
+    }
+
+    pub(super) fn remap_inst_operands(&mut self, id: u32, mut f: impl FnMut(V) -> V) {
+        if let Some(inst) = self.insts.get_mut(id as usize) {
+            map_operands(&mut inst.op, |v| *v = f(*v));
+        }
+    }
+
     pub(super) fn note_store_handle(&mut self, handle: V, stores: super::StoreProvenance) {
         let entry = self
             .store_handles

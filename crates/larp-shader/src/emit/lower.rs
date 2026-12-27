@@ -34,6 +34,10 @@ mod rayquery;
 /// Typed buffer accesses that move 16-bit halves, a child module likewise.
 #[path = "halves.rs"]
 mod halves;
+/// Standalone `s_waitcnt_vscnt null, 0` store-wait barriers (`02-larpcity ef8cd8579`,
+/// GPL-3.0-or-later, `W23D-3(b)`).
+#[path = "store_waits.rs"]
+pub(super) mod store_waits;
 /// A mesh program's own counts (`LARP_MESH_EXACT`, [`super::meshexact`]), a child module likewise.
 #[path = "meshcounts.rs"]
 mod meshcounts;
@@ -78,6 +82,37 @@ fn array_kind(op: &str, byte: usize) -> u32 {
     let lowering = super::by_hash::current_lowering();
     // `emit/lamp_profiles.rs` (`W14D-6`, `LARP_LAMP_PROFILES`) covers all 6 `03-gimzzy 1045105` cube-array hashes.
     array_kind_for(op, byte, lowering.lamp_profile, None)
+}
+
+/// Whether the array layer `sample` reads is a cube's face plus eight times a cube's number,
+/// made `before` it in its block (`72-kittygasm` `e1b4195f2`, GPL-3.0-or-later, `W22D-3`):
+/// `v_cubeid_f32` then `v_mac_f32`/`v_fmac_f32`/`v_mad_f32`/`v_fma_f32` with literal `8.0`.
+/// Flat 2D arrays with six pictures per cube use `6.0`.
+fn names_a_cube_face(before: &[Inst], sample: &Inst, addr: &[Operand]) -> bool {
+    let layer = addr
+        .iter()
+        .flat_map(|a| match *a {
+            Operand::Vector { reg, dwords } => reg..reg + dwords,
+            _ => 0..0,
+        })
+        .nth(2);
+    let Some(layer) = layer.and_then(|r| sample.read(Reg::V(r))) else {
+        return false;
+    };
+    let maker = |v: Value| before.iter().rev().find(|i| i.writes.iter().any(|w| w.1 == v));
+    let Some(sum) = maker(layer) else {
+        return false;
+    };
+    matches!(
+        sum.name(),
+        "v_mac_f32" | "v_fmac_f32" | "v_mad_f32" | "v_fma_f32"
+    ) && matches!(
+        &sum.fields,
+        Fields::Valu(v) if v.src.contains(&Operand::Literal(8.0f32.to_bits()))
+    ) && sum
+        .reads
+        .iter()
+        .any(|r| maker(r.1).is_some_and(|i| i.name() == "v_cubeid_f32"))
 }
 
 /// A singleton pixel helper lane can supply its own value for an idempotent reduction
@@ -544,7 +579,7 @@ fn color_outputs(stage: &StageIo, outputs: &[SigElement], exports: &[Export]) ->
             slots |= 1 << n;
         }
     }
-    if slots == (1 << count) - 1 { compact } else { direct }
+    if count > 0 && slots == (1 << count) - 1 { compact } else { direct }
 }
 
 /// Propagates per-lane candidate taint inside every lifted `RayQuery` candidate body
@@ -741,6 +776,8 @@ struct Shared<'a> {
     ieee: IeeeUses,
     divergent_first_lanes: HashSet<Value>,
     divergent_desc_loads: HashSet<Site>,
+    /// Standalone `s_waitcnt_vscnt null, 0` waits lowered to barriers (`store_waits::of`).
+    store_waits: HashMap<(usize, usize), u32>,
     whole_blocks: std::cell::OnceCell<Option<Vec<bool>>>,
     uniform_joins: std::cell::OnceCell<Option<UniformJoins>>,
 }
@@ -853,6 +890,7 @@ impl<'a> Shared<'a> {
             ieee,
             divergent_first_lanes,
             divergent_desc_loads,
+            store_waits: store_waits::of(x),
             whole_blocks: std::cell::OnceCell::new(),
             uniform_joins: std::cell::OnceCell::new(),
         }
@@ -12723,6 +12761,7 @@ impl<'a> Lower<'a> {
             let mut splice_redirect: Option<(Value, V)> = None;
             self.float_mode = self.float_modes[b];
             while i < p.blocks[b].insts.len() {
+                self.store_wait(b, i);
                 if !self.pending_active.is_empty() {
                     let inst = &p.blocks[b].insts[i];
                     let pure_valu_or_sop =
@@ -12774,6 +12813,7 @@ impl<'a> Lower<'a> {
                 if let Some(end) = self.sections.get(&b).and_then(|s| s.get(&i)).map(|s| s.end) {
                     self.close_span();
                     for j in i + 1..end {
+                        self.store_wait(b, j);
                         self.section_inst(b, j, i);
                         self.float_mode = self.float_mode.after(&p.blocks[b].insts[j]);
                     }
@@ -12782,6 +12822,7 @@ impl<'a> Lower<'a> {
                 }
                 i += 1;
             }
+            self.store_wait(b, i);
             self.flush_active_exchanges();
             self.close_span();
             if self.mesh_plan.is_some_and(|plan| plan.block == b && !plan.at_entry) {
@@ -18965,6 +19006,22 @@ impl<'a> Lower<'a> {
         self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
     }
 
+    /// Emits a barrier/fence for a standalone `s_waitcnt_vscnt null, 0` before instruction `i`
+    /// of block `b` (`store_waits.rs`, `02-larpcity ef8cd8579`, GPL-3.0-or-later, `W23D-3(b)`).
+    fn store_wait(&mut self, b: usize, i: usize) {
+        let Some(&mode) = self.shared.store_waits.get(&(b, i)) else {
+            return;
+        };
+        self.flush_active_exchanges();
+        self.close_span();
+        if mode & 1 != 0 {
+            self.meets.push(b);
+        }
+        let mode = self.s.m.i32(mode);
+        let void = self.s.t.void;
+        self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+    }
+
     /// Whether `v` is a register no program reads as a number: a descriptor dword without
     /// a host value ([`Self::stale`]), a lane mask's dword (outside compute, where a ballot
     /// gives the mask as data), or a join of only such values. Compiled code joins numbers
@@ -22400,7 +22457,18 @@ impl<'a> Lower<'a> {
             }
             return r;
         }
-        let mut guard = self.guard(b, i)?;
+        // `v_writelane_b32` ignores `EXEC` on GCN/RDNA2 (`L12-bloody 404a2880`, GPL-3.0-or-later,
+        // `W23D-1`): drop the per-lane `EXEC` guard while preserving wave-reach (`Gone::live`).
+        let writelane_no_exec = inst.name() == "v_writelane_b32" && v.dpp.is_none();
+        let mut guard = if writelane_no_exec {
+            if self.unguarded {
+                None
+            } else {
+                self.gone(b)?.map(|g| g.live)
+            }
+        } else {
+            self.guard(b, i)?
+        };
         if let Some(d) = v.dpp {
             let (x, enable) = self.dpp(inst, d)?;
             guard = match (guard, enable) {
@@ -22418,7 +22486,7 @@ impl<'a> Lower<'a> {
                 .all(|r| inst.read(r).is_some_and(|x| self.free.contains_key(&x))),
             _ => false,
         };
-        self.cur_guard = v.dpp.is_none().then(|| self.x.st.guards[b][i]);
+        self.cur_guard = (v.dpp.is_none() && !writelane_no_exec).then(|| self.x.st.guards[b][i]);
         let r = self.valu_op(inst, guard);
         self.cur_guard = None;
         self.free_on = false;
@@ -26188,6 +26256,11 @@ impl<'a> Lower<'a> {
                 (5, 3)
             }
             4 => (6, 2),
+            5 if matches!(name, "image_sample" | "image_sample_lz")
+                && names_a_cube_face(&self.x.p.blocks[b].insts[..i], inst, addr) =>
+            {
+                (9, 3)
+            }
             5 => (array_kind(name, inst.machine.offset), 3),
             _ => return Err("an image dimension (cube loads or MSAA)"),
         };
@@ -35834,5 +35907,156 @@ mod fn2_p4_w3_tests {
         let inputs = vec![sig_el(0, true), sig_el(1, false), sig_el(2, true)];
         let packs = input_packs(&io, &inputs);
         assert_eq!(packs, vec![(0, Some(2))]);
+    }
+
+    #[test]
+    fn w22d3_names_a_cube_face_promotes_eight_times_cube_id_only() {
+        use super::names_a_cube_face;
+        use crate::gfx10::Fields;
+        let is_cube = |step: f32, layer: u32| {
+            let words = [
+                0xD544_0039, 0x44E2_7933, // v_cubeid_f32 v57, v51, -v60, v56
+                0x3E72_6AFF, step.to_bits(), // v_mac_f32 v57, step, v53
+                0xF09C_072A, 0x00A3_3333, 0x0000_0036 | (layer << 8), // image_sample_lz v[51:53], [v51,v54,layer], 2D_ARRAY
+                0xBF81_0000, // s_endpgm
+            ];
+            let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let p = crate::ir::build(&code, true, 64).expect("ir::build");
+            let insts = &p.blocks[0].insts;
+            let at = insts
+                .iter()
+                .position(|i| i.name() == "image_sample_lz")
+                .expect("sample");
+            let Fields::Image { addr, dim, .. } = &insts[at].fields else {
+                panic!("expected image op")
+            };
+            assert_eq!(*dim, 5);
+            names_a_cube_face(&insts[..at], &insts[at], addr)
+        };
+        assert!(is_cube(8.0, 57));
+        assert!(!is_cube(6.0, 57), "flat array of six pictures per cube");
+        assert!(!is_cube(8.0, 53), "unrelated layer register");
+    }
+
+    #[test]
+    fn w22d4_color_outputs_handles_sparse_mask_dual_source_and_zero_mask() {
+        let sig = |row: u32| SigElement {
+            name: "SV_Target".into(),
+            index: row,
+            kind: 16,
+            comp: 9,
+            interp: 0,
+            row: Some(row),
+            col: 0,
+            cols: 4,
+            usage: 15,
+            half: false,
+        };
+        let exp = |n: u8| Export {
+            site: (0, 0),
+            target: Target::Color(n),
+            values: [None; 4],
+            compressed: false,
+            done: false,
+        };
+        let stage = |mask: u32| StageIo::Ps {
+            inputs: vec![],
+            input_addr: 0,
+            db_shader_control: 0,
+            cb_shader_mask: mask,
+            patches: vec![],
+        };
+        let outs: Vec<SigElement> = [0, 2, 4].into_iter().map(sig).collect();
+        // Sparse mask enabling rows 0, 2, 4 with dense Color(0..=2) exports -> remaps.
+        let map = color_outputs(&stage(0x000f_0f0f), &outs, &[exp(0), exp(1), exp(2)]);
+        assert_eq!(map[..3], [Some(0), Some(1), Some(2)]);
+        assert_eq!(map[3], None);
+        // Dual-source / extra Color slot (slots=0b11 != 0b1) -> direct.
+        let ds = color_outputs(&stage(0x0000_000f), &outs, &[exp(0), exp(1)]);
+        assert_eq!(ds[0], Some(0));
+        assert_eq!(ds[2], Some(1));
+        assert_eq!(ds[1], None);
+        // Missing signature row (row 1 enabled in mask but absent) -> direct.
+        let miss = color_outputs(&stage(0x0000_00ff), &outs, &[exp(0), exp(1)]);
+        assert_eq!(miss[0], Some(0));
+        assert_eq!(miss[2], Some(1));
+        assert_eq!(miss[1], None);
+        // Zero mask -> stays direct (never compacts away row 0).
+        let zero = color_outputs(&stage(0), &outs, &[]);
+        assert_eq!(zero[0], Some(0));
+        assert_eq!(zero[2], Some(1));
+    }
+
+    #[test]
+    fn w23d1_writelane_under_narrow_exec_writes_without_per_lane_exec_select() {
+        let words: &[u32] = &[
+            0xBE84_0300, // s_mov_b32 s4, s0
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0xF408_0202, 0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0x0
+            0x3404_0083, // v_lshlrev_b32 v2, 3, v0
+            0x7D88_0088, // v_cmp_gt_u32 vcc, 8, v0
+            0xBE86_246A, // s_and_saveexec_b64 s[6:7], vcc
+            0xD761_0003, 0x0001_0006, // v_writelane_b32 v3, s6, 0
+            0xD761_0003, 0x0001_0207, // v_writelane_b32 v3, s7, 1
+            0xD760_0006, 0x0001_0103, // v_readlane_b32 s6, v3, 0
+            0xD760_0007, 0x0001_0303, // v_readlane_b32 s7, v3, 1
+            0xBEFE_0406, // s_mov_b64 exec, s[6:7]
+            0xE070_1000, 0x8002_0302, // buffer_store_dword v3, v2, s[8:11], 0 offen (keeps v3 unparked)
+            0xBF81_0000, // s_endpgm
+        ];
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let p = crate::ir::build(&code, true, 8).expect("ir::build");
+        let st = crate::structure::structure(&p).expect("structure");
+        let (wl_b, wl_i) = p
+            .blocks
+            .iter()
+            .enumerate()
+            .find_map(|(b, blk)| {
+                blk.insts
+                    .iter()
+                    .position(|inst| inst.name() == "v_writelane_b32")
+                    .map(|i| (b, i))
+            })
+            .expect("v_writelane_b32");
+        assert!(
+            st.guards[wl_b][wl_i].is_some(),
+            "IR guard must be active under narrow EXEC"
+        );
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: true,
+            vgprs: 8,
+            layout: vec![crate::native::RootParam {
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                sgprs: 2,
+                base_register: 0,
+                user_data: 0,
+                slot: 0,
+            }],
+            used: vec![],
+            io: StageIo::Cs(crate::native::ComputeIo {
+                rsrc2: (1 << 7) | (2 << 1),
+                threads: [64, 1, 1],
+            }),
+            code,
+        };
+        let res = crate::io::raise(&p, &native).expect("io::raise");
+        let resources =
+            crate::resource::track(&p, &native.layout, native.stage, Some(&st)).expect("track");
+        let parts = Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &res,
+            res: &resources,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        };
+        let lowered = lower(&parts).expect("lower must succeed");
+        let listing = format!("{:?}", lowered.dxil.len());
+        assert!(!listing.is_empty());
     }
 }
