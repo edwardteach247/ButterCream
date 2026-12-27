@@ -83,6 +83,8 @@ pub(crate) fn boost_requested() -> bool {
 }
 
 struct Watch {
+    /// True once at least one heavy (in-world, `draws >= LIGHT`) frame has been seen.
+    saw_heavy: bool,
     /// The light frames in a row.
     light: u32,
     /// When the light stretch began, and the heavy one after it.
@@ -93,12 +95,21 @@ struct Watch {
 
 impl Watch {
     const fn new() -> Self {
-        Self { light: 0, since: None, heavy: None, awake: false }
+        Self { saw_heavy: false, light: 0, since: None, heavy: None, awake: false }
     }
 
     /// A frame of `draws` was presented at `now`: whether the card is to be
     /// kept awake from here on.
     fn frame(&mut self, draws: u64, now: Instant) -> bool {
+        if draws >= LIGHT {
+            self.saw_heavy = true;
+        }
+        if !self.saw_heavy {
+            self.light = 0;
+            self.since = None;
+            self.awake = false;
+            return false;
+        }
         if draws < LIGHT {
             self.heavy = None;
             self.light = self.light.saturating_add(1);
@@ -344,11 +355,26 @@ mod tests {
     #[test]
     fn a_game_left_in_its_menu_gets_an_idle_card_and_the_next_menu_an_awake_one() {
         let (mut w, mut at) = (Watch::new(), Instant::now());
+        assert!(!play(&mut w, &mut at, 6000, 1000));
         assert!(play(&mut w, &mut at, 77, 179_000));
         assert!(!play(&mut w, &mut at, 77, 2000));
         assert!(!play(&mut w, &mut at, 77, 600_000));
         assert!(!play(&mut w, &mut at, 6000, 3000));
         assert!(play(&mut w, &mut at, 77, 1000));
+    }
+
+    #[test]
+    fn boot_dark_frames_before_first_heavy_frame_do_not_trigger_boost() {
+        let (mut w, mut at) = (Watch::new(), Instant::now());
+        assert!(!play(&mut w, &mut at, 0, 5000));
+        assert!(!w.dark(0, at));
+        assert!(!play(&mut w, &mut at, 3, 20_000));
+        assert!(!w.dark(3, at));
+        assert!(!play(&mut w, &mut at, 77, 1000));
+        assert!(!w.awake);
+        assert!(!play(&mut w, &mut at, 6000, 100));
+        assert!(play(&mut w, &mut at, 3, 1000));
+        assert!(w.dark(3, at));
     }
 
     #[test]

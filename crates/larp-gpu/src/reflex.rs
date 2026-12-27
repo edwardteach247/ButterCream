@@ -64,7 +64,7 @@ use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::mem::offset_of;
 use std::sync::atomic::{
-    AtomicBool, AtomicU8, AtomicU64,
+    AtomicBool, AtomicU8, AtomicU32, AtomicU64,
     Ordering::{AcqRel, Relaxed, Release},
 };
 use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, OnceLock, PoisonError};
@@ -246,28 +246,72 @@ static GIVEN: AtomicU8 = AtomicU8::new(NONE);
 static GIVING: Mutex<u64> = Mutex::new(0);
 static FRAME_CAP: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static LIMIT_GIVEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-/// True once the title has entered its first in-game tick (`tick_begin`).
+/// Require consecutive recent `ingame_tick` calls before arming Reflex so a
+/// one-shot boot/splash tick cannot enable `NvAPI_D3D_SetSleepMode` while the
+/// title pauses on loading screens (which throttles `Present()` to 30 FPS).
+const TICK_STREAK_TO_ARM: u32 = 8;
+/// Disarm Reflex if no `ingame_tick` has arrived within 250 ms.
+const TICK_STALE_US: u64 = 250_000;
+/// True while the title has continuous recent in-game ticks (`tick_begin`).
 /// NVIDIA's D3D12 driver throttles `IDXGISwapChain::Present()` to 30 FPS
 /// when `NvAPI_D3D_SetSleepMode(low_latency=1)` is active without
-/// `NvAPI_D3D_Sleep()` being called; keeping Reflex off until the first
-/// in-game tick eliminates the ~40s 30-FPS splash/boot stall even when
-/// Reflex is explicitly enabled.
+/// `NvAPI_D3D_Sleep()` being called; keeping Reflex off until continuous
+/// in-game ticks run (and disarming when ticks pause > 250 ms) eliminates
+/// the 30-FPS splash/boot stall even when Reflex is explicitly enabled.
 static TICKED: AtomicBool = AtomicBool::new(false);
+static LAST_TICK_US: AtomicU64 = AtomicU64::new(0);
+static TICK_STREAK: AtomicU32 = AtomicU32::new(0);
 /// Lock-free mirror of `Submitting::active` so `frame::wait()` never locks `SUBMITTING`.
 static ACTIVE_ATOMIC: AtomicBool = AtomicBool::new(false);
 const NONE: u8 = u8::MAX;
 
-/// True once the title has entered its first in-game tick (`tick_begin`),
+/// Monotonic microsecond clock private to `reflex` (never 0, never depends on `host` init).
+fn reflex_now_us() -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_micros() as u64 + 1
+}
+
+fn next_tick_streak(prev_streak: u32, prev_us: u64, now_us: u64) -> u32 {
+    if prev_us != 0 && now_us.saturating_sub(prev_us) <= TICK_STALE_US {
+        prev_streak.saturating_add(1)
+    } else {
+        1
+    }
+}
+
+fn ticks_actively_running(streak: u32, last_us: u64, now_us: u64) -> bool {
+    streak >= TICK_STREAK_TO_ARM && last_us != 0 && now_us.saturating_sub(last_us) <= TICK_STALE_US
+}
+
+fn ticks_live_at(ticked: &AtomicBool, streak: u32, last_us: u64, now_us: u64) -> bool {
+    if !ticked.load(Relaxed) {
+        return false;
+    }
+    let live = ticks_actively_running(streak, last_us, now_us);
+    if !live {
+        ticked.store(false, Relaxed);
+    }
+    live
+}
+
+fn ticks_live_now() -> bool {
+    if !TICKED.load(Relaxed) {
+        return false;
+    }
+    ticks_live_at(&TICKED, TICK_STREAK.load(Relaxed), LAST_TICK_US.load(Relaxed), reflex_now_us())
+}
+
+/// True while the title has continuous recent in-game ticks (`tick_begin`),
 /// which is when `reflex::tick_begin()` begins calling `framecap::pace()`.
 #[inline]
 pub(crate) fn ticked() -> bool {
-    TICKED.load(Relaxed)
+    ticks_live_now()
 }
 
 /// True when Reflex `NvAPI_D3D_Sleep` is actively pacing frame starts on the update thread.
 #[inline]
 pub(crate) fn is_sleep_pacing() -> bool {
-    TICKED.load(Relaxed)
+    ticks_live_now()
         && !markers_only()
         && sleep_enabled()
         && ACTIVE_ATOMIC.load(Relaxed)
@@ -434,11 +478,12 @@ fn wanted_now() -> u8 {
     let streamline = sl_active || (crate::dlssfg::skodar_asked() && crate::skodar::ready());
     let fg_needs = streamline && crate::dlssfg::asked_count() != 0;
     let dlss_fg = dlss_generating();
-    if !TICKED.load(Relaxed) && !fg_needs {
+    let ticks_live = ticks_live_now();
+    if !ticks_live && !fg_needs {
         return Mode::Off as u8;
     }
     let wanted = promoted(resolved_wanted_raw(WANTED.load(Relaxed)), dlss_fg);
-    let wanted = if wanted == Mode::On as u8 && crate::karma_awake::boost_requested() {
+    let wanted = if wanted == Mode::On as u8 && ticks_live && crate::karma_awake::boost_requested() {
         Mode::Boost as u8
     } else {
         wanted
@@ -1250,7 +1295,13 @@ fn sleep_enabled() -> bool {
 ///   and apply `framecap::pace()` here at Frame Start BEFORE the title reads input,
 ///   never stalling `larp-submit` / `larp-present` at frame end.
 pub fn tick_begin() {
-    TICKED.store(true, Relaxed);
+    let now_us = reflex_now_us();
+    let prev_us = LAST_TICK_US.load(Relaxed);
+    let streak = next_tick_streak(TICK_STREAK.load(Relaxed), prev_us, now_us);
+    TICK_STREAK.store(streak, Relaxed);
+    LAST_TICK_US.store(now_us, Relaxed);
+    let armed = ticks_actively_running(streak, now_us, now_us);
+    TICKED.store(armed, Relaxed);
     apply_mode();
     let Some(token) = Token::tick(&SUBMITTING) else {
         crate::host::wait_waitable_frame_start();
@@ -1871,6 +1922,40 @@ mod tests {
         assert_eq!(WANTED.load(Relaxed), Mode::Off as u8);
         TICKED.store(prev_ticked, Relaxed);
         WANTED.store(prev_wanted, Relaxed);
+    }
+
+    #[test]
+    fn tick_streak_requires_eight_recent_ticks_and_disarms_when_stale() {
+        // (a) One-shot boot tick stays Off (streak = 1 < 8).
+        let t0 = 1_000_000;
+        let s1 = next_tick_streak(0, 0, t0);
+        assert_eq!(s1, 1);
+        assert!(!ticks_actively_running(s1, t0, t0));
+        assert!(!ticks_actively_running(TICK_STREAK_TO_ARM, 0, t0));
+
+        // (b) 8 consecutive ticks within <= 250 ms arm Reflex.
+        let mut streak = s1;
+        let mut last = t0;
+        for step in 2..=TICK_STREAK_TO_ARM {
+            let now = last + 16_667;
+            streak = next_tick_streak(streak, last, now);
+            last = now;
+            assert_eq!(streak, step);
+            let expected = step >= TICK_STREAK_TO_ARM;
+            assert_eq!(ticks_actively_running(streak, last, now), expected);
+        }
+        assert!(ticks_actively_running(streak, last, last + TICK_STALE_US));
+        let ticked = AtomicBool::new(true);
+        assert!(ticks_live_at(&ticked, streak, last, last + TICK_STALE_US));
+        assert!(ticked.load(Relaxed));
+
+        // (c) > 250 ms gap auto-disarms and resets the next streak to 1.
+        let stale_now = last + TICK_STALE_US + 1;
+        assert!(!ticks_actively_running(streak, last, stale_now));
+        assert!(!ticks_live_at(&ticked, streak, last, stale_now));
+        assert!(!ticked.load(Relaxed));
+        assert_eq!(next_tick_streak(streak, last, stale_now), 1);
+        assert_eq!(next_tick_streak(u32::MAX, last, last + 1000), u32::MAX);
     }
 
     #[test]
