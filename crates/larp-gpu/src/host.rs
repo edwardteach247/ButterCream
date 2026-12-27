@@ -33415,16 +33415,11 @@ impl HostList {
         let list_type = unsafe { self.list7.GetType() };
         let rt_bit = if crate::rt::active() { crate::barriers::SYNC_RAYTRACING } else { 0 };
         // Depth twins in `poolheap`'s `twin_heap` are strictly `ALLOW_UNORDERED_ACCESS`
-        // colour UAV textures (never RT/DSV), accessed solely by shaders, UAV clears,
-        // and `record_twin_copy` (`COPY`) — narrow away blanket `SYNC_ALL`.
-        let sync_before_u32 = crate::barriers::queue_safe_sync(
-            crate::barriers::SYNC_ALL_SHADING
-                | crate::barriers::SYNC_CLEAR_UAV
-                | crate::barriers::SYNC_COPY
-                | rt_bit,
-            list_type,
-        );
-        let sync_before = D3D12_BARRIER_SYNC(sync_before_u32 as i32);
+        // colour UAV textures (never RT/DSV). D3D12 Enhanced Barriers (`id=1331`)
+        // require `SyncBefore = SYNC_ALL` (or `NONE`/`SPLIT`) whenever
+        // `AccessBefore == ACCESS_NO_ACCESS`, while `SyncAfter` narrows safely
+        // to `ALL_SHADING | CLEAR_UAV [| RT]` paired with `ACCESS_UNORDERED_ACCESS`.
+        let sync_before = D3D12_BARRIER_SYNC_ALL;
         let sync_after_u32 = crate::barriers::queue_safe_sync(
             crate::barriers::SYNC_ALL_SHADING | crate::barriers::SYNC_CLEAR_UAV | rt_bit,
             list_type,
