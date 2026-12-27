@@ -120,6 +120,10 @@ Match the **`+0x...`** offset after `dll` to the table below:
 - **1440p Monitor Shows a White Picture When Pressing `Alt+Enter` on `series-x.cmd`:**
   - Known quirk when stretching a `3840x2160` Series X swapchain via `Alt+Enter` on certain `2560x1440` displays (opening the pause menu temporarily restores it).
   - **Workaround:** Play in the normal window (Windows DWM scales it cleanly without white-out), use a third-party borderless window utility (e.g. Borderless Gaming), or run `series-s.cmd`.
+- **Dark Scenes Look Solarized / "Oil-Covered" (White/Yellow/Red) in Fullscreen, Normal in `F12` / `Win+Shift+S` / Windowed:**
+  - **Known cause (ASUS laptops):** **Armoury Crate → GameVisual → Cinema mode** can solarize/invert dark 3D gradients on the live display in borderless fullscreen (MPO / Independent Flip), while the F9 overlay, minimap, `F12` screenshots (`<LARP_DATA_DIR>\screenshots\`), `Win+Shift+S`, and Windowed mode stay completely normal.
+  - **Fix:** Switch Armoury Crate GameVisual off **Cinema** (e.g., to **Default**).
+  - **If not on ASUS:** Similar live-only dark-scene distortion can come from other OEM panel modes (Lenovo Vantage, MSI True Color, Acer BluelightShield, Intel/AMD Vari-Bright / DPST / CABC), custom ICC profiles (`colorcpl`), G-SYNC / Advanced Optimus handoffs, or Windows MPO. Press **`F12`** while it is visible — if the saved PNG looks normal on the same screen, the issue is outside ButterCream's rendering; test Windowed mode (`Alt+Enter` / `LARP_DISPLAY_MODE=windowed`) or `LARP_NO_TEARING=1`.
 - **Missing Voices / Audio During Phone Calls:**
   - **Fixed in [`v2026.12.05-enhanced-v5`](https://github.com/gamingwithhomie/larp/releases/latest)+** — ported full `DECODE_CONVERT_OPUS` and `CONVERT_PCM` sample-rate conversion (`xapu.dll`) along with XMA2 overlap-buffer carry/resume (`acphal.dll` / `larp-formats`). Replace `Larp\bin\larp.exe` with the latest release.
   - *(Note: if the caller icon or subtitles shimmer/flicker while FSR Frame Generation is enabled, try toggling **Frame Generation: Off** in `F10`.)*
