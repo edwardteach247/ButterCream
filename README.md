@@ -17,6 +17,7 @@
   <a href="#quick-start">Quick Start</a> &nbsp;·&nbsp;
   <a href="#whats-added-in-buttercream">What's Added</a> &nbsp;·&nbsp;
   <a href="#real-world-in-the-city-performance">In-the-City FPS</a> &nbsp;·&nbsp;
+  <a href="#validated-hardware">Validated Hardware</a> &nbsp;·&nbsp;
   <a href="#troubleshooting--reporting-bugs">Troubleshooting</a> &nbsp;·&nbsp;
   <a href="#building-from-source">Build from Source</a> &nbsp;·&nbsp;
   <a href="#credits--license">Credits</a>
@@ -102,6 +103,43 @@ Get up and running in minutes — zero manual config files or profile-inspector 
 | **NVIDIA RTX 3060 (12 GB)** | Mainstream · 12 GB | `1080p` Series X · DLSS Bal · RT ON *(or Ser S)* | **`~40–47 raw FPS`** *(`~52–60 raw` Ser S)* | **`~75–90+ FPS`** *(2× FSR-FG / MVFG)* |
 
 <sub>*Methodology: Verified **raw FPS** figures are real gameplay-only (`draws ≥ 100`, Frame Gen **OFF**) upper-typical city rates (midpoint between city average and peak) across Vice City highway corridors, Brickell skyline, and North Beach panoramas. Estimates scale on the same raw city basis from verified ButterCream `7.0.0` baselines; actual FPS varies by CPU, resolution, RT mode, and Frame Generation.*</sub>
+
+---
+
+## Validated Hardware
+
+<p>
+  <img src="https://img.shields.io/badge/GPU%20Span-12%2B%20Years-F4C97A?labelColor=1B1512&style=flat-square" alt="12+ Years of GPUs" />
+  <img src="https://img.shields.io/badge/VRAM%20Tested-3%20GB%20%E2%86%92%2012%20GB-F06E9C?labelColor=1B1512&style=flat-square" alt="3 GB to 12 GB VRAM Tested" />
+  <img src="https://img.shields.io/badge/CPUs-AMD%20%26%20Intel-6EE7A8?labelColor=1B1512&style=flat-square" alt="AMD and Intel Tested" />
+</p>
+
+From a **2014 laptop with 3 GB VRAM** to modern **RTX 50-series** desktops, ButterCream is actively validated across real desktop and laptop builds — **not just a single dev rig.**
+
+> **Legend:** **Directly Tested** = verified on physical silicon in-house · **Same Die *(Expected Equivalent)*** = shares the exact GPU die as a tested card (not individually benchmarked) · **Wider Same-Path Family** = runs the same engine/shader path.
+
+### 🎮 GPUs
+
+| Architecture / Series | Directly Tested | Same Die *(Expected Equivalent)* | Wider Same-Path Family | Engine Path & Highlights |
+| --- | --- | --- | --- | --- |
+| **NVIDIA Blackwell (`RTX 50xx`)** | **RTX 5060 Ti (8 GB)**<br>**RTX 5060 Laptop (8 GB)** | **GB206:** RTX 5060, RTX 5060 Ti 16 GB | RTX 5070 / 5070 Ti / 5080 / 5090 *(desktop & mobile)* | Native DXR + Mesh · **DLSS 5**, DLSS 4, MFG `2×–4×/6×` *(8 GB tested — strictest VRAM tier)* |
+| **NVIDIA Ampere (`RTX 30xx`)** | **RTX 3080 Ti (12 GB)** | **GA102:** RTX 3080 (10/12 GB), **RTX 3090**, RTX 3090 Ti | RTX 3060 / 3060 Ti / 3070 / 3070 Ti *(RTX 40xx shares the native path)* | Native DXR + Mesh · DLSS SR/RR, `FSR-FG` / `MVFG 2×` |
+| **AMD RDNA 2 (`RX 6000`)** | **RX 6700 XT (12 GB)** | **Navi 22:** RX 6700 (10 GB), RX 6750 XT, RX 6800M | RX 6600 / 6600 XT / 6650 XT, RX 6800–6950 XT *(RX 7000/9000 share RDNA path)* | Native Mesh & DXR-capable · FSR 3.1 / 4, `FSR-FG` / `MVFG 2×` |
+| **NVIDIA Pascal (`GTX 10x0`)** | **GTX 1080 (8 GB)** | **GP104:** **GTX 1070**, GTX 1070 Ti | GTX 1060 6 GB, GTX 1080 Ti, TITAN Xp | Auto Legacy Wall *(Mesh Emu · No-RT Miss · FSR 3.1 / `MVFG`)* |
+| **NVIDIA Maxwell 2.0 (`GTX 9x0`)** | **GTX 970M (3 GB)** | **GM204:** GTX 970, GTX 980, GTX 980M | GTX 980 Ti, TITAN X *(Maxwell)* · other 3–4 GB low-VRAM rigs | Low-VRAM Legacy Path *(auto half-res UI · FSR 3.1 · **crash-free at 3 GB**)* |
+
+### ⚙️ CPUs, Platforms & Memory
+
+| Platform / Family | Directly Tested | Cores / Threads | What It Validates |
+| --- | --- | :---: | --- |
+| **AMD AM5** *(Zen 4)* | Ryzen 7 7700X, Ryzen 7 8700F | `8C / 16T` | Reference desktop baseline *(covers Ryzen 7000/8000 class)* |
+| **AMD AM4** *(Zen 3)* | Ryzen 5 5600X | `6C / 12T` | Popular mid-range AM4 / Ryzen 5000-series class |
+| **Intel 14th Gen Hybrid** *(Mobile)* | Core i7-14650HX | `16C / 24T` *(8P+8E)* | Hybrid P+E core background-thread scheduling |
+| **Intel LGA 1200** *(10th Gen)* | Core i7-10700K | `8C / 16T` | Non-hybrid Intel 10th/11th Gen desktop class |
+| **Intel 6th Gen Mobile** *(Skylake-H)* | Core i7-6700HQ | `4C / 8T` | Classic 4-core laptop floor |
+| **System RAM** | **16 GB · 24 GB · 32 GB** | — | Includes tight **16 GB** DirectStorage streaming headroom |
+
+<sub>*Not yet directly tested in-house: **NVIDIA RTX 20xx / 40xx**, **GTX 16xx**, **AMD RDNA 1 / 3 / 4 (`RX 5000 / 7000 / 9000`) & Polaris**, and **Intel Arc (`Alchemist / Battlemage`)**. Running one of those? Share how it runs on [GitHub Issues](https://github.com/edwardteach247/ButterCream/issues) or [Fluxer](https://fluxer.gg/umf5T7Qd)!*</sub>
 
 ---
 
