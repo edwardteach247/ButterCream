@@ -2496,8 +2496,10 @@ fn span_chunks(width: u64, chunk: u64, at: u64, len: u64) -> Option<(u32, u32)> 
 /// Opt-in sparse geometry chunk heap compaction (`LARP_CHUNK_COMPACT=1`, `#5692`).
 const MOVE_MOST: u64 = 4 << 20;
 const MOVE_SLACK: u64 = 48 << 20;
+const MOVE_SLACK_ULTRA_LOW: u64 = 16 << 20;
 const MOVE_SPARSE_MILLI: u64 = 750;
 const MOVE_EVERY: u64 = 16;
+const MOVE_EVERY_ULTRA_LOW: u64 = 4;
 const MOVE_MOST_REFUSED: usize = 16;
 const MOVE_REST_US: u64 = 5_000_000;
 
@@ -2507,11 +2509,16 @@ pub(crate) fn moved() -> [u64; 2] {
     [MOVED[0].load(Ordering::Relaxed), MOVED[1].load(Ordering::Relaxed)]
 }
 
-fn move_from(heaps: &[(usize, u64, u64)], card_over: bool) -> Option<Vec<(usize, u64)>> {
+fn move_from(heaps: &[(usize, u64, u64)], card_over: bool, ultra_low: bool) -> Option<Vec<(usize, u64)>> {
     let (free, size) = heaps
         .iter()
         .fold((0u64, 0u64), |(f, s), &(_, free, size)| (f + free, s + size));
-    if free < MOVE_SLACK || (!card_over && free * 4 < size) {
+    let slack = if ultra_low && card_over {
+        MOVE_SLACK_ULTRA_LOW
+    } else {
+        MOVE_SLACK
+    };
+    if free < slack || (!card_over && free * 4 < size) {
         return None;
     }
     let from: Vec<(usize, u64)> = heaps
@@ -2631,27 +2638,41 @@ fn compaction_due(
     now_us: u64,
     resume_us: u64,
     card_over: bool,
+    ultra_low: bool,
 ) -> bool {
     if !enabled || (fg_active && !card_over) || now_us < resume_us {
         return false;
     }
-    last_frame == u64::MAX || cur_frame.saturating_sub(last_frame) >= MOVE_EVERY
+    let every = if ultra_low && card_over {
+        MOVE_EVERY_ULTRA_LOW
+    } else {
+        MOVE_EVERY
+    };
+    last_frame == u64::MAX || cur_frame.saturating_sub(last_frame) >= every
 }
 
 /// Picks up to [`MOVE_MOST`] of mapped `Class::Geometry` chunks from fragmented
 /// heaps into strictly fuller existing `Kind::CardGeometry` heaps (`#5692`).
-/// Throttled to once every [`MOVE_EVERY`] frames (not submissions) and paused
+/// Throttled to once every [`MOVE_EVERY`] frames ([`MOVE_EVERY_ULTRA_LOW`] with
+/// [`MOVE_SLACK_ULTRA_LOW`] when `ultra_low_vram` exceeds `target`) and paused
 /// while frame generation is active unless VRAM usage exceeds `target`.
 pub(crate) fn moves() -> Option<Moves> {
     if !crate::compact::chunks() {
         return None;
     }
-    let card_over = crate::cardmem::cached_figures().is_some_and(|f| f.used > f.target());
+    let (card_over, ultra_low) = crate::cardmem::cached_figures()
+        .map_or((false, false), |f| {
+            (
+                f.used > f.target(),
+                crate::texheap::is_ultra_low_vram_budget(f.budget),
+            )
+        });
     let fg_active = crate::dlssfg::any_fg_active();
     let cur_frame = crate::frame::current();
     let now_us = crate::host::now_us();
     static LAST_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
     static RESUME_US: AtomicU64 = AtomicU64::new(0);
+    static ULTRA_LOW_FAST_LOGGED: AtomicBool = AtomicBool::new(false);
     let last_frame = LAST_FRAME.load(Ordering::Relaxed);
     if !compaction_due(
         true,
@@ -2661,6 +2682,7 @@ pub(crate) fn moves() -> Option<Moves> {
         now_us,
         RESUME_US.load(Ordering::Relaxed),
         card_over,
+        ultra_low,
     ) {
         return None;
     }
@@ -2670,8 +2692,15 @@ pub(crate) fn moves() -> Option<Moves> {
     {
         return None;
     }
+    if ultra_low && card_over && !ULTRA_LOW_FAST_LOGGED.swap(true, Ordering::Relaxed) {
+        tracing::info!(
+            move_every = MOVE_EVERY_ULTRA_LOW,
+            move_slack_mb = MOVE_SLACK_ULTRA_LOW >> 20,
+            "sparse: ultra-low-VRAM over-target chunk compaction fast cadence active"
+        );
+    }
     let started = std::time::Instant::now();
-    let from = move_from(&crate::heaps::tile_heaps(), card_over);
+    let from = move_from(&crate::heaps::tile_heaps(), card_over, ultra_low);
     let picked = from.and_then(pick);
     crate::compact::CHUNKS.looked(started, picked.is_some());
     if matches!(picked, Some(None)) {
@@ -2865,7 +2894,7 @@ mod tests {
     #[test]
     fn chunks_move_only_out_of_emptier_heaps_while_the_chunk_heaps_hold_much_free() {
         const M: u64 = 1 << 20;
-        assert_eq!(move_from(&[(0, 8 * M, 16 * M), (1, 2 * M, 16 * M)], false), None);
+        assert_eq!(move_from(&[(0, 8 * M, 16 * M), (1, 2 * M, 16 * M)], false, false), None);
         let heaps = [
             (0, 14 * M, 16 * M),
             (1, 2 * M, 16 * M),
@@ -2873,14 +2902,21 @@ mod tests {
             (3, 8 * M, 16 * M),
             (4, 12 * M, 16 * M),
         ];
-        assert_eq!(move_from(&heaps, false), Some(vec![(0, 14 * M), (3, 8 * M), (4, 12 * M)]));
+        assert_eq!(move_from(&heaps, false, false), Some(vec![(0, 14 * M), (3, 8 * M), (4, 12 * M)]));
         let full: Vec<_> = (0..40).map(|i| (i, M, 16 * M)).chain([(40, 12 * M, 16 * M)]).collect();
-        assert_eq!(move_from(&full, false), None);
+        assert_eq!(move_from(&full, false, false), None);
         let near: Vec<_> = (0..32)
             .map(|i| (i, if i < 8 { 9 * M } else { M + M / 32 }, 16 * M))
             .collect();
-        assert_eq!(move_from(&near, false), None);
-        assert_eq!(move_from(&near, true).map(|from| from.len()), Some(8));
+        assert_eq!(move_from(&near, false, false), None);
+        assert_eq!(move_from(&near, true, false).map(|from| from.len()), Some(8));
+        // Ultra-low-VRAM over-target lowers slack from 48 MiB to 16 MiB (8 GB+ and !card_over unchanged).
+        let slack_20 = [(0, 10 * M, 16 * M), (1, 10 * M, 16 * M)];
+        assert_eq!(move_from(&slack_20, true, false), None);
+        assert_eq!(move_from(&slack_20, false, true), None);
+        assert_eq!(move_from(&slack_20, true, true), Some(vec![(0, 10 * M), (1, 10 * M)]));
+        let slack_15 = [(0, 10 * M, 16 * M), (1, 5 * M, 16 * M)];
+        assert_eq!(move_from(&slack_15, true, true), None);
     }
 
     #[test]
@@ -3243,14 +3279,20 @@ mod tests {
 
     #[test]
     fn compaction_due_gates_by_frame_and_fg_pressure() {
-        assert!(!compaction_due(false, false, 100, u64::MAX, 0, 0, false));
-        assert!(compaction_due(true, false, 100, u64::MAX, 0, 0, false));
-        assert!(!compaction_due(true, false, 115, 100, 0, 0, false));
-        assert!(compaction_due(true, false, 116, 100, 0, 0, false));
-        assert!(!compaction_due(true, false, 200, 100, 999, 1_000, false));
-        assert!(compaction_due(true, false, 200, 100, 1_000, 1_000, false));
-        assert!(!compaction_due(true, true, 200, 100, 0, 0, false));
-        assert!(compaction_due(true, true, 200, 100, 0, 0, true));
+        assert!(!compaction_due(false, false, 100, u64::MAX, 0, 0, false, false));
+        assert!(compaction_due(true, false, 100, u64::MAX, 0, 0, false, false));
+        assert!(!compaction_due(true, false, 115, 100, 0, 0, false, false));
+        assert!(compaction_due(true, false, 116, 100, 0, 0, false, false));
+        assert!(!compaction_due(true, false, 200, 100, 999, 1_000, false, false));
+        assert!(compaction_due(true, false, 200, 100, 1_000, 1_000, false, false));
+        assert!(!compaction_due(true, true, 200, 100, 0, 0, false, false));
+        assert!(compaction_due(true, true, 200, 100, 0, 0, true, false));
+        // Ultra-low-VRAM over-target tightens cadence from 16 to 4 frames (rest/!card_over/8 GB+ unchanged).
+        assert!(!compaction_due(true, false, 103, 100, 0, 0, true, true));
+        assert!(compaction_due(true, false, 104, 100, 0, 0, true, true));
+        assert!(!compaction_due(true, false, 104, 100, 0, 0, false, true));
+        assert!(!compaction_due(true, false, 104, 100, 0, 0, true, false));
+        assert!(!compaction_due(true, false, 104, 100, 999, 1_000, true, true));
     }
 
     #[test]
