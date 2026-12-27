@@ -770,6 +770,8 @@ define_larp_flags! {
     "LARP_P78_DELTA_VERIFY" => FlagCategory::DiagOnly,
     "LARP_IMPULSE_WHEELS" => FlagCategory::BurnIn { expires: "8.0" },
     "LARP_SCRIPT_ROUTE_TRAFFIC" => FlagCategory::DiagOnly,
+    // Wave NS3-2.3 Tier B #6 (<10 GiB VRAM dynamic streaming budget hysteresis loop).
+    "LARP_STREAM_AIM" => FlagCategory::BurnIn { expires: "8.0" },
 }
 
 /// Shared runtime-only environment-variable prefixes excluded from both

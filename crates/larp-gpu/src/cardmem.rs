@@ -1568,6 +1568,9 @@ pub(crate) fn pressure_tick() {
         repromote_after_spill(f);
         let elastic_cap = elastic_cap_for(f, ASKED.load(Relaxed));
         let (_next, h) = crate::pager::elastic_tick(f.used, elastic_cap);
+        if f.budget < LOW_VRAM_UNDER {
+            crate::pager::aim_tick(f.used, elastic_cap);
+        }
         held = h;
     }
     // Check lock-free paging stall counter outside descriptor-heap and submit locks (`V7-A7d`).
@@ -2119,7 +2122,7 @@ pub(crate) fn pack_copies() -> bool {
 }
 
 /// Budget under which aggressive 8 GB low-VRAM caps engage (`< 10 GiB` DXGI budget).
-const LOW_VRAM_UNDER: u64 = 10 << 30;
+pub(crate) const LOW_VRAM_UNDER: u64 = 10 << 30;
 /// Budget at or above which high-VRAM 16/24 GB relaxed margins apply (`>= 13 GiB` DXGI budget).
 const HIGH_VRAM_FROM: u64 = 13 << 30;
 

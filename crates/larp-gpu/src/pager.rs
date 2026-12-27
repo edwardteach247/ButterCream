@@ -91,7 +91,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering, Ordering::Relaxed};
 use std::sync::{Condvar, Mutex, OnceLock, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// The pager's page and a small page's slot.
 pub const PAGE: usize = 64 << 10;
@@ -121,6 +121,11 @@ pub struct Title {
     /// `g_mem_stream_category_budgets`: [`CATEGORIES`] budgets of eight
     /// bytes each.
     pub categories: usize,
+    /// Per-category live streamed byte usage ([`CATEGORIES`] `u64` entries) and
+    /// the title's `f32` texture size scale (`0` when unavailable), used by the
+    /// `< 10 GiB` demand-driven streaming budget hysteresis loop.
+    pub of_kinds: usize,
+    pub size: usize,
     /// `g_sys_pause_q`: title pause reasons byte (`STREAMING_PAUSE`, `02-larpcity #2203`).
     pub pause: usize,
 }
@@ -195,6 +200,397 @@ static ELASTIC_SHRINK_COOL: AtomicU64 = AtomicU64::new(0);
 static ELASTIC_STALLED_FRAMES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 /// Original title category budgets before lowering, for proportional elastic rescaling (`48-amer 43caa0d`).
 static TITLE_CATEGORIES: [AtomicU64; CATEGORIES] = [const { AtomicU64::new(0) }; CATEGORIES];
+/// Clean-room `< 10 GiB` demand-driven streaming budget hysteresis controller
+/// (`NS3-2.3` Tier B #6; after `Mercinarie88 / Darner (64dfaa6a)`, `GPL-3.0-or-later`).
+///
+/// On `< 10 GiB` cards where boot auto-lowers `g_mem_stream_category_budgets`
+/// (`SHARES` `0x98D_26E0`) while keeping `g_mem_stream_pool_budget` intact
+/// (`ELASTIC_BASE == 0`), this 1 Hz loop grows only categories showing active
+/// demand (`OF_KINDS` `0x9C3_E120`) back toward the console's own budgets when
+/// DXGI headroom (`left >= 256 MiB`) and host RAM (`!heaps::low_ram()`) stay
+/// calm for 3 ticks, and shrinks `1..=4` steps immediately on `left < 0` with
+/// exponential re-growth cooldown (`[10, 20, 40, 80, 160]` s, reset after 300 s).
+/// Kind index `2` (`AIM_FIXED_KIND`) is never mutated after boot because RAGE
+/// sizes a secondary structure from its budget. Disable with `LARP_STREAM_AIM=0`.
+const AIM_TEXTURES: usize = 0;
+const AIM_FIXED_KIND: usize = 2;
+const AIM_TEXTURES_LEFT: u64 = 250 << 20;
+const AIM_STEPS: u64 = 16;
+const AIM_ROOM: i64 = 256 << 20;
+const AIM_CALM: u32 = 3;
+const AIM_BETWEEN: u32 = 2;
+const AIM_RESTS: [u32; 5] = [10, 20, 40, 80, 160];
+const AIM_FORGETS: u32 = 300;
+const AIM_MAX_SHRINK_STEPS: u64 = 4;
+const AIM_SETTLES: u32 = 2;
+const AIM_INTERVAL_MS: u64 = 1_000;
+
+static AIM_ACTIVE: AtomicBool = AtomicBool::new(false);
+static AIM_LAST_MS: AtomicU64 = AtomicU64::new(0);
+static AIM_TICKS: AtomicU64 = AtomicU64::new(0);
+static AIM_GROWS: AtomicU64 = AtomicU64::new(0);
+static AIM_SHRINKS: AtomicU64 = AtomicU64::new(0);
+static AIM_COOLDOWN_SKIPS: AtomicU64 = AtomicU64::new(0);
+static AIM_STEP: AtomicU64 = AtomicU64::new(0);
+static AIM_STATE: Mutex<Option<(Aim, Instant)>> = Mutex::new(None);
+
+fn parse_stream_aim_env(raw: Option<&str>) -> bool {
+    !raw.is_some_and(|v| {
+        matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+    })
+}
+
+/// Kill-switch for the `< 10 GiB` demand-driven streaming aim controller
+/// (`LARP_STREAM_AIM=0` disables for paired 8 GB `A-B-A-B` testing).
+pub(crate) fn stream_aim_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_stream_aim_env(std::env::var("LARP_STREAM_AIM").ok().as_deref()))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn should_enable_aim(
+    env_enabled: bool,
+    from: u8,
+    lower_hard_cap: bool,
+    budget: u64,
+    dedicated: u64,
+    uma: Option<bool>,
+    categories_addr: usize,
+    of_kinds_addr: usize,
+) -> bool {
+    if !env_enabled
+        || from != BUDGET_AUTO
+        || lower_hard_cap
+        || categories_addr == 0
+        || of_kinds_addr == 0
+    {
+        return false;
+    }
+    let low = crate::cardmem::LOW_VRAM_UNDER;
+    match uma {
+        Some(true) => budget != 0 && budget < low,
+        Some(false) => dedicated != 0 && dedicated < low && budget != 0 && budget < low,
+        None => false,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AimOutcome {
+    Unchanged,
+    CooldownSkipped,
+    Grew { before: [u64; CATEGORIES] },
+    Shrank { before: [u64; CATEGORIES], steps: u64 },
+}
+
+#[derive(Clone, Debug)]
+struct Aim {
+    least: [u64; CATEGORIES],
+    most: [u64; CATEGORIES],
+    now: [u64; CATEGORIES],
+    calm: u32,
+    given: u32,
+    taken: u32,
+    rest_idx: usize,
+    rest_secs: u32,
+}
+
+impl Aim {
+    fn new(most: [u64; CATEGORIES], raw_least: [u64; CATEGORIES]) -> Option<Self> {
+        let least = std::array::from_fn(|i| raw_least[i].min(most[i]));
+        if !(0..CATEGORIES).any(|i| i != AIM_FIXED_KIND && least[i] < most[i]) {
+            return None;
+        }
+        Some(Self {
+            least,
+            most,
+            now: least,
+            calm: 0,
+            given: AIM_BETWEEN,
+            taken: AIM_FORGETS,
+            rest_idx: 0,
+            rest_secs: 0,
+        })
+    }
+
+    fn step_size(&self, i: usize) -> u64 {
+        let diff = self.most[i].saturating_sub(self.least[i]);
+        if diff == 0 {
+            return 0;
+        }
+        (diff / AIM_STEPS).max(1).next_multiple_of(PAGE as u64)
+    }
+
+    fn texture_step_index(&self) -> u64 {
+        let step = self.step_size(AIM_TEXTURES);
+        if step == 0 {
+            return 0;
+        }
+        self.now[AIM_TEXTURES]
+            .saturating_sub(self.least[AIM_TEXTURES])
+            .div_ceil(step)
+    }
+
+    fn has_demand(&self, used: &[u64; CATEGORIES]) -> bool {
+        (0..CATEGORIES).any(|i| {
+            if i == AIM_FIXED_KIND || self.now[i] >= self.most[i] {
+                return false;
+            }
+            let near = if i == AIM_TEXTURES {
+                AIM_TEXTURES_LEFT
+            } else {
+                self.now[i] / 8
+            };
+            used[i].saturating_add(near) >= self.now[i]
+        })
+    }
+
+    fn step(&mut self, used: [u64; CATEGORIES], left: Option<i64>, spare: bool) -> AimOutcome {
+        self.given = self.given.saturating_add(1);
+        self.taken = self.taken.saturating_add(1);
+        if self.taken >= AIM_FORGETS {
+            self.rest_idx = 0;
+            self.rest_secs = 0;
+        }
+        let Some(left) = left else {
+            self.calm = 0;
+            return AimOutcome::Unchanged;
+        };
+        self.calm = if left >= AIM_ROOM && spare {
+            self.calm.saturating_add(1)
+        } else {
+            0
+        };
+        let mut now = self.now;
+        if left < 0 {
+            if self.taken < AIM_SETTLES {
+                return AimOutcome::Unchanged;
+            }
+            let tex_step = self.step_size(AIM_TEXTURES).max(1);
+            let steps = left
+                .unsigned_abs()
+                .div_ceil(tex_step)
+                .clamp(1, AIM_MAX_SHRINK_STEPS);
+            for i in (0..CATEGORIES).filter(|&i| i != AIM_FIXED_KIND) {
+                let delta = steps.saturating_mul(self.step_size(i));
+                now[i] = now[i].saturating_sub(delta).max(self.least[i]);
+            }
+            if now == self.now {
+                return AimOutcome::Unchanged;
+            }
+            let before = self.now;
+            if self.taken >= AIM_FORGETS {
+                self.rest_idx = 0;
+                self.rest_secs = AIM_RESTS[0];
+            } else if self.taken > AIM_SETTLES {
+                self.rest_idx = (self.rest_idx + 1).min(AIM_RESTS.len() - 1);
+                self.rest_secs = AIM_RESTS[self.rest_idx];
+            }
+            self.taken = 0;
+            self.now = now;
+            return AimOutcome::Shrank { before, steps };
+        }
+        if self.calm >= AIM_CALM && self.given >= AIM_BETWEEN {
+            if self.taken < self.rest_secs {
+                return if self.has_demand(&used) {
+                    AimOutcome::CooldownSkipped
+                } else {
+                    AimOutcome::Unchanged
+                };
+            }
+            for i in (0..CATEGORIES).filter(|&i| i != AIM_FIXED_KIND) {
+                let near = if i == AIM_TEXTURES {
+                    AIM_TEXTURES_LEFT
+                } else {
+                    now[i] / 8
+                };
+                if used[i].saturating_add(near) >= now[i] {
+                    now[i] = now[i].saturating_add(self.step_size(i)).min(self.most[i]);
+                }
+            }
+        }
+        if now == self.now {
+            return AimOutcome::Unchanged;
+        }
+        let before = self.now;
+        self.given = 0;
+        self.now = now;
+        AimOutcome::Grew { before }
+    }
+}
+
+fn init_aim(aim: Aim) {
+    let mut g = AIM_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    *g = Some((aim, Instant::now()));
+    AIM_LAST_MS.store((crate::host::now_us() / 1_000).max(1), Relaxed);
+    AIM_TICKS.store(0, Relaxed);
+    AIM_GROWS.store(0, Relaxed);
+    AIM_SHRINKS.store(0, Relaxed);
+    AIM_COOLDOWN_SKIPS.store(0, Relaxed);
+    AIM_STEP.store(0, Relaxed);
+    AIM_ACTIVE.store(true, Ordering::Release);
+}
+
+fn disable_aim() {
+    AIM_ACTIVE.store(false, Ordering::Release);
+    AIM_LAST_MS.store(0, Relaxed);
+    *AIM_STATE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+/// Snapshot of `(aim_active, aim_ticks, aim_grows, aim_shrinks, aim_cooldown_skips, aim_step)`.
+pub(crate) fn aim_stage0_stats() -> (bool, u64, u64, u64, u64, u64) {
+    (
+        AIM_ACTIVE.load(Relaxed),
+        AIM_TICKS.load(Relaxed),
+        AIM_GROWS.load(Relaxed),
+        AIM_SHRINKS.load(Relaxed),
+        AIM_COOLDOWN_SKIPS.load(Relaxed),
+        AIM_STEP.load(Relaxed),
+    )
+}
+
+fn read_kinds(base: usize) -> Option<[u64; CATEGORIES]> {
+    if base == 0 {
+        return None;
+    }
+    let mut out = [0u64; CATEGORIES];
+    for (i, slot) in out.iter_mut().enumerate() {
+        let addr = base.checked_add(i * 8)?;
+        *slot = crate::host::sample_counter(addr)?;
+    }
+    Some(out)
+}
+
+fn read_texture_size(addr: usize) -> Option<f32> {
+    if addr == 0 {
+        return None;
+    }
+    let bits = crate::host::sample_counter(addr)? as u32;
+    let val = f32::from_bits(bits);
+    val.is_finite().then_some(val)
+}
+
+fn write_aim_shares(before: [u64; CATEGORIES], after: [u64; CATEGORIES]) {
+    if TITLE.get().is_none() {
+        return;
+    }
+    let l = Locked::take();
+    if l.0.categories != 0 {
+        for i in 0..CATEGORIES {
+            if i == AIM_FIXED_KIND || after[i] == before[i] {
+                continue;
+            }
+            let Some(addr) = l.0.categories.checked_add(i * 8) else {
+                continue;
+            };
+            if crate::host::sample_counter(addr).is_none() {
+                continue;
+            }
+            // SAFETY: `l` holds the title's pager lock and `sample_counter`
+            // validated `addr` as readable 8-byte slot in `g_mem_stream_category_budgets`.
+            unsafe { (addr as *mut u64).write_volatile(after[i]) };
+        }
+    }
+    drop(l);
+}
+
+/// 1 Hz demand-driven `< 10 GiB` streaming budget hysteresis tick, called from
+/// `cardmem::pressure_tick()` outside title locks (`NS3-2.3` Tier B #6).
+pub(crate) fn aim_tick(card: u64, target: u64) {
+    if !AIM_ACTIVE.load(Ordering::Acquire) || ARENA[1].load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let now_ms = (crate::host::now_us() / 1_000).max(1);
+    let prev_ms = AIM_LAST_MS.load(Relaxed);
+    if prev_ms != 0 && now_ms.saturating_sub(prev_ms) < AIM_INTERVAL_MS {
+        return;
+    }
+    let Some(t) = TITLE.get() else {
+        return;
+    };
+    if t.categories == 0 || t.of_kinds == 0 {
+        return;
+    }
+    let Ok(mut guard) = AIM_STATE.try_lock() else {
+        return;
+    };
+    let Some((aim, last)) = guard.as_mut() else {
+        return;
+    };
+    if last.elapsed() < Duration::from_secs(1) {
+        return;
+    }
+    *last = Instant::now();
+    AIM_LAST_MS.store(now_ms, Relaxed);
+    let ticks = AIM_TICKS.fetch_add(1, Relaxed) + 1;
+    let Some(used) = read_kinds(t.of_kinds) else {
+        return;
+    };
+    let left = if target == 0 {
+        None
+    } else {
+        Some((i128::from(target) - i128::from(card)).clamp(i64::MIN as i128, i64::MAX as i128) as i64)
+    };
+    let spare = !crate::heaps::low_ram();
+    let outcome = aim.step(used, left, spare);
+    let cur_step = aim.texture_step_index();
+    AIM_STEP.store(cur_step, Relaxed);
+    match outcome {
+        AimOutcome::Unchanged => {}
+        AimOutcome::CooldownSkipped => {
+            AIM_COOLDOWN_SKIPS.fetch_add(1, Relaxed);
+        }
+        AimOutcome::Grew { before } | AimOutcome::Shrank { before, .. } => {
+            let after = aim.now;
+            let (tex_floor_mb, tex_ceil_mb) = (aim.least[AIM_TEXTURES] >> 20, aim.most[AIM_TEXTURES] >> 20);
+            let rest_secs = aim.rest_secs;
+            drop(guard);
+            write_aim_shares(before, after);
+            let is_grow = matches!(outcome, AimOutcome::Grew { .. });
+            let (grows, shrinks) = if is_grow {
+                (AIM_GROWS.fetch_add(1, Relaxed) + 1, AIM_SHRINKS.load(Relaxed))
+            } else {
+                (AIM_GROWS.load(Relaxed), AIM_SHRINKS.fetch_add(1, Relaxed) + 1)
+            };
+            let cooldown_skips = AIM_COOLDOWN_SKIPS.load(Relaxed);
+            let others = (0..CATEGORIES)
+                .filter(|&i| i != AIM_TEXTURES && after[i] != before[i])
+                .count();
+            let size_pct = read_texture_size(t.size).map(|s| s * 100.0);
+            let left_val = left.unwrap_or(0);
+            tracing::info!(
+                aim_active = 1,
+                aim_ticks = ticks,
+                aim_grows = grows,
+                aim_shrinks = shrinks,
+                aim_cooldown_skips = cooldown_skips,
+                aim_step = cur_step,
+                tex_before_mb = before[AIM_TEXTURES] >> 20,
+                tex_after_mb = after[AIM_TEXTURES] >> 20,
+                tex_floor_mb,
+                tex_ceil_mb,
+                size_pct = size_pct.unwrap_or(-1.0),
+                others_changed = others,
+                rest_secs,
+                card_left_mb = left_val >> 20,
+                "streamed memory: aim {} (aim_active=1 aim_ticks={} aim_grows={} aim_shrinks={} aim_cooldown_skips={} aim_step={}): textures {} -> {} MiB (floor {}..{} MiB), others={}, rest={}s, card {} MiB {}",
+                if is_grow { "grew" } else { "shrank" },
+                ticks,
+                grows,
+                shrinks,
+                cooldown_skips,
+                cur_step,
+                before[AIM_TEXTURES] >> 20,
+                after[AIM_TEXTURES] >> 20,
+                tex_floor_mb,
+                tex_ceil_mb,
+                others,
+                rest_secs,
+                left_val.unsigned_abs() >> 20,
+                if left_val < 0 { "over" } else { "left" }
+            );
+        }
+    }
+}
 static CEILING: AtomicU64 = AtomicU64::new(0);
 static CEILING_LOOK: AtomicU64 = AtomicU64::new(0);
 static LOANS: AtomicU64 = AtomicU64::new(0);
@@ -647,6 +1043,9 @@ fn hard_cap_env() -> Option<HardCapEnv> {
 fn lower_budget(arena_len: u64) {
     let requested = ASKED.load(Relaxed) & !0xFFFF;
     let mut ultra_low_discrete_room: Option<u64> = None;
+    let mut adapter_dedicated = 0u64;
+    let mut adapter_budget = 0u64;
+    let mut adapter_uma: Option<bool> = None;
     let (asked, source, from) = if requested != 0 {
         (requested, "--stream-budget", BUDGET_ASKED)
     } else {
@@ -656,6 +1055,9 @@ fn lower_budget(arena_len: u64) {
         let uma = host.uma_classification();
         let dedicated = host.adapter_memory();
         let figures = crate::cardmem::figures();
+        adapter_dedicated = dedicated;
+        adapter_budget = figures.map_or(0, |f| f.budget);
+        adapter_uma = uma;
         let os_total = crate::cardmem::ram_budget_bytes()
             .or_else(crate::host::total_physical_ram)
             .unwrap_or(0);
@@ -751,6 +1153,49 @@ fn lower_budget(arena_len: u64) {
     } else {
         ELASTIC_BASE.store(0, Relaxed);
         ELASTIC_NOW.store(0, Relaxed);
+    }
+    let aim_env = stream_aim_enabled();
+    let aim_base_eligible = should_enable_aim(
+        true,
+        from,
+        lower_hard_cap,
+        adapter_budget,
+        adapter_dedicated,
+        adapter_uma,
+        t.categories,
+        t.of_kinds,
+    );
+    if aim_env && aim_base_eligible {
+        if let Some(aim) = Aim::new(titles, lowered) {
+            let tex_floor_mb = aim.least[AIM_TEXTURES] >> 20;
+            let tex_ceil_mb = aim.most[AIM_TEXTURES] >> 20;
+            let fixed_mb = aim.now[AIM_FIXED_KIND] >> 20;
+            init_aim(aim);
+            tracing::info!(
+                aim_active = 1,
+                tex_floor_mb,
+                tex_ceil_mb,
+                fixed_kind2_mb = fixed_mb,
+                dedicated_mb = adapter_dedicated >> 20,
+                budget_mb = adapter_budget >> 20,
+                "streamed memory: <10 GiB demand-driven streaming aim active (textures {}..{} MiB, fixed kind 2 = {} MiB; set LARP_STREAM_AIM=0 to disable)",
+                tex_floor_mb,
+                tex_ceil_mb,
+                fixed_mb
+            );
+        } else {
+            disable_aim();
+        }
+    } else {
+        disable_aim();
+        if !aim_env && aim_base_eligible {
+            tracing::info!(
+                aim_active = 0,
+                dedicated_mb = adapter_dedicated >> 20,
+                budget_mb = adapter_budget >> 20,
+                "streamed memory: <10 GiB demand-driven streaming aim disabled by LARP_STREAM_AIM=0"
+            );
+        }
     }
     let mb = |i: usize| categories.iter().map(|c| format!("{:.1}", c[i] as f64 / 1048576.0)).collect::<Vec<_>>().join(", ");
     if is_ultra_low_cap {
@@ -2228,7 +2673,7 @@ fn rescale_large_categories(
     }
     let next = category_budgets(*orig, target_pool, own_pool);
     for i in 0..CATEGORIES {
-        if orig[i] >= ELASTIC_CATEGORY_MIN {
+        if i != AIM_FIXED_KIND && orig[i] >= ELASTIC_CATEGORY_MIN {
             dst[i] = next[i];
         }
     }
@@ -2306,7 +2751,7 @@ pub(crate) fn elastic_tick(card: u64, target: u64) -> (Option<u64>, bool) {
             let mut updated = orig;
             rescale_large_categories(&mut updated, &orig, next, own);
             for i in 0..CATEGORIES {
-                if orig[i] >= ELASTIC_CATEGORY_MIN {
+                if i != AIM_FIXED_KIND && orig[i] >= ELASTIC_CATEGORY_MIN {
                     let at = (l.0.categories + i * 8) as *mut u64;
                     // SAFETY: `l` holds the title's pager lock across all `CATEGORIES` eight-byte slots.
                     unsafe { at.write_volatile(updated[i]) };
@@ -2327,6 +2772,7 @@ fn clear_arena() {
 
 fn close_current_arena_locked() {
     ARENA_GEN.fetch_add(1, Ordering::AcqRel);
+    disable_aim();
     clear_arena();
     clear_deferred_soft_on_close();
     let old = state().take();
@@ -5277,6 +5723,7 @@ pub(crate) fn line(frames: f64) {
     let (gpu_only_pages, gpu_only_mib) = gpu_only_decommit_stage0_stats();
     let (skip_not_gpu, skip_cpu_lock, skip_inflight) = gpu_only_skip_stats();
     let (fresh_discarded, fresh_calls, fresh_refused) = fresh_stage0_stats();
+    let (aim_active, aim_ticks, aim_grows, aim_shrinks, aim_cooldown_skips, aim_step) = aim_stage0_stats();
     let kept_slots_swept = crate::descriptor::host::kept_slots_swept();
     tracing::debug!(
         "mem_singletruth: pieces_dedup_hits={dedup_hits} pieces_dedup_bytes={dedup_bytes} \
@@ -5292,7 +5739,10 @@ pub(crate) fn line(frames: f64) {
          gpu_only_skip_not_gpu={skip_not_gpu} gpu_only_skip_cpu_lock={skip_cpu_lock} \
          gpu_only_skip_inflight={skip_inflight} \
          fresh_pages_discarded={fresh_discarded} fresh_calls={fresh_calls} \
-         fresh_pages_refused={fresh_refused}",
+         fresh_pages_refused={fresh_refused} \
+         aim_active={} aim_ticks={aim_ticks} aim_grows={aim_grows} \
+         aim_shrinks={aim_shrinks} aim_cooldown_skips={aim_cooldown_skips} aim_step={aim_step}",
+        u8::from(aim_active),
     );
     tracing::debug!(
         "streamed memory per frame (the layer's allocator): handed out {:.1} CPU blocks, {:.1} GPU blocks, {:.1} CPU \
@@ -5955,6 +6405,8 @@ mod tests {
             starved: (&raw const STARVED) as usize,
             peak: (&raw const PEAK) as usize,
             categories: (&raw const CATS) as usize,
+            of_kinds: 0,
+            size: 0,
             pause: (&raw const PAUSE) as usize,
         });
         let locked = Locked(t_ref);
@@ -5989,6 +6441,8 @@ mod tests {
             starved: (&raw const STARVED) as usize,
             peak: (&raw const PEAK) as usize,
             categories: (&raw const CATS) as usize,
+            of_kinds: 0,
+            size: 0,
             pause: (&raw const PAUSE) as usize,
         });
 
@@ -6089,6 +6543,8 @@ mod tests {
             starved: (&raw const STARVED) as usize,
             peak: (&raw const PEAK) as usize,
             categories: (&raw const CATS) as usize,
+            of_kinds: 0,
+            size: 0,
             pause: (&raw const PAUSE) as usize,
         });
         struct Guard(usize);
@@ -6223,6 +6679,8 @@ mod partial_unmap_tests {
             starved: (&raw const STARVED) as usize,
             peak: (&raw const PEAK) as usize,
             categories: (&raw const CATS) as usize,
+            of_kinds: 0,
+            size: 0,
             pause: (&raw const PAUSE) as usize,
         })
     }
@@ -6502,5 +6960,183 @@ mod partial_unmap_tests {
         assert!(pool.push(8, 1, 2));
         assert_eq!(pool.pop_for(1, 2), Some((8, 2)));
         assert!(pool.is_empty());
+    }
+
+    #[test]
+    fn aim_activation_gate_and_kill_switch() {
+        const GIB: u64 = 1 << 30;
+        // `< 10 GiB` discrete auto-budget with valid pointers activates automatically.
+        assert!(should_enable_aim(true, BUDGET_AUTO, false, 7 * GIB, 8 * GIB, Some(false), 0x1000, 0x2000));
+        // Kill-switch (`LARP_STREAM_AIM=0|off|false|no`) disables cleanly.
+        for off in ["0", "off", "false", "no", "OFF", " 0 "] {
+            assert!(!parse_stream_aim_env(Some(off)));
+        }
+        assert!(parse_stream_aim_env(None));
+        assert!(parse_stream_aim_env(Some("1")));
+        assert!(!should_enable_aim(false, BUDGET_AUTO, false, 7 * GIB, 8 * GIB, Some(false), 0x1000, 0x2000));
+        // `>= 10 GiB` GPUs stay completely untouched (3080 Ti, 6700 XT, 5060 Ti 16 GB).
+        assert!(!should_enable_aim(true, BUDGET_AUTO, false, 11 * GIB, 12 * GIB, Some(false), 0x1000, 0x2000));
+        assert!(!should_enable_aim(true, BUDGET_AUTO, false, 15 * GIB, 16 * GIB, Some(false), 0x1000, 0x2000));
+        // Large card under transient low process budget stays untouched.
+        assert!(!should_enable_aim(true, BUDGET_AUTO, false, 8 * GIB, 16 * GIB, Some(false), 0x1000, 0x2000));
+        // Explicit `--stream-budget` or `LARP_STREAM_HARD_CAP` (`lower_hard_cap = true`) defers to `elastic_tick`.
+        assert!(!should_enable_aim(true, BUDGET_ASKED, false, 7 * GIB, 8 * GIB, Some(false), 0x1000, 0x2000));
+        assert!(!should_enable_aim(true, BUDGET_AUTO, true, 7 * GIB, 8 * GIB, Some(false), 0x1000, 0x2000));
+        // Null `categories` or `of_kinds` pointer disables safely.
+        assert!(!should_enable_aim(true, BUDGET_AUTO, false, 7 * GIB, 8 * GIB, Some(false), 0, 0x2000));
+        assert!(!should_enable_aim(true, BUDGET_AUTO, false, 7 * GIB, 8 * GIB, Some(false), 0x1000, 0));
+    }
+
+    #[test]
+    fn aim_demand_gating_settle_interval_and_low_ram() {
+        const MIB: u64 = 1 << 20;
+        let most: [u64; CATEGORIES] = [0x73F0_0000, 0x0F60_0000, 0x0C80_0000, 0x0500_0000, 0x0640_0000, 0x0400_0000, 0x0080_0000, 0x0400_0000, 0x0010_0000, 0];
+        let least = category_budgets(most, 3_066 * MIB, 0x1_85C0_0000);
+        let mut aim = Aim::new(most, least).expect("aim active");
+
+        // Null pointer guards and `most == least` return cleanly.
+        assert_eq!(read_kinds(0), None);
+        assert_eq!(read_texture_size(0), None);
+        assert!(Aim::new(most, most).is_none());
+
+        // Demand below threshold never grows even with full headroom.
+        let mut used = [0u64; CATEGORIES];
+        used[AIM_TEXTURES] = least[AIM_TEXTURES] - AIM_TEXTURES_LEFT - 1;
+        used[1] = least[1] - (least[1] / 8) - 1;
+        assert_eq!(aim.step(used, Some(AIM_ROOM), true), AimOutcome::Unchanged);
+        assert_eq!(aim.step(used, Some(AIM_ROOM), true), AimOutcome::Unchanged);
+        assert_eq!(aim.step(used, Some(AIM_ROOM), true), AimOutcome::Unchanged);
+
+        // Reset calm via `None`, then verify 3 consecutive calm ticks are required with demand active.
+        assert_eq!(aim.step(used, None, true), AimOutcome::Unchanged);
+        used[AIM_TEXTURES] = least[AIM_TEXTURES] - AIM_TEXTURES_LEFT;
+        assert_eq!(aim.step(used, Some(AIM_ROOM), true), AimOutcome::Unchanged);
+        assert_eq!(aim.step(used, Some(AIM_ROOM), true), AimOutcome::Unchanged);
+        assert!(matches!(aim.step(used, Some(AIM_ROOM), true), AimOutcome::Grew { .. }));
+        assert_eq!(aim.texture_step_index(), 1);
+        let after_first = aim.now;
+        assert!(after_first[AIM_TEXTURES] > least[AIM_TEXTURES]);
+        assert_eq!(after_first[1], least[1], "kind 1 lacked demand");
+        assert_eq!(after_first[AIM_FIXED_KIND], least[AIM_FIXED_KIND], "kind 2 must stay frozen");
+
+        // `BETWEEN = 2`: refresh demand against new budget; next tick waits, tick after grows.
+        used[AIM_TEXTURES] = aim.now[AIM_TEXTURES] - AIM_TEXTURES_LEFT;
+        assert_eq!(aim.step(used, Some(AIM_ROOM), true), AimOutcome::Unchanged);
+        assert!(matches!(aim.step(used, Some(AIM_ROOM), true), AimOutcome::Grew { .. }));
+        assert_eq!(aim.texture_step_index(), 2);
+
+        // Low host RAM (`spare = false`) blocks growth and resets calm streak to 0.
+        used[AIM_TEXTURES] = aim.now[AIM_TEXTURES] - AIM_TEXTURES_LEFT;
+        assert_eq!(aim.step(used, Some(AIM_ROOM), false), AimOutcome::Unchanged);
+        assert_eq!(aim.step(used, Some(AIM_ROOM), true), AimOutcome::Unchanged);
+        assert_eq!(aim.step(used, Some(AIM_ROOM), true), AimOutcome::Unchanged);
+        assert!(matches!(aim.step(used, Some(AIM_ROOM), true), AimOutcome::Grew { .. }));
+
+        // Non-texture demand gating uses `budget / 8`.
+        let tex_before = aim.now[AIM_TEXTURES];
+        used = [0u64; CATEGORIES];
+        used[1] = least[1] - (least[1] / 8);
+        assert_eq!(aim.step(used, Some(AIM_ROOM), true), AimOutcome::Unchanged);
+        assert!(matches!(aim.step(used, Some(AIM_ROOM), true), AimOutcome::Grew { .. }));
+        assert!(aim.now[1] > least[1]);
+        assert_eq!(aim.now[AIM_TEXTURES], tex_before, "textures lacked demand");
+    }
+
+    #[test]
+    fn aim_fixed_kind_floor_ceiling_and_rescale_guard() {
+        const MIB: u64 = 1 << 20;
+        let most: [u64; CATEGORIES] = [0x73F0_0000, 0x0F60_0000, 0x0C80_0000, 0x0500_0000, 0x0640_0000, 0x0400_0000, 0x0080_0000, 0x0400_0000, 0x0010_0000, 0];
+        let least = category_budgets(most, 3_066 * MIB, 0x1_85C0_0000);
+        let mut aim = Aim::new(most, least).expect("aim active");
+        let fixed_boot = aim.now[AIM_FIXED_KIND];
+        // Even when shrinking from startup floor, never drop below `least`.
+        for _ in 0..20 {
+            assert_eq!(aim.step(most, Some(-(1 << 30)), true), AimOutcome::Unchanged);
+        }
+        assert_eq!(aim.now, least);
+
+        // Grow all the way to console ceiling; kind 2 stays frozen at startup value.
+        for _ in 0..200 {
+            let _ = aim.step(most, Some(4 * AIM_ROOM), true);
+        }
+        let mut expected = most;
+        expected[AIM_FIXED_KIND] = fixed_boot;
+        assert_eq!(aim.now, expected);
+
+        // Shrink heavily back down; hits exact floor and kind 2 never changes.
+        for _ in 0..20 {
+            let _ = aim.step(most, Some(i64::MIN / 2), true);
+        }
+        assert_eq!(aim.now, least);
+        assert_eq!(aim.now[AIM_FIXED_KIND], fixed_boot);
+
+        // `rescale_large_categories` also never mutates kind 2 even if `orig[2] >= 512 MiB`.
+        let orig = [1500 * MIB, 600 * MIB, 700 * MIB, 64 * MIB, 64 * MIB, 16 * MIB, 8 * MIB, 16 * MIB, MIB, 0];
+        let mut dst = orig;
+        rescale_large_categories(&mut dst, &orig, 2000 * MIB, 4000 * MIB);
+        assert_ne!(dst[0], orig[0]);
+        assert_eq!(dst[AIM_FIXED_KIND], orig[AIM_FIXED_KIND], "rescale_large_categories must never mutate kind 2");
+    }
+
+    #[test]
+    fn aim_shrink_scaling_exponential_rests_and_300s_reset() {
+        const MIB: u64 = 1 << 20;
+        let most: [u64; CATEGORIES] = [0x73F0_0000, 0x0F60_0000, 0x0C80_0000, 0x0500_0000, 0x0640_0000, 0x0400_0000, 0x0080_0000, 0x0400_0000, 0x0010_0000, 0];
+        let least = category_budgets(most, 3_066 * MIB, 0x1_85C0_0000);
+        let mut aim = Aim::new(most, least).expect("aim active");
+        let tex_step = aim.step_size(AIM_TEXTURES);
+        // Grow up to full ceiling so we have plenty of room to observe 1..=4 step shrinks.
+        for _ in 0..100 {
+            let _ = aim.step(most, Some(2 * AIM_ROOM), true);
+        }
+        assert_eq!(aim.now[AIM_TEXTURES], most[AIM_TEXTURES]);
+
+        // Deficit scaled 1..=4 steps, waiting `SETTLES = 2` ticks between consecutive shrinks.
+        let one = aim.step(most, Some(-1), true);
+        assert!(matches!(one, AimOutcome::Shrank { steps: 1, .. }));
+        assert_eq!(aim.rest_secs, AIM_RESTS[0]);
+        assert_eq!(aim.step(most, Some(-(10 * tex_step as i64)), true), AimOutcome::Unchanged);
+        let four = aim.step(most, Some(-(10 * tex_step as i64)), true);
+        assert!(matches!(four, AimOutcome::Shrank { steps: 4, .. }));
+        assert_eq!(aim.rest_secs, AIM_RESTS[0], "consecutive burst keeps current rest");
+
+        // Verify full exponential backoff ladder: [10, 20, 40, 80, 160], clamped at 160.
+        let mut aim2 = Aim::new(most, least).expect("aim active");
+        for _ in 0..100 {
+            let _ = aim2.step(most, Some(2 * AIM_ROOM), true);
+        }
+        for (i, &expected_rest) in AIM_RESTS.iter().enumerate() {
+            let mut skipped = 0;
+            if i > 0 {
+                for _ in 0..AIM_RESTS[i - 1] - 1 {
+                    if aim2.step(most, Some(AIM_ROOM), true) == AimOutcome::CooldownSkipped {
+                        skipped += 1;
+                    }
+                }
+                assert!(skipped > 0, "expected cooldown skips during rest={}", AIM_RESTS[i - 1]);
+            }
+            // Wait past `SETTLES = 2` so the next shrink escalates backoff (after the initial `taken >= FORGETS`).
+            while aim2.taken < AIM_SETTLES + 1 {
+                let _ = aim2.step(most, Some(AIM_ROOM), true);
+            }
+            let out = aim2.step(most, Some(-1), true);
+            assert!(matches!(out, AimOutcome::Shrank { steps: 1, .. }), "round {i}: {out:?}");
+            assert_eq!(aim2.rest_secs, expected_rest, "round {i}");
+        }
+        // One more shrink after cooldown stays clamped at 160 s.
+        for _ in 0..AIM_SETTLES + 1 {
+            let _ = aim2.step(most, Some(AIM_ROOM), true);
+        }
+        assert!(matches!(aim2.step(most, Some(-1), true), AimOutcome::Shrank { .. }));
+        assert_eq!(aim2.rest_secs, 160);
+
+        // 300 s of calm resets backoff index and `rest_secs` back to 0 (next shrink starts at 10 s).
+        for _ in 0..AIM_FORGETS {
+            let _ = aim2.step(most, Some(AIM_ROOM), true);
+        }
+        assert_eq!(aim2.rest_idx, 0);
+        assert_eq!(aim2.rest_secs, 0);
+        assert!(matches!(aim2.step(most, Some(-1), true), AimOutcome::Shrank { .. }));
+        assert_eq!(aim2.rest_secs, AIM_RESTS[0]);
     }
 }

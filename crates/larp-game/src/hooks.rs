@@ -747,6 +747,12 @@ pub struct StreamPager {
     /// `g_mem_stream_category_budgets`: ten budgets of eight bytes each,
     /// set with the pool's by `xmem_set_stream_budgets`.
     pub categories: usize,
+    /// Per-category live streamed bytes (ten `u64` entries in a row) and the
+    /// title's `f32` texture size scale (`1.0` down to `0.5`), used by the
+    /// `< 10 GiB` demand-driven streaming budget hysteresis loop
+    /// (`Mercinarie88 / Darner 64dfaa6a`, `GPL-3.0-or-later`).
+    pub of_kinds: usize,
+    pub size: usize,
     /// `g_sys_pause_q`: the title's pause reasons byte (bit 1 = streaming pause,
     /// `02-larpcity #2203`).
     pub pause: usize,
@@ -1848,6 +1854,8 @@ const HOOKS: &[Hooks] = &[Hooks {
         starved: 0x98D_26D0,
         peak: 0x75D_DB98,
         categories: 0x98D_26E0,
+        of_kinds: 0x9C3_E120,
+        size: 0x712_9328,
         // `sys_pause_update_q` at title+0x22264D0 (`g_sys_pause_q`, `02-larpcity #2203`).
         pause: 0x744_6278,
         prereserved: 0x71B_F970,
