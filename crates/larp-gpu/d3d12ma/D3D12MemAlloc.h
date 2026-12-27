@@ -1038,7 +1038,7 @@ public:
     // larp: largest contiguous unused range across non-empty blocks whose
     // currently allocated bytes exceed `minTakenBytes` (destination blocks
     // eligible for denser relocation).
-    UINT64 MaxUnusedRangeInDenserBlocks(UINT64 minTakenBytes);
+    UINT64 MaxUnusedRangeInDenserBlocks(UINT64 minRatioPerMille);
 
     /** \brief Associates a name with the pool. This name is for use in debug diagnostics and tools.
 
