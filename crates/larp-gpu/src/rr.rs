@@ -1272,6 +1272,13 @@ mod tests {
         for (actual, expected) in transformed.iter().zip([0.0f32, 0.0, 0.0, 1.0]) {
             assert!((actual - expected).abs() < 1e-5, "got {transformed:?}");
         }
+        // W22A-11 audit: verify `view_to_world_flat` is the exact inverse of
+        // `world_to_view_flat` for origin `[0, 0, 0, 1]` -> `[pos, 1]`.
+        let v2w = view.view_to_world_flat();
+        let origin_world = [v2w[12], v2w[13], v2w[14], v2w[15]];
+        for (actual, expected) in origin_world.iter().zip(p) {
+            assert!((actual - expected).abs() < 1e-5, "v2w origin mismatch: {origin_world:?}");
+        }
     }
 
     #[test]

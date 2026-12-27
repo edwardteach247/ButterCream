@@ -65,6 +65,39 @@ macro_rules! once {
     }};
 }
 
+/// Whether `LARP_FRAME_GENERATION` explicitly turned frame generation off
+/// (`off` / `0` / `false` / `no` / `none`), so Streamline's DXGI swapchain
+/// proxy does not wrap `PresentQueue` in pure Native mode (`W22A-18(c)`).
+///
+/// Ported from AMER (`48-amer 1ec5abe`):
+/// Copyright (C) 2026 Moriz Brasco (AMER)
+/// Licensed under GPL-3.0-or-later (§7(b) attribution preserved).
+pub(crate) fn generation_explicitly_off(raw: Option<&str>) -> bool {
+    let Some(t) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    matches!(
+        t.to_ascii_lowercase().as_str(),
+        "off" | "0" | "false" | "no" | "none"
+    )
+}
+
+/// `W14C-12` (`80-vcrr`) + `W22A-18(c)` (`48-amer 1ec5abe`): resolves whether
+/// DLSS-FG uses Streamline. Skips Streamline when `LARP_FRAME_GENERATION` is
+/// explicitly off (pure Native mode), otherwise honors `LARP_FG_BACKEND`, or
+/// defaults on when BOTH `System32\nvapi64.dll` and `sl.interposer.dll` exist.
+pub(crate) fn default_backend_streamline_with_fg(
+    nvapi_present: bool,
+    sl_runtime_present: bool,
+    explicit: Option<&str>,
+    frame_generation: Option<&str>,
+) -> bool {
+    if generation_explicitly_off(frame_generation) {
+        return false;
+    }
+    default_backend_streamline(nvapi_present, sl_runtime_present, explicit)
+}
+
 /// `W14C-12` (`80-vcrr`): resolves whether DLSS-FG uses Streamline.
 /// When `LARP_FG_BACKEND` is unset/empty, defaults to `true` when BOTH
 /// `System32\nvapi64.dll` and a Streamline runtime (`sl.interposer.dll`) are
@@ -95,15 +128,22 @@ fn system_nvapi_present() -> bool {
     }
 }
 
-/// Whether DLSS frame generation goes through Streamline (`W14C-12`, `80-vcrr`):
-/// explicit `LARP_FG_BACKEND=streamline|sl` forces on; explicit other values
-/// force off; when unset, defaults on only when `System32\nvapi64.dll` and a
-/// Streamline runtime (`sl.interposer.dll`) are both present.
+/// Whether DLSS frame generation goes through Streamline (`W14C-12`, `80-vcrr`,
+/// `W22A-18(c)` `48-amer 1ec5abe`): explicit `LARP_FG_BACKEND=streamline|sl`
+/// forces on unless `LARP_FRAME_GENERATION` explicitly turns FG off; explicit
+/// other values force off; when unset, defaults on only when `System32\nvapi64.dll`
+/// and a Streamline runtime (`sl.interposer.dll`) are both present.
 pub fn backend_streamline() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let explicit = std::env::var("LARP_FG_BACKEND").ok();
-        let on = default_backend_streamline(system_nvapi_present(), dir().is_some(), explicit.as_deref());
+        let fg_env = std::env::var("LARP_FRAME_GENERATION").ok();
+        let on = default_backend_streamline_with_fg(
+            system_nvapi_present(),
+            dir().is_some(),
+            explicit.as_deref(),
+            fg_env.as_deref(),
+        );
         if on {
             if explicit.as_deref().is_some_and(|v| !v.trim().is_empty()) {
                 tracing::info!("frame generation: Streamline backend asked for (LARP_FG_BACKEND=streamline)");
@@ -112,6 +152,11 @@ pub fn backend_streamline() -> bool {
                     "frame generation: defaulting to Streamline backend (System32\\nvapi64.dll + sl.interposer.dll present)"
                 );
             }
+        } else if generation_explicitly_off(fg_env.as_deref()) {
+            tracing::info!(
+                frame_generation = fg_env.as_deref().unwrap_or(""),
+                "frame generation: Streamline swapchain proxy skipped in Native mode (LARP_FRAME_GENERATION=off)"
+            );
         }
         on
     })
@@ -2641,5 +2686,22 @@ mod slfg_stability_tests {
         }
         assert!(!s.input_off_trim.due(25_999, true));
         assert!(s.input_off_trim.due(26_000, true));
+    }
+
+    #[test]
+    fn generation_explicitly_off_gates_streamline_proxy() {
+        assert!(generation_explicitly_off(Some("off")));
+        assert!(generation_explicitly_off(Some("OFF")));
+        assert!(generation_explicitly_off(Some(" 0 ")));
+        assert!(generation_explicitly_off(Some("false")));
+        assert!(generation_explicitly_off(Some("no")));
+        assert!(generation_explicitly_off(Some("none")));
+        assert!(!generation_explicitly_off(None));
+        assert!(!generation_explicitly_off(Some("")));
+        assert!(!generation_explicitly_off(Some("2x")));
+        assert!(!default_backend_streamline_with_fg(true, true, Some("streamline"), Some("off")));
+        assert!(!default_backend_streamline_with_fg(true, true, None, Some("0")));
+        assert!(default_backend_streamline_with_fg(true, true, None, Some("2x")));
+        assert!(default_backend_streamline_with_fg(true, true, Some("sl"), None));
     }
 }

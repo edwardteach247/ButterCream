@@ -1200,24 +1200,46 @@ enum RetireAction {
 }
 
 #[inline]
+fn is_uint_dxgi_format(format: u32) -> bool {
+    matches!(format, 3 | 7 | 12 | 17 | 25 | 30 | 36 | 42 | 50 | 57 | 62)
+}
+
+#[inline]
+fn is_sint_dxgi_format(format: u32) -> bool {
+    matches!(format, 4 | 8 | 14 | 18 | 32 | 38 | 43 | 52 | 59 | 64)
+}
+
+#[inline]
 fn is_whole_dxgi_format(format: u32) -> bool {
-    matches!(
-        format,
-        3 | 4 | 7 | 8 | 12 | 14 | 17 | 18 | 25 | 30 | 32 | 36 | 38 | 42 | 43 | 50 | 52 | 57 | 59 | 62 | 64
-    )
+    is_uint_dxgi_format(format) || is_sint_dxgi_format(format)
+}
+
+#[inline]
+fn tex_uav_null_format(pc_fmt: u32) -> DXGI_FORMAT {
+    if is_uint_dxgi_format(pc_fmt) {
+        DXGI_FORMAT_R32_UINT
+    } else if is_sint_dxgi_format(pc_fmt) {
+        DXGI_FORMAT_R32_SINT
+    } else {
+        DXGI_FORMAT_R32_FLOAT
+    }
 }
 
 #[inline]
 fn uav_slot_kind_from_words(words: &[u32; 10], fallback_format: u32, there: bool) -> u8 {
     let raw_fmt = if words[0] == 0 { fallback_format } else { words[0] };
     let pc_fmt = crate::resource::pc_format(raw_fmt);
-    let num = if pc_fmt == 0 || is_whole_dxgi_format(pc_fmt) {
+    // Unknown texture formats default to float (`SLOT_NUM_DECIMALS`) rather than
+    // `R32_UINT` so GBV `id=1483/1484` never flags untyped/float texture UAVs.
+    let num = if is_whole_dxgi_format(pc_fmt) {
         SLOT_NUM_WHOLE
     } else {
         SLOT_NUM_DECIMALS
     };
     let (dim, num) = match words[1] {
-        1 if words[0] == 0 || (pc_fmt == 39 && words[8] & 1 != 0) => (1u8, SLOT_NUM_RAW),
+        1 if words[0] == 0 || words[5] > 0 || (pc_fmt == 39 && words[8] & 1 != 0) => {
+            (1u8, SLOT_NUM_RAW)
+        }
         d @ (1 | 2 | 3 | 4 | 5 | 8) => (d as u8, num),
         7 => (5u8, num),
         _ => (4u8, num),
@@ -1238,7 +1260,7 @@ fn slot_kind_for(view: &View, there: bool) -> u8 {
             } else {
                 let fmt = crate::resource::view_format(this).unwrap_or(0);
                 let pc_fmt = crate::resource::pc_format(fmt);
-                let num = if pc_fmt == 0 || is_whole_dxgi_format(pc_fmt) {
+                let num = if is_whole_dxgi_format(pc_fmt) {
                     SLOT_NUM_WHOLE
                 } else {
                     SLOT_NUM_DECIMALS
@@ -8475,7 +8497,8 @@ fn buffer_uav(
     let format = desc.Format;
     // SAFETY: a buffer view's union member.
     let buffer = unsafe { &mut desc.Anonymous.Buffer };
-    let title_raw = format == DXGI_FORMAT_R32_TYPELESS && buffer.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0;
+    let title_raw = (format == DXGI_FORMAT_R32_TYPELESS || format == DXGI_FORMAT_UNKNOWN)
+        && buffer.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0;
     let element = if buffer.StructureByteStride > 0 {
         u64::from(buffer.StructureByteStride)
     } else if buffer.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0 {
@@ -9981,19 +10004,221 @@ pub(crate) mod texture_check {
     }
 }
 
-/// Binds `Host`'s 1x1 mid-grey texture at `at` for a plain 2D shader view and
-/// returns it for [`HostHeap::keep_shown`]. Anything else, 2D arrays included
-/// (a one-slice stand-in cannot serve slices past 0), gets [`null_for`].
+/// Whether `title_format` is a 1D palette format covered by the 1D neutral
+/// stand-in (`W22A-15`, `104-favela 175b6c4`: `R8/R16/R8G8/R32/BC4`, keeping
+/// masks/integer/multi-channel formats null).
+#[inline]
+fn is_1d_palette_format(title_format: u32) -> bool {
+    matches!(title_format, 61 | 63 | 49 | 54 | 56 | 58 | 41 | 80 | 81)
+}
+
+#[inline]
+fn palette_1d_channels(title_format: u32) -> [bool; 4] {
+    match title_format {
+        49 => [true, true, false, false],
+        61 | 63 | 54 | 56 | 58 | 41 | 80 | 81 => [true, false, false, false],
+        _ => [true, true, true, false],
+    }
+}
+
+#[inline]
+fn component_mapping_for_channels(holds: [bool; 4], mapping: u32) -> u32 {
+    const ZERO: u32 = 4;
+    const ONE: u32 = 5;
+    const SET: u32 = 1 << 12;
+    let own = [
+        if holds[0] { 0 } else { ZERO },
+        if holds[1] { 1 } else { ZERO },
+        if holds[2] { 2 } else { ZERO },
+        if holds[3] { ZERO } else { ONE },
+    ];
+    let mapping = if mapping & SET != 0 {
+        mapping
+    } else {
+        D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING
+    };
+    (0..4).fold(SET, |to, i| {
+        let from = (mapping >> (3 * i)) & 7;
+        to | own.get(from as usize).copied().unwrap_or(from) << (3 * i)
+    })
+}
+
+fn make_neutral_1d_texture(device: &ID3D12Device) -> Option<ID3D12Resource> {
+    use windows::Win32::Foundation::HANDLE;
+    use windows::core::Interface;
+    // SAFETY: one-shot creation and upload of a 1x1 `TEXTURE1D` mid-grey stand-in.
+    unsafe {
+        let tex_heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let tex_desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE1D,
+            Width: 1,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        let mut made: Option<ID3D12Resource> = None;
+        device
+            .CreateCommittedResource(
+                &tex_heap,
+                D3D12_HEAP_FLAG_NONE,
+                &tex_desc,
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+                &mut made,
+            )
+            .ok()?;
+        let made = made?;
+        let mut from: Option<ID3D12Resource> = None;
+        let buf_desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: 256,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        };
+        device
+            .CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
+                D3D12_HEAP_FLAG_NONE,
+                &buf_desc,
+                D3D12_RESOURCE_STATE_GENERIC_READ,
+                None,
+                &mut from,
+            )
+            .ok()?;
+        let from = from?;
+        let mut ptr = std::ptr::null_mut();
+        from.Map(0, None, Some(&mut ptr)).ok()?;
+        std::ptr::write_bytes(ptr.cast::<u8>(), 0x80, 256);
+        from.Unmap(0, None);
+        let qdesc = D3D12_COMMAND_QUEUE_DESC {
+            Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+            ..Default::default()
+        };
+        let queue: ID3D12CommandQueue = device.CreateCommandQueue(&qdesc).ok()?;
+        let alloc: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).ok()?;
+        let list: ID3D12GraphicsCommandList = device
+            .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None)
+            .ok()?;
+        let to = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: std::mem::transmute_copy(&made),
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+        };
+        let src = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: std::mem::transmute_copy(&from),
+            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                    Offset: 0,
+                    Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                        Width: 1,
+                        Height: 1,
+                        Depth: 1,
+                        RowPitch: 256,
+                    },
+                },
+            },
+        };
+        list.CopyTextureRegion(&to, 0, 0, 0, &src, None);
+        let b = D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                    pResource: std::mem::transmute_copy(&made),
+                    Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    StateBefore: D3D12_RESOURCE_STATE_COPY_DEST,
+                    StateAfter: D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
+                        | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                }),
+            },
+            ..Default::default()
+        };
+        list.ResourceBarrier(std::slice::from_ref(&b));
+        // Note: `pResource` fields above were created via `transmute_copy` (borrowed, no `AddRef`),
+        // so `b.Anonymous.Transition` must remain wrapped in `ManuallyDrop` (no `into_inner`).
+        list.Close().ok()?;
+        let cl: ID3D12CommandList = list.cast().ok()?;
+        queue.ExecuteCommandLists(&[Some(cl)]);
+        let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?;
+        queue.Signal(&fence, 1).ok()?;
+        let event = windows::Win32::System::Threading::CreateEventW(None, false, false, None).ok()?;
+        fence.SetEventOnCompletion(1, event).ok()?;
+        windows::Win32::System::Threading::WaitForSingleObject(event, 5_000);
+        let _ = windows::Win32::Foundation::CloseHandle(event);
+        let _ = HANDLE(std::ptr::null_mut());
+        Some(made)
+    }
+}
+
+fn neutral_1d_texture(device: &ID3D12Device) -> Option<&'static ID3D12Resource> {
+    static TEX: std::sync::OnceLock<Option<ID3D12Resource>> = std::sync::OnceLock::new();
+    TEX.get_or_init(|| make_neutral_1d_texture(device)).as_ref()
+}
+
+/// Binds `Host`'s 1x1 mid-grey texture at `at` for a plain 2D shader view or a
+/// 1D/1DArray neutral palette stand-in (`W22A-15`, `R8/R16/R8G8/R32/BC4`) and
+/// returns it for [`HostHeap::keep_shown`]. Anything else gets [`null_for`].
 #[inline(never)]
 fn neutral_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<&'static ID3D12Resource> {
+    const TEXTURE1D: u32 = 2;
+    const TEXTURE1D_ARRAY: u32 = 3;
     const TEXTURE2D: u32 = 4;
-    let is_2d = match view {
-        View::Shader(_, Some(desc)) => desc[1] == TEXTURE2D,
-        View::Placed(false, resource, desc) if resource[0] != 1 => desc[1] == TEXTURE2D,
-        _ => false,
+    let (dim, raw_fmt, mapping) = match view {
+        View::Shader(r, Some(desc)) => {
+            let own = crate::resource::view_format(*r as crate::object::This).unwrap_or(0);
+            (desc[1], if desc[0] != 0 { desc[0] } else { own }, desc[2])
+        }
+        View::Placed(false, resource, desc) if resource[0] != 1 => {
+            (desc[1], if desc[0] != 0 { desc[0] } else { resource[8] }, desc[2])
+        }
+        _ => (0, 0, D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING),
     };
     let Some(host) = host() else { return None };
-    let Some(texture) = is_2d.then(|| host.neutral_texture()).flatten() else {
+    if (dim == TEXTURE1D || dim == TEXTURE1D_ARRAY)
+        && is_1d_palette_format(crate::resource::pc_format(raw_fmt))
+        && let Some(tex1d) = neutral_1d_texture(&host.device)
+    {
+        let pc_fmt = crate::resource::pc_format(raw_fmt);
+        let mapped = component_mapping_for_channels(palette_1d_channels(pc_fmt), mapping);
+        let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            ViewDimension: if dim == TEXTURE1D_ARRAY {
+                D3D12_SRV_DIMENSION_TEXTURE1DARRAY
+            } else {
+                D3D12_SRV_DIMENSION_TEXTURE1D
+            },
+            Shader4ComponentMapping: mapped,
+            Anonymous: if dim == TEXTURE1D_ARRAY {
+                D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Texture1DArray: D3D12_TEX1D_ARRAY_SRV {
+                        MipLevels: 1,
+                        ArraySize: 1,
+                        ..Default::default()
+                    },
+                }
+            } else {
+                D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Texture1D: D3D12_TEX1D_SRV { MipLevels: 1, ..Default::default() },
+                }
+            },
+        };
+        // SAFETY: a slot of our heap; a live `'static` 1D texture in shader-read state.
+        if !unsafe { create_tex_srv_checked(&host.device, tex1d, Some(&desc), at, "neutral 1D palette SRV") } {
+            return None;
+        }
+        #[cfg(feature = "diagnostics")]
+        crate::shows::wrote(at, Some(tex1d), "neutral1d");
+        return Some(tex1d);
+    }
+    let Some(texture) = (dim == TEXTURE2D).then(|| host.neutral_texture()).flatten() else {
         null_for(view, at);
         return None;
     };
@@ -10031,38 +10256,56 @@ pub(super) enum NullShape {
     DefaultSrv = 0,
     Cbv = 1,
     BufSrv = 2,
-    BufUav = 3,
-    TexSrv1D = 4,
-    TexSrv1DArray = 5,
-    TexSrv2D = 6,
-    TexSrv2DArray = 7,
-    TexSrv2DMs = 8,
-    TexSrv2DMsArray = 9,
-    TexSrv3D = 10,
-    TexSrvCube = 11,
-    TexSrvCubeArray = 12,
-    TexUav1D = 13,
-    TexUav1DArray = 14,
-    TexUav2D = 15,
-    TexUav2DArray = 16,
-    TexUav3D = 17,
+    BufUavRaw = 3,
+    BufUavUint = 4,
+    BufUavSint = 5,
+    BufUavFloat = 6,
+    TexSrv1D = 7,
+    TexSrv1DArray = 8,
+    TexSrv2D = 9,
+    TexSrv2DArray = 10,
+    TexSrv2DMs = 11,
+    TexSrv2DMsArray = 12,
+    TexSrv3D = 13,
+    TexSrvCube = 14,
+    TexSrvCubeArray = 15,
+    TexUav1DFloat = 16,
+    TexUav1DUint = 17,
+    TexUav1DSint = 18,
+    TexUav1DArrayFloat = 19,
+    TexUav1DArrayUint = 20,
+    TexUav1DArraySint = 21,
+    TexUav2DFloat = 22,
+    TexUav2DUint = 23,
+    TexUav2DSint = 24,
+    TexUav2DArrayFloat = 25,
+    TexUav2DArrayUint = 26,
+    TexUav2DArraySint = 27,
+    TexUav3DFloat = 28,
+    TexUav3DUint = 29,
+    TexUav3DSint = 30,
 }
 
 impl NullShape {
     pub(super) fn of(view: &View, is_buffer: bool) -> Self {
         match view {
-            View::Unordered(_, _, desc) => {
+            View::Unordered(r, _, desc) => {
                 if is_buffer || desc.is_some_and(|d| d[1] == 1) {
-                    Self::BufUav
+                    Self::buf_uav(null_buffer_kind(view, true))
                 } else {
-                    Self::uav_dim(desc.map(|d| d[1]))
+                    let raw_fmt = desc
+                        .map(|d| d[0])
+                        .filter(|&f| f != 0)
+                        .or_else(|| crate::resource::view_format(*r as crate::object::This))
+                        .unwrap_or(0);
+                    Self::uav_dim_fmt(desc.map(|d| d[1]), raw_fmt)
                 }
             }
             View::Placed(true, resource, desc) => {
                 if resource[0] == 1 {
-                    Self::BufUav
+                    Self::buf_uav(null_buffer_kind(view, true))
                 } else {
-                    Self::uav_dim(Some(desc[1]))
+                    Self::uav_dim_fmt(Some(desc[1]), desc[0])
                 }
             }
             View::Shader(_, desc) if is_buffer || desc.is_some_and(|d| d[1] == 1) => Self::BufSrv,
@@ -10071,6 +10314,16 @@ impl NullShape {
             View::Placed(false, _, desc) => Self::srv_dim(desc[1]),
             View::Constant(..) => Self::Cbv,
             _ => Self::DefaultSrv,
+        }
+    }
+
+    #[inline]
+    fn buf_uav(kind: NullBufferKind) -> Self {
+        match kind {
+            NullBufferKind::Raw => Self::BufUavRaw,
+            NullBufferKind::Typed(DXGI_FORMAT_R32_UINT) => Self::BufUavUint,
+            NullBufferKind::Typed(DXGI_FORMAT_R32_SINT) => Self::BufUavSint,
+            NullBufferKind::Typed(_) => Self::BufUavFloat,
         }
     }
 
@@ -10091,14 +10344,61 @@ impl NullShape {
     }
 
     #[inline]
-    fn uav_dim(dim: Option<u32>) -> Self {
-        match dim.map(|d| D3D12_UAV_DIMENSION(d as i32)) {
-            Some(D3D12_UAV_DIMENSION_TEXTURE1D) => Self::TexUav1D,
-            Some(D3D12_UAV_DIMENSION_TEXTURE1DARRAY) => Self::TexUav1DArray,
-            Some(D3D12_UAV_DIMENSION_TEXTURE2DARRAY) => Self::TexUav2DArray,
-            Some(D3D12_UAV_DIMENSION_TEXTURE3D) => Self::TexUav3D,
-            _ => Self::TexUav2D,
+    fn uav_dim_fmt(dim: Option<u32>, raw_title_format: u32) -> Self {
+        let pc_fmt = crate::resource::pc_format(raw_title_format);
+        let fmt_class = if is_uint_dxgi_format(pc_fmt) {
+            1
+        } else if is_sint_dxgi_format(pc_fmt) {
+            2
+        } else {
+            0
+        };
+        match (dim.map(|d| D3D12_UAV_DIMENSION(d as i32)), fmt_class) {
+            (Some(D3D12_UAV_DIMENSION_TEXTURE1D), 1) => Self::TexUav1DUint,
+            (Some(D3D12_UAV_DIMENSION_TEXTURE1D), 2) => Self::TexUav1DSint,
+            (Some(D3D12_UAV_DIMENSION_TEXTURE1D), _) => Self::TexUav1DFloat,
+            (Some(D3D12_UAV_DIMENSION_TEXTURE1DARRAY), 1) => Self::TexUav1DArrayUint,
+            (Some(D3D12_UAV_DIMENSION_TEXTURE1DARRAY), 2) => Self::TexUav1DArraySint,
+            (Some(D3D12_UAV_DIMENSION_TEXTURE1DARRAY), _) => Self::TexUav1DArrayFloat,
+            (Some(D3D12_UAV_DIMENSION_TEXTURE2DARRAY), 1) => Self::TexUav2DArrayUint,
+            (Some(D3D12_UAV_DIMENSION_TEXTURE2DARRAY), 2) => Self::TexUav2DArraySint,
+            (Some(D3D12_UAV_DIMENSION_TEXTURE2DARRAY), _) => Self::TexUav2DArrayFloat,
+            (Some(D3D12_UAV_DIMENSION_TEXTURE3D), 1) => Self::TexUav3DUint,
+            (Some(D3D12_UAV_DIMENSION_TEXTURE3D), 2) => Self::TexUav3DSint,
+            (Some(D3D12_UAV_DIMENSION_TEXTURE3D), _) => Self::TexUav3DFloat,
+            (_, 1) => Self::TexUav2DUint,
+            (_, 2) => Self::TexUav2DSint,
+            _ => Self::TexUav2DFloat,
         }
+    }
+
+    #[cfg(any(feature = "diagnostics", test))]
+    fn uav_desc(self) -> Option<D3D12_UNORDERED_ACCESS_VIEW_DESC> {
+        let d = |dim: D3D12_UAV_DIMENSION, fmt: DXGI_FORMAT| {
+            null_uav_desc_with_pc_format(Some(dim.0 as u32), fmt)
+        };
+        Some(match self {
+            Self::BufUavRaw => null_buffer_uav_desc(NullBufferKind::Raw),
+            Self::BufUavUint => null_buffer_uav_desc(NullBufferKind::Typed(DXGI_FORMAT_R32_UINT)),
+            Self::BufUavSint => null_buffer_uav_desc(NullBufferKind::Typed(DXGI_FORMAT_R32_SINT)),
+            Self::BufUavFloat => null_buffer_uav_desc(NullBufferKind::Typed(DXGI_FORMAT_R32_FLOAT)),
+            Self::TexUav1DFloat => d(D3D12_UAV_DIMENSION_TEXTURE1D, DXGI_FORMAT_R32_FLOAT),
+            Self::TexUav1DUint => d(D3D12_UAV_DIMENSION_TEXTURE1D, DXGI_FORMAT_R32_UINT),
+            Self::TexUav1DSint => d(D3D12_UAV_DIMENSION_TEXTURE1D, DXGI_FORMAT_R32_SINT),
+            Self::TexUav1DArrayFloat => d(D3D12_UAV_DIMENSION_TEXTURE1DARRAY, DXGI_FORMAT_R32_FLOAT),
+            Self::TexUav1DArrayUint => d(D3D12_UAV_DIMENSION_TEXTURE1DARRAY, DXGI_FORMAT_R32_UINT),
+            Self::TexUav1DArraySint => d(D3D12_UAV_DIMENSION_TEXTURE1DARRAY, DXGI_FORMAT_R32_SINT),
+            Self::TexUav2DFloat => d(D3D12_UAV_DIMENSION_TEXTURE2D, DXGI_FORMAT_R32_FLOAT),
+            Self::TexUav2DUint => d(D3D12_UAV_DIMENSION_TEXTURE2D, DXGI_FORMAT_R32_UINT),
+            Self::TexUav2DSint => d(D3D12_UAV_DIMENSION_TEXTURE2D, DXGI_FORMAT_R32_SINT),
+            Self::TexUav2DArrayFloat => d(D3D12_UAV_DIMENSION_TEXTURE2DARRAY, DXGI_FORMAT_R32_FLOAT),
+            Self::TexUav2DArrayUint => d(D3D12_UAV_DIMENSION_TEXTURE2DARRAY, DXGI_FORMAT_R32_UINT),
+            Self::TexUav2DArraySint => d(D3D12_UAV_DIMENSION_TEXTURE2DARRAY, DXGI_FORMAT_R32_SINT),
+            Self::TexUav3DFloat => d(D3D12_UAV_DIMENSION_TEXTURE3D, DXGI_FORMAT_R32_FLOAT),
+            Self::TexUav3DUint => d(D3D12_UAV_DIMENSION_TEXTURE3D, DXGI_FORMAT_R32_UINT),
+            Self::TexUav3DSint => d(D3D12_UAV_DIMENSION_TEXTURE3D, DXGI_FORMAT_R32_SINT),
+            _ => return None,
+        })
     }
 }
 
@@ -10106,7 +10406,7 @@ impl NullShape {
 /// needing a 128-byte `View` copy.
 #[cfg(feature = "diagnostics")]
 pub(super) fn null_for_shape(shape: NullShape, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
-    let dim_uav = match shape {
+    match shape {
         NullShape::DefaultSrv => return null_view(at),
         NullShape::Cbv => {
             let Some(host) = host() else { return };
@@ -10130,32 +10430,21 @@ pub(super) fn null_for_shape(shape: NullShape, at: D3D12_CPU_DESCRIPTOR_HANDLE) 
         NullShape::TexSrv3D => return null_like(&[0, 8, 0, 0, 0, 0, 0, 0, 0, 0], at),
         NullShape::TexSrvCube => return null_like(&[0, 9, 0, 0, 0, 0, 0, 0, 0, 0], at),
         NullShape::TexSrvCubeArray => return null_like(&[0, 10, 0, 0, 0, 0, 0, 0, 0, 0], at),
-        NullShape::BufUav => None,
-        NullShape::TexUav1D => Some(D3D12_UAV_DIMENSION_TEXTURE1D.0 as u32),
-        NullShape::TexUav1DArray => Some(D3D12_UAV_DIMENSION_TEXTURE1DARRAY.0 as u32),
-        NullShape::TexUav2D => Some(D3D12_UAV_DIMENSION_TEXTURE2D.0 as u32),
-        NullShape::TexUav2DArray => Some(D3D12_UAV_DIMENSION_TEXTURE2DARRAY.0 as u32),
-        NullShape::TexUav3D => Some(D3D12_UAV_DIMENSION_TEXTURE3D.0 as u32),
-    };
-    let Some(host) = host() else { return };
-    let desc = match dim_uav {
-        None => D3D12_UNORDERED_ACCESS_VIEW_DESC {
-            Format: DXGI_FORMAT_R32_UINT,
-            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
-            ..Default::default()
-        },
-        Some(d) => null_uav_desc(Some(d)),
-    };
-    // SAFETY: a slot of our heap; a null resource is allowed with a desc.
-    unsafe {
-        host.device.CreateUnorderedAccessView(
-            None::<&ID3D12Resource>,
-            None::<&ID3D12Resource>,
-            Some(&desc),
-            at,
-        )
-    };
-    crate::shows::wrote(at, None, "null");
+        uav => {
+            let Some(desc) = uav.uav_desc() else { return };
+            let Some(host) = host() else { return };
+            // SAFETY: a slot of our heap; a null resource is allowed with a desc.
+            unsafe {
+                host.device.CreateUnorderedAccessView(
+                    None::<&ID3D12Resource>,
+                    None::<&ID3D12Resource>,
+                    Some(&desc),
+                    at,
+                )
+            };
+            crate::shows::wrote(at, None, "null");
+        }
+    }
 }
 
 /// Returns whether `view` refers to a buffer resource (while the title object is live).
@@ -10219,7 +10508,22 @@ fn write_null(
     let desc = if buffer {
         null_buffer_uav_desc(null_buffer_kind(view, true))
     } else {
-        null_uav_desc(dimension)
+        let raw_fmt = match view {
+            View::Unordered(r, _, Some(d)) => {
+                if d[0] != 0 {
+                    d[0]
+                } else {
+                    crate::resource::view_format(*r as crate::object::This).unwrap_or(0)
+                }
+            }
+            View::Unordered(r, _, None) => {
+                crate::resource::view_format(*r as crate::object::This).unwrap_or(0)
+            }
+            View::Placed(true, _, d) => d[0],
+            _ => 0,
+        };
+        let fmt = tex_uav_null_format(crate::resource::pc_format(raw_fmt));
+        null_uav_desc_with_pc_format(dimension, fmt)
     };
     // SAFETY: a slot of our heap; a null resource is allowed with a desc.
     unsafe {
@@ -10234,12 +10538,14 @@ fn write_null(
 }
 
 /// A null texture UAV of the title's view dimension (1D, 1D or 2D arrays,
-/// 3D), 2D if it names none: a 2D null view where the shader writes a 3D
-/// texture is a mismatch GPU-based validation reports (the world's wind
-/// field, CS_CopyWindFieldBeforeUpdateWithSmooth).
-fn null_uav_desc(dimension: Option<u32>) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
+/// 3D), 2D if it names none, with the exact component format class (`R32_FLOAT`,
+/// `R32_UINT`, or `R32_SINT`) so GPU-based validation never flags `id=1483/1484`.
+fn null_uav_desc_with_pc_format(
+    dimension: Option<u32>,
+    format: DXGI_FORMAT,
+) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
     let mut desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
-        Format: DXGI_FORMAT_R32_UINT,
+        Format: format,
         ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
         ..Default::default()
     };
@@ -11799,9 +12105,61 @@ mod tests {
 
         let tex1da = uav_slot_kind_from_words(&[0, 3, 0, 0, 0, 0, 0, 0, 0, 0], 0, true);
         let d1a = null_uav_desc_for_slot_kind(tex1da);
-        assert_eq!(d1a.Format, DXGI_FORMAT_R32_UINT);
+        assert_eq!(d1a.Format, DXGI_FORMAT_R32_FLOAT);
         assert_eq!(d1a.ViewDimension, D3D12_UAV_DIMENSION_TEXTURE1DARRAY);
         unsafe { assert_eq!(d1a.Anonymous.Texture1DArray.ArraySize, 1) };
+
+        let tex1da_u = uav_slot_kind_from_words(&[42, 3, 0, 0, 0, 0, 0, 0, 0, 0], 0, true);
+        assert_eq!(null_uav_desc_for_slot_kind(tex1da_u).Format, DXGI_FORMAT_R32_UINT);
+
+        // GBV id=941: raw/structured buffer UAV `NullShape` emits R32_TYPELESS + FLAG_RAW.
+        let raw_shape = NullShape::of(&View::Placed(true, [1; 14], {
+            let mut d = [0u32; 16];
+            d[0] = 39;
+            d[1] = 1;
+            d[8] = D3D12_BUFFER_UAV_FLAG_RAW.0 as u32;
+            d
+        }), true);
+        assert_eq!(raw_shape, NullShape::BufUavRaw);
+        let raw_sd = raw_shape.uav_desc().expect("raw buf uav desc");
+        assert_eq!(raw_sd.Format, DXGI_FORMAT_R32_TYPELESS);
+        unsafe { assert_eq!(raw_sd.Anonymous.Buffer.Flags, D3D12_BUFFER_UAV_FLAG_RAW) };
+
+        // GBV id=1483/1484: float/uint/sint/unknown texture UAV `NullShape` preserves format class.
+        let f_shape = NullShape::of(&View::Placed(true, [3; 14], {
+            let mut d = [0u32; 16];
+            d[0] = 41; // R32_FLOAT
+            d[1] = 4;  // TEXTURE2D
+            d
+        }), false);
+        assert_eq!(f_shape, NullShape::TexUav2DFloat);
+        assert_eq!(f_shape.uav_desc().unwrap().Format, DXGI_FORMAT_R32_FLOAT);
+        let s_shape = NullShape::of(&View::Placed(true, [3; 14], {
+            let mut d = [0u32; 16];
+            d[0] = 43; // R32_SINT
+            d[1] = 8;  // TEXTURE3D
+            d
+        }), false);
+        assert_eq!(s_shape, NullShape::TexUav3DSint);
+        assert_eq!(s_shape.uav_desc().unwrap().Format, DXGI_FORMAT_R32_SINT);
+        let u0_shape = NullShape::of(&View::Placed(true, [3; 14], {
+            let mut d = [0u32; 16];
+            d[0] = 0; // unknown texture UAV -> float instead of R32_UINT
+            d[1] = 4;
+            d
+        }), false);
+        assert_eq!(u0_shape, NullShape::TexUav2DFloat);
+
+        // W22A-15: 1D palette stand-in formats (R8/R16/R8G8/R32/BC4) covered; ints/multi excluded.
+        for fmt in [61, 63, 49, 54, 56, 58, 41, 80, 81] {
+            assert!(is_1d_palette_format(fmt), "palette format {fmt}");
+        }
+        for fmt in [62, 64, 42, 43, 2, 10, 0] {
+            assert!(!is_1d_palette_format(fmt), "non-palette format {fmt}");
+        }
+        assert_eq!(palette_1d_channels(49), [true, true, false, false]);
+        assert_eq!(palette_1d_channels(61), [true, false, false, false]);
+        assert_eq!(size_of::<NullShape>(), 1);
 
         let d3 = null_uav_desc_for_slot_kind(live_3d_uav);
         assert_eq!(d3.Format, DXGI_FORMAT_R32_UINT);

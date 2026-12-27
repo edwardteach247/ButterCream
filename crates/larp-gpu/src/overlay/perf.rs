@@ -555,13 +555,13 @@ pub(super) const PAUSE_THRESHOLD_MS: f32 = 417.0;
 pub(super) const PAUSE_SETTLE_FRAMES: u8 = 3;
 
 #[derive(Clone, Copy, Debug, Default)]
-struct PauseFilter {
+pub(super) struct PauseFilter {
     settle_remaining: u8,
 }
 
 impl PauseFilter {
     #[inline]
-    fn accept(&mut self, ms: f32) -> bool {
+    pub(super) fn accept(&mut self, ms: f32) -> bool {
         if !ms.is_finite() || ms <= 0.0 {
             return false;
         }
@@ -577,7 +577,7 @@ impl PauseFilter {
     }
 
     #[inline]
-    fn reset(&mut self) {
+    pub(super) fn reset(&mut self) {
         self.settle_remaining = 0;
     }
 }
