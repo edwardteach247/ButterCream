@@ -829,7 +829,6 @@ pub extern "C" fn larp_rt_build_b_dispatch_batch(
             || p.post_temporal_barrier
             || p.rt_gather_primary_far
             || p.rt_gather_irradiance_far
-            || crate::native::is_candidate_enabled(p)
             || crate::gametaa::follows(p)
             || crate::barriers::exposure_wait_active()
         {

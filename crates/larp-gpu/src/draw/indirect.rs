@@ -769,7 +769,6 @@ impl State {
             && args_left_bytes >= 12
             && p.ser.is_some()
             && crate::shader_replace::rt_ser_enabled()
-            && !crate::native::is_candidate_enabled(p)
             && (crate::rt::indirect_rays::IndirectRaysConverter::is_ready()
                 || crate::host::host().is_some_and(|h| {
                     crate::rt::indirect_rays::IndirectRaysConverter::get_or_init(&h.device).is_some()
@@ -1086,7 +1085,6 @@ impl State {
             && fsr_mesh_ok
             && (!is_compute
                 || (crate::indirect::mdei_compute_enabled()
-                    && !crate::native::is_candidate_enabled(p)
                     && !p.post_temporal_barrier
                     && !p.rt_gather_primary_far
                     && !p.rt_gather_irradiance_far
@@ -1621,24 +1619,10 @@ impl State {
         if rt_order.before {
             crate::barriers::full(list);
         }
-        let nat = if kind == DISPATCH && crate::native::any_on() {
-            self.native_indirect(list, p)
-        } else {
-            crate::native::Indirect::No
-        };
         if kind == DISPATCH && p.ser.is_some() && !ser_converted {
-            note_indirect_ser_fallback_cold(
-                p,
-                max,
-                has_count,
-                parts.is_some(),
-                !matches!(nat, crate::native::Indirect::No),
-            );
+            note_indirect_ser_fallback_cold(p, max, has_count, parts.is_some(), false);
         }
-        if matches!(nat, crate::native::Indirect::No)
-            && parts.is_none()
-            && infinite_gpu_sim() != InfiniteGpuSim::Tiny
-        {
+        if parts.is_none() && infinite_gpu_sim() != InfiniteGpuSim::Tiny {
             if kind != DISPATCH {
                 crate::query::before_draw(list);
             }
@@ -1778,7 +1762,6 @@ impl State {
             signature_raw,
             counter_raw,
             parts,
-            nat,
         ) {
             return IndirectOutcome::Dropped;
         }

@@ -57,7 +57,6 @@ mod byteviews;
 mod pix;
 pub(crate) mod makeahead;
 mod made;
-pub(crate) mod native;
 mod heaps;
 mod compact;
 mod refill;

@@ -6801,9 +6801,13 @@ mod w9_blobs_tests {
         assert_eq!(r5.warmed, 2);
         assert!(std::fs::read_to_string(dir.join(WARM_DRIVER_BLOBS_MARK_FILE)).unwrap().contains(&format!("{mark} all")));
 
-        // Public wrapper never panics when store is uninitialized.
+        // Public wrapper never panics regardless of whether a sibling test
+        // initialized the process-global store (`DIR` / `WINDOWS_IDENTITY`).
         let probe = warm_driver_blobs(None, Duration::ZERO);
-        assert!(matches!(probe.status, WarmDriverBlobsStatus::Off | WarmDriverBlobsStatus::Unavailable));
+        assert_eq!(probe.mode, warm_driver_blobs_mode());
+        if DIR.get().is_none() || (!crate::host::on_wine() && WINDOWS_IDENTITY.get().is_none()) {
+            assert!(matches!(probe.status, WarmDriverBlobsStatus::Off | WarmDriverBlobsStatus::Unavailable));
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

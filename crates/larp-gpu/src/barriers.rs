@@ -4158,23 +4158,6 @@ pub(crate) fn record_textures(list: &ID3D12GraphicsCommandList, barriers: &[Text
     }
 }
 
-/// DC-NATIVE-3: a native program's prepass wrote to `buffer` as unordered access (compute);
-/// the program that follows reads it as constants (compute). One buffer barrier on the whole
-/// buffer orders and makes visible the prepass's writes to the constant reads.
-/// Native Windows D3D12 Enhanced Barriers strictly require `offset == 0` and `size == u64::MAX`
-/// on `D3D12_BUFFER_BARRIER` (subranges fail `Close()` with `E_INVALIDARG 0x80070057`).
-pub(crate) fn written_for_constants(list: &crate::host::HostList, buffer: &ID3D12Resource) {
-    const ACCESS_CONSTANT_BUFFER: u32 = 0x2;
-    let barrier = [Buffer {
-        sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
-        access: [ACCESS_UNORDERED_ACCESS, ACCESS_CONSTANT_BUFFER],
-        resource: buffer.as_raw(),
-        offset: 0,
-        size: u64::MAX,
-    }];
-    record_for_list(list, &[], &barrier, &[]);
-}
-
 /// Records a compute-to-compute UAV execution+memory barrier (`SYNC_COMPUTE_SHADING` ->
 /// `SYNC_COMPUTE_SHADING`, `ACCESS_UNORDERED_ACCESS` -> `ACCESS_UNORDERED_ACCESS`) into `list`.
 pub(crate) fn compute_uav_sync(list: &crate::host::HostList) {

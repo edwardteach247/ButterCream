@@ -746,7 +746,6 @@ impl State {
         signature_raw: *mut std::ffi::c_void,
         counter_raw: Option<(*mut std::ffi::c_void, u64)>,
         parts: Option<((u32, u32), *mut std::ffi::c_void, u32)>,
-        nat: crate::native::Indirect,
     ) -> bool {
         const DISPATCH: u32 = 2;
         const MESH: u32 = 10;
@@ -801,36 +800,7 @@ impl State {
                 true
             }
         };
-        match nat {
-            crate::native::Indirect::No => exec(),
-            crate::native::Indirect::Run { i, pso, first_bind } => {
-                first_bind.run(pso.as_raw() as usize, || unsafe { list.list.SetPipelineState(&pso) });
-                if !exec() {
-                    return false;
-                }
-                self.host_pipeline = pso.as_raw() as usize;
-                list.keep(&pso);
-                crate::native::ran_native(i);
-                true
-            }
-            crate::native::Indirect::Check { i, pso, first_bind, param, dword, word, number, scratch } => {
-                if !exec() {
-                    return false;
-                }
-                record_compute_uav_barrier7(list);
-                unsafe { list.list.SetComputeRoot32BitConstant(param, word, dword) };
-                first_bind.run(pso.as_raw() as usize, || unsafe { list.list.SetPipelineState(&pso) });
-                if !exec() {
-                    return false;
-                }
-                self.host_pipeline = pso.as_raw() as usize;
-                self.sent.forget(true, param);
-                list.keep(&pso);
-                list.keep(&scratch);
-                crate::native::checked(i, number, 0);
-                true
-            }
-        }
+        exec()
     }
 
     #[inline(never)]
