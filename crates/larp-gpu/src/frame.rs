@@ -46,28 +46,42 @@ static FRAME: AtomicU64 = AtomicU64::new(0);
 static TITLE_US: AtomicU32 = AtomicU32::new(16_667);
 static CAP_FPS: AtomicU32 = AtomicU32::new(0);
 
-/// True when an upstream start-of-frame pacer (Reflex `NvAPI_D3D_Sleep` or
-/// `framecap::pace()`) already owns frame timing so `frame::wait()` should not
-/// introduce dual-clock phase beating on the submit thread (V3-3.7).
+/// True when an external pacer (`VendorLatencySdk`, `FrameGenPaced`,
+/// `UncappedRenderGate`, `framecap::pace()`, or Reflex `NvAPI_D3D_Sleep`) owns
+/// frame timing rather than `frame.rs`'s own Mode C (`TwoStageFlatLimiter`)
+/// clock. Mode C skips sleeping on `ORIGIN`/`VBLANK` while pacing `FLIP`
+/// against the continuous `CLOCK`; marking `CLOCK.was_external = true` on
+/// `ORIGIN` would make every `FLIP` rebase `elapsed = 0` and unconditionally
+/// sleep `period - reserve` (`3.125 ms` @ 144 Hz, `10.67 ms` @ 60 Hz) even
+/// when heavily GPU-bound.
 #[inline]
-fn external_pacer_active() -> bool {
-    let auth = cadence_engine::refresh_authority();
-    if matches!(
-        auth,
-        cadence_engine::CadenceAuthority::VendorLatencySdk
-            | cadence_engine::CadenceAuthority::FrameGenPaced
-            | cadence_engine::CadenceAuthority::TwoStageFlatLimiter
-    ) {
-        return true;
-    }
-    if cadence_engine::allows_render_gate_sleep(auth, crate::reflex::present_pacer::enabled()) {
-        return true;
-    }
-    if crate::framecap::is_pacing() {
-        return true;
-    }
-    crate::reflex::is_sleep_pacing()
-        && (crate::reflex::has_limit() || CAP_FPS.load(Ordering::Relaxed) >= 500)
+fn wait_clock_flags(
+    kind: u32,
+    auth: cadence_engine::CadenceAuthority,
+    render_gate_on: bool,
+    framecap_pacing: bool,
+    reflex_sleep_pacing: bool,
+    reflex_has_limit: bool,
+    cap_fps: u32,
+) -> (bool, bool, bool) {
+    let two_stage_flip = kind == FLIP && cadence_engine::allows_two_stage_gate(auth);
+    let external_clock = if two_stage_flip
+        || matches!(auth, cadence_engine::CadenceAuthority::TwoStageFlatLimiter)
+    {
+        false
+    } else {
+        matches!(
+            auth,
+            cadence_engine::CadenceAuthority::VendorLatencySdk
+                | cadence_engine::CadenceAuthority::FrameGenPaced
+        ) || cadence_engine::allows_render_gate_sleep(auth, render_gate_on)
+            || framecap_pacing
+            || (reflex_sleep_pacing && (reflex_has_limit || cap_fps >= 500))
+    };
+    let skip_sleep = external_clock
+        || (!two_stage_flip
+            && matches!(auth, cadence_engine::CadenceAuthority::TwoStageFlatLimiter));
+    (two_stage_flip, external_clock, skip_sleep)
 }
 
 /// Currently configured menu/CLI frame-rate cap (`0` if unset).
@@ -455,26 +469,34 @@ pub(crate) extern "system" fn wait(
     let _zones = crate::submitzones::enter(crate::submitzones::Place::FrameWait);
     let origin = kind == ORIGIN;
     let limit = Duration::from_millis(u64::from(timeout_ms));
-    // Re-check `external_pacer` before snapshotting so a transition from an
-    // external pacer back to `frame::wait()` rebases `CLOCK` atomically.
+    // Re-check authority before snapshotting so a transition from an external
+    // pacer back to `frame::wait()` (including Mode C) rebases `CLOCK` once,
+    // without letting Mode C's own `ORIGIN` wait poison `was_external`.
     let auth = cadence_engine::refresh_authority();
-    let two_stage_flip = kind == FLIP && cadence_engine::allows_two_stage_gate(auth);
-    let external_pacer = !two_stage_flip && external_pacer_active();
-    let (start, elapsed, interval, first, previous) = snapshot_clock(kind, external_pacer);
+    let (two_stage_flip, external_clock, skip_sleep) = wait_clock_flags(
+        kind,
+        auth,
+        crate::reflex::present_pacer::enabled(),
+        crate::framecap::is_pacing(),
+        crate::reflex::is_sleep_pacing(),
+        crate::reflex::has_limit(),
+        CAP_FPS.load(Ordering::Relaxed),
+    );
+    let (start, elapsed, interval, first, previous) = snapshot_clock(kind, external_clock);
     let Plan {
         tick,
         poll,
         mut hr,
         target,
         planned,
-    } = plan(elapsed, interval, first, previous, limit, external_pacer).unwrap_or(Plan {
+    } = plan(elapsed, interval, first, previous, limit, skip_sleep).unwrap_or(Plan {
         tick: previous,
         poll: limit < interval,
         hr: TIMEOUT,
         target: elapsed,
         planned: Duration::ZERO,
     });
-    if external_pacer && !poll && !planned.is_zero() {
+    if external_clock && !poll && !planned.is_zero() {
         cadence_engine::note_double_sleep_prevented();
     }
     let _timed = crate::framewaits::call(if poll {
@@ -689,5 +711,78 @@ mod tests {
             take_clock_snapshot(&mut c, t_press + ms(17), runaway_last + 1, runaway_last + 1, false);
         assert!(!rebased2);
         assert_eq!(start2, t_press);
+    }
+
+    #[test]
+    fn mode_c_origin_never_poisons_was_external_or_sleeps_when_gpu_bound() {
+        let ms = Duration::from_millis;
+        let us = Duration::from_micros;
+        let auth_c = cadence_engine::CadenceAuthority::TwoStageFlatLimiter;
+        let auth_a = cadence_engine::CadenceAuthority::VendorLatencySdk;
+        let auth_b = cadence_engine::CadenceAuthority::UncappedRenderGate;
+        let blocking = Duration::from_millis(u32::MAX as u64);
+
+        // Mode C: ORIGIN skips sleep without marking `was_external`; FLIP uses the live clock.
+        assert_eq!(wait_clock_flags(ORIGIN, auth_c, true, true, false, false, 144), (false, false, true));
+        assert_eq!(wait_clock_flags(1, auth_c, true, true, false, false, 144), (false, false, true));
+        assert_eq!(wait_clock_flags(FLIP, auth_c, true, true, false, false, 144), (true, false, false));
+        // Mode A and Mode B still mark `was_external` and rebase cleanly on return.
+        assert_eq!(wait_clock_flags(ORIGIN, auth_a, false, false, true, true, 144), (false, true, true));
+        assert_eq!(wait_clock_flags(FLIP, auth_b, true, false, false, false, 1000), (false, true, true));
+
+        // Simulate GPU-bound 25 ms frames at 144 Hz (6.944 ms) and 40 ms frames at 60 Hz (16.667 ms).
+        for (interval, frame_dt) in [(us(6_944), ms(25)), (us(16_667), ms(40))] {
+            let t0 = Instant::now();
+            let mut c = Clock {
+                start: t0,
+                interval,
+                first: 0,
+                was_external: false,
+                mip_sample: None,
+            };
+            let mut last_origin = 0u64;
+            let mut last_flip = 0u64;
+            let mut now = t0;
+            for _ in 0..4 {
+                let (_, origin_ext, origin_skip) =
+                    wait_clock_flags(ORIGIN, auth_c, true, false, false, false, 144);
+                let (rebased_o, _, el_o, iv_o, f_o, _) =
+                    take_clock_snapshot(&mut c, now, last_origin, last_origin.max(last_flip), origin_ext);
+                assert!(!rebased_o && !c.was_external);
+                let po = plan(el_o, iv_o, f_o, last_origin, blocking, origin_skip).unwrap();
+                assert_eq!(po.planned, Duration::ZERO);
+                last_origin = last_origin.max(po.tick);
+
+                now += frame_dt;
+                let (_, flip_ext, flip_skip) =
+                    wait_clock_flags(FLIP, auth_c, true, false, false, false, 144);
+                let (rebased_f, _, el_f, iv_f, f_f, _) =
+                    take_clock_snapshot(&mut c, now, last_flip, last_origin.max(last_flip), flip_ext);
+                assert!(!rebased_f && !c.was_external);
+                let pf = plan(el_f, iv_f, f_f, last_flip, blocking, flip_skip).unwrap();
+                assert_eq!(pf.planned, Duration::ZERO, "GPU-bound frame {frame_dt:?} @ {interval:?} must not sleep");
+                last_flip = last_flip.max(pf.tick);
+            }
+        }
+
+        // CPU-fast 2 ms frames at 60 Hz (16.667 ms) still sleep to enforce the cap.
+        let t0 = Instant::now();
+        let iv60 = us(16_667);
+        let mut c = Clock { start: t0, interval: iv60, first: 0, was_external: false, mip_sample: None };
+        let (_, _, el0, _, _, _) = take_clock_snapshot(&mut c, t0 + ms(2), 0, 0, false);
+        let p0 = plan(el0, iv60, 0, 0, blocking, false).unwrap();
+        assert_eq!(p0.planned, iv60 - ms(2));
+        let (_, _, el_o, _, _, _) = take_clock_snapshot(&mut c, t0 + iv60, 0, p0.tick, false);
+        let po = plan(el_o, iv60, 0, 0, blocking, true).unwrap();
+        let (_, _, el1, _, _, _) = take_clock_snapshot(&mut c, t0 + iv60 + ms(2), p0.tick, po.tick, false);
+        let p1 = plan(el1, iv60, 0, p0.tick, blocking, false).unwrap();
+        assert_eq!(p1.planned, iv60 - ms(2));
+
+        // Transition Mode B (`was_external = true`) -> Mode C rebases cleanly once.
+        let mut c_tr = Clock { start: t0, interval: iv60, first: 0, was_external: true, mip_sample: None };
+        let (rebased, _, _, _, _, _) = take_clock_snapshot(&mut c_tr, t0 + ms(5_000), 1_000, 1_000, false);
+        assert!(rebased && !c_tr.was_external);
+        let (rebased_next, _, _, _, _, _) = take_clock_snapshot(&mut c_tr, t0 + ms(5_025), 1_000, 1_000, false);
+        assert!(!rebased_next);
     }
 }
