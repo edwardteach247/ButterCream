@@ -99,16 +99,26 @@ static SUPPORTED: AtomicBool = AtomicBool::new(true);
 /// Cleared once the runtime says it lacks `ID3D12Device3` or `EnqueueMakeResident`.
 static ENQUEUE_SUPPORTED: AtomicBool = AtomicBool::new(true);
 
-/// Default ON (`LARP_ENQUEUE_RESIDENT=0` disables): background heap warmers
-/// (`larp-texheap-warm`, `larp-heap-warm`) create heaps with
-/// `D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT` and page them into VRAM off-thread via
-/// `ID3D12Device3::EnqueueMakeResident`, keeping residency refcount == 1 while
-/// preventing 50–90 ms WDDM lazy-paging stalls in `ExecuteCommandLists`.
+/// Default ON above 9 GiB VRAM, default OFF at or below 9 GiB (`LARP_ENQUEUE_RESIDENT=0|1`
+/// overrides): background heap warmers (`larp-texheap-warm`, `larp-heap-warm`) create heaps
+/// with `D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT` and page them into VRAM off-thread via
+/// `ID3D12Device3::EnqueueMakeResident`, keeping residency refcount == 1 while preventing
+/// 50–90 ms WDDM lazy-paging stalls in `ExecuteCommandLists`. On `<= 9 GiB` cards (`8 GB`
+/// Blackwell/Pascal, `3 GB` Maxwell), pinning empty spares resident synchronously on the
+/// shared paging fence doubled `compact_backoff_skips` and hurt `create_heap` / `dstorage_wait`
+/// (`7-for-7` cross-arch win with `=0`).
 pub(crate) fn enqueue_resident_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = flag_on(std::env::var("LARP_ENQUEUE_RESIDENT").ok().as_deref());
-        tracing::info!(on, "residency: off-thread EnqueueMakeResident heap pre-warming (LARP_ENQUEUE_RESIDENT)");
+        let asked = std::env::var("LARP_ENQUEUE_RESIDENT").ok();
+        let own_mb = crate::vendor::own_mb();
+        let on = on_by_card_threshold(asked.as_deref(), own_mb, ENQUEUE_RESIDENT_SMALL_CARD_MB);
+        tracing::info!(
+            on,
+            own_mb,
+            threshold_mb = ENQUEUE_RESIDENT_SMALL_CARD_MB,
+            "residency: off-thread EnqueueMakeResident heap pre-warming (LARP_ENQUEUE_RESIDENT)"
+        );
         on
     })
 }
@@ -946,11 +956,22 @@ fn flag_on(value: Option<&str>) -> bool {
 /// frames (`05-larp-dilih`). Explicit `LARP_RESIDENCY_PRIORITY=1` overrides.
 const SMALL_CARD_MB: u32 = 12_800;
 
-fn on_by_card(asked: Option<&str>, own_mb: u32) -> bool {
+/// Dedicated VRAM threshold (9 GiB): cards at or below this default
+/// `LARP_ENQUEUE_RESIDENT` off because synchronous `EnqueueMakeResident` on
+/// empty spare heaps increases `compact_backoff_skips`, `create_heap`, and
+/// `dstorage_wait` under tight VRAM pressure (`7-for-7` across 8 GB Blackwell
+/// & Pascal). Explicit `LARP_ENQUEUE_RESIDENT=1` overrides.
+const ENQUEUE_RESIDENT_SMALL_CARD_MB: u32 = 9_216;
+
+fn on_by_card_threshold(asked: Option<&str>, own_mb: u32, threshold_mb: u32) -> bool {
     match asked.map(str::trim) {
-        Some("") | None => own_mb == 0 || own_mb > SMALL_CARD_MB,
+        Some("") | None => own_mb == 0 || own_mb > threshold_mb,
         Some(v) => flag_on(Some(v)),
     }
+}
+
+fn on_by_card(asked: Option<&str>, own_mb: u32) -> bool {
+    on_by_card_threshold(asked, own_mb, SMALL_CARD_MB)
 }
 
 /// Whether residency priorities are enabled (`LARP_RESIDENCY_PRIORITY`:
@@ -1114,6 +1135,14 @@ mod tests {
         assert!(!super::on_by_card(None, 8_192));
         assert!(super::on_by_card(Some("1"), 8_192));
         assert!(!super::on_by_card(Some("0"), 24_576));
+        assert!(super::on_by_card_threshold(None, 0, super::ENQUEUE_RESIDENT_SMALL_CARD_MB));
+        assert!(!super::on_by_card_threshold(None, 3_017, super::ENQUEUE_RESIDENT_SMALL_CARD_MB));
+        assert!(!super::on_by_card_threshold(None, 7_891, super::ENQUEUE_RESIDENT_SMALL_CARD_MB));
+        assert!(!super::on_by_card_threshold(None, 8_192, super::ENQUEUE_RESIDENT_SMALL_CARD_MB));
+        assert!(!super::on_by_card_threshold(None, 9_216, super::ENQUEUE_RESIDENT_SMALL_CARD_MB));
+        assert!(super::on_by_card_threshold(None, 12_288, super::ENQUEUE_RESIDENT_SMALL_CARD_MB));
+        assert!(super::on_by_card_threshold(Some("1"), 7_891, super::ENQUEUE_RESIDENT_SMALL_CARD_MB));
+        assert!(!super::on_by_card_threshold(Some("0"), 16_384, super::ENQUEUE_RESIDENT_SMALL_CARD_MB));
     }
 
     #[test]
