@@ -347,14 +347,15 @@ pub fn bindless_release_immediate(view_key: u64) -> Option<PersistentBindlessSlo
 /// Lock-free direct-mapped lender hint table (`(tag32 << 32) | lender_slot`)
 /// connecting `descriptor::host` slot writes to `BorrowTracker::try_borrow`
 /// (`CoinTosser` `places.rs` 120-frame scratch-slot cooldown, zero mutexes).
-const BORROW_LENDER_HINT_SLOTS: usize = 1024;
+const BORROW_LENDER_HINT_SLOTS: usize = 16_384;
 static BORROW_LENDER_HINTS: [AtomicU64; BORROW_LENDER_HINT_SLOTS] =
     [const { AtomicU64::new(0) }; BORROW_LENDER_HINT_SLOTS];
 
 /// Attempts zero-copy scratch-slot borrowing via the 120-frame [`BorrowTracker`]
 /// when another unchanged lender slot already holds `words_hash`; otherwise
-/// registers `slot` as the new lender and detaches any invalidated borrowers.
-/// Returns `Some(lender_slot)` on a live borrow hit.
+/// registers `slot` as the new lender (unless the existing lender already holds
+/// `words_hash` and is actively aging through cooldown) and detaches any
+/// invalidated borrowers. Returns `Some(lender_slot)` on a live borrow hit.
 #[inline]
 pub fn bindless_try_borrow_or_register_lender(slot: u32, words_hash: u64) -> Option<u32> {
     let bt = persistent_borrow_tracker();
@@ -369,10 +370,14 @@ pub fn bindless_try_borrow_or_register_lender(slot: u32, words_hash: u64) -> Opt
     let hint_idx = (words_hash as usize) & (BORROW_LENDER_HINT_SLOTS - 1);
     let tag = ((words_hash >> 32) as u32) | 1;
     let hint = BORROW_LENDER_HINTS[hint_idx].load(Ordering::Relaxed);
+    let mut preserve_hint = false;
     if (hint >> 32) as u32 == tag {
         let lender = hint as u32;
-        if lender != slot && bt.try_borrow(slot, lender, words_hash).is_some() {
-            return Some(lender);
+        if lender != slot {
+            if bt.try_borrow(slot, lender, words_hash).is_some() {
+                return Some(lender);
+            }
+            preserve_hint = bt.is_cooldown_active_for(lender, words_hash);
         }
     }
     bt.own(slot);
@@ -380,10 +385,12 @@ pub fn bindless_try_borrow_or_register_lender(slot: u32, words_hash: u64) -> Opt
     for borrower in evicted {
         bt.own(borrower);
     }
-    BORROW_LENDER_HINTS[hint_idx].store(
-        (u64::from(tag) << 32) | u64::from(slot),
-        Ordering::Relaxed,
-    );
+    if !preserve_hint {
+        BORROW_LENDER_HINTS[hint_idx].store(
+            (u64::from(tag) << 32) | u64::from(slot),
+            Ordering::Relaxed,
+        );
+    }
     None
 }
 
@@ -1013,8 +1020,6 @@ impl FlushShadowGuard {
                 {
                     continue;
                 }
-                // Cross-check persistent SM 6.6 slot visibility safely against live `SHADER_HEAPS`.
-                let _ = crate::descriptor::host::lookup_bindless_slot_for_handle(post_handle);
                 out.push(FlushCommand::Table {
                     compute: false,
                     root: root as u16,
@@ -1101,7 +1106,6 @@ impl FlushShadowGuard {
                         }
                         continue;
                     }
-                    let _ = crate::descriptor::host::lookup_bindless_slot_for_handle(post_handle);
                     out.push(FlushCommand::Table {
                         compute: true,
                         root: root as u16,
@@ -1563,8 +1567,8 @@ fn account_direct_manifest_native(
             .flatten()
             .find(|&&(slot, _)| slot == table_param)
             .map_or(0, |&(_, h)| h);
-        let resolved_slot = if table_handle != 0
-            && crate::descriptor::host::handle_in_shader_heaps(table_handle)
+        let in_heaps = table_handle != 0 && crate::descriptor::host::handle_in_shader_heaps(table_handle);
+        let resolved_slot = if in_heaps
             && let Some(slot_va) = table_handle.checked_add(u64::from(entry) * DESCRIPTOR_BYTES as u64)
         {
             crate::descriptor::host::lookup_bindless_slot_for_handle(slot_va)
@@ -1572,7 +1576,7 @@ fn account_direct_manifest_native(
             None
         };
         if resolved_slot.is_none() && (shape & SHIFT_FLAG_RT_STRUCTURE) != 0 {
-            if table_handle != 0 && crate::descriptor::host::handle_in_shader_heaps(table_handle) {
+            if in_heaps {
                 let _ = resolve_null_rt_fallback_slot(0, entry);
             } else {
                 let _ = tbl
@@ -2643,8 +2647,15 @@ mod tests {
             Some(700_010)
         );
         // Overwriting lender evicts borrower & starts 120-frame cooldown.
+        // A second freshly mutated slot with the same hash must NOT replace the aging lender hint.
         assert_eq!(bindless_try_borrow_or_register_lender(700_010, h_b), None);
         assert_eq!(bindless_try_borrow_or_register_lender(700_011, h_b), None);
+        let hint_idx_b = (h_b as usize) & (BORROW_LENDER_HINT_SLOTS - 1);
+        assert_eq!(
+            BORROW_LENDER_HINTS[hint_idx_b].load(Ordering::Relaxed) as u32,
+            700_010,
+            "cooling lender hint must stay preserved so its 120-frame cooldown can expire"
+        );
         assert!(persistent_borrow_tracker().stats().borrow_hits >= 1);
         assert!(persistent_borrow_tracker().stats().borrow_cooldown_rejects >= 1);
 

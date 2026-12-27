@@ -426,6 +426,17 @@ impl BorrowTracker {
         changed != 0 && now.wrapping_sub(changed) < self.cooldown_frames
     }
 
+    /// Returns `true` when `lender` currently holds `words_hash` and is still
+    /// aging through its [`BORROW_COOLDOWN_FRAMES`] cooldown window (so callers
+    /// avoid overwriting a warm lender hint with another freshly mutated slot).
+    #[inline(always)]
+    pub fn is_cooldown_active_for(&self, lender: u32, words_hash: u64) -> bool {
+        let l_idx = lender as usize;
+        l_idx < self.from_hash.len()
+            && self.from_hash[l_idx].load(Ordering::Acquire) == words_hash
+            && self.cooldown_active(l_idx, self.frame.load(Ordering::Relaxed))
+    }
+
     /// Attempts to have `borrower` borrow `lender`'s persistent slot zero-copy.
     ///
     /// Returns:
