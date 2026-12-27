@@ -3687,16 +3687,359 @@ pub fn written(address: usize, len: usize, event: Event) {
     written_stripe_or_fallback(address, end, len, start, stop, direct, from, to, event, lockless);
 }
 
+/// Universal OS-independent single-pass AVX2 64B-line diff-against-shadow for
+/// large (`>= 4 MiB`) `Event::WriteBack` (`LASTING` / `gpupool`) flushes.
+/// Works identically across `MapViewOfFile3` section views, `MEM_LARGE_PAGES`,
+/// AWE, ReBAR, and non-ReBAR GPUs without `GetWriteWatch` or `clwb` reliance.
+mod lasting_diff {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Mutex, OnceLock};
+
+    pub(super) const MIN_BYTES: usize = 4 << 20;
+    const CHUNK_BYTES: usize = 16 << 10;
+    const LINE_BYTES: usize = 64;
+    const MERGE_GAP: usize = 256;
+    const SLOTS: usize = 4;
+
+    #[repr(align(64))]
+    struct AlignedChunk([u8; CHUNK_BYTES]);
+
+    struct Slot {
+        from: usize,
+        to: usize,
+        shadow: Vec<u8>,
+    }
+
+    static LOCK: Mutex<()> = Mutex::new(());
+    static STATE: Mutex<[Option<Slot>; SLOTS]> = Mutex::new([const { None }; SLOTS]);
+    // `[calls, full_seeds, empty_skips, diff_us_sum, skipped_bytes, sent_bytes, spans_sum, dirty_bytes_sum]`
+    static STATS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+
+    pub(super) struct DiffPlan {
+        pub(super) spans: Vec<(usize, usize)>,
+        pub(super) full_seed: Option<Vec<u8>>,
+        pub(super) line_updates: Vec<(usize, [u8; LINE_BYTES])>,
+        pub(super) tail_update: Option<(usize, Vec<u8>)>,
+        pub(super) total_bytes: usize,
+        pub(super) sent_bytes: usize,
+        pub(super) dirty_bytes: usize,
+        pub(super) diff_us: u64,
+        pub(super) from: usize,
+        pub(super) to: usize,
+    }
+
+    #[inline(always)]
+    fn has_avx2() -> bool {
+        static AVX2: OnceLock<bool> = OnceLock::new();
+        *AVX2.get_or_init(|| {
+            #[cfg(target_arch = "x86_64")]
+            {
+                std::is_x86_feature_detected!("avx2")
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                false
+            }
+        })
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    unsafe fn line_64_eq_avx2(a: *const u8, b: *const u8) -> bool {
+        use std::arch::x86_64::{
+            _mm256_loadu_si256, _mm256_or_si256, _mm256_testz_si256, _mm256_xor_si256,
+        };
+        let a0 = unsafe { _mm256_loadu_si256(a.cast()) };
+        let b0 = unsafe { _mm256_loadu_si256(b.cast()) };
+        let a1 = unsafe { _mm256_loadu_si256(a.add(32).cast()) };
+        let b1 = unsafe { _mm256_loadu_si256(b.add(32).cast()) };
+        let diff = _mm256_or_si256(_mm256_xor_si256(a0, b0), _mm256_xor_si256(a1, b1));
+        _mm256_testz_si256(diff, diff) != 0
+    }
+
+    #[inline(always)]
+    fn line_64_eq(a: &[u8], b: &[u8], use_avx2: bool) -> bool {
+        debug_assert!(a.len() == LINE_BYTES && b.len() == LINE_BYTES);
+        #[cfg(target_arch = "x86_64")]
+        if use_avx2 {
+            // SAFETY: caller verified AVX2 support and both slices hold 64 bytes.
+            return unsafe { line_64_eq_avx2(a.as_ptr(), b.as_ptr()) };
+        }
+        let _ = use_avx2;
+        a == b
+    }
+
+    fn read_chunk_safe(src: usize, dst: &mut [u8]) -> bool {
+        if crate::safecopy::copy_known(src as *const u8, dst.as_mut_ptr(), dst.len()) {
+            return true;
+        }
+        crate::host::read_title(src as *const u8, dst)
+    }
+
+    fn push_merged_span(spans: &mut Vec<(usize, usize)>, a: usize, b: usize) {
+        if let Some(last) = spans.last_mut()
+            && a <= last.1.saturating_add(MERGE_GAP)
+        {
+            last.1 = last.1.max(b);
+        } else {
+            spans.push((a, b));
+        }
+    }
+
+    /// Pure diff core (unit-testable without D3D12/title memory): compares
+    /// `src_len` bytes yielded in chunks against `shadow` without mutating
+    /// `shadow` until [`commit_plan`] succeeds.
+    pub(super) fn diff_against_shadow(
+        from: usize,
+        to: usize,
+        shadow: &[u8],
+        use_avx2: bool,
+        mut read_chunk: impl FnMut(usize, &mut [u8]) -> bool,
+    ) -> Option<DiffPlan> {
+        let len = to.saturating_sub(from);
+        if shadow.len() != len {
+            return None;
+        }
+        let t0 = std::time::Instant::now();
+        let mut buf = AlignedChunk([0u8; CHUNK_BYTES]);
+        let mut spans: Vec<(usize, usize)> = Vec::new();
+        let mut line_updates: Vec<(usize, [u8; LINE_BYTES])> = Vec::new();
+        let mut tail_update: Option<(usize, Vec<u8>)> = None;
+        let mut dirty_bytes = 0usize;
+        let collapse_at = (len / 4) * 3;
+        let mut off = 0usize;
+        while off < len {
+            let chunk_len = (len - off).min(CHUNK_BYTES);
+            let dst = &mut buf.0[..chunk_len];
+            if !read_chunk(from + off, dst) {
+                return None;
+            }
+            let sh = &shadow[off..off + chunk_len];
+            let full_lines = chunk_len / LINE_BYTES;
+            for l in 0..full_lines {
+                let ls = l * LINE_BYTES;
+                let le = ls + LINE_BYTES;
+                let cur = &dst[ls..le];
+                let old = &sh[ls..le];
+                if !line_64_eq(cur, old, use_avx2) {
+                    dirty_bytes += LINE_BYTES;
+                    if dirty_bytes > collapse_at {
+                        return Some(DiffPlan {
+                            spans: vec![(from, to)],
+                            full_seed: None,
+                            line_updates: Vec::new(),
+                            tail_update: None,
+                            total_bytes: len,
+                            sent_bytes: len,
+                            dirty_bytes,
+                            diff_us: t0.elapsed().as_micros() as u64,
+                            from,
+                            to,
+                        });
+                    }
+                    let mut copy = [0u8; LINE_BYTES];
+                    copy.copy_from_slice(cur);
+                    line_updates.push((off + ls, copy));
+                    push_merged_span(&mut spans, from + off + ls, from + off + le);
+                }
+            }
+            let rem_start = full_lines * LINE_BYTES;
+            if rem_start < chunk_len {
+                let cur = &dst[rem_start..chunk_len];
+                let old = &sh[rem_start..chunk_len];
+                if cur != old {
+                    dirty_bytes += cur.len();
+                    if dirty_bytes > collapse_at {
+                        return Some(DiffPlan {
+                            spans: vec![(from, to)],
+                            full_seed: None,
+                            line_updates: Vec::new(),
+                            tail_update: None,
+                            total_bytes: len,
+                            sent_bytes: len,
+                            dirty_bytes,
+                            diff_us: t0.elapsed().as_micros() as u64,
+                            from,
+                            to,
+                        });
+                    }
+                    tail_update = Some((off + rem_start, cur.to_vec()));
+                    push_merged_span(&mut spans, from + off + rem_start, from + off + chunk_len);
+                }
+            }
+            off += chunk_len;
+        }
+        let sent_bytes: usize = spans.iter().map(|&(a, b)| b - a).sum();
+        Some(DiffPlan {
+            spans,
+            full_seed: None,
+            line_updates,
+            tail_update,
+            total_bytes: len,
+            sent_bytes,
+            dirty_bytes,
+            diff_us: t0.elapsed().as_micros() as u64,
+            from,
+            to,
+        })
+    }
+
+    pub(super) fn apply_plan_to_shadow(shadow: &mut Vec<u8>, plan: &mut DiffPlan) {
+        if let Some(seed) = plan.full_seed.take() {
+            *shadow = seed;
+            return;
+        }
+        if shadow.len() != plan.to.saturating_sub(plan.from) {
+            return;
+        }
+        for (off, bytes) in plan.line_updates.drain(..) {
+            if let Some(dst) = shadow.get_mut(off..off + LINE_BYTES) {
+                dst.copy_from_slice(&bytes);
+            }
+        }
+        if let Some((off, bytes)) = plan.tail_update.take()
+            && let Some(dst) = shadow.get_mut(off..off + bytes.len())
+        {
+            dst.copy_from_slice(&bytes);
+        }
+    }
+
+    pub(super) fn acquire_and_diff(
+        from: usize,
+        to: usize,
+    ) -> Option<(std::sync::MutexGuard<'static, ()>, DiffPlan)> {
+        let len = to.saturating_sub(from);
+        if len < MIN_BYTES {
+            return None;
+        }
+        let guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let existing_plan = {
+            let slots = STATE.lock().unwrap_or_else(|e| e.into_inner());
+            slots
+                .iter()
+                .find_map(|s| s.as_ref().filter(|s| s.from == from && s.to == to))
+                .and_then(|s| diff_against_shadow(from, to, &s.shadow, has_avx2(), read_chunk_safe))
+        };
+        if let Some(plan) = existing_plan {
+            // If `dirty_bytes` exceeded 75%, rebuild a full seed snapshot after commit.
+            if plan.line_updates.is_empty() && plan.tail_update.is_none() && !plan.spans.is_empty() {
+                let mut seed = vec![0u8; len];
+                let mut ok = true;
+                let mut off = 0usize;
+                while off < len {
+                    let step = (len - off).min(CHUNK_BYTES);
+                    if !read_chunk_safe(from + off, &mut seed[off..off + step]) {
+                        ok = false;
+                        break;
+                    }
+                    off += step;
+                }
+                let mut plan = plan;
+                if ok {
+                    plan.full_seed = Some(seed);
+                }
+                return Some((guard, plan));
+            }
+            return Some((guard, plan));
+        }
+        // Cold seed (or range resized/relocated): snapshot once, commit only after queue succeeds.
+        let t0 = std::time::Instant::now();
+        let mut seed = vec![0u8; len];
+        let mut off = 0usize;
+        while off < len {
+            let step = (len - off).min(CHUNK_BYTES);
+            if !read_chunk_safe(from + off, &mut seed[off..off + step]) {
+                return None;
+            }
+            off += step;
+        }
+        let plan = DiffPlan {
+            spans: vec![(from, to)],
+            full_seed: Some(seed),
+            line_updates: Vec::new(),
+            tail_update: None,
+            total_bytes: len,
+            sent_bytes: len,
+            dirty_bytes: len,
+            diff_us: t0.elapsed().as_micros() as u64,
+            from,
+            to,
+        };
+        Some((guard, plan))
+    }
+
+    pub(super) fn commit_plan(mut plan: DiffPlan) {
+        let is_full = plan.full_seed.is_some();
+        let is_empty = plan.spans.is_empty();
+        if is_full || !is_empty {
+            let mut slots = STATE.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(Some(slot)) = slots
+                .iter_mut()
+                .find(|s| s.as_ref().is_some_and(|s| s.from == plan.from && s.to == plan.to))
+            {
+                apply_plan_to_shadow(&mut slot.shadow, &mut plan);
+            } else if let Some(seed) = plan.full_seed.take() {
+                let target = if let Some(empty) = slots.iter_mut().find(|s| s.is_none()) {
+                    empty
+                } else {
+                    &mut slots[0]
+                };
+                *target = Some(Slot { from: plan.from, to: plan.to, shadow: seed });
+            }
+        }
+        let calls = STATS[0].fetch_add(1, Ordering::Relaxed) + 1;
+        if is_full {
+            STATS[1].fetch_add(1, Ordering::Relaxed);
+        }
+        if is_empty {
+            STATS[2].fetch_add(1, Ordering::Relaxed);
+        }
+        STATS[3].fetch_add(plan.diff_us, Ordering::Relaxed);
+        STATS[4].fetch_add(plan.total_bytes.saturating_sub(plan.sent_bytes) as u64, Ordering::Relaxed);
+        STATS[5].fetch_add(plan.sent_bytes as u64, Ordering::Relaxed);
+        STATS[6].fetch_add(plan.spans.len() as u64, Ordering::Relaxed);
+        STATS[7].fetch_add(plan.dirty_bytes as u64, Ordering::Relaxed);
+        if calls % 600 == 0 {
+            tracing::info!(
+                calls,
+                full_seeds = STATS[1].load(Ordering::Relaxed),
+                empty_skips = STATS[2].load(Ordering::Relaxed),
+                diff_ms_avg = format_args!("{:.2}", STATS[3].load(Ordering::Relaxed) as f64 / (calls as f64 * 1000.0)),
+                skipped_mb = format_args!("{:.1}", STATS[4].load(Ordering::Relaxed) as f64 / (1024.0 * 1024.0)),
+                sent_mb = format_args!("{:.1}", STATS[5].load(Ordering::Relaxed) as f64 / (1024.0 * 1024.0)),
+                spans_avg = format_args!("{:.1}", STATS[6].load(Ordering::Relaxed) as f64 / calls as f64),
+                dirty_kb_avg = format_args!("{:.1}", STATS[7].load(Ordering::Relaxed) as f64 / (calls as f64 * 1024.0)),
+                avx2 = has_avx2(),
+                "heapfeed: LASTING WriteBack AVX2 diff stats"
+            );
+        }
+    }
+}
+
 #[cold]
 #[inline(never)]
 fn written_fallback(address: usize, end: usize, len: usize, start: usize, stop: usize, direct: usize, event: Event) {
+    let has_direct = direct != 0;
+    let mut lasting_guard = None;
+    let mut pending_diff: Option<lasting_diff::DiffPlan> = None;
+    if !has_direct && event == Event::WriteBack && len >= lasting_diff::MIN_BYTES && stop != 0 {
+        let cfrom = address.max(start);
+        let cto = end.min(stop);
+        if let Some((guard, plan)) = lasting_diff::acquire_and_diff(cfrom, cto) {
+            if plan.spans.is_empty() {
+                lasting_diff::commit_plan(plan);
+                return;
+            }
+            lasting_guard = Some(guard);
+            pending_diff = Some(plan);
+        }
+    }
     // Where the bytes not yet queued begin, and upload memory made for the
     // range there.
     let mut at = address;
     let mut made: Option<PendingUpload> = None;
     // Whether this announcement is counted among those refused in part.
     let mut refused = false;
-    let has_direct = direct != 0;
     loop {
         let fallback_mask = if has_direct {
             if stop != 0 {
@@ -3811,7 +4154,19 @@ fn written_fallback(address: usize, end: usize, len: usize, start: usize, stop: 
         let mut any_queued = false;
         if from < to {
             let mut kept = 0;
-            for (sf, st) in [(from, to)] {
+            let spans: Vec<(usize, usize)> = if let Some(plan) = &pending_diff {
+                plan.spans
+                    .iter()
+                    .filter_map(|&(sf, st)| {
+                        let a = sf.max(from);
+                        let b = st.min(to);
+                        (a < b).then_some((a, b))
+                    })
+                    .collect()
+            } else {
+                vec![(from, to)]
+            };
+            for (sf, st) in spans {
                 if !feed.cards_own.iter().any(|&(a, b)| a < st && b > sf) {
                     match feed.reserve_copy(start, sf, st, staging_epoch, &mut made) {
                         Ok(def) => {
@@ -3911,7 +4266,13 @@ fn written_fallback(address: usize, end: usize, len: usize, start: usize, stop: 
         count(HELD_US, held.elapsed().as_micros() as u64);
         // Made for a range that came out otherwise: dropped unlocked.
         drop(made.take());
-        let Some((want, a)) = wanted else { return };
+        let Some((want, a)) = wanted else {
+            if let Some(plan) = pending_diff.take() {
+                lasting_diff::commit_plan(plan);
+            }
+            drop(lasting_guard);
+            return;
+        };
         match want.make() {
             Some(m) => made = Some(m),
             None => {
@@ -5464,6 +5825,74 @@ mod tests {
             }
             assert_eq!(reference, actual);
         }
+    }
+
+    #[test]
+    fn lasting_diff_tracks_cold_clean_dirty_merge_and_non64_tail() {
+        let base = 0x2000_0000usize;
+        let len = 32 * 1024 + 19; // unaligned tail (19 B)
+        let mut src = vec![0x11u8; len];
+        let mut shadow = src.clone();
+
+        // Clean pass yields zero spans and zero updates.
+        let clean = lasting_diff::diff_against_shadow(base, base + len, &shadow, true, |at, dst| {
+            let off = at - base;
+            dst.copy_from_slice(&src[off..off + dst.len()]);
+            true
+        })
+        .unwrap();
+        assert!(clean.spans.is_empty());
+        assert!(clean.line_updates.is_empty());
+        assert!(clean.tail_update.is_none());
+
+        // Dirty byte at offset 10 + offset 200 (gap <= 256 -> merges),
+        // offset 2048 (gap > 256 -> separate), and unaligned tail byte.
+        src[10] = 0xAA;
+        src[200] = 0xBB;
+        src[2048] = 0xCC;
+        src[len - 1] = 0xDD;
+        let dirty = lasting_diff::diff_against_shadow(base, base + len, &shadow, false, |at, dst| {
+            let off = at - base;
+            dst.copy_from_slice(&src[off..off + dst.len()]);
+            true
+        })
+        .unwrap();
+        // Shadow MUST remain untouched until `apply_plan_to_shadow` (retry safety!).
+        assert_eq!(shadow[10], 0x11);
+        assert_eq!(shadow[len - 1], 0x11);
+        assert_eq!(
+            dirty.spans,
+            vec![
+                (base, base + 256),
+                (base + 2048, base + 2112),
+                (base + 32 * 1024, base + len),
+            ]
+        );
+        let mut dirty = dirty;
+        lasting_diff::apply_plan_to_shadow(&mut shadow, &mut dirty);
+        assert_eq!(shadow, src);
+
+        // Next pass is clean again.
+        let after = lasting_diff::diff_against_shadow(base, base + len, &shadow, true, |at, dst| {
+            let off = at - base;
+            dst.copy_from_slice(&src[off..off + dst.len()]);
+            true
+        })
+        .unwrap();
+        assert!(after.spans.is_empty());
+
+        // >75% dirty collapses to a single full span.
+        for b in src.iter_mut() {
+            *b ^= 0xFF;
+        }
+        let full = lasting_diff::diff_against_shadow(base, base + len, &shadow, true, |at, dst| {
+            let off = at - base;
+            dst.copy_from_slice(&src[off..off + dst.len()]);
+            true
+        })
+        .unwrap();
+        assert_eq!(full.spans, vec![(base, base + len)]);
+        assert_eq!(full.sent_bytes, len);
     }
 
     #[test]
