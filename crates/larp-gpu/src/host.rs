@@ -633,6 +633,11 @@ pub(crate) struct Host {
     tiles_fence: ID3D12Fence,
     tiles_sent: std::sync::atomic::AtomicU64,
     tiles_waited: std::sync::atomic::AtomicU64,
+    /// CPU-polled fence signalled on `GRAPHICS` behind non-cross-queue unmaps so
+    /// [`retire_release_behind_tiles`] waits on `UpdateTileMappings(NULL)` without
+    /// bumping `tiles_fence` or stalling `copy_queue` / `stream_copy_queue` / `COMPUTE`.
+    unmap_tiles_fence: ID3D12Fence,
+    unmap_tiles_counter: std::sync::atomic::AtomicU64,
     /// Set when `copy_queue` / `stream_copy_queue` executes a `queue_wait` on
     /// `tiles_fence`; consumed by `cardzones::WAIT_TILES` when a host queue
     /// subsequently waits on that copy queue.
@@ -4697,33 +4702,62 @@ pub(crate) fn live_lists_cleared_since(stamp: u64) -> bool {
 }
 
 /// Unmapped sparse resources and physical `heaps::Tiles` waiting for `tiles_fence`
-/// (`UpdateTileMappings(NULL)` on `GRAPHICS`) to complete before entering `retire_release`.
-static RETIRED_TILES: Mutex<std::collections::VecDeque<(u64, Box<dyn std::any::Any + Send>)>> =
+/// or `unmap_tiles_fence` (`UpdateTileMappings(NULL)` on `GRAPHICS`) to complete
+/// before entering `retire_release` under their **original** enqueue-time stamp.
+struct RetiredTileEntry {
+    tiles_target: u64,
+    use_unmap_fence: bool,
+    original_stamp: Option<u64>,
+    object: Box<dyn std::any::Any + Send>,
+}
+
+static RETIRED_TILES: Mutex<std::collections::VecDeque<RetiredTileEntry>> =
     Mutex::new(std::collections::VecDeque::new());
 static RETIRED_TILES_COUNT: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
-/// Holds unmapped sparse resources/tiles until `tiles_fence >= tiles_target` completes
-/// on `GRAPHICS`, then forwards them into normal submission-fence `retire_release` so
-/// physical tile heaps are never recycled while `UpdateTileMappings(NULL)` is in flight.
-pub(crate) fn retire_release_behind_tiles<T: Send + 'static>(tiles_target: u64, object: T) {
+/// Returns `original_stamp` iff its submission has not yet finished (`> finished`),
+/// avoiding a second `retire_at()` epoch when promoting drained tile retirements.
+#[inline]
+fn resolve_retired_tile_stamp(original_stamp: Option<u64>, finished: u64) -> Option<u64> {
+    original_stamp.filter(|&s| s > finished)
+}
+
+/// Holds unmapped sparse resources/tiles until `tiles_fence` (or `unmap_tiles_fence`
+/// when `use_unmap_fence` is true) reaches `tiles_target` on `GRAPHICS`, then promotes
+/// them using the **original** `retire_at()` stamp captured here (single epoch, no
+/// double-hold after `UpdateTileMappings(NULL)` completes).
+pub(crate) fn retire_release_behind_tiles<T: Send + 'static>(
+    tiles_target: u64,
+    use_unmap_fence: bool,
+    object: T,
+) {
+    let started = retire_at();
+    let boxed: Box<dyn std::any::Any + Send> = Box::new(object);
     if tiles_target == 0 {
-        retire_release(0, object);
+        retire_release_boxed(started, 0, boxed);
         return;
     }
-    if let Some(host) = host()
-        && fence_reached(&host.tiles_fence, tiles_target)
-    {
-        retire_release(0, object);
-        return;
+    if let Some(host) = host() {
+        let fence = if use_unmap_fence { &host.unmap_tiles_fence } else { &host.tiles_fence };
+        if fence_reached(fence, tiles_target) {
+            retire_release_boxed(started, 0, boxed);
+            return;
+        }
     }
     let mut q = RETIRED_TILES.lock().unwrap_or_else(|e| e.into_inner());
-    q.push_back((tiles_target, Box::new(object)));
+    q.push_back(RetiredTileEntry {
+        tiles_target,
+        use_unmap_fence,
+        original_stamp: started,
+        object: boxed,
+    });
     RETIRED_TILES_COUNT.store(q.len(), Ordering::Release);
 }
 
-/// Promotes unmapped sparse objects whose `tiles_fence` target has completed into
-/// `retire_release` (called from `bury_inner` and `sparse::send`).
+/// Promotes unmapped sparse objects whose tile-unmap fence target has completed into
+/// `retire_release_boxed` using their original enqueue-time submission stamp (or drops
+/// immediately via `reap_now_boxed` if that submission already finished).
 pub(crate) fn drain_retired_tiles(host: &Host) {
     if RETIRED_TILES_COUNT.load(Ordering::Acquire) == 0 {
         return;
@@ -4731,18 +4765,36 @@ pub(crate) fn drain_retired_tiles(host: &Host) {
     let mut ready = Vec::new();
     {
         let mut q = RETIRED_TILES.lock().unwrap_or_else(|e| e.into_inner());
-        while q
-            .front()
-            .is_some_and(|(target, _)| fence_reached(&host.tiles_fence, *target))
-        {
-            if let Some((_, obj)) = q.pop_front() {
-                ready.push(obj);
+        let mut i = 0;
+        while i < q.len() {
+            let done = {
+                let entry = &q[i];
+                let fence = if entry.use_unmap_fence {
+                    &host.unmap_tiles_fence
+                } else {
+                    &host.tiles_fence
+                };
+                fence_reached(fence, entry.tiles_target)
+            };
+            if done {
+                if let Some(entry) = q.remove(i) {
+                    ready.push((entry.original_stamp, entry.object));
+                }
+            } else {
+                i += 1;
             }
         }
         RETIRED_TILES_COUNT.store(q.len(), Ordering::Release);
     }
-    for obj in ready {
-        retire_release(0, obj);
+    let finished = FINISHED.load(Ordering::Acquire);
+    for (original_stamp, obj) in ready {
+        match resolve_retired_tile_stamp(original_stamp, finished) {
+            Some(stamp) => retire_release_boxed(Some(stamp), 0, obj),
+            None => {
+                RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
+                reap_now_boxed(0, obj);
+            }
+        }
     }
 }
 
@@ -5250,21 +5302,25 @@ fn enqueue_reaper_item(
     }
 }
 
-pub(crate) fn retire_release<T: Send + 'static>(bytes: usize, object: T) {
-    let Some(started) = retire_at() else {
+fn retire_release_boxed(started: Option<u64>, bytes: usize, object: Box<dyn std::any::Any + Send>) {
+    let Some(started) = started else {
         RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
-        reap_now(bytes, object);
+        reap_now_boxed(bytes, object);
         return;
     };
     RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
     if retirebuckets::on() {
-        let len = retirebuckets::retire_release(started, bytes, Box::new(object));
+        let len = retirebuckets::retire_release(started, bytes, object);
         RETIRED_RELEASE_COUNT.store(len, Ordering::Release);
         return;
     }
     let mut retired = RETIRED_RELEASE.lock().unwrap_or_else(|e| e.into_inner());
-    retired.push((started, bytes, Box::new(object)));
+    retired.push((started, bytes, object));
     RETIRED_RELEASE_COUNT.store(retired.len(), Ordering::Release);
+}
+
+pub(crate) fn retire_release<T: Send + 'static>(bytes: usize, object: T) {
+    retire_release_boxed(retire_at(), bytes, Box::new(object));
 }
 
 /// Batched release retirement (`#6291`): retires a pre-chunked `Vec<T>` under
@@ -5566,10 +5622,10 @@ pub(crate) fn drain_for_context_reset() {
 /// Immediately offloads an already-settled release-only object to `larp-reaper`
 /// when `LARP_OPT_RELEASE_HELD` is active and within budget (up to
 /// `REAPER_HARD_BYTE_CAP` when `LARP_LAND_ASYNC_DROP` is ON); else drops inline.
-pub(crate) fn reap_now<T: Send + 'static>(bytes: usize, object: T) {
-    let charge = reaper_charge_bytes(bytes, &object);
+fn reap_now_boxed(bytes: usize, object: Box<dyn std::any::Any + Send>) {
+    let charge = reaper_charge_bytes(bytes, &*object);
     if crate::perf_flags::opt_release_held() {
-        let entry: ReleaseEntry = (0, charge, Box::new(object));
+        let entry: ReleaseEntry = (0, charge, object);
         enqueue_reaper_item(
             ReaperItem::Release(entry),
             charge,
@@ -5581,6 +5637,11 @@ pub(crate) fn reap_now<T: Send + 'static>(bytes: usize, object: T) {
     }
     note_reaper_fallback(1, "opt_release_held_off");
     drop(object);
+}
+
+/// Immediately offloads a typed release-only object to `larp-reaper` (or drops inline).
+pub(crate) fn reap_now<T: Send + 'static>(bytes: usize, object: T) {
+    reap_now_boxed(bytes, Box::new(object));
 }
 
 /// Objects [`retire`] dropped at once (no submission was running) and
@@ -7737,6 +7798,7 @@ fn create() -> windows::core::Result<Host> {
         name(&compute, || "host compute queue".into());
         name(&copy_queue, || "host copy queue".into());
         let tiles_fence: ID3D12Fence = a_fence("tiles fence")?;
+        let unmap_tiles_fence: ID3D12Fence = a_fence("unmap tiles fence")?;
         let rt_tiles_fence: ID3D12Fence = a_fence("rt tiles fence")?;
         let upload_fence: ID3D12Fence = a_fence("upload fence")?;
         let event = CreateEventW(None, false, false, None)?;
@@ -7813,6 +7875,8 @@ fn create() -> windows::core::Result<Host> {
             tiles_fence,
             tiles_sent: std::sync::atomic::AtomicU64::new(0),
             tiles_waited: std::sync::atomic::AtomicU64::new(0),
+            unmap_tiles_fence,
+            unmap_tiles_counter: std::sync::atomic::AtomicU64::new(0),
             copy_waited_on_tiles: std::sync::atomic::AtomicBool::new(false),
             stream_waited_on_tiles: std::sync::atomic::AtomicBool::new(false),
             rt_tiles_fence,
@@ -28136,6 +28200,20 @@ impl Host {
             fail(format_args!("the tile mappings' fence could not be signalled on the graphics queue ({e})"));
         }
         self.tiles_sent.store(value, Ordering::Release);
+    }
+
+    /// Signals the CPU-polled `unmap_tiles_fence` on `GRAPHICS` behind non-cross-queue
+    /// unmaps so [`retire_release_behind_tiles`] waits for `UpdateTileMappings(NULL)`
+    /// without bumping `tiles_fence` or stalling copy/compute queues.
+    pub(crate) fn unmap_tiles_sent(&self) -> u64 {
+        let value = self.unmap_tiles_counter.load(Ordering::Relaxed) + 1;
+        self.queue_op(crate::queues::GRAPHICS);
+        // SAFETY: our queue and our CPU-polled unmap fence.
+        if let Err(e) = unsafe { queue_signal(&self.queues[crate::queues::GRAPHICS], &self.unmap_tiles_fence, value) } {
+            fail(format_args!("the unmap tiles fence could not be signalled on the graphics queue ({e})"));
+        }
+        self.unmap_tiles_counter.store(value, Ordering::Release);
+        value
     }
 
     /// Opt-in sparse geometry chunk compaction (`LARP_CHUNK_COMPACT=1`, `#5692`):

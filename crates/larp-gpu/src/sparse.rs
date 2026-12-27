@@ -796,6 +796,7 @@ pub(crate) fn send(host: &crate::host::Host) {
     let (mut rt_maps, mut legacy_geo_maps, mut geo_maps, mut unmaps) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     // Whether a chunk of the pieces' or RT buffers is among those mapped/unmapped on GRAPHICS.
     let mut geometry = false;
+    let mut geo_unmaps = false;
     let mut rt_unmaps = false;
     let stream_q = crate::host::stream_copy_queue_on();
     let mut back: Vec<crate::heaps::Tiles> = Vec::new();
@@ -858,7 +859,9 @@ pub(crate) fn send(host: &crate::host::Host) {
                 }
                 let Some(k) = e.chunks.remove(&c) else { continue };
                 let tiles = (e.chunk / TILE) as u32;
-                if e.class != Class::Geometry {
+                if e.class == Class::Geometry {
+                    geo_unmaps = true;
+                } else {
                     rt_unmaps = true;
                 }
                 unmaps.push(Op { resource: e.resource.clone(), tile: c * tiles, tiles, heap: None });
@@ -872,7 +875,9 @@ pub(crate) fn send(host: &crate::host::Host) {
             for id in std::mem::take(dead) {
                 let Some(e) = buffers.remove(&id) else { continue };
                 let (tiles, class) = ((e.chunk / TILE) as u32, e.class as usize);
-                if e.class != Class::Geometry {
+                if e.class == Class::Geometry {
+                    geo_unmaps = true;
+                } else {
                     rt_unmaps = true;
                 }
                 for (c, k) in e.chunks {
@@ -897,15 +902,27 @@ pub(crate) fn send(host: &crate::host::Host) {
         );
     }
     let mut unmaps_tiles_target = 0u64;
+    let mut unmaps_use_private_fence = false;
     if !unmaps.is_empty() {
         host.tiles_send(true, |queue| update(queue, &mut unmaps));
         if rt_unmaps {
             host.note_rt_graphics_tiles();
         }
-        // Always bump `tiles_fence` after ANY unmap so `copy_queue`/`stream_copy_queue`
-        // and `retire_release_behind_tiles` order strictly behind `UpdateTileMappings(NULL)`.
-        host.geometry_tiles_sent();
-        unmaps_tiles_target = host.tiles_sent_value();
+        // Only bump cross-queue `tiles_fence` when copy/stream/RT queues actually need to
+        // wait behind these unmaps; otherwise signal the CPU-polled `unmap_tiles_fence`
+        // so `retire_release_behind_tiles` stays sound with zero cross-queue stalls.
+        if should_signal_geometry_tiles_on_unmap(
+            stream_q,
+            geo_unmaps,
+            crate::host::rt_tiles_copy_queue_on(),
+            rt_unmaps,
+        ) {
+            host.geometry_tiles_sent();
+            unmaps_tiles_target = host.tiles_sent_value();
+        } else {
+            unmaps_tiles_target = host.unmap_tiles_sent();
+            unmaps_use_private_fence = true;
+        }
     }
     let rt_maps_len = rt_maps.len();
     if !rt_maps.is_empty() {
@@ -926,7 +943,11 @@ pub(crate) fn send(host: &crate::host::Host) {
     // while `UpdateTileMappings(NULL)` is still executing on `GRAPHICS`.
     if !back.is_empty() || !ended.is_empty() {
         if unmaps_tiles_target != 0 {
-            crate::host::retire_release_behind_tiles(unmaps_tiles_target, (ended, back));
+            crate::host::retire_release_behind_tiles(
+                unmaps_tiles_target,
+                unmaps_use_private_fence,
+                (ended, back),
+            );
         } else {
             crate::host::retire_release(0, (ended, back));
         }
@@ -3188,6 +3209,31 @@ mod tests {
         assert!(!compaction_due(true, true, 200, 100, 0, 0, false));
         assert!(compaction_due(true, true, 200, 100, 0, 0, true));
     }
+
+    #[test]
+    fn signal_geometry_tiles_on_unmap_gates_non_stream_and_non_rt() {
+        use super::should_signal_geometry_tiles_on_unmap;
+        assert!(!should_signal_geometry_tiles_on_unmap(false, true, false, false));
+        assert!(!should_signal_geometry_tiles_on_unmap(false, true, true, false));
+        assert!(!should_signal_geometry_tiles_on_unmap(true, false, false, true));
+        assert!(!should_signal_geometry_tiles_on_unmap(false, false, false, false));
+        assert!(should_signal_geometry_tiles_on_unmap(true, true, false, false));
+        assert!(should_signal_geometry_tiles_on_unmap(false, false, true, true));
+        assert!(should_signal_geometry_tiles_on_unmap(true, true, true, true));
+    }
+}
+
+/// True iff unmaps executed on `GRAPHICS` require bumping cross-queue `tiles_fence`
+/// (`stream_copy_queue` waiting on geometry unmaps, or `rt_tiles_copy_queue` waiting
+/// on RT unmaps). Non-matching unmaps signal the CPU-polled `unmap_tiles_fence` instead.
+#[inline]
+const fn should_signal_geometry_tiles_on_unmap(
+    stream_q: bool,
+    geo_unmaps: bool,
+    rt_copy_q: bool,
+    rt_unmaps: bool,
+) -> bool {
+    (stream_q && geo_unmaps) || (rt_copy_q && rt_unmaps)
 }
 
 /// Rounds `size.max(1)` up to a multiple of `chunk` without wrapping on

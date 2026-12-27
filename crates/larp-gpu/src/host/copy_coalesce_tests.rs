@@ -65,3 +65,13 @@ fn should_defer_batch_signal_respects_stream_next_and_cap() {
     assert!(!should_defer_batch_signal(false, 0, false));
     assert!(!should_defer_batch_signal(true, 0, true));
 }
+
+#[test]
+fn resolve_retired_tile_stamp_preserves_original_epoch_without_rebump() {
+    use super::resolve_retired_tile_stamp;
+    assert_eq!(resolve_retired_tile_stamp(None, 0), None);
+    assert_eq!(resolve_retired_tile_stamp(None, 50), None);
+    assert_eq!(resolve_retired_tile_stamp(Some(10), 10), None);
+    assert_eq!(resolve_retired_tile_stamp(Some(10), 11), None);
+    assert_eq!(resolve_retired_tile_stamp(Some(12), 10), Some(12));
+}
