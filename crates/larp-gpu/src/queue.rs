@@ -795,7 +795,7 @@ fn submit_worker(lane: &'static SubmitLane) {
                 host.execute_late(lists, order, queue, after);
                 let deferred_count = deferred_signals.len();
                 for (fence, value) in deferred_signals {
-                    if !crate::host::late_signal(fence.addr(), value) {
+                    if !crate::host::late_signal_on(Some(queue), fence.addr(), value) {
                         if ahead::on() {
                             ahead::fence_set(fence.addr(), value);
                         }
@@ -825,8 +825,8 @@ fn submit_worker(lane: &'static SubmitLane) {
                     crate::host::poke_late_helper();
                 }
             }
-            SubmitJob::Signal { fence, value, .. } => {
-                if !crate::host::late_signal(fence.addr(), value) {
+            SubmitJob::Signal { fence, value, queue } => {
+                if !crate::host::late_signal_on(queue, fence.addr(), value) {
                     if ahead::on() {
                         ahead::fence_set(fence.addr(), value);
                     }
@@ -1666,7 +1666,7 @@ fn drain_held(forcing: DrainForce) -> bool {
                         let host_queue = crate::queues::for_kind(queue_ref.kind);
                         if !force && enqueue_signal(fence.as_this(), value, Some(host_queue)) {
                             // Ordered behind queued SubmitJob::Runs on `larp-submit`.
-                        } else if !crate::host::late_signal(fence.addr(), value) {
+                        } else if !crate::host::late_signal_on(Some(host_queue), fence.addr(), value) {
                             if ahead::on() {
                                 ahead::fence_set(fence.addr(), value);
                             }
@@ -2223,7 +2223,7 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
     }
     // Behind the submissions sent to the card and not waited for: the
     // fence is set when they are settled.
-    if crate::host::late_signal(fence as usize, value) {
+    if crate::host::late_signal_on(host_queue, fence as usize, value) {
         return S_OK;
     }
     if ahead::on() {

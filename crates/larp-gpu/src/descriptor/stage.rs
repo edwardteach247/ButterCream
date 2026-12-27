@@ -919,7 +919,6 @@ static PINNED_HOLD_LOGGED: std::sync::atomic::AtomicUsize = std::sync::atomic::A
 const HOLD_LOG_CAP: usize = 16;
 
 /// Metadata tracked for an active serial eligible for `W23C-2` closed-list retirement.
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ClosedListMeta {
     pub(crate) closed_at_ms: u64,
@@ -929,7 +928,6 @@ pub(crate) struct ClosedListMeta {
 }
 
 /// Pure retirement predicate for a closed unsubmitted list (`W23C-2`, `#1365/#1530`).
-#[allow(dead_code)]
 #[inline]
 pub(crate) const fn should_abandon_closed_list(
     enabled: bool,
@@ -952,15 +950,23 @@ pub(crate) const fn should_abandon_closed_list(
 
 /// Deferred ordering-slot wrapper (`W23C-2`, `#1365`): avoids acquiring an
 /// `ORDER` serial on empty/wait-only lists until the first call that touches memory.
-#[allow(dead_code)]
 #[derive(Default)]
 pub(crate) struct DeferredSlot {
     live: Live,
     pinned: bool,
 }
 
-#[allow(dead_code)]
 impl DeferredSlot {
+    #[inline]
+    pub(crate) fn begin(&mut self) -> u64 {
+        self.touch_memory()
+    }
+
+    #[inline]
+    pub(crate) fn as_live(&self) -> &Live {
+        &self.live
+    }
+
     #[inline]
     pub(crate) fn touch_memory(&mut self) -> u64 {
         self.live.begin()
@@ -971,6 +977,7 @@ impl DeferredSlot {
         self.pinned = true;
     }
 
+    #[allow(dead_code)]
     #[inline]
     pub(crate) fn is_pinned(&self) -> bool {
         self.pinned
@@ -979,6 +986,12 @@ impl DeferredSlot {
     #[inline]
     pub(crate) fn serial(&self) -> u64 {
         self.live.serial()
+    }
+
+    #[inline]
+    pub(crate) fn take_serial(&mut self) -> u64 {
+        self.pinned = false;
+        self.live.take_serial()
     }
 
     #[inline]
@@ -1000,7 +1013,6 @@ impl DeferredSlot {
 static CLOSED_LISTS: Mutex<Vec<(u64, ClosedListMeta)>> = Mutex::new(Vec::new());
 
 /// Records that live serial `serial` was closed without yet being submitted (`W23C-2`).
-#[allow(dead_code)]
 pub(crate) fn mark_list_closed(serial: u64, now_ms: u64, now_frame: u64, pinned: bool) {
     if serial == 0 {
         return;
@@ -1025,7 +1037,6 @@ pub(crate) fn mark_list_closed(serial: u64, now_ms: u64, now_frame: u64, pinned:
 /// Retires any expired, unpinned closed lists holding back `ORDER.ended` (`W23C-2`).
 /// Returns the abandoned serials so the coordinator (`host.rs`) can mark those
 /// title lists for replay-on-submit or drop-and-store.
-#[allow(dead_code)]
 pub(crate) fn abandon_expired_closed_lists(now_ms: u64, now_frame: u64, full_vram: bool) -> Vec<u64> {
     let enabled = give_up_lists_enabled();
     let (abandoned, ready) = {

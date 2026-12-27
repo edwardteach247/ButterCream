@@ -243,9 +243,33 @@ pub fn relieve_starved_pool(watch_addr: usize) -> bool {
 }
 /// Optional pause/frontend state probe (`larp_hle::mousehook::is_paused_or_frontend`, `38-neon-tequila`).
 static PAUSED_PROBE: OnceLock<fn() -> bool> = OnceLock::new();
+/// Optional scripted streaming-stop pass counter (`larp_loader::crash::stream_stop_passed`, `#1399`).
+static STREAM_STOPS: OnceLock<fn() -> u64> = OnceLock::new();
 
 pub fn set_paused_probe(probe: fn() -> bool) {
     let _ = PAUSED_PROBE.set(probe);
+}
+
+/// Registers the streaming-stop breakpoint pass counter so `#1399` escalates
+/// the bounded streaming-pause loan floor (`256 MiB * (passes + 1)`).
+pub fn stops_with(probe: fn() -> u64) {
+    let _ = STREAM_STOPS.set(probe);
+}
+
+/// Formats a lock-free description when `addr` falls inside the streaming arena
+/// (`LARP_CRASH_ARENA_DUMP`, `Q-2.2`).
+pub fn describe_arena(addr: usize) -> Option<String> {
+    let (base, len) = arena_range();
+    let end = base.checked_add(len)?;
+    if len == 0 || addr < base || addr >= end {
+        return None;
+    }
+    Some(format!(
+        "stream arena +{:#x} (base={:#x}, size={} MiB)",
+        addr - base,
+        base,
+        len >> 20
+    ))
 }
 
 fn paused_now() -> bool {
@@ -3017,6 +3041,12 @@ impl Locked {
         let used = self.used();
         let flag_only = self.streaming_pause_flag_only();
         let rest = rest_budget();
+        let stop_passes = STREAM_STOPS.get().map_or(0, |f| f());
+        let room = if stop_passes > 0 {
+            room.max(EMERGENCY_PAUSE_LOAN.saturating_mul(stop_passes.saturating_add(1)))
+        } else {
+            room
+        };
         let fresh = compute_pause_ceiling(used, OWN.load(Relaxed), room, rest, flag_only);
         let floor = if flag_only { used } else { used.max(rest & !0xFFFF) };
         let ceiling = if ceiling == 0 { fresh } else { ceiling.min(fresh).max(floor) };

@@ -3784,6 +3784,61 @@ pub(crate) fn references(object: &impl Interface) -> u32 {
     }
 }
 
+type ClosedQueryEntry = (u64, Vec<(std::sync::Arc<crate::query::Answers>, Vec<u32>)>);
+
+static CLOSED_QUERY_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static CLOSED_QUERY_ANSWERS: Mutex<Vec<ClosedQueryEntry>> = Mutex::new(Vec::new());
+
+fn record_closed_query_answers(
+    serial: u64,
+    entries: Vec<(std::sync::Arc<crate::query::Answers>, Vec<u32>)>,
+) {
+    let mut guard = CLOSED_QUERY_ANSWERS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, existing)) = guard.iter_mut().find(|(s, _)| *s == serial) {
+        existing.extend(entries);
+    } else {
+        guard.push((serial, entries));
+    }
+    CLOSED_QUERY_COUNT.store(guard.len(), Ordering::Release);
+}
+
+fn forget_closed_query_answers(serial: u64) {
+    if CLOSED_QUERY_COUNT.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let mut guard = CLOSED_QUERY_ANSWERS.lock().unwrap_or_else(|e| e.into_inner());
+    let before = guard.len();
+    guard.retain(|(s, _)| *s != serial);
+    if guard.len() != before {
+        CLOSED_QUERY_COUNT.store(guard.len(), Ordering::Release);
+    }
+}
+
+fn abandon_closed_query_answers(serials: &[u64]) {
+    if CLOSED_QUERY_COUNT.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let drained: Vec<ClosedQueryEntry> = {
+        let mut guard = CLOSED_QUERY_ANSWERS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut take = Vec::new();
+        let mut i = 0;
+        while i < guard.len() {
+            if serials.contains(&guard[i].0) {
+                take.push(guard.swap_remove(i));
+            } else {
+                i += 1;
+            }
+        }
+        CLOSED_QUERY_COUNT.store(guard.len(), Ordering::Release);
+        take
+    };
+    for (_, groups) in drained {
+        for (answers, indices) in groups {
+            crate::query::abandon_answers(&answers, &indices);
+        }
+    }
+}
+
 /// Once a second, before a submission starts: lets go of what nothing
 /// names any more (copies of windows of title memory).
 fn sweep() {
@@ -3799,6 +3854,24 @@ fn sweep() {
             .is_err()
     {
         return;
+    }
+    crate::pipeline::check_runaway_compiles();
+    let (vram_tight, full_vram) = crate::cardmem::cached_figures()
+        .filter(|f| f.budget > 0)
+        .map_or((false, false), |f| {
+            let pct_num = f.used.saturating_mul(100);
+            (
+                pct_num >= f.budget.saturating_mul(85),
+                pct_num >= f.budget.saturating_mul(95),
+            )
+        });
+    if vram_tight {
+        let _ = crate::overlay::trim_idle_pools();
+    }
+    let abandoned =
+        crate::descriptor::stage::abandon_expired_closed_lists(now, crate::frame::current(), full_vram);
+    if !abandoned.is_empty() {
+        abandon_closed_query_answers(&abandoned);
     }
     crate::pipeline::save_lists_soon();
     crate::shadow::let_go_idle();
@@ -6119,6 +6192,17 @@ pub(crate) fn log_removal_context() {
         tracing::error!("{line}");
     }
     crate::tdr::note_removal_reason(reason);
+    let crash_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let suspects = crate::pipeline::host::suspects::collect_suspects(crash_at);
+    if !suspects.is_empty() {
+        tracing::error!(
+            count = suspects.len(),
+            suspects = ?suspects,
+            "device removal: pipelines compiled within [-3m, +2m] suspect window (Q-2.2)"
+        );
+    }
     let logged = QUEUE_RINGS[0].with_flights_diag(|gfx| {
         QUEUE_RINGS[1].with_flights_diag(|cmp| {
             let mut flights: Vec<&Flight> = Vec::with_capacity(gfx.len() + cmp.len());
@@ -6748,8 +6832,7 @@ pub(crate) static ALIVE: [std::sync::atomic::AtomicU64; 8] = [const { std::sync:
 /// makes at its start).
 pub(crate) static LISTS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
-/// The process's private bytes (around the making of lists).
-#[cfg(feature = "diagnostics")]
+/// The process's private bytes (around the making of lists and runaway compile detection).
 pub(crate) fn private_bytes() -> u64 {
     use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
@@ -9718,6 +9801,8 @@ pub(crate) struct HostList {
     has_deferred_any: std::sync::atomic::AtomicBool,
     has_heap_pass_unsubmitted: std::sync::atomic::AtomicBool,
     has_rt_built: std::sync::atomic::AtomicBool,
+    /// Ordering serial from `draw::State::live` (`W23C-2`) while open/closed.
+    stage_serial: std::sync::atomic::AtomicU64,
     has_copies: std::sync::atomic::AtomicBool,
     has_watched_refreshes: std::sync::atomic::AtomicBool,
     /// Packed `HELD_FLAG_COPIES | HELD_FLAG_DIRECT | HELD_FLAG_TRACKED` bitmask.
@@ -20066,6 +20151,7 @@ impl Host {
                 has_deferred_any: std::sync::atomic::AtomicBool::new(false),
                 has_heap_pass_unsubmitted: std::sync::atomic::AtomicBool::new(false),
                 has_rt_built: std::sync::atomic::AtomicBool::new(false),
+                stage_serial: std::sync::atomic::AtomicU64::new(0),
                 has_copies: std::sync::atomic::AtomicBool::new(false),
                 has_watched_refreshes: std::sync::atomic::AtomicBool::new(false),
                 held_flags: std::sync::atomic::AtomicU8::new(0),
@@ -31926,6 +32012,19 @@ impl HostList {
         if (self.cold_dirty.load(Ordering::Relaxed) & COLD_MDEI_RAW) != 0 {
             self.finalize_mdei_uploads();
         }
+        let stage_serial = self.stage_serial.load(Ordering::Relaxed);
+        if stage_serial != 0 {
+            let open_queries = crate::query::take_closed_open_for(self);
+            if !open_queries.is_empty() {
+                record_closed_query_answers(stage_serial, open_queries);
+            }
+            crate::descriptor::stage::mark_list_closed(
+                stage_serial,
+                now_ms(),
+                crate::frame::current(),
+                self.has_rt_built.load(Ordering::Relaxed),
+            );
+        }
         crate::query::close(self);
         if self.has_budget.load(Ordering::Relaxed) {
             self.card_budget_out();
@@ -32160,6 +32259,10 @@ impl HostList {
             }
             *self.has_heap_pass_unsubmitted.get_mut() = false;
             *self.has_rt_built.get_mut() = false;
+            let cleared_serial = std::mem::replace(self.stage_serial.get_mut(), 0);
+            if cleared_serial != 0 {
+                forget_closed_query_answers(cleared_serial);
+            }
         }
         #[cfg(feature = "diagnostics")]
         crate::texlevels::reset(std::ptr::from_ref(self) as usize);
@@ -32655,6 +32758,10 @@ impl HostList {
             }
             self.has_heap_pass_unsubmitted.store(false, Ordering::Relaxed);
             self.has_rt_built.store(false, Ordering::Relaxed);
+            let cleared_serial = self.stage_serial.swap(0, Ordering::Relaxed);
+            if cleared_serial != 0 {
+                forget_closed_query_answers(cleared_serial);
+            }
             self.record_cache.release();
         }
         #[cfg(feature = "diagnostics")]
@@ -36907,6 +37014,13 @@ impl HostList {
     }
 
     /// The title's occlusion queries on the list (`crate::query`).
+    #[inline]
+    pub(crate) fn set_stage_serial(&self, serial: u64) {
+        if serial != 0 {
+            self.stage_serial.store(serial, Ordering::Relaxed);
+        }
+    }
+
     pub(crate) fn queries(&self) -> &crate::query::OnList {
         &self.queries
     }

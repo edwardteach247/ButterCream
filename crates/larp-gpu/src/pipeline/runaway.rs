@@ -11,9 +11,7 @@
 //! Coordinator stitch hooks in `pipeline/make.rs`:
 //! - Call `let _g = crate::pipeline::host::runaway::begin(key, about);` around `CreateGraphicsPipelineState`/`CreateComputePipelineState`.
 //! - Call `crate::pipeline::host::runaway::should_skip_warm(key)` before speculative warmup compiles.
-//! - Call `crate::pipeline::host::runaway::check_active(now_private_bytes)` from the watchdog/housekeeping tick.
-
-#![cfg_attr(not(test), allow(dead_code))] // Coordinator stitch hooks for `pipeline/make.rs` (`Q-2.2`).
+//! - Call `crate::pipeline::host::runaway::check_active(now, now_private_bytes)` from the watchdog/housekeeping tick.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -169,7 +167,6 @@ pub(crate) fn format_warm_bad(entries: &HashMap<String, u32>) -> String {
 }
 
 /// Loads `warm-bad.txt` into the in-memory quarantine table (fails soft if absent).
-#[allow(dead_code)] // Coordinator stitch target from `pipeline/make.rs`.
 pub(crate) fn load_warm_bad_file(path: &Path) -> usize {
     let Ok(text) = std::fs::read_to_string(path) else {
         return 0;
@@ -187,7 +184,6 @@ pub(crate) fn load_warm_bad_file(path: &Path) -> usize {
 }
 
 /// Atomically writes `warm-bad.txt` when any key reached [`BAD_STRIKE_LIMIT`].
-#[allow(dead_code)] // Coordinator stitch target from `pipeline/make.rs`.
 pub(crate) fn save_warm_bad_file(path: &Path) -> std::io::Result<()> {
     let body = {
         let s = state().lock().unwrap_or_else(|e| e.into_inner());

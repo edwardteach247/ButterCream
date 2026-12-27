@@ -1831,9 +1831,24 @@ pub(crate) fn quad_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
     make::ready(p.quad.get_or_init(|| make::shared(make::Pending::quad_of(&p.host))))
 }
 
-/// Host pipelines queued and not made yet.
+/// Host pipelines queued and not made yet, plus those being made right now
+/// (prevents `Drop PSO w/ 0 being made` misattribution when compiles are active).
 pub(crate) fn making() -> u64 {
-    make::waiting()
+    make::waiting() + make::making_now()
+}
+
+/// True when `this`'s quad mask variant is currently queued or compiling.
+pub(crate) fn quad_variant_on_its_way(this: This) -> bool {
+    if this.is_null() {
+        return false;
+    }
+    let p = pipeline(this);
+    p.quad.get().is_some_and(make::is_on_its_way)
+}
+
+/// Polls active pipeline compiles for runaway wall-time / commit growth (`Q-2.2`).
+pub(crate) fn check_runaway_compiles() {
+    make::check_runaway_compiles();
 }
 
 /// Called on each presented frame to attribute frame stutters caused while

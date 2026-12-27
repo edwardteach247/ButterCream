@@ -4908,6 +4908,19 @@ impl HostPipeline {
                 }
                 None => None,
             };
+            if let Some((ps, _)) = pixel_t
+                && let (Ok(mh), Ok(ph)) = (
+                    u64::from_str_radix(&first.hash, 16),
+                    u64::from_str_radix(&ps.hash, 16),
+                )
+                && larp_shader::emit::travels_in_pairs(mh, ph)
+            {
+                tracing::debug!(
+                    mesh = %first.hash,
+                    pixel = %ps.hash,
+                    "mesh+pixel paired-halves table hit (W22D-2)"
+                );
+            }
             let pixel_lean_unreplaced = pixel_t.is_some_and(|(_, t)| !t.replaced && lean.of(1));
             let linked = if should_link_mesh_with_switch(
                 ms.link_mesh,

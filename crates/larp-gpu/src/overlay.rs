@@ -2030,7 +2030,10 @@ fn squeeze_of(width: u32, height: u32) -> (u32, u32) {
     }
 }
 
-pub(crate) use copy::{CompositePanel, CompositePrep, Held, prepare_composite, record, record_after, ui_recomp_compatible};
+pub(crate) use copy::{
+    CompositePanel, CompositePrep, Held, prepare_composite, record, record_after, trim_idle_pools,
+    ui_recomp_compatible,
+};
 
 /// A painted picture blended over the back buffer by each pixel's alpha:
 /// one triangle whose pixel shader reads the picture from an upload
@@ -2460,6 +2463,27 @@ mod copy {
         inset: u32,
         /// The panel is blended from [`Self::card`], not copied from [`Self::buffer`].
         blend: bool,
+    }
+
+    /// Drops idle (`Arc::strong_count == 1`) pooled overlay upload and card slots
+    /// under VRAM pressure (`W22C-8`). Uses `try_lock` so present never blocks.
+    pub(crate) fn trim_idle_pools() -> usize {
+        let mut freed = 0usize;
+        for slot in &DRAWN {
+            let Ok(mut guard) = slot.try_lock() else {
+                continue;
+            };
+            let Some(d) = guard.as_mut() else {
+                continue;
+            };
+            let before_up = d.pool.len();
+            d.pool.retain(|s| Arc::strong_count(s) > 1);
+            freed += before_up - d.pool.len();
+            let before_card = d.card_pool.len();
+            d.card_pool.retain(|s| Arc::strong_count(s) > 1);
+            freed += before_card - d.card_pool.len();
+        }
+        freed
     }
 
     pub(super) fn pop_reusable_slot<T>(pool: &mut Vec<Arc<T>>, need: u64, capacity_of: impl Fn(&T) -> u64) -> Option<Arc<T>> {

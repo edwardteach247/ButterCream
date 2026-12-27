@@ -1295,11 +1295,11 @@ pub(crate) struct State {
     /// held until the list has run.
     held: Vec<HeldResource>,
     /// The state's place in the order of lists
-    /// (`crate::descriptor::stage::Live`): live from its first bind of
+    /// (`crate::descriptor::stage::DeferredSlot`): live from its first bind of
     /// tables through lists until the list has run or is reset, so the
     /// staged slots its lists name stay what they show meanwhile, with
     /// nothing held for them.
-    live: crate::descriptor::stage::Live,
+    live: crate::descriptor::stage::DeferredSlot,
     /// The staged slots the host list's tables named and made readable
     /// ([`Seen`]).
     seen: Seen,
@@ -6467,9 +6467,8 @@ enum Prepare {
 }
 
 /// Pure policy (`W22A-19(c)`, `117-sacirema c6130aa`): whether a draw whose
-/// quad-sample mask enables `<= 1` pixel should be temporarily hidden via empty
-/// scissor while its quad-mask pipeline variant is still compiling.
-#[cfg_attr(not(test), allow(dead_code))] // Coordinator stitch target once `pipeline/make.rs` exposes `quad_variant_on_its_way`.
+/// quad-sample mask enables `<= 1` pixel should be temporarily hidden
+/// while its quad-mask pipeline variant is still compiling.
 #[inline]
 fn hidden_while_made(class: Quad, variant_on_its_way: impl FnOnce() -> bool) -> bool {
     matches!(class, Quad::Pixels(pixels, _) if pixels.count_ones() <= 1) && variant_on_its_way()
@@ -6508,15 +6507,15 @@ impl State {
     /// The host pipeline a draw with `p`, the bound pipeline's, runs with:
     /// its quad mask variant (`crate::pipeline::quad_pipeline`) when the quad
     /// sample mask leaves out pixels of the quad, with their bits for its
-    /// pixel stage; `p` itself otherwise, and while the variant is being made
-    /// or when it cannot be (drawn whole, as without the mask).
-    fn quad_pipeline<'p>(&mut self, p: &'p HostPipeline) -> &'p HostPipeline {
+    /// pixel stage; `None` to hide a `<= 1`-pixel draw while its variant is
+    /// compiling (`W22A-19(c)`), else `Some(p)`.
+    fn quad_pipeline<'p>(&mut self, p: &'p HostPipeline) -> Option<&'p HostPipeline> {
         #[cfg(feature = "diagnostics")]
         if self.quad_mask.is_some() {
             self.quad_used();
         }
         let Quad::Pixels(pixels, _partial) = self.quad_class(p) else {
-            return p;
+            return Some(p);
         };
         #[cfg(feature = "diagnostics")]
         {
@@ -6531,12 +6530,17 @@ impl State {
                 #[cfg(feature = "diagnostics")]
                 quad_count(QuadN::Variant, 1);
                 self.quad_bits = pixels;
-                v
+                Some(v)
             }
             _ => {
+                if hidden_while_made(Quad::Pixels(pixels, _partial), || {
+                    crate::pipeline::quad_variant_on_its_way(self.pipeline as This)
+                }) {
+                    return None;
+                }
                 #[cfg(feature = "diagnostics")]
                 quad_count(QuadN::Whole, 1);
-                p
+                Some(p)
             }
         }
     }
@@ -7995,7 +7999,10 @@ impl State {
             once!("rectangle pipeline: drawn with another topology");
         }
         let p = if resolve_quad && self.quad_mask.is_some() {
-            self.quad_pipeline(p)
+            match self.quad_pipeline(p) {
+                Some(v) => v,
+                None => return false,
+            }
         } else {
             p
         };
@@ -9004,6 +9011,7 @@ impl State {
                 let heap = crate::descriptor::heap(h as This);
                 heap.host().map(|host| {
                     let live = self.live.begin();
+                    list.set_stage_serial(live);
                     self.seen.begin(list, live);
                     BoundLists {
                         heap,
@@ -12405,7 +12413,7 @@ impl State {
         // a 16-bit float or signed view (`crate::halves`).
         twins.clear();
         if !table_plan.half_dwords.is_empty() {
-            half_twins_into(heap, &self.live, table, &table_plan.half_dwords, twins);
+            half_twins_into(heap, self.live.as_live(), table, &table_plan.half_dwords, twins);
         }
         let built = self.built_ref(compute, at);
         let len = built.word_len;
@@ -15538,7 +15546,7 @@ impl State {
                     let named = self.seen.is_named(n);
                     #[cfg(not(feature = "diagnostics"))]
                     let named = pre_named;
-                    match stage::read_staged_ctx(&r, word, &self.live, stage_ctx, |_texture| {
+                    match stage::read_staged_ctx(&r, word, self.live.as_live(), stage_ctx, |_texture| {
                         #[cfg(feature = "diagnostics")]
                         {
                             named.then(|| self.seen.ready_fast(n, kind, _texture)).flatten()
@@ -16267,7 +16275,7 @@ impl State {
         let &ListEntryCtx { list, stores, .. } = ctx;
         let mut cold_got = std::mem::MaybeUninit::<Got>::uninit();
         let (staged, deferred_tls) =
-            stage::finish_take_staged_or_cold(r, &self.live, stage_ctx, kept_hint, &mut cold_got);
+            stage::finish_take_staged_or_cold(r, self.live.as_live(), stage_ctx, kept_hint, &mut cold_got);
         if let Some(taken) = staged {
             #[cfg(not(feature = "diagnostics"))]
             if read && matches!(kept_hint, stage::QuickHint::None) {
@@ -16498,7 +16506,7 @@ impl State {
         }
         use crate::descriptor::host::drawstat;
         drawstat::add(drawstat::REPEAT_COMPARED, 1);
-        let Some(taken) = crate::descriptor::stage::find(r, &self.live) else {
+        let Some(taken) = crate::descriptor::stage::find(r, self.live.as_live()) else {
             return;
         };
         let Some(((shadow, address, len), _, _)) = taken.answer().filter(|_| refreshed) else {
@@ -18810,10 +18818,11 @@ impl State {
         }
         let slot_handle = table + u64::from(offset) * 4;
         if staged_here {
-            let _ = self.live.begin();
+            let live = self.live.begin();
+            list.set_stage_serial(live);
             if let Some(rec) = crate::descriptor::staged_record(slot_handle)
                 && let crate::descriptor::stage::Got::Staged(taken) =
-                    crate::descriptor::stage::take(&rec, &self.live)
+                    crate::descriptor::stage::take(&rec, self.live.as_live())
             {
                 let handle = host.gpu_handle(taken.index());
                 if handle.ptr != 0 {

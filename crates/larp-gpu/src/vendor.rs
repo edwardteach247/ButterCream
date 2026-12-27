@@ -506,6 +506,10 @@ pub(crate) fn at_device(device: &ID3D12Device) {
     larp_shader::emit::set_host_vendor(real_vendor);
     larp_shader::emit::set_host_nvidia(real_vendor == NVIDIA);
     larp_shader::emit::set_host_amd(real_vendor == AMD);
+    // W22D-6: Intel Alchemist (Xe-HPG, 0x56xx) only; explicitly excludes Battlemage (Xe2, 0xE2xx).
+    let is_intel_alchemist_xe_hpg =
+        real_vendor == INTEL && intel_gen_of(real_vendor, real_device) == IntelGen::Alchemist;
+    larp_shader::emit::set_host_intel_xe_hpg(is_intel_alchemist_xe_hpg);
     larp_shader::emit::amd::set_host_gpu(real_vendor, real_device);
     larp_shader::emit::set_host_native_16bit(caps.native_16bit);
     larp_shader::emit::set_host_shader_model(caps.shader_model);

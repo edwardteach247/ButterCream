@@ -153,6 +153,7 @@ const fn fine_tile_pool_heap_bytes_for(
     let sized = match tile_env_mb {
         Some(0) => card_heap_bytes,
         Some(mb) => mb << 20,
+        None if budget_bytes == 0 => card_heap_bytes,
         None => larp_vram::fine_tile_heap_bytes_for_vram(budget_bytes),
     };
     if sized < card_heap_bytes { sized } else { card_heap_bytes }

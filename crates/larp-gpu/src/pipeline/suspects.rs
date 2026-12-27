@@ -11,8 +11,6 @@
 //! - Call `crate::pipeline::host::suspects::note_compiled(key, unix_secs)` after host PSO creation.
 //! - Call `crate::pipeline::host::suspects::collect_suspects(crash_unix_secs)` on device-removed.
 
-#![cfg_attr(not(test), allow(dead_code))] // Coordinator stitch hooks for `pipeline/make.rs` & `host.rs` (`Q-2.2`).
-
 use std::collections::VecDeque;
 use std::sync::{Mutex, OnceLock};
 
@@ -67,7 +65,6 @@ pub(crate) fn note_compiled(key: String, at_unix_secs: u64) {
 }
 
 /// Collects all recorded suspect pipeline keys inside `[crash_at - 3m, crash_at + 2m]`.
-#[allow(dead_code)] // Coordinator stitch target from `host.rs` device-removed reporting.
 pub(crate) fn collect_suspects(crash_at: u64) -> Vec<String> {
     let h = history().lock().unwrap_or_else(|e| e.into_inner());
     filter_suspects(h.iter(), crash_at)

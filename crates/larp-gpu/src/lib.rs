@@ -170,13 +170,14 @@ pub(crate) mod hudless;
 #[path = "host/fedscatter.rs"]
 pub mod fedscatter;
 mod host;
+pub use host::register_drag_cancel_hook;
 #[path = "host/ending.rs"]
 pub mod host_ending;
 mod hostcaps;
 pub mod vendor;
 mod vrs;
 pub(crate) mod ambient;
-pub(crate) mod mip_bias;
+pub mod mip_bias;
 pub mod nvapi;
 mod indirect;
 pub mod legacy;

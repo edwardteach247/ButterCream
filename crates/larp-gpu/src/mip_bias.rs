@@ -288,6 +288,11 @@ pub(crate) fn adjust_console(words: &[u32; 27], aniso_point_mip: bool) -> D3D12_
     )
 }
 
+/// Active host mip-bias offset (`<= 0.0` when sharpening/upscaling) for `W22D-5`.
+pub fn world_mip_bias() -> f32 {
+    offset(mode(), render_ratio())
+}
+
 /// The sampler the title made, with opt-in `LARP_ANISO_16` and the switch's
 /// offset on its bias. Off (the default): `desc` as it came, at the cost of
 /// `OnceLock` reads.

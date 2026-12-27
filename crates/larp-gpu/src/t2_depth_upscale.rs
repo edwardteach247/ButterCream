@@ -3,35 +3,75 @@
 //! `134-doomsday` `t2_depth_upscale`) for replacing `CS_DEPTH_UPSCALE`
 //! (`8785ab1537cc04cc83b8a66b1f90de1a`) with a full-screen raster depth pass.
 //!
-//! Designed with zero hard dependency on `larp_shader::emit::t2_depth_upscale`
-//! (which lands separately in `feat/81b-shd-int`): pass the emitted PS DXIL
-//! byte slice and point-clamp static sampler directly to [`create_depth_upscale_pso`]
-//! and record via [`record_depth_upscale`].
+//! Connected directly to the pure-Rust SM 6.6 emitter in
+//! `larp_shader::emit::t2_depth_upscale` (zero `.hlsl`, zero `.dxil`, zero `dxc.exe`).
 
+use larp_shader::emit::t2_depth_upscale as shd;
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_BLEND_DESC, D3D12_COLOR_WRITE_ENABLE_ALL, D3D12_COMPARISON_FUNC_ALWAYS,
-    D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_CULL_MODE_NONE, D3D12_DEPTH_STENCIL_DESC,
-    D3D12_DEPTH_WRITE_MASK_ALL, D3D12_DESCRIPTOR_RANGE, D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
-    D3D12_FILL_MODE_SOLID, D3D12_GPU_DESCRIPTOR_HANDLE, D3D12_GRAPHICS_PIPELINE_STATE_DESC,
-    D3D12_RASTERIZER_DESC, D3D12_ROOT_PARAMETER, D3D12_ROOT_PARAMETER_0,
-    D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE, D3D12_ROOT_SIGNATURE_DESC,
-    D3D12_ROOT_SIGNATURE_FLAG_NONE, D3D12_SHADER_BYTECODE, D3D12_SHADER_VISIBILITY_PIXEL,
-    D3D12_STATIC_SAMPLER_DESC, D3D12_VIEWPORT, D3D12_VERSIONED_ROOT_SIGNATURE_DESC,
+    D3D12_BLEND_DESC, D3D12_COLOR_WRITE_ENABLE_ALL, D3D12_COMPARISON_FUNC,
+    D3D12_COMPARISON_FUNC_ALWAYS, D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_CULL_MODE_NONE,
+    D3D12_DEPTH_STENCIL_DESC, D3D12_DEPTH_WRITE_MASK_ALL, D3D12_DESCRIPTOR_RANGE,
+    D3D12_DESCRIPTOR_RANGE_TYPE_SRV, D3D12_FILL_MODE_SOLID, D3D12_FILTER,
+    D3D12_GPU_DESCRIPTOR_HANDLE, D3D12_GRAPHICS_PIPELINE_STATE_DESC, D3D12_RASTERIZER_DESC,
+    D3D12_ROOT_PARAMETER, D3D12_ROOT_PARAMETER_0, D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+    D3D12_ROOT_SIGNATURE_DESC, D3D12_ROOT_SIGNATURE_FLAG_NONE, D3D12_SHADER_BYTECODE,
+    D3D12_SHADER_VISIBILITY_PIXEL, D3D12_STATIC_BORDER_COLOR, D3D12_STATIC_SAMPLER_DESC,
+    D3D12_TEXTURE_ADDRESS_MODE, D3D12_VIEWPORT, D3D12_VERSIONED_ROOT_SIGNATURE_DESC,
     D3D_ROOT_SIGNATURE_VERSION_1_0, D3D12SerializeVersionedRootSignature, ID3D12Device,
     ID3D12GraphicsCommandList, ID3D12PipelineState, ID3D12RootSignature,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
 use windows::core::Result as WinResult;
 
-/// Canonical hash of the title's compute depth-upscale shader (`W23D-6`).
+/// Canonical hex hash of the title's compute depth-upscale shader (`W23D-6`).
 pub const CS_DEPTH_UPSCALE_HASH: &str = "8785ab1537cc04cc83b8a66b1f90de1a";
+/// Canonical 64-bit container hash from `larp_shader::emit::t2_depth_upscale`.
+pub const CS_DEPTH_UPSCALE_HASH_U64: u64 = shd::CS_DEPTH_UPSCALE_HASH;
 
 /// Returns `true` when `hash` matches [`CS_DEPTH_UPSCALE_HASH`].
 #[inline]
 pub fn is_cs_depth_upscale_hash(hash: &str) -> bool {
     hash.eq_ignore_ascii_case(CS_DEPTH_UPSCALE_HASH)
+        || u64::from_str_radix(hash, 16).is_ok_and(shd::is_cs_depth_upscale)
+}
+
+/// Canonical point-clamp static sampler matching `larp_shader::emit::t2_depth_upscale`.
+#[inline]
+pub const fn point_clamp_sampler() -> D3D12_STATIC_SAMPLER_DESC {
+    let s = shd::POINT_CLAMP_SAMPLER;
+    D3D12_STATIC_SAMPLER_DESC {
+        Filter: D3D12_FILTER(s.filter as i32),
+        AddressU: D3D12_TEXTURE_ADDRESS_MODE(s.address[0] as i32),
+        AddressV: D3D12_TEXTURE_ADDRESS_MODE(s.address[1] as i32),
+        AddressW: D3D12_TEXTURE_ADDRESS_MODE(s.address[2] as i32),
+        MipLODBias: s.mip_lod_bias,
+        MaxAnisotropy: s.max_anisotropy,
+        ComparisonFunc: D3D12_COMPARISON_FUNC(s.comparison as i32),
+        BorderColor: D3D12_STATIC_BORDER_COLOR(s.border as i32),
+        MinLOD: s.min_lod,
+        MaxLOD: s.max_lod,
+        ShaderRegister: 0,
+        RegisterSpace: 0,
+        ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
+    }
+}
+
+/// Builds the fullscreen `SV_Depth` PSO directly from `larp_shader::emit::t2_depth_upscale::emit_ps()`.
+pub fn create_depth_upscale_pso_emitted(
+    device: &ID3D12Device,
+    vs_dxil: &[u8],
+    dsv_format: DXGI_FORMAT,
+) -> WinResult<DepthUpscalePass> {
+    let ps = shd::emit_ps();
+    let cfg = DepthUpscaleConfig {
+        vs_dxil,
+        ps_dxil: &ps.dxil,
+        dsv_format,
+        static_sampler: point_clamp_sampler(),
+    };
+    create_depth_upscale_pso(device, &cfg)
 }
 
 /// Precompiled root signature + graphics PSO for fullscreen `SV_Depth` upscale.
@@ -198,10 +238,20 @@ mod tests {
     fn recognizes_depth_upscale_hash_and_validates_config() {
         assert!(is_cs_depth_upscale_hash("8785ab1537cc04cc83b8a66b1f90de1a"));
         assert!(is_cs_depth_upscale_hash("8785AB1537CC04CC83B8A66B1F90DE1A"));
+        assert!(is_cs_depth_upscale_hash(&format!("{CS_DEPTH_UPSCALE_HASH_U64:016x}")));
         assert!(!is_cs_depth_upscale_hash("00000000000000000000000000000000"));
         assert!(config_valid(64, 64, 40));
         assert!(!config_valid(0, 64, 40));
         assert!(!config_valid(64, 3, 40));
         assert!(!config_valid(64, 64, 0));
+
+        // Verify live pure-Rust SM 6.6 emit_ps() + POINT_CLAMP_SAMPLER integration (`W23D-6`).
+        let ps = shd::emit_ps();
+        assert_eq!(ps.static_samplers, vec![shd::POINT_CLAMP_SAMPLER]);
+        assert!(config_valid(64, ps.dxil.len(), 40));
+        let samp = point_clamp_sampler();
+        assert_eq!(samp.Filter.0, shd::POINT_CLAMP_SAMPLER.filter as i32);
+        assert_eq!(samp.AddressU.0, shd::POINT_CLAMP_SAMPLER.address[0] as i32);
+        assert_eq!(samp.ShaderVisibility, D3D12_SHADER_VISIBILITY_PIXEL);
     }
 }

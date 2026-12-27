@@ -822,7 +822,6 @@ pub(crate) fn report(frames: f64) {
 /// Resets query slots belonging to an abandoned unsubmitted list to [`OLD`]
 /// (visible) so no title occlusion test reads a stuck/hidden count (`W23C-2`,
 /// `02-larpcity #1530`).
-#[allow(dead_code)]
 pub(crate) fn abandon_answers(answers: &Answers, indices: &[u32]) {
     for &index in indices {
         if let Some(slot) = answers.words.get(index as usize) {
@@ -830,6 +829,28 @@ pub(crate) fn abandon_answers(answers: &Answers, indices: &[u32]) {
             slot[1].store(0, Ordering::Release);
         }
     }
+}
+
+/// Collects `(answers, index)` pairs left open on `list` at close so
+/// `host.rs::sweep()` can reset them via [`abandon_answers`] if the list is
+/// abandoned unsubmitted (`W23C-2`).
+pub(crate) fn take_closed_open_for(list: &crate::host::HostList) -> Vec<(Arc<Answers>, Vec<u32>)> {
+    if !list.queries().active.load(Ordering::Relaxed) {
+        return Vec::new();
+    }
+    let q = list.queries().state();
+    if q.open.is_empty() {
+        return Vec::new();
+    }
+    let mut grouped: Vec<(Arc<Answers>, Vec<u32>)> = Vec::new();
+    for o in &q.open {
+        if let Some((_, indices)) = grouped.iter_mut().find(|(a, _)| Arc::ptr_eq(a, &o.answers)) {
+            indices.push(o.index);
+        } else {
+            grouped.push((o.answers.clone(), vec![o.index]));
+        }
+    }
+    grouped
 }
 
 #[cfg(test)]

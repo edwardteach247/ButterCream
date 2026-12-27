@@ -122,6 +122,8 @@ pub use larp_gpu::slotfree;
 pub use larp_gpu::tableslots;
 pub use larp_gpu::rootsize;
 pub use larp_gpu::list::{DirectListHooks, direct_list_hooks};
+pub use larp_gpu::register_drag_cancel_hook;
+pub use larp_gpu::mip_bias::world_mip_bias;
 pub use larp_gpu::pager;
 pub use larp_gpu::pieces;
 pub use larp_gpu::ramcut;

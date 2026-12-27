@@ -711,7 +711,10 @@ impl State {
             why("misaligned indirect host offset");
             return IndirectOutcome::Dropped;
         }
-        let guard_on = indirect_guard_enabled();
+        // W22A-12(a): force argument clamping for 60 frames after a dropped compute
+        // dispatch even if `LARP_INDIRECT_GUARD=0` so stale args cannot cause a 4B-group TDR.
+        let missing_compute_guard = crate::indirect::missing_compute_guard_active();
+        let guard_on = indirect_guard_enabled() || missing_compute_guard;
         let is_cull_guard = self.cull_chain_dispatched || is_cull_chain_pipeline(p);
         let (max, guard_clamped) = clamp_indirect_max_count(
             guard_on,
@@ -867,7 +870,9 @@ impl State {
                 && matches!(quad_class, Quad::Pixels(pixels, _) if pixels != 0)
                 && crate::indirect::mdei_quad_pixels_enabled()
             {
-                let p_eff = self.quad_pipeline(p);
+                let Some(p_eff) = self.quad_pipeline(p) else {
+                    return IndirectOutcome::Dropped;
+                };
                 if let crate::legacy::MeshExec::CornerVs { vertices_per_group: vpg_eff } =
                     p_eff.mesh_exec
                 {

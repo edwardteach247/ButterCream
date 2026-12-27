@@ -1249,6 +1249,11 @@ impl Pending {
             }
             let _admit = super::drivercomp::admit(self.demand());
             let _in_flight = InFlight::begin(&self.key, &self.shaders, cached_on_disk);
+            let _runaway = super::host::runaway::begin(
+                self.key.to_string(),
+                format!("{:?}", self.shaders),
+                crate::host::private_bytes(),
+            );
             let hold_host_t0 = HOLD.load(Ordering::Relaxed).then(Instant::now);
             let made = crashed::guard_making(&self.key, &self.shaders, || match &self.base {
                 None => {
@@ -1282,7 +1287,11 @@ impl Pending {
         let lazy = self.lazy.load(Ordering::Relaxed);
         let retain_compute = self.computes() && !lazy && keep_compute(&self.key);
         let warming = !retain_compute && !resident && self.asked.load(Ordering::Relaxed) == u64::MAX;
-        let defer = warming && !offline && defer_warmup();
+        let defer = warming
+            && !offline
+            && (defer_warmup()
+                || super::host::runaway::hold_active()
+                || super::host::runaway::should_skip_warm(&self.key));
         let scope = self.entry_scope();
         let expected = if warming && !defer { super::manifest::expected(&self.key, scope) } else { None };
         let decision = super::manifest::warm_decision(
@@ -1396,6 +1405,10 @@ impl Pending {
         }
         if made.is_some() {
             super::opening::note_d3dscache_warm(self.key_raw());
+            let now_secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            super::host::suspects::note_compiled(self.key.to_string(), now_secs);
         }
         let compute = made.is_some() && self.computes() && !self.lazy.load(Ordering::Relaxed);
         let retain_compute = compute && keep_compute(&self.key);
@@ -1767,6 +1780,30 @@ static WAITING: AtomicU64 = AtomicU64::new(0);
 /// Pipelines queued and not made yet (for the frame line).
 pub(crate) fn waiting() -> u64 {
     WAITING.load(Ordering::Relaxed)
+}
+
+/// Separate file from `WARM_BAD_FILE` so runaway 2-strike persistence never
+/// overwrites driver-crash or Tier-B OOM entries (`Q-2.2`).
+const WARM_RUNAWAY_FILE: &str = "warm-runaway.txt";
+
+/// True while `p` is queued or compiling and has not finished yet (`W22A-19(c)`).
+#[inline]
+pub(crate) fn is_on_its_way(p: &Arc<Pending>) -> bool {
+    p.made.get().is_none()
+        && (p.queue_state.load(Ordering::Relaxed) != NOT_QUEUED
+            || p.asked.load(Ordering::Relaxed) != u64::MAX)
+}
+
+/// Polls active compiles for runaway wall-time / commit growth and persists
+/// 2-strike quarantined keys to `warm-runaway.txt` (`Q-2.2`).
+pub(crate) fn check_runaway_compiles() {
+    let newly_bad = super::host::runaway::check_active(Instant::now(), crate::host::private_bytes());
+    if !newly_bad.is_empty()
+        && let Some(dir) = super::blobs::dir()
+        && let Err(err) = super::host::runaway::save_warm_bad_file(&dir.join(WARM_RUNAWAY_FILE))
+    {
+        tracing::warn!(error = %err, "pipeline: failed to save warm-runaway.txt");
+    }
 }
 
 /// Sentinel for [`Pending::dropped_frame`] when no budgeted wait has missed yet (`#1642`).
@@ -5390,6 +5427,10 @@ fn listed() {
         preload_cache_begin();
         if let Some(dir) = super::blobs::dir() {
             super::created::seed_missing_lists(dir);
+            let loaded = super::host::runaway::load_warm_bad_file(&dir.join(WARM_RUNAWAY_FILE));
+            if loaded > 0 {
+                tracing::info!(count = loaded, "pipelines: loaded runaway quarantine list (warm-runaway.txt)");
+            }
         }
         super::manifest::load();
         measured::load();
@@ -5521,7 +5562,11 @@ fn listed() {
             .flatten();
         let [mut queued, mut variants, mut without_shader] = [0u64; 3];
         let prepare_for_batch = |p: &Arc<Pending>, _base: &mut Vec<Arc<Pending>>, bulk: &mut Vec<Arc<Pending>>| -> bool {
-            if p.warmed.load(Ordering::Relaxed) || p.shaders.is_empty() || super::skipped_shader(&p.shaders).is_some() {
+            if p.warmed.load(Ordering::Relaxed)
+                || p.shaders.is_empty()
+                || super::skipped_shader(&p.shaders).is_some()
+                || super::host::runaway::should_skip_warm(&p.key)
+            {
                 return false;
             }
             if p.computes()

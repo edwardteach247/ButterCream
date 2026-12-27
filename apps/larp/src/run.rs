@@ -815,6 +815,10 @@ pub fn run(
     larp_hle::mousehook::set_turn_callback(crate::hooks::note_mouse_camera_turn_u32);
     // Wire frontend/pause probe into stream pager for bounded pause-menu / map-tile loan (`38-neon-tequila 1fcbf04`).
     larp_hle::pager::set_paused_probe(larp_hle::mousehook::is_paused_or_frontend);
+    larp_hle::pager::stops_with(larp_loader::stream_stop_passed);
+    larp_loader::describe_arena_with(larp_hle::pager::describe_arena);
+    larp_hle::register_drag_cancel_hook(larp_hle::settings::cancel_mouse_drag_on_message);
+    crate::mips::set_world_mip_bias_probe(larp_hle::world_mip_bias);
     if build.is_some()
         && let Some(watch_addr) = larp_loader::larp_titledb::TitleDb::retail_1_0_2_1()
             .resolve(image.base(), larp_loader::larp_titledb::SymbolId::PagerWatch)
