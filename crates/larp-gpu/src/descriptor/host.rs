@@ -7064,6 +7064,9 @@ fn view_object_addr(view: &View) -> u64 {
                 && self.null_kind[phys as usize].load(std::sync::atomic::Ordering::Acquire) == wanted
             {
                 skip_keep_none = true;
+            } else if matches!(item.found, Err(crate::texevents::Miss::Creation)) {
+                null_for(&item.view, self.cpu(phys));
+                publish_null_kind = Some(wanted);
             } else {
                 stand_in = neutral_for(&item.view, self.cpu(phys));
                 publish_null_kind = Some(wanted);
@@ -10163,26 +10166,69 @@ fn neutral_1d_texture(device: &ID3D12Device) -> Option<&'static ID3D12Resource> 
     TEX.get_or_init(|| make_neutral_1d_texture(device)).as_ref()
 }
 
-/// Binds `Host`'s 1x1 mid-grey texture at `at` for a plain 2D shader view or a
-/// 1D/1DArray neutral palette stand-in (`W22A-15`, `R8/R16/R8G8/R32/BC4`) and
-/// returns it for [`HostHeap::keep_shown`]. Anything else gets [`null_for`].
+/// Returns `true` for DXGI integer and stencil-plane formats whose views must
+/// receive a typed null descriptor instead of the `R8G8B8A8_UNORM` neutral
+/// stand-in (reading a `UNORM` SRV as `UINT`/`SINT` is undefined in D3D12).
+#[inline]
+fn is_integer_or_stencil_format(format: u32) -> bool {
+    matches!(
+        format,
+        3 | 4 | 7 | 8 | 12 | 14 | 17 | 18 | 22 | 25 | 30 | 32 | 36 | 38 | 42 | 43 | 47 | 50 | 52
+            | 57 | 59 | 62 | 64
+    )
+}
+
+/// Whether `view` may use the 1x1 `R8G8B8A8_UNORM` mid-grey (`0x80`) neutral
+/// stand-in. Plain 2D shader views with a live non-zero backing resource or
+/// address and a non-integer format keep `0x80` mid-grey for waiting uploads
+/// (`larpcity #1818`). Unplaced `addr == 0` mip slots
+/// (`tex_mip_slot_texture_create_unplaced`, `texevents.rs:3714`), `Shader(0, _)`
+/// null-resource views, and integer/stencil formats must receive [`null_for`]
+/// instead (cures cross-vendor solid PTFX rectangles and `R32_UINT`-as-`UNORM`
+/// D3D12 UB).
+#[inline]
+fn neutral_stand_in_allowed(view: &View) -> bool {
+    const TEXTURE2D: u32 = 4;
+    match view {
+        View::Shader(resource, Some(desc)) => {
+            *resource != 0
+                && desc[1] == TEXTURE2D
+                && !is_integer_or_stencil_format(crate::resource::pc_format(desc[0]))
+        }
+        View::Placed(false, resource, desc) if resource[0] != 1 => {
+            let address = u64::from(desc[10]) | (u64::from(desc[11]) << 32);
+            address != 0
+                && desc[1] == TEXTURE2D
+                && !is_integer_or_stencil_format(crate::resource::pc_format(desc[0]))
+        }
+        _ => false,
+    }
+}
+
+/// Binds `Host`'s 1x1 mid-grey texture at `at` for an eligible plain 2D shader
+/// view ([`neutral_stand_in_allowed`]) or a live-backed 1D/1DArray neutral
+/// palette stand-in (`W22A-15`, `R8/R16/R8G8/R32/BC4`) and returns it for
+/// [`HostHeap::keep_shown`]. Anything else — including 2D arrays, unplaced
+/// `addr == 0` mip slots, null-resource `Shader(0, _)` views, and
+/// integer/stencil formats — gets [`null_for`].
 #[inline(never)]
 fn neutral_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<&'static ID3D12Resource> {
     const TEXTURE1D: u32 = 2;
     const TEXTURE1D_ARRAY: u32 = 3;
-    const TEXTURE2D: u32 = 4;
-    let (dim, raw_fmt, mapping) = match view {
+    let (has_backing, dim, raw_fmt, mapping) = match view {
         View::Shader(r, Some(desc)) => {
             let own = crate::resource::view_format(*r as crate::object::This).unwrap_or(0);
-            (desc[1], if desc[0] != 0 { desc[0] } else { own }, desc[2])
+            (*r != 0, desc[1], if desc[0] != 0 { desc[0] } else { own }, desc[2])
         }
         View::Placed(false, resource, desc) if resource[0] != 1 => {
-            (desc[1], if desc[0] != 0 { desc[0] } else { resource[8] }, desc[2])
+            let address = u64::from(desc[10]) | (u64::from(desc[11]) << 32);
+            (address != 0, desc[1], if desc[0] != 0 { desc[0] } else { resource[8] }, desc[2])
         }
-        _ => (0, 0, D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING),
+        _ => (false, 0, 0, D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING),
     };
     let Some(host) = host() else { return None };
-    if (dim == TEXTURE1D || dim == TEXTURE1D_ARRAY)
+    if has_backing
+        && (dim == TEXTURE1D || dim == TEXTURE1D_ARRAY)
         && is_1d_palette_format(crate::resource::pc_format(raw_fmt))
         && let Some(tex1d) = neutral_1d_texture(&host.device)
     {
@@ -10218,7 +10264,10 @@ fn neutral_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<&'static 
         crate::shows::wrote(at, Some(tex1d), "neutral1d");
         return Some(tex1d);
     }
-    let Some(texture) = (dim == TEXTURE2D).then(|| host.neutral_texture()).flatten() else {
+    let Some(texture) = neutral_stand_in_allowed(view)
+        .then(|| host.neutral_texture())
+        .flatten()
+    else {
         null_for(view, at);
         return None;
     };
@@ -12180,5 +12229,56 @@ mod tests {
             }
         }
         assert!(seen.into_iter().all(|v| v));
+    }
+
+    #[test]
+    fn neutral_stand_in_rejects_unplaced_null_resource_and_integer_views() {
+        use super::{View, is_integer_or_stencil_format, neutral_stand_in_allowed};
+        const TEXTURE2D: u32 = 4;
+        const TEXTURE2D_ARRAY: u32 = 5;
+
+        let placed = |is_buf: bool, addr: u64, fmt: u32, dim: u32| {
+            let mut r = [0u32; 14];
+            r[0] = if is_buf { 1 } else { 3 };
+            let mut d = [0u32; 16];
+            d[0] = fmt;
+            d[1] = dim;
+            d[10] = addr as u32;
+            d[11] = (addr >> 32) as u32;
+            View::Placed(false, r, d)
+        };
+        let shader = |resource: usize, fmt: u32, dim: u32| {
+            let mut d = [0u32; 10];
+            d[0] = fmt;
+            d[1] = dim;
+            View::Shader(resource, Some(d))
+        };
+
+        // Unplaced `addr == 0` mip slots (`tex_mip_slot_texture_create_unplaced`) -> null.
+        assert!(!neutral_stand_in_allowed(&placed(false, 0, 99, TEXTURE2D)));
+        assert!(!neutral_stand_in_allowed(&placed(false, 0, 83, TEXTURE2D)));
+        // Null-resource `Shader(0, _)` -> null.
+        assert!(!neutral_stand_in_allowed(&shader(0, 42, TEXTURE2D)));
+        assert!(!neutral_stand_in_allowed(&shader(0, 99, TEXTURE2D)));
+        // Integer / stencil formats -> typed null (never `R8G8B8A8_UNORM`).
+        assert!(is_integer_or_stencil_format(42)); // R32_UINT
+        assert!(is_integer_or_stencil_format(43)); // R32_SINT
+        assert!(is_integer_or_stencil_format(47)); // X24_TYPELESS_G8_UINT
+        assert!(is_integer_or_stencil_format(crate::resource::pc_format(120)));
+        assert!(!is_integer_or_stencil_format(99)); // BC7_SRGB
+        assert!(!is_integer_or_stencil_format(83)); // BC5
+        assert!(!is_integer_or_stencil_format(71)); // BC1
+        assert!(!is_integer_or_stencil_format(28)); // RGBA8_UNORM
+        assert!(!is_integer_or_stencil_format(10)); // RGBA16F
+        assert!(!is_integer_or_stencil_format(95)); // BC6H
+        assert!(!neutral_stand_in_allowed(&placed(false, 0x1000, 42, TEXTURE2D)));
+        assert!(!neutral_stand_in_allowed(&shader(0x1000, 42, TEXTURE2D)));
+        // Buffers and 2D arrays stay rejected.
+        assert!(!neutral_stand_in_allowed(&placed(true, 0x1000, 99, TEXTURE2D)));
+        assert!(!neutral_stand_in_allowed(&placed(false, 0x1000, 99, TEXTURE2D_ARRAY)));
+        // Live non-zero plain 2D color/normal views keep `0x80` mid-grey (#1818).
+        assert!(neutral_stand_in_allowed(&placed(false, 0x1000, 99, TEXTURE2D)));
+        assert!(neutral_stand_in_allowed(&placed(false, 0x1000, 83, TEXTURE2D)));
+        assert!(neutral_stand_in_allowed(&shader(0x1000, 99, TEXTURE2D)));
     }
 }
