@@ -4677,24 +4677,29 @@ pub fn on_warm_hold_ended(f: fn()) {
     let _ = WARM_HOLD_ENDED_CB.set(f);
 }
 
-fn preload_cache_requested(value: Option<&str>, wine: bool) -> bool {
+fn preload_cache_requested(value: Option<&str>, wine: bool, is_amd: bool) -> bool {
     if wine {
         return false;
     }
-    !matches!(
-        value.map(str::trim).map(str::to_ascii_lowercase).as_deref(),
-        Some("0" | "off" | "false" | "no")
-    )
+    match value.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        Some("0" | "off" | "false" | "no") => false,
+        Some("1" | "on" | "true" | "yes") => true,
+        // On AMD RDNA (with Windows Developer Mode enabled), `IMPLICIT_DRIVER_MANAGED`
+        // backs AMD's live DxCache ISA cache; disabling it collapses warmup >500x
+        // (~4s -> 36-60m). Keep default-ON on non-AMD (NVIDIA `DXCache`) where Windows
+        // `D3DSCache` holds the ISA, and honor explicit `=1`/`=0` overrides everywhere.
+        _ => !is_amd,
+    }
 }
 
 fn preload_cache_begin() {
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::core::Interface;
+    let Some(h) = crate::host::host() else { return };
     let value = std::env::var("LARP_PRELOAD_D3D_CACHE_OFF").ok();
-    if !preload_cache_requested(value.as_deref(), crate::host::on_wine()) {
+    if !preload_cache_requested(value.as_deref(), crate::host::on_wine(), h.is_amd()) {
         return;
     }
-    let Some(h) = crate::host::host() else { return };
     let Ok(device) = h.device.cast::<ID3D12Device9>() else {
         tracing::debug!("pipeline cache control unavailable: ID3D12Device9 missing");
         return;
@@ -10325,13 +10330,20 @@ mod tests {
     #[test]
     fn preload_cache_is_default_on_native_and_disabled_on_wine_or_zero() {
         for value in [None, Some(""), Some("1"), Some("true")] {
-            assert!(preload_cache_requested(value, false));
+            assert!(preload_cache_requested(value, false, false));
         }
         for value in [Some("0"), Some("off"), Some("false"), Some("no")] {
-            assert!(!preload_cache_requested(value, false));
+            assert!(!preload_cache_requested(value, false, false));
         }
-        assert!(!preload_cache_requested(None, true));
-        assert!(!preload_cache_requested(Some("1"), true));
+        // AMD RDNA defaults OFF (DxCache ISA cache), while explicit `=1` still overrides.
+        assert!(!preload_cache_requested(None, false, true));
+        assert!(!preload_cache_requested(Some(""), false, true));
+        assert!(!preload_cache_requested(Some("0"), false, true));
+        assert!(preload_cache_requested(Some("1"), false, true));
+        assert!(preload_cache_requested(Some("true"), false, true));
+        assert!(!preload_cache_requested(None, true, false));
+        assert!(!preload_cache_requested(Some("1"), true, false));
+        assert!(!preload_cache_requested(Some("1"), true, true));
     }
 
     #[test]

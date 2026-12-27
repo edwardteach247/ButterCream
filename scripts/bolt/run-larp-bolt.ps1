@@ -571,6 +571,9 @@ if (-not $BoltExe) {
     if (-not $targetRoot) {
         $targetRoot = Join-Path $repoRoot 'target'
     }
+    $boltSrcNewest = @(
+        Get-ChildItem -Path (Join-Path $repoRoot 'crates\larp-bolt\src'), (Join-Path $repoRoot 'crates\larp-titledb\src') -Recurse -File -Filter '*.rs' -ErrorAction SilentlyContinue
+    ) | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1
     $candidates = @(
         (Join-Path (Join-Path $targetRoot $BuildProfile) 'larp-bolt.exe'),
         (Join-Path (Join-Path $targetRoot 'release') 'larp-bolt.exe'),
@@ -578,8 +581,13 @@ if (-not $BoltExe) {
     )
     foreach ($cand in $candidates) {
         if (Test-Path -LiteralPath $cand -PathType Leaf) {
-            $BoltExe = $cand
-            break
+            $candTime = (Get-Item -LiteralPath $cand).LastWriteTimeUtc
+            if (-not $boltSrcNewest -or $candTime -ge $boltSrcNewest.LastWriteTimeUtc) {
+                $BoltExe = $cand
+                break
+            } else {
+                Write-Host "[larp-bolt] Ignoring stale $cand ($($candTime.ToString('u')) < $($boltSrcNewest.Name) $($boltSrcNewest.LastWriteTimeUtc.ToString('u')))"
+            }
         }
     }
     if (-not $BoltExe) {
