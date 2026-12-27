@@ -264,7 +264,7 @@ pub(crate) fn evict_disk_backed() {
                 freed_containers += n;
                 n_containers += 1;
                 if shader.counted {
-                    KEPT[1].fetch_sub(n, Relaxed);
+                    let _ = KEPT[1].try_update(Relaxed, Relaxed, |cur| Some(cur.saturating_sub(n)));
                 }
             }
         }
@@ -274,7 +274,7 @@ pub(crate) fn evict_disk_backed() {
                 freed_dxil += n;
                 n_dxil += 1;
                 if shader.counted {
-                    KEPT[3].fetch_sub(n, Relaxed);
+                    let _ = KEPT[3].try_update(Relaxed, Relaxed, |cur| Some(cur.saturating_sub(n)));
                 }
             }
         }
@@ -472,13 +472,21 @@ impl Translated {
 
     /// Single-flight BLAKE3-verified direct DXIL reload from the shader cache entry
     /// when resident bytes were evicted (`12-funk-larp e0e770e3`, `W9C-7`).
+    /// Charges reloaded code bytes into `KEPT[3]` BEFORE any later eviction refund
+    /// (`W22C-8`, `02-larpcity #1343`).
     #[allow(dead_code)]
     pub(crate) fn reload_verified_dxil(&self) -> Option<Arc<[u8]>> {
         if let Some(reload) = &self.reload {
             let key = std::ptr::from_ref(self) as usize;
             let loaded = coalesced_reload(key, || {
                 let bytes = crate::shader_cache::reload_dxil_at(&reload.path)?;
-                reload.matches(&bytes).then(|| Arc::<[u8]>::from(bytes))
+                if reload.matches(&bytes) {
+                    // Charge reloaded code before any subsequent eviction refund (`#1343`).
+                    charge_reloaded_dxil(bytes.len() as u64);
+                    Some(Arc::<[u8]>::from(bytes))
+                } else {
+                    None
+                }
             });
             if loaded.is_some() {
                 return loaded;
@@ -2427,6 +2435,28 @@ mod catalog;
 mod created;
 mod drivercomp;
 pub(crate) mod host;
+pub mod timeleft;
+
+/// Charges reloaded DXIL bytes into `KEPT[3]` before eviction refund (`W22C-8`, `#1343`).
+#[inline]
+pub(crate) fn charge_reloaded_dxil(bytes: u64) {
+    if bytes > 0 {
+        KEPT[3].fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Refunds evicted DXIL bytes from `KEPT[3]` saturating at zero (`W22C-8`, `#1343`).
+#[cfg_attr(not(test), allow(dead_code))]
+#[inline]
+pub(crate) fn refund_evicted_dxil(bytes: u64) {
+    if bytes > 0 {
+        let _ = KEPT[3].try_update(
+            std::sync::atomic::Ordering::Relaxed,
+            std::sync::atomic::Ordering::Relaxed,
+            |cur| Some(cur.saturating_sub(bytes)),
+        );
+    }
+}
 pub(crate) mod make;
 mod manifest;
 pub(crate) mod opening;
@@ -2795,5 +2825,14 @@ mod stream_tests {
         assert!(r.matches(b"DXBC-payload"));
         assert!(!r.matches(b"DXBC-payloaX"));
         assert!(!r.matches(b"DXBC"));
+    }
+
+    #[test]
+    fn charge_and_refund_reloaded_dxil_saturates_cleanly() {
+        let before = super::KEPT[3].load(std::sync::atomic::Ordering::Relaxed);
+        super::charge_reloaded_dxil(4096);
+        assert_eq!(super::KEPT[3].load(std::sync::atomic::Ordering::Relaxed), before + 4096);
+        super::refund_evicted_dxil(4096);
+        assert_eq!(super::KEPT[3].load(std::sync::atomic::Ordering::Relaxed), before);
     }
 }

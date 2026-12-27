@@ -5103,6 +5103,116 @@ fn take_stale_live<T>(
     kept.take()
 }
 
+/// `W22A-13(a)` (`02-larpcity #1452`): Intel Battlemage (Arc B-series) requires
+/// raw byte-address UAVs (`DXGI_FORMAT_R32_TYPELESS` + `D3D12_BUFFER_UAV_FLAG_RAW`)
+/// for the 21 RT material counters.
+#[allow(dead_code)]
+pub(crate) const RT_MATERIAL_COUNTER_COUNT: u32 = 21;
+#[allow(dead_code)]
+pub(crate) const RT_MATERIAL_COUNTER_BYTES: u32 = RT_MATERIAL_COUNTER_COUNT * 4;
+
+#[inline]
+#[allow(dead_code)]
+pub(crate) const fn needs_raw_rt_counter_uav(vendor_id: u32, device_id: u32) -> bool {
+    vendor_id == 0x8086 && ((device_id & 0xFF00) == 0xE200 || (device_id & 0xFF00) == 0x6400)
+}
+
+/// `W23C-4(b)` (`02-larpcity #1319`): idle age and per-second cap for retiring
+/// stale 4 MiB RT live-table pages on any over-target GPU.
+const LIVE_CHUNK_IDLE_RETIRE_MS: u64 = 5_000;
+const LIVE_CHUNK_MAX_RETIRE_PER_SEC: usize = 16;
+
+struct LiveChunkIdleState {
+    last_lookup_ms: std::collections::BTreeMap<u64, u64>,
+    last_retire_sec_ms: u64,
+    retired_this_sec: usize,
+}
+
+impl LiveChunkIdleState {
+    const fn new() -> Self {
+        Self {
+            last_lookup_ms: std::collections::BTreeMap::new(),
+            last_retire_sec_ms: 0,
+            retired_this_sec: 0,
+        }
+    }
+}
+
+static LIVE_CHUNK_IDLE: Mutex<LiveChunkIdleState> = Mutex::new(LiveChunkIdleState::new());
+
+/// Selects up to `max_retire` chunk keys whose `last_lookup_ms` is at least
+/// `idle_ms` older than `now_ms`, oldest first (`W23C-4(b)`, `#1319`).
+fn select_stale_live_chunks(
+    ages: &std::collections::BTreeMap<u64, u64>,
+    now_ms: u64,
+    idle_ms: u64,
+    max_retire: usize,
+) -> Vec<u64> {
+    if max_retire == 0 {
+        return Vec::new();
+    }
+    let mut stale: Vec<(u64, u64)> = ages
+        .iter()
+        .filter(|&(_, &last)| now_ms.saturating_sub(last) >= idle_ms)
+        .map(|(&k, &last)| (last, k))
+        .collect();
+    stale.sort_unstable();
+    stale.into_iter().take(max_retire).map(|(_, k)| k).collect()
+}
+
+/// Retires up to 16 stale 4 MiB `LIVE_CHUNKS` pages per second after 5 s idle
+/// on any GPU above its VRAM target (`W23C-4(b)`, `02-larpcity #1319`).
+fn retire_stale_live_chunks(now_ms: u64, over_target: bool) {
+    if !over_target {
+        return;
+    }
+    let keys_to_drop = {
+        let Ok(mut idle) = LIVE_CHUNK_IDLE.try_lock() else { return };
+        if now_ms.saturating_sub(idle.last_retire_sec_ms) >= 1_000 {
+            idle.last_retire_sec_ms = now_ms;
+            idle.retired_this_sec = 0;
+        }
+        let budget = LIVE_CHUNK_MAX_RETIRE_PER_SEC.saturating_sub(idle.retired_this_sec);
+        if budget == 0 {
+            return;
+        }
+        let Ok(chunks) = LIVE_CHUNKS.try_lock() else { return };
+        if chunks.is_empty() {
+            idle.last_lookup_ms.clear();
+            return;
+        }
+        for &k in chunks.keys() {
+            idle.last_lookup_ms.entry(k).or_insert(now_ms);
+        }
+        idle.last_lookup_ms.retain(|k, _| chunks.contains_key(k));
+        let keys = select_stale_live_chunks(&idle.last_lookup_ms, now_ms, LIVE_CHUNK_IDLE_RETIRE_MS, budget);
+        for &k in &keys {
+            idle.last_lookup_ms.remove(&k);
+        }
+        idle.retired_this_sec = idle.retired_this_sec.saturating_add(keys.len());
+        keys
+    };
+    if keys_to_drop.is_empty() {
+        return;
+    }
+    let mut evicted = Vec::with_capacity(keys_to_drop.len());
+    {
+        let mut chunks = LIVE_CHUNKS.lock().unwrap_or_else(|e| e.into_inner());
+        for k in keys_to_drop {
+            if let Some(c) = chunks.remove(&k) {
+                evicted.push(c);
+            }
+        }
+    }
+    if !evicted.is_empty() {
+        tracing::info!(
+            pages = evicted.len(),
+            "host ray tracing: retired stale 4 MiB live-table pages under VRAM pressure (W23C-4b)"
+        );
+        crate::host::retire_as(crate::host::Retiring::RtStructure, 0, evicted);
+    }
+}
+
 /// Retires a stale cached [`Live`] snapshot outside `LIVE`'s lock once per host sweep
 /// (`W11C-7j`, `01-vodka 658fe2e`). Standing top levels and recordings retain their own `Arc`s.
 #[allow(dead_code)]
@@ -5114,6 +5224,7 @@ pub(crate) fn trim_live_tables() {
     if let Ok(mut cache) = LIVE_HASH_CACHE.try_lock() {
         cache.last_gpu = None;
     }
+    retire_stale_live_chunks(crate::host::now_ms(), crate::cardmem::over_target());
 }
 
 /// The bottom levels alive now ([`Live`]): the one made last while no bottom level changed
@@ -14817,7 +14928,8 @@ fn record_jobs(
                     });
                 }
             }
-            let sanitize = u32::from(rt_sanitize());
+            let amd_zero_fill = if host().is_some_and(crate::host::Host::is_amd) { 2u32 } else { 0u32 };
+            let sanitize = u32::from(rt_sanitize()) | amd_zero_fill;
             sc.pos_specs.clear();
             let mut pos_vertices = 0u64;
             for job in jobs.iter_mut() {
@@ -14937,7 +15049,8 @@ fn record_jobs(
                     }
                     // SAFETY: an open list, live buffers (the copy is held by the list).
                     unsafe {
-                        let constants = [vertices, stride, bias as u32, u32::from(rt_sanitize())];
+                        let amd_zero_fill = if host().is_some_and(crate::host::Host::is_amd) { 2u32 } else { 0u32 };
+                        let constants = [vertices, stride, bias as u32, u32::from(rt_sanitize()) | amd_zero_fill];
                         l.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
                         l.list.SetComputeRootShaderResourceView(1, source);
                         l.list.SetComputeRootUnorderedAccessView(2, base + at);
@@ -18802,14 +18915,16 @@ void main(uint3 id : SV_DispatchThreadID) {
     float3 o = head.w == 0u ? p.zyx : (head.w == 1u ? p.yzx : p);
     uint3 u = asuint(o);
     // Always make non-finite positions (NaN/Inf exponent bits all-ones) inactive per D3D12
-    // spec (`42-yotikz` `08eba51` RDNA 4 BVH hang fix); when `sanitize != 0u`, also clamp
-    // out-of-range coordinates past 1e10.
+    // spec (`42-yotikz` `08eba51` RDNA 4 BVH hang fix). On AMD updatable BLAS (`sanitize & 2u`,
+    // `W22A-13(b)` / `02-larpcity #1417`), emit zero-fill (`0, 0, 0`) instead of quiet NaN so
+    // refits/updates never poison BVH bounds. When `sanitize & 1u != 0u`, clamp coords past 1e10.
+    bool zero_fill = (sanitize & 2u) != 0u;
     if (any((u & 0x7F800000u) == 0x7F800000u)) {
-        u = uint3(0x7FC00000u, 0u, 0u);
-    } else if (sanitize != 0u) {
+        u = zero_fill ? uint3(0u, 0u, 0u) : uint3(0x7FC00000u, 0u, 0u);
+    } else if ((sanitize & 1u) != 0u) {
         uint3 m = u & 0x7FFFFFFFu;
         if (m.x > 0x501502F9u || m.y > 0x501502F9u || m.z > 0x501502F9u) {
-            u = uint3(0x7FC00000u, 0x7FC00000u, 0x7FC00000u);
+            u = zero_fill ? uint3(0u, 0u, 0u) : uint3(0x7FC00000u, 0x7FC00000u, 0x7FC00000u);
         }
     }
     outb.Store3(12u * v, u);
@@ -21422,6 +21537,27 @@ mod live_parts_tests {
         // `structure_updatable` gates `ALLOW_UPDATE` on the absence of quantized positions.
         assert!(structure_updatable(0x01, false));
         assert!(structure_updatable(0x21, false));
+        // W22A-13(a): Battlemage raw byte-address UAV predicate for 21 RT material counters.
+        assert!(super::needs_raw_rt_counter_uav(0x8086, 0xE20B));
+        assert!(super::needs_raw_rt_counter_uav(0x8086, 0x6400));
+        assert!(!super::needs_raw_rt_counter_uav(0x8086, 0x56A0)); // Alchemist
+        assert!(!super::needs_raw_rt_counter_uav(0x10DE, 0xE20B)); // NVIDIA
+        assert_eq!(super::RT_MATERIAL_COUNTER_BYTES, 84);
+        // W22A-13(b): POSITIONS FXC shader supports zero-fill without SM6 isfinite().
+        assert!(super::POSITIONS.contains("zero_fill ? uint3(0u, 0u, 0u)"));
+        assert!(!super::POSITIONS.contains("isfinite("));
+        // W23C-4(b): select at most 16 stale 4 MiB live-table pages oldest-first after 5 s idle.
+        let mut ages = std::collections::BTreeMap::new();
+        for i in 0u64..20 {
+            ages.insert(i, 1_000 + i * 10);
+        }
+        ages.insert(99, 5_500);
+        assert!(super::select_stale_live_chunks(&ages, 5_999, super::LIVE_CHUNK_IDLE_RETIRE_MS, 16).is_empty());
+        let picked = super::select_stale_live_chunks(&ages, 7_000, super::LIVE_CHUNK_IDLE_RETIRE_MS, 16);
+        assert_eq!(picked.len(), 16);
+        assert_eq!(picked[0], 0);
+        assert_eq!(picked[15], 15);
+        assert!(!picked.contains(&99));
         assert!(!structure_updatable(0x01, true));
         assert!(!structure_updatable(0x21, true));
         assert!(!structure_updatable(0x00, false));

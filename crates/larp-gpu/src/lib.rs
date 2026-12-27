@@ -224,6 +224,7 @@ pub mod planes;
 mod stall;
 pub mod streamed;
 pub mod tablefill;
+pub mod t2_depth_upscale;
 mod vmcalls;
 mod watch;
 mod watchdog;

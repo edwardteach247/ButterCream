@@ -887,11 +887,206 @@ impl Live {
     }
 }
 
+/// `W23C-2` (`02-larpcity #1365/#1530/#1541`): unsubmitted closed-list retirement
+/// thresholds (`10s / 300f` normal, `2s / 30f` when card memory is full).
+#[allow(dead_code)]
+pub(crate) const ABANDON_NORMAL_MS: u64 = 10_000;
+#[allow(dead_code)]
+pub(crate) const ABANDON_NORMAL_FRAMES: u64 = 300;
+#[allow(dead_code)]
+pub(crate) const ABANDON_FULL_MS: u64 = 2_000;
+#[allow(dead_code)]
+pub(crate) const ABANDON_FULL_FRAMES: u64 = 30;
+
+/// Kill-switch for unsubmitted closed-list retirement (`LARP_GIVE_UP_LISTS=0`).
+#[allow(dead_code)]
+pub(crate) fn give_up_lists_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_GIVE_UP_LISTS")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
+}
+
+/// Separate log-spam caps (`02-larpcity #1541`) so abandoned lists never mask
+/// still-live pinned lists holding back VRAM.
+#[allow(dead_code)]
+static ABANDONED_LISTS_LOGGED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+#[allow(dead_code)]
+static PINNED_HOLD_LOGGED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+#[allow(dead_code)]
+const HOLD_LOG_CAP: usize = 16;
+
+/// Metadata tracked for an active serial eligible for `W23C-2` closed-list retirement.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ClosedListMeta {
+    pub(crate) closed_at_ms: u64,
+    pub(crate) closed_at_frame: u64,
+    /// True when the list recorded RT builds/compacts or upscaler init (`HostList::rely`).
+    pub(crate) pinned: bool,
+}
+
+/// Pure retirement predicate for a closed unsubmitted list (`W23C-2`, `#1365/#1530`).
+#[allow(dead_code)]
+#[inline]
+pub(crate) const fn should_abandon_closed_list(
+    enabled: bool,
+    meta: ClosedListMeta,
+    now_ms: u64,
+    now_frame: u64,
+    full_vram: bool,
+) -> bool {
+    if !enabled || meta.pinned {
+        return false;
+    }
+    let (age_limit, frame_limit) = if full_vram {
+        (ABANDON_FULL_MS, ABANDON_FULL_FRAMES)
+    } else {
+        (ABANDON_NORMAL_MS, ABANDON_NORMAL_FRAMES)
+    };
+    now_ms.saturating_sub(meta.closed_at_ms) >= age_limit
+        && now_frame.saturating_sub(meta.closed_at_frame) >= frame_limit
+}
+
+/// Deferred ordering-slot wrapper (`W23C-2`, `#1365`): avoids acquiring an
+/// `ORDER` serial on empty/wait-only lists until the first call that touches memory.
+#[allow(dead_code)]
+#[derive(Default)]
+pub(crate) struct DeferredSlot {
+    live: Live,
+    pinned: bool,
+}
+
+#[allow(dead_code)]
+impl DeferredSlot {
+    #[inline]
+    pub(crate) fn touch_memory(&mut self) -> u64 {
+        self.live.begin()
+    }
+
+    #[inline]
+    pub(crate) fn pin(&mut self) {
+        self.pinned = true;
+    }
+
+    #[inline]
+    pub(crate) fn is_pinned(&self) -> bool {
+        self.pinned
+    }
+
+    #[inline]
+    pub(crate) fn serial(&self) -> u64 {
+        self.live.serial()
+    }
+
+    #[inline]
+    pub(crate) fn mark_closed(&mut self, now_ms: u64, now_frame: u64) {
+        let serial = self.live.serial();
+        if serial == 0 {
+            return;
+        }
+        mark_list_closed(serial, now_ms, now_frame, self.pinned);
+    }
+
+    #[inline]
+    pub(crate) fn end(&mut self) {
+        self.live.end();
+        self.pinned = false;
+    }
+}
+
+static CLOSED_LISTS: Mutex<Vec<(u64, ClosedListMeta)>> = Mutex::new(Vec::new());
+
+/// Records that live serial `serial` was closed without yet being submitted (`W23C-2`).
+#[allow(dead_code)]
+pub(crate) fn mark_list_closed(serial: u64, now_ms: u64, now_frame: u64, pinned: bool) {
+    if serial == 0 {
+        return;
+    }
+    let mut closed = CLOSED_LISTS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, meta)) = closed.iter_mut().find(|(s, _)| *s == serial) {
+        meta.closed_at_ms = now_ms;
+        meta.closed_at_frame = now_frame;
+        meta.pinned |= pinned;
+    } else {
+        closed.push((
+            serial,
+            ClosedListMeta {
+                closed_at_ms: now_ms,
+                closed_at_frame: now_frame,
+                pinned,
+            },
+        ));
+    }
+}
+
+/// Retires any expired, unpinned closed lists holding back `ORDER.ended` (`W23C-2`).
+/// Returns the abandoned serials so the coordinator (`host.rs`) can mark those
+/// title lists for replay-on-submit or drop-and-store.
+#[allow(dead_code)]
+pub(crate) fn abandon_expired_closed_lists(now_ms: u64, now_frame: u64, full_vram: bool) -> Vec<u64> {
+    let enabled = give_up_lists_enabled();
+    let (abandoned, ready) = {
+        let mut closed = CLOSED_LISTS.lock().unwrap_or_else(|e| e.into_inner());
+        if closed.is_empty() {
+            return Vec::new();
+        }
+        let mut drop_serials = Vec::new();
+        let mut keep = Vec::with_capacity(closed.len());
+        for (serial, meta) in closed.drain(..) {
+            if should_abandon_closed_list(enabled, meta, now_ms, now_frame, full_vram) {
+                drop_serials.push(serial);
+            } else {
+                if meta.pinned
+                    && now_ms.saturating_sub(meta.closed_at_ms) >= ABANDON_NORMAL_MS
+                    && PINNED_HOLD_LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < HOLD_LOG_CAP
+                {
+                    tracing::warn!(
+                        serial,
+                        age_ms = now_ms.saturating_sub(meta.closed_at_ms),
+                        "stage: pinned closed list still holding ordering slot"
+                    );
+                }
+                keep.push((serial, meta));
+            }
+        }
+        *closed = keep;
+        if drop_serials.is_empty() {
+            return Vec::new();
+        }
+        let mut order = ORDER.lock().unwrap_or_else(|e| e.into_inner());
+        for &serial in &drop_serials {
+            order.live.remove(&serial);
+        }
+        let ready = order.ready();
+        (drop_serials, ready)
+    };
+    let_go(ready);
+    for &serial in &abandoned {
+        if ABANDONED_LISTS_LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < HOLD_LOG_CAP {
+            tracing::warn!(
+                serial,
+                full_vram,
+                "stage: abandoned unsubmitted closed list holding freed VRAM (LARP_GIVE_UP_LISTS)"
+            );
+        }
+    }
+    abandoned
+}
+
 /// Ends a batch of detached [`Live`] serials under a single `ORDER` lock and
 /// drops any newly ready staged views outside the lock.
 pub(crate) fn end_live_batch(serials: &[u64]) {
     if serials.is_empty() {
         return;
+    }
+    {
+        let mut closed = CLOSED_LISTS.lock().unwrap_or_else(|e| e.into_inner());
+        if !closed.is_empty() {
+            closed.retain(|(s, _)| !serials.contains(s));
+        }
     }
     let ready = {
         let mut order = ORDER.lock().unwrap_or_else(|e| e.into_inner());
@@ -7412,5 +7607,24 @@ mod ranged_tests {
         let (ref_got, ref_def) = finish_take_ctx_ref_defer(&r_gone, &live, &ctx, &QuickHint::None);
         assert!(ref_def.is_none());
         assert!(matches!(ref_got, Got::Gone));
+    }
+
+    #[test]
+    fn closed_list_retirement_honors_normal_full_and_pinned_guards() {
+        let meta = super::ClosedListMeta {
+            closed_at_ms: 1_000,
+            closed_at_frame: 100,
+            pinned: false,
+        };
+        assert!(!super::should_abandon_closed_list(true, meta, 10_999, 400, false));
+        assert!(!super::should_abandon_closed_list(true, meta, 11_000, 399, false));
+        assert!(super::should_abandon_closed_list(true, meta, 11_000, 400, false));
+        // Full VRAM drops to 2s / 30f.
+        assert!(!super::should_abandon_closed_list(true, meta, 2_999, 130, true));
+        assert!(super::should_abandon_closed_list(true, meta, 3_000, 130, true));
+        // Kill-switch or pinned RT/upscaler list never retires.
+        assert!(!super::should_abandon_closed_list(false, meta, 99_999, 99_999, true));
+        let pinned = super::ClosedListMeta { pinned: true, ..meta };
+        assert!(!super::should_abandon_closed_list(true, pinned, 99_999, 99_999, true));
     }
 }

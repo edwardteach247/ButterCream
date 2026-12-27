@@ -331,6 +331,54 @@ pub(crate) fn rt_tile_kind() -> Kind {
     }
 }
 
+/// Lean `< 10 GiB` RT small-buffer heap policy (`W22C-6`, `02-larpcity 60298999b` `#1422`):
+/// pieces `<= 4 MiB` on `< 10 GiB` GPUs use `8 MiB` heaps instead of pinning `32/128 MiB`
+/// blocks. Override with `LARP_RT_SMALL_HEAPS=0|1`.
+const RAYS_SMALL_CARD: u64 = 10 << 30;
+const RAYS_HEAP: u64 = 8 << 20;
+const RAYS_MOST: u64 = RAYS_HEAP / 2;
+#[cfg_attr(not(test), allow(dead_code))]
+const RAYS_SPARES: usize = (HEAP_SMALL / RAYS_HEAP) as usize;
+
+#[inline]
+const fn rays_heaps_for(asked: Option<bool>, dedicated: u64) -> bool {
+    match asked {
+        Some(v) => v,
+        None => dedicated != 0 && dedicated < RAYS_SMALL_CARD,
+    }
+}
+
+/// True when `< 10 GiB` RT small-buffer heaps (`<= 4 MiB` into `8 MiB` heaps)
+/// are active (`W22C-6`, `02-larpcity #1422`).
+#[allow(dead_code)]
+pub(crate) fn rt_small_heaps_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    let asked = parse_env_tristate(std::env::var("LARP_RT_SMALL_HEAPS").ok().as_deref());
+    let Some(figures) = crate::cardmem::cached_figures() else {
+        return rays_heaps_for(asked, 0);
+    };
+    *ON.get_or_init(|| rays_heaps_for(asked, figures.budget))
+}
+
+/// Attempts allocation from the dedicated small RT heap pool first when
+/// `small` is enabled and `pool == Pool::RayTracing` and `len <= RAYS_MOST`.
+#[cfg_attr(not(test), allow(dead_code))]
+fn take_rays_first<T>(
+    kind: Kind,
+    pool: crate::hostmem::Pool,
+    len: u64,
+    small: bool,
+    mut take: impl FnMut(Kind) -> Option<T>,
+) -> Option<(Kind, T)> {
+    if small && kind == Kind::Card && pool == crate::hostmem::Pool::RayTracing && len <= RAYS_MOST {
+        if let Some(got) = take(Kind::CardTilesFixed) {
+            return Some((Kind::CardTilesFixed, got));
+        }
+    }
+    take(kind).map(|got| (kind, got))
+}
+
+#[cfg(test)]
 #[inline]
 const fn heap_size_for_tier_ex(
     kind: usize,
@@ -3538,5 +3586,24 @@ mod tests {
         assert!(card_heap_bytes_for(false, false, None) <= 64 * MIB);
         // Explicit LARP_TEXTILES_HEAP_MB=4 overrides fine arena cleanly.
         assert_eq!(fine_tile_pool_heap_bytes_for(12 * GIB, 32 * MIB, Some(4)), 4 * MIB);
+
+        // W22C-6 (#1422): <10 GiB RT small-buffer heaps cover <= 4 MiB RT pieces cleanly.
+        assert!(rays_heaps_for(None, 8 * GIB));
+        assert!(rays_heaps_for(None, 9 * GIB));
+        assert!(!rays_heaps_for(None, 10 * GIB));
+        assert!(!rays_heaps_for(None, 12 * GIB));
+        assert!(!rays_heaps_for(None, 0));
+        assert!(rays_heaps_for(Some(true), 16 * GIB));
+        assert!(!rays_heaps_for(Some(false), 6 * GIB));
+        assert_eq!(RAYS_HEAP, 8 * MIB);
+        assert_eq!(RAYS_MOST, 4 * MIB);
+        assert_eq!(RAYS_SPARES, 4);
+
+        let rt_pick = take_rays_first(Kind::Card, crate::hostmem::Pool::RayTracing, 2 * MIB, true, |k| Some(k));
+        assert_eq!(rt_pick, Some((Kind::CardTilesFixed, Kind::CardTilesFixed)));
+        let rt_big = take_rays_first(Kind::Card, crate::hostmem::Pool::RayTracing, 8 * MIB, true, |k| Some(k));
+        assert_eq!(rt_big, Some((Kind::Card, Kind::Card)));
+        let non_rt = take_rays_first(Kind::Card, crate::hostmem::Pool::Geometry, 2 * MIB, true, |k| Some(k));
+        assert_eq!(non_rt, Some((Kind::Card, Kind::Card)));
     }
 }

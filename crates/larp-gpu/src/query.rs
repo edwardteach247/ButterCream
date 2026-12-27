@@ -819,6 +819,19 @@ pub(crate) fn report(frames: f64) {
     );
 }
 
+/// Resets query slots belonging to an abandoned unsubmitted list to [`OLD`]
+/// (visible) so no title occlusion test reads a stuck/hidden count (`W23C-2`,
+/// `02-larpcity #1530`).
+#[allow(dead_code)]
+pub(crate) fn abandon_answers(answers: &Answers, indices: &[u32]) {
+    for &index in indices {
+        if let Some(slot) = answers.words.get(index as usize) {
+            slot[0].store(OLD, Ordering::Release);
+            slot[1].store(0, Ordering::Release);
+        }
+    }
+}
+
 #[cfg(test)]
 mod spare_tests {
     use super::{Spares, take_spare};

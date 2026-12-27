@@ -5118,6 +5118,17 @@ fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
         return;
     };
     let bytes = blob.len() as u64;
+    // W23C-5(b) (11-larp-rtx e321a01a): publish the finished PSO blob in memory
+    // BEFORE waiting up to 5 s for bounded async disk-writer queue space so
+    // foreground draws never stall behind a full cache-writer queue.
+    let earlier = {
+        let mut pending = store.pending.lock().unwrap_or_else(|e| e.into_inner());
+        let earlier = pending.insert(name.to_owned(), blob.clone());
+        if earlier.is_none() {
+            store.pending_count.fetch_add(1, Release);
+        }
+        earlier
+    };
     let offline = OFFLINE.load(Relaxed);
     let cap = queue_bytes_cap();
     let acquired = if offline || WAITS_FOR_ROOM.get() {
@@ -5128,12 +5139,19 @@ fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
     };
     if !acquired {
         WRITER_SKIPPED.fetch_add(1, Relaxed);
+        // Keep the published blob in memory if no writer slot is available?
+        // Roll back only if this job was never replaced by a newer entry so
+        // `store.pending` doesn't grow unboundedly when disk saving is dropped.
+        let mut pending = store.pending.lock().unwrap_or_else(|e| e.into_inner());
+        if pending.get(name).is_some_and(|entry| Arc::ptr_eq(entry, &blob)) {
+            if let Some(earlier) = earlier {
+                pending.insert(name.to_owned(), earlier);
+            } else {
+                pending.remove(name);
+                store.pending_count.fetch_sub(1, Release);
+            }
+        }
         return;
-    }
-    let mut pending = store.pending.lock().unwrap_or_else(|e| e.into_inner());
-    let earlier = pending.insert(name.to_owned(), blob.clone());
-    if earlier.is_none() {
-        store.pending_count.fetch_add(1, Release);
     }
     COUNTS.queue_peak.fetch_max(COUNTS.queue.fetch_add(1, Relaxed) + 1, Relaxed);
     if !send(Job::Entry {
@@ -5142,14 +5160,17 @@ fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
         pending: store.pending.clone(),
         pending_count: store.pending_count.clone(),
         name: name.to_owned(),
-        blob,
+        blob: blob.clone(),
         replace,
     }) {
-        if let Some(earlier) = earlier {
-            pending.insert(name.to_owned(), earlier);
-        } else {
-            pending.remove(name);
-            store.pending_count.fetch_sub(1, Release);
+        let mut pending = store.pending.lock().unwrap_or_else(|e| e.into_inner());
+        if pending.get(name).is_some_and(|entry| Arc::ptr_eq(entry, &blob)) {
+            if let Some(earlier) = earlier {
+                pending.insert(name.to_owned(), earlier);
+            } else {
+                pending.remove(name);
+                store.pending_count.fetch_sub(1, Release);
+            }
         }
         QUEUED_BYTES.release(bytes);
         WRITER_SKIPPED.fetch_add(1, Relaxed);
