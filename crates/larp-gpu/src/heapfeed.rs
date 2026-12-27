@@ -3688,19 +3688,19 @@ pub fn written(address: usize, len: usize, event: Event) {
 }
 
 /// Universal OS-independent single-pass AVX2 64B-line diff-against-shadow for
-/// large (`>= 4 MiB`) `Event::WriteBack` (`LASTING` / `gpupool`) flushes.
+/// large (`>= 8 MiB`, non-Frame-Heap) `Event::WriteBack` (`LASTING` / `gpupool`) flushes.
 /// Works identically across `MapViewOfFile3` section views, `MEM_LARGE_PAGES`,
 /// AWE, ReBAR, and non-ReBAR GPUs without `GetWriteWatch` or `clwb` reliance.
 mod lasting_diff {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Mutex, OnceLock};
 
-    pub(super) const MIN_BYTES: usize = 4 << 20;
+    pub(super) const MIN_BYTES: usize = 8 << 20;
     const CHUNK_BYTES: usize = 16 << 10;
     const LINE_BYTES: usize = 64;
     const MERGE_GAP: usize = 256;
-    const SLOTS: usize = 16;
-    const MAX_SHADOW_BYTES: usize = 128 << 20;
+    const SLOTS: usize = 4;
+    const MAX_SHADOW_BYTES: usize = 64 << 20;
     const COLLAPSE_THRESHOLD: u32 = 3;
     const BYPASS_CALLS: u64 = 32;
     const MAX_LOGGED_RANGES: usize = 24;
@@ -3829,8 +3829,8 @@ mod lasting_diff {
     static LOCK: Mutex<()> = Mutex::new(());
     static STATE: Mutex<Cache> = Mutex::new(Cache::new());
     // `[calls, full_seeds, empty_skips, diff_us_sum, skipped_bytes, sent_bytes,
-    //   spans_sum, dirty_bytes_sum, evicts, collapses, bypassed, cold_new]`
-    static STATS: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
+    //   spans_sum, dirty_bytes_sum, evicts, collapses, bypassed, cold_new, read_us_sum, cmp_us_sum]`
+    static STATS: [AtomicU64; 14] = [const { AtomicU64::new(0) }; 14];
 
     pub(super) struct DiffPlan {
         pub(super) spans: Vec<(usize, usize)>,
@@ -3841,6 +3841,8 @@ mod lasting_diff {
         pub(super) sent_bytes: usize,
         pub(super) dirty_bytes: usize,
         pub(super) diff_us: u64,
+        pub(super) read_us: u64,
+        pub(super) cmp_us: u64,
         pub(super) from: usize,
         pub(super) to: usize,
         pub(super) collapsed: bool,
@@ -3970,6 +3972,7 @@ mod lasting_diff {
             return None;
         }
         let t0 = std::time::Instant::now();
+        let mut read_ns = 0u64;
         let mut buf = AlignedChunk([0u8; CHUNK_BYTES]);
         let mut spans: Vec<(usize, usize)> = Vec::new();
         let mut line_updates: Vec<(usize, [u8; LINE_BYTES])> = Vec::new();
@@ -3980,9 +3983,11 @@ mod lasting_diff {
         while off < len {
             let chunk_len = (len - off).min(CHUNK_BYTES);
             let dst = &mut buf.0[..chunk_len];
+            let tr = std::time::Instant::now();
             if !read_chunk(from + off, dst) {
                 return None;
             }
+            read_ns = read_ns.saturating_add(tr.elapsed().as_nanos() as u64);
             let sh = &shadow[off..off + chunk_len];
             let full_lines = chunk_len / LINE_BYTES;
             let collapsed = {
@@ -4032,6 +4037,8 @@ mod lasting_diff {
                 }
             };
             if collapsed {
+                let diff_us = t0.elapsed().as_micros() as u64;
+                let read_us = read_ns / 1000;
                 return Some(DiffPlan {
                     spans: vec![(from, to)],
                     full_seed: None,
@@ -4040,7 +4047,9 @@ mod lasting_diff {
                     total_bytes: len,
                     sent_bytes: len,
                     dirty_bytes,
-                    diff_us: t0.elapsed().as_micros() as u64,
+                    diff_us,
+                    read_us,
+                    cmp_us: diff_us.saturating_sub(read_us),
                     from,
                     to,
                     collapsed: true,
@@ -4054,6 +4063,8 @@ mod lasting_diff {
                 if cur != old {
                     dirty_bytes += cur.len();
                     if dirty_bytes > collapse_at {
+                        let diff_us = t0.elapsed().as_micros() as u64;
+                        let read_us = read_ns / 1000;
                         return Some(DiffPlan {
                             spans: vec![(from, to)],
                             full_seed: None,
@@ -4062,7 +4073,9 @@ mod lasting_diff {
                             total_bytes: len,
                             sent_bytes: len,
                             dirty_bytes,
-                            diff_us: t0.elapsed().as_micros() as u64,
+                            diff_us,
+                            read_us,
+                            cmp_us: diff_us.saturating_sub(read_us),
                             from,
                             to,
                             collapsed: true,
@@ -4076,6 +4089,8 @@ mod lasting_diff {
             off += chunk_len;
         }
         let sent_bytes: usize = spans.iter().map(|&(a, b)| b - a).sum();
+        let diff_us = t0.elapsed().as_micros() as u64;
+        let read_us = read_ns / 1000;
         Some(DiffPlan {
             spans,
             full_seed: None,
@@ -4084,7 +4099,9 @@ mod lasting_diff {
             total_bytes: len,
             sent_bytes,
             dirty_bytes,
-            diff_us: t0.elapsed().as_micros() as u64,
+            diff_us,
+            read_us,
+            cmp_us: diff_us.saturating_sub(read_us),
             from,
             to,
             collapsed: false,
@@ -4184,6 +4201,7 @@ mod lasting_diff {
             }
             off += step;
         }
+        let seed_us = t0.elapsed().as_micros() as u64;
         let plan = DiffPlan {
             spans: vec![(from, to)],
             full_seed: Some(seed),
@@ -4192,7 +4210,9 @@ mod lasting_diff {
             total_bytes: len,
             sent_bytes: len,
             dirty_bytes: len,
-            diff_us: t0.elapsed().as_micros() as u64,
+            diff_us: seed_us,
+            read_us: seed_us,
+            cmp_us: 0,
             from,
             to,
             collapsed: false,
@@ -4265,6 +4285,8 @@ mod lasting_diff {
         if is_cold_new {
             STATS[11].fetch_add(1, Ordering::Relaxed);
         }
+        STATS[12].fetch_add(plan.read_us, Ordering::Relaxed);
+        STATS[13].fetch_add(plan.cmp_us, Ordering::Relaxed);
         if calls % 600 == 0 {
             tracing::info!(
                 calls,
@@ -4275,6 +4297,8 @@ mod lasting_diff {
                 bypassed = STATS[10].load(Ordering::Relaxed),
                 cold_new = STATS[11].load(Ordering::Relaxed),
                 diff_ms_avg = format_args!("{:.2}", STATS[3].load(Ordering::Relaxed) as f64 / (calls as f64 * 1000.0)),
+                read_ms_avg = format_args!("{:.2}", STATS[12].load(Ordering::Relaxed) as f64 / (calls as f64 * 1000.0)),
+                cmp_ms_avg = format_args!("{:.2}", STATS[13].load(Ordering::Relaxed) as f64 / (calls as f64 * 1000.0)),
                 skipped_mb = format_args!("{:.1}", STATS[4].load(Ordering::Relaxed) as f64 / (1024.0 * 1024.0)),
                 sent_mb = format_args!("{:.1}", STATS[5].load(Ordering::Relaxed) as f64 / (1024.0 * 1024.0)),
                 spans_avg = format_args!("{:.1}", STATS[6].load(Ordering::Relaxed) as f64 / calls as f64),
@@ -4320,7 +4344,10 @@ fn written_fallback(address: usize, end: usize, len: usize, start: usize, stop: 
     if !has_direct && event == Event::WriteBack && len >= lasting_diff::MIN_BYTES && stop != 0 {
         let cfrom = address.max(start);
         let cto = end.min(stop);
-        if let Some((guard, plan)) = lasting_diff::acquire_and_diff(cfrom, cto) {
+        // Never shadow dynamic Frame Heaps (`FH1`/`FH2`, variable `to` every frame).
+        if FRAME_HEAPS.classify_fallback_domains(cfrom, cto, event) == COPY_MASK_OTHER
+            && let Some((guard, plan)) = lasting_diff::acquire_and_diff(cfrom, cto)
+        {
             if plan.spans.is_empty() {
                 lasting_diff::commit_plan(plan);
                 return;
