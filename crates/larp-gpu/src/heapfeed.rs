@@ -3882,8 +3882,10 @@ mod lasting_diff {
         }
     }
 
-    /// Scans an entire chunk in one `#[target_feature(enable = "avx2")]` frame so
-    /// LLVM emits ZERO per-line function calls and ZERO per-line `vzeroupper`s.
+    /// Scans an entire chunk in one `#[target_feature(enable = "avx2")]` frame,
+    /// processing 4 lines (256 B) per branch with software prefetching on `old_ptr`
+    /// (`shadow`) and aligned loads on `cur_ptr` (`AlignedChunk`), emitting ZERO
+    /// per-line calls and ZERO per-line `vzeroupper`s.
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2")]
     unsafe fn diff_chunk_avx2(
@@ -3898,29 +3900,89 @@ mod lasting_diff {
         line_updates: &mut Vec<(usize, [u8; LINE_BYTES])>,
     ) -> bool {
         use std::arch::x86_64::{
-            _mm256_loadu_si256, _mm256_or_si256, _mm256_testz_si256, _mm256_xor_si256,
+            _MM_HINT_T0, _mm_prefetch, _mm256_load_si256, _mm256_loadu_si256, _mm256_or_si256,
+            _mm256_testz_si256, _mm256_xor_si256,
         };
+        const PF_AHEAD: usize = 1024;
+        let total_bytes = full_lines * LINE_BYTES;
         let mut l = 0usize;
+        let mut push_dirty = |line_idx: usize| -> bool {
+            let ls = line_idx * LINE_BYTES;
+            *dirty_bytes += LINE_BYTES;
+            if *dirty_bytes > collapse_at {
+                return true;
+            }
+            let mut copy = [0u8; LINE_BYTES];
+            // SAFETY: `cur_ptr.add(ls)` holds `LINE_BYTES` valid readable bytes.
+            unsafe {
+                std::ptr::copy_nonoverlapping(cur_ptr.add(ls), copy.as_mut_ptr(), LINE_BYTES);
+            }
+            if line_updates.is_empty() {
+                line_updates.reserve(64);
+                spans.reserve(32);
+            }
+            line_updates.push((base_off + ls, copy));
+            push_merged_span(spans, from + base_off + ls, from + base_off + ls + LINE_BYTES);
+            false
+        };
+        while l + 4 <= full_lines {
+            let ls = l * LINE_BYTES;
+            if ls + PF_AHEAD + 192 < total_bytes {
+                // SAFETY: bounds checked above against `total_bytes`.
+                unsafe {
+                    _mm_prefetch::<_MM_HINT_T0>(old_ptr.add(ls + PF_AHEAD).cast::<i8>());
+                    _mm_prefetch::<_MM_HINT_T0>(old_ptr.add(ls + PF_AHEAD + 64).cast::<i8>());
+                    _mm_prefetch::<_MM_HINT_T0>(old_ptr.add(ls + PF_AHEAD + 128).cast::<i8>());
+                    _mm_prefetch::<_MM_HINT_T0>(old_ptr.add(ls + PF_AHEAD + 192).cast::<i8>());
+                }
+            }
+            // SAFETY: `cur_ptr` is 64B-aligned (`AlignedChunk`); both buffers cover `ls..ls+256`.
+            unsafe {
+                let d0 = _mm256_or_si256(
+                    _mm256_xor_si256(_mm256_load_si256(cur_ptr.add(ls).cast()), _mm256_loadu_si256(old_ptr.add(ls).cast())),
+                    _mm256_xor_si256(_mm256_load_si256(cur_ptr.add(ls + 32).cast()), _mm256_loadu_si256(old_ptr.add(ls + 32).cast())),
+                );
+                let d1 = _mm256_or_si256(
+                    _mm256_xor_si256(_mm256_load_si256(cur_ptr.add(ls + 64).cast()), _mm256_loadu_si256(old_ptr.add(ls + 64).cast())),
+                    _mm256_xor_si256(_mm256_load_si256(cur_ptr.add(ls + 96).cast()), _mm256_loadu_si256(old_ptr.add(ls + 96).cast())),
+                );
+                let d2 = _mm256_or_si256(
+                    _mm256_xor_si256(_mm256_load_si256(cur_ptr.add(ls + 128).cast()), _mm256_loadu_si256(old_ptr.add(ls + 128).cast())),
+                    _mm256_xor_si256(_mm256_load_si256(cur_ptr.add(ls + 160).cast()), _mm256_loadu_si256(old_ptr.add(ls + 160).cast())),
+                );
+                let d3 = _mm256_or_si256(
+                    _mm256_xor_si256(_mm256_load_si256(cur_ptr.add(ls + 192).cast()), _mm256_loadu_si256(old_ptr.add(ls + 192).cast())),
+                    _mm256_xor_si256(_mm256_load_si256(cur_ptr.add(ls + 224).cast()), _mm256_loadu_si256(old_ptr.add(ls + 224).cast())),
+                );
+                let any = _mm256_or_si256(_mm256_or_si256(d0, d1), _mm256_or_si256(d2, d3));
+                if _mm256_testz_si256(any, any) == 0 {
+                    if _mm256_testz_si256(d0, d0) == 0 && push_dirty(l) {
+                        return true;
+                    }
+                    if _mm256_testz_si256(d1, d1) == 0 && push_dirty(l + 1) {
+                        return true;
+                    }
+                    if _mm256_testz_si256(d2, d2) == 0 && push_dirty(l + 2) {
+                        return true;
+                    }
+                    if _mm256_testz_si256(d3, d3) == 0 && push_dirty(l + 3) {
+                        return true;
+                    }
+                }
+            }
+            l += 4;
+        }
         while l < full_lines {
             let ls = l * LINE_BYTES;
             // SAFETY: caller guarantees `cur_ptr` and `old_ptr` cover `full_lines * 64` bytes.
-            let a0 = unsafe { _mm256_loadu_si256(cur_ptr.add(ls).cast()) };
-            let b0 = unsafe { _mm256_loadu_si256(old_ptr.add(ls).cast()) };
-            let a1 = unsafe { _mm256_loadu_si256(cur_ptr.add(ls + 32).cast()) };
-            let b1 = unsafe { _mm256_loadu_si256(old_ptr.add(ls + 32).cast()) };
-            let diff = _mm256_or_si256(_mm256_xor_si256(a0, b0), _mm256_xor_si256(a1, b1));
-            if _mm256_testz_si256(diff, diff) == 0 {
-                *dirty_bytes += LINE_BYTES;
-                if *dirty_bytes > collapse_at {
+            unsafe {
+                let d = _mm256_or_si256(
+                    _mm256_xor_si256(_mm256_load_si256(cur_ptr.add(ls).cast()), _mm256_loadu_si256(old_ptr.add(ls).cast())),
+                    _mm256_xor_si256(_mm256_load_si256(cur_ptr.add(ls + 32).cast()), _mm256_loadu_si256(old_ptr.add(ls + 32).cast())),
+                );
+                if _mm256_testz_si256(d, d) == 0 && push_dirty(l) {
                     return true;
                 }
-                let mut copy = [0u8; LINE_BYTES];
-                // SAFETY: `cur_ptr.add(ls)` holds `LINE_BYTES` valid readable bytes.
-                unsafe {
-                    std::ptr::copy_nonoverlapping(cur_ptr.add(ls), copy.as_mut_ptr(), LINE_BYTES);
-                }
-                line_updates.push((base_off + ls, copy));
-                push_merged_span(spans, from + base_off + ls, from + base_off + ls + LINE_BYTES);
             }
             l += 1;
         }
@@ -3983,12 +4045,24 @@ mod lasting_diff {
         while off < len {
             let chunk_len = (len - off).min(CHUNK_BYTES);
             let dst = &mut buf.0[..chunk_len];
+            let sh = &shadow[off..off + chunk_len];
+            // Overlap `shadow` DRAM warmup with `copy_known` reading `src`.
+            #[cfg(target_arch = "x86_64")]
+            if use_avx2 {
+                use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+                let mut pf = 0usize;
+                let pf_end = chunk_len.min(1024);
+                while pf < pf_end {
+                    // SAFETY: `pf < chunk_len`, strictly inside `sh`.
+                    unsafe { _mm_prefetch::<_MM_HINT_T0>(sh.as_ptr().add(pf).cast::<i8>()) };
+                    pf += LINE_BYTES;
+                }
+            }
             let tr = std::time::Instant::now();
             if !read_chunk(from + off, dst) {
                 return None;
             }
             read_ns = read_ns.saturating_add(tr.elapsed().as_nanos() as u64);
-            let sh = &shadow[off..off + chunk_len];
             let full_lines = chunk_len / LINE_BYTES;
             let collapsed = {
                 #[cfg(target_arch = "x86_64")]
@@ -6209,6 +6283,27 @@ mod tests {
         })
         .unwrap();
         assert!(after.spans.is_empty());
+
+        // Verify `use_avx2=true` (256B unrolled) matches scalar across 4-line block edges.
+        src[64 + 1] = 0x55;
+        src[192 + 63] = 0x66;
+        src[256 + 7] = 0x77;
+        src[16 * 1024 + 128 + 3] = 0x88;
+        let avx_plan = lasting_diff::diff_against_shadow(base, base + len, &shadow, true, |at, dst| {
+            let off = at - base;
+            dst.copy_from_slice(&src[off..off + dst.len()]);
+            true
+        })
+        .unwrap();
+        let sc_plan = lasting_diff::diff_against_shadow(base, base + len, &shadow, false, |at, dst| {
+            let off = at - base;
+            dst.copy_from_slice(&src[off..off + dst.len()]);
+            true
+        })
+        .unwrap();
+        assert_eq!(avx_plan.spans, sc_plan.spans);
+        assert_eq!(avx_plan.line_updates.len(), sc_plan.line_updates.len());
+        assert_eq!(avx_plan.dirty_bytes, sc_plan.dirty_bytes);
 
         // >75% dirty collapses to a single full span.
         for b in src.iter_mut() {
