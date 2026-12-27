@@ -99,23 +99,32 @@ static SUPPORTED: AtomicBool = AtomicBool::new(true);
 /// Cleared once the runtime says it lacks `ID3D12Device3` or `EnqueueMakeResident`.
 static ENQUEUE_SUPPORTED: AtomicBool = AtomicBool::new(true);
 
-/// Default ON above 9 GiB VRAM, default OFF at or below 9 GiB (`LARP_ENQUEUE_RESIDENT=0|1`
-/// overrides): background heap warmers (`larp-texheap-warm`, `larp-heap-warm`) create heaps
-/// with `D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT` and page them into VRAM off-thread via
+/// Default ON at or below 4 GiB VRAM and above 9 GiB VRAM, default OFF strictly in
+/// `4,097..=9,216 MiB` (`LARP_ENQUEUE_RESIDENT=0|1` overrides): background heap warmers
+/// (`larp-texheap-warm`, `larp-heap-warm`) create heaps with
+/// `D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT` and page them into VRAM off-thread via
 /// `ID3D12Device3::EnqueueMakeResident`, keeping residency refcount == 1 while preventing
-/// 50–90 ms WDDM lazy-paging stalls in `ExecuteCommandLists`. On `<= 9 GiB` cards (`8 GB`
-/// Blackwell/Pascal, `3 GB` Maxwell), pinning empty spares resident synchronously on the
-/// shared paging fence doubled `compact_backoff_skips` and hurt `create_heap` / `dstorage_wait`
-/// (`7-for-7` cross-arch win with `=0`).
+/// 50–90 ms WDDM lazy-paging stalls in `ExecuteCommandLists`. In the `4,097..=9,216 MiB`
+/// band (`8 GB` Blackwell/Pascal), pinning empty spares resident synchronously on the
+/// shared paging fence doubled `compact_backoff_skips` and hurt `create_heap` /
+/// `dstorage_wait` (`7-for-7` cross-arch win with `=0`). At `<= 4 GiB` (`3 GB` Maxwell,
+/// `own_mb=3017`), off-thread pre-warming stayed a `6-for-6` zero-overlap win (`+14.3%`
+/// Motion, `-51.5 ms` p95, `+0.69` PM>=20ms, `-13.5 s` slow `CardWait`).
 pub(crate) fn enqueue_resident_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let asked = std::env::var("LARP_ENQUEUE_RESIDENT").ok();
         let own_mb = crate::vendor::own_mb();
-        let on = on_by_card_threshold(asked.as_deref(), own_mb, ENQUEUE_RESIDENT_SMALL_CARD_MB);
+        let on = on_by_card_band(
+            asked.as_deref(),
+            own_mb,
+            ENQUEUE_RESIDENT_LOW_EXEMPT_MB,
+            ENQUEUE_RESIDENT_SMALL_CARD_MB,
+        );
         tracing::info!(
             on,
             own_mb,
+            low_exempt_mb = ENQUEUE_RESIDENT_LOW_EXEMPT_MB,
             threshold_mb = ENQUEUE_RESIDENT_SMALL_CARD_MB,
             "residency: off-thread EnqueueMakeResident heap pre-warming (LARP_ENQUEUE_RESIDENT)"
         );
@@ -956,12 +965,27 @@ fn flag_on(value: Option<&str>) -> bool {
 /// frames (`05-larp-dilih`). Explicit `LARP_RESIDENCY_PRIORITY=1` overrides.
 const SMALL_CARD_MB: u32 = 12_800;
 
-/// Dedicated VRAM threshold (9 GiB): cards at or below this default
-/// `LARP_ENQUEUE_RESIDENT` off because synchronous `EnqueueMakeResident` on
-/// empty spare heaps increases `compact_backoff_skips`, `create_heap`, and
-/// `dstorage_wait` under tight VRAM pressure (`7-for-7` across 8 GB Blackwell
-/// & Pascal). Explicit `LARP_ENQUEUE_RESIDENT=1` overrides.
+/// Dedicated VRAM lower exemption (4 GiB) and upper cutoff (9 GiB): cards
+/// strictly inside `4,097..=9,216 MiB` default `LARP_ENQUEUE_RESIDENT` off
+/// because synchronous `EnqueueMakeResident` on empty spare heaps increases
+/// `compact_backoff_skips`, `create_heap`, and `dstorage_wait` (`7-for-7`
+/// across 8 GB Blackwell & Pascal). Ultra-low-VRAM cards (`<= 4,096 MiB`, e.g.
+/// 3 GB Maxwell) keep it default ON (`6-for-6` zero-overlap win). Explicit
+/// `LARP_ENQUEUE_RESIDENT=0|1` overrides.
+const ENQUEUE_RESIDENT_LOW_EXEMPT_MB: u32 = 4_096;
 const ENQUEUE_RESIDENT_SMALL_CARD_MB: u32 = 9_216;
+
+fn on_by_card_band(
+    asked: Option<&str>,
+    own_mb: u32,
+    low_exempt_mb: u32,
+    threshold_mb: u32,
+) -> bool {
+    match asked.map(str::trim) {
+        Some("") | None => own_mb == 0 || own_mb <= low_exempt_mb || own_mb > threshold_mb,
+        Some(v) => flag_on(Some(v)),
+    }
+}
 
 fn on_by_card_threshold(asked: Option<&str>, own_mb: u32, threshold_mb: u32) -> bool {
     match asked.map(str::trim) {
@@ -1135,14 +1159,90 @@ mod tests {
         assert!(!super::on_by_card(None, 8_192));
         assert!(super::on_by_card(Some("1"), 8_192));
         assert!(!super::on_by_card(Some("0"), 24_576));
-        assert!(super::on_by_card_threshold(None, 0, super::ENQUEUE_RESIDENT_SMALL_CARD_MB));
-        assert!(!super::on_by_card_threshold(None, 3_017, super::ENQUEUE_RESIDENT_SMALL_CARD_MB));
-        assert!(!super::on_by_card_threshold(None, 7_891, super::ENQUEUE_RESIDENT_SMALL_CARD_MB));
-        assert!(!super::on_by_card_threshold(None, 8_192, super::ENQUEUE_RESIDENT_SMALL_CARD_MB));
-        assert!(!super::on_by_card_threshold(None, 9_216, super::ENQUEUE_RESIDENT_SMALL_CARD_MB));
-        assert!(super::on_by_card_threshold(None, 12_288, super::ENQUEUE_RESIDENT_SMALL_CARD_MB));
-        assert!(super::on_by_card_threshold(Some("1"), 7_891, super::ENQUEUE_RESIDENT_SMALL_CARD_MB));
-        assert!(!super::on_by_card_threshold(Some("0"), 16_384, super::ENQUEUE_RESIDENT_SMALL_CARD_MB));
+        assert!(super::on_by_card_band(
+            None,
+            0,
+            super::ENQUEUE_RESIDENT_LOW_EXEMPT_MB,
+            super::ENQUEUE_RESIDENT_SMALL_CARD_MB,
+        ));
+        assert!(super::on_by_card_band(
+            None,
+            3_017,
+            super::ENQUEUE_RESIDENT_LOW_EXEMPT_MB,
+            super::ENQUEUE_RESIDENT_SMALL_CARD_MB,
+        ));
+        assert!(super::on_by_card_band(
+            None,
+            4_096,
+            super::ENQUEUE_RESIDENT_LOW_EXEMPT_MB,
+            super::ENQUEUE_RESIDENT_SMALL_CARD_MB,
+        ));
+        assert!(!super::on_by_card_band(
+            None,
+            4_097,
+            super::ENQUEUE_RESIDENT_LOW_EXEMPT_MB,
+            super::ENQUEUE_RESIDENT_SMALL_CARD_MB,
+        ));
+        assert!(!super::on_by_card_band(
+            None,
+            7_891,
+            super::ENQUEUE_RESIDENT_LOW_EXEMPT_MB,
+            super::ENQUEUE_RESIDENT_SMALL_CARD_MB,
+        ));
+        assert!(!super::on_by_card_band(
+            None,
+            8_192,
+            super::ENQUEUE_RESIDENT_LOW_EXEMPT_MB,
+            super::ENQUEUE_RESIDENT_SMALL_CARD_MB,
+        ));
+        assert!(!super::on_by_card_band(
+            None,
+            9_216,
+            super::ENQUEUE_RESIDENT_LOW_EXEMPT_MB,
+            super::ENQUEUE_RESIDENT_SMALL_CARD_MB,
+        ));
+        assert!(super::on_by_card_band(
+            None,
+            9_217,
+            super::ENQUEUE_RESIDENT_LOW_EXEMPT_MB,
+            super::ENQUEUE_RESIDENT_SMALL_CARD_MB,
+        ));
+        assert!(super::on_by_card_band(
+            None,
+            12_288,
+            super::ENQUEUE_RESIDENT_LOW_EXEMPT_MB,
+            super::ENQUEUE_RESIDENT_SMALL_CARD_MB,
+        ));
+        assert!(super::on_by_card_band(
+            Some(""),
+            3_017,
+            super::ENQUEUE_RESIDENT_LOW_EXEMPT_MB,
+            super::ENQUEUE_RESIDENT_SMALL_CARD_MB,
+        ));
+        assert!(!super::on_by_card_band(
+            Some(""),
+            7_891,
+            super::ENQUEUE_RESIDENT_LOW_EXEMPT_MB,
+            super::ENQUEUE_RESIDENT_SMALL_CARD_MB,
+        ));
+        assert!(super::on_by_card_band(
+            Some("1"),
+            7_891,
+            super::ENQUEUE_RESIDENT_LOW_EXEMPT_MB,
+            super::ENQUEUE_RESIDENT_SMALL_CARD_MB,
+        ));
+        assert!(!super::on_by_card_band(
+            Some("0"),
+            3_017,
+            super::ENQUEUE_RESIDENT_LOW_EXEMPT_MB,
+            super::ENQUEUE_RESIDENT_SMALL_CARD_MB,
+        ));
+        assert!(!super::on_by_card_band(
+            Some("0"),
+            16_384,
+            super::ENQUEUE_RESIDENT_LOW_EXEMPT_MB,
+            super::ENQUEUE_RESIDENT_SMALL_CARD_MB,
+        ));
     }
 
     #[test]
