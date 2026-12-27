@@ -533,6 +533,10 @@ pub fn run(
     }
     // Cutscene letterbox bar removal (`title+0x1914942`, auto on ultrawide >16:9 or `LARP_NO_LETTERBOX=1`).
     crate::letterbox::install(&hash, image.base(), image.info().size_of_image as usize);
+    // NS3-1.5 (`W23A-4` #1405): pack-entry null-type guard (`EntryTypeRead` -> NO_TYPE).
+    larp_loader::entry_type::install(&hash, image.base());
+    // NS3-1.5 (`W23A-9(d)` clean-room): 128-task recording ring wait cap symbol verification.
+    let _ = crate::record_queue::install(&hash, image.base());
     // FN2-P0.3: f64 far-frustum cull corners (`title+0xa1c6c9..0xa1c914` -> `0x55ca220`; `LARP_CULL_AREA_FIX=0` disables).
     // SAFETY: mapped image; no title thread runs yet; verifies prologue and all 8 call sites.
     unsafe { cull_area::install(&hash, image.base(), image.info().size_of_image as usize) };

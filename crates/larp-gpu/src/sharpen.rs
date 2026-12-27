@@ -161,9 +161,47 @@ pub fn mode() -> Mode {
 
 const GROUP_DIM: u32 = 8;
 
-/// Views in our heap, used as a ring: a pass writes two (our scratch texture's
-/// SRV, the title output's UAV), which last until its list has run.
-const VIEWS: u32 = 64;
+/// Descriptor pairs in our heap (`PAIRS = 32` recordings x 2 descriptors = 64).
+/// Retained lists pin their pair via an `Arc<()>` token until reset/retirement
+/// (`W23A-8(a)`, ref `02-larpcity 78f9519ae #1484`, `GPL-3.0-or-later`).
+const PAIRS: usize = 32;
+const VIEWS: u32 = 2 * PAIRS as u32;
+
+struct RingState<const N: usize> {
+    slots: [Option<std::sync::Arc<()>>; N],
+    cursor: usize,
+}
+
+impl<const N: usize> RingState<N> {
+    const fn new() -> Self {
+        Self { slots: [const { None }; N], cursor: 0 }
+    }
+
+    fn acquire(&mut self) -> Option<(usize, std::sync::Arc<()>)> {
+        for off in 0..N {
+            let idx = (self.cursor + off) % N;
+            let free = match &self.slots[idx] {
+                None => true,
+                Some(tok) => std::sync::Arc::strong_count(tok) == 1,
+            };
+            if free {
+                let tok = std::sync::Arc::new(());
+                self.slots[idx] = Some(std::sync::Arc::clone(&tok));
+                self.cursor = (idx + 1) % N;
+                return Some((idx, tok));
+            }
+        }
+        None
+    }
+}
+
+fn take_views(ring: &Mutex<RingState<PAIRS>>) -> Option<(u32, std::sync::Arc<()>)> {
+    let (pair, token) = ring.lock().unwrap_or_else(|e| e.into_inner()).acquire()?;
+    Some((pair as u32 * 2, token))
+}
+
+/// Stage 0 counter: sharpening passes skipped because all 32 descriptor pairs were held.
+static RING_FULL: AtomicU64 = AtomicU64::new(0);
 
 /// The first subresource, as a barrier's range.
 const FIRST: [u32; 6] = [0; 6];
@@ -364,7 +402,13 @@ float3 from_work(float3 t, float max_linear) {
     // Bound linear peak relative to local neighborhood and strictly below
     // 32768.0 so R16G16B16A16_FLOAT (max 65504.0) never overflows to +Inf
     // into sunlit bloom/auto-exposure flashbang whiteouts.
+    // Under HDR CAS, `max_linear` already carries the 5/3 five-tap cross bound
+    // (`W23A-13(e)`, ref `20-tequila 50267a52`, `GPL-3.0-or-later`).
+#if SHARPEN_CAS
+    m = min(min(m, max_linear), 32767.0);
+#else
     m = min(min(m, max_linear * 1.25 + 0.25), 32767.0);
+#endif
     return t * (m / tm);
 #else
     return saturate(t);
@@ -411,7 +455,15 @@ void main(uint3 tid : SV_DispatchThreadID) {
     float3 c = to_work(c_lin);
     float3 g = to_work(g_lin);
     float3 i = to_work(i_lin);
+#if SHARPEN_HDR
+    // Only the five cross taps contribute to CAS output: a bright diagonal
+    // neighbor must not inflate the linear-light highlight limit into a white dot.
+    float cross_limit = max_lin * (5.0 / 3.0);
+    float peak = max(max_lin, max(max(max3(a_lin), max3(c_lin)), max(max3(g_lin), max3(i_lin))));
+    max_lin = min(cross_limit, peak * 1.25 + 0.25);
+#else
     max_lin = max(max_lin, max(max(max3(a_lin), max3(c_lin)), max(max3(g_lin), max3(i_lin))));
+#endif
 
     float3 mnRGB = min(min(min(d, e), min(f, b)), h);
     float3 mnRGB2 = min(mnRGB, min(min(a, c), min(g, i)));
@@ -482,7 +534,8 @@ struct Pass {
     cpu: usize,
     gpu: u64,
     step: u32,
-    next: AtomicU32,
+    ring: Mutex<RingState<PAIRS>>,
+    present_pins: Mutex<std::collections::VecDeque<std::sync::Arc<()>>>,
     root: ID3D12RootSignature,
     nis_root: OnceLock<windows::core::Result<ID3D12RootSignature>>,
     pipelines: [OnceLock<Option<ID3D12PipelineState>>; 6],
@@ -581,7 +634,8 @@ impl Pass {
                 gpu: views.GetGPUDescriptorHandleForHeapStart().ptr,
                 step: device.GetDescriptorHandleIncrementSize(kind),
                 views,
-                next: AtomicU32::new(0),
+                ring: Mutex::new(RingState::new()),
+                present_pins: Mutex::new(std::collections::VecDeque::with_capacity(8)),
                 root,
                 nis_root: OnceLock::new(),
                 pipelines: [const { OnceLock::new() }; 6],
@@ -831,8 +885,11 @@ pub(crate) fn record_as(
     } else {
         None
     };
+    let Some((slot, token)) = take_views(&pass.ring) else {
+        RING_FULL.fetch_add(1, Relaxed);
+        return;
+    };
     let Some(copy) = pass.copy(&host.device, &desc, mode, hdr) else { return };
-    let slot = pass.next.fetch_add(1, Relaxed) % (VIEWS / 2) * 2;
     let cpu = |at: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + ((slot + at) * pass.step) as usize };
     let read = D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: desc.Format,
@@ -885,6 +942,7 @@ pub(crate) fn record_as(
         note_nis_pass(width, height, hdr, strength);
     }
     list.keep(&copy);
+    list.hold(Box::new(token));
     state.after_foreign(list);
     LAST_GAMETAA.store(crate::frame::current().max(1), Relaxed);
     LAST_COLOR_MODE.store(if hdr { ColorMode::LinearHdr } else { ColorMode::Sdr } as u8, Relaxed);
@@ -960,7 +1018,10 @@ pub(crate) fn record_from(
     } else {
         None
     };
-    let slot = pass.next.fetch_add(1, Relaxed) % (VIEWS / 2) * 2;
+    let Some((slot, token)) = take_views(&pass.ring) else {
+        RING_FULL.fetch_add(1, Relaxed);
+        return;
+    };
     let cpu = |at: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + ((slot + at) * pass.step) as usize };
     let read = D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: desc.Format,
@@ -1001,6 +1062,7 @@ pub(crate) fn record_from(
         note_nis_pass(width, height, hdr, strength);
     }
     list.keep(src);
+    list.hold(Box::new(token));
     state.after_foreign(list);
     PASSES.fetch_add(1, Relaxed);
 }
@@ -1047,8 +1109,11 @@ pub(crate) fn record_present(
     } else {
         None
     };
+    let Some((slot, token)) = take_views(&pass.ring) else {
+        RING_FULL.fetch_add(1, Relaxed);
+        return None;
+    };
     let out = pass.present_out(&host.device, desc.Width, desc.Height, format, mode, color)?;
-    let slot = pass.next.fetch_add(1, Relaxed) % (VIEWS / 2) * 2;
     let cpu = |at: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + ((slot + at) * pass.step) as usize };
     let read = D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: format,
@@ -1079,6 +1144,13 @@ pub(crate) fn record_present(
             list,
             &[(&out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, PRESENT_OUT_AFTER)],
         );
+    }
+    {
+        let mut pins = pass.present_pins.lock().unwrap_or_else(|e| e.into_inner());
+        if pins.len() >= 8 {
+            pins.pop_front();
+        }
+        pins.push_back(token);
     }
     if nis.is_some() {
         note_nis_pass(width, height, hdr, strength);
@@ -1192,6 +1264,47 @@ pub(crate) fn report(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retained_recording_keeps_its_view_pair_across_many_short_recordings() {
+        let ring = Mutex::new(RingState::new());
+        let (first, retained) = take_views(&ring).expect("a pair");
+        assert_eq!(first, 0);
+        for _ in 0..4 * PAIRS {
+            let (next, _short) = take_views(&ring).expect("another pair");
+            assert_ne!(next, first);
+            assert!(next % 2 == 0 && next + 1 < VIEWS);
+        }
+        drop(retained);
+        let all: Vec<_> = (0..PAIRS).map(|_| take_views(&ring).unwrap()).collect();
+        assert!(all.iter().any(|(slot, _)| *slot == first));
+        assert!(take_views(&ring).is_none());
+    }
+
+    #[test]
+    fn exhausted_pairs_are_reused_only_when_the_corresponding_recording_is_reset() {
+        let ring = Mutex::new(RingState::new());
+        let mut held: Vec<_> = (0..PAIRS).map(|_| take_views(&ring).unwrap()).collect();
+        assert_eq!(
+            held.iter().map(|(slot, _)| *slot).collect::<Vec<_>>(),
+            (0..VIEWS).step_by(2).collect::<Vec<_>>()
+        );
+        assert!(take_views(&ring).is_none());
+        let (index, token) = held.remove(7);
+        drop(token);
+        let (again, _live) = take_views(&ring).unwrap();
+        assert_eq!(again, index);
+        assert!(take_views(&ring).is_none());
+    }
+
+    #[test]
+    fn hdr_cas_shader_uses_five_tap_cross_limit() {
+        let src = source(Mode::Cas, true);
+        assert!(src.contains("float cross_limit = max_lin * (5.0 / 3.0);"));
+        assert!(src.contains("max_lin = min(cross_limit, peak * 1.25 + 0.25);"));
+        assert!(src.contains("m = min(min(m, max_linear), 32767.0);"));
+        assert!(!src.contains("isfinite("));
+    }
 
     #[test]
     fn all_rcas_cas_and_nis_shader_variants_compile_cleanly() {

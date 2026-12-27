@@ -191,6 +191,25 @@ pub enum SymbolId {
     PoolGiveBackLists,
     PoolGiveBackTurn,
     PoolGiveBackListed,
+    // NS3-1.5 (`W23A-4` #1405): pack-entry null-type guard (`02-larpcity 93cc13846`).
+    EntryTypeRead,
+    EntryTypeResume,
+    EntryTypeRegisters,
+    EntryTypeWalk0,
+    EntryTypeWalk1,
+    EntryTypeReader0,
+    EntryTypeReader1,
+    EntryTypeReader2,
+    EntryTypeReader3,
+    EntryTypeReader4,
+    EntryTypeReader5,
+    // NS3-1.5 (`W23A-9(d)` clean-room): 128-task recording ring wait cap.
+    RecordQueueCount,
+    RecordQueueLock,
+    RecordQueuePut0,
+    RecordQueuePut1,
+    // NS3-1.5 / NS3-2.3 sibling (`W23A-5`): pager watch global for `wt-81-ns3-2-vram`.
+    PagerWatch,
 }
 
 impl SymbolId {
@@ -961,7 +980,149 @@ pub const RETAIL_1_0_2_1_SYMBOLS: &[SymbolEntry] = &[
         prologue_mask: &[PrologueByte::Wildcard; 4],
         subsystem: Subsystem::Memory,
     },
+    // NS3-1.5 (`W23A-4` #1405): retail `1.0.2.1` pack-entry null-type unchecked read
+    // (`mov al, [rax+0xe]; movzx eax, al; add rsp, 0x28; pop rdi; pop rsi; ret`).
+    SymbolEntry {
+        id: SymbolId::EntryTypeRead,
+        name: "entry_type_read",
+        rva: 0x0056_EDAB,
+        prologue_mask: exact_bytes![
+            0x8A, 0x40, 0x0E, 0x0F, 0xB6, 0xC0, 0x48, 0x83, 0xC4, 0x28, 0x5F, 0x5E, 0xC3
+        ],
+        subsystem: Subsystem::Streaming,
+    },
+    SymbolEntry {
+        id: SymbolId::EntryTypeResume,
+        name: "entry_type_resume",
+        rva: 0x0056_EDAE,
+        prologue_mask: exact_bytes![
+            0x0F, 0xB6, 0xC0, 0x48, 0x83, 0xC4, 0x28, 0x5F, 0x5E, 0xC3
+        ],
+        subsystem: Subsystem::Streaming,
+    },
+    // Return addresses checked by `larp-loader::entry_type` (behind `call rel32`).
+    SymbolEntry {
+        id: SymbolId::EntryTypeRegisters,
+        name: "entry_type_registers",
+        rva: 0x0258_E252,
+        prologue_mask: &[PrologueByte::Wildcard; 4],
+        subsystem: Subsystem::Streaming,
+    },
+    SymbolEntry {
+        id: SymbolId::EntryTypeWalk0,
+        name: "entry_type_walk_0",
+        rva: 0x01DE_F358,
+        prologue_mask: &[PrologueByte::Wildcard; 4],
+        subsystem: Subsystem::Streaming,
+    },
+    SymbolEntry {
+        id: SymbolId::EntryTypeWalk1,
+        name: "entry_type_walk_1",
+        rva: 0x01DE_F3D3,
+        prologue_mask: &[PrologueByte::Wildcard; 4],
+        subsystem: Subsystem::Streaming,
+    },
+    SymbolEntry {
+        id: SymbolId::EntryTypeReader0,
+        name: "entry_type_reader_0",
+        rva: 0x0258_FC01,
+        prologue_mask: &[PrologueByte::Wildcard; 4],
+        subsystem: Subsystem::Streaming,
+    },
+    SymbolEntry {
+        id: SymbolId::EntryTypeReader1,
+        name: "entry_type_reader_1",
+        rva: 0x0056_ECF2,
+        prologue_mask: &[PrologueByte::Wildcard; 4],
+        subsystem: Subsystem::Streaming,
+    },
+    SymbolEntry {
+        id: SymbolId::EntryTypeReader2,
+        name: "entry_type_reader_2",
+        rva: 0x0056_ED49,
+        prologue_mask: &[PrologueByte::Wildcard; 4],
+        subsystem: Subsystem::Streaming,
+    },
+    SymbolEntry {
+        id: SymbolId::EntryTypeReader3,
+        name: "entry_type_reader_3",
+        rva: 0x0056_F212,
+        prologue_mask: &[PrologueByte::Wildcard; 4],
+        subsystem: Subsystem::Streaming,
+    },
+    SymbolEntry {
+        id: SymbolId::EntryTypeReader4,
+        name: "entry_type_reader_4",
+        rva: 0x0056_F234,
+        prologue_mask: &[PrologueByte::Wildcard; 4],
+        subsystem: Subsystem::Streaming,
+    },
+    SymbolEntry {
+        id: SymbolId::EntryTypeReader5,
+        name: "entry_type_reader_5",
+        rva: 0x028C_D645,
+        prologue_mask: &[PrologueByte::Wildcard; 4],
+        subsystem: Subsystem::Streaming,
+    },
+    // NS3-1.5 (`W23A-9(d)` clean-room): 128-task recording ring wait cap sites.
+    SymbolEntry {
+        id: SymbolId::RecordQueueCount,
+        name: "record_queue_count",
+        rva: 0x09C3_BE50,
+        prologue_mask: &[PrologueByte::Wildcard; 4],
+        subsystem: Subsystem::Scheduler,
+    },
+    SymbolEntry {
+        id: SymbolId::RecordQueueLock,
+        name: "record_queue_lock",
+        rva: 0x04E9_B640,
+        prologue_mask: &[PrologueByte::Wildcard; 4],
+        subsystem: Subsystem::Scheduler,
+    },
+    SymbolEntry {
+        id: SymbolId::RecordQueuePut0,
+        name: "record_queue_put_0",
+        rva: 0x043C_3C77,
+        prologue_mask: &[PrologueByte::Wildcard; 4],
+        subsystem: Subsystem::Scheduler,
+    },
+    SymbolEntry {
+        id: SymbolId::RecordQueuePut1,
+        name: "record_queue_put_1",
+        rva: 0x043C_3B41,
+        prologue_mask: &[PrologueByte::Wildcard; 4],
+        subsystem: Subsystem::Scheduler,
+    },
+    // NS3-1.5 / NS3-2.3 (`W23A-5`): retail `1.0.2.1` pager watch address for sibling VRAM lane.
+    SymbolEntry {
+        id: SymbolId::PagerWatch,
+        name: "pager_watch",
+        rva: 0x0745_5E68,
+        prologue_mask: &[PrologueByte::Wildcard; 8],
+        subsystem: Subsystem::Memory,
+    },
 ];
+
+/// Verified retail `1.0.2.1` constants for `NS3-1.5` (`W23A-4` #1405 pack-entry
+/// null-type guard and `W23A-9(d)` clean-room 128-task recording ring wait cap).
+pub mod ns3_15 {
+    /// Expected 13-byte sequence at [`crate::SymbolId::EntryTypeRead`].
+    pub const ENTRY_TYPE_READ_BYTES: [u8; 13] = [
+        0x8A, 0x40, 0x0E, 0x0F, 0xB6, 0xC0, 0x48, 0x83, 0xC4, 0x28, 0x5F, 0x5E, 0xC3,
+    ];
+    /// Byte offset of the entry-type field inside the third pack table record.
+    pub const ENTRY_TYPE_FIELD: usize = 0x0E;
+    /// Title sentinel value meaning "no type".
+    pub const ENTRY_TYPE_NO_TYPE: u64 = 0xFF;
+    /// Stack offset of the getter's return address relative to `rsp` at `EntryTypeRead`.
+    pub const ENTRY_TYPE_READER_AT: usize = 0x38;
+    /// Stack offset of the registrant's return address when `EntryTypeRegisters` is the reader.
+    pub const ENTRY_TYPE_REGISTRANT_AT: usize = ENTRY_TYPE_READER_AT + 8 + 0x48 + 8 * 8;
+    /// Capacity of the retail recording task ring (`W23A-9(d)`).
+    pub const RECORD_QUEUE_CAP: u32 = 128;
+    /// Maximum wait (ms) before surfacing a stalled full recording ring (`W23A-9(d)`).
+    pub const RECORD_QUEUE_MAX_WAIT_MS: u64 = 10_000;
+}
 
 /// Verified retail `1.0.2.1` layout constants for `NS3-1.4` (`+0xB44B0`
 /// shared 24-pool deferred-free ring bounded overflow guard; adapted from
@@ -2134,11 +2295,49 @@ mod tests {
     }
 
     #[test]
+    fn ns3_15_entry_type_record_queue_and_pager_watch_registered() {
+        let db = TitleDb::retail_1_0_2_1();
+        let expected: &[(SymbolId, u32)] = &[
+            (SymbolId::EntryTypeRead, 0x0056_EDAB),
+            (SymbolId::EntryTypeResume, 0x0056_EDAE),
+            (SymbolId::EntryTypeRegisters, 0x0258_E252),
+            (SymbolId::EntryTypeWalk0, 0x01DE_F358),
+            (SymbolId::EntryTypeWalk1, 0x01DE_F3D3),
+            (SymbolId::EntryTypeReader0, 0x0258_FC01),
+            (SymbolId::EntryTypeReader1, 0x0056_ECF2),
+            (SymbolId::EntryTypeReader2, 0x0056_ED49),
+            (SymbolId::EntryTypeReader3, 0x0056_F212),
+            (SymbolId::EntryTypeReader4, 0x0056_F234),
+            (SymbolId::EntryTypeReader5, 0x028C_D645),
+            (SymbolId::RecordQueueCount, 0x09C3_BE50),
+            (SymbolId::RecordQueueLock, 0x04E9_B640),
+            (SymbolId::RecordQueuePut0, 0x043C_3C77),
+            (SymbolId::RecordQueuePut1, 0x043C_3B41),
+            (SymbolId::PagerWatch, 0x0745_5E68),
+        ];
+        for &(id, rva) in expected {
+            let entry = db.get(id).expect("NS3-1.5 symbol registered");
+            assert_eq!(entry.rva, rva);
+            assert_eq!(db.find_by_rva(rva).unwrap().id, id);
+            assert!(entry.has_verified_prologue());
+        }
+        let read = db.get(SymbolId::EntryTypeRead).unwrap();
+        assert_eq!(
+            db.verify_prologue_slice(&ns3_15::ENTRY_TYPE_READ_BYTES, read, None)
+                .unwrap()
+                .bytes_checked,
+            ns3_15::ENTRY_TYPE_READ_BYTES.len()
+        );
+        assert_eq!(ns3_15::RECORD_QUEUE_CAP, 128);
+        assert_eq!(ns3_15::RECORD_QUEUE_MAX_WAIT_MS, 10_000);
+    }
+
+    #[test]
     fn all_retail_1_0_2_1_symbols_have_non_empty_prologues() {
-        assert_eq!(RETAIL_1_0_2_1_SYMBOLS.len(), 84);
+        assert_eq!(RETAIL_1_0_2_1_SYMBOLS.len(), 100);
         assert!(
             RETAIL_1_0_2_1_SYMBOLS.iter().all(|s| !s.prologue_mask.is_empty()),
-            "all 84 retail 1.0.2.1 TitleDB entries must carry a non-empty prologue_mask"
+            "all 100 retail 1.0.2.1 TitleDB entries must carry a non-empty prologue_mask"
         );
 
         let db = TitleDb::retail_1_0_2_1();

@@ -175,22 +175,32 @@ impl Port {
             ready: Condvar::new(),
         });
         if mode == Mode::Serialized {
-            // The worker ends once it holds the last reference (every queue
-            // using the port is closed) and nothing is left to run.
             let worker = port.clone();
-            std::thread::spawn(move || {
-                larp_tracy::thread_name("xasync: serialized port");
-                super::placement::title_thread();
-                loop {
-                    match worker.take(1000, || false) {
-                        Some(task) => task.run(false),
-                        None if Arc::strong_count(&worker) == 1 => break,
-                        None => {}
+            let started = std::thread::Builder::new()
+                .name("xasync-serial".into())
+                .spawn(move || {
+                    larp_tracy::thread_name("xasync: serialized port");
+                    super::placement::title_thread();
+                    loop {
+                        match worker.take(1000, || false) {
+                            Some(task) => task.run(false),
+                            // Final recheck once strong_count == 1 closes the race where a task
+                            // arrived between `take` returning `None` and the last queue closing
+                            // (`W23A-10(b)`, ref `11-larp-rtx 9ade3dee`, `GPL-3.0-or-later`).
+                            None if worker.finished() => break,
+                            None => {}
+                        }
                     }
-                }
-            });
+                });
+            if let Err(error) = started {
+                tracing::warn!(%error, "xasync: serialized port worker refused by OS; tasks will run inline");
+            }
         }
         port
+    }
+
+    fn finished(self: &Arc<Self>) -> bool {
+        Arc::strong_count(self) == 1 && lock(&self.tasks).is_empty()
     }
 
     fn submit_checked(&self, task: Task, ended: impl Fn() -> bool) -> bool {
@@ -933,7 +943,7 @@ impl Queue {
     }
 
     fn spawn_termination_callbacks(callbacks: Vec<TermCallback>, guard: RunningCallbackGuard) {
-        std::thread::spawn(move || {
+        let run = move || {
             larp_tracy::thread_name("xasync: terminated callback");
             super::placement::title_thread();
             let _running = Running::enter(&guard.0);
@@ -942,7 +952,10 @@ impl Queue {
             }
             drop(_running);
             drop(guard);
-        });
+        };
+        if let Err(error) = std::thread::Builder::new().name("xasync-term".into()).spawn(run) {
+            tracing::warn!(%error, "xasync: termination callback thread refused by OS");
+        }
     }
 
     fn dispatch_pending_termination_callbacks(self: &Arc<Self>) {
@@ -1192,11 +1205,16 @@ pub fn XTaskQueueTerminate(
     if !wait {
         if !pending.is_empty() {
             let q = Arc::clone(&queue);
-            std::thread::spawn(move || {
-                larp_tracy::thread_name("xasync: cancel pending");
-                super::placement::title_thread();
-                cancel_pending_for_queue(&q, pending);
-            });
+            let spawned = std::thread::Builder::new()
+                .name("xasync-cancel".into())
+                .spawn(move || {
+                    larp_tracy::thread_name("xasync: cancel pending");
+                    super::placement::title_thread();
+                    cancel_pending_for_queue(&q, pending);
+                });
+            if let Err(error) = spawned {
+                tracing::warn!(%error, "xasync: cancel thread refused by OS; pending cancellations dropped");
+            }
         }
         queue.dispatch_pending_termination_callbacks();
         return S_OK;
@@ -2123,26 +2141,32 @@ pub fn pending_with(
                     (work, worker_state)
                 };
                 let block = data.block as usize;
-                std::thread::spawn(move || {
-                    larp_tracy::thread_name("xasync: asynchronous work");
-                    // (Its completion can run the title's callback on this thread.)
-                    super::placement::title_thread();
-                    let result = work.map_or(Err(E_ABORT), |work| work());
-                    let (hr, len) = match &result {
-                        Ok(bytes) => (S_OK, bytes.len()),
-                        Err(hr) => (*hr, 0),
-                    };
-                    if let Ok(bytes) = result {
-                        worker_state
-                            .inner
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .2 = bytes;
-                    }
-                    // Keep `worker_state` alive across `XAsyncComplete` so `context` stays valid.
-                    XAsyncComplete(block as *mut AsyncBlock, hr, len);
-                    drop(worker_state);
-                });
+                let spawned = std::thread::Builder::new()
+                    .name("xasync-work".into())
+                    .spawn(move || {
+                        larp_tracy::thread_name("xasync: asynchronous work");
+                        // (Its completion can run the title's callback on this thread.)
+                        super::placement::title_thread();
+                        let result = work.map_or(Err(E_ABORT), |work| work());
+                        let (hr, len) = match &result {
+                            Ok(bytes) => (S_OK, bytes.len()),
+                            Err(hr) => (*hr, 0),
+                        };
+                        if let Ok(bytes) = result {
+                            worker_state
+                                .inner
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .2 = bytes;
+                        }
+                        // Keep `worker_state` alive across `XAsyncComplete` so `context` stays valid.
+                        XAsyncComplete(block as *mut AsyncBlock, hr, len);
+                        drop(worker_state);
+                    });
+                if let Err(error) = spawned {
+                    tracing::warn!(%error, "xasync: async work thread refused by OS; failing block with E_OUTOFMEMORY");
+                    XAsyncComplete(block as *mut AsyncBlock, windows_sys::Win32::Foundation::E_OUTOFMEMORY, 0);
+                }
             }
             // SAFETY: as above; the runtime checked the buffer's size.
             OP_GET_RESULT => unsafe {
@@ -3169,5 +3193,24 @@ mod tests {
         assert!(done_rx.recv_timeout(std::time::Duration::from_secs(2)).is_ok());
         assert_eq!(XAsyncGetStatus(&mut block, false), E_ABORT);
         XTaskQueueCloseHandle(q);
+    }
+
+    #[test]
+    fn a_serialized_worker_stays_for_a_task_queued_before_close() {
+        extern "system" fn ignore(_: *mut c_void, _: bool) {}
+        let port = Arc::new(Port {
+            mode: Mode::Serialized,
+            tasks: Mutex::default(),
+            ready: Condvar::new(),
+        });
+        let queue = Queue::new([port.clone(), port.clone()]);
+        assert!(port.take(0, || false).is_none());
+        assert!(!port.finished(), "queue still open");
+        let task = Task::new(std::ptr::null_mut(), ignore);
+        assert!(port.submit_checked(task, || false));
+        drop(queue);
+        assert!(!port.finished(), "queued task must run before worker exits");
+        port.take(0, || false).unwrap().run(false);
+        assert!(port.finished());
     }
 }

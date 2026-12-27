@@ -1249,6 +1249,7 @@ fn build_empty_tlas_sync(
 struct RecycledUav {
     resource: Option<ID3D12Resource>,
     cap: u64,
+    drain_gen: u64,
 }
 // SAFETY: `ID3D12Resource` is free-threaded.
 unsafe impl Send for RecycledUav {}
@@ -1258,6 +1259,17 @@ unsafe impl Sync for RecycledUav {}
 struct TransientUavPool {
     items: Vec<(u64, ID3D12Resource)>,
     total_bytes: u64,
+}
+
+/// Generation counter incremented on every `trim_pools()`/`trim_pools_try()`
+/// drain so late buffer returns sampled before a pressure drain are dropped
+/// instead of refilling the emptied pool (`W23A-14`, ref `11-larp-rtx 06f656dc`).
+static TRANSIENT_UAV_DRAINS: AtomicU64 = AtomicU64::new(0);
+static TRANSIENT_RT_IO_DRAINS: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+fn return_allowed(sampled_gen: u64, current_gen: u64) -> bool {
+    sampled_gen == current_gen
 }
 
 const TRANSIENT_UAV_MAX_ITEMS: usize = 16;
@@ -1303,6 +1315,9 @@ impl Drop for RecycledUav {
         let vram = host().map_or(0, |h| h.adapter_memory());
         let limit = transient_uav_max_bytes_for(crate::cardmem::low_vram(), vram);
         let mut pool = TRANSIENT_UAV_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        if !return_allowed(self.drain_gen, TRANSIENT_UAV_DRAINS.load(Ordering::Acquire)) {
+            return;
+        }
         if pool.items.len() < TRANSIENT_UAV_MAX_ITEMS
             && pool.total_bytes.saturating_add(self.cap) <= limit
         {
@@ -1315,6 +1330,7 @@ impl Drop for RecycledUav {
 fn take_transient_uav(size: u64, what: &'static str) -> Option<(ID3D12Resource, RecycledUav)> {
     let need = size.max(256).next_multiple_of(256);
     let pooled = transient_pool_enabled();
+    let drain_gen = TRANSIENT_UAV_DRAINS.load(Ordering::Acquire);
     if pooled {
         let mut pool = TRANSIENT_UAV_POOL.lock().unwrap_or_else(|e| e.into_inner());
         let best = pool
@@ -1327,7 +1343,7 @@ fn take_transient_uav(size: u64, what: &'static str) -> Option<(ID3D12Resource, 
         if let Some(idx) = best {
             let (cap, res) = pool.items.swap_remove(idx);
             pool.total_bytes = pool.total_bytes.saturating_sub(cap);
-            return Some((res.clone(), RecycledUav { resource: Some(res), cap }));
+            return Some((res.clone(), RecycledUav { resource: Some(res), cap, drain_gen }));
         }
     }
     let cap = if pooled {
@@ -1336,7 +1352,7 @@ fn take_transient_uav(size: u64, what: &'static str) -> Option<(ID3D12Resource, 
         need.next_multiple_of(64 << 10)
     };
     let res = buffer(cap, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, what)?;
-    Some((res.clone(), RecycledUav { resource: Some(res), cap }))
+    Some((res.clone(), RecycledUav { resource: Some(res), cap, drain_gen }))
 }
 
 /// Bounded free-list of recycled RT compute-output buffers (`decoded inputs` and
@@ -1348,6 +1364,7 @@ struct RecycledRtIo {
     resource: Option<ID3D12Resource>,
     cap: u64,
     state: D3D12_RESOURCE_STATES,
+    drain_gen: u64,
 }
 // SAFETY: `ID3D12Resource` is free-threaded.
 unsafe impl Send for RecycledRtIo {}
@@ -1372,6 +1389,9 @@ impl Drop for RecycledRtIo {
             return;
         }
         let mut pool = TRANSIENT_RT_IO_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        if !return_allowed(self.drain_gen, TRANSIENT_RT_IO_DRAINS.load(Ordering::Acquire)) {
+            return;
+        }
         if pool.items.len() < TRANSIENT_RT_IO_MAX_ITEMS
             && pool.total_bytes.saturating_add(self.cap) <= TRANSIENT_RT_IO_MAX_BYTES
         {
@@ -1391,6 +1411,7 @@ fn take_transient_rt_io(
 ) -> Option<(ID3D12Resource, RecycledRtIo, D3D12_RESOURCE_STATES)> {
     let need = size.max(256).next_multiple_of(256);
     let pooled = transient_pool_enabled();
+    let drain_gen = TRANSIENT_RT_IO_DRAINS.load(Ordering::Acquire);
     if pooled {
         let mut pool = TRANSIENT_RT_IO_POOL.lock().unwrap_or_else(|e| e.into_inner());
         let best = pool
@@ -1403,7 +1424,7 @@ fn take_transient_rt_io(
         if let Some(idx) = best {
             let (cap, res, state) = pool.items.swap_remove(idx);
             pool.total_bytes = pool.total_bytes.saturating_sub(cap);
-            return Some((res.clone(), RecycledRtIo { resource: Some(res), cap, state }, state));
+            return Some((res.clone(), RecycledRtIo { resource: Some(res), cap, state, drain_gen }, state));
         }
     }
     let cap = if pooled {
@@ -1415,7 +1436,7 @@ fn take_transient_rt_io(
     let res = buffer(cap, init_state, what)?;
     Some((
         res.clone(),
-        RecycledRtIo { resource: Some(res), cap, state: init_state },
+        RecycledRtIo { resource: Some(res), cap, state: init_state, drain_gen },
         init_state,
     ))
 }
@@ -1425,12 +1446,14 @@ pub(crate) fn trim_pools() -> u64 {
     wait_async_record_all();
     let (uav_items, uav_bytes) = {
         let mut pool = TRANSIENT_UAV_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        TRANSIENT_UAV_DRAINS.fetch_add(1, Ordering::Release);
         let bytes = pool.total_bytes;
         pool.total_bytes = 0;
         (std::mem::take(&mut pool.items), bytes)
     };
     let (io_items, io_bytes) = {
         let mut pool = TRANSIENT_RT_IO_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        TRANSIENT_RT_IO_DRAINS.fetch_add(1, Ordering::Release);
         let bytes = pool.total_bytes;
         pool.total_bytes = 0;
         (std::mem::take(&mut pool.items), bytes)
@@ -1492,6 +1515,7 @@ pub(crate) fn trim_pools_try() -> u64 {
     let (uav_items, uav_bytes) = TRANSIENT_UAV_POOL
         .try_lock()
         .map(|mut pool| {
+            TRANSIENT_UAV_DRAINS.fetch_add(1, Ordering::Release);
             let bytes = pool.total_bytes;
             pool.total_bytes = 0;
             (std::mem::take(&mut pool.items), bytes)
@@ -1500,6 +1524,7 @@ pub(crate) fn trim_pools_try() -> u64 {
     let (io_items, io_bytes) = TRANSIENT_RT_IO_POOL
         .try_lock()
         .map(|mut pool| {
+            TRANSIENT_RT_IO_DRAINS.fetch_add(1, Ordering::Release);
             let bytes = pool.total_bytes;
             pool.total_bytes = 0;
             (std::mem::take(&mut pool.items), bytes)
@@ -6089,6 +6114,87 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
     Some((ready.empty_gpu, pool))
 }
 
+// ---- AMD Windows unbuilt-TLAS hang guard (`W23A-3(a)`, `02-larpcity 88514e5ba #1450`) ----
+
+/// Shader that hangs indefinitely on AMD Windows when tracing the empty TLAS
+/// before the title finishes recording its initial top-level structure builds.
+const ENDLESS_ON_EMPTY: &str = "3592426e3e9142d8";
+static UNBUILT_LEFT_OUT: AtomicU64 = AtomicU64::new(0);
+static UNBUILT_LEFT_OUT_IN: AtomicU64 = AtomicU64::new(0);
+static UNBUILT_LEFT_OUT_TOLD: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+fn leaves_out_for(asked: Option<bool>, hash: &str, vendor: u32, wine: bool) -> bool {
+    const AMD: u32 = 0x1002;
+    asked.unwrap_or(hash.eq_ignore_ascii_case(ENDLESS_ON_EMPTY) && vendor == AMD && !wine)
+}
+
+pub(crate) fn leaves_unbuilt_out(hash: &str) -> bool {
+    static ASKED: OnceLock<Option<bool>> = OnceLock::new();
+    let asked = *ASKED.get_or_init(|| {
+        match std::env::var("LARP_DROP_UNBUILT_RT")
+            .ok()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("1" | "on" | "true" | "yes") => Some(true),
+            Some("0" | "off" | "false" | "no") => Some(false),
+            _ => None,
+        }
+    });
+    leaves_out_for(asked, hash, crate::vendor::vendor(), crate::host::on_wine())
+}
+
+#[inline]
+fn in_blocks<T>(blocks: &BTreeMap<u64, T>, at: u64, len: impl Fn(&T) -> u64) -> bool {
+    blocks.range(..=at).next_back().is_some_and(|(&from, b)| at - from < len(b))
+}
+
+#[inline]
+fn tells_left_out(n: u64, told: u64, last: u64, frame: u64) -> bool {
+    n != 0 && n >= told.saturating_mul(2) && n != told && last != frame
+}
+
+fn say_left_out() {
+    let (n, told) = (
+        UNBUILT_LEFT_OUT.load(Ordering::Relaxed),
+        UNBUILT_LEFT_OUT_TOLD.load(Ordering::Relaxed),
+    );
+    if tells_left_out(n, told, UNBUILT_LEFT_OUT_IN.load(Ordering::Relaxed), crate::frame::current())
+        && UNBUILT_LEFT_OUT_TOLD
+            .compare_exchange(told, n, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    {
+        tracing::info!(
+            dispatches = n,
+            "host ray tracing: dispatches left out so far while title TLAS was unbuilt"
+        );
+    }
+}
+
+/// Returns `true` when `title` lies inside registered RT structure memory with
+/// no top-level structure built yet, so `ENDLESS_ON_EMPTY` skips cleanly on AMD Windows.
+pub(crate) fn unbuilt(title: u64, hash: &str) -> bool {
+    say_left_out();
+    let built = map_read()
+        .as_ref()
+        .and_then(|m| m.get(&title))
+        .is_some_and(|s| s.top);
+    if built || !in_blocks(&blocks_read().by_gpu, title, |b| b.len) {
+        return false;
+    }
+    count(hash, P_DROPPED);
+    UNBUILT_LEFT_OUT_IN.store(crate::frame::current(), Ordering::Relaxed);
+    if UNBUILT_LEFT_OUT.fetch_add(1, Ordering::Relaxed) == 0 {
+        tracing::warn!(
+            hash,
+            structure = format_args!("{title:#x}"),
+            "host ray tracing: skipping dispatch over unbuilt title TLAS on AMD Windows (LARP_DROP_UNBUILT_RT=0 restores)"
+        );
+    }
+    true
+}
+
 // ---- the prebuilt structures' buffers ----
 
 /// The size of a [`Slab`]. Structures are ranges of it on 256 bytes, so a structure costs its
@@ -8150,7 +8256,60 @@ fn recording_jobs(jobs: &mut [Job], mut clear: impl FnMut(u64)) -> impl Iterator
 /// Each run snapshots its instance tables before recording its builds. Finish
 /// preceding bottom-level builds and refusals first so those snapshots see the
 /// published addresses, offsets and holds. Refusal markers have `top == false`.
+/// Clean-room mixed `[BLAS..., TLAS..., BLAS...]` batch splitter (`W23A-12(b)`):
+/// when all destinations in `jobs` are distinct, stably orders non-top-level
+/// builds ahead of top-level builds so every BLAS finishes before any TLAS run
+/// snapshots instance tables. Falls back to original order if any `dest` repeats.
+fn split_mixed_rt_batches(jobs: &mut [Job]) {
+    if jobs.len() < 2 {
+        return;
+    }
+    let has_top = jobs.iter().any(|j| j.top);
+    let has_bottom = jobs.iter().any(|j| !j.top);
+    if !(has_top && has_bottom) {
+        return;
+    }
+    let mut dests: Vec<u64> = jobs.iter().map(|j| j.dest).filter(|&d| d != 0).collect();
+    dests.sort_unstable();
+    if dests.windows(2).any(|w| w[0] == w[1]) {
+        return;
+    }
+    let mut bottom = Vec::with_capacity(jobs.len());
+    let mut top = Vec::with_capacity(jobs.len());
+    // Stable partition without extra trait bounds on `Job`.
+    let mut order: Vec<usize> = (0..jobs.len()).collect();
+    for i in 0..jobs.len() {
+        if jobs[i].top {
+            top.push(i);
+        } else {
+            bottom.push(i);
+        }
+    }
+    order.clear();
+    order.extend_from_slice(&bottom);
+    order.extend_from_slice(&top);
+    let already_split = order.iter().enumerate().all(|(idx, &orig)| idx == orig);
+    if already_split {
+        return;
+    }
+    // Apply permutation in place using index-based swaps.
+    let mut pos: Vec<usize> = (0..jobs.len()).collect();
+    let mut inv: Vec<usize> = (0..jobs.len()).collect();
+    for dst in 0..jobs.len() {
+        let want = order[dst];
+        let cur = inv[want];
+        if cur != dst {
+            jobs.swap(dst, cur);
+            let moved_id = pos[dst];
+            pos.swap(dst, cur);
+            inv[want] = dst;
+            inv[moved_id] = cur;
+        }
+    }
+}
+
 fn build_runs(jobs: &mut [Job]) -> impl Iterator<Item = &mut [Job]> {
+    split_mixed_rt_batches(jobs);
     jobs.chunk_by_mut(|a, b| a.top == b.top)
 }
 
@@ -11953,7 +12112,43 @@ fn skips_bottoms() -> bool {
     })
 }
 
+/// RT-off zero-size guard (`W23A-4(b)`, ref `20-tequila bbc5af52`, `GPL-3.0-or-later`):
+/// prevents breakpoint `0x80000003` when `skips_bottoms()` yields `0` bytes for an
+/// `of_heap` request by returning `least` bytes instead of zero.
+#[inline]
+pub(crate) fn room_for(rt_on: bool, bytes: u64, of_heap: bool, least: u64) -> Option<u64> {
+    match bytes {
+        0 if !rt_on => of_heap.then_some(least),
+        _ => Some(bytes),
+    }
+}
+
 pub(crate) static SKIPPED_BOTTOMS: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
+#[test]
+fn ns3_15_rt_guards_unbuilt_room_for_and_drain_gen() {
+    const AMD: u32 = 0x1002;
+    assert!(leaves_out_for(None, ENDLESS_ON_EMPTY, AMD, false));
+    assert!(!leaves_out_for(None, ENDLESS_ON_EMPTY, AMD, true));
+    assert!(!leaves_out_for(None, ENDLESS_ON_EMPTY, 0x10DE, false));
+    assert!(!leaves_out_for(None, "1111111111111111", AMD, false));
+    assert!(leaves_out_for(Some(true), "1111111111111111", 0x10DE, false));
+    assert!(!leaves_out_for(Some(false), ENDLESS_ON_EMPTY, AMD, false));
+    assert!(!tells_left_out(0, 0, 0, 9));
+    assert!(!tells_left_out(21, 0, 7, 7));
+    assert!(tells_left_out(21, 0, 7, 8));
+    let blocks = BTreeMap::from([(0x1000, 0x100u64)]);
+    assert!(in_blocks(&blocks, 0x1000, |l| *l));
+    assert!(in_blocks(&blocks, 0x10FF, |l| *l));
+    assert!(!in_blocks(&blocks, 0x1100, |l| *l));
+    assert_eq!(room_for(false, 0, true, 256), Some(256));
+    assert_eq!(room_for(false, 0, false, 256), None);
+    assert_eq!(room_for(true, 0, true, 256), Some(0));
+    assert_eq!(room_for(false, 1024, true, 256), Some(1024));
+    assert!(return_allowed(3, 3));
+    assert!(!return_allowed(2, 3));
+}
 
 pub(crate) fn prebuild(inputs: u64, stream: u64) -> Option<[u64; 3]> {
     let Some(ready) = ready() else {
@@ -11975,7 +12170,11 @@ pub(crate) fn prebuild(inputs: u64, stream: u64) -> Option<[u64; 3]> {
     let sized = header(inputs).and_then(|h| {
         if !h.top && skips_bottoms() {
             SKIPPED_BOTTOMS.fetch_add(1, Ordering::Relaxed);
-            return Ok((false, None, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default()));
+            let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
+            if let Some(min_bytes) = room_for(false, info.ResultDataMaxSizeInBytes, true, 256) {
+                info.ResultDataMaxSizeInBytes = min_bytes;
+            }
+            return Ok((false, None, info));
         }
         let mut geometries = Vec::new();
         if !h.top {

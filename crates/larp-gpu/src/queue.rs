@@ -1495,13 +1495,18 @@ const fn present_dep_wait_enabled() -> bool {
     true
 }
 
-fn drain_held(forcing: DrainForce) {
+/// Returns `true` when the pass stopped early because too many host lists are
+/// in flight; the caller MUST drop `RELEASING` before waiting via
+/// `host.wait_for_fewer_lists()` and then re-enter (`W23A-9(a)`, ref
+/// `02-larpcity 5b377f3f8 #1374`, `GPL-3.0-or-later`).
+fn drain_held(forcing: DrainForce) -> bool {
     let _drain_timer = crate::framewaits::call(crate::framewaits::Call::ListDrain);
     // Whether a queue is left standing at a memory value: the last pass
     // over the queues says (it moves nothing).
     let mut at_value;
     let mut passed_unmet = false;
     let mut drained_for_value = false;
+    let mut full = false;
     loop {
         at_value = false;
         let queues = lock(&WAITING).clone();
@@ -1607,7 +1612,12 @@ fn drain_held(forcing: DrainForce) {
                             let kind = queue_ref.kind;
                             if force {
                                 drain_submit_lane();
-                                host.execute_late(lists, order, crate::queues::for_kind(kind), after);
+                                full = host.execute_late_unwaited(
+                                    lists,
+                                    order,
+                                    crate::queues::for_kind(kind),
+                                    after,
+                                );
                             } else {
                                 enqueue_execute_late(host, lists, order, crate::queues::for_kind(kind), after);
                             }
@@ -1666,6 +1676,9 @@ fn drain_held(forcing: DrainForce) {
                     }
                 }
                 moved = true;
+                if full {
+                    break;
+                }
                 if yield_after_run {
                     break;
                 }
@@ -1674,6 +1687,12 @@ fn drain_held(forcing: DrainForce) {
                 let mut waiting = lock(&WAITING);
                 waiting.retain(|&w| w != q);
                 sync_waiting_mask(&waiting);
+            }
+            if full {
+                if passed_unmet {
+                    PRESENTS_PAST_FENCE.fetch_add(1, Ordering::Relaxed);
+                }
+                return true;
             }
         }
         if !moved {
@@ -1684,6 +1703,7 @@ fn drain_held(forcing: DrainForce) {
         PRESENTS_PAST_FENCE.fetch_add(1, Ordering::Relaxed);
     }
     stands_at_value(at_value);
+    false
 }
 
 /// Runs what waiting queues hold as far as their fences have been reached
@@ -1715,8 +1735,15 @@ pub(crate) fn release_held(all: bool, by: Releaser) {
     };
     loop {
         RECHECK.store(false, Ordering::SeqCst);
-        drain_held(if all { DrainForce::All } else { DrainForce::None });
+        let full = drain_held(if all { DrainForce::All } else { DrainForce::None });
         drop(guard);
+        if full {
+            if let Some(host) = crate::host::host() {
+                host.wait_for_fewer_lists();
+            }
+            guard = releasing(by);
+            continue;
+        }
         if !crate::perf_flags::opt_release_held() || !RECHECK.load(Ordering::SeqCst) {
             break;
         }
@@ -1845,29 +1872,43 @@ fn release_held_at_present(presenting: This, late: bool) {
             return;
         }
     }
-    let guard = releasing(Releaser::Present);
-    RECHECK.store(false, Ordering::SeqCst);
-    if late {
-        drain_held(DrainForce::None);
-    }
-    // Scope the PresentX wait override strictly to the presenting queue (#6286)
-    // and, when `LARP_PRESENT_DEP_WAIT` is on, only to entries already queued
-    // before the escape pass (`67-moist-larp 2f23d6f7`).
-    let forcing = if dep_wait {
-        match present_escape_end(presenting) {
-            Some(end) => {
-                if timed_out {
-                    PRESENT_WAITS_TIMED_OUT.fetch_add(1, Ordering::Relaxed);
-                }
-                DrainForce::QueueUpTo(presenting as usize, end)
-            }
-            None => DrainForce::None,
+    let mut guard = releasing(Releaser::Present);
+    loop {
+        RECHECK.store(false, Ordering::SeqCst);
+        let mut full = false;
+        if late {
+            full = drain_held(DrainForce::None);
         }
-    } else {
-        DrainForce::QueueUpTo(presenting as usize, u64::MAX)
-    };
-    drain_held(forcing);
-    drop(guard);
+        // Scope the PresentX wait override strictly to the presenting queue (#6286)
+        // and, when `LARP_PRESENT_DEP_WAIT` is on, only to entries already queued
+        // before the escape pass (`67-moist-larp 2f23d6f7`).
+        if !full {
+            let forcing = if dep_wait {
+                match present_escape_end(presenting) {
+                    Some(end) => {
+                        if timed_out {
+                            PRESENT_WAITS_TIMED_OUT.fetch_add(1, Ordering::Relaxed);
+                        }
+                        DrainForce::QueueUpTo(presenting as usize, end)
+                    }
+                    None => DrainForce::None,
+                }
+            } else {
+                DrainForce::QueueUpTo(presenting as usize, u64::MAX)
+            };
+            full = drain_held(forcing);
+        }
+        if full {
+            drop(guard);
+            if let Some(host) = crate::host::host() {
+                host.wait_for_fewer_lists();
+            }
+            guard = releasing(Releaser::Present);
+            continue;
+        }
+        drop(guard);
+        break;
+    }
     drain_submit_lane();
     if crate::perf_flags::opt_release_held() && RECHECK.load(Ordering::SeqCst) {
         release_held(false, Releaser::Present);

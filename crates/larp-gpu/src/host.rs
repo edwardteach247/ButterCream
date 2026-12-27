@@ -28419,13 +28419,42 @@ impl Host {
     /// the air, at the next point where what they do can be observed
     /// ([`late`] lists those points); their host lists are reset and kept
     /// for reuse then, as a queue does for the lists it ran.
-    pub(crate) fn execute_late(&self, mut lists: Vec<crate::list::Detached>, mut order: Vec<usize>, queue: usize, after: [u64; 2]) {
+    pub(crate) fn execute_late(&self, lists: Vec<crate::list::Detached>, order: Vec<usize>, queue: usize, after: [u64; 2]) {
+        if self.execute_late_unwaited(lists, order, queue, after) {
+            self.wait_for_fewer_lists();
+        }
+    }
+
+    /// Waits until in-flight host lists drop below the active `LATE_MOST` cap.
+    /// Must NOT be called while holding `queue::RELEASING` or a queue's `held`
+    /// lock (`W23A-9(a)`, ref `02-larpcity 5b377f3f8 #1374`, `GPL-3.0-or-later`).
+    pub(crate) fn wait_for_fewer_lists(&self) {
+        let cap = effective_late_most(
+            late_most(),
+            crate::cardmem::amd_aperture_tight(),
+            amd_aperture_land_ahead_on(),
+        );
+        if total_in_flight_lists() >= cap {
+            relay_wait(WHY_MOST, |_| total_in_flight_lists() < cap);
+        }
+    }
+
+    /// Submits late work without blocking on `WHY_MOST`. Returns `true` if the
+    /// caller should call [`Self::wait_for_fewer_lists`] after dropping locks.
+    #[must_use]
+    pub(crate) fn execute_late_unwaited(
+        &self,
+        mut lists: Vec<crate::list::Detached>,
+        mut order: Vec<usize>,
+        queue: usize,
+        after: [u64; 2],
+    ) -> bool {
         // Stage 3.3: join any async parallel-encode chunks here on `larp-submit`
         // instead of stalling the title's submit thread inside `list::detach`.
         crate::list::resolve_detached(&mut lists, &mut order);
         if order.is_empty() {
             crate::list::recycle(lists, &order);
-            return;
+            return false;
         }
         // The profiler's zones of what is done here around the submission.
         let _zones = crate::submitzones::enter(crate::submitzones::Place::Join);
@@ -28495,7 +28524,7 @@ impl Host {
         let Some((submitted, sent)) = sent else {
             // (Not reached: a submission sent ahead always comes back.)
             crate::list::recycle(lists, &order);
-            return;
+            return false;
         };
         // Compute `flight_effects` & `has_land_work` outside any lock using atomic `HostList` flags.
         let n_lists = order.len();
@@ -28616,10 +28645,7 @@ impl Host {
             crate::cardmem::amd_aperture_tight(),
             amd_aperture_land_ahead_on(),
         );
-        if total_in_flight_lists() >= cap {
-            // Until there are fewer, not until there are none.
-            relay_wait(WHY_MOST, |_| total_in_flight_lists() < cap);
-        }
+        let full = total_in_flight_lists() >= cap;
         // (The lists of landed flights are reset by the lander, which each
         // landing wakes: not here, on the thread the frame waits for, nor
         // on the relay, whose landings every settle waits for.)
@@ -28633,6 +28659,7 @@ impl Host {
             list_count: lists_count as u32,
             fence: flight_f,
         });
+        full
     }
 
     /// Runs `list`, a closed list of frame generation's
@@ -44675,6 +44702,14 @@ pub fn set_borderless(on: bool) -> bool {
 
 pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lparam: isize) -> bool {
     let shown = SHOWN_IN.load(Ordering::Acquire);
+    if message == windows::Win32::UI::WindowsAndMessaging::WM_WINDOWPOSCHANGING
+        && shown != 0
+        && hwnd as usize == shown
+        && lparam != 0
+    {
+        enforce_borderless_bounds(HWND(hwnd), lparam);
+        return false;
+    }
     if shown != 0 && hwnd as usize == shown {
         if matches!(message, WM_ACTIVATE | WM_SIZE) {
             CHECK_FULLSCREEN.store(true, Ordering::Relaxed);
@@ -44925,6 +44960,59 @@ fn borderless_pos_flags(steal_focus: bool, had_focus: bool) -> (bool, SET_WINDOW
 
 /// Makes `hwnd` a borderless window over the monitor it is on, or, if it
 /// is one, puts back its frame, place and size. On the window's thread.
+/// Computes `[x, y, width, height]` covering `monitor`, trimming `short_px`
+/// vertically when DWM Composed Flip trim is active (`W23A-13(a)`, ported from
+/// `48-amer dd1af49`, `GPL-3.0-or-later`).
+/// Copyright (C) 2026 Moriz Brasco (AMER) — GPL-3.0 §7(b) notice preserved.
+fn borderless_rect(monitor: windows::Win32::Foundation::RECT, short_px: i32) -> [i32; 4] {
+    let w = (monitor.right - monitor.left).max(0);
+    let raw_h = (monitor.bottom - monitor.top).max(0);
+    let h = raw_h.saturating_sub(short_px.max(0));
+    [monitor.left, monitor.top, w, h]
+}
+
+/// Prevents the title from shrinking a borderless fullscreen window back down
+/// to its internal render resolution (e.g. 720p/900p on a 1080p display) by
+/// clamping incoming `WM_WINDOWPOSCHANGING` geometry to monitor bounds.
+/// Copyright (C) 2026 Moriz Brasco (AMER) — GPL-3.0 §7(b) notice preserved.
+fn enforce_borderless_bounds(hwnd: HWND, lparam: isize) {
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
+    use windows::Win32::UI::WindowsAndMessaging::{SWP_NOMOVE, SWP_NOSIZE, WINDOWPOS};
+    if !borderless_now(hwnd.0 as usize) {
+        return;
+    }
+    // SAFETY: `lparam` points at a live mutable `WINDOWPOS` for the duration of
+    // `WM_WINDOWPOSCHANGING` on the window's own thread.
+    unsafe {
+        let pos = &mut *(lparam as *mut WINDOWPOS);
+        if pos.flags.contains(SWP_NOMOVE | SWP_NOSIZE) {
+            return;
+        }
+        let mut monitor = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut monitor).as_bool() {
+            return;
+        }
+        let [x, y, cx, cy] = borderless_rect(monitor.rcMonitor, borderless_short_px());
+        if [pos.x, pos.y, pos.cx, pos.cy] != [x, y, cx, cy] {
+            pos.x = x;
+            pos.y = y;
+            pos.cx = cx;
+            pos.cy = cy;
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn borderless_rect_covers_monitor_and_honors_short_trim() {
+    let mon = windows::Win32::Foundation::RECT { left: -1920, top: 0, right: 0, bottom: 1080 };
+    assert_eq!(borderless_rect(mon, 0), [-1920, 0, 1920, 1080]);
+    assert_eq!(borderless_rect(mon, 1), [-1920, 0, 1920, 1079]);
+}
+
 fn switch_borderless(hwnd: HWND, steal_focus: bool, reason: &str) {
     if SWITCHING.swap(true, Ordering::AcqRel) {
         return;
@@ -44981,14 +45069,12 @@ fn switch_borderless(hwnd: HWND, steal_focus: bool, reason: &str) {
         if output.0 > 0 && output.1 > 0 {
             OVERSIZED_SWAPCHAIN.store(is_oversized(output, Some(mon_size)), Ordering::Relaxed);
         }
-        let short_px = borderless_short_px();
-        let target_w = m.right - m.left;
-        let target_h = (m.bottom - m.top).saturating_sub(short_px);
+        let [bx, by, target_w, target_h] = borderless_rect(m, borderless_short_px());
         let _ = SetWindowPos(
             hwnd,
             if take_fg { Some(HWND_TOP) } else { None },
-            m.left,
-            m.top,
+            bx,
+            by,
             target_w,
             target_h,
             borderless_flags,

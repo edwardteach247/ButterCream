@@ -9977,6 +9977,21 @@ fn renders_to(format: u32) -> bool {
     yes
 }
 
+/// An entry from `LAYOUT_UNDEFINED` with the discard flag straight into
+/// unordered access (`W23A-14`, ported from `48-amer dd1af49`, `GPL-3.0-or-later`).
+/// Copyright (C) 2026 Moriz Brasco (AMER) — GPL-3.0 §7(b) notice preserved.
+/// Compute passes that only overwrite hit pixels expect discarded texels to
+/// read as zero rather than stale alias-pool memory.
+#[inline]
+fn discarded_into_uav(layout: [u32; 2], flags: u32) -> bool {
+    layout[0] == LAYOUT_UNDEFINED
+        && flags & 1 != 0
+        && matches!(
+            layout[1],
+            LAYOUT_UNORDERED_ACCESS | LAYOUT_DIRECT_UNORDERED_ACCESS | LAYOUT_COMPUTE_UNORDERED_ACCESS
+        )
+}
+
 fn taken(
     layout: [u32; 2],
     flags: u32,
@@ -10000,7 +10015,9 @@ fn taken(
         Taken::Samples
     } else if target && clearable_rt_format(format).is_some() {
         Taken::Cleared
-    } else if !target && made.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) {
+    } else if (!target || discarded_into_uav(layout, flags))
+        && made.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+    {
         Taken::Copied
     } else {
         Taken::Other
@@ -13241,6 +13258,15 @@ mod scoped_copy_tests {
             taken([LAYOUT_UNDEFINED, LAYOUT_UNORDERED_ACCESS], 1, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, 67, 1),
             Some(Taken::Copied)
         );
+        // `48-amer dd1af49` (`W23A-14`): pooled RT+UAV with non-RT-clearable format entering UAV
+        // with discard still zeroes via `Taken::Copied`.
+        assert!(discarded_into_uav([LAYOUT_UNDEFINED, LAYOUT_UNORDERED_ACCESS], 1));
+        assert!(discarded_into_uav([LAYOUT_UNDEFINED, LAYOUT_DIRECT_UNORDERED_ACCESS], 1));
+        assert!(discarded_into_uav([LAYOUT_UNDEFINED, LAYOUT_COMPUTE_UNORDERED_ACCESS], 1));
+        assert!(!discarded_into_uav([LAYOUT_UNDEFINED, LAYOUT_UNORDERED_ACCESS], 0));
+        assert!(!discarded_into_uav([LAYOUT_UNDEFINED, LAYOUT_RENDER_TARGET], 1));
+        assert!(!discarded_into_uav([LAYOUT_RENDER_TARGET, LAYOUT_UNORDERED_ACCESS], 1));
+        assert_eq!(taken([LAYOUT_UNDEFINED, LAYOUT_UNORDERED_ACCESS], 1, rt_uav, 67, 1), Some(Taken::Copied));
     }
 
     #[test]

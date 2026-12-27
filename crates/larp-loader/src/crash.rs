@@ -723,6 +723,11 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
     if unsafe { emulate_amd_only(info) } {
         return -1; // EXCEPTION_CONTINUE_EXECUTION
     }
+    // NS3-1.5 (`W23A-4` #1405): pack-entry null-type read -> NO_TYPE (0xff).
+    // SAFETY: the system passes valid exception pointers.
+    if unsafe { crate::entry_type::answer(&*(*info).ExceptionRecord, &mut *(*info).ContextRecord) } {
+        return -1; // EXCEPTION_CONTINUE_EXECUTION
+    }
     // SAFETY: the system passes valid exception pointers.
     if unsafe { pool_not_set_up_yet(info) } {
         return -1; // EXCEPTION_CONTINUE_EXECUTION
@@ -900,7 +905,7 @@ fn read_u32_if_readable(at: usize) -> Option<u32> {
 
 /// Reads a `usize` only when `[at, at + size_of::<usize>())` is committed
 /// readable memory.
-fn read_usize_if_readable(at: usize) -> Option<usize> {
+pub(crate) fn read_usize_if_readable(at: usize) -> Option<usize> {
     if at == 0 || !readable(at, size_of::<usize>()) {
         return None;
     }

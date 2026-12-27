@@ -76,6 +76,34 @@ pub(crate) fn host_anisotropy(filter: u32, level: u32) -> u32 {
     crate::sampler::raised(level, crate::sampler::anisotropic(filter), crate::sampler::anisotropy_floor())
 }
 
+/// Clean-room far-tree static sampler mip LOD bias (`W23D-8(c)`).
+/// Leaves comparison samplers, point/non-aniso samplers, and default `0.0` bias
+/// untouched so canonical PSO blob keys stay identical unless a non-zero bias is active.
+#[inline]
+#[allow(dead_code)]
+pub(crate) fn far_tree_mip_bias(filter: u32, max_anisotropy: u32, comparison: u32, bias: f32) -> f32 {
+    let eligible = comparison == 1 && crate::sampler::anisotropic(filter) && max_anisotropy >= 2;
+    if eligible && bias.is_finite() && bias != 0.0 {
+        bias.clamp(-2.0, 2.0)
+    } else {
+        0.0
+    }
+}
+
+/// Encodes any non-zero static sampler `mip_lod_bias` into the PSO blob key so
+/// biased static root signatures never collide with unbiased cached blobs (`W23D-8(c)`).
+fn mip_bias_key_tag(samplers: &[StaticSampler]) -> Vec<u8> {
+    let any_nonzero = samplers.iter().any(|s| s.mip_lod_bias != 0.0);
+    if !any_nonzero {
+        return Vec::new();
+    }
+    let mut out = b"mipbias".to_vec();
+    for s in samplers {
+        out.extend_from_slice(&s.mip_lod_bias.to_bits().to_le_bytes());
+    }
+    out
+}
+
 /// Tag appended to a pipeline blob name when `LARP_ANISOTROPY` changes any of its
 /// static samplers so raised blobs stay separate from default blobs. Empty when
 /// `floor` is `None` or no sampler in `samplers` changes.
@@ -176,6 +204,7 @@ pub(crate) fn places(device: &ID3D12Device, samplers: &[StaticSampler]) -> Vec<u
         RUN_OWN.set(true);
     }
     bytes.extend_from_slice(&tag);
+    bytes.extend_from_slice(&mip_bias_key_tag(samplers));
     bytes
 }
 
@@ -1092,6 +1121,21 @@ mod tests {
         assert_eq!(samplers[1].MaxLOD, 12.0);
         assert_eq!(samplers[2].MaxLOD, 13.0);
         assert_eq!(samplers[3].MaxLOD, 14.0);
+        {
+            let mut s = sampler(&TITLE[0]);
+            s.mip_lod_bias = 0.0;
+            assert!(mip_bias_key_tag(&[s]).is_empty());
+            assert_eq!(far_tree_mip_bias(0x55, 8, 1, 0.0), 0.0);
+            assert_eq!(far_tree_mip_bias(0x55, 8, 1, -0.5), -0.5);
+            assert_eq!(far_tree_mip_bias(0x55, 8, 1, -9.0), -2.0);
+            assert_eq!(far_tree_mip_bias(0x55, 8, 1, f32::NAN), 0.0);
+            assert_eq!(far_tree_mip_bias(0x55, 8, 4, -0.5), 0.0);
+            let mut biased = s;
+            biased.mip_lod_bias = -0.5;
+            let tag = mip_bias_key_tag(&[biased]);
+            assert!(tag.starts_with(b"mipbias"));
+            assert_ne!(tag, mip_bias_key_tag(&[s]));
+        }
         // Comparing filter bits (0x80) and ComparisonFunc must NOT hide a collision.
         let mut colliding_pair = [
             base(0, D3D12_FILTER_MIN_MAG_MIP_LINEAR, D3D12_COMPARISON_FUNC_NEVER, 12.0),

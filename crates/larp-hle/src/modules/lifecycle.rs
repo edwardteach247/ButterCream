@@ -20,6 +20,9 @@ use windows_sys::core::{PCSTR, PCWSTR, w};
 
 use crate::{HleModule, hle_export};
 
+#[path = "input_method.rs"]
+pub mod input_method;
+
 type Routine = extern "system" fn(quiesced: u8, context: *mut c_void);
 
 // Port of VIctory's constrained-before-quiesced delivery. A desktop host
@@ -691,18 +694,45 @@ pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
         end();
     };
     let late = finish.clone();
+    let refused = finish.clone();
     // Not on the calling thread: titles hand the suspend to their window
     // thread and wait for it inside the routine.
-    std::thread::spawn(move || {
+    let suspending = on_thread(std::thread::Builder::new(), move || {
         larp_tracy::thread_name("larp: title suspend routines");
         super::placement::title_thread();
         constrain_then_suspend(&CONSTRAINED, &ROUTINES);
         finish("suspended");
     });
-    std::thread::spawn(move || {
+    if !suspending {
+        refused("no thread for the suspend routines");
+        return;
+    }
+    on_thread(std::thread::Builder::new(), move || {
         std::thread::sleep(SUSPEND_DEADLINE);
         late("did not finish suspending in time");
     });
+}
+
+/// Runs `run` on a fresh OS thread; returns `false` if Windows refuses creation
+/// (commit exhaustion) instead of panicking inside the title's close call
+/// (`W23A-10(b)`, ref `11-larp-rtx c79ae378`, `GPL-3.0-or-later`).
+fn on_thread(thread: std::thread::Builder, run: impl FnOnce() + Send + 'static) -> bool {
+    thread
+        .spawn(run)
+        .inspect_err(|error| tracing::error!(%error, "title: no thread to end it on"))
+        .is_ok()
+}
+
+#[cfg(test)]
+#[test]
+fn a_refused_thread_is_reported_and_does_not_panic() {
+    let (ran, runs) = std::sync::mpsc::channel();
+    let refused = ran.clone();
+    let huge = std::thread::Builder::new().stack_size(1 << 47);
+    assert!(!on_thread(huge, move || refused.send("refused").unwrap()));
+    assert!(on_thread(std::thread::Builder::new(), move || ran.send("ran").unwrap()));
+    assert_eq!(runs.recv_timeout(Duration::from_secs(5)), Ok("ran"));
+    assert!(runs.recv_timeout(Duration::from_millis(200)).is_err());
 }
 
 /// Set in the environment of a relaunched `larp`: an inherited handle
