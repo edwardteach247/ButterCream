@@ -127,6 +127,179 @@ fn is_transient_fs_err(e: &std::io::Error) -> bool {
         || matches!(e.raw_os_error(), Some(5 | 32 | 33 | 145 | 1224))
 }
 
+const TRASH_QUEUE_CAP: usize = 128;
+static TRASH_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static TRASH_RENAMED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static TRASH_DELETED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static TRASH_DEFERRED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+struct TrashQueue {
+    tx: Mutex<Option<std::sync::mpsc::SyncSender<PathBuf>>>,
+    state: Arc<(Mutex<usize>, std::sync::Condvar)>,
+}
+
+impl TrashQueue {
+    fn new(cap: usize, name: &str) -> Self {
+        Self::new_with(cap, name, |p| {
+            let _ = std::fs::remove_dir_all(p);
+        })
+    }
+
+    fn new_with(
+        cap: usize,
+        name: &str,
+        deleter: impl Fn(PathBuf) + Send + 'static,
+    ) -> Self {
+        let state = Arc::new((Mutex::new(0usize), std::sync::Condvar::new()));
+        let (tx, rx) = std::sync::mpsc::sync_channel::<PathBuf>(cap);
+        let worker_state = Arc::clone(&state);
+        let spawned = std::thread::Builder::new()
+            .name(name.to_string())
+            .spawn(move || {
+                for path in rx {
+                    deleter(path);
+                    TRASH_DELETED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let (lock, cv) = &*worker_state;
+                    let mut left = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    *left = left.saturating_sub(1);
+                    if *left == 0 {
+                        cv.notify_all();
+                    }
+                }
+            });
+        Self {
+            tx: Mutex::new(spawned.is_ok().then_some(tx)),
+            state,
+        }
+    }
+
+    /// Enqueues an already-renamed `.trash-*` directory without blocking autosave.
+    /// If the bounded queue is full or unavailable, the unique `.trash-*` sibling
+    /// remains safely outside live version names for the next scan/load to reap.
+    fn enqueue_trash_dir(&self, trash_path: PathBuf) -> bool {
+        let tx_guard = self.tx.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(tx) = tx_guard.as_ref() else {
+            TRASH_DEFERRED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return false;
+        };
+        {
+            let mut left = self.state.0.lock().unwrap_or_else(|e| e.into_inner());
+            *left += 1;
+        }
+        match tx.try_send(trash_path) {
+            Ok(()) => true,
+            Err(std::sync::mpsc::TrySendError::Full(_))
+            | Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
+                let (lock, cv) = &*self.state;
+                let mut left = lock.lock().unwrap_or_else(|e| e.into_inner());
+                *left = left.saturating_sub(1);
+                if *left == 0 {
+                    cv.notify_all();
+                }
+                TRASH_DEFERRED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                false
+            }
+        }
+    }
+
+    /// Atomically renames `path` to a unique `.trash-<pid>-<seq>` sibling so a
+    /// subsequent save can reuse `path` immediately with zero name collision,
+    /// then offloads recursive deletion to the bounded background worker (`W23C-6(a)`).
+    fn schedule_delete(&self, path: &Path) {
+        let Some(trash_path) = unique_trash_path(path) else {
+            let _ = std::fs::remove_dir_all(path);
+            return;
+        };
+        match std::fs::rename(path, &trash_path) {
+            Ok(()) => {
+                let renamed = TRASH_RENAMED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                if renamed == 1 {
+                    tracing::info!(
+                        from = %path.display(),
+                        to = %trash_path.display(),
+                        "game save: offloaded old save directory delete to background trash worker (W23C-6(a))"
+                    );
+                }
+                let _ = self.enqueue_trash_dir(trash_path);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => {
+                let _ = std::fs::remove_dir_all(path);
+            }
+        }
+    }
+
+    /// Waits up to `timeout` for queued background deletions to finish.
+    fn flush(&self, timeout: std::time::Duration) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        let (lock, cv) = &*self.state;
+        let mut left = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while *left > 0 {
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let (guard, res) = cv
+                .wait_timeout(left, deadline.saturating_duration_since(now))
+                .unwrap_or_else(|e| e.into_inner());
+            left = guard;
+            if res.timed_out() && *left > 0 {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+fn trash_queue() -> &'static TrashQueue {
+    static TRASH: std::sync::OnceLock<TrashQueue> = std::sync::OnceLock::new();
+    TRASH.get_or_init(|| TrashQueue::new(TRASH_QUEUE_CAP, "xgamesave-trash"))
+}
+
+fn unique_trash_path(path: &Path) -> Option<PathBuf> {
+    let pid = std::process::id();
+    for _ in 0..1024 {
+        let seq = TRASH_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let candidate = append_suffix(path, &format!("trash-{pid}-{seq}"));
+        match std::fs::symlink_metadata(&candidate) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(candidate),
+            Ok(_) => continue,
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
+fn schedule_delete_dir(path: &Path) {
+    trash_queue().schedule_delete(path);
+}
+
+fn enqueue_existing_trash_dir(path: PathBuf) {
+    let _ = trash_queue().enqueue_trash_dir(path);
+}
+
+fn is_trash_suffix(file: &str, valid_stem: impl Fn(&str) -> bool) -> bool {
+    let Some((stem, rest)) = file.rsplit_once(".trash-") else {
+        return false;
+    };
+    let Some((pid, seq)) = rest.split_once('-') else {
+        return false;
+    };
+    !pid.is_empty()
+        && !seq.is_empty()
+        && pid.bytes().all(|b| b.is_ascii_digit())
+        && seq.bytes().all(|b| b.is_ascii_digit())
+        && valid_stem(stem)
+}
+
+fn is_version_trash_dir(file: &str) -> bool {
+    is_trash_suffix(file, |stem| version_number(stem).is_some() || is_staging_dir(stem))
+}
+
+fn is_root_trash_dir(file: &str) -> bool {
+    is_trash_suffix(file, |stem| is_container_dir(stem) || is_gone_dir(stem))
+}
+
 fn remove_dir_all_if_exists(path: &Path) -> std::io::Result<()> {
     retry_transient_fs(|| match std::fs::remove_dir_all(path) {
         Ok(()) => Ok(()),
@@ -438,7 +611,7 @@ fn prune_old_versions(
         }
         let path = dir.join(format!("v{old}"));
         if is_whole_version(dir, old) {
-            let _ = std::fs::remove_dir_all(&path);
+            schedule_delete_dir(&path);
         } else if let Ok(broken) = unused_save_path(&path, "broken") {
             let _ = std::fs::rename(&path, &broken);
             tracing::warn!(
@@ -472,6 +645,9 @@ pub(crate) fn shutdown() {
     const GRACE: std::time::Duration = std::time::Duration::from_secs(3);
     if !SAVES.shutdown(GRACE) {
         tracing::warn!("game save: shutdown grace expired, pending updates may be lost");
+    }
+    if !trash_queue().flush(GRACE) {
+        tracing::warn!("game save: background trash drain timed out; leftover .trash-* dirs will be reaped on next launch");
     }
 }
 
@@ -714,7 +890,9 @@ fn current_inner(
                 Err(e) => return Err(e),
             }
         } else if is_staging_dir(&file) {
-            let _ = std::fs::remove_dir_all(entry.path());
+            schedule_delete_dir(&entry.path());
+        } else if is_version_trash_dir(&file) {
+            enqueue_existing_trash_dir(entry.path());
         }
     }
     committed.sort_unstable_by(|a, b| b.cmp(a));
@@ -766,7 +944,7 @@ fn current_inner(
             }
             let old = dir.join(format!("v{old}"));
             if names_this(dir, &old) {
-                let _ = std::fs::remove_dir_all(&old);
+                schedule_delete_dir(&old);
             } else {
                 // Only remove an empty leftover directory; never wipe a foreign/unreadable folder.
                 let _ = std::fs::remove_dir(&old);
@@ -986,7 +1164,9 @@ fn scan_result_with(
             continue;
         }
         if is_gone_dir(&file) {
-            let _ = std::fs::remove_dir_all(&path);
+            schedule_delete_dir(&path);
+        } else if is_root_trash_dir(&file) {
+            enqueue_existing_trash_dir(path);
         } else if file.contains(".migrated-") {
             // Converted old-layout folder preserved as a backup.
         } else if file.contains('~') {
@@ -2470,6 +2650,65 @@ mod read_tests {
         assert!(is_gone_dir("Slot~0123456789abcdef.gone"));
         assert!(is_gone_dir("Slot~0123456789abcdef.2.gone"));
         assert!(!is_gone_dir("notacontainer.gone"));
+        assert!(is_version_trash_dir("v3.trash-42-7"));
+        assert!(is_version_trash_dir("v3.1.new.trash-42-8"));
+        assert!(!is_version_trash_dir("notes.trash-42-8"));
+        assert!(is_root_trash_dir("Slot~0123456789abcdef.trash-42-9"));
+        assert!(is_root_trash_dir("Slot~0123456789abcdef.gone.trash-42-10"));
+        assert!(!is_root_trash_dir("random.trash-42-10"));
+    }
+
+    #[test]
+    fn background_trash_renames_immediately_avoids_collision_and_drains_cleanly() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("larp-xgamesave-bg-trash-{}-{unique}", std::process::id()));
+        let old_v1 = root.join("v1");
+        std::fs::create_dir_all(&old_v1).unwrap();
+        std::fs::write(old_v1.join("0"), b"old-save-payload").unwrap();
+
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let release_rx = Mutex::new(release_rx);
+        let queue = TrashQueue::new_with(1, "xgamesave-trash-test", move |p| {
+            let _ = started_tx.send(p.clone());
+            let _ = release_rx.lock().unwrap().recv();
+            let _ = std::fs::remove_dir_all(p);
+        });
+
+        // 1. Rename happens synchronously before background delete finishes; `v1` is freed immediately.
+        queue.schedule_delete(&old_v1);
+        let trashed_v1 = started_rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+        assert!(!old_v1.exists(), "original v1 must be moved aside immediately");
+        assert!(trashed_v1.exists(), "renamed .trash-* sibling should still exist while worker is paused");
+        assert!(is_version_trash_dir(&trashed_v1.file_name().unwrap().to_string_lossy()));
+
+        // 2. Recreate `v1` immediately with zero name collision while old trash is still pending.
+        std::fs::create_dir_all(&old_v1).unwrap();
+        std::fs::write(old_v1.join("0"), b"new-save-payload").unwrap();
+        assert_eq!(std::fs::read(old_v1.join("0")).unwrap(), b"new-save-payload");
+
+        // 3. Verify bounded queue never blocks when saturated (worker paused, queue cap=1).
+        let v2 = root.join("v2");
+        let v3 = root.join("v3");
+        std::fs::create_dir_all(&v2).unwrap();
+        std::fs::create_dir_all(&v3).unwrap();
+        let deferred_before = TRASH_DEFERRED.load(std::sync::atomic::Ordering::Relaxed);
+        queue.schedule_delete(&v2);
+        queue.schedule_delete(&v3);
+        assert!(!v2.exists());
+        assert!(!v3.exists());
+        assert!(TRASH_DEFERRED.load(std::sync::atomic::Ordering::Relaxed) >= deferred_before + 1);
+
+        // 4. Unblock worker and verify clean shutdown drain removes queued trash while preserving new `v1`.
+        release_tx.send(()).unwrap();
+        release_tx.send(()).unwrap();
+        assert!(queue.flush(std::time::Duration::from_secs(2)));
+        assert!(!trashed_v1.exists(), "old trashed v1 must be deleted asynchronously");
+        assert_eq!(std::fs::read(old_v1.join("0")).unwrap(), b"new-save-payload");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
