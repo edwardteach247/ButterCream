@@ -916,27 +916,74 @@ fn header() -> [u8; HEADER as usize] {
     header
 }
 
+const OPEN_SHARING_RETRIES: usize = 8;
+const OPEN_SHARING_BACKOFF: Duration = Duration::from_millis(250);
+
+fn is_transient_sharing_error(err: &std::io::Error) -> bool {
+    // ERROR_SHARING_VIOLATION (32) / ERROR_LOCK_VIOLATION (33) from a just-exited
+    // instance or brief AV scan must not permanently disable the 5+ GB store.
+    matches!(err.raw_os_error(), Some(32 | 33))
+}
+
+fn open_with_sharing_retry<T>(
+    path: &Path,
+    mut open: impl FnMut() -> std::io::Result<T>,
+    mut sleep: impl FnMut(Duration),
+) -> std::io::Result<T> {
+    for attempt in 0..=OPEN_SHARING_RETRIES {
+        match open() {
+            Ok(file) => {
+                if attempt > 0 {
+                    tracing::info!(
+                        path = %path.display(),
+                        retries = attempt,
+                        "dstorage store: recovered transient sharing violation opening file"
+                    );
+                }
+                return Ok(file);
+            }
+            Err(error) if attempt < OPEN_SHARING_RETRIES && is_transient_sharing_error(&error) => {
+                sleep(OPEN_SHARING_BACKOFF);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    unreachable!()
+}
+
 fn open_file(path: &Path) -> std::io::Result<std::fs::File> {
-    OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        // A second process does not write the same store.
-        .share_mode(FILE_SHARE_READ)
-        .open(path)
+    open_with_sharing_retry(
+        path,
+        || {
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                // A second process does not write the same store.
+                .share_mode(FILE_SHARE_READ)
+                .open(path)
+        },
+        std::thread::sleep,
+    )
 }
 
 fn open_file_nobuf(path: &Path) -> std::io::Result<std::fs::File> {
     use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_NO_BUFFERING;
-    OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .share_mode(FILE_SHARE_READ)
-        .custom_flags(FILE_FLAG_NO_BUFFERING)
-        .open(path)
+    open_with_sharing_retry(
+        path,
+        || {
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .share_mode(FILE_SHARE_READ)
+                .custom_flags(FILE_FLAG_NO_BUFFERING)
+                .open(path)
+        },
+        std::thread::sleep,
+    )
 }
 
 fn reopen_nobuf_data(
@@ -3241,5 +3288,60 @@ mod tests {
         assert!(after_ahead > after_all);
         drop(f);
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn open_with_sharing_retry_handles_transient_32_33_and_stops_on_fatal() {
+        let p = Path::new("data.bin");
+        let mut sleeps = Vec::new();
+        let mut calls = 0usize;
+        let ok = open_with_sharing_retry(
+            p,
+            || {
+                calls += 1;
+                match calls {
+                    1 => Err(std::io::Error::from_raw_os_error(32)),
+                    2 => Err(std::io::Error::from_raw_os_error(33)),
+                    _ => Ok(42usize),
+                }
+            },
+            |d| sleeps.push(d),
+        )
+        .unwrap();
+        assert_eq!(ok, 42);
+        assert_eq!(calls, 3);
+        assert_eq!(sleeps, vec![OPEN_SHARING_BACKOFF, OPEN_SHARING_BACKOFF]);
+
+        // Fatal error (e.g. access denied / err 5) fails immediately without sleeping.
+        let mut fatal_sleeps = 0usize;
+        let mut fatal_calls = 0usize;
+        let err: std::io::Error = open_with_sharing_retry(
+            p,
+            || -> std::io::Result<()> {
+                fatal_calls += 1;
+                Err(std::io::Error::from_raw_os_error(5))
+            },
+            |_| fatal_sleeps += 1,
+        )
+        .unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(5));
+        assert_eq!(fatal_calls, 1);
+        assert_eq!(fatal_sleeps, 0);
+
+        // Persistent err 32 stops after OPEN_SHARING_RETRIES retries.
+        let mut cap_sleeps = 0usize;
+        let mut cap_calls = 0usize;
+        let err: std::io::Error = open_with_sharing_retry(
+            p,
+            || -> std::io::Result<()> {
+                cap_calls += 1;
+                Err(std::io::Error::from_raw_os_error(32))
+            },
+            |_| cap_sleeps += 1,
+        )
+        .unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(32));
+        assert_eq!(cap_calls, OPEN_SHARING_RETRIES + 1);
+        assert_eq!(cap_sleeps, OPEN_SHARING_RETRIES);
     }
 }
