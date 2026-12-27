@@ -847,8 +847,9 @@ fn maybe_log_stage0_stats() {
         "dstorage: par_large stage0 counters"
     );
 }
-/// Maximum payload size eligible for a one-shot unbuffered-to-buffered fallback retry (`V6-A9`).
-const UNBUFFERED_RETRY_MAX_BYTES: usize = 4 << 20;
+/// Maximum payload size eligible for a one-shot unbuffered-to-buffered fallback retry (`V6-A9`, `W23A-10(a)`).
+/// Decoupled from `ZLIB_CACHE_MAX_ENTRY` (`4 MiB`) so damaged cached reads up to `16 MiB` retry cleanly.
+const UNBUFFERED_RETRY_MAX_BYTES: usize = 16 << 20;
 /// Per-archive and process-wide idle reopened reader handle caps (`OPEN_LIMIT = 64`, `V6-C2`).
 const MAX_IDLE_READERS_PER_FILE: usize = 16;
 const READER_OPEN_LIMIT: usize = 64;
@@ -3072,6 +3073,9 @@ fn scheduler() -> Option<&'static Scheduler> {
             std::env::var("LARP_DSTORAGE_PRIORITY").ok().as_deref(),
             small_cpu,
         );
+        let is_hybrid = larp_gpu::cpus::is_hybrid();
+        let ecores = larp_gpu::cpus::e_core_mask().count_ones() as usize;
+        let pin_bulk_ecores = should_pin_bulk_ecores(is_hybrid, ecores);
         let started = (0..workers)
             .filter(|&i| {
                 let fast_only = i < fast_workers;
@@ -3093,6 +3097,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                             scheduler,
                             fast_only,
                             !fast_only && !keep_normal,
+                            pin_bulk_ecores,
                             unpin_pending,
                             shield_burst,
                             shield_reader,
@@ -3111,6 +3116,10 @@ fn scheduler() -> Option<&'static Scheduler> {
             fast_workers,
             bulk_workers = started.saturating_sub(fast_workers),
             bulk_below_normal = !keep_normal,
+            is_hybrid,
+            ecores,
+            pin_bulk_ecores,
+            backlog_max_cpus = BULK_PRIO_BACKLOG_MAX_CPUS,
             "dstorage: split-lane workers started"
         );
         #[cfg(feature = "diagnostics")]
@@ -3741,14 +3750,26 @@ const BULK_PRIO_BACKLOG_PENDING: usize = 32;
 /// gameplay (`15,110` boosts/run on `Laptop-970M`) preempts render/title/audio
 /// threads on saturated physical cores while `6C/12T` (`9..=12T`) keeps the boost.
 const BULK_PRIO_BACKLOG_MIN_CPUS: usize = 9;
-/// Logical-CPU ceiling for backlog-triggered bulk priority boosting (leaves
-/// 16T+ `infgpu` CPU ceilings untouched during steady-state play).
-const BULK_PRIO_BACKLOG_MAX_CPUS: usize = 12;
+/// Logical-CPU ceiling for backlog-triggered bulk priority boosting (`W23C-5(c)`,
+/// ref `11-larp-rtx ca1c2b60`): covers `9..=16T` hosts (incl. 6C/12T and 8C/16T
+/// CPUs like Ryzen 7 7700X) so deep streaming backlogs cannot starve behind busy
+/// frame threads, while leaving `17T+` and light steady-state play at `BELOW_NORMAL`.
+const BULK_PRIO_BACKLOG_MAX_CPUS: usize = 16;
+/// Minimum E-core count required before pinning bulk DirectStorage workers onto
+/// efficiency cores on hybrid Intel CPUs (`W23C-5(c)`, ref `11-larp-rtx ca1c2b60`).
+/// With 4–7 E-cores, unbound list translators can occupy every E-core and starve
+/// pinned readers; uniform/dual-CCD CPUs (`!is_hybrid`) keep existing placement.
+const DEDICATED_ECORES: usize = 8;
+
+#[inline]
+fn should_pin_bulk_ecores(is_hybrid: bool, ecores: usize) -> bool {
+    !is_hybrid || ecores >= DEDICATED_ECORES
+}
 
 /// `LARP_DSTORAGE_BULK_PRIO` (default ON; `=0|off|false|no` burn-in kill-switch):
 /// temporarily lifts `dstorage-bulk-*` workers from `BELOW_NORMAL` to `NORMAL`
 /// while inflating a large Realtime (`class=3`) `ZLIB` chunk (`>= 4 MiB` dst) or
-/// while draining a deep backlog (`pending >= 32`) on `<= 12` logical-CPU hosts.
+/// while draining a deep backlog (`pending >= 32`) on `9..=16` logical-CPU hosts.
 fn bulk_prio_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
@@ -3757,7 +3778,7 @@ fn bulk_prio_enabled() -> bool {
             on,
             backlog_pending = BULK_PRIO_BACKLOG_PENDING,
             backlog_max_cpus = BULK_PRIO_BACKLOG_MAX_CPUS,
-            "dstorage: dynamic bulk worker NORMAL boost for large class=3 zlib & <=12T backlogs (LARP_DSTORAGE_BULK_PRIO=0: legacy BELOW_NORMAL)"
+            "dstorage: dynamic bulk worker NORMAL boost for large class=3 zlib & 9..=16T backlogs (LARP_DSTORAGE_BULK_PRIO=0: legacy BELOW_NORMAL)"
         );
         on
     })
@@ -4803,6 +4824,7 @@ fn work(
     scheduler: &'static Scheduler,
     fast_only: bool,
     drop_in_play: bool,
+    pin_bulk_ecores: bool,
     unpin_pending: usize,
     shield_burst: bool,
     shield_reader: usize,
@@ -4966,11 +4988,14 @@ fn work(
         if drop_in_play {
             let holding_input = larp_gpu::pipeline::holding_input();
             let world_drawn = larp_gpu::hdr::world_drawn_for();
-            // Never pin bulk workers onto slow/E-cores while loading the world (`world_drawn.is_none()`).
-            crate::modules::placement::bulk_thread_dynamic(
-                "dstorage",
-                world_drawn.is_some() && !backlog_unpinned,
-            );
+            // Never pin bulk workers onto slow/E-cores while loading the world (`world_drawn.is_none()`),
+            // nor onto hybrid Intel CPUs with `< DEDICATED_ECORES` (4–7) E-cores (`W23C-5(c)`).
+            if pin_bulk_ecores {
+                crate::modules::placement::bulk_thread_dynamic(
+                    "dstorage",
+                    world_drawn.is_some() && !backlog_unpinned,
+                );
+            }
             let (want_below, rt_zlib_boost, backlog_boost) = bulk_want_below_normal_for_batch(
                 burst_boost_mode(),
                 holding_input,
@@ -7610,7 +7635,10 @@ fn zlib_cache_active_shards_for(
 const ZLIB_ADMIT_SETS: usize = 128;
 const ZLIB_ADMIT_WAYS: usize = 4;
 const UNCACHED_RETRY_SECTOR: usize = 4096;
-const UNCACHED_RETRY_MAX: usize = 4 << 20;
+/// Maximum record size reread past the OS file cache after a failed decode
+/// (`W23A-10(a)`, ref `11-larp-rtx a97e4e32`). Decoupled from `ZLIB_CACHE_MAX_ENTRY`
+/// (`4 MiB`) because retries are rare and freed immediately (`#5035`: `5.7 MiB` record).
+const UNCACHED_RETRY_MAX: usize = 16 << 20;
 const LOW_RAM_ENGAGE_BYTES: u64 = 3 << 30;
 const LOW_RAM_RELEASE_BYTES: u64 = 5 << 30;
 const LOW_RAM_CHECK_MS: u64 = 250;
@@ -7657,7 +7685,7 @@ fn uncached_retry() -> bool {
 }
 
 /// Sector-aligned `(aligned_offset, aligned_len, head_skip)` for `read_uncached_at`,
-/// capped at [`UNCACHED_RETRY_MAX`] (`4 MiB`).
+/// capped at [`UNCACHED_RETRY_MAX`] (`16 MiB`).
 fn sector_span(offset: u64, len: usize, sector: usize) -> Option<(u64, usize, usize)> {
     if len == 0 || sector == 0 || !sector.is_power_of_two() {
         return None;
@@ -8861,7 +8889,7 @@ fn read_entry_into(entry: &File, offset: u64, out: &mut [u8], use_ioring: bool) 
                 path = %entry.path,
                 len = out.len(),
                 err = ?res.err(),
-                "dstorage: unbuffered read <=4 MiB failed; retrying once on buffered handle (said once)"
+                "dstorage: unbuffered read <=16 MiB failed; retrying once on buffered handle (said once)"
             );
         }
     }
@@ -9354,6 +9382,66 @@ mod queue_tests {
         assert_eq!(&*eof_tail, &payload[9000..10_000]);
 
         assert!(read_uncached_at(&file, 9500, 1000).is_err());
+        assert!(read_uncached_at(&file, 0, UNCACHED_RETRY_MAX + 1).is_err());
+        drop(file);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn uncached_retry_reads_up_to_16_mib_decoupled_from_zlib_cache_entry_cap() {
+        // `#5035`: 5.7 MiB record exceeds `ZLIB_CACHE_MAX_ENTRY` (4 MiB) and must retry cleanly.
+        const REPRO_5035_BYTES: usize = 5_963_776;
+        const { assert!(REPRO_5035_BYTES > ZLIB_CACHE_MAX_ENTRY) };
+        const { assert!(UNCACHED_RETRY_MAX == 16 << 20) };
+        const { assert!(UNBUFFERED_RETRY_MAX_BYTES == 16 << 20) };
+
+        assert_eq!(
+            sector_span(0, REPRO_5035_BYTES, UNCACHED_RETRY_SECTOR),
+            Some((0, REPRO_5035_BYTES.next_multiple_of(UNCACHED_RETRY_SECTOR), 0))
+        );
+        assert_eq!(
+            sector_span(0, UNCACHED_RETRY_MAX, UNCACHED_RETRY_SECTOR),
+            Some((0, UNCACHED_RETRY_MAX, 0))
+        );
+        assert_eq!(sector_span(1, UNCACHED_RETRY_MAX, UNCACHED_RETRY_SECTOR), None);
+        assert!(PageAlignedBuf::alloc(UNCACHED_RETRY_MAX, UNCACHED_RETRY_SECTOR, 0, UNCACHED_RETRY_MAX).is_ok());
+
+        let dir = std::env::temp_dir().join(format!(
+            "larp-uncached-retry-16m-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("large.rpf");
+        {
+            use std::os::windows::fs::FileExt;
+            let writer = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&path)
+                .unwrap();
+            writer.set_len(UNCACHED_RETRY_MAX as u64).unwrap();
+            writer.seek_write(&[0x5A, 0xA5, 0x33, 0xCC], 0).unwrap();
+            writer.seek_write(&[0x11, 0x22, 0x33, 0x44], (REPRO_5035_BYTES - 4) as u64).unwrap();
+            writer.seek_write(&[0xDE, 0xAD, 0xBE, 0xEF], (UNCACHED_RETRY_MAX - 4) as u64).unwrap();
+        }
+        let file = std::fs::File::open(&path).unwrap();
+
+        let mid = read_uncached_at(&file, 0, REPRO_5035_BYTES).expect("5.7 MiB retry must succeed");
+        assert_eq!(mid.len(), REPRO_5035_BYTES);
+        assert_eq!(&mid[0..4], &[0x5A, 0xA5, 0x33, 0xCC]);
+        assert_eq!(&mid[REPRO_5035_BYTES - 4..], &[0x11, 0x22, 0x33, 0x44]);
+
+        let full = read_uncached_at(&file, 0, UNCACHED_RETRY_MAX).expect("16 MiB retry must succeed");
+        assert_eq!(full.len(), UNCACHED_RETRY_MAX);
+        assert_eq!(&full[0..4], &[0x5A, 0xA5, 0x33, 0xCC]);
+        assert_eq!(&full[UNCACHED_RETRY_MAX - 4..], &[0xDE, 0xAD, 0xBE, 0xEF]);
+
         assert!(read_uncached_at(&file, 0, UNCACHED_RETRY_MAX + 1).is_err());
         drop(file);
         let _ = std::fs::remove_dir_all(&dir);
@@ -10145,7 +10233,9 @@ mod queue_tests {
 
         assert!(!should_retry_unbuffered_as_buffered(0));
         assert!(should_retry_unbuffered_as_buffered(4 << 20));
-        assert!(!should_retry_unbuffered_as_buffered((4 << 20) + 1));
+        assert!(should_retry_unbuffered_as_buffered(5_963_776));
+        assert!(should_retry_unbuffered_as_buffered(16 << 20));
+        assert!(!should_retry_unbuffered_as_buffered((16 << 20) + 1));
     }
 
     #[test]
@@ -10453,11 +10543,11 @@ mod queue_tests {
         // Settled gameplay (>= 5 s): drops cleanly to BELOW_NORMAL so 1% lows never regress.
         assert!(bulk_want_below_normal(1, false, 500, Some(WORLD_LOAD_SETTLE), 64));
 
-        // Dynamic `LARP_DSTORAGE_BULK_PRIO` gameplay boost:
+        // Dynamic `LARP_DSTORAGE_BULK_PRIO` gameplay boost (`W23C-5(c)`):
         // - boosts on large class=3 zlib regardless of core count or queue depth
-        // - boosts on deep backlog (`>= 32`) ONLY on `9..=12` logical-CPU hosts
+        // - boosts on deep backlog (`>= 32`) on `9..=16` logical-CPU hosts (incl. 6C/12T and 8C/16T)
         //   (`<= 8T` stays BELOW_NORMAL to stop preempting saturated 4C/8T cores)
-        // - stays BELOW_NORMAL on 16T+ light/non-RT streaming so `infgpu` CPU ceiling is untouched
+        // - stays BELOW_NORMAL on 16T light/non-RT streaming (< 32 pending) and 17T+ ordinary backlogs
         // - kill-switch (`bulk_prio_on = false`) and `LARP_DSTORAGE_BOOST=0` disable unconditionally.
         assert_eq!(
             bulk_want_below_normal_for_batch(1, false, 500, Some(WORLD_LOAD_SETTLE), 0, true, true, 16),
@@ -10479,8 +10569,26 @@ mod queue_tests {
             bulk_want_below_normal_for_batch(1, false, 500, Some(WORLD_LOAD_SETTLE), 31, true, false, 12),
             (true, false, false)
         );
+        // 13-16T starvation guard (`W23C-5(c)`, e.g. Ryzen 7 7700X 16T & 6P+4E 16T):
+        assert_eq!(
+            bulk_want_below_normal_for_batch(1, false, 500, Some(WORLD_LOAD_SETTLE), 31, true, false, 16),
+            (true, false, false)
+        );
+        assert_eq!(
+            bulk_want_below_normal_for_batch(1, false, 500, Some(WORLD_LOAD_SETTLE), 32, true, false, 13),
+            (false, false, true)
+        );
         assert_eq!(
             bulk_want_below_normal_for_batch(1, false, 500, Some(WORLD_LOAD_SETTLE), 72, true, false, 16),
+            (false, false, true)
+        );
+        // 17T+ / 24T hybrid ordinary backlog stays BELOW_NORMAL (RT zlib still boosts):
+        assert_eq!(
+            bulk_want_below_normal_for_batch(1, false, 500, Some(WORLD_LOAD_SETTLE), 72, true, false, 17),
+            (true, false, false)
+        );
+        assert_eq!(
+            bulk_want_below_normal_for_batch(1, false, 500, Some(WORLD_LOAD_SETTLE), 72, true, false, 24),
             (true, false, false)
         );
         assert_eq!(
@@ -10491,6 +10599,16 @@ mod queue_tests {
             bulk_want_below_normal_for_batch(0, false, 500, Some(WORLD_LOAD_SETTLE), 72, true, true, 12),
             (true, false, false)
         );
+
+        // Hybrid E-core pinning policy (`W23C-5(c)`, ref `11-larp-rtx ca1c2b60`):
+        // - uniform / dual-CCD non-hybrid CPUs (`is_hybrid = false`): preserve existing placement
+        // - hybrid with 4-7 E-cores (e.g. 6P+4E i5-13400F 16T): DO NOT pin bulk readers
+        // - hybrid with >=8 E-cores (e.g. 8P+8E i7-14650HX 24T): allow E-core pinning
+        assert!(should_pin_bulk_ecores(false, 0));
+        assert!(!should_pin_bulk_ecores(true, 4));
+        assert!(!should_pin_bulk_ecores(true, 7));
+        assert!(should_pin_bulk_ecores(true, 8));
+        assert!(should_pin_bulk_ecores(true, 16));
 
         // Lone large-ZLIB aligned slot rescue (`batch.len() > 1 && planned_ops == 1`) & non-direct reason classification.
         assert!(should_rescue_lone_aligned_slot(true, 1, ZLIB, 4 << 20));
