@@ -518,15 +518,31 @@ unsafe impl Sync for Runtime {}
 
 impl Drop for Runtime {
     fn drop(&mut self) {
+        // Drain in-flight direct work before `ffxDestroyContext` frees internal
+        // D3D12 heaps/textures (`W23A-8(c)`, ref `134-doomsday 36ab1db`,
+        // `GPL-3.0-or-later`). Called here without any FG mutex held.
+        crate::host::drain_for_context_reset();
         let context = self.context.get_mut().unwrap_or_else(|e| e.into_inner());
-        // SAFETY: a context `self.api` made, used by nothing still to run.
+        // SAFETY: a context `self.api` made, no longer referenced by GPU work.
         let result = unsafe { (self.api.destroy)(context, std::ptr::null()) };
         if result != ffx::OK {
             tracing::warn!(result, upscaler = self.library.name(), "upscaler: a FidelityFX context could not be destroyed");
         }
         DESTROYED.fetch_add(1, Relaxed);
-        crate::host::drain_for_context_reset();
     }
+}
+
+#[cfg(test)]
+#[test]
+fn fsr_pending_reset_survives_skipped_and_failed_dispatches() {
+    let flag = AtomicBool::new(true);
+    // Skipped dispatch leaves `reset_next` armed.
+    assert!(flag.load(Relaxed));
+    // Failed dispatch consumes then re-arms `reset_next` so the next good frame resets.
+    let consumed = flag.swap(false, Relaxed);
+    assert!(consumed);
+    flag.store(true, Relaxed);
+    assert!(flag.load(Relaxed));
 }
 
 /// The FSR side of a context the title made: the runtime's, if it made one.

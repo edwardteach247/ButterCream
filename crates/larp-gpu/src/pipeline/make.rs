@@ -628,6 +628,11 @@ pub(crate) struct Pending {
     /// made again ([`Pending::make`], [`ready`]).
     out_of_memory: AtomicU32,
     retry_at: AtomicU64,
+    /// Bounded retry count and `host::now_ms()` backoff deadline for transient
+    /// D3D12 driver PSO refusals (`W23A-14`, `48-amer dd1af49`, `GPL-3.0-or-later`).
+    /// Copyright (C) 2026 Moriz Brasco (AMER) — GPL-3.0 §7(b) notice preserved.
+    retry_count: AtomicU8,
+    retry_after_ms: AtomicU64,
     /// Win32 thread ID of the worker currently building this pipeline (0 when none),
     /// so a foreground draw blocking in [`wait_for`] or [`until_made`] can boost a
     /// `THREAD_PRIORITY_LOWEST` background worker and avoid multi-second priority inversion.
@@ -1008,6 +1013,8 @@ impl Pending {
             state_of: None,
             out_of_memory: AtomicU32::new(0),
             retry_at: AtomicU64::new(0),
+            retry_count: AtomicU8::new(0),
+            retry_after_ms: AtomicU64::new(0),
             maker_tid: AtomicU32::new(0),
             lazy: AtomicBool::new(false),
             entry_scope: OnceLock::new(),
@@ -1051,6 +1058,8 @@ impl Pending {
             state_of: None,
             out_of_memory: AtomicU32::new(0),
             retry_at: AtomicU64::new(0),
+            retry_count: AtomicU8::new(0),
+            retry_after_ms: AtomicU64::new(0),
             maker_tid: AtomicU32::new(0),
             lazy: AtomicBool::new(false),
             entry_scope: OnceLock::new(),
@@ -1087,6 +1096,8 @@ impl Pending {
             state_of: Some(base.clone()),
             out_of_memory: AtomicU32::new(0),
             retry_at: AtomicU64::new(0),
+            retry_count: AtomicU8::new(0),
+            retry_after_ms: AtomicU64::new(0),
             maker_tid: AtomicU32::new(0),
             lazy: AtomicBool::new(false),
             entry_scope: OnceLock::new(),
@@ -1369,6 +1380,13 @@ impl Pending {
             self.completion.notify();
             return;
         }
+        if made.is_none() && super::host::take_transient_driver_refusal() && self.schedule_driver_retry() {
+            self.completion.notify();
+            return;
+        }
+        if made.is_some() {
+            self.retry_after_ms.store(0, Ordering::Release);
+        }
         if self.out_of_memory.load(Ordering::Relaxed) != 0 && made.is_some() {
             tracing::info!(
                 pipeline = %self.key,
@@ -1416,12 +1434,45 @@ impl Pending {
         }
     }
 
+    /// True while this pipeline is cooling down after a transient driver refusal.
+    #[inline]
+    fn in_driver_backoff(&self, now_ms: u64) -> bool {
+        let until = self.retry_after_ms.load(Ordering::Acquire);
+        until != 0 && now_ms < until
+    }
+
+    /// Re-arms this pipeline for bounded backoff retry (`1000, 2000, 4000, 8000` ms).
+    fn schedule_driver_retry(&self) -> bool {
+        const MAX_DRIVER_RETRIES: u8 = 4;
+        let attempt = self.retry_count.fetch_add(1, Ordering::AcqRel);
+        if attempt >= MAX_DRIVER_RETRIES {
+            self.retry_after_ms.store(0, Ordering::Release);
+            return false;
+        }
+        let delay_ms = driver_retry_delay_ms(attempt);
+        let until = crate::host::now_ms().saturating_add(delay_ms);
+        {
+            let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+            self.retry_after_ms.store(until, Ordering::Release);
+            self.queue_state.store(NOT_QUEUED, Ordering::Release);
+        }
+        tracing::warn!(
+            pipeline = %self.key,
+            attempt = attempt + 1,
+            max_retries = MAX_DRIVER_RETRIES,
+            delay_ms,
+            "pipeline: driver refused PSO; scheduled bounded backoff retry"
+        );
+        true
+    }
+
     /// Refused for want of memory and not queued again yet: nothing is
     /// making it, so a wait for it ends.
     fn backed_off(&self) -> bool {
         self.made.get().is_none()
             && self.queue_state.load(Ordering::Relaxed) == NOT_QUEUED
-            && self.out_of_memory.load(Ordering::Relaxed) != 0
+            && (self.out_of_memory.load(Ordering::Relaxed) != 0
+                || self.in_driver_backoff(crate::host::now_ms()))
     }
 
     /// Whether it is a compute pipeline.
@@ -2588,7 +2639,9 @@ fn ready_slow(p: &Arc<Pending>) -> Option<&HostPipeline> {
             super::created::note_quad(&base.key);
         }
     }
-    if p.made.get().is_none() && frame < p.retry_at.load(Ordering::Relaxed) {
+    if p.made.get().is_none()
+        && (frame < p.retry_at.load(Ordering::Relaxed) || p.in_driver_backoff(crate::host::now_ms()))
+    {
         return None;
     }
     if p.made.get().is_none() {
@@ -3955,7 +4008,37 @@ fn until_made(p: &Pending, left: Duration) {
     if tid != 0 {
         boost_maker_thread(tid);
     }
-    p.completion.wait(started, left, || p.made.get().is_some());
+    p.completion.wait(started, left, || {
+        p.made.get().is_some() || p.in_driver_backoff(crate::host::now_ms())
+    });
+}
+
+#[inline]
+const fn driver_retry_delay_ms(attempt: u8) -> u64 {
+    let shift = if attempt > 3 { 3 } else { attempt };
+    1_000_u64 << (shift as u32)
+}
+
+#[cfg(test)]
+#[test]
+fn driver_retry_backoff_doubles_and_stops_at_retry_limit() {
+    assert_eq!(driver_retry_delay_ms(0), 1_000);
+    assert_eq!(driver_retry_delay_ms(1), 2_000);
+    assert_eq!(driver_retry_delay_ms(2), 4_000);
+    assert_eq!(driver_retry_delay_ms(3), 8_000);
+    assert_eq!(driver_retry_delay_ms(9), 8_000);
+    let p = Pending::new(Vec::new(), None);
+    assert!(!p.in_driver_backoff(0));
+    for _ in 0..4 {
+        assert!(p.schedule_driver_retry());
+        assert_eq!(p.queue_state.load(Ordering::Acquire), NOT_QUEUED);
+        let until = p.retry_after_ms.load(Ordering::Acquire);
+        assert!(until > 0);
+        assert!(p.in_driver_backoff(until - 1));
+        assert!(!p.in_driver_backoff(until));
+    }
+    assert!(!p.schedule_driver_retry());
+    assert_eq!(p.retry_after_ms.load(Ordering::Acquire), 0);
 }
 
 /// Computes the per-pipeline `warm-manifest-v2.bin` scope shared by runtime

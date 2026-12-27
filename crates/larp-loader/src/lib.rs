@@ -44,6 +44,7 @@ mod crash;
 mod crash_dump;
 pub mod detail;
 mod detour;
+pub mod entry_type;
 mod fixup_miss;
 pub mod frame_batch_take;
 pub mod fwpool;

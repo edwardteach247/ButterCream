@@ -7643,6 +7643,9 @@ impl State {
         self.mdei_ff_deferred = 0;
         self.mdei_run.window_vis_latch.clear();
         self.table_slab.clear();
+        // `W23A-14` (`11-larp-rtx aaf66d5b`): clear buffer-view lookup on list cut
+        // so the new host list re-runs `readable` without discarding allocated slots.
+        self.byte_views.clear();
         // `stage_bind_cache` validates `c.part == self.part` (just incremented above),
         // so zeroing `list_id` on every cut/replay is redundant.
         for block in &mut self.upload_blocks {
@@ -8452,8 +8455,24 @@ impl State {
         self.bind_inner(list, p, compute, true)
     }
 
+    /// Whether a compute dispatch of `p` traces a title TLAS that has not been
+    /// built yet and must be dropped on AMD Windows (`W23A-3(a)`, `02-larpcity #1450`).
+    fn traces_unbuilt(&self, p: &HostPipeline) -> bool {
+        p.stages.iter().any(|s| {
+            s.plan.structures
+                && crate::rt::leaves_unbuilt_out(&s.shader.hash)
+                && s.plan.structure_user.iter().flatten().any(|&(slot, dword)| {
+                    self.structure_view_address(true, slot, dword)
+                        .is_some_and(|title| crate::rt::unbuilt(title, &s.shader.hash))
+                })
+        })
+    }
+
     fn bind_inner(&mut self, list: &HostList, p: &HostPipeline, compute: bool, check_pass_state: bool) -> bool {
         let _zone = larp_tracy::zone_fine!("draw: bind (pipeline, roots, tables)");
+        if compute && self.traces_unbuilt(p) {
+            return false;
+        }
         if !p.stages.is_empty() {
             prefetch_t0(p.stages.as_ptr());
         }
@@ -8941,8 +8960,8 @@ impl State {
                 blend_factor(list, Some(&factor));
             }
             // SAFETY: an open list and a live pipeline (`W16A-10 #1` serializes first bind per PSO;
-            // auto-escalates to striped locking on non-DevMode NVIDIA driver 621.47).
-            active_first_bind.run(pso_raw, || unsafe { l.SetPipelineState(active_pso) });
+            // `W23A-14` escalates to sorted 256-stripe shared-shader locking on NVIDIA).
+            active_first_bind.run_for_stages(pso_raw, &p.stages, || unsafe { l.SetPipelineState(active_pso) });
             if !std::ptr::eq(active_pso, &p.pso) {
                 list.keep(active_pso);
             }
@@ -10475,7 +10494,22 @@ impl State {
         let requested = if threads { groups_of(p, asked) } else { asked };
         let base_slot = group_base(p);
         let max_1d_x = crate::hostcaps::max_1d_dispatch_size().max(crate::indirect::PART);
-        let sent = if base_slot.is_some() {
+        let capped_viewport_sprite = p
+            .stages
+            .first()
+            .is_some_and(|s| crate::indirect::is_viewport_sprite_capped(&s.shader.hash));
+        let sent = if capped_viewport_sprite {
+            let capped = crate::indirect::cap_direct(requested);
+            if capped == [0; 3] {
+                once!(
+                    pipeline = %p.name,
+                    ?requested,
+                    "dispatch: dropped runaway PreRenderViewportSprite (> 2^20 groups, W23A-3(b))"
+                );
+                return;
+            }
+            capped
+        } else if base_slot.is_some() {
             // Programs with `USER_GROUP_BASE` split cleanly across `(z, y, x)`
             // via nested `parts()` loops below (`V6-A7`, ref `11-larp-rtx fc6d006a`).
             requested
@@ -19716,5 +19750,16 @@ mod old_shadows_tests {
                 assert_eq!(w, 0x1111u32, "non-HISTORY slot {i} must stay untouched");
             }
         }
+    }
+
+    #[test]
+    fn replay_clears_byte_views_and_keeps_allocated_slots() {
+        let mut state = State::default();
+        state.list_views.insert((7, 0), 3);
+        state.byte_views.insert((7, [9; 4]), (12, 1));
+        state.part += 1;
+        state.byte_views.clear();
+        assert!(state.byte_views.is_empty());
+        assert_eq!(state.list_views[&(7, 0)], 3);
     }
 }

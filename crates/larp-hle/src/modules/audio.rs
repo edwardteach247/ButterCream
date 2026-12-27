@@ -2278,7 +2278,17 @@ fn wake_decoder(voice_index: u32, urgent: bool) {
                         XMA_PARKED[shard].store(false, std::sync::atomic::Ordering::Relaxed);
                     }
                 })
-                .map_or_else(|_| std::thread::current(), |h| h.thread().clone())
+                .map_or_else(
+                    |error| {
+                        tracing::warn!(
+                            shard,
+                            %error,
+                            "audio: XMA decoder worker refused by OS; falling back to caller thread handle"
+                        );
+                        std::thread::current()
+                    },
+                    |h| h.thread().clone(),
+                )
         })
     });
     let shard = (voice_index as usize) % XMA_SHARDS;

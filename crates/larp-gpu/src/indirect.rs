@@ -2073,6 +2073,28 @@ const OVER_Q3: &[&str] = &[
     "ff6fdf23ce0b9048", // SpatialFilter (4x larger at Q3 full-res SR)
 ];
 
+/// `ptfx_CS_PreRenderViewportSprite`: explosions TDR guard (`W23A-3(b)`,
+/// ref `11-larp-rtx 801f9e15`, `GPL-3.0-or-later`). Always bounded to `PART`
+/// (`65,535`) groups per axis and zeroed above `MOST_VIEWPORT_SPRITE_GROUPS`.
+pub(crate) const PRE_RENDER_VIEWPORT_SPRITE: &str = "186de5778eb555c8";
+pub(crate) const MOST_VIEWPORT_SPRITE_GROUPS: u64 = 1 << 20;
+
+#[inline]
+pub(crate) fn is_viewport_sprite_capped(hash: &str) -> bool {
+    hash.eq_ignore_ascii_case(PRE_RENDER_VIEWPORT_SPRITE)
+}
+
+#[inline]
+pub(crate) fn cap_direct(groups: [u32; 3]) -> [u32; 3] {
+    let clamped = groups.map(|n| n.min(PART));
+    let total: u64 = clamped.into_iter().map(u64::from).product();
+    if total > MOST_VIEWPORT_SPRITE_GROUPS {
+        [0; 3]
+    } else {
+        clamped
+    }
+}
+
 /// Armed by `larp_hle::rt_clarity` while GI Ultra (Q3) full-res SR is active.
 static Q3_SPLIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -2181,6 +2203,22 @@ fn bounded_at(hash: &str, q3: bool, big: bool, unread_split: bool) -> Option<Bou
     match BOUNDED.binary_search_by(|(h, _)| (*h).cmp(hash)) {
         Ok(i) => Some(BOUNDED[i].1),
         Err(_) => (!unread_split).then_some(Bound::Unread),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn viewport_sprite_cap_direct_clamps_axes_and_drops_runaway() {
+    assert!(is_viewport_sprite_capped(PRE_RENDER_VIEWPORT_SPRITE));
+    assert!(is_viewport_sprite_capped("186DE5778EB555C8"));
+    assert!(!is_viewport_sprite_capped("0000000000000000"));
+    for kept in [[0; 3], [1; 3], [PART, 1, 1], [1024, 1024, 1], [0, PART, PART]] {
+        assert_eq!(cap_direct(kept), kept);
+    }
+    assert_eq!(cap_direct([PART + 1, 1, 1]), [PART, 1, 1]);
+    assert_eq!(cap_direct([u32::MAX, 0, 1]), [PART, 0, 1]);
+    for runaway in [[1024, 1024, 2], [1025, 1024, 1], [PART, 17, 1], [u32::MAX; 3]] {
+        assert_eq!(cap_direct(runaway), [0; 3], "{runaway:?}");
     }
 }
 

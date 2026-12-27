@@ -8601,6 +8601,109 @@ fn buffer_uav(
     Some((kept, shift))
 }
 
+/// Whether `count` levels or slices from `first` on are among `of` of them,
+/// at least one; `u32::MAX`: all from `first` on (`02-larpcity 621324155 #1377`).
+#[inline]
+fn within(first: u32, count: u32, of: u32) -> bool {
+    first < of && (count == u32::MAX || (count > 0 && count <= of - first))
+}
+
+/// Returns `(slice_word_index, slices_per_element)` for SRV dimensions that name
+/// slices (`Texture1DArray`/`Texture2DArray`/`Texture2DMSArray`/`TextureCubeArray`).
+#[inline]
+fn slices_named(words: &[u32; 10]) -> Option<(usize, u32)> {
+    match words[1] {
+        3 | 5 => Some((6, 1)),
+        7 => Some((4, 1)),
+        10 => Some((6, 6)),
+        _ => None,
+    }
+}
+
+/// Clamps an SRV's mip range onto `0..mips` (matching `texevents::from_level`).
+#[inline]
+fn clamp_srv_levels(w: &mut [u32; 10], mips: u32) {
+    let clamp_at = match w[1] {
+        2 | 8 | 9 => 6,
+        3 | 10 => 8,
+        4 => 7,
+        5 => 9,
+        _ => return,
+    };
+    let levels = mips.max(1);
+    let (first, count) = (w[4], w[5]);
+    let host_first = first.min(levels - 1);
+    w[5] = if count == u32::MAX {
+        u32::MAX
+    } else {
+        first
+            .saturating_add(count)
+            .saturating_sub(host_first)
+            .clamp(1, levels - host_first)
+    };
+    w[4] = host_first;
+    let clamp = f32::from_bits(w[clamp_at]);
+    w[clamp_at] = clamp.max(0.0).to_bits();
+}
+
+/// Moves an SRV onto the levels and slices `d` actually has instead of leaving
+/// a null black-edge view (`W23A-7(a)`, ref `02-larpcity 621324155 #1377`,
+/// `GPL-3.0-or-later`). Leaves `count == 0`, past-last-slice views, `<6`-face
+/// cubes, and all UAVs untouched so [`in_texture_desc`] keeps them null.
+fn onto_texture(d: &D3D12_RESOURCE_DESC, desc: &mut D3D12_SHADER_RESOURCE_VIEW_DESC) {
+    let mips = u32::from(d.MipLevels).max(1);
+    let slices = u32::from(d.DepthOrArraySize).max(1);
+    let named = view_words(desc);
+    let mut words = named;
+    if matches!(words[1], 2..=5 | 8..=10) && words[5] != 0 && !within(words[4], words[5], mips) {
+        clamp_srv_levels(&mut words, mips);
+    }
+    if let Some((at, of_one)) = slices_named(&words)
+        && words[at + 1] != u32::MAX
+    {
+        let there = slices.saturating_sub(words[at]) / of_one;
+        if there > 0 {
+            words[at + 1] = words[at + 1].min(there);
+        }
+    }
+    if words == named {
+        return;
+    }
+    static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 64 {
+        tracing::warn!(
+            view = ?named,
+            clamped = ?words,
+            width = d.Width,
+            height = d.Height,
+            depth_or_array = d.DepthOrArraySize,
+            mips = d.MipLevels,
+            format = d.Format.0,
+            "texture view: past its host texture's last level or slice, clamped to available range"
+        );
+    }
+    // SAFETY: 40 bytes in the host `D3D12_SHADER_RESOURCE_VIEW_DESC` layout, matching `view_words`.
+    *desc = unsafe {
+        std::ptr::from_ref(&words)
+            .cast::<D3D12_SHADER_RESOURCE_VIEW_DESC>()
+            .read_unaligned()
+    };
+}
+
+/// Checks format compatibility and clamps SRV mip/slice ranges against `d`
+/// before calling [`in_texture_desc`] (`W23A-7(a)`).
+fn shader_view_desc_fits(
+    d: &D3D12_RESOURCE_DESC,
+    desc: &mut D3D12_SHADER_RESOURCE_VIEW_DESC,
+    casts: &[u32],
+) -> bool {
+    if !fits_desc(d, Some(&mut desc.Format), false, casts) {
+        return false;
+    }
+    onto_texture(d, desc);
+    in_texture_desc(d, &view_words(desc), 4, false)
+}
+
 /// Whether the mips and slices a view names are ones `texture` has.
 /// `words` is the view's description in the host's layout, `at` the dword
 /// its union starts on (4 for a shader view, 2 for an unordered access
@@ -8615,7 +8718,6 @@ fn buffer_uav(
 fn in_texture_desc(d: &D3D12_RESOURCE_DESC, words: &[u32; 10], at: usize, unordered: bool) -> bool {
     let mips = u32::from(d.MipLevels).max(1);
     let depth = u32::from(d.DepthOrArraySize).max(1);
-    let within = |first: u32, count: u32, of: u32| first < of && (count == u32::MAX || (count > 0 && count <= of - first));
     let dimension = words[1];
     let ok = if unordered {
         let mip = words[at];
@@ -8629,22 +8731,16 @@ fn in_texture_desc(d: &D3D12_RESOURCE_DESC, words: &[u32; 10], at: usize, unorde
             _ => true,
         }
     } else {
-        match dimension {
-            // Texture1D, Texture2D, Texture3D.
-            2 | 4 | 8 => within(words[at], words[at + 1], mips),
-            // TextureCube: requires at least 6 faces (`01-vodka 0baee1c`).
-            9 => depth >= 6 && within(words[at], words[at + 1], mips),
-            // TextureCubeArray: First2DArrayFace counts faces, NumCubes counts groups of six.
-            10 => {
-                let first = words[at + 2];
-                within(words[at], words[at + 1], mips)
-                    && first < depth
-                    && within(0, words[at + 3], (depth - first) / 6)
-            }
-            // Texture1D and Texture2D arrays.
-            3 | 5 => within(words[at], words[at + 1], mips) && within(words[at + 2], words[at + 3], depth),
+        let levels = match dimension {
+            // Texture1D, Texture2D, Texture3D, a cube, and their arrays.
+            2..=5 | 8..=10 => within(words[at], words[at + 1], mips),
             _ => true,
-        }
+        };
+        levels
+            // TextureCube requires six actual faces (`01-vodka 0baee1c`, `02-larpcity #1377`).
+            && (dimension != 9 || depth >= 6)
+            && slices_named(words)
+                .is_none_or(|(sat, of_one)| within(0, words[sat + 1], depth.saturating_sub(words[sat]) / of_one))
     };
     if !ok {
         static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -9298,12 +9394,13 @@ fn make_with_shadow_ext(
                     }
                 }
                 let mut desc = desc.as_ref().map(srv_desc);
-                if !fits(texture, desc.as_mut().map(|d| &mut d.Format), false, copy.casts()) {
-                    return None;
-                }
-                if let Some(d) = &desc
-                    && !in_texture(texture, &view_words(d), 4, false)
-                {
+                // SAFETY: live texture resource queried once for format check + SRV clamping.
+                let tex_desc = unsafe { texture.GetDesc() };
+                if let Some(d) = desc.as_mut() {
+                    if !shader_view_desc_fits(&tex_desc, d, copy.casts()) {
+                        return None;
+                    }
+                } else if !fits_desc(&tex_desc, None, false, copy.casts()) {
                     return None;
                 }
                 if !paging.settle(texture, Some(resource as usize)) {
@@ -9526,7 +9623,7 @@ fn make_event_found_ref<'a>(
     }
     let mut desc = srv_desc(words);
     let tex_desc = hosted.desc();
-    if !fits_desc(tex_desc, Some(&mut desc.Format), false, &[]) || !in_texture_desc(tex_desc, &view_words(&desc), 4, false) {
+    if !shader_view_desc_fits(tex_desc, &mut desc, &[]) {
         #[cfg(feature = "diagnostics")]
         crate::nullviews::made(crate::nullviews::REFUSED);
         return None;
@@ -9610,7 +9707,7 @@ pub(crate) fn preview(hosted: &crate::texevents::Hosted, words: &[u32; 10], by: 
     };
     let mut desc = srv_desc(words);
     let tex_desc = hosted.desc();
-    if !fits_desc(tex_desc, Some(&mut desc.Format), false, &[]) || !in_texture_desc(tex_desc, &view_words(&desc), 4, false) {
+    if !shader_view_desc_fits(tex_desc, &mut desc, &[]) {
         hosted.view_noted(words, ViewNote::NoView);
         return;
     }
@@ -11373,6 +11470,240 @@ mod tests {
         assert_eq!(single, 64);
         assert_eq!(pair, 128);
         assert!(single < pair);
+    }
+
+    /// Real D3D12 device verification for `LARP_HIT_RECORD_ENDS` (`W23A-1`,
+    /// ported from `02-larpcity 579e4a76b #1150`, `GPL-3.0-or-later`).
+    /// Run explicitly on GPU hardware with:
+    /// `cargo test --profile fast-rel -p larp-gpu --lib a_lists_view_of_one_record_reads_zeros_past_it -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn a_lists_view_of_one_record_reads_zeros_past_it() {
+        use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
+        const RECORD: usize = 16;
+        const READ: usize = 2 * RECORD;
+        let Some(host) = host() else {
+            eprintln!("skipped: no host GPU here");
+            return;
+        };
+        let source: Vec<u32> = (0..1 << 14).map(|i| 0x5000_0000 | i).collect();
+        let base = source.as_ptr() as u64;
+        let len = size_of_val(&source[..]);
+        crate::shadow::register(1, base, len as u64);
+        let copy = crate::shadow::find(base, len as u64).expect("the buffer's copy");
+        let records = |count| {
+            let mut resource = [0; 14];
+            resource[0] = 1;
+            resource[4] = len as u32;
+            let mut desc = [0; 16];
+            (desc[1], desc[2], desc[4], desc[6], desc[7]) = (1, 0x1688, 2, count, 4 * RECORD as u32);
+            (desc[10], desc[11]) = (base as u32, (base >> 32) as u32);
+            View::Placed(false, resource, desc)
+        };
+        let heap = HostHeap::new(false, 2).expect("a host view heap");
+        let shown = [1, 2].map(|count| heap.make_held(count - 1, &records(count)).expect("a view of the copy"));
+        assert!(shown.iter().all(|resource| *resource == copy.buffer));
+
+        let range = D3D12_DESCRIPTOR_RANGE {
+            RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+            NumDescriptors: 2,
+            ..Default::default()
+        };
+        let root = crate::host::root_signature_from_params(
+            &host.device,
+            &[
+                D3D12_ROOT_PARAMETER {
+                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                    Anonymous: D3D12_ROOT_PARAMETER_0 {
+                        DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE {
+                            NumDescriptorRanges: 1,
+                            pDescriptorRanges: &range,
+                        },
+                    },
+                    ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+                },
+                crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 0),
+            ],
+        )
+        .expect("a root signature");
+        let shader = b"ByteAddressBuffer one : register(t0); ByteAddressBuffer two : register(t1);
+            RWByteAddressBuffer dst : register(u0);
+            [numthreads(32, 1, 1)] void main(uint i : SV_DispatchThreadID) {
+                dst.Store(i * 4, one.Load(i * 4)); dst.Store(128 + i * 4, two.Load(i * 4)); }";
+        let bytes = 2 * READ * 4;
+        let out = host.uav_buffer(crate::hostmem::Pool::FedHeap, bytes as u64).expect("uav buffer");
+        let back = host.read_back_buffer(crate::hostmem::Pool::FedHeap, bytes as u64).expect("readback buffer");
+        let mut read = [[0xFFFF_FFFF_u32; READ]; 2];
+        let list = host.new_list().expect("a list");
+        list.defer_refresh(
+            &copy,
+            base as usize,
+            len,
+            crate::askwhy::Ask::sized(crate::askwhy::Who::HeapViews, len as u64),
+        );
+        // SAFETY: shader, root signature, descriptor table, and buffers match; `execute` waits for completion.
+        unsafe {
+            let mut code = None;
+            D3DCompile(
+                shader.as_ptr().cast(),
+                shader.len(),
+                windows::core::s!("records"),
+                None,
+                None,
+                windows::core::s!("main"),
+                windows::core::s!("cs_5_1"),
+                0,
+                0,
+                &mut code,
+                None,
+            )
+            .expect("the shader");
+            let code = code.expect("the shader");
+            let pipeline: ID3D12PipelineState = host
+                .device
+                .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&root),
+                    CS: D3D12_SHADER_BYTECODE {
+                        pShaderBytecode: code.GetBufferPointer(),
+                        BytecodeLength: code.GetBufferSize(),
+                    },
+                    ..Default::default()
+                })
+                .expect("a pipeline");
+            list.list.SetPipelineState(&pipeline);
+            list.list.SetComputeRootSignature(&root);
+            list.list.SetDescriptorHeaps(&[Some(heap.heap.clone())]);
+            list.list.SetComputeRootDescriptorTable(0, heap.heap.GetGPUDescriptorHandleForHeapStart());
+            list.list.SetComputeRootUnorderedAccessView(1, out.GetGPUVirtualAddress());
+            list.list.Dispatch(1, 1, 1);
+            list.list.ResourceBarrier(&[crate::host::transition(
+                &out,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
+            list.list.CopyBufferRegion(&back, 0, &out, 0, bytes as u64);
+            list.close();
+            host.execute(&[&list]);
+            let mut mapped: *mut std::ffi::c_void = std::ptr::null_mut();
+            let range = D3D12_RANGE { Begin: 0, End: bytes };
+            back.Map(0, Some(&range), Some(&mut mapped)).expect("map readback");
+            std::ptr::copy_nonoverlapping(mapped.cast::<u8>(), read.as_mut_ptr().cast::<u8>(), bytes);
+            back.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }));
+            drop(pipeline);
+        }
+        let [one, two] = read;
+        assert_eq!(two[..], source[2 * RECORD..][..READ], "control: two-record view reads neighbor bytes");
+        assert_eq!(one[..RECORD], source[2 * RECORD..][..RECORD], "single record matches");
+        assert_eq!(one[RECORD..], [0; RECORD], "reads past single-record view must return zero");
+        list.release();
+        crate::shadow::unregister(1, base);
+    }
+
+    #[test]
+    fn a_shader_view_past_the_last_level_reads_the_last_level() {
+        const ALL: u32 = u32::MAX;
+        let d = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 128,
+            Height: 512,
+            DepthOrArraySize: 6,
+            MipLevels: 5,
+            Format: DXGI_FORMAT_R16_FLOAT,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        let made = |words: [u32; 10]| {
+            let mut desc = srv_desc(&words);
+            onto_texture(&d, &mut desc);
+            let words = view_words(&desc);
+            in_texture_desc(&d, &words, 4, false).then_some(words)
+        };
+        let least = 1.5f32.to_bits();
+        let one = |dimension, [first, levels]: [u32; 2]| {
+            let mut words = [54, dimension, 0x1688, 0, first, levels, 0, 0, 0, 0];
+            words[if dimension == 4 { 7 } else { 6 }] = least;
+            words
+        };
+        for dimension in [2, 4, 8, 9] {
+            for (named, shown) in [
+                ([0, 5], Some([0, 5])),
+                ([1, ALL], Some([1, ALL])),
+                ([4, 1], Some([4, 1])),
+                ([0, 9], Some([0, 5])),
+                ([3, 4], Some([3, 2])),
+                ([5, 1], Some([4, 1])),
+                ([7, 3], Some([4, 1])),
+                ([9, ALL], Some([4, ALL])),
+                ([2, 0], None),
+            ] {
+                let shown = shown.map(|levels| one(dimension, levels));
+                assert_eq!(made(one(dimension, named)), shown, "dimension {dimension}, levels {named:?}");
+            }
+        }
+        let array = |[level, levels]: [u32; 2], [slice, slices]: [u32; 2]| {
+            [54, 5, 0x1688, 0, level, levels, slice, slices, 0, least]
+        };
+        for (levels, slices, shown) in [
+            ([0, 5], [0, 6], Some(([0, 5], [0, 6]))),
+            ([6, 1], [2, 1], Some(([4, 1], [2, 1]))),
+            ([0, 5], [2, ALL], Some(([0, 5], [2, ALL]))),
+            ([0, 5], [4, 6], Some(([0, 5], [4, 2]))),
+            ([0, 5], [6, 1], None),
+            ([6, 1], [7, ALL], None),
+        ] {
+            assert_eq!(made(array(levels, slices)), shown.map(|(l, s)| array(l, s)), "{levels:?} {slices:?}");
+        }
+        let cubes = |[level, levels]: [u32; 2], [slice, cubes]: [u32; 2]| {
+            [54, 10, 0x1688, 0, level, levels, slice, cubes, least, 0]
+        };
+        for (levels, faces, shown) in [
+            ([0, 5], [0, 1], Some(([0, 5], [0, 1]))),
+            ([0, 5], [0, ALL], Some(([0, 5], [0, ALL]))),
+            ([0, 9], [0, 4], Some(([0, 5], [0, 1]))),
+            ([0, 5], [1, 1], None),
+            ([0, 5], [1, ALL], None),
+            ([0, 5], [6, 1], None),
+            ([0, 5], [0, 0], None),
+        ] {
+            assert_eq!(made(cubes(levels, faces)), shown.map(|(l, f)| cubes(l, f)), "{levels:?} {faces:?}");
+        }
+        let samples = |slice, slices| [54, 7, 0x1688, 0, slice, slices, 0, 0, 0, 0];
+        for ([slice, slices], shown) in [
+            ([0, 6], Some([0, 6])),
+            ([2, ALL], Some([2, ALL])),
+            ([4, 6], Some([4, 2])),
+            ([6, 1], None),
+            ([0, 0], None),
+        ] {
+            assert_eq!(made(samples(slice, slices)), shown.map(|[a, n]| samples(a, n)), "{slice} {slices}");
+        }
+        for mip in 0..7 {
+            let written = [54, 4, mip, 0, 0, 0, 0, 0, 0, 0];
+            assert_eq!(in_texture_desc(&d, &written, 2, true), mip < 5, "mip {mip}");
+        }
+    }
+
+    #[test]
+    fn a_single_cube_needs_six_faces_even_when_mips_are_clamped() {
+        for faces in [5, 1, 6, 12] {
+            let d = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: 128,
+                Height: 128,
+                DepthOrArraySize: faces,
+                MipLevels: 1,
+                Format: DXGI_FORMAT_R16_FLOAT,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                ..Default::default()
+            };
+            for mip in [1, 0, 7] {
+                let mut desc = srv_desc(&[54, 9, 0x1688, 0, mip, 1, 0, 0, 0, 0]);
+                onto_texture(&d, &mut desc);
+                let words = view_words(&desc);
+                assert_eq!(&words[4..6], &[0, 1]);
+                assert_eq!(in_texture_desc(&d, &words, 4, false), faces >= 6, "{faces} faces, mip {mip}");
+            }
+        }
     }
 
     #[test]
