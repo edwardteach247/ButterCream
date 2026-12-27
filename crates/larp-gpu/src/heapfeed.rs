@@ -4257,6 +4257,206 @@ mod lasting_diff {
         diff_against_shadow_forced(from, to, shadow, &[], use_avx2, read_chunk)
     }
 
+    pub(super) fn build_plan_from_dirty_bits(
+        from: usize,
+        to: usize,
+        shadow: &[u8],
+        forced_pages: &[u64],
+        dirty_bits: &[u64],
+        cmp_ns: u64,
+        t0: std::time::Instant,
+        mut read_chunk: impl FnMut(usize, &mut [u8]) -> bool,
+    ) -> Option<DiffPlan> {
+        let len = to.saturating_sub(from);
+        if shadow.len() != len {
+            return None;
+        }
+        let full_lines = len / LINE_BYTES;
+        let bits_len = full_lines.div_ceil(64);
+        if dirty_bits.len() < bits_len {
+            return None;
+        }
+        let collapse_at = (len / 4) * 3;
+        let mut read_ns = 0u64;
+        let mut tmp = AlignedChunk([0u8; CHUNK_BYTES]);
+        let mut spans: Vec<(usize, usize)> = Vec::new();
+        let mut line_updates: Vec<(usize, [u8; LINE_BYTES])> = Vec::new();
+        let mut tail_update: Option<(usize, Vec<u8>)> = None;
+        let mut dirty_bytes = 0usize;
+
+        for w in 0..bits_len {
+            let valid_lines = (full_lines - w * 64).min(64);
+            let valid_mask = if valid_lines == 64 {
+                u64::MAX
+            } else {
+                (1u64 << valid_lines) - 1
+            };
+            // 64 lines * 64 B = 4,096 B == 1 page, so word `w` maps 1:1 to `forced_pages` bit `w`.
+            let mut mask = if is_page_forced(forced_pages, w) {
+                valid_mask
+            } else {
+                dirty_bits[w] & valid_mask
+            };
+            while mask != 0 {
+                let start_bit = mask.trailing_zeros() as usize;
+                let shifted = mask >> start_bit;
+                let run_len = ((!shifted).trailing_zeros() as usize).min(64 - start_bit);
+                let run_mask = if run_len == 64 {
+                    u64::MAX
+                } else {
+                    ((1u64 << run_len) - 1) << start_bit
+                };
+                mask &= !run_mask;
+                let run_bytes = run_len * LINE_BYTES;
+                dirty_bytes += run_bytes;
+                if dirty_bytes > collapse_at {
+                    let diff_us = t0.elapsed().as_micros() as u64;
+                    let read_us = read_ns / 1000;
+                    return Some(DiffPlan {
+                        spans: vec![(from, to)],
+                        full_seed: None,
+                        line_updates: Vec::new(),
+                        tail_update: None,
+                        forced_snap: Vec::new(),
+                        total_bytes: len,
+                        sent_bytes: len,
+                        dirty_bytes,
+                        diff_us,
+                        read_us,
+                        cmp_us: cmp_ns / 1000,
+                        from,
+                        to,
+                        collapsed: true,
+                        cold_new: false,
+                        in_flight: false,
+                    });
+                }
+                let run_off = (w * 64 + start_bit) * LINE_BYTES;
+                let dst = &mut tmp.0[..run_bytes];
+                let tr = std::time::Instant::now();
+                if !read_chunk(from + run_off, dst) {
+                    return None;
+                }
+                read_ns = read_ns.saturating_add(tr.elapsed().as_nanos() as u64);
+                push_merged_span(&mut spans, from + run_off, from + run_off + run_bytes);
+                if line_updates.is_empty() {
+                    line_updates.reserve(64);
+                    spans.reserve(32);
+                }
+                for l in 0..run_len {
+                    let ls = l * LINE_BYTES;
+                    let mut copy = [0u8; LINE_BYTES];
+                    copy.copy_from_slice(&dst[ls..ls + LINE_BYTES]);
+                    line_updates.push((run_off + ls, copy));
+                }
+            }
+        }
+
+        let rem_start = full_lines * LINE_BYTES;
+        if rem_start < len {
+            let tail_len = len - rem_start;
+            let mut tail = [0u8; LINE_BYTES];
+            let tr = std::time::Instant::now();
+            if !read_chunk(from + rem_start, &mut tail[..tail_len]) {
+                return None;
+            }
+            read_ns = read_ns.saturating_add(tr.elapsed().as_nanos() as u64);
+            let forced_tail = is_page_forced(forced_pages, rem_start / PAGE_BYTES);
+            if forced_tail || &tail[..tail_len] != &shadow[rem_start..len] {
+                dirty_bytes += tail_len;
+                if dirty_bytes > collapse_at {
+                    let diff_us = t0.elapsed().as_micros() as u64;
+                    let read_us = read_ns / 1000;
+                    return Some(DiffPlan {
+                        spans: vec![(from, to)],
+                        full_seed: None,
+                        line_updates: Vec::new(),
+                        tail_update: None,
+                        forced_snap: Vec::new(),
+                        total_bytes: len,
+                        sent_bytes: len,
+                        dirty_bytes,
+                        diff_us,
+                        read_us,
+                        cmp_us: cmp_ns / 1000,
+                        from,
+                        to,
+                        collapsed: true,
+                        cold_new: false,
+                        in_flight: false,
+                    });
+                }
+                tail_update = Some((rem_start, tail[..tail_len].to_vec()));
+                push_merged_span(&mut spans, from + rem_start, from + len);
+            }
+        }
+
+        let sent_bytes: usize = spans.iter().map(|&(a, b)| b - a).sum();
+        let diff_us = t0.elapsed().as_micros() as u64;
+        let read_us = read_ns / 1000;
+        Some(DiffPlan {
+            spans,
+            full_seed: None,
+            line_updates,
+            tail_update,
+            forced_snap: forced_pages.to_vec(),
+            total_bytes: len,
+            sent_bytes,
+            dirty_bytes,
+            diff_us,
+            read_us,
+            cmp_us: cmp_ns / 1000,
+            from,
+            to,
+            collapsed: false,
+            cold_new: false,
+            in_flight: false,
+        })
+    }
+
+    pub(super) fn diff_direct_avx2(
+        from: usize,
+        to: usize,
+        shadow: &[u8],
+        forced_pages: &[u64],
+        read_chunk: impl FnMut(usize, &mut [u8]) -> bool,
+    ) -> Option<DiffPlan> {
+        let len = to.saturating_sub(from);
+        if shadow.len() != len {
+            return None;
+        }
+        let full_lines = len / LINE_BYTES;
+        let mut dirty_bits = vec![0u64; full_lines.div_ceil(64)];
+        let t0 = std::time::Instant::now();
+        let scan = crate::safecopy::diff_scan_avx2(
+            from as *const u8,
+            shadow.as_ptr(),
+            full_lines,
+            &mut dirty_bits,
+        );
+        let cmp_ns = t0.elapsed().as_nanos() as u64;
+        if scan != crate::safecopy::InPlace::Done {
+            return diff_against_shadow_forced(
+                from,
+                to,
+                shadow,
+                forced_pages,
+                has_avx2(),
+                read_chunk,
+            );
+        }
+        build_plan_from_dirty_bits(
+            from,
+            to,
+            shadow,
+            forced_pages,
+            &dirty_bits,
+            cmp_ns,
+            t0,
+            read_chunk,
+        )
+    }
+
     pub(super) fn diff_against_shadow_forced(
         from: usize,
         to: usize,
@@ -4640,14 +4840,24 @@ mod lasting_diff {
                         Lookup::Cold
                     } else {
                         let slot = cache.slots[slot_idx].as_ref().unwrap();
-                        Lookup::Diff(diff_against_shadow_forced(
-                            from,
-                            to,
-                            &slot.shadow,
-                            &slot.forced_pages,
-                            has_avx2(),
-                            read_chunk_safe,
-                        ))
+                        if has_avx2() {
+                            Lookup::Diff(diff_direct_avx2(
+                                from,
+                                to,
+                                &slot.shadow,
+                                &slot.forced_pages,
+                                read_chunk_safe,
+                            ))
+                        } else {
+                            Lookup::Diff(diff_against_shadow_forced(
+                                from,
+                                to,
+                                &slot.shadow,
+                                &slot.forced_pages,
+                                false,
+                                read_chunk_safe,
+                            ))
+                        }
                     }
                 }
             } else {
@@ -6921,6 +7131,48 @@ mod tests {
     #[test]
     fn lasting_diff_slru_protects_hot_slot_and_caps_memory() {
         lasting_diff::cache_eviction_and_hot_protection_check();
+    }
+
+    #[test]
+    fn lasting_diff_direct_avx2_matches_chunk_diff_and_forced_pages() {
+        if !std::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        let len = 32 * 1024 + 128 + 19; // partial final 4K page + unaligned 19B tail
+        let mut src = vec![0x22u8; len];
+        let shadow = vec![0x22u8; len];
+        let base = src.as_ptr() as usize;
+        // Dirty lines across block, word (64-line = 4K), partial-page, and tail boundaries.
+        src[10] = 0xAA;
+        src[200] = 0xBB; // merges with line 0 (gap <= 256)
+        src[4096 - 64 + 5] = 0xCC; // line 63
+        src[4096 + 7] = 0xDD; // line 64 (page 1)
+        src[32 * 1024 + 64 + 3] = 0xEE; // partial final page line
+        src[len - 1] = 0x99; // unaligned tail
+        // Force page 3 (12 KiB..16 KiB) despite identical bytes (B -> A soundness).
+        let forced = vec![1u64 << 3];
+        let mut direct = lasting_diff::diff_direct_avx2(base, base + len, &shadow, &forced, |at, dst| {
+            let off = at - base;
+            dst.copy_from_slice(&src[off..off + dst.len()]);
+            true
+        })
+        .expect("direct plan");
+        let chunk = lasting_diff::diff_against_shadow_forced(base, base + len, &shadow, &forced, true, |at, dst| {
+            let off = at - base;
+            dst.copy_from_slice(&src[off..off + dst.len()]);
+            true
+        })
+        .expect("chunk plan");
+        assert_eq!(direct.spans, chunk.spans);
+        assert_eq!(direct.sent_bytes, chunk.sent_bytes);
+        assert_eq!(direct.dirty_bytes, chunk.dirty_bytes);
+        assert_eq!(direct.line_updates, chunk.line_updates);
+        assert_eq!(direct.tail_update, chunk.tail_update);
+        assert_eq!(direct.collapsed, chunk.collapsed);
+        // Apply and verify exact convergence.
+        let mut sh2 = shadow.clone();
+        lasting_diff::apply_plan_to_shadow(&mut sh2, &mut direct);
+        assert_eq!(sh2, src);
     }
 
     #[test]

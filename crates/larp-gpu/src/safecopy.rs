@@ -314,6 +314,133 @@ std::arch::global_asm!(
     "ret",
     ".seh_endproc",
 
+    // VEH-safe direct zero-bounce AVX2 64B-line diff scanner
+    // (`src=rcx, shadow=rdx, full_lines=r8, out_dirty_bits=r9 -> u32`).
+    // Leaf Win64 function using only volatile registers (`rax,rcx,rdx,r8..r11,ymm0..ymm5`).
+    // Sets bit `line_idx` in pre-zeroed `out_dirty_bits` for every 64B line where
+    // `src != shadow`, streaming 256B/iter with `prefetchnta` to avoid evicting L3.
+    // Returns `0` on success, `1` on fault, `2` on guard page (re-armed by VEH).
+    ".p2align 4",
+    ".globl larp_diff_scan_avx2",
+    ".def larp_diff_scan_avx2; .scl 2; .type 32; .endef",
+    ".seh_proc larp_diff_scan_avx2",
+    "larp_diff_scan_avx2:",
+    ".seh_endprologue",
+    "xor r10d, r10d",
+    ".globl larp_diff_scan_avx2_start",
+    "larp_diff_scan_avx2_start:",
+    ".p2align 4",
+    "300:",
+    "mov rax, r8",
+    "sub rax, r10",
+    "cmp rax, 4",
+    "jb 302f",
+    "cmp rax, 20",
+    "jb 301f",
+    "prefetchnta byte ptr [rcx + 1024]",
+    "prefetchnta byte ptr [rcx + 1152]",
+    "prefetchnta byte ptr [rdx + 1024]",
+    "prefetchnta byte ptr [rdx + 1152]",
+    "301:",
+    "vmovdqu ymm0, ymmword ptr [rcx]",
+    "vpxor ymm0, ymm0, ymmword ptr [rdx]",
+    "vmovdqu ymm1, ymmword ptr [rcx + 32]",
+    "vpxor ymm1, ymm1, ymmword ptr [rdx + 32]",
+    "vpor ymm0, ymm0, ymm1",
+    "vmovdqu ymm1, ymmword ptr [rcx + 64]",
+    "vpxor ymm1, ymm1, ymmword ptr [rdx + 64]",
+    "vmovdqu ymm2, ymmword ptr [rcx + 96]",
+    "vpxor ymm2, ymm2, ymmword ptr [rdx + 96]",
+    "vpor ymm1, ymm1, ymm2",
+    "vmovdqu ymm2, ymmword ptr [rcx + 128]",
+    "vpxor ymm2, ymm2, ymmword ptr [rdx + 128]",
+    "vmovdqu ymm3, ymmword ptr [rcx + 160]",
+    "vpxor ymm3, ymm3, ymmword ptr [rdx + 160]",
+    "vpor ymm2, ymm2, ymm3",
+    "vmovdqu ymm3, ymmword ptr [rcx + 192]",
+    "vpxor ymm3, ymm3, ymmword ptr [rdx + 192]",
+    "vmovdqu ymm4, ymmword ptr [rcx + 224]",
+    "vpxor ymm4, ymm4, ymmword ptr [rdx + 224]",
+    "vpor ymm3, ymm3, ymm4",
+    "vpor ymm4, ymm0, ymm1",
+    "vpor ymm5, ymm2, ymm3",
+    "vpor ymm4, ymm4, ymm5",
+    "vptest ymm4, ymm4",
+    "jz 303f",
+    "vptest ymm0, ymm0",
+    "jz 304f",
+    "mov rax, r10",
+    "mov r11, rax",
+    "shr rax, 6",
+    "and r11d, 63",
+    "bts qword ptr [r9 + rax*8], r11",
+    "304:",
+    "vptest ymm1, ymm1",
+    "jz 305f",
+    "lea rax, [r10 + 1]",
+    "mov r11, rax",
+    "shr rax, 6",
+    "and r11d, 63",
+    "bts qword ptr [r9 + rax*8], r11",
+    "305:",
+    "vptest ymm2, ymm2",
+    "jz 306f",
+    "lea rax, [r10 + 2]",
+    "mov r11, rax",
+    "shr rax, 6",
+    "and r11d, 63",
+    "bts qword ptr [r9 + rax*8], r11",
+    "306:",
+    "vptest ymm3, ymm3",
+    "jz 303f",
+    "lea rax, [r10 + 3]",
+    "mov r11, rax",
+    "shr rax, 6",
+    "and r11d, 63",
+    "bts qword ptr [r9 + rax*8], r11",
+    "303:",
+    "add rcx, 256",
+    "add rdx, 256",
+    "add r10, 4",
+    "jmp 300b",
+    "302:",
+    "cmp r10, r8",
+    "jae 309f",
+    "vmovdqu ymm0, ymmword ptr [rcx]",
+    "vpxor ymm0, ymm0, ymmword ptr [rdx]",
+    "vmovdqu ymm1, ymmword ptr [rcx + 32]",
+    "vpxor ymm1, ymm1, ymmword ptr [rdx + 32]",
+    "vpor ymm0, ymm0, ymm1",
+    "vptest ymm0, ymm0",
+    "jz 307f",
+    "mov rax, r10",
+    "mov r11, rax",
+    "shr rax, 6",
+    "and r11d, 63",
+    "bts qword ptr [r9 + rax*8], r11",
+    "307:",
+    "add rcx, 64",
+    "add rdx, 64",
+    "inc r10",
+    "jmp 302b",
+    ".globl larp_diff_scan_avx2_end",
+    "larp_diff_scan_avx2_end:",
+    "309:",
+    "vzeroupper",
+    "xor eax, eax",
+    "ret",
+    ".globl larp_diff_scan_avx2_fault",
+    "larp_diff_scan_avx2_fault:",
+    "vzeroupper",
+    "mov eax, 1",
+    "ret",
+    ".globl larp_diff_scan_avx2_guard",
+    "larp_diff_scan_avx2_guard:",
+    "vzeroupper",
+    "mov eax, 2",
+    "ret",
+    ".seh_endproc",
+
     // V3-2.8 / V4-E2 / C14-O3 / C15-O3: VEH-safe 256B/iter aligned-WC AVX2 copy (`dst=rcx, src=rdx, len=r8`).
     // Replaces 64B `vmovdqu64 zmm0..3` (which suffered 1,457 PTI misaligned 64B cache-line
     // splits + Zen 4 256-bit ZMM double-pump + 112.9 PTI DRAM latency at 0.138 IPC) with
@@ -2396,6 +2523,8 @@ unsafe extern "C" {
     fn larp_read_in_place_avx2_wide(dst: *mut u8, src: *const u8, len: usize) -> u32;
     /// Aligned-source + L1D `prefetcht0` / warmed `prefetchnta` variant of [`larp_read_in_place_avx2_wide`].
     fn larp_read_in_place_avx2_wide_aligned(dst: *mut u8, src: *const u8, len: usize) -> u32;
+    /// Direct zero-bounce AVX2 64B-line diff scanner (`0=done, 1=fault, 2=guard`).
+    fn larp_diff_scan_avx2(src: *const u8, shadow: *const u8, full_lines: usize, out_dirty_bits: *mut u64) -> u32;
     /// 1-instruction guarded loads: 1 if read into `*out`, 0 on fault, 2 on `PAGE_GUARD`.
     fn larp_safe_load8(src: usize, out: *mut u64) -> u32;
     fn larp_safe_load16(src: usize, out: *mut u64) -> u32;
@@ -2409,6 +2538,10 @@ unsafe extern "C" {
     static larp_read_in_place_avx2_end: u8;
     static larp_read_in_place_avx2_fault: u8;
     static larp_read_in_place_avx2_guard: u8;
+    static larp_diff_scan_avx2_start: u8;
+    static larp_diff_scan_avx2_end: u8;
+    static larp_diff_scan_avx2_fault: u8;
+    static larp_diff_scan_avx2_guard: u8;
     static larp_read_in_place_avx2_wide_start: u8;
     static larp_read_in_place_avx2_wide_end: u8;
     static larp_read_in_place_avx2_wide_fault: u8;
@@ -2642,6 +2775,19 @@ fn install() {
                     context.Rip = std::ptr::addr_of!(larp_read_in_place_avx2_guard) as u64;
                 } else {
                     context.Rip = std::ptr::addr_of!(larp_read_in_place_avx2_fault) as u64;
+                }
+                return EXCEPTION_CONTINUE_EXECUTION;
+            }
+            let diff_start = std::ptr::addr_of!(larp_diff_scan_avx2_start) as usize;
+            let diff_end = std::ptr::addr_of!(larp_diff_scan_avx2_end) as usize;
+            if rip >= diff_start && rip < diff_end {
+                if guard {
+                    if r.NumberParameters >= 2 {
+                        rearm_guard(r.ExceptionInformation[1]);
+                    }
+                    context.Rip = std::ptr::addr_of!(larp_diff_scan_avx2_guard) as u64;
+                } else {
+                    context.Rip = std::ptr::addr_of!(larp_diff_scan_avx2_fault) as u64;
                 }
                 return EXCEPTION_CONTINUE_EXECUTION;
             }
@@ -2962,6 +3108,42 @@ pub(crate) fn copy_in_place(src: *const u8, dst: *mut u8, len: usize) -> InPlace
 #[inline(always)]
 pub(crate) fn copy_known(src: *const u8, dst: *mut u8, len: usize) -> bool {
     copy_in_place(src, dst, len) == InPlace::Done
+}
+
+/// Scans `full_lines` 64-byte lines directly from `src` against `shadow` with
+/// zero bounce copy, setting bit `i` in `out_dirty_bits` (must be pre-zeroed and
+/// hold at least `full_lines.div_ceil(64)` words) whenever line `i` differs.
+/// Returns `InPlace::Guard` (re-armed) or `InPlace::Faulted` on any memory fault.
+#[inline]
+pub(crate) fn diff_scan_avx2(
+    src: *const u8,
+    shadow: *const u8,
+    full_lines: usize,
+    out_dirty_bits: &mut [u64],
+) -> InPlace {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if full_lines == 0 {
+            return InPlace::Done;
+        }
+        if out_dirty_bits.len() < full_lines.div_ceil(64) || !std::is_x86_feature_detected!("avx2") {
+            return InPlace::Faulted;
+        }
+        ensure_veh_installed();
+        // SAFETY: VEH is installed; caller guarantees `shadow` covers `full_lines * 64` bytes
+        // and `out_dirty_bits` covers `full_lines.div_ceil(64)` words. Faults/guards on `src`
+        // redirect cleanly to `larp_diff_scan_avx2_{fault,guard}`.
+        match unsafe { larp_diff_scan_avx2(src, shadow, full_lines, out_dirty_bits.as_mut_ptr()) } {
+            0 => InPlace::Done,
+            2 => InPlace::Guard,
+            _ => InPlace::Faulted,
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (src, shadow, full_lines, out_dirty_bits);
+        InPlace::Faulted
+    }
 }
 
 /// Ensures the VEH handler is installed before invoking a guarded load.
@@ -3292,6 +3474,15 @@ mod tests {
         let avx_guard = std::ptr::addr_of!(larp_read_in_place_avx2_guard) as usize;
         let wide_guard = std::ptr::addr_of!(larp_read_in_place_avx2_wide_guard) as usize;
         let wa_guard = std::ptr::addr_of!(larp_read_in_place_avx2_wide_aligned_guard) as usize;
+        let diff_start = std::ptr::addr_of!(larp_diff_scan_avx2_start) as usize;
+        let diff_end = std::ptr::addr_of!(larp_diff_scan_avx2_end) as usize;
+        let diff_fault = std::ptr::addr_of!(larp_diff_scan_avx2_fault) as usize;
+        let diff_guard = std::ptr::addr_of!(larp_diff_scan_avx2_guard) as usize;
+        assert!(diff_start < diff_end && diff_end <= diff_fault && diff_fault < diff_guard);
+        assert!(diff_end <= avx_start || avx_end <= diff_start);
+        assert!(diff_end <= wide_start || wide_end <= diff_start);
+        assert!(diff_end <= wa_start || wa_end <= diff_start);
+        assert!(rep_at < diff_start || rep_at >= diff_end);
         assert!(rep_fault < rep_guard);
         assert!(avx_fault < avx_guard);
         assert!(wide_fault < wide_guard);
@@ -3573,6 +3764,63 @@ mod tests {
             assert_ne!(noacc, 0);
             assert_ne!(VirtualProtect((noacc + 0x1000) as *const _, 0x1000, PAGE_NOACCESS, &mut old), 0);
             assert_eq!(copy_in_place((noacc + 0x1000) as *const u8, dst.as_mut_ptr(), 4), InPlace::Faulted);
+            VirtualFree(noacc as *mut _, 0, MEM_RELEASE);
+        }
+    }
+
+    #[test]
+    fn diff_scan_avx2_matches_and_guards_faults() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_GUARD,
+            PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc, VirtualFree, VirtualProtect, VirtualQuery,
+        };
+        if !std::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        install();
+        // Test unaligned source + 4-line block edges + 64-line word edges + remainder (1..3 lines).
+        for lines in [0usize, 1, 3, 4, 5, 63, 64, 65, 259] {
+            let bytes = lines * 64 + 7;
+            let mut src = vec![0x33u8; bytes];
+            let shadow = vec![0x33u8; bytes];
+            let mut expect = vec![0u64; lines.div_ceil(64)];
+            for &idx in &[0usize, 1, 3, 4, 63, 64, 65, 199, 258] {
+                if idx < lines {
+                    src[7 + idx * 64 + (idx % 64)] ^= 0xA5;
+                    expect[idx / 64] |= 1u64 << (idx % 64);
+                }
+            }
+            let mut got = vec![0u64; lines.div_ceil(64)];
+            assert_eq!(
+                diff_scan_avx2(unsafe { src.as_ptr().add(7) }, shadow.as_ptr(), lines, &mut got),
+                InPlace::Done,
+                "lines={lines}"
+            );
+            assert_eq!(got, expect, "lines={lines}");
+        }
+        unsafe {
+            let prot_of = |addr: usize| {
+                let mut mbi = std::mem::zeroed::<MEMORY_BASIC_INFORMATION>();
+                assert_ne!(VirtualQuery(addr as *const _, &mut mbi, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()), 0);
+                mbi.Protect
+            };
+            let base = VirtualAlloc(std::ptr::null(), 0x2000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) as usize;
+            assert_ne!(base, 0);
+            (base as *mut u8).write_bytes(0x55, 0x2000);
+            let guard = base + 0x1000;
+            let mut old = 0u32;
+            assert_ne!(VirtualProtect(guard as *const _, 0x1000, PAGE_READWRITE | PAGE_GUARD, &mut old), 0);
+            let shadow = vec![0x55u8; 0x2000];
+            let mut bits = vec![0u64; 2];
+            assert_eq!(diff_scan_avx2(base as *const u8, shadow.as_ptr(), 128, &mut bits), InPlace::Guard);
+            assert_ne!(prot_of(guard) & PAGE_GUARD, 0, "diff_scan_avx2 must keep PAGE_GUARD");
+            VirtualFree(base as *mut _, 0, MEM_RELEASE);
+
+            let noacc = VirtualAlloc(std::ptr::null(), 0x2000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) as usize;
+            assert_ne!(noacc, 0);
+            assert_ne!(VirtualProtect((noacc + 0x1000) as *const _, 0x1000, PAGE_NOACCESS, &mut old), 0);
+            bits.fill(0);
+            assert_eq!(diff_scan_avx2(noacc as *const u8, shadow.as_ptr(), 128, &mut bits), InPlace::Faulted);
             VirtualFree(noacc as *mut _, 0, MEM_RELEASE);
         }
     }
