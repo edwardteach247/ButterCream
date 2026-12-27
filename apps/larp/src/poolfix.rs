@@ -1937,6 +1937,17 @@ mod tests {
     }
 
     #[test]
+    fn texture_pool_room_gates_series_s_unless_explicitly_forced() {
+        assert!(should_expand_texture_room(None, false));
+        assert!(!should_expand_texture_room(None, true));
+        assert!(should_expand_texture_room(Some("auto"), false));
+        assert!(!should_expand_texture_room(Some("auto"), true));
+        assert!(should_expand_texture_room(Some("1"), true));
+        assert!(!should_expand_texture_room(Some("0"), false));
+        assert!(!should_expand_texture_room(Some("off"), false));
+    }
+
+    #[test]
     fn texture_pool_room_respects_u16_sentinel_and_updates_rdx() {
         let p = TexturePoolSpec {
             made: 0,
@@ -2009,16 +2020,39 @@ unsafe extern "C" fn texture_pool_making(regs: *mut larp_loader::callhook::Regs)
     );
 }
 
+fn should_expand_texture_room(env_val: Option<&str>, is_series_s: bool) -> bool {
+    match env_val.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("0" | "off" | "false" | "no") => false,
+        Some("1" | "on" | "true" | "yes") => true,
+        _ => !is_series_s,
+    }
+}
+
 /// Redirects the title's single texture-streaming pool creation call using RVAs
 /// supplied by `larp-titledb` (keeps zero raw RVAs outside `larp-titledb`).
 ///
+/// Bucket 3 console-profile gate: expands `40,000 -> 60,000` by default on
+/// Series X, while keeping stock `40,000` on Series S (`Lockhart`'s tighter
+/// fixed game heap traps `0x80000003` at `+0x22106e0` `rdx=0xf618` during boot
+/// when expanded on top of `poolfix`'s GPU slab & worker-pool growth).
+///
 /// # Safety
 /// The image at `base` is mapped and no title thread is executing yet.
-pub unsafe fn install_texture_room(pool: TexturePoolSpec, base: usize) -> Result<(), String> {
-    if std::env::var("LARP_TEXTURE_ROOM")
-        .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
-    {
-        tracing::info!("texture records: leaving stock count (LARP_TEXTURE_ROOM=0)");
+pub unsafe fn install_texture_room(
+    pool: TexturePoolSpec,
+    base: usize,
+    is_series_s: bool,
+) -> Result<(), String> {
+    let env_val = std::env::var("LARP_TEXTURE_ROOM").ok();
+    if !should_expand_texture_room(env_val.as_deref(), is_series_s) {
+        if is_series_s && env_val.is_none() {
+            tracing::info!(
+                "texture records: keeping stock {} count on Series S (Lockhart fixed heap; LARP_TEXTURE_ROOM=1 forces 60k)",
+                pool.stock
+            );
+        } else {
+            tracing::info!("texture records: leaving stock count (LARP_TEXTURE_ROOM=0)");
+        }
         return Ok(());
     }
     if pool.most.saturating_add(pool.table_more) > 0xFFFE {

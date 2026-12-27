@@ -574,7 +574,10 @@ pub fn run(
                 table_more: larp_loader::larp_titledb::w22::TEXTURE_ROOM_TABLE_MORE,
             };
             // SAFETY: mapped verified retail 1.0.2.1 image; no title thread runs yet.
-            if let Err(why) = unsafe { crate::poolfix::install_texture_room(spec, image.base()) } {
+            let is_series_s = matches!(console, Console::SeriesS);
+            if let Err(why) =
+                unsafe { crate::poolfix::install_texture_room(spec, image.base(), is_series_s) }
+            {
                 tracing::warn!(why, "texture records: 60k pool expansion skipped");
             }
         }
