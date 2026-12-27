@@ -902,13 +902,20 @@ fn install_vehicle_lod_distances(base: usize, size: usize) {
     stub.push(0xC3);
 
     // SAFETY: exact 12-byte site verified inside mapped image before title threads start.
-    match unsafe {
-        larp_loader::call_stub(
-            base + db::VEH_LOD_APPEND_GUARD_RVA,
-            &db::VEH_LOD_APPEND_GUARD_BYTES,
-            &stub,
-        )
-    } {
+    // `stub` is 68 bytes (> `larp_loader::call_stub`'s 64-byte slot), so place it in a
+    // near-image RX page via `alloc_near_rx` and emit a 5-byte `call rel32` + NOP pad.
+    let at = base + db::VEH_LOD_APPEND_GUARD_RVA;
+    let res = (|| -> Result<(), String> {
+        let stub_addr = alloc_near_rx(at, at, &stub).map_err(str::to_owned)?;
+        let rel = i32::try_from(stub_addr as i64 - (at + 5) as i64)
+            .map_err(|_| "vehicle_lod_distances stub out of rel32 reach".to_owned())?;
+        let mut call = vec![0x90u8; db::VEH_LOD_APPEND_GUARD_BYTES.len()];
+        call[0] = 0xE8;
+        call[1..5].copy_from_slice(&rel.to_le_bytes());
+        unsafe { larp_loader::patch(at, &db::VEH_LOD_APPEND_GUARD_BYTES, &call) }
+            .map_err(|e| e.to_string())
+    })();
+    match res {
         Ok(()) => tracing::info!("w22: W22A-6 vehicle_lod_distances guard placed"),
         Err(e) => tracing::warn!("w22: vehicle_lod_distances skipped: {e}"),
     }
@@ -1024,7 +1031,13 @@ fn install_task_delete_sync(base: usize, size: usize) {
     let mut applied: Vec<(usize, Vec<u8>)> = Vec::new();
     let patch_rel = |rva: usize, old: &[u8], op: u8, target: usize, log: &mut Vec<(usize, Vec<u8>)>| -> Result<(), String> {
         let at = base + rva;
-        let rel = i32::try_from(target as i64 - (at + 5) as i64)
+        let reach_target = if i32::try_from(target as i64 - (at + 5) as i64).is_ok() {
+            target
+        } else {
+            let thunk = abs_jmp(target);
+            alloc_near_rx(at, at, &thunk).map_err(str::to_owned)?
+        };
+        let rel = i32::try_from(reach_target as i64 - (at + 5) as i64)
             .map_err(|_| "target out of rel32 reach".to_owned())?;
         let mut p = [op, 0, 0, 0, 0];
         p[1..5].copy_from_slice(&rel.to_le_bytes());
