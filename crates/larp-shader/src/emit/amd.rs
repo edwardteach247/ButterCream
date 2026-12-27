@@ -128,6 +128,11 @@ pub fn shared_texture_sizes(hash: u64) -> bool {
 /// active host: enabled on AMD RDNA 3/4, disabled on RDNA 2 (where `amdxc64` crashes on 16+
 /// RX 6000 RT resolve compute pipelines) and non-AMD hosts (`47-clancy-larp b5137d1` +
 /// `04-jaxe 519df9f`, `W12D-1`).
+///
+/// Paired with `opt::Module::localize_heap_handles_rdna` (`134-doomsday 6b30a65`, `W23D-2(c)`),
+/// which localizes dynamic heap handles per block while keeping `nonUniformIndex = false`
+/// inside explicit `waveReadLaneFirst.i32` waterfall loops so RDNA2 avoids nested-waterfall
+/// PBQP crashes and RDNA4 still gets dedicated non-uniform handles on divergent `getDimensions`.
 pub fn separate_texture_size_handles() -> bool {
     on() && !super::host_rdna2() && host() != Generation::Rdna2
 }
