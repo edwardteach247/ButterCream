@@ -56,11 +56,17 @@ extern "C" fn log_shutdown_summary() {
     }
     let ema = present_pacer::gpu_tail_ema_us();
     let active = present_pacer::is_actively_pacing();
+    let (wall_span, starvation_skips, last_sleep_us, frame_wall_ema_us) =
+        present_pacer::live_diagnostics();
     tracing::info!(
         pacer_hw_timestamp_samples = n,
         gpu_tail_ema_us = ema,
         actively_pacing = active,
-        "gpu_timer (shutdown): pacer_hw_timestamp_samples={n} gpu_tail_ema_us={ema} actively_pacing={active}"
+        wall_span,
+        starvation_skips,
+        last_sleep_us,
+        frame_wall_ema_us,
+        "gpu_timer (shutdown): pacer_hw_timestamp_samples={n} gpu_tail_ema_us={ema} actively_pacing={active} wall_span={wall_span} starvation_skips={starvation_skips} last_sleep_us={last_sleep_us} frame_wall_ema_us={frame_wall_ema_us}"
     );
 }
 
@@ -340,18 +346,24 @@ impl PacerGpuTimer {
 
     fn publish_samples(samples: &[u64; SLOTS], count: usize) {
         for &us in &samples[..count] {
-            present_pacer::note_hw_gpu_us(us);
+            present_pacer::note_gpu_timer_us(us);
             let n = PACER_HW_TIMESTAMP_SAMPLES.fetch_add(1, Relaxed) + 1;
             let first = !LOGGED_FIRST_SAMPLE.swap(true, Relaxed);
             if first || n.is_multiple_of(300) {
                 let ema = present_pacer::gpu_tail_ema_us();
                 let active = present_pacer::is_actively_pacing();
+                let (wall_span, starvation_skips, last_sleep_us, frame_wall_ema_us) =
+                    present_pacer::live_diagnostics();
                 tracing::info!(
                     pacer_hw_timestamp_samples = n,
                     gpu_tail_ema_us = ema,
                     actively_pacing = active,
                     hw_gpu_us = us,
-                    "gpu_timer: pacer_hw_timestamp_samples={n} gpu_tail_ema_us={ema} actively_pacing={active}"
+                    wall_span,
+                    starvation_skips,
+                    last_sleep_us,
+                    frame_wall_ema_us,
+                    "gpu_timer: pacer_hw_timestamp_samples={n} gpu_tail_ema_us={ema} actively_pacing={active} wall_span={wall_span} starvation_skips={starvation_skips} last_sleep_us={last_sleep_us} frame_wall_ema_us={frame_wall_ema_us}"
                 );
             }
         }
@@ -605,6 +617,9 @@ mod tests {
         present_pacer::note_hw_gpu_us(12_500);
         assert!(present_pacer::is_actively_pacing());
         assert!(present_pacer::gpu_tail_ema_us() > 0);
+        present_pacer::note_gpu_timer_us(15_200);
+        assert!(present_pacer::is_actively_pacing());
+        assert!(present_pacer::live_diagnostics().0);
 
         // Mode A (Reflex/AL2), Mode C (capped), and Mode D (FG) must never let Mode B sleep.
         for auth in [

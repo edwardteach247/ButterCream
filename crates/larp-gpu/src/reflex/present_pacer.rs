@@ -55,6 +55,13 @@ const MARGIN_DECAY_US: u64 = 25;
 const HARD_CAP_SLEEP_US: u64 = 50_000;
 /// Samples above this (250 ms) indicate pauses / alt-tab / loading gaps and are ignored.
 const MAX_SAMPLE_US: u64 = 250_000;
+/// Minimum consecutive frames to keep Mode B sleep disabled after a queue-idle bubble
+/// so the graphics queue refills cleanly before latency pacing can re-engage.
+const STARVATION_COOLDOWN_FRAMES: u64 = 16;
+/// Minimum estimated GPU utilization (%) required before Mode B may hold submission.
+const MIN_GPU_UTIL_PCT_FOR_SLEEP: u64 = 95;
+/// Maximum capped FPS handled by Mode C (`TwoStageFlatLimiter`), matching `cadence.rs`.
+const MAX_CAPPED_FPS: u32 = 240;
 /// EMA shift (`alpha = 1 / 8`).
 const EMA_SHIFT: u32 = 3;
 /// Asymmetric MAD fast-attack shift (`alpha = 1 / 2` on upward deviation spikes).
@@ -224,10 +231,60 @@ pub(crate) fn is_actively_pacing() -> bool {
     )
 }
 
+/// Returns `true` when `cap_fps` represents uncapped Mode B (`0` or `> 240`, e.g. `1000`).
+#[inline]
+pub(crate) const fn is_uncapped_for_pacer(cap_fps: u32) -> bool {
+    cap_fps == 0 || cap_fps > MAX_CAPPED_FPS
+}
+
+/// Pure policy check preventing Mode B (`UncappedRenderGate`) from sleeping when
+/// doing so would starve the graphics queue:
+/// - Queue drained idle (`prev_gpu_idle`) or still inside post-bubble cooldown.
+/// - Coarse `gpu_timer` wall-span timestamps (`begin_list -> pre_Present_list`,
+///   which include mid-frame CPU idle bubbles & between-list gaps) on uncapped
+///   non-Reflex runs (`cap_fps == 0 || cap_fps > 240`).
+/// - Measured GPU utilization below 95% (`gpu_tail_ema_us * 100 < frame_wall_ema_us * 95`).
+#[inline]
+pub(crate) const fn should_skip_mode_b_sleep(
+    prev_gpu_idle: bool,
+    starvation_cooldown: u64,
+    gpu_tail_ema_us: u64,
+    frame_wall_ema_us: u64,
+    gpu_time_from_wall_span: bool,
+    uncapped_non_reflex: bool,
+) -> bool {
+    if prev_gpu_idle || starvation_cooldown > 0 {
+        return true;
+    }
+    if gpu_time_from_wall_span && uncapped_non_reflex {
+        return true;
+    }
+    if frame_wall_ema_us > 0 && gpu_tail_ema_us > 0 {
+        if gpu_tail_ema_us.saturating_mul(100)
+            < frame_wall_ema_us.saturating_mul(MIN_GPU_UTIL_PCT_FOR_SLEEP)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Returns the current hardware GPU tail EMA (µs) tracked by [`PresentPacer`].
 #[inline]
 pub(crate) fn gpu_tail_ema_us() -> u64 {
     PACER.gpu_tail_ema_us.load(Acquire)
+}
+
+/// Read-only diagnostics snapshot for `gpu_timer`'s periodic `INFO` log without
+/// resetting `present_pacer::line()`'s interval counters.
+#[inline]
+pub(crate) fn live_diagnostics() -> (bool, u64, u64, u64) {
+    (
+        PACER.gpu_time_from_wall_span.load(Acquire),
+        PACER.starvation_skips.load(Relaxed),
+        PACER.last_sleep_us.load(Acquire),
+        PACER.frame_wall_ema_us.load(Acquire),
+    )
 }
 
 fn waitable_tearing_env() -> bool {
@@ -382,6 +439,9 @@ pub(crate) struct PacerSnapshot {
     pub bubbles_detected: u64,
     pub fence_completions: u64,
     pub cpu_bound_skips: u64,
+    pub starvation_skips: u64,
+    pub frame_wall_ema_us: u64,
+    pub gpu_time_from_wall_span: bool,
 }
 
 /// Zero-allocation, fully lock-free render-gated closed-loop JIT GPU-tail pacer.
@@ -393,8 +453,10 @@ pub(crate) struct PresentPacer {
     gpu_tail_ema_us: AtomicU64,
     gpu_mad_us: AtomicU64,
     render_cpu_ema_us: AtomicU64,
+    frame_wall_ema_us: AtomicU64,
     adaptive_margin_us: AtomicU64,
     last_sleep_us: AtomicU64,
+    starvation_cooldown: AtomicU64,
     last_completed_fence: AtomicU64,
     last_retired_frame: AtomicU64,
     inflight_count: AtomicU64,
@@ -407,6 +469,8 @@ pub(crate) struct PresentPacer {
     bubbles_detected: AtomicU64,
     fence_completions: AtomicU64,
     cpu_bound_skips: AtomicU64,
+    starvation_skips: AtomicU64,
+    gpu_time_from_wall_span: AtomicBool,
     device_lost: AtomicBool,
 }
 
@@ -420,8 +484,10 @@ impl PresentPacer {
             gpu_tail_ema_us: AtomicU64::new(0),
             gpu_mad_us: AtomicU64::new(0),
             render_cpu_ema_us: AtomicU64::new(0),
+            frame_wall_ema_us: AtomicU64::new(0),
             adaptive_margin_us: AtomicU64::new(0),
             last_sleep_us: AtomicU64::new(0),
+            starvation_cooldown: AtomicU64::new(0),
             last_completed_fence: AtomicU64::new(0),
             last_retired_frame: AtomicU64::new(0),
             inflight_count: AtomicU64::new(0),
@@ -434,6 +500,8 @@ impl PresentPacer {
             bubbles_detected: AtomicU64::new(0),
             fence_completions: AtomicU64::new(0),
             cpu_bound_skips: AtomicU64::new(0),
+            starvation_skips: AtomicU64::new(0),
+            gpu_time_from_wall_span: AtomicBool::new(false),
             device_lost: AtomicBool::new(false),
         }
     }
@@ -444,7 +512,8 @@ impl PresentPacer {
     /// - Backs off `adaptive_margin_us` upward when a GPU idle bubble follows an active sleep.
     /// - Decays `adaptive_margin_us` smoothly back toward `target_margin_us` on busy frames.
     /// - Clamps sleep to `0` when the remaining GPU tail is already `<= render_cpu + margin`
-    ///   (counting `bubbles_avoided`) or when the CPU is slower than the GPU.
+    ///   (counting `bubbles_avoided`), when the CPU is slower than the GPU, or when
+    ///   [`should_skip_mode_b_sleep`] protects uncapped headroom from starvation.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn compute_gate(
         &self,
@@ -455,6 +524,30 @@ impl PresentPacer {
         prev_gpu_idle: bool,
         device_lost: bool,
         waited_handle: bool,
+    ) -> GateDecision {
+        self.compute_gate_with_policy(
+            now_ns,
+            gpu_tail_ema_us,
+            render_cpu_ema_us,
+            target_margin_us,
+            prev_gpu_idle,
+            device_lost,
+            waited_handle,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn compute_gate_with_policy(
+        &self,
+        now_ns: u64,
+        gpu_tail_ema_us: u64,
+        render_cpu_ema_us: u64,
+        target_margin_us: u64,
+        prev_gpu_idle: bool,
+        device_lost: bool,
+        waited_handle: bool,
+        uncapped_non_reflex: bool,
     ) -> GateDecision {
         if device_lost || self.device_lost.load(Acquire) {
             self.device_lost.store(true, Release);
@@ -532,16 +625,43 @@ impl PresentPacer {
             0
         };
 
+        let cooldown_active = if prev_gpu_idle {
+            self.starvation_cooldown
+                .store(STARVATION_COOLDOWN_FRAMES, Release);
+            STARVATION_COOLDOWN_FRAMES
+        } else {
+            let mut active = 0u64;
+            let _ = self
+                .starvation_cooldown
+                .fetch_update(AcqRel, Acquire, |cur| {
+                    active = cur;
+                    Some(cur.saturating_sub(1))
+                });
+            active
+        };
+
         let cushion_us = mad_cushion_us(self.gpu_mad_us.load(Acquire));
         let effective_margin_us = margin_us.saturating_add(cushion_us);
         let cpu_bound = effective_gpu_us > 0
             && effective_cpu_us > 0
             && effective_cpu_us.saturating_add(effective_margin_us) >= effective_gpu_us;
+        let skip_starvation = effective_gpu_us > 0
+            && should_skip_mode_b_sleep(
+                prev_gpu_idle,
+                cooldown_active,
+                effective_gpu_us,
+                self.frame_wall_ema_us.load(Acquire),
+                self.gpu_time_from_wall_span.load(Acquire),
+                uncapped_non_reflex,
+            );
 
         let sleep_us = if effective_gpu_us == 0 {
             0
         } else if cpu_bound {
             self.cpu_bound_skips.fetch_add(1, Relaxed);
+            0
+        } else if skip_starvation {
+            self.starvation_skips.fetch_add(1, Relaxed);
             0
         } else {
             let lead_us = effective_cpu_us.saturating_add(effective_margin_us);
@@ -627,7 +747,10 @@ impl PresentPacer {
         }
 
         let now_ns = monotonic_ns();
-        let decision = self.compute_gate(
+        let uncapped_non_reflex =
+            is_uncapped_for_pacer(crate::frame::cadence_engine::effective_cap_u32())
+                && !super::supplies_hw_gpu_timestamps();
+        let decision = self.compute_gate_with_policy(
             now_ns,
             gpu_tail_ema_us,
             render_cpu_ema_us,
@@ -635,6 +758,7 @@ impl PresentPacer {
             prev_gpu_idle,
             device_lost,
             waited_handle,
+            uncapped_non_reflex,
         );
 
         if decision.sleep_us > 0 {
@@ -686,18 +810,22 @@ impl PresentPacer {
             self.inflight_x100_sum.fetch_add(inflight_x100, Relaxed);
             self.inflight_samples.fetch_add(1, Relaxed);
         }
-        self.last_submit_ns.store(now_ns, Release);
+        let prev_sub_ns = self.last_submit_ns.swap(now_ns, AcqRel);
+        if prev_sub_ns != 0 && now_ns > prev_sub_ns {
+            let wall_us = (now_ns - prev_sub_ns) / 1_000;
+            ema_update_atomic(&self.frame_wall_ema_us, wall_us);
+        }
         self.inflight_count.fetch_add(1, AcqRel);
         self.submitted_frames.fetch_add(1, Relaxed);
         queue_was_idle
     }
 
-    /// Updates `gpu_tail_ema_us` and the asymmetric `1.5x MAD` burst cushion
-    /// (fast-attack `1/2`, slow-decay `1/16`) from true driver/HW GPU timing.
-    pub(crate) fn note_hw_gpu_us_on(&self, gpu_us: u64) {
+    fn record_gpu_sample_on(&self, gpu_us: u64, from_wall_span: bool) {
         if gpu_us == 0 || gpu_us > MAX_SAMPLE_US {
             return;
         }
+        self.gpu_time_from_wall_span
+            .store(from_wall_span, Release);
         let mut prev_ema = 0u64;
         let _ = self.gpu_tail_ema_us.fetch_update(AcqRel, Acquire, |prev| {
             prev_ema = prev;
@@ -709,6 +837,19 @@ impl PresentPacer {
                 Some(asymmetric_mad_update(prev, abs_dev))
             });
         }
+    }
+
+    /// Updates `gpu_tail_ema_us` and the asymmetric `1.5x MAD` burst cushion
+    /// (fast-attack `1/2`, slow-decay `1/16`) from true driver/HW GPU timing.
+    pub(crate) fn note_hw_gpu_us_on(&self, gpu_us: u64) {
+        self.record_gpu_sample_on(gpu_us, false);
+    }
+
+    /// Updates `gpu_tail_ema_us` from `gpu_timer`'s coarse `begin_list -> pre_Present_list`
+    /// wall-span timestamps (used on non-Reflex runs for Mode C cap-miss release and
+    /// telemetry without letting mid-frame idle inflation drive uncapped Mode B sleeps).
+    pub(crate) fn note_gpu_timer_us_on(&self, gpu_us: u64) {
+        self.record_gpu_sample_on(gpu_us, true);
     }
 
     /// TDR-safe fence-completion feed: validates `completed_fence != u64::MAX`,
@@ -813,6 +954,9 @@ impl PresentPacer {
         let bubbles_detected = self.bubbles_detected.swap(0, Relaxed);
         let fence_completions = self.fence_completions.swap(0, Relaxed);
         let cpu_bound_skips = self.cpu_bound_skips.swap(0, Relaxed);
+        let starvation_skips = self.starvation_skips.swap(0, Relaxed);
+        let frame_wall_ema_us = self.frame_wall_ema_us.load(Acquire);
+        let gpu_time_from_wall_span = self.gpu_time_from_wall_span.load(Acquire);
         let margin_us = self.adaptive_margin_us.load(Relaxed);
         let mad_cushion_us = mad_cushion_us(self.gpu_mad_us.load(Relaxed));
         let inflight_frames_x100 = if inflight_n > 0 {
@@ -831,6 +975,9 @@ impl PresentPacer {
             bubbles_detected,
             fence_completions,
             cpu_bound_skips,
+            starvation_skips,
+            frame_wall_ema_us,
+            gpu_time_from_wall_span,
         }
     }
 }
@@ -880,12 +1027,22 @@ pub(crate) fn note_submit(explicit_gpu_tail_us: u64) {
 
 /// Updates `gpu_tail_ema_us` and the asymmetric `1.5x MAD` burst cushion from
 /// true driver/hardware GPU execution time (e.g. Reflex `stats.gpu`), never
-/// from sleep-contaminated wall-clock deltas. Sole EMA writer.
+/// from sleep-contaminated wall-clock deltas.
 pub(crate) fn note_hw_gpu_us(gpu_us: u64) {
     if !enabled() {
         return;
     }
     PACER.note_hw_gpu_us_on(gpu_us);
+}
+
+/// Updates `gpu_tail_ema_us` from non-Reflex `gpu_timer` queue wall-span
+/// timestamps (`begin_list -> pre_Present_list`). Keeps Mode C cap-miss
+/// detection and telemetry live without starving uncapped Mode B (`maxfps`).
+pub(crate) fn note_gpu_timer_us(gpu_us: u64) {
+    if !enabled() {
+        return;
+    }
+    PACER.note_gpu_timer_us_on(gpu_us);
 }
 
 /// TDR-safe global fence-completion feed called from `host.rs::drain_landed_frames_from`.
@@ -935,15 +1092,21 @@ pub(crate) fn line() {
         pacer_bubbles_detected = snap.bubbles_detected,
         fence_completions = snap.fence_completions,
         cpu_bound_skips = snap.cpu_bound_skips,
+        starvation_skips = snap.starvation_skips,
+        frame_wall_ema_us = snap.frame_wall_ema_us,
+        gpu_wall_span = snap.gpu_time_from_wall_span,
         pacer_hw_timestamp_samples = hw_ts_samples,
         gpu_tail_ema_us = gpu_ema_us,
         actively_pacing = active,
-        "present_pacer (5s): pacer_gate_waits/f={waits_per_frame:.2}, pacer_jit_sleep_us={avg_sleep_us}, pacer_inflight_frames={inflight:.2}, pacer_margin_us={}, mad_cushion_us={}, pacer_bubbles_avoided={}, fence_completions={}, cpu_bound_skips={}, pacer_hw_timestamp_samples={hw_ts_samples} gpu_tail_ema_us={gpu_ema_us} actively_pacing={active}",
+        "present_pacer (5s): pacer_gate_waits/f={waits_per_frame:.2}, pacer_jit_sleep_us={avg_sleep_us}, pacer_inflight_frames={inflight:.2}, pacer_margin_us={}, mad_cushion_us={}, pacer_bubbles_avoided={}, fence_completions={}, cpu_bound_skips={}, starvation_skips={}, frame_wall_ema_us={}, gpu_wall_span={}, pacer_hw_timestamp_samples={hw_ts_samples} gpu_tail_ema_us={gpu_ema_us} actively_pacing={active}",
         snap.margin_us,
         snap.mad_cushion_us,
         snap.bubbles_avoided,
         snap.fence_completions,
         snap.cpu_bound_skips,
+        snap.starvation_skips,
+        snap.frame_wall_ema_us,
+        snap.gpu_time_from_wall_span,
     );
 }
 
@@ -1576,5 +1739,112 @@ mod tests {
         assert!(is_mode_c_gpu_bound_below_cap(144, 22_000)); // 45 FPS GPU-bound under 144 Hz cap
         assert!(!is_mode_c_gpu_bound_below_cap(60, 12_000)); // 60 FPS cap with headroom
         assert!(is_mode_c_gpu_bound_below_cap(60, 22_000));  // 45 FPS GPU-bound under 60 FPS cap
+    }
+
+    #[test]
+    fn uncapped_maxfps_wall_span_and_starvation_guards_prevent_gpu_idle_sleep() {
+        // Uncapped predicate aligns with `cadence.rs` (`30..=240` capped; `0` or `>240` uncapped).
+        assert!(is_uncapped_for_pacer(0));
+        assert!(is_uncapped_for_pacer(1000));
+        assert!(is_uncapped_for_pacer(241));
+        assert!(!is_uncapped_for_pacer(30));
+        assert!(!is_uncapped_for_pacer(60));
+        assert!(!is_uncapped_for_pacer(120));
+        assert!(!is_uncapped_for_pacer(144));
+        assert!(!is_uncapped_for_pacer(240));
+
+        // Pure skip predicate:
+        assert!(should_skip_mode_b_sleep(true, 0, 19_000, 19_300, false, false));
+        assert!(should_skip_mode_b_sleep(false, 1, 19_000, 19_300, false, false));
+        assert!(should_skip_mode_b_sleep(false, 0, 19_000, 19_300, true, true));
+        // 82.9% GPU util (< 95%) must skip sleep even with true HW timestamps.
+        assert!(should_skip_mode_b_sleep(false, 0, 14_410, 19_310, false, false));
+        // 98.6% GPU util (>= 95%) with true HW timestamps keeps Mode B latency control.
+        assert!(!should_skip_mode_b_sleep(false, 0, 25_440, 25_800, false, false));
+
+        // Live state machine: `gpu_timer` wall-span (~19.2 ms incl. 2.88 ms idle bubble)
+        // on uncapped non-Reflex `maxfps` MUST sleep 0 us while preserving Mode C cap-miss.
+        let pacer = PresentPacer::new();
+        let t0 = 1_000_000_000u64;
+        pacer.note_gpu_timer_us_on(19_200);
+        let _ = pacer.note_submit_at(t0, 0);
+        let _ = pacer.note_submit_at(t0 + 19_300_000, 0);
+        let d_maxfps = pacer.compute_gate_with_policy(
+            t0 + 19_300_000,
+            0,
+            4_000,
+            1_500,
+            false,
+            false,
+            false,
+            true,
+        );
+        assert_eq!(d_maxfps.sleep_us, 0, "uncapped non-Reflex wall-span must never sleep");
+        assert!(is_mode_c_gpu_bound_below_cap(144, pacer.gpu_tail_ema_us.load(Acquire)));
+        let snap = pacer.take_snapshot();
+        assert!(snap.gpu_time_from_wall_span);
+        assert_eq!(snap.starvation_skips, 1);
+
+        // True HW GPU timestamps (Reflex NVAPI) clear `gpu_time_from_wall_span`,
+        // yet still clamp sleep to 0 during post-bubble cooldown and `< 95%` GPU util.
+        let pacer_hw = PresentPacer::new();
+        pacer_hw.note_gpu_timer_us_on(19_200);
+        pacer_hw.note_hw_gpu_us_on(14_410);
+        assert!(!pacer_hw.gpu_time_from_wall_span.load(Acquire));
+        let _ = pacer_hw.note_submit_at(t0, 0);
+        let _ = pacer_hw.note_submit_at(t0 + 19_310_000, 0);
+        let d_low_util = pacer_hw.compute_gate_with_policy(
+            t0 + 19_310_000,
+            0,
+            4_000,
+            1_500,
+            false,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(d_low_util.sleep_us, 0, "<95% GPU util must not sleep");
+
+        // Bubble triggers `STARVATION_COOLDOWN_FRAMES` consecutive zero-sleep frames.
+        let pacer_cool = PresentPacer::new();
+        pacer_cool.note_hw_gpu_us_on(20_800);
+        let _ = pacer_cool.note_submit_at(t0, 0);
+        let _ = pacer_cool.note_submit_at(t0 + 20_800_000, 0);
+        let d_bubble = pacer_cool.compute_gate_with_policy(
+            t0 + 20_800_000,
+            0,
+            4_000,
+            1_500,
+            true,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(d_bubble.sleep_us, 0);
+        for _ in 0..STARVATION_COOLDOWN_FRAMES {
+            let d = pacer_cool.compute_gate_with_policy(
+                t0 + 20_800_000,
+                0,
+                4_000,
+                1_500,
+                false,
+                false,
+                false,
+                false,
+            );
+            assert_eq!(d.sleep_us, 0, "cooldown must prevent immediate re-starvation");
+        }
+        // Once cooldown expires on a 100%-busy GPU with headroom, sleep re-engages.
+        let d_after = pacer_cool.compute_gate_with_policy(
+            t0 + 20_800_000,
+            0,
+            4_000,
+            1_500,
+            false,
+            false,
+            false,
+            false,
+        );
+        assert!(d_after.sleep_us > 0, "GPU-bound Mode B latency control resumes after cooldown");
     }
 }

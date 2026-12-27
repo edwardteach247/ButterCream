@@ -1844,6 +1844,7 @@ fn poll_latency_if_due(now_us: u64) {
 
 /// The log's line of what was counted since the last, while the mode is on.
 pub(crate) fn line() {
+    present_pacer::line();
     if !submitting().active {
         return;
     }
@@ -1864,7 +1865,6 @@ pub(crate) fn line() {
         REFUSED.swap(0, Relaxed),
     );
     pace::line();
-    present_pacer::line();
     crate::frame::cadence_engine::line();
 }
 

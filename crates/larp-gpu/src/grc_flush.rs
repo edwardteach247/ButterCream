@@ -230,6 +230,44 @@ pub fn log_snapshot(context: &'static str) -> GrcFlushStatsSnapshot {
     s
 }
 
+/// Minimum wall-clock interval (ms) between `native_progress` Stage 0 log pairs.
+const PROGRESS_LOG_INTERVAL_MS: u64 = 5_000;
+static NATIVE_PROGRESS_LAST_MS: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+fn monotonic_ms() -> u64 {
+    static START: OnceLock<std::time::Instant> = OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1
+}
+
+/// Emits `true` on the first hit and at most once per `interval_ms` thereafter.
+fn should_emit_throttled_log(slot: &AtomicU64, now_ms: u64, interval_ms: u64) -> bool {
+    let now = now_ms.max(1);
+    loop {
+        let prev = slot.load(Ordering::Relaxed);
+        if prev != 0 && now.saturating_sub(prev) < interval_ms {
+            return false;
+        }
+        if slot
+            .compare_exchange_weak(prev, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+        {
+            return true;
+        }
+    }
+}
+
+/// Returns `true` when `native_progress` Stage 0 summary + relay progress logs
+/// should be emitted (first hit immediately, then at most once every 5 seconds).
+#[inline]
+pub fn should_log_native_progress() -> bool {
+    should_emit_throttled_log(
+        &NATIVE_PROGRESS_LAST_MS,
+        monotonic_ms(),
+        PROGRESS_LOG_INTERVAL_MS,
+    )
+}
+
 /// Rate-limited 5 s periodic Stage 0 telemetry log.
 pub fn maybe_log_stats_5s(now_ms: u64) {
     let prev = GLOBAL_COUNTERS.last_log_ms_slot().load(Ordering::Relaxed);
@@ -2715,5 +2753,22 @@ mod tests {
         assert_eq!(updated.buffer_seq, s_mip.buffer_seq);
         assert_eq!(updated.mip_epoch, s_mip.mip_epoch + 5);
         let _ = bindless_release_immediate(mip_view);
+    }
+
+    #[test]
+    fn native_progress_log_throttles_to_five_second_cadence() {
+        let slot = AtomicU64::new(0);
+        // First hit emits immediately (even if caller passes 0 ms).
+        assert!(should_emit_throttled_log(&slot, 0, PROGRESS_LOG_INTERVAL_MS));
+        // Rapid 65,536-call bursts inside the 5 s window are suppressed.
+        assert!(!should_emit_throttled_log(&slot, 1, PROGRESS_LOG_INTERVAL_MS));
+        assert!(!should_emit_throttled_log(&slot, 150, PROGRESS_LOG_INTERVAL_MS));
+        assert!(!should_emit_throttled_log(&slot, 4_999, PROGRESS_LOG_INTERVAL_MS));
+        assert!(!should_emit_throttled_log(&slot, 5_000, PROGRESS_LOG_INTERVAL_MS));
+        // Next hit >= 5,000 ms after first emission (`1 + 5_000 = 5_001`) emits once.
+        assert!(should_emit_throttled_log(&slot, 5_001, PROGRESS_LOG_INTERVAL_MS));
+        assert!(!should_emit_throttled_log(&slot, 6_000, PROGRESS_LOG_INTERVAL_MS));
+        assert!(!should_emit_throttled_log(&slot, 10_000, PROGRESS_LOG_INTERVAL_MS));
+        assert!(should_emit_throttled_log(&slot, 10_001, PROGRESS_LOG_INTERVAL_MS));
     }
 }
