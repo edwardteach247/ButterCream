@@ -4197,31 +4197,10 @@ fn bytes_in_heap_replace_enabled() -> bool {
 /// Verified HLSL replacement shaders that unpack bit-31 `BYTES_IN_HEAP`
 /// (`(w >> 31) != 0 ? (HEAP_VIEW_SLOT, w << 4) : (w, shifts[w])`) on every raw
 /// `ByteAddressBuffer` SRV loaded from `t252`.
-const BYTES_IN_HEAP_SAFE_REPLACEMENTS: &[u64] = &[
-    // Hand-written high-draw-count pixel / mesh / vertex replacements:
-    0x2d0c_ace6_5bc0_5bb2, // hair pixel
-    // 0x456f_02b5_2910_aabc retired in Wave FN2-4C (native DoF pixel matches 1:1)
-    0x64ea_0f34_28db_6a24, // prop/foliage g-buffer pixel (prop_foliage_gbuffer.hlsli)
-    0x6539_386a_badf_88c7, // prop/foliage g-buffer pixel (prop_foliage_gbuffer.hlsli)
-    0x89a6_2261_7919_c92a, // foliage mesh (foliage_mesh_common.hlsli)
-    0xadc5_c689_b055_2cc2, // foliage mesh (foliage_mesh_common.hlsli)
-    0xe732_a8b4_bea4_c0dd, // DoF vertex
-    // Verified compute replacements (`bc_table_abi.hlsli` + hand-written `open_raw`):
-    0x2620_6188_6907_2a85, // extended local-shadow tile classifier (W9B-5)
-    0x2809_db6c_31de_483d, // wave-coalesced atomic compute
-    0x4e0a_71f8_c27a_9b74, // CS_WavePerSplineConstraint_32 (groupshared H2 hair fix, pinned variant)
-    0x5772_4872_8544_d74b, // volumetric fog upsample A (volumetric_fog_upsample.hlsli, W9B-4)
-    0x5da8_3868_971a_cee9, // CS_WavePerSplineConstraint_32 (groupshared H2 hair fix)
-    // 0x7188_3e40_620a_567a retired in Wave FN2-4C (native 12x16 LDS active via a445b219)
-    // 0x8dd8_d739_047f_e557 retired: corrupted RT shader bins (water glints & dim reflections); native Rule::ConsoleBranches is clean
-    0xb8f3_f797_9d6b_bc50, // CS_WriteRasterClassificationResults (W9B-3)
-    0xc06a_a621_12ff_ba4c, // ptfx_CS_lightAtlas_Trail (bc_table_abi.hlsli, native Wave64 tile64)
-    // 0xc9da_71da_40af_2e28 retired: hand-written ptfx_CS_PreRenderSprite (e5c8b945) inverted (s52 & 0x80000)==0 direct/indirect count branch, reused int s7_hdr as float cull distance, and reused camera ray v48..v50 as quad span (causing blinking/vanishing explosion plumes & fire); native Rule::WaveWideMade in whole.rs is clean
-    // 0xdf11_dcd0_12cd_7382 retired in Wave FN2-4C (unseen in top-60, native clean)
-    0xe9f0_44cc_2135_ac16, // volumetric fog upsample B (volumetric_fog_upsample.hlsli, W9B-4)
-    0xeae3_498e_6553_afa8, // CS_CalcRasterClassificationListCounts
-    0xfd46_5200_3220_8bed, // auto-exposure histogram
-];
+///
+/// Empty under NorthStar V3 (`NS3-5.1`): all 16 previously allowlisted `.hlsl`
+/// replacements were retired to 100% pure-Rust `larp-shader`.
+const BYTES_IN_HEAP_SAFE_REPLACEMENTS: &[u64] = &[];
 
 fn is_bytes_in_heap_safe_replacement(hash: ReplacementHash) -> bool {
     BYTES_IN_HEAP_SAFE_REPLACEMENTS.contains(&hash.0)
@@ -4842,7 +4821,9 @@ mod tests {
                 }
             }
         }
-        assert!(calls > 0, "no raw accesses found in kept replacement shaders");
+        // NS3-5.1 retired all shipped `.hlsl` files to 100% pure-Rust `larp-shader`;
+        // any future override `.hlsl` placed under `shaders/replace/` is still audited below.
+        let _ = calls;
         assert!(
             unshifted.is_empty(),
             "{} raw accesses without their slot's shift:\n{}",
@@ -4866,56 +4847,21 @@ mod tests {
         let loaded = read(&dir, true).expect("read compiled target/shader-replace");
         let after = REFUSED.load(Relaxed);
         assert_eq!(after - before, 0, "compiled target/shader-replace had refused files");
+        // NS3-5.1 retired all shipped `.hlsl` replacements (including `intel/`, `battlemage/`,
+        // `6_9/`, and all 26 top-level `.hlsl` files) to 100% pure-Rust `larp-shader`.
         let pixel_count = loaded.keys().filter(|(_, stage)| *stage == "pixel").count();
         let quad_count = loaded.values().filter(|f| f.quad.is_some()).count();
-        assert!(pixel_count >= 3, "expected >= 3 remaining pixel replacements, got {pixel_count}");
         assert_eq!(quad_count, pixel_count, "expected all {pixel_count} pixel replacements to attach .quad.dxil");
-        let ind_count = loaded.values().filter(|f| f.indirection.is_some()).count();
-        assert!(
-            ind_count >= 12,
-            "expected >= 12 active indirection variants after NS3-5.1 retired 18 miss-only variants, got {ind_count}"
-        );
-        let intel_only_count = loaded.values().filter(|f| f.intel_only).count();
-        assert_eq!(intel_only_count, 11, "expected 11 Intel Arc-only low-scratch compute shaders");
         let bmg_count = loaded.values().filter(|f| f.battlemage.is_some()).count();
         assert_eq!(
             bmg_count, 0,
             "NS3-5.1 retired all 16 Battlemage HLSL copies to pure-Rust native DXIL"
         );
-        for ps in ["64ea0f3428db6a24", "6539386abadf88c7"] {
-            let h = ReplacementHash::parse(ps).unwrap();
-            let f = loaded.get(&(h, "pixel")).unwrap_or_else(|| panic!("missing pixel shader {ps}"));
-            assert!(f.quad.is_some(), "pixel shader {ps} missing .quad.dxil");
-            assert!(f.indirection.is_some(), "pixel shader {ps} missing indirection variant");
-            assert!(
-                f.indirection.as_deref().and_then(|i| i.quad.as_ref()).is_some(),
-                "pixel shader {ps} missing indirection .quad.dxil"
-            );
-        }
-        let cls_h = ReplacementHash::parse("2620618869072a85").unwrap();
-        let cls = loaded.get(&(cls_h, "compute")).expect("missing W9B-5 2620618869072a85");
-        assert!(cls.indirection.is_some(), "2620618869072a85 missing indirection variant");
-        if dir.join(AT_6_9).is_dir() {
-            for ser in [
-                "645f920002a6a43f",
-                "47c46db387f30d7e",
-                "51ada146938b49a2",
-                "02737aba304c298a",
-                "32ed072b9f845048",
-            ] {
-                let h = ReplacementHash::parse(ser).unwrap();
-                let f = loaded.get(&(h, "compute")).unwrap_or_else(|| panic!("missing compute parent {ser}"));
-                assert!(f.raygen_6_9.is_some(), "SER shader {ser} missing 6_9/{ser}.raygen.dxil");
-                assert!(
-                    f.wide
-                        .as_deref()
-                        .and_then(|w| w.raygen_6_9.as_deref())
-                        .or(f.raygen_6_9_wide.as_deref())
-                        .is_some(),
-                    "SER shader {ser} missing heap-2097152/6_9/{ser}.raygen.dxil"
-                );
-            }
-        }
+        let intel_only_count = loaded.values().filter(|f| f.intel_only).count();
+        assert_eq!(
+            intel_only_count, 0,
+            "NS3-5.1 folded all 11 Intel Arc-only HLSL copies to pure-Rust TargetCaps"
+        );
     }
 
     #[test]
@@ -5422,25 +5368,29 @@ mod tests {
             .join("replace");
         assert!(replace_dir.is_dir(), "missing {}", replace_dir.display());
 
-        // Verify `intel_table_atomics.hlsli` code uses `0x03ffffffu` (VIEW_STRIDE_BITS), not 30-bit.
+        // Verify `intel_table_atomics.hlsli` code uses `0x03ffffffu` (VIEW_STRIDE_BITS), not 30-bit,
+        // if an override header is present (retired to pure-Rust in NS3-5.1).
         assert_eq!(larp_shader::emit::VIEW_STRIDE_BITS, 0x03ff_ffffu32);
-        let helper_src =
-            std::fs::read_to_string(replace_dir.join("intel_table_atomics.hlsli")).expect("read intel_table_atomics.hlsli");
-        let mut helper_in_block = false;
-        let helper_code: String = helper_src
-            .lines()
-            .map(|l| strip_comments(l, &mut helper_in_block))
-            .collect::<Vec<_>>()
-            .join("\n");
-        let helper_lower = helper_code.to_ascii_lowercase();
-        assert!(
-            helper_lower.contains("0x03ffffffu"),
-            "intel_table_atomics.hlsli must mask VIEW_STRIDE_BITS with 0x03ffffffu"
-        );
-        assert!(
-            !helper_lower.contains("0x3fffffff"),
-            "intel_table_atomics.hlsli must not mask VIEW_STRIDE_BITS with 0x3fffffff"
-        );
+        let helper_path = replace_dir.join("intel_table_atomics.hlsli");
+        if helper_path.is_file() {
+            let helper_src =
+                std::fs::read_to_string(&helper_path).expect("read intel_table_atomics.hlsli");
+            let mut helper_in_block = false;
+            let helper_code: String = helper_src
+                .lines()
+                .map(|l| strip_comments(l, &mut helper_in_block))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let helper_lower = helper_code.to_ascii_lowercase();
+            assert!(
+                helper_lower.contains("0x03ffffffu"),
+                "intel_table_atomics.hlsli must mask VIEW_STRIDE_BITS with 0x03ffffffu"
+            );
+            assert!(
+                !helper_lower.contains("0x3fffffff"),
+                "intel_table_atomics.hlsli must not mask VIEW_STRIDE_BITS with 0x3fffffff"
+            );
+        }
 
         // Upstream-exempt water-tile raw counters (`51-larp-battlemage bf77580`) plus 2
         // ButterCream-specific single-dword/structured raw UAV counters (not >=64-bin typed R32_UINT).
@@ -5882,7 +5832,9 @@ mod tests {
                 }
             }
         }
-        assert!(checked >= 1, "expected source AMD underwater .compute.interface sidecar");
+        // NS3-5.1 retired `6871d6e4b3ac9a10.compute.interface` to pure-Rust; any user-supplied
+        // sidecar is still validated above.
+        let _ = checked;
     }
 
     #[test]

@@ -1551,10 +1551,6 @@ impl Shader {
         self.m.set_keep_non_uniform(amd_heap_forms || force_nonuniform);
         let is_compute = self.threads.is_some() && self.mesh.is_none() && self.geometry.is_none();
         let mut passes = self.prepare_passes(is_compute);
-        let assumed = super::lower::user_data_assumed();
-        if !assumed.is_empty() {
-            super::lower::note_assumed_reads(self.m.assume_user_dwords(&assumed));
-        }
         // On native Windows AMD D3D12, pixel shaders with no whole-quad ops never run
         // helper lanes (`17-revive` `99dafbf` / `Edynu/larp-amd-rdna` `171fe5e0`).
         let helpers = self.pixel && super::host_native_amd() && self.m.helpers_never_run() > 0;
@@ -1673,9 +1669,6 @@ impl Shader {
             {
                 self.threads = Some(host);
                 self.m.verify_after("widen_thread_groups");
-            }
-            if super::lower::flag_gates_wanted() {
-                super::lower::note_flag_gates(self.m.flag_gates());
             }
             let used = self.m.usage();
             self.post_dce_wave_ops = pre_skip_wave_ops.unwrap_or(used.wave_ops);

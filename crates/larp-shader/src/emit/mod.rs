@@ -273,7 +273,7 @@ pub fn comparison_filter(filter: u32) -> u32 {
 pub use lower::{
     USER_TABLE_WORD, direct_buffers_srv, direct_cbv, direct_views,
     exchange_pair_enabled, f16_carry_free,
-    flag_gates_lowered, global_gfx_rs_enabled, global_root_sig_enabled, hdr_clamp_on,
+    global_gfx_rs_enabled, global_root_sig_enabled, hdr_clamp_on,
     heap_nonuniform_programs, host_amd, host_amd_windows, host_float_bits, host_max_wave,
     host_native_16bit, host_native_16bit_verified, host_native16,
     host_native_amd, host_nvidia, host_rdna2, host_rt_tier, host_shader_model, host_supports_dxr12,
@@ -283,7 +283,7 @@ pub use lower::{
     rv_free_begin, rv_free_end, rv_note_lowered, set_host_amd, set_host_max_wave,
     set_host_native_16bit, set_host_native16, set_host_nvidia, set_host_rdna2, set_host_rdna4, set_host_rt_tier,
     set_host_shader_model, set_host_ultra_gi_reflections, set_host_work_graphs_tier,
-    set_ps_keep_waterfall_default, shader_specialize, take_list_reads, target_shader_model,
+    set_ps_keep_waterfall_default, take_list_reads, target_shader_model,
     user_data_dense, user_data_layout, user_data_layout_in, user_table_words, user_words_cap,
     with_console_layout, with_space0_samplers,
 };
@@ -1172,32 +1172,6 @@ pub fn root_dwords_bound(
         .map(|&s| if s == SLOT_TABLES || s == SLOT_TABLES_PS { 1 } else { 2 })
         .sum();
     user + srvs + 2 * (root_cbvs + root_uavs) as u32
-}
-
-/// A user-data dword (root constant) that decides branches of a translated
-/// program by itself (`Whiskey` `LARP_SHADER_SPECIALIZE`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct FlagGate {
-    pub index: u32,
-    pub branches: u32,
-    pub guarded: [u32; 2],
-}
-
-/// Most user-data dwords one specialized translation assumes (`translate_assuming`).
-pub const MOST_ASSUMED: usize = 4;
-
-/// Translates `container` taking `(index, value)` user-data dwords as known constants
-/// (`Whiskey` `LARP_SHADER_SPECIALIZE`), returning `(shader, replaced_reads)`.
-pub fn translate_assuming(
-    container: &[u8],
-    assumed: &[(u32, u32)],
-) -> Result<(HostShader, u32), ShaderError> {
-    if assumed.len() > MOST_ASSUMED {
-        return Err(ShaderError::Malformed(
-            "more assumed user-data dwords than a translation takes",
-        ));
-    }
-    lower::with_user_data_assumed(assumed, || translate(container))
 }
 
 /// The entry of [`HostShader::slot_views`] that stands for every entry of

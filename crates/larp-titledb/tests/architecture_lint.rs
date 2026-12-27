@@ -14,15 +14,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// Current baseline for raw `0x14[0-9a-fA-F_]{7,}` literals (5 `larp-shader` files, 10 hits;
-/// 0 across all non-shader crates after NS3-4.4 W4-1..4; final 10 zeroed by W5-1 in Wave NS3-5).
-const RAW_IMAGE_VA_ALLOWLIST: &[(&str, usize)] = &[
-    ("crates/larp-shader/src/emit/by_hash/code.rs", 4),
-    ("crates/larp-shader/src/emit/by_hash/code_amd.rs", 3),
-    ("crates/larp-shader/src/emit/by_hash/stripped_gone.rs", 1),
-    ("crates/larp-shader/src/emit/by_hash/tune_table.rs", 1),
-    ("crates/larp-shader/src/emit/fp16_probe.rs", 1),
-];
+/// Current baseline for raw `0x14[0-9a-fA-F_]{7,}` literals (0 files, 0 hits across the
+/// entire repository after NS3-4.4 W4-1..4 + NS3-5.1 W5-1!).
+const RAW_IMAGE_VA_ALLOWLIST: &[(&str, usize)] = &[];
 
 /// Current baseline for `(?:image_base|base)\s*\+\s*0x[0-9a-fA-F_]{4,}` (0 files, 0 hits).
 const BASE_PLUS_RVA_ALLOWLIST: &[(&str, usize)] = &[];

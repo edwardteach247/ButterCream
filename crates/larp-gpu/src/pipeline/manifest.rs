@@ -1270,7 +1270,6 @@ mod tests {
         // Critical non-SWITCHES shader-keyed vars must remain cache-affecting (`affects_blobs == true`).
         for shader_keyed in [
             "LARP_HOST_FLOAT",
-            "LARP_PS_UNIFORM_SKIP",
             "LARP_GLOBAL_ROOT_SIG",
             "LARP_DISTANT_RT_SHADOWS",
             "LARP_SHADER_REPLACE",

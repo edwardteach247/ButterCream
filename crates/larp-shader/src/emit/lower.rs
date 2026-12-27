@@ -8354,53 +8354,9 @@ pub fn host_ultra_gi_reflections() -> bool {
     ov.unwrap_or_else(|| HOST_ULTRA_GI_REFLECTIONS.load(std::sync::atomic::Ordering::Relaxed))
 }
 
-/// `LARP_SHADER_SPECIALIZE` (`Whiskey`, default off): runtime compute-flag
-/// specialization (`1`/`on`/`report`). Not part of the shader cache key.
-pub fn shader_specialize() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var("LARP_SHADER_SPECIALIZE")
-            .ok()
-            .as_deref()
-            .map(str::trim)
-            .is_some_and(|s| s == "1" || s.eq_ignore_ascii_case("report") || s.eq_ignore_ascii_case("on"))
-    })
-}
-
-thread_local! {
-    static ASSUMED: std::cell::RefCell<(Vec<(u32, u32)>, u32)> = const { std::cell::RefCell::new((Vec::new(), 0)) };
-    static FLAG_GATES: std::cell::RefCell<Vec<super::FlagGate>> = const { std::cell::RefCell::new(Vec::new()) };
-}
-
-pub(super) fn with_user_data_assumed<R, E>(
-    assumed: &[(u32, u32)],
-    f: impl FnOnce() -> Result<R, E>,
-) -> Result<(R, u32), E> {
-    let was = ASSUMED.replace((assumed.to_vec(), 0));
-    let r = f();
-    let (_, replaced) = ASSUMED.replace(was);
-    r.map(|r| (r, replaced))
-}
-
-pub(super) fn user_data_assumed() -> Vec<(u32, u32)> {
-    ASSUMED.with_borrow(|a| a.0.clone())
-}
-
-pub(super) fn note_assumed_reads(reads: u32) {
-    ASSUMED.with_borrow_mut(|a| a.1 = reads);
-}
-
-pub(super) fn flag_gates_wanted() -> bool {
-    shader_specialize()
-}
-
-pub(super) fn note_flag_gates(gates: Vec<super::FlagGate>) {
-    FLAG_GATES.set(gates);
-}
-
-pub fn flag_gates_lowered() -> Vec<super::FlagGate> {
-    FLAG_GATES.take()
-}
+// Tombstone (`NS3-4.4`/`NS3-5.1` Bucket-4 sunset): `LARP_SHADER_SPECIALIZE` (`Whiskey`
+// compute-flag specialization, orphaned after `W4-5` deleted `larp-gpu/src/pipeline/spec.rs`)
+// retired cleanly.
 
 /// Whether the host GPU supports SM 6.2+ native 16-bit shader operations
 /// (`D3D12_FEATURE_D3D12_OPTIONS4::Native16BitShaderOpsSupported`).

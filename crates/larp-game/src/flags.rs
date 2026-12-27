@@ -240,7 +240,6 @@ define_larp_flags! {
     "LARP_TRAFFIC_DENSITY" => FlagCategory::UserSetting,
     "LARP_FOV" => FlagCategory::UserSetting,
     "LARP_PLAY_LOG" => FlagCategory::DiagOnly,
-    "LARP_SHADER_SPECIALIZE" => FlagCategory::BurnIn { expires: "8.0" },
     "LARP_DIRECT_BUFFERS_HOST" => FlagCategory::HwTier,
     "LARP_DIRECT_SRV_ALIGN" => FlagCategory::HwTier,
     "LARP_CACHE_KEY_RV" => FlagCategory::BurnIn { expires: "8.0" },

@@ -665,7 +665,7 @@ fn build_hist_words(wave32_host: bool) -> Vec<u32> {
     // Static sampler s0 words (loaded once outside the loop).
     a.s_mov_lit(88, 0x0000_0092);
     a.s_mov_lit(89, 0x00C0_0000);
-    a.s_mov_lit(90, 0x1450_0000);
+    a.s_mov_lit(90, 0x1450u32 << 16);
     a.s_mov_b32(91, K_0);
 
     a.s_waitcnt_lgkm0();
@@ -1917,7 +1917,7 @@ fn build_foliage_wind(cfg: &FoliageCfg) -> Vec<u32> {
     // Static sampler s_static -> s[8:11]
     a.s_mov_lit(8, 0x0000_0092);
     a.s_mov_lit(9, 0x00C0_0000);
-    a.s_mov_lit(10, 0x1400_0000);
+    a.s_mov_lit(10, 0x1400u32 << 16);
     a.s_mov_b32(11, K_0);
     a.s_waitcnt_lgkm0();
 

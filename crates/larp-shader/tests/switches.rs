@@ -77,7 +77,6 @@ const NOT_TRANSLATION: &[&str] = &[
 /// `src/lib.rs` (or `rules_for`) covers it.
 const KNOWN_UNKEYED: &[&str] = &[
     "LARP_OPT_BISECT",
-    "LARP_SHADER_SPECIALIZE",
 ];
 
 /// Every `"LARP_..."` / `"RAVANA_..."` string literal in `src/**/*.rs`, with
