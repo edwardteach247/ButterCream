@@ -1351,9 +1351,18 @@ pub fn open() -> Result<(), String> {
                 );
                 return Ok(HashMap::new());
             }
-            folder_with_kind().and_then(|(dir, bundled)| {
-                let _ = READ_IDENTITY.set(folder_identity(&dir));
-                read(&dir, bundled)
+            folder_source().and_then(|source| match source {
+                FolderSource::NoBundledFolder => {
+                    let _ = READ_IDENTITY.set(*blake3::hash(b"shader-replace:missing").as_bytes());
+                    tracing::info!(
+                        "shader replacements: none bundled (0-HLSL pure-Rust translation active); set LARP_SHADER_REPLACE=<folder> to load overrides"
+                    );
+                    Ok(HashMap::new())
+                }
+                FolderSource::Explicit(dir, bundled) | FolderSource::Bundled(dir, bundled) => {
+                    let _ = READ_IDENTITY.set(folder_identity(&dir));
+                    read(&dir, bundled)
+                }
             })
         })
         .as_ref()
@@ -1445,33 +1454,51 @@ fn is_bundled_folder(named: Option<&Path>, exe: Option<&Path>) -> bool {
     }
 }
 
-/// The replacements' folder and whether it is bundled (strict DXIL digest verification)
-/// rather than a user-supplied override folder (in-memory digest repair allowed).
-fn folder_with_kind() -> Result<(PathBuf, bool), String> {
-    if let Some(dir) = std::env::var_os("LARP_SHADER_REPLACE") {
+#[derive(Debug, PartialEq, Eq)]
+enum FolderSource {
+    Explicit(PathBuf, bool),
+    Bundled(PathBuf, bool),
+    NoBundledFolder,
+}
+
+fn resolve_folder_source(
+    env_dir: Option<&std::ffi::OsStr>,
+    exe: Option<&Path>,
+) -> FolderSource {
+    if let Some(dir) = env_dir {
         let dir = PathBuf::from(dir);
-        let exe = std::env::current_exe().ok();
-        let bundled = is_bundled_folder(Some(&dir), exe.as_deref());
-        return Ok((dir, bundled));
+        let bundled = is_bundled_folder(Some(&dir), exe);
+        return FolderSource::Explicit(dir, bundled);
     }
-    let exe = std::env::current_exe()
-        .map_err(|e| format!("no replacement shaders: the executable's folder is not known ({e})"))?;
+    let Some(exe) = exe else {
+        return FolderSource::NoBundledFolder;
+    };
     let at = exe.parent().unwrap_or(Path::new("."));
     let looked = candidates(at);
-    let dir = first_folder(&looked).ok_or_else(|| {
-        let looked: Vec<String> = looked.iter().map(|d| d.display().to_string()).collect();
-        format!(
-            "no replacement shaders: none of these folders exists: {} (LARP_SHADER_REPLACE=<folder> names another)",
-            looked.join(", ")
-        )
-    })?;
-    Ok((dir, true))
+    match first_folder(&looked) {
+        Some(dir) => FolderSource::Bundled(dir, true),
+        None => FolderSource::NoBundledFolder,
+    }
+}
+
+/// The replacements' folder and whether it is bundled (strict DXIL digest verification)
+/// rather than a user-supplied override folder (in-memory digest repair allowed).
+/// Under `NS3-5.1` (`0` shipped `.hlsl` replacements), an absent default `shader-replace/`
+/// directory beside `larp.exe` resolves cleanly to [`FolderSource::NoBundledFolder`], while
+/// an explicit `LARP_SHADER_REPLACE=<dir>` still requires `<dir>` to be readable.
+fn folder_source() -> Result<FolderSource, String> {
+    let env_dir = std::env::var_os("LARP_SHADER_REPLACE");
+    let exe = std::env::current_exe().ok();
+    Ok(resolve_folder_source(env_dir.as_deref(), exe.as_deref()))
 }
 
 /// The replacements' folder: `LARP_SHADER_REPLACE` when set (and not
 /// [`switched_off`]), else the first valid candidate of [`candidates`].
 pub(crate) fn folder() -> Result<PathBuf, String> {
-    folder_with_kind().map(|(dir, _)| dir)
+    match folder_source()? {
+        FolderSource::Explicit(dir, _) | FolderSource::Bundled(dir, _) => Ok(dir),
+        FolderSource::NoBundledFolder => Err("no replacement shaders folder present".to_owned()),
+    }
 }
 
 /// Non-shader metadata files shipped inside packaged replacement folders
@@ -4276,6 +4303,16 @@ mod tests {
         assert!(is_bundled_folder(Some(Path::new(r"C:\game\shader-replace")), Some(exe)));
         assert!(!is_bundled_folder(Some(Path::new(r"C:\custom\shader-replace")), Some(exe)));
         assert!(!is_bundled_folder(Some(Path::new(r"C:\custom\shader-replace")), None));
+
+        // 0-HLSL (NS3-5.1): missing default shader-replace/ succeeds cleanly as NoBundledFolder,
+        // while an explicit LARP_SHADER_REPLACE path still resolves as Explicit so read() validates it.
+        let missing_exe = Path::new(r"C:\nonexistent-bc-dir\larp.exe");
+        assert_eq!(resolve_folder_source(None, Some(missing_exe)), FolderSource::NoBundledFolder);
+        assert_eq!(resolve_folder_source(None, None), FolderSource::NoBundledFolder);
+        assert_eq!(
+            resolve_folder_source(Some(std::ffi::OsStr::new(r"C:\custom\shader-replace")), Some(missing_exe)),
+            FolderSource::Explicit(PathBuf::from(r"C:\custom\shader-replace"), false)
+        );
     }
 
     #[test]
