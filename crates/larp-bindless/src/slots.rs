@@ -45,9 +45,10 @@ const NULL_SRV_DIM_MIN: u32 = 2;
 const NULL_SRV_DIM_MAX: u32 = 10;
 /// Number of shards in [`ShardedPersistentBindlessTable`] and [`BorrowTracker`].
 const BINDLESS_TABLE_SHARDS: usize = 64;
-/// Number of direct-mapped lock-free L1 lookup slots (`4096 % 64 == 0`, so each
-/// L1 bucket maps uniquely to a single shard writer!).
-const L1_CACHE_SLOTS: usize = 4096;
+/// Number of direct-mapped lock-free L1 lookup slots (`32768 % 64 == 0`, so each
+/// L1 bucket maps uniquely to a single shard writer!). Sized at `32768` (`2 MiB`)
+/// to hold the active in-world view working set without direct-mapped thrashing.
+const L1_CACHE_SLOTS: usize = 32_768;
 /// Sentinel stored in `slot_owners` while a released slot sits in quarantine.
 const QUARANTINED_OWNER: u64 = u64::MAX;
 
@@ -860,11 +861,42 @@ impl L1Slot {
     #[inline]
     fn write(&self, key: u64, slot_index: u32, heap_kind: BindlessHeapKind, generation: u16) {
         let s = self.seq.load(Ordering::Relaxed);
-        self.seq.store(s.wrapping_add(1), Ordering::Release);
+        self.seq.store(s.wrapping_add(1), Ordering::Relaxed);
+        fence(Ordering::Release);
         self.key.store(key, Ordering::Relaxed);
         self.meta
             .store(Self::pack_meta(slot_index, heap_kind, generation), Ordering::Relaxed);
         self.seq.store(s.wrapping_add(2), Ordering::Release);
+    }
+
+    /// Best-effort multi-writer-safe backfill invoked on an L1 miss while the
+    /// caller holds its owning shard's `RwLock::read` guard. Skips silently if
+    /// another reader already claimed the bucket so hot lookups never block.
+    #[inline]
+    fn try_write_if_unlocked(
+        &self,
+        key: u64,
+        slot_index: u32,
+        heap_kind: BindlessHeapKind,
+        generation: u16,
+    ) -> bool {
+        let s = self.seq.load(Ordering::Relaxed);
+        if (s & 1) != 0 {
+            return false;
+        }
+        if self
+            .seq
+            .compare_exchange(s, s.wrapping_add(1), Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            return false;
+        }
+        fence(Ordering::Release);
+        self.key.store(key, Ordering::Relaxed);
+        self.meta
+            .store(Self::pack_meta(slot_index, heap_kind, generation), Ordering::Relaxed);
+        self.seq.store(s.wrapping_add(2), Ordering::Release);
+        true
     }
 
     #[inline]
@@ -873,7 +905,8 @@ impl L1Slot {
             return;
         }
         let s = self.seq.load(Ordering::Relaxed);
-        self.seq.store(s.wrapping_add(1), Ordering::Release);
+        self.seq.store(s.wrapping_add(1), Ordering::Relaxed);
+        fence(Ordering::Release);
         self.key.store(0, Ordering::Relaxed);
         self.meta.store(0, Ordering::Relaxed);
         self.seq.store(s.wrapping_add(2), Ordering::Release);
@@ -912,11 +945,39 @@ pub struct BindlessLifetimeSnapshot {
     pub null_rt_fallbacks: u64,
 }
 
+/// Cache-line-isolated atomic counter preventing MESI RFO false sharing
+/// across concurrent bindless lookup threads.
+#[repr(align(64))]
+struct CachePaddedAtomicU64(AtomicU64);
+
+impl CachePaddedAtomicU64 {
+    #[inline(always)]
+    const fn new(v: u64) -> Self {
+        Self(AtomicU64::new(v))
+    }
+
+    #[inline(always)]
+    fn load(&self, order: Ordering) -> u64 {
+        self.0.load(order)
+    }
+
+    #[inline(always)]
+    fn fetch_add(&self, val: u64, order: Ordering) -> u64 {
+        self.0.fetch_add(val, order)
+    }
+
+    #[inline(always)]
+    fn fetch_sub(&self, val: u64, order: Ordering) -> u64 {
+        self.0.fetch_sub(val, order)
+    }
+}
+
 /// Sharded, lock-free-read replacement for the old global
 /// `Mutex<PersistentBindlessTable>` (`descriptor/indirection.rs`).
 ///
-/// Hot-path lookups hit a 4096-entry direct-mapped seqlock L1 cache with zero
-/// mutex or `RwLock` traffic. Misses and mutations route to 64 `RwLock` shards.
+/// Hot-path lookups hit a 32768-entry direct-mapped seqlock L1 cache with zero
+/// mutex or `RwLock` traffic, backfilling on miss while holding the owning
+/// shard's read lock. Misses and mutations route to 64 `RwLock` shards.
 /// Lock order is strictly `shards` -> `slot_owners` -> `addr_gens` (deadlock-free).
 pub struct ShardedPersistentBindlessTable {
     l1: Box<[L1Slot]>,
@@ -928,10 +989,10 @@ pub struct ShardedPersistentBindlessTable {
     resource_quarantine: AtomicSingleViewQuarantine,
     sampler_quarantine: AtomicSingleViewQuarantine,
     null_rt: NullRtFallbackSlots,
-    slot_count: AtomicU64,
-    l1_hits: AtomicU64,
-    l1_misses: AtomicU64,
-    gen_mismatch_fallbacks: AtomicU64,
+    slot_count: CachePaddedAtomicU64,
+    l1_hits: CachePaddedAtomicU64,
+    l1_misses: CachePaddedAtomicU64,
+    gen_mismatch_fallbacks: CachePaddedAtomicU64,
 }
 
 impl Default for ShardedPersistentBindlessTable {
@@ -964,10 +1025,10 @@ impl ShardedPersistentBindlessTable {
             resource_quarantine: AtomicSingleViewQuarantine::new(),
             sampler_quarantine: AtomicSingleViewQuarantine::new(),
             null_rt: NullRtFallbackSlots::new(slots),
-            slot_count: AtomicU64::new(0),
-            l1_hits: AtomicU64::new(0),
-            l1_misses: AtomicU64::new(0),
-            gen_mismatch_fallbacks: AtomicU64::new(0),
+            slot_count: CachePaddedAtomicU64::new(0),
+            l1_hits: CachePaddedAtomicU64::new(0),
+            l1_misses: CachePaddedAtomicU64::new(0),
+            gen_mismatch_fallbacks: CachePaddedAtomicU64::new(0),
         }
     }
 
@@ -1021,7 +1082,10 @@ impl ShardedPersistentBindlessTable {
         }
         self.l1_misses.fetch_add(1, Ordering::Relaxed);
         let guard = self.shards[shard_idx].read().unwrap_or_else(|e| e.into_inner());
-        guard.get(&view_key).map(|s| s.slot_index)
+        let slot = guard.get(&view_key)?;
+        // Safe against concurrent `release_inner` (which holds `shard.write()` across remove+invalidate).
+        self.l1[l1_idx].try_write_if_unlocked(view_key, slot.slot_index, slot.heap_kind, slot.generation);
+        Some(slot.slot_index)
     }
 
     /// Lock-free generation-validated slot lookup. Returns `None` (caller falls
@@ -1044,6 +1108,7 @@ impl ShardedPersistentBindlessTable {
         self.l1_misses.fetch_add(1, Ordering::Relaxed);
         let guard = self.shards[shard_idx].read().unwrap_or_else(|e| e.into_inner());
         let slot = guard.get(&view_key)?;
+        self.l1[l1_idx].try_write_if_unlocked(view_key, slot.slot_index, slot.heap_kind, slot.generation);
         if expected_gen != 0 && slot.generation != expected_gen {
             self.gen_mismatch_fallbacks.fetch_add(1, Ordering::Relaxed);
             return None;
@@ -1644,5 +1709,75 @@ mod tests {
         assert_eq!(q.give_back(0x000E_FFF0, retired_frame), None);
         assert!(q.reclaim(retired_fence - 1).is_empty());
         assert_eq!(q.reclaim(retired_fence), vec![0x000E_FFF0]);
+    }
+
+    #[test]
+    fn l1_backfills_on_miss_and_survives_concurrent_churn() {
+        assert_eq!(L1_CACHE_SLOTS % BINDLESS_TABLE_SHARDS, 0);
+        assert!(std::mem::size_of::<CachePaddedAtomicU64>() >= 64);
+
+        let tbl = ShardedPersistentBindlessTable::new();
+        let k1 = 0x1000_0001u64;
+        let target_idx = ShardedPersistentBindlessTable::indices(k1).1;
+        let mut k2 = k1 + 1;
+        while ShardedPersistentBindlessTable::indices(k2).1 != target_idx {
+            k2 += 1;
+        }
+
+        let s1 = tbl
+            .get_or_assign(k1, BindlessHeapKind::Resource, 111, 1, 1)
+            .unwrap();
+        // Assigning colliding k2 evicts k1 from the shared direct-mapped L1 slot.
+        let s2 = tbl
+            .get_or_assign(k2, BindlessHeapKind::Resource, 222, 1, 1)
+            .unwrap();
+
+        let b0 = tbl.lifetime_snapshot();
+        assert_eq!(tbl.lookup_slot(k1), Some(111));
+        let b1 = tbl.lifetime_snapshot();
+        assert_eq!(b1.bindless_l1_misses, b0.bindless_l1_misses + 1);
+        assert_eq!(b1.bindless_l1_hits, b0.bindless_l1_hits);
+        // Second lookup MUST hit the backfilled L1 entry without touching the shard map.
+        assert_eq!(tbl.lookup_slot(k1), Some(111));
+        let b2 = tbl.lifetime_snapshot();
+        assert_eq!(b2.bindless_l1_hits, b1.bindless_l1_hits + 1);
+        assert_eq!(b2.bindless_l1_misses, b1.bindless_l1_misses);
+
+        // Same backfill check for `lookup_slot_checked` after evicting k1 again with k2.
+        assert_eq!(tbl.lookup_slot_checked(k2, s2.generation), Some(222));
+        let c0 = tbl.lifetime_snapshot();
+        assert_eq!(tbl.lookup_slot_checked(k1, s1.generation), Some(111));
+        let c1 = tbl.lifetime_snapshot();
+        assert_eq!(c1.bindless_l1_misses, c0.bindless_l1_misses + 1);
+        assert_eq!(tbl.lookup_slot_checked(k1, s1.generation), Some(111));
+        let c2 = tbl.lifetime_snapshot();
+        assert_eq!(c2.bindless_l1_hits, c1.bindless_l1_hits + 1);
+        assert_eq!(c2.bindless_l1_misses, c1.bindless_l1_misses);
+
+        // Concurrent fill-on-miss vs writer release must never resurrect released keys.
+        std::thread::scope(|sc| {
+            for _ in 0..6 {
+                let tbl = &tbl;
+                sc.spawn(move || {
+                    for _ in 0..10_000 {
+                        if let Some(slot) = tbl.lookup_slot(k1) {
+                            assert_eq!(slot, 111);
+                        }
+                        if let Some(slot) = tbl.lookup_slot(k2) {
+                            assert_eq!(slot, 222);
+                        }
+                    }
+                });
+            }
+            let tbl_w = &tbl;
+            sc.spawn(move || {
+                for _ in 0..200 {
+                    let _ = tbl_w.release(k1);
+                    let _ = tbl_w.get_or_assign(k1, BindlessHeapKind::Resource, 111, 1, 1);
+                }
+            });
+        });
+        let _ = tbl.release(k1);
+        assert_eq!(tbl.lookup_slot(k1), None);
     }
 }
