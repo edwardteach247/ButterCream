@@ -488,7 +488,11 @@ fn lib_gc_budget_bytes() -> u64 {
 /// sparse (`< 25%` live density) shards in a single session so bloated historical
 /// shards self-compact without ever causing a next-boot compile storm.
 const LIB_GC_MAX_SPARSE_EVICT_KEYS: u32 = 256;
-const LIB_SHARD_SEAL_COUNT: usize = 512;
+/// Soft cap on total sealed shard count: Pass 3 also compacts sparse (`< 25%`
+/// live density) shards when shard count exceeds this even below `8 GiB` so
+/// hundreds of tiny historical shards never drag warm HOLD or cold compiles.
+const LIB_GC_MAX_SHARDS: usize = 256;
+const LIB_SHARD_SEAL_COUNT: usize = 2048;
 const LIB_SHARD_MAX_BYTES: usize = 96 << 20;
 
 /// Respects the existing `LARP_CACHE_PRUNE` and `LARP_CACHE_CLEANUP` kill switches
@@ -631,7 +635,7 @@ fn plan_shard_gc(
     budget_bytes: u64,
 ) -> ShardGcPlan {
     let none = crate::host::FastSet::default();
-    plan_shard_gc_with_pinned(prev, shards, &none, stale_sessions, budget_bytes)
+    plan_shard_gc_with_pinned_and_limit(prev, shards, &none, stale_sessions, budget_bytes, LIB_GC_MAX_SHARDS)
 }
 
 fn plan_shard_gc_with_pinned(
@@ -640,6 +644,17 @@ fn plan_shard_gc_with_pinned(
     pinned_ids: &crate::host::FastSet<u64>,
     stale_sessions: u64,
     budget_bytes: u64,
+) -> ShardGcPlan {
+    plan_shard_gc_with_pinned_and_limit(prev, shards, pinned_ids, stale_sessions, budget_bytes, LIB_GC_MAX_SHARDS)
+}
+
+fn plan_shard_gc_with_pinned_and_limit(
+    prev: &ShardEpochLedger,
+    shards: &[ShardGcInfo],
+    pinned_ids: &crate::host::FastSet<u64>,
+    stale_sessions: u64,
+    budget_bytes: u64,
+    max_shards: usize,
 ) -> ShardGcPlan {
     let next_session = prev.session_seq.saturating_add(1);
     let is_protected = |id: u64, last_hit: u64| -> bool {
@@ -699,7 +714,8 @@ fn plan_shard_gc_with_pinned(
         kept = retained;
     }
 
-    if kept_bytes > budget_bytes {
+    if kept_bytes > budget_bytes || kept.len() > max_shards {
+        let mut kept_count = kept.len();
         let mut sparse: Vec<usize> = kept
             .iter()
             .enumerate()
@@ -721,7 +737,7 @@ fn plan_shard_gc_with_pinned(
         let mut evicted = vec![false; kept.len()];
         let mut evicted_live_keys = 0u32;
         for idx in sparse {
-            if kept_bytes <= budget_bytes {
+            if kept_bytes <= budget_bytes && kept_count <= max_shards {
                 break;
             }
             let (info, _) = kept[idx];
@@ -731,6 +747,7 @@ fn plan_shard_gc_with_pinned(
             evicted[idx] = true;
             evicted_live_keys = evicted_live_keys.saturating_add(info.hits_this_session);
             kept_bytes = kept_bytes.saturating_sub(info.len);
+            kept_count = kept_count.saturating_sub(1);
             prune_ids.push(info.id);
             pruned_by_sparse += 1;
         }
@@ -7430,6 +7447,24 @@ mod w11_blobs_tests {
         assert_eq!(p_sparse.pruned_by_budget, 0);
         assert_eq!(p_sparse.pruned_by_sparse, 3, "evicts 11 (1%), 14 (5%), 12 (20%) to drop below 1024 MiB");
         assert_eq!(p_sparse.prune_ids, vec![11, 14, 12], "skips dense shard 10 (75%) and over-cap shard 13 (260 hits)");
+
+        // Pass 3 shard-count compaction: even when kept bytes << budget, exceeding `max_shards`
+        // compacts the sparsest (< 25%) shards down to `max_shards` while sparing dense shards.
+        let many_tiny = [
+            ShardGcInfo { id: 20, len: 2 * MIB, key_count: 100, hits_this_session: 80, in_active_manifest: true },
+            ShardGcInfo { id: 21, len: 2 * MIB, key_count: 100, hits_this_session: 5, in_active_manifest: true },
+            ShardGcInfo { id: 22, len: 2 * MIB, key_count: 100, hits_this_session: 15, in_active_manifest: true },
+        ];
+        let p_cnt = plan_shard_gc_with_pinned_and_limit(
+            &p2.next_ledger,
+            &many_tiny,
+            &crate::host::FastSet::default(),
+            TEST_STALE_SESSIONS,
+            TEST_BUDGET_BYTES,
+            2,
+        );
+        assert_eq!(p_cnt.pruned_by_sparse, 1, "only sparsest shard 21 (5%) needed to reach max_shards=2");
+        assert_eq!(p_cnt.prune_ids, vec![21]);
 
         // End-to-end on-disk `prune_stale_shards_with` removes files and persists ledger once.
         let disk_dir = temp_dir("lib-shard-prune-disk");
