@@ -15,7 +15,8 @@ use std::process::Command;
 use larp_shader::emit::{
     HostShader, SLOT_TABLES, UserData, dxc_finalize_stats, dxc_opt_stats, rect_vs, set_host_amd,
     set_host_max_wave, set_host_native_16bit, set_host_nvidia, set_host_rdna2, set_host_vendor,
-    set_view_heap_limit, set_view_title_limit, translate_with_stores, validator::Validator,
+    set_view_heap_limit, set_view_title_limit, translate_with_stores, user_data_dense,
+    validator::Validator,
 };
 use larp_shader::{Container, FourCC, HwStage, RootType};
 
@@ -276,9 +277,10 @@ fn reference_hlsl_dxil(hash: u64) -> Option<Vec<u8>> {
 }
 
 fn assert_host_interface(hash: u64, host: &HostShader) {
+    let dense = user_data_dense();
     assert_eq!(host.stage, HwStage::Vs);
     assert_eq!(host.user_data_reg, 0);
-    assert_eq!(host.user_data_dwords(), 12);
+    assert_eq!(host.user_data_dwords(), if dense { 4 } else { 12 });
     assert_eq!(host.root_srvs, vec![SLOT_TABLES]);
     assert!(host.root_cbvs.is_empty());
     assert!(host.root_uavs.is_empty());
@@ -291,7 +293,7 @@ fn assert_host_interface(hash: u64, host: &HostShader) {
         assert_eq!(
             host.user_data,
             vec![UserData {
-                index: 9,
+                index: if dense { 0 } else { 9 },
                 slot: 1,
                 root: RootType::Table,
                 dword: 0,
@@ -300,13 +302,14 @@ fn assert_host_interface(hash: u64, host: &HostShader) {
         assert_eq!(host.slot_views, vec![(1, 1)]);
         assert_eq!(host.constant_reads, vec![(1, 56, 24, 0)]);
     } else {
+        let base = if dense { 0 } else { 8 };
         assert_eq!(
             host.user_data,
             vec![
-                UserData { index: 8, slot: 0, root: RootType::Table, dword: 0 },
-                UserData { index: 9, slot: 1, root: RootType::Table, dword: 0 },
-                UserData { index: 10, slot: 2, root: RootType::Constants, dword: 0 },
-                UserData { index: 11, slot: 2, root: RootType::Constants, dword: 1 },
+                UserData { index: base, slot: 0, root: RootType::Table, dword: 0 },
+                UserData { index: base + 1, slot: 1, root: RootType::Table, dword: 0 },
+                UserData { index: base + 2, slot: 2, root: RootType::Constants, dword: 0 },
+                UserData { index: base + 3, slot: 2, root: RootType::Constants, dword: 1 },
             ]
         );
         assert_eq!(host.slot_views, vec![(1, 6), (1, 7), (1, 8)]);

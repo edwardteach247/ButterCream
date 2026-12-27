@@ -1922,13 +1922,13 @@ pub(super) fn parse_switch_default_on(name: &str) -> bool {
 }
 
 /// Pure `(dense, list_words)` answer for `LARP_USER_DATA_DENSE` and `LARP_USER_TABLE_WORDS`
-/// (`02-larpcity #324`, default `(false, false)` until `larp-gpu` coordinates host fills,
-/// `shader_replace`, `shader_cache`, and `GlobalGfx` `VS_MAX_UD`/`PS_MAX_UD`).
+/// (`02-larpcity #324` / `NS3-3.3` Step B Wave B joint flip: `dense` defaults ON with
+/// `=0|off|false|no` burn-in kill-switch; `list_words` stays opt-in).
 pub fn user_data_layout_in(
     dense: Option<&std::ffi::OsStr>,
     words: Option<&std::ffi::OsStr>,
 ) -> (bool, bool) {
-    let dense = parse_switch_on_os(dense);
+    let dense = parse_switch_default_on_val(dense.and_then(|v| v.to_str()));
     let words = parse_switch_on_os(words);
     (dense, dense && words)
 }
@@ -1970,7 +1970,8 @@ pub fn take_list_reads() -> [u32; 3] {
     LIST_READS.with_borrow_mut(std::mem::take)
 }
 
-/// Whether root constants pack only the user-data dwords read (`LARP_USER_DATA_DENSE`, default OFF).
+/// Whether root constants pack only the user-data dwords read (`LARP_USER_DATA_DENSE`, default ON;
+/// `=0|off|false|no` burn-in kill-switch).
 pub fn user_data_dense() -> bool {
     if CONSOLE_LAYOUT.get() {
         return false;
@@ -33842,13 +33843,16 @@ mod user_data_dense_tests {
         fn on(s: &str) -> Option<&OsStr> {
             Some(OsStr::new(s))
         }
-        assert_eq!(user_data_layout_in(None, None), (false, false));
+        assert_eq!(user_data_layout_in(None, None), (true, false));
+        assert_eq!(user_data_layout_in(None, on("1")), (true, true));
         assert_eq!(user_data_layout_in(on("1"), None), (true, false));
         assert_eq!(user_data_layout_in(on("on"), on("yes")), (true, true));
         assert_eq!(user_data_layout_in(on("TRUE"), on("1")), (true, true));
         assert_eq!(user_data_layout_in(on("0"), on("1")), (false, false));
         assert_eq!(user_data_layout_in(on("off"), on("on")), (false, false));
-        assert_eq!(user_data_layout_in(on(""), on("1")), (false, false));
+        assert_eq!(user_data_layout_in(on("false"), on("1")), (false, false));
+        assert_eq!(user_data_layout_in(on("no"), on("1")), (false, false));
+        assert_eq!(user_data_layout_in(on(""), on("1")), (true, true));
     }
 
     #[test]

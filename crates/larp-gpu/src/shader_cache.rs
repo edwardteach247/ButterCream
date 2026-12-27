@@ -3178,8 +3178,8 @@ fn mix_program_tags_ignores_heat_haze() {
 fn postfx_scoped_digest_only_keys_stripped_programs() {
     assert_eq!(FORMAT_VERSION, 6);
     assert_eq!(source_split_counts(), (larp_shader::CORE_SOURCE_FILES, larp_shader::PATCH_SCOPED_FILES.len()));
-    assert_eq!(larp_shader::CORE_SOURCE_FILES, 94);
-    assert_eq!(larp_shader::PATCH_SCOPED_FILES.len(), 33);
+    assert_eq!(larp_shader::CORE_SOURCE_FILES, 95);
+    assert_eq!(larp_shader::PATCH_SCOPED_FILES.len(), 34);
     assert!(larp_shader::scoped_digest("emit/postfx.rs").is_some());
 
     let base = [0x42u8; 32];
