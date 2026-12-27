@@ -6850,10 +6850,12 @@ fn build_buffer_copy_before(
     (barriers, n)
 }
 
-/// Wave D.4: resource-scoped `D3D12_BUFFER_BARRIER` before a host card copy
-/// (`copy_owned`, `copy_from_shadow`, texture->owned-buffer `CopyTextureRegion`),
+/// Wave D.4: resource-scoped `D3D12_BUFFER_BARRIER` before a pure buffer-to-buffer
+/// host card copy (`copy_owned`, `copy_from_shadow` `CopyBufferRegion`),
 /// ordering only `src` (to `COPY_SOURCE`) and/or `dst` (to `COPY_DEST`) instead
 /// of draining the entire GPU pipeline with `D3D12_GLOBAL_BARRIER`.
+/// Callers that subsequently touch a texture (`CopyTextureRegion`) MUST use
+/// [`buffer_and_texture_copy_before`] so open `RT/DSV -> COPY` texture splits close.
 pub(crate) fn buffer_copy_before(
     list: &HostList,
     src: Option<&ID3D12Resource>,
@@ -6877,27 +6879,29 @@ pub(crate) fn buffer_copy_before(
 
 /// Fuses a pre-copy scoped buffer barrier with accompanying pre-copy texture
 /// bracket barriers and any pending Loom barriers into a single `Barrier()` call
-/// (`V5-A2`, e.g. owned-buffer `read_back` in `crate::list`).
+/// (`V5-A2`, e.g. owned-buffer `read_back` / `owned_footprint_source` `CopyTextureRegion`
+/// in `crate::list`). Always closes open texture `SYNC_SPLIT`s even when `textures`
+/// is empty (unlike [`buffer_copy_before`], which hoists splits across pure buffer copies).
 pub(crate) fn buffer_and_texture_copy_before(
     list: &HostList,
     src: Option<&ID3D12Resource>,
     dst: Option<&ID3D12Resource>,
     textures: &[Texture],
 ) {
-    if textures.is_empty() {
-        buffer_copy_before(list, src, dst);
-        return;
-    }
     if !scoped_copy_barriers() {
         wait(list, Wait::BufferCopyBefore);
-        record_textures7_for_list(list, textures);
+        if !textures.is_empty() {
+            record_textures7_for_list(list, textures);
+        }
         return;
     }
     list.mark_gpu_barrier_work();
     let (barriers, n) = build_buffer_copy_before(src, dst, crate::rt::active());
     if !loom::flush_with_buffers_and_textures(list, &barriers[..n], textures) {
         loom::work(list);
-        record_for_list(list, &[], &barriers[..n], textures);
+        if n > 0 || !textures.is_empty() {
+            record_for_list(list, &[], &barriers[..n], textures);
+        }
     }
 }
 

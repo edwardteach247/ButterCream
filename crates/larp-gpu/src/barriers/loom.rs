@@ -3777,6 +3777,22 @@ mod tests {
         assert_eq!(p_copy.hoist_splits_for_dispatch_with(&[], &[], &[], false, true), 1);
         assert!(p_copy.has_compute_visible_splits());
         assert!(super::super::graph::split_pair_legal(p_copy.textures[0], p_copy.split_texs[0]));
+        // Subsequent `buffer_and_texture_copy_before(..., &[])` (`hoist_non_reading_splits = false`,
+        // e.g. `read_back` / `owned_footprint_source` `CopyTextureRegion`) MUST close the open
+        // `RT -> COPY_SOURCE` split into `Pending` (leaving zero open splits before the copy!).
+        p_copy.textures.clear();
+        p_copy.tex_bloom = 0;
+        p_copy.buffers.push(Buffer {
+            sync: [SYNC_ALL, SYNC_COPY],
+            access: [ACCESS_COMMON, super::super::ACCESS_COPY_DEST],
+            resource: 0x500 as *mut _,
+            offset: 0,
+            size: u64::MAX,
+        });
+        assert!(p_copy.try_absorb_splits_into_pending());
+        assert!(!p_copy.has_splits());
+        assert_eq!(p_copy.textures.len(), 1);
+        assert_eq!(p_copy.textures[0].sync, [SYNC_SPLIT, SYNC_COPY]);
 
         // Disjoint mips of the same texture both split; overlapping subresources stay atomic.
         if super::super::graph::on() {

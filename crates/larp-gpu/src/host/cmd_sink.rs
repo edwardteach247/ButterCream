@@ -81,18 +81,6 @@ impl<'a> ListRecorder<'a> {
     }
 
     #[inline(always)]
-    pub(crate) fn set_compute_root_cbv(&self, param: u32, gpu_va: u64) {
-        // SAFETY: caller guarantees a live 256B-aligned CBV address.
-        unsafe { self.list.list.SetComputeRootConstantBufferView(param, gpu_va) };
-    }
-
-    #[inline(always)]
-    pub(crate) fn set_compute_root_srv(&self, param: u32, gpu_va: u64) {
-        // SAFETY: caller guarantees a live SRV address.
-        unsafe { self.list.list.SetComputeRootShaderResourceView(param, gpu_va) };
-    }
-
-    #[inline(always)]
     pub(crate) fn set_compute_root_uav(&self, param: u32, gpu_va: u64) {
         // SAFETY: caller guarantees a live UAV address.
         unsafe { self.list.list.SetComputeRootUnorderedAccessView(param, gpu_va) };

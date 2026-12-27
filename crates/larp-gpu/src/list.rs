@@ -5745,7 +5745,7 @@ fn owned_footprint_source(
     #[cfg(feature = "diagnostics")]
     crate::regions::on_card(0, data as usize, bytes as usize);
     let at = shadow.offset(data);
-    crate::barriers::buffer_copy_before(list, Some(&shadow.buffer), None);
+    crate::barriers::buffer_and_texture_copy_before(list, Some(&shadow.buffer), None, &[]);
     if at.is_multiple_of(u64::from(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT)) {
         return Some((shadow.buffer.clone(), at));
     }
