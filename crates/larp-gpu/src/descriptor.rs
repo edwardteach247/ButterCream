@@ -868,10 +868,10 @@ fn mirror_batch_inner(handles: &[u64], again: bool) {
         }
 
         // Phase 2: parallel lock-free descriptor writes (`CreateSRV` + `keep_shown` + `made`).
-        // Avoid waking `larp-drain-mirror-*` helpers on small bursts and use coarser
-        // 64-slot work-steal chunks to reduce atomic `fetch_add` steals and tail stalls.
-        if resolved.len() >= 128 {
-            crate::host::run_parallel_slice_cfg(&resolved, 128, 64, host::apply_resolved_mirror);
+        // `c57-mirror-xray-b1` showed `res=64..127` serial at 8.58 us/res (0.93 ms)
+        // vs parallel `>=128` at 2.62 us/res (0.57 ms, 3.3x faster with ticket-reclaim).
+        if resolved.len() >= 64 {
+            crate::host::run_parallel_slice_cfg(&resolved, 64, 64, host::apply_resolved_mirror);
         } else if !resolved.is_empty() {
             let _retire_batch = host::batch_retire_guard();
             for item in &resolved {

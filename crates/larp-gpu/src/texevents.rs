@@ -4669,7 +4669,9 @@ pub(crate) fn hold_batch(items: &[BatchHoldInput<'_>], reverted: &[u64]) -> Vec<
     let out = with_registry(|r| {
         let finished = crate::host::finished();
         let started = crate::host::started();
+        let cur_frame = crate::frame::current();
         let view_age_on = view_age();
+        let lingering_nonempty = !r.lingering.is_empty();
         let mut uf = UploadFenceCache::default();
         let mut held_guard = if HOLDING.load(Relaxed) > 0 { Some(held()) } else { None };
         if let Some(hmap) = held_guard.as_mut() {
@@ -4681,6 +4683,7 @@ pub(crate) fn hold_batch(items: &[BatchHoldInput<'_>], reverted: &[u64]) -> Vec<
                 }
             }
         }
+        let mut held_nonempty = held_guard.as_ref().is_some_and(|m| !m.is_empty());
         let mut out = Vec::with_capacity(items.len());
         for (item, claim) in items.iter().zip(&claims) {
             let handle = item.handle;
@@ -4691,32 +4694,86 @@ pub(crate) fn hold_batch(items: &[BatchHoldInput<'_>], reverted: &[u64]) -> Vec<
                 out.push(Hold::Make(None, Found::none(Miss::Other, None)));
                 continue;
             };
-            if held_guard
-                .as_ref()
-                .and_then(|hmap| hmap.get(&handle))
-                .is_some_and(|h| h.key == key && !h.due)
+            if held_nonempty
+                && held_guard
+                    .as_ref()
+                    .and_then(|hmap| hmap.get(&handle))
+                    .is_some_and(|h| h.key == key && !h.due)
             {
                 out.push(Hold::Keep);
                 continue;
             }
             let address = address(desc);
             let new_key = crate::resource::placed_desc_key(resource);
-            let texture = find(r, view);
+            // Single `r.entries` lookup reused for both `Found` and `Err(Miss::Other)` fallback
+            // (avoids the duplicate `BTreeMap::get(&address)` on `Miss::Other`).
+            let (texture, found_new) = if address == 0 {
+                (Found::none(Miss::NoMemory, None), None)
+            } else {
+                match r.entries.get(&address) {
+                    Some(e) if e.key == new_key => {
+                        let clamped = e.first != crate::resource::first_mip(desc);
+                        let hosted = e.hosted.clone();
+                        match <[u32; 10]>::try_from(&desc[..10]) {
+                            Ok(mut words) => {
+                                let is_virtual = hosted.is_virtual();
+                                let held = if let Some(vmin) = hosted.virtual_min_lod() {
+                                    vmin.max(shown_from(
+                                        e.shape.held,
+                                        hosted.present.load(Relaxed),
+                                        e.shape.base + e.shape.levels,
+                                    ))
+                                } else {
+                                    shown_from(
+                                        e.shape.held,
+                                        hosted.present.load(Relaxed),
+                                        e.shape.base + e.shape.levels,
+                                    )
+                                };
+                                if held > 0
+                                    && !from_level(&mut words, e.shape.base, held, e.shape.levels)
+                                    && (e.shape.held > 0 || is_virtual)
+                                {
+                                    (
+                                        Found { texture: Err(Miss::Other), miss: Some(NO_TEXTURE_OTHER), clamped },
+                                        Some(hosted),
+                                    )
+                                } else {
+                                    (
+                                        Found { texture: Ok((hosted.clone(), words)), miss: None, clamped },
+                                        Some(hosted),
+                                    )
+                                }
+                            }
+                            Err(_) => (Found { texture: Err(Miss::Other), miss: None, clamped }, Some(hosted)),
+                        }
+                    }
+                    Some(_) => (Found::none(Miss::Other, Some(NO_TEXTURE_OTHER)), None),
+                    None if crate::mips::is_handle(address) => {
+                        (Found::none(Miss::Creation, Some(CREATION_NULL)), None)
+                    }
+                    None => (Found::none(Miss::NoEntry, Some(NO_TEXTURE_NONE)), None),
+                }
+            };
             let (showing, released) = match r.by_handle.get(&handle) {
                 Some(s) => (Some((s, &s.hosted)), false),
-                None => (r.lingering.get(&handle).map(|(s, old)| (s, old)), true),
-            };
-            let found_new = match &texture.texture {
-                Ok((hosted, _)) => Some(hosted.clone()),
-                Err(Miss::Other) => r.entries.get(&address).filter(|e| e.key == new_key).map(|e| e.hosted.clone()),
-                Err(_) => None,
+                None if lingering_nonempty => (r.lingering.get(&handle).map(|(s, old)| (s, old)), true),
+                None => (None, true),
             };
             let Some(new) = found_new else {
                 let released = released && showing.is_some();
                 if !released {
                     r.show(claim, view, &texture);
                 }
-                if let Some(h) = held_guard.as_mut().and_then(|hmap| hmap.remove(&handle)) {
+                if held_nonempty
+                    && let Some(h) = held_guard.as_mut().and_then(|hmap| {
+                        let removed = hmap.remove(&handle);
+                        if removed.is_some() {
+                            held_nonempty = !hmap.is_empty();
+                        }
+                        removed
+                    })
+                {
                     HOLDING.fetch_sub(1, Relaxed);
                     h.given_up(GAVE_UP_NO_TEXTURE);
                     r.evict_hosted(h.hosted);
@@ -4729,19 +4786,33 @@ pub(crate) fn hold_batch(items: &[BatchHoldInput<'_>], reverted: &[u64]) -> Vec<
                 }
                 continue;
             };
-            let own = r.written.get(&handle) == Some(&key);
             let same_mip_handle = |s: &Shown| s.address == address && crate::mips::is_handle(address);
-            let class = match showing {
-                None => SHOWED_NOTHING,
-                Some((_, old)) if Arc::ptr_eq(old, &new) => SHOWED_SAME,
-                Some((s, _)) if !own && !same_mip_handle(s) => SHOWED_COPIED,
-                Some((s, _)) if same_texture(&s.key, &s.view, &new_key, desc) => {
-                    if s.address == address { SHOWED_IN_PLACE } else { SHOWED_MOVED }
+            #[cfg(feature = "diagnostics")]
+            let own = r.written.get(&handle) == Some(&key);
+            let (class, skip_show) = match showing {
+                None => (SHOWED_NOTHING, false),
+                Some((s, old)) if Arc::ptr_eq(old, &new) => {
+                    let unchanged = !released
+                        && s.address == address
+                        && s.key == new_key
+                        && texture.texture.is_ok()
+                        && s.view == desc[..10];
+                    (SHOWED_SAME, unchanged)
                 }
-                Some((s, _)) if same_but_place(&s.key, &s.view, &new_key, desc) => {
-                    if s.address == address { SHOWED_IN_PLACE } else { SHOWED_MOVED }
+                Some((s, _)) => {
+                    #[cfg(not(feature = "diagnostics"))]
+                    let own = same_mip_handle(s) || r.written.get(&handle) == Some(&key);
+                    let cls = if !own && !same_mip_handle(s) {
+                        SHOWED_COPIED
+                    } else if same_texture(&s.key, &s.view, &new_key, desc)
+                        || same_but_place(&s.key, &s.view, &new_key, desc)
+                    {
+                        if s.address == address { SHOWED_IN_PLACE } else { SHOWED_MOVED }
+                    } else {
+                        SHOWED_OTHER
+                    };
+                    (cls, false)
                 }
-                Some(_) => SHOWED_OTHER,
             };
             if released && showing.is_some() {
                 add(LINGER_MADE + usize::from(matches!(class, SHOWED_IN_PLACE | SHOWED_MOVED)), 1);
@@ -4808,12 +4879,13 @@ pub(crate) fn hold_batch(items: &[BatchHoldInput<'_>], reverted: &[u64]) -> Vec<
                             Held {
                                 key,
                                 hosted: new,
-                                started: crate::host::started(),
-                                frame: crate::frame::current(),
+                                started,
+                                frame: cur_frame,
                                 due: false,
                                 nothing: class == SHOWED_NOTHING,
                             },
                         );
+                        held_nonempty = true;
                         HOLDING.fetch_add(1, Relaxed);
                         exposed(class, early);
                         #[cfg(feature = "diagnostics")]
@@ -4825,8 +4897,18 @@ pub(crate) fn hold_batch(items: &[BatchHoldInput<'_>], reverted: &[u64]) -> Vec<
                 out.push(Hold::Keep);
                 continue;
             }
-            r.show(claim, view, &texture);
-            if let Some(h) = held_guard.as_mut().and_then(|hmap| hmap.remove(&handle)) {
+            if !skip_show {
+                r.show(claim, view, &texture);
+            }
+            if held_nonempty
+                && let Some(h) = held_guard.as_mut().and_then(|hmap| {
+                    let removed = hmap.remove(&handle);
+                    if removed.is_some() {
+                        held_nonempty = !hmap.is_empty();
+                    }
+                    removed
+                })
+            {
                 HOLDING.fetch_sub(1, Relaxed);
                 match class {
                     SHOWED_IN_PLACE | SHOWED_MOVED => h.flipped(),
@@ -5589,21 +5671,29 @@ fn release_collecting_inner(start: u64, len: u64, why: usize, partial_unmap: boo
                 unbind.extend(r.release_slots(a, next));
             }
         }
+        let overlap_set: Option<crate::host::FastSet<u64>> = (overlap_left.len() > 8)
+            .then(|| overlap_left.iter().copied().collect());
         with_queue(|q| {
             // Before the memory goes: a read of it that has not ended is
             // thrown away (`read_late`), and none starts.
-            let mut freed = 0;
-            for p in q.uploads.iter().filter(|p| {
-                (start..end).contains(&p.late.address)
-                    || (!overlap_left.is_empty() && overlap_left.contains(&p.late.address))
-            }) {
-                let Some(bytes) = drop_for_release(&p.late.state, &p.late.settled) else {
-                    continue;
-                };
-                freed += bytes;
-                add(DROPPED, 1);
+            if !q.uploads.is_empty() {
+                let mut freed = 0;
+                for p in q.uploads.iter().filter(|p| {
+                    let addr = p.late.address;
+                    (start..end).contains(&addr)
+                        || match &overlap_set {
+                            Some(set) => set.contains(&addr),
+                            None => !overlap_left.is_empty() && overlap_left.contains(&addr),
+                        }
+                }) {
+                    let Some(bytes) = drop_for_release(&p.late.state, &p.late.settled) else {
+                        continue;
+                    };
+                    freed += bytes;
+                    add(DROPPED, 1);
+                }
+                q.bytes = q.bytes.saturating_sub(freed);
             }
-            q.bytes = q.bytes.saturating_sub(freed);
             q.unbind.extend(unbind);
         });
         // Extract any previously queued evictions so `REGISTRY` never drops them inline.
