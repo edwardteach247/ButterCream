@@ -367,6 +367,7 @@ fn hook(hwnd: HWND) {
     }
     larp_gpu::note_title_window(hwnd);
     super::theme::apply(hwnd);
+    larp_gpu::apply_window_icon(hwnd);
     detach_ime(hwnd);
 }
 

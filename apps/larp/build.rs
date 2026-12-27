@@ -88,6 +88,7 @@ fn main() {
         // before `main` runs (`winmm.dll` and `d3d12.dll` are delay-loaded above).
         println!("cargo:rustc-link-arg-bins=/DEPENDENTLOADFLAG:0x800");
         println!("cargo:rustc-link-arg-bins=delayimp.lib");
+        embed_app_icon(&manifest_dir);
     }
     replacements();
 }
@@ -1176,4 +1177,98 @@ fn replacements() {
         failed.extend(errs.into_inner().unwrap_or_else(|e| e.into_inner()));
     }
     assert!(failed.is_empty(), "replacement shaders:\n{}", failed.join("\n"));
+}
+
+/// Finds Windows Kits `x64\rc.exe` candidates, newest SDK version first.
+fn windows_kits_rc_candidates() -> Vec<PathBuf> {
+    #[cfg(windows)]
+    {
+        let mut found: Vec<PathBuf> = Vec::new();
+        for root in [
+            r"C:\Program Files (x86)\Windows Kits\10\bin",
+            r"C:\Program Files\Windows Kits\10\bin",
+        ] {
+            let kits = Path::new(root);
+            for entry in std::fs::read_dir(kits).into_iter().flatten().flatten() {
+                let exe = entry.path().join("x64").join("rc.exe");
+                if exe.is_file() {
+                    found.push(exe);
+                }
+            }
+        }
+        found.sort();
+        found.reverse();
+        found
+    }
+    #[cfg(not(windows))]
+    {
+        Vec::new()
+    }
+}
+
+fn rc_compiler() -> PathBuf {
+    if let Some(named) = std::env::var_os("RC").filter(|r| !r.is_empty()) {
+        return named.into();
+    }
+    if let Some(newest) = windows_kits_rc_candidates().into_iter().next() {
+        return newest;
+    }
+    "rc.exe".into()
+}
+
+/// Embeds `assets/buttercream.ico` as Win32 icon resource ID `1` (`RT_GROUP_ICON`)
+/// so Task Manager, Explorer, Alt-Tab, and the taskbar show the ButterCream logo.
+fn embed_app_icon(manifest_dir: &Path) {
+    let assets_dir = manifest_dir.join("..").join("..").join("assets");
+    let ico_path = assets_dir.join("buttercream.ico");
+    println!("cargo:rerun-if-changed={}", ico_path.display());
+    println!("cargo:rerun-if-env-changed=RC");
+    if !ico_path.is_file() {
+        println!(
+            "cargo:warning=missing {}; building larp.exe without embedded app icon",
+            ico_path.display()
+        );
+        return;
+    }
+    let out_dir = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR must be set by Cargo"));
+    let rc_path = out_dir.join("buttercream.rc");
+    let res_path = out_dir.join("buttercream.res");
+    // Resource ID 1 matches `APP_ICON_ID` in `larp-gpu::host`.
+    let rc_text = "1 ICON \"buttercream.ico\"\n";
+    if std::fs::read_to_string(&rc_path).ok().as_deref() != Some(rc_text) {
+        std::fs::write(&rc_path, rc_text)
+            .unwrap_or_else(|e| panic!("{}: {e}", rc_path.display()));
+    }
+    let rc = rc_compiler();
+    let run = Command::new(&rc)
+        .arg("/nologo")
+        .arg("/I")
+        .arg(&assets_dir)
+        .arg("/fo")
+        .arg(&res_path)
+        .arg(&rc_path)
+        .output();
+    match run {
+        Ok(out) if out.status.success() => {
+            println!("cargo:rustc-link-arg-bins={}", res_path.display());
+        }
+        Ok(out) => {
+            panic!(
+                "rc.exe ({}) failed embedding {}:\n{}{}",
+                rc.display(),
+                ico_path.display(),
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            println!(
+                "cargo:warning=rc.exe ({}) not found; building larp.exe without embedded app icon",
+                rc.display()
+            );
+        }
+        Err(e) => {
+            panic!("rc.exe ({}) failed to start: {e}", rc.display());
+        }
+    }
 }

@@ -44942,6 +44942,67 @@ fn switch_borderless(hwnd: HWND, steal_focus: bool, reason: &str) {
     }
 }
 
+/// Resource ID of the embedded ButterCream application icon (`apps/larp/build.rs`).
+const APP_ICON_ID: usize = 1;
+
+fn load_app_icon(small: bool) -> HICON {
+    let (cx_metric, cy_metric) = if small {
+        (SM_CXSMICON, SM_CYSMICON)
+    } else {
+        (SM_CXICON, SM_CYICON)
+    };
+    // SAFETY: queries the main executable module and loads a shared icon resource
+    // if present (absent in unit-test binaries, returning default).
+    unsafe {
+        let Ok(instance) = GetModuleHandleW(None) else {
+            return HICON::default();
+        };
+        let cx = GetSystemMetrics(cx_metric);
+        let cy = GetSystemMetrics(cy_metric);
+        let Ok(handle) = LoadImageW(
+            Some(instance.into()),
+            PCWSTR(APP_ICON_ID as *const u16),
+            IMAGE_ICON,
+            cx,
+            cy,
+            LR_SHARED,
+        ) else {
+            return HICON::default();
+        };
+        HICON(handle.0)
+    }
+}
+
+/// Applies the embedded ButterCream application icon (`ICON_BIG` and `ICON_SMALL`)
+/// to `hwnd` so the taskbar and title bar show the logo instead of the default
+/// Windows icon. No-op when the current binary has no icon resource.
+pub fn apply_window_icon(hwnd: *mut std::ffi::c_void) {
+    if hwnd.is_null() {
+        return;
+    }
+    let big = load_app_icon(false);
+    let small = load_app_icon(true);
+    // SAFETY: `hwnd` is a valid window handle; `LR_SHARED` icons live for the process lifetime.
+    unsafe {
+        if !big.is_invalid() {
+            SendMessageW(
+                HWND(hwnd),
+                WM_SETICON,
+                Some(WPARAM(ICON_BIG as usize)),
+                Some(LPARAM(big.0 as isize)),
+            );
+        }
+        if !small.is_invalid() {
+            SendMessageW(
+                HWND(hwnd),
+                WM_SETICON,
+                Some(WPARAM(ICON_SMALL as usize)),
+                Some(LPARAM(small.0 as isize)),
+            );
+        }
+    }
+}
+
 fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
     use windows::Win32::Graphics::Gdi::{BLACK_BRUSH, GetStockObject, HBRUSH};
     const CLASS: PCWSTR = w!("larp");
@@ -44953,6 +45014,8 @@ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
             lpfnWndProc: Some(window_proc),
             hInstance: instance.into(),
             lpszClassName: CLASS,
+            hIcon: load_app_icon(false),
+            hIconSm: load_app_icon(true),
             hCursor: LoadCursorW(None, IDC_ARROW)?,
             hbrBackground: HBRUSH(GetStockObject(BLACK_BRUSH).0),
             ..Default::default()
