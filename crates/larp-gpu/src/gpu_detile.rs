@@ -2323,7 +2323,7 @@ mod tests {
         let target = 9_450 << 20;
         assert!(vram_headroom_allows(8_000 << 20, budget, target));
         assert!(!vram_headroom_allows(9_450 << 20, budget, target));
-        assert!(!vram_headroom_allows(9_800 << 20, budget, 10_000 << 20));
+        assert!(!vram_headroom_allows(9_900 << 20, budget, 10_000 << 20)); // 600 MiB < budget/16 (656 MiB)
         assert!(vram_headroom_allows(0, 0, 0));
         // 8 GB DXGI budget (~6,978 MiB): budget/16 = 436 MiB (not hardcoded 768 MiB).
         let b8 = 6_978 << 20;
