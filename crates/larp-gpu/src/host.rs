@@ -3941,10 +3941,6 @@ fn over_budget_reclaim(now: u64) {
     let (heaps_n, heaps_b) = crate::heaps::trim_empty_over_budget();
     let rt_b = crate::rt::trim_for_vram_pressure(over.max(64 << 20));
     let recycled_pool_b = crate::poolheap::trim_recycled_slabs_older_than(2_000);
-    let upload_pool_b = trim_upload_pool_pressure(
-        if hard_over { 0 } else { UPLOAD_POOL_LOW_SOFT_BYTES },
-        if hard_over { 0 } else { 30 },
-    );
     let detile_scratch_b = crate::gpu_detile::trim_scratch_pool(if hard_over { 0 } else { 8 << 20 });
     crate::mips::trim_if_needed();
     let spares_opt = crate::texheap::reclaimable_spare_bytes_try();
@@ -3952,12 +3948,14 @@ fn over_budget_reclaim(now: u64) {
     if spares_opt != Some(0) {
         crate::texheap::request_trim(over);
     }
+    // `UPLOAD_POOL` (`Kind::Upload` = `D3D12_HEAP_TYPE_UPLOAD`) lives in PC system RAM
+    // (`Place::Pc`), NOT local VRAM: do not evict it down to 0 during VRAM pressure
+    // (avoids `CreateCommittedResource` misses for 0 MB of DXGI local VRAM). Log stats only.
     let up_stats = take_upload_pool_stats();
     let nothing_reclaimable = heaps_b == 0
         && rt_b == 0
         && recycled_pool_b == 0
         && spares_b == 0
-        && upload_pool_b == 0
         && detile_scratch_b == 0;
     let prev_streak = ZERO_RECLAIM_STREAK.load(Ordering::Relaxed);
     let (next_streak, log_info) = over_budget_reclaim_step_streak(prev_streak, nothing_reclaimable);
@@ -3973,7 +3971,6 @@ fn over_budget_reclaim(now: u64) {
             heaps_mib = heaps_b >> 20,
             rt_pool_mib = rt_b >> 20,
             recycled_pool_mib = recycled_pool_b >> 20,
-            upload_pool_mib = upload_pool_b >> 20,
             detile_scratch_mib = detile_scratch_b >> 20,
             spares_mib = spares_b >> 20,
             up_hits = up_stats[0],

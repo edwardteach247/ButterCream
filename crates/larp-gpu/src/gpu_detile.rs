@@ -321,7 +321,7 @@ fn log_async_stats(batches: u64, dispatches: u64, fallbacks: u64, force_fallback
                 .is_ok()
         {
             tracing::info!(
-                "gpu_detile: gpu_detile_batches={} gpu_detile_async_batches={} gpu_detile_async_dispatches={} gpu_detile_async_fallbacks={} bounds_rejected={} vram_pressure_fallbacks={} scratch_hits={} scratch_misses={} scratch_evicts={}",
+                "gpu_detile: gpu_detile_batches={} gpu_detile_async_batches={} gpu_detile_async_dispatches={} gpu_detile_async_fallbacks={} bounds_rejected={} vram_pressure_fallbacks={} scratch_hits={} scratch_misses={} scratch_evicts={} scratch_evict_mib={} scratch_max_alloc_kib={} scratch_max_evict_kib={}",
                 total,
                 batches,
                 dispatches,
@@ -331,6 +331,9 @@ fn log_async_stats(batches: u64, dispatches: u64, fallbacks: u64, force_fallback
                 SCRATCH_POOL_HITS.load(Relaxed),
                 SCRATCH_POOL_MISSES.load(Relaxed),
                 SCRATCH_POOL_EVICTS.load(Relaxed),
+                SCRATCH_POOL_EVICT_BYTES.load(Relaxed) >> 20,
+                SCRATCH_POOL_MAX_ALLOC_BYTES.load(Relaxed) >> 10,
+                SCRATCH_POOL_MAX_EVICT_BYTES.load(Relaxed) >> 10,
             );
         }
     }

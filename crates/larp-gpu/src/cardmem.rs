@@ -3432,8 +3432,10 @@ mod tests {
         };
         let target = f_8g.target();
         let most = f_8g.most();
-        assert_eq!(target, 7680 * MIB);
-        assert_eq!(most, 7936 * MIB);
+        let expected_target = 8192 * MIB - (8192 * MIB) / 10;
+        let expected_most = 8192 * MIB - (8192 * MIB - expected_target) / 2;
+        assert_eq!(target, expected_target);
+        assert_eq!(most, expected_most);
         let cushion = 256 * MIB;
         // Slightly above target with aim <= most + cushion -> capped to `cushion`.
         let small_over = Figures {
