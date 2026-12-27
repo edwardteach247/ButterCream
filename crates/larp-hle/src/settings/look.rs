@@ -78,18 +78,18 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
     (
         "Performance",
         &[
-            ("Upscaling", &["upscaler", "fsr_version", "upscaler_mode", "scaling_mode", "upscaler_sharpening", "+upscaler_sharpener", "fsr4_int8", "ray_reconstruction", "+raw_reflections", "wronggpu_sr", "taa"]),
+            ("Upscaling", &["upscaler", "fsr_version", "upscaler_mode", "scaling_mode", "upscaler_sharpening", "+upscaler_sharpener", "fsr4_int8", "ray_reconstruction", "+dlss_rr_preset", "+dlss_rr_scale", "+raw_reflections", "wronggpu_sr", "taa"]),
             ("Neural Rendering (DLSS 5)", &["*dlss_nr_status", "+dlss_nr", "+dlss_nr_scale", "+dlss_nr_style", "+dlss_nr_intensity", "+nr_enabled", "+nr_style", "+nr_intensity", "+nr_structure", "+nr_tone", "+nr_skin", "+nr_color", "+nr_scale"]),
-            ("Frames & Latency", &["frame_rate", "frame_cap", "frame_pacing", "frame_generation", "frame_generator", "dlss_mfg_unlock", "mfg_unlocker", "reflex", "anti_lag2", "sync_interval"]),
-            ("Detail & Density", &["texture_detail", "+texture_sharpness", "draw_scale", "crowd_density", "traffic_density", "ray_tracing", "distant_rt_shadows", "reflection_resolution", "full_size_reflections", "graphics"]),
+            ("Frames & Latency", &["frame_rate", "frame_cap", "frame_pacing", "+vsync", "+present_vsync", "+no_tearing", "frame_generation", "frame_generator", "dlss_mfg_unlock", "mfg_unlocker", "reflex", "anti_lag2", "+frame_warp", "+frame_warp_max_deg", "sync_interval"]),
+            ("Detail & Density", &["texture_detail", "+texture_sharpness", "+aniso_16", "draw_scale", "crowd_density", "traffic_density", "ray_tracing", "distant_rt_shadows", "reflection_resolution", "full_size_reflections", "graphics"]),
             ("Memory & Budgets", &["+stream_budget", "+card_budget", "*heap", "texture_cache", "nvapi_cvv"]),
         ],
     ),
     (
         "Display",
         &[
-            ("Window & Output", &["*console", "+display_mode", "monitor", "resolution", "+stretch"]),
-            ("Image & HDR", &["gamma", "exposure", "+color_filter", "+heat_haze", "hdr", "hdr_peak_brightness", "hdr_black_level", "hdr_brightness", "hdr_paper_white", "hdr_max_nits", "hdr_full_frame_nits", "hdr_min_nits", "hdr_tonemap", "hdr_peak_nits", "hdr_game_nits", "hdr_black_floor", "hdr_highlights", "hdr_shadows", "hdr_contrast", "hdr_saturation", "hdr_vignette"]),
+            ("Window & Output", &["*console", "+display_mode", "monitor", "resolution", "+stretch", "+no_letterbox", "+uw_map"]),
+            ("Image & HDR", &["gamma", "exposure", "+color_filter", "+luma_sharpen", "+vibrance", "+heat_haze", "+dark_edges", "+depth_of_field", "+no_aim_vignette", "+screenfx_vignette", "+screenfx_grain", "+screenfx_flares", "+screenfx_ca", "+rain_fix", "+weather_fix", "hdr", "hdr_peak_brightness", "hdr_black_level", "hdr_brightness", "hdr_paper_white", "hdr_max_nits", "hdr_full_frame_nits", "hdr_min_nits", "hdr_tonemap", "hdr_peak_nits", "hdr_game_nits", "hdr_black_floor", "hdr_highlights", "hdr_shadows", "hdr_contrast", "hdr_saturation", "hdr_vignette"]),
             ("Camera & Motion", &["first_person", "fov_third_on_foot", "fov_third_vehicle", "fov_first_on_foot", "fov_first_vehicle", "motion_blur", "motion_blur_limit", "motion_blur_scale"]),
             ("HUD", &["hud_scale", "hud_placement"]),
         ],
@@ -97,16 +97,16 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
     (
         "Controls",
         &[
-            ("Mouse", &["+sensitivity", "+invert_y", "+wheel_invert", "+mouse_linear_look", "+vehicle_auto_center"]),
-            ("Controller & Prompts", &["+prompts", "key_icons", "+ds_triggers", "ds_trigger_strength"]),
+            ("Mouse", &["+mnk_enabled", "+sensitivity", "+invert_y", "+wheel_invert", "+mouse_linear_look", "+vehicle_auto_center", "+kb_throttle_ramp", "+gamepad_hide_cursor"]),
+            ("Controller & Prompts", &["+controls_mode", "+prompts", "key_icons", "+ds_triggers", "ds_trigger_strength", "+ds_haptics", "+ds_bt_haptics", "+ds_speaker", "+ds_speaker_route", "+ds_wanted_lightbar", "+xbox_view_tap_hold", "+auto_sprint"]),
             ("Native PC Controls (JF)", &["+native_input", "+phone_touch"]),
         ],
     ),
     (
         "System",
         &[
-            ("Performance Panel (F9)", &["+perf_overlay", "+panel_style", "+panel_corner", "+panel_scale", "+panel_opacity", "+panel_color", "+panel_small_detail", "+panel_advanced_info", "+advisor"]),
-            ("Menu & Language", &["language", "+overlay_theme", "*see", "*text"]),
+            ("Performance Panel (F9)", &["+perf_overlay", "+panel_style", "+panel_corner", "+panel_scale", "+panel_opacity", "+panel_color", "+panel_small_detail", "+panel_advanced_info", "+hide_pipeline_banner", "+advisor"]),
+            ("Menu & Language", &["language", "+overlay_theme", "+menu_scale", "+menu_key", "+panel_key", "*see", "*text"]),
             ("Legacy GPU Compatibility", &["*legacy_status", "+legacy_bary_mode", "+legacy_skip_shadow_mesh", "+legacy_skip_grass", "+legacy_nan_scrub"]),
             ("Session", &["exit_game", "*bug_bundle", "*restart", "*quit"]),
         ],
@@ -344,6 +344,42 @@ fn start_label(key: &str) -> String {
         "color_filter" => "Color filter (yellow-cast)",
         "native_input" => "Native PC Controls (F2)",
         "phone_touch" => "Phone Touch Mouse",
+        "dark_edges" => "Dark screen edges",
+        "depth_of_field" => "Depth of field",
+        "no_aim_vignette" => "Disable aim vignette",
+        "screenfx_vignette" => "ScreenFX vignette (live)",
+        "screenfx_grain" => "Film grain (live)",
+        "screenfx_flares" => "Lens flares (live)",
+        "screenfx_ca" => "Chromatic aberration (live)",
+        "luma_sharpen" => "LumaSharpen strength",
+        "vibrance" => "Vibrance",
+        "vsync" => "VSync (native)",
+        "present_vsync" => "VSync (incl. DLSS-G)",
+        "no_tearing" => "Disable tearing",
+        "ds_speaker" => "DualSense speaker (Default OFF)",
+        "ds_speaker_route" => "DualSense speaker routing",
+        "ds_haptics" => "DualSense USB haptics",
+        "ds_bt_haptics" => "DualSense BT haptics",
+        "controls_mode" => "Input mode",
+        "dlss_rr_preset" => "DLSS Ray Recon preset",
+        "dlss_rr_scale" => "DLSS Ray Recon scale",
+        "aniso_16" => "16x anisotropic filtering",
+        "rain_fix" => "Rain intensity fix (Default OFF)",
+        "weather_fix" => "Dynamic weather fix (Default OFF)",
+        "frame_warp" => "Frame Warp (opt-in)",
+        "frame_warp_max_deg" => "Frame Warp max angle",
+        "no_letterbox" => "Remove cutscene letterbox",
+        "uw_map" => "Ultrawide world map",
+        "gamepad_hide_cursor" => "Hide cursor on gamepad",
+        "kb_throttle_ramp" => "KB throttle ramp",
+        "mnk_enabled" => "Mouse & keyboard input",
+        "ds_wanted_lightbar" => "DualSense wanted lightbar",
+        "xbox_view_tap_hold" => "Xbox View tap-map / hold-menu",
+        "auto_sprint" => "Auto-sprint (left stick)",
+        "menu_key" => "Settings menu hotkey",
+        "panel_key" => "Perf overlay hotkey",
+        "menu_scale" => "F10 menu scale",
+        "hide_pipeline_banner" => "Hide shader compile banner",
         _ => key,
     }
     .to_owned()
@@ -387,6 +423,42 @@ fn start_about(key: &str) -> String {
         "legacy_skip_shadow_mesh" => "Opt-in shadow cascade mesh skip (`LARP_SKIP_SHADOW_MESH=far|mid`; Off keeps full stock shadows) for extra FPS on GTX 1060/1070/1080 GPUs. Takes effect at the next start.",
         "legacy_skip_grass" => "Opt-in grass mesh draw skip (`LARP_LEGACY_SKIP_GRASS=1`; Off keeps full foliage) for extra FPS on GTX 1060/1070/1080 GPUs. Takes effect at the next start.",
         "legacy_nan_scrub" => "Opt-in Pascal driver NaN scrub guard (`LARP_NAN_SCRUB=1`; Off keeps stock shader output). Uses an isolated -compat cache scope. Takes effect at the next start.",
+        "dark_edges" => "Dark vignette border edges around the screen (LARP_DARK_EDGES).",
+        "depth_of_field" => "Depth-of-field blur effect (LARP_DEPTH_OF_FIELD).",
+        "no_aim_vignette" => "Removes the dark vignette while aiming down sights (LARP_NO_AIM_VIGNETTE). Takes effect at next start.",
+        "screenfx_vignette" => "Live zero-cache screen vignette toggle (LARP_SCREENFX_VIGNETTE). Separate from HDR gradient vignette.",
+        "screenfx_grain" => "Live zero-cache film grain toggle (LARP_SCREENFX_GRAIN).",
+        "screenfx_flares" => "Live zero-cache lens flare toggle (LARP_SCREENFX_FLARES).",
+        "screenfx_ca" => "Live zero-cache chromatic aberration toggle (LARP_SCREENFX_CA).",
+        "luma_sharpen" => "Opt-in post-composite luma sharpening (LARP_LUMASHARPEN). Takes effect at next start.",
+        "vibrance" => "Opt-in post-composite color vibrance boost/reduction (LARP_VIBRANCE). Takes effect at next start.",
+        "vsync" => "Synchronize native frames to display refresh (LARP_VSYNC). Takes effect at next start.",
+        "present_vsync" => "Synchronize both native and DLSS-G frames to display refresh (LARP_PRESENT_VSYNC). Takes effect at next start.",
+        "no_tearing" => "Disable DXGI tearing / immediate present (LARP_NO_TEARING). Takes effect at next start.",
+        "ds_speaker" => "DualSense/Edge controller speaker output (Default OFF, W22E-4; LARP_DS_SPEAKER). Audio always plays on main speakers when Off.",
+        "ds_speaker_route" => "Choose whether DualSense speaker sounds route to both outputs, pad only, or main speakers only (LARP_DS_SPEAKER_ROUTE).",
+        "ds_haptics" => "DualSense USB audio haptics (LARP_DS_HAPTICS).",
+        "ds_bt_haptics" => "DualSense Bluetooth HID 0x32 audio haptics (LARP_DS_BT_HAPTICS). Applies live.",
+        "controls_mode" => "Select auto-detect, controller-only, or mouse & keyboard input mode (LARP_CONTROLS).",
+        "dlss_rr_preset" => "Unified DLSS Ray Reconstruction preset (Default/D/E/F; deprecated SR A-E retired; LARP_DLSS_RR_PRESET).",
+        "dlss_rr_scale" => "Unified DLSS Ray Reconstruction internal scale override (LARP_DLSS_RR_SCALE).",
+        "aniso_16" => "Force 16x anisotropic texture filtering on runtime samplers (LARP_ANISO_16; zero shader-cache rebuild). Takes effect at next start.",
+        "rain_fix" => "Opt-in rain strength fix (STRICTLY Default OFF). Warning: can alter Hurricane/story-weather mood transitions; enable only if desired (LARP_RAIN_FIX).",
+        "weather_fix" => "Opt-in dynamic weather/season fix (STRICTLY Default OFF). Warning: may affect Hurricane/story-weather scripts or TDR stability (LARP_WEATHER_FIX).",
+        "frame_warp" => "Opt-in late-stage rotational frame warp reprojection (LARP_FRAME_WARP).",
+        "frame_warp_max_deg" => "Maximum yaw/pitch degrees for Frame Warp reprojection (LARP_FRAME_WARP_MAX_DEG).",
+        "no_letterbox" => "Remove black letterbox bars in ultrawide cutscenes (LARP_NO_LETTERBOX).",
+        "uw_map" => "Extend world map view across ultrawide displays (LARP_UW_MAP).",
+        "gamepad_hide_cursor" => "Hide mouse cursor automatically when gamepad input arrives (LARP_GAMEPAD_HIDE_CURSOR).",
+        "kb_throttle_ramp" => "Smooth keyboard throttle/brake ramp duration in ms for smoother driving (LARP_KB_THROTTLE_RAMP).",
+        "mnk_enabled" => "Enable/disable mouse & keyboard title reads (LARP_MNK=0 blocks keyboard reads cleanly).",
+        "ds_wanted_lightbar" => "Opt-in DualSense lightbar police flash indicator when wanted (LARP_DS_WANTED_LIGHTBAR, default OFF).",
+        "xbox_view_tap_hold" => "Opt-in Xbox View tap (<400 ms) for map and hold (>=400 ms) for menu (LARP_XBOX_VIEW_TAP_HOLD, default OFF).",
+        "auto_sprint" => "Opt-in auto-sprint when pushing the left stick past 90% on foot (LARP_AUTO_SPRINT, default OFF).",
+        "menu_key" => "Remap the ButterCream settings menu key (LARP_MENU_KEY; F11 is reserved for profiling/HDR).",
+        "panel_key" => "Remap the F9 performance overlay key (LARP_PANEL_KEY; F11 is reserved for profiling/HDR).",
+        "menu_scale" => "Scale the F10 settings menu layout live (75%..150%; LARP_MENU_SCALE).",
+        "hide_pipeline_banner" => "Hide the top shader-compile progress banner while keeping loading-gate 1% low accuracy (LARP_HIDE_PIPELINE_BANNER).",
         _ => "",
     }
     .to_owned()
@@ -2151,14 +2223,62 @@ fn paint_header_vram(c: &mut Canvas, geo: Geo, lp: &LookPalette, vram: larp_gpu:
     }
 }
 
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+/// Live F10 menu layout scale (`LARP_MENU_SCALE`, 0.75..=1.50; default 1.00; `Q-1.3`).
+static MENU_SCALE_BITS: AtomicU32 = AtomicU32::new(0x3F80_0000);
+/// Set when `Alt+Enter` / `display_mode` changes output size so F10 repaints immediately (`W22E-3`).
+static FORCE_REFRESH: AtomicBool = AtomicBool::new(false);
+/// Tracks active F10 mouse slider drag state (cleared cleanly on cancel/focus loss/resize; `W22E-4`).
+static MOUSE_DRAG_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+pub fn set_menu_scale(scale: f32) {
+    let clamped = if scale.is_finite() { scale.clamp(0.75, 1.50) } else { 1.0 };
+    MENU_SCALE_BITS.store(clamped.to_bits(), Ordering::Release);
+    FORCE_REFRESH.store(true, Ordering::Release);
+}
+
+pub fn menu_scale_factor() -> f32 {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        if let Ok(raw) = std::env::var("LARP_MENU_SCALE")
+            && let Ok(pct) = raw.trim().parse::<f32>()
+            && pct.is_finite()
+        {
+            let factor = if pct > 3.0 { pct / 100.0 } else { pct };
+            MENU_SCALE_BITS.store(factor.clamp(0.75, 1.50).to_bits(), Ordering::Release);
+        }
+    });
+    f32::from_bits(MENU_SCALE_BITS.load(Ordering::Acquire))
+}
+
+/// Signals that F10 painted UI should refresh on the next frame (e.g., after `Alt+Enter` / `display_mode`).
+pub fn force_refresh() {
+    FORCE_REFRESH.store(true, Ordering::Release);
+}
+
+/// Releases any active F10 mouse drag on `WM_CANCELMODE`, `WM_KILLFOCUS`, `WM_CAPTURECHANGED`, or `WM_SIZE` (`W22E-4`).
+pub fn cancel_mouse_drag_on_message(message: u32) -> bool {
+    // WM_SIZE=0x0005, WM_KILLFOCUS=0x0008, WM_CANCELMODE=0x001F, WM_CAPTURECHANGED=0x0215
+    if matches!(message, 0x0005 | 0x0008 | 0x001F | 0x0215) {
+        MOUSE_DRAG_ACTIVE.store(false, Ordering::Release);
+        if message == 0x0005 {
+            FORCE_REFRESH.store(true, Ordering::Release);
+        }
+        return true;
+    }
+    false
+}
+
 /// The picture of `v` for an output `w` x `h`.
 fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
     if w < 64 || h < 36 {
         return None;
     }
+    let _ = FORCE_REFRESH.swap(false, Ordering::AcqRel);
     let lp = LookPalette::from_overlay(larp_gpu::overlay::palette());
     let mut c = Canvas::new(w, h, v.chinese)?;
-    let k = (w as f32 / 1920.0).min(h as f32 / 1080.0);
+    let k = (w as f32 / 1920.0).min(h as f32 / 1080.0) * menu_scale_factor().clamp(0.75, 1.15);
     let geo = Geo { k, ox: (w as f32 - 1920.0 * k) / 2.0, oy: (h as f32 - 1080.0 * k) / 2.0, text: v.text };
     if v.ask_reset {
         paint_reset(&mut c, v, geo, &lp, w, h);
@@ -2834,5 +2954,22 @@ mod tests {
     fn reset_upscaler_mode_target_matches_native_availability() {
         assert_eq!(reset_upscaler_mode_target(true), "native");
         assert_eq!(reset_upscaler_mode_target(false), "quality");
+    }
+
+    #[test]
+    fn menu_drag_cancel_and_scale_bounds() {
+        MOUSE_DRAG_ACTIVE.store(true, Ordering::Release);
+        assert!(cancel_mouse_drag_on_message(0x001F)); // WM_CANCELMODE
+        assert!(!MOUSE_DRAG_ACTIVE.load(Ordering::Acquire));
+        MOUSE_DRAG_ACTIVE.store(true, Ordering::Release);
+        assert!(cancel_mouse_drag_on_message(0x0008)); // WM_KILLFOCUS
+        assert!(cancel_mouse_drag_on_message(0x0215)); // WM_CAPTURECHANGED
+        assert!(cancel_mouse_drag_on_message(0x0005)); // WM_SIZE
+        assert!(!cancel_mouse_drag_on_message(0x0200)); // WM_MOUSEMOVE
+        set_menu_scale(2.5);
+        assert!((menu_scale_factor() - 1.50).abs() < 1e-4);
+        set_menu_scale(0.1);
+        assert!((menu_scale_factor() - 0.75).abs() < 1e-4);
+        set_menu_scale(1.0);
     }
 }

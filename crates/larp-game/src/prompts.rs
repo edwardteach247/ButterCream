@@ -1967,8 +1967,8 @@ mod tests {
             assert!(labels_for_pc(Some(&bound), ctrls).is_some(), "icon {icon} missing PC label");
         }
 
-        // Render movie: all 38/38 sprites must be redrawn (white cap/mouse body + black text or red mouse highlight).
-        const RED_FILL: [u8; 8] = [1, 0, 0xE0, 0x24, 0x2B, 0xFF, 0, 0x10];
+        // Render movie: all 38/38 sprites must be redrawn (white cap/mouse body + black text or ButterCream Gold mouse highlight).
+        const ACCENT_FILL: [u8; 8] = [1, 0, 0xF4, 0xC9, 0x7A, 0xFF, 0, 0x10];
         let original = icon_movie(&known_icons());
         let redrawn = key_caps_with_bound(&original, Some(&bound), &square).unwrap();
         let bodies = shape_bodies(&redrawn);
@@ -1980,7 +1980,7 @@ mod tests {
                 0 => assert_eq!(fill(body), WHITE_FILL, "sprite {sprite} cap"),
                 1 => assert_eq!(
                     fill(body),
-                    if is_mouse_icon { RED_FILL } else { BLACK_FILL },
+                    if is_mouse_icon { ACCENT_FILL } else { BLACK_FILL },
                     "sprite {sprite} label"
                 ),
                 _ => assert_ne!(body, picture(id), "sprite {sprite} tail cleared"),
