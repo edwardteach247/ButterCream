@@ -1,15 +1,18 @@
-//! Windows striped `CRITICAL_SECTION` + `SRWLOCK` detour on `title+0x5247960`
-//! (`unsafe extern "C" fn(slot_idx: u32)`), replacing the single global
-//! `FWPOOL_CS` bottleneck (`1,474 ms` / `22,129` waits in Wave 2 pre-baseline)
-//! with:
-//! 1. Lock-free dirty-slot bitset pre-check (`FWPOOL_BITSET_SLOT_RVA`, `RVA 0x077A_CCD8`).
+//! Windows striped `CRITICAL_SECTION` + adaptive-spin distributed RWLock detour
+//! on `title+0x5247960` (`unsafe extern "C" fn(slot_idx: u32)`), replacing the
+//! single global `FWPOOL_CS` bottleneck and Win32 `SRWLOCK` kernel-park convoy
+//! (`1.32 s` / `24,909` waits in Wave A `infgpu`) with:
+//! 1. Lock-free dirty-slot bitset pre-check (`FWPOOL_BITSET_SLOT_RVA`, `RVA 0x077A_CCD8`)
+//!    plus lock-free zero-work pre-check (`load_count == 0 && tracked_count == 0`).
 //! 2. Atomic `lock or` patch on the shared bitset word write at `FWPOOL_BITSET_OR_RVA` (`RVA 0x0524_7E56`)
 //!    (`or dword ptr [rax + 4*r12], ecx` on `FWPOOL_BITSET_WRITE_SLOT_RVA`), making disjoint
 //!    `slot_idx` workers 100% race-free even within the same 32-slot word!
-//! 3. 64 cache-line-aligned per-pool `CRITICAL_SECTION` stripes (`slot_idx & 63`)
-//!    protecting each `0x58`-byte pool descriptor (`FWPOOL_DESC_BASE_RVA`, `RVA 0x076D_5CD0`).
-//! 4. Distributed per-thread reader-slot RWLock backed by `SRWLOCK` protecting
-//!    the global SwissTable (`FWPOOL_SWISSTABLE_RVA`, `RVA 0x077A_E160`):
+//! 3. 256 cache-line-aligned per-pool `CRITICAL_SECTION` stripes (`slot_idx & 255`)
+//!    protecting each `0x58`-byte pool descriptor (`FWPOOL_DESC_BASE_RVA`, `RVA 0x076D_5CD0`),
+//!    giving 8 concurrent 32-slot chunks (`8 * 32 = 256`) 100% disjoint stripes.
+//! 4. Adaptive-spin + two-epoch `WaitOnAddress` distributed per-thread RWLock
+//!    protecting the global SwissTable (`FWPOOL_SWISSTABLE_RVA`, `RVA 0x077A_E160`)
+//!    and `g_archetypeManager` cross-bucket unload tables:
 //!    - Uncontended concurrent reads (`*(pool_desc + 0x14) == 0` or no zero-ref
 //!      handles) stamp only the calling thread's own 64-byte-padded
 //!      `PaddedReaderSlot` (`SeqCst` Dekker check against `WRITER.active`) —
@@ -19,11 +22,15 @@
 //!      bitset while probing SwissTable slots zeroed by Loop 2 at `0x5247B36`
 //!      and freed/rehashed by `0x9DCAC0`/`0x26764E0`, so speculative retry
 //!      could dereference null/freed pointers or duplicate side effects.)
-//!    - Rare exclusive writers (archetype unloads) acquire `SWISSTABLE_SRW`
-//!      exclusive, publish `WRITER.active = 1`, and drain active reader slots
-//!      via exponential `spin_loop` backoff (`1..=64`) + `WaitOnAddress` (no
-//!      cross-core IPIs). Overflow beyond 128 simultaneous threads falls back
-//!      transparently to `SWISSTABLE_SRW` shared.
+//!    - Non-blocking pre-probe (`TryEnterCriticalSection`) inspects
+//!      `slot_has_unloads` before taking the global RWLock so unloading slots
+//!      request Exclusive directly (eliminating the `Shared -> drop -> Exclusive`
+//!      double-wait convoy) and non-unloading slots complete in one wait-free step.
+//!    - Contended readers and exclusive writers adaptively spin (`1..=256` pauses)
+//!      before parking via `WaitOnAddress` on separate reader/writer epochs,
+//!      eliminating Win32 `SRWLOCK`'s zero-spin kernel-park and sleeping-reader
+//!      convoy. Overflow beyond 128 simultaneous threads uses an atomic overflow
+//!      reader counter with `WaitOnAddress` writer drain.
 //!    - Contended upgrade and stripe waits use exponential `spin_loop` backoff
 //!      (`1..=64`) + `WaitOnAddress` instead of bare `SwitchToThread()` loops.
 //!
@@ -31,17 +38,13 @@
 
 use std::cell::{Cell, UnsafeCell};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Once, OnceLock};
-#[cfg(feature = "diagnostics")]
-use std::sync::atomic::AtomicU64;
 
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress, LoadLibraryA};
 use windows_sys::Win32::System::Threading::{
-    AcquireSRWLockExclusive, AcquireSRWLockShared, CRITICAL_SECTION, EnterCriticalSection,
-    InitializeCriticalSectionAndSpinCount, InitializeSRWLock, LeaveCriticalSection,
-    ReleaseSRWLockExclusive, ReleaseSRWLockShared, SRWLOCK, SwitchToThread,
-    TryAcquireSRWLockExclusive, TryAcquireSRWLockShared, TryEnterCriticalSection,
+    CRITICAL_SECTION, EnterCriticalSection, InitializeCriticalSectionAndSpinCount,
+    LeaveCriticalSection, SwitchToThread, TryEnterCriticalSection,
 };
 
 use larp_titledb::rvadb::recomp::fwpool::{
@@ -75,6 +78,16 @@ const FWPOOL_DESC_LEA_INSN: [u8; 7] = [0x48, 0x8D, 0x15, 0x2F, 0xE3, 0x48, 0x02]
 const FWPOOL_DESC_STRIDE: usize = 0x58;
 const FWPOOL_DESC_TRACKED_COUNT_OFF: usize = 0x08 + 0x14; // `rbp + 0x14`
 const FWPOOL_DESC_TRACKED_PTR_OFF: usize = 0x08 + 0x18; // `rbp + 0x18`
+const FWPOOL_DESC_LOAD_COUNT_OFF: usize = 0x08 + 0x38; // `rbp + 0x38`
+/// Verified `mov edi, dword ptr [rbp + 0x38]` at `FWPOOL_DESC_LEA_RVA + 0x17`
+/// (`RVA 0x0524_79B1`) and `cmp dword ptr [rbp + 0x14], 0` at
+/// `FWPOOL_DESC_LEA_RVA + 0x135` (`RVA 0x0524_7ACF`): when BOTH counts are `0`,
+/// `orig(slot_idx)` skips Loop 1 and Loop 2, writes `0` back to `[rbp + 0x38]`,
+/// and returns immediately with zero side effects.
+const FWPOOL_LOAD_COUNT_REL: usize = 0x17;
+const FWPOOL_LOAD_COUNT_INSN: [u8; 3] = [0x8B, 0x7D, 0x38];
+const FWPOOL_TRACKED_CMP_REL: usize = 0x135;
+const FWPOOL_TRACKED_CMP_INSN: [u8; 4] = [0x83, 0x7D, 0x14, 0x00];
 const FWPOOL_REFCOUNT_LOAD_INSN: [u8; 7] = [0x48, 0x8B, 0x0D, 0xB9, 0x51, 0x56, 0x02];
 const FWPOOL_HANDLE_MASK: u32 = 0x3F_FFFF;
 const FWPOOL_MAX_SCAN: usize = 4096;
@@ -83,18 +96,24 @@ const FWPOOL_MAX_SCAN: usize = 4096;
 /// `mov rax, qword ptr [rip + 0x0256_4E8B]` (`FWPOOL_BITSET_WRITE_SLOT_RVA`, `RVA 0x077A_CCE8`)
 /// `or dword ptr [rax + 4*r12], ecx` (non-atomic bitset word RMW!)
 /// Replaced via `call_stub` with an atomic `lock or dword ptr [rax + 4*r12], ecx`
-/// so all 64 `slot_idx & 63` stripes run 100% concurrently with zero bitset races.
+/// so all 256 `slot_idx & 255` stripes run 100% concurrently with zero bitset races.
 const FWPOOL_BITSET_OR_INSN: [u8; 11] = [
     0x48, 0x8B, 0x05, 0x8B, 0x4E, 0x56, 0x02, // mov rax, [rip + 0x02564E8B]
     0x42, 0x09, 0x0C, 0xA0, // or dword ptr [rax + 4*r12], ecx
 ];
 
-const STRIPE_COUNT: usize = 64;
+const STRIPE_COUNT: usize = 256;
 const STRIPE_MASK: usize = STRIPE_COUNT - 1;
 const READER_SLOT_COUNT: usize = 128;
 const SLOT_UNCLAIMED: u16 = u16::MAX;
 const SLOT_OVERFLOW: u16 = u16::MAX - 1;
+const READ_MODE_NONE: u8 = 0;
+const READ_MODE_FAST: u8 = 1;
+const READ_MODE_OVERFLOW: u8 = 2;
+const OVERFLOW_PARKED_BIT: u32 = 1u32 << 31;
+const OVERFLOW_COUNT_MASK: u32 = !OVERFLOW_PARKED_BIT;
 const MAX_BACKOFF_PAUSES: u32 = 64;
+const MAX_LOCK_SPIN_PAUSES: u32 = 256;
 const WAIT_TIMEOUT_MS: u32 = 1;
 
 struct SynchApi {
@@ -228,13 +247,6 @@ const _: () = assert!(std::mem::size_of::<PaddedCriticalSection>() == 64);
 unsafe impl Send for PaddedCriticalSection {}
 unsafe impl Sync for PaddedCriticalSection {}
 
-#[repr(align(64))]
-struct PaddedSrwLock(UnsafeCell<SRWLOCK>);
-
-// SAFETY: `SRWLOCK` is explicitly designed for concurrent access once initialized in-place.
-unsafe impl Send for PaddedSrwLock {}
-unsafe impl Sync for PaddedSrwLock {}
-
 #[repr(C, align(64))]
 struct PaddedReaderSlot {
     /// `0` = idle, `1` = active fast-path reader, `2` = writer parked on this slot.
@@ -246,16 +258,37 @@ const _: () = assert!(std::mem::size_of::<PaddedReaderSlot>() == 64);
 
 #[repr(C, align(64))]
 struct WriterControl {
-    /// `1` while an exclusive writer holds `SWISSTABLE_SRW` (or is draining fast readers).
+    /// `0` = free, `1` = exclusive writer active (draining readers or executing).
     active: AtomicU32,
     /// Count of re-entrant threads currently upgrading `Shared -> Exclusive` while
     /// holding an outer stripe `CRITICAL_SECTION`.
     upgrade_waiters: AtomicU32,
+    /// Overflow shared readers when all `128` `READER_SLOTS` are claimed:
+    /// low 31 bits = active reader count, bit 31 (`OVERFLOW_PARKED_BIT`) = writer parked.
+    overflow_readers: AtomicU32,
+    _pad: u32,
     /// Upper bound (exclusive) of claimed `READER_SLOTS` indices (`0..=READER_SLOT_COUNT`).
     high_water: AtomicUsize,
+    /// Monotonic count incremented on every exclusive writer release so the
+    /// non-blocking pre-probe detects concurrent Loop 2 mutations without locking.
+    release_seq: AtomicU64,
 }
 
 const _: () = assert!(std::mem::size_of::<WriterControl>() == 64);
+
+#[repr(C, align(64))]
+struct WaitQueues {
+    /// Exclusive writers parked in `WaitOnAddress` on `writer_epoch`.
+    writer_waiters: AtomicU32,
+    /// Incremented by `release_exclusive` when waking a waiting writer.
+    writer_epoch: AtomicU32,
+    /// Shared readers parked in `WaitOnAddress` on `reader_epoch`.
+    reader_waiters: AtomicU32,
+    /// Incremented by `release_exclusive` when waking waiting readers.
+    reader_epoch: AtomicU32,
+}
+
+const _: () = assert!(std::mem::size_of::<WaitQueues>() == 64);
 
 const fn zero_cs() -> PaddedCriticalSection {
     // SAFETY: zero-initialized in `.bss`; initialized once via `FWPOOL_LOCKS_INIT`
@@ -277,12 +310,19 @@ const fn zero_reader_slot() -> PaddedReaderSlot {
 static POOL_STRIPES: [PaddedCriticalSection; STRIPE_COUNT] = [const { zero_cs() }; STRIPE_COUNT];
 static READER_SLOTS: [PaddedReaderSlot; READER_SLOT_COUNT] =
     [const { zero_reader_slot() }; READER_SLOT_COUNT];
-static SWISSTABLE_SRW: PaddedSrwLock =
-    PaddedSrwLock(UnsafeCell::new(unsafe { std::mem::zeroed() }));
 static WRITER: WriterControl = WriterControl {
     active: AtomicU32::new(0),
     upgrade_waiters: AtomicU32::new(0),
+    overflow_readers: AtomicU32::new(0),
+    _pad: 0,
     high_water: AtomicUsize::new(0),
+    release_seq: AtomicU64::new(0),
+};
+static WAITS: WaitQueues = WaitQueues {
+    writer_waiters: AtomicU32::new(0),
+    writer_epoch: AtomicU32::new(0),
+    reader_waiters: AtomicU32::new(0),
+    reader_epoch: AtomicU32::new(0),
 };
 static FWPOOL_LOCKS_INIT: Once = Once::new();
 static FWPOOL_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
@@ -292,8 +332,11 @@ static FWPOOL_BITSET_SLOT: AtomicUsize = AtomicUsize::new(0);
 static FWPOOL_DESC_BASE: AtomicUsize = AtomicUsize::new(0);
 /// Address of the title's global pointer to the `u16` handle refcount array (`FWPOOL_REFCOUNT_SLOT_RVA`, `RVA 0x077A_CCC8`).
 static FWPOOL_REFCOUNT_SLOT: AtomicUsize = AtomicUsize::new(0);
+/// True once `0x524_79B1` (`mov edi, [rbp+0x38]`) and `0x524_7ACF` (`cmp [rbp+0x14], 0`)
+/// are verified, unlocking the lock-free zero-work dirty-slot pre-check.
+static FWPOOL_LOAD_COUNT_OK: AtomicBool = AtomicBool::new(false);
 /// True once `0x524_7E56` has been atomized (`lock or`) and `0x524_799A` verified,
-/// unlocking 64-way `slot_idx & 63` striping + concurrent SwissTable shared reads.
+/// unlocking 256-way `slot_idx & 255` striping + concurrent SwissTable shared reads.
 static FWPOOL_STRIPED: AtomicBool = AtomicBool::new(false);
 #[cfg(feature = "diagnostics")]
 #[repr(align(64))]
@@ -349,14 +392,14 @@ impl Drop for SlotReleaser {
 }
 
 thread_local! {
-    /// Per-thread `SWISSTABLE_SRW` re-entrancy tracker (`0` = none, `>0` = shared depth,
-    /// `<0` = exclusive depth) because Win32 `SRWLOCK` is non-reentrant.
+    /// Per-thread RWLock re-entrancy tracker (`0` = none, `>0` = shared depth,
+    /// `<0` = exclusive depth).
     static TLS_SRW_DEPTH: Cell<i32> = const { Cell::new(0) };
     /// Claimed `READER_SLOTS` index, `SLOT_UNCLAIMED`, or `SLOT_OVERFLOW`.
     static TLS_READER_SLOT: Cell<u16> = const { Cell::new(SLOT_UNCLAIMED) };
-    /// True while the thread's outermost shared hold sits in `READER_SLOTS`
-    /// rather than `SWISSTABLE_SRW`.
-    static TLS_FAST_READ: Cell<bool> = const { Cell::new(false) };
+    /// How this thread's outermost shared hold is tracked:
+    /// `READ_MODE_NONE` (0), `READ_MODE_FAST` (1), or `READ_MODE_OVERFLOW` (2).
+    static TLS_READ_MODE: Cell<u8> = const { Cell::new(READ_MODE_NONE) };
     /// Releases the claimed slot on thread exit; touched only once on the cold claim path.
     static TLS_SLOT_RELEASER: SlotReleaser = SlotReleaser(Cell::new(SLOT_UNCLAIMED));
 }
@@ -387,21 +430,25 @@ fn claim_reader_slot() -> u16 {
     SLOT_OVERFLOW
 }
 
-/// Acquires a fast-path distributed read hold on the calling thread's private
-/// cache line (`SeqCst` Dekker check against `WRITER.active`).
+/// Non-blocking distributed shared acquisition (`SeqCst` Dekker check against
+/// `WRITER.active`). Returns `READ_MODE_FAST` (1), `READ_MODE_OVERFLOW` (2),
+/// or `READ_MODE_NONE` (0) when an exclusive writer is active.
 #[inline(always)]
-fn try_acquire_fast_read() -> bool {
+fn try_acquire_shared_unlocked() -> u8 {
     if WRITER.active.load(Ordering::Acquire) != 0 {
-        return false;
+        return READ_MODE_NONE;
     }
     let mut idx = TLS_READER_SLOT.with(Cell::get);
     if idx >= READER_SLOT_COUNT as u16 {
-        if idx == SLOT_OVERFLOW {
-            return false;
+        if idx == SLOT_UNCLAIMED {
+            idx = claim_reader_slot();
         }
-        idx = claim_reader_slot();
         if idx >= READER_SLOT_COUNT as u16 {
-            return false;
+            return if try_acquire_overflow_read() {
+                READ_MODE_OVERFLOW
+            } else {
+                READ_MODE_NONE
+            };
         }
     }
     let slot = &READER_SLOTS[idx as usize];
@@ -411,6 +458,17 @@ fn try_acquire_fast_read() -> bool {
         if slot.active.swap(0, Ordering::SeqCst) == 2 {
             wake_single_u32(&slot.active);
         }
+        return READ_MODE_NONE;
+    }
+    READ_MODE_FAST
+}
+
+#[cold]
+#[inline(never)]
+fn try_acquire_overflow_read() -> bool {
+    WRITER.overflow_readers.fetch_add(1, Ordering::SeqCst);
+    if WRITER.active.load(Ordering::SeqCst) != 0 {
+        release_overflow_read();
         return false;
     }
     true
@@ -428,6 +486,110 @@ fn release_fast_read() {
 
 #[cold]
 #[inline(never)]
+fn release_overflow_read() {
+    let mut cur = WRITER.overflow_readers.load(Ordering::Relaxed);
+    loop {
+        let count = cur & OVERFLOW_COUNT_MASK;
+        debug_assert!(count > 0, "fwpool: overflow reader count underflow");
+        let next_count = count - 1;
+        let parked = (cur & OVERFLOW_PARKED_BIT) != 0;
+        let next = if next_count == 0 {
+            0
+        } else {
+            next_count | (cur & OVERFLOW_PARKED_BIT)
+        };
+        match WRITER.overflow_readers.compare_exchange_weak(
+            cur,
+            next,
+            Ordering::SeqCst,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => {
+                if next_count == 0 && parked {
+                    wake_all_u32(&WRITER.overflow_readers);
+                }
+                return;
+            }
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
+#[inline(always)]
+fn release_current_shared() {
+    match TLS_READ_MODE.with(|c| c.replace(READ_MODE_NONE)) {
+        READ_MODE_FAST => release_fast_read(),
+        READ_MODE_OVERFLOW => release_overflow_read(),
+        _ => debug_assert!(false, "fwpool: release_current_shared without active read mode"),
+    }
+}
+
+struct ReaderWaiterGuard;
+
+impl ReaderWaiterGuard {
+    #[inline]
+    fn enter() -> Self {
+        WAITS.reader_waiters.fetch_add(1, Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for ReaderWaiterGuard {
+    #[inline]
+    fn drop(&mut self) {
+        WAITS.reader_waiters.fetch_sub(1, Ordering::Release);
+    }
+}
+
+struct WriterWaiterGuard;
+
+impl WriterWaiterGuard {
+    #[inline]
+    fn enter() -> Self {
+        WAITS.writer_waiters.fetch_add(1, Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for WriterWaiterGuard {
+    #[inline]
+    fn drop(&mut self) {
+        WAITS.writer_waiters.fetch_sub(1, Ordering::Release);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn acquire_shared_slow() -> u8 {
+    let _wait = larp_tracy::zone!("lock wait: FWPOOL_SRW_SHARED");
+    inc_waits();
+    let mut pauses = 1u32;
+    while pauses <= MAX_LOCK_SPIN_PAUSES {
+        if WRITER.active.load(Ordering::Relaxed) == 0 {
+            let mode = try_acquire_shared_unlocked();
+            if mode != READ_MODE_NONE {
+                return mode;
+            }
+        }
+        spin_pauses(pauses);
+        pauses <<= 1;
+    }
+    let _waiter = ReaderWaiterGuard::enter();
+    loop {
+        let mode = try_acquire_shared_unlocked();
+        if mode != READ_MODE_NONE {
+            return mode;
+        }
+        let ep = WAITS.reader_epoch.load(Ordering::SeqCst);
+        if WRITER.active.load(Ordering::SeqCst) == 0 {
+            continue;
+        }
+        wait_on_address_u32(&WAITS.reader_epoch, ep, WAIT_TIMEOUT_MS);
+    }
+}
+
+#[cold]
+#[inline(never)]
 fn wake_all_stripe_waiters() {
     for stripe in &POOL_STRIPES {
         if stripe.waiters.load(Ordering::SeqCst) != 0 {
@@ -439,7 +601,7 @@ fn wake_all_stripe_waiters() {
 
 #[cold]
 #[inline(never)]
-fn drain_fast_readers() {
+fn drain_all_readers() {
     let n = WRITER.high_water.load(Ordering::SeqCst).min(READER_SLOT_COUNT);
     for slot in &READER_SLOTS[..n] {
         if slot.active.load(Ordering::SeqCst) == 0 {
@@ -464,28 +626,109 @@ fn drain_fast_readers() {
             }
         }
     }
+    if (WRITER.overflow_readers.load(Ordering::SeqCst) & OVERFLOW_COUNT_MASK) != 0 {
+        drain_overflow_readers();
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn drain_overflow_readers() {
+    let mut pauses = 1u32;
+    loop {
+        let cur = WRITER.overflow_readers.load(Ordering::SeqCst);
+        let count = cur & OVERFLOW_COUNT_MASK;
+        if count == 0 {
+            if (cur & OVERFLOW_PARKED_BIT) != 0 {
+                let _ = WRITER.overflow_readers.compare_exchange(
+                    cur,
+                    0,
+                    Ordering::SeqCst,
+                    Ordering::Relaxed,
+                );
+            }
+            return;
+        }
+        if pauses <= MAX_BACKOFF_PAUSES {
+            spin_pauses(pauses);
+            pauses <<= 1;
+        } else {
+            let marked = cur | OVERFLOW_PARKED_BIT;
+            if (cur & OVERFLOW_PARKED_BIT) != 0
+                || WRITER
+                    .overflow_readers
+                    .compare_exchange(cur, marked, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_ok()
+            {
+                wait_on_address_u32(&WRITER.overflow_readers, marked, WAIT_TIMEOUT_MS);
+            }
+        }
+    }
+}
+
+#[inline(always)]
+fn release_exclusive() {
+    WRITER.release_seq.fetch_add(1, Ordering::Release);
+    WRITER.active.store(0, Ordering::SeqCst);
+    if WAITS.writer_waiters.load(Ordering::SeqCst) != 0 {
+        WAITS.writer_epoch.fetch_add(1, Ordering::SeqCst);
+        wake_single_u32(&WAITS.writer_epoch);
+    } else if WAITS.reader_waiters.load(Ordering::SeqCst) != 0 {
+        WAITS.reader_epoch.fetch_add(1, Ordering::SeqCst);
+        wake_all_u32(&WAITS.reader_epoch);
+    }
 }
 
 #[cold]
 #[inline(never)]
 fn enter_exclusive_from_unlocked(is_upgrade: bool) {
-    let srw = SWISSTABLE_SRW.0.get();
-    // SAFETY: initialized once via `init_locks()`.
-    unsafe {
-        if !TryAcquireSRWLockExclusive(srw) {
-            if is_upgrade {
-                let _wait = larp_tracy::zone!("lock wait: FWPOOL_SRW_UPGRADE");
-                inc_waits();
-                AcquireSRWLockExclusive(srw);
-            } else {
-                let _wait = larp_tracy::zone!("lock wait: FWPOOL_SRW_EXCL");
-                inc_waits();
-                AcquireSRWLockExclusive(srw);
+    if WRITER
+        .active
+        .compare_exchange(0, 1, Ordering::SeqCst, Ordering::Relaxed)
+        .is_err()
+    {
+        let _wait = if is_upgrade {
+            larp_tracy::zone!("lock wait: FWPOOL_SRW_UPGRADE")
+        } else {
+            larp_tracy::zone!("lock wait: FWPOOL_SRW_EXCL")
+        };
+        inc_waits();
+        let mut pauses = 1u32;
+        let mut acquired = false;
+        while pauses <= MAX_LOCK_SPIN_PAUSES {
+            if WRITER.active.load(Ordering::Relaxed) == 0
+                && WRITER
+                    .active
+                    .compare_exchange(0, 1, Ordering::SeqCst, Ordering::Relaxed)
+                    .is_ok()
+            {
+                acquired = true;
+                break;
             }
+            spin_pauses(pauses);
+            pauses <<= 1;
+        }
+        if !acquired {
+            let _waiter = WriterWaiterGuard::enter();
+            loop {
+                if WRITER.active.load(Ordering::Relaxed) == 0
+                    && WRITER
+                        .active
+                        .compare_exchange(0, 1, Ordering::SeqCst, Ordering::Relaxed)
+                        .is_ok()
+                {
+                    break;
+                }
+                let ep = WAITS.writer_epoch.load(Ordering::SeqCst);
+                if WRITER.active.load(Ordering::SeqCst) == 0 {
+                    continue;
+                }
+                wait_on_address_u32(&WAITS.writer_epoch, ep, WAIT_TIMEOUT_MS);
+            }
+            // `_waiter` drops immediately on winning `WRITER.active` before draining readers.
         }
     }
-    WRITER.active.store(1, Ordering::SeqCst);
-    drain_fast_readers();
+    drain_all_readers();
 }
 
 fn init_locks() {
@@ -495,7 +738,6 @@ fn init_locks() {
             for stripe in &POOL_STRIPES {
                 InitializeCriticalSectionAndSpinCount(stripe.cs.get(), 4000);
             }
-            InitializeSRWLock(SWISSTABLE_SRW.0.get());
         }
     });
 }
@@ -544,12 +786,27 @@ impl Drop for CsLeaveGuard {
     }
 }
 
-/// Zero-sized RAII guard tracking distributed/SRW ownership in `TLS_SRW_DEPTH`
+/// Zero-sized RAII guard tracking distributed RWLock ownership in `TLS_SRW_DEPTH`
 /// so an inner frame can upgrade `Shared -> Exclusive` (`+d -> -d`) and the
 /// outermost drop automatically releases the exclusive writer state.
 struct SrwGuard;
 
 impl SrwGuard {
+    /// Non-blocking shared acquisition from `TLS_SRW_DEPTH == 0` (used by the
+    /// `acquire_striped_locks` pre-probe so it never blocks while holding a stripe CS).
+    #[inline(always)]
+    fn try_acquire_shared_fast() -> Option<Self> {
+        debug_assert_eq!(TLS_SRW_DEPTH.with(Cell::get), 0);
+        let mode = try_acquire_shared_unlocked();
+        if mode != READ_MODE_NONE {
+            TLS_READ_MODE.with(|c| c.set(mode));
+            TLS_SRW_DEPTH.with(|c| c.set(1));
+            Some(Self)
+        } else {
+            None
+        }
+    }
+
     #[inline(always)]
     fn acquire(exclusive: bool) -> Self {
         let prev = TLS_SRW_DEPTH.with(Cell::get);
@@ -564,7 +821,7 @@ impl SrwGuard {
                 return Self;
             }
             enter_exclusive_from_unlocked(false);
-            TLS_FAST_READ.with(|c| c.set(false));
+            TLS_READ_MODE.with(|c| c.set(READ_MODE_NONE));
             TLS_SRW_DEPTH.with(|c| c.set(-1));
             inc_excl_calls();
             Self
@@ -574,21 +831,13 @@ impl SrwGuard {
                 TLS_SRW_DEPTH.with(|c| c.set(next));
                 return Self;
             }
-            if try_acquire_fast_read() {
-                TLS_FAST_READ.with(|c| c.set(true));
-                TLS_SRW_DEPTH.with(|c| c.set(1));
-                return Self;
-            }
-            let srw = SWISSTABLE_SRW.0.get();
-            // SAFETY: initialized once via `init_locks()`.
-            unsafe {
-                if !TryAcquireSRWLockShared(srw) {
-                    let _wait = larp_tracy::zone!("lock wait: FWPOOL_SRW_SHARED");
-                    inc_waits();
-                    AcquireSRWLockShared(srw);
-                }
-            }
-            TLS_FAST_READ.with(|c| c.set(false));
+            let mode = try_acquire_shared_unlocked();
+            let mode = if mode != READ_MODE_NONE {
+                mode
+            } else {
+                acquire_shared_slow()
+            };
+            TLS_READ_MODE.with(|c| c.set(mode));
             TLS_SRW_DEPTH.with(|c| c.set(1));
             Self
         }
@@ -604,12 +853,7 @@ impl SrwGuard {
         debug_assert!(cur > 0, "fwpool: upgrade_shared_to_exclusive without shared hold");
         WRITER.upgrade_waiters.fetch_add(1, Ordering::SeqCst);
         wake_all_stripe_waiters();
-        if TLS_FAST_READ.with(|c| c.replace(false)) {
-            release_fast_read();
-        } else {
-            // SAFETY: current thread holds `SWISSTABLE_SRW` shared exactly once.
-            unsafe { ReleaseSRWLockShared(SWISSTABLE_SRW.0.get()) };
-        }
+        release_current_shared();
         enter_exclusive_from_unlocked(true);
         if WRITER.upgrade_waiters.fetch_sub(1, Ordering::AcqRel) == 1 {
             wake_all_u32(&WRITER.upgrade_waiters);
@@ -626,12 +870,7 @@ impl SrwGuard {
         let saved = TLS_SRW_DEPTH.with(Cell::get);
         debug_assert!(saved > 1);
         TLS_SRW_DEPTH.with(|c| c.set(0));
-        if TLS_FAST_READ.with(|c| c.replace(false)) {
-            release_fast_read();
-        } else {
-            // SAFETY: matches this thread's single `AcquireSRWLockShared`.
-            unsafe { ReleaseSRWLockShared(SWISSTABLE_SRW.0.get()) };
-        }
+        release_current_shared();
         wait_while_nonzero_u32(&WRITER.upgrade_waiters);
         let guard = Self::acquire(false);
         std::mem::forget(guard);
@@ -647,19 +886,12 @@ impl Drop for SrwGuard {
             TLS_SRW_DEPTH.with(|c| c.set(cur - 1));
         } else if cur == 1 {
             TLS_SRW_DEPTH.with(|c| c.set(0));
-            if TLS_FAST_READ.with(|c| c.replace(false)) {
-                release_fast_read();
-            } else {
-                // SAFETY: matches `AcquireSRWLockShared`.
-                unsafe { ReleaseSRWLockShared(SWISSTABLE_SRW.0.get()) };
-            }
+            release_current_shared();
         } else if cur < -1 {
             TLS_SRW_DEPTH.with(|c| c.set(cur + 1));
         } else if cur == -1 {
             TLS_SRW_DEPTH.with(|c| c.set(0));
-            WRITER.active.store(0, Ordering::Release);
-            // SAFETY: matches `AcquireSRWLockExclusive`.
-            unsafe { ReleaseSRWLockExclusive(SWISSTABLE_SRW.0.get()) };
+            release_exclusive();
         }
     }
 }
@@ -712,6 +944,25 @@ unsafe fn slot_bit_is_clear(bitset_slot: usize, slot_idx: u32) -> bool {
     // as its very first memory access after loading `rax = [FWPOOL_BITSET_SLOT_RVA]`.
     let word = unsafe { (&*(bitset_ptr as *const AtomicU32).add(word_idx)).load(Ordering::Acquire) };
     (word & bit_mask) == 0
+}
+
+/// Lock-free pre-check matching `RVA 0x0524_79B1` (`mov edi, [rbp + 0x38]`) and
+/// `RVA 0x0524_7ACF` (`cmp dword ptr [rbp + 0x14], 0`): when BOTH `load_count`
+/// and `tracked_count` are `0`, `orig(slot_idx)` skips Loop 1 and Loop 2, writes
+/// `0` back to `[rbp + 0x38]`, and returns immediately with zero side effects.
+#[inline(always)]
+unsafe fn slot_is_zero_work(desc_base: usize, slot_idx: u32) -> bool {
+    if desc_base == 0 {
+        return false;
+    }
+    let desc = desc_base + (slot_idx as usize) * FWPOOL_DESC_STRIDE;
+    let load_atom = (desc + FWPOOL_DESC_LOAD_COUNT_OFF) as *const AtomicU32;
+    let tracked_atom = (desc + FWPOOL_DESC_TRACKED_COUNT_OFF) as *const AtomicU32;
+    // SAFETY: `orig(slot_idx)` unconditionally reads both aligned `u32` fields
+    // for every dirty slot.
+    unsafe {
+        (*load_atom).load(Ordering::Acquire) == 0 && (*tracked_atom).load(Ordering::Acquire) == 0
+    }
 }
 
 /// Checks whether any tracked handle in `[rbp + 0x18][0..count]` has `refcount == 0`
@@ -785,15 +1036,25 @@ fn build_atomic_bitset_or_stub(write_slot_addr: usize) -> [u8; 19] {
     stub
 }
 
-/// Acquires `SWISSTABLE_SRW` + `POOL_STRIPES[slot_idx & 63]` for `slot_idx`.
-/// Returns `None` if `bitset_slot` became clear once the stripe CS is acquired.
+/// RAII guard preserving reverse-order unlock: `_cs` (stripe) always drops
+/// before `_srw` (global SwissTable RWLock).
+struct StripedLockGuard {
+    _cs: CsLeaveGuard,
+    _srw: SrwGuard,
+}
+
+/// Acquires the distributed SwissTable RWLock + `POOL_STRIPES[slot_idx & 255]`
+/// for `slot_idx`. Returns `None` if `bitset_slot` became clear once the stripe
+/// CS is acquired.
 ///
-/// Lock hierarchy: `SWISSTABLE_SRW` -> `POOL_STRIPES[slot_idx & 63]`.
-/// When `slot_has_unloads` is true on a top-level `Shared` hold (`depth == 1`),
-/// drops CS + Shared SRW in reverse order and retries `Exclusive`. When true on
-/// a re-entrant `Shared` hold (`depth > 1`), upgrades `Shared -> Exclusive` in
-/// place while `FWPOOL_UPGRADE_WAITERS` causes contended outer callers waiting
-/// on `TryEnterCriticalSection` to yield `SWISSTABLE_SRW` and avoid deadlock.
+/// Lock hierarchy: `RWLock` -> `POOL_STRIPES[slot_idx & 255]`.
+/// Top-level callers (`TLS_SRW_DEPTH == 0`) first run a non-blocking
+/// `TryEnterCriticalSection` pre-probe so unloading slots request `Exclusive`
+/// directly on the first acquisition (eliminating the `Shared -> drop -> Excl`
+/// double-wait convoy) and non-unloading slots complete in one wait-free step.
+/// Re-entrant `Shared` holds (`depth > 1`) upgrade `Shared -> Exclusive` in
+/// place while `WRITER.upgrade_waiters` causes contended outer callers waiting
+/// on `TryEnterCriticalSection` to yield Shared and avoid deadlock.
 #[inline(always)]
 unsafe fn acquire_striped_locks(
     slot_idx: u32,
@@ -801,9 +1062,42 @@ unsafe fn acquire_striped_locks(
     bitset_slot: usize,
     desc_base: usize,
     refcount_slot: usize,
-) -> Option<(SrwGuard, CsLeaveGuard)> {
+) -> Option<StripedLockGuard> {
     let lock = stripe.cs.get();
     let mut need_excl = false;
+    if TLS_SRW_DEPTH.with(Cell::get) == 0 && WRITER.upgrade_waiters.load(Ordering::Acquire) == 0 {
+        // SAFETY: `lock` initialized once before detour; non-blocking `TryEnter`
+        // never waits, so probing before acquiring the global RWLock cannot deadlock.
+        if unsafe { TryEnterCriticalSection(lock) } != 0 {
+            let cs_guard = CsLeaveGuard(stripe);
+            if unsafe { slot_bit_is_clear(bitset_slot, slot_idx) } {
+                inc_skipped();
+                return None;
+            }
+            let seq_before = WRITER.release_seq.load(Ordering::Acquire);
+            let has_unloads = unsafe { slot_has_unloads(desc_base, refcount_slot, slot_idx) };
+            if !has_unloads
+                && let Some(srw_guard) = SrwGuard::try_acquire_shared_fast()
+            {
+                if WRITER.release_seq.load(Ordering::Acquire) == seq_before
+                    || !unsafe { slot_has_unloads(desc_base, refcount_slot, slot_idx) }
+                {
+                    return Some(StripedLockGuard {
+                        _cs: cs_guard,
+                        _srw: srw_guard,
+                    });
+                }
+                drop(cs_guard);
+                drop(srw_guard);
+                need_excl = true;
+            } else {
+                // Drop `cs_guard` before any blocking lock wait to preserve strict
+                // `RWLock -> stripe CS` hierarchy.
+                drop(cs_guard);
+                need_excl = has_unloads;
+            }
+        }
+    }
     'acquire: loop {
         if TLS_SRW_DEPTH.with(Cell::get) == 0 && WRITER.upgrade_waiters.load(Ordering::Acquire) != 0 {
             wait_while_nonzero_u32(&WRITER.upgrade_waiters);
@@ -867,7 +1161,10 @@ unsafe fn acquire_striped_locks(
             // Loop 2 deletions cannot run under Shared (kept Exclusive until outermost drop).
             SrwGuard::upgrade_shared_to_exclusive();
         }
-        return Some((srw_guard, cs_guard));
+        return Some(StripedLockGuard {
+            _cs: cs_guard,
+            _srw: srw_guard,
+        });
     }
 }
 
@@ -884,8 +1181,14 @@ unsafe extern "C" fn guarded_fw_pool_worker(slot_idx: u32) {
 
     if striped {
         let desc_base = FWPOOL_DESC_BASE.load(Ordering::Acquire);
+        if FWPOOL_LOAD_COUNT_OK.load(Ordering::Acquire)
+            && unsafe { slot_is_zero_work(desc_base, slot_idx) }
+        {
+            inc_skipped();
+            return;
+        }
         let refcount_slot = FWPOOL_REFCOUNT_SLOT.load(Ordering::Acquire);
-        let Some((_srw_guard, _cs_guard)) =
+        let Some(_guards) =
             (unsafe { acquire_striped_locks(slot_idx, stripe, bitset_slot, desc_base, refcount_slot) })
         else {
             return;
@@ -977,8 +1280,8 @@ pub unsafe fn install(
     }
     init_locks();
 
-    // Arm 64-way `slot_idx & 63` striping + concurrent SwissTable SRWLock when both
-    // the pool-descriptor base LEA (`0x524_799A`) and bitset `or` (`0x524_7E56`) match.
+    // Arm 256-way `slot_idx & 255` striping + adaptive distributed SwissTable RWLock
+    // when both the pool-descriptor base LEA (`0x524_799A`) and bitset `or` (`0x524_7E56`) match.
     let desc_ok = FWPOOL_DESC_LEA_RVA + FWPOOL_DESC_LEA_INSN.len() <= image_size && unsafe {
         std::slice::from_raw_parts(
             resolve_rva(base, FWPOOL_DESC_LEA_RVA) as *const u8,
@@ -997,6 +1300,21 @@ pub unsafe fn install(
             FWPOOL_REFCOUNT_LOAD_INSN.len(),
         ) == FWPOOL_REFCOUNT_LOAD_INSN
     };
+    let load_count_rva = FWPOOL_DESC_LEA_RVA + FWPOOL_LOAD_COUNT_REL;
+    let tracked_cmp_rva = FWPOOL_DESC_LEA_RVA + FWPOOL_TRACKED_CMP_REL;
+    let zero_work_ok = desc_ok
+        && load_count_rva + FWPOOL_LOAD_COUNT_INSN.len() <= image_size
+        && tracked_cmp_rva + FWPOOL_TRACKED_CMP_INSN.len() <= image_size
+        && unsafe {
+            std::slice::from_raw_parts(
+                resolve_rva(base, load_count_rva) as *const u8,
+                FWPOOL_LOAD_COUNT_INSN.len(),
+            ) == FWPOOL_LOAD_COUNT_INSN
+                && std::slice::from_raw_parts(
+                    resolve_rva(base, tracked_cmp_rva) as *const u8,
+                    FWPOOL_TRACKED_CMP_INSN.len(),
+                ) == FWPOOL_TRACKED_CMP_INSN
+        };
     if desc_ok && or_ok {
         let stub = build_atomic_bitset_or_stub(resolve_rva(base, FWPOOL_BITSET_WRITE_SLOT_RVA));
         // SAFETY: exact 11-byte instruction sequence verified above; no title thread running yet.
@@ -1016,20 +1334,24 @@ pub unsafe fn install(
                 };
                 FWPOOL_DESC_BASE.store(desc_base_addr, Ordering::Release);
                 FWPOOL_REFCOUNT_SLOT.store(refcount_slot_addr, Ordering::Release);
+                FWPOOL_LOAD_COUNT_OK.store(zero_work_ok, Ordering::Release);
                 FWPOOL_STRIPED.store(true, Ordering::Release);
                 tracing::info!(
                     stripes = STRIPE_COUNT,
+                    zero_work_ok,
                     desc_base = format_args!("{desc_base_addr:#x}"),
                     refcount_slot = format_args!("{refcount_slot_addr:#x}"),
-                    "fwpool: 64-way striped CS + refcount-exact concurrent SwissTable SRWLock + atomic bitset OR armed"
+                    "fwpool: 256-way striped CS + adaptive distributed SwissTable RWLock + atomic bitset OR armed"
                 );
             }
             Err(e) => {
+                FWPOOL_LOAD_COUNT_OK.store(false, Ordering::Release);
                 FWPOOL_STRIPED.store(false, Ordering::Release);
                 tracing::warn!(error = %e, "fwpool: atomic bitset OR patch failed; falling back to single CS");
             }
         }
     } else {
+        FWPOOL_LOAD_COUNT_OK.store(false, Ordering::Release);
         FWPOOL_STRIPED.store(false, Ordering::Release);
     }
 
@@ -1290,20 +1612,37 @@ mod tests {
         assert_eq!(WRITER.upgrade_waiters.load(Ordering::Acquire), 0);
         assert_eq!(pair_a.load(Ordering::Acquire), pair_b.load(Ordering::Acquire));
 
-        // Verify overflow fallback to `SWISSTABLE_SRW` when every slot is occupied.
+        // Verify overflow fallback to `WRITER.overflow_readers` when every slot is occupied,
+        // including writer drain & `WaitOnAddress` wakeup across overflow readers.
         let mut locked_indices = Vec::new();
         for (i, slot) in READER_SLOTS.iter().enumerate() {
             if slot.claimed.compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
                 locked_indices.push(i);
             }
         }
-        std::thread::spawn(|| {
+        let ov_entered = Arc::new(Barrier::new(2));
+        let ov_entered_2 = Arc::clone(&ov_entered);
+        let ov_reader = std::thread::spawn(move || {
             let _g = SrwGuard::acquire(false);
-            assert!(!TLS_FAST_READ.with(Cell::get), "overflow thread must use SRWLOCK fallback");
+            assert_eq!(
+                TLS_READ_MODE.with(Cell::get),
+                READ_MODE_OVERFLOW,
+                "overflow thread must use atomic overflow reader fallback"
+            );
             assert_eq!(TLS_READER_SLOT.with(Cell::get), SLOT_OVERFLOW);
-        })
-        .join()
-        .unwrap();
+            ov_entered_2.wait();
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        });
+        ov_entered.wait();
+        {
+            // Writer must drain the active overflow reader cleanly before returning.
+            let _w = SrwGuard::acquire(true);
+            assert_eq!(
+                WRITER.overflow_readers.load(Ordering::Acquire) & OVERFLOW_COUNT_MASK,
+                0
+            );
+        }
+        ov_reader.join().unwrap();
         for i in locked_indices {
             READER_SLOTS[i].claimed.store(false, Ordering::Release);
         }
@@ -1313,13 +1652,104 @@ mod tests {
         for _ in 0..8 {
             std::thread::spawn(|| {
                 let _g = SrwGuard::acquire(false);
-                assert!(TLS_FAST_READ.with(Cell::get));
+                assert_eq!(TLS_READ_MODE.with(Cell::get), READ_MODE_FAST);
             })
             .join()
             .unwrap();
         }
         let after_claimed = READER_SLOTS.iter().filter(|s| s.claimed.load(Ordering::Acquire)).count();
         assert_eq!(before_claimed, after_claimed, "exited threads must release their reader slots");
+        assert_eq!(WAITS.writer_waiters.load(Ordering::Acquire), 0);
+        assert_eq!(WAITS.reader_waiters.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn zero_work_precheck_and_direct_excl_preprobe_behave_accurately() {
+        let _serial = TEST_SRW_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        init_locks();
+        assert_eq!(STRIPE_COUNT, 256);
+        assert_eq!(std::mem::size_of::<WaitQueues>(), 64);
+
+        let mut descs = vec![0u8; FWPOOL_DESC_STRIDE * 4];
+        let handles_unload: [u32; 1] = [0];
+        let refcounts: [u16; 1] = [0];
+        let refcount_slot = AtomicUsize::new(refcounts.as_ptr() as usize);
+        let ref_slot_addr = &refcount_slot as *const AtomicUsize as usize;
+
+        // Slot 0: load_count == 0 && tracked_count == 0 -> zero work.
+        // Slot 1: load_count == 3, tracked_count == 0 -> has work (Loop 1 only, Shared).
+        let s1 = FWPOOL_DESC_STRIDE;
+        descs[s1 + FWPOOL_DESC_LOAD_COUNT_OFF..s1 + FWPOOL_DESC_LOAD_COUNT_OFF + 4]
+            .copy_from_slice(&3u32.to_le_bytes());
+
+        // Slot 2: load_count == 0, tracked_count == 1 with refcount == 0 -> has work (Loop 2, Exclusive).
+        let s2 = FWPOOL_DESC_STRIDE * 2;
+        descs[s2 + FWPOOL_DESC_TRACKED_COUNT_OFF..s2 + FWPOOL_DESC_TRACKED_COUNT_OFF + 4]
+            .copy_from_slice(&1u32.to_le_bytes());
+        descs[s2 + FWPOOL_DESC_TRACKED_PTR_OFF..s2 + FWPOOL_DESC_TRACKED_PTR_OFF + 8]
+            .copy_from_slice(&(handles_unload.as_ptr() as usize).to_le_bytes());
+
+        let base = descs.as_ptr() as usize;
+        unsafe {
+            assert!(slot_is_zero_work(base, 0));
+            assert!(!slot_is_zero_work(base, 1));
+            assert!(!slot_is_zero_work(base, 2));
+            assert!(!slot_is_zero_work(0, 0));
+
+            // Pre-probe on slot 1 takes fast Shared in 1 shot.
+            {
+                let _g = acquire_striped_locks(1, stripe_entry(1, true), 0, base, ref_slot_addr)
+                    .expect("slot 1 shared");
+                assert_eq!(TLS_SRW_DEPTH.with(Cell::get), 1);
+                assert_eq!(TLS_READ_MODE.with(Cell::get), READ_MODE_FAST);
+            }
+            assert_eq!(TLS_SRW_DEPTH.with(Cell::get), 0);
+
+            // Pre-probe on slot 2 goes directly to Exclusive (depth == -1) without double-waiting!
+            {
+                let _g = acquire_striped_locks(2, stripe_entry(2, true), 0, base, ref_slot_addr)
+                    .expect("slot 2 exclusive");
+                assert_eq!(TLS_SRW_DEPTH.with(Cell::get), -1);
+                assert_eq!(TLS_READ_MODE.with(Cell::get), READ_MODE_NONE);
+            }
+            assert_eq!(TLS_SRW_DEPTH.with(Cell::get), 0);
+        }
+    }
+
+    #[test]
+    fn wait_on_address_rwlock_wakes_queued_writers_and_readers_under_heavy_hold() {
+        use std::sync::{Arc, Barrier};
+
+        let _serial = TEST_SRW_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        init_locks();
+
+        // Hold Exclusive long enough to force both readers and sibling writers past
+        // adaptive spin into `WaitOnAddress` parking, verifying zero lost wakeups.
+        let started = Arc::new(Barrier::new(5));
+        let done = Arc::new(AtomicU32::new(0));
+        let main_excl = SrwGuard::acquire(true);
+
+        let mut handles = Vec::new();
+        for i in 0..4 {
+            let b = Arc::clone(&started);
+            let d = Arc::clone(&done);
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                let _g = SrwGuard::acquire(i < 2);
+                d.fetch_add(1, Ordering::AcqRel);
+            }));
+        }
+        started.wait();
+        std::thread::sleep(std::time::Duration::from_millis(3));
+        drop(main_excl);
+
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(done.load(Ordering::Acquire), 4);
+        assert_eq!(WRITER.active.load(Ordering::Acquire), 0);
+        assert_eq!(WAITS.writer_waiters.load(Ordering::Acquire), 0);
+        assert_eq!(WAITS.reader_waiters.load(Ordering::Acquire), 0);
     }
 
     #[test]

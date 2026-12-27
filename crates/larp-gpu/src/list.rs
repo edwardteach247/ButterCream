@@ -326,6 +326,12 @@ struct List {
     /// Lazily allocated snapshot arena for barrier-only `DIRECT` lists (reused
     /// across `Reset()` to skip native D3D12 `Reset()` + `Close()`).
     pending_barriers: Option<Box<crate::barriers::PendingBarriers>>,
+    /// Deferred unwaited CPU-side bottom-of-pipe writes recorded before any
+    /// `HostList` was opened (`write32`/`write64`/`ResolveQueryData`). Coalesced
+    /// onto an adjacent `Ready` host in `detach`/`detach_parts` (or drained in
+    /// `materialize_host_mut` if GPU work runs), avoiding D3D12 `Reset()`/`Close()`
+    /// on write-only and barrier+write lists.
+    pending_writes: Vec<(u64, Written, u8)>,
 }
 
 impl Drop for List {
@@ -1044,6 +1050,16 @@ fn has_pending_barriers(list: &List) -> bool {
 }
 
 #[inline(always)]
+fn has_pending_writes(list: &List) -> bool {
+    !list.pending_writes.is_empty()
+}
+
+#[inline(always)]
+fn has_pending_work(list: &List) -> bool {
+    has_pending_barriers(list) || has_pending_writes(list)
+}
+
+#[inline(always)]
 fn can_defer_barriers(list: &List) -> bool {
     !cfg!(feature = "diagnostics")
         && list.host.is_none()
@@ -1057,11 +1073,26 @@ fn can_defer_barriers(list: &List) -> bool {
         && !crate::cardzones::active()
 }
 
+#[inline(always)]
+fn can_defer_writes(list: &List) -> bool {
+    !cfg!(feature = "diagnostics")
+        && list.host.is_none()
+        && !list.split_active
+        && list.gate.is_empty()
+        && !list.has_uploads.load(std::sync::atomic::Ordering::Relaxed)
+        && list.syncs.load(std::sync::atomic::Ordering::Relaxed) == 0
+        && defer_list_open()
+        && crate::host::late()
+        && crate::host::host_is_ready()
+        && !crate::host::dred_on()
+        && !crate::cardzones::active()
+}
+
 /// Fail-closed materialization for a closed title list that still holds deferred
-/// `pending_barriers` (e.g. `host_lists_of` or repeat-sync/split edge cases).
+/// `pending_barriers` or `pending_writes` (e.g. `host_lists_of` or repeat-sync edge cases).
 #[cold]
 fn materialize_closed_pending(list: &mut List) {
-    if list.host.is_none() && has_pending_barriers(list) {
+    if list.host.is_none() && has_pending_work(list) {
         materialize_host_mut(list);
         if let Some(host) = list.host.as_deref() {
             host.close_title();
@@ -1070,8 +1101,8 @@ fn materialize_closed_pending(list: &mut List) {
 }
 
 /// Lazily materializes an open `HostList` on `list` on first recording call,
-/// draining and replaying any deferred `pending_barriers` in exact FIFO order
-/// before the caller records its command.
+/// draining and replaying any deferred `pending_barriers` and `pending_writes`
+/// in exact FIFO order before the caller records its command.
 #[cold]
 fn materialize_host_mut(list: &mut List) {
     if let Some(fresh) = fresh_list(crate::queues::title_allocator_kind(list.kind)) {
@@ -1086,6 +1117,11 @@ fn materialize_host_mut(list: &mut List) {
         {
             pending.replay_onto(&fresh);
             pending.clear();
+        }
+        if !list.pending_writes.is_empty() {
+            for (address, what, bytes) in list.pending_writes.drain(..) {
+                defer_write_on(&fresh, address, what, usize::from(bytes));
+            }
         }
         list.host = Some(fresh);
     }
@@ -1137,7 +1173,7 @@ pub(crate) fn host_lists_of<'a>(this: This) -> Vec<&'a crate::host::HostList> {
     // into it.
     let list = unsafe { &mut *this.cast_mut().cast::<List>() };
     resolve_pending_parts(list);
-    if list.host.is_none() && has_pending_barriers(list) {
+    if list.host.is_none() && has_pending_work(list) {
         materialize_closed_pending(list);
     }
     list.earlier.iter().filter_map(Part::ready_host).chain(list.host.as_deref()).collect()
@@ -1186,7 +1222,7 @@ pub(crate) fn has_any_host_lists(this: This) -> bool {
     }
     // SAFETY: closed title command list passed to `ExecuteCommandLists`.
     let list = unsafe { &*this.cast::<List>() };
-    !list.earlier.is_empty() || list.host.is_some() || has_pending_barriers(list)
+    !list.earlier.is_empty() || list.host.is_some() || has_pending_work(list)
 }
 
 struct PendingDetached {
@@ -1646,10 +1682,25 @@ impl IdleBytes for Idle {
 
 const IDLE_SHARDS: usize = 4;
 
+/// Cache-line-padded sharded pool slot carrying an atomic length mirror so
+/// consumers skip empty shards with zero mutex acquisitions.
 #[repr(align(64))]
-struct CachePadded<T>(T);
+struct PoolShard<T> {
+    len: std::sync::atomic::AtomicUsize,
+    inner: std::sync::Mutex<T>,
+}
+
+impl<T> PoolShard<T> {
+    const fn new(val: T) -> Self {
+        Self {
+            len: std::sync::atomic::AtomicUsize::new(0),
+            inner: std::sync::Mutex::new(val),
+        }
+    }
+}
 
 static NEXT_SHARD: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static LAND_SHARD_RR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 #[inline]
 fn thread_shard() -> usize {
@@ -1664,8 +1715,8 @@ fn thread_shard() -> usize {
 /// Host lists that have run, given back (`crate::host::HostList::release`:
 /// closed, holding no allocator), bucketed by allocator kind (`DIRECT`, `COPY`, `COMPUTE`)
 /// and sharded across [`IDLE_SHARDS`] cacheline-padded pools for parallel land/record access.
-static IDLE: [[CachePadded<std::sync::Mutex<(Vec<Idle>, u64)>>; IDLE_SHARDS]; 3] =
-    [const { [const { CachePadded(std::sync::Mutex::new((Vec::new(), 0))) }; IDLE_SHARDS] }; 3];
+static IDLE: [[PoolShard<(Vec<Idle>, u64)>; IDLE_SHARDS]; 3] =
+    [const { [const { PoolShard::new((Vec::new(), 0)) }; IDLE_SHARDS] }; 3];
 static IDLE_COUNT: [std::sync::atomic::AtomicUsize; 3] =
     [const { std::sync::atomic::AtomicUsize::new(0) }; 3];
 static IDLE_BYTES: [std::sync::atomic::AtomicU64; 3] =
@@ -1767,15 +1818,95 @@ impl SpareStates {
     }
 }
 
-static SPARE_STATES: [CachePadded<std::sync::Mutex<SpareStates>>; IDLE_SHARDS] =
+static SPARE_STATES: [PoolShard<SpareStates>; IDLE_SHARDS] =
     [const {
-        CachePadded(std::sync::Mutex::new(SpareStates {
+        PoolShard::new(SpareStates {
             states: Vec::new(),
             bytes: 0,
-        }))
+        })
     }; IDLE_SHARDS];
 static SPARE_STATES_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static SPARE_STATES_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Atomically reserves up to `want` global count slots in ONE CAS loop.
+#[inline]
+fn reserve_count_batch(
+    count: &std::sync::atomic::AtomicUsize,
+    want: usize,
+    max_count: usize,
+) -> usize {
+    use std::sync::atomic::Ordering::{AcqRel, Relaxed};
+    if want == 0 {
+        return 0;
+    }
+    let mut c = count.load(Relaxed);
+    loop {
+        if c >= max_count {
+            return 0;
+        }
+        let take = want.min(max_count - c);
+        match count.compare_exchange_weak(c, c + take, AcqRel, Relaxed) {
+            Ok(_) => return take,
+            Err(actual) => c = actual,
+        }
+    }
+}
+
+#[inline]
+fn try_reserve_bytes_u64(
+    total_bytes: &std::sync::atomic::AtomicU64,
+    add_bytes: u64,
+    max_bytes: u64,
+) -> bool {
+    use std::sync::atomic::Ordering::{AcqRel, Relaxed};
+    if add_bytes == 0 {
+        return true;
+    }
+    if add_bytes > max_bytes {
+        return false;
+    }
+    let mut b = total_bytes.load(Relaxed);
+    loop {
+        let Some(next) = b.checked_add(add_bytes) else {
+            return false;
+        };
+        if next > max_bytes {
+            return false;
+        }
+        match total_bytes.compare_exchange_weak(b, next, AcqRel, Relaxed) {
+            Ok(_) => return true,
+            Err(actual) => b = actual,
+        }
+    }
+}
+
+#[inline]
+fn try_reserve_bytes_usize(
+    total_bytes: &std::sync::atomic::AtomicUsize,
+    add_bytes: usize,
+    max_bytes: usize,
+) -> bool {
+    use std::sync::atomic::Ordering::{AcqRel, Relaxed};
+    if add_bytes == 0 {
+        return true;
+    }
+    if add_bytes > max_bytes {
+        return false;
+    }
+    let mut b = total_bytes.load(Relaxed);
+    loop {
+        let Some(next) = b.checked_add(add_bytes) else {
+            return false;
+        };
+        if next > max_bytes {
+            return false;
+        }
+        match total_bytes.compare_exchange_weak(b, next, AcqRel, Relaxed) {
+            Ok(_) => return true,
+            Err(actual) => b = actual,
+        }
+    }
+}
 
 #[inline]
 fn try_reserve_u64(
@@ -1785,36 +1916,13 @@ fn try_reserve_u64(
     max_count: usize,
     max_bytes: u64,
 ) -> bool {
-    use std::sync::atomic::Ordering::{AcqRel, Relaxed};
-    if add_bytes > max_bytes {
+    use std::sync::atomic::Ordering::AcqRel;
+    if add_bytes > max_bytes || reserve_count_batch(count, 1, max_count) == 0 {
         return false;
     }
-    let mut c = count.load(Relaxed);
-    loop {
-        if c >= max_count {
-            return false;
-        }
-        match count.compare_exchange_weak(c, c + 1, AcqRel, Relaxed) {
-            Ok(_) => break,
-            Err(actual) => c = actual,
-        }
-    }
-    if add_bytes > 0 {
-        let mut b = total_bytes.load(Relaxed);
-        loop {
-            let Some(next) = b.checked_add(add_bytes) else {
-                count.fetch_sub(1, AcqRel);
-                return false;
-            };
-            if next > max_bytes {
-                count.fetch_sub(1, AcqRel);
-                return false;
-            }
-            match total_bytes.compare_exchange_weak(b, next, AcqRel, Relaxed) {
-                Ok(_) => break,
-                Err(actual) => b = actual,
-            }
-        }
+    if !try_reserve_bytes_u64(total_bytes, add_bytes, max_bytes) {
+        count.fetch_sub(1, AcqRel);
+        return false;
     }
     true
 }
@@ -1828,48 +1936,35 @@ fn try_reserve_usize(
     max_count: usize,
     max_bytes: usize,
 ) -> bool {
-    use std::sync::atomic::Ordering::{AcqRel, Relaxed};
-    if add_bytes > max_single_bytes || add_bytes > max_bytes {
+    use std::sync::atomic::Ordering::AcqRel;
+    if add_bytes > max_single_bytes
+        || add_bytes > max_bytes
+        || reserve_count_batch(count, 1, max_count) == 0
+    {
         return false;
     }
-    let mut c = count.load(Relaxed);
-    loop {
-        if c >= max_count {
-            return false;
-        }
-        match count.compare_exchange_weak(c, c + 1, AcqRel, Relaxed) {
-            Ok(_) => break,
-            Err(actual) => c = actual,
-        }
-    }
-    if add_bytes > 0 {
-        let mut b = total_bytes.load(Relaxed);
-        loop {
-            let Some(next) = b.checked_add(add_bytes) else {
-                count.fetch_sub(1, AcqRel);
-                return false;
-            };
-            if next > max_bytes {
-                count.fetch_sub(1, AcqRel);
-                return false;
-            }
-            match total_bytes.compare_exchange_weak(b, next, AcqRel, Relaxed) {
-                Ok(_) => break,
-                Err(actual) => b = actual,
-            }
-        }
+    if !try_reserve_bytes_usize(total_bytes, add_bytes, max_bytes) {
+        count.fetch_sub(1, AcqRel);
+        return false;
     }
     true
 }
 
 fn pop_spare_state_shard(
-    shards: &[CachePadded<std::sync::Mutex<SpareStates>>; IDLE_SHARDS],
+    shards: &[PoolShard<SpareStates>; IDLE_SHARDS],
     count: &std::sync::atomic::AtomicUsize,
     total_bytes: &std::sync::atomic::AtomicUsize,
     shard: usize,
 ) -> Option<Box<crate::draw::State>> {
-    let mut spare = shards[shard].0.lock().unwrap_or_else(|e| e.into_inner());
+    if shards[shard].len.load(std::sync::atomic::Ordering::Acquire) == 0 {
+        return None;
+    }
+    let mut spare = shards[shard].inner.lock().unwrap_or_else(|e| e.into_inner());
     let (state, bytes) = spare.take_with_bytes()?;
+    shards[shard]
+        .len
+        .store(spare.states.len(), std::sync::atomic::Ordering::Release);
+    drop(spare);
     if bytes > 0 {
         total_bytes.fetch_sub(bytes, std::sync::atomic::Ordering::AcqRel);
     }
@@ -1878,7 +1973,7 @@ fn pop_spare_state_shard(
 }
 
 fn take_spare_state_from(
-    shards: &[CachePadded<std::sync::Mutex<SpareStates>>; IDLE_SHARDS],
+    shards: &[PoolShard<SpareStates>; IDLE_SHARDS],
     count: &std::sync::atomic::AtomicUsize,
     total_bytes: &std::sync::atomic::AtomicUsize,
     shard: usize,
@@ -1900,7 +1995,7 @@ fn take_spare_state_from(
 
 #[allow(clippy::too_many_arguments)]
 fn keep_spare_states_into(
-    shards: &[CachePadded<std::sync::Mutex<SpareStates>>; IDLE_SHARDS],
+    shards: &[PoolShard<SpareStates>; IDLE_SHARDS],
     count: &std::sync::atomic::AtomicUsize,
     total_bytes: &std::sync::atomic::AtomicUsize,
     shard: usize,
@@ -1913,27 +2008,82 @@ fn keep_spare_states_into(
     if sized.is_empty() {
         return rejected;
     }
-    let mut spare = shards[shard].0.lock().unwrap_or_else(|e| e.into_inner());
+    // Filter oversized states before reserving global count/bytes outside the shard lock.
+    let mut eligible = Vec::with_capacity(sized.len());
     for (state, bytes) in sized {
-        if try_reserve_usize(count, total_bytes, bytes, max_single_bytes, max_count, max_bytes) {
-            spare.push_reserved(state, bytes);
+        if bytes > max_single_bytes || bytes > max_bytes {
+            rejected.push(state);
         } else {
+            eligible.push((state, bytes));
+        }
+    }
+    if eligible.is_empty() {
+        return rejected;
+    }
+    let take = reserve_count_batch(count, eligible.len(), max_count);
+    if take == 0 {
+        rejected.extend(eligible.into_iter().map(|(s, _)| s));
+        return rejected;
+    }
+    for (s, _) in eligible.drain(take..) {
+        rejected.push(s);
+    }
+    let sum_bytes = eligible
+        .iter()
+        .fold(0usize, |acc, &(_, b)| acc.saturating_add(b));
+    if try_reserve_bytes_usize(total_bytes, sum_bytes, max_bytes) {
+        let mut spare = shards[shard].inner.lock().unwrap_or_else(|e| e.into_inner());
+        spare.bytes += sum_bytes;
+        spare.states.extend(eligible);
+        shards[shard]
+            .len
+            .store(spare.states.len(), std::sync::atomic::Ordering::Release);
+        return rejected;
+    }
+    // Near byte cap: reserve per-item and refund unused count slots cleanly.
+    let mut accepted = Vec::with_capacity(eligible.len());
+    let mut accepted_bytes = 0usize;
+    let mut unfit = 0usize;
+    for (state, bytes) in eligible {
+        if try_reserve_bytes_usize(total_bytes, bytes, max_bytes) {
+            accepted_bytes += bytes;
+            accepted.push((state, bytes));
+        } else {
+            unfit += 1;
             rejected.push(state);
         }
+    }
+    if unfit > 0 {
+        count.fetch_sub(unfit, std::sync::atomic::Ordering::AcqRel);
+    }
+    if !accepted.is_empty() {
+        let mut spare = shards[shard].inner.lock().unwrap_or_else(|e| e.into_inner());
+        spare.bytes += accepted_bytes;
+        spare.states.extend(accepted);
+        shards[shard]
+            .len
+            .store(spare.states.len(), std::sync::atomic::Ordering::Release);
     }
     rejected
 }
 
 fn pop_idle_shard_from<T: IdleBytes>(
-    shards: &[CachePadded<std::sync::Mutex<(Vec<T>, u64)>>; IDLE_SHARDS],
+    shards: &[PoolShard<(Vec<T>, u64)>; IDLE_SHARDS],
     count: &std::sync::atomic::AtomicUsize,
     total_bytes: &std::sync::atomic::AtomicU64,
     shard: usize,
 ) -> Option<T> {
-    let mut slot = shards[shard].0.lock().unwrap_or_else(|e| e.into_inner());
+    if shards[shard].len.load(std::sync::atomic::Ordering::Acquire) == 0 {
+        return None;
+    }
+    let mut slot = shards[shard].inner.lock().unwrap_or_else(|e| e.into_inner());
     let item = slot.0.pop()?;
     let bytes = item.idle_bytes();
     slot.1 -= bytes;
+    shards[shard]
+        .len
+        .store(slot.0.len(), std::sync::atomic::Ordering::Release);
+    drop(slot);
     if bytes > 0 {
         total_bytes.fetch_sub(bytes, std::sync::atomic::Ordering::AcqRel);
     }
@@ -1942,7 +2092,7 @@ fn pop_idle_shard_from<T: IdleBytes>(
 }
 
 fn take_idle_from<T: IdleBytes>(
-    shards: &[CachePadded<std::sync::Mutex<(Vec<T>, u64)>>; IDLE_SHARDS],
+    shards: &[PoolShard<(Vec<T>, u64)>; IDLE_SHARDS],
     count: &std::sync::atomic::AtomicUsize,
     total_bytes: &std::sync::atomic::AtomicU64,
     shard: usize,
@@ -1964,11 +2114,11 @@ fn take_idle_from<T: IdleBytes>(
 
 #[allow(clippy::too_many_arguments)]
 fn push_idle_batch_into<T: IdleBytes>(
-    shards: &[CachePadded<std::sync::Mutex<(Vec<T>, u64)>>; IDLE_SHARDS],
+    shards: &[PoolShard<(Vec<T>, u64)>; IDLE_SHARDS],
     count: &std::sync::atomic::AtomicUsize,
     total_bytes: &std::sync::atomic::AtomicU64,
     shard: usize,
-    items: Vec<T>,
+    mut items: Vec<T>,
     max_count: usize,
     max_bytes: u64,
     rejected: &mut Vec<T>,
@@ -1976,20 +2126,52 @@ fn push_idle_batch_into<T: IdleBytes>(
     if items.is_empty() {
         return;
     }
-    let mut slot = shards[shard].0.lock().unwrap_or_else(|e| e.into_inner());
+    let take = reserve_count_batch(count, items.len(), max_count);
+    if take == 0 {
+        rejected.extend(items);
+        return;
+    }
+    rejected.extend(items.drain(take..));
+    let sum_bytes = items
+        .iter()
+        .fold(0u64, |acc, item| acc.saturating_add(item.idle_bytes()));
+    if try_reserve_bytes_u64(total_bytes, sum_bytes, max_bytes) {
+        let mut slot = shards[shard].inner.lock().unwrap_or_else(|e| e.into_inner());
+        slot.0.extend(items);
+        slot.1 += sum_bytes;
+        shards[shard]
+            .len
+            .store(slot.0.len(), std::sync::atomic::Ordering::Release);
+        return;
+    }
+    let mut accepted = Vec::with_capacity(items.len());
+    let mut accepted_bytes = 0u64;
+    let mut unfit = 0usize;
     for item in items {
         let bytes = item.idle_bytes();
-        if try_reserve_u64(count, total_bytes, bytes, max_count, max_bytes) {
-            slot.0.push(item);
-            slot.1 += bytes;
+        if try_reserve_bytes_u64(total_bytes, bytes, max_bytes) {
+            accepted_bytes += bytes;
+            accepted.push(item);
         } else {
+            unfit += 1;
             rejected.push(item);
         }
+    }
+    if unfit > 0 {
+        count.fetch_sub(unfit, std::sync::atomic::Ordering::AcqRel);
+    }
+    if !accepted.is_empty() {
+        let mut slot = shards[shard].inner.lock().unwrap_or_else(|e| e.into_inner());
+        slot.0.extend(accepted);
+        slot.1 += accepted_bytes;
+        shards[shard]
+            .len
+            .store(slot.0.len(), std::sync::atomic::Ordering::Release);
     }
 }
 
 fn push_idle_one_into<T: IdleBytes>(
-    shards: &[CachePadded<std::sync::Mutex<(Vec<T>, u64)>>; IDLE_SHARDS],
+    shards: &[PoolShard<(Vec<T>, u64)>; IDLE_SHARDS],
     count: &std::sync::atomic::AtomicUsize,
     total_bytes: &std::sync::atomic::AtomicU64,
     shard: usize,
@@ -1998,19 +2180,21 @@ fn push_idle_one_into<T: IdleBytes>(
     max_bytes: u64,
 ) -> Result<(), T> {
     let bytes = item.idle_bytes();
-    let mut slot = shards[shard].0.lock().unwrap_or_else(|e| e.into_inner());
-    if try_reserve_u64(count, total_bytes, bytes, max_count, max_bytes) {
-        slot.0.push(item);
-        slot.1 += bytes;
-        Ok(())
-    } else {
-        Err(item)
+    if !try_reserve_u64(count, total_bytes, bytes, max_count, max_bytes) {
+        return Err(item);
     }
+    let mut slot = shards[shard].inner.lock().unwrap_or_else(|e| e.into_inner());
+    slot.0.push(item);
+    slot.1 += bytes;
+    shards[shard]
+        .len
+        .store(slot.0.len(), std::sync::atomic::Ordering::Release);
+    Ok(())
 }
 
 /// Takes a cleared draw state from [`SPARE_STATES`], trying this thread's shard
-/// first and round-robin stealing from sibling shards only when the global count
-/// is non-zero.
+/// first and round-robin stealing from non-empty sibling shards only when the
+/// global count is non-zero.
 fn take_spare_state() -> Option<Box<crate::draw::State>> {
     take_spare_state_from(
         &SPARE_STATES,
@@ -2025,53 +2209,116 @@ pub(crate) fn spare_state() -> Box<crate::draw::State> {
     take_spare_state().unwrap_or_default()
 }
 
-/// Keep only reasonably sized boxed states under a single shard mutex acquisition,
-/// enforcing global budgets atomically. Offloads rejected drops to `larp-reaper`.
-fn keep_spare_states(sized: Vec<(Box<crate::draw::State>, usize)>) {
-    let rejected = keep_spare_states_into(
-        &SPARE_STATES,
-        &SPARE_STATES_COUNT,
-        &SPARE_STATES_BYTES,
-        thread_shard(),
-        sized,
-        SPARE_STATE_BYTES_MOST,
-        SPARE_STATES_COUNT_MOST,
-        SPARE_STATES_BYTES_MOST,
-    );
+/// Distributes cleared boxed states across [`IDLE_SHARDS`] so `title: submits`
+/// and recording threads hit local shards without contending on shard 0.
+fn keep_spare_states(mut sized: Vec<(Box<crate::draw::State>, usize)>) {
+    if sized.is_empty() {
+        return;
+    }
+    let base = LAND_SHARD_RR.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % IDLE_SHARDS;
+    let mut rejected = Vec::new();
+    if sized.len() < IDLE_SHARDS * 2 {
+        rejected = keep_spare_states_into(
+            &SPARE_STATES,
+            &SPARE_STATES_COUNT,
+            &SPARE_STATES_BYTES,
+            base,
+            sized,
+            SPARE_STATE_BYTES_MOST,
+            SPARE_STATES_COUNT_MOST,
+            SPARE_STATES_BYTES_MOST,
+        );
+    } else {
+        let chunk = sized.len().div_ceil(IDLE_SHARDS);
+        for offset in 0..IDLE_SHARDS {
+            if sized.is_empty() {
+                break;
+            }
+            let take = chunk.min(sized.len());
+            let slice: Vec<_> = sized.drain(sized.len() - take..).collect();
+            let mut r = keep_spare_states_into(
+                &SPARE_STATES,
+                &SPARE_STATES_COUNT,
+                &SPARE_STATES_BYTES,
+                (base + offset) % IDLE_SHARDS,
+                slice,
+                SPARE_STATE_BYTES_MOST,
+                SPARE_STATES_COUNT_MOST,
+                SPARE_STATES_BYTES_MOST,
+            );
+            rejected.append(&mut r);
+        }
+    }
     if !rejected.is_empty() {
         crate::host::reap_now(0, rejected);
+    }
+}
+
+/// Distributes recycled idle host lists of `kind` across [`IDLE_SHARDS`] so
+/// parallel recording threads hit their own local shard instead of contending
+/// on `larp-land-0`'s single shard.
+fn push_idle_distributed(kind: usize, mut hosts: Vec<Idle>, dropped_hosts: &mut Vec<Idle>) {
+    if hosts.is_empty() {
+        return;
+    }
+    let (max_count, max_bytes) = idle_most(kind);
+    let base = LAND_SHARD_RR.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % IDLE_SHARDS;
+    if hosts.len() < IDLE_SHARDS * 2 {
+        push_idle_batch_into(
+            &IDLE[kind],
+            &IDLE_COUNT[kind],
+            &IDLE_BYTES[kind],
+            base,
+            hosts,
+            max_count,
+            max_bytes,
+            dropped_hosts,
+        );
+    } else {
+        let chunk = hosts.len().div_ceil(IDLE_SHARDS);
+        for offset in 0..IDLE_SHARDS {
+            if hosts.is_empty() {
+                break;
+            }
+            let take = chunk.min(hosts.len());
+            let slice: Vec<_> = hosts.drain(hosts.len() - take..).collect();
+            push_idle_batch_into(
+                &IDLE[kind],
+                &IDLE_COUNT[kind],
+                &IDLE_BYTES[kind],
+                (base + offset) % IDLE_SHARDS,
+                slice,
+                max_count,
+                max_bytes,
+                dropped_hosts,
+            );
+        }
     }
 }
 
 /// Keep only a reasonably sized boxed state. Offload rejected drops to `larp-reaper`.
 fn keep_spare_state(state: Box<crate::draw::State>) {
     let bytes = state.retained_bytes();
-    if bytes > SPARE_STATE_BYTES_MOST {
+    if !try_reserve_usize(
+        &SPARE_STATES_COUNT,
+        &SPARE_STATES_BYTES,
+        bytes,
+        SPARE_STATE_BYTES_MOST,
+        SPARE_STATES_COUNT_MOST,
+        SPARE_STATES_BYTES_MOST,
+    ) {
         crate::host::reap_now(0, state);
         return;
     }
-    let rejected = {
-        let mut spare = SPARE_STATES[thread_shard()]
-            .0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if try_reserve_usize(
-            &SPARE_STATES_COUNT,
-            &SPARE_STATES_BYTES,
-            bytes,
-            SPARE_STATE_BYTES_MOST,
-            SPARE_STATES_COUNT_MOST,
-            SPARE_STATES_BYTES_MOST,
-        ) {
-            spare.push_reserved(state, bytes);
-            None
-        } else {
-            Some(state)
-        }
-    };
-    if let Some(state) = rejected {
-        crate::host::reap_now(0, state);
-    }
+    let shard = thread_shard();
+    let mut spare = SPARE_STATES[shard]
+        .inner
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    spare.push_reserved(state, bytes);
+    SPARE_STATES[shard]
+        .len
+        .store(spare.states.len(), std::sync::atomic::Ordering::Release);
 }
 
 /// A host list of `kind` that has run and was given back ([`IDLE`]), if one is kept.
@@ -2165,6 +2412,7 @@ pub(crate) fn recycle_batch(batch: Vec<(Vec<Detached>, Vec<usize>)>) {
                 } else {
                     ran_vec.get(i).copied().unwrap_or(false)
                 };
+                crate::host::direct_recorder::baphomet_flags_remove(host.id());
                 if !was_ran {
                     #[cfg(feature = "diagnostics")]
                     crate::copystat::add(crate::copystat::C::HostListsNotRun, 1);
@@ -2231,33 +2479,34 @@ pub(crate) fn recycle_batch(batch: Vec<(Vec<Detached>, Vec<usize>)>) {
         }
         let mut iter = lists.into_iter().enumerate().peekable();
         while let Some((i, mut detached)) = iter.next() {
-            // Wave D.2: software-prefetch the next `HostList` and `draw::State`
-            // cache lines to hide cross-core L3 RFO miss latency on `larp-land-*`.
+            // Two-stage software prefetch hiding cross-core L3 RFO misses on `larp-land-*`:
+            // Stage 1: prefetch `cur.host` (needed right after `state.clear_into`) and
+            // `next._state` head (needed on the next iteration's `state.clear_into`).
             #[cfg(target_arch = "x86_64")]
-            if let Some((_, next)) = iter.peek() {
-                unsafe {
-                    use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
-                    const HOST_PREFETCH: usize = if std::mem::size_of::<crate::host::HostList>() < 1024 {
-                        std::mem::size_of::<crate::host::HostList>()
-                    } else {
-                        1024
-                    };
-                    const STATE_PREFETCH: usize = if std::mem::size_of::<crate::draw::State>() < 1024 {
-                        std::mem::size_of::<crate::draw::State>()
-                    } else {
-                        1024
-                    };
-                    if let DetachedHost::Ready(ref nh) = next.inner {
-                        let p = (&**nh as *const crate::host::HostList).cast::<i8>();
-                        for off in (0..HOST_PREFETCH).step_by(64) {
-                            _mm_prefetch::<_MM_HINT_T0>(p.add(off));
-                        }
+            unsafe {
+                use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+                const HOST_PREFETCH: usize = if std::mem::size_of::<crate::host::HostList>() < 1024 {
+                    std::mem::size_of::<crate::host::HostList>()
+                } else {
+                    1024
+                };
+                const STATE_PREFETCH_HEAD: usize = if std::mem::size_of::<crate::draw::State>() < 1536 {
+                    std::mem::size_of::<crate::draw::State>()
+                } else {
+                    1536
+                };
+                if let DetachedHost::Ready(ref ch) = detached.inner {
+                    let p = (&**ch as *const crate::host::HostList).cast::<i8>();
+                    for off in (0..HOST_PREFETCH).step_by(64) {
+                        _mm_prefetch::<_MM_HINT_T0>(p.add(off));
                     }
-                    if let Some(ref ns) = next._state {
-                        let p = (&**ns as *const crate::draw::State).cast::<i8>();
-                        for off in (0..STATE_PREFETCH).step_by(64) {
-                            _mm_prefetch::<_MM_HINT_T0>(p.add(off));
-                        }
+                }
+                if let Some((_, next)) = iter.peek()
+                    && let Some(ref ns) = next._state
+                {
+                    let p = (&**ns as *const crate::draw::State).cast::<i8>();
+                    for off in (0..STATE_PREFETCH_HEAD).step_by(64) {
+                        _mm_prefetch::<_MM_HINT_T0>(p.add(off));
                     }
                 }
             }
@@ -2299,6 +2548,38 @@ pub(crate) fn recycle_batch(batch: Vec<(Vec<Detached>, Vec<usize>)>) {
             if !_uploads.is_empty() {
                 dropped_uploads.extend(_uploads);
             }
+            // Stage 2 prefetch: bring `next.host` and `next._state` tail into L1/L2
+            // while releasing `cur.host`.
+            #[cfg(target_arch = "x86_64")]
+            if let Some((_, next)) = iter.peek() {
+                unsafe {
+                    use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+                    const HOST_PREFETCH: usize = if std::mem::size_of::<crate::host::HostList>() < 1024 {
+                        std::mem::size_of::<crate::host::HostList>()
+                    } else {
+                        1024
+                    };
+                    const STATE_PREFETCH_TAIL: usize = if std::mem::size_of::<crate::draw::State>() < 2048 {
+                        std::mem::size_of::<crate::draw::State>()
+                    } else {
+                        2048
+                    };
+                    if let DetachedHost::Ready(ref nh) = next.inner {
+                        let p = (&**nh as *const crate::host::HostList).cast::<i8>();
+                        for off in (0..HOST_PREFETCH).step_by(64) {
+                            _mm_prefetch::<_MM_HINT_T0>(p.add(off));
+                        }
+                    }
+                    if STATE_PREFETCH_TAIL > 1536
+                        && let Some(ref ns) = next._state
+                    {
+                        let p = (&**ns as *const crate::draw::State).cast::<i8>();
+                        for off in (1536..STATE_PREFETCH_TAIL).step_by(64) {
+                            _mm_prefetch::<_MM_HINT_T0>(p.add(off));
+                        }
+                    }
+                }
+            }
             let was_ran = if n_lists <= 64 {
                 (ran_bits & (1u64 << i)) != 0
             } else {
@@ -2312,6 +2593,9 @@ pub(crate) fn recycle_batch(batch: Vec<(Vec<Detached>, Vec<usize>)>) {
                 // is already idle on the GPU — release and recycle into `IDLE`
                 // instead of dropping and churning fresh D3D12 command lists.
             }
+            // Always clean up per-list Baphomet flags BEFORE `release_owned_with_id`
+            // rotates `host.id()`, preventing stale entries in `BAPHOMET_TABLE`.
+            crate::host::direct_recorder::baphomet_flags_remove(host.id());
             let kind = host.alloc_kind();
             if projected[kind] >= idle_most(kind).0 {
                 #[cfg(feature = "diagnostics")]
@@ -2347,17 +2631,7 @@ pub(crate) fn recycle_batch(batch: Vec<(Vec<Detached>, Vec<usize>)>) {
                 continue;
             }
             let before = dropped_hosts.len();
-            let (max_count, max_bytes) = idle_most(kind);
-            push_idle_batch_into(
-                &IDLE[kind],
-                &IDLE_COUNT[kind],
-                &IDLE_BYTES[kind],
-                shard,
-                hosts,
-                max_count,
-                max_bytes,
-                &mut dropped_hosts,
-            );
+            push_idle_distributed(kind, hosts, &mut dropped_hosts);
             #[cfg(feature = "diagnostics")]
             {
                 let over = dropped_hosts.len() - before;
@@ -2488,7 +2762,7 @@ pub(crate) fn cut_for_queue(this: This, job: crate::host::QueueJob) -> bool {
     exit_split_mode(list);
     resolve_pending_parts(list);
     flush_pending_mdei(list);
-    if list.host.is_none() && has_pending_barriers(list) {
+    if list.host.is_none() && has_pending_work(list) {
         materialize_host_mut(list);
     }
     let Some(current) = list.host.as_ref() else {
@@ -2674,7 +2948,7 @@ fn end_at_write(this: This, address: u64, what: Written, bytes: usize) {
     // part without materializing an empty intermediate HostList.
     if list.gate.is_empty()
         && list.host.as_ref().is_none_or(|h| h.untouched())
-        && !has_pending_barriers(list)
+        && !has_pending_work(list)
         && let Some(last) = list.earlier.last()
         && let Some(last_host) = last.ready_host()
         && last_host.ends_at_write()
@@ -2767,6 +3041,61 @@ pub(crate) fn cut_list(this: This) -> bool {
 /// the order those run in.
 pub(crate) type Parts = Vec<(Vec<ValueWait>, Vec<Detached>, Vec<usize>)>;
 
+#[inline]
+fn flush_carry_writes_onto(host: &crate::host::HostList, carry: &mut Vec<(u64, Written, u8)>) {
+    for (address, what, bytes) in carry.drain(..) {
+        defer_write_on(host, address, what, usize::from(bytes));
+    }
+}
+
+/// Fail-closed fallback: materializes at most ONE closed `HostList` to carry
+/// any trailing deferred `pending_writes` when a submission (or wait-delimited
+/// group) has no eligible non-`ends_at_write` `Ready` host.
+#[cold]
+fn flush_carry_writes_fallback(
+    carry: &mut Vec<(u64, Written, u8)>,
+    carry_kind: u32,
+    taken: &mut Vec<Detached>,
+    order: &mut Vec<usize>,
+) {
+    if carry.is_empty() {
+        return;
+    }
+    if let Some(fresh) = fresh_list(crate::queues::title_allocator_kind(carry_kind)) {
+        flush_carry_writes_onto(&fresh, carry);
+        fresh.close_title();
+        let place = taken.len();
+        taken.push(Detached::ready(fresh, Vec::new(), None));
+        order.push(place);
+    } else {
+        for (address, what, bytes) in carry.drain(..) {
+            what.write(address as *mut u8, usize::from(bytes));
+        }
+    }
+}
+
+#[inline]
+fn attach_or_carry_writes(
+    mut pending: Vec<(u64, Written, u8)>,
+    list_kind: u32,
+    taken: &[Detached],
+    last_open_ready: Option<usize>,
+    carry: &mut Vec<(u64, Written, u8)>,
+    carry_kind: &mut u32,
+) {
+    if pending.is_empty() {
+        return;
+    }
+    if let Some(idx) = last_open_ready
+        && let Some(DetachedHost::Ready(h)) = taken.get(idx).map(|d| &d.inner)
+    {
+        flush_carry_writes_onto(h, &mut pending);
+    } else {
+        carry.extend(pending);
+        *carry_kind = list_kind;
+    }
+}
+
 /// Takes the host sides of the submitted `lists`, part by part ([`cut`]),
 /// and leaves each list a closed host list for its next reset, as
 /// [`detach`] does. What comes back is in the order the queue runs it: a
@@ -2782,6 +3111,9 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
     // The lists taken: where its host lists are (entry, places), or none
     // for a list with a wait.
     let mut seen = crate::host::FastMap::<This, Option<(usize, Vec<usize>)>>::default();
+    let mut carry_writes: Vec<(u64, Written, u8)> = Vec::new();
+    let mut carry_kind: u32 = 0;
+    let mut last_open_ready: Option<usize> = None;
     for &this in lists {
         if this.is_null() {
             continue;
@@ -2817,46 +3149,105 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             materialize_closed_pending(list);
         }
         if list.host.is_none() && list.earlier.is_empty() {
-            if !has_pending_barriers(list) {
+            let list_pending_writes = std::mem::take(&mut list.pending_writes);
+            if !has_pending_barriers(list) && list_pending_writes.is_empty() {
                 continue;
             }
-            if list.syncs.load(std::sync::atomic::Ordering::Relaxed) == 0 && defer_list_open() {
-                if let Some(pending) = list.pending_barriers.take() {
-                    let again = list.taken.swap(true, std::sync::atomic::Ordering::Relaxed);
-                    if !again {
-                        list.worked.store(true, std::sync::atomic::Ordering::Relaxed);
+            if has_pending_barriers(list) {
+                if list.syncs.load(std::sync::atomic::Ordering::Relaxed) == 0 && defer_list_open() {
+                    if let Some(pending) = list.pending_barriers.take() {
+                        let again = list.taken.swap(true, std::sync::atomic::Ordering::Relaxed);
+                        if !again {
+                            list.worked.store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        let gate = std::mem::take(&mut list.gate);
+                        let uploads = if list.has_uploads.load(std::sync::atomic::Ordering::Relaxed)
+                            && list.has_uploads.swap(false, std::sync::atomic::Ordering::Relaxed)
+                        {
+                            std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()))
+                        } else {
+                            Vec::new()
+                        };
+                        let state = if list.state.is_dirty() {
+                            Some(list.state.replace(spare_state()))
+                        } else {
+                            None
+                        };
+                        let single = gate.is_empty();
+                        if !gate.is_empty() {
+                            if !carry_writes.is_empty() {
+                                let (_, prev_taken, prev_order) = parts.last_mut().unwrap();
+                                flush_carry_writes_fallback(
+                                    &mut carry_writes,
+                                    carry_kind,
+                                    prev_taken,
+                                    prev_order,
+                                );
+                            }
+                            parts.push((gate, Vec::new(), Vec::new()));
+                            last_open_ready = None;
+                        }
+                        let entry = parts.len() - 1;
+                        let (_, taken, order) = &mut parts[entry];
+                        let place = taken.len();
+                        order.push(place);
+                        taken.push(Detached::barriers(pending, uploads, state));
+                        attach_or_carry_writes(
+                            list_pending_writes,
+                            list.kind,
+                            taken,
+                            last_open_ready,
+                            &mut carry_writes,
+                            &mut carry_kind,
+                        );
+                        seen.insert(this, single.then(|| (entry, vec![place])));
+                        continue;
                     }
-                    let gate = std::mem::take(&mut list.gate);
-                    let uploads = if list.has_uploads.load(std::sync::atomic::Ordering::Relaxed)
-                        && list.has_uploads.swap(false, std::sync::atomic::Ordering::Relaxed)
-                    {
-                        std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()))
-                    } else {
-                        Vec::new()
-                    };
-                    let state = if list.state.is_dirty() {
-                        Some(list.state.replace(spare_state()))
-                    } else {
-                        None
-                    };
-                    let single = gate.is_empty();
-                    if !gate.is_empty() {
-                        parts.push((gate, Vec::new(), Vec::new()));
-                    }
-                    let entry = parts.len() - 1;
-                    let (_, taken, order) = &mut parts[entry];
-                    let place = taken.len();
-                    order.push(place);
-                    taken.push(Detached::barriers(pending, uploads, state));
-                    seen.insert(this, single.then(|| (entry, vec![place])));
+                }
+                list.pending_writes = list_pending_writes;
+                materialize_closed_pending(list);
+                if list.host.is_none() {
                     continue;
                 }
-            }
-            materialize_closed_pending(list);
-            if list.host.is_none() {
+            } else {
+                // Pure write-only list: coalesce writes onto an eligible `Ready` host
+                // in the current wait-delimited entry (or 1 shared fallback host).
+                let again = list.taken.swap(true, std::sync::atomic::Ordering::Relaxed);
+                if !again {
+                    list.worked.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                let gate = std::mem::take(&mut list.gate);
+                if !gate.is_empty() {
+                    if !carry_writes.is_empty() {
+                        let (_, prev_taken, prev_order) = parts.last_mut().unwrap();
+                        flush_carry_writes_fallback(
+                            &mut carry_writes,
+                            carry_kind,
+                            prev_taken,
+                            prev_order,
+                        );
+                    }
+                    parts.push((gate, Vec::new(), Vec::new()));
+                    last_open_ready = None;
+                }
+                let (_, taken, _) = parts.last().unwrap();
+                attach_or_carry_writes(
+                    list_pending_writes,
+                    list.kind,
+                    taken,
+                    last_open_ready,
+                    &mut carry_writes,
+                    &mut carry_kind,
+                );
+                seen.insert(this, None);
                 continue;
             }
         }
+        let list_pending_writes = if list.host.is_none() {
+            std::mem::take(&mut list.pending_writes)
+        } else {
+            Vec::new()
+        };
         list.needs_replay = false;
         let need_spare = !defer_list_open() || list.syncs.load(std::sync::atomic::Ordering::Relaxed) > 0;
         let host: Option<Box<crate::host::HostList>> = if list.host.is_some() {
@@ -2891,7 +3282,10 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             continue;
         };
         taking(list, first_host);
-        if crate::host::direct_recorder::enabled() && crate::host::direct_recorder::baphomet_enabled() {
+        if crate::host::direct_recorder::has_pending_baphomet_tls()
+            && crate::host::direct_recorder::enabled()
+            && crate::host::direct_recorder::baphomet_enabled()
+        {
             for part in &list.earlier {
                 if let Some(h) = part.ready_host() {
                     crate::host::direct_recorder::seal_baphomet_flags(h.id());
@@ -3034,16 +3428,51 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
         let mut places = Vec::new();
         for (waits, detached) in pieces {
             if !waits.is_empty() {
+                if !carry_writes.is_empty() {
+                    let (_, prev_taken, prev_order) = parts.last_mut().unwrap();
+                    flush_carry_writes_fallback(
+                        &mut carry_writes,
+                        carry_kind,
+                        prev_taken,
+                        prev_order,
+                    );
+                }
                 parts.push((waits, Vec::new(), Vec::new()));
+                last_open_ready = None;
             }
             let entry = parts.len() - 1;
             let (_, taken, order) = &mut parts[entry];
             let place = taken.len();
             order.push(place);
             taken.push(detached);
+            if let DetachedHost::Ready(ref h) = taken[place].inner {
+                if !h.ends_at_write() && !h.released() {
+                    if !carry_writes.is_empty() {
+                        flush_carry_writes_onto(h, &mut carry_writes);
+                    }
+                    last_open_ready = Some(place);
+                } else if h.ends_at_write() {
+                    last_open_ready = None;
+                }
+            }
             places.push(place);
         }
+        if !list_pending_writes.is_empty() {
+            let (_, taken, _) = parts.last().unwrap();
+            attach_or_carry_writes(
+                list_pending_writes,
+                list.kind,
+                taken,
+                last_open_ready,
+                &mut carry_writes,
+                &mut carry_kind,
+            );
+        }
         seen.insert(this, single.then(|| (parts.len() - 1, places)));
+    }
+    if !carry_writes.is_empty() {
+        let (_, taken, order) = parts.last_mut().unwrap();
+        flush_carry_writes_fallback(&mut carry_writes, carry_kind, taken, order);
     }
     // (The first entry is empty if the first list begins with a wait.)
     parts.retain(|(_, taken, _)| !taken.is_empty());
@@ -3077,15 +3506,21 @@ fn taking(list: &List, host: &crate::host::HostList) {
 /// writes ([`end_at_write`]) gives its parts in order, its upload memory and
 /// draw state going with the last.
 pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
-    let mut taken: Vec<Detached> = Vec::new();
-    // The lists taken, with the places of their host lists in `taken`.
-    let mut seen = crate::host::FastMap::<This, std::ops::Range<usize>>::default();
-    let mut order = Vec::new();
+    let mut taken: Vec<Detached> = Vec::with_capacity(lists.len());
+    // Skip `FastMap` heap allocation on single-list submissions (`lists.len() <= 1`).
+    let mut seen = (lists.len() > 1)
+        .then(crate::host::FastMap::<This, std::ops::Range<usize>>::default);
+    let mut order = Vec::with_capacity(lists.len());
+    let mut carry_writes: Vec<(u64, Written, u8)> = Vec::new();
+    let mut carry_kind: u32 = 0;
+    let mut last_open_ready: Option<usize> = None;
     for &this in lists {
         if this.is_null() {
             continue;
         }
-        if let Some(places) = seen.get(&this) {
+        if let Some(ref map) = seen
+            && let Some(places) = map.get(&this)
+        {
             order.extend(places.clone());
             continue;
         }
@@ -3102,40 +3537,78 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             materialize_closed_pending(list);
         }
         if list.host.is_none() && list.earlier.is_empty() {
-            if !has_pending_barriers(list) {
+            let list_pending_writes = std::mem::take(&mut list.pending_writes);
+            if !has_pending_barriers(list) && list_pending_writes.is_empty() {
                 continue;
             }
-            if list.syncs.load(std::sync::atomic::Ordering::Relaxed) == 0 && defer_list_open() {
-                if let Some(pending) = list.pending_barriers.take() {
-                    let again = list.taken.swap(true, std::sync::atomic::Ordering::Relaxed);
-                    if !again {
-                        list.worked.store(true, std::sync::atomic::Ordering::Relaxed);
+            if has_pending_barriers(list) {
+                if list.syncs.load(std::sync::atomic::Ordering::Relaxed) == 0 && defer_list_open() {
+                    if let Some(pending) = list.pending_barriers.take() {
+                        let again = list.taken.swap(true, std::sync::atomic::Ordering::Relaxed);
+                        if !again {
+                            list.worked.store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        let uploads = if list.has_uploads.load(std::sync::atomic::Ordering::Relaxed)
+                            && list.has_uploads.swap(false, std::sync::atomic::Ordering::Relaxed)
+                        {
+                            std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()))
+                        } else {
+                            Vec::new()
+                        };
+                        let state = if list.state.is_dirty() {
+                            Some(list.state.replace(spare_state()))
+                        } else {
+                            None
+                        };
+                        let start = taken.len();
+                        taken.push(Detached::barriers(pending, uploads, state));
+                        attach_or_carry_writes(
+                            list_pending_writes,
+                            list.kind,
+                            &taken,
+                            last_open_ready,
+                            &mut carry_writes,
+                            &mut carry_kind,
+                        );
+                        let places = start..taken.len();
+                        order.extend(places.clone());
+                        if let Some(ref mut map) = seen {
+                            map.insert(this, places);
+                        }
+                        continue;
                     }
-                    let uploads = if list.has_uploads.load(std::sync::atomic::Ordering::Relaxed)
-                        && list.has_uploads.swap(false, std::sync::atomic::Ordering::Relaxed)
-                    {
-                        std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()))
-                    } else {
-                        Vec::new()
-                    };
-                    let state = if list.state.is_dirty() {
-                        Some(list.state.replace(spare_state()))
-                    } else {
-                        None
-                    };
-                    let start = taken.len();
-                    taken.push(Detached::barriers(pending, uploads, state));
-                    let places = start..taken.len();
-                    order.extend(places.clone());
-                    seen.insert(this, places);
+                }
+                list.pending_writes = list_pending_writes;
+                materialize_closed_pending(list);
+                if list.host.is_none() {
                     continue;
                 }
-            }
-            materialize_closed_pending(list);
-            if list.host.is_none() {
+            } else {
+                // Pure write-only list: coalesce writes onto an eligible `Ready` host
+                // (or 1 shared fallback host at the end of `detach`).
+                let again = list.taken.swap(true, std::sync::atomic::Ordering::Relaxed);
+                if !again {
+                    list.worked.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                attach_or_carry_writes(
+                    list_pending_writes,
+                    list.kind,
+                    &taken,
+                    last_open_ready,
+                    &mut carry_writes,
+                    &mut carry_kind,
+                );
+                if let Some(ref mut map) = seen {
+                    map.insert(this, 0..0);
+                }
                 continue;
             }
         }
+        let list_pending_writes = if list.host.is_none() {
+            std::mem::take(&mut list.pending_writes)
+        } else {
+            Vec::new()
+        };
         list.needs_replay = false;
         let need_spare = !defer_list_open() || list.syncs.load(std::sync::atomic::Ordering::Relaxed) > 0;
         let host: Option<Box<crate::host::HostList>> = if list.host.is_some() {
@@ -3159,7 +3632,10 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             continue;
         };
         taking(list, first_host);
-        if crate::host::direct_recorder::enabled() && crate::host::direct_recorder::baphomet_enabled() {
+        if crate::host::direct_recorder::has_pending_baphomet_tls()
+            && crate::host::direct_recorder::enabled()
+            && crate::host::direct_recorder::baphomet_enabled()
+        {
             for part in &list.earlier {
                 if let Some(h) = part.ready_host() {
                     crate::host::direct_recorder::seal_baphomet_flags(h.id());
@@ -3235,9 +3711,34 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
         } else {
             return_state(state);
         }
+        for idx in start..taken.len() {
+            if let DetachedHost::Ready(ref h) = taken[idx].inner {
+                if !h.ends_at_write() && !h.released() {
+                    if !carry_writes.is_empty() {
+                        flush_carry_writes_onto(h, &mut carry_writes);
+                    }
+                    last_open_ready = Some(idx);
+                } else if h.ends_at_write() {
+                    last_open_ready = None;
+                }
+            }
+        }
+        attach_or_carry_writes(
+            list_pending_writes,
+            list.kind,
+            &taken,
+            last_open_ready,
+            &mut carry_writes,
+            &mut carry_kind,
+        );
         let places = start..taken.len();
         order.extend(places.clone());
-        seen.insert(this, places);
+        if let Some(ref mut map) = seen {
+            map.insert(this, places);
+        }
+    }
+    if !carry_writes.is_empty() {
+        flush_carry_writes_fallback(&mut carry_writes, carry_kind, &mut taken, &mut order);
     }
     (taken, order)
 }
@@ -3346,6 +3847,7 @@ fn new_list(
         has_pending_chunks: false,
         encoder: None,
         pending_barriers: None,
+        pending_writes: Vec::new(),
     });
     object::hand_out(LIST, list, iid, &LIST_IIDS, out)
 }
@@ -3391,8 +3893,8 @@ extern "system" fn close(this: This) -> HRESULT {
         flush_pending_mdei(list);
         if let Some(host) = list.host.as_deref() {
             crate::barriers::flush_open_guest_splits(host);
+            // `host.close_title()` already seals any pending Baphomet TLS flags onto `host.id()`.
             host.close_title();
-            crate::host::direct_recorder::seal_baphomet_flags(host.id());
         }
     }
     S_OK
@@ -3461,6 +3963,9 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         }
         if let Some(pending) = list.pending_barriers.as_deref_mut() {
             pending.clear();
+        }
+        if !list.pending_writes.is_empty() {
+            list.pending_writes.clear();
         }
         list.taken.store(false, std::sync::atomic::Ordering::Relaxed);
         list.worked.store(false, std::sync::atomic::Ordering::Relaxed);
@@ -4180,6 +4685,9 @@ extern "system" fn copy_buffer_region(
     len: u64,
 ) {
     let _zone = larp_tracy::zone_fine!("list: copy buffer region");
+    if len == 0 || dst.is_null() || src.is_null() {
+        return;
+    }
     if try_split_state(this, |enc| {
         enc.cur.ops.push(crate::encode::EncodeOp::CopyBufferRegion {
             dst: dst as usize,
@@ -4232,6 +4740,9 @@ fn unlike(dst: This, src: This) -> bool {
 
 extern "system" fn copy_resource(this: This, dst: This, src: This) {
     let _zone = larp_tracy::zone_fine!("list: copy resource");
+    if dst.is_null() || src.is_null() || dst == src {
+        return;
+    }
     if try_split_state(this, |enc| {
         enc.cur.ops.push(crate::encode::EncodeOp::CopyResource {
             dst: dst as usize,
@@ -5453,8 +5964,11 @@ pub(crate) fn copy_into_block(
     footprint: windows::Win32::Graphics::Direct3D12::D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
 ) -> bool {
     use windows::Win32::Graphics::Direct3D12::*;
+    let Some(copy) = crate::resource::host_copy(resource) else {
+        return false;
+    };
     exit_split_mode_this(this);
-    let (Some(list), Some(copy)) = (ensure_host(this), crate::resource::host_copy(resource)) else {
+    let Some(list) = ensure_host(this) else {
         return false;
     };
     let texture = &copy.texture;
@@ -6066,11 +6580,11 @@ pub(crate) fn clear_dsv_on(
 /// are title memory, copied at submission like buffer copies (if mapped).
 extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags: u32) {
     let _zone = larp_tracy::zone_fine!("list: copy memory");
+    if dst == 0 || src == 0 || len == 0 {
+        return;
+    }
     exit_split_mode_this(this);
-    if let Some(list) = ensure_host(this)
-        && dst != 0
-        && src != 0
-    {
+    if let Some(list) = ensure_host(this) {
         list.bump_indirect_epoch();
         if !copy_owned(list, dst, src, len) {
             let len = len as usize;
@@ -7383,8 +7897,13 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
 /// watchdog's location markers at a crash).
 extern "system" fn write32(this: This, address: u64, value: u32, _flush: u32, _flags: u32) {
     crate::queues::write(crate::queues::WRITE_VALUE32);
+    // Consume `BAPHOMET_PROGRESS` unawaited-label bit directly at record time so
+    // unawaited progress words never split the physical `HostList` via `end_at_write`
+    // and never leak onto a subsequent real cross-queue fence write.
+    let baph_unawaited = crate::host::direct_recorder::enabled()
+        && crate::host::direct_recorder::take_unawaited_label_word();
     value_written(this, address, u64::from(value));
-    write_value(this, address, Written::Value(u64::from(value)), 4);
+    write_value(this, address, Written::Value(u64::from(value)), 4, baph_unawaited);
 }
 extern "system" fn write64(this: This, address: u64, value: u64, _flush: u32, flags: u32) {
     const GPU_TIMESTAMP: u32 = 1;
@@ -7401,7 +7920,7 @@ extern "system" fn write64(this: This, address: u64, value: u64, _flush: u32, fl
     });
     if let Written::Value(value) = what {
         value_written(this, address, value);
-        write_value(this, address, what, 8);
+        write_value(this, address, what, 8, false);
     } else {
         defer_write(this, address, what, 8);
     }
@@ -7411,23 +7930,28 @@ extern "system" fn write64(this: This, address: u64, value: u64, _flush: u32, fl
 /// its memory ([`end_at_write`]), else when its flight has run. Only where
 /// submissions are sent ahead (`crate::host::late`): a submission that
 /// runs at once has nothing in the air for a queue to wait behind.
-fn write_value(this: This, address: u64, what: Written, bytes: usize) {
+fn write_value(this: This, address: u64, what: Written, bytes: usize, baph_unawaited: bool) {
     if address != 0 && !this.is_null() {
         // SAFETY: the title passes one of our lists.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
         if list.split_active {
             if crate::host::late() && waited(address, bytes, list.kind) {
-                crate::queues::write(crate::queues::WRITE_WAITED);
-                if let Some(enc) = list.encoder.as_deref_mut()
-                    && let Some(handle) = enc.seal_end_at_write(address, what, bytes)
-                {
-                    let waits = std::mem::take(&mut list.gate);
-                    list.earlier.push(Part { waits, host: PartHost::Pending(handle) });
-                    list.has_pending_chunks = true;
-                    crate::queues::write(crate::queues::WRITE_ENDED);
-                    return;
+                if baph_unawaited {
+                    crate::host::direct_recorder::record_baphomet_suppressed();
+                } else {
+                    crate::queues::write(crate::queues::WRITE_WAITED);
+                    if let Some(enc) = list.encoder.as_deref_mut()
+                        && let Some(handle) = enc.seal_end_at_write(address, what, bytes)
+                    {
+                        let waits = std::mem::take(&mut list.gate);
+                        list.earlier.push(Part { waits, host: PartHost::Pending(handle) });
+                        list.has_pending_chunks = true;
+                        crate::queues::write(crate::queues::WRITE_ENDED);
+                        return;
+                    }
                 }
-            } else if let Some(enc) = list.encoder.as_deref_mut() {
+            }
+            if let Some(enc) = list.encoder.as_deref_mut() {
                 enc.cur.ops.push(crate::encode::EncodeOp::DeferWrite {
                     address,
                     what,
@@ -7436,14 +7960,16 @@ fn write_value(this: This, address: u64, what: Written, bytes: usize) {
                 return;
             }
         }
-    }
-    if address != 0 && crate::host::late() && !this.is_null() && ensure_host(this).is_some() {
-        // SAFETY: the title passes one of our lists.
-        let kind = unsafe { (*this.cast::<List>()).kind };
-        if waited(address, bytes, kind) {
-            crate::queues::write(crate::queues::WRITE_WAITED);
-            end_at_write(this, address, what, bytes);
-            return;
+        // Check lock-free `waited()` BEFORE materializing a D3D12 `HostList` so
+        // unwaited writes on empty or barrier-only lists never trigger `Reset()`/`Close()`.
+        if crate::host::late() && waited(address, bytes, list.kind) {
+            if baph_unawaited {
+                crate::host::direct_recorder::record_baphomet_suppressed();
+            } else if ensure_host(this).is_some() {
+                crate::queues::write(crate::queues::WRITE_WAITED);
+                end_at_write(this, address, what, bytes);
+                return;
+            }
         }
     }
     defer_write(this, address, what, bytes);
@@ -7484,6 +8010,14 @@ fn defer_write(this: This, address: u64, what: Written, bytes: usize) {
         });
     }) {
         return;
+    }
+    if !this.is_null() {
+        // SAFETY: the title passes one of our lists, recorded by one thread at a time.
+        let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+        if can_defer_writes(list) {
+            list.pending_writes.push((address, what, bytes as u8));
+            return;
+        }
     }
     if let Some(list) = ensure_host(this) {
         defer_write_on(list, address, what, bytes);
@@ -7701,17 +8235,17 @@ mod spare_state_pool_tests {
         }
     }
 
-    fn new_spare_shards() -> [CachePadded<std::sync::Mutex<SpareStates>>; IDLE_SHARDS] {
+    fn new_spare_shards() -> [PoolShard<SpareStates>; IDLE_SHARDS] {
         [const {
-            CachePadded(std::sync::Mutex::new(SpareStates {
+            PoolShard::new(SpareStates {
                 states: Vec::new(),
                 bytes: 0,
-            }))
+            })
         }; IDLE_SHARDS]
     }
 
-    fn new_idle_shards() -> [CachePadded<std::sync::Mutex<(Vec<MockIdle>, u64)>>; IDLE_SHARDS] {
-        [const { CachePadded(std::sync::Mutex::new((Vec::new(), 0))) }; IDLE_SHARDS]
+    fn new_idle_shards() -> [PoolShard<(Vec<MockIdle>, u64)>; IDLE_SHARDS] {
+        [const { PoolShard::new((Vec::new(), 0)) }; IDLE_SHARDS]
     }
 
     #[test]
@@ -7942,10 +8476,11 @@ mod spare_state_pool_tests {
             }
         });
 
-        // Quiescent exactness check: global atomics must match exact shard sums.
+        // Quiescent exactness check: global atomics and per-shard atomic lengths must match exact shard sums.
         let (mut sum_sc, mut sum_sb) = (0usize, 0usize);
         for s in &spare_shards {
-            let g = s.0.lock().unwrap();
+            let g = s.inner.lock().unwrap();
+            assert_eq!(s.len.load(Acquire), g.states.len());
             sum_sc += g.states.len();
             sum_sb += g.bytes;
         }
@@ -7954,7 +8489,8 @@ mod spare_state_pool_tests {
 
         let (mut sum_ic, mut sum_ib) = (0usize, 0u64);
         for s in &idle_shards {
-            let g = s.0.lock().unwrap();
+            let g = s.inner.lock().unwrap();
+            assert_eq!(s.len.load(Acquire), g.0.len());
             sum_ic += g.0.len();
             sum_ib += g.1;
         }
@@ -7968,6 +8504,52 @@ mod spare_state_pool_tests {
         assert_eq!(spare_bytes.load(Acquire), 0);
         assert_eq!(idle_count.load(Acquire), 0);
         assert_eq!(idle_bytes.load(Acquire), 0);
+        for s in &spare_shards {
+            assert_eq!(s.len.load(Acquire), 0);
+        }
+        for s in &idle_shards {
+            assert_eq!(s.len.load(Acquire), 0);
+        }
+    }
+
+    #[test]
+    fn batch_reservation_skips_empty_shards_and_refunds_partial_byte_overflow() {
+        use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Acquire};
+        let idle_shards = new_idle_shards();
+        let count = AtomicUsize::new(0);
+        let bytes = AtomicU64::new(0);
+
+        // Empty shard check succeeds without blocking even if an empty shard's mutex is held!
+        let _held_empty = idle_shards[0].inner.lock().unwrap();
+        assert!(take_idle_from(&idle_shards, &count, &bytes, 0).is_none());
+        drop(_held_empty);
+
+        // Partial byte-cap overflow inside a single batch must accept fitting items and
+        // refund unused count reservations cleanly.
+        let mut rejected = Vec::new();
+        push_idle_batch_into(
+            &idle_shards,
+            &count,
+            &bytes,
+            2,
+            vec![MockIdle(1, 60), MockIdle(2, 50), MockIdle(3, 30)],
+            10,
+            100,
+            &mut rejected,
+        );
+        assert_eq!(rejected, vec![MockIdle(2, 50)]);
+        assert_eq!(count.load(Acquire), 2);
+        assert_eq!(bytes.load(Acquire), 90);
+        assert_eq!(idle_shards[2].len.load(Acquire), 2);
+
+        // Holding empty shards 0, 1, 3 must not block stealing from non-empty shard 2!
+        let _h0 = idle_shards[0].inner.lock().unwrap();
+        let _h1 = idle_shards[1].inner.lock().unwrap();
+        let _h3 = idle_shards[3].inner.lock().unwrap();
+        assert_eq!(take_idle_from(&idle_shards, &count, &bytes, 0), Some(MockIdle(3, 30)));
+        assert_eq!(take_idle_from(&idle_shards, &count, &bytes, 1), Some(MockIdle(1, 60)));
+        assert_eq!(count.load(Acquire), 0);
+        assert_eq!(bytes.load(Acquire), 0);
     }
 
     #[test]
@@ -8235,7 +8817,7 @@ mod spec_guard_tests {
 
     #[test]
     fn list_cut_and_unrun_idle_recycle_respect_battlemage_defaults_and_caps() {
-        use super::{CachePadded, IDLE_SHARDS, IdleBytes, push_idle_one_into, take_idle_from};
+        use super::{IDLE_SHARDS, IdleBytes, PoolShard, push_idle_one_into, take_idle_from};
         use crate::vendor::IntelGen;
         assert_eq!(crate::allocators::default_list_cut_for(None, false, IntelGen::Other), 0);
         assert_eq!(crate::allocators::default_list_cut_for(None, true, IntelGen::Alchemist), 0);
@@ -8250,8 +8832,8 @@ mod spec_guard_tests {
             }
         }
         // Verify unrun/cut closed lists recycle into the sharded IDLE pool up to budget.
-        let shards: [CachePadded<std::sync::Mutex<(Vec<LocalMockIdle>, u64)>>; IDLE_SHARDS] =
-            [const { CachePadded(std::sync::Mutex::new((Vec::new(), 0))) }; IDLE_SHARDS];
+        let shards: [PoolShard<(Vec<LocalMockIdle>, u64)>; IDLE_SHARDS] =
+            [const { PoolShard::new((Vec::new(), 0)) }; IDLE_SHARDS];
         let count = std::sync::atomic::AtomicUsize::new(0);
         let bytes = std::sync::atomic::AtomicU64::new(0);
         assert!(push_idle_one_into(&shards, &count, &bytes, 0, LocalMockIdle(10, 64), 2, 1024).is_ok());
@@ -8584,5 +9166,133 @@ mod spec_guard_tests {
         let boxed = Box::new(crate::draw::State::default());
         let cell = super::StateCell::new(boxed, false);
         assert!(cell.is_sane());
+    }
+
+    #[test]
+    fn baphomet_write32_and_pending_writes_lifecycle_and_coalescing() {
+        use super::{
+            LIST_FUNCTIONS, List, StateCell, Written, can_defer_writes, detach, detach_parts,
+            has_any_host_lists, has_pending_writes, reset, write32,
+        };
+        use crate::object::Object;
+
+        let make_list = || {
+            Box::new(List {
+                object: Object::new(&LIST_FUNCTIONS),
+                kind: 0,
+                put: [0; 5],
+                reserved: [0; 64],
+                graphics_root_headers: [0; 128],
+                compute_root_headers: [0; 128],
+                pipeline_shadow: [0; 8],
+                newer: [0; 256],
+                earlier: Vec::new(),
+                syncs: std::sync::atomic::AtomicU32::new(0),
+                taken: std::sync::atomic::AtomicBool::new(false),
+                worked: std::sync::atomic::AtomicBool::new(false),
+                has_uploads: std::sync::atomic::AtomicBool::new(false),
+                has_pending_chunks: false,
+                split_active: false,
+                needs_replay: false,
+                draw_ops: 0,
+                state: StateCell::default(),
+                host: None,
+                encoder: None,
+                uploads: Default::default(),
+                gate: Vec::new(),
+                pending_barriers: None,
+                pending_writes: Vec::new(),
+            })
+        };
+
+        let mut target_word: u32 = 0;
+        let addr = std::ptr::addr_of_mut!(target_word) as u64;
+        let mut list = make_list();
+        let this = std::ptr::from_mut(&mut *list).cast();
+
+        // 1. Baphomet `mark_unawaited_label_word` is consumed by `write32` without
+        // leaving stale TLS state behind, suppresses `end_at_write` even when the
+        // word is registered in cross-queue `WAITED`, and defers onto `pending_writes`
+        // (or writes immediately when no host GPU is initialized).
+        static TEST_BAPH_WORD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let baph_addr = std::ptr::addr_of!(TEST_BAPH_WORD) as u64;
+        super::waited_insert_word(baph_addr & !7, super::queue_kind_bit(2));
+        assert!(super::waited(baph_addr, 4, 0));
+        let before_suppressed = crate::host::direct_recorder::stats().baphomet_suppressed;
+        let expected_defer = can_defer_writes(&list);
+        crate::host::direct_recorder::larp_baphomet_mark_unawaited_label_word();
+        assert!(crate::host::direct_recorder::has_pending_baphomet_tls());
+        write32(this, baph_addr, 0xCAFE_BABE, 0, 0);
+        assert!(
+            !crate::host::direct_recorder::has_pending_baphomet_tls(),
+            "write32 must consume BAPHOMET_PROGRESS label bit immediately"
+        );
+        assert!(list.earlier.is_empty(), "BAPHOMET_PROGRESS must not split HostList");
+        if crate::host::late() && crate::host::direct_recorder::enabled() {
+            assert!(
+                crate::host::direct_recorder::stats().baphomet_suppressed > before_suppressed,
+                "BAPHOMET_PROGRESS on a waited word must record baphomet_suppressed"
+            );
+        }
+        if expected_defer {
+            assert!(
+                list.host.is_none(),
+                "unwaited write32 on empty list must NOT open a D3D12 HostList"
+            );
+            assert!(has_pending_writes(&list));
+            assert!(has_any_host_lists(this));
+            // Coalescing check: two write-only lists detached together materialize at most ONE fallback HostList.
+            let mut list2 = make_list();
+            list2.pending_writes.push((addr, Written::Value(0x1234_5678), 4));
+            let this2 = std::ptr::from_mut(&mut *list2).cast();
+            let (taken, order) = detach(&[this, this2]);
+            assert_eq!(taken.len(), 1, "write-only lists must coalesce onto 1 fallback HostList");
+            assert_eq!(order, vec![0]);
+            assert!(!has_pending_writes(&list));
+            assert!(!has_pending_writes(&list2));
+            if let Some(h) = taken[0].as_host() {
+                h.run_writes();
+                assert_eq!(TEST_BAPH_WORD.load(std::sync::atomic::Ordering::Acquire) as u32, 0xCAFE_BABE);
+                assert_eq!(target_word, 0x1234_5678);
+            }
+            drop(taken);
+
+            // `detach_parts` also coalesces write-only lists onto 1 fallback HostList.
+            list.pending_writes.push((addr, Written::Value(0x8765_4321), 4));
+            let parts = detach_parts(&[this]);
+            assert_eq!(parts.len(), 1);
+            assert_eq!(parts[0].1.len(), 1);
+            assert!(!has_pending_writes(&list));
+            if let Some(h) = parts[0].1[0].as_host() {
+                h.run_writes();
+                assert_eq!(target_word, 0x8765_4321);
+            }
+            drop(parts);
+        } else {
+            assert_eq!(TEST_BAPH_WORD.load(std::sync::atomic::Ordering::Acquire) as u32, 0xCAFE_BABE);
+            // Manual `pending_writes` marks `has_any_host_lists` and flushes via headless fallback.
+            list.pending_writes.push((addr, Written::Value(0x1234_5678), 4));
+            assert!(has_pending_writes(&list));
+            assert!(has_any_host_lists(this));
+            let (taken, order) = detach(&[this]);
+            assert!(taken.is_empty());
+            assert!(order.is_empty());
+            assert!(!has_pending_writes(&list));
+            assert_eq!(target_word, 0x1234_5678);
+
+            list.pending_writes.push((addr, Written::Value(0x8765_4321), 4));
+            let parts = detach_parts(&[this]);
+            assert!(parts.is_empty());
+            assert!(!has_pending_writes(&list));
+            assert_eq!(target_word, 0x8765_4321);
+        }
+
+        // `reset` discards unsubmitted `pending_writes` without executing them.
+        list.pending_writes.push((addr, Written::Value(0xDEAD_BEEF), 4));
+        let dummy_alloc: usize = 1;
+        let hr = reset(this, std::ptr::from_ref(&dummy_alloc).cast(), std::ptr::null());
+        assert_eq!(hr, crate::object::S_OK);
+        assert!(!has_pending_writes(&list));
+        assert_eq!(target_word, 0x8765_4321);
     }
 }

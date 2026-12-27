@@ -22,9 +22,8 @@
 //!   and `SymbolId::BAPHOMET_PROGRESS`).
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::time::Instant;
 
 use larp_d3d12_exec::cadence::parse_default_on;
@@ -37,10 +36,16 @@ use windows::Win32::Graphics::Direct3D12::{
     ID3D12GraphicsCommandList10,
 };
 
-type FastMap<K, V> = HashMap<K, V, super::gen_maps::FastHash>;
-
 const LOG_INTERVAL_MS: u64 = 5_000;
-const BAPHOMET_SHARD_COUNT: usize = 64;
+/// 4-way set-associative lock-free Baphomet flag table (`2048 * 4 = 8192`
+/// `AtomicU64` slots = `64 KiB` static BSS; each 4-slot set fits in 32 bytes /
+/// one cache line). Replaces the unbounded 64-Mutex `FastMap` table that leaked
+/// every submitted `host.id()` forever and contended on `list::close`/`submit`.
+const BAPHOMET_SET_COUNT: usize = 2048;
+const BAPHOMET_WAYS: usize = 4;
+const BAPHOMET_TABLE_LEN: usize = BAPHOMET_SET_COUNT * BAPHOMET_WAYS;
+const BAPHOMET_KEY_MASK: u64 = (1u64 << 62) - 1;
+const BAPHOMET_BITS_MASK: u64 = 0b11;
 const BAPH_BIT_UNAWAITED_LABEL: u8 = 1 << 0;
 const BAPH_BIT_LOOSE_SPLIT: u8 = 1 << 1;
 
@@ -63,10 +68,10 @@ static STATS_FRAMES_OBSERVED: AtomicU64 = AtomicU64::new(0);
 static STATS_LAST_FRAME: AtomicU64 = AtomicU64::new(0);
 static STATS_LAST_LOG_MS: AtomicU64 = AtomicU64::new(0);
 
-static BAPHOMET_LIST_SHARDS: [Mutex<Option<FastMap<u64, u8>>>; BAPHOMET_SHARD_COUNT] =
-    [const { Mutex::new(None) }; BAPHOMET_SHARD_COUNT];
-static BAPHOMET_SHARD_COUNTS: [AtomicUsize; BAPHOMET_SHARD_COUNT] =
-    [const { AtomicUsize::new(0) }; BAPHOMET_SHARD_COUNT];
+/// Packed entries: `0` = empty; non-zero = `((list_id & BAPHOMET_KEY_MASK) << 2) | (bits & 3)`
+/// where `bits != 0`, so every valid entry is non-zero even if `list_id == 0`.
+static BAPHOMET_TABLE: [AtomicU64; BAPHOMET_TABLE_LEN] =
+    [const { AtomicU64::new(0) }; BAPHOMET_TABLE_LEN];
 
 static START_TIME: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
 static SEGMENT_POOL: Mutex<SegmentPool> =
@@ -144,8 +149,15 @@ pub(crate) fn record_baphomet_suppressed() {
 }
 
 #[inline(always)]
-fn baphomet_shard_idx(list_id: u64) -> usize {
-    (((list_id.wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 58) as usize) & (BAPHOMET_SHARD_COUNT - 1)
+fn baphomet_set_base(list_id: u64) -> usize {
+    let set = (((list_id.wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 53) as usize)
+        & (BAPHOMET_SET_COUNT - 1);
+    set * BAPHOMET_WAYS
+}
+
+#[inline(always)]
+fn baphomet_pack(list_id: u64, bits: u8) -> u64 {
+    ((list_id & BAPHOMET_KEY_MASK) << 2) | u64::from(bits & (BAPHOMET_BITS_MASK as u8))
 }
 
 /// Kill-switch `LARP_BAPHOMET_COALESCE=0|1` (default `1`).
@@ -172,38 +184,84 @@ fn init_baphomet_enabled() -> bool {
 
 #[inline]
 fn baphomet_flags_insert(list_id: u64, bits: u8) {
+    let bits = bits & (BAPHOMET_BITS_MASK as u8);
     if bits == 0 {
         return;
     }
-    let idx = baphomet_shard_idx(list_id);
-    let mut guard = BAPHOMET_LIST_SHARDS[idx].lock().unwrap_or_else(|e| e.into_inner());
-    let map = guard.get_or_insert_with(FastMap::default);
-    let entry = map.entry(list_id).or_insert(0);
-    *entry |= bits;
-    BAPHOMET_SHARD_COUNTS[idx].store(map.len(), Ordering::Release);
+    let key = list_id & BAPHOMET_KEY_MASK;
+    let base = baphomet_set_base(list_id);
+    let packed = baphomet_pack(list_id, bits);
+    let mut empty_way: Option<usize> = None;
+    for w in 0..BAPHOMET_WAYS {
+        let slot = &BAPHOMET_TABLE[base + w];
+        let mut cur = slot.load(Ordering::Acquire);
+        if cur == 0 {
+            if empty_way.is_none() {
+                empty_way = Some(w);
+            }
+            continue;
+        }
+        if (cur >> 2) == key {
+            loop {
+                let merged = cur | u64::from(bits);
+                if merged == cur {
+                    return;
+                }
+                match slot.compare_exchange_weak(cur, merged, Ordering::AcqRel, Ordering::Acquire) {
+                    Ok(_) => return,
+                    Err(actual) if actual != 0 && (actual >> 2) == key => cur = actual,
+                    Err(_) => break,
+                }
+            }
+        }
+    }
+    if let Some(start_w) = empty_way {
+        for offset in 0..BAPHOMET_WAYS {
+            let slot = &BAPHOMET_TABLE[base + ((start_w + offset) & (BAPHOMET_WAYS - 1))];
+            let cur = slot.load(Ordering::Acquire);
+            if cur == 0 {
+                if slot
+                    .compare_exchange(0, packed, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    return;
+                }
+            } else if (cur >> 2) == key {
+                let _ = slot.fetch_or(u64::from(bits), Ordering::AcqRel);
+                return;
+            }
+        }
+    }
+    // Bounded fail-closed eviction when all 4 ways in the set are occupied:
+    // Baphomet flags are conservative optimization hints, so evicting a stale
+    // entry never compromises correctness and prevents unbounded table growth.
+    let victim = base + ((list_id as usize) & (BAPHOMET_WAYS - 1));
+    BAPHOMET_TABLE[victim].store(packed, Ordering::Release);
 }
 
 #[inline]
 fn baphomet_flags_get(list_id: u64) -> u8 {
-    let idx = baphomet_shard_idx(list_id);
-    if BAPHOMET_SHARD_COUNTS[idx].load(Ordering::Acquire) == 0 {
-        return 0;
+    let key = list_id & BAPHOMET_KEY_MASK;
+    let base = baphomet_set_base(list_id);
+    for w in 0..BAPHOMET_WAYS {
+        let val = BAPHOMET_TABLE[base + w].load(Ordering::Acquire);
+        if val != 0 && (val >> 2) == key {
+            return (val & BAPHOMET_BITS_MASK) as u8;
+        }
     }
-    let guard = BAPHOMET_LIST_SHARDS[idx].lock().unwrap_or_else(|e| e.into_inner());
-    guard.as_ref().and_then(|m| m.get(&list_id).copied()).unwrap_or(0)
+    0
 }
 
 #[inline]
 pub(crate) fn baphomet_flags_remove(list_id: u64) {
-    let idx = baphomet_shard_idx(list_id);
-    if BAPHOMET_SHARD_COUNTS[idx].load(Ordering::Acquire) == 0 {
-        return;
-    }
-    let mut guard = BAPHOMET_LIST_SHARDS[idx].lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(map) = guard.as_mut()
-        && map.remove(&list_id).is_some()
-    {
-        BAPHOMET_SHARD_COUNTS[idx].store(map.len(), Ordering::Release);
+    let key = list_id & BAPHOMET_KEY_MASK;
+    let base = baphomet_set_base(list_id);
+    for w in 0..BAPHOMET_WAYS {
+        let slot = &BAPHOMET_TABLE[base + w];
+        let val = slot.load(Ordering::Relaxed);
+        if val != 0 && (val >> 2) == key {
+            let _ = slot.compare_exchange(val, 0, Ordering::AcqRel, Ordering::Relaxed);
+        }
     }
 }
 
@@ -273,10 +331,31 @@ fn consume_unawaited_label_word() -> bool {
         .unwrap_or(false)
 }
 
+/// Fast TLS check whether the current thread has any pending Baphomet flags
+/// (`loose` or `label`) waiting to be sealed onto a closing/detaching `HostList`.
+#[inline(always)]
+pub(crate) fn has_pending_baphomet_tls() -> bool {
+    BAPHOMET_TLS
+        .try_with(|c| {
+            let (loose, label) = c.get();
+            loose || label
+        })
+        .unwrap_or(false)
+}
+
+/// Consumes ONLY the calling thread's `BAPHOMET_PROGRESS` unawaited-label flag
+/// (preserving `loose`) inside `list::write32`, preventing spurious `end_at_write`
+/// physical `HostList` splits and preventing stale label bits from leaking onto
+/// subsequent real cross-queue fence writes.
+#[inline(always)]
+pub(crate) fn take_unawaited_label_word() -> bool {
+    consume_unawaited_label_word()
+}
+
 /// Persists the calling thread's Baphomet TLS bits onto `list_id` when closing/detaching.
 #[inline(always)]
 pub(crate) fn seal_baphomet_flags(list_id: u64) {
-    if !enabled() || !baphomet_enabled() {
+    if !has_pending_baphomet_tls() || !enabled() || !baphomet_enabled() {
         return;
     }
     let baph_loose = consume_baphomet_loose_split();
@@ -562,7 +641,9 @@ mod tests {
         let before = stats();
         larp_baphomet_set_loose_split(true);
         larp_baphomet_mark_unawaited_label_word();
+        assert!(has_pending_baphomet_tls());
         seal_baphomet_flags(list_id);
+        assert!(!has_pending_baphomet_tls());
         assert!(is_list_baphomet_loose(list_id));
         assert!(is_list_baphomet_unawaited(list_id));
         baphomet_flags_remove(list_id);
@@ -571,5 +652,63 @@ mod tests {
         let after = stats();
         assert!(after.baphomet_loose_splits >= before.baphomet_loose_splits + 1);
         assert!(after.baphomet_inline_labels >= before.baphomet_inline_labels + 1);
+    }
+
+    #[test]
+    fn take_unawaited_label_word_isolates_label_from_loose_flag() {
+        let list_id = 0xB4F0_0002u64;
+        baphomet_flags_remove(list_id);
+        larp_baphomet_set_loose_split(true);
+        larp_baphomet_mark_unawaited_label_word();
+        assert!(take_unawaited_label_word());
+        assert!(!take_unawaited_label_word(), "label bit must be consumed once");
+        assert!(has_pending_baphomet_tls(), "loose bit must remain intact");
+        seal_baphomet_flags(list_id);
+        assert!(is_list_baphomet_loose(list_id));
+        assert!(!is_list_baphomet_unawaited(list_id));
+        baphomet_flags_remove(list_id);
+    }
+
+    #[test]
+    fn lock_free_baphomet_table_handles_zero_id_bounded_eviction_and_concurrency() {
+        // ID 0 works cleanly because non-zero bits distinguish it from empty `0`.
+        baphomet_flags_remove(0);
+        baphomet_flags_insert(0, BAPH_BIT_LOOSE_SPLIT);
+        assert!(is_list_baphomet_loose(0));
+        assert!(!is_list_baphomet_unawaited(0));
+        baphomet_flags_insert(0, BAPH_BIT_UNAWAITED_LABEL);
+        assert!(is_list_baphomet_loose(0));
+        assert!(is_list_baphomet_unawaited(0));
+        baphomet_flags_remove(0);
+        assert!(!is_list_baphomet_loose(0));
+        assert!(!is_list_baphomet_unawaited(0));
+
+        // Bounded eviction: inserting > BAPHOMET_TABLE_LEN IDs never panics or leaks.
+        let base_id = 0x5500_0000u64;
+        for id in base_id..base_id + (BAPHOMET_TABLE_LEN as u64 + 64) {
+            baphomet_flags_insert(id, BAPH_BIT_LOOSE_SPLIT);
+        }
+        assert!(is_list_baphomet_loose(base_id + BAPHOMET_TABLE_LEN as u64 + 63));
+        for id in base_id..base_id + (BAPHOMET_TABLE_LEN as u64 + 64) {
+            baphomet_flags_remove(id);
+        }
+
+        // Concurrent per-thread insert/read/remove across disjoint ID ranges.
+        std::thread::scope(|s| {
+            for tid in 0..4u64 {
+                s.spawn(move || {
+                    let start = 0x7700_0000u64 + tid * 1000;
+                    for id in start..start + 500 {
+                        baphomet_flags_insert(id, BAPH_BIT_LOOSE_SPLIT);
+                        baphomet_flags_insert(id, BAPH_BIT_UNAWAITED_LABEL);
+                        assert!(is_list_baphomet_loose(id));
+                        assert!(is_list_baphomet_unawaited(id));
+                        baphomet_flags_remove(id);
+                        assert!(!is_list_baphomet_loose(id));
+                        assert!(!is_list_baphomet_unawaited(id));
+                    }
+                });
+            }
+        });
     }
 }
