@@ -15,7 +15,7 @@
 
 use std::cell::Cell;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
@@ -118,10 +118,29 @@ const fn should_skip_buffer(in_arena: bool, already_held: bool) -> bool {
     in_arena || already_held
 }
 
+static PAUSED_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+/// True while `larp-bufahead` is sleeping for `IDLE_WAIT` (500 ms) on an empty queue.
+/// Guarded by `QUEUE` lock on both sides so `written()` wakes it on the first push
+/// after idle without waking on every single push during streaming bursts.
+static WORKER_PARKED_LONG: AtomicBool = AtomicBool::new(false);
+
+const COALESCE_BATCH: usize = 32;
+const COALESCE_WAIT: Duration = Duration::from_millis(2);
+const IDLE_WAIT: Duration = Duration::from_millis(500);
+const EMPTY_COALESCE_POLLS: u32 = 4;
+
+#[inline]
+const fn should_notify_worker(len_after: usize, parked_long: bool) -> bool {
+    parked_long || len_after == COALESCE_BATCH
+}
+
 /// Notes a deferred buffer view write `[address, address + len)` so the worker
 /// can pre-create its host copy ahead of the draw.
 pub(crate) fn written(address: u64, len: u64) {
     if address == 0 || len == 0 || !on() {
+        return;
+    }
+    if PAUSED_FRAME.load(Relaxed) == crate::frame::current() {
         return;
     }
     // Streaming-allocator arena slices and fed graphics-heap buffers already
@@ -144,8 +163,16 @@ pub(crate) fn written(address: u64, len: u64) {
         return;
     }
     q.push_back((address, len));
+    let len_after = q.len();
+    let was_parked_long = WORKER_PARKED_LONG.load(Relaxed);
+    let notify = should_notify_worker(len_after, was_parked_long);
+    if notify && was_parked_long {
+        WORKER_PARKED_LONG.store(false, Relaxed);
+    }
     drop(q);
-    WAKE.notify_one();
+    if notify {
+        WAKE.notify_one();
+    }
 }
 
 fn start_worker() {
@@ -182,19 +209,56 @@ fn worker() {
     let (mut frame_bytes, mut frame_count) = (0u64, 0u64);
     let mut idle: VecDeque<(Weak<Shadow>, u64, u64)> = VecDeque::new();
     let mut idle_bytes = 0u64;
+    let mut local: VecDeque<(u64, u64)> = VecDeque::new();
+    let mut empty_polls = 0u32;
 
     loop {
-        let (address, len) = {
+        let (address, len) = if let Some(item) = local.pop_front() {
+            item
+        } else {
             let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
             loop {
-                if let Some(item) = q.pop_front() {
-                    break item;
+                if !q.is_empty() {
+                    WORKER_PARKED_LONG.store(false, Relaxed);
+                    empty_polls = 0;
+                    if q.len() < COALESCE_BATCH {
+                        let deadline = std::time::Instant::now() + COALESCE_WAIT;
+                        while q.len() < COALESCE_BATCH {
+                            let rem = deadline.saturating_duration_since(std::time::Instant::now());
+                            if rem.is_zero() {
+                                break;
+                            }
+                            let (nq, res) = WAKE
+                                .wait_timeout(q, rem)
+                                .unwrap_or_else(|e| e.into_inner());
+                            q = nq;
+                            if res.timed_out() {
+                                break;
+                            }
+                        }
+                    }
+                    std::mem::swap(&mut local, &mut *q);
+                    break;
                 }
+                let wait = if empty_polls >= EMPTY_COALESCE_POLLS {
+                    WORKER_PARKED_LONG.store(true, Relaxed);
+                    IDLE_WAIT
+                } else {
+                    WORKER_PARKED_LONG.store(false, Relaxed);
+                    empty_polls = empty_polls.saturating_add(1);
+                    COALESCE_WAIT
+                };
                 q = WAKE
-                    .wait_timeout(q, Duration::from_millis(500))
+                    .wait_timeout(q, wait)
                     .map(|r| r.0)
                     .unwrap_or_else(|e| e.into_inner().0);
+                WORKER_PARKED_LONG.store(false, Relaxed);
             }
+            drop(q);
+            let Some(item) = local.pop_front() else {
+                continue;
+            };
+            item
         };
 
         let now_frame = crate::frame::current();
@@ -202,6 +266,7 @@ fn worker() {
             frame = now_frame;
             frame_bytes = 0;
             frame_count = 0;
+            PAUSED_FRAME.store(u64::MAX, Relaxed);
             // `idle` is pushed in non-decreasing `now_frame` order: expire old entries from front in O(expired).
             while let Some(&(_, bytes, made_frame)) = idle.front() {
                 if now_frame.saturating_sub(made_frame) > AGE_FRAMES {
@@ -213,7 +278,12 @@ fn worker() {
             }
         }
 
-        if frame_bytes.saturating_add(len) > max_frame_bytes || frame_count >= max_frame_n {
+        if frame_count >= max_frame_n || frame_bytes >= max_frame_bytes {
+            PAUSED_FRAME.store(now_frame, Relaxed);
+            local.clear();
+            continue;
+        }
+        if frame_bytes.saturating_add(len) > max_frame_bytes {
             continue;
         }
         if idle_bytes > max_idle_bytes
@@ -275,5 +345,14 @@ mod tests {
         assert!(should_skip_buffer(true, false));
         assert!(should_skip_buffer(false, true));
         assert!(should_skip_buffer(true, true));
+    }
+
+    #[test]
+    fn notifies_only_when_parked_long_or_batch_full() {
+        assert!(should_notify_worker(1, true));
+        assert!(should_notify_worker(COALESCE_BATCH, false));
+        assert!(!should_notify_worker(1, false));
+        assert!(!should_notify_worker(COALESCE_BATCH - 1, false));
+        assert!(!should_notify_worker(COALESCE_BATCH + 1, false));
     }
 }
