@@ -216,8 +216,9 @@ impl OnList {
 
 #[derive(Default)]
 struct Queries {
-    /// Host query heaps and their mapped read-back buffers, kept over
-    /// resets.
+    /// Host query heaps and their mapped read-back buffers, taken from
+    /// [`SPARES`] as the list's slots need them and returned at its reset
+    /// (`02-larpcity d2d6537ef #1426`, GPL-3.0-or-later).
     chunks: Vec<Chunk>,
     /// Slots taken since the reset, from the first chunk's first on.
     used: u32,
@@ -238,6 +239,57 @@ struct Chunk {
 // SAFETY: D3D12 objects are free-threaded; `data` is a persistent mapping
 // read once the list has run.
 unsafe impl Send for Chunk {}
+
+/// Pool of idle occlusion query heaps shared across command lists (`02-larpcity
+/// d2d6537ef #1426`, GPL-3.0-or-later; avoids holding ~256 KiB per list forever).
+struct Spares<T> {
+    free: Vec<T>,
+    made: u32,
+    since: Option<u64>,
+    said: bool,
+}
+
+impl<T> Spares<T> {
+    const SAY_AFTER: u64 = 3600;
+
+    const fn new() -> Self {
+        Self { free: Vec::new(), made: 0, since: None, said: false }
+    }
+
+    fn to_say(&mut self, frame: u64) -> Option<(u32, usize)> {
+        let due = self.since.is_some_and(|since| frame >= since.saturating_add(Self::SAY_AFTER));
+        (due && !std::mem::replace(&mut self.said, true)).then_some((self.made, self.free.len()))
+    }
+}
+
+static SPARES: std::sync::Mutex<Spares<Chunk>> = std::sync::Mutex::new(Spares::new());
+
+fn take_spare<T>(
+    spares: &std::sync::Mutex<Spares<T>>,
+    frame: u64,
+    make: impl FnOnce() -> Option<T>,
+) -> Option<T> {
+    let (spare, say) = {
+        let mut spares = spares.lock().unwrap_or_else(|e| e.into_inner());
+        (spares.free.pop(), spares.to_say(frame))
+    };
+    if let Some((made, free)) = say {
+        tracing::info!(
+            made,
+            free,
+            slots = CHUNK,
+            "occlusion queries: pooled host query heaps shared across command lists (said once)"
+        );
+    }
+    if spare.is_some() {
+        return spare;
+    }
+    let new = make()?;
+    let mut spares = spares.lock().unwrap_or_else(|e| e.into_inner());
+    spares.made += 1;
+    spares.since.get_or_insert(frame);
+    Some(new)
+}
 
 /// A title query open on a host list.
 pub(crate) struct Open {
@@ -309,7 +361,7 @@ impl Queries {
         }
         let slot = self.used;
         if (slot / CHUNK) as usize >= self.chunks.len() {
-            match chunk() {
+            match take_spare(&SPARES, crate::frame::current(), chunk) {
                 Some(c) => self.chunks.push(c),
                 None => {
                     for q in &mut self.open {
@@ -603,8 +655,12 @@ pub(crate) fn close(list: &crate::host::HostList) {
     }
 }
 
-/// `list` is reset: its slots are free, the answers it held let go.
+/// `list` is reset: its query heaps return to [`SPARES`] and its answers are let go.
 pub(crate) fn reset(list: &crate::host::HostList) {
+    reset_into(list, &SPARES);
+}
+
+fn reset_into(list: &crate::host::HostList, spares: &std::sync::Mutex<Spares<Chunk>>) {
     if !list.queries().active.swap(false, Ordering::Relaxed) {
         return;
     }
@@ -613,6 +669,10 @@ pub(crate) fn reset(list: &crate::host::HostList) {
     q.segment = None;
     q.open.clear();
     q.held.clear();
+    if !q.chunks.is_empty() {
+        // Lock order: list queries mutex, then leaf `SPARES` mutex.
+        spares.lock().unwrap_or_else(|e| e.into_inner()).free.append(&mut q.chunks);
+    }
     list.queries().open.store(false, Ordering::Relaxed);
 }
 
@@ -626,6 +686,9 @@ pub(crate) fn reset_owned(queries: &mut OnList) {
     q.segment = None;
     q.open.clear();
     q.held.clear();
+    if !q.chunks.is_empty() {
+        SPARES.lock().unwrap_or_else(|e| e.into_inner()).free.append(&mut q.chunks);
+    }
     *queries.open.get_mut() = false;
 }
 
@@ -754,4 +817,32 @@ pub(crate) fn report(frames: f64) {
         per(C_DRAWS_DROPPED),
         if shown.is_empty() { "none".to_owned() } else { shown.join(", ") },
     );
+}
+
+#[cfg(test)]
+mod spare_tests {
+    use super::{Spares, take_spare};
+    use std::sync::Mutex;
+
+    #[test]
+    fn spares_reuses_released_heaps_and_logs_once_after_delay() {
+        let late = 7 + Spares::<u32>::SAY_AFTER;
+        let mut empty = Spares::<u32>::new();
+        assert_eq!(empty.to_say(u64::MAX), None);
+
+        let spares = Mutex::new(Spares::new());
+        assert_eq!(take_spare(&spares, 7, || Some(1u32)), Some(1));
+        assert_eq!(take_spare(&spares, 8, || Some(2u32)), Some(2));
+        assert_eq!(take_spare(&spares, 9, || None), None);
+        assert_eq!(spares.lock().unwrap().made, 2);
+
+        spares.lock().unwrap().free.push(1);
+        assert_eq!(take_spare(&spares, 10, || panic!("must reuse free spare")), Some(1));
+
+        let mut g = spares.lock().unwrap();
+        g.free.push(2);
+        assert_eq!(g.to_say(late - 1), None);
+        assert_eq!(g.to_say(late), Some((2, 1)));
+        assert_eq!(g.to_say(late + 1), None);
+    }
 }

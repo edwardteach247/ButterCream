@@ -1923,11 +1923,17 @@ pub fn reserved(base: usize, len: usize, kind: u32, flags: u64, protect: u32, ti
         ALL_RESERVED.add(base, len);
     }
     let mut regions = REGIONS.write().unwrap_or_else(|e| e.into_inner());
+    let removed_exec = if !title_placed {
+        forget_freed(&mut regions, base, len)
+    } else {
+        false
+    };
     let end = base.saturating_add(len);
     if let Some(r) = regions.iter_mut().find(|r| r.base == base && r.len == len) {
         let old_had_exec = (r.protect & GPU_EXECUTE_READ) != 0;
         (r.kind, r.flags, r.protect) = (kind, flags, protect);
-        if (protect & GPU_EXECUTE_READ) != 0
+        if removed_exec
+            || (protect & GPU_EXECUTE_READ) != 0
             || old_had_exec
             || regions
                 .iter()
@@ -1937,7 +1943,8 @@ pub fn reserved(base: usize, len: usize, kind: u32, flags: u64, protect: u32, ti
         }
         return;
     }
-    let affects_exec = (protect & GPU_EXECUTE_READ) != 0
+    let affects_exec = removed_exec
+        || (protect & GPU_EXECUTE_READ) != 0
         || regions
             .iter()
             .any(|o| (o.protect & GPU_EXECUTE_READ) != 0 && o.base < end && o.base.saturating_add(o.len) > base);
@@ -1952,6 +1959,23 @@ pub fn reserved(base: usize, len: usize, kind: u32, flags: u64, protect: u32, ti
     if affects_exec {
         rebuild_exec_read_cache(&regions);
     }
+}
+
+/// Drops stale overlapping entries when the host chose `[base, base + len)`
+/// (`!title_placed`), since the host only allocates inside free address space
+/// (`02-larpcity 1b3be7de8 #1437`, GPL-3.0-or-later). Returns whether any removed
+/// entry carried `GPU_EXECUTE_READ`.
+fn forget_freed(regions: &mut Vec<Region>, base: usize, len: usize) -> bool {
+    let end = base.saturating_add(len);
+    let mut removed_exec = false;
+    regions.retain(|r| {
+        let keep = (r.base, r.len) == (base, len) || r.base >= end || r.base.saturating_add(r.len) <= base;
+        if !keep && (r.protect & GPU_EXECUTE_READ) != 0 {
+            removed_exec = true;
+        }
+        keep
+    });
+    removed_exec
 }
 
 /// Removes freed top-level reservation `[base, base + len)` from `ALL_RESERVED`
@@ -3658,5 +3682,31 @@ mod tests {
             VirtualFree(small, 0, MEM_RELEASE);
             VirtualFree(big, 0, MEM_RELEASE);
         }
+    }
+
+    #[test]
+    fn forget_freed_drops_stale_overlapping_entries_and_reports_exec_read() {
+        let make = |base, len, protect| Region {
+            base,
+            len,
+            kind: 0,
+            flags: 0,
+            protect,
+            counts: [const { AtomicU64::new(0) }; COUNTS],
+        };
+        let mut list = vec![
+            make(0x1000, 0x2000, GPU_EXECUTE_READ),
+            make(0x4000, 0x1000, 0),
+            make(0x6000, 0x1000, 0),
+        ];
+        assert!(forget_freed(&mut list, 0x1000, 0x4000));
+        let kept: Vec<(usize, usize)> = list.iter().map(|r| (r.base, r.len)).collect();
+        assert_eq!(kept, vec![(0x6000, 0x1000)]);
+
+        // Exact same `(base, len)` is preserved for in-place update; non-exec removal returns false.
+        let mut list2 = vec![make(0x1000, 0x2000, 0), make(0x1800, 0x0400, 0)];
+        assert!(!forget_freed(&mut list2, 0x1000, 0x2000));
+        let kept2: Vec<(usize, usize)> = list2.iter().map(|r| (r.base, r.len)).collect();
+        assert_eq!(kept2, vec![(0x1000, 0x2000)]);
     }
 }

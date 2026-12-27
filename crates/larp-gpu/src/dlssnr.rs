@@ -55,8 +55,10 @@ pub(crate) const WORLD_OUT_AFTER: D3D12_RESOURCE_STATES =
 
 /// Minimum driver version (`610.88`) required for Blackwell `SignedDirect` Feature 18.
 pub const MIN_DIRECT_DRIVER: u32 = 61088;
-/// Number of frames to back off after a non-OOM NGX create/evaluate failure (`FN2-P0.11`).
+/// Initial backoff after a non-OOM NGX create/evaluate failure (`FN2-P0.11`).
 pub const RELAPSE_FRAMES: u64 = 600;
+/// Maximum exponential relapse backoff cap (`32 * 600 = 19,200` frames; `20-tequila 400c8151`).
+pub const MAX_RELAPSE_FRAMES: u64 = RELAPSE_FRAMES * 32;
 /// `DLSSNR.Style` values.
 pub const STYLE_STANDARD: u32 = 0;
 pub const STYLE_NATURAL: u32 = 1;
@@ -291,10 +293,30 @@ pub const fn in_relapse_backoff(seq: u64, relapse_until_seq: u64) -> bool {
     relapse_until_seq != 0 && seq < relapse_until_seq
 }
 
-/// Computes the next frame sequence number at which a backed-off session retries.
+/// Computes exponential backoff duration in frames for consecutive failure `streak`
+/// (`600 -> 1200 -> 2400 -> 4800 -> 9600 -> 19200`, capped at [`MAX_RELAPSE_FRAMES`]).
+#[inline]
+pub const fn next_relapse_frames(streak: u32) -> u64 {
+    let shift = if streak > 5 { 5 } else { streak };
+    let scaled = RELAPSE_FRAMES.saturating_mul(1u64 << shift);
+    if scaled > MAX_RELAPSE_FRAMES {
+        MAX_RELAPSE_FRAMES
+    } else {
+        scaled
+    }
+}
+
+/// Computes the next frame sequence number at which a backed-off session retries
+/// for consecutive failure `streak`.
+#[inline]
+pub const fn next_relapse_until_for(seq: u64, streak: u32) -> u64 {
+    seq.saturating_add(next_relapse_frames(streak))
+}
+
+/// Computes the next frame sequence number at which a first-failure session retries.
 #[inline]
 pub const fn next_relapse_until(seq: u64) -> u64 {
-    seq.saturating_add(RELAPSE_FRAMES)
+    next_relapse_until_for(seq, 0)
 }
 
 static ASKED_SCALE_QUARTERS: AtomicU32 = AtomicU32::new(0);
@@ -1791,6 +1813,16 @@ struct RuntimeState {
     pipe: Option<UpsamplePipeline>,
     oom: OomGuard,
     relapse_until_seq: u64,
+    relapse_streak: u32,
+}
+
+impl RuntimeState {
+    fn schedule_relapse(&mut self, seq: u64) -> u64 {
+        let wait = next_relapse_frames(self.relapse_streak);
+        self.relapse_until_seq = seq.saturating_add(wait);
+        self.relapse_streak = self.relapse_streak.saturating_add(1).min(5);
+        wait
+    }
 }
 
 // SAFETY: D3D12 interfaces are free-threaded; handle access is serialized under `RUNTIME` + `dlss::lock()`.
@@ -1984,6 +2016,7 @@ pub(crate) fn record_world_plane0_with_guides(
             pipe: None,
             oom: OomGuard::new(),
             relapse_until_seq: 0,
+            relapse_streak: 0,
         });
         if state.oom.is_tripped() {
             return None;
@@ -2001,12 +2034,12 @@ pub(crate) fn record_world_plane0_with_guides(
                     // SAFETY: NGX capability export under `dlss::lock()`.
                     let rc = unsafe { (ngx.capability)(&mut caps_ptr) };
                     if !crate::dlss::succeeded(rc) || caps_ptr.is_null() {
-                        state.relapse_until_seq = next_relapse_until(seq);
+                        let retry_in_frames = state.schedule_relapse(seq);
                         BACKOFF_ACTIVE.store(true, Ordering::Release);
                         ACTIVE_RUNNING.store(false, Ordering::Release);
                         tracing::warn!(
                             code = format_args!("{rc:#x}"),
-                            retry_in_frames = RELAPSE_FRAMES,
+                            retry_in_frames,
                             "dlssnr: capability query failed for SignedDirect; backing off"
                         );
                         return None;
@@ -2028,12 +2061,12 @@ pub(crate) fn record_world_plane0_with_guides(
                             unsafe {
                                 let _ = (ngx.destroy)(caps_ptr);
                             }
-                            state.relapse_until_seq = next_relapse_until(seq);
+                            let retry_in_frames = state.schedule_relapse(seq);
                             BACKOFF_ACTIVE.store(true, Ordering::Release);
                             ACTIVE_RUNNING.store(false, Ordering::Release);
                             tracing::warn!(
                                 %why,
-                                retry_in_frames = RELAPSE_FRAMES,
+                                retry_in_frames,
                                 "dlssnr: Blackwell SignedDirect initialization refused; backing off"
                             );
                             return None;
@@ -2108,13 +2141,13 @@ pub(crate) fn record_world_plane0_with_guides(
                 crate::host::retire((retired_handle, retired_slots));
                 trip_oom("allocate parameters");
             } else {
-                state.relapse_until_seq = next_relapse_until(seq);
+                let retry_in_frames = state.schedule_relapse(seq);
                 BACKOFF_ACTIVE.store(true, Ordering::Release);
                 ACTIVE_RUNNING.store(false, Ordering::Release);
                 NEED_RESET.store(true, Ordering::Release);
                 tracing::warn!(
                     code = format_args!("{alloc_rc:#x}"),
-                    retry_in_frames = RELAPSE_FRAMES,
+                    retry_in_frames,
                     "dlssnr: parameter allocation failed; backing off"
                 );
                 drop(ngx_guard);
@@ -2169,13 +2202,13 @@ pub(crate) fn record_world_plane0_with_guides(
                     unsafe {
                         let _ = (ngx.destroy)(params_ptr);
                     }
-                    state.relapse_until_seq = next_relapse_until(seq);
+                    let retry_in_frames = state.schedule_relapse(seq);
                     BACKOFF_ACTIVE.store(true, Ordering::Release);
                     ACTIVE_RUNNING.store(false, Ordering::Release);
                     NEED_RESET.store(true, Ordering::Release);
                     tracing::warn!(
                         code = format_args!("{create_rc:#x}"),
-                        retry_in_frames = RELAPSE_FRAMES,
+                        retry_in_frames,
                         "dlssnr: Feature 18 create failed; backing off"
                     );
                     drop(ngx_guard);
@@ -2215,6 +2248,7 @@ pub(crate) fn record_world_plane0_with_guides(
         match state.oom.classify(eval_rc) {
             EvalOutcome::Applied => {
                 state.relapse_until_seq = 0;
+                state.relapse_streak = 0;
                 BACKOFF_ACTIVE.store(false, Ordering::Release);
                 ACTIVE_RUNNING.store(true, Ordering::Release);
                 let pipe = state.pipe.as_ref()?;
@@ -2311,13 +2345,13 @@ pub(crate) fn record_world_plane0_with_guides(
                         (&slot.out_tex, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON),
                     ],
                 );
-                state.relapse_until_seq = next_relapse_until(seq);
+                let retry_in_frames = state.schedule_relapse(seq);
                 BACKOFF_ACTIVE.store(true, Ordering::Release);
                 ACTIVE_RUNNING.store(false, Ordering::Release);
                 NEED_RESET.store(true, Ordering::Release);
                 tracing::warn!(
                     code = format_args!("{eval_rc:#x}"),
-                    retry_in_frames = RELAPSE_FRAMES,
+                    retry_in_frames,
                     "dlssnr: Feature 18 evaluate failed; backing off"
                 );
                 None
@@ -2563,6 +2597,7 @@ mod tests {
     #[test]
     fn relapse_backoff_live_toggle_and_status_classification() {
         assert_eq!(RELAPSE_FRAMES, 600);
+        assert_eq!(MAX_RELAPSE_FRAMES, 19_200);
         assert!(!in_relapse_backoff(10, 0));
         let until = next_relapse_until(10);
         assert_eq!(until, 610);
@@ -2570,6 +2605,12 @@ mod tests {
         assert!(in_relapse_backoff(609, until));
         assert!(!in_relapse_backoff(610, until));
         assert_eq!(next_relapse_until(u64::MAX - 5), u64::MAX);
+        assert_eq!(
+            [0, 1, 2, 3, 4, 5, 6, 99].map(next_relapse_frames),
+            [600, 1_200, 2_400, 4_800, 9_600, 19_200, 19_200, 19_200]
+        );
+        assert_eq!(next_relapse_until_for(100, 3), 4_900);
+        assert_eq!(next_relapse_until_for(u64::MAX - 100, 5), u64::MAX);
 
         // 2A live toggle transitions.
         let prev_en = ENABLED.load(Ordering::Relaxed);
