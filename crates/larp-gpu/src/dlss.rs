@@ -148,12 +148,15 @@ fn upscaler_of(taken: u64) -> u32 {
 
 /// Resolves the active upscaler from `asked` and backend readiness:
 /// - `DEFAULT`: `DLSS -> FSR -> XESS -> OWN`
+/// - `DLSS` when unavailable (e.g. AMD/Intel/GTX): cleanly falls back
+///   `DLSS -> FSR -> XESS -> OWN` so DLSS presets still upscale cleanly.
 /// - `XESS` when unavailable (e.g. upfront probe failed): cleanly falls back
 ///   `XESS -> FSR -> OWN` (`W11E++-2`, clean Rust implementation).
 /// - Any other requested backend falls back to `OWN` when unavailable.
 fn resolve_upscaler(asked: u32, is_ready: impl Fn(u32) -> bool) -> u32 {
     match asked {
         DEFAULT => [DLSS, FSR, XESS].into_iter().find(|&u| is_ready(u)).unwrap_or(OWN),
+        DLSS if !is_ready(DLSS) => [FSR, XESS].into_iter().find(|&u| is_ready(u)).unwrap_or(OWN),
         XESS if !is_ready(XESS) => {
             if is_ready(FSR) {
                 FSR
@@ -167,12 +170,26 @@ fn resolve_upscaler(asked: u32, is_ready: impl Fn(u32) -> bool) -> u32 {
 }
 
 /// The upscaler asked for, as it can answer: the default is DLSS where it
-/// is ready, else FSR where it is, else XeSS, else the title's own; when XeSS
-/// was asked for and failed its probe, falls back cleanly `XESS -> FSR -> OWN`
+/// is ready, else FSR where it is, else XeSS, else the title's own; when DLSS
+/// or XeSS was asked for and is unavailable, falls back cleanly to FSR/XeSS/OWN
 /// ([`status`] says why).
 fn asked_upscaler() -> u32 {
     let asked = ASKED_UPSCALER.load(Relaxed);
     let resolved = resolve_upscaler(asked, ready);
+    if asked == DLSS && resolved != DLSS {
+        static SAID_DLSS: AtomicBool = AtomicBool::new(false);
+        if !SAID_DLSS.swap(true, Relaxed) {
+            let why = MISSING[DLSS as usize - 1]
+                .get()
+                .map(String::as_str)
+                .unwrap_or("not ready");
+            tracing::warn!(
+                reason = why,
+                fallback = name(resolved),
+                "upscaler: NVIDIA DLSS unavailable; falling back cleanly (DLSS -> FSR -> XESS -> OWN)"
+            );
+        }
+    }
     if asked == XESS && resolved != XESS {
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Relaxed) {
@@ -4985,6 +5002,11 @@ mod jitter_sign_tests {
         assert_eq!(resolve_upscaler(DEFAULT, |u| u == FSR || u == XESS), FSR);
         assert_eq!(resolve_upscaler(DEFAULT, |u| u == XESS), XESS);
         assert_eq!(resolve_upscaler(DEFAULT, |_| false), OWN);
+        // Explicit DLSS on non-RTX (AMD/Intel/GTX) cascades cleanly DLSS -> FSR -> XESS -> OWN.
+        assert_eq!(resolve_upscaler(DLSS, |u| u == DLSS || u == FSR), DLSS);
+        assert_eq!(resolve_upscaler(DLSS, |u| u == FSR || u == XESS), FSR);
+        assert_eq!(resolve_upscaler(DLSS, |u| u == XESS), XESS);
+        assert_eq!(resolve_upscaler(DLSS, |_| false), OWN);
     }
 
     #[test]
