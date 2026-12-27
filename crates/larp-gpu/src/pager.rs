@@ -207,7 +207,7 @@ static TITLE_CATEGORIES: [AtomicU64; CATEGORIES] = [const { AtomicU64::new(0) };
 /// (`SHARES` `0x98D_26E0`) while keeping `g_mem_stream_pool_budget` intact
 /// (`ELASTIC_BASE == 0`), this 1 Hz loop grows only categories showing active
 /// demand (`OF_KINDS` `0x9C3_E120`) back toward the console's own budgets when
-/// DXGI headroom (`left >= 256 MiB`) and host RAM (`!heaps::low_ram()`) stay
+/// DXGI headroom (`left >= 640 MiB`) and host RAM (`!heaps::low_ram()`) stay
 /// calm for 3 ticks, and shrinks `1..=4` steps immediately on `left < 0` with
 /// exponential re-growth cooldown (`[10, 20, 40, 80, 160]` s, reset after 300 s).
 /// Kind index `2` (`AIM_FIXED_KIND`) is never mutated after boot because RAGE
@@ -216,7 +216,7 @@ const AIM_TEXTURES: usize = 0;
 const AIM_FIXED_KIND: usize = 2;
 const AIM_TEXTURES_LEFT: u64 = 250 << 20;
 const AIM_STEPS: u64 = 16;
-const AIM_ROOM: i64 = 256 << 20;
+const AIM_ROOM: i64 = 640 << 20;
 const AIM_CALM: u32 = 3;
 const AIM_BETWEEN: u32 = 2;
 const AIM_RESTS: [u32; 5] = [10, 20, 40, 80, 160];
@@ -557,6 +557,13 @@ pub(crate) fn aim_tick(card: u64, target: u64) {
                 .count();
             let size_pct = read_texture_size(t.size).map(|s| s * 100.0);
             let left_val = left.unwrap_or(0);
+            let tex_changed = after[AIM_TEXTURES] != before[AIM_TEXTURES];
+            let verb = match (is_grow, tex_changed) {
+                (true, true) => "grew",
+                (true, false) => "grew (other categories)",
+                (false, true) => "shrank",
+                (false, false) => "shrank (other categories)",
+            };
             tracing::info!(
                 aim_active = 1,
                 aim_ticks = ticks,
@@ -573,7 +580,7 @@ pub(crate) fn aim_tick(card: u64, target: u64) {
                 rest_secs,
                 card_left_mb = left_val >> 20,
                 "streamed memory: aim {} (aim_active=1 aim_ticks={} aim_grows={} aim_shrinks={} aim_cooldown_skips={} aim_step={}): textures {} -> {} MiB (floor {}..{} MiB), others={}, rest={}s, card {} MiB {}",
-                if is_grow { "grew" } else { "shrank" },
+                verb,
                 ticks,
                 grows,
                 shrinks,
@@ -7007,9 +7014,14 @@ mod partial_unmap_tests {
         assert_eq!(aim.step(used, Some(AIM_ROOM), true), AimOutcome::Unchanged);
         assert_eq!(aim.step(used, Some(AIM_ROOM), true), AimOutcome::Unchanged);
 
-        // Reset calm via `None`, then verify 3 consecutive calm ticks are required with demand active.
+        // Reset calm via `None`, then verify 256 MiB headroom does NOT grow (`AIM_ROOM = 640 MiB`),
+        // and 3 consecutive calm ticks at `AIM_ROOM` are required with demand active.
         assert_eq!(aim.step(used, None, true), AimOutcome::Unchanged);
         used[AIM_TEXTURES] = least[AIM_TEXTURES] - AIM_TEXTURES_LEFT;
+        assert_eq!(AIM_ROOM, 640 << 20);
+        for _ in 0..4 {
+            assert_eq!(aim.step(used, Some(256 << 20), true), AimOutcome::Unchanged);
+        }
         assert_eq!(aim.step(used, Some(AIM_ROOM), true), AimOutcome::Unchanged);
         assert_eq!(aim.step(used, Some(AIM_ROOM), true), AimOutcome::Unchanged);
         assert!(matches!(aim.step(used, Some(AIM_ROOM), true), AimOutcome::Grew { .. }));
