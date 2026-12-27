@@ -41000,6 +41000,14 @@ impl Host {
             OVERSIZED_SWAPCHAIN.load(Ordering::Relaxed),
         );
         let _ = crate::hdr::refresh_swap_chain_once(&p.swap_chain, p.format);
+        {
+            static HDR_POLL_ORIGIN: OnceLock<std::time::Instant> = OnceLock::new();
+            let now_ms = HDR_POLL_ORIGIN
+                .get_or_init(std::time::Instant::now)
+                .elapsed()
+                .as_millis() as u64;
+            let _ = crate::hdr::poll_swap_chain_output(&p.swap_chain, p.format, now_ms);
+        }
         // Frame generation shows the frame itself, behind the frames it
         // generates before it, unless the frame is read back at once.
         let bundle_req = crate::bug_bundle::ARM.wants();

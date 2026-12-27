@@ -79,7 +79,7 @@ pub(crate) fn raised(level: u32, is_anisotropic: bool, floor: Option<u32>) -> u3
 }
 
 /// The fields both forms share.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
 struct Fields {
     /// Point 0, bilinear 1, anisotropic point 2, anisotropic bilinear 3.
     mag: u32,

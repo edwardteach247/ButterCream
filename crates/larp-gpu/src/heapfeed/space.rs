@@ -2249,9 +2249,12 @@ impl ContiguousWindow {
         let Some(cached) = &self.cached else {
             return LastingCopyStats::default();
         };
-        let Some(base_off) = cached.inside(addr, bytes) else {
+        let Some((base_off, clipped_len)) = cached.inside(addr, bytes) else {
             return LastingCopyStats::default();
         };
+        if addr < cached.own_start || clipped_len < bytes {
+            return self.whole_lasting_copy(addr, bytes);
+        }
         if let Some(seed) = full_seed {
             let n = seed.len().min(bytes);
             if !self.cached_cpu_ptr.is_null() {
@@ -2305,9 +2308,9 @@ impl ContiguousWindow {
             let mut runs: Vec<(usize, usize)> = Vec::with_capacity(spans.len());
             for &(sa, sb) in spans {
                 let Some(len) = sb.checked_sub(sa) else { continue };
-                if let Some(off) = cached.inside(sa, len) {
-                    runs.push((off, len));
-                    copied = copied.saturating_add(len);
+                if let Some((off, clipped)) = cached.inside(sa, len) {
+                    runs.push((off, clipped));
+                    copied = copied.saturating_add(clipped);
                 }
             }
             if !runs.is_empty() {

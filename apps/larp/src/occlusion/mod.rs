@@ -53,7 +53,7 @@ pub unsafe fn install(spec: &OcclusionSpec, base: usize) -> Result<(), String> {
             .ok_or_else(|| "occlusion RVA overflow".to_owned())?;
         // SAFETY: caller guarantees mapped image before title execution.
         unsafe {
-            larp_loader::detour::detour(
+            larp_loader::detour(
                 target,
                 function.entry,
                 function.rip_relative,

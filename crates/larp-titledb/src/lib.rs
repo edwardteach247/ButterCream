@@ -210,6 +210,17 @@ pub enum SymbolId {
     RecordQueuePut1,
     // NS3-1.5 / NS3-2.3 sibling (`W23A-5`): pager watch global for `wt-81-ns3-2-vram`.
     PagerWatch,
+    // Wave 22 (`W22C-1` AVX-512 software occlusion & `W22A-1` 60k texture-streaming record pool).
+    OcclusionMesh,
+    OcclusionSmall,
+    OcclusionLarge,
+    OcclusionCutter0,
+    OcclusionCutter1,
+    OcclusionCutter2,
+    OcclusionCutter3,
+    OcclusionCutter4,
+    TextureRoomMade,
+    TextureRoomMaker,
 }
 
 impl SymbolId {
@@ -1101,7 +1112,90 @@ pub const RETAIL_1_0_2_1_SYMBOLS: &[SymbolEntry] = &[
         prologue_mask: &[PrologueByte::Wildcard; 8],
         subsystem: Subsystem::Memory,
     },
+    // Wave 22 (`W22C-1`, `119-tempo 9618f24+032aa28`): bit-exact AVX-512 software occlusion hooks.
+    SymbolEntry {
+        id: SymbolId::OcclusionMesh,
+        name: "occlusion_mesh",
+        rva: 0x04DE_9760,
+        prologue_mask: exact_bytes![0x41, 0x57, 0x41, 0x56, 0x41, 0x55],
+        subsystem: Subsystem::Graphics,
+    },
+    SymbolEntry {
+        id: SymbolId::OcclusionSmall,
+        name: "occlusion_small",
+        rva: 0x0528_36E0,
+        prologue_mask: exact_bytes![0x56, 0x48, 0x81, 0xEC, 0xD0, 0x01, 0x00, 0x00],
+        subsystem: Subsystem::Graphics,
+    },
+    SymbolEntry {
+        id: SymbolId::OcclusionLarge,
+        name: "occlusion_large",
+        rva: 0x0528_3BF0,
+        prologue_mask: exact_bytes![0x41, 0x57, 0x41, 0x56, 0x41, 0x55],
+        subsystem: Subsystem::Graphics,
+    },
+    SymbolEntry {
+        id: SymbolId::OcclusionCutter0,
+        name: "occlusion_cutter_0",
+        rva: 0x04DE_B200,
+        prologue_mask: &[PrologueByte::Wildcard; 4],
+        subsystem: Subsystem::Graphics,
+    },
+    SymbolEntry {
+        id: SymbolId::OcclusionCutter1,
+        name: "occlusion_cutter_1",
+        rva: 0x04DE_A8E0,
+        prologue_mask: &[PrologueByte::Wildcard; 4],
+        subsystem: Subsystem::Graphics,
+    },
+    SymbolEntry {
+        id: SymbolId::OcclusionCutter2,
+        name: "occlusion_cutter_2",
+        rva: 0x04DE_AB20,
+        prologue_mask: &[PrologueByte::Wildcard; 4],
+        subsystem: Subsystem::Graphics,
+    },
+    SymbolEntry {
+        id: SymbolId::OcclusionCutter3,
+        name: "occlusion_cutter_3",
+        rva: 0x04DE_AD60,
+        prologue_mask: &[PrologueByte::Wildcard; 4],
+        subsystem: Subsystem::Graphics,
+    },
+    SymbolEntry {
+        id: SymbolId::OcclusionCutter4,
+        name: "occlusion_cutter_4",
+        rva: 0x04DE_AFB0,
+        prologue_mask: &[PrologueByte::Wildcard; 4],
+        subsystem: Subsystem::Graphics,
+    },
+    // Wave 22 (`W22A-1`, `02-larpcity d5cb16a4b` #1396): 40k -> 60k texture-streaming record pool.
+    SymbolEntry {
+        id: SymbolId::TextureRoomMade,
+        name: "texture_room_made",
+        rva: 0x05DC_1061,
+        prologue_mask: &[PrologueByte::Wildcard; 5],
+        subsystem: Subsystem::Streaming,
+    },
+    SymbolEntry {
+        id: SymbolId::TextureRoomMaker,
+        name: "texture_room_maker",
+        rva: 0x05B5_5A90,
+        prologue_mask: &[PrologueByte::Wildcard; 4],
+        subsystem: Subsystem::Streaming,
+    },
 ];
+
+/// Verified retail `1.0.2.1` constants for Wave 22 (`W22C-1` AVX-512 software occlusion
+/// and `W22A-1` 60,000-entry texture-streaming record pool).
+pub mod w22 {
+    pub const OCCLUSION_MESH_ENTRY: &[u8] = &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55];
+    pub const OCCLUSION_SMALL_ENTRY: &[u8] = &[0x56, 0x48, 0x81, 0xEC, 0xD0, 0x01, 0x00, 0x00];
+    pub const OCCLUSION_LARGE_ENTRY: &[u8] = &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55];
+    pub const TEXTURE_ROOM_STOCK: u32 = 40_000;
+    pub const TEXTURE_ROOM_MOST: u32 = 60_000;
+    pub const TEXTURE_ROOM_TABLE_MORE: u32 = 4_096;
+}
 
 /// Verified retail `1.0.2.1` constants for `NS3-1.5` (`W23A-4` #1405 pack-entry
 /// null-type guard and `W23A-9(d)` clean-room 128-task recording ring wait cap).
@@ -2334,10 +2428,10 @@ mod tests {
 
     #[test]
     fn all_retail_1_0_2_1_symbols_have_non_empty_prologues() {
-        assert_eq!(RETAIL_1_0_2_1_SYMBOLS.len(), 100);
+        assert_eq!(RETAIL_1_0_2_1_SYMBOLS.len(), 110);
         assert!(
             RETAIL_1_0_2_1_SYMBOLS.iter().all(|s| !s.prologue_mask.is_empty()),
-            "all 100 retail 1.0.2.1 TitleDB entries must carry a non-empty prologue_mask"
+            "all 110 retail 1.0.2.1 TitleDB entries must carry a non-empty prologue_mask"
         );
 
         let db = TitleDb::retail_1_0_2_1();

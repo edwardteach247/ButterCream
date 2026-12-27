@@ -57,6 +57,8 @@ mod mips;
 mod mods;
 #[cfg(windows)]
 mod nvprofile;
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod occlusion;
 mod on256_turns;
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod p78_parallel;

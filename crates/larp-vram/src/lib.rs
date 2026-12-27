@@ -23,9 +23,11 @@ pub use transient_alias::{
     is_dlss_rr_gbuffer_rgba8,
 };
 pub use virtual_mip::{
-    DualTileArenaStats, StandardMipTiling, TexTileArena, TexTilePlan, TileArenaCounters,
+    DualTileArenaStats, FINE_TILE_DEFRAG_MIN_FREE_TILES, FINE_TILE_HEAP_HIGH_BYTES,
+    FINE_TILE_HEAP_LOW_BYTES, StandardMipTiling, TexTileArena, TexTilePlan, TileArenaCounters,
     TileCoord, VIRTUAL_SHELL_LRU_CAP, VirtualMipLedger, VirtualMipState, VirtualMipsMode,
     VirtualMipsPolicy, VirtualMipsTier, VirtualShellKey, classify_tex_tile_arena,
-    parse_virtual_mips_mode, resolve_virtual_mips_policy, split_tile_chunks, standard_mip_keys,
-    tile_start_coord_xyz, validate_tex_tile_plan, virtual_mips_headroom_step,
+    fine_tile_defrag_pressure, fine_tile_heap_bytes_for_vram, parse_virtual_mips_mode,
+    resolve_virtual_mips_policy, should_reclaim_empty_fine_heap, split_tile_chunks,
+    standard_mip_keys, tile_start_coord_xyz, validate_tex_tile_plan, virtual_mips_headroom_step,
 };

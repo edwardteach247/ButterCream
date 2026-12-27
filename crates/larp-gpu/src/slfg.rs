@@ -2621,18 +2621,24 @@ mod slfg_stability_tests {
         assert!(idle.due(6_000, true));
         // Non-qualifying frame resets the 5 s window.
         assert!(!idle.due(7_000, false));
-        assert!(!idle.due(7_500, true));
+        for now in (7_500..12_500).step_by(1_000) {
+            assert!(!idle.due(now, true));
+        }
         assert!(!idle.due(12_499, true));
         assert!(idle.due(12_500, true));
         // >= 2 s gap resets the 5 s window.
-        assert!(!idle.due(15_000, true));
+        for now in (15_000..20_000).step_by(1_000) {
+            assert!(!idle.due(now, true));
+        }
         assert!(!idle.due(19_999, true));
         assert!(idle.due(20_000, true));
         // Resize resets even when FG is already off.
         let fg_per = AtomicU32::new(1);
         let mut s = State { on: false, input_off_trim: idle, ..State::default() };
         assert!(resizing_with(true, Some(&mut s), &fg_per, |_| Some(-1)));
-        assert!(!s.input_off_trim.due(21_000, true));
+        for now in (21_000..26_000).step_by(1_000) {
+            assert!(!s.input_off_trim.due(now, true));
+        }
         assert!(!s.input_off_trim.due(25_999, true));
         assert!(s.input_off_trim.due(26_000, true));
     }

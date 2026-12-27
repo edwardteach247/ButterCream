@@ -824,8 +824,15 @@ impl PresentPacer {
         if gpu_us == 0 || gpu_us > MAX_SAMPLE_US {
             return;
         }
-        self.gpu_time_from_wall_span
-            .store(from_wall_span, Release);
+        let was_wall_span = self.gpu_time_from_wall_span.swap(from_wall_span, AcqRel);
+        if was_wall_span != from_wall_span {
+            // Switching between coarse wall-span `gpu_timer` estimates and true
+            // driver/HW timestamps must re-seed the EMA rather than blending
+            // inflated wall-span gaps into true HW GPU utilization.
+            self.gpu_tail_ema_us.store(gpu_us, Release);
+            self.gpu_mad_us.store(0, Release);
+            return;
+        }
         let mut prev_ema = 0u64;
         let _ = self.gpu_tail_ema_us.fetch_update(AcqRel, Acquire, |prev| {
             prev_ema = prev;

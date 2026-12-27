@@ -559,6 +559,25 @@ pub fn run(
     // and guard vehicle GPU buffer pool free-list walks & double-allocs (vehfree + vehlock).
     crate::jobpool::install(&hash, image.base());
     crate::poolfix::install(&hash, image.base());
+    if build.is_some() {
+        let db = larp_loader::larp_titledb::TitleDb::retail_1_0_2_1();
+        if let (Some(made), Some(maker)) = (
+            db.rva(larp_loader::larp_titledb::SymbolId::TextureRoomMade),
+            db.rva(larp_loader::larp_titledb::SymbolId::TextureRoomMaker),
+        ) {
+            let spec = crate::poolfix::TexturePoolSpec {
+                made: made as usize,
+                maker: maker as usize,
+                stock: larp_loader::larp_titledb::w22::TEXTURE_ROOM_STOCK,
+                most: larp_loader::larp_titledb::w22::TEXTURE_ROOM_MOST,
+                table_more: larp_loader::larp_titledb::w22::TEXTURE_ROOM_TABLE_MORE,
+            };
+            // SAFETY: mapped verified retail 1.0.2.1 image; no title thread runs yet.
+            if let Err(why) = unsafe { crate::poolfix::install_texture_room(spec, image.base()) } {
+                tracing::warn!(why, "texture records: 60k pool expansion skipped");
+            }
+        }
+    }
     crate::on256_turns::install(&hash, image.base());
     crate::baphomet::install(&hash, image.base());
     crate::poolfull::install(&hash, image.base());
@@ -575,6 +594,58 @@ pub fn run(
             crate::rage_opt::install(image.base(), image.info());
             #[cfg(all(windows, target_arch = "x86_64"))]
             crate::zeroing::install(image.base(), image.info());
+        }
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        if build.is_some() {
+            let db = larp_loader::larp_titledb::TitleDb::retail_1_0_2_1();
+            if let (
+                Some(mesh),
+                Some(small),
+                Some(large),
+                Some(c0),
+                Some(c1),
+                Some(c2),
+                Some(c3),
+                Some(c4),
+            ) = (
+                db.rva(larp_loader::larp_titledb::SymbolId::OcclusionMesh),
+                db.rva(larp_loader::larp_titledb::SymbolId::OcclusionSmall),
+                db.rva(larp_loader::larp_titledb::SymbolId::OcclusionLarge),
+                db.rva(larp_loader::larp_titledb::SymbolId::OcclusionCutter0),
+                db.rva(larp_loader::larp_titledb::SymbolId::OcclusionCutter1),
+                db.rva(larp_loader::larp_titledb::SymbolId::OcclusionCutter2),
+                db.rva(larp_loader::larp_titledb::SymbolId::OcclusionCutter3),
+                db.rva(larp_loader::larp_titledb::SymbolId::OcclusionCutter4),
+            ) {
+                let spec = crate::occlusion::OcclusionSpec {
+                    mesh: larp_game::hooks::Function {
+                        rva: mesh as usize,
+                        entry: larp_loader::larp_titledb::w22::OCCLUSION_MESH_ENTRY,
+                        rip_relative: &[],
+                    },
+                    small: larp_game::hooks::Function {
+                        rva: small as usize,
+                        entry: larp_loader::larp_titledb::w22::OCCLUSION_SMALL_ENTRY,
+                        rip_relative: &[],
+                    },
+                    large: larp_game::hooks::Function {
+                        rva: large as usize,
+                        entry: larp_loader::larp_titledb::w22::OCCLUSION_LARGE_ENTRY,
+                        rip_relative: &[],
+                    },
+                    cutters: [
+                        c0 as usize,
+                        c1 as usize,
+                        c2 as usize,
+                        c3 as usize,
+                        c4 as usize,
+                    ],
+                };
+                // SAFETY: mapped verified retail 1.0.2.1 image; no title thread runs yet.
+                if let Err(why) = unsafe { crate::occlusion::install(&spec, image.base()) } {
+                    tracing::warn!(why, "occlusion: AVX-512 install failed; leaving title occlusion active");
+                }
+            }
         }
     }
     // RtBvhHeap expansion (`LARP_RT_BVH_HEAP_MB=auto|0|501..=1536`; auto-scales to
@@ -732,6 +803,12 @@ pub fn run(
     larp_hle::mousehook::set_turn_callback(crate::hooks::note_mouse_camera_turn_u32);
     // Wire frontend/pause probe into stream pager for bounded pause-menu / map-tile loan (`38-neon-tequila 1fcbf04`).
     larp_hle::pager::set_paused_probe(larp_hle::mousehook::is_paused_or_frontend);
+    if build.is_some()
+        && let Some(watch_addr) = larp_loader::larp_titledb::TitleDb::retail_1_0_2_1()
+            .resolve(image.base(), larp_loader::larp_titledb::SymbolId::PagerWatch)
+    {
+        larp_hle::pager::set_watch(watch_addr);
+    }
     // Keyboard driving and the vehicle camera auto-center switch (both opt-in).
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::vehicle::install(&hash, image.base()) };

@@ -19755,11 +19755,20 @@ mod old_shadows_tests {
     #[test]
     fn replay_clears_byte_views_and_keeps_allocated_slots() {
         let mut state = State::default();
-        state.list_views.insert((7, 0), 3);
+        state.list_views.push((
+            7,
+            0,
+            ListView {
+                slot: 3,
+                base: 0,
+                width: 64,
+            },
+        ));
         state.byte_views.insert((7, [9; 4]), (12, 1));
         state.part += 1;
         state.byte_views.clear();
-        assert!(state.byte_views.is_empty());
-        assert_eq!(state.list_views[&(7, 0)], 3);
+        assert_eq!(state.byte_views.get(&(7, [9; 4])), None);
+        assert_eq!(state.list_views.len(), 1);
+        assert_eq!(state.list_views[0].2.slot, 3);
     }
 }

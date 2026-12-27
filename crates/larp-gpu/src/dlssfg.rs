@@ -5980,8 +5980,8 @@ fn streamline_frame(inputs: Inputs) -> Option<ForStreamline> {
     let earlier = earlier_slot
         .filter(|(_, was, prev_gen)| *was == camera && *prev_gen == inputs.generation)
         .map(|(v, _, _)| v);
-    let pos = |v: &View| [v.to_world[3][0], v.to_world[3][1], v.to_world[3][2]];
-    let fwd = |v: &View| [v.to_world[2][0], v.to_world[2][1], v.to_world[2][2]];
+    let pos = |v: &View| [v.to_world[3][0] as f32, v.to_world[3][1] as f32, v.to_world[3][2] as f32];
+    let fwd = |v: &View| [v.to_world[2][0] as f32, v.to_world[2][1] as f32, v.to_world[2][2] as f32];
     let cut = earlier.is_some_and(|prev| is_camera_cut(pos(&prev), pos(&view), fwd(&prev), fwd(&view)));
     *earlier_slot = Some((view, camera, inputs.generation));
     drop(earlier_slot);

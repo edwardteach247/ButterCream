@@ -4,7 +4,8 @@ ButterCream is licensed under **GPL-3.0-or-later** and incorporates fixes, optim
 
 > **Mandatory GPL-3.0 §7(b) Notices:**  
 > **Includes Atlas Package (Atlas, Mid-Layer, Loom) — GPL-3.0-or-later**  
-> **In accordance with GPL-3.0 Section 7(b), VIBox acknowledges and preserves upstream and community engineering contributions from: larpcity/larp, PengVIn, ATLAS, VIKit, VIctory-xmem. Contains work from Larp-Lite (oplite/Larp-Lite), GPL-3.0-or-later. The async8 subrender and loader reference-count work is based on Larp-Lite commit a223f2c; the async recording work also credits soggybiscot (mackarelghost), GPL-3.0-or-later.**
+> **In accordance with GPL-3.0 Section 7(b), VIBox acknowledges and preserves upstream and community engineering contributions from: larpcity/larp, PengVIn, ATLAS, VIKit, VIctory-xmem. Contains work from Larp-Lite (oplite/Larp-Lite), GPL-3.0-or-later. The async8 subrender and loader reference-count work is based on Larp-Lite commit a223f2c; the async recording work also credits soggybiscot (mackarelghost), GPL-3.0-or-later.**  
+> **Copyright (C) 2026 Moriz Brasco (AMER) — GPL-3.0-or-later (preserved verbatim across `d3d12ma/NOTICES.txt`, `host.rs`, `population.rs`, `barriers.rs`, and `pipeline/host.rs`).**
 
 ---
 
