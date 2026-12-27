@@ -2150,7 +2150,7 @@ pub(crate) fn flush_texture_tile_ops(host: &crate::host::Host) {
     let last_frame = LAST_TEX_UNMAP_FRAME.load(Ordering::Relaxed);
     let has_live = want_unmaps && HAS_LIVE_UNMAP.load(Ordering::Acquire);
     let policy = if has_live {
-        let fig = crate::cardmem::figures().map(|f| (f.budget, f.used));
+        let fig = crate::cardmem::cached_figures().map(|f| (f.budget, f.used));
         live_unmap_policy(batch_on, cur_frame, last_frame, fig)
     } else {
         if want_unmaps {

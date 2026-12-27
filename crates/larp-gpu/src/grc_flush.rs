@@ -39,6 +39,16 @@ pub fn verify_flush_enabled() -> bool {
     matches!(boot_flush_mode(), FlushMode::Verify)
 }
 
+/// Returns `true` when shaders actually consume persistent SM 6.6 bindless
+/// slots (`larp_shader::emit::direct_sm66_bindless()`) or `LARP_VERIFY_FLUSH=1`.
+/// When `false` (default while `IndirectionTable` owns shader descriptor lookup),
+/// `descriptor/host.rs` skips per-descriptor-write `ShardedPersistentBindlessTable`
+/// and `BorrowTracker` lock/hash churn inside `HostHeap::make_from_with`.
+#[inline(always)]
+pub fn persistent_bindless_tracking_active() -> bool {
+    larp_shader::emit::direct_sm66_bindless() || verify_flush_enabled()
+}
+
 /// Returns whether `LARP_NATIVE_GRC_FLUSH` is active on the live GPU
 /// (Step B default-ON on SM 6.6 + Binding Tier 3 GPUs; fail-closed OFF if
 /// `!sm66`, `LARP_VERIFY_FLUSH=1`, or `LARP_NATIVE_GRC_FLUSH=0`).
@@ -1536,78 +1546,66 @@ thread_local! {
         const { RefCell::new(ZeroAllocFlushScratch::new()) };
 }
 
-/// Zero-allocation accounting & persistent SM 6.6 bindless slot cross-check for
-/// one natively bypassed draw/dispatch carrying `plan`.
+/// Zero-allocation O(1) accounting & RT-only persistent SM 6.6 bindless
+/// cross-check for one natively bypassed draw/dispatch carrying `record`.
 #[inline]
 fn account_direct_manifest_native(
-    plan: &DirectManifestPlan,
+    record: &DirectManifestRecord,
     bound_tables: &[Option<(u8, u64)>; 4],
     counters: &GrcFlushCounters,
 ) {
-    let tbl = persistent_bindless_table();
-    let mut cbvs = 0u64;
-    let mut srvs = 0u64;
-    let mut uavs = 0u64;
-    let mut samplers = 0u64;
-
-    for &((_, _), slot) in &plan.cbvs {
-        if direct_root_param(plan.stage, slot).is_some() {
-            cbvs += 1;
-        }
-    }
-    for &((_, _), slot, _) in &plan.root_srvs {
-        if direct_root_param(plan.stage, slot).is_some() {
-            srvs += 1;
-        }
-    }
-    for &((table_param, entry), _reg, shape, _props1) in &plan.views {
-        srvs += 1;
-        // Only RT structure views consume `resolved_slot` below (null-RT fallback tracking);
-        // skip the expensive `SHADER_HEAPS.read()` + bindless lookup on non-RT SRVs.
-        if (shape & SHIFT_FLAG_RT_STRUCTURE) == 0 {
-            continue;
-        }
-        let table_handle = bound_tables
-            .iter()
-            .flatten()
-            .find(|&&(slot, _)| slot == table_param)
-            .map_or(0, |&(_, h)| h);
-        let in_heaps = table_handle != 0 && crate::descriptor::host::handle_in_shader_heaps(table_handle);
-        let resolved_slot = if in_heaps
-            && let Some(slot_va) = table_handle.checked_add(u64::from(entry) * DESCRIPTOR_BYTES as u64)
-        {
-            crate::descriptor::host::lookup_bindless_slot_for_handle(slot_va)
-        } else {
-            None
-        };
-        if resolved_slot.is_none() {
-            if in_heaps {
-                let _ = resolve_null_rt_fallback_slot(0, entry);
+    if record.has_rt_views && persistent_bindless_tracking_active() {
+        let tbl = persistent_bindless_table();
+        for &((table_param, entry), _reg, shape, _props1) in &record.plan.views {
+            if (shape & SHIFT_FLAG_RT_STRUCTURE) == 0 {
+                continue;
+            }
+            let table_handle = bound_tables
+                .iter()
+                .flatten()
+                .find(|&&(slot, _)| slot == table_param)
+                .map_or(0, |&(_, h)| h);
+            let in_heaps =
+                table_handle != 0 && crate::descriptor::host::handle_in_shader_heaps(table_handle);
+            let resolved_slot = if in_heaps
+                && let Some(slot_va) =
+                    table_handle.checked_add(u64::from(entry) * DESCRIPTOR_BYTES as u64)
+            {
+                crate::descriptor::host::lookup_bindless_slot_for_handle(slot_va)
             } else {
-                let _ = tbl
-                    .null_rt_slots()
-                    .slot_for_shape(entry as usize % NULL_RT_STRUCTURE_SLOTS);
+                None
+            };
+            if resolved_slot.is_none() {
+                if in_heaps {
+                    let _ = resolve_null_rt_fallback_slot(0, entry);
+                } else {
+                    let _ = tbl
+                        .null_rt_slots()
+                        .slot_for_shape(entry as usize % NULL_RT_STRUCTURE_SLOTS);
+                }
             }
         }
     }
-    uavs += plan.unordered.len() as u64;
-    for &(_base_reg, _first, count) in &plan.sampler_runs {
-        samplers += u64::from(count);
-    }
 
-    if cbvs > 0 {
-        counters.direct_cbvs_bound.fetch_add(cbvs, Ordering::Relaxed);
+    if record.direct_cbv_count > 0 {
+        counters
+            .direct_cbvs_bound
+            .fetch_add(record.direct_cbv_count, Ordering::Relaxed);
     }
-    if srvs > 0 {
-        counters.direct_srvs_bound.fetch_add(srvs, Ordering::Relaxed);
+    if record.direct_srv_count > 0 {
+        counters
+            .direct_srvs_bound
+            .fetch_add(record.direct_srv_count, Ordering::Relaxed);
     }
-    if uavs > 0 {
-        counters.direct_uavs_bound.fetch_add(uavs, Ordering::Relaxed);
+    if record.direct_uav_count > 0 {
+        counters
+            .direct_uavs_bound
+            .fetch_add(record.direct_uav_count, Ordering::Relaxed);
     }
-    if samplers > 0 {
+    if record.direct_sampler_count > 0 {
         counters
             .direct_samplers_bound
-            .fetch_add(samplers, Ordering::Relaxed);
+            .fetch_add(record.direct_sampler_count, Ordering::Relaxed);
     }
     counters
         .grc_flush_native_draws
@@ -1724,7 +1722,7 @@ fn try_native_draw_bindings_with(
         );
     });
     fast_sink.flush_tables(false);
-    account_direct_manifest_native(&record.plan, &active_tables, counters);
+    account_direct_manifest_native(&record, &active_tables, counters);
     true
 }
 
@@ -1975,7 +1973,7 @@ fn try_native_compute_with(
         live.add(mask_off).cast::<u64>().write_unaligned(0);
     }
 
-    account_direct_manifest_native(&record.plan, &active_tables, counters);
+    account_direct_manifest_native(&record, &active_tables, counters);
     true
 }
 

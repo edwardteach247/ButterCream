@@ -13,8 +13,9 @@ use std::sync::{Arc, OnceLock, RwLock};
 
 use larp_bindless::{
     DirectBindingCounts, DirectFallbackReason, DirectManifestPlan, DirectResolvedBinding,
-    DirectStage, GrcFlushCounters, TableEntrySource, resolve_direct_manifest_bindings,
-    resolve_direct_sm66_enabled_for_sm66, resolve_user_data_dense_for_sm66,
+    DirectStage, GrcFlushCounters, SHIFT_FLAG_RT_STRUCTURE, TableEntrySource, direct_root_param,
+    resolve_direct_manifest_bindings, resolve_direct_sm66_enabled_for_sm66,
+    resolve_user_data_dense_for_sm66,
 };
 use larp_shader::emit::DirectBindingManifest;
 use larp_shader::native::HwStage;
@@ -74,13 +75,19 @@ pub fn sm66_capable() -> bool {
 /// Number of cache shards (`hash & (DIRECT_MANIFEST_SHARDS - 1)`).
 pub const DIRECT_MANIFEST_SHARDS: usize = 64;
 
-/// Cached entry holding both the source `larp-shader` manifest and its
-/// pre-converted pure-Rust [`DirectManifestPlan`] for zero-copy draw resolution.
+/// Cached entry holding both the source `larp-shader` manifest, its
+/// pre-converted pure-Rust [`DirectManifestPlan`], and precomputed O(1)
+/// Stage-0 accounting counts (avoiding per-draw O(views) scans on non-RT draws).
 #[derive(Debug, Clone)]
 pub struct DirectManifestRecord {
     pub shader_hash: u64,
     pub manifest: Arc<DirectBindingManifest>,
     pub plan: DirectManifestPlan,
+    pub direct_cbv_count: u64,
+    pub direct_srv_count: u64,
+    pub direct_uav_count: u64,
+    pub direct_sampler_count: u64,
+    pub has_rt_views: bool,
 }
 
 /// Compact stack-allocated set of up to 4 stage shader hashes bound to a
@@ -348,11 +355,37 @@ impl DirectManifestCache {
         counters: &GrcFlushCounters,
     ) -> Arc<DirectBindingManifest> {
         let plan = manifest_to_plan(&manifest);
+        let direct_cbv_count = plan
+            .cbvs
+            .iter()
+            .filter(|&&((_, _), slot)| direct_root_param(plan.stage, slot).is_some())
+            .count() as u64;
+        let root_srv_count = plan
+            .root_srvs
+            .iter()
+            .filter(|&&((_, _), slot, _)| direct_root_param(plan.stage, slot).is_some())
+            .count() as u64;
+        let direct_srv_count = root_srv_count + plan.views.len() as u64;
+        let direct_uav_count = plan.unordered.len() as u64;
+        let direct_sampler_count: u64 = plan
+            .sampler_runs
+            .iter()
+            .map(|&(_base_reg, _first, count)| u64::from(count))
+            .sum();
+        let has_rt_views = plan
+            .views
+            .iter()
+            .any(|&(_, _, shape, _)| (shape & SHIFT_FLAG_RT_STRUCTURE) != 0);
         let manifest_arc = Arc::new(manifest);
         let record = Arc::new(DirectManifestRecord {
             shader_hash,
             manifest: Arc::clone(&manifest_arc),
             plan,
+            direct_cbv_count,
+            direct_srv_count,
+            direct_uav_count,
+            direct_sampler_count,
+            has_rt_views,
         });
         let idx = shard_index(shader_hash);
         let mut shard = self.shards[idx].write().unwrap_or_else(|e| e.into_inner());

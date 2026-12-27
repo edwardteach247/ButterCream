@@ -3844,7 +3844,7 @@ impl HostHeap {
         again: bool,
         object_addr: u64,
     ) {
-        if phys >= self.phys_cap {
+        if phys >= self.phys_cap || !crate::grc_flush::persistent_bindless_tracking_active() {
             return;
         }
         if new_made == prev_made {
@@ -3884,13 +3884,16 @@ impl HostHeap {
     #[inline]
     fn retire_phys_slot_with_key(&self, virt: u32, prev_made: u64) {
         let cur_frame = crate::frame::current();
+        let track_bindless = crate::grc_flush::persistent_bindless_tracking_active();
         if let Some(ind) = &self.indirection
             && let Some(phys) = ind.retire(virt, cur_frame)
         {
             self.dirty_ring.record_dirty(virt);
-            crate::grc_flush::bindless_note_lender_written(phys, 0);
+            if track_bindless {
+                crate::grc_flush::bindless_note_lender_written(phys, 0);
+            }
         }
-        if prev_made != 0 && prev_made != BATCH_PENDING && prev_made != REMADE_AWAY {
+        if track_bindless && prev_made != 0 && prev_made != BATCH_PENDING && prev_made != REMADE_AWAY {
             let prev_key = self.bindless_view_key(virt, prev_made);
             let _ = crate::grc_flush::bindless_quarantine_release(prev_key, cur_frame);
         }
@@ -4174,11 +4177,13 @@ impl HostHeap {
             self.retire_phys_slot_with_key(index, key);
             return;
         }
-        let _ = crate::grc_flush::bindless_quarantine_release(
-            self.bindless_view_key(index, key),
-            crate::frame::current(),
-        );
-        crate::grc_flush::bindless_note_lender_written(index, 0);
+        if crate::grc_flush::persistent_bindless_tracking_active() {
+            let _ = crate::grc_flush::bindless_quarantine_release(
+                self.bindless_view_key(index, key),
+                crate::frame::current(),
+            );
+            crate::grc_flush::bindless_note_lender_written(index, 0);
+        }
         let stand_in = match view_at(key as u32, (key >> 32) as u32) {
             Some(view) => {
                 let stand_in = neutral_for(&view, self.cpu(index));
@@ -4333,11 +4338,13 @@ impl HostHeap {
             #[cfg(feature = "diagnostics")]
             self.set_null_why(phys, 0);
             self.store_made(index, 0);
-            crate::grc_flush::bindless_note_lender_written(phys, 0);
-            let _ = crate::grc_flush::bindless_quarantine_release(
-                self.bindless_view_key(index, made),
-                crate::frame::current(),
-            );
+            if crate::grc_flush::persistent_bindless_tracking_active() {
+                crate::grc_flush::bindless_note_lender_written(phys, 0);
+                let _ = crate::grc_flush::bindless_quarantine_release(
+                    self.bindless_view_key(index, made),
+                    crate::frame::current(),
+                );
+            }
             self.null_kind[phys as usize].store(kind, Release);
             kind_cell.store(NULL_KIND_OTHER, Relaxed);
             self.keep(phys, None);
@@ -5597,12 +5604,14 @@ fn view_object_addr(view: &View) -> u64 {
                 if self.indirection.is_some() {
                     self.retire_phys_slot_with_key(index, prev_made);
                 } else {
-                    crate::grc_flush::bindless_note_lender_written(index, 0);
-                    if prev_made != 0 && prev_made != BATCH_PENDING && prev_made != REMADE_AWAY {
-                        let _ = crate::grc_flush::bindless_quarantine_release(
-                            self.bindless_view_key(index, prev_made),
-                            crate::frame::current(),
-                        );
+                    if crate::grc_flush::persistent_bindless_tracking_active() {
+                        crate::grc_flush::bindless_note_lender_written(index, 0);
+                        if prev_made != 0 && prev_made != BATCH_PENDING && prev_made != REMADE_AWAY {
+                            let _ = crate::grc_flush::bindless_quarantine_release(
+                                self.bindless_view_key(index, prev_made),
+                                crate::frame::current(),
+                            );
+                        }
                     }
                     if crate::perf_flags::opt_view_mirror()
                         && prev_made == 0
@@ -6028,12 +6037,14 @@ fn view_object_addr(view: &View) -> u64 {
             if self.indirection.is_some() {
                 self.retire_phys_slot_with_key(index, prev_made);
             } else {
-                crate::grc_flush::bindless_note_lender_written(index, 0);
-                if prev_made != 0 && prev_made != BATCH_PENDING && prev_made != REMADE_AWAY {
-                    let _ = crate::grc_flush::bindless_quarantine_release(
-                        self.bindless_view_key(index, prev_made),
-                        crate::frame::current(),
-                    );
+                if crate::grc_flush::persistent_bindless_tracking_active() {
+                    crate::grc_flush::bindless_note_lender_written(index, 0);
+                    if prev_made != 0 && prev_made != BATCH_PENDING && prev_made != REMADE_AWAY {
+                        let _ = crate::grc_flush::bindless_quarantine_release(
+                            self.bindless_view_key(index, prev_made),
+                            crate::frame::current(),
+                        );
+                    }
                 }
                 self.null_kind[index as usize].store(
                     if self.sampler { NULL_KIND_OTHER } else { NULL_KIND_DEFAULT_SRV },

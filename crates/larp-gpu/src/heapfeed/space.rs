@@ -695,25 +695,28 @@ pub(crate) fn maybe_log_contig_stage0(win: &ContiguousWindow, turns_snapshots: u
     );
 }
 
-/// `LARP_CONTIGUOUS_GFX_HEAP` (`FN2-MEM.3`, **default ON** on full-ReBAR GPUs;
-/// `=0`/`off`/`false`/`no` 1-release burn-in kill-switch):
+/// `LARP_CONTIGUOUS_GFX_HEAP` (`FN2-MEM.3`, **opt-in** `=1`/`on`/`true`/`yes`,
+/// default OFF for `8.0.0` per Bucket-3 triage):
 /// enables the contiguous 4 GiB `CreateReservedResource` `120 MiB ReBAR / 100 MiB
 /// cached-RAM clwb/turns` graphics heap split (non-ReBAR GPUs automatically fall
 /// back inside [`ContiguousWindow::create`] when `!host.gpu_upload_supported()`).
+/// Kept opt-in until `lasting_diff` wires into `whole_lasting_copy` (currently
+/// `Turns` copies full `12.28 MiB` `LASTING` synchronously every frame = `-1.9 FPS`
+/// at P0 `maxfps` vs flat `LARP_FED_HEAP_DIRECT=1` `CreateCommittedResource`).
 pub fn contiguous_gfx_heap_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let on = parse_contiguous_heap_env(std::env::var("LARP_CONTIGUOUS_GFX_HEAP").ok().as_deref());
         tracing::info!(
             on,
-            "heapfeed: contiguous 4 GiB CreateReservedResource 120/100 MiB split (LARP_CONTIGUOUS_GFX_HEAP; default ON on full-ReBAR, =0 kill-switch)"
+            "heapfeed: contiguous 4 GiB CreateReservedResource 120/100 MiB split (LARP_CONTIGUOUS_GFX_HEAP; opt-in =1, default OFF for 8.0.0)"
         );
         on
     })
 }
 
 fn parse_contiguous_heap_env(val: Option<&str>) -> bool {
-    !val.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    val.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
 }
 
 /// Hard safety boundary check guaranteeing `[from, to)` stays strictly inside
@@ -1654,10 +1657,7 @@ impl ContiguousWindow {
         if rebar_bytes != 0 {
             let hdesc = D3D12_HEAP_DESC {
                 SizeInBytes: rebar_bytes,
-                Properties: D3D12_HEAP_PROPERTIES {
-                    Type: D3D12_HEAP_TYPE_GPU_UPLOAD,
-                    ..Default::default()
-                },
+                Properties: crate::host::gpu_upload_heap_props(),
                 Alignment: 0,
                 Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
             };
@@ -1732,10 +1732,7 @@ impl ContiguousWindow {
             let try_gpu_upload = || -> Option<(ID3D12Heap, ID3D12Resource, *mut u8)> {
                 let hdesc = D3D12_HEAP_DESC {
                     SizeInBytes: cached_bytes,
-                    Properties: D3D12_HEAP_PROPERTIES {
-                        Type: D3D12_HEAP_TYPE_GPU_UPLOAD,
-                        ..Default::default()
-                    },
+                    Properties: crate::host::gpu_upload_heap_props(),
                     Alignment: 0,
                     Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
                 };
@@ -2520,10 +2517,13 @@ mod tests {
         assert!(!validate_rebar_bounds(start, rebar, start as usize, start as usize));
         assert!(!validate_rebar_bounds(start, rebar, start as usize - 64, start as usize + 64));
 
-        // `LARP_CONTIGUOUS_GFX_HEAP` defaults ON on full-ReBAR GPUs; `=0`/`off`/`false`/`no` disables.
-        assert!(parse_contiguous_heap_env(None));
-        assert!(parse_contiguous_heap_env(Some("")));
+        // `LARP_CONTIGUOUS_GFX_HEAP` defaults OFF (opt-in `=1`/`on`/`true`/`yes` for 8.0.0).
+        assert!(!parse_contiguous_heap_env(None));
+        assert!(!parse_contiguous_heap_env(Some("")));
         assert!(parse_contiguous_heap_env(Some("1")));
+        assert!(parse_contiguous_heap_env(Some("on")));
+        assert!(parse_contiguous_heap_env(Some("true")));
+        assert!(parse_contiguous_heap_env(Some("yes")));
         assert!(!parse_contiguous_heap_env(Some("0")));
         assert!(!parse_contiguous_heap_env(Some("off")));
         assert!(!parse_contiguous_heap_env(Some("false")));
