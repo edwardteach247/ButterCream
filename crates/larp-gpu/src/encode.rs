@@ -235,6 +235,7 @@ static CHUNKS_DISPATCHED: AtomicU64 = AtomicU64::new(0);
 static CHUNKS_BLOCKED_WAIT: AtomicU64 = AtomicU64::new(0);
 static CHUNKS_STOLEN: AtomicU64 = AtomicU64::new(0);
 static CHUNKS_COALESCED: AtomicU64 = AtomicU64::new(0);
+static CHUNKS_COALESCE_YIELDED: AtomicU64 = AtomicU64::new(0);
 static LAST_REPORT_FRAME: AtomicU64 = AtomicU64::new(0);
 
 #[cold]
@@ -243,12 +244,14 @@ fn report_stats(f: u64, dispatched: u64) {
     let blocked = CHUNKS_BLOCKED_WAIT.load(Ordering::Relaxed);
     let stolen = CHUNKS_STOLEN.load(Ordering::Relaxed);
     let coalesced = CHUNKS_COALESCED.load(Ordering::Relaxed);
+    let coalesce_yielded = CHUNKS_COALESCE_YIELDED.load(Ordering::Relaxed);
     tracing::info!(
         frame = f,
         chunks_dispatched = dispatched,
         chunks_blocked_wait = blocked,
         chunks_stolen = stolen,
         chunks_coalesced = coalesced,
+        chunks_coalesce_yielded = coalesce_yielded,
         "parallel encode (LARP_PARALLEL_ENCODE=1) stats"
     );
 }
@@ -527,8 +530,18 @@ enum SlotOut {
 
 struct ChunkSlot {
     ready: AtomicBool,
+    /// Advisory monotonic `false -> true` hint set by [`ChunkHandle::wait`] once
+    /// the caller needs this slot so workers stop speculative tail-coalescing
+    /// and publish immediately. Never gates `ready` or `cv.notify_all()`.
+    waiting: AtomicBool,
     result: Mutex<SlotOut>,
     cv: Condvar,
+}
+
+#[inline]
+fn any_slot_waiting(first: &ChunkSlot, merged: &[Arc<ChunkSlot>]) -> bool {
+    first.waiting.load(Ordering::Relaxed)
+        || merged.iter().any(|s| s.waiting.load(Ordering::Relaxed))
 }
 
 impl ChunkSlot {
@@ -536,15 +549,18 @@ impl ChunkSlot {
         if let Some(mut slot) = SLOT_RECYCLE.lock().unwrap_or_else(|e| e.into_inner()).pop() {
             if let Some(inner) = Arc::get_mut(&mut slot) {
                 *inner.ready.get_mut() = false;
+                *inner.waiting.get_mut() = false;
                 *inner.result.get_mut().unwrap_or_else(|e| e.into_inner()) = SlotOut::Pending;
             } else {
                 slot.ready.store(false, Ordering::Relaxed);
+                slot.waiting.store(false, Ordering::Relaxed);
                 *slot.result.lock().unwrap_or_else(|e| e.into_inner()) = SlotOut::Pending;
             }
             return slot;
         }
         Arc::new(Self {
             ready: AtomicBool::new(false),
+            waiting: AtomicBool::new(false),
             result: Mutex::new(SlotOut::Pending),
             cv: Condvar::new(),
         })
@@ -729,7 +745,13 @@ impl ChunkHandle {
     /// closed `HostList`(s) and `State`, recycling the `ChunkSlot` when unshared.
     /// Returns `None` if this chunk was absorbed into a preceding coalesced chunk.
     pub(crate) fn wait(self) -> Option<EncodedChunk> {
-        let out = if self.slot.ready.load(Ordering::Acquire) || self.try_steal_self() {
+        let ready = self.slot.ready.load(Ordering::Acquire);
+        if !ready {
+            // Hint any encoding worker to stop speculative tail-coalescing before
+            // we attempt queue steal or sleep on `cv`. Never gates wakeup.
+            self.slot.waiting.store(true, Ordering::Relaxed);
+        }
+        let out = if ready || self.try_steal_self() {
             match std::mem::replace(
                 &mut *self.slot.result.lock().unwrap_or_else(|e| e.into_inner()),
                 SlotOut::Pending,
@@ -888,6 +910,28 @@ impl EncodePool {
         let job = qs.jobs.remove(pos)?;
         self.queued.store(qs.jobs.len(), Ordering::Release);
         Some(job)
+    }
+
+    /// Production tail-coalescing step: yields immediately without locking
+    /// `self.queue` if a caller is already waiting on `first` or any `merged`
+    /// slot, so the worker publishes the completed run without tail blocking.
+    fn pop_next_coalesced_unwaited(
+        &self,
+        first: &ChunkSlot,
+        merged: &[Arc<ChunkSlot>],
+        tail: &ChunkRunTail,
+        total_weight: u32,
+        max_weight: u32,
+        allow_coalesce: bool,
+    ) -> Option<Job> {
+        if !allow_coalesce {
+            return None;
+        }
+        if any_slot_waiting(first, merged) {
+            CHUNKS_COALESCE_YIELDED.fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+        self.try_pop_next_coalesced(tail, total_weight, max_weight, true)
     }
 }
 
@@ -1102,7 +1146,14 @@ fn run_worker_job(pool: &EncodePool, first: Job, extras: Vec<Job>) {
         && run_len < MAX_WORKER_COALESCED_CHUNKS
         && let Some(ref mut t) = tail
     {
-        let Some(next) = pool.try_pop_next_coalesced(t, total_weight, max_weight, true) else {
+        let Some(next) = pool.pop_next_coalesced_unwaited(
+            &first_slot,
+            &merged_slots,
+            t,
+            total_weight,
+            max_weight,
+            true,
+        ) else {
             break;
         };
         run_len += 1;
@@ -2370,14 +2421,88 @@ mod tests {
         enc.reset();
         assert_eq!(enc.next_seq, after_reset_seq);
 
-        // Recycled `ChunkSlot` resets to `!ready` and `SlotOut::Pending` via `Arc::get_mut`.
+        // Recycled `ChunkSlot` resets to `!ready`, `!waiting`, and `SlotOut::Pending` via `Arc::get_mut`.
         let slot = ChunkSlot::take_or_new();
+        slot.waiting.store(true, Ordering::Relaxed);
         slot.publish_merged();
         assert!(slot.ready.load(Ordering::Acquire));
+        assert!(slot.waiting.load(Ordering::Relaxed));
         return_recycled_slot(slot);
         let reused = ChunkSlot::take_or_new();
         assert!(!reused.ready.load(Ordering::Acquire));
+        assert!(!reused.waiting.load(Ordering::Relaxed));
         assert!(matches!(*reused.result.lock().unwrap(), SlotOut::Pending));
+    }
+
+    #[test]
+    fn coalesce_yields_when_first_or_merged_slot_has_waiter() {
+        let dir = crate::allocators::DIRECT;
+        let pool = EncodePool {
+            queue: Mutex::new(EncodeQueue { jobs: VecDeque::new(), idle_workers: 1 }),
+            queued: std::sync::atomic::AtomicUsize::new(0),
+            cv: Condvar::new(),
+            unified: false,
+            max_drainers: 1,
+            active_drainers: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let tail = ChunkRunTail {
+            title_list: 0xA000,
+            alloc_kind: dir,
+            seq: 1,
+            own_rt_launches: Vec::new(),
+        };
+        {
+            let mut qs = pool.queue.lock().unwrap();
+            qs.jobs.push_back(make_test_job(0xA000, dir, 2, 100, 100));
+            qs.jobs.push_back(make_test_job(0xA000, dir, 3, 100, 100));
+            pool.queued.store(qs.jobs.len(), Ordering::Release);
+        }
+
+        let first = ChunkSlot::take_or_new();
+        let merged = ChunkSlot::take_or_new();
+        let merged_vec = [Arc::clone(&merged)];
+        assert!(!any_slot_waiting(&first, &merged_vec));
+
+        // Waiter on `first` stops coalescing without removing seq=2.
+        let before = CHUNKS_COALESCE_YIELDED.load(Ordering::Relaxed);
+        first.waiting.store(true, Ordering::Relaxed);
+        assert!(any_slot_waiting(&first, &merged_vec));
+        assert!(
+            pool.pop_next_coalesced_unwaited(&first, &merged_vec, &tail, 100, 1000, true)
+                .is_none()
+        );
+        assert!(CHUNKS_COALESCE_YIELDED.load(Ordering::Relaxed) > before);
+        assert_eq!(pool.queued.load(Ordering::Acquire), 2);
+
+        // Waiter on a merged slot also stops coalescing.
+        first.waiting.store(false, Ordering::Relaxed);
+        merged.waiting.store(true, Ordering::Relaxed);
+        let before_merged = CHUNKS_COALESCE_YIELDED.load(Ordering::Relaxed);
+        assert!(any_slot_waiting(&first, &merged_vec));
+        assert!(
+            pool.pop_next_coalesced_unwaited(&first, &merged_vec, &tail, 100, 1000, true)
+                .is_none()
+        );
+        assert!(CHUNKS_COALESCE_YIELDED.load(Ordering::Relaxed) > before_merged);
+        assert_eq!(pool.queued.load(Ordering::Acquire), 2);
+
+        // Unwaited slots still coalesce contiguous seq=2 as before.
+        merged.waiting.store(false, Ordering::Relaxed);
+        assert!(!any_slot_waiting(&first, &merged_vec));
+        let j2 = pool
+            .pop_next_coalesced_unwaited(&first, &merged_vec, &tail, 100, 1000, true)
+            .expect("unwaited slots still coalesce seq=2");
+        assert_eq!(j2.chunk.seq, 2);
+        return_recycled_chunk(j2.chunk);
+        assert_eq!(pool.queued.load(Ordering::Acquire), 1);
+
+        // Cleanup remaining queued job and slots.
+        if let Some(j3) = pool.queue.lock().unwrap().jobs.pop_front() {
+            return_recycled_chunk(j3.chunk);
+        }
+        drop(merged_vec);
+        return_recycled_slot(merged);
+        return_recycled_slot(first);
     }
 
     #[test]
