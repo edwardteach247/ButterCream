@@ -685,4 +685,177 @@ mod tests {
         ctx.Rsi = 0x7777;
         assert_eq!(recover_for(base, &rec, &mut ctx, Instant::now), None);
     }
+
+    #[test]
+    fn empty_read_answers_zero_and_cmp_flags_only_below_64k() {
+        const MOV_EDX: [u8; 2] = [0x8b, 0x12]; // mov edx, [rdx]
+        const CMP_EAX: [u8; 3] = [0x3b, 0x50, 0x08]; // cmp edx, [rax + 8]
+        let mut image = vec![0u8; 0x100];
+        image[0x20..0x22].copy_from_slice(&MOV_EDX);
+        image[0x40..0x43].copy_from_slice(&CMP_EAX);
+        let base = image.as_ptr() as usize;
+        let sites = [
+            EmptyReadSite { rva: 0x20, code: &MOV_EDX, action: EmptyReadAction::ZeroReg(EmptyReg::Rdx) },
+            EmptyReadSite { rva: 0x40, code: &CMP_EAX, action: EmptyReadAction::CmpZeroReg(EmptyReg::Rdx) },
+        ];
+
+        // Valid mov read through null -> Rdx = 0, Rip += 2.
+        let (rec, mut ctx) = fault(base + 0x20, 0);
+        ctx.Rdx = 0xDEAD_BEEF;
+        assert!(answer_empty_read(base, &sites, &rec, &mut ctx));
+        assert_eq!(ctx.Rdx, 0);
+        assert_eq!(ctx.Rip as usize, base + 0x22);
+
+        // Read at >= 0x10000 is rejected.
+        let (rec_hi, mut ctx_hi) = fault(base + 0x20, EMPTY_READ_LIMIT);
+        ctx_hi.Rdx = 0xDEAD_BEEF;
+        assert!(!answer_empty_read(base, &sites, &rec_hi, &mut ctx_hi));
+        assert_eq!(ctx_hi.Rdx, 0xDEAD_BEEF);
+
+        // Write fault is rejected.
+        let (mut rec_w, mut ctx_w) = fault(base + 0x20, 0);
+        rec_w.ExceptionInformation[0] = 1;
+        assert!(!answer_empty_read(base, &sites, &rec_w, &mut ctx_w));
+
+        // Cmp edx, 0 sets ZF=1 when edx == 0 and CF=0 when edx > 0.
+        let (rec_c, mut ctx_c) = fault(base + 0x40, 8);
+        ctx_c.Rdx = 0;
+        assert!(answer_empty_read(base, &sites, &rec_c, &mut ctx_c));
+        assert_ne!(ctx_c.EFlags & (1 << 6), 0); // ZF
+        assert_eq!(ctx_c.Rip as usize, base + 0x43);
+
+        let (rec_c2, mut ctx_c2) = fault(base + 0x40, 8);
+        ctx_c2.Rdx = 5;
+        assert!(answer_empty_read(base, &sites, &rec_c2, &mut ctx_c2));
+        assert_eq!(ctx_c2.EFlags & (1 << 6), 0); // !ZF
+        assert_eq!(ctx_c2.EFlags & 1, 0); // !CF
+    }
+}
+
+/// Windows leaves `[0, 0x10000)` unmapped; only faults below this bound are
+/// eligible for empty-read recovery (`02-larpcity 797c7e0f5 #1415`, GPL-3.0-or-later).
+pub const EMPTY_READ_LIMIT: usize = 0x1_0000;
+
+/// Target GPR for parameterized script empty-read recovery (`02-larpcity #1415`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EmptyReg {
+    Rax,
+    Rcx,
+    Rdx,
+    R8,
+    R9,
+}
+
+/// Effect of a verified interpreter read-through-null instruction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EmptyReadAction {
+    ZeroReg(EmptyReg),
+    CmpZeroReg(EmptyReg),
+}
+
+/// One verified read-through-null site supplied by `larp-titledb`
+/// (keeps zero raw RVAs outside `larp-titledb`).
+#[derive(Debug, Clone, Copy)]
+pub struct EmptyReadSite {
+    pub rva: usize,
+    pub code: &'static [u8],
+    pub action: EmptyReadAction,
+}
+
+static EMPTY_READ_COUNT: AtomicU64 = AtomicU64::new(0);
+
+/// Total script empty reads answered across the process.
+pub fn empty_read_count() -> u64 {
+    EMPTY_READ_COUNT.load(Ordering::Relaxed)
+}
+
+fn reg_get(ctx: &CONTEXT, reg: EmptyReg) -> u64 {
+    match reg {
+        EmptyReg::Rax => ctx.Rax,
+        EmptyReg::Rcx => ctx.Rcx,
+        EmptyReg::Rdx => ctx.Rdx,
+        EmptyReg::R8 => ctx.R8,
+        EmptyReg::R9 => ctx.R9,
+    }
+}
+
+fn reg_zero(ctx: &mut CONTEXT, reg: EmptyReg) {
+    match reg {
+        EmptyReg::Rax => ctx.Rax = 0,
+        EmptyReg::Rcx => ctx.Rcx = 0,
+        EmptyReg::Rdx => ctx.Rdx = 0,
+        EmptyReg::R8 => ctx.R8 = 0,
+        EmptyReg::R9 => ctx.R9 = 0,
+    }
+}
+
+/// Answers a verified read-through-null access violation below [`EMPTY_READ_LIMIT`]
+/// from a `larp-titledb`-supplied table (`02-larpcity 797c7e0f5 #1415`).
+/// Rejects writes, execute faults, faults `>= 0x10000`, and mismatched code bytes.
+pub fn answer_empty_read(
+    base: usize,
+    sites: &[EmptyReadSite],
+    fault: &EXCEPTION_RECORD,
+    ctx: &mut CONTEXT,
+) -> bool {
+    if std::env::var_os("LARP_EMPTY_READS").is_some_and(|v| v == "0") {
+        return false;
+    }
+    if fault.ExceptionCode != EXCEPTION_ACCESS_VIOLATION
+        || fault.ExceptionFlags != 0
+        || fault.NumberParameters != 2
+        || fault.ExceptionInformation[0] != 0
+        || fault.ExceptionInformation[1] >= EMPTY_READ_LIMIT
+        || fault.ExceptionAddress as usize != ctx.Rip as usize
+    {
+        return false;
+    }
+    let rva = (ctx.Rip as usize).wrapping_sub(base);
+    let Some(site) = sites.iter().find(|s| s.rva == rva) else {
+        return false;
+    };
+    let len = site.code.len();
+    if len == 0 || len > 15 {
+        return false;
+    }
+    let mut live = [0u8; 15];
+    let mut copied = 0;
+    let Some(addr) = base.checked_add(rva) else {
+        return false;
+    };
+    // SAFETY: OS validates readability of the faulted instruction bytes via `ReadProcessMemory`.
+    let ok = unsafe {
+        windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory(
+            GetCurrentProcess(),
+            addr as *const _,
+            live.as_mut_ptr().cast(),
+            len,
+            &mut copied,
+        )
+    };
+    if ok == 0 || copied != len || &live[..len] != site.code {
+        return false;
+    }
+    match site.action {
+        EmptyReadAction::ZeroReg(r) => reg_zero(ctx, r),
+        EmptyReadAction::CmpZeroReg(r) => {
+            // Update CF(0), PF(2), AF(4), ZF(6), SF(7), OF(11) for `cmp reg32, 0`.
+            let v = reg_get(ctx, r) as u32;
+            const CMP_MASK: u32 = (1 << 0) | (1 << 2) | (1 << 4) | (1 << 6) | (1 << 7) | (1 << 11);
+            let mut flags = ctx.EFlags & !CMP_MASK;
+            if v == 0 {
+                flags |= 1 << 6; // ZF
+            }
+            if (v as i32) < 0 {
+                flags |= 1 << 7; // SF
+            }
+            if (v & 0xFF).count_ones() % 2 == 0 {
+                flags |= 1 << 2; // PF
+            }
+            ctx.EFlags = flags;
+        }
+    }
+    ctx.Rip = ctx.Rip.wrapping_add(len as u64);
+    EMPTY_READ_COUNT.fetch_add(1, Ordering::Relaxed);
+    true
 }

@@ -306,12 +306,21 @@ pub fn run(
     let threads = worker_count(logical, total_ram_bytes(), jobs);
     let seen = Mutex::new(HashSet::new());
     let total = Mutex::new(Tally::default());
+    let mut skipped_shaderless = (0usize, 0u64);
     for root in &paths {
         for entry in walkdir::WalkDir::new(root)
             .into_iter()
             .filter_map(Result::ok)
         {
-            if !entry.file_type().is_file() || entry.metadata().map_or(0, |m| m.len()) > MAX_FILE {
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            let file_len = entry.metadata().map_or(0, |m| m.len());
+            if entry.depth() != 0 && known_shaderless::holds_no_shader(entry.path(), file_len) {
+                skipped_shaderless = (skipped_shaderless.0 + 1, skipped_shaderless.1 + file_len);
+                continue;
+            }
+            if file_len > MAX_FILE {
                 continue;
             }
             let Ok(data) = std::fs::read(entry.path()) else {
@@ -353,6 +362,13 @@ pub fn run(
         }
     }
     let t = total.into_inner().unwrap_or_else(|e| e.into_inner());
+    if skipped_shaderless.0 != 0 {
+        println!(
+            "skipped      {} shaderless game files ({} MB)",
+            skipped_shaderless.0,
+            skipped_shaderless.1 / 1_000_000
+        );
+    }
     println!(
         "containers   {} ({} duplicates skipped)",
         t.containers, t.duplicates
@@ -1241,6 +1257,63 @@ pub(crate) mod validation_cache {
 
 #[path = "shader_manifest.rs"]
 pub(crate) mod shader_manifest;
+
+/// Byte-exact sizes of retail 1.0.2.1 `.rpf` archives and `.ttpf` texture files
+/// verified to contain zero shaders (`02-larpcity 7a733c28e #1406`, GPL-3.0-or-later).
+/// Any file differing by even one byte, or passed explicitly on the command line, is read.
+mod known_shaderless {
+    use std::path::Path;
+
+    const ARCHIVES: &[u64] = &[
+        61_987_040, 78_023_728, 192_585_024, 198_354_992, 481_544_304, 810_581_008,
+        1_295_760_752, 4_407_626_384, 4_798_213_264, 6_707_512_496, 8_297_921_520,
+        8_832_481_776, 20_022_508_672, 28_543_454_672, 76_155_065_056,
+    ];
+
+    const TEXTURES: &[u64] = &[
+        21_081_856, 24_529_408, 34_411_776, 35_286_784, 135_676_160, 151_531_776,
+        193_522_176, 195_418_624, 222_333_440, 238_897_664, 491_507_456, 494_316_032,
+        497_391_360, 510_001_152, 697_378_560, 739_758_848, 838_474_496, 845_115_648,
+        881_431_552, 883_202_048, 890_206_208, 898_113_536, 900_875_008, 937_699_072,
+        953_116_416, 957_291_520, 965_556_736, 983_620_352, 1_239_990_784, 1_256_908_800,
+        1_304_458_240, 1_328_911_616, 1_421_518_080, 1_745_923_072, 1_746_187_776,
+        1_755_748_608, 1_765_679_616, 1_787_349_760, 1_791_670_784, 1_818_806_528,
+        1_840_029_440, 1_890_978_048, 1_946_070_528, 2_674_379_008, 2_688_808_960,
+        2_718_679_808, 2_739_444_480, 2_741_339_648, 2_775_084_288, 2_780_145_920,
+        2_828_296_704,
+    ];
+
+    pub(super) fn holds_no_shader(path: &Path, size: u64) -> bool {
+        let kind = |ext: &str| path.extension().is_some_and(|e| e.eq_ignore_ascii_case(ext));
+        kind("rpf") && ARCHIVES.contains(&size) || kind("ttpf") && TEXTURES.contains(&size)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn skips_only_exact_size_known_shaderless_files() {
+            for (path, size) in [
+                ("game/levels.rpf", 76_155_065_056),
+                ("LEVELS.RPF", 76_155_065_056),
+                ("data/ui.ttpf", 845_115_648),
+            ] {
+                assert!(holds_no_shader(Path::new(path), size), "{path}");
+                assert!(!holds_no_shader(Path::new(path), size + 1), "{path}");
+                assert!(!holds_no_shader(Path::new(path), size - 1), "{path}");
+            }
+            assert!(!holds_no_shader(Path::new("levels.rpf"), 845_115_648));
+            assert!(!holds_no_shader(Path::new("shaders.rpf"), 411_695_600));
+            for other in ["game.exe", "mod.dll", "levels.rpf.bak"] {
+                assert!(!holds_no_shader(Path::new(other), 76_155_065_056));
+            }
+            for &size in ARCHIVES.iter().chain(TEXTURES) {
+                assert!(size >= 16 << 20);
+            }
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {

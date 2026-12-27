@@ -1935,4 +1935,103 @@ mod tests {
         expected.sort_unstable();
         assert_eq!(seen, expected);
     }
+
+    #[test]
+    fn texture_pool_room_respects_u16_sentinel_and_updates_rdx() {
+        let p = TexturePoolSpec {
+            made: 0,
+            maker: 0,
+            stock: 40_000,
+            most: 60_000,
+            table_more: 4_096,
+        };
+        assert!(p.most > p.stock);
+        assert!(p.most + p.table_more <= 0xFFFE);
+        assert!(p.stock * 2 > 0xFFFE);
+        for asked in [1, p.stock, 59_999] {
+            assert_eq!(texture_pool_target(&p, asked), 60_000);
+        }
+        for kept in [0, 60_000, 60_001, u32::MAX] {
+            assert_eq!(texture_pool_target(&p, kept), kept);
+        }
+        let _ = TEXTURE_POOL.set(p);
+        let mut regs = larp_loader::callhook::Regs {
+            r11: 0,
+            r10: 0,
+            r9: 0,
+            r8: 64,
+            rdx: 40_000,
+            rcx: 0x1234,
+            rax: 0,
+            flags: 0,
+            ret: 0,
+        };
+        // SAFETY: points at live local `Regs`.
+        unsafe { texture_pool_making(&mut regs) };
+        assert_eq!(regs.rdx, 60_000);
+        assert_eq!(regs.r8, 64);
+    }
+}
+
+/// Texture-streaming record pool spec (`02-larpcity d5cb16a4b #1396`, GPL-3.0-or-later).
+/// Distinct from `poolfix`'s 48-byte render record pool (`g_heap_events_pool`, strictly capped
+/// at 40,000 by the static BSS deferred-free ring): indices are 16-bit with `0xFFFE` empty mark,
+/// and the accompanying lookup table allocates `most + table_more` entries.
+#[derive(Debug, Clone, Copy)]
+pub struct TexturePoolSpec {
+    pub made: usize,
+    pub maker: usize,
+    pub stock: u32,
+    pub most: u32,
+    pub table_more: u32,
+}
+
+static TEXTURE_POOL: OnceLock<TexturePoolSpec> = OnceLock::new();
+
+fn texture_pool_target(pool: &TexturePoolSpec, asked: u32) -> u32 {
+    if asked == 0 { 0 } else { asked.max(pool.most) }
+}
+
+unsafe extern "C" fn texture_pool_making(regs: *mut larp_loader::callhook::Regs) {
+    let Some(pool) = TEXTURE_POOL.get() else { return };
+    // SAFETY: callhook thunk passes live saved registers.
+    let regs = unsafe { &mut *regs };
+    let asked = regs.rdx as u32;
+    let given = texture_pool_target(pool, asked);
+    if given == asked {
+        return;
+    }
+    regs.rdx = u64::from(given);
+    let more = u64::from(given - asked) * u64::from(regs.r8 as u32);
+    tracing::info!(
+        "texture records: pool expanded {asked} -> {given} ({} KiB more, LARP_TEXTURE_ROOM=0 disables)",
+        more >> 10
+    );
+}
+
+/// Redirects the title's single texture-streaming pool creation call using RVAs
+/// supplied by `larp-titledb` (keeps zero raw RVAs outside `larp-titledb`).
+///
+/// # Safety
+/// The image at `base` is mapped and no title thread is executing yet.
+pub unsafe fn install_texture_room(pool: TexturePoolSpec, base: usize) -> Result<(), String> {
+    if std::env::var("LARP_TEXTURE_ROOM")
+        .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    {
+        tracing::info!("texture records: leaving stock count (LARP_TEXTURE_ROOM=0)");
+        return Ok(());
+    }
+    if pool.most.saturating_add(pool.table_more) > 0xFFFE {
+        return Err("texture pool most + table_more exceeds 0xFFFE sentinel".to_owned());
+    }
+    let _ = TEXTURE_POOL.set(pool);
+    // SAFETY: caller guarantees mapped image before title execution; callhook checks target bytes.
+    unsafe {
+        larp_loader::callhook::redirect_call(
+            base.checked_add(pool.made).ok_or("texture pool made overflow")?,
+            base.checked_add(pool.maker).ok_or("texture pool maker overflow")?,
+            texture_pool_making,
+        )
+    }
+    .map_err(|e| format!("{e:#}"))
 }

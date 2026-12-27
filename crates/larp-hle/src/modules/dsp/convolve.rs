@@ -7,7 +7,9 @@
 //! layout: blocks of `2 * block` floats (`1024` or `2048`), each the unscaled
 //! FFT of a `2 * block`-sample window of the response that starts one block
 //! before that block's own samples. The bins are interleaved re/im, `0..block`
-//! in natural order; bin 0's imaginary slot is 0 (the Nyquist bin is not kept).
+//! in natural order; bin 0's imaginary slot carries the real Nyquist coefficient
+//! (`86-aetos 5e36e7b84`, upstream #5132), unpacked into `h_nyquist`/`x_nyquist`
+//! so complex bin 0 keeps `Im = 0`.
 //! A last block starting with `0xFFFFACE1` holds the hardware's reduction
 //! schedule and is not response data.
 //!
@@ -367,14 +369,15 @@ impl Plan {
     }
 
     /// Packs bins `0..B` of a conjugate-symmetric size-`2B` real spectrum (with
-    /// `Im(Y[0]) = 0` and Nyquist `Y[B] = 0`) into a size-`B` complex spectrum `2U`
-    /// whose unscaled size-`B` inverse DFT produces `u[m] = y[2m] + i*y[2m+1]`,
+    /// `Im(Y[0]) = 0` and real Nyquist `y_nyq = Y[B]`) into a size-`B` complex
+    /// spectrum `2U` whose unscaled size-`B` inverse DFT produces `u[m] = y[2m] + i*y[2m+1]`,
     /// writing directly into `perm` order so `run_permuted` avoids an extra copy.
     #[inline]
     fn pack_irfft_permuted(
         &self,
         y_re: &[f32],
         y_im: &[f32],
+        y_nyq: f32,
         u_re: &mut [f32],
         u_im: &mut [f32],
         kernels: FloatKernels,
@@ -385,8 +388,8 @@ impl Plan {
         // SAFETY: `raw_re[..b]` and `raw_im[..b]` are written completely (`0` and `1..b`) before reading.
         let raw_re = unsafe { std::slice::from_raw_parts_mut(raw_re_u.as_mut_ptr().cast::<f32>(), b) };
         let raw_im = unsafe { std::slice::from_raw_parts_mut(raw_im_u.as_mut_ptr().cast::<f32>(), b) };
-        raw_re[0] = y_re[0];
-        raw_im[0] = y_re[0];
+        raw_re[0] = y_re[0] + y_nyq;
+        raw_im[0] = y_re[0] - y_nyq;
         let wr_tab = &self.rfft_cos;
         let wi_tab = &self.rfft_sin;
         let mut k = 1usize;
@@ -2013,6 +2016,8 @@ pub(super) struct IrSpectrum {
     _pins: Vec<crate::modules::audio::PinnedBuffer>,
     h_re: Vec<f32>,
     h_im: Vec<f32>,
+    /// Real Nyquist bin unpacked from bin 0's imaginary slot per partition (`86-aetos 5e36e7b84`).
+    h_nyquist: Vec<f32>,
     /// Tile-major `[tile_32][part][re_32, im_32]` 64B-aligned layout for single-pass AVX2+FMA MAC.
     h_tiled: AlignedF32Buf,
     nonzero: Vec<bool>,
@@ -2048,6 +2053,7 @@ impl IrSpectrum {
         let stride = block + PART_PAD;
         let mut h_re = vec![0f32; parts * stride];
         let mut h_im = vec![0f32; parts * stride];
+        let mut h_nyquist = vec![0f32; parts];
         let tiles = block / TILE_BINS;
         // Pad by 1 partition when `parts` is a multiple of 16 (`16 * 256 B = 4 KiB`)
         // so consecutive tiles do not alias the same 4 KiB L1D set during scatter.
@@ -2063,7 +2069,15 @@ impl IrSpectrum {
             for bin in 0..block {
                 let (r, i) = (win[2 * bin], win[2 * bin + 1]);
                 let fr = if r.is_finite() { r } else { 0.0 };
-                let fi = if i.is_finite() { i } else { 0.0 };
+                let fi_raw = if i.is_finite() { i } else { 0.0 };
+                // Bin 0's imaginary slot carries the real Nyquist coefficient;
+                // store it separately so complex bin 0 stays purely real (DC).
+                let fi = if bin == 0 {
+                    h_nyquist[k] = fi_raw;
+                    0.0
+                } else {
+                    fi_raw
+                };
                 h_re[base + bin] = fr;
                 h_im[base + bin] = fi;
                 let tile = bin / TILE_BINS;
@@ -2072,8 +2086,8 @@ impl IrSpectrum {
                 let off = lane & 7;
                 h_tiled[dst + off] = fr;
                 h_tiled[dst + 8 + off] = fi;
-                max_abs = max_abs.max(fr.abs()).max(fi.abs());
-                any |= fr.abs() > SILENT_IR_BYPASS_EPS || fi.abs() > SILENT_IR_BYPASS_EPS;
+                max_abs = max_abs.max(fr.abs()).max(fi_raw.abs());
+                any |= fr.abs() > SILENT_IR_BYPASS_EPS || fi_raw.abs() > SILENT_IR_BYPASS_EPS;
             }
             nonzero[k] = any;
         }
@@ -2099,6 +2113,7 @@ impl IrSpectrum {
             _pins: pins,
             h_re,
             h_im,
+            h_nyquist,
             h_tiled,
             nonzero,
         }))
@@ -2120,6 +2135,8 @@ pub(super) struct Convolver {
     /// 64B-aligned tile-major ring `[tile_32][part][re_32, im_32]` matching
     /// `ir.h_tiled` so `mac_tiled_avx2_fma` streams BOTH `H` and `X` sequentially.
     x_tiled: AlignedF32Buf,
+    /// Real Nyquist input bin per partition (`Z_re[0] - Z_im[0]`, `86-aetos 5e36e7b84`).
+    x_nyquist: Vec<f32>,
     inputs_nonzero: Vec<bool>,
     active_inputs: usize,
     active_pairs: Vec<(usize, usize, usize, usize)>,
@@ -2157,6 +2174,7 @@ impl Convolver {
             x_im,
             dense_synced: tiled_len == 0,
             x_tiled,
+            x_nyquist: vec![0.0; parts],
             inputs_nonzero: vec![false; parts],
             active_inputs: 0,
             active_pairs: Vec::with_capacity(if tiled_len == 0 { parts } else { 0 }),
@@ -2224,6 +2242,7 @@ impl Convolver {
             zero_f32(&mut self.x_tiled);
         }
         self.dense_synced = self.x_tiled.is_empty();
+        self.x_nyquist.fill(0.0);
         self.inputs_nonzero.fill(false);
         self.active_inputs = 0;
         self.active_pairs.clear();
@@ -2308,6 +2327,7 @@ impl Convolver {
         if self.inputs_nonzero[self.head] {
             self.active_inputs -= 1;
             self.inputs_nonzero[self.head] = false;
+            self.x_nyquist[self.head] = 0.0;
         }
         if !use_tiled && !self.dense_synced {
             self.ensure_dense_synced();
@@ -2361,6 +2381,7 @@ impl Convolver {
                 let im = unsafe { std::slice::from_raw_parts_mut(buf_b_im.0.as_mut_ptr().cast::<f32>(), b) };
                 fft.apply_perm(raw_re, raw_im, re, im, kernels.vector);
                 fft.run_permuted(re, im, false, kernels);
+                self.x_nyquist[self.head] = re[0] - im[0];
                 if use_tiled {
                     // Unpack into L1-hot aligned scratch and scatter directly into `x_tiled`,
                     // skipping the cold dense `x_re`/`x_im` ring entirely.
@@ -2411,7 +2432,9 @@ impl Convolver {
         }
 
         // Gather only `(H[k], X[t-k])` pairs where both partitions are non-zero,
-        // stepping `x_slot` backward with a wrap branch instead of `% parts`.
+        // stepping `x_slot` backward with a wrap branch instead of `% parts`,
+        // and accumulate the real Nyquist bin across the same active pairs.
+        let mut y_nyq = 0.0f64;
         #[cfg(target_arch = "x86_64")]
         let has_pairs = if use_tiled {
             self.active_tiled_pairs.clear();
@@ -2422,6 +2445,7 @@ impl Convolver {
                         (k * TILE_PART_FLOATS) as u32,
                         (x_slot * TILE_PART_FLOATS) as u32,
                     ));
+                    y_nyq += f64::from(self.ir.h_nyquist[k]) * f64::from(self.x_nyquist[x_slot]);
                 }
                 x_slot = if x_slot == 0 { parts - 1 } else { x_slot - 1 };
             }
@@ -2432,6 +2456,7 @@ impl Convolver {
             for k in 0..parts {
                 if self.ir.nonzero[k] && self.inputs_nonzero[x_slot] {
                     self.active_pairs.push((k * stride, x_slot * stride, 0, 0));
+                    y_nyq += f64::from(self.ir.h_nyquist[k]) * f64::from(self.x_nyquist[x_slot]);
                 }
                 x_slot = if x_slot == 0 { parts - 1 } else { x_slot - 1 };
             }
@@ -2444,6 +2469,7 @@ impl Convolver {
             for k in 0..parts {
                 if self.ir.nonzero[k] && self.inputs_nonzero[x_slot] {
                     self.active_pairs.push((k * stride, x_slot * stride, 0, 0));
+                    y_nyq += f64::from(self.ir.h_nyquist[k]) * f64::from(self.x_nyquist[x_slot]);
                 }
                 x_slot = if x_slot == 0 { parts - 1 } else { x_slot - 1 };
             }
@@ -2527,12 +2553,12 @@ impl Convolver {
             );
         }
 
-        // Inverse half-size RFFT (exact scale; `Im(Y[0]) = 0`, Nyquist = 0).
+        // Inverse half-size RFFT (exact scale; `Im(Y[0]) = 0`, Nyquist = `y_nyq`).
         yi[0] = 0.0;
         // SAFETY: `pack_irfft_permuted` initializes all `0..b` elements of `ur` and `ui` (disjoint from `yr`/`yi`).
         let ur = unsafe { std::slice::from_raw_parts_mut(buf_a_re.0.as_mut_ptr().cast::<f32>(), b) };
         let ui = unsafe { std::slice::from_raw_parts_mut(buf_a_im.0.as_mut_ptr().cast::<f32>(), b) };
-        fft.pack_irfft_permuted(yr, yi, ur, ui, kernels);
+        fft.pack_irfft_permuted(yr, yi, y_nyq as f32, ur, ui, kernels);
         fft.run_permuted(ur, ui, true, kernels);
         let scale = gain / n as f32;
         let out_pairs = out_n / 2;
@@ -2853,6 +2879,32 @@ mod tests {
             let mut conv_active = Convolver::from_spectrum(spec_active);
             conv_active.process(&input, &mut out, 2.0);
             assert!(conv_active.active_inputs > 0);
+        }
+    }
+
+    #[test]
+    fn packed_nyquist_bin_is_preserved_in_ir_and_ring() {
+        for block in [512usize, 1024] {
+            let n = 2 * block;
+            let mut packed = vec![0f32; 2 * n];
+            // Pure Nyquist response packed into bin 0's imaginary slot (`win[1]`):
+            // `H[0] = 0`, `H[B] = 1.0` -> `Y[B] = B`, IDFT / (2B) = +-0.5 on alternating +1/-1 input.
+            let nyq_gain = 1.0f32;
+            packed[1] = nyq_gain;
+            packed[n] = f32::from_bits(TRAILER);
+            let spec = IrSpectrum::parse(&packed, block).expect("pure Nyquist IR must not be silent");
+            assert!(!spec.silent);
+            assert_eq!(spec.h_nyquist[0], nyq_gain);
+            assert_eq!(spec.h_im[0], 0.0, "complex bin 0 imaginary must stay zero");
+
+            let mut conv = Convolver::from_spectrum(spec);
+            let input: Vec<f32> = (0..block).map(|i| if i & 1 == 0 { 1.0 } else { -1.0 }).collect();
+            let mut out = vec![0f32; block];
+            conv.process(&input, &mut out, 1.0);
+            assert!(out.iter().enumerate().all(|(i, &v)| {
+                let want = if i & 1 == 0 { 0.5 } else { -0.5 };
+                (v - want).abs() < 1e-4
+            }), "block {block}: out[0]={} out[1]={}", out[0], out[1]);
         }
     }
 }

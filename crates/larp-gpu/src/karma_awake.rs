@@ -33,7 +33,7 @@
 //! - `reflex.rs`: lend boost when `wanted == Mode::On as u8 && crate::karma_awake::boost_requested()`.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-use std::sync::{Mutex, OnceLock, PoisonError};
+use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::{
@@ -85,8 +85,9 @@ pub(crate) fn boost_requested() -> bool {
 struct Watch {
     /// True once at least one heavy (in-world, `draws >= LIGHT`) frame has been seen.
     saw_heavy: bool,
-    /// The light frames in a row.
+    /// The light frames in a row, and those with almost nothing drawn (`< DARK`).
     light: u32,
+    dark: u32,
     /// When the light stretch began, and the heavy one after it.
     since: Option<Instant>,
     heavy: Option<Instant>,
@@ -95,7 +96,7 @@ struct Watch {
 
 impl Watch {
     const fn new() -> Self {
-        Self { saw_heavy: false, light: 0, since: None, heavy: None, awake: false }
+        Self { saw_heavy: false, light: 0, dark: 0, since: None, heavy: None, awake: false }
     }
 
     /// A frame of `draws` was presented at `now`: whether the card is to be
@@ -106,10 +107,12 @@ impl Watch {
         }
         if !self.saw_heavy {
             self.light = 0;
+            self.dark = 0;
             self.since = None;
             self.awake = false;
             return false;
         }
+        self.dark = if draws < DARK { self.dark.saturating_add(1) } else { 0 };
         if draws < LIGHT {
             self.heavy = None;
             self.light = self.light.saturating_add(1);
@@ -124,16 +127,30 @@ impl Watch {
         self.awake
     }
 
-    /// Whether the frame of `draws` presented at `now` leaves an awake card
-    /// with nothing to do.
-    fn dark(&self, draws: u64, now: Instant) -> bool {
-        self.awake && draws < DARK && self.since.is_some_and(|since| now.duration_since(since) < MOST_DARK)
+    /// Whether [`BEGINS`] consecutive dark frames leave an awake card with
+    /// nothing to do (ignoring single empty frames between cutscene shots).
+    fn dark(&self, now: Instant) -> bool {
+        self.awake
+            && self.dark >= BEGINS
+            && self.since.is_some_and(|since| now.duration_since(since) < MOST_DARK)
     }
 }
 
-/// How often [`COUNTS`] goes round: about 8 ms at 2,700 MHz, for every card
-/// alike, since one step waits for the last.
-const ROUNDS: u32 = 4_000_000;
+/// Adaptive cancellable compute slice size (`20-tequila 400c8151`, GPL-3.0):
+/// aims for ~1.3 ms per dispatch so the graphics queue never blocks behind a
+/// long 8–42 ms dark-screen keep-alive when the world resumes.
+const AIM_US: u64 = 1_300;
+const FIRST_ROUNDS: u32 = 16_000;
+const LEAST_ROUNDS: u32 = 2_000;
+const MOST_ROUNDS: u32 = 125_000;
+/// Maximum dark-frame hold window for the background worker without a refresh.
+const FRAME_HOLD: Duration = Duration::from_millis(250);
+
+fn fitted_rounds(rounds: u32, took_us: u64) -> u32 {
+    let ceiling = u64::from(rounds.saturating_mul(2).min(MOST_ROUNDS));
+    (u64::from(rounds).saturating_mul(AIM_US) / took_us.max(1))
+        .clamp(u64::from(LEAST_ROUNDS), ceiling) as u32
+}
 
 /// One group that only counts. Its sum goes to a buffer nobody reads, so that
 /// no compiler leaves it out.
@@ -148,20 +165,34 @@ void main(uint3 at : SV_DispatchThreadID) {
 }
 ";
 
-/// Something to do for a card that would fall asleep: [`COUNTS`], recorded
-/// once and sent again whenever the last one has run.
+/// Something to do for a card that would fall asleep: [`COUNTS`], dispatched
+/// in short adaptive ~1.3 ms slices on a dedicated compute queue.
 struct Load {
     queue: ID3D12CommandQueue,
-    list: ID3D12CommandList,
+    allocator: ID3D12CommandAllocator,
+    list: ID3D12GraphicsCommandList,
     fence: ID3D12Fence,
+    event: *mut std::ffi::c_void,
     sent: u64,
-    /// What the list needs as long as it is sent.
-    _kept: (ID3D12CommandAllocator, ID3D12RootSignature, ID3D12PipelineState, ID3D12Resource),
+    rounds: u32,
+    _kept: (ID3D12RootSignature, ID3D12PipelineState, ID3D12Resource),
 }
 
-// SAFETY: D3D12's queues, lists, fences and device children may be used from any
-// thread; what sends the list holds the lock it is kept under.
+// SAFETY: D3D12 objects and the auto-reset event handle are owned by the single `larp-cardawake` worker.
 unsafe impl Send for Load {}
+
+impl Drop for Load {
+    fn drop(&mut self) {
+        if !self.event.is_null() {
+            // SAFETY: handle created by `CreateEventW` in `Load::new`.
+            unsafe {
+                let _ = windows::Win32::Foundation::CloseHandle(windows::Win32::Foundation::HANDLE(
+                    self.event,
+                ));
+            }
+        }
+    }
+}
 
 impl Load {
     fn new(device: &ID3D12Device) -> windows::core::Result<Self> {
@@ -173,8 +204,7 @@ impl Load {
                 crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 0),
             ],
         )?;
-        // SAFETY: plain creation; the descriptions borrow what is alive here, and
-        // the list's program, signature and buffer are kept beside it.
+        // SAFETY: plain creation; descriptions borrow live locals, and all referenced objects stay in `_kept`.
         unsafe {
             let pso: ID3D12PipelineState = device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 pRootSignature: std::mem::transmute_copy(&root),
@@ -206,64 +236,148 @@ impl Load {
                 device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: kind, ..Default::default() })?;
             let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(kind)?;
             let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, kind, &allocator, &pso)?;
-            list.SetComputeRootSignature(&root);
-            list.SetComputeRoot32BitConstant(0, ROUNDS, 0);
-            list.SetComputeRootUnorderedAccessView(1, sums.GetGPUVirtualAddress());
-            list.Dispatch(1, 1, 1);
             list.Close()?;
+            let event = windows::Win32::System::Threading::CreateEventW(None, false, false, None)?;
             Ok(Self {
                 queue,
-                list: list.cast()?,
+                allocator,
+                list,
                 fence: device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?,
+                event: event.0,
                 sent: 0,
-                _kept: (allocator, root, pso, sums),
+                rounds: FIRST_ROUNDS,
+                _kept: (root, pso, sums),
             })
         }
     }
 
-    /// Sends it again unless the last one still runs: whether it was sent.
-    fn send(&mut self) -> windows::core::Result<bool> {
-        // SAFETY: a closed list whose last run the fence says is over, and objects
-        // that live as long as `self`.
+    /// Runs one adaptive ~1.3 ms slice synchronously on the `larp-cardawake` worker thread.
+    fn run_slice(&mut self) -> windows::core::Result<()> {
+        let (root, pso, sums) = &self._kept;
+        let started = Instant::now();
+        // SAFETY: prior submission finished (waited below), and all objects outlive `self`.
         unsafe {
-            if self.fence.GetCompletedValue() < self.sent {
-                return Ok(false);
-            }
-            self.queue.ExecuteCommandLists(&[Some(self.list.clone())]);
+            self.allocator.Reset()?;
+            self.list.Reset(&self.allocator, pso)?;
+            self.list.SetComputeRootSignature(root);
+            self.list.SetComputeRoot32BitConstant(0, self.rounds, 0);
+            self.list.SetComputeRootUnorderedAccessView(1, sums.GetGPUVirtualAddress());
+            self.list.Dispatch(1, 1, 1);
+            self.list.Close()?;
+            let cmd: ID3D12CommandList = self.list.cast()?;
+            self.queue.ExecuteCommandLists(&[Some(cmd)]);
             self.sent += 1;
             self.queue.Signal(&self.fence, self.sent)?;
+            if self.fence.GetCompletedValue() < self.sent {
+                let ev = windows::Win32::Foundation::HANDLE(self.event);
+                self.fence.SetEventOnCompletion(self.sent, ev)?;
+                windows::Win32::System::Threading::WaitForSingleObject(ev, 100);
+            }
         }
-        Ok(true)
+        let took_us = started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+        self.rounds = fitted_rounds(self.rounds, took_us);
+        Ok(())
     }
 }
 
-/// Gives the card something to do. Where it cannot be made or sent the first
-/// time says so and nothing is tried again.
-fn count() {
-    static LOAD: Mutex<Option<Option<Load>>> = Mutex::new(None);
-    let mut load = LOAD.lock().unwrap_or_else(PoisonError::into_inner);
-    let kept = load.get_or_insert_with(|| {
-        let host = crate::host::host()?;
-        Load::new(&host.device)
-            .inspect_err(|e| tracing::warn!(error = %e, "the card is given nothing to do on black screens"))
-            .ok()
-    });
-    match kept.as_mut().map(Load::send) {
-        Some(Ok(true)) => {
-            let loads = DARK_LOADS.fetch_add(1, Relaxed) + 1;
-            if loads <= 8 || loads.is_multiple_of(256) {
-                tracing::info!(
-                    cardawake_dark_loads = loads,
-                    "cardawake: dispatched dark-screen keep-alive compute work"
-                );
-            }
-        }
-        Some(Ok(false)) | None => {}
-        Some(Err(e)) => {
-            tracing::warn!(error = %e, "the card is given nothing more to do on black screens");
-            *kept = None;
+struct AwakeSignal {
+    want: bool,
+    until: Option<Instant>,
+}
+
+struct AwakeWorker {
+    state: Mutex<AwakeSignal>,
+    wake: Condvar,
+}
+
+impl AwakeWorker {
+    const fn new() -> Self {
+        Self {
+            state: Mutex::new(AwakeSignal { want: false, until: None }),
+            wake: Condvar::new(),
         }
     }
+
+    fn update(&self, active: bool, now: Instant) {
+        let mut s = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let prev = s.want;
+        s.want = active;
+        s.until = active.then_some(now + FRAME_HOLD);
+        if active && !prev {
+            self.wake.notify_one();
+        }
+    }
+
+    fn keep_going(&self, now: Instant) -> bool {
+        let s = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        s.want && s.until.is_some_and(|u| now < u)
+    }
+
+    fn wait_until_wanted(&self) {
+        let mut s = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if s.want && s.until.is_some_and(|u| Instant::now() < u) {
+                return;
+            }
+            s.want = false;
+            s = self.wake.wait(s).unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+}
+
+static WORKER: AwakeWorker = AwakeWorker::new();
+
+fn start_worker() {
+    static STARTED: OnceLock<()> = OnceLock::new();
+    STARTED.get_or_init(|| {
+        let _ = std::thread::Builder::new().name("larp-cardawake".into()).spawn(|| {
+            let mut load: Option<Load> = None;
+            loop {
+                WORKER.wait_until_wanted();
+                if load.is_none() {
+                    let Some(host) = crate::host::host() else {
+                        WORKER.update(false, Instant::now());
+                        continue;
+                    };
+                    match Load::new(&host.device) {
+                        Ok(l) => load = Some(l),
+                        Err(e) => {
+                            tracing::warn!(error = %e, "the card is given nothing to do on black screens");
+                            return;
+                        }
+                    }
+                }
+                if let Some(l) = load.as_mut() {
+                    l.rounds = l.rounds.min(FIRST_ROUNDS);
+                    while WORKER.keep_going(Instant::now()) {
+                        match l.run_slice() {
+                            Ok(()) => {
+                                let loads = DARK_LOADS.fetch_add(1, Relaxed) + 1;
+                                if loads <= 8 || loads.is_multiple_of(256) {
+                                    tracing::info!(
+                                        cardawake_dark_loads = loads,
+                                        rounds = l.rounds,
+                                        "cardawake: dispatched cancellable dark-screen keep-alive slice"
+                                    );
+                                }
+                            }
+                            Err(e) => {
+                                tracing::warn!(error = %e, "the card is given nothing more to do on black screens");
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    });
+}
+
+fn update_load(dark: bool, now: Instant) {
+    if dark {
+        start_worker();
+    }
+    WORKER.update(dark, now);
 }
 
 /// `LARP_CARD_AWAKE` (or legacy `KARMA_CARD_AWAKE`): whether the driver's boost
@@ -300,7 +414,7 @@ pub(crate) fn frame(draws: u64) {
     let now = Instant::now();
     let (awake, dark) = {
         let mut watch = WATCH.lock().unwrap_or_else(PoisonError::into_inner);
-        (watch.frame(draws, now), watch.dark(draws, now))
+        (watch.frame(draws, now), watch.dark(now))
     };
     if let Some(holds) = update_boost_hold(&BOOST_REQUESTED, &BOOST_HOLDS, boost && awake)
         && (holds <= 16 || holds.is_multiple_of(64))
@@ -311,8 +425,8 @@ pub(crate) fn frame(draws: u64) {
             "cardawake: holding Reflex boost across light menu/loading frames"
         );
     }
-    if load && dark {
-        count();
+    if load {
+        update_load(dark, now);
     }
 }
 
@@ -367,27 +481,32 @@ mod tests {
     fn boot_dark_frames_before_first_heavy_frame_do_not_trigger_boost() {
         let (mut w, mut at) = (Watch::new(), Instant::now());
         assert!(!play(&mut w, &mut at, 0, 5000));
-        assert!(!w.dark(0, at));
+        assert!(!w.dark(at));
         assert!(!play(&mut w, &mut at, 3, 20_000));
-        assert!(!w.dark(3, at));
+        assert!(!w.dark(at));
         assert!(!play(&mut w, &mut at, 77, 1000));
         assert!(!w.awake);
         assert!(!play(&mut w, &mut at, 6000, 100));
         assert!(play(&mut w, &mut at, 3, 1000));
-        assert!(w.dark(3, at));
+        assert!(w.dark(at));
     }
 
     #[test]
     fn only_a_black_screen_is_given_something_to_do_and_not_for_ever() {
         let (mut w, mut at) = (Watch::new(), Instant::now());
         play(&mut w, &mut at, 6000, 1000);
-        assert!(!w.dark(6000, at));
+        assert!(!w.dark(at));
         play(&mut w, &mut at, 77, 1000);
-        assert!(!w.dark(77, at), "the menu has its own work");
+        assert!(!w.dark(at), "the menu has its own work");
+        // Single dark frame between shots does not start compute keep-alive.
+        play(&mut w, &mut at, 3, 17);
+        assert!(!w.dark(at));
         play(&mut w, &mut at, 3, 2000);
-        assert!(w.dark(3, at));
+        assert!(w.dark(at));
         play(&mut w, &mut at, 3, 60_000);
-        assert!(!w.dark(3, at) && w.awake);
+        assert!(!w.dark(at) && w.awake);
+        assert_eq!(fitted_rounds(100_000, 100), MOST_ROUNDS);
+        assert_eq!(fitted_rounds(16_000, 100_000), LEAST_ROUNDS);
     }
 
     #[test]
@@ -436,8 +555,7 @@ mod tests {
         let mut load = Load::new(&device.unwrap()).unwrap();
         let began = Instant::now();
         while began.elapsed() < Duration::from_secs(3) {
-            load.send().unwrap();
-            std::thread::sleep(Duration::from_millis(1));
+            load.run_slice().unwrap();
         }
         println!("{} counts in 3 s", load.sent);
         assert!(load.sent > 20);

@@ -316,4 +316,199 @@ mod tests {
         assert_eq!(&stub[34..40], &[0xff, 0x25, 0x00, 0x00, 0x00, 0x00]);
         assert_eq!(u64::from_le_bytes(stub[40..48].try_into().unwrap()), 0x1_4027_efc1);
     }
+
+    #[test]
+    fn stale_job_prelock_stub_calls_lock_in_rdata_and_skips_outside() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        const SZ: usize = 0x1000;
+        // SAFETY: self-contained scratch code/data page allocated and freed in this test.
+        unsafe {
+            let mem = VirtualAlloc(
+                std::ptr::null(),
+                SZ,
+                MEM_COMMIT | MEM_RESERVE,
+                PAGE_EXECUTE_READWRITE,
+            ) as usize;
+            assert!(mem != 0);
+            let rdata_start = (mem + 0x400) as u64;
+            let rdata_len = 0x100u32;
+            // lock_fn: mov eax, 1 ; ret
+            let lock_fn: [u8; 6] = [0xb8, 0x01, 0x00, 0x00, 0x00, 0xc3];
+            std::ptr::copy_nonoverlapping(lock_fn.as_ptr(), (mem + 0x100) as *mut u8, lock_fn.len());
+            // skip_fn: mov eax, 2 ; ret
+            let skip_fn: [u8; 6] = [0xb8, 0x02, 0x00, 0x00, 0x00, 0xc3];
+            std::ptr::copy_nonoverlapping(skip_fn.as_ptr(), (mem + 0x120) as *mut u8, skip_fn.len());
+            // stub at mem + 0x200
+            let stub = build_stale_job_prelock_stub(
+                rdata_start,
+                rdata_len,
+                (mem + 0x100) as u64,
+                (mem + 0x120) as u64,
+            );
+            std::ptr::copy_nonoverlapping(stub.as_ptr(), (mem + 0x200) as *mut u8, stub.len());
+            // harness(obj_ptr: rcx): push r15 ; mov r15, rcx ; call stub ; pop r15 ; ret
+            // Wait: `call stub` pushes return addr into harness; if invalid skips `add rsp, 8` and
+            // jumps to `skip_fn` (`mov eax, 2; ret`), wait — keep `r15` restored by putting `ret_ok`!
+            // harness(obj_ptr: rcx) returns 1 if valid lock ran, 2 if invalid jumped to skip_addr:
+            //   push r15 ; mov r15, rcx ; call stub(rel32) ; pop r15 ; ret
+            // On invalid path, `add rsp, 8` drops `call stub`'s return addr, leaving saved r15 on stack,
+            // so `skip_addr` pops r15, sets eax=2, ret: `[0x41, 0x5f, 0xb8, 0x02, 0x00, 0x00, 0x00, 0xc3]`.
+            let skip_pop: [u8; 8] = [0x41, 0x5f, 0xb8, 0x02, 0x00, 0x00, 0x00, 0xc3];
+            std::ptr::copy_nonoverlapping(skip_pop.as_ptr(), (mem + 0x120) as *mut u8, skip_pop.len());
+            let mut harness = [0u8; 13];
+            harness[0..5].copy_from_slice(&[0x41, 0x57, 0x49, 0x89, 0xcf]); // push r15; mov r15, rcx
+            harness[5] = 0xe8; // call mem + 0x200
+            harness[6..10].copy_from_slice(&(0x200i32 - 10).to_le_bytes());
+            harness[10..13].copy_from_slice(&[0x41, 0x5f, 0xc3]); // pop r15; ret
+            std::ptr::copy_nonoverlapping(harness.as_ptr(), mem as *mut u8, harness.len());
+            FlushInstructionCache(GetCurrentProcess(), mem as *const _, 0x300);
+
+            let valid_obj = rdata_start + 0x20;
+            let invalid_obj = (mem + 0x600) as u64;
+            let f: unsafe extern "system" fn(*const u64) -> u32 = std::mem::transmute(mem);
+            assert_eq!(f(&valid_obj), 1, "valid .rdata vtable must call lock");
+            assert_eq!(f(&invalid_obj), 2, "non-.rdata vtable must pop return and jump to skip");
+            let null_vtable = 0u64;
+            assert_eq!(f(&null_vtable), 2, "null vtable must skip");
+            VirtualFree(mem as *mut _, 0, MEM_RELEASE);
+        }
+    }
+}
+
+/// Parameterized pre-lock stale-job vtable guard (`02-larpcity f5b818880 #1400`,
+/// GPL-3.0-or-later): checks `[r15]` lies in `[rdata_start, rdata_start + rdata_len)`
+/// **before** calling `lock(object + 0x10)` so a recycled freed object neither
+/// deadlocks on a garbage lock nor executes a non-`.rdata` vtable. All RVAs come
+/// from `larp-titledb`.
+#[derive(Debug, Clone, Copy)]
+pub struct StaleJobPreLockSpec {
+    pub rva: usize,
+    pub code: [u8; 32],
+    pub call_at: usize,
+    pub lock_rva: usize,
+    pub lock_entry: [u8; 8],
+    pub rdata_start_rva: u32,
+    pub rdata_len: u32,
+}
+
+/// Builds a 58-byte stub replacing the `call lock` (`E8 rel32`) instruction inside
+/// the job worker:
+/// - `[r15]` inside `.rdata`: tail-calls `lock_addr` (`mov rax, lock_addr; jmp rax`),
+///   leaving `call`'s return address (`at + 5`) and `rcx` untouched.
+/// - `[r15]` outside `.rdata`: pops `call`'s return address (`add rsp, 8`) and jumps
+///   straight past the unlock (`skip_addr`).
+pub fn build_stale_job_prelock_stub(
+    rdata_start: u64,
+    rdata_len: u32,
+    lock_addr: u64,
+    skip_addr: u64,
+) -> [u8; 58] {
+    let mut out = [0u8; 58];
+    let mut i = 0;
+    // mov rax, [r15] (3 B)
+    out[i..i + 3].copy_from_slice(&[0x49, 0x8b, 0x07]);
+    i += 3;
+    // mov r10, rdata_start (10 B; volatile GPR, leaves rcx intact)
+    out[i..i + 2].copy_from_slice(&[0x49, 0xba]);
+    i += 2;
+    out[i..i + 8].copy_from_slice(&rdata_start.to_le_bytes());
+    i += 8;
+    // mov r11, rax (3 B)
+    out[i..i + 3].copy_from_slice(&[0x49, 0x89, 0xc3]);
+    i += 3;
+    // sub r11, r10 (3 B)
+    out[i..i + 3].copy_from_slice(&[0x4d, 0x29, 0xd3]);
+    i += 3;
+    // cmp r11, rdata_len (7 B)
+    out[i..i + 3].copy_from_slice(&[0x49, 0x81, 0xfb]);
+    i += 3;
+    out[i..i + 4].copy_from_slice(&rdata_len.to_le_bytes());
+    i += 4;
+    // jae invalid (+12 B: mov rax, imm64 [10 B] + jmp rax [2 B])
+    out[i..i + 2].copy_from_slice(&[0x73, 0x0c]);
+    i += 2;
+    // valid: mov rax, lock_addr; jmp rax (12 B)
+    out[i..i + 2].copy_from_slice(&[0x48, 0xb8]);
+    i += 2;
+    out[i..i + 8].copy_from_slice(&lock_addr.to_le_bytes());
+    i += 8;
+    out[i..i + 2].copy_from_slice(&[0xff, 0xe0]);
+    i += 2;
+    // invalid: add rsp, 8 (4 B); jmp qword ptr [rip+0] (6 B); skip_addr (8 B)
+    out[i..i + 4].copy_from_slice(&[0x48, 0x83, 0xc4, 0x08]);
+    i += 4;
+    out[i..i + 6].copy_from_slice(&[0xff, 0x25, 0x00, 0x00, 0x00, 0x00]);
+    i += 6;
+    out[i..i + 8].copy_from_slice(&skip_addr.to_le_bytes());
+    debug_assert_eq!(i + 8, out.len());
+    out
+}
+
+/// Installs the parameterized pre-lock stale-job guard (`02-larpcity f5b818880 #1400`)
+/// replacing `spec.rva + spec.call_at` (`call lock`) with a `call rel32` into our stub
+/// only when `LARP_STALE_JOB_GUARD != 0` and all stock bytes match.
+///
+/// # Safety
+/// The image at `base` of `size` bytes is mapped and no title thread is running yet.
+pub unsafe fn apply_stale_job_prelock_guard(
+    base: usize,
+    size: usize,
+    spec: StaleJobPreLockSpec,
+) -> Patched {
+    if std::env::var_os("LARP_STALE_JOB_GUARD").is_some_and(|v| v == "0") {
+        return Patched::Failed("disabled by LARP_STALE_JOB_GUARD=0");
+    }
+    if spec.call_at + 5 > spec.code.len()
+        || spec.rva.checked_add(spec.code.len()).is_none_or(|end| end > size)
+        || spec.lock_rva.checked_add(spec.lock_entry.len()).is_none_or(|end| end > size)
+        || (spec.rdata_start_rva as usize).saturating_add(spec.rdata_len as usize) > size
+    {
+        return Patched::Failed("outside the image");
+    }
+    // SAFETY: range verified inside mapped image above.
+    let (there, lock_there) = unsafe {
+        (
+            std::slice::from_raw_parts((base + spec.rva) as *const u8, spec.code.len()),
+            std::slice::from_raw_parts((base + spec.lock_rva) as *const u8, spec.lock_entry.len()),
+        )
+    };
+    if there != spec.code || lock_there != spec.lock_entry {
+        return Patched::Differs;
+    }
+    let at = base + spec.rva + spec.call_at;
+    let Ok(page) = crate::tls::near(at, 4096) else {
+        return Patched::Failed("no room for stub near title");
+    };
+    let to = page as usize;
+    let Ok(rel) = i32::try_from(to as i64 - (at + 5) as i64) else {
+        return Patched::Failed("stub out of rel32 reach");
+    };
+    let stub = build_stale_job_prelock_stub(
+        (base as u64).wrapping_add(u64::from(spec.rdata_start_rva)),
+        spec.rdata_len,
+        (base + spec.lock_rva) as u64,
+        (base + spec.rva + spec.code.len()) as u64,
+    );
+    let mut patch = [0u8; 5];
+    patch[0] = 0xE8; // call rel32 into stub (valid tail-calls lock; invalid pops + jumps to skip_addr)
+    patch[1..5].copy_from_slice(&rel.to_le_bytes());
+    let mut old = 0u32;
+    // SAFETY: caller guarantees mapped image before title execution; make stub RX before patching site.
+    unsafe {
+        std::ptr::copy_nonoverlapping(stub.as_ptr(), page, stub.len());
+        if VirtualProtect(page.cast(), 4096, PAGE_EXECUTE_READ, &mut old) == 0 {
+            return Patched::Failed("VirtualProtect(stub) failed");
+        }
+        FlushInstructionCache(GetCurrentProcess(), page.cast(), stub.len());
+        let mut old_code = 0u32;
+        if !crate::windows::protect_for_patch(at, patch.len(), PAGE_EXECUTE_READWRITE, &mut old_code) {
+            return Patched::Failed("VirtualProtect(site) failed");
+        }
+        std::ptr::copy_nonoverlapping(patch.as_ptr(), at as *mut u8, patch.len());
+        crate::windows::restore_after_patch(at, patch.len(), old_code);
+        FlushInstructionCache(GetCurrentProcess(), at as *const _, patch.len());
+    }
+    Patched::Done
 }
