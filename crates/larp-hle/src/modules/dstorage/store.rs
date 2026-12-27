@@ -916,7 +916,7 @@ fn header() -> [u8; HEADER as usize] {
     header
 }
 
-const OPEN_SHARING_RETRIES: usize = 8;
+const OPEN_SHARING_RETRIES: usize = 40;
 const OPEN_SHARING_BACKOFF: Duration = Duration::from_millis(250);
 
 fn is_transient_sharing_error(err: &std::io::Error) -> bool {
@@ -937,6 +937,7 @@ fn open_with_sharing_retry<T>(
                     tracing::info!(
                         path = %path.display(),
                         retries = attempt,
+                        waited_ms = (attempt as u64) * (OPEN_SHARING_BACKOFF.as_millis() as u64),
                         "dstorage store: recovered transient sharing violation opening file"
                     );
                 }
@@ -945,7 +946,18 @@ fn open_with_sharing_retry<T>(
             Err(error) if attempt < OPEN_SHARING_RETRIES && is_transient_sharing_error(&error) => {
                 sleep(OPEN_SHARING_BACKOFF);
             }
-            Err(error) => return Err(error),
+            Err(error) => {
+                if attempt > 0 && is_transient_sharing_error(&error) {
+                    tracing::warn!(
+                        path = %path.display(),
+                        retries = attempt,
+                        waited_ms = (attempt as u64) * (OPEN_SHARING_BACKOFF.as_millis() as u64),
+                        %error,
+                        "dstorage store: exhausted sharing-violation retries opening file"
+                    );
+                }
+                return Err(error);
+            }
         }
     }
     unreachable!()
