@@ -251,6 +251,58 @@ fn in_shape(to: &RECT, edge: u32, picture: [i32; 2], frame: [i32; 2]) -> RECT {
     r
 }
 
+/// Whether `text` is the guest title's raw codename window title (`"Americas"`).
+fn is_americas_title(text: &str) -> bool {
+    text.trim().eq_ignore_ascii_case("Americas")
+}
+
+/// Reads up to 64 UTF-16 code units from a NUL-terminated string pointer and
+/// reports whether it matches [`is_americas_title`].
+unsafe fn is_americas_title_utf16(ptr: PCWSTR) -> bool {
+    if ptr.is_null() {
+        return false;
+    }
+    let mut buf = [0u16; 64];
+    let mut len = 0usize;
+    while len < buf.len() {
+        // SAFETY: caller guarantees `ptr` is a valid NUL-terminated UTF-16 string.
+        let ch = unsafe { *ptr.add(len) };
+        if ch == 0 {
+            break;
+        }
+        buf[len] = ch;
+        len += 1;
+    }
+    if len == buf.len() {
+        return false;
+    }
+    let text = String::from_utf16_lossy(&buf[..len]);
+    is_americas_title(&text)
+}
+
+/// Reads up to 64 bytes from a NUL-terminated ANSI string pointer and reports
+/// whether it matches [`is_americas_title`].
+unsafe fn is_americas_title_ansi(ptr: PCSTR) -> bool {
+    if ptr.is_null() {
+        return false;
+    }
+    let mut buf = [0u8; 64];
+    let mut len = 0usize;
+    while len < buf.len() {
+        // SAFETY: caller guarantees `ptr` is a valid NUL-terminated byte string.
+        let b = unsafe { *ptr.add(len) };
+        if b == 0 {
+            break;
+        }
+        buf[len] = b;
+        len += 1;
+    }
+    if len == buf.len() {
+        return false;
+    }
+    std::str::from_utf8(&buf[..len]).is_ok_and(is_americas_title)
+}
+
 pub extern "system" fn CreateWindowExW(
     ex_style: u32,
     class: PCWSTR,
@@ -266,6 +318,15 @@ pub extern "system" fn CreateWindowExW(
     param: *const c_void,
 ) -> HWND {
     let (x, y, width, height) = fit(parent, x, y, width, height);
+    // SAFETY: `name` is the title's NUL-terminated UTF-16 window caption.
+    let name = if parent.is_null()
+        && (style & wm::WS_CHILD) == 0
+        && unsafe { is_americas_title_utf16(name) }
+    {
+        w!("ButterCream")
+    } else {
+        name
+    };
     // SAFETY: the title's own arguments, forwarded (the size fitted).
     let hwnd = unsafe {
         wm::CreateWindowExW(
@@ -292,6 +353,15 @@ pub extern "system" fn CreateWindowExA(
     param: *const c_void,
 ) -> HWND {
     let (x, y, width, height) = fit(parent, x, y, width, height);
+    // SAFETY: `name` is the title's NUL-terminated ANSI window caption.
+    let name = if parent.is_null()
+        && (style & wm::WS_CHILD) == 0
+        && unsafe { is_americas_title_ansi(name) }
+    {
+        c"ButterCream".as_ptr().cast()
+    } else {
+        name
+    };
     // SAFETY: the title's own arguments, forwarded (the size fitted).
     let hwnd = unsafe {
         wm::CreateWindowExA(
@@ -470,6 +540,16 @@ extern "system" fn window_proc(
         }
         return 0;
     }
+    // Rewrite late `SetWindowText("Americas")` calls on top-level title windows to `"ButterCream"`.
+    let lparam = if message == wm::WM_SETTEXT
+        && lparam != 0
+        && unsafe { (wm::GetWindowLongPtrW(hwnd, wm::GWL_STYLE) as u32 & wm::WS_CHILD) == 0 }
+        && unsafe { is_americas_title_utf16(lparam as PCWSTR) }
+    {
+        w!("ButterCream") as isize
+    } else {
+        lparam
+    };
     // SAFETY: the procedure `hook` stored, called the way the system would.
     unsafe {
         let title = wm::GetPropW(hwnd, TITLE_PROC);
@@ -962,6 +1042,91 @@ mod erase_tests {
             DeleteDC(dc);
             ReleaseDC(hwnd, screen);
             wm::DestroyWindow(hwnd);
+            wm::UnregisterClassW(class_name, instance);
+        }
+    }
+
+    #[test]
+    fn americas_window_title_becomes_buttercream_on_top_level_only() {
+        let read_title = |hwnd: HWND| -> String {
+            let mut buf = [0u16; 64];
+            // SAFETY: valid window handle created by this test.
+            let n = unsafe { wm::GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+            String::from_utf16_lossy(&buf[..n.max(0) as usize])
+        };
+        // SAFETY: registers a hidden class and windows on this thread, destroyed before return.
+        unsafe {
+            let instance = GetModuleHandleW(std::ptr::null());
+            let class_name = w!("larp-test-title-rename");
+            let class = wm::WNDCLASSEXW {
+                cbSize: size_of::<wm::WNDCLASSEXW>() as u32,
+                lpfnWndProc: Some(default_proc),
+                hInstance: instance,
+                lpszClassName: class_name,
+                ..std::mem::zeroed()
+            };
+            assert_ne!(wm::RegisterClassExW(&class), 0);
+
+            let top_w = super::CreateWindowExW(
+                0,
+                class_name,
+                w!("Americas"),
+                wm::WS_OVERLAPPEDWINDOW,
+                0,
+                0,
+                96,
+                72,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                instance,
+                std::ptr::null(),
+            );
+            assert!(!top_w.is_null());
+            assert_eq!(read_title(top_w), "ButterCream");
+
+            // Late `WM_SETTEXT` with `"americas"` is rewritten; other titles pass through.
+            wm::SendMessageW(top_w, wm::WM_SETTEXT, 0, w!("  americas  ") as isize);
+            assert_eq!(read_title(top_w), "ButterCream");
+            wm::SendMessageW(top_w, wm::WM_SETTEXT, 0, w!("Other Title") as isize);
+            assert_eq!(read_title(top_w), "Other Title");
+
+            let top_a = super::CreateWindowExA(
+                0,
+                c"larp-test-title-rename".as_ptr().cast(),
+                c"Americas".as_ptr().cast(),
+                wm::WS_OVERLAPPEDWINDOW,
+                0,
+                0,
+                96,
+                72,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                instance,
+                std::ptr::null(),
+            );
+            assert!(!top_a.is_null());
+            assert_eq!(read_title(top_a), "ButterCream");
+
+            let child = super::CreateWindowExW(
+                0,
+                class_name,
+                w!("Americas"),
+                wm::WS_CHILD,
+                0,
+                0,
+                32,
+                24,
+                top_w,
+                std::ptr::null_mut(),
+                instance,
+                std::ptr::null(),
+            );
+            assert!(!child.is_null());
+            assert_eq!(read_title(child), "Americas");
+
+            wm::DestroyWindow(child);
+            wm::DestroyWindow(top_a);
+            wm::DestroyWindow(top_w);
             wm::UnregisterClassW(class_name, instance);
         }
     }

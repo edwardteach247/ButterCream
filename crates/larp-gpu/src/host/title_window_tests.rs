@@ -208,3 +208,32 @@ fn dxgi_recovery_queries_once_per_event_and_requires_exclusive_mode() {
         assert!(!pending.load(Ordering::Relaxed));
     }
 }
+
+#[test]
+fn window_caption_replaces_americas_and_dedups_buttercream() {
+    let to_u16 = |s: &str| -> Vec<u16> { s.encode_utf16().collect() };
+    let from_u16 = |buf: &[u16]| -> String {
+        let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        String::from_utf16_lossy(&buf[..end])
+    };
+    assert_eq!(
+        from_u16(&super::format_window_caption(&to_u16("Americas"), 60.0, 16.7, 4.2, 3400.0)),
+        "ButterCream | 60 fps 16.7 ms (prep 4.2 ms) 3400 draws"
+    );
+    assert_eq!(
+        from_u16(&super::format_window_caption(&to_u16("  americas "), 60.0, 16.7, 4.2, 3400.0)),
+        "ButterCream | 60 fps 16.7 ms (prep 4.2 ms) 3400 draws"
+    );
+    assert_eq!(
+        from_u16(&super::format_window_caption(&to_u16("ButterCream"), 60.0, 16.7, 4.2, 3400.0)),
+        "ButterCream | 60 fps 16.7 ms (prep 4.2 ms) 3400 draws"
+    );
+    assert_eq!(
+        from_u16(&super::format_window_caption(&to_u16(""), 60.0, 16.7, 4.2, 3400.0)),
+        "ButterCream | 60 fps 16.7 ms (prep 4.2 ms) 3400 draws"
+    );
+    assert_eq!(
+        from_u16(&super::format_window_caption(&to_u16("larp"), 60.0, 16.7, 4.2, 3400.0)),
+        "larp | ButterCream (larp fork) 60 fps 16.7 ms (prep 4.2 ms) 3400 draws"
+    );
+}

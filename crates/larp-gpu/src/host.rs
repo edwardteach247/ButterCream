@@ -40547,13 +40547,35 @@ impl Meter {
             self.caption = Some(buffer);
         }
         let caption = self.caption.as_ref().map(|caption| {
-            let text = format!(" | ButterCream (larp fork) {fps:.0} fps {ms:.1} ms (prep {cpu:.1} ms) {draws:.0} draws");
-            let mut text: Vec<u16> = caption.iter().copied().chain(text.encode_utf16()).collect();
-            text.push(0);
-            (hwnd.0 as usize, text)
+            (
+                hwnd.0 as usize,
+                format_window_caption(caption, fps, ms, cpu, draws),
+            )
         });
         wake_housekeeping(true, debug_second_frames, caption, report_5s);
     }
+}
+
+/// Formats the NUL-terminated UTF-16 window caption with frame telemetry.
+/// Replaces the guest codename `"Americas"` (and avoids duplicating `"ButterCream"`).
+/// Leaves `"larp"` fallback titles unchanged for bench/profile scripts.
+fn format_window_caption(base: &[u16], fps: f64, ms: f64, cpu: f64, draws: f64) -> Vec<u16> {
+    let base_text = String::from_utf16_lossy(base);
+    let trimmed = base_text.trim();
+    let mut text: Vec<u16> = if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("Americas")
+        || trimmed.eq_ignore_ascii_case("ButterCream")
+    {
+        format!("ButterCream | {fps:.0} fps {ms:.1} ms (prep {cpu:.1} ms) {draws:.0} draws")
+            .encode_utf16()
+            .collect()
+    } else {
+        let suffix =
+            format!(" | ButterCream (larp fork) {fps:.0} fps {ms:.1} ms (prep {cpu:.1} ms) {draws:.0} draws");
+        base.iter().copied().chain(suffix.encode_utf16()).collect()
+    };
+    text.push(0);
+    text
 }
 
 impl Host {
