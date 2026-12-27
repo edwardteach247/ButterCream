@@ -250,13 +250,17 @@ fn runtime_async_queue_state() -> Option<bool> {
 }
 
 /// Pure env parser for `NS3-3.2`:
-/// - Default-ON (`None => Some(vec![good & all])`) with `good_kinds` (`0x5C43` compute
+/// - Default-OFF (`None => None`, Bucket 3 / opt-in `1|good` -> `0x5C43` compute
 ///   kinds ONLY — keeping lighting `0x4 | 0x8 | 0x8000` strictly on `GRAPHICS`, NEVER
-///   `engine/halves.rs`!).
-/// - Runtime hardware gate (`host_has_async_compute_queue()`) guarantees 100% disable
-///   on Maxwell / Pascal / `!mesh` / `one_queue` GPUs once D3D12 device init resolves
-///   (preventing the `1d34440a` Pascal white-laser bug while unlocking async overlap on
-///   modern multi-queue GPUs).
+///   `engine/halves.rs`!). Cross-GPU `IndFlip` profiling on RTX 5060 Ti (`c11a/b`) &
+///   RTX 3080 Ti (`ngfx`) proved lending all 7 `0x5C43` kinds mid-frame shatters
+///   per-submit RenderGraph batches (`rg_schedules 6.8 -> 21.0`, `3.09x`), destroying
+///   `-32.9/f` `dag_clears_skipped` and doubling `direct_recorder` closes (`+95%`) +
+///   prelude segments (`+165%`) for `+1.57..1.71 ms` pixel-independent GPU cost until
+///   cross-submit RenderGraph batching or a non-splitting single-kind whitelist lands.
+/// - Runtime hardware gate (`host_has_async_compute_queue()`) still guarantees 100%
+///   fail-closed disable on Maxwell / Pascal / `!mesh` / `one_queue` GPUs whenever
+///   opted in (preventing the `1d34440a` Pascal white-laser bug).
 /// - Disabled cleanly at startup by `LARP_ASYNC_COMPUTE=0`, `LARP_GUEST_ASYNC_BESIDE=0`,
 ///   `LARP_ONE_QUEUE=1`, or `LARP_COMPUTE_QUEUE=direct|0|off`.
 pub(crate) fn requested_kinds_with_queues(
@@ -279,13 +283,13 @@ pub(crate) fn requested_kinds_with_queues(
         return None;
     }
     match beside_val {
-        None => Some(vec![good & all]),
+        None => None,
         Some(raw) => asked(raw, all, good),
     }
 }
 
-/// Pure env parser honoring both `LARP_GUEST_ASYNC_BESIDE` (default ON -> `0x5C43`)
-/// and the global permanent `LARP_ASYNC_COMPUTE=0` safety kill-switch.
+/// Pure env parser honoring both `LARP_GUEST_ASYNC_BESIDE` (default OFF; opt-in `1|good`
+/// -> `0x5C43`) and the global permanent `LARP_ASYNC_COMPUTE=0` safety kill-switch.
 #[cfg(test)]
 pub(crate) fn requested_kinds_from(
     beside_val: Option<&str>,
@@ -296,9 +300,9 @@ pub(crate) fn requested_kinds_from(
     requested_kinds_with_queues(beside_val, async_compute_val, None, None, all, good)
 }
 
-/// Reads `LARP_GUEST_ASYNC_BESIDE` from the process environment (default ON with
-/// `0x5C43` compute kinds ONLY), honoring `LARP_ASYNC_COMPUTE=0`, `LARP_ONE_QUEUE=1`,
-/// and `LARP_COMPUTE_QUEUE=direct` safety kill-switches.
+/// Reads `LARP_GUEST_ASYNC_BESIDE` from the process environment (default OFF; opt-in
+/// `1|good` -> `0x5C43` compute kinds ONLY), honoring `LARP_ASYNC_COMPUTE=0`,
+/// `LARP_ONE_QUEUE=1`, and `LARP_COMPUTE_QUEUE=direct` safety kill-switches.
 pub(crate) fn requested_kinds(all: u32, good: u32) -> Option<Vec<u32>> {
     let beside = std::env::var("LARP_GUEST_ASYNC_BESIDE").ok();
     let global_async = std::env::var("LARP_ASYNC_COMPUTE").ok();
@@ -1090,16 +1094,12 @@ mod tests {
         assert_eq!(asked("0x40", ALL, GOOD), Some(vec![0x40]));
         assert_eq!(asked("on+00+5c43", ALL, GOOD), Some(vec![ALL, 0, GOOD]));
         assert_eq!(asked("4+xyz", ALL, GOOD), None);
-        // Default zero-ExtraEnv run activates `0x5C43` compute kinds ONLY (never lighting!),
-        // relying on the runtime `host_has_async_compute_queue()` guard to disable on
-        // single-queue / Maxwell / Pascal / `!mesh` GPUs once D3D12 device init resolves.
-        assert_eq!(requested_kinds_from(None, None, ALL, GOOD), Some(vec![GOOD]));
-        assert_eq!(
-            requested_kinds_from(None, None, ALL, GOOD).unwrap()[0] & (0x4 | 0x8 | 0x8000),
-            0,
-            "default 0x5C43 mask must exclude lighting kinds 0x4|0x8|0x8000"
-        );
-        // Explicit `1`/`good` activates `0x5C43` compute kinds ONLY (never lighting!).
+        // Default zero-ExtraEnv run keeps `BESIDE` opt-in (`None`) so per-submit
+        // RenderGraph batching (`rg_schedules ~6.8`, `dag_clears_skipped ~137/f`) is
+        // never shattered across async compute handoffs.
+        assert_eq!(requested_kinds_from(None, None, ALL, GOOD), None);
+        // Explicit `1`/`good` activates `0x5C43` compute kinds ONLY (never lighting!),
+        // still protected by the runtime `host_has_async_compute_queue()` guard.
         assert_eq!(requested_kinds_from(Some("1"), None, ALL, GOOD), Some(vec![GOOD]));
         assert_eq!(
             requested_kinds_from(Some("1"), None, ALL, GOOD).unwrap()[0] & (0x4 | 0x8 | 0x8000),
@@ -1107,8 +1107,7 @@ mod tests {
             "0x5C43 mask must exclude lighting kinds 0x4|0x8|0x8000"
         );
         // Global `LARP_ASYNC_COMPUTE=0`, `LARP_GUEST_ASYNC_BESIDE=0`, `LARP_ONE_QUEUE=1`,
-        // and `LARP_COMPUTE_QUEUE=direct` safety kill-switches all disable lending cleanly,
-        // including when `LARP_GUEST_ASYNC_BESIDE` is unset (default-ON path).
+        // and `LARP_COMPUTE_QUEUE=direct` safety kill-switches all disable lending cleanly.
         assert_eq!(requested_kinds_from(None, Some("0"), ALL, GOOD), None);
         assert_eq!(requested_kinds_from(Some("0"), None, ALL, GOOD), None);
         assert_eq!(requested_kinds_from(Some("off"), None, ALL, GOOD), None);
@@ -1118,7 +1117,7 @@ mod tests {
         assert_eq!(requested_kinds_with_queues(None, None, None, Some("direct"), ALL, GOOD), None);
         assert_eq!(requested_kinds_with_queues(Some("1"), None, Some("1"), None, ALL, GOOD), None);
         assert_eq!(requested_kinds_with_queues(Some("1"), None, None, Some("direct"), ALL, GOOD), None);
-        assert_eq!(requested_kinds_with_queues(None, None, Some("0"), Some("compute"), ALL, GOOD), Some(vec![GOOD]));
+        assert_eq!(requested_kinds_with_queues(None, None, Some("0"), Some("compute"), ALL, GOOD), None);
         assert_eq!(requested_kinds_with_queues(Some("1"), None, Some("0"), Some("compute"), ALL, GOOD), Some(vec![GOOD]));
         assert_eq!(requested_kinds_from(Some("1"), Some("1"), ALL, GOOD), Some(vec![GOOD]));
         assert_eq!(requested_kinds_from(Some("good"), None, ALL, GOOD), Some(vec![GOOD]));
