@@ -1431,13 +1431,19 @@ fn live_unmap_policy(
 ) -> LiveUnmapPolicy {
     let elapsed = cur_frame.saturating_sub(last_frame);
     if !batch_on {
+        // Even with batching disabled, keep a finite per-frame cap in Release so
+        // `larp-submit` cannot stall for seconds flushing unbounded unmaps (`NS3-2.2`).
         let tight = budget_and_used
             .is_some_and(|(budget, used)| budget.saturating_sub(used) < LIVE_UNMAP_HEALTHY_FREE_BYTES);
         if tight {
             return LiveUnmapPolicy {
                 tier: UnmapTier::Tight,
                 allow: true,
-                max_ops: usize::MAX,
+                max_ops: if cfg!(feature = "diagnostics") {
+                    usize::MAX
+                } else {
+                    LIVE_UNMAP_MAX_OPS_OVER_BUDGET
+                },
             };
         }
         return LiveUnmapPolicy {
@@ -1497,12 +1503,18 @@ fn maybe_log_sparse_unmap_stats() {
     {
         return;
     }
+    let fine_arenas = crate::heaps::tile_arena_stats(crate::heaps::Kind::CardTexTilesFine);
+    let fine_defrag_pressure =
+        larp_vram::fine_tile_defrag_pressure(fine_arenas.live_tiles, fine_arenas.free_tiles);
     tracing::info!(
         batch_on = sparse_unmap_batch_enabled(),
         virtual_mips_tier = virtual_mips_tier_str(),
         batches = LIVE_UNMAP_BATCHES.load(Ordering::Relaxed),
         tile_map_batches = TILE_MAP_BATCHES.load(Ordering::Relaxed),
-        fine_tile_heaps_reclaimed = crate::heaps::fine_tile_heaps_reclaimed(),
+        fine_tile_heaps_reclaimed = fine_arenas.empty_heaps_reclaimed,
+        fine_tiles_live = fine_arenas.live_tiles,
+        fine_tiles_free = fine_arenas.free_tiles,
+        fine_defrag_pressure,
         deferred = LIVE_UNMAP_DEFERRED.load(Ordering::Relaxed),
         over_budget = LIVE_UNMAP_OVER_BUDGET.load(Ordering::Relaxed),
         critical = LIVE_UNMAP_CRITICAL.load(Ordering::Relaxed),
@@ -2139,6 +2151,18 @@ impl Drop for VirtualTex {
 ///   (waiting on `tiles_fence` on `stream_copy_queue`), counting each queue dispatch in
 ///   `TILE_MAP_BATCHES`.
 pub(crate) fn flush_texture_tile_ops(host: &crate::host::Host) {
+    flush_texture_tile_ops_inner(host, true);
+}
+
+/// Drains virtual texture tile maps and defers live `mip_out` unmaps to
+/// end-of-frame ([`flush_texture_tile_ops`]) so mid-frame submissions never
+/// stall on `host.tiles_send(true, ...)` (`NS3-2.2`).
+#[inline]
+pub(crate) fn flush_texture_tile_maps_only(host: &crate::host::Host) {
+    flush_texture_tile_ops_inner(host, false);
+}
+
+fn flush_texture_tile_ops_inner(host: &crate::host::Host, allow_eof_unmaps: bool) {
     let want_maps = TEX_PENDING.load(Ordering::Acquire);
     let want_unmaps = TEX_UNMAP_PENDING.load(Ordering::Acquire);
     if !want_maps && !want_unmaps {
@@ -2148,10 +2172,20 @@ pub(crate) fn flush_texture_tile_ops(host: &crate::host::Host) {
     let batch_on = sparse_unmap_batch_enabled();
     let cur_frame = crate::frame::current();
     let last_frame = LAST_TEX_UNMAP_FRAME.load(Ordering::Relaxed);
-    let has_live = want_unmaps && HAS_LIVE_UNMAP.load(Ordering::Acquire);
+    let has_live = allow_eof_unmaps && want_unmaps && HAS_LIVE_UNMAP.load(Ordering::Acquire);
     let policy = if has_live {
+        let fine_stats = crate::heaps::tile_arena_stats(crate::heaps::Kind::CardTexTilesFine);
+        let fine_defrag =
+            larp_vram::fine_tile_defrag_pressure(fine_stats.live_tiles, fine_stats.free_tiles);
         let fig = crate::cardmem::cached_figures().map(|f| (f.budget, f.used));
-        live_unmap_policy(batch_on, cur_frame, last_frame, fig)
+        let mut p = live_unmap_policy(batch_on, cur_frame, last_frame, fig);
+        if fine_defrag && p.tier == UnmapTier::Healthy {
+            // Drain fragmented fine-mip tiles promptly at end-of-frame cadence.
+            p.tier = UnmapTier::Tight;
+            p.allow = cur_frame.saturating_sub(last_frame) >= LIVE_UNMAP_CADENCE_TIGHT;
+            p.max_ops = 128;
+        }
+        p
     } else {
         if want_unmaps {
             LIVE_UNMAP_FIGURES_SKIPPED.fetch_add(1, Ordering::Relaxed);
@@ -3188,9 +3222,18 @@ mod tests {
         );
 
         // Kill-switch OFF restores legacy immediate unbounded tight drain.
+        // When `batch_on == false`: Release still caps `max_ops` to avoid unbounded stalls.
         assert_eq!(
             live_unmap_policy(false, 101, 100, Some((b8, b8 - (512 << 20)))),
-            LiveUnmapPolicy { tier: UnmapTier::Tight, allow: true, max_ops: usize::MAX }
+            LiveUnmapPolicy {
+                tier: UnmapTier::Tight,
+                allow: true,
+                max_ops: if cfg!(feature = "diagnostics") {
+                    usize::MAX
+                } else {
+                    LIVE_UNMAP_MAX_OPS_OVER_BUDGET
+                },
+            }
         );
         assert_eq!(
             live_unmap_policy(false, 101, 100, Some((b8, b8 - (2048 << 20)))),

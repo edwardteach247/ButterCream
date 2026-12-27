@@ -1034,6 +1034,12 @@ public:
     /// ButterCream lock-free per-block usage enumeration under shared pool lock (Stage 2.2, Wall 16).
     void CollectBlockUsage(void (*cb)(ID3D12Heap*, UINT64 taken, UINT64 size, void* ctx), void* ctx);
 
+    // Copyright (C) 2026 Moriz Brasco (AMER) (GPL-3.0-or-later, Section 7(b)).
+    // larp: largest contiguous unused range across non-empty blocks whose
+    // currently allocated bytes exceed `minTakenBytes` (destination blocks
+    // eligible for denser relocation).
+    UINT64 MaxUnusedRangeInDenserBlocks(UINT64 minTakenBytes);
+
     /** \brief Associates a name with the pool. This name is for use in debug diagnostics and tools.
 
     Internal copy of the string is made, so the memory pointed by the argument can be

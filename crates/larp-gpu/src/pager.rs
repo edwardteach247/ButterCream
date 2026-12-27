@@ -146,6 +146,101 @@ const CATEGORIES: usize = 10;
 
 /// Where the title keeps the allocator's lock and counters ([`install`]).
 static TITLE: OnceLock<Title> = OnceLock::new();
+/// Optional address of the title's starved-pool watch (`PagerWatch`, supplied
+/// by `apps/larp` from `larp-titledb`; `0` until registered).
+static WATCH: AtomicUsize = AtomicUsize::new(0);
+/// Watch offsets inside the title's `PagerWatch` struct (`W23A-5(a)`, ref
+/// `42-yotikz f6885cf`, `GPL-3.0-or-later`).
+const WATCH_STEP: usize = 0xDFC;
+const WATCH_SPENT: usize = 0xDF0;
+
+/// Registers the title's starved-pool watch address (resolved by `apps/larp`
+/// via `larp-titledb`, zero raw RVAs in `pager.rs`).
+pub fn set_watch(watch_addr: usize) {
+    WATCH.store(watch_addr, Relaxed);
+}
+
+/// Whether the title is running out of ways to reclaim streaming pool room
+/// (`step >= 1` or `spent > 0`, ref `42-yotikz f6885cf`).
+#[inline]
+pub(crate) const fn runs_out(step: i32, spent: u32) -> bool {
+    step >= 1 || spent > 0
+}
+
+/// Computes the relieved pool budget when the title's starved-pool watch runs
+/// out of steps: `current.max((pool + 192 MiB).min(own)) & !0xFFFF` (`W23A-5(a)`).
+#[inline]
+pub(crate) const fn relief(pool: u64, current: u64, own: u64) -> u64 {
+    let lifted = pool.saturating_add(POOL_MARGIN);
+    let capped = if lifted < own { lifted } else { own };
+    (if current > capped { current } else { capped }) & !0xFFFF
+}
+
+/// Gives a starved streaming pool room above current usage (up to the title's
+/// own budget `OWN`) before the title's watch aborts with `0x80000003`
+/// (`W23A-5(a)`, ref `42-yotikz f6885cf`, `GPL-3.0-or-later`).
+///
+/// Pass `watch_addr = 0` to reuse the address registered via [`set_watch`].
+/// Returns `true` iff the title's pool budget was raised.
+pub fn relieve_starved_pool(watch_addr: usize) -> bool {
+    let Some(t) = TITLE.get() else {
+        return false;
+    };
+    let own = OWN.load(Relaxed);
+    let watch_slot = if watch_addr != 0 {
+        watch_addr
+    } else {
+        WATCH.load(Relaxed)
+    };
+    if own == 0 || watch_slot == 0 {
+        return false;
+    }
+    // SAFETY: `watch_slot` is the title's mapped pointer global holding either
+    // null or the live watch object; `WATCH_STEP` and `WATCH_SPENT` are aligned
+    // 4-byte counters written on the title thread.
+    let (step, spent) = unsafe {
+        let watch = (watch_slot as *const usize).read_volatile();
+        if watch == 0 {
+            return false;
+        }
+        (
+            ((watch + WATCH_STEP) as *const i32).read_volatile(),
+            ((watch + WATCH_SPENT) as *const u32).read_volatile(),
+        )
+    };
+    if !runs_out(step, spent) {
+        return false;
+    }
+    // SAFETY: `t.used` and `t.budget` are aligned 8-byte globals in the mapped
+    // title image.
+    let (pool, current, now) = unsafe {
+        let budget = t.budget as *mut u64;
+        let (pool, current) = ((t.used as *const u64).read_volatile(), budget.read_volatile());
+        let now = relief(pool, current, own);
+        if now > current {
+            budget.write_volatile(now);
+        }
+        (pool, current, now)
+    };
+    if now > current {
+        ELASTIC_NOW.fetch_max(now, Relaxed);
+        static TIMES: AtomicU64 = AtomicU64::new(0);
+        let times = TIMES.fetch_add(1, Relaxed) + 1;
+        if times <= 16 || times.is_power_of_two() {
+            tracing::info!(
+                step,
+                spent,
+                used_mb = pool >> 20,
+                from_mb = current >> 20,
+                to_mb = now >> 20,
+                times,
+                "streamed memory: relieved starved pool budget (W23A-5a)"
+            );
+        }
+        return true;
+    }
+    false
+}
 /// Optional pause/frontend state probe (`larp_hle::mousehook::is_paused_or_frontend`, `38-neon-tequila`).
 static PAUSED_PROBE: OnceLock<fn() -> bool> = OnceLock::new();
 
@@ -2690,6 +2785,7 @@ fn rescale_large_categories(
 /// streaming/menu pause clears, `alloc_map`/`free_map` stops firing and `elastic_tick`
 /// otherwise returns early while `CEILING != 0` (or fixed-budget `ELASTIC_BASE == 0`).
 pub(crate) fn tick_pause() {
+    let _ = relieve_starved_pool(0);
     if LOWERED.load(Relaxed) == 0 || (CEILING.load(Relaxed) == 0 && PAUSE_SAID.load(Relaxed) == 0) {
         return;
     }
@@ -5916,6 +6012,21 @@ mod tests {
         let mut cool = ELASTIC_SHRINK_EVERY as u64;
         let shrunk = elastic_next(3200 * MIB, 2400 * MIB, 4000 * MIB, 2800 * MIB, false, 100, 1000, &mut calm, &mut cool);
         assert!(shrunk.is_none_or(|n| n >= 2800 * MIB + POOL_MARGIN));
+    }
+
+    #[test]
+    fn starved_pool_relief_lifts_budget_up_to_own_without_shrinking() {
+        const MIB: u64 = 1 << 20;
+        let given = |pool: u64, current: u64| relief(pool * MIB, current * MIB, 3977 * MIB) / MIB;
+        assert_eq!(given(2641, 2641), 2833);
+        assert_eq!(given(2700, 2833), 2892);
+        assert_eq!(given(3900, 3900), 3977);
+        assert_eq!(given(1000, 2641), 2641);
+        assert_eq!(relief(2641 * MIB + 123, 2641 * MIB, 3977 * MIB) & 0xFFFF, 0);
+        assert_eq!(
+            [runs_out(-1, 0), runs_out(0, 0), runs_out(1, 0), runs_out(5, 2), runs_out(0, 1)],
+            [false, false, true, true, true]
+        );
     }
 
     #[test]

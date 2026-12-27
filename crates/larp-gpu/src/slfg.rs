@@ -943,6 +943,7 @@ pub(crate) fn swap_chain_factory(
 }
 
 pub(crate) fn swap_chain_made(proxied: bool, error: Option<&windows::core::Error>) {
+    reset_input_off_trim();
     SWAP_CHAIN_PROXIED.store(proxied, Release);
     if proxied {
         tracing::info!(buffers = buffers(), "Streamline: our swap chain is Streamline's proxy; DLSS Frame Generation runs on its presents");
@@ -1191,12 +1192,58 @@ fn process_has_foreground() -> bool {
     pid == std::process::id()
 }
 
+/// Five seconds of continuous explicit Streamline off before trimming inactive
+/// input copy sets (`W23C-4(c)`, ref `02-larpcity 781c709bb #1491`,
+/// `GPL-3.0-or-later`). Gaps >= 2 s, failures, re-enables, and swap-chain
+/// changes restart the idle window cleanly.
+#[derive(Default)]
+struct InputOffTrim {
+    since_ms: Option<u64>,
+    last_seen_ms: Option<u64>,
+    last_trim_ms: Option<u64>,
+}
+
+impl InputOffTrim {
+    fn due(&mut self, now_ms: u64, qualifying: bool) -> bool {
+        if !qualifying {
+            *self = Self::default();
+            return false;
+        }
+        if self
+            .last_seen_ms
+            .and_then(|last| now_ms.checked_sub(last))
+            .is_none_or(|gap| gap >= 2_000)
+        {
+            *self = Self::default();
+        }
+        self.last_seen_ms = Some(now_ms);
+        let since = *self.since_ms.get_or_insert(now_ms);
+        if now_ms.saturating_sub(since) < 5_000
+            || self
+                .last_trim_ms
+                .is_some_and(|last| now_ms.saturating_sub(last) < 1_000)
+        {
+            return false;
+        }
+        self.last_trim_ms = Some(now_ms);
+        true
+    }
+}
+
+fn reset_input_off_trim() {
+    if let Some(state) = STATE.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        state.input_off_trim = InputOffTrim::default();
+    }
+}
+
 #[derive(Default)]
 struct State {
     /// Immediate focus pause with 2-frame foreground re-arm (`W18A-7 #3`).
     focus: FocusGate,
     /// True while Streamline holds DLSS-G allocations (active or retained across off).
     retained: bool,
+    /// Continuous explicit-off timer trimming inactive Streamline copy sets (`W23C-4(c)`).
+    input_off_trim: InputOffTrim,
     /// Frame generation on, and the frames generated to each it was asked.
     on: bool,
     generated: u32,
@@ -1650,7 +1697,17 @@ pub(crate) fn before_present(
             once!(warn, "Streamline: a present without a Reflex frame number (Reflex refused?): frame generation needs Reflex");
         }
         switch(functions, state, false, wanted, requested, size, format);
+        let trim_off = state.input_off_trim.due(
+            crate::host::now_ms(),
+            requested == 0 && !state.on && !state.retained,
+        );
+        if trim_off {
+            state.previous_sizes = None;
+        }
         drop(guard);
+        if trim_off {
+            crate::dlssfg::forget_inputs();
+        }
         note_why(if requested == 0 {
             PresentWhy::NotAsked
         } else if held {
@@ -1664,6 +1721,18 @@ pub(crate) fn before_present(
     let cycling = state.restart || state.rearm_pending;
     let enable = settled_on(&mut state.settle, tagged, state.on);
     switch(functions, state, enable, wanted, requested, size, format);
+    if requested == 0 && !state.on && !state.retained {
+        let trim_off = state.input_off_trim.due(crate::host::now_ms(), true);
+        if trim_off {
+            state.previous_sizes = None;
+            drop(guard);
+            crate::dlssfg::forget_inputs();
+            note_why(PresentWhy::NotAsked);
+            return;
+        }
+    } else {
+        state.input_off_trim = InputOffTrim::default();
+    }
     if !state.generated_once
         && never_on(state, wanted, cycling)
         && give_up_allowed()
@@ -2221,7 +2290,12 @@ fn resizing_with(
     fg_per: &AtomicU32,
     set_options: impl FnOnce(&abi::DlssgOptions) -> Option<i32>,
 ) -> bool {
-    let Some(s) = state.filter(|s| s.on) else { return true };
+    let Some(s) = state else { return true };
+    // Restart explicit-off trim interval across any swap-chain resize even when already off.
+    s.input_off_trim = InputOffTrim::default();
+    if !s.on {
+        return true;
+    }
     if !live {
         once!(warn, "Streamline: frame generation is still on but Streamline is unavailable, retrying the swap chain change at the next present (said once)");
         return false;
@@ -2533,5 +2607,33 @@ mod slfg_stability_tests {
         assert_eq!(asked_per_frame_for(true, true, false, 0, 3, 59.0), 2);
         // UI recomposition format matches R8G8B8A8_UNORM (`02-larpcity #753`).
         assert_eq!(UI_FORMAT, windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM);
+    }
+
+    #[test]
+    fn input_off_trim_requires_five_seconds_and_resets_on_gap_or_resize() {
+        let mut idle = InputOffTrim::default();
+        for now in (0..5_000).step_by(1_000) {
+            assert!(!idle.due(now, true));
+        }
+        assert!(idle.due(5_000, true));
+        // Rate-limited to at most once per second after initial trim.
+        assert!(!idle.due(5_999, true));
+        assert!(idle.due(6_000, true));
+        // Non-qualifying frame resets the 5 s window.
+        assert!(!idle.due(7_000, false));
+        assert!(!idle.due(7_500, true));
+        assert!(!idle.due(12_499, true));
+        assert!(idle.due(12_500, true));
+        // >= 2 s gap resets the 5 s window.
+        assert!(!idle.due(15_000, true));
+        assert!(!idle.due(19_999, true));
+        assert!(idle.due(20_000, true));
+        // Resize resets even when FG is already off.
+        let fg_per = AtomicU32::new(1);
+        let mut s = State { on: false, input_off_trim: idle, ..State::default() };
+        assert!(resizing_with(true, Some(&mut s), &fg_per, |_| Some(-1)));
+        assert!(!s.input_off_trim.due(21_000, true));
+        assert!(!s.input_off_trim.due(25_999, true));
+        assert!(s.input_off_trim.due(26_000, true));
     }
 }

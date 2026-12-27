@@ -20,6 +20,47 @@ const VIRTUAL_MIPS_MIN_TILES_HIGH: u32 = 4;
 const VIRTUAL_MIPS_MIN_TILES_MID: u32 = 16;
 /// Dedicated VRAM threshold (`10 GiB`) for default-ON High-tier virtual mips.
 const VIRTUAL_MIPS_HIGH_VRAM_BYTES: u64 = 10 << 30;
+/// Smaller `CardTexTilesFine` arena block size on `>= 10 GiB` GPUs (`NS3-2.2`,
+/// replacing `32 MiB` blocks that stranded `+1,418 MiB` of free tiles).
+pub const FINE_TILE_HEAP_HIGH_BYTES: u64 = 8 << 20;
+/// Smaller `CardTexTilesFine` arena block size on `< 10 GiB` GPUs (`NS3-2.2`).
+pub const FINE_TILE_HEAP_LOW_BYTES: u64 = 4 << 20;
+/// Minimum free tiles (`128 * 64 KiB = 8 MiB`) before `CardTexTilesFine`
+/// defrag/reclaim backpressure activates above a 50% free-tile ratio.
+pub const FINE_TILE_DEFRAG_MIN_FREE_TILES: u64 = 128;
+
+/// Returns the `CardTexTilesFine` arena block size (`8 MiB` on `>= 10 GiB`,
+/// `4 MiB` on `< 10 GiB`) so transient fine mips return whole empty heaps
+/// promptly instead of stranding `32 MiB` blocks (`NS3-2.2`).
+#[inline]
+pub const fn fine_tile_heap_bytes_for_vram(dedicated_vram_bytes: u64) -> u64 {
+    if dedicated_vram_bytes >= VIRTUAL_MIPS_HIGH_VRAM_BYTES {
+        FINE_TILE_HEAP_HIGH_BYTES
+    } else {
+        FINE_TILE_HEAP_LOW_BYTES
+    }
+}
+
+/// Returns `true` when `CardTexTilesFine` free-tile ratio exceeds `50%` with
+/// at least [`FINE_TILE_DEFRAG_MIN_FREE_TILES`] (`8 MiB`) stranded free tiles,
+/// signalling immediate empty-arena reclaim and compaction/eviction backpressure.
+#[inline]
+pub const fn fine_tile_defrag_pressure(live_tiles: u64, free_tiles: u64) -> bool {
+    free_tiles >= FINE_TILE_DEFRAG_MIN_FREE_TILES && free_tiles > live_tiles
+}
+
+/// Returns `true` when an empty `CardTexTilesFine` arena heap should be released
+/// immediately back to DXGI rather than retained as a warm spare.
+#[inline]
+pub const fn should_reclaim_empty_fine_heap(
+    empty_count: usize,
+    live_tiles: u64,
+    free_tiles: u64,
+    pressure: bool,
+) -> bool {
+    empty_count > 0
+        && (pressure || empty_count > 1 || fine_tile_defrag_pressure(live_tiles, free_tiles))
+}
 /// Lower dedicated VRAM bound (`6 GiB`) for Mid-tier (`6..9.9 GiB`) virtual mips.
 const VIRTUAL_MIPS_MID_MIN_VRAM_BYTES: u64 = 6 << 30;
 /// Upper dedicated VRAM bound (`4.5 GiB` = `4,608 MiB`) for Low-tier GPUs.
@@ -609,5 +650,51 @@ mod tests {
         assert_eq!(virtual_mips_headroom_step(true, Some(84)), (true, false));
         assert_eq!(virtual_mips_headroom_step(true, Some(80)), (true, false));
         assert_eq!(virtual_mips_headroom_step(true, Some(79)), (false, true));
+    }
+
+    #[test]
+    fn fine_tile_arena_shrink_and_empty_reclaim_under_churn() {
+        const GIB: u64 = 1 << 30;
+        assert_eq!(fine_tile_heap_bytes_for_vram(0), 4 << 20);
+        assert_eq!(fine_tile_heap_bytes_for_vram(8 * GIB), 4 << 20);
+        assert_eq!(fine_tile_heap_bytes_for_vram(10 * GIB - 1), 4 << 20);
+        assert_eq!(fine_tile_heap_bytes_for_vram(10 * GIB), 8 << 20);
+        assert_eq!(fine_tile_heap_bytes_for_vram(12 * GIB), 8 << 20);
+        assert_eq!(fine_tile_heap_bytes_for_vram(16 * GIB), 8 << 20);
+
+        // Below 8 MiB free (127 tiles): no defrag pressure even when live == 0.
+        assert!(!fine_tile_defrag_pressure(0, 127));
+        // Exactly 8 MiB free (128 tiles) and >50% free (live < free): triggers pressure.
+        assert!(fine_tile_defrag_pressure(64, 128));
+        assert!(!fine_tile_defrag_pressure(128, 128));
+        assert!(!fine_tile_defrag_pressure(256, 192));
+
+        // Empty-arena immediate release prevents stranding under churn.
+        assert!(!should_reclaim_empty_fine_heap(0, 0, 256, true));
+        assert!(should_reclaim_empty_fine_heap(1, 0, 64, true));
+        assert!(should_reclaim_empty_fine_heap(2, 512, 128, false));
+        assert!(should_reclaim_empty_fine_heap(1, 64, 128, false));
+        assert!(!should_reclaim_empty_fine_heap(1, 256, 64, false));
+
+        // Simulate 40 fine-mip allocate/free churn cycles at 8 MiB arena size:
+        // freeing all fine mips leaves 0 live tiles and triggers immediate reclaim.
+        let arena_tiles = FINE_TILE_HEAP_HIGH_BYTES / VIRTUAL_MIPS_TILE_BYTES;
+        assert_eq!(arena_tiles, 128);
+        let mut live = 0u64;
+        let mut free = 0u64;
+        let mut empty_arenas = 0usize;
+        let mut reclaimed = 0u64;
+        for _ in 0..40 {
+            live += arena_tiles;
+            live -= arena_tiles;
+            free += arena_tiles;
+            empty_arenas += 1;
+            if should_reclaim_empty_fine_heap(empty_arenas, live, free, false) {
+                empty_arenas -= 1;
+                free = free.saturating_sub(arena_tiles);
+                reclaimed += 1;
+            }
+        }
+        assert_eq!((live, free, empty_arenas, reclaimed), (0, 0, 0, 40));
     }
 }

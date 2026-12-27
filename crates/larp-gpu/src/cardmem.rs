@@ -203,6 +203,36 @@ impl Figures {
     pub(crate) fn reserve(&self) -> u64 {
         reserve_for_with_slim(self.budget, crate::host::uma_opt(), slim_vram_reserve())
     }
+
+    /// Free space wanted in streamed-texture heaps right now (`W23C-3`, ref
+    /// `42-yotikz 0eab4e1`, `GPL-3.0-or-later`).
+    ///
+    /// Past `target()` but still below the halfway point to `budget`, cap
+    /// eviction demand to `cushion` (what upcoming frames actually allocate)
+    /// so `< 10 GiB` cards do not drop and re-read 300–1000 kept textures/s
+    /// for a small overshoot that evicting kept textures cannot lower; above
+    /// [`Self::most`], request the full excess so whole heaps return to DXGI.
+    #[inline]
+    pub(crate) fn free_wanted(&self, cushion: u64) -> u64 {
+        let aim = self.used.saturating_add(self.reserve());
+        aim.saturating_sub(self.target())
+            .min(cushion.max(aim.saturating_sub(self.most())))
+    }
+
+    /// Half the margin past [`Self::target`]: above this point VRAM usage must
+    /// come down even at the cost of dropping kept textures.
+    #[inline]
+    pub(crate) fn most(&self) -> u64 {
+        let target = self.target();
+        self.budget.saturating_sub(self.budget.saturating_sub(target) / 2)
+    }
+
+    /// True once usage exceeds [`Self::most`] and whole heaps must be reclaimed.
+    #[inline]
+    #[allow(dead_code)]
+    pub(crate) fn short(&self) -> bool {
+        self.used > self.most()
+    }
 }
 
 /// `LARP_SLIM_VRAM_RESERVE` (default ON unless `0|off|false|no`, `85-vodka-slim`):
@@ -3389,5 +3419,45 @@ mod tests {
             assert_eq!(p.observe(s_calm), (true, true));
         }
         assert_eq!(p.observe(s_calm), (false, false));
+    }
+
+    #[test]
+    fn free_wanted_eviction_cushion_caps_small_overshoot() {
+        use super::Figures;
+        const MIB: u64 = 1 << 20;
+        let f_8g = Figures {
+            budget: 8192 * MIB,
+            system: 8192 * MIB,
+            used: 7700 * MIB,
+        };
+        let target = f_8g.target();
+        let most = f_8g.most();
+        assert_eq!(target, 7680 * MIB);
+        assert_eq!(most, 7936 * MIB);
+        let cushion = 256 * MIB;
+        // Slightly above target with aim <= most + cushion -> capped to `cushion`.
+        let small_over = Figures {
+            budget: 8192 * MIB,
+            system: 8192 * MIB,
+            used: target + 128 * MIB,
+        };
+        assert!(!small_over.short());
+        assert_eq!(small_over.free_wanted(cushion), cushion);
+        // Past `most` -> asks full excess above `target()` so whole heaps drain.
+        let high_over = Figures {
+            budget: 8192 * MIB,
+            system: 8192 * MIB,
+            used: most + 256 * MIB,
+        };
+        assert!(high_over.short());
+        assert!(high_over.free_wanted(cushion) > cushion);
+        // Well below target -> 0.
+        let calm = Figures {
+            budget: 8192 * MIB,
+            system: 8192 * MIB,
+            used: target - 1024 * MIB,
+        };
+        assert!(!calm.short());
+        assert_eq!(calm.free_wanted(cushion), 0);
     }
 }

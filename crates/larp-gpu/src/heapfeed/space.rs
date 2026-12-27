@@ -73,6 +73,9 @@ pub(crate) static CONTIG_WHOLE_LASTING_BYTES: AtomicU64 = AtomicU64::new(0);
 pub(crate) static CONTIG_LASTING_INCREMENTAL_BYTES: AtomicU64 = AtomicU64::new(0);
 pub(crate) static CONTIG_LASTING_SKIPPED_CLEAN_BYTES: AtomicU64 = AtomicU64::new(0);
 pub(crate) static CONTIG_LASTING_INITIAL_SEED_BYTES: AtomicU64 = AtomicU64::new(0);
+pub(crate) static CONTIG_LASTING_DIFF_BYTES_COPIED: AtomicU64 = AtomicU64::new(0);
+pub(crate) static CONTIG_LASTING_DIFF_BYTES_SKIPPED: AtomicU64 = AtomicU64::new(0);
+pub(crate) static CONTIG_LASTING_DIFF_FORCED_PAGES: AtomicU64 = AtomicU64::new(0);
 pub(crate) static CONTIG_LASTING_CLEAN_FAST_SKIPS: AtomicU64 = AtomicU64::new(0);
 pub(crate) static CONTIG_TLS_EPOCH_CLEAN_SKIPS: AtomicU64 = AtomicU64::new(0);
 pub(crate) static CONTIG_WC_SFENCES_ELIDED: AtomicU64 = AtomicU64::new(0);
@@ -616,6 +619,9 @@ pub(crate) struct LastingCopyStats {
     pub(crate) incremental_bytes: u64,
     pub(crate) skipped_clean_bytes: u64,
     pub(crate) initial_seed_bytes: u64,
+    pub(crate) diff_bytes_copied: u64,
+    pub(crate) diff_bytes_skipped: u64,
+    pub(crate) diff_forced_pages: u64,
 }
 
 #[inline]
@@ -633,6 +639,15 @@ pub(crate) fn record_lasting_stats(stats: LastingCopyStats) {
     }
     if stats.initial_seed_bytes != 0 {
         CONTIG_LASTING_INITIAL_SEED_BYTES.fetch_add(stats.initial_seed_bytes, Relaxed);
+    }
+    if stats.diff_bytes_copied != 0 {
+        CONTIG_LASTING_DIFF_BYTES_COPIED.fetch_add(stats.diff_bytes_copied, Relaxed);
+    }
+    if stats.diff_bytes_skipped != 0 {
+        CONTIG_LASTING_DIFF_BYTES_SKIPPED.fetch_add(stats.diff_bytes_skipped, Relaxed);
+    }
+    if stats.diff_forced_pages != 0 {
+        CONTIG_LASTING_DIFF_FORCED_PAGES.fetch_add(stats.diff_forced_pages, Relaxed);
     }
 }
 
@@ -661,6 +676,9 @@ pub(crate) fn maybe_log_contig_stage0(win: &ContiguousWindow, turns_snapshots: u
     let lasting_incremental_bytes = CONTIG_LASTING_INCREMENTAL_BYTES.swap(0, Relaxed);
     let lasting_skipped_clean_bytes = CONTIG_LASTING_SKIPPED_CLEAN_BYTES.swap(0, Relaxed);
     let lasting_initial_seed_bytes = CONTIG_LASTING_INITIAL_SEED_BYTES.swap(0, Relaxed);
+    let lasting_diff_bytes_copied = CONTIG_LASTING_DIFF_BYTES_COPIED.swap(0, Relaxed);
+    let lasting_diff_bytes_skipped = CONTIG_LASTING_DIFF_BYTES_SKIPPED.swap(0, Relaxed);
+    let lasting_diff_forced_pages = CONTIG_LASTING_DIFF_FORCED_PAGES.swap(0, Relaxed);
     let lasting_clean_fast_skips = CONTIG_LASTING_CLEAN_FAST_SKIPS.swap(0, Relaxed);
     let tls_epoch_clean_skips = CONTIG_TLS_EPOCH_CLEAN_SKIPS.swap(0, Relaxed);
     let wc_sfences_elided = CONTIG_WC_SFENCES_ELIDED.swap(0, Relaxed);
@@ -682,6 +700,9 @@ pub(crate) fn maybe_log_contig_stage0(win: &ContiguousWindow, turns_snapshots: u
         lasting_incremental_bytes,
         lasting_skipped_clean_bytes,
         lasting_initial_seed_bytes,
+        lasting_diff_bytes_copied,
+        lasting_diff_bytes_skipped,
+        lasting_diff_forced_pages,
         lasting_clean_fast_skips,
         lastings_skipped = lasting_clean_fast_skips,
         tls_epoch_clean_skips,
@@ -706,6 +727,65 @@ pub(crate) fn maybe_log_contig_stage0(win: &ContiguousWindow, turns_snapshots: u
 /// on flat `LARP_FED_HEAP_DIRECT=1` for `+1.9 FPS` at P0 `maxfps` until `lasting_diff`
 /// wires into `whole_lasting_copy`).
 pub(crate) const CONTIGUOUS_AUTO_MAX_VRAM_BYTES: u64 = 10 << 30;
+
+/// Writes sorted `lasting_diff` 64-byte `line_updates` (coalescing contiguous
+/// runs to avoid redundant per-line overhead) and optional `tail_update` into
+/// `dst_base[..max_len]` without issuing per-span `_mm_sfence()` (`NS3-2.1`).
+///
+/// # Safety
+/// `dst_base` must be valid for writes across `0..max_len` and must not alias
+/// `line_updates` or `tail_update`.
+pub(crate) unsafe fn write_diff_payload_to_wc(
+    dst_base: *mut u8,
+    max_len: usize,
+    line_updates: &[(usize, [u8; 64])],
+    tail_update: Option<&(usize, Vec<u8>)>,
+) -> usize {
+    let mut copied = 0usize;
+    let mut i = 0usize;
+    while i < line_updates.len() {
+        let start_off = line_updates[i].0;
+        if start_off >= max_len {
+            break;
+        }
+        let mut j = i + 1;
+        while j < line_updates.len()
+            && line_updates[j].0 == start_off + (j - i) * 64
+            && start_off + (j - i + 1) * 64 <= max_len
+        {
+            j += 1;
+        }
+        let run_lines = j - i;
+        let run_bytes = run_lines * 64;
+        if start_off + run_bytes <= max_len {
+            // SAFETY: caller guarantees `dst_base[0..max_len]` is writable and disjoint.
+            unsafe {
+                let mut k = 0usize;
+                while k < run_lines {
+                    std::ptr::copy_nonoverlapping(
+                        line_updates[i + k].1.as_ptr(),
+                        dst_base.add(start_off + k * 64),
+                        64,
+                    );
+                    k += 1;
+                }
+            }
+            copied = copied.saturating_add(run_bytes);
+        }
+        i = j;
+    }
+    if let Some((off, tail)) = tail_update
+        && *off < max_len
+    {
+        let n = tail.len().min(max_len - *off);
+        // SAFETY: caller guarantees `dst_base[0..max_len]` is writable and disjoint.
+        unsafe {
+            std::ptr::copy_nonoverlapping(tail.as_ptr(), dst_base.add(*off), n);
+        }
+        copied = copied.saturating_add(n);
+    }
+    copied
+}
 
 /// Pure hardware-tier policy resolver for `LARP_CONTIGUOUS_GFX_HEAP`:
 /// - Explicit `=1|on|true|yes` -> enabled when `gpu_upload_supported`.
@@ -2138,9 +2218,8 @@ impl ContiguousWindow {
     }
 
     /// Syncs `LASTING` (`gpupool`) via zero-IPI coalesced AVX2 `vmovntdq`
-    /// `whole_copy()`. Always copies the full `LASTING` span so plain CPU
-    /// stores into `gpupool` (which do not emit per-write `clwb`s) stay
-    /// 100% coherent with `turns.rs`'s `FRAME_DONE_COPIED` `WriteBack` skip.
+    /// `whole_copy()`. Always copies the full `LASTING` span when used directly
+    /// (or as the fallback when `lasting_diff` is unavailable / bypassed / disabled).
     pub(crate) fn whole_lasting_copy(&self, addr: usize, bytes: usize) -> LastingCopyStats {
         if !self.in_cached_split(addr, bytes) {
             return LastingCopyStats::default();
@@ -2148,6 +2227,100 @@ impl ContiguousWindow {
         let copied = self.whole_copy(addr, bytes);
         LastingCopyStats {
             whole_bytes: copied as u64,
+            ..Default::default()
+        }
+    }
+
+    /// Streams ONLY dirty `LASTING` bytes produced by the VEH-safe AVX2
+    /// `lasting_diff` scanner (cold `full_seed`, or coalesced `line_updates` +
+    /// `tail_update` including forced 4 KiB pages from overlapping CPU writes)
+    /// into `GPU_UPLOAD` with ONE single trailing `_mm_sfence()` at turn close
+    /// (`NS3-2.1`). Falls back to `copy_cached_batch` on non-direct `DEFAULT` tiles.
+    pub(crate) fn whole_lasting_copy_diff_payload(
+        &self,
+        addr: usize,
+        bytes: usize,
+        full_seed: Option<&[u8]>,
+        spans: &[(usize, usize)],
+        line_updates: &[(usize, [u8; 64])],
+        tail_update: Option<&(usize, Vec<u8>)>,
+        forced_pages: usize,
+    ) -> LastingCopyStats {
+        let Some(cached) = &self.cached else {
+            return LastingCopyStats::default();
+        };
+        let Some(base_off) = cached.inside(addr, bytes) else {
+            return LastingCopyStats::default();
+        };
+        if let Some(seed) = full_seed {
+            let n = seed.len().min(bytes);
+            if !self.cached_cpu_ptr.is_null() {
+                // SAFETY: `base_off + n <= cached.len == cached_bytes`; `seed` does not overlap WC buffer.
+                unsafe {
+                    let _ = stream_copy_wc_unfenced(seed.as_ptr(), self.cached_cpu_ptr.add(base_off), n);
+                    #[cfg(target_arch = "x86_64")]
+                    std::arch::x86_64::_mm_sfence();
+                }
+                record_wc_sfence_emitted_tls();
+            } else {
+                self.copy_cached_batch(&[(base_off, n)]);
+            }
+            return LastingCopyStats {
+                initial_seed_bytes: n as u64,
+                diff_bytes_copied: n as u64,
+                diff_forced_pages: forced_pages as u64,
+                ..Default::default()
+            };
+        }
+        if spans.is_empty() && line_updates.is_empty() && tail_update.is_none() {
+            return LastingCopyStats {
+                skipped_clean_bytes: bytes as u64,
+                diff_bytes_skipped: bytes as u64,
+                diff_forced_pages: forced_pages as u64,
+                ..Default::default()
+            };
+        }
+        let mut copied = 0usize;
+        if !self.cached_cpu_ptr.is_null() {
+            // SAFETY: `base_off + off + n <= cached.len == cached_bytes` for all validated
+            // `line_updates` and `tail_update` offsets; one trailing `_mm_sfence()` drains
+            // every dirty span at turn close.
+            copied = unsafe {
+                write_diff_payload_to_wc(
+                    self.cached_cpu_ptr.add(base_off),
+                    bytes,
+                    line_updates,
+                    tail_update,
+                )
+            };
+            if copied != 0 {
+                #[cfg(target_arch = "x86_64")]
+                // SAFETY: single turn-close WC/NT drain for all dirty `LASTING` lines.
+                unsafe {
+                    std::arch::x86_64::_mm_sfence();
+                }
+                record_wc_sfence_emitted_tls();
+            }
+        } else {
+            let mut runs: Vec<(usize, usize)> = Vec::with_capacity(spans.len());
+            for &(sa, sb) in spans {
+                let Some(len) = sb.checked_sub(sa) else { continue };
+                if let Some(off) = cached.inside(sa, len) {
+                    runs.push((off, len));
+                    copied = copied.saturating_add(len);
+                }
+            }
+            if !runs.is_empty() {
+                self.copy_cached_batch(&runs);
+            }
+        }
+        let skipped = bytes.saturating_sub(copied);
+        LastingCopyStats {
+            incremental_bytes: copied as u64,
+            skipped_clean_bytes: skipped as u64,
+            diff_bytes_copied: copied as u64,
+            diff_bytes_skipped: skipped as u64,
+            diff_forced_pages: forced_pages as u64,
             ..Default::default()
         }
     }
