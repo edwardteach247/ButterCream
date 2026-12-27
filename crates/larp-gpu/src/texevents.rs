@@ -5084,7 +5084,7 @@ pub(crate) fn linger_many(items: Vec<(u64, Arc<Hosted>)>, number: u64) {
 /// each null if it still shows it and its linger is still over then
 /// ([`linger_over`]). One held on its released texture stays
 /// until its hold ends (the flip makes it), and so does one the title freed
-/// until `crate::slotfree` gives it back ([`slot_returning`] makes it); one
+/// until `crate::slotfree` gives it back ([`slots_returning_batch`] makes it); one
 /// made from a record since is not among them.
 pub(crate) fn lingered(finished: u64) -> Vec<(u64, Arc<Hosted>)> {
     if LINGERING.load(Relaxed) == 0 {
@@ -5280,7 +5280,7 @@ pub fn unmapped(at: usize, len: usize) {
 /// the registry, or a released one, keeps showing it ([`freed_held`]) while
 /// `crate::slotfree` keeps the slot from the title's pool, which it does
 /// until those lists have run; it ends the hold just before it gives the
-/// slot back ([`slot_returning`]). Where `desc_view_pool_free` is not
+/// slot back ([`slots_returning_batch`]). Where `desc_view_pool_free` is not
 /// detoured this is never called.
 pub(crate) fn slot_freed(handle: u64) {
     let began = crate::host::started();
@@ -5323,36 +5323,77 @@ pub(crate) fn slot_freed(handle: u64) {
     }
 }
 
-/// `crate::slotfree` is about to give the slot at `handle` back to the
-/// title's pool: the lists that may pick it by an index from before the
-/// free have run. A hold of it ([`slot_freed`]) ends, and its host slot is
-/// made from its record, which names no view (null), before the texture it
-/// showed is let go. After the push the pool may give the slot to a view on
-/// any thread, whose making finds no hold and is made as from nothing.
-pub(crate) fn slot_returning(handle: u64) {
-    if FREED_COUNT.load(Relaxed) == 0 {
-        return;
+/// Holds released [`Freed`] entries alive while `slotfree::finish_push` nulls
+/// their host descriptors via `descriptor::view_slots_returning`, ensuring no
+/// texture drops before its host slot is cleared. On drop, offloads any final
+/// `Arc<Hosted>` COM releases off the submit thread via `host::reap_now`.
+pub(crate) struct FreedHolds(Vec<Freed>);
+
+impl Drop for FreedHolds {
+    fn drop(&mut self) {
+        let released = std::mem::take(&mut self.0);
+        if !released.is_empty() {
+            crate::host::reap_now(0, released);
+        }
     }
-    let Some(f) = freed().remove(&handle) else { return };
-    FREED_COUNT.fetch_sub(1, Relaxed);
-    add(FREED_ENDED, 1);
+}
+
+/// Batched hold-release for `crate::slotfree::finish_push`: acquires `FREED`
+/// at most once for all returning `handles`, updates `FREED_COUNT` and
+/// diagnostics counters once, and returns the released [`FreedHolds`] so the
+/// caller keeps every texture alive until `descriptor::view_slots_returning`
+/// finishes clearing their host slots.
+pub(crate) fn slots_returning_batch(handles: &[u64]) -> FreedHolds {
+    if handles.is_empty() || FREED_COUNT.load(Relaxed) == 0 {
+        return FreedHolds(Vec::new());
+    }
+    let released = {
+        let mut all = freed();
+        if all.is_empty() {
+            return FreedHolds(Vec::new());
+        }
+        let mut out = Vec::new();
+        for &handle in handles {
+            if let Some(f) = all.remove(&handle) {
+                out.push(f);
+            }
+        }
+        out
+    };
+    if released.is_empty() {
+        return FreedHolds(released);
+    }
+    let count = released.len() as u64;
+    FREED_COUNT.fetch_sub(count, Relaxed);
+    add(FREED_ENDED, count);
     #[cfg(feature = "diagnostics")]
     {
-        let subs = crate::host::started().saturating_sub(f.began);
-        let frames = crate::frame::current().saturating_sub(f.frame);
-        add(FREED_SUBMISSIONS, subs);
-        add(FREED_FRAMES, frames);
-        FREED_MOST[0].fetch_max(subs, Relaxed);
-        FREED_MOST[1].fetch_max(frames, Relaxed);
+        let now_subs = crate::host::started();
+        let now_frame = crate::frame::current();
+        let mut total_subs = 0u64;
+        let mut total_frames = 0u64;
+        let mut max_subs = 0u64;
+        let mut max_frames = 0u64;
+        for f in &released {
+            let subs = now_subs.saturating_sub(f.began);
+            let frames = now_frame.saturating_sub(f.frame);
+            total_subs = total_subs.saturating_add(subs);
+            total_frames = total_frames.saturating_add(frames);
+            max_subs = max_subs.max(subs);
+            max_frames = max_frames.max(frames);
+        }
+        add(FREED_SUBMISSIONS, total_subs);
+        add(FREED_FRAMES, total_frames);
+        FREED_MOST[0].fetch_max(max_subs, Relaxed);
+        FREED_MOST[1].fetch_max(max_frames, Relaxed);
     }
-    crate::descriptor::mirror_now(handle);
-    drop(f);
+    FreedHolds(released)
 }
 
 /// A title slot the title freed ([`slot_freed`]) while it showed a texture
 /// of the registry or a released one: its host slot keeps showing that
 /// texture ([`freed_held`]) until `crate::slotfree` gives the slot back to
-/// the title's pool ([`slot_returning`]).
+/// the title's pool ([`slots_returning_batch`]).
 struct Freed {
     /// Submissions started and the frame at the free.
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
@@ -5836,6 +5877,48 @@ mod partial_unmap_tests {
     }
 
     static PARTIAL_UNMAP_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn slots_returning_batch_releases_only_matching_holds_once() {
+        let _guard = PARTIAL_UNMAP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let shape = test_shape(4096);
+        let h1 = Hosted::for_handle(&shape).expect("hosted 1");
+        let h2 = Hosted::for_handle(&shape).expect("hosted 2");
+        let h3 = Hosted::for_handle(&shape).expect("hosted 3");
+        let (k1, k2, k3) = (0xDEAD_1001u64, 0xDEAD_1002u64, 0xDEAD_1003u64);
+        let base_count = FREED_COUNT.load(Relaxed);
+        {
+            let mut all = freed();
+            all.insert(k1, Freed { began: 1, frame: 1, showed: h1.clone() });
+            all.insert(k2, Freed { began: 2, frame: 2, showed: h2.clone() });
+            all.insert(k3, Freed { began: 3, frame: 3, showed: h3.clone() });
+            FREED_COUNT.fetch_add(3, Relaxed);
+        }
+        // Duplicate k1 and unmatched 0xDEAD_9999 must not double-decrement or touch k3.
+        let mut holds = slots_returning_batch(&[k1, 0xDEAD_9999, k1, k2]);
+        assert_eq!(holds.0.len(), 2);
+        assert_eq!(FREED_COUNT.load(Relaxed), base_count + 1);
+        assert!(Arc::strong_count(&h1) >= 2, "FreedHolds must keep h1 alive across null clear");
+        assert!(Arc::strong_count(&h2) >= 2, "FreedHolds must keep h2 alive across null clear");
+        assert!(holds.0.iter().any(|f| Arc::ptr_eq(&f.showed, &h1)));
+        assert!(holds.0.iter().any(|f| Arc::ptr_eq(&f.showed, &h2)));
+        {
+            let all = freed();
+            assert!(!all.contains_key(&k1));
+            assert!(!all.contains_key(&k2));
+            assert!(all.contains_key(&k3));
+        }
+        // Drain synchronously to verify no other leak retains h1/h2.
+        drop(std::mem::take(&mut holds.0));
+        drop(holds);
+        assert_eq!(Arc::strong_count(&h1), 1);
+        assert_eq!(Arc::strong_count(&h2), 1);
+        // Clean up k3.
+        let mut rem = slots_returning_batch(&[k3]);
+        assert_eq!(rem.0.len(), 1);
+        assert_eq!(FREED_COUNT.load(Relaxed), base_count);
+        drop(std::mem::take(&mut rem.0));
+    }
 
     #[test]
     fn overlap_left_entries_are_evicted_when_partial_unmap_enabled() {
@@ -6630,6 +6713,7 @@ fn feed_made(
                 None => (None, None),
             }
         });
+        let known_layout_hit = known_layout.is_some();
         let layout = known_layout.or_else(|| {
             let layout = crate::resource::texture_layout(&t.desc)?.planes.first()?.layout.clone();
             if layout.desc.swizzle.xor() {
@@ -6657,6 +6741,9 @@ fn feed_made(
         let cached = cached_fp
             .and_then(|(at, fp)| (at == first).then_some(fp))
             .or_else(|| {
+                if !known_layout_hit || first == from {
+                    return None;
+                }
                 with_objects(|o| {
                     o.fed
                         .get(&key)
@@ -6684,7 +6771,11 @@ fn feed_made(
         return 0;
     }
     let size = jobs.iter().map(|(_, _, _, layout, _, _)| layout.size as usize).max().unwrap_or(0);
-    let runs = union(jobs.iter().flat_map(|(.., runs)| runs.iter().copied()).collect());
+    let runs = if jobs.len() == 1 && jobs[0].5.len() == 1 {
+        std::mem::take(&mut jobs[0].5)
+    } else {
+        union(jobs.iter().flat_map(|(.., runs)| runs.iter().copied()).collect())
+    };
     let mut hash = None;
     let mut fed = Vec::with_capacity(jobs.len());
     let detile_jobs = |tiled: &[u8]| {

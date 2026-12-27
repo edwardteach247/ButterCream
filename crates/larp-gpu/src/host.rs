@@ -29166,9 +29166,9 @@ impl Host {
         // lists that may read them run.
         crate::descriptor::make_waiting();
         let t_begin1 = begin_hitch.then(std::time::Instant::now);
-        // The title's freed view slots whose lists have finished go back to its pool.
+        // The title's freed view slots whose lists have finished go back to its pool
+        // (also drains evicted placed textures via `drain_placed_evicted_if_any`).
         crate::slotfree::send();
-        crate::resource::reap_evicted_held_tick();
         let t_begin2 = begin_hitch.then(std::time::Instant::now);
         let this_submission = STARTED.fetch_add(1, Ordering::SeqCst) + 1;
         drop(pre_start);

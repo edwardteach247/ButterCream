@@ -686,7 +686,7 @@ fn mirror(handle: u64, by: host::By) {
 /// is submitted, or once a slot held on what it showed may show it, or its
 /// hold ended), or, on the thread that does it, as `crate::slotfree` gives
 /// a freed slot back to the title's pool
-/// (`crate::texevents::slot_returning`: its record names no view, and the
+/// (`crate::texevents::slots_returning_batch`: its record names no view, and the
 /// slot is made null).
 pub(crate) fn mirror_now(handle: u64) {
     mirror(handle, host::By::Drain);
@@ -945,7 +945,7 @@ pub fn view_slot_freed(handle: u64) {
 /// is all the slot held the resource for, and no view is written in it
 /// until the pool has it again. A slot that showed a texture of
 /// `crate::texevents`' registry was made so just before
-/// (`crate::texevents::slot_returning`); this is for every other: without
+/// (`crate::texevents::slots_returning_batch`); this is for every other: without
 /// it a slot that showed a texture object held it until the pool handed the
 /// slot out again. The title releases every render-size target at a change
 /// of its settings and makes the new ones while the old slots still wait
@@ -4506,7 +4506,14 @@ pub(crate) fn makings_line() {
 
 /// Title texture `resource` was given its host copy (called under that
 /// texture's own lock: nothing else is locked here).
+///
+/// Uses a `SeqCst` fence paired with [`wait_for`] so `texture_made` skips
+/// `MADE_LATE` completely whenever no descriptor slots are waiting.
 pub(crate) fn texture_made(resource: usize) {
+    std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+    if WAITING_LEN.load(std::sync::atomic::Ordering::Acquire) == 0 {
+        return;
+    }
     let mut g = MADE_LATE.lock().unwrap_or_else(|e| e.into_inner());
     g.push(resource);
     HAS_MADE_LATE.store(true, std::sync::atomic::Ordering::Release);
@@ -4528,6 +4535,7 @@ fn wait_for(resource: usize, handle: u64) {
         WAITING_LEN.store(waiting.len(), std::sync::atomic::Ordering::Release);
         many
     };
+    std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
     if many {
         // Makes it, and notes it made.
         let _ = crate::resource::host_copy(resource as This);
@@ -4559,12 +4567,16 @@ pub(crate) fn make_waiting() {
     }
     let made = {
         let mut g = MADE_LATE.lock().unwrap_or_else(|e| e.into_inner());
+        // Re-check `WAITING_LEN` under `MADE_LATE` so a concurrent `wait_for` +
+        // `texture_made` can never be cleared while waiting slots exist.
+        if WAITING_LEN.load(std::sync::atomic::Ordering::Acquire) == 0 {
+            HAS_MADE_LATE.store(false, std::sync::atomic::Ordering::Release);
+            g.clear();
+            return;
+        }
         HAS_MADE_LATE.store(false, std::sync::atomic::Ordering::Release);
         std::mem::take(&mut *g)
     };
-    if WAITING_LEN.load(std::sync::atomic::Ordering::Acquire) == 0 {
-        return;
-    }
     let mut drained = Vec::new();
     {
         let mut waiting = WAITING.lock().unwrap_or_else(|e| e.into_inner());
@@ -4578,6 +4590,7 @@ pub(crate) fn make_waiting() {
         }
         WAITING_LEN.store(waiting.len(), std::sync::atomic::Ordering::Release);
     }
+    let mut to_mirror: Vec<(&'static host::HostHeap, u32, u64)> = Vec::new();
     for (resource, handles) in drained {
         for handle in handles {
             // Only if the slot still holds a view of that texture: the
@@ -4593,8 +4606,23 @@ pub(crate) fn make_waiting() {
                 _ => false,
             };
             if same && let Some(Some(host)) = heap.host.get() {
-                host.mirror(index, handle, true);
+                to_mirror.push((host, index, handle));
             }
+        }
+    }
+    // `make_waiting` handles only `View::Shader` / `View::Unordered` (which
+    // `texevents::takes` rejects), so invoke `host.mirror(..., true)` directly
+    // with batched retirement (`>= 8`) and parallel dispatch (`>= 128`) rather
+    // than paying `mirror_batch`'s Step-0 claim/fallback round-trip.
+    if to_mirror.len() >= 128 {
+        fn mirror_waiting_ref(&(host, index, handle): &(&'static host::HostHeap, u32, u64)) {
+            host.mirror(index, handle, true);
+        }
+        crate::host::run_parallel_slice_cfg(&to_mirror, 128, 64, mirror_waiting_ref);
+    } else if !to_mirror.is_empty() {
+        let _retire_batch = (to_mirror.len() >= 8).then(host::batch_retire_guard);
+        for (host, index, handle) in to_mirror {
+            host.mirror(index, handle, true);
         }
     }
 }
@@ -7721,5 +7749,28 @@ mod null_view_tests {
         assert_eq!(attempts.get(), 2);
         assert!(heap.host_with(|| start + std::time::Duration::from_secs(1), |_, _| fail()).is_none());
         assert_eq!(attempts.get(), 3);
+    }
+
+    #[test]
+    fn texture_made_skips_made_late_when_no_slots_wait() {
+        // Save/restore global state cleanly so other descriptor tests stay isolated.
+        let prev_len = WAITING_LEN.load(std::sync::atomic::Ordering::Acquire);
+        let prev_has = HAS_MADE_LATE.load(std::sync::atomic::Ordering::Acquire);
+        let prev_made = std::mem::take(&mut *MADE_LATE.lock().unwrap_or_else(|e| e.into_inner()));
+        WAITING_LEN.store(0, std::sync::atomic::Ordering::Release);
+        HAS_MADE_LATE.store(false, std::sync::atomic::Ordering::Release);
+
+        texture_made(0xCAFE_0001);
+        assert!(!HAS_MADE_LATE.load(std::sync::atomic::Ordering::Acquire));
+        assert!(MADE_LATE.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
+
+        WAITING_LEN.store(1, std::sync::atomic::Ordering::Release);
+        texture_made(0xCAFE_0002);
+        assert!(HAS_MADE_LATE.load(std::sync::atomic::Ordering::Acquire));
+        assert_eq!(*MADE_LATE.lock().unwrap_or_else(|e| e.into_inner()), vec![0xCAFE_0002]);
+
+        WAITING_LEN.store(prev_len, std::sync::atomic::Ordering::Release);
+        HAS_MADE_LATE.store(prev_has, std::sync::atomic::Ordering::Release);
+        *MADE_LATE.lock().unwrap_or_else(|e| e.into_inner()) = prev_made;
     }
 }

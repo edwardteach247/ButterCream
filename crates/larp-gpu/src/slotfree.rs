@@ -40,7 +40,8 @@
 //! of `crate::texevents`' registry keeps showing it while the slot waits here
 //! (`crate::texevents::freed_held`), for the lists above, which may run up to
 //! the push. Just before the push [`send`] ends that hold, and the host slot
-//! is made from its record, null (`crate::texevents::slot_returning`): after
+//! is made from its record, null (`crate::texevents::slots_returning_batch`
+//! + `crate::descriptor::view_slots_returning`): after
 //! the push the pool may give the slot to a view on any thread at once, and
 //! that view's making must find the hold over. So no record is ever written
 //! in a slot whose hold stands, and one clock, this module's, ends both.
@@ -271,16 +272,18 @@ fn finish_push(push: usize, ready: Vec<u64>, early: u64) {
     let push: extern "system" fn(u64) -> u64 = unsafe { std::mem::transmute(push) };
     // Before the push: once the pool has the slot, a view written there
     // on another thread is made at once and must find no hold.
-    for &slot in &ready {
-        #[cfg(feature = "diagnostics")]
-        if let Some(w) = WAITING.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+    #[cfg(feature = "diagnostics")]
+    if let Some(w) = WAITING.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        for &slot in &ready {
             w.remove(&slot);
         }
-        crate::texevents::slot_returning(slot);
     }
-    // V3-1.1.9: Clear all returning non-registry null slots via 1x `CopyDescriptors`
-    // from the static 512-slot CPU null-SRV block instead of 512x `CreateSRV(NULL)`.
+    let freed_holds = crate::texevents::slots_returning_batch(&ready);
+    // V3-1.1.9: Clear all returning slots (including freed registry slots whose
+    // `FREED` holds were just ended above) via 1x `CopyDescriptors` from the
+    // static 512-slot CPU null-SRV block instead of up to 512x `CreateSRV(NULL)`.
     crate::descriptor::view_slots_returning(&ready);
+    drop(freed_holds);
     for slot in ready {
         push(slot);
     }
