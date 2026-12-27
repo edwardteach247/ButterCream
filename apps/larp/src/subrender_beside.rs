@@ -207,15 +207,58 @@ fn is_env_enabled(val: Option<&str>) -> bool {
     })
 }
 
+/// Runtime hardware capability gate decision for `LARP_GUEST_ASYNC_BESIDE`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RuntimeAsyncGate {
+    /// Modern multi-queue GPU (`!one_queue && mesh && !pre_turing_nv`): activate `may`.
+    Enable(u32),
+    /// Single-queue / Maxwell / Pascal / `!mesh` GPU: permanently disable guest lending.
+    DisablePermanently,
+    /// D3D12 `Host` not yet initialized: keep prepared kinds `0` until resolved.
+    DeferUntilHostInit,
+}
+
+/// Pure runtime gate mapping `host_has_async_compute_queue()` onto the action taken
+/// at frame handover (`handed_over`) and context-lending entry points.
+#[inline]
+pub(crate) const fn resolve_runtime_async_gate(
+    hw_has_async_queue: Option<bool>,
+    may: u32,
+) -> RuntimeAsyncGate {
+    match hw_has_async_queue {
+        Some(true) => RuntimeAsyncGate::Enable(may),
+        Some(false) => RuntimeAsyncGate::DisablePermanently,
+        None => RuntimeAsyncGate::DeferUntilHostInit,
+    }
+}
+
+/// Lock-free cached wrapper around `larp_hle::host_has_async_compute_queue()`
+/// (`0` = unresolved, `1` = `Some(false)`, `2` = `Some(true)`).
+#[inline(always)]
+fn runtime_async_queue_state() -> Option<bool> {
+    static CACHED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    match CACHED.load(Relaxed) {
+        2 => return Some(true),
+        1 => return Some(false),
+        _ => {}
+    }
+    let resolved = larp_hle::host_has_async_compute_queue();
+    if let Some(has_q) = resolved {
+        CACHED.store(if has_q { 2 } else { 1 }, Release);
+    }
+    resolved
+}
+
 /// Pure env parser for `NS3-3.2`:
-/// - Default-OFF (`None`) until cross-queue `0x5C43` compute->graphics fence/barrier
-///   synchronization is verified zero-error under `D3D12_DEBUG=1` and spotless on
-///   Maxwell/Pascal (`one_queue=true` resolved after title patching at device init).
-/// - Opt-in (`LARP_GUEST_ASYNC_BESIDE=1|good`) enables `good_kinds` (`0x5C43` compute
+/// - Default-ON (`None => Some(vec![good & all])`) with `good_kinds` (`0x5C43` compute
 ///   kinds ONLY — keeping lighting `0x4 | 0x8 | 0x8000` strictly on `GRAPHICS`, NEVER
 ///   `engine/halves.rs`!).
-/// - Disabled cleanly by the permanent safety kill-switch `LARP_ASYNC_COMPUTE=0`,
-///   `LARP_GUEST_ASYNC_BESIDE=0`, `LARP_ONE_QUEUE=1`, or `LARP_COMPUTE_QUEUE=direct|0|off`.
+/// - Runtime hardware gate (`host_has_async_compute_queue()`) guarantees 100% disable
+///   on Maxwell / Pascal / `!mesh` / `one_queue` GPUs once D3D12 device init resolves
+///   (preventing the `1d34440a` Pascal white-laser bug while unlocking async overlap on
+///   modern multi-queue GPUs).
+/// - Disabled cleanly at startup by `LARP_ASYNC_COMPUTE=0`, `LARP_GUEST_ASYNC_BESIDE=0`,
+///   `LARP_ONE_QUEUE=1`, or `LARP_COMPUTE_QUEUE=direct|0|off`.
 pub(crate) fn requested_kinds_with_queues(
     beside_val: Option<&str>,
     async_compute_val: Option<&str>,
@@ -236,13 +279,13 @@ pub(crate) fn requested_kinds_with_queues(
         return None;
     }
     match beside_val {
-        None => None,
+        None => Some(vec![good & all]),
         Some(raw) => asked(raw, all, good),
     }
 }
 
-/// Pure env parser honoring both `LARP_GUEST_ASYNC_BESIDE` (default OFF; opt-in `1|good`
-/// -> `0x5C43`) and the global permanent `LARP_ASYNC_COMPUTE=0` safety kill-switch.
+/// Pure env parser honoring both `LARP_GUEST_ASYNC_BESIDE` (default ON -> `0x5C43`)
+/// and the global permanent `LARP_ASYNC_COMPUTE=0` safety kill-switch.
 #[cfg(test)]
 pub(crate) fn requested_kinds_from(
     beside_val: Option<&str>,
@@ -253,9 +296,9 @@ pub(crate) fn requested_kinds_from(
     requested_kinds_with_queues(beside_val, async_compute_val, None, None, all, good)
 }
 
-/// Reads `LARP_GUEST_ASYNC_BESIDE` from the process environment (default OFF; opt-in
-/// `1|good` -> `0x5C43` compute kinds ONLY), honoring `LARP_ASYNC_COMPUTE=0`,
-/// `LARP_ONE_QUEUE=1`, and `LARP_COMPUTE_QUEUE=direct` safety kill-switches.
+/// Reads `LARP_GUEST_ASYNC_BESIDE` from the process environment (default ON with
+/// `0x5C43` compute kinds ONLY), honoring `LARP_ASYNC_COMPUTE=0`, `LARP_ONE_QUEUE=1`,
+/// and `LARP_COMPUTE_QUEUE=direct` safety kill-switches.
 pub(crate) fn requested_kinds(all: u32, good: u32) -> Option<Vec<u32>> {
     let beside = std::env::var("LARP_GUEST_ASYNC_BESIDE").ok();
     let global_async = std::env::var("LARP_ASYNC_COMPUTE").ok();
@@ -310,7 +353,7 @@ pub(crate) fn task_needs_context(task: u64) -> bool {
     let Some(b) = BESIDE.get() else {
         return false;
     };
-    if task == 0 || !b.on() {
+    if task == 0 || runtime_async_queue_state() != Some(true) || !b.on() {
         return false;
     }
     // SAFETY: `task` is a live ring task pointer whose first word is its phase record.
@@ -723,13 +766,10 @@ extern "system" fn frame_begins(_sender: usize) {
     }
 }
 
-fn handed_over(_: usize, _: usize) {
-    if let Some(b) = BESIDE.get() {
-        // Runtime hardware safety gate: `subrender::install` runs before D3D12 device
-        // init resolves `queues::one_queue()` (auto-ON on Maxwell/Pascal). If the active
-        // GPU lacks a dedicated modern async-compute queue, disable guest async lending
-        // cleanly on first frame handover even if `LARP_GUEST_ASYNC_BESIDE=1` was set.
-        if larp_hle::host_has_async_compute_queue() == Some(false) {
+fn apply_runtime_gate(b: &Beside, hw_has_async_queue: Option<bool>) -> RuntimeAsyncGate {
+    let gate = resolve_runtime_async_gate(hw_has_async_queue, b.may());
+    match gate {
+        RuntimeAsyncGate::DisablePermanently => {
             static SAID_DISABLED: std::sync::atomic::AtomicBool =
                 std::sync::atomic::AtomicBool::new(false);
             if !SAID_DISABLED.swap(true, Relaxed) {
@@ -742,15 +782,39 @@ fn handed_over(_: usize, _: usize) {
                 put_at(b.kinds_at, 0u32);
                 put_at(b.switch, 0u8);
             }
-            return;
         }
-        // SAFETY: updates prepared-frame dispatch kinds only between frames.
-        unsafe { put_at(b.kinds_at, b.may()) };
+        RuntimeAsyncGate::DeferUntilHostInit => {
+            // SAFETY: fail-closed until D3D12 Host initializes; preserves guest switch so
+            // modern multi-queue GPUs activate on the first post-init handover.
+            unsafe {
+                put_at(b.kinds_at, 0u32);
+            }
+        }
+        RuntimeAsyncGate::Enable(kinds) => {
+            // SAFETY: updates prepared-frame dispatch kinds only between frames.
+            unsafe {
+                put_at(b.kinds_at, kinds);
+            }
+        }
+    }
+    gate
+}
+
+fn handed_over(_: usize, _: usize) {
+    if let Some(b) = BESIDE.get() {
+        // Runtime hardware safety gate: `subrender::install` runs before D3D12 device
+        // init resolves `queues::one_queue()` (auto-ON on Maxwell/Pascal/`!mesh`).
+        // Activate `0x5C43` ONLY when `host_has_async_compute_queue() == Some(true)`
+        // and permanently disable on `Some(false)` even if `LARP_GUEST_ASYNC_BESIDE=1`.
+        let _ = apply_runtime_gate(b, runtime_async_queue_state());
     }
 }
 
 extern "system" fn structures_beside() -> u8 {
     let b = BESIDE.get().expect("beside installed before call");
+    if runtime_async_queue_state() != Some(true) {
+        return 0;
+    }
     // SAFETY: both targets are zero-arg retail queries returning `bool` (`u8`).
     let [structures, rays] = [goes_to(b.base, &b.table.structures), b.base + b.table.rays]
         .map(|at| unsafe { std::mem::transmute::<usize, extern "system" fn() -> u8>(at) }());
@@ -764,6 +828,11 @@ unsafe fn has_none(table: &subrender::Beside, block: usize) -> bool {
 
 extern "system" fn general_beside() -> u8 {
     let b = BESIDE.get().expect("beside installed before call");
+    if runtime_async_queue_state() != Some(true) {
+        STAYED_GENERAL.fetch_add(1, Relaxed);
+        BESIDE_KEPT_ON_GFX.fetch_add(1, Relaxed);
+        return 0;
+    }
     // SAFETY: target is zero-arg retail query `0x522_DD70`.
     let goes = unsafe { std::mem::transmute::<usize, extern "system" fn() -> u8>(goes_to(b.base, &b.table.general[0])) }();
     // SAFETY: reads TEB-hosted title TLS block pointer directly.
@@ -780,6 +849,10 @@ extern "system" fn make(descriptor: usize) -> usize {
     let Some(b) = BESIDE.get() else {
         return 0;
     };
+    if runtime_async_queue_state() == Some(false) {
+        let _ = apply_runtime_gate(b, Some(false));
+        return 0;
+    }
     if b.asked.fetch_add(1, Relaxed) >= b.contexts {
         return 0;
     }
@@ -1017,10 +1090,16 @@ mod tests {
         assert_eq!(asked("0x40", ALL, GOOD), Some(vec![0x40]));
         assert_eq!(asked("on+00+5c43", ALL, GOOD), Some(vec![ALL, 0, GOOD]));
         assert_eq!(asked("4+xyz", ALL, GOOD), None);
-        // Default zero-ExtraEnv run keeps guest async lending OFF (safe on Pascal `one_queue=true`
-        // where device init resolves after title patching, and pending cross-queue `0x5C43` audit).
-        assert_eq!(requested_kinds_from(None, None, ALL, GOOD), None);
-        // Opt-in `1`/`good` activates `0x5C43` compute kinds ONLY (never lighting!).
+        // Default zero-ExtraEnv run activates `0x5C43` compute kinds ONLY (never lighting!),
+        // relying on the runtime `host_has_async_compute_queue()` guard to disable on
+        // single-queue / Maxwell / Pascal / `!mesh` GPUs once D3D12 device init resolves.
+        assert_eq!(requested_kinds_from(None, None, ALL, GOOD), Some(vec![GOOD]));
+        assert_eq!(
+            requested_kinds_from(None, None, ALL, GOOD).unwrap()[0] & (0x4 | 0x8 | 0x8000),
+            0,
+            "default 0x5C43 mask must exclude lighting kinds 0x4|0x8|0x8000"
+        );
+        // Explicit `1`/`good` activates `0x5C43` compute kinds ONLY (never lighting!).
         assert_eq!(requested_kinds_from(Some("1"), None, ALL, GOOD), Some(vec![GOOD]));
         assert_eq!(
             requested_kinds_from(Some("1"), None, ALL, GOOD).unwrap()[0] & (0x4 | 0x8 | 0x8000),
@@ -1028,14 +1107,18 @@ mod tests {
             "0x5C43 mask must exclude lighting kinds 0x4|0x8|0x8000"
         );
         // Global `LARP_ASYNC_COMPUTE=0`, `LARP_GUEST_ASYNC_BESIDE=0`, `LARP_ONE_QUEUE=1`,
-        // and `LARP_COMPUTE_QUEUE=direct` safety kill-switches all disable lending cleanly.
+        // and `LARP_COMPUTE_QUEUE=direct` safety kill-switches all disable lending cleanly,
+        // including when `LARP_GUEST_ASYNC_BESIDE` is unset (default-ON path).
         assert_eq!(requested_kinds_from(None, Some("0"), ALL, GOOD), None);
         assert_eq!(requested_kinds_from(Some("0"), None, ALL, GOOD), None);
         assert_eq!(requested_kinds_from(Some("off"), None, ALL, GOOD), None);
         assert_eq!(requested_kinds_from(Some("1"), Some("0"), ALL, GOOD), None);
         assert_eq!(requested_kinds_from(Some("1"), Some("off"), ALL, GOOD), None);
+        assert_eq!(requested_kinds_with_queues(None, None, Some("1"), None, ALL, GOOD), None);
+        assert_eq!(requested_kinds_with_queues(None, None, None, Some("direct"), ALL, GOOD), None);
         assert_eq!(requested_kinds_with_queues(Some("1"), None, Some("1"), None, ALL, GOOD), None);
         assert_eq!(requested_kinds_with_queues(Some("1"), None, None, Some("direct"), ALL, GOOD), None);
+        assert_eq!(requested_kinds_with_queues(None, None, Some("0"), Some("compute"), ALL, GOOD), Some(vec![GOOD]));
         assert_eq!(requested_kinds_with_queues(Some("1"), None, Some("0"), Some("compute"), ALL, GOOD), Some(vec![GOOD]));
         assert_eq!(requested_kinds_from(Some("1"), Some("1"), ALL, GOOD), Some(vec![GOOD]));
         assert_eq!(requested_kinds_from(Some("good"), None, ALL, GOOD), Some(vec![GOOD]));
@@ -1046,6 +1129,44 @@ mod tests {
             0,
             "lighting kinds 0x4|0x8|0x8000 must stay strictly on GRAPHICS"
         );
+    }
+
+    #[test]
+    fn runtime_async_gate_enables_modern_multiqueue_and_disables_one_queue_or_legacy() {
+        const GOOD: u32 = 0x5C43;
+        assert_eq!(resolve_runtime_async_gate(Some(true), GOOD), RuntimeAsyncGate::Enable(GOOD));
+        assert_eq!(
+            resolve_runtime_async_gate(Some(false), GOOD),
+            RuntimeAsyncGate::DisablePermanently
+        );
+        assert_eq!(
+            resolve_runtime_async_gate(None, GOOD),
+            RuntimeAsyncGate::DeferUntilHostInit
+        );
+
+        // Pre-init (`None`) fails closed on prepared kinds without permanently killing `switch`,
+        // then modern multi-queue (`Some(true)`) activates `0x5C43` cleanly.
+        let b_modern = fake_beside(0x1_4000_0000, vec![0x1001]);
+        assert_eq!(apply_runtime_gate(b_modern, None), RuntimeAsyncGate::DeferUntilHostInit);
+        assert_eq!(unsafe { get_at::<u32>(b_modern.kinds_at) }, 0);
+        assert!(b_modern.on(), "pre-init defer must keep guest switch intact until Host init");
+        assert_eq!(
+            apply_runtime_gate(b_modern, Some(true)),
+            RuntimeAsyncGate::Enable(GOOD)
+        );
+        assert_eq!(unsafe { get_at::<u32>(b_modern.kinds_at) }, GOOD);
+        assert!(b_modern.on());
+
+        // Single-queue / Maxwell / Pascal / `!mesh` (`Some(false)`) zeroes BOTH `kinds_at`
+        // AND guest `switch` permanently (preventing `1d34440a` Pascal white lasers).
+        let b_legacy = fake_beside(0x1_4000_0000, vec![0x1001]);
+        assert_eq!(
+            apply_runtime_gate(b_legacy, Some(false)),
+            RuntimeAsyncGate::DisablePermanently
+        );
+        assert_eq!(unsafe { get_at::<u32>(b_legacy.kinds_at) }, 0);
+        assert_eq!(unsafe { get_at::<u8>(b_legacy.switch) }, 0);
+        assert!(!b_legacy.on());
     }
 
     #[test]

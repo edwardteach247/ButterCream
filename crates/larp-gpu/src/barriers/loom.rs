@@ -153,6 +153,10 @@ pub(crate) struct ListState {
     has_pending: AtomicBool,
     /// A graphics-side visibility wait is owed before the next non-dispatch command.
     has_deferred_gfx: AtomicBool,
+    /// True while `pending.split_texs` holds at least one compute-visible `SYNC_SPLIT`
+    /// End half (e.g. `RT/DSV -> SYNC_ALL_SHADING` hoisted across buffer-only `clamp_before`
+    /// or non-reading barrier merges) that MUST close before the next real compute `Dispatch`.
+    has_compute_splits: AtomicBool,
     /// Mirrors `!pending.res_chains.is_empty()`; written strictly under `pending`
     /// with `Release` and read lock-free with `Acquire` so `work`/`layer` skip
     /// `FastMutex` `CMPXCHG`+`XCHG` when no per-resource chains exist (`V4-A4`).
@@ -645,12 +649,30 @@ impl Pending {
         }
     }
 
+    #[cfg(test)]
     fn hoist_splits_for_dispatch(
         &mut self,
         intervening_buffers: &[Buffer],
         intervening_textures: &[Texture],
         intervening_res_spans: &[(usize, super::discard_zero::Span)],
         intervening_has_discard: bool,
+    ) -> u32 {
+        self.hoist_splits_for_dispatch_with(
+            intervening_buffers,
+            intervening_textures,
+            intervening_res_spans,
+            intervening_has_discard,
+            false,
+        )
+    }
+
+    fn hoist_splits_for_dispatch_with(
+        &mut self,
+        intervening_buffers: &[Buffer],
+        intervening_textures: &[Texture],
+        intervening_res_spans: &[(usize, super::discard_zero::Span)],
+        intervening_has_discard: bool,
+        allow_rt_dsv_all_shading: bool,
     ) -> u32 {
         if self.textures.is_empty() {
             return 0;
@@ -660,7 +682,7 @@ impl Pending {
         if meta.split_tex_spans.len() < self.split_texs.len() {
             meta.split_tex_spans.resize(self.split_texs.len(), None);
         }
-        super::graph::hoist_split_textures_for_dispatch(
+        super::graph::hoist_split_textures_for_dispatch_with(
             &self.buffers,
             &mut self.textures,
             &meta.res_spans,
@@ -668,11 +690,59 @@ impl Pending {
             intervening_textures,
             intervening_res_spans,
             intervening_has_discard,
+            allow_rt_dsv_all_shading,
             &mut self.split_texs,
             &mut meta.split_tex_spans,
             &mut self.split_tex_bloom,
             ptr_bloom_bits,
         )
+    }
+
+    #[inline]
+    fn has_compute_visible_splits(&self) -> bool {
+        self.split_texs
+            .iter()
+            .any(|t| (t.sync[1] & !SPLIT_GFX_ONLY_AFTER) != 0)
+    }
+
+    /// Closes ONLY open `SYNC_SPLIT` End halves whose `SyncAfter` includes a compute-visible
+    /// shading stage (`SYNC_ALL_SHADING` / `SYNC_NON_PIXEL_SHADING`), keeping pure
+    /// `SPLIT_GFX_ONLY_AFTER` End halves hoisted across the upcoming title compute `Dispatch`.
+    fn record_compute_visible_splits(&mut self, list: &HostList) {
+        if !self.has_compute_visible_splits() {
+            return;
+        }
+        SPLIT_SCRATCH.with_borrow_mut(|scratch| {
+            scratch.bufs.clear();
+            scratch.texs.clear();
+            let mut spans_opt = self
+                .split_meta
+                .as_deref_mut()
+                .map(|m| &mut m.split_tex_spans);
+            let moved = partition_compute_visible_tex_splits(
+                &mut self.split_texs,
+                spans_opt.as_deref_mut(),
+                &mut self.split_tex_bloom,
+                &mut scratch.texs,
+            );
+            if moved == 0 {
+                return;
+            }
+            let is_compute = list.alloc_kind() == crate::allocators::COMPUTE;
+            let mut empty_g = Vec::new();
+            super::record_in_place(
+                list,
+                is_compute,
+                &mut empty_g,
+                &mut scratch.bufs,
+                &mut scratch.texs,
+            );
+            scratch.texs.clear();
+            if scratch.texs.capacity() > 256 {
+                scratch.texs = Vec::new();
+            }
+            super::graph::count(super::graph::C_SPLITS_KEPT, self.split_texs.len() as u64);
+        });
     }
 
     fn clear_owed(&mut self) {
@@ -1185,6 +1255,9 @@ impl Pending {
                 &mut self.buffers,
                 &mut self.textures,
             );
+            if super::graph::on() && super::graph::rg_cross_list_on() {
+                super::graph::observe_inline_textures(is_compute, &self.globals, &self.textures);
+            }
             if self.calls > 1 {
                 count(C_COALESCED, u64::from(self.calls - 1));
             }
@@ -1271,10 +1344,12 @@ pub(crate) fn opened(list: &HostList) {
     let mut p = s.pending.lock();
     let had = s.has_pending.load(Relaxed)
         || s.has_deferred_gfx.load(Relaxed)
+        || s.has_compute_splits.load(Relaxed)
         || s.has_res_chains.load(Relaxed);
     if had {
         s.has_pending.store(false, Release);
         s.has_deferred_gfx.store(false, Release);
+        s.has_compute_splits.store(false, Release);
         s.has_res_chains.store(false, Release);
     }
     if had || p.has_deferred_gfx() || !p.res_chains.is_empty() || !p.is_empty() {
@@ -1377,10 +1452,13 @@ pub(crate) fn dispatch(list: &HostList) {
         super::rtpar::settle(list);
         None
     };
-    if held_rt.is_none() && !s.has_pending.load(Acquire) {
+    if held_rt.is_none()
+        && !s.has_pending.load(Acquire)
+        && !s.has_compute_splits.load(Acquire)
+    {
         return;
     }
-    let _ = flush_dispatch_slow_for(list, false, held_rt, &[]);
+    let _ = flush_dispatch_slow_for(list, false, false, held_rt, &[]);
 }
 
 #[inline(always)]
@@ -1416,7 +1494,7 @@ pub(crate) fn dispatch_raytracing(list: &HostList) -> bool {
     ) {
         return false;
     }
-    flush_dispatch_slow_for(list, true, held_rt, &[])
+    flush_dispatch_slow_for(list, true, false, held_rt, &[])
 }
 
 /// Buffers a top-level title global barrier (e.g. `sync_wait_flags`) into `Pending`
@@ -1493,6 +1571,9 @@ fn push_buffers_inner(list: &HostList, buffers: &[Buffer], mark_rt_dirty: bool) 
     let mut p = s.pending.lock();
     s.clear_res_chains_locked(&mut p);
     p.record_conflicting_splits(list, buffers, &[], &[]);
+    if s.has_compute_splits.load(Relaxed) && !p.has_compute_visible_splits() {
+        s.has_compute_splits.store(false, Release);
+    }
     if s.has_deferred_gfx.load(Relaxed) && !p.has_deferred_gfx() {
         s.has_deferred_gfx.store(false, Release);
     }
@@ -1547,6 +1628,9 @@ pub(crate) fn push_textures(list: &HostList, textures: &[Texture]) -> bool {
     let mut p = s.pending.lock();
     s.clear_res_chains_locked(&mut p);
     p.record_conflicting_splits(list, &[], textures, &[]);
+    if s.has_compute_splits.load(Relaxed) && !p.has_compute_visible_splits() {
+        s.has_compute_splits.store(false, Release);
+    }
     p.record_conflicting_owed_textures(
         list,
         textures,
@@ -1661,7 +1745,7 @@ pub(super) fn flush_dispatch_with_buffers(list: &HostList, buffers: &[Buffer]) -
         return false;
     }
     let held_rt = super::rtpar::take_held(list, s.has_raytracing());
-    let _ = flush_dispatch_slow_for(list, false, held_rt, buffers);
+    let _ = flush_dispatch_slow_for(list, false, true, held_rt, buffers);
     true
 }
 
@@ -1701,6 +1785,7 @@ fn flush_slow_with(
     }
     s.has_pending.store(false, Release);
     s.has_deferred_gfx.store(false, Release);
+    s.has_compute_splits.store(false, Release);
     let include_rt = s.has_raytracing.load(Acquire) || crate::rt::active();
     let has_tail = !tail_globals.is_empty() || !tail_buffers.is_empty() || !tail_textures.is_empty();
     if (!tail_buffers.is_empty() || !tail_textures.is_empty()) && p.has_splits() {
@@ -1873,6 +1958,7 @@ fn try_fuse_clamp_tail_buffers(p: &mut Pending, tail_buffers: &[Buffer]) -> bool
 fn flush_dispatch_slow_for(
     list: &HostList,
     for_raytracing: bool,
+    non_reading_tex_work: bool,
     extra_global: Option<Global>,
     tail_buffers: &[Buffer],
 ) -> bool {
@@ -1907,6 +1993,16 @@ fn flush_dispatch_slow_for(
             p.record_owed_textures(list, false);
         }
         s.has_deferred_gfx.store(false, Release);
+        s.has_compute_splits.store(false, Release);
+    } else if !for_raytracing && !non_reading_tex_work && s.has_compute_splits.load(Acquire) {
+        // Real title compute `Dispatch` may read SRVs: close any open compute-visible
+        // `RT/DSV -> SYNC_ALL_SHADING` split End halves strictly before the dispatch,
+        // while keeping pure `SPLIT_GFX_ONLY_AFTER` End halves hoisted.
+        p.record_compute_visible_splits(list);
+        s.has_compute_splits.store(false, Release);
+        if !p.has_deferred_gfx() {
+            s.has_deferred_gfx.store(false, Release);
+        }
     }
     if !p.is_empty() {
         let pb = &mut *p;
@@ -1966,9 +2062,16 @@ fn flush_dispatch_slow_for(
             for_raytracing,
         ) {
             DispatchSplitMode::None => 0,
-            DispatchSplitMode::RenderGraph => pb.hoist_splits_for_dispatch(&[], &[], &[], false),
+            DispatchSplitMode::RenderGraph => {
+                pb.hoist_splits_for_dispatch_with(&[], &[], &[], false, non_reading_tex_work)
+            }
             DispatchSplitMode::LegacyResourceOnly => {
-                let n = split_gfx_only_textures(&mut pb.textures, &mut pb.split_texs, &mut pb.split_tex_bloom);
+                let n = split_gfx_only_textures_with(
+                    &mut pb.textures,
+                    &mut pb.split_texs,
+                    &mut pb.split_tex_bloom,
+                    non_reading_tex_work,
+                );
                 if n > 0 {
                     super::graph::count(super::graph::C_RG_SYNC_SPLITS_EMITTED, u64::from(n));
                 }
@@ -1978,11 +2081,17 @@ fn flush_dispatch_slow_for(
         if split_n > 0 {
             count(C_SYNC_SPLIT, u64::from(split_n));
             s.has_deferred_gfx.store(true, Release);
+            if pb.has_compute_visible_splits() {
+                s.has_compute_splits.store(true, Release);
+            }
         }
         did_opt = did_opt && narrowed == 0 && !for_raytracing;
     }
     if !tail_buffers.is_empty() {
         p.record_conflicting_splits(list, tail_buffers, &[], &[]);
+        if s.has_compute_splits.load(Relaxed) && !p.has_compute_visible_splits() {
+            s.has_compute_splits.store(false, Release);
+        }
         if s.has_deferred_gfx.load(Relaxed) && !p.has_deferred_gfx() {
             s.has_deferred_gfx.store(false, Release);
         }
@@ -2185,6 +2294,9 @@ pub(super) fn title_with_spans(
     // Close any open `SYNC_SPLIT` end-half or scoped `owed_textures` touching an
     // incoming resource (or overlapping `poolheap_span`) BEFORE pushing or recording.
     p.record_conflicting_splits(list, buffers, textures, tex_res_spans);
+    if s.has_compute_splits.load(Relaxed) && !p.has_compute_visible_splits() {
+        s.has_compute_splits.store(false, Release);
+    }
     p.record_conflicting_owed_textures(
         list,
         textures,
@@ -2280,10 +2392,19 @@ pub(super) fn title_with_spans(
                     buffers,
                     textures,
                 ) {
-                    let split_n = p.hoist_splits_for_dispatch(buffers, textures, tex_res_spans, false);
+                    let split_n = p.hoist_splits_for_dispatch_with(
+                        buffers,
+                        textures,
+                        tex_res_spans,
+                        false,
+                        true,
+                    );
                     if split_n > 0 {
                         count(C_SYNC_SPLIT, u64::from(split_n));
                         s.has_deferred_gfx.store(true, Release);
+                        if p.has_compute_visible_splits() {
+                            s.has_compute_splits.store(true, Release);
+                        }
                     }
                 }
                 p.record(list);
@@ -2754,10 +2875,56 @@ fn split_gfx_only_for_dispatch(
     split_gfx_only_textures(textures, split_texs, split_tex_bloom)
 }
 
+/// Partitions compute-visible open `SYNC_SPLIT` End halves (`(sync[1] & !SPLIT_GFX_ONLY_AFTER) != 0`)
+/// into `out`, preserving pure `SPLIT_GFX_ONLY_AFTER` End halves in `split_texs` and
+/// keeping `split_tex_spans` / `split_tex_bloom` synchronized.
+fn partition_compute_visible_tex_splits(
+    split_texs: &mut Vec<Texture>,
+    mut split_tex_spans: Option<&mut Vec<super::discard_zero::Span>>,
+    split_tex_bloom: &mut u64,
+    out: &mut Vec<Texture>,
+) -> usize {
+    let mut keep = 0usize;
+    let mut moved = 0usize;
+    let mut new_bloom = 0u64;
+    for i in 0..split_texs.len() {
+        let st = split_texs[i];
+        if (st.sync[1] & !SPLIT_GFX_ONLY_AFTER) != 0 {
+            out.push(st);
+            moved += 1;
+        } else {
+            new_bloom |= ptr_bloom_bits(st.resource);
+            split_texs[keep] = st;
+            if let Some(spans) = split_tex_spans.as_deref_mut()
+                && i < spans.len()
+            {
+                spans[keep] = spans[i];
+            }
+            keep += 1;
+        }
+    }
+    split_texs.truncate(keep);
+    if let Some(spans) = split_tex_spans {
+        spans.truncate(keep);
+    }
+    *split_tex_bloom = new_bloom;
+    moved
+}
+
+#[cfg(test)]
 fn split_gfx_only_textures(
     textures: &mut [Texture],
     split_texs: &mut Vec<Texture>,
     split_tex_bloom: &mut u64,
+) -> u32 {
+    split_gfx_only_textures_with(textures, split_texs, split_tex_bloom, false)
+}
+
+fn split_gfx_only_textures_with(
+    textures: &mut [Texture],
+    split_texs: &mut Vec<Texture>,
+    split_tex_bloom: &mut u64,
+    allow_rt_dsv_all_shading: bool,
 ) -> u32 {
     let mut n = 0u32;
     let len = textures.len();
@@ -2771,7 +2938,7 @@ fn split_gfx_only_textures(
             || s1 == SYNC_SPLIT
             || t.access[0] == ACCESS_NO_ACCESS
             || t.access[1] == ACCESS_NO_ACCESS
-            || (s1 & !SPLIT_GFX_ONLY_AFTER) != 0
+            || !super::graph::split_after_allowed(t, allow_rt_dsv_all_shading)
             || t.layout[0] == LAYOUT_UNDEFINED
             || t.layout[1] == LAYOUT_UNDEFINED
             || t.layout[0] == t.layout[1]
@@ -3939,5 +4106,80 @@ mod tests {
         assert!(owed_textures.is_empty());
         assert_eq!(bloom, 0);
         assert!(owed_global.is_some());
+    }
+
+    #[test]
+    fn rt_dsv_all_shading_splits_across_non_reading_work_and_closes_before_compute() {
+        use super::super::discard_zero::committed_span;
+        use super::super::{
+            ACCESS_DEPTH_STENCIL_READ, ACCESS_DEPTH_STENCIL_WRITE, LAYOUT_DEPTH_STENCIL_WRITE,
+            SYNC_DEPTH_STENCIL, WHOLE,
+        };
+
+        let span_rt = committed_span(0xE100, 1, 1, WHOLE);
+        let span_dsv = committed_span(0xE200, 1, 1, WHOLE);
+        let span_gfx = committed_span(0xE300, 1, 1, WHOLE);
+
+        let rt_all_shading = tex(
+            [SYNC_RENDER_TARGET, SYNC_ALL_SHADING],
+            [ACCESS_RENDER_TARGET, ACCESS_SHADER_RESOURCE],
+            [LAYOUT_RENDER_TARGET, LAYOUT_SHADER_RESOURCE],
+            0xE100,
+        );
+        let dsv_all_shading = tex(
+            [SYNC_DEPTH_STENCIL, SYNC_ALL_SHADING | SYNC_DEPTH_STENCIL],
+            [
+                ACCESS_DEPTH_STENCIL_WRITE | ACCESS_DEPTH_STENCIL_READ,
+                ACCESS_SHADER_RESOURCE | ACCESS_DEPTH_STENCIL_READ,
+            ],
+            [LAYOUT_DEPTH_STENCIL_WRITE, LAYOUT_DIRECT_GENERIC_READ],
+            0xE200,
+        );
+        let gfx_only = tex(
+            [SYNC_RENDER_TARGET, SYNC_PIXEL_SHADING],
+            [ACCESS_RENDER_TARGET, ACCESS_SHADER_RESOURCE],
+            [LAYOUT_RENDER_TARGET, LAYOUT_SHADER_RESOURCE],
+            0xE300,
+        );
+
+        // Before a real title compute `Dispatch` (`allow_rt_dsv_all_shading = false`),
+        // ONLY pure `SPLIT_GFX_ONLY_AFTER` splits; `RT/DSV -> ALL_SHADING` stays atomic!
+        let mut p_real = Pending::default();
+        p_real.push(&[], &[], &[rt_all_shading, dsv_all_shading, gfx_only]);
+        p_real.note_res_spans(&[(0xE100, span_rt), (0xE200, span_dsv), (0xE300, span_gfx)]);
+        assert_eq!(p_real.hoist_splits_for_dispatch_with(&[], &[], &[], false, false), 1);
+        assert!(!p_real.has_compute_visible_splits());
+        assert_eq!(p_real.split_texs.len(), 1);
+        assert_eq!(p_real.split_texs[0].resource as usize, 0xE300);
+
+        // Across provably non-texture-reading work (`clamp_before` / non-reading barrier merge,
+        // `allow_rt_dsv_all_shading = true`), ALL THREE split with legal Begin/End halves!
+        let mut p_nonread = Pending::default();
+        p_nonread.push(&[], &[], &[rt_all_shading, dsv_all_shading, gfx_only]);
+        p_nonread.note_res_spans(&[(0xE100, span_rt), (0xE200, span_dsv), (0xE300, span_gfx)]);
+        assert_eq!(p_nonread.hoist_splits_for_dispatch_with(&[], &[], &[], false, true), 3);
+        assert!(p_nonread.has_compute_visible_splits());
+        for (begin, end) in p_nonread.textures.iter().zip(p_nonread.split_texs.iter()) {
+            assert!(super::super::graph::split_pair_legal(*begin, *end));
+        }
+
+        // Before the next real title `Dispatch`, `partition_compute_visible_tex_splits`
+        // closes ONLY the two `SYNC_ALL_SHADING` End halves and keeps `gfx_only` hoisted!
+        let mut closed = Vec::new();
+        let mut spans = p_nonread
+            .split_meta
+            .as_deref_mut()
+            .map(|m| &mut m.split_tex_spans);
+        let moved = partition_compute_visible_tex_splits(
+            &mut p_nonread.split_texs,
+            spans.as_deref_mut(),
+            &mut p_nonread.split_tex_bloom,
+            &mut closed,
+        );
+        assert_eq!(moved, 2);
+        assert_eq!(closed.len(), 2);
+        assert!(!p_nonread.has_compute_visible_splits());
+        assert_eq!(p_nonread.split_texs.len(), 1);
+        assert_eq!(p_nonread.split_texs[0].resource as usize, 0xE300);
     }
 }

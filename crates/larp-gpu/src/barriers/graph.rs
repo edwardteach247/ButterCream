@@ -99,6 +99,114 @@ pub(super) const SPLIT_GFX_ONLY_AFTER: u32 = SYNC_DRAW
     | SYNC_DEPTH_STENCIL
     | SYNC_RENDER_TARGET;
 
+/// True when a texture barrier's `sync[1]` is eligible for `SYNC_SPLIT`.
+///
+/// Always accepts pure graphics-only consumer stages (`SPLIT_GFX_ONLY_AFTER`).
+/// When `allow_rt_dsv_all_shading` is `true` (provably non-texture-reading work such as
+/// zero-draw `record_batches` preludes, buffer-only `clamp_before` indirect-clamp
+/// dispatches, or non-reading barrier merge flushes whose compute-visible End halves
+/// always close before the next real compute `Dispatch`), also accepts concrete
+/// `RENDER_TARGET` / `DEPTH_STENCIL_WRITE` -> SRV/read-only transitions with
+/// `SYNC_ALL_SHADING` / `SYNC_NON_PIXEL_SHADING` (never `SYNC_ALL`, `SYNC_SPLIT`,
+/// `SYNC_COPY`, `SYNC_RAYTRACING`, or `SYNC_EXECUTE_INDIRECT`).
+#[inline(always)]
+pub(super) const fn split_after_allowed(t: &Texture, allow_rt_dsv_all_shading: bool) -> bool {
+    let s1 = t.sync[1];
+    if s1 == SYNC_NONE || s1 == SYNC_SPLIT || (s1 & SYNC_ALL) != 0 {
+        return false;
+    }
+    if (s1 & !SPLIT_GFX_ONLY_AFTER) == 0 {
+        return true;
+    }
+    if !allow_rt_dsv_all_shading {
+        return false;
+    }
+    const SPLIT_SHADING_AFTER: u32 =
+        SPLIT_GFX_ONLY_AFTER | SYNC_ALL_SHADING | SYNC_NON_PIXEL_SHADING;
+    let rt_dsv_producer = (t.layout[0] == LAYOUT_RENDER_TARGET
+        && t.sync[0] == SYNC_RENDER_TARGET
+        && t.access[0] == ACCESS_RENDER_TARGET)
+        || (t.layout[0] == LAYOUT_DEPTH_STENCIL_WRITE
+            && t.sync[0] == SYNC_DEPTH_STENCIL
+            && t.access[0] != ACCESS_COMMON
+            && t.access[0] != ACCESS_NO_ACCESS
+            && (t.access[0] & !(ACCESS_DEPTH_STENCIL_WRITE | ACCESS_DEPTH_STENCIL_READ)) == 0);
+    let srv_consumer = matches!(
+        t.layout[1],
+        LAYOUT_SHADER_RESOURCE
+            | LAYOUT_DIRECT_SHADER_RESOURCE
+            | LAYOUT_GENERIC_READ
+            | LAYOUT_DIRECT_GENERIC_READ
+    ) && t.access[1] != ACCESS_COMMON
+        && t.access[1] != ACCESS_NO_ACCESS
+        && (t.access[1] & !(ACCESS_SHADER_RESOURCE | ACCESS_DEPTH_STENCIL_READ)) == 0;
+    rt_dsv_producer && srv_consumer && (s1 & !SPLIT_SHADING_AFTER) == 0
+}
+
+/// Stage-complete writer sync scope persisted across list boundaries for exclusive-write
+/// layouts (`RENDER_TARGET`, `DEPTH_STENCIL_WRITE`, `COPY_DEST`, `RESOLVE_DEST`, and
+/// `UNORDERED_ACCESS`). Single-stage layouts keep their exact stage; `UNORDERED_ACCESS`
+/// retains all UAV-capable writer stages so an intervening list's PS/CS/RT/ClearUAV write
+/// can never be under-synced while still narrowing away blanket `SYNC_ALL`.
+#[inline(always)]
+const fn cross_list_safe_write_sync(
+    layout: u32,
+    sync_after: u32,
+    is_compute: bool,
+    rt_active: bool,
+) -> u32 {
+    let rt = if rt_active { SYNC_RAYTRACING } else { 0 };
+    match layout {
+        LAYOUT_RENDER_TARGET => SYNC_RENDER_TARGET,
+        LAYOUT_DEPTH_STENCIL_WRITE => SYNC_DEPTH_STENCIL,
+        LAYOUT_COPY_DEST | LAYOUT_DIRECT_COPY_DEST | LAYOUT_COMPUTE_COPY_DEST => SYNC_COPY,
+        LAYOUT_RESOLVE_DEST => SYNC_RESOLVE,
+        LAYOUT_UNORDERED_ACCESS | LAYOUT_DIRECT_UNORDERED_ACCESS => {
+            if is_compute {
+                SYNC_COMPUTE_SHADING | SYNC_CLEAR_UAV | rt
+            } else {
+                SYNC_ALL_SHADING | SYNC_CLEAR_UAV | rt
+            }
+        }
+        LAYOUT_COMPUTE_UNORDERED_ACCESS => SYNC_COMPUTE_SHADING | SYNC_CLEAR_UAV | rt,
+        _ => sync_after,
+    }
+}
+
+/// Concrete exclusive-write access bitmask for `observe_inline_textures`, resolving
+/// `ACCESS_COMMON` on single-purpose write layouts while rejecting non-write layouts.
+#[inline(always)]
+const fn cross_list_concrete_write_access(layout: u32, access_after: u32) -> Option<u32> {
+    match layout {
+        LAYOUT_RENDER_TARGET => Some(ACCESS_RENDER_TARGET),
+        LAYOUT_DEPTH_STENCIL_WRITE => {
+            if access_after == ACCESS_COMMON || access_after == ACCESS_NO_ACCESS {
+                Some(ACCESS_DEPTH_STENCIL_WRITE | ACCESS_DEPTH_STENCIL_READ)
+            } else if (access_after & ACCESS_DEPTH_STENCIL_WRITE) != 0
+                && (access_after & !(ACCESS_DEPTH_STENCIL_WRITE | ACCESS_DEPTH_STENCIL_READ)) == 0
+            {
+                Some(access_after)
+            } else {
+                None
+            }
+        }
+        LAYOUT_COPY_DEST | LAYOUT_DIRECT_COPY_DEST | LAYOUT_COMPUTE_COPY_DEST => {
+            Some(ACCESS_COPY_DEST)
+        }
+        LAYOUT_RESOLVE_DEST => Some(ACCESS_RESOLVE_DEST),
+        LAYOUT_UNORDERED_ACCESS
+        | LAYOUT_DIRECT_UNORDERED_ACCESS
+        | LAYOUT_COMPUTE_UNORDERED_ACCESS => {
+            if access_after == ACCESS_COMMON || access_after == ACCESS_UNORDERED_ACCESS {
+                Some(ACCESS_UNORDERED_ACCESS)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
 fn parse_env_default_on(raw: Option<&str>) -> bool {
     !raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
 }
@@ -1988,10 +2096,16 @@ pub(crate) struct CrossListEntry {
 
 const MAX_CROSS_LIST_ENTRIES: usize = 4096;
 
-/// Lock-free invalidation epoch bumped on external transitions (`full()`, `bracket()`,
-/// legacy SDK/present/swapchain transitions) so [`CrossListResourceState`] drops stale
-/// producer state on the next `record_batches` without locking on hot paths.
+/// Lock-free invalidation epoch bumped on external global transitions (`full()`,
+/// global aliasing/wait barriers, present/swapchain boundaries) so
+/// [`CrossListResourceState`] drops stale producer state on the next `record_batches`
+/// without locking on hot paths.
 static CROSS_LIST_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+/// Fast lock-free mirror of whether [`CROSS_LIST_STATE`] currently holds any tracked
+/// per-resource entries so per-resource invalidations skip mutex acquisition when empty.
+static CROSS_LIST_NONEMPTY: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 /// Signals an external or global barrier that invalidates persisted cross-list state.
 #[inline(always)]
@@ -2000,7 +2114,7 @@ pub(crate) fn bump_cross_list_epoch() {
 }
 
 /// Invalidates persisted cross-list state for a destroyed or recreated resource.
-#[allow(dead_code)] // Coordinator hook for resource destruction/recreation (`host.rs`/`resource.rs`).
+#[allow(dead_code)]
 pub(crate) fn invalidate_cross_list_resource(resource: usize) {
     if resource == 0 {
         return;
@@ -2008,7 +2122,77 @@ pub(crate) fn invalidate_cross_list_resource(resource: usize) {
     let mut guard = CROSS_LIST_STATE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(xstate) = guard.as_mut() {
         xstate.invalidate_resource(resource);
+        CROSS_LIST_NONEMPTY.store(!xstate.entries.is_empty(), Release);
     }
+}
+
+/// Invalidates ONLY persisted cross-list transition entries for `resource` (preserving
+/// its cached committed backing span), replacing blanket `bump_cross_list_epoch()` on
+/// per-resource copy/interop brackets (`barriers.rs` `bracket` / `bracket_copy_with`).
+#[inline]
+pub(crate) fn invalidate_cross_list_resource_entries(resource: usize) {
+    if resource == 0 || !CROSS_LIST_NONEMPTY.load(Acquire) {
+        return;
+    }
+    let mut guard = CROSS_LIST_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(xstate) = guard.as_mut() {
+        xstate.invalidate_resource_entries(resource);
+        CROSS_LIST_NONEMPTY.store(!xstate.entries.is_empty(), Release);
+    }
+}
+
+/// Batched per-resource entry invalidation for `record_legacy_transitions` (acquires
+/// `CROSS_LIST_STATE` at most once for the whole slice).
+pub(crate) fn invalidate_cross_list_resources_entries(resources: &[usize]) {
+    if resources.is_empty() || !CROSS_LIST_NONEMPTY.load(Acquire) {
+        return;
+    }
+    let mut guard = CROSS_LIST_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(xstate) = guard.as_mut() {
+        for &res in resources {
+            if res != 0 {
+                xstate.invalidate_resource_entries(res);
+            }
+        }
+        CROSS_LIST_NONEMPTY.store(!xstate.entries.is_empty(), Release);
+    }
+}
+
+/// Feeds inline `loom` final texture states into [`CROSS_LIST_STATE`] with zero
+/// worker-thread lock contention (`try_lock()`) and zero `id=1334` risk:
+/// - `handoff_batch` NEVER rewrites `layout[0]`/`layout[1]`, and only narrows cold
+///   `SYNC_ALL` when `prev.layout == t.layout[0]` using stage-complete
+///   [`cross_list_safe_write_sync`] (`RENDER_TARGET`, `DEPTH_STENCIL_WRITE`,
+///   `COPY_DEST`, `RESOLVE_DEST`, `UNORDERED_ACCESS`).
+/// - Non-write / `UNDEFINED` / `SYNC_SPLIT` / discard transitions evict any prior
+///   tracked entry for `(res, sub)` so stale entries never linger.
+pub(super) fn observe_inline_textures(
+    is_compute: bool,
+    globals: &[Global],
+    textures: &[Texture],
+) {
+    if !on() || !rg_cross_list_on() || (globals.is_empty() && textures.is_empty()) {
+        return;
+    }
+    let full_global = globals.iter().any(|g| {
+        (g.sync[0] & SYNC_ALL) != 0
+            || (g.sync[1] & SYNC_ALL) != 0
+            || g.access[0] == ACCESS_COMMON
+            || g.access[1] == ACCESS_COMMON
+    });
+    if !full_global && textures.is_empty() {
+        return;
+    }
+    let Ok(mut guard) = CROSS_LIST_STATE.try_lock() else {
+        return;
+    };
+    let frame = crate::frame::current();
+    let epoch = CROSS_LIST_EPOCH.load(Acquire);
+    let rt_active = crate::rt::active();
+    let xstate = guard.get_or_insert_with(CrossListResourceState::default);
+    xstate.sync_epoch(epoch);
+    xstate.observe_inline_batch(frame, is_compute, rt_active, globals, textures);
+    CROSS_LIST_NONEMPTY.store(!xstate.entries.is_empty(), Release);
 }
 
 /// Immediately clears all persisted cross-list state (e.g. swapchain/present/DLSS boundary).
@@ -2075,10 +2259,109 @@ impl CrossListResourceState {
     }
 
     /// Drops all tracked entries and cached span for a destroyed/recreated resource.
+    #[allow(dead_code)]
     pub(crate) fn invalidate_resource(&mut self, resource: usize) {
         self.entries.retain(|&(res, _), _| res != resource);
         self.spans.remove(&resource);
         self.generation = self.generation.wrapping_add(1).max(1);
+    }
+
+    /// Drops tracked transition entries for `resource` while preserving its cached span
+    /// (used for per-resource copy/interop brackets where the resource stays alive).
+    pub(crate) fn invalidate_resource_entries(&mut self, resource: usize) {
+        let before = self.entries.len();
+        self.entries.retain(|&(res, _), _| res != resource);
+        if self.entries.len() != before {
+            self.generation = self.generation.wrapping_add(1).max(1);
+        }
+    }
+
+    /// Records final texture states from an inline `loom` barrier flush using
+    /// order-independent stage-complete write sync scopes (never weakens `id=1334`
+    /// layout matching or UAV stage coverage).
+    pub(crate) fn observe_inline_batch(
+        &mut self,
+        frame: u64,
+        is_compute: bool,
+        rt_active: bool,
+        globals: &[Global],
+        textures: &[Texture],
+    ) {
+        self.maybe_rotate_frame(frame);
+        if self.last_queue_is_compute.is_some_and(|prev_q| prev_q != is_compute) {
+            self.entries.clear();
+            self.generation = self.generation.wrapping_add(1).max(1);
+        }
+        self.last_queue_is_compute = Some(is_compute);
+        if !globals.is_empty() {
+            let full_global = globals.iter().any(|g| {
+                (g.sync[0] & SYNC_ALL) != 0
+                    || (g.sync[1] & SYNC_ALL) != 0
+                    || g.access[0] == ACCESS_COMMON
+                    || g.access[1] == ACCESS_COMMON
+            });
+            if full_global {
+                self.entries.clear();
+                self.generation = self.generation.wrapping_add(1).max(1);
+                return;
+            }
+            let mut global_access = 0u32;
+            for g in globals {
+                global_access |= g.access[0] | g.access[1];
+            }
+            if global_access != 0 {
+                self.entries.retain(|_, v| (v.access_after & global_access) == 0);
+            }
+        }
+        let generation = self.generation.max(1);
+        for t in textures {
+            let res = t.resource as usize;
+            if res == 0 {
+                continue;
+            }
+            let key = (res, t.sub);
+            if t.sync[1] == SYNC_SPLIT
+                || t.sync[1] == SYNC_NONE
+                || t.layout[1] == LAYOUT_UNDEFINED
+                || t.discards_contents()
+                || t.flags != 0
+                || is_compute_queue_layout(t.layout[1])
+            {
+                self.entries.remove(&key);
+                continue;
+            }
+            let Some(concrete_access) = cross_list_concrete_write_access(t.layout[1], t.access[1])
+            else {
+                self.entries.remove(&key);
+                continue;
+            };
+            let safe_sync =
+                cross_list_safe_write_sync(t.layout[1], t.sync[1], is_compute, rt_active);
+            if safe_sync == SYNC_NONE
+                || safe_sync == SYNC_SPLIT
+                || safe_sync == SYNC_ALL
+                || !super::pair_legal(safe_sync, concrete_access, t.layout[1])
+            {
+                self.entries.remove(&key);
+                continue;
+            }
+            let live_span = Self::span_of_parts(&self.spans, frame, t.resource);
+            if live_span.is_some() {
+                self.spans.entry(res).or_insert((frame, live_span));
+            }
+            self.entries.insert(
+                key,
+                CrossListEntry {
+                    layout: t.layout[1],
+                    sync_after: safe_sync,
+                    access_after: concrete_access,
+                    is_compute,
+                    span: live_span,
+                    frame,
+                    generation,
+                },
+            );
+        }
     }
 
     /// Clears persisted entries after an external/present/DLSS/swapchain transition.
@@ -2244,11 +2527,17 @@ impl CrossListResourceState {
                 if live_span.is_some() {
                     self.spans.entry(res).or_insert((frame, live_span));
                 }
+                let persisted_sync = cross_list_safe_write_sync(
+                    t.layout[1],
+                    t.sync[1],
+                    is_compute,
+                    crate::rt::active(),
+                );
                 self.entries.insert(
                     key,
                     CrossListEntry {
                         layout: t.layout[1],
-                        sync_after: t.sync[1],
+                        sync_after: persisted_sync,
                         access_after: t.access[1],
                         is_compute,
                         span: live_span,
@@ -2347,7 +2636,7 @@ fn apply_split_hoists_with(
             if has_split(t.sync)
                 || t.sync[0] == SYNC_NONE
                 || t.sync[1] == SYNC_NONE
-                || (t.sync[1] & !SPLIT_GFX_ONLY_AFTER) != 0
+                || !split_after_allowed(t, true)
                 || t.flags != 0
                 || t.discards_contents()
                 || t.access[0] == ACCESS_NO_ACCESS
@@ -2451,7 +2740,7 @@ pub(super) fn record_batches(list7: &ID3D12GraphicsCommandList7, batches: &[Batc
     if batches.is_empty() {
         return;
     }
-    if !on() || batches.len() == 1 {
+    if !on() {
         for batch in batches {
             batch.record(list7);
         }
@@ -2519,6 +2808,7 @@ pub(super) fn record_batches(list7: &ID3D12GraphicsCommandList7, batches: &[Batc
                     &mut m.textures,
                 );
             }
+            CROSS_LIST_NONEMPTY.store(!xstate.entries.is_empty(), Release);
             let (h, b) = if render_graph_split_on() && rs.merged_len >= 2 && !is_compute {
                 apply_split_hoists_with(rs, |raw| xstate.span_of(frame, raw))
             } else {
@@ -2776,12 +3066,35 @@ impl ResourceDep {
 /// hoisted across each other, while disjoint `committed_span`s or distinct heap spans
 /// may be hoisted safely. Also rejects `COMPUTE_QUEUE_*` layouts (`GH #14` direct-bracket
 /// invariant) and `DISCARD` / `LAYOUT_UNDEFINED` / `ACCESS_NO_ACCESS` transitions.
+#[cfg(test)]
 pub(super) fn can_split_across(
     tex: &Texture,
     tex_span: Span,
     intervening_spans: &[Span],
     intervening_has_discard: bool,
     intervening_has_gfx: bool,
+) -> bool {
+    can_split_across_with(
+        tex,
+        tex_span,
+        intervening_spans,
+        intervening_has_discard,
+        intervening_has_gfx,
+        false,
+    )
+}
+
+/// Variant of [`can_split_across`] parameterized by `allow_rt_dsv_all_shading`
+/// (`true` ONLY across provably non-texture-reading work such as zero-draw
+/// `record_batches` preludes, buffer-only `clamp_before` dispatches, and non-reading
+/// barrier merge flushes).
+pub(super) fn can_split_across_with(
+    tex: &Texture,
+    tex_span: Span,
+    intervening_spans: &[Span],
+    intervening_has_discard: bool,
+    intervening_has_gfx: bool,
+    allow_rt_dsv_all_shading: bool,
 ) -> bool {
     if intervening_has_gfx
         || intervening_has_discard
@@ -2795,7 +3108,7 @@ pub(super) fn can_split_across(
         || tex.layout[0] == LAYOUT_UNDEFINED
         || tex.layout[1] == LAYOUT_UNDEFINED
         || tex.layout[0] == tex.layout[1]
-        || (tex.sync[1] & !SPLIT_GFX_ONLY_AFTER) != 0
+        || !split_after_allowed(tex, allow_rt_dsv_all_shading)
         || is_compute_queue_layout(tex.layout[0])
         || is_compute_queue_layout(tex.layout[1])
     {
@@ -2840,6 +3153,7 @@ pub(super) fn lookup_tex_span(res_raw: *mut core::ffi::c_void, res_spans: &[(usi
 /// then splits validated barriers via [`hoist_split_pair`]. Zero heap allocation on
 /// steady-state batches (`<= 32` peers).
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 pub(super) fn hoist_split_textures_for_dispatch(
     buffers: &[Buffer],
     textures: &mut [Texture],
@@ -2848,6 +3162,37 @@ pub(super) fn hoist_split_textures_for_dispatch(
     intervening_textures: &[Texture],
     intervening_res_spans: &[(usize, Span)],
     intervening_has_discard: bool,
+    split_texs: &mut Vec<Texture>,
+    split_tex_spans: &mut Vec<Span>,
+    split_tex_bloom: &mut u64,
+    ptr_bloom: impl Fn(*mut core::ffi::c_void) -> u64,
+) -> u32 {
+    hoist_split_textures_for_dispatch_with(
+        buffers,
+        textures,
+        res_spans,
+        intervening_buffers,
+        intervening_textures,
+        intervening_res_spans,
+        intervening_has_discard,
+        false,
+        split_texs,
+        split_tex_spans,
+        split_tex_bloom,
+        ptr_bloom,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn hoist_split_textures_for_dispatch_with(
+    buffers: &[Buffer],
+    textures: &mut [Texture],
+    res_spans: &[(usize, Span)],
+    intervening_buffers: &[Buffer],
+    intervening_textures: &[Texture],
+    intervening_res_spans: &[(usize, Span)],
+    intervening_has_discard: bool,
+    allow_rt_dsv_all_shading: bool,
     split_texs: &mut Vec<Texture>,
     split_tex_spans: &mut Vec<Span>,
     split_tex_bloom: &mut u64,
@@ -2862,11 +3207,11 @@ pub(super) fn hoist_split_textures_for_dispatch(
     let mut blocked = 0u32;
     for i in 0..len {
         let t = textures[i];
-        // Quick skip for non-gfx-consumer or already-split barriers before gathering peer spans.
+        // Quick skip for non-eligible or already-split barriers before gathering peer spans.
         if has_split(t.sync)
             || t.sync[0] == SYNC_NONE
             || t.sync[1] == SYNC_NONE
-            || (t.sync[1] & !SPLIT_GFX_ONLY_AFTER) != 0
+            || !split_after_allowed(&t, allow_rt_dsv_all_shading)
         {
             continue;
         }
@@ -2967,7 +3312,14 @@ pub(super) fn hoist_split_textures_for_dispatch(
             Some(v) => v,
             None => &stack[..stack_n],
         };
-        if !can_split_across(&t, span_i, peers, intervening_has_discard, false) {
+        if !can_split_across_with(
+            &t,
+            span_i,
+            peers,
+            intervening_has_discard,
+            false,
+            allow_rt_dsv_all_shading,
+        ) {
             blocked += 1;
             continue;
         }
@@ -4201,7 +4553,14 @@ impl RenderGraphDag {
                 }
             }
             if !dep_conflict
-                && can_split_across(&pb.tex, pb.span, &intervening_spans, has_discard, has_gfx)
+                && can_split_across_with(
+                    &pb.tex,
+                    pb.span,
+                    &intervening_spans,
+                    has_discard,
+                    has_gfx,
+                    !block_intervening_gfx,
+                )
             {
                 let (begin, end) = hoist_split_pair(pb.tex);
                 out.push(SplitHoistPlacement {
@@ -8659,6 +9018,76 @@ mod tests {
         );
         let (b_bad, e_bad) = hoist_split_pair(bad);
         assert!(!split_pair_legal(b_bad, e_bad));
+
+        // Inline `loom` observation seeds `CROSS_LIST_STATE` cleanly (RT/DSV/UAV),
+        // per-resource `invalidate_resource_entries` clears ONLY the bracketed texture
+        // (preserving unrelated resources AND committed spans!), and UAV persistence
+        // retains stage-complete UAV sync instead of under-syncing to COMPUTE_SHADING.
+        let mut inline_state = CrossListResourceState::default();
+        inline_state.note_spans(30, &[(0xA100, s_a), (0xB200, s_b)]);
+        let inline_texs = [
+            tex(
+                [SYNC_PIXEL_SHADING, SYNC_RENDER_TARGET],
+                [ACCESS_SHADER_RESOURCE, ACCESS_RENDER_TARGET],
+                [LAYOUT_SHADER_RESOURCE, LAYOUT_RENDER_TARGET],
+                0xA100,
+            ),
+            tex(
+                [SYNC_ALL_SHADING, SYNC_COMPUTE_SHADING],
+                [ACCESS_SHADER_RESOURCE, ACCESS_UNORDERED_ACCESS],
+                [LAYOUT_SHADER_RESOURCE, LAYOUT_UNORDERED_ACCESS],
+                0xB200,
+            ),
+        ];
+        inline_state.observe_inline_batch(30, false, false, &[], &inline_texs);
+        // Bracket invalidation on 0xA100 drops ONLY 0xA100 entries while keeping 0xB200 + spans!
+        inline_state.invalidate_resource_entries(0xA100);
+        assert_eq!(inline_state.cached_span_of(30, 0xA100), s_a);
+        let mut a_cold = [tex(
+            [SYNC_ALL, SYNC_PIXEL_SHADING],
+            [ACCESS_COMMON, ACCESS_SHADER_RESOURCE],
+            [LAYOUT_RENDER_TARGET, LAYOUT_SHADER_RESOURCE],
+            0xA100,
+        )];
+        assert_eq!(inline_state.handoff_batch(30, false, true, &[], &mut a_cold), 0);
+        assert_eq!(a_cold[0].sync[0], SYNC_ALL);
+        let mut b_cold = [tex(
+            [SYNC_ALL, SYNC_PIXEL_SHADING],
+            [ACCESS_COMMON, ACCESS_SHADER_RESOURCE],
+            [LAYOUT_UNORDERED_ACCESS, LAYOUT_SHADER_RESOURCE],
+            0xB200,
+        )];
+        assert_eq!(inline_state.handoff_batch(30, false, true, &[], &mut b_cold), 1);
+        assert_eq!(b_cold[0].sync[0], SYNC_ALL_SHADING | SYNC_CLEAR_UAV);
+        assert_eq!(b_cold[0].access[0], ACCESS_UNORDERED_ACCESS);
+
+        // `RT/DSV -> SYNC_ALL_SHADING` splits ONLY when `allow_rt_dsv_all_shading = true`
+        // (zero-draw `apply_split_hoists_with` / non-reading work), NEVER when `false`.
+        let rt_to_all_shading = tex(
+            [SYNC_RENDER_TARGET, SYNC_ALL_SHADING],
+            [ACCESS_RENDER_TARGET, ACCESS_SHADER_RESOURCE],
+            [LAYOUT_RENDER_TARGET, LAYOUT_SHADER_RESOURCE],
+            0xB200,
+        );
+        assert!(!can_split_across(&rt_to_all_shading, s_b, &[s_a], false, false));
+        assert!(can_split_across_with(&rt_to_all_shading, s_b, &[s_a], false, false, true));
+        let (sb, se) = hoist_split_pair(rt_to_all_shading);
+        assert!(split_pair_legal(sb, se));
+        let mut scratch_all = RecordBatchesScratch {
+            merged: vec![
+                OwnedBatch { textures: vec![rt_to_ps(0xA100)], ..Default::default() },
+                OwnedBatch { textures: vec![rt_to_all_shading], ..Default::default() },
+            ],
+            merged_len: 2,
+            ..Default::default()
+        };
+        let (h_all, blk_all) =
+            apply_split_hoists_with(&mut scratch_all, |r| xstate.cached_span_of(10, r as usize));
+        assert_eq!((h_all, blk_all), (1, 0));
+        assert!(split_pair_legal(
+            scratch_all.merged[0].textures[1],
+            scratch_all.merged[1].textures[0]
+        ));
     }
 
     #[test]

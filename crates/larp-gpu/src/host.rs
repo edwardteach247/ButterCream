@@ -33413,8 +33413,20 @@ impl HostList {
         }
         // SAFETY: valid open command list.
         let list_type = unsafe { self.list7.GetType() };
+        let rt_bit = if crate::rt::active() { crate::barriers::SYNC_RAYTRACING } else { 0 };
+        // Depth twins in `poolheap`'s `twin_heap` are strictly `ALLOW_UNORDERED_ACCESS`
+        // colour UAV textures (never RT/DSV), accessed solely by shaders, UAV clears,
+        // and `record_twin_copy` (`COPY`) — narrow away blanket `SYNC_ALL`.
+        let sync_before_u32 = crate::barriers::queue_safe_sync(
+            crate::barriers::SYNC_ALL_SHADING
+                | crate::barriers::SYNC_CLEAR_UAV
+                | crate::barriers::SYNC_COPY
+                | rt_bit,
+            list_type,
+        );
+        let sync_before = D3D12_BARRIER_SYNC(sync_before_u32 as i32);
         let sync_after_u32 = crate::barriers::queue_safe_sync(
-            crate::barriers::SYNC_ALL_SHADING | crate::barriers::SYNC_CLEAR_UAV,
+            crate::barriers::SYNC_ALL_SHADING | crate::barriers::SYNC_CLEAR_UAV | rt_bit,
             list_type,
         );
         let sync_after = D3D12_BARRIER_SYNC(sync_after_u32 as i32);
@@ -33425,7 +33437,7 @@ impl HostList {
         let mut barriers = Vec::with_capacity(twins.len());
         for twin in twins {
             barriers.push(D3D12_TEXTURE_BARRIER {
-                SyncBefore: D3D12_BARRIER_SYNC_ALL,
+                SyncBefore: sync_before,
                 SyncAfter: sync_after,
                 AccessBefore: D3D12_BARRIER_ACCESS_NO_ACCESS,
                 AccessAfter: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
@@ -44907,6 +44919,124 @@ fn log_begin_hitch(
     );
 }
 
+/// Returns `true` (fail-closed) iff prior list `prev_l` may have written any indirect
+/// argument/count `ID3D12Resource` buffer in `target_srcs`, allowing `collect_hoisted_mdei`
+/// to hoist across pure RT/DSV draw lists (even with texture-UAV `any_stores`) while
+/// breaking cleanly whenever a prior list actually writes a gather `src_buf`.
+fn prior_list_may_write_mdei_srcs(prev_l: &HostList, target_srcs: &[usize]) -> bool {
+    if target_srcs.is_empty() || !prev_l.has_prior_gpu_write() {
+        return false;
+    }
+    // Unscoped/unknown-target GPU writers always fail closed.
+    let unscoped = prev_l.rt_write.load(Ordering::Relaxed)
+        || prev_l.all_stages_gen.load(Ordering::Relaxed) > 1
+        || prev_l.has_writes.load(Ordering::Relaxed);
+    if crate::indirect::mdei_hoist_src_conflicts(target_srcs, &[], unscoped) {
+        return true;
+    }
+    if prev_l.has_card_declared.load(Ordering::Relaxed)
+        && prev_l
+            .cold_lock()
+            .card_declared
+            .iter()
+            .any(|(s, ..)| target_srcs.contains(&(s.buffer.as_raw() as usize)))
+    {
+        return true;
+    }
+    if prev_l.has_card_closed.load(Ordering::Relaxed)
+        && prev_l
+            .cold_lock()
+            .card_closed
+            .iter()
+            .any(|(s, ..)| target_srcs.contains(&(s.buffer.as_raw() as usize)))
+    {
+        return true;
+    }
+    let has_indirect_haz = prev_l.has_prior_indirect_hazard.load(Ordering::Relaxed);
+    let fed_held = prev_l.fed_held_ptr.load(Ordering::Relaxed) != 0;
+    let has_held_copies = (prev_l.held_flags.load(Ordering::Relaxed) & HELD_FLAG_COPIES) != 0;
+    let has_held_ranges = prev_l.has_held_ranges.load(Ordering::Relaxed);
+    let has_held_spans = prev_l.has_held_spans.load(Ordering::Relaxed);
+    let check_deferred = prev_l.has_fills_writes.load(Ordering::Relaxed)
+        || prev_l.has_gpu_write.load(Ordering::Relaxed)
+        || prev_l.has_copies.load(Ordering::Relaxed)
+        || has_held_copies
+        || has_held_ranges
+        || (has_indirect_haz && has_held_spans && prev_l.cs_epoch.load(Ordering::Relaxed) > 0);
+    if check_deferred {
+        let d = prev_l.deferred_ro();
+        if d.fills_own
+            .through
+            .iter()
+            .any(|(s, _)| target_srcs.contains(&(s.buffer.as_raw() as usize)))
+        {
+            return true;
+        }
+        if prev_l.has_gpu_write.load(Ordering::Relaxed)
+            && d.copies.iter().any(|step| {
+                matches!(step, Step::GpuWrite(s, ..) if target_srcs.contains(&(s.buffer.as_raw() as usize)))
+            })
+        {
+            return true;
+        }
+        if has_held_ranges {
+            for &shadow_ptr in d.held_writes.keys() {
+                if let Some(s) = d
+                    .copies_held
+                    .get(&shadow_ptr)
+                    .or_else(|| d.refresh_holds.get(&shadow_ptr))
+                {
+                    if target_srcs.contains(&(s.buffer.as_raw() as usize)) {
+                        return true;
+                    }
+                } else {
+                    // Shadow lives in `fed_held_ptr` or unknown slot: check fed buffer or fail closed.
+                    if crate::heapfeed::card_buffer()
+                        .is_none_or(|(buf, _, _)| target_srcs.contains(&(buf.as_raw() as usize)))
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        if has_indirect_haz {
+            if d.copies_held
+                .values()
+                .chain(d.refresh_holds.values())
+                .any(|s| target_srcs.contains(&(s.buffer.as_raw() as usize)))
+            {
+                return true;
+            }
+            if prev_l.cs_epoch.load(Ordering::Relaxed) > 0 && has_held_spans {
+                for spans in &d.held_spans {
+                    if target_srcs.iter().any(|src| spans.slab_buffers.contains(src))
+                        || spans
+                            .all
+                            .iter()
+                            .any(|s| target_srcs.contains(&(s.buffer.as_raw() as usize)))
+                    {
+                        return true;
+                    }
+                }
+            }
+        } else if d
+            .copies_held
+            .values()
+            .any(|s| s.uploaded() && target_srcs.contains(&(s.buffer.as_raw() as usize)))
+        {
+            return true;
+        }
+    }
+    if has_indirect_haz
+        && fed_held
+        && crate::heapfeed::card_buffer()
+            .is_some_and(|(buf, _, _)| target_srcs.contains(&(buf.as_raw() as usize)))
+    {
+        return true;
+    }
+    false
+}
+
 #[cold]
 #[inline(never)]
 fn collect_hoisted_mdei(
@@ -44920,12 +45050,13 @@ fn collect_hoisted_mdei(
     if let Some(b) = runs[i].mdei_batches() {
         collected.push(b);
     }
+    let mut src_stack = [0usize; 16];
+    let mut src_overflow = Vec::new();
     let mut end_idx = i + 1;
     while end_idx < runs.len() {
         let prev_l = &runs[end_idx - 1];
         let next_l = &runs[end_idx];
-        if prev_l.has_prior_gpu_write()
-            || (late && prev_l.ends_at_write())
+        if (late && prev_l.ends_at_write())
             || prev_l.has_queue_job.load(Ordering::Relaxed)
             || next_l.released()
             || next_l.repeat().again
@@ -44938,6 +45069,26 @@ fn collect_hoisted_mdei(
         if next_l.has_mdei_pre()
             && let Some(b) = next_l.mdei_batches()
         {
+            src_overflow.clear();
+            let n = crate::indirect::collect_unique_mdei_src_raws(
+                &b,
+                &mut src_stack,
+                &mut src_overflow,
+            );
+            let target_srcs = if src_overflow.is_empty() {
+                &src_stack[..n]
+            } else {
+                &src_overflow
+            };
+            // Check EVERY prior list `runs[i..end_idx]` against `next_l`'s exact `src_buf`s:
+            // RT/DSV draw lists that only write textures or unrelated buffers hoist cleanly,
+            // while any prior list writing a gather `src_buf` (or unscoped hazard) breaks fail-closed.
+            if runs[i..end_idx]
+                .iter()
+                .any(|prior| prior_list_may_write_mdei_srcs(prior, target_srcs))
+            {
+                break;
+            }
             collected.push(b);
         }
         end_idx += 1;

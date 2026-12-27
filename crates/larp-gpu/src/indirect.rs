@@ -4025,6 +4025,58 @@ unsafe fn emit_mdei_gather_pre_barriers_pod(
     }
 }
 
+/// Exact producer sync scope for MDEI indirect-argument source buffers (`src_buf`):
+/// RAGE indirect draw/mesh/dispatch argument buffers are populated solely by compute
+/// culling/compaction (`COMPUTE_SHADING`), host/GPU copy (`COPY`), or UAV clear
+/// (`CLEAR_UNORDERED_ACCESS_VIEW`) — never by VS/MS/PS graphics shaders — matching
+/// `barriers::clamp_before`'s `D3D12_DEBUG=1`-clean `exact_clamp` mask and avoiding
+/// mid-3D `SYNC_ALL_SHADING` drains on Direct command lists.
+#[inline(always)]
+pub(crate) const fn mdei_src_sync_before(_is_compute_queue: bool) -> D3D12_BARRIER_SYNC {
+    D3D12_BARRIER_SYNC(
+        D3D12_BARRIER_SYNC_COMPUTE_SHADING.0
+            | D3D12_BARRIER_SYNC_COPY.0
+            | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW.0,
+    )
+}
+
+/// Pure overlap predicate used by `host::collect_hoisted_mdei`: returns `true` iff
+/// hoisting a gather that reads `target_srcs` across a prior writer list is unsafe
+/// (either `unscoped_hazard` is true, or any buffer in `written_bufs` matches a `src_buf`).
+#[inline]
+pub(crate) fn mdei_hoist_src_conflicts(
+    target_srcs: &[usize],
+    written_bufs: &[usize],
+    unscoped_hazard: bool,
+) -> bool {
+    if target_srcs.is_empty() {
+        return false;
+    }
+    if unscoped_hazard {
+        return true;
+    }
+    target_srcs.iter().any(|src| written_bufs.contains(src))
+}
+
+/// Collects deduplicated non-null `src_buf` raw COM pointers from `batches` into
+/// `stack` (falling back to `overflow` only when `> MDEI_INLINE_BARRIER_CAP` unique sources).
+#[inline]
+pub(crate) fn collect_unique_mdei_src_raws(
+    batches: &[MdeiDispatchBatch],
+    stack: &mut [usize; MDEI_INLINE_BARRIER_CAP],
+    overflow: &mut Vec<usize>,
+) -> usize {
+    use windows::core::Interface;
+    collect_unique_buffer_raws(
+        batches
+            .iter()
+            .filter(|b| b.job_count > 0)
+            .map(|b| b.src_buf.as_raw() as usize),
+        stack,
+        overflow,
+    )
+}
+
 pub(crate) fn record_mdei_gather_batches(
     list: &ID3D12GraphicsCommandList,
     list7: &ID3D12GraphicsCommandList7,
@@ -4072,15 +4124,7 @@ fn record_mdei_gather_batches_inner(
         &mut dst_overflow,
     );
     let dst_raws = if dst_overflow.is_empty() { &dst_stack[..dst_n] } else { &dst_overflow };
-    let sync_before = if is_compute_queue {
-        D3D12_BARRIER_SYNC_COMPUTE_SHADING
-            | D3D12_BARRIER_SYNC_COPY
-            | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW
-    } else {
-        D3D12_BARRIER_SYNC_ALL_SHADING
-            | D3D12_BARRIER_SYNC_COPY
-            | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW
-    };
+    let sync_before = mdei_src_sync_before(is_compute_queue);
     let access_before = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS | D3D12_BARRIER_ACCESS_COPY_DEST;
     // SAFETY: open command list; every `src_buf` and `dst_buf` stays alive inside `batches`.
     unsafe {
@@ -4198,15 +4242,7 @@ pub(crate) fn record_mdei_gather_with_chained_clamp(
             .is_some()
     {
         let src_raw = [batch.src_buf.as_raw() as usize];
-        let sync_before = if is_compute_queue {
-            D3D12_BARRIER_SYNC_COMPUTE_SHADING
-                | D3D12_BARRIER_SYNC_COPY
-                | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW
-        } else {
-            D3D12_BARRIER_SYNC_ALL_SHADING
-                | D3D12_BARRIER_SYNC_COPY
-                | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW
-        };
+        let sync_before = mdei_src_sync_before(is_compute_queue);
         let access_before = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS | D3D12_BARRIER_ACCESS_COPY_DEST;
         // SAFETY: open command list; `batch.src_buf` stays alive across the call.
         unsafe {
@@ -4421,15 +4457,7 @@ fn record_mdei_gather_inline_inner(
     // 1. Batched pre-barrier: unique `src_buf`s (producer -> COMPUTE SRV) +
     //    `dst_buf` WAR (`EXECUTE_INDIRECT INDIRECT_ARGUMENT -> COMPUTE UAV`).
     //    Zero heap allocations and zero COM AddRef/Release atomics for <= 16 sources.
-    let sync_before = if is_compute_queue {
-        D3D12_BARRIER_SYNC_COMPUTE_SHADING
-            | D3D12_BARRIER_SYNC_COPY
-            | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW
-    } else {
-        D3D12_BARRIER_SYNC_ALL_SHADING
-            | D3D12_BARRIER_SYNC_COPY
-            | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW
-    };
+    let sync_before = mdei_src_sync_before(is_compute_queue);
     let access_before = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS | D3D12_BARRIER_ACCESS_COPY_DEST;
     let mut pre_barriers = [const { std::mem::MaybeUninit::<D3D12_BUFFER_BARRIER>::uninit() }; MDEI_MAX_INLINE_SRCS + 1];
     let mut pre_n = 0usize;
@@ -5301,15 +5329,7 @@ impl PassGatherBatch {
         if self.jobs.is_empty() {
             return None;
         }
-        let sync_before = if is_compute_queue {
-            D3D12_BARRIER_SYNC_COMPUTE_SHADING
-                | D3D12_BARRIER_SYNC_COPY
-                | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW
-        } else {
-            D3D12_BARRIER_SYNC_ALL_SHADING
-                | D3D12_BARRIER_SYNC_COPY
-                | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW
-        };
+        let sync_before = mdei_src_sync_before(is_compute_queue);
         let access_before = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS | D3D12_BARRIER_ACCESS_COPY_DEST;
 
         let mut pre_barriers = Vec::with_capacity(self.src_bufs.len() + self.dst_bufs.len());
@@ -6443,7 +6463,14 @@ mod tests {
         assert_eq!(plan.pre_barriers[0].role, PassGatherBarrierRole::SrcReadReady);
         assert_eq!(
             plan.pre_barriers[0].sync_before,
-            D3D12_BARRIER_SYNC_ALL_SHADING | D3D12_BARRIER_SYNC_COPY | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW
+            D3D12_BARRIER_SYNC_COMPUTE_SHADING
+                | D3D12_BARRIER_SYNC_COPY
+                | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW
+        );
+        assert_eq!(
+            plan.pre_barriers[0].sync_before.0 & D3D12_BARRIER_SYNC_ALL_SHADING.0,
+            0,
+            "Direct MDEI gather pre-barrier must not drain unrelated VS/MS/PS waves with SYNC_ALL_SHADING"
         );
         assert_eq!(plan.pre_barriers[0].sync_after, D3D12_BARRIER_SYNC_COMPUTE_SHADING);
         assert_eq!(plan.pre_barriers[0].access_after, D3D12_BARRIER_ACCESS_SHADER_RESOURCE);
@@ -6467,6 +6494,14 @@ mod tests {
         let cmp_plan = batch.build_plan(true).expect("compute plan");
         assert_eq!(cmp_plan.pre_barriers[0].sync_before.0 & D3D12_BARRIER_SYNC_ALL_SHADING.0, 0);
         assert_ne!(cmp_plan.pre_barriers[0].sync_before.0 & D3D12_BARRIER_SYNC_COMPUTE_SHADING.0, 0);
+        assert_eq!(mdei_src_sync_before(false), mdei_src_sync_before(true));
+        assert_eq!(
+            mdei_src_sync_before(false).0
+                & (D3D12_BARRIER_SYNC_ALL_SHADING.0
+                    | D3D12_BARRIER_SYNC_PIXEL_SHADING.0
+                    | D3D12_BARRIER_SYNC_VERTEX_SHADING.0),
+            0
+        );
 
         // Verify packed 5-dword job headers match MDEI_GATHER_SOURCE layout `[dst_dw, src_dw, pre_dw, pre_len, arg_len]`.
         let j0 = plan.dispatches[0].jobs_offset_dw as usize;
@@ -6476,6 +6511,20 @@ mod tests {
         assert_eq!(&plan.upload_words[j4..j4 + 5], &[64, 256, 8, 3, 5]);
         assert_eq!(&plan.upload_words[0..p1.len()], &p1);
         assert_eq!(&plan.upload_words[p1.len()..p1.len() + p2.len()], &p2[..]);
+    }
+
+    #[test]
+    fn mdei_hoist_src_conflicts_allows_disjoint_rt_draws_and_breaks_on_src_overlap() {
+        // Pure RT/DSV draw list with UAV texture writes (no written buffers) hoists safely.
+        assert!(!mdei_hoist_src_conflicts(&[0x1000, 0x2000], &[], false));
+        // Prior list writing an unrelated buffer `0x3000` hoists `0x1000`/`0x2000` safely.
+        assert!(!mdei_hoist_src_conflicts(&[0x1000, 0x2000], &[0x3000, 0x4000], false));
+        // Exact `src_buf` overlap fails closed and breaks hoisting.
+        assert!(mdei_hoist_src_conflicts(&[0x1000, 0x2000], &[0x3000, 0x2000], false));
+        // Unscoped hazard (RT write / SER / bindless compute) fails closed when target has srcs.
+        assert!(mdei_hoist_src_conflicts(&[0x1000], &[], true));
+        // Empty target_srcs (list without MDEI gather) never conflicts.
+        assert!(!mdei_hoist_src_conflicts(&[], &[0x1000], true));
     }
 
     #[test]

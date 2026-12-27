@@ -127,7 +127,7 @@ pub(crate) const SYNC_PIXEL_SHADING: u32 = D3D12_BARRIER_SYNC_PIXEL_SHADING.0 as
 const SYNC_DEPTH_STENCIL: u32 = 0x20;
 const SYNC_RENDER_TARGET: u32 = 0x40;
 pub(crate) const SYNC_COMPUTE_SHADING: u32 = 0x80;
-const SYNC_RAYTRACING: u32 = 0x100;
+pub(crate) const SYNC_RAYTRACING: u32 = 0x100;
 pub(crate) const SYNC_COPY: u32 = 0x200;
 const SYNC_RESOLVE: u32 = D3D12_BARRIER_SYNC_RESOLVE.0 as u32;
 pub(crate) const SYNC_EXECUTE_INDIRECT: u32 = 0x800;
@@ -2713,17 +2713,49 @@ pub(crate) fn read_bridge(
     read_bridge_raw(texture.as_raw(), index, actual, expected, before)
 }
 
+/// Exact spec-complete read-only sync scope for `LAYOUT_GENERIC_READ` (`ALL_SHADING | COPY`)
+/// and `LAYOUT_DIRECT_GENERIC_READ` (`ALL_SHADING | DEPTH_STENCIL | COPY`), adding
+/// `SYNC_RAYTRACING` when RT is active so `read_bridge_raw` never emits blanket `SYNC_ALL`.
+#[inline(always)]
+const fn generic_read_layout_sync(layout: u32, rt: bool) -> u32 {
+    let rt_bit = if rt { SYNC_RAYTRACING } else { 0 };
+    if layout == LAYOUT_DIRECT_GENERIC_READ {
+        SYNC_ALL_SHADING | SYNC_DEPTH_STENCIL | SYNC_COPY | rt_bit
+    } else {
+        SYNC_ALL_SHADING | SYNC_COPY | rt_bit
+    }
+}
+
 fn read_bridge_raw(
     resource: *mut core::ffi::c_void,
     index: u32,
     actual: u32,
     expected: u32,
-    (sync, access): (u32, u32),
+    before: (u32, u32),
 ) -> Option<Texture> {
-    let (sync, access) = if sync == SYNC_NONE { (SYNC_ALL, ACCESS_COMMON) } else { (sync, access) };
-    (actual != expected && generic_read(actual) && generic_read(expected)).then(|| Texture {
-        sync: [SYNC_ALL, sync],
-        access: [ACCESS_COMMON, access],
+    read_bridge_raw_with_rt(resource, index, actual, expected, before, crate::rt::active())
+}
+
+fn read_bridge_raw_with_rt(
+    resource: *mut core::ffi::c_void,
+    index: u32,
+    actual: u32,
+    expected: u32,
+    (sync, access): (u32, u32),
+    rt: bool,
+) -> Option<Texture> {
+    if actual == expected || !generic_read(actual) || !generic_read(expected) {
+        return None;
+    }
+    let before_sync = generic_read_layout_sync(actual, rt);
+    let (after_sync, after_access) = if sync == SYNC_NONE {
+        (generic_read_layout_sync(expected, rt), ACCESS_COMMON)
+    } else {
+        (sync, access)
+    };
+    Some(Texture {
+        sync: [before_sync, after_sync],
+        access: [ACCESS_COMMON, after_access],
         layout: [actual, expected],
         resource,
         sub: [index, 0, 0, 0, 0, 0],
@@ -3075,7 +3107,8 @@ fn bracket_copy_with(
     #[cfg(feature = "diagnostics")]
     stats::add(stats::BRACKETS, there.len() as u64);
     if !there.is_empty() {
-        graph::bump_cross_list_epoch();
+        use windows::core::Interface;
+        graph::invalidate_cross_list_resource_entries(texture.texture.as_raw() as usize);
     }
     (there, back)
 }
@@ -3165,7 +3198,8 @@ pub(crate) fn bracket(texture: &crate::resource::HostTexture, access: u32) -> (V
     #[cfg(feature = "diagnostics")]
     stats::add(stats::BRACKETS, there.len() as u64);
     if !there.is_empty() {
-        graph::bump_cross_list_epoch();
+        use windows::core::Interface;
+        graph::invalidate_cross_list_resource_entries(texture.texture.as_raw() as usize);
     }
     (there, back)
 }
@@ -3392,7 +3426,19 @@ pub(crate) fn record_legacy_transitions(
         .collect();
     // SAFETY: valid open command list and borrowed live textures currently in `before` state.
     unsafe { list.ResourceBarrier(&barriers) };
-    graph::bump_cross_list_epoch();
+    {
+        use windows::core::Interface;
+        let mut stack = [0usize; 16];
+        if textures.len() <= stack.len() {
+            for (slot, &tex) in stack.iter_mut().zip(textures.iter()) {
+                *slot = tex.as_raw() as usize;
+            }
+            graph::invalidate_cross_list_resources_entries(&stack[..textures.len()]);
+        } else {
+            let raws: Vec<usize> = textures.iter().map(|&tex| tex.as_raw() as usize).collect();
+            graph::invalidate_cross_list_resources_entries(&raws);
+        }
+    }
 }
 
 /// Maps a legacy `D3D12_RESOURCE_STATES` mask to an Enhanced Barrier
@@ -14811,15 +14857,45 @@ mod device_copy_source_tests {
         assert!(generic_read(LAYOUT_GENERIC_READ));
         assert!(generic_read(LAYOUT_DIRECT_GENERIC_READ));
         assert!(!generic_read(LAYOUT_SHADER_RESOURCE));
-        let bridge = read_bridge_raw(
+        let bridge = super::read_bridge_raw_with_rt(
             0x300 as *mut core::ffi::c_void,
             1,
             LAYOUT_DIRECT_GENERIC_READ,
             LAYOUT_GENERIC_READ,
             (SYNC_NONE, 0),
+            false,
         )
         .expect("distinct generic read layouts bridge");
-        assert_eq!((bridge.sync, bridge.access), ([SYNC_ALL; 2], [ACCESS_COMMON; 2]));
+        assert_eq!(
+            bridge.sync,
+            [
+                SYNC_ALL_SHADING | SYNC_DEPTH_STENCIL | super::SYNC_COPY,
+                SYNC_ALL_SHADING | super::SYNC_COPY,
+            ]
+        );
+        assert_eq!(bridge.access, [ACCESS_COMMON; 2]);
+        assert_eq!(bridge.sync[0] & SYNC_ALL, 0);
+        assert_eq!(bridge.sync[1] & SYNC_ALL, 0);
+        assert!(super::pair_legal(bridge.sync[0], bridge.access[0], bridge.layout[0]));
+        assert!(super::pair_legal(bridge.sync[1], bridge.access[1], bridge.layout[1]));
+        let bridge_rt = super::read_bridge_raw_with_rt(
+            0x300 as *mut core::ffi::c_void,
+            1,
+            LAYOUT_GENERIC_READ,
+            LAYOUT_DIRECT_GENERIC_READ,
+            (SYNC_PIXEL_SHADING, ACCESS_SHADER_RESOURCE),
+            true,
+        )
+        .expect("generic -> direct generic read bridge with RT");
+        assert_eq!(
+            bridge_rt.sync,
+            [
+                SYNC_ALL_SHADING | super::SYNC_COPY | super::SYNC_RAYTRACING,
+                SYNC_PIXEL_SHADING,
+            ]
+        );
+        assert!(super::pair_legal(bridge_rt.sync[0], bridge_rt.access[0], bridge_rt.layout[0]));
+        assert!(super::pair_legal(bridge_rt.sync[1], bridge_rt.access[1], bridge_rt.layout[1]));
         assert_eq!(bridge.sub, [1, 0, 0, 0, 0, 0]);
         assert!(
             read_bridge_raw(
