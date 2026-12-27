@@ -1248,6 +1248,13 @@ impl Pending {
             super::deep::subsume(&mut self.globals);
         }
         if !self.is_empty() {
+            if super::graph::on() && super::graph::rg_cross_list_on() {
+                super::graph::handoff_inline_textures(
+                    is_compute,
+                    &self.globals,
+                    &mut self.textures,
+                );
+            }
             super::record_in_place(
                 list,
                 is_compute,
@@ -1255,9 +1262,6 @@ impl Pending {
                 &mut self.buffers,
                 &mut self.textures,
             );
-            if super::graph::on() && super::graph::rg_cross_list_on() {
-                super::graph::observe_inline_textures(is_compute, &self.globals, &self.textures);
-            }
             if self.calls > 1 {
                 count(C_COALESCED, u64::from(self.calls - 1));
             }
@@ -1624,7 +1628,6 @@ pub(crate) fn push_textures(list: &HostList, textures: &[Texture]) -> bool {
     if s.chain.load(Relaxed) != 0 {
         s.chain.store(0, Relaxed);
     }
-    let held_rt = super::rtpar::take_held(list, s.has_raytracing());
     let mut p = s.pending.lock();
     s.clear_res_chains_locked(&mut p);
     p.record_conflicting_splits(list, &[], textures, &[]);
@@ -1638,10 +1641,6 @@ pub(crate) fn push_textures(list: &HostList, textures: &[Texture]) -> bool {
     );
     if s.has_deferred_gfx.load(Relaxed) && !p.has_deferred_gfx() {
         s.has_deferred_gfx.store(false, Release);
-    }
-    if let Some(rt_g) = held_rt {
-        p.copy_after = false;
-        p.push(&[rt_g], &[], &[]);
     }
     if !p.try_merge_incoming(&[], &[], textures) {
         if !p.is_empty() {
@@ -2205,7 +2204,12 @@ pub(super) fn title_with_spans(
     }
     let s = &list.loom;
     let has_rt = s.has_raytracing.load(Acquire);
-    let held_rt = if super::graph::on() {
+    // Pure texture-only barriers cannot observe/modify RTAS, `_pool`, or `post_bufs`:
+    // leave any held `rtpar` barrier open so back-to-back TLAS/BLAS builds can overlap
+    // until a draw, dispatch, copy, close, global barrier, or buffer barrier arrives.
+    let held_rt = if !side_effects && kept.is_empty() && buffers.is_empty() {
+        None
+    } else if super::graph::on() {
         super::rtpar::take_held(list, has_rt)
     } else {
         super::rtpar::settle(list);

@@ -98,6 +98,13 @@ struct Held {
     syncs: [u32; 2],
     /// Number of consecutive BLAS calls absorbed into the current held super-batch wave.
     super_batch_builds: usize,
+    /// True when any held build call recorded compute writes to `_pool` (requiring
+    /// `SYNC_COMPUTE_SHADING` before and `ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE` +
+    /// `SYNC_COPY` after).
+    has_writes: bool,
+    /// True when any held build call wrote non-staged compaction-size buffers that may
+    /// later be read via `CopyBufferRegion` (`SYNC_COPY` + `ACCESS_COPY_SOURCE`).
+    has_post_copy: bool,
 }
 
 /// Outcome of [`prepare`] for an incoming RT build call.
@@ -126,33 +133,60 @@ static C: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 /// Builds the raw pre-narrowing post-build RTAS global barrier while keeping
 /// `SYNC_ALL` strictly normalized (never OR-ing `SYNC_ALL` with narrower bits).
 #[inline]
-fn raw_post_global(syncs: [u32; 2], is_compute_list: bool) -> Global {
+fn raw_post_global_for(
+    syncs: [u32; 2],
+    is_compute_list: bool,
+    has_writes: bool,
+    has_post_copy: bool,
+    include_copy_rtas_before: bool,
+    has_dispatch_rays: bool,
+) -> Global {
+    let needs_copy = has_writes || has_post_copy;
     let before = if (syncs[0] & SYNC_ALL) != 0 {
         SYNC_ALL
     } else {
-        syncs[0] | SYNC_BUILD_RTAS | SYNC_COPY_RTAS | SYNC_COMPUTE_SHADING
+        syncs[0]
+            | SYNC_BUILD_RTAS
+            | if include_copy_rtas_before { SYNC_COPY_RTAS } else { 0 }
+            | if has_writes { SYNC_COMPUTE_SHADING } else { 0 }
     };
     let after = if (syncs[1] & SYNC_ALL) != 0 {
         SYNC_ALL
     } else {
         let shading = if is_compute_list {
             SYNC_COMPUTE_SHADING | SYNC_RAYTRACING
-        } else {
+        } else if has_dispatch_rays {
             SYNC_ALL_SHADING | SYNC_RAYTRACING
+        } else {
+            // `SYNC_ALL_SHADING` already covers `VS/PS/CS/RayQuery/DispatchRays` on Direct lists.
+            SYNC_ALL_SHADING
         };
-        let mut a = syncs[1] | shading | SYNC_BUILD_RTAS | SYNC_COPY_RTAS | SYNC_COPY;
+        let mut a = syncs[1] | shading | SYNC_BUILD_RTAS | SYNC_COPY_RTAS;
+        if needs_copy {
+            a |= SYNC_COPY;
+        }
         if is_compute_list {
             a &= !SYNC_ALL_SHADING;
         }
         a
     };
+    let mut access_after = ACCESS_RTAS_READ | ACCESS_UNORDERED_ACCESS;
+    if has_writes {
+        access_after |= ACCESS_SHADER_RESOURCE;
+    }
+    if needs_copy {
+        access_after |= ACCESS_COPY_SOURCE;
+    }
     Global {
         sync: [before, after],
-        access: [
-            ACCESS_RTAS_WRITE | ACCESS_UNORDERED_ACCESS,
-            ACCESS_RTAS_READ | ACCESS_SHADER_RESOURCE | ACCESS_UNORDERED_ACCESS | ACCESS_COPY_SOURCE,
-        ],
+        access: [ACCESS_RTAS_WRITE | ACCESS_UNORDERED_ACCESS, access_after],
     }
+}
+
+#[cfg(test)]
+#[inline]
+fn raw_post_global(syncs: [u32; 2], is_compute_list: bool) -> Global {
+    raw_post_global_for(syncs, is_compute_list, true, true, true, true)
 }
 
 /// Scoped enhanced global barrier emitted when a held RT build batch settles
@@ -166,6 +200,7 @@ fn raw_post_global(syncs: [u32; 2], is_compute_list: bool) -> Global {
 /// updates. On a Compute list (`is_compute_list`), `SYNC_ALL_SHADING` is stripped and
 /// `SYNC_COMPUTE_SHADING | SYNC_RAYTRACING | SYNC_BUILD_RTAS | SYNC_COPY_RTAS` is
 /// always preserved (Wave B `4dae749`).
+#[cfg(test)]
 pub(crate) fn post_global(syncs: [u32; 2], is_compute_list: bool) -> Global {
     let raw = raw_post_global(syncs, is_compute_list);
     if super::graph::on() {
@@ -395,19 +430,27 @@ fn decide(held: Option<(bool, &[(u64, u64)])>, top: bool, ranges: &[(u64, u64)],
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 #[inline]
-fn settled_global(
+fn settled_global_for(
     syncs: [u32; 2],
     held_top: bool,
     is_compute: bool,
     next_is_tlas_build_only: bool,
     has_dispatch_rays: bool,
     graph_on: bool,
+    has_writes: bool,
+    has_post_copy: bool,
+    include_copy_rtas_before: bool,
 ) -> Global {
-    if graph_on && held_top && !next_is_tlas_build_only && has_dispatch_rays {
-        return post_global(syncs, is_compute);
-    }
-    let raw = raw_post_global(syncs, is_compute);
+    let raw = raw_post_global_for(
+        syncs,
+        is_compute,
+        has_writes,
+        has_post_copy,
+        include_copy_rtas_before,
+        has_dispatch_rays,
+    );
     if graph_on {
         super::graph::narrow_rtas_sync(
             raw,
@@ -419,6 +462,29 @@ fn settled_global(
     } else {
         raw
     }
+}
+
+#[cfg(test)]
+#[inline]
+fn settled_global(
+    syncs: [u32; 2],
+    held_top: bool,
+    is_compute: bool,
+    next_is_tlas_build_only: bool,
+    has_dispatch_rays: bool,
+    graph_on: bool,
+) -> Global {
+    settled_global_for(
+        syncs,
+        held_top,
+        is_compute,
+        next_is_tlas_build_only,
+        has_dispatch_rays,
+        graph_on,
+        true,
+        true,
+        true,
+    )
 }
 
 /// Called right before recording an RT build call's builds (after its input passes).
@@ -452,9 +518,11 @@ pub(crate) fn prepare(list: &HostList, ranges: &[(u64, u64)], top: bool) -> Prep
                 }
                 (prep, None)
             } else {
-                let info = (h.top, h.syncs);
+                let info = (h.top, h.syncs, h.has_writes, h.has_post_copy);
                 h.ranges.clear();
                 h.super_batch_builds = 0;
+                h.has_writes = false;
+                h.has_post_copy = false;
                 s.held.store(false, Release);
                 (prep, Some(info))
             }
@@ -470,16 +538,19 @@ pub(crate) fn prepare(list: &HostList, ranges: &[(u64, u64)], top: bool) -> Prep
         Prep::Ranges => C_RANGES,
     };
     C[i].fetch_add(1, Relaxed);
-    if let Some((held_top, syncs)) = settle_info {
+    if let Some((held_top, syncs, has_writes, has_post_copy)) = settle_info {
         let is_compute = list.alloc_kind() == crate::allocators::COMPUTE;
         let next_is_tlas_build_only = prep == Prep::Level && !held_top && top;
-        let g = settled_global(
+        let g = settled_global_for(
             syncs,
             held_top,
             is_compute,
             next_is_tlas_build_only,
             list.loom.has_raytracing(),
             super::graph::on(),
+            has_writes,
+            has_post_copy,
+            false,
         );
         super::record_for_list(list, &[g], &[], &[]);
         C[C_SETTLED].fetch_add(1, Relaxed);
@@ -488,7 +559,16 @@ pub(crate) fn prepare(list: &HostList, ranges: &[(u64, u64)], top: bool) -> Prep
 }
 
 /// Holds the post-build barrier for a call of level `top` writing `ranges` on `list`.
-pub(crate) fn defer(list: &HostList, ranges: &[(u64, u64)], top: bool, syncs: [u32; 2]) {
+/// `has_writes` tracks `_pool` compute writes; `has_post_copy` tracks non-staged
+/// compaction-size buffers that may be copied via `SYNC_COPY`/`ACCESS_COPY_SOURCE`.
+pub(crate) fn defer(
+    list: &HostList,
+    ranges: &[(u64, u64)],
+    top: bool,
+    syncs: [u32; 2],
+    has_writes: bool,
+    has_post_copy: bool,
+) {
     list.loom.mark_rt_producers_dirty();
     let s = &list.loom.rt;
     let use_sorted = sorted_rt();
@@ -496,6 +576,8 @@ pub(crate) fn defer(list: &HostList, ranges: &[(u64, u64)], top: bool, syncs: [u
     if s.held.load(Relaxed) {
         // Overlapped call: ranges were already merged in `prepare`.
         h.syncs = [h.syncs[0] | syncs[0], h.syncs[1] | syncs[1]];
+        h.has_writes |= has_writes;
+        h.has_post_copy |= has_post_copy;
     } else {
         h.top = top;
         h.ranges.clear();
@@ -506,6 +588,8 @@ pub(crate) fn defer(list: &HostList, ranges: &[(u64, u64)], top: bool, syncs: [u
         }
         h.syncs = syncs;
         h.super_batch_builds = usize::from(!top);
+        h.has_writes = has_writes;
+        h.has_post_copy = has_post_copy;
         s.held.store(true, Release);
     }
 }
@@ -524,18 +608,31 @@ pub(super) fn take_held(list: &HostList, has_dispatch_rays: bool) -> Option<Glob
 #[cold]
 fn take_held_slow(list: &HostList, has_dispatch_rays: bool) -> Option<Global> {
     let s = &list.loom.rt;
-    let (held_top, syncs) = {
+    let (held_top, syncs, has_writes, has_post_copy) = {
         let mut h = s.inner.lock().unwrap_or_else(|e| e.into_inner());
         if !s.held.swap(false, AcqRel) {
             return None;
         }
         h.ranges.clear();
         h.super_batch_builds = 0;
-        (h.top, h.syncs)
+        let out = (h.top, h.syncs, h.has_writes, h.has_post_copy);
+        h.has_writes = false;
+        h.has_post_copy = false;
+        out
     };
     let is_compute = list.alloc_kind() == crate::allocators::COMPUTE;
     C[C_SETTLED].fetch_add(1, Relaxed);
-    Some(settled_global(syncs, held_top, is_compute, false, has_dispatch_rays, super::graph::on()))
+    Some(settled_global_for(
+        syncs,
+        held_top,
+        is_compute,
+        false,
+        has_dispatch_rays,
+        super::graph::on(),
+        has_writes,
+        has_post_copy,
+        false,
+    ))
 }
 
 /// Emits any held post-build RT barrier on `list`. Returns `true` if a barrier was recorded.
@@ -565,6 +662,8 @@ pub(crate) fn opened(list: &HostList) {
         let mut h = s.inner.lock().unwrap_or_else(|e| e.into_inner());
         h.ranges.clear();
         h.super_batch_builds = 0;
+        h.has_writes = false;
+        h.has_post_copy = false;
     }
 }
 
@@ -717,6 +816,45 @@ mod tests {
         let tlas_dr = settled_global(syncs, true, false, false, true, true);
         assert_ne!(tlas_dr.sync[1] & SYNC_ALL_SHADING, 0);
         assert_ne!(tlas_dr.sync[1] & super::super::SYNC_RAYTRACING, 0);
+
+        // Pure TLAS/BLAS settle (`has_writes=false, has_post_copy=false`) strips
+        // SYNC_COPY, ACCESS_COPY_SOURCE, ACCESS_SHADER_RESOURCE, SYNC_COMPUTE_SHADING (before),
+        // and SYNC_COPY_RTAS (before) — even when DispatchRays is active — while keeping
+        // RTAS_WRITE | UAV -> RTAS_READ | UAV legal.
+        let tlas_pure = settled_global_for(
+            [SYNC_BUILD_RTAS, SYNC_ALL_SHADING | SYNC_BUILD_RTAS],
+            true,
+            false,
+            false,
+            true,
+            true,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(tlas_pure.sync[0], SYNC_BUILD_RTAS);
+        assert_eq!(tlas_pure.sync[1] & SYNC_COPY, 0);
+        assert_ne!(tlas_pure.sync[1] & SYNC_ALL_SHADING, 0);
+        assert_ne!(tlas_pure.sync[1] & SYNC_RAYTRACING, 0);
+        assert_eq!(tlas_pure.access[0], ACCESS_RTAS_WRITE | ACCESS_UNORDERED_ACCESS);
+        assert_eq!(tlas_pure.access[1], ACCESS_RTAS_READ | ACCESS_UNORDERED_ACCESS);
+
+        let blas_compute_pure = settled_global_for(
+            [SYNC_BUILD_RTAS, SYNC_COMPUTE_SHADING | SYNC_RAYTRACING | SYNC_BUILD_RTAS],
+            false,
+            true,
+            false,
+            false,
+            true,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(blas_compute_pure.sync[0], SYNC_BUILD_RTAS);
+        assert_eq!(blas_compute_pure.sync[1] & (SYNC_ALL_SHADING | SYNC_COPY), 0);
+        assert_ne!(blas_compute_pure.sync[1] & SYNC_COMPUTE_SHADING, 0);
+        assert_ne!(blas_compute_pure.sync[1] & SYNC_RAYTRACING, 0);
+        assert_eq!(blas_compute_pure.access[1], ACCESS_RTAS_READ | ACCESS_UNORDERED_ACCESS);
     }
 
     #[test]

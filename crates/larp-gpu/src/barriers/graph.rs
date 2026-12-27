@@ -131,16 +131,23 @@ pub(super) const fn split_after_allowed(t: &Texture, allow_rt_dsv_all_shading: b
             && t.access[0] != ACCESS_COMMON
             && t.access[0] != ACCESS_NO_ACCESS
             && (t.access[0] & !(ACCESS_DEPTH_STENCIL_WRITE | ACCESS_DEPTH_STENCIL_READ)) == 0);
-    let srv_consumer = matches!(
-        t.layout[1],
-        LAYOUT_SHADER_RESOURCE
-            | LAYOUT_DIRECT_SHADER_RESOURCE
-            | LAYOUT_GENERIC_READ
-            | LAYOUT_DIRECT_GENERIC_READ
-    ) && t.access[1] != ACCESS_COMMON
+    let is_gen_read = matches!(t.layout[1], LAYOUT_GENERIC_READ | LAYOUT_DIRECT_GENERIC_READ);
+    let srv_layout = is_gen_read
+        || matches!(t.layout[1], LAYOUT_SHADER_RESOURCE | LAYOUT_DIRECT_SHADER_RESOURCE);
+    let allowed_srv_access = ACCESS_SHADER_RESOURCE
+        | ACCESS_DEPTH_STENCIL_READ
+        | if is_gen_read { ACCESS_COPY_SOURCE } else { 0 };
+    let srv_consumer = srv_layout
+        && t.access[1] != ACCESS_COMMON
         && t.access[1] != ACCESS_NO_ACCESS
-        && (t.access[1] & !(ACCESS_SHADER_RESOURCE | ACCESS_DEPTH_STENCIL_READ)) == 0;
-    rt_dsv_producer && srv_consumer && (s1 & !SPLIT_SHADING_AFTER) == 0
+        && (t.access[1] & !allowed_srv_access) == 0;
+    let allowed_after_sync = SPLIT_SHADING_AFTER
+        | if is_gen_read && (t.access[1] & ACCESS_COPY_SOURCE) != 0 {
+            SYNC_COPY
+        } else {
+            0
+        };
+    rt_dsv_producer && srv_consumer && (s1 & !allowed_after_sync) == 0
 }
 
 /// Stage-complete writer sync scope persisted across list boundaries for exclusive-write
@@ -165,7 +172,8 @@ const fn cross_list_safe_write_sync(
             if is_compute {
                 SYNC_COMPUTE_SHADING | SYNC_CLEAR_UAV | rt
             } else {
-                SYNC_ALL_SHADING | SYNC_CLEAR_UAV | rt
+                // `SYNC_ALL_SHADING` already expands to include `SYNC_RAYTRACING`.
+                SYNC_ALL_SHADING | SYNC_CLEAR_UAV
             }
         }
         LAYOUT_COMPUTE_UNORDERED_ACCESS => SYNC_COMPUTE_SHADING | SYNC_CLEAR_UAV | rt,
@@ -1254,9 +1262,6 @@ fn narrow_texture_side_slow(
             if (access & ACCESS_DEPTH_STENCIL_READ) != 0 {
                 exact_sync |= SYNC_DEPTH_STENCIL;
             }
-            if (sync & (SYNC_COPY | SYNC_ALL)) != 0 {
-                exact_sync |= SYNC_COPY;
-            }
             let new_sync = intersect_sync(sync, exact_sync);
             if !sync_equiv(new_sync, sync) {
                 return (new_sync, access, true);
@@ -2158,30 +2163,42 @@ pub(crate) fn invalidate_cross_list_resources_entries(resources: &[usize]) {
     }
 }
 
-/// Feeds inline `loom` final texture states into [`CROSS_LIST_STATE`] with zero
-/// worker-thread lock contention (`try_lock()`) and zero `id=1334` risk:
-/// - `handoff_batch` NEVER rewrites `layout[0]`/`layout[1]`, and only narrows cold
-///   `SYNC_ALL` when `prev.layout == t.layout[0]` using stage-complete
-///   [`cross_list_safe_write_sync`] (`RENDER_TARGET`, `DEPTH_STENCIL_WRITE`,
-///   `COPY_DEST`, `RESOLVE_DEST`, `UNORDERED_ACCESS`).
+/// Narrows and observes inline `loom` texture batches through [`CROSS_LIST_STATE`]
+/// strictly before `record_in_place` with zero worker-thread lock contention
+/// (`try_lock()`, fail-closed on contention) and zero `id=1334`/`id=1331` risk:
+/// - NEVER rewrites `layout[0]`/`layout[1]`, and never narrows `ACCESS_NO_ACCESS`,
+///   `SYNC_NONE`, `SYNC_SPLIT`, discards, or compute-queue layouts.
+/// - Narrows only exclusive-write producers whose stage-complete sync scope is
+///   strictly narrower than `t.sync[0]`, queue-legal, and passes [`super::pair_legal`].
 /// - Non-write / `UNDEFINED` / `SYNC_SPLIT` / discard transitions evict any prior
 ///   tracked entry for `(res, sub)` so stale entries never linger.
-pub(super) fn observe_inline_textures(
+pub(super) fn handoff_inline_textures(
     is_compute: bool,
     globals: &[Global],
-    textures: &[Texture],
+    textures: &mut [Texture],
 ) {
+    const TEX_GLOBAL_ACCESS: u32 = ACCESS_RENDER_TARGET
+        | ACCESS_DEPTH_STENCIL_WRITE
+        | ACCESS_DEPTH_STENCIL_READ
+        | ACCESS_UNORDERED_ACCESS
+        | ACCESS_COPY_DEST
+        | ACCESS_RESOLVE_DEST;
+
     if !on() || !rg_cross_list_on() || (globals.is_empty() && textures.is_empty()) {
         return;
     }
-    let full_global = globals.iter().any(|g| {
-        (g.sync[0] & SYNC_ALL) != 0
-            || (g.sync[1] & SYNC_ALL) != 0
-            || g.access[0] == ACCESS_COMMON
-            || g.access[1] == ACCESS_COMMON
-    });
-    if !full_global && textures.is_empty() {
-        return;
+    if textures.is_empty() {
+        if !CROSS_LIST_NONEMPTY.load(Acquire) {
+            return;
+        }
+        let touches_tex = globals.iter().any(|g| {
+            g.access[0] == ACCESS_COMMON
+                || g.access[1] == ACCESS_COMMON
+                || ((g.access[0] | g.access[1]) & TEX_GLOBAL_ACCESS) != 0
+        });
+        if !touches_tex {
+            return;
+        }
     }
     let Ok(mut guard) = CROSS_LIST_STATE.try_lock() else {
         return;
@@ -2191,8 +2208,11 @@ pub(super) fn observe_inline_textures(
     let rt_active = crate::rt::active();
     let xstate = guard.get_or_insert_with(CrossListResourceState::default);
     xstate.sync_epoch(epoch);
-    xstate.observe_inline_batch(frame, is_compute, rt_active, globals, textures);
+    let narrowed = xstate.handoff_inline_batch(frame, is_compute, rt_active, globals, textures);
     CROSS_LIST_NONEMPTY.store(!xstate.entries.is_empty(), Release);
+    if narrowed > 0 {
+        count(C_RG_CROSS_LIST_NARROWED, narrowed);
+    }
 }
 
 /// Immediately clears all persisted cross-list state (e.g. swapchain/present/DLSS boundary).
@@ -2276,9 +2296,248 @@ impl CrossListResourceState {
         }
     }
 
+    /// Applies global barrier invalidations without wiping unrelated texture entries
+    /// on explicit-access buffer/RTAS/UAV global barriers (even when sync carries `SYNC_ALL`).
+    /// Returns `true` when an opaque `ACCESS_COMMON` global forces a full clear.
+    fn apply_global_invalidations(&mut self, globals: &[Global]) -> bool {
+        if globals.is_empty() {
+            return false;
+        }
+        let full_global = globals
+            .iter()
+            .any(|g| g.access[0] == ACCESS_COMMON || g.access[1] == ACCESS_COMMON);
+        if full_global {
+            // Opaque ACCESS_COMMON global resets per-resource producer knowledge.
+            self.entries.clear();
+            self.generation = self.generation.wrapping_add(1).max(1);
+            return true;
+        }
+        // Scoped global barriers (e.g. buffer-only, RTAS-only, or compute UAV-only)
+        // only invalidate tracked texture producers overlapping the barrier's access mask.
+        let mut global_access = 0u32;
+        for g in globals {
+            if g.access[0] != ACCESS_NO_ACCESS {
+                global_access |= g.access[0];
+            }
+            if g.access[1] != ACCESS_NO_ACCESS {
+                global_access |= g.access[1];
+            }
+        }
+        if global_access != 0 {
+            let before = self.entries.len();
+            self.entries.retain(|_, v| (v.access_after & global_access) == 0);
+            if self.entries.len() != before {
+                self.generation = self.generation.wrapping_add(1).max(1);
+            }
+        }
+        false
+    }
+
+    #[inline]
+    fn is_compute_only_illegal_layout(layout: u32) -> bool {
+        matches!(
+            layout,
+            LAYOUT_RENDER_TARGET | LAYOUT_DEPTH_STENCIL_WRITE | LAYOUT_RESOLVE_DEST
+        )
+    }
+
+    #[inline]
+    fn is_uav_layout(layout: u32) -> bool {
+        matches!(
+            layout,
+            LAYOUT_UNORDERED_ACCESS
+                | LAYOUT_DIRECT_UNORDERED_ACCESS
+                | LAYOUT_COMPUTE_UNORDERED_ACCESS
+        )
+    }
+
+    fn narrow_tex_from_prev(
+        t: &mut Texture,
+        prev: CrossListEntry,
+        live_span: Span,
+        frame: u64,
+        is_compute: bool,
+        rt_active: bool,
+        no_intervening_work: bool,
+    ) -> bool {
+        const EXCLUSIVE_WRITE_ACCESS: u32 = ACCESS_RENDER_TARGET
+            | ACCESS_DEPTH_STENCIL_WRITE
+            | ACCESS_UNORDERED_ACCESS
+            | ACCESS_COPY_DEST
+            | ACCESS_RESOLVE_DEST;
+        const COMPUTE_LEGAL_SYNC: u32 = SYNC_COMPUTE_SHADING
+            | SYNC_RAYTRACING
+            | SYNC_COPY
+            | SYNC_EXECUTE_INDIRECT
+            | SYNC_CLEAR_UAV
+            | SYNC_BUILD_RTAS
+            | SYNC_COPY_RTAS;
+
+        if !no_intervening_work
+            || prev.span != live_span
+            || prev.generation == 0
+            || prev.frame != frame
+            || prev.is_compute != is_compute
+            || has_split(t.sync)
+            || t.flags != 0
+            || t.discards_contents()
+            || t.sync[0] == SYNC_NONE
+            || t.layout[0] == LAYOUT_UNDEFINED
+            || t.access[0] == ACCESS_NO_ACCESS
+            || is_compute_queue_layout(t.layout[0])
+            || (is_compute && Self::is_compute_only_illegal_layout(t.layout[0]))
+            || prev.layout != t.layout[0]
+            || (prev.access_after & EXCLUSIVE_WRITE_ACCESS) == 0
+            || (prev.access_after & !(EXCLUSIVE_WRITE_ACCESS | ACCESS_DEPTH_STENCIL_READ)) != 0
+            || prev.sync_after == SYNC_NONE
+            || prev.sync_after == SYNC_SPLIT
+            || prev.sync_after == SYNC_ALL
+        {
+            return false;
+        }
+        if is_compute
+            && ((prev.sync_after & !COMPUTE_LEGAL_SYNC) != 0
+                || (rt_active
+                    && Self::is_uav_layout(t.layout[0])
+                    && (prev.sync_after & SYNC_RAYTRACING) == 0))
+        {
+            return false;
+        }
+        let strictly_narrower = t.sync[0] == SYNC_ALL
+            || ((t.sync[0] & SYNC_ALL) == 0
+                && t.sync[0] != prev.sync_after
+                && (expand_sync(prev.sync_after) & !expand_sync(t.sync[0])) == 0);
+        if !strictly_narrower {
+            return false;
+        }
+        let concrete_common =
+            t.access[0] == ACCESS_COMMON && !is_multi_access_layout(t.layout[0]);
+        let access_match = prev.access_after == t.access[0]
+            || concrete_common
+            || ((t.access[0] & !prev.access_after) == 0
+                && (t.access[0] & EXCLUSIVE_WRITE_ACCESS) != 0);
+        if !access_match {
+            return false;
+        }
+        let target_access = if concrete_common { prev.access_after } else { t.access[0] };
+        if !super::pair_legal(prev.sync_after, target_access, t.layout[0]) {
+            return false;
+        }
+        t.sync[0] = prev.sync_after;
+        if concrete_common {
+            t.access[0] = prev.access_after;
+        }
+        true
+    }
+
+    fn record_inline_entry(
+        &mut self,
+        frame: u64,
+        generation: u64,
+        is_compute: bool,
+        rt_active: bool,
+        t: &Texture,
+        live_span: Span,
+    ) {
+        let res = t.resource as usize;
+        if res == 0 {
+            return;
+        }
+        let key = (res, t.sub);
+        if t.sync[1] == SYNC_SPLIT
+            || t.sync[1] == SYNC_NONE
+            || t.layout[1] == LAYOUT_UNDEFINED
+            || t.discards_contents()
+            || t.flags != 0
+            || is_compute_queue_layout(t.layout[1])
+            || (is_compute && Self::is_compute_only_illegal_layout(t.layout[1]))
+        {
+            self.entries.remove(&key);
+            return;
+        }
+        let Some(concrete_access) = cross_list_concrete_write_access(t.layout[1], t.access[1])
+        else {
+            self.entries.remove(&key);
+            return;
+        };
+        let safe_sync =
+            cross_list_safe_write_sync(t.layout[1], t.sync[1], is_compute, rt_active);
+        if safe_sync == SYNC_NONE
+            || safe_sync == SYNC_SPLIT
+            || safe_sync == SYNC_ALL
+            || !super::pair_legal(safe_sync, concrete_access, t.layout[1])
+        {
+            self.entries.remove(&key);
+            return;
+        }
+        if live_span.is_some() {
+            self.spans.entry(res).or_insert((frame, live_span));
+        }
+        self.entries.insert(
+            key,
+            CrossListEntry {
+                layout: t.layout[1],
+                sync_after: safe_sync,
+                access_after: concrete_access,
+                is_compute,
+                span: live_span,
+                frame,
+                generation,
+            },
+        );
+    }
+
+    /// Narrows and records final texture states from an inline `loom` barrier flush using
+    /// order-independent stage-complete write sync scopes (never weakens `id=1334`
+    /// layout matching, `id=1331` access legality, or UAV stage coverage).
+    pub(crate) fn handoff_inline_batch(
+        &mut self,
+        frame: u64,
+        is_compute: bool,
+        rt_active: bool,
+        globals: &[Global],
+        textures: &mut [Texture],
+    ) -> u64 {
+        self.maybe_rotate_frame(frame);
+        if self.last_queue_is_compute.is_some_and(|prev_q| prev_q != is_compute) {
+            self.entries.clear();
+            self.generation = self.generation.wrapping_add(1).max(1);
+        }
+        self.last_queue_is_compute = Some(is_compute);
+        if self.apply_global_invalidations(globals) {
+            return 0;
+        }
+        let generation = self.generation.max(1);
+        let mut narrowed = 0u64;
+        for t in textures.iter_mut() {
+            let res = t.resource as usize;
+            if res == 0 {
+                continue;
+            }
+            let key = (res, t.sub);
+            let live_span = Self::span_of_parts(&self.spans, frame, t.resource);
+            if let Some(prev) = self.entries.get(&key).copied()
+                && Self::narrow_tex_from_prev(
+                    t,
+                    prev,
+                    live_span,
+                    frame,
+                    is_compute,
+                    rt_active,
+                    true,
+                )
+            {
+                narrowed += 1;
+            }
+            self.record_inline_entry(frame, generation, is_compute, rt_active, t, live_span);
+        }
+        narrowed
+    }
+
     /// Records final texture states from an inline `loom` barrier flush using
     /// order-independent stage-complete write sync scopes (never weakens `id=1334`
     /// layout matching or UAV stage coverage).
+    #[cfg(test)]
     pub(crate) fn observe_inline_batch(
         &mut self,
         frame: u64,
@@ -2293,74 +2552,13 @@ impl CrossListResourceState {
             self.generation = self.generation.wrapping_add(1).max(1);
         }
         self.last_queue_is_compute = Some(is_compute);
-        if !globals.is_empty() {
-            let full_global = globals.iter().any(|g| {
-                (g.sync[0] & SYNC_ALL) != 0
-                    || (g.sync[1] & SYNC_ALL) != 0
-                    || g.access[0] == ACCESS_COMMON
-                    || g.access[1] == ACCESS_COMMON
-            });
-            if full_global {
-                self.entries.clear();
-                self.generation = self.generation.wrapping_add(1).max(1);
-                return;
-            }
-            let mut global_access = 0u32;
-            for g in globals {
-                global_access |= g.access[0] | g.access[1];
-            }
-            if global_access != 0 {
-                self.entries.retain(|_, v| (v.access_after & global_access) == 0);
-            }
+        if self.apply_global_invalidations(globals) {
+            return;
         }
         let generation = self.generation.max(1);
         for t in textures {
-            let res = t.resource as usize;
-            if res == 0 {
-                continue;
-            }
-            let key = (res, t.sub);
-            if t.sync[1] == SYNC_SPLIT
-                || t.sync[1] == SYNC_NONE
-                || t.layout[1] == LAYOUT_UNDEFINED
-                || t.discards_contents()
-                || t.flags != 0
-                || is_compute_queue_layout(t.layout[1])
-            {
-                self.entries.remove(&key);
-                continue;
-            }
-            let Some(concrete_access) = cross_list_concrete_write_access(t.layout[1], t.access[1])
-            else {
-                self.entries.remove(&key);
-                continue;
-            };
-            let safe_sync =
-                cross_list_safe_write_sync(t.layout[1], t.sync[1], is_compute, rt_active);
-            if safe_sync == SYNC_NONE
-                || safe_sync == SYNC_SPLIT
-                || safe_sync == SYNC_ALL
-                || !super::pair_legal(safe_sync, concrete_access, t.layout[1])
-            {
-                self.entries.remove(&key);
-                continue;
-            }
             let live_span = Self::span_of_parts(&self.spans, frame, t.resource);
-            if live_span.is_some() {
-                self.spans.entry(res).or_insert((frame, live_span));
-            }
-            self.entries.insert(
-                key,
-                CrossListEntry {
-                    layout: t.layout[1],
-                    sync_after: safe_sync,
-                    access_after: concrete_access,
-                    is_compute,
-                    span: live_span,
-                    frame,
-                    generation,
-                },
-            );
+            self.record_inline_entry(frame, generation, is_compute, rt_active, t, live_span);
         }
     }
 
@@ -2438,41 +2636,16 @@ impl CrossListResourceState {
         globals: &[Global],
         textures: &mut [Texture],
     ) -> u64 {
-        const EXCLUSIVE_WRITE_ACCESS: u32 = ACCESS_RENDER_TARGET
-            | ACCESS_DEPTH_STENCIL_WRITE
-            | ACCESS_UNORDERED_ACCESS
-            | ACCESS_COPY_DEST
-            | ACCESS_RESOLVE_DEST;
-
         self.maybe_rotate_frame(frame);
         if self.last_queue_is_compute.is_some_and(|prev_q| prev_q != is_compute) {
             self.entries.clear();
             self.generation = self.generation.wrapping_add(1).max(1);
         }
         self.last_queue_is_compute = Some(is_compute);
-        if !globals.is_empty() {
-            let full_global = globals.iter().any(|g| {
-                (g.sync[0] & SYNC_ALL) != 0
-                    || (g.sync[1] & SYNC_ALL) != 0
-                    || g.access[0] == ACCESS_COMMON
-                    || g.access[1] == ACCESS_COMMON
-            });
-            if full_global {
-                // Explicit SYNC_ALL / ACCESS_COMMON global resets per-resource producer knowledge.
-                self.entries.clear();
-                self.generation = self.generation.wrapping_add(1).max(1);
-                return 0;
-            }
-            // Scoped global barriers (e.g. compute UAV-only or RTAS-only) only invalidate
-            // tracked producers whose access overlaps the global barrier's access mask.
-            let mut global_access = 0u32;
-            for g in globals {
-                global_access |= g.access[0] | g.access[1];
-            }
-            if global_access != 0 {
-                self.entries.retain(|_, v| (v.access_after & global_access) == 0);
-            }
+        if self.apply_global_invalidations(globals) {
+            return 0;
         }
+        let rt_active = crate::rt::active();
         let generation = self.generation.max(1);
         let mut narrowed = 0u64;
         for t in textures.iter_mut() {
@@ -2482,40 +2655,18 @@ impl CrossListResourceState {
             }
             let key = (res, t.sub);
             let live_span = Self::span_of_parts(&self.spans, frame, t.resource);
-            if let Some(prev) = self.entries.get(&key).copied() {
-                let span_ok = prev.span == live_span;
-                let concrete_common = t.access[0] == ACCESS_COMMON
-                    && !is_multi_access_layout(t.layout[0])
-                    && prev.layout == t.layout[0];
-                let access_match = prev.access_after == t.access[0] || concrete_common;
-                let target_access = if concrete_common { prev.access_after } else { t.access[0] };
-                if no_intervening_work
-                    && span_ok
-                    && prev.generation > 0
-                    && prev.frame == frame
-                    && prev.is_compute == is_compute
-                    && !has_split(t.sync)
-                    && t.flags == 0
-                    && !t.discards_contents()
-                    && t.sync[0] == SYNC_ALL
-                    && t.layout[0] != LAYOUT_UNDEFINED
-                    && t.access[0] != ACCESS_NO_ACCESS
-                    && !is_compute_queue_layout(t.layout[0])
-                    && prev.layout == t.layout[0]
-                    && access_match
-                    && (prev.access_after & EXCLUSIVE_WRITE_ACCESS) != 0
-                    && (prev.access_after & !(EXCLUSIVE_WRITE_ACCESS | ACCESS_DEPTH_STENCIL_READ)) == 0
-                    && prev.sync_after != SYNC_NONE
-                    && prev.sync_after != SYNC_SPLIT
-                    && prev.sync_after != SYNC_ALL
-                    && super::pair_legal(prev.sync_after, target_access, t.layout[0])
-                {
-                    t.sync[0] = prev.sync_after;
-                    if concrete_common {
-                        t.access[0] = prev.access_after;
-                    }
-                    narrowed += 1;
-                }
+            if let Some(prev) = self.entries.get(&key).copied()
+                && Self::narrow_tex_from_prev(
+                    t,
+                    prev,
+                    live_span,
+                    frame,
+                    is_compute,
+                    rt_active,
+                    no_intervening_work,
+                )
+            {
+                narrowed += 1;
             }
             if t.sync[1] == SYNC_SPLIT
                 || t.layout[1] == LAYOUT_UNDEFINED
@@ -2531,7 +2682,7 @@ impl CrossListResourceState {
                     t.layout[1],
                     t.sync[1],
                     is_compute,
-                    crate::rt::active(),
+                    rt_active,
                 );
                 self.entries.insert(
                     key,
@@ -7882,7 +8033,9 @@ mod tests {
         assert_eq!(t[0].access, [ACCESS_NO_ACCESS, ACCESS_RENDER_TARGET]);
         assert_eq!(t[1].sync, [SYNC_ALL, SYNC_COPY]);
         assert_eq!(t[2].sync, [SYNC_DEPTH_STENCIL, SYNC_ALL]);
-        assert_eq!(t[3].sync, [SYNC_ALL_SHADING | SYNC_COPY, SYNC_ALL_SHADING | SYNC_DEPTH_STENCIL | SYNC_COPY]);
+        assert_eq!(t[3].sync, [SYNC_ALL_SHADING, SYNC_ALL_SHADING | SYNC_DEPTH_STENCIL]);
+        assert!(super::super::pair_legal(t[3].sync[0], t[3].access[0], t[3].layout[0]));
+        assert!(super::super::pair_legal(t[3].sync[1], t[3].access[1], t[3].layout[1]));
         assert_eq!(t[4].sync, [SYNC_ALL, SYNC_ALL]);
         assert_eq!(t[5].sync[0], SYNC_ALL_SHADING);
     }
@@ -9088,6 +9241,112 @@ mod tests {
             scratch_all.merged[0].textures[1],
             scratch_all.merged[1].textures[0]
         ));
+
+        // Inline `handoff_inline_batch` narrows `SYNC_ALL` / strictly-wider masks
+        // without changing layouts, keeps unrelated textures alive across explicit-access
+        // `SYNC_ALL` globals (buffer/RTAS/UAV-only), and rejects `ACCESS_NO_ACCESS`,
+        // `SYNC_SPLIT`, cross-queue, and `rt_active` compute UAV without `SYNC_RAYTRACING`.
+        let mut h_inline = CrossListResourceState::default();
+        h_inline.note_spans(40, &[(0xA100, s_a), (0xB200, s_b)]);
+        let mut seed_inline = [
+            tex(
+                [SYNC_PIXEL_SHADING, SYNC_RENDER_TARGET],
+                [ACCESS_SHADER_RESOURCE, ACCESS_RENDER_TARGET],
+                [LAYOUT_SHADER_RESOURCE, LAYOUT_RENDER_TARGET],
+                0xA100,
+            ),
+            tex(
+                [SYNC_ALL_SHADING, SYNC_COMPUTE_SHADING],
+                [ACCESS_SHADER_RESOURCE, ACCESS_UNORDERED_ACCESS],
+                [LAYOUT_SHADER_RESOURCE, LAYOUT_UNORDERED_ACCESS],
+                0xB200,
+            ),
+        ];
+        assert_eq!(h_inline.handoff_inline_batch(40, false, false, &[], &mut seed_inline), 0);
+        // Explicit-access `SYNC_ALL` global touching only RTAS/UAV evicts 0xB200 while keeping 0xA100!
+        let rtas_uav_global = Global {
+            sync: [SYNC_ALL, SYNC_ALL],
+            access: [ACCESS_RTAS_WRITE | ACCESS_UNORDERED_ACCESS, ACCESS_RTAS_READ],
+        };
+        assert_eq!(h_inline.handoff_inline_batch(40, false, false, &[rtas_uav_global], &mut []), 0);
+        let mut after_scoped = [
+            tex(
+                [SYNC_ALL, SYNC_PIXEL_SHADING],
+                [ACCESS_COMMON, ACCESS_SHADER_RESOURCE],
+                [LAYOUT_RENDER_TARGET, LAYOUT_SHADER_RESOURCE],
+                0xA100,
+            ),
+            tex(
+                [SYNC_ALL, SYNC_PIXEL_SHADING],
+                [ACCESS_COMMON, ACCESS_SHADER_RESOURCE],
+                [LAYOUT_UNORDERED_ACCESS, LAYOUT_SHADER_RESOURCE],
+                0xB200,
+            ),
+        ];
+        assert_eq!(h_inline.handoff_inline_batch(40, false, false, &[], &mut after_scoped), 1);
+        assert_eq!(after_scoped[0].sync[0], SYNC_RENDER_TARGET);
+        assert_eq!(after_scoped[0].access[0], ACCESS_RENDER_TARGET);
+        assert_eq!(after_scoped[0].layout, [LAYOUT_RENDER_TARGET, LAYOUT_SHADER_RESOURCE]);
+        assert_eq!(after_scoped[1].sync[0], SYNC_ALL);
+        // Never widen a narrower mask or touch `ACCESS_NO_ACCESS`.
+        let mut c_seed = [tex(
+            [SYNC_PIXEL_SHADING, SYNC_RENDER_TARGET],
+            [ACCESS_SHADER_RESOURCE, ACCESS_RENDER_TARGET],
+            [LAYOUT_SHADER_RESOURCE, LAYOUT_RENDER_TARGET],
+            0xA100,
+        )];
+        assert_eq!(h_inline.handoff_inline_batch(40, false, false, &[], &mut c_seed), 0);
+        let mut no_acc = [tex(
+            [SYNC_ALL, SYNC_PIXEL_SHADING],
+            [ACCESS_NO_ACCESS, ACCESS_SHADER_RESOURCE],
+            [LAYOUT_RENDER_TARGET, LAYOUT_SHADER_RESOURCE],
+            0xA100,
+        )];
+        assert_eq!(h_inline.handoff_inline_batch(40, false, false, &[], &mut no_acc), 0);
+        assert_eq!(no_acc[0].sync[0], SYNC_ALL);
+        // Compute UAV seeded with `rt_active = false` MUST NOT narrow when `rt_active = true`.
+        let mut c_uav = CrossListResourceState::default();
+        let mut cu0 = [tex(
+            [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
+            [ACCESS_SHADER_RESOURCE, ACCESS_UNORDERED_ACCESS],
+            [LAYOUT_SHADER_RESOURCE, LAYOUT_UNORDERED_ACCESS],
+            0xB200,
+        )];
+        assert_eq!(c_uav.handoff_inline_batch(41, true, false, &[], &mut cu0), 0);
+        let mut cu1 = [tex(
+            [SYNC_ALL, SYNC_COMPUTE_SHADING],
+            [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+            [LAYOUT_UNORDERED_ACCESS, LAYOUT_SHADER_RESOURCE],
+            0xB200,
+        )];
+        assert_eq!(c_uav.handoff_inline_batch(41, true, true, &[], &mut cu1), 0);
+        assert_eq!(cu1[0].sync[0], SYNC_ALL);
+        // `RT -> GENERIC_READ (SRV | COPY_SOURCE, ALL_SHADING | COPY)` splits ONLY when `allow_rt_dsv_all_shading = true`.
+        let rt_gen_copy = tex(
+            [SYNC_RENDER_TARGET, SYNC_ALL_SHADING | SYNC_COPY],
+            [ACCESS_RENDER_TARGET, ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE],
+            [LAYOUT_RENDER_TARGET, LAYOUT_GENERIC_READ],
+            0xB200,
+        );
+        assert!(!split_after_allowed(&rt_gen_copy, false));
+        assert!(split_after_allowed(&rt_gen_copy, true));
+        let (gb, ge) = hoist_split_pair(rt_gen_copy);
+        assert!(split_pair_legal(gb, ge));
+        // `SYNC_COPY` on `LAYOUT_SHADER_RESOURCE` or without `ACCESS_COPY_SOURCE` is rejected.
+        let rt_srv_copy = tex(
+            [SYNC_RENDER_TARGET, SYNC_ALL_SHADING | SYNC_COPY],
+            [ACCESS_RENDER_TARGET, ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE],
+            [LAYOUT_RENDER_TARGET, LAYOUT_SHADER_RESOURCE],
+            0xB200,
+        );
+        assert!(!split_after_allowed(&rt_srv_copy, true));
+        let rt_gen_nocopy = tex(
+            [SYNC_RENDER_TARGET, SYNC_ALL_SHADING | SYNC_COPY],
+            [ACCESS_RENDER_TARGET, ACCESS_SHADER_RESOURCE],
+            [LAYOUT_RENDER_TARGET, LAYOUT_GENERIC_READ],
+            0xB200,
+        );
+        assert!(!split_after_allowed(&rt_gen_nocopy, true));
     }
 
     #[test]

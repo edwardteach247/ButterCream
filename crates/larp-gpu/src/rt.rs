@@ -16498,8 +16498,14 @@ fn record_jobs(
         //   including `SYNC_ALL_SHADING` on direct lists per LarpCeption `a521335`).
         // - Legacy fallback: targeted per-resource UAV barriers.
         if let Some(top) = parallel {
-            let syncs = post_build_syncs(post_build_sync(), is_compute_list).map(|s| s.0 as u32);
-            crate::barriers::rt_defer(l, &sc.ranges, top, syncs);
+            let mut syncs = post_build_syncs(post_build_sync(), is_compute_list).map(|s| s.0 as u32);
+            if !has_writes {
+                syncs[0] &= !D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 as u32;
+                syncs[1] &= !D3D12_BARRIER_SYNC_COPY.0 as u32;
+            }
+            // `parallel_builds` guarantees zero card-copied post-build destinations;
+            // VRAM `post_staging` copies below emit their own scoped buffer barrier.
+            crate::barriers::rt_defer(l, &sc.ranges, top, syncs, has_writes, false);
         } else {
             let shading = rt_shading_sync(is_compute_list, post_build_sync());
             let as_after = shading
@@ -16567,10 +16573,9 @@ fn record_jobs(
         }
         // Finish VRAM-staged post-build queries (`#4979`): transition each staging UAV to
         // COPY_SOURCE and copy the published prefix to the mapped READBACK buffer.
+        // No `rt_settle` is needed here: `to_src` orders each staging buffer's own
+        // `BUILD_RTAS -> COPY` transition without prematurely flushing held AS builds.
         if post_staging.iter().any(Option::is_some) {
-            if parallel.is_some() {
-                crate::barriers::rt_settle(l);
-            }
             let mut to_src: Vec<RawBufferBarrier> = Vec::new();
             for st in post_staging.iter().flatten() {
                 to_src.push(RawBufferBarrier::new(
