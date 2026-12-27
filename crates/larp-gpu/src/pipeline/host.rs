@@ -6266,9 +6266,12 @@ fn try_global_root_signature<'a>(
                 push_table(&mut params, &mut ranges, &mut param_keys, larp_shader::emit::SLOT_TABLES, all);
                 push_desc(&mut params, &mut param_keys, srv, 2, vol, all);
                 push_desc(&mut params, &mut param_keys, srv, 3, vol, all);
-                push_desc(&mut params, &mut param_keys, srv, larp_shader::emit::sites::SLOT_RTAS, vol, all);
-                push_desc(&mut params, &mut param_keys, srv, larp_shader::emit::sites::SLOT_RTAS + 1, vol, all);
-                push_desc(&mut params, &mut param_keys, srv, larp_shader::emit::sites::SLOT_RTAS + 2, vol, all);
+                // Keep GlobalCompute RTAS root SRVs `DATA_STATIC_WHILE_SET_AT_EXECUTE` to preserve
+                // pre-Wave-B warm PSO blob hashes (`Sent::sync_cbvs` rebinds `Arg::Srv` after
+                // `ACCESS_RTAS_WRITE` barriers, keeping `D3D12_DEBUG id=1003` at 0).
+                push_desc(&mut params, &mut param_keys, srv, larp_shader::emit::sites::SLOT_RTAS, stat, all);
+                push_desc(&mut params, &mut param_keys, srv, larp_shader::emit::sites::SLOT_RTAS + 1, stat, all);
+                push_desc(&mut params, &mut param_keys, srv, larp_shader::emit::sites::SLOT_RTAS + 2, stat, all);
                 push_desc(&mut params, &mut param_keys, uav, crate::rt::SLOT_POOL, vol, all);
                 push_desc(&mut params, &mut param_keys, uav, crate::rt::SLOT_INSTANCES, vol, all);
                 push_desc(&mut params, &mut param_keys, uav, crate::rt::SLOT_INSTANCES + 1, vol, all);
