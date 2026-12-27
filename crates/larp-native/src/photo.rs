@@ -3,7 +3,7 @@
 //! `photos` beside the bindings, and the title is told it worked.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
 use windows_sys::Win32::Graphics::Gdi::{
@@ -25,8 +25,13 @@ static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
 /// What was drawn when the title asked may still be on its way to the screen.
 const ON_ITS_WAY: std::time::Duration = std::time::Duration::from_millis(150);
 
-/// Before the title runs.
+static INSTALLED: AtomicBool = AtomicBool::new(false);
+
+/// Before the title runs. Idempotent across repeat calls.
 pub fn install(base: usize) {
+    if !crate::claim_install_once(&INSTALLED) {
+        return;
+    }
     let hook: Take = take;
     // SAFETY: this build (native input checks its hash), three whole instructions no branch goes into, no title thread
     // runs yet, and `take` has the function's signature.

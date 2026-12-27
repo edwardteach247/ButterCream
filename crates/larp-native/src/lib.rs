@@ -67,10 +67,10 @@ pub fn install(blake3_hex: &str, base: usize) {
         let _ = std::fs::create_dir_all(&dir);
         larp_game::prompts::add_icons_for_every_key();
         // Keep upstream hooks in the exact init order (`apps/native-mod/src/image.rs`).
+        // Note: `native_input::install` already installs `prompt_rebind`, `photo`, and
+        // `wheel_keys` (which installs `item_use`) once `INPUT_UPDATE` hooks cleanly;
+        // calling them again here triggered duplicate detour prologue warnings (GH #81).
         native_input::install(blake3_hex, base);
-        prompt_rebind::install(base);
-        item_use::install(base);
-        photo::install(base);
         // Opt-in pause-menu tab click (`LARP_MENU_TABS=1`) & see-through (`LARP_MENU_SEE_THROUGH=1`).
         // SAFETY: `blake3_hex` matched `mouselook::BUILD` above and title threads are not running yet.
         unsafe { pause_ui::install(base) };
@@ -173,6 +173,11 @@ fn start_panel_pump() {
         });
 }
 
+/// Atomically claims a one-shot hook installation slot; returns `true` only on the first call.
+pub(crate) fn claim_install_once(flag: &std::sync::atomic::AtomicBool) -> bool {
+    !flag.swap(true, Ordering::AcqRel)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -185,5 +190,13 @@ mod tests {
             assert_eq!(snap.raw_batch_on, 1);
         }
         log_input_summary();
+    }
+
+    #[test]
+    fn claim_install_once_is_strictly_idempotent() {
+        let installed = std::sync::atomic::AtomicBool::new(false);
+        assert!(claim_install_once(&installed));
+        assert!(!claim_install_once(&installed));
+        assert!(!claim_install_once(&installed));
     }
 }

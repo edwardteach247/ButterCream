@@ -4,7 +4,7 @@
 //! start, start it, take one off the stack. The same handlers are called here. Each takes the
 //! title's own script lock and reads nothing of the script that calls, so the update thread may.
 
-use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock, PoisonError};
 
 use crate::native_input::{BASE, copy, rd_u32, rd_u64};
@@ -247,8 +247,13 @@ unsafe extern "C" fn blackboard_set(regs: *mut Regs) {
     }
 }
 
-/// Before the title runs.
+static INSTALLED: AtomicBool = AtomicBool::new(false);
+
+/// Before the title runs. Idempotent across repeat calls.
 pub fn install(base: usize) {
+    if !crate::claim_install_once(&INSTALLED) {
+        return;
+    }
     // SAFETY: this build (the hash is the handler's); 3 whole instructions: push rsi, push rdi, sub rsp,0x38.
     let placed = fits(base, &[SET_PED_BLACKBOARD_HASH])
         && unsafe { larp_loader::callhook::hook_entry(base + SET_PED_BLACKBOARD_HASH.0, &[0x56, 0x57, 0x48, 0x83, 0xec, 0x38], blackboard_set) }.is_ok();
