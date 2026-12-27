@@ -1439,15 +1439,26 @@ impl Hosted {
     /// before it has finished, and any async `COPY_STREAM` upload (`upload_fence`)
     /// has completed on the GPU.
     fn copied_before_any_reader(&self) -> bool {
+        let mut uf = UploadFenceCache::default();
+        self.copied_before_any_reader_at(crate::host::finished(), view_age(), &mut uf)
+    }
+
+    #[inline]
+    fn copied_before_any_reader_at(
+        &self,
+        finished: u64,
+        view_age_on: bool,
+        uf: &mut UploadFenceCache,
+    ) -> bool {
         let sent = self.sent.load(std::sync::atomic::Ordering::Acquire);
-        if sent == 0 || crate::host::finished() + 1 < sent {
+        if sent == 0 || finished + 1 < sent {
             return false;
         }
         let sf = self.stream_fence.load(std::sync::atomic::Ordering::Acquire);
-        if sf != 0 && !crate::host::upload_fence_completed(sf) {
+        if sf != 0 && !uf.completed(sf, crate::host::upload_fence_completed) {
             return false;
         }
-        !view_age() || self.views_old()
+        !view_age_on || self.views_old_at_finished(finished)
     }
 
     /// What is noted of the host view of `words`, if anything (`#5655`).
@@ -1472,12 +1483,51 @@ impl Hosted {
     }
 
     /// Every submission started before any of its views was made has finished.
-    fn views_old(&self) -> bool {
-        let finished = crate::host::finished();
+    #[inline]
+    fn views_old_at_finished(&self, finished: u64) -> bool {
         if tex_ready_opt_enabled() {
             return self.views_old_fast(finished);
         }
         views_old_at(&self.viewed.lock().unwrap_or_else(|e| e.into_inner()), finished)
+    }
+
+    /// Every submission started before any of its views was made has finished.
+    #[allow(dead_code)]
+    fn views_old(&self) -> bool {
+        self.views_old_at_finished(crate::host::finished())
+    }
+}
+
+/// Per-call monotonic `upload_fence` completion cache so batch scans over
+/// thousands of `HELD` / `hold_batch` slots invoke `ID3D12Fence::GetCompletedValue`
+/// only at distinct frontier values instead of once per slot.
+struct UploadFenceCache {
+    done: u64,
+    pending: u64,
+}
+
+impl Default for UploadFenceCache {
+    fn default() -> Self {
+        Self { done: 0, pending: u64::MAX }
+    }
+}
+
+impl UploadFenceCache {
+    #[inline]
+    fn completed(&mut self, sf: u64, query: impl FnOnce(u64) -> bool) -> bool {
+        if sf == 0 || sf <= self.done {
+            return true;
+        }
+        if sf >= self.pending {
+            return false;
+        }
+        if query(sf) {
+            self.done = sf;
+            true
+        } else {
+            self.pending = sf;
+            false
+        }
     }
 }
 
@@ -4207,7 +4257,21 @@ struct MakingSeen {
 /// whether nothing runs on the card (the copy not sent yet, every
 /// submission started has finished).
 fn exposure(new: &Hosted, young: bool) -> Option<bool> {
-    (young || !new.copied_before_any_reader()).then(|| crate::host::finished() >= crate::host::started())
+    let finished = crate::host::finished();
+    let mut uf = UploadFenceCache::default();
+    exposure_at(new, young, finished, crate::host::started(), view_age(), &mut uf)
+}
+
+#[inline]
+fn exposure_at(
+    new: &Hosted,
+    young: bool,
+    finished: u64,
+    started: u64,
+    view_age_on: bool,
+    uf: &mut UploadFenceCache,
+) -> Option<bool> {
+    (young || !new.copied_before_any_reader_at(finished, view_age_on, uf)).then(|| finished >= started)
 }
 
 /// Counts a write that came while a list could run before the copy (a
@@ -4603,6 +4667,10 @@ pub(crate) fn hold_batch(items: &[BatchHoldInput<'_>], reverted: &[u64]) -> Vec<
     // Claim every slot before locking `REGISTRY`, drop strictly after unlocking.
     let claims: Vec<shown::Claim<'_>> = items.iter().map(|item| SHOWN.claim(item.handle)).collect();
     let out = with_registry(|r| {
+        let finished = crate::host::finished();
+        let started = crate::host::started();
+        let view_age_on = view_age();
+        let mut uf = UploadFenceCache::default();
         let mut held_guard = if HOLDING.load(Relaxed) > 0 { Some(held()) } else { None };
         if let Some(hmap) = held_guard.as_mut() {
             for &handle in reverted {
@@ -4709,14 +4777,18 @@ pub(crate) fn hold_batch(items: &[BatchHoldInput<'_>], reverted: &[u64]) -> Vec<
             #[cfg(not(feature = "diagnostics"))]
             let diag = ();
             let note = match &texture.texture {
-                Ok((hosted, words)) if view_age() => Some(hosted.view_note(words)),
+                Ok((hosted, words)) if view_age_on => Some(hosted.view_note(words)),
                 _ => None,
             };
-            let young = note.is_some_and(|n| view_young_at(n, crate::host::finished()));
+            let young = note.is_some_and(|n| view_young_at(n, finished));
             if note == Some(None) {
                 VIEW_UNNOTED.fetch_add(1, Relaxed);
             }
-            let early = if class == SHOWED_SAME && !young { None } else { exposure(&new, young) };
+            let early = if class == SHOWED_SAME && !young {
+                None
+            } else {
+                exposure_at(&new, young, finished, started, view_age_on, &mut uf)
+            };
             let keep = early.is_some() && (young || matches!(class, SHOWED_IN_PLACE | SHOWED_MOVED | SHOWED_NOTHING));
             if keep {
                 let hmap = held_guard.get_or_insert_with(self::held);
@@ -4836,13 +4908,21 @@ fn same_texture(old_key: &[u32; 14], old: &[u32; 10], new_key: &[u32; 14], new: 
 pub(crate) fn due() -> Vec<u64> {
     let mut due = Vec::new();
     if HOLDING.load(Relaxed) > 0 {
+        let finished = crate::host::finished();
+        let view_age_on = view_age();
+        let mut uf = UploadFenceCache::default();
         let mut held = held();
-        due.extend(held.iter_mut().filter(|(_, h)| h.hosted.left.load(Relaxed) || h.hosted.copied_before_any_reader()).map(
-            |(&handle, h)| {
-                h.due = true;
-                handle
-            },
-        ));
+        due.extend(
+            held.iter_mut()
+                .filter(|(_, h)| {
+                    h.hosted.left.load(Relaxed)
+                        || h.hosted.copied_before_any_reader_at(finished, view_age_on, &mut uf)
+                })
+                .map(|(&handle, h)| {
+                    h.due = true;
+                    handle
+                }),
+        );
     }
     due
 }
@@ -9459,5 +9539,36 @@ mod arena_tests {
         assert_eq!(hits_after, hits_before + 1);
         assert_eq!(bytes_after, bytes_before + 3_300_000);
         assert_eq!(fb_after, fb_before);
+    }
+
+    #[test]
+    fn upload_fence_cache_collapses_monotonic_queries() {
+        let mut cache = crate::texevents::UploadFenceCache::default();
+        let queries = std::cell::Cell::new(0usize);
+        let query = |sf: u64| {
+            queries.set(queries.get() + 1);
+            sf <= 10
+        };
+        assert!(cache.completed(0, query));
+        assert_eq!(queries.get(), 0);
+        // 1000 slots at fence 10 -> 1 query.
+        for _ in 0..1000 {
+            assert!(cache.completed(10, query));
+        }
+        assert_eq!(queries.get(), 1);
+        // Lower fences reuse `done`.
+        assert!(cache.completed(7, query));
+        assert!(cache.completed(1, query));
+        assert_eq!(queries.get(), 1);
+        // Pending frontier 12 -> 1 query; higher fences reuse `pending`.
+        assert!(!cache.completed(12, query));
+        assert_eq!(queries.get(), 2);
+        for sf in 12..1012 {
+            assert!(!cache.completed(sf, query));
+        }
+        assert_eq!(queries.get(), 2);
+        // Unchecked middle fence 11 still queries truthfully.
+        assert!(!cache.completed(11, query));
+        assert_eq!(queries.get(), 3);
     }
 }
