@@ -107,7 +107,9 @@ mod buffer_tests;
 #[cfg(test)]
 mod widen_tests;
 pub(crate) mod by_hash;
-pub use by_hash::{RR_RAW, RrRaw, code_key, no_vignette, no_vignette_mode, rr_raw, rules_for};
+pub use by_hash::{
+    RR_RAW, RrRaw, code_key, no_vignette, no_vignette_mode, rr_raw, rules_for, travels_in_pairs,
+};
 pub mod cascade_tiles;
 pub(crate) mod bvh_lift;
 pub mod sites;
@@ -149,6 +151,7 @@ mod shader;
 pub(super) mod smh_time_reparam;
 mod store_provenance;
 pub use store_provenance::{StoreKind, StoreProvenance};
+pub mod t2_depth_upscale;
 pub(crate) mod target_ir;
 mod threading;
 pub(crate) mod tile_balance;
@@ -278,13 +281,15 @@ pub use lower::{
     USER_TABLE_WORD, direct_buffers_srv, direct_cbv, direct_views,
     exchange_pair_enabled, f16_carry_free,
     global_gfx_rs_enabled, global_root_sig_enabled, hdr_clamp_on,
-    heap_nonuniform_programs, host_amd, host_amd_windows, host_float_bits, host_max_wave,
+    heap_nonuniform_programs, host_amd, host_amd_windows, host_float_bits, host_intel_xe_hpg,
+    host_max_wave,
     host_native_16bit, host_native_16bit_verified, host_native16,
     host_native_amd, host_nvidia, host_rdna2, host_rt_tier, host_shader_model, host_supports_dxr12,
     host_supports_sm610, host_supports_work_graphs, host_ultra_gi_reflections, host_uses_wave32,
     host_work_graphs_tier, moves_user_data, nan_guard_on, packed_t252_enabled,
     pingpong_exchange_enabled, ps_keep_waterfall_enabled, root_views,
-    rv_free_begin, rv_free_end, rv_note_lowered, set_host_amd, set_host_max_wave,
+    rv_free_begin, rv_free_end, rv_note_lowered, set_host_amd, set_host_intel_xe_hpg,
+    set_host_max_wave,
     set_host_native_16bit, set_host_native16, set_host_nvidia, set_host_rdna2, set_host_rdna4, set_host_rt_tier,
     set_host_shader_model, set_host_ultra_gi_reflections, set_host_work_graphs_tier,
     set_ps_keep_waterfall_default, take_list_reads, target_shader_model,

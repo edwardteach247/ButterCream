@@ -1629,15 +1629,36 @@ impl Shader {
                 self.m.verify_after("merge_mesh_guards");
                 self.sync_lds_size();
             }
+            let lanes = super::by_hash::lanes_in_one(super::by_hash::current_hash());
+            let woven = if lanes > 1
+                && self.mesh.is_some()
+                && !self.corner_mesh
+                && self.wave_size.is_none_or(|w| w == 32)
+                && let Some([threads, 1, 1]) = self.threads
+                && self.m.weave(lanes, threads).is_ok()
+            {
+                self.threads = Some([threads / lanes as u32, 1, 1]);
+                self.m.set_threads(self.threads);
+                if passes != 0 {
+                    let mut woven_ctx = ctx;
+                    woven_ctx.threads = self.threads;
+                    let _ = self.m.optimise_with(passes, &woven_ctx);
+                }
+                self.m.verify_after("weave");
+                true
+            } else {
+                false
+            };
             let exact = self.m.exact_mesh_counts
                 && !self.m.lane_pairs
                 && self.mesh.is_some_and(|mesh| mesh.topology == 2)
                 && passes & super::bitcode::opt::FOLD != 0;
-            let mesh_folded = self.try_fold_mesh_wave32(passes);
+            let mesh_folded = !woven && self.try_fold_mesh_wave32(passes);
             if mesh_folded {
                 self.m.verify_after("fold_mesh_wave32");
             }
             if exact
+                && !woven
                 && !mesh_folded
                 && self.threads == Some([128, 1, 1])
                 && self.lds_dwords == 0

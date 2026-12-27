@@ -3248,6 +3248,10 @@ pub(super) struct Lower<'a> {
     /// RDNA2 `v_div_fmas_f32` dst value -> `(den, num)` operand keys for
     /// collapsing `v_div_fixup_f32` directly into a single IEEE `fdiv float`.
     div_fmas_divs: HashMap<Value, (DivArg, DivArg)>,
+    /// `W23D-4(a)` (`WHOLE_RECORDS`): float products of `3.0 * index` tracked so
+    /// `v_cvt_u32_f32` converts `index` first and multiplies by `3` in `i32`,
+    /// avoiding `f32` `2^24` rounding past `5,592,406` (4K `3840x2160`).
+    tripled: Option<FxHashMap<V, V>>,
     /// The block a loop stopped by [`LOOP_LIMIT`] leaves the program from.
     abort: Option<usize>,
     /// What is overridden for this one program ([`super::by_hash`]).
@@ -9177,6 +9181,30 @@ static INTEL_WAVE_NONE_APPLIED: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 static INTEL_WAVE_NONE_LOGGED: std::sync::Once = std::sync::Once::new();
 
+static HOST_INTEL_XE_HPG: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_INTEL_XE_HPG: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Marks whether the active host GPU is Intel Alchemist (Xe-HPG) on native Windows for `W22D-6`
+/// `Rule::WaveWide` IGC hang bypasses (`6f225b64`, `a53a7977`, `be14e72d`).
+pub fn set_host_intel_xe_hpg(xe_hpg: bool) {
+    HOST_INTEL_XE_HPG.store(xe_hpg, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the active host GPU is Intel Alchemist (Xe-HPG) on native Windows (`W22D-6`).
+pub fn host_intel_xe_hpg() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_INTEL_XE_HPG.get() {
+        return on;
+    }
+    super::host_intel_windows() && HOST_INTEL_XE_HPG.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Whether pure-Rust Intel Arc `Wave=NONE` Group64 lowering is enabled (`NS3-51-INTEL`).
 /// Defaults to `super::host_intel_windows()` (zero change on NVIDIA/AMD); `LARP_INTEL_WAVE_NONE=1|0`
 /// overrides explicitly.
@@ -10840,6 +10868,11 @@ impl<'a> Lower<'a> {
             wave_loops: HashSet::new(),
             div_scale_args: HashMap::new(),
             div_fmas_divs: HashMap::new(),
+            tripled: super::by_hash::whole_records_for(
+                super::by_hash::current_hash(),
+                &x.native.code,
+            )
+            .then(FxHashMap::default),
             abort: None,
             rules: super::by_hash::current(),
             reflections: super::by_hash::current_lowering().reflections,
@@ -12352,6 +12385,9 @@ impl<'a> Lower<'a> {
         self.exchange_wave = None;
         self.div_scale_args.clear();
         self.div_fmas_divs.clear();
+        if let Some(tripled) = &mut self.tripled {
+            tripled.clear();
+        }
         self.mbcnt_lo_full.clear();
         self.flat = None;
         self.mesh_counts = None;
@@ -23036,6 +23072,22 @@ impl<'a> Lower<'a> {
                         }
                     }
                 };
+                if let Some(tripled) = &mut self.tripled
+                    && matches!(name, "v_mul_f32" | "v_mul_legacy_f32")
+                    && !v.clamp
+                    && v.omod == 0
+                {
+                    let src = if self.s.m.float_k(a) == Some(3.0) {
+                        Some(bb)
+                    } else if self.s.m.float_k(bb) == Some(3.0) {
+                        Some(a)
+                    } else {
+                        None
+                    };
+                    if let Some(src) = src {
+                        tripled.insert(r, src);
+                    }
+                }
                 float(self, r)
             }
             "v_fma_f32" | "v_fmaak_f32" | "v_fmamk_f32" => {
@@ -23392,16 +23444,25 @@ impl<'a> Lower<'a> {
                     Cast::FpToSi
                 };
                 let i32t = self.s.t.i32;
-                let place = (name == "v_cvt_u32_f32" && super::by_hash::whole_places())
-                    .then(|| self.s.m.float_place(a))
+                let tripled = (name == "v_cvt_u32_f32")
+                    .then(|| self.tripled.as_ref()?.get(&a).copied())
                     .flatten();
-                let r = match place {
-                    Some((k, sum)) => {
-                        let at = self.s.m.cast(c, op, sum, i32t);
-                        let k = self.s.m.i32(k);
-                        self.s.m.bin(c, Bin::Mul, at, k)
+                let r = if let Some(src) = tripled {
+                    let at = self.s.m.cast(c, op, src, i32t);
+                    let k = self.s.m.i32(3);
+                    self.s.m.bin(c, Bin::Mul, at, k)
+                } else {
+                    let place = (name == "v_cvt_u32_f32" && super::by_hash::whole_places())
+                        .then(|| self.s.m.float_place(a))
+                        .flatten();
+                    match place {
+                        Some((k, sum)) => {
+                            let at = self.s.m.cast(c, op, sum, i32t);
+                            let k = self.s.m.i32(k);
+                            self.s.m.bin(c, Bin::Mul, at, k)
+                        }
+                        None => self.s.m.cast(c, op, a, i32t),
                     }
-                    None => self.s.m.cast(c, op, a, i32t),
                 };
                 int(self, r)
             }
@@ -36058,5 +36119,116 @@ mod fn2_p4_w3_tests {
         let lowered = lower(&parts).expect("lower must succeed");
         let listing = format!("{:?}", lowered.dxil.len());
         assert!(!listing.is_empty());
+    }
+
+    #[test]
+    fn w23d4a_whole_records_converts_before_multiplying_by_three() {
+        use super::super::bitcode::Op;
+
+        let check_case = |whole: bool, legacy: bool| -> (bool, Vec<u8>) {
+            // s_mov_b32 s4, s0; s_mov_b32 s5, 0; s_load_dwordx4 s[8:11], s[4:5], 0;
+            // v_cvt_f32_u32 v2, v0; v_mul_{legacy_,}f32 v3, 3.0, v2; v_cvt_u32_f32 v4, v3;
+            // buffer_store_dword v4, v0, s[8:11], 0 offen; s_endpgm
+            let mul_word = if legacy { 0x0E06_04FF } else { 0x1006_04FF };
+            let words: &[u32] = &[
+                0xBE84_0300,
+                0xBE85_0380,
+                0xF408_0202,
+                0xFA00_0000,
+                0x7E04_0D00,
+                mul_word,
+                0x4040_0000, // 3.0f32
+                0x7E08_0F03,
+                0xE070_1000,
+                0x8002_0400,
+                0xBF81_0000,
+            ];
+            let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let prev = super::super::by_hash::TEST_WHOLE_RECORDS.replace(whole);
+            let p = crate::ir::build(&code, false, 8).expect("ir::build");
+            let st = crate::structure::structure(&p).expect("structure");
+            let native = NativeProgram {
+                stage: HwStage::Cs,
+                wave64: false,
+                vgprs: 8,
+                layout: vec![crate::native::RootParam {
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    sgprs: 2,
+                    base_register: 0,
+                    user_data: 0,
+                    slot: 0,
+                }],
+                used: vec![],
+                io: StageIo::Cs(crate::native::ComputeIo {
+                    rsrc2: (1 << 7) | (2 << 1),
+                    threads: [32, 1, 1],
+                }),
+                code,
+            };
+            let res = crate::io::raise(&p, &native).expect("io::raise");
+            let resources =
+                crate::resource::track(&p, &native.layout, native.stage, Some(&st)).expect("track");
+            let parts = Parts {
+                native: &native,
+                p: &p,
+                st: &st,
+                io: &res,
+                res: &resources,
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+                prims: Vec::new(),
+                mesh_stride: 0,
+            };
+
+            // Inspect the emitted Mid-IR directly (no dxcompiler.dll dependency).
+            let shared = Shared::of(&parts);
+            let bad = HashMap::new();
+            let (ask, together, wavewise) = (HashSet::new(), HashSet::new(), HashSet::new());
+            let direct = Direct::of(&[]);
+            let mut l = Lower::new(
+                &parts, &shared, &shared.ieee, &bad, &ask, &together, &wavewise, &direct,
+            );
+            assert_eq!(l.tripled.is_some(), whole);
+            l.block[0] = Some(l.s.entry);
+            l.cur = l.s.entry;
+            let idx_val = l.s.m.f32((5_592_407.0f32).to_bits());
+            let idx_i = l.s.m.cast(l.cur, Cast::FpToUi, idx_val, l.s.t.i32);
+            let v0_val = p.blocks[0]
+                .insts
+                .iter()
+                .find(|inst| inst.name() == "v_cvt_f32_u32")
+                .and_then(|inst| inst.read(Reg::V(0)))
+                .expect("v0 read");
+            l.vals.insert(v0_val, Val::I32(idx_i));
+            for (i, inst) in p.blocks[0].insts.iter().enumerate() {
+                if matches!(inst.name(), "v_cvt_f32_u32" | "v_mul_f32" | "v_mul_legacy_f32" | "v_cvt_u32_f32") {
+                    l.cur_inst = i;
+                    l.cur_site = (0, i);
+                    l.valu_op(inst, None).expect("valu_op");
+                }
+            }
+            let has_int_mul_3 = l.s.m.insts().iter().any(|ins| {
+                matches!(ins.op, Op::Bin(Bin::Mul, a, b)
+                    if l.s.m.int_k(a) == Some((32, 3)) || l.s.m.int_k(b) == Some((32, 3)))
+            });
+            let lowered = lower(&parts).expect("full lower must succeed");
+            super::super::by_hash::TEST_WHOLE_RECORDS.set(prev);
+            (has_int_mul_3, lowered.dxil)
+        };
+
+        // Guard against f32 2^24 mantissa loss past 5,592,406 (4K 3840x2160 = 8,294,400 px).
+        let idx: u32 = 5_592_407;
+        assert_ne!(((idx as f32) * 3.0) as u32, idx * 3);
+        assert_eq!(((idx as f32) as u32).wrapping_mul(3), idx * 3);
+
+        let (on_mul, on_dxil) = check_case(true, false);
+        let (off_mul, off_dxil) = check_case(false, false);
+        let (leg_mul, leg_dxil) = check_case(true, true);
+        assert!(on_mul, "WHOLE_RECORDS must rewrite v_mul_f32 + v_cvt_u32_f32 to i32 mul 3");
+        assert!(!off_mul, "non-WHOLE_RECORDS shader must keep original f32 mul");
+        assert!(leg_mul, "WHOLE_RECORDS must rewrite v_mul_legacy_f32 + v_cvt_u32_f32 to i32 mul 3");
+        assert!(!on_dxil.is_empty() && !off_dxil.is_empty() && !leg_dxil.is_empty());
+        assert_ne!(on_dxil, off_dxil, "WHOLE_RECORDS DXIL must differ from unmodified shader");
     }
 }

@@ -50,6 +50,7 @@ const SCOPED_SOURCES: &[&str] = &[
     "emit/rayquery.rs",
     "emit/rect_vs.rs",
     "emit/sites.rs",
+    "emit/t2_depth_upscale.rs",
     "emit/tile_balance.rs",
 ];
 

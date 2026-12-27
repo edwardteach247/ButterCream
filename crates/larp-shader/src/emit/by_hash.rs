@@ -325,7 +325,6 @@ pub(super) const WHOLE_RECORDS_NATIVE_HASHES: &[u64] = &[
 
 /// Whether the program of `code` (its GFX10 code as stored) is one of the 17 upstream
 /// [`WHOLE_RECORDS`] programs.
-#[allow(dead_code)]
 pub(super) fn whole_records(code: &[u8]) -> bool {
     #[cfg(test)]
     if TEST_WHOLE_RECORDS.get() {
@@ -337,7 +336,6 @@ pub(super) fn whole_records(code: &[u8]) -> bool {
 
 /// Whether container hash `h` or raw GFX10 `code` is one of all 29 pure-IR ray-record compute
 /// shaders (17 upstream `(len, fnv)` keys + 12 native BC `emit/sites/table` hashes).
-#[allow(dead_code)]
 pub(super) fn whole_records_for(h: u64, code: &[u8]) -> bool {
     WHOLE_RECORDS_NATIVE_HASHES.contains(&h) || whole_records(code)
 }
@@ -361,25 +359,20 @@ fn low_light_history_enabled() -> bool {
     *ON.get_or_init(|| super::lower::parse_switch_default_on("LARP_LOW_LIGHT_HISTORY"))
 }
 
-/// `W22D-2` (`42-yotikz` `1f1711e`): NVIDIA-only multi-lane mesh interleaving table
-/// (`bitcode/weave.rs` wiring by coordinator).
-#[allow(dead_code)]
+/// `W22D-2` (`42-yotikz` `1f1711e`): NVIDIA-only multi-lane mesh interleaving table.
 pub(super) const LANES: &[(u64, u8)] = include!("by_hash/lanes.rs");
 
 /// `W22D-2` (`42-yotikz` `1f1711e`): NVIDIA-only winning mesh+pixel `PAIRED_HALVES` pairs
 /// (19 winners kept from 60 measured pairs).
-#[allow(dead_code)]
 pub(super) const PAIRED: &[(u64, u64)] = include!("by_hash/paired.rs");
 
 /// Whether pipeline `(mesh, pixel)` uses paired-halves variants on NVIDIA hosts.
-#[allow(dead_code)]
 pub fn travels_in_pairs(mesh: u64, pixel: u64) -> bool {
     super::lower::host_nvidia() && PAIRED.contains(&(mesh, pixel))
 }
 
 /// Lanes per thread for mesh program `h` on NVIDIA hosts (`1` off-NVIDIA or unlisted;
 /// `LARP_MESH_LANES=0|2|4` overrides for measurement).
-#[allow(dead_code)]
 pub(super) fn lanes_in_one(h: u64) -> usize {
     static ASKED: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
     let asked = *ASKED.get_or_init(|| match std::env::var("LARP_MESH_LANES").as_deref() {
@@ -406,7 +399,6 @@ const INTEL_XE_HPG_WAVE_WIDE_BYPASS: [u64; 3] = [
     0xbe14_e72d_8636_2031,
 ];
 
-#[allow(dead_code)]
 pub(super) fn intel_xe_hpg_wave_wide_bypass(h: u64) -> bool {
     INTEL_XE_HPG_WAVE_WIDE_BYPASS.contains(&h)
 }
@@ -1506,7 +1498,6 @@ const ROAD_SAMPLE_GRAD_BIAS_TAG: u64 = 65;
 const WHOLE_RECORDS_TAG: u64 = 66;
 const PYRAMID_4X3_TAG: u64 = 67;
 const PENGVIN_RDNA2_TAG: u64 = 68;
-#[allow(dead_code)]
 const WEAVE_LANES_TAG: u64 = 69;
 
 /// The lowering details of the program in `c`.
@@ -1869,11 +1860,16 @@ fn rule_of(h: u64) -> Option<Rule> {
 }
 
 fn rule_for_host(h: u64, nvidia: bool) -> Option<Rule> {
-    rule_for_host_with_intel(h, nvidia, super::lower::host_intel_wave_none(), false)
+    rule_for_host_with_intel(
+        h,
+        nvidia,
+        super::lower::host_intel_wave_none(),
+        super::lower::host_intel_xe_hpg(),
+    )
 }
 
 /// Extends [`rule_for_host`] with Alchemist Xe-HPG IGC hang bypass (`W22D-6`,
-/// `51-larp-battlemage` `47c5615`). Coordinator passes `host_intel_xe_hpg()` once wired.
+/// `51-larp-battlemage` `47c5615`).
 fn rule_for_host_with_intel(
     h: u64,
     nvidia: bool,
@@ -2150,6 +2146,18 @@ fn rules_for_with_phone(
         f.u32(bias as i32 as u32);
         any = true;
     }
+    // (tag 69) `WEAVE_LANES` (`W22D-2`): NVIDIA-only multi-lane mesh interleaving
+    let ms = program.as_ref().is_none_or(|p| {
+        p.stage == crate::HwStage::Ms || matches!(p.io, crate::native::StageIo::Ms(_))
+    });
+    if ms {
+        let lanes = lanes_in_one(h);
+        if lanes > 1 {
+            f.u64(WEAVE_LANES_TAG);
+            f.usize(lanes);
+            any = true;
+        }
+    }
     if idle_lds_reads_of(h) {
         f.u64(5);
         any = true;
@@ -2350,7 +2358,7 @@ fn scoped_gates_with_lowering(
     program: Option<&crate::NativeProgram>,
     sited: bool,
     l: &Lowering,
-) -> [(&'static str, bool); 34] {
+) -> [(&'static str, bool); 35] {
     scoped_gates_eval(
         h,
         program,
@@ -2368,7 +2376,7 @@ fn scoped_gates_eval(
     l: &Lowering,
     scene_opt_on: bool,
     tile_balance_on: bool,
-) -> [(&'static str, bool); 34] {
+) -> [(&'static str, bool); 35] {
     let all = program.is_none() || sited;
     let ms = program.as_ref().is_none_or(|p| {
         p.stage == crate::HwStage::Ms || matches!(p.io, crate::native::StageIo::Ms(_))
@@ -2446,6 +2454,7 @@ fn scoped_gates_eval(
         ("emit/rayquery.rs", all),
         ("emit/rect_vs.rs", super::rect_vs::is_zero_gs_rect_vs(h)),
         ("emit/sites.rs", all),
+        ("emit/t2_depth_upscale.rs", super::t2_depth_upscale::is_cs_depth_upscale(h)),
         ("emit/tile_balance.rs", tile_balance_on && h == TILE_BALANCE_HASH),
         // `V7-A7a`: `bvh_lift.rs` and `legacy/*` isolated to their active regimes/stages so
         // unrelated legacy edits never invalidate modern RTX/RDNA2+/Arc shaders.
@@ -2473,7 +2482,7 @@ fn scoped_gates(
     program: Option<&crate::NativeProgram>,
     sited: bool,
     alike: bool,
-) -> [(&'static str, bool); 34] {
+) -> [(&'static str, bool); 35] {
     let mut l = lowering_for(h, &[]);
     l.alike = alike;
     scoped_gates_with_lowering(h, program, sited, &l)
@@ -2493,7 +2502,7 @@ pub(crate) fn scoped_gates_for_test(
     program: Option<&crate::NativeProgram>,
     sited: bool,
     alike: bool,
-) -> [(&'static str, bool); 34] {
+) -> [(&'static str, bool); 35] {
     scoped_gates(h, program, sited, alike)
 }
 
@@ -3795,9 +3804,14 @@ mod w81b_scoped_tests {
         }
         let prev_nv = super::super::lower::TEST_HOST_NVIDIA.replace(Some(false));
         assert!(!travels_in_pairs(PAIRED[0].0, PAIRED[0].1));
+        assert_eq!(lanes_in_one(LANES[0].0), 1);
+        let non_nv_rules = rules_for_with_phone(LANES[0].0, &[], Rules::default(), None, None, 0);
         super::super::lower::TEST_HOST_NVIDIA.set(Some(true));
         assert!(travels_in_pairs(PAIRED[0].0, PAIRED[0].1));
         assert!(!travels_in_pairs(PAIRED[0].0 ^ 1, PAIRED[0].1));
+        assert_eq!(lanes_in_one(LANES[0].0), usize::from(LANES[0].1));
+        let nv_rules = rules_for_with_phone(LANES[0].0, &[], Rules::default(), None, None, 0);
+        assert_ne!(nv_rules, non_nv_rules, "WEAVE_LANES_TAG must change cache key on NVIDIA");
         super::super::lower::TEST_HOST_NVIDIA.set(prev_nv);
     }
 
@@ -3833,5 +3847,21 @@ mod w81b_scoped_tests {
                 );
             }
         }
+        // Verify rule_for_host wires host_intel_xe_hpg() as the 4th argument.
+        let prev_wn = super::super::lower::TEST_INTEL_WAVE_NONE.replace(Some(true));
+        let prev_xe = super::super::lower::TEST_INTEL_XE_HPG.replace(Some(true));
+        for h in bypass {
+            assert_eq!(rule_for_host(h, false), None, "Xe-HPG rule_for_host {h:016x}");
+        }
+        super::super::lower::TEST_INTEL_XE_HPG.set(Some(false));
+        for h in bypass {
+            assert_eq!(
+                rule_for_host(h, false),
+                Some(Rule::WaveWide),
+                "non-Xe-HPG rule_for_host {h:016x}"
+            );
+        }
+        super::super::lower::TEST_INTEL_XE_HPG.set(prev_xe);
+        super::super::lower::TEST_INTEL_WAVE_NONE.set(prev_wn);
     }
 }
