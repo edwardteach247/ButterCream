@@ -36,6 +36,119 @@ const MAX_UI_PLANE_BUDGET_BYTES: u32 = 256 << 20;
 static LETTERBOX_BASE: AtomicUsize = AtomicUsize::new(0);
 static APPROVED_UW_MAP_SIZE: AtomicU64 = AtomicU64::new(0);
 static APPROVED_UW_MAP_BUDGET: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static CUTSCENE_FRAME: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+static CUTSCENE_SCENE_ASPECT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// How scripted cutscenes are framed on ultrawide (>16:9) outputs (`Q-0.8`, `L1-pengvin ultrawide.rs`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum CutsceneFrame {
+    FullWidth = 0,
+    Original = 1,
+    Fill = 2,
+}
+
+impl CutsceneFrame {
+    fn current() -> Self {
+        match CUTSCENE_FRAME.load(Ordering::Acquire) {
+            1 => Self::Original,
+            2 => Self::Fill,
+            _ => Self::FullWidth,
+        }
+    }
+}
+
+/// Computes the vertical FOV `tan` scale for scripted cutscenes on ultrawide outputs (`Q-0.8`).
+pub fn cutscene_zoom(aspect: f32, ratio: f32, alpha: f32, frame: CutsceneFrame) -> Option<f32> {
+    const STOCK_ASPECT: f32 = 16.0 / 9.0;
+    if !aspect.is_finite() || f64::from(aspect) <= ULTRAWIDE_ASPECT_MIN || alpha.is_nan() || alpha <= 0.0 {
+        return None;
+    }
+    let ratio = if ratio.is_finite() && ratio > 0.0 { ratio } else { STOCK_ASPECT };
+    let picture = match frame {
+        CutsceneFrame::Original => ratio.clamp(STOCK_ASPECT, aspect),
+        CutsceneFrame::Fill => aspect,
+        CutsceneFrame::FullWidth => return None,
+    };
+    Some(1.0 + (STOCK_ASPECT / picture - 1.0) * alpha.min(1.0))
+}
+
+unsafe extern "win64" fn cutscene_lens_hook(camera: usize) {
+    use larp_loader::larp_titledb::w22_b2::{
+        CUTSCENE_LENS_RVA, LETTERBOX_OVERRIDE_RATIO_RVA, LETTERBOX_OVERRIDE_RVA,
+        LETTERBOX_RATIO_RVA,
+    };
+    const CAMERA_VFOV: usize = 0x70;
+    let base = LETTERBOX_BASE.load(Ordering::Acquire);
+    if base == 0 {
+        return;
+    }
+    // SAFETY: verified retail 1.0.2.1 lens routine redirected via `call_site`.
+    unsafe {
+        std::mem::transmute::<usize, unsafe extern "win64" fn(usize)>(base + CUTSCENE_LENS_RVA)(
+            camera,
+        );
+    }
+    // SAFETY: `.data` RVAs verified inside mapped image before hook installation.
+    let read_f32 = |rva: usize| unsafe { ((base + rva) as *const f32).read_volatile() };
+    let overridden = unsafe { ((base + LETTERBOX_OVERRIDE_RVA) as *const u8).read_volatile() } != 0;
+    let ratio = read_f32(if overridden {
+        LETTERBOX_OVERRIDE_RATIO_RVA
+    } else {
+        LETTERBOX_RATIO_RVA
+    });
+    let aspect = f32::from_bits(CUTSCENE_SCENE_ASPECT.load(Ordering::Acquire));
+    if let Some(zoom) = cutscene_zoom(aspect, ratio, cutscene_bars(), CutsceneFrame::current()) {
+        let vfov = (camera + CAMERA_VFOV) as *mut f32;
+        // SAFETY: camera object whose VFOV was just written by `CUTSCENE_LENS_RVA`.
+        unsafe { *vfov = ((*vfov * 0.5).to_radians().tan() * zoom).atan().to_degrees() * 2.0 };
+    }
+}
+
+fn install_cutscene_zoom(base: usize, image_size: usize, res: Option<(u32, u32)>) {
+    use larp_loader::larp_titledb::w22_b2::{
+        CUTSCENE_LENS_CALL_BYTES, CUTSCENE_LENS_CALL_RVA, CUTSCENE_LENS_RVA,
+        LETTERBOX_OVERRIDE_RATIO_RVA, LETTERBOX_OVERRIDE_RVA, LETTERBOX_RATIO_RVA,
+    };
+    let Some((w, h)) = res.filter(|&(w, h)| is_ultrawide_aspect(w, h)) else {
+        return;
+    };
+    let aspect = w as f32 / h as f32;
+    let mode = match std::env::var("LARP_UW_CUTSCENES").ok().as_deref() {
+        Some("original") => CutsceneFrame::Original,
+        Some("fill") => CutsceneFrame::Fill,
+        _ => CutsceneFrame::FullWidth,
+    };
+    CUTSCENE_FRAME.store(mode as u8, Ordering::Release);
+    CUTSCENE_SCENE_ASPECT.store(aspect.to_bits(), Ordering::Release);
+    if mode == CutsceneFrame::FullWidth {
+        return;
+    }
+    let in_img = |rva: usize, len: usize| rva.checked_add(len).is_some_and(|e| e <= image_size);
+    if !in_img(CUTSCENE_LENS_CALL_RVA, CUTSCENE_LENS_CALL_BYTES.len())
+        || !in_img(CUTSCENE_LENS_RVA, 4)
+        || !in_img(LETTERBOX_OVERRIDE_RVA, 1)
+        || !in_img(LETTERBOX_RATIO_RVA, 4)
+        || !in_img(LETTERBOX_OVERRIDE_RATIO_RVA, 4)
+    {
+        return;
+    }
+    // SAFETY: verified retail 1.0.2.1 call site before title threads start.
+    match unsafe {
+        larp_loader::call_site(
+            base + CUTSCENE_LENS_CALL_RVA,
+            &CUTSCENE_LENS_CALL_BYTES,
+            cutscene_lens_hook as *const () as usize,
+        )
+    } {
+        Ok(()) => tracing::info!(
+            mode = ?mode,
+            aspect,
+            "letterbox: Q-0.8 ultrawide cutscene zoom hook installed"
+        ),
+        Err(e) => tracing::warn!("letterbox: Q-0.8 cutscene zoom hook skipped: {e}"),
+    }
+}
 
 /// Aspect ratio threshold above 16:9 (~1.7955) to distinguish true ultrawide
 /// outputs from 16:9 (1.7778) and 16:10 (1.6000) modes.
@@ -440,6 +553,7 @@ pub fn install(blake3_hex: &str, base: usize, image_size: usize) {
             rva = format_args!("{LETTERBOX_BLEND_RVA:#x}"),
             "letterbox: registered retail LETTERBOX_BLEND probe for 21:9/32:9 cutscene bars"
         );
+        install_cutscene_zoom(base, image_size, res);
     }
     check_uw_map_plane_preflight(blake3_hex, base, image_size, res);
     // NS3-0.9: When no explicit resolution was set (default Series X 4K) and FG/HDR/Warp

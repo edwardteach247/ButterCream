@@ -2349,6 +2349,7 @@ extern "system" fn frame_token_posting(token: u64) -> u64 {
     larp_hle::dlss::render_frame_begins();
     crate::hud_virtual::frame_begins();
     crate::stream_speed::frame(None);
+    sync_reflection_upscale_if_needed();
     original(token)
 }
 
@@ -4499,6 +4500,42 @@ pub fn separate_reflection_tiles_for_destroy() -> (usize, usize) {
     (separated, restored)
 }
 
+/// `W22A-19(d)` (`02-larpcity #1366`): keeps the RT reflection upscale byte in step
+/// with the live GI tier across both `reflection_setup` (off-thread reset) and
+/// `frame_token_posting` (render thread), serialized by `REFL_SIZE_SYNC`.
+static REFL_SIZE_BASE: AtomicUsize = AtomicUsize::new(0);
+static REFL_SIZE_SYNC: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn sync_reflection_upscale(force: bool) {
+    use larp_loader::larp_titledb::w22_b2::{REFL_GI_TIER_RVA, REFL_SR_UPSCALE_RVA};
+    let base = REFL_SIZE_BASE.load(Ordering::Relaxed);
+    if base == 0 {
+        return;
+    }
+    // SAFETY: verified retail 1.0.2.1 `.data` RVAs stored after bounds check in `reflection_tiles`.
+    let (tier, cur) = unsafe {
+        (
+            ((base + REFL_GI_TIER_RVA) as *const i32).read_volatile(),
+            ((base + REFL_SR_UPSCALE_RVA) as *const u8).read_volatile(),
+        )
+    };
+    let want = u8::from(tier < 2); // Low/Medium (0,1) => half-res upscale (1); High/Ultra (>=2) => full (0).
+    if !force && cur == want {
+        return;
+    }
+    let _guard = REFL_SIZE_SYNC.lock().unwrap_or_else(|e| e.into_inner());
+    // Re-read under lock so stale thread views cannot overwrite newer tiers.
+    unsafe {
+        let tier2 = ((base + REFL_GI_TIER_RVA) as *const i32).read_volatile();
+        let want2 = u8::from(tier2 < 2);
+        ((base + REFL_SR_UPSCALE_RVA) as *mut u8).write_volatile(want2);
+    }
+}
+
+fn sync_reflection_upscale_if_needed() {
+    sync_reflection_upscale(false);
+}
+
 extern "system" fn reflection_setup(reset: *const c_void) {
     // SAFETY: relocated original reflection setup callback with matching signature.
     let original: extern "system" fn(*const c_void) =
@@ -4506,6 +4543,7 @@ extern "system" fn reflection_setup(reset: *const c_void) {
     let Some(slots) = REFLECTION_TILES.get() else {
         return original(reset);
     };
+    sync_reflection_upscale(true);
     // SAFETY: aligned pointer slots in the verified retail image data segment;
     // nothing draws while the frame-reset setup callback runs.
     let at = |address: usize| unsafe { &*(address as *const TileSlots) };
@@ -4529,6 +4567,21 @@ pub fn reflection_tiles(blake3_hex: &str, base: usize) {
         return;
     }
     let _ = REFLECTION_TILES.set(REFLECTION_TILE_SLOTS.map(|(first, second)| (base + first, base + second)));
+    if !std::env::var_os("LARP_RT_HIGH_FULL_REFLECTIONS").is_some_and(|v| v == "0") {
+        let size = larp_loader::mapped_image_size(base).unwrap_or(0);
+        let ok = [
+            larp_loader::larp_titledb::w22_b2::REFL_GI_TIER_RVA + 4,
+            larp_loader::larp_titledb::w22_b2::REFL_SR_UPSCALE_RVA + 1,
+            larp_loader::larp_titledb::w22_b2::REFL_HIGH_ROW_RVA + 0x2c,
+            larp_loader::larp_titledb::w22_b2::REFL_ULTRA_ROW_RVA + 0x2c,
+        ]
+        .into_iter()
+        .all(|end| end <= size);
+        if ok {
+            REFL_SIZE_BASE.store(base, Ordering::Release);
+            tracing::info!("hook: reflection_size #1366 upscale sync armed on reset + frame begin");
+        }
+    }
     // SAFETY: verified retail 1.0.2.1 hash mapped at `base`, before any title thread starts.
     match unsafe {
         larp_loader::detour(

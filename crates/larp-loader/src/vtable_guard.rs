@@ -109,6 +109,26 @@ pub unsafe fn apply_asked(base: usize, size: usize, build_hash: &str) -> Option<
         }
         Patched::Failed(why) => tracing::warn!(why, "vtable guard: title+0x27efb8 not patched"),
     }
+    // `W22A-3(b)` (`02-larpcity f5b818880 #1400`): pre-lock stale-job check before `lock(obj+0x10)`.
+    let prelock = StaleJobPreLockSpec {
+        rva: larp_titledb::w22_b2::STALE_JOB_PRELOCK_RVA,
+        code: larp_titledb::w22_b2::STALE_JOB_PRELOCK_CODE,
+        call_at: larp_titledb::w22_b2::STALE_JOB_PRELOCK_CALL_AT,
+        lock_rva: larp_titledb::w22_b2::STALE_JOB_LOCK_RVA,
+        lock_entry: larp_titledb::w22_b2::STALE_JOB_LOCK_ENTRY,
+        rdata_start_rva: larp_titledb::w22_b2::RDATA_START_RVA,
+        rdata_len: larp_titledb::w22_b2::RDATA_LEN,
+    };
+    // SAFETY: caller guarantees mapped image before title execution.
+    match unsafe { apply_stale_job_prelock_guard(base, size, prelock) } {
+        Patched::Done => tracing::info!(
+            "vtable guard: title+0x27efa9 pre-lock stale-job guard active (#1400, LARP_STALE_JOB_GUARD=0 disables)"
+        ),
+        Patched::Differs => {
+            tracing::warn!("vtable guard: not patched, bytes at pre-lock stale-job site differ")
+        }
+        Patched::Failed(why) => tracing::warn!(why, "vtable guard: pre-lock stale-job guard not patched"),
+    }
     Some(res)
 }
 
@@ -119,8 +139,8 @@ const JOB_STOCK_BYTES: [u8; 9] = [
     0x4c, 0x89, 0xf9, // mov rcx, r15
     0xff, 0x50, 0x08, // call qword ptr [rax+8]
 ];
-const RDATA_START_RVA: u32 = 0x05f4_1000;
-const RDATA_LEN: u32 = 0x067e_1c0c - RDATA_START_RVA;
+const RDATA_START_RVA: u32 = larp_titledb::w22_b2::RDATA_START_RVA;
+const RDATA_LEN: u32 = larp_titledb::w22_b2::RDATA_LEN;
 
 /// Builds the position-independent stale-job guard stub (`W15A-8`):
 /// checks `[r15]` lies in `[rdata_start, rdata_start + rdata_len)` before

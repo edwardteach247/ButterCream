@@ -71,6 +71,82 @@ use std::sync::{LazyLock, Mutex, OnceLock};
 use larp_game::hooks::Function;
 use larp_hle::mips::{self as layer, Kind, Range};
 
+#[path = "mips_first_range.rs"]
+mod first_range;
+
+/// Optional host `world_mip_bias()` probe registered for `W22D-5` imposter quality scaling.
+static WORLD_MIP_BIAS_PROBE: OnceLock<fn() -> f32> = OnceLock::new();
+static IMPOSTER_QUALITY_CUR: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(4);
+
+/// Registers the host `world_mip_bias` callback used by the `W22D-5` imposter quality hook.
+#[allow(dead_code)]
+pub fn set_world_mip_bias_probe(probe: fn() -> f32) {
+    let _ = WORLD_MIP_BIAS_PROBE.set(probe);
+}
+
+fn current_world_mip_bias() -> f32 {
+    WORLD_MIP_BIAS_PROBE.get().map_or(0.0, |p| {
+        let v = p();
+        if v.is_finite() { v.min(0.0) } else { 0.0 }
+    })
+}
+
+extern "win64" fn imposter_set_quality(quality: u32) {
+    use larp_loader::larp_titledb::w22_b2::{IMPOSTER_UNSEEN_OFFSET, IMPOSTER_UNSEEN_OFFSETS};
+    if quality >= 4 {
+        return;
+    }
+    let t = at();
+    let row = 4 * quality as usize;
+    // SAFETY: verified retail 1.0.2.1 globals checked during `install_imposter_quality`.
+    unsafe {
+        let unseen = get::<f32>(t.base + IMPOSTER_UNSEEN_OFFSETS + row);
+        put(t.base + IMPOSTER_UNSEEN_OFFSET, unseen);
+    }
+    IMPOSTER_QUALITY_CUR.store(quality, Ordering::Relaxed);
+    apply_imposter_quality(t);
+}
+
+fn apply_imposter_quality(t: &At) {
+    use larp_loader::larp_titledb::w22_b2::{IMPOSTER_LEVEL_OFFSET, IMPOSTER_LEVEL_OFFSETS};
+    let quality = IMPOSTER_QUALITY_CUR.load(Ordering::Relaxed);
+    if quality >= 4 {
+        return;
+    }
+    let dst = t.base + IMPOSTER_LEVEL_OFFSET;
+    // SAFETY: verified retail 1.0.2.1 globals.
+    unsafe {
+        let offset = get::<f32>(t.base + IMPOSTER_LEVEL_OFFSETS + 4 * quality as usize)
+            + current_world_mip_bias();
+        if get::<f32>(dst) != offset {
+            put(dst, offset);
+        }
+    }
+}
+
+/// Bytes the stream pool's count is short of what is handed out (`02-larpcity #1402`).
+static POOL_OWED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Returns how many of `gives` bytes may be released to the title's unsigned
+/// stream-pool counter without underflowing below zero (`02-larpcity #1402`).
+fn settle(owed: &std::sync::atomic::AtomicU64, gives: i64) -> u64 {
+    let left = |o: u64| i128::from(gives) - i128::from(o);
+    let mut prev = owed.load(Ordering::Relaxed);
+    loop {
+        let next = u64::try_from(-left(prev)).unwrap_or(0);
+        match owed.compare_exchange_weak(prev, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return u64::try_from(left(prev)).unwrap_or(0),
+            Err(actual) => prev = actual,
+        }
+    }
+}
+
+/// Signed bytes returned to the stream-pool counter for `pages_in` 64 KiB pages
+/// minus `small` bytes of small mip ranges (`02-larpcity #1402`).
+fn job_gives(pages_in: i32, small: i32) -> i64 {
+    (i64::from(pages_in) << 16) - i64::from(small)
+}
+
 /// The table of the build and where the image is.
 struct At {
     m: &'static larp_game::mips::Mips,
@@ -193,8 +269,23 @@ impl At {
     }
 
     fn pool_release(&self, bytes: u64) {
-        // SAFETY: `xmem_stream_pool_release(bytes)`.
-        unsafe { self.call1(self.m.calls.pool_release, bytes) };
+        self.pool_gives(i64::try_from(bytes).unwrap_or(i64::MAX));
+    }
+    fn pool_gives(&self, bytes: i64) {
+        if bytes < 0 {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::info!(
+                    short_bytes = bytes.unsigned_abs(),
+                    "mips: streaming job small textures exceeded reserved pages; debt paid by subsequent releases (#1402)"
+                );
+            });
+        }
+        let release = settle(&POOL_OWED, bytes);
+        if release != 0 {
+            // SAFETY: `xmem_stream_pool_release(bytes)`.
+            unsafe { self.call1(self.m.calls.pool_release, release) };
+        }
     }
     fn round_size(&self, bytes: u32) -> u32 {
         // SAFETY: `xmem_mip_round_alloc_size(bytes) -> bytes`.
@@ -666,7 +757,7 @@ extern "system" fn residency_update(job: u64) -> u64 {
         let out = get::<i32>(job + 0x7C);
         if out < 0 {
             // RVA 0x122DBB
-            t.pool_release(out.wrapping_mul(-65536) as i64 as u64);
+            t.pool_release(u64::from(out.unsigned_abs()) << 16);
         }
         let mut i = get::<u32>(job + 0x68);
         let write_at = get::<u32>(job + 0x6C);
@@ -738,7 +829,7 @@ extern "system" fn residency_update(job: u64) -> u64 {
         }
         // RVA 0x12308B
         let pages_in = get::<i32>(job + 0x78);
-        t.pool_release((i64::from(pages_in.wrapping_shl(16))).wrapping_sub(i64::from(counter)) as u64);
+        t.pool_gives(job_gives(pages_in, counter));
         put::<u64>(job + 0x58, u64::MAX);
         let pending = t.g(t.m.globals.jobs_pending);
         put::<usize>(pending, get::<usize>(get::<usize>(pending)));
@@ -2901,7 +2992,71 @@ pub fn install(blake3_hex: &str, base: usize) -> Result<(), String> {
                               would be half replaced", f.rva),
         }
     }
+    if larp_loader::larp_titledb::BuildId::RETAIL_1_0_2_1.matches_hex(blake3_hex) {
+        let img_size = larp_loader::mapped_image_size(base).unwrap_or(0);
+        // SAFETY: retail 1.0.2.1 image mapped at `base` with `img_size` bytes before title threads start.
+        unsafe { first_range::install(base, img_size) };
+        install_imposter_quality(base, img_size);
+    }
     Ok(())
+}
+
+fn install_imposter_quality(base: usize, img_size: usize) {
+    use larp_loader::larp_titledb::w22_b2::{
+        IMPOSTER_LEVEL_OFFSET, IMPOSTER_LEVEL_OFFSETS, IMPOSTER_QUALITY_ENTRY,
+        IMPOSTER_QUALITY_RVA, IMPOSTER_UNSEEN_OFFSET, IMPOSTER_UNSEEN_OFFSETS,
+    };
+    let in_bounds = |rva: usize, len: usize| rva.checked_add(len).is_some_and(|e| e <= img_size);
+    if !in_bounds(IMPOSTER_QUALITY_RVA, IMPOSTER_QUALITY_ENTRY.len())
+        || !in_bounds(IMPOSTER_LEVEL_OFFSET, 4)
+        || !in_bounds(IMPOSTER_LEVEL_OFFSETS, 16)
+        || !in_bounds(IMPOSTER_UNSEEN_OFFSET, 4)
+        || !in_bounds(IMPOSTER_UNSEEN_OFFSETS, 16)
+    {
+        return;
+    }
+    // SAFETY: bounds checked above; retail 1.0.2.1 image idle before title entry.
+    match unsafe {
+        larp_loader::replace(
+            base + IMPOSTER_QUALITY_RVA,
+            &IMPOSTER_QUALITY_ENTRY,
+            imposter_set_quality as *const () as usize,
+        )
+    } {
+        Ok(()) => tracing::info!(
+            rva = format_args!("{IMPOSTER_QUALITY_RVA:#x}"),
+            "mips: W22D-5 imposter_quality hook installed (world_mip_bias ready)"
+        ),
+        Err(e) => tracing::warn!(
+            rva = format_args!("{IMPOSTER_QUALITY_RVA:#x}"),
+            "mips: imposter_quality hook skipped: {e}"
+        ),
+    }
+}
+
+#[cfg(test)]
+mod pool_tests {
+    use super::{job_gives, settle};
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    #[test]
+    fn pool_debt_prevents_unsigned_underflow_and_pays_back() {
+        assert_eq!(job_gives(3, 0x1_1000), 0x1_F000);
+        assert_eq!(job_gives(1, 0x1_1000), -0x1000);
+        assert_eq!(job_gives(0, -0x3000), 0x3000);
+        assert_eq!(job_gives(0x8000, 0), 0x8000_0000);
+
+        let owed = AtomicU64::new(0);
+        let mut used = 0x1_0000u64;
+        used = used.checked_sub(settle(&owed, job_gives(1, 0x1_1000))).unwrap();
+        assert_eq!((used, owed.load(Relaxed)), (0x1_0000, 0x1000));
+        for (gives, want_rel, want_owed) in [(0x800, 0, 0x800), (0x3000, 0x2800, 0), (0x5000, 0x5000, 0)] {
+            let rel = settle(&owed, gives);
+            assert_eq!((rel, owed.load(Relaxed)), (want_rel, want_owed));
+            used = used.checked_sub(rel).unwrap();
+        }
+        assert_eq!(used, 0x1_0000 - 0x7800);
+    }
 }
 
 #[cfg(test)]

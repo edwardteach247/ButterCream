@@ -165,6 +165,9 @@ pub fn run(
     // root so a TDR arm from Safe Mode (`cache\safe-pipelines`) still activates on
     // the next normal launch (and vice versa).
     let dred_base = cfg.cache_subdir("pipelines")?;
+    // `Q-2.2` (`[CLEAN-ROOM]`, ref `38-neon-tequila be647bd`): 1-session consume of
+    // `dred-next-run.txt` post-crash auto-arm marker.
+    consume_dred_next_run_marker(&dred_base);
     let user_dred = std::env::var_os(larp_hle::gpu_details::SWITCH);
     let gpu_details_cfg = larp_hle::gpu_details::GpuDetailsConfig::default();
     if let Some(dred_val) = larp_hle::gpu_details::desired_dred_env(
@@ -724,6 +727,7 @@ pub fn run(
     crate::hooks::descriptor_tables(&hash, image.base());
     crate::hooks::turn_limit(&hash, image.base());
     crate::hooks::wcheap_final(&hash, image.base());
+    crate::w22_fixes::install(&hash, image.base(), image.info().size_of_image as usize);
     dlss(&hash, &image)?;
     if std::env::var("LARP_EXPERIMENTAL_VIRTUAL_HUD").as_deref() == Ok("1")
         && crate::hud_virtual::stage_address().is_some()
@@ -1912,4 +1916,44 @@ mod guest_text_lock_tests {
         assert_eq!(map_menu_ini_value("panel_advanced_info", "1"), Some("1"));
         assert_eq!(map_menu_ini_value("panel_advanced_info", "0"), None);
     }
+
+    #[test]
+    fn dred_next_run_marker_arms_once_and_removes_file() {
+        let dir = std::env::temp_dir().join(format!("bc_dred_marker_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let marker = dir.join("dred-next-run.txt");
+        std::fs::write(&marker, "1\n").unwrap();
+        assert_eq!(take_dred_next_run_marker(&dir), Some("1".to_owned()));
+        assert!(!marker.exists(), "marker must be consumed after one session");
+        assert_eq!(take_dred_next_run_marker(&dir), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// Reads and deletes `dred-next-run.txt` (1-session post-crash auto-arm marker, `Q-2.2`).
+fn take_dred_next_run_marker(dred_base: &std::path::Path) -> Option<String> {
+    let marker = dred_base.join("dred-next-run.txt");
+    let raw = std::fs::read_to_string(&marker).ok()?;
+    let _ = std::fs::remove_file(&marker);
+    let val = raw.trim();
+    if val.is_empty() || val == "0" {
+        None
+    } else {
+        Some(val.to_owned())
+    }
+}
+
+fn consume_dred_next_run_marker(dred_base: &std::path::Path) {
+    let Some(val) = take_dred_next_run_marker(dred_base) else {
+        return;
+    };
+    if std::env::var_os("LARP_DRED").is_none() {
+        // SAFETY: single-threaded startup before D3D12 device creation or title threads.
+        unsafe { std::env::set_var("LARP_DRED", &val) };
+    }
+    tracing::info!(
+        value = %val,
+        "dred: consumed 1-session dred-next-run.txt post-crash marker (Q-2.2)"
+    );
 }

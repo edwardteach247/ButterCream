@@ -28,6 +28,7 @@ use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
 use crate::script_report::{LOAD_RVA, TITLE_HASH, read, script, word};
 use larp_titledb::fn2_p07::{SCRIPT_AFTER_LIST_RVA, SCRIPT_LIST_READ_RVA};
+use larp_titledb::w22_b2::{EMPTY_READ_SITES, EMPTY_SEARCH_SITES, EmptyReadKind, EmptyReadReg};
 use larp_titledb::{SymbolId, TitleDb};
 
 /// The interpreter's 32-bit load: `mov rcx,[r13]`, `mov rdx,[rcx-8]`, `mov edx,[rdx]` (the fault), `jmp`.
@@ -146,13 +147,51 @@ fn now() -> Counts {
 impl fmt::Display for Counts {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let [first, second, searches, list_reads, given_up] = self.0;
+        let empty = empty_read_count();
         write!(
             f,
             "script guard: handles of a missing object skipped {first} and {second} times, entity searches without \
-             a model answered {searches} times, null list reads answered {list_reads} times, repeats given up {given_up}"
+             a model answered {searches} times, null list reads answered {list_reads} times, empty reads answered \
+             {empty} times, repeats given up {given_up}"
         )
     }
 }
+
+/// One-line crash report note when `#1415` answered any null-address read before a fault.
+pub(crate) fn empty_read_note() -> Option<String> {
+    let n = empty_read_count();
+    (n != 0).then(|| {
+        format!("  before this, {n} read(s) through a null address were answered (LARP_EMPTY_READS)")
+    })
+}
+
+/// Parameterized `#1415` empty-read table materialized from `larp_titledb::w22_b2::EMPTY_READ_SITES`
+/// so zero raw retail RVAs live in `larp-loader`.
+const EMPTY_SITES: [EmptyReadSite; EMPTY_READ_SITES.len()] = {
+    let mut out = [EmptyReadSite {
+        rva: 0,
+        code: &[],
+        action: EmptyReadAction::ZeroReg(EmptyReg::Rax),
+    }; EMPTY_READ_SITES.len()];
+    let mut i = 0;
+    while i < EMPTY_READ_SITES.len() {
+        let row = EMPTY_READ_SITES[i];
+        let reg = match row.kind {
+            EmptyReadKind::Zero(r) | EmptyReadKind::CmpZero(r) => match r {
+                EmptyReadReg::Rax => EmptyReg::Rax,
+                EmptyReadReg::Rcx => EmptyReg::Rcx,
+                EmptyReadReg::Rdx => EmptyReg::Rdx,
+            },
+        };
+        let action = match row.kind {
+            EmptyReadKind::Zero(_) => EmptyReadAction::ZeroReg(reg),
+            EmptyReadKind::CmpZero(_) => EmptyReadAction::CmpZeroReg(reg),
+        };
+        out[i] = EmptyReadSite { rva: row.rva, code: row.code, action };
+        i += 1;
+    }
+    out
+};
 
 /// What a normal thread should log, if there is something new: each of the first eight of a kind, then each
 /// doubling. For one thread that asks now and then.
@@ -178,9 +217,12 @@ pub(crate) fn recover(fault: &EXCEPTION_RECORD, ctx: &mut CONTEXT) -> bool {
     if base == 0 {
         return false;
     }
-    let Some(kind) = recover_for(base, fault, ctx, Instant::now) else { return false };
-    COUNTS[kind].fetch_add(1, Ordering::Relaxed);
-    kind != GIVEN_UP
+    if let Some(kind) = recover_for(base, fault, ctx, Instant::now) {
+        COUNTS[kind].fetch_add(1, Ordering::Relaxed);
+        return kind != GIVEN_UP;
+    }
+    answer_empty_read(base, &EMPTY_SITES, fault, ctx)
+        || answer_empty_search(base, fault, ctx)
 }
 
 /// Which of [`COUNTS`] the fault counts as. `ctx` is changed only for an answer.
@@ -742,8 +784,6 @@ pub enum EmptyReg {
     Rax,
     Rcx,
     Rdx,
-    R8,
-    R9,
 }
 
 /// Effect of a verified interpreter read-through-null instruction.
@@ -774,8 +814,6 @@ fn reg_get(ctx: &CONTEXT, reg: EmptyReg) -> u64 {
         EmptyReg::Rax => ctx.Rax,
         EmptyReg::Rcx => ctx.Rcx,
         EmptyReg::Rdx => ctx.Rdx,
-        EmptyReg::R8 => ctx.R8,
-        EmptyReg::R9 => ctx.R9,
     }
 }
 
@@ -784,8 +822,6 @@ fn reg_zero(ctx: &mut CONTEXT, reg: EmptyReg) {
         EmptyReg::Rax => ctx.Rax = 0,
         EmptyReg::Rcx => ctx.Rcx = 0,
         EmptyReg::Rdx => ctx.Rdx = 0,
-        EmptyReg::R8 => ctx.R8 = 0,
-        EmptyReg::R9 => ctx.R9 = 0,
     }
 }
 
@@ -798,9 +834,6 @@ pub fn answer_empty_read(
     fault: &EXCEPTION_RECORD,
     ctx: &mut CONTEXT,
 ) -> bool {
-    if std::env::var_os("LARP_EMPTY_READS").is_some_and(|v| v == "0") {
-        return false;
-    }
     if fault.ExceptionCode != EXCEPTION_ACCESS_VIOLATION
         || fault.ExceptionFlags != 0
         || fault.NumberParameters != 2
@@ -814,6 +847,9 @@ pub fn answer_empty_read(
     let Some(site) = sites.iter().find(|s| s.rva == rva) else {
         return false;
     };
+    if std::env::var_os("LARP_EMPTY_READS").is_some_and(|v| v == "0") {
+        return false;
+    }
     let len = site.code.len();
     if len == 0 || len > 15 {
         return false;
@@ -858,4 +894,68 @@ pub fn answer_empty_read(
     ctx.Rip = ctx.Rip.wrapping_add(len as u64);
     EMPTY_READ_COUNT.fetch_add(1, Ordering::Relaxed);
     true
+}
+
+/// Answers the 5 verified empty-result searches from `02-larpcity #1415`
+/// (`EMPTY_SEARCH_SITES` in `larp-titledb::w22_b2`) by jumping to each
+/// function's own "nothing found" epilogue after verifying live code bytes.
+fn answer_empty_search(base: usize, fault: &EXCEPTION_RECORD, ctx: &mut CONTEXT) -> bool {
+    if fault.ExceptionCode != EXCEPTION_ACCESS_VIOLATION
+        || fault.ExceptionFlags != 0
+        || fault.NumberParameters != 2
+        || fault.ExceptionInformation[0] != 0
+        || fault.ExceptionInformation[1] >= EMPTY_READ_LIMIT
+        || fault.ExceptionAddress as usize != ctx.Rip as usize
+    {
+        return false;
+    }
+    let rva = (ctx.Rip as usize).wrapping_sub(base);
+    let Some(site) = EMPTY_SEARCH_SITES.iter().find(|s| s.at == rva) else {
+        return false;
+    };
+    if fault.ExceptionInformation[1] != site.field
+        || std::env::var_os("LARP_EMPTY_READS").is_some_and(|v| v == "0")
+    {
+        return false;
+    }
+    if !verify_live_bytes(base, site.at, site.code)
+        || !verify_live_bytes(base, site.end, site.end_code)
+    {
+        return false;
+    }
+    if let Some((rsp_off, callers)) = site.callers {
+        let Some(ret_addr) = (ctx.Rsp as usize).checked_add(rsp_off).and_then(word) else {
+            return false;
+        };
+        let call_rva = ret_addr.wrapping_sub(base).wrapping_sub(5);
+        if !callers.contains(&call_rva) {
+            return false;
+        }
+    }
+    ctx.Rip = (base + site.end) as u64;
+    EMPTY_READ_COUNT.fetch_add(1, Ordering::Relaxed);
+    true
+}
+
+fn verify_live_bytes(base: usize, rva: usize, expected: &[u8]) -> bool {
+    let len = expected.len();
+    if len == 0 || len > 32 {
+        return false;
+    }
+    let Some(addr) = base.checked_add(rva) else {
+        return false;
+    };
+    let mut live = [0u8; 32];
+    let mut copied = 0;
+    // SAFETY: OS validates readability of `addr..addr+len` via `ReadProcessMemory`.
+    let ok = unsafe {
+        windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory(
+            GetCurrentProcess(),
+            addr as *const _,
+            live.as_mut_ptr().cast(),
+            len,
+            &mut copied,
+        )
+    };
+    ok != 0 && copied == len && &live[..len] == expected
 }

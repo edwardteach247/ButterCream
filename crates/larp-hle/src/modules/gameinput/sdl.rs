@@ -809,6 +809,8 @@ struct Pad {
     gamepad: Gamepad,
     name: String,
     raw: Raw,
+    /// Whether SDL reads this pad through XInput (`W22A-16`, `super::motors`).
+    xinput: bool,
     /// Suppresses buttons already held on the controller's first report (`W20E-1`).
     stuck_buttons: StuckButtons,
     /// Suppresses duplicate rising-edge presses across slot handoff/reconnect (`W20E-1`).
@@ -1097,11 +1099,20 @@ impl Thread<'_> {
         }
     }
 
+    fn xinput_slots(&self) -> Vec<usize> {
+        self.pads
+            .iter()
+            .enumerate()
+            .filter_map(|(slot, p)| p.as_ref().filter(|p| p.xinput).map(|_| slot))
+            .collect()
+    }
+
     /// Closes the pads that went, opens those that came.
     fn plug(&mut self) {
         let Some(listed) = self.api.gamepads() else {
             return;
         };
+        let xinput_before = self.xinput_slots();
         for slot in 0..PADS {
             let Some(pad) = &self.pads[slot] else {
                 continue;
@@ -1159,6 +1170,14 @@ impl Thread<'_> {
             });
             let is_playstation = sony.is_some() || matches!(gamepad_type, Some(3 | 4 | 5));
             let is_nintendo = !is_playstation && matches!(gamepad_type, Some(7 | 10));
+            let xinput = self.api.get_gamepad_path.is_some_and(|get_path| {
+                // SAFETY: open gamepad; SDL string or null.
+                let p = unsafe { get_path(gamepad) };
+                !p.is_null()
+                    && unsafe { CStr::from_ptr(p) }
+                        .to_string_lossy()
+                        .starts_with("XInput#")
+            });
             let trigger_rumble = sony != Some(super::playstation::Sony::DualSense)
                 && match (self.api.get_gamepad_properties, self.api.get_boolean_property) {
                     (Some(props_fn), Some(bool_fn)) => {
@@ -1196,6 +1215,7 @@ impl Thread<'_> {
                 gamepad,
                 name,
                 raw,
+                xinput,
                 stuck_buttons,
                 dup_press,
                 wheel_impulse_active: false,
@@ -1227,6 +1247,13 @@ impl Thread<'_> {
         };
         self.shared.pad_kind.store(kind as u8, Ordering::Relaxed);
         LATEST_PROMPT_PAD.store(kind as u8, Ordering::Relaxed);
+        let xinput_after = self.xinput_slots();
+        if xinput_after != xinput_before {
+            match xinput_after.as_slice() {
+                [_] => super::motors::connected(),
+                _ => super::motors::gone(),
+            }
+        }
     }
 
     /// The open pads' states into the snapshot.
@@ -1315,6 +1342,9 @@ impl Thread<'_> {
     fn silence_pad(&self, pad: &Pad) {
         // SAFETY: open gamepad.
         unsafe {
+            if pad.xinput && super::motors::takes() {
+                super::motors::set(0, 0);
+            }
             let _ = (self.api.rumble_gamepad)(pad.gamepad, 0, 0, 0);
             if pad.sony == Some(super::playstation::Sony::DualSense) {
                 if let Some(send_effect) = self.api.send_gamepad_effect {
@@ -1371,36 +1401,43 @@ impl Thread<'_> {
                 }
                 continue;
             }
-            // 1. Main low/high motors (all gamepads including DualSense).
+            // 1. Main low/high motors (single XInput pad routed via `Windows.Gaming.Input` to avoid stuck wireless rumble).
             let asked_main = asked[slot].map(|[low, high, _, _]| (low, high));
-            let held_main = pad
-                .rumble
-                .filter(|(_, sent)| sent.elapsed() >= RUMBLE_RESEND)
-                .map(|(speeds, _)| speeds);
-            if let Some(speeds @ (low, high)) = asked_main.or(held_main) {
-                let stop = speeds == (0, 0);
-                // SAFETY: an open gamepad.
-                let sent = unsafe {
-                    (self.api.rumble_gamepad)(
-                        pad.gamepad,
-                        low,
-                        high,
-                        if stop { 0 } else { RUMBLE_HOLD_MS },
-                    )
-                };
-                if !sent && !self.rumble_refused {
-                    self.rumble_refused = true;
-                    tracing::warn!(
-                        slot,
-                        "host pads: SDL refused a rumble, the pad stays still: {}",
-                        self.api.error()
-                    );
+            if pad.xinput && super::motors::takes() {
+                if let Some((low, high)) = asked_main {
+                    super::motors::set(low, high);
                 }
-                let (next_state, retry_stop) = next_rumble_state(stop, sent, speeds, Instant::now());
-                if retry_stop {
-                    RUMBLE_STOP_RETRIES.fetch_add(1, Ordering::Relaxed);
+                pad.rumble = None;
+            } else {
+                let held_main = pad
+                    .rumble
+                    .filter(|(_, sent)| sent.elapsed() >= RUMBLE_RESEND)
+                    .map(|(speeds, _)| speeds);
+                if let Some(speeds @ (low, high)) = asked_main.or(held_main) {
+                    let stop = speeds == (0, 0);
+                    // SAFETY: an open gamepad.
+                    let sent = unsafe {
+                        (self.api.rumble_gamepad)(
+                            pad.gamepad,
+                            low,
+                            high,
+                            if stop { 0 } else { RUMBLE_HOLD_MS },
+                        )
+                    };
+                    if !sent && !self.rumble_refused {
+                        self.rumble_refused = true;
+                        tracing::warn!(
+                            slot,
+                            "host pads: SDL refused a rumble, the pad stays still: {}",
+                            self.api.error()
+                        );
+                    }
+                    let (next_state, retry_stop) = next_rumble_state(stop, sent, speeds, Instant::now());
+                    if retry_stop {
+                        RUMBLE_STOP_RETRIES.fetch_add(1, Ordering::Relaxed);
+                    }
+                    pad.rumble = next_state;
                 }
-                pad.rumble = next_state;
             }
 
             // 2. DualSense adaptive triggers + lightbar via SDL3 HIDAPI (never call trigger rumble).
