@@ -15868,8 +15868,10 @@ enum SideEvent {
     },
     Signal {
         after_number: u64,
+        queue: Option<usize>,
         fence: usize,
         value: u64,
+        queued_ms: u64,
     },
 }
 
@@ -18077,6 +18079,16 @@ fn stale_under_flights(runs: &[&HostList]) -> bool {
 /// air, if there are any, and is set when they are settled. Whether it
 /// did; if not the caller sets the fence now.
 pub(crate) fn late_signal(fence: usize, value: u64) -> bool {
+    late_signal_on(None, fence, value)
+}
+
+/// Queue-tagged variant of [`late_signal`] (`W22A-15`, `104-favela 175b6c4`):
+/// tags the deferred signal with its originating host queue so a stalled
+/// flight on the other queue is detected cleanly via `RelayStuck` (700 ms).
+///
+/// Coordinator stitch hook in `queue.rs`:
+/// replace `crate::host::late_signal(f, v)` with `crate::host::late_signal_on(Some(q), f, v)`.
+pub(crate) fn late_signal_on(queue: Option<usize>, fence: usize, value: u64) -> bool {
     if !late() {
         return false;
     }
@@ -18088,7 +18100,13 @@ pub(crate) fn late_signal(fence: usize, value: u64) -> bool {
         return false;
     }
     let after_number = PUSHED_MAX.load(Ordering::Acquire);
-    line.side_events.push_back(SideEvent::Signal { after_number, fence, value });
+    line.side_events.push_back(SideEvent::Signal {
+        after_number,
+        queue,
+        fence,
+        value,
+        queued_ms: now_ms(),
+    });
     SIDE_EVENTS_NONEMPTY.store(true, Ordering::SeqCst);
     LATE_STATS[14].fetch_add(1, Ordering::Relaxed);
     drop(line);
@@ -18105,6 +18123,15 @@ pub(crate) fn late_signal(fence: usize, value: u64) -> bool {
     true
 }
 
+/// `W22A-15`: default-ON 700 ms diagnostic warning threshold for a deferred
+/// `SideEvent::Signal` waiting behind an unlanded flight on either queue.
+const RELAY_STUCK_WARN_MS: u64 = 700;
+
+#[inline]
+fn relay_signal_stuck(queued_ms: u64, now: u64) -> bool {
+    queued_ms != 0 && now.saturating_sub(queued_ms) >= RELAY_STUCK_WARN_MS
+}
+
 /// `LARP_FRAME_AHEAD`: true when the batch the relay is currently landing writes title memory.
 static BATCH_EFFECTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -18119,7 +18146,7 @@ pub(crate) fn ahead_strict(fence: usize, value: u64) -> Option<bool> {
     }
     let line = line();
     let after_number = line.side_events.iter().find_map(|ev| match *ev {
-        SideEvent::Signal { after_number, fence: f, value: v }
+        SideEvent::Signal { after_number, fence: f, value: v, .. }
             if f == fence && crate::queue::ahead::reached(v, value) =>
         {
             Some(after_number)
@@ -18866,14 +18893,41 @@ fn relay_worker() {
                                 remaining.push_back(SideEvent::Write { queue, fence, at, what, bytes });
                             }
                         }
-                        SideEvent::Signal { after_number, fence, value } => {
+                        SideEvent::Signal { after_number, queue, fence, value, queued_ms } => {
                             if ahead_on {
                                 signal_afters.push((after_number, fence, value));
                             }
                             if both_empty || after_number <= safe_finished {
                                 ready_signals.push((fence, value));
                             } else {
-                                remaining.push_back(SideEvent::Signal { after_number, fence, value });
+                                if relay_signal_stuck(queued_ms, now_ms()) {
+                                    static LAST_STUCK_WARN_MS: std::sync::atomic::AtomicU64 =
+                                        std::sync::atomic::AtomicU64::new(0);
+                                    let now = now_ms();
+                                    let prev = LAST_STUCK_WARN_MS.load(Ordering::Relaxed);
+                                    if now.saturating_sub(prev) >= 2_000
+                                        && LAST_STUCK_WARN_MS
+                                            .compare_exchange(prev, now, Ordering::Relaxed, Ordering::Relaxed)
+                                            .is_ok()
+                                    {
+                                        tracing::warn!(
+                                            queue = ?queue,
+                                            after_number,
+                                            safe_finished,
+                                            waited_ms = now.saturating_sub(queued_ms),
+                                            fence = format_args!("{fence:#x}"),
+                                            value,
+                                            "RelayStuck: deferred fence signal waiting >=700 ms behind unlanded flight"
+                                        );
+                                    }
+                                }
+                                remaining.push_back(SideEvent::Signal {
+                                    after_number,
+                                    queue,
+                                    fence,
+                                    value,
+                                    queued_ms,
+                                });
                             }
                         }
                     }
@@ -23710,9 +23764,13 @@ impl Host {
                     unsafe { queue_wait(&self.queues[crate::queues::GRAPHICS], &fence, val) }
                 };
                 if let Err(e) = waited {
-                    tracing::warn!(error = %e, val, "gpu_detile: async compute queue_wait failed");
+                    tracing::warn!(error = %e, val, "gpu_detile: async compute queue_wait failed; falling back to inline DIRECT detile");
                     crate::gpu_detile::note_async_fallback();
-                    None
+                    // SAFETY: `list` is open on `larp-mips-encode`; re-record detile inline so
+                    // `Op::GpuDetile` never silently drops destinations or leaves stale VRAM contents.
+                    unsafe {
+                        crate::gpu_detile::record_dispatches(&self.device, list, &scratch, scratch_state, &batch_refs)
+                    }
                 } else {
                     Some(offsets)
                 }
@@ -24593,9 +24651,13 @@ impl Host {
                     unsafe { queue_wait(&self.queues[crate::queues::GRAPHICS], &fence, val) }
                 };
                 if let Err(e) = waited {
-                    tracing::warn!(error = %e, val, "gpu_detile: async compute queue_wait failed");
+                    tracing::warn!(error = %e, val, "gpu_detile: async compute queue_wait failed; falling back to inline DIRECT detile");
                     crate::gpu_detile::note_async_fallback();
-                    None
+                    // SAFETY: `list` is open on `larp-mips-encode`; re-record detile inline so
+                    // `Op::GpuDetile` never silently drops destinations or leaves stale VRAM contents.
+                    unsafe {
+                        crate::gpu_detile::record_dispatches(&self.device, list, &scratch, scratch_state, &batch_refs)
+                    }
                 } else {
                     Some(offsets)
                 }
@@ -44708,8 +44770,37 @@ pub fn set_borderless(on: bool) -> bool {
     }
 }
 
+/// Optional mouse-drag cancel hook registered by `larp-hle` (avoids a cyclic
+/// `larp-gpu -> larp-hle` crate dependency). Coordinator stitch hook: call
+/// `larp_gpu::host::register_drag_cancel_hook(larp_hle::settings::look::cancel_mouse_drag_on_message);`
+/// during startup so `WM_CANCELMODE | WM_KILLFOCUS | WM_CAPTURECHANGED | WM_SIZE`
+/// invoke `look.rs:2261` directly.
+static DRAG_CANCEL_HOOK: OnceLock<fn(u32) -> bool> = OnceLock::new();
+
+#[allow(dead_code)] // Coordinator stitch target: register `larp_hle::settings::look::cancel_mouse_drag_on_message` at startup.
+pub fn register_drag_cancel_hook(hook: fn(u32) -> bool) {
+    let _ = DRAG_CANCEL_HOOK.set(hook);
+}
+
+#[inline]
+fn maybe_cancel_mouse_drag(message: u32) {
+    if matches!(
+        message,
+        windows::Win32::UI::WindowsAndMessaging::WM_CANCELMODE
+            | WM_KILLFOCUS
+            | windows::Win32::UI::WindowsAndMessaging::WM_CAPTURECHANGED
+            | WM_SIZE
+    ) && let Some(hook) = DRAG_CANCEL_HOOK.get()
+    {
+        let _ = hook(message);
+    }
+}
+
 pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lparam: isize) -> bool {
     let shown = SHOWN_IN.load(Ordering::Acquire);
+    if shown != 0 && hwnd as usize == shown {
+        maybe_cancel_mouse_drag(message);
+    }
     if message == windows::Win32::UI::WindowsAndMessaging::WM_WINDOWPOSCHANGING
         && shown != 0
         && hwnd as usize == shown

@@ -16,6 +16,10 @@ use windows::core::PCSTR;
 
 mod fixed_list;
 pub(crate) use fixed_list::FixedList;
+#[path = "runaway.rs"]
+pub(crate) mod runaway;
+#[path = "suspects.rs"]
+pub(crate) mod suspects;
 
 use super::{Shader, Translated};
 use crate::host::host;

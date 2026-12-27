@@ -5459,8 +5459,9 @@ fn widen_indirect_sync(scope: &mut u32) {
     }
 }
 
-/// Returns whether `sync` and `access` are mutually compatible for depth-stencil
-/// participation on one side of a D3D12 Enhanced `Global` barrier.
+/// Returns whether `sync` and `access` are mutually compatible on one side of a
+/// D3D12 Enhanced `Global` barrier (`W22A-16` clean-room full bidirectional
+/// D3D12 Enhanced Barriers `id=1331` sanitizer reusing `pair_legal`).
 #[inline]
 fn sync_fits(sync: u32, access: u32) -> bool {
     if sync == SYNC_NONE
@@ -5471,79 +5472,7 @@ fn sync_fits(sync: u32, access: u32) -> bool {
     {
         return true;
     }
-    const DS_ACCESS: u32 = ACCESS_DEPTH_STENCIL_READ | ACCESS_DEPTH_STENCIL_WRITE;
-    let exp = expand_sync(sync);
-    let has_ds_access = (access & DS_ACCESS) != 0;
-    let has_ds_sync = (exp & SYNC_DEPTH_STENCIL) != 0;
-    if has_ds_access && !has_ds_sync {
-        return false;
-    }
-    if (sync & SYNC_DEPTH_STENCIL) != 0 && !has_ds_access {
-        return false;
-    }
-    if !has_ds_sync {
-        return true;
-    }
-    let other_access = access & !DS_ACCESS;
-    if other_access == 0 {
-        return true;
-    }
-    let other_sync = exp & !SYNC_DEPTH_STENCIL;
-    if other_sync == 0 {
-        return false;
-    }
-    let mut supported = 0u32;
-    if other_sync & SYNC_INDEX_INPUT != 0 {
-        supported |= ACCESS_INDEX_BUFFER;
-    }
-    if other_sync & SYNC_VERTEX_SHADING != 0 {
-        supported |= ACCESS_VERTEX_BUFFER
-            | ACCESS_CONSTANT_BUFFER
-            | ACCESS_SHADER_RESOURCE
-            | ACCESS_UNORDERED_ACCESS
-            | ACCESS_STREAM_OUTPUT;
-    }
-    if other_sync & SYNC_PIXEL_SHADING != 0 {
-        supported |= ACCESS_CONSTANT_BUFFER
-            | ACCESS_SHADER_RESOURCE
-            | ACCESS_UNORDERED_ACCESS
-            | ACCESS_SHADING_RATE_SOURCE;
-    }
-    if other_sync & SYNC_COMPUTE_SHADING != 0 {
-        supported |= ACCESS_CONSTANT_BUFFER | ACCESS_SHADER_RESOURCE | ACCESS_UNORDERED_ACCESS;
-    }
-    if other_sync & SYNC_RAYTRACING != 0 {
-        supported |= ACCESS_CONSTANT_BUFFER
-            | ACCESS_SHADER_RESOURCE
-            | ACCESS_UNORDERED_ACCESS
-            | ACCESS_RTAS_READ;
-    }
-    if other_sync & SYNC_RENDER_TARGET != 0 {
-        supported |= ACCESS_RENDER_TARGET;
-    }
-    if other_sync & SYNC_COPY != 0 {
-        supported |= ACCESS_COPY_SOURCE | ACCESS_COPY_DEST;
-    }
-    if other_sync & SYNC_RESOLVE != 0 {
-        supported |= ACCESS_RESOLVE_SOURCE | ACCESS_RESOLVE_DEST;
-    }
-    if other_sync & SYNC_EXECUTE_INDIRECT != 0 {
-        supported |= ACCESS_INDIRECT_ARGUMENT;
-    }
-    if other_sync & SYNC_CLEAR_UAV != 0 {
-        supported |= ACCESS_UNORDERED_ACCESS;
-    }
-    if other_sync & SYNC_BUILD_RTAS != 0 {
-        supported |= ACCESS_RTAS_READ
-            | ACCESS_RTAS_WRITE
-            | ACCESS_SHADER_RESOURCE
-            | ACCESS_UNORDERED_ACCESS
-            | ACCESS_CONSTANT_BUFFER;
-    }
-    if other_sync & SYNC_COPY_RTAS != 0 {
-        supported |= ACCESS_RTAS_READ | ACCESS_RTAS_WRITE | ACCESS_COPY_SOURCE | ACCESS_COPY_DEST;
-    }
-    (other_access & !supported) == 0
+    pair_legal(sync, access, 0)
 }
 
 impl Read {
@@ -10973,12 +10902,17 @@ pub(crate) fn title_transition(list: &HostList, resource: usize, subresource: u3
     title_groups(list, 1, std::ptr::from_ref(&group).cast());
 }
 
-/// Compute shader summing the exposure histograms (`12-funk-larp deb3486` / `#1156`).
+/// Compute shader summing the exposure histograms (`12-funk-larp deb3486` / `#1156`,
+/// `20-tequila f8be5fa3` `W22A-10`: `COMPUTE/UAV -> COMPUTE/(UAV|READ)` default-ON
+/// across NVIDIA/AMD/Intel; `LARP_EXPOSURE_WAIT=0` kill-switch).
 const EXPOSURE_SUMS: &str = "214cae4f6e1ef745";
 
 const EXPOSURE_WAIT: Global = Global {
     sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
-    access: [ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS],
+    access: [
+        ACCESS_UNORDERED_ACCESS,
+        ACCESS_UNORDERED_ACCESS | ACCESS_SHADER_RESOURCE,
+    ],
 };
 
 fn exposure_wait_asked() -> Option<bool> {
@@ -10994,20 +10928,19 @@ fn exposure_wait_asked() -> Option<bool> {
     })
 }
 
-fn exposure_waits(asked: Option<bool>, intel: bool, hash: &str) -> bool {
-    asked.unwrap_or(intel) && hash.eq_ignore_ascii_case(EXPOSURE_SUMS)
+fn exposure_waits(asked: Option<bool>, _intel: bool, hash: &str) -> bool {
+    asked.unwrap_or(true) && hash.eq_ignore_ascii_case(EXPOSURE_SUMS)
 }
 
-/// Fast-path gate: `false` on NVIDIA/AMD when `LARP_EXPOSURE_WAIT` is unset so
-/// `State::dispatch` pays 1 relaxed/OnceLock check and skips stage hash loops.
+/// Fast-path gate: default-ON across NVIDIA/AMD/Intel (`LARP_EXPOSURE_WAIT=0` disables).
 #[inline]
 pub(crate) fn exposure_wait_active() -> bool {
-    exposure_wait_asked().unwrap_or_else(crate::host::is_intel_vendor)
+    exposure_wait_asked().unwrap_or(true)
 }
 
-/// Inserts a scoped `COMPUTE/UAV -> COMPUTE/UAV` global barrier ahead of
-/// `214cae4f6e1ef745` on Intel Arc adapters (or when `LARP_EXPOSURE_WAIT=1`)
-/// to prevent runaway white exposure after scene cuts (`#1156`).
+/// Inserts a scoped `COMPUTE/UAV -> COMPUTE/(UAV|READ)` global barrier ahead of
+/// `214cae4f6e1ef745` (`W22A-10`, `20-tequila f8be5fa3`) to prevent runaway white
+/// exposure after scene cuts on NVIDIA/AMD/Intel (`LARP_EXPOSURE_WAIT=0` disables).
 pub(crate) fn exposure_wait(list: &HostList, hash: &str) {
     if !exposure_waits(exposure_wait_asked(), crate::host::is_intel_vendor(), hash) {
         return;
@@ -12486,6 +12419,25 @@ mod scoped_copy_tests {
             ACCESS_DEPTH_STENCIL_WRITE | ACCESS_SHADER_RESOURCE
         ));
         assert!(!sync_fits(SYNC_PIXEL_SHADING, ACCESS_DEPTH_STENCIL_READ));
+        // W22A-16: bidirectional non-DS Enhanced Global Barrier checks (`id=1331`).
+        assert!(sync_fits(SYNC_COPY, ACCESS_COPY_SOURCE | ACCESS_COPY_DEST));
+        assert!(sync_fits(
+            SYNC_COMPUTE_SHADING,
+            ACCESS_UNORDERED_ACCESS | ACCESS_SHADER_RESOURCE
+        ));
+        assert!(!sync_fits(SYNC_COPY, ACCESS_SHADER_RESOURCE));
+        assert!(!sync_fits(SYNC_COMPUTE_SHADING, ACCESS_COPY_DEST));
+        assert!(!sync_fits(SYNC_RENDER_TARGET, ACCESS_UNORDERED_ACCESS));
+        assert!(exposure_waits(None, false, EXPOSURE_SUMS));
+        assert!(exposure_waits(None, true, EXPOSURE_SUMS));
+        assert!(!exposure_waits(Some(false), false, EXPOSURE_SUMS));
+        assert_eq!(
+            EXPOSURE_WAIT.access,
+            [
+                ACCESS_UNORDERED_ACCESS,
+                ACCESS_UNORDERED_ACCESS | ACCESS_SHADER_RESOURCE,
+            ]
+        );
 
         let mut r = Read::default();
         let bad = Global {

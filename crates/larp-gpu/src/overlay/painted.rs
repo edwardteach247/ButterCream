@@ -107,6 +107,8 @@ struct Recorder {
     /// Loading-state epoch and post-load 2 s warmup deadline.
     loading_epoch: u32,
     warmup_until: Option<Instant>,
+    /// Excludes `>= 417 ms` OS/Alt-Tab/modal pauses + 3 settle frames from `minute`.
+    pause_filter: super::perf::PauseFilter,
     /// Smoothed CPU frame time (ms, excluding present wait) from `larp_core::flight`.
     cpu_ms: Option<f32>,
     /// Lightweight `GetProcessTimes` CPU utilization meter.
@@ -148,6 +150,7 @@ pub(super) fn frame(presents: u64) {
         last_frame: None,
         loading_epoch: super::perf::loading_epoch(),
         warmup_until: None,
+        pause_filter: super::perf::PauseFilter::default(),
         cpu_ms: None,
         cpu_meter: CpuMeter::default(),
         to_paint: painter(),
@@ -156,6 +159,7 @@ pub(super) fn frame(presents: u64) {
         r.reset_epoch = reset_epoch;
         r.minute.clear();
         r.graph.clear();
+        r.pause_filter.reset();
         r.last_frame = None;
         r.last_paint = -1e9;
     }
@@ -165,6 +169,7 @@ pub(super) fn frame(presents: u64) {
     let epoch = super::perf::loading_epoch();
     if loading || epoch != r.loading_epoch {
         r.minute.clear();
+        r.pause_filter.reset();
         r.last_frame = None;
         r.loading_epoch = epoch;
         r.warmup_until = if loading {
@@ -196,7 +201,7 @@ pub(super) fn frame(presents: u64) {
         if let Some(cpu) = super::perf::cpu_frame_ms() {
             r.cpu_ms = Some(r.cpu_ms.map_or(cpu, |prev| prev * 0.8 + cpu * 0.2));
         }
-        if warmed {
+        if warmed && r.pause_filter.accept(ms) {
             r.minute.push_back((now, ms));
             while r.minute.front().is_some_and(|f| now - f.0 > MINUTE_MS) {
                 r.minute.pop_front();
@@ -643,6 +648,7 @@ mod tests {
             last_frame: None,
             loading_epoch: 0,
             warmup_until: None,
+            pause_filter: super::super::perf::PauseFilter::default(),
             cpu_ms: None,
             cpu_meter: CpuMeter::default(),
             to_paint: Some(to_paint),

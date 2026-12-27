@@ -4394,7 +4394,10 @@ impl Shadow {
             && len <= slab::MAX_LEN
             && slab::enabled()
         {
-            slab::alloc(len, true).and_then(|(buf, gpu, lease, virgin)| {
+            // Route only `taken` (shader-writable) small buffers onto `SlabKind::Rw`;
+            // non-`taken` buffers use `SlabKind::Ro` so D3D12 `id=1003` never flags
+            // unrelated read-only CBV/SRV slices sharing an `ID3D12Resource` with UAV writes.
+            slab::alloc(len, taken).and_then(|(buf, gpu, lease, virgin)| {
                 if !virgin && slab::zero_buf().is_none() {
                     drop(lease);
                     None

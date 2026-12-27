@@ -7110,4 +7110,45 @@ mod tests {
         assert_eq!(overflow2.len(), n2);
         assert!(!overflow2.contains(&0x5002));
     }
+
+    #[test]
+    fn missing_compute_guard_holds_for_60_frames() {
+        assert!(missing_compute_guard_at(100, 100));
+        assert!(missing_compute_guard_at(100, 100 + MISSING_COMPUTE_GUARD_FRAMES));
+        assert!(missing_compute_guard_at(100, 101));
+        assert!(!missing_compute_guard_at(100, 161));
+        assert!(!missing_compute_guard_at(0, 5));
+    }
+}
+
+/// Frames after a dropped compute dispatch during which indirect calls route
+/// through argument clamping (`W22A-12(a)`, `02-larpcity #1418`).
+pub(crate) const MISSING_COMPUTE_GUARD_FRAMES: u64 = 60;
+
+static MISSING_COMPUTE_UNTIL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(test)]
+#[inline]
+pub(crate) fn missing_compute_guard_at(dropped_frame: u64, now_frame: u64) -> bool {
+    dropped_frame != 0 && now_frame <= dropped_frame.saturating_add(MISSING_COMPUTE_GUARD_FRAMES)
+}
+
+/// Marks that a compute dispatch was dropped without a host pipeline so
+/// subsequent indirect calls clamp args for [`MISSING_COMPUTE_GUARD_FRAMES`] frames.
+pub(crate) fn note_missing_compute_dispatch() {
+    let until = crate::frame::current().max(1).saturating_add(MISSING_COMPUTE_GUARD_FRAMES);
+    MISSING_COMPUTE_UNTIL.fetch_max(until, std::sync::atomic::Ordering::Release);
+}
+
+/// Whether indirect dispatch/draw calls should route through the argument clamp
+/// because a compute dispatch was dropped within the last 60 frames.
+///
+/// Coordinator stitch hook in `draw/indirect.rs`:
+/// when `crate::indirect::missing_compute_guard_active()`, force argument clamping
+/// (or skip unclamped calls) so stale uninitialized memory cannot trigger a 4B-group TDR.
+#[allow(dead_code)] // Coordinator stitch target from `draw/indirect.rs`.
+#[inline]
+pub(crate) fn missing_compute_guard_active() -> bool {
+    let until = MISSING_COMPUTE_UNTIL.load(std::sync::atomic::Ordering::Acquire);
+    until != 0 && crate::frame::current() <= until
 }

@@ -6466,6 +6466,15 @@ enum Prepare {
     Dropped,
 }
 
+/// Pure policy (`W22A-19(c)`, `117-sacirema c6130aa`): whether a draw whose
+/// quad-sample mask enables `<= 1` pixel should be temporarily hidden via empty
+/// scissor while its quad-mask pipeline variant is still compiling.
+#[cfg_attr(not(test), allow(dead_code))] // Coordinator stitch target once `pipeline/make.rs` exposes `quad_variant_on_its_way`.
+#[inline]
+fn hidden_while_made(class: Quad, variant_on_its_way: impl FnOnce() -> bool) -> bool {
+    matches!(class, Quad::Pixels(pixels, _) if pixels.count_ones() <= 1) && variant_on_its_way()
+}
+
 impl State {
     /// Whether a draw with resolved pipeline `p` has a quad sample mask that
     /// enables no pixel and a first stage that stores nothing.
@@ -10440,6 +10449,7 @@ impl State {
                             "a stage of the console's ray-tracing structure builder, which never runs".to_owned(),
                         );
                     } else {
+                        crate::indirect::note_missing_compute_dispatch();
                         once!(
                             pipeline = format_args!("{:#x}", self.pipeline),
                             "dispatch: dropped, no host pipeline"
@@ -16990,6 +17000,7 @@ impl State {
                 self.taint_bound_targets_for_discard(list, proven_rt0);
             }
             list.note_draw_work(writes_uav);
+            self.sent.sync_cbvs(list, false);
             crate::query::before_draw(list);
             unsafe {
                 list.list
@@ -19770,5 +19781,14 @@ mod old_shadows_tests {
         assert_eq!(state.byte_views.get(&(7, [9; 4])), None);
         assert_eq!(state.list_views.len(), 1);
         assert_eq!(state.list_views[0].2.slot, 3);
+    }
+
+    #[test]
+    fn hidden_while_made_only_hides_at_most_one_pixel_while_compiling() {
+        assert!(hidden_while_made(Quad::Pixels(0, true), || true));
+        assert!(hidden_while_made(Quad::Pixels(0b0010, true), || true));
+        assert!(!hidden_while_made(Quad::Pixels(0b0010, true), || false));
+        assert!(!hidden_while_made(Quad::Pixels(0b0011, true), || true));
+        assert!(!hidden_while_made(Quad::Whole, || true));
     }
 }

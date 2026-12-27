@@ -134,6 +134,31 @@ fn destroy_refused_context(api: &ffx::Api, context: &mut ffx::Context) {
 const DISPLAY_RESOLUTION_MV: u32 = 1 << 1;
 const MV_JITTERED: u32 = 1 << 2;
 const DEPTH_INVERTED: u32 = 1 << 3;
+/// `FFX_UPSCALE_ENABLE_AUTO_EXPOSURE` (`0x20`).
+const AUTO_EXPOSURE: u32 = 1 << 5;
+/// `FFX_API_CONFIGURE_DESC_TYPE_UPSCALE_KEYVALUE` (`ffxConfigureDescUpscaleKeyValue`).
+const CONFIGURE_UPSCALE_KEYVALUE: u64 = 0x0001_0007;
+/// `FFX_API_CONFIGURE_UPSCALE_KEY_FSHADINGCHANGESCALE` (`2`) and its shadow-ghosting
+/// mitigation value (`8.0`: shadow trails settle in 1 frame instead of 7.5 on FSR 3.1;
+/// `W22A-19(a)`, `72-kittygasm-mogasmic e1b4195f2`).
+const SHADING_CHANGE_KEY: u64 = 2;
+const SHADING_CHANGE_FSR31: f32 = 8.0;
+
+#[repr(C)]
+struct UpscaleKeyValue {
+    header: Header,
+    key: u64,
+    number: u64,
+    pointer: *mut c_void,
+}
+
+/// Whether this FidelityFX upscaler version keeps `AUTO_EXPOSURE` enabled
+/// (`W22A-19(a)`): disabled on AMD FSR `3.x` (reduces shadow ghosting), kept
+/// enabled on FSR `4.x` and non-AMD libraries.
+#[inline]
+pub(crate) fn auto_exposure_enabled(library: ffx::Library, version: &str) -> bool {
+    library != ffx::Library::Amd || !version.trim().starts_with("3.")
+}
 
 /// Each runtime's answer ([`ffx::Library`]), at the first ask.
 static PREPARED: [OnceLock<Result<String, String>>; 2] = [const { OnceLock::new() }; 2];
@@ -581,6 +606,19 @@ mod pre_exposure_tests {
     use super::{TITLE_EXPOSURE_PRE_SCALE, effective_pre_exposure};
 
     #[test]
+    fn fsr_3_1_disables_auto_exposure_while_fsr_4_keeps_it() {
+        use crate::ffx::Library;
+        assert!(!super::auto_exposure_enabled(Library::Amd, "3.1.6"));
+        assert!(!super::auto_exposure_enabled(Library::Amd, "3.1.0-rc"));
+        assert!(super::auto_exposure_enabled(Library::Amd, "4.1.2"));
+        assert!(super::auto_exposure_enabled(Library::Amd, ""));
+        assert!(super::auto_exposure_enabled(Library::Ditto, "3.1.6"));
+        assert_eq!(super::CONFIGURE_UPSCALE_KEYVALUE, 0x0001_0007);
+        assert_eq!(super::SHADING_CHANGE_KEY, 2);
+        assert_eq!(super::SHADING_CHANGE_FSR31, 8.0);
+    }
+
+    #[test]
     fn fsr_pre_exposure_sanitizes_and_scales_when_exposure_texture_is_bound() {
         assert_eq!(effective_pre_exposure(1.0, false), 1.0);
         assert_eq!(effective_pre_exposure(2.5, false), 2.5);
@@ -693,6 +731,11 @@ pub(crate) fn create(library: ffx::Library, desc: *const u8) -> (Context, u32) {
         }
     };
     let mut last_result = ffx::OK;
+    let offered = if library == ffx::Library::Amd {
+        ffx::versions_with(api, ffx::CREATE_UPSCALE)
+    } else {
+        Vec::new()
+    };
     let mut try_create = |override_id: Option<u64>| -> Result<ffx::Context, String> {
         let mut backend = backend_base;
         let mut override_desc = override_id.map(|id| ffx::OverrideVersion {
@@ -708,9 +751,19 @@ pub(crate) fn create(library: ffx::Library, desc: *const u8) -> (Context, u32) {
         } else if let Some(ref mut ov) = override_desc {
             backend.header.next = &mut ov.header;
         }
+        let predicted = offered
+            .iter()
+            .find(|(id, _)| Some(*id) == override_id)
+            .or_else(|| offered.first())
+            .map_or("", |(_, vname)| vname.as_str());
+        let create_flags = if auto_exposure_enabled(library, predicted) {
+            title.flags
+        } else {
+            title.flags & !AUTO_EXPOSURE
+        };
         let mut create = CreateUpscale {
             header: Header { kind: ffx::CREATE_UPSCALE, next: &mut backend.header },
-            flags: title.flags,
+            flags: create_flags,
             max_render: title.max_render,
             max_upscale: title.max_upscale,
             message: Some(message as Message),
@@ -731,7 +784,6 @@ pub(crate) fn create(library: ffx::Library, desc: *const u8) -> (Context, u32) {
     // only when the version was picked by default; explicit user choices are not second-guessed
     // (`47-clancy-larp ab5cd57`+`da73dcf`, `02-larpcity 3e602471`).
     let made = if library == ffx::Library::Amd && by_default {
-        let offered = ffx::versions_with(api, ffx::CREATE_UPSCALE);
         ffx::create_context_with_fallback(name, "LARP_FSR_VERSION", library, selected.as_ref(), &offered, try_create)
     } else {
         try_create(selected.as_ref().map(|(id, _)| *id))
@@ -749,6 +801,22 @@ pub(crate) fn create(library: ffx::Library, desc: *const u8) -> (Context, u32) {
     };
     CREATED.fetch_add(1, Relaxed);
     let running = ffx::provider_with(api, &mut context);
+    if library == ffx::Library::Amd && running.as_deref().is_some_and(|v| v.trim().starts_with("3.1")) {
+        let mut value = SHADING_CHANGE_FSR31;
+        let desc = UpscaleKeyValue {
+            header: Header::new(CONFIGURE_UPSCALE_KEYVALUE),
+            key: SHADING_CHANGE_KEY,
+            number: 0,
+            pointer: (&raw mut value).cast(),
+        };
+        // SAFETY: live freshly created context; `desc` and `value` stay alive for the call.
+        let result = unsafe { (api.configure)(&mut context, &desc.header) };
+        tracing::info!(
+            value,
+            taken = result == ffx::OK,
+            "{name}: FSR 3.1 shading change scale configured (W22A-19(a))"
+        );
+    }
     tracing::info!(
         flags = format_args!("{:#x}", title.flags),
         max_render = format_args!("{}x{}", title.max_render[0], title.max_render[1]),
