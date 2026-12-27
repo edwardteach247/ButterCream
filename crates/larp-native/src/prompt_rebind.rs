@@ -10,7 +10,7 @@
 //! has an icon added to the movie, `larp_game::prompts::icon_for_key`). Other actions of the same button keep theirs.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{LazyLock, Mutex, PoisonError};
 
 /// The walk of a mapping's sources: `rcx` = source set `{cap, count, ptr}` of
@@ -122,8 +122,13 @@ fn shows_own_key(action: &str, blocked: bool) -> bool {
     blocked || !(action.starts_with("INPUT_FRONTEND_") || action.starts_with("INPUT_CURSOR_"))
 }
 
-/// Places the walk's detour. Before the title runs.
+static INSTALLED: AtomicBool = AtomicBool::new(false);
+
+/// Places the walk's detour. Before the title runs. Idempotent across repeat calls.
 pub fn install(base: usize) {
+    if !crate::claim_install_once(&INSTALLED) {
+        return;
+    }
     let sticks: Pair = pair;
     // SAFETY: as below, with `pair`.
     if let Err(e) = unsafe { larp_loader::detour(base + PAIR, &PAIR_ENTRY, &[], sticks as usize, &PAIR_ORIGINAL) } {

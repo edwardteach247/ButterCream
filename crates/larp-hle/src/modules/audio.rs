@@ -2170,7 +2170,7 @@ fn voice_log(xma: &Xma) {
 /// Priority for the CPU-bound `larp XMA decoder` thread when `LARP_XMA_PRIORITY`
 /// is unset: stays at `NORMAL` under default `AboveNormal`/`Normal` audio tuning
 /// (50 ms XMA ring buffer provides ample headroom without preempting title render
-/// threads on 8C/16T), while honoring explicit `LARP_AUDIO_PRIORITY=critical`.
+/// threads), while honoring explicit `LARP_AUDIO_PRIORITY=critical`.
 fn xma_decoder_priority(audio_priority: AudioPriority) -> AudioPriority {
     match audio_priority {
         AudioPriority::Critical => AudioPriority::Critical,
@@ -2178,17 +2178,48 @@ fn xma_decoder_priority(audio_priority: AudioPriority) -> AudioPriority {
     }
 }
 
+/// Effective OS scheduling policy for the sharded `larp XMA decoder` threads
+/// when `LARP_XMA_PRIORITY` is unset.
+///
+/// - `Critical`: `LARP_AUDIO_PRIORITY=critical` -> MMCSS "Pro Audio" + `TIME_CRITICAL`.
+/// - `Normal`: narrow non-hybrid CPUs (`<= 12` logical threads, no E-cores, e.g.
+///   6C/12T i7-8700K / 4C/8T laptops) keep `NORMAL` priority so heavy render/streaming
+///   bursts never starve XMA2 audio below 25 FPS (GH #78).
+/// - `BelowNormalBulk`: hybrid P+E CPUs (`slow_cores().is_some()`) and wide `> 12T`
+///   hosts preserve Wave B.4 (`BELOW_NORMAL` + E-core/bulk placement) so CPU-bound
+///   XMA decoding never preempts Tier 1 render/recording threads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum XmaDecoderSchedule {
+    Critical,
+    Normal,
+    BelowNormalBulk,
+}
+
+fn xma_decoder_schedule(
+    audio_priority: AudioPriority,
+    logical_cpus: usize,
+    has_slow_cores: bool,
+) -> XmaDecoderSchedule {
+    if matches!(xma_decoder_priority(audio_priority), AudioPriority::Critical) {
+        return XmaDecoderSchedule::Critical;
+    }
+    if !has_slow_cores && logical_cpus <= 12 {
+        XmaDecoderSchedule::Normal
+    } else {
+        XmaDecoderSchedule::BelowNormalBulk
+    }
+}
+
 /// Starts the decoding thread on the first enabled voice, and has it fill
-/// rings now: a voice just enabled or read from. Runs at `NORMAL` priority by
-/// default (keeping CPU-bound XMA decode from preempting title render threads,
-/// while real-time WASAPI audio output stays at `LARP_AUDIO_PRIORITY`),
-/// promotes to MMCSS "Pro Audio" + `TIME_CRITICAL` when
-/// `LARP_AUDIO_PRIORITY=critical`, or honors an explicit
+/// rings now: a voice just enabled or read from. Keeps `NORMAL` priority on
+/// `<= 12T` non-hybrid CPUs (preventing low-FPS audio starvation, GH #78),
+/// uses Tier 3 (`BELOW_NORMAL` + E-core/bulk placement) on hybrid or `> 12T`
+/// CPUs (Wave B.4 Wall V2-18), promotes to MMCSS "Pro Audio" + `TIME_CRITICAL`
+/// when `LARP_AUDIO_PRIORITY=critical`, or honors an explicit
 /// `LARP_XMA_PRIORITY=<-2..2>`.
-/// Wave B.4 (Wall V2-18): 2-way sharded Tier 3 (`BELOW_NORMAL`, E-core/bulk)
-/// XMA2 decoder threads (even/odd voice indices -> zero cross-shard voice
-/// contention) with `SHARD_PARKED` + 2 ms non-urgent cooldown eliminating >95%
-/// of kernel `unpark()` syscalls.
+/// 2-way sharded XMA2 decoder threads (even/odd voice indices -> zero cross-shard
+/// voice contention) with `SHARD_PARKED` + 2 ms non-urgent cooldown eliminating
+/// >95% of kernel `unpark()` syscalls.
 const XMA_SHARDS: usize = 2;
 static XMA_PARKED: [std::sync::atomic::AtomicBool; XMA_SHARDS] =
     [const { std::sync::atomic::AtomicBool::new(false) }; XMA_SHARDS];
@@ -2229,27 +2260,35 @@ fn wake_decoder(voice_index: u32, urgent: bool) {
                         None
                     } else {
                         let audio_priority = tuning().priority;
-                        let target = xma_decoder_priority(audio_priority);
-                        let (priority, guard) = if matches!(target, AudioPriority::Critical) {
-                            raise_for_audio(target)
-                        } else {
-                            // Wave B.1/B.4 (Wall V2-6/V2-18): keep CPU-bound XMA decoding at Tier 3
-                            // `BELOW_NORMAL` + E-core/bulk placement so it never preempts
-                            // Tier 1 render/recording threads (WASAPI feed stays unaffected).
-                            super::placement::bulk_thread("xma");
-                            #[cfg(windows)]
-                            unsafe {
-                                use windows_sys::Win32::System::Threading::{
-                                    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
-                                };
-                                SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                        let logical_cpus = std::thread::available_parallelism()
+                            .map(std::num::NonZeroUsize::get)
+                            .unwrap_or(1);
+                        let has_slow_cores = super::placement::slow_cores().is_some();
+                        let schedule = xma_decoder_schedule(audio_priority, logical_cpus, has_slow_cores);
+                        let (priority, guard) = match schedule {
+                            XmaDecoderSchedule::Critical => raise_for_audio(AudioPriority::Critical),
+                            XmaDecoderSchedule::Normal => ("normal", None),
+                            XmaDecoderSchedule::BelowNormalBulk => {
+                                // Wave B.1/B.4 (Wall V2-6/V2-18): keep CPU-bound XMA decoding at
+                                // Tier 3 `BELOW_NORMAL` + E-core/bulk placement on hybrid / >12T
+                                // hosts so it never preempts Tier 1 render/recording threads.
+                                super::placement::bulk_thread("xma");
+                                #[cfg(windows)]
+                                unsafe {
+                                    use windows_sys::Win32::System::Threading::{
+                                        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+                                    };
+                                    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                                }
+                                ("below normal", None)
                             }
-                            ("below normal", None)
                         };
                         if shard == 0 {
                             tracing::info!(
                                 priority,
                                 shards = XMA_SHARDS,
+                                logical_cpus,
+                                has_slow_cores,
                                 audio_priority = ?audio_priority,
                                 "XMA decoder threads started"
                             );
@@ -3710,6 +3749,35 @@ mod tests {
         assert!(mmcss_failure_hint(true, false).is_some_and(|h| h.contains("Get-Service MMCSS")));
         assert!(mmcss_failure_hint(true, true).is_none());
         assert!(mmcss_failure_hint(false, false).is_none());
+    }
+
+    #[test]
+    fn xma_decoder_schedule_avoids_below_normal_starvation_on_narrow_non_hybrid_cpus() {
+        // GH #78: 4C/8T and 6C/12T non-hybrid CPUs (e.g. i7-8700K) stay at NORMAL so
+        // heavy render/streaming frames cannot starve XMA2 audio below 25 FPS.
+        assert_eq!(xma_decoder_schedule(AudioPriority::AboveNormal, 8, false), XmaDecoderSchedule::Normal);
+        assert_eq!(xma_decoder_schedule(AudioPriority::AboveNormal, 12, false), XmaDecoderSchedule::Normal);
+        assert_eq!(xma_decoder_schedule(AudioPriority::Normal, 12, false), XmaDecoderSchedule::Normal);
+
+        // Wide (>12T) non-hybrid (e.g. 8C/16T Zen 4) and hybrid P+E CPUs (e.g. i7-14650HX)
+        // preserve Wave B.4 BELOW_NORMAL + E-core/bulk placement.
+        assert_eq!(
+            xma_decoder_schedule(AudioPriority::AboveNormal, 16, false),
+            XmaDecoderSchedule::BelowNormalBulk
+        );
+        assert_eq!(
+            xma_decoder_schedule(AudioPriority::AboveNormal, 12, true),
+            XmaDecoderSchedule::BelowNormalBulk
+        );
+        assert_eq!(
+            xma_decoder_schedule(AudioPriority::AboveNormal, 24, true),
+            XmaDecoderSchedule::BelowNormalBulk
+        );
+
+        // Explicit Critical (Steadier Sound / LARP_AUDIO_PRIORITY=critical) wins on all topologies.
+        assert_eq!(xma_decoder_schedule(AudioPriority::Critical, 12, false), XmaDecoderSchedule::Critical);
+        assert_eq!(xma_decoder_schedule(AudioPriority::Critical, 16, false), XmaDecoderSchedule::Critical);
+        assert_eq!(xma_decoder_schedule(AudioPriority::Critical, 24, true), XmaDecoderSchedule::Critical);
     }
 }
 
