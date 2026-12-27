@@ -2039,9 +2039,36 @@ fn op_shape(op: &Op) -> OpShape {
 /// huge mid-gameplay streaming bursts across multiple frames to prevent
 /// 50–85 ms `TextureSend`/`CardWait` 0.1% low hitches.
 pub(crate) fn take_paced() -> Vec<Op> {
+    take_paced_inner(false).unwrap_or_default()
+}
+
+/// Non-blocking variant of [`take_paced`] for async-encoded `Host::mips_send`
+/// (`!sync_only`): returns `None` immediately when `OPS` is held (e.g. by
+/// `mips::exchange` waiting on `texevents::REGISTRY`), preserving
+/// `OPS_PENDING` / `HAS_URGENT_OPS` so `larp-mips-encode` or the next
+/// submission drains in strict FIFO order without stalling `larp-submit`.
+pub(crate) fn try_take_paced() -> Option<Vec<Op>> {
+    take_paced_inner(true)
+}
+
+fn take_paced_inner(non_blocking: bool) -> Option<Vec<Op>> {
+    let mut queued = if non_blocking {
+        match OPS.try_lock() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+        }
+    } else {
+        OPS.lock().unwrap_or_else(|e| e.into_inner())
+    };
     let sub_budget = mips_sub_budget();
     if sub_budget == 0 || crate::hitch::world_frames_drawn() < 10 {
-        return take();
+        HAS_URGENT_OPS.store(false, Ordering::Release);
+        OPS_PENDING.store(false, Ordering::Release);
+        let ops = std::mem::take(&mut *queued);
+        drop(queued);
+        prepare_burst(&ops);
+        return Some(ops);
     }
     let frame = crate::frame::current();
     if LAST_PACED_FRAME.swap(frame, Relaxed) != frame {
@@ -2049,10 +2076,9 @@ pub(crate) fn take_paced() -> Vec<Op> {
     }
     let sent = PACED_FRAME_OPS.load(Relaxed);
     let frame_budget = mips_frame_budget();
-    let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
     if queued.is_empty() {
         OPS_PENDING.store(false, Ordering::Release);
-        return Vec::new();
+        return Some(Vec::new());
     }
     let had_urgent = HAS_URGENT_OPS.swap(false, Ordering::AcqRel);
     let cut = choose_paced_cut(
@@ -2093,11 +2119,11 @@ pub(crate) fn take_paced() -> Vec<Op> {
     OPS_PENDING.store(!queued.is_empty(), Ordering::Release);
     drop(queued);
     if out.is_empty() {
-        return out;
+        return Some(out);
     }
     PACED_FRAME_OPS.fetch_add(out.len(), Relaxed);
     prepare_burst(&out);
-    out
+    Some(out)
 }
 
 /// The record of `handle`, or the premise its use breaks: not of a
@@ -8591,6 +8617,31 @@ mod paced_tests {
             choose_paced_cut(MIPS_BACKLOG_CEILING + 300, |i| i % 2 == 1, 0, 512, 256, 512),
             300
         );
+    }
+
+    #[test]
+    fn try_take_paced_returns_none_immediately_when_ops_locked() {
+        use super::{OPS, OPS_PENDING, try_take_paced};
+        use std::sync::atomic::Ordering;
+        let prev_pending = OPS_PENDING.swap(true, Ordering::AcqRel);
+        let guard = OPS.lock().unwrap_or_else(|e| e.into_inner());
+        let start = std::time::Instant::now();
+        let got = std::thread::spawn(try_take_paced).join().unwrap();
+        let elapsed = start.elapsed();
+        assert!(got.is_none(), "expected None when OPS mutex is held");
+        assert!(
+            elapsed < Duration::from_millis(50),
+            "try_take_paced should not block on OPS (took {elapsed:?})"
+        );
+        assert!(
+            OPS_PENDING.load(Ordering::Acquire),
+            "OPS_PENDING must remain set when try_take_paced returns None"
+        );
+        drop(guard);
+        let drained = try_take_paced();
+        assert!(drained.is_some());
+        assert!(!OPS_PENDING.load(Ordering::Acquire));
+        OPS_PENDING.store(prev_pending, Ordering::Release);
     }
 
     #[test]

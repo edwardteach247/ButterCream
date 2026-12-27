@@ -23982,7 +23982,11 @@ impl Host {
                 spliced_any = true;
             }
             if (!spliced_any || sync_only) && crate::mips::has_pending() {
-                let ops = crate::mips::take_paced();
+                let ops = if sync_only {
+                    crate::mips::take_paced()
+                } else {
+                    crate::mips::try_take_paced().unwrap_or_default()
+                };
                 if !ops.is_empty() {
                     self.mips_send_inline(number, ops, pre, t_all, t_sub);
                 }
