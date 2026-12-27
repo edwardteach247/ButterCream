@@ -37897,26 +37897,65 @@ fn run_parallel_raw(
             shared.work_cv.notify_one();
         }
     }
+    // Reclaim any unclaimed tickets immediately after `drain_chunks` finishes so
+    // `larp-submit` never sleeps on `done_cv` waiting for unscheduled helpers,
+    // matching `draw::heap_mirror::reclaim_and_wait_helpers`.
     struct WaitDone(&'static Shared);
     impl Drop for WaitDone {
         fn drop(&mut self) {
-            if self.0.active_helpers.load(Ordering::Acquire) != 0 {
-                let _z = larp_tracy::zone_fine!("run_parallel: wait helpers");
-                let mut done = self.0.done_lock.lock().unwrap_or_else(|e| e.into_inner());
-                while self.0.active_helpers.load(Ordering::Acquire) != 0 {
-                    done = self.0.done_cv.wait(done).unwrap_or_else(|e| e.into_inner());
+            let need_clear = if self.0.active_helpers.load(Ordering::Acquire) != 0 {
+                let mut g = self.0.dispatch.lock().unwrap_or_else(|e| e.into_inner());
+                let unclaimed = std::mem::replace(&mut g.tickets, 0);
+                let remaining = if unclaimed != 0 {
+                    self.0.active_helpers.fetch_sub(unclaimed, Ordering::AcqRel) - unclaimed
+                } else {
+                    self.0.active_helpers.load(Ordering::Acquire)
+                };
+                if remaining == 0 {
+                    // SAFETY: all woken helpers done and no unclaimed tickets remain; clear raw pointers.
+                    unsafe {
+                        let job = &mut *self.0.job.get();
+                        job.base = std::ptr::null();
+                        job.len = 0;
+                        job.chunk = 1;
+                        job.func_ptr = std::ptr::null();
+                        job.run_range = noop_range;
+                    }
+                    false
+                } else {
+                    drop(g);
+                    let mut done = false;
+                    for _ in 0..256 {
+                        if self.0.active_helpers.load(Ordering::Acquire) == 0 {
+                            done = true;
+                            break;
+                        }
+                        std::hint::spin_loop();
+                    }
+                    if !done {
+                        let _z = larp_tracy::zone_fine!("run_parallel: wait helpers");
+                        let mut guard = self.0.done_lock.lock().unwrap_or_else(|e| e.into_inner());
+                        while self.0.active_helpers.load(Ordering::Acquire) != 0 {
+                            guard = self.0.done_cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+                        }
+                    }
+                    true
                 }
-            }
-            let mut g = self.0.dispatch.lock().unwrap_or_else(|e| e.into_inner());
-            g.tickets = 0;
-            // SAFETY: all woken helpers done; clear raw pointers.
-            unsafe {
-                let job = &mut *self.0.job.get();
-                job.base = std::ptr::null();
-                job.len = 0;
-                job.chunk = 1;
-                job.func_ptr = std::ptr::null();
-                job.run_range = noop_range;
+            } else {
+                true
+            };
+            if need_clear {
+                let mut g = self.0.dispatch.lock().unwrap_or_else(|e| e.into_inner());
+                g.tickets = 0;
+                // SAFETY: all woken helpers done; clear raw pointers.
+                unsafe {
+                    let job = &mut *self.0.job.get();
+                    job.base = std::ptr::null();
+                    job.len = 0;
+                    job.chunk = 1;
+                    job.func_ptr = std::ptr::null();
+                    job.run_range = noop_range;
+                }
             }
         }
     }
@@ -45995,5 +46034,28 @@ mod hold_freed_ns3_1_2_tests {
         assert_eq!(evicted[0].0, 1);
         assert_eq!(evicted[0].1.list_id, 101);
         assert_eq!(set.live.keys().next().copied(), Some(2));
+    }
+}
+
+#[cfg(test)]
+mod run_parallel_reclaim_tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::run_parallel_slice_cfg;
+
+    #[test]
+    fn run_parallel_visits_every_item_once_across_reclaim_races() {
+        for round in 0..200usize {
+            let len = [1, 16, 63, 64, 127, 128, 129, 256, 1024][round % 9];
+            let chunk = [16, 32, 64][round % 3];
+            let min_par = [64, 128][round % 2];
+            let hits: Vec<AtomicUsize> = (0..len).map(|_| AtomicUsize::new(0)).collect();
+            run_parallel_slice_cfg(&hits, min_par, chunk, |slot| {
+                slot.fetch_add(1, Ordering::Relaxed);
+            });
+            for (i, slot) in hits.iter().enumerate() {
+                assert_eq!(slot.load(Ordering::Relaxed), 1, "round={round} len={len} i={i}");
+            }
+        }
     }
 }
