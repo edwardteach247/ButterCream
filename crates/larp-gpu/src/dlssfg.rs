@@ -3803,7 +3803,90 @@ fn surplus_copies<K: PartialEq>(slots: &[(bool, K)], pressure: bool) -> Vec<usiz
     surplus
 }
 
+/// `W22C-8` (`02-larpcity #1336` + `#1357`): restricts early off-lock retirement
+/// drain under VRAM pressure to a pure-MVFG presenter (never SDK/proxy/Streamline).
+#[inline]
+fn mvfg_retirement_only(previous: bool, generator: Generator, proxy: bool, streamline: bool) -> bool {
+    previous && generator == Generator::Mvfg && !proxy && !streamline
+}
+
+#[inline]
+fn aside_retirement_pressure(figures: Option<crate::cardmem::Figures>) -> bool {
+    figures.is_some_and(|f| f.budget != 0 && f.used > f.target())
+}
+
+/// Drains the completed prefix of monotonically-ordered `(fence_value, T)`
+/// retirement entries when VRAM is over target and the device is alive.
+fn take_aside_retired<T>(
+    retiring: &mut Vec<(u64, T)>,
+    eligible: bool,
+    pressure: impl FnOnce() -> bool,
+    completed: impl FnOnce() -> u64,
+) -> Vec<(u64, T)> {
+    if !eligible || retiring.is_empty() || !pressure() {
+        return Vec::new();
+    }
+    let finished = completed();
+    if fence_device_removed(finished) {
+        return Vec::new();
+    }
+    let n = retiring.partition_point(|(value, _)| *value <= finished);
+    if n == retiring.len() {
+        std::mem::take(retiring)
+    } else {
+        retiring.drain(..n).collect()
+    }
+}
+
+/// Releases completed MVFG retirements and parked MVFG card copies while under
+/// VRAM pressure (`W22C-8`, `02-larpcity #1336` / `#1357`), dropping handles
+/// strictly outside `PRESENTING`.
+fn trim_parked_mvfg_under_pressure() {
+    if !aside_retirement_pressure(crate::cardmem::cached_figures()) {
+        return;
+    }
+    let retired: Vec<Box<dyn std::any::Any + Send>> = {
+        let mut guard = match PRESENTING.try_lock() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::WouldBlock) => return,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        };
+        let Some(p) = guard.as_mut() else {
+            return;
+        };
+        let is_mvfg = matches!(p.feature.as_deref().map(|f| &f.of), Some(Of::Mvfg(_)));
+        let eligible = mvfg_retirement_only(
+            is_mvfg,
+            Generator::Mvfg,
+            crate::xefg::presents(),
+            skodar_asked(),
+        );
+        if !eligible {
+            return;
+        }
+        let fence = p.fence.clone();
+        take_aside_retired(
+            &mut p.retiring,
+            true,
+            || true,
+            // SAFETY: our fence; `u64::MAX` handled by `take_aside_retired`.
+            || unsafe { fence.GetCompletedValue() },
+        )
+        .into_iter()
+        .map(|(_, item)| item)
+        .collect()
+    };
+    if !retired.is_empty() {
+        tracing::debug!(
+            released = retired.len(),
+            "frame generation: retired completed parked MVFG resources under VRAM pressure"
+        );
+        drop(retired);
+    }
+}
+
 fn trim_running_copies() {
+    trim_parked_mvfg_under_pressure();
     let pressure = crate::cardmem::over_target();
     let detached = {
         let mut pool = match COPIES.try_lock() {
@@ -7165,5 +7248,32 @@ pub(crate) fn trim_idle_copies_if_fg_off() {
     };
     if !dropped_pending.is_empty() || dropped_submitted.is_some() || !retired_sets.is_empty() {
         crate::host::retire((dropped_pending, dropped_submitted, retired_sets));
+    }
+}
+
+#[cfg(test)]
+mod mvfg_pressure_tests {
+    use super::{Generator, aside_retirement_pressure, mvfg_retirement_only, take_aside_retired};
+
+    #[test]
+    fn only_pure_mvfg_presenter_retires_under_vram_pressure() {
+        assert!(mvfg_retirement_only(true, Generator::Mvfg, false, false));
+        assert!(!mvfg_retirement_only(true, Generator::Dlss, false, false));
+        assert!(!mvfg_retirement_only(true, Generator::Fsr, false, false));
+        assert!(!mvfg_retirement_only(true, Generator::Mvfg, true, false));
+        assert!(!mvfg_retirement_only(true, Generator::Mvfg, false, true));
+        assert!(!mvfg_retirement_only(false, Generator::Mvfg, false, false));
+
+        let mut old = vec![(3, "a"), (4, "b"), (7, "inflight")];
+        assert_eq!(take_aside_retired(&mut old, true, || true, || 4), vec![(3, "a"), (4, "b")]);
+        assert_eq!(old, vec![(7, "inflight")]);
+        assert!(take_aside_retired(&mut old, true, || false, || 9).is_empty());
+        assert!(take_aside_retired(&mut old, true, || true, || u64::MAX).is_empty());
+        assert_eq!(old.len(), 1);
+
+        let f = crate::cardmem::Figures { budget: 8 << 30, system: 8 << 30, used: 0 };
+        assert!(!aside_retirement_pressure(None));
+        assert!(!aside_retirement_pressure(Some(crate::cardmem::Figures { used: f.target(), ..f })));
+        assert!(aside_retirement_pressure(Some(crate::cardmem::Figures { used: f.target() + 1, ..f })));
     }
 }

@@ -726,12 +726,56 @@ fn max_setting_choice(key: &str) -> Option<&'static str> {
         "tex_lod_scale_slod2" => "32",
         "tex_lod_scale_slod3" => "64",
         "tex_lod_scale_slod4" => "128",
-        "max_tex_upgrades_per_frame" => "40",
+        "max_tex_upgrades_per_frame" => return max_tex_upgrades_choice(),
         "ssro_sample_count" | "vehicle_hd_count" => "8",
         "water_reflection_res_x" => "2048",
         "water_reflection_res_y" => "1024",
         _ => return None,
     })
+}
+
+/// VRAM-stepped `max_tex_upgrades_per_frame` choice (`W22C-3(c)`, `20-tequila a58164b5`):
+/// replaces the hardcoded `"40"` ceiling with `20` (>=15 GiB, <70% target), `10`
+/// (>=11 GiB, <80% target), or `None` (title cap) with a 4% hysteresis band.
+const TEX_UPG_MIN_VRAM: u64 = 11 << 30;
+const TEX_UPG_AMPLE_VRAM: u64 = 15 << 30;
+const TEX_UPG_AMPLE_USE_PCT: u64 = 70;
+const TEX_UPG_CALM_USE_PCT: u64 = 80;
+const TEX_UPG_HYSTERESIS_PCT: u64 = 4;
+
+fn tex_upgrade_step(was: u8, budget: u64, used: u64, target: u64) -> u8 {
+    if target == 0 || budget < TEX_UPG_MIN_VRAM {
+        return 0;
+    }
+    let under = |limit: u64, held: bool| {
+        let thresh = if held { limit } else { limit - TEX_UPG_HYSTERESIS_PCT };
+        u128::from(used).saturating_mul(100) < u128::from(target).saturating_mul(u128::from(thresh))
+    };
+    if budget >= TEX_UPG_AMPLE_VRAM && under(TEX_UPG_AMPLE_USE_PCT, was >= 20) {
+        20
+    } else if under(TEX_UPG_CALM_USE_PCT, was >= 10) {
+        10
+    } else {
+        0
+    }
+}
+
+fn max_tex_upgrades_choice() -> Option<&'static str> {
+    static STEP: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    let Some((budget, used, target)) = larp_gpu::cardmem::vram_budget_and_used() else {
+        // Pre-DXGI startup: keep conservative `"10"` instead of hardcoded `"40"`.
+        return Some("10");
+    };
+    let was = STEP.load(Ordering::Relaxed);
+    let next = tex_upgrade_step(was, budget, used, target);
+    if next != was {
+        STEP.store(next, Ordering::Relaxed);
+    }
+    match next {
+        20 => Some("20"),
+        10 => Some("10"),
+        _ => None,
+    }
 }
 
 fn ultra_high_fps_test_enabled() -> bool {
@@ -3250,5 +3294,24 @@ mod floor_tests {
         assert!(super::needs_wide_reflection_lds(Some(2.0), true, false));
         assert!(super::needs_wide_reflection_lds(Some(2.0), false, true));
         assert!(super::needs_wide_reflection_lds(None, true, false));
+    }
+
+    #[test]
+    fn vram_stepped_tex_upgrades_respects_tiers_and_hysteresis() {
+        const GIB: u64 = 1 << 30;
+        let t16 = 100 * 140 * (1 << 20); // exact multiple of 100 (~13.7 GiB)
+        let t12 = 100 * 100 * (1 << 20); // exact multiple of 100 (~9.8 GiB)
+        // < 11 GiB -> title cap (0).
+        assert_eq!(super::tex_upgrade_step(0, 8 * GIB, 4 * GIB, 7 * GIB), 0);
+        // >= 15 GiB: rises to 20 below 66% (70-4), holds until 70%, drops to 10 below 80%.
+        assert_eq!(super::tex_upgrade_step(0, 16 * GIB, t16 * 65 / 100, t16), 20);
+        assert_eq!(super::tex_upgrade_step(0, 16 * GIB, t16 * 66 / 100, t16), 10);
+        assert_eq!(super::tex_upgrade_step(20, 16 * GIB, t16 * 69 / 100, t16), 20);
+        assert_eq!(super::tex_upgrade_step(20, 16 * GIB, t16 * 70 / 100, t16), 10);
+        // 11..15 GiB: rises to 10 below 76% (80-4), holds until 80%, drops to 0 at >= 80%.
+        assert_eq!(super::tex_upgrade_step(0, 12 * GIB, t12 * 75 / 100, t12), 10);
+        assert_eq!(super::tex_upgrade_step(0, 12 * GIB, t12 * 76 / 100, t12), 0);
+        assert_eq!(super::tex_upgrade_step(10, 12 * GIB, t12 * 79 / 100, t12), 10);
+        assert_eq!(super::tex_upgrade_step(10, 12 * GIB, t12 * 80 / 100, t12), 0);
     }
 }

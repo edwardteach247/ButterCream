@@ -506,6 +506,53 @@ fn ultra_demand_refill_delay_elapsed(cooldown: TrimCooldownState, now_ms: u64) -
         && ts.saturating_sub(cooldown.last_trim_ms) >= ULTRA_REFILL_MIN_DELAY_MS
 }
 
+/// Only arm the exponential spare-pool cooldown when a drop happened under
+/// real VRAM/commit pressure (`TRIM_EXCESS`, `pressure_75`, `over_target`, or
+/// `CommitPressure >= Tight`). Routine idle reaping and calm adaptive cap
+/// tapers must NOT stall `reg_non_rtds` refill into synchronous `CreateHeap`
+/// misses (`texheap_spare_miss: trim_drops=20 cooldown_skips=1154 may_grow=true`).
+#[inline]
+const fn should_arm_cooldown_on_sweep(
+    excess_trim: bool,
+    pressure_75: bool,
+    over_target: bool,
+    commit_tight: bool,
+) -> bool {
+    excess_trim || pressure_75 || over_target || commit_tight
+}
+
+/// Allows demand-driven refill of a completely empty `reg_non_rtds` bucket
+/// during cooldown once [`ULTRA_REFILL_MIN_DELAY_MS`] has elapsed and
+/// `may_grow` confirms live VRAM headroom — covering `>= 10 GiB` discrete GPUs
+/// as well as low-VRAM tiers without changing `ultra_demand_refill_ready`'s
+/// strict low/ultra contract.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn reg_non_rtds_miss_refill_ready(
+    enabled: bool,
+    may_grow: bool,
+    reg_non_rtds_bucket: bool,
+    demand_refill: bool,
+    planned: usize,
+    cap: usize,
+    effective: usize,
+    trim_excess: u64,
+    commit_critical: bool,
+    cooldown: TrimCooldownState,
+    now_ms: u64,
+) -> bool {
+    enabled
+        && may_grow
+        && reg_non_rtds_bucket
+        && demand_refill
+        && planned == 0
+        && cap > 0
+        && effective > 0
+        && trim_excess == 0
+        && !commit_critical
+        && ultra_demand_refill_delay_elapsed(cooldown, now_ms)
+}
+
 #[inline]
 #[allow(clippy::too_many_arguments)]
 fn ultra_demand_refill_ready(
@@ -1714,7 +1761,7 @@ pub(crate) fn notify_headroom() {
     let cooldown = if cooldown_on { trim_cooldown_state() } else { TrimCooldownState::default() };
     if cooldown_on && cooldown.is_cooling_down(now_ms) {
         let allow_ultra_refill = ultra_refill_enabled()
-            && (cached_ultra_low_vram() || cached_low_vram())
+            && (cached_ultra_low_vram() || cached_low_vram() || LAST_MAY_GROW.load(Ordering::Relaxed))
             && ULTRA_REFILL_PENDING.load(Ordering::Acquire)
             && TRIM_EXCESS.load(Ordering::Acquire) == 0
             && crate::commit_pressure::current() < crate::commit_pressure::CommitPressure::Critical
@@ -1927,7 +1974,14 @@ fn spare_pool() -> &'static Arc<SparePool> {
                                 }
                                 if !to_drop.is_empty() {
                                     SPARE_TRIM_DROPS.fetch_add(to_drop.len() as u64, Ordering::Relaxed);
-                                    arm_trim_cooldown(crate::host::now_ms());
+                                    let pressure_75 = SPARE_PRESSURE_75.load(Ordering::Relaxed);
+                                    let over_target = crate::cardmem::cached_figures()
+                                        .is_some_and(|f| f.budget != 0 && f.used > f.target());
+                                    let commit_tight = crate::commit_pressure::current()
+                                        >= crate::commit_pressure::CommitPressure::Tight;
+                                    if should_arm_cooldown_on_sweep(false, pressure_75, over_target, commit_tight) {
+                                        arm_trim_cooldown(crate::host::now_ms());
+                                    }
                                     drop(st);
                                     drop(to_drop);
                                     effective = effective_spare_target();
@@ -2039,6 +2093,18 @@ fn spare_pool() -> &'static Arc<SparePool> {
                                             now_ms,
                                             small_floor_bucket,
                                             reg_non_rtds_bucket,
+                                        ) || reg_non_rtds_miss_refill_ready(
+                                            ultra_on,
+                                            LAST_MAY_GROW.load(Ordering::Relaxed),
+                                            reg_non_rtds_bucket,
+                                            b.demand_refill,
+                                            planned,
+                                            t,
+                                            effective,
+                                            trim_excess_now,
+                                            commit_critical,
+                                            cooldown,
+                                            now_ms,
                                         );
                                         if cooling_down && !demand_ok {
                                             return None;
@@ -2403,7 +2469,8 @@ pub extern "C" fn larp_texheap_take_spare(size: u64, alignment: u64, flags: u32)
             && need_more
             && ultra_refill_enabled()
             && (cached_ultra_low_vram()
-                || (cached_low_vram() && (is_small_floor || is_reg_non_rtds)))
+                || (cached_low_vram() && (is_small_floor || is_reg_non_rtds))
+                || (is_reg_non_rtds && LAST_MAY_GROW.load(Ordering::Relaxed)))
             && cap > 0
             && (effective > 0 || is_small_floor)
             && planned_here == 0
@@ -3410,6 +3477,46 @@ pub(crate) fn texture(
 ) -> Option<(ID3D12Resource, u64)> {
     clear_last_placed_heap();
     texture_inner(host, desc, state, false)
+}
+
+/// Returns `true` for small 1-row Map-filled palette textures (e.g. `256x1`
+/// palettes recreated ~65x/s, `W22C-4(c)` / `119-tempo 1d65632`). Placing them
+/// inside D3D12MA's persistent heaps cuts title-thread creation from `1.52 ms`
+/// committed allocation down to `0.04 ms`.
+#[inline]
+#[allow(dead_code)]
+pub(crate) fn is_small_map_filled_palette(desc: &D3D12_RESOURCE_DESC) -> bool {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+        D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+    };
+    let forbidden = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0
+        | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0
+        | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0;
+    desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && desc.Height == 1
+        && desc.Width > 0
+        && desc.Width <= 1024
+        && desc.DepthOrArraySize == 1
+        && desc.MipLevels <= 1
+        && desc.SampleDesc.Count <= 1
+        && (desc.Flags.0 & forbidden) == 0
+}
+
+/// Places a small 1-row palette texture (`is_small_map_filled_palette`) inside
+/// D3D12MA's persistent heap (`W22C-4(c)` / `119-tempo 1d65632`). Returns `None`
+/// for non-matching descriptors or allocator fallback so callers fall back cleanly.
+#[track_caller]
+#[allow(dead_code)]
+pub(crate) fn persistent_palette_texture(
+    host: &crate::host::Host,
+    desc: &D3D12_RESOURCE_DESC,
+    state: D3D12_RESOURCE_STATES,
+) -> Option<(ID3D12Resource, u64)> {
+    if !is_small_map_filled_palette(desc) {
+        return None;
+    }
+    texture(host, desc, state)
 }
 
 /// As [`texture`], additionally seeding the consume-once TLS `heap_of` handoff
@@ -5020,6 +5127,38 @@ mod tests {
         assert!(!ultra_demand_refill_ready(true, true, false, true, 0, 0, 0, 0, false, cd, 1_500, true, false));
         assert!(!ultra_demand_refill_ready(true, true, false, true, 0, 1, 0, 1, false, cd, 1_500, true, false));
         assert!(!ultra_demand_refill_ready(true, true, false, true, 0, 1, 0, 0, true, cd, 1_500, true, false));
+
+        // Live Wave 8.1-A `texheap_spare_miss` fix: calm idle reap/adaptive taper never arms cooldown;
+        // `>= 10 GiB` reg_non_rtds miss refill breaks cooldown once delay elapsed and may_grow=true.
+        assert!(!super::should_arm_cooldown_on_sweep(false, false, false, false));
+        assert!(super::should_arm_cooldown_on_sweep(true, false, false, false));
+        assert!(super::should_arm_cooldown_on_sweep(false, true, false, false));
+        assert!(super::should_arm_cooldown_on_sweep(false, false, true, false));
+        assert!(super::should_arm_cooldown_on_sweep(false, false, false, true));
+        assert!(super::reg_non_rtds_miss_refill_ready(true, true, true, true, 0, 1, 2, 0, false, cd, 1_500));
+        assert!(!super::reg_non_rtds_miss_refill_ready(true, false, true, true, 0, 1, 2, 0, false, cd, 1_500));
+        assert!(!super::reg_non_rtds_miss_refill_ready(true, true, false, true, 0, 1, 2, 0, false, cd, 1_500));
+        assert!(!super::reg_non_rtds_miss_refill_ready(true, true, true, true, 0, 1, 2, 0, false, cd, 1_499));
+        assert!(!super::reg_non_rtds_miss_refill_ready(true, true, true, true, 0, 1, 2, 1, false, cd, 1_500));
+        assert!(!super::reg_non_rtds_miss_refill_ready(true, true, true, true, 0, 1, 2, 0, true, cd, 1_500));
+
+        // W22C-4(c): 256x1 Map-filled palette helper matches only small 1-row plain 2D textures.
+        let mut pal = windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC::default();
+        pal.Dimension = windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        pal.Width = 256;
+        pal.Height = 1;
+        pal.DepthOrArraySize = 1;
+        pal.MipLevels = 1;
+        pal.SampleDesc.Count = 1;
+        assert!(super::is_small_map_filled_palette(&pal));
+        let mut tall = pal;
+        tall.Height = 2;
+        assert!(!super::is_small_map_filled_palette(&tall));
+        let mut rt = pal;
+        rt.Flags = windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAGS(
+            windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0,
+        );
+        assert!(!super::is_small_map_filled_palette(&rt));
     }
 
     #[test]

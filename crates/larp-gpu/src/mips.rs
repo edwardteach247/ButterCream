@@ -668,12 +668,33 @@ mod read_slabs {
     }
 
     fn zeroer_loop() {
+        // W22A-17 (42-yotikz 2759c07): stay THREAD_PRIORITY_NORMAL while holding
+        // `p.state` mutex / driver calls; drop to BELOW_NORMAL strictly around
+        // lock-free CPU zero-fill stretches to prevent priority inversion.
         #[cfg(windows)]
-        unsafe {
-            use windows_sys::Win32::System::Threading::{
-                GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
-            };
-            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        struct BelowNormalGuard;
+        #[cfg(windows)]
+        impl BelowNormalGuard {
+            fn enter() -> Self {
+                unsafe {
+                    use windows_sys::Win32::System::Threading::{
+                        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+                    };
+                    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                }
+                Self
+            }
+        }
+        #[cfg(windows)]
+        impl Drop for BelowNormalGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    use windows_sys::Win32::System::Threading::{
+                        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_NORMAL,
+                    };
+                    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
+                }
+            }
         }
         let p = pool();
         let mut dropped = Vec::new();
@@ -702,6 +723,8 @@ mod read_slabs {
                 continue;
             };
             if slab.dirty_len > 0 {
+                #[cfg(windows)]
+                let _prio = BelowNormalGuard::enter();
                 let n = slab.dirty_len.min(slab.buf.len());
                 slab.buf[..n].fill(0);
             }
@@ -6673,6 +6696,15 @@ fn choose(
     order
 }
 
+/// Pure intra-pass oversize skip helper (`5060-lead` 4K-on-8GB finding): once a
+/// `NoFit` refusal proves no denser hole can hold `bytes`, skip subsequent
+/// `>= ceiling` candidates in the same pass without burning `most_refused = 8`
+/// or escalating `COMPACT_REFUSAL_STREAK` to `512` frames.
+#[inline]
+const fn compact_should_skip_oversize(bytes: u64, no_fit_ceiling: u64) -> bool {
+    bytes > 0 && no_fit_ceiling != u64::MAX && bytes >= no_fit_ceiling
+}
+
 fn place_moves_with_free(
     host: &crate::host::Host,
     candidates: Vec<CompactCandidate>,
@@ -6687,6 +6719,7 @@ fn place_moves_with_free(
     let mut oom_refused = Vec::new();
     let (most_bytes, most_textures, most_refused) = crate::texheap::compact_limits(card_over);
     let (mut bytes, mut refused) = (0u64, 0u32);
+    let mut no_fit_ceiling = u64::MAX;
     for g in candidates {
         let attempts = placed.len() + refused as usize;
         let stop_for_time = if time_cap.is_zero() {
@@ -6701,6 +6734,9 @@ fn place_moves_with_free(
         {
             break;
         }
+        if compact_should_skip_oversize(g.bytes, no_fit_ceiling) {
+            continue;
+        }
         let Some(old) = g.hosted.made() else { continue };
         // Query real `GetDesc()` on the made texture so `MipLevels == 0` copies its full chain.
         let desc = unsafe { old.GetDesc() };
@@ -6714,6 +6750,9 @@ fn place_moves_with_free(
                 oom_refused.push(key);
             } else {
                 let kind = maintenance::classify_refusal(g.bytes, sparse_free, crate::heaps::device_lost());
+                if kind == maintenance::RefusalKind::NoFit && g.bytes > 0 {
+                    no_fit_ceiling = no_fit_ceiling.min(g.bytes);
+                }
                 newly_refused.push((key, kind));
             }
             continue;
@@ -7331,7 +7370,12 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
         unsafe { std::slice::from_raw_parts(l.memory as *const u8, l.size as usize) }
     };
     let prefix_len = l.row_prefix_len.min(bytes.len());
-    let row_prefix = (prefix_len != 0).then(|| Arc::from(&bytes[..prefix_len]));
+    let row_prefix = (prefix_len != 0)
+        .then(|| Arc::from(&bytes[..prefix_len]))
+        .or_else(|| {
+            let desc = &shape.as_deref()?.layout().desc;
+            rows_start((desc.width, desc.height), bytes)
+        });
     let range = Range {
         kind: Kind::Whole,
         texinfo: l.texture,
@@ -7894,13 +7938,36 @@ pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
     Some(plan.image(bytes))
 }
 
+/// Row-table byte length read directly from a 1-row-high loaded texture's
+/// start (`W22C-4(b)`, `119-tempo a2392e2`).
+#[inline]
+pub fn rows_bytes(width: u32) -> usize {
+    let k = width & 7;
+    4 * (width >> (8 - k)) as usize * (0x100u32 >> k) as usize
+}
+
+/// Captures the row-table prefix for a 1-row-high loaded texture at placement
+/// so later CPU reads skip synchronous 6–10 ms GPU readback stalls.
+#[inline]
+fn rows_start((width, height): (u32, u32), bytes: &[u8]) -> Option<Arc<[u8]>> {
+    let len = rows_bytes(width);
+    if height != 1 || len == 0 {
+        return None;
+    }
+    bytes.get(..len).map(Arc::from)
+}
+
 /// Share the original row prefix if it covers the request (or the entire
 /// placement, for a short texture). A resource object permanently invalidates
 /// this snapshot even after its last Release. Readers keep their own reference.
 pub fn placed_row_prefix(handle: u64, len: usize) -> Option<Arc<[u8]>> {
     with_mips(|m| {
         let r = record(m, handle).ok()?;
-        let bytes = r.loaded.as_ref()?.row_prefix.as_ref()?;
+        let loaded = r.loaded.as_ref()?;
+        if loaded.objects != 0 || loaded.had_object {
+            return None;
+        }
+        let bytes = loaded.row_prefix.as_ref()?;
         (bytes.len() >= len.min(r.range.size as usize)).then(|| bytes.clone())
     })
 }
@@ -7908,14 +7975,14 @@ pub fn placed_row_prefix(handle: u64, len: usize) -> Option<Arc<[u8]>> {
 /// The first `len` bytes of loaded handle `handle`'s memory as the title
 /// placed them (fewer where the texture is smaller), for title code that
 /// reads a texture's memory itself, with no layout object (`apps/larp`
-/// `mips.rs` `rows_from_memory`): the plain images ([`level_image`]) of the
-/// levels that begin there, each put back by the layout the bytes came in
-/// (`larp_formats::texture::Layout::tile`). What the layout leaves
-/// between levels is zero. None, with the premise said: not a live loaded
-/// handle, a level's image not to be had, a layout with no address for an
-/// element.
+/// `mips.rs` `rows_from_memory`): serves cached 1-row-high / `row_prefix`
+/// bytes first (`W22C-4(b)`, `119-tempo a2392e2`), else rebuilds from
+/// [`level_image`].
 pub fn memory_start(handle: u64, len: usize) -> Option<Vec<u8>> {
     let _zone = larp_tracy::zone!("mips: a loaded texture's memory rebuilt");
+    if let Some(kept) = placed_row_prefix(handle, len) {
+        return Some(kept.get(..len.min(kept.len()))?.to_vec());
+    }
     let layout = with_mips(|m| match record(m, handle) {
         Ok(r) if r.loaded.is_some() => r.shown.as_ref().map(|(_, shape, _)| shape.layout().clone()),
         _ => None,
@@ -9137,5 +9204,20 @@ mod paced_tests {
         assert!(cpu_mip0(&r, &tiled, &p, 268, &mut upload).is_none());
         // SAFETY: the entire upload was initialized above.
         assert!(upload.iter().all(|b| unsafe { b.assume_init() } == 0xcd));
+    }
+
+    #[test]
+    fn one_row_loaded_texture_caches_row_prefix_bytes() {
+        assert_eq!(super::rows_bytes(2048), 8 * 256 * 4);
+        assert_eq!(super::rows_bytes(129), 128 * 4);
+        let data: Vec<u8> = (0..(super::rows_bytes(2048) as u32)).map(|i| i as u8).collect();
+        assert_eq!(super::rows_start((2048, 1), &data).unwrap().len(), super::rows_bytes(2048));
+        assert!(super::rows_start((2048, 2), &data).is_none());
+        assert!(super::rows_start((2048, 1), &data[..16]).is_none());
+        // Intra-pass `NoFit` ceiling skips >= refused size while trying smaller textures.
+        assert!(!super::compact_should_skip_oversize(4 << 20, u64::MAX));
+        assert!(super::compact_should_skip_oversize(4 << 20, 4 << 20));
+        assert!(super::compact_should_skip_oversize(8 << 20, 4 << 20));
+        assert!(!super::compact_should_skip_oversize(2 << 20, 4 << 20));
     }
 }

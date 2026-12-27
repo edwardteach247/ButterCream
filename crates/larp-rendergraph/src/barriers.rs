@@ -21,6 +21,7 @@ struct ResourceState {
     layout: ResourceLayout,
     last_write_sync: u32,
     last_write_access: u32,
+    last_write_range: Option<ResourceRange>,
     last_read_sync: u32,
     last_read_access: u32,
     last_touch_slot: Option<usize>,
@@ -43,6 +44,7 @@ pub(crate) struct BarrierSolveStats {
     pub raw_barriers: usize,
     pub emitted_barriers: usize,
     pub rar_elided: usize,
+    pub wfi_disjoint_elided: usize,
     pub sync_splits_hoisted: usize,
 }
 
@@ -67,6 +69,7 @@ pub(crate) fn solve_barriers(
                 layout: desc.initial_layout,
                 last_write_sync: sync::NONE,
                 last_write_access: access::COMMON,
+                last_write_range: None,
                 last_read_sync: sync::NONE,
                 last_read_access: access::COMMON,
                 last_touch_slot: None,
@@ -96,18 +99,31 @@ pub(crate) fn solve_barriers(
             };
             stats.raw_barriers += 1;
             let same_layout = desc.kind == ResourceKind::Buffer || st.layout == usage.layout;
-            let has_pending_write = st.last_write_sync != sync::NONE;
-            let read_already_safe = !has_pending_write && same_layout;
+            // W22A-12(b) (02-larpcity #1411): preserve explicit `SYNC_NONE` waits on
+            // pooled-alias textures/buffers (`alias_space != 0`); never elide them away.
+            let is_pooled_alias = usage.alias_space != 0;
+            let write_overlaps = st
+                .last_write_range
+                .is_none_or(|prev| prev.overlaps(usage.range));
+            let has_pending_write = st.last_write_sync != sync::NONE && (is_pooled_alias || write_overlaps);
+            let disjoint_write_elided = st.last_write_sync != sync::NONE && !is_pooled_alias && !write_overlaps && same_layout;
+            let read_already_safe = !has_pending_write && same_layout && !is_pooled_alias;
             if read_already_safe {
-                // Pure RAR with matching layout: elide redundant barrier cleanly.
-                stats.rar_elided += 1;
+                if disjoint_write_elided {
+                    stats.wfi_disjoint_elided += 1;
+                } else {
+                    // Pure RAR with matching layout: elide redundant barrier cleanly.
+                    stats.rar_elided += 1;
+                }
                 st.last_read_sync |= sync::normalize_all(usage.sync);
                 st.last_read_access |= usage.access;
                 st.last_touch_slot = Some(slot);
                 continue;
             }
 
-            let sync_before = if has_pending_write {
+            let sync_before = if is_pooled_alias && st.last_write_sync == sync::NONE && st.last_read_sync == sync::NONE {
+                sync::NONE
+            } else if has_pending_write {
                 sync::normalize_all(st.last_write_sync)
             } else {
                 sync::normalize_all(st.last_read_sync)
@@ -192,8 +208,11 @@ pub(crate) fn solve_barriers(
             }
 
             st.layout = usage.layout;
-            st.last_write_sync = sync::NONE;
-            st.last_write_access = access::COMMON;
+            if !disjoint_write_elided {
+                st.last_write_sync = sync::NONE;
+                st.last_write_access = access::COMMON;
+                st.last_write_range = None;
+            }
             st.last_read_sync |= sync_after;
             st.last_read_access |= access_after;
             st.last_touch_slot = Some(slot);
@@ -208,7 +227,12 @@ pub(crate) fn solve_barriers(
             };
             stats.raw_barriers += 1;
 
-            let has_prior_write = st.last_write_sync != sync::NONE;
+            let is_pooled_alias = usage.alias_space != 0;
+            let write_overlaps = st
+                .last_write_range
+                .is_none_or(|prev| prev.overlaps(usage.range));
+            let has_prior_write = st.last_write_sync != sync::NONE && (is_pooled_alias || write_overlaps);
+            let disjoint_waw_elided = st.last_write_sync != sync::NONE && !is_pooled_alias && !write_overlaps;
             let has_prior_read = st.last_read_sync != sync::NONE;
             let layout_before = if usage.discard {
                 ResourceLayout::Undefined
@@ -216,9 +240,13 @@ pub(crate) fn solve_barriers(
                 st.layout
             };
             let need_barrier = usage.discard
+                || is_pooled_alias
                 || has_prior_write
                 || has_prior_read
                 || (desc.kind != ResourceKind::Buffer && layout_before != usage.layout);
+            if !need_barrier && disjoint_waw_elided {
+                stats.wfi_disjoint_elided += 1;
+            }
 
             if need_barrier {
                 let (sync_before, access_before) = if has_prior_write && has_prior_read {
@@ -312,6 +340,11 @@ pub(crate) fn solve_barriers(
             st.layout = usage.layout;
             st.last_write_sync = sync::normalize_all(usage.sync);
             st.last_write_access = usage.access;
+            st.last_write_range = if disjoint_waw_elided {
+                None
+            } else {
+                Some(usage.range)
+            };
             st.last_read_sync = sync::NONE;
             st.last_read_access = access::COMMON;
             st.last_touch_slot = Some(slot);
@@ -400,4 +433,59 @@ pub fn split_pair_legal(begin: TextureBarrierOp, end: TextureBarrierOp) -> bool 
         && begin.layout_before != begin.layout_after
         && begin.sync_before != sync::NONE
         && end.sync_after != sync::NONE
+}
+
+#[cfg(test)]
+mod alias_and_wfi_tests {
+    use super::*;
+    use crate::types::{PassId, PassKind, ResourceDesc, ResourceUsage};
+
+    #[test]
+    fn preserves_sync_none_for_pooled_alias_and_elides_disjoint_uav_wfi() {
+        let mut resources = ResourceArena::default();
+        let buf = ResourceId(0);
+        let tex = ResourceId(1);
+        resources.insert(buf, ResourceDesc::transient(buf, "uav_buf", ResourceKind::Buffer, 0, 4096, 65536));
+        resources.insert(tex, ResourceDesc::transient(tex, "alias_tex", ResourceKind::TextureNonRtDs, 28, 4096, 65536));
+
+        // Disjoint byte-range UAV writes on the same buffer elide redundant WFI barrier.
+        let mut p0 = PassNode::new(PassId(0), "write_lo", PassKind::Compute);
+        p0.writes.push(ResourceUsage::buffer(buf, sync::COMPUTE_SHADING, access::UNORDERED_ACCESS).with_byte_range(0, 256));
+        let mut p1 = PassNode::new(PassId(1), "write_hi", PassKind::Compute);
+        p1.writes.push(ResourceUsage::buffer(buf, sync::COMPUTE_SHADING, access::UNORDERED_ACCESS).with_byte_range(512, 256));
+        // Pooled-alias read (`alias_space != 0`) keeps explicit SYNC_NONE wait emitted.
+        let mut p2 = PassNode::new(PassId(2), "alias_read", PassKind::Compute);
+        let mut u = ResourceUsage::texture(tex, sync::COMPUTE_SHADING, access::SHADER_RESOURCE, ResourceLayout::Undefined);
+        u.alias_space = 7;
+        p2.reads.push(u);
+
+        let passes = vec![p0, p1, p2];
+        let mut sched: Vec<ScheduledPass> = passes
+            .iter()
+            .enumerate()
+            .map(|(slot, p)| ScheduledPass {
+                slot,
+                pass_id: p.id,
+                name: p.name.clone(),
+                kind: p.kind,
+                queue: PassKind::Graphics,
+                async_window: None,
+                pre_barriers: Vec::new(),
+                post_barriers: Vec::new(),
+                pre_fences: Vec::new(),
+                post_fences: Vec::new(),
+                clears_required: Vec::new(),
+                clears_elided: Vec::new(),
+            })
+            .collect();
+
+        let stats = solve_barriers(&resources, &passes, &mut sched, false);
+        assert_eq!(stats.wfi_disjoint_elided, 1);
+        assert!(sched[1].pre_barriers.is_empty());
+        assert_eq!(sched[2].pre_barriers.len(), 1);
+        match sched[2].pre_barriers[0] {
+            BarrierOp::Texture(t) => assert_eq!(t.sync_before, sync::NONE),
+            _ => panic!("expected texture barrier preserving SYNC_NONE"),
+        }
+    }
 }

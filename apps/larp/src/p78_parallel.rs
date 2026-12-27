@@ -264,6 +264,14 @@ static DISPATCH_MXCSR: AtomicU32 = AtomicU32::new(0);
 // Diagnostics / telemetry counters.
 static WARN_TIGHT_ONCE: AtomicBool = AtomicBool::new(false);
 static PARALLEL_DISPATCHES: AtomicU64 = AtomicU64::new(0);
+static PARALLEL_SMALL_SKIPPED: AtomicU64 = AtomicU64::new(0);
+static PARALLEL_TIGHT_FALLBACKS: AtomicU64 = AtomicU64::new(0);
+
+/// Pure gate recording why a bucket chose single-threaded vs 4-way execution (`NS3-4.2`).
+#[inline]
+const fn can_parallelize_bucket(total: u32, min_slice_items: u32) -> bool {
+    total >= min_slice_items
+}
 
 // Per-callee lock profiling (active ONLY when `LARP_P78_LOCK_PROF=1`, zero cost otherwise).
 const PROF_SLOTS: usize = 24;
@@ -2650,7 +2658,8 @@ extern "system" fn p78_hook_3261fd0_entry(bucket: usize) -> u64 {
         0
     };
 
-    if total < MIN_SLICE_ITEMS {
+    if !can_parallelize_bucket(total, MIN_SLICE_ITEMS) {
+        PARALLEL_SMALL_SKIPPED.fetch_add(1, Ordering::Relaxed);
         let orig: extern "system" fn(usize) -> u64 =
             unsafe { std::mem::transmute(resolve_p78_rt_vis(base)) };
         let r = orig(bucket);
@@ -2717,6 +2726,7 @@ extern "system" fn p78_hook_3261fd0_entry(bucket: usize) -> u64 {
     let Some((d918_slice_cap, c647e_starts, c644c_starts)) =
         (unsafe { setup_worker_partitions(base, cap_d918, cap_647e, cap_644c) })
     else {
+        PARALLEL_TIGHT_FALLBACKS.fetch_add(1, Ordering::Relaxed);
         let orig: extern "system" fn(usize) -> u64 =
             unsafe { std::mem::transmute(resolve_p78_rt_vis(base)) };
         let r = orig(bucket);

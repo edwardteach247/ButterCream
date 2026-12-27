@@ -153,6 +153,189 @@ pub(crate) fn tight_budget() -> bool {
     cached_figures().is_some_and(|f| f.budget > 0 && f.budget < (12_800 << 20))
 }
 
+/// Lock-free, syscall-free `(budget, used, target)` VRAM snapshot for sibling
+/// crates (`larp-hle` `W22C-3(c)` texture-upgrade stepping).
+#[inline]
+pub fn vram_budget_and_used() -> Option<(u64, u64, u64)> {
+    let f = cached_figures()?;
+    Some((f.budget, f.used, f.target()))
+}
+
+/// Clean-room UMA guard (`W22C-8`, `38-neon-tequila` concept): returns `true`
+/// only on integrated/UMA adapters where GPU textures reside directly in OS RAM
+/// (never on discrete GPUs with dedicated VRAM or explicit `--card-budget`).
+#[inline]
+#[allow(dead_code)]
+pub(crate) fn gpu_textures_use_os_ram() -> bool {
+    gpu_textures_use_os_ram_for(
+        crate::host::uma_opt() || crate::host::is_uma_if_ready(),
+        has_explicit_budget(),
+    )
+}
+
+#[inline]
+#[cfg_attr(not(test), allow(dead_code))]
+const fn gpu_textures_use_os_ram_for(is_uma: bool, explicit_budget: bool) -> bool {
+    is_uma && !explicit_budget
+}
+
+/// Minimum external-process dedicated VRAM usage logged by [`log_vram_neighbours`]
+/// (`Q-2.2`, `42-yotikz 206b4a4`).
+pub(crate) const VRAM_NEIGHBOUR_MIN_MB: u64 = 200;
+
+/// Extracts `(pid, name)` from a PDH `\GPU Process Memory(*)\Dedicated Usage`
+/// instance name (format `pid_<digits>_luid_...` or `pid_<digits>`).
+#[cfg_attr(not(test), allow(dead_code))]
+fn parse_pdh_gpu_process_pid(instance: &str) -> Option<u32> {
+    let rest = instance.strip_prefix("pid_")?;
+    let digits = rest.split('_').next()?;
+    digits.parse::<u32>().ok()
+}
+
+/// Filters external VRAM neighbours holding `>= min_mb` MiB, excluding `self_pid`,
+/// sorted largest-first (`Q-2.2`, `42-yotikz 206b4a4`).
+#[cfg_attr(not(test), allow(dead_code))]
+fn filter_vram_neighbours(samples: &[(u32, u64)], self_pid: u32, min_mb: u64) -> Vec<(u32, u64)> {
+    let min_bytes = min_mb.saturating_mul(1 << 20);
+    let mut by_pid: Vec<(u32, u64)> = Vec::new();
+    for &(pid, bytes) in samples {
+        if pid == 0 || pid == self_pid {
+            continue;
+        }
+        if let Some(entry) = by_pid.iter_mut().find(|(p, _)| *p == pid) {
+            entry.1 = entry.1.saturating_add(bytes);
+        } else {
+            by_pid.push((pid, bytes));
+        }
+    }
+    by_pid.retain(|&(_, bytes)| bytes >= min_bytes);
+    by_pid.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    by_pid
+}
+
+/// Best-effort PDH logger for external processes holding `>= 200 MB` dedicated
+/// VRAM (`Q-2.2`, `42-yotikz 206b4a4`). Rate-limited to once per 30 s and loaded
+/// dynamically from `pdh.dll` (zero link-time dependency, zero hot-path cost).
+#[allow(dead_code)]
+pub(crate) fn log_vram_neighbours() {
+    static LAST_MS: AtomicU64 = AtomicU64::new(0);
+    let now = crate::host::now_ms();
+    let prev = LAST_MS.load(Relaxed);
+    if prev != 0 && now.saturating_sub(prev) < 30_000 {
+        return;
+    }
+    if LAST_MS.compare_exchange(prev, now, Relaxed, Relaxed).is_err() {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        use std::ffi::c_void;
+        use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+        use windows::core::{s, w};
+
+        type PdhOpenQueryW = unsafe extern "system" fn(*const u16, usize, *mut isize) -> i32;
+        type PdhAddEnglishCounterW = unsafe extern "system" fn(isize, *const u16, usize, *mut isize) -> i32;
+        type PdhCollectQueryData = unsafe extern "system" fn(isize) -> i32;
+        type PdhCloseQuery = unsafe extern "system" fn(isize) -> i32;
+        type PdhGetFormattedCounterArrayW =
+            unsafe extern "system" fn(isize, u32, *mut u32, *mut u32, *mut c_void) -> i32;
+
+        #[repr(C)]
+        struct PdhFmtCounterValue {
+            c_status: u32,
+            _pad: u32,
+            large_value: i64,
+        }
+        #[repr(C)]
+        struct PdhFmtCounterValueItemW {
+            name: *mut u16,
+            value: PdhFmtCounterValue,
+        }
+
+        const PDH_FMT_LARGE: u32 = 0x0000_0400;
+        const PDH_MORE_DATA: i32 = 0x8000_07D2u32 as i32;
+
+        // SAFETY: dynamic symbol resolution from standard system `pdh.dll`.
+        let Ok(pdh) = (unsafe { LoadLibraryW(w!("pdh.dll")) }) else { return };
+        let (Some(open), Some(add), Some(collect), Some(get_arr), Some(close)) = (unsafe {
+            (
+                GetProcAddress(pdh, s!("PdhOpenQueryW")).map(|f| std::mem::transmute::<_, PdhOpenQueryW>(f)),
+                GetProcAddress(pdh, s!("PdhAddEnglishCounterW")).map(|f| std::mem::transmute::<_, PdhAddEnglishCounterW>(f)),
+                GetProcAddress(pdh, s!("PdhCollectQueryData")).map(|f| std::mem::transmute::<_, PdhCollectQueryData>(f)),
+                GetProcAddress(pdh, s!("PdhGetFormattedCounterArrayW")).map(|f| std::mem::transmute::<_, PdhGetFormattedCounterArrayW>(f)),
+                GetProcAddress(pdh, s!("PdhCloseQuery")).map(|f| std::mem::transmute::<_, PdhCloseQuery>(f)),
+            )
+        }) else {
+            return;
+        };
+
+        let mut query: isize = 0;
+        // SAFETY: PDH query opened and unconditionally closed below.
+        if unsafe { open(std::ptr::null(), 0, &mut query) } != 0 || query == 0 {
+            return;
+        }
+        let counter_path: Vec<u16> = "\\GPU Process Memory(*)\\Dedicated Usage\0"
+            .encode_utf16()
+            .collect();
+        let mut counter: isize = 0;
+        let samples = if unsafe { add(query, counter_path.as_ptr(), 0, &mut counter) } == 0
+            && unsafe { collect(query) } == 0
+        {
+            let mut buf_bytes: u32 = 0;
+            let mut item_count: u32 = 0;
+            let st = unsafe { get_arr(counter, PDH_FMT_LARGE, &mut buf_bytes, &mut item_count, std::ptr::null_mut()) };
+            if (st == PDH_MORE_DATA || st == 0) && buf_bytes > 0 && buf_bytes <= (4 << 20) {
+                let mut buf = vec![0u8; buf_bytes as usize];
+                if unsafe { get_arr(counter, PDH_FMT_LARGE, &mut buf_bytes, &mut item_count, buf.as_mut_ptr().cast()) } == 0 {
+                    let count = (item_count as usize)
+                        .min(buf.len() / std::mem::size_of::<PdhFmtCounterValueItemW>());
+                    // SAFETY: buffer sized by PDH for `item_count` contiguous items.
+                    let items = unsafe {
+                        std::slice::from_raw_parts(buf.as_ptr().cast::<PdhFmtCounterValueItemW>(), count)
+                    };
+                    let mut out = Vec::with_capacity(count);
+                    for item in items {
+                        if item.name.is_null() || item.value.c_status != 0 || item.value.large_value <= 0 {
+                            continue;
+                        }
+                        let mut len = 0usize;
+                        while len < 256 && unsafe { *item.name.add(len) } != 0 {
+                            len += 1;
+                        }
+                        let inst = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(item.name, len) });
+                        if let Some(pid) = parse_pdh_gpu_process_pid(&inst) {
+                            out.push((pid, item.value.large_value as u64));
+                        }
+                    }
+                    out
+                } else {
+                    Vec::new()
+                }
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
+        unsafe { close(query) };
+
+        let heavy = filter_vram_neighbours(&samples, std::process::id(), VRAM_NEIGHBOUR_MIN_MB);
+        if !heavy.is_empty() {
+            let summary: Vec<String> = heavy
+                .iter()
+                .take(6)
+                .map(|(pid, bytes)| format!("pid={pid}:{}MiB", bytes >> 20))
+                .collect();
+            tracing::info!(
+                target: "larp_gpu::cardmem",
+                threshold_mb = VRAM_NEIGHBOUR_MIN_MB,
+                neighbours = %summary.join(", "),
+                "card memory: external GPU VRAM neighbours >= 200 MiB (PDH)"
+            );
+        }
+    }
+}
+
 /// The launch names a budget of the card's memory (`larp run
 /// --card-budget`), in bytes: it takes the place of the system's where it
 /// is lower. Call before the title runs.
@@ -3459,5 +3642,34 @@ mod tests {
         };
         assert!(!calm.short());
         assert_eq!(calm.free_wanted(cushion), 0);
+    }
+
+    #[test]
+    fn uma_gpu_textures_guard_and_pdh_vram_neighbour_filter() {
+        use super::{
+            VRAM_NEIGHBOUR_MIN_MB, filter_vram_neighbours, gpu_textures_use_os_ram_for,
+            parse_pdh_gpu_process_pid,
+        };
+        assert!(gpu_textures_use_os_ram_for(true, false));
+        assert!(!gpu_textures_use_os_ram_for(true, true));
+        assert!(!gpu_textures_use_os_ram_for(false, false));
+        assert!(!gpu_textures_use_os_ram_for(false, true));
+
+        assert_eq!(parse_pdh_gpu_process_pid("pid_1234_luid_0x00000000_0x0001_phys_0"), Some(1234));
+        assert_eq!(parse_pdh_gpu_process_pid("pid_42"), Some(42));
+        assert_eq!(parse_pdh_gpu_process_pid("_Total"), None);
+
+        let mib = 1u64 << 20;
+        let samples = vec![
+            (999, 500 * mib),   // self_pid
+            (100, 120 * mib),   // below 200 MiB
+            (200, 150 * mib),   // split across 2 LUIDs -> 250 MiB total
+            (200, 100 * mib),
+            (300, 600 * mib),
+        ];
+        assert_eq!(
+            filter_vram_neighbours(&samples, 999, VRAM_NEIGHBOUR_MIN_MB),
+            vec![(300, 600 * mib), (200, 250 * mib)]
+        );
     }
 }
