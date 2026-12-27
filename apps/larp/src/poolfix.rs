@@ -24,10 +24,11 @@
 //! 10-second `used/peak/room` telemetry (`LARP_POOL_ROOM`, default ON;
 //! offsets and pool hashes attributed to `46-ravana ab3d2b8c`).
 
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 use larp_game::hooks::{Function, RecordPools};
+use larp_loader::larp_titledb::{HookMode, SymbolId, TitleDb, ns3_14};
 
 /// Extra bytes added to GPU slabs R3 and R4 before `FUN_145c5ff00` allocates
 /// them (4 MiB each, rounded to 64 KiB by the title).
@@ -329,10 +330,12 @@ unsafe fn restore_code_bytes(target: usize, orig: &[u8]) {
     }
 }
 
-/// Installs the render record pool, 32-byte GPU record pool, and worker-thread
-/// object pool expansion hooks before title code runs.
+/// Installs the render record pool, 32-byte GPU record pool, shared 24-pool
+/// deferred-free ring overflow guard, and worker-thread object pool expansion
+/// hooks before title code runs.
 pub fn install(blake3_hex: &str, base: usize) {
     install_record_pools(blake3_hex, base);
+    install_give_back_guard(blake3_hex, base);
     install_worker_pools(blake3_hex, base);
     audit_recorder_cap_lift(blake3_hex, base);
 }
@@ -587,6 +590,11 @@ fn spawn_worker_pool_telemetry() {
                     pool_48_set = %labels[3],
                     asked = ?asked,
                     grown = WORKER_GROWN.load(Ordering::Acquire),
+                    give_back_waiting = GIVE_BACK_GUARD.waiting.load(Ordering::Relaxed),
+                    give_back_spilled = GIVE_BACK_GUARD.spilled.load(Ordering::Relaxed),
+                    give_back_drained = GIVE_BACK_GUARD.drained.load(Ordering::Relaxed),
+                    give_back_dropped = GIVE_BACK_GUARD.dropped.load(Ordering::Relaxed),
+                    give_back_peak_waiting = GIVE_BACK_GUARD.peak_waiting.load(Ordering::Relaxed),
                     "poolfix: worker-thread object pools used/peak/room ({WORKER_POOL_ENV})"
                 );
             }
@@ -663,6 +671,274 @@ fn install_worker_pools(blake3_hex: &str, base: usize) {
         tracing::info!("poolfix: worker-thread object pool 2x growth installed ({placed}/{total_pools} sites, cap {WORKER_POOL_CAP:#x})");
     }
     spawn_worker_pool_telemetry();
+}
+
+// ---------------------------------------------------------------------------
+// NS3-1.4 Tier A #5: Bounded overflow guard for the shared 24-pool deferred-free
+// ring writer (`SymbolId::PoolGiveBack`). Adapted from
+// `128-claudetheftauto-hustler` `crates/hustler-pc/src/render/crowd.rs`
+// (`GPL-3.0-or-later`, Mercinarie88 original).
+//
+// Retail `give_back(pool: u8, place: u32)` blindly executes `lock xadd` on
+// `LISTED` and writes `(pool & 0xFF) | (place << 8)` into the active 40,000-slot
+// ring with zero bounds check. When multiple pools return objects together and
+// `LISTED` reaches `40_000`, stock corrupts adjacent BSS memory. Our
+// `.pdata`-registered `AtomicRelayHook` claims slots strictly below `40_000`,
+// spills overflow entries into a bounded `Mutex<Vec<u32>>` (`GIVE_BACK_OVERFLOW_CAP`),
+// and drains up to `GIVE_BACK_DRAIN_PER_CALL` (64) entries per subsequent call
+// once the next frame flips `TURN`.
+// ---------------------------------------------------------------------------
+
+/// Maximum deferred entries retained in the overflow queue (262,144 * 4 B = 1 MiB).
+const GIVE_BACK_OVERFLOW_CAP: usize = 262_144;
+/// Maximum deferred entries drained into the active ring per `give_back` call.
+const GIVE_BACK_DRAIN_PER_CALL: usize = 64;
+/// Sentinel indicating no pending spill turn-gate is active.
+const NO_SPILL_TURN: u32 = u32::MAX;
+
+struct GiveBackGuard {
+    late: Mutex<Vec<u32>>,
+    cap: usize,
+    waiting: AtomicUsize,
+    peak_waiting: AtomicUsize,
+    spill_turn: AtomicU32,
+    spilled: AtomicU64,
+    drained: AtomicU64,
+    dropped: AtomicU64,
+}
+
+impl GiveBackGuard {
+    const fn new() -> Self {
+        Self::with_cap(GIVE_BACK_OVERFLOW_CAP)
+    }
+
+    const fn with_cap(cap: usize) -> Self {
+        Self {
+            late: Mutex::new(Vec::new()),
+            cap,
+            waiting: AtomicUsize::new(0),
+            peak_waiting: AtomicUsize::new(0),
+            spill_turn: AtomicU32::new(NO_SPILL_TURN),
+            spilled: AtomicU64::new(0),
+            drained: AtomicU64::new(0),
+            dropped: AtomicU64::new(0),
+        }
+    }
+
+    /// Writes `entry` into the active deferred-free ring if `LISTED < 40_000`.
+    ///
+    /// # Safety
+    /// `lists`, `listed`, and `turn` must point to the live BSS ring storage
+    /// (`2 * GIVE_BACK_RING_STEP` bytes, `u32`, `u32`).
+    unsafe fn try_push_ring(&self, [lists, listed, turn]: [usize; 3], entry: u32) -> bool {
+        // SAFETY: caller guarantees valid shared atomic ring counter.
+        let count = unsafe { AtomicU32::from_ptr(listed as *mut u32) };
+        let Ok(slot) = count.fetch_update(
+            Ordering::AcqRel,
+            Ordering::Relaxed,
+            |n| (n < ns3_14::GIVE_BACK_RING_CAP).then_some(n + 1),
+        ) else {
+            return false;
+        };
+        // SAFETY: `slot < GIVE_BACK_RING_CAP` is exclusively owned by this caller;
+        // `list_idx` is masked to `0..=1`, keeping offset strictly inside both rings.
+        unsafe {
+            let list_idx = AtomicU32::from_ptr(turn as *mut u32).load(Ordering::Acquire) as usize & 1;
+            let addr = lists
+                + list_idx * ns3_14::GIVE_BACK_RING_STEP
+                + ns3_14::GIVE_BACK_RING_FIRST
+                + 4 * slot as usize;
+            AtomicU32::from_ptr(addr as *mut u32).store(entry, Ordering::Release);
+        }
+        true
+    }
+
+    /// Bounded replacement for retail `pool_give_back(pool: u8, place: u32)`.
+    ///
+    /// # Safety
+    /// Same requirements as [`Self::try_push_ring`].
+    unsafe fn give_back(&self, at: [usize; 3], pool: u32, place: u32) {
+        let entry = (pool & 0xFF) | (place << 8);
+        // SAFETY: caller guarantees live ring pointers.
+        if !unsafe { self.try_push_ring(at, entry) } {
+            let turn_now = unsafe { AtomicU32::from_ptr(at[2] as *mut u32).load(Ordering::Acquire) } & 1;
+            let mut late = self.late.lock().unwrap_or_else(|e| e.into_inner());
+            if late.len() >= self.cap {
+                let dropped = self.dropped.fetch_add(1, Ordering::Relaxed) + 1;
+                let waiting = late.len();
+                drop(late);
+                if dropped.is_power_of_two() {
+                    tracing::error!(
+                        cap = self.cap,
+                        waiting,
+                        dropped,
+                        "poolfix: deferred-free overflow queue reached safe cap; dropping excess entry (logged at powers of 2)"
+                    );
+                }
+                return;
+            }
+            late.push(entry);
+            let waiting = late.len();
+            self.spill_turn.store(turn_now, Ordering::Release);
+            self.waiting.store(waiting, Ordering::Release);
+            self.peak_waiting.fetch_max(waiting, Ordering::Relaxed);
+            let spilled = self.spilled.fetch_add(1, Ordering::Relaxed) + 1;
+            drop(late);
+            if spilled.is_power_of_two() {
+                tracing::warn!(
+                    ring_cap = ns3_14::GIVE_BACK_RING_CAP,
+                    waiting,
+                    spilled,
+                    "poolfix: shared 24-pool deferred-free ring full; spilled entry for next turn flip (logged at powers of 2)"
+                );
+            }
+            return;
+        }
+
+        // Empty-queue fast path: single atomic acquire load, zero mutex traffic.
+        if self.waiting.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        // SAFETY: caller guarantees live `TURN` word pointer.
+        let turn_now = unsafe { AtomicU32::from_ptr(at[2] as *mut u32).load(Ordering::Acquire) } & 1;
+        let spill_turn = self.spill_turn.load(Ordering::Acquire);
+        if spill_turn != NO_SPILL_TURN && turn_now == spill_turn {
+            return;
+        }
+        if let Ok(mut late) = self.late.try_lock() {
+            let spill_turn = self.spill_turn.load(Ordering::Acquire);
+            if spill_turn != NO_SPILL_TURN && turn_now == spill_turn {
+                return;
+            }
+            let mut drained_now = 0u64;
+            for _ in 0..GIVE_BACK_DRAIN_PER_CALL {
+                let Some(&queued) = late.last() else { break };
+                // SAFETY: caller guarantees live ring pointers.
+                if !unsafe { self.try_push_ring(at, queued) } {
+                    break;
+                }
+                late.pop();
+                drained_now += 1;
+            }
+            let rem = late.len();
+            self.waiting.store(rem, Ordering::Release);
+            if rem == 0 {
+                self.spill_turn.store(NO_SPILL_TURN, Ordering::Release);
+            }
+            if drained_now != 0 {
+                self.drained.fetch_add(drained_now, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+static GIVE_BACK_GUARD: GiveBackGuard = GiveBackGuard::new();
+static GIVE_BACK_LISTS_ADDR: AtomicUsize = AtomicUsize::new(0);
+static GIVE_BACK_LISTED_ADDR: AtomicUsize = AtomicUsize::new(0);
+static GIVE_BACK_TURN_ADDR: AtomicUsize = AtomicUsize::new(0);
+static GIVE_BACK_RELAY: OnceLock<larp_loader::AtomicRelayHook> = OnceLock::new();
+
+extern "system" fn hook_pool_give_back(pool: u8, place: u32) {
+    let lists = GIVE_BACK_LISTS_ADDR.load(Ordering::Acquire);
+    let listed = GIVE_BACK_LISTED_ADDR.load(Ordering::Acquire);
+    let turn = GIVE_BACK_TURN_ADDR.load(Ordering::Acquire);
+    if lists == 0 || listed == 0 || turn == 0 {
+        return;
+    }
+    // SAFETY: resolved and verified from retail `1.0.2.1` `TitleDb` before hook activation.
+    unsafe { GIVE_BACK_GUARD.give_back([lists, listed, turn], u32::from(pool), place) };
+}
+
+fn pe_image_size(base: usize) -> Option<usize> {
+    if base == 0 {
+        return None;
+    }
+    // SAFETY: `base` points to the mapped title PE header before title threads run.
+    unsafe {
+        let dos = base as *const u8;
+        if dos.cast::<u16>().read_unaligned() != 0x5A4D {
+            return None;
+        }
+        let e_lfanew = dos.add(0x3C).cast::<u32>().read_unaligned() as usize;
+        if e_lfanew == 0 || e_lfanew > 0x1000 {
+            return None;
+        }
+        let nt = dos.add(e_lfanew);
+        if nt.cast::<u32>().read_unaligned() != 0x0000_4550 {
+            return None;
+        }
+        let size = nt.add(0x50).cast::<u32>().read_unaligned() as usize;
+        (size > 0x1000).then_some(size)
+    }
+}
+
+fn install_give_back_guard(blake3_hex: &str, base: usize) {
+    let db = TitleDb::retail_1_0_2_1();
+    if !db.build().matches_hex(blake3_hex) {
+        return;
+    }
+    if GIVE_BACK_RELAY.get().is_some() {
+        return;
+    }
+    let (Some(entry), Some(target), Some(lists), Some(listed), Some(turn)) = (
+        db.get(SymbolId::PoolGiveBack),
+        db.resolve(base, SymbolId::PoolGiveBack),
+        db.resolve(base, SymbolId::PoolGiveBackLists),
+        db.resolve(base, SymbolId::PoolGiveBackListed),
+        db.resolve(base, SymbolId::PoolGiveBackTurn),
+    ) else {
+        tracing::warn!("poolfix: NS3-1.4 TitleDb symbols missing; give_back left stock");
+        return;
+    };
+    let Some(image_size) = pe_image_size(base) else {
+        tracing::warn!("poolfix: could not read PE SizeOfImage; give_back left stock");
+        return;
+    };
+    let end = (entry.rva as usize).saturating_add(entry.mask_byte_len());
+    if end > image_size {
+        tracing::warn!(
+            rva = format_args!("{:#x}", entry.rva),
+            image_size,
+            "poolfix: pool_give_back outside mapped image; left stock"
+        );
+        return;
+    }
+    // SAFETY: bounds checked against mapped PE `SizeOfImage` before title threads run.
+    if let Err(err) = unsafe { db.verify_prologue(base, entry) } {
+        tracing::warn!(symbol = entry.name, %err, "poolfix: pool_give_back prologue mismatch; left stock");
+        return;
+    }
+    GIVE_BACK_LISTS_ADDR.store(lists, Ordering::Release);
+    GIVE_BACK_LISTED_ADDR.store(listed, Ordering::Release);
+    GIVE_BACK_TURN_ADDR.store(turn, Ordering::Release);
+
+    let Ok(zone) = larp_loader::RelayZone::create_near(base, image_size, 0x1_0000, 0x4000) else {
+        tracing::warn!("poolfix: failed to reserve .pdata RelayZone for pool_give_back; left stock");
+        return;
+    };
+    // SAFETY: exact 51-byte retail `1.0.2.1` leaf function verified above before title threads start.
+    match unsafe {
+        zone.install(
+            target,
+            ns3_14::GIVE_BACK_LEN,
+            hook_pool_give_back as *const () as usize,
+            HookMode::Replace,
+        )
+    } {
+        Ok(relay) => {
+            let _ = zone.seal();
+            let _ = GIVE_BACK_RELAY.set(relay);
+            tracing::info!(
+                ring_cap = ns3_14::GIVE_BACK_RING_CAP,
+                overflow_cap = GIVE_BACK_OVERFLOW_CAP,
+                drain_per_call = GIVE_BACK_DRAIN_PER_CALL,
+                "poolfix: installed .pdata-safe bounded overflow guard for shared 24-pool deferred-free ring (NS3-1.4)"
+            );
+        }
+        Err(err) => {
+            tracing::warn!(%err, "poolfix: AtomicRelayHook install failed for pool_give_back; left stock");
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1448,5 +1724,215 @@ mod tests {
         assert_eq!(r3_total_extra_bytes(true), 50 << 20);
         assert_eq!(MATCB_EXTRA_KIB, 47_104);
         assert_eq!(MATCB_SIZE_OFFSET, 0x1C);
+    }
+
+    struct TestFreeRings {
+        words: Vec<u32>,
+        meta: Box<[u32; 2]>, // [listed, turn]
+    }
+
+    impl TestFreeRings {
+        const GUARD: u32 = 0xDEAD_BEEF;
+
+        fn new() -> Self {
+            Self {
+                words: vec![Self::GUARD; 2 * ns3_14::GIVE_BACK_RING_STEP / 4 + 16],
+                meta: Box::new([0; 2]),
+            }
+        }
+
+        fn addrs(&mut self) -> [usize; 3] {
+            let meta_ptr = self.meta.as_mut_ptr() as usize;
+            [self.words.as_mut_ptr() as usize, meta_ptr, meta_ptr + 4]
+        }
+
+        fn listed(&self) -> u32 {
+            self.meta[0]
+        }
+
+        fn set_listed(&mut self, v: u32) {
+            self.meta[0] = v;
+        }
+
+        fn flip_turn(&mut self) -> Vec<u32> {
+            let n = self.meta[0] as usize;
+            let turn = self.meta[1] as usize;
+            assert!(n <= ns3_14::GIVE_BACK_RING_CAP as usize);
+            let start = (turn * ns3_14::GIVE_BACK_RING_STEP + ns3_14::GIVE_BACK_RING_FIRST) / 4;
+            let drained = self.words[start..start + n].to_vec();
+            self.words[start..start + n].fill(Self::GUARD);
+            assert!(self.words.iter().all(|&w| w == Self::GUARD));
+            self.meta[0] = 0;
+            self.meta[1] = 1 - turn as u32;
+            drained
+        }
+    }
+
+    #[test]
+    fn give_back_empty_queue_fast_path_packs_and_selects_turn() {
+        let guard = GiveBackGuard::new();
+        let mut rings = TestFreeRings::new();
+        let at = rings.addrs();
+
+        for turn in [0u32, 1u32] {
+            rings.meta[1] = turn;
+            rings.set_listed(0);
+            unsafe {
+                guard.give_back(at, 0xFF09, 42);
+                guard.give_back(at, 0x0017, 0x00FF_FFFF);
+            }
+            assert_eq!(rings.listed(), 2);
+            assert_eq!(guard.waiting.load(Ordering::Relaxed), 0);
+            assert_eq!(guard.spilled.load(Ordering::Relaxed), 0);
+            assert_eq!(guard.drained.load(Ordering::Relaxed), 0);
+            assert_eq!(guard.spill_turn.load(Ordering::Relaxed), NO_SPILL_TURN);
+            let got = rings.flip_turn();
+            assert_eq!(got, vec![(9 | (42 << 8)), (0x17 | (0x00FF_FFFF << 8))]);
+        }
+    }
+
+    #[test]
+    fn give_back_spills_at_cap_waits_for_turn_flip_and_drains_64_per_call() {
+        let guard = GiveBackGuard::new();
+        let mut rings = TestFreeRings::new();
+        let at = rings.addrs();
+        let cap = ns3_14::GIVE_BACK_RING_CAP;
+
+        // Fill ring 0 completely to 40,000 entries.
+        for i in 0..cap {
+            unsafe { guard.give_back(at, 9, i) };
+        }
+        assert_eq!(rings.listed(), cap);
+        assert_eq!(guard.waiting.load(Ordering::Relaxed), 0);
+
+        // Next 100 entries spill cleanly into the overflow queue without OOB writes.
+        for i in cap..cap + 100 {
+            unsafe { guard.give_back(at, 9, i) };
+        }
+        assert_eq!(rings.listed(), cap);
+        assert_eq!(guard.waiting.load(Ordering::Relaxed), 100);
+        assert_eq!(guard.peak_waiting.load(Ordering::Relaxed), 100);
+        assert_eq!(guard.spilled.load(Ordering::Relaxed), 100);
+        assert_eq!(guard.drained.load(Ordering::Relaxed), 0);
+        assert_eq!(guard.dropped.load(Ordering::Relaxed), 0);
+        assert_eq!(guard.spill_turn.load(Ordering::Relaxed), 0);
+
+        // Even if LISTED drops while TURN has not flipped, wait for the next frame flip.
+        rings.set_listed(0);
+        unsafe { guard.give_back(at, 9, 49_999) };
+        assert_eq!(rings.listed(), 1);
+        assert_eq!(guard.waiting.load(Ordering::Relaxed), 100);
+        assert_eq!(guard.drained.load(Ordering::Relaxed), 0);
+
+        // Restore ring 0 contents before flipping turn to verify exact integrity.
+        rings.set_listed(cap);
+        for i in 0..cap {
+            let slot = (ns3_14::GIVE_BACK_RING_FIRST / 4) + i as usize;
+            rings.words[slot] = 9 | (i << 8);
+        }
+        let frame0 = rings.flip_turn();
+        assert_eq!(frame0, (0..cap).map(|i| 9 | (i << 8)).collect::<Vec<_>>());
+
+        // Turn flipped to 1: call #1 writes incoming + drains exactly 64; call #2 drains final 36.
+        unsafe { guard.give_back(at, 9, 50_000) };
+        assert_eq!(rings.listed(), 1 + GIVE_BACK_DRAIN_PER_CALL as u32);
+        assert_eq!(guard.waiting.load(Ordering::Relaxed), 36);
+        assert_eq!(guard.drained.load(Ordering::Relaxed), 64);
+        assert_eq!(guard.spill_turn.load(Ordering::Relaxed), 0);
+
+        unsafe { guard.give_back(at, 9, 50_001) };
+        assert_eq!(rings.listed(), 102);
+        assert_eq!(guard.waiting.load(Ordering::Relaxed), 0);
+        assert_eq!(guard.drained.load(Ordering::Relaxed), 100);
+        assert_eq!(guard.spill_turn.load(Ordering::Relaxed), NO_SPILL_TURN);
+
+        let mut frame1 = rings.flip_turn();
+        frame1.sort_unstable();
+        let expected: Vec<u32> = (cap..cap + 100)
+            .chain(50_000..50_002)
+            .map(|i| 9 | (i << 8))
+            .collect();
+        assert_eq!(frame1, expected);
+
+        // Drain must also stop cleanly if the ring fills mid-drain.
+        for i in 0..cap + 10 {
+            unsafe { guard.give_back(at, 9, i) };
+        }
+        let _ = rings.flip_turn();
+        rings.set_listed(cap - 3);
+        let turn_now = rings.meta[1] as usize;
+        let base_word = (turn_now * ns3_14::GIVE_BACK_RING_STEP + ns3_14::GIVE_BACK_RING_FIRST) / 4;
+        rings.words[base_word..base_word + (cap as usize - 3)].fill(0);
+        unsafe { guard.give_back(at, 9, 777) };
+        assert_eq!(rings.listed(), cap);
+        assert_eq!(guard.waiting.load(Ordering::Relaxed), 8);
+        assert_eq!(guard.dropped.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn give_back_overflow_queue_enforces_safe_cap_and_counts_drops() {
+        let guard = GiveBackGuard::with_cap(4);
+        let mut rings = TestFreeRings::new();
+        let at = rings.addrs();
+        let cap = ns3_14::GIVE_BACK_RING_CAP;
+
+        rings.set_listed(cap);
+        for i in 0..7 {
+            unsafe { guard.give_back(at, 3, i) };
+        }
+        assert_eq!(guard.waiting.load(Ordering::Relaxed), 4);
+        assert_eq!(guard.peak_waiting.load(Ordering::Relaxed), 4);
+        assert_eq!(guard.spilled.load(Ordering::Relaxed), 4);
+        assert_eq!(guard.dropped.load(Ordering::Relaxed), 3);
+
+        // Flip turn and verify the 4 retained entries drain cleanly.
+        rings.meta[1] = 1;
+        rings.set_listed(0);
+        unsafe { guard.give_back(at, 3, 99) };
+        assert_eq!(guard.waiting.load(Ordering::Relaxed), 0);
+        assert_eq!(guard.drained.load(Ordering::Relaxed), 4);
+        let mut got = rings.flip_turn();
+        got.sort_unstable();
+        assert_eq!(got, vec![3 | (0 << 8), 3 | (1 << 8), 3 | (2 << 8), 3 | (3 << 8), 3 | (99 << 8)]);
+    }
+
+    #[test]
+    fn give_back_multithreaded_loses_zero_entries_and_stays_in_bounds() {
+        const THREADS: u32 = 6;
+        const EACH: u32 = 9_000;
+        let guard = GiveBackGuard::new();
+        let mut rings = TestFreeRings::new();
+        let mut seen = Vec::new();
+
+        for frame in 0..4 {
+            let at = rings.addrs();
+            std::thread::scope(|s| {
+                for t in 0..THREADS {
+                    let g = &guard;
+                    s.spawn(move || {
+                        for i in 0..EACH {
+                            unsafe { g.give_back(at, t, frame * EACH + i) };
+                        }
+                    });
+                }
+            });
+            seen.extend(rings.flip_turn());
+        }
+        assert!(guard.spilled.load(Ordering::Relaxed) >= u64::from(THREADS * EACH - ns3_14::GIVE_BACK_RING_CAP));
+        assert_eq!(guard.dropped.load(Ordering::Relaxed), 0);
+
+        while guard.waiting.load(Ordering::Relaxed) != 0 {
+            let at = rings.addrs();
+            for _ in 0..700 {
+                unsafe { guard.give_back(at, 23, 0) };
+            }
+            seen.extend(rings.flip_turn().into_iter().filter(|e| e & 0xFF != 23));
+        }
+        seen.sort_unstable();
+        let mut expected: Vec<u32> = (0..THREADS)
+            .flat_map(|t| (0..4 * EACH).map(move |i| t | (i << 8)))
+            .collect();
+        expected.sort_unstable();
+        assert_eq!(seen, expected);
     }
 }

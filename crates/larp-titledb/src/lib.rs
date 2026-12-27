@@ -185,6 +185,12 @@ pub enum SymbolId {
     RecguardPusher,
     RecguardKill,
     RecguardCompact,
+    // NS3-1.4: retail `1.0.2.1` shared 24-pool deferred-free ring writer (`+0xB44B0`)
+    // and its three `.data` BSS globals (`128-claudetheftauto-hustler` `crowd.rs`).
+    PoolGiveBack,
+    PoolGiveBackLists,
+    PoolGiveBackTurn,
+    PoolGiveBackListed,
 }
 
 impl SymbolId {
@@ -917,7 +923,59 @@ pub const RETAIL_1_0_2_1_SYMBOLS: &[SymbolEntry] = &[
         ],
         subsystem: Subsystem::Memory,
     },
+    // NS3-1.4: retail `1.0.2.1` leaf function `+0xB44B0` (51 bytes, no `.pdata` entry),
+    // verified byte-for-byte against `game_scarlett_master.exe` and `128-claudetheftauto-hustler`
+    // `crowd.rs` (`GPL-3.0-or-later`, Mercinarie88). Writes `(pool & 0xFF) | (place << 8)`
+    // into the active 40,000-slot deferred-free ring without checking bounds.
+    SymbolEntry {
+        id: SymbolId::PoolGiveBack,
+        name: "pool_give_back",
+        rva: 0x000B_44B0,
+        prologue_mask: exact_bytes![
+            0xB8, 0x01, 0x00, 0x00, 0x00, 0x4C, 0x8D, 0x0D, 0x74, 0xF8, 0xE6, 0x08, 0x0F, 0xB6,
+            0xC9, 0xC1, 0xE2, 0x08, 0xF0, 0x0F, 0xC1, 0x05, 0xAA, 0xBC, 0xF0, 0x08, 0x09, 0xCA,
+            0x44, 0x8B, 0x05, 0x9D, 0xBC, 0xF0, 0x08, 0x4D, 0x69, 0xC0, 0x08, 0x71, 0x02, 0x00,
+            0x4D, 0x01, 0xC1, 0x41, 0x89, 0x54, 0x81, 0x08, 0xC3
+        ],
+        subsystem: Subsystem::Memory,
+    },
+    // `.data` BSS globals touched by `pool_give_back` (zero-initialized on disk; live runtime data).
+    SymbolEntry {
+        id: SymbolId::PoolGiveBackLists,
+        name: "pool_give_back_lists",
+        rva: 0x08F2_3D30,
+        prologue_mask: &[PrologueByte::Wildcard; 8],
+        subsystem: Subsystem::Memory,
+    },
+    SymbolEntry {
+        id: SymbolId::PoolGiveBackTurn,
+        name: "pool_give_back_turn",
+        rva: 0x08FC_0170,
+        prologue_mask: &[PrologueByte::Wildcard; 4],
+        subsystem: Subsystem::Memory,
+    },
+    SymbolEntry {
+        id: SymbolId::PoolGiveBackListed,
+        name: "pool_give_back_listed",
+        rva: 0x08FC_0174,
+        prologue_mask: &[PrologueByte::Wildcard; 4],
+        subsystem: Subsystem::Memory,
+    },
 ];
+
+/// Verified retail `1.0.2.1` layout constants for `NS3-1.4` (`+0xB44B0`
+/// shared 24-pool deferred-free ring bounded overflow guard; adapted from
+/// `128-claudetheftauto-hustler` `crowd.rs`, `GPL-3.0-or-later`, Mercinarie88).
+pub mod ns3_14 {
+    /// Exact byte length of the retail `1.0.2.1` leaf function `+0xB44B0`.
+    pub const GIVE_BACK_LEN: usize = 51;
+    /// Maximum entries per per-frame deferred-free ring.
+    pub const GIVE_BACK_RING_CAP: u32 = 40_000;
+    /// Header bytes before slot `0` in each ring (`8 + 4 * 40_000 = 0x2_7108`).
+    pub const GIVE_BACK_RING_FIRST: usize = 8;
+    /// Stride in bytes between ring 0 and ring 1.
+    pub const GIVE_BACK_RING_STEP: usize = 0x2_7108;
+}
 
 /// Callee RVA for `FN2-AUD.4` (`ReverbBlocksFree` `call rel32` target).
 pub mod fn2_aud4 {
@@ -2017,11 +2075,70 @@ mod tests {
     }
 
     #[test]
+    fn ns3_14_pool_give_back_symbols_and_layout_verified() {
+        let db = TitleDb::retail_1_0_2_1();
+        let expected: &[(SymbolId, u32)] = &[
+            (SymbolId::PoolGiveBack, 0x000B_44B0),
+            (SymbolId::PoolGiveBackLists, 0x08F2_3D30),
+            (SymbolId::PoolGiveBackTurn, 0x08FC_0170),
+            (SymbolId::PoolGiveBackListed, 0x08FC_0174),
+        ];
+        for &(id, rva) in expected {
+            let entry = db.get(id).expect("NS3-1.4 symbol registered");
+            assert_eq!(entry.rva, rva);
+            assert_eq!(entry.subsystem, Subsystem::Memory);
+            assert_eq!(db.find_by_rva(rva).unwrap().id, id);
+            assert!(entry.has_verified_prologue());
+        }
+
+        let give_back = db.get(SymbolId::PoolGiveBack).unwrap();
+        assert_eq!(give_back.mask_byte_len(), ns3_14::GIVE_BACK_LEN);
+        let code: [u8; 51] = [
+            0xB8, 0x01, 0x00, 0x00, 0x00, 0x4C, 0x8D, 0x0D, 0x74, 0xF8, 0xE6, 0x08, 0x0F, 0xB6,
+            0xC9, 0xC1, 0xE2, 0x08, 0xF0, 0x0F, 0xC1, 0x05, 0xAA, 0xBC, 0xF0, 0x08, 0x09, 0xCA,
+            0x44, 0x8B, 0x05, 0x9D, 0xBC, 0xF0, 0x08, 0x4D, 0x69, 0xC0, 0x08, 0x71, 0x02, 0x00,
+            0x4D, 0x01, 0xC1, 0x41, 0x89, 0x54, 0x81, 0x08, 0xC3,
+        ];
+        assert_eq!(
+            db.verify_prologue_slice(&code, give_back, None)
+                .unwrap()
+                .bytes_checked,
+            51
+        );
+        let mut mutated = code;
+        mutated[50] = 0x90;
+        assert!(matches!(
+            db.verify_prologue_slice(&mutated, give_back, None),
+            Err(TitleDbError::PrologueMismatch {
+                name: "pool_give_back",
+                offset: 50,
+                ..
+            })
+        ));
+
+        // Verify the three RIP-relative displacements inside `+0xB44B0` decode to the BSS symbols.
+        let rva = give_back.rva as i64;
+        let lists_disp = i32::from_le_bytes(code[8..12].try_into().unwrap()) as i64;
+        let listed_disp = i32::from_le_bytes(code[22..26].try_into().unwrap()) as i64;
+        let turn_disp = i32::from_le_bytes(code[31..35].try_into().unwrap()) as i64;
+        assert_eq!((rva + 12 + lists_disp) as u32, db.rva(SymbolId::PoolGiveBackLists).unwrap());
+        assert_eq!((rva + 26 + listed_disp) as u32, db.rva(SymbolId::PoolGiveBackListed).unwrap());
+        assert_eq!((rva + 35 + turn_disp) as u32, db.rva(SymbolId::PoolGiveBackTurn).unwrap());
+
+        assert_eq!(
+            ns3_14::GIVE_BACK_RING_STEP,
+            ns3_14::GIVE_BACK_RING_FIRST + 4 * ns3_14::GIVE_BACK_RING_CAP as usize
+        );
+        assert!(ns3_14::GIVE_BACK_RING_CAP < u32::from(u16::MAX));
+        assert!(ns3_14::GIVE_BACK_RING_CAP < 0x1_FFFF);
+    }
+
+    #[test]
     fn all_retail_1_0_2_1_symbols_have_non_empty_prologues() {
-        assert_eq!(RETAIL_1_0_2_1_SYMBOLS.len(), 80);
+        assert_eq!(RETAIL_1_0_2_1_SYMBOLS.len(), 84);
         assert!(
             RETAIL_1_0_2_1_SYMBOLS.iter().all(|s| !s.prologue_mask.is_empty()),
-            "all 80 retail 1.0.2.1 TitleDB entries must carry a non-empty prologue_mask"
+            "all 84 retail 1.0.2.1 TitleDB entries must carry a non-empty prologue_mask"
         );
 
         let db = TitleDb::retail_1_0_2_1();
