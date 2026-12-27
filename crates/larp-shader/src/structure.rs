@@ -99,6 +99,9 @@ pub struct Bools {
     apart: Vec<u64>,
     /// Pairs stored in `apart` since it last grew.
     apart_stored: usize,
+    /// Memoized results of [`Self::compose`] keyed by `(b, var, f)` (`72-kittygasm` `e1b4195f2`,
+    /// GPL-3.0-or-later): nodes are immutable so results are pure functions of `(b, var, f)`.
+    composed: Map<(Bool, Bool, Bool), Bool>,
     atoms: Vec<Atom>,
     /// Reverse-postorder index of the block that defines each atom.
     born: Vec<usize>,
@@ -110,6 +113,12 @@ pub struct Bools {
     /// 0 for the earliest atom at the root, [`NEWEST_FIRST`] for the latest.
     flip: u32,
 }
+
+/// Persistent memo for [`Bools::assume_true`] and [`Bools::forget_where_cached`]
+/// (`72-kittygasm` `e1b4195f2`, GPL-3.0-or-later).
+#[derive(Default)]
+#[allow(dead_code)]
+pub(crate) struct Forgotten(Map<Bool, Bool>);
 
 /// [`Bools::flip`] for a later atom nearer the root (`09-darner 6b94e895`, `W12D-8`).
 /// A branch tests an atom made after those of the conditions it is nested in: `reach and test`
@@ -268,6 +277,7 @@ impl Bools {
             ite_cache: vec![ITE_EMPTY; ite_len],
             apart: vec![u64::MAX; APART_MIN],
             apart_stored: 0,
+            composed: Map::default(),
             atoms: Vec::new(),
             born: Vec::new(),
             ids: Map::default(),
@@ -288,6 +298,7 @@ impl Bools {
         self.ite_cache.fill(ITE_EMPTY);
         self.apart.fill(u64::MAX);
         self.apart_stored = 0;
+        self.composed.clear();
         self.atoms.clear();
         self.born.clear();
         self.ids.clear();
@@ -329,6 +340,7 @@ impl Bools {
             ite_cache: vec![ITE_EMPTY; ITE_INIT_LEN],
             apart: vec![u64::MAX; APART_MIN],
             apart_stored: 0,
+            composed: Map::default(),
             atoms: self.atoms.clone(),
             born: self.born.clone(),
             ids: self.ids.clone(),
@@ -761,9 +773,58 @@ impl Bools {
         if f == Bool::FALSE {
             return self.restrict(b, v, false, &mut Map::default());
         }
+        if let Some(&r) = self.composed.get(&(b, var, f)) {
+            return r;
+        }
         let hi = self.restrict(b, v, true, &mut Map::default());
         let lo = self.restrict(b, v, false, &mut Map::default());
-        self.ite(f, hi, lo)
+        let r = self.ite(f, hi, lo);
+        self.composed.insert((b, var, f), r);
+        r
+    }
+
+    /// `b` with each variable in `vars` (each a [`Self::var`]) assumed true, equivalent to
+    /// folding [`Self::compose`] with [`Bool::TRUE`] across `vars` using a caller-owned
+    /// persistent memo (`72-kittygasm` `e1b4195f2`, GPL-3.0-or-later; respects `self.flip`).
+    #[allow(dead_code)]
+    pub(crate) fn assume_true(&mut self, b: Bool, vars: &[Bool], memo: &mut Forgotten) -> Bool {
+        fn go(
+            s: &mut Bools,
+            b: Bool,
+            vars: &Set<u32>,
+            last: u32,
+            memo: &mut Map<Bool, Bool>,
+        ) -> Bool {
+            let (v, lo, hi) = s.nodes[b.0 as usize];
+            if v > last {
+                return b;
+            }
+            if let Some(&r) = memo.get(&b) {
+                return r;
+            }
+            let r = if vars.contains(&v) {
+                go(s, hi, vars, last, memo)
+            } else {
+                let lo_r = go(s, lo, vars, last, memo);
+                let hi_r = go(s, hi, vars, last, memo);
+                if lo_r == lo && hi_r == hi {
+                    b
+                } else {
+                    s.mk(v, lo_r, hi_r)
+                }
+            };
+            memo.insert(b, r);
+            r
+        }
+        let vars: Set<u32> = vars
+            .iter()
+            .map(|&x| self.nodes[x.0 as usize].0)
+            .filter(|&v| v != TERMINAL)
+            .collect();
+        match vars.iter().copied().max() {
+            Some(last) => go(self, b, &vars, last, &mut memo.0),
+            None => b,
+        }
     }
 
     /// Canonical (unflipped) atom index of a [`Self::var`] node, if non-terminal.
@@ -3277,6 +3338,37 @@ mod given_tests {
             let mut fmemo = crate::det::HashMap::default();
             let fg = b.forget_where_cached(expr, &gone, &mut fmemo);
             assert_eq!(fg, c_or_d);
+        }
+    }
+
+    #[test]
+    fn compose_memo_and_assume_true_match_unmemoized_both_orders() {
+        for flip in [0, NEWEST_FIRST] {
+            let mut b = Bools::new();
+            b.flip = flip;
+            let a = b.mk(0 ^ flip, Bool::FALSE, Bool::TRUE);
+            let c = b.mk(1 ^ flip, Bool::FALSE, Bool::TRUE);
+            let d = b.mk(2 ^ flip, Bool::FALSE, Bool::TRUE);
+            let e = b.mk(3 ^ flip, Bool::FALSE, Bool::TRUE);
+            b.born = vec![0, 1, 2, 3];
+            let ac = b.and(a, c);
+            let de = b.and(d, e);
+            let expr = b.or(ac, de);
+            let g = b.or(c, e);
+
+            let first = b.compose(expr, a, g);
+            let nodes_after_first = b.node_count();
+            let second = b.compose(expr, a, g);
+            assert_eq!(second, first);
+            assert_eq!(b.node_count(), nodes_after_first, "memo hit creates no nodes");
+            assert!(b.composed.contains_key(&(expr, a, g)));
+
+            let expected = [a, d]
+                .iter()
+                .fold(expr, |acc, &v| b.compose(acc, v, Bool::TRUE));
+            let mut memo = Forgotten::default();
+            assert_eq!(b.assume_true(expr, &[a, d], &mut memo), expected);
+            assert_eq!(b.assume_true(expr, &[a, d], &mut memo), expected);
         }
     }
 }

@@ -269,7 +269,7 @@ const TUNE_NO_HOIST_EMIT: ShaderTuneVec = ShaderTuneVec {
     ..ShaderTuneVec::EMPTY
 };
 
-/// Verified compiled-in tune entries baked from `shader_tune_table_w4.json` (94 entries,
+/// Verified compiled-in tune entries baked from `shader_tune_table_w4.json` (95 entries,
 /// verified 1:1 by `static_tune_table_matches_crate_json_1_to_1`), grouped by shared vector.
 const STATIC_TUNE_GROUPS: &[(&[u64], ShaderTuneVec)] = &[
     (&[0x5e19_7ce9_5da2_d6ad, 0x6697_dff1_5287_e544], TUNE_NO_HOIST_SHORT_F16),
@@ -279,7 +279,7 @@ const STATIC_TUNE_GROUPS: &[(&[u64], ShaderTuneVec)] = &[
     (&[
         0x8bbc_bda6_008e_aa37, 0xb375_6505_5f2f_7d3b, 0x4cde_9067_81d9_b043, 0xc5d4_ff74_b695_d1f2,
         0x5277_115a_95ef_db8d, 0x5392_b014_66c6_d1cf, 0x11bf_217a_d13e_dd7c, 0xcc6d_ef90_58a4_bc0a,
-        0x5630_e9f8_8a7b_f24d, 0xa29e_f015_ff98_409c,
+        0x5630_e9f8_8a7b_f24d, 0xa29e_f015_ff98_409c, 0xbe6c_e5d8_49d5_1127,
     ], TUNE_NO_PRESSURE_HOIST),
     (&[
         0x090e_fc0c_ef5e_b988, 0x0b15_0579_54f1_321e, 0x0f50_af1b_e363_3c5d, u64::from_be_bytes([0x14, 0xc0, 0x0e, 0x88, 0x8b, 0x4d, 0xf6, 0x58]),
@@ -857,10 +857,10 @@ mod tests {
     fn clean_101_table_loads_all_exact_overrides() {
         let table = parse_tune_json(include_str!("../../../shader_tune_table_w4.json")).unwrap();
         assert!(table.prefix32.is_empty());
-        assert_eq!(table.exact.len(), 94);
+        assert_eq!(table.exact.len(), 95);
         let meshes = table.exact.values().filter(|t| t.byte_loop == Some(true) && t.early_counts == Some(true));
         assert_eq!(meshes.count(), 78);
-        assert_eq!(table.exact.values().filter(|t| t.pressure_hoist == Some(false)).count(), 10);
+        assert_eq!(table.exact.values().filter(|t| t.pressure_hoist == Some(false)).count(), 11);
         assert_eq!(table.lookup(0x9938c251a313fe28).unwrap().demand_sink, Some(DemandSinkMode::ExitLoadsOnly));
     }
 
@@ -1187,7 +1187,7 @@ mod tests {
         let parsed = parse_tune_json(crate_raw).expect("shader_tune_table_w4.json must parse");
         assert!(parsed.prefix32.is_empty());
         let static_entries: Vec<_> = static_tune_entries().collect();
-        assert_eq!(static_entries.len(), 94);
+        assert_eq!(static_entries.len(), 95);
         assert_eq!(parsed.exact.len(), static_entries.len());
 
         let mut seen = HashMap::new();
