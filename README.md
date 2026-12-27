@@ -10,6 +10,7 @@
   <a href="https://github.com/edwardteach247/ButterCream-Launcher/releases/latest"><img src="https://img.shields.io/badge/Get%20Started-ButterCream%20Launcher-F4C97A?labelColor=1B1512&style=for-the-badge" alt="Download ButterCream Launcher" /></a>
   <a href="https://github.com/edwardteach247/ButterCream/releases/latest"><img src="https://img.shields.io/github/v/release/edwardteach247/ButterCream?label=Release&labelColor=1B1512&color=F4C97A&style=for-the-badge" alt="Latest Release" /></a>
   <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-F06E9C?labelColor=1B1512&style=for-the-badge" alt="Windows x64" />
+  <a href="https://edwardteach247.github.io/ButterCream/"><img src="https://img.shields.io/badge/LOC%20History-Live%20Chart-F06E9C?labelColor=1B1512&style=for-the-badge" alt="Interactive LOC History Chart" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0--or--later-6EE7A8?labelColor=1B1512&style=for-the-badge" alt="GPL-3.0" /></a>
   <a href="https://fluxer.gg/umf5T7Qd"><img src="https://img.shields.io/badge/Community-Fluxer-F4C97A?labelColor=1B1512&style=for-the-badge" alt="Join ButterCream on Fluxer" /></a>
 </p>
@@ -20,6 +21,7 @@
   <a href="#validated-hardware">Validated Hardware</a> &nbsp;·&nbsp;
   <a href="#troubleshooting--reporting-bugs">Troubleshooting</a> &nbsp;·&nbsp;
   <a href="#building-from-source">Build from Source</a> &nbsp;·&nbsp;
+  <a href="#codebase-growth">LOC History</a> &nbsp;·&nbsp;
   <a href="#credits--license">Credits</a>
 </p>
 
@@ -161,6 +163,18 @@ $env:RUSTUP_TOOLCHAIN = 'stable'
 cargo build --release -p larp
 # Copy target\release\larp.exe into your Larp\bin\ folder
 ```
+
+---
+
+## Codebase Growth
+
+<p align="center">
+  <a href="https://edwardteach247.github.io/ButterCream/">
+    <img src="https://edwardteach247.github.io/ButterCream/loc-chart.svg" alt="ButterCream LOC, Files & Size History — click for interactive chart" width="100%" />
+  </a>
+</p>
+
+<sub>Click the chart above to open the **[interactive LOC, Files & Size Visualizer](https://edwardteach247.github.io/ButterCream/)** — covering both `ButterCream` (`highfps`) and `ButterCream-Launcher` (`main`) with category stacks, release tag markers, daily churn, directory hotspots, and commit-by-commit hover inspection. Rebuilt automatically via GitHub Actions on push to `highfps` and every 6 hours.</sub>
 
 ---
 

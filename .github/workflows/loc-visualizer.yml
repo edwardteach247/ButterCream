@@ -1,0 +1,73 @@
+name: Publish LOC Visualizer (GitHub Pages)
+
+on:
+  push:
+    branches:
+      - highfps
+  schedule:
+    # Refresh every 6 hours so ButterCream-Launcher updates appear automatically too
+    - cron: "0 */6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  build-and-deploy:
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout ButterCream (full history)
+        uses: actions/checkout@v4
+        with:
+          ref: highfps
+          path: ButterCream
+          fetch-depth: 0
+
+      - name: Checkout ButterCream-Launcher (full history, public)
+        uses: actions/checkout@v4
+        with:
+          repository: edwardteach247/ButterCream-Launcher
+          ref: main
+          path: ButterCream-Launcher
+          fetch-depth: 0
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Scan git histories (LOC, files, size)
+        run: |
+          mkdir -p _site
+          python ButterCream/scripts/loc-viz/scan_gits.py \
+            --repo "buttercream|ButterCream|ButterCream|highfps|#F4C97A|https://github.com/edwardteach247/ButterCream|Xbox-to-PC / D3D12 native runtime & shader engine (Rust + HLSL/WGSL)" \
+            --repo "launcher|ButterCream-Launcher|ButterCream-Launcher|main|#F06E9C|https://github.com/edwardteach247/ButterCream-Launcher|WinForms dark-espresso launcher, presets, updater & diagnostics" \
+            --out _site/git_history_data.json
+
+      - name: Build interactive HTML & README SVG preview
+        run: |
+          python ButterCream/scripts/loc-viz/build_visualizer.py \
+            --data _site/git_history_data.json \
+            --cupcake-svg ButterCream/assets/buttercream-cupcake.svg \
+            --out-dir _site
+
+      - name: Configure GitHub Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
