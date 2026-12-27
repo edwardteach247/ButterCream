@@ -47,8 +47,7 @@ pub fn sm66_capability_known() -> Option<bool> {
         if sm == 0 {
             return None;
         }
-        let tier3 = crate::host::host_if_initialized()
-            .map_or(true, |h| crate::hostcaps::of(&h.device).binding_tier3);
+        let tier3 = crate::hostcaps::binding_tier3_if_known()?;
         let ok = sm66_capable_from_caps(sm, tier3);
         if !ok {
             tracing::info!(

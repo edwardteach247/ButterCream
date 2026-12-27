@@ -802,13 +802,20 @@ pub fn run(
                 execute_indirect_gfx_va: dl.execute_indirect_gfx_va,
                 execute_indirect_gfx_buf: dl.execute_indirect_gfx_buf,
             });
-            larp_recomp::apply_asked(
+            let recomp_applied = larp_recomp::apply_asked(
                 image.base(),
                 image.info().size_of_image as usize,
                 1,
                 Some(larp_hle::rootsize::learned),
                 crate::subrender::wait_semaphores_info(),
             );
+            if recomp_applied.render_replaced > 0 {
+                crate::hooks::register_recomp_flush_fallbacks(
+                    larp_recomp::render::recomp_bind_gfx_descriptor_tables_alt as *const () as usize,
+                    larp_recomp::render::recomp_bind_gfx_descriptor_tables as *const () as usize,
+                    larp_recomp::render::recomp_bind_cmp_descriptor_tables as *const () as usize,
+                );
+            }
             // Opt-in BLAKE3-verified pre-render record prefetch (`LARP_RECOMP_TUPDATE_OPT=1`).
             larp_recomp::tupdate::install(
                 image.base(),
@@ -841,6 +848,7 @@ pub fn run(
     larp_hle::bench_ipc::flush_on_exit();
     larp_hle::joinwake::at_exit();
     larp_hle::mips::viewkeep::log_summary();
+    larp_hle::modules::d3d12x::grc_flush::log_stats_shutdown();
     crate::subrender_order::at_exit();
     let gc_skips = crate::titlefixes::gc_mark_null_skips();
     if gc_skips != 0 {

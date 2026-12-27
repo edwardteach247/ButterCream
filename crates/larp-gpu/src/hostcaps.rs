@@ -32,11 +32,22 @@ static SER_ACTUALLY_REORDERS: AtomicBool = AtomicBool::new(false);
 static WORK_GRAPHS_TIER: AtomicI32 = AtomicI32::new(0);
 static SHADER_MODEL: AtomicI32 = AtomicI32::new(0);
 static BARYCENTRICS: AtomicI8 = AtomicI8::new(-1);
+static BINDING_TIER3: AtomicI8 = AtomicI8::new(-1);
 
 /// Hardware `SV_Barycentrics` support once [`of`] has queried the device (`None` before init).
 #[inline]
 pub(crate) fn barycentrics_if_known() -> Option<bool> {
     match BARYCENTRICS.load(Ordering::Relaxed) {
+        0 => Some(false),
+        1 => Some(true),
+        _ => None,
+    }
+}
+
+/// Hardware `D3D12_RESOURCE_BINDING_TIER_3` support once [`of`] has queried the device (`None` before init).
+#[inline]
+pub(crate) fn binding_tier3_if_known() -> Option<bool> {
+    match BINDING_TIER3.load(Ordering::Acquire) {
         0 => Some(false),
         1 => Some(true),
         _ => None,
@@ -78,7 +89,7 @@ pub(crate) fn work_graphs_mesh_nodes() -> bool {
 /// Highest supported D3D shader model (`0x66` = 6.6, `0x69` = 6.9, `0x6a` = 6.10).
 #[inline]
 pub(crate) fn shader_model() -> i32 {
-    SHADER_MODEL.load(Ordering::Relaxed)
+    SHADER_MODEL.load(Ordering::Acquire)
 }
 
 /// The budget the system gives an 11 GB card (the share a 16 GB card shows, 93 %).
@@ -451,7 +462,8 @@ pub(crate) fn of(device: &ID3D12Device) -> &'static Caps {
         MAX_1D_DISPATCH_MESH_SIZE.store(eff_mesh_1d, Ordering::Relaxed);
         SER_ACTUALLY_REORDERS.store(caps.ser_actually_reorders, Ordering::Relaxed);
         WORK_GRAPHS_TIER.store(caps.work_graphs_tier, Ordering::Relaxed);
-        SHADER_MODEL.store(caps.shader_model, Ordering::Relaxed);
+        BINDING_TIER3.store(i8::from(caps.binding_tier3), Ordering::Release);
+        SHADER_MODEL.store(caps.shader_model, Ordering::Release);
         BARYCENTRICS.store(i8::from(caps.barycentrics), Ordering::Relaxed);
         let legacy = caps.legacy_compat_with_nan(
             crate::legacy::env_bary_mode(),

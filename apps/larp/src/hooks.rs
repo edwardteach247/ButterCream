@@ -2725,6 +2725,13 @@ static ORIG_FLUSH_DRAW_STATE: AtomicUsize = AtomicUsize::new(0);
 static ORIG_FLUSH_DRAW_BINDINGS: AtomicUsize = AtomicUsize::new(0);
 static ORIG_FLUSH_COMPUTE_WIDE: AtomicUsize = AtomicUsize::new(0);
 static ORIG_FLUSH_COMPUTE_NARROW: AtomicUsize = AtomicUsize::new(0);
+/// Optional surgical `larp-recomp::render` fallback entry points chained when
+/// `FlushRelayMode::Native` owns the prologues of `0x0003_2130`, `0x0248_C2A0`,
+/// and `0x0248_C6B0` before `larp_recomp::apply_asked` runs (preventing any
+/// fallback/transient-table/non-SM66 call from degrading back to uncompiled RAGE x86).
+static RECOMP_FALLBACK_DRAW_BINDINGS: AtomicUsize = AtomicUsize::new(0);
+static RECOMP_FALLBACK_COMPUTE_WIDE: AtomicUsize = AtomicUsize::new(0);
+static RECOMP_FALLBACK_COMPUTE_NARROW: AtomicUsize = AtomicUsize::new(0);
 static GRC_FLUSH_VERIFIED: AtomicU64 = AtomicU64::new(0);
 static GRC_FLUSH_MISMATCHES: AtomicU64 = AtomicU64::new(0);
 static GRC_FLUSH_NATIVE_CALLS: AtomicU64 = AtomicU64::new(0);
@@ -2862,6 +2869,37 @@ extern "system" fn native_draw_state_thunk(ctx: u64, dirty: u64) -> u64 {
     ret
 }
 
+#[inline(always)]
+fn select_native_fallback(recomp: usize, orig: usize) -> (usize, bool) {
+    if recomp != 0 {
+        (recomp, true)
+    } else {
+        (orig, false)
+    }
+}
+
+/// Registers `larp-recomp::render` surgical Rust fallbacks for the 3 flush
+/// entry points (`draw_bindings`, `compute_wide`, `compute_narrow`) when
+/// `FlushRelayMode::Native` installed relays before `larp_recomp::apply_asked`.
+/// No-op in `FlushRelayMode::Verify` (shadow checks always run untouched RAGE)
+/// or `FlushRelayMode::Off` (`larp-recomp` patches the prologues directly).
+pub fn register_recomp_flush_fallbacks(
+    draw_bindings: usize,
+    compute_wide: usize,
+    compute_narrow: usize,
+) {
+    if flush_relay_mode() != FlushRelayMode::Native {
+        return;
+    }
+    RECOMP_FALLBACK_DRAW_BINDINGS.store(draw_bindings, Ordering::Release);
+    RECOMP_FALLBACK_COMPUTE_WIDE.store(compute_wide, Ordering::Release);
+    RECOMP_FALLBACK_COMPUTE_NARROW.store(compute_narrow, Ordering::Release);
+    tracing::info!(
+        target: "larp::grc_flush",
+        "grc_flush: chained larp-recomp::render fallbacks behind Native flush relays"
+    );
+}
+
 extern "system" fn native_draw_bindings_thunk(ctx: u64, dirty: u64) -> u64 {
     record_native_flush_call();
     let sink = NATIVE_FLUSH_SINKS[1].load(Ordering::Acquire);
@@ -2881,9 +2919,18 @@ extern "system" fn native_draw_bindings_thunk(ctx: u64, dirty: u64) -> u64 {
     {
         return 0;
     }
-    let orig: extern "system" fn(u64, u64) -> u64 =
-        unsafe { std::mem::transmute(ORIG_FLUSH_DRAW_BINDINGS.load(Ordering::Acquire)) };
-    orig(ctx, dirty)
+    let (target, is_recomp) = select_native_fallback(
+        RECOMP_FALLBACK_DRAW_BINDINGS.load(Ordering::Acquire),
+        ORIG_FLUSH_DRAW_BINDINGS.load(Ordering::Acquire),
+    );
+    if is_recomp {
+        let f: extern "win64" fn(*mut u8, u64) = unsafe { std::mem::transmute(target) };
+        f(ctx as *mut u8, dirty);
+        0
+    } else {
+        let orig: extern "system" fn(u64, u64) -> u64 = unsafe { std::mem::transmute(target) };
+        orig(ctx, dirty)
+    }
 }
 
 extern "system" fn native_compute_wide_thunk(ctx: u64) -> u64 {
@@ -2901,9 +2948,18 @@ extern "system" fn native_compute_wide_thunk(ctx: u64) -> u64 {
             return f(ctx);
         }
     }
-    let orig: extern "system" fn(u64) -> u64 =
-        unsafe { std::mem::transmute(ORIG_FLUSH_COMPUTE_WIDE.load(Ordering::Acquire)) };
-    orig(ctx)
+    let (target, is_recomp) = select_native_fallback(
+        RECOMP_FALLBACK_COMPUTE_WIDE.load(Ordering::Acquire),
+        ORIG_FLUSH_COMPUTE_WIDE.load(Ordering::Acquire),
+    );
+    if is_recomp {
+        let f: extern "win64" fn(*mut u8) = unsafe { std::mem::transmute(target) };
+        f(ctx as *mut u8);
+        0
+    } else {
+        let orig: extern "system" fn(u64) -> u64 = unsafe { std::mem::transmute(target) };
+        orig(ctx)
+    }
 }
 
 extern "system" fn native_compute_narrow_thunk(ctx: u64) -> u64 {
@@ -2921,9 +2977,18 @@ extern "system" fn native_compute_narrow_thunk(ctx: u64) -> u64 {
             return f(ctx);
         }
     }
-    let orig: extern "system" fn(u64) -> u64 =
-        unsafe { std::mem::transmute(ORIG_FLUSH_COMPUTE_NARROW.load(Ordering::Acquire)) };
-    orig(ctx)
+    let (target, is_recomp) = select_native_fallback(
+        RECOMP_FALLBACK_COMPUTE_NARROW.load(Ordering::Acquire),
+        ORIG_FLUSH_COMPUTE_NARROW.load(Ordering::Acquire),
+    );
+    if is_recomp {
+        let f: extern "win64" fn(*mut u8) = unsafe { std::mem::transmute(target) };
+        f(ctx as *mut u8);
+        0
+    } else {
+        let orig: extern "system" fn(u64) -> u64 = unsafe { std::mem::transmute(target) };
+        orig(ctx)
+    }
 }
 
 extern "system" fn verify_draw_bindings_thunk(ctx: u64, dirty: u64) -> u64 {
@@ -6750,6 +6815,10 @@ mod fence_wait_tests {
 
         assert_ne!(recomp_rvadb::GFX_PRE_BIND_RVA, 0);
         assert_ne!(recomp_rvadb::CMP_PRE_BIND_RVA, 0);
+
+        // Native flush relays prefer chained `larp-recomp::render` fallbacks over raw guest RAGE.
+        assert_eq!(super::select_native_fallback(0x1234, 0x5678), (0x1234, true));
+        assert_eq!(super::select_native_fallback(0, 0x5678), (0x5678, false));
 
         let db = TitleDb::retail_1_0_2_1();
         for id in [

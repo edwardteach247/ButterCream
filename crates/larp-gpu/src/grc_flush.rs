@@ -178,6 +178,8 @@ pub fn log_snapshot(context: &'static str) -> GrcFlushStatsSnapshot {
         flush_mode = ?active_flush_mode(),
         sm66_capable = direct_manifest::sm66_capable(),
         direct_sm66_native = direct_sm66_native_enabled(),
+        shader_direct_sm66 = larp_shader::emit::direct_sm66_bindless(),
+        shader_user_data_dense = larp_shader::emit::user_data_layout().0,
         direct_bindless_bypass = crate::descriptor::indirection::direct_bindless_bypass_ready(),
         native_bypass_active = native_bypass_active(),
         indirection_enabled = crate::descriptor::indirection::indirection_table_enabled(),
