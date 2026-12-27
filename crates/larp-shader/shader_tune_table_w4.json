@@ -374,6 +374,21 @@
     "ff2afa5e9a460ff0": {
       "byte_loop": true,
       "early_counts": true
+    },
+    "2fe078146e7045ff": {
+      "pressure_hoist": false,
+      "licm_mode": "Off",
+      "d2_deschoist": "HandlesOnly"
+    },
+    "a53a7977fe762268": {
+      "pressure_hoist": false,
+      "licm_mode": "Off",
+      "d2_deschoist": "HandlesOnly"
+    },
+    "5a51983c7d66607b": {
+      "pressure_hoist": false,
+      "licm_mode": "Off",
+      "d2_deschoist": "HandlesOnly"
     }
   }
 }
