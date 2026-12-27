@@ -10,6 +10,14 @@
       "f16_narrow": "ShortExact",
       "load_vec_span": 0
     },
+    "5e3dd99e0f067aee": {
+      "licm_mode": "Off",
+      "d2_deschoist": "HandlesOnly"
+    },
+    "7842e2ce8ccd9280": {
+      "licm_mode": "Off",
+      "d2_deschoist": "HandlesOnly"
+    },
     "6697dff15287e544": {
       "licm_mode": "Off",
       "d2_deschoist": "Off",

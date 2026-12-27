@@ -263,10 +263,17 @@ const TUNE_MESH_BYTE_EARLY: ShaderTuneVec = ShaderTuneVec {
     ..ShaderTuneVec::EMPTY
 };
 
-/// Verified compiled-in tune entries baked from `shader_tune_table_w4.json` (92 entries,
+const TUNE_NO_HOIST_EMIT: ShaderTuneVec = ShaderTuneVec {
+    licm_mode: Some(LicmMode::Off),
+    d2_deschoist: Some(D2DeschoistMode::HandlesOnly),
+    ..ShaderTuneVec::EMPTY
+};
+
+/// Verified compiled-in tune entries baked from `shader_tune_table_w4.json` (94 entries,
 /// verified 1:1 by `static_tune_table_matches_crate_json_1_to_1`), grouped by shared vector.
 const STATIC_TUNE_GROUPS: &[(&[u64], ShaderTuneVec)] = &[
     (&[0x5e19_7ce9_5da2_d6ad, 0x6697_dff1_5287_e544], TUNE_NO_HOIST_SHORT_F16),
+    (&[0x5e3d_d99e_0f06_7aee, 0x7842_e2ce_8ccd_9280], TUNE_NO_HOIST_EMIT),
     (&[0x9938_c251_a313_fe28], TUNE_DEMAND_SINK_192),
     (&[0x922e_1d0e_e1e1_9a85], TUNE_WAVE_DEFAULT),
     (&[
@@ -850,7 +857,7 @@ mod tests {
     fn clean_101_table_loads_all_exact_overrides() {
         let table = parse_tune_json(include_str!("../../../shader_tune_table_w4.json")).unwrap();
         assert!(table.prefix32.is_empty());
-        assert_eq!(table.exact.len(), 92);
+        assert_eq!(table.exact.len(), 94);
         let meshes = table.exact.values().filter(|t| t.byte_loop == Some(true) && t.early_counts == Some(true));
         assert_eq!(meshes.count(), 78);
         assert_eq!(table.exact.values().filter(|t| t.pressure_hoist == Some(false)).count(), 10);
@@ -1180,7 +1187,7 @@ mod tests {
         let parsed = parse_tune_json(crate_raw).expect("shader_tune_table_w4.json must parse");
         assert!(parsed.prefix32.is_empty());
         let static_entries: Vec<_> = static_tune_entries().collect();
-        assert_eq!(static_entries.len(), 92);
+        assert_eq!(static_entries.len(), 94);
         assert_eq!(parsed.exact.len(), static_entries.len());
 
         let mut seen = HashMap::new();
@@ -1244,7 +1251,7 @@ mod tests {
         }
         assert_eq!(full.lookup(0x1111_2222_3333_4444), None);
 
-        // Absent JSON next to exe also resolves all 92 static entries and applies yielding_to.
+        // Absent JSON next to exe also resolves all 94 static entries and applies yielding_to.
         let absent_exe = scratch.0.join("empty_dir").join("larp.exe");
         let static_only_yielded = load_table(None, Some(&absent_exe), |var| var == "LARP_E3_DEMAND_SINK");
         assert!(static_only_yielded.exact.is_empty());
@@ -1320,7 +1327,7 @@ mod tests {
             assert_eq!(tbl.lookup(hash), Some(expected), "hash {hash:016x}");
         }
 
-        // Missing or corrupt named file falls back to all 92 static entries (yielded).
+        // Missing or corrupt named file falls back to all 94 static entries (yielded).
         let missing_path = scratch.0.join("does_not_exist.json");
         let corrupt_path = scratch.0.join("corrupt.json");
         std::fs::write(&corrupt_path, "{").unwrap();
