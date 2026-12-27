@@ -3806,17 +3806,17 @@ mod tests {
                 assert_ne!(VirtualQuery(addr as *const _, &mut mbi, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()), 0);
                 mbi.Protect
             };
-            let base = VirtualAlloc(std::ptr::null(), 0x2000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) as usize;
-            assert_ne!(base, 0);
-            (base as *mut u8).write_bytes(0x55, 0x2000);
-            let guard = base + 0x1000;
+            let buf_addr = VirtualAlloc(std::ptr::null(), 0x2000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) as usize;
+            assert_ne!(buf_addr, 0);
+            (buf_addr as *mut u8).write_bytes(0x55, 0x2000);
+            let guard = buf_addr + 0x1000;
             let mut old = 0u32;
             assert_ne!(VirtualProtect(guard as *const _, 0x1000, PAGE_READWRITE | PAGE_GUARD, &mut old), 0);
             let shadow = vec![0x55u8; 0x2000];
             let mut bits = vec![0u64; 2];
-            assert_eq!(diff_scan_avx2(base as *const u8, shadow.as_ptr(), 128, &mut bits), InPlace::Guard);
+            assert_eq!(diff_scan_avx2(buf_addr as *const u8, shadow.as_ptr(), 128, &mut bits), InPlace::Guard);
             assert_ne!(prot_of(guard) & PAGE_GUARD, 0, "diff_scan_avx2 must keep PAGE_GUARD");
-            VirtualFree(base as *mut _, 0, MEM_RELEASE);
+            VirtualFree(buf_addr as *mut _, 0, MEM_RELEASE);
 
             let noacc = VirtualAlloc(std::ptr::null(), 0x2000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) as usize;
             assert_ne!(noacc, 0);
