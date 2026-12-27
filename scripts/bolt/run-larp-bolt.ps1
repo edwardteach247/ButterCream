@@ -316,12 +316,25 @@ if ($EtlPath) {
         New-Item -ItemType Directory -Path $WorkDir -Force | Out-Null
         $etwTxt = Join-Path $WorkDir 'etw_profile.txt'
         Write-Host "[larp-bolt] Exporting ETW profile -> $etwTxt"
-        & $xperfPath -i $EtlPath -o $etwTxt -a profile -detail
-        if ($LASTEXITCODE -ne 0) {
-            throw "xperf profile export failed with exit code $LASTEXITCODE."
+        $prevXperfEap = $ErrorActionPreference
+        try {
+            $ErrorActionPreference = 'Continue'
+            & $xperfPath -i $EtlPath -o $etwTxt -a profile -detail 2>$null
+            $xperfRc = $LASTEXITCODE
+        } finally {
+            $ErrorActionPreference = $prevXperfEap
+        }
+        if ($xperfRc -ne 0) {
+            throw "xperf profile export failed with exit code $xperfRc."
         }
         $imgTxt = Join-Path $WorkDir 'etw_imageload.txt'
-        & $xperfPath -i $EtlPath -o $imgTxt -a dumper -range 0 100000000 2>$null
+        $prevXperfEap = $ErrorActionPreference
+        try {
+            $ErrorActionPreference = 'Continue'
+            & $xperfPath -i $EtlPath -o $imgTxt -a dumper -range 0 100000000 2>$null
+        } finally {
+            $ErrorActionPreference = $prevXperfEap
+        }
         $imgMatch = $null
         if (Test-Path -LiteralPath $imgTxt -PathType Leaf) {
             $imgMatch = Select-String -Path $imgTxt -Pattern 'I-DCStart|I-DCEnd|ImageLoad' -ErrorAction SilentlyContinue |
@@ -353,13 +366,25 @@ if ($EtlPath) {
         if ($wantEtwStacks) {
             $etwStacks = Join-Path $WorkDir 'etw_stacks.txt'
             Write-Host "[larp-bolt] Exporting ETW call stacks (xperf -a stack -process larp.exe -butterfly 1) -> $etwStacks"
-            & $xperfPath -i $EtlPath -o $etwStacks -a stack -process larp.exe -butterfly 1
-            $stackExit = $LASTEXITCODE
+            $prevXperfEap = $ErrorActionPreference
+            try {
+                $ErrorActionPreference = 'Continue'
+                & $xperfPath -i $EtlPath -o $etwStacks -a stack -process larp.exe -butterfly 1 2>$null
+                $stackExit = $LASTEXITCODE
+            } finally {
+                $ErrorActionPreference = $prevXperfEap
+            }
             $stackBytes = if (Test-Path -LiteralPath $etwStacks -PathType Leaf) { (Get-Item -LiteralPath $etwStacks).Length } else { 0 }
             if ($stackExit -ne 0 -or $stackBytes -eq 0) {
                 Write-Warning "xperf -a stack -process larp.exe produced exit=$stackExit bytes=$stackBytes; retrying without -process filter."
-                & $xperfPath -i $EtlPath -o $etwStacks -a stack -butterfly 1
-                $stackExit = $LASTEXITCODE
+                $prevXperfEap = $ErrorActionPreference
+                try {
+                    $ErrorActionPreference = 'Continue'
+                    & $xperfPath -i $EtlPath -o $etwStacks -a stack -butterfly 1 2>$null
+                    $stackExit = $LASTEXITCODE
+                } finally {
+                    $ErrorActionPreference = $prevXperfEap
+                }
                 $stackBytes = if (Test-Path -LiteralPath $etwStacks -PathType Leaf) { (Get-Item -LiteralPath $etwStacks).Length } else { 0 }
             }
             if ($stackExit -ne 0 -or $stackBytes -eq 0) {
@@ -381,8 +406,14 @@ if ($EtlPath) {
                 $etwDumperRaw = Join-Path $WorkDir 'etw_dumper_raw.txt'
                 $etwDumperStacks = Join-Path $WorkDir 'etw_dumper_stacks.txt'
                 Write-Host "[larp-bolt] Exporting ETW -stackwalk Profile frames (xperf -a dumper) -> $etwDumperStacks"
-                & $xperfPath -i $EtlPath -o $etwDumperRaw -a dumper
-                $dumperExit = $LASTEXITCODE
+                $prevXperfEap = $ErrorActionPreference
+                try {
+                    $ErrorActionPreference = 'Continue'
+                    & $xperfPath -i $EtlPath -o $etwDumperRaw -a dumper 2>$null
+                    $dumperExit = $LASTEXITCODE
+                } finally {
+                    $ErrorActionPreference = $prevXperfEap
+                }
                 if ($dumperExit -eq 0 -and (Test-Path -LiteralPath $etwDumperRaw -PathType Leaf)) {
                     $baseU64 = if ($AslrBase) { Parse-HexUInt64 $AslrBase } else { Parse-HexUInt64 $detectedEtlBase }
                     # Full-trace fallback if I-DCStart/I-DCEnd was outside the first 100s window.
