@@ -3856,7 +3856,47 @@ fn clearable_desc_with(mut d: ResourceDesc, rule: impl Fn(u32, u32, u32) -> bool
 }
 
 fn clearable_desc(d: ResourceDesc) -> ResourceDesc {
-    clearable_desc_with(d, crate::barriers::clearable)
+    let flagged = clearable_desc_with(d, crate::barriers::clearable);
+    by_size_3d_volume(d, flagged, resource_allocation_bytes)
+}
+
+/// Drops an added `ALLOW_RENDER_TARGET` flag on a pooled UAV 3D volume when the
+/// device allocates more than `12.5%` (`1/8`) extra memory for it (`W23C-4(a)`,
+/// ref `02-larpcity d110b5ac3 #1448`, `GPL-3.0-or-later`).
+///
+/// Only ever drops a flag added by [`clearable_desc_with`]: volumes drawn to by
+/// the title already carry `ALLOW_RENDER_TARGET` and remain untouched.
+fn by_size_3d_volume(
+    d: ResourceDesc,
+    flagged: ResourceDesc,
+    allocation: impl Fn(&ResourceDesc) -> Option<u64>,
+) -> ResourceDesc {
+    if d.dimension != TEXTURE_3D || flagged.flags == d.flags {
+        return flagged;
+    }
+    match (allocation(&d), allocation(&flagged)) {
+        (Some(plain), Some(target)) if target > plain.saturating_add(plain / 8) => d,
+        _ => flagged,
+    }
+}
+
+/// Queries `ID3D12Device::GetResourceAllocationInfo` for `d`, returning `None`
+/// on missing host or invalid `u64::MAX` size.
+fn resource_allocation_bytes(d: &ResourceDesc) -> Option<u64> {
+    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC;
+    let host = crate::host::host()?;
+    if let Some(bytes) = crate::texheap::cached_alloc_bytes(
+        host,
+        // SAFETY: `ResourceDesc` matches `D3D12_RESOURCE_DESC` layout (checked by tests).
+        unsafe { &*std::ptr::from_ref(d).cast::<D3D12_RESOURCE_DESC>() },
+    ) {
+        return (bytes != u64::MAX).then_some(bytes);
+    }
+    // SAFETY: `ResourceDesc` matches `D3D12_RESOURCE_DESC` layout.
+    let plain = unsafe { std::ptr::from_ref(d).cast::<D3D12_RESOURCE_DESC>().read() };
+    // SAFETY: plain query on a live D3D12 device.
+    let info = unsafe { host.device.GetResourceAllocationInfo(0, &[plain]) };
+    (info.SizeInBytes != u64::MAX).then_some(info.SizeInBytes)
 }
 
 /// Optimized clear value (format + 4 payload words) for a texture placed in the
@@ -6730,5 +6770,49 @@ mod layout_cache_tests {
         assert!(!exposure_layout_ready(Some(crate::barriers::LAYOUT_UNDEFINED)));
         assert!(exposure_layout_ready(Some(0)));
         assert!(exposure_layout_ready(Some(crate::barriers::LAYOUT_SHADER_RESOURCE)));
+    }
+
+    #[test]
+    fn lean_3d_volume_drops_added_rt_flag_only_when_over_eighth_larger() {
+        const RT: u32 = 1;
+        const UAV: u32 = 4;
+        let vol = ResourceDesc {
+            dimension: TEXTURE_3D,
+            alignment: 0,
+            width: 128,
+            height: 128,
+            depth_or_array_size: 64,
+            mip_levels: 1,
+            format: 28,
+            sample_count: 1,
+            sample_quality: 0,
+            layout: 0,
+            flags: UAV,
+        };
+        let flagged = ResourceDesc { flags: UAV | RT, ..vol };
+        // > 12.5% larger (e.g. 82 MB vs 65 MB) -> drop added ALLOW_RENDER_TARGET.
+        assert_eq!(
+            by_size_3d_volume(vol, flagged, |d| Some(if d.flags & RT != 0 { 82 << 20 } else { 65 << 20 })).flags,
+            UAV
+        );
+        // Exactly +12.5% (9 vs 8) -> keep flag for hardware clear.
+        assert_eq!(
+            by_size_3d_volume(vol, flagged, |d| Some(if d.flags & RT != 0 { 9 << 20 } else { 8 << 20 })).flags,
+            UAV | RT
+        );
+        // Title already flagged RT -> untouched.
+        assert_eq!(
+            by_size_3d_volume(flagged, flagged, |_| Some(82 << 20)).flags,
+            UAV | RT
+        );
+        // 2D texture -> untouched even if query returns larger.
+        let tex2d = ResourceDesc { dimension: TEXTURE_2D, depth_or_array_size: 1, ..vol };
+        let tex2d_rt = ResourceDesc { flags: UAV | RT, ..tex2d };
+        assert_eq!(
+            by_size_3d_volume(tex2d, tex2d_rt, |d| Some(if d.flags & RT != 0 { 82 << 20 } else { 65 << 20 })).flags,
+            UAV | RT
+        );
+        // Query failure (`None`) -> fails safe, keeps flag.
+        assert_eq!(by_size_3d_volume(vol, flagged, |_| None).flags, UAV | RT);
     }
 }

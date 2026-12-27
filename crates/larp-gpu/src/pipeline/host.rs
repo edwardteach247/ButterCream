@@ -2347,11 +2347,28 @@ enum FirstBindMode {
     Always = 4,
 }
 
-const FIRST_BIND_STRIPES: usize = 64;
+/// Clean-room NVIDIA 256-stripe lock table (`W23A-14`): wider striping reduces
+/// false contention while sorted multi-shader locking prevents cross-PSO shared
+/// shader first-bind races (`0x444` RTX 5060 fault) deadlock-free.
+const FIRST_BIND_STRIPES: usize = 256;
 static FIRST_BIND_LOCKS: [std::sync::Mutex<()>; FIRST_BIND_STRIPES] =
     [const { std::sync::Mutex::new(()) }; FIRST_BIND_STRIPES];
 static GLOBAL_BIND_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 static FIRST_BIND_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+thread_local! {
+    /// Set when the current thread's most recent `HostPipeline::build` ended in
+    /// a transient D3D12 driver refusal eligible for bounded backoff retry
+    /// (`W23A-14`, ported from `48-amer dd1af49`, `GPL-3.0-or-later`).
+    /// Copyright (C) 2026 Moriz Brasco (AMER) — GPL-3.0 §7(b) notice preserved.
+    static TRANSIENT_DRIVER_REFUSAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Returns and clears whether the last `HostPipeline::new` on this thread ended
+/// in a D3D12 driver refusal eligible for bounded backoff retry.
+pub(super) fn take_transient_driver_refusal() -> bool {
+    TRANSIENT_DRIVER_REFUSAL.replace(false)
+}
 
 fn parse_first_bind_lock_mode(raw: Option<&str>) -> Option<FirstBindMode> {
     let trimmed = raw.map(str::trim).unwrap_or("");
@@ -2430,7 +2447,21 @@ fn first_bind_mode() -> FirstBindMode {
 
 fn first_bind_stripe(key: usize) -> usize {
     let mixed = (key as u64 >> 4).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    (mixed >> 58) as usize & (FIRST_BIND_STRIPES - 1)
+    (mixed >> 56) as usize & (FIRST_BIND_STRIPES - 1)
+}
+
+/// Computes sorted, deduplicated stripe indices covering `pso_key` plus every
+/// shared stage shader pointer so multi-stage PSO binds lock in strict total order.
+fn sorted_stage_stripes(pso_key: usize, stages: &[Stage]) -> Vec<usize> {
+    let mut stripes = Vec::with_capacity(stages.len() + 1);
+    stripes.push(first_bind_stripe(pso_key));
+    for stage in stages {
+        let skey = Arc::as_ptr(&stage.shader) as usize;
+        stripes.push(first_bind_stripe(skey));
+    }
+    stripes.sort_unstable();
+    stripes.dedup();
+    stripes
 }
 
 #[inline]
@@ -2492,6 +2523,47 @@ impl FirstBind {
     pub(crate) fn run<R>(&self, key: usize, bind: impl FnOnce() -> R) -> R {
         run_with_mode(first_bind_mode(), Some(&self.0), key, bind)
     }
+
+    /// Serializes first-bind (or striped NVIDIA bind) across `pso_key` and all
+    /// shared stage shaders in ascending stripe order (`W23A-14`).
+    #[inline]
+    pub(crate) fn run_for_stages<R>(
+        &self,
+        pso_key: usize,
+        stages: &[Stage],
+        bind: impl FnOnce() -> R,
+    ) -> R {
+        let mode = first_bind_mode();
+        match mode {
+            FirstBindMode::Off => bind(),
+            FirstBindMode::Always => run_global_locked(Some(&self.0), bind),
+            FirstBindMode::First if self.0.load(std::sync::atomic::Ordering::Acquire) => bind(),
+            FirstBindMode::First | FirstBindMode::Striped => {
+                run_sorted_stripes_locked(pso_key, stages, Some(&self.0), bind)
+            }
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn run_sorted_stripes_locked<R>(
+    pso_key: usize,
+    stages: &[Stage],
+    flag: Option<&std::sync::atomic::AtomicBool>,
+    bind: impl FnOnce() -> R,
+) -> R {
+    let stripes = sorted_stage_stripes(pso_key, stages);
+    let mut guards = Vec::with_capacity(stripes.len());
+    for idx in stripes {
+        guards.push(FIRST_BIND_LOCKS[idx].lock().unwrap_or_else(|e| e.into_inner()));
+    }
+    let result = bind();
+    if let Some(flag) = flag {
+        flag.store(true, std::sync::atomic::Ordering::Release);
+    }
+    drop(guards);
+    result
 }
 
 /// Applies the active [`FirstBindMode`] guard at `SetPipelineState` sites that
@@ -2775,6 +2847,7 @@ impl HostPipeline {
         lean: LeanStages,
         allow_fixed: bool,
     ) -> Option<HostPipeline> {
+        TRANSIENT_DRIVER_REFUSAL.set(false);
         let _zone = larp_tracy::zone!("host pipeline", "{shaders:?}");
         let warming = super::blobs::is_warming();
         let cached_only = super::blobs::is_cached_only();
@@ -3455,6 +3528,9 @@ impl HostPipeline {
                         return Self::build(shaders, g, quad, dynamic, true, LeanStages::None, allow_fixed);
                     }
                     Err(e) => {
+                        if !super::make::out_of_memory(&e) && !super::blobs::device_lost(e.code()) {
+                            TRANSIENT_DRIVER_REFUSAL.set(true);
+                        }
                         super::make::note_graphics_error(&e);
                         tracing::warn!(error = %e, ?shaders, "host root signature: refused");
                         return None;
@@ -3577,6 +3653,9 @@ impl HostPipeline {
             let root = match lazy_root.resolve(&host.device) {
                 Ok(root) => root,
                 Err(e) => {
+                    if !super::make::out_of_memory(&e) && !super::blobs::device_lost(e.code()) {
+                        TRANSIENT_DRIVER_REFUSAL.set(true);
+                    }
                     super::make::note_graphics_error(&e);
                     tracing::warn!(error = %e, ?shaders, "host root signature: refused");
                     return None;
@@ -3652,6 +3731,9 @@ impl HostPipeline {
                     return Self::build(shaders, g, quad, dynamic, true, LeanStages::None, allow_fixed);
                 }
                 Err(e) => {
+                    if !super::make::out_of_memory(&e) && !super::blobs::device_lost(e.code()) {
+                        TRANSIENT_DRIVER_REFUSAL.set(true);
+                    }
                     super::make::note_graphics_error(&e);
                     tracing::warn!(error = %e, ?shaders, "host pipeline: refused");
                     host.log_messages();
@@ -3813,6 +3895,9 @@ impl HostPipeline {
                 let root = match lazy_root.resolve(&host.device) {
                     Ok(root) => root,
                     Err(e) => {
+                        if !super::make::out_of_memory(&e) && !super::blobs::device_lost(e.code()) {
+                            TRANSIENT_DRIVER_REFUSAL.set(true);
+                        }
                         super::make::note_graphics_error(&e);
                         tracing::warn!(error = %e, ?shaders, "host root signature: refused");
                         return None;
@@ -4946,6 +5031,9 @@ impl HostPipeline {
                     return Self::build(shaders, Some(g), quad, dynamic, true, LeanStages::None, allow_fixed);
                 }
                 Err(e) => {
+                    if !super::make::out_of_memory(&e) && !super::blobs::device_lost(e.code()) {
+                        TRANSIENT_DRIVER_REFUSAL.set(true);
+                    }
                     super::make::note_graphics_error(&e);
                     tracing::warn!(error = %e, ?shaders, "host mesh pipeline: refused");
                     host.log_messages();
@@ -4955,6 +5043,9 @@ impl HostPipeline {
             let root = match lazy_root.resolve(&host.device) {
                 Ok(root) => root,
                 Err(e) => {
+                    if !super::make::out_of_memory(&e) && !super::blobs::device_lost(e.code()) {
+                        TRANSIENT_DRIVER_REFUSAL.set(true);
+                    }
                     super::make::note_graphics_error(&e);
                     tracing::warn!(error = %e, ?shaders, "host root signature: refused");
                     return None;
@@ -5164,6 +5255,9 @@ impl HostPipeline {
                 return Self::build(shaders, Some(g), quad, dynamic, true, LeanStages::None, allow_fixed);
             }
             Err(e) => {
+                if !super::make::out_of_memory(&e) && !super::blobs::device_lost(e.code()) {
+                    TRANSIENT_DRIVER_REFUSAL.set(true);
+                }
                 super::make::note_graphics_error(&e);
                 tracing::warn!(error = %e, ?shaders, "host root signature: refused");
                 return None;
@@ -5247,6 +5341,9 @@ impl HostPipeline {
                 return Self::build(shaders, Some(g), quad, dynamic, true, LeanStages::None, allow_fixed);
             }
             Err(e) => {
+                if !super::make::out_of_memory(&e) && !super::blobs::device_lost(e.code()) {
+                    TRANSIENT_DRIVER_REFUSAL.set(true);
+                }
                 dump_bad_pso_from_desc(
                     "graphics",
                     e.code().0 as u32,
@@ -7964,6 +8061,15 @@ mod graphics_state_tests {
         assert!(parse_hit_record_ends(None));
         assert!(!parse_hit_record_ends(Some("0")));
         assert!(!parse_hit_record_ends(Some("off")));
+        assert_eq!(super::FIRST_BIND_STRIPES, 256);
+        assert!(super::first_bind_stripe(0x1234_5670) < 256);
+        let stripes = super::sorted_stage_stripes(0x1000, &[]);
+        assert_eq!(stripes.len(), 1);
+        assert!(stripes[0] < 256);
+        assert!(!super::take_transient_driver_refusal());
+        super::TRANSIENT_DRIVER_REFUSAL.set(true);
+        assert!(super::take_transient_driver_refusal());
+        assert!(!super::take_transient_driver_refusal());
         let mk = |kind, slot, entry: u32, stride| larp_shader::UsedResource {
             kind,
             root: larp_shader::RootType::Table,

@@ -94,18 +94,37 @@ fn parse_bool_opt(raw: Option<&str>) -> Option<bool> {
     }
 }
 
+/// Discrete AMD Radeon RX 6000 (RDNA 2) / RX 7000 (RDNA 3) GPU (`02-larpcity
+/// 133d929e3 #1423`, GPL-3.0-or-later). Excludes integrated APUs (Rembrandt,
+/// Phoenix, Hawk Point, Strix), RDNA 1, and RDNA 4 (RX 9000, `#4149/#4322`).
+fn is_discrete_rx_6000_or_7000(is_amd: bool, device_id: Option<u32>, on_wine: bool) -> bool {
+    if !is_amd || on_wine {
+        return false;
+    }
+    let Some(id) = device_id else {
+        return false;
+    };
+    !matches!(id, 0x1681 | 0x15bf | 0x15c8 | 0x1900 | 0x1901)
+        && matches!(
+            crate::amdgen::generation(id),
+            Some(crate::amdgen::AmdGen::Rdna2 | crate::amdgen::AmdGen::Rdna3)
+        )
+}
+
 /// Resolves whether two-pool rehydrated BLAS compaction (`STAGING_SLABS` -> persistent `SLABS`)
 /// is active (`W11A+-6b`, `57-larp-more-better af6892c`; `LARP_RT_COMPACT_PREBUILT` alias from
-/// `11-larp-rtx 43a87a62`; `W16A-10`, `01-vodka a38d381` `#4149/#4322`): explicit
-/// `LARP_RT_COMPACT_PREBUILT` wins, then explicit `LARP_RT_REHYDRATE_COMPACT`, then
-/// `LARP_RT_REHYDRATE_SLIM=0|off|false|no` opts out, and otherwise it is enabled only when
-/// `dedicated > 0`, not AMD (`0x1002`), and not NVIDIA Blackwell (RTX 50).
+/// `11-larp-rtx 43a87a62`; `W16A-10`, `01-vodka a38d381` `#4149/#4322`; RX 6000/7000 enabled
+/// by `02-larpcity 133d929e3 #1423`): explicit `LARP_RT_COMPACT_PREBUILT` wins, then explicit
+/// `LARP_RT_REHYDRATE_COMPACT`, then `LARP_RT_REHYDRATE_SLIM=0|off|false|no` opts out, and
+/// otherwise enabled when `dedicated > 0`, not Blackwell, and either non-AMD or discrete
+/// RX 6000/7000 (excluding RDNA 1, RDNA 4, APUs, and Wine).
 fn rehydrate_compact_for(
     prebuilt_env: Option<&str>,
     compact_env: Option<&str>,
     slim_env: Option<&str>,
     dedicated: u64,
     is_amd: bool,
+    is_rx_6000_7000: bool,
     is_blackwell: bool,
 ) -> bool {
     if let Some(explicit) = parse_bool_opt(prebuilt_env) {
@@ -117,12 +136,12 @@ fn rehydrate_compact_for(
     if parse_bool_opt(slim_env) == Some(false) {
         return false;
     }
-    dedicated > 0 && !is_amd && !is_blackwell
+    dedicated > 0 && (!is_amd || is_rx_6000_7000) && !is_blackwell
 }
 
 /// Whether rehydrated BLAS two-pool compaction (`STAGING_SLABS` -> persistent `SLABS`,
-/// `W9C-5` / `17-revive 8e77947`, guarded by `W11A+-6b` `57-larp-more-better af6892c` and
-/// `W16A-10` `01-vodka a38d381` `#4149/#4322`) is active.
+/// `W9C-5` / `17-revive 8e77947`, guarded by `W11A+-6b` `57-larp-more-better af6892c`,
+/// `W16A-10` `01-vodka a38d381` `#4149/#4322`, and `02-larpcity 133d929e3 #1423`) is active.
 /// Does not latch before `Host` is initialized so an early `dedicated == 0` query cannot mask the
 /// real adapter.
 pub(super) fn rehydrate_compact_enabled() -> bool {
@@ -141,10 +160,12 @@ pub(super) fn rehydrate_compact_enabled() -> bool {
             0,
             false,
             false,
+            false,
         );
     };
     let dedicated = host.adapter_memory();
     let is_amd = host.is_amd();
+    let is_rx_6000_7000 = is_discrete_rx_6000_or_7000(is_amd, host.device_id(), crate::host::on_wine());
     let is_rdna4 = host.is_amd_rdna4();
     let is_blackwell = !crate::host::on_wine() && host.is_nvidia_blackwell();
     *ON.get_or_init(|| {
@@ -154,6 +175,7 @@ pub(super) fn rehydrate_compact_enabled() -> bool {
             explicit_slim.as_deref(),
             dedicated,
             is_amd,
+            is_rx_6000_7000,
             is_blackwell,
         );
         if on && is_rdna4 {
@@ -165,9 +187,10 @@ pub(super) fn rehydrate_compact_enabled() -> bool {
             on,
             dedicated_mb = dedicated >> 20,
             is_amd,
+            is_rx_6000_7000,
             is_rdna4,
             is_blackwell,
-            "rt: two-pool rehydrated BLAS compaction STAGING_SLABS -> SLABS (disabled automatically on AMD and Blackwell; LARP_RT_COMPACT_PREBUILT / LARP_RT_REHYDRATE_COMPACT=0 disables)"
+            "rt: two-pool rehydrated BLAS compaction STAGING_SLABS -> SLABS (enabled on non-Blackwell NVIDIA/Intel & discrete RX 6000/7000; disabled on RDNA4/APUs/Blackwell; LARP_RT_COMPACT_PREBUILT / LARP_RT_REHYDRATE_COMPACT=0 disables)"
         );
         on
     })
@@ -183,17 +206,27 @@ pub(super) fn compact_active() -> bool {
 /// auto-compact (`W11C-7g`, `01-vodka 41441a0` A2): default OFF on `>= 12 GiB` per Bucket 3.
 const TITLE_SPILL_COMPACT_UNDER: u64 = 12 << 30;
 
-fn title_spill_compact_for(env: Option<&str>, dedicated: u64, is_amd: bool, is_blackwell: bool) -> bool {
+fn title_spill_compact_for(
+    env: Option<&str>,
+    dedicated: u64,
+    is_amd: bool,
+    is_rx_6000_7000: bool,
+    is_blackwell: bool,
+) -> bool {
     if let Some(explicit) = parse_bool_opt(env) {
         return explicit;
     }
-    dedicated > 0 && dedicated < TITLE_SPILL_COMPACT_UNDER && !is_amd && !is_blackwell
+    dedicated > 0
+        && dedicated < TITLE_SPILL_COMPACT_UNDER
+        && (!is_amd || is_rx_6000_7000)
+        && !is_blackwell
 }
 
 /// Whether eligible leased non-updatable compactable title BLAS spills are queued for
 /// compaction (`LARP_RT_COMPACT_TITLE_SPILLS`, `W11C-7g`, `01-vodka 41441a0` A2;
-/// Blackwell excluded by `01-vodka a38d381` `#4149/#4322`).
-/// Default OFF on `>= 12 GiB`, `dedicated == 0`, AMD, and Blackwell; does not latch before `Host` is ready.
+/// Blackwell excluded by `01-vodka a38d381` `#4149/#4322`, discrete RX 6000/7000 enabled
+/// by `02-larpcity 133d929e3 #1423`).
+/// Default OFF on `>= 12 GiB`, `dedicated == 0`, non-6000/7000 AMD, and Blackwell; does not latch before `Host` is ready.
 pub(super) fn title_spill_compact_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     if let Some(&on) = ON.get() {
@@ -201,14 +234,15 @@ pub(super) fn title_spill_compact_enabled() -> bool {
     }
     let env = std::env::var("LARP_RT_COMPACT_TITLE_SPILLS").ok();
     let Some(host) = crate::host::host_if_initialized() else {
-        return title_spill_compact_for(env.as_deref(), 0, false, false);
+        return title_spill_compact_for(env.as_deref(), 0, false, false, false);
     };
     let dedicated = host.adapter_memory();
     let is_amd = host.is_amd();
+    let is_rx_6000_7000 = is_discrete_rx_6000_or_7000(is_amd, host.device_id(), crate::host::on_wine());
     let is_rdna4 = host.is_amd_rdna4();
     let is_blackwell = !crate::host::on_wine() && host.is_nvidia_blackwell();
     *ON.get_or_init(|| {
-        let on = title_spill_compact_for(env.as_deref(), dedicated, is_amd, is_blackwell);
+        let on = title_spill_compact_for(env.as_deref(), dedicated, is_amd, is_rx_6000_7000, is_blackwell);
         if on && is_rdna4 {
             tracing::warn!(
                 "LARP_RT_COMPACT_TITLE_SPILLS=1 can cause device loss on RDNA 4 (#4149, #4322)"
@@ -935,32 +969,45 @@ mod tests {
     }
 
     #[test]
-    fn rehydrate_compact_excludes_zero_dedicated_amd_and_blackwell_unless_overridden() {
-        assert!(!rehydrate_compact_for(None, None, None, 0, false, false));
-        assert!(!rehydrate_compact_for(None, None, None, 0, true, false));
-        assert!(!rehydrate_compact_for(None, None, None, 16 << 30, true, false));
-        assert!(!rehydrate_compact_for(None, None, None, 16 << 30, false, true));
-        assert!(rehydrate_compact_for(None, None, None, 12 << 30, false, false));
-        assert!(!rehydrate_compact_for(None, None, Some("0"), 12 << 30, false, false));
-        assert!(!rehydrate_compact_for(None, None, Some("off"), 12 << 30, false, false));
-        assert!(rehydrate_compact_for(None, None, Some("positions"), 12 << 30, false, false));
-        assert!(rehydrate_compact_for(None, Some("1"), Some("0"), 0, true, true));
-        assert!(!rehydrate_compact_for(None, Some("0"), Some("1"), 24 << 30, false, false));
-        assert!(rehydrate_compact_for(Some("1"), Some("0"), Some("0"), 0, true, true));
-        assert!(!rehydrate_compact_for(Some("0"), Some("1"), Some("1"), 24 << 30, false, false));
+    fn rehydrate_compact_allows_discrete_rx_6000_7000_and_excludes_rdna4_apus_and_blackwell() {
+        assert!(!rehydrate_compact_for(None, None, None, 0, false, false, false));
+        assert!(!rehydrate_compact_for(None, None, None, 0, true, true, false));
+        assert!(!rehydrate_compact_for(None, None, None, 16 << 30, true, false, false));
+        assert!(rehydrate_compact_for(None, None, None, 12 << 30, true, true, false));
+        assert!(!rehydrate_compact_for(None, None, None, 16 << 30, false, false, true));
+        assert!(rehydrate_compact_for(None, None, None, 12 << 30, false, false, false));
+        assert!(!rehydrate_compact_for(None, None, Some("0"), 12 << 30, false, false, false));
+        assert!(!rehydrate_compact_for(None, None, Some("off"), 12 << 30, false, false, false));
+        assert!(rehydrate_compact_for(None, None, Some("positions"), 12 << 30, false, false, false));
+        assert!(rehydrate_compact_for(None, Some("1"), Some("0"), 0, true, false, true));
+        assert!(!rehydrate_compact_for(None, Some("0"), Some("1"), 24 << 30, false, false, false));
+        assert!(rehydrate_compact_for(Some("1"), Some("0"), Some("0"), 0, true, false, true));
+        assert!(!rehydrate_compact_for(Some("0"), Some("1"), Some("1"), 24 << 30, false, false, false));
+
+        // Discrete RX 6000/7000 (incl. Navi 33 RX 7600M XT 0x73F0) enabled on native Windows.
+        for id in [0x73BF, 0x73DF, 0x73FF, 0x73F0, 0x744C, 0x747E, 0x7480] {
+            assert!(is_discrete_rx_6000_or_7000(true, Some(id), false), "{id:#x}");
+            assert!(!is_discrete_rx_6000_or_7000(true, Some(id), true), "wine {id:#x}");
+            assert!(!is_discrete_rx_6000_or_7000(false, Some(id), false), "non-amd {id:#x}");
+        }
+        // APUs (Rembrandt, Phoenix, Hawk Point, Strix), RDNA 1, and RDNA 4 excluded.
+        for id in [0x1681, 0x15BF, 0x15C8, 0x1900, 0x1901, 0x150E, 0x1586, 0x731F, 0x7550] {
+            assert!(!is_discrete_rx_6000_or_7000(true, Some(id), false), "{id:#x}");
+        }
     }
 
     #[test]
     fn title_spill_compact_is_low_vram_gated_and_rejects_updatable() {
-        assert!(!title_spill_compact_for(None, 0, false, false));
-        assert!(title_spill_compact_for(None, 8 << 30, false, false));
-        assert!(title_spill_compact_for(None, 10 << 30, false, false));
-        assert!(!title_spill_compact_for(None, 8 << 30, true, false));
-        assert!(!title_spill_compact_for(None, 8 << 30, false, true));
-        assert!(!title_spill_compact_for(None, 12 << 30, false, false));
-        assert!(!title_spill_compact_for(None, 32 << 30, false, false));
-        assert!(title_spill_compact_for(Some("1"), 32 << 30, true, true));
-        assert!(!title_spill_compact_for(Some("0"), 8 << 30, false, false));
+        assert!(!title_spill_compact_for(None, 0, false, false, false));
+        assert!(title_spill_compact_for(None, 8 << 30, false, false, false));
+        assert!(title_spill_compact_for(None, 10 << 30, false, false, false));
+        assert!(title_spill_compact_for(None, 8 << 30, true, true, false));
+        assert!(!title_spill_compact_for(None, 8 << 30, true, false, false));
+        assert!(!title_spill_compact_for(None, 8 << 30, false, false, true));
+        assert!(!title_spill_compact_for(None, 12 << 30, false, false, false));
+        assert!(!title_spill_compact_for(None, 32 << 30, false, false, false));
+        assert!(title_spill_compact_for(Some("1"), 32 << 30, true, false, true));
+        assert!(!title_spill_compact_for(Some("0"), 8 << 30, false, false, false));
 
         assert!(compact_title_spill_eligible(false, false, false, true, 0, true, REHYDRATE_COMPACT_MIN_BYTES));
         assert!(!compact_title_spill_eligible(true, false, false, true, 0, true, REHYDRATE_COMPACT_MIN_BYTES));

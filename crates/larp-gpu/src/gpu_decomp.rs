@@ -3058,7 +3058,8 @@ impl SharedComputeQueue {
         unsafe {
             crate::host::queue_execute(&self.queue, &[Some(list)]);
             *next = target;
-            self.queue.Signal(&self.fence, target).map_err(|_| DecompError::DeviceLost)?;
+            crate::host::queue_signal(&self.queue, &self.fence, target)
+                .map_err(|_| DecompError::DeviceLost)?;
         }
         Ok(target)
     }

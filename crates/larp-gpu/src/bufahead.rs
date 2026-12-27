@@ -112,10 +112,24 @@ fn mark_seen(address: u64, len: u64, frame: u64) -> bool {
     true
 }
 
+/// Pure filter predicate for `bufahead` hand-overs and worker execution (`119-tempo d8d4182`).
+#[inline]
+const fn should_skip_buffer(in_arena: bool, already_held: bool) -> bool {
+    in_arena || already_held
+}
+
 /// Notes a deferred buffer view write `[address, address + len)` so the worker
 /// can pre-create its host copy ahead of the draw.
 pub(crate) fn written(address: u64, len: u64) {
     if address == 0 || len == 0 || !on() {
+        return;
+    }
+    // Streaming-allocator arena slices and fed graphics-heap buffers already
+    // have host backing (`119-tempo d8d4182`, GPL-3.0-or-later); avoid churning
+    // the background queue with work that never creates a shadow copy.
+    let in_arena = crate::pager::in_arena(address as usize, len as usize);
+    let in_fed_heap = !in_arena && crate::heapfeed::copy_holding(address, len).is_some();
+    if should_skip_buffer(in_arena, in_fed_heap) {
         return;
     }
     let frame = crate::frame::current().wrapping_add(1);
@@ -223,6 +237,13 @@ fn worker() {
             }
         }
 
+        // Skip buffers the title freed while queued so `shadow::find` never
+        // synthesizes a 4 MiB outside-buffer window for stale addresses (`119-tempo d8d4182`).
+        if crate::pager::in_arena(address as usize, len as usize)
+            || !crate::shadow::keep_mirror(address, len)
+        {
+            continue;
+        }
         let before = CREATED_BY_THREAD.with(Cell::get);
         let copy = crate::shadow::find(address, len);
         let created = CREATED_BY_THREAD.with(Cell::get) != before;
@@ -246,5 +267,13 @@ mod tests {
         assert!(mark_seen(0x1000_0000, 4096, 10));
         assert!(!mark_seen(0x1000_0000, 4096, 50));
         assert!(mark_seen(0x1000_0000, 4096, 10 + REHAND_FRAMES));
+    }
+
+    #[test]
+    fn skips_arena_and_already_held_buffers() {
+        assert!(!should_skip_buffer(false, false));
+        assert!(should_skip_buffer(true, false));
+        assert!(should_skip_buffer(false, true));
+        assert!(should_skip_buffer(true, true));
     }
 }

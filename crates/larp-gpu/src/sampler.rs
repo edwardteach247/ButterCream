@@ -79,7 +79,7 @@ pub(crate) fn raised(level: u32, is_anisotropic: bool, floor: Option<u32>) -> u3
 }
 
 /// The fields both forms share.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
 struct Fields {
     /// Point 0, bilinear 1, anisotropic point 2, anisotropic bilinear 3.
     mag: u32,
@@ -162,7 +162,7 @@ impl Fields {
             MaxAnisotropy: if forced {
                 anisotropy_floor().unwrap_or(16)
             } else if aniso {
-                raised(self.anisotropy.clamp(1, 16), true, anisotropy_floor())
+                raised(self.anisotropy.clamp(1, 16), averages(reduction), anisotropy_floor())
             } else {
                 1
             },
@@ -659,9 +659,48 @@ mod bias_tests {
     }
 }
 
+/// Whether a sampler reduction mode (`D3D12_FILTER_REDUCTION_TYPE`) averages
+/// what it samples (standard 0, comparison 1). Minimum (2) and maximum (3)
+/// keep the title's anisotropy: extra footprint taps pull in texels the
+/// console never compares (`117-sacirema c6130aa` / PengVIn 0.3.1, GPL-3.0).
+pub(crate) fn averages(reduction: u32) -> bool {
+    reduction < 2
+}
+
 #[cfg(test)]
 mod anisotropy_tests {
-    use super::{anisotropic, parse_floor, raised};
+    use super::{anisotropic, averages, parse_floor, raised};
+
+    #[test]
+    fn min_and_max_reduction_samplers_preserve_title_anisotropy() {
+        assert!(averages(0) && averages(1));
+        assert!(!averages(2) && !averages(3));
+        assert_eq!(raised(4, averages(2), Some(16)), 4);
+        assert_eq!(raised(4, averages(3), Some(16)), 4);
+        assert_eq!(raised(4, averages(0), Some(16)), 16);
+        assert_eq!(raised(4, averages(1), Some(16)), 16);
+        // End-to-end console decode: mode 1 (MIN) and mode 2 (MAX) must never
+        // be boosted even when `LARP_ANISOTROPY` floor is active.
+        let mut fields = super::Fields {
+            mag: 3,
+            min: 3,
+            mip: 2,
+            anisotropy: 4,
+            mode: 1,
+            ..super::Fields::default()
+        };
+        assert_eq!(fields.host(true).Filter.0 & (3 << 7), 2 << 7);
+        assert_eq!(
+            raised(fields.anisotropy.clamp(1, 16), averages(2), Some(16)),
+            4
+        );
+        fields.mode = 2;
+        assert_eq!(fields.host(true).Filter.0 & (3 << 7), 3 << 7);
+        assert_eq!(
+            raised(fields.anisotropy.clamp(1, 16), averages(3), Some(16)),
+            4
+        );
+    }
 
     #[test]
     fn floor_parses_2_to_16_and_matches_all_anisotropic_filters() {

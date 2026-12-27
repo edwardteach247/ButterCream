@@ -7,8 +7,13 @@
 
 use larp_formats::gfx::{Contour, Edge, Point};
 
-/// What to press, and the way the wheel turns.
-pub const RED: [u8; 4] = [0xE0, 0x24, 0x2B, 0xFF];
+/// Primary Whipped ButterCream Gold accent (`#F4C97A`) for what to press and the way the wheel turns.
+/// Replaces the legacy off-brand red (`Q-1.4` / `buttercream-brand-ui`); the constant name stays `RED`
+/// for source compatibility.
+pub const RED: [u8; 4] = [0xF4, 0xC9, 0x7A, 0xFF];
+/// Secondary Berry Frosting Rose accent (`#F06E9C`) for optional mouse prompt emphasis.
+#[cfg(test)]
+pub const BERRY_ACCENT: [u8; 4] = [0xF0, 0x6E, 0x9C, 0xFF];
 
 /// The mouse: its two buttons and its body.
 const MOUSE: &str = "M22.2 45.1 C22.2 20.6 37.1 3.3 61.6 3.3 C62.6 3.3 63.4 4.1 63.4 5.1 L63.4 52.2 C63.4 53.2 62.6 54.0 61.6 \
@@ -197,5 +202,22 @@ mod tests {
             assert!(white.iter().all(|c| area(c) > 0), "{label}");
             assert!(area(&red[0]) > 0 && area(&red[1]) < 0, "{label}");
         }
+    }
+
+    #[test]
+    fn mouse_prompt_accent_uses_buttercream_gold_with_wcag_aaa_contrast() {
+        let srgb_lum = |[r, g, b, _]: [u8; 4]| {
+            let lin = |c: u8| {
+                let x = f64::from(c) / 255.0;
+                if x <= 0.04045 { x / 12.92 } else { ((x + 0.055) / 1.055).powf(2.4) }
+            };
+            0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b)
+        };
+        assert_eq!(RED, [0xF4, 0xC9, 0x7A, 0xFF], "must be ButterCream Gold #F4C97A");
+        assert_eq!(BERRY_ACCENT, [0xF0, 0x6E, 0x9C, 0xFF], "must be Berry Rose #F06E9C");
+        let l_accent = srgb_lum(RED);
+        let l_espresso = srgb_lum([0x12, 0x0E, 0x0C, 0xFF]);
+        let ratio = (l_accent.max(l_espresso) + 0.05) / (l_accent.min(l_espresso) + 0.05);
+        assert!(ratio >= 10.0, "expected strong contrast vs #120E0C, got {ratio:.2}:1");
     }
 }

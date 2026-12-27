@@ -132,7 +132,7 @@ pub(crate) fn in_mapped_image(at: u64) -> bool {
 /// for retail `.asi`/`VISE` compatibility), or `None` if `base` is untracked.
 /// Lock-free and safe to query during relocation/header scans.
 #[inline]
-pub(crate) fn mapped_image_size(base: usize) -> Option<usize> {
+pub fn mapped_image_size(base: usize) -> Option<usize> {
     if base <= SLOT_BUSY {
         return None;
     }

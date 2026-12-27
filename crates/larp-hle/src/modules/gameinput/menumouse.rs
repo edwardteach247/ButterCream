@@ -55,9 +55,63 @@ const DRAG_THRESHOLD_SQ: i32 = 16;
 const MAP_CURSOR_ACTIVATE_SQ: i32 = 4;
 /// How long a click's button is pressed.
 const PULSE: Duration = Duration::from_millis(80);
+/// Maximum time a click can stay pending before auto-expiring (`CLICK_WAIT`, `W23A-11`).
+const CLICK_WAIT: Duration = Duration::from_millis(350);
 /// A wheel notch on a menu: pressed this long, then let go this long.
 const WHEEL_PULSE: Duration = Duration::from_millis(70);
 const WHEEL_GAP: Duration = Duration::from_millis(40);
+/// Normalized letterbox/pillarbox inner picture bounds `(x0, y0, x1, y1)` inside `[0, 1]`.
+/// Default `(0, 0, 1, 1)` means full-client 1:1 mapping (`note_picture` / `on_picture`, `W23A-11`).
+static PICTURE_RECT: Mutex<[f32; 4]> = Mutex::new([0.0, 0.0, 1.0, 1.0]);
+/// Optional normalized map-side-panel region to prevent scrolling over a panel from zooming the map.
+static MAP_PANEL_RECT: Mutex<Option<[f32; 4]>> = Mutex::new(None);
+
+/// Records the active letterboxed/pillarboxed inner picture rectangle inside normalized `[0, 1]` client space.
+pub fn note_picture(rect: [f32; 4]) {
+    if rect[2] > rect[0] && rect[3] > rect[1] {
+        *lock(&PICTURE_RECT) = [
+            rect[0].clamp(0.0, 1.0),
+            rect[1].clamp(0.0, 1.0),
+            rect[2].clamp(0.0, 1.0),
+            rect[3].clamp(0.0, 1.0),
+        ];
+    }
+}
+
+/// Remaps normalized client coordinates through the recorded letterbox/pillarbox picture rect (`W23A-11`).
+pub fn on_picture(client_norm: [f32; 2]) -> [f32; 2] {
+    let [x0, y0, x1, y1] = *lock(&PICTURE_RECT);
+    let w = (x1 - x0).max(1e-5);
+    let h = (y1 - y0).max(1e-5);
+    [
+        ((client_norm[0] - x0) / w).clamp(0.0, 1.0),
+        ((client_norm[1] - y0) / h).clamp(0.0, 1.0),
+    ]
+}
+
+/// Sets the optional normalized map side-panel bounds where mouse-wheel events must not zoom the map.
+pub fn set_map_panel_rect(rect: Option<[f32; 4]>) {
+    *lock(&MAP_PANEL_RECT) = rect;
+}
+
+/// Returns `true` when normalized client point `norm` lies inside the map's side panel (`W23A-11`).
+pub fn over_map_panel(norm: [f32; 2]) -> bool {
+    let Some([x0, y0, x1, y1]) = *lock(&MAP_PANEL_RECT) else {
+        return false;
+    };
+    norm[0] >= x0 && norm[0] <= x1 && norm[1] >= y0 && norm[1] <= y1
+}
+
+/// Clears cached UI state/pulses when switching screens or unloading menus (`forget_lists`, `W23A-11`).
+pub fn forget_lists() {
+    let mut ui = lock(&UI);
+    ui.pulses.clear();
+    ui.wheel_steps = 0;
+    ui.wheel_rest = 0;
+    ui.wheel_now = None;
+    ui.wheel_free_at = None;
+    clear_map_inputs();
+}
 
 /// One drag step since the map last took one: where the cursor was and is
 /// (normalized to the client area), and by how many pixels it moved.
@@ -272,7 +326,7 @@ pub(super) fn window_message(mode: UiMode, hwnd: *mut std::ffi::c_void, message:
     }
     let at = ((lparam & 0xffff) as u16 as i16 as i32, ((lparam >> 16) & 0xffff) as u16 as i16 as i32);
     let size = client(hwnd);
-    let norm = size.map_or_else(cursor_norm, |s| norm_at(at.0, at.1, s));
+    let norm = size.map_or_else(cursor_norm, |s| on_picture(norm_at(at.0, at.1, s)));
     let place = |norm: [f32; 2]| {
         let moved = cursor_norm() != norm;
         CURSOR_X.store(norm[0].to_bits(), Ordering::Relaxed);
@@ -359,8 +413,10 @@ pub(super) fn window_message(mode: UiMode, hwnd: *mut std::ffi::c_void, message:
         wm::WM_MOUSEWHEEL => {
             let delta = i32::from((wparam >> 16) as u16 as i16);
             if map {
-                set_map_cursor_active(true);
-                ZOOM_WHEEL.fetch_add(delta, Ordering::Relaxed);
+                if !over_map_panel(norm) {
+                    set_map_cursor_active(true);
+                    ZOOM_WHEEL.fetch_add(delta, Ordering::Relaxed);
+                }
             } else {
                 ui.wheel_rest += delta;
                 let notches = ui.wheel_rest / 120;
@@ -399,7 +455,8 @@ pub(super) fn pad(mode: UiMode, buttons_held: u32) -> PadState {
         ui.xb2 = false;
     }
     let now = Instant::now();
-    ui.pulses.retain(|(_, at)| now.duration_since(*at) < PULSE);
+    // Enforce CLICK_WAIT timeout so stale queued clicks never fire onto the wrong Save slot (`W23A-11`).
+    ui.pulses.retain(|(_, at)| now.duration_since(*at) < PULSE.min(CLICK_WAIT));
     let mut buttons = ui.pulses.iter().fold(0, |v, (b, _)| v | b);
     if mode == UiMode::Menu && ui.lmb.down {
         buttons |= A;
@@ -468,6 +525,22 @@ mod tests {
         ZOOM_WHEEL.store(120, Ordering::Relaxed);
         on_pad_activity();
         assert!(!map_cursor_active());
+        assert_eq!(ZOOM_WHEEL.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn picture_letterbox_remap_and_map_panel_wheel_guard() {
+        note_picture([0.125, 0.0, 0.875, 1.0]);
+        assert_eq!(on_picture([0.0, 0.5]), [0.0, 0.5]);
+        assert!((on_picture([0.5, 0.5])[0] - 0.5).abs() < 1e-5);
+        assert_eq!(on_picture([1.0, 0.5]), [1.0, 0.5]);
+        note_picture([0.0, 0.0, 1.0, 1.0]);
+
+        set_map_panel_rect(Some([0.0, 0.0, 0.25, 1.0]));
+        assert!(over_map_panel([0.1, 0.5]));
+        assert!(!over_map_panel([0.6, 0.5]));
+        set_map_panel_rect(None);
+        forget_lists();
         assert_eq!(ZOOM_WHEEL.load(Ordering::Relaxed), 0);
     }
 }

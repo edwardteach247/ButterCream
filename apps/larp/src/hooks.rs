@@ -2797,7 +2797,9 @@ fn record_native_flush_call() {
     }
     let calls = GRC_FLUSH_NATIVE_CALLS.fetch_add(u64::from(BATCH), Ordering::Relaxed)
         + u64::from(BATCH);
-    if (calls & 0xFFFF) == 0 {
+    if ((calls & 0xFFFF) == 0 || calls == u64::from(BATCH))
+        && larp_hle::modules::d3d12x::grc_flush::should_log_native_progress()
+    {
         let snap = larp_hle::modules::d3d12x::grc_flush::log_snapshot("native_progress");
         tracing::info!(
             target: "larp::grc_flush",

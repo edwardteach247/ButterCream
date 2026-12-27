@@ -173,7 +173,7 @@ fn claims() -> &'static Mutex<HashSet<Key, BuildHasherDefault<KeyHasher>>> {
     CLAIMS.get_or_init(Default::default)
 }
 
-fn take_kept_buf(bytes: &[u8]) -> Vec<u8> {
+fn try_take_kept_buf(bytes: &[u8]) -> Option<Vec<u8>> {
     let mut buf = {
         let mut pool = KEPT_POOL.lock().unwrap_or_else(|e| e.into_inner());
         pool.iter()
@@ -185,8 +185,11 @@ fn take_kept_buf(bytes: &[u8]) -> Vec<u8> {
             .unwrap_or_default()
     };
     buf.clear();
+    if buf.capacity() < bytes.len() && buf.try_reserve_exact(bytes.len()).is_err() {
+        return None;
+    }
     buf.extend_from_slice(bytes);
-    buf
+    Some(buf)
 }
 
 fn return_kept_buf_into(pool: &mut Vec<Vec<u8>>, mut buf: Vec<u8>) {
@@ -2473,7 +2476,13 @@ impl Wanted<'_> {
             }
             return None;
         }
-        Some(Kept(take_kept_buf(bytes), Some(self.key)))
+        let Some(buf) = try_take_kept_buf(bytes) else {
+            PENDING.fetch_sub(n, Relaxed);
+            claims().lock().unwrap_or_else(|e| e.into_inner()).remove(&self.key);
+            DROPPED.fetch_add(1, Relaxed);
+            return None;
+        };
+        Some(Kept(buf, Some(self.key)))
     }
 
     /// Hands a request's decoded bytes (its decode and destination done) to

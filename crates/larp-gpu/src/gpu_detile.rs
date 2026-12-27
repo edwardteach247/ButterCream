@@ -1527,9 +1527,11 @@ unsafe fn record_batch_dispatches(
 /// the caller issues `queue_wait(target_queue, &fence, value)` before `CopyTextureRegion`
 /// implicitly promotes `COMMON -> COPY_SOURCE`.
 ///
-/// Returns `None` when `LARP_GPU_DETILE_ASYNC_COMPUTE=0` (silent kill-switch) or if
-/// compute queue/ring init or submission fails (increments `gpu_detile_async_fallbacks`,
-/// caller falls back to inline [`record_dispatches`]).
+/// Returns `None` when `LARP_GPU_DETILE_ASYNC_COMPUTE=0`, under `NullExec v2`
+/// (silent skip so `NullExec` never touches the hardware `COMPUTE` queue or
+/// hits `gpu_decomp::SharedComputeQueue::submit_command_list`'s raw `Signal`),
+/// or if compute queue/ring init or submission fails (increments
+/// `gpu_detile_async_fallbacks`, caller falls back to inline [`record_dispatches`]).
 ///
 /// # Safety
 /// All `batch.src_buffer`s and `scratch` must remain alive until the consuming
@@ -1540,7 +1542,7 @@ pub(crate) unsafe fn submit_async_compute(
     _scratch_state: D3D12_RESOURCE_STATES,
     batches: &[&Batch],
 ) -> Option<(Vec<u64>, ID3D12Fence, u64)> {
-    if batches.is_empty() || !async_compute_enabled() {
+    if batches.is_empty() || !async_compute_enabled() || crate::draw::is_null_exec() {
         return None;
     }
     // Ensure the shared COMPUTE queue exists before allocating/resetting a ring slot.

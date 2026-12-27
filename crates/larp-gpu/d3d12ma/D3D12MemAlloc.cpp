@@ -5927,6 +5927,10 @@ public:
     void AddStatistics(Statistics& inoutStats);
     void AddDetailedStatistics(DetailedStatistics& inoutStats);
     void CollectBlockUsage(void (*cb)(ID3D12Heap*, UINT64 taken, UINT64 size, void* ctx), void* ctx);
+    // Copyright (C) 2026 Moriz Brasco (AMER) (GPL-3.0-or-later, Section 7(b)).
+    // larp: largest contiguous unused range across non-empty blocks whose
+    // currently taken bytes exceed `minTakenBytes`.
+    UINT64 MaxUnusedRangeInDenserBlocks(UINT64 minTakenBytes);
 
     void WriteBlockInfoToJson(JsonWriter& json);
 
@@ -9083,6 +9087,37 @@ void BlockVector::CollectBlockUsage(void (*cb)(ID3D12Heap*, UINT64 taken, UINT64
     }
 }
 
+// Copyright (C) 2026 Moriz Brasco (AMER) (GPL-3.0-or-later, Section 7(b)).
+UINT64 BlockVector::MaxUnusedRangeInDenserBlocks(UINT64 minTakenBytes)
+{
+    MutexLockRead lock(m_Mutex, m_hAllocator->UseMutex());
+    UINT64 maxUnused = 0;
+    for (size_t i = 0; i < m_Blocks.size(); ++i)
+    {
+        const NormalBlock* const pBlock = m_Blocks[i];
+        D3D12MA_ASSERT(pBlock);
+        if (pBlock->m_pMetadata->IsEmpty())
+        {
+            continue;
+        }
+        const UINT64 blockSize = pBlock->m_pMetadata->GetSize();
+        const UINT64 freeSize = pBlock->m_pMetadata->GetSumFreeSize();
+        const UINT64 blockTaken = blockSize >= freeSize ? (blockSize - freeSize) : 0;
+        if (blockTaken <= minTakenBytes)
+        {
+            continue;
+        }
+        DetailedStatistics blockStats;
+        ClearDetailedStatistics(blockStats);
+        pBlock->m_pMetadata->AddDetailedStatistics(blockStats);
+        if (blockStats.UnusedRangeSizeMax > maxUnused)
+        {
+            maxUnused = blockStats.UnusedRangeSizeMax;
+        }
+    }
+    return maxUnused;
+}
+
 void BlockVector::AddDetailedStatistics(DetailedStatistics& inoutStats)
 {
     MutexLockRead lock(m_Mutex, m_hAllocator->UseMutex());
@@ -10753,6 +10788,22 @@ void Pool::CollectBlockUsage(void (*cb)(ID3D12Heap*, UINT64 taken, UINT64 size, 
     {
         m_Pimpl->GetBlockVector()->CollectBlockUsage(cb, ctx);
     }
+}
+
+// Copyright (C) 2026 Moriz Brasco (AMER) (GPL-3.0-or-later, Section 7(b)).
+UINT64 Pool::MaxUnusedRangeInDenserBlocks(UINT64 minTakenBytes)
+{
+    if (!m_Pimpl)
+    {
+        return 0;
+    }
+    BlockVector* const bv = m_Pimpl->GetBlockVector();
+    if (!bv)
+    {
+        return 0;
+    }
+    D3D12MA_DEBUG_GLOBAL_MUTEX_LOCK
+    return bv->MaxUnusedRangeInDenserBlocks(minTakenBytes);
 }
 
 void Pool::SetName(LPCWSTR Name)

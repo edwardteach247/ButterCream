@@ -63,7 +63,12 @@ pub(super) const STARTS: &[Start] = &[
         first: Some("LARP_PROMPTS"),
     },
     Start { key: "ds_triggers", store: Store::Menu, values: OFF_ON, first: Some("LARP_DS_TRIGGERS") },
-    Start { key: "perf_overlay", store: Store::Menu, values: OFF_ON, first: Some("LARP_PERF_OVERLAY") },
+    Start {
+        key: "perf_overlay",
+        store: Store::Menu,
+        values: &[("0", "menu.choice.off"), ("1", "Compact"), ("2", "Full")],
+        first: Some("LARP_PERF_OVERLAY"),
+    },
     Start {
         key: "panel_style",
         store: Store::Menu,
@@ -305,6 +310,97 @@ pub(super) const STARTS: &[Start] = &[
         values: OFF_ON,
         first: Some("LARP_PHONE_TOUCH"),
     },
+    Start { key: "dark_edges", store: Store::Menu, values: ON_OFF, first: Some("LARP_DARK_EDGES") },
+    Start { key: "depth_of_field", store: Store::Menu, values: ON_OFF, first: Some("LARP_DEPTH_OF_FIELD") },
+    Start { key: "no_aim_vignette", store: Store::Menu, values: OFF_ON, first: Some("LARP_NO_AIM_VIGNETTE") },
+    Start { key: "screenfx_vignette", store: Store::Menu, values: ON_OFF, first: Some("LARP_SCREENFX_VIGNETTE") },
+    Start { key: "screenfx_grain", store: Store::Menu, values: ON_OFF, first: Some("LARP_SCREENFX_GRAIN") },
+    Start { key: "screenfx_flares", store: Store::Menu, values: ON_OFF, first: Some("LARP_SCREENFX_FLARES") },
+    Start { key: "screenfx_ca", store: Store::Menu, values: ON_OFF, first: Some("LARP_SCREENFX_CA") },
+    Start {
+        key: "luma_sharpen",
+        store: Store::Menu,
+        values: &[("0", "menu.choice.off"), ("0.25", "0.25"), ("0.5", "0.50"), ("0.75", "0.75"), ("1", "1.00"), ("1.5", "1.50"), ("2", "2.00")],
+        first: Some("LARP_LUMASHARPEN"),
+    },
+    Start {
+        key: "vibrance",
+        store: Store::Menu,
+        values: &[("0", "menu.choice.off"), ("-0.5", "-0.50"), ("-0.25", "-0.25"), ("0.15", "+0.15"), ("0.25", "+0.25"), ("0.5", "+0.50"), ("0.75", "+0.75"), ("1", "+1.00")],
+        first: Some("LARP_VIBRANCE"),
+    },
+    Start { key: "vsync", store: Store::Menu, values: OFF_ON, first: Some("LARP_VSYNC") },
+    Start { key: "present_vsync", store: Store::Menu, values: OFF_ON, first: Some("LARP_PRESENT_VSYNC") },
+    Start { key: "no_tearing", store: Store::Menu, values: OFF_ON, first: Some("LARP_NO_TEARING") },
+    Start { key: "ds_speaker", store: Store::Menu, values: OFF_ON, first: Some("LARP_DS_SPEAKER") },
+    Start {
+        key: "ds_speaker_route",
+        store: Store::Menu,
+        values: &[("both", "Pad + Main"), ("pad_only", "Pad only"), ("main_only", "Main only")],
+        first: Some("LARP_DS_SPEAKER_ROUTE"),
+    },
+    Start { key: "ds_haptics", store: Store::Menu, values: ON_OFF, first: Some("LARP_DS_HAPTICS") },
+    Start { key: "ds_bt_haptics", store: Store::Menu, values: ON_OFF, first: Some("LARP_DS_BT_HAPTICS") },
+    Start {
+        key: "controls_mode",
+        store: Store::Menu,
+        values: &[("auto", "menu.choice.auto"), ("pad", "Controller"), ("mnk", "Mouse & KB")],
+        first: Some("LARP_CONTROLS"),
+    },
+    Start {
+        key: "dlss_rr_preset",
+        store: Store::Menu,
+        values: &[("default", "Default"), ("d", "Preset D"), ("e", "Preset E"), ("f", "Preset F")],
+        first: Some("LARP_DLSS_RR_PRESET"),
+    },
+    Start {
+        key: "dlss_rr_scale",
+        store: Store::Menu,
+        values: &[("auto", "menu.choice.auto"), ("0.5", "50%"), ("0.67", "67%"), ("0.75", "75%"), ("1", "100%")],
+        first: Some("LARP_DLSS_RR_SCALE"),
+    },
+    Start { key: "aniso_16", store: Store::Menu, values: OFF_ON, first: Some("LARP_ANISO_16") },
+    Start { key: "rain_fix", store: Store::Menu, values: OFF_ON, first: Some("LARP_RAIN_FIX") },
+    Start { key: "weather_fix", store: Store::Menu, values: OFF_ON, first: Some("LARP_WEATHER_FIX") },
+    Start { key: "frame_warp", store: Store::Menu, values: OFF_ON, first: Some("LARP_FRAME_WARP") },
+    Start {
+        key: "frame_warp_max_deg",
+        store: Store::Menu,
+        values: &[("6", "6°"), ("2", "2°"), ("4", "4°"), ("8", "8°"), ("12", "12°")],
+        first: Some("LARP_FRAME_WARP_MAX_DEG"),
+    },
+    Start { key: "no_letterbox", store: Store::Menu, values: OFF_ON, first: Some("LARP_NO_LETTERBOX") },
+    Start { key: "uw_map", store: Store::Menu, values: OFF_ON, first: Some("LARP_UW_MAP") },
+    Start { key: "gamepad_hide_cursor", store: Store::Menu, values: ON_OFF, first: Some("LARP_GAMEPAD_HIDE_CURSOR") },
+    Start {
+        key: "kb_throttle_ramp",
+        store: Store::Menu,
+        values: &[("0", "menu.choice.off"), ("smooth", "Smooth (160 ms)"), ("80", "80 ms"), ("160", "160 ms"), ("250", "250 ms"), ("400", "400 ms")],
+        first: Some("LARP_KB_THROTTLE_RAMP"),
+    },
+    Start { key: "mnk_enabled", store: Store::Menu, values: ON_OFF, first: Some("LARP_MNK") },
+    Start { key: "ds_wanted_lightbar", store: Store::Menu, values: OFF_ON, first: Some("LARP_DS_WANTED_LIGHTBAR") },
+    Start { key: "xbox_view_tap_hold", store: Store::Menu, values: OFF_ON, first: Some("LARP_XBOX_VIEW_TAP_HOLD") },
+    Start { key: "auto_sprint", store: Store::Menu, values: OFF_ON, first: Some("LARP_AUTO_SPRINT") },
+    Start {
+        key: "menu_key",
+        store: Store::Menu,
+        values: &[("f10", "F10"), ("f12", "F12"), ("home", "Home"), ("insert", "Insert"), ("end", "End"), ("pageup", "Page Up"), ("pagedown", "Page Down")],
+        first: Some("LARP_MENU_KEY"),
+    },
+    Start {
+        key: "panel_key",
+        store: Store::Menu,
+        values: &[("f9", "F9"), ("f12", "F12"), ("home", "Home"), ("insert", "Insert"), ("end", "End"), ("pageup", "Page Up"), ("pagedown", "Page Down")],
+        first: Some("LARP_PANEL_KEY"),
+    },
+    Start {
+        key: "menu_scale",
+        store: Store::Menu,
+        values: &[("100", "100%"), ("75", "75%"), ("85", "85%"), ("115", "115%"), ("125", "125%"), ("150", "150%")],
+        first: Some("LARP_MENU_SCALE"),
+    },
+    Start { key: "hide_pipeline_banner", store: Store::Menu, values: OFF_ON, first: Some("LARP_HIDE_PIPELINE_BANNER") },
 ];
 
 pub(super) fn start(key: &str) -> Option<usize> {
@@ -419,6 +515,12 @@ fn controls_value(key: &str) -> Option<String> {
         let (k, v) = t.split_once('=')?;
         k.trim().eq_ignore_ascii_case(key).then(|| v.trim().to_owned())
     })
+}
+
+/// Persists a `controls.ini` key for callers outside `settings/` (e.g., F8 `vehicle_auto_center`, `Q-0.7`).
+#[cfg(not(test))]
+pub(crate) fn persist_controls_value(key: &str, to: &str) -> std::io::Result<()> {
+    set_controls_value(key, to)
 }
 
 /// `key = to` in `controls.ini`, its other lines kept.
@@ -641,9 +743,76 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
         println!("settings       menu: {} -> {}", o.key, name(o.values[to].1));
         return;
     }
+    if o.key == "perf_overlay" {
+        let mode = value.parse::<u8>().unwrap_or(0).min(2);
+        larp_gpu::overlay::perf::set_mode(mode);
+        println!("settings       menu: perf_overlay -> {}", name(o.values[to].1));
+        return;
+    }
+    if o.key == "screenfx_vignette" {
+        crate::screenfx::set(crate::screenfx::Effect::Vignette, value == "0");
+        println!("settings       menu: screenfx_vignette -> {}", name(o.values[to].1));
+        return;
+    }
+    if o.key == "screenfx_grain" {
+        crate::screenfx::set(crate::screenfx::Effect::FilmGrain, value == "0");
+        println!("settings       menu: screenfx_grain -> {}", name(o.values[to].1));
+        return;
+    }
+    if o.key == "screenfx_flares" {
+        crate::screenfx::set(crate::screenfx::Effect::LensFlares, value == "0");
+        println!("settings       menu: screenfx_flares -> {}", name(o.values[to].1));
+        return;
+    }
+    if o.key == "screenfx_ca" {
+        crate::screenfx::set(crate::screenfx::Effect::ChromaticAberration, value == "0");
+        println!("settings       menu: screenfx_ca -> {}", name(o.values[to].1));
+        return;
+    }
+    if o.key == "ds_bt_haptics" {
+        crate::modules::gameinput::set_bt_haptics(value == "1");
+        println!("settings       menu: ds_bt_haptics -> {}", name(o.values[to].1));
+        return;
+    }
+    if o.key == "ds_wanted_lightbar" {
+        crate::modules::gameinput::set_wanted_lightbar(value == "1");
+        println!("settings       menu: ds_wanted_lightbar -> {}", name(o.values[to].1));
+        return;
+    }
+    if o.key == "xbox_view_tap_hold" {
+        crate::modules::gameinput::set_xbox_view_tap_hold(value == "1");
+        println!("settings       menu: xbox_view_tap_hold -> {}", name(o.values[to].1));
+        return;
+    }
+    if o.key == "auto_sprint" {
+        crate::modules::gameinput::padcfg::set_auto_sprint(value == "1");
+        println!("settings       menu: auto_sprint -> {}", name(o.values[to].1));
+        return;
+    }
+    if o.key == "menu_key" {
+        crate::modules::gameinput::set_menu_key(value);
+        println!("settings       menu: menu_key -> {}", name(o.values[to].1));
+        return;
+    }
+    if o.key == "panel_key" {
+        crate::modules::gameinput::set_panel_key(value);
+        println!("settings       menu: panel_key -> {}", name(o.values[to].1));
+        return;
+    }
+    if o.key == "menu_scale" {
+        super::look::set_menu_scale(value.parse::<f32>().unwrap_or(100.0) / 100.0);
+        println!("settings       menu: menu_scale -> {}", name(o.values[to].1));
+        return;
+    }
+    if o.key == "hide_pipeline_banner" {
+        larp_gpu::overlay::set_hide_pipeline_banner(value == "1");
+        println!("settings       menu: hide_pipeline_banner -> {}", name(o.values[to].1));
+        return;
+    }
     if o.key == "display_mode" {
-        // Also at once, as Alt+Enter does.
+        // Also at once, as Alt+Enter does, and refresh F10 painted size cleanly (`W22E-3`).
         let now = larp_gpu::set_borderless(value == "borderless");
+        super::look::force_refresh();
         println!("settings       menu: display_mode -> {}{}", name(o.values[to].1), if now { "" } else { " at the next start" });
         return;
     }

@@ -36,8 +36,8 @@
 //! pad and the television at once. The television's send is never left
 //! out: with the speaker off, not playing or not there, selector 6 goes to
 //! the television alone, as on a PS5 whose pad has no speaker.
-//! `LARP_DS_SPEAKER=0` turns off only the pad's speaker; the sounds stay on
-//! the television.
+//! `LARP_DS_SPEAKER=1` turns on the pad's speaker (default OFF since Wave 22 `W22E-4`);
+//! otherwise selector 6 stays on the television.
 
 use std::collections::VecDeque;
 use std::sync::Mutex;
@@ -129,6 +129,54 @@ pub(super) fn bt_speaker_opus_0x35_frame(
     let crc = super::crc32(&[&[0xa2], &r[..BT_SPEAKER_CRC_AT]]);
     r[BT_SPEAKER_CRC_AT..].copy_from_slice(&crc.to_le_bytes());
     Some(r)
+}
+
+/// Bluetooth DualSense Opus speaker framing (`0x36`, 200 B CBR 48 kHz Opus payload,
+/// IEEE CRC-32 seeded with `0xA2`; `W23A-12(d)` / `Q-0.3`).
+pub(super) const BT_SPEAKER_0X36_REPORT_ID: u8 = 0x36;
+pub(super) const BT_SPEAKER_0X36_OPUS_BYTES: usize = 200;
+pub(super) const BT_SPEAKER_0X36_REPORT_LEN: usize = 262;
+const BT_SPEAKER_0X36_CRC_AT: usize = BT_SPEAKER_0X36_REPORT_LEN - 4;
+/// 48 kHz mono 20 ms Opus frame size for CBR 200 B (`80 kbps`) speaker packets.
+pub(super) const BT_SPEAKER_OPUS_FRAME_SAMPLES: usize = 960;
+
+/// Encodes one mono 48 kHz PCM frame (`960` samples = 20 ms) into a fixed 200-byte CBR Opus
+/// payload using `opus_pure::OpusEncoder`, zero-padding shorter packets or rejecting oversized output.
+pub(super) fn encode_bt_speaker_opus_200b(
+    encoder: &mut opus_pure::OpusEncoder,
+    pcm_mono: &[f32; BT_SPEAKER_OPUS_FRAME_SAMPLES],
+) -> Option<[u8; BT_SPEAKER_0X36_OPUS_BYTES]> {
+    let mut raw = [0u8; BT_SPEAKER_0X36_OPUS_BYTES];
+    let written = encoder.encode(pcm_mono, BT_SPEAKER_OPUS_FRAME_SAMPLES, &mut raw).ok()?;
+    if written == 0 || written > BT_SPEAKER_0X36_OPUS_BYTES {
+        return None;
+    }
+    Some(raw)
+}
+
+/// Frames a 200-byte CBR 48 kHz Opus speaker packet into a Bluetooth DualSense HID `0x36`
+/// output report with 4-bit sequence, packet counter, and IEEE CRC-32 seeded with `0xA2`.
+pub(super) fn bt_speaker_opus_0x36_frame(
+    seq: u8,
+    counter: u8,
+    opus_cbr_200: &[u8; BT_SPEAKER_0X36_OPUS_BYTES],
+) -> [u8; BT_SPEAKER_0X36_REPORT_LEN] {
+    let mut r = [0u8; BT_SPEAKER_0X36_REPORT_LEN];
+    r[0] = BT_SPEAKER_0X36_REPORT_ID;
+    r[1] = (seq & 0x0f) << 4;
+    // Packet 0x11 (sized, 7 bytes): audio path enabled, speaker preamp active.
+    r[2] = 0x80 | 0x11;
+    r[3] = 7;
+    r[4] = 0xfe;
+    r[9] = SPEAKER_PREAMP;
+    r[10] = counter;
+    // Packet 0x16 (sized 200 B CBR Opus speaker payload).
+    r[11] = 0x80 | 0x16;
+    r[12] = BT_SPEAKER_0X36_OPUS_BYTES as u8;
+    r[13..13 + BT_SPEAKER_0X36_OPUS_BYTES].copy_from_slice(opus_cbr_200);
+    let crc = super::crc32(&[&[0xa2], &r[..BT_SPEAKER_0X36_CRC_AT]]);
+    r[BT_SPEAKER_0X36_CRC_AT..].copy_from_slice(&crc.to_le_bytes());
+    r
 }
 
 /// Applies 0-enum LED enable flag on Bluetooth `0x31` effect blocks whenever the
@@ -334,9 +382,17 @@ fn off_word(raw: &str) -> bool {
     matches!(raw.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
 }
 
-/// `LARP_DS_SPEAKER=0` leaves the speaker out.
+fn on_word(raw: &str) -> bool {
+    matches!(raw.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
+}
+
+/// `LARP_DS_SPEAKER` defaults **OFF** (`W22E-4`, `20-tequila d598e58d`); set `1`/`on`/`true` to enable.
+fn enabled_from_env(raw: Option<&str>) -> bool {
+    raw.is_some_and(on_word)
+}
+
 fn enabled() -> bool {
-    std::env::var("LARP_DS_SPEAKER").map_or(true, |v| !off_word(&v))
+    enabled_from_env(std::env::var("LARP_DS_SPEAKER").ok().as_deref())
 }
 
 /// `LARP_DS_POLICE_RADIO=0` leaves police radio on the main TV output.
@@ -362,7 +418,7 @@ fn speaker_gain_from_text(raw: Option<&str>) -> f32 {
 /// code runs yet.
 pub(super) unsafe fn install(base: usize) -> Result<(), String> {
     if !enabled() {
-        return Err("off (LARP_DS_SPEAKER=0); selector 6 stays on the television".into());
+        return Err("off (default OFF; set LARP_DS_SPEAKER=1 to enable); selector 6 stays on the television".into());
     }
     // All or none: every site is compared before any is written.
     let sites: [(usize, &[u8]); 6] = [
@@ -1094,6 +1150,27 @@ mod tests {
         block[1] = 0x04;
         apply_bt_zero_enum_led(&mut block);
         assert_eq!(block[BT_LED_ENABLE_OFFSET], BT_LED_ENABLE_IMMEDIATE);
+    }
+
+    #[test]
+    fn speaker_defaults_off_and_bt_0x36_opus_200b_cbr_frame_has_valid_crc() {
+        assert!(!enabled_from_env(None));
+        assert!(!enabled_from_env(Some("0")));
+        assert!(!enabled_from_env(Some("off")));
+        assert!(enabled_from_env(Some("1")));
+        assert!(enabled_from_env(Some("on")));
+
+        let mut enc = opus_pure::OpusEncoder::new(48_000, 1, opus_pure::Application::Audio)
+            .expect("opus encoder");
+        let pcm = [0.0f32; BT_SPEAKER_OPUS_FRAME_SAMPLES];
+        let payload = encode_bt_speaker_opus_200b(&mut enc, &pcm).expect("200B CBR packet");
+        let frame = bt_speaker_opus_0x36_frame(3, 17, &payload);
+        assert_eq!(frame[0], BT_SPEAKER_0X36_REPORT_ID);
+        assert_eq!(frame[1], 0x30);
+        assert_eq!((frame[11], frame[12]), (0x96, BT_SPEAKER_0X36_OPUS_BYTES as u8));
+        assert_eq!(&frame[13..13 + BT_SPEAKER_0X36_OPUS_BYTES], &payload);
+        let expected_crc = super::super::crc32(&[&[0xa2], &frame[..BT_SPEAKER_0X36_CRC_AT]]);
+        assert_eq!(u32::from_le_bytes(frame[BT_SPEAKER_0X36_CRC_AT..].try_into().unwrap()), expected_crc);
     }
 
     #[test]

@@ -4839,6 +4839,82 @@ fn skodar_hudless_ring_len(own_mb: u32, generated_count: u32) -> usize {
     }
 }
 
+/// Clean-room FG camera-cut detector (`W23A-12(b)`): triggers reset when
+/// camera displacement or rotation exceeds frame-interpolation continuity bounds
+/// or any matrix element becomes non-finite.
+#[inline]
+pub(crate) fn is_camera_cut(prev_pos: [f32; 3], cur_pos: [f32; 3], prev_fwd: [f32; 3], cur_fwd: [f32; 3]) -> bool {
+    let mut dist2 = 0.0f32;
+    let mut dot = 0.0f32;
+    for i in 0..3 {
+        let d = cur_pos[i] - prev_pos[i];
+        dist2 += d * d;
+        dot += prev_fwd[i] * cur_fwd[i];
+    }
+    !dist2.is_finite() || !dot.is_finite() || dist2 > 25.0 || dot < 0.7
+}
+
+/// Carries a pending reset forward across skipped frames until an evaluation consumes it.
+#[inline]
+pub(crate) const fn kept_reset(pending: bool, title_reset: bool) -> bool {
+    pending || title_reset
+}
+
+/// Replaces non-finite or runaway sub-pixel jitter with `0.0` so FG keeps
+/// running cleanly instead of dropping frames on transient camera spikes.
+#[inline]
+pub(crate) fn sanitize_fg_jitter(jitter: [f32; 2]) -> [f32; 2] {
+    jitter.map(|v| if v.is_finite() && v.abs() <= 2.0 { v } else { 0.0 })
+}
+
+/// Tracks per-slot quarantine when two hudless textures are claimed inside one
+/// present (`W23A-12(a)`, ref `02-larpcity 3ba44182c #1534`, `GPL-3.0-or-later`).
+struct SkodarSlotQuarantine {
+    busy_until: Vec<u64>,
+    pending_slot: Option<usize>,
+}
+
+impl SkodarSlotQuarantine {
+    const QUARANTINED: u64 = u64::MAX;
+
+    fn reset(&mut self, len: usize) {
+        self.busy_until.clear();
+        self.busy_until.resize(len, 0);
+        self.pending_slot = None;
+    }
+
+    fn hold_pending_slot(&mut self) {
+        if let Some(prev) = self.pending_slot.take()
+            && let Some(slot) = self.busy_until.get_mut(prev)
+        {
+            *slot = Self::QUARANTINED;
+        }
+    }
+
+    fn claim(&mut self, idx: usize) {
+        self.hold_pending_slot();
+        self.pending_slot = Some(idx);
+    }
+
+    fn finish_signal(&mut self, fence: u64) {
+        if let Some(idx) = self.pending_slot.take()
+            && let Some(slot) = self.busy_until.get_mut(idx)
+        {
+            *slot = fence;
+        }
+        for slot in &mut self.busy_until {
+            if *slot == Self::QUARANTINED {
+                *slot = fence;
+            }
+        }
+    }
+}
+
+static SKODAR_QUARANTINE: Mutex<SkodarSlotQuarantine> = Mutex::new(SkodarSlotQuarantine {
+    busy_until: Vec::new(),
+    pending_slot: None,
+});
+
 fn skodar_hudless_texture(window: [u32; 2], format: DXGI_FORMAT) -> Option<ID3D12Resource> {
     let want_len = skodar_hudless_ring_len(crate::vendor::own_mb(), asked());
     let mut slot = held(&SKODAR_HUDLESS);
@@ -4847,6 +4923,8 @@ fn skodar_hudless_texture(window: [u32; 2], format: DXGI_FORMAT) -> Option<ID3D1
         None => true,
     };
     if recreate {
+        let mut q = held(&SKODAR_QUARANTINE);
+        q.hold_pending_slot();
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
             Width: u64::from(window[0]),
@@ -4860,11 +4938,13 @@ fn skodar_hudless_texture(window: [u32; 2], format: DXGI_FORMAT) -> Option<ID3D1
             ..Default::default()
         };
         let made = (0..want_len).map(|_| texture(&desc, PICTURE_REST)).collect::<Option<Vec<_>>>()?;
+        q.reset(made.len());
         *slot = Some((made, 0, window, format.0));
     }
     let (textures, next, _, _) = slot.as_mut()?;
     let at = *next % textures.len();
     *next = at + 1;
+    held(&SKODAR_QUARANTINE).claim(at);
     Some(textures[at].clone())
 }
 
@@ -4953,6 +5033,7 @@ fn skodar_hudless(
         }
     });
     p.retire(Box::new((target.clone(), copy.cloned())));
+    held(&SKODAR_QUARANTINE).finish_signal(p.sent);
     (ran && drawn).then_some(target)
 }
 
@@ -5881,10 +5962,11 @@ fn streamline_frame(inputs: Inputs) -> Option<ForStreamline> {
         MISSING_INPUT.store(2, Relaxed);
         return None;
     }
-    if !inputs.jitter.iter().chain(&inputs.vectors_scale).all(|v| v.is_finite()) {
+    if !inputs.vectors_scale.iter().all(|v| v.is_finite()) {
         MISSING_INPUT.store(3, Relaxed);
         return None;
     }
+    let jitter = sanitize_fg_jitter(inputs.jitter);
     let recorded = inputs.camera.as_ref().and_then(|camera| View::of(camera, &inputs));
     let camera = recorded.is_some();
     let Some(view) = recorded.or_else(|| View::projection_only(&inputs)) else {
@@ -5898,6 +5980,9 @@ fn streamline_frame(inputs: Inputs) -> Option<ForStreamline> {
     let earlier = earlier_slot
         .filter(|(_, was, prev_gen)| *was == camera && *prev_gen == inputs.generation)
         .map(|(v, _, _)| v);
+    let pos = |v: &View| [v.to_world[3][0] as f32, v.to_world[3][1] as f32, v.to_world[3][2] as f32];
+    let fwd = |v: &View| [v.to_world[2][0] as f32, v.to_world[2][1] as f32, v.to_world[2][2] as f32];
+    let cut = earlier.is_some_and(|prev| is_camera_cut(pos(&prev), pos(&view), fwd(&prev), fwd(&view)));
     *earlier_slot = Some((view, camera, inputs.generation));
     drop(earlier_slot);
     TITLE_FRAMES.fetch_add(1, Relaxed);
@@ -5909,9 +5994,9 @@ fn streamline_frame(inputs: Inputs) -> Option<ForStreamline> {
         camera,
         view,
         earlier: earlier.unwrap_or(view),
-        jitter: inputs.jitter,
+        jitter,
         vectors_scale: inputs.vectors_scale,
-        reset: inputs.reset || earlier.is_none() || gap,
+        reset: kept_reset(earlier.is_none() || gap || cut, inputs.reset),
         depth_inverted: inputs.depth_inverted,
         vectors_jittered: inputs.vectors_jittered,
         keep: Box::new(inputs.copies.clone()),
@@ -6632,6 +6717,25 @@ mod fg_mv_and_generation_tests {
         assert_eq!(super::skodar_hudless_ring_len(8151, 5), 6);
         assert_eq!(super::skodar_hudless_ring_len(12288, 1), 6);
         assert_eq!(super::skodar_hudless_ring_len(0, 1), 6);
+    }
+
+    #[test]
+    fn skodar_dual_slot_quarantine_and_camera_cut_jitter_helpers() {
+        let mut q = super::SkodarSlotQuarantine { busy_until: Vec::new(), pending_slot: None };
+        q.reset(4);
+        q.claim(0);
+        q.claim(1);
+        assert_eq!(q.busy_until[0], super::SkodarSlotQuarantine::QUARANTINED);
+        q.finish_signal(42);
+        assert_eq!(q.busy_until[0], 42);
+        assert_eq!(q.busy_until[1], 42);
+        assert!(!super::is_camera_cut([0.0; 3], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0]));
+        assert!(super::is_camera_cut([0.0; 3], [10.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0]));
+        assert!(super::is_camera_cut([0.0; 3], [0.0; 3], [0.0, 0.0, 1.0], [0.0, 0.0, -1.0]));
+        assert!(super::kept_reset(true, false));
+        assert!(!super::kept_reset(false, false));
+        assert_eq!(super::sanitize_fg_jitter([0.25, f32::NAN]), [0.25, 0.0]);
+        assert_eq!(super::sanitize_fg_jitter([9.0, -0.5]), [0.0, -0.5]);
     }
 
     #[test]

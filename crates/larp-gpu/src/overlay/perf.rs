@@ -618,7 +618,7 @@ fn toggles() -> u32 {
     let init = match std::env::var("LARP_PERF_OVERLAY") {
         Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
             "" | "0" | "off" | "false" => 0,
-            "simple" | "compact" => 1,
+            "1" | "simple" | "compact" => 1,
             _ => 2,
         },
         Err(_) => 0,
@@ -810,6 +810,22 @@ pub fn toggle() {
     if next == 0 && !ADVISOR.load(Ordering::Acquire) {
         super::hide_corner();
     }
+}
+
+/// Sets F9 performance panel mode directly (`0` = Off, `1` = Compact, `2` = Full; `Q-0.7`).
+pub fn set_mode(new_mode: u8) {
+    let clamped = u32::from(new_mode.min(2));
+    let _sampler = sampler::lock();
+    TOGGLES.store(clamped, Ordering::Release);
+    super::painted::sized(size());
+    if clamped == 0 && !ADVISOR.load(Ordering::Acquire) {
+        super::hide_corner();
+    }
+}
+
+/// Returns the current F9 overlay mode (`0` = Off, `1` = Compact, `2` = Full).
+pub fn current_mode() -> u8 {
+    mode() as u8
 }
 
 /// Toggles the F2 Live Bottleneck Advisor overlay.

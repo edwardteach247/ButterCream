@@ -34,9 +34,10 @@ pub(super) struct Snapshot {
     pub(super) counted: bool,
     /// Recent frame times in milliseconds (oldest first) for the live frame-time graph.
     pub(super) frame_times: Vec<f32>,
-    /// GPU utilization % (`0..=100`, host meter or NVML fallback) and process CPU utilization %.
+    /// GPU utilization % (`0..=100`, host meter or NVML fallback), process CPU %, and whole-PC CPU %.
     pub(super) gpu_util_pct: Option<f32>,
     pub(super) cpu_util_pct: Option<f32>,
+    pub(super) sys_cpu_pct: Option<f32>,
     /// Latest GPU edge and hotspot temperatures in °C (when telemetry is available).
     pub(super) gpu_edge_c: Option<i32>,
     pub(super) gpu_hotspot_c: Option<i32>,
@@ -227,6 +228,44 @@ pub(super) fn frametime_ceiling_ms(samples: &[f32]) -> f32 {
     }
 }
 
+/// Computes a concise `Limiter:` badge (`CAP`, `GPU`, `CPU`, or `BAL`) using Whipped ButterCream tokens (`Q-1.3`).
+pub(super) fn limiter_badge(
+    fps: f64,
+    gpu_util_pct: Option<f32>,
+    pal: &OverlayPalette,
+) -> Option<(&'static str, [u8; 3])> {
+    let cap = crate::framecap::cap_fps();
+    if cap > 0.0 && fps >= cap * 0.95 {
+        return Some(("CAP", pal.ok));
+    }
+    let gpu = gpu_util_pct?;
+    if !gpu.is_finite() || gpu <= 0.0 {
+        return None;
+    }
+    if gpu >= 90.0 {
+        Some(("GPU", pal.danger))
+    } else if gpu <= 65.0 {
+        Some(("CPU", pal.accent))
+    } else {
+        Some(("BAL", pal.warn))
+    }
+}
+
+/// Computes the hitch threshold (`max(33.3 ms, 2.5 * median)`), returning `None` when fewer than 4 samples exist.
+pub(super) fn hitch_threshold_ms(samples: &[f32]) -> Option<f32> {
+    let mut valid: Vec<f32> = samples
+        .iter()
+        .copied()
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .collect();
+    if valid.len() < 4 {
+        return None;
+    }
+    valid.sort_by(f32::total_cmp);
+    let median = valid[valid.len() / 2];
+    Some(FT_30_FPS_MS.max(median * 2.5))
+}
+
 /// Draws a modern anti-aliased frame-time area bar graph colored strictly by FPS thresholds:
 /// green (`>= 30 FPS`), yellow (`15..30 FPS`), red (`< 15 FPS`).
 #[allow(clippy::too_many_arguments)]
@@ -287,6 +326,7 @@ pub(super) fn draw_frametime_graph(
         let bar_w = (slot_w - bar_gap).max(1.0).round() as i32;
         let start_col = max_bars - count;
         let cap_h = (1.5 * k).round().max(1.0) as i32;
+        let hitch_ms = hitch_threshold_ms(slice);
         for (idx, &ms) in slice.iter().enumerate() {
             if !ms.is_finite() || ms <= 0.0 {
                 continue;
@@ -300,6 +340,13 @@ pub(super) fn draw_frametime_graph(
             // Soft translucent body + crisp saturated top crest line for MangoHud/CapFrameX clarity.
             c.fill_rect(bx, by, bar_w, bh, col, 0.42);
             c.fill_rect(bx, by, bar_w, cap_h.min(bh), col, 0.96);
+            if hitch_ms.is_some_and(|t| ms >= t) {
+                // Berry Rose hitch dot marks spikes >= max(33.3 ms, 2.5x median) (`Q-1.3`).
+                let dot_x = bx as f32 + bar_w as f32 * 0.5;
+                let dot_r = (1.6 * k).max(1.2);
+                let dot_y = (by as f32 - dot_r - 1.0).max(gy0 + dot_r);
+                c.fill_circle(dot_x, dot_y, dot_r, pal.accent_2, 0.96);
+            }
             if clipped {
                 // Bright red cap tick marking a spike above the vertical ceiling.
                 c.fill_rect(bx, gy0.round() as i32, bar_w, (2.0 * k).round().max(1.0) as i32, pal.danger, 1.0);
@@ -380,5 +427,17 @@ mod tests {
         assert_eq!(load_color(90.0, &pal), pal.warn);
         assert_eq!(load_color(90.1, &pal), pal.danger);
         assert_eq!(load_color(99.0, &pal), pal.danger);
+    }
+
+    #[test]
+    fn hitch_threshold_and_limiter_badge_use_buttercream_tokens() {
+        let pal = OverlayPalette::BUTTERCREAM;
+        assert_eq!(hitch_threshold_ms(&[16.0, 16.0, 16.0]), None);
+        let t = hitch_threshold_ms(&[16.0, 16.0, 16.5, 16.0, 55.0]).unwrap();
+        assert!((t - 40.0).abs() < 0.01, "expected 2.5x median = 40 ms, got {t}");
+        assert_eq!(limiter_badge(60.0, Some(95.0), &pal), Some(("GPU", pal.danger)));
+        assert_eq!(limiter_badge(60.0, Some(50.0), &pal), Some(("CPU", pal.accent)));
+        assert_eq!(limiter_badge(60.0, Some(75.0), &pal), Some(("BAL", pal.warn)));
+        assert_eq!(limiter_badge(60.0, None, &pal), None);
     }
 }

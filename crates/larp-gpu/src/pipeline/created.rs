@@ -482,6 +482,69 @@ fn open_at(path: &Path, whole: u64) -> io::Result<File> {
 /// Windows) and truncates back to `end` if `write_all`/`sync_data` fails partway,
 /// preventing half-written entries from corrupting subsequent reads (`113-build-z3r0`
 /// `6e2f3a6`/`1a29dd7`).
+fn spawn_shader_resolve_scoped(
+    jobs: &[(&'static str, &ShaderIdxEntry)],
+    chunk_size: usize,
+    bytes: &[u8],
+    backing_path: Option<&Path>,
+    cached_rules: &crate::host::FastMap<[u8; 32], [u8; 32]>,
+    mut allow_spawn: impl FnMut(usize) -> bool,
+) -> Option<Vec<(Vec<((&'static str, u64), Arc<Shader>)>, Vec<([u8; 32], [u8; 32])>, u64)>> {
+    let chunks: Vec<&[(&'static str, &ShaderIdxEntry)]> = jobs.chunks(chunk_size).collect();
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(chunks.len());
+        for (i, chunk) in chunks.into_iter().enumerate() {
+            if !allow_spawn(i) {
+                tracing::warn!(worker = i, "shader catalog: worker start refused; falling back to sequential resolve");
+                return None;
+            }
+            let spawned = std::thread::Builder::new()
+                .name(format!("larp-shidx-{i}"))
+                .spawn_scoped(scope, move || {
+                    let backing_arc = backing_path.map(Arc::from);
+                    let mut local = Vec::with_capacity(chunk.len());
+                    let mut local_new = Vec::new();
+                    let mut local_hits = 0u64;
+                    for &(stage, entry) in chunk {
+                        let start = entry.offset as usize;
+                        let end = start + entry.len as usize;
+                        let container = &bytes[start..end];
+                        let backing = backing_arc.as_ref().map(|p| (Arc::clone(p), entry.offset));
+                        let known_cull = (stage == "pixel").then_some(entry.is_cull_pixel());
+                        let shader = super::shader_hashed_backed_with_cull(
+                            stage,
+                            container,
+                            blake3::Hash::from_bytes(entry.full_blake3),
+                            backing,
+                            known_cull,
+                        );
+                        if let Some(&emit_rules) = cached_rules.get(&entry.full_blake3) {
+                            let _ = shader.seed_emit_rules_hash(emit_rules);
+                            local_hits += 1;
+                        } else {
+                            let emit_rules = shader.compute_and_seed_emit_rules_hash();
+                            local_new.push((entry.full_blake3, emit_rules));
+                        }
+                        local.push(((stage, entry.short_hash), shader));
+                    }
+                    (local, local_new, local_hits)
+                });
+            match spawned {
+                Ok(h) => handles.push(h),
+                Err(error) => {
+                    tracing::warn!(worker = i, %error, "shader catalog: spawn_scoped refused; falling back to sequential resolve");
+                    return None;
+                }
+            }
+        }
+        let mut out = Vec::with_capacity(handles.len());
+        for h in handles {
+            out.push(h.join().ok()?);
+        }
+        Some(out)
+    })
+}
+
 fn append_lines_checked(path: &Path, text: &str, sync: bool) -> io::Result<()> {
     let mut opts = OpenOptions::new();
     // Do not use `.append(true)`: Windows refuses `set_len` rollback on append handles.
@@ -1513,49 +1576,48 @@ fn resolve_shader_idx_parallel_with_rules(
     } else {
         let chunk_size = jobs.len().div_ceil(n_threads);
         let cached_ref = &cached_rules;
-        let parts: Vec<(Vec<((&'static str, u64), Arc<Shader>)>, Vec<([u8; 32], [u8; 32])>, u64)> =
-            std::thread::scope(|scope| {
-                let mut handles = Vec::with_capacity(n_threads);
-                for chunk in jobs.chunks(chunk_size) {
-                    let backing_ref = backing_path.as_deref();
-                    handles.push(scope.spawn(move || {
-                        let backing_arc = backing_ref.map(Arc::from);
-                        let mut local = Vec::with_capacity(chunk.len());
-                        let mut local_new = Vec::new();
-                        let mut local_hits = 0u64;
-                        for &(stage, entry) in chunk {
-                            let start = entry.offset as usize;
-                            let end = start + entry.len as usize;
-                            let container = &bytes[start..end];
-                            let backing = backing_arc.as_ref().map(|p| (Arc::clone(p), entry.offset));
-                            let known_cull = (stage == "pixel").then_some(entry.is_cull_pixel());
-                            let shader = super::shader_hashed_backed_with_cull(
-                                stage,
-                                container,
-                                blake3::Hash::from_bytes(entry.full_blake3),
-                                backing,
-                                known_cull,
-                            );
-                            if let Some(&emit_rules) = cached_ref.get(&entry.full_blake3) {
-                                let _ = shader.seed_emit_rules_hash(emit_rules);
-                                local_hits += 1;
-                            } else {
-                                let emit_rules = shader.compute_and_seed_emit_rules_hash();
-                                local_new.push((entry.full_blake3, emit_rules));
-                            }
-                            local.push(((stage, entry.short_hash), shader));
-                        }
-                        (local, local_new, local_hits)
-                    }));
+        let parts = spawn_shader_resolve_scoped(
+            &jobs,
+            chunk_size,
+            bytes,
+            backing_path.as_deref(),
+            cached_ref,
+            |_| true,
+        );
+        if let Some(parts) = parts {
+            for (batch, added, hits) in parts {
+                rules_hits += hits;
+                rules_misses += added.len() as u64;
+                new_rules.extend(added);
+                for (key, shader) in batch {
+                    resolved.insert(key, shader);
                 }
-                handles.into_iter().filter_map(|h| h.join().ok()).collect()
-            });
-        for (batch, added, hits) in parts {
-            rules_hits += hits;
-            rules_misses += added.len() as u64;
-            new_rules.extend(added);
-            for (key, shader) in batch {
-                resolved.insert(key, shader);
+            }
+        } else {
+            // Fallible `Builder::spawn_scoped` (`W23A-9(b)`, ref `02-larpcity 89d31c823 #1493`):
+            // if the OS refuses any worker thread, re-run sequentially instead of panicking.
+            for (stage, entry) in jobs {
+                let start = entry.offset as usize;
+                let end = start + entry.len as usize;
+                let container = &bytes[start..end];
+                let backing = backing_path.as_ref().map(|p| (Arc::clone(p), entry.offset));
+                let known_cull = (stage == "pixel").then_some(entry.is_cull_pixel());
+                let shader = super::shader_hashed_backed_with_cull(
+                    stage,
+                    container,
+                    blake3::Hash::from_bytes(entry.full_blake3),
+                    backing,
+                    known_cull,
+                );
+                if let Some(&emit_rules) = cached_rules.get(&entry.full_blake3) {
+                    let _ = shader.seed_emit_rules_hash(emit_rules);
+                    rules_hits += 1;
+                } else {
+                    let emit_rules = shader.compute_and_seed_emit_rules_hash();
+                    new_rules.push((entry.full_blake3, emit_rules));
+                    rules_misses += 1;
+                }
+                resolved.insert((stage, entry.short_hash), shader);
             }
         }
     }
@@ -2575,5 +2637,28 @@ mod tests {
 
         append_lines_checked(&path, "cccc\n", false).unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "aaaa\ncccc\n");
+    }
+
+    #[test]
+    fn shader_catalog_spawn_scoped_failure_returns_none_for_sequential_fallback() {
+        let entry = ShaderIdxEntry {
+            short_hash: 1,
+            full_blake3: [0u8; 32],
+            offset: 0,
+            len: 0,
+            flags: 0,
+        };
+        let jobs = [("compute", &entry); 4];
+        let rules = crate::host::FastMap::default();
+        for fail_at in 0..4 {
+            let mut attempts = 0usize;
+            let res = spawn_shader_resolve_scoped(&jobs, 1, &[], None, &rules, |i| {
+                assert_eq!(i, attempts);
+                attempts += 1;
+                i != fail_at
+            });
+            assert!(res.is_none(), "fail_at={fail_at} must return None cleanly");
+            assert_eq!(attempts, fail_at + 1);
+        }
     }
 }

@@ -13,8 +13,8 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_RESOURCE_STATES, ID3D12CommandQueue, ID3D12Device, ID3D12GraphicsCommandList,
-    ID3D12Resource,
+    D3D12_RESOURCE_STATES, D3D12_VIEWPORT, ID3D12CommandQueue, ID3D12Device,
+    ID3D12GraphicsCommandList, ID3D12Resource,
 };
 use windows::Win32::Graphics::Dxgi::{
     DXGI_SWAP_CHAIN_DESC1, IDXGIFactory2, IDXGISwapChain3, IDXGISwapChain4,
@@ -34,6 +34,7 @@ const INIT_JITTERED_MV: u32 = 1 << 4;
 const RES_HUDLESS_COLOR: u32 = 0;
 const RES_DEPTH: u32 = 1;
 const RES_MOTION_VECTOR: u32 = 2;
+const RES_BACK_BUFFER: u32 = 4;
 const RV_ONLY_NOW: u32 = 1;
 /// Auto UI composition mode (`51-larp-battlemage f49af38`).
 const UI_MODE_AUTO: u32 = 0;
@@ -1264,6 +1265,21 @@ fn sleep(
     running
 }
 
+/// Maps an optional letterbox/pillarbox aspect viewport to a clamped integer
+/// `(base, size)` rectangle inside `extent` for XeSS-FG color/backbuffer tagging.
+fn content_rect(viewport: Option<D3D12_VIEWPORT>, extent: [u32; 2]) -> ([u32; 2], [u32; 2]) {
+    let Some(vp) = viewport else {
+        return ([0, 0], extent);
+    };
+    let bx = (vp.TopLeftX.round().max(0.0) as u32).min(extent[0].saturating_sub(1));
+    let by = (vp.TopLeftY.round().max(0.0) as u32).min(extent[1].saturating_sub(1));
+    let max_w = extent[0].saturating_sub(bx).max(1);
+    let max_h = extent[1].saturating_sub(by).max(1);
+    let w = (vp.Width.round().max(1.0) as u32).min(max_w);
+    let h = (vp.Height.round().max(1.0) as u32).min(max_h);
+    ([bx, by], [w, h])
+}
+
 #[must_use]
 pub(crate) fn tag(
     list: &ID3D12GraphicsCommandList,
@@ -1382,11 +1398,14 @@ pub(crate) fn tag(
         set_enabled(api, r, false);
         return None;
     }
-    let tag_res = |kind: u32, res: &ID3D12Resource, size: [u32; 2], state: D3D12_RESOURCE_STATES| ResourceData {
+    let tag_res = |kind: u32,
+                   res: &ID3D12Resource,
+                   (base, rect_size): ([u32; 2], [u32; 2]),
+                   state: D3D12_RESOURCE_STATES| ResourceData {
         kind,
         validity: RV_ONLY_NOW,
-        base: [0, 0],
-        size,
+        base,
+        size: rect_size,
         resource: res.as_raw(),
         incoming_state: state.0,
     };
@@ -1417,6 +1436,8 @@ pub(crate) fn tag(
         frame_render_time: frame_ms,
     };
     let raw = list.as_raw();
+    let bars = crate::planes::aspect_viewport(size);
+    let picture = content_rect(bars, size);
     // SAFETY: live XeFG context, open list, live resources held by caller via `CopyLease`.
     // Note: `RES_DEPTH` MUST receive `input.render` (depth resolution), never `input.vectors_size`.
     let code = unsafe {
@@ -1424,14 +1445,14 @@ pub(crate) fn tag(
             r.fg,
             raw,
             id,
-            &tag_res(RES_DEPTH, &input.depth, input.render, rest),
+            &tag_res(RES_DEPTH, &input.depth, ([0, 0], input.render), rest),
         );
         if code == SUCCESS {
             code = (api.tag_resource)(
                 r.fg,
                 raw,
                 id,
-                &tag_res(RES_MOTION_VECTOR, &input.vectors, input.vectors_size, rest),
+                &tag_res(RES_MOTION_VECTOR, &input.vectors, ([0, 0], input.vectors_size), rest),
             );
         }
         if code == SUCCESS && r.ui_mode != UI_MODE_NONE {
@@ -1439,7 +1460,15 @@ pub(crate) fn tag(
                 r.fg,
                 raw,
                 id,
-                &tag_res(RES_HUDLESS_COLOR, hudless, size, hudless_state),
+                &tag_res(RES_HUDLESS_COLOR, hudless, picture, hudless_state),
+            );
+        }
+        if code == SUCCESS && bars.is_some() {
+            code = (api.tag_resource)(
+                r.fg,
+                raw,
+                id,
+                &tag_res(RES_BACK_BUFFER, hudless, picture, hudless_state),
             );
         }
         if code == SUCCESS {
@@ -1865,5 +1894,40 @@ mod tests {
             assert!(!run.presented(2, 4));
         }
         assert!(run.presented(2, 4));
+    }
+
+    #[test]
+    fn content_rect_tracks_16_10_and_21_9_and_clamps_bounds() {
+        assert_eq!(content_rect(None, [1920, 1080]), ([0, 0], [1920, 1080]));
+        // 16:9 content inside 2560x1600 (16:10): letterboxed horizontally full width, inset vertically.
+        let vp_16_10 = D3D12_VIEWPORT {
+            TopLeftX: 0.0,
+            TopLeftY: 80.0,
+            Width: 2560.0,
+            Height: 1440.0,
+            MinDepth: 0.0,
+            MaxDepth: 1.0,
+        };
+        assert_eq!(content_rect(Some(vp_16_10), [2560, 1600]), ([0, 80], [2560, 1440]));
+        // 16:9 content inside 3440x1440 (21:9): pillarboxed horizontally, full height.
+        let vp_21_9 = D3D12_VIEWPORT {
+            TopLeftX: 440.0,
+            TopLeftY: 0.0,
+            Width: 2560.0,
+            Height: 1440.0,
+            MinDepth: 0.0,
+            MaxDepth: 1.0,
+        };
+        assert_eq!(content_rect(Some(vp_21_9), [3440, 1440]), ([440, 0], [2560, 1440]));
+        // Out-of-bounds viewport clamps safely inside `extent`.
+        let vp_oob = D3D12_VIEWPORT {
+            TopLeftX: -12.0,
+            TopLeftY: 2000.0,
+            Width: 5000.0,
+            Height: 5000.0,
+            MinDepth: 0.0,
+            MaxDepth: 1.0,
+        };
+        assert_eq!(content_rect(Some(vp_oob), [1920, 1080]), ([0, 1079], [1920, 1]));
     }
 }

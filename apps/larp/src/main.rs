@@ -57,6 +57,8 @@ mod mips;
 mod mods;
 #[cfg(windows)]
 mod nvprofile;
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod occlusion;
 mod on256_turns;
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod p78_parallel;
@@ -70,6 +72,7 @@ mod rr_reflections;
 mod rage_opt;
 mod ramhooks;
 mod recguard;
+mod record_queue;
 mod record_room;
 mod reverb_free;
 mod run;
@@ -771,11 +774,22 @@ fn main() -> Result<()> {
     // Support `--play` / `-p` convenience flag before clap subcommand parsing.
     let raw_args: Vec<String> = std::env::args().collect();
     let fast_cli = is_shader_abi_argv(&raw_args) || is_dump_settings_schema_argv(&raw_args);
+    let is_game_run = !fast_cli
+        && (raw_args.len() == 1
+            || raw_args
+                .iter()
+                .skip(1)
+                .any(|a| matches!(a.as_str(), "run" | "play" | "--play" | "-p")));
+    // NS3-1.5 (`W23E-1(c)`): disable Wine UseXIM before anything creates a window or loads X11.
+    let input_method = is_game_run.then(larp_hle::modules::lifecycle::input_method::settle);
     if !fast_cli {
         agility::choose();
         #[cfg(windows)]
         let dpi_aware = dpi_aware();
         larp_core::logging::init();
+        if let Some(settled) = input_method {
+            settled.log();
+        }
         agility::log_choice();
         #[cfg(windows)]
         tracing::info!(

@@ -779,6 +779,26 @@ define_larp_flags! {
     "LARP_KEEP_SHADER_RAM" => FlagCategory::HwTier,
     "LARP_MDEI_INLINE" => FlagCategory::DiagOnly,
     "LARP_RT_POSITION_FETCH" => FlagCategory::HwTier,
+    // Wave 8.1-A Track Q player-facing QoL settings (all runtime-only, zero shader-cache impact;
+    // LARP_ANISO_16 is already registered above as UserSetting for runtime CreateSampler descriptors).
+    "LARP_DARK_EDGES" => FlagCategory::UserSetting,
+    "LARP_DEPTH_OF_FIELD" => FlagCategory::UserSetting,
+    "LARP_NO_AIM_VIGNETTE" => FlagCategory::UserSetting,
+    "LARP_SCREENFX_CA" => FlagCategory::UserSetting,
+    "LARP_LUMASHARPEN" => FlagCategory::UserSetting,
+    "LARP_VIBRANCE" => FlagCategory::UserSetting,
+    "LARP_DS_SPEAKER_ROUTE" => FlagCategory::UserSetting,
+    "LARP_DS_BT_HAPTICS" => FlagCategory::UserSetting,
+    "LARP_DLSS_RR_PRESET" => FlagCategory::HwTier,
+    "LARP_WEATHER_FIX" => FlagCategory::UserSetting,
+    "LARP_MNK" => FlagCategory::UserSetting,
+    "LARP_DS_WANTED_LIGHTBAR" => FlagCategory::UserSetting,
+    "LARP_XBOX_VIEW_TAP_HOLD" => FlagCategory::UserSetting,
+    "LARP_AUTO_SPRINT" => FlagCategory::UserSetting,
+    "LARP_MENU_KEY" => FlagCategory::UserSetting,
+    "LARP_PANEL_KEY" => FlagCategory::UserSetting,
+    "LARP_MENU_SCALE" => FlagCategory::UserSetting,
+    "LARP_HIDE_PIPELINE_BANNER" => FlagCategory::UserSetting,
 }
 
 /// Shared runtime-only environment-variable prefixes excluded from both
