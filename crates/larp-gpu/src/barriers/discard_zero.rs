@@ -1396,6 +1396,8 @@ mod tests {
 
     const BALANCED: ((u32, u32), (u32, u32)) = ((2258, 1270), (3840, 2160));
     const QUALITY: ((u32, u32), (u32, u32)) = ((2560, 1440), (3840, 2160));
+    const RDNA2_1440P_FSR: ((u32, u32), (u32, u32)) = ((1488, 832), (2560, 1440));
+    const RDNA2_1440P_FSR_ROWS: RangeInclusive<u32> = 246..=251;
 
     fn class(format: u32, (w, h): (u32, u32), mips: u32, layout_after: u32) -> Class {
         Class { format, extent: (w, h, 1), mips, layers: 1, layout_after }
@@ -1411,11 +1413,17 @@ mod tests {
         let rows = rows_from(text);
         let lines = text.lines().filter(|l| !l.trim().is_empty() && !l.starts_with('#')).count();
         assert_eq!(rows.len(), lines, "every non-comment row parses");
-        assert_eq!(rows.len(), 246);
+        assert_eq!(rows.len(), 252);
         for line in text.lines().filter(|l| !l.trim().is_empty() && !l.starts_with('#')) {
             let f: Vec<&str> = line.split('\t').collect();
             let row = rows_from(line)[0];
-            let (render, output) = if PERFORMANCE_ROWS.contains(&row.id) { PERFORMANCE } else { BALANCED };
+            let (render, output) = if PERFORMANCE_ROWS.contains(&row.id) {
+                PERFORMANCE
+            } else if RDNA2_1440P_FSR_ROWS.contains(&row.id) {
+                RDNA2_1440P_FSR
+            } else {
+                BALANCED
+            };
             let tallied: Vec<u32> = f[9].split('x').map(|v| v.parse().unwrap()).collect();
             assert_eq!((row.width, row.height), describe((tallied[0], tallied[1]), render, output), "row {}", row.id);
             let back = resolve(&[row], render, output);
@@ -1473,6 +1481,31 @@ mod tests {
         assert_eq!(zero_o.get(&row209), Some(&(209, false)));
         assert_eq!(zero_o.get(&row167), None);
         assert_eq!(resolve(built_in(), QUALITY.0, QUALITY.1).get(&row209), Some(&(209, false)));
+        // Rows 246..=251 (`71.34 MiB/f` verified under `POISON="246-251"`):
+        // fixed-size 247/249/250/251 resolve even when `render=(0,0)`, while `r x r`
+        // rows 246/248 stay conservatively zeroed until render size is known.
+        let row246_1440 = class(28, RDNA2_1440P_FSR.0, 1, 0x2);
+        let row247 = class(62, (2048, 2432), 1, 0x3);
+        let row248_1440 = class(61, RDNA2_1440P_FSR.0, 1, 0x2);
+        let row249 = Class { format: 28, extent: (256, 256, 16), mips: 1, layers: 1, layout_after: 0x3 };
+        let row250 = Class { format: 49, extent: (1024, 1024, 1), mips: 6, layers: 1, layout_after: 0x2 };
+        let row251 = class(10, (280, 156), 1, 0x3);
+        assert_eq!(zero_r.get(&row246_1440), None);
+        assert_eq!(zero_r.get(&row248_1440), None);
+        assert_eq!(zero_r.get(&row247), Some(&(247, false)));
+        assert_eq!(zero_r.get(&row249), Some(&(249, false)));
+        assert_eq!(zero_r.get(&row250), Some(&(250, false)));
+        assert_eq!(zero_r.get(&row251), Some(&(251, false)));
+        let fsr1440 = resolve(built_in(), RDNA2_1440P_FSR.0, RDNA2_1440P_FSR.1);
+        assert_eq!(fsr1440.get(&row246_1440), Some(&(246, false)));
+        assert_eq!(fsr1440.get(&row248_1440), Some(&(248, false)));
+        assert_eq!(fsr1440.get(&row247), Some(&(247, false)));
+        assert_eq!(fsr1440.get(&row249), Some(&(249, false)));
+        assert_eq!(fsr1440.get(&row250), Some(&(250, false)));
+        assert_eq!(fsr1440.get(&row251), Some(&(251, false)));
+        let qmap = resolve(built_in(), QUALITY.0, QUALITY.1);
+        assert_eq!(qmap.get(&class(28, QUALITY.0, 1, 0x2)), Some(&(246, false)));
+        assert_eq!(qmap.get(&class(61, QUALITY.0, 1, 0x2)), Some(&(248, false)));
         assert!(parse_default_on_val(None));
         assert!(parse_default_on_val(Some("1")));
         assert!(!parse_default_on_val(Some("0")));
