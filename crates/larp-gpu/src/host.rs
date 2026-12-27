@@ -9284,6 +9284,47 @@ const COLD_MDEI_RAW: u64 = 1 << 16;
 const COLD_TWIN_KEPT: u64 = 1 << 17;
 const COLD_ELIDED_GPU_WRITES: u64 = 1 << 18;
 const COLD_PENDING_DISCARDS: u64 = 1 << 19;
+const DISCARD_TAIL_OTHER: u8 = 0;
+const DISCARD_TAIL_NON_RT: u8 = 1;
+const DISCARD_TAIL_ALL: u8 = 2;
+
+#[inline(always)]
+fn discard_event_tail_kind(ev: &crate::barriers::graph::DiscardEvent) -> u8 {
+    use crate::barriers::graph::DiscardEvent;
+    match ev {
+        DiscardEvent::TaintAll => DISCARD_TAIL_ALL,
+        DiscardEvent::TaintNonRt => DISCARD_TAIL_NON_RT,
+        _ => DISCARD_TAIL_OTHER,
+    }
+}
+
+/// Appends `ev` unless made redundant by the current tail event, keeping
+/// `tail_kind` synchronized with `events.last()` (`0`=other/empty,
+/// `1`=`TaintNonRt`, `2`=`TaintAll`). Returns `true` iff `ev` was pushed.
+#[inline]
+fn push_discard_event_inner(
+    events: &mut Vec<crate::barriers::graph::DiscardEvent>,
+    tail_kind: &std::sync::atomic::AtomicU8,
+    ev: crate::barriers::graph::DiscardEvent,
+) -> bool {
+    use crate::barriers::graph::DiscardEvent;
+    let redundant = match (events.last(), ev) {
+        (Some(DiscardEvent::TaintAll), DiscardEvent::TaintAll | DiscardEvent::TaintNonRt) => true,
+        (Some(DiscardEvent::TaintNonRt), DiscardEvent::TaintNonRt) => true,
+        (
+            Some(DiscardEvent::TaintResource { resource: prev, .. }),
+            DiscardEvent::TaintResource { resource: cur, .. },
+        ) if *prev == cur => true,
+        _ => false,
+    };
+    if redundant {
+        return false;
+    }
+    let next_tail = discard_event_tail_kind(&ev);
+    events.push(ev);
+    tail_kind.store(next_tail, Ordering::Relaxed);
+    true
+}
 /// Bitmask flags packed into `HostList::held_flags` (replacing three separate
 /// `AtomicBool`s so `note_shadow_held_with` pays one load + at most one `fetch_or`).
 const HELD_FLAG_COPIES: u8 = 1 << 0;
@@ -9352,6 +9393,9 @@ pub(crate) struct HostList {
     /// Monotonic non-zero epoch bumped on list open and on every `DiscardEvent::Acquire`
     /// (`FN2-MEM.5`), letting `draw::State` skip redundant per-draw RT/DSV taints in 1 relaxed load.
     discard_acq_epoch: std::sync::atomic::AtomicU32,
+    /// Lock-free mirror of `deferred.pending_discards.last()` (`DISCARD_TAIL_*`),
+    /// packed into the 4-byte alignment gap before `cold: OnceLock<...>` (0B growth).
+    discard_tail_kind: std::sync::atomic::AtomicU8,
     /// Single lazy mutex backing the 11 rare/cold per-list fields (`ColdListState`).
     cold: OnceLock<Mutex<Box<ColdListState>>>,
     /// Lock-free mirror of `rt_boundary.wait`: lets `list::with_state` check
@@ -19704,6 +19748,7 @@ impl Host {
                 alloc_kind: kind,
                 cold_dirty: std::sync::atomic::AtomicU64::new(0),
                 discard_acq_epoch: std::sync::atomic::AtomicU32::new(1),
+                discard_tail_kind: std::sync::atomic::AtomicU8::new(DISCARD_TAIL_OTHER),
                 cold: OnceLock::new(),
                 has_rt_wait: std::sync::atomic::AtomicBool::new(false),
                 has_rt_boundary: std::sync::atomic::AtomicBool::new(false),
@@ -31694,6 +31739,7 @@ impl HostList {
         }
         crate::barriers::loom_opened(self);
         self.bump_discard_acq_epoch();
+        self.discard_tail_kind.store(DISCARD_TAIL_OTHER, Ordering::Relaxed);
         self.bound_view_heap.store(0, Ordering::Relaxed);
         if let Err(e) = self.open_side(LEASE_LIST, &self.list) {
             fail(format_args!("a host command list did not reset ({e})"));
@@ -31746,6 +31792,7 @@ impl HostList {
         self._alive.used_owned();
         *self.id.get_mut() = new_id;
         let cold = std::mem::replace(self.cold_dirty.get_mut(), 0);
+        *self.discard_tail_kind.get_mut() = DISCARD_TAIL_OTHER;
         {
             // Return any still-attached recording cache (normal closed lists already
             // returned theirs in `close_native`, making this a single null check).
@@ -32252,6 +32299,7 @@ impl HostList {
         } else {
             0
         };
+        self.discard_tail_kind.store(DISCARD_TAIL_OTHER, Ordering::Relaxed);
         {
             if self.has_deferred_any.load(Ordering::Relaxed) && self.has_deferred_any.swap(false, Ordering::Relaxed) {
                 let held_flags = self.held_flags.load(Ordering::Relaxed);
@@ -34103,53 +34151,33 @@ impl HostList {
     }
 
     pub(crate) fn push_discard_event(&self, ev: crate::barriers::graph::DiscardEvent) {
-        use crate::barriers::graph::DiscardEvent;
-        let mut deferred = self.deferred();
-        let events = &mut deferred.pending_discards;
-        let redundant = match (events.last(), ev) {
-            (Some(DiscardEvent::TaintAll), DiscardEvent::TaintAll | DiscardEvent::TaintNonRt) => true,
-            (Some(DiscardEvent::TaintNonRt), DiscardEvent::TaintNonRt) => true,
-            (
-                Some(DiscardEvent::TaintResource { resource: prev, .. }),
-                DiscardEvent::TaintResource { resource: cur, .. },
-            ) if *prev == cur => true,
-            _ => false,
+        let pushed = {
+            let mut deferred = self.deferred();
+            push_discard_event_inner(&mut deferred.pending_discards, &self.discard_tail_kind, ev)
         };
-        if !redundant {
-            events.push(ev);
+        if pushed {
+            self.mark_cold(COLD_PENDING_DISCARDS);
         }
-        self.mark_cold(COLD_PENDING_DISCARDS);
     }
 
     pub(crate) fn push_discard_events_batch<I>(&self, iter: I)
     where
         I: IntoIterator<Item = crate::barriers::graph::DiscardEvent>,
     {
-        use crate::barriers::graph::DiscardEvent;
         let mut it = iter.into_iter();
         let Some(first) = it.next() else { return };
-        let mut deferred = self.deferred();
-        let events = &mut deferred.pending_discards;
-        let mut push_one = |ev: DiscardEvent| {
-            let redundant = match (events.last(), ev) {
-                (Some(DiscardEvent::TaintAll), DiscardEvent::TaintAll | DiscardEvent::TaintNonRt) => true,
-                (Some(DiscardEvent::TaintNonRt), DiscardEvent::TaintNonRt) => true,
-                (
-                    Some(DiscardEvent::TaintResource { resource: prev, .. }),
-                    DiscardEvent::TaintResource { resource: cur, .. },
-                ) if *prev == cur => true,
-                _ => false,
-            };
-            if !redundant {
-                events.push(ev);
+        let mut any_pushed = false;
+        {
+            let mut deferred = self.deferred();
+            let events = &mut deferred.pending_discards;
+            any_pushed |= push_discard_event_inner(events, &self.discard_tail_kind, first);
+            for ev in it {
+                any_pushed |= push_discard_event_inner(events, &self.discard_tail_kind, ev);
             }
-        };
-        push_one(first);
-        for ev in it {
-            push_one(ev);
         }
-        drop(deferred);
-        self.mark_cold(COLD_PENDING_DISCARDS);
+        if any_pushed {
+            self.mark_cold(COLD_PENDING_DISCARDS);
+        }
     }
 
     pub(crate) fn take_discard_events(&self, out: &mut Vec<crate::barriers::graph::DiscardEvent>) {
@@ -34157,6 +34185,7 @@ impl HostList {
         if !deferred.pending_discards.is_empty() {
             out.append(&mut deferred.pending_discards);
         }
+        self.discard_tail_kind.store(DISCARD_TAIL_OTHER, Ordering::Relaxed);
         if self.has_pending_discards() {
             self.cold_dirty.fetch_and(!COLD_PENDING_DISCARDS, Ordering::Relaxed);
         }
@@ -34165,14 +34194,18 @@ impl HostList {
     #[allow(dead_code)]
     #[inline(always)]
     pub(crate) fn taint_pending_discards_if_any(&self) {
-        if crate::barriers::discard_zero::dag_overwrite_elide_enabled() {
+        if crate::barriers::discard_zero::dag_overwrite_elide_enabled()
+            && self.discard_tail_kind.load(Ordering::Relaxed) != DISCARD_TAIL_ALL
+        {
             crate::barriers::graph::taint_pending_discards_on(self);
         }
     }
 
     #[inline(always)]
     pub(crate) fn taint_non_rt_pending_discards_if_active(&self) {
-        if crate::barriers::discard_zero::dag_overwrite_elide_enabled() {
+        if crate::barriers::discard_zero::dag_overwrite_elide_enabled()
+            && self.discard_tail_kind.load(Ordering::Relaxed) == DISCARD_TAIL_OTHER
+        {
             crate::barriers::graph::taint_non_rt_pending_discards_on(self);
         }
     }
@@ -46061,5 +46094,67 @@ mod run_parallel_reclaim_tests {
                 assert_eq!(slot.load(Ordering::Relaxed), 1, "round={round} len={len} i={i}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod discard_tail_kind_tests {
+    use std::sync::atomic::{AtomicU8, Ordering};
+
+    use crate::barriers::graph::DiscardEvent;
+
+    use super::{
+        DISCARD_TAIL_ALL, DISCARD_TAIL_NON_RT, DISCARD_TAIL_OTHER, push_discard_event_inner,
+    };
+
+    #[test]
+    fn discard_tail_kind_tracks_redundancy_and_preserves_taint_all() {
+        let mut events = Vec::new();
+        let tail = AtomicU8::new(DISCARD_TAIL_OTHER);
+
+        // First TaintNonRt pushes and latches DISCARD_TAIL_NON_RT.
+        assert!(push_discard_event_inner(&mut events, &tail, DiscardEvent::TaintNonRt));
+        assert_eq!(tail.load(Ordering::Relaxed), DISCARD_TAIL_NON_RT);
+        assert_eq!(events.len(), 1);
+
+        // Duplicate TaintNonRt is skipped (returns false => caller skips mark_cold).
+        assert!(!push_discard_event_inner(&mut events, &tail, DiscardEvent::TaintNonRt));
+        assert_eq!(tail.load(Ordering::Relaxed), DISCARD_TAIL_NON_RT);
+        assert_eq!(events.len(), 1);
+
+        // TaintAll promotes past TaintNonRt and latches DISCARD_TAIL_ALL.
+        assert!(push_discard_event_inner(&mut events, &tail, DiscardEvent::TaintAll));
+        assert_eq!(tail.load(Ordering::Relaxed), DISCARD_TAIL_ALL);
+        assert_eq!(events.len(), 2);
+
+        // Both TaintNonRt and TaintAll are skipped while tail is TaintAll (without downgrading tail).
+        assert!(!push_discard_event_inner(&mut events, &tail, DiscardEvent::TaintNonRt));
+        assert_eq!(tail.load(Ordering::Relaxed), DISCARD_TAIL_ALL);
+        assert!(!push_discard_event_inner(&mut events, &tail, DiscardEvent::TaintAll));
+        assert_eq!(tail.load(Ordering::Relaxed), DISCARD_TAIL_ALL);
+        assert_eq!(events.len(), 2);
+
+        // Resource taint resets tail back to DISCARD_TAIL_OTHER and deduplicates repeats.
+        let r1 = DiscardEvent::TaintResource { resource: 0x1000, res_span: None };
+        let r2 = DiscardEvent::TaintResource { resource: 0x2000, res_span: None };
+        assert!(push_discard_event_inner(&mut events, &tail, r1));
+        assert_eq!(tail.load(Ordering::Relaxed), DISCARD_TAIL_OTHER);
+        assert!(!push_discard_event_inner(&mut events, &tail, r1));
+        assert_eq!(events.len(), 3);
+        assert!(push_discard_event_inner(&mut events, &tail, r2));
+        assert_eq!(tail.load(Ordering::Relaxed), DISCARD_TAIL_OTHER);
+        assert_eq!(events.len(), 4);
+
+        // Subsequent TaintNonRt pushes again once tail is OTHER.
+        assert!(push_discard_event_inner(&mut events, &tail, DiscardEvent::TaintNonRt));
+        assert_eq!(tail.load(Ordering::Relaxed), DISCARD_TAIL_NON_RT);
+        assert_eq!(events.len(), 5);
+
+        // Simulate take_discard_events / open / clear reset.
+        events.clear();
+        tail.store(DISCARD_TAIL_OTHER, Ordering::Relaxed);
+        assert!(push_discard_event_inner(&mut events, &tail, DiscardEvent::TaintNonRt));
+        assert_eq!(tail.load(Ordering::Relaxed), DISCARD_TAIL_NON_RT);
+        assert_eq!(events.len(), 1);
     }
 }
