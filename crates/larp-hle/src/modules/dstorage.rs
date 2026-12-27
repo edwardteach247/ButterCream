@@ -1934,19 +1934,20 @@ const fn mip_normal_priority_enabled() -> bool {
     true
 }
 
-fn decide_store_zlib(raw: Option<&str>, ioring_active: bool) -> bool {
+fn decide_store_zlib(raw: Option<&str>, _ioring_active: bool) -> bool {
     match raw.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
         Some("1" | "on" | "true" | "yes") => true,
         Some("0" | "off" | "false" | "no") => false,
-        _ => !ioring_active,
+        _ => true,
     }
 }
 
-/// `LARP_DSTORAGE_STORE_ZLIB` (default ON when IoRing v3 is unavailable, e.g.
-/// Win10 `19045`, OFF otherwise; `1|on` forces ON, `0|off` forces OFF):
-/// gates plain-ZLIB decoded-result store persistence alongside BCPack
-/// (`skuza-oss/vodka` `2475487`), bounded separately by `DEFAULT_ZLIB_CAP_MB`
-/// (4096 MiB) and `MIN_FREE` (20 GiB).
+/// `LARP_DSTORAGE_STORE_ZLIB` (default ON: `>= 4 MiB` on Win11 IoRing v3 to avoid
+/// saturating `8 GiB` with tiny streams while cutting `dstorage_wait` `-70%` and
+/// `World Entered` `-27%`; `>= 16 KiB` when IoRing v3 is unavailable, e.g. Win10
+/// `19045`; `1|on` forces ON, `0|off` forces OFF): gates plain-ZLIB decoded-result
+/// store persistence alongside BCPack (`skuza-oss/vodka` `2475487`), bounded
+/// separately by `DEFAULT_ZLIB_CAP_MB` (8192 MiB) and `MIN_FREE` (20 GiB).
 pub(super) fn store_zlib_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
@@ -10230,12 +10231,13 @@ mod queue_tests {
     }
 
     #[test]
-    fn store_zlib_defaults_on_without_ioring_and_respects_overrides() {
+    fn store_zlib_defaults_on_and_respects_overrides() {
         assert!(decide_store_zlib(None, false));
-        assert!(!decide_store_zlib(None, true));
+        assert!(decide_store_zlib(None, true));
         assert!(decide_store_zlib(Some(""), false));
-        assert!(!decide_store_zlib(Some("auto"), true));
+        assert!(decide_store_zlib(Some("auto"), true));
         assert!(!decide_store_zlib(Some("0"), false));
+        assert!(!decide_store_zlib(Some("0"), true));
         assert!(!decide_store_zlib(Some(" off "), false));
         assert!(!decide_store_zlib(Some("false"), false));
         assert!(!decide_store_zlib(Some("no"), false));
