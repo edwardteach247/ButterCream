@@ -1255,7 +1255,12 @@ impl<'a> ListedShaders<'a> {
 /// every extra env var read inside `by_hash.rs` / `tune_table.rs`.
 /// Deliberately excludes `shader-replace/` files because `Shader::rules_hash()`
 /// always folds in live `shader_replace::entry_identity()`.
-fn emit_rules_stamp() -> Option<[u8; 32]> {
+fn tune_json_disabled(raw: Option<&std::ffi::OsStr>) -> bool {
+    raw.and_then(std::ffi::OsStr::to_str)
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+fn emit_rules_stamp_with_inputs(exe_dir: Option<&Path>, tune_env: Option<&std::ffi::OsStr>) -> Option<[u8; 32]> {
     let mut h = blake3::Hasher::new();
     h.update(&RULES_IDX_SCHEMA.to_le_bytes());
     h.update(crate::shader_cache::build_digest());
@@ -1285,6 +1290,10 @@ fn emit_rules_stamp() -> Option<[u8; 32]> {
         "LARP_VIEW_BASES",
         "LARP_DECAL_WHOLE",
         "LARP_HDR",
+        "LARP_BIG5_RULE_FIX",
+        "LARP_W3_FOLIAGE_HIST",
+        "LARP_SAMPLER_SECONDARY_BIAS",
+        "LARP_MIP_BIAS",
     ] {
         h.update(name.as_bytes());
         h.update(b"=");
@@ -1293,13 +1302,62 @@ fn emit_rules_stamp() -> Option<[u8; 32]> {
         }
         h.update(&[0]);
     }
-    if let Some(tune_path) = std::env::var_os("LARP_SHADER_TUNE_JSON").filter(|v| !v.is_empty()) {
-        let bytes = std::fs::read(&tune_path).ok()?;
-        h.update(b"LARP_SHADER_TUNE_JSON=");
-        h.update(&(bytes.len() as u64).to_le_bytes());
-        h.update(blake3::hash(&bytes).as_bytes());
+    if tune_json_disabled(tune_env) {
+        h.update(b"LARP_SHADER_TUNE_JSON=off\0");
+    } else {
+        let explicit_tune = tune_env.and_then(|raw| match raw.to_str().map(str::trim) {
+            Some("") => None,
+            Some(trimmed) => Some(std::path::PathBuf::from(trimmed)),
+            None => Some(std::path::PathBuf::from(raw)),
+        });
+        if let Some(tune_path) = explicit_tune {
+            let bytes = std::fs::read(&tune_path).ok()?;
+            h.update(b"LARP_SHADER_TUNE_JSON=");
+            h.update(&(bytes.len() as u64).to_le_bytes());
+            h.update(blake3::hash(&bytes).as_bytes());
+        } else if let Some(dir) = exe_dir {
+            let adj = dir.join("shader_tune_table.json");
+            if adj.is_file() {
+                let bytes = std::fs::read(&adj).ok()?;
+                h.update(b"shader_tune_table.json=");
+                h.update(&(bytes.len() as u64).to_le_bytes());
+                h.update(blake3::hash(&bytes).as_bytes());
+            }
+        }
+    }
+    if let Some(dir) = exe_dir
+        && let Ok(entries) = std::fs::read_dir(dir.join("shader_overrides"))
+    {
+        let mut files: Vec<(String, std::path::PathBuf)> = entries
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.is_file() && p.extension().is_some_and(|x| x.eq_ignore_ascii_case("json")))
+            .filter_map(|p| {
+                let name = p.file_name()?.to_string_lossy().into_owned();
+                Some((name, p))
+            })
+            .collect();
+        files.sort_by(|a, b| a.0.cmp(&b.0));
+        for (name, path) in files {
+            let bytes = std::fs::read(&path).ok()?;
+            h.update(b"shader_overrides/");
+            h.update(&(name.len() as u64).to_le_bytes());
+            h.update(name.as_bytes());
+            h.update(&(bytes.len() as u64).to_le_bytes());
+            h.update(blake3::hash(&bytes).as_bytes());
+        }
     }
     Some(*h.finalize().as_bytes())
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn emit_rules_stamp_with_exe_dir(exe_dir: Option<&Path>) -> Option<[u8; 32]> {
+    let tune_env = std::env::var_os("LARP_SHADER_TUNE_JSON");
+    emit_rules_stamp_with_inputs(exe_dir, tune_env.as_deref())
+}
+
+fn emit_rules_stamp() -> Option<[u8; 32]> {
+    let exe = std::env::current_exe().ok();
+    emit_rules_stamp_with_exe_dir(exe.as_deref().and_then(Path::parent))
 }
 
 fn decode_rules_idx(idx_bytes: &[u8], expected_stamp: [u8; 32]) -> Option<crate::host::FastMap<[u8; 32], [u8; 32]>> {
@@ -2450,6 +2508,47 @@ mod tests {
         larp_shader::emit::set_host_ultra_gi_reflections(prev);
         assert_ne!(stamp_off, stamp_on, "created-rules.idx must refresh on ultra_gi_reflections toggle");
         assert_eq!(prof_off, prof_on, "global host_profile_hash must not bust all 87k shaders for 2 reflection shaders");
+    }
+
+    #[test]
+    fn emit_rules_stamp_tracks_tune_json_and_override_packs() {
+        let scratch = registration_tests::TestDir::new();
+        let baseline = emit_rules_stamp_with_inputs(None, None).unwrap();
+        assert_eq!(emit_rules_stamp_with_inputs(Some(&scratch.0), None).unwrap(), baseline);
+
+        // Unrelated non-JSON files under shader_overrides/ must not churn the stamp.
+        let ov_dir = scratch.0.join("shader_overrides");
+        std::fs::create_dir_all(&ov_dir).unwrap();
+        std::fs::write(ov_dir.join("notes.txt"), b"ignore me").unwrap();
+        assert_eq!(emit_rules_stamp_with_inputs(Some(&scratch.0), None).unwrap(), baseline);
+
+        // Exe-adjacent shader_tune_table.json invalidates when added or edited.
+        let tune_path = scratch.0.join("shader_tune_table.json");
+        std::fs::write(&tune_path, b"{\"0000000000000001\":{}}").unwrap();
+        let with_tune_a = emit_rules_stamp_with_inputs(Some(&scratch.0), None).unwrap();
+        assert_ne!(with_tune_a, baseline);
+        std::fs::write(&tune_path, b"{\"0000000000000002\":{}}").unwrap();
+        let with_tune_b = emit_rules_stamp_with_inputs(Some(&scratch.0), None).unwrap();
+        assert_ne!(with_tune_b, with_tune_a);
+        // LARP_SHADER_TUNE_JSON=0 skips exe-adjacent tune table and produces its own stable stamp.
+        let with_tune_off =
+            emit_rules_stamp_with_inputs(Some(&scratch.0), Some(std::ffi::OsStr::new("0"))).unwrap();
+        assert_ne!(with_tune_off, with_tune_b);
+        std::fs::remove_file(&tune_path).unwrap();
+        assert_eq!(emit_rules_stamp_with_inputs(Some(&scratch.0), None).unwrap(), baseline);
+
+        // Sorted shader_overrides/*.json invalidates when added or edited.
+        let ov_foo = ov_dir.join("foo.json");
+        std::fs::write(&ov_foo, b"{\"a\":1}").unwrap();
+        let with_ov_a = emit_rules_stamp_with_inputs(Some(&scratch.0), None).unwrap();
+        assert_ne!(with_ov_a, baseline);
+        std::fs::write(&ov_foo, b"{\"a\":2}").unwrap();
+        let with_ov_b = emit_rules_stamp_with_inputs(Some(&scratch.0), None).unwrap();
+        assert_ne!(with_ov_b, with_ov_a);
+        // Case-insensitive .JSON extension is tracked identically.
+        std::fs::write(ov_dir.join("bar.JSON"), b"{}").unwrap();
+        let with_ov_c = emit_rules_stamp_with_inputs(Some(&scratch.0), None).unwrap();
+        assert_ne!(with_ov_c, with_ov_b);
     }
 
     #[test]

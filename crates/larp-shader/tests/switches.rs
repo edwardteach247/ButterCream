@@ -7,17 +7,13 @@ use std::collections::BTreeMap;
 /// Switches the translator reads that are keyed per program by
 /// `larp_shader::emit::by_hash::rules_for` instead of `larp_shader::SWITCHES`.
 const KEYED_PER_PROGRAM: &[&str] = &[
-    "LARP_BIG5_RULE_FIX",
     "LARP_GONE_ALL",
     "LARP_HAZE_BLUR_INVARIANT",
-    "LARP_MIP_BIAS",
     "LARP_NO_VIGNETTE",
     "LARP_PHONE_SCREEN",
     "LARP_PROBE_TEMPORAL_32F",
-    "LARP_SAMPLER_SECONDARY_BIAS",
     "LARP_ULTRA_GI_REFLECTIONS",
     "LARP_VIEW_BASES",
-    "LARP_W3_FOLIAGE_HIST",
     "LARP_WHOLE_PLACES",
 ];
 

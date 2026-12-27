@@ -768,7 +768,7 @@ pub(crate) fn active() -> bool {
     }
 }
 
-/// Opt-in gate for `LARP_DAG_OVERWRITE_ELIDE=1` (`V5-D3`, strictly default OFF).
+/// Default-ON gate for `LARP_DAG_OVERWRITE_ELIDE` (`V5-D3`; `=0` kill-switch disables).
 #[inline(always)]
 pub(crate) fn dag_overwrite_elide_enabled() -> bool {
     active() && config().dag_elide

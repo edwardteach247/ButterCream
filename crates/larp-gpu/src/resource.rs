@@ -197,6 +197,13 @@ fn forget_exposure_candidate(resource: usize) {
     }
 }
 
+/// Returns `true` only once the GPU backing texture has transitioned out of
+/// `D3D12_BARRIER_LAYOUT_UNDEFINED` (matching `rr::is_layout_undefined`).
+#[inline]
+fn exposure_layout_ready(layout: Option<u32>) -> bool {
+    matches!(layout, Some(l) if l != crate::barriers::LAYOUT_UNDEFINED)
+}
+
 /// Returns the most recently read-mapped 1x1 `R32G32B32A32_FLOAT` exposure texel
 /// whose `[times, stops]` pair passes [`is_exposure`]. Safe against concurrent
 /// resource release because `Resource::drop` removes the entry under the same
@@ -210,6 +217,9 @@ pub(crate) fn game_exposure() -> Option<(This, std::sync::Arc<HostTexture>, f32)
         let Some(host_tex) = host_copy_made(c.resource as This) else {
             continue;
         };
+        if !exposure_layout_ready(host_tex.layout_of(0)) {
+            continue;
+        }
         if c.readback_ptr == 0 {
             continue;
         }
@@ -6715,5 +6725,10 @@ mod layout_cache_tests {
         bad = good;
         bad.format = 28;
         assert!(!is_exposure_candidate_desc(&bad));
+
+        assert!(!exposure_layout_ready(None));
+        assert!(!exposure_layout_ready(Some(crate::barriers::LAYOUT_UNDEFINED)));
+        assert!(exposure_layout_ready(Some(0)));
+        assert!(exposure_layout_ready(Some(crate::barriers::LAYOUT_SHADER_RESOURCE)));
     }
 }

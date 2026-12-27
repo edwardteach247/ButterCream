@@ -1957,14 +1957,16 @@ impl Drop for Context {
 }
 
 fn spare_fits(f: &Feature, ctx_flags: u32, render: [u32; 2], output: [u32; 2], auto_exposure: bool, rr: bool) -> bool {
+    // Frame 0 creates DLSS-SR with `auto_exposure=true` before `00fae01469d3945d`
+    // yields a validated `game_exposure` texel on frame 1; require exact match on
+    // the SR auto->explicit transition even when `LARP_RR_FIXES=exposure` is off
+    // so NGX recreates with `DLSS_AUTO_EXPOSURE=0` and binds `ExposureTexture`.
+    let exact_exposure =
+        crate::rrfixes::on(crate::rrfixes::Fix::Exposure) || (!rr && f.auto_exposure && !auto_exposure);
     f.output == output
         && render[0] <= f.render[0]
         && render[1] <= f.render[1]
-        && crate::rrfixes::exposure_fits(
-            f.auto_exposure,
-            auto_exposure,
-            crate::rrfixes::on(crate::rrfixes::Fix::Exposure),
-        )
+        && crate::rrfixes::exposure_fits(f.auto_exposure, auto_exposure, exact_exposure)
         && f.rr == rr
         && f.ctx_flags == ctx_flags
 }
@@ -3684,34 +3686,11 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         let rr = rr_inputs.is_some() || held.is_some();
         let (bound_exposure, auto_exposure) =
             resolve_exposure_binding(ctx.flags, exposure, game_exposure_raw, rr);
-        let mut game_exposure_back = Vec::new();
         if !rr
             && let Some((exp_this, ref exp_tex, exp_val)) = game_exposure
         {
-            list.uses(exp_this, exp_tex, 0x40);
+            crate::list::uses(list, exp_this, 0x40);
             list.keep(&exp_tex.texture);
-            let ranges = list.stated_layouts(exp_tex);
-            let mut there = Vec::new();
-            let iter_ranges: Vec<([u32; 6], u32)> = if ranges.is_empty() {
-                exp_tex.layouts()
-            } else {
-                ranges
-            };
-            for (sub, layout) in iter_ranges {
-                if !crate::barriers::holds(layout, crate::barriers::ACCESS_SHADER_RESOURCE) {
-                    let [to, from] = crate::barriers::around(
-                        &exp_tex.texture,
-                        sub,
-                        layout,
-                        crate::barriers::ACCESS_SHADER_RESOURCE,
-                    );
-                    there.push(to);
-                    game_exposure_back.push(from);
-                }
-            }
-            if !there.is_empty() {
-                crate::barriers::record_textures7_for_list(list, &there);
-            }
             let hits = GAME_EXPOSURE_HITS.fetch_add(1, Relaxed) + 1;
             if hits == 1 || hits.is_multiple_of(1000) {
                 tracing::info!(
@@ -4196,9 +4175,6 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             feature.history.evaluated(dispatch, result, now);
             (result, reset, safe_scale, safe_jitter)
         };
-        if !game_exposure_back.is_empty() {
-            crate::barriers::record_textures7_for_list(list, &game_exposure_back);
-        }
         {
             let mut common_touched = Vec::with_capacity(6);
             for title_res in [title_color, title_depth, title_vectors, title_out, title_exposure] {
@@ -4210,7 +4186,6 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             }
             if !rr
                 && let Some((_, ref exp_tex, _)) = game_exposure
-                && game_exposure_back.is_empty()
                 && texture_is_common_on_list(list, exp_tex)
             {
                 common_touched.push(exp_tex.texture.as_raw());
@@ -5147,6 +5122,40 @@ mod jitter_sign_tests {
             effective_auto_exposure(true, true),
             true,
         ));
+    }
+
+    #[test]
+    fn sr_auto_exposure_feature_recreates_when_explicit_exposure_arrives() {
+        use super::{Feature, History, Mutex, spare_fits};
+        let sr_auto = Feature {
+            handle: 0,
+            params: 0,
+            render: [1712, 960],
+            output: [2560, 1440],
+            auto_exposure: true,
+            rr: false,
+            camera: Mutex::new([[[0.0; 4]; 4]; 2]),
+            history: History::default(),
+            ctx_flags: 0x10,
+        };
+        assert!(spare_fits(&sr_auto, 0x10, [1712, 960], [2560, 1440], true, false));
+        assert!(
+            !spare_fits(&sr_auto, 0x10, [1712, 960], [2560, 1440], false, false),
+            "SR auto_exposure=true feature must not be reused once explicit game_exposure arrives"
+        );
+        let sr_explicit = Feature {
+            handle: 0,
+            params: 0,
+            render: [1712, 960],
+            output: [2560, 1440],
+            auto_exposure: false,
+            rr: false,
+            camera: Mutex::new([[[0.0; 4]; 4]; 2]),
+            history: History::default(),
+            ctx_flags: 0x10,
+        };
+        assert!(spare_fits(&sr_explicit, 0x10, [1712, 960], [2560, 1440], false, false));
+        assert!(!spare_fits(&sr_explicit, 0x10, [1712, 960], [2560, 1440], true, false));
     }
 
     #[test]

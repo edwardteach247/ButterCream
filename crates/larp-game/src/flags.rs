@@ -145,7 +145,6 @@ define_larp_flags! {
     "LARP_RT_OFF_FOG" => FlagCategory::SafetySwitch,
     "LARP_RT_OFF_SKY_GATHER" => FlagCategory::SafetySwitch,
     "LARP_RT_OFF_GLOSS" => FlagCategory::SafetySwitch,
-    "LARP_MIP_BIAS" => FlagCategory::UserSetting,
     "LARP_VRAM_BREAKDOWN" => FlagCategory::DiagOnly,
     "LARP_FG_MIDFRAME" => FlagCategory::BurnIn { expires: "8.0" },
     "LARP_TILES_AFTER_COPIES" => FlagCategory::BurnIn { expires: "8.0" },
@@ -384,7 +383,7 @@ define_larp_flags! {
     "LARP_XMA_RING_BOUNDS" => FlagCategory::SafetySwitch,
     "LARP_NO_LETTERBOX" => FlagCategory::UserSetting,
     "LARP_FLIGHT_RECORDER" => FlagCategory::DiagOnly,
-    "LARP_CS_SPIN_FLOOR" => FlagCategory::BurnIn { expires: "8.0" },
+    "LARP_CS_SPIN_FLOOR" => FlagCategory::HwTier,
     "LARP_SHADER_CERT" => FlagCategory::DiagOnly,
     "LARP_SHADER_EPOCH_MANIFEST" => FlagCategory::DiagOnly,
     "LARP_AMD_SKIP_LENS_PREPASS" => FlagCategory::HwTier,
@@ -760,7 +759,7 @@ define_larp_flags! {
     "LARP_CORNER_MDEI" => FlagCategory::BurnIn { expires: "8.0" },
     "LARP_CORNER_PREPASS" => FlagCategory::BurnIn { expires: "8.0" },
     "LARP_DIRECT_SEG_RECORDER" => FlagCategory::BurnIn { expires: "8.0" },
-    "LARP_GUEST_ASYNC_BESIDE" => FlagCategory::BurnIn { expires: "8.0" },
+    "LARP_GUEST_ASYNC_BESIDE" => FlagCategory::HwTier,
     "LARP_MAKEAHEAD" => FlagCategory::BurnIn { expires: "8.0" },
     "LARP_MDEI_PASS_HOIST" => FlagCategory::BurnIn { expires: "8.0" },
     "LARP_MDEI_SCOPED_HAZARD" => FlagCategory::BurnIn { expires: "8.0" },
@@ -772,6 +771,14 @@ define_larp_flags! {
     "LARP_SCRIPT_ROUTE_TRAFFIC" => FlagCategory::DiagOnly,
     // Wave NS3-2.3 Tier B #6 (<10 GiB VRAM dynamic streaming budget hysteresis loop).
     "LARP_STREAM_AIM" => FlagCategory::BurnIn { expires: "8.0" },
+    // Pre-8.0.0 NS3-4.4 runtime flag hygiene classifications (Bucket 3 / DiagOnly).
+    "LARP_LOCK_GUEST_TEXT" => FlagCategory::HwTier,
+    "LARP_P78_UPSTREAM_BYPASS" => FlagCategory::DiagOnly,
+    "LARP_RECOMP_READBACK" => FlagCategory::DiagOnly,
+    "LARP_AMD_MESH_MDEI" => FlagCategory::HwTier,
+    "LARP_KEEP_SHADER_RAM" => FlagCategory::HwTier,
+    "LARP_MDEI_INLINE" => FlagCategory::DiagOnly,
+    "LARP_RT_POSITION_FETCH" => FlagCategory::HwTier,
 }
 
 /// Shared runtime-only environment-variable prefixes excluded from both

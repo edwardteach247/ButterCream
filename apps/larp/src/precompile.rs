@@ -922,10 +922,102 @@ pub(crate) struct StampComponents {
     pub(crate) env: String,
     pub(crate) env_names: String,
     pub(crate) replace: String,
+    pub(crate) tune: String,
+}
+
+fn tune_json_disabled(raw: Option<&std::ffi::OsStr>) -> bool {
+    raw.and_then(std::ffi::OsStr::to_str)
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+fn compute_tune_digest(tune_env: Option<&std::ffi::OsStr>, exe_dir: Option<&Path>) -> String {
+    let mut h = blake3::Hasher::new();
+    let mut any = false;
+    let feed = |hash: &mut blake3::Hasher, bytes: &[u8]| {
+        hash.update(&(bytes.len() as u64).to_le_bytes());
+        hash.update(bytes);
+    };
+
+    if tune_json_disabled(tune_env) {
+        any = true;
+        feed(&mut h, b"LARP_SHADER_TUNE_JSON=off");
+    } else {
+        let explicit_tune = tune_env.and_then(|raw| match raw.to_str().map(str::trim) {
+            Some("") => None,
+            Some(trimmed) => Some(PathBuf::from(trimmed)),
+            None => Some(PathBuf::from(raw)),
+        });
+        if let Some(tune_path) = explicit_tune {
+            any = true;
+            feed(&mut h, b"LARP_SHADER_TUNE_JSON");
+            match std::fs::read(&tune_path) {
+                Ok(bytes) => {
+                    h.update(&[1]);
+                    feed(&mut h, blake3::hash(&bytes).as_bytes());
+                    h.update(&(bytes.len() as u64).to_le_bytes());
+                }
+                Err(_) => {
+                    h.update(&[0]);
+                    feed(&mut h, tune_path.as_os_str().as_encoded_bytes());
+                }
+            }
+        } else if let Some(dir) = exe_dir {
+            let adj = dir.join("shader_tune_table.json");
+            if adj.is_file() {
+                any = true;
+                feed(&mut h, b"shader_tune_table.json");
+                match std::fs::read(&adj) {
+                    Ok(bytes) => {
+                        h.update(&[1]);
+                        feed(&mut h, blake3::hash(&bytes).as_bytes());
+                        h.update(&(bytes.len() as u64).to_le_bytes());
+                    }
+                    Err(_) => {
+                        h.update(&[0]);
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(dir) = exe_dir
+        && let Ok(entries) = std::fs::read_dir(dir.join("shader_overrides"))
+    {
+        let mut files: Vec<(String, PathBuf)> = entries
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.is_file() && p.extension().is_some_and(|x| x.eq_ignore_ascii_case("json")))
+            .filter_map(|p| {
+                let name = p.file_name()?.to_string_lossy().into_owned();
+                Some((name, p))
+            })
+            .collect();
+        files.sort_by(|a, b| a.0.cmp(&b.0));
+        for (name, path) in files {
+            any = true;
+            feed(&mut h, b"shader_overrides/");
+            feed(&mut h, name.as_bytes());
+            match std::fs::read(&path) {
+                Ok(bytes) => {
+                    h.update(&[1]);
+                    feed(&mut h, blake3::hash(&bytes).as_bytes());
+                    h.update(&(bytes.len() as u64).to_le_bytes());
+                }
+                Err(_) => {
+                    h.update(&[0]);
+                }
+            }
+        }
+    }
+
+    if any {
+        h.finalize().to_hex().to_string()
+    } else {
+        String::new()
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn compute_stamp_components(
+pub(crate) fn compute_stamp_components_with_exe_dir(
     build_id: &str,
     shader_sources: &str,
     scoped_digests: &[(&str, [u8; 32])],
@@ -934,9 +1026,18 @@ pub(crate) fn compute_stamp_components(
     pipelines_dir: &Path,
     scope_name: Option<&str>,
     replace_digest: &str,
+    exe_dir: Option<&Path>,
     vars: impl IntoIterator<Item = (OsString, OsString)>,
 ) -> StampComponents {
-    let mut normalized: Vec<(String, Vec<u8>)> = vars
+    let raw_vars: Vec<(OsString, OsString)> = vars.into_iter().collect();
+    let tune_env = raw_vars
+        .iter()
+        .rev()
+        .find(|(k, _)| k.to_string_lossy().eq_ignore_ascii_case("LARP_SHADER_TUNE_JSON"))
+        .map(|(_, v)| v.as_os_str());
+    let tune = compute_tune_digest(tune_env, exe_dir);
+
+    let mut normalized: Vec<(String, Vec<u8>)> = raw_vars
         .into_iter()
         .map(|(k, v)| (k.to_string_lossy().to_ascii_uppercase(), v.as_encoded_bytes().to_vec()))
         .collect();
@@ -1033,6 +1134,9 @@ pub(crate) fn compute_stamp_components(
     feed(&mut hash, switches.as_bytes());
     feed(&mut hash, env.as_bytes());
     feed(&mut hash, replace_digest.as_bytes());
+    if !tune.is_empty() {
+        feed(&mut hash, tune.as_bytes());
+    }
     let digest = hash.finalize().to_hex().to_string();
 
     StampComponents {
@@ -1049,7 +1153,35 @@ pub(crate) fn compute_stamp_components(
         env,
         env_names,
         replace: replace_digest.to_owned(),
+        tune,
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compute_stamp_components(
+    build_id: &str,
+    shader_sources: &str,
+    scoped_digests: &[(&str, [u8; 32])],
+    rules_tables_digest: &str,
+    amd_source: &str,
+    pipelines_dir: &Path,
+    scope_name: Option<&str>,
+    replace_digest: &str,
+    vars: impl IntoIterator<Item = (OsString, OsString)>,
+) -> StampComponents {
+    let exe = std::env::current_exe().ok();
+    compute_stamp_components_with_exe_dir(
+        build_id,
+        shader_sources,
+        scoped_digests,
+        rules_tables_digest,
+        amd_source,
+        pipelines_dir,
+        scope_name,
+        replace_digest,
+        exe.as_deref().and_then(Path::parent),
+        vars,
+    )
 }
 
 fn parse_stamp_kv(contents: &str) -> Option<HashMap<&str, &str>> {
@@ -1113,6 +1245,9 @@ pub(crate) fn diff_stamp_reasons(
         }
     }
     check("replace", &cur.replace, "shader_replace", &mut reasons);
+    if prev.get("tune").copied().unwrap_or("") != cur.tune.as_str() {
+        reasons.push("shader_tune".to_owned());
+    }
     if !used_only && prev.get("mode").copied() == Some("used") {
         reasons.push("mode_upgrade".to_owned());
     }
@@ -1144,7 +1279,7 @@ pub(crate) fn parse_stamp_counts(contents: &str) -> (usize, usize) {
 fn format_stamp(c: &StampComponents, used_only: bool, total: usize, listed: usize) -> String {
     let mode = if used_only { "used" } else { "all" };
     format!(
-        "version={STAMP_PREFIX}\nmode={mode}\ndigest={}\ntotal={total}\nlisted={listed}\nbuild_id={}\ntranslator_sources={}\nscoped={}\nrules_tables={}\namd_source={}\nscope={}\ndiagnostics={}\nswitches={}\nswitch_names={}\nenv={}\nenv_names={}\nreplace={}\n",
+        "version={STAMP_PREFIX}\nmode={mode}\ndigest={}\ntotal={total}\nlisted={listed}\nbuild_id={}\ntranslator_sources={}\nscoped={}\nrules_tables={}\namd_source={}\nscope={}\ndiagnostics={}\nswitches={}\nswitch_names={}\nenv={}\nenv_names={}\nreplace={}\ntune={}\n",
         c.digest,
         c.build_id,
         c.translator_sources,
@@ -1158,6 +1293,7 @@ fn format_stamp(c: &StampComponents, used_only: bool, total: usize, listed: usiz
         c.env,
         c.env_names,
         c.replace,
+        c.tune,
     )
 }
 
@@ -1824,6 +1960,75 @@ mod tests {
         assert_eq!(worker_batch_tag("w0-1-0", 0, 1), "w0-1-0");
         assert_eq!(worker_batch_tag("w0-1-0", 0, 3), "w0-1-0-b0");
         assert_eq!(worker_batch_tag("w0-1-0", 2, 3), "w0-1-0-b2");
+    }
+
+    #[test]
+    fn stamp_digest_tracks_tune_json_and_override_file_contents() {
+        let dir = std::env::temp_dir().join(format!(
+            "larp-precompile-tune-stamp-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let make = |exe_dir: Option<&Path>, pairs: &[(&str, &str)]| {
+            compute_stamp_components_with_exe_dir(
+                "abc12345",
+                "src1",
+                &[],
+                "rules1",
+                "amd1",
+                Path::new(r"C:\cache\pipelines"),
+                Some("blobs-a"),
+                "rep1",
+                exe_dir,
+                pairs.iter().map(|(k, v)| (OsString::from(k), OsString::from(v))),
+            )
+        };
+        let baseline = make(None, &[]);
+        assert!(baseline.tune.is_empty());
+        assert_eq!(make(Some(&dir), &[]).digest, baseline.digest);
+
+        // Explicit LARP_SHADER_TUNE_JSON edits at the SAME path must invalidate the stamp.
+        let explicit = dir.join("custom_tune.json");
+        std::fs::write(&explicit, b"{\"0000000000000001\":{}}").unwrap();
+        let explicit_str = explicit.to_string_lossy().into_owned();
+        let exp_a = make(Some(&dir), &[("LARP_SHADER_TUNE_JSON", &explicit_str)]);
+        assert!(!exp_a.tune.is_empty());
+        let exp_a_text = format_stamp(&exp_a, false, 10, 10);
+        std::fs::write(&explicit, b"{\"0000000000000002\":{}}").unwrap();
+        let exp_b = make(Some(&dir), &[("LARP_SHADER_TUNE_JSON", &explicit_str)]);
+        assert_ne!(exp_a.digest, exp_b.digest);
+        assert_eq!(diff_stamp_reasons(Some(&exp_a_text), &exp_b, true), vec!["shader_tune"]);
+
+        // Exe-adjacent shader_tune_table.json is tracked when env is unset, skipped when =0.
+        let adj = dir.join("shader_tune_table.json");
+        std::fs::write(&adj, b"{\"a\":1}").unwrap();
+        let adj_a = make(Some(&dir), &[]);
+        assert_ne!(adj_a.digest, baseline.digest);
+        std::fs::write(&adj, b"{\"a\":2}").unwrap();
+        let adj_b = make(Some(&dir), &[]);
+        assert_ne!(adj_b.digest, adj_a.digest);
+        let adj_off = make(Some(&dir), &[("LARP_SHADER_TUNE_JSON", "0")]);
+        assert_ne!(adj_off.digest, adj_b.digest);
+        std::fs::remove_file(&adj).unwrap();
+        assert_eq!(make(Some(&dir), &[]).digest, baseline.digest);
+
+        // Sorted shader_overrides/*.json invalidates when added or edited.
+        let ov = dir.join("shader_overrides");
+        std::fs::create_dir_all(&ov).unwrap();
+        std::fs::write(ov.join("notes.txt"), b"ignored").unwrap();
+        assert_eq!(make(Some(&dir), &[]).digest, baseline.digest);
+        std::fs::write(ov.join("pack.json"), b"{\"p\":1}").unwrap();
+        let ov_a = make(Some(&dir), &[]);
+        assert_ne!(ov_a.digest, baseline.digest);
+        let ov_a_text = format_stamp(&ov_a, false, 10, 10);
+        std::fs::write(ov.join("pack.json"), b"{\"p\":2}").unwrap();
+        let ov_b = make(Some(&dir), &[]);
+        assert_ne!(ov_b.digest, ov_a.digest);
+        assert_eq!(diff_stamp_reasons(Some(&ov_a_text), &ov_b, true), vec!["shader_tune"]);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

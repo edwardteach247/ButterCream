@@ -13449,9 +13449,52 @@ mod slab {
         .clone()
     }
 
+    /// Routes `taken` writable slabs (`prefer_virgin == true`) and `uploaded_copy`
+    /// read-only slabs (`prefer_virgin == false`) onto separate `ID3D12Resource`
+    /// pools so D3D12 validates `DATA_STATIC_WHILE_SET_AT_EXECUTE` (`id=1003`)
+    /// without whole-resource aliasing between UAV writes and CBV/SRV reads.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum SlabKind {
+        Rw,
+        Ro,
+        Direct,
+    }
+
+    #[inline]
+    const fn slab_kind_for(prefer_virgin: bool) -> SlabKind {
+        if prefer_virgin { SlabKind::Rw } else { SlabKind::Ro }
+    }
+
+    #[inline]
+    const fn slab_label(kind: SlabKind) -> &'static str {
+        match kind {
+            SlabKind::Rw => "rw-slab",
+            SlabKind::Ro => "ro-slab",
+            SlabKind::Direct => "direct",
+        }
+    }
+
+    #[inline]
+    fn pool_for(kind: SlabKind) -> &'static Mutex<Vec<Option<Slab>>> {
+        match kind {
+            SlabKind::Rw => &RW_SLABS,
+            SlabKind::Ro => &RO_SLABS,
+            SlabKind::Direct => &DIRECT_SLABS,
+        }
+    }
+
+    #[inline]
+    fn creating_for(kind: SlabKind) -> &'static Mutex<()> {
+        match kind {
+            SlabKind::Rw => &RW_CREATING,
+            SlabKind::Ro => &RO_CREATING,
+            SlabKind::Direct => &DIRECT_CREATING,
+        }
+    }
+
     pub(super) struct Lease {
         slab: usize,
-        direct: bool,
+        kind: SlabKind,
         pub(super) base: u64,
         pub(super) len: u64,
     }
@@ -13462,16 +13505,12 @@ mod slab {
                 return;
             }
             let drop_buf = {
-                let mut pool = if self.direct {
-                    DIRECT_SLABS.lock().unwrap_or_else(|e| e.into_inner())
-                } else {
-                    SLABS.lock().unwrap_or_else(|e| e.into_inner())
-                };
+                let mut pool = pool_for(self.kind).lock().unwrap_or_else(|e| e.into_inner());
                 let Some(Some(s)) = pool.get_mut(self.slab) else {
                     return;
                 };
-                s.free_range(self.base, self.len);
-                let empty = s.is_empty();
+                s.arena.free_range(self.base, self.len);
+                let empty = s.arena.is_empty();
                 let keep_one = pool.iter().flatten().count() <= 1;
                 if empty && !keep_one {
                     pool[self.slab].take().map(|s| s.buffer)
@@ -13483,10 +13522,7 @@ mod slab {
         }
     }
 
-    struct Slab {
-        buffer: ID3D12Resource,
-        data: *mut u8,
-        gpu: u64,
+    struct RangePool {
         cap: u64,
         /// Bump frontier of guaranteed-zeroed virgin memory `[virgin, cap)`.
         virgin: u64,
@@ -13494,10 +13530,17 @@ mod slab {
         free: BTreeMap<u64, u64>,
         free_bytes: u64,
     }
-    // SAFETY: D3D12 resources are free-threaded; `data` is a persistent WC mapping.
-    unsafe impl Send for Slab {}
 
-    impl Slab {
+    impl RangePool {
+        fn new(cap: u64, virgin: u64) -> Self {
+            Self {
+                cap,
+                virgin,
+                free: BTreeMap::new(),
+                free_bytes: 0,
+            }
+        }
+
         fn is_empty(&self) -> bool {
             self.free_bytes + (self.cap - self.virgin) == self.cap
         }
@@ -13544,8 +13587,19 @@ mod slab {
         }
     }
 
-    static SLABS: Mutex<Vec<Option<Slab>>> = Mutex::new(Vec::new());
-    static CREATING: Mutex<()> = Mutex::new(());
+    struct Slab {
+        buffer: ID3D12Resource,
+        data: *mut u8,
+        gpu: u64,
+        arena: RangePool,
+    }
+    // SAFETY: D3D12 resources are free-threaded; `data` is a persistent WC mapping.
+    unsafe impl Send for Slab {}
+
+    static RW_SLABS: Mutex<Vec<Option<Slab>>> = Mutex::new(Vec::new());
+    static RW_CREATING: Mutex<()> = Mutex::new(());
+    static RO_SLABS: Mutex<Vec<Option<Slab>>> = Mutex::new(Vec::new());
+    static RO_CREATING: Mutex<()> = Mutex::new(());
     static DIRECT_SLABS: Mutex<Vec<Option<Slab>>> = Mutex::new(Vec::new());
     static DIRECT_CREATING: Mutex<()> = Mutex::new(());
 
@@ -13553,12 +13607,12 @@ mod slab {
         pool: &mut [Option<Slab>],
         slot: u64,
         prefer_virgin: bool,
-        direct: bool,
+        kind: SlabKind,
     ) -> Option<(ID3D12Resource, *mut u8, u64, Lease, bool)> {
         if prefer_virgin {
             for (i, entry) in pool.iter_mut().enumerate() {
                 if let Some(s) = entry
-                    && let Some(base) = s.alloc_virgin(slot)
+                    && let Some(base) = s.arena.alloc_virgin(slot)
                 {
                     let ptr = if s.data.is_null() {
                         std::ptr::null_mut()
@@ -13566,12 +13620,12 @@ mod slab {
                         // SAFETY: `base + slot <= SLAB_BYTES` within the mapped slab.
                         unsafe { s.data.add(base as usize) }
                     };
-                    return Some((s.buffer.clone(), ptr, s.gpu + base, Lease { slab: i, direct, base, len: slot }, true));
+                    return Some((s.buffer.clone(), ptr, s.gpu + base, Lease { slab: i, kind, base, len: slot }, true));
                 }
             }
             for (i, entry) in pool.iter_mut().enumerate() {
                 if let Some(s) = entry
-                    && let Some(base) = s.alloc_free(slot)
+                    && let Some(base) = s.arena.alloc_free(slot)
                 {
                     let ptr = if s.data.is_null() {
                         std::ptr::null_mut()
@@ -13579,13 +13633,13 @@ mod slab {
                         // SAFETY: `base + slot <= SLAB_BYTES` within the mapped slab.
                         unsafe { s.data.add(base as usize) }
                     };
-                    return Some((s.buffer.clone(), ptr, s.gpu + base, Lease { slab: i, direct, base, len: slot }, false));
+                    return Some((s.buffer.clone(), ptr, s.gpu + base, Lease { slab: i, kind, base, len: slot }, false));
                 }
             }
         } else {
             for (i, entry) in pool.iter_mut().enumerate() {
                 if let Some(s) = entry
-                    && let Some(base) = s.alloc_free(slot)
+                    && let Some(base) = s.arena.alloc_free(slot)
                 {
                     let ptr = if s.data.is_null() {
                         std::ptr::null_mut()
@@ -13593,12 +13647,12 @@ mod slab {
                         // SAFETY: `base + slot <= SLAB_BYTES` within the mapped slab.
                         unsafe { s.data.add(base as usize) }
                     };
-                    return Some((s.buffer.clone(), ptr, s.gpu + base, Lease { slab: i, direct, base, len: slot }, false));
+                    return Some((s.buffer.clone(), ptr, s.gpu + base, Lease { slab: i, kind, base, len: slot }, false));
                 }
             }
             for (i, entry) in pool.iter_mut().enumerate() {
                 if let Some(s) = entry
-                    && let Some(base) = s.alloc_virgin(slot)
+                    && let Some(base) = s.arena.alloc_virgin(slot)
                 {
                     let ptr = if s.data.is_null() {
                         std::ptr::null_mut()
@@ -13606,7 +13660,7 @@ mod slab {
                         // SAFETY: `base + slot <= SLAB_BYTES` within the mapped slab.
                         unsafe { s.data.add(base as usize) }
                     };
-                    return Some((s.buffer.clone(), ptr, s.gpu + base, Lease { slab: i, direct, base, len: slot }, true));
+                    return Some((s.buffer.clone(), ptr, s.gpu + base, Lease { slab: i, kind, base, len: slot }, true));
                 }
             }
         }
@@ -13618,55 +13672,50 @@ mod slab {
         if slot > MAX_LEN {
             return None;
         }
+        let kind = slab_kind_for(prefer_virgin);
         {
-            let mut pool = SLABS.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some((b, _, g, l, v)) = try_alloc_locked(&mut pool, slot, prefer_virgin, false) {
+            let mut pool = pool_for(kind).lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((b, _, g, l, v)) = try_alloc_locked(&mut pool, slot, prefer_virgin, kind) {
                 return Some((b, g, l, v));
             }
         }
-        // Single-flight slab creation outside `SLABS` lock.
-        let _creating = CREATING.lock().unwrap_or_else(|e| e.into_inner());
+        // Single-flight slab creation outside the pool lock.
+        let _creating = creating_for(kind).lock().unwrap_or_else(|e| e.into_inner());
         {
-            let mut pool = SLABS.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some((b, _, g, l, v)) = try_alloc_locked(&mut pool, slot, prefer_virgin, false) {
+            let mut pool = pool_for(kind).lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((b, _, g, l, v)) = try_alloc_locked(&mut pool, slot, prefer_virgin, kind) {
                 return Some((b, g, l, v));
             }
         }
         let host = crate::host::host()?;
         let cap = slab_bytes();
+        // `RO_SLABS` is kept as a physically separate `ID3D12Resource` pool (eliminating
+        // whole-resource `id=1003` aliasing against writable `RW_SLABS` slices) while
+        // retaining `ALLOW_UNORDERED_ACCESS` via `host.uav_buffer` so the rare
+        // `uploaded_copy` `Leave::ShaderWrites` fallback remains sound.
         let buffer = host.uav_buffer(crate::hostmem::Pool::Copies, cap)?;
-        crate::host::name(&buffer, || format!("shadow small-buffer slab ({} MiB)", cap >> 20));
+        crate::host::name(&buffer, || format!("shadow small-buffer {} ({} MiB)", slab_label(kind), cap >> 20));
         // SAFETY: live D3D12 buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-        let mut pool = SLABS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut pool = pool_for(kind).lock().unwrap_or_else(|e| e.into_inner());
+        let slab = Slab {
+            buffer: buffer.clone(),
+            data: std::ptr::null_mut(),
+            gpu,
+            arena: RangePool::new(cap, slot),
+        };
         let idx = match pool.iter().position(Option::is_none) {
             Some(i) => {
-                pool[i] = Some(Slab {
-                    buffer: buffer.clone(),
-                    data: std::ptr::null_mut(),
-                    gpu,
-                    cap,
-                    virgin: slot,
-                    free: BTreeMap::new(),
-                    free_bytes: 0,
-                });
+                pool[i] = Some(slab);
                 i
             }
             None => {
                 let i = pool.len();
-                pool.push(Some(Slab {
-                    buffer: buffer.clone(),
-                    data: std::ptr::null_mut(),
-                    gpu,
-                    cap,
-                    virgin: slot,
-                    free: BTreeMap::new(),
-                    free_bytes: 0,
-                }));
+                pool.push(Some(slab));
                 i
             }
         };
-        Some((buffer, gpu, Lease { slab: idx, direct: false, base: 0, len: slot }, true))
+        Some((buffer, gpu, Lease { slab: idx, kind, base: 0, len: slot }, true))
     }
 
     /// Allocates a slice inside a 4 MiB ReBAR `GPU_UPLOAD` small-buffer slab
@@ -13679,14 +13728,14 @@ mod slab {
         }
         {
             let mut pool = DIRECT_SLABS.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(hit) = try_alloc_locked(&mut pool, slot, false, true) {
+            if let Some(hit) = try_alloc_locked(&mut pool, slot, false, SlabKind::Direct) {
                 return Some(hit);
             }
         }
         let _creating = DIRECT_CREATING.lock().unwrap_or_else(|e| e.into_inner());
         {
             let mut pool = DIRECT_SLABS.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(hit) = try_alloc_locked(&mut pool, slot, false, true) {
+            if let Some(hit) = try_alloc_locked(&mut pool, slot, false, SlabKind::Direct) {
                 return Some(hit);
             }
         }
@@ -13697,34 +13746,24 @@ mod slab {
         // SAFETY: live D3D12 buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
         let mut pool = DIRECT_SLABS.lock().unwrap_or_else(|e| e.into_inner());
+        let slab = Slab {
+            buffer: buffer.clone(),
+            data,
+            gpu,
+            arena: RangePool::new(cap, slot),
+        };
         let idx = match pool.iter().position(Option::is_none) {
             Some(i) => {
-                pool[i] = Some(Slab {
-                    buffer: buffer.clone(),
-                    data,
-                    gpu,
-                    cap,
-                    virgin: slot,
-                    free: BTreeMap::new(),
-                    free_bytes: 0,
-                });
+                pool[i] = Some(slab);
                 i
             }
             None => {
                 let i = pool.len();
-                pool.push(Some(Slab {
-                    buffer: buffer.clone(),
-                    data,
-                    gpu,
-                    cap,
-                    virgin: slot,
-                    free: BTreeMap::new(),
-                    free_bytes: 0,
-                }));
+                pool.push(Some(slab));
                 i
             }
         };
-        Some((buffer, data, gpu, Lease { slab: idx, direct: true, base: 0, len: slot }, true))
+        Some((buffer, data, gpu, Lease { slab: idx, kind: SlabKind::Direct, base: 0, len: slot }, true))
     }
 
     #[cfg(test)]
@@ -13746,32 +13785,43 @@ mod slab {
         }
 
         #[test]
-        fn free_range_coalesces_left_right_and_both() {
-            let mut free: BTreeMap<u64, u64> = BTreeMap::new();
-            let mut free_bytes = 0u64;
-            let insert = |free: &mut BTreeMap<u64, u64>, fb: &mut u64, mut base: u64, mut len: u64| {
-                *fb += len;
-                if let Some((&prev_at, &prev_len)) = free.range(..base).next_back()
-                    && prev_at + prev_len == base
-                {
-                    free.remove(&prev_at);
-                    base = prev_at;
-                    len += prev_len;
-                }
-                if let Some(&next_len) = free.get(&(base + len)) {
-                    free.remove(&(base + len));
-                    len += next_len;
-                }
-                free.insert(base, len);
-            };
-            insert(&mut free, &mut free_bytes, 0, ALIGN);
-            insert(&mut free, &mut free_bytes, 2 * ALIGN, ALIGN);
-            assert_eq!(free.len(), 2);
+        fn rw_ro_and_direct_slabs_are_isolated_pools() {
+            assert_eq!(slab_kind_for(true), SlabKind::Rw);
+            assert_eq!(slab_kind_for(false), SlabKind::Ro);
+            assert_eq!(slab_label(SlabKind::Rw), "rw-slab");
+            assert_eq!(slab_label(SlabKind::Ro), "ro-slab");
+            assert!(!std::ptr::eq(pool_for(SlabKind::Rw), pool_for(SlabKind::Ro)));
+            assert!(!std::ptr::eq(pool_for(SlabKind::Rw), pool_for(SlabKind::Direct)));
+            assert!(!std::ptr::eq(pool_for(SlabKind::Ro), pool_for(SlabKind::Direct)));
+            assert!(!std::ptr::eq(creating_for(SlabKind::Rw), creating_for(SlabKind::Ro)));
+            assert!(!std::ptr::eq(creating_for(SlabKind::Rw), creating_for(SlabKind::Direct)));
+            assert!(!std::ptr::eq(creating_for(SlabKind::Ro), creating_for(SlabKind::Direct)));
+        }
+
+        #[test]
+        fn range_pool_coalesces_reuses_and_tracks_empty() {
+            let mut arena = RangePool::new(4 * ALIGN, 0);
+            assert!(arena.is_empty());
+            assert_eq!(arena.alloc_virgin(ALIGN), Some(0));
+            assert_eq!(arena.alloc_virgin(ALIGN), Some(ALIGN));
+            assert_eq!(arena.alloc_virgin(ALIGN), Some(2 * ALIGN));
+            assert!(!arena.is_empty());
+
+            arena.free_range(0, ALIGN);
+            arena.free_range(2 * ALIGN, ALIGN);
+            assert_eq!(arena.free.len(), 2);
             // Bridge the gap -> single coalesced interval `[0, 3 * ALIGN)`.
-            insert(&mut free, &mut free_bytes, ALIGN, ALIGN);
-            assert_eq!(free.len(), 1);
-            assert_eq!(free.get(&0), Some(&(3 * ALIGN)));
-            assert_eq!(free_bytes, 3 * ALIGN);
+            arena.free_range(ALIGN, ALIGN);
+            assert_eq!(arena.free.len(), 1);
+            assert_eq!(arena.free.get(&0), Some(&(3 * ALIGN)));
+            assert_eq!(arena.free_bytes, 3 * ALIGN);
+            assert!(arena.is_empty());
+
+            // Reuse splits the coalesced block cleanly.
+            assert_eq!(arena.alloc_free(ALIGN), Some(0));
+            assert!(!arena.is_empty());
+            assert_eq!(arena.free.get(&ALIGN), Some(&(2 * ALIGN)));
+            assert_eq!(arena.free_bytes, 2 * ALIGN);
         }
     }
 }
