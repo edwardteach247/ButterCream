@@ -3870,11 +3870,10 @@ impl HostPipeline {
                 crate::indirect::BoundClass::classify(s.shader.hash.as_str())
             });
             let sr_shift = stages.first().map_or(SrShift::None, |s| {
-                if s.shader.hash.eq_ignore_ascii_case("63381c3250b287fa")
-                    || s.shader.hash.eq_ignore_ascii_case("ff6fdf23ce0b9048")
-                {
-                    SrShift::Filter
-                } else if s.shader.hash.eq_ignore_ascii_case("9a33a94e28209a2f") {
+                // `63381c3250b287fa` and `ff6fdf23ce0b9048` now run 4 passes in 1 group on
+                // the title's own `+0x120/+0x60` lists (`by_hash/code.rs`, from
+                // `zeldapkmn/larp-RT` `60d5d4a16`); shifting `+64 B` hit unused `+0xa0/+0xe0`.
+                if s.shader.hash.eq_ignore_ascii_case("9a33a94e28209a2f") {
                     SrShift::WaterResolve
                 } else {
                     SrShift::None
