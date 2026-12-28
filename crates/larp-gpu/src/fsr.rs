@@ -2490,6 +2490,8 @@ cbuffer Extent : register(b0) {
     uint out_h;
 };
 
+groupshared float4 src_tile[10][10];
+
 bool is_nonfinite_rgb(float3 rgb) {
     uint3 b = asuint(rgb);
     return any((b & 0x7F800000u) == 0x7F800000u);
@@ -2500,13 +2502,33 @@ float luma709(float3 c) {
 }
 
 [numthreads(8, 8, 1)]
-void larp_fsr_dering(uint3 id : SV_DispatchThreadID) {
-    if (id.x >= out_w || id.y >= out_h) return;
-    float4 o = dst[id.xy];
-    if (is_nonfinite_rgb(o.xyz)) return;
-    float2 uv = (float2(id.xy) + 0.5) * (float2(src_w, src_h) / float2(out_w, out_h)) - 0.5;
-    int2 center = int2(floor(uv + 0.5));
+void larp_fsr_dering(
+    uint3 id : SV_DispatchThreadID,
+    uint3 gid : SV_GroupID,
+    uint gi : SV_GroupIndex
+) {
+    float2 ratio = float2(src_w, src_h) / float2(out_w, out_h);
+    int2 origin = int2(floor((float2(gid.xy * 8u) + 0.5) * ratio)) - int2(1, 1);
     int2 lim = int2(int(src_w) - 1, int(src_h) - 1);
+    bool in_out = id.x < out_w && id.y < out_h;
+    // Load the 10x10 render-res tile covering any <=1.0x upscale 8x8 output group
+    // (cuts src.Load taps from 576 -> 100 and precomputes non-finite + luma709 once).
+    for (uint k = gi; k < 100u; k += 64u) {
+        uint ty = k / 10u;
+        uint tx = k - ty * 10u;
+        int2 q = clamp(origin + int2(int(tx), int(ty)), int2(0, 0), lim);
+        float3 s = src.Load(int3(q, 0)).xyz;
+        if (is_nonfinite_rgb(s)) {
+            src_tile[ty][tx] = float4(0.0, 0.0, 0.0, -1.0);
+        } else {
+            s = max(s, 0.0.xxx);
+            src_tile[ty][tx] = float4(s, luma709(s));
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (!in_out) return;
+    int2 center = int2(floor((float2(id.xy) + 0.5) * ratio));
+    int2 base_l = clamp(center - origin, int2(1, 1), int2(8, 8));
     float3 nb_min = float3(1e30, 1e30, 1e30);
     float min_l = 1e30;
     float max_l = 0.0;
@@ -2515,20 +2537,19 @@ void larp_fsr_dering(uint3 id : SV_DispatchThreadID) {
     for (int dy = -1; dy <= 1; ++dy) {
         [unroll]
         for (int dx = -1; dx <= 1; ++dx) {
-            int2 q = clamp(center + int2(dx, dy), int2(0, 0), lim);
-            float3 s = src.Load(int3(q, 0)).xyz;
-            if (!is_nonfinite_rgb(s)) {
-                s = max(s, 0.0.xxx);
-                nb_min = min(nb_min, s);
-                float l = luma709(s);
-                min_l = min(min_l, l);
-                max_l = max(max_l, l);
+            float4 t = src_tile[base_l.y + dy][base_l.x + dx];
+            if (t.w >= 0.0) {
+                nb_min = min(nb_min, t.xyz);
+                min_l = min(min_l, t.w);
+                max_l = max(max_l, t.w);
                 any_ok = true;
             }
         }
     }
-    if (!any_ok) return;
-    if (max_l <= min_l * 4.0 + 0.25) return;
+    // Skip the 4K typed-UAV load on smooth/low-contrast pixels (vast majority of the frame).
+    if (!any_ok || max_l <= min_l * 4.0 + 0.25) return;
+    float4 o = dst[id.xy];
+    if (is_nonfinite_rgb(o.xyz)) return;
     float3 clamped = max(o.xyz, nb_min);
     if (any(clamped > o.xyz)) {
         dst[id.xy] = float4(clamped, o.w);
@@ -2548,7 +2569,7 @@ void larp_fsr_dering(uint3 id : SV_DispatchThreadID) {
         let src_h = render[1].min(src_tex[1]);
         let out_w = upscale[0].min(out_tex[0]);
         let out_h = upscale[1].min(out_tex[1]);
-        if src_w == 0 || src_h == 0 || out_w == 0 || out_h == 0 {
+        if src_w == 0 || src_h == 0 || out_w == 0 || out_h == 0 || src_w > out_w || src_h > out_h {
             return None;
         }
         let groups = [out_w.div_ceil(sanitize::GROUP), out_h.div_ceil(sanitize::GROUP)];
@@ -2807,6 +2828,7 @@ void larp_fsr_dering(uint3 id : SV_DispatchThreadID) {
         fn fsr_dering_constants_clamp_to_texture_bounds() {
             assert_eq!(dering_constants([0, 720], [1280, 720], [1920, 1080], [1920, 1080]), None);
             assert_eq!(dering_constants([1280, 720], [1280, 720], [1920, 0], [1920, 1080]), None);
+            assert_eq!(dering_constants([1920, 1080], [1920, 1080], [1280, 720], [1280, 720]), None);
             let (c, g) = dering_constants([1280, 720], [1600, 900], [2560, 1440], [1920, 1080]).unwrap();
             assert_eq!(c, [1280, 720, 1920, 1080]);
             assert_eq!(g, [240, 135]);
