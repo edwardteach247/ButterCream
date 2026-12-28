@@ -260,7 +260,7 @@ impl Module {
             return false;
         };
         self.call_args(src, "dx.op.createHandleFromHeap")
-            .is_some_and(|args| args.len() >= 3 && self.int_k(args[2]) == Some((_, 0)))
+            .is_some_and(|args| args.len() >= 3 && matches!(self.int_k(args[2]), Some((_, 0))))
     }
 
     /// True when `id` is safe to hoist across a pixel-shader branch without changing semantics.
@@ -274,7 +274,7 @@ impl Module {
                 }
                 let name = self.funcs[*f as usize].name.as_str();
                 if name == "dx.op.createHandleFromHeap" {
-                    return args.len() >= 3 && self.int_k(args[2]) == Some((_, 0));
+                    return args.len() >= 3 && matches!(self.int_k(args[2]), Some((_, 0)));
                 }
                 name.starts_with("dx.op.cbufferLoadLegacy")
                     || name.starts_with("dx.op.binary.")

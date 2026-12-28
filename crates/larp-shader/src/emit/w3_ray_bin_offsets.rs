@@ -507,7 +507,8 @@ pub fn emit_cs(table_slot: u8, packed_t252: bool) -> HostShader {
     let team_mask = s.m.i32(TEAM - 1);
     let member = s.m.bin(cur_p4, Bin::And, lane, team_mask);
     let team_id = s.m.bin(cur_p4, Bin::LShr, lane, two_i);
-    let total_plus_tm1 = s.m.bin(cur_p4, Bin::Add, total, s.m.i32(TEAMS - 1));
+    let teams_m1 = s.m.i32(TEAMS - 1);
+    let total_plus_tm1 = s.m.bin(cur_p4, Bin::Add, total, teams_m1);
     let slice = s.m.bin(cur_p4, Bin::LShr, total_plus_tm1, four_i);
     let pos_raw = s.m.bin(cur_p4, Bin::Mul, team_id, slice);
     let pos0 = umin_u32(&mut s, cur_p4, pos_raw, total);
