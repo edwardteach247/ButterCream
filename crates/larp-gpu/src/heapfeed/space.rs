@@ -1957,6 +1957,7 @@ impl ContiguousWindow {
             }
             CONTIGUOUS_REBAR_TILES.fetch_add(u64::from(tiles), Relaxed);
             rebar_cpu_ptr = ptr.cast();
+            crate::hostmem::heap(crate::hostmem::Pool::FedHeap, &heap);
             rebar_heaps.push(heap);
             rebar_placed.push(mapped_res);
         }
@@ -2047,6 +2048,7 @@ impl ContiguousWindow {
             for g in u64::from(base_tile)..u64::from(base_tile + tiles) {
                 let _ = tracker.hold(g);
             }
+            crate::hostmem::heap(crate::hostmem::Pool::FedHeap, &heap);
             default_heaps.push(heap);
         }
 
@@ -2077,6 +2079,7 @@ impl ContiguousWindow {
             let mut staging_ptr = std::ptr::null_mut();
             // SAFETY: UPLOAD resource is persistently CPU-mappable.
             unsafe { staging.Map(0, None, Some(&mut staging_ptr)) }.ok()?;
+            crate::hostmem::committed(crate::hostmem::Pool::Upload, &up_props, &staging);
             // SAFETY: command allocator and list bound to DIRECT mapper queue.
             let allocator: ID3D12CommandAllocator = unsafe { device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }.ok()?;
             let list: ID3D12GraphicsCommandList = unsafe {
