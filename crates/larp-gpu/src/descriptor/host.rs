@@ -6590,6 +6590,32 @@ fn view_object_addr(view: &View) -> u64 {
             return None;
         }
         let mut view = (tag == VIEW_TAG).then(|| view_at(i, generation)).flatten();
+        // Fast-exit for `Again::Pick` (`p_null0` ~585k/tour on 970M, ~1.2M on 6700 XT)
+        // when the slot is already unmade and has no held/installed/buffer/registry state.
+        if !mark_changed
+            && prev_made == 0
+            && view.is_none()
+            && matches!(again_mode, Again::Pick(_))
+        {
+            if self.buffer_slot_held(index) {
+                if let Again::Pick(out) = again_mode {
+                    out.held = true;
+                    out.path = PickPath::Held;
+                }
+                return None;
+            }
+            let reg_tex = self
+                .is_registry_tex
+                .get(reg_word)
+                .is_some_and(|w| w.load(std::sync::atomic::Ordering::Relaxed) & reg_bit != 0);
+            if !reg_tex && !self.has_installed_bit(index) && !self.is_buffer_bit(index) {
+                if let Again::Pick(out) = again_mode {
+                    out.entry = super::entry_of([tag, i, generation]);
+                    out.path = PickPath::Null0;
+                }
+                return None;
+            }
+        }
         let (resolved_retry, source_guard) = if let Some(pending) = retry {
             resolve_paging_retry_cold(pending, view.as_ref()?)?
         } else {
@@ -6696,7 +6722,8 @@ fn view_object_addr(view: &View) -> u64 {
             // have run before a list that reads this slot: the slot keeps
             // showing the same texture at its old levels until it has
             // (`crate::texevents::hold`; made then by the drain).
-            let event = crate::texevents::takes(&view);
+            let event = !matches!(&view, View::Placed(_, r, _) if r[0] == 1)
+                && crate::texevents::takes(&view);
             let mut making = None;
             // (What the registry had for the record when that was decided:
             // the slot is made of it.)
@@ -9702,29 +9729,29 @@ fn make_with_shadow_ext(
             Some((None, 0))
         }
         View::Placed(unordered, resource, desc) => {
-            if crate::texevents::takes(view) {
-                return make_event(view, at, paging).map(|(kept, _)| (kept, 0));
-            }
-            if let Some(view) = placed_texture_with(view, true) {
-                let made = make_with_shadow_ext(&view, at, None, None, None, failure, bindless, false, paging);
-                #[cfg(feature = "diagnostics")]
-                if made.is_none()
-                    && let View::Shader(r, _) = view
-                {
-                    crate::nullviews::made(if crate::resource::host_resource(r as crate::object::This).is_none() {
-                        crate::nullviews::OLD_NO_HOST
-                    } else {
-                        crate::nullviews::OLD_REFUSED
-                    });
-                }
-                return made;
-            }
             const BUFFER: u32 = 1;
-            #[cfg(feature = "diagnostics")]
-            if !*unordered && resource[0] != BUFFER {
-                crate::nullviews::made(crate::nullviews::OLD_NO_RESOURCE);
-            }
             if resource[0] != BUFFER {
+                if crate::texevents::takes(view) {
+                    return make_event(view, at, paging).map(|(kept, _)| (kept, 0));
+                }
+                if let Some(view) = placed_texture_with(view, true) {
+                    let made = make_with_shadow_ext(&view, at, None, None, None, failure, bindless, false, paging);
+                    #[cfg(feature = "diagnostics")]
+                    if made.is_none()
+                        && let View::Shader(r, _) = view
+                    {
+                        crate::nullviews::made(if crate::resource::host_resource(r as crate::object::This).is_none() {
+                            crate::nullviews::OLD_NO_HOST
+                        } else {
+                            crate::nullviews::OLD_REFUSED
+                        });
+                    }
+                    return made;
+                }
+                #[cfg(feature = "diagnostics")]
+                if !*unordered {
+                    crate::nullviews::made(crate::nullviews::OLD_NO_RESOURCE);
+                }
                 // shortcut: unordered access to a texture the title placed
                 // itself is not mirrored; give it a resource as shader
                 // views of such textures get when a dispatch writes one.
