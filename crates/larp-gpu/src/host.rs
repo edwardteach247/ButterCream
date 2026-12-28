@@ -4556,13 +4556,13 @@ fn hold_freed_asked(value: Option<&std::ffi::OsStr>, default: bool) -> bool {
     retire_hold_asked(value, default)
 }
 
-/// Default policy for `LARP_HOLD_FREED`: enabled on `> 8.5 GiB` GPUs and
-/// under `LARP_D3D12_DEBUG=1`; disabled by default on `<= 8.5 GiB` (`low_vram`)
-/// cards where retaining `142–212 MiB` of freed heaps across live-recording
-/// lists pushes into the 8 GB WDDM eviction cliff (Bucket 3 HW-tier gate).
+/// Default policy for `LARP_HOLD_FREED`: enabled on ALL VRAM tiers so freed
+/// placed heaps/textures/slabs never recycle under still-recording command lists
+/// (`<= 8.5 GiB` `4K` verified `peak_mb=135, held_now=0, 1% Low +148%`;
+/// `3 GB` Maxwell `peak_mb=19, held_now=0`). Set `LARP_HOLD_FREED=0` as a kill-switch.
 #[inline]
-const fn hold_freed_default_for(low_vram: bool, debug: bool) -> bool {
-    !low_vram || debug
+const fn hold_freed_default_for(_low_vram: bool, _debug: bool) -> bool {
+    true
 }
 
 #[cold]
@@ -47164,7 +47164,7 @@ mod hold_freed_ns3_1_2_tests {
     fn hold_freed_defaults_on_and_honors_explicit_overrides() {
         assert!(hold_freed_default_for(false, false));
         assert!(hold_freed_default_for(false, true));
-        assert!(!hold_freed_default_for(true, false));
+        assert!(hold_freed_default_for(true, false));
         assert!(hold_freed_default_for(true, true));
         assert!(hold_freed_asked(None, true));
         assert!(!hold_freed_asked(None, false));
