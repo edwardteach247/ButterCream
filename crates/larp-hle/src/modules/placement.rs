@@ -79,7 +79,7 @@ pub struct GroupAffinity {
 const CONSOLE_PROCESSORS: usize = 14;
 
 /// Why the host has no core for each console processor.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum NoCores {
     /// The host would not describe its cores.
     NotTold,
