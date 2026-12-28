@@ -2271,9 +2271,11 @@ pub(crate) fn parse_raw_uv_header(bytes: &[u8]) -> Option<RawUvStreamHeader> {
     })
 }
 
-/// Locates the `(table_slot, entry_index)` of RAGE's 116-byte `grcRtHitRecord`
+/// Locates the `(table_slot, table_offset_dwords)` of RAGE's 116-byte `grcRtHitRecord`
 /// SRV table inside a ray-hit lookup shader's `table_used` list (requires both
 /// a 68-byte and a 116-byte `Srv`, matching `pipeline/host.rs::ended_entries`).
+/// Keeps raw `table_offset_dwords` so callers compute `table_va + offset * 4`
+/// accurately even when `table_offset_dwords` is not a multiple of 8.
 pub(crate) fn find_hit_record_table_entry(table_used: &[larp_shader::UsedResource]) -> Option<(u8, u32)> {
     let has_68 = table_used
         .iter()
@@ -2284,7 +2286,7 @@ pub(crate) fn find_hit_record_table_entry(table_used: &[larp_shader::UsedResourc
     table_used
         .iter()
         .find(|u| u.kind == larp_shader::ResourceType::Srv && u.stride == HIT_RECORD_BYTES as u32)
-        .map(|u| (u.slot, u.table_offset_dwords / 8))
+        .map(|u| (u.slot, u.table_offset_dwords))
 }
 
 #[derive(Clone)]
@@ -6964,9 +6966,14 @@ mod tests {
             mk(larp_shader::ResourceType::Srv, 2, 16, 68),
             mk(larp_shader::ResourceType::Srv, 3, 24, 116),
         ];
-        assert_eq!(find_hit_record_table_entry(&lookup), Some((3, 3)));
+        assert_eq!(find_hit_record_table_entry(&lookup), Some((3, 24)));
         assert_eq!(find_hit_record_table_entry(&lookup[..1]), None);
         assert_eq!(find_hit_record_table_entry(&lookup[1..]), None);
+        let non_aligned = [
+            mk(larp_shader::ResourceType::Srv, 2, 16, 68),
+            mk(larp_shader::ResourceType::Srv, 3, 25, 116),
+        ];
+        assert_eq!(find_hit_record_table_entry(&non_aligned), Some((3, 25)));
         let uav_only = [
             mk(larp_shader::ResourceType::Srv, 2, 16, 68),
             mk(larp_shader::ResourceType::Uav, 3, 24, 116),

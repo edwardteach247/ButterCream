@@ -2774,6 +2774,9 @@ pub(crate) struct Quick {
     pub(crate) index: u32,
     /// Flag bits in `28..31` (`TEXTURE`, `LIST_STEADY_TEX`, `FED_HELD_READ`, `OF_NOTHING`).
     pub(crate) flags: u32,
+    /// Pre-validated `StageLookupCtx::numbered(index)` from `tls_peek_kept_for_raw`,
+    /// or `u32::MAX` when absent.
+    pub(crate) pre_n: u32,
     pub(crate) texture: bool,
     /// The slot was carried in the record (else the table answered).
     pub(crate) carried: bool,
@@ -2788,6 +2791,7 @@ impl Quick {
         Self {
             index,
             flags,
+            pre_n: u32::MAX,
             texture: flags & TEXTURE != 0,
             carried,
             domain,
@@ -3143,8 +3147,11 @@ impl StageLookupCtx {
             return None;
         }
         let domain = if kind == 0 { DOMAIN_TABLE } else { DOMAIN_PLACED };
-        let quick = Quick::from_flags(index, flags, false, domain);
-        Some((self.numbered(index)?, quick, kept))
+        let n = self.numbered(index)?;
+        let mut quick = Quick::from_flags(index, flags, false, domain);
+        // `numbered` bounds `n < self.heap_slots <= u32::MAX`, so `n` never collides with `u32::MAX`.
+        quick.pre_n = n as u32;
+        Some((n, quick, kept))
     }
 
     #[inline(always)]
@@ -3231,14 +3238,19 @@ impl StageLookupCtx {
 }
 
 /// Flush thread-local Cycle 8 Stage 0 counters every 4,096 calls (zero per-call atomics).
+#[cfg(feature = "diagnostics")]
 const TLS_STAT_FLUSH_MASK: u32 = 4096 - 1;
 
+#[cfg(feature = "diagnostics")]
 static OPT_PUT_KEPT_WRITTEN: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "diagnostics")]
 static OPT_KEPT_PREFETCH_HOISTED: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "diagnostics")]
 static OPT_STAT_LOGS: AtomicU64 = AtomicU64::new(0);
 
 /// Trailing cacheline-isolated TLS accumulators so periodic stat updates never
 /// dirty either `sets[idx]` or `StageTlsCache`'s read-mostly header line.
+#[cfg(feature = "diagnostics")]
 #[repr(C, align(64))]
 struct TlsOptStats {
     put_kept_written: u32,
@@ -3256,6 +3268,7 @@ struct StageTlsCache {
     heap_slots: u32,
     sets: [TlsSet; STAGE_TLS_SETS],
     shared: [SharedSet; STAGE_TLS_SHARED_SETS],
+    #[cfg(feature = "diagnostics")]
     opt_stats: TlsOptStats,
 }
 
@@ -3448,6 +3461,7 @@ impl StageTlsCache {
         self.put_quick_synced(words, index, flags);
     }
 
+    #[cfg(feature = "diagnostics")]
     #[inline(always)]
     fn record_put_kept_flush(&mut self) {
         let calls = self.opt_stats.put_kept_calls.wrapping_add(1);
@@ -3457,7 +3471,7 @@ impl StageTlsCache {
         }
     }
 
-    #[cfg(not(feature = "diagnostics"))]
+    #[cfg(feature = "diagnostics")]
     #[inline(always)]
     fn note_kept_prefetch_hoisted(&mut self) {
         let hoisted = self.opt_stats.kept_prefetch_hoisted.wrapping_add(1);
@@ -3467,6 +3481,7 @@ impl StageTlsCache {
         }
     }
 
+    #[cfg(feature = "diagnostics")]
     #[cold]
     #[inline(never)]
     fn flush_opt_stats(&mut self) {
@@ -3524,8 +3539,11 @@ impl StageTlsCache {
         s.epoch[way] = ep;
         s.kept[way] = kept;
         s.lru = (way ^ 1) as u8;
-        self.opt_stats.put_kept_written = self.opt_stats.put_kept_written.wrapping_add(1);
-        self.record_put_kept_flush();
+        #[cfg(feature = "diagnostics")]
+        {
+            self.opt_stats.put_kept_written = self.opt_stats.put_kept_written.wrapping_add(1);
+            self.record_put_kept_flush();
+        }
     }
 
     #[cfg(test)]
@@ -4298,7 +4316,7 @@ pub(crate) fn read_staged_ctx<R>(
     }
 }
 
-#[inline(always)]
+#[inline]
 fn read_staged_placed_entry_ctx<R>(
     r: &Record,
     word: u32,
@@ -4597,44 +4615,41 @@ pub(crate) fn finish_take_ctx_ref_defer(
     }
 }
 
-/// Hot-split variant of [`finish_take_ctx_ref_defer`] that avoids constructing
-/// or copying the 160 B / align-32 [`Got`] enum on the dominant `Staged` path
-/// (and avoids returning a 160 B `sret` across [`finish_take_ctx_slow`]).
-///
-/// Returns `(Some(taken), deferred)` without writing `cold_out` when staged;
-/// returns `(None, None)` only after initializing `cold_out` with a non-`Staged`
-/// [`Got`] variant.
+/// Builds a [`Taken`] directly from a validated non-null `QuickHint::Kept`
+/// pointer and hoists its `Shadow` / `HostTexture` / `Kept::texture` prefetch
+/// on non-diagnostics builds (counting hoisted takes under `diagnostics`).
 #[inline(always)]
-pub(crate) fn finish_take_staged_or_cold(
+pub(crate) fn take_kept_hint_fast(kept: *const Kept, domain: u8, ctx: &StageLookupCtx) -> Taken {
+    #[cfg(not(feature = "diagnostics"))]
+    {
+        let _ = ctx;
+        prefetch_kept_target(live_ref(kept));
+    }
+    #[cfg(feature = "diagnostics")]
+    if !ctx.tls.is_null() {
+        // SAFETY: `ctx.tls` belongs to the calling thread (`StageLookupCtx` is `!Send`).
+        unsafe { (&mut *ctx.tls).note_kept_prefetch_hoisted() };
+    }
+    Taken {
+        shows: Shows::Kept(kept),
+        found: Found::Table,
+        made: false,
+        domain,
+    }
+}
+
+/// Fast-path staged lookup for [`QuickHint::Kept`] and verified
+/// [`QuickHint::TableEntry`]/[`QuickHint::PlacedEntry`] hints without
+/// allocating a 160 B [`Got`] buffer on the caller's stack.
+#[inline(always)]
+pub(crate) fn finish_take_hint_fast(
     r: &Record,
-    live: &Live,
     ctx: &StageLookupCtx,
     hint: &QuickHint,
-    cold_out: &mut std::mem::MaybeUninit<Got>,
-) -> (Option<Taken>, Option<DeferredTlsPut>) {
-    debug_assert!(live.serial() != 0, "a staged view taken for a list not live");
+) -> Option<(Taken, Option<DeferredTlsPut>)> {
     if let QuickHint::Kept(kept) = *hint {
-        // Hoist `Shadow` / `HostTexture` / `Kept::texture` prefetch ahead of
-        // `list_entry_finish_take` setup, `touched_counts`, and `Seen` checks,
-        // matching `TableEntry`/`PlacedEntry` (and avoiding duplicate prefetch in `draw.rs`).
-        #[cfg(not(feature = "diagnostics"))]
-        {
-            prefetch_kept_target(live_ref(kept));
-            if !ctx.tls.is_null() {
-                // SAFETY: `ctx.tls` belongs to the calling thread (`StageLookupCtx` is `!Send`).
-                unsafe { (&mut *ctx.tls).note_kept_prefetch_hoisted() };
-            }
-        }
         let domain = if r.generation >> KIND_SHIFT == 0 { DOMAIN_TABLE } else { DOMAIN_PLACED };
-        return (
-            Some(Taken {
-                shows: Shows::Kept(kept),
-                found: Found::Table,
-                made: false,
-                domain,
-            }),
-            None,
-        );
+        return Some((take_kept_hint_fast(kept, domain, ctx), None));
     }
     let entry_hint = match *hint {
         QuickHint::TableEntry { entry, kept, key, words } => Some((entry, kept, key, r.generation, words, false)),
@@ -4672,17 +4687,39 @@ pub(crate) fn finish_take_staged_or_cold(
                 } else {
                     None
                 };
-                return (
-                    Some(Taken {
+                return Some((
+                    Taken {
                         shows: Shows::Kept(kept),
                         found: Found::Table,
                         made: false,
                         domain: if is_placed { DOMAIN_PLACED } else { DOMAIN_TABLE },
-                    }),
+                    },
                     deferred,
-                );
+                ));
             }
         }
+    }
+    None
+}
+
+/// Hot-split variant of [`finish_take_ctx_ref_defer`] that avoids constructing
+/// or copying the 160 B / align-32 [`Got`] enum on the dominant `Staged` path
+/// (and avoids returning a 160 B `sret` across [`finish_take_ctx_slow`]).
+///
+/// Returns `(Some(taken), deferred)` without writing `cold_out` when staged;
+/// returns `(None, None)` only after initializing `cold_out` with a non-`Staged`
+/// [`Got`] variant.
+#[inline]
+pub(crate) fn finish_take_staged_or_cold(
+    r: &Record,
+    live: &Live,
+    ctx: &StageLookupCtx,
+    hint: &QuickHint,
+    cold_out: &mut std::mem::MaybeUninit<Got>,
+) -> (Option<Taken>, Option<DeferredTlsPut>) {
+    debug_assert!(live.serial() != 0, "a staged view taken for a list not live");
+    if let Some((taken, deferred)) = finish_take_hint_fast(r, ctx, hint) {
+        return (Some(taken), deferred);
     }
     let mut taken_out = std::mem::MaybeUninit::<Taken>::uninit();
     if finish_take_ctx_slow(r, live, ctx, &mut taken_out, cold_out) {
@@ -4693,18 +4730,20 @@ pub(crate) fn finish_take_staged_or_cold(
     }
 }
 
-/// Slow path for [`finish_take_staged_or_cold`]: returns `true` after writing
-/// `taken_out` for `Got::Staged`, or `false` after writing `cold_out` for any
-/// non-`Staged` [`Got`] variant (avoiding a 160 B `sret` return buffer).
+/// Slow path for [`finish_take_staged_or_cold`] and `draw::State::list_entry`:
+/// returns `true` after writing `taken_out` for `Got::Staged`, or `false` after
+/// writing `cold_out` for any non-`Staged` [`Got`] variant (avoiding a 160 B
+/// `sret` return buffer).
 #[cold]
 #[inline(never)]
-fn finish_take_ctx_slow(
+pub(crate) fn finish_take_ctx_slow(
     r: &Record,
     live: &Live,
     ctx: &StageLookupCtx,
     taken_out: &mut std::mem::MaybeUninit<Taken>,
     cold_out: &mut std::mem::MaybeUninit<Got>,
 ) -> bool {
+    debug_assert!(live.serial() != 0, "a staged view taken for a list not live");
     let got = finish_take_ctx_slow_inner(r, live, ctx);
     match got {
         Got::Staged(taken) => {
@@ -5508,47 +5547,108 @@ pub(crate) fn carry_placed_buffer_srv(
     }
 }
 
-/// Like [`carry_placed_buffer_srv`], accepting scalar descriptor fields directly
-/// from registers on the `create_placed_srv` fast path so `lanes` never spills
-/// to the stack; only the cold non-fed fallback re-reads `(rp, dp)`.
+/// Like [`carry_placed_buffer_srv`], accepting the 6 standard-buffer packed
+/// scalars directly from registers on `create_placed_srv`'s hot path so `lanes`
+/// never spills to the stack and the cold non-fed fallback reconstructs `words24`
+/// without volatile re-reads of `(rp, dp)`.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-pub(super) unsafe fn carry_placed_buffer_srv_raw(
-    rp: *const u32,
-    dp: *const u32,
+pub(super) fn carry_placed_buffer_srv_std(
+    align: u64,
     width: u64,
-    format: u32,
     first_element: u64,
-    num_elements: u32,
-    stride: u32,
-    flags: i32,
+    num_elements_stride: u64,
+    rf_fmt: u64,
+    mp_df: u64,
     address: u64,
     i: u32,
     generation: u32,
 ) -> ([u32; 5], Option<u32>) {
+    let format = (rf_fmt >> 32) as u32;
+    let num_elements = num_elements_stride as u32;
+    let stride = (num_elements_stride >> 32) as u32;
+    let flags = (mp_df >> 32) as u32 as i32;
     match carry_placed_buffer_srv_classify(i, generation, || {
         super::host::fed_bytes_with_stride_inner(format, stride, flags, first_element, num_elements, address, width)
     }) {
         Ok(res) => res,
-        // SAFETY: caller verified `rp` (`rp[0] == 1`) and `dp` (`dp[1] == 1`) remain valid.
-        Err((kind, way)) => unsafe { carry_placed_buffer_srv_non_fed_raw(rp, dp, address, i, generation, kind, way) },
+        Err((kind, way)) => carry_placed_buffer_srv_non_fed_std(
+            align,
+            width,
+            first_element,
+            num_elements_stride,
+            rf_fmt,
+            mp_df,
+            address,
+            i,
+            generation,
+            kind,
+            way,
+        ),
     }
 }
 
 #[cold]
 #[inline(never)]
-unsafe fn carry_placed_buffer_srv_non_fed_raw(
-    rp: *const u32,
-    dp: *const u32,
+#[allow(clippy::too_many_arguments)]
+fn carry_placed_buffer_srv_non_fed_std(
+    align: u64,
+    width: u64,
+    first_element: u64,
+    num_elements_stride: u64,
+    rf_fmt: u64,
+    mp_df: u64,
     address: u64,
     i: u32,
     generation: u32,
     kind: u32,
     way: Way,
 ) -> ([u32; 5], Option<u32>) {
-    // SAFETY: caller verified `rp` (`rp[0] == 1`) and `dp` (`dp[1] == 1`) remain valid.
-    let (lanes, _) = unsafe { super::load_placed_buffer_srv_lanes(rp, dp) };
-    let words24 = super::lanes_to_words24(&lanes);
+    let lanes = super::std_buf_srv_lanes_from_packed(
+        align,
+        width,
+        first_element,
+        num_elements_stride,
+        rf_fmt,
+        mp_df,
+    );
+    carry_placed_buffer_srv_non_fed_lanes(&lanes, address, i, generation, kind, way)
+}
+
+/// Like [`carry_placed_buffer_srv`], reusing already-loaded `lanes` on cold
+/// non-standard buffer fallbacks so `(rp, dp)` are never re-read.
+#[inline(always)]
+pub(super) fn carry_placed_buffer_srv_lanes(
+    lanes: &[u64; 12],
+    address: u64,
+    i: u32,
+    generation: u32,
+) -> ([u32; 5], Option<u32>) {
+    let width = lanes[2];
+    let format = lanes[7] as u32;
+    let first_element = lanes[9];
+    let num_elements = lanes[10] as u32;
+    let stride = (lanes[10] >> 32) as u32;
+    let flags = (lanes[11] as u32) as i32;
+    match carry_placed_buffer_srv_classify(i, generation, || {
+        super::host::fed_bytes_with_stride_inner(format, stride, flags, first_element, num_elements, address, width)
+    }) {
+        Ok(res) => res,
+        Err((kind, way)) => carry_placed_buffer_srv_non_fed_lanes(lanes, address, i, generation, kind, way),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn carry_placed_buffer_srv_non_fed_lanes(
+    lanes: &[u64; 12],
+    address: u64,
+    i: u32,
+    generation: u32,
+    kind: u32,
+    way: Way,
+) -> ([u32; 5], Option<u32>) {
+    let words24 = super::lanes_to_words24(lanes);
     carry_placed_buffer_srv_non_fed(&words24, address, i, generation, kind, way)
 }
 
@@ -7315,16 +7415,19 @@ mod ranged_tests {
 
         // Initial insert writes way 0 (MRU => lru victim = 1).
         cache.put_kept(m0, 0, w, 128, TEXTURE, k1);
+        #[cfg(feature = "diagnostics")]
         assert_eq!(cache.opt_stats.put_kept_written, 1);
         assert_eq!(cache.sets[idx].lru, 1);
 
         // Colliding key fills way 1 (MRU => lru victim = 0), making `w` LRU.
         cache.put_kept(m0, 0, same_set[0], 256, 0, k_alt);
+        #[cfg(feature = "diagnostics")]
         assert_eq!(cache.opt_stats.put_kept_written, 2);
         assert_eq!(cache.sets[idx].lru, 0);
 
         // Re-inserting existing `w` updates way 0 in place (no duplicate way) and flips MRU.
         cache.put_kept(m0, 0, w, 128, TEXTURE, k1);
+        #[cfg(feature = "diagnostics")]
         assert_eq!(cache.opt_stats.put_kept_written, 3);
         assert_eq!(cache.sets[idx].lru, 1);
         assert_eq!(cache.sets[idx].tag[0], w);
@@ -7332,6 +7435,7 @@ mod ranged_tests {
 
         // 3rd colliding key must evict `same_set[0]` (LRU way 1), keeping `w` (MRU way 0).
         cache.put_kept(m0, 0, same_set[1], 512, 0, k_third);
+        #[cfg(feature = "diagnostics")]
         assert_eq!(cache.opt_stats.put_kept_written, 4);
         assert!(cache.get(m0, 0, w).is_some(), "MRU way survives eviction");
         assert!(cache.get(m0, 0, same_set[1]).is_some(), "new way inserted");
@@ -7339,28 +7443,35 @@ mod ranged_tests {
 
         // Changing `packed` (flags or index) updates the entry cleanly.
         cache.put_kept(m0, 0, w, 128, TEXTURE | OF_NOTHING, k1);
+        #[cfg(feature = "diagnostics")]
         assert_eq!(cache.opt_stats.put_kept_written, 5);
         assert_eq!(cache.get(m0, 0, w), Some((128, TEXTURE | OF_NOTHING, k1)));
 
         cache.put_kept(m0, 0, w, 192, TEXTURE | OF_NOTHING, k1);
+        #[cfg(feature = "diagnostics")]
         assert_eq!(cache.opt_stats.put_kept_written, 6);
         assert_eq!(cache.get(m0, 0, w), Some((192, TEXTURE | OF_NOTHING, k1)));
 
         // Changing `kept` updates the entry (including null -> non-null upgrade).
         cache.put_kept(m0, 0, w, 192, TEXTURE | OF_NOTHING, k2);
+        #[cfg(feature = "diagnostics")]
         assert_eq!(cache.opt_stats.put_kept_written, 7);
         assert_eq!(cache.get(m0, 0, w), Some((192, TEXTURE | OF_NOTHING, k2)));
 
         // Domain epoch bump invalidates the old way and re-inserts cleanly.
         let m_bumped = [11u64, 20, 30];
         cache.put_kept(m_bumped, 0, w, 192, TEXTURE | OF_NOTHING, k2);
+        #[cfg(feature = "diagnostics")]
         assert_eq!(cache.opt_stats.put_kept_written, 8);
         assert_eq!(cache.get(m_bumped, 0, w), Some((192, TEXTURE | OF_NOTHING, k2)));
 
         // Flush resets TLS accumulators without panicking.
-        cache.flush_opt_stats();
-        assert_eq!(cache.opt_stats.put_kept_written, 0);
-        assert_eq!(cache.opt_stats.put_kept_calls, 0);
+        #[cfg(feature = "diagnostics")]
+        {
+            cache.flush_opt_stats();
+            assert_eq!(cache.opt_stats.put_kept_written, 0);
+            assert_eq!(cache.opt_stats.put_kept_calls, 0);
+        }
     }
 
     #[test]
@@ -7452,7 +7563,7 @@ mod ranged_tests {
             }
             _ => panic!("expected Got::Staged for PLACED QuickHint::Kept"),
         }
-        #[cfg(not(feature = "diagnostics"))]
+        #[cfg(feature = "diagnostics")]
         assert_eq!(cache.opt_stats.kept_prefetch_hoisted, 2);
 
         // `commit_deferred_tls` writes when `MOVED_*` matches and strictly refuses when stale.

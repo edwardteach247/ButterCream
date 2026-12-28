@@ -119,7 +119,7 @@ const _: () = {
 /// without re-loading `src`. Uses 16-byte SSE2 tails for `9..=12` and `17..=20` so
 /// 8/12/16/20/24-dword blocks perform strictly non-overlapping aligned accesses with
 /// zero 64-byte cache-line splits.
-#[inline(always)]
+#[inline]
 pub(super) fn diff_and_update_inline_const(ic: &mut InlineConst, src: &[u32]) -> Option<(usize, usize)> {
     let len = src.len();
     debug_assert!(len <= SENT_WORDS_INLINE);
@@ -261,7 +261,7 @@ pub(super) fn diff_and_update_inline_const(ic: &mut InlineConst, src: &[u32]) ->
 /// vs `new[start..end]` when lengths match, or `None` when identical.
 /// For inline lengths (`len <= 24`, covering ~100% of root constants), uses
 /// branchless overlapping SIMD diff masks + `tzcnt`/`lzcnt` with zero loops.
-#[inline(always)]
+#[inline]
 pub(super) fn constant_diff_span(old: &[u32], new: &[u32]) -> Option<(usize, usize)> {
     debug_assert_eq!(old.len(), new.len());
     let len = new.len();
@@ -452,7 +452,7 @@ pub(super) fn constant_diff_span_long(old: &[u32], new: &[u32]) -> Option<(usize
 ///
 /// # Safety
 /// `src` and `dst` must be valid for `n` `u32` elements and must not overlap.
-#[inline(always)]
+#[inline]
 pub(super) unsafe fn copy_u32_inline(src: *const u32, dst: *mut u32, n: usize) {
     // SAFETY: caller guarantees valid non-overlapping `n`-element ranges.
     unsafe {
@@ -527,7 +527,7 @@ pub(super) unsafe fn copy_u32_inline(src: *const u32, dst: *mut u32, n: usize) {
 /// # Safety
 /// `src` and `dst` must be valid for `n` `u32` elements and must not overlap.
 #[allow(unused_mut)]
-#[inline(always)]
+#[inline]
 pub(super) unsafe fn copy_u32_seq_inline(mut src: *const u32, mut dst: *mut u32, n: usize) {
     // SAFETY: caller guarantees valid non-overlapping `n`-element ranges; every
     // store covers a strictly ascending, disjoint sub-range of `0..n`.
@@ -693,7 +693,7 @@ pub(super) unsafe fn copy_u16_seq_inline(mut src: *const u16, mut dst: *mut u16,
 /// `src` must be 32-byte aligned and valid for `n` `u32` elements; `dst` must
 /// be valid for `n` `u32` elements and must not overlap `src`.
 #[allow(unused_mut)]
-#[inline(always)]
+#[inline]
 pub(super) unsafe fn copy_u32_aligned32_src_inline(mut src: *const u32, mut dst: *mut u32, n: usize) {
     debug_assert!((src as usize).is_multiple_of(32));
     // SAFETY: caller guarantees `src` is 32-byte aligned and both ranges are valid and non-overlapping.

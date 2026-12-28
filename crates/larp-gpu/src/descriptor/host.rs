@@ -5780,7 +5780,7 @@ fn view_object_addr(view: &View) -> u64 {
     /// when this non-registry slot already holds the exact live key, is
     /// null-to-null, or already holds the exact matching buffer null descriptor
     /// (`CBV` / placed buffer `SRV`/`UAV`).
-    #[inline(always)]
+    #[inline]
     fn try_mirror_discard_fast(
         &self,
         index: u32,
