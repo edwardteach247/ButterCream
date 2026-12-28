@@ -703,7 +703,38 @@ fn pool_written(state: impl Fn() -> Option<u64>, most: std::time::Duration) -> O
 /// ButterCream names the prepared image `larp-image-<hash16>.dll`.
 const BENIGN_ASSERTS: &[(&str, &str)] = &[
     ("larp-image-b99f876b74d4a77f", "+0x2279daa"),
+    // Retail 1.0.2.1 lock-free strRef race (`lock cmpxchg` lost to `+0x4fefc40` writer);
+    // `+0x4e7acd8` already jumps directly to `+0x4e7ac86` (`return false`).
+    ("larp-image-b99f876b74d4a77f", "+0x4e7acd7"),
 ];
+
+/// Retail 1.0.2.1 `+0x4e7ad76` (`int3; jmp +0x4e7ace5`) fires when unlocked reader
+/// `+0x4e7ac17` observes bit 31 (`0x80000000`) held by `+0x4fefc40`'s `lock xadd`
+/// during teardown/swap (proven in `crash-1798405782-3648.dmp`: `esi=0xd004fe34`
+/// flipped to `0x0fffffff` ms later). Redirecting to `+0x4e7ac86` (`return false`)
+/// matches sibling `+0x4e7acd7` instead of stepping into `+0x4e7ace5` (`return true`).
+const STR_REF_RACE_ASSERT_RVA: usize = 0x4e7ad76;
+const STR_REF_RACE_ASSERT_BYTES: [u8; 6] = [0xcc, 0xe9, 0x69, 0xff, 0xff, 0xff];
+const STR_REF_RACE_RET_FALSE_RVA: usize = 0x4e7ac86;
+const STR_REF_RACE_RET_FALSE_BYTES: [u8; 4] = [0x31, 0xc0, 0xeb, 0xab];
+
+fn str_ref_race_redirect_target(
+    site: &str,
+    at: usize,
+    assert_bytes: [u8; 6],
+    ret_bytes: [u8; 4],
+) -> Option<u64> {
+    let (module, off) = split_module_offset(site)?;
+    if !is_retail_image(module)
+        || off != STR_REF_RACE_ASSERT_RVA
+        || assert_bytes != STR_REF_RACE_ASSERT_BYTES
+        || ret_bytes != STR_REF_RACE_RET_FALSE_BYTES
+    {
+        return None;
+    }
+    let base = at.checked_sub(STR_REF_RACE_ASSERT_RVA)?;
+    Some(base.checked_add(STR_REF_RACE_RET_FALSE_RVA)? as u64)
+}
 
 /// Whether the byte following `int3` begins a recovery jump (`jmp rel8`, `jmp rel32`,
 /// `mov`, `xor`, etc.) when `LARP_SKIP_TITLE_ASSERTS=1` is explicitly enabled.
@@ -735,6 +766,30 @@ unsafe fn skip_title_assert(info: *mut EXCEPTION_POINTERS) -> bool {
     let Some(site) = module_of(at) else {
         return false;
     };
+    if let Some(base) = at.checked_sub(STR_REF_RACE_ASSERT_RVA)
+        && split_module_offset(&site)
+            .is_some_and(|(m, off)| is_retail_image(m) && off == STR_REF_RACE_ASSERT_RVA)
+    {
+        let ret_at = base.wrapping_add(STR_REF_RACE_RET_FALSE_RVA);
+        if readable(at, 6) && readable(ret_at, 4) {
+            // SAFETY: `readable` confirmed both byte windows are committed readable memory.
+            let assert_bytes = unsafe { *(at as *const [u8; 6]) };
+            let ret_bytes = unsafe { *(ret_at as *const [u8; 4]) };
+            if let Some(target) = str_ref_race_redirect_target(&site, at, assert_bytes, ret_bytes) {
+                static RACE_LOGGED: std::sync::atomic::AtomicU32 =
+                    std::sync::atomic::AtomicU32::new(0);
+                if RACE_LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
+                    tracing::warn!(
+                        site = %site,
+                        redirect = format_args!("{target:#x}"),
+                        "crash: redirected retail strRef bit-31 TOCTOU assert (+0x4e7ad76 -> +0x4e7ac86 false)"
+                    );
+                }
+                context.Rip = target;
+                return true;
+            }
+        }
+    }
     let is_stream_stop = split_module_offset(&site)
         .is_some_and(|(m, off)| is_retail_image(m) && off == larp_titledb::w22_b2::STREAM_STOP_RVA);
     if is_stream_stop && std::env::var_os("LARP_STREAM_STOP").is_some_and(|v| v == "0") {
@@ -2610,6 +2665,62 @@ mod w11_crash_tests {
         assert_eq!(stream_stop_loan_bytes(1), 512 * MIB);
         assert_eq!(stream_stop_loan_bytes(3), 1024 * MIB);
         assert_eq!(stream_stop_loan_bytes(u64::MAX), u64::MAX);
+    }
+
+    #[test]
+    fn str_ref_race_redirect_matches_only_verified_retail_bytes() {
+        let base = 0x1_4000_0000usize;
+        let at = base + STR_REF_RACE_ASSERT_RVA;
+        let expected = Some((base + STR_REF_RACE_RET_FALSE_RVA) as u64);
+        assert_eq!(
+            str_ref_race_redirect_target(
+                "larp-image-b99f876b74d4a77f+0x4e7ad76",
+                at,
+                STR_REF_RACE_ASSERT_BYTES,
+                STR_REF_RACE_RET_FALSE_BYTES,
+            ),
+            expected
+        );
+        assert_eq!(
+            str_ref_race_redirect_target(
+                "larp-image-b99f876b74d4a77f+0x4e7ad77",
+                at + 1,
+                STR_REF_RACE_ASSERT_BYTES,
+                STR_REF_RACE_RET_FALSE_BYTES,
+            ),
+            None
+        );
+        assert_eq!(
+            str_ref_race_redirect_target(
+                "other.dll+0x4e7ad76",
+                at,
+                STR_REF_RACE_ASSERT_BYTES,
+                STR_REF_RACE_RET_FALSE_BYTES,
+            ),
+            None
+        );
+        let mut bad_assert = STR_REF_RACE_ASSERT_BYTES;
+        bad_assert[1] = 0xeb;
+        assert_eq!(
+            str_ref_race_redirect_target(
+                "larp-image-b99f876b74d4a77f+0x4e7ad76",
+                at,
+                bad_assert,
+                STR_REF_RACE_RET_FALSE_BYTES,
+            ),
+            None
+        );
+        let mut bad_ret = STR_REF_RACE_RET_FALSE_BYTES;
+        bad_ret[0] = 0x90;
+        assert_eq!(
+            str_ref_race_redirect_target(
+                "larp-image-b99f876b74d4a77f+0x4e7ad76",
+                at,
+                STR_REF_RACE_ASSERT_BYTES,
+                bad_ret,
+            ),
+            None
+        );
     }
 }
 
