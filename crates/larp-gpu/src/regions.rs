@@ -1584,13 +1584,28 @@ pub(crate) fn pool_at(address: usize) -> Option<(u64, (usize, usize))> {
             break;
         }
     }
-    let owned = owned_map();
+    pool_in(&owned_map(), address)
+}
+
+fn pool_in(owned: &BTreeMap<usize, (usize, Owner)>, address: usize) -> Option<(u64, (usize, usize))> {
     let placement = POOL_PLACEMENTS.load(Relaxed);
     owned
         .range(..=address)
         .next_back()
         .filter(|(_, v)| v.1 == Owner::Pool && address < v.0)
         .map(|(&s, v)| (placement, (s, v.0)))
+}
+
+/// Runs `f` while `range` still belongs to alias-pool `placement` ([`pool_at`]).
+/// Holds `OWNED.read()` so [`own`] cannot replace or cut the pool mid-call;
+/// `f` must neither block nor call back into `regions` lock-acquiring helpers.
+pub(crate) fn while_placed<T>(
+    range: (usize, usize),
+    placement: u64,
+    f: impl FnOnce() -> T,
+) -> Option<T> {
+    let owned = owned_map();
+    (pool_in(&owned, range.0) == Some((placement, range))).then(f)
 }
 
 /// Atomically returns the current alias-pool placement and all remaining pool
@@ -3365,11 +3380,27 @@ mod tests {
         assert!(pool_generation() > gen_before);
         assert_eq!(pool_at(pool_start + 0x100), Some((pl, (pool_start, pool_start + 0x1_0000))));
         assert_eq!(pool_at(pool_start + 0x1_0000), None);
+        assert_eq!(while_placed((pool_start, pool_start + 0x1_0000), pl, || 42), Some(42));
+        assert_eq!(while_placed((pool_start, pool_start + 0x1_0000), pl.wrapping_add(1), || 42), None);
+        assert_eq!(while_placed((pool_start, pool_start + 0x2_0000), pl, || 42), None);
         assert_eq!(
             pool_snapshot(),
             (pl, vec![(pool_start, pool_start + 0x1_0000), (pool_start + 0x2_0000, pool_start + 0x4_0000)])
         );
         own(pool_start, 0x4_0000, 0, 0, 0, false);
+    }
+
+    #[test]
+    fn pool_in_matches_pool_bounds_and_owner() {
+        let mut map = BTreeMap::new();
+        map.insert(0x1000usize, (0x2000usize, Owner::Pool));
+        map.insert(0x3000usize, (0x4000usize, Owner::Taken));
+        let pl = POOL_PLACEMENTS.load(Relaxed);
+        assert_eq!(pool_in(&map, 0x0fff), None);
+        assert_eq!(pool_in(&map, 0x1000), Some((pl, (0x1000, 0x2000))));
+        assert_eq!(pool_in(&map, 0x1fff), Some((pl, (0x1000, 0x2000))));
+        assert_eq!(pool_in(&map, 0x2000), None);
+        assert_eq!(pool_in(&map, 0x3500), None);
     }
 
     #[test]
