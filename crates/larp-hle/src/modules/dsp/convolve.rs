@@ -1633,13 +1633,11 @@ unsafe fn mac_tiled_avx_fma(
 /// a self-contained 8-bin complex pair so lines stream 0 -> 1 -> 2 -> 3 with
 /// half the cache-line latency to start `ar0`/`ai0`).
 ///
-/// Uses a two-tier cross-tile prefetch schedule:
-/// - Near L1D (`PF_L1 = 2` partitions = 1 KiB ahead via `_MM_HINT_T0`), wrapping
-///   seamlessly into tile `t + 1`'s `pairs[0..PF_L1]` so every partition `p >= 1`
-///   and tile `>= 1` arrives in L1D before its MAC (fixing prior L2-only `_MM_HINT_T1`
-///   thrash that caused 28.3% L1D misses).
-/// - Far L2 (`PF_L2 = 12` partitions ahead via `_MM_HINT_T1`) gated to `pairs_len > 16`
-///   to avoid an extra 8-prefetch burst per partition on short IRs.
+/// Uses a single-tier cross-tile prefetch schedule:
+/// - Near L1D (`PF_L1 = 2` partitions = 1 KiB ahead via `_MM_HINT_T0`), prefetching
+///   the lead cache line of each 128B half (`CL0`, `CL2` — 4 prefetches/pair vs prior
+///   `8 T0 + 8 T1` = 16/pair that inflated `L1_DC_MISSES` to 145 PTI vs 21.9 PTI demand),
+///   wrapping seamlessly into tile `t + 1`'s `pairs[0..PF_L1]`.
 /// Preserves the exact FMA summation order of the prior AVX2+FMA kernel.
 #[cfg(target_arch = "x86_64")]
 #[inline(never)]
@@ -1657,7 +1655,6 @@ unsafe fn mac_tiled_avx2_fma(
     use std::arch::x86_64::*;
 
     const PF_L1: usize = 2;
-    const PF_L2: usize = 12;
 
     if pairs.is_empty() {
         zero_f32(yr);
@@ -1676,9 +1673,7 @@ unsafe fn mac_tiled_avx2_fma(
 
     let pairs_len = pairs.len();
     let (ht_first, xt_first) = pairs[0];
-    let use_far_pf = pairs_len > 16;
     let l1_steady_end = pairs_len.saturating_sub(PF_L1);
-    let l2_steady_end = pairs_len.saturating_sub(PF_L2);
     let num_tiles = b / TILE_BINS;
 
     macro_rules! mac32 {
@@ -1721,36 +1716,28 @@ unsafe fn mac_tiled_avx2_fma(
         }};
     }
 
-    macro_rules! pf_part_hint {
-        ($ht_tile:expr, $xt_tile:expr, $pair:expr, $hint:expr) => {{
+    macro_rules! pf_part_t0 {
+        ($ht_tile:expr, $xt_tile:expr, $pair:expr) => {{
             let (htp, xtp) = $pair;
             let hp = $ht_tile.add(htp as usize);
             let xp = $xt_tile.add(xtp as usize);
-            _mm_prefetch(hp.cast(), $hint);
-            _mm_prefetch(hp.add(16).cast(), $hint);
-            _mm_prefetch(hp.add(32).cast(), $hint);
-            _mm_prefetch(hp.add(48).cast(), $hint);
-            _mm_prefetch(xp.cast(), $hint);
-            _mm_prefetch(xp.add(16).cast(), $hint);
-            _mm_prefetch(xp.add(32).cast(), $hint);
-            _mm_prefetch(xp.add(48).cast(), $hint);
+            // Prefetch one lead cache line per 128B half (`CL0`, `CL2`) instead of
+            // all 4 lines x `{T0, T1}` so L2 spatial/stream prefetchers fetch `CL1`/`CL3`
+            // without saturating the LSQ or double-counting L1D misses.
+            _mm_prefetch(hp.cast(), _MM_HINT_T0);
+            _mm_prefetch(hp.add(32).cast(), _MM_HINT_T0);
+            _mm_prefetch(xp.cast(), _MM_HINT_T0);
+            _mm_prefetch(xp.add(32).cast(), _MM_HINT_T0);
         }};
     }
 
-    // Prime tile 0 once before entering the tile loop: `pairs[0..min(pairs_len, PF_L1)]`
-    // to L1D (`T0`), and on longer IRs (`pairs_len > 16`) `pairs[PF_L1..PF_L2]` to L2 (`T1`).
-    // Subsequent tiles are prefetched seamlessly during the preceding tile's tail.
+    // Prime tile 0 once before entering the tile loop (`pairs[0..min(pairs_len, PF_L1)]`
+    // to L1D via `T0`). Subsequent tiles are prefetched seamlessly during the preceding tile's tail.
     if num_tiles > 0 {
         unsafe {
             let prime_l1 = pairs_len.min(PF_L1);
             for p in 0..prime_l1 {
-                pf_part_hint!(ht_base, xt_base, *pairs.get_unchecked(p), _MM_HINT_T0);
-            }
-            if use_far_pf {
-                let prime_l2 = pairs_len.min(PF_L2);
-                for p in prime_l1..prime_l2 {
-                    pf_part_hint!(ht_base, xt_base, *pairs.get_unchecked(p), _MM_HINT_T1);
-                }
+                pf_part_t0!(ht_base, xt_base, *pairs.get_unchecked(p));
             }
         }
     }
@@ -1764,13 +1751,10 @@ unsafe fn mac_tiled_avx2_fma(
             let next_ht = ht_tile.add(tile_stride);
             let next_xt = xt_tile.add(tile_stride);
 
-            if use_far_pf {
-                pf_part_hint!(ht_tile, xt_tile, *pairs.get_unchecked(PF_L1), _MM_HINT_T0);
-                pf_part_hint!(ht_tile, xt_tile, *pairs.get_unchecked(PF_L2), _MM_HINT_T1);
-            } else if l1_steady_end > 0 {
-                pf_part_hint!(ht_tile, xt_tile, *pairs.get_unchecked(PF_L1), _MM_HINT_T0);
+            if l1_steady_end > 0 {
+                pf_part_t0!(ht_tile, xt_tile, *pairs.get_unchecked(PF_L1));
             } else if has_next_tile {
-                pf_part_hint!(next_ht, next_xt, (ht_first, xt_first), _MM_HINT_T0);
+                pf_part_t0!(next_ht, next_xt, (ht_first, xt_first));
             }
 
             let h0 = ht_tile.add(ht_first as usize);
@@ -1804,71 +1788,28 @@ unsafe fn mac_tiled_avx2_fma(
             let mut ar3 = _mm256_fmsub_ps(xr3, hr3, _mm256_mul_ps(xi3, hi3));
             let mut ai3 = _mm256_fmadd_ps(xr3, hi3, _mm256_mul_ps(xi3, hr3));
 
-            if use_far_pf {
-                for p in 1..l2_steady_end {
-                    pf_part_hint!(ht_tile, xt_tile, *pairs.get_unchecked(p + PF_L1), _MM_HINT_T0);
-                    pf_part_hint!(ht_tile, xt_tile, *pairs.get_unchecked(p + PF_L2), _MM_HINT_T1);
+            for p in 1..l1_steady_end {
+                pf_part_t0!(ht_tile, xt_tile, *pairs.get_unchecked(p + PF_L1));
+                let (htp, xtp) = *pairs.get_unchecked(p);
+                let hp = ht_tile.add(htp as usize);
+                let xp = xt_tile.add(xtp as usize);
+                mac32!(hp, xp, ar0, ai0, ar1, ai1, ar2, ai2, ar3, ai3);
+            }
+            let tail_start = l1_steady_end.max(1);
+            if has_next_tile {
+                for p in tail_start..pairs_len {
+                    pf_part_t0!(next_ht, next_xt, *pairs.get_unchecked(p - l1_steady_end));
                     let (htp, xtp) = *pairs.get_unchecked(p);
                     let hp = ht_tile.add(htp as usize);
                     let xp = xt_tile.add(xtp as usize);
                     mac32!(hp, xp, ar0, ai0, ar1, ai1, ar2, ai2, ar3, ai3);
-                }
-                if has_next_tile {
-                    for p in l2_steady_end..l1_steady_end {
-                        pf_part_hint!(ht_tile, xt_tile, *pairs.get_unchecked(p + PF_L1), _MM_HINT_T0);
-                        pf_part_hint!(next_ht, next_xt, *pairs.get_unchecked(p - l2_steady_end), _MM_HINT_T1);
-                        let (htp, xtp) = *pairs.get_unchecked(p);
-                        let hp = ht_tile.add(htp as usize);
-                        let xp = xt_tile.add(xtp as usize);
-                        mac32!(hp, xp, ar0, ai0, ar1, ai1, ar2, ai2, ar3, ai3);
-                    }
-                    for p in l1_steady_end..pairs_len {
-                        pf_part_hint!(next_ht, next_xt, *pairs.get_unchecked(p - l1_steady_end), _MM_HINT_T0);
-                        pf_part_hint!(next_ht, next_xt, *pairs.get_unchecked(p - l2_steady_end), _MM_HINT_T1);
-                        let (htp, xtp) = *pairs.get_unchecked(p);
-                        let hp = ht_tile.add(htp as usize);
-                        let xp = xt_tile.add(xtp as usize);
-                        mac32!(hp, xp, ar0, ai0, ar1, ai1, ar2, ai2, ar3, ai3);
-                    }
-                } else {
-                    for p in l2_steady_end..l1_steady_end {
-                        pf_part_hint!(ht_tile, xt_tile, *pairs.get_unchecked(p + PF_L1), _MM_HINT_T0);
-                        let (htp, xtp) = *pairs.get_unchecked(p);
-                        let hp = ht_tile.add(htp as usize);
-                        let xp = xt_tile.add(xtp as usize);
-                        mac32!(hp, xp, ar0, ai0, ar1, ai1, ar2, ai2, ar3, ai3);
-                    }
-                    for p in l1_steady_end..pairs_len {
-                        let (htp, xtp) = *pairs.get_unchecked(p);
-                        let hp = ht_tile.add(htp as usize);
-                        let xp = xt_tile.add(xtp as usize);
-                        mac32!(hp, xp, ar0, ai0, ar1, ai1, ar2, ai2, ar3, ai3);
-                    }
                 }
             } else {
-                for p in 1..l1_steady_end {
-                    pf_part_hint!(ht_tile, xt_tile, *pairs.get_unchecked(p + PF_L1), _MM_HINT_T0);
+                for p in tail_start..pairs_len {
                     let (htp, xtp) = *pairs.get_unchecked(p);
                     let hp = ht_tile.add(htp as usize);
                     let xp = xt_tile.add(xtp as usize);
                     mac32!(hp, xp, ar0, ai0, ar1, ai1, ar2, ai2, ar3, ai3);
-                }
-                let tail_start = l1_steady_end.max(1);
-                if has_next_tile {
-                    for p in tail_start..pairs_len {
-                        pf_part_hint!(next_ht, next_xt, *pairs.get_unchecked(p - l1_steady_end), _MM_HINT_T0);
-                        let (htp, xtp) = *pairs.get_unchecked(p);
-                        let hp = ht_tile.add(htp as usize);
-                        let xp = xt_tile.add(xtp as usize);
-                        mac32!(hp, xp, ar0, ai0, ar1, ai1, ar2, ai2, ar3, ai3);
-                    }
-                } else {
-                    for p in tail_start..pairs_len {
-                        let (htp, xtp) = *pairs.get_unchecked(p);
-                        let hp = ht_tile.add(htp as usize);
-                        let xp = xt_tile.add(xtp as usize);
-                        mac32!(hp, xp, ar0, ai0, ar1, ai1, ar2, ai2, ar3, ai3);
-                    }
                 }
             }
 
