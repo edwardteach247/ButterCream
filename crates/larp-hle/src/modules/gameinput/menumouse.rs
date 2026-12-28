@@ -55,6 +55,31 @@ const DRAG_THRESHOLD_SQ: i32 = 16;
 const MAP_CURSOR_ACTIVATE_SQ: i32 = 4;
 /// How long a click's button is pressed.
 const PULSE: Duration = Duration::from_millis(80);
+/// Maximum number of menu lists tracked when a `larp-titledb`-registered Scaleform
+/// walker is active (`W23A-11`, raised `48 -> 256` per `109-jf-pc-native-controls` v1.5.2,
+/// `GPL-3.0-or-later`; zero raw hex RVAs stored in `menumouse.rs`).
+pub const MOST_LISTS: usize = 256;
+
+/// Set when the title's Scaleform frame hook owns list walking so cross-thread callers
+/// skip concurrent walks and avoid racing freed menu entries (`W23A-11`).
+static FRAME_HOOKED: AtomicBool = AtomicBool::new(false);
+
+/// Records whether the Scaleform frame hook is currently driving menu-list updates.
+pub fn set_frame_hooked(on: bool) {
+    FRAME_HOOKED.store(on, Ordering::Release);
+}
+
+/// Returns `true` when the Scaleform frame hook owns menu-list walking.
+pub fn frame_hooked() -> bool {
+    FRAME_HOOKED.load(Ordering::Acquire)
+}
+
+/// Returns `true` when a list walk on the caller thread must be skipped because
+/// the Scaleform frame hook owns walking on its own thread (`FRAME_HOOKED` guard).
+pub fn should_skip_cross_thread_walk(on_frame_thread: bool) -> bool {
+    frame_hooked() && !on_frame_thread
+}
+
 /// Maximum time a click can stay pending before auto-expiring (`CLICK_WAIT`, `W23A-11`).
 const CLICK_WAIT: Duration = Duration::from_millis(350);
 /// A wheel notch on a menu: pressed this long, then let go this long.
@@ -606,5 +631,19 @@ mod tests {
         set_map_panel_rect(None);
         forget_lists();
         assert_eq!(ZOOM_WHEEL.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn most_lists_cap_and_frame_hooked_cross_thread_guard() {
+        assert_eq!(MOST_LISTS, 256);
+        set_frame_hooked(false);
+        assert!(!frame_hooked());
+        assert!(!should_skip_cross_thread_walk(false));
+        assert!(!should_skip_cross_thread_walk(true));
+        set_frame_hooked(true);
+        assert!(frame_hooked());
+        assert!(should_skip_cross_thread_walk(false));
+        assert!(!should_skip_cross_thread_walk(true));
+        set_frame_hooked(false);
     }
 }

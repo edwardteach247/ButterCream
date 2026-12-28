@@ -443,6 +443,192 @@ pub fn show_first_conflict_banner(
     Some(first)
 }
 
+/// DXGI local VRAM usage threshold (%) that triggers the full-VRAM pressure banner.
+pub const VRAM_PRESSURE_PCT: f64 = 97.0;
+/// Hysteresis recovery threshold (%) below which a dismissed/shown alert re-arms.
+pub const VRAM_RECOVERY_PCT: f64 = 92.0;
+/// Auto-dismiss duration for the full-VRAM notice banner.
+pub const VRAM_NOTICE_DURATION: Duration = Duration::from_secs(6);
+/// Minimum cooldown between repeated full-VRAM banners while usage stays elevated.
+pub const VRAM_NOTICE_COOLDOWN: Duration = Duration::from_secs(45);
+
+/// Measured local DXGI VRAM pressure above [`VRAM_PRESSURE_PCT`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VramPressure {
+    pub used_bytes: u64,
+    pub budget_bytes: u64,
+    pub pct: f64,
+}
+
+/// Detects when DXGI local VRAM (`vram[0] = [budget, used, ...]`) strictly exceeds 97%.
+pub fn detect_vram_pressure(vram: Option<[[u64; 4]; 2]>) -> Option<VramPressure> {
+    let g = vram?;
+    let budget = g[0][0];
+    let used = g[0][1];
+    if budget == 0 {
+        return None;
+    }
+    let pct = (used as f64 / budget as f64) * 100.0;
+    (pct > VRAM_PRESSURE_PCT).then_some(VramPressure {
+        used_bytes: used,
+        budget_bytes: budget,
+        pct,
+    })
+}
+
+/// Whipped ButterCream-styled full-VRAM notice banner (non-`F11`, auto-dismissible).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VramNoticeBanner {
+    pub pressure: VramPressure,
+}
+
+impl VramNoticeBanner {
+    pub const fn new(pressure: VramPressure) -> Self {
+        Self { pressure }
+    }
+
+    /// Surface colours (elevated espresso, vanilla ink, danger cherry border).
+    pub const fn colors(p: &OverlayPalette) -> BadgeColors {
+        BadgeColors { bg: p.bg_elevated, fg: p.fg, border: p.danger }
+    }
+
+    /// Badge colours (ButterCream Gold fill with Deep Espresso ink — never white on gold).
+    pub const fn badge_colors(p: &OverlayPalette) -> BadgeColors {
+        BadgeColors { bg: p.accent, fg: p.accent_fg, border: p.accent }
+    }
+
+    /// Renders this VRAM warning banner as a `Panel` using active ButterCream tokens.
+    pub fn to_panel(&self) -> super::Panel {
+        use super::{Band, Panel, Row, Span, Tone};
+        let p = super::palette();
+        let gib = f64::from(1u32 << 30);
+        let title = if self.pressure.pct >= 100.0 {
+            "VRAM FULL"
+        } else {
+            "VRAM NEAR FULL"
+        };
+        let action = "F10 > Textures";
+        let detail = format!(
+            "{:.1} / {:.1} GB ({:.0}%) — lower texture detail in F10",
+            self.pressure.used_bytes as f64 / gib,
+            self.pressure.budget_bytes as f64 / gib,
+            self.pressure.pct,
+        );
+        let columns = detail
+            .len()
+            .max(title.len() + action.len() + 6)
+            .clamp(40, 72) as u16;
+        let title_col = if self.pressure.pct >= 100.0 {
+            p.danger
+        } else {
+            p.warn
+        };
+        Panel {
+            columns,
+            rows: vec![
+                Row {
+                    band: Band::Title,
+                    spans: vec![
+                        Span { column: 0, text: title.to_owned(), tone: Tone::Rgb(title_col) },
+                        Span {
+                            column: columns.saturating_sub(action.len() as u16 + 2),
+                            text: format!("[{action}]"),
+                            tone: Tone::Rgb(p.accent),
+                        },
+                    ],
+                },
+                Row {
+                    band: Band::Plain,
+                    spans: vec![Span { column: 0, text: detail, tone: Tone::Text }],
+                },
+            ],
+        }
+    }
+}
+
+/// Cooldown + hysteresis + auto-dismiss state machine for [`VramNoticeBanner`].
+#[derive(Debug, Default)]
+pub struct VramNoticeGate {
+    last_shown: Option<Instant>,
+    dismissed: bool,
+    active_seq: Option<u64>,
+}
+
+impl VramNoticeGate {
+    pub const fn new() -> Self {
+        Self { last_shown: None, dismissed: false, active_seq: None }
+    }
+
+    /// Evaluates DXGI local VRAM stats at `now`. Returns `Some(pressure)` only when
+    /// a new banner should be shown (rate-limited by cooldown and 92% recovery hysteresis).
+    pub fn evaluate(&mut self, vram: Option<[[u64; 4]; 2]>, now: Instant) -> Option<VramPressure> {
+        let Some(g) = vram else {
+            return None;
+        };
+        let budget = g[0][0];
+        if budget == 0 {
+            return None;
+        }
+        let pct = (g[0][1] as f64 / budget as f64) * 100.0;
+        if pct < VRAM_RECOVERY_PCT {
+            self.dismissed = false;
+            self.active_seq = None;
+            return None;
+        }
+        if pct <= VRAM_PRESSURE_PCT || self.dismissed {
+            return None;
+        }
+        if self
+            .last_shown
+            .is_some_and(|prev| now.saturating_duration_since(prev) < VRAM_NOTICE_COOLDOWN)
+        {
+            return None;
+        }
+        self.last_shown = Some(now);
+        Some(VramPressure { used_bytes: g[0][1], budget_bytes: budget, pct })
+    }
+
+    fn dismiss(&mut self) -> Option<u64> {
+        self.dismissed = true;
+        self.active_seq.take()
+    }
+}
+
+static VRAM_NOTICE_GATE: Mutex<VramNoticeGate> = Mutex::new(VramNoticeGate::new());
+
+/// Checks DXGI local VRAM and displays the auto-dismissible Whipped ButterCream
+/// full-VRAM notice banner at the top slot when usage exceeds 97%.
+pub fn maybe_show_vram_notice(vram: Option<[[u64; 4]; 2]>) -> Option<VramPressure> {
+    let pressure = VRAM_NOTICE_GATE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .evaluate(vram, Instant::now())?;
+    let panel = VramNoticeBanner::new(pressure).to_panel();
+    let seq = super::show_at_top_numbered(panel);
+    VRAM_NOTICE_GATE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .active_seq = Some(seq);
+    let _ = std::thread::Builder::new()
+        .name("larp-vram-hide".into())
+        .spawn(move || {
+            std::thread::sleep(VRAM_NOTICE_DURATION);
+            super::hide_top_if(seq);
+        });
+    Some(pressure)
+}
+
+/// Dismisses any visible full-VRAM notice banner and suppresses re-alerts until VRAM drops below 92%.
+pub fn dismiss_vram_notice() {
+    let seq = VRAM_NOTICE_GATE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .dismiss();
+    if let Some(seq) = seq {
+        super::hide_top_if(seq);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -530,5 +716,49 @@ mod tests {
         assert!(shows(Part::AdvancedInfo));
         assert!(set("panel_advanced_info", "0"));
         assert!(!shows(Part::AdvancedInfo));
+    }
+
+    #[test]
+    fn vram_notice_banner_triggers_above_97pct_with_brand_tokens_and_cooldown() {
+        let gib = 1u64 << 30;
+        let p = OverlayPalette::BUTTERCREAM;
+        let vram_at = |pct: f64| -> Option<[[u64; 4]; 2]> {
+            let budget = 10 * gib;
+            let used = ((budget as f64) * (pct / 100.0)).round() as u64;
+            Some([[budget, used, 0, 0], [16 * gib, 0, 0, 0]])
+        };
+        assert!(detect_vram_pressure(None).is_none());
+        assert!(detect_vram_pressure(Some([[0, 100, 0, 0]; 2])).is_none());
+        assert!(detect_vram_pressure(vram_at(97.0)).is_none());
+        let pressure = detect_vram_pressure(vram_at(98.2)).expect("98.2% triggers");
+        let banner = VramNoticeBanner::new(pressure);
+
+        // Brand & WCAG checks: espresso bg, danger border, dark espresso ink on gold badge.
+        assert_eq!(VramNoticeBanner::colors(&p).bg, [0x1B, 0x15, 0x12]);
+        assert_eq!(VramNoticeBanner::colors(&p).border, [0xF2, 0x6D, 0x7D]);
+        assert_eq!(VramNoticeBanner::badge_colors(&p).bg, [0xF4, 0xC9, 0x7A]);
+        assert_eq!(VramNoticeBanner::badge_colors(&p).fg, [0x1A, 0x11, 0x0C]);
+        assert_ne!(VramNoticeBanner::badge_colors(&p).fg, [0xFF, 0xFF, 0xFF]);
+
+        let panel = banner.to_panel();
+        assert_eq!(panel.rows.len(), 2);
+        let all_text: String = panel
+            .rows
+            .iter()
+            .flat_map(|r| r.spans.iter().map(|s| s.text.as_str()))
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(all_text.contains("VRAM NEAR FULL"));
+        assert!(!all_text.contains("F11"));
+
+        let mut gate = VramNoticeGate::new();
+        let t0 = Instant::now();
+        assert!(gate.evaluate(vram_at(98.0), t0).is_some());
+        assert!(gate.evaluate(vram_at(99.0), t0 + Duration::from_secs(10)).is_none(), "cooldown blocks spam");
+        assert!(gate.evaluate(vram_at(99.0), t0 + VRAM_NOTICE_COOLDOWN).is_some(), "re-alerts after cooldown");
+        gate.dismiss();
+        assert!(gate.evaluate(vram_at(99.5), t0 + VRAM_NOTICE_COOLDOWN * 2).is_none(), "dismissed until recovery");
+        assert!(gate.evaluate(vram_at(85.0), t0 + VRAM_NOTICE_COOLDOWN * 2).is_none(), "recovery clears latch");
+        assert!(gate.evaluate(vram_at(98.0), t0 + VRAM_NOTICE_COOLDOWN * 3).is_some(), "re-arms after recovery");
     }
 }
