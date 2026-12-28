@@ -403,17 +403,21 @@ const LARGE_ZLIB_DIRECT_MIN_SRC: usize = 1 << 20;
 const BATCH_SCRATCH_MAX_BYTES_AMPLE: usize = 24 << 20;
 const BATCH_SCRATCH_MAX_BYTES_MID: usize = 12 << 20;
 const BATCH_SCRATCH_MAX_BYTES_TIGHT: usize = 8 << 20;
-/// Shared process-wide aligned scratch pool size classes (`256 KiB .. 16 MiB`).
+/// Shared process-wide aligned scratch pool size classes (`256 KiB .. 16 MiB`),
+/// including a `4 MiB + 128 KiB` slot so `4 MiB` stored records (+ header/sector pad)
+/// never double to `8 MiB` inside the pool (`8` classes fit exact `avail_mask: u8`).
 const SHARED_POOL_MIN_CLASS: usize = 256 << 10;
-const SHARED_POOL_CLASS_COUNT: usize = 7;
-const SHARED_POOL_LARGE_FIRST_CLASS: usize = 5; // 8 MiB (index 5), 16 MiB (index 6)
-const SHARED_POOL_CLASS_16M: usize = 6;
+const SHARED_POOL_STORE_4M_CLASS: usize = (4 << 20) + (128 << 10);
+const SHARED_POOL_CLASS_COUNT: usize = 8;
+const SHARED_POOL_LARGE_FIRST_CLASS: usize = 6; // 8 MiB (index 6), 16 MiB (index 7)
+const SHARED_POOL_CLASS_16M: usize = 7;
 const SHARED_POOL_CLASSES: [usize; SHARED_POOL_CLASS_COUNT] = [
     256 << 10,
     512 << 10,
     1 << 20,
     2 << 20,
     4 << 20,
+    SHARED_POOL_STORE_4M_CLASS,
     8 << 20,
     16 << 20,
 ];
@@ -447,6 +451,8 @@ static BULK_PRIO_BOOSTS: AtomicU64 = AtomicU64::new(0);
 static BULK_PRIO_RT_ZLIB_BOOSTS: AtomicU64 = AtomicU64::new(0);
 static BULK_PRIO_BACKLOG_BOOSTS: AtomicU64 = AtomicU64::new(0);
 static LARGE_ZLIB_SOLO_RESCUE_HITS: AtomicU64 = AtomicU64::new(0);
+static LARGE_ZLIB_STORE_RESCUE_HITS: AtomicU64 = AtomicU64::new(0);
+static LARGE_ZLIB_STORE_BATCH_HITS: AtomicU64 = AtomicU64::new(0);
 static LARGE_ZLIB_ND_SMALL_SRC: AtomicU64 = AtomicU64::new(0);
 static LARGE_ZLIB_ND_CACHE_SKIP: AtomicU64 = AtomicU64::new(0);
 static LARGE_ZLIB_ND_NO_UNBUF: AtomicU64 = AtomicU64::new(0);
@@ -639,22 +645,16 @@ fn bucket_aligned_len(len: usize, retain_cap: usize) -> usize {
     if len == 0 || len > retain_cap {
         return len;
     }
-    let target = len
-        .max(SHARED_POOL_MIN_CLASS)
-        .checked_next_power_of_two()
-        .unwrap_or(retain_cap);
-    target.min(retain_cap)
+    SHARED_POOL_CLASSES
+        .iter()
+        .copied()
+        .find(|&c| c >= len && c <= retain_cap)
+        .unwrap_or(retain_cap)
 }
 
 #[inline]
 fn pool_class_index(cap: usize) -> Option<usize> {
-    if !cap.is_power_of_two()
-        || cap < SHARED_POOL_MIN_CLASS
-        || cap > LARGE_UNBUFFERED_SCRATCH_CAP
-    {
-        return None;
-    }
-    Some((cap.trailing_zeros() - SHARED_POOL_MIN_CLASS.trailing_zeros()) as usize)
+    SHARED_POOL_CLASSES.iter().position(|&c| c == cap)
 }
 
 fn update_large_unbuf_cap_with_pressure(
@@ -732,6 +732,8 @@ fn maybe_log_stage0_stats() {
     let bulk_prio_rt_zlib_boosts = BULK_PRIO_RT_ZLIB_BOOSTS.load(Ordering::Relaxed);
     let bulk_prio_backlog_boosts = BULK_PRIO_BACKLOG_BOOSTS.load(Ordering::Relaxed);
     let large_zlib_solo_rescue_hits = LARGE_ZLIB_SOLO_RESCUE_HITS.load(Ordering::Relaxed);
+    let large_zlib_store_rescue_hits = LARGE_ZLIB_STORE_RESCUE_HITS.load(Ordering::Relaxed);
+    let large_zlib_store_batch_hits = LARGE_ZLIB_STORE_BATCH_HITS.load(Ordering::Relaxed);
     let large_zlib_nd_small_src = LARGE_ZLIB_ND_SMALL_SRC.load(Ordering::Relaxed);
     let large_zlib_nd_cache_skip = LARGE_ZLIB_ND_CACHE_SKIP.load(Ordering::Relaxed);
     let large_zlib_nd_no_unbuf = LARGE_ZLIB_ND_NO_UNBUF.load(Ordering::Relaxed);
@@ -809,6 +811,8 @@ fn maybe_log_stage0_stats() {
         large_zlib_direct_win32_hits,
         large_zlib_batch_direct_hits,
         large_zlib_solo_rescue_hits,
+        large_zlib_store_rescue_hits,
+        large_zlib_store_batch_hits,
         large_zlib_non_direct_reqs,
         large_zlib_nd_small_src,
         large_zlib_nd_cache_skip,
@@ -1284,11 +1288,23 @@ impl SharedAlignedPoolState {
                     evicted.push(buf);
                 }
             }
-            // Evict excess small (<= 4 MiB) slots (duplicates first, largest first).
+            // Evict excess small (<= 4 MiB) slots (duplicates only — never wipe unique
+            // small classes, or frequent 8 MiB store records thrash small OS allocations).
+            let evictable_small: usize = (0..SHARED_POOL_LARGE_FIRST_CLASS)
+                .map(|c| self.buckets[c].len().saturating_sub(1) * SHARED_POOL_CLASSES[c])
+                .sum();
+            if self
+                .total_bytes
+                .saturating_sub(evictable_small)
+                .saturating_add(cap)
+                > budget
+            {
+                return false;
+            }
             while self.total_bytes.saturating_add(cap) > budget {
                 let victim = (0..SHARED_POOL_LARGE_FIRST_CLASS)
-                    .filter(|&c| !self.buckets[c].is_empty())
-                    .max_by_key(|&c| (self.buckets[c].len() > 1, SHARED_POOL_CLASSES[c]));
+                    .filter(|&c| self.buckets[c].len() > 1)
+                    .max_by_key(|&c| (SHARED_POOL_CLASSES[c], self.buckets[c].len()));
                 let Some(c) = victim else {
                     return false;
                 };
@@ -3889,6 +3905,22 @@ fn should_rescue_lone_aligned_slot(
     par_large && planned_ops == 1 && is_large_zlib_dst(opts, dst_len)
 }
 
+#[inline]
+fn should_rescue_single_store_record(
+    par_large: bool,
+    store_zlib_on: bool,
+    store_check_on: bool,
+    opts: u64,
+    dst_len: usize,
+    record_len: usize,
+) -> bool {
+    par_large
+        && store_zlib_on
+        && !store_check_on
+        && is_large_zlib_dst(opts, dst_len)
+        && record_len >= UNBUFFERED_MIN_BYTES
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum NonDirectReason {
     SmallSrc,
@@ -4117,15 +4149,15 @@ impl BatchScratch {
             }
             return;
         }
-        let is_large = cap > UNBUFFERED_SCRATCH_CAP;
-        // Keep-largest single >4 MiB slot: hand incoming <= existing to the shared pool,
+        let is_large = cap > SHARED_POOL_STORE_4M_CLASS;
+        // Keep-largest single >=8 MiB slot: hand incoming <= existing to the shared pool,
         // otherwise displace the smaller slot into the shared pool after preserving `buf`.
         let replace_idx = if is_large {
             match self
                 .aligned_bufs
                 .iter()
                 .enumerate()
-                .find(|(_, b)| b.cap() > UNBUFFERED_SCRATCH_CAP)
+                .find(|(_, b)| b.cap() > SHARED_POOL_STORE_4M_CLASS)
             {
                 Some((_, existing)) if existing.cap() >= cap => {
                     shared_aligned_pool().give(buf);
@@ -4166,14 +4198,14 @@ impl BatchScratch {
             let removed = self.bufs.swap_remove(victim);
             projected_total = projected_total.saturating_sub(removed.capacity());
         }
-        // Evict excess small (<= 4 MiB) aligned slots (largest first) into the shared pool
-        // instead of dropping the hot > 4 MiB slot when `aligned_total + cap > total_cap`.
+        // Evict excess small (<= 4 MiB + 128 KiB) aligned slots (largest first) into the shared pool
+        // instead of dropping the hot >= 8 MiB slot when `aligned_total + cap > total_cap`.
         while projected_total > total_cap || self.aligned_bufs.len() >= WORK_BATCH_BULK {
             let Some((victim, _)) = self
                 .aligned_bufs
                 .iter()
                 .enumerate()
-                .filter(|(_, b)| b.cap() <= UNBUFFERED_SCRATCH_CAP)
+                .filter(|(_, b)| b.cap() <= SHARED_POOL_STORE_4M_CLASS)
                 .max_by_key(|&(i, b)| (b.cap(), i))
             else {
                 break;
@@ -5444,6 +5476,13 @@ fn work(
                                 if let Some(Ok(done)) = batch_op_results.get(*op).copied() {
                                     // SAFETY: `ioring::read_batch` wrote contiguous bytes `[0..done]`.
                                     unsafe { buf.assume_init(done.min(range.len)) };
+                                    if is_large_zlib_dst(
+                                        batch[idx].request.options,
+                                        batch[idx].request.destination_size as usize,
+                                    ) {
+                                        LARGE_ZLIB_BATCH_DIRECT_HITS.fetch_add(1, Ordering::Relaxed);
+                                        LARGE_ZLIB_STORE_BATCH_HITS.fetch_add(1, Ordering::Relaxed);
+                                    }
                                 }
                             }
                             _ => {}
@@ -5452,12 +5491,28 @@ fn work(
                 }));
             } else {
                 // Only 0 or 1 batchable read; rescue a lone large ZLIB `ArchiveAligned`
-                // slot under `par_large` instead of discarding it to buffered staging
-                // (common when sibling small reads hit `zlib_ram_cache`).
-                let mut rescued_slot = None;
+                // or `StoreRecordAligned` slot under `par_large` instead of discarding it
+                // to buffered staging or sync `seek_read` (common when sibling small reads
+                // hit `zlib_ram_cache`).
+                enum RescuedLone {
+                    Archive {
+                        idx: usize,
+                        buf: AlignedBuf,
+                        range: AlignedRange,
+                        req_len: usize,
+                    },
+                    Store {
+                        idx: usize,
+                        loc: store::Loc,
+                        buf: AlignedBuf,
+                        range: AlignedRange,
+                        len: usize,
+                    },
+                }
+                let mut rescued_slot: Option<RescuedLone> = None;
                 for (idx, slot) in batch_slots.iter_mut().enumerate() {
                     match slot.take() {
-                        Some(BatchSlot::ArchiveAligned { buf, range, req_len, op }) => {
+                        Some(BatchSlot::ArchiveAligned { buf, range, req_len, op: _ }) => {
                             let req = &batch[idx].request;
                             if rescued_slot.is_none()
                                 && should_rescue_lone_aligned_slot(
@@ -5467,13 +5522,25 @@ fn work(
                                     req.destination_size as usize,
                                 )
                             {
-                                rescued_slot = Some((idx, buf, range, req_len, op));
+                                rescued_slot = Some(RescuedLone::Archive { idx, buf, range, req_len });
                             } else {
                                 scratch.give_aligned(buf, range.len);
                             }
                         }
-                        Some(BatchSlot::StoreRecordAligned { buf, range, .. }) => {
-                            scratch.give_aligned(buf, range.len);
+                        Some(BatchSlot::StoreRecordAligned { loc, buf, range, len, op: _ }) => {
+                            let req = &batch[idx].request;
+                            if rescued_slot.is_none()
+                                && should_rescue_lone_aligned_slot(
+                                    par_large,
+                                    planned_ops,
+                                    req.options,
+                                    req.destination_size as usize,
+                                )
+                            {
+                                rescued_slot = Some(RescuedLone::Store { idx, loc, buf, range, len });
+                            } else {
+                                scratch.give_aligned(buf, range.len);
+                            }
                         }
                         Some(BatchSlot::Archive { buf, len, .. })
                         | Some(BatchSlot::StoreRecord { buf, len, .. }) => {
@@ -5485,49 +5552,92 @@ fn work(
                         Some(BatchSlot::PlainDirect(_)) | None => {}
                     }
                 }
-                if let Some((idx, mut buf, range, req_len, _op)) = rescued_slot {
-                    let job = &batch[idx];
-                    let req = &job.request;
-                    let foreground = read_is_foreground(mip_normal, job.class, job.into.as_ref());
-                    // SAFETY: `job` holds a `QueuedRequest` ref on `File` (`plan_archive_slot` verified non-null file source).
-                    let entry = &unsafe { &*req.source.cast::<Instance<File>>() }.state;
-                    if let Some((ub, sector)) = entry.active_unbuffered_for(req_len, foreground) {
-                        let read_started = std::time::Instant::now();
-                        let outcome = hitch_phase(larp_gpu::hitch::DstoragePhase::Read, || {
-                            stats::timed(Phase::Read, || {
-                                read_unbuffered_aligned_buf(
-                                    entry,
-                                    ub,
-                                    sector,
-                                    range.offset,
-                                    &mut buf,
-                                    range.len,
-                                    range.head_skip + req_len,
-                                    use_ioring,
-                                )
-                            })
-                        });
-                        let read_us = read_started.elapsed().as_micros() as u64;
-                        if matches!(outcome, Some(Ok(()))) {
-                            batch_op_results.push(Ok(range.head_skip + req_len));
-                            batch_slots[idx] = Some(BatchSlot::ArchiveAligned {
-                                buf,
-                                range,
-                                req_len,
-                                op: 0,
+                match rescued_slot {
+                    Some(RescuedLone::Archive { idx, mut buf, range, req_len }) => {
+                        let job = &batch[idx];
+                        let req = &job.request;
+                        let foreground = read_is_foreground(mip_normal, job.class, job.into.as_ref());
+                        // SAFETY: `job` holds a `QueuedRequest` ref on `File` (`plan_archive_slot` verified non-null file source).
+                        let entry = &unsafe { &*req.source.cast::<Instance<File>>() }.state;
+                        if let Some((ub, sector)) = entry.active_unbuffered_for(req_len, foreground) {
+                            let read_started = std::time::Instant::now();
+                            let outcome = hitch_phase(larp_gpu::hitch::DstoragePhase::Read, || {
+                                stats::timed(Phase::Read, || {
+                                    read_unbuffered_aligned_buf(
+                                        entry,
+                                        ub,
+                                        sector,
+                                        range.offset,
+                                        &mut buf,
+                                        range.len,
+                                        range.head_skip + req_len,
+                                        use_ioring,
+                                    )
+                                })
                             });
-                            rescued_direct = Some((idx, read_us));
-                            LARGE_ZLIB_DIRECT_HITS.fetch_add(1, Ordering::Relaxed);
-                            LARGE_ZLIB_SOLO_RESCUE_HITS.fetch_add(1, Ordering::Relaxed);
-                            if !use_ioring {
-                                LARGE_ZLIB_DIRECT_WIN32_HITS.fetch_add(1, Ordering::Relaxed);
+                            let read_us = read_started.elapsed().as_micros() as u64;
+                            if matches!(outcome, Some(Ok(()))) {
+                                batch_op_results.push(Ok(range.head_skip + req_len));
+                                batch_slots[idx] = Some(BatchSlot::ArchiveAligned {
+                                    buf,
+                                    range,
+                                    req_len,
+                                    op: 0,
+                                });
+                                rescued_direct = Some((idx, read_us));
+                                LARGE_ZLIB_DIRECT_HITS.fetch_add(1, Ordering::Relaxed);
+                                LARGE_ZLIB_SOLO_RESCUE_HITS.fetch_add(1, Ordering::Relaxed);
+                                if !use_ioring {
+                                    LARGE_ZLIB_DIRECT_WIN32_HITS.fetch_add(1, Ordering::Relaxed);
+                                }
+                            } else {
+                                scratch.give_aligned(buf, range.len);
                             }
                         } else {
                             scratch.give_aligned(buf, range.len);
                         }
-                    } else {
-                        scratch.give_aligned(buf, range.len);
                     }
+                    Some(RescuedLone::Store { idx, loc, mut buf, range, len }) => {
+                        if let Some((ub, sector)) = store::batch_nobuf_handle() {
+                            let read_started = std::time::Instant::now();
+                            let outcome = hitch_phase(larp_gpu::hitch::DstoragePhase::Read, || {
+                                stats::timed(Phase::Read, || {
+                                    read_store_nobuf_aligned_buf(
+                                        ub,
+                                        sector,
+                                        range.offset,
+                                        &mut buf,
+                                        range.len,
+                                        range.head_skip + len,
+                                    )
+                                })
+                            });
+                            let read_us = read_started.elapsed().as_micros() as u64;
+                            if let Some(Ok(done)) = outcome {
+                                batch_op_results.push(Ok(done));
+                                batch_slots[idx] = Some(BatchSlot::StoreRecordAligned {
+                                    loc,
+                                    buf,
+                                    range,
+                                    len,
+                                    op: 0,
+                                });
+                                rescued_direct = Some((idx, read_us));
+                                store::note_nobuf_read();
+                                LARGE_ZLIB_DIRECT_HITS.fetch_add(1, Ordering::Relaxed);
+                                LARGE_ZLIB_SOLO_RESCUE_HITS.fetch_add(1, Ordering::Relaxed);
+                                LARGE_ZLIB_STORE_RESCUE_HITS.fetch_add(1, Ordering::Relaxed);
+                                if !use_ioring {
+                                    LARGE_ZLIB_DIRECT_WIN32_HITS.fetch_add(1, Ordering::Relaxed);
+                                }
+                            } else {
+                                scratch.give_aligned(buf, range.len);
+                            }
+                        } else {
+                            scratch.give_aligned(buf, range.len);
+                        }
+                    }
+                    None => {}
                 }
             }
         }
@@ -5545,7 +5655,70 @@ fn work(
             let job = &batch[0];
             let req = &job.request;
             let req_len = req.source_size as usize;
-            if par_large_direct_eligible(
+            let mut single_store_hit = false;
+            if par_large
+                && store_zlib_enabled()
+                && !store::check()
+                && is_large_zlib_dst(req.options, req.destination_size as usize)
+                && (req.options & (PAGE_DESTINATION | MEMORY_SOURCE) == 0)
+                && !req.source.is_null()
+                && !req.destination.is_null()
+                && !should_skip_zlib_cache_io(zlib_ram_cache(), req, file_id(req))
+                && let Some((ub, sector)) = store::batch_nobuf_handle()
+                && let Some(wanted) = store_wanted(req, file_id(req))
+                && let Some(loc) = stats::timed(Phase::Store, || wanted.find())
+                && should_rescue_single_store_record(
+                    par_large,
+                    true,
+                    false,
+                    req.options,
+                    req.destination_size as usize,
+                    loc.record_len_usize(),
+                )
+                && let Some(range) =
+                    align_unbuffered_range(loc.offset(), loc.record_len_usize(), sector)
+                && let Some(mut buf) = scratch.take_aligned(range.len, sector)
+            {
+                let len = loc.record_len_usize();
+                let read_started = std::time::Instant::now();
+                let outcome = hitch_phase(larp_gpu::hitch::DstoragePhase::Read, || {
+                    stats::timed(Phase::Read, || {
+                        read_store_nobuf_aligned_buf(
+                            ub,
+                            sector,
+                            range.offset,
+                            &mut buf,
+                            range.len,
+                            range.head_skip + len,
+                        )
+                    })
+                });
+                single_read_us = read_started.elapsed().as_micros() as u64;
+                if let Some(Ok(done)) = outcome {
+                    batch_op_results.push(Ok(done));
+                    batch_slots.push(Some(BatchSlot::StoreRecordAligned {
+                        loc,
+                        buf,
+                        range,
+                        len,
+                        op: 0,
+                    }));
+                    single_direct_hit = true;
+                    single_store_hit = true;
+                    store::note_nobuf_read();
+                    LARGE_ZLIB_DIRECT_HITS.fetch_add(1, Ordering::Relaxed);
+                    LARGE_ZLIB_SOLO_RESCUE_HITS.fetch_add(1, Ordering::Relaxed);
+                    LARGE_ZLIB_STORE_RESCUE_HITS.fetch_add(1, Ordering::Relaxed);
+                    if !use_ioring {
+                        LARGE_ZLIB_DIRECT_WIN32_HITS.fetch_add(1, Ordering::Relaxed);
+                    }
+                } else {
+                    single_read_us = 0;
+                    scratch.give_aligned(buf, range.len);
+                }
+            }
+            if !single_store_hit
+                && par_large_direct_eligible(
                 par_large,
                 batch.len(),
                 req.options,
@@ -5803,7 +5976,14 @@ fn work(
             };
             for (idx, job, slot, skipped) in serial_items {
                 stats::started(job.queued);
-                let direct_aligned = matches!(slot.as_ref(), Some(BatchSlot::ArchiveAligned { .. }));
+                let direct_aligned = matches!(
+                    slot.as_ref(),
+                    Some(
+                        BatchSlot::ArchiveAligned { .. }
+                            | BatchSlot::StoreRecordAligned { .. }
+                            | BatchSlot::StoreDirect { .. }
+                    )
+                );
                 let read_us = match rescued_direct {
                     Some((ri, us)) if ri == idx => us,
                     _ => 0,
@@ -5832,8 +6012,15 @@ fn work(
                 let slot = batch_slots.get_mut(idx).and_then(Option::take);
                 let mut cache_skipped = single_cache_skip
                     || batch_cache_skipped.get(idx).copied().unwrap_or(false);
-                let direct_aligned =
-                    single_direct_hit || matches!(slot.as_ref(), Some(BatchSlot::ArchiveAligned { .. }));
+                let direct_aligned = single_direct_hit
+                    || matches!(
+                        slot.as_ref(),
+                        Some(
+                            BatchSlot::ArchiveAligned { .. }
+                                | BatchSlot::StoreRecordAligned { .. }
+                                | BatchSlot::StoreDirect { .. }
+                        )
+                    );
                 // Keep priority shield strictly scoped to a single eligible,
                 // non-tiny, uncached job on a primary reader (`!burst && reader < 2`).
                 // Always drop before any contended lock, detile push, or diagnostics mutex.
@@ -8799,6 +8986,72 @@ unsafe fn read_unbuffered_aligned_raw(
     Some(Ok(done))
 }
 
+/// Executes a `FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED` read directly into
+/// an aligned scratch buffer for rescued solo `StoreRecordAligned` hits (works on
+/// both Win11 IoRing hosts and Win10 `!IoRing` hosts without blocking a shared sync handle).
+fn read_store_nobuf_aligned_buf(
+    ub: &std::fs::File,
+    sector: usize,
+    offset: u64,
+    buf: &mut AlignedBuf,
+    buf_len: usize,
+    required: usize,
+) -> Option<Result<usize, HRESULT>> {
+    if required == 0 {
+        return Some(Ok(0));
+    }
+    if required > buf_len
+        || buf_len > buf.cap()
+        || !is_unbuffered_aligned(buf.as_ptr() as usize, offset, buf_len, sector)
+    {
+        return None;
+    }
+    let ptr = buf.as_mut_ptr();
+    let mut done = 0usize;
+    let mut waited = 0usize;
+    let mut chunk_cap = buf_len;
+    while done < required {
+        let at = match checked_read_offset(offset, done) {
+            Ok(at) => at,
+            Err(hr) => return Some(Err(hr)),
+        };
+        let want = (buf_len - done).min(chunk_cap);
+        // SAFETY: `buf` exclusively owns `buf.cap() >= buf_len >= done + want` writable bytes.
+        let read_res = unsafe { read_overlapped_chunk_raw(ub.as_raw_handle(), ptr.add(done), want, at) };
+        match read_res {
+            Ok(0) => return Some(Err(END_OF_FILE)),
+            Ok(n) if n > want => return Some(Err(E_FAIL)),
+            Ok(n) => {
+                done += n;
+                if done >= required {
+                    // SAFETY: OS read initialized contiguous bytes `[0..done]`.
+                    unsafe { buf.assume_init(done.min(buf_len)) };
+                    return Some(Ok(done));
+                }
+                if (n & (sector - 1)) != 0 {
+                    return None;
+                }
+                waited = 0;
+            }
+            Err(error) if is_unbuffered_unsupported(&error) => return None,
+            Err(error) if error.raw_os_error() == Some(ERROR_NO_SYSTEM_RESOURCES)
+                && shrink_chunk_on_1450(want, sector).is_some() =>
+            {
+                chunk_cap = shrink_chunk_on_1450(want, sector).unwrap();
+            }
+            Err(error) if transient_read_error(&error) && waited < RETRY_WAITS.len() => {
+                note_retried_read(&error);
+                shield::retry_wait(std::time::Duration::from_millis(RETRY_WAITS[waited]));
+                waited += 1;
+            }
+            Err(error) => return Some(Err(from_win32(&error))),
+        }
+    }
+    // SAFETY: OS read initialized contiguous bytes `[0..done]`.
+    unsafe { buf.assume_init(done.min(buf_len)) };
+    Some(Ok(done))
+}
+
 fn read_unbuffered_aligned_buf(
     entry: &File,
     ub: &std::fs::File,
@@ -10657,12 +10910,20 @@ mod queue_tests {
         assert!(should_pin_bulk_ecores(true, 8));
         assert!(should_pin_bulk_ecores(true, 16));
 
-        // Lone large-ZLIB aligned slot rescue (`batch.len() > 1 && planned_ops == 1`) & non-direct reason classification.
+        // Lone large-ZLIB aligned slot rescue (`batch.len() > 1 && planned_ops == 1`),
+        // single-job store-record rescue, & non-direct reason classification.
         assert!(should_rescue_lone_aligned_slot(true, 1, ZLIB, 4 << 20));
         assert!(!should_rescue_lone_aligned_slot(false, 1, ZLIB, 4 << 20));
         assert!(!should_rescue_lone_aligned_slot(true, 2, ZLIB, 4 << 20));
         assert!(!should_rescue_lone_aligned_slot(true, 1, ZLIB | BCPACK, 4 << 20));
         assert!(!should_rescue_lone_aligned_slot(true, 1, ZLIB, (4 << 20) - 1));
+        assert!(should_rescue_single_store_record(true, true, false, ZLIB, 4 << 20, 4 << 20));
+        assert!(!should_rescue_single_store_record(false, true, false, ZLIB, 4 << 20, 4 << 20));
+        assert!(!should_rescue_single_store_record(true, false, false, ZLIB, 4 << 20, 4 << 20));
+        assert!(!should_rescue_single_store_record(true, true, true, ZLIB, 4 << 20, 4 << 20));
+        assert!(!should_rescue_single_store_record(true, true, false, ZLIB | BCPACK, 4 << 20, 4 << 20));
+        assert!(!should_rescue_single_store_record(true, true, false, ZLIB, (4 << 20) - 1, 4 << 20));
+        assert!(!should_rescue_single_store_record(true, true, false, ZLIB, 4 << 20, UNBUFFERED_MIN_BYTES - 1));
         assert_eq!(classify_large_zlib_non_direct(true, ZLIB, 2 << 20, true), NonDirectReason::CacheSkip);
         assert_eq!(classify_large_zlib_non_direct(false, ZLIB | MEMORY_SOURCE, 2 << 20, false), NonDirectReason::Other);
         assert_eq!(classify_large_zlib_non_direct(false, ZLIB, (1 << 20) - 1, true), NonDirectReason::SmallSrc);
@@ -10960,35 +11221,49 @@ mod queue_tests {
         let o0 = LARGE_SCRATCH_OVER_CAP_ALLOCS.load(Ordering::Relaxed);
 
         let b_4_1 = bs.take_aligned((4 << 20) + (100 << 10), 4096).unwrap();
-        assert_eq!(b_4_1.cap(), 8 << 20, "4.1 MiB buckets to 8 MiB");
-        let ptr_8m = b_4_1.as_ptr();
+        assert_eq!(
+            b_4_1.cap(),
+            SHARED_POOL_STORE_4M_CLASS,
+            "4.1 MiB fits 4 MiB + 128 KiB store-header bucket without doubling to 8 MiB"
+        );
         bs.give_aligned(b_4_1, (4 << 20) + (100 << 10));
         assert!(bs.total_capacity() <= BATCH_SCRATCH_MAX_BYTES_AMPLE);
         assert_eq!(LARGE_SCRATCH_ALLOCS.load(Ordering::Relaxed) - a0, 1);
         assert_eq!(LARGE_SCRATCH_HITS.load(Ordering::Relaxed) - h0, 0);
         assert_eq!(LARGE_SCRATCH_OVER_CAP_ALLOCS.load(Ordering::Relaxed) - o0, 0);
 
+        let b_4_2 = bs.take_aligned((4 << 20) + (200 << 10), 4096).unwrap();
+        assert_eq!(b_4_2.cap(), 8 << 20, "4.2 MiB buckets to 8 MiB");
+        let ptr_8m = b_4_2.as_ptr();
+        bs.give_aligned(b_4_2, (4 << 20) + (200 << 10));
+        assert!(bs.total_capacity() <= BATCH_SCRATCH_MAX_BYTES_AMPLE);
+        assert_eq!(LARGE_SCRATCH_ALLOCS.load(Ordering::Relaxed) - a0, 2);
+        assert_eq!(LARGE_SCRATCH_HITS.load(Ordering::Relaxed) - h0, 0);
+        assert_eq!(LARGE_SCRATCH_OVER_CAP_ALLOCS.load(Ordering::Relaxed) - o0, 0);
+
         let b_6_5 = bs.take_aligned((6 << 20) + (512 << 10), 4096).unwrap();
         assert_eq!(b_6_5.as_ptr(), ptr_8m, "6.5 MiB hits warm 8 MiB bucket");
         assert_eq!(LARGE_SCRATCH_HITS.load(Ordering::Relaxed) - h0, 1);
-        assert_eq!(LARGE_SCRATCH_ALLOCS.load(Ordering::Relaxed) - a0, 1);
+        assert_eq!(LARGE_SCRATCH_ALLOCS.load(Ordering::Relaxed) - a0, 2);
 
         let b_9_3 = bs.take_aligned((9 << 20) + (300 << 10), 4096).unwrap();
         assert_eq!(b_9_3.cap(), 16 << 20, "9.3 MiB buckets to 16 MiB");
         let ptr_16m = b_9_3.as_ptr();
-        assert_eq!(LARGE_SCRATCH_ALLOCS.load(Ordering::Relaxed) - a0, 2);
+        assert_eq!(LARGE_SCRATCH_ALLOCS.load(Ordering::Relaxed) - a0, 3);
         assert_eq!(LARGE_SCRATCH_OVER_CAP_ALLOCS.load(Ordering::Relaxed) - o0, 0);
 
         bs.give_aligned(b_6_5, (6 << 20) + (512 << 10));
         bs.give_aligned(b_9_3, (9 << 20) + (300 << 10));
-        assert_eq!(bs.aligned_bufs.len(), 1);
-        assert_eq!(bs.aligned_bufs[0].cap(), 16 << 20, "give_aligned replaces 8 MiB with 16 MiB");
+        assert_eq!(bs.aligned_bufs.len(), 2, "4.125 MiB store slot stays warm beside 16 MiB");
+        assert!(bs.aligned_bufs.iter().any(|b| b.cap() == SHARED_POOL_STORE_4M_CLASS));
+        assert!(bs.aligned_bufs.iter().any(|b| b.cap() == 16 << 20), "give_aligned replaces 8 MiB with 16 MiB");
+        assert!(bs.aligned_bufs.iter().all(|b| b.cap() != (8 << 20)));
         assert!(bs.total_capacity() <= BATCH_SCRATCH_MAX_BYTES_AMPLE);
 
         let b_12 = bs.take_aligned(12 << 20, 4096).unwrap();
         assert_eq!(b_12.as_ptr(), ptr_16m, "12 MiB hits warm 16 MiB bucket");
         assert_eq!(LARGE_SCRATCH_HITS.load(Ordering::Relaxed) - h0, 2);
-        assert_eq!(LARGE_SCRATCH_ALLOCS.load(Ordering::Relaxed) - a0, 2);
+        assert_eq!(LARGE_SCRATCH_ALLOCS.load(Ordering::Relaxed) - a0, 3);
         bs.give_aligned(b_12, 12 << 20);
         assert!(bs.total_capacity() <= BATCH_SCRATCH_MAX_BYTES_AMPLE);
 
@@ -10998,11 +11273,12 @@ mod queue_tests {
         let expected_over = over_len.next_multiple_of(4096);
         let b_over = bs.take_aligned(over_len, 4096).unwrap();
         assert_eq!(b_over.cap(), expected_over);
-        assert_eq!(LARGE_SCRATCH_ALLOCS.load(Ordering::Relaxed) - a0, 2);
+        assert_eq!(LARGE_SCRATCH_ALLOCS.load(Ordering::Relaxed) - a0, 3);
         assert_eq!(LARGE_SCRATCH_OVER_CAP_ALLOCS.load(Ordering::Relaxed) - o0, 1);
         bs.give_aligned(b_over, over_len);
-        assert_eq!(bs.aligned_bufs.len(), 1);
-        assert_eq!(bs.aligned_bufs[0].as_ptr(), ptr_16m);
+        assert_eq!(bs.aligned_bufs.len(), 2);
+        assert!(bs.aligned_bufs.iter().any(|b| b.as_ptr() == ptr_16m));
+        assert!(bs.aligned_bufs.iter().any(|b| b.cap() == SHARED_POOL_STORE_4M_CLASS));
         assert!(bs.total_capacity() <= BATCH_SCRATCH_MAX_BYTES_AMPLE);
         assert!(bs.release_idle() > 0);
 
@@ -11041,6 +11317,7 @@ mod queue_tests {
 
         // (3) Replacement evicts plain buf + excess 4 MiB aligned slot to shared pool so
         // the incoming 16 MiB slot is preserved while the displaced 8 MiB moves to the pool.
+        shared_aligned_pool().drain();
         let mut bs_rep_nofit = BatchScratch::new();
         bs_rep_nofit.give_retained(Vec::with_capacity(2 << 20), 0);
         let nf_4a = bs_rep_nofit.take_aligned(4 << 20, 4096).unwrap();
@@ -11073,7 +11350,7 @@ mod queue_tests {
         let a_mid = LARGE_SCRATCH_ALLOCS.load(Ordering::Relaxed);
         let o_mid = LARGE_SCRATCH_OVER_CAP_ALLOCS.load(Ordering::Relaxed);
         let mid_ok = bs.take_aligned((4 << 20) + (100 << 10), 4096).unwrap();
-        assert_eq!(mid_ok.cap(), 8 << 20);
+        assert_eq!(mid_ok.cap(), SHARED_POOL_STORE_4M_CLASS);
         bs.give_aligned(mid_ok, (4 << 20) + (100 << 10));
         assert!(bs.total_capacity() <= BATCH_SCRATCH_MAX_BYTES_MID);
         let mid_over = bs.take_aligned(9 << 20, 4096).unwrap();
@@ -11809,7 +12086,9 @@ mod queue_tests {
         assert_eq!(bucket_aligned_len(1500 << 10, 4 << 20), 2 << 20);
         assert_eq!(bucket_aligned_len((3 << 20) + (900 << 10), 4 << 20), 4 << 20);
         assert_eq!(bucket_aligned_len((4 << 20) + 1, 4 << 20), (4 << 20) + 1);
-        assert_eq!(bucket_aligned_len((4 << 20) + 1, 8 << 20), 8 << 20);
+        assert_eq!(bucket_aligned_len((4 << 20) + 1, 8 << 20), SHARED_POOL_STORE_4M_CLASS);
+        assert_eq!(bucket_aligned_len(SHARED_POOL_STORE_4M_CLASS, 8 << 20), SHARED_POOL_STORE_4M_CLASS);
+        assert_eq!(bucket_aligned_len(SHARED_POOL_STORE_4M_CLASS + 1, 8 << 20), 8 << 20);
         assert_eq!(bucket_aligned_len((8 << 20) + 1, 16 << 20), 16 << 20);
         assert_eq!(bucket_aligned_len((16 << 20) + 1, 16 << 20), (16 << 20) + 1);
 
@@ -11843,6 +12122,40 @@ mod queue_tests {
         let tiny = AlignedBuf::new_with_mode(256 << 10, 4096, true).unwrap();
         assert!(pool.give_with_max_cap(tiny, MID_UNBUFFERED_SCRATCH_CAP));
         assert_eq!(pool.total_bytes(), (30 << 20) + (256 << 10));
+
+        // Large (8 MiB) insert must NOT wipe unique small classes when only unique small
+        // slots remain inside a full pool (prevents 8 MiB store records from thrashing
+        // <= 4 MiB OS allocations).
+        let unique_guard_pool = SharedAlignedPool::new(32 << 20, MID_UNBUFFERED_SCRATCH_CAP);
+        for _ in 0..2 {
+            let b = AlignedBuf::new_with_mode(8 << 20, 4096, true).unwrap();
+            assert!(unique_guard_pool.give_with_max_cap(b, MID_UNBUFFERED_SCRATCH_CAP));
+        }
+        for sz in [4 << 20, 2 << 20, 1 << 20, 512 << 10, 256 << 10] {
+            let s = AlignedBuf::new_with_mode(sz, 4096, true).unwrap();
+            assert!(unique_guard_pool.give_with_max_cap(s, MID_UNBUFFERED_SCRATCH_CAP));
+        }
+        // Pool holds 2x 8M (16M) + 5 unique small (7.75M) = 23.75M; fits 3rd 8M (31.75M) with 0 evicts!
+        let ev_before = SHARED_POOL_EVICTS.load(Ordering::Relaxed);
+        let third_8m = AlignedBuf::new_with_mode(8 << 20, 4096, true).unwrap();
+        assert!(unique_guard_pool.give_with_max_cap(third_8m, MID_UNBUFFERED_SCRATCH_CAP));
+        assert_eq!(SHARED_POOL_EVICTS.load(Ordering::Relaxed), ev_before);
+        assert_eq!(unique_guard_pool.total_bytes(), (31 << 20) + (768 << 10));
+        // Now pop 1x 8M, add 2x 4M (now 2x 8M + 3x 4M + 3.75M = 31.75M), verify a 3rd 8M
+        // evicts ONLY duplicate 4M slots and keeps all 5 unique small classes alive.
+        let popped = unique_guard_pool.take(8 << 20, 4096, MID_UNBUFFERED_SCRATCH_CAP).unwrap();
+        for _ in 0..2 {
+            let dup = AlignedBuf::new_with_mode(4 << 20, 4096, true).unwrap();
+            assert!(unique_guard_pool.give_with_max_cap(dup, MID_UNBUFFERED_SCRATCH_CAP));
+        }
+        assert!(unique_guard_pool.give_with_max_cap(popped, MID_UNBUFFERED_SCRATCH_CAP));
+        assert_eq!(unique_guard_pool.total_bytes(), (31 << 20) + (768 << 10));
+        for sz in [4 << 20, 2 << 20, 1 << 20, 512 << 10, 256 << 10] {
+            assert!(
+                unique_guard_pool.take(sz, 4096, MID_UNBUFFERED_SCRATCH_CAP).is_some(),
+                "unique small class {sz} must survive 8 MiB insert"
+            );
+        }
 
         // Idle drain respects `scratch::IDLE`.
         let now = std::time::Instant::now();
