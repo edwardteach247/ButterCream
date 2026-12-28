@@ -104,7 +104,6 @@ static WORLD_DRAWS: WorldDraws = WorldDraws::new();
 
 /// Records the cumulative host draw count at each present for [`world_drawn_for`]
 /// (`01-vodka 1c0235c`). Returns whether this frame drew world geometry (`>= 500` draws).
-#[allow(dead_code)]
 pub(crate) fn note_world_draws(drawn: u64) -> bool {
     WORLD_DRAWS.presented(drawn)
 }
@@ -118,7 +117,6 @@ pub fn world_drawn_for() -> Option<std::time::Duration> {
 /// Marks renderer init stage 2 HDR calibration listeners ready (`W18A-7 #7`).
 /// Re-arms a one-shot swap-chain metadata refresh if HDR is already active so
 /// calibrated peak/paper-white metadata latches cleanly after the launch race.
-#[allow(dead_code)]
 pub fn mark_stage2_calibration_ready() {
     if !STAGE2_CALIBRATION_READY.swap(true, Ordering::AcqRel) && hdr_active() {
         STARTUP_REFRESH_PENDING.store(true, Ordering::Release);
@@ -126,16 +124,9 @@ pub fn mark_stage2_calibration_ready() {
 }
 
 /// True once renderer init stage 2 completed (`W18A-7 #7`).
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn stage2_calibration_ready() -> bool {
     STAGE2_CALIBRATION_READY.load(Ordering::Acquire)
-}
-
-/// True when `frame_end` may hand the interface plane before the video plane
-/// (HDR output mode documented in `planes.rs:21`).
-#[allow(dead_code)]
-pub(crate) fn prefers_ui_plane_first_check() -> bool {
-    hdr_active()
 }
 
 /// Alias for [`hdr_active`] used by W3 startup HDR refresh callers (`01-vodka 1c0235c`).
@@ -184,28 +175,8 @@ fn latch_hdr_join(output: bool) -> (bool, bool, bool) {
     })
 }
 
-#[allow(dead_code)]
-pub(crate) fn tonemap_enabled() -> bool {
-    latch_hdr_join(hdr_enabled()).0
-}
-
-#[allow(dead_code)]
 pub(crate) fn vignette_off() -> bool {
     latch_hdr_join(hdr_enabled()).2
-}
-
-/// Pre-slider env paper-white preserved for neural-rendering input stability (`01-vodka 1c0235c`).
-#[allow(dead_code)]
-pub(crate) fn scene_paper_white() -> f32 {
-    static ENV: OnceLock<f32> = OnceLock::new();
-    *ENV.get_or_init(|| {
-        std::env::var("LARP_HDR_PAPER_WHITE")
-            .or_else(|_| std::env::var("DARNER_HDR_PAPER_WHITE"))
-            .ok()
-            .as_deref()
-            .and_then(parse_paper_white)
-            .unwrap_or(DEFAULT_PAPER_WHITE)
-    })
 }
 
 /// Fallback SDR paper white when Windows SDR white level is unavailable.
@@ -850,7 +821,6 @@ pub(crate) fn apply_swap_chain(swap_chain: &IDXGISwapChain3, format: DXGI_FORMAT
 
 /// Returns `true` once after initial HDR swap-chain configuration so the first
 /// in-flight frame can re-apply color space & HDR10 metadata (`01-vodka 1c0235c`).
-#[allow(dead_code)]
 pub(crate) fn refresh_swap_chain_once(swap_chain: &IDXGISwapChain3, format: DXGI_FORMAT) -> bool {
     if !STARTUP_REFRESH_PENDING.swap(false, Ordering::AcqRel) {
         return false;

@@ -16,13 +16,16 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::System::Threading::{CreateEventW, ResetEvent, WaitForSingleObject};
 
 /// HLSL source (`gpu_decomp.hlsl`); precompiled into `gpu_decomp_dxil/*.dxil` via Windows SDK `dxc.exe -T cs_6_6 -O3 -WX`.
+#[cfg(test)]
 pub const SHADER_SOURCE: &str = include_str!("gpu_decomp.hlsl");
 /// Embedded precompiled `cs_6_6` DXIL for entry `main` (zero runtime `dxc.exe` dependency).
 pub const MAIN_DXIL: &[u8] = include_bytes!("gpu_decomp_dxil/main.dxil");
 /// Embedded precompiled `cs_6_6` DXIL for entry `main_blocks_detile` (zero runtime `dxc.exe` dependency).
 pub const BLOCK_DETILE_DXIL: &[u8] = include_bytes!("gpu_decomp_dxil/main_blocks_detile.dxil");
+#[cfg(test)]
 pub const SHADER_ENTRY: &str = "main";
 /// Stage 2 massively parallel 1-thread-per-4x4-block BC1-BC7 assembly + fused AddrLib detile entry.
+#[cfg(test)]
 pub const BLOCK_DETILE_ENTRY: &str = "main_blocks_detile";
 pub const SHADER_PROFILE: &str = "cs_6_6";
 /// Empty read range passed to upload-heap `Map()` and readback-heap `Unmap()` calls.
@@ -1199,6 +1202,7 @@ pub fn encode_bcpack_tile(raw_blocks: &[u8], block_16b: bool) -> Result<Vec<u8>,
 
 /// Dev-only helper: locates `dxc.exe` (PATH first, then latest Windows 10/11 SDK x64 bin).
 /// Not called at runtime (production uses embedded `MAIN_DXIL` / `BLOCK_DETILE_DXIL`).
+#[cfg(test)]
 pub fn find_dxc() -> Option<std::path::PathBuf> {
     if let Ok(out) = std::process::Command::new("dxc.exe").arg("--version").output()
         && out.status.success()
@@ -1221,6 +1225,7 @@ pub fn find_dxc() -> Option<std::path::PathBuf> {
 
 /// Dev-only helper: compiles a named `cs_6_6` entry point of `gpu_decomp.hlsl` via `dxc.exe -O3 -WX`.
 /// Not called at runtime (production loads embedded `MAIN_DXIL` / `BLOCK_DETILE_DXIL`).
+#[cfg(test)]
 pub fn compile_entry_with_dxc(entry: &str) -> Result<Vec<u8>, DecompError> {
     static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
     let dxc = find_dxc().ok_or(DecompError::ShaderCompileFailed)?;
@@ -1249,11 +1254,13 @@ pub fn compile_entry_with_dxc(entry: &str) -> Result<Vec<u8>, DecompError> {
 }
 
 /// Compiles `gpu_decomp.hlsl` entry `main` via `dxc.exe -T cs_6_6 -E main -O3 -WX`.
+#[cfg(test)]
 pub fn compile_dxil_with_dxc() -> Result<Vec<u8>, DecompError> {
     compile_entry_with_dxc(SHADER_ENTRY)
 }
 
 /// Compiles `gpu_decomp.hlsl` entry `main_blocks_detile` via `dxc.exe -T cs_6_6 -O3 -WX`.
+#[cfg(test)]
 pub fn compile_block_detile_dxil_with_dxc() -> Result<Vec<u8>, DecompError> {
     compile_entry_with_dxc(BLOCK_DETILE_ENTRY)
 }
