@@ -12116,6 +12116,13 @@ pub(crate) fn exposure_wait_active() -> bool {
     exposure_wait_asked().unwrap_or(true)
 }
 
+/// Returns true iff `hash` is the exposure histogram sum compute shader (`214cae4f6e1ef745`)
+/// guarded by [`exposure_wait`].
+#[inline]
+pub(crate) fn is_exposure_sums(hash: &str) -> bool {
+    hash.eq_ignore_ascii_case(EXPOSURE_SUMS)
+}
+
 /// Inserts a scoped `COMPUTE/UAV -> COMPUTE/(UAV|READ)` global barrier ahead of
 /// `214cae4f6e1ef745` (`W22A-10`, `20-tequila f8be5fa3`) to prevent runaway white
 /// exposure after scene cuts on NVIDIA/AMD/Intel (`LARP_EXPOSURE_WAIT=0` disables).
