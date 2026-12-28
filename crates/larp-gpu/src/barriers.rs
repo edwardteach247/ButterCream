@@ -5037,6 +5037,7 @@ fn dedup_ptr_push<T>(
 struct VirtualHeldCopies {
     copies: Vec<std::sync::Arc<crate::shadow::Shadow>>,
     set: crate::host::FastSet<usize>,
+    last_held_ptr: [usize; 2],
 }
 
 impl VirtualHeldCopies {
@@ -5045,7 +5046,20 @@ impl VirtualHeldCopies {
         Self {
             copies: Vec::new(),
             set: crate::host::FastSet::default(),
+            last_held_ptr: [0; 2],
         }
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        self.copies.clear();
+        if !self.set.is_empty() {
+            self.set.clear();
+            if self.set.capacity() > 1024 {
+                self.set.shrink_to(256);
+            }
+        }
+        self.last_held_ptr = [0; 2];
     }
 
     #[inline]
@@ -5075,7 +5089,6 @@ impl VirtualHeldCopies {
 
 struct VirtualBufferCopyResolver<'a> {
     held: &'a mut VirtualHeldCopies,
-    last_held_ptr: [usize; 2],
 }
 
 impl BufferCopyResolver for VirtualBufferCopyResolver<'_> {
@@ -5093,13 +5106,12 @@ impl BufferCopyResolver for VirtualBufferCopyResolver<'_> {
         mut on_raw: impl FnMut(usize),
     ) -> crate::shadow::ExistingCopies {
         let held = &mut *self.held;
-        let last_held_ptr = &mut self.last_held_ptr;
         crate::shadow::existing_copies_with(ptr, len, scratch, |shadow| {
             let shadow_ptr = std::sync::Arc::as_ptr(shadow) as usize;
-            if (shadow_ptr != last_held_ptr[0]) & (shadow_ptr != last_held_ptr[1]) {
+            if (shadow_ptr != held.last_held_ptr[0]) & (shadow_ptr != held.last_held_ptr[1]) {
                 held.push_ref(shadow);
-                last_held_ptr[1] = last_held_ptr[0];
-                last_held_ptr[0] = shadow_ptr;
+                held.last_held_ptr[1] = held.last_held_ptr[0];
+                held.last_held_ptr[0] = shadow_ptr;
             }
             on_raw(shadow.buffer.as_raw() as usize);
         })
@@ -5265,6 +5277,10 @@ pub(crate) fn record_prelude_cmds(
 
 static VIRT_BARRIER_STATS: [std::sync::atomic::AtomicU64; 10] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 10];
+/// Nanosecond breakdown of `try_ok` virtual-resolution time when `LARP_HITCH_MS > 0`:
+/// `[0]=rbuf, [1]=rtex, [2]=glob, [3]=rec, [4]=trk, [5]=bat, [6]=ops, [7]=read_other`.
+static VIRT_SUB_NS: [std::sync::atomic::AtomicU64; 8] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 8];
 /// Breakdown of remaining `try_fail` and direct `materialize_barriers` causes:
 /// `[0]=twins, [1]=twin_aliases, [2]=twin_uavs, [3]=forget,
 ///  [4]=clear_non_prebaked, [5]=mat_non_gfx, [6]=mat_readback_hold, [7]=mat_dup_or_sync`.
@@ -5310,6 +5326,14 @@ fn maybe_flush_virt_barrier_stats() {
     let r_non_gfx = VIRT_FAIL_REASONS[5].swap(0, Relaxed);
     let r_rb_hold = VIRT_FAIL_REASONS[6].swap(0, Relaxed);
     let r_dup = VIRT_FAIL_REASONS[7].swap(0, Relaxed);
+    let v_rbuf_ns = VIRT_SUB_NS[0].swap(0, Relaxed);
+    let v_rtex_ns = VIRT_SUB_NS[1].swap(0, Relaxed);
+    let v_glob_ns = VIRT_SUB_NS[2].swap(0, Relaxed);
+    let v_rec_ns = VIRT_SUB_NS[3].swap(0, Relaxed);
+    let v_trk_ns = VIRT_SUB_NS[4].swap(0, Relaxed);
+    let v_bat_ns = VIRT_SUB_NS[5].swap(0, Relaxed);
+    let v_ops = VIRT_SUB_NS[6].swap(0, Relaxed);
+    let v_ro_ns = VIRT_SUB_NS[7].swap(0, Relaxed);
     if (try_ok | try_fail | mat_calls | buf_fast | buf_slow) == 0 {
         return;
     }
@@ -5317,6 +5341,14 @@ fn maybe_flush_virt_barrier_stats() {
         target: "larp_gpu::hitch",
         try_ok,
         try_ok_ms = format_args!("{:.1}", try_ok_us as f64 / 1000.0),
+        v_ops,
+        v_rbuf_ms = format_args!("{:.1}", v_rbuf_ns as f64 / 1_000_000.0),
+        v_rtex_ms = format_args!("{:.1}", v_rtex_ns as f64 / 1_000_000.0),
+        v_ro_ms = format_args!("{:.1}", v_ro_ns as f64 / 1_000_000.0),
+        v_glob_ms = format_args!("{:.1}", v_glob_ns as f64 / 1_000_000.0),
+        v_rec_ms = format_args!("{:.1}", v_rec_ns as f64 / 1_000_000.0),
+        v_trk_ms = format_args!("{:.1}", v_trk_ns as f64 / 1_000_000.0),
+        v_bat_ms = format_args!("{:.1}", v_bat_ns as f64 / 1_000_000.0),
         try_fail,
         try_fail_ms = format_args!("{:.1}", try_fail_us as f64 / 1000.0),
         mat_calls,
@@ -5681,19 +5713,24 @@ fn read_into_with_full(
     bflags: u16,
     after_full: bool,
 ) {
-    read_into_with_full_impl(list, None, count, groups, read, bflags, after_full);
+    read_into_with_full_impl(list, None, None, count, groups, read, bflags, after_full);
 }
 
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
 fn read_into_with_full_impl(
     list: Option<&HostList>,
     mut virtual_held: Option<&mut VirtualHeldCopies>,
+    mut sub_ns: Option<&mut [u64; 8]>,
     count: u32,
     groups: *const u8,
     read: &mut Read,
     bflags: u16,
     after_full: bool,
 ) {
+    let t_read_all = sub_ns.as_ref().map(|_| std::time::Instant::now());
+    let mut rbuf_acc = 0u64;
+    let mut rtex_acc = 0u64;
     if !read.copies.is_empty() {
         read.copies.clear();
     }
@@ -5744,6 +5781,7 @@ fn read_into_with_full_impl(
             match group.kind {
                 GROUP_BUFFER => {
                     let _zb = larp_tracy::zone_fine!("barrier: read_buf");
+                    let t_g = sub_ns.as_ref().map(|_| std::time::Instant::now());
                     // SAFETY: the group holds `count` buffer barriers.
                     let records = unsafe {
                         std::slice::from_raw_parts(group.records.cast::<BufferRecord>(), group.count as usize)
@@ -5760,10 +5798,7 @@ fn read_into_with_full_impl(
                         if let Some(list) = list {
                             read_buffer_group_fast(list, records, read, covered);
                         } else if let Some(held) = virtual_held.as_deref_mut() {
-                            let mut resolver = VirtualBufferCopyResolver {
-                                held,
-                                last_held_ptr: [0; 2],
-                            };
+                            let mut resolver = VirtualBufferCopyResolver { held };
                             let skips = read_buffer_group_fast_with(records, read, covered, &mut resolver);
                             note_buf_fast(skips);
                             if crate::hitch::enabled() {
@@ -5788,9 +5823,13 @@ fn read_into_with_full_impl(
                             covered,
                         );
                     }
+                    if let Some(t) = t_g {
+                        rbuf_acc += t.elapsed().as_nanos() as u64;
+                    }
                 }
                 GROUP_TEXTURE => {
                     let _zt = larp_tracy::zone_fine!("barrier: read_tex");
+                    let t_g = sub_ns.as_ref().map(|_| std::time::Instant::now());
                     // SAFETY: the group holds `count` texture barriers.
                     let records = unsafe {
                         std::slice::from_raw_parts(group.records.cast::<TextureRecord>(), group.count as usize)
@@ -5820,12 +5859,21 @@ fn read_into_with_full_impl(
                         }
                         read.texture_with(r, exact_srv, direct, discard_mode, &mut last_tex);
                     }
+                    if let Some(t) = t_g {
+                        rtex_acc += t.elapsed().as_nanos() as u64;
+                    }
                 }
                 _ => {
                     read.record_unknown_group();
                 }
             }
         }
+    }
+    if let (Some(acc), Some(t0)) = (sub_ns.as_deref_mut(), t_read_all) {
+        let total = t0.elapsed().as_nanos() as u64;
+        acc[0] += rbuf_acc;
+        acc[1] += rtex_acc;
+        acc[7] += total.saturating_sub(rbuf_acc + rtex_acc);
     }
     #[cfg(feature = "diagnostics")]
     {
@@ -9814,6 +9862,7 @@ impl PendingBarriers {
 /// Metadata of a virtualized barrier-only `DIRECT` list retained on `Flight::lists`
 /// until the GPU fence completes (`batches` are handed straight to `Host::submit`).
 /// All fields are auto-`Send + Sync`.
+#[derive(Default)]
 pub(crate) struct ResolvedPendingBarriers {
     pub(crate) entries: Vec<(std::sync::Arc<crate::resource::HostTexture>, [u32; 6], u32, u32)>,
     pub(crate) named: Vec<(std::sync::Arc<crate::resource::HostTexture>, bool)>,
@@ -9823,6 +9872,36 @@ pub(crate) struct ResolvedPendingBarriers {
     pub(crate) readback_hold: Option<(std::sync::Arc<crate::copyback::buffers::Held>, bool)>,
     /// Exact fence-group watermark (`ends.len() + 1`) assigned during `Host::submit`.
     pub(crate) group_slot: std::sync::atomic::AtomicU64,
+}
+
+impl ResolvedPendingBarriers {
+    #[inline]
+    pub(crate) fn clear(&mut self) {
+        const SHRINK_AT: usize = 4096;
+        const KEEP_CAP: usize = 256;
+        self.entries.clear();
+        if self.entries.capacity() > SHRINK_AT {
+            self.entries.shrink_to(KEEP_CAP);
+        }
+        self.named.clear();
+        if self.named.capacity() > SHRINK_AT {
+            self.named.shrink_to(KEEP_CAP);
+        }
+        self.held_copies.clear();
+        if self.held_copies.capacity() > SHRINK_AT {
+            self.held_copies.shrink_to(KEEP_CAP);
+        }
+        self.held_twins.clear();
+        if self.held_twins.capacity() > SHRINK_AT {
+            self.held_twins.shrink_to(KEEP_CAP);
+        }
+        self.discard_events.clear();
+        if self.discard_events.capacity() > SHRINK_AT {
+            self.discard_events.shrink_to(KEEP_CAP);
+        }
+        self.readback_hold = None;
+        self.group_slot.store(0, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 struct VirtualBarrierState {
@@ -9838,6 +9917,7 @@ struct VirtualBarrierState {
     held_twins: Vec<std::sync::Arc<crate::resource::Twin>>,
     discard_events: Vec<graph::DiscardEvent>,
     side_effects: Vec<PreludeCmd>,
+    sub_ns: [u64; 8],
 }
 
 impl VirtualBarrierState {
@@ -9855,7 +9935,46 @@ impl VirtualBarrierState {
             held_twins: Vec::new(),
             discard_events: Vec::new(),
             side_effects: Vec::new(),
+            sub_ns: [0; 8],
         }
+    }
+
+    #[inline]
+    fn begin_with(&mut self, out: &mut ResolvedPendingBarriers) {
+        self.stage_state = STAGE_ALL;
+        self.last_global = None;
+        self.after_full = false;
+        if let Some(t) = self.tracker.as_mut() {
+            t.clear();
+        }
+        self.arena.clear();
+        self.named_idx.clear();
+        self.side_effects.clear();
+        self.held_copies.clear();
+        self.sub_ns = [0; 8];
+        out.clear();
+        std::mem::swap(&mut self.entries, &mut out.entries);
+        std::mem::swap(&mut self.named, &mut out.named);
+        std::mem::swap(&mut self.held_copies.copies, &mut out.held_copies);
+        std::mem::swap(&mut self.held_twins, &mut out.held_twins);
+        std::mem::swap(&mut self.discard_events, &mut out.discard_events);
+    }
+
+    #[inline]
+    fn finish_into(&mut self, out: &mut ResolvedPendingBarriers) {
+        std::mem::swap(&mut self.entries, &mut out.entries);
+        std::mem::swap(&mut self.named, &mut out.named);
+        std::mem::swap(&mut self.held_copies.copies, &mut out.held_copies);
+        std::mem::swap(&mut self.held_twins, &mut out.held_twins);
+        std::mem::swap(&mut self.discard_events, &mut out.discard_events);
+        self.entries.clear();
+        self.named.clear();
+        self.held_copies.clear();
+        self.held_twins.clear();
+        self.discard_events.clear();
+        self.named_idx.clear();
+        self.arena.clear();
+        self.side_effects.clear();
     }
 
     fn flush_arena_to_side_effects(&mut self) {
@@ -10227,11 +10346,16 @@ fn resolve_title_groups_virtual(
         static READ: std::cell::RefCell<Read> = Default::default();
     }
     READ.with_borrow_mut(|read| {
+        let prof = crate::hitch::enabled();
+        if prof {
+            state.sub_ns[6] += 1;
+        }
         let bflags = barrier_flags();
         let after_full = state.after_full;
         read_into_with_full_impl(
             None,
             Some(&mut state.held_copies),
+            prof.then_some(&mut state.sub_ns),
             count,
             groups,
             read,
@@ -10243,6 +10367,7 @@ fn resolve_title_groups_virtual(
             | read.copies.len()
             | usize::from(read.has_cold | read.invalidates_twin);
         if non_global_len == 0 {
+            let t_glob = prof.then(std::time::Instant::now);
             if !read.buf_acquires.is_empty() && (bflags & BF_EXACT_BARRIER_SYNC) != 0 {
                 let tracker = state.tracker.get_or_insert_with(ListBarrierTracker::default);
                 tracker.note_buffer_acquires(&read.buf_acquires, 1, 0, 0, 0);
@@ -10301,6 +10426,9 @@ fn resolve_title_groups_virtual(
             state.after_full = full_after;
             if full_after {
                 state.last_global = Some(FULL);
+            }
+            if let Some(t) = t_glob {
+                state.sub_ns[2] += t.elapsed().as_nanos() as u64;
             }
             return true;
         }
@@ -10371,6 +10499,7 @@ fn resolve_title_groups_virtual(
         if !read.textures.is_empty() && dag_elide_on {
             title_groups_collect_spans_cold(read, false);
         }
+        let t_rec = prof.then(std::time::Instant::now);
         if !read.textures.is_empty() {
             let own_copies = (!do_zeros) & (!has_birth_discards);
             let idx_out = do_zeros.then_some(&mut read.stated_entry_indices);
@@ -10412,6 +10541,10 @@ fn resolve_title_groups_virtual(
                 false,
             );
         }
+        if let Some(t) = t_rec {
+            state.sub_ns[3] += t.elapsed().as_nanos() as u64;
+        }
+        let t_trk = prof.then(std::time::Instant::now);
         if (bflags & BF_EXACT_BARRIER_SYNC) != 0
             && ((!read.buffers.is_empty() && !read.has_full)
                 || !read.buf_acquires.is_empty()
@@ -10451,6 +10584,9 @@ fn resolve_title_groups_virtual(
             } else if deep::on() {
                 deep::refine_textures(&mut read.textures, &read.tex_no_elide);
             }
+        }
+        if let Some(t) = t_trk {
+            state.sub_ns[4] += t.elapsed().as_nanos() as u64;
         }
         let any_entries = (read.kept.len() | read.buffers.len() | read.textures.len()) != 0;
         if ((bflags & BF_NARROW) != 0) & any_entries {
@@ -10564,59 +10700,79 @@ fn resolve_title_groups_virtual(
 }
 
 /// Resolves a closed [`PendingBarriers`] snapshot on a `DIRECT` submission path
-/// without allocating, resetting, or closing a native D3D12 command list.
-/// Returns `None` only if any op requires depth-twin sync/alias/UAV, twin forget,
-/// or a non-prebaked partial-slice aliased RT clear.
+/// directly into caller-owned recycled `out` without allocating, resetting, or
+/// closing a native D3D12 command list. Reuses a TLS `VirtualBarrierState`
+/// (O(1) generation-stamped `tracker`, warm `arena`, and `named_idx`).
+pub(crate) fn resolve_pending_barriers_into(
+    pending: &PendingBarriers,
+    out: &mut ResolvedPendingBarriers,
+) -> Option<(Vec<Batch>, Vec<PreludeCmd>)> {
+    thread_local! {
+        static VIRT_STATE: std::cell::RefCell<VirtualBarrierState> =
+            std::cell::RefCell::new(VirtualBarrierState::new());
+    }
+    VIRT_STATE.with_borrow_mut(|state| {
+        state.begin_with(out);
+        for &op in &pending.ops {
+            let ok = match op {
+                PendingOp::Groups { start, len } => {
+                    let s = start as usize;
+                    let e = s + len as usize;
+                    let slice = &pending.groups[s..e];
+                    slice.is_empty()
+                        || with_snapshot_groups(slice, &pending.words, |count, ptr| {
+                            resolve_title_groups_virtual(state, count, ptr)
+                        })
+                }
+                PendingOp::Transitions { start, len } => {
+                    let s = start as usize;
+                    let e = s + len as usize;
+                    let mut all_ok = true;
+                    with_transition_group(&pending.transitions[s..e], |count, ptr| {
+                        if all_ok {
+                            all_ok = resolve_title_groups_virtual(state, count, ptr);
+                        }
+                    });
+                    all_ok
+                }
+            };
+            if !ok {
+                state.finish_into(out);
+                out.clear();
+                return None;
+            }
+        }
+        let prof = crate::hitch::enabled();
+        let t_bat = prof.then(std::time::Instant::now);
+        let (batches, side_effects) = if state.side_effects.is_empty() {
+            (state.arena.to_batches(true), Vec::new())
+        } else {
+            state.flush_arena_to_side_effects();
+            (Vec::new(), std::mem::take(&mut state.side_effects))
+        };
+        if let Some(t) = t_bat {
+            state.sub_ns[5] += t.elapsed().as_nanos() as u64;
+        }
+        if prof {
+            use std::sync::atomic::Ordering::Relaxed;
+            for (slot, &val) in VIRT_SUB_NS.iter().zip(state.sub_ns.iter()) {
+                if val != 0 {
+                    slot.fetch_add(val, Relaxed);
+                }
+            }
+        }
+        state.finish_into(out);
+        Some((batches, side_effects))
+    })
+}
+
+#[cfg(test)]
 pub(crate) fn resolve_pending_barriers(
     pending: &PendingBarriers,
 ) -> Option<(ResolvedPendingBarriers, Vec<Batch>, Vec<PreludeCmd>)> {
-    let mut state = VirtualBarrierState::new();
-    for &op in &pending.ops {
-        let ok = match op {
-            PendingOp::Groups { start, len } => {
-                let s = start as usize;
-                let e = s + len as usize;
-                let slice = &pending.groups[s..e];
-                slice.is_empty()
-                    || with_snapshot_groups(slice, &pending.words, |count, ptr| {
-                        resolve_title_groups_virtual(&mut state, count, ptr)
-                    })
-            }
-            PendingOp::Transitions { start, len } => {
-                let s = start as usize;
-                let e = s + len as usize;
-                let mut all_ok = true;
-                with_transition_group(&pending.transitions[s..e], |count, ptr| {
-                    if all_ok {
-                        all_ok = resolve_title_groups_virtual(&mut state, count, ptr);
-                    }
-                });
-                all_ok
-            }
-        };
-        if !ok {
-            return None;
-        }
-    }
-    let (batches, side_effects) = if state.side_effects.is_empty() {
-        (state.arena.to_batches(true), Vec::new())
-    } else {
-        state.flush_arena_to_side_effects();
-        (Vec::new(), state.side_effects)
-    };
-    Some((
-        ResolvedPendingBarriers {
-            entries: state.entries,
-            named: state.named,
-            held_copies: state.held_copies.copies,
-            held_twins: state.held_twins,
-            discard_events: state.discard_events,
-            readback_hold: None,
-            group_slot: std::sync::atomic::AtomicU64::new(0),
-        },
-        batches,
-        side_effects,
-    ))
+    let mut out = ResolvedPendingBarriers::default();
+    let (batches, side_effects) = resolve_pending_barriers_into(pending, &mut out)?;
+    Some((out, batches, side_effects))
 }
 
 /// What becomes of a texture in the alias pool's heap when taken out of
@@ -16648,5 +16804,25 @@ mod device_copy_source_tests {
         }
         assert_eq!(items.len(), 20);
         assert_eq!(set.len(), 20);
+
+        // Regression test: `VirtualHeldCopies::clear()` must clear `set` and `last_held_ptr`
+        // so pooled reuse never silently skips pointers inserted on an earlier call.
+        let mut items2 = vec![1usize, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+        let mut set2 = crate::host::FastSet::default();
+        for p in 1..=10 {
+            set2.insert(p);
+        }
+        let mut held = super::VirtualHeldCopies::new();
+        held.set = set2;
+        held.last_held_ptr = [1, 2];
+        held.clear();
+        assert!(held.copies.is_empty());
+        assert!(held.set.is_empty());
+        assert_eq!(held.last_held_ptr, [0, 0]);
+        items2.clear();
+        for p in 1..=12 {
+            assert!(dedup_ptr_push(&mut items2, &mut held.set, p, |&x| x, || p));
+        }
+        assert_eq!(items2.len(), 12);
     }
 }
