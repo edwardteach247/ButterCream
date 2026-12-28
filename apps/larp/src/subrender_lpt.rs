@@ -4116,8 +4116,9 @@ mod tests {
             assert_eq!(key & 0xFF_FFFF_FFFF, sentinel);
         }
         // Real guest phase pointer keeps exact guest RVA.
-        let guest_fn = fake_guest_base + 0x015B_4AA0;
+        let guest_rva: usize = 0x015B_4AA0;
+        let guest_fn = fake_guest_base.wrapping_add(guest_rva);
         let guest_key = resolve_phase_log_key(0xDEAD_BEEF, fake_guest_base, guest_fn, 1);
-        assert_eq!(guest_key, (1usize << 40) | 0x015B_4AA0);
+        assert_eq!(guest_key, (1usize << 40) | guest_rva);
     }
 }

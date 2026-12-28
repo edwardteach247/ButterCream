@@ -1388,10 +1388,13 @@ pub mod chase_lev {
                         let seen = Arc::clone(&seen);
                         let completed = Arc::clone(&completed);
                         pool_ref.submit(move || {
-                            // Tiny work spin so sibling workers actively steal from busy locals.
+                            // Deterministic work per child so sibling workers reliably steal in fast-rel.
                             let mut acc = id;
-                            for k in 1..64usize {
+                            for k in 1..512usize {
                                 acc = acc.wrapping_mul(31).wrapping_add(k);
+                            }
+                            if id % 16 == 0 {
+                                std::thread::yield_now();
                             }
                             std::hint::black_box(acc);
                             seen[id].fetch_add(1, Ordering::Relaxed);

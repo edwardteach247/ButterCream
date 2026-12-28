@@ -15911,15 +15911,16 @@ mod device_copy_source_tests {
 
         for covered in [false, true] {
             for mode in 0..3u8 {
-                for rec in cases {
+                for rec in &cases {
                     let mut fast_r = Read::default();
                     let mut grp_r = Read::default();
                     let bytes = (mode != 2).then_some((0x8000usize as *mut u8, 64));
                     let raws: &'static [usize] = if mode == 0 { &[0x9000usize] } else { &[] };
                     let mut m1 = MockResolver { bytes, mode, raws };
                     let mut m2 = MockResolver { bytes, mode, raws };
-                    read_single_buffer_fast_with(&rec, &mut fast_r, covered, &mut m1);
-                    let skips = read_buffer_group_fast_with(&[rec], &mut grp_r, covered, &mut m2);
+                    read_single_buffer_fast_with(rec, &mut fast_r, covered, &mut m1);
+                    let skips =
+                        read_buffer_group_fast_with(std::slice::from_ref(rec), &mut grp_r, covered, &mut m2);
                     assert_eq!(skips, 0);
                     assert_eq!(fast_r.dropped, grp_r.dropped);
                     assert_eq!(fast_r.covered_reads, grp_r.covered_reads);

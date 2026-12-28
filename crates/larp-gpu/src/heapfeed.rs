@@ -5491,7 +5491,9 @@ mod lasting_diff {
             assert!(b.iter().all(|&v| v == 0));
             b[0] = 0x5A;
             b[len - 1] = 0xA5;
-            assert_eq!(b[0], 0x5A);
+            if len > 1 {
+                assert_eq!(b[0], 0x5A);
+            }
             assert_eq!(b[len - 1], 0xA5);
         }
     }

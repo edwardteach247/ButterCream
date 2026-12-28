@@ -30617,6 +30617,7 @@ impl Host {
                 if i == 0 || standalone {
                     crate::cardzones::layers_before(i, queue);
                 }
+                let has_rt_boundary = rt_boundary.is_some();
                 if let Some(b) = rt_boundary {
                     rt_at.push((lists.len(), b));
                 }
@@ -30637,7 +30638,7 @@ impl Host {
                         record_tid: list.record_tid.load(Ordering::Relaxed),
                         has_gpu_work: gpu_work,
                         has_wait_or_write: any_waits || raw_ends_at_write || has_job,
-                        has_rt_or_hudless: rt_boundary.is_some()
+                        has_rt_or_hudless: has_rt_boundary
                             || hudless != 0
                             || list.rt_read.load(Ordering::Relaxed)
                             || list.rt_write.load(Ordering::Relaxed),
