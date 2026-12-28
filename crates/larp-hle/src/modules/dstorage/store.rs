@@ -576,6 +576,31 @@ pub(crate) fn align_record_offset_for_body(
     }
 }
 
+/// True when an existing SSD record's body (`>= NOBUF_MIN_BYTES`, sector-multiple length)
+/// starts off a `nobuf_sector` boundary — i.e., a legacy entry written before
+/// [`align_record_offset_for_body`] shipped (`pc-gtx1080` `store_direct_body_unaligned_off=6,758`).
+/// Skipping those entries once during index replay lets them rewrite sector-aligned so
+/// zero-copy `FILE_FLAG_NO_BUFFERING` `StoreDirect` reads hit ~100% on subsequent boots.
+#[inline]
+const fn is_legacy_unaligned_nobuf(
+    offset: u64,
+    head_len: usize,
+    body_len: usize,
+    sector: usize,
+) -> bool {
+    if body_len < NOBUF_MIN_BYTES || sector < 512 || sector > 65_536 || !sector.is_power_of_two() {
+        return false;
+    }
+    let sec = sector as u64;
+    if (body_len as u64 & (sec - 1)) != 0 {
+        return false;
+    }
+    match offset.checked_add(head_len as u64) {
+        Some(body_off) => (body_off & (sec - 1)) != 0,
+        None => false,
+    }
+}
+
 #[inline]
 fn store_nobuf_enabled(seek_penalty: Option<bool>, sector: usize) -> bool {
     seek_penalty == Some(false)
@@ -1568,6 +1593,15 @@ fn load(store: &Store, dir: &Path) -> std::io::Result<Files> {
 }
 
 fn load_with_zlib_min(store: &Store, dir: &Path, zlib_min_bytes: u32) -> std::io::Result<Files> {
+    load_with_options(store, dir, zlib_min_bytes, None)
+}
+
+fn load_with_options(
+    store: &Store,
+    dir: &Path,
+    zlib_min_bytes: u32,
+    nobuf_sector_override: Option<usize>,
+) -> std::io::Result<Files> {
     let data_path = dir.join("data.bin");
     let index_path = dir.join("index.bin");
     // Probe existing files BEFORE opening with `create(true)` so transient I/O
@@ -1576,12 +1610,12 @@ fn load_with_zlib_min(store: &Store, dir: &Path, zlib_min_bytes: u32) -> std::io
     let existing_index_len = probe_existing_len(&index_path)?;
     let (data, index) = (open_file(&data_path)?, open_file(&index_path)?);
     let is_ssd = store.is_ssd || super::seek_penalty(&data) == Some(false);
-    let nobuf_sector = if is_ssd {
-        super::query_sector_size(&data)
+    let nobuf_sector = match nobuf_sector_override {
+        Some(s) => s,
+        None if is_ssd => super::query_sector_size(&data)
             .filter(|&s| store_nobuf_enabled(Some(false), s))
-            .unwrap_or(0)
-    } else {
-        0
+            .unwrap_or(0),
+        None => 0,
     };
     store.nobuf_sector.store(nobuf_sector, Release);
     if nobuf_sector > 0 {
@@ -1649,6 +1683,7 @@ fn load_with_zlib_min(store: &Store, dir: &Path, zlib_min_bytes: u32) -> std::io
     let mut map = IndexMap::with_capacity_and_hasher(whole, Default::default());
     let mut bad = 0u64;
     let mut skipped_small_zlib = 0u64;
+    let mut skipped_unaligned_nobuf = 0u64;
     let mut chunk = vec![0u8; INDEX_CHUNK_RECORDS.min(whole.max(1)) * INDEX_RECORD];
     let mut remaining = whole;
     let mut at = HEADER;
@@ -1679,6 +1714,15 @@ fn load_with_zlib_min(store: &Store, dir: &Path, zlib_min_bytes: u32) -> std::io
             evict(&mut map, &mut files.by_off, loc.offset, end);
             if key.plain_zlib() && loc.len < zlib_min_bytes {
                 skipped_small_zlib += 1;
+                continue;
+            }
+            if is_legacy_unaligned_nobuf(
+                loc.offset,
+                RECORD_HEAD + loc.path_len as usize,
+                loc.len as usize,
+                nobuf_sector,
+            ) {
+                skipped_unaligned_nobuf += 1;
                 continue;
             }
             map.insert(key, loc);
@@ -1752,6 +1796,7 @@ fn load_with_zlib_min(store: &Store, dir: &Path, zlib_min_bytes: u32) -> std::io
         small_zlib_cap_mb = store.small_zlib_cap >> 20,
         zlib_min_kb = zlib_min_bytes >> 10,
         skipped_small_zlib,
+        skipped_unaligned_nobuf,
         bad_records = bad,
         torn_index_bytes = index_len - files.index_end,
         unindexed_data_bytes = data_len - files.data_len,
@@ -3772,6 +3817,68 @@ mod tests {
             assert_eq!(get(&store2, &f, 0x20000, n as u32).as_ref(), Some(&d1));
             assert_eq!(get(&store2, &f, 0x40000, n as u32).as_ref(), Some(&d2));
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_skips_legacy_unaligned_nobuf_records_only_on_ssd() {
+        let sector = 4096usize;
+        let f = file();
+        let head_len = RECORD_HEAD + f.path.len();
+        let aligned_off = align_record_offset_for_body(HEADER, head_len, NOBUF_MIN_BYTES, sector);
+        let unaligned_off = HEADER;
+        assert_ne!((unaligned_off + head_len as u64) % sector as u64, 0);
+        assert_eq!((aligned_off + head_len as u64) % sector as u64, 0);
+
+        // Helper predicate checks: size, sector-multiple body length, offset alignment, and HDD no-op.
+        assert!(is_legacy_unaligned_nobuf(unaligned_off, head_len, NOBUF_MIN_BYTES, sector));
+        assert!(!is_legacy_unaligned_nobuf(aligned_off, head_len, NOBUF_MIN_BYTES, sector));
+        assert!(!is_legacy_unaligned_nobuf(unaligned_off, head_len, NOBUF_MIN_BYTES - 1, sector));
+        assert!(!is_legacy_unaligned_nobuf(unaligned_off, head_len, NOBUF_MIN_BYTES + 123, sector));
+        assert!(!is_legacy_unaligned_nobuf(unaligned_off, head_len, NOBUF_MIN_BYTES, 0));
+
+        let dir = dir("legacy-unaligned-nobuf");
+        let rec_unaligned_big = (head_len + NOBUF_MIN_BYTES) as u64;
+        let rec_small = (head_len + 64) as u64;
+        let rec_odd_big = (head_len + NOBUF_MIN_BYTES + 123) as u64;
+        let cap = HEADER + rec_unaligned_big + rec_small + rec_odd_big + sector as u64 * 2 + rec_unaligned_big;
+        let store = store_in(&dir, cap);
+        let mut files = load_with_options(&store, &dir, 0, Some(0)).unwrap();
+        let mut buf = Vec::new();
+        let mut put_raw = |files: &mut Files, key: Key, sz: usize, seed: u64| {
+            let data = bytes(seed, sz);
+            PENDING.fetch_add(data.len() as u64, Relaxed);
+            let entry = Entry { key, path: f.path.clone(), bytes: Kept(data, None) };
+            write_one(&store, files, &entry, &mut buf).unwrap();
+        };
+
+        let mut zr_legacy = request(0x1000, NOBUF_MIN_BYTES as u32);
+        zr_legacy.options = ZLIB;
+        let k_legacy = Key::of(&f, &zr_legacy);
+        let k_small = Key::of(&f, &request(0x2000, 64));
+        let k_odd = Key::of(&f, &request(0x3000, (NOBUF_MIN_BYTES + 123) as u32));
+        put_raw(&mut files, k_legacy, NOBUF_MIN_BYTES, 1);
+        put_raw(&mut files, k_small, 64, 2);
+        put_raw(&mut files, k_odd, NOBUF_MIN_BYTES + 123, 3);
+        drop(files);
+
+        // HDD (`nobuf_sector = 0`) preserves every record.
+        let hdd = store_in(&dir, cap);
+        let hdd_files = load_with_options(&hdd, &dir, 0, Some(0)).unwrap();
+        assert!(hdd.index.contains_key(&k_legacy));
+        assert!(hdd.index.contains_key(&k_small));
+        assert!(hdd.index.contains_key(&k_odd));
+        drop(hdd_files);
+
+        // SSD (`nobuf_sector = 4096`) drops only the legacy unaligned sector-multiple `>= 64 KiB` entry.
+        let ssd = store_in(&dir, cap);
+        let ssd_files = load_with_options(&ssd, &dir, 0, Some(sector)).unwrap();
+        assert!(!ssd.index.contains_key(&k_legacy));
+        assert_eq!(ssd.zlib_bytes.load(Relaxed), 0);
+        assert_eq!(ssd.small_zlib_bytes.load(Relaxed), 0);
+        assert!(ssd.index.contains_key(&k_small));
+        assert!(ssd.index.contains_key(&k_odd));
+        drop(ssd_files);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
