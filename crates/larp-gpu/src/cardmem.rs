@@ -209,6 +209,373 @@ fn filter_vram_neighbours(samples: &[(u32, u64)], self_pid: u32, min_mb: u64) ->
     by_pid
 }
 
+/// Threshold (`192 MiB`) of Windows-evicted shared memory above baseline before
+/// arming eviction recovery once local VRAM headroom holds positive for 10 s
+/// (`NS3-8.2 #1`, `09-darner dadeba34` `#1255`).
+const SHARED_OUTSIDE_MIN_BYTES: u64 = 192 << 20;
+const SHARED_RECOVERY_HOLD_MS: u64 = 10_000;
+const SHARED_POLL_INTERVAL: Duration = Duration::from_secs(3);
+const SHARED_OUTSIDE_LOG_INTERVAL_MS: u64 = 5_000;
+
+static SHARED_OUTSIDE_BYTES: AtomicU64 = AtomicU64::new(0);
+static EVICTION_RECOVERY_DUE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static SHARED_OUTSIDE_LOG_LAST_MS: AtomicU64 = AtomicU64::new(0);
+
+/// Latest PDH-measured bytes held in shared RAM above DXGI non-local usage and
+/// the session's lowest baseline (`NS3-8.2 #1`, `09-darner dadeba34`).
+#[inline]
+pub(crate) fn shared_outside_bytes() -> u64 {
+    SHARED_OUTSIDE_BYTES.load(Relaxed)
+}
+
+/// Consumes the lock-free eviction recovery signal armed when `outside >= 192 MiB`
+/// and local VRAM headroom (`budget - usage`) held positive for `>= 10 s`.
+///
+/// Wave 8.12B hook: poll from `texheap.rs` / `mips.rs` housekeeping to migrate
+/// streamed texture heaps 1 kind at a time into fresh resident heaps.
+#[allow(dead_code)]
+#[inline]
+pub(crate) fn take_eviction_recovery_due() -> bool {
+    EVICTION_RECOVERY_DUE.swap(false, std::sync::atomic::Ordering::AcqRel)
+}
+
+/// Tracks Windows-evicted shared memory (`PDH \Shared Usage - DXGI non-local - min_baseline`)
+/// and arms a one-shot recovery signal after `>= 192 MiB` stays outside with positive
+/// local VRAM headroom for `>= 10 s` continuously.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct SharedOutsideTracker {
+    min_baseline_bytes: Option<u64>,
+    outside_bytes: u64,
+    headroom_since_ms: Option<u64>,
+    last_recovery_outside: u64,
+}
+
+impl SharedOutsideTracker {
+    const fn new() -> Self {
+        Self {
+            min_baseline_bytes: None,
+            outside_bytes: 0,
+            headroom_since_ms: None,
+            last_recovery_outside: 0,
+        }
+    }
+
+    fn observe(
+        &mut self,
+        shared_bytes: u64,
+        dxgi_non_local_bytes: u64,
+        local_budget: u64,
+        local_used: u64,
+        now_ms: u64,
+    ) -> bool {
+        let excess = shared_bytes.saturating_sub(dxgi_non_local_bytes);
+        let baseline = self.min_baseline_bytes.map_or(excess, |b| b.min(excess));
+        self.min_baseline_bytes = Some(baseline);
+        let outside = excess.saturating_sub(baseline);
+        self.outside_bytes = outside;
+        if outside < SHARED_OUTSIDE_MIN_BYTES {
+            self.headroom_since_ms = None;
+            if outside < self.last_recovery_outside {
+                self.last_recovery_outside = outside;
+            }
+            return false;
+        }
+        if self.last_recovery_outside > 0 && outside <= self.last_recovery_outside {
+            self.headroom_since_ms = None;
+            return false;
+        }
+        if local_budget == 0 || local_budget <= local_used {
+            self.headroom_since_ms = None;
+            return false;
+        }
+        let since = *self.headroom_since_ms.get_or_insert(now_ms);
+        if now_ms.saturating_sub(since) >= SHARED_RECOVERY_HOLD_MS {
+            self.headroom_since_ms = None;
+            self.last_recovery_outside = outside;
+            return true;
+        }
+        false
+    }
+
+    fn baseline_bytes(&self) -> u64 {
+        self.min_baseline_bytes.unwrap_or(0)
+    }
+}
+
+fn pdh_instance_matches_luid(instance: &str, luid_tag: Option<&str>) -> bool {
+    let Some(tag) = luid_tag else {
+        return true;
+    };
+    let lower = instance.to_ascii_lowercase();
+    !lower.contains("_luid_") || lower.contains(tag)
+}
+
+fn sum_process_shared_bytes(samples: &[(u32, bool, u64)], self_pid: u32) -> Option<u64> {
+    let mut saw_self = false;
+    let mut total = 0u64;
+    for &(pid, luid_ok, bytes) in samples {
+        if pid == self_pid && luid_ok {
+            saw_self = true;
+            total = total.saturating_add(bytes);
+        }
+    }
+    saw_self.then_some(total)
+}
+
+#[cfg(windows)]
+mod pdh {
+    use std::ffi::c_void;
+    use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+    use windows::core::{s, w};
+
+    type PdhOpenQueryW = unsafe extern "system" fn(*const u16, usize, *mut isize) -> i32;
+    type PdhAddEnglishCounterW =
+        unsafe extern "system" fn(isize, *const u16, usize, *mut isize) -> i32;
+    type PdhCollectQueryData = unsafe extern "system" fn(isize) -> i32;
+    type PdhCloseQuery = unsafe extern "system" fn(isize) -> i32;
+    type PdhGetFormattedCounterArrayW =
+        unsafe extern "system" fn(isize, u32, *mut u32, *mut u32, *mut c_void) -> i32;
+
+    #[repr(C)]
+    struct PdhFmtCounterValue {
+        c_status: u32,
+        _pad: u32,
+        large_value: i64,
+    }
+
+    #[repr(C)]
+    struct PdhFmtCounterValueItemW {
+        name: *mut u16,
+        value: PdhFmtCounterValue,
+    }
+
+    const PDH_FMT_LARGE: u32 = 0x0000_0400;
+    const PDH_MORE_DATA: i32 = 0x8000_07D2u32 as i32;
+
+    #[derive(Clone, Copy)]
+    pub(super) struct PdhApi {
+        open: PdhOpenQueryW,
+        add: PdhAddEnglishCounterW,
+        collect: PdhCollectQueryData,
+        get_arr: PdhGetFormattedCounterArrayW,
+        close: PdhCloseQuery,
+    }
+
+    pub(super) struct PdhQuery {
+        close: PdhCloseQuery,
+        handle: isize,
+        counter: isize,
+    }
+
+    impl Drop for PdhQuery {
+        fn drop(&mut self) {
+            if self.handle != 0 {
+                // SAFETY: handle opened by `PdhOpenQueryW` and closed once on drop.
+                unsafe { (self.close)(self.handle) };
+            }
+        }
+    }
+
+    impl PdhApi {
+        pub(super) fn load() -> Option<Self> {
+            // SAFETY: dynamic symbol resolution from standard system `pdh.dll`.
+            let pdh = unsafe { LoadLibraryW(w!("pdh.dll")) }.ok()?;
+            // SAFETY: exact Win32 PDH entry point signatures.
+            unsafe {
+                Some(Self {
+                    open: GetProcAddress(pdh, s!("PdhOpenQueryW"))
+                        .map(|f| std::mem::transmute::<_, PdhOpenQueryW>(f))?,
+                    add: GetProcAddress(pdh, s!("PdhAddEnglishCounterW"))
+                        .map(|f| std::mem::transmute::<_, PdhAddEnglishCounterW>(f))?,
+                    collect: GetProcAddress(pdh, s!("PdhCollectQueryData"))
+                        .map(|f| std::mem::transmute::<_, PdhCollectQueryData>(f))?,
+                    get_arr: GetProcAddress(pdh, s!("PdhGetFormattedCounterArrayW"))
+                        .map(|f| std::mem::transmute::<_, PdhGetFormattedCounterArrayW>(f))?,
+                    close: GetProcAddress(pdh, s!("PdhCloseQuery"))
+                        .map(|f| std::mem::transmute::<_, PdhCloseQuery>(f))?,
+                })
+            }
+        }
+
+        pub(super) fn open_counter(&self, counter_path_utf16: &[u16]) -> Option<PdhQuery> {
+            let mut handle: isize = 0;
+            // SAFETY: PDH query opened and wrapped in `PdhQuery` for unconditional close.
+            if unsafe { (self.open)(std::ptr::null(), 0, &mut handle) } != 0 || handle == 0 {
+                return None;
+            }
+            let mut query = PdhQuery {
+                close: self.close,
+                handle,
+                counter: 0,
+            };
+            // SAFETY: live query handle and NUL-terminated UTF-16 counter path.
+            if unsafe { (self.add)(query.handle, counter_path_utf16.as_ptr(), 0, &mut query.counter) }
+                != 0
+            {
+                return None;
+            }
+            Some(query)
+        }
+
+        pub(super) fn collect_instances(&self, query: &PdhQuery) -> Option<Vec<(String, u64)>> {
+            // SAFETY: live query handle and counter handle.
+            if unsafe { (self.collect)(query.handle) } != 0 {
+                return None;
+            }
+            let mut buf_bytes: u32 = 0;
+            let mut item_count: u32 = 0;
+            // SAFETY: sizing probe with null buffer.
+            let st = unsafe {
+                (self.get_arr)(
+                    query.counter,
+                    PDH_FMT_LARGE,
+                    &mut buf_bytes,
+                    &mut item_count,
+                    std::ptr::null_mut(),
+                )
+            };
+            if (st != PDH_MORE_DATA && st != 0) || buf_bytes == 0 || buf_bytes > (4 << 20) {
+                return None;
+            }
+            let mut buf = vec![0u8; buf_bytes as usize];
+            // SAFETY: writable buffer sized to `buf_bytes`.
+            if unsafe {
+                (self.get_arr)(
+                    query.counter,
+                    PDH_FMT_LARGE,
+                    &mut buf_bytes,
+                    &mut item_count,
+                    buf.as_mut_ptr().cast(),
+                )
+            } != 0
+            {
+                return None;
+            }
+            let count = (item_count as usize)
+                .min(buf.len() / std::mem::size_of::<PdhFmtCounterValueItemW>());
+            // SAFETY: buffer sized by PDH for `item_count` contiguous items.
+            let items = unsafe {
+                std::slice::from_raw_parts(buf.as_ptr().cast::<PdhFmtCounterValueItemW>(), count)
+            };
+            let mut out = Vec::with_capacity(count);
+            for item in items {
+                if item.name.is_null() || item.value.c_status > 1 || item.value.large_value < 0 {
+                    continue;
+                }
+                let mut len = 0usize;
+                // SAFETY: NUL-terminated UTF-16 instance name bounded to 256 code units.
+                while len < 256 && unsafe { *item.name.add(len) } != 0 {
+                    len += 1;
+                }
+                let inst =
+                    String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(item.name, len) });
+                out.push((inst, item.value.large_value as u64));
+            }
+            Some(out)
+        }
+    }
+}
+
+#[cfg(windows)]
+fn ensure_shared_outside_watch_started() {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        if crate::host::on_wine() {
+            return;
+        }
+        let luid_tag = crate::host::host_if_initialized()
+            .and_then(|h| h.adapter())
+            // SAFETY: plain read-only DXGI adapter description query.
+            .and_then(|a| unsafe { a.GetDesc1() }.ok())
+            .map(|d| {
+                format!(
+                    "_luid_0x{:08x}_0x{:08x}_",
+                    d.AdapterLuid.HighPart as u32, d.AdapterLuid.LowPart
+                )
+            });
+        let _ = std::thread::Builder::new()
+            .name("larp-pdh-shared".into())
+            .spawn(move || pdh_shared_watch_thread(luid_tag));
+    });
+}
+
+#[cfg(not(windows))]
+fn ensure_shared_outside_watch_started() {}
+
+#[cfg(windows)]
+fn pdh_shared_watch_thread(luid_tag: Option<String>) {
+    let Some(api) = pdh::PdhApi::load() else {
+        return;
+    };
+    let counter_path: Vec<u16> = "\\GPU Process Memory(*)\\Shared Usage\0"
+        .encode_utf16()
+        .collect();
+    let self_pid = std::process::id();
+    let mut query: Option<pdh::PdhQuery> = None;
+    let mut tracker = SharedOutsideTracker::new();
+    loop {
+        std::thread::sleep(SHARED_POLL_INTERVAL);
+        if !LAST_VALID.load(std::sync::atomic::Ordering::Acquire) {
+            continue;
+        }
+        if query.is_none() {
+            query = api.open_counter(&counter_path);
+        }
+        let Some(ref q) = query else {
+            continue;
+        };
+        let Some(raw_samples) = api.collect_instances(q) else {
+            query = None;
+            continue;
+        };
+        let parsed: Vec<(u32, bool, u64)> = raw_samples
+            .iter()
+            .filter_map(|(inst, bytes)| {
+                let pid = parse_pdh_gpu_process_pid(inst)?;
+                let luid_ok = pdh_instance_matches_luid(inst, luid_tag.as_deref());
+                Some((pid, luid_ok, *bytes))
+            })
+            .collect();
+        let Some(shared) = sum_process_shared_bytes(&parsed, self_pid) else {
+            continue;
+        };
+        let dxgi_non_local = LAST_NON_LOCAL_USED.load(Relaxed);
+        let local_budget = LAST_BUDGET.load(Relaxed);
+        let local_used = LAST_USED.load(Relaxed);
+        let now_ms = spike_now_ms();
+        let triggered = tracker.observe(shared, dxgi_non_local, local_budget, local_used, now_ms);
+        SHARED_OUTSIDE_BYTES.store(tracker.outside_bytes, Relaxed);
+        if triggered {
+            EVICTION_RECOVERY_DUE.store(true, std::sync::atomic::Ordering::Release);
+            tracing::warn!(
+                outside_mib = tracker.outside_bytes >> 20,
+                shared_mib = shared >> 20,
+                dxgi_non_local_mib = dxgi_non_local >> 20,
+                baseline_mib = tracker.baseline_bytes() >> 20,
+                headroom_mib = local_budget.saturating_sub(local_used) >> 20,
+                "card memory: >=192 MiB evicted to shared RAM with positive VRAM headroom for >=10s; armed eviction recovery signal (PDH)"
+            );
+        } else if tracker.outside_bytes > 0 {
+            let prev = SHARED_OUTSIDE_LOG_LAST_MS.load(Relaxed);
+            if (prev == 0 || now_ms.saturating_sub(prev) >= SHARED_OUTSIDE_LOG_INTERVAL_MS)
+                && SHARED_OUTSIDE_LOG_LAST_MS
+                    .compare_exchange(prev, now_ms.max(1), Relaxed, Relaxed)
+                    .is_ok()
+            {
+                tracing::info!(
+                    outside_mib = tracker.outside_bytes >> 20,
+                    shared_mib = shared >> 20,
+                    dxgi_non_local_mib = dxgi_non_local >> 20,
+                    baseline_mib = tracker.baseline_bytes() >> 20,
+                    recovery_due = EVICTION_RECOVERY_DUE.load(Relaxed),
+                    "card memory: Windows shared-RAM evicted bytes telemetry (PDH)"
+                );
+            }
+        }
+    }
+}
+
 /// Best-effort PDH logger for external processes holding `>= 200 MB` dedicated
 /// VRAM (`Q-2.2`, `42-yotikz 206b4a4`). Rate-limited to once per 30 s and loaded
 /// dynamically from `pdh.dll` (zero link-time dependency, zero hot-path cost).
@@ -224,95 +591,26 @@ pub(crate) fn log_vram_neighbours() {
     }
     #[cfg(windows)]
     {
-        use std::ffi::c_void;
-        use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
-        use windows::core::{s, w};
-
-        type PdhOpenQueryW = unsafe extern "system" fn(*const u16, usize, *mut isize) -> i32;
-        type PdhAddEnglishCounterW = unsafe extern "system" fn(isize, *const u16, usize, *mut isize) -> i32;
-        type PdhCollectQueryData = unsafe extern "system" fn(isize) -> i32;
-        type PdhCloseQuery = unsafe extern "system" fn(isize) -> i32;
-        type PdhGetFormattedCounterArrayW =
-            unsafe extern "system" fn(isize, u32, *mut u32, *mut u32, *mut c_void) -> i32;
-
-        #[repr(C)]
-        struct PdhFmtCounterValue {
-            c_status: u32,
-            _pad: u32,
-            large_value: i64,
-        }
-        #[repr(C)]
-        struct PdhFmtCounterValueItemW {
-            name: *mut u16,
-            value: PdhFmtCounterValue,
-        }
-
-        const PDH_FMT_LARGE: u32 = 0x0000_0400;
-        const PDH_MORE_DATA: i32 = 0x8000_07D2u32 as i32;
-
-        // SAFETY: dynamic symbol resolution from standard system `pdh.dll`.
-        let Ok(pdh) = (unsafe { LoadLibraryW(w!("pdh.dll")) }) else { return };
-        let (Some(open), Some(add), Some(collect), Some(get_arr), Some(close)) = (unsafe {
-            (
-                GetProcAddress(pdh, s!("PdhOpenQueryW")).map(|f| std::mem::transmute::<_, PdhOpenQueryW>(f)),
-                GetProcAddress(pdh, s!("PdhAddEnglishCounterW")).map(|f| std::mem::transmute::<_, PdhAddEnglishCounterW>(f)),
-                GetProcAddress(pdh, s!("PdhCollectQueryData")).map(|f| std::mem::transmute::<_, PdhCollectQueryData>(f)),
-                GetProcAddress(pdh, s!("PdhGetFormattedCounterArrayW")).map(|f| std::mem::transmute::<_, PdhGetFormattedCounterArrayW>(f)),
-                GetProcAddress(pdh, s!("PdhCloseQuery")).map(|f| std::mem::transmute::<_, PdhCloseQuery>(f)),
-            )
-        }) else {
+        let Some(api) = pdh::PdhApi::load() else {
             return;
         };
-
-        let mut query: isize = 0;
-        // SAFETY: PDH query opened and unconditionally closed below.
-        if unsafe { open(std::ptr::null(), 0, &mut query) } != 0 || query == 0 {
-            return;
-        }
         let counter_path: Vec<u16> = "\\GPU Process Memory(*)\\Dedicated Usage\0"
             .encode_utf16()
             .collect();
-        let mut counter: isize = 0;
-        let samples = if unsafe { add(query, counter_path.as_ptr(), 0, &mut counter) } == 0
-            && unsafe { collect(query) } == 0
-        {
-            let mut buf_bytes: u32 = 0;
-            let mut item_count: u32 = 0;
-            let st = unsafe { get_arr(counter, PDH_FMT_LARGE, &mut buf_bytes, &mut item_count, std::ptr::null_mut()) };
-            if (st == PDH_MORE_DATA || st == 0) && buf_bytes > 0 && buf_bytes <= (4 << 20) {
-                let mut buf = vec![0u8; buf_bytes as usize];
-                if unsafe { get_arr(counter, PDH_FMT_LARGE, &mut buf_bytes, &mut item_count, buf.as_mut_ptr().cast()) } == 0 {
-                    let count = (item_count as usize)
-                        .min(buf.len() / std::mem::size_of::<PdhFmtCounterValueItemW>());
-                    // SAFETY: buffer sized by PDH for `item_count` contiguous items.
-                    let items = unsafe {
-                        std::slice::from_raw_parts(buf.as_ptr().cast::<PdhFmtCounterValueItemW>(), count)
-                    };
-                    let mut out = Vec::with_capacity(count);
-                    for item in items {
-                        if item.name.is_null() || item.value.c_status != 0 || item.value.large_value <= 0 {
-                            continue;
-                        }
-                        let mut len = 0usize;
-                        while len < 256 && unsafe { *item.name.add(len) } != 0 {
-                            len += 1;
-                        }
-                        let inst = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(item.name, len) });
-                        if let Some(pid) = parse_pdh_gpu_process_pid(&inst) {
-                            out.push((pid, item.value.large_value as u64));
-                        }
-                    }
-                    out
-                } else {
-                    Vec::new()
-                }
-            } else {
-                Vec::new()
-            }
-        } else {
-            Vec::new()
+        let Some(query) = api.open_counter(&counter_path) else {
+            return;
         };
-        unsafe { close(query) };
+        let samples: Vec<(u32, u64)> = api
+            .collect_instances(&query)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|(inst, bytes)| {
+                (bytes > 0)
+                    .then(|| parse_pdh_gpu_process_pid(&inst).map(|pid| (pid, bytes)))
+                    .flatten()
+            })
+            .collect();
+        drop(query);
 
         let heavy = filter_vram_neighbours(&samples, std::process::id(), VRAM_NEIGHBOUR_MIN_MB);
         if !heavy.is_empty() {
@@ -1078,6 +1376,7 @@ static LAST_USED: AtomicU64 = AtomicU64::new(0);
 static LAST_RAW_USAGE: AtomicU64 = AtomicU64::new(0);
 static LAST_RAW_BUDGET: AtomicU64 = AtomicU64::new(0);
 static LAST_LOOK_MS: AtomicU64 = AtomicU64::new(0);
+static LAST_NON_LOCAL_USED: AtomicU64 = AtomicU64::new(0);
 static LAST_NON_LOCAL_TIGHT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static LAST_NON_LOCAL_SPILL_LATCHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static LAST_VALID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -1178,9 +1477,10 @@ pub(crate) fn fatal_snapshot_line() -> String {
     let avail = crate::host::available_physical_ram().map_or_else(|| "?".to_owned(), |b| format!("{}MiB", mb(b)));
     let total = crate::host::total_physical_ram().map_or_else(|| "?".to_owned(), |b| format!("{}MiB", mb(b)));
     format!(
-        "{vram} non_local_tight={} non_local_spill_bias={} budget_events={} ram_avail={avail} ram_total={total}",
+        "{vram} non_local_tight={} non_local_spill_bias={} outside_mib={} budget_events={} ram_avail={avail} ram_total={total}",
         non_local_tight(),
         non_local_spill_mip_bias(),
+        shared_outside_bytes() >> 20,
         BUDGET_CHANGE_EVENTS.load(Relaxed)
     )
 }
@@ -1351,6 +1651,7 @@ fn commit_look_sample(
         LAST_BUDGET.store(s.local.budget, Relaxed);
         LAST_SYSTEM.store(s.local.system, Relaxed);
         LAST_USED.store(s.local.used, Relaxed);
+        LAST_NON_LOCAL_USED.store(s.non_local_used, Relaxed);
         LAST_NON_LOCAL_TIGHT.store(s.non_local_tight, Relaxed);
         LAST_NON_LOCAL_SPILL_LATCHED.store(s.non_local_spill_latched, Relaxed);
         LAST_VALID.store(true, std::sync::atomic::Ordering::Release);
@@ -1489,6 +1790,9 @@ fn finish_look_refresh(refresh: LookRefresh) {
         crate::texheap::keep_empty(ceiling);
     }
     if let Some(s) = refresh.snap {
+        if s.discrete {
+            ensure_shared_outside_watch_started();
+        }
         let f = s.local;
         if f.budget != 0 {
             note_spike(f);
@@ -3068,12 +3372,15 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
     let budget_events = BUDGET_CHANGE_EVENTS.load(Relaxed);
     let non_local_spill_latches = NON_LOCAL_SPILL_LATCHES.load(Relaxed);
     let non_local_spill_bias = non_local_spill_mip_bias();
+    let outside_mib = mb(shared_outside_bytes());
+    let eviction_recovery_due = EVICTION_RECOVERY_DUE.load(Relaxed);
     // `85-vodka-slim`: driver/DLSS/swap-chain VRAM not tracked by any named pool.
     let unnamed_card_mb = mb(f.used) as i64 - mb(a.total(crate::hostmem::Place::Card)) as i64;
     format!(
         "; the card's budget: target {} of a budget of {}{}{non_local_str}, the use {} it by {}; by class: {classes} (what no pool names \
          is with the required){heaps}{compact_str}; unnamed_card_mb={unnamed_card_mb}, kept_mips_mb={kept_mips_mb}, auto_drop={auto_drop}, \
-         budget_events={budget_events}, non_local_spill_latches={non_local_spill_latches}, non_local_spill_bias={non_local_spill_bias}; since the last line: {} of {} looks over the target, {} kept textures dropped for \
+         budget_events={budget_events}, non_local_spill_latches={non_local_spill_latches}, non_local_spill_bias={non_local_spill_bias}, \
+         outside_mib={outside_mib}, eviction_recovery_due={eviction_recovery_due}; since the last line: {} of {} looks over the target, {} kept textures dropped for \
          it ({} MB) and {} for the kept side's ceiling ({} MB), {} textures placed in a heap made past it, {} given a heap of their own; of {} streamed textures \
          placed {} on 4 KiB, {} MB less than at 64 KiB{win_str}{tex_str}{commit_str}{trim_str}",
         mb(f.target()),
@@ -4230,5 +4537,106 @@ mod tests {
         // At/after cooldown boundary -> invalidates immediately again.
         assert!(budget_change_should_invalidate(1_000, 1_250, BUDGET_CHANGE_COOLDOWN_MS));
         assert!(budget_change_should_invalidate(1_000, 5_000, BUDGET_CHANGE_COOLDOWN_MS));
+    }
+
+    #[test]
+    fn shared_outside_tracker_tracks_baseline_suppresses_below_192_and_holds_10s() {
+        use super::{
+            SHARED_OUTSIDE_MIN_BYTES, SHARED_RECOVERY_HOLD_MS, SharedOutsideTracker,
+            pdh_instance_matches_luid, sum_process_shared_bytes,
+        };
+
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+        let mut t = SharedOutsideTracker::new();
+
+        // First valid sample establishes baseline (1748 - 1720 = 28 MiB -> outside = 0).
+        assert!(!t.observe(1748 * MIB, 1720 * MIB, 12 * GIB, 8 * GIB, 0));
+        assert_eq!(t.baseline_bytes(), 28 * MIB);
+        assert_eq!(t.outside_bytes, 0);
+
+        // Lower reading lowers baseline (1717 - 1689 = 28 MiB, then 1700 - 1689 = 11 MiB).
+        assert!(!t.observe(1700 * MIB, 1689 * MIB, 12 * GIB, 8 * GIB, 3_000));
+        assert_eq!(t.baseline_bytes(), 11 * MIB);
+        assert_eq!(t.outside_bytes, 0);
+
+        // Below 192 MiB threshold stays suppressed even after 30 s with huge headroom.
+        let just_under = 1689 * MIB + 11 * MIB + (SHARED_OUTSIDE_MIN_BYTES - 1);
+        assert!(!t.observe(just_under, 1689 * MIB, 12 * GIB, 4 * GIB, 6_000));
+        assert!(!t.observe(just_under, 1689 * MIB, 12 * GIB, 4 * GIB, 36_000));
+        assert!(t.outside_bytes < SHARED_OUTSIDE_MIN_BYTES);
+
+        // >= 192 MiB with zero/negative headroom never arms timer.
+        let outside_500 = 1745 * MIB + 11 * MIB + 500 * MIB;
+        assert!(!t.observe(outside_500, 1745 * MIB, 12 * GIB, 12 * GIB, 40_000));
+        assert!(!t.observe(outside_500, 1745 * MIB, 12 * GIB, 13 * GIB, 55_000));
+        assert_eq!(t.outside_bytes, 500 * MIB);
+
+        // Positive headroom starts 10 s hold; brief zero-headroom dip resets timer.
+        assert!(!t.observe(outside_500, 1745 * MIB, 12 * GIB, 10 * GIB, 60_000));
+        assert!(!t.observe(outside_500, 1745 * MIB, 12 * GIB, 10 * GIB, 69_000));
+        assert!(!t.observe(outside_500, 1745 * MIB, 12 * GIB, 12 * GIB, 70_000));
+
+        // Fresh 10 s continuous positive headroom fires once at exact boundary.
+        assert!(!t.observe(outside_500, 1745 * MIB, 12 * GIB, 10 * GIB, 73_000));
+        assert!(!t.observe(
+            outside_500,
+            1745 * MIB,
+            12 * GIB,
+            10 * GIB,
+            73_000 + SHARED_RECOVERY_HOLD_MS - 1
+        ));
+        assert!(t.observe(
+            outside_500,
+            1745 * MIB,
+            12 * GIB,
+            10 * GIB,
+            73_000 + SHARED_RECOVERY_HOLD_MS
+        ));
+
+        // Same or smaller residual footprint does not re-trigger repeatedly.
+        let outside_400 = 1745 * MIB + 11 * MIB + 400 * MIB;
+        assert!(!t.observe(outside_400, 1745 * MIB, 12 * GIB, 8 * GIB, 100_000));
+        assert!(!t.observe(outside_400, 1745 * MIB, 12 * GIB, 8 * GIB, 120_000));
+
+        // Dropping back to 0 clears the high-water mark so future >= 192 MiB spikes re-arm.
+        assert!(!t.observe(1745 * MIB + 11 * MIB, 1745 * MIB, 12 * GIB, 8 * GIB, 125_000));
+        assert_eq!(t.outside_bytes, 0);
+        let outside_192 = 1745 * MIB + 11 * MIB + SHARED_OUTSIDE_MIN_BYTES;
+        assert!(!t.observe(outside_192, 1745 * MIB, 12 * GIB, 8 * GIB, 130_000));
+        assert!(t.observe(
+            outside_192,
+            1745 * MIB,
+            12 * GIB,
+            8 * GIB,
+            130_000 + SHARED_RECOVERY_HOLD_MS
+        ));
+
+        // LUID filter and self-PID summation reject other processes and other GPUs.
+        assert!(pdh_instance_matches_luid(
+            "pid_42_luid_0x00000000_0x0000ABCD_phys_0",
+            Some("_luid_0x00000000_0x0000abcd_")
+        ));
+        assert!(!pdh_instance_matches_luid(
+            "pid_42_luid_0x00000000_0x00001234_phys_0",
+            Some("_luid_0x00000000_0x0000abcd_")
+        ));
+        assert!(pdh_instance_matches_luid("pid_42", Some("_luid_0x00000000_0x0000abcd_")));
+        assert_eq!(
+            sum_process_shared_bytes(&[(7, true, 100 * MIB), (42, false, 999 * MIB)], 42),
+            None
+        );
+        assert_eq!(
+            sum_process_shared_bytes(
+                &[
+                    (42, true, 120 * MIB),
+                    (7, true, 900 * MIB),
+                    (42, false, 500 * MIB),
+                    (42, true, 80 * MIB),
+                ],
+                42
+            ),
+            Some(200 * MIB)
+        );
     }
 }
