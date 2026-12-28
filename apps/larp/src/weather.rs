@@ -1234,7 +1234,6 @@ extern "system" fn hook_update_dynamic() {
         let now = Instant::now();
         let on_mission = get::<u8>(t.g(g.on_mission_flag));
         let active_presets = get_active_preset_count(t);
-        let clock_paused = get::<u8>(t.g(g.clock_paused_flag));
         let force_type = get::<i32>(t.g(g.force_type_idx));
         let over_type = get::<i32>(t.g(g.over_type_idx));
         let pers_after = get::<u8>(t.g(g.persist_after_over));
@@ -1267,10 +1266,11 @@ extern "system" fn hook_update_dynamic() {
                 wd.last_clock_sec_key = sec_key;
                 wd.last_clock_adv_at = Some(now);
             }
-            let clock_running = clock_paused == 0
-                && wd
-                    .last_clock_adv_at
-                    .is_some_and(|t0| now.saturating_duration_since(t0) < CLOCK_RUNNING_WINDOW);
+            // Rely solely on game-clock motion: `g.clock_paused_flag` (`bCheatHasBeenActivated`)
+            // latches non-zero for the session after any cheat and would freeze this watchdog.
+            let clock_running = wd
+                .last_clock_adv_at
+                .is_some_and(|t0| now.saturating_duration_since(t0) < CLOCK_RUNNING_WINDOW);
 
             if (wd.prev_on_mission != 0 && on_mission == 0)
                 || (wd.prev_active_presets > 0 && active_presets == 0)
