@@ -876,9 +876,11 @@ fn maybe_log_stage0_stats() {
 /// Maximum payload size eligible for a one-shot unbuffered-to-buffered fallback retry (`V6-A9`, `W23A-10(a)`).
 /// Decoupled from `ZLIB_CACHE_MAX_ENTRY` (`4 MiB`) so damaged cached reads up to `16 MiB` retry cleanly.
 const UNBUFFERED_RETRY_MAX_BYTES: usize = 16 << 20;
-/// Per-archive and process-wide idle reopened reader handle caps (`OPEN_LIMIT = 64`, `V6-C2`).
-const MAX_IDLE_READERS_PER_FILE: usize = 16;
-const READER_OPEN_LIMIT: usize = 64;
+/// Per-archive and process-wide idle reopened reader handle caps (`V6-C2`, Cycle 78).
+/// `READER_OPEN_LIMIT = 64` starved Win10 `!IoRing` archives: `158,140` `ReOpenFile`
+/// calls (`24.64 s`, `69.6 ms` max) with `158,076` (`99.96%`) global drops on `Laptop-970M`.
+const MAX_IDLE_READERS_PER_FILE: usize = 8;
+const READER_OPEN_LIMIT: usize = 512;
 static IDLE_READER_HANDLES: AtomicUsize = AtomicUsize::new(0);
 
 fn try_acquire_idle_slot(counter: &AtomicUsize, limit: usize) -> bool {
@@ -2285,14 +2287,19 @@ impl File {
     fn return_reader(&self, reader: std::fs::File, low: bool) {
         let pool = if low { &self.readers_low } else { &self.readers };
         let mut guard = pool.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.len() >= MAX_IDLE_READERS_PER_FILE {
+        let drop_now = if guard.len() >= MAX_IDLE_READERS_PER_FILE {
             READER_DROPS_PER_FILE.fetch_add(1, Ordering::Relaxed);
+            Some(reader)
         } else if try_acquire_idle_slot(&IDLE_READER_HANDLES, READER_OPEN_LIMIT) {
             guard.push(reader);
+            None
         } else {
             READER_DROPS_GLOBAL.fetch_add(1, Ordering::Relaxed);
-        }
-        // Otherwise drop `reader` immediately to stay within `READER_OPEN_LIMIT`.
+            Some(reader)
+        };
+        drop(guard);
+        // Close excess handle strictly outside `pool` lock so `CloseHandle` never stalls readers.
+        drop(drop_now);
     }
 }
 
