@@ -20849,16 +20849,21 @@ impl Host {
             let Some((lease, cmd)) = self.small_list() else {
                 fail(format_args!("no host list for the submission prelude"));
             };
-            if allow_timer_begin
-                && slot == 0
-                && self.try_record_pacer_begin_inline(&cmd.list).is_some()
-            {
-                crate::reflex::gpu_timer::note_begin_source(true);
-            }
+            let timer_slot = if allow_timer_begin && slot == 0 {
+                self.try_record_pacer_begin_inline(&cmd.list)
+            } else {
+                None
+            };
             Self::record_prelude(&cmd, &mut work);
             // SAFETY: open list owned exclusively by this submission.
             if let Err(e) = unsafe { cmd.list.Close() } {
+                if let Some(ts) = timer_slot {
+                    self.pacer_gpu_timer.cancel_begin_slot(ts);
+                }
                 fail(format_args!("a submission prelude list did not close ({e})"));
+            }
+            if timer_slot.is_some() {
+                crate::reflex::gpu_timer::note_begin_source(true);
             }
             lists[slot] = Some(cmd.list.clone().into());
             keep_small(number, (lease, cmd), Vec::new());
@@ -20867,40 +20872,60 @@ impl Host {
         }
         // Under `LARP_DIRECT_SEG_RECORDER` (default ON), record non-parallel
         // prelude slots directly onto pooled `larp_d3d12_exec::SegmentPool`
-        // segments with zero `None` holes.
+        // segments in one batched acquire + one batched retire lock pair.
         if direct_recorder::enabled() && pending.len() < PARALLEL_PRELUDE_MIN {
+            let mut timer_info: Option<(usize, usize)> = None;
+            let mut outcomes: [Option<windows::core::Result<ID3D12CommandList>>;
+                PARALLEL_PRELUDE_MIN - 1] = [const { None }; PARALLEL_PRELUDE_MIN - 1];
+            let count = pending.len();
+            direct_recorder::record_prelude_segments_batch(
+                &self.device,
+                crate::allocators::DIRECT,
+                number,
+                count,
+                1,
+                |idx, list, list7, list10| {
+                    let (slot, work) = &mut pending[idx];
+                    if allow_timer_begin && *slot == 0 {
+                        timer_info = self
+                            .try_record_pacer_begin_inline(list)
+                            .map(|ts| (idx, ts));
+                    }
+                    let cmd = SmallCmd {
+                        list: list.clone(),
+                        list7: list7.clone(),
+                        list10: list10.cloned(),
+                    };
+                    Self::record_prelude(&cmd, work);
+                },
+                |idx, res| {
+                    if let Some(slot_out) = outcomes.get_mut(idx) {
+                        *slot_out = Some(res);
+                    }
+                },
+            );
             let mut failed = Vec::new();
-            for (slot, mut work) in pending.drain(..) {
-                let mut timer_slot = None;
-                match direct_recorder::record_prelude_segment(
-                    &self.device,
-                    crate::allocators::DIRECT,
-                    number,
-                    1,
-                    |list, list7, list10| {
-                        if allow_timer_begin && slot == 0 {
-                            timer_slot = self.try_record_pacer_begin_inline(list);
-                        }
-                        let cmd = SmallCmd {
-                            list: list.clone(),
-                            list7: list7.clone(),
-                            list10: list10.cloned(),
-                        };
-                        Self::record_prelude(&cmd, &mut work);
-                    },
-                ) {
-                    Ok(cmd) => {
-                        if timer_slot.is_some() {
+            for (idx, (slot, work)) in pending.drain(..).enumerate() {
+                match outcomes.get_mut(idx).and_then(Option::take) {
+                    Some(Ok(cmd)) => {
+                        if timer_info.is_some_and(|(ti, _)| ti == idx) {
                             crate::reflex::gpu_timer::note_begin_source(true);
                         }
                         lists[slot] = Some(cmd);
                         recycle_prelude_vec(work, free_vecs);
                     }
-                    Err(e) => {
-                        if let Some(ts) = timer_slot {
+                    Some(Err(e)) => {
+                        if let Some((_, ts)) = timer_info.filter(|(ti, _)| *ti == idx) {
                             self.pacer_gpu_timer.cancel_begin_slot(ts);
                         }
                         tracing::warn!(error = %e, "direct_recorder: inline prelude segment failed; falling back");
+                        failed.push((slot, work));
+                    }
+                    None => {
+                        if let Some((_, ts)) = timer_info.filter(|(ti, _)| *ti == idx) {
+                            self.pacer_gpu_timer.cancel_begin_slot(ts);
+                        }
+                        tracing::warn!(idx, "direct_recorder: inline prelude batch missing outcome; falling back");
                         failed.push((slot, work));
                     }
                 }
@@ -20917,10 +20942,14 @@ impl Host {
             cmd: Option<SmallCmd>,
             lease: Option<crate::allocators::Lease>,
             closed: Option<ID3D12CommandList>,
+            timer: *const crate::reflex::gpu_timer::PacerGpuTimer,
+            timer_slot: Option<usize>,
+            timer_recorded: bool,
         }
         // SAFETY: `SmallCmd` wraps free-threaded D3D12 command lists, `PreludeWork` holds
-        // free-threaded COM handles & `Arc<Shadow>`, and each worker exclusively accesses
-        // its own `PreludeTask` element via unique pointer.
+        // free-threaded COM handles & `Arc<Shadow>`, `timer` points to `&self.pacer_gpu_timer`
+        // (`Sync`) which outlives the synchronous `run_parallel_handles_cfg` call, and each
+        // worker exclusively accesses its own `PreludeTask` element via unique pointer.
         unsafe impl Send for PreludeTask {}
 
         #[derive(Default)]
@@ -20964,10 +20993,21 @@ impl Host {
                     Ok(lease) => lease,
                     Err(e) => fail(format_args!("submission prelude did not open ({e})")),
                 };
+                let timer_slot = if allow_timer_begin && slot == 0 {
+                    self.try_record_pacer_begin_inline(&cmd.list)
+                } else {
+                    None
+                };
                 Self::record_prelude(&cmd, &mut work);
                 // SAFETY: open list owned exclusively by this submission.
                 if let Err(e) = unsafe { cmd.list.Close() } {
+                    if let Some(ts) = timer_slot {
+                        self.pacer_gpu_timer.cancel_begin_slot(ts);
+                    }
                     fail(format_args!("a submission prelude list did not close ({e})"));
+                }
+                if timer_slot.is_some() {
+                    crate::reflex::gpu_timer::note_begin_source(true);
                 }
                 lists[slot] = Some(cmd.list.clone().into());
                 to_keep.push((lease, cmd));
@@ -20978,17 +21018,51 @@ impl Host {
         }
 
         let _zone = larp_tracy::zone!("submit: parallel preludes");
+        let slot0_timer = if allow_timer_begin
+            && !crate::draw::is_null_exec()
+            && pending.iter().any(|&(slot, _)| slot == 0)
+        {
+            self.pacer_gpu_timer.try_begin_slot(
+                &self.device,
+                &self.queues[crate::queues::GRAPHICS],
+                &self.fences[crate::queues::GRAPHICS],
+                crate::frame::current(),
+            )
+        } else {
+            None
+        };
         fn run_prelude_task(ptr: u64) {
             // SAFETY: unique `&mut PreludeTask` per handle inside `run_parallel_handles`.
             let task = unsafe { &mut *(ptr as *mut PreludeTask) };
             let cmd = task.cmd.as_ref().expect("SmallCmd present");
             let lease = match crate::allocators::open(crate::allocators::DIRECT, &cmd.list) {
                 Ok(lease) => lease,
-                Err(e) => fail(format_args!("parallel submission prelude did not open ({e})")),
+                Err(e) => {
+                    if let Some(ts) = task.timer_slot {
+                        // SAFETY: `task.timer` (`&self.pacer_gpu_timer`) outlives `run_parallel_handles_cfg`.
+                        unsafe { &*task.timer }.cancel_begin_slot(ts);
+                    }
+                    fail(format_args!("parallel submission prelude did not open ({e})"));
+                }
             };
+            if let Some(ts) = task.timer_slot {
+                // SAFETY: `task.timer` (`&self.pacer_gpu_timer`) outlives `run_parallel_handles_cfg`.
+                let timer = unsafe { &*task.timer };
+                if timer.record_begin_on_list(&cmd.list, ts) {
+                    task.timer_recorded = true;
+                } else {
+                    timer.cancel_begin_slot(ts);
+                }
+            }
             Host::record_prelude(cmd, &mut task.work);
             // SAFETY: open list owned exclusively by this worker task.
             if let Err(e) = unsafe { cmd.list.Close() } {
+                if let Some(ts) = task.timer_slot
+                    && task.timer_recorded
+                {
+                    // SAFETY: `task.timer` (`&self.pacer_gpu_timer`) outlives `run_parallel_handles_cfg`.
+                    unsafe { &*task.timer }.cancel_begin_slot(ts);
+                }
                 fail(format_args!("parallel submission prelude did not close ({e})"));
             }
             lease.closed();
@@ -20996,6 +21070,7 @@ impl Host {
             task.lease = Some(lease);
         }
 
+        let timer_ptr: *const crate::reflex::gpu_timer::PacerGpuTimer = &self.pacer_gpu_timer;
         tasks.clear();
         tasks.extend(pending.drain(..).zip(cmds.drain(..)).map(|((slot, work), cmd)| PreludeTask {
             slot,
@@ -21003,17 +21078,28 @@ impl Host {
             cmd: Some(cmd),
             lease: None,
             closed: None,
+            timer: timer_ptr,
+            timer_slot: if slot == 0 { slot0_timer } else { None },
+            timer_recorded: false,
         }));
         ptrs.clear();
         ptrs.extend(tasks.iter_mut().map(|t| std::ptr::from_mut(t) as u64));
         run_parallel_handles_cfg(ptrs, PARALLEL_PRELUDE_MIN, 2, run_prelude_task);
+        let mut closed_segments = 0u64;
         for task in tasks.drain(..) {
+            if task.timer_recorded {
+                crate::reflex::gpu_timer::note_begin_source(true);
+            }
+            if task.closed.is_some() {
+                closed_segments += 1;
+            }
             lists[task.slot] = task.closed;
             if let (Some(lease), Some(cmd)) = (task.lease, task.cmd) {
                 to_keep.push((lease, cmd));
             }
             recycle_prelude_vec(task.work, free_vecs);
         }
+        direct_recorder::record_prelude_segments(closed_segments);
         keep_small_batch(number, to_keep);
     }
 
@@ -30567,7 +30653,8 @@ impl Host {
                     }
                     continue;
                 }
-                if !read_bridges.is_empty() {
+                let read_bridges_nonempty = !read_bridges.is_empty();
+                if read_bridges_nonempty {
                     materialize_solo(&mut pending_solo, prelude);
                     prelude.push(PreludeWork::ReadBridges(read_bridges));
                 }
@@ -30634,10 +30721,15 @@ impl Host {
                             || hudless != 0
                             || list.rt_read.load(Ordering::Relaxed)
                             || list.rt_write.load(Ordering::Relaxed),
-                        has_aux_work: list.has_card_fills.load(Ordering::Relaxed)
-                            || list.has_mdei_pre()
-                            || list.has_incoming_reads.load(Ordering::Relaxed)
-                            || list.has_writes.load(Ordering::Relaxed),
+                        has_aux_work: direct_recorder::has_unhoisted_aux_work(
+                            list.has_card_fills.load(Ordering::Relaxed),
+                            list.has_mdei_pre(),
+                            i < mdei_hoisted_through,
+                            read_bridges_nonempty,
+                            standalone,
+                            list.has_writes.load(Ordering::Relaxed),
+                            raw_ends_at_write,
+                        ),
                         has_queries_or_cardzones: cardzones_on || list.queries.open(),
                         view_heap_ptr: list.current_bound_view_heap(),
                         draws: u32::from(gpu_work),
@@ -30940,6 +31032,7 @@ impl Host {
             0
         };
         let mut merged_slot0_into_pre = false;
+        let mut merged_slot0_timer_recorded = false;
         if defer_preludes_for_prebatch
             && let Some(pre) = pre_lists.as_mut()
             && pre.has_open()
@@ -30960,7 +31053,15 @@ impl Host {
                 {
                     let (_, mut work) = pending_preludes.remove(0);
                     let work_n = work.len() as u32;
-                    Self::record_prelude(pre.open_cmd(), &mut work);
+                    let pre_cmd = pre.open_cmd();
+                    if late
+                        && is_graphics
+                        && !ends.contains(&0)
+                        && self.try_record_pacer_begin_inline(&pre_cmd.list).is_some()
+                    {
+                        merged_slot0_timer_recorded = true;
+                    }
+                    Self::record_prelude(pre_cmd, &mut work);
                     pre.trace.last_step = "prelude_merge";
                     pre.trace.prelude_work_items = pre.trace.prelude_work_items.saturating_add(work_n);
                     recycle_prelude_vec(work, free_prelude_vecs);
@@ -31026,7 +31127,7 @@ impl Host {
                 pending_preludes,
                 free_prelude_vecs,
                 lists,
-                late && is_graphics,
+                late && is_graphics && !ends.contains(&0),
             );
             crate::submitzones::to(crate::submitzones::Place::CardBefore);
         }
@@ -31075,6 +31176,9 @@ impl Host {
                 // `pre.has_open()` was true, so `finish()` flushed the merged
                 // upload+prelude list as the final entry of `pre_vec`.
                 lists[0] = pre_vec.pop().expect("merged PreBatch produced a closed list");
+                if merged_slot0_timer_recorded {
+                    crate::reflex::gpu_timer::note_begin_source(true);
+                }
                 pre_sends_mask = sends_mask;
             }
             if !card_pre_exec.is_empty() {
