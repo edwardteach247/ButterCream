@@ -99,17 +99,9 @@ pub unsafe fn apply_asked(base: usize, size: usize, build_hash: &str) -> Option<
         }
         Patched::Failed(why) => tracing::warn!(why, "vtable guard: not patched"),
     }
-    // SAFETY: caller guarantees mapped image before title execution.
-    match unsafe { apply_stale_job_guard(base, size) } {
-        Patched::Done => tracing::info!(
-            "vtable guard: title+0x27efb8 stale-job vtable guarded against non-.rdata targets (W15A-8)"
-        ),
-        Patched::Differs => {
-            tracing::warn!("vtable guard: not patched, bytes at title+0x27efb8 differ")
-        }
-        Patched::Failed(why) => tracing::warn!(why, "vtable guard: title+0x27efb8 not patched"),
-    }
     // `W22A-3(b)` (`02-larpcity f5b818880 #1400`): pre-lock stale-job check before `lock(obj+0x10)`.
+    // MUST run BEFORE `apply_stale_job_guard()` because `STALE_JOB_PRELOCK_RVA` (`0x27efa9`, 32 B)
+    // covers `JOB_SITE_RVA` (`0x27efb8`, 9 B); patching `0x27efb8` first makes pre-lock fail with `Differs`.
     let prelock = StaleJobPreLockSpec {
         rva: larp_titledb::w22_b2::STALE_JOB_PRELOCK_RVA,
         code: larp_titledb::w22_b2::STALE_JOB_PRELOCK_CODE,
@@ -120,7 +112,8 @@ pub unsafe fn apply_asked(base: usize, size: usize, build_hash: &str) -> Option<
         rdata_len: larp_titledb::w22_b2::RDATA_LEN,
     };
     // SAFETY: caller guarantees mapped image before title execution.
-    match unsafe { apply_stale_job_prelock_guard(base, size, prelock) } {
+    let prelock_res = unsafe { apply_stale_job_prelock_guard(base, size, prelock) };
+    match prelock_res {
         Patched::Done => tracing::info!(
             "vtable guard: title+0x27efa9 pre-lock stale-job guard active (#1400, LARP_STALE_JOB_GUARD=0 disables)"
         ),
@@ -129,7 +122,24 @@ pub unsafe fn apply_asked(base: usize, size: usize, build_hash: &str) -> Option<
         }
         Patched::Failed(why) => tracing::warn!(why, "vtable guard: pre-lock stale-job guard not patched"),
     }
+    if should_apply_stale_job_fallback(prelock_res) {
+        // SAFETY: caller guarantees mapped image before title execution.
+        match unsafe { apply_stale_job_guard(base, size) } {
+            Patched::Done => tracing::info!(
+                "vtable guard: title+0x27efb8 stale-job vtable guarded against non-.rdata targets (W15A-8 fallback)"
+            ),
+            Patched::Differs => {
+                tracing::warn!("vtable guard: not patched, bytes at title+0x27efb8 differ")
+            }
+            Patched::Failed(why) => tracing::warn!(why, "vtable guard: title+0x27efb8 not patched"),
+        }
+    }
     Some(res)
+}
+
+#[inline]
+fn should_apply_stale_job_fallback(prelock: Patched) -> bool {
+    prelock != Patched::Done
 }
 
 /// Retail `1.0.2.1` stale-job site (`W15A-8`, `L11-moscow-squirrel 82eeaab`).
@@ -285,6 +295,19 @@ unsafe fn apply(base: usize, size: usize) -> Patched {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stale_job_fallback_runs_only_when_prelock_not_done() {
+        assert!(!should_apply_stale_job_fallback(Patched::Done));
+        assert!(should_apply_stale_job_fallback(Patched::Differs));
+        assert!(should_apply_stale_job_fallback(Patched::Failed("disabled")));
+
+        // Verify the exact overlap that required running pre-lock first.
+        let pre_start = larp_titledb::w22_b2::STALE_JOB_PRELOCK_RVA;
+        let pre_end = pre_start + larp_titledb::w22_b2::STALE_JOB_PRELOCK_CODE.len();
+        let job_end = JOB_SITE_RVA + JOB_STOCK_BYTES.len();
+        assert!(pre_start <= JOB_SITE_RVA && job_end <= pre_end);
+    }
 
     #[test]
     fn switch_defaults_on_and_zero_disables() {

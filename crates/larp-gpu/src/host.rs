@@ -1081,11 +1081,27 @@ pub(crate) fn gpu_upload_heap_props() -> D3D12_HEAP_PROPERTIES {
     }
 }
 
-/// Whether the D3D12 debug layer is active (`LARP_D3D12_DEBUG`).
+static DEBUG_LAYER_ACTIVE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[inline]
+fn resolve_d3d12_debug(requested: bool, layer_loaded: bool) -> bool {
+    requested && layer_loaded
+}
+
+/// Whether `LARP_D3D12_DEBUG` was requested in the environment (regardless of
+/// whether `D3D12GetDebugInterface` + `EnableDebugLayer()` succeeded).
+#[inline]
+pub(crate) fn d3d12_debug_requested() -> bool {
+    static REQ: OnceLock<bool> = OnceLock::new();
+    *REQ.get_or_init(|| std::env::var_os("LARP_D3D12_DEBUG").is_some())
+}
+
+/// Whether the D3D12 debug layer is actually active (`LARP_D3D12_DEBUG`
+/// requested AND `D3D12GetDebugInterface` + `EnableDebugLayer()` succeeded).
 #[inline]
 pub(crate) fn d3d12_debug() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LARP_D3D12_DEBUG").is_some())
+    DEBUG_LAYER_ACTIVE.load(Ordering::Acquire)
 }
 
 /// `LARP_ASYNC_COPY_SUBMIT` (default ON; `=0` reverts to inline copy submission):
@@ -1425,6 +1441,45 @@ mod tiles_sync_tests {
         assert!(!should_route_tiles_async(true, false, false));
         assert!(!should_route_tiles_async(false, true, false));
         assert!(!should_route_tiles_async(false, false, true));
+    }
+
+    #[test]
+    fn d3d12_debug_requires_both_request_and_loaded_layer() {
+        use super::{DebugCrossPlan, debug_cross_queue_plan, resolve_d3d12_debug};
+
+        assert!(!resolve_d3d12_debug(false, false));
+        assert!(!resolve_d3d12_debug(false, true));
+        assert!(!resolve_d3d12_debug(true, false));
+        assert!(resolve_d3d12_debug(true, true));
+
+        // Same queue or initial val 0 -> no cross-queue wait.
+        assert_eq!(
+            debug_cross_queue_plan(0, 1, 2, 0, 0),
+            DebugCrossPlan { wait_cpu: false, wait_gpu: false }
+        );
+        assert_eq!(
+            debug_cross_queue_plan(5, 2, 2, 3, 0),
+            DebugCrossPlan { wait_cpu: false, wait_gpu: false }
+        );
+        // Device removed (u64::MAX) or previously timed-out fence -> skip wait.
+        assert_eq!(
+            debug_cross_queue_plan(5, 1, 2, u64::MAX, 0),
+            DebugCrossPlan { wait_cpu: false, wait_gpu: false }
+        );
+        assert_eq!(
+            debug_cross_queue_plan(5, 1, 2, 3, 5),
+            DebugCrossPlan { wait_cpu: false, wait_gpu: false }
+        );
+        // Already-completed predecessor on another queue -> GPU wait only (keeps id=1047 clean).
+        assert_eq!(
+            debug_cross_queue_plan(5, 1, 2, 5, 0),
+            DebugCrossPlan { wait_cpu: false, wait_gpu: true }
+        );
+        // Uncompleted predecessor above timed_out_val -> out-of-lock CPU drain then GPU wait.
+        assert_eq!(
+            debug_cross_queue_plan(6, 1, 2, 5, 5),
+            DebugCrossPlan { wait_cpu: true, wait_gpu: true }
+        );
     }
 }
 
@@ -7897,13 +7952,22 @@ fn create() -> windows::core::Result<Host> {
     unsafe {
         // The debug layer under its switch, in every build: a fault that
         // shows only at a release build's frame times is looked for there.
-        let debug = d3d12_debug();
+        let debug = d3d12_debug_requested();
+        let mut debug_loaded = false;
         if debug {
             let mut layer: Option<ID3D12Debug> = None;
             match D3D12GetDebugInterface(&mut layer) {
-                Ok(()) => layer.iter().for_each(|l| l.EnableDebugLayer()),
+                Ok(()) => {
+                    if let Some(l) = &layer {
+                        l.EnableDebugLayer();
+                        debug_loaded = true;
+                    } else {
+                        tracing::warn!("D3D12 debug layer: interface returned null (LARP_D3D12_DEBUG)");
+                    }
+                }
                 Err(e) => tracing::warn!(error = %e, "D3D12 debug layer: not available (LARP_D3D12_DEBUG)"),
             }
+            DEBUG_LAYER_ACTIVE.store(resolve_d3d12_debug(debug, debug_loaded), Ordering::Release);
             // GPU-based validation (`LARP_D3D12_GBV`): out-of-range
             // descriptor heap indices and the like become messages naming
             // the command instead of page faults. Without state tracking
@@ -13309,22 +13373,58 @@ pub(crate) fn root_signature_from_params_with_flags(
     }
 }
 
-/// Under `LARP_D3D12_DEBUG=1`, enforces a strict total submission order across
-/// all command queues (`GRAPHICS`, `COMPUTE`, `COPY`, `SharedComputeQueue`,
-/// `rt::buildq`) using a single mutex + monotonic fence (`Wait(prev) ->
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DebugCrossPlan {
+    wait_cpu: bool,
+    wait_gpu: bool,
+}
+
+#[inline]
+fn debug_cross_queue_plan(
+    prev_val: u64,
+    prev_queue_raw: usize,
+    queue_raw: usize,
+    completed: u64,
+    timed_out_val: u64,
+) -> DebugCrossPlan {
+    if prev_val == 0 || prev_queue_raw == queue_raw || completed == u64::MAX || prev_val <= timed_out_val {
+        return DebugCrossPlan {
+            wait_cpu: false,
+            wait_gpu: false,
+        };
+    }
+    DebugCrossPlan {
+        wait_cpu: completed < prev_val,
+        wait_gpu: true,
+    }
+}
+
+/// Under an active D3D12 debug layer (`d3d12_debug()`), enforces a strict total
+/// submission order across all command queues (`GRAPHICS`, `COMPUTE`, `COPY`,
+/// `SharedComputeQueue`, `rt::buildq`) using a monotonic fence (`Wait(prev) ->
 /// ExecuteCommandLists -> Signal(prev+1)`), closing the CPU race window between
 /// `ExecuteCommandLists` and `Signal` so `d3d12sdklayers` never emits `id=1047`.
-/// Strictly acyclic (total order `1 -> 2 -> 3 -> ...`). Zero Release cost.
+/// Never holds `STATE` across `WaitForSingleObject(5_000)` and skips blind GPU
+/// waits on removed devices or previously timed-out fence values. Zero Release cost.
 #[cold]
 fn debug_execute_command_lists(queue: &ID3D12CommandQueue, lists: &[Option<ID3D12CommandList>]) {
     struct DebugCrossOrder {
         device_raw: usize,
         fence: ID3D12Fence,
-        event: windows::Win32::Foundation::HANDLE,
         last_queue_raw: usize,
         val: u64,
+        timed_out_val: u64,
     }
-    // SAFETY: D3D12 fences and win32 events are free-threaded; access is serialized by Mutex.
+    struct TempEvent(windows::Win32::Foundation::HANDLE);
+    impl Drop for TempEvent {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() {
+                // SAFETY: handle uniquely owned by `TempEvent`.
+                let _ = unsafe { windows::Win32::Foundation::CloseHandle(self.0) };
+            }
+        }
+    }
+    // SAFETY: D3D12 fences are free-threaded; state transitions are serialized by Mutex.
     unsafe impl Send for DebugCrossOrder {}
     static STATE: Mutex<Option<DebugCrossOrder>> = Mutex::new(None);
     let Some(host) = host_if_initialized() else {
@@ -13342,43 +13442,84 @@ fn debug_execute_command_lists(queue: &ID3D12CommandQueue, lists: &[Option<ID3D1
         return;
     }
     let q_raw = queue.as_raw() as usize;
-    let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
-    let order = guard.get_or_insert_with(|| {
-        let fence: ID3D12Fence = unsafe {
-            host.device
-                .CreateFence(0, D3D12_FENCE_FLAG_NONE)
-                .expect("D3D12 debug cross-queue fence")
-        };
-        name(&fence, || "debug cross-queue total-order fence".into());
-        let event = unsafe { CreateEventW(None, false, false, None) }.expect("debug cross-queue event");
-        DebugCrossOrder {
-            device_raw: host_dev_raw,
-            fence,
-            event,
-            last_queue_raw: 0,
-            val: 0,
-        }
-    });
-    if order.device_raw != host_dev_raw {
-        unsafe { queue.ExecuteCommandLists(lists) };
-        return;
-    }
-    // SAFETY: serialized under `STATE`; when switching between distinct D3D12 queues
-    // under `LARP_D3D12_DEBUG=1`, drain the predecessor queue's fence so `d3d12sdklayers`'s
-    // CPU-time cross-queue write tracker never emits false `id=1047`. Zero Release cost.
-    unsafe {
-        if order.val > 0 && order.last_queue_raw != q_raw {
-            let _ = queue.Wait(&order.fence, order.val);
-            if order.fence.GetCompletedValue() < order.val
-                && order.fence.SetEventOnCompletion(order.val, order.event).is_ok()
-            {
-                WaitForSingleObject(order.event, 5_000);
+    for attempt in 0..2 {
+        let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let order = guard.get_or_insert_with(|| {
+            let fence: ID3D12Fence = unsafe {
+                host.device
+                    .CreateFence(0, D3D12_FENCE_FLAG_NONE)
+                    .expect("D3D12 debug cross-queue fence")
+            };
+            name(&fence, || "debug cross-queue total-order fence".into());
+            DebugCrossOrder {
+                device_raw: host_dev_raw,
+                fence,
+                last_queue_raw: 0,
+                val: 0,
+                timed_out_val: 0,
             }
+        });
+        if order.device_raw != host_dev_raw {
+            unsafe { queue.ExecuteCommandLists(lists) };
+            return;
         }
-        queue.ExecuteCommandLists(lists);
-        order.val += 1;
-        order.last_queue_raw = q_raw;
-        let _ = queue.Signal(&order.fence, order.val);
+        let prev_val = order.val;
+        let prev_q = order.last_queue_raw;
+        // SAFETY: plain read-only fence query.
+        let completed = unsafe { order.fence.GetCompletedValue() };
+        let plan = debug_cross_queue_plan(prev_val, prev_q, q_raw, completed, order.timed_out_val);
+        if plan.wait_cpu && attempt == 0 {
+            let wait_fence = order.fence.clone();
+            // Drop global `STATE` before blocking so unrelated or same-queue work can drain.
+            drop(guard);
+            if removed_reason(&host.device).is_err() {
+                continue;
+            }
+            // SAFETY: thread-local temporary auto-reset event closed by `TempEvent::drop`.
+            if let Ok(raw_ev) = unsafe { CreateEventW(None, false, false, None) } {
+                let ev = TempEvent(raw_ev);
+                // SAFETY: `wait_fence` is live and `ev.0` outlives `WaitForSingleObject`.
+                let waited = unsafe {
+                    if wait_fence.SetEventOnCompletion(prev_val, ev.0).is_ok() {
+                        WaitForSingleObject(ev.0, 5_000)
+                    } else {
+                        windows::Win32::Foundation::WAIT_OBJECT_0
+                    }
+                };
+                if waited != windows::Win32::Foundation::WAIT_OBJECT_0 {
+                    // SAFETY: plain read-only fence query.
+                    let after = unsafe { wait_fence.GetCompletedValue() };
+                    if after < prev_val && after != u64::MAX {
+                        tracing::warn!(
+                            last_queue_raw = format_args!("{prev_q:#x}"),
+                            q_raw = format_args!("{q_raw:#x}"),
+                            order_val = prev_val,
+                            completed = after,
+                            "debug_execute_command_lists: cross-queue debug fence wait timed out after 5s; skipping stuck predecessor wait"
+                        );
+                        let mut re_guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(o) = re_guard.as_mut()
+                            && o.device_raw == host_dev_raw
+                        {
+                            o.timed_out_val = o.timed_out_val.max(prev_val);
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        // SAFETY: serialized under `STATE`; emit GPU `Wait` only when the predecessor fence
+        // is already complete (or not timed out / removed), avoiding blind AB-BA stalls.
+        unsafe {
+            if plan.wait_gpu && !plan.wait_cpu {
+                let _ = queue.Wait(&order.fence, prev_val);
+            }
+            queue.ExecuteCommandLists(lists);
+            order.val += 1;
+            order.last_queue_raw = q_raw;
+            let _ = queue.Signal(&order.fence, order.val);
+        }
+        return;
     }
 }
 
